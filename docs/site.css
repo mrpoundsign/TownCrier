@@ -406,6 +406,7 @@ a:hover {
   border-radius: 8px;
   overflow: hidden;
   border: 1px solid var(--border-color);
+  background: var(--bg-panel);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
 }
 
@@ -413,6 +414,85 @@ a:hover {
   width: 100%;
   height: auto;
   display: block;
+}
+
+.media-card figcaption {
+  padding: 0.65rem 0.95rem;
+  font-size: 0.875rem;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border-color);
+  background: rgba(15, 23, 42, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.media-zoom-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+  position: relative;
+}
+
+.media-zoom-btn:focus-visible {
+  outline: 2px solid var(--accent-sky);
+  outline-offset: -2px;
+}
+
+.media-zoom-hint {
+  font-size: 0.75rem;
+  color: var(--accent-sky);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.start-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 1.25rem 0 0.5rem;
+}
+
+.start-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 1rem 1.1rem;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.68);
+  border: 1px solid var(--border-color);
+  color: var(--text-main);
+  text-decoration: none;
+  transition: border-color 0.2s ease, transform 0.2s ease, background-color 0.2s ease;
+}
+
+.start-card:hover {
+  border-color: var(--accent-sky);
+  background: rgba(15, 23, 42, 0.92);
+  transform: translateY(-1px);
+  text-decoration: none;
+}
+
+.start-card strong {
+  color: var(--accent-sky);
+  font-size: 1rem;
+}
+
+.start-card span {
+  font-size: 0.9rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+@media (max-width: 700px) {
+  .start-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .grid-2 {
@@ -944,6 +1024,133 @@ footer nav a:hover {
   margin-bottom: 0;
 }
 
+/* Lightbox Top-Layer Dialog */
+dialog.lightbox-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  color: var(--text-main);
+  max-width: min(94vw, 1340px);
+  max-height: 92vh;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75);
+  overscroll-behavior: contain;
+
+  opacity: 0;
+  transition:
+    opacity 0.22s ease,
+    transform 0.22s ease,
+    display 0.22s ease,
+    overlay 0.22s ease;
+  transition-behavior: allow-discrete;
+}
+
+dialog.lightbox-dialog::backdrop {
+  background-color: rgba(11, 17, 32, 0);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  transition:
+    background-color 0.22s ease,
+    display 0.22s ease,
+    overlay 0.22s ease;
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.lightbox-dialog {
+    transform: translateY(10px) scale(0.97);
+  }
+}
+
+dialog.lightbox-dialog:is([open]):where(:not([data-closing])) {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.lightbox-dialog:is([open]):where(:not([data-closing])) {
+    transform: translateY(0) scale(1);
+  }
+}
+
+dialog.lightbox-dialog:is([open]):where(:not([data-closing]))::backdrop {
+  background-color: rgba(11, 17, 32, 0.86);
+}
+
+@starting-style {
+  dialog.lightbox-dialog:is([open]):where(:not([data-closing])) {
+    opacity: 0;
+  }
+
+  dialog.lightbox-dialog:is([open]):where(:not([data-closing]))::backdrop {
+    background-color: rgba(11, 17, 32, 0);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @starting-style {
+    dialog.lightbox-dialog:is([open]):where(:not([data-closing])) {
+      transform: translateY(10px) scale(0.97);
+    }
+  }
+}
+
+.lightbox-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-canvas);
+}
+
+.lightbox-caption {
+  font-size: 0.92rem;
+  color: var(--text-main);
+  font-weight: 500;
+}
+
+.lightbox-close {
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-main);
+  border-radius: 6px;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.lightbox-close:hover {
+  border-color: var(--accent-sky);
+  color: var(--accent-sky);
+}
+
+.lightbox-close:focus-visible {
+  outline: 2px solid var(--accent-sky);
+  outline-offset: 2px;
+}
+
+.lightbox-body {
+  padding: 0.75rem;
+  background: var(--bg-code);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.lightbox-img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(92vh - 6.5rem);
+  width: auto;
+  height: auto;
+  border-radius: 6px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -952,7 +1159,13 @@ footer nav a:hover {
   .sidebar-link,
   .sidebar-sublink,
   .btn,
-  .copy-button {
+  .copy-button,
+  .start-card {
     transition: opacity 0.15s ease;
+  }
+
+  dialog.lightbox-dialog,
+  dialog.lightbox-dialog::backdrop {
+    transition-duration: 0.1s;
   }
 }

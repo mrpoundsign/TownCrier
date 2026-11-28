@@ -31,6 +31,7 @@
             <div class="sidebar-heading">Documentation</div>
             <ul class="sidebar-nav" role="list">
               <li><a class="sidebar-link" href="./">Overview &amp; Home</a></li>
+              <li><a class="sidebar-link" href="getting-started.html">Getting Started (5 Min)</a></li>
               <li><a class="sidebar-link" href="features.html">Features &amp; Config Guide</a></li>
               <li><a class="sidebar-link" href="automation.html">Voice, OBS &amp; Automation</a></li>
               <li><a class="sidebar-link" href="translation-guides.html">Translation Setup Guides</a></li>
@@ -195,7 +196,7 @@
           <section id="translation-services" class="card">
             <h2>4. Optional Foreign Chat Translation Services</h2>
             <p>
-              Foreign chat translation (<strong>Settings &rarr; General &amp; Audio &rarr; Enable Foreign Chat Translation</strong>) is <strong>disabled by default</strong>. When you opt in and enable translation:
+              Foreign chat translation (<strong>Settings &rarr; Translation</strong>) is <strong>disabled by default</strong>. When you opt in and enable translation:
             </p>
             <ul>
               <li><strong>Direct Client-to-Provider Requests:</strong> Translation requests are sent directly from your PC to the provider(s) you enable in <strong>Settings &rarr; Translation</strong>—never through any TownCrier server.</li>
@@ -217,7 +218,7 @@
             <h2>5. Voice Model Downloads, Update Checks &amp; Local Backups</h2>
             <ul>
               <li><strong>Neural Voice Pack Downloads:</strong> When you download an offline TTS voice model pack in TownCrier or its setup wizard, the application downloads the model archive directly from <a href="https://huggingface.co/privacy" target="_blank" rel="noopener noreferrer">Hugging Face</a> (<code>huggingface.co</code>) or <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement" target="_blank" rel="noopener noreferrer">GitHub Releases</a> (<code>github.com</code>). Once downloaded, all speech synthesis runs 100% offline.</li>
-              <li><strong>Startup Update Checks:</strong> When <em>Check for TownCrier updates on startup</em> is enabled, TownCrier makes a standard HTTPS request to the public GitHub Releases API (<code>api.github.com</code>) to check the latest version tag and SHA-256 checksums. You can disable this check at any time in <strong>Settings &rarr; General &amp; Audio</strong>.</li>
+              <li><strong>Startup Update Checks:</strong> When <em>Check for TownCrier updates on startup</em> is enabled, TownCrier makes a standard HTTPS request to the public GitHub Releases API (<code>api.github.com</code>) to check the latest version tag and SHA-256 checksums. You can disable this check at any time in <strong>Settings &rarr; General</strong>.</li>
               <li><strong>Local Data &amp; Portable <code>.zip</code> Backups:</strong> All configuration files, automatic schema snapshots, and SQLite event logs reside locally on your computer (<code>%LOCALAPPDATA%\com.github.mrpoundsign.towncrier\</code> on Windows or <code>~/.local/share/towncrier/</code> on Linux). When you click <strong>Export Backup&hellip;</strong>, TownCrier creates a local <code>.zip</code> file at the path you choose and automatically scrubs OAuth tokens, WebSocket auth tokens, and translation API keys from <code>config-backup.json</code>. TownCrier never uploads backups anywhere; you control if and with whom you share a backup file.</li>
             </ul>
           </section>
@@ -251,6 +252,7 @@
           <div>&copy; TownCrier Open Source Project. Licensed under GNU AGPLv3.</div>
           <nav aria-label="Footer">
             <a href="./">Home</a>
+            <a href="getting-started.html">Getting Started</a>
             <a href="features.html">Features &amp; Config Guide</a>
             <a href="automation.html">Voice, OBS &amp; Automation</a>
             <a href="translation-guides.html">Translation Guides</a>

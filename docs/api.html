@@ -36,6 +36,7 @@
             <div class="sidebar-heading">Documentation</div>
             <ul class="sidebar-nav" role="list">
               <li><a class="sidebar-link" href="./">Overview &amp; Home</a></li>
+              <li><a class="sidebar-link" href="getting-started.html">Getting Started (5 Min)</a></li>
               <li><a class="sidebar-link" href="features.html">Features &amp; Config Guide</a></li>
               <li><a class="sidebar-link" href="automation.html">Voice, OBS &amp; Automation</a></li>
               <li><a class="sidebar-link" href="translation-guides.html">Translation Setup Guides</a></li>
@@ -90,13 +91,16 @@
           <section id="overview" class="card">
             <span class="badge">Quick Start</span>
             <h2>1. Overview &amp; Enabling the Server</h2>
-            <div class="path-pill">Location: Settings &rarr; General &amp; Audio &rarr; OBS Overlays &amp; External
-              Control</div>
+            <div class="path-pill">Location: Settings &rarr; OBS &amp; Overlays</div>
             <p>
               TownCrier embeds a local HTTP REST, dual-mode WebSocket (JSON + binary Protocol Buffers), and Server-Sent
               Events (SSE) server that runs in-process at <code>http://127.0.0.1:8765</code>
-              (<code>ws://127.0.0.1:8765/ws</code>) by default.
+              (<code>ws://127.0.0.1:8765/ws</code>) by default (port and auth token configurable under Server &amp; Auth).
             </p>
+            <figure class="media-card">
+              <img src="screenshots/settings-obs-overlays.png" alt="TownCrier Settings OBS Overlays and External Control configuration" width="1280" height="880" loading="lazy">
+              <figcaption>Settings &rarr; OBS &amp; Overlays: toggle Overlay Server, External Control API, and OBS Subtitles Overlay, copy ready-made browser source URLs, and launch the visual Overlay Designer.</figcaption>
+            </figure>
             <h3>Server Feature Toggles</h3>
             <p>
               The listener starts automatically whenever at least one of the three independent toggles in <strong>OBS
@@ -1073,7 +1077,7 @@ curl -X POST http://127.0.0.1:8765/api/plugins/run \
                   <tr>
                     <th scope="row"><code>ttsEnabled</code></th>
                     <td><code>bool</code></td>
-                    <td>Whether the TTS subsystem is enabled in General &amp; Audio</td>
+                    <td>Whether the TTS subsystem is enabled in Settings &rarr; General</td>
                   </tr>
                   <tr>
                     <th scope="row"><code>outputMode</code></th>
@@ -1788,6 +1792,7 @@ public class CPHInline
           <div>&copy; TownCrier Open Source Project. Licensed under GNU AGPLv3.</div>
           <nav aria-label="Footer">
             <a href="./">Home</a>
+            <a href="getting-started.html">Getting Started</a>
             <a href="features.html">Features &amp; Config Guide</a>
             <a href="automation.html">Voice, OBS &amp; Automation</a>
             <a href="translation-guides.html">Translation Guides</a>

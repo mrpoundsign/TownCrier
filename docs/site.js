@@ -123,3 +123,164 @@
     });
   }
 })();
+
+// Screenshot Lightbox (<dialog> with accessible light-dismiss and top-layer transitions)
+(function () {
+  var images = document.querySelectorAll(".media-card img");
+  if (!images.length) {
+    return;
+  }
+
+  var dialog = document.createElement("dialog");
+  dialog.className = "lightbox-dialog";
+  dialog.setAttribute("closedby", "any");
+  dialog.setAttribute("aria-labelledby", "lightbox-caption");
+
+  var header = document.createElement("div");
+  header.className = "lightbox-header";
+
+  var caption = document.createElement("div");
+  caption.id = "lightbox-caption";
+  caption.className = "lightbox-caption";
+
+  var closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "lightbox-close";
+  closeBtn.textContent = "Close (Esc)";
+
+  header.appendChild(caption);
+  header.appendChild(closeBtn);
+
+  var body = document.createElement("div");
+  body.className = "lightbox-body";
+
+  var fullImg = document.createElement("img");
+  fullImg.className = "lightbox-img";
+  fullImg.alt = "";
+  fullImg.setAttribute("fetchpriority", "low");
+  body.appendChild(fullImg);
+
+  dialog.appendChild(header);
+  dialog.appendChild(body);
+  document.body.appendChild(dialog);
+
+  var canTransitionDisplayResult = null;
+  function canTransitionDisplay() {
+    if (canTransitionDisplayResult !== null) {
+      return canTransitionDisplayResult;
+    }
+    if (!CSS.supports("transition-behavior", "allow-discrete")) {
+      canTransitionDisplayResult = false;
+      return false;
+    }
+    var el = document.createElement("div");
+    el.style.cssText =
+      "position:fixed;inset:0;pointer-events:none;opacity:0;" +
+      "display:none;transition:display 0.1s allow-discrete";
+    document.body.appendChild(el);
+    el.getBoundingClientRect();
+    el.style.display = "block";
+    var hasAnim = el.getAnimations().length > 0;
+    el.remove();
+    canTransitionDisplayResult = hasAnim;
+    return hasAnim;
+  }
+
+  function supportsTopLayerExit() {
+    return typeof CSS !== "undefined" &&
+      typeof CSS.supports === "function" &&
+      CSS.supports("selector(:modal)") &&
+      canTransitionDisplay();
+  }
+
+  function closeTopLayer(targetDialog) {
+    if (!targetDialog.open) {
+      return;
+    }
+    if (supportsTopLayerExit()) {
+      targetDialog.close();
+      return;
+    }
+    targetDialog.dataset.closing = "";
+    var animations = targetDialog.getAnimations({ subtree: true });
+    if (!animations.length) {
+      delete targetDialog.dataset.closing;
+      targetDialog.close();
+      return;
+    }
+    Promise.allSettled(
+      animations.map(function (a) {
+        return a.finished;
+      })
+    ).then(function () {
+      if (targetDialog.open && "closing" in targetDialog.dataset) {
+        delete targetDialog.dataset.closing;
+        targetDialog.close();
+      }
+    });
+  }
+
+  closeBtn.addEventListener("click", function () {
+    closeTopLayer(dialog);
+  });
+
+  dialog.addEventListener("cancel", function (event) {
+    if (!supportsTopLayerExit()) {
+      event.preventDefault();
+      closeTopLayer(dialog);
+    }
+  });
+
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    dialog.addEventListener("click", function (event) {
+      if (event.target !== dialog) {
+        return;
+      }
+      var rect = dialog.getBoundingClientRect();
+      var clickedInDialog =
+        rect.top <= event.clientY &&
+        event.clientY <= rect.top + rect.height &&
+        rect.left <= event.clientX &&
+        event.clientX <= rect.left + rect.width;
+      if (!clickedInDialog) {
+        closeTopLayer(dialog);
+      }
+    });
+  }
+
+  function openLightbox(img, figureCaptionText) {
+    delete dialog.dataset.closing;
+    fullImg.src = img.currentSrc || img.src;
+    fullImg.alt = img.alt || "";
+    caption.textContent = figureCaptionText || img.alt || "Screenshot preview";
+    dialog.showModal();
+  }
+
+  images.forEach(function (img) {
+    var parent = img.parentElement;
+    if (!parent) {
+      return;
+    }
+    var figcaption = parent.querySelector("figcaption");
+    var captionText = figcaption ? figcaption.textContent.trim() : img.alt;
+
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "media-zoom-btn";
+    btn.setAttribute("aria-label", "Enlarge screenshot: " + (img.alt || "TownCrier UI"));
+
+    parent.insertBefore(btn, img);
+    btn.appendChild(img);
+
+    if (figcaption) {
+      var hint = document.createElement("span");
+      hint.className = "media-zoom-hint";
+      hint.textContent = "Click to enlarge";
+      figcaption.appendChild(hint);
+    }
+
+    btn.addEventListener("click", function () {
+      openLightbox(img, captionText);
+    });
+  });
+})();

@@ -5,7 +5,7 @@
 Audio routes directly to any selected playback device—such as a virtual audio cable, PipeWire/PulseAudio sink, or dedicated monitor output—allowing OBS Studio to capture TTS on an isolated audio track. Everything runs completely offline on your PC with zero cloud subscriptions, API keys, or character limits.
 
 <p align="center">
-  <img src="assets/screenshots/dashboard.png" alt="TownCrier Dashboard" width="800">
+  <img src="docs/screenshots/dashboard.png" alt="TownCrier Dashboard" width="800">
 </p>
 
 ---
@@ -18,21 +18,14 @@ Audio routes directly to any selected playback device—such as a virtual audio 
 - **7 Trigger Sources & 14 Sub-Action Types**: Combine Chat `!commands`, Channel Point Redemptions, Stream Alerts, Timers (`Live Only` + `Min Chat Lines`), Plugin triggers, and **PoundControl / Elgato Stream Deck** buttons with `If / Else` scene branching and Global/Session/Per-Action/Per-User SQLite variables. See the full [Voice Control, OBS & Automation Guide](https://mrpoundsign.com/TownCrier/automation.html).
 
 ### Modular Application Features & Smart TTS Output Modes
-- **Independent TTS & Logging Toggles**: Toggle **Text-to-Speech (TTS)** and **Event Logging** independently in **Settings → General & Audio**.
-- **TTS Output Modes & Auto-AFK Detection**: Switch between **Always On**, **Auto-AFK**, and **Always Off** from the Dashboard header, Settings, or global hotkey (`Ctrl+Shift+T`). In **Auto-AFK** mode, TownCrier monitors keyboard/mouse inactivity (`GetLastInputInfo`) so chat is read aloud while you step away or play on a controller, and automatically mutes & flushes pending speech the instant you touch your keyboard or mouse.
-- **Inactive TTS Alert Sounds**: Optionally play a built-in harmonic chime or custom `.wav` / `.mp3` alert sound (with 3-second cooldown protection) whenever messages arrive while TTS speech is inactive.
-- **Elgato Stream Deck Plugin & Control API**: Built-in local WebSocket (binary Protocol Buffers & JSON) and HTTP REST control server (`127.0.0.1:8765`), plus a 1-click installer for the native **Elgato Stream Deck** plugin (`com.github.mrpoundsign.towncrier.sdPlugin`) with 5 hardware actions (TTS Output Mode, Panic Mute, Queue Control, Custom Announcement, and Master Volume with Stream Deck + rotary dial support). See the [Control API Reference](https://mrpoundsign.com/TownCrier/api.html).
-- **Unified Setup Installer & Self-Updater**: Standalone `TownCrier-Setup.exe` wizard with optional voice model pre-downloading and SHA-256 verified GitHub Release self-updates.
-- **Ultra-Fast Launch (<100ms) & Near-Zero RAM**: When TTS is disabled, TownCrier skips ONNX runtime initialization and model downloads entirely, running as a lean stream monitor and event logger with ~35–45 MB baseline RAM.
-- **Dynamic UI Removal**: Disabling features cleanly removes non-applicable navigation tabs, settings sub-tabs, volume sliders, panic buttons, and queue controls rather than simply greying them out.
-- **Full Configuration Retention**: All voice assignments, audio devices, hardware presets, speech templates, platform overrides, and retention rules are retained in `config.json` when features are toggled.
-- **Portable `.zip` Backups, Selective Import & Schema Snapshots**:
-  - **Export Backup (`Export Backup…`)**: Package a versioned `towncrier-backup-YYYY-MM-DD-HHMMSS-v<version>.zip` archive containing your Configuration & Chatter Profiles (`config-backup.json` with OAuth tokens & API keys automatically scrubbed), a WAL-checkpointed snapshot of your SQLite Event Log database (`events.db`), and optionally your application log (`towncrier.log`, unchecked by default) and notes.
-  - **Selective Merge vs. Full Restore (`Import Backup…`)**: Merge specific sections (Chatter Voice Overrides, Blocked Words & Bots, Global/Platform Rules, Live Log Presets, or Translation) into your setup, or run a Full Restore (with optional preservation of your PC's local audio device, hardware preset, and file paths) and/or restore `events.db`—making it easy to move between PCs or temporarily load and test another streamer's backup before restoring your own.
-  - **Schema-Versioned Snapshots & Downgrade Protection (`Schema Snapshots…`)**: Automatically snapshots `config.YYYY-MM-DD-HHMMSS-v<schema>.json` and `events.YYYY-MM-DD-HHMMSS-v<schema>.db` before schema migrations or full restores, and offers a 1-click rollback on startup if you ever downgrade to an older TownCrier version.
+- **Independent Subsystem Toggles**: Toggle **Text-to-Speech (TTS)**, **Event Logging**, **Bot Automation**, and **Voice Detection** independently in **Settings → General**. When TTS is disabled, TownCrier skips ONNX initialization (<40 MB RAM, <100 ms launch) and hides unused audio controls cleanly while retaining your saved settings.
+- **TTS Output Modes & Auto-AFK Detection**: Switch between **Always On**, **Auto-AFK**, and **Always Off** from the Dashboard header, Settings, or global hotkey (`Ctrl+Shift+T`), with optional custom WAV/MP3 or harmonic chime alerts when speech is inactive.
+- **Elgato Stream Deck Plugin, PoundControl & Control API**: Built-in local WebSocket (binary Protocol Buffers & JSON) and HTTP REST control server (`127.0.0.1:8765`), plus a 1-click native **Elgato Stream Deck** installer and curated **PoundControl** WASM integration. See the [Control API Reference](https://mrpoundsign.com/TownCrier/api.html).
+- **Unified Setup Installer, Self-Updater & Isolated Profiles**: Standalone `TownCrier-Setup.exe` wizard with optional voice model pre-downloading and SHA-256 verified GitHub Release updates. Launch with `--config-dir <path>` (or `TOWNCRIER_CONFIG_DIR`) to run isolated profiles without touching your main setup.
+- **Portable `.zip` Backups & Schema Snapshots**: Export versioned `.zip` backups (`config-backup.json` with credentials scrubbed + WAL-checkpointed `events.db` + optional logs) in **Settings → Backups**, selectively merge or full-restore onto another PC, and rely on automatic pre-upgrade schema snapshots for 1-click rollbacks. See [Backups & Snapshots](https://mrpoundsign.com/TownCrier/features.html#backups).
 
 <p align="center">
-  <img src="assets/screenshots/general-audio-features.png" alt="TownCrier Application Features and Settings" width="750">
+  <img src="docs/screenshots/settings-general.png" alt="TownCrier Application Features and Settings" width="750">
 </p>
 
 ### Multi-Platform Stream Support
@@ -54,7 +47,7 @@ Audio routes directly to any selected playback device—such as a virtual audio 
 - **Modal Download Progress Dialog**: Seamless in-app downloads with full-window modal interaction locking, determinate progress bars (`Model X of Y`, downloaded MB / total MB, percentage), safe cancellation, and automatic multi-engine hot-reloading.
 
 <p align="center">
-  <img src="assets/screenshots/tts-hardware-presets.png" alt="TownCrier Voice Packs and Hardware Presets" width="750">
+  <img src="docs/screenshots/settings-tts-hardware.png" alt="TownCrier Voice Packs and Hardware Presets" width="750">
 </p>
 
 ### Chat Logging, Stream Sessions & Live Overlay Pop-Outs
@@ -66,7 +59,7 @@ Audio routes directly to any selected playback device—such as a virtual audio 
 - **Session-Bound Filtering**: Instantly filter live logs to the current broadcast session or isolate specific elapsed time ranges.
 
 <p align="center">
-  <img src="assets/screenshots/live-popout.png" alt="TownCrier Streamlined Live Log Pop-Out Window" width="700">
+  <img src="docs/screenshots/live-popout.png" alt="TownCrier Streamlined Live Log Pop-Out Window" width="700">
 </p>
 
 ### Search History & Local SQLite Database
@@ -84,7 +77,7 @@ Audio routes directly to any selected playback device—such as a virtual audio 
 - **Bot & Profanity Filtering**: Built-in one-click profanity filter toggle ("Block common profanity & slurs"), custom blocked words/phrases, and known stream bot filtering (`Nightbot`, `StreamElements`, `Fossabot`, `Moobot`, `Sery_Bot`, etc.) with per-viewer allow/ignore overrides.
 
 <p align="center">
-  <img src="assets/screenshots/template-help-modal.png" alt="TownCrier Stream Alert Template Variables Modal" width="700">
+  <img src="docs/screenshots/template-help-modal.png" alt="TownCrier Stream Alert Template Variables Modal" width="700">
 </p>
 
 ---
@@ -92,15 +85,15 @@ Audio routes directly to any selected playback device—such as a virtual audio 
 ## Getting Started
 
 1. **Download and Launch**:
-   - Download `TownCrier.exe` (Windows) or `towncrier` (Linux) from [Releases](https://github.com/mrpoundsign/TownCrier/releases).
-   - On first launch, TownCrier sets up the default voice pack automatically before opening the Dashboard.
+   - Download `TownCrier-Setup.exe` (or the portable binary) from [Releases](https://github.com/mrpoundsign/TownCrier/releases), or follow the [5-Minute Getting Started Guide](https://mrpoundsign.com/TownCrier/getting-started.html).
+   - Need an isolated test profile without touching your live setup? Run `TownCrier.exe --config-dir .\sandbox-profile` (or regenerate documentation screenshots cleanly from source with `./build.sh screenshots`).
 2. **Configure Audio Output**:
-   - Open **Settings → General & Audio** and select your playback device (e.g., a virtual audio cable configured as an Audio Output Capture source in OBS).
+   - Open **Settings → TTS & Audio** and select your playback device (e.g., a virtual audio cable configured as an Audio Output Capture source in OBS) and voice pack under **Settings → TTS & Hardware**.
 3. **Connect Your Stream**:
-   - In **Settings**, open the **Twitch**, **YouTube**, **TikTok**, or **Kick** sub-tab, enter your channel username or handle, and click **Enable**.
+   - In **Settings → Platforms**, open **Twitch**, **YouTube**, **TikTok**, or **Kick**, enter your channel username or connect OAuth, and click **Enable**.
    - Watch the platform connection badge in the top header illuminate when connected.
 4. **Monitor & Manage**:
-   - Use the **Dashboard** to monitor active speech, skip or pause messages, and assign custom voices to regular chatters.
+   - Use the **Dashboard** to monitor active speech, skip or pause messages, and inspect **Live Viewers**.
    - Use **Logs → Live Logs** to pop out real-time chat overlay windows or review past broadcasts in **Logs → Search History**.
 
 ---
@@ -110,6 +103,7 @@ Audio routes directly to any selected playback device—such as a virtual audio 
 TownCrier is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See [`LICENSE`](LICENSE) for the full license text and [`THIRDPARTY_NOTICES.md`](THIRDPARTY_NOTICES.md) for third-party library and model attributions.
 
 - [Official Website & Documentation](https://mrpoundsign.com/TownCrier/)
+- [Getting Started in 5 Minutes](https://mrpoundsign.com/TownCrier/getting-started.html)
 - [Features & Configuration Guide](https://mrpoundsign.com/TownCrier/features.html)
 - [Voice Control, OBS Studio & Bot Automation Guide](https://mrpoundsign.com/TownCrier/automation.html)
 - [Live Chat Translation Setup Guides](https://mrpoundsign.com/TownCrier/translation-guides.html)

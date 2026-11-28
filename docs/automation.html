@@ -33,6 +33,7 @@
             <div class="sidebar-heading">Documentation</div>
             <ul class="sidebar-nav" role="list">
               <li><a class="sidebar-link" href="./">Overview &amp; Home</a></li>
+              <li><a class="sidebar-link" href="getting-started.html">Getting Started (5 Min)</a></li>
               <li><a class="sidebar-link" href="features.html">Features &amp; Config Guide</a></li>
               <li>
                 <a class="sidebar-link" href="automation.html" aria-current="page">Voice, OBS &amp; Automation</a>
@@ -98,7 +99,7 @@
           <section id="voice-control" class="card">
             <span class="badge">Hands-Free Whisper Control</span>
             <h2>2. Offline Voice Control, Wake Word &amp; Phonetic Matching</h2>
-            <div class="path-pill">Location: Settings &rarr; General &rarr; Voice Detection &bull; Bot &rarr; Commands &amp; Voice</div>
+            <div class="path-pill">Location: Settings &rarr; General &bull; Settings &rarr; Voice &amp; Subtitles &bull; Bot &rarr; Commands &amp; Voice</div>
             <p>
               Speak naturally into your microphone while gaming or creating content to switch OBS scenes, trigger zoom animations, mute inputs, advance playlists, or post chat messages without lifting your hands off the controller or mouse.
             </p>
@@ -159,7 +160,12 @@
             <ul>
               <li><strong>Live Transcript Tester (<code>Bot &rarr; Commands &amp; Voice</code>):</strong> View real-time Whisper transcripts alongside decode latency, wake-word state (<code>waiting</code>, <code>armed</code>, <code>armed_window</code>, <code>same_utterance</code>), matched commands, and cooldown skip reasons. Type any sample phrase into the tester to dry-run or live-execute triggers immediately without speaking into your mic.</li>
               <li><strong>Response Voice Override:</strong> Pick a dedicated <strong>Response Voice</strong> and speed for voice-triggered confirmations. Any <code>Speak Text-to-Speech (TTS)</code> sub-action inside the triggered Action whose own Voice ID is left on Global automatically speaks in your configured Response Voice.</li>
+              <li><strong>Sorted Command List:</strong> Both Chat <code>!Commands</code> and Offline Voice Commands stay cleanly sorted alphabetically in <strong>Bot &rarr; Commands &amp; Voice</strong> for fast scanning on busy setups.</li>
             </ul>
+            <figure class="media-card">
+              <img src="screenshots/bot-commands-voice.png" alt="TownCrier Bot Commands and Voice tab showing sorted Whisper voice commands and wake word settings" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; Commands &amp; Voice: wake word configuration, phonetic matching, Live Transcript Tester, and alphabetically sorted Whisper voice commands.</figcaption>
+            </figure>
           </section>
 
           <!-- 3. Controlling OBS Studio -->
@@ -288,6 +294,10 @@
             <p>
               Automation isn't one-way: in <strong>Bot &rarr; Triggers &amp; Timers</strong>, add a trigger with Source set to <strong>OBS Studio Event</strong> (such as <code>CurrentProgramSceneChanged</code>, <code>StreamStateChanged</code>, <code>RecordStateChanged</code>, <code>SceneItemEnableStateChanged</code>, or <code>InputMuteStateChanged</code>). Every key inside OBS's event payload (like <code>%sceneName%</code>, <code>%outputActive%</code>, <code>%inputName%</code>, or <code>%inputMuted%</code>) is automatically injected into the Action's variables.
             </p>
+            <figure class="media-card">
+              <img src="screenshots/bot-obs.png" alt="TownCrier Bot OBS Control tab showing OBS WebSocket v5 status, live scene list, and connection controls" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; OBS Control: WebSocket v5 status, auto-reconnect, live scene/source discovery, and scene state monitoring.</figcaption>
+            </figure>
           </section>
 
           <!-- 4. All Automation Triggers -->
@@ -320,7 +330,7 @@
                   <tr>
                     <th scope="row"><strong>Platform Stream Events</strong></th>
                     <td><strong>Bot &rarr; Triggers &amp; Timers</strong></td>
-                    <td>Subscriptions, Resubs, Gift Subs, Bits, Super Chats, Raids, Follows, Channel Point Redemptions across Twitch, YouTube, Kick, and TikTok with <code>Min Amount</code> and <code>Reward Title/ID</code> filters</td>
+                    <td>Subscriptions, Resubs, Gift Subs, Bits, Bits Power-Ups, Channel Point Redemptions, Super Chats, Raids, Follows, and Gifts across Twitch, YouTube, Kick, and TikTok with <code>Min Amount</code>, <code>Reward Title/ID</code> filters, and 1-click per-trigger <strong>Test</strong> buttons</td>
                   </tr>
                   <tr>
                     <th scope="row"><strong>OBS Studio Events</strong></th>
@@ -345,6 +355,10 @@
                 </tbody>
               </table>
             </div>
+            <figure class="media-card">
+              <img src="screenshots/bot-triggers-timers.png" alt="TownCrier Bot Triggers and Timers tab showing event triggers, test buttons, and recurring timers" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; Triggers &amp; Timers: cross-platform Channel Points, Bits/Power-Ups, OBS events, per-trigger Test buttons, and activity-gated timers.</figcaption>
+            </figure>
           </section>
 
           <!-- 5. Sub-Actions, Logic & Variables -->
@@ -478,6 +492,14 @@
                 </tbody>
               </table>
             </div>
+            <figure class="media-card">
+              <img src="screenshots/bot-actions.png" alt="TownCrier Bot Actions tab with collapsible actions and Expand All or Collapse All controls" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; Actions: collapsible Action cards (collapsed by default on launch with Expand All / Collapse All controls) and ordered Sub-Actions.</figcaption>
+            </figure>
+            <figure class="media-card">
+              <img src="screenshots/bot-queues-vars.png" alt="TownCrier Bot Queues and Persistent Variables tab" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; Queues &amp; Vars: sequential vs. concurrent execution queues alongside live Global and Session SQLite variables.</figcaption>
+            </figure>
           </section>
 
           <!-- 6. Step-by-Step Practical Recipes -->
@@ -547,6 +569,7 @@ TriggerHotkeyByName
           <div>&copy; TownCrier Open Source Project. Licensed under GNU AGPLv3.</div>
           <nav aria-label="Footer">
             <a href="./">Home</a>
+            <a href="getting-started.html">Getting Started</a>
             <a href="features.html">Features &amp; Config Guide</a>
             <a href="automation.html">Voice, OBS &amp; Automation</a>
             <a href="translation-guides.html">Translation Guides</a>

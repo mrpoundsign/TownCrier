@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -41,6 +42,22 @@ func TestLocations(dir string) *Locations {
 	return &Locations{
 		configPath: filepath.Join(dir, "config.json"),
 	}
+}
+
+// CustomLocations creates an isolated configuration location inside an explicit runtime directory.
+// Unlike ProductionLocations, this is permitted in both production binaries and unit tests.
+func CustomLocations(dir string) (*Locations, error) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return nil, errors.New("custom config directory cannot be empty")
+	}
+	absDir, err := filepath.Abs(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	return &Locations{
+		configPath: filepath.Join(absDir, "config.json"),
+	}, nil
 }
 
 // MemoryLocations creates a non-persisting in-memory location for tests.
