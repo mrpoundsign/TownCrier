@@ -197,5 +197,3 @@ func TestTwitchTabSyncTTSState(t *testing.T) {
 		t.Error("expected overridesCard to be visible when TTS is enabled")
 	}
 }
-
-

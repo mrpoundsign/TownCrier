@@ -18,32 +18,32 @@ type TikTokTabView struct {
 	window  fyne.Window
 	session *app.Session
 
-	usernameEntry      *ScrollPassEntry
-	statusDot          *canvas.Image
-	statusBadge        *widget.Label
-	enableCheck        *widget.Check
-	allChatCheck       *widget.Check
-	ignorePrefixCheck  *widget.Check
-	ignorePrefixEntry  *ScrollPassEntry
-	prefixCheck        *widget.Check
-	prefixEntry        *ScrollPassEntry
-	roleGatedCheck     *widget.Check
-	roleChecks         map[string]*widget.Check
-	fanClubLevelEntry  *ScrollPassEntry
-	paidOnlyCheck      *widget.Check
-	overrides          *PlatformOverridesControl
-	connCard           *widget.Card
-	rulesCard          *widget.Card
-	notifsCard         *widget.Card
-	overridesCard      *widget.Card
-	panel              *sectionedPanel
-	notifChecks        []*widget.Check
-	notifEntries       []*ScrollPassEntry
-	notifHelpMarkers   []*templateHelpMarker
-	notifMinEntries    []*ScrollPassEntry
-	ttsEnabled         bool
-	onStatus           func(msg string)
-	initializing       bool
+	usernameEntry     *ScrollPassEntry
+	statusDot         *canvas.Image
+	statusBadge       *widget.Label
+	enableCheck       *widget.Check
+	allChatCheck      *widget.Check
+	ignorePrefixCheck *widget.Check
+	ignorePrefixEntry *ScrollPassEntry
+	prefixCheck       *widget.Check
+	prefixEntry       *ScrollPassEntry
+	roleGatedCheck    *widget.Check
+	roleChecks        map[string]*widget.Check
+	fanClubLevelEntry *ScrollPassEntry
+	paidOnlyCheck     *widget.Check
+	overrides         *PlatformOverridesControl
+	connCard          *SectionCard
+	rulesCard         *SectionCard
+	notifsCard        *SectionCard
+	overridesCard     *SectionCard
+	panel             *sectionedPanel
+	notifChecks       []*widget.Check
+	notifEntries      []*ScrollPassEntry
+	notifHelpMarkers  []*templateHelpMarker
+	notifMinEntries   []*ScrollPassEntry
+	ttsEnabled        bool
+	onStatus          func(msg string)
+	initializing      bool
 }
 
 // NewTikTokTabView creates a new TikTok tab view bound to the application session.
@@ -175,7 +175,7 @@ func (v *TikTokTabView) UpdateStatus(status string, detail string) {
 	})
 }
 
-func (v *TikTokTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *TikTokTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCard {
 	v.statusDot = newStatusDotIcon(resStatusDotSlate)
 	v.statusBadge = widget.NewLabelWithStyle("Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
@@ -223,24 +223,20 @@ func (v *TikTokTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.
 		v.UpdateStatus(status, detail)
 	})
 
-	hintLabel := widget.NewLabelWithStyle(
-		"✓ Zero-Config Mode: Enter a TikTok username or live URL (no @ required). Public WebCast chat, gifts (with 2-second combo streak debouncing), and follows work automatically with no OAuth or API key needed.",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	hintLabel := widget.NewLabel("Zero-Config Mode: Enter a TikTok username or live URL (no @ required). Public WebCast chat, gifts (with 2-second combo streak debouncing), and follows work automatically with no OAuth or API key needed.")
 	hintLabel.Wrapping = fyne.TextWrapWord
 
 	cardContent := container.NewVBox(
 		v.enableCheck,
 		container.NewBorder(nil, nil, widget.NewLabel("TikTok Username or Live URL:"), nil, v.usernameEntry),
 		newStatusIndicatorRow(v.statusDot, v.statusBadge),
-		hintLabel,
+		container.NewThemeOverride(hintLabel, &mutedTextTheme{}),
 	)
 
-	return widget.NewCard("TikTok Live Connection", "Auto-detects live WebCast streams and reads chat, gifts & follows", cardContent)
+	return NewSectionCard("TikTok Live Connection", "Auto-detects live WebCast streams and reads chat, gifts & follows", cardContent)
 }
 
-func (v *TikTokTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *TikTokTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionCard {
 	rr := pCfg.ReadRules
 
 	v.allChatCheck = widget.NewCheck("Read All Chat Messages", func(b bool) {
@@ -423,10 +419,10 @@ func (v *TikTokTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.C
 		v.paidOnlyCheck,
 	)
 
-	return widget.NewCard("Read Rules", "Control which TikTok messages are spoken aloud", cardContent)
+	return NewSectionCard("Read Rules", "Control which TikTok messages are spoken aloud", cardContent)
 }
 
-func (v *TikTokTabView) buildNotificationsCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *TikTokTabView) buildNotificationsCard(pCfg config.PlatformConfig) *SectionCard {
 	v.notifChecks = nil
 	v.notifEntries = nil
 	v.notifHelpMarkers = nil
@@ -618,10 +614,10 @@ func (v *TikTokTabView) buildNotificationsCard(pCfg config.PlatformConfig) *widg
 		notifsList.Add(container.NewBorder(nil, nil, chk, rightWidget, tmplEntry))
 	}
 
-	return widget.NewCard("Notification Events", "Spoken alert templates for TikTok Gifts, Super Fans, Follows & Shares", notifsList)
+	return NewSectionCard("Notification Events", "Spoken alert templates for TikTok Gifts, Super Fans, Follows & Shares", notifsList)
 }
 
-func (v *TikTokTabView) buildOverridesCard(_ config.PlatformConfig) *widget.Card {
+func (v *TikTokTabView) buildOverridesCard(_ config.PlatformConfig) *SectionCard {
 	v.overrides = NewPlatformOverridesControl(
 		v.window,
 		v.session,

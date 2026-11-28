@@ -3,8 +3,10 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"image/color"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -71,22 +73,46 @@ func (v *ViewersTabView) Build() fyne.CanvasObject {
 	})
 	addBtn.Importance = widget.HighImportance
 
-	topBar := container.NewBorder(nil, nil, widget.NewLabel("Search:"), addBtn, v.searchEntry)
+	topBar := container.NewBorder(nil, nil, widget.NewLabel("Search:"), nil, v.searchEntry)
 
 	v.refreshTable()
 
-	tableScroll := newPanelVScroll(v.tableList)
-	v.searchEntry.SetParentScroll(tableScroll)
-
-	content := container.NewBorder(
-		topBar,
-		nil,
-		nil,
-		nil,
-		tableScroll,
+	cfg := v.session.Config()
+	totalCount := len(cfg.Viewers)
+	allowedCount, ignoredCount := 0, 0
+	for _, vc := range cfg.Viewers {
+		if vc.Allowed {
+			allowedCount++
+		}
+		if vc.Ignored {
+			ignoredCount++
+		}
+	}
+	statsRow := container.NewGridWithColumns(3,
+		NewStatTile("Configured Overrides", strconv.Itoa(totalCount), "Chatter profiles saved", colorSkyBlue),
+		NewStatTile("Always Allowed", strconv.Itoa(allowedCount), "Bypass filter restrictions", colorSuccessGreen),
+		NewStatTile("Ignored / Muted", strconv.Itoa(ignoredCount), "Silenced from speech output", colorDangerRed),
 	)
 
-	return content
+	listCard := NewSectionCard(
+		"Chatter Voice & Moderation Overrides",
+		"Assign custom neural voices, spoken nicknames, or allow/ignore rules per viewer across linked platforms",
+		container.NewVBox(
+			topBar,
+			NewSubgroupBox(v.tableList),
+			NewCalloutBanner("Voice Priority: Viewer Override > Event Voice > Platform Override > Global Default Voice. Click Edit on any row to link multiple platform accounts.", badgeSky),
+		),
+	)
+	listCard.SetHeaderRight(addBtn)
+
+	content := container.NewVBox(
+		statsRow,
+		listCard,
+	)
+	tableScroll := newPanelVScroll(content)
+	v.searchEntry.SetParentScroll(tableScroll)
+
+	return tableScroll
 }
 
 // Refresh reloads the viewer overrides table from active session configuration.
@@ -215,10 +241,10 @@ func (v *ViewersTabView) buildViewerRow(key string, vc config.ViewerConfig) fyne
 		} else {
 			subtitle = fmt.Sprintf("Voice: %s  •  Speed: %.2fx", voiceName, mult)
 		}
-		if statusText != "" {
+		if statusText != "" && !vc.Allowed && !vc.Ignored {
 			subtitle += "  •  " + statusText
 		}
-	} else if statusText != "" {
+	} else if statusText != "" && !vc.Allowed && !vc.Ignored {
 		subtitle = statusText
 	}
 
@@ -239,13 +265,27 @@ func (v *ViewersTabView) buildViewerRow(key string, vc config.ViewerConfig) fyne
 	if vc.Nickname != "" {
 		titleObjs = append(titleObjs, widget.NewLabel(fmt.Sprintf("(Spoken as: %q)", vc.Nickname)))
 	}
+	var rowTone badgeTone
+	switch {
+	case vc.Allowed:
+		rowTone = badgeEmerald
+		titleObjs = append(titleObjs, NewBadgePill("Allowed", badgeEmerald))
+	case vc.Ignored:
+		rowTone = badgeRose
+		titleObjs = append(titleObjs, NewBadgePill("Ignored", badgeRose))
+	default:
+		rowTone = badgeSky
+		titleObjs = append(titleObjs, NewBadgePill("Custom Voice", badgeSlate))
+	}
 	titleRow := container.NewHBox(titleObjs...)
-	sub := widget.NewLabel(subtitle)
+	subTxt := canvas.NewText(subtitle, color.NRGBA{R: 0xE2, G: 0xE8, B: 0xF0, A: 0xFF})
+	subTxt.TextSize = 13
 
 	editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 		copyVC := vc
 		v.showEditDialog(key, &copyVC)
 	})
+	editBtn.Importance = widget.MediumImportance
 
 	deleteBtn := widget.NewButtonWithIcon("Delete", theme.DeleteIcon(), func() {
 		dialog.ShowConfirm("Delete Override", "Remove voice override for "+title+"?", func(ok bool) {
@@ -255,15 +295,18 @@ func (v *ViewersTabView) buildViewerRow(key string, vc config.ViewerConfig) fyne
 			v.deleteViewer(key)
 		}, v.window)
 	})
-	deleteBtn.Importance = widget.LowImportance
+	deleteBtn.Importance = widget.MediumImportance
 
-	actions := container.NewCenter(container.NewHBox(editBtn, deleteBtn))
-	info := container.NewVBox(titleRow, sub)
+	btnGap := canvas.NewRectangle(color.Transparent)
+	btnGap.SetMinSize(fyne.NewSize(10, 1))
+	actions := container.NewCenter(container.NewHBox(
+		editBtn,
+		btnGap,
+		container.NewThemeOverride(deleteBtn, &dangerButtonTheme{}),
+	))
+	info := container.NewVBox(titleRow, newPaddingBox(0, 2, 0, 0, subTxt))
 
-	return container.NewVBox(
-		container.NewPadded(container.NewBorder(nil, nil, info, actions)),
-		widget.NewSeparator(),
-	)
+	return NewAccentRowCard(container.NewBorder(nil, nil, info, actions), rowTone)
 }
 
 func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.ViewerConfig) {

@@ -45,7 +45,7 @@ const (
 type PlatformOverridesControl struct {
 	PlatformKey   string
 	PlatformTitle string
-	Card          *widget.Card
+	Card          *SectionCard
 
 	NamesSelect                   *widget.Select
 	NaturalizeSelect              *widget.Select
@@ -501,7 +501,7 @@ func (c *PlatformOverridesControl) build() {
 		makeRow(c.PlatformTitle+" Default Voice & Speed:", voiceControl),
 	)
 
-	c.Card = widget.NewCard(
+	c.Card = NewSectionCard(
 		"Chat Rules & Voice Overrides",
 		"Choose Global to inherit global settings or set an explicit override for "+c.PlatformTitle,
 		cardContent,

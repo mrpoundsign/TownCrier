@@ -292,8 +292,8 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 	}
 
 	icon.MouseOut()
-	if lv.hoverInfoLabel.Text != "" {
-		t.Errorf("expected hoverInfoLabel to clear on MouseOut, got %q", lv.hoverInfoLabel.Text)
+	if lv.hoverInfoLabel.Text != logsIconLegendText {
+		t.Errorf("expected hoverInfoLabel to restore legend on MouseOut, got %q", lv.hoverInfoLabel.Text)
 	}
 	if lv.tooltipBubble.Visible() {
 		t.Error("expected tooltipBubble to hide on MouseOut")
@@ -851,8 +851,8 @@ func TestLogsViewLatestSessionAutoSwitchAndThemeContrast(t *testing.T) {
 	if cMulti != 2 {
 		t.Fatalf("expected 2 entries when filtering by multiple sessions [s1, s2], got %d", cMulti)
 	}
-	if lv.multiSessionBtn.Text != "☑ (2)" {
-		t.Errorf("expected multiSessionBtn label '☑ (2)', got %q", lv.multiSessionBtn.Text)
+	if lv.multiSessionBtn.Text != "Multi (2)" {
+		t.Errorf("expected multiSessionBtn label 'Multi (2)', got %q", lv.multiSessionBtn.Text)
 	}
 }
 
@@ -1445,10 +1445,3 @@ func TestLogsViewTranslationToggle(t *testing.T) {
 		t.Fatal("expected IsShowingOriginalText to be false after second toggle")
 	}
 }
-
-
-
-
-
-
-

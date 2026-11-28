@@ -324,7 +324,7 @@ func (mw *MainWindow) startStartupUpdateCheck() {
 }
 
 func (mw *MainWindow) initStatusBar() {
-	mw.statusLabel = widget.NewLabelWithStyle("Ready.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+	mw.statusLabel = widget.NewLabelWithStyle("Ready.", fyne.TextAlignLeading, fyne.TextStyle{})
 	mw.statusLabel.Truncation = fyne.TextTruncateEllipsis
 
 	hk := mw.currentHotkeyLabel()
@@ -348,7 +348,9 @@ func (mw *MainWindow) initStatusBar() {
 		})
 	}
 
-	statusRow := container.NewBorder(nil, nil, nil, mw.panicBtn, mw.statusLabel)
+	statusDot := newStatusDotIcon(resStatusDotGreen)
+	statusLeft := container.NewBorder(nil, nil, newPaddingBox(2, 0, 4, 0, container.NewCenter(statusDot)), nil, mw.statusLabel)
+	statusRow := container.NewBorder(nil, nil, nil, mw.panicBtn, statusLeft)
 	mw.statusBar = container.NewStack(
 		canvas.NewRectangle(colorFooterSurface),
 		container.NewVBox(
@@ -441,21 +443,33 @@ func (mw *MainWindow) initViews() {
 	mw.twitchTab.SetStatusHandler(func(msg string) {
 		mw.SetStatus(msg)
 		mw.updatePlatformBadge("twitch", "", "")
+		if mw.settingsTab != nil {
+			mw.settingsTab.RefreshGeneralSummary()
+		}
 	})
 	mw.youtubeTab = NewYouTubeTabView(mw.Window, mw.Session)
 	mw.youtubeTab.SetStatusHandler(func(msg string) {
 		mw.SetStatus(msg)
 		mw.updatePlatformBadge("youtube", "", "")
+		if mw.settingsTab != nil {
+			mw.settingsTab.RefreshGeneralSummary()
+		}
 	})
 	mw.tiktokTab = NewTikTokTabView(mw.Window, mw.Session)
 	mw.tiktokTab.SetStatusHandler(func(msg string) {
 		mw.SetStatus(msg)
 		mw.updatePlatformBadge("tiktok", "", "")
+		if mw.settingsTab != nil {
+			mw.settingsTab.RefreshGeneralSummary()
+		}
 	})
 	mw.kickTab = NewKickTabView(mw.Window, mw.Session)
 	mw.kickTab.SetStatusHandler(func(msg string) {
 		mw.SetStatus(msg)
 		mw.updatePlatformBadge("kick", "", "")
+		if mw.settingsTab != nil {
+			mw.settingsTab.RefreshGeneralSummary()
+		}
 	})
 	mw.viewersTab = NewViewersTabView(mw.Window, mw.Session)
 	mw.viewersTab.SetStatusHandler(mw.SetStatus)
@@ -1684,7 +1698,3 @@ func (mw *MainWindow) persistWindowGeometry() {
 	mw.windowGeomMu.Unlock()
 	_ = mw.Session.SaveWindowGeometry(saveW, saveH, maximized)
 }
-
-
-
-

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
@@ -139,16 +140,22 @@ func TestBotTabViewVoiceCommandAutoEnablesAndRespectsMasterToggle(t *testing.T) 
 
 	// Enable the voice command checkbox -> auto-enables Voice Detection
 	var vcCheck *widget.Check
-	for _, obj := range view.voiceCmdsBox.Objects {
-		if row, ok := obj.(*fyne.Container); ok {
-			for _, child := range row.Objects {
-				if chk, okChk := child.(*widget.Check); okChk {
-					vcCheck = chk
-					break
-				}
+	var findVCCheck func(obj fyne.CanvasObject)
+	findVCCheck = func(obj fyne.CanvasObject) {
+		if vcCheck != nil || obj == nil {
+			return
+		}
+		if chk, ok := obj.(*widget.Check); ok {
+			vcCheck = chk
+			return
+		}
+		if c, ok := obj.(*fyne.Container); ok {
+			for _, child := range c.Objects {
+				findVCCheck(child)
 			}
 		}
 	}
+	findVCCheck(view.voiceCmdsBox)
 	require.NotNil(t, vcCheck, "expected voice command Enabled checkbox")
 	vcCheck.SetChecked(true)
 
@@ -227,7 +234,7 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 
 	// 3. summarizeSubAction resolves friendly action names, voice names, and human labels.
 	sumRun := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "run_action", TargetActionID: "act-1111111"})
-	require.Equal(t, "Run Action → Welcome Shoutout", sumRun)
+	require.Equal(t, "Run Action > Welcome Shoutout", sumRun)
 	require.NotContains(t, sumRun, "act-1111111")
 
 	sumTTS := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "speak_tts", VoiceID: "af_bella", Text: "hi"})
@@ -913,19 +920,60 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 
 	// 1. Verify actionsBox rows are alphabetically sorted (alpha Greeting, Beta Wave, Zebra Alert)
 	require.Len(t, view.actionsBox.Objects, 3)
+	var findFirstContainer func(obj fyne.CanvasObject, pred func(*fyne.Container) bool) *fyne.Container
+	findFirstContainer = func(obj fyne.CanvasObject, pred func(*fyne.Container) bool) *fyne.Container {
+		c, ok := obj.(*fyne.Container)
+		if !ok {
+			return nil
+		}
+		if pred(c) {
+			return c
+		}
+		for _, child := range c.Objects {
+			if hit := findFirstContainer(child, pred); hit != nil {
+				return hit
+			}
+		}
+		return nil
+	}
+	actionPair := func(rowObj fyne.CanvasObject) *fyne.Container {
+		return findFirstContainer(rowObj, func(c *fyne.Container) bool {
+			if len(c.Objects) != 2 {
+				return false
+			}
+			hdr, ok := c.Objects[0].(*fyne.Container)
+			if !ok || len(hdr.Objects) == 0 {
+				return false
+			}
+			btn, okB := hdr.Objects[0].(*widget.Button)
+			return okB && (btn.Text == "▸" || btn.Text == "▾")
+		})
+	}
 	actionHeaderText := func(rowObj fyne.CanvasObject) string {
-		card := rowObj.(*fyne.Container)
-		hdr := card.Objects[0].(*fyne.Container)
-		return hdr.Objects[1].(*widget.Label).Text + " " + hdr.Objects[2].(*widget.Label).Text
+		var texts []string
+		var walkTxt func(o fyne.CanvasObject)
+		walkTxt = func(o fyne.CanvasObject) {
+			switch x := o.(type) {
+			case *widget.Label:
+				texts = append(texts, x.Text)
+			case *canvas.Text:
+				texts = append(texts, x.Text)
+			case *fyne.Container:
+				for _, ch := range x.Objects {
+					walkTxt(ch)
+				}
+			}
+		}
+		hdr := actionPair(rowObj).Objects[0]
+		walkTxt(hdr)
+		return strings.Join(texts, " ")
 	}
 	actionToggleBtn := func(rowObj fyne.CanvasObject) *widget.Button {
-		card := rowObj.(*fyne.Container)
-		hdr := card.Objects[0].(*fyne.Container)
+		hdr := actionPair(rowObj).Objects[0].(*fyne.Container)
 		return hdr.Objects[0].(*widget.Button)
 	}
 	actionDetailsBox := func(rowObj fyne.CanvasObject) *fyne.Container {
-		card := rowObj.(*fyne.Container)
-		return card.Objects[1].(*fyne.Container)
+		return actionPair(rowObj).Objects[1].(*fyne.Container)
 	}
 
 	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[0]), "alpha Greeting"))
@@ -966,6 +1014,9 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 			}
 		case *widget.Card:
 			findBtns(x.Content)
+		case *SectionCard:
+			findBtns(x.HeaderRight)
+			findBtns(x.Content)
 		case *container.Scroll:
 			findBtns(x.Content)
 		case *fyne.Container:
@@ -991,12 +1042,25 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 	// 5. Verify Whisper Voice Commands are alphabetically sorted
 	require.Len(t, view.voiceCmdsBox.Objects, 3)
 	voiceRowText := func(rowObj fyne.CanvasObject) string {
-		row := rowObj.(*fyne.Container)
-		return row.Objects[0].(*widget.Label).Text
+		var first string
+		var walkLbl func(o fyne.CanvasObject)
+		walkLbl = func(o fyne.CanvasObject) {
+			if first != "" || o == nil {
+				return
+			}
+			switch x := o.(type) {
+			case *widget.Label:
+				first = x.Text
+			case *fyne.Container:
+				for _, ch := range x.Objects {
+					walkLbl(ch)
+				}
+			}
+		}
+		walkLbl(rowObj)
+		return first
 	}
 	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[0]), "alpha Voice"))
 	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[1]), "Beta Voice"))
 	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[2]), "Zebra Voice"))
 }
-
-

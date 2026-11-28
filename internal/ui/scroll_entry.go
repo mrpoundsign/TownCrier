@@ -130,6 +130,8 @@ func findEnclosingScroll(node, target fyne.CanvasObject, currentScroll fyne.Scro
 		}
 	case *widget.Card:
 		return findEnclosingScroll(co.Content, target, nextScroll)
+	case *SectionCard:
+		return findEnclosingScroll(co.Content, target, nextScroll)
 	case *container.AppTabs:
 		for _, item := range co.Items {
 			if item != nil {
@@ -268,6 +270,8 @@ func bindScrollPassEntries(node fyne.CanvasObject, scroll fyne.Scrollable) {
 		}
 	case *widget.Card:
 		bindScrollPassEntries(co.Content, scroll)
+	case *SectionCard:
+		bindScrollPassEntries(co.Content, scroll)
 	}
 }
 
@@ -305,7 +309,7 @@ func (c *scrollCatcher) MinSize() fyne.Size      { return fyne.Size{} }
 func (c *scrollCatcher) Move(p fyne.Position)    { c.pos = p }
 func (c *scrollCatcher) Position() fyne.Position { return c.pos }
 func (c *scrollCatcher) Resize(s fyne.Size)      { c.size = s }
-func (c *scrollCatcher) Size() fyne.Size          { return c.size }
+func (c *scrollCatcher) Size() fyne.Size         { return c.size }
 func (c *scrollCatcher) Hide()                   { c.hidden = true }
 func (c *scrollCatcher) Visible() bool           { return !c.hidden }
 func (c *scrollCatcher) Show()                   { c.hidden = false }

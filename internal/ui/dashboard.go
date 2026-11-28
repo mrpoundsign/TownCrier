@@ -117,7 +117,15 @@ type DashboardView struct {
 	syncingModeUI bool
 	emoteCache    *EmoteCache
 
+	speakingCard       *SectionCard
 	nowPlayingLabel    *wrappedCellLabel
+	nowHeroBox         *fyne.Container
+	nowHeroTop         *fyne.Container
+	nowSpeakerText     *canvas.Text
+	nowQuoteLabel      *wrappedCellLabel
+	nowPlatIcon        *canvas.Image
+	nowVoicePill       *fyne.Container
+	nowVoicePillText   *canvas.Text
 	queueDepthLabel    *widget.Label
 	ttsModeSelect      *widget.Select
 	ttsModeStatusDot   *canvas.Image
@@ -247,10 +255,7 @@ func (v *DashboardView) Build() fyne.CanvasObject {
 	controlsCard := v.buildControlsCard()
 	activityCard := v.buildActivityCard()
 
-	v.topSection = container.NewVBox(
-		speakingCard,
-		controlsCard,
-	)
+	v.topSection = container.NewGridWithColumns(2, speakingCard, controlsCard)
 	if !v.ttsEnabled {
 		v.topSection.Hide()
 	}
@@ -264,21 +269,56 @@ func (v *DashboardView) Build() fyne.CanvasObject {
 	)
 }
 
-func (v *DashboardView) buildSpeakingCard() *widget.Card {
+func (v *DashboardView) buildSpeakingCard() *SectionCard {
 	initialText := "Idle (No speech active)"
 	if !v.ttsEnabled {
 		initialText = "TTS Disabled"
 	}
 	v.nowPlayingLabel = newClampedWrapLabel(initialText, fyne.TextStyle{Bold: true})
 
+	v.nowPlatIcon = canvas.NewImageFromResource(resPlatformTwitch)
+	v.nowPlatIcon.FillMode = canvas.ImageFillContain
+	v.nowPlatIcon.SetMinSize(fyne.NewSize(16, 16))
+
+	v.nowSpeakerText = canvas.NewText("", colorSkySoft)
+	v.nowSpeakerText.TextStyle = fyne.TextStyle{Bold: true}
+	v.nowSpeakerText.TextSize = 16
+
+	pillFill, pillBorder, pillFg := badgeToneColors(badgeSlate)
+	pillBg := canvas.NewRectangle(pillFill)
+	pillBg.CornerRadius = 10
+	pillBg.StrokeColor = pillBorder
+	pillBg.StrokeWidth = 1
+	v.nowVoicePillText = canvas.NewText("", pillFg)
+	v.nowVoicePillText.TextStyle = fyne.TextStyle{Bold: true}
+	v.nowVoicePillText.TextSize = 12
+	v.nowVoicePill = container.NewCenter(container.NewStack(pillBg, newPaddingBox(10, 4, 10, 4, v.nowVoicePillText)))
+	v.nowVoicePill.Hide()
+
+	v.nowQuoteLabel = newClampedWrapLabel("", fyne.TextStyle{Bold: true})
+
+	v.nowHeroTop = container.NewHBox(
+		NewBadgePill("SPEAKING LIVE", badgeEmerald),
+		container.NewCenter(v.nowPlatIcon),
+		container.NewCenter(v.nowSpeakerText),
+	)
+	v.nowHeroBox = container.NewVBox(
+		v.nowHeroTop,
+		NewAccentRowCard(v.nowQuoteLabel, badgeSky),
+	)
+	v.nowHeroBox.Hide()
+
 	cardContent := container.NewVBox(
 		v.nowPlayingLabel,
+		v.nowHeroBox,
 	)
 
-	return widget.NewCard("Currently Speaking", "Active speech output", cardContent)
+	v.speakingCard = NewSectionCard("Currently Speaking", "Active speech output", cardContent)
+	v.speakingCard.SetHeaderRight(v.nowVoicePill)
+	return v.speakingCard
 }
 
-func (v *DashboardView) buildControlsCard() *widget.Card {
+func (v *DashboardView) buildControlsCard() *SectionCard {
 	q := v.session.Queue()
 	initialDepth := 0
 	isPaused := false
@@ -324,7 +364,7 @@ func (v *DashboardView) buildControlsCard() *widget.Card {
 			q.Clear()
 		}
 	})
-	v.clearBtn.Importance = widget.LowImportance
+	v.clearBtn.Importance = widget.MediumImportance
 
 	if !v.ttsEnabled {
 		v.pauseResumeBtn.Disable()
@@ -391,11 +431,12 @@ func (v *DashboardView) buildControlsCard() *widget.Card {
 	cardContent := container.NewVBox(
 		modeRow,
 		widget.NewSeparator(),
-		container.NewBorder(nil, nil, v.queueDepthLabel, nil),
 		buttonsRow,
 	)
 
-	return widget.NewCard("Queue & Playback Controls", "Manage live TTS output mode and speech queue", cardContent)
+	card := NewSectionCard("Queue & Playback Controls", "Manage live TTS output mode and speech queue", cardContent)
+	card.SetHeaderRight(container.NewThemeOverride(v.queueDepthLabel, &subtleTextTheme{}))
+	return card
 }
 
 func (v *DashboardView) isEventLoggingActive() bool {
@@ -437,7 +478,7 @@ func activityEntryToLogEntry(e ActivityEntry) eventlog.Entry {
 	}
 }
 
-func (v *DashboardView) buildActivityCard() *widget.Card {
+func (v *DashboardView) buildActivityCard() *SectionCard {
 	v.mu.Lock()
 	if v.logView == nil {
 		v.logView = NewLogsView(v.window, v.session)
@@ -464,7 +505,8 @@ func (v *DashboardView) buildActivityCard() *widget.Card {
 		}
 	}
 
-	return widget.NewCard("Live Activity Feed", "Recent chatter messages and stream alerts", newWidthClampContainer(logContent))
+	card := NewSectionCard("Live Activity Feed", "Recent chatter messages and stream alerts", newWidthClampContainer(logContent))
+	return card
 }
 
 // SetTabActive notifies DashboardView whether its tab is currently visible in the main window.
@@ -821,14 +863,18 @@ func (v *DashboardView) SyncQueueState(paused, panicked bool) {
 		idle := current == nil
 		switch {
 		case panicked:
+			v.setSpeakingHeroVisible(false)
 			v.nowPlayingLabel.SetText("PANIC MUTE ACTIVE — All TTS Silenced (Click Unmute or press Esc to resume)")
 		case paused && idle:
+			v.setSpeakingHeroVisible(false)
 			v.nowPlayingLabel.SetText("Speech Paused")
 		case micPaused && idle:
+			v.setSpeakingHeroVisible(false)
 			v.nowPlayingLabel.SetText("Speech Paused (Mic Active)")
 		case !idle:
-			v.nowPlayingLabel.SetText(v.formatSpeakingText(current))
+			v.updateCurrentlySpeaking(current)
 		default:
+			v.setSpeakingHeroVisible(false)
 			v.nowPlayingLabel.SetText("Idle (No speech active)")
 		}
 	}
@@ -853,6 +899,41 @@ func (v *DashboardView) formatSpeakingText(item *queue.Item) string {
 		prefix, speaker, item.Text, cleanVoiceDisplayName(item.VoiceID), item.Speed)
 }
 
+func (v *DashboardView) setSpeakingHeroVisible(visible bool) {
+	if v.nowPlayingLabel != nil {
+		if visible {
+			v.nowPlayingLabel.Hide()
+		} else {
+			v.nowPlayingLabel.Show()
+		}
+	}
+	if v.nowVoicePill != nil {
+		if visible {
+			v.nowVoicePill.Show()
+		} else {
+			v.nowVoicePill.Hide()
+		}
+		v.nowVoicePill.Refresh()
+	}
+	if v.nowHeroTop != nil {
+		v.nowHeroTop.Refresh()
+	}
+	if v.nowHeroBox != nil {
+		if visible {
+			v.nowHeroBox.Show()
+		} else {
+			v.nowHeroBox.Hide()
+		}
+		v.nowHeroBox.Refresh()
+	}
+	if v.speakingCard != nil {
+		v.speakingCard.Refresh()
+	}
+	if v.topSection != nil {
+		v.topSection.Refresh()
+	}
+}
+
 func (v *DashboardView) updateCurrentlySpeaking(item *queue.Item) {
 	if !v.ttsEnabled || v.nowPlayingLabel == nil || item == nil {
 		return
@@ -861,12 +942,39 @@ func (v *DashboardView) updateCurrentlySpeaking(item *queue.Item) {
 		return
 	}
 	v.nowPlayingLabel.SetText(v.formatSpeakingText(item))
+	if v.nowHeroBox != nil {
+		speaker := "Unknown"
+		plat := ""
+		if item.Event != nil {
+			if item.Event.UserName != "" {
+				speaker = item.Event.UserName
+			}
+			plat = item.Event.Platform
+		}
+		if v.nowPlatIcon != nil {
+			v.nowPlatIcon.Resource = platformIconResource(plat)
+			v.nowPlatIcon.Refresh()
+		}
+		if v.nowSpeakerText != nil {
+			v.nowSpeakerText.Text = speaker
+			v.nowSpeakerText.Refresh()
+		}
+		if v.nowQuoteLabel != nil {
+			v.nowQuoteLabel.SetText(fmt.Sprintf("%q", item.Text))
+		}
+		if v.nowVoicePillText != nil {
+			v.nowVoicePillText.Text = fmt.Sprintf("%s • %.2fx", cleanVoiceDisplayName(item.VoiceID), item.Speed)
+			v.nowVoicePillText.Refresh()
+		}
+		v.setSpeakingHeroVisible(true)
+	}
 }
 
 func (v *DashboardView) updateFinishedSpeaking(item *queue.Item) {
 	if !v.ttsEnabled || v.nowPlayingLabel == nil {
 		return
 	}
+	v.setSpeakingHeroVisible(false)
 	if v.session != nil && v.session.IsPanicked() {
 		v.nowPlayingLabel.SetText("PANIC MUTE ACTIVE — All TTS Silenced (Click Unmute or press Esc to resume)")
 		return

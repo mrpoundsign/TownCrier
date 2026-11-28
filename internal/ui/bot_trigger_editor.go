@@ -19,20 +19,20 @@ import (
 )
 
 type pluginTriggerChoices struct {
-	Options  []string
-	OptToID  map[string]string
-	IDToOpt  map[string]string
+	Options []string
+	OptToID map[string]string
+	IDToOpt map[string]string
 }
 
 // botTriggerEditor builds and manages the dynamic Bot Automation Event Trigger dialog form.
 type botTriggerEditor struct {
-	win        fyne.Window
-	session    *app.Session
-	onStatus   func(string)
-	ctx        context.Context
-	cancel     context.CancelFunc
-	actToID    map[string]string
-	idToAct    map[string]string
+	win         fyne.Window
+	session     *app.Session
+	onStatus    func(string)
+	ctx         context.Context
+	cancel      context.CancelFunc
+	actToID     map[string]string
+	idToAct     map[string]string
 	plugChoices pluginTriggerChoices
 
 	mu                   sync.RWMutex

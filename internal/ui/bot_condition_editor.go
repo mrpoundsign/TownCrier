@@ -39,13 +39,13 @@ type botConditionEditor struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 
-	mu         sync.RWMutex
-	obsScenes  []string
-	syncing    bool
-	scenesGen  atomic.Uint64
-	actToID    map[string]string
-	idToAct    map[string]string
-	actLabels  []string
+	mu        sync.RWMutex
+	obsScenes []string
+	syncing   bool
+	scenesGen atomic.Uint64
+	actToID   map[string]string
+	idToAct   map[string]string
+	actLabels []string
 
 	lhsEntry      *widget.SelectEntry
 	opSelect      *widget.Select

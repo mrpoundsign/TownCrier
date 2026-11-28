@@ -9,6 +9,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
@@ -541,10 +542,10 @@ type hoverIconWidget struct {
 }
 
 var (
-	_ fyne.Widget       = (*hoverIconWidget)(nil)
-	_ desktop.Hoverable = (*hoverIconWidget)(nil)
+	_ fyne.Widget        = (*hoverIconWidget)(nil)
+	_ desktop.Hoverable  = (*hoverIconWidget)(nil)
 	_ desktop.Cursorable = (*hoverIconWidget)(nil)
-	_ fyne.Tappable     = (*hoverIconWidget)(nil)
+	_ fyne.Tappable      = (*hoverIconWidget)(nil)
 )
 
 func (v *LogsView) newHoverIcon(res fyne.Resource, size fyne.Size, tooltip string, onTap func()) *hoverIconWidget {
@@ -628,6 +629,63 @@ func (r *hoverIconRenderer) Refresh() {
 	r.img.Refresh()
 }
 
+type hoverStatusPillWidget struct {
+	widget.BaseWidget
+	pill    fyne.CanvasObject
+	tooltip string
+	onHover func(obj fyne.CanvasObject, tip string, hovered bool)
+	onTap   func()
+}
+
+var (
+	_ fyne.Widget        = (*hoverStatusPillWidget)(nil)
+	_ desktop.Hoverable  = (*hoverStatusPillWidget)(nil)
+	_ desktop.Cursorable = (*hoverStatusPillWidget)(nil)
+	_ fyne.Tappable      = (*hoverStatusPillWidget)(nil)
+)
+
+func (v *LogsView) newHoverStatusPill(label string, tone badgeTone, tooltip string, onTap func()) *hoverStatusPillWidget {
+	w := &hoverStatusPillWidget{
+		pill:    NewBadgePill(label, tone),
+		tooltip: tooltip,
+		onHover: v.showTooltipForObject,
+		onTap:   onTap,
+	}
+	w.ExtendBaseWidget(w)
+	return w
+}
+
+func (w *hoverStatusPillWidget) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(w.pill)
+}
+
+func (w *hoverStatusPillWidget) MouseIn(*desktop.MouseEvent) {
+	if w.onHover != nil && w.tooltip != "" {
+		w.onHover(w, w.tooltip, true)
+	}
+}
+
+func (w *hoverStatusPillWidget) MouseMoved(*desktop.MouseEvent) {}
+
+func (w *hoverStatusPillWidget) MouseOut() {
+	if w.onHover != nil {
+		w.onHover(w, "", false)
+	}
+}
+
+func (w *hoverStatusPillWidget) Cursor() desktop.Cursor {
+	if w.onTap != nil {
+		return desktop.PointerCursor
+	}
+	return desktop.DefaultCursor
+}
+
+func (w *hoverStatusPillWidget) Tapped(*fyne.PointEvent) {
+	if w.onTap != nil {
+		w.onTap()
+	}
+}
+
 // hoverCellLabel is a single-line truncated table cell label that displays a tooltip on mouse hover
 // without expanding its minimum width to the full un-truncated text length.
 // When onTap is non-nil, it displays a pointer cursor, underlines on hover, and executes onTap on click.
@@ -652,6 +710,74 @@ func (v *LogsView) newHoverCellLabel(text, tooltip string, style fyne.TextStyle)
 	return v.newClickableHoverCellLabel(text, tooltip, style, nil)
 }
 
+func (v *LogsView) newClickableWrappedUserLabel(text, tooltip string, style fyne.TextStyle, onTap func()) *hoverCellLabel {
+	l := &hoverCellLabel{
+		tooltip:   tooltip,
+		onHover:   v.showTooltipForObject,
+		onTap:     onTap,
+		baseStyle: style,
+	}
+	l.Text = text
+	l.TextStyle = style
+	l.Wrapping = fyne.TextWrapOff
+	l.Truncation = fyne.TextTruncateEllipsis
+	l.ExtendBaseWidget(l)
+	return l
+}
+
+// userBadgeCellLayout pins the username at x=0 across every row while positioning role/event badges
+// immediately after the username's rendered text width.
+type userBadgeCellLayout struct {
+	scale float32
+}
+
+func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	if len(objects) == 0 || objects[0] == nil {
+		return
+	}
+	userLbl := objects[0]
+	var badgeObj fyne.CanvasObject
+	var badgeSz fyne.Size
+	if len(objects) > 1 && objects[1] != nil && objects[1].Visible() {
+		badgeObj = objects[1]
+		badgeSz = badgeObj.MinSize()
+	}
+	maxLblW := size.Width
+	if badgeObj != nil {
+		maxLblW = max(size.Width-badgeSz.Width-6, 40)
+	}
+	s := l.scale
+	if s <= 0 {
+		s = 1.0
+	}
+	var naturalW float32
+	if hc, ok := userLbl.(*hoverCellLabel); ok {
+		naturalW = fyne.MeasureText(hc.Text, theme.TextSize()*s, hc.TextStyle).Width + 2*theme.InnerPadding()*s + 2
+	} else {
+		naturalW = userLbl.MinSize().Width
+	}
+	lblW := min(naturalW, maxLblW)
+	userLbl.Move(fyne.NewPos(0, 0))
+	userLbl.Resize(fyne.NewSize(lblW, size.Height))
+	if badgeObj != nil {
+		badgeY := max((size.Height-badgeSz.Height)/2, 0)
+		badgeObj.Move(fyne.NewPos(lblW+6, badgeY))
+		badgeObj.Resize(badgeSz)
+	}
+}
+
+func (l *userBadgeCellLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	var w, h float32
+	for _, obj := range objects {
+		if obj != nil && obj.Visible() {
+			ms := obj.MinSize()
+			w += ms.Width
+			h = max(h, ms.Height)
+		}
+	}
+	return fyne.NewSize(min(w, 120), h)
+}
+
 func (v *LogsView) newClickableHoverCellLabel(text, tooltip string, style fyne.TextStyle, onTap func()) *hoverCellLabel {
 	l := &hoverCellLabel{
 		tooltip:   tooltip,
@@ -671,6 +797,7 @@ func (v *LogsView) newTimeCellLabel(text, tooltip string) *hoverCellLabel {
 		tooltip:   tooltip,
 		onHover:   v.showTooltipForObject,
 		baseStyle: fyne.TextStyle{Monospace: true},
+		fullWidth: true,
 	}
 	l.Text = text
 	l.TextStyle = l.baseStyle
@@ -793,15 +920,15 @@ type logTableLayout struct {
 }
 
 const (
-	colWidthTime       float32 = 84
-	colWidthService    float32 = 34
-	colWidthUser       float32 = 185
-	colWidthUserCompact float32 = 156
-	colWidthTTSStatus  float32 = 76  // Collapsed [Filter] [Spoken] [Voice] HBox
-	colWidthModControl float32 = 104 // [Delete] [Timeout] [Ban] [Mute TTS] HBox
-	colGap             float32 = 6
-	colRightPad        float32 = 10
-	rowMinHeight       float32 = 30
+	colWidthTime        float32 = 76
+	colWidthService     float32 = 30
+	colWidthUser        float32 = 264
+	colWidthUserCompact float32 = 164
+	colWidthTTSStatus   float32 = 96  // Collapsed [Filter] [Spoken] [Voice] HBox
+	colWidthModControl  float32 = 112 // [Delete] [Timeout] [Ban] [Mute TTS] HBox
+	colGap              float32 = 10
+	colRightPad         float32 = 10
+	rowMinHeight        float32 = 30
 )
 
 func effectiveUserColWidth(totalWidth, scale float32) float32 {
@@ -893,12 +1020,19 @@ func (l *logTableLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 	} else if l.getWidth != nil {
 		totalW = l.getWidth()
 	}
+	userW := effectiveUserColWidth(totalW, s)
 	msgW := computeMsgColWidth(totalW, s)
 
 	if l.cachedMsgW == msgW && l.cachedMinScale == s && l.cachedMin.Height > 0 {
 		return l.cachedMin
 	}
 
+	if len(objects) >= 3 && objects[2] != nil {
+		cur := objects[2].Size()
+		if cur.Width != userW {
+			objects[2].Resize(fyne.NewSize(userW, cur.Height))
+		}
+	}
 	if len(objects) >= 4 && objects[3] != nil {
 		cur := objects[3].Size()
 		if cur.Width != msgW {
@@ -923,30 +1057,53 @@ func (l *logTableLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 	return l.cachedMin
 }
 
-// ttsStatusIcons builds the collapsed 3-icon HBox for the "TTS Status" column:
-// [0] Filter Passed/Blocked | [1] Spoken/Queue Fate | [2] Voice Assignment (clickable)
+// ttsStatusIcons builds a single self-explanatory status pill for the "TTS Status" column
+// with a combined filter + delivery + voice hover tooltip and click-to-assign-voice action.
 func (v *LogsView) ttsStatusIcons(e eventlog.Entry) *fyne.Container {
-	s := v.chatScaleFactor()
-	iconSz := fyne.NewSize(20*s, 20*s)
+	_, filterTip := filterStatusIconAndTip(e)
+	_, spokenTip := spokenStatusIconAndTip(e)
+	_, voiceTip := voiceStatusIconAndTip(e)
 
-	filterRes, filterTip := filterStatusIconAndTip(e)
-	spokenRes, spokenTip := spokenStatusIconAndTip(e)
-	voiceRes, voiceTip := voiceStatusIconAndTip(e)
+	label := "Spoken"
+	tone := badgeEmerald
+	switch e.Outcome {
+	case eventlog.OutcomeQueued:
+		label = "Queued"
+		tone = badgeSky
+	case eventlog.OutcomeDroppedPanic, eventlog.OutcomeDroppedModeration:
+		label = "Muted"
+		tone = badgeRose
+	case eventlog.OutcomeDroppedStale,
+		eventlog.OutcomeSkipped,
+		eventlog.OutcomeErrorTTS,
+		eventlog.OutcomeTTSDisabled,
+		eventlog.OutcomeDroppedBot,
+		eventlog.OutcomeDroppedBotCommand,
+		eventlog.OutcomeDroppedReadRules,
+		eventlog.OutcomeDroppedDisabled,
+		eventlog.OutcomeDroppedThreshold,
+		eventlog.OutcomeDroppedSanitized:
+		label = "Filtered"
+		tone = badgeSlate
+	default:
+		if !e.PassedFilters {
+			label = "Filtered"
+			tone = badgeSlate
+		}
+	}
 
+	tip := filterTip + "  •  " + spokenTip + "  •  " + voiceTip
 	var onVoiceTap func()
 	if e.UserName != "" && e.Kind != "moderation" {
 		plat := e.Platform
 		uName := e.UserName
+		tip += " (Click to assign voice)"
 		onVoiceTap = func() {
 			v.showAssignVoiceDialog(plat, uName)
 		}
 	}
 
-	return container.NewCenter(container.NewHBox(
-		v.newHoverIcon(filterRes, iconSz, filterTip, nil),
-		v.newHoverIcon(spokenRes, iconSz, spokenTip, nil),
-		v.newHoverIcon(voiceRes, iconSz, voiceTip, onVoiceTap),
-	))
+	return container.NewCenter(v.newHoverStatusPill(label, tone, tip, onVoiceTap))
 }
 
 // modControlIcons builds the compact 20x20 vector icon buttons for a chat row:

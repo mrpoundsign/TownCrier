@@ -9,73 +9,119 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-const sectionRailWidth float32 = 175
-
 // panelSection pairs a human-readable quick-jump label with a target CanvasObject inside a scrollable panel.
 type panelSection struct {
 	Label  string
 	Target fyne.CanvasObject
 }
 
-// sectionedPanel pairs a width-clamped vertical scroll container on the left with a
-// synchronized "Sections" quick-jump rail on the right.
+// sectionedPanel pairs a compact top section jump bar with a width-clamped vertical scroll container.
 type sectionedPanel struct {
-	root      *fyne.Container
-	scroll    *container.Scroll
-	railWrap  *fyne.Container
-	railBox   *fyne.Container
-	sections  []panelSection
-	buttons   []*widget.Button
-	activeIdx int
+	root       *fyne.Container
+	scroll     *container.Scroll
+	railWrap   *fyne.Container
+	railBox    *fyne.Container
+	pageHolder *fyne.Container
+	sections   []panelSection
+	buttons    []*widget.Button
+	accentBars []*canvas.Rectangle
+	rowWraps   []fyne.CanvasObject
+	activeIdx  int
+	paged      bool
 }
 
 // newSectionedPanelVScroll wraps content in a width-clamped vertical scroll container paired with
-// a right-hand quick-jump section rail that scrolls directly to visible sections.
+// a pinned horizontal quick-jump section bar that scrolls directly to visible sections.
 func newSectionedPanelVScroll(content fyne.CanvasObject, sections []panelSection) *sectionedPanel {
-	scroll := newPanelVScroll(content)
-	railBox := container.NewVBox()
+	return buildSectionedPanel(content, sections, false)
+}
+
+// newPagedSectionPanel renders one section/page at a time under a sleek top segmented view bar
+// so tall Settings tabs fit cleanly inside a single viewport without bottom scroll slicing.
+func newPagedSectionPanel(sections []panelSection) *sectionedPanel {
+	return buildSectionedPanel(nil, sections, true)
+}
+
+func buildSectionedPanel(content fyne.CanvasObject, sections []panelSection, paged bool) *sectionedPanel {
+	var pageHolder *fyne.Container
+	scrollContent := content
+	if paged {
+		pageHolder = container.NewVBox()
+		scrollContent = pageHolder
+	}
+	scroll := newPanelVScroll(scrollContent)
+	railBox := container.NewHBox()
 	buttons := make([]*widget.Button, len(sections))
+	accentBars := make([]*canvas.Rectangle, len(sections))
+	rowWraps := make([]fyne.CanvasObject, len(sections))
 
 	sp := &sectionedPanel{
-		scroll:    scroll,
-		railBox:   railBox,
-		sections:  sections,
-		buttons:   buttons,
-		activeIdx: -1,
+		scroll:     scroll,
+		railBox:    railBox,
+		pageHolder: pageHolder,
+		sections:   sections,
+		buttons:    buttons,
+		accentBars: accentBars,
+		rowWraps:   rowWraps,
+		activeIdx:  -1,
+		paged:      paged,
 	}
 
 	for i, sec := range sections {
 		idx := i
+		bar := canvas.NewRectangle(color.Transparent)
+		bar.SetMinSize(fyne.NewSize(16, 2))
+		bar.CornerRadius = 1
+
 		btn := widget.NewButton(sec.Label, func() {
 			sp.ScrollTo(idx)
 		})
-		btn.Alignment = widget.ButtonAlignLeading
 		btn.Importance = widget.LowImportance
 		buttons[i] = btn
-		railBox.Add(btn)
+		accentBars[i] = bar
+
+		row := container.NewBorder(nil, bar, nil, nil, btn)
+		rowWraps[i] = row
+		railBox.Add(row)
 	}
 
 	scroll.OnScrolled = func(pos fyne.Position) {
-		sp.syncActiveFromScroll(pos.Y)
+		if !sp.paged {
+			sp.syncActiveFromScroll(pos.Y)
+		}
 	}
 
-	hdr := widget.NewLabelWithStyle("Sections", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	railInner := container.NewVBox(
-		hdr,
-		widget.NewSeparator(),
-		railBox,
-	)
-	railScroll := container.NewVScroll(container.NewPadded(railInner))
+	if paged {
+		railContent := container.NewThemeOverride(railBox, &sectionRailTheme{})
+		capsuleBg := canvas.NewRectangle(colorSubgroupSurface)
+		capsuleBg.CornerRadius = 8
+		capsuleBg.StrokeColor = colorCardBorder
+		capsuleBg.StrokeWidth = 1
+		capsule := container.NewStack(capsuleBg, newPaddingBox(4, 2, 4, 2, railContent))
 
-	widthSpacer := canvas.NewRectangle(color.Transparent)
-	widthSpacer.SetMinSize(fyne.NewSize(sectionRailWidth, 1))
+		saveDot := canvas.NewRectangle(colorSuccessGreen)
+		saveDot.CornerRadius = 3
+		saveDot.SetMinSize(fyne.NewSize(6, 6))
+		saveLbl := canvas.NewText("Changes save automatically", color.NRGBA{R: 0xD6, G: 0xE2, B: 0xEE, A: 0xFF})
+		saveLbl.TextSize = 13
+		autoSaveRow := container.NewHBox(container.NewCenter(saveDot), container.NewCenter(saveLbl))
 
-	bg := canvas.NewRectangle(colorSlateSurface)
-	divider := canvas.NewRectangle(colorSlateBorder)
-	divider.SetMinSize(fyne.NewSize(1, 1))
-
-	railBody := container.NewStack(bg, widthSpacer, railScroll)
-	sp.railWrap = container.NewBorder(nil, nil, divider, nil, railBody)
+		sp.railWrap = container.NewStack(newPaddingBox(8, 6, 12, 4, container.NewBorder(nil, nil, capsule, autoSaveRow)))
+	} else {
+		hdr := canvas.NewText("JUMP TO:", colorSkySoft)
+		hdr.TextStyle = fyne.TextStyle{Bold: true}
+		hdr.TextSize = 11.5
+		railContent := container.NewHBox(
+			container.NewCenter(hdr),
+			container.NewThemeOverride(railBox, &sectionRailTheme{}),
+		)
+		railInner := newPaddingBox(12, 6, 12, 6, railContent)
+		bg := canvas.NewRectangle(color.NRGBA{R: 0x11, G: 0x19, B: 0x2A, A: 0xFF})
+		divider := canvas.NewRectangle(colorCardHeaderSep)
+		divider.SetMinSize(fyne.NewSize(1, 1))
+		barBody := container.NewStack(bg, railInner)
+		sp.railWrap = container.NewBorder(nil, divider, nil, nil, barBody)
+	}
 	sp.root = container.New(&sectionedPanelLayout{
 		scroll:   scroll,
 		railWrap: sp.railWrap,
@@ -96,20 +142,18 @@ func (l *sectionedPanelLayout) Layout(_ []fyne.CanvasObject, size fyne.Size) {
 	if l.scroll == nil {
 		return
 	}
-	railW := float32(0)
+	barH := float32(0)
 	if l.railWrap != nil && l.railWrap.Visible() {
-		railW = max(sectionRailWidth, l.railWrap.MinSize().Width)
-		if railW > size.Width {
-			railW = size.Width
+		barH = l.railWrap.MinSize().Height
+		if barH > size.Height {
+			barH = size.Height
 		}
+		l.railWrap.Move(fyne.NewPos(0, 0))
+		l.railWrap.Resize(fyne.NewSize(size.Width, barH))
 	}
-	scrollW := max(float32(0), size.Width-railW)
-	l.scroll.Move(fyne.NewPos(0, 0))
-	l.scroll.Resize(fyne.NewSize(scrollW, size.Height))
-	if l.railWrap != nil && l.railWrap.Visible() {
-		l.railWrap.Move(fyne.NewPos(scrollW, 0))
-		l.railWrap.Resize(fyne.NewSize(railW, size.Height))
-	}
+	scrollH := max(float32(0), size.Height-barH)
+	l.scroll.Move(fyne.NewPos(0, barH))
+	l.scroll.Resize(fyne.NewSize(size.Width, scrollH))
 }
 
 func (l *sectionedPanelLayout) MinSize(_ []fyne.CanvasObject) fyne.Size {
@@ -121,8 +165,8 @@ func (l *sectionedPanelLayout) MinSize(_ []fyne.CanvasObject) fyne.Size {
 	}
 	if l.railWrap != nil && l.railWrap.Visible() {
 		rms := l.railWrap.MinSize()
-		minW += rms.Width
-		minH = max(minH, rms.Height)
+		minW = max(minW, rms.Width)
+		minH += rms.Height
 	}
 	clampW := l.minWidth
 	if clampW <= 0 {
@@ -150,9 +194,9 @@ func (sp *sectionedPanel) Scroll() *container.Scroll {
 	return sp.scroll
 }
 
-// ScrollTo scrolls the left pane so the section at idx sits at the top of the viewport.
+// ScrollTo scrolls the left pane (or activates the target page when paged) so the section at idx sits at the top.
 func (sp *sectionedPanel) ScrollTo(idx int) {
-	if sp == nil || sp.scroll == nil || sp.scroll.Content == nil {
+	if sp == nil || sp.scroll == nil {
 		return
 	}
 	if idx < 0 || idx >= len(sp.sections) {
@@ -163,6 +207,20 @@ func (sp *sectionedPanel) ScrollTo(idx int) {
 		return
 	}
 
+	if sp.paged {
+		if sp.pageHolder != nil && sec.Target != nil {
+			sp.pageHolder.Objects = []fyne.CanvasObject{sec.Target}
+			sp.pageHolder.Refresh()
+		}
+		sp.scroll.Offset = fyne.NewPos(0, 0)
+		sp.scroll.Refresh()
+		sp.setActiveIndex(idx)
+		return
+	}
+
+	if sp.scroll.Content == nil {
+		return
+	}
 	targetY, ok := findTargetYOffset(sp.scroll.Content, sec.Target)
 	if !ok {
 		return
@@ -203,6 +261,13 @@ func (sp *sectionedPanel) SyncVisibility() {
 				btn.Hide()
 			}
 		}
+		if i < len(sp.rowWraps) && sp.rowWraps[i] != nil {
+			if vis {
+				sp.rowWraps[i].Show()
+			} else {
+				sp.rowWraps[i].Hide()
+			}
+		}
 		if vis {
 			visibleCount++
 			if firstVisible < 0 {
@@ -222,7 +287,23 @@ func (sp *sectionedPanel) SyncVisibility() {
 		}
 	}
 
-	if !activeStillVisible {
+	if sp.paged {
+		targetIdx := sp.activeIdx
+		if !activeStillVisible || targetIdx < 0 {
+			targetIdx = firstVisible
+		}
+		if targetIdx >= 0 && targetIdx < len(sp.sections) {
+			if sp.pageHolder != nil && sp.sections[targetIdx].Target != nil {
+				sp.pageHolder.Objects = []fyne.CanvasObject{sp.sections[targetIdx].Target}
+				sp.pageHolder.Refresh()
+			}
+			sp.setActiveIndex(targetIdx)
+		} else if sp.pageHolder != nil {
+			sp.pageHolder.Objects = nil
+			sp.pageHolder.Refresh()
+			sp.setActiveIndex(-1)
+		}
+	} else if !activeStillVisible {
 		sp.setActiveIndex(firstVisible)
 	}
 	if sp.railBox != nil {
@@ -265,12 +346,18 @@ func (sp *sectionedPanel) setActiveIndex(idx int) {
 			continue
 		}
 		want := widget.LowImportance
+		barCol := color.Color(color.Transparent)
 		if i == idx {
 			want = widget.HighImportance
+			barCol = colorSkyBlue
 		}
 		if btn.Importance != want {
 			btn.Importance = want
 			btn.Refresh()
+		}
+		if i < len(sp.accentBars) && sp.accentBars[i] != nil && sp.accentBars[i].FillColor != barCol {
+			sp.accentBars[i].FillColor = barCol
+			sp.accentBars[i].Refresh()
 		}
 	}
 }
@@ -279,7 +366,7 @@ func (sp *sectionedPanel) isSectionVisible(sec panelSection) bool {
 	if sp == nil || sec.Target == nil || !sec.Target.Visible() {
 		return false
 	}
-	if sp.scroll == nil || sp.scroll.Content == nil {
+	if sp.paged || sp.scroll == nil || sp.scroll.Content == nil {
 		return sec.Target.Visible()
 	}
 	_, ok := findTargetYOffset(sp.scroll.Content, sec.Target)
@@ -317,6 +404,16 @@ func walkTargetYOffset(node, target fyne.CanvasObject, accumY float32) (float32,
 			}
 		}
 	case *widget.Card:
+		if co.Content != nil && co.Content.Visible() {
+			nextY := accumY + co.Content.Position().Y
+			if co.Content == target {
+				return nextY, true
+			}
+			if y, ok := walkTargetYOffset(co.Content, target, nextY); ok {
+				return y, true
+			}
+		}
+	case *SectionCard:
 		if co.Content != nil && co.Content.Visible() {
 			nextY := accumY + co.Content.Position().Y
 			if co.Content == target {

@@ -649,7 +649,7 @@ func (v *SettingsView) syncVoiceSubtitlesControlsFromConfig() {
 	v.refreshVoiceSubtitleModelStatus()
 }
 
-func (v *SettingsView) buildVoiceDetectionCard() *widget.Card {
+func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	v.updateConfig(func(c *config.Config) {
 		config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
 	})
@@ -689,11 +689,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *widget.Card {
 	})
 	v.refreshCaptureDeviceList()
 
-	v.vsMicLevelBar = widget.NewProgressBar()
-	v.vsMicLevelBar.Min = 0.0
-	v.vsMicLevelBar.Max = 1.0
-	v.vsMicLevelBar.SetValue(0.0)
-	v.vsMicLevelBar.TextFormatter = func() string { return "" }
+	v.vsMicLevelBar = NewLevelMeter()
 
 	v.vsSTTStatusDot = newStatusDotIcon(resStatusDotSlate)
 	v.vsSTTStatusLabel = widget.NewLabel("Idle")
@@ -1002,23 +998,20 @@ func (v *SettingsView) buildVoiceDetectionCard() *widget.Card {
 	v.vsAddSpokenBtn.Importance = widget.HighImportance
 	v.vsRefreshSpokenList()
 
-	spokenDesc := widget.NewLabelWithStyle(
-		"Select all languages you may speak on stream (supports bilingual and mixed-language / code-switching speech). If 1 language is listed, Whisper locks to it; if 2+ are listed, Whisper auto-detects per phrase.",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	spokenDesc := widget.NewLabel("Languages you may speak on stream: 1 language locks Whisper to it; 2+ enables per-phrase auto-detection.")
 	spokenDesc.Wrapping = fyne.TextWrapWord
 
 	v.vdConsumersLabel = widget.NewLabel("")
 	v.vdConsumersLabel.Wrapping = fyne.TextWrapWord
 
-	sttCard := widget.NewCard(
+	sttCard := NewSectionCard(
 		"Voice Detection (Microphone, Silero VAD & Whisper GPU / iGPU / CPU)",
 		"100% local speech-to-text shared by Voice Subtitles and Bot Voice Commands (Vulkan GPU / iGPU / CPU)",
 		container.NewVBox(
+			NewSubsectionHeader("Microphone & Engine"),
 			makeRow("Microphone Input:", container.NewBorder(nil, nil, nil, v.vsMicRefreshBtn, v.vsMicDeviceSelect)),
 			makeRow("Live Mic & Engine:", container.NewBorder(nil, nil, nil, newStatusIndicatorRow(v.vsSTTStatusDot, v.vsSTTStatusLabel), v.vsMicLevelBar)),
-			widget.NewSeparator(),
+			NewSubsectionHeader("Offline Whisper Model & Performance"),
 			makeRow("Offline Whisper Model:", v.vsModelSelect),
 			container.NewBorder(nil, nil, nil, v.vsDownloadModelBtn, v.vsModelStatusLabel),
 			makeRow("Compute Device:", container.NewBorder(nil, nil, nil, v.vsComputeRefreshBtn, v.vsComputeDeviceSelect)),
@@ -1092,12 +1085,14 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 			upBtn := widget.NewButtonWithIcon("", theme.MoveUpIcon(), func() {
 				moveTargetLang(rowIdx, -1)
 			})
+			upBtn.Importance = widget.LowImportance
 			if rowIdx == 0 {
 				upBtn.Disable()
 			}
 			downBtn := widget.NewButtonWithIcon("", theme.MoveDownIcon(), func() {
 				moveTargetLang(rowIdx, 1)
 			})
+			downBtn.Importance = widget.LowImportance
 			if rowIdx == len(cur.TargetLanguages)-1 {
 				downBtn.Disable()
 			}
@@ -1116,6 +1111,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 				}
 				v.setStatus("✓ Removed display language: " + translate.LanguageName(langCode))
 			})
+			rmBtn.Importance = widget.MediumImportance
 			if len(cur.TargetLanguages) <= 1 {
 				rmBtn.Disable()
 			}
@@ -1123,9 +1119,9 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 			left := container.NewHBox(
 				upBtn,
 				downBtn,
-				widget.NewLabelWithStyle(fmt.Sprintf("#%d [%s]", rowIdx+1, translate.LanguageBadge(langCode)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+				container.New(&fixedWidthLayout{width: 78}, widget.NewLabelWithStyle(fmt.Sprintf("#%d [%s]", rowIdx+1, translate.LanguageBadge(langCode)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})),
 			)
-			row := container.NewBorder(nil, nil, left, rmBtn, widget.NewLabel(translate.LanguageName(langCode)))
+			row := container.NewBorder(nil, nil, left, container.NewThemeOverride(rmBtn, &dangerButtonTheme{}), widget.NewLabel(translate.LanguageName(langCode)))
 			v.vsTargetListBox.Add(row)
 		}
 		v.vsTargetListBox.Refresh()
@@ -1164,7 +1160,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		}
 	})
 
-	v.vsOpenVoiceDetectionBtn = widget.NewButtonWithIcon("Configure Microphone & Whisper Model", theme.MediaRecordIcon(), func() {
+	v.vsOpenVoiceDetectionBtn = widget.NewButtonWithIcon("Configure Microphone & Whisper Model", theme.SettingsIcon(), func() {
 		if v.subTabs != nil && v.generalTabItem != nil {
 			v.subTabs.Select(v.generalTabItem)
 			if v.generalPanel != nil && v.voiceDetectionCard != nil {
@@ -1178,22 +1174,13 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		}
 	})
 
-	targetDesc := widget.NewLabelWithStyle(
-		"All listed languages are translated concurrently and stacked top-to-bottom on the OBS Subtitle Overlay. Use ▲/▼ to reorder rows.",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
-	targetDesc.Wrapping = fyne.TextWrapWord
-
-	targetsCard := widget.NewCard(
+	targetsCard := NewSectionCard(
 		"OBS Display Languages (Configured Target List)",
 		"Add, remove, and reorder the languages displayed simultaneously on stream",
 		container.NewVBox(
-			targetDesc,
 			makeRow("Select Language:", container.NewBorder(nil, nil, nil, v.vsAddTargetBtn, v.vsTargetAddSelect)),
 			v.vsTargetListBox,
-			widget.NewSeparator(),
-			container.NewGridWithColumns(2, v.vsOpenTranslationTabBtn, v.vsOpenVoiceDetectionBtn),
+			container.NewHBox(v.vsOpenTranslationTabBtn, v.vsOpenVoiceDetectionBtn),
 		),
 	)
 
@@ -1298,7 +1285,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	v.vsTestPhraseEntry.SetPlaceHolder("Enter a spoken or mixed-language phrase to test multi-language OBS subtitles...")
 	v.vsTestPhraseEntry.SetText("Hello everyone, welcome back to the stream!")
 
-	v.vsLivePreviewLabel = widget.NewLabelWithStyle("Speak into your microphone or click 'Test' to preview stacked multi-language subtitles.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+	v.vsLivePreviewLabel = widget.NewLabel("Speak into your microphone or click 'Test' to preview stacked multi-language subtitles.")
 	v.vsLivePreviewLabel.Wrapping = fyne.TextWrapWord
 
 	v.vsTestSubtitleBtn = widget.NewButtonWithIcon("Test", theme.MediaPlayIcon(), func() {
@@ -1356,25 +1343,25 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	})
 
 	layoutGrid := container.NewGridWithColumns(2,
-		container.NewBorder(nil, nil, widget.NewLabel("Position:"), nil, v.vsOverlayPosSelect),
-		container.NewBorder(nil, nil, widget.NewLabel("Align:"), nil, v.vsOverlayAlignSelect),
-		container.NewBorder(nil, nil, widget.NewLabel("Auto-Fade:"), nil, v.vsOverlayFadeSelect),
-		container.NewBorder(nil, nil, widget.NewLabel("Scale:"), nil, v.vsOverlayScaleSelect),
+		NewFormRow(90, "Position:", v.vsOverlayPosSelect),
+		NewFormRow(90, "Align:", v.vsOverlayAlignSelect),
+		NewFormRow(90, "Auto-Fade:", v.vsOverlayFadeSelect),
+		NewFormRow(90, "Scale:", v.vsOverlayScaleSelect),
 	)
 
-	overlayActions := container.NewGridWithColumns(2, v.vsCopyOverlayURLBtn, v.vsCustomizeStyleBtn)
+	overlayActions := container.NewHBox(v.vsCopyOverlayURLBtn, v.vsCustomizeStyleBtn, v.vsClearSubtitleBtn)
 
-	overlayCard := widget.NewCard(
+	overlayCard := NewSectionCard(
 		"OBS Subtitle Overlay & Live Preview (/overlay/subtitles)",
 		"Paste the Browser Source URL into OBS (1200×350 or 1920×1080) to show live multi-language subtitles",
 		container.NewVBox(
+			NewSubsectionHeader("Overlay Layout & Source"),
 			layoutGrid,
 			v.vsLivePartialsCheck,
 			overlayActions,
-			v.vsClearSubtitleBtn,
-			widget.NewSeparator(),
+			NewSubsectionHeader("Live Subtitle Test"),
 			makeRow("Test Phrase:", container.NewBorder(nil, nil, nil, v.vsTestSubtitleBtn, v.vsTestPhraseEntry)),
-			v.vsLivePreviewLabel,
+			NewSubgroupBox(v.vsLivePreviewLabel),
 		),
 	)
 
@@ -1452,6 +1439,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	v.vsOBSMuteRefreshBtn = widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
 		v.refreshOBSMuteSourceOptions(true)
 	})
+	v.vsOBSMuteRefreshBtn.Importance = widget.LowImportance
 
 	v.vsOBSMuteStatusLabel = widget.NewLabel("")
 	v.vsOBSMuteStatusLabel.Wrapping = fyne.TextWrapWord
@@ -1460,34 +1448,25 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		v.showOBSConnectionDialog()
 	})
 
-	obsSyncDesc := widget.NewLabelWithStyle(
-		"Automatically pause live captions when you mute your mic in OBS. Bot Voice Commands keep listening so voice commands still work; if OBS disconnects, captions stay active.",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	obsSyncDesc := widget.NewLabel("Automatically pause live captions when you mute your mic in OBS. Bot Voice Commands keep listening so voice commands still work; if OBS disconnects, captions stay active.")
 	obsSyncDesc.Wrapping = fyne.TextWrapWord
 
-	obsMuteCard := widget.NewCard(
+	obsMuteCard := NewSectionCard(
 		"OBS Mic Mute Sync (CC Only)",
 		"Mirror an OBS Studio audio input's mute state to pause/resume live captions automatically",
 		container.NewVBox(
-			obsSyncDesc,
+			container.NewThemeOverride(obsSyncDesc, &mutedTextTheme{}),
 			v.vsOBSMuteSyncCheck,
-			makeRow("OBS Audio Source:", container.NewBorder(nil, nil, nil, container.NewHBox(v.vsOBSMuteApplyBtn, v.vsOBSMuteRefreshBtn), v.vsOBSMuteSourceEntry)),
-			makeRow("OBS Sync Status:", container.NewBorder(nil, nil, nil, v.vsOBSConfigBtn, v.vsOBSMuteStatusLabel)),
+			NewFormRow(130, "OBS Audio Source:", container.NewBorder(nil, nil, nil, container.NewHBox(v.vsOBSMuteApplyBtn, v.vsOBSMuteRefreshBtn), v.vsOBSMuteSourceEntry)),
+			NewFormRow(130, "OBS Sync Status:", container.NewBorder(nil, nil, nil, v.vsOBSConfigBtn, v.vsOBSMuteStatusLabel)),
 		),
 	)
 
 	v.refreshOBSMuteSourceOptions(false)
 	v.refreshOBSMuteSyncStatus()
 
-	v.voiceSubtitlesPanel = newSectionedPanelVScroll(container.NewVBox(
-		targetsCard,
-		overlayCard,
-		obsMuteCard,
-	), []panelSection{
-		{Label: "Display Languages", Target: targetsCard},
-		{Label: "OBS Overlay", Target: overlayCard},
+	v.voiceSubtitlesPanel = newPagedSectionPanel([]panelSection{
+		{Label: "Display & Preview", Target: container.NewVBox(targetsCard, overlayCard)},
 		{Label: "OBS Mute Sync", Target: obsMuteCard},
 	})
 	return v.voiceSubtitlesPanel.Root()

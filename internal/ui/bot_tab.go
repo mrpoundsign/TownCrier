@@ -42,6 +42,8 @@ type BotTabView struct {
 	commandsBox  *fyne.Container
 	triggersBox  *fyne.Container
 	actionsBox   *fyne.Container
+	actionsBody  *fyne.Container
+	actionsCard  *SectionCard
 	timersBox    *fyne.Container
 	voiceCmdsBox *fyne.Container
 	queuesBox    *fyne.Container
@@ -552,16 +554,18 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 	})
 	addVoiceBtn.Importance = widget.HighImportance
 
-	cmdsCard := widget.NewCard(
+	cmdsCard := NewSectionCard(
 		"Chat Commands",
-		"Respond to !commands across connected platforms (raw Event Bus before TTS filters)",
-		container.NewVBox(container.NewHBox(addCmdBtn), v.commandsBox),
+		"Respond to !commands across connected platforms before TTS chat filters run",
+		v.commandsBox,
 	)
-	voiceCard := widget.NewCard(
+	cmdsCard.SetHeaderRight(addCmdBtn)
+	voiceCard := NewSectionCard(
 		"Whisper Voice Commands",
 		"Trigger actions when local Whisper STT hears a spoken phrase on your configured microphone",
-		container.NewVBox(container.NewHBox(addVoiceBtn), v.voiceCmdsBox),
+		v.voiceCmdsBox,
 	)
+	voiceCard.SetHeaderRight(addVoiceBtn)
 
 	cfg := v.currentConfig()
 	v.voiceWakeWordEntry = NewScrollPassEntry()
@@ -692,7 +696,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		v.reportStatus("✓ Keyword response voice reset to Global Default.")
 	})
 
-	v.voiceMonitorStatusLbl = widget.NewLabel("⚪ Waiting for speech")
+	v.voiceMonitorStatusLbl = widget.NewLabel("Waiting for speech")
 	clearFeedBtn := widget.NewButton("Clear Feed", func() {
 		if v.session != nil {
 			v.session.ClearRecentVoiceTranscripts()
@@ -739,33 +743,35 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 	})
 	testRunBtn.Importance = widget.HighImportance
 
-	wakeForm := container.NewVBox(
-		widget.NewForm(
-			widget.NewFormItem("Wake Word (Optional)", container.NewBorder(nil, nil, nil, container.NewHBox(saveWakeBtn, clearWakeBtn), v.voiceWakeWordEntry)),
-			widget.NewFormItem("Armed Window", v.voiceWakeWindowSelect),
-			widget.NewFormItem("Response Voice", container.NewBorder(nil, nil, nil, container.NewHBox(chooseRespVoiceBtn, clearRespVoiceBtn), v.voiceResponseLbl)),
-		),
+	wakeForm := NewSubgroupBox(container.NewVBox(
+		NewFormRow(170, "Wake Word (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(saveWakeBtn, clearWakeBtn), v.voiceWakeWordEntry)),
+		NewFormRow(170, "Armed Window:", container.NewHBox(wrapSelectMinWidth(v.voiceWakeWindowSelect, voiceWakeWindowOptions...))),
+		NewFormRow(170, "Response Voice:", container.NewBorder(nil, nil, nil, container.NewHBox(chooseRespVoiceBtn, clearRespVoiceBtn), v.voiceResponseLbl)),
 		container.NewHBox(v.voiceWakeSoundCheck, testBeepBtn),
-	)
-	feedHeader := container.NewHBox(widget.NewLabelWithStyle("Recent What Whisper Heard:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), layout.NewSpacer(), v.voiceMonitorStatusLbl, clearFeedBtn)
+	))
+	feedHeader := container.NewHBox(NewBadgePill("Whisper Feed", badgeSky), layout.NewSpacer(), v.voiceMonitorStatusLbl, clearFeedBtn)
 	testerRow := container.NewBorder(nil, nil, nil, container.NewHBox(testMatchBtn, testRunBtn), v.voiceTestEntry)
 
-	monitorCard := widget.NewCard(
+	monitorCard := NewSectionCard(
 		"Live Whisper Monitor & Voice Command Tester",
-		"See exactly what Whisper hears from your mic, set an optional wake word, and test command matching without waiting on audio",
+		"See what Whisper hears from your mic, set a wake word, and test command matching without waiting on audio",
 		container.NewVBox(
+			NewSubsectionHeader("Wake Word & Response"),
 			wakeForm,
-			widget.NewSeparator(),
+			NewSubsectionHeader("Live Transcript Feed"),
 			feedHeader,
-			v.voiceTranscriptScroll,
-			widget.NewSeparator(),
-			widget.NewLabelWithStyle("Interactive Phrase Tester:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			NewSubgroupBox(v.voiceTranscriptScroll),
+			NewSubsectionHeader("Interactive Phrase Tester"),
 			testerRow,
-			v.voiceTestResultLbl,
+			container.NewThemeOverride(v.voiceTestResultLbl, &subtleTextTheme{}),
 		),
 	)
 
-	return newPanelVScroll(container.NewVBox(cmdsCard, voiceCard, monitorCard))
+	cmdPanel := newPagedSectionPanel([]panelSection{
+		{Label: "Active Commands", Target: container.NewVBox(cmdsCard, newPaddingBox(0, 6, 0, 0, voiceCard))},
+		{Label: "Live Mic Monitor", Target: monitorCard},
+	})
+	return cmdPanel.Root()
 }
 
 // SyncSTTStatus updates the live Whisper listening indicator in Bot -> Commands & Voice.
@@ -775,19 +781,19 @@ func (v *BotTabView) SyncSTTStatus(speaking, transcribing bool, errText string) 
 			return
 		}
 		if strings.TrimSpace(errText) != "" {
-			v.voiceMonitorStatusLbl.SetText("⚠️ " + strings.TrimSpace(errText))
+			v.voiceMonitorStatusLbl.SetText("Error: " + strings.TrimSpace(errText))
 			return
 		}
 		switch {
 		case transcribing:
-			v.voiceMonitorStatusLbl.SetText("⏳ Transcribing...")
+			v.voiceMonitorStatusLbl.SetText("Transcribing...")
 		case speaking:
-			v.voiceMonitorStatusLbl.SetText("🎙️ Speaking...")
+			v.voiceMonitorStatusLbl.SetText("Speaking...")
 		default:
 			if v.currentConfig().EffectiveVoiceDetectionEnabled() {
-				v.voiceMonitorStatusLbl.SetText("🟢 Listening")
+				v.voiceMonitorStatusLbl.SetText("Listening")
 			} else {
-				v.voiceMonitorStatusLbl.SetText("⚪ Voice Detection Off")
+				v.voiceMonitorStatusLbl.SetText("Voice Detection Off")
 			}
 		}
 	})
@@ -900,17 +906,20 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			idx := i
 			c := cmd
 			mode := botOptionLabel(botCommandMatchModeOptions, c.MatchMode)
-			title := fmt.Sprintf("%s  [%s • %s]", c.Trigger, c.Name, mode)
 			var details []string
 			details = append(details, "Action: "+v.actionName(b, c.ActionID))
 			if len(c.Aliases) > 0 {
 				details = append(details, "Aliases: "+strings.Join(c.Aliases, ", "))
 			}
-			if c.ConsumeTTS {
-				details = append(details, "Suppresses TTS")
+			var cdParts []string
+			if c.GlobalCooldownSec > 0 {
+				cdParts = append(cdParts, fmt.Sprintf("%ds global", c.GlobalCooldownSec))
 			}
-			if c.GlobalCooldownSec > 0 || c.UserCooldownSec > 0 {
-				details = append(details, fmt.Sprintf("CD: %ds global / %ds user", c.GlobalCooldownSec, c.UserCooldownSec))
+			if c.UserCooldownSec > 0 {
+				cdParts = append(cdParts, fmt.Sprintf("%ds user", c.UserCooldownSec))
+			}
+			if len(cdParts) > 0 {
+				details = append(details, "Cooldown: "+strings.Join(cdParts, " / "))
 			}
 
 			enabledChk := widget.NewCheck("Enabled", func(checked bool) {
@@ -937,11 +946,20 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 					}
 				})
 			})
+			delBtn.Importance = widget.MediumImportance
 
-			top := container.NewHBox(widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), layout.NewSpacer(), enabledChk, editBtn, delBtn)
-			sub := widget.NewLabel(strings.Join(details, " • "))
-			sub.Wrapping = fyne.TextWrapWord
-			rows = append(rows, container.NewVBox(top, sub, widget.NewSeparator()))
+			trigLbl := canvas.NewText(c.Trigger, colorSkySoft)
+			trigLbl.TextStyle = fyne.TextStyle{Monospace: true}
+			trigLbl.TextSize = 14
+			nameLbl := widget.NewLabelWithStyle(c.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+			leftMeta := []fyne.CanvasObject{container.New(&fixedWidthLayout{width: 82}, trigLbl), nameLbl, NewBadgePill(mode, badgeSlate)}
+			if c.ConsumeTTS {
+				leftMeta = append(leftMeta, NewBadgePill("Suppresses TTS", badgeAmber))
+			}
+			top := container.NewHBox(append(leftMeta, layout.NewSpacer(), enabledChk, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
+			subTxt := canvas.NewText(strings.Join(details, " • "), colorSlateMuted)
+			subTxt.TextSize = 13
+			rows = append(rows, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, subTxt))))
 		}
 		v.commandsBox.Objects = rows
 		v.commandsBox.Refresh()
@@ -1012,7 +1030,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			actionTarget := v.actionName(b, t.ActionID)
 			subText := strings.Join(meta, " • ")
 			if actionTarget != "" {
-				subText += "  →  " + actionTarget
+				subText += "  •  Action: " + actionTarget
 			}
 
 			enabledChk := widget.NewCheck("Enabled", func(checked bool) {
@@ -1050,18 +1068,16 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 					}
 				})
 			})
-			delBtn.Importance = widget.LowImportance
-			top := container.NewHBox(
-				widget.NewLabelWithStyle(t.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-				layout.NewSpacer(),
-				enabledChk,
-				testBtn,
-				editBtn,
-				delBtn,
-			)
+			delBtn.Importance = widget.MediumImportance
+			srcBadge := NewBadgePill(botOptionLabel(botTriggerSourceOptions, src), badgeSky)
+			left := []fyne.CanvasObject{widget.NewLabelWithStyle(t.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), srcBadge}
+			if t.ConsumeTTS {
+				left = append(left, NewBadgePill("Suppresses TTS", badgeAmber))
+			}
+			top := container.NewHBox(append(left, layout.NewSpacer(), enabledChk, testBtn, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
 			sub := widget.NewLabel(subText)
 			sub.Wrapping = fyne.TextWrapWord
-			rows = append(rows, container.NewVBox(top, sub, widget.NewSeparator()))
+			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, &subtleTextTheme{}))))
 		}
 		v.triggersBox.Objects = rows
 		v.triggersBox.Refresh()
@@ -1256,12 +1272,15 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 		v.refreshActions(v.currentConfig().Bot)
 	})
 
-	card := widget.NewCard(
+	actionsTip := NewCalloutBanner("Tip: Click any action chevron (▸/▾) to inspect or reorder its sub-action steps. Use Test Run to execute an action immediately with sample variables.", badgeSky)
+	v.actionsBody = container.NewVBox(v.actionsBox, newPaddingBox(0, 6, 0, 0, actionsTip))
+	v.actionsCard = NewSectionCard(
 		"Actions & Sub-Action Chains",
 		"Ordered workflows of TTS, chat messages, moderation, variables, HTTP, OBS, and WASM/Native plugin actions",
-		container.NewVBox(container.NewHBox(addActBtn, layout.NewSpacer(), expandAllBtn, collapseAllBtn), v.actionsBox),
+		v.actionsBody,
 	)
-	return newPanelVScroll(card)
+	v.actionsCard.SetHeaderRight(container.NewHBox(expandAllBtn, collapseAllBtn, newPaddingBox(6, 0, 0, 0, addActBtn)))
+	return newPanelVScroll(v.actionsCard)
 }
 
 func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
@@ -1329,7 +1348,7 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 				}
 			})
 		})
-		delActBtn.Importance = widget.LowImportance
+		delActBtn.Importance = widget.MediumImportance
 
 		subRows := make([]fyne.CanvasObject, 0, len(a.SubActions)+1)
 		if len(a.SubActions) == 0 {
@@ -1360,9 +1379,10 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 			if stepIdx+1 >= len(a.SubActions) {
 				downBtn.Disable()
 			}
-			editStepBtn := widget.NewButton("Edit", func() {
+			editStepBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
 				v.openSubActionDialog(actIdx, stepIdx)
 			})
+			editStepBtn.Importance = widget.MediumImportance
 			delStepBtn := widget.NewButton("✕", func() {
 				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
 					if actIdx < len(cfg.Actions) && stepIdx < len(cfg.Actions[actIdx].SubActions) {
@@ -1370,26 +1390,32 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 					}
 				})
 			})
+			delStepBtn.Importance = widget.MediumImportance
 
 			lbl := widget.NewLabel(fmt.Sprintf("%d. %s", stepIdx+1, v.summarizeSubAction(b, step)))
 			lbl.Wrapping = fyne.TextWrapWord
-			subRows = append(subRows, container.NewHBox(lbl, layout.NewSpacer(), upBtn, downBtn, editStepBtn, delStepBtn))
+			subRows = append(subRows, container.NewHBox(lbl, layout.NewSpacer(), upBtn, downBtn, editStepBtn, newPaddingBox(4, 0, 0, 0, container.NewThemeOverride(delStepBtn, &dangerButtonTheme{}))))
 		}
 
 		stepUnit := "steps"
 		if len(a.SubActions) == 1 {
 			stepUnit = "step"
 		}
+		qTone := badgeSlate
+		if strings.Contains(strings.ToLower(v.queueName(b, qName)), "concurrent") {
+			qTone = badgeSky
+		}
 		hdr := container.NewHBox(
 			toggleBtn,
 			widget.NewLabelWithStyle(a.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			widget.NewLabel(fmt.Sprintf("• Queue: %s • %d %s", v.queueName(b, qName), len(a.SubActions), stepUnit)),
+			NewBadgePill(v.queueName(b, qName), qTone),
+			NewBadgePill(fmt.Sprintf("%d %s", len(a.SubActions), stepUnit), badgeSlate),
 			layout.NewSpacer(),
 			enabledChk,
 			testBtn,
 			addSubBtn,
 			editActBtn,
-			delActBtn,
+			container.NewThemeOverride(delActBtn, &dangerButtonTheme{}),
 		)
 		var detailItems []fyne.CanvasObject
 		if len(a.Variables) > 0 {
@@ -1397,21 +1423,27 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 			for _, av := range a.Variables {
 				varBadges = append(varBadges, fmt.Sprintf("%%action.%s%% (%s=%q)", av.Name, av.Kind, av.DefaultValue))
 			}
-			varLbl := widget.NewLabelWithStyle("Action Vars: "+strings.Join(varBadges, ", "), fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+			varLbl := widget.NewLabel("Action Vars: " + strings.Join(varBadges, ", "))
 			varLbl.Wrapping = fyne.TextWrapWord
-			detailItems = append(detailItems, varLbl)
+			detailItems = append(detailItems, container.NewThemeOverride(varLbl, &subtleTextTheme{}))
 		}
 		detailItems = append(detailItems, subRows...)
-		detailsBox := container.NewVBox(detailItems...)
+		detailsBox := newPaddingBox(16, 4, 0, 2, NewSubgroupBox(container.NewVBox(detailItems...)))
 		if !expanded {
 			detailsBox.Hide()
 		}
 
-		cardBody := container.NewVBox(hdr, detailsBox, widget.NewSeparator())
+		cardBody := NewRowCard(container.NewVBox(hdr, detailsBox))
 		rows = append(rows, cardBody)
 	}
 	v.actionsBox.Objects = rows
 	v.actionsBox.Refresh()
+	if v.actionsBody != nil {
+		v.actionsBody.Refresh()
+	}
+	if v.actionsCard != nil {
+		v.actionsCard.Refresh()
+	}
 }
 
 func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.BotSubActionDef) string {
@@ -1465,7 +1497,7 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 	case "http_request":
 		return fmt.Sprintf("HTTP %s %s", sa.Method, sa.URL)
 	case "run_action":
-		return "Run Action → " + v.actionName(b, sa.TargetActionID)
+		return "Run Action > " + v.actionName(b, sa.TargetActionID)
 	case "overlay_broadcast":
 		return fmt.Sprintf("Overlay Event (%s): %s", v.pluginName(sa.PluginUUID), sa.EventName)
 	case "obs":
@@ -2250,17 +2282,21 @@ func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
 	})
 	addTimerBtn.Importance = widget.HighImportance
 
-	trigsCard := widget.NewCard(
+	trigsCard := NewSectionCard(
 		"Event Triggers",
 		"React to stream events (follow/sub/cheer/raid/redemption), plugin triggers, or OBS events",
-		container.NewVBox(container.NewHBox(addTrigBtn), v.triggersBox),
+		v.triggersBox,
 	)
-	timersCard := widget.NewCard(
+	trigsCard.SetHeaderRight(addTrigBtn)
+
+	timersCard := NewSectionCard(
 		"Interval Timers",
 		"Fire actions on a fixed interval (optionally requiring live stream & minimum chat lines)",
-		container.NewVBox(container.NewHBox(addTimerBtn), v.timersBox),
+		v.timersBox,
 	)
-	return newPanelVScroll(container.NewVBox(trigsCard, timersCard))
+	timersCard.SetHeaderRight(addTimerBtn)
+
+	return newPanelVScroll(container.NewVBox(trigsCard, newPaddingBox(0, 8, 0, 0, timersCard)))
 }
 
 func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
@@ -2287,7 +2323,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 			}
 			timerSub := strings.Join(timerMeta, " • ")
 			if actName := v.actionName(b, t.ActionID); actName != "" {
-				timerSub += "  →  " + actName
+				timerSub += "  •  Action: " + actName
 			}
 
 			chk := widget.NewCheck("Enabled", func(checked bool) {
@@ -2314,17 +2350,15 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 					}
 				})
 			})
-			delBtn.Importance = widget.LowImportance
-			top := container.NewHBox(
-				widget.NewLabelWithStyle(t.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-				layout.NewSpacer(),
-				chk,
-				editBtn,
-				delBtn,
-			)
+			delBtn.Importance = widget.MediumImportance
+			tLeft := []fyne.CanvasObject{widget.NewLabelWithStyle(t.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), NewBadgePill(intervalLabel, badgeSky)}
+			if t.LiveOnly {
+				tLeft = append(tLeft, NewBadgePill("Live Only", badgeEmerald))
+			}
+			top := container.NewHBox(append(tLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
 			sub := widget.NewLabel(timerSub)
 			sub.Wrapping = fyne.TextWrapWord
-			rows = append(rows, container.NewVBox(top, sub, widget.NewSeparator()))
+			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, &subtleTextTheme{}))))
 		}
 		v.timersBox.Objects = rows
 		v.timersBox.Refresh()
@@ -2357,11 +2391,11 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 		}
 		if v.voiceMonitorStatusLbl != nil {
 			if vdOn {
-				if !strings.HasPrefix(v.voiceMonitorStatusLbl.Text, "🎙") && !strings.HasPrefix(v.voiceMonitorStatusLbl.Text, "⏳") && !strings.HasPrefix(v.voiceMonitorStatusLbl.Text, "⚠") {
-					v.voiceMonitorStatusLbl.SetText("🟢 Listening")
+				if !strings.Contains(v.voiceMonitorStatusLbl.Text, "Speaking") && !strings.Contains(v.voiceMonitorStatusLbl.Text, "Transcribing") && !strings.HasPrefix(v.voiceMonitorStatusLbl.Text, "Error:") {
+					v.voiceMonitorStatusLbl.SetText("Listening")
 				}
 			} else {
-				v.voiceMonitorStatusLbl.SetText("⚪ Voice Detection Off")
+				v.voiceMonitorStatusLbl.SetText("Voice Detection Off")
 			}
 		}
 		rows := make([]fyne.CanvasObject, 0, max(1, len(b.VoiceCommands)+1))
@@ -2379,10 +2413,12 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				v.reportStatus("✓ Voice Detection enabled for Bot Voice Commands.")
 			})
 			enableVDBtn.Importance = widget.HighImportance
-			banner := container.NewHBox(
-				widget.NewLabelWithStyle("⚪ Voice Detection is disabled — voice commands are paused.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true}),
-				layout.NewSpacer(),
+			banner := container.NewBorder(
+				nil,
+				nil,
+				nil,
 				enableVDBtn,
+				NewCalloutBanner("Voice Detection is disabled — voice commands are paused.", badgeAmber),
 			)
 			rows = append(rows, banner, widget.NewSeparator())
 		}
@@ -2392,19 +2428,6 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 		for _, i := range sortedVoiceCommandIndices(b.VoiceCommands) {
 			idx := i
 			item := b.VoiceCommands[i]
-			pausedSuffix := ""
-			if item.Enabled && !vdOn {
-				pausedSuffix = " [Paused — Voice Detection off]"
-			}
-			wakeSuffix := ""
-			if wakeWord != "" {
-				if item.IgnoreWakeWord {
-					wakeSuffix = " [Always listens]"
-				} else {
-					wakeSuffix = " [Wake: " + wakeWord + "]"
-				}
-			}
-			lbl := fmt.Sprintf("%s  (%q [%s], cd=%ds → %s)%s%s", item.Name, item.Phrase, botOptionLabel(botVoiceMatchModeOptions, item.MatchMode), item.CooldownSec, v.actionName(b, item.ActionID), wakeSuffix, pausedSuffix)
 			chk := widget.NewCheck("Enabled", func(checked bool) {
 				if v.initializing {
 					return
@@ -2439,7 +2462,33 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 					}
 				})
 			})
-			rows = append(rows, container.NewHBox(widget.NewLabel(lbl), layout.NewSpacer(), chk, editBtn, delBtn))
+			delBtn.Importance = widget.MediumImportance
+
+			phraseLbl := canvas.NewText(fmt.Sprintf("%q", item.Phrase), colorSkySoft)
+			phraseLbl.TextSize = 13
+			matchLbl := botOptionLabel(botVoiceMatchModeOptions, item.MatchMode)
+			topLeft := []fyne.CanvasObject{
+				widget.NewLabelWithStyle(item.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+				container.NewCenter(phraseLbl),
+				NewBadgePill(matchLbl, badgeSlate),
+			}
+			if item.Enabled && !vdOn {
+				topLeft = append(topLeft, NewBadgePill("Paused", badgeAmber))
+			}
+			top := container.NewHBox(append(topLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
+
+			metaText := fmt.Sprintf("Action: %s  •  Cooldown: %ds", v.actionName(b, item.ActionID), item.CooldownSec)
+			subTxt := canvas.NewText(metaText, colorSlateMuted)
+			subTxt.TextSize = 13
+			subItems := []fyne.CanvasObject{container.NewCenter(subTxt)}
+			if wakeWord != "" {
+				if item.IgnoreWakeWord {
+					subItems = append(subItems, NewBadgePill("Always Listens", badgeEmerald))
+				} else {
+					subItems = append(subItems, NewBadgePill("Wake: "+wakeWord, badgeSky))
+				}
+			}
+			rows = append(rows, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, container.NewHBox(subItems...)))))
 		}
 		v.voiceCmdsBox.Objects = rows
 		v.voiceCmdsBox.Refresh()
@@ -2546,7 +2595,7 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 	if globalWake != "" {
 		wakeHintText = fmt.Sprintf("Global wake word is %q — this command waits for it unless bypassed.", globalWake)
 	}
-	wakeHint := widget.NewLabelWithStyle(wakeHintText, fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+	wakeHint := widget.NewLabel(wakeHintText)
 	wakeHint.Wrapping = fyne.TextWrapWord
 
 	form := container.NewVBox(
@@ -2604,6 +2653,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 	addQBtn := widget.NewButtonWithIcon("Add Queue", theme.ContentAddIcon(), func() {
 		v.openQueueDialog(-1)
 	})
+	addQBtn.Importance = widget.HighImportance
 	clearQBtn := widget.NewButtonWithIcon("Clear All Queues", theme.DeleteIcon(), func() {
 		if v.session != nil && v.session.BotEngine() != nil {
 			v.session.BotEngine().ClearQueues()
@@ -2611,12 +2661,14 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 			v.Refresh()
 		}
 	})
+	clearQBtn.Importance = widget.MediumImportance
 
-	queuesCard := widget.NewCard(
+	queuesCard := NewSectionCard(
 		"Execution Queues",
 		"Blocking (FIFO) and Concurrent workers executing actions safely without stalling TTS",
-		container.NewVBox(container.NewHBox(addQBtn, clearQBtn), v.queuesBox),
+		v.queuesBox,
 	)
+	queuesCard.SetHeaderRight(container.NewHBox(newPaddingBox(0, 0, 8, 0, container.NewThemeOverride(clearQBtn, &dangerButtonTheme{})), addQBtn))
 
 	varScopeSelect := widget.NewSelect(botOptionLabels(botGlobalVarScopeOptions), nil)
 	varScopeSelect.SetSelected(botOptionLabel(botGlobalVarScopeOptions, "global_persistent"))
@@ -2677,20 +2729,23 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 			v.reportStatus("✓ Session variables reset to declared defaults.")
 		}
 	})
-	varsHelpLbl := widget.NewLabel(
-		"Global (%global.<name>%) persists across restarts in bot_state.db; Session (%session.<name>%) resets when a new stream session starts. Declare Per-Action (%action.<name>%) variables on individual Actions.",
+	varsHelpBanner := NewCalloutBanner(
+		"Global (%global.<name>%) persists across restarts in bot_state.db; Session (%session.<name>%) resets when a new stream session starts. Per-Action variables live on individual Actions.",
+		badgeSky,
 	)
-	varsHelpLbl.Wrapping = fyne.TextWrapWord
-	varsCard := widget.NewCard(
+	resetSessVarsBtn.Importance = widget.MediumImportance
+	varsCard := NewSectionCard(
 		"Declared Variables (Global & Session)",
 		"Persistent global and per-stream session variables",
 		container.NewVBox(
-			varsHelpLbl,
-			container.NewGridWithColumns(5, varScopeSelect, varKeyEntry, varKindSelect, varValEntry, setVarBtn),
-			container.NewHBox(resetSessVarsBtn),
+			varsHelpBanner,
+			NewSubsectionHeader("Declare New Variable"),
+			NewSubgroupBox(container.NewGridWithColumns(5, varScopeSelect, varKeyEntry, varKindSelect, varValEntry, setVarBtn)),
+			NewSubsectionHeader("Active Variables"),
 			v.varsBox,
 		),
 	)
+	varsCard.SetHeaderRight(container.NewThemeOverride(resetSessVarsBtn, &dangerButtonTheme{}))
 
 	grpNameEntry := NewScrollPassEntry()
 	grpNameEntry.SetPlaceHolder("group (e.g. regulars)")
@@ -2713,7 +2768,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		grpUserNameEntry.SetText("")
 		v.Refresh()
 	})
-	groupsCard := widget.NewCard(
+	groupsCard := NewSectionCard(
 		"Permission Groups",
 		"Named user groups referenced by chat command AllowedGroups",
 		container.NewVBox(
@@ -2722,7 +2777,11 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		),
 	)
 
-	return newPanelVScroll(container.NewVBox(queuesCard, varsCard, groupsCard))
+	qvPanel := newPagedSectionPanel([]panelSection{
+		{Label: "Queues & Active Vars", Target: container.NewVBox(queuesCard, newPaddingBox(0, 6, 0, 0, varsCard))},
+		{Label: "Permission Groups", Target: groupsCard},
+	})
+	return qvPanel.Root()
 }
 
 func (v *BotTabView) botStore() *bot.Store {
@@ -2748,21 +2807,33 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 			if q.Blocking {
 				mode = "Blocking"
 			}
-			lbl := widget.NewLabel(fmt.Sprintf("%s • %s • Max=%d • Running=%d Pending=%d", v.queueName(b, q.ID), mode, q.MaxPending, st.Running, st.Pending))
+			modeTone := badgeSky
+			if q.Blocking {
+				modeTone = badgeSlate
+			}
+			qTitle := widget.NewLabelWithStyle(v.queueName(b, q.ID), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+			qMeta := canvas.NewText(fmt.Sprintf("Capacity: %d  •  Running: %d  •  Pending: %d", q.MaxPending, st.Running, st.Pending), colorSlateMuted)
+			qMeta.TextSize = 13
 			editBtn := widget.NewButton("Edit", func() {
 				v.openQueueDialog(idx)
 			})
-			delBtn := widget.NewButton("Delete", func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.Queues) {
-						cfg.Queues = slices.Delete(cfg.Queues, idx, idx+1)
-					}
-				})
-			})
+			var trailing fyne.CanvasObject
 			if q.ID == "default" || q.ID == "concurrent" {
-				delBtn.Disable()
+				builtInTxt := canvas.NewText("Built-in", colorSlateMuted)
+				builtInTxt.TextSize = 12.5
+				trailing = newPaddingBox(8, 0, 4, 0, container.NewCenter(builtInTxt))
+			} else {
+				delBtn := widget.NewButton("Delete", func() {
+					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+						if idx < len(cfg.Queues) {
+							cfg.Queues = slices.Delete(cfg.Queues, idx, idx+1)
+						}
+					})
+				})
+				delBtn.Importance = widget.DangerImportance
+				trailing = delBtn
 			}
-			rows = append(rows, container.NewHBox(lbl, layout.NewSpacer(), editBtn, delBtn))
+			rows = append(rows, NewCompactRowCard(container.NewHBox(qTitle, NewBadgePill(mode, modeTone), newPaddingBox(8, 0, 0, 0, container.NewCenter(qMeta)), layout.NewSpacer(), editBtn, trailing)))
 		}
 		v.queuesBox.Objects = rows
 		v.queuesBox.Refresh()
@@ -2770,20 +2841,31 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 
 	st := v.botStore()
 	if v.varsBox != nil {
+		var declaredCards []fyne.CanvasObject
 		var rows []fyne.CanvasObject
 		declaredGlobal := make(map[string]struct{})
 		declaredSession := make(map[string]struct{})
 
+		orderedVars := make([]config.BotVariableDef, 0, len(b.Variables))
 		for _, dv := range b.Variables {
+			if !strings.EqualFold(dv.Scope, "session") {
+				orderedVars = append(orderedVars, dv)
+			}
+		}
+		for _, dv := range b.Variables {
+			if strings.EqualFold(dv.Scope, "session") {
+				orderedVars = append(orderedVars, dv)
+			}
+		}
+
+		for _, dv := range orderedVars {
 			name := strings.TrimSpace(dv.Name)
 			if name == "" {
 				continue
 			}
 			isSession := strings.EqualFold(dv.Scope, "session")
-			scopeKey := "global_persistent"
 			tokenPrefix := "%global."
 			if isSession {
-				scopeKey = "session"
 				tokenPrefix = "%session."
 				declaredSession[strings.ToLower(name)] = struct{}{}
 			} else {
@@ -2795,10 +2877,16 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 					liveVal = ve.Value
 				}
 			}
-			scopeLbl := botOptionLabel(botVarScopeOptions, scopeKey)
 			kindLbl := botOptionLabel(botVarKindOptions, dv.Kind)
-			rowLbl := widget.NewLabel(fmt.Sprintf("[%s] %s%s%% (%s) • default=%q • current=%q", scopeLbl, tokenPrefix, name, kindLbl, dv.DefaultValue, liveVal))
-			rowLbl.Wrapping = fyne.TextWrapWord
+			scopeText, scopeTone := "Global", badgeSky
+			if isSession {
+				scopeText, scopeTone = "Session", badgeAmber
+			}
+			varToken := canvas.NewText(fmt.Sprintf("%s%s%%", tokenPrefix, name), colorChromeWhite)
+			varToken.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
+			varToken.TextSize = 13
+			varInfoTxt := canvas.NewText(fmt.Sprintf("%s  •  Current: %q  •  Default: %q", kindLbl, liveVal, dv.DefaultValue), colorSlateMuted)
+			varInfoTxt.TextSize = 13
 
 			varName := name
 			varScope := dv.Scope
@@ -2820,7 +2908,12 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 				v.Refresh()
 			})
 			rmBtn.SetIcon(theme.DeleteIcon())
-			rows = append(rows, container.NewHBox(rowLbl, layout.NewSpacer(), resetBtn, rmBtn))
+			rmBtn.Importance = widget.MediumImportance
+			top := container.NewHBox(NewBadgePill(scopeText, scopeTone), container.NewCenter(varToken), layout.NewSpacer(), resetBtn, container.NewThemeOverride(rmBtn, &dangerButtonTheme{}))
+			declaredCards = append(declaredCards, newPaddingBox(3, 2, 3, 2, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, varInfoTxt)))))
+		}
+		if len(declaredCards) > 0 {
+			rows = append(rows, container.NewGridWithColumns(2, declaredCards...))
 		}
 
 		if st != nil {
@@ -2893,7 +2986,7 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 				}
 			}
 			if len(rows) == 0 {
-				rows = append(rows, widget.NewLabel("No group members stored yet."))
+				rows = append(rows, NewRowCard(container.NewThemeOverride(widget.NewLabel("No group members stored yet."), &mutedTextTheme{})))
 			}
 			v.groupsBox.Objects = rows
 		}
@@ -3008,26 +3101,44 @@ func (v *BotTabView) buildOBSTab() fyne.CanvasObject {
 		}()
 	})
 
-	form := widget.NewForm(
-		widget.NewFormItem("OBS Host", v.obsHostEntry),
-		widget.NewFormItem("OBS Port", v.obsPortEntry),
-		widget.NewFormItem("WebSocket Password", v.obsPasswordEntry),
+	credRows := container.NewVBox(
+		container.NewGridWithColumns(
+			2,
+			NewFormRow(155, "OBS Host:", v.obsHostEntry),
+			NewFormRow(90, "OBS Port:", v.obsPortEntry),
+		),
+		NewFormRow(155, "WebSocket Password:", v.obsPasswordEntry),
 	)
 
-	card := widget.NewCard(
+	card := NewSectionCard(
 		"OBS Studio WebSocket v5",
-		"Configure obs-websocket (Tools → WebSocket Server Settings in OBS Studio v28+)",
+		"Configure obs-websocket (Tools > WebSocket Server Settings in OBS Studio v28+)",
 		container.NewVBox(
-			newStatusIndicatorRow(v.obsStatusDot, v.obsStatusLbl),
-			v.obsInventoryLbl,
-			v.obsEnabledCheck,
-			v.obsAutoReconnChk,
-			form,
-			container.NewHBox(v.obsConnectBtn, v.obsDisconnectBtn, v.obsTestBtn, v.obsRefreshBtn),
+			NewAccentRowCard(container.NewVBox(
+				newStatusIndicatorRow(v.obsStatusDot, v.obsStatusLbl),
+				container.NewThemeOverride(v.obsInventoryLbl, &subtleTextTheme{}),
+			), badgeEmerald),
+			container.NewGridWithColumns(2, v.obsEnabledCheck, v.obsAutoReconnChk),
+			NewSubsectionHeader("Connection Credentials"),
+			credRows,
+			newPaddingBox(0, 4, 0, 2, container.NewHBox(v.obsConnectBtn, v.obsDisconnectBtn, v.obsTestBtn, v.obsRefreshBtn)),
 		),
 	)
+	capsCard := NewSectionCard(
+		"OBS Studio Capabilities",
+		"Sub-actions and state queries exposed via obs-websocket v5",
+		NewSubgroupBox(container.NewVBox(
+			NewCompactRowCard(container.NewBorder(nil, nil, NewBadgePill("Scenes & Transitions", badgeSky), nil,
+				container.NewThemeOverride(widget.NewLabel("Switch program scenes, trigger Studio Mode transitions, and read active scene state."), &subtleTextTheme{}))),
+			NewCompactRowCard(container.NewBorder(nil, nil, NewBadgePill("Sources & Filters", badgeEmerald), nil,
+				container.NewThemeOverride(widget.NewLabel("Show/hide sources, toggle filters, and zoom or reset scene item transforms smoothly."), &subtleTextTheme{}))),
+			NewCompactRowCard(container.NewBorder(nil, nil, NewBadgePill("Audio & Recording", badgeSlate), nil,
+				container.NewThemeOverride(widget.NewLabel("Mute/unmute OBS audio inputs, save replay buffers, and manage stream/record state."), &subtleTextTheme{}))),
+		)),
+	)
+
 	v.refreshOBSInventorySummary()
-	return newPanelVScroll(card)
+	return newPanelVScroll(container.NewVBox(card, newPaddingBox(0, 4, 0, 0, capsCard)))
 }
 
 func (v *BotTabView) runSelectedActionTest() {

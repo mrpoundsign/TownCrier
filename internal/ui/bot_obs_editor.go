@@ -67,15 +67,15 @@ type obsSubActionEditor struct {
 	reqTypeEntry    *widget.Entry
 	reqDataEntry    *widget.Entry
 
-	posXEntry  *widget.Entry
-	posYEntry  *widget.Entry
+	posXEntry   *widget.Entry
+	posYEntry   *widget.Entry
 	scaleXEntry *widget.Entry
 	scaleYEntry *widget.Entry
-	rotEntry   *widget.Entry
-	cropLEntry *widget.Entry
-	cropREntry *widget.Entry
-	cropTEntry *widget.Entry
-	cropBEntry *widget.Entry
+	rotEntry    *widget.Entry
+	cropLEntry  *widget.Entry
+	cropREntry  *widget.Entry
+	cropTEntry  *widget.Entry
+	cropBEntry  *widget.Entry
 
 	snapshotBtn     *widget.Button
 	snapshotStatLbl *widget.Label

@@ -9,6 +9,7 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
@@ -137,11 +138,8 @@ func (m *templateHelpMarker) showDialog() {
 		return
 	}
 
-	headerLabel := widget.NewLabelWithStyle(
-		"Click a variable to insert it into the template and copy to clipboard:",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	headerLabel := widget.NewLabel("Click any variable chip to insert it at your cursor and copy it to the clipboard.")
+	headerLabel.Wrapping = fyne.TextWrapWord
 
 	statusLabel := widget.NewLabel("")
 	statusLabel.TextStyle = fyne.TextStyle{Bold: true}
@@ -150,44 +148,57 @@ func (m *templateHelpMarker) showDialog() {
 
 	for _, v := range m.vars {
 		variable := v.Var
-		btn := widget.NewButton(variable, func() {
+		btn := widget.NewButtonWithIcon(variable, theme.ContentAddIcon(), func() {
 			if m.target != nil {
 				insertVariable(m.target, variable)
 			}
-			if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
-				app.Clipboard().SetContent(variable)
+			if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
+				a.Clipboard().SetContent(variable)
 			}
 			if m.onStatus != nil {
-				m.onStatus("Copied " + variable + " to clipboard")
+				m.onStatus("✓ Copied " + variable + " to clipboard")
 			}
 			if m.target != nil {
 				statusLabel.SetText("✓ Inserted " + variable + " (copied to clipboard)")
 			} else {
 				statusLabel.SetText("✓ Copied " + variable + " to clipboard")
 			}
+			statusLabel.Show()
 		})
-		btn.Importance = widget.LowImportance
+		btn.Importance = widget.HighImportance
 
 		descLabel := widget.NewLabel(v.Desc)
 		descLabel.Wrapping = fyne.TextWrapWord
-		row := container.NewBorder(nil, nil, container.NewGridWrap(fyne.NewSize(175, 36), btn), nil, descLabel)
+		chipSlot := container.New(&fixedWidthLayout{width: 136}, container.NewHBox(btn))
+		row := NewRowCard(container.NewBorder(nil, nil, newPaddingBox(0, 0, 12, 0, chipSlot), nil, descLabel))
 		varRows.Add(row)
 	}
 
-	topBox := container.NewVBox(
-		headerLabel,
-		widget.NewSeparator(),
-	)
-	bottomBox := container.NewVBox(
-		widget.NewSeparator(),
-		statusLabel,
-	)
+	statusLabel.Hide()
 
-	scroll := container.NewVScroll(varRows)
-	content := container.NewBorder(topBox, bottomBox, nil, nil, scroll)
+	scroll := container.NewVScroll(newPaddingBox(0, 4, 12, 4, varRows))
+	var dlg dialog.Dialog
+	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), func() {
+		if dlg != nil {
+			dlg.Hide()
+		}
+	})
+	closeBtn.Importance = widget.MediumImportance
 
-	dlg := dialog.NewCustom(m.title+" Template Variables", "Close", content, m.win)
-	dlg.Resize(fyne.NewSize(560, 420))
+	var exampleVars []string
+	for _, tv := range m.vars {
+		exampleVars = append(exampleVars, tv.Var)
+	}
+	exampleBanner := NewCalloutBanner("Use chips above to insert into your template (e.g. "+strings.Join(exampleVars, " ")+").", badgeSky)
+
+	footerBar := newPaddingBox(0, 8, 0, 0, container.NewBorder(nil, nil, statusLabel, closeBtn))
+	bottomStack := container.NewVBox(exampleBanner, footerBar)
+	topHdr := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, &subtleTextTheme{}))
+	body := container.NewBorder(topHdr, bottomStack, nil, nil, scroll)
+
+	dlg = dialog.NewCustomWithoutButtons(m.title+" Template Variables", body, m.win)
+	dlgH := min(float32(600), max(float32(340), float32(260+len(m.vars)*62)))
+	dlg.Resize(fyne.NewSize(620, dlgH))
 	dlg.Show()
 }
 

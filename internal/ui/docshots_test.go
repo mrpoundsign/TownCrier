@@ -205,16 +205,16 @@ func newDocShotsConfig() *config.Config {
 	setPlatform("kick", "pixelstreamer")
 
 	cfg.Viewers = map[string]config.ViewerConfig{
-		config.ViewerKey("twitch", "alexplays"): {
+		config.ViewerKey("twitch", "therealpixelknight_ttv"): {
 			Platform: "twitch",
-			UserID:   "alexplays",
+			UserID:   "therealpixelknight_ttv",
 			Accounts: []config.ViewerAccount{
-				{Platform: "twitch", UserID: "alexplays"},
-				{Platform: "youtube", UserID: "AlexPlaysYT"},
+				{Platform: "twitch", UserID: "therealpixelknight_ttv"},
+				{Platform: "youtube", UserID: "TheRealPixelKnightYT"},
 			},
 			Voice:    "af_bella",
 			Speed:    1.05,
-			Nickname: "Alex",
+			Nickname: "PixelKnight",
 		},
 		config.ViewerKey("youtube", "soren_dev"): {
 			Platform: "youtube",
@@ -222,9 +222,9 @@ func newDocShotsConfig() *config.Config {
 			Voice:    "supertonic:m2",
 			Speed:    0.95,
 		},
-		config.ViewerKey("kick", "neon_fox"): {
+		config.ViewerKey("kick", "commandcentermoderator"): {
 			Platform: "kick",
-			UserID:   "neon_fox",
+			UserID:   "commandcentermoderator",
 			Voice:    "am_adam",
 			Speed:    1.0,
 			Allowed:  true,
@@ -660,8 +660,8 @@ func seedDocShotsEvents(t *testing.T, sqlStore *eventlog.SQLiteBackend) {
 			Kind:          "sub",
 			IsPaidOrEvent: true,
 			UserID:        "u-kaia",
-			UserName:      "kaia_star",
-			DisplayName:   "KaiaStar",
+			UserName:      "countessvonstreamington",
+			DisplayName:   "CountessVonStreamington",
 			Roles:         []string{"subscriber"},
 			RawText:       "Subscribed at Tier 1!",
 			SubTier:       "Tier 1",
@@ -681,8 +681,8 @@ func seedDocShotsEvents(t *testing.T, sqlStore *eventlog.SQLiteBackend) {
 			Channel:       "pixelstreamer",
 			Kind:          "chat",
 			UserID:        "u-neon",
-			UserName:      "neon_fox",
-			DisplayName:   "NeonFox",
+			UserName:      "commandcentermoderator",
+			DisplayName:   "CommandCenterModerator",
 			Roles:         []string{"mod"},
 			RawText:       "Remember to hydrate! Sound mix is super crisp today.",
 			VoiceID:       "am_adam",
@@ -721,8 +721,8 @@ func seedDocShotsEvents(t *testing.T, sqlStore *eventlog.SQLiteBackend) {
 			Channel:       "@PixelStreamer",
 			Kind:          "chat",
 			UserID:        "u-devon",
-			UserName:      "devon_byte",
-			DisplayName:   "DevonByte",
+			UserName:      "cyberpunksynthwavedev",
+			DisplayName:   "CyberpunkSynthwaveDev",
 			RawText:       "Voice zoom command timed right on the finisher was comedy gold.",
 			VoiceID:       "supertonic:m3",
 			Speed:         1.0,
@@ -739,8 +739,8 @@ func seedDocShotsEvents(t *testing.T, sqlStore *eventlog.SQLiteBackend) {
 			Channel:       "#pixelstreamer",
 			Kind:          "chat",
 			UserID:        "u-alex",
-			UserName:      "alexplays",
-			DisplayName:   "AlexPlays",
+			UserName:      "therealpixelknight_ttv",
+			DisplayName:   "TheRealPixelKnight_TTV",
 			Roles:         []string{"subscriber"},
 			RawText:       "That boss fight comeback was unreal!",
 			VoiceID:       "af_bella",
@@ -818,6 +818,10 @@ func newDocShotsFixture(t *testing.T) *docShotsFixture {
 
 	appObj := test.NewApp()
 	mw := NewMainWindow(appObj, session)
+	session.SetOnOBSStatus(nil)
+	if be := session.BotEngine(); be != nil && be.OBSClient() != nil {
+		be.OBSClient().Disconnect()
+	}
 
 	emoteCache := NewEmoteCache(filepath.Join(tmpDir, "emotes"), nil)
 	mw.dashboardTab.SetEmoteCache(emoteCache)
@@ -852,7 +856,7 @@ func newDocShotsFixture(t *testing.T) *docShotsFixture {
 	mw.updatePlatformBadge("kick", "connected", "pixelstreamer")
 
 	mw.dashboardTab.updateCurrentlySpeaking(&queue.Item{
-		Event:   &chat.Event{UserName: "AlexPlays", Platform: "twitch"},
+		Event:   &chat.Event{UserName: "TheRealPixelKnight_TTV", Platform: "twitch"},
 		Text:    "That boss fight comeback was unreal!",
 		VoiceID: "af_bella",
 		Speed:   1.05,
@@ -917,7 +921,7 @@ func newDocShotsFixture(t *testing.T) *docShotsFixture {
 		},
 	})
 
-	mw.SetStatus("Connected to Twitch (#pixelstreamer), YouTube, and Kick • Ready.")
+	mw.SetStatus("Monitoring Twitch (#pixelstreamer), YouTube, and Kick • Ready.")
 
 	mw.Window.Show()
 	mw.Window.Resize(fyne.NewSize(1280, 880))
@@ -1002,7 +1006,7 @@ func TestGenerateDocShots(t *testing.T) {
 	if fix.mw.chatLogsTab != nil && len(fix.session.Config().Logging.LiveLogs) > 0 {
 		popWin := fix.mw.chatLogsTab.OpenLiveLogWindow(fix.session.Config().Logging.LiveLogs[0])
 		if popWin != nil {
-			popWin.Resize(fyne.NewSize(680, 520))
+			popWin.Resize(fyne.NewSize(860, 540))
 			captureWindowPNG(t, popWin, filepath.Join(outDir, "live-popout.png"))
 			popWin.Close()
 		}
@@ -1021,6 +1025,14 @@ func TestGenerateDocShots(t *testing.T) {
 		for idx, name := range botNames {
 			if idx < len(botTabs.Items) {
 				botTabs.SelectIndex(idx)
+				if idx == 1 && fix.mw.botTab != nil {
+					if fix.mw.botTab.expandedActions == nil {
+						fix.mw.botTab.expandedActions = make(map[string]bool)
+					}
+					fix.mw.botTab.expandedActions["act-sub-celebration"] = true
+					fix.mw.botTab.expandedActions["act-brb-switch"] = true
+					fix.mw.botTab.Refresh()
+				}
 				if idx == 4 && fix.mw.botTab != nil {
 					fix.mw.botTab.updateOBSStatusBadge(obs.ClientStatus{
 						State:      obs.StateConnected,
@@ -1057,7 +1069,7 @@ func TestGenerateDocShots(t *testing.T) {
 	selectSettingsItem(st.generalTabItem, st.generalPanel, 0)
 	shot("settings-general.png")
 
-	selectSettingsItem(st.generalTabItem, st.generalPanel, 4)
+	selectSettingsItem(st.generalTabItem, st.generalPanel, 3)
 	shot("settings-backups.png")
 
 	selectSettingsItem(st.obsTabItem, st.obsPanel, 0)
@@ -1066,7 +1078,7 @@ func TestGenerateDocShots(t *testing.T) {
 	selectSettingsItem(st.ttsTabItem, st.ttsPanel, 0)
 	shot("settings-tts-audio.png")
 
-	selectSettingsItem(st.ttsTabItem, st.ttsPanel, 3)
+	selectSettingsItem(st.ttsTabItem, st.ttsPanel, 2)
 	shot("settings-tts-hardware.png")
 
 	selectSettingsItem(st.voiceSubtitlesTabItem, st.voiceSubtitlesPanel, 0)

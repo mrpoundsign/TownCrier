@@ -44,10 +44,10 @@ type KickTabView struct {
 	roleChecks         map[string]*widget.Check
 	paidOnlyCheck      *widget.Check
 	overrides          *PlatformOverridesControl
-	connCard           *widget.Card
-	rulesCard          *widget.Card
-	notifsCard         *widget.Card
-	overridesCard      *widget.Card
+	connCard           *SectionCard
+	rulesCard          *SectionCard
+	notifsCard         *SectionCard
+	overridesCard      *SectionCard
 	panel              *sectionedPanel
 	notifChecks        []*widget.Check
 	notifEntries       []*ScrollPassEntry
@@ -197,7 +197,7 @@ func (v *KickTabView) UpdateStatus(status string, detail string) {
 	})
 }
 
-func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCard {
 	v.statusDot = newStatusDotIcon(resStatusDotSlate)
 	v.statusBadge = widget.NewLabelWithStyle("Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
@@ -245,21 +245,13 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Ca
 		v.UpdateStatus(status, detail)
 	})
 
-	v.hintLabel = widget.NewLabelWithStyle(
-		"⚠️ Unofficial Pusher WebSocket Connector (may break if Kick changes internal schema): Enter your Kick channel name or URL. Chat, subscriptions, gifted subs, and moderation deletions stream with zero OAuth required. Tip: If Cloudflare blocks automatic channel lookup, enter channelname#chatroom_id (or channelname#channel_id:chatroom_id).",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	v.hintLabel = widget.NewLabel("Unofficial Pusher WebSocket Connector (may break if Kick changes internal schema): Enter your Kick channel name or URL. Chat, subscriptions, gifted subs, and moderation deletions stream with zero OAuth required. Tip: If Cloudflare blocks automatic channel lookup, enter channelname#chatroom_id (or channelname#channel_id:chatroom_id).")
 	v.hintLabel.Wrapping = fyne.TextWrapWord
 
 	lookupURL, _ := url.Parse(kickChannelInfoLookupURL)
 	v.infoLink = widget.NewHyperlink("🔍 Look up Kick Channel & Chatroom ID (b3ck.com/kick/info)", lookupURL)
 
-	v.modHintLabel = widget.NewLabelWithStyle(
-		"🛡️ Optional OAuth: Sign in with Kick (OAuth 2.1 PKCE) to enable official Public API v1 channel/live detection and Chat Log moderation (Delete, Timeout, Ban).",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	v.modHintLabel = widget.NewLabel("Optional OAuth: Sign in with Kick (OAuth 2.1 PKCE) to enable official Public API v1 channel/live detection and Chat Log moderation (Delete, Timeout, Ban).")
 	v.modHintLabel.Wrapping = fyne.TextWrapWord
 
 	v.oauthStatusLabel = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -305,7 +297,7 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Ca
 		v.modHintLabel,
 	)
 
-	return widget.NewCard("Kick Connection", "Connects to Kick live chat & events via Pusher WebSocket + Official API v1", cardContent)
+	return NewSectionCard("Kick Connection", "Connects to Kick live chat & events via Pusher WebSocket + Official API v1", cardContent)
 }
 
 func (v *KickTabView) refreshOAuthState() {
@@ -439,7 +431,7 @@ func (v *KickTabView) startOAuthFlow() {
 	}()
 }
 
-func (v *KickTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *KickTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionCard {
 	rr := pCfg.ReadRules
 
 	v.allChatCheck = widget.NewCheck("Read All Chat Messages", func(b bool) {
@@ -589,10 +581,10 @@ func (v *KickTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.Car
 		v.paidOnlyCheck,
 	)
 
-	return widget.NewCard("Read Rules", "Control which Kick messages are spoken aloud", cardContent)
+	return NewSectionCard("Read Rules", "Control which Kick messages are spoken aloud", cardContent)
 }
 
-func (v *KickTabView) buildNotificationsCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *KickTabView) buildNotificationsCard(pCfg config.PlatformConfig) *SectionCard {
 	v.notifChecks = nil
 	v.notifEntries = nil
 	v.notifHelpMarkers = nil
@@ -704,10 +696,10 @@ func (v *KickTabView) buildNotificationsCard(pCfg config.PlatformConfig) *widget
 		notifsList.Add(row)
 	}
 
-	return widget.NewCard("Notification Events", "Spoken alert templates and minimum thresholds for Kick Subscriptions, Gifted Subs, Gifts, Hosts & Follows", notifsList)
+	return NewSectionCard("Notification Events", "Spoken alert templates and minimum thresholds for Kick Subscriptions, Gifted Subs, Gifts, Hosts & Follows", notifsList)
 }
 
-func (v *KickTabView) buildOverridesCard(_ config.PlatformConfig) *widget.Card {
+func (v *KickTabView) buildOverridesCard(_ config.PlatformConfig) *SectionCard {
 	v.overrides = NewPlatformOverridesControl(
 		v.window,
 		v.session,

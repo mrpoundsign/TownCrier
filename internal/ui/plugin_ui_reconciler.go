@@ -99,12 +99,12 @@ type reconciledNode struct {
 
 // ReconcilerCallbacks supplies host interactions from a declarative UI view to TownCrier.
 type ReconcilerCallbacks struct {
-	OnUIEvent     func(ev *pluginv1.UIEvent)
-	OnResync      func()
-	OnToast       func(msg string, tone pluginv1.SemanticTone)
-	OnTooltip     func(tip string)
-	AllowedHosts  []string
-	EnforceHosts  bool
+	OnUIEvent    func(ev *pluginv1.UIEvent)
+	OnResync     func()
+	OnToast      func(msg string, tone pluginv1.SemanticTone)
+	OnTooltip    func(tip string)
+	AllowedHosts []string
+	EnforceHosts bool
 }
 
 // PluginUIReconciler mounts and incrementally patches a declarative UINode tree onto Fyne widgets.

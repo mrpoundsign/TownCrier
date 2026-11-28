@@ -320,7 +320,3 @@ func TestMainWindowGeometryPersistence(t *testing.T) {
 		t.Fatalf("expected persisted window size 1480x920, got %dx%d", savedCfg.WindowWidth, savedCfg.WindowHeight)
 	}
 }
-
-
-
-

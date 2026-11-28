@@ -111,7 +111,7 @@ func FormatVoiceSpeedSummary(voiceID string, speed float32) string {
 	if speed <= 0 {
 		speed = 1.0
 	}
-	return fmt.Sprintf("%s  •  %.2fx", tts.VoiceDisplayName(id), speed)
+	return fmt.Sprintf("%s  •  %.2fx", cleanVoiceDisplayName(tts.VoiceDisplayName(id)), speed)
 }
 
 // FormatChatterVoiceSpeedSummary formats a chatter's voice ID, per-user speed multiplier, and resulting effective speed.
@@ -209,6 +209,7 @@ func NewVoiceSpeedField(
 	}
 
 	f.Label = widget.NewLabel(f.summaryText())
+	f.Label.TextStyle = fyne.TextStyle{Bold: true}
 	f.Label.Truncation = fyne.TextTruncateEllipsis
 
 	f.EditBtn = widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
@@ -752,4 +753,3 @@ func ShowPermittedVoicesDialog(
 	dlg.Resize(fyne.NewSize(580, 500))
 	dlg.Show()
 }
-

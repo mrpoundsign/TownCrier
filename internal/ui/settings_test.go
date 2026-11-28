@@ -1163,4 +1163,65 @@ func TestSettingsView_GranularWebServerAndOverlayToggles(t *testing.T) {
 	}
 }
 
+func TestSettingsView_SystemOverviewLiveUpdates(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("SystemOverviewTest")
 
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	cfg.Bot.Enabled = true
+	cfg.Translation.Enabled = true
+	cfg.SetVoiceDetectionEnabled(true)
+	cfg.VoiceSubtitles.Enabled = true
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	view := NewSettingsView(w, cfg, nil, nil)
+	view.SetSession(sess)
+	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
+		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil
+	})
+	view.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	_ = view.Build()
+
+	if view.generalSummarySubVal == nil || view.generalSummaryPlatVal == nil {
+		t.Fatal("expected generalSummarySubVal and generalSummaryPlatVal to be initialized")
+	}
+	if view.generalSummarySubVal.Text != "6 / 6 Active" {
+		t.Fatalf("expected initial subsystems summary '6 / 6 Active', got %q", view.generalSummarySubVal.Text)
+	}
+	if view.generalSummaryPlatVal.Text != "4 / 4 Enabled" {
+		t.Fatalf("expected initial platforms summary '4 / 4 Enabled', got %q", view.generalSummaryPlatVal.Text)
+	}
+
+	view.enableBotCheck.SetChecked(false)
+	if view.generalSummarySubVal.Text != "5 / 6 Active" {
+		t.Fatalf("expected '5 / 6 Active' after disabling bot, got %q", view.generalSummarySubVal.Text)
+	}
+	view.enableTranslationCheck.SetChecked(false)
+	if view.generalSummarySubVal.Text != "4 / 6 Active" {
+		t.Fatalf("expected '4 / 6 Active' after disabling translation, got %q", view.generalSummarySubVal.Text)
+	}
+	view.enableLogCheck.SetChecked(false)
+	if view.generalSummarySubVal.Text != "3 / 6 Active" {
+		t.Fatalf("expected '3 / 6 Active' after disabling logging, got %q", view.generalSummarySubVal.Text)
+	}
+	view.enableBotCheck.SetChecked(true)
+	if view.generalSummarySubVal.Text != "4 / 6 Active" {
+		t.Fatalf("expected '4 / 6 Active' after re-enabling bot, got %q", view.generalSummarySubVal.Text)
+	}
+
+	view.twitchCheck.SetChecked(false)
+	if view.generalSummaryPlatVal.Text != "3 / 4 Enabled" {
+		t.Fatalf("expected '3 / 4 Enabled' after disabling twitch, got %q", view.generalSummaryPlatVal.Text)
+	}
+	view.kickCheck.SetChecked(false)
+	if view.generalSummaryPlatVal.Text != "2 / 4 Enabled" {
+		t.Fatalf("expected '2 / 4 Enabled' after disabling kick, got %q", view.generalSummaryPlatVal.Text)
+	}
+	view.twitchCheck.SetChecked(true)
+	if view.generalSummaryPlatVal.Text != "3 / 4 Enabled" {
+		t.Fatalf("expected '3 / 4 Enabled' after re-enabling twitch, got %q", view.generalSummaryPlatVal.Text)
+	}
+}

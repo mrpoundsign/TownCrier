@@ -43,10 +43,10 @@ type YouTubeTabView struct {
 	roleChecks         map[string]*widget.Check
 	paidOnlyCheck      *widget.Check
 	overrides          *PlatformOverridesControl
-	connCard           *widget.Card
-	rulesCard          *widget.Card
-	notifsCard         *widget.Card
-	overridesCard      *widget.Card
+	connCard           *SectionCard
+	rulesCard          *SectionCard
+	notifsCard         *SectionCard
+	overridesCard      *SectionCard
 	panel              *sectionedPanel
 	notifChecks        []*widget.Check
 	notifEntries       []*ScrollPassEntry
@@ -187,7 +187,7 @@ func (v *YouTubeTabView) UpdateStatus(status string, detail string) {
 	})
 }
 
-func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCard {
 	v.statusDot = newStatusDotIcon(resStatusDotSlate)
 	v.statusBadge = widget.NewLabelWithStyle("Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
@@ -235,18 +235,10 @@ func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget
 		v.UpdateStatus(status, detail)
 	})
 
-	v.hintLabel = widget.NewLabelWithStyle(
-		"✓ Zero-Config Mode: Enter your YouTube channel name, channel URL, or live video URL (no @ required). Public chat, Super Chats, Super Stickers, Gifts (Jewels), and Memberships work automatically with no OAuth or API key needed.",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	v.hintLabel = widget.NewLabel("Zero-Config Mode: Enter your YouTube channel name, channel URL, or live video URL (no @ required). Public chat, Super Chats, Super Stickers, Gifts (Jewels), and Memberships work automatically with no OAuth or API key needed.")
 	v.hintLabel.Wrapping = fyne.TextWrapWord
 
-	v.modHintLabel = widget.NewLabelWithStyle(
-		"🛡️ Optional OAuth: Sign in with Google/YouTube to enable direct broadcast detection (including Private & Unlisted streams) and Chat Log moderation (Delete, Timeout, Ban).",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	v.modHintLabel = widget.NewLabel("Optional OAuth: Sign in with Google/YouTube to enable direct broadcast detection (including Private & Unlisted streams) and Chat Log moderation (Delete, Timeout, Ban).")
 	v.modHintLabel.Wrapping = fyne.TextWrapWord
 
 	v.oauthStatusLabel = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -327,7 +319,7 @@ func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget
 		v.modHintLabel,
 	)
 
-	return widget.NewCard("YouTube Live Connection", "Auto-detects live broadcasts and reads chat & paid events", cardContent)
+	return NewSectionCard("YouTube Live Connection", "Auto-detects live broadcasts and reads chat & paid events", cardContent)
 }
 
 func (v *YouTubeTabView) refreshOAuthState() {
@@ -492,7 +484,7 @@ func (v *YouTubeTabView) startOAuthFlow() {
 	}()
 }
 
-func (v *YouTubeTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *YouTubeTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionCard {
 	rr := pCfg.ReadRules
 
 	v.allChatCheck = widget.NewCheck("Read All Chat Messages", func(b bool) {
@@ -640,10 +632,10 @@ func (v *YouTubeTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.
 		v.paidOnlyCheck,
 	)
 
-	return widget.NewCard("Read Rules", "Control which YouTube messages are spoken aloud", cardContent)
+	return NewSectionCard("Read Rules", "Control which YouTube messages are spoken aloud", cardContent)
 }
 
-func (v *YouTubeTabView) buildNotificationsCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *YouTubeTabView) buildNotificationsCard(pCfg config.PlatformConfig) *SectionCard {
 	v.notifChecks = nil
 	v.notifEntries = nil
 	v.notifHelpMarkers = nil
@@ -722,10 +714,10 @@ func (v *YouTubeTabView) buildNotificationsCard(pCfg config.PlatformConfig) *wid
 		notifsList.Add(row)
 	}
 
-	return widget.NewCard("Notification Events", "Spoken alert templates for YouTube Super Chats, Gifts & Memberships", notifsList)
+	return NewSectionCard("Notification Events", "Spoken alert templates for YouTube Super Chats, Gifts & Memberships", notifsList)
 }
 
-func (v *YouTubeTabView) buildOverridesCard(_ config.PlatformConfig) *widget.Card {
+func (v *YouTubeTabView) buildOverridesCard(_ config.PlatformConfig) *SectionCard {
 	v.overrides = NewPlatformOverridesControl(
 		v.window,
 		v.session,

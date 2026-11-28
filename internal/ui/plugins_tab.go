@@ -133,7 +133,7 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 		container.NewHBox(v.openDirBtn, v.addPathBtn, v.reloadBtn, layout.NewSpacer()),
 	)
 	header := container.NewVBox(
-		widget.NewCard("Plugin System", "Host sandboxed WebAssembly (.wasm) and trusted Native Subprocess plugins via Protobuf v1.0.0.", container.NewVBox(toolbar, v.extraBox)),
+		NewSectionCard("Plugin System", "Host sandboxed WebAssembly (.wasm) and trusted Native Subprocess plugins via Protobuf v1.0.0.", container.NewVBox(toolbar, v.extraBox)),
 	)
 
 	if v.session != nil && v.session.PluginManager() != nil {
@@ -143,7 +143,27 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 	}
 
 	v.Refresh()
-	return newPanelVScroll(container.NewVBox(header, v.cardsBox))
+	runtimeCard := NewSectionCard(
+		"Plugin Runtime & Security Model",
+		"Dual-backend Protobuf plugin architecture (protocol v1.0.0)",
+		NewSubgroupBox(container.NewVBox(
+			NewRowCard(container.NewBorder(nil, nil, NewBadgePill("WebAssembly (.wasm)", badgeSky), nil,
+				container.NewThemeOverride(func() *widget.Label {
+					l := widget.NewLabel("Runs inside an isolated wazero sandbox with explicit host capability grants (plugins/wasm/).")
+					l.Wrapping = fyne.TextWrapWord
+					return l
+				}(), &subtleTextTheme{}),
+			)),
+			NewRowCard(container.NewBorder(nil, nil, NewBadgePill("Native Subprocess", badgeAmber), nil,
+				container.NewThemeOverride(func() *widget.Label {
+					l := widget.NewLabel("Requires explicit manual approval per SHA-256 binary fingerprint before auto-launch (plugins/native/).")
+					l.Wrapping = fyne.TextWrapWord
+					return l
+				}(), &subtleTextTheme{}),
+			)),
+		)),
+	)
+	return newPanelVScroll(container.NewVBox(header, v.cardsBox, runtimeCard))
 }
 
 // Close unsubscribes any plugin status listener.
@@ -186,7 +206,7 @@ func (v *PluginsTabView) Refresh() {
 		}
 		empty := widget.NewLabel(dirMsg)
 		empty.Wrapping = fyne.TextWrapWord
-		v.cardsBox.Objects = []fyne.CanvasObject{widget.NewCard("Installed Plugins", "", empty)}
+		v.cardsBox.Objects = []fyne.CanvasObject{NewSectionCard("Installed Plugins", "", empty)}
 		v.cardsBox.Refresh()
 		return
 	}
@@ -278,13 +298,32 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 	if p.Version != "" {
 		title += " v" + p.Version
 	}
-	subParts := []string{runtimeBadge, "Status: " + formatPluginStateLabel(p.State)}
+	stateLabel := formatPluginStateLabel(p.State)
+	var subParts []string
 	if p.APIVersion != "" && p.APIVersion != "unspecified" {
 		subParts = append(subParts, "API "+p.APIVersion)
 	}
 	if p.Author != "" {
 		subParts = append(subParts, "by "+p.Author)
 	}
+
+	runtimeTone := badgeSky
+	if p.Runtime == pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE {
+		runtimeTone = badgeAmber
+	}
+	stateTone := badgeSlate
+	switch p.State {
+	case pluginhost.StatusRunning:
+		stateTone = badgeEmerald
+	case pluginhost.StatusAwaitingTrust:
+		stateTone = badgeAmber
+	case pluginhost.StatusError:
+		stateTone = badgeRose
+	}
+	badgesRow := container.NewHBox(
+		NewBadgePill(runtimeBadge, runtimeTone),
+		NewBadgePill(stateLabel, stateTone),
+	)
 
 	var body []fyne.CanvasObject
 	if p.Description != "" {
@@ -294,30 +333,35 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 	}
 
 	if p.State == pluginhost.StatusAwaitingTrust && p.Runtime == pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE {
-		warnLbl := widget.NewLabelWithStyle(
+		body = append(body, NewCalloutBanner(
 			"Security Notice: Native plugins run unsandboxed with your Windows user permissions. Verify publisher and fingerprint before approving.",
-			fyne.TextAlignLeading,
-			fyne.TextStyle{Bold: true},
-		)
-		warnLbl.Wrapping = fyne.TextWrapWord
-		body = append(body, warnLbl)
+			badgeAmber,
+		))
 	}
 
 	displayPath := formatPluginDisplayPath(mgr, p.Path)
-	metaLines := []string{"ID: " + p.UUID}
+	metaBoxContent := container.NewVBox(
+		NewFormRow(80, "ID:", widget.NewLabelWithStyle(p.UUID, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})),
+	)
 	if displayPath != "" {
-		metaLines = append(metaLines, "Manifest: "+displayPath)
+		pathLbl := widget.NewLabel(displayPath)
+		pathLbl.Wrapping = fyne.TextWrapWord
+		metaBoxContent.Add(NewFormRow(80, "Manifest:", pathLbl))
 	}
 	if p.BinarySHA256 != "" {
-		fp := p.BinarySHA256
-		if len(fp) > 16 {
-			fp = fp[:16] + "..."
-		}
-		metaLines = append(metaLines, "SHA-256: "+fp)
+		shaFull := p.BinarySHA256
+		shaLbl := widget.NewLabelWithStyle(shaFull, fyne.TextAlignLeading, fyne.TextStyle{Monospace: true})
+		shaLbl.Wrapping = fyne.TextWrapBreak
+		copyBtn := widget.NewButtonWithIcon("Copy Hash", theme.ContentCopyIcon(), func() {
+			if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
+				a.Clipboard().SetContent(shaFull)
+			}
+			v.reportStatus("✓ Copied SHA-256 fingerprint for " + p.Name)
+		})
+		copyBtn.Importance = widget.MediumImportance
+		metaBoxContent.Add(NewFormRow(80, "SHA-256:", container.NewBorder(nil, nil, nil, container.NewCenter(copyBtn), shaLbl)))
 	}
-	meta := widget.NewLabel(strings.Join(metaLines, "\n"))
-	meta.Wrapping = fyne.TextWrapWord
-	body = append(body, meta)
+	body = append(body, NewSubgroupBox(metaBoxContent))
 
 	if permLine := formatPermissionsSummary(p); permLine != "" {
 		pLbl := widget.NewLabel(permLine)
@@ -421,7 +465,9 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 		body = append(body, container.NewHBox(actions...))
 	}
 
-	return widget.NewCard(title, strings.Join(subParts, " • "), container.NewVBox(body...))
+	card := NewSectionCard(title, strings.Join(subParts, " • "), container.NewVBox(body...))
+	card.SetHeaderRight(badgesRow)
+	return card
 }
 
 func (v *PluginsTabView) openPluginSettingsDialog(mgr *pluginhost.Manager, p pluginhost.PluginStatus) {

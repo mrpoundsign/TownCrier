@@ -24,7 +24,7 @@ func TestHoverCellLabelClickable(t *testing.T) {
 	tooltip := "User tooltip • Click to open profile in browser: https://www.twitch.tv/coolstreamer"
 
 	label := &hoverCellLabel{
-		tooltip:   tooltip,
+		tooltip: tooltip,
 		onTap: func() {
 			tapped = true
 		},

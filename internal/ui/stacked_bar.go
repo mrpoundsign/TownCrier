@@ -2,12 +2,10 @@ package ui
 
 import (
 	"image/color"
-	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
@@ -43,10 +41,10 @@ func NewModelColorBadge(familyID string, text string, bold bool) fyne.CanvasObje
 	swatchWrap := container.NewCenter(swatch)
 
 	lbl := widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Bold: bold})
-	return container.NewHBox(swatchWrap, lbl)
+	return container.NewHBox(swatchWrap, container.NewCenter(lbl))
 }
 
-// StackedImpactBar is a horizontal multi-segment bar graph widget that visualizes additive contributions per model family.
+// StackedImpactBar is a sleek horizontal multi-segment meter visualizing additive contributions per model family.
 type StackedImpactBar struct {
 	widget.BaseWidget
 	segments []tts.ImpactSegment
@@ -60,7 +58,7 @@ func NewStackedImpactBar() *StackedImpactBar {
 	return b
 }
 
-// SetData updates the segments and overlay text on the stacked bar and refreshes its canvas.
+// SetData updates the segments and summary metadata on the stacked bar and refreshes its canvas.
 func (b *StackedImpactBar) SetData(segments []tts.ImpactSegment, text string) {
 	b.segments = append(b.segments[:0], segments...)
 	b.text = text
@@ -69,39 +67,27 @@ func (b *StackedImpactBar) SetData(segments []tts.ImpactSegment, text string) {
 
 // CreateRenderer implements fyne.Widget.
 func (b *StackedImpactBar) CreateRenderer() fyne.WidgetRenderer {
-	bg := canvas.NewRectangle(color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xFF})
-	bg.CornerRadius = 4
-	bg.StrokeColor = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF}
+	bg := canvas.NewRectangle(colorInputWell)
+	bg.CornerRadius = 5
+	bg.StrokeColor = colorRowBorder
 	bg.StrokeWidth = 1
 
-	labelBg := canvas.NewRectangle(color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xE6})
-	labelBg.CornerRadius = 4
-
-	label := canvas.NewText("", color.NRGBA{R: 0xF8, G: 0xFA, B: 0xFC, A: 0xFF})
-	label.Alignment = fyne.TextAlignCenter
-	label.TextStyle = fyne.TextStyle{Bold: true}
-	label.TextSize = theme.TextSize() - 1
-
 	r := &stackedImpactBarRenderer{
-		bar:     b,
-		bg:      bg,
-		labelBg: labelBg,
-		label:   label,
+		bar: b,
+		bg:  bg,
 	}
 	r.Refresh()
 	return r
 }
 
 type stackedImpactBarRenderer struct {
-	bar     *StackedImpactBar
-	bg      *canvas.Rectangle
-	rects   []*canvas.Rectangle
-	labelBg *canvas.Rectangle
-	label   *canvas.Text
+	bar   *StackedImpactBar
+	bg    *canvas.Rectangle
+	rects []*canvas.Rectangle
 }
 
 func (r *stackedImpactBarRenderer) MinSize() fyne.Size {
-	return fyne.NewSize(180, 26)
+	return fyne.NewSize(180, 14)
 }
 
 func (r *stackedImpactBarRenderer) Layout(size fyne.Size) {
@@ -111,6 +97,7 @@ func (r *stackedImpactBarRenderer) Layout(size fyne.Size) {
 	x := float32(1)
 	innerW := max(size.Width-2, 0)
 	innerH := max(size.Height-2, 0)
+	segGap := float32(1)
 
 	for i, seg := range r.bar.segments {
 		if i >= len(r.rects) {
@@ -121,33 +108,23 @@ func (r *stackedImpactBarRenderer) Layout(size fyne.Size) {
 		if w < 3 && seg.Fraction > 0 {
 			w = 3
 		}
-		if x+w > size.Width-1 {
-			w = max(size.Width-1-x, 0)
+		drawW := w
+		if i < len(r.bar.segments)-1 && drawW > segGap+2 {
+			drawW -= segGap
+		}
+		if x+drawW > size.Width-1 {
+			drawW = max(size.Width-1-x, 0)
 		}
 		rect.Move(fyne.NewPos(x, 1))
-		rect.Resize(fyne.NewSize(w, innerH))
+		rect.Resize(fyne.NewSize(drawW, innerH))
 		x += w
 	}
-
-	lblMin := r.label.MinSize()
-	pillW := min(size.Width-8, lblMin.Width+16)
-	if pillW < 0 {
-		pillW = 0
-	}
-	pillH := min(size.Height-4, lblMin.Height+4)
-	if pillH < 0 {
-		pillH = 0
-	}
-	r.labelBg.Move(fyne.NewPos((size.Width-pillW)/2, (size.Height-pillH)/2))
-	r.labelBg.Resize(fyne.NewSize(pillW, pillH))
-
-	r.label.Resize(size)
-	r.label.Move(fyne.NewPos(0, (size.Height-lblMin.Height)/2))
 }
 
 func (r *stackedImpactBarRenderer) Refresh() {
 	for len(r.rects) < len(r.bar.segments) {
 		rect := canvas.NewRectangle(color.Transparent)
+		rect.CornerRadius = 2
 		r.rects = append(r.rects, rect)
 	}
 	for i := range r.rects {
@@ -161,27 +138,17 @@ func (r *stackedImpactBarRenderer) Refresh() {
 		r.rects[i].Refresh()
 	}
 
-	r.label.Text = r.bar.text
-	r.label.TextSize = max(theme.TextSize()-1, 11)
-	if strings.TrimSpace(r.bar.text) == "" {
-		r.labelBg.Hide()
-	} else {
-		r.labelBg.Show()
-	}
-	r.label.Refresh()
-	r.labelBg.Refresh()
 	r.bg.Refresh()
 	r.Layout(r.bar.Size())
 	canvas.Refresh(r.bar)
 }
 
 func (r *stackedImpactBarRenderer) Objects() []fyne.CanvasObject {
-	objs := make([]fyne.CanvasObject, 0, len(r.rects)+3)
+	objs := make([]fyne.CanvasObject, 0, len(r.rects)+1)
 	objs = append(objs, r.bg)
 	for _, rect := range r.rects {
 		objs = append(objs, rect)
 	}
-	objs = append(objs, r.labelBg, r.label)
 	return objs
 }
 
