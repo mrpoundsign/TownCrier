@@ -547,7 +547,7 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 					app.Clipboard().SetContent(dResp.UserCode)
 				}
 				if parsed, parseErr := url.Parse(verifyURL); parseErr == nil {
-					_ = fyne.CurrentApp().OpenURL(parsed)
+					_ = openExternalURL(parsed)
 				}
 				waitLabel.SetText("✓ Code copied! Paste it on twitch.tv/activate and click Authorize.")
 			})

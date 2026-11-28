@@ -1747,8 +1747,8 @@ func (v *SettingsView) openOverlayDesignerTab(tab string) {
 		q = map[string]string{"tab": strings.TrimSpace(tab)}
 	}
 	targetURL := v.overlayURL("/overlay/designer", q)
-	if parsed, err := url.Parse(targetURL); err == nil && fyne.CurrentApp() != nil {
-		_ = fyne.CurrentApp().OpenURL(parsed)
+	if parsed, err := url.Parse(targetURL); err == nil {
+		_ = openExternalURL(parsed)
 	}
 	if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 		app.Clipboard().SetContent(targetURL)

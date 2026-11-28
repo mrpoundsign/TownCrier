@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -98,9 +97,7 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 		}
 		_ = os.MkdirAll(filepath.Join(base, "wasm"), 0o755)
 		_ = os.MkdirAll(filepath.Join(base, "native"), 0o755)
-		if u, err := url.Parse("file://" + filepath.ToSlash(base)); err == nil && fyne.CurrentApp() != nil {
-			_ = fyne.CurrentApp().OpenURL(u)
-		}
+		_ = openLocalPath(base)
 		v.reportStatus("Plugins folder: " + base)
 	})
 

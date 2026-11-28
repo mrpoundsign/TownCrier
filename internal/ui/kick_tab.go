@@ -409,11 +409,7 @@ func (v *KickTabView) startOAuthFlow() {
 			if err != nil {
 				return err
 			}
-			appInst := fyne.CurrentApp()
-			if appInst != nil {
-				return appInst.OpenURL(u)
-			}
-			return nil
+			return openExternalURL(u)
 		})
 		fyne.Do(func() {
 			if err == nil && tok != nil && tok.Slug != "" && v.channelEntry != nil {

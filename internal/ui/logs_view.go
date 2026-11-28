@@ -2325,12 +2325,10 @@ func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.Canvas
 	profURL := platform.ProfileURL(e.Platform, uName, e.UserID)
 	var onUserTap func()
 	if profURL != "" {
-		userTip += " • Click to open profile in browser: " + profURL
+		userTip += " • Click to open profile: " + profURL
 		onUserTap = func() {
 			if u, err := url.Parse(profURL); err == nil {
-				if appInst := fyne.CurrentApp(); appInst != nil {
-					_ = appInst.OpenURL(u)
-				}
+				_ = openExternalURL(u)
 			}
 		}
 	}
