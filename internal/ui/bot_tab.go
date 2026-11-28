@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/layout"
@@ -34,6 +35,7 @@ type BotTabView struct {
 	onConfigChanged func()
 
 	engineStatusLbl *widget.Label
+	obsStatusDot    *canvas.Image
 	obsStatusLbl    *widget.Label
 	obsBadgeMu      sync.Mutex
 
@@ -131,7 +133,8 @@ func newBotItemID(prefix string) string {
 // Build constructs the complete Bot Automation workspace.
 func (v *BotTabView) Build() fyne.CanvasObject {
 	v.engineStatusLbl = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	v.obsStatusLbl = widget.NewLabelWithStyle("OBS: Disconnected", fyne.TextAlignLeading, fyne.TextStyle{})
+	v.obsStatusDot = newStatusDotIcon(resStatusDotSlate)
+	v.obsStatusLbl = widget.NewLabelWithStyle("OBS Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
 	subTabs := container.NewAppTabs(
 		container.NewTabItemWithIcon("Commands & Voice", theme.MailReplyAllIcon(), v.buildCommandsAndVoiceTab()),
@@ -191,23 +194,25 @@ func (v *BotTabView) updateOBSStatusBadge(st obs.ClientStatus) {
 	if v.obsStatusLbl == nil {
 		return
 	}
-	next := "⚪ OBS Disconnected"
+	dotRes := resStatusDotSlate
+	next := "OBS Disconnected"
 	switch st.State {
 	case obs.StateConnected:
+		dotRes = resStatusDotGreen
 		ver := strings.TrimSpace(st.OBSVersion)
 		if ver != "" {
-			next = fmt.Sprintf("🟢 OBS %s (%s)", ver, st.Address)
+			next = fmt.Sprintf("Connected — OBS %s (%s)", ver, st.Address)
 		} else {
-			next = fmt.Sprintf("🟢 OBS Connected (%s)", st.Address)
+			next = fmt.Sprintf("Connected — OBS (%s)", st.Address)
 		}
 	case obs.StateConnecting:
-		next = fmt.Sprintf("🟡 OBS Connecting (%s)...", st.Address)
+		dotRes = resStatusDotAmber
+		next = fmt.Sprintf("Connecting (%s)...", st.Address)
 	case obs.StateError:
-		next = "🔴 OBS Error: " + st.LastError
+		dotRes = resStatusDotRed
+		next = "OBS Error: " + st.LastError
 	}
-	if v.obsStatusLbl.Text != next {
-		v.obsStatusLbl.SetText(next)
-	}
+	setStatusIndicator(v.obsStatusDot, v.obsStatusLbl, dotRes, next)
 	v.refreshOBSInventorySummary()
 }
 
@@ -1004,7 +1009,11 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			if t.ConsumeTTS {
 				meta = append(meta, "Suppresses TTS")
 			}
-			meta = append(meta, "→ "+v.actionName(b, t.ActionID))
+			actionTarget := v.actionName(b, t.ActionID)
+			subText := strings.Join(meta, " • ")
+			if actionTarget != "" {
+				subText += "  →  " + actionTarget
+			}
 
 			enabledChk := widget.NewCheck("Enabled", func(checked bool) {
 				if v.initializing {
@@ -1041,6 +1050,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 					}
 				})
 			})
+			delBtn.Importance = widget.LowImportance
 			top := container.NewHBox(
 				widget.NewLabelWithStyle(t.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 				layout.NewSpacer(),
@@ -1049,7 +1059,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 				editBtn,
 				delBtn,
 			)
-			sub := widget.NewLabel(strings.Join(meta, " • "))
+			sub := widget.NewLabel(subText)
 			sub.Wrapping = fyne.TextWrapWord
 			rows = append(rows, container.NewVBox(top, sub, widget.NewSeparator()))
 		}
@@ -1319,6 +1329,7 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 				}
 			})
 		})
+		delActBtn.Importance = widget.LowImportance
 
 		subRows := make([]fyne.CanvasObject, 0, len(a.SubActions)+1)
 		if len(a.SubActions) == 0 {
@@ -1371,7 +1382,8 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 		}
 		hdr := container.NewHBox(
 			toggleBtn,
-			widget.NewLabelWithStyle(fmt.Sprintf("%s  (Queue: %s • %d %s)", a.Name, v.queueName(b, qName), len(a.SubActions), stepUnit), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			widget.NewLabelWithStyle(a.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			widget.NewLabel(fmt.Sprintf("• Queue: %s • %d %s", v.queueName(b, qName), len(a.SubActions), stepUnit)),
 			layout.NewSpacer(),
 			enabledChk,
 			testBtn,
@@ -2260,7 +2272,24 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 		for i, tm := range b.Timers {
 			idx := i
 			t := tm
-			lbl := fmt.Sprintf("%s  (every %ds, minLines=%d, liveOnly=%v → %s)", t.Name, t.IntervalSeconds, t.MinChatLines, t.LiveOnly, v.actionName(b, t.ActionID))
+			intervalLabel := fmt.Sprintf("Every %ds", t.IntervalSeconds)
+			if t.IntervalSeconds >= 60 && t.IntervalSeconds%60 == 0 {
+				mins := t.IntervalSeconds / 60
+				intervalLabel = fmt.Sprintf("Every %d min", mins)
+			}
+			var timerMeta []string
+			timerMeta = append(timerMeta, intervalLabel)
+			if t.MinChatLines > 0 {
+				timerMeta = append(timerMeta, fmt.Sprintf("Min %d chat lines", t.MinChatLines))
+			}
+			if t.LiveOnly {
+				timerMeta = append(timerMeta, "Live stream only")
+			}
+			timerSub := strings.Join(timerMeta, " • ")
+			if actName := v.actionName(b, t.ActionID); actName != "" {
+				timerSub += "  →  " + actName
+			}
+
 			chk := widget.NewCheck("Enabled", func(checked bool) {
 				if v.initializing {
 					return
@@ -2285,7 +2314,17 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 					}
 				})
 			})
-			rows = append(rows, container.NewHBox(widget.NewLabel(lbl), layout.NewSpacer(), chk, editBtn, delBtn))
+			delBtn.Importance = widget.LowImportance
+			top := container.NewHBox(
+				widget.NewLabelWithStyle(t.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+				layout.NewSpacer(),
+				chk,
+				editBtn,
+				delBtn,
+			)
+			sub := widget.NewLabel(timerSub)
+			sub.Wrapping = fyne.TextWrapWord
+			rows = append(rows, container.NewVBox(top, sub, widget.NewSeparator()))
 		}
 		v.timersBox.Objects = rows
 		v.timersBox.Refresh()
@@ -2638,10 +2677,15 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 			v.reportStatus("✓ Session variables reset to declared defaults.")
 		}
 	})
+	varsHelpLbl := widget.NewLabel(
+		"Global (%global.<name>%) persists across restarts in bot_state.db; Session (%session.<name>%) resets when a new stream session starts. Declare Per-Action (%action.<name>%) variables on individual Actions.",
+	)
+	varsHelpLbl.Wrapping = fyne.TextWrapWord
 	varsCard := widget.NewCard(
 		"Declared Variables (Global & Session)",
-		"Global (%global.<name>%) persists across restarts in bot_state.db; Session (%session.<name>%) resets when a new stream session starts. Declare Per-Action (%action.<name>%) variables on individual Actions.",
+		"Persistent global and per-stream session variables",
 		container.NewVBox(
+			varsHelpLbl,
 			container.NewGridWithColumns(5, varScopeSelect, varKeyEntry, varKindSelect, varValEntry, setVarBtn),
 			container.NewHBox(resetSessVarsBtn),
 			v.varsBox,
@@ -2974,7 +3018,7 @@ func (v *BotTabView) buildOBSTab() fyne.CanvasObject {
 		"OBS Studio WebSocket v5",
 		"Configure obs-websocket (Tools → WebSocket Server Settings in OBS Studio v28+)",
 		container.NewVBox(
-			v.obsStatusLbl,
+			newStatusIndicatorRow(v.obsStatusDot, v.obsStatusLbl),
 			v.obsInventoryLbl,
 			v.obsEnabledCheck,
 			v.obsAutoReconnChk,

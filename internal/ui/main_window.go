@@ -302,13 +302,13 @@ func (mw *MainWindow) startStartupUpdateCheck() {
 		fyne.Do(func() {
 			mw.pendingRelease = rel
 			if mw.updateBtn != nil {
-				mw.updateBtn.SetText("⬆ Update v" + rel.Version)
+				mw.updateBtn.SetText("Update v" + rel.Version)
 				mw.updateBtn.Show()
 			}
 			if mw.headerBar != nil {
 				mw.headerBar.Refresh()
 			}
-			mw.SetStatus("⬆ Update available: TownCrier v" + rel.Version + " — click 'Update' in the top bar.")
+			mw.SetStatus("Update available: TownCrier v" + rel.Version + " — click 'Update' in the top bar.")
 
 			// Never interrupt an active broadcast with a modal update dialog
 			if mw.Session.IsStreamLive() {
@@ -349,9 +349,12 @@ func (mw *MainWindow) initStatusBar() {
 	}
 
 	statusRow := container.NewBorder(nil, nil, nil, mw.panicBtn, mw.statusLabel)
-	mw.statusBar = container.NewVBox(
-		widget.NewSeparator(),
-		container.NewPadded(statusRow),
+	mw.statusBar = container.NewStack(
+		canvas.NewRectangle(colorFooterSurface),
+		container.NewVBox(
+			widget.NewSeparator(),
+			container.NewPadded(statusRow),
+		),
 	)
 }
 
@@ -603,7 +606,7 @@ func (mw *MainWindow) initViews() {
 	mw.botBtn = widget.NewButtonWithIcon("Bot", theme.ComputerIcon(), func() { mw.SelectTab(TabIndexBot) })
 	mw.viewersBtn = widget.NewButtonWithIcon("Viewers", theme.AccountIcon(), func() { mw.SelectTab(TabIndexViewers) })
 	mw.logsBtn = widget.NewButtonWithIcon("Logs", theme.DocumentIcon(), func() { mw.SelectTab(TabIndexLogs) })
-	mw.settingsBtn = widget.NewButtonWithIcon("", theme.SettingsIcon(), func() { mw.SelectTab(TabIndexSettings) })
+	mw.settingsBtn = widget.NewButtonWithIcon("Settings", theme.SettingsIcon(), func() { mw.SelectTab(TabIndexSettings) })
 
 	mw.SelectTab(TabIndexDashboard)
 	mw.initPluginTabs()
@@ -936,16 +939,16 @@ func (mw *MainWindow) initHeader() {
 	volContainer := container.NewBorder(nil, nil, volLabel, nil, container.NewStack(volSliderSpacer, mw.volumeSlider))
 	mw.volContainer = volContainer
 
-	mw.pluginTrustBtn = widget.NewButtonWithIcon("⚠ Plugin Approval", theme.WarningIcon(), func() {
+	mw.pluginTrustBtn = widget.NewButtonWithIcon("Plugin Approval", theme.WarningIcon(), func() {
 		mw.SelectTab(TabIndexSettings)
 		if mw.settingsTab != nil {
 			mw.settingsTab.SelectPluginsTab()
 		}
 	})
-	mw.pluginTrustBtn.Importance = widget.HighImportance
+	mw.pluginTrustBtn.Importance = widget.WarningImportance
 	mw.pluginTrustBtn.Hide()
 
-	mw.updateBtn = widget.NewButtonWithIcon("⬆ Update", theme.DownloadIcon(), func() {
+	mw.updateBtn = widget.NewButtonWithIcon("Update", theme.DownloadIcon(), func() {
 		if mw.pendingRelease != nil {
 			ShowTownCrierUpdateDialog(mw.Window, mw.Session, mw.pendingRelease)
 		} else {
@@ -980,9 +983,12 @@ func (mw *MainWindow) initHeader() {
 	)
 	rightSide := container.NewHBox(volContainer, mw.pluginTrustBtn, mw.updateBtn, aboutBtn)
 
-	mw.headerBar = container.NewVBox(
-		container.NewHBox(mw.leftSide, layout.NewSpacer(), rightSide),
-		widget.NewSeparator(),
+	mw.headerBar = container.NewStack(
+		canvas.NewRectangle(colorFooterSurface),
+		container.NewVBox(
+			container.NewPadded(container.NewHBox(mw.leftSide, layout.NewSpacer(), rightSide)),
+			widget.NewSeparator(),
+		),
 	)
 	mw.applyBotTabVisibility(cfg.Bot.Enabled)
 	mw.syncPluginMainTabs()
@@ -1123,9 +1129,9 @@ func (mw *MainWindow) syncPluginMainTabs() {
 	if mw.pluginTrustBtn != nil {
 		if awaitingTrustCount > 0 {
 			if awaitingTrustCount == 1 {
-				mw.pluginTrustBtn.SetText("⚠ 1 Plugin Awaiting Approval")
+				mw.pluginTrustBtn.SetText("1 Plugin Awaiting Approval")
 			} else {
-				mw.pluginTrustBtn.SetText(fmt.Sprintf("⚠ %d Plugins Awaiting Approval", awaitingTrustCount))
+				mw.pluginTrustBtn.SetText(fmt.Sprintf("%d Plugins Awaiting Approval", awaitingTrustCount))
 			}
 			mw.pluginTrustBtn.Show()
 		} else {
@@ -1354,7 +1360,7 @@ func (mw *MainWindow) syncPanicUI(paused, panicked bool) {
 	hk := mw.currentHotkeyLabel()
 	if mw.panicBtn != nil {
 		if panicked {
-			mw.panicBtn.SetText(fmt.Sprintf("🚨 PANIC MUTED — Click or %s to Unmute", hk))
+			mw.panicBtn.SetText(fmt.Sprintf("PANIC MUTED — Click or %s to Unmute", hk))
 			mw.panicBtn.SetIcon(theme.VolumeMuteIcon())
 			mw.panicBtn.Importance = widget.WarningImportance
 		} else {

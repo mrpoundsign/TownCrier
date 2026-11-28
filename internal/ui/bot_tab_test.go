@@ -916,7 +916,7 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 	actionHeaderText := func(rowObj fyne.CanvasObject) string {
 		card := rowObj.(*fyne.Container)
 		hdr := card.Objects[0].(*fyne.Container)
-		return hdr.Objects[1].(*widget.Label).Text
+		return hdr.Objects[1].(*widget.Label).Text + " " + hdr.Objects[2].(*widget.Label).Text
 	}
 	actionToggleBtn := func(rowObj fyne.CanvasObject) *widget.Button {
 		card := rowObj.(*fyne.Container)
@@ -932,7 +932,7 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "2 steps")
 	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[1]), "Beta Wave"))
 	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[2]), "Zebra Alert"))
-	require.Contains(t, actionHeaderText(view.actionsBox.Objects[2]), "1 step)")
+	require.Contains(t, actionHeaderText(view.actionsBox.Objects[2]), "1 step")
 
 	// 2. Verify actionDisplayMap returns alphabetical order too
 	labels, _, _ := view.actionDisplayMap(cfg.Bot)

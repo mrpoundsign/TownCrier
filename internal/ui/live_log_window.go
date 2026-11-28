@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
@@ -106,11 +107,14 @@ func formatLiveLogPresetSummary(p config.LiveLogPreset) string {
 }
 
 func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
-	headerTitle := widget.NewLabelWithStyle("Saved Live Log Views", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	headerSub := widget.NewLabel("Click Open Window on any card to launch a dedicated zero-chrome live log window. Use + Add Live Log to create custom filtered views.")
+	headerTitle := canvas.NewText("Saved Live Log Views", colorChromeWhite)
+	headerTitle.TextStyle = fyne.TextStyle{Bold: true}
+	headerTitle.TextSize = theme.TextHeadingSize()
+
+	headerSub := widget.NewLabel("Click Open Window on any card to launch a dedicated zero-chrome live log window. Use Add Live Log to create custom filtered views.")
 	headerSub.Wrapping = fyne.TextWrapWord
 
-	addBtn := widget.NewButtonWithIcon("+ Add Live Log", theme.ContentAddIcon(), func() {
+	addBtn := widget.NewButtonWithIcon("Add Live Log", theme.ContentAddIcon(), func() {
 		v.showLiveLogPresetDialog(nil)
 	})
 	addBtn.Importance = widget.HighImportance
@@ -119,7 +123,7 @@ func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
 		addBtn.Disable()
 	}
 
-	headerRow := container.NewBorder(nil, nil, nil, addBtn, container.NewVBox(headerTitle, headerSub))
+	headerRow := container.NewBorder(nil, nil, nil, container.NewCenter(addBtn), container.NewVBox(headerTitle, headerSub))
 
 	v.liveLogsCardsBox = container.NewGridWithColumns(2)
 	v.refreshLiveLogCards()
@@ -149,7 +153,7 @@ func (v *LogsView) refreshLiveLogCards() {
 
 	for _, preset := range presets {
 		p := preset
-		openBtn := widget.NewButtonWithIcon("⧉ Open Window", theme.VisibilityIcon(), func() {
+		openBtn := widget.NewButtonWithIcon("Open Window", theme.VisibilityIcon(), func() {
 			v.OpenLiveLogWindow(p)
 		})
 		openBtn.Importance = widget.HighImportance
@@ -165,10 +169,15 @@ func (v *LogsView) refreshLiveLogCards() {
 		delBtn := widget.NewButtonWithIcon("Delete", theme.DeleteIcon(), func() {
 			v.deleteLiveLogPreset(p.ID)
 		})
+		delBtn.Importance = widget.LowImportance
+
+		summaryLbl := widget.NewLabel(formatLiveLogPresetSummary(p))
+		summaryLbl.Wrapping = fyne.TextWrapWord
 
 		actions := container.NewBorder(nil, nil, nil, container.NewHBox(editBtn, delBtn), openBtn)
-		card := widget.NewCard(p.Name, formatLiveLogPresetSummary(p), actions)
-		v.liveLogsCardsBox.Add(card)
+		cardBody := container.NewVBox(summaryLbl, actions)
+		card := widget.NewCard(p.Name, "", cardBody)
+		v.liveLogsCardsBox.Add(container.NewPadded(card))
 	}
 	v.liveLogsCardsBox.Refresh()
 }

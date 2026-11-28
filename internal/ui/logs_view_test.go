@@ -514,7 +514,7 @@ func TestLogsViewStreamSessionAndTotalsSummary(t *testing.T) {
 
 	// 4. Verify summaryTotalsLabel rendering
 	totalsText := lv.summaryTotalsLabel.Text
-	if !strings.Contains(totalsText, "500 Bits") || !strings.Contains(totalsText, "1 Gift Subs") {
+	if !strings.Contains(totalsText, "500 Bits") || !strings.Contains(totalsText, "1 Gift Sub") {
 		t.Errorf("summaryTotalsLabel does not contain expected metrics: %q", totalsText)
 	}
 
@@ -555,7 +555,7 @@ func TestLogsViewStreamSessionAndTotalsSummary(t *testing.T) {
 		SuperChatByCurr: map[string]float64{"USD": 50},
 	}
 	formatted := formatSummaryTotals(testSummary)
-	for _, expectedToken := range []string{"1000 Bits", "250 Diamonds", "12 Jewels", "3 Subs", "1 Gift Subs", "10 Follows", "2 Raids", "50 USD"} {
+	for _, expectedToken := range []string{"1000 Bits", "250 Diamonds", "12 Jewels", "3 Subs", "1 Gift Sub", "10 Follows", "2 Raids", "50 USD"} {
 		if !strings.Contains(formatted, expectedToken) {
 			t.Errorf("formatSummaryTotals missing %q: %q", expectedToken, formatted)
 		}
@@ -682,7 +682,7 @@ func TestLogsViewLiveTailSummaryTotalsUpdate(t *testing.T) {
 	}
 
 	totalsText := lv.summaryTotalsLabel.Text
-	if !strings.Contains(totalsText, "250 Bits") || !strings.Contains(totalsText, "1 Subs") || !strings.Contains(totalsText, "15 USD") {
+	if !strings.Contains(totalsText, "250 Bits") || !strings.Contains(totalsText, "1 Sub") || !strings.Contains(totalsText, "15 USD") {
 		t.Errorf("summaryTotalsLabel does not reflect live updates: %q", totalsText)
 	}
 	if !lv.summaryTotalsContainer.Visible() {

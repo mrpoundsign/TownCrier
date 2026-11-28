@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
@@ -77,13 +78,28 @@ func FormatTTSModeStatusSummary(mode string, speakingActive, userIdle bool, time
 	switch config.NormalizeTTSOutputMode(mode) {
 	case config.TTSModeAutoIdle:
 		if userIdle || speakingActive {
-			return fmt.Sprintf("🟢 AFK (Idle ≥%ds) — TTS Speaking Active", timeoutSec)
+			return fmt.Sprintf("AFK (Idle ≥%ds) — TTS Speaking Active", timeoutSec)
 		}
-		return fmt.Sprintf("🟡 At Computer — TTS Paused (Enables after %ds idle)", timeoutSec)
+		return fmt.Sprintf("At Computer — TTS Paused (Enables after %ds idle)", timeoutSec)
 	case config.TTSModeAlwaysOff:
-		return "⚪ TTS Muted (Standby)"
+		return "TTS Muted (Standby)"
 	default:
-		return "🟢 TTS Speaking Active (Always On)"
+		return "TTS Speaking Active"
+	}
+}
+
+// TTSModeStatusDotResource returns the bundled vector dot resource matching the given TTS mode state.
+func TTSModeStatusDotResource(mode string, speakingActive, userIdle bool) fyne.Resource {
+	switch config.NormalizeTTSOutputMode(mode) {
+	case config.TTSModeAutoIdle:
+		if userIdle || speakingActive {
+			return resStatusDotGreen
+		}
+		return resStatusDotAmber
+	case config.TTSModeAlwaysOff:
+		return resStatusDotSlate
+	default:
+		return resStatusDotGreen
 	}
 }
 
@@ -104,6 +120,7 @@ type DashboardView struct {
 	nowPlayingLabel    *wrappedCellLabel
 	queueDepthLabel    *widget.Label
 	ttsModeSelect      *widget.Select
+	ttsModeStatusDot   *canvas.Image
 	ttsModeStatusLabel *widget.Label
 	pauseResumeBtn     *widget.Button
 	skipBtn            *widget.Button
@@ -294,6 +311,7 @@ func (v *DashboardView) buildControlsCard() *widget.Card {
 		}
 		v.SyncQueueState(q.IsPaused(), q.IsPanicked())
 	})
+	v.pauseResumeBtn.Importance = widget.HighImportance
 
 	v.skipBtn = widget.NewButtonWithIcon("Skip Current", theme.MediaFastForwardIcon(), func() {
 		if q != nil {
@@ -306,6 +324,7 @@ func (v *DashboardView) buildControlsCard() *widget.Card {
 			q.Clear()
 		}
 	})
+	v.clearBtn.Importance = widget.LowImportance
 
 	if !v.ttsEnabled {
 		v.pauseResumeBtn.Disable()
@@ -327,6 +346,7 @@ func (v *DashboardView) buildControlsCard() *widget.Card {
 		userIdle = v.session.IsUserIdle()
 	}
 
+	v.ttsModeStatusDot = newStatusDotIcon(TTSModeStatusDotResource(curMode, speakingActive, userIdle))
 	v.ttsModeStatusLabel = widget.NewLabelWithStyle(
 		FormatTTSModeStatusSummary(curMode, speakingActive, userIdle, timeoutSec),
 		fyne.TextAlignLeading,
@@ -361,9 +381,9 @@ func (v *DashboardView) buildControlsCard() *widget.Card {
 	modeRow := container.NewBorder(
 		nil,
 		nil,
-		container.NewHBox(widget.NewLabel("TTS Mode:"), v.ttsModeSelect),
+		container.NewHBox(widget.NewLabel("TTS Mode:"), wrapSelectMinWidth(v.ttsModeSelect, TTSOutputModeOptions...)),
 		nil,
-		v.ttsModeStatusLabel,
+		newStatusIndicatorRow(v.ttsModeStatusDot, v.ttsModeStatusLabel),
 	)
 
 	buttonsRow := container.NewGridWithColumns(3, v.pauseResumeBtn, v.skipBtn, v.clearBtn)
@@ -756,7 +776,12 @@ func (v *DashboardView) SyncTTSModeState(mode string, speakingActive bool, userI
 			}
 		}
 		if v.ttsModeStatusLabel != nil {
-			v.ttsModeStatusLabel.SetText(FormatTTSModeStatusSummary(mode, speakingActive, userIdle, timeoutSec))
+			setStatusIndicator(
+				v.ttsModeStatusDot,
+				v.ttsModeStatusLabel,
+				TTSModeStatusDotResource(mode, speakingActive, userIdle),
+				FormatTTSModeStatusSummary(mode, speakingActive, userIdle, timeoutSec),
+			)
 		}
 	})
 }
@@ -796,11 +821,11 @@ func (v *DashboardView) SyncQueueState(paused, panicked bool) {
 		idle := current == nil
 		switch {
 		case panicked:
-			v.nowPlayingLabel.SetText("🚨 PANIC MUTE ACTIVE — All TTS Silenced (Click Unmute or press Esc to resume)")
+			v.nowPlayingLabel.SetText("PANIC MUTE ACTIVE — All TTS Silenced (Click Unmute or press Esc to resume)")
 		case paused && idle:
-			v.nowPlayingLabel.SetText("⏸️ Speech Paused")
+			v.nowPlayingLabel.SetText("Speech Paused")
 		case micPaused && idle:
-			v.nowPlayingLabel.SetText("🎙️ Speech Paused (Mic Active)")
+			v.nowPlayingLabel.SetText("Speech Paused (Mic Active)")
 		case !idle:
 			v.nowPlayingLabel.SetText(v.formatSpeakingText(current))
 		default:
@@ -814,18 +839,18 @@ func (v *DashboardView) formatSpeakingText(item *queue.Item) string {
 	if item.Event != nil && item.Event.UserName != "" {
 		speaker = item.Event.UserName
 	}
-	prefix := "🗣️ Speaking"
+	prefix := "Speaking"
 	if v.session != nil && v.session.Queue() != nil {
 		q := v.session.Queue()
 		switch {
 		case q.IsPaused():
-			prefix = "⏸️ Paused"
+			prefix = "Paused"
 		case q.IsMicPaused():
-			prefix = "🎙️ Paused (Mic Active)"
+			prefix = "Paused (Mic Active)"
 		}
 	}
-	return fmt.Sprintf("%s [%s]: %s (Voice: %s, Speed: %.2fx)",
-		prefix, speaker, item.Text, tts.VoiceDisplayName(item.VoiceID), item.Speed)
+	return fmt.Sprintf("%s — %s: %q  •  Voice: %s  •  Speed: %.2fx",
+		prefix, speaker, item.Text, cleanVoiceDisplayName(item.VoiceID), item.Speed)
 }
 
 func (v *DashboardView) updateCurrentlySpeaking(item *queue.Item) {
@@ -843,17 +868,17 @@ func (v *DashboardView) updateFinishedSpeaking(item *queue.Item) {
 		return
 	}
 	if v.session != nil && v.session.IsPanicked() {
-		v.nowPlayingLabel.SetText("🚨 PANIC MUTE ACTIVE — All TTS Silenced (Click Unmute or press Esc to resume)")
+		v.nowPlayingLabel.SetText("PANIC MUTE ACTIVE — All TTS Silenced (Click Unmute or press Esc to resume)")
 		return
 	}
 	if v.session != nil && v.session.Queue() != nil {
 		q := v.session.Queue()
 		if q.IsPaused() {
-			v.nowPlayingLabel.SetText("⏸️ Speech Paused")
+			v.nowPlayingLabel.SetText("Speech Paused")
 			return
 		}
 		if q.IsMicPaused() {
-			v.nowPlayingLabel.SetText("🎙️ Speech Paused (Mic Active)")
+			v.nowPlayingLabel.SetText("Speech Paused (Mic Active)")
 			return
 		}
 	}

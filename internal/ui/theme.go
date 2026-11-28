@@ -161,21 +161,24 @@ type ObsidianTheme struct{}
 var _ fyne.Theme = (*ObsidianTheme)(nil)
 
 var (
-	colorObsidianSlate = color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xFF} // #0F172A (Window Background)
-	colorSlateSurface  = color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xFF} // #1E293B (Card & Panel Surface)
-	colorInputWell     = color.NRGBA{R: 0x0B, G: 0x11, B: 0x20, A: 0xFF} // #0B1120 (Recessed Input Field Well)
-	colorButtonSurface = color.NRGBA{R: 0x28, G: 0x35, B: 0x48, A: 0xFF} // #283548 (Elevated Button & Select Surface)
-	colorHoverSurface  = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF} // #334155 (Control Hover Highlight)
-	colorSlateBorder   = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF} // #334155 (Divider & Border)
-	colorInputBorder   = color.NRGBA{R: 0x47, G: 0x55, B: 0x69, A: 0xFF} // #475569 (Crisp Input Outline)
-	colorSkyBlue       = color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF} // #38BDF8 (Primary Accent)
-	colorSkyBlueDim    = color.NRGBA{R: 0x02, G: 0x84, B: 0xC7, A: 0xFF} // #0284C7 (Active Tab / Selection)
-	colorChromeWhite   = color.NRGBA{R: 0xF8, G: 0xFA, B: 0xFC, A: 0xFF} // #F8FAFC (Headings & Primary Text)
-	colorSlateMuted    = color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF} // #94A3B8 (Secondary / Field Label Text)
-	colorDangerRed     = color.NRGBA{R: 0xEF, G: 0x44, B: 0x44, A: 0xFF} // #EF4444 (Panic / Error)
-	colorSuccessGreen  = color.NRGBA{R: 0x22, G: 0xC5, B: 0x5E, A: 0xFF} // #22C55E (Connected / Success)
-	colorWarningAmber  = color.NRGBA{R: 0xF5, G: 0x9E, B: 0x0B, A: 0xFF} // #F59E0B (Warning / Fallback)
-	colorDisabledSlate = color.NRGBA{R: 0x47, G: 0x55, B: 0x69, A: 0xFF} // #475569 (Disabled)
+	colorObsidianSlate  = color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xFF} // #0F172A (Window Background)
+	colorFooterSurface  = color.NRGBA{R: 0x13, G: 0x1C, B: 0x2E, A: 0xFF} // #131C2E (Header & Footer Surface)
+	colorSlateSurface   = color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xFF} // #1E293B (Card & Panel Surface)
+	colorInputWell      = color.NRGBA{R: 0x0B, G: 0x11, B: 0x20, A: 0xFF} // #0B1120 (Recessed Input Field Well)
+	colorButtonSurface  = color.NRGBA{R: 0x28, G: 0x35, B: 0x48, A: 0xFF} // #283548 (Elevated Button & Select Surface)
+	colorDisabledButton = color.NRGBA{R: 0x1A, G: 0x24, B: 0x36, A: 0xFF} // #1A2436 (Disabled Button Surface)
+	colorHoverSurface   = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF} // #334155 (Control Hover Highlight)
+	colorSlateBorder    = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF} // #334155 (Divider & Border)
+	colorInputBorder    = color.NRGBA{R: 0x5A, G: 0x6B, B: 0x82, A: 0xFF} // #5A6B82 (Crisp >=3:1 Input & Checkbox Outline)
+	colorScrollBar      = color.NRGBA{R: 0x47, G: 0x55, B: 0x69, A: 0xCC} // #475569CC (Visible Scrollbar Thumb)
+	colorSkyBlue        = color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF} // #38BDF8 (Primary Accent & Hyperlinks)
+	colorSkyBlueDim     = color.NRGBA{R: 0x02, G: 0x84, B: 0xC7, A: 0xFF} // #0284C7 (Active Selection)
+	colorChromeWhite    = color.NRGBA{R: 0xF8, G: 0xFA, B: 0xFC, A: 0xFF} // #F8FAFC (Headings & Primary Text)
+	colorSlateMuted     = color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF} // #94A3B8 (Secondary / Field Label Text)
+	colorDangerRed      = color.NRGBA{R: 0xEF, G: 0x44, B: 0x44, A: 0xFF} // #EF4444 (Panic / Error)
+	colorSuccessGreen   = color.NRGBA{R: 0x22, G: 0xC5, B: 0x5E, A: 0xFF} // #22C55E (Connected / Success)
+	colorWarningAmber   = color.NRGBA{R: 0xF5, G: 0x9E, B: 0x0B, A: 0xFF} // #F59E0B (Warning / Fallback)
+	colorDisabledSlate  = color.NRGBA{R: 0x7A, G: 0x8C, B: 0xA3, A: 0xFF} // #7A8CA3 (Legible Disabled Text)
 )
 
 func NewObsidianTheme() *ObsidianTheme {
@@ -192,7 +195,14 @@ func (t *ObsidianTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVarian
 		return colorInputBorder
 	case theme.ColorNameForeground:
 		return colorChromeWhite
+	case theme.ColorNameForegroundOnPrimary,
+		theme.ColorNameForegroundOnError,
+		theme.ColorNameForegroundOnSuccess,
+		theme.ColorNameForegroundOnWarning:
+		return colorObsidianSlate
 	case theme.ColorNamePrimary:
+		return colorSkyBlue
+	case theme.ColorNameHyperlink:
 		return colorSkyBlue
 	case theme.ColorNameFocus:
 		return colorSkyBlue
@@ -200,6 +210,8 @@ func (t *ObsidianTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVarian
 		return colorSkyBlueDim
 	case theme.ColorNameButton:
 		return colorButtonSurface
+	case theme.ColorNameDisabledButton:
+		return colorDisabledButton
 	case theme.ColorNameHover:
 		return colorHoverSurface
 	case theme.ColorNameHeaderBackground, theme.ColorNameMenuBackground, theme.ColorNameOverlayBackground:
@@ -214,6 +226,8 @@ func (t *ObsidianTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVarian
 		return colorWarningAmber
 	case theme.ColorNameSeparator:
 		return colorSlateBorder
+	case theme.ColorNameScrollBar:
+		return colorScrollBar
 	case theme.ColorNamePlaceHolder:
 		return colorSlateMuted
 	default:

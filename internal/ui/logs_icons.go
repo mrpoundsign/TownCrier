@@ -33,8 +33,24 @@ var (
 
 	resPlatformTikTok = fyne.NewStaticResource("plat_tiktok.svg", []byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
-			`<rect x="2" y="2" width="20" height="20" rx="4" fill="#1E293B"/>`+
+			`<rect x="2" y="2" width="20" height="20" rx="4" fill="#1E293B" stroke="#475569" stroke-width="1"/>`+
 			`<path d="M16 8.2c-1.3-.3-2.3-1.3-2.6-2.6V5h-2.5v9.2c0 1.2-1 2.2-2.2 2.2s-2.2-1-2.2-2.2 1-2.2 2.2-2.2c.3 0 .5 0 .8.1V9.5c-.3 0-.5-.1-.8-.1-2.6 0-4.7 2.1-4.7 4.7S6.1 18.8 8.7 18.8s4.7-2.1 4.7-4.7V9.8c.8.6 1.8.9 2.9.9V8.2H16z" fill="#38BDF8"/>`+
+			`</svg>`))
+
+	resTabVoiceSubtitles = fyne.NewStaticResource("tab_voice_subtitles.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<rect x="2.5" y="4.5" width="19" height="15" rx="3" fill="none" stroke="#F8FAFC" stroke-width="2"/>`+
+			`<path d="M9.8 10.2c-.4-.4-.9-.6-1.5-.6-1.2 0-2 .9-2 2.4s.8 2.4 2 2.4c.6 0 1.1-.2 1.5-.6l1 1c-.6.7-1.5 1.1-2.5 1.1-2.1 0-3.6-1.5-3.6-3.9s1.5-3.9 3.6-3.9c1 0 1.9.4 2.5 1.1l-1 1zm7 0c-.4-.4-.9-.6-1.5-.6-1.2 0-2 .9-2 2.4s.8 2.4 2 2.4c.6 0 1.1-.2 1.5-.6l1 1c-.6.7-1.5 1.1-2.5 1.1-2.1 0-3.6-1.5-3.6-3.9s1.5-3.9 3.6-3.9c1 0 1.9.4 2.5 1.1l-1 1z" fill="#F8FAFC"/>`+
+			`</svg>`))
+
+	resStatusDotAmber = fyne.NewStaticResource("status_dot_amber.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">`+
+			`<circle cx="8" cy="8" r="5" fill="#F59E0B"/>`+
+			`</svg>`))
+
+	resStatusDotSlate = fyne.NewStaticResource("status_dot_slate.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">`+
+			`<circle cx="8" cy="8" r="5.5" fill="#64748B" stroke="#94A3B8" stroke-width="1"/>`+
 			`</svg>`))
 
 	resPlatformKick = fyne.NewStaticResource("plat_kick.svg", []byte(
@@ -305,6 +321,12 @@ func platformIconAndTip(platform string) (fyne.Resource, string) {
 	}
 
 	return res, "Service: " + name
+}
+
+// platformIconResource returns the platform SVG icon resource for the given platform identifier.
+func platformIconResource(platform string) fyne.Resource {
+	res, _ := platformIconAndTip(platform)
+	return res
 }
 
 // entryPlatformIconAndTip returns the platform SVG icon and an enriched hover tooltip
@@ -616,6 +638,7 @@ type hoverCellLabel struct {
 	onTap     func()
 	hovered   bool
 	baseStyle fyne.TextStyle
+	fullWidth bool
 }
 
 var (
@@ -658,6 +681,9 @@ func (v *LogsView) newTimeCellLabel(text, tooltip string) *hoverCellLabel {
 
 func (l *hoverCellLabel) MinSize() fyne.Size {
 	ms := l.Label.MinSize()
+	if l.fullWidth {
+		return ms
+	}
 	return fyne.NewSize(24, ms.Height)
 }
 
@@ -717,7 +743,7 @@ func newClampedWrapLabel(text string, style fyne.TextStyle) *wrappedCellLabel {
 	l := &wrappedCellLabel{}
 	l.Text = text
 	l.TextStyle = style
-	l.Wrapping = fyne.TextWrapBreak
+	l.Wrapping = fyne.TextWrapWord
 	l.ExtendBaseWidget(l)
 	return l
 }
@@ -729,7 +755,7 @@ func (v *LogsView) newWrappedCellLabel(text, tooltip string, style fyne.TextStyl
 	}
 	l.Text = text
 	l.TextStyle = style
-	l.Wrapping = fyne.TextWrapBreak
+	l.Wrapping = fyne.TextWrapWord
 	l.ExtendBaseWidget(l)
 	return l
 }
@@ -767,14 +793,23 @@ type logTableLayout struct {
 }
 
 const (
-	colWidthTime       float32 = 88
-	colWidthService    float32 = 36
-	colWidthUser       float32 = 195
+	colWidthTime       float32 = 84
+	colWidthService    float32 = 34
+	colWidthUser       float32 = 185
+	colWidthUserCompact float32 = 156
 	colWidthTTSStatus  float32 = 76  // Collapsed [Filter] [Spoken] [Voice] HBox
 	colWidthModControl float32 = 104 // [Delete] [Timeout] [Ban] [Mute TTS] HBox
 	colGap             float32 = 6
+	colRightPad        float32 = 10
 	rowMinHeight       float32 = 30
 )
+
+func effectiveUserColWidth(totalWidth, scale float32) float32 {
+	if totalWidth > 0 && totalWidth < 760*scale {
+		return colWidthUserCompact * scale
+	}
+	return colWidthUser * scale
+}
 
 func (l *logTableLayout) Invalidate() {
 	l.cachedMsgW = 0
@@ -798,8 +833,8 @@ func computeMsgColWidth(totalWidth, scale float32) float32 {
 	if scale <= 0 {
 		scale = 1.0
 	}
-	fixedTotal := (colWidthTime + colWidthService + colWidthUser +
-		colWidthTTSStatus + colWidthModControl + (5 * colGap)) * scale
+	userW := effectiveUserColWidth(totalWidth, scale)
+	fixedTotal := (colWidthTime+colWidthService+colWidthTTSStatus+colWidthModControl+(5*colGap)+colRightPad)*scale + userW
 	msgWidth := totalWidth - fixedTotal
 	if msgWidth < 160 {
 		return 340
@@ -822,11 +857,12 @@ func (l *logTableLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 	l.lastObjects = objs
 
 	msgWidth := computeMsgColWidth(size.Width, s)
+	userWidth := effectiveUserColWidth(size.Width, s)
 
 	widths := [6]float32{
 		colWidthTime * s,
 		colWidthService * s,
-		colWidthUser * s,
+		userWidth,
 		msgWidth,
 		colWidthTTSStatus * s,
 		colWidthModControl * s,
@@ -1021,4 +1057,36 @@ func buildTooltipBubble() (*fyne.Container, *canvas.Text) {
 	)
 	box.Hide()
 	return box, txt
+}
+
+func newStatusDotIcon(res fyne.Resource) *canvas.Image {
+	if res == nil {
+		res = resStatusDotSlate
+	}
+	img := canvas.NewImageFromResource(res)
+	img.FillMode = canvas.ImageFillContain
+	img.SetMinSize(fyne.NewSize(12, 12))
+	return img
+}
+
+func newStatusIndicatorRow(dot *canvas.Image, lbl *widget.Label) *fyne.Container {
+	return container.NewBorder(nil, nil, container.NewCenter(dot), nil, lbl)
+}
+
+func setStatusIndicator(dot *canvas.Image, lbl *widget.Label, res fyne.Resource, text string) {
+	if dot != nil && res != nil {
+		dot.Resource = res
+		dot.Refresh()
+	}
+	if lbl != nil {
+		lbl.SetText(text)
+	}
+}
+
+func cleanVoiceDisplayName(voiceID string) string {
+	name := tts.VoiceDisplayName(voiceID)
+	if idx := strings.LastIndex(name, " ("); idx > 0 && strings.HasSuffix(name, ")") {
+		return strings.TrimSpace(name[:idx])
+	}
+	return name
 }

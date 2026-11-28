@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
@@ -28,7 +29,9 @@ type TwitchTabView struct {
 	channelEntry        *ScrollPassEntry
 	channelRow          *fyne.Container
 	hintLabel           *widget.Label
+	statusDot           *canvas.Image
 	statusBadge         *widget.Label
+	oauthDot            *canvas.Image
 	oauthStatusLabel    *widget.Label
 	connectBtn          *widget.Button
 	botScopeRow         *fyne.Container
@@ -119,7 +122,7 @@ func (v *TwitchTabView) Build() fyne.CanvasObject {
 	v.panel = newSectionedPanelVScroll(content, []panelSection{
 		{Label: "Connection", Target: v.connCard},
 		{Label: "Read Rules", Target: v.rulesCard},
-		{Label: "Twitch Settings", Target: v.settingsCard},
+		{Label: "Platform Features", Target: v.settingsCard},
 		{Label: "Notifications", Target: v.notifsCard},
 		{Label: "Overrides", Target: v.overridesCard},
 	})
@@ -193,16 +196,16 @@ func (v *TwitchTabView) UpdateStatus(status string, detail string) {
 		}
 		switch status {
 		case "connected", "live":
-			v.statusBadge.SetText("🟢 Live (" + detail + ")")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotGreen, "Live ("+detail+")")
 		case "waiting":
-			v.statusBadge.SetText("🟡 Connected to Chat (Waiting for Stream)...")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Connected to Chat (Waiting for Stream)...")
 		case "connecting":
-			v.statusBadge.SetText("🟡 Connecting (" + detail + ")...")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Connecting ("+detail+")...")
 		default:
 			if v.enableCheck != nil && v.enableCheck.Checked && v.channelEntry != nil && v.channelEntry.Text != "" {
-				v.statusBadge.SetText("🟡 Waiting for Stream (" + v.channelEntry.Text + ")...")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+v.channelEntry.Text+")...")
 			} else {
-				v.statusBadge.SetText("⚪ Disconnected")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disconnected")
 			}
 		}
 	})
@@ -252,12 +255,12 @@ func (v *TwitchTabView) syncOAuthState() {
 	if v.oauthStatusLabel != nil {
 		if authed {
 			if login != "" {
-				v.oauthStatusLabel.SetText("🟢 Twitch OAuth: Connected (@" + login + ") — Full Helix API & EventSub WebSocket Mode active")
+				setStatusIndicator(v.oauthDot, v.oauthStatusLabel, resStatusDotGreen, "Twitch OAuth: Connected (@"+login+") — Full Helix API & EventSub WebSocket Mode active")
 			} else {
-				v.oauthStatusLabel.SetText("🟢 Twitch OAuth: Connected — Full Helix API & EventSub WebSocket Mode active")
+				setStatusIndicator(v.oauthDot, v.oauthStatusLabel, resStatusDotGreen, "Twitch OAuth: Connected — Full Helix API & EventSub WebSocket Mode active")
 			}
 		} else {
-			v.oauthStatusLabel.SetText("⚪ Twitch OAuth: Not Connected")
+			setStatusIndicator(v.oauthDot, v.oauthStatusLabel, resStatusDotSlate, "Twitch OAuth: Not Connected")
 		}
 	}
 
@@ -274,12 +277,12 @@ func (v *TwitchTabView) syncOAuthState() {
 		if botAuthed {
 			_, botLogin, _ := v.session.TwitchBotOAuth().StoredUser()
 			if botLogin != "" {
-				v.botAccountStatusLbl.SetText("🤖 Secondary Bot Account: Connected (@" + botLogin + ")")
+				v.botAccountStatusLbl.SetText("Secondary Bot Account: Connected (@" + botLogin + ")")
 			} else {
-				v.botAccountStatusLbl.SetText("🤖 Secondary Bot Account: Connected")
+				v.botAccountStatusLbl.SetText("Secondary Bot Account: Connected")
 			}
 		} else {
-			v.botAccountStatusLbl.SetText("🤖 Secondary Bot Account: Not connected (optional — uses broadcaster account if unset)")
+			v.botAccountStatusLbl.SetText("Secondary Bot Account: Not connected (optional — uses broadcaster account if unset)")
 		}
 		if v.botConnectBtn != nil {
 			if botAuthed {
@@ -360,7 +363,9 @@ func (v *TwitchTabView) syncOAuthState() {
 }
 
 func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Card {
-	v.statusBadge = widget.NewLabelWithStyle("⚪ Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	v.statusDot = newStatusDotIcon(resStatusDotSlate)
+	v.statusBadge = widget.NewLabelWithStyle("Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	v.oauthDot = newStatusDotIcon(resStatusDotSlate)
 	v.oauthStatusLabel = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
 
 	v.channelEntry = NewScrollPassEntry()
@@ -427,12 +432,12 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.
 		v.startOAuthFlow()
 	})
 	grantScopesBtn.Importance = widget.HighImportance
-	scopeWarnLbl := widget.NewLabel("⚠️ Connected account is missing Twitch Bot write permissions (chat/announcements/clips/redemptions).")
+	scopeWarnLbl := widget.NewLabel("Connected account is missing Twitch Bot write permissions (chat/announcements/clips/redemptions).")
 	scopeWarnLbl.Wrapping = fyne.TextWrapWord
 	v.botScopeRow = container.NewBorder(nil, nil, nil, grantScopesBtn, scopeWarnLbl)
 	v.botScopeRow.Hide()
 
-	v.botAccountStatusLbl = widget.NewLabel("🤖 Secondary Bot Account: Not connected (optional — uses broadcaster account if unset)")
+	v.botAccountStatusLbl = widget.NewLabel("Secondary Bot Account: Not connected (optional — uses broadcaster account if unset)")
 	v.botAccountStatusLbl.Wrapping = fyne.TextWrapWord
 	v.botConnectBtn = widget.NewButtonWithIcon("Connect Bot Account", theme.LoginIcon(), func() {
 		if v.session == nil || v.session.TwitchBotOAuth() == nil {
@@ -463,8 +468,8 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.
 	cardContent := container.NewVBox(
 		v.enableCheck,
 		v.channelRow,
-		container.NewBorder(nil, nil, v.statusBadge, nil, v.connectBtn),
-		v.oauthStatusLabel,
+		container.NewBorder(nil, nil, newStatusIndicatorRow(v.statusDot, v.statusBadge), nil, v.connectBtn),
+		newStatusIndicatorRow(v.oauthDot, v.oauthStatusLabel),
 		v.botScopeRow,
 		container.NewBorder(nil, nil, nil, v.botConnectBtn, v.botAccountStatusLbl),
 		v.hintLabel,
@@ -974,17 +979,20 @@ func (v *TwitchTabView) updateConnectionStatus(enabled bool, channel string) {
 	}
 	switch {
 	case !enabled:
-		v.statusBadge.SetText("⚪ Disabled")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disabled")
 	case channel == "":
-		v.statusBadge.SetText("🟡 Needs Channel Name")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Needs Channel Name")
 	default:
-		v.statusBadge.SetText("🟡 Waiting for Stream (" + channel + ")...")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+channel+")...")
 	}
 }
 
 func capitalizeRole(r string) string {
 	if r == "" {
 		return ""
+	}
+	if strings.EqualFold(r, "vip") {
+		return "VIP"
 	}
 	return strings.ToUpper(r[:1]) + r[1:]
 }

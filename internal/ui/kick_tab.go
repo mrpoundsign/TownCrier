@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
 
@@ -24,6 +25,7 @@ type KickTabView struct {
 
 	channelEntry       *ScrollPassEntry
 	channelRow         *fyne.Container
+	statusDot          *canvas.Image
 	statusBadge        *widget.Label
 	hintLabel          *widget.Label
 	modHintLabel       *widget.Label
@@ -171,32 +173,33 @@ func (v *KickTabView) UpdateStatus(status string, detail string) {
 		}
 		switch status {
 		case "connected", "live":
-			v.statusBadge.SetText("🟢 Live (" + detail + ")")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotGreen, "Live ("+detail+")")
 		case "waiting":
-			v.statusBadge.SetText("🟡 Connected to Chat (Waiting for Stream)...")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Connected to Chat (Waiting for Stream)...")
 		case "connecting":
-			v.statusBadge.SetText("🟡 Connecting (" + detail + ")...")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Connecting ("+detail+")...")
 		case "disconnected":
 			switch {
 			case v.enableCheck != nil && v.enableCheck.Checked && detail != "" && detail != "Stopped":
-				v.statusBadge.SetText("🔴 Disconnected (" + detail + ")")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotRed, "Disconnected ("+detail+")")
 			case v.enableCheck != nil && v.enableCheck.Checked && v.channelEntry != nil && v.channelEntry.Text != "" && detail == "":
-				v.statusBadge.SetText("🟡 Waiting for Stream (" + v.channelEntry.Text + ")...")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+v.channelEntry.Text+")...")
 			default:
-				v.statusBadge.SetText("⚪ Disconnected")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disconnected")
 			}
 		default:
 			if v.enableCheck != nil && v.enableCheck.Checked && v.channelEntry != nil && v.channelEntry.Text != "" {
-				v.statusBadge.SetText("🟡 Waiting for Stream (" + v.channelEntry.Text + ")...")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+v.channelEntry.Text+")...")
 			} else {
-				v.statusBadge.SetText("⚪ Disconnected")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disconnected")
 			}
 		}
 	})
 }
 
 func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Card {
-	v.statusBadge = widget.NewLabelWithStyle("⚪ Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	v.statusDot = newStatusDotIcon(resStatusDotSlate)
+	v.statusBadge = widget.NewLabelWithStyle("Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
 	v.channelEntry = NewScrollPassEntry()
 	v.channelEntry.SetPlaceHolder("e.g. channelname, channelname#chatroom_id, or channelname#channel_id:chatroom_id")
@@ -294,7 +297,7 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Ca
 	cardContent := container.NewVBox(
 		v.enableCheck,
 		v.channelRow,
-		v.statusBadge,
+		newStatusIndicatorRow(v.statusDot, v.statusBadge),
 		v.hintLabel,
 		v.infoLink,
 		widget.NewSeparator(),
@@ -749,11 +752,11 @@ func (v *KickTabView) updateConnectionStatus(enabled bool, channel string) {
 	}
 	switch {
 	case !enabled:
-		v.statusBadge.SetText("⚪ Disabled")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disabled")
 	case channel == "":
-		v.statusBadge.SetText("🟡 Needs Kick Channel or URL")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Needs Kick Channel or URL")
 	default:
-		v.statusBadge.SetText("🟡 Waiting for Stream (" + channel + ")...")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+channel+")...")
 	}
 }
 

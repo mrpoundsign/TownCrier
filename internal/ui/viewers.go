@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
@@ -191,9 +192,9 @@ func (v *ViewersTabView) buildViewerRow(key string, vc config.ViewerConfig) fyne
 
 	statusText := ""
 	if vc.Ignored {
-		statusText = "🔇 Ignored"
+		statusText = "Ignored"
 	} else if vc.Allowed {
-		statusText = "⭐ Allowed"
+		statusText = "Allowed"
 	}
 
 	subtitle := ""
@@ -208,16 +209,37 @@ func (v *ViewersTabView) buildViewerRow(key string, vc config.ViewerConfig) fyne
 		}
 		baseSpd := v.effectiveBaseSpeed(plat)
 		effSpd := chat.ResolveEffectiveSpeed(baseSpd, mult)
+		voiceName := cleanVoiceDisplayName(vc.Voice)
 		if math.Abs(float64(effSpd-mult)) >= 0.005 {
-			subtitle = fmt.Sprintf("Voice: %s | Speed: %.2fx (%.2fx effective) %s", tts.VoiceDisplayName(vc.Voice), mult, effSpd, statusText)
+			subtitle = fmt.Sprintf("Voice: %s  •  Speed: %.2fx (%.2fx effective)", voiceName, mult, effSpd)
 		} else {
-			subtitle = fmt.Sprintf("Voice: %s | Speed: %.2fx %s", tts.VoiceDisplayName(vc.Voice), mult, statusText)
+			subtitle = fmt.Sprintf("Voice: %s  •  Speed: %.2fx", voiceName, mult)
+		}
+		if statusText != "" {
+			subtitle += "  •  " + statusText
 		}
 	} else if statusText != "" {
 		subtitle = statusText
 	}
 
-	label := widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	accs := vc.EffectiveAccounts()
+	if len(accs) == 0 && vc.UserID != "" {
+		accs = []config.ViewerAccount{{Platform: vc.Platform, UserID: vc.UserID}}
+	}
+	var titleObjs []fyne.CanvasObject
+	for i, acc := range accs {
+		if i > 0 {
+			titleObjs = append(titleObjs, widget.NewLabel("•"))
+		}
+		ico := canvas.NewImageFromResource(platformIconResource(acc.Platform))
+		ico.FillMode = canvas.ImageFillContain
+		ico.SetMinSize(fyne.NewSize(16, 16))
+		titleObjs = append(titleObjs, container.NewCenter(ico), widget.NewLabelWithStyle(acc.UserID, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
+	}
+	if vc.Nickname != "" {
+		titleObjs = append(titleObjs, widget.NewLabel(fmt.Sprintf("(Spoken as: %q)", vc.Nickname)))
+	}
+	titleRow := container.NewHBox(titleObjs...)
 	sub := widget.NewLabel(subtitle)
 
 	editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
@@ -233,12 +255,13 @@ func (v *ViewersTabView) buildViewerRow(key string, vc config.ViewerConfig) fyne
 			v.deleteViewer(key)
 		}, v.window)
 	})
+	deleteBtn.Importance = widget.LowImportance
 
-	actions := container.NewHBox(editBtn, deleteBtn)
-	info := container.NewVBox(label, sub)
+	actions := container.NewCenter(container.NewHBox(editBtn, deleteBtn))
+	info := container.NewVBox(titleRow, sub)
 
 	return container.NewVBox(
-		container.NewBorder(nil, nil, info, actions),
+		container.NewPadded(container.NewBorder(nil, nil, info, actions)),
 		widget.NewSeparator(),
 	)
 }

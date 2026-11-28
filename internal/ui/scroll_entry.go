@@ -8,6 +8,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -203,10 +204,44 @@ func newWidthClampContainer(content fyne.CanvasObject) *fyne.Container {
 	return container.New(&panelWidthClampLayout{minWidth: defaultPanelMinWidth}, content)
 }
 
+// wrapSelectMinWidth enforces a clean minimum width on a Select widget based on its longest
+// option (or current selection) so dropdown labels never truncate prematurely with ellipses.
+func wrapSelectMinWidth(sel *widget.Select, extraOptions ...string) fyne.CanvasObject {
+	if sel == nil {
+		return widget.NewLabel("")
+	}
+	maxW := float32(140)
+	measure := func(s string) {
+		if s == "" {
+			return
+		}
+		w := fyne.MeasureText(s, theme.TextSize(), fyne.TextStyle{}).Width + 56
+		if w > maxW {
+			maxW = w
+		}
+	}
+	for _, opt := range sel.Options {
+		measure(opt)
+	}
+	for _, opt := range extraOptions {
+		measure(opt)
+	}
+	measure(sel.Selected)
+	if maxW > 340 {
+		maxW = 340
+	}
+	spacer := canvas.NewRectangle(color.Transparent)
+	spacer.SetMinSize(fyne.NewSize(maxW, 1))
+	return container.NewStack(spacer, sel)
+}
+
 // newPanelVScroll wraps content in a width-clamped vertical scroll container and
 // binds all descendant ScrollPassEntry widgets to forward unfocused wheel events to it.
 func newPanelVScroll(content fyne.CanvasObject) *container.Scroll {
-	clamped := newWidthClampContainer(content)
+	bottomPad := canvas.NewRectangle(color.Transparent)
+	bottomPad.SetMinSize(fyne.NewSize(1, 20))
+	padded := container.NewBorder(nil, bottomPad, nil, nil, content)
+	clamped := newWidthClampContainer(padded)
 	scroll := container.NewVScroll(clamped)
 	bindScrollPassEntries(content, scroll)
 	return scroll

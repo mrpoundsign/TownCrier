@@ -2,6 +2,7 @@ package ui
 
 import (
 	"image/color"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -22,7 +23,7 @@ func ModelFamilyColor(familyID string) color.NRGBA {
 	case tts.ModelKokoro:
 		return color.NRGBA{R: 0x10, G: 0xB9, B: 0x81, A: 0xFF} // Emerald 500 (Kokoro-82M)
 	case tts.ModelKokoroIntl:
-		return color.NRGBA{R: 0x14, G: 0xB8, B: 0xA6, A: 0xFF} // Teal 500 (Kokoro Intl)
+		return color.NRGBA{R: 0x63, G: 0x66, B: 0xF1, A: 0xFF} // Indigo 500 (Kokoro Intl)
 	case tts.ModelKittenMini:
 		return color.NRGBA{R: 0xD9, G: 0x77, B: 0x06, A: 0xFF} // Amber 600 (Kitten Mini)
 	case tts.ModelKittenNano:
@@ -73,29 +74,34 @@ func (b *StackedImpactBar) CreateRenderer() fyne.WidgetRenderer {
 	bg.StrokeColor = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF}
 	bg.StrokeWidth = 1
 
+	labelBg := canvas.NewRectangle(color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xE6})
+	labelBg.CornerRadius = 4
+
 	label := canvas.NewText("", color.NRGBA{R: 0xF8, G: 0xFA, B: 0xFC, A: 0xFF})
 	label.Alignment = fyne.TextAlignCenter
 	label.TextStyle = fyne.TextStyle{Bold: true}
 	label.TextSize = theme.TextSize() - 1
 
 	r := &stackedImpactBarRenderer{
-		bar:   b,
-		bg:    bg,
-		label: label,
+		bar:     b,
+		bg:      bg,
+		labelBg: labelBg,
+		label:   label,
 	}
 	r.Refresh()
 	return r
 }
 
 type stackedImpactBarRenderer struct {
-	bar   *StackedImpactBar
-	bg    *canvas.Rectangle
-	rects []*canvas.Rectangle
-	label *canvas.Text
+	bar     *StackedImpactBar
+	bg      *canvas.Rectangle
+	rects   []*canvas.Rectangle
+	labelBg *canvas.Rectangle
+	label   *canvas.Text
 }
 
 func (r *stackedImpactBarRenderer) MinSize() fyne.Size {
-	return fyne.NewSize(180, 24)
+	return fyne.NewSize(180, 26)
 }
 
 func (r *stackedImpactBarRenderer) Layout(size fyne.Size) {
@@ -123,8 +129,20 @@ func (r *stackedImpactBarRenderer) Layout(size fyne.Size) {
 		x += w
 	}
 
+	lblMin := r.label.MinSize()
+	pillW := min(size.Width-8, lblMin.Width+16)
+	if pillW < 0 {
+		pillW = 0
+	}
+	pillH := min(size.Height-4, lblMin.Height+4)
+	if pillH < 0 {
+		pillH = 0
+	}
+	r.labelBg.Move(fyne.NewPos((size.Width-pillW)/2, (size.Height-pillH)/2))
+	r.labelBg.Resize(fyne.NewSize(pillW, pillH))
+
 	r.label.Resize(size)
-	r.label.Move(fyne.NewPos(0, (size.Height-r.label.MinSize().Height)/2))
+	r.label.Move(fyne.NewPos(0, (size.Height-lblMin.Height)/2))
 }
 
 func (r *stackedImpactBarRenderer) Refresh() {
@@ -145,19 +163,25 @@ func (r *stackedImpactBarRenderer) Refresh() {
 
 	r.label.Text = r.bar.text
 	r.label.TextSize = max(theme.TextSize()-1, 11)
+	if strings.TrimSpace(r.bar.text) == "" {
+		r.labelBg.Hide()
+	} else {
+		r.labelBg.Show()
+	}
 	r.label.Refresh()
+	r.labelBg.Refresh()
 	r.bg.Refresh()
 	r.Layout(r.bar.Size())
 	canvas.Refresh(r.bar)
 }
 
 func (r *stackedImpactBarRenderer) Objects() []fyne.CanvasObject {
-	objs := make([]fyne.CanvasObject, 0, len(r.rects)+2)
+	objs := make([]fyne.CanvasObject, 0, len(r.rects)+3)
 	objs = append(objs, r.bg)
 	for _, rect := range r.rects {
 		objs = append(objs, rect)
 	}
-	objs = append(objs, r.label)
+	objs = append(objs, r.labelBg, r.label)
 	return objs
 }
 

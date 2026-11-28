@@ -333,7 +333,7 @@ func (v *SettingsView) SyncSTTStatus(speaking bool, transcribing bool, errText s
 			return
 		}
 		if strings.TrimSpace(errText) != "" {
-			v.vsSTTStatusLabel.SetText("⚠️ " + strings.TrimSpace(errText))
+			setStatusIndicator(v.vsSTTStatusDot, v.vsSTTStatusLabel, resStatusDotRed, strings.TrimSpace(errText))
 			return
 		}
 		paused := v.session != nil && v.session.IsVoiceSubtitlesPaused()
@@ -341,27 +341,27 @@ func (v *SettingsView) SyncSTTStatus(speaking bool, transcribing bool, errText s
 		switch {
 		case transcribing:
 			if paused {
-				v.vsSTTStatusLabel.SetText("⏳ Transcribing • 🔇 CC Paused")
+				setStatusIndicator(v.vsSTTStatusDot, v.vsSTTStatusLabel, resStatusDotAmber, "Transcribing • CC Paused")
 				return
 			}
-			v.vsSTTStatusLabel.SetText("⏳ Transcribing & translating...")
+			setStatusIndicator(v.vsSTTStatusDot, v.vsSTTStatusLabel, resStatusDotAmber, "Transcribing & translating...")
 		case speaking:
 			if paused {
-				v.vsSTTStatusLabel.SetText("🎙️ Voice Cmd Listening • 🔇 CC Paused")
+				setStatusIndicator(v.vsSTTStatusDot, v.vsSTTStatusLabel, resStatusDotAmber, "Voice Cmd Listening • CC Paused")
 				return
 			}
-			v.vsSTTStatusLabel.SetText("🎙️ Speaking detected...")
+			setStatusIndicator(v.vsSTTStatusDot, v.vsSTTStatusLabel, resStatusDotGreen, "Speaking detected...")
 		default:
 			cfg := v.currentConfig()
 			if cfg != nil && !cfg.EffectiveVoiceDetectionEnabled() {
-				v.vsSTTStatusLabel.SetText("⚪ Voice Detection Disabled")
+				setStatusIndicator(v.vsSTTStatusDot, v.vsSTTStatusLabel, resStatusDotSlate, "Voice Detection Disabled")
 				return
 			}
 			if paused {
 				if obsMuted {
-					v.vsSTTStatusLabel.SetText("🔇 Subtitles Paused (OBS Muted)")
+					setStatusIndicator(v.vsSTTStatusDot, v.vsSTTStatusLabel, resStatusDotAmber, "Subtitles Paused (OBS Muted)")
 				} else {
-					v.vsSTTStatusLabel.SetText("🔇 Subtitles Paused (Bot)")
+					setStatusIndicator(v.vsSTTStatusDot, v.vsSTTStatusLabel, resStatusDotAmber, "Subtitles Paused (Bot)")
 				}
 				return
 			}
@@ -370,7 +370,7 @@ func (v *SettingsView) SyncSTTStatus(speaking bool, transcribing bool, errText s
 				fam = config.NormalizeVoiceSubtitleModel(cfg.VoiceSubtitles.ModelFamily)
 			}
 			if stt.IsModelInstalled(v.effectiveSTTModelDir(), fam) {
-				status := "🟢 Ready"
+				status := "Ready"
 				if v.session != nil {
 					if prov := formatActiveSTTProviderBadge(v.session.ActiveSTTProvider()); prov != "" {
 						status += " • " + prov
@@ -379,9 +379,9 @@ func (v *SettingsView) SyncSTTStatus(speaking bool, transcribing bool, errText s
 						status += fmt.Sprintf(" • %d ms", ms)
 					}
 				}
-				v.vsSTTStatusLabel.SetText(status)
+				setStatusIndicator(v.vsSTTStatusDot, v.vsSTTStatusLabel, resStatusDotGreen, status)
 			} else {
-				v.vsSTTStatusLabel.SetText("⚪ Model Not Installed")
+				setStatusIndicator(v.vsSTTStatusDot, v.vsSTTStatusLabel, resStatusDotSlate, "Model Not Installed")
 			}
 		}
 	})
@@ -695,7 +695,8 @@ func (v *SettingsView) buildVoiceDetectionCard() *widget.Card {
 	v.vsMicLevelBar.SetValue(0.0)
 	v.vsMicLevelBar.TextFormatter = func() string { return "" }
 
-	v.vsSTTStatusLabel = widget.NewLabel("⚪ Idle")
+	v.vsSTTStatusDot = newStatusDotIcon(resStatusDotSlate)
+	v.vsSTTStatusLabel = widget.NewLabel("Idle")
 
 	v.vsModelSelect = widget.NewSelect(stt.ModelDisplayLabels(), func(selected string) {
 		if v.initializing {
@@ -1016,7 +1017,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *widget.Card {
 		"100% local speech-to-text shared by Voice Subtitles and Bot Voice Commands (Vulkan GPU / iGPU / CPU)",
 		container.NewVBox(
 			makeRow("Microphone Input:", container.NewBorder(nil, nil, nil, v.vsMicRefreshBtn, v.vsMicDeviceSelect)),
-			makeRow("Live Mic & Engine:", container.NewBorder(nil, nil, nil, v.vsSTTStatusLabel, v.vsMicLevelBar)),
+			makeRow("Live Mic & Engine:", container.NewBorder(nil, nil, nil, newStatusIndicatorRow(v.vsSTTStatusDot, v.vsSTTStatusLabel), v.vsMicLevelBar)),
 			widget.NewSeparator(),
 			makeRow("Offline Whisper Model:", v.vsModelSelect),
 			container.NewBorder(nil, nil, nil, v.vsDownloadModelBtn, v.vsModelStatusLabel),
@@ -1273,7 +1274,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	v.vsLivePartialsCheck.SetChecked(vs.EffectiveLivePartials())
 	v.initializing = prevInitPartial
 
-	v.vsCopyOverlayURLBtn = widget.NewButtonWithIcon("📋 Copy OBS Subtitles URL", theme.ContentCopyIcon(), func() {
+	v.vsCopyOverlayURLBtn = widget.NewButtonWithIcon("Copy OBS Subtitles URL", theme.ContentCopyIcon(), func() {
 		targetURL := v.overlayURL("/overlay/subtitles", nil)
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 			app.Clipboard().SetContent(targetURL)
@@ -1282,7 +1283,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	})
 	v.vsCopyOverlayURLBtn.Importance = widget.HighImportance
 
-	v.vsCustomizeStyleBtn = widget.NewButtonWithIcon("🎨 Customize Style", theme.ColorPaletteIcon(), func() {
+	v.vsCustomizeStyleBtn = widget.NewButtonWithIcon("Customize Style", theme.ColorPaletteIcon(), func() {
 		v.openOverlayDesignerTab("subtitles")
 	})
 

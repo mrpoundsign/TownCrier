@@ -237,6 +237,37 @@ func (v *PluginsTabView) refreshExtraPaths(cfg *config.Config) {
 	v.extraBox.Refresh()
 }
 
+func formatPluginStateLabel(st pluginhost.RunState) string {
+	switch st {
+	case pluginhost.StatusAwaitingTrust:
+		return "Awaiting Approval"
+	case pluginhost.StatusRunning:
+		return "Running"
+	case pluginhost.StatusDisabled:
+		return "Disabled"
+	case pluginhost.StatusError:
+		return "Error"
+	case pluginhost.StatusStopped:
+		return "Stopped"
+	default:
+		return string(st)
+	}
+}
+
+func formatPluginDisplayPath(mgr *pluginhost.Manager, p string) string {
+	if p == "" {
+		return ""
+	}
+	if mgr != nil {
+		if base := strings.TrimSpace(mgr.BaseDir()); base != "" {
+			if rel, err := filepath.Rel(base, p); err == nil && !strings.HasPrefix(rel, "..") {
+				return filepath.ToSlash(filepath.Join("plugins", rel))
+			}
+		}
+	}
+	return p
+}
+
 func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.PluginStatus) fyne.CanvasObject {
 	runtimeBadge := "WASM • Sandboxed"
 	if p.Runtime == pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE {
@@ -247,7 +278,7 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 	if p.Version != "" {
 		title += " v" + p.Version
 	}
-	subParts := []string{runtimeBadge, "State: " + string(p.State)}
+	subParts := []string{runtimeBadge, "Status: " + formatPluginStateLabel(p.State)}
 	if p.APIVersion != "" && p.APIVersion != "unspecified" {
 		subParts = append(subParts, "API "+p.APIVersion)
 	}
@@ -262,7 +293,29 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 		body = append(body, desc)
 	}
 
-	meta := widget.NewLabel("UUID: " + p.UUID + "\nPath: " + p.Path)
+	if p.State == pluginhost.StatusAwaitingTrust && p.Runtime == pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE {
+		warnLbl := widget.NewLabelWithStyle(
+			"Security Notice: Native plugins run unsandboxed with your Windows user permissions. Verify publisher and fingerprint before approving.",
+			fyne.TextAlignLeading,
+			fyne.TextStyle{Bold: true},
+		)
+		warnLbl.Wrapping = fyne.TextWrapWord
+		body = append(body, warnLbl)
+	}
+
+	displayPath := formatPluginDisplayPath(mgr, p.Path)
+	metaLines := []string{"ID: " + p.UUID}
+	if displayPath != "" {
+		metaLines = append(metaLines, "Manifest: "+displayPath)
+	}
+	if p.BinarySHA256 != "" {
+		fp := p.BinarySHA256
+		if len(fp) > 16 {
+			fp = fp[:16] + "..."
+		}
+		metaLines = append(metaLines, "SHA-256: "+fp)
+	}
+	meta := widget.NewLabel(strings.Join(metaLines, "\n"))
 	meta.Wrapping = fyne.TextWrapWord
 	body = append(body, meta)
 
@@ -301,7 +354,7 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 			_ = mgr.TrustNativePlugin(p.UUID)
 			v.Refresh()
 		})
-		trustBtn.Importance = widget.HighImportance
+		trustBtn.Importance = widget.WarningImportance
 		actions = append(actions, trustBtn)
 	} else if p.Runtime == pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE && p.State != pluginhost.StatusDisabled {
 		revokeBtn := widget.NewButton("Revoke Trust", func() {

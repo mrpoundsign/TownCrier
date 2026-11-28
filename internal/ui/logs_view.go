@@ -708,6 +708,20 @@ func (v *LogsView) initSummaryTotalsBanner() {
 	v.summaryTotalsContainer.Hide()
 }
 
+func pluralUnit(count int, singular, plural string) string {
+	if count == 1 {
+		return singular
+	}
+	return plural
+}
+
+func pluralFloatUnit(count float64, singular, plural string) string {
+	if count == 1 {
+		return singular
+	}
+	return plural
+}
+
 func (v *LogsView) buildSummaryTotalsObjects(s eventlog.QuerySummary) []fyne.CanvasObject {
 	type item struct {
 		icon fyne.Resource
@@ -715,13 +729,13 @@ func (v *LogsView) buildSummaryTotalsObjects(s eventlog.QuerySummary) []fyne.Can
 	}
 	var items []item
 	if s.TotalBits > 0 {
-		items = append(items, item{text: fmt.Sprintf("🪙 %.0f Bits", s.TotalBits)})
+		items = append(items, item{icon: resEventCheer, text: fmt.Sprintf("%.0f %s", s.TotalBits, pluralFloatUnit(s.TotalBits, "Bit", "Bits"))})
 	}
 	if s.TotalDiamonds > 0 {
-		items = append(items, item{text: fmt.Sprintf("💎 %.0f Diamonds", s.TotalDiamonds)})
+		items = append(items, item{icon: resEventCheer, text: fmt.Sprintf("%.0f %s", s.TotalDiamonds, pluralFloatUnit(s.TotalDiamonds, "Diamond", "Diamonds"))})
 	}
 	if s.TotalJewels > 0 {
-		items = append(items, item{icon: resEventJewel, text: fmt.Sprintf("%.0f Jewels", s.TotalJewels)})
+		items = append(items, item{icon: resEventJewel, text: fmt.Sprintf("%.0f %s", s.TotalJewels, pluralFloatUnit(s.TotalJewels, "Jewel", "Jewels"))})
 	}
 	if len(s.SuperChatByCurr) > 0 {
 		currs := make([]string, 0, len(s.SuperChatByCurr))
@@ -732,34 +746,34 @@ func (v *LogsView) buildSummaryTotalsObjects(s eventlog.QuerySummary) []fyne.Can
 		for _, curr := range currs {
 			amt := s.SuperChatByCurr[curr]
 			if amt > 0 {
-				items = append(items, item{text: fmt.Sprintf("💬 %.0f %s", amt, curr)})
+				items = append(items, item{icon: resRolePaidEvent, text: fmt.Sprintf("%.0f %s", amt, curr)})
 			}
 		}
 	}
 	if s.TotalSubs > 0 {
-		items = append(items, item{text: fmt.Sprintf("⭐ %d Subs", s.TotalSubs)})
+		items = append(items, item{icon: resEventSub, text: fmt.Sprintf("%d %s", s.TotalSubs, pluralUnit(s.TotalSubs, "Sub", "Subs"))})
 	}
 	if s.TotalGiftSubs > 0 {
-		items = append(items, item{text: fmt.Sprintf("🎁 %d Gift Subs", s.TotalGiftSubs)})
+		items = append(items, item{icon: resEventSub, text: fmt.Sprintf("%d %s", s.TotalGiftSubs, pluralUnit(s.TotalGiftSubs, "Gift Sub", "Gift Subs"))})
 	}
 	if s.TotalKicks > 0 {
-		items = append(items, item{text: fmt.Sprintf("🟢 %.0f Kicks", s.TotalKicks)})
+		items = append(items, item{icon: resPlatformKick, text: fmt.Sprintf("%.0f %s", s.TotalKicks, pluralFloatUnit(s.TotalKicks, "Kick", "Kicks"))})
 	}
 	if s.TotalFollows > 0 {
-		items = append(items, item{text: fmt.Sprintf("❤️ %d Follows", s.TotalFollows)})
+		items = append(items, item{icon: resEventFollow, text: fmt.Sprintf("%d %s", s.TotalFollows, pluralUnit(s.TotalFollows, "Follow", "Follows"))})
 	}
 	if s.TotalRaids > 0 {
-		items = append(items, item{text: fmt.Sprintf("🚀 %d Raids", s.TotalRaids)})
+		items = append(items, item{icon: resEventRaid, text: fmt.Sprintf("%d %s", s.TotalRaids, pluralUnit(s.TotalRaids, "Raid", "Raids"))})
 	}
 	if s.TotalRedemptions > 0 {
-		items = append(items, item{text: fmt.Sprintf("🎟️ %d Redemptions", s.TotalRedemptions)})
+		items = append(items, item{icon: resEventRedemption, text: fmt.Sprintf("%d %s", s.TotalRedemptions, pluralUnit(s.TotalRedemptions, "Redemption", "Redemptions"))})
 	}
 	if len(items) == 0 {
 		return nil
 	}
 
 	scale := v.chatScaleFactor()
-	iconSz := fyne.NewSize(18*scale, 18*scale)
+	iconSz := fyne.NewSize(16*scale, 16*scale)
 	var objs []fyne.CanvasObject
 	for i, it := range items {
 		if i > 0 {
@@ -781,13 +795,13 @@ func (v *LogsView) buildSummaryTotalsObjects(s eventlog.QuerySummary) []fyne.Can
 func formatSummaryTotals(s eventlog.QuerySummary) string {
 	var parts []string
 	if s.TotalBits > 0 {
-		parts = append(parts, fmt.Sprintf("🪙 %.0f Bits", s.TotalBits))
+		parts = append(parts, fmt.Sprintf("%.0f %s", s.TotalBits, pluralFloatUnit(s.TotalBits, "Bit", "Bits")))
 	}
 	if s.TotalDiamonds > 0 {
-		parts = append(parts, fmt.Sprintf("💎 %.0f Diamonds", s.TotalDiamonds))
+		parts = append(parts, fmt.Sprintf("%.0f %s", s.TotalDiamonds, pluralFloatUnit(s.TotalDiamonds, "Diamond", "Diamonds")))
 	}
 	if s.TotalJewels > 0 {
-		parts = append(parts, fmt.Sprintf("♦️ %.0f Jewels", s.TotalJewels))
+		parts = append(parts, fmt.Sprintf("%.0f %s", s.TotalJewels, pluralFloatUnit(s.TotalJewels, "Jewel", "Jewels")))
 	}
 	if len(s.SuperChatByCurr) > 0 {
 		currs := make([]string, 0, len(s.SuperChatByCurr))
@@ -798,27 +812,27 @@ func formatSummaryTotals(s eventlog.QuerySummary) string {
 		for _, curr := range currs {
 			amt := s.SuperChatByCurr[curr]
 			if amt > 0 {
-				parts = append(parts, fmt.Sprintf("💬 %.0f %s", amt, curr))
+				parts = append(parts, fmt.Sprintf("%.0f %s", amt, curr))
 			}
 		}
 	}
 	if s.TotalSubs > 0 {
-		parts = append(parts, fmt.Sprintf("⭐ %d Subs", s.TotalSubs))
+		parts = append(parts, fmt.Sprintf("%d %s", s.TotalSubs, pluralUnit(s.TotalSubs, "Sub", "Subs")))
 	}
 	if s.TotalGiftSubs > 0 {
-		parts = append(parts, fmt.Sprintf("🎁 %d Gift Subs", s.TotalGiftSubs))
+		parts = append(parts, fmt.Sprintf("%d %s", s.TotalGiftSubs, pluralUnit(s.TotalGiftSubs, "Gift Sub", "Gift Subs")))
 	}
 	if s.TotalKicks > 0 {
-		parts = append(parts, fmt.Sprintf("🟢 %.0f Kicks", s.TotalKicks))
+		parts = append(parts, fmt.Sprintf("%.0f %s", s.TotalKicks, pluralFloatUnit(s.TotalKicks, "Kick", "Kicks")))
 	}
 	if s.TotalFollows > 0 {
-		parts = append(parts, fmt.Sprintf("❤️ %d Follows", s.TotalFollows))
+		parts = append(parts, fmt.Sprintf("%d %s", s.TotalFollows, pluralUnit(s.TotalFollows, "Follow", "Follows")))
 	}
 	if s.TotalRaids > 0 {
-		parts = append(parts, fmt.Sprintf("🚀 %d Raids", s.TotalRaids))
+		parts = append(parts, fmt.Sprintf("%d %s", s.TotalRaids, pluralUnit(s.TotalRaids, "Raid", "Raids")))
 	}
 	if s.TotalRedemptions > 0 {
-		parts = append(parts, fmt.Sprintf("🎟️ %d Redemptions", s.TotalRedemptions))
+		parts = append(parts, fmt.Sprintf("%d %s", s.TotalRedemptions, pluralUnit(s.TotalRedemptions, "Redemption", "Redemptions")))
 	}
 	if len(parts) == 0 {
 		return ""
@@ -886,7 +900,7 @@ func (v *LogsView) BuildRetentionCard() *widget.Card {
 		}
 		deleted, err := v.session.EventLogger().PruneNow(context.Background())
 		if err != nil {
-			v.setStatus("⚠️ Log prune error: " + err.Error())
+			v.setStatus("Log prune error: " + err.Error())
 			return
 		}
 		if v.subTabs != nil {
@@ -894,6 +908,7 @@ func (v *LogsView) BuildRetentionCard() *widget.Card {
 		}
 		v.setStatus(fmt.Sprintf("✓ Pruned %d expired log entries.", deleted))
 	})
+	v.pruneBtn.Importance = widget.LowImportance
 
 	defaultScalePct := NormalizeChatScale(cfg.Logging.ChatScale)
 	v.chatScaleCustomEntry = widget.NewEntry()
@@ -1018,14 +1033,14 @@ func (v *LogsView) BuildRetentionCard() *widget.Card {
 	topRow := container.NewBorder(nil, nil, v.enableLogCheck, v.pruneBtn)
 	ttlRow := container.NewHBox(
 		widget.NewLabel("Chat TTL:"),
-		v.chatRetSel,
+		wrapSelectMinWidth(v.chatRetSel, chatRetOptions...),
 		widget.NewSeparator(),
 		widget.NewLabel("Alert/Paid TTL:"),
-		v.eventRetSel,
+		wrapSelectMinWidth(v.eventRetSel, eventRetOptions...),
 	)
 	scaleRow := container.NewHBox(
 		widget.NewLabel("Default Chat Panel Scale:"),
-		v.chatScaleSel,
+		wrapSelectMinWidth(v.chatScaleSel, ChatScaleOptions()...),
 		v.chatScaleCustomBox,
 	)
 
@@ -1101,7 +1116,7 @@ func (v *LogsView) SyncLoggingState(enabled bool) {
 }
 
 func (v *LogsView) buildFilterDrawer() *fyne.Container {
-	v.liveTailCheck = widget.NewCheck("🟢 Live Tail", func(checked bool) {
+	v.liveTailCheck = widget.NewCheck("Live Tail", func(checked bool) {
 		v.mu.Lock()
 		v.liveTail = checked
 		if checked {
@@ -1114,7 +1129,7 @@ func (v *LogsView) buildFilterDrawer() *fyne.Container {
 	})
 	v.liveTailCheck.SetChecked(true)
 
-	v.hideBotsCheck = widget.NewCheck("🤖 Hide Bots", func(checked bool) {
+	v.hideBotsCheck = widget.NewCheck("Hide Bots", func(checked bool) {
 		if v.initializing {
 			return
 		}
@@ -1126,7 +1141,7 @@ func (v *LogsView) buildFilterDrawer() *fyne.Container {
 	})
 	v.hideBotsCheck.SetChecked(v.hideBots)
 
-	v.showSummaryCheck = widget.NewCheck("📊 Show Summary", func(checked bool) {
+	v.showSummaryCheck = widget.NewCheck("Show Summary", func(checked bool) {
 		if v.initializing {
 			return
 		}
@@ -2262,13 +2277,25 @@ func (v *LogsView) buildDateSeparatorRow(t time.Time) fyne.CanvasObject {
 	accentLine := canvas.NewRectangle(colorSkyBlueDim)
 	accentLine.SetMinSize(fyne.NewSize(1, 1))
 
-	dateStr := fmt.Sprintf("📅  %s  —  %s", t.Format("2006-01-02"), t.Format("Monday, January 2, 2006"))
-	lbl := v.newHoverCellLabel(dateStr, "", fyne.TextStyle{Bold: true})
+	dateStr := t.Format("Monday, January 2, 2006")
+	lbl := v.newHoverCellLabel(dateStr, t.Format("2006-01-02"), fyne.TextStyle{Bold: true})
+	lbl.fullWidth = true
 
 	return container.NewStack(
 		sepBg,
 		container.NewBorder(nil, accentLine, nil, nil, lbl),
 	)
+}
+
+func logAlertAccentColor(kind string) (color.Color, color.Color) {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "cheer", "superchat", "gift", "bits_powerup", "giftsub":
+		return color.NRGBA{R: 0x22, G: 0x1F, B: 0x14, A: 0xFF}, colorWarningAmber
+	case "sub", "resub", "raid", "redemption", "follow":
+		return color.NRGBA{R: 0x13, G: 0x24, B: 0x3B, A: 0xFF}, colorSkyBlue
+	default:
+		return nil, nil
+	}
 }
 
 func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.CanvasObject, *cachedLogRow) {
@@ -2282,9 +2309,11 @@ func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.Canvas
 		e.CreatedAt.UTC().Format("2006-01-02 15:04:05"))
 	timeCell := v.newTimeCellLabel(localTS, timeTip)
 
-	// [1] Service icon column
+	// [1] Service icon column (top-aligned for multi-line rows)
 	platRes, platTip := entryPlatformIconAndTip(e)
-	svcCell := v.newHoverIcon(platRes, iconSz, platTip, nil)
+	topPad := canvas.NewRectangle(color.Transparent)
+	topPad.SetMinSize(fyne.NewSize(1, 4*s))
+	svcCell := container.NewVBox(topPad, container.NewCenter(v.newHoverIcon(platRes, iconSz, platTip, nil)))
 
 	// [2] User & Role/Tag icons column
 	displayName := e.DisplayName
@@ -2337,8 +2366,10 @@ func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.Canvas
 	userNameLabel := v.newClickableHoverCellLabel(displayName, userTip, fyne.TextStyle{}, onUserTap)
 	var userCell fyne.CanvasObject
 	if len(roleIcons) > 0 {
-		iconBox := container.NewHBox(roleIcons...)
-		userCell = container.NewBorder(nil, nil, iconBox, nil, userNameLabel)
+		iconPad := canvas.NewRectangle(color.Transparent)
+		iconPad.SetMinSize(fyne.NewSize(1, 4*s))
+		iconBox := container.NewVBox(iconPad, container.NewHBox(roleIcons...))
+		userCell = container.NewBorder(nil, nil, nil, iconBox, userNameLabel)
 	} else {
 		userCell = userNameLabel
 	}
@@ -2366,13 +2397,23 @@ func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.Canvas
 	if rowIdx%2 == 1 {
 		bgColor = color.NRGBA{R: 0x15, G: 0x20, B: 0x33, A: 0xFF}
 	}
+	var leftAccent *canvas.Rectangle
+	if alertTint, accentCol := logAlertAccentColor(e.Kind); alertTint != nil {
+		bgColor = alertTint
+		leftAccent = canvas.NewRectangle(accentCol)
+		leftAccent.SetMinSize(fyne.NewSize(3, 1))
+	}
 	rowBg := canvas.NewRectangle(bgColor)
 	divider := canvas.NewRectangle(color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xFF})
 	divider.SetMinSize(fyne.NewSize(1, 1))
 
+	var bodyWithAccent fyne.CanvasObject = rowCols
+	if leftAccent != nil {
+		bodyWithAccent = container.NewBorder(nil, nil, leftAccent, nil, rowCols)
+	}
 	root := container.NewStack(
 		rowBg,
-		container.NewBorder(nil, divider, nil, nil, rowCols),
+		container.NewBorder(nil, divider, nil, nil, bodyWithAccent),
 	)
 
 	cached := &cachedLogRow{
