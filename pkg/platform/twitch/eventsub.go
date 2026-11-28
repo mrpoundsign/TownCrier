@@ -753,6 +753,7 @@ func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fa
 	}
 
 	var roles []string
+	var isBotSignal bool
 	for _, b := range me.Badges {
 		switch b.SetID {
 		case "broadcaster":
@@ -771,6 +772,8 @@ func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fa
 			if !slices.Contains(roles, "subscriber") {
 				roles = append(roles, "subscriber")
 			}
+		case "bot-badge":
+			isBotSignal = true
 		}
 	}
 	if ch != "" && userLogin == ch && !slices.Contains(roles, "broadcaster") {
@@ -863,6 +866,7 @@ func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fa
 		UserName:    userLogin,
 		DisplayName: displayName,
 		Roles:       roles,
+		IsBotSignal: isBotSignal,
 		IsReply:     isReply,
 		ReplyToUser: replyToUser,
 		Mentions:    mentions,
@@ -898,6 +902,7 @@ func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallback
 	}
 
 	var roles []string
+	var isBotSignal bool
 	for _, b := range ce.Badges {
 		switch b.SetID {
 		case "broadcaster":
@@ -908,6 +913,8 @@ func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallback
 			roles = append(roles, "vip")
 		case "subscriber", "founder":
 			roles = append(roles, "subscriber")
+		case "bot-badge":
+			isBotSignal = true
 		}
 	}
 
@@ -1113,6 +1120,7 @@ func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallback
 		UserName:    userLogin,
 		DisplayName: displayName,
 		Roles:       roles,
+		IsBotSignal: isBotSignal,
 		Text:        text,
 		EmoteSpans:  emotes,
 		Amount:      amount,

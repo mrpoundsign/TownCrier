@@ -2848,7 +2848,7 @@ func (s *Session) syncAndEnrichFollowerRole(event *chat.Event) {
 	if slices.ContainsFunc(event.Roles, func(r string) bool { return strings.EqualFold(r, "follower") }) {
 		return
 	}
-	if s.bots != nil && s.bots.ShouldIgnore(event, s.Config()) {
+	if s.shouldIgnoreForBotsOrViewers(event, s.Config()) {
 		return
 	}
 
@@ -3137,6 +3137,55 @@ func formatEventLogRawTextAndEmotes(event *chat.Event) (string, []chat.EmoteSpan
 	}
 }
 
+func (s *Session) isSecondaryTwitchBot(event *chat.Event) bool {
+	if event == nil || !strings.EqualFold(event.Platform, "twitch") {
+		return false
+	}
+	s.mu.RLock()
+	botOAuth := s.twitchBotOAuth
+	s.mu.RUnlock()
+	if botOAuth == nil || !botOAuth.HasToken() {
+		return false
+	}
+	botUserID, botLogin, _ := botOAuth.StoredUser()
+	if uid := strings.TrimSpace(botUserID); uid != "" && strings.TrimSpace(event.UserID) == uid {
+		return true
+	}
+	if login := strings.TrimPrefix(strings.TrimSpace(botLogin), "@"); login != "" {
+		evLogin := strings.TrimPrefix(strings.TrimSpace(event.UserName), "@")
+		if strings.EqualFold(evLogin, login) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) shouldIgnoreForBotsOrViewers(event *chat.Event, cfg *config.Config) bool {
+	if event == nil {
+		return false
+	}
+	if cfg != nil && len(cfg.Viewers) > 0 {
+		if v, ok := config.LookupViewer(cfg.Viewers, event.Platform, event.UserID, event.UserName); ok {
+			if v.Allowed {
+				return false
+			}
+			if v.Ignored {
+				return true
+			}
+		}
+	}
+	if s.bots != nil && s.bots.ShouldIgnore(event, cfg) {
+		return true
+	}
+	if s.isSecondaryTwitchBot(event) {
+		return true
+	}
+	if s.bots == nil {
+		return event.IsBotSignal
+	}
+	return false
+}
+
 // DispatchEvent routes an inbound stream event through bot matching, routing, sanitization, and queueing.
 func (s *Session) DispatchEvent(event *chat.Event) error {
 	if event == nil {
@@ -3159,14 +3208,17 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		}
 	}
 	s.syncAndEnrichFollowerRole(event)
+	ignoredOrBot := s.shouldIgnoreForBotsOrViewers(event, cfg)
 	rawText, rawEmotes := formatEventLogRawTextAndEmotes(event)
 	consumedByBot := false
 	if s.botEngine != nil {
 		evCopy := *event
+		evCopy.IsBotSignal = ignoredOrBot
 		consumedByBot = s.botEngine.OnEvent(&evCopy)
 	}
 	if s.pluginMgr != nil {
 		evCopy := *event
+		evCopy.IsBotSignal = ignoredOrBot
 		s.pluginMgr.DispatchStreamEventWithState(&evCopy, s.EffectiveStreamSessionID(), s.IsStreamLive())
 	}
 	if event.Kind == chat.EventKindLike {
@@ -3188,8 +3240,8 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 
 	log.Printf("[Session] DispatchEvent: user=%q platform=%s channel=%q kind=%s text=%q roles=%v", event.UserName, event.Platform, event.Channel, event.Kind, event.Text, event.Roles)
 
-	// 1. Bot Matcher (known bots, platform bot signals, viewer blocklist/allowlist)
-	if s.bots != nil && s.bots.ShouldIgnore(event, cfg) {
+	// 1. Bot Matcher (known bots, platform bot signals, secondary bot account, viewer blocklist/allowlist)
+	if ignoredOrBot {
 		log.Printf("[Session] Event dropped by bot matcher: user=%q", event.UserName)
 		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBot, "Ignored by bot matcher or viewer blocklist"))
 		return nil

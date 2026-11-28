@@ -949,4 +949,48 @@ func TestCheckChannelLive401RefreshesAndRetries(t *testing.T) {
 	}
 }
 
+func TestParseEventSubBotBadgeSignal(t *testing.T) {
+	botMsgJSON := json.RawMessage(`{
+		"broadcaster_user_id": "9999",
+		"broadcaster_user_login": "mrpoundsign",
+		"broadcaster_user_name": "MrPoundSign",
+		"chatter_user_id": "bot-42",
+		"chatter_user_login": "customchannelbot",
+		"chatter_user_name": "CustomChannelBot",
+		"message_id": "msg-es-bot-1",
+		"message_type": "text",
+		"message": {"text": "Stream command output", "fragments": []},
+		"badges": [{"set_id": "moderator", "id": "1"}, {"set_id": "bot-badge", "id": "1"}]
+	}`)
+
+	botEv, err := ParseEventSubNotification("channel.chat.message", "msg-es-bot-1", botMsgJSON, "mrpoundsign")
+	if err != nil {
+		t.Fatalf("ParseEventSubNotification(bot): %v", err)
+	}
+	if botEv == nil || !botEv.IsBotSignal {
+		t.Fatalf("expected IsBotSignal=true for bot-badge chatter, got %+v", botEv)
+	}
+
+	humanMsgJSON := json.RawMessage(`{
+		"broadcaster_user_id": "9999",
+		"broadcaster_user_login": "mrpoundsign",
+		"broadcaster_user_name": "MrPoundSign",
+		"chatter_user_id": "user-7",
+		"chatter_user_login": "regularchatter",
+		"chatter_user_name": "RegularChatter",
+		"message_id": "msg-es-human-1",
+		"message_type": "text",
+		"message": {"text": "Hey everyone!", "fragments": []},
+		"badges": [{"set_id": "subscriber", "id": "6"}]
+	}`)
+
+	humanEv, err := ParseEventSubNotification("channel.chat.message", "msg-es-human-1", humanMsgJSON, "mrpoundsign")
+	if err != nil {
+		t.Fatalf("ParseEventSubNotification(human): %v", err)
+	}
+	if humanEv == nil || humanEv.IsBotSignal {
+		t.Fatalf("expected IsBotSignal=false for non-bot chatter, got %+v", humanEv)
+	}
+}
+
 

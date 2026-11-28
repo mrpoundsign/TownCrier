@@ -273,6 +273,15 @@ func TestEndToEndWasmAndNativeReferencePlugins(t *testing.T) {
 		Text:        "!commands",
 	}, 101, true)
 	mgr.DispatchStreamEventWithState(&chat.Event{
+		ID:          "ev-follow-bot",
+		Platform:    "twitch",
+		Kind:        chat.EventKindFollow,
+		UserID:      "u-bot-follow",
+		UserName:    "streamelements",
+		DisplayName: "StreamElements",
+		IsBotSignal: true,
+	}, 101, true)
+	mgr.DispatchStreamEventWithState(&chat.Event{
 		ID:          "ev-msg-s102-1",
 		Platform:    "twitch",
 		Kind:        chat.EventKindMessage,

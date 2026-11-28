@@ -86,10 +86,11 @@ func (p *greeterPlugin) Manifest() *pluginv1.Manifest {
 			},
 			{
 				Key:          "ignore_bots",
-				Label:        "Ignore Known Bot Messages",
+				Label:        "Ignore Bots & Ignored Viewers",
 				Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL,
 				Section:      "General",
 				DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}},
+				Help:         "Skips known bots, custom bots, platform-badged bots, and viewers marked Ignored in TownCrier.",
 			},
 			{
 				Key:     "status",
@@ -163,6 +164,9 @@ func (p *greeterPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
 			return err
 		}
 		if !pluginsdk.GetSettingBool(settings, "greet_follows", true) {
+			return nil
+		}
+		if pluginsdk.GetSettingBool(settings, "ignore_bots", true) && ev.GetIsBotSignal() {
 			return nil
 		}
 		user := displayUserName(ev)

@@ -555,6 +555,7 @@ func (c *Connector) handlePrivateMessage(msg twitch.PrivateMessage) {
 		UserName:    msg.User.Name,
 		DisplayName: displayName,
 		Roles:       roles,
+		IsBotSignal: hasTwitchBotBadge(msg.User.Badges),
 		IsReply:     isReply,
 		ReplyToUser: replyToUser,
 		Mentions:    chat.ExtractMentions(msg.Message),
@@ -792,6 +793,7 @@ func (c *Connector) handleUserNotice(msg twitch.UserNoticeMessage) {
 		UserName:    msg.User.Name,
 		DisplayName: displayName,
 		Roles:       roles,
+		IsBotSignal: hasTwitchBotBadge(msg.User.Badges),
 		Text:        text,
 		EmoteSpans:  emotes,
 		Amount:      amount,
@@ -838,6 +840,11 @@ func formatTwitchSubPlan(plan string) string {
 	default:
 		return ""
 	}
+}
+
+func hasTwitchBotBadge(badges map[string]int) bool {
+	_, ok := badges["bot-badge"]
+	return ok
 }
 
 func extractRoles(badges map[string]int) []string {
