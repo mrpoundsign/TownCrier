@@ -220,12 +220,28 @@
     --pill-text: #38BDF8;
     --card-radius: 14px;
     --scale: 1;
+    --sub-text-align: left;
+    --sub-text-align-last: auto;
+    --sub-row-justify: flex-start;
+    --sub-text-flex: 1 1 auto;
+    --sub-pill-align: center;
+    --sub-flex-dir: column;
+    --sub-flex-justify: flex-end;
+    --sub-overflow: visible;
+    --sub-card-max-height: none;
+    --sub-card-flex-shrink: 0;
+    --sub-card-min-height: auto;
+    --sub-rows-overflow-y: visible;
     color: var(--text);
-    justify-content: flex-end;
-    align-items: center;
+    flex-direction: var(--sub-flex-dir);
+    justify-content: var(--sub-flex-justify);
+    align-items: stretch;
+    overflow: var(--sub-overflow);
     gap: 10px;
   }
   #widgetSubtitles .mic-pill {
+    align-self: var(--sub-pill-align);
+    flex: 0 0 auto;
     display: inline-flex;
     align-items: center;
     gap: 8px;
@@ -266,6 +282,11 @@
   }
   #widgetSubtitles .card {
     width: 100%;
+    display: flex;
+    flex-direction: column;
+    max-height: var(--sub-card-max-height);
+    flex-shrink: var(--sub-card-flex-shrink);
+    min-height: var(--sub-card-min-height);
     background: var(--bg);
     border: 1.5px solid var(--border);
     border-radius: var(--card-radius);
@@ -284,10 +305,17 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    overflow-y: var(--sub-rows-overflow-y);
+    min-height: 0;
+    scrollbar-width: none;
+  }
+  #widgetSubtitles .rows::-webkit-scrollbar {
+    display: none;
   }
   #widgetSubtitles .lang-row {
     display: flex;
     align-items: baseline;
+    justify-content: var(--sub-row-justify);
     gap: 12px;
     padding-top: 8px;
     border-top: 1px solid var(--row-divider);
@@ -315,16 +343,26 @@
     color: var(--orig-badge-text);
   }
   #widgetSubtitles .lang-text {
-    flex: 1 1 auto;
+    flex: var(--sub-text-flex);
     font-size: calc(1.24rem * var(--scale));
     line-height: 1.42;
     font-weight: 600;
     color: var(--text);
+    text-align: var(--sub-text-align);
+    text-align-last: var(--sub-text-align-last);
     text-shadow: 0 1px 4px rgba(0, 0, 0, 0.72);
     word-break: break-word;
   }
   #widgetSubtitles .lang-row.original .lang-text {
     color: var(--orig-text);
+  }
+  #widgetSubtitles .card.partial .lang-text {
+    opacity: 0.82;
+    font-style: italic;
+  }
+  #widgetSubtitles .card.partial .lang-text::after {
+    content: ' …';
+    opacity: 0.7;
   }
 </style>
 <style id="chatTTSScopedCSS"></style>
@@ -590,6 +628,7 @@
   function renderSubtitle(ev) {
     if (!ev || !Array.isArray(ev.lines) || ev.lines.length === 0) return;
     if (subFadeTimer) { clearTimeout(subFadeTimer); subFadeTimer = null; }
+    const isPartial = !!ev.is_partial;
     subRows.innerHTML = '';
     ev.lines.forEach(function(ln) {
       const row = document.createElement('div');
@@ -604,8 +643,15 @@
       row.appendChild(t);
       subRows.appendChild(row);
     });
+    subCard.classList.toggle('partial', isPartial);
     subCard.classList.add('visible');
-    if (subFadeSeconds > 0) {
+    const flexDir = getComputedStyle(widgetSubtitles).getPropertyValue('--sub-flex-dir').trim();
+    if (flexDir === 'column-reverse') {
+      subRows.scrollTop = 0;
+    } else {
+      subRows.scrollTop = subRows.scrollHeight;
+    }
+    if (!isPartial && subFadeSeconds > 0) {
       subFadeTimer = setTimeout(function() { subCard.classList.remove('visible'); }, subFadeSeconds * 1000);
     }
   }
@@ -634,12 +680,15 @@
             subMicPill.classList.toggle('visible', !!ev.speaking);
             break;
           case 'subtitle':
-            subMicPill.classList.toggle('visible', false);
+            if (!ev.is_partial) {
+              subMicPill.classList.toggle('visible', false);
+            }
             renderSubtitle(ev);
             break;
           case 'clear':
+            if (subFadeTimer) { clearTimeout(subFadeTimer); subFadeTimer = null; }
             subMicPill.classList.toggle('visible', false);
-            subCard.classList.remove('visible');
+            subCard.classList.remove('visible', 'partial');
             subRows.innerHTML = '';
             break;
           case 'reload':

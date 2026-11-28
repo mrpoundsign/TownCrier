@@ -21,6 +21,14 @@
     --pill-text: #38BDF8;
     --card-radius: 14px;
     --scale: 1;
+    --sub-text-align: left;
+    --sub-text-align-last: auto;
+    --sub-row-justify: flex-start;
+    --sub-text-flex: 1 1 auto;
+    --sub-pill-align: center;
+    --sub-flex-dir: column;
+    --sub-card-max-height: none;
+    --sub-rows-overflow-y: visible;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -37,7 +45,7 @@
     right: 28px;
     bottom: 28px;
     display: flex;
-    flex-direction: column;
+    flex-direction: var(--sub-flex-dir);
     align-items: center;
     gap: 10px;
     pointer-events: none;
@@ -50,6 +58,7 @@
     align-items: flex-start;
   }
   .mic-pill {
+    align-self: var(--sub-pill-align);
     display: inline-flex;
     align-items: center;
     gap: 8px;
@@ -90,6 +99,9 @@
   }
   .card {
     width: min(980px, 94vw);
+    display: flex;
+    flex-direction: column;
+    max-height: var(--sub-card-max-height);
     background: var(--bg);
     border: 1.5px solid var(--border);
     border-radius: var(--card-radius);
@@ -111,10 +123,17 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    overflow-y: var(--sub-rows-overflow-y);
+    min-height: 0;
+    scrollbar-width: none;
+  }
+  .rows::-webkit-scrollbar {
+    display: none;
   }
   .lang-row {
     display: flex;
     align-items: baseline;
+    justify-content: var(--sub-row-justify);
     gap: 12px;
     padding-top: 8px;
     border-top: 1px solid var(--row-divider);
@@ -142,16 +161,26 @@
     color: var(--orig-badge-text);
   }
   .lang-text {
-    flex: 1 1 auto;
+    flex: var(--sub-text-flex);
     font-size: calc(1.24rem * var(--scale));
     line-height: 1.42;
     font-weight: 600;
     color: var(--text);
+    text-align: var(--sub-text-align);
+    text-align-last: var(--sub-text-align-last);
     text-shadow: 0 1px 4px rgba(0, 0, 0, 0.72);
     word-break: break-word;
   }
   .lang-row.original .lang-text {
     color: var(--orig-text);
+  }
+  .card.partial .lang-text {
+    opacity: 0.82;
+    font-style: italic;
+  }
+  .card.partial .lang-text::after {
+    content: ' …';
+    opacity: 0.7;
   }
 </style>
 <style id="customOverlayCSS"></style>
@@ -218,7 +247,7 @@
 
   function hideCard() {
     clearFadeTimer();
-    card.classList.remove('visible');
+    card.classList.remove('visible', 'partial');
   }
 
   function setSpeaking(active) {
@@ -243,6 +272,7 @@
     const chosen = selectLines(ev && ev.lines);
     if (chosen.length === 0) return;
 
+    const isPartial = !!(ev && ev.is_partial);
     clearFadeTimer();
     rowsEl.innerHTML = '';
     chosen.forEach(function(ln) {
@@ -262,8 +292,9 @@
       rowsEl.appendChild(row);
     });
 
+    card.classList.toggle('partial', isPartial);
     card.classList.add('visible');
-    if (fadeSeconds > 0) {
+    if (!isPartial && fadeSeconds > 0) {
       fadeTimer = setTimeout(hideCard, fadeSeconds * 1000);
     }
   }
@@ -293,7 +324,9 @@
             setSpeaking(ev.speaking);
             break;
           case 'subtitle':
-            setSpeaking(false);
+            if (!ev.is_partial) {
+              setSpeaking(false);
+            }
             renderSubtitle(ev);
             break;
           case 'clear':

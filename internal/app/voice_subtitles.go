@@ -15,6 +15,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
+	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
 
 // SetSTTModelDir overrides the directory where Silero VAD and Whisper models are stored (used in tests).
@@ -217,9 +218,11 @@ func (s *Session) SaveSubtitlesOverlayStyle(customCSS, styleJSON string) error {
 
 // ClearVoiceSubtitles resets active VAD buffers, discards queued utterances, and clears the OBS /overlay/subtitles card.
 func (s *Session) ClearVoiceSubtitles() {
+	s.sttUttGen.Add(1)
 	s.sttMu.Lock()
 	seg := s.sttSegmenter
 	uttCh := s.sttUttCh
+	partialCh := s.sttPartialCh
 	s.latestSubtitle = nil
 	subFn := s.onVoiceSubtitle
 	s.sttMu.Unlock()
@@ -232,6 +235,12 @@ func (s *Session) ClearVoiceSubtitles() {
 			default:
 				break drainLoop
 			}
+		}
+	}
+	if partialCh != nil {
+		select {
+		case <-partialCh:
+		default:
 		}
 	}
 	if seg != nil {
@@ -315,7 +324,8 @@ func (s *Session) syncVoiceSubtitlesSync(cfg *config.Config) {
 	}
 
 	wantEngineKey := fmt.Sprintf("%s|%s|%d|%s", vs.ModelFamily, baseDir, vs.NumThreads, vs.ComputeDevice)
-	wantSegKey := fmt.Sprintf("%s|%.3f|%d|%d", baseDir, vs.VadThreshold, vs.MinSilenceMs, vs.MaxSpeechSeconds)
+	livePartials := vs.EffectiveLivePartials()
+	wantSegKey := fmt.Sprintf("%s|%.3f|%d|%d|%t|%d", baseDir, vs.VadThreshold, vs.MinSilenceMs, vs.MaxSpeechSeconds, livePartials, vs.PartialIntervalMs)
 
 	s.sttMu.Lock()
 	needNewEngine := s.sttEngine == nil || s.sttEngineKey != wantEngineKey
@@ -327,11 +337,13 @@ func (s *Session) syncVoiceSubtitlesSync(cfg *config.Config) {
 	needWorker := s.sttStopCh == nil
 	if needWorker {
 		s.sttUttCh = make(chan []float32, 8)
+		s.sttPartialCh = make(chan []float32, 1)
 		s.sttStopCh = make(chan struct{})
 		uttCh := s.sttUttCh
+		partialCh := s.sttPartialCh
 		stopCh := s.sttStopCh
 		s.sttWg.Go(func() {
-			s.voiceSubtitleWorker(uttCh, stopCh)
+			s.voiceSubtitleWorker(uttCh, partialCh, stopCh)
 		})
 	}
 	s.sttMu.Unlock()
@@ -364,6 +376,10 @@ func (s *Session) syncVoiceSubtitlesSync(cfg *config.Config) {
 			NumThreads:       1,
 			OnSpeechState:    s.handleSTTSpeechState,
 			OnSegment:        s.enqueueUtteranceSamples,
+		}
+		if livePartials {
+			segCfg.PartialIntervalMs = vs.PartialIntervalMs
+			segCfg.OnPartial = s.enqueuePartialSamples
 		}
 		var err error
 		if segFactory != nil {
@@ -419,10 +435,12 @@ func (s *Session) stopVoiceSubtitles() {
 }
 
 func (s *Session) stopVoiceSubtitlesLocked(broadcastClear bool) {
+	s.sttUttGen.Add(1)
 	s.sttMu.Lock()
 	stopCh := s.sttStopCh
 	s.sttStopCh = nil
 	s.sttUttCh = nil
+	s.sttPartialCh = nil
 	seg := s.sttSegmenter
 	s.sttSegmenter = nil
 	s.sttSegKey = ""
@@ -503,16 +521,98 @@ func (s *Session) enqueueUtteranceSamples(samples []float32) {
 	}
 }
 
-func (s *Session) voiceSubtitleWorker(uttCh <-chan []float32, stopCh <-chan struct{}) {
+func (s *Session) enqueuePartialSamples(samples []float32) {
+	if len(samples) == 0 || s.IsPanicked() {
+		return
+	}
+	s.sttMu.Lock()
+	partialCh := s.sttPartialCh
+	s.sttMu.Unlock()
+	if partialCh == nil {
+		return
+	}
+	select {
+	case partialCh <- samples:
+	default:
+		// Latest-wins: discard stale unconsumed interim snapshot and push the newer one.
+		select {
+		case <-partialCh:
+		default:
+		}
+		select {
+		case partialCh <- samples:
+		default:
+		}
+	}
+}
+
+func (s *Session) voiceSubtitleWorker(uttCh <-chan []float32, partialCh <-chan []float32, stopCh <-chan struct{}) {
+	var (
+		activeUttID   string
+		activeGen     uint64
+		lastPartialAt time.Time
+	)
+
+	handleFinal := func(samples []float32) {
+		// Finalized VAD segment always supersedes any queued interim snapshot.
+		select {
+		case <-partialCh:
+		default:
+		}
+		if len(samples) > 0 && !s.IsPanicked() {
+			if s.sttUttGen.Load() != activeGen {
+				activeUttID = ""
+			}
+			s.processUtteranceSamplesWithID(samples, activeUttID)
+		}
+		activeUttID = ""
+		lastPartialAt = time.Time{}
+	}
+
 	for {
+		// Strictly prioritize finalized segments over pending interim snapshots.
 		select {
 		case <-stopCh:
 			return
 		case samples := <-uttCh:
+			handleFinal(samples)
+			continue
+		default:
+		}
+
+		select {
+		case <-stopCh:
+			return
+		case samples := <-uttCh:
+			handleFinal(samples)
+		case samples := <-partialCh:
 			if len(samples) == 0 || s.IsPanicked() {
 				continue
 			}
-			s.processUtteranceSamples(samples)
+			cfg := s.Config()
+			if cfg == nil || !cfg.EffectiveVoiceSubtitlesEnabled() || !cfg.VoiceSubtitles.EffectiveLivePartials() {
+				continue
+			}
+			vs := cfg.VoiceSubtitles
+			config.NormalizeVoiceSubtitlesConfig(&vs)
+
+			minWait := time.Duration(vs.PartialIntervalMs) * time.Millisecond
+			if lastMs := s.sttLastDecodeMs.Load(); lastMs > 0 {
+				if adaptive := 2 * time.Duration(lastMs) * time.Millisecond; adaptive > minWait {
+					minWait = adaptive
+				}
+			}
+			if !lastPartialAt.IsZero() && time.Since(lastPartialAt) < minWait {
+				continue
+			}
+
+			curGen := s.sttUttGen.Load()
+			if activeUttID == "" || activeGen != curGen {
+				activeUttID = fmt.Sprintf("sub-%d-%d", time.Now().UTC().UnixNano(), s.sttSeq.Add(1))
+				activeGen = curGen
+			}
+			lastPartialAt = time.Now()
+			s.processPartialSamples(samples, activeUttID, activeGen, uttCh)
 		}
 	}
 }
@@ -533,7 +633,87 @@ func (s *Session) PlayWakeWordChime() error {
 	return player.Play(samples, audio.AlertSampleRate)
 }
 
+func (s *Session) processPartialSamples(samples []float32, uttID string, gen uint64, uttCh <-chan []float32) {
+	cfg := s.Config()
+	if cfg == nil || !cfg.EffectiveVoiceDetectionEnabled() || !cfg.EffectiveVoiceSubtitlesEnabled() || !cfg.VoiceSubtitles.EffectiveLivePartials() {
+		return
+	}
+	vs := cfg.VoiceSubtitles
+	config.NormalizeVoiceSubtitlesConfig(&vs)
+
+	s.sttMu.Lock()
+	eng := s.sttEngine
+	s.sttMu.Unlock()
+	if eng == nil {
+		return
+	}
+
+	s.sttTranscribing.Store(true)
+	s.notifySTTStatus("")
+
+	tr, err := eng.Transcribe(samples, stt.DefaultSampleRate, vs.SpokenLanguages)
+	s.sttTranscribing.Store(false)
+	if err != nil {
+		s.notifySTTStatus("")
+		return
+	}
+	if tr.Latency > 0 {
+		s.sttLastDecodeMs.Store(tr.Latency.Milliseconds())
+	}
+
+	trimmed := strings.TrimSpace(tr.Text)
+	if trimmed == "" || s.IsPanicked() || s.sttUttGen.Load() != gen || len(uttCh) > 0 {
+		s.notifySTTStatus("")
+		return
+	}
+
+	lang := tr.DetectedLang
+	if strings.TrimSpace(lang) == "" && len(vs.SpokenLanguages) > 0 {
+		lang = vs.SpokenLanguages[0]
+	}
+	normLang := translate.NormalizeLangCode(lang)
+	if normLang == "" {
+		normLang = "en"
+	}
+
+	ev := ws.SubtitleEvent{
+		Kind:         "subtitle",
+		ID:           uttID,
+		IsPartial:    true,
+		Timestamp:    time.Now().UTC(),
+		SourceLang:   normLang,
+		OriginalText: trimmed,
+		Lines: []ws.SubtitleLine{
+			{
+				Lang:       normLang,
+				Label:      translate.LanguageBadge(normLang),
+				Text:       trimmed,
+				IsOriginal: true,
+			},
+		},
+	}
+
+	s.sttMu.Lock()
+	evCopy := ev
+	evCopy.Lines = slices.Clone(ev.Lines)
+	s.latestSubtitle = &evCopy
+	subFn := s.onVoiceSubtitle
+	s.sttMu.Unlock()
+
+	if s.wsServer != nil {
+		s.wsServer.BroadcastSubtitleEvent(ev)
+	}
+	if subFn != nil {
+		subFn(ev)
+	}
+	s.notifySTTStatus("")
+}
+
 func (s *Session) processUtteranceSamples(samples []float32) {
+	s.processUtteranceSamplesWithID(samples, "")
+}
+
+func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string) {
 	cfg := s.Config()
 	if cfg == nil || !cfg.EffectiveVoiceDetectionEnabled() {
 		return
@@ -607,7 +787,7 @@ func (s *Session) processUtteranceSamples(samples []float32) {
 		return
 	}
 
-	_, trErr := s.ProcessVoiceSubtitleText(context.Background(), tr.Text, tr.DetectedLang)
+	_, trErr := s.processVoiceSubtitleTextWithID(context.Background(), tr.Text, tr.DetectedLang, uttID)
 	s.sttTranscribing.Store(false)
 	if trErr != nil {
 		s.notifySTTStatus("Subtitle translation warning: " + trErr.Error())
@@ -619,6 +799,10 @@ func (s *Session) processUtteranceSamples(samples []float32) {
 // ProcessVoiceSubtitleText translates a recognized (or test) phrase across all configured VoiceSubtitles.TargetLanguages,
 // updates the active OBS subtitle snapshot, broadcasts to SSE /overlay/subtitles clients, and notifies UI listeners.
 func (s *Session) ProcessVoiceSubtitleText(ctx context.Context, text string, detectedLang string) (ws.SubtitleEvent, error) {
+	return s.processVoiceSubtitleTextWithID(ctx, text, detectedLang, "")
+}
+
+func (s *Session) processVoiceSubtitleTextWithID(ctx context.Context, text string, detectedLang string, uttID string) (ws.SubtitleEvent, error) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return ws.SubtitleEvent{}, errors.New("subtitle text cannot be empty")
@@ -631,24 +815,55 @@ func (s *Session) ProcessVoiceSubtitleText(ctx context.Context, text string, det
 	vs := cfg.VoiceSubtitles
 	config.NormalizeVoiceSubtitlesConfig(&vs)
 
-	chain := s.buildTranslationChain(cfg)
-	trSvc := s.Translator()
-	if trSvc == nil {
-		return ws.SubtitleEvent{}, errors.New("translation service unavailable")
-	}
+	var (
+		lines []ws.SubtitleLine
+		trErr error
+	)
 
-	items, trErr := trSvc.TranslateMulti(ctx, trimmed, detectedLang, vs.TargetLanguages, cfg.Translation.RoutingMode, chain)
-	lines := make([]ws.SubtitleLine, 0, len(items))
-	for _, it := range items {
-		if strings.TrimSpace(it.Text) == "" {
-			continue
+	// Skip translation completely when there is 1 spoken language and either 0 target languages
+	// or 1 target language matching that spoken language.
+	singleSpoken := len(vs.SpokenLanguages) == 1
+	spokenNorm := ""
+	if singleSpoken {
+		spokenNorm = translate.NormalizeLangCode(vs.SpokenLanguages[0])
+	}
+	if singleSpoken && (len(vs.TargetLanguages) == 0 || (len(vs.TargetLanguages) == 1 && translate.NormalizeLangCode(vs.TargetLanguages[0]) == spokenNorm)) {
+		langCode := spokenNorm
+		if langCode == "" {
+			langCode = translate.NormalizeLangCode(detectedLang)
 		}
-		lines = append(lines, ws.SubtitleLine{
-			Lang:       it.Lang,
-			Label:      it.LanguageBadge,
-			Text:       it.Text,
-			IsOriginal: it.IsOriginal,
-		})
+		if langCode == "" {
+			langCode = "en"
+		}
+		lines = []ws.SubtitleLine{
+			{
+				Lang:       langCode,
+				Label:      translate.LanguageBadge(langCode),
+				Text:       trimmed,
+				IsOriginal: true,
+			},
+		}
+	} else {
+		chain := s.buildTranslationChain(cfg)
+		trSvc := s.Translator()
+		if trSvc == nil {
+			return ws.SubtitleEvent{}, errors.New("translation service unavailable")
+		}
+
+		items, err := trSvc.TranslateMulti(ctx, trimmed, detectedLang, vs.TargetLanguages, cfg.Translation.RoutingMode, chain)
+		trErr = err
+		lines = make([]ws.SubtitleLine, 0, len(items))
+		for _, it := range items {
+			if strings.TrimSpace(it.Text) == "" {
+				continue
+			}
+			lines = append(lines, ws.SubtitleLine{
+				Lang:       it.Lang,
+				Label:      it.LanguageBadge,
+				Text:       it.Text,
+				IsOriginal: it.IsOriginal,
+			})
+		}
 	}
 	log.Printf("[VoiceSubtitles] Source (%s): %q -> %d target lines (err=%v)", detectedLang, trimmed, len(lines), trErr)
 	if len(lines) == 0 {
@@ -659,9 +874,12 @@ func (s *Session) ProcessVoiceSubtitleText(ctx context.Context, text string, det
 		return ws.SubtitleEvent{}, nil
 	}
 
+	if strings.TrimSpace(uttID) == "" {
+		uttID = fmt.Sprintf("sub-%d-%d", time.Now().UTC().UnixNano(), s.sttSeq.Add(1))
+	}
 	ev := ws.SubtitleEvent{
 		Kind:         "subtitle",
-		ID:           fmt.Sprintf("sub-%d-%d", time.Now().UTC().UnixNano(), s.sttSeq.Add(1)),
+		ID:           uttID,
 		Timestamp:    time.Now().UTC(),
 		SourceLang:   detectedLang,
 		OriginalText: trimmed,

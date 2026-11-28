@@ -354,3 +354,102 @@ func TestSessionPlayWakeWordChimeOnActivation(t *testing.T) {
 	}
 	sess.ClearPanic()
 }
+
+func TestSessionLivePartialsAndSingleLanguageBypass(t *testing.T) {
+	var translateCalls atomic.Int32
+	mtServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		translateCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"responseData":{"translatedText":"should not be called","match":1.0},"responseStatus":200}`))
+	}))
+	defer mtServer.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.WebSocket.SubtitlesOverlayEnabled = true
+	cfg.VoiceSubtitles.SpokenLanguages = []string{"en"}
+	cfg.VoiceSubtitles.TargetLanguages = []string{"en"}
+	cfg.VoiceSubtitles.PartialIntervalMs = 350
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-1", Name: "Test Cmd", Enabled: true},
+	}
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-1", Name: "Trigger", Enabled: true, Phrase: "hello world", MatchMode: "contains", ActionID: "act-1"},
+	}
+
+	eng := &mockSTTEngine{text: "Hello world partial", lang: "en"}
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	sess.SetSTTModelDir(t.TempDir())
+	sess.Translator().SetHTTPClient(mtServer.Client())
+	sess.Translator().SetCloudEndpoints(mtServer.URL, mtServer.URL, mtServer.URL)
+
+	var activeSeg *mockSTTSegmenter
+	var segMu sync.Mutex
+	sess.SetSTTFactories(
+		func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+		func(scfg stt.SegmenterConfig) (stt.Segmenter, error) {
+			segMu.Lock()
+			activeSeg = &mockSTTSegmenter{cfg: scfg}
+			s := activeSeg
+			segMu.Unlock()
+			return s, nil
+		},
+	)
+
+	var voiceCmdCount atomic.Int32
+	sess.AddOnVoiceTranscript(func(ev bot.VoiceTranscriptEvent) {
+		voiceCmdCount.Add(1)
+	})
+
+	subCh := make(chan ws.SubtitleEvent, 8)
+	sess.SetOnVoiceSubtitle(func(ev ws.SubtitleEvent) {
+		subCh <- ev
+	})
+
+	if err := sess.Start(); err != nil {
+		t.Fatalf("Session.Start() failed: %v", err)
+	}
+
+	segMu.Lock()
+	seg := activeSeg
+	segMu.Unlock()
+	if seg == nil || seg.cfg.OnPartial == nil {
+		t.Fatal("expected SegmenterConfig.OnPartial to be wired when LivePartials defaults to true")
+	}
+
+	// 1. Emit interim snapshot -> produces IsPartial=true spoken-only subtitle, NO Bot Voice Commands, NO translation call.
+	seg.cfg.OnPartial([]float32{0.1, 0.2, 0.3})
+	var partialEv ws.SubtitleEvent
+	select {
+	case partialEv = <-subCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for partial subtitle event")
+	}
+	if !partialEv.IsPartial || partialEv.ID == "" || len(partialEv.Lines) != 1 || partialEv.Lines[0].Text != "Hello world partial" {
+		t.Fatalf("unexpected partial subtitle event: %+v", partialEv)
+	}
+	if voiceCmdCount.Load() != 0 {
+		t.Fatalf("expected interim partial NOT to trigger Bot Voice Commands, got %d transcripts", voiceCmdCount.Load())
+	}
+
+	// 2. Finalize utterance -> reuses partial's ID, sets IsPartial=false, skips translation HTTP calls, triggers Bot Voice Command once.
+	eng.text = "Hello world final!"
+	seg.cfg.OnSegment([]float32{0.1, 0.2, 0.3, 0.4})
+	var finalEv ws.SubtitleEvent
+	select {
+	case finalEv = <-subCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for final subtitle event")
+	}
+	if finalEv.IsPartial || finalEv.ID != partialEv.ID || len(finalEv.Lines) != 1 || finalEv.Lines[0].Text != "Hello world final!" {
+		t.Fatalf("expected final event to replace partial ID %q in-place, got %+v", partialEv.ID, finalEv)
+	}
+	if voiceCmdCount.Load() != 1 {
+		t.Fatalf("expected finalized utterance to trigger 1 voice transcript event, got %d", voiceCmdCount.Load())
+	}
+	if translateCalls.Load() != 0 {
+		t.Fatalf("expected 0 translation HTTP calls when SpokenLanguages=[en] matches TargetLanguages=[en], got %d", translateCalls.Load())
+	}
+}

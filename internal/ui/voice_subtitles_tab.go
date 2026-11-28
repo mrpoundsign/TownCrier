@@ -390,6 +390,9 @@ func (v *SettingsView) SyncVoiceSubtitlePreview(ev ws.SubtitleEvent) {
 			if ln.IsOriginal {
 				tag = " (Spoken)"
 			}
+			if ev.IsPartial {
+				tag += " (Live…)"
+			}
 			fmt.Fprintf(&b, "[%s]%s  %s", ln.Label, tag, ln.Text)
 		}
 		v.vsLivePreviewLabel.SetText(b.String())
@@ -597,6 +600,12 @@ func (v *SettingsView) syncVoiceSubtitlesControlsFromConfig() {
 	}
 	if v.vsOverlayScaleSelect != nil {
 		v.vsOverlayScaleSelect.SetSelected(formatSubtitleScaleOption(vs.OverlayScale))
+	}
+	if v.vsLivePartialsCheck != nil {
+		prevInit := v.initializing
+		v.initializing = true
+		v.vsLivePartialsCheck.SetChecked(vs.EffectiveLivePartials())
+		v.initializing = prevInit
 	}
 	if v.vsRefreshSpokenList != nil {
 		v.vsRefreshSpokenList()
@@ -1213,6 +1222,24 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	})
 	v.vsOverlayScaleSelect.SetSelected(formatSubtitleScaleOption(vs.OverlayScale))
 
+	v.vsLivePartialsCheck = widget.NewCheck("Live Partial Captions (faster, self-correcting)", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.VoiceSubtitles.SetLivePartials(checked)
+		})
+		if checked {
+			v.setStatus("✓ Live partial captions enabled.")
+		} else {
+			v.setStatus("Live partial captions disabled (wait for full phrase).")
+		}
+	})
+	prevInitPartial := v.initializing
+	v.initializing = true
+	v.vsLivePartialsCheck.SetChecked(vs.EffectiveLivePartials())
+	v.initializing = prevInitPartial
+
 	v.vsCopyOverlayURLBtn = widget.NewButtonWithIcon("📋 Copy OBS Subtitles URL", theme.ContentCopyIcon(), func() {
 		targetURL := v.overlayURL("/overlay/subtitles", nil)
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
@@ -1308,6 +1335,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		"Paste the Browser Source URL into OBS (1200×350 or 1920×1080) to show live multi-language subtitles",
 		container.NewVBox(
 			layoutGrid,
+			v.vsLivePartialsCheck,
 			overlayActions,
 			v.vsClearSubtitleBtn,
 			widget.NewSeparator(),

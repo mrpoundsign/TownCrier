@@ -281,6 +281,7 @@ type vadCmd struct {
 type SherpaSegmenter struct {
 	cfg      SegmenterConfig
 	vad      *sherpa.VoiceActivityDetector
+	partial  *partialAccumulator
 	cmdCh    chan vadCmd
 	stopCh   chan struct{}
 	wg       sync.WaitGroup
@@ -341,11 +342,17 @@ func NewSherpaSegmenter(cfg SegmenterConfig) (*SherpaSegmenter, error) {
 		return nil, fmt.Errorf("initialize sherpa-onnx VoiceActivityDetector from %s: %w", cfg.VadModelPath, ErrModelNotFound)
 	}
 
+	var partialAcc *partialAccumulator
+	if cfg.OnPartial != nil {
+		partialAcc = newPartialAccumulator(cfg.SampleRate, cfg.MinSpeechMs, cfg.PartialIntervalMs, cfg.MaxSpeechSeconds)
+	}
+
 	seg := &SherpaSegmenter{
-		cfg:    cfg,
-		vad:    vad,
-		cmdCh:  make(chan vadCmd, 256),
-		stopCh: make(chan struct{}),
+		cfg:     cfg,
+		vad:     vad,
+		partial: partialAcc,
+		cmdCh:   make(chan vadCmd, 256),
+		stopCh:  make(chan struct{}),
 	}
 	seg.wg.Go(seg.workerLoop)
 	return seg, nil
@@ -361,12 +368,15 @@ func (s *SherpaSegmenter) workerLoop() {
 			case vadCmdSamples:
 				if len(cmd.samples) > 0 && s.vad != nil {
 					s.vad.AcceptWaveform(cmd.samples)
-					s.syncSpeechStateAndDrain()
+					s.syncSpeechStateAndDrain(cmd.samples)
 				}
 			case vadCmdFlush:
 				if s.vad != nil {
 					s.vad.Flush()
-					s.syncSpeechStateAndDrain()
+					s.syncSpeechStateAndDrain(nil)
+				}
+				if s.partial != nil {
+					s.partial.reset(false)
 				}
 				if cmd.done != nil {
 					close(cmd.done)
@@ -375,6 +385,9 @@ func (s *SherpaSegmenter) workerLoop() {
 				if s.vad != nil {
 					s.vad.Clear()
 					s.vad.Reset()
+				}
+				if s.partial != nil {
+					s.partial.reset(true)
 				}
 				if s.speaking.Swap(false) && s.cfg.OnSpeechState != nil {
 					s.cfg.OnSpeechState(false)
@@ -387,12 +400,16 @@ func (s *SherpaSegmenter) workerLoop() {
 	}
 }
 
-func (s *SherpaSegmenter) syncSpeechStateAndDrain() {
+func (s *SherpaSegmenter) syncSpeechStateAndDrain(chunk []float32) {
 	curSpeech := s.vad.IsSpeech()
 	if s.speaking.Swap(curSpeech) != curSpeech && s.cfg.OnSpeechState != nil {
 		s.cfg.OnSpeechState(curSpeech)
 	}
+	if s.partial != nil && len(chunk) > 0 {
+		s.partial.appendChunk(chunk, curSpeech)
+	}
 
+	emittedFinal := false
 	for !s.vad.IsEmpty() {
 		front := s.vad.Front()
 		var segSamples []float32
@@ -400,14 +417,22 @@ func (s *SherpaSegmenter) syncSpeechStateAndDrain() {
 			segSamples = slices.Clone(front.Samples)
 		}
 		s.vad.Pop()
-		if len(segSamples) > 0 && s.cfg.OnSegment != nil {
-			s.cfg.OnSegment(segSamples)
+		if len(segSamples) > 0 {
+			emittedFinal = true
+			if s.cfg.OnSegment != nil {
+				s.cfg.OnSegment(segSamples)
+			}
 		}
 	}
 
 	afterSpeech := s.vad.IsSpeech()
 	if s.speaking.Swap(afterSpeech) != afterSpeech && s.cfg.OnSpeechState != nil {
 		s.cfg.OnSpeechState(afterSpeech)
+	}
+	if s.partial != nil {
+		if snap := s.partial.finishStep(emittedFinal, afterSpeech); len(snap) > 0 && s.cfg.OnPartial != nil {
+			s.cfg.OnPartial(snap)
+		}
 	}
 }
 

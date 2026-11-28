@@ -118,12 +118,14 @@ type Session struct {
 	sttSegKey        string
 	sttSegFactory    func(cfg stt.SegmenterConfig) (stt.Segmenter, error)
 	sttUttCh         chan []float32
+	sttPartialCh     chan []float32
 	sttStopCh        chan struct{}
 	sttWg            sync.WaitGroup
 	sttSpeaking      atomic.Bool
 	sttTranscribing  atomic.Bool
 	sttLastDecodeMs  atomic.Int64
 	sttSeq           atomic.Uint64
+	sttUttGen        atomic.Uint64
 	latestSubtitle         *ws.SubtitleEvent
 	onVoiceSubtitle        func(ev ws.SubtitleEvent)
 	onSTTStatus            func(speaking bool, transcribing bool, errText string)

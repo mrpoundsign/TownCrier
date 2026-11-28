@@ -19,6 +19,7 @@ type SubtitleLine struct {
 type SubtitleEvent struct {
 	Kind         string         `json:"kind"` // "subtitle", "speaking", "clear", or "reload"
 	ID           string         `json:"id,omitempty"`
+	IsPartial    bool           `json:"is_partial,omitempty"`
 	Timestamp    time.Time      `json:"timestamp,omitzero"`
 	Speaking     bool           `json:"speaking,omitempty"`
 	SourceLang   string         `json:"source_lang,omitempty"`

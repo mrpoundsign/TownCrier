@@ -303,6 +303,45 @@
   }
 
   /* Voice Subtitles Overlay Classes inside Preview */
+  #previewSubtitlesView {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    height: 100%;
+    flex: 1;
+  }
+  .sub-preview-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: min(820px, 100%);
+    gap: 12px;
+    font-size: 0.80rem;
+    color: var(--ui-muted);
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(51, 65, 85, 0.75);
+    border-radius: 8px;
+    padding: 6px 12px;
+  }
+  .sub-preview-toolbar label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    color: var(--ui-text);
+  }
+  .sub-preview-box {
+    width: min(820px, 100%);
+    height: 240px;
+    border: 1px dashed rgba(56, 189, 248, 0.40);
+    border-radius: 10px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
   .subtitles-preview-scope {
     --bg: rgba(15, 23, 42, 0.90);
     --border: rgba(56, 189, 248, 0.50);
@@ -319,15 +358,31 @@
     --pill-text: #38BDF8;
     --card-radius: 14px;
     --scale: 1;
+    --sub-text-align: left;
+    --sub-text-align-last: auto;
+    --sub-row-justify: flex-start;
+    --sub-text-flex: 1 1 auto;
+    --sub-pill-align: center;
+    --sub-flex-dir: column;
+    --sub-flex-justify: flex-end;
+    --sub-overflow: visible;
+    --sub-card-max-height: none;
+    --sub-card-flex-shrink: 0;
+    --sub-card-min-height: auto;
+    --sub-rows-overflow-y: visible;
     display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 12px;
+    flex-direction: var(--sub-flex-dir);
+    align-items: stretch;
+    justify-content: var(--sub-flex-justify);
+    overflow: var(--sub-overflow);
+    gap: 10px;
+    width: 100%;
     height: 100%;
     flex: 1;
   }
   .subtitles-preview-scope .mic-pill {
+    align-self: var(--sub-pill-align);
+    flex: 0 0 auto;
     display: inline-flex;
     align-items: center;
     gap: 8px;
@@ -360,7 +415,12 @@
     50% { transform: scaleY(1); }
   }
   .subtitles-preview-scope .card {
-    width: min(820px, 100%);
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    max-height: var(--sub-card-max-height);
+    flex-shrink: var(--sub-card-flex-shrink);
+    min-height: var(--sub-card-min-height);
     background: var(--bg);
     border: 1.5px solid var(--border);
     border-radius: var(--card-radius);
@@ -372,10 +432,17 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    overflow-y: var(--sub-rows-overflow-y);
+    min-height: 0;
+    scrollbar-width: none;
+  }
+  .subtitles-preview-scope .rows::-webkit-scrollbar {
+    display: none;
   }
   .subtitles-preview-scope .lang-row {
     display: flex;
     align-items: baseline;
+    justify-content: var(--sub-row-justify);
     gap: 12px;
     padding-top: 8px;
     border-top: 1px solid var(--row-divider);
@@ -403,16 +470,26 @@
     color: var(--orig-badge-text);
   }
   .subtitles-preview-scope .lang-text {
-    flex: 1 1 auto;
+    flex: var(--sub-text-flex);
     font-size: calc(1.24rem * var(--scale));
     line-height: 1.42;
     font-weight: 600;
     color: var(--text);
+    text-align: var(--sub-text-align);
+    text-align-last: var(--sub-text-align-last);
     text-shadow: 0 1px 4px rgba(0, 0, 0, 0.72);
     word-break: break-word;
   }
   .subtitles-preview-scope .lang-row.original .lang-text {
     color: var(--orig-text);
+  }
+  .subtitles-preview-scope .card.partial .lang-text {
+    opacity: 0.82;
+    font-style: italic;
+  }
+  .subtitles-preview-scope .card.partial .lang-text::after {
+    content: ' …';
+    opacity: 0.7;
   }
 
   /* Unified Canvas Layout Editor */
@@ -497,6 +574,62 @@
   }
   .drag-box.selected .resize-handle {
     background: linear-gradient(135deg, transparent 45%, #34D399 45%, #34D399 65%, transparent 65%, transparent 80%, #34D399 80%);
+  }
+  .center-guide-x, .center-guide-y {
+    position: absolute;
+    pointer-events: none;
+    z-index: 5;
+    transition: border-color 120ms ease, opacity 120ms ease;
+  }
+  .center-guide-x {
+    left: 50%;
+    top: 0;
+    bottom: 0;
+    border-left: 1px dashed rgba(56, 189, 248, 0.25);
+  }
+  .center-guide-y {
+    top: 50%;
+    left: 0;
+    right: 0;
+    border-top: 1px dashed rgba(56, 189, 248, 0.25);
+  }
+  .center-guide-x.active {
+    border-left: 1.5px solid #34D399;
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.6);
+  }
+  .center-guide-y.active {
+    border-top: 1.5px solid #34D399;
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.6);
+  }
+  .uni-align-row {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .uni-align-btn {
+    flex: 1 1 auto;
+    padding: 3px 6px;
+    font-size: 0.73rem;
+    border-radius: 5px;
+    text-align: center;
+  }
+  .uni-num-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+  }
+  .uni-num-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 0.70rem;
+    color: var(--ui-muted);
+  }
+  .uni-num-cell input[type="number"] {
+    width: 100%;
+    padding: 3px 4px;
+    font-size: 0.76rem;
+    font-variant-numeric: tabular-nums;
   }
   .widget-cfg-card {
     background: #090D16;
@@ -699,10 +832,21 @@
       <label><input type="checkbox" id="subShowDividers" checked> Show Horizontal Dividers Between Languages</label>
     </div>
     <div class="field-row">
-      <label><input type="checkbox" id="subShowCardBorders" checked> Show Card Background, Border & Blur</label>
+      <label><input type="checkbox" id="subShowCardBorders" checked> Show Card Background, Border & Blur (uncheck for no background)</label>
     </div>
 
-    <h2>Typography & Shape</h2>
+    <h2>Text Outline & Typography</h2>
+    <div class="field-row">
+      <label><input type="checkbox" id="subTextOutline"> Enable Text Outline</label>
+      <input type="color" id="subOutlineColor" value="#000000" title="Text Outline Color">
+    </div>
+    <div class="field-row">
+      <label for="subOutlineWidth">Outline Thickness</label>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <input type="range" id="subOutlineWidth" min="1" max="5" step="0.5" value="2">
+        <span id="subOutlineWidthVal" class="plugin-range-val">2px</span>
+      </div>
+    </div>
     <div class="field-row">
       <label for="subFontScale">Subtitle Font Scale</label>
       <input type="range" id="subFontScale" min="60" max="220" value="100">
@@ -710,6 +854,31 @@
     <div class="field-row">
       <label for="subCardRadius">Card Corner Radius</label>
       <input type="range" id="subCardRadius" min="0" max="28" value="14">
+    </div>
+
+    <h2>Alignment & Box Layout</h2>
+    <div class="field-row">
+      <label for="subTextAlign">Text Alignment</label>
+      <select id="subTextAlign">
+        <option value="left">Left</option>
+        <option value="center">Center</option>
+        <option value="right">Right</option>
+        <option value="justify">Justify</option>
+      </select>
+    </div>
+    <div class="field-row">
+      <label for="subOverflowMode">Box Overflow</label>
+      <select id="subOverflowMode">
+        <option value="overflow">Allow Overflow (Expand)</option>
+        <option value="strict">Strict Box (Contain)</option>
+      </select>
+    </div>
+    <div class="field-row">
+      <label for="subOverflowDir">Overflow Direction</label>
+      <select id="subOverflowDir">
+        <option value="up">Up (Anchor Bottom)</option>
+        <option value="down">Down (Anchor Top)</option>
+      </select>
     </div>
   </div>
 
@@ -828,24 +997,35 @@
       </div>
 
       <!-- Voice Subtitles Preview View -->
-      <div id="previewSubtitlesView" class="subtitles-preview-scope hidden">
-        <div class="mic-pill">
-          <div class="eq"><span></span><span></span><span></span></div>
-          <span>Listening</span>
+      <div id="previewSubtitlesView" class="hidden">
+        <div class="sub-preview-toolbar">
+          <span>Widget Box Boundary Preview</span>
+          <div style="display:flex;align-items:center;gap:12px;">
+            <label><input type="checkbox" id="previewSubLongCheck"> Long Text</label>
+            <label><input type="checkbox" id="previewSubPartialCheck"> Provisional (Live…)</label>
+          </div>
         </div>
-        <div class="card">
-          <div id="previewSubtitlesRows" class="rows">
-            <div class="lang-row original">
-              <span class="lang-badge">EN</span>
-              <span class="lang-text">Hello everyone, welcome back to the stream!</span>
+        <div class="sub-preview-box">
+          <div id="previewSubtitlesScope" class="subtitles-preview-scope">
+            <div class="mic-pill">
+              <div class="eq"><span></span><span></span><span></span></div>
+              <span>Listening</span>
             </div>
-            <div class="lang-row">
-              <span class="lang-badge">ES</span>
-              <span class="lang-text">¡Hola a todos, bienvenidos de nuevo al directo!</span>
-            </div>
-            <div class="lang-row">
-              <span class="lang-badge">JA</span>
-              <span class="lang-text">皆さんこんにちは、配信にお帰りなさい！</span>
+            <div id="previewSubtitlesCard" class="card">
+              <div id="previewSubtitlesRows" class="rows">
+                <div class="lang-row original">
+                  <span class="lang-badge">EN</span>
+                  <span class="lang-text">Hello everyone, welcome back to the stream!</span>
+                </div>
+                <div class="lang-row">
+                  <span class="lang-badge">ES</span>
+                  <span class="lang-text">¡Hola a todos, bienvenidos de nuevo al directo!</span>
+                </div>
+                <div class="lang-row">
+                  <span class="lang-badge">JA</span>
+                  <span class="lang-text">皆さんこんにちは、配信にお帰りなさい！</span>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -854,6 +1034,8 @@
       <!-- Unified Canvas Layout View -->
       <div id="previewLayoutView" class="layout-stage-wrap hidden">
         <div id="layoutStage" class="layout-stage">
+          <div id="guideCenterX" class="center-guide-x"></div>
+          <div id="guideCenterY" class="center-guide-y"></div>
           <div id="dragTTS" class="drag-box" data-widget="tts">
             <div class="drag-box-hdr"><span>🗣️ Now Speaking</span><span class="dim-lbl"></span></div>
             <div class="drag-box-body">StreamerFan42 says: This stream overlay looks awesome!</div>
@@ -921,8 +1103,14 @@
     subHighlightOriginal: true,
     subShowDividers: true,
     subShowCardBorders: true,
+    subTextOutline: false,
+    subOutlineColor: '#000000',
+    subOutlineWidth: 2,
     subFontScale: 100,
-    subCardRadius: 14
+    subCardRadius: 14,
+    subTextAlign: 'left',
+    subOverflowMode: 'overflow',
+    subOverflowDir: 'up'
   };
 
   const sampleSentences = {
@@ -939,6 +1127,7 @@
     ru: { badge: 'RU', text: 'Всем привет, с возвращением на стрим!' },
     hi: { badge: 'HI', text: 'सभी को नमस्ते, स्ट्रीम में आपका फिर से स्वागत है!' }
   };
+  const longSampleText = 'This is a much longer live caption example to test wrapping, alignment, strict box containment, and upward or downward overflow behavior inside your widget bounds without losing the latest words!';
 
   const els = {};
   Object.keys(defaults).forEach(function(k) {
@@ -968,10 +1157,15 @@
   const pluginPreviewFrame = document.getElementById('pluginPreviewFrame');
   const previewTTSCardWrap = document.getElementById('previewTTSCardWrap');
   const previewChatFeedWrap = document.getElementById('previewChatFeedWrap');
+  const previewSubtitlesCard = document.getElementById('previewSubtitlesCard');
   const previewSubtitlesRows = document.getElementById('previewSubtitlesRows');
+  const previewSubLongCheck = document.getElementById('previewSubLongCheck');
+  const previewSubPartialCheck = document.getElementById('previewSubPartialCheck');
+  const subOutlineWidthVal = document.getElementById('subOutlineWidthVal');
   const uniPluginCards = document.getElementById('uniPluginCards');
 
   let activeTab = 'chat_tts';
+  let activeSubPreviewLangs = ['en', 'es', 'ja'];
   let saveTimer = null;
   let pluginWidgets = [];
   let pluginWidgetsByKey = Object.create(null);
@@ -987,6 +1181,8 @@
   let uniState = JSON.parse(JSON.stringify(defaultUniLayout));
   let uniModules = { tts: true, chat: true, subtitles: false };
   const layoutStage = document.getElementById('layoutStage');
+  const guideCenterX = document.getElementById('guideCenterX');
+  const guideCenterY = document.getElementById('guideCenterY');
   const uniResPreset = document.getElementById('uniResPreset');
   const uniWidthEl = document.getElementById('uniWidth');
   const uniHeightEl = document.getElementById('uniHeight');
@@ -1016,6 +1212,7 @@
     chat: document.getElementById('uniRectChat'),
     subtitles: document.getElementById('uniRectSubtitles')
   };
+  const uniNumInputs = {};
   const uniMinSizes = {};
 
   function sanitizeAssetPath(raw) {
@@ -1382,6 +1579,72 @@
 
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
   function snapVal(v) { return uniSnapGrid.checked ? Math.round(v / 2) * 2 : Math.round(v * 10) / 10; }
+  function roundTenth(v) { return Math.round(v * 10) / 10; }
+
+  function attachUnifiedWidgetLayoutControls(k, cardEl) {
+    if (!cardEl || cardEl.querySelector('.uni-align-row')) return;
+
+    const alignRow = document.createElement('div');
+    alignRow.className = 'uni-align-row';
+    const alignDefs = [
+      { label: '⇤ Left', fn: function(st) { st.x = 0; } },
+      { label: '⇔ Center H', fn: function(st) { st.x = roundTenth((100 - st.w) / 2); } },
+      { label: '⇥ Right', fn: function(st) { st.x = roundTenth(100 - st.w); } },
+      { label: '⇕ Center V', fn: function(st) { st.y = roundTenth((100 - st.h) / 2); } }
+    ];
+    alignDefs.forEach(function(def) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'uni-align-btn';
+      btn.textContent = def.label;
+      btn.addEventListener('click', function() {
+        if (!uniState[k]) return;
+        def.fn(uniState[k]);
+        saveUnifiedLayout(true);
+      });
+      alignRow.appendChild(btn);
+    });
+    cardEl.appendChild(alignRow);
+
+    const numGrid = document.createElement('div');
+    numGrid.className = 'uni-num-grid';
+    const fields = ['x', 'y', 'w', 'h'];
+    const labels = { x: 'X %', y: 'Y %', w: 'W %', h: 'H %' };
+    const inputs = {};
+    fields.forEach(function(f) {
+      const cell = document.createElement('label');
+      cell.className = 'uni-num-cell';
+      const lbl = document.createElement('span');
+      lbl.textContent = labels[f];
+      const inp = document.createElement('input');
+      inp.type = 'number';
+      inp.step = '0.5';
+      inp.min = (f === 'w' || f === 'h') ? '8' : '0';
+      inp.max = '100';
+      inp.addEventListener('change', function() {
+        if (!uniState[k]) return;
+        const val = parseFloat(inp.value);
+        if (Number.isNaN(val)) return;
+        const limits = uniMinSizes[k] || { minW: 10, minH: 8 };
+        if (f === 'w') {
+          uniState[k].w = clamp(roundTenth(val), limits.minW, 100 - uniState[k].x);
+        } else if (f === 'h') {
+          uniState[k].h = clamp(roundTenth(val), limits.minH, 100 - uniState[k].y);
+        } else if (f === 'x') {
+          uniState[k].x = clamp(roundTenth(val), 0, 100 - uniState[k].w);
+        } else {
+          uniState[k].y = clamp(roundTenth(val), 0, 100 - uniState[k].h);
+        }
+        saveUnifiedLayout(true);
+      });
+      cell.appendChild(lbl);
+      cell.appendChild(inp);
+      numGrid.appendChild(cell);
+      inputs[f] = inp;
+    });
+    cardEl.appendChild(numGrid);
+    uniNumInputs[k] = inputs;
+  }
 
   function allUnifiedWidgetKeys() {
     const keys = ['tts', 'chat', 'subtitles'];
@@ -1411,6 +1674,9 @@
     const vis = uniVis[k];
     const scale = uniScale[k];
     const box = dragBoxes[k];
+    if (uniCards[k]) {
+      attachUnifiedWidgetLayoutControls(k, uniCards[k]);
+    }
     if (!vis || !scale || !box || box.dataset.bound === '1') return;
     box.dataset.bound = '1';
 
@@ -1437,18 +1703,38 @@
       function onMove(mv) {
         const dxPct = ((mv.clientX - startX) / rect.width) * 100;
         const dyPct = ((mv.clientY - startY) / rect.height) * 100;
+        let snappedCX = false;
+        let snappedCY = false;
         if (isResize) {
           uniState[k].w = clamp(snapVal(orig.w + dxPct), limits.minW, 100 - orig.x);
           uniState[k].h = clamp(snapVal(orig.h + dyPct), limits.minH, 100 - orig.y);
         } else {
-          uniState[k].x = clamp(snapVal(orig.x + dxPct), 0, 100 - orig.w);
-          uniState[k].y = clamp(snapVal(orig.y + dyPct), 0, 100 - orig.h);
+          const rawX = clamp(orig.x + dxPct, 0, 100 - orig.w);
+          const rawY = clamp(orig.y + dyPct, 0, 100 - orig.h);
+          const centerX = roundTenth((100 - orig.w) / 2);
+          const centerY = roundTenth((100 - orig.h) / 2);
+          if (Math.abs(rawX - centerX) <= 1.5) {
+            uniState[k].x = centerX;
+            snappedCX = true;
+          } else {
+            uniState[k].x = clamp(snapVal(rawX), 0, 100 - orig.w);
+          }
+          if (Math.abs(rawY - centerY) <= 1.5) {
+            uniState[k].y = centerY;
+            snappedCY = true;
+          } else {
+            uniState[k].y = clamp(snapVal(rawY), 0, 100 - orig.h);
+          }
         }
+        if (guideCenterX) guideCenterX.classList.toggle('active', snappedCX);
+        if (guideCenterY) guideCenterY.classList.toggle('active', snappedCY);
         renderUnifiedStage();
       }
       function onUp() {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        if (guideCenterX) guideCenterX.classList.remove('active');
+        if (guideCenterY) guideCenterY.classList.remove('active');
         saveUnifiedLayout(true);
       }
       window.addEventListener('pointermove', onMove);
@@ -1474,6 +1760,7 @@
         delete uniRectLbl[k];
         delete uniModules[k];
         delete uniMinSizes[k];
+        delete uniNumInputs[k];
       }
     });
 
@@ -1602,7 +1889,14 @@
       box.style.height = st.h + '%';
       const dim = Math.round(st.w * w / 100) + '×' + Math.round(st.h * h / 100) + ' (' + (st.scale || 100) + '%)';
       box.querySelector('.dim-lbl').textContent = dim;
-      uniRectLbl[k].textContent = Math.round(st.x) + '%, ' + Math.round(st.y) + '% • ' + dim;
+      uniRectLbl[k].textContent = roundTenth(st.x) + '%, ' + roundTenth(st.y) + '% • ' + dim;
+      const inps = uniNumInputs[k];
+      if (inps) {
+        if (document.activeElement !== inps.x) inps.x.value = String(roundTenth(st.x));
+        if (document.activeElement !== inps.y) inps.y.value = String(roundTenth(st.y));
+        if (document.activeElement !== inps.w) inps.w.value = String(roundTenth(st.w));
+        if (document.activeElement !== inps.h) inps.h.value = String(roundTenth(st.h));
+      }
     });
   }
 
@@ -1635,7 +1929,9 @@
   ['tts', 'chat', 'subtitles'].forEach(bindUnifiedWidget);
 
   function renderSubtitlePreviewRows(langs) {
-    const codes = (Array.isArray(langs) && langs.length > 0) ? langs : ['en', 'es', 'ja'];
+    const codes = (Array.isArray(langs) && langs.length > 0) ? langs : activeSubPreviewLangs;
+    activeSubPreviewLangs = codes;
+    const useLong = !!(previewSubLongCheck && previewSubLongCheck.checked);
     previewSubtitlesRows.innerHTML = '';
     codes.forEach(function(rawCode, idx) {
       const code = (rawCode || 'en').toLowerCase();
@@ -1647,11 +1943,25 @@
       b.textContent = sample.badge;
       const t = document.createElement('span');
       t.className = 'lang-text';
-      t.textContent = sample.text;
+      t.textContent = (useLong && idx === 0) ? longSampleText : (useLong ? (sample.text + ' ' + sample.text) : sample.text);
       row.appendChild(b);
       row.appendChild(t);
       previewSubtitlesRows.appendChild(row);
     });
+    if (previewSubtitlesCard) {
+      previewSubtitlesCard.classList.toggle('partial', !!(previewSubPartialCheck && previewSubPartialCheck.checked));
+    }
+    if (subEls.subOverflowDir && subEls.subOverflowDir.value === 'down') {
+      previewSubtitlesRows.scrollTop = 0;
+    } else {
+      previewSubtitlesRows.scrollTop = previewSubtitlesRows.scrollHeight;
+    }
+  }
+  if (previewSubLongCheck) {
+    previewSubLongCheck.addEventListener('change', function() { renderSubtitlePreviewRows(activeSubPreviewLangs); });
+  }
+  if (previewSubPartialCheck) {
+    previewSubPartialCheck.addEventListener('change', function() { renderSubtitlePreviewRows(activeSubPreviewLangs); });
   }
 
   function readState() {
@@ -1748,20 +2058,54 @@
       subHighlightOriginal: subEls.subHighlightOriginal.checked,
       subShowDividers: subEls.subShowDividers.checked,
       subShowCardBorders: subEls.subShowCardBorders.checked,
+      subTextOutline: subEls.subTextOutline.checked,
+      subOutlineColor: subEls.subOutlineColor.value,
+      subOutlineWidth: Number(subEls.subOutlineWidth.value),
       subFontScale: Number(subEls.subFontScale.value),
-      subCardRadius: Number(subEls.subCardRadius.value)
+      subCardRadius: Number(subEls.subCardRadius.value),
+      subTextAlign: subEls.subTextAlign.value,
+      subOverflowMode: subEls.subOverflowMode.value,
+      subOverflowDir: subEls.subOverflowDir.value
     };
   }
 
   function applySubStateToControls(st) {
     const merged = Object.assign({}, subDefaults, st || {});
     Object.keys(subDefaults).forEach(function(k) {
+      if (!subEls[k]) return;
       if (typeof subDefaults[k] === 'boolean') {
         subEls[k].checked = !!merged[k];
       } else {
         subEls[k].value = merged[k];
       }
     });
+    if (subOutlineWidthVal && subEls.subOutlineWidth) {
+      subOutlineWidthVal.textContent = subEls.subOutlineWidth.value + 'px';
+    }
+  }
+
+  function buildTextOutlineShadow(color, widthPx) {
+    const w = Math.max(1, Math.min(5, Number(widthPx) || 2));
+    const c = color || '#000000';
+    const shadows = [];
+    const steps = 16;
+    for (let i = 0; i < steps; i++) {
+      const ang = (i * 2 * Math.PI) / steps;
+      const dx = (Math.cos(ang) * w).toFixed(2);
+      const dy = (Math.sin(ang) * w).toFixed(2);
+      shadows.push(dx + 'px ' + dy + 'px 0 ' + c);
+    }
+    if (w > 2) {
+      const inner = w * 0.5;
+      for (let i = 0; i < 8; i++) {
+        const ang = (i * 2 * Math.PI) / 8;
+        const dx = (Math.cos(ang) * inner).toFixed(2);
+        const dy = (Math.sin(ang) * inner).toFixed(2);
+        shadows.push(dx + 'px ' + dy + 'px 0 ' + c);
+      }
+    }
+    shadows.push('0 2px 6px rgba(0,0,0,0.45)');
+    return shadows.join(', ');
   }
 
   function generateSubtitlesCSS(st, scopeSelector) {
@@ -1777,6 +2121,40 @@
     const origBadgeText = st.subHighlightOriginal ? '#F8FAFC' : st.subBadgeColor;
     const dividerRgba = hexToRgba(st.subDividerColor, st.subShowDividers ? 60 : 0);
     const pillBg = hexToRgba(st.subBgColor, 85);
+
+    const align = st.subTextAlign || 'left';
+    let textAlign = 'left';
+    let textAlignLast = 'auto';
+    let rowJustify = 'flex-start';
+    let pillAlign = 'flex-start';
+    let textFlex = '1 1 auto';
+    if (align === 'center') {
+      textAlign = 'center';
+      rowJustify = 'center';
+      pillAlign = 'center';
+      textFlex = st.subShowLangBadges ? '0 1 auto' : '1 1 auto';
+    } else if (align === 'right') {
+      textAlign = 'right';
+      rowJustify = 'flex-end';
+      pillAlign = 'flex-end';
+      textFlex = st.subShowLangBadges ? '0 1 auto' : '1 1 auto';
+    } else if (align === 'justify') {
+      textAlign = 'justify';
+      textAlignLast = 'left';
+      rowJustify = 'flex-start';
+      pillAlign = 'flex-start';
+      textFlex = '1 1 auto';
+    }
+
+    const isStrict = st.subOverflowMode === 'strict';
+    const isDown = st.subOverflowDir === 'down';
+    const flexDir = isDown ? 'column-reverse' : 'column';
+    const flexJustify = 'flex-end';
+    const boxOverflow = isStrict ? 'hidden' : 'visible';
+    const cardMaxHeight = isStrict ? '100%' : 'none';
+    const cardFlexShrink = isStrict ? '1' : '0';
+    const cardMinHeight = isStrict ? '0' : 'auto';
+    const rowsOverflowY = isStrict ? (isDown ? 'hidden' : 'auto') : 'visible';
 
     const lines = [
       scope + ' {',
@@ -1794,6 +2172,18 @@
       '  --pill-text: ' + st.subPillColor + ';',
       '  --scale: ' + (st.subFontScale / 100).toFixed(2) + ';',
       '  --card-radius: ' + st.subCardRadius + 'px;',
+      '  --sub-text-align: ' + textAlign + ';',
+      '  --sub-text-align-last: ' + textAlignLast + ';',
+      '  --sub-row-justify: ' + rowJustify + ';',
+      '  --sub-text-flex: ' + textFlex + ';',
+      '  --sub-pill-align: ' + pillAlign + ';',
+      '  --sub-flex-dir: ' + flexDir + ';',
+      '  --sub-flex-justify: ' + flexJustify + ';',
+      '  --sub-overflow: ' + boxOverflow + ';',
+      '  --sub-card-max-height: ' + cardMaxHeight + ';',
+      '  --sub-card-flex-shrink: ' + cardFlexShrink + ';',
+      '  --sub-card-min-height: ' + cardMinHeight + ';',
+      '  --sub-rows-overflow-y: ' + rowsOverflowY + ';',
       '}'
     ];
     if (!st.subShowMicPill) {
@@ -1807,6 +2197,10 @@
     }
     if (!st.subShowCardBorders) {
       lines.push(pfx + '.card { background: transparent !important; border-color: transparent !important; box-shadow: none !important; backdrop-filter: none !important; }');
+    }
+    if (st.subTextOutline) {
+      lines.push(pfx + '.lang-text { text-shadow: ' + buildTextOutlineShadow(st.subOutlineColor, st.subOutlineWidth) + ' !important; }');
+    } else if (!st.subShowCardBorders) {
       lines.push(pfx + '.lang-text { text-shadow: 0 2px 6px rgba(0,0,0,0.95), 0 0 12px rgba(0,0,0,0.85) !important; }');
     }
     return lines.join('\n');
@@ -1851,7 +2245,17 @@
 
   function syncSubtitlesFromControls(autoSave) {
     const st = readSubState();
+    if (subOutlineWidthVal && subEls.subOutlineWidth) {
+      subOutlineWidthVal.textContent = subEls.subOutlineWidth.value + 'px';
+    }
     subDynamicCSS.textContent = generateSubtitlesCSS(st, '.subtitles-preview-scope');
+    if (previewSubtitlesRows) {
+      if (st.subOverflowDir === 'down') {
+        previewSubtitlesRows.scrollTop = 0;
+      } else {
+        previewSubtitlesRows.scrollTop = previewSubtitlesRows.scrollHeight;
+      }
+    }
     if (autoSave) {
       if (saveTimer) clearTimeout(saveTimer);
       saveTimer = setTimeout(function() {

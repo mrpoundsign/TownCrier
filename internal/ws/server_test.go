@@ -623,6 +623,7 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 		srv.BroadcastSubtitleEvent(SubtitleEvent{
 			Kind:         "subtitle",
 			ID:           "sub-1",
+			IsPartial:    true,
 			SourceLang:   "tl",
 			OriginalText: "Magandang gabi po!",
 			Lines: []SubtitleLine{
@@ -641,7 +642,7 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 			break
 		}
 	}
-	if !strings.Contains(gotSSE, "こんばんは！") || !strings.Contains(gotSSE, "Good evening!") {
+	if !strings.Contains(gotSSE, "こんばんは！") || !strings.Contains(gotSSE, "Good evening!") || !strings.Contains(gotSSE, `"is_partial":true`) {
 		t.Fatalf("unexpected subtitle SSE payload: %q", gotSSE)
 	}
 
@@ -652,8 +653,20 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 	}
 	bodyUni, _ := io.ReadAll(resUni.Body)
 	_ = resUni.Body.Close()
-	if resUni.StatusCode != http.StatusOK || !strings.Contains(string(bodyUni), "TownCrier — Unified OBS Canvas Overlay") {
+	if resUni.StatusCode != http.StatusOK || !strings.Contains(string(bodyUni), "TownCrier — Unified OBS Canvas Overlay") || !strings.Contains(string(bodyUni), "--sub-text-align") {
 		t.Fatalf("unexpected /overlay response: status=%d", resUni.StatusCode)
+	}
+
+	resDes, err := client.Get(baseURL + "/overlay/designer")
+	if err != nil {
+		t.Fatalf("GET /overlay/designer for subtitle controls failed: %v", err)
+	}
+	bodyDes, _ := io.ReadAll(resDes.Body)
+	_ = resDes.Body.Close()
+	for _, want := range []string{"subTextOutline", "subOutlineColor", "subTextAlign", "subOverflowMode", "subOverflowDir", "guideCenterX"} {
+		if !strings.Contains(string(bodyDes), want) {
+			t.Fatalf("expected /overlay/designer to contain %q", want)
+		}
 	}
 
 	// 6. Disabling SubtitlesOverlay returns 404 on both /overlay/subtitles and /overlay

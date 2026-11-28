@@ -484,6 +484,7 @@ const (
 	DefaultVoiceSubtitleVadThresh   = 0.50
 	DefaultVoiceSubtitleMinSilence  = 450
 	DefaultVoiceSubtitleMaxSpeech   = 12
+	DefaultVoiceSubtitlePartialMs   = 750
 	DefaultVoiceSubtitleFadeSeconds = 10
 	DefaultVoiceSubtitleScale       = 100
 )
@@ -515,6 +516,8 @@ type VoiceSubtitlesConfig struct {
 	VadThreshold       float32  `json:"vad_threshold,omitempty"`        // default 0.50
 	MinSilenceMs       int      `json:"min_silence_ms,omitempty"`       // default 450
 	MaxSpeechSeconds   int      `json:"max_speech_seconds,omitempty"`   // default 12
+	LivePartials       *bool    `json:"live_partials,omitempty"`        // nil/true = emit faster self-correcting interim captions during speech
+	PartialIntervalMs  int      `json:"partial_interval_ms,omitempty"`  // default 750 ms between interim decodes
 	IdleUnloadMinutes  int      `json:"idle_unload_minutes,omitempty"`  // default 0 (keep warm while enabled)
 	SpokenLanguages    []string `json:"spoken_languages,omitempty"`     // default ["en", "tl"]
 	TargetLanguages    []string `json:"target_languages,omitempty"`     // default ["en", "tl", "ja"]
@@ -524,6 +527,23 @@ type VoiceSubtitlesConfig struct {
 	OverlayScale       int      `json:"overlay_scale,omitempty"`        // default 100 (50..300)
 	OverlayCustomCSS   string   `json:"overlay_custom_css,omitempty"`
 	OverlayStyleJSON   string   `json:"overlay_style_json,omitempty"`
+}
+
+// EffectiveLivePartials reports whether rolling live partial captions are enabled (defaults to true when unset).
+func (v VoiceSubtitlesConfig) EffectiveLivePartials() bool {
+	if v.LivePartials == nil {
+		return true
+	}
+	return *v.LivePartials
+}
+
+// SetLivePartials explicitly sets LivePartials so false persists across config saves.
+func (v *VoiceSubtitlesConfig) SetLivePartials(enabled bool) {
+	if v == nil {
+		return
+	}
+	val := enabled
+	v.LivePartials = &val
 }
 
 func normalizeSubtitleLangCode(raw string) string {
@@ -617,6 +637,14 @@ func NormalizeVoiceSubtitlesConfig(vs *VoiceSubtitlesConfig) {
 		vs.MaxSpeechSeconds = 3
 	case vs.MaxSpeechSeconds > 30:
 		vs.MaxSpeechSeconds = 30
+	}
+	switch {
+	case vs.PartialIntervalMs <= 0:
+		vs.PartialIntervalMs = DefaultVoiceSubtitlePartialMs
+	case vs.PartialIntervalMs < 350:
+		vs.PartialIntervalMs = 350
+	case vs.PartialIntervalMs > 3000:
+		vs.PartialIntervalMs = 3000
 	}
 	if vs.IdleUnloadMinutes < 0 {
 		vs.IdleUnloadMinutes = 0
@@ -1370,6 +1398,7 @@ func DefaultConfig() *Config {
 			VadThreshold:       DefaultVoiceSubtitleVadThresh,
 			MinSilenceMs:       DefaultVoiceSubtitleMinSilence,
 			MaxSpeechSeconds:   DefaultVoiceSubtitleMaxSpeech,
+			PartialIntervalMs:  DefaultVoiceSubtitlePartialMs,
 			IdleUnloadMinutes:  0,
 			SpokenLanguages:    []string{"en", "tl"},
 			TargetLanguages:    []string{"en", "tl", "ja"},
@@ -2054,6 +2083,10 @@ func (c *Config) Clone() *Config {
 	if c.VoiceDetection.WakeSoundEnabled != nil {
 		ws := *c.VoiceDetection.WakeSoundEnabled
 		clone.VoiceDetection.WakeSoundEnabled = &ws
+	}
+	if c.VoiceSubtitles.LivePartials != nil {
+		lp := *c.VoiceSubtitles.LivePartials
+		clone.VoiceSubtitles.LivePartials = &lp
 	}
 	clone.VoiceSubtitles.SpokenLanguages = slices.Clone(c.VoiceSubtitles.SpokenLanguages)
 	clone.VoiceSubtitles.TargetLanguages = slices.Clone(c.VoiceSubtitles.TargetLanguages)

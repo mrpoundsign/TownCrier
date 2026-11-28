@@ -659,3 +659,68 @@ func TestCheckSTTModelUpdateAndForceDownload(t *testing.T) {
 		t.Fatal("expected updateAvailable=false after updating to v2")
 	}
 }
+
+func TestPartialAccumulatorPreRollCadenceAndReset(t *testing.T) {
+	// 1000 Hz test sample rate for readable sample counts:
+	// preRollCap = 300, minPartialSamples = 500, stepSamples = 750, maxBufSamples = 2000.
+	acc := newPartialAccumulator(1000, 250, 750, 2)
+
+	// 1. Pre-speech silence chunks accumulate up to 300ms pre-roll without emitting partials.
+	silence1 := make([]float32, 200)
+	for i := range silence1 {
+		silence1[i] = float32(i)
+	}
+	acc.appendChunk(silence1, false)
+	if p := acc.finishStep(false, false); p != nil {
+		t.Fatalf("expected no partial during silence, got %d samples", len(p))
+	}
+
+	silence2 := make([]float32, 200)
+	for i := range silence2 {
+		silence2[i] = float32(200 + i)
+	}
+	acc.appendChunk(silence2, false)
+	if p := acc.finishStep(false, false); p != nil {
+		t.Fatalf("expected no partial during silence, got %d samples", len(p))
+	}
+
+	// 2. Speech starts: 400ms chunk + 300ms pre-roll = 700ms total, but only 400ms since speech start (< 750ms step).
+	speech1 := make([]float32, 400)
+	for i := range speech1 {
+		speech1[i] = float32(1000 + i)
+	}
+	acc.appendChunk(speech1, true)
+	if p := acc.finishStep(false, true); p != nil {
+		t.Fatalf("expected no partial before first step cadence, got %d samples", len(p))
+	}
+
+	// 3. Another 400ms speech chunk -> 800ms since start >= 750ms step -> emits 300ms pre-roll + 800ms speech = 1100 samples.
+	speech2 := make([]float32, 400)
+	for i := range speech2 {
+		speech2[i] = float32(2000 + i)
+	}
+	acc.appendChunk(speech2, true)
+	p1 := acc.finishStep(false, true)
+	if len(p1) != 1100 {
+		t.Fatalf("expected 1100 samples (300 pre-roll + 800 speech), got %d", len(p1))
+	}
+	if p1[0] != 100 || p1[300] != 1000 {
+		t.Fatalf("expected pre-roll tail starting at 100 and speech starting at 1000, got p1[0]=%v p1[300]=%v", p1[0], p1[300])
+	}
+
+	// 4. Buffer clamps to maxBufSamples (2000) and resets when final segment emits.
+	longSpeech := make([]float32, 1500)
+	acc.appendChunk(longSpeech, true)
+	p2 := acc.finishStep(false, true)
+	if len(p2) != 2000 {
+		t.Fatalf("expected clamped partial length 2000, got %d", len(p2))
+	}
+
+	if p3 := acc.finishStep(true, false); p3 != nil {
+		t.Fatalf("expected nil partial when final segment emitted, got %d samples", len(p3))
+	}
+	acc.reset(true)
+	if len(acc.preRoll) != 0 || len(acc.activeBuf) != 0 {
+		t.Fatal("expected reset(true) to clear both preRoll and activeBuf")
+	}
+}

@@ -780,6 +780,31 @@ func TestVoiceSubtitlesConfigAndOverlayFeatureGating(t *testing.T) {
 	if loaded.VoiceSubtitles.OverlayFadeSeconds != -1 || loaded.VoiceSubtitles.OverlayPosition != "top" || loaded.VoiceSubtitles.OverlayAlign != "left" {
 		t.Fatalf("unexpected overlay properties after round-trip: %+v", loaded.VoiceSubtitles)
 	}
+
+	// Verify LivePartials defaults to true, persists false, and Clone isolates pointer
+	if !DefaultConfig().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected VoiceSubtitles.EffectiveLivePartials() to default to true")
+	}
+	cfg.VoiceSubtitles.SetLivePartials(false)
+	cfg.VoiceSubtitles.PartialIntervalMs = 100 // should clamp to 350
+	cloned := cfg.Clone()
+	cloned.VoiceSubtitles.SetLivePartials(true)
+	if cfg.VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected Clone() to isolate VoiceSubtitles.LivePartials pointer")
+	}
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save() with LivePartials=false failed: %v", err)
+	}
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() with LivePartials=false failed: %v", err)
+	}
+	if reloaded.VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected LivePartials=false to persist across Save/Load")
+	}
+	if reloaded.VoiceSubtitles.PartialIntervalMs != 350 {
+		t.Fatalf("expected PartialIntervalMs to clamp to 350, got %d", reloaded.VoiceSubtitles.PartialIntervalMs)
+	}
 }
 
 func TestPluginsConfigDefaultsCloneAndLegacyLoad(t *testing.T) {

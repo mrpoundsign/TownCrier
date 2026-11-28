@@ -24,10 +24,11 @@ const (
 	DefaultModelFamily = ModelWhisperTurbo
 	DefaultSampleRate  = 16000
 
-	DefaultVadThreshold float32 = 0.50
-	DefaultMinSilenceMs int     = 450
-	DefaultMinSpeechMs  int     = 250
-	DefaultMaxSpeechSec int     = 12
+	DefaultVadThreshold      float32 = 0.50
+	DefaultMinSilenceMs      int     = 450
+	DefaultMinSpeechMs       int     = 250
+	DefaultMaxSpeechSec      int     = 12
+	DefaultPartialIntervalMs int     = 750
 )
 
 // ModelSpec describes an offline multilingual Whisper model pack (quantized GGML for Vulkan GPU/iGPU/CPU + legacy ONNX support).
@@ -339,15 +340,17 @@ type Engine interface {
 
 // SegmenterConfig configures neural Voice Activity Detection utterance segmentation.
 type SegmenterConfig struct {
-	VadModelPath     string
-	SampleRate       int
-	Threshold        float32
-	MinSilenceMs     int
-	MinSpeechMs      int
-	MaxSpeechSeconds int
-	NumThreads       int
-	OnSpeechState    func(speaking bool)
-	OnSegment        func(samples []float32)
+	VadModelPath      string
+	SampleRate        int
+	Threshold         float32
+	MinSilenceMs      int
+	MinSpeechMs       int
+	MaxSpeechSeconds  int
+	PartialIntervalMs int
+	NumThreads        int
+	OnSpeechState     func(speaking bool)
+	OnPartial         func(samples []float32)
+	OnSegment         func(samples []float32)
 }
 
 // Segmenter consumes streaming 16 kHz mono float32 microphone frames and emits speech utterances.

@@ -205,6 +205,13 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 	if view.vdWakeSoundCheck == nil || !view.vdWakeSoundCheck.Checked {
 		t.Fatal("expected vdWakeSoundCheck to default to checked")
 	}
+	if view.vsLivePartialsCheck == nil || !view.vsLivePartialsCheck.Checked {
+		t.Fatal("expected vsLivePartialsCheck to default to checked")
+	}
+	view.vsLivePartialsCheck.SetChecked(false)
+	if sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=false after unchecking vsLivePartialsCheck")
+	}
 	view.vdWakeSoundCheck.SetChecked(false)
 	if sess.Config().VoiceDetection.EffectiveWakeSoundEnabled() {
 		t.Fatal("expected EffectiveWakeSoundEnabled()=false after unchecking vdWakeSoundCheck")
