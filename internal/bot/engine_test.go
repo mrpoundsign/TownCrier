@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/websocket"
 
+	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
@@ -791,5 +792,183 @@ func TestPlatformTriggersRangesFiltersCooldownsAndRedemptionStatus(t *testing.T)
 	require.Eventually(t, func() bool {
 		v, ok := st.GetGlobalVar("last_hit", true)
 		return ok && v.Value == "cheer|celebration|100|bits|100||"
+	}, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestOBSEventTriggersMuteFilteringAndVoiceSubtitlesSubAction(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = false // Initially disabled to verify OnOBSEvent still forwards to host bridge
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{
+			ID:             "tr-mute-only",
+			Name:           "Mic Muted",
+			Enabled:        true,
+			Source:         "obs_event",
+			EventKind:      "InputMuteStateChanged",
+			OBSInputFilter: "mic/aux", // case-insensitive
+			OBSMuteState:   "muted",
+			ActionID:       "act-mute",
+		},
+		{
+			ID:             "tr-unmute-only",
+			Name:           "Mic Unmuted",
+			Enabled:        true,
+			Source:         "obs_event",
+			EventKind:      "InputMuteStateChanged",
+			OBSInputFilter: "Mic/Aux",
+			OBSMuteState:   "unmuted",
+			ActionID:       "act-unmute",
+		},
+		{
+			ID:             "tr-any-mute",
+			Name:           "Any Mute",
+			Enabled:        true,
+			Source:         "obs_event",
+			EventKind:      "InputMuteStateChanged",
+			OBSInputFilter: "Desktop Audio",
+			OBSMuteState:   "any",
+			ActionID:       "act-record-obs",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-mute",
+			Name:    "Pause CC",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "m1", Kind: "voice_subtitles", Enabled: true, Operation: "pause"},
+				{ID: "m2", Kind: "set_var", Enabled: true, Scope: "session", Key: "obs_mute_hit", VarKind: "string", Value: "%inputName%|%inputMuted%|%muteState%|%cc.paused%"},
+			},
+		},
+		{
+			ID:      "act-unmute",
+			Name:    "Resume CC",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "u1", Kind: "voice_subtitles", Enabled: true, Operation: "resume"},
+				{ID: "u2", Kind: "set_var", Enabled: true, Scope: "session", Key: "obs_unmute_hit", VarKind: "string", Value: "%inputName%|%inputMuted%|%muteState%|%cc.paused%"},
+			},
+		},
+		{
+			ID:      "act-record-obs",
+			Name:    "Record OBS Mute",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "r1", Kind: "voice_subtitles", Enabled: true, Operation: "toggle"},
+				{ID: "r2", Kind: "voice_subtitles", Enabled: true, Operation: "clear"},
+				{ID: "r3", Kind: "set_var", Enabled: true, Scope: "session", Key: "desktop_hit", VarKind: "string", Value: "%inputName%|%muteState%"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var forwarded []obs.Event
+	var ccOps []string
+	var ccPaused bool
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config {
+			mu.Lock()
+			defer mu.Unlock()
+			return cfg.Clone()
+		},
+		OnOBSEvent: func(ev obs.Event) {
+			mu.Lock()
+			forwarded = append(forwarded, ev)
+			mu.Unlock()
+		},
+		ControlVoiceSubtitles: func(op string) error {
+			mu.Lock()
+			ccOps = append(ccOps, op)
+			switch op {
+			case "pause":
+				ccPaused = true
+			case "resume":
+				ccPaused = false
+			case "toggle":
+				ccPaused = !ccPaused
+			}
+			mu.Unlock()
+			return nil
+		},
+		IsVoiceSubtitlesPaused: func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return ccPaused
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. Even with Bot.Enabled=false, OnOBSEvent forwards to HostBridge, while bot triggers do not fire.
+	eng.onOBSEvent(obs.Event{
+		Type: "InputMuteStateChanged",
+		Data: map[string]any{"inputName": "Mic/Aux", "inputMuted": true},
+	})
+	mu.Lock()
+	require.Len(t, forwarded, 1)
+	require.Empty(t, ccOps)
+	mu.Unlock()
+
+	// 2. Enable Bot -> Mic/Aux muted matches tr-mute-only only, pauses CC, and resolves %cc.paused%.
+	mu.Lock()
+	cfg.Bot.Enabled = true
+	mu.Unlock()
+
+	eng.onOBSEvent(obs.Event{
+		Type: "InputMuteStateChanged",
+		Data: map[string]any{"inputName": "Mic/Aux", "inputMuted": true},
+	})
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("obs_mute_hit", true)
+		return ok && v.Value == "Mic/Aux|true|muted|true"
+	}, 2*time.Second, 20*time.Millisecond)
+	_, unmuteFired := st.GetGlobalVar("obs_unmute_hit", true)
+	require.False(t, unmuteFired)
+
+	// 3. Mic/Aux unmuted matches tr-unmute-only and resumes CC.
+	eng.onOBSEvent(obs.Event{
+		Type: "InputMuteStateChanged",
+		Data: map[string]any{"inputName": "Mic/Aux", "inputMuted": false},
+	})
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("obs_unmute_hit", true)
+		return ok && v.Value == "Mic/Aux|false|unmuted|false"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// 4. Different source ("Other Mic") does NOT match Mic/Aux or Desktop Audio filters.
+	eng.onOBSEvent(obs.Event{
+		Type: "InputMuteStateChanged",
+		Data: map[string]any{"inputName": "Other Mic", "inputMuted": true},
+	})
+	time.Sleep(40 * time.Millisecond)
+	_, desktopHit := st.GetGlobalVar("desktop_hit", true)
+	require.False(t, desktopHit)
+
+	// 5. Desktop Audio with OBSMuteState="any" fires and invokes toggle + clear.
+	eng.onOBSEvent(obs.Event{
+		Type: "InputMuteStateChanged",
+		Data: map[string]any{"inputName": "Desktop Audio", "inputMuted": true},
+	})
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("desktop_hit", true)
+		return ok && v.Value == "Desktop Audio|muted"
+	}, 2*time.Second, 20*time.Millisecond)
+	mu.Lock()
+	require.Equal(t, []string{"pause", "resume", "toggle", "clear"}, ccOps)
+	mu.Unlock()
+
+	// 6. TestTrigger synthesizes InputMuteStateChanged args cleanly.
+	require.NoError(t, st.DeleteGlobalVar("obs_mute_hit", true))
+	require.NoError(t, eng.TestTrigger(cfg.Bot.Triggers[0]))
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("obs_mute_hit", true)
+		return ok && v.Value == "mic/aux|true|muted|true"
 	}, 2*time.Second, 20*time.Millisecond)
 }

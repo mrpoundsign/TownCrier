@@ -528,6 +528,8 @@ type VoiceSubtitlesConfig struct {
 	OverlayScale       int      `json:"overlay_scale,omitempty"`        // default 100 (50..300)
 	OverlayCustomCSS   string   `json:"overlay_custom_css,omitempty"`
 	OverlayStyleJSON   string   `json:"overlay_style_json,omitempty"`
+	OBSMuteSyncEnabled bool     `json:"obs_mute_sync_enabled,omitempty"` // pause live CC when OBSMuteSyncInput is muted in OBS
+	OBSMuteSyncInput   string   `json:"obs_mute_sync_input,omitempty"`   // OBS audio input name to mirror mute state from
 }
 
 // EffectiveLivePartials reports whether rolling live partial captions are enabled (defaults to true when unset).
@@ -713,6 +715,7 @@ func NormalizeVoiceSubtitlesConfig(vs *VoiceSubtitlesConfig) {
 	case vs.OverlayScale > 300:
 		vs.OverlayScale = 300
 	}
+	vs.OBSMuteSyncInput = strings.TrimSpace(vs.OBSMuteSyncInput)
 }
 
 // ResolveLiveLogPreset finds a saved LiveLogPreset by ID (or case-insensitive name),

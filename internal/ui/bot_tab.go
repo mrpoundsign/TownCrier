@@ -957,7 +957,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			case strings.EqualFold(src, "plugin_trigger"):
 				eventLabel = v.pluginTriggerName(t.EventKind)
 			case strings.EqualFold(src, "obs_event"):
-				eventLabel = t.EventKind
+				eventLabel = botOptionLabel(botOBSEventPresetOptions, t.EventKind)
 			default:
 				eventLabel = botOptionLabel(botPlatformEventOptions, t.EventKind)
 				platLabel := botOptionLabel(botPlatformOptions, t.Platform)
@@ -966,6 +966,14 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 				}
 			}
 			meta = append(meta, botOptionLabel(botTriggerSourceOptions, src)+": "+eventLabel)
+			if strings.EqualFold(src, "obs_event") {
+				if sf := strings.TrimSpace(t.OBSInputFilter); sf != "" {
+					meta = append(meta, fmt.Sprintf("Source: %q", sf))
+				}
+				if ms := strings.ToLower(strings.TrimSpace(t.OBSMuteState)); ms == "muted" || ms == "unmuted" {
+					meta = append(meta, botOptionLabel(botOBSMuteStateFilterOptions, ms))
+				}
+			}
 			if rf := strings.TrimSpace(t.RewardFilter); rf != "" {
 				modeLbl := ""
 				if m := strings.ToLower(strings.TrimSpace(t.ItemFilterMode)); m != "" && m != "exact" {
@@ -1486,6 +1494,12 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 			return fmt.Sprintf("OBS: %s (%s)", opLbl, strings.Join(details, " "))
 		}
 		return "OBS: " + opLbl
+	case "voice_subtitles":
+		op := strings.TrimSpace(sa.Operation)
+		if op == "" {
+			op = "toggle"
+		}
+		return "Voice Subtitles (CC): " + botOptionLabel(botVoiceSubtitlesOpOptions, op)
 	case "plugin_action":
 		return fmt.Sprintf("Plugin Action: %s — %s", v.pluginName(sa.PluginUUID), v.pluginActionName(sa.PluginUUID, sa.PluginActionID))
 	case "break":
@@ -1739,6 +1753,14 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	} else {
 		opSelect.SetSelected(botOptionLabel(botModerationOpOptions, "timeout"))
 	}
+	vsOpSelect := widget.NewSelect(botOptionLabels(botVoiceSubtitlesOpOptions), nil)
+	if strings.EqualFold(cur.Kind, "voice_subtitles") && strings.TrimSpace(cur.Operation) != "" {
+		vsOpSelect.SetSelected(botOptionLabel(botVoiceSubtitlesOpOptions, cur.Operation))
+	} else {
+		vsOpSelect.SetSelected(botOptionLabel(botVoiceSubtitlesOpOptions, "toggle"))
+	}
+	vsHintLbl := widget.NewLabelWithStyle("Pauses, resumes, or clears live Voice Subtitles (CC) while keeping Bot Voice Commands active.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+	vsHintLbl.Wrapping = fyne.TextWrapWord
 	targetEntry := widget.NewEntry()
 	targetEntry.SetText(cur.Target)
 	durEntry := widget.NewEntry()
@@ -2067,6 +2089,11 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			detailsBox.Objects = []fyne.CanvasObject{obsEditor.CanvasObject()}
 			detailsBox.Refresh()
 			return
+		case "voice_subtitles":
+			items = append(items,
+				widget.NewFormItem("Action", vsOpSelect),
+				widget.NewFormItem("", vsHintLbl),
+			)
 		case "plugin_action":
 			items = append(items,
 				widget.NewFormItem("Plugin", pluginSelect),
@@ -2142,7 +2169,14 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		default:
 			cur.SendAs = ""
 		}
-		cur.Operation = botOptionKey(botModerationOpOptions, opSelect.Selected)
+		switch cur.Kind {
+		case "moderate":
+			cur.Operation = botOptionKey(botModerationOpOptions, opSelect.Selected)
+		case "voice_subtitles":
+			cur.Operation = botOptionKey(botVoiceSubtitlesOpOptions, vsOpSelect.Selected)
+		default:
+			cur.Operation = ""
+		}
 		cur.Target = strings.TrimSpace(targetEntry.Text)
 		cur.DurationSeconds, _ = strconv.Atoi(strings.TrimSpace(durEntry.Text))
 		if cur.Kind == "redemption_status" {

@@ -34,6 +34,7 @@ type mockOBSServer struct {
 	itemEnabled  bool
 	inputVolMul  float64
 	inputVolNull bool
+	inputMuted   map[string]bool
 	transforms   map[string]map[string]any
 }
 
@@ -45,6 +46,7 @@ func startMockOBSServer(t *testing.T) *mockOBSServer {
 		filterOn:     false,
 		itemEnabled:  true,
 		inputVolMul:  0.125, // cbrt(0.125) = 0.5 -> 50%
+		inputMuted:   map[string]bool{"Mic/Aux": false},
 		transforms: map[string]map[string]any{
 			"Main:Camera": {
 				"positionX":    100.0,
@@ -279,6 +281,22 @@ func (m *mockOBSServer) handleRequestLocked(reqType string, data map[string]any)
 	case "SetInputVolume":
 		m.inputVolMul = floatMapVal(data, "inputVolumeMul", m.inputVolMul)
 		return map[string]any{}, true, 100, ""
+	case "GetInputMute":
+		input := stringMapVal(data, "inputName")
+		muted, ok := m.inputMuted[input]
+		if !ok {
+			return nil, false, 600, "input not found"
+		}
+		return map[string]any{"inputMuted": muted}, true, 100, ""
+	case "SetInputMute":
+		input := stringMapVal(data, "inputName")
+		m.inputMuted[input] = boolMapVal(data, "inputMuted", false)
+		return map[string]any{}, true, 100, ""
+	case "ToggleInputMute":
+		input := stringMapVal(data, "inputName")
+		next := !m.inputMuted[input]
+		m.inputMuted[input] = next
+		return map[string]any{"inputMuted": next}, true, 100, ""
 	case "GetStudioModeEnabled":
 		return map[string]any{"studioModeEnabled": m.studioMode}, true, 100, ""
 	case "SetStudioModeEnabled":
@@ -436,8 +454,24 @@ func TestOBSAudioTextMediaTransitionStudioAndCustomRequest(t *testing.T) {
 	require.NoError(t, client.Connect(ctx, srv.host, srv.port, ""))
 	defer client.Disconnect()
 
+	_, err := client.GetInputMute(ctx, "   ")
+	require.Error(t, err)
+
+	muted, err := client.GetInputMute(ctx, "Mic/Aux")
+	require.NoError(t, err)
+	require.False(t, muted)
+
 	require.NoError(t, client.SetInputMuteMode(ctx, "Mic/Aux", "toggle"))
 	require.Len(t, srv.findRequests("ToggleInputMute"), 1)
+
+	muted, err = client.GetInputMute(ctx, "Mic/Aux")
+	require.NoError(t, err)
+	require.True(t, muted)
+
+	require.NoError(t, client.SetInputMute(ctx, "Mic/Aux", false))
+	muted, err = client.GetInputMute(ctx, "Mic/Aux")
+	require.NoError(t, err)
+	require.False(t, muted)
 
 	// Relative step: 50% + 25% = 75% -> mul = 0.75^3 = 0.421875
 	require.NoError(t, client.SetInputVolumePct(ctx, "Mic/Aux", 25, true))

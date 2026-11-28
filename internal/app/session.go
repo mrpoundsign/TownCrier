@@ -84,6 +84,7 @@ type Session struct {
 	pluginMgr         *pluginhost.Manager
 	botEngine         *bot.Engine
 	onOBSStatus       func(st obs.ClientStatus)
+	extraOBSStatus    []func(st obs.ClientStatus)
 
 	idleProvider    func() time.Duration
 	userIdle        bool
@@ -121,15 +122,20 @@ type Session struct {
 	sttPartialCh     chan []float32
 	sttStopCh        chan struct{}
 	sttWg            sync.WaitGroup
-	sttSpeaking      atomic.Bool
-	sttTranscribing  atomic.Bool
-	sttLastDecodeMs  atomic.Int64
-	sttSeq           atomic.Uint64
-	sttUttGen        atomic.Uint64
+	sttSpeaking            atomic.Bool
+	sttOverlaySpeaking     atomic.Bool
+	sttTranscribing        atomic.Bool
+	sttLastDecodeMs        atomic.Int64
+	sttSeq                 atomic.Uint64
+	sttUttGen              atomic.Uint64
+	obsMuteSyncGen         atomic.Uint64
+	obsSubtitlesMuted      atomic.Bool
+	botSubtitlesPaused     atomic.Bool
 	latestSubtitle         *ws.SubtitleEvent
 	onVoiceSubtitle        func(ev ws.SubtitleEvent)
 	onSTTStatus            func(speaking bool, transcribing bool, errText string)
 	extraSTTStatus         []func(speaking bool, transcribing bool, errText string)
+	onSubtitlesPauseState  []func()
 	recentVoiceTranscripts []bot.VoiceTranscriptEvent
 	onVoiceTranscripts     []func(bot.VoiceTranscriptEvent)
 }
@@ -385,14 +391,24 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 				return pw
 			},
 			OnOBSStatus: func(st obs.ClientStatus) {
+				s.handleOBSStatusForVoiceSubtitles(st)
 				s.mu.RLock()
 				fn := s.onOBSStatus
+				extras := slices.Clone(s.extraOBSStatus)
 				s.mu.RUnlock()
 				if fn != nil {
 					fn(st)
 				}
+				for _, extra := range extras {
+					if extra != nil {
+						extra(st)
+					}
+				}
 			},
-			Logf: log.Printf,
+			OnOBSEvent:             s.handleOBSEventForVoiceSubtitles,
+			ControlVoiceSubtitles:  s.ControlVoiceSubtitles,
+			IsVoiceSubtitlesPaused: s.IsVoiceSubtitlesPaused,
+			Logf:                   log.Printf,
 		})
 	}
 
@@ -559,6 +575,7 @@ func (s *Session) Start() error {
 	if s.botEngine != nil {
 		s.botEngine.Start()
 	}
+	s.syncOBSMuteSync(cfg)
 	s.startOAuthBackgroundRefresh()
 	syncConnectors(cfg, tw, yt, tt, kk)
 	return nil
@@ -737,10 +754,31 @@ func (s *Session) TwitchBotOAuth() *twitch.OAuthManager {
 	return s.twitchBotOAuth
 }
 
-// SetOnOBSStatus registers a listener invoked when OBS WebSocket v5 status changes.
+// OBSClient returns the embedded OBS WebSocket v5 client (if initialized).
+func (s *Session) OBSClient() *obs.Client {
+	s.mu.RLock()
+	eng := s.botEngine
+	s.mu.RUnlock()
+	if eng == nil {
+		return nil
+	}
+	return eng.OBSClient()
+}
+
+// SetOnOBSStatus registers the primary listener invoked when OBS WebSocket v5 status changes.
 func (s *Session) SetOnOBSStatus(fn func(obs.ClientStatus)) {
 	s.mu.Lock()
 	s.onOBSStatus = fn
+	s.mu.Unlock()
+}
+
+// AddOnOBSStatus appends an additional listener invoked when OBS WebSocket v5 status changes.
+func (s *Session) AddOnOBSStatus(fn func(obs.ClientStatus)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.extraOBSStatus = append(s.extraOBSStatus, fn)
 	s.mu.Unlock()
 }
 
@@ -829,6 +867,7 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	if s.botEngine != nil {
 		s.botEngine.SyncConfig()
 	}
+	s.syncOBSMuteSync(cfgSnap)
 	return nil
 }
 

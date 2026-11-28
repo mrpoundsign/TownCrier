@@ -29,9 +29,12 @@ type HostBridge struct {
 	UpdateRedemptionStatus func(ctx context.Context, platform, rewardID, redemptionID, status string) error
 	OverlayBroadcast       func(pluginUUID, eventName, jsonPayload string)
 	RunPluginAction  func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error)
-	GetOBSPassword   func() string
-	OnOBSStatus      func(st obs.ClientStatus)
-	Logf             func(format string, args ...any)
+	GetOBSPassword         func() string
+	OnOBSStatus            func(st obs.ClientStatus)
+	OnOBSEvent             func(ev obs.Event)
+	ControlVoiceSubtitles  func(operation string) error
+	IsVoiceSubtitlesPaused func() bool
+	Logf                   func(format string, args ...any)
 }
 
 type timerState struct {
@@ -183,7 +186,7 @@ func (e *Engine) syncOBS(cfg config.BotAutomationConfig) {
 	}
 
 	e.mu.Lock()
-	shouldRun := cfg.Enabled && cfg.OBS.Enabled && cfg.OBS.AutoReconnect
+	shouldRun := cfg.OBS.Enabled && cfg.OBS.AutoReconnect
 	changed := e.lastOBSCfg.Host != host || e.lastOBSCfg.Port != port || e.lastOBSCfg.Enabled != cfg.OBS.Enabled || e.lastOBSCfg.AutoReconnect != cfg.OBS.AutoReconnect
 	e.lastOBSCfg = config.BotOBSConfig{
 		Enabled:       cfg.OBS.Enabled,
@@ -580,8 +583,14 @@ func (e *Engine) OnPluginTrigger(triggerID string, args map[string]string) {
 }
 
 func (e *Engine) onOBSEvent(ev obs.Event) {
+	if strings.TrimSpace(ev.Type) == "" {
+		return
+	}
+	if e.bridge.OnOBSEvent != nil {
+		e.bridge.OnOBSEvent(ev)
+	}
 	cfg := e.currentBotConfig()
-	if !cfg.Enabled || strings.TrimSpace(ev.Type) == "" {
+	if !cfg.Enabled {
 		return
 	}
 	now := time.Now()
@@ -592,12 +601,35 @@ func (e *Engine) onOBSEvent(ev obs.Event) {
 		if !strings.EqualFold(strings.TrimSpace(tr.EventKind), strings.TrimSpace(ev.Type)) {
 			continue
 		}
+		if filter := strings.TrimSpace(tr.OBSInputFilter); filter != "" {
+			inputName, _ := ev.Data["inputName"].(string)
+			sceneName, _ := ev.Data["sceneName"].(string)
+			if !strings.EqualFold(strings.TrimSpace(inputName), filter) && !strings.EqualFold(strings.TrimSpace(sceneName), filter) {
+				continue
+			}
+		}
+		var muteState string
+		if strings.EqualFold(ev.Type, "InputMuteStateChanged") {
+			muted, _ := ev.Data["inputMuted"].(bool)
+			if muted {
+				muteState = "muted"
+			} else {
+				muteState = "unmuted"
+			}
+			wantMute := strings.ToLower(strings.TrimSpace(tr.OBSMuteState))
+			if (wantMute == "muted" && !muted) || (wantMute == "unmuted" && muted) {
+				continue
+			}
+		}
 		if tr.CooldownSec > 0 && !e.cooldowns.allowAndStamp("obstrig:"+tr.ID, "", tr.CooldownSec, 0, now) {
 			continue
 		}
 		args := map[string]string{"obsEvent": ev.Type}
 		for k, v := range ev.Data {
 			args[k] = fmt.Sprint(v)
+		}
+		if muteState != "" {
+			args["muteState"] = muteState
 		}
 		e.dispatchActionByID(cfg, tr.ActionID, args, "", "", "", "", false)
 	}
@@ -661,7 +693,26 @@ func (e *Engine) TestTrigger(tr config.BotTriggerDef) error {
 		args := map[string]string{
 			"obsEvent":  tr.EventKind,
 			"triggerId": tr.ID,
-			"sceneName": "Main Scene",
+		}
+		if strings.EqualFold(strings.TrimSpace(tr.EventKind), "InputMuteStateChanged") {
+			inputName := strings.TrimSpace(tr.OBSInputFilter)
+			if inputName == "" {
+				inputName = "Mic/Aux"
+			}
+			muted := !strings.EqualFold(strings.TrimSpace(tr.OBSMuteState), "unmuted")
+			muteState := "muted"
+			if !muted {
+				muteState = "unmuted"
+			}
+			args["inputName"] = inputName
+			args["inputMuted"] = strconv.FormatBool(muted)
+			args["muteState"] = muteState
+		} else {
+			sceneName := "Main Scene"
+			if strings.TrimSpace(tr.OBSInputFilter) != "" {
+				sceneName = strings.TrimSpace(tr.OBSInputFilter)
+			}
+			args["sceneName"] = sceneName
 		}
 		e.dispatchActionByID(cfg, found.ID, args, "", "", "", "", false)
 		return nil

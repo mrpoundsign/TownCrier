@@ -721,6 +721,19 @@ func (c *Client) ResetSceneItemTransform(ctx context.Context, sceneName, sourceN
 	return err
 }
 
+// GetInputMute queries the current mute state of an OBS audio input source.
+func (c *Client) GetInputMute(ctx context.Context, inputName string) (bool, error) {
+	input := strings.TrimSpace(inputName)
+	if input == "" {
+		return false, errors.New("inputName is required")
+	}
+	resp, err := c.Call(ctx, "GetInputMute", map[string]any{"inputName": input})
+	if err != nil {
+		return false, err
+	}
+	return boolMapVal(resp, "inputMuted", false), nil
+}
+
 // SetInputMute sets mute state on an OBS audio input source.
 func (c *Client) SetInputMute(ctx context.Context, inputName string, muted bool) error {
 	_, err := c.Call(ctx, "SetInputMute", map[string]any{

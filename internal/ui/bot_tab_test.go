@@ -178,6 +178,9 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 		botOBSVolumeModeOptions,
 		botOBSMediaActionOptions,
 		botOBSStudioModeOptions,
+		botVoiceSubtitlesOpOptions,
+		botOBSEventPresetOptions,
+		botOBSMuteStateFilterOptions,
 		botVarScopeOptions,
 		botVarKindOptions,
 		botConditionOperatorOptions,
@@ -246,6 +249,9 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 	sumOBSCustom := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "obs", OBSOperation: "custom_request", OBSRequestType: "TriggerHotkeyByName"})
 	require.Contains(t, sumOBSCustom, "req=TriggerHotkeyByName")
 
+	sumCC := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "voice_subtitles", Operation: "pause"})
+	require.Equal(t, "Voice Subtitles (CC): Pause Subtitles", sumCC)
+
 	sumVar := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "set_var", Scope: "global_persistent", Key: "count", Value: "1"})
 	require.Equal(t, `Set Var (Global (Saved)) count = "1"`, sumVar)
 
@@ -295,6 +301,61 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 	btv.selectedActionID = "act-999"
 	btv.runSelectedActionTest()
 	require.Equal(t, "✓ Executed Test Run: Hype Wave", statusMsg)
+}
+
+func TestBotTriggerEditorOBSMutePresetAndFilters(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	win := fyneApp.NewWindow("OBS Trigger Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{{ID: "act-cc", Name: "Pause CC", Enabled: true}}
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	ed := newBotTriggerEditor(
+		win,
+		sess,
+		config.BotTriggerDef{ID: "tr-1", Enabled: true, Source: "obs_event"},
+		pluginTriggerChoices{},
+		[]string{"Pause CC"},
+		map[string]string{"Pause CC": "act-cc"},
+		map[string]string{"act-cc": "Pause CC"},
+		nil,
+	)
+	defer ed.Close()
+
+	require.True(t, ed.obsEventRow.Visible())
+	require.True(t, ed.obsInputSection.Visible())
+	require.True(t, ed.obsMuteStateRow.Visible())
+	require.False(t, ed.rawKindRow.Visible())
+
+	ed.obsInputEntry.SetText("  Mic/Aux  ")
+	ed.obsMuteStateSel.SetSelected(botOptionLabel(botOBSMuteStateFilterOptions, "muted"))
+
+	var out config.BotTriggerDef
+	ed.ApplyTo(&out)
+	require.Equal(t, "obs_event", out.Source)
+	require.Equal(t, "InputMuteStateChanged", out.EventKind)
+	require.Equal(t, "Mic/Aux", out.OBSInputFilter)
+	require.Equal(t, "muted", out.OBSMuteState)
+	require.Equal(t, "act-cc", out.ActionID)
+	require.Equal(t, "OBS Audio Mute: Mic/Aux (Muted Only)", out.Name)
+
+	// Switching preset to custom reveals Event ID entry and hides mute state row.
+	ed.obsEventSelect.SetSelected(botOptionLabel(botOBSEventPresetOptions, "custom"))
+	require.True(t, ed.rawKindRow.Visible())
+	require.False(t, ed.obsInputSection.Visible())
+	require.False(t, ed.obsMuteStateRow.Visible())
+	ed.rawKindEntry.SetText("MediaInputPlaybackEnded")
+	ed.nameEntry.SetText("")
+	ed.ApplyTo(&out)
+	require.Equal(t, "MediaInputPlaybackEnded", out.EventKind)
+	require.Empty(t, out.OBSInputFilter)
+	require.Empty(t, out.OBSMuteState)
 }
 
 func TestBotTabViewVoiceTesterAndWakeWord(t *testing.T) {

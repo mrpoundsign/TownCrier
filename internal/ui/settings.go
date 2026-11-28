@@ -26,6 +26,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/internal/poundcontrol"
 	"github.com/mrpoundsign/TownCrier/internal/streamdeck"
@@ -329,6 +330,13 @@ type SettingsView struct {
 	vsTestPhraseEntry       *ScrollPassEntry
 	vsTestSubtitleBtn       *widget.Button
 	vsLivePreviewLabel      *widget.Label
+	vsOBSMuteSyncCheck      *widget.Check
+	vsOBSMuteSourceEntry    *widget.SelectEntry
+	vsOBSMuteSourceOpts     []string
+	vsOBSMuteApplyBtn       *widget.Button
+	vsOBSMuteRefreshBtn     *widget.Button
+	vsOBSMuteStatusLabel    *widget.Label
+	vsOBSConfigBtn          *widget.Button
 
 	micUIPending  atomic.Bool
 	micLevelBits  atomic.Uint32
@@ -462,6 +470,19 @@ func (v *SettingsView) SetSession(s *app.Session) {
 		s.SetOnVoiceSubtitle(v.SyncVoiceSubtitlePreview)
 		s.SetOnSTTStatus(v.SyncSTTStatus)
 		s.AddOnVoiceTranscript(v.SyncVoiceTranscript)
+		s.AddOnOBSStatus(func(st obs.ClientStatus) {
+			fyne.Do(func() {
+				v.refreshOBSMuteSyncStatus()
+				if st.State == obs.StateConnected {
+					v.refreshOBSMuteSourceOptions(false)
+				}
+			})
+		})
+		s.AddOnSubtitlesPauseState(func() {
+			fyne.Do(func() {
+				v.refreshOBSMuteSyncStatus()
+			})
+		})
 	}
 }
 
@@ -708,7 +729,7 @@ func (v *SettingsView) closePluginSubTabs() {
 
 func (v *SettingsView) currentConfig() *config.Config {
 	if v.session != nil {
-		v.cfg = v.session.Config()
+		return v.session.Config()
 	}
 	return v.cfg
 }

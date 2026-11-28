@@ -47,6 +47,11 @@ type botTriggerEditor struct {
 	sourceSelect     *widget.Select
 	platSelect       *widget.Select
 	eventSelect      *widget.Select
+	obsEventSelect   *widget.Select
+	obsInputEntry    *widget.SelectEntry
+	obsInputRefBtn   *widget.Button
+	obsInputHintLbl  *widget.Label
+	obsMuteStateSel  *widget.Select
 	pluginTrigPicker *widget.Select
 	rawKindEntry     *widget.Entry
 
@@ -64,10 +69,13 @@ type botTriggerEditor struct {
 	consumeTTSChk *widget.Check
 	actSelect     *widget.Select
 
-	platRow       *fyne.Container
-	eventRow      *fyne.Container
-	pluginRow     *fyne.Container
-	rawKindRow    *fyne.Container
+	platRow         *fyne.Container
+	eventRow        *fyne.Container
+	obsEventRow     *fyne.Container
+	obsInputSection *fyne.Container
+	obsMuteStateRow *fyne.Container
+	pluginRow       *fyne.Container
+	rawKindRow      *fyne.Container
 	rewardSection *fyne.Container
 	amountSection *fyne.Container
 	root          *fyne.Container
@@ -155,8 +163,50 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 	e.syncEventOptions(cur.EventKind)
 
 	e.rawKindEntry = widget.NewEntry()
-	e.rawKindEntry.SetPlaceHolder("Plugin trigger ID or OBS event type (e.g. CurrentProgramSceneChanged)")
+	e.rawKindEntry.SetPlaceHolder("Plugin trigger ID or OBS event type (e.g. MediaInputPlaybackEnded)")
 	e.rawKindEntry.SetText(cur.EventKind)
+
+	e.obsEventSelect = widget.NewSelect(botOptionLabels(botOBSEventPresetOptions), func(_ string) {
+		if e.syncing {
+			return
+		}
+		e.syncSectionVisibility(false)
+	})
+	e.syncing = true
+	obsPresetKey := "InputMuteStateChanged"
+	if strings.EqualFold(src, "obs_event") && strings.TrimSpace(cur.EventKind) != "" {
+		foundPreset := false
+		for _, opt := range botOBSEventPresetOptions {
+			if opt.Key != "custom" && strings.EqualFold(opt.Key, strings.TrimSpace(cur.EventKind)) {
+				obsPresetKey = opt.Key
+				foundPreset = true
+				break
+			}
+		}
+		if !foundPreset {
+			obsPresetKey = "custom"
+		}
+	}
+	e.obsEventSelect.SetSelected(botOptionLabel(botOBSEventPresetOptions, obsPresetKey))
+	e.syncing = false
+
+	e.obsInputEntry = widget.NewSelectEntry(nil)
+	e.obsInputEntry.SetPlaceHolder("Blank = any source / scene")
+	e.obsInputEntry.SetText(cur.OBSInputFilter)
+	e.obsInputRefBtn = widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
+		e.refreshOBSTriggerSuggestions(true)
+	})
+	e.obsInputRefBtn.Importance = widget.LowImportance
+	e.obsInputHintLbl = widget.NewLabel("")
+	e.obsInputHintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	e.obsInputHintLbl.Wrapping = fyne.TextWrapWord
+
+	e.obsMuteStateSel = widget.NewSelect(botOptionLabels(botOBSMuteStateFilterOptions), nil)
+	muteKey := strings.ToLower(strings.TrimSpace(cur.OBSMuteState))
+	if muteKey == "" {
+		muteKey = "any"
+	}
+	e.obsMuteStateSel.SetSelected(botOptionLabel(botOBSMuteStateFilterOptions, muteKey))
 
 	e.pluginTrigPicker = widget.NewSelect(e.plugChoices.Options, func(sel string) {
 		if e.syncing {
@@ -244,6 +294,13 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 
 	e.platRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Platform", e.platSelect)))
 	e.eventRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Event Type", e.eventSelect)))
+	e.obsEventRow = container.NewVBox(widget.NewForm(widget.NewFormItem("OBS Event", e.obsEventSelect)))
+	obsInputPickerRow := container.NewBorder(nil, nil, nil, e.obsInputRefBtn, e.obsInputEntry)
+	e.obsInputSection = container.NewVBox(
+		widget.NewForm(widget.NewFormItem("Source Filter", obsInputPickerRow)),
+		e.obsInputHintLbl,
+	)
+	e.obsMuteStateRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Mute State", e.obsMuteStateSel)))
 	e.pluginRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Plugin Trigger", e.pluginTrigPicker)))
 	e.rawKindRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Event ID", e.rawKindEntry)))
 
@@ -274,8 +331,11 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 		),
 		e.platRow,
 		e.eventRow,
+		e.obsEventRow,
 		e.pluginRow,
 		e.rawKindRow,
+		e.obsInputSection,
+		e.obsMuteStateRow,
 		e.rewardSection,
 		e.amountSection,
 		cdGrid,
@@ -290,6 +350,13 @@ func (e *botTriggerEditor) selectedPlatformKey() string {
 
 func (e *botTriggerEditor) selectedSourceKey() string {
 	return botOptionKey(botTriggerSourceOptions, e.sourceSelect.Selected)
+}
+
+func (e *botTriggerEditor) selectedOBSEventKey() string {
+	if e.obsEventSelect == nil {
+		return ""
+	}
+	return botOptionKey(botOBSEventPresetOptions, e.obsEventSelect.Selected)
 }
 
 func (e *botTriggerEditor) selectedEventKey() string {
@@ -355,6 +422,9 @@ func (e *botTriggerEditor) syncSectionVisibility(forceRefresh bool) {
 	case "plugin_trigger":
 		e.platRow.Hide()
 		e.eventRow.Hide()
+		e.obsEventRow.Hide()
+		e.obsInputSection.Hide()
+		e.obsMuteStateRow.Hide()
 		e.pluginRow.Show()
 		e.rawKindRow.Show()
 		e.rewardSection.Hide()
@@ -362,13 +432,34 @@ func (e *botTriggerEditor) syncSectionVisibility(forceRefresh bool) {
 	case "obs_event":
 		e.platRow.Hide()
 		e.eventRow.Hide()
+		e.obsEventRow.Show()
 		e.pluginRow.Hide()
-		e.rawKindRow.Show()
 		e.rewardSection.Hide()
 		e.amountSection.Hide()
+
+		obsKey := e.selectedOBSEventKey()
+		if obsKey == "custom" {
+			e.rawKindRow.Show()
+		} else {
+			e.rawKindRow.Hide()
+		}
+		if obsKey == "InputMuteStateChanged" || obsKey == "CurrentProgramSceneChanged" || obsKey == "CurrentPreviewSceneChanged" {
+			e.obsInputSection.Show()
+			e.refreshOBSTriggerSuggestions(forceRefresh)
+		} else {
+			e.obsInputSection.Hide()
+		}
+		if obsKey == "InputMuteStateChanged" {
+			e.obsMuteStateRow.Show()
+		} else {
+			e.obsMuteStateRow.Hide()
+		}
 	default: // "platform_event"
 		e.platRow.Show()
 		e.eventRow.Show()
+		e.obsEventRow.Hide()
+		e.obsInputSection.Hide()
+		e.obsMuteStateRow.Hide()
 		e.pluginRow.Hide()
 		e.rawKindRow.Hide()
 
@@ -564,6 +655,63 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 	}
 }
 
+func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
+	if e.obsInputEntry == nil {
+		return
+	}
+	obsKey := e.selectedOBSEventKey()
+	isScene := obsKey == "CurrentProgramSceneChanged" || obsKey == "CurrentPreviewSceneChanged"
+	if e.session == nil || e.session.OBSClient() == nil || !e.session.OBSClient().IsConnected() {
+		e.obsInputEntry.SetOptions(nil)
+		if isScene {
+			e.obsInputHintLbl.SetText("Optional: filter by OBS scene name (connect to OBS to pick from your scenes, or leave blank for any).")
+		} else {
+			e.obsInputHintLbl.SetText("Optional: filter by OBS audio input name such as Mic/Aux (connect to OBS to list inputs, or leave blank for any).")
+		}
+		return
+	}
+
+	client := e.session.OBSClient()
+	applySnap := func() {
+		snap := client.DiscoverySnapshot()
+		if isScene {
+			e.obsInputEntry.SetOptions(snap.Scenes)
+			e.obsInputHintLbl.SetText(fmt.Sprintf("🟢 Loaded %d OBS scene(s). Leave blank to match any scene change.", len(snap.Scenes)))
+		} else {
+			opts := sortedOBSInputNames(snap.Inputs, true)
+			e.obsInputEntry.SetOptions(opts)
+			e.obsInputHintLbl.SetText(fmt.Sprintf("🟢 Loaded %d OBS input(s) (audio sources first). Leave blank to match any input.", len(opts)))
+		}
+	}
+
+	if !forceRefresh {
+		applySnap()
+		return
+	}
+
+	gen := e.fetchGen.Add(1)
+	go func() {
+		reqCtx, cancel := context.WithTimeout(e.ctx, 4*time.Second)
+		defer cancel()
+		if isScene {
+			_, _ = client.ListScenes(reqCtx, true)
+		} else {
+			_, _ = client.ListInputs(reqCtx, true)
+		}
+		if e.ctx.Err() != nil || e.fetchGen.Load() != gen {
+			return
+		}
+		fyne.Do(func() {
+			uiRenderMu.Lock()
+			defer uiRenderMu.Unlock()
+			if e.ctx.Err() != nil || e.fetchGen.Load() != gen {
+				return
+			}
+			applySnap()
+		})
+	}()
+}
+
 // ApplyTo writes the trigger configuration from the editor widgets onto dst.
 func (e *botTriggerEditor) ApplyTo(dst *config.BotTriggerDef) {
 	if dst == nil {
@@ -588,16 +736,42 @@ func (e *botTriggerEditor) ApplyTo(dst *config.BotTriggerDef) {
 		if dst.ItemFilterMode == "" {
 			dst.ItemFilterMode = "exact"
 		}
+		dst.OBSInputFilter = ""
+		dst.OBSMuteState = ""
 
 		minAmt, _ := strconv.ParseFloat(strings.TrimSpace(e.minAmtEntry.Text), 64)
 		maxAmt, _ := strconv.ParseFloat(strings.TrimSpace(e.maxAmtEntry.Text), 64)
 		dst.MinAmount = max(0, minAmt)
 		dst.MaxAmount = max(0, maxAmt)
+	case "obs_event":
+		dst.Platform = ""
+		obsKey := e.selectedOBSEventKey()
+		if obsKey == "custom" {
+			dst.EventKind = strings.TrimSpace(e.rawKindEntry.Text)
+		} else {
+			dst.EventKind = obsKey
+		}
+		if obsKey == "InputMuteStateChanged" || obsKey == "CurrentProgramSceneChanged" || obsKey == "CurrentPreviewSceneChanged" {
+			dst.OBSInputFilter = strings.TrimSpace(e.obsInputEntry.Text)
+		} else {
+			dst.OBSInputFilter = ""
+		}
+		if obsKey == "InputMuteStateChanged" {
+			dst.OBSMuteState = botOptionKey(botOBSMuteStateFilterOptions, e.obsMuteStateSel.Selected)
+		} else {
+			dst.OBSMuteState = ""
+		}
+		dst.RewardFilter = ""
+		dst.ItemFilterMode = ""
+		dst.MinAmount = 0
+		dst.MaxAmount = 0
 	default:
 		dst.Platform = ""
 		dst.EventKind = strings.TrimSpace(e.rawKindEntry.Text)
 		dst.RewardFilter = ""
 		dst.ItemFilterMode = ""
+		dst.OBSInputFilter = ""
+		dst.OBSMuteState = ""
 		dst.MinAmount = 0
 		dst.MaxAmount = 0
 	}
@@ -611,14 +785,29 @@ func (e *botTriggerEditor) ApplyTo(dst *config.BotTriggerDef) {
 
 	dst.Name = strings.TrimSpace(e.nameEntry.Text)
 	if dst.Name == "" {
-		if src == "platform_event" {
+		switch src {
+		case "platform_event":
 			lbl := botOptionLabel(botPlatformEventOptions, dst.EventKind)
 			if dst.RewardFilter != "" {
 				dst.Name = fmt.Sprintf("%s (%s)", lbl, dst.RewardFilter)
 			} else {
 				dst.Name = lbl
 			}
-		} else {
+		case "obs_event":
+			lbl := botOptionLabel(botOBSEventPresetOptions, dst.EventKind)
+			if strings.EqualFold(dst.EventKind, "InputMuteStateChanged") {
+				lbl = "OBS Audio Mute"
+				if dst.OBSInputFilter != "" {
+					lbl += ": " + dst.OBSInputFilter
+				}
+				if ms := strings.ToLower(strings.TrimSpace(dst.OBSMuteState)); ms == "muted" || ms == "unmuted" {
+					lbl += " (" + botOptionLabel(botOBSMuteStateFilterOptions, ms) + ")"
+				}
+			} else if dst.OBSInputFilter != "" {
+				lbl = fmt.Sprintf("%s (%s)", lbl, dst.OBSInputFilter)
+			}
+			dst.Name = lbl
+		default:
 			dst.Name = dst.EventKind
 		}
 	}

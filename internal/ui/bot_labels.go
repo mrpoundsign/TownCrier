@@ -53,6 +53,7 @@ var botSubActionKindOptions = []botOption{
 	{Key: "delay", Label: "Wait / Delay"},
 	{Key: "http_request", Label: "Send HTTP Request"},
 	{Key: "obs", Label: "Control OBS Studio"},
+	{Key: "voice_subtitles", Label: "Control Voice Subtitles (CC)"},
 	{Key: "plugin_action", Label: "Run Plugin Action"},
 	{Key: "overlay_broadcast", Label: "Send Overlay Event"},
 	{Key: "run_action", Label: "Run Another Action"},
@@ -123,6 +124,28 @@ var botOBSStudioModeOptions = []botOption{
 	{Key: "disable", Label: "Disable Studio Mode"},
 }
 
+var botVoiceSubtitlesOpOptions = []botOption{
+	{Key: "toggle", Label: "Toggle Pause / Resume"},
+	{Key: "pause", Label: "Pause Subtitles"},
+	{Key: "resume", Label: "Resume Subtitles"},
+	{Key: "clear", Label: "Clear Active Subtitle"},
+}
+
+var botOBSEventPresetOptions = []botOption{
+	{Key: "InputMuteStateChanged", Label: "Audio Source Mute Changed (InputMuteStateChanged)"},
+	{Key: "CurrentProgramSceneChanged", Label: "Program Scene Changed (CurrentProgramSceneChanged)"},
+	{Key: "CurrentPreviewSceneChanged", Label: "Preview Scene Changed (CurrentPreviewSceneChanged)"},
+	{Key: "StreamStateChanged", Label: "Stream Started / Stopped (StreamStateChanged)"},
+	{Key: "RecordStateChanged", Label: "Recording Started / Stopped (RecordStateChanged)"},
+	{Key: "custom", Label: "Custom OBS Event Type..."},
+}
+
+var botOBSMuteStateFilterOptions = []botOption{
+	{Key: "any", Label: "Any State (Muted or Unmuted)"},
+	{Key: "muted", Label: "Muted Only"},
+	{Key: "unmuted", Label: "Unmuted Only"},
+}
+
 var botVarScopeOptions = []botOption{
 	{Key: "global_persistent", Label: "Global (Saved)"},
 	{Key: "session", Label: "Session (Current Stream)"},
@@ -176,6 +199,7 @@ var botConditionLHSPresetOptions = []botOption{
 	{Key: "%obs.previousScene%", Label: "Previous OBS Scene (%obs.previousScene%)"},
 	{Key: "%obs.previewScene%", Label: "Preview OBS Scene (%obs.previewScene%)"},
 	{Key: "%obs.connected%", Label: "OBS Connected (%obs.connected%)"},
+	{Key: "%cc.paused%", Label: "Voice Subtitles Paused (%cc.paused%)"},
 	{Key: "%user%", Label: "Triggering User (%user%)"},
 	{Key: "%arg0%", Label: "First Command Arg (%arg0%)"},
 	{Key: "%rawInput%", Label: "Full Message Input (%rawInput%)"},

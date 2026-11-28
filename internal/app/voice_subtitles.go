@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
+	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -164,6 +165,239 @@ func (s *Session) ReloadSTTEngine() {
 	s.syncMicMonitor(s.Config())
 }
 
+// IsOBSSubtitlesMuted reports whether Voice Subtitles (CC) are currently paused due to OBS mic mute sync.
+func (s *Session) IsOBSSubtitlesMuted() bool {
+	return s.obsSubtitlesMuted.Load()
+}
+
+// IsBotSubtitlesPaused reports whether Voice Subtitles (CC) were paused via a Bot Automation sub-action.
+func (s *Session) IsBotSubtitlesPaused() bool {
+	return s.botSubtitlesPaused.Load()
+}
+
+// IsVoiceSubtitlesPaused reports whether Voice Subtitles (CC) output is currently paused (by OBS mute sync or Bot action).
+func (s *Session) IsVoiceSubtitlesPaused() bool {
+	return s.obsSubtitlesMuted.Load() || s.botSubtitlesPaused.Load()
+}
+
+// AddOnSubtitlesPauseState registers a listener invoked whenever runtime CC pause state changes.
+func (s *Session) AddOnSubtitlesPauseState(fn func()) {
+	if fn == nil {
+		return
+	}
+	s.sttMu.Lock()
+	s.onSubtitlesPauseState = append(s.onSubtitlesPauseState, fn)
+	s.sttMu.Unlock()
+}
+
+func (s *Session) notifySubtitlesPauseState() {
+	s.sttMu.Lock()
+	listeners := slices.Clone(s.onSubtitlesPauseState)
+	s.sttMu.Unlock()
+	for _, fn := range listeners {
+		if fn != nil {
+			fn()
+		}
+	}
+	s.notifySTTStatus("")
+}
+
+// ControlVoiceSubtitles pauses, resumes, toggles, or clears live Voice Subtitles (CC) at runtime without altering saved config.
+func (s *Session) ControlVoiceSubtitles(operation string) error {
+	switch strings.ToLower(strings.TrimSpace(operation)) {
+	case "pause", "disable", "off":
+		wasPaused := s.IsVoiceSubtitlesPaused()
+		s.botSubtitlesPaused.Store(true)
+		if !wasPaused {
+			s.onSubtitlesPausedTransition()
+		} else {
+			s.notifySubtitlesPauseState()
+		}
+		return nil
+	case "resume", "enable", "on":
+		s.botSubtitlesPaused.Store(false)
+		s.notifySubtitlesPauseState()
+		return nil
+	case "toggle", "":
+		wasPaused := s.IsVoiceSubtitlesPaused()
+		s.botSubtitlesPaused.Store(!s.botSubtitlesPaused.Load())
+		if !wasPaused && s.IsVoiceSubtitlesPaused() {
+			s.onSubtitlesPausedTransition()
+		} else {
+			s.notifySubtitlesPauseState()
+		}
+		return nil
+	case "clear":
+		s.ClearVoiceSubtitles()
+		return nil
+	default:
+		return fmt.Errorf("unknown voice subtitles operation %q", operation)
+	}
+}
+
+func (s *Session) onSubtitlesPausedTransition() {
+	s.sttUttGen.Add(1)
+	cfg := s.Config()
+	voiceCmdsActive := cfg != nil && cfg.EffectiveVoiceCommandsEnabled()
+
+	s.sttMu.Lock()
+	seg := s.sttSegmenter
+	uttCh := s.sttUttCh
+	partialCh := s.sttPartialCh
+	var clearPartial bool
+	if s.latestSubtitle != nil && s.latestSubtitle.IsPartial {
+		s.latestSubtitle = nil
+		clearPartial = true
+	}
+	subFn := s.onVoiceSubtitle
+	s.sttMu.Unlock()
+
+	if partialCh != nil {
+		select {
+		case <-partialCh:
+		default:
+		}
+	}
+	if !voiceCmdsActive {
+		if uttCh != nil {
+		drainUtt:
+			for {
+				select {
+				case <-uttCh:
+				default:
+					break drainUtt
+				}
+			}
+		}
+		if seg != nil {
+			seg.Reset()
+		}
+		s.sttSpeaking.Store(false)
+	}
+
+	if s.sttOverlaySpeaking.Swap(false) && s.wsServer != nil {
+		s.wsServer.BroadcastSubtitleEvent(ws.SubtitleEvent{
+			Kind:      "speaking",
+			Speaking:  false,
+			Timestamp: time.Now().UTC(),
+		})
+	}
+	if clearPartial {
+		clearEv := ws.SubtitleEvent{
+			Kind:      "clear",
+			Timestamp: time.Now().UTC(),
+		}
+		if s.wsServer != nil {
+			s.wsServer.BroadcastSubtitleEvent(clearEv)
+		}
+		if subFn != nil {
+			subFn(clearEv)
+		}
+	}
+	s.notifySubtitlesPauseState()
+}
+
+func (s *Session) setOBSSubtitlesMuted(muted bool) {
+	wasPaused := s.IsVoiceSubtitlesPaused()
+	prev := s.obsSubtitlesMuted.Swap(muted)
+	nowPaused := s.IsVoiceSubtitlesPaused()
+	if !wasPaused && nowPaused {
+		s.onSubtitlesPausedTransition()
+		return
+	}
+	if prev != muted {
+		s.notifySubtitlesPauseState()
+	}
+}
+
+func (s *Session) syncOBSMuteSync(cfg *config.Config) {
+	gen := s.obsMuteSyncGen.Add(1)
+	if cfg == nil || !cfg.VoiceSubtitles.OBSMuteSyncEnabled {
+		s.setOBSSubtitlesMuted(false)
+		return
+	}
+	input := strings.TrimSpace(cfg.VoiceSubtitles.OBSMuteSyncInput)
+	if input == "" {
+		s.setOBSSubtitlesMuted(false)
+		return
+	}
+	client := s.OBSClient()
+	if client == nil || !client.IsConnected() {
+		// Fail-open: default to open mic when OBS is disconnected.
+		s.setOBSSubtitlesMuted(false)
+		return
+	}
+
+	queryMute := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		muted, err := client.GetInputMute(ctx, input)
+		if s.obsMuteSyncGen.Load() != gen {
+			return
+		}
+		if err != nil {
+			// Fail-open if source is missing or query fails.
+			s.setOBSSubtitlesMuted(false)
+			return
+		}
+		s.setOBSSubtitlesMuted(muted)
+	}
+	if testing.Testing() {
+		queryMute()
+	} else {
+		go queryMute()
+	}
+}
+
+func (s *Session) handleOBSStatusForVoiceSubtitles(st obs.ClientStatus) {
+	if st.State == obs.StateConnected {
+		s.syncOBSMuteSync(s.Config())
+		return
+	}
+	s.obsMuteSyncGen.Add(1)
+	s.setOBSSubtitlesMuted(false)
+}
+
+func (s *Session) handleOBSEventForVoiceSubtitles(ev obs.Event) {
+	cfg := s.Config()
+	if cfg == nil || !cfg.VoiceSubtitles.OBSMuteSyncEnabled {
+		return
+	}
+	target := strings.TrimSpace(cfg.VoiceSubtitles.OBSMuteSyncInput)
+	if target == "" {
+		return
+	}
+	switch ev.Type {
+	case "InputMuteStateChanged":
+		inputName, _ := ev.Data["inputName"].(string)
+		if !strings.EqualFold(strings.TrimSpace(inputName), target) {
+			return
+		}
+		muted, _ := ev.Data["inputMuted"].(bool)
+		s.obsMuteSyncGen.Add(1)
+		s.setOBSSubtitlesMuted(muted)
+	case "InputNameChanged":
+		oldName, _ := ev.Data["oldInputName"].(string)
+		newName, _ := ev.Data["inputName"].(string)
+		newName = strings.TrimSpace(newName)
+		if newName != "" && strings.EqualFold(strings.TrimSpace(oldName), target) && !strings.EqualFold(target, newName) {
+			go func(expectedOld, next string) {
+				_ = s.UpdateConfig(func(c *config.Config) {
+					if strings.EqualFold(strings.TrimSpace(c.VoiceSubtitles.OBSMuteSyncInput), expectedOld) {
+						c.VoiceSubtitles.OBSMuteSyncInput = next
+					}
+				})
+			}(target, newName)
+		}
+	case "InputRemoved":
+		inputName, _ := ev.Data["inputName"].(string)
+		if strings.EqualFold(strings.TrimSpace(inputName), target) {
+			s.obsMuteSyncGen.Add(1)
+			s.setOBSSubtitlesMuted(false)
+		}
+	}
+}
+
 // SnapshotOverlaySubtitles implements ws.SubtitlesOverlayProvider, returning layout preferences and the latest subtitle card.
 func (s *Session) SnapshotOverlaySubtitles() ws.SubtitleOverlaySnapshot {
 	cfg := s.Config()
@@ -194,7 +428,7 @@ func (s *Session) SnapshotOverlaySubtitles() ws.SubtitleOverlaySnapshot {
 		Scale:           vs.OverlayScale,
 		TargetLanguages: slices.Clone(vs.TargetLanguages),
 		CustomCSS:       customCSS,
-		Speaking:        s.sttSpeaking.Load(),
+		Speaking:        s.sttSpeaking.Load() && !s.IsVoiceSubtitlesPaused(),
 		Latest:          latestCopy,
 	}
 }
@@ -247,6 +481,7 @@ func (s *Session) ClearVoiceSubtitles() {
 		seg.Reset()
 	}
 	s.sttSpeaking.Store(false)
+	s.sttOverlaySpeaking.Store(false)
 	s.sttTranscribing.Store(false)
 	s.notifySTTStatus("")
 
@@ -268,8 +503,12 @@ func (s *Session) handleCapturedMicSamples(samples []float32) {
 	}
 	s.mu.RLock()
 	enabled := s.running && s.cfg != nil && s.cfg.EffectiveVoiceDetectionEnabled()
+	voiceCmdsOn := s.cfg != nil && s.cfg.EffectiveVoiceCommandsEnabled()
 	s.mu.RUnlock()
 	if !enabled {
+		return
+	}
+	if s.IsVoiceSubtitlesPaused() && !voiceCmdsOn {
 		return
 	}
 
@@ -464,10 +703,11 @@ func (s *Session) stopVoiceSubtitlesLocked(broadcastClear bool) {
 	}
 
 	wasSpeaking := s.sttSpeaking.Swap(false)
+	wasOverlaySpeaking := s.sttOverlaySpeaking.Swap(false)
 	s.sttTranscribing.Store(false)
 	s.notifySTTStatus("")
 
-	if broadcastClear && (hadSubtitle || wasSpeaking) {
+	if broadcastClear && (hadSubtitle || wasSpeaking || wasOverlaySpeaking) {
 		clearEv := ws.SubtitleEvent{
 			Kind:      "clear",
 			Timestamp: time.Now().UTC(),
@@ -485,12 +725,15 @@ func (s *Session) handleSTTSpeechState(speaking bool) {
 	if s.IsPanicked() {
 		speaking = false
 	}
-	prev := s.sttSpeaking.Swap(speaking)
+	s.sttSpeaking.Swap(speaking)
 	s.notifySTTStatus("")
-	if prev != speaking && s.wsServer != nil {
+
+	overlaySpeaking := speaking && !s.IsVoiceSubtitlesPaused()
+	prevOverlay := s.sttOverlaySpeaking.Swap(overlaySpeaking)
+	if prevOverlay != overlaySpeaking && s.wsServer != nil {
 		s.wsServer.BroadcastSubtitleEvent(ws.SubtitleEvent{
 			Kind:      "speaking",
-			Speaking:  speaking,
+			Speaking:  overlaySpeaking,
 			Timestamp: time.Now().UTC(),
 		})
 	}
@@ -586,7 +829,7 @@ func (s *Session) voiceSubtitleWorker(uttCh <-chan []float32, partialCh <-chan [
 		case samples := <-uttCh:
 			handleFinal(samples)
 		case samples := <-partialCh:
-			if len(samples) == 0 || s.IsPanicked() {
+			if len(samples) == 0 || s.IsPanicked() || s.IsVoiceSubtitlesPaused() {
 				continue
 			}
 			cfg := s.Config()
@@ -635,7 +878,7 @@ func (s *Session) PlayWakeWordChime() error {
 
 func (s *Session) processPartialSamples(samples []float32, uttID string, gen uint64, uttCh <-chan []float32) {
 	cfg := s.Config()
-	if cfg == nil || !cfg.EffectiveVoiceDetectionEnabled() || !cfg.EffectiveVoiceSubtitlesEnabled() || !cfg.VoiceSubtitles.EffectiveLivePartials() {
+	if cfg == nil || !cfg.EffectiveVoiceDetectionEnabled() || !cfg.EffectiveVoiceSubtitlesEnabled() || !cfg.VoiceSubtitles.EffectiveLivePartials() || s.IsVoiceSubtitlesPaused() {
 		return
 	}
 	vs := cfg.VoiceSubtitles
@@ -662,7 +905,7 @@ func (s *Session) processPartialSamples(samples []float32, uttID string, gen uin
 	}
 
 	trimmed := strings.TrimSpace(tr.Text)
-	if trimmed == "" || s.IsPanicked() || s.sttUttGen.Load() != gen || len(uttCh) > 0 {
+	if trimmed == "" || s.IsPanicked() || s.IsVoiceSubtitlesPaused() || s.sttUttGen.Load() != gen || len(uttCh) > 0 {
 		s.notifySTTStatus("")
 		return
 	}
@@ -781,7 +1024,7 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 		}
 	}
 
-	if !cfg.EffectiveVoiceSubtitlesEnabled() {
+	if !cfg.EffectiveVoiceSubtitlesEnabled() || s.IsVoiceSubtitlesPaused() {
 		s.sttTranscribing.Store(false)
 		s.notifySTTStatus("")
 		return

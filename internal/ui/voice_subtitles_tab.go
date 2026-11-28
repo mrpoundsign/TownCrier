@@ -16,6 +16,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
+	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
@@ -335,15 +336,33 @@ func (v *SettingsView) SyncSTTStatus(speaking bool, transcribing bool, errText s
 			v.vsSTTStatusLabel.SetText("⚠️ " + strings.TrimSpace(errText))
 			return
 		}
+		paused := v.session != nil && v.session.IsVoiceSubtitlesPaused()
+		obsMuted := v.session != nil && v.session.IsOBSSubtitlesMuted()
 		switch {
 		case transcribing:
+			if paused {
+				v.vsSTTStatusLabel.SetText("⏳ Transcribing • 🔇 CC Paused")
+				return
+			}
 			v.vsSTTStatusLabel.SetText("⏳ Transcribing & translating...")
 		case speaking:
+			if paused {
+				v.vsSTTStatusLabel.SetText("🎙️ Voice Cmd Listening • 🔇 CC Paused")
+				return
+			}
 			v.vsSTTStatusLabel.SetText("🎙️ Speaking detected...")
 		default:
 			cfg := v.currentConfig()
 			if cfg != nil && !cfg.EffectiveVoiceDetectionEnabled() {
 				v.vsSTTStatusLabel.SetText("⚪ Voice Detection Disabled")
+				return
+			}
+			if paused {
+				if obsMuted {
+					v.vsSTTStatusLabel.SetText("🔇 Subtitles Paused (OBS Muted)")
+				} else {
+					v.vsSTTStatusLabel.SetText("🔇 Subtitles Paused (Bot)")
+				}
 				return
 			}
 			fam := config.DefaultVoiceSubtitleModel
@@ -607,6 +626,20 @@ func (v *SettingsView) syncVoiceSubtitlesControlsFromConfig() {
 		v.vsLivePartialsCheck.SetChecked(vs.EffectiveLivePartials())
 		v.initializing = prevInit
 	}
+	if v.vsOBSMuteSyncCheck != nil {
+		prevInit := v.initializing
+		v.initializing = true
+		v.vsOBSMuteSyncCheck.SetChecked(vs.OBSMuteSyncEnabled)
+		v.initializing = prevInit
+	}
+	if v.vsOBSMuteSourceEntry != nil && v.vsOBSMuteSourceEntry.Text != vs.OBSMuteSyncInput {
+		prevInit := v.initializing
+		v.initializing = true
+		v.vsOBSMuteSourceEntry.SetText(vs.OBSMuteSyncInput)
+		v.initializing = prevInit
+	}
+	v.refreshOBSMuteSourceOptions(false)
+	v.refreshOBSMuteSyncStatus()
 	if v.vsRefreshSpokenList != nil {
 		v.vsRefreshSpokenList()
 	}
@@ -1344,12 +1377,333 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		),
 	)
 
+	// --- Card 4: OBS Mic Mute Sync ---
+	applyOBSMuteSource := func(raw string) {
+		clean := strings.TrimSpace(raw)
+		v.updateConfig(func(c *config.Config) {
+			c.VoiceSubtitles.OBSMuteSyncInput = clean
+			config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
+		})
+		if v.vsOBSMuteSourceEntry != nil && v.vsOBSMuteSourceEntry.Text != clean {
+			prevInit := v.initializing
+			v.initializing = true
+			v.vsOBSMuteSourceEntry.SetText(clean)
+			v.initializing = prevInit
+		}
+		v.refreshOBSMuteSyncStatus()
+		if clean == "" {
+			v.setStatus("OBS mute sync source cleared.")
+		} else {
+			v.setStatus(fmt.Sprintf("✓ OBS mute sync source set to %q.", clean))
+		}
+	}
+
+	v.vsOBSMuteSyncCheck = widget.NewCheck("Pause subtitles when OBS audio source is muted", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		srcText := ""
+		if v.vsOBSMuteSourceEntry != nil {
+			srcText = strings.TrimSpace(v.vsOBSMuteSourceEntry.Text)
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.VoiceSubtitles.OBSMuteSyncEnabled = checked
+			if srcText != "" {
+				c.VoiceSubtitles.OBSMuteSyncInput = srcText
+			}
+			config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
+		})
+		v.refreshOBSMuteSyncStatus()
+		v.SyncSTTStatus(false, false, "")
+		if checked {
+			v.setStatus("✓ OBS Mic Mute Sync enabled (CC pauses while OBS source is muted).")
+		} else {
+			v.setStatus("OBS Mic Mute Sync disabled.")
+		}
+	})
+	prevInitOBSSync := v.initializing
+	v.initializing = true
+	v.vsOBSMuteSyncCheck.SetChecked(vs.OBSMuteSyncEnabled)
+	v.initializing = prevInitOBSSync
+
+	v.vsOBSMuteSourceEntry = widget.NewSelectEntry(nil)
+	v.vsOBSMuteSourceEntry.SetPlaceHolder("e.g. Mic/Aux (OBS Audio Input name)")
+	prevInitSrc := v.initializing
+	v.initializing = true
+	v.vsOBSMuteSourceEntry.SetText(vs.OBSMuteSyncInput)
+	v.initializing = prevInitSrc
+	v.vsOBSMuteSourceEntry.OnSubmitted = applyOBSMuteSource
+	v.vsOBSMuteSourceEntry.OnChanged = func(val string) {
+		if v.initializing {
+			return
+		}
+		v.mu.Lock()
+		isKnown := slices.Contains(v.vsOBSMuteSourceOpts, val)
+		v.mu.Unlock()
+		if isKnown {
+			applyOBSMuteSource(val)
+		}
+	}
+
+	v.vsOBSMuteApplyBtn = widget.NewButton("Apply", func() {
+		applyOBSMuteSource(v.vsOBSMuteSourceEntry.Text)
+	})
+	v.vsOBSMuteRefreshBtn = widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
+		v.refreshOBSMuteSourceOptions(true)
+	})
+
+	v.vsOBSMuteStatusLabel = widget.NewLabel("")
+	v.vsOBSMuteStatusLabel.Wrapping = fyne.TextWrapWord
+
+	v.vsOBSConfigBtn = widget.NewButtonWithIcon("OBS Settings…", theme.SettingsIcon(), func() {
+		v.showOBSConnectionDialog()
+	})
+
+	obsSyncDesc := widget.NewLabelWithStyle(
+		"Automatically pause live captions when you mute your mic in OBS. Bot Voice Commands keep listening so voice commands still work; if OBS disconnects, captions stay active.",
+		fyne.TextAlignLeading,
+		fyne.TextStyle{Italic: true},
+	)
+	obsSyncDesc.Wrapping = fyne.TextWrapWord
+
+	obsMuteCard := widget.NewCard(
+		"OBS Mic Mute Sync (CC Only)",
+		"Mirror an OBS Studio audio input's mute state to pause/resume live captions automatically",
+		container.NewVBox(
+			obsSyncDesc,
+			v.vsOBSMuteSyncCheck,
+			makeRow("OBS Audio Source:", container.NewBorder(nil, nil, nil, container.NewHBox(v.vsOBSMuteApplyBtn, v.vsOBSMuteRefreshBtn), v.vsOBSMuteSourceEntry)),
+			makeRow("OBS Sync Status:", container.NewBorder(nil, nil, nil, v.vsOBSConfigBtn, v.vsOBSMuteStatusLabel)),
+		),
+	)
+
+	v.refreshOBSMuteSourceOptions(false)
+	v.refreshOBSMuteSyncStatus()
+
 	v.voiceSubtitlesPanel = newSectionedPanelVScroll(container.NewVBox(
 		targetsCard,
 		overlayCard,
+		obsMuteCard,
 	), []panelSection{
 		{Label: "Display Languages", Target: targetsCard},
 		{Label: "OBS Overlay", Target: overlayCard},
+		{Label: "OBS Mute Sync", Target: obsMuteCard},
 	})
 	return v.voiceSubtitlesPanel.Root()
+}
+
+func isOBSAudioInputKind(kind string) bool {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	return strings.Contains(k, "wasapi") ||
+		strings.Contains(k, "audio") ||
+		strings.Contains(k, "pulse") ||
+		strings.Contains(k, "coreaudio") ||
+		strings.Contains(k, "alsa") ||
+		strings.Contains(k, "jack")
+}
+
+func sortedOBSInputNames(inputs []obs.InputInfo, audioFirst bool) []string {
+	if !audioFirst {
+		out := make([]string, 0, len(inputs))
+		for _, in := range inputs {
+			out = append(out, in.Name)
+		}
+		return out
+	}
+	var audio, other []string
+	for _, in := range inputs {
+		if isOBSAudioInputKind(in.Kind) {
+			audio = append(audio, in.Name)
+		} else {
+			other = append(other, in.Name)
+		}
+	}
+	return append(audio, other...)
+}
+
+func (v *SettingsView) refreshOBSMuteSourceOptions(forceRefresh bool) {
+	if v.vsOBSMuteSourceEntry == nil || v.session == nil {
+		return
+	}
+	client := v.session.OBSClient()
+	if client == nil || !client.IsConnected() {
+		return
+	}
+	if !forceRefresh {
+		snap := client.DiscoverySnapshot()
+		if len(snap.Inputs) > 0 {
+			opts := sortedOBSInputNames(snap.Inputs, true)
+			v.mu.Lock()
+			v.vsOBSMuteSourceOpts = opts
+			v.mu.Unlock()
+			v.vsOBSMuteSourceEntry.SetOptions(opts)
+		}
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		inputs, err := client.ListInputs(ctx, true)
+		fyne.Do(func() {
+			if err != nil {
+				v.setStatus("⚠️ Failed to list OBS inputs: " + err.Error())
+				return
+			}
+			if v.vsOBSMuteSourceEntry != nil {
+				opts := sortedOBSInputNames(inputs, true)
+				v.mu.Lock()
+				v.vsOBSMuteSourceOpts = opts
+				v.mu.Unlock()
+				v.vsOBSMuteSourceEntry.SetOptions(opts)
+			}
+			v.setStatus(fmt.Sprintf("✓ Loaded %d OBS input(s).", len(inputs)))
+		})
+	}()
+}
+
+func (v *SettingsView) refreshOBSMuteSyncStatus() {
+	if v.vsOBSMuteStatusLabel == nil {
+		return
+	}
+	cfg := v.currentConfig()
+	if cfg == nil {
+		return
+	}
+	vs := cfg.VoiceSubtitles
+	config.NormalizeVoiceSubtitlesConfig(&vs)
+
+	switch {
+	case !vs.OBSMuteSyncEnabled:
+		v.vsOBSMuteStatusLabel.SetText("⚪ Disabled — captions stay active regardless of OBS mute.")
+	case vs.OBSMuteSyncInput == "":
+		v.vsOBSMuteStatusLabel.SetText("⚠️ Enabled — enter or select an OBS Audio Source above.")
+	case v.session == nil || v.session.OBSClient() == nil || !v.session.OBSClient().IsConnected():
+		v.vsOBSMuteStatusLabel.SetText("⚪ OBS disconnected — defaulting to open mic (captions active).")
+	case v.session.IsOBSSubtitlesMuted():
+		v.vsOBSMuteStatusLabel.SetText(fmt.Sprintf("🔇 Subtitles paused — OBS %q is muted", vs.OBSMuteSyncInput))
+	default:
+		v.vsOBSMuteStatusLabel.SetText(fmt.Sprintf("🟢 Following OBS %q (unmuted)", vs.OBSMuteSyncInput))
+	}
+}
+
+func (v *SettingsView) showOBSConnectionDialog() {
+	if v.window == nil {
+		return
+	}
+	cfg := v.currentConfig()
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+
+	enabledChk := widget.NewCheck("Enable OBS Studio WebSocket v5 Integration", nil)
+	enabledChk.SetChecked(cfg.Bot.OBS.Enabled)
+
+	autoReconnChk := widget.NewCheck("Auto-Connect & Reconnect Automatically", nil)
+	autoReconnChk.SetChecked(cfg.Bot.OBS.AutoReconnect)
+
+	hostEntry := NewScrollPassEntry()
+	hostEntry.SetPlaceHolder(config.DefaultOBSHost)
+	host := strings.TrimSpace(cfg.Bot.OBS.Host)
+	if host == "" {
+		host = config.DefaultOBSHost
+	}
+	hostEntry.SetText(host)
+
+	portEntry := NewScrollPassEntry()
+	portEntry.SetPlaceHolder(strconv.Itoa(config.DefaultOBSPort))
+	port := cfg.Bot.OBS.Port
+	if port <= 0 {
+		port = config.DefaultOBSPort
+	}
+	portEntry.SetText(strconv.Itoa(port))
+
+	pwEntry := widget.NewPasswordEntry()
+	pwEntry.SetPlaceHolder("Stored encrypted in OS Keyring (never config.json)")
+	if v.session != nil && v.session.Secrets() != nil {
+		if pw, err := v.session.Secrets().Get(config.SecretOBSPassword); err == nil {
+			pwEntry.SetText(pw)
+		}
+	}
+
+	statusLbl := widget.NewLabel("⚪ OBS Disconnected")
+	statusLbl.Wrapping = fyne.TextWrapWord
+	if v.session != nil && v.session.OBSClient() != nil {
+		st := v.session.OBSClient().Status()
+		switch st.State {
+		case obs.StateConnected:
+			statusLbl.SetText(fmt.Sprintf("🟢 OBS Connected (%s)", st.Address))
+		case obs.StateConnecting:
+			statusLbl.SetText(fmt.Sprintf("🟡 OBS Connecting (%s)...", st.Address))
+		case obs.StateError:
+			statusLbl.SetText("🔴 OBS Error: " + st.LastError)
+		}
+	}
+
+	body := container.NewVBox(
+		statusLbl,
+		enabledChk,
+		autoReconnChk,
+		widget.NewForm(
+			widget.NewFormItem("OBS Host", hostEntry),
+			widget.NewFormItem("OBS Port", portEntry),
+			widget.NewFormItem("WebSocket Password", pwEntry),
+		),
+	)
+
+	dialog.ShowCustomConfirm("OBS Studio WebSocket v5 Settings", "Save", "Cancel", body, func(ok bool) {
+		if !ok {
+			return
+		}
+		nextHost := strings.TrimSpace(hostEntry.Text)
+		if nextHost == "" {
+			nextHost = config.DefaultOBSHost
+		}
+		nextPort, _ := strconv.Atoi(strings.TrimSpace(portEntry.Text))
+		if nextPort <= 0 || nextPort > 65535 {
+			nextPort = config.DefaultOBSPort
+		}
+		pw := pwEntry.Text
+		if v.session != nil && v.session.Secrets() != nil {
+			if pw == "" {
+				_ = v.session.Secrets().Delete(config.SecretOBSPassword)
+			} else {
+				_ = v.session.Secrets().Set(config.SecretOBSPassword, pw)
+			}
+		}
+		obsEnabled := enabledChk.Checked
+		autoReconn := autoReconnChk.Checked
+		v.updateConfig(func(c *config.Config) {
+			c.Bot.OBS.Enabled = obsEnabled
+			c.Bot.OBS.AutoReconnect = autoReconn
+			c.Bot.OBS.Host = nextHost
+			c.Bot.OBS.Port = nextPort
+		})
+		if v.session != nil && v.session.OBSClient() != nil {
+			client := v.session.OBSClient()
+			switch {
+			case !obsEnabled:
+				client.Disconnect()
+				v.setStatus("OBS Studio WebSocket integration disabled.")
+			case autoReconn:
+				client.StartAutoReconnect(nextHost, nextPort, pw)
+				v.setStatus(fmt.Sprintf("Connecting to OBS WebSocket at %s:%d...", nextHost, nextPort))
+			default:
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+					defer cancel()
+					err := client.Connect(ctx, nextHost, nextPort, pw)
+					fyne.Do(func() {
+						if err != nil {
+							v.setStatus("OBS connection failed: " + err.Error())
+						} else {
+							v.setStatus("✓ Connected to OBS WebSocket.")
+						}
+						v.refreshOBSMuteSourceOptions(false)
+						v.refreshOBSMuteSyncStatus()
+					})
+				}()
+			}
+		}
+		v.refreshOBSMuteSyncStatus()
+	}, v.window)
 }

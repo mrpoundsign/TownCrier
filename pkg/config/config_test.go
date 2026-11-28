@@ -1022,6 +1022,42 @@ func TestVoiceDetectionMasterToggleAndGating(t *testing.T) {
 	if len(loadedWake.Bot.VoiceCommands) == 0 || !loadedWake.Bot.VoiceCommands[0].IgnoreWakeWord {
 		t.Fatalf("expected IgnoreWakeWord=true to survive JSON round-trip")
 	}
+
+	// OBS Mute Sync and OBS trigger filter round-trip & normalization
+	vsSync := VoiceSubtitlesConfig{
+		OBSMuteSyncEnabled: true,
+		OBSMuteSyncInput:   "  Mic/Aux  ",
+	}
+	NormalizeVoiceSubtitlesConfig(&vsSync)
+	if !vsSync.OBSMuteSyncEnabled || vsSync.OBSMuteSyncInput != "Mic/Aux" {
+		t.Fatalf("expected trimmed OBSMuteSyncInput='Mic/Aux', got %+v", vsSync)
+	}
+
+	cfg.VoiceSubtitles.OBSMuteSyncEnabled = true
+	cfg.VoiceSubtitles.OBSMuteSyncInput = "  Shure MV7  "
+	cfg.Bot.Triggers = append(cfg.Bot.Triggers, BotTriggerDef{
+		ID:             "tr-obs-mute",
+		Name:           "Mic Mute",
+		Enabled:        true,
+		Source:         "obs_event",
+		EventKind:      "InputMuteStateChanged",
+		OBSInputFilter: "Mic/Aux",
+		OBSMuteState:   "muted",
+		ActionID:       "act-1",
+	})
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save with OBS mute sync: %v", err)
+	}
+	loadedSync, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load with OBS mute sync: %v", err)
+	}
+	if !loadedSync.VoiceSubtitles.OBSMuteSyncEnabled || loadedSync.VoiceSubtitles.OBSMuteSyncInput != "Shure MV7" {
+		t.Fatalf("expected OBS mute sync fields to round-trip and trim, got %+v", loadedSync.VoiceSubtitles)
+	}
+	if len(loadedSync.Bot.Triggers) == 0 || loadedSync.Bot.Triggers[0].OBSInputFilter != "Mic/Aux" || loadedSync.Bot.Triggers[0].OBSMuteState != "muted" {
+		t.Fatalf("expected OBS trigger filter fields to round-trip, got %+v", loadedSync.Bot.Triggers)
+	}
 }
 
 func TestBotOBSSubActionCloneAndRoundTrip(t *testing.T) {

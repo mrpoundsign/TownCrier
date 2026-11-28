@@ -65,6 +65,8 @@ type BotTriggerDef struct {
 	MaxAmount       float64 `json:"max_amount,omitempty"`
 	RewardFilter    string  `json:"reward_filter,omitempty"`
 	ItemFilterMode  string  `json:"item_filter_mode,omitempty"` // "exact" (default, case-insensitive), "contains", "regex"
+	OBSInputFilter  string  `json:"obs_input_filter,omitempty"` // OBS input/scene name filter (blank = any)
+	OBSMuteState    string  `json:"obs_mute_state,omitempty"`   // ""/"any", "muted", "unmuted" for InputMuteStateChanged
 	CooldownSec     int     `json:"cooldown_sec,omitempty"`
 	UserCooldownSec int     `json:"user_cooldown_sec,omitempty"`
 	ConsumeTTS      bool    `json:"consume_tts,omitempty"`
@@ -127,6 +129,7 @@ type BotActionDef struct {
 //   - "run_action": target_action_id
 //   - "overlay_broadcast": plugin_uuid, event_name, payload
 //   - "obs": obs_operation, scene, source, item_enabled, input, muted, text
+//   - "voice_subtitles": operation ("pause"|"resume"|"toggle"|"clear")
 //   - "plugin_action": plugin_uuid, plugin_action_id, params
 //   - "redemption_status": platform, redemption_status ("FULFILLED"|"CANCELED"), reward_id, redemption_id
 type BotSubActionDef struct {

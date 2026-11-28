@@ -90,6 +90,15 @@ func (e *Engine) templateCtx(st *execState) TemplateContext {
 				return "", false
 			}
 		},
+		LookupCC: func(key string) (string, bool) {
+			if key == "paused" {
+				if e.bridge.IsVoiceSubtitlesPaused != nil && e.bridge.IsVoiceSubtitlesPaused() {
+					return "true", true
+				}
+				return "false", true
+			}
+			return "", false
+		},
 	}
 }
 
@@ -342,6 +351,18 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 
 	case "obs":
 		e.execOBSSubAction(ctx, sa, st)
+
+	case "voice_subtitles":
+		if e.bridge.ControlVoiceSubtitles == nil {
+			return
+		}
+		op := strings.ToLower(strings.TrimSpace(sa.Operation))
+		if op == "" {
+			op = "toggle"
+		}
+		if err := e.bridge.ControlVoiceSubtitles(op); err != nil && e.bridge.Logf != nil {
+			e.bridge.Logf("Voice subtitles sub-action (%s) failed: %v", op, err)
+		}
 
 	case "plugin_action":
 		if e.bridge.RunPluginAction == nil || strings.TrimSpace(sa.PluginUUID) == "" || strings.TrimSpace(sa.PluginActionID) == "" {
