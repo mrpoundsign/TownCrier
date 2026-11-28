@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/steampoweredtaco/gotiktoklive"
-	pb "github.com/steampoweredtaco/gotiktoklive/proto"
+	"github.com/mrpoundsign/gotiktoklive"
+	pb "github.com/mrpoundsign/gotiktoklive/proto"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
@@ -697,6 +697,67 @@ func TestGiftCatalogListAndLikeEventEmission(t *testing.T) {
 	}
 	if ev.IsPaidOrEvent() {
 		t.Fatal("like event must not be treated as IsPaidOrEvent")
+	}
+}
+
+func TestProtoUserToTikTokUser_DisplayIdAndFallback(t *testing.T) {
+	t.Run("prefers DisplayId over Nickname and IdStr", func(t *testing.T) {
+		got := protoUserToTikTokUser(&pb.User{
+			Id:        9876543210,
+			IdStr:     "9876543210",
+			DisplayId: "real_handle",
+			Nickname:  "Cool Display ✨",
+		})
+		if got == nil {
+			t.Fatal("protoUserToTikTokUser returned nil")
+		}
+		if got.Username != "real_handle" {
+			t.Errorf("Username = %q, want %q", got.Username, "real_handle")
+		}
+		if got.Nickname != "Cool Display ✨" {
+			t.Errorf("Nickname = %q, want %q", got.Nickname, "Cool Display ✨")
+		}
+		if got.ID != 9876543210 {
+			t.Errorf("ID = %d, want 9876543210", got.ID)
+		}
+	})
+
+	t.Run("falls back to Nickname rather than numeric IdStr when DisplayId is empty", func(t *testing.T) {
+		got := protoUserToTikTokUser(&pb.User{
+			Id:       123456,
+			IdStr:    "123456",
+			Nickname: "Fallback Nick",
+		})
+		if got == nil {
+			t.Fatal("protoUserToTikTokUser returned nil")
+		}
+		if got.Username != "Fallback Nick" {
+			t.Errorf("Username = %q, want %q", got.Username, "Fallback Nick")
+		}
+	})
+}
+
+func TestMapChatEvent_PreservesSeparateUserFields(t *testing.T) {
+	ev := mapChatEvent(gotiktoklive.ChatEvent{
+		MessageID: 42,
+		Comment:   "hello chat",
+		User: &gotiktoklive.User{
+			ID:       7001234567890,
+			Username: "real.viewer_99",
+			Nickname: "Sarah ✨",
+		},
+	})
+	if ev == nil {
+		t.Fatal("mapChatEvent returned nil")
+	}
+	if ev.UserID != "7001234567890" {
+		t.Errorf("UserID = %q, want %q", ev.UserID, "7001234567890")
+	}
+	if ev.UserName != "real.viewer_99" {
+		t.Errorf("UserName = %q, want %q", ev.UserName, "real.viewer_99")
+	}
+	if ev.DisplayName != "Sarah ✨" {
+		t.Errorf("DisplayName = %q, want %q", ev.DisplayName, "Sarah ✨")
 	}
 }
 

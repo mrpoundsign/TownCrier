@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/steampoweredtaco/gotiktoklive"
+	"github.com/mrpoundsign/gotiktoklive"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 )

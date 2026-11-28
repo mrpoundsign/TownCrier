@@ -30,11 +30,8 @@ func ProfileURL(platformName, username, userID string) string {
 			return "https://kick.com/" + url.PathEscape(uid)
 		}
 	case "tiktok":
-		if cleanUser != "" {
+		if isValidTikTokHandle(cleanUser) {
 			return "https://www.tiktok.com/@" + url.PathEscape(cleanUser)
-		}
-		if uid != "" {
-			return "https://www.tiktok.com/@" + url.PathEscape(uid)
 		}
 	case "youtube":
 		// Canonical YouTube channel IDs begin with "UC" (typically 24 chars).
@@ -49,4 +46,25 @@ func ProfileURL(platformName, username, userID string) string {
 		}
 	}
 	return ""
+}
+
+// isValidTikTokHandle reports whether s looks like a real TikTok @handle
+// (ASCII letters, digits, underscores, or periods, with at least one non-digit).
+// Numeric user IDs and free-form display names (spaces/emojis) always 404 at /@<value>.
+func isValidTikTokHandle(s string) bool {
+	if s == "" {
+		return false
+	}
+	hasNonDigit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_', c == '.':
+			hasNonDigit = true
+		case c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	return hasNonDigit
 }

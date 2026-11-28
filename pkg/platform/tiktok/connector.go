@@ -14,8 +14,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/steampoweredtaco/gotiktoklive"
-	pb "github.com/steampoweredtaco/gotiktoklive/proto"
+	"github.com/mrpoundsign/gotiktoklive"
+	pb "github.com/mrpoundsign/gotiktoklive/proto"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -1119,10 +1119,10 @@ func protoUserToTikTokUser(u *pb.User) *gotiktoklive.User {
 	}
 	username := u.GetDisplayId()
 	if username == "" {
-		username = u.GetIdStr()
+		username = u.GetNickname()
 	}
 	if username == "" {
-		username = u.GetNickname()
+		username = u.GetIdStr()
 	}
 	out := &gotiktoklive.User{
 		ID:       u.GetId(),
