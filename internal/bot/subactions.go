@@ -162,6 +162,36 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		}
 		_ = e.bridge.Moderate(ctx, plat, sa.Operation, st.userID, target, msgID, sa.DurationSeconds, reason)
 
+	case "redemption_status":
+		if e.bridge.UpdateRedemptionStatus == nil {
+			return
+		}
+		plat := strings.TrimSpace(e.interpolate(sa.Platform, st))
+		if plat == "" {
+			plat = st.platform
+		}
+		if plat == "" {
+			plat = "twitch"
+		}
+		rewardID := strings.TrimSpace(e.interpolate(sa.RewardID, st))
+		if rewardID == "" {
+			rewardID = strings.TrimSpace(st.args["rewardId"])
+		}
+		redemptionID := strings.TrimSpace(e.interpolate(sa.RedemptionID, st))
+		if redemptionID == "" {
+			redemptionID = strings.TrimSpace(st.args["redemptionId"])
+		}
+		if redemptionID == "" {
+			redemptionID = strings.TrimSpace(st.replyID)
+		}
+		status := strings.ToUpper(strings.TrimSpace(sa.RedemptionStatus))
+		if status == "" {
+			status = "FULFILLED"
+		}
+		if err := e.bridge.UpdateRedemptionStatus(ctx, plat, rewardID, redemptionID, status); err != nil && e.bridge.Logf != nil {
+			e.bridge.Logf("Redemption status sub-action (%s) failed: %v", status, err)
+		}
+
 	case "set_var":
 		key := strings.TrimSpace(e.interpolate(sa.Key, st))
 		val := e.interpolate(sa.Value, st)

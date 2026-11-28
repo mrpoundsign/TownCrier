@@ -27,6 +27,7 @@ const (
 	EventKindCharityDonation EventKind = "charity_donation"
 	EventKindAnnouncement    EventKind = "announcement"
 	EventKindShare           EventKind = "share"
+	EventKindLike            EventKind = "like"
 )
 
 // EmoteSpan defines the location and metadata of an emote in a message text.
@@ -117,6 +118,9 @@ type Event struct {
 // Paid and stream notification events are never dropped for queue staleness (D30).
 func (e *Event) IsPaidOrEvent() bool {
 	if e == nil {
+		return false
+	}
+	if e.Kind == EventKindLike {
 		return false
 	}
 	if e.Kind != EventKindMessage {

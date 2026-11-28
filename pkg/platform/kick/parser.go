@@ -538,6 +538,7 @@ func parseKickGift(m map[string]any) *chat.Event {
 		Count:       amount,
 		UnitAmount:  1,
 		Amount:      float64(amount),
+		Currency:    "kicks",
 		ItemName:    giftName,
 		RewardTitle: giftName,
 		Text:        cleanText,

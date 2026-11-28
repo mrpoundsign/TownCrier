@@ -328,6 +328,52 @@ func (c *Connector) SendShoutout(ctx context.Context, targetUserID, targetLogin 
 	return err
 }
 
+// CustomReward represents a Twitch Channel Points custom reward configured on the broadcaster's channel.
+type CustomReward struct {
+	ID                  string `json:"id"`
+	Title               string `json:"title"`
+	Cost                int    `json:"cost"`
+	Prompt              string `json:"prompt"`
+	IsEnabled           bool   `json:"is_enabled"`
+	IsPaused            bool   `json:"is_paused"`
+	IsUserInputRequired bool   `json:"is_user_input_required"`
+}
+
+// ListCustomRewards fetches the broadcaster's Channel Points custom rewards via Helix GET /channel_points/custom_rewards.
+func (c *Connector) ListCustomRewards(ctx context.Context) ([]CustomReward, error) {
+	httpClient, helixBase, clientID, token, _, broadcasterID, err := c.resolveModContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	reqURL := fmt.Sprintf("%s/channel_points/custom_rewards?broadcaster_id=%s", helixBase, url.QueryEscape(broadcasterID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Client-Id", clientID)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("twitch list custom rewards status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var parsed struct {
+		Data []CustomReward `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&parsed); err != nil {
+		return nil, err
+	}
+	return parsed.Data, nil
+}
+
 // UpdateRedemptionStatus marks a Channel Points redemption as FULFILLED or CANCELED.
 func (c *Connector) UpdateRedemptionStatus(ctx context.Context, rewardID, redemptionID, status string) error {
 	cleanReward := strings.TrimSpace(rewardID)

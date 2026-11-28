@@ -119,6 +119,28 @@ func TestTwitchOutboundActionsWithBotAccount(t *testing.T) {
 		case r.Method == http.MethodPatch && r.URL.Path == "/channel_points/custom_rewards/redemptions":
 			w.WriteHeader(http.StatusOK)
 
+		case r.Method == http.MethodGet && r.URL.Path == "/channel_points/custom_rewards":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{
+						"id":                      "rew-1",
+						"title":                   "Hydrate",
+						"cost":                    500,
+						"prompt":                  "Drink water",
+						"is_enabled":              true,
+						"is_paused":               false,
+						"is_user_input_required":  false,
+					},
+					{
+						"id":                      "rew-2",
+						"title":                   "TTS Alert",
+						"cost":                    1000,
+						"is_enabled":              true,
+						"is_user_input_required":  true,
+					},
+				},
+			})
+
 		case r.Method == http.MethodPost && r.URL.Path == "/clips":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": []map[string]string{{"id": "ClipABC", "edit_url": "https://clips.twitch.tv/ClipABC/edit"}},
@@ -199,6 +221,14 @@ func TestTwitchOutboundActionsWithBotAccount(t *testing.T) {
 	require.NoError(t, conn.SendShoutout(ctx, "", "friendchan"))
 	require.NoError(t, conn.UpdateRedemptionStatus(ctx, "rew-1", "red-1", "FULFILLED"))
 
+	rewards, err := conn.ListCustomRewards(ctx)
+	require.NoError(t, err)
+	require.Len(t, rewards, 2)
+	require.Equal(t, "rew-1", rewards[0].ID)
+	require.Equal(t, "Hydrate", rewards[0].Title)
+	require.Equal(t, 500, rewards[0].Cost)
+	require.True(t, rewards[1].IsUserInputRequired)
+
 	clipURL, err := conn.CreateClip(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "https://clips.twitch.tv/ClipABC/edit", clipURL)
@@ -210,6 +240,7 @@ func TestTwitchOutboundActionsWithBotAccount(t *testing.T) {
 	require.Contains(t, calls, "POST /chat/messages")
 	require.Contains(t, calls, "POST /chat/announcements")
 	require.Contains(t, calls, "POST /chat/shoutouts")
+	require.Contains(t, calls, "GET /channel_points/custom_rewards")
 	require.Contains(t, calls, "PATCH /channel_points/custom_rewards/redemptions")
 	require.Contains(t, calls, "POST /clips")
 	require.Contains(t, calls, "POST /streams/markers")

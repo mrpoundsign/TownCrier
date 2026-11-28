@@ -88,6 +88,54 @@ type eventSubRedemptionEvent struct {
 	} `json:"reward"`
 }
 
+type eventSubAutoRedemptionEvent struct {
+	ID                   string `json:"id"`
+	BroadcasterUserID    string `json:"broadcaster_user_id"`
+	BroadcasterUserLogin string `json:"broadcaster_user_login"`
+	BroadcasterUserName  string `json:"broadcaster_user_name"`
+	UserID               string `json:"user_id"`
+	UserLogin            string `json:"user_login"`
+	UserName             string `json:"user_name"`
+	UserInput            string `json:"user_input"`
+	RedeemedAt           string `json:"redeemed_at"`
+	Message              *struct {
+		Text      string                    `json:"text"`
+		Fragments []eventSubMessageFragment `json:"fragments"`
+	} `json:"message"`
+	Reward struct {
+		Type          string `json:"type"`
+		ChannelPoints int    `json:"channel_points"`
+		Cost          int    `json:"cost"`
+		Emote         *struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"emote"`
+	} `json:"reward"`
+}
+
+type eventSubBitsUseEvent struct {
+	BroadcasterUserID    string `json:"broadcaster_user_id"`
+	BroadcasterUserLogin string `json:"broadcaster_user_login"`
+	BroadcasterUserName  string `json:"broadcaster_user_name"`
+	UserID               string `json:"user_id"`
+	UserLogin            string `json:"user_login"`
+	UserName             string `json:"user_name"`
+	Bits                 int    `json:"bits"`
+	Type                 string `json:"type"` // "cheer", "power_up", "combo"
+	Message              *struct {
+		Text      string                    `json:"text"`
+		Fragments []eventSubMessageFragment `json:"fragments"`
+	} `json:"message"`
+	PowerUp *struct {
+		Type            string `json:"type"` // "celebration", "gigantify_an_emote", "message_effect"
+		MessageEffectID string `json:"message_effect_id"`
+		Emote           *struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"emote"`
+	} `json:"power_up"`
+}
+
 type eventSubMessageFragment struct {
 	Type  string `json:"type"`
 	Text  string `json:"text"`
@@ -307,12 +355,18 @@ func ParseEventSubModeration(subType string, eventRaw json.RawMessage, fallbackC
 	return nil, nil
 }
 
-// ParseEventSubNotification parses a Twitch EventSub notification payload into a normalized chat.Event.
-func ParseEventSubNotification(subType string, msgID string, eventRaw json.RawMessage, fallbackChannel string) (*chat.Event, error) {
-	return parseEventSubNotificationWithCatalog(subType, msgID, eventRaw, fallbackChannel, nil)
+type eventSubParseOptions struct {
+	skipChatHighlighted       bool
+	skipChatPowerUp           bool
+	skipAutoRedemptionPowerUp bool
 }
 
-func parseEventSubNotificationWithCatalog(subType string, msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog) (*chat.Event, error) {
+// ParseEventSubNotification parses a Twitch EventSub notification payload into a normalized chat.Event.
+func ParseEventSubNotification(subType string, msgID string, eventRaw json.RawMessage, fallbackChannel string) (*chat.Event, error) {
+	return parseEventSubNotificationWithOptions(subType, msgID, eventRaw, fallbackChannel, nil, eventSubParseOptions{})
+}
+
+func parseEventSubNotificationWithOptions(subType string, msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog, opts eventSubParseOptions) (*chat.Event, error) {
 	switch subType {
 	case "channel.follow":
 		var fe eventSubFollowEvent
@@ -399,14 +453,209 @@ func parseEventSubNotificationWithCatalog(subType string, msgID string, eventRaw
 			RewardTitle: strings.TrimSpace(re.Reward.Title),
 		}, nil
 
+	case "channel.channel_points_automatic_reward_redemption.add":
+		return parseAutomaticRedemptionEvent(msgID, eventRaw, fallbackChannel, catalog, opts)
+
+	case "channel.bits.use":
+		return parseBitsUseEvent(msgID, eventRaw, fallbackChannel, catalog)
+
 	case "channel.chat.notification":
 		return parseChatNotificationEvent(msgID, eventRaw, fallbackChannel, catalog)
 
 	case "channel.chat.message":
-		return parseChatMessageEvent(msgID, eventRaw, fallbackChannel, catalog)
+		return parseChatMessageEventWithOptions(msgID, eventRaw, fallbackChannel, catalog, opts)
 	}
 
 	return nil, nil
+}
+
+func formatTwitchPowerUpOrRewardTitle(rawType string) string {
+	switch strings.ToLower(strings.TrimSpace(rawType)) {
+	case "celebration":
+		return "On-Screen Celebration"
+	case "gigantify_an_emote":
+		return "Gigantified Emote"
+	case "message_effect":
+		return "Message Effects"
+	case "combo":
+		return "Bits Combo"
+	case "send_highlighted_message":
+		return "Highlight My Message"
+	case "single_message_bypass_sub_mode":
+		return "Send a Message in Sub-Only Mode"
+	case "random_sub_emote_unlock":
+		return "Unlock a Random Sub Emote"
+	case "chosen_sub_emote_unlock":
+		return "Choose an Emote to Unlock"
+	case "chosen_modified_sub_emote_unlock":
+		return "Modify a Single Emote"
+	default:
+		clean := strings.TrimSpace(rawType)
+		if clean == "" {
+			return ""
+		}
+		parts := strings.Split(clean, "_")
+		for i, p := range parts {
+			if p == "" {
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(p)
+			parts[i] = string(unicode.ToUpper(r)) + strings.ToLower(p[size:])
+		}
+		return strings.Join(parts, " ")
+	}
+}
+
+func parseBitsUseEvent(msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog) (*chat.Event, error) {
+	var be eventSubBitsUseEvent
+	if err := json.Unmarshal(eventRaw, &be); err != nil {
+		return nil, fmt.Errorf("unmarshal channel.bits.use event: %w", err)
+	}
+	useType := strings.ToLower(strings.TrimSpace(be.Type))
+	// Regular cheers are emitted by channel.chat.message with full badges, emotes, and reply metadata.
+	if useType == "" || useType == "cheer" {
+		return nil, nil
+	}
+
+	userLogin := strings.ToLower(strings.TrimSpace(be.UserLogin))
+	displayName := strings.TrimSpace(be.UserName)
+	if displayName == "" {
+		displayName = userLogin
+	}
+	if userLogin == "" {
+		return nil, nil
+	}
+	ch := cleanChannelName(be.BroadcasterUserLogin)
+	if ch == "" {
+		ch = fallbackChannel
+	}
+
+	var name string
+	switch useType {
+	case "power_up":
+		if be.PowerUp != nil {
+			name = formatTwitchPowerUpOrRewardTitle(be.PowerUp.Type)
+		}
+		if name == "" {
+			name = "Bits Power-Up"
+		}
+	case "combo":
+		name = "Bits Combo"
+	default:
+		name = formatTwitchPowerUpOrRewardTitle(useType)
+		if name == "" {
+			name = "Bits Power-Up"
+		}
+	}
+
+	var text string
+	var emotes []chat.EmoteSpan
+	if be.Message != nil {
+		text = strings.TrimSpace(be.Message.Text)
+		emotes, _ = parseEventSubFragments(be.Message.Fragments, catalog)
+	}
+
+	id := strings.TrimSpace(msgID)
+	if id == "" {
+		id = fmt.Sprintf("twitch-bitsuse-%s-%d", userLogin, time.Now().UnixNano())
+	}
+
+	return &chat.Event{
+		ID:          id,
+		Platform:    "twitch",
+		Channel:     ch,
+		Kind:        chat.EventKindCheer,
+		Timestamp:   time.Now(),
+		UserID:      strings.TrimSpace(be.UserID),
+		UserName:    userLogin,
+		DisplayName: displayName,
+		Text:        text,
+		EmoteSpans:  emotes,
+		Amount:      float64(be.Bits),
+		UnitAmount:  1,
+		Currency:    "bits",
+		Count:       be.Bits,
+		ItemName:    name,
+		RewardTitle: name,
+	}, nil
+}
+
+func parseAutomaticRedemptionEvent(msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog, opts eventSubParseOptions) (*chat.Event, error) {
+	var ae eventSubAutoRedemptionEvent
+	if err := json.Unmarshal(eventRaw, &ae); err != nil {
+		return nil, fmt.Errorf("unmarshal automatic redemption event: %w", err)
+	}
+	rewardType := strings.ToLower(strings.TrimSpace(ae.Reward.Type))
+	cost := ae.Reward.ChannelPoints
+	if cost <= 0 {
+		cost = ae.Reward.Cost
+	}
+	if opts.skipAutoRedemptionPowerUp && cost == 0 {
+		switch rewardType {
+		case "celebration", "gigantify_an_emote", "message_effect":
+			// Bits Power-Ups are handled via channel.bits.use when active.
+			return nil, nil
+		}
+	}
+
+	userLogin := strings.ToLower(strings.TrimSpace(ae.UserLogin))
+	displayName := strings.TrimSpace(ae.UserName)
+	if displayName == "" {
+		displayName = userLogin
+	}
+	if userLogin == "" {
+		return nil, nil
+	}
+	ch := cleanChannelName(ae.BroadcasterUserLogin)
+	if ch == "" {
+		ch = fallbackChannel
+	}
+
+	ts := time.Now()
+	if ae.RedeemedAt != "" {
+		if parsed, err := time.Parse(time.RFC3339, ae.RedeemedAt); err == nil {
+			ts = parsed
+		}
+	}
+
+	title := formatTwitchPowerUpOrRewardTitle(rewardType)
+	if title == "" {
+		title = "Automatic Reward"
+	}
+	text := strings.TrimSpace(ae.UserInput)
+	var emotes []chat.EmoteSpan
+	if ae.Message != nil {
+		if text == "" {
+			text = strings.TrimSpace(ae.Message.Text)
+		}
+		emotes, _ = parseEventSubFragments(ae.Message.Fragments, catalog)
+	}
+
+	id := strings.TrimSpace(ae.ID)
+	if id == "" {
+		id = strings.TrimSpace(msgID)
+	}
+	if id == "" {
+		id = fmt.Sprintf("twitch-autoredemp-%s-%d", userLogin, ts.UnixNano())
+	}
+
+	return &chat.Event{
+		ID:          id,
+		Platform:    "twitch",
+		Channel:     ch,
+		Kind:        chat.EventKindRedemption,
+		Timestamp:   ts,
+		UserID:      strings.TrimSpace(ae.UserID),
+		UserName:    userLogin,
+		DisplayName: displayName,
+		Text:        text,
+		EmoteSpans:  emotes,
+		Amount:      float64(cost),
+		Currency:    "points",
+		ItemName:    title,
+		RewardID:    rewardType,
+		RewardTitle: title,
+	}, nil
 }
 
 func parseEventSubFragments(fragments []eventSubMessageFragment, catalog *CheermoteCatalog) ([]chat.EmoteSpan, []string) {
@@ -480,7 +729,7 @@ func parseEventSubFragments(fragments []eventSubMessageFragment, catalog *Cheerm
 	return emotes, mentions
 }
 
-func parseChatMessageEvent(msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog) (*chat.Event, error) {
+func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog, opts eventSubParseOptions) (*chat.Event, error) {
 	var me eventSubChatMessageEvent
 	if err := json.Unmarshal(eventRaw, &me); err != nil {
 		return nil, fmt.Errorf("unmarshal channel.chat.message event: %w", err)
@@ -573,12 +822,21 @@ func parseChatMessageEvent(msgID string, eventRaw json.RawMessage, fallbackChann
 	} else {
 		switch strings.ToLower(strings.TrimSpace(me.MessageType)) {
 		case "channel_points_highlighted":
+			if opts.skipChatHighlighted {
+				return nil, nil
+			}
 			kind = chat.EventKindRedemption
 			rewardTitle = "Highlight My Message"
 		case "power_ups_gigantified_emote":
+			if opts.skipChatPowerUp {
+				return nil, nil
+			}
 			kind = chat.EventKindRedemption
 			rewardTitle = "Gigantified Emote"
 		case "power_ups_message_effect":
+			if opts.skipChatPowerUp {
+				return nil, nil
+			}
 			kind = chat.EventKindRedemption
 			rewardTitle = "Message Effects"
 		}
@@ -1134,6 +1392,8 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 	}()
 
 	subscribed := false
+	var bitsUseSubscribed bool
+	var autoRedemptionSubscribed bool
 
 	for {
 		select {
@@ -1212,6 +1472,24 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 					log.Printf("[Twitch EventSub] Subscribed to channel point redemptions for #%s", channel)
 				}
 
+				if err := c.createEventSubSubscription(ctx, token, sessionID, "channel.channel_points_automatic_reward_redemption.add", "2", map[string]string{
+					"broadcaster_user_id": broadcasterID,
+				}); err != nil {
+					log.Printf("[Twitch EventSub] Failed to subscribe to automatic reward redemptions for #%s: %v", channel, err)
+				} else {
+					autoRedemptionSubscribed = true
+					log.Printf("[Twitch EventSub] Subscribed to automatic reward redemptions for #%s", channel)
+				}
+
+				if err := c.createEventSubSubscription(ctx, token, sessionID, "channel.bits.use", "1", map[string]string{
+					"broadcaster_user_id": broadcasterID,
+				}); err != nil {
+					log.Printf("[Twitch EventSub] Failed to subscribe to channel.bits.use for #%s: %v", channel, err)
+				} else {
+					bitsUseSubscribed = true
+					log.Printf("[Twitch EventSub] Subscribed to channel.bits.use for #%s", channel)
+				}
+
 				if err := c.createEventSubSubscription(ctx, token, sessionID, "channel.chat.notification", "1", map[string]string{
 					"broadcaster_user_id": broadcasterID,
 					"user_id":             moderatorID,
@@ -1286,7 +1564,11 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 				}
 				continue
 			}
-			ev, err := parseEventSubNotificationWithCatalog(subType, env.Metadata.MessageID, notif.Event, channel, c.cheermoteCatalog())
+			ev, err := parseEventSubNotificationWithOptions(subType, env.Metadata.MessageID, notif.Event, channel, c.cheermoteCatalog(), eventSubParseOptions{
+				skipChatHighlighted:       autoRedemptionSubscribed,
+				skipChatPowerUp:           bitsUseSubscribed,
+				skipAutoRedemptionPowerUp: bitsUseSubscribed,
+			})
 			if err != nil {
 				log.Printf("[Twitch EventSub] Error parsing %s notification: %v", subType, err)
 				continue

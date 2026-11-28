@@ -24,9 +24,10 @@ type HostBridge struct {
 	IsStreamLive     func() bool
 	SpeakTTS         func(text, voiceID string, speed float32, priority int, username string) error
 	PlaySound        func(path string) error
-	SendChat         func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error
-	Moderate         func(ctx context.Context, platform, action, userID, userName, messageID string, durationSec int, reason string) error
-	OverlayBroadcast func(pluginUUID, eventName, jsonPayload string)
+	SendChat               func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error
+	Moderate               func(ctx context.Context, platform, action, userID, userName, messageID string, durationSec int, reason string) error
+	UpdateRedemptionStatus func(ctx context.Context, platform, rewardID, redemptionID, status string) error
+	OverlayBroadcast       func(pluginUUID, eventName, jsonPayload string)
 	RunPluginAction  func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error)
 	GetOBSPassword   func() string
 	OnOBSStatus      func(st obs.ClientStatus)
@@ -302,12 +303,15 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 		if !matchPlatformTrigger(tr, ev) || strings.TrimSpace(tr.ActionID) == "" {
 			continue
 		}
-		if tr.CooldownSec > 0 && !e.cooldowns.allowAndStamp("trig:"+tr.ID, "", tr.CooldownSec, 0, now) {
+		if (tr.CooldownSec > 0 || tr.UserCooldownSec > 0) && !e.cooldowns.allowAndStamp("trig:"+tr.ID, userKey, tr.CooldownSec, tr.UserCooldownSec, now) {
 			continue
 		}
 		args := buildEventArgs(ev, ev.Text, strings.Fields(ev.Text))
 		args["triggerId"] = tr.ID
 		e.dispatchActionByID(cfg, tr.ActionID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
+		if tr.ConsumeTTS {
+			consumeTTS = true
+		}
 	}
 
 	return consumeTTS
@@ -613,6 +617,182 @@ func (e *Engine) RunActionByID(actionIDOrName string, args map[string]string, ru
 		}
 	}
 	return fmt.Errorf("bot action %q not found", actionIDOrName)
+}
+
+// TestTrigger synthesizes a realistic event matching tr and runs its bound action for UI testing.
+func (e *Engine) TestTrigger(tr config.BotTriggerDef) error {
+	cfg := e.currentBotConfig()
+	actionID := strings.TrimSpace(tr.ActionID)
+	if actionID == "" {
+		return errors.New("trigger has no bound action")
+	}
+	var found *config.BotActionDef
+	for i := range cfg.Actions {
+		if cfg.Actions[i].ID == actionID || strings.EqualFold(cfg.Actions[i].Name, actionID) {
+			cp := cfg.Actions[i]
+			found = &cp
+			break
+		}
+	}
+	if found == nil {
+		return fmt.Errorf("bound action %q not found", actionID)
+	}
+	if !found.Enabled {
+		return fmt.Errorf("bound action %q is disabled", found.Name)
+	}
+
+	src := strings.ToLower(strings.TrimSpace(tr.Source))
+	if src == "" {
+		src = "platform_event"
+	}
+
+	switch src {
+	case "plugin_trigger":
+		args := map[string]string{
+			"triggerId":   tr.EventKind,
+			"platform":    strings.TrimSpace(tr.Platform),
+			"user":        "tester",
+			"displayName": "Tester",
+			"userId":      "test-user-1",
+		}
+		e.dispatchActionByID(cfg, found.ID, args, args["platform"], args["userId"], "", "", false)
+		return nil
+	case "obs_event":
+		args := map[string]string{
+			"obsEvent":  tr.EventKind,
+			"triggerId": tr.ID,
+			"sceneName": "Main Scene",
+		}
+		e.dispatchActionByID(cfg, found.ID, args, "", "", "", "", false)
+		return nil
+	default:
+		ev := synthesizeTestTriggerEvent(tr)
+		args := buildEventArgs(ev, ev.Text, strings.Fields(ev.Text))
+		args["triggerId"] = tr.ID
+		e.dispatchActionByID(cfg, found.ID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
+		return nil
+	}
+}
+
+func synthesizeTestTriggerEvent(tr config.BotTriggerDef) *chat.Event {
+	plat := strings.ToLower(strings.TrimSpace(tr.Platform))
+	if plat == "" {
+		plat = "twitch"
+	}
+	kind := chat.EventKind(strings.ToLower(strings.TrimSpace(tr.EventKind)))
+	if kind == "" || kind == "any_paid" {
+		switch plat {
+		case "youtube":
+			kind = chat.EventKindSuperChat
+		case "kick", "tiktok":
+			kind = chat.EventKindGift
+		default:
+			kind = chat.EventKindCheer
+		}
+	}
+
+	amt := tr.MinAmount
+	if amt <= 0 {
+		switch kind {
+		case chat.EventKindCheer:
+			amt = 100
+		case chat.EventKindRedemption:
+			amt = 500
+		case chat.EventKindSuperChat, chat.EventKindSuperSticker, chat.EventKindCharityDonation:
+			amt = 10
+		case chat.EventKindGift:
+			amt = 100
+		case chat.EventKindRaid:
+			amt = 25
+		case chat.EventKindLike:
+			amt = 15
+		default:
+			amt = 1
+		}
+	}
+	if tr.MaxAmount > 0 && amt > tr.MaxAmount {
+		amt = tr.MaxAmount
+	}
+
+	item := strings.TrimSpace(tr.RewardFilter)
+	if item == "" {
+		switch kind {
+		case chat.EventKindRedemption:
+			item = "Hydrate"
+		case chat.EventKindGift:
+			switch plat {
+			case "tiktok":
+				item = "Rose"
+			case "youtube":
+				item = "Heart"
+			default:
+				item = "Kicks"
+			}
+		case chat.EventKindSuperSticker:
+			item = "Super Sticker"
+		}
+	}
+
+	ev := &chat.Event{
+		ID:          fmt.Sprintf("test-trig-%d", time.Now().UnixNano()),
+		Platform:    plat,
+		Channel:     "testchannel",
+		Kind:        kind,
+		Timestamp:   time.Now(),
+		UserID:      "test-user-1",
+		UserName:    "tester",
+		DisplayName: "Tester",
+		Text:        "Test trigger message",
+		Amount:      amt,
+		Count:       max(1, int(amt)),
+		RewardTitle: item,
+		ItemName:    item,
+	}
+
+	switch kind {
+	case chat.EventKindCheer:
+		ev.Currency = "bits"
+		ev.UnitAmount = 1
+	case chat.EventKindRedemption:
+		ev.Currency = "points"
+		ev.RewardID = "test-reward-id"
+	case chat.EventKindSuperChat, chat.EventKindSuperSticker, chat.EventKindCharityDonation:
+		ev.Currency = "USD"
+		ev.UnitAmount = amt
+		ev.Count = 1
+	case chat.EventKindGift:
+		switch plat {
+		case "tiktok":
+			ev.Currency = "Diamonds"
+			ev.Count = 1
+			ev.UnitAmount = amt
+		case "youtube":
+			ev.Currency = "Jewels"
+			ev.Count = 1
+			ev.UnitAmount = amt
+		default:
+			ev.Currency = "kicks"
+			ev.UnitAmount = 1
+		}
+	case chat.EventKindResub:
+		ev.Months = max(1, int(amt))
+		ev.Amount = 0
+		ev.SubTier = "Tier 1"
+	case chat.EventKindSub:
+		ev.Months = 1
+		ev.Amount = 0
+		ev.SubTier = "Tier 1"
+	case chat.EventKindGiftSub:
+		ev.Amount = 0
+		ev.SubTier = "Tier 1"
+	case chat.EventKindLike:
+		ev.Currency = "likes"
+		ev.UnitAmount = amt
+	case chat.EventKindFollow, chat.EventKindShare, chat.EventKindAnnouncement:
+		ev.Amount = 0
+		ev.Count = 0
+	}
+	return ev
 }
 
 func (e *Engine) dispatchActionByID(

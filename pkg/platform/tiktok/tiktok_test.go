@@ -648,6 +648,58 @@ func TestConnector_CheckLiveUser(t *testing.T) {
 	}
 }
 
+func TestGiftCatalogListAndLikeEventEmission(t *testing.T) {
+	cat := NewGiftCatalog()
+	cat.Register(GiftCatalogEntry{ID: 500, Name: "Galaxy", Diamonds: 1000})
+	cat.Register(GiftCatalogEntry{ID: 600, Name: "Alpha Gift", Diamonds: 10})
+
+	list := cat.List()
+	if len(list) < 4 {
+		t.Fatalf("expected >= 4 gifts in catalog, got %d", len(list))
+	}
+	if list[0].Name != "Alpha Gift" {
+		t.Fatalf("expected alphabetical sorting with Alpha Gift first, got %q", list[0].Name)
+	}
+
+	var mu sync.Mutex
+	var got []*chat.Event
+	c := NewConnector(func(ev *chat.Event) {
+		mu.Lock()
+		got = append(got, ev)
+		mu.Unlock()
+	}, nil)
+	c.mu.Lock()
+	c.username = "creator"
+	c.mu.Unlock()
+
+	likeUser := &gotiktoklive.User{ID: 42, Username: "liker", Nickname: "Liker"}
+	c.handleRawEventWithStats(gotiktoklive.LikeEvent{
+		MessageID:  777,
+		Likes:      15,
+		TotalLikes: 1200,
+		User:       likeUser,
+	}, nil)
+	// Likes <= 0 should not emit
+	c.handleRawEventWithStats(gotiktoklive.LikeEvent{
+		MessageID: 778,
+		Likes:     0,
+		User:      likeUser,
+	}, nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("expected 1 like event, got %d", len(got))
+	}
+	ev := got[0]
+	if ev.Kind != chat.EventKindLike || ev.Platform != "tiktok" || ev.Count != 15 || ev.Amount != 15 || ev.UnitAmount != 1200 || ev.Currency != "likes" {
+		t.Fatalf("unexpected like event: %+v", ev)
+	}
+	if ev.IsPaidOrEvent() {
+		t.Fatal("like event must not be treated as IsPaidOrEvent")
+	}
+}
+
 
 
 

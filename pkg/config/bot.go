@@ -55,16 +55,20 @@ type BotCommandDef struct {
 
 // BotTriggerDef binds a normalized stream, OBS, webhook, or plugin event to a BotActionDef.
 type BotTriggerDef struct {
-	ID           string  `json:"id"`
-	Name         string  `json:"name"`
-	Enabled      bool    `json:"enabled"`
-	Source       string  `json:"source"`               // "platform_event", "plugin_trigger", "obs_event", "hotkey"
-	EventKind    string  `json:"event_kind,omitempty"` // e.g. "follow", "sub", "cheer", "raid", "redemption", or plugin trigger_id
-	Platform     string  `json:"platform,omitempty"`   // empty = any platform
-	MinAmount    float64 `json:"min_amount,omitempty"`
-	RewardFilter string  `json:"reward_filter,omitempty"`
-	CooldownSec  int     `json:"cooldown_sec,omitempty"`
-	ActionID     string  `json:"action_id"`
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	Enabled         bool    `json:"enabled"`
+	Source          string  `json:"source"`               // "platform_event", "plugin_trigger", "obs_event", "hotkey"
+	EventKind       string  `json:"event_kind,omitempty"` // e.g. "follow", "sub", "cheer", "raid", "redemption", or plugin trigger_id
+	Platform        string  `json:"platform,omitempty"`   // empty = any platform
+	MinAmount       float64 `json:"min_amount,omitempty"`
+	MaxAmount       float64 `json:"max_amount,omitempty"`
+	RewardFilter    string  `json:"reward_filter,omitempty"`
+	ItemFilterMode  string  `json:"item_filter_mode,omitempty"` // "exact" (default, case-insensitive), "contains", "regex"
+	CooldownSec     int     `json:"cooldown_sec,omitempty"`
+	UserCooldownSec int     `json:"user_cooldown_sec,omitempty"`
+	ConsumeTTS      bool    `json:"consume_tts,omitempty"`
+	ActionID        string  `json:"action_id"`
 }
 
 // BotTimerDef runs an action periodically when interval/stream/chat-line thresholds are met.
@@ -124,6 +128,7 @@ type BotActionDef struct {
 //   - "overlay_broadcast": plugin_uuid, event_name, payload
 //   - "obs": obs_operation, scene, source, item_enabled, input, muted, text
 //   - "plugin_action": plugin_uuid, plugin_action_id, params
+//   - "redemption_status": platform, redemption_status ("FULFILLED"|"CANCELED"), reward_id, redemption_id
 type BotSubActionDef struct {
 	ID      string `json:"id"`
 	Kind    string `json:"kind"`
@@ -141,10 +146,13 @@ type BotSubActionDef struct {
 	SendAs         string  `json:"send_as,omitempty"` // "", "auto", "bot", "broadcaster"
 
 	// Moderation
-	Operation       string `json:"operation,omitempty"`
-	Target          string `json:"target,omitempty"`
-	DurationSeconds int    `json:"duration_seconds,omitempty"`
-	Reason          string `json:"reason,omitempty"`
+	Operation        string `json:"operation,omitempty"`
+	Target           string `json:"target,omitempty"`
+	DurationSeconds  int    `json:"duration_seconds,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	RedemptionStatus string `json:"redemption_status,omitempty"` // "FULFILLED" or "CANCELED"
+	RewardID         string `json:"reward_id,omitempty"`
+	RedemptionID     string `json:"redemption_id,omitempty"`
 
 	// Variables
 	Scope   string  `json:"scope,omitempty"`

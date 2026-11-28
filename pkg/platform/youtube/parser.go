@@ -1472,6 +1472,10 @@ func ParseDataAPILiveChatResponse(data []byte) (events []*chat.Event, modEvents 
 			})
 
 		case "newSponsorEvent":
+			var subTier string
+			if sn.NewSponsorDetails != nil {
+				subTier = strings.TrimSpace(sn.NewSponsorDetails.MemberLevelName)
+			}
 			events = append(events, &chat.Event{
 				ID:          item.ID,
 				Platform:    "youtube",
@@ -1481,17 +1485,19 @@ func ParseDataAPILiveChatResponse(data []byte) (events []*chat.Event, modEvents 
 				UserName:    author,
 				DisplayName: author,
 				Roles:       roles,
+				SubTier:     subTier,
 				Months:      1,
 			})
 
 		case "memberMilestoneChatEvent":
 			months := 1
-			var text string
+			var text, subTier string
 			if sn.MemberMilestoneChatDetails != nil {
 				if sn.MemberMilestoneChatDetails.MemberMonth > 0 {
 					months = sn.MemberMilestoneChatDetails.MemberMonth
 				}
 				text = strings.TrimSpace(sn.MemberMilestoneChatDetails.UserComment)
+				subTier = strings.TrimSpace(sn.MemberMilestoneChatDetails.MemberLevelName)
 			}
 			events = append(events, &chat.Event{
 				ID:          item.ID,
@@ -1502,14 +1508,19 @@ func ParseDataAPILiveChatResponse(data []byte) (events []*chat.Event, modEvents 
 				UserName:    author,
 				DisplayName: author,
 				Roles:       roles,
+				SubTier:     subTier,
 				Text:        text,
 				Months:      months,
 			})
 
 		case "membershipGiftingEvent":
 			count := 1
-			if sn.MembershipGiftingDetails != nil && sn.MembershipGiftingDetails.GiftMembershipsCount > 0 {
-				count = sn.MembershipGiftingDetails.GiftMembershipsCount
+			var subTier string
+			if sn.MembershipGiftingDetails != nil {
+				if sn.MembershipGiftingDetails.GiftMembershipsCount > 0 {
+					count = sn.MembershipGiftingDetails.GiftMembershipsCount
+				}
+				subTier = strings.TrimSpace(sn.MembershipGiftingDetails.GiftMembershipsLevel)
 			}
 			events = append(events, &chat.Event{
 				ID:          item.ID,
@@ -1520,13 +1531,15 @@ func ParseDataAPILiveChatResponse(data []byte) (events []*chat.Event, modEvents 
 				UserName:    author,
 				DisplayName: author,
 				Roles:       roles,
+				SubTier:     subTier,
 				Count:       count,
 			})
 
 		case "giftMembershipReceivedEvent":
-			var gifter string
+			var gifter, subTier string
 			if sn.GiftMembershipReceivedDetails != nil {
 				gifter = strings.TrimSpace(sn.GiftMembershipReceivedDetails.GifterChannelID)
+				subTier = strings.TrimSpace(sn.GiftMembershipReceivedDetails.MemberLevelName)
 			}
 			events = append(events, &chat.Event{
 				ID:          item.ID,
@@ -1537,6 +1550,7 @@ func ParseDataAPILiveChatResponse(data []byte) (events []*chat.Event, modEvents 
 				UserName:    author,
 				DisplayName: author,
 				Roles:       roles,
+				SubTier:     subTier,
 				Recipient:   gifter,
 				Count:       1,
 			})

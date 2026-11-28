@@ -1204,3 +1204,72 @@ func TestPluginOverlayStylesCloneAndRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBotTriggerAndRedemptionSubActionCloneAndRoundTrip(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Triggers = []BotTriggerDef{
+		{
+			ID:              "tr-1",
+			Name:            "Hydrate",
+			Enabled:         true,
+			Source:          "platform_event",
+			EventKind:       "redemption",
+			Platform:        "twitch",
+			MinAmount:       100,
+			MaxAmount:       500,
+			RewardFilter:    "Hydrate",
+			ItemFilterMode:  "contains",
+			CooldownSec:     15,
+			UserCooldownSec: 60,
+			ConsumeTTS:      true,
+			ActionID:        "act-1",
+		},
+	}
+	cfg.Bot.Actions = []BotActionDef{
+		{
+			ID:      "act-1",
+			Name:    "Handle Redemption",
+			Enabled: true,
+			SubActions: []BotSubActionDef{
+				{
+					ID:               "sa-1",
+					Kind:             "redemption_status",
+					Enabled:          true,
+					Platform:         "twitch",
+					RedemptionStatus: "CANCELED",
+					RewardID:         "rew-custom",
+					RedemptionID:     "%redemptionId%",
+				},
+			},
+		},
+	}
+
+	cloned := cfg.Clone()
+	cloned.Bot.Triggers[0].MaxAmount = 999
+	cloned.Bot.Triggers[0].ConsumeTTS = false
+	cloned.Bot.Actions[0].SubActions[0].RedemptionStatus = "FULFILLED"
+	if cfg.Bot.Triggers[0].MaxAmount != 500 || !cfg.Bot.Triggers[0].ConsumeTTS {
+		t.Fatal("expected Clone() to isolate Bot.Triggers")
+	}
+	if cfg.Bot.Actions[0].SubActions[0].RedemptionStatus != "CANCELED" {
+		t.Fatal("expected Clone() to isolate Bot.Actions.SubActions")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	tr := loaded.Bot.Triggers[0]
+	if tr.MinAmount != 100 || tr.MaxAmount != 500 || tr.ItemFilterMode != "contains" || tr.UserCooldownSec != 60 || !tr.ConsumeTTS {
+		t.Fatalf("unexpected round-tripped BotTriggerDef: %+v", tr)
+	}
+	sa := loaded.Bot.Actions[0].SubActions[0]
+	if sa.RedemptionStatus != "CANCELED" || sa.RewardID != "rew-custom" || sa.RedemptionID != "%redemptionId%" {
+		t.Fatalf("unexpected round-tripped BotSubActionDef: %+v", sa)
+	}
+}
+

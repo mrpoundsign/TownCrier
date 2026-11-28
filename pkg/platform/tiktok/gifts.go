@@ -1,7 +1,9 @@
 package tiktok
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,6 +119,40 @@ func (c *GiftCatalog) Lookup(id int64, name string) (GiftCatalogEntry, bool) {
 		}
 	}
 	return GiftCatalogEntry{}, false
+}
+
+// List returns a deduplicated snapshot of all cataloged TikTok gifts sorted alphabetically by name.
+func (c *GiftCatalog) List() []GiftCatalogEntry {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	out := make([]GiftCatalogEntry, 0, max(len(c.byID), len(c.byName)))
+	seenName := make(map[string]struct{}, len(c.byName))
+	for _, entry := range c.byID {
+		out = append(out, entry)
+		if entry.Name != "" {
+			seenName[strings.ToLower(entry.Name)] = struct{}{}
+		}
+	}
+	for lowerName, entry := range c.byName {
+		if _, exists := seenName[lowerName]; exists {
+			continue
+		}
+		out = append(out, entry)
+	}
+	c.mu.RUnlock()
+
+	slices.SortFunc(out, func(a, b GiftCatalogEntry) int {
+		if c := cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Diamonds, b.Diamonds); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return out
 }
 
 func firstNonEmptyURL(urls []string) string {

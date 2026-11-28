@@ -625,3 +625,171 @@ func TestEngineDeclaredGlobalSessionAndPerActionVariables(t *testing.T) {
 	sv, _ = st.GetGlobalVar("deaths", true)
 	require.Equal(t, "0", sv.Value)
 }
+
+func TestPlatformTriggersRangesFiltersCooldownsAndRedemptionStatus(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{
+			ID:              "tr-exact-bits",
+			Name:            "Exact 100 Bits",
+			Enabled:         true,
+			Source:          "platform_event",
+			EventKind:       "cheer",
+			Platform:        "twitch",
+			MinAmount:       100,
+			MaxAmount:       100,
+			UserCooldownSec: 60,
+			ConsumeTTS:      true,
+			ActionID:        "act-record",
+		},
+		{
+			ID:             "tr-powerup",
+			Name:           "Celebration Power-Up",
+			Enabled:        true,
+			Source:         "platform_event",
+			EventKind:      "cheer",
+			Platform:       "twitch",
+			RewardFilter:   "celebration",
+			ItemFilterMode: "contains",
+			ActionID:       "act-record",
+		},
+		{
+			ID:             "tr-tiktok-gift",
+			Name:           "TikTok Galaxy",
+			Enabled:        true,
+			Source:         "platform_event",
+			EventKind:      "gift",
+			Platform:       "tiktok",
+			RewardFilter:   "^galaxy|universe$",
+			ItemFilterMode: "regex",
+			MinAmount:      500,
+			MaxAmount:      2000,
+			ActionID:       "act-record",
+		},
+		{
+			ID:        "tr-any-paid",
+			Name:      "Any Paid",
+			Enabled:   true,
+			Source:    "platform_event",
+			EventKind: "any_paid",
+			MinAmount: 10,
+			ActionID:  "act-paid",
+		},
+		{
+			ID:         "tr-redemp-fulfill",
+			Name:       "Hydrate Redemption",
+			Enabled:    true,
+			Source:     "platform_event",
+			EventKind:  "redemption",
+			Platform:   "twitch",
+			RewardFilter: "Hydrate",
+			ConsumeTTS: true,
+			ActionID:   "act-fulfill",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-record",
+			Name:    "Record Event",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{ID: "r1", Kind: "set_var", Enabled: true, Scope: "global_ephemeral", Key: "last_hit", VarKind: "string", Value: "%kind%|%item%|%amount%|%currency%|%count%|%months%|%subTier%"},
+			},
+		},
+		{
+			ID:      "act-paid",
+			Name:    "Record Paid",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "p1", Kind: "inc_var", Enabled: true, Scope: "global_ephemeral", Key: "paid_hits", Delta: 1},
+			},
+		},
+		{
+			ID:      "act-fulfill",
+			Name:    "Fulfill Reward",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "f1", Kind: "redemption_status", Enabled: true, RedemptionStatus: "FULFILLED"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var fulfillCalls []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		UpdateRedemptionStatus: func(_ context.Context, platform, rewardID, redemptionID, status string) error {
+			mu.Lock()
+			fulfillCalls = append(fulfillCalls, platform+":"+rewardID+":"+redemptionID+":"+status)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. Exact 100 bits matches & consumes TTS, second call from same user hits UserCooldownSec while a different user succeeds
+	require.True(t, eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindCheer, UserID: "u1", UserName: "alice", Amount: 100, Count: 100, Currency: "bits"}))
+	require.False(t, eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindCheer, UserID: "u1", UserName: "alice", Amount: 100, Count: 100, Currency: "bits"}))
+	require.True(t, eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindCheer, UserID: "u2", UserName: "bob", Amount: 100, Count: 100, Currency: "bits"}))
+	// 101 bits does NOT match exact 100..100 trigger (does not consume TTS), though it increments any_paid
+	require.False(t, eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindCheer, UserID: "u3", UserName: "carol", Amount: 101, Count: 101, Currency: "bits"}))
+
+	// 2. Power-Up cheer with ItemName="On-Screen Celebration" matches contains "celebration"
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindCheer, UserID: "u4", UserName: "dan", Amount: 500, Count: 500, Currency: "bits", ItemName: "On-Screen Celebration", RewardTitle: "On-Screen Celebration"})
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("last_hit", true)
+		return ok && v.Value == "cheer|On-Screen Celebration|500|bits|500||"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// 3. TikTok regex + range filter
+	eng.OnEvent(&chat.Event{Platform: "tiktok", Kind: chat.EventKindGift, UserID: "u5", UserName: "eve", ItemName: "Galaxy", RewardTitle: "Galaxy", Amount: 1000, Count: 1, Currency: "Diamonds"})
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("last_hit", true)
+		return ok && v.Value == "gift|Galaxy|1000|Diamonds|1||"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// 4. Channel Point redemption triggers Fulfill sub-action with %rewardId% and %redemptionId% and consumes TTS
+	consumed := eng.OnEvent(&chat.Event{
+		ID:          "red-888",
+		Platform:    "twitch",
+		Kind:        chat.EventKindRedemption,
+		UserID:      "u6",
+		UserName:    "frank",
+		RewardID:    "rew-hydrate",
+		RewardTitle: "Hydrate",
+		Amount:      500,
+		Currency:    "points",
+	})
+	require.True(t, consumed)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(fulfillCalls) == 1 && fulfillCalls[0] == "twitch:rew-hydrate:red-888:FULFILLED"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// 5. any_paid fired for all 5 paid events above (100, 100, 100, 101, 500, 1000 = 6)
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("paid_hits", true)
+		return ok && v.Value == "6"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// 6. TestTrigger synthesizes event and runs bound action
+	require.NoError(t, eng.TestTrigger(cfg.Bot.Triggers[2]))
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("last_hit", true)
+		return ok && v.Value == "gift|^galaxy|universe$|500|Diamonds|1||"
+	}, 2*time.Second, 20*time.Millisecond)
+	require.NoError(t, eng.TestTrigger(cfg.Bot.Triggers[1]))
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("last_hit", true)
+		return ok && v.Value == "cheer|celebration|100|bits|100||"
+	}, 2*time.Second, 20*time.Millisecond)
+}

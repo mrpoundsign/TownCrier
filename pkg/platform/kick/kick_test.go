@@ -251,7 +251,7 @@ func TestParseKickFollowAndGiftEvents(t *testing.T) {
 	if err != nil || gEv == nil {
 		t.Fatalf("ParsePusherFrame(KicksGifted): err=%v ev=%v", err, gEv)
 	}
-	if gEv.Kind != chat.EventKindGift || gEv.DisplayName != "KickSupporter" || gEv.RewardTitle != "Sub Bomb" || gEv.Count != 250 || gEv.Amount != 250 || gEv.Text != "Great stream!" {
+	if gEv.Kind != chat.EventKindGift || gEv.DisplayName != "KickSupporter" || gEv.RewardTitle != "Sub Bomb" || gEv.Count != 250 || gEv.Amount != 250 || gEv.Currency != "kicks" || gEv.Text != "Great stream!" {
 		t.Errorf("unexpected gift event: %+v", gEv)
 	}
 

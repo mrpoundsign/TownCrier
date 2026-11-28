@@ -359,9 +359,10 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 					Username: username,
 				})
 			},
-			PlaySound: s.PlaySoundFile,
-			SendChat:  s.SendPlatformChat,
-			Moderate:  s.ModeratePlatformUser,
+			PlaySound:              s.PlaySoundFile,
+			SendChat:               s.SendPlatformChat,
+			Moderate:               s.ModeratePlatformUser,
+			UpdateRedemptionStatus: s.UpdatePlatformRedemptionStatus,
 			OverlayBroadcast: func(pluginUUID, eventName, jsonPayload string) {
 				if s.wsServer != nil {
 					s.wsServer.BroadcastPluginEvent(pluginUUID, eventName, jsonPayload)
@@ -3117,9 +3118,20 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		evCopy := *event
 		s.pluginMgr.DispatchStreamEventWithState(&evCopy, s.EffectiveStreamSessionID(), s.IsStreamLive())
 	}
+	if event.Kind == chat.EventKindLike {
+		likeEnabled := false
+		if pCfg, ok := cfg.Platforms[event.Platform]; ok && pCfg.Notifications != nil {
+			if notif, hasNotif := pCfg.Notifications[string(chat.EventKindLike)]; hasNotif && notif.Enabled {
+				likeEnabled = true
+			}
+		}
+		if !likeEnabled {
+			return nil
+		}
+	}
 	if consumedByBot {
-		log.Printf("[Session] Event consumed by bot command: user=%q text=%q", event.UserName, event.Text)
-		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBotCommand, "Handled and consumed by bot command"))
+		log.Printf("[Session] Event consumed by bot command or trigger: user=%q text=%q", event.UserName, event.Text)
+		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBotCommand, "Handled and consumed by bot command or trigger"))
 		return nil
 	}
 
@@ -3651,6 +3663,47 @@ func (s *Session) ModeratePlatformUser(ctx context.Context, platform, action, us
 	default:
 		return fmt.Errorf("unsupported moderation platform %q", platform)
 	}
+}
+
+// UpdatePlatformRedemptionStatus fulfills or cancels a Channel Points redemption on the target platform.
+func (s *Session) UpdatePlatformRedemptionStatus(ctx context.Context, platform, rewardID, redemptionID, status string) error {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		plat = "twitch"
+	}
+	switch plat {
+	case "twitch":
+		if s.twitchConnector == nil {
+			return errors.New("twitch connector unavailable")
+		}
+		return s.twitchConnector.UpdateRedemptionStatus(ctx, rewardID, redemptionID, status)
+	default:
+		return fmt.Errorf("redemption status update is not supported on platform %q", platform)
+	}
+}
+
+// ListTwitchCustomRewards fetches the broadcaster's Twitch Channel Points custom rewards when connected via OAuth.
+func (s *Session) ListTwitchCustomRewards(ctx context.Context) ([]twitch.CustomReward, error) {
+	if s.twitchConnector == nil {
+		return nil, errors.New("twitch connector unavailable")
+	}
+	return s.twitchConnector.ListCustomRewards(ctx)
+}
+
+// ListKickCustomRewards fetches Kick channel rewards when connected via OAuth.
+func (s *Session) ListKickCustomRewards(ctx context.Context) ([]kick.CustomReward, error) {
+	if s.kickConnector == nil {
+		return nil, errors.New("kick connector unavailable")
+	}
+	return s.kickConnector.ListCustomRewards(ctx)
+}
+
+// ListTikTokGifts returns a sorted snapshot of known and live room TikTok gifts.
+func (s *Session) ListTikTokGifts() []tiktok.GiftCatalogEntry {
+	if s.tiktokConnector == nil || s.tiktokConnector.Catalog() == nil {
+		return nil
+	}
+	return s.tiktokConnector.Catalog().List()
 }
 
 func (s *Session) getBotVarProto(req *pluginv1.GetVarRequest) (*pluginv1.ActionValue, bool, error) {
