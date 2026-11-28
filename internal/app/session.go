@@ -220,6 +220,9 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	)
 	s.twitchConnector.SetOAuthManager(s.twitchOAuth)
 	s.twitchConnector.SetBotOAuthManager(s.twitchBotOAuth)
+	s.twitchOAuth.AddOnAuthChange(func() {
+		s.RefreshTwitchOAuth()
+	})
 	s.twitchConnector.SetOnAutoModHold(s.HandleAutoModHold)
 	s.twitchConnector.SetOnStreamStateChange(func(live bool) {
 		ch := ""
@@ -556,8 +559,53 @@ func (s *Session) Start() error {
 	if s.botEngine != nil {
 		s.botEngine.Start()
 	}
+	s.startOAuthBackgroundRefresh()
 	syncConnectors(cfg, tw, yt, tt, kk)
 	return nil
+}
+
+func (s *Session) startOAuthBackgroundRefresh() {
+	s.mu.RLock()
+	tw := s.twitchOAuth
+	twBot := s.twitchBotOAuth
+	kk := s.kickOAuth
+	yt := s.youtubeOAuth
+	s.mu.RUnlock()
+
+	if tw != nil {
+		tw.StartBackgroundRefresh()
+	}
+	if twBot != nil {
+		twBot.StartBackgroundRefresh()
+	}
+	if kk != nil {
+		kk.StartBackgroundRefresh()
+	}
+	if yt != nil {
+		yt.StartBackgroundRefresh()
+	}
+}
+
+func (s *Session) stopOAuthBackgroundRefresh() {
+	s.mu.RLock()
+	tw := s.twitchOAuth
+	twBot := s.twitchBotOAuth
+	kk := s.kickOAuth
+	yt := s.youtubeOAuth
+	s.mu.RUnlock()
+
+	if tw != nil {
+		tw.StopBackgroundRefresh()
+	}
+	if twBot != nil {
+		twBot.StopBackgroundRefresh()
+	}
+	if kk != nil {
+		kk.StopBackgroundRefresh()
+	}
+	if yt != nil {
+		yt.StopBackgroundRefresh()
+	}
 }
 
 // Stop halts all active subsystems and transitions session to stopped state.
@@ -578,6 +626,7 @@ func (s *Session) Stop() error {
 	s.mu.Unlock()
 
 	s.stopIdleMonitor()
+	s.stopOAuthBackgroundRefresh()
 	if micMon != nil {
 		micMon.Stop()
 	}
@@ -629,6 +678,7 @@ func (s *Session) Close() error {
 	s.mu.Unlock()
 
 	s.stopIdleMonitor()
+	s.stopOAuthBackgroundRefresh()
 	if micMon != nil {
 		micMon.Stop()
 	}

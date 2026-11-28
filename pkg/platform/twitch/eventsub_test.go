@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -720,6 +721,231 @@ func TestEventSubDeduplicatesAutomaticRewardsAndPowerUps(t *testing.T) {
 	fallbackEvents := runDedupScenario(t, true)
 	if len(fallbackEvents) != 2 {
 		t.Fatalf("expected 2 fallback events when dedicated subscriptions fail, got %d", len(fallbackEvents))
+	}
+}
+
+func TestEventSub401RefreshesAndRetriesSubscriptions(t *testing.T) {
+	var refreshCount atomic.Int32
+	var subMu sync.Mutex
+	var authedSubs int
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		refreshCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(TokenResponse{
+			AccessToken:  "refreshed-access-token",
+			RefreshToken: "refreshed-refresh-token",
+			ExpiresIn:    3600,
+		})
+	})
+	mux.HandleFunc("/validate", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"user_id":"9999","login":"mrpoundsign"}`))
+	})
+	mux.HandleFunc("/helix/eventsub/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer refreshed-access-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"Unauthorized","status":401,"message":"Invalid OAuth token"}`))
+			return
+		}
+		subMu.Lock()
+		authedSubs++
+		subMu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"data":[{"id":"sub-1","status":"enabled"}]}`))
+	})
+	mux.Handle("/ws", websocket.Handler(func(conn *websocket.Conn) {
+		defer func() { _ = conn.Close() }()
+		_ = websocket.Message.Send(conn, `{"metadata":{"message_id":"w-1","message_type":"session_welcome"},"payload":{"session":{"id":"sess-1","keepalive_timeout_seconds":10}}}`)
+		time.Sleep(250 * time.Millisecond)
+	}))
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauthMgr := NewOAuthManager("cid", store)
+	oauthMgr.SetEndpoints(srv.URL+"/device", srv.URL+"/token")
+	_ = oauthMgr.SaveTokens(&TokenResponse{
+		AccessToken:  "stale-access-token",
+		RefreshToken: "refresh-1",
+		ExpiresIn:    3600,
+	})
+	_ = store.Set(SecretTwitchUserID, "9999")
+	_ = store.Set(SecretTwitchUserLogin, "mrpoundsign")
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauthMgr)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	conn.SetEventSubEndpoints(wsURL, srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+	conn.mu.Lock()
+	conn.running = true
+	conn.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	go func() {
+		_, _ = conn.connectAndStreamEventSub(ctx, wsURL, "mrpoundsign")
+	}()
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		subMu.Lock()
+		n := authedSubs
+		subMu.Unlock()
+		if n >= 13 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+
+	if refreshCount.Load() != 1 {
+		t.Fatalf("expected 1 token refresh on 401 subscription, got %d", refreshCount.Load())
+	}
+	subMu.Lock()
+	defer subMu.Unlock()
+	if authedSubs != 13 {
+		t.Fatalf("expected all 13 subscriptions to succeed after token refresh, got %d", authedSubs)
+	}
+}
+
+func TestEventSubKeepaliveReadDeadlineTriggersDisconnect(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/helix/eventsub/subscriptions", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"data":[{"id":"sub-1","status":"enabled"}]}`))
+	})
+	mux.Handle("/ws", websocket.Handler(func(conn *websocket.Conn) {
+		defer func() { _ = conn.Close() }()
+		_ = websocket.Message.Send(conn, `{"metadata":{"message_id":"w-1","message_type":"session_welcome"},"payload":{"session":{"id":"sess-1","keepalive_timeout_seconds":1}}}`)
+		// Stay silent past keepalive timeout + grace
+		time.Sleep(3 * time.Second)
+	}))
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauthMgr := NewOAuthManager("cid", store)
+	_ = oauthMgr.SaveTokens(&TokenResponse{AccessToken: "tok", RefreshToken: "ref", ExpiresIn: 3600})
+	_ = store.Set(SecretTwitchUserID, "9999")
+	_ = store.Set(SecretTwitchUserLogin, "mrpoundsign")
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauthMgr)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	conn.SetEventSubEndpoints(wsURL, srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+	conn.SetEventSubKeepaliveGrace(20 * time.Millisecond)
+	conn.mu.Lock()
+	conn.running = true
+	conn.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := conn.connectAndStreamEventSub(ctx, wsURL, "mrpoundsign")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected keepalive deadline error, got nil")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("expected read deadline error before context deadline, got ctx.Err()=%v err=%v", ctx.Err(), err)
+	}
+	if elapsed < 800*time.Millisecond {
+		t.Fatalf("expected deadline wait around ~1.02s, returned too fast in %v", elapsed)
+	}
+}
+
+func TestEventSubRevocationAuthorizationRevoked(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"Invalid refresh token"}`))
+	})
+	mux.HandleFunc("/helix/eventsub/subscriptions", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"data":[{"id":"sub-1","status":"enabled"}]}`))
+	})
+	mux.Handle("/ws", websocket.Handler(func(conn *websocket.Conn) {
+		defer func() { _ = conn.Close() }()
+		_ = websocket.Message.Send(conn, `{"metadata":{"message_id":"w-1","message_type":"session_welcome"},"payload":{"session":{"id":"sess-1","keepalive_timeout_seconds":10}}}`)
+		time.Sleep(40 * time.Millisecond)
+		_ = websocket.Message.Send(conn, `{"metadata":{"message_id":"r-1","message_type":"revocation"},"payload":{"subscription":{"id":"sub-1","type":"channel.chat.message","status":"authorization_revoked"}}}`)
+		time.Sleep(200 * time.Millisecond)
+	}))
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauthMgr := NewOAuthManager("cid", store)
+	oauthMgr.SetEndpoints(srv.URL+"/device", srv.URL+"/token")
+	_ = oauthMgr.SaveTokens(&TokenResponse{AccessToken: "tok", RefreshToken: "ref", ExpiresIn: 3600})
+	_ = store.Set(SecretTwitchUserID, "9999")
+	_ = store.Set(SecretTwitchUserLogin, "mrpoundsign")
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauthMgr)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	conn.SetEventSubEndpoints(wsURL, srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+	conn.mu.Lock()
+	conn.running = true
+	conn.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_, err := conn.connectAndStreamEventSub(ctx, wsURL, "mrpoundsign")
+	if err == nil || !strings.Contains(err.Error(), "authorization_revoked") {
+		t.Fatalf("expected authorization_revoked error, got %v", err)
+	}
+	if oauthMgr.HasToken() {
+		t.Fatal("expected tokens to be cleared after permanent revocation")
+	}
+}
+
+func TestCheckChannelLive401RefreshesAndRetries(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(TokenResponse{
+			AccessToken:  "fresh-tok",
+			RefreshToken: "fresh-ref",
+			ExpiresIn:    3600,
+		})
+	})
+	mux.HandleFunc("/helix/streams", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fresh-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"stream-123","type":"live"}]}`))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauthMgr := NewOAuthManager("cid", store)
+	oauthMgr.SetEndpoints(srv.URL+"/device", srv.URL+"/token")
+	_ = oauthMgr.SaveTokens(&TokenResponse{
+		AccessToken:  "expired-tok",
+		RefreshToken: "ref-1",
+		ExpiresIn:    3600,
+	})
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauthMgr)
+	conn.SetEventSubEndpoints("", srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+
+	live, err := conn.checkChannelLive(context.Background(), "mrpoundsign")
+	if err != nil || !live {
+		t.Fatalf("expected checkChannelLive to succeed after 401 refresh, got live=%v err=%v", live, err)
 	}
 }
 

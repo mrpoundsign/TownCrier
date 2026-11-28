@@ -38,19 +38,63 @@ func normalizeSendAs(sendAs string) string {
 	}
 }
 
-func (c *Connector) resolveWriteContextAs(ctx context.Context, sendAs string) (httpClient *http.Client, helixBase, clientID, token, senderID, broadcasterID string, usedBot bool, err error) {
+type helixContext struct {
+	httpClient    *http.Client
+	helixBase     string
+	clientID      string
+	token         string
+	actorID       string
+	broadcasterID string
+	oauth         *OAuthManager
+	usedBot       bool
+}
+
+func doHelixRequestWithRetry(
+	ctx context.Context,
+	httpClient *http.Client,
+	oauthMgr *OAuthManager,
+	token string,
+	buildReq func(tok string) (*http.Request, error),
+) (*http.Response, string, error) {
+	req, err := buildReq(token)
+	if err != nil {
+		return nil, token, err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, token, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && oauthMgr != nil {
+		newTok, refErr := oauthMgr.HandleUnauthorizedToken(ctx, token)
+		if refErr == nil && newTok != "" {
+			_ = resp.Body.Close()
+			retryReq, reqErr := buildReq(newTok)
+			if reqErr != nil {
+				return nil, newTok, reqErr
+			}
+			retryResp, retryErr := httpClient.Do(retryReq)
+			if retryErr != nil {
+				return nil, newTok, retryErr
+			}
+			return retryResp, newTok, nil
+		}
+	}
+	return resp, token, nil
+}
+
+func (c *Connector) resolveWriteContextAs(ctx context.Context, sendAs string) (helixContext, error) {
 	mode := normalizeSendAs(sendAs)
 
 	c.mu.Lock()
 	primary := c.oauth
 	bot := c.botOAuth
-	httpClient = c.httpClient
-	helixBase = strings.TrimRight(c.helixBaseURL, "/")
+	httpClient := c.httpClient
+	helixBase := strings.TrimRight(c.helixBaseURL, "/")
 	channel := c.channel
 	c.mu.Unlock()
 
 	if channel == "" {
-		return nil, "", "", "", "", "", false, errors.New("no active Twitch channel configured")
+		return helixContext{}, errors.New("no active Twitch channel configured")
 	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 10 * time.Second}
@@ -60,16 +104,17 @@ func (c *Connector) resolveWriteContextAs(ctx context.Context, sendAs string) (h
 	}
 
 	var activeOAuth *OAuthManager
+	usedBot := false
 	switch mode {
 	case "bot":
 		if bot == nil || !bot.HasToken() {
-			return nil, "", "", "", "", "", false, errors.New("secondary Twitch bot OAuth account not connected")
+			return helixContext{}, errors.New("secondary Twitch bot OAuth account not connected")
 		}
 		activeOAuth = bot
 		usedBot = true
 	case "broadcaster":
 		if primary == nil || !primary.HasToken() {
-			return nil, "", "", "", "", "", false, errors.New("broadcaster Twitch OAuth not connected")
+			return helixContext{}, errors.New("broadcaster Twitch OAuth not connected")
 		}
 		activeOAuth = primary
 	default: // "auto"
@@ -80,20 +125,21 @@ func (c *Connector) resolveWriteContextAs(ctx context.Context, sendAs string) (h
 		case primary != nil && primary.HasToken():
 			activeOAuth = primary
 		default:
-			return nil, "", "", "", "", "", false, errors.New("twitch OAuth not connected")
+			return helixContext{}, errors.New("twitch OAuth not connected")
 		}
 	}
 
-	token, err = activeOAuth.GetValidAccessToken(ctx)
+	token, err := activeOAuth.GetValidAccessToken(ctx)
 	if err != nil || token == "" {
-		return nil, "", "", "", "", "", usedBot, fmt.Errorf("twitch access token error: %w", err)
+		return helixContext{usedBot: usedBot}, fmt.Errorf("twitch access token error: %w", err)
 	}
-	clientID = activeOAuth.ClientID()
+	clientID := activeOAuth.ClientID()
 	if clientID == "" {
 		clientID = DefaultTwitchClientID
 	}
 
-	senderID, _, sErr := c.resolveUserIDFromToken(ctx, activeOAuth, token)
+	senderID, _, sErr := c.resolveUserIDFromToken(ctx, activeOAuth)
+	var broadcasterID string
 	if primary != nil && primary.HasToken() {
 		if pTok, pErr := primary.GetValidAccessToken(ctx); pErr == nil && pTok != "" {
 			if _, bID, bErr := c.resolveEventSubUserIDs(ctx, pTok, channel); bErr == nil && bID != "" {
@@ -107,16 +153,34 @@ func (c *Connector) resolveWriteContextAs(ctx context.Context, sendAs string) (h
 		}
 	}
 	if sErr == nil && senderID != "" && broadcasterID != "" {
-		return httpClient, helixBase, clientID, token, senderID, broadcasterID, usedBot, nil
+		return helixContext{
+			httpClient:    httpClient,
+			helixBase:     helixBase,
+			clientID:      clientID,
+			token:         token,
+			actorID:       senderID,
+			broadcasterID: broadcasterID,
+			oauth:         activeOAuth,
+			usedBot:       usedBot,
+		}, nil
 	}
 	senderID, broadcasterID, err = c.resolveEventSubUserIDs(ctx, token, channel)
 	if err != nil {
-		return nil, "", "", "", "", "", usedBot, err
+		return helixContext{usedBot: usedBot}, err
 	}
-	return httpClient, helixBase, clientID, token, senderID, broadcasterID, usedBot, nil
+	return helixContext{
+		httpClient:    httpClient,
+		helixBase:     helixBase,
+		clientID:      clientID,
+		token:         token,
+		actorID:       senderID,
+		broadcasterID: broadcasterID,
+		oauth:         activeOAuth,
+		usedBot:       usedBot,
+	}, nil
 }
 
-func (c *Connector) resolveUserIDFromToken(ctx context.Context, oauth *OAuthManager, _ string) (string, string, error) {
+func (c *Connector) resolveUserIDFromToken(ctx context.Context, oauth *OAuthManager) (string, string, error) {
 	if oauth != nil {
 		uid, login, _ := oauth.StoredUser()
 		if uid != "" {
@@ -128,27 +192,28 @@ func (c *Connector) resolveUserIDFromToken(ctx context.Context, oauth *OAuthMana
 	return "", "", errors.New("oauth manager nil")
 }
 
-func (c *Connector) resolveTwitchUserID(ctx context.Context, httpClient *http.Client, helixBase, clientID, token, userID, login string) (string, error) {
+func (c *Connector) resolveTwitchUserID(ctx context.Context, hctx helixContext, userID, login string) (string, string, error) {
 	cleanID := strings.TrimSpace(userID)
 	if cleanID != "" {
-		return cleanID, nil
+		return cleanID, hctx.token, nil
 	}
 	cleanLogin := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(login, "@")))
 	if cleanLogin == "" {
-		return "", errors.New("target user ID or username is required")
+		return "", hctx.token, errors.New("target user ID or username is required")
 	}
 
-	uURL := fmt.Sprintf("%s/users?login=%s", helixBase, url.QueryEscape(cleanLogin))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uURL, nil)
+	uURL := fmt.Sprintf("%s/users?login=%s", hctx.helixBase, url.QueryEscape(cleanLogin))
+	resp, updatedTok, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, uURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
 	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", clientID)
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return "", err
+		return "", updatedTok, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -159,9 +224,9 @@ func (c *Connector) resolveTwitchUserID(ctx context.Context, httpClient *http.Cl
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&uResp)
 	if resp.StatusCode == http.StatusOK && len(uResp.Data) > 0 && strings.TrimSpace(uResp.Data[0].ID) != "" {
-		return strings.TrimSpace(uResp.Data[0].ID), nil
+		return strings.TrimSpace(uResp.Data[0].ID), updatedTok, nil
 	}
-	return "", fmt.Errorf("could not resolve Twitch user ID for %q", cleanLogin)
+	return "", updatedTok, fmt.Errorf("could not resolve Twitch user ID for %q", cleanLogin)
 }
 
 // SendChatMessage sends a Twitch chat message via Helix POST /chat/messages (preferring bot account if connected).
@@ -180,14 +245,14 @@ func (c *Connector) SendChatMessageAs(ctx context.Context, text, replyParentMess
 	if msg == "" {
 		return errors.New("empty chat message")
 	}
-	httpClient, helixBase, clientID, token, senderID, broadcasterID, _, err := c.resolveWriteContextAs(ctx, sendAs)
+	hctx, err := c.resolveWriteContextAs(ctx, sendAs)
 	if err != nil {
 		return err
 	}
 
 	payload := map[string]string{
-		"broadcaster_id": broadcasterID,
-		"sender_id":      senderID,
+		"broadcaster_id": hctx.broadcasterID,
+		"sender_id":      hctx.actorID,
 		"message":        msg,
 	}
 	if rp := strings.TrimSpace(replyParentMessageID); rp != "" {
@@ -198,15 +263,16 @@ func (c *Connector) SendChatMessageAs(ctx context.Context, text, replyParentMess
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, helixBase+"/chat/messages", bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", clientID)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := httpClient.Do(req)
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, hctx.helixBase+"/chat/messages", bytes.NewReader(raw))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
@@ -233,9 +299,9 @@ func (c *Connector) SendAnnouncementAs(ctx context.Context, text, color, sendAs 
 	mode := normalizeSendAs(sendAs)
 
 	sendWith := func(targetMode string) (int, bool, error) {
-		httpClient, helixBase, clientID, token, moderatorID, broadcasterID, usedBot, err := c.resolveWriteContextAs(ctx, targetMode)
+		hctx, err := c.resolveWriteContextAs(ctx, targetMode)
 		if err != nil {
-			return 0, usedBot, err
+			return 0, hctx.usedBot, err
 		}
 
 		payload := map[string]string{"message": msg}
@@ -244,30 +310,31 @@ func (c *Connector) SendAnnouncementAs(ctx context.Context, text, color, sendAs 
 		}
 		raw, err := json.Marshal(payload)
 		if err != nil {
-			return 0, usedBot, err
+			return 0, hctx.usedBot, err
 		}
 
 		reqURL := fmt.Sprintf("%s/chat/announcements?broadcaster_id=%s&moderator_id=%s",
-			helixBase, url.QueryEscape(broadcasterID), url.QueryEscape(moderatorID))
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(raw))
+			hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(hctx.actorID))
+		resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(raw))
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Client-Id", hctx.clientID)
+			req.Header.Set("Content-Type", "application/json")
+			return req, nil
+		})
 		if err != nil {
-			return 0, usedBot, err
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Client-Id", clientID)
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			return 0, usedBot, err
+			return 0, hctx.usedBot, err
 		}
 		defer func() { _ = resp.Body.Close() }()
 
 		if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return resp.StatusCode, usedBot, fmt.Errorf("twitch send announcement status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			return resp.StatusCode, hctx.usedBot, fmt.Errorf("twitch send announcement status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
-		return resp.StatusCode, usedBot, nil
+		return resp.StatusCode, hctx.usedBot, nil
 	}
 
 	status, usedBot, err := sendWith(mode)
@@ -285,35 +352,37 @@ func (c *Connector) SendAnnouncementAs(ctx context.Context, text, color, sendAs 
 // SendShoutout sends a Twitch shoutout via Helix POST /chat/shoutouts (preferring bot account if connected, with automatic broadcaster fallback on 401/403).
 func (c *Connector) SendShoutout(ctx context.Context, targetUserID, targetLogin string) error {
 	sendWith := func(targetMode string) (int, bool, error) {
-		httpClient, helixBase, clientID, token, moderatorID, broadcasterID, usedBot, err := c.resolveWriteContextAs(ctx, targetMode)
+		hctx, err := c.resolveWriteContextAs(ctx, targetMode)
 		if err != nil {
-			return 0, usedBot, err
+			return 0, hctx.usedBot, err
 		}
-		toID, err := c.resolveTwitchUserID(ctx, httpClient, helixBase, clientID, token, targetUserID, targetLogin)
+		toID, updatedTok, err := c.resolveTwitchUserID(ctx, hctx, targetUserID, targetLogin)
 		if err != nil {
-			return 0, usedBot, err
+			return 0, hctx.usedBot, err
 		}
+		hctx.token = updatedTok
 
 		reqURL := fmt.Sprintf("%s/chat/shoutouts?from_broadcaster_id=%s&to_broadcaster_id=%s&moderator_id=%s",
-			helixBase, url.QueryEscape(broadcasterID), url.QueryEscape(toID), url.QueryEscape(moderatorID))
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
+			hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(toID), url.QueryEscape(hctx.actorID))
+		resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Client-Id", hctx.clientID)
+			return req, nil
+		})
 		if err != nil {
-			return 0, usedBot, err
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Client-Id", clientID)
-
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			return 0, usedBot, err
+			return 0, hctx.usedBot, err
 		}
 		defer func() { _ = resp.Body.Close() }()
 
 		if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return resp.StatusCode, usedBot, fmt.Errorf("twitch send shoutout status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			return resp.StatusCode, hctx.usedBot, fmt.Errorf("twitch send shoutout status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
-		return resp.StatusCode, usedBot, nil
+		return resp.StatusCode, hctx.usedBot, nil
 	}
 
 	status, usedBot, err := sendWith("auto")
@@ -341,20 +410,21 @@ type CustomReward struct {
 
 // ListCustomRewards fetches the broadcaster's Channel Points custom rewards via Helix GET /channel_points/custom_rewards.
 func (c *Connector) ListCustomRewards(ctx context.Context) ([]CustomReward, error) {
-	httpClient, helixBase, clientID, token, _, broadcasterID, err := c.resolveModContext(ctx)
+	hctx, err := c.resolveModContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	reqURL := fmt.Sprintf("%s/channel_points/custom_rewards?broadcaster_id=%s", helixBase, url.QueryEscape(broadcasterID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", clientID)
-
-	resp, err := httpClient.Do(req)
+	reqURL := fmt.Sprintf("%s/channel_points/custom_rewards?broadcaster_id=%s", hctx.helixBase, url.QueryEscape(hctx.broadcasterID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -386,7 +456,7 @@ func (c *Connector) UpdateRedemptionStatus(ctx context.Context, rewardID, redemp
 		return fmt.Errorf("invalid redemption status %q (must be FULFILLED or CANCELED)", status)
 	}
 
-	httpClient, helixBase, clientID, token, _, broadcasterID, err := c.resolveModContext(ctx)
+	hctx, err := c.resolveModContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -396,16 +466,17 @@ func (c *Connector) UpdateRedemptionStatus(ctx context.Context, rewardID, redemp
 		return err
 	}
 	reqURL := fmt.Sprintf("%s/channel_points/custom_rewards/redemptions?broadcaster_id=%s&reward_id=%s&id=%s",
-		helixBase, url.QueryEscape(broadcasterID), url.QueryEscape(cleanReward), url.QueryEscape(cleanRedemption))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, reqURL, bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", clientID)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := httpClient.Do(req)
+		hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(cleanReward), url.QueryEscape(cleanRedemption))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPatch, reqURL, bytes.NewReader(raw))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
@@ -420,19 +491,20 @@ func (c *Connector) UpdateRedemptionStatus(ctx context.Context, rewardID, redemp
 
 // CreateClip creates a clip of the active Twitch broadcast and returns its edit URL.
 func (c *Connector) CreateClip(ctx context.Context) (string, error) {
-	httpClient, helixBase, clientID, token, _, broadcasterID, err := c.resolveModContext(ctx)
+	hctx, err := c.resolveModContext(ctx)
 	if err != nil {
 		return "", err
 	}
-	reqURL := fmt.Sprintf("%s/clips?broadcaster_id=%s", helixBase, url.QueryEscape(broadcasterID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", clientID)
-
-	resp, err := httpClient.Do(req)
+	reqURL := fmt.Sprintf("%s/clips?broadcaster_id=%s", hctx.helixBase, url.QueryEscape(hctx.broadcasterID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
 	if err != nil {
 		return "", err
 	}
@@ -466,12 +538,12 @@ func (c *Connector) CreateClip(ctx context.Context) (string, error) {
 
 // CreateStreamMarker creates a Twitch stream marker with an optional description.
 func (c *Connector) CreateStreamMarker(ctx context.Context, description string) error {
-	httpClient, helixBase, clientID, token, _, broadcasterID, err := c.resolveModContext(ctx)
+	hctx, err := c.resolveModContext(ctx)
 	if err != nil {
 		return err
 	}
 	payload := map[string]string{
-		"user_id": broadcasterID,
+		"user_id": hctx.broadcasterID,
 	}
 	if d := strings.TrimSpace(description); d != "" {
 		payload["description"] = d
@@ -481,15 +553,16 @@ func (c *Connector) CreateStreamMarker(ctx context.Context, description string) 
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, helixBase+"/streams/markers", bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", clientID)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := httpClient.Do(req)
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, hctx.helixBase+"/streams/markers", bytes.NewReader(raw))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
@@ -504,7 +577,7 @@ func (c *Connector) CreateStreamMarker(ctx context.Context, description string) 
 
 // ModifyChannelInfo updates Twitch channel title, category (game_id), or tags via Helix PATCH /channels.
 func (c *Connector) ModifyChannelInfo(ctx context.Context, title, categoryID string, tags []string) error {
-	httpClient, helixBase, clientID, token, _, broadcasterID, err := c.resolveModContext(ctx)
+	hctx, err := c.resolveModContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -526,16 +599,17 @@ func (c *Connector) ModifyChannelInfo(ctx context.Context, title, categoryID str
 	if err != nil {
 		return err
 	}
-	reqURL := fmt.Sprintf("%s/channels?broadcaster_id=%s", helixBase, url.QueryEscape(broadcasterID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, reqURL, bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", clientID)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := httpClient.Do(req)
+	reqURL := fmt.Sprintf("%s/channels?broadcaster_id=%s", hctx.helixBase, url.QueryEscape(hctx.broadcasterID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPatch, reqURL, bytes.NewReader(raw))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
@@ -550,24 +624,27 @@ func (c *Connector) ModifyChannelInfo(ctx context.Context, title, categoryID str
 
 // UnbanUser removes a ban or timeout for a Twitch user via Helix DELETE /moderation/bans.
 func (c *Connector) UnbanUser(ctx context.Context, targetUserID, targetLogin string) error {
-	httpClient, helixBase, clientID, token, moderatorID, broadcasterID, err := c.resolveModContext(ctx)
+	hctx, err := c.resolveModContext(ctx)
 	if err != nil {
 		return err
 	}
-	targetID, err := c.resolveTwitchUserID(ctx, httpClient, helixBase, clientID, token, targetUserID, targetLogin)
+	targetID, updatedTok, err := c.resolveTwitchUserID(ctx, hctx, targetUserID, targetLogin)
 	if err != nil {
 		return err
 	}
-	reqURL := fmt.Sprintf("%s/moderation/bans?broadcaster_id=%s&moderator_id=%s&user_id=%s",
-		helixBase, url.QueryEscape(broadcasterID), url.QueryEscape(moderatorID), url.QueryEscape(targetID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, reqURL, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", clientID)
+	hctx.token = updatedTok
 
-	resp, err := httpClient.Do(req)
+	reqURL := fmt.Sprintf("%s/moderation/bans?broadcaster_id=%s&moderator_id=%s&user_id=%s",
+		hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(hctx.actorID), url.QueryEscape(targetID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, reqURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}

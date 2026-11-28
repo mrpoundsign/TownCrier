@@ -50,10 +50,11 @@ type Connector struct {
 	checkLiveFn      func(ctx context.Context, channel string) (bool, error)
 	oauth            *OAuthManager
 	botOAuth         *OAuthManager
-	eventSubCancel   context.CancelFunc
-	eventSubConn     *websocket.Conn
-	eventSubWSURL    string
-	helixBaseURL     string
+	eventSubCancel         context.CancelFunc
+	eventSubConn           *websocket.Conn
+	eventSubWSURL          string
+	eventSubKeepaliveGrace time.Duration
+	helixBaseURL           string
 	oauthValidateURL string
 	httpClient       *http.Client
 	cheermotes       *CheermoteCatalog
@@ -243,6 +244,15 @@ func (c *Connector) SetEventSubEndpoints(wsURL, helixBaseURL, validateURL string
 	}
 	if httpClient != nil {
 		c.httpClient = httpClient
+	}
+}
+
+// SetEventSubKeepaliveGrace overrides the extra grace period added to Twitch EventSub keepalive_timeout_seconds (used in tests).
+func (c *Connector) SetEventSubKeepaliveGrace(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if d > 0 {
+		c.eventSubKeepaliveGrace = d
 	}
 }
 

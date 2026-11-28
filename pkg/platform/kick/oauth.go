@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mrpoundsign/TownCrier/pkg/platform/oauth"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
 
@@ -38,6 +39,9 @@ const (
 	defaultKickTokenURL  = "https://id.kick.com/oauth/token"
 	defaultKickRevokeURL = "https://id.kick.com/oauth/revoke"
 	secretKeyKickOAuth   = "kick_oauth_token"
+
+	kickRefreshMargin = 15 * time.Minute
+	kickCheckInterval = 5 * time.Minute
 )
 
 // DefaultKickClientSecret returns TownCrier's Kick OAuth 2.1 Client Secret.
@@ -69,7 +73,7 @@ type OAuthManager struct {
 	redirectPort int
 	httpClient   *http.Client
 	secrets      secrets.Store
-	onAuthChange func()
+	lifecycle    *oauth.TokenManager
 }
 
 // NewOAuthManager creates a new Kick OAuthManager backed by the given secret store.
@@ -82,7 +86,7 @@ func NewOAuthManager(clientID, clientSecret string, store secrets.Store) *OAuthM
 	if csec == "" {
 		csec = DefaultKickClientSecret()
 	}
-	return &OAuthManager{
+	m := &OAuthManager{
 		clientID:     cid,
 		clientSecret: csec,
 		authURL:      defaultKickAuthURL,
@@ -94,6 +98,157 @@ func NewOAuthManager(clientID, clientSecret string, store secrets.Store) *OAuthM
 			Timeout: 15 * time.Second,
 		},
 		secrets: store,
+	}
+	m.lifecycle = oauth.NewTokenManager(oauth.Config{
+		Name:          "Kick",
+		RefreshMargin: kickRefreshMargin,
+		CheckInterval: kickCheckInterval,
+		Load:          m.loadLifecycleToken,
+		Clear:         m.clearStoredTokenOnly,
+		Refresh:       m.refreshLifecycleToken,
+	})
+	return m
+}
+
+func (m *OAuthManager) loadLifecycleToken() (oauth.Token, error) {
+	tok, err := m.LoadToken()
+	if err != nil {
+		return oauth.Token{}, err
+	}
+	return oauth.Token{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		ExpiresAt:    tok.ExpiresAt,
+	}, nil
+}
+
+func (m *OAuthManager) clearStoredTokenOnly() error {
+	m.mu.Lock()
+	store := m.secrets
+	m.mu.Unlock()
+	if store == nil {
+		return nil
+	}
+	return store.Delete(secretKeyKickOAuth)
+}
+
+func (m *OAuthManager) refreshLifecycleToken(ctx context.Context, refreshToken string) (oauth.Token, error) {
+	m.mu.Lock()
+	clientID := m.clientID
+	clientSecret := m.clientSecret
+	tokenURL := m.tokenURL
+	httpClient := m.httpClient
+	m.mu.Unlock()
+
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
+
+	form := url.Values{}
+	form.Set("client_id", clientID)
+	if clientSecret != "" {
+		form.Set("client_secret", clientSecret)
+	}
+	form.Set("refresh_token", refreshToken)
+	form.Set("grant_type", "refresh_token")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return oauth.Token{}, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return oauth.Token{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return oauth.Token{}, err
+	}
+
+	var tr kickTokenResponse
+	if err := json.Unmarshal(body, &tr); err != nil {
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+			return oauth.Token{}, &oauth.PermanentAuthError{
+				StatusCode: resp.StatusCode,
+				Message:    "invalid token response",
+				Err:        err,
+			}
+		}
+		return oauth.Token{}, fmt.Errorf("decode kick token response (HTTP %d): %w", resp.StatusCode, err)
+	}
+	if resp.StatusCode != http.StatusOK || tr.AccessToken == "" {
+		msg := tr.Error
+		if tr.ErrorDescription != "" {
+			if msg != "" {
+				msg += " (" + tr.ErrorDescription + ")"
+			} else {
+				msg = tr.ErrorDescription
+			}
+		}
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || strings.EqualFold(tr.Error, "invalid_grant") {
+			return oauth.Token{}, &oauth.PermanentAuthError{
+				StatusCode: resp.StatusCode,
+				Message:    msg,
+			}
+		}
+		if msg != "" {
+			return oauth.Token{}, fmt.Errorf("kick token refresh failed: %s", msg)
+		}
+		return oauth.Token{}, fmt.Errorf("kick token refresh HTTP %d", resp.StatusCode)
+	}
+
+	newRefresh := tr.RefreshToken
+	if newRefresh == "" {
+		newRefresh = refreshToken
+	}
+	expiresIn := tr.ExpiresIn
+	if expiresIn <= 0 {
+		expiresIn = 3600
+	}
+
+	prevTok, _ := m.LoadToken()
+	tok := &TokenData{
+		AccessToken:  tr.AccessToken,
+		RefreshToken: newRefresh,
+		TokenType:    tr.TokenType,
+		Scope:        tr.Scope,
+		ExpiresAt:    time.Now().Add(time.Duration(expiresIn) * time.Second),
+	}
+	if prevTok != nil {
+		tok.BroadcasterUserID = prevTok.BroadcasterUserID
+		tok.Slug = prevTok.Slug
+		tok.Username = prevTok.Username
+	}
+	if err := m.SaveToken(tok); err != nil {
+		return oauth.Token{}, err
+	}
+	return oauth.Token{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		ExpiresAt:    tok.ExpiresAt,
+	}, nil
+}
+
+// TokenManager returns the shared OAuth token lifecycle manager.
+func (m *OAuthManager) TokenManager() *oauth.TokenManager {
+	return m.lifecycle
+}
+
+// StartBackgroundRefresh starts proactive background token refresh.
+func (m *OAuthManager) StartBackgroundRefresh() {
+	if m.lifecycle != nil {
+		m.lifecycle.StartBackgroundRefresh()
+	}
+}
+
+// StopBackgroundRefresh stops the background refresh loop.
+func (m *OAuthManager) StopBackgroundRefresh() {
+	if m.lifecycle != nil {
+		m.lifecycle.StopBackgroundRefresh()
 	}
 }
 
@@ -136,26 +291,23 @@ func (m *OAuthManager) SetHTTPClient(client *http.Client) {
 	}
 }
 
-// SetOnAuthChange registers a callback invoked whenever OAuth token state changes (e.g., revoked or disconnected).
+// SetOnAuthChange registers a primary UI callback invoked whenever OAuth token state changes (e.g., revoked or disconnected).
 func (m *OAuthManager) SetOnAuthChange(fn func()) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.onAuthChange = fn
+	if m.lifecycle != nil {
+		m.lifecycle.SetOnAuthChange(fn)
+	}
 }
 
-func (m *OAuthManager) notifyAuthChange() {
-	m.mu.Lock()
-	fn := m.onAuthChange
-	m.mu.Unlock()
-	if fn != nil {
-		fn()
+// AddOnAuthChange appends an additional internal callback invoked whenever OAuth token state changes.
+func (m *OAuthManager) AddOnAuthChange(fn func()) {
+	if m.lifecycle != nil {
+		m.lifecycle.AddOnAuthChange(fn)
 	}
 }
 
 // HasToken reports whether a Kick OAuth token is currently stored in the secret store.
 func (m *OAuthManager) HasToken() bool {
-	tok, err := m.LoadToken()
-	return err == nil && tok != nil && (tok.AccessToken != "" || tok.RefreshToken != "")
+	return m.lifecycle.HasToken()
 }
 
 // LoadToken retrieves the stored Kick TokenData from the secret store.
@@ -199,57 +351,25 @@ func (m *OAuthManager) SaveToken(tok *TokenData) error {
 
 // Disconnect removes any stored Kick OAuth token from the secret store and notifies UI listeners.
 func (m *OAuthManager) Disconnect() error {
-	m.mu.Lock()
-	store := m.secrets
-	m.mu.Unlock()
-
-	if store == nil {
-		return nil
-	}
-	err := store.Delete(secretKeyKickOAuth)
-	m.notifyAuthChange()
-	return err
+	return m.lifecycle.Clear()
 }
 
 // HandleUnauthorized is called when a Kick Public API v1 request receives HTTP 401 Unauthorized.
-// It attempts a single token refresh if a refresh token is stored; if refresh fails or is unavailable,
-// it disconnects the invalid token and notifies UI listeners.
+// It attempts a single serialized token refresh if a refresh token is stored; only permanent OAuth rejections
+// disconnect the stored token, while transient errors preserve it.
 func (m *OAuthManager) HandleUnauthorized(ctx context.Context) (string, error) {
-	tok, err := m.LoadToken()
-	if err != nil || tok == nil {
-		_ = m.Disconnect()
-		return "", errors.New("kick oauth token unauthorized and disconnected")
-	}
-	if strings.TrimSpace(tok.RefreshToken) != "" {
-		if refreshed, refErr := m.RefreshToken(ctx, tok.RefreshToken); refErr == nil && refreshed != nil && refreshed.AccessToken != "" {
-			return refreshed.AccessToken, nil
-		}
-	}
-	_ = m.Disconnect()
-	return "", errors.New("kick oauth session expired or revoked; disconnected")
+	return m.lifecycle.HandleUnauthorized(ctx, "")
 }
 
-// GetValidAccessToken returns a valid access token, automatically refreshing via the refresh token if expired.
-func (m *OAuthManager) GetValidAccessToken(ctx context.Context) (string, error) {
-	tok, err := m.LoadToken()
-	if err != nil {
-		return "", err
-	}
-	if tok.AccessToken != "" && (tok.ExpiresAt.IsZero() || time.Until(tok.ExpiresAt) > 2*time.Minute) {
-		return tok.AccessToken, nil
-	}
-	if strings.TrimSpace(tok.RefreshToken) == "" {
-		if tok.AccessToken != "" {
-			return tok.AccessToken, nil
-		}
-		return "", errors.New("kick oauth token expired and no refresh token available")
-	}
+// HandleUnauthorizedToken handles an HTTP 401 for failedToken, skipping duplicate refreshes
+// if another caller already rotated away from failedToken.
+func (m *OAuthManager) HandleUnauthorizedToken(ctx context.Context, failedToken string) (string, error) {
+	return m.lifecycle.HandleUnauthorized(ctx, failedToken)
+}
 
-	refreshed, err := m.RefreshToken(ctx, tok.RefreshToken)
-	if err != nil {
-		return "", err
-	}
-	return refreshed.AccessToken, nil
+// GetValidAccessToken returns a valid access token, automatically refreshing via the refresh token if expired or expiring soon.
+func (m *OAuthManager) GetValidAccessToken(ctx context.Context) (string, error) {
+	return m.lifecycle.GetValidAccessToken(ctx)
 }
 
 type kickTokenResponse struct {
@@ -264,79 +384,18 @@ type kickTokenResponse struct {
 
 // RefreshToken exchanges a Kick OAuth 2.1 refresh token for a new access token and persists it.
 func (m *OAuthManager) RefreshToken(ctx context.Context, refreshToken string) (*TokenData, error) {
-	m.mu.Lock()
-	clientID := m.clientID
-	clientSecret := m.clientSecret
-	tokenURL := m.tokenURL
-	httpClient := m.httpClient
-	m.mu.Unlock()
-
-	form := url.Values{}
-	form.Set("client_id", clientID)
-	if clientSecret != "" {
-		form.Set("client_secret", clientSecret)
-	}
-	form.Set("refresh_token", refreshToken)
-	form.Set("grant_type", "refresh_token")
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	tok, err := m.lifecycle.RefreshWithToken(ctx, refreshToken)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
+	if loaded, loadErr := m.LoadToken(); loadErr == nil && loaded != nil {
+		return loaded, nil
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return nil, err
-	}
-
-	var tr kickTokenResponse
-	if err := json.Unmarshal(body, &tr); err != nil {
-		return nil, fmt.Errorf("decode kick token response (HTTP %d): %w", resp.StatusCode, err)
-	}
-	if resp.StatusCode != http.StatusOK || tr.AccessToken == "" {
-		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || strings.EqualFold(tr.Error, "invalid_grant") {
-			_ = m.Disconnect()
-		}
-		if tr.ErrorDescription != "" {
-			return nil, fmt.Errorf("kick token refresh failed: %s (%s)", tr.Error, tr.ErrorDescription)
-		}
-		if tr.Error != "" {
-			return nil, fmt.Errorf("kick token refresh failed: %s", tr.Error)
-		}
-		return nil, fmt.Errorf("kick token refresh HTTP %d", resp.StatusCode)
-	}
-
-	newRefresh := tr.RefreshToken
-	if newRefresh == "" {
-		newRefresh = refreshToken
-	}
-	expiresIn := tr.ExpiresIn
-	if expiresIn <= 0 {
-		expiresIn = 3600
-	}
-
-	prevTok, _ := m.LoadToken()
-	tok := &TokenData{
-		AccessToken:  tr.AccessToken,
-		RefreshToken: newRefresh,
-		TokenType:    tr.TokenType,
-		Scope:        tr.Scope,
-		ExpiresAt:    time.Now().Add(time.Duration(expiresIn) * time.Second),
-	}
-	if prevTok != nil {
-		tok.BroadcasterUserID = prevTok.BroadcasterUserID
-		tok.Slug = prevTok.Slug
-		tok.Username = prevTok.Username
-	}
-	_ = m.SaveToken(tok)
-	return tok, nil
+	return &TokenData{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		ExpiresAt:    tok.ExpiresAt,
+	}, nil
 }
 
 // GeneratePKCE creates a cryptographic S256 PKCE code_verifier and code_challenge pair.
@@ -574,21 +633,34 @@ func (m *OAuthManager) FetchAuthenticatedChannel(ctx context.Context) (broadcast
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBase+"/channels", nil)
+	doRequest := func(tok string) (*http.Response, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, apiBase+"/channels", nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", "application/json")
+		return httpClient.Do(req)
+	}
+
+	resp, err := doRequest(token)
 	if err != nil {
 		return 0, "", false, err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return 0, "", false, err
+	if resp.StatusCode == http.StatusUnauthorized {
+		_ = resp.Body.Close()
+		newTok, refErr := m.HandleUnauthorizedToken(ctx, token)
+		if refErr != nil || newTok == "" {
+			return 0, "", false, errors.New("kick /public/v1/channels HTTP 401 unauthorized")
+		}
+		resp, err = doRequest(newTok)
+		if err != nil {
+			return 0, "", false, err
+		}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		_, _ = m.HandleUnauthorized(ctx)
 		return 0, "", false, errors.New("kick /public/v1/channels HTTP 401 unauthorized")
 	}
 	if resp.StatusCode != http.StatusOK {

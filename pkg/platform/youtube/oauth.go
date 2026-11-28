@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mrpoundsign/TownCrier/pkg/platform/oauth"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
 
@@ -32,6 +33,9 @@ const (
 	secretKeyYouTubeOAuth    = "youtube_oauth_token"
 	secretKeyYouTubeProfiles = "youtube_oauth_profiles"
 	secretPrefixYouTubeProf  = "youtube_oauth_profile_"
+
+	youtubeRefreshMargin = 15 * time.Minute
+	youtubeCheckInterval = 5 * time.Minute
 )
 
 // DefaultYouTubeClientSecret returns TownCrier's Google Desktop OAuth 2.0 Client Secret.
@@ -96,22 +100,20 @@ type OAuthManager struct {
 	apiBaseURL   string
 	httpClient   *http.Client
 	secrets      secrets.Store
-	onAuthChange func()
+	lifecycle    *oauth.TokenManager
 }
 
-// SetOnAuthChange registers a callback invoked whenever OAuth state changes (e.g., token revoked or disconnected).
+// SetOnAuthChange registers a primary UI callback invoked whenever OAuth state changes (e.g., token revoked or disconnected).
 func (m *OAuthManager) SetOnAuthChange(fn func()) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.onAuthChange = fn
+	if m.lifecycle != nil {
+		m.lifecycle.SetOnAuthChange(fn)
+	}
 }
 
-func (m *OAuthManager) notifyAuthChange() {
-	m.mu.Lock()
-	fn := m.onAuthChange
-	m.mu.Unlock()
-	if fn != nil {
-		fn()
+// AddOnAuthChange appends an additional internal callback invoked whenever OAuth state changes.
+func (m *OAuthManager) AddOnAuthChange(fn func()) {
+	if m.lifecycle != nil {
+		m.lifecycle.AddOnAuthChange(fn)
 	}
 }
 
@@ -125,7 +127,7 @@ func NewOAuthManager(clientID, clientSecret string, store secrets.Store) *OAuthM
 	if csec == "" {
 		csec = DefaultYouTubeClientSecret()
 	}
-	return &OAuthManager{
+	m := &OAuthManager{
 		clientID:     cid,
 		clientSecret: csec,
 		authURL:      defaultGoogleAuthURL,
@@ -135,6 +137,179 @@ func NewOAuthManager(clientID, clientSecret string, store secrets.Store) *OAuthM
 			Timeout: 15 * time.Second,
 		},
 		secrets: store,
+	}
+	m.lifecycle = oauth.NewTokenManager(oauth.Config{
+		Name:          "YouTube",
+		RefreshMargin: youtubeRefreshMargin,
+		CheckInterval: youtubeCheckInterval,
+		Load:          m.loadLifecycleToken,
+		Clear:         m.clearStoredTokenOnly,
+		Refresh:       m.refreshLifecycleToken,
+	})
+	return m
+}
+
+func (m *OAuthManager) loadLifecycleToken() (oauth.Token, error) {
+	tok, err := m.LoadToken()
+	if err != nil {
+		return oauth.Token{}, err
+	}
+	return oauth.Token{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		ExpiresAt:    tok.ExpiresAt,
+	}, nil
+}
+
+func (m *OAuthManager) clearStoredTokenOnly() error {
+	m.mu.Lock()
+	store := m.secrets
+	m.mu.Unlock()
+
+	if store == nil {
+		return nil
+	}
+
+	active, _ := m.LoadToken()
+	if active != nil {
+		if activeKey := active.ProfileKey(); activeKey != "" {
+			_ = store.Delete(secretPrefixYouTubeProf + activeKey)
+			keys := m.loadProfileKeys(store)
+			var remaining []string
+			for _, k := range keys {
+				if k != activeKey {
+					remaining = append(remaining, k)
+				}
+			}
+			m.saveProfileKeys(store, remaining)
+			for _, nextKey := range remaining {
+				if raw, err := store.Get(secretPrefixYouTubeProf + nextKey); err == nil && strings.TrimSpace(raw) != "" {
+					var nextTok TokenData
+					if json.Unmarshal([]byte(raw), &nextTok) == nil {
+						return store.Set(secretKeyYouTubeOAuth, raw)
+					}
+				}
+			}
+		}
+	}
+	return store.Delete(secretKeyYouTubeOAuth)
+}
+
+func (m *OAuthManager) refreshLifecycleToken(ctx context.Context, refreshToken string) (oauth.Token, error) {
+	m.mu.Lock()
+	clientID := m.clientID
+	clientSecret := m.clientSecret
+	tokenURL := m.tokenURL
+	httpClient := m.httpClient
+	m.mu.Unlock()
+
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
+
+	form := url.Values{}
+	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
+	form.Set("refresh_token", refreshToken)
+	form.Set("grant_type", "refresh_token")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return oauth.Token{}, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return oauth.Token{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return oauth.Token{}, err
+	}
+
+	var tr googleTokenResponse
+	if err := json.Unmarshal(body, &tr); err != nil {
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+			return oauth.Token{}, &oauth.PermanentAuthError{
+				StatusCode: resp.StatusCode,
+				Message:    "invalid token response",
+				Err:        err,
+			}
+		}
+		return oauth.Token{}, fmt.Errorf("decode token response (HTTP %d): %w", resp.StatusCode, err)
+	}
+	if resp.StatusCode != http.StatusOK || tr.AccessToken == "" {
+		msg := tr.Error
+		if tr.ErrorDescription != "" {
+			if msg != "" {
+				msg += " (" + tr.ErrorDescription + ")"
+			} else {
+				msg = tr.ErrorDescription
+			}
+		}
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || strings.EqualFold(tr.Error, "invalid_grant") {
+			return oauth.Token{}, &oauth.PermanentAuthError{
+				StatusCode: resp.StatusCode,
+				Message:    msg,
+			}
+		}
+		if msg != "" {
+			return oauth.Token{}, fmt.Errorf("youtube token refresh failed: %s", msg)
+		}
+		return oauth.Token{}, fmt.Errorf("youtube token refresh HTTP %d", resp.StatusCode)
+	}
+
+	newRefresh := tr.RefreshToken
+	if newRefresh == "" {
+		newRefresh = refreshToken
+	}
+	expiresIn := tr.ExpiresIn
+	if expiresIn <= 0 {
+		expiresIn = 3600
+	}
+
+	prevTok, _ := m.LoadToken()
+	tok := &TokenData{
+		AccessToken:  tr.AccessToken,
+		RefreshToken: newRefresh,
+		TokenType:    tr.TokenType,
+		Scope:        tr.Scope,
+		ExpiresAt:    time.Now().Add(time.Duration(expiresIn) * time.Second),
+	}
+	if prevTok != nil {
+		tok.ChannelID = prevTok.ChannelID
+		tok.ChannelTitle = prevTok.ChannelTitle
+		tok.ChannelHandle = prevTok.ChannelHandle
+	}
+	if err := m.SaveToken(tok); err != nil {
+		return oauth.Token{}, err
+	}
+	return oauth.Token{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		ExpiresAt:    tok.ExpiresAt,
+	}, nil
+}
+
+// TokenManager returns the shared OAuth token lifecycle manager.
+func (m *OAuthManager) TokenManager() *oauth.TokenManager {
+	return m.lifecycle
+}
+
+// StartBackgroundRefresh starts proactive background token refresh.
+func (m *OAuthManager) StartBackgroundRefresh() {
+	if m.lifecycle != nil {
+		m.lifecycle.StartBackgroundRefresh()
+	}
+}
+
+// StopBackgroundRefresh stops the background refresh loop.
+func (m *OAuthManager) StopBackgroundRefresh() {
+	if m.lifecycle != nil {
+		m.lifecycle.StopBackgroundRefresh()
 	}
 }
 
@@ -170,8 +345,7 @@ func (m *OAuthManager) SetHTTPClient(client *http.Client) {
 
 // HasToken reports whether a YouTube OAuth token is currently stored in the secret store.
 func (m *OAuthManager) HasToken() bool {
-	tok, err := m.LoadToken()
-	return err == nil && tok != nil && (tok.AccessToken != "" || tok.RefreshToken != "")
+	return m.lifecycle.HasToken()
 }
 
 // LoadToken retrieves the stored TokenData from the secret store.
@@ -322,82 +496,25 @@ func (m *OAuthManager) SelectProfile(labelOrKey string) (*TokenData, error) {
 // Disconnect removes the currently active YouTube OAuth profile. If another saved profile exists,
 // it becomes the active profile; otherwise all stored YouTube OAuth state is cleared.
 func (m *OAuthManager) Disconnect() error {
-	m.mu.Lock()
-	store := m.secrets
-	m.mu.Unlock()
-
-	if store == nil {
-		return nil
-	}
-
-	active, _ := m.LoadToken()
-	if active != nil {
-		if activeKey := active.ProfileKey(); activeKey != "" {
-			_ = store.Delete(secretPrefixYouTubeProf + activeKey)
-			keys := m.loadProfileKeys(store)
-			var remaining []string
-			for _, k := range keys {
-				if k != activeKey {
-					remaining = append(remaining, k)
-				}
-			}
-			m.saveProfileKeys(store, remaining)
-			for _, nextKey := range remaining {
-				if raw, err := store.Get(secretPrefixYouTubeProf + nextKey); err == nil && strings.TrimSpace(raw) != "" {
-					var nextTok TokenData
-					if json.Unmarshal([]byte(raw), &nextTok) == nil {
-						err := store.Set(secretKeyYouTubeOAuth, raw)
-						m.notifyAuthChange()
-						return err
-					}
-				}
-			}
-		}
-	}
-	err := store.Delete(secretKeyYouTubeOAuth)
-	m.notifyAuthChange()
-	return err
+	return m.lifecycle.Clear()
 }
 
 // HandleUnauthorized is called when a YouTube Data API v3 call receives HTTP 401 Unauthorized.
-// It attempts a single token refresh if a refresh token is available; if refresh fails or is unavailable,
-// it disconnects the invalid profile token and notifies UI listeners.
+// It attempts a single serialized token refresh if a refresh token is available; only permanent OAuth rejections
+// disconnect the invalid profile token, while transient errors preserve it.
 func (m *OAuthManager) HandleUnauthorized(ctx context.Context) (string, error) {
-	tok, err := m.LoadToken()
-	if err != nil || tok == nil {
-		_ = m.Disconnect()
-		return "", errors.New("youtube oauth token unauthorized and disconnected")
-	}
-	if strings.TrimSpace(tok.RefreshToken) != "" {
-		if refreshed, refErr := m.RefreshToken(ctx, tok.RefreshToken); refErr == nil && refreshed != nil && refreshed.AccessToken != "" {
-			return refreshed.AccessToken, nil
-		}
-	}
-	_ = m.Disconnect()
-	return "", errors.New("youtube oauth session expired or revoked; disconnected")
+	return m.lifecycle.HandleUnauthorized(ctx, "")
 }
 
-// GetValidAccessToken returns a valid access token, automatically refreshing via the refresh token if expired.
-func (m *OAuthManager) GetValidAccessToken(ctx context.Context) (string, error) {
-	tok, err := m.LoadToken()
-	if err != nil {
-		return "", err
-	}
-	if tok.AccessToken != "" && (tok.ExpiresAt.IsZero() || time.Until(tok.ExpiresAt) > 2*time.Minute) {
-		return tok.AccessToken, nil
-	}
-	if strings.TrimSpace(tok.RefreshToken) == "" {
-		if tok.AccessToken != "" {
-			return tok.AccessToken, nil
-		}
-		return "", errors.New("youtube oauth token expired and no refresh token available")
-	}
+// HandleUnauthorizedToken handles an HTTP 401 for failedToken, skipping duplicate refreshes
+// if another caller already rotated away from failedToken.
+func (m *OAuthManager) HandleUnauthorizedToken(ctx context.Context, failedToken string) (string, error) {
+	return m.lifecycle.HandleUnauthorized(ctx, failedToken)
+}
 
-	refreshed, err := m.RefreshToken(ctx, tok.RefreshToken)
-	if err != nil {
-		return "", err
-	}
-	return refreshed.AccessToken, nil
+// GetValidAccessToken returns a valid access token, automatically refreshing via the refresh token if expired or expiring soon.
+func (m *OAuthManager) GetValidAccessToken(ctx context.Context) (string, error) {
+	return m.lifecycle.GetValidAccessToken(ctx)
 }
 
 type googleTokenResponse struct {
@@ -412,77 +529,18 @@ type googleTokenResponse struct {
 
 // RefreshToken exchanges a Google OAuth 2.0 refresh token for a new access token and persists it.
 func (m *OAuthManager) RefreshToken(ctx context.Context, refreshToken string) (*TokenData, error) {
-	m.mu.Lock()
-	clientID := m.clientID
-	clientSecret := m.clientSecret
-	tokenURL := m.tokenURL
-	httpClient := m.httpClient
-	m.mu.Unlock()
-
-	form := url.Values{}
-	form.Set("client_id", clientID)
-	form.Set("client_secret", clientSecret)
-	form.Set("refresh_token", refreshToken)
-	form.Set("grant_type", "refresh_token")
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	tok, err := m.lifecycle.RefreshWithToken(ctx, refreshToken)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
+	if loaded, loadErr := m.LoadToken(); loadErr == nil && loaded != nil {
+		return loaded, nil
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return nil, err
-	}
-
-	var tr googleTokenResponse
-	if err := json.Unmarshal(body, &tr); err != nil {
-		return nil, fmt.Errorf("decode token response (HTTP %d): %w", resp.StatusCode, err)
-	}
-	if resp.StatusCode != http.StatusOK || tr.AccessToken == "" {
-		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || strings.EqualFold(tr.Error, "invalid_grant") {
-			_ = m.Disconnect()
-		}
-		if tr.ErrorDescription != "" {
-			return nil, fmt.Errorf("youtube token refresh failed: %s (%s)", tr.Error, tr.ErrorDescription)
-		}
-		if tr.Error != "" {
-			return nil, fmt.Errorf("youtube token refresh failed: %s", tr.Error)
-		}
-		return nil, fmt.Errorf("youtube token refresh HTTP %d", resp.StatusCode)
-	}
-
-	newRefresh := tr.RefreshToken
-	if newRefresh == "" {
-		newRefresh = refreshToken
-	}
-	expiresIn := tr.ExpiresIn
-	if expiresIn <= 0 {
-		expiresIn = 3600
-	}
-
-	prevTok, _ := m.LoadToken()
-	tok := &TokenData{
-		AccessToken:  tr.AccessToken,
-		RefreshToken: newRefresh,
-		TokenType:    tr.TokenType,
-		Scope:        tr.Scope,
-		ExpiresAt:    time.Now().Add(time.Duration(expiresIn) * time.Second),
-	}
-	if prevTok != nil {
-		tok.ChannelID = prevTok.ChannelID
-		tok.ChannelTitle = prevTok.ChannelTitle
-		tok.ChannelHandle = prevTok.ChannelHandle
-	}
-	_ = m.SaveToken(tok)
-	return tok, nil
+	return &TokenData{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		ExpiresAt:    tok.ExpiresAt,
+	}, nil
 }
 
 // GeneratePKCE creates a cryptographic S256 PKCE code_verifier and code_challenge pair.
@@ -715,22 +773,33 @@ func (m *OAuthManager) FetchAuthenticatedChannel(ctx context.Context) (channelID
 	}
 
 	endpoint := apiBase + "/channels?part=snippet&mine=true"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	doRequest := func(tok string) (*http.Response, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		return httpClient.Do(req)
+	}
+
+	resp, err := doRequest(token)
 	if err != nil {
 		return "", "", "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return "", "", "", err
+	if resp.StatusCode == http.StatusUnauthorized {
+		_ = resp.Body.Close()
+		newTok, refErr := m.HandleUnauthorizedToken(ctx, token)
+		if refErr != nil || newTok == "" {
+			return "", "", "", fmt.Errorf("youtube channels.list HTTP %d", http.StatusUnauthorized)
+		}
+		resp, err = doRequest(newTok)
+		if err != nil {
+			return "", "", "", err
+		}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusUnauthorized {
-			_, _ = m.HandleUnauthorized(ctx)
-		}
 		return "", "", "", fmt.Errorf("youtube channels.list HTTP %d", resp.StatusCode)
 	}
 

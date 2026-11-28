@@ -456,3 +456,33 @@ func TestNormalizeDataAPIMessageID(t *testing.T) {
 		t.Fatalf("expected idempotent normalization on full ID, got %q want %q", again, got1)
 	}
 }
+
+func TestYouTubeTransientRefreshErrorPreservesTokens(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal_error"}`))
+	}))
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	mgr := NewOAuthManager("cid", "sec", store)
+	mgr.SetEndpoints(srv.URL+"/auth", srv.URL+"/token")
+	_ = mgr.SaveToken(&TokenData{
+		AccessToken:  "yt-acc",
+		RefreshToken: "yt-ref",
+		ExpiresAt:    time.Now().Add(1 * time.Hour),
+	})
+
+	var authChanges atomic.Int32
+	mgr.SetOnAuthChange(func() { authChanges.Add(1) })
+
+	if _, err := mgr.HandleUnauthorized(context.Background()); err == nil {
+		t.Fatal("expected error from HTTP 500 refresh")
+	}
+	if !mgr.HasToken() {
+		t.Fatal("expected HasToken() == true after transient 500 error")
+	}
+	if authChanges.Load() != 0 {
+		t.Fatalf("expected 0 auth changes on transient error, got %d", authChanges.Load())
+	}
+}

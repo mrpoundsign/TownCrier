@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mrpoundsign/TownCrier/pkg/platform/oauth"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
 
@@ -28,6 +29,10 @@ const (
 	SecretTwitchUserLogin    = "twitch_user_login"
 	SecretTwitchDisplayName  = "twitch_display_name"
 	SecretTwitchScopes       = "twitch_scopes"
+
+	twitchRefreshMargin   = 15 * time.Minute
+	twitchCheckInterval   = 5 * time.Minute
+	twitchValidateInterval = 55 * time.Minute
 )
 
 // BotWriteTwitchScopes are additional OAuth scopes needed by Bot Automation outbound actions.
@@ -81,15 +86,16 @@ type TokenResponse struct {
 
 // OAuthManager manages the Device Code flow lifecycle, token refreshing, and secure storage.
 type OAuthManager struct {
-	mu             sync.RWMutex
-	clientID       string
-	prefix         string
-	deviceEndpoint string
-	tokenEndpoint  string
-	helixBaseURL   string
-	httpClient     *http.Client
-	store          secrets.Store
-	onAuthChange   func()
+	mu               sync.RWMutex
+	clientID         string
+	prefix           string
+	deviceEndpoint   string
+	tokenEndpoint    string
+	validateEndpoint string
+	helixBaseURL     string
+	httpClient       *http.Client
+	store            secrets.Store
+	lifecycle        *oauth.TokenManager
 }
 
 // NewOAuthManager creates a new Twitch OAuthManager with the default broadcaster secret prefix ("twitch_").
@@ -113,15 +119,32 @@ func NewOAuthManagerWithPrefix(clientID string, store secrets.Store, keyPrefix s
 	if !strings.HasSuffix(keyPrefix, "_") {
 		keyPrefix += "_"
 	}
-	return &OAuthManager{
-		clientID:       clientID,
-		prefix:         keyPrefix,
-		deviceEndpoint: DefaultTwitchDeviceEndpoint,
-		tokenEndpoint:  DefaultTwitchTokenEndpoint,
-		helixBaseURL:   DefaultHelixBaseURL,
-		httpClient:     &http.Client{Timeout: 15 * time.Second},
-		store:          store,
+	name := "Twitch"
+	if strings.Contains(strings.ToLower(keyPrefix), "bot") {
+		name = "Twitch Bot"
 	}
+	m := &OAuthManager{
+		clientID:         clientID,
+		prefix:           keyPrefix,
+		deviceEndpoint:   DefaultTwitchDeviceEndpoint,
+		tokenEndpoint:    DefaultTwitchTokenEndpoint,
+		validateEndpoint: DefaultOAuthValidateURL,
+		helixBaseURL:     DefaultHelixBaseURL,
+		httpClient:       &http.Client{Timeout: 15 * time.Second},
+		store:            store,
+	}
+	m.lifecycle = oauth.NewTokenManager(oauth.Config{
+		Name:             name,
+		RefreshMargin:    twitchRefreshMargin,
+		CheckInterval:    twitchCheckInterval,
+		ValidateInterval: twitchValidateInterval,
+		Load:             m.loadLifecycleToken,
+		Clear:            m.clearStoredTokensOnly,
+		Refresh:          m.refreshLifecycleToken,
+		Validate:         m.validateLifecycleToken,
+		UpdateExpiry:     m.updateStoredExpiry,
+	})
+	return m
 }
 
 func (m *OAuthManager) key(field string) string {
@@ -130,6 +153,202 @@ func (m *OAuthManager) key(field string) string {
 		p = "twitch_"
 	}
 	return p + field
+}
+
+func (m *OAuthManager) loadLifecycleToken() (oauth.Token, error) {
+	if m.store == nil {
+		return oauth.Token{}, errors.New("no secret store configured")
+	}
+	accessTok, _ := m.store.Get(m.key("access_token"))
+	refreshTok, _ := m.store.Get(m.key("refresh_token"))
+	if accessTok == "" && refreshTok == "" {
+		return oauth.Token{}, errors.New("no Twitch access token stored")
+	}
+	var expiresAt time.Time
+	if expiryStr, err := m.store.Get(m.key("token_expiry")); err == nil && expiryStr != "" {
+		if expUnix, parseErr := strconv.ParseInt(expiryStr, 10, 64); parseErr == nil && expUnix > 0 {
+			expiresAt = time.Unix(expUnix, 0)
+		}
+	}
+	return oauth.Token{
+		AccessToken:  accessTok,
+		RefreshToken: refreshTok,
+		ExpiresAt:    expiresAt,
+	}, nil
+}
+
+func (m *OAuthManager) clearStoredTokensOnly() error {
+	if m.store == nil {
+		return nil
+	}
+	_ = m.store.Delete(m.key("access_token"))
+	_ = m.store.Delete(m.key("refresh_token"))
+	_ = m.store.Delete(m.key("token_expiry"))
+	_ = m.store.Delete(m.key("user_id"))
+	_ = m.store.Delete(m.key("user_login"))
+	_ = m.store.Delete(m.key("display_name"))
+	_ = m.store.Delete(m.key("scopes"))
+	return nil
+}
+
+func (m *OAuthManager) updateStoredExpiry(expiresAt time.Time) error {
+	if m.store == nil || expiresAt.IsZero() {
+		return nil
+	}
+	return m.store.Set(m.key("token_expiry"), strconv.FormatInt(expiresAt.Unix(), 10))
+}
+
+func (m *OAuthManager) refreshLifecycleToken(ctx context.Context, refreshToken string) (oauth.Token, error) {
+	m.mu.RLock()
+	endpoint := m.tokenEndpoint
+	cID := m.clientID
+	client := m.httpClient
+	m.mu.RUnlock()
+
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+
+	formData := url.Values{
+		"client_id":     {cID},
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(formData.Encode()))
+	if err != nil {
+		return oauth.Token{}, fmt.Errorf("create refresh request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return oauth.Token{}, fmt.Errorf("refresh token request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		var errResp struct {
+			Message string `json:"message"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&errResp)
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+			return oauth.Token{}, &oauth.PermanentAuthError{
+				StatusCode: resp.StatusCode,
+				Message:    errResp.Message,
+			}
+		}
+		return oauth.Token{}, fmt.Errorf("refresh failed (status %d): %s", resp.StatusCode, errResp.Message)
+	}
+
+	var tResp TokenResponse
+	if err := json.NewDecoder(resp.Body).Decode(&tResp); err != nil {
+		return oauth.Token{}, fmt.Errorf("decode refresh response: %w", err)
+	}
+	if tResp.AccessToken == "" {
+		return oauth.Token{}, errors.New("refresh response returned empty access token")
+	}
+
+	if err := m.SaveTokens(&tResp); err != nil {
+		return oauth.Token{}, fmt.Errorf("save refreshed tokens: %w", err)
+	}
+
+	newRefresh := tResp.RefreshToken
+	if newRefresh == "" {
+		newRefresh = refreshToken
+	}
+	var expiresAt time.Time
+	if tResp.ExpiresIn > 0 {
+		expiresAt = time.Now().Add(time.Duration(tResp.ExpiresIn) * time.Second)
+	}
+	return oauth.Token{
+		AccessToken:  tResp.AccessToken,
+		RefreshToken: newRefresh,
+		ExpiresAt:    expiresAt,
+	}, nil
+}
+
+func (m *OAuthManager) validateLifecycleToken(ctx context.Context, accessToken string) (oauth.ValidationResult, error) {
+	m.mu.RLock()
+	validateURL := strings.TrimSpace(m.validateEndpoint)
+	client := m.httpClient
+	m.mu.RUnlock()
+
+	if validateURL == "" {
+		validateURL = DefaultOAuthValidateURL
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, validateURL, nil)
+	if err != nil {
+		return oauth.ValidationResult{}, err
+	}
+	req.Header.Set("Authorization", "OAuth "+accessToken)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return oauth.ValidationResult{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return oauth.ValidationResult{Unauthorized: true}, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return oauth.ValidationResult{}, fmt.Errorf("twitch /oauth2/validate HTTP %d", resp.StatusCode)
+	}
+
+	var valData struct {
+		UserID    string `json:"user_id"`
+		Login     string `json:"login"`
+		ExpiresIn int64  `json:"expires_in"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&valData); err != nil {
+		return oauth.ValidationResult{}, err
+	}
+
+	if m.store != nil {
+		if uid := strings.TrimSpace(valData.UserID); uid != "" {
+			if existing, err := m.store.Get(m.key("user_id")); err != nil || strings.TrimSpace(existing) == "" {
+				_ = m.store.Set(m.key("user_id"), uid)
+			}
+		}
+		if login := strings.ToLower(strings.TrimSpace(valData.Login)); login != "" {
+			if existing, err := m.store.Get(m.key("user_login")); err != nil || strings.TrimSpace(existing) == "" {
+				_ = m.store.Set(m.key("user_login"), login)
+			}
+		}
+	}
+
+	var exp time.Duration
+	if valData.ExpiresIn > 0 {
+		exp = time.Duration(valData.ExpiresIn) * time.Second
+	}
+	return oauth.ValidationResult{
+		Valid:     true,
+		ExpiresIn: exp,
+	}, nil
+}
+
+// TokenManager returns the shared OAuth token lifecycle manager.
+func (m *OAuthManager) TokenManager() *oauth.TokenManager {
+	return m.lifecycle
+}
+
+// StartBackgroundRefresh starts proactive background token refresh and hourly validation.
+func (m *OAuthManager) StartBackgroundRefresh() {
+	if m.lifecycle != nil {
+		m.lifecycle.StartBackgroundRefresh()
+	}
+}
+
+// StopBackgroundRefresh stops the background refresh loop.
+func (m *OAuthManager) StopBackgroundRefresh() {
+	if m.lifecycle != nil {
+		m.lifecycle.StopBackgroundRefresh()
+	}
 }
 
 // SetHelixBaseURL overrides the Helix API base URL (used in unit tests).
@@ -141,19 +360,26 @@ func (m *OAuthManager) SetHelixBaseURL(helixBaseURL string) {
 	}
 }
 
-// SetOnAuthChange registers a callback invoked whenever OAuth token state changes (e.g., revoked or cleared).
-func (m *OAuthManager) SetOnAuthChange(fn func()) {
+// SetValidateEndpoint overrides the Twitch OAuth2 validate URL (used in unit tests).
+func (m *OAuthManager) SetValidateEndpoint(validateEndpoint string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.onAuthChange = fn
+	if validateEndpoint != "" {
+		m.validateEndpoint = validateEndpoint
+	}
 }
 
-func (m *OAuthManager) notifyAuthChange() {
-	m.mu.RLock()
-	fn := m.onAuthChange
-	m.mu.RUnlock()
-	if fn != nil {
-		fn()
+// SetOnAuthChange registers a primary UI callback invoked whenever OAuth token state changes (e.g., revoked or cleared).
+func (m *OAuthManager) SetOnAuthChange(fn func()) {
+	if m.lifecycle != nil {
+		m.lifecycle.SetOnAuthChange(fn)
+	}
+}
+
+// AddOnAuthChange appends an additional internal callback invoked whenever OAuth token state changes.
+func (m *OAuthManager) AddOnAuthChange(fn func()) {
+	if m.lifecycle != nil {
+		m.lifecycle.AddOnAuthChange(fn)
 	}
 }
 
@@ -299,53 +525,23 @@ func (m *OAuthManager) PollToken(ctx context.Context, deviceCode string, interva
 	}
 }
 
-// RefreshToken exchanges an existing refresh token for a fresh access token.
+// RefreshToken exchanges an existing refresh token for a fresh access token via serialized single-flight locking.
 func (m *OAuthManager) RefreshToken(ctx context.Context, refreshToken string) (*TokenResponse, error) {
-	m.mu.RLock()
-	endpoint := m.tokenEndpoint
-	cID := m.clientID
-	client := m.httpClient
-	m.mu.RUnlock()
-
-	formData := url.Values{
-		"client_id":     {cID},
-		"grant_type":    {"refresh_token"},
-		"refresh_token": {refreshToken},
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(formData.Encode()))
+	tok, err := m.lifecycle.RefreshWithToken(ctx, refreshToken)
 	if err != nil {
-		return nil, fmt.Errorf("create refresh request: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("refresh token request: %w", err)
+	expiresIn := 0
+	if !tok.ExpiresAt.IsZero() {
+		expiresIn = max(0, int(time.Until(tok.ExpiresAt).Seconds()))
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		var errResp struct {
-			Message string `json:"message"`
-		}
-		_ = json.NewDecoder(resp.Body).Decode(&errResp)
-		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
-			_ = m.ClearTokens()
-		}
-		return nil, fmt.Errorf("refresh failed (status %d): %s", resp.StatusCode, errResp.Message)
-	}
-
-	var tResp TokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tResp); err != nil {
-		return nil, fmt.Errorf("decode refresh response: %w", err)
-	}
-
-	if err := m.SaveTokens(&tResp); err != nil {
-		return nil, fmt.Errorf("save refreshed tokens: %w", err)
-	}
-
-	return &tResp, nil
+	return &TokenResponse{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		ExpiresIn:    expiresIn,
+		TokenType:    "bearer",
+		Scope:        m.StoredScopes(),
+	}, nil
 }
 
 // SaveTokens stores access and refresh tokens into the configured secret store.
@@ -367,6 +563,8 @@ func (m *OAuthManager) SaveTokens(tokens *TokenResponse) error {
 	if tokens.ExpiresIn > 0 {
 		expiryUnix := time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second).Unix()
 		_ = m.store.Set(m.key("token_expiry"), strconv.FormatInt(expiryUnix, 10))
+	} else {
+		_ = m.store.Delete(m.key("token_expiry"))
 	}
 
 	if len(tokens.Scope) > 0 {
@@ -416,65 +614,32 @@ func (m *OAuthManager) MissingScopes(required []string) []string {
 	return missing
 }
 
-// GetValidAccessToken returns a valid access token, automatically refreshing if expired or expiring within 60s.
+// GetValidAccessToken returns a valid access token, automatically refreshing if expired or expiring within 15 minutes.
 func (m *OAuthManager) GetValidAccessToken(ctx context.Context) (string, error) {
-	accessTok, err := m.store.Get(m.key("access_token"))
-	if err != nil || accessTok == "" {
-		return "", errors.New("no Twitch access token stored; OAuth connection required")
-	}
-
-	// Check expiry
-	expiryStr, err := m.store.Get(m.key("token_expiry"))
-	if err == nil && expiryStr != "" {
-		if expUnix, parseErr := strconv.ParseInt(expiryStr, 10, 64); parseErr == nil {
-			expiryTime := time.Unix(expUnix, 0)
-			// If expiring in less than 60 seconds, refresh
-			if time.Until(expiryTime) < 60*time.Second {
-				refreshTok, rErr := m.store.Get(m.key("refresh_token"))
-				if rErr == nil && refreshTok != "" {
-					refreshed, refErr := m.RefreshToken(ctx, refreshTok)
-					if refErr == nil {
-						return refreshed.AccessToken, nil
-					}
-				}
-			}
-		}
-	}
-
-	return accessTok, nil
+	return m.lifecycle.GetValidAccessToken(ctx)
 }
 
-// HasToken returns true if an access token exists in the secret store.
+// HasToken returns true if an access or refresh token exists in the secret store.
 func (m *OAuthManager) HasToken() bool {
-	tok, err := m.store.Get(m.key("access_token"))
-	return err == nil && tok != ""
+	return m.lifecycle.HasToken()
 }
 
 // ClearTokens removes stored Twitch tokens and user identity from the secret store.
 func (m *OAuthManager) ClearTokens() error {
-	_ = m.store.Delete(m.key("access_token"))
-	_ = m.store.Delete(m.key("refresh_token"))
-	_ = m.store.Delete(m.key("token_expiry"))
-	_ = m.store.Delete(m.key("user_id"))
-	_ = m.store.Delete(m.key("user_login"))
-	_ = m.store.Delete(m.key("display_name"))
-	_ = m.store.Delete(m.key("scopes"))
-	m.notifyAuthChange()
-	return nil
+	return m.lifecycle.Clear()
 }
 
 // HandleUnauthorized is called when a Twitch Helix API or EventSub call receives HTTP 401.
-// It attempts a single token refresh if a refresh token is stored; if refresh fails or is unavailable,
-// it clears the invalid tokens and notifies UI listeners.
+// It attempts a single serialized token refresh if a refresh token is stored; only permanent OAuth rejections
+// clear stored tokens, while transient errors preserve them.
 func (m *OAuthManager) HandleUnauthorized(ctx context.Context) (string, error) {
-	refreshTok, err := m.store.Get(m.key("refresh_token"))
-	if err == nil && strings.TrimSpace(refreshTok) != "" {
-		if refreshed, refErr := m.RefreshToken(ctx, refreshTok); refErr == nil && refreshed != nil && refreshed.AccessToken != "" {
-			return refreshed.AccessToken, nil
-		}
-	}
-	_ = m.ClearTokens()
-	return "", errors.New("twitch oauth session expired or revoked; disconnected")
+	return m.lifecycle.HandleUnauthorized(ctx, "")
+}
+
+// HandleUnauthorizedToken handles an HTTP 401 for failedToken, skipping duplicate refreshes
+// if another caller already rotated away from failedToken.
+func (m *OAuthManager) HandleUnauthorizedToken(ctx context.Context, failedToken string) (string, error) {
+	return m.lifecycle.HandleUnauthorized(ctx, failedToken)
 }
 
 // StoredUser returns the cached authenticated Twitch user identity (userID, login, displayName) from the secret store.
@@ -508,21 +673,34 @@ func (m *OAuthManager) FetchAuthenticatedUser(ctx context.Context) (userID, logi
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, helixBase+"/users", nil)
+	doRequest := func(tok string) (*http.Response, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, helixBase+"/users", nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", cID)
+		return client.Do(req)
+	}
+
+	resp, err := doRequest(token)
 	if err != nil {
 		return "", "", "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", cID)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", "", "", err
+	if resp.StatusCode == http.StatusUnauthorized {
+		_ = resp.Body.Close()
+		newTok, refErr := m.HandleUnauthorizedToken(ctx, token)
+		if refErr != nil || newTok == "" {
+			return "", "", "", errors.New("twitch /helix/users HTTP 401 unauthorized")
+		}
+		resp, err = doRequest(newTok)
+		if err != nil {
+			return "", "", "", err
+		}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		_, _ = m.HandleUnauthorized(ctx)
 		return "", "", "", errors.New("twitch /helix/users HTTP 401 unauthorized")
 	}
 	if resp.StatusCode != http.StatusOK {

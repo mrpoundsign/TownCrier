@@ -166,24 +166,24 @@ func formatAutoModReason(p eventSubAutoModPayload) string {
 	}
 }
 
-func (c *Connector) resolveModContext(ctx context.Context) (httpClient *http.Client, helixBase, clientID, token, moderatorID, broadcasterID string, err error) {
+func (c *Connector) resolveModContext(ctx context.Context) (helixContext, error) {
 	c.mu.Lock()
 	oauth := c.oauth
-	httpClient = c.httpClient
-	helixBase = strings.TrimRight(c.helixBaseURL, "/")
+	httpClient := c.httpClient
+	helixBase := strings.TrimRight(c.helixBaseURL, "/")
 	channel := c.channel
 	c.mu.Unlock()
 
 	if oauth == nil || !oauth.HasToken() {
-		return nil, "", "", "", "", "", errors.New("twitch OAuth not connected")
+		return helixContext{}, errors.New("twitch OAuth not connected")
 	}
 	if channel == "" {
-		return nil, "", "", "", "", "", errors.New("no active Twitch channel configured")
+		return helixContext{}, errors.New("no active Twitch channel configured")
 	}
 
-	token, err = oauth.GetValidAccessToken(ctx)
+	token, err := oauth.GetValidAccessToken(ctx)
 	if err != nil || token == "" {
-		return nil, "", "", "", "", "", fmt.Errorf("twitch access token error: %w", err)
+		return helixContext{}, fmt.Errorf("twitch access token error: %w", err)
 	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 10 * time.Second}
@@ -191,16 +191,24 @@ func (c *Connector) resolveModContext(ctx context.Context) (httpClient *http.Cli
 	if helixBase == "" {
 		helixBase = DefaultHelixBaseURL
 	}
-	clientID = oauth.ClientID()
+	clientID := oauth.ClientID()
 	if clientID == "" {
 		clientID = DefaultTwitchClientID
 	}
 
-	moderatorID, broadcasterID, err = c.resolveEventSubUserIDs(ctx, token, channel)
+	moderatorID, broadcasterID, err := c.resolveEventSubUserIDs(ctx, token, channel)
 	if err != nil {
-		return nil, "", "", "", "", "", err
+		return helixContext{}, err
 	}
-	return httpClient, helixBase, clientID, token, moderatorID, broadcasterID, nil
+	return helixContext{
+		httpClient:    httpClient,
+		helixBase:     helixBase,
+		clientID:      clientID,
+		token:         token,
+		actorID:       moderatorID,
+		broadcasterID: broadcasterID,
+		oauth:         oauth,
+	}, nil
 }
 
 // DeleteChatMessage deletes a specific chat message on Twitch via Helix DELETE /moderation/chat.
@@ -210,26 +218,27 @@ func (c *Connector) DeleteChatMessage(ctx context.Context, messageID string) err
 		return errors.New("empty message ID")
 	}
 
-	httpClient, helixBase, clientID, token, moderatorID, broadcasterID, err := c.resolveModContext(ctx)
+	hctx, err := c.resolveModContext(ctx)
 	if err != nil {
 		return err
 	}
 
 	reqURL := fmt.Sprintf("%s/moderation/chat?broadcaster_id=%s&moderator_id=%s&message_id=%s",
-		helixBase,
-		url.QueryEscape(broadcasterID),
-		url.QueryEscape(moderatorID),
+		hctx.helixBase,
+		url.QueryEscape(hctx.broadcasterID),
+		url.QueryEscape(hctx.actorID),
 		url.QueryEscape(msgID),
 	)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, reqURL, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", clientID)
-
-	resp, err := httpClient.Do(req)
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, reqURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
@@ -250,36 +259,18 @@ func (c *Connector) BanOrTimeoutUser(ctx context.Context, targetUserID string, t
 		return errors.New("target user ID or username is required")
 	}
 
-	httpClient, helixBase, clientID, token, moderatorID, broadcasterID, err := c.resolveModContext(ctx)
+	hctx, err := c.resolveModContext(ctx)
 	if err != nil {
 		return err
 	}
 
 	if cleanID == "" && cleanLogin != "" {
-		uURL := fmt.Sprintf("%s/users?login=%s", helixBase, url.QueryEscape(cleanLogin))
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, uURL, nil)
-		if reqErr != nil {
-			return reqErr
+		resolvedID, updatedTok, resErr := c.resolveTwitchUserID(ctx, hctx, "", cleanLogin)
+		if resErr != nil {
+			return fmt.Errorf("could not resolve Twitch user ID for %q: %w", targetLogin, resErr)
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Client-Id", clientID)
-		resp, doErr := httpClient.Do(req)
-		if doErr != nil {
-			return doErr
-		}
-		var uResp struct {
-			Data []struct {
-				ID string `json:"id"`
-			} `json:"data"`
-		}
-		_ = json.NewDecoder(resp.Body).Decode(&uResp)
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK && len(uResp.Data) > 0 {
-			cleanID = strings.TrimSpace(uResp.Data[0].ID)
-		}
-	}
-	if cleanID == "" {
-		return fmt.Errorf("could not resolve Twitch user ID for %q", targetLogin)
+		cleanID = resolvedID
+		hctx.token = updatedTok
 	}
 
 	dataObj := map[string]any{
@@ -298,19 +289,20 @@ func (c *Connector) BanOrTimeoutUser(ctx context.Context, targetUserID string, t
 	}
 
 	reqURL := fmt.Sprintf("%s/moderation/bans?broadcaster_id=%s&moderator_id=%s",
-		helixBase,
-		url.QueryEscape(broadcasterID),
-		url.QueryEscape(moderatorID),
+		hctx.helixBase,
+		url.QueryEscape(hctx.broadcasterID),
+		url.QueryEscape(hctx.actorID),
 	)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(rawBody))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", clientID)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := httpClient.Do(req)
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(rawBody))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
@@ -334,13 +326,13 @@ func (c *Connector) ResolveAutoModMessage(ctx context.Context, msgID string, act
 		return fmt.Errorf("invalid automod action %q (must be ALLOW or DENY)", action)
 	}
 
-	httpClient, helixBase, clientID, token, moderatorID, _, err := c.resolveModContext(ctx)
+	hctx, err := c.resolveModContext(ctx)
 	if err != nil {
 		return err
 	}
 
 	rawBody, err := json.Marshal(map[string]string{
-		"user_id": moderatorID,
+		"user_id": hctx.actorID,
 		"msg_id":  cleanMsgID,
 		"action":  cleanAction,
 	})
@@ -348,16 +340,17 @@ func (c *Connector) ResolveAutoModMessage(ctx context.Context, msgID string, act
 		return err
 	}
 
-	reqURL := helixBase + "/moderation/automod/message"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(rawBody))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Client-Id", clientID)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := httpClient.Do(req)
+	reqURL := hctx.helixBase + "/moderation/automod/message"
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(rawBody))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
