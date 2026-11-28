@@ -160,7 +160,7 @@
   }
 
   function loadStyle() {
-    const styleUrl = '/api/overlay/style' + (token ? '?token=' + encodeURIComponent(token) : '');
+    const styleUrl = '/api/overlay/style' + (token ? '?token=' + encodeURIComponent(token) + '&' : '?') + '_ts=' + Date.now();
     fetch(styleUrl, { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(st) {
@@ -178,6 +178,7 @@
 
   let activeId = '';
   let hideTimer = null;
+  let wsDisconnected = false;
 
   function showSpeech(ev) {
     if (hideTimer) {
@@ -215,6 +216,13 @@
     const wsUrl = proto + '//' + window.location.host + '/ws' + (token ? '?token=' + encodeURIComponent(token) : '');
     const ws = new WebSocket(wsUrl);
 
+    ws.onopen = function() {
+      if (wsDisconnected) {
+        wsDisconnected = false;
+        loadStyle();
+      }
+    };
+
     ws.onmessage = function(e) {
       try {
         const env = JSON.parse(e.data);
@@ -246,6 +254,7 @@
     };
 
     ws.onclose = function() {
+      wsDisconnected = true;
       setTimeout(connect, 2000);
     };
   }

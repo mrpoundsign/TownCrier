@@ -15,6 +15,7 @@
   }
   .canvas {
     position: relative;
+    isolation: isolate;
     width: 1920px;
     height: 1080px;
     transform-origin: top left;
@@ -412,10 +413,16 @@
   const qSuffix = token ? ('?token=' + encodeURIComponent(token)) : '';
 
   const defaultLayout = {
-    tts:       { x: 24, y: 4,  w: 52, h: 16, scale: 100, visible: true },
-    chat:      { x: 2,  y: 36, w: 28, h: 60, scale: 100, visible: true },
-    subtitles: { x: 22, y: 74, w: 56, h: 22, scale: 100, visible: true }
+    tts:       { x: 24, y: 4,  w: 52, h: 16, z: 1, scale: 100, visible: true },
+    chat:      { x: 2,  y: 36, w: 28, h: 60, z: 2, scale: 100, visible: true },
+    subtitles: { x: 22, y: 74, w: 56, h: 22, z: 3, scale: 100, visible: true }
   };
+
+  function normalizeZ(val, fallback) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(-999, Math.min(999, Math.round(n)));
+  }
 
   const canvasEl = document.getElementById('canvas');
   const slotTTS = document.getElementById('slotTTS');
@@ -431,13 +438,24 @@
   let canvasW = 1920;
   let canvasH = 1080;
   let chatConnected = false;
+  let chatDisconnected = false;
+  let chatReconnectTimer = null;
   let subConnected = false;
+  let subDisconnected = false;
+  let subReconnectTimer = null;
   let wsConnected = false;
-  let pluginReloadES = null;
-  let pluginReloadUUID = '';
+  let wsDisconnected = false;
+  let unifiedReloadES = null;
+  let unifiedReloadDisconnected = false;
+  let unifiedReloadTimer = null;
+  let metaRetryTimer = null;
   let subFadeSeconds = 10;
   let subFadeTimer = null;
   const pluginSlots = Object.create(null);
+
+  function cacheBust(url) {
+    return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_ts=' + Date.now();
+  }
 
   function sanitizeAssetPath(raw) {
     const clean = String(raw || '').trim().replace(/^\/+/, '');
@@ -468,26 +486,41 @@
     } catch (_) {}
   }
 
-  function ensurePluginReloadStream(widgets) {
-    if (chatConnected || subConnected || wsConnected) {
-      return;
+  function ensureUnifiedReloadStream() {
+    if (unifiedReloadES) return;
+    if (unifiedReloadTimer) {
+      clearTimeout(unifiedReloadTimer);
+      unifiedReloadTimer = null;
     }
-    if (!Array.isArray(widgets) || widgets.length === 0) {
-      return;
-    }
-    const targetUUID = widgets[0].plugin_uuid;
-    if (pluginReloadES && pluginReloadUUID === targetUUID) {
-      return;
-    }
-    if (pluginReloadES) {
-      try { pluginReloadES.close(); } catch (_) {}
-      pluginReloadES = null;
-    }
-    pluginReloadUUID = targetUUID;
-    pluginReloadES = new EventSource('/plugins/' + encodeURIComponent(targetUUID) + '/events' + qSuffix);
-    pluginReloadES.addEventListener('reload', function() {
+    const es = new EventSource('/api/overlay/events' + qSuffix);
+    unifiedReloadES = es;
+    es.onopen = function() {
+      if (unifiedReloadDisconnected) {
+        unifiedReloadDisconnected = false;
+        loadAllMeta();
+      }
+    };
+    es.addEventListener('reload', function() {
       loadAllMeta();
     });
+    es.onmessage = function(e) {
+      try {
+        const ev = JSON.parse(e.data);
+        if (ev && ev.kind === 'reload') {
+          loadAllMeta();
+        }
+      } catch (_) {}
+    };
+    es.onerror = function() {
+      unifiedReloadDisconnected = true;
+      if (unifiedReloadES === es) {
+        unifiedReloadES = null;
+      }
+      try { es.close(); } catch (_) {}
+      if (!unifiedReloadTimer) {
+        unifiedReloadTimer = setTimeout(ensureUnifiedReloadStream, 2000);
+      }
+    };
   }
 
   function scopeCSS(rawCSS, containerSelector) {
@@ -516,7 +549,7 @@
   }
   window.addEventListener('resize', fitCanvas);
 
-  function applySlot(slotEl, innerEl, cfg, enabled) {
+  function applySlot(slotEl, innerEl, cfg, enabled, defaultZ) {
     const merged = Object.assign({}, cfg || {});
     if (!enabled || merged.visible === false) {
       slotEl.classList.add('hidden');
@@ -527,6 +560,7 @@
     slotEl.style.top = (merged.y || 0) + '%';
     slotEl.style.width = (merged.w || 30) + '%';
     slotEl.style.height = (merged.h || 20) + '%';
+    slotEl.style.zIndex = String(normalizeZ(merged.z, defaultZ || 1));
     const sc = (merged.scale || 100) / 100;
     if (Math.abs(sc - 1) < 0.01) {
       innerEl.style.transform = 'none';
@@ -590,7 +624,7 @@
     }
   }
   function loadChatSnapshot() {
-    fetch('/api/overlay/chat?limit=25' + (token ? '&token=' + encodeURIComponent(token) : ''), { cache: 'no-store' })
+    fetch(cacheBust('/api/overlay/chat?limit=25' + (token ? '&token=' + encodeURIComponent(token) : '')), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
         chatFeed.innerHTML = '';
@@ -601,8 +635,18 @@
   function ensureChatStream() {
     loadChatSnapshot();
     if (chatConnected) return;
+    if (chatReconnectTimer) {
+      clearTimeout(chatReconnectTimer);
+      chatReconnectTimer = null;
+    }
     chatConnected = true;
     const es = new EventSource('/api/overlay/stream?limit=25' + (token ? '&token=' + encodeURIComponent(token) : ''));
+    es.onopen = function() {
+      if (chatDisconnected) {
+        chatDisconnected = false;
+        loadChatSnapshot();
+      }
+    };
     es.onmessage = function(e) {
       try {
         const ev = JSON.parse(e.data);
@@ -618,6 +662,14 @@
           }
         }
       } catch (_) {}
+    };
+    es.onerror = function() {
+      chatConnected = false;
+      chatDisconnected = true;
+      try { es.close(); } catch (_) {}
+      if (!chatReconnectTimer) {
+        chatReconnectTimer = setTimeout(ensureChatStream, 2000);
+      }
     };
   }
 
@@ -656,7 +708,7 @@
     }
   }
   function loadSubtitlesSnapshot() {
-    fetch('/api/overlay/subtitles' + qSuffix, { cache: 'no-store' })
+    fetch(cacheBust('/api/overlay/subtitles' + qSuffix), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
         if (snap && typeof snap.fade_seconds === 'number') subFadeSeconds = snap.fade_seconds;
@@ -670,8 +722,18 @@
   function ensureSubtitlesStream() {
     loadSubtitlesSnapshot();
     if (subConnected) return;
+    if (subReconnectTimer) {
+      clearTimeout(subReconnectTimer);
+      subReconnectTimer = null;
+    }
     subConnected = true;
     const es = new EventSource('/api/overlay/subtitles/stream' + qSuffix);
+    es.onopen = function() {
+      if (subDisconnected) {
+        subDisconnected = false;
+        loadSubtitlesSnapshot();
+      }
+    };
     es.onmessage = function(e) {
       try {
         const ev = JSON.parse(e.data);
@@ -697,6 +759,14 @@
         }
       } catch (_) {}
     };
+    es.onerror = function() {
+      subConnected = false;
+      subDisconnected = true;
+      try { es.close(); } catch (_) {}
+      if (!subReconnectTimer) {
+        subReconnectTimer = setTimeout(ensureSubtitlesStream, 2000);
+      }
+    };
   }
 
   // --- Now Speaking WS Helpers ---
@@ -710,6 +780,12 @@
     wsConnected = true;
     const proto = (window.location.protocol === 'https:') ? 'wss://' : 'ws://';
     const ws = new WebSocket(proto + window.location.host + '/ws' + qSuffix);
+    ws.onopen = function() {
+      if (wsDisconnected) {
+        wsDisconnected = false;
+        loadAllMeta();
+      }
+    };
     ws.onmessage = function(ev) {
       try {
         const msg = JSON.parse(ev.data);
@@ -733,13 +809,21 @@
     };
     ws.onclose = function() {
       wsConnected = false;
+      wsDisconnected = true;
       setTimeout(ensureTTSWS, 2500);
     };
   }
 
   function loadAllMeta() {
-    fetch('/api/overlay/style' + qSuffix, { cache: 'no-store' })
-      .then(function(r) { return r.json(); })
+    if (metaRetryTimer) {
+      clearTimeout(metaRetryTimer);
+      metaRetryTimer = null;
+    }
+    fetch(cacheBust('/api/overlay/style' + qSuffix), { cache: 'no-store' })
+      .then(function(r) {
+        if (!r.ok) throw new Error('style fetch failed');
+        return r.json();
+      })
       .then(function(data) {
         canvasW = (wOverride > 0) ? wOverride : (data.unified_width || 1920);
         canvasH = (hOverride > 0) ? hOverride : (data.unified_height || 1080);
@@ -747,6 +831,14 @@
 
         chatTTSScopedCSS.textContent = scopeCSS(data.custom_css || '', '#widgetTTS, #widgetChat');
         subtitlesScopedCSS.textContent = scopeCSS(data.subtitles_custom_css || '', '#widgetSubtitles');
+        if (subCard.classList.contains('visible')) {
+          const flexDir = getComputedStyle(widgetSubtitles).getPropertyValue('--sub-flex-dir').trim();
+          if (flexDir === 'column-reverse') {
+            subRows.scrollTop = 0;
+          } else {
+            subRows.scrollTop = subRows.scrollHeight;
+          }
+        }
 
         let layout = JSON.parse(JSON.stringify(defaultLayout));
         let parsedLayout = {};
@@ -759,15 +851,15 @@
           } catch (_) {}
         }
 
-        if (applySlot(slotTTS, widgetTTS, layout.tts, !!data.tts_enabled)) ensureTTSWS();
-        if (applySlot(slotChat, widgetChat, layout.chat, !!data.chat_enabled)) ensureChatStream();
-        if (applySlot(slotSubtitles, widgetSubtitles, layout.subtitles, !!data.subtitles_enabled)) ensureSubtitlesStream();
+        if (applySlot(slotTTS, widgetTTS, layout.tts, !!data.tts_enabled, 1)) ensureTTSWS();
+        if (applySlot(slotChat, widgetChat, layout.chat, !!data.chat_enabled, 2)) ensureChatStream();
+        if (applySlot(slotSubtitles, widgetSubtitles, layout.subtitles, !!data.subtitles_enabled, 3)) ensureSubtitlesStream();
 
         const pluginWidgets = Array.isArray(data.plugin_widgets) ? data.plugin_widgets : [];
         const hostTheme = data.host_theme || {};
         const seenPluginKeys = Object.create(null);
 
-        pluginWidgets.forEach(function(w) {
+        pluginWidgets.forEach(function(w, idx) {
           if (!w || !w.key || !w.plugin_uuid || !w.widget_id) return;
           seenPluginKeys[w.key] = true;
           const defSlot = {
@@ -775,6 +867,7 @@
             y: (typeof w.default_y === 'number') ? w.default_y : 0,
             w: (typeof w.default_w === 'number' && w.default_w > 0) ? w.default_w : 30,
             h: (typeof w.default_h === 'number' && w.default_h > 0) ? w.default_h : 20,
+            z: 4 + idx,
             scale: 100,
             visible: w.default_visible !== false
           };
@@ -811,7 +904,7 @@
           } else {
             postStyleToPluginFrame(entry, hostTheme);
           }
-          applySlot(entry.slotEl, entry.innerEl, slotCfg, slotCfg.visible !== false);
+          applySlot(entry.slotEl, entry.innerEl, slotCfg, slotCfg.visible !== false, 4 + idx);
         });
 
         Object.keys(pluginSlots).forEach(function(k) {
@@ -824,11 +917,16 @@
           }
         });
 
-        ensurePluginReloadStream(pluginWidgets);
+        ensureUnifiedReloadStream();
       })
-      .catch(function() {});
+      .catch(function() {
+        if (!metaRetryTimer) {
+          metaRetryTimer = setTimeout(loadAllMeta, 2500);
+        }
+      });
   }
 
+  ensureUnifiedReloadStream();
   loadAllMeta();
 })();
 </script>

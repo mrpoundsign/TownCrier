@@ -43,7 +43,29 @@
     }
 
     const customTag = ensureStyleTag('tc-plugin-custom-css');
+    let borderTag = document.getElementById('tc-plugin-border-override');
+    if (!borderTag) {
+      borderTag = document.createElement('style');
+      borderTag.id = 'tc-plugin-border-override';
+      if (customTag.parentNode) {
+        customTag.parentNode.insertBefore(borderTag, customTag);
+      } else {
+        (document.head || document.documentElement).appendChild(borderTag);
+      }
+    }
+    if (style.hide_card_borders) {
+      borderTag.textContent = [
+        ':root { --tc-border: transparent !important; --tc-border-width: 0px !important; --tc-shadow: none !important; }',
+        '.card, .msg, .panel, .widget, [class*="card"] { border-color: transparent !important; box-shadow: none !important; }'
+      ].join('\n');
+    } else {
+      borderTag.textContent = '';
+    }
     customTag.textContent = (style.custom_css && typeof style.custom_css === 'string') ? style.custom_css : '';
+  }
+
+  function cacheBust(url) {
+    return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_ts=' + Date.now();
   }
 
   function connect(userOptions) {
@@ -71,7 +93,7 @@
     if (typeof opts.onStyle === 'function') styleListeners.push(opts.onStyle);
     if (typeof opts.onEvent === 'function') eventListeners.push(opts.onEvent);
 
-    let lastStyle = { values: {}, custom_css: '', use_host_theme: false };
+    let lastStyle = { values: {}, custom_css: '', use_host_theme: false, hide_card_borders: false };
     let lastHostTheme = {};
 
     function emitStyle(styleObj, hostTheme) {
@@ -79,7 +101,8 @@
         lastStyle = {
           values: Object.assign({}, styleObj.values || {}),
           custom_css: String(styleObj.custom_css || ''),
-          use_host_theme: !!styleObj.use_host_theme
+          use_host_theme: !!styleObj.use_host_theme,
+          hide_card_borders: !!styleObj.hide_card_borders
         };
       }
       if (hostTheme && typeof hostTheme === 'object') {
@@ -105,16 +128,21 @@
       });
     }
 
-    if (pluginUUID) {
-      fetch('/plugins/' + encodeURIComponent(pluginUUID) + '/widget-style' + qSuffix, { cache: 'no-store' })
+    function fetchWidgetStyle() {
+      if (!pluginUUID) return;
+      fetch(cacheBust('/plugins/' + encodeURIComponent(pluginUUID) + '/widget-style' + qSuffix), { cache: 'no-store' })
         .then(function(r) { return r.ok ? r.json() : null; })
         .then(function(data) {
           if (data) emitStyle(data.style || {}, data.host_theme || {});
         })
         .catch(function() {});
+    }
+
+    if (pluginUUID) {
+      fetchWidgetStyle();
 
       if (!preview || opts.connectInPreview) {
-        fetch('/plugins/' + encodeURIComponent(pluginUUID) + '/state' + qSuffix, { cache: 'no-store' })
+        fetch(cacheBust('/plugins/' + encodeURIComponent(pluginUUID) + '/state' + qSuffix), { cache: 'no-store' })
           .then(function(r) { return r.ok ? r.json() : null; })
           .then(function(data) {
             if (!data) return;
@@ -134,11 +162,15 @@
     }
 
     let es = null;
-    const namedBound = Object.create(null);
+    let sseReconnectTimer = null;
+    let closedByCaller = false;
+    let hasDisconnected = false;
+    const desiredEvents = new Set(Array.isArray(opts.events) ? opts.events.filter(Boolean) : []);
 
     function bindEventName(name) {
-      if (!es || !name || namedBound[name]) return;
-      namedBound[name] = true;
+      if (!name) return;
+      desiredEvents.add(name);
+      if (!es) return;
       es.addEventListener(name, function(ev) {
         try {
           const parsed = JSON.parse(ev.data);
@@ -147,8 +179,23 @@
       });
     }
 
-    if (pluginUUID && (!preview || opts.connectInPreview)) {
+    function connectSSE() {
+      if (closedByCaller || !pluginUUID || (preview && !opts.connectInPreview)) return;
+      if (sseReconnectTimer) {
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = null;
+      }
+      if (es) {
+        try { es.close(); } catch (_) {}
+        es = null;
+      }
       es = new EventSource('/plugins/' + encodeURIComponent(pluginUUID) + '/events' + qSuffix);
+      es.onopen = function() {
+        if (hasDisconnected) {
+          hasDisconnected = false;
+          fetchWidgetStyle();
+        }
+      };
       es.addEventListener('style', function(ev) {
         try {
           const parsed = JSON.parse(ev.data);
@@ -156,6 +203,7 @@
         } catch (_) {}
       });
       es.addEventListener('reload', function() {
+        fetchWidgetStyle();
         if (opts.reloadOnHostReload === true) {
           window.location.reload();
         }
@@ -166,9 +214,28 @@
           dispatchPluginEvent((parsed && parsed.event_name) || '', parsed);
         } catch (_) {}
       };
-      if (Array.isArray(opts.events)) {
-        opts.events.forEach(bindEventName);
-      }
+      es.onerror = function() {
+        hasDisconnected = true;
+        if (es) {
+          try { es.close(); } catch (_) {}
+          es = null;
+        }
+        if (!closedByCaller && !sseReconnectTimer) {
+          sseReconnectTimer = setTimeout(connectSSE, 2000);
+        }
+      };
+      desiredEvents.forEach(function(name) {
+        es.addEventListener(name, function(ev) {
+          try {
+            const parsed = JSON.parse(ev.data);
+            dispatchPluginEvent(name, parsed);
+          } catch (_) {}
+        });
+      });
+    }
+
+    if (pluginUUID && (!preview || opts.connectInPreview)) {
+      connectSSE();
     }
 
     window.addEventListener('message', function(ev) {
@@ -206,6 +273,11 @@
         bindEventName(name);
       },
       close: function() {
+        closedByCaller = true;
+        if (sseReconnectTimer) {
+          clearTimeout(sseReconnectTimer);
+          sseReconnectTimer = null;
+        }
         if (es) {
           es.close();
           es = null;

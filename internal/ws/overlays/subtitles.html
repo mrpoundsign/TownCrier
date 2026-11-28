@@ -233,8 +233,8 @@
     } else if (snap && typeof snap.fade_seconds === 'number') {
       fadeSeconds = snap.fade_seconds;
     }
-    if (customStyleEl && snap && typeof snap.custom_css === 'string') {
-      customStyleEl.textContent = snap.custom_css;
+    if (customStyleEl && snap) {
+      customStyleEl.textContent = snap.custom_css || '';
     }
   }
 
@@ -300,7 +300,7 @@
   }
 
   function loadSnapshot() {
-    const url = '/api/overlay/subtitles' + (token ? '?token=' + encodeURIComponent(token) : '');
+    const url = '/api/overlay/subtitles' + (token ? '?token=' + encodeURIComponent(token) + '&' : '?') + '_ts=' + Date.now();
     fetch(url, { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
@@ -313,9 +313,16 @@
       .catch(function() {});
   }
 
+  let sseDisconnected = false;
   function connectSSE() {
     const url = '/api/overlay/subtitles/stream' + (token ? '?token=' + encodeURIComponent(token) : '');
     const es = new EventSource(url);
+    es.onopen = function() {
+      if (sseDisconnected) {
+        sseDisconnected = false;
+        loadSnapshot();
+      }
+    };
     es.onmessage = function(e) {
       try {
         const ev = JSON.parse(e.data);
@@ -341,6 +348,7 @@
       } catch (_) {}
     };
     es.onerror = function() {
+      sseDisconnected = true;
       es.close();
       setTimeout(connectSSE, 2000);
     };

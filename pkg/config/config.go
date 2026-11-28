@@ -300,9 +300,10 @@ const (
 
 // PluginOverlayStyle holds persisted OBS Designer styling for one plugin-provided overlay widget.
 type PluginOverlayStyle struct {
-	Values       map[string]any `json:"values,omitempty"`
-	CustomCSS    string         `json:"custom_css,omitempty"`
-	UseHostTheme bool           `json:"use_host_theme,omitempty"`
+	Values          map[string]any `json:"values,omitempty"`
+	CustomCSS       string         `json:"custom_css,omitempty"`
+	UseHostTheme    bool           `json:"use_host_theme,omitempty"`
+	HideCardBorders bool           `json:"hide_card_borders,omitempty"`
 }
 
 // WebSocketConfig configures the local dual-mode (Protobuf + JSON) WebSocket, HTTP REST control server,

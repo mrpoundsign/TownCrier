@@ -282,8 +282,9 @@ func (s *Server) BroadcastPluginEvent(pluginUUID, eventName, jsonPayload string)
 // to connected plugin overlay SSE subscribers.
 func (s *Server) BroadcastPluginStyle(pluginUUID, widgetID string, style config.PluginOverlayStyle, hostTheme map[string]string) {
 	styleCopy := config.PluginOverlayStyle{
-		CustomCSS:    style.CustomCSS,
-		UseHostTheme: style.UseHostTheme,
+		CustomCSS:       style.CustomCSS,
+		UseHostTheme:    style.UseHostTheme,
+		HideCardBorders: style.HideCardBorders,
 	}
 	if style.Values != nil {
 		styleCopy.Values = maps.Clone(style.Values)
@@ -464,6 +465,7 @@ func (s *Server) Start(host string, port int, authToken string) error {
 	mux.Handle("/api/overlay/stream", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayStream)))
 	mux.Handle("/api/overlay/subtitles", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlaySubtitles)))
 	mux.Handle("/api/overlay/subtitles/stream", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlaySubtitlesStream)))
+	mux.Handle("/api/overlay/events", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayEvents)))
 	mux.Handle("/api/overlay/style", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayStyle)))
 	mux.Handle("/plugins/", s.withCORSAndAuth(http.HandlerFunc(s.handlePluginRoutes)))
 

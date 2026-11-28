@@ -36,6 +36,9 @@ type mockController struct {
 	overlayEmotes []chat.EmoteSpan
 	customCSS     string
 	styleJSON     string
+	unifiedWidth  int
+	unifiedHeight int
+	unifiedLayout string
 }
 
 func newMockController() *mockController {
@@ -182,10 +185,21 @@ func (m *mockController) emitOverlayEvent(ev OverlayStreamEvent) {
 func (m *mockController) GetOverlayStyle() OverlayStyleConfig {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	w := m.unifiedWidth
+	h := m.unifiedHeight
+	if w <= 0 {
+		w = 1920
+	}
+	if h <= 0 {
+		h = 1080
+	}
 	return OverlayStyleConfig{
-		CustomCSS:   m.customCSS,
-		StyleJSON:   m.styleJSON,
-		TTSPosition: "bottom",
+		CustomCSS:         m.customCSS,
+		StyleJSON:         m.styleJSON,
+		TTSPosition:       "bottom",
+		UnifiedWidth:      w,
+		UnifiedHeight:     h,
+		UnifiedLayoutJSON: m.unifiedLayout,
 	}
 }
 
@@ -194,6 +208,14 @@ func (m *mockController) SaveOverlayStyle(customCSS, styleJSON string) error {
 	defer m.mu.Unlock()
 	m.customCSS = customCSS
 	m.styleJSON = styleJSON
+	return nil
+}
+
+func (m *mockController) SaveUnifiedLayout(width, height int, layoutJSON string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.unifiedWidth, m.unifiedHeight = config.NormalizeUnifiedOverlaySize(width, height)
+	m.unifiedLayout = layoutJSON
 	return nil
 }
 
@@ -653,7 +675,7 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 	}
 	bodyUni, _ := io.ReadAll(resUni.Body)
 	_ = resUni.Body.Close()
-	if resUni.StatusCode != http.StatusOK || !strings.Contains(string(bodyUni), "TownCrier — Unified OBS Canvas Overlay") || !strings.Contains(string(bodyUni), "--sub-text-align") {
+	if resUni.StatusCode != http.StatusOK || !strings.Contains(string(bodyUni), "TownCrier — Unified OBS Canvas Overlay") || !strings.Contains(string(bodyUni), "--sub-text-align") || !strings.Contains(string(bodyUni), "style.zIndex") || !strings.Contains(string(bodyUni), "isolation: isolate") || !strings.Contains(string(bodyUni), "/api/overlay/events") || !strings.Contains(string(bodyUni), "ensureUnifiedReloadStream") {
 		t.Fatalf("unexpected /overlay response: status=%d", resUni.StatusCode)
 	}
 
@@ -663,10 +685,78 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 	}
 	bodyDes, _ := io.ReadAll(resDes.Body)
 	_ = resDes.Body.Close()
-	for _, want := range []string{"subTextOutline", "subOutlineColor", "subTextAlign", "subOverflowMode", "subOverflowDir", "guideCenterX"} {
+	for _, want := range []string{"subTextOutline", "subOutlineColor", "subTextAlign", "subOverflowMode", "subOverflowDir", "subShowCardBg", "hide_card_borders", "guideCenterX", "uniWidgetList", "uni-drag-handle", "style.zIndex", "z-index: 10000"} {
 		if !strings.Contains(string(bodyDes), want) {
 			t.Fatalf("expected /overlay/designer to contain %q", want)
 		}
+	}
+
+	// Verify /api/overlay/events streams event: reload when POST /api/overlay/style saves any target
+	evCtx, evCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer evCancel()
+	evReq, _ := http.NewRequestWithContext(evCtx, http.MethodGet, baseURL+"/api/overlay/events", nil)
+	evResp, err := http.DefaultClient.Do(evReq)
+	if err != nil {
+		t.Fatalf("GET /api/overlay/events failed: %v", err)
+	}
+	defer func() { _ = evResp.Body.Close() }()
+	if evResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on /api/overlay/events, got %d", evResp.StatusCode)
+	}
+	evReader := bufio.NewReader(evResp.Body)
+	connLine, err := evReader.ReadString('\n')
+	if err != nil || !strings.Contains(connLine, ": connected") {
+		t.Fatalf("expected : connected on /api/overlay/events, got %q (err=%v)", connLine, err)
+	}
+	_, _ = evReader.ReadString('\n')
+
+	// Verify POST /api/overlay/style target="unified" persists per-element z values and GET returns them
+	unifiedLayout := `{"tts":{"x":24,"y":4,"w":52,"h":16,"z":3,"scale":100,"visible":true},"chat":{"x":2,"y":36,"w":28,"h":60,"z":1,"scale":100,"visible":true},"subtitles":{"x":22,"y":74,"w":56,"h":22,"z":2,"scale":100,"visible":true}}`
+	uniPayload, err := json.Marshal(map[string]any{
+		"target":              "unified",
+		"unified_width":       1920,
+		"unified_height":      1080,
+		"unified_layout_json": unifiedLayout,
+	})
+	if err != nil {
+		t.Fatalf("marshal unified payload failed: %v", err)
+	}
+	resSaveUni, err := client.Post(baseURL+"/api/overlay/style", "application/json", bytes.NewReader(uniPayload))
+	if err != nil {
+		t.Fatalf("POST /api/overlay/style unified failed: %v", err)
+	}
+	_ = resSaveUni.Body.Close()
+	if resSaveUni.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK saving unified layout, got %d", resSaveUni.StatusCode)
+	}
+
+	var reloadBuf strings.Builder
+	for range 4 {
+		l, rErr := evReader.ReadString('\n')
+		if rErr != nil {
+			t.Fatalf("reading reload event from /api/overlay/events failed: %v", rErr)
+		}
+		reloadBuf.WriteString(l)
+		if strings.Contains(reloadBuf.String(), "event: reload") {
+			break
+		}
+	}
+	if !strings.Contains(reloadBuf.String(), "event: reload") {
+		t.Fatalf("expected event: reload from /api/overlay/events, got %q", reloadBuf.String())
+	}
+
+	resGetUni, err := client.Get(baseURL + "/api/overlay/style")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/style after unified save failed: %v", err)
+	}
+	var gotUniStyle OverlayStyleConfig
+	if err := json.NewDecoder(resGetUni.Body).Decode(&gotUniStyle); err != nil {
+		_ = resGetUni.Body.Close()
+		t.Fatalf("decode unified style failed: %v", err)
+	}
+	_ = resGetUni.Body.Close()
+	if gotUniStyle.UnifiedLayoutJSON != unifiedLayout {
+		t.Fatalf("unified layout JSON mismatch: got %q, want %q", gotUniStyle.UnifiedLayoutJSON, unifiedLayout)
 	}
 
 	// 6. Disabling SubtitlesOverlay returns 404 on both /overlay/subtitles and /overlay

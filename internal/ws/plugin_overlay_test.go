@@ -79,8 +79,9 @@ func (m *mockPluginOverlayController) SavePluginOverlayStyle(pluginUUID, widgetI
 		m.widgetStyles = make(map[string]config.PluginOverlayStyle)
 	}
 	cp := config.PluginOverlayStyle{
-		CustomCSS:    style.CustomCSS,
-		UseHostTheme: style.UseHostTheme,
+		CustomCSS:       style.CustomCSS,
+		UseHostTheme:    style.UseHostTheme,
+		HideCardBorders: style.HideCardBorders,
 	}
 	if style.Values != nil {
 		cp.Values = maps.Clone(style.Values)
@@ -289,9 +290,10 @@ func TestPluginOverlayWidgetsReplayStateStyleDesignerAndSDK(t *testing.T) {
 		"plugin_uuid": "com.example.dj",
 		"widget_id":   "now_playing",
 		"plugin_style": map[string]any{
-			"values":         map[string]any{"accent_color": "#10B981"},
-			"custom_css":     ".card { opacity: 0.75; }",
-			"use_host_theme": false,
+			"values":            map[string]any{"accent_color": "#10B981"},
+			"custom_css":        ".card { opacity: 0.75; }",
+			"use_host_theme":    false,
+			"hide_card_borders": true,
 		},
 	}
 	rawPost, err := json.Marshal(postPayload)
@@ -300,7 +302,9 @@ func TestPluginOverlayWidgetsReplayStateStyleDesignerAndSDK(t *testing.T) {
 	require.NoError(t, err)
 	_ = postResp.Body.Close()
 	require.Equal(t, http.StatusOK, postResp.StatusCode)
-	require.Equal(t, "#10B981", ctrl.GetPluginOverlayStyle("com.example.dj", "now_playing").Values["accent_color"])
+	savedPluginStyle := ctrl.GetPluginOverlayStyle("com.example.dj", "now_playing")
+	require.Equal(t, "#10B981", savedPluginStyle.Values["accent_color"])
+	require.True(t, savedPluginStyle.HideCardBorders)
 
 	var liveBuf strings.Builder
 	for range 8 {
@@ -313,6 +317,14 @@ func TestPluginOverlayWidgetsReplayStateStyleDesignerAndSDK(t *testing.T) {
 	}
 	require.Contains(t, liveBuf.String(), "event: style")
 	require.Contains(t, liveBuf.String(), "#10B981")
+	require.Contains(t, liveBuf.String(), `"hide_card_borders":true`)
+
+	sdkResp, err := http.Get(base + "/overlay/assets/sdk.js")
+	require.NoError(t, err)
+	sdkBody, _ := io.ReadAll(sdkResp.Body)
+	_ = sdkResp.Body.Close()
+	require.Equal(t, http.StatusOK, sdkResp.StatusCode)
+	require.Contains(t, string(sdkBody), "tc-plugin-border-override")
 
 	// 5. Clearing widgets reverts /overlay to 404 when built-in overlays remain off.
 	ctrl.widgets = nil

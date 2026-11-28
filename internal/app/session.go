@@ -2267,8 +2267,9 @@ func (s *Session) SavePluginOverlayStyle(pluginUUID, widgetID string, style conf
 		return errors.New("plugin UUID and widget ID are required")
 	}
 	stCopy := config.PluginOverlayStyle{
-		CustomCSS:    style.CustomCSS,
-		UseHostTheme: style.UseHostTheme,
+		CustomCSS:       style.CustomCSS,
+		UseHostTheme:    style.UseHostTheme,
+		HideCardBorders: style.HideCardBorders,
 	}
 	if style.Values != nil {
 		stCopy.Values = maps.Clone(style.Values)
