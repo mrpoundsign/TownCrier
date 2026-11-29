@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"crypto/rand"
 	"fmt"
 	"net"
 	"net/url"
@@ -391,4 +392,36 @@ func FormatMaskedURL(rawURL string, hostAlias string, revealIP bool) string {
 	}
 
 	return u.Scheme + "://" + u.Host + u.EscapedPath() + querySuffix
+}
+
+// DefaultAuthTokenLength is the default character length for generated OBS-style alphanumeric API tokens.
+const DefaultAuthTokenLength = 32
+
+const authTokenAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+// GenerateAuthToken generates a cryptographically random, URL-safe alphanumeric token
+// (pure [A-Za-z0-9], matching OBS WebSocket style so it never needs URL encoding).
+func GenerateAuthToken(length ...int) (string, error) {
+	n := DefaultAuthTokenLength
+	if len(length) > 0 && length[0] > 0 {
+		n = length[0]
+	}
+	const maxUniformByte = 248 // 62 * 4: reject >= 248 to eliminate modulo bias.
+	out := make([]byte, 0, n)
+	buf := make([]byte, n*2)
+	for len(out) < n {
+		if _, err := rand.Read(buf); err != nil {
+			return "", fmt.Errorf("generate auth token: %w", err)
+		}
+		for _, b := range buf {
+			if b >= maxUniformByte {
+				continue
+			}
+			out = append(out, authTokenAlphabet[int(b)%len(authTokenAlphabet)])
+			if len(out) == n {
+				break
+			}
+		}
+	}
+	return string(out), nil
 }

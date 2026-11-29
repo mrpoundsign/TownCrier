@@ -568,6 +568,7 @@ func (s *Session) Start() error {
 	s.EvaluateIdleState()
 	s.syncVoiceSubtitles(cfg)
 	s.syncMicMonitor(cfg)
+	s.migrateLegacyWebSocketAuthToken()
 	s.syncWSServer(cfg)
 	if s.pluginMgr != nil {
 		_ = s.pluginMgr.Start()
@@ -1970,6 +1971,80 @@ func (s *Session) SetOnVolumeChanged(fn func(vol float32)) {
 	s.onVolumeChanged = fn
 }
 
+// WebSocketAuthToken returns the shared WebSocket/HTTP auth token from OS Keyring,
+// falling back to any legacy plaintext config.WebSocket.AuthToken value.
+func (s *Session) WebSocketAuthToken() string {
+	s.mu.RLock()
+	sec := s.secrets
+	var legacy string
+	if s.cfg != nil {
+		legacy = strings.TrimSpace(s.cfg.WebSocket.AuthToken)
+	}
+	s.mu.RUnlock()
+
+	if sec != nil {
+		if val, err := sec.Get(config.SecretWebSocketAuthToken); err == nil && strings.TrimSpace(val) != "" {
+			return strings.TrimSpace(val)
+		}
+	}
+	return legacy
+}
+
+// SetWebSocketAuthToken persists the WebSocket/HTTP auth token in OS Keyring (or deletes it when empty),
+// clears any legacy plaintext config.WebSocket.AuthToken field, and updates the live server.
+func (s *Session) SetWebSocketAuthToken(token string) error {
+	trimmed := strings.TrimSpace(token)
+	s.mu.RLock()
+	sec := s.secrets
+	srv := s.wsServer
+	hasLegacy := s.cfg != nil && strings.TrimSpace(s.cfg.WebSocket.AuthToken) != ""
+	s.mu.RUnlock()
+
+	if sec != nil {
+		if trimmed == "" {
+			_ = sec.Delete(config.SecretWebSocketAuthToken)
+		} else if err := sec.Set(config.SecretWebSocketAuthToken, trimmed); err != nil {
+			return err
+		}
+	}
+	if hasLegacy {
+		_ = s.UpdateConfig(func(c *config.Config) {
+			c.WebSocket.AuthToken = ""
+		})
+	}
+	if srv != nil {
+		srv.SetAuthToken(trimmed)
+		if srv.IsRunning() {
+			srv.BroadcastOverlayReload()
+		}
+	}
+	return nil
+}
+
+func (s *Session) migrateLegacyWebSocketAuthToken() {
+	s.mu.RLock()
+	sec := s.secrets
+	var legacy string
+	if s.cfg != nil {
+		legacy = strings.TrimSpace(s.cfg.WebSocket.AuthToken)
+	}
+	s.mu.RUnlock()
+
+	if sec == nil || legacy == "" {
+		return
+	}
+	existing, err := sec.Get(config.SecretWebSocketAuthToken)
+	if err != nil || strings.TrimSpace(existing) == "" {
+		if setErr := sec.Set(config.SecretWebSocketAuthToken, legacy); setErr != nil {
+			log.Printf("[Session] Warning: failed to migrate WebSocket auth token to keyring: %v", setErr)
+			return
+		}
+	}
+	_ = s.UpdateConfig(func(c *config.Config) {
+		c.WebSocket.AuthToken = ""
+	})
+}
+
 func (s *Session) syncWSServer(cfg *config.Config) {
 	if s.wsServer == nil || cfg == nil {
 		return
@@ -1978,9 +2053,10 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 	if s.pluginMgr != nil && s.pluginMgr.HasRunningOverlayWidgets() {
 		anyOn = true
 	}
+	authToken := s.WebSocketAuthToken()
 	s.wsServer.SetFeatures(controlOn, ttsOverlayOn, chatOverlayOn)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfg.EffectiveSubtitlesOverlayEnabled())
-	s.wsServer.SetAuthToken(cfg.WebSocket.AuthToken)
+	s.wsServer.SetAuthToken(authToken)
 	if !anyOn {
 		if s.wsServer.IsRunning() {
 			_ = s.wsServer.Stop()
@@ -2006,7 +2082,7 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 		}
 		_ = s.wsServer.Stop()
 	}
-	if err := s.wsServer.Start(host, port, cfg.WebSocket.AuthToken); err != nil {
+	if err := s.wsServer.Start(host, port, authToken); err != nil {
 		log.Printf("[Session] Warning: failed to start WebSocket control server on %s: %v", ws.JoinHostPort(host, port), err)
 	}
 }
@@ -2023,8 +2099,8 @@ func (s *Session) wsBindState() (bindHost, prefOverlayHost string, port int, tok
 		if cfg.WebSocket.Port > 0 && cfg.WebSocket.Port <= 65535 {
 			port = cfg.WebSocket.Port
 		}
-		token = strings.TrimSpace(cfg.WebSocket.AuthToken)
 	}
+	token = s.WebSocketAuthToken()
 	loopbackBound = true
 	if s.wsServer != nil && s.wsServer.IsRunning() {
 		if bh := s.wsServer.BindHost(); bh != "" {

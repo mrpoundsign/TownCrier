@@ -2,8 +2,10 @@ package app
 
 import (
 	"fmt"
+	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/websocket"
@@ -113,4 +115,61 @@ func TestSessionOverlayURLAndLocalOverlayURL(t *testing.T) {
 	opt := sess.ResolveOverlayHostWith(ifaces)
 	require.Equal(t, "192.168.1.42", opt.Host)
 	require.Equal(t, "Ethernet", opt.Label)
+}
+
+func TestSessionWebSocketAuthTokenKeyringAndMigration(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = false
+	cfg.Bot.Enabled = false
+	cfg.WebSocket.Enabled = true
+	cfg.WebSocket.Host = "127.0.0.1"
+	cfg.WebSocket.Port = 0
+	cfg.WebSocket.AuthToken = "legacy123"
+
+	secStore := secrets.NewMemoryStore()
+	sess := NewSession(cfg, secStore, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	// Legacy plaintext config token is migrated into OS keyring and scrubbed from config.json.
+	require.Equal(t, "", sess.Config().WebSocket.AuthToken)
+	stored, err := secStore.Get(config.SecretWebSocketAuthToken)
+	require.NoError(t, err)
+	require.Equal(t, "legacy123", stored)
+	require.Equal(t, "legacy123", sess.WebSocketAuthToken())
+	require.Contains(t, sess.OverlayURL("/overlay", nil), "token=legacy123")
+
+	// Updating token persists to keyring, updates OverlayURL, and enforces auth on the live server.
+	require.NoError(t, sess.SetWebSocketAuthToken("NewAlphaNumToken99"))
+	stored, err = secStore.Get(config.SecretWebSocketAuthToken)
+	require.NoError(t, err)
+	require.Equal(t, "NewAlphaNumToken99", stored)
+	require.Equal(t, "NewAlphaNumToken99", sess.WebSocketAuthToken())
+	require.Equal(t, "", sess.Config().WebSocket.AuthToken)
+	require.Contains(t, sess.OverlayURL("/overlay", nil), "token=NewAlphaNumToken99")
+
+	port := sess.WSServer().Port()
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	resOld, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/status?token=legacy123", port))
+	require.NoError(t, err)
+	_ = resOld.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, resOld.StatusCode)
+
+	resNew, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/status?token=NewAlphaNumToken99", port))
+	require.NoError(t, err)
+	_ = resNew.Body.Close()
+	require.Equal(t, http.StatusOK, resNew.StatusCode)
+
+	// Clearing token removes it from keyring and disables auth check on live server.
+	require.NoError(t, sess.SetWebSocketAuthToken(""))
+	_, err = secStore.Get(config.SecretWebSocketAuthToken)
+	require.Error(t, err)
+	require.Equal(t, "", sess.WebSocketAuthToken())
+
+	resOpen, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/status", port))
+	require.NoError(t, err)
+	_ = resOpen.Body.Close()
+	require.Equal(t, http.StatusOK, resOpen.StatusCode)
 }

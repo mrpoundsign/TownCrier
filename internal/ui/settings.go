@@ -173,6 +173,8 @@ type SettingsView struct {
 	wsHostEntry                       *ScrollPassEntry
 	wsPortEntry                       *ScrollPassEntry
 	wsTokenEntry                      *ScrollPassEntry
+	wsGenerateTokenBtn                *widget.Button
+	wsCopyTokenBtn                    *widget.Button
 	wsStatusDot                       *canvas.Image
 	wsStatusLabel                     *widget.Label
 	wsRevealLANIPs                    bool
@@ -1093,7 +1095,7 @@ func (v *SettingsView) SyncFromConfig() {
 		v.wsPortEntry.SetText(strconv.Itoa(v.cfg.WebSocket.Port))
 	}
 	if v.wsTokenEntry != nil {
-		v.wsTokenEntry.SetText(v.cfg.WebSocket.AuthToken)
+		v.wsTokenEntry.SetText(v.wsAuthToken())
 	}
 	if v.wsOverlayCustomEntry != nil {
 		v.wsOverlayCustomEntry.SetText(v.cfg.WebSocket.OverlayHost)
@@ -1885,6 +1887,27 @@ func (v *SettingsView) listLANInterfaces(refresh bool) []ws.NetworkInterface {
 	return ifaces
 }
 
+func (v *SettingsView) wsAuthToken() string {
+	if v.session != nil {
+		return v.session.WebSocketAuthToken()
+	}
+	if cfg := v.currentConfig(); cfg != nil {
+		return strings.TrimSpace(cfg.WebSocket.AuthToken)
+	}
+	return ""
+}
+
+func (v *SettingsView) saveWSAuthToken(newToken string) error {
+	trimmed := strings.TrimSpace(newToken)
+	if v.session != nil {
+		return v.session.SetWebSocketAuthToken(trimmed)
+	}
+	v.updateConfig(func(c *config.Config) {
+		c.WebSocket.AuthToken = trimmed
+	})
+	return nil
+}
+
 func (v *SettingsView) wsBindConfigState() (bindHost, prefOverlayHost string, port int, token string, loopbackBound bool) {
 	cfg := v.currentConfig()
 	bindHost = config.DefaultWebSocketHost
@@ -1897,8 +1920,8 @@ func (v *SettingsView) wsBindConfigState() (bindHost, prefOverlayHost string, po
 		if cfg.WebSocket.Port > 0 && cfg.WebSocket.Port <= 65535 {
 			port = cfg.WebSocket.Port
 		}
-		token = strings.TrimSpace(cfg.WebSocket.AuthToken)
 	}
+	token = v.wsAuthToken()
 	loopbackBound = true
 	if v.session != nil && v.session.WSServer() != nil && v.session.WSServer().IsRunning() {
 		srv := v.session.WSServer()
@@ -2279,13 +2302,12 @@ func (v *SettingsView) refreshWSStatusLabel() {
 	}
 	if v.wsLANAuthWarnRow != nil {
 		bindH := config.DefaultWebSocketHost
-		tok := ""
 		if cfg != nil {
 			if h := ws.NormalizeHost(cfg.WebSocket.Host); h != "" {
 				bindH = h
 			}
-			tok = strings.TrimSpace(cfg.WebSocket.AuthToken)
 		}
+		tok := v.wsAuthToken()
 		if !ws.IsLoopbackHost(bindH) && tok == "" {
 			v.wsLANAuthWarnRow.Show()
 		} else {
@@ -3013,8 +3035,8 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 
 	tokenEntry := NewScrollPassEntry()
 	tokenEntry.Password = true
-	tokenEntry.SetPlaceHolder("Optional shared secret token (leave blank for localhost no-auth)")
-	tokenEntry.SetText(cfg.WebSocket.AuthToken)
+	tokenEntry.SetPlaceHolder("Optional shared secret (stored encrypted in OS Keyring)")
+	tokenEntry.SetText(v.wsAuthToken())
 	v.wsTokenEntry = tokenEntry
 
 	applyNetBtn := widget.NewButtonWithIcon("Apply Network Settings", theme.ConfirmIcon(), func() {
@@ -3041,11 +3063,23 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 			return
 		}
 		newToken := strings.TrimSpace(tokenEntry.Text)
-		v.updateConfig(func(c *config.Config) {
-			c.WebSocket.Host = newHost
-			c.WebSocket.Port = newPort
-			c.WebSocket.AuthToken = newToken
-		})
+		if v.session != nil {
+			v.updateConfig(func(c *config.Config) {
+				c.WebSocket.Host = newHost
+				c.WebSocket.Port = newPort
+				c.WebSocket.AuthToken = ""
+			})
+			if tokErr := v.saveWSAuthToken(newToken); tokErr != nil {
+				v.setStatus(fmt.Sprintf("⚠️ Saved network settings, but failed to save Auth Token to OS Keyring: %v", tokErr))
+				return
+			}
+		} else {
+			v.updateConfig(func(c *config.Config) {
+				c.WebSocket.Host = newHost
+				c.WebSocket.Port = newPort
+				c.WebSocket.AuthToken = newToken
+			})
+		}
 		v.listLANInterfaces(true)
 		v.syncRevealButtons()
 		v.refreshListenSelectOptions()
@@ -3065,8 +3099,62 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsApplyNetBtn = applyNetBtn
 
+	v.wsGenerateTokenBtn = widget.NewButtonWithIcon("Generate", theme.ViewRefreshIcon(), func() {
+		applyGenerated := func() {
+			tok, genErr := ws.GenerateAuthToken()
+			if genErr != nil {
+				v.setStatus(fmt.Sprintf("⚠️ Failed to generate Auth Token: %v", genErr))
+				return
+			}
+			if saveErr := v.saveWSAuthToken(tok); saveErr != nil {
+				v.setStatus(fmt.Sprintf("⚠️ Failed to save Auth Token to OS Keyring: %v", saveErr))
+				return
+			}
+			tokenEntry.SetText(tok)
+			if appObj := fyne.CurrentApp(); appObj != nil && appObj.Clipboard() != nil {
+				appObj.Clipboard().SetContent(tok)
+			}
+			v.refreshWSStatusLabel()
+			if v.onOverlayChanged != nil {
+				v.onOverlayChanged()
+			}
+			v.setStatus("✓ Generated new Auth Token (saved in OS Keyring) and copied to clipboard.")
+		}
+		if v.wsAuthToken() != "" && v.window != nil {
+			dialog.ShowConfirm(
+				"Rotate Auth Token?",
+				"Generate a new Auth Token?\n\nExisting OBS Browser Sources, Stream Deck, and PoundControl connections using the old token will need to be updated.",
+				func(confirmed bool) {
+					if confirmed {
+						applyGenerated()
+					}
+				},
+				v.window,
+			)
+			return
+		}
+		applyGenerated()
+	})
+	v.wsGenerateTokenBtn.Importance = widget.MediumImportance
+
+	v.wsCopyTokenBtn = widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() {
+		tok := strings.TrimSpace(tokenEntry.Text)
+		if tok == "" {
+			tok = v.wsAuthToken()
+		}
+		if tok == "" {
+			v.setStatus("⚠️ No Auth Token is set yet — click Generate to create one.")
+			return
+		}
+		if appObj := fyne.CurrentApp(); appObj != nil && appObj.Clipboard() != nil {
+			appObj.Clipboard().SetContent(tok)
+		}
+		v.setStatus("✓ Copied Auth Token to clipboard.")
+	})
+	v.wsCopyTokenBtn.Importance = widget.MediumImportance
+
 	portApplyRow := container.NewBorder(nil, nil, widget.NewLabel("Port:"), applyNetBtn, portEntry)
-	tokenRow := container.NewBorder(nil, nil, widget.NewLabel("Auth Token:"), nil, tokenEntry)
+	tokenRow := container.NewBorder(nil, nil, widget.NewLabel("Auth Token:"), container.NewHBox(v.wsGenerateTokenBtn, v.wsCopyTokenBtn), tokenEntry)
 
 	lanWarnLbl := widget.NewLabel("⚠ Listening on LAN without an Auth Token — consider setting a token so other devices on your network cannot trigger TTS or bot actions.")
 	lanWarnLbl.Wrapping = fyne.TextWrapWord

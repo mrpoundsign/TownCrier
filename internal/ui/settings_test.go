@@ -1352,3 +1352,92 @@ func TestSettingsView_LANBindingAndStreamSafeMasking(t *testing.T) {
 		t.Fatalf("expected LAN IPs to be hidden again, link=%q status=%q", view.wsUnifiedLink.Text, view.wsStatusLabel.Text)
 	}
 }
+
+func TestSettingsView_AuthTokenGenerateCopyAndKeyring(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("AuthTokenKeyringTest")
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	cfg.WebSocket.TTSOverlayEnabled = true
+	cfg.WebSocket.Host = "0.0.0.0"
+
+	secStore := secrets.NewMemoryStore()
+	sess := app.NewSession(cfg, secStore, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	if err := sess.Start(); err != nil {
+		t.Fatalf("sess.Start failed: %v", err)
+	}
+
+	var lastStatus string
+	view := NewSettingsView(w, cfg, nil, nil)
+	view.SetSession(sess)
+	view.SetStatusHandler(func(msg string) { lastStatus = msg })
+	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	view.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	view.SetNetworkInterfaceEnumerator(func() []ws.NetworkInterface {
+		return []ws.NetworkInterface{{Name: "Ethernet", IP: "192.168.1.42", IsPrimary: true}}
+	})
+	_ = view.Build()
+
+	// Initially no token -> LAN no-auth warning is visible.
+	if !view.wsLANAuthWarnRow.Visible() {
+		t.Fatal("expected wsLANAuthWarnRow to be visible when listening on LAN with empty token")
+	}
+
+	// First Generate creates a 32-char pure alphanumeric token immediately, stores it in keyring,
+	// copies it to clipboard, keeps config.json AuthToken empty, clears warning, and never prints raw token.
+	view.wsGenerateTokenBtn.Tapped(nil)
+	tok := view.wsTokenEntry.Text
+	if len(tok) != ws.DefaultAuthTokenLength {
+		t.Fatalf("expected generated token length %d, got %d (%q)", ws.DefaultAuthTokenLength, len(tok), tok)
+	}
+	for i := range len(tok) {
+		c := tok[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlphaNum {
+			t.Fatalf("expected pure alphanumeric token, got %q", tok)
+		}
+	}
+	stored, err := secStore.Get(config.SecretWebSocketAuthToken)
+	if err != nil || stored != tok {
+		t.Fatalf("expected token %q in keyring, got %q (err=%v)", tok, stored, err)
+	}
+	if sess.Config().WebSocket.AuthToken != "" {
+		t.Fatalf("expected config.WebSocket.AuthToken to remain empty, got %q", sess.Config().WebSocket.AuthToken)
+	}
+	if appObj.Clipboard().Content() != tok {
+		t.Fatalf("expected clipboard %q, got %q", tok, appObj.Clipboard().Content())
+	}
+	if strings.Contains(lastStatus, tok) {
+		t.Fatalf("expected status toast not to leak raw token, got %q", lastStatus)
+	}
+	if view.wsLANAuthWarnRow.Visible() {
+		t.Fatal("expected wsLANAuthWarnRow to hide after generating token")
+	}
+	if !strings.Contains(view.wsUnifiedLink.Text, "token=••••") || strings.Contains(view.wsUnifiedLink.Text, tok) {
+		t.Fatalf("expected masked token in overlay link, got %q", view.wsUnifiedLink.Text)
+	}
+
+	// Copy button copies existing token without leaking it in status.
+	appObj.Clipboard().SetContent("")
+	lastStatus = ""
+	view.wsCopyTokenBtn.Tapped(nil)
+	if appObj.Clipboard().Content() != tok {
+		t.Fatalf("expected Copy button to restore clipboard %q, got %q", tok, appObj.Clipboard().Content())
+	}
+	if strings.Contains(lastStatus, tok) {
+		t.Fatalf("expected Copy status toast not to leak raw token, got %q", lastStatus)
+	}
+
+	// Second Generate while a token already exists opens a confirmation dialog instead of rotating immediately.
+	view.wsGenerateTokenBtn.Tapped(nil)
+	if len(w.Canvas().Overlays().List()) == 0 {
+		t.Fatal("expected confirmation dialog overlay when rotating an existing Auth Token")
+	}
+	if view.wsTokenEntry.Text != tok {
+		t.Fatalf("expected token not to rotate before confirmation, got %q", view.wsTokenEntry.Text)
+	}
+}

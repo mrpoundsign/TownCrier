@@ -294,8 +294,9 @@ type UpdateConfig struct {
 }
 
 const (
-	DefaultWebSocketHost = "127.0.0.1"
-	DefaultWebSocketPort = 8765
+	DefaultWebSocketHost     = "127.0.0.1"
+	DefaultWebSocketPort     = 8765
+	SecretWebSocketAuthToken = "websocket_auth_token"
 )
 
 // PluginOverlayStyle holds persisted OBS Designer styling for one plugin-provided overlay widget.
@@ -325,7 +326,7 @@ type WebSocketConfig struct {
 	Host                    string                        `json:"host"`
 	OverlayHost             string                        `json:"overlay_host,omitempty"` // Preferred host/IP for generated OBS overlay URLs (empty = auto)
 	Port                    int                           `json:"port"`
-	AuthToken               string                        `json:"auth_token,omitempty"`
+	AuthToken               string                        `json:"auth_token,omitempty"` // Legacy config fallback; persisted encrypted in OS Keyring under SecretWebSocketAuthToken
 }
 
 // NormalizeUnifiedOverlaySize clamps custom unified canvas dimensions to sensible bounds, defaulting to 1920x1080.

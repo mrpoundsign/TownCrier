@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 
@@ -156,4 +157,24 @@ func TestFormatOptionLabelAndMaskedURL(t *testing.T) {
 
 	// Avoid double "LAN LAN".
 	require.False(t, strings.Contains(FormatMaskedURL("http://192.168.1.42:8765/overlay", "Custom LAN", false), "LAN LAN"))
+}
+
+func TestGenerateAuthToken(t *testing.T) {
+	tok1, err := GenerateAuthToken()
+	require.NoError(t, err)
+	require.Len(t, tok1, DefaultAuthTokenLength)
+	require.Equal(t, tok1, url.QueryEscape(tok1))
+	for i := range len(tok1) {
+		c := tok1[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		require.True(t, isAlphaNum, "unexpected non-alphanumeric byte %q in token %q", c, tok1)
+	}
+
+	tok2, err := GenerateAuthToken()
+	require.NoError(t, err)
+	require.NotEqual(t, tok1, tok2)
+
+	shortTok, err := GenerateAuthToken(16)
+	require.NoError(t, err)
+	require.Len(t, shortTok, 16)
 }
