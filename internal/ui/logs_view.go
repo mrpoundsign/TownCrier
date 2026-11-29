@@ -27,10 +27,36 @@ import (
 
 const (
 	logsPageSize               = 50
+	liveLogChunkSize           = 100
+	liveLogScrollThresholdPx   = float32(240)
 	maxLiveTailRows            = 150
 	searchDebounceDuration     = 200 * time.Millisecond
 	liveRenderCoalesceDuration = 15 * time.Millisecond
 )
+
+var logsPageSizeOptions = []string{
+	"50 / page",
+	"100 / page",
+	"250 / page",
+	"500 / page",
+}
+
+func parseLogsPageSize(label string) int {
+	clean := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(label), "/ page"))
+	if n, err := strconv.Atoi(clean); err == nil && n > 0 {
+		return n
+	}
+	return logsPageSize
+}
+
+func formatLogsPageSize(n int) string {
+	switch n {
+	case 50, 100, 250, 500:
+		return fmt.Sprintf("%d / page", n)
+	default:
+		return fmt.Sprintf("%d / page", logsPageSize)
+	}
+}
 
 // uiRenderMu serializes background-goroutine UI render batches across views.
 // In Fyne's headless test driver, fyne.Do(fn) executes directly on the calling
@@ -83,29 +109,34 @@ type LogsView struct {
 	window  fyne.Window
 	session *app.Session
 
-	mu           sync.Mutex
-	closed       bool
-	entries      []eventlog.Entry
-	totalCount   int
-	currentPage  int
-	liveTail         bool
-	zeroChrome       bool
-	dashboardMode    bool
-	activeSpeakingID string
-	hideBots         bool
-	showSummary  bool
-	fromDate     *time.Time
-	toDate       *time.Time
-	unsubLive    func()
-	unsubHeld    func()
-	searchTimer  *time.Timer
-	renderTimer  *time.Timer
-	tabActive    bool
-	renderDirty  bool
-	renderCount  uint64
-	queryCancel  context.CancelFunc
-	querySeq     uint64
-	initializing bool
+	mu                sync.Mutex
+	closed            bool
+	entries           []eventlog.Entry
+	totalCount        int
+	currentPage       int
+	pageSize          int
+	liveTail          bool
+	zeroChrome        bool
+	dashboardMode     bool
+	loadingMore       bool
+	loadedOlderChunks bool
+	scrolledFromTop   bool
+	activeSpeakingID  string
+	hideBots          bool
+	showSummary       bool
+	fromDate          *time.Time
+	toDate            *time.Time
+	unsubLive         func()
+	unsubHeld         func()
+	searchTimer       *time.Timer
+	renderTimer       *time.Timer
+	tabActive         bool
+	renderDirty       bool
+	renderCount       uint64
+	queryCancel       context.CancelFunc
+	loadMoreCancel    context.CancelFunc
+	querySeq          uint64
+	initializing      bool
 
 	liveTailCheck    *widget.Check
 	hideBotsCheck    *widget.Check
@@ -131,8 +162,9 @@ type LogsView struct {
 	addLiveLogBtn        *widget.Button
 	disabledBanner       *fyne.Container
 
-	presetChatScale        int
-	chatPanelThemeOverride *container.ThemeOverride
+	presetChatScale          int
+	chatPanelThemeOverride   *container.ThemeOverride
+	tableHeaderThemeOverride *container.ThemeOverride
 
 	selectedSessionID      int64
 	selectedSessionIDs     []int64
@@ -154,6 +186,8 @@ type LogsView struct {
 
 	summaryLabel     *widget.Label
 	hoverInfoLabel   *hoverCellLabel
+	pageSizeSel      *widget.Select
+	pageInfoLabel    *widget.Label
 	prevPageBtn      *widget.Button
 	nextPageBtn      *widget.Button
 	filterToggleBtn  *widget.Button
@@ -219,6 +253,7 @@ func NewLogsView(w fyne.Window, session *app.Session) *LogsView {
 	v := &LogsView{
 		window:            w,
 		session:           session,
+		pageSize:          logsPageSize,
 		liveTail:          true,
 		hideBots:          true,
 		showSummary:       true,
@@ -229,6 +264,23 @@ func NewLogsView(w fyne.Window, session *app.Session) *LogsView {
 	}
 	v.listBox = newNotifyVBoxContainer(v.updateVisibleEmotes)
 	return v
+}
+
+func (v *LogsView) effectivePageSize() int {
+	if v == nil {
+		return logsPageSize
+	}
+	v.mu.Lock()
+	zc := v.zeroChrome
+	ps := v.pageSize
+	v.mu.Unlock()
+	if zc {
+		return liveLogChunkSize
+	}
+	if ps <= 0 {
+		return logsPageSize
+	}
+	return ps
 }
 
 // SetTabActive notifies LogsView whether its containing tab is currently visible in the main window.
@@ -378,6 +430,12 @@ func (v *LogsView) ApplyChatScale() {
 			uiRenderMu.Lock()
 			v.chatPanelThemeOverride.Theme = NewScaledChatTheme(s)
 			v.chatPanelThemeOverride.Refresh()
+			uiRenderMu.Unlock()
+		}
+		if v.tableHeaderThemeOverride != nil {
+			uiRenderMu.Lock()
+			v.tableHeaderThemeOverride.Theme = NewScaledChatTheme(min(s, 1.0))
+			v.tableHeaderThemeOverride.Refresh()
 			uiRenderMu.Unlock()
 		}
 		v.mu.Lock()
@@ -543,6 +601,13 @@ func (v *LogsView) Close() {
 		v.queryCancel()
 		v.queryCancel = nil
 	}
+	if v.loadMoreCancel != nil {
+		v.loadMoreCancel()
+		v.loadMoreCancel = nil
+	}
+	v.loadingMore = false
+	v.loadedOlderChunks = false
+	v.scrolledFromTop = false
 	v.querySeq++
 	var toClose []*liveLogWindow
 	for _, lw := range v.openLiveWindows {
@@ -602,7 +667,10 @@ func (v *LogsView) Build() fyne.CanvasObject {
 	v.listBox = newNotifyVBoxContainer(v.updateVisibleEmotes)
 	listScroll := newPanelVScroll(v.listBox)
 	v.listScroll = listScroll
-	listScroll.OnScrolled = func(fyne.Position) {
+	listScroll.OnScrolled = func(pos fyne.Position) {
+		v.mu.Lock()
+		v.scrolledFromTop = pos.Y > 40
+		v.mu.Unlock()
 		v.updateVisibleEmotes()
 	}
 	if v.userSearchEntry != nil {
@@ -708,9 +776,17 @@ func newBorderedControl(ctrl fyne.CanvasObject) fyne.CanvasObject {
 	return container.NewStack(box, ctrl)
 }
 
+func (v *LogsView) currentSummaryWidth() float32 {
+	w := v.currentTableWidth() - 24
+	if w < 200 {
+		return 200
+	}
+	return w
+}
+
 func (v *LogsView) initSummaryTotalsBanner() {
 	v.summaryTotalsLabel = widget.NewLabelWithStyle("", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
-	v.summaryTotalsItemsBox = container.NewHBox(v.summaryTotalsLabel)
+	v.summaryTotalsItemsBox = container.New(&pillFlowLayout{getWidth: v.currentSummaryWidth, getScale: v.chatScaleFactor}, v.summaryTotalsLabel)
 	totalsBg := canvas.NewRectangle(colorSlateSurface)
 	totalsBorder := canvas.NewRectangle(colorSkyBlueDim)
 	totalsBorder.SetMinSize(fyne.NewSize(1, 1))
@@ -781,28 +857,41 @@ func (v *LogsView) buildSummaryTotalsObjects(s eventlog.QuerySummary) []fyne.Can
 		return nil
 	}
 
+	v.mu.Lock()
+	selSession := v.selectedSessionID
+	v.mu.Unlock()
+
 	scale := v.chatScaleFactor()
+	padS := chatPaddingScale(scale)
 	var objs []fyne.CanvasObject
 	switch {
 	case v.zeroChrome && v.dashboardMode:
-		scopeLbl := canvas.NewText("Session Totals:", colorSlateMuted)
+		scopeTitle := "Session Totals:"
+		if selSession == sessionIDAll {
+			scopeTitle = "All Sessions:"
+		}
+		scopeLbl := canvas.NewText(scopeTitle, colorSlateMuted)
 		scopeLbl.TextSize = 12.5 * scale
 		scopeLbl.TextStyle = fyne.TextStyle{Bold: true}
-		objs = append(objs, container.NewCenter(newPaddingBox(0, 0, 2, 0, scopeLbl)))
+		objs = append(objs, container.NewCenter(newPaddingBox(0, 0, 2*padS, 0, scopeLbl)))
 	case v.zeroChrome:
-		objs = append(objs, container.NewCenter(NewBadgePill("LIVE", badgeEmerald)))
-		scopeLbl := canvas.NewText("This Session:", colorSlateMuted)
+		objs = append(objs, container.NewCenter(NewScaledBadgePill("LIVE", badgeEmerald, scale)))
+		scopeTitle := "This Session:"
+		if selSession == sessionIDAll {
+			scopeTitle = "All Sessions:"
+		}
+		scopeLbl := canvas.NewText(scopeTitle, colorSlateMuted)
 		scopeLbl.TextSize = 12.5 * scale
 		scopeLbl.TextStyle = fyne.TextStyle{Bold: true}
-		objs = append(objs, container.NewCenter(newPaddingBox(4, 0, 2, 0, scopeLbl)))
+		objs = append(objs, container.NewCenter(newPaddingBox(2*padS, 0, 2*padS, 0, scopeLbl)))
 	default:
 		matchLbl := canvas.NewText("Matching Totals:", colorSlateMuted)
 		matchLbl.TextSize = 12.5 * scale
 		matchLbl.TextStyle = fyne.TextStyle{Bold: true}
-		objs = append(objs, container.NewCenter(newPaddingBox(0, 0, 2, 0, matchLbl)))
+		objs = append(objs, container.NewCenter(newPaddingBox(0, 0, 2*padS, 0, matchLbl)))
 	}
 	for _, text := range items {
-		objs = append(objs, container.NewCenter(newPaddingBox(6, 0, 0, 0, NewBadgePill(text, badgeSlate))))
+		objs = append(objs, container.NewCenter(NewScaledBadgePill(text, badgeSlate, scale)))
 	}
 	return objs
 }
@@ -1685,12 +1774,40 @@ func (v *LogsView) buildPaginationBar() *fyne.Container {
 	v.hoverInfoLabel = v.newHoverCellLabel(logsIconLegendText, "", fyne.TextStyle{})
 	v.hoverInfoLabel.Alignment = fyne.TextAlignCenter
 
+	v.pageSizeSel = widget.NewSelect(logsPageSizeOptions, func(selected string) {
+		if v.initializing {
+			return
+		}
+		newSize := parseLogsPageSize(selected)
+		v.mu.Lock()
+		v.pageSize = newSize
+		v.currentPage = 0
+		v.mu.Unlock()
+		if v.listScroll != nil {
+			v.listScroll.ScrollToTop()
+		}
+		v.RefreshQuery()
+	})
+	prevInit := v.initializing
+	v.initializing = true
+	v.pageSizeSel.SetSelected(formatLogsPageSize(v.effectivePageSize()))
+	v.initializing = prevInit
+	pageSizeSpacer := canvas.NewRectangle(color.Transparent)
+	pageSizeSpacer.SetMinSize(fyne.NewSize(120, 1))
+	pageSizeCtrl := newBorderedControl(container.NewStack(pageSizeSpacer, v.pageSizeSel))
+
+	v.pageInfoLabel = widget.NewLabelWithStyle("", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	v.pageInfoLabel.Hide()
+
 	v.prevPageBtn = widget.NewButtonWithIcon("Prev", theme.NavigateBackIcon(), func() {
 		v.mu.Lock()
 		if v.currentPage > 0 {
 			v.currentPage--
 		}
 		v.mu.Unlock()
+		if v.listScroll != nil {
+			v.listScroll.ScrollToTop()
+		}
 		v.RefreshQuery()
 	})
 	v.prevPageBtn.Disable()
@@ -1703,12 +1820,15 @@ func (v *LogsView) buildPaginationBar() *fyne.Container {
 		if v.liveTailCheck != nil {
 			v.liveTailCheck.SetChecked(false)
 		}
+		if v.listScroll != nil {
+			v.listScroll.ScrollToTop()
+		}
 		v.RefreshQuery()
 	})
 	v.nextPageBtn.Disable()
 
 	leftBox := container.NewHBox(v.filterToggleBtn, widget.NewSeparator(), v.summaryLabel)
-	navBox := container.NewHBox(v.prevPageBtn, v.nextPageBtn)
+	navBox := container.NewHBox(pageSizeCtrl, widget.NewSeparator(), v.prevPageBtn, v.pageInfoLabel, v.nextPageBtn)
 	return container.NewBorder(nil, widget.NewSeparator(), leftBox, navBox, container.NewThemeOverride(v.hoverInfoLabel, &mutedTextTheme{}))
 }
 
@@ -1718,20 +1838,23 @@ func (v *LogsView) buildTableHeader() fyne.CanvasObject {
 	bottomBorder.SetMinSize(fyne.NewSize(1, 1))
 
 	colHdr := func(title string, align fyne.TextAlign) *widget.Label {
-		return widget.NewLabelWithStyle(title, align, fyne.TextStyle{Bold: true})
+		lbl := widget.NewLabelWithStyle(title, align, fyne.TextStyle{Bold: true})
+		lbl.Truncation = fyne.TextTruncateEllipsis
+		return lbl
 	}
 
-	cols := container.New(&logTableLayout{getWidth: v.currentTableWidth, getScale: v.chatScaleFactor},
+	cols := container.New(&logTableLayout{getWidth: v.currentTableWidth, getScale: v.chatScaleFactor, isHeader: true},
 		colHdr("Time", fyne.TextAlignLeading),
 		colHdr("Service", fyne.TextAlignCenter),
 		colHdr("User", fyne.TextAlignLeading),
 		colHdr("Message", fyne.TextAlignLeading),
 		colHdr("TTS Status", fyne.TextAlignCenter),
 	)
+	v.tableHeaderThemeOverride = container.NewThemeOverride(cols, NewScaledChatTheme(min(v.chatScaleFactor(), 1.0)))
 
 	return container.NewStack(
 		headerBg,
-		container.NewBorder(nil, bottomBorder, nil, nil, cols),
+		container.NewBorder(nil, bottomBorder, nil, nil, v.tableHeaderThemeOverride),
 	)
 }
 
@@ -1894,6 +2017,7 @@ func (v *LogsView) currentFilter() eventlog.QueryFilter {
 		excludedUsers = bots.ExcludedUserNames(cfg)
 	}
 
+	limit := v.effectivePageSize()
 	return eventlog.QueryFilter{
 		SessionID:     sessionID,
 		SessionIDs:    multiSessions,
@@ -1906,8 +2030,8 @@ func (v *LogsView) currentFilter() eventlog.QueryFilter {
 		OutcomeMode:   mode,
 		HideBots:      hideBots,
 		ExcludedUsers: excludedUsers,
-		Limit:         logsPageSize,
-		Offset:        page * logsPageSize,
+		Limit:         limit,
+		Offset:        page * limit,
 		SkipSummary:   page > 0,
 	}
 }
@@ -1936,6 +2060,13 @@ func (v *LogsView) runAsyncQuery() {
 	if v.queryCancel != nil {
 		v.queryCancel()
 	}
+	if v.loadMoreCancel != nil {
+		v.loadMoreCancel()
+		v.loadMoreCancel = nil
+	}
+	v.loadingMore = false
+	v.loadedOlderChunks = false
+	v.scrolledFromTop = false
 	v.querySeq++
 	seq := v.querySeq
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1992,6 +2123,13 @@ func (v *LogsView) RefreshQuery() {
 		v.queryCancel()
 		v.queryCancel = nil
 	}
+	if v.loadMoreCancel != nil {
+		v.loadMoreCancel()
+		v.loadMoreCancel = nil
+	}
+	v.loadingMore = false
+	v.loadedOlderChunks = false
+	v.scrolledFromTop = false
 	v.querySeq++
 	v.mu.Unlock()
 
@@ -2071,8 +2209,9 @@ func (v *LogsView) subscribeLiveTail() {
 			}
 			v.mu.Lock()
 			v.entries = append([]eventlog.Entry{*ev.Entry}, v.entries...)
-			if len(v.entries) > maxLiveTailRows {
-				v.entries = v.entries[:maxLiveTailRows]
+			trimLimit := max(maxLiveTailRows, filter.Limit)
+			if !v.loadedOlderChunks && !v.scrolledFromTop && len(v.entries) > trimLimit {
+				v.entries = v.entries[:trimLimit]
 			}
 			v.totalCount++
 			if !filter.SkipSummary {
@@ -2141,6 +2280,113 @@ func entryMatchesFilter(e eventlog.Entry, f eventlog.QueryFilter) bool {
 	return eventlog.EntryMatchesFilter(e, f)
 }
 
+func (v *LogsView) maybeLoadMoreOnScroll(pos fyne.Position) {
+	if v == nil || v.listScroll == nil || v.listBox == nil {
+		return
+	}
+	v.mu.Lock()
+	canLoad := v.zeroChrome && !v.closed && !v.loadingMore && len(v.entries) < v.totalCount
+	v.mu.Unlock()
+	if !canLoad {
+		return
+	}
+
+	viewportH := v.listScroll.Size().Height
+	contentH := v.listBox.Size().Height
+	if contentH <= 0 {
+		contentH = v.listBox.MinSize().Height
+	}
+	if viewportH > 0 && contentH > viewportH && pos.Y+viewportH >= contentH-liveLogScrollThresholdPx {
+		v.loadMoreOlderEntriesAsync()
+	}
+}
+
+func (v *LogsView) loadMoreOlderEntriesAsync() {
+	if v == nil || v.session == nil || v.session.EventLogger() == nil {
+		return
+	}
+
+	v.mu.Lock()
+	if v.closed || !v.zeroChrome || v.loadingMore || len(v.entries) >= v.totalCount {
+		v.mu.Unlock()
+		return
+	}
+	v.loadingMore = true
+	if v.loadMoreCancel != nil {
+		v.loadMoreCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	v.loadMoreCancel = cancel
+	seq := v.querySeq
+	offset := len(v.entries)
+	v.mu.Unlock()
+
+	go v.loadMoreOlderEntries(ctx, cancel, seq, offset)
+}
+
+func (v *LogsView) loadMoreOlderEntries(ctx context.Context, cancel context.CancelFunc, seq uint64, offset int) {
+	defer cancel()
+
+	filter := v.currentFilter()
+	filter.Limit = liveLogChunkSize
+	filter.Offset = offset
+	filter.SkipSummary = true
+
+	var res *eventlog.QueryResult
+	var err error
+	if v.session != nil && v.session.EventLogger() != nil {
+		res, err = v.session.EventLogger().Query(ctx, filter)
+	}
+
+	v.mu.Lock()
+	if v.querySeq == seq {
+		v.loadingMore = false
+		v.loadMoreCancel = nil
+	}
+	if err != nil || ctx.Err() != nil || v.closed || v.querySeq != seq {
+		v.mu.Unlock()
+		if err != nil && ctx.Err() == nil {
+			log.Printf("LogsView load-more query failed (offset=%d): %v", offset, err)
+		}
+		return
+	}
+	if res == nil {
+		res = &eventlog.QueryResult{}
+	}
+
+	seen := make(map[string]bool, len(v.entries))
+	for i := range v.entries {
+		if v.entries[i].ID != "" {
+			seen[v.entries[i].ID] = true
+		}
+	}
+	appended := 0
+	for i := range res.Entries {
+		id := res.Entries[i].ID
+		if id != "" && seen[id] {
+			continue
+		}
+		if id != "" {
+			seen[id] = true
+		}
+		v.entries = append(v.entries, res.Entries[i])
+		appended++
+	}
+	if appended > 0 || len(res.Entries) > 0 {
+		v.loadedOlderChunks = true
+	}
+	if len(res.Entries) == 0 {
+		v.totalCount = len(v.entries)
+	} else {
+		v.totalCount = max(v.totalCount, max(res.TotalCount, len(v.entries)))
+	}
+	v.mu.Unlock()
+
+	fyne.Do(func() {
+		v.renderEntries()
+	})
+}
+
 // PushInMemoryEntry prepends a synthetic eventlog.Entry directly into the view's live list.
 // Used by DashboardView when disk event logging is disabled or unavailable so the dashboard
 // still renders using the full LogsView table layout, tooltips, and emote gating.
@@ -2203,9 +2449,14 @@ func (v *LogsView) renderEntries() {
 	copy(entries, v.entries)
 	total := v.totalCount
 	page := v.currentPage
+	zeroChrome := v.zeroChrome
+	loadingMore := v.loadingMore
+	loadedOlder := v.loadedOlderChunks
 	showSum := v.showSummary
 	summary := v.summary.Clone()
 	v.mu.Unlock()
+
+	pageSize := v.effectivePageSize()
 
 	v.renderHeldQueueLocked()
 
@@ -2213,7 +2464,11 @@ func (v *LogsView) renderEntries() {
 		if total == 0 || len(entries) == 0 {
 			v.summaryLabel.SetText("0 matching events")
 		} else {
-			startIdx := page*logsPageSize + 1
+			offsetBase := page * pageSize
+			if zeroChrome {
+				offsetBase = 0
+			}
+			startIdx := offsetBase + 1
 			endIdx := startIdx + len(entries) - 1
 			v.summaryLabel.SetText(fmt.Sprintf("Showing %d–%d of %d matching events", startIdx, endIdx, total))
 		}
@@ -2244,7 +2499,21 @@ func (v *LogsView) renderEntries() {
 		}
 	}
 
-	singlePage := page == 0 && total <= logsPageSize
+	totalPages := 0
+	if total > 0 {
+		totalPages = (total + pageSize - 1) / pageSize
+	}
+	if v.pageInfoLabel != nil {
+		if totalPages > 0 {
+			v.pageInfoLabel.SetText(fmt.Sprintf("Page %d of %d", page+1, totalPages))
+			v.pageInfoLabel.Show()
+		} else {
+			v.pageInfoLabel.SetText("")
+			v.pageInfoLabel.Hide()
+		}
+	}
+
+	singlePage := page == 0 && total <= pageSize
 	if v.prevPageBtn != nil {
 		if singlePage {
 			v.prevPageBtn.Hide()
@@ -2262,7 +2531,7 @@ func (v *LogsView) renderEntries() {
 			v.nextPageBtn.Hide()
 		} else {
 			v.nextPageBtn.Show()
-			if (page+1)*logsPageSize < total {
+			if (page+1)*pageSize < total {
 				v.nextPageBtn.Enable()
 			} else {
 				v.nextPageBtn.Disable()
@@ -2354,6 +2623,27 @@ func (v *LogsView) renderEntries() {
 		v.mu.Unlock()
 		for _, r := range prunedRows {
 			r.setEmotesOnScreen(false)
+		}
+
+		if zeroChrome && len(entries) > 0 {
+			s := v.chatScaleFactor()
+			padS := chatPaddingScale(s)
+			switch {
+			case len(entries) < total && loadingMore:
+				lbl := canvas.NewText("Loading older events...", colorSlateMuted)
+				lbl.TextSize = 12.5 * s
+				newObjects = append(newObjects, newPaddingBox(0, 8*padS, 0, 8*padS, container.NewCenter(lbl)))
+			case len(entries) < total:
+				btn := widget.NewButton(fmt.Sprintf("Load Older Events (showing %d of %d)", len(entries), total), func() {
+					v.loadMoreOlderEntriesAsync()
+				})
+				btn.Importance = widget.LowImportance
+				newObjects = append(newObjects, newPaddingBox(0, 8*padS, 0, 8*padS, container.NewCenter(btn)))
+			case loadedOlder:
+				lbl := canvas.NewText(fmt.Sprintf("All %d matching events loaded", len(entries)), colorSlateMuted)
+				lbl.TextSize = 12.5 * s
+				newObjects = append(newObjects, newPaddingBox(0, 8*padS, 0, 8*padS, container.NewCenter(lbl)))
+			}
 		}
 	}
 
@@ -2457,14 +2747,15 @@ func (v *LogsView) SetActiveSpeakingID(entryID string) {
 
 func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.CanvasObject, *cachedLogRow) {
 	s := v.chatScaleFactor()
-	iconSz := fyne.NewSize(20*s, 20*s)
+	icS := chatIconScale(s)
+	iconSz := fyne.NewSize(20*icS, 20*icS)
 
 	// [0] Time column (HH:MM:SS, never truncated; date is shown on date separator banners)
 	localTS := e.CreatedAt.Local().Format("15:04:05")
 	timeTip := fmt.Sprintf("Time: %s Local (%s UTC)",
 		e.CreatedAt.Local().Format("2006-01-02 15:04:05"),
 		e.CreatedAt.UTC().Format("2006-01-02 15:04:05"))
-	timeCell := newPaddingBox(6, 0, 0, 0, container.NewThemeOverride(v.newTimeCellLabel(localTS, timeTip), &timeMutedTheme{}))
+	timeCell := newPaddingBox(4*chatPaddingScale(s), 0, 0, 0, container.NewThemeOverride(v.newTimeCellLabel(localTS, timeTip), newTimeMutedTheme(s)))
 
 	// [1] Service icon column (top-aligned for multi-line rows)
 	platRes, platTip := entryPlatformIconAndTip(e)
@@ -2528,7 +2819,7 @@ func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.Canvas
 	userNameLabel := v.newClickableWrappedUserLabel(displayName, userTip, fyne.TextStyle{Bold: true}, onUserTap)
 	var userTextObj fyne.CanvasObject = userNameLabel
 	if onUserTap != nil {
-		userTextObj = container.NewThemeOverride(userNameLabel, &linkUserTheme{})
+		userTextObj = container.NewThemeOverride(userNameLabel, newLinkUserTheme(s))
 	}
 	var userCell fyne.CanvasObject
 	if len(roleIcons) > 0 {
@@ -2631,7 +2922,7 @@ func (v *LogsView) updateVisibleEmotes() {
 func (v *LogsView) buildMessageCell(e eventlog.Entry, s float32) fyne.CanvasObject {
 	var leadingPills []fyne.CanvasObject
 	if alertLabel, alertTone := logAlertBadge(e.Kind); alertLabel != "" {
-		leadingPills = append(leadingPills, NewBadgePill(alertLabel, alertTone))
+		leadingPills = append(leadingPills, NewScaledBadgePill(alertLabel, alertTone, s))
 	}
 
 	hasTranslation := strings.TrimSpace(e.TranslatedText) != ""
@@ -2701,9 +2992,10 @@ func (v *LogsView) buildMessageCell(e eventlog.Entry, s float32) fyne.CanvasObje
 	}
 
 	if len(leadingPills) > 0 {
-		padL := theme.InnerPadding() * s
-		pillSlot := newPaddingBox(padL, 3*s, 2*s, 0, container.NewVBox(container.NewHBox(leadingPills...)))
-		return container.NewBorder(nil, nil, pillSlot, nil, textBody)
+		padS := chatPaddingScale(s)
+		padL := theme.InnerPadding() * padS
+		pillSlot := newPaddingBox(padL, 3*padS, 2*padS, 0, container.NewVBox(container.NewHBox(leadingPills...)))
+		return container.New(&msgPillBodyLayout{scale: s}, pillSlot, textBody)
 	}
 	return textBody
 }

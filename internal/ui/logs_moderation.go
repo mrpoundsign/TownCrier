@@ -661,9 +661,61 @@ func (v *LogsView) userHistoryStatusBadge(rowEntry eventlog.Entry, activeID stri
 	}
 }
 
+type modalPopUpDialog struct {
+	popup    *widget.PopUp
+	closeBtn *widget.Button
+	onClosed func()
+}
+
+var _ dialog.Dialog = (*modalPopUpDialog)(nil)
+
+func (d *modalPopUpDialog) Show() {
+	d.popup.Show()
+}
+
+func (d *modalPopUpDialog) Hide() {
+	d.popup.Hide()
+	if d.onClosed != nil {
+		d.onClosed()
+	}
+}
+
+func (d *modalPopUpDialog) SetDismissText(label string) {
+	if d.closeBtn != nil {
+		d.closeBtn.SetText(label)
+	}
+}
+
+func (d *modalPopUpDialog) SetOnClosed(closed func()) {
+	d.onClosed = closed
+}
+
+func (d *modalPopUpDialog) Refresh() {
+	d.popup.Refresh()
+}
+
+func (d *modalPopUpDialog) Resize(size fyne.Size) {
+	d.popup.Resize(size)
+}
+
+func (d *modalPopUpDialog) MinSize() fyne.Size {
+	return d.popup.MinSize()
+}
+
+func (d *modalPopUpDialog) Dismiss() {
+	d.Hide()
+}
+
 func (v *LogsView) openUserModerationModal(e eventlog.Entry) dialog.Dialog {
 	if v.window == nil {
 		return nil
+	}
+
+	var dlg dialog.Dialog
+	hideModal := func() {
+		if dlg != nil {
+			dlg.Hide()
+		}
 	}
 
 	displayName := e.DisplayName
@@ -689,7 +741,7 @@ func (v *LogsView) openUserModerationModal(e eventlog.Entry) dialog.Dialog {
 	nameTxt.TextSize = 17
 
 	nameRowObjs := []fyne.CanvasObject{container.NewCenter(platImg), nameTxt}
-	for _, ri := range v.userRoleIcons(e) {
+	for _, ri := range v.userRoleIconsAtScale(e, 1.0) {
 		nameRowObjs = append(nameRowObjs, container.NewCenter(ri))
 	}
 
@@ -717,7 +769,10 @@ func (v *LogsView) openUserModerationModal(e eventlog.Entry) dialog.Dialog {
 		profileBtn.Disable()
 	}
 
-	headerRow := NewRowCard(container.NewBorder(nil, nil, identityLeft, container.NewCenter(profileBtn), nil))
+	topCloseBtn := widget.NewButtonWithIcon("", theme.CancelIcon(), hideModal)
+	topCloseBtn.Importance = widget.LowImportance
+	headerRight := container.NewCenter(container.NewHBox(profileBtn, topCloseBtn))
+	headerRow := NewRowCard(container.NewBorder(nil, nil, identityLeft, headerRight, nil))
 
 	// Moderation & TTS Action Bar
 	canMod, disabledReason := v.canModeratePlatform(e.Platform)
@@ -877,30 +932,8 @@ func (v *LogsView) openUserModerationModal(e eventlog.Entry) dialog.Dialog {
 		historyBox.Add(newPaddingBox(0, 2, 0, 2, container.NewStack(rowBg, newPaddingBox(10, 6, 10, 6, paddedRow))))
 	}
 
-	var historyView fyne.CanvasObject = historyBox
-	if len(history) > 4 {
-		scroll := container.NewVScroll(historyBox)
-		scroll.SetMinSize(fyne.NewSize(0, 240))
-		historyView = scroll
-	}
-
-	var dlg dialog.Dialog
-	hideModal := func() {
-		if dlg != nil {
-			dlg.Hide()
-		}
-	}
-	topTitle := canvas.NewText("Chatter Moderation", colorChromeWhite)
-	topTitle.TextStyle = fyne.TextStyle{Bold: true}
-	topTitle.TextSize = 16
-	topCloseBtn := widget.NewButtonWithIcon("", theme.CancelIcon(), hideModal)
-	topCloseBtn.Importance = widget.LowImportance
-	titleSep := canvas.NewRectangle(colorCardHeaderSep)
-	titleSep.SetMinSize(fyne.NewSize(1, 1))
-	modalHeader := container.NewVBox(
-		newPaddingBox(0, 0, 0, 6, container.NewBorder(nil, nil, container.NewCenter(topTitle), topCloseBtn, nil)),
-		titleSep,
-	)
+	historyScroll := container.NewVScroll(historyBox)
+	historyScroll.SetMinSize(fyne.NewSize(0, 100))
 
 	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), hideModal)
 	closeBtn.Importance = widget.MediumImportance
@@ -909,24 +942,40 @@ func (v *LogsView) openUserModerationModal(e eventlog.Entry) dialog.Dialog {
 	footerSep.SetMinSize(fyne.NewSize(1, 1))
 	footerBar := newPaddingBox(0, 4, 0, 0, container.NewBorder(nil, nil, container.NewCenter(ttsStatusSlot), closeBtn))
 
-	innerBody := container.NewVBox(
-		modalHeader,
-		newPaddingBox(0, 8, 0, 4, headerRow),
-		newPaddingBox(0, 2, 0, 4, actionsSection),
+	topSection := container.NewVBox(
+		headerRow,
+		newPaddingBox(0, 4, 0, 4, actionsSection),
 		NewSubsectionHeader(fmt.Sprintf("Recent Messages (%d)", len(history))),
-		historyView,
+	)
+	bottomSection := container.NewVBox(
 		newPaddingBox(0, 6, 0, 2, footerSep),
 		footerBar,
 	)
-	body := newPaddingBox(12, 8, 12, 8, innerBody)
+	innerBody := container.NewBorder(topSection, bottomSection, nil, nil, historyScroll)
+	body := newPaddingBox(10, 8, 10, 8, innerBody)
 
-	dlg = dialog.NewCustomWithoutButtons("", body, v.window)
-	if len(history) <= 4 {
-		dlgH := min(float32(600), max(float32(360), body.MinSize().Height+44))
-		dlg.Resize(fyne.NewSize(700, dlgH))
-	} else {
-		dlg.Resize(fyne.NewSize(700, 560))
+	pop := widget.NewModalPopUp(body, v.window.Canvas())
+	dlg = &modalPopUpDialog{
+		popup:    pop,
+		closeBtn: closeBtn,
 	}
+
+	targetW := float32(700)
+	targetH := float32(500)
+	if len(history) <= 4 {
+		estH := topSection.MinSize().Height + historyBox.MinSize().Height + bottomSection.MinSize().Height + 36
+		targetH = min(float32(500), max(float32(280), estH))
+	}
+	if canvas := v.window.Canvas(); canvas != nil {
+		cSz := canvas.Size()
+		if cSz.Width > 0 {
+			targetW = min(targetW, max(cSz.Width-36, 360))
+		}
+		if cSz.Height > 0 {
+			targetH = min(targetH, max(cSz.Height-36, 260))
+		}
+	}
+	dlg.Resize(fyne.NewSize(targetW, targetH))
 	dlg.Show()
 	return dlg
 }

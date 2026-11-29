@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"image/color"
 	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/test"
@@ -241,17 +243,17 @@ func TestLogTableLayoutSwappedChildAndScaleChange(t *testing.T) {
 	)
 	rowCols.Resize(fyne.NewSize(rowWidth, rowHeight))
 
-	expectedTTSX := func(s float32) float32 {
-		msgW := computeMsgColWidth(rowWidth, s)
-		return (colWidthTime+colWidthService+4*colGap)*s + effectiveUserColWidth(rowWidth, s) + msgW
+	expectedTTSPos := func(s float32) (float32, float32) {
+		cols := computeLogTableColumns(rowWidth, s)
+		return cols.timeW + cols.serviceW + cols.userW + cols.msgW + 4*cols.gap, cols.ttsW
 	}
 
-	wantX := expectedTTSX(1.0)
+	wantX, wantW := expectedTTSPos(1.0)
 	if got := rowCols.Objects[4].Position(); got.X != wantX || got.Y != 0 {
 		t.Fatalf("initial TTS column pos = %v, want (%v, 0)", got, wantX)
 	}
-	if got := rowCols.Objects[4].Size(); got.Width != colWidthTTSStatus || got.Height != rowHeight {
-		t.Fatalf("initial TTS column size = %v, want (%v, %v)", got, colWidthTTSStatus, rowHeight)
+	if got := rowCols.Objects[4].Size(); got.Width != wantW || got.Height != rowHeight {
+		t.Fatalf("initial TTS column size = %v, want (%v, %v)", got, wantW, rowHeight)
 	}
 
 	// Swap Objects[4] without calling layout.Invalidate(), then Refresh().
@@ -262,8 +264,8 @@ func TestLogTableLayoutSwappedChildAndScaleChange(t *testing.T) {
 	if got := rowCols.Objects[4].Position(); got.X != wantX || got.Y != 0 {
 		t.Fatalf("after swap without Invalidate, TTS column pos = %v, want (%v, 0)", got, wantX)
 	}
-	if got := rowCols.Objects[4].Size(); got.Width != colWidthTTSStatus || got.Height != rowHeight {
-		t.Fatalf("after swap without Invalidate, TTS column size = %v, want (%v, %v)", got, colWidthTTSStatus, rowHeight)
+	if got := rowCols.Objects[4].Size(); got.Width != wantW || got.Height != rowHeight {
+		t.Fatalf("after swap without Invalidate, TTS column size = %v, want (%v, %v)", got, wantW, rowHeight)
 	}
 
 	// Change scale, call MinSize() first, then Layout() with the exact same outer size.
@@ -271,14 +273,82 @@ func TestLogTableLayoutSwappedChildAndScaleChange(t *testing.T) {
 	_ = layout.MinSize(rowCols.Objects)
 	layout.Layout(rowCols.Objects, fyne.NewSize(rowWidth, rowHeight))
 
-	wantScaledX := expectedTTSX(1.25)
-	wantScaledW := colWidthTTSStatus * 1.25
+	wantScaledX, wantScaledW := expectedTTSPos(1.25)
 	if got := rowCols.Objects[4].Position(); got.X != wantScaledX || got.Y != 0 {
 		t.Fatalf("after scale change + MinSize, TTS column pos = %v, want (%v, 0)", got, wantScaledX)
 	}
 	if got := rowCols.Objects[4].Size(); got.Width != wantScaledW || got.Height != rowHeight {
 		t.Fatalf("after scale change + MinSize, TTS column size = %v, want (%v, %v)", got, wantScaledW, rowHeight)
 	}
+}
+
+func TestLogTableColumnsFitViewportAtAllScales(t *testing.T) {
+	for _, totalW := range []float32{860, 1280} {
+		for _, scale := range []float32{1.0, 2.0, 3.0} {
+			cols := computeLogTableColumns(totalW, scale)
+			ttsEnd := cols.timeW + cols.serviceW + cols.userW + cols.msgW + cols.ttsW + 4*cols.gap
+			if ttsEnd+cols.rightPad > totalW+0.05 {
+				t.Errorf("totalW=%v scale=%v: horizontal overflow ttsEnd+pad=%v > %v (cols=%+v)", totalW, scale, ttsEnd+cols.rightPad, totalW, cols)
+			}
+			if cols.msgW < 160 {
+				t.Errorf("totalW=%v scale=%v: msgW=%v < 160", totalW, scale, cols.msgW)
+			}
+			if cols.userW > totalW*0.32 {
+				t.Errorf("totalW=%v scale=%v: userW=%v exceeds 32%% of viewport", totalW, scale, cols.userW)
+			}
+			if cols.ttsW <= 0 || ttsEnd > totalW {
+				t.Errorf("totalW=%v scale=%v: TTS column off-screen (ttsW=%v, ttsEnd=%v)", totalW, scale, cols.ttsW, ttsEnd)
+			}
+		}
+	}
+}
+
+func TestUserBadgeCellLayoutScaling(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	for _, scale := range []float32{1.0, 2.0, 3.0} {
+		lbl := &hoverCellLabel{baseStyle: fyne.TextStyle{Bold: true}}
+		lbl.Text = "VeryLongStreamerHandleName"
+		lbl.TextStyle = lbl.baseStyle
+		lbl.Truncation = fyne.TextTruncateEllipsis
+		lbl.ExtendBaseWidget(lbl)
+
+		badge := canvasNewTestBadge(16 * scale)
+		cellLayout := &userBadgeCellLayout{scale: scale}
+		box := container.New(cellLayout, container.NewThemeOverride(lbl, newLinkUserTheme(scale)), badge)
+
+		minSz := box.MinSize()
+		if minSz.Width > 120*scale+0.5 {
+			t.Errorf("scale=%v: MinSize.Width=%v exceeds 120*scale", scale, minSz.Width)
+		}
+
+		cellW := float32(180)
+		if scale == 1.0 {
+			cellW = 240
+		}
+		box.Resize(fyne.NewSize(cellW, 60*scale))
+
+		badgePos := badge.Position()
+		badgeSz := badge.Size()
+		if badgePos.X < 0 || badgePos.X+badgeSz.Width > cellW+0.5 {
+			t.Errorf("scale=%v: badge overflows cell width %v (pos.X=%v, w=%v)", scale, cellW, badgePos.X, badgeSz.Width)
+		}
+		if badgePos.Y < 0 {
+			t.Errorf("scale=%v: negative badgePos.Y=%v", scale, badgePos.Y)
+		}
+	}
+}
+
+func canvasNewTestBadge(sz float32) fyne.CanvasObject {
+	r := newTestMinRect(sz, sz)
+	return container.NewHBox(r)
+}
+
+func newTestMinRect(w, h float32) fyne.CanvasObject {
+	rect := canvas.NewRectangle(color.White)
+	rect.SetMinSize(fyne.NewSize(w, h))
+	return rect
 }
 
 func TestLogsViewInPlaceTTSStatusUpdateMaintainsColumnPosition(t *testing.T) {
