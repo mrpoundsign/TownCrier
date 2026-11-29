@@ -21,14 +21,17 @@ import (
 )
 
 const (
-	DefaultEventSubWSURL        = "wss://eventsub.wss.twitch.tv/ws"
-	DefaultHelixBaseURL         = "https://api.twitch.tv/helix"
-	DefaultOAuthValidateURL     = "https://id.twitch.tv/oauth2/validate"
-	DefaultTwitchGQLURL         = "https://gql.twitch.tv/gql"
-	DefaultTwitchPublicClientID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
-	DefaultLivePollInterval     = 30 * time.Second
-	DefaultFollowerCacheTTL     = 30 * time.Minute
+	DefaultEventSubWSURL         = "wss://eventsub.wss.twitch.tv/ws"
+	DefaultHelixBaseURL          = "https://api.twitch.tv/helix"
+	DefaultOAuthValidateURL      = "https://id.twitch.tv/oauth2/validate"
+	DefaultTwitchGQLURL          = "https://gql.twitch.tv/gql"
+	DefaultTwitchPublicClientID  = "kimne78kx3ncx6brgo4mv6wki5h1ko"
+	DefaultLivePollInterval      = 30 * time.Second
+	DefaultFollowerCacheTTL      = 30 * time.Minute
+	defaultEventSubKeepaliveGrace = 15 * time.Second
 )
+
+var errEventSubUnauthorized = errors.New("eventsub HTTP 401 unauthorized")
 
 // eventSubEnvelope represents the top-level Twitch EventSub WebSocket frame.
 type eventSubEnvelope struct {
@@ -86,6 +89,54 @@ type eventSubRedemptionEvent struct {
 		Cost   int    `json:"cost"`
 		Prompt string `json:"prompt"`
 	} `json:"reward"`
+}
+
+type eventSubAutoRedemptionEvent struct {
+	ID                   string `json:"id"`
+	BroadcasterUserID    string `json:"broadcaster_user_id"`
+	BroadcasterUserLogin string `json:"broadcaster_user_login"`
+	BroadcasterUserName  string `json:"broadcaster_user_name"`
+	UserID               string `json:"user_id"`
+	UserLogin            string `json:"user_login"`
+	UserName             string `json:"user_name"`
+	UserInput            string `json:"user_input"`
+	RedeemedAt           string `json:"redeemed_at"`
+	Message              *struct {
+		Text      string                    `json:"text"`
+		Fragments []eventSubMessageFragment `json:"fragments"`
+	} `json:"message"`
+	Reward struct {
+		Type          string `json:"type"`
+		ChannelPoints int    `json:"channel_points"`
+		Cost          int    `json:"cost"`
+		Emote         *struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"emote"`
+	} `json:"reward"`
+}
+
+type eventSubBitsUseEvent struct {
+	BroadcasterUserID    string `json:"broadcaster_user_id"`
+	BroadcasterUserLogin string `json:"broadcaster_user_login"`
+	BroadcasterUserName  string `json:"broadcaster_user_name"`
+	UserID               string `json:"user_id"`
+	UserLogin            string `json:"user_login"`
+	UserName             string `json:"user_name"`
+	Bits                 int    `json:"bits"`
+	Type                 string `json:"type"` // "cheer", "power_up", "combo"
+	Message              *struct {
+		Text      string                    `json:"text"`
+		Fragments []eventSubMessageFragment `json:"fragments"`
+	} `json:"message"`
+	PowerUp *struct {
+		Type            string `json:"type"` // "celebration", "gigantify_an_emote", "message_effect"
+		MessageEffectID string `json:"message_effect_id"`
+		Emote           *struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"emote"`
+	} `json:"power_up"`
 }
 
 type eventSubMessageFragment struct {
@@ -307,12 +358,18 @@ func ParseEventSubModeration(subType string, eventRaw json.RawMessage, fallbackC
 	return nil, nil
 }
 
-// ParseEventSubNotification parses a Twitch EventSub notification payload into a normalized chat.Event.
-func ParseEventSubNotification(subType string, msgID string, eventRaw json.RawMessage, fallbackChannel string) (*chat.Event, error) {
-	return parseEventSubNotificationWithCatalog(subType, msgID, eventRaw, fallbackChannel, nil)
+type eventSubParseOptions struct {
+	skipChatHighlighted       bool
+	skipChatPowerUp           bool
+	skipAutoRedemptionPowerUp bool
 }
 
-func parseEventSubNotificationWithCatalog(subType string, msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog) (*chat.Event, error) {
+// ParseEventSubNotification parses a Twitch EventSub notification payload into a normalized chat.Event.
+func ParseEventSubNotification(subType string, msgID string, eventRaw json.RawMessage, fallbackChannel string) (*chat.Event, error) {
+	return parseEventSubNotificationWithOptions(subType, msgID, eventRaw, fallbackChannel, nil, eventSubParseOptions{})
+}
+
+func parseEventSubNotificationWithOptions(subType string, msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog, opts eventSubParseOptions) (*chat.Event, error) {
 	switch subType {
 	case "channel.follow":
 		var fe eventSubFollowEvent
@@ -399,14 +456,209 @@ func parseEventSubNotificationWithCatalog(subType string, msgID string, eventRaw
 			RewardTitle: strings.TrimSpace(re.Reward.Title),
 		}, nil
 
+	case "channel.channel_points_automatic_reward_redemption.add":
+		return parseAutomaticRedemptionEvent(msgID, eventRaw, fallbackChannel, catalog, opts)
+
+	case "channel.bits.use":
+		return parseBitsUseEvent(msgID, eventRaw, fallbackChannel, catalog)
+
 	case "channel.chat.notification":
 		return parseChatNotificationEvent(msgID, eventRaw, fallbackChannel, catalog)
 
 	case "channel.chat.message":
-		return parseChatMessageEvent(msgID, eventRaw, fallbackChannel, catalog)
+		return parseChatMessageEventWithOptions(msgID, eventRaw, fallbackChannel, catalog, opts)
 	}
 
 	return nil, nil
+}
+
+func formatTwitchPowerUpOrRewardTitle(rawType string) string {
+	switch strings.ToLower(strings.TrimSpace(rawType)) {
+	case "celebration":
+		return "On-Screen Celebration"
+	case "gigantify_an_emote":
+		return "Gigantified Emote"
+	case "message_effect":
+		return "Message Effects"
+	case "combo":
+		return "Bits Combo"
+	case "send_highlighted_message":
+		return "Highlight My Message"
+	case "single_message_bypass_sub_mode":
+		return "Send a Message in Sub-Only Mode"
+	case "random_sub_emote_unlock":
+		return "Unlock a Random Sub Emote"
+	case "chosen_sub_emote_unlock":
+		return "Choose an Emote to Unlock"
+	case "chosen_modified_sub_emote_unlock":
+		return "Modify a Single Emote"
+	default:
+		clean := strings.TrimSpace(rawType)
+		if clean == "" {
+			return ""
+		}
+		parts := strings.Split(clean, "_")
+		for i, p := range parts {
+			if p == "" {
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(p)
+			parts[i] = string(unicode.ToUpper(r)) + strings.ToLower(p[size:])
+		}
+		return strings.Join(parts, " ")
+	}
+}
+
+func parseBitsUseEvent(msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog) (*chat.Event, error) {
+	var be eventSubBitsUseEvent
+	if err := json.Unmarshal(eventRaw, &be); err != nil {
+		return nil, fmt.Errorf("unmarshal channel.bits.use event: %w", err)
+	}
+	useType := strings.ToLower(strings.TrimSpace(be.Type))
+	// Regular cheers are emitted by channel.chat.message with full badges, emotes, and reply metadata.
+	if useType == "" || useType == "cheer" {
+		return nil, nil
+	}
+
+	userLogin := strings.ToLower(strings.TrimSpace(be.UserLogin))
+	displayName := strings.TrimSpace(be.UserName)
+	if displayName == "" {
+		displayName = userLogin
+	}
+	if userLogin == "" {
+		return nil, nil
+	}
+	ch := cleanChannelName(be.BroadcasterUserLogin)
+	if ch == "" {
+		ch = fallbackChannel
+	}
+
+	var name string
+	switch useType {
+	case "power_up":
+		if be.PowerUp != nil {
+			name = formatTwitchPowerUpOrRewardTitle(be.PowerUp.Type)
+		}
+		if name == "" {
+			name = "Bits Power-Up"
+		}
+	case "combo":
+		name = "Bits Combo"
+	default:
+		name = formatTwitchPowerUpOrRewardTitle(useType)
+		if name == "" {
+			name = "Bits Power-Up"
+		}
+	}
+
+	var text string
+	var emotes []chat.EmoteSpan
+	if be.Message != nil {
+		text = strings.TrimSpace(be.Message.Text)
+		emotes, _ = parseEventSubFragments(be.Message.Fragments, catalog)
+	}
+
+	id := strings.TrimSpace(msgID)
+	if id == "" {
+		id = fmt.Sprintf("twitch-bitsuse-%s-%d", userLogin, time.Now().UnixNano())
+	}
+
+	return &chat.Event{
+		ID:          id,
+		Platform:    "twitch",
+		Channel:     ch,
+		Kind:        chat.EventKindCheer,
+		Timestamp:   time.Now(),
+		UserID:      strings.TrimSpace(be.UserID),
+		UserName:    userLogin,
+		DisplayName: displayName,
+		Text:        text,
+		EmoteSpans:  emotes,
+		Amount:      float64(be.Bits),
+		UnitAmount:  1,
+		Currency:    "bits",
+		Count:       be.Bits,
+		ItemName:    name,
+		RewardTitle: name,
+	}, nil
+}
+
+func parseAutomaticRedemptionEvent(msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog, opts eventSubParseOptions) (*chat.Event, error) {
+	var ae eventSubAutoRedemptionEvent
+	if err := json.Unmarshal(eventRaw, &ae); err != nil {
+		return nil, fmt.Errorf("unmarshal automatic redemption event: %w", err)
+	}
+	rewardType := strings.ToLower(strings.TrimSpace(ae.Reward.Type))
+	cost := ae.Reward.ChannelPoints
+	if cost <= 0 {
+		cost = ae.Reward.Cost
+	}
+	if opts.skipAutoRedemptionPowerUp && cost == 0 {
+		switch rewardType {
+		case "celebration", "gigantify_an_emote", "message_effect":
+			// Bits Power-Ups are handled via channel.bits.use when active.
+			return nil, nil
+		}
+	}
+
+	userLogin := strings.ToLower(strings.TrimSpace(ae.UserLogin))
+	displayName := strings.TrimSpace(ae.UserName)
+	if displayName == "" {
+		displayName = userLogin
+	}
+	if userLogin == "" {
+		return nil, nil
+	}
+	ch := cleanChannelName(ae.BroadcasterUserLogin)
+	if ch == "" {
+		ch = fallbackChannel
+	}
+
+	ts := time.Now()
+	if ae.RedeemedAt != "" {
+		if parsed, err := time.Parse(time.RFC3339, ae.RedeemedAt); err == nil {
+			ts = parsed
+		}
+	}
+
+	title := formatTwitchPowerUpOrRewardTitle(rewardType)
+	if title == "" {
+		title = "Automatic Reward"
+	}
+	text := strings.TrimSpace(ae.UserInput)
+	var emotes []chat.EmoteSpan
+	if ae.Message != nil {
+		if text == "" {
+			text = strings.TrimSpace(ae.Message.Text)
+		}
+		emotes, _ = parseEventSubFragments(ae.Message.Fragments, catalog)
+	}
+
+	id := strings.TrimSpace(ae.ID)
+	if id == "" {
+		id = strings.TrimSpace(msgID)
+	}
+	if id == "" {
+		id = fmt.Sprintf("twitch-autoredemp-%s-%d", userLogin, ts.UnixNano())
+	}
+
+	return &chat.Event{
+		ID:          id,
+		Platform:    "twitch",
+		Channel:     ch,
+		Kind:        chat.EventKindRedemption,
+		Timestamp:   ts,
+		UserID:      strings.TrimSpace(ae.UserID),
+		UserName:    userLogin,
+		DisplayName: displayName,
+		Text:        text,
+		EmoteSpans:  emotes,
+		Amount:      float64(cost),
+		Currency:    "points",
+		ItemName:    title,
+		RewardID:    rewardType,
+		RewardTitle: title,
+	}, nil
 }
 
 func parseEventSubFragments(fragments []eventSubMessageFragment, catalog *CheermoteCatalog) ([]chat.EmoteSpan, []string) {
@@ -480,7 +732,7 @@ func parseEventSubFragments(fragments []eventSubMessageFragment, catalog *Cheerm
 	return emotes, mentions
 }
 
-func parseChatMessageEvent(msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog) (*chat.Event, error) {
+func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fallbackChannel string, catalog *CheermoteCatalog, opts eventSubParseOptions) (*chat.Event, error) {
 	var me eventSubChatMessageEvent
 	if err := json.Unmarshal(eventRaw, &me); err != nil {
 		return nil, fmt.Errorf("unmarshal channel.chat.message event: %w", err)
@@ -501,6 +753,7 @@ func parseChatMessageEvent(msgID string, eventRaw json.RawMessage, fallbackChann
 	}
 
 	var roles []string
+	var isBotSignal bool
 	for _, b := range me.Badges {
 		switch b.SetID {
 		case "broadcaster":
@@ -519,6 +772,8 @@ func parseChatMessageEvent(msgID string, eventRaw json.RawMessage, fallbackChann
 			if !slices.Contains(roles, "subscriber") {
 				roles = append(roles, "subscriber")
 			}
+		case "bot-badge":
+			isBotSignal = true
 		}
 	}
 	if ch != "" && userLogin == ch && !slices.Contains(roles, "broadcaster") {
@@ -573,12 +828,21 @@ func parseChatMessageEvent(msgID string, eventRaw json.RawMessage, fallbackChann
 	} else {
 		switch strings.ToLower(strings.TrimSpace(me.MessageType)) {
 		case "channel_points_highlighted":
+			if opts.skipChatHighlighted {
+				return nil, nil
+			}
 			kind = chat.EventKindRedemption
 			rewardTitle = "Highlight My Message"
 		case "power_ups_gigantified_emote":
+			if opts.skipChatPowerUp {
+				return nil, nil
+			}
 			kind = chat.EventKindRedemption
 			rewardTitle = "Gigantified Emote"
 		case "power_ups_message_effect":
+			if opts.skipChatPowerUp {
+				return nil, nil
+			}
 			kind = chat.EventKindRedemption
 			rewardTitle = "Message Effects"
 		}
@@ -602,6 +866,7 @@ func parseChatMessageEvent(msgID string, eventRaw json.RawMessage, fallbackChann
 		UserName:    userLogin,
 		DisplayName: displayName,
 		Roles:       roles,
+		IsBotSignal: isBotSignal,
 		IsReply:     isReply,
 		ReplyToUser: replyToUser,
 		Mentions:    mentions,
@@ -637,6 +902,7 @@ func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallback
 	}
 
 	var roles []string
+	var isBotSignal bool
 	for _, b := range ce.Badges {
 		switch b.SetID {
 		case "broadcaster":
@@ -647,6 +913,8 @@ func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallback
 			roles = append(roles, "vip")
 		case "subscriber", "founder":
 			roles = append(roles, "subscriber")
+		case "bot-badge":
+			isBotSignal = true
 		}
 	}
 
@@ -852,6 +1120,7 @@ func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallback
 		UserName:    userLogin,
 		DisplayName: displayName,
 		Roles:       roles,
+		IsBotSignal: isBotSignal,
 		Text:        text,
 		EmoteSpans:  emotes,
 		Amount:      amount,
@@ -995,14 +1264,15 @@ func (c *Connector) CheckUserFollowing(ctx context.Context, userID string, userL
 
 		reqURL := fmt.Sprintf("%s/channels/followers?broadcaster_id=%s&user_id=%s",
 			helixBase, url.QueryEscape(broadcasterID), url.QueryEscape(cleanID))
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-		if err != nil {
-			return false, err
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Client-Id", clientID)
-
-		resp, err := httpClient.Do(req)
+		resp, _, err := doHelixRequestWithRetry(ctx, httpClient, oauth, token, func(tok string) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Client-Id", clientID)
+			return req, nil
+		})
 		if err != nil {
 			return false, err
 		}
@@ -1076,6 +1346,10 @@ func (c *Connector) runEventSubLoop(ctx context.Context, channel string) {
 		if err != nil {
 			log.Printf("[Twitch EventSub] Disconnected for #%s: %v (retrying in %v)", channel, err, backoff)
 		}
+		if c.oauth == nil || !c.oauth.HasToken() {
+			log.Printf("[Twitch EventSub] OAuth token no longer available; stopping EventSub loop for #%s", channel)
+			return
+		}
 
 		select {
 		case <-ctx.Done():
@@ -1134,12 +1408,37 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 	}()
 
 	subscribed := false
+	var bitsUseSubscribed bool
+	var autoRedemptionSubscribed bool
+	var readTimeout time.Duration
+
+	c.mu.Lock()
+	keepaliveGrace := c.eventSubKeepaliveGrace
+	c.mu.Unlock()
+	if keepaliveGrace <= 0 {
+		keepaliveGrace = defaultEventSubKeepaliveGrace
+	}
+
+	subscribeWithRetry := func(sessionID, subType, version string, cond map[string]string) error {
+		subErr := c.createEventSubSubscription(ctx, token, sessionID, subType, version, cond)
+		if errors.Is(subErr, errEventSubUnauthorized) && c.oauth != nil {
+			if newTok, refErr := c.oauth.HandleUnauthorizedToken(ctx, token); refErr == nil && newTok != "" {
+				token = newTok
+				subErr = c.createEventSubSubscription(ctx, token, sessionID, subType, version, cond)
+			}
+		}
+		return subErr
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
 		default:
+		}
+
+		if readTimeout > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		}
 
 		var rawMsg []byte
@@ -1158,6 +1457,9 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 			if err := json.Unmarshal(env.Payload, &welcome); err != nil || welcome.Session.ID == "" {
 				continue
 			}
+			if welcome.Session.KeepaliveTimeoutSeconds > 0 {
+				readTimeout = time.Duration(welcome.Session.KeepaliveTimeoutSeconds)*time.Second + keepaliveGrace
+			}
 			if !subscribed {
 				subscribed = true
 				sessionID := welcome.Session.ID
@@ -1173,84 +1475,145 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 				c.mu.Unlock()
 
 				// Create EventSub subscriptions for chat, moderation, follow, and channel point redemptions
-				if err := c.createEventSubSubscription(ctx, token, sessionID, "channel.chat.message", "1", map[string]string{
+				if err := subscribeWithRetry(sessionID, "channel.chat.message", "1", map[string]string{
 					"broadcaster_user_id": broadcasterID,
 					"user_id":             moderatorID,
 				}); err != nil {
 					log.Printf("[Twitch EventSub] Failed to subscribe to channel.chat.message for #%s: %v", channel, err)
+					if errors.Is(err, errEventSubUnauthorized) {
+						return "", err
+					}
 				} else {
 					log.Printf("[Twitch EventSub] Subscribed to channel.chat.message for #%s", channel)
 				}
 
-				_ = c.createEventSubSubscription(ctx, token, sessionID, "channel.chat.message_delete", "1", map[string]string{
-					"broadcaster_user_id": broadcasterID,
-					"user_id":             moderatorID,
-				})
-				_ = c.createEventSubSubscription(ctx, token, sessionID, "channel.chat.clear_user_messages", "1", map[string]string{
-					"broadcaster_user_id": broadcasterID,
-					"user_id":             moderatorID,
-				})
-				_ = c.createEventSubSubscription(ctx, token, sessionID, "channel.chat.clear", "1", map[string]string{
-					"broadcaster_user_id": broadcasterID,
-					"user_id":             moderatorID,
-				})
+				for _, sub := range []struct {
+					subType string
+					cond    map[string]string
+				}{
+					{"channel.chat.message_delete", map[string]string{"broadcaster_user_id": broadcasterID, "user_id": moderatorID}},
+					{"channel.chat.clear_user_messages", map[string]string{"broadcaster_user_id": broadcasterID, "user_id": moderatorID}},
+					{"channel.chat.clear", map[string]string{"broadcaster_user_id": broadcasterID, "user_id": moderatorID}},
+				} {
+					if err := subscribeWithRetry(sessionID, sub.subType, "1", sub.cond); err != nil && errors.Is(err, errEventSubUnauthorized) {
+						return "", err
+					}
+				}
 
-				if err := c.createEventSubSubscription(ctx, token, sessionID, "channel.follow", "2", map[string]string{
+				if err := subscribeWithRetry(sessionID, "channel.follow", "2", map[string]string{
 					"broadcaster_user_id": broadcasterID,
 					"moderator_user_id":   moderatorID,
 				}); err != nil {
 					log.Printf("[Twitch EventSub] Failed to subscribe to channel.follow for #%s: %v", channel, err)
+					if errors.Is(err, errEventSubUnauthorized) {
+						return "", err
+					}
 				} else {
 					log.Printf("[Twitch EventSub] Subscribed to channel.follow for #%s", channel)
 				}
 
-				if err := c.createEventSubSubscription(ctx, token, sessionID, "channel.channel_points_custom_reward_redemption.add", "1", map[string]string{
+				if err := subscribeWithRetry(sessionID, "channel.channel_points_custom_reward_redemption.add", "1", map[string]string{
 					"broadcaster_user_id": broadcasterID,
 				}); err != nil {
 					log.Printf("[Twitch EventSub] Failed to subscribe to channel point redemptions for #%s: %v", channel, err)
+					if errors.Is(err, errEventSubUnauthorized) {
+						return "", err
+					}
 				} else {
 					log.Printf("[Twitch EventSub] Subscribed to channel point redemptions for #%s", channel)
 				}
 
-				if err := c.createEventSubSubscription(ctx, token, sessionID, "channel.chat.notification", "1", map[string]string{
+				if err := subscribeWithRetry(sessionID, "channel.channel_points_automatic_reward_redemption.add", "2", map[string]string{
+					"broadcaster_user_id": broadcasterID,
+				}); err != nil {
+					log.Printf("[Twitch EventSub] Failed to subscribe to automatic reward redemptions for #%s: %v", channel, err)
+					if errors.Is(err, errEventSubUnauthorized) {
+						return "", err
+					}
+				} else {
+					autoRedemptionSubscribed = true
+					log.Printf("[Twitch EventSub] Subscribed to automatic reward redemptions for #%s", channel)
+				}
+
+				if err := subscribeWithRetry(sessionID, "channel.bits.use", "1", map[string]string{
+					"broadcaster_user_id": broadcasterID,
+				}); err != nil {
+					log.Printf("[Twitch EventSub] Failed to subscribe to channel.bits.use for #%s: %v", channel, err)
+					if errors.Is(err, errEventSubUnauthorized) {
+						return "", err
+					}
+				} else {
+					bitsUseSubscribed = true
+					log.Printf("[Twitch EventSub] Subscribed to channel.bits.use for #%s", channel)
+				}
+
+				if err := subscribeWithRetry(sessionID, "channel.chat.notification", "1", map[string]string{
 					"broadcaster_user_id": broadcasterID,
 					"user_id":             moderatorID,
 				}); err != nil {
 					log.Printf("[Twitch EventSub] Failed to subscribe to channel.chat.notification for #%s: %v", channel, err)
+					if errors.Is(err, errEventSubUnauthorized) {
+						return "", err
+					}
 				} else {
 					log.Printf("[Twitch EventSub] Subscribed to channel.chat.notification for #%s", channel)
 				}
 
-				if err := c.createEventSubSubscription(ctx, token, sessionID, "automod.message.hold", "2", map[string]string{
+				if err := subscribeWithRetry(sessionID, "automod.message.hold", "2", map[string]string{
 					"broadcaster_user_id": broadcasterID,
 					"moderator_user_id":   moderatorID,
 				}); err != nil {
 					log.Printf("[Twitch EventSub] Failed to subscribe to automod.message.hold for #%s: %v", channel, err)
+					if errors.Is(err, errEventSubUnauthorized) {
+						return "", err
+					}
 				} else {
 					log.Printf("[Twitch EventSub] Subscribed to automod.message.hold for #%s", channel)
 				}
 
-				if err := c.createEventSubSubscription(ctx, token, sessionID, "automod.message.update", "2", map[string]string{
+				if err := subscribeWithRetry(sessionID, "automod.message.update", "2", map[string]string{
 					"broadcaster_user_id": broadcasterID,
 					"moderator_user_id":   moderatorID,
 				}); err != nil {
 					log.Printf("[Twitch EventSub] Failed to subscribe to automod.message.update for #%s: %v", channel, err)
+					if errors.Is(err, errEventSubUnauthorized) {
+						return "", err
+					}
 				} else {
 					log.Printf("[Twitch EventSub] Subscribed to automod.message.update for #%s", channel)
 				}
 
-				_ = c.createEventSubSubscription(ctx, token, sessionID, "stream.online", "1", map[string]string{
-					"broadcaster_user_id": broadcasterID,
-				})
-				_ = c.createEventSubSubscription(ctx, token, sessionID, "stream.offline", "1", map[string]string{
-					"broadcaster_user_id": broadcasterID,
-				})
+				for _, subType := range []string{"stream.online", "stream.offline"} {
+					if err := subscribeWithRetry(sessionID, subType, "1", map[string]string{
+						"broadcaster_user_id": broadcasterID,
+					}); err != nil && errors.Is(err, errEventSubUnauthorized) {
+						return "", err
+					}
+				}
 			}
 
 		case "session_reconnect":
 			var rec eventSubWelcomePayload
 			if err := json.Unmarshal(env.Payload, &rec); err == nil && rec.Session.ReconnectURL != "" {
 				return rec.Session.ReconnectURL, nil
+			}
+
+		case "revocation":
+			var rev struct {
+				Subscription struct {
+					ID     string `json:"id"`
+					Type   string `json:"type"`
+					Status string `json:"status"`
+				} `json:"subscription"`
+			}
+			if err := json.Unmarshal(env.Payload, &rev); err == nil {
+				log.Printf("[Twitch EventSub] Subscription revoked: type=%s status=%s", rev.Subscription.Type, rev.Subscription.Status)
+				if strings.EqualFold(strings.TrimSpace(rev.Subscription.Status), "authorization_revoked") {
+					if c.oauth != nil {
+						_, _ = c.oauth.HandleUnauthorizedToken(ctx, token)
+					}
+					return "", fmt.Errorf("eventsub subscription authorization_revoked (%s)", rev.Subscription.Type)
+				}
 			}
 
 		case "notification":
@@ -1286,7 +1649,11 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 				}
 				continue
 			}
-			ev, err := parseEventSubNotificationWithCatalog(subType, env.Metadata.MessageID, notif.Event, channel, c.cheermoteCatalog())
+			ev, err := parseEventSubNotificationWithOptions(subType, env.Metadata.MessageID, notif.Event, channel, c.cheermoteCatalog(), eventSubParseOptions{
+				skipChatHighlighted:       autoRedemptionSubscribed,
+				skipChatPowerUp:           bitsUseSubscribed,
+				skipAutoRedemptionPowerUp: bitsUseSubscribed,
+			})
 			if err != nil {
 				log.Printf("[Twitch EventSub] Error parsing %s notification: %v", subType, err)
 				continue
@@ -1370,13 +1737,15 @@ func (c *Connector) checkChannelLive(ctx context.Context, channel string) (bool,
 			return false, err
 		}
 		streamsURL := fmt.Sprintf("%s/streams?user_login=%s", helixBase, url.QueryEscape(channel))
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, streamsURL, nil)
-		if reqErr != nil {
-			return false, reqErr
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Client-Id", oauth.ClientID())
-		resp, doErr := httpClient.Do(req)
+		resp, _, doErr := doHelixRequestWithRetry(ctx, httpClient, oauth, token, func(tok string) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, streamsURL, nil)
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Client-Id", oauth.ClientID())
+			return req, nil
+		})
 		if doErr != nil {
 			return false, doErr
 		}
@@ -1389,7 +1758,6 @@ func (c *Connector) checkChannelLive(ctx context.Context, channel string) (bool,
 		_ = json.NewDecoder(resp.Body).Decode(&sResp)
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusUnauthorized {
-			_, _ = oauth.HandleUnauthorized(ctx)
 			return false, errors.New("helix /streams HTTP 401 unauthorized")
 		}
 		if resp.StatusCode != http.StatusOK {
@@ -1467,10 +1835,25 @@ func (c *Connector) resolveEventSubUserIDs(ctx context.Context, token string, ch
 
 	// 1. Validate OAuth token to obtain authenticated user_id (moderator_user_id) if not cached
 	if moderatorID == "" {
-		valReq, err := http.NewRequestWithContext(ctx, http.MethodGet, validateURL, nil)
-		if err == nil {
-			valReq.Header.Set("Authorization", "OAuth "+token)
-			if resp, doErr := httpClient.Do(valReq); doErr == nil {
+		doValidate := func(tok string) (*http.Response, error) {
+			valReq, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, validateURL, nil)
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			valReq.Header.Set("Authorization", "OAuth "+tok)
+			return httpClient.Do(valReq)
+		}
+		if resp, doErr := doValidate(token); doErr == nil {
+			if resp.StatusCode == http.StatusUnauthorized && c.oauth != nil {
+				_ = resp.Body.Close()
+				newTok, refErr := c.oauth.HandleUnauthorizedToken(ctx, token)
+				if refErr != nil || newTok == "" {
+					return "", "", errors.New("twitch oauth validate HTTP 401 unauthorized")
+				}
+				token = newTok
+				resp, doErr = doValidate(token)
+			}
+			if doErr == nil && resp != nil {
 				var valData struct {
 					UserID string `json:"user_id"`
 					Login  string `json:"login"`
@@ -1478,15 +1861,14 @@ func (c *Connector) resolveEventSubUserIDs(ctx context.Context, token string, ch
 				_ = json.NewDecoder(resp.Body).Decode(&valData)
 				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusUnauthorized {
-					_, _ = c.oauth.HandleUnauthorized(ctx)
 					return "", "", errors.New("twitch oauth validate HTTP 401 unauthorized")
 				}
 				if resp.StatusCode == http.StatusOK && valData.UserID != "" {
 					moderatorID = valData.UserID
 					if c.oauth.store != nil {
-						_ = c.oauth.store.Set(SecretTwitchUserID, valData.UserID)
+						_ = c.oauth.store.Set(c.oauth.key("user_id"), valData.UserID)
 						if valData.Login != "" {
-							_ = c.oauth.store.Set(SecretTwitchUserLogin, strings.ToLower(valData.Login))
+							_ = c.oauth.store.Set(c.oauth.key("user_login"), strings.ToLower(valData.Login))
 						}
 					}
 					if strings.EqualFold(valData.Login, channelLogin) {
@@ -1500,14 +1882,15 @@ func (c *Connector) resolveEventSubUserIDs(ctx context.Context, token string, ch
 	// 2. If broadcasterID (or moderatorID) is still unknown, query Helix /users
 	if broadcasterID == "" {
 		uURL := fmt.Sprintf("%s/users?login=%s", helixBase, url.QueryEscape(channelLogin))
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, uURL, nil)
-		if reqErr != nil {
-			return "", "", reqErr
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Client-Id", clientID)
-
-		resp, doErr := httpClient.Do(req)
+		resp, _, doErr := doHelixRequestWithRetry(ctx, httpClient, c.oauth, token, func(tok string) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, uURL, nil)
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Client-Id", clientID)
+			return req, nil
+		})
 		if doErr != nil {
 			return "", "", doErr
 		}
@@ -1520,7 +1903,6 @@ func (c *Connector) resolveEventSubUserIDs(ctx context.Context, token string, ch
 		_ = json.NewDecoder(resp.Body).Decode(&usersResp)
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusUnauthorized {
-			_, _ = c.oauth.HandleUnauthorized(ctx)
 			return "", "", errors.New("helix /users HTTP 401 unauthorized")
 		}
 		if resp.StatusCode != http.StatusOK || len(usersResp.Data) == 0 {
@@ -1578,6 +1960,9 @@ func (c *Connector) createEventSubSubscription(ctx context.Context, token string
 
 	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
 		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		if resp.StatusCode == http.StatusUnauthorized {
+			return fmt.Errorf("eventsub subscribe %s status %d: %s: %w", subType, resp.StatusCode, strings.TrimSpace(string(respBytes)), errEventSubUnauthorized)
+		}
 		return fmt.Errorf("eventsub subscribe %s status %d: %s", subType, resp.StatusCode, strings.TrimSpace(string(respBytes)))
 	}
 

@@ -32,6 +32,28 @@ func TestTestLocations_ValidatesPath(t *testing.T) {
 	_ = TestLocations("")
 }
 
+func TestCustomLocations_ValidatesPath(t *testing.T) {
+	if _, err := CustomLocations(""); err == nil {
+		t.Fatal("expected error for empty CustomLocations dir")
+	}
+	if _, err := CustomLocations("   "); err == nil {
+		t.Fatal("expected error for whitespace CustomLocations dir")
+	}
+
+	tmpDir := t.TempDir()
+	loc, err := CustomLocations(tmpDir)
+	if err != nil {
+		t.Fatalf("CustomLocations failed: %v", err)
+	}
+	if loc.IsMemory() {
+		t.Error("expected CustomLocations to not be memory-based")
+	}
+	expected := filepath.Join(tmpDir, "config.json")
+	if loc.ConfigPath() != expected {
+		t.Errorf("expected ConfigPath %q, got %q", expected, loc.ConfigPath())
+	}
+}
+
 func TestMemoryStore_Lifecycle(t *testing.T) {
 	initial := DefaultConfig()
 	initial.GlobalChatRules.DefaultVoice = "af_bella"

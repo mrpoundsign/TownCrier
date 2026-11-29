@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -213,19 +214,21 @@ func TestEventSubEndToEndWebSocket(t *testing.T) {
 	subs := append([]string(nil), createdSubs...)
 	subMu.Unlock()
 
-	if len(subs) != 11 ||
+	if len(subs) != 13 ||
 		subs[0] != "channel.chat.message:1" ||
 		subs[1] != "channel.chat.message_delete:1" ||
 		subs[2] != "channel.chat.clear_user_messages:1" ||
 		subs[3] != "channel.chat.clear:1" ||
 		subs[4] != "channel.follow:2" ||
 		subs[5] != "channel.channel_points_custom_reward_redemption.add:1" ||
-		subs[6] != "channel.chat.notification:1" ||
-		subs[7] != "automod.message.hold:2" ||
-		subs[8] != "automod.message.update:2" ||
-		subs[9] != "stream.online:1" ||
-		subs[10] != "stream.offline:1" {
-		t.Fatalf("expected 11 subscriptions, got %v", subs)
+		subs[6] != "channel.channel_points_automatic_reward_redemption.add:2" ||
+		subs[7] != "channel.bits.use:1" ||
+		subs[8] != "channel.chat.notification:1" ||
+		subs[9] != "automod.message.hold:2" ||
+		subs[10] != "automod.message.update:2" ||
+		subs[11] != "stream.online:1" ||
+		subs[12] != "stream.offline:1" {
+		t.Fatalf("expected 13 subscriptions, got %v", subs)
 	}
 
 	evMu.Lock()
@@ -516,6 +519,477 @@ func TestParseEventSubChatNotifications(t *testing.T) {
 	clearMod, err := ParseEventSubModeration("channel.chat.clear", json.RawMessage(`{"broadcaster_user_login":"mrpoundsign"}`), "mrpoundsign")
 	if err != nil || clearMod == nil || clearMod.Action != chat.ModActionClearChat {
 		t.Errorf("unexpected chat.clear mod event: %+v err=%v", clearMod, err)
+	}
+}
+
+func TestParseEventSubBitsUseAndAutomaticRedemptions(t *testing.T) {
+	// 1. channel.bits.use regular cheer is skipped (handled by channel.chat.message)
+	cheerSkipRaw := json.RawMessage(`{
+		"broadcaster_user_login": "mrpoundsign",
+		"user_id": "10",
+		"user_login": "cheerer",
+		"user_name": "Cheerer",
+		"bits": 100,
+		"type": "cheer",
+		"message": {"text": "cheer100 hype"}
+	}`)
+	ev, err := ParseEventSubNotification("channel.bits.use", "bu-1", cheerSkipRaw, "mrpoundsign")
+	if err != nil || ev != nil {
+		t.Fatalf("expected nil event for channel.bits.use type=cheer, got ev=%+v err=%v", ev, err)
+	}
+
+	// 2. channel.bits.use Power-Up (celebration, gigantify_an_emote, message_effect) & combo
+	powerUpCases := []struct {
+		name     string
+		payload  string
+		wantItem string
+		wantBits int
+	}{
+		{
+			name:     "celebration",
+			payload:  `{"broadcaster_user_login":"mrpoundsign","user_id":"11","user_login":"bob","user_name":"Bob","bits":500,"type":"power_up","power_up":{"type":"celebration"},"message":{"text":"Woohoo!"}}`,
+			wantItem: "On-Screen Celebration",
+			wantBits: 500,
+		},
+		{
+			name:     "gigantify",
+			payload:  `{"broadcaster_user_login":"mrpoundsign","user_id":"12","user_login":"alice","user_name":"Alice","bits":300,"type":"power_up","power_up":{"type":"gigantify_an_emote"},"message":{"text":"Kappa"}}`,
+			wantItem: "Gigantified Emote",
+			wantBits: 300,
+		},
+		{
+			name:     "combo",
+			payload:  `{"broadcaster_user_login":"mrpoundsign","user_id":"13","user_login":"carol","user_name":"Carol","bits":50,"type":"combo"}`,
+			wantItem: "Bits Combo",
+			wantBits: 50,
+		},
+	}
+	for _, tc := range powerUpCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pev, pErr := ParseEventSubNotification("channel.bits.use", "bu-"+tc.name, json.RawMessage(tc.payload), "mrpoundsign")
+			if pErr != nil || pev == nil {
+				t.Fatalf("ParseEventSubNotification(channel.bits.use): err=%v ev=%+v", pErr, pev)
+			}
+			if pev.Kind != chat.EventKindCheer || pev.ItemName != tc.wantItem || pev.RewardTitle != tc.wantItem || pev.Count != tc.wantBits || pev.Currency != "bits" {
+				t.Fatalf("unexpected power-up event: %+v", pev)
+			}
+		})
+	}
+
+	// 3. channel.channel_points_automatic_reward_redemption.add v2
+	autoRaw := json.RawMessage(`{
+		"id": "auto-red-99",
+		"broadcaster_user_login": "mrpoundsign",
+		"user_id": "20",
+		"user_login": "viewer",
+		"user_name": "Viewer",
+		"user_input": "Notice me!",
+		"redeemed_at": "2026-10-19T12:10:00Z",
+		"reward": {"type": "send_highlighted_message", "channel_points": 300}
+	}`)
+	aEv, err := ParseEventSubNotification("channel.channel_points_automatic_reward_redemption.add", "env-auto-1", autoRaw, "mrpoundsign")
+	if err != nil || aEv == nil {
+		t.Fatalf("ParseEventSubNotification(automatic_reward): err=%v ev=%+v", err, aEv)
+	}
+	if aEv.ID != "auto-red-99" || aEv.Kind != chat.EventKindRedemption || aEv.RewardTitle != "Highlight My Message" || aEv.Amount != 300 || aEv.Currency != "points" || aEv.Text != "Notice me!" {
+		t.Fatalf("unexpected automatic redemption event: %+v", aEv)
+	}
+}
+
+func TestEventSubDeduplicatesAutomaticRewardsAndPowerUps(t *testing.T) {
+	runDedupScenario := func(t *testing.T, rejectNewSubs bool) []*chat.Event {
+		t.Helper()
+		var subMu sync.Mutex
+		var subsDone int
+		expectedSubs := 13
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("/validate", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"user_id":"9999","login":"mrpoundsign"}`))
+		})
+		mux.HandleFunc("/helix/eventsub/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Type string `json:"type"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			subMu.Lock()
+			subsDone++
+			subMu.Unlock()
+			if rejectNewSubs && (body.Type == "channel.bits.use" || body.Type == "channel.channel_points_automatic_reward_redemption.add") {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"missing scope"}`))
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"data":[{"id":"sub-1","status":"enabled"}]}`))
+		})
+		mux.Handle("/ws", websocket.Handler(func(conn *websocket.Conn) {
+			defer func() { _ = conn.Close() }()
+			_ = websocket.Message.Send(conn, `{"metadata":{"message_id":"w-1","message_type":"session_welcome"},"payload":{"session":{"id":"sess-1","keepalive_timeout_seconds":10}}}`)
+
+			deadline := time.Now().Add(800 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				subMu.Lock()
+				n := subsDone
+				subMu.Unlock()
+				if n >= expectedSubs {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			// Send channel.chat.message for highlighted + power-up
+			_ = websocket.Message.Send(conn, `{
+				"metadata":{"message_id":"m-hl","message_type":"notification","subscription_type":"channel.chat.message"},
+				"payload":{"subscription":{"type":"channel.chat.message","version":"1"},"event":{"broadcaster_user_login":"mrpoundsign","chatter_user_id":"1","chatter_user_login":"alice","chatter_user_name":"Alice","message_id":"chat-hl","message_type":"channel_points_highlighted","message":{"text":"Hi!"}}}
+			}`)
+			_ = websocket.Message.Send(conn, `{
+				"metadata":{"message_id":"m-pu","message_type":"notification","subscription_type":"channel.chat.message"},
+				"payload":{"subscription":{"type":"channel.chat.message","version":"1"},"event":{"broadcaster_user_login":"mrpoundsign","chatter_user_id":"1","chatter_user_login":"alice","chatter_user_name":"Alice","message_id":"chat-pu","message_type":"power_ups_gigantified_emote","message":{"text":"Kappa"}}}
+			}`)
+			if !rejectNewSubs {
+				_ = websocket.Message.Send(conn, `{
+					"metadata":{"message_id":"m-auto","message_type":"notification","subscription_type":"channel.channel_points_automatic_reward_redemption.add"},
+					"payload":{"subscription":{"type":"channel.channel_points_automatic_reward_redemption.add","version":"2"},"event":{"id":"auto-1","broadcaster_user_login":"mrpoundsign","user_id":"1","user_login":"alice","user_name":"Alice","user_input":"Hi!","reward":{"type":"send_highlighted_message","channel_points":300}}}
+				}`)
+				_ = websocket.Message.Send(conn, `{
+					"metadata":{"message_id":"m-bits","message_type":"notification","subscription_type":"channel.bits.use"},
+					"payload":{"subscription":{"type":"channel.bits.use","version":"1"},"event":{"broadcaster_user_login":"mrpoundsign","user_id":"1","user_login":"alice","user_name":"Alice","bits":300,"type":"power_up","power_up":{"type":"gigantify_an_emote"},"message":{"text":"Kappa"}}}
+				}`)
+			}
+			time.Sleep(120 * time.Millisecond)
+		}))
+
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		store := secrets.NewMemoryStore()
+		oauth := NewOAuthManager("cid", store)
+		_ = oauth.SaveTokens(&TokenResponse{AccessToken: "tok", ExpiresIn: 3600})
+
+		var mu sync.Mutex
+		var got []*chat.Event
+		conn := NewConnector(func(ev *chat.Event) {
+			mu.Lock()
+			got = append(got, ev)
+			mu.Unlock()
+		}, nil, nil)
+		conn.SetOAuthManager(oauth)
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+		conn.SetEventSubEndpoints(wsURL, srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+		conn.mu.Lock()
+		conn.running = true
+		conn.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+		go func() {
+			_, _ = conn.connectAndStreamEventSub(ctx, wsURL, "mrpoundsign")
+		}()
+
+		deadline := time.Now().Add(800 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(got)
+			mu.Unlock()
+			if n >= 2 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(60 * time.Millisecond)
+		cancel()
+
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]*chat.Event(nil), got...)
+	}
+
+	// Active subscriptions: chat.message duplicates are suppressed, yielding exactly 2 events (auto redemption + bits power-up).
+	activeEvents := runDedupScenario(t, false)
+	if len(activeEvents) != 2 {
+		t.Fatalf("expected 2 deduplicated events when dedicated subscriptions active, got %d (%+v)", len(activeEvents), activeEvents)
+	}
+	if activeEvents[0].Kind != chat.EventKindRedemption || activeEvents[0].Amount != 300 {
+		t.Fatalf("expected automatic redemption with cost 300, got %+v", activeEvents[0])
+	}
+	if activeEvents[1].Kind != chat.EventKindCheer || activeEvents[1].ItemName != "Gigantified Emote" {
+		t.Fatalf("expected bits power-up cheer, got %+v", activeEvents[1])
+	}
+
+	// Fallback when dedicated subscriptions fail: chat.message frames are emitted so events aren't lost.
+	fallbackEvents := runDedupScenario(t, true)
+	if len(fallbackEvents) != 2 {
+		t.Fatalf("expected 2 fallback events when dedicated subscriptions fail, got %d", len(fallbackEvents))
+	}
+}
+
+func TestEventSub401RefreshesAndRetriesSubscriptions(t *testing.T) {
+	var refreshCount atomic.Int32
+	var subMu sync.Mutex
+	var authedSubs int
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		refreshCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(TokenResponse{
+			AccessToken:  "refreshed-access-token",
+			RefreshToken: "refreshed-refresh-token",
+			ExpiresIn:    3600,
+		})
+	})
+	mux.HandleFunc("/validate", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"user_id":"9999","login":"mrpoundsign"}`))
+	})
+	mux.HandleFunc("/helix/eventsub/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer refreshed-access-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"Unauthorized","status":401,"message":"Invalid OAuth token"}`))
+			return
+		}
+		subMu.Lock()
+		authedSubs++
+		subMu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"data":[{"id":"sub-1","status":"enabled"}]}`))
+	})
+	mux.Handle("/ws", websocket.Handler(func(conn *websocket.Conn) {
+		defer func() { _ = conn.Close() }()
+		_ = websocket.Message.Send(conn, `{"metadata":{"message_id":"w-1","message_type":"session_welcome"},"payload":{"session":{"id":"sess-1","keepalive_timeout_seconds":10}}}`)
+		time.Sleep(250 * time.Millisecond)
+	}))
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauthMgr := NewOAuthManager("cid", store)
+	oauthMgr.SetEndpoints(srv.URL+"/device", srv.URL+"/token")
+	_ = oauthMgr.SaveTokens(&TokenResponse{
+		AccessToken:  "stale-access-token",
+		RefreshToken: "refresh-1",
+		ExpiresIn:    3600,
+	})
+	_ = store.Set(SecretTwitchUserID, "9999")
+	_ = store.Set(SecretTwitchUserLogin, "mrpoundsign")
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauthMgr)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	conn.SetEventSubEndpoints(wsURL, srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+	conn.mu.Lock()
+	conn.running = true
+	conn.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	go func() {
+		_, _ = conn.connectAndStreamEventSub(ctx, wsURL, "mrpoundsign")
+	}()
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		subMu.Lock()
+		n := authedSubs
+		subMu.Unlock()
+		if n >= 13 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+
+	if refreshCount.Load() != 1 {
+		t.Fatalf("expected 1 token refresh on 401 subscription, got %d", refreshCount.Load())
+	}
+	subMu.Lock()
+	defer subMu.Unlock()
+	if authedSubs != 13 {
+		t.Fatalf("expected all 13 subscriptions to succeed after token refresh, got %d", authedSubs)
+	}
+}
+
+func TestEventSubKeepaliveReadDeadlineTriggersDisconnect(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/helix/eventsub/subscriptions", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"data":[{"id":"sub-1","status":"enabled"}]}`))
+	})
+	mux.Handle("/ws", websocket.Handler(func(conn *websocket.Conn) {
+		defer func() { _ = conn.Close() }()
+		_ = websocket.Message.Send(conn, `{"metadata":{"message_id":"w-1","message_type":"session_welcome"},"payload":{"session":{"id":"sess-1","keepalive_timeout_seconds":1}}}`)
+		// Stay silent past keepalive timeout + grace
+		time.Sleep(3 * time.Second)
+	}))
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauthMgr := NewOAuthManager("cid", store)
+	_ = oauthMgr.SaveTokens(&TokenResponse{AccessToken: "tok", RefreshToken: "ref", ExpiresIn: 3600})
+	_ = store.Set(SecretTwitchUserID, "9999")
+	_ = store.Set(SecretTwitchUserLogin, "mrpoundsign")
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauthMgr)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	conn.SetEventSubEndpoints(wsURL, srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+	conn.SetEventSubKeepaliveGrace(20 * time.Millisecond)
+	conn.mu.Lock()
+	conn.running = true
+	conn.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := conn.connectAndStreamEventSub(ctx, wsURL, "mrpoundsign")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected keepalive deadline error, got nil")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("expected read deadline error before context deadline, got ctx.Err()=%v err=%v", ctx.Err(), err)
+	}
+	if elapsed < 800*time.Millisecond {
+		t.Fatalf("expected deadline wait around ~1.02s, returned too fast in %v", elapsed)
+	}
+}
+
+func TestEventSubRevocationAuthorizationRevoked(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"Invalid refresh token"}`))
+	})
+	mux.HandleFunc("/helix/eventsub/subscriptions", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"data":[{"id":"sub-1","status":"enabled"}]}`))
+	})
+	mux.Handle("/ws", websocket.Handler(func(conn *websocket.Conn) {
+		defer func() { _ = conn.Close() }()
+		_ = websocket.Message.Send(conn, `{"metadata":{"message_id":"w-1","message_type":"session_welcome"},"payload":{"session":{"id":"sess-1","keepalive_timeout_seconds":10}}}`)
+		time.Sleep(40 * time.Millisecond)
+		_ = websocket.Message.Send(conn, `{"metadata":{"message_id":"r-1","message_type":"revocation"},"payload":{"subscription":{"id":"sub-1","type":"channel.chat.message","status":"authorization_revoked"}}}`)
+		time.Sleep(200 * time.Millisecond)
+	}))
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauthMgr := NewOAuthManager("cid", store)
+	oauthMgr.SetEndpoints(srv.URL+"/device", srv.URL+"/token")
+	_ = oauthMgr.SaveTokens(&TokenResponse{AccessToken: "tok", RefreshToken: "ref", ExpiresIn: 3600})
+	_ = store.Set(SecretTwitchUserID, "9999")
+	_ = store.Set(SecretTwitchUserLogin, "mrpoundsign")
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauthMgr)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	conn.SetEventSubEndpoints(wsURL, srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+	conn.mu.Lock()
+	conn.running = true
+	conn.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_, err := conn.connectAndStreamEventSub(ctx, wsURL, "mrpoundsign")
+	if err == nil || !strings.Contains(err.Error(), "authorization_revoked") {
+		t.Fatalf("expected authorization_revoked error, got %v", err)
+	}
+	if oauthMgr.HasToken() {
+		t.Fatal("expected tokens to be cleared after permanent revocation")
+	}
+}
+
+func TestCheckChannelLive401RefreshesAndRetries(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(TokenResponse{
+			AccessToken:  "fresh-tok",
+			RefreshToken: "fresh-ref",
+			ExpiresIn:    3600,
+		})
+	})
+	mux.HandleFunc("/helix/streams", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fresh-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"stream-123","type":"live"}]}`))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauthMgr := NewOAuthManager("cid", store)
+	oauthMgr.SetEndpoints(srv.URL+"/device", srv.URL+"/token")
+	_ = oauthMgr.SaveTokens(&TokenResponse{
+		AccessToken:  "expired-tok",
+		RefreshToken: "ref-1",
+		ExpiresIn:    3600,
+	})
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauthMgr)
+	conn.SetEventSubEndpoints("", srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+
+	live, err := conn.checkChannelLive(context.Background(), "mrpoundsign")
+	if err != nil || !live {
+		t.Fatalf("expected checkChannelLive to succeed after 401 refresh, got live=%v err=%v", live, err)
+	}
+}
+
+func TestParseEventSubBotBadgeSignal(t *testing.T) {
+	botMsgJSON := json.RawMessage(`{
+		"broadcaster_user_id": "9999",
+		"broadcaster_user_login": "mrpoundsign",
+		"broadcaster_user_name": "MrPoundSign",
+		"chatter_user_id": "bot-42",
+		"chatter_user_login": "customchannelbot",
+		"chatter_user_name": "CustomChannelBot",
+		"message_id": "msg-es-bot-1",
+		"message_type": "text",
+		"message": {"text": "Stream command output", "fragments": []},
+		"badges": [{"set_id": "moderator", "id": "1"}, {"set_id": "bot-badge", "id": "1"}]
+	}`)
+
+	botEv, err := ParseEventSubNotification("channel.chat.message", "msg-es-bot-1", botMsgJSON, "mrpoundsign")
+	if err != nil {
+		t.Fatalf("ParseEventSubNotification(bot): %v", err)
+	}
+	if botEv == nil || !botEv.IsBotSignal {
+		t.Fatalf("expected IsBotSignal=true for bot-badge chatter, got %+v", botEv)
+	}
+
+	humanMsgJSON := json.RawMessage(`{
+		"broadcaster_user_id": "9999",
+		"broadcaster_user_login": "mrpoundsign",
+		"broadcaster_user_name": "MrPoundSign",
+		"chatter_user_id": "user-7",
+		"chatter_user_login": "regularchatter",
+		"chatter_user_name": "RegularChatter",
+		"message_id": "msg-es-human-1",
+		"message_type": "text",
+		"message": {"text": "Hey everyone!", "fragments": []},
+		"badges": [{"set_id": "subscriber", "id": "6"}]
+	}`)
+
+	humanEv, err := ParseEventSubNotification("channel.chat.message", "msg-es-human-1", humanMsgJSON, "mrpoundsign")
+	if err != nil {
+		t.Fatalf("ParseEventSubNotification(human): %v", err)
+	}
+	if humanEv == nil || humanEv.IsBotSignal {
+		t.Fatalf("expected IsBotSignal=false for non-bot chatter, got %+v", humanEv)
 	}
 }
 

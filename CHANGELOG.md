@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.3.0 — 2026-11-29
+
+### Added
+- **Dual-PC LAN Interface Binding, Stream-Safe Overlay URLs & Keyring Auth Tokens**:
+  - Added dual-PC LAN interface binding and stream-safe overlay URL selection for the local control/overlay server, plus an alphanumeric auth token generator backed by OS keyring storage.
+- **Chatter Moderation & Profile Modal**:
+  - Replaced the inline chat Mod Controls column with clickable sky-tinted usernames that open a Twitch-style Chatter Moderation & Profile modal showing recent messages with **Delete**, **Timeout...**, **Ban User...**, **Local TTS Mute/Unmute**, **Assign Voice**, and **Open Profile** actions.
+- **OBS Mic Mute Sync for Voice Subtitles & Bot Automation**:
+  - Added automatic OBS microphone mute synchronization for offline voice subtitles, OBS mute bot triggers, and a Closed Captions (CC) bot sub-action.
+- **Unified OBS Canvas Z-Index Reordering, Optional Borders & Live Reload**:
+  - Added drag-to-reorder canvas layer z-index controls, optional card borders, and a live OBS reload stream across the Unified OBS Canvas and Visual Style Designer.
+- **Channel Points, Bits Power-Ups & Cross-Platform Bot Trigger Reactions**:
+  - Added Twitch Channel Points custom reward listing, Bits Power-Ups (`channel.bits.use` / `automatic_reward_redemption.add` with dedup fallback), Kick Kicks currency & custom rewards, TikTok gift catalog & Like events, and YouTube membership tier enrichment for bot triggers.
+  - Added `any_paid`, min/max amount ranges, item filter modes, per-user cooldowns, `ConsumeTTS`, `redemption_status` sub-actions, a dynamic Trigger Editor with a live **Test** button, alphabetical sorting for Actions & Whisper Voice Commands, and default-collapsed Action steps with **Expand/Collapse All**.
+- **Live Partial Voice Subtitles & Overlay Styling Controls**:
+  - Added real-time partial caption streaming for offline Whisper subtitles with provisional display modes, progressive stabilization, and rolling box scroll, along with text outline, alignment, overflow controls, and canvas centering across the Unified OBS Canvas (`/overlay`), Subtitles Overlay (`/overlay/subtitles`), and Visual Style Designer (`/overlay/designer`).
+- **Isolated Documentation Screenshot Generator (`./build.sh screenshots`)**:
+  - Added a `docshots`-tagged UI screenshot generator (`internal/ui/docshots_test.go`) to capture and refresh website documentation screenshots cleanly.
+
+### Changed
+- **Major Desktop UI Redesign & Visual Polish**:
+  - Redesigned TownCrier's Obsidian Slate desktop interface across multiple passes with elevated section cards, high-contrast color tokens, crisp SVG icons (including fixed top-nav Bot icon polarity), status pills, Super Chat left stripe, distinct `⇄` translation & `⊘ Filtered` badges, a refined live pop-out activity table, a live system overview on the Dashboard, centered OBS overlay links, an unclipped Bot variable grid & collapsible declaration drawer, and layout/truncation fixes across Dashboard, Logs, Bot, Viewers, Plugins, Rules & Safety, Template Variables, and Settings tabs.
+- **Documentation (`mrpoundsign.com/TownCrier`, #160)**:
+  - Updated `README.md`, GitHub Pages (`docs/index.html`, `docs/getting-started.html`, `docs/features.html`, `docs/api.html`, `docs/automation.html`), and regenerated all 23 documentation screenshots in `docs/screenshots/` covering Plugin ABI `v1.1.0`, `overlay.widgets.v1`, emote overlays, and the redesigned UI.
+
+### Fixed
+- **Unified OAuth Token Lifecycle & Twitch EventSub Hardening**:
+  - Added a shared `pkg/platform/oauth.TokenManager` across Twitch (broadcaster & bot), Kick, and YouTube to serialize concurrent token refreshes, deduplicate stale 401 retries, preserve credentials on transient errors, and run proactive background refresh plus Twitch `/oauth2/validate` checks, alongside EventSub 401 recovery, keepalive read deadlines, revocation handling, and Helix 401 retries.
+- **Plugin Event Dispatch Bot & Ignored Viewer Filtering**:
+  - Filtered known bots and ignored viewers before dispatching platform events to plugins.
+- **TikTok Viewer Handles & Profile URLs (#162)**:
+  - Extracted viewer `DisplayId` (`@handle`) on TikTok events and validated TikTok profile URLs so clickable viewer profile links resolve reliably.
+- **External URL Opening on Windows (#161)**:
+  - Switched external link opening in the UI to Win32 `ShellExecuteW` on Windows so browser links open reliably without spawning console windows or failing on special URL characters.
+
+---
+
 ## v0.2.0 — 2026-11-27
 
 ### Added

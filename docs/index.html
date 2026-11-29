@@ -44,10 +44,11 @@
                   <li><a class="sidebar-sublink" href="#translation">Live Chat Translation</a></li>
                   <li><a class="sidebar-sublink" href="#voice-subtitles">Whisper Voice Subtitles</a></li>
                   <li><a class="sidebar-sublink" href="#plugins">WASM &amp; Native Plugins</a></li>
-                  <li><a class="sidebar-sublink" href="#backups">Backups &amp; Snapshots</a></li>
+                  <li><a class="sidebar-sublink" href="#backups">Backups &amp; Profiles</a></li>
                   <li><a class="sidebar-sublink" href="#compliance">Legal &amp; Licensing</a></li>
                 </ul>
               </li>
+              <li><a class="sidebar-link" href="getting-started.html">Getting Started (5 Min)</a></li>
               <li><a class="sidebar-link" href="features.html">Features &amp; Config Guide</a></li>
               <li><a class="sidebar-link" href="automation.html">Voice, OBS &amp; Automation</a></li>
               <li><a class="sidebar-link" href="translation-guides.html">Translation Setup Guides</a></li>
@@ -83,18 +84,36 @@
               <strong>TownCrier</strong> is an open-source Windows, Linux, and macOS desktop suite that reads livestream chat aloud via local neural TTS, aggregates multi-platform chat into one workspace, and lets you control <strong>OBS Studio, bot workflows, plugins, and variables by voice, chat, alerts, or hardware decks</strong>.
             </p>
             <p>
-              Everything runs 100% locally on your PC—from direct WASAPI virtual cable TTS routing to offline Whisper voice command recognition and OBS WebSocket v5 automation—with zero cloud subscriptions, API rate limits, character caps, or developer servers.
+              All core features run 100% locally on your PC—including neural TTS, WASAPI audio routing, offline Whisper voice recognition, OBS WebSocket v5 automation, and SQLite logs—with zero developer servers or TTS character limits. Optional live translation uses your chosen provider (cloud APIs like MyMemory, Google, or DeepL—or 100% offline via local Ollama or self-hosted LibreTranslate).
             </p>
             <div class="btn-group">
-              <a class="btn" href="https://github.com/mrpoundsign/TownCrier/releases" target="_blank" rel="noopener noreferrer">Download TownCrier</a>
-              <a class="btn btn-secondary" href="automation.html">Voice &amp; OBS Automation Guide</a>
-              <a class="btn btn-secondary" href="features.html">Features &amp; Config Guide</a>
+              <a class="btn" href="getting-started.html">5-Minute Quick Start</a>
+              <a class="btn btn-secondary" href="https://github.com/mrpoundsign/TownCrier/releases" target="_blank" rel="noopener noreferrer">Download Latest Release</a>
+            </div>
+            <div class="start-grid">
+              <a class="start-card" href="getting-started.html">
+                <strong>New to TownCrier?</strong>
+                <span>Install a voice pack, route audio to OBS, connect chat, and go live in 5 minutes.</span>
+              </a>
+              <a class="start-card" href="features.html">
+                <strong>Master Chat &amp; Voices</strong>
+                <span>Configure global speech rules, chatter voice overrides, dictionaries, and spam guards.</span>
+              </a>
+              <a class="start-card" href="automation.html">
+                <strong>Automate Voice &amp; OBS</strong>
+                <span>Trigger actions from Whisper voice commands, Channel Points, Bits, timers, and OBS v5.</span>
+              </a>
+              <a class="start-card" href="api.html">
+                <strong>Overlays, Plugins &amp; API</strong>
+                <span>Set up 127.0.0.1 OBS overlays, Stream Deck / PoundControl, and ABI v1.1.0 plugins.</span>
+              </a>
             </div>
           </section>
 
-          <div class="media-card">
-            <img src="screenshots/dashboard.png" alt="TownCrier Dashboard with Live Speech and Chatter Voice Management">
-          </div>
+          <figure class="media-card">
+            <img src="screenshots/dashboard.png" alt="TownCrier Dashboard with Live Speech and Chatter Voice Management" width="1280" height="880" fetchpriority="high">
+            <figcaption>TownCrier Dashboard: real-time multi-platform feed, priority TTS queue, live voice status, and instant Panic Mute.</figcaption>
+          </figure>
 
           <!-- Feature: Modular Performance -->
           <section id="architecture" class="card">
@@ -121,9 +140,10 @@
                 <p>1-click native Elgato Stream Deck plugin installer and curated <strong>PoundControl</strong> WebAssembly plugin with live dynamic Bot &amp; Plugin actions over a local binary Protocol Buffers WebSocket and HTTP REST server. See the <a href="api.html">Control API Reference</a>.</p>
               </div>
             </div>
-            <div class="media-card">
-              <img src="screenshots/general-audio-features.png" alt="TownCrier Modular Features and Audio Settings" loading="lazy">
-            </div>
+            <figure class="media-card">
+              <img src="screenshots/settings-general.png" alt="TownCrier Modular Features and General Settings" width="1280" height="880" loading="lazy">
+              <figcaption>Settings &rarr; General: toggle TTS, Event Logging, Bot Automation, Voice Detection, global mute hotkey, and UI zoom.</figcaption>
+            </figure>
           </section>
 
           <!-- Flagship Feature: Voice Control & OBS Automation -->
@@ -143,14 +163,18 @@
                 <p>Switch scenes, toggle sources &amp; filters, zoom or transform cameras (with 1-click Snapshot), set <code>0&ndash;100%</code> audio volume, update OBS Text sources with <code>%vars%</code>, or run any custom OBS RPC.</p>
               </div>
               <div class="grid-item">
-                <h3>7 Trigger Channels</h3>
-                <p>Invoke the exact same workflows from Voice Commands, Chat <code>!commands</code>, Subs/Bits/Redemptions, OBS Scene/Stream Events, Timers, Plugins, or <strong>PoundControl</strong> &amp; Elgato Stream Deck.</p>
+                <h3>7 Trigger Channels &amp; Live Testing</h3>
+                <p>Invoke workflows from Voice Commands, Chat <code>!commands</code>, Subs/Bits/Power-Ups/Redemptions, cross-platform events, Timers, Plugins, or <strong>PoundControl</strong> &amp; Elgato Stream Deck&mdash;with 1-click <strong>Test</strong> triggers.</p>
               </div>
               <div class="grid-item">
                 <h3>If/Else Branches &amp; SQLite Variables</h3>
                 <p>Gate steps on live OBS scene conditions (<code>If %obs.scene% Equals Gaming</code>), compose modular queues, and track <code>%global%</code>, <code>%session%</code>, <code>%action%</code>, and <code>%user%</code> variables.</p>
               </div>
             </div>
+            <figure class="media-card">
+              <img src="screenshots/bot-actions.png" alt="TownCrier Bot Actions builder showing collapsible triggers and sub-actions" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; Actions: collapsible multi-step automation workflows combining TTS, OBS WebSocket v5, variables, and chat replies.</figcaption>
+            </figure>
             <div class="btn-group">
               <a class="btn" href="automation.html">Read Voice Control, OBS &amp; Automation Guide</a>
               <a class="btn btn-secondary" href="automation.html#recipes">View Practical Recipes</a>
@@ -170,9 +194,10 @@
               <li><strong>Independent Chat Font Scaling:</strong> Customize the zoom level of the chat feed to match your monitor layout with instant presets (<strong>80%</strong>, <strong>100%</strong>, <strong>125%</strong>, <strong>150%</strong>) or a smooth custom % slider.</li>
               <li><strong>Streamlined Pop-Out Windows:</strong> Launch floating windows stripped of toolbars and sidebars—displaying only the live event feed, sticky stream metrics, and active session status. Perfect for a secondary portrait monitor or capturing directly in OBS Studio via Window Capture.</li>
             </ul>
-            <div class="media-card">
-              <img src="screenshots/live-popout.png" alt="TownCrier Streamlined Pop-Out Live Log Window" loading="lazy">
-            </div>
+            <figure class="media-card">
+              <img src="screenshots/live-popout.png" alt="TownCrier Streamlined Pop-Out Live Log Window" width="860" height="514" loading="lazy">
+              <figcaption>Streamlined Pop-out Window: compact distraction-free feed for dual monitors or direct OBS Window Capture.</figcaption>
+            </figure>
           </section>
 
           <!-- Feature: Broadcast Sessions -->
@@ -212,13 +237,17 @@
               Manage your stream safety directly from the chat feed with built-in moderation tools:
             </p>
             <ul>
-              <li><strong>Inline Moderation Actions:</strong> Delete messages, timeout chatters, or permanently ban users on Twitch and YouTube Live (via secure OAuth 2.0 PKCE) with a single click on any chat log row.</li>
+              <li><strong>Chatter Moderation Modal:</strong> Click any username in the Dashboard, Live Logs, Search History, or Pop-Out to inspect recent chat history, open their platform profile, delete messages, timeout/ban (Twitch, YouTube, and Kick OAuth), mute local TTS, or assign a custom voice.</li>
               <li><strong>Local TTS Mute:</strong> Instantly silence irritating or spammy viewers from speech synthesis without having to timeout or ban them on the streaming platform.</li>
               <li><strong>Twitch AutoMod Held Queue:</strong> Review held messages in real-time with one-click approve or deny actions before they reach your stream.</li>
-              <li><strong>Sub-50&micro;s Emergency Panic Stop:</strong> Hit <strong>EMERGENCY STOP</strong>, press <kbd>Esc</kbd>, or trigger the global hotkey (<kbd>Ctrl+Shift+M</kbd>) to instantly cut audio buffers in under 50 microseconds and flush speech queues.</li>
+              <li><strong>Sub-50&micro;s Emergency Panic Mute:</strong> Hit <strong>PANIC MUTE</strong> in the bottom-right footer, press <kbd>Esc</kbd>, or trigger the global hotkey (<kbd>Ctrl+Shift+M</kbd>) to instantly cut audio buffers in under 50 microseconds and flush speech queues.</li>
               <li><strong>Live Moderation Sync:</strong> Moderator deletions or timeouts on Twitch and Kick immediately purge queued speech items and halt playback mid-sentence.</li>
               <li><strong>Bot &amp; Profanity Filters:</strong> One-click common profanity filter toggle, custom blocked words/phrases, and known stream bot filtering (Nightbot, StreamElements, Fossabot, etc.) with per-viewer allow/ignore overrides.</li>
             </ul>
+            <figure class="media-card">
+              <img src="screenshots/viewer-mod-modal.png" alt="TownCrier Twitch-style Chatter Moderation and Recent Chat History modal" width="1280" height="880" loading="lazy">
+              <figcaption>Chatter Moderation Modal (click any username): inspect recent messages, open profiles, mute local TTS, or timeout/ban.</figcaption>
+            </figure>
           </section>
 
           <!-- Feature: Voice Packs & TTS Engine -->
@@ -233,9 +262,10 @@
               <li><strong>Hardware Presets &amp; Impact Meters:</strong> One-click presets (<em>Ultra-Low Resource</em>, <em>Fast &amp; Lean</em>, <em>Studio Quality</em>, <em>Crowd Mode</em>, <em>Full Arsenal</em>) with stacked color-coded bars displaying RAM, CPU math, and GPU acceleration usage.</li>
               <li><strong>Priority Speech Queue:</strong> Subscriptions, Super Chats, Bits, Follows, and Raids bypass regular chat with zero queue expiration, while chat older than 30s drops during fast chat bursts to keep TTS synchronized with live stream events.</li>
             </ul>
-            <div class="media-card">
-              <img src="screenshots/tts-hardware-presets.png" alt="TownCrier Neural Voice Packs and Hardware Presets" loading="lazy">
-            </div>
+            <figure class="media-card">
+              <img src="screenshots/settings-tts-hardware.png" alt="TownCrier Neural Voice Packs and Hardware Presets" width="1280" height="880" loading="lazy">
+              <figcaption>Settings &rarr; TTS &amp; Hardware: DirectML GPU and multi-threaded CPU presets paired with local Supertonic and Kokoro voice packs.</figcaption>
+            </figure>
           </section>
 
           <!-- Feature: Live Foreign Chat Translation -->
@@ -248,7 +278,7 @@
             <ul>
               <li><strong>Zero-Setup Free Default + Official Providers:</strong> Works immediately out of the box via MyMemory (up to 50,000 free chars/day with an email address), or chain together <strong>Google Cloud Translation (Basic v2)</strong>, <strong>DeepL API (Free / Pro)</strong>, <strong>LibreTranslate</strong>, and <strong>Local LLMs via Ollama</strong> using Priority Failover or Round-Robin Load Balancing.</li>
               <li><strong>Smart Sentence Splitting &amp; Two-Tier Cache:</strong> Splits messages into sentences so repeated greetings, copypastas, and bilingual chatters resolve cached or already-English sentences locally at 0 API cost. Phrases seen &ge;2 times promote to disk automatically.</li>
-              <li><strong>3-Note Notification Chime &amp; Dual-Language Logs:</strong> Plays a subtle 3-note ascending chime (or custom WAV/MP3) before speaking translated messages, and stores both original and translated text in Event Logs with a 1-click <code>文A</code> toggle.</li>
+              <li><strong>3-Note Notification Chime &amp; Dual-Language Logs:</strong> Plays a subtle 3-note ascending chime (or custom WAV/MP3) before speaking translated messages, and stores both original and translated text in Event Logs with a 1-click <code>⇄ ES→EN</code> toggle pill.</li>
             </ul>
             <div class="btn-group">
               <a class="btn btn-secondary" href="translation-guides.html">View Translation Setup Guides</a>
@@ -260,7 +290,7 @@
             <span class="badge">Live Captions</span>
             <h2>Offline Multi-Language Whisper Voice Subtitles</h2>
             <p>
-              Transcribe your microphone completely offline to stream real-time stacked multi-language captions onto your transparent OBS Canvas (<code>/overlay</code> or <code>/overlay/subtitles</code>):
+              Transcribe your microphone completely offline to stream real-time stacked multi-language captions onto your transparent OBS Canvas (copy all overlay URLs from <strong>Settings &rarr; OBS &amp; Overlays</strong>):
             </p>
             <ul>
               <li><strong>Local Whisper + Silero VAD:</strong> Bundled Vulkan-capable <code>towncrier-whisper</code> helper with 4 quantized GGML models and <strong>Integrated iGPU Only</strong> isolation so discrete gaming GPUs stay untouched.</li>
@@ -288,30 +318,19 @@
 
           <!-- Feature: Portable Backups, Selective Import & Schema Snapshots -->
           <section id="backups" class="card">
-            <span class="badge">Portability &amp; Recovery</span>
-            <h2>Portable <code>.zip</code> Backups, Selective Import &amp; Schema Snapshots</h2>
+            <span class="badge">Portability &amp; Profiles</span>
+            <h2>Portable <code>.zip</code> Backups, Snapshots &amp; Isolated Profiles</h2>
             <p>
-              Move your setup between streaming PCs, temporarily load and inspect another streamer's configuration, or roll back across version upgrades in <strong>Settings &rarr; General &amp; Audio &rarr; Backup, Restore &amp; Migration</strong>:
+              Move configurations between streaming PCs, test another streamer's setup safely, or roll back upgrades in <strong>Settings &rarr; General</strong>:
             </p>
-            <h3>Exporting a Backup Archive (<code>Export Backup&hellip;</code>)</h3>
             <ul>
-              <li><strong>Unified Versioned <code>.zip</code> Archive:</strong> Creates a portable <code>towncrier-backup-YYYY-MM-DD-HHMMSS-v&lt;version&gt;.zip</code> file where you choose what to include:
-                <br>&bull; <strong>Configuration &amp; Chatter Profiles (<code>config-backup.json</code>):</strong> Checked by default. Includes all chatter voice/speed assignments, blocked words, custom bots, platform alert templates, and Live Log filter tabs. OAuth tokens, WebSocket auth tokens, and translation API keys are automatically scrubbed.
-                <br>&bull; <strong>Event Log &amp; Chat History Database (<code>events.db</code>):</strong> Checked by default. Captures a consistent, WAL-checkpointed SQLite snapshot of your chat history and stream sessions.
-                <br>&bull; <strong>Application Log (<code>towncrier.log</code>):</strong> Unchecked by default; optionally check when sharing a diagnostic bundle for troubleshooting, along with optional notes (<code>support-notes.txt</code>).
-              </li>
+              <li><strong>One-Click <code>.zip</code> Export &amp; Selective Import:</strong> Package global rules, chatter overrides, pronunciation dictionaries, bot workflows, and WAL-checkpointed chat history (<code>events.db</code>) with OAuth &amp; API tokens automatically scrubbed. Choose <strong>Selective Merge</strong> or <strong>Full Restore</strong> while preserving your local PC audio device and hardware preset.</li>
+              <li><strong>Schema Snapshots &amp; Isolated Sandbox Profiles:</strong> TownCrier captures automatic pre-migration snapshots for 1-click version rollbacks, and supports <code>--config-dir &lt;path&gt;</code> (or <code>TOWNCRIER_CONFIG_DIR</code>) to launch isolated profiles without touching your main stream setup.</li>
             </ul>
-            <h3>Importing &amp; Switching Configurations (<code>Import Backup&hellip;</code>)</h3>
-            <ul>
-              <li><strong>Selective Merge Mode (Default):</strong> Combine specific sections from a backup (Chatter Voice Overrides, Blocked Words &amp; Bots, Global/Platform Rules, Live Log Filter Presets, or Translation Preferences) into your existing configuration without overwriting your current setup.</li>
-              <li><strong>Full Restore &amp; Profile Swapping:</strong> Back up your own settings, import a friend's or partner's <code>.zip</code> backup in <strong>Full Restore</strong> mode (and/or restore their <code>events.db</code>) to test or troubleshoot their configuration, then import your own backup later to return right where you left off.</li>
-              <li><strong>Preserve Local PC Hardware &amp; Paths:</strong> Keep <em>&ldquo;Preserve this PC's audio output device, hardware preset &amp; local file paths&rdquo;</em> checked when importing from another computer so your WASAPI audio sink, GPU preset, and local sound file paths stay matched to your machine while your OS Keyring credentials remain untouched.</li>
-            </ul>
-            <h3>Automatic Schema Snapshots &amp; Downgrade Protection (<code>Schema Snapshots&hellip;</code>)</h3>
-            <ul>
-              <li><strong>Versioned Pre-Upgrade &amp; Pre-Restore Snapshots:</strong> Before any schema migration or full restore, TownCrier automatically saves timestamped snapshots of your configuration (<code>config.YYYY-MM-DD-HHMMSS-v&lt;schema&gt;.json</code>) and database (<code>events.YYYY-MM-DD-HHMMSS-v&lt;schema&gt;.db</code>).</li>
-              <li><strong>Startup Downgrade Detection:</strong> If you ever install an older TownCrier version after upgrading, TownCrier detects the newer schema version on disk at startup and offers a one-click restore of your compatible pre-upgrade snapshot.</li>
-            </ul>
+            <figure class="media-card">
+              <img src="screenshots/settings-backups.png" alt="TownCrier Settings Backups and Restore Management tab" width="1280" height="880" loading="lazy">
+              <figcaption>Settings &rarr; General (Backups): one-click portable .zip export, selective module import, and automatic pre-upgrade schema snapshots.</figcaption>
+            </figure>
             <div class="btn-group">
               <a class="btn btn-secondary" href="features.html#backups">Step-by-Step Backup &amp; Restore Guide</a>
             </div>
@@ -339,6 +358,7 @@
           <div>&copy; TownCrier Open Source Project. Licensed under GNU AGPLv3.</div>
           <nav aria-label="Footer">
             <a href="./">Home</a>
+            <a href="getting-started.html">Getting Started</a>
             <a href="features.html">Features &amp; Config Guide</a>
             <a href="automation.html">Voice, OBS &amp; Automation</a>
             <a href="translation-guides.html">Translation Guides</a>

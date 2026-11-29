@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"log"
@@ -9,6 +11,8 @@ import (
 	_ "net/http/pprof" // #nosec G108 -- only bound on loopback when -pprof flag is explicitly provided
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"runtime/pprof"
 	"strings"
 	"syscall"
@@ -41,6 +45,35 @@ func parseLogFlagEarly() string {
 	return ""
 }
 
+func parseConfigDirFlagEarly(args []string) string {
+	for i, arg := range args {
+		if (arg == "-config-dir" || arg == "--config-dir") && i+1 < len(args) {
+			return strings.TrimSpace(args[i+1])
+		}
+		if strings.HasPrefix(arg, "-config-dir=") || strings.HasPrefix(arg, "--config-dir=") {
+			parts := strings.SplitN(arg, "=", 2)
+			return strings.TrimSpace(parts[1])
+		}
+	}
+	return strings.TrimSpace(os.Getenv("TOWNCRIER_CONFIG_DIR"))
+}
+
+func instanceMutexName(configDir string) string {
+	clean := strings.TrimSpace(configDir)
+	if clean == "" {
+		return app.DefaultInstanceMutexName
+	}
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		abs = filepath.Clean(clean)
+	}
+	if runtime.GOOS == "windows" {
+		abs = strings.ToLower(abs)
+	}
+	sum := sha256.Sum256([]byte(abs))
+	return app.DefaultInstanceMutexName + "_" + hex.EncodeToString(sum[:8])
+}
+
 func main() {
 	if err := run(); err != nil {
 		os.Exit(1)
@@ -49,7 +82,22 @@ func main() {
 }
 
 func run() error {
-	releaseInstance, lockErr := app.AcquireInstanceLock(app.DefaultInstanceMutexName)
+	rawConfigDir := parseConfigDirFlagEarly(os.Args)
+	var isolatedConfigDir string
+	if rawConfigDir != "" {
+		absDir, absErr := filepath.Abs(rawConfigDir)
+		if absErr != nil {
+			log.Printf("Warning: could not resolve --config-dir %q: %v", rawConfigDir, absErr)
+			isolatedConfigDir = filepath.Clean(rawConfigDir)
+		} else {
+			isolatedConfigDir = absDir
+		}
+		if mkErr := os.MkdirAll(isolatedConfigDir, 0o755); mkErr != nil {
+			log.Printf("Warning: could not create --config-dir %q: %v", isolatedConfigDir, mkErr)
+		}
+	}
+
+	releaseInstance, lockErr := app.AcquireInstanceLock(instanceMutexName(isolatedConfigDir))
 	if lockErr != nil {
 		if errors.Is(lockErr, app.ErrInstanceAlreadyRunning) {
 			log.Println("TownCrier is already running; exiting duplicate instance.")
@@ -60,7 +108,11 @@ func run() error {
 		defer releaseInstance()
 	}
 
-	logPath, err := logging.Init(parseLogFlagEarly())
+	earlyLogPath := parseLogFlagEarly()
+	if earlyLogPath == "" && isolatedConfigDir != "" {
+		earlyLogPath = filepath.Join(isolatedConfigDir, "logs", "towncrier.log")
+	}
+	logPath, err := logging.Init(earlyLogPath)
 	if err != nil {
 		log.Printf("Warning: failed to initialize persistent log file: %v", err)
 	} else {
@@ -73,11 +125,13 @@ func run() error {
 	flag.CommandLine.SetOutput(log.Writer())
 
 	logFlag := flag.String("log", "", "Path to custom log file")
+	configDirFlag := flag.String("config-dir", "", "Use an isolated configuration and data directory (in-memory secrets, separate instance lock)")
 	twitchChannelFlag := flag.String("twitch-channel", "", "Twitch channel name to configure")
 	pprofFlag := flag.String("pprof", "", "Start pprof HTTP server on address (e.g. 127.0.0.1:6060)")
 	cpuProfileFlag := flag.String("cpuprofile", "", "Write CPU profile to file")
 	flag.Parse()
 	_ = logFlag
+	_ = configDirFlag
 
 	if *cpuProfileFlag != "" {
 		f, profErr := os.Create(*cpuProfileFlag)
@@ -114,7 +168,11 @@ func run() error {
 
 	if os.Getenv("FYNE_DISABLE_DPI_DETECTION") == "" && os.Getenv("FYNE_SCALE") == "" {
 		initialScale := ui.UIScale100
-		if preCfg, cfgErr := config.Load(""); cfgErr == nil && preCfg != nil && preCfg.UIScale != "" {
+		preConfigPath := ""
+		if isolatedConfigDir != "" {
+			preConfigPath = filepath.Join(isolatedConfigDir, "config.json")
+		}
+		if preCfg, cfgErr := config.Load(preConfigPath); cfgErr == nil && preCfg != nil && preCfg.UIScale != "" {
 			initialScale = preCfg.UIScale
 		}
 		ui.ApplyUIScale(nil, initialScale)
@@ -165,7 +223,15 @@ func run() error {
 
 		// Step 1: Configuration
 		tracker.SetStatus("Loading configuration...")
-		locations, locErr := config.ProductionLocations()
+		var (
+			locations *config.Locations
+			locErr    error
+		)
+		if isolatedConfigDir != "" {
+			locations, locErr = config.CustomLocations(isolatedConfigDir)
+		} else {
+			locations, locErr = config.ProductionLocations()
+		}
 		if locErr != nil {
 			log.Fatalf("Fatal: could not resolve configuration locations: %v", locErr)
 		}
@@ -351,12 +417,21 @@ func run() error {
 
 			// Step 4: Initialize application session and open full MainWindow
 			log.Println("Starting application session...")
-			session := app.NewSession(cfg, secrets.NewKeyringStore(""), configStore)
+			var secretStore secrets.Store
+			if isolatedConfigDir != "" {
+				log.Printf("Isolated --config-dir mode (%s): using in-memory secrets store (OS keyring untouched)", isolatedConfigDir)
+				secretStore = secrets.NewMemoryStore()
+			} else {
+				secretStore = secrets.NewKeyringStore("")
+			}
+			session := app.NewSession(cfg, secretStore, configStore)
 			activeSession = session
 
 			dbPath := strings.TrimSpace(cfg.Logging.DBPath)
 			if dbPath == "" {
-				if defPath, pathErr := eventlog.DefaultDBPath(); pathErr != nil {
+				if isolatedConfigDir != "" {
+					dbPath = filepath.Join(isolatedConfigDir, "logs", "events.db")
+				} else if defPath, pathErr := eventlog.DefaultDBPath(); pathErr != nil {
 					log.Printf("Warning: failed to resolve default SQLite event log path: %v", pathErr)
 				} else {
 					dbPath = defPath

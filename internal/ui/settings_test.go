@@ -17,6 +17,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/streamdeck"
+	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
@@ -1163,4 +1164,280 @@ func TestSettingsView_GranularWebServerAndOverlayToggles(t *testing.T) {
 	}
 }
 
+func TestSettingsView_SystemOverviewLiveUpdates(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("SystemOverviewTest")
 
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	cfg.Bot.Enabled = true
+	cfg.Translation.Enabled = true
+	cfg.SetVoiceDetectionEnabled(true)
+	cfg.VoiceSubtitles.Enabled = true
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	view := NewSettingsView(w, cfg, nil, nil)
+	view.SetSession(sess)
+	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
+		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil
+	})
+	view.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	_ = view.Build()
+
+	if view.generalSummarySubVal == nil || view.generalSummaryPlatVal == nil {
+		t.Fatal("expected generalSummarySubVal and generalSummaryPlatVal to be initialized")
+	}
+	if view.generalSummarySubVal.Text != "6 / 6 Active" {
+		t.Fatalf("expected initial subsystems summary '6 / 6 Active', got %q", view.generalSummarySubVal.Text)
+	}
+	if view.generalSummaryPlatVal.Text != "4 / 4 Enabled" {
+		t.Fatalf("expected initial platforms summary '4 / 4 Enabled', got %q", view.generalSummaryPlatVal.Text)
+	}
+
+	view.enableBotCheck.SetChecked(false)
+	if view.generalSummarySubVal.Text != "5 / 6 Active" {
+		t.Fatalf("expected '5 / 6 Active' after disabling bot, got %q", view.generalSummarySubVal.Text)
+	}
+	view.enableTranslationCheck.SetChecked(false)
+	if view.generalSummarySubVal.Text != "4 / 6 Active" {
+		t.Fatalf("expected '4 / 6 Active' after disabling translation, got %q", view.generalSummarySubVal.Text)
+	}
+	view.enableLogCheck.SetChecked(false)
+	if view.generalSummarySubVal.Text != "3 / 6 Active" {
+		t.Fatalf("expected '3 / 6 Active' after disabling logging, got %q", view.generalSummarySubVal.Text)
+	}
+	view.enableBotCheck.SetChecked(true)
+	if view.generalSummarySubVal.Text != "4 / 6 Active" {
+		t.Fatalf("expected '4 / 6 Active' after re-enabling bot, got %q", view.generalSummarySubVal.Text)
+	}
+
+	view.twitchCheck.SetChecked(false)
+	if view.generalSummaryPlatVal.Text != "3 / 4 Enabled" {
+		t.Fatalf("expected '3 / 4 Enabled' after disabling twitch, got %q", view.generalSummaryPlatVal.Text)
+	}
+	view.kickCheck.SetChecked(false)
+	if view.generalSummaryPlatVal.Text != "2 / 4 Enabled" {
+		t.Fatalf("expected '2 / 4 Enabled' after disabling kick, got %q", view.generalSummaryPlatVal.Text)
+	}
+	view.twitchCheck.SetChecked(true)
+	if view.generalSummaryPlatVal.Text != "3 / 4 Enabled" {
+		t.Fatalf("expected '3 / 4 Enabled' after re-enabling twitch, got %q", view.generalSummaryPlatVal.Text)
+	}
+}
+
+func TestSettingsView_LANBindingAndStreamSafeMasking(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("LANBindingTest")
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	cfg.WebSocket.TTSOverlayEnabled = true
+	cfg.WebSocket.AuthToken = "secret123"
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	if err := sess.Start(); err != nil {
+		t.Fatalf("sess.Start failed: %v", err)
+	}
+
+	var lastStatus string
+	view := NewSettingsView(w, cfg, nil, nil)
+	view.SetSession(sess)
+	view.SetStatusHandler(func(msg string) { lastStatus = msg })
+	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	view.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	view.SetNetworkInterfaceEnumerator(func() []ws.NetworkInterface {
+		return []ws.NetworkInterface{
+			{Name: "Ethernet", IP: "192.168.1.42", IsPrimary: true},
+			{Name: "Wi-Fi", IP: "192.168.1.88"},
+		}
+	})
+	_ = view.Build()
+
+	// 1. Default 127.0.0.1 mode: reveal defaults off, OverlayHostBar hidden, link uses 127.0.0.1 with token redacted.
+	if view.wsRevealLANIPs {
+		t.Fatal("expected wsRevealLANIPs to default to false")
+	}
+	if view.wsOverlayHostBar.Visible() {
+		t.Fatal("expected wsOverlayHostBar to be hidden in localhost-only mode")
+	}
+	if strings.Contains(view.wsUnifiedLink.Text, "secret123") || !strings.Contains(view.wsUnifiedLink.Text, "127.0.0.1") {
+		t.Fatalf("expected masked token on localhost link, got %q", view.wsUnifiedLink.Text)
+	}
+	if !strings.Contains(view.wsUnifiedLink.Text, "token=••••") {
+		t.Fatalf("expected redacted token marker on localhost link, got %q", view.wsUnifiedLink.Text)
+	}
+
+	// 2. Switch to All interfaces (0.0.0.0) and Apply.
+	view.wsListenSelect.SetSelected("All interfaces (0.0.0.0)")
+	view.wsApplyNetBtn.Tapped(nil)
+
+	if !view.wsOverlayHostBar.Visible() {
+		t.Fatal("expected wsOverlayHostBar to become visible when bound to 0.0.0.0")
+	}
+
+	// Check dropdown options & displayed URLs never leak raw LAN IPs or wildcard addresses while masked.
+	for _, opt := range view.wsOverlayHostSelect.Options {
+		if strings.Contains(opt, "192.168.1.42") || strings.Contains(opt, "192.168.1.88") || strings.Contains(opt, "0.0.0.0") || strings.Contains(opt, "[::]") {
+			t.Fatalf("overlay host option %q leaked raw IP or wildcard while masked", opt)
+		}
+	}
+	for _, opt := range view.wsListenSelect.Options {
+		if strings.Contains(opt, "192.168.1.42") || strings.Contains(opt, "192.168.1.88") {
+			t.Fatalf("listen option %q leaked raw LAN IP while masked", opt)
+		}
+	}
+	for _, linkText := range []string{view.wsUnifiedLink.Text, view.wsTTSOverlayLink.Text, view.wsStatusLabel.Text} {
+		if strings.Contains(linkText, "192.168.1.42") || strings.Contains(linkText, "192.168.1.88") || strings.Contains(linkText, "0.0.0.0") || strings.Contains(linkText, "[::]") || strings.Contains(linkText, "secret123") {
+			t.Fatalf("displayed UI text %q leaked LAN IP, wildcard, or token while masked", linkText)
+		}
+	}
+
+	// 3. Copy Unified Overlay URL puts real IP + real token on clipboard, while status toast stays masked.
+	view.wsCopyUnifiedBtn.Tapped(nil)
+	copied := appObj.Clipboard().Content()
+	if !strings.Contains(copied, "192.168.1.42") || !strings.Contains(copied, "token=secret123") {
+		t.Fatalf("expected real LAN IP and token on clipboard, got %q", copied)
+	}
+	if strings.Contains(lastStatus, "192.168.1.42") || strings.Contains(lastStatus, "secret123") {
+		t.Fatalf("expected status toast to remain masked, got %q", lastStatus)
+	}
+
+	// 4. Selecting Localhost in Overlay URL Host switches copied URLs to 127.0.0.1; selecting Ethernet (LAN) restores 192.168.1.42.
+	view.wsOverlayHostSelect.SetSelected("Localhost (127.0.0.1)")
+	view.wsCopyUnifiedBtn.Tapped(nil)
+	if !strings.Contains(appObj.Clipboard().Content(), "127.0.0.1") {
+		t.Fatalf("expected localhost clipboard URL after selecting Localhost, got %q", appObj.Clipboard().Content())
+	}
+	view.wsOverlayHostSelect.SetSelected("Ethernet (LAN)")
+	view.wsCopyUnifiedBtn.Tapped(nil)
+	if !strings.Contains(appObj.Clipboard().Content(), "192.168.1.42") {
+		t.Fatalf("expected LAN clipboard URL after selecting Ethernet (LAN), got %q", appObj.Clipboard().Content())
+	}
+
+	// 5. localOverlayURL stays on 127.0.0.1 even while OverlayHost is 192.168.1.42.
+	designerURL := view.localOverlayURL("/overlay/designer", nil)
+	if !strings.Contains(designerURL, "127.0.0.1") {
+		t.Fatalf("expected localOverlayURL to stay on 127.0.0.1, got %q", designerURL)
+	}
+
+	// 6. Toggle Reveal LAN IPs shows 192.168.1.42 in dropdowns, links, and status, while still redacting token.
+	view.wsRevealOverlayBtn.Tapped(nil)
+	if !view.wsRevealLANIPs {
+		t.Fatal("expected wsRevealLANIPs to become true after tapping wsRevealOverlayBtn")
+	}
+	if !strings.Contains(view.wsUnifiedLink.Text, "192.168.1.42") {
+		t.Fatalf("expected revealed link text to contain 192.168.1.42, got %q", view.wsUnifiedLink.Text)
+	}
+	if strings.Contains(view.wsUnifiedLink.Text, "secret123") || !strings.Contains(view.wsUnifiedLink.Text, "token=••••") {
+		t.Fatalf("expected token to stay redacted even when LAN IPs revealed, got %q", view.wsUnifiedLink.Text)
+	}
+	if !strings.Contains(view.wsStatusLabel.Text, "192.168.1.42") {
+		t.Fatalf("expected status label to show 192.168.1.42 when revealed, got %q", view.wsStatusLabel.Text)
+	}
+	if !slices.Contains(view.wsOverlayHostSelect.Options, "Ethernet (192.168.1.42)") {
+		t.Fatalf("expected revealed overlay host dropdown option 'Ethernet (192.168.1.42)', got %v", view.wsOverlayHostSelect.Options)
+	}
+
+	// Toggle off again hides IPs.
+	view.wsRevealOverlayBtn.Tapped(nil)
+	if view.wsRevealLANIPs {
+		t.Fatal("expected wsRevealLANIPs to return to false")
+	}
+	if strings.Contains(view.wsUnifiedLink.Text, "192.168.1.42") || strings.Contains(view.wsStatusLabel.Text, "192.168.1.42") {
+		t.Fatalf("expected LAN IPs to be hidden again, link=%q status=%q", view.wsUnifiedLink.Text, view.wsStatusLabel.Text)
+	}
+}
+
+func TestSettingsView_AuthTokenGenerateCopyAndKeyring(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("AuthTokenKeyringTest")
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	cfg.WebSocket.TTSOverlayEnabled = true
+	cfg.WebSocket.Host = "0.0.0.0"
+
+	secStore := secrets.NewMemoryStore()
+	sess := app.NewSession(cfg, secStore, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	if err := sess.Start(); err != nil {
+		t.Fatalf("sess.Start failed: %v", err)
+	}
+
+	var lastStatus string
+	view := NewSettingsView(w, cfg, nil, nil)
+	view.SetSession(sess)
+	view.SetStatusHandler(func(msg string) { lastStatus = msg })
+	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	view.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	view.SetNetworkInterfaceEnumerator(func() []ws.NetworkInterface {
+		return []ws.NetworkInterface{{Name: "Ethernet", IP: "192.168.1.42", IsPrimary: true}}
+	})
+	_ = view.Build()
+
+	// Initially no token -> LAN no-auth warning is visible.
+	if !view.wsLANAuthWarnRow.Visible() {
+		t.Fatal("expected wsLANAuthWarnRow to be visible when listening on LAN with empty token")
+	}
+
+	// First Generate creates a 32-char pure alphanumeric token immediately, stores it in keyring,
+	// copies it to clipboard, keeps config.json AuthToken empty, clears warning, and never prints raw token.
+	view.wsGenerateTokenBtn.Tapped(nil)
+	tok := view.wsTokenEntry.Text
+	if len(tok) != ws.DefaultAuthTokenLength {
+		t.Fatalf("expected generated token length %d, got %d (%q)", ws.DefaultAuthTokenLength, len(tok), tok)
+	}
+	for i := range len(tok) {
+		c := tok[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlphaNum {
+			t.Fatalf("expected pure alphanumeric token, got %q", tok)
+		}
+	}
+	stored, err := secStore.Get(config.SecretWebSocketAuthToken)
+	if err != nil || stored != tok {
+		t.Fatalf("expected token %q in keyring, got %q (err=%v)", tok, stored, err)
+	}
+	if sess.Config().WebSocket.AuthToken != "" {
+		t.Fatalf("expected config.WebSocket.AuthToken to remain empty, got %q", sess.Config().WebSocket.AuthToken)
+	}
+	if appObj.Clipboard().Content() != tok {
+		t.Fatalf("expected clipboard %q, got %q", tok, appObj.Clipboard().Content())
+	}
+	if strings.Contains(lastStatus, tok) {
+		t.Fatalf("expected status toast not to leak raw token, got %q", lastStatus)
+	}
+	if view.wsLANAuthWarnRow.Visible() {
+		t.Fatal("expected wsLANAuthWarnRow to hide after generating token")
+	}
+	if !strings.Contains(view.wsUnifiedLink.Text, "token=••••") || strings.Contains(view.wsUnifiedLink.Text, tok) {
+		t.Fatalf("expected masked token in overlay link, got %q", view.wsUnifiedLink.Text)
+	}
+
+	// Copy button copies existing token without leaking it in status.
+	appObj.Clipboard().SetContent("")
+	lastStatus = ""
+	view.wsCopyTokenBtn.Tapped(nil)
+	if appObj.Clipboard().Content() != tok {
+		t.Fatalf("expected Copy button to restore clipboard %q, got %q", tok, appObj.Clipboard().Content())
+	}
+	if strings.Contains(lastStatus, tok) {
+		t.Fatalf("expected Copy status toast not to leak raw token, got %q", lastStatus)
+	}
+
+	// Second Generate while a token already exists opens a confirmation dialog instead of rotating immediately.
+	view.wsGenerateTokenBtn.Tapped(nil)
+	if len(w.Canvas().Overlays().List()) == 0 {
+		t.Fatal("expected confirmation dialog overlay when rotating an existing Auth Token")
+	}
+	if view.wsTokenEntry.Text != tok {
+		t.Fatalf("expected token not to rotate before confirmation, got %q", view.wsTokenEntry.Text)
+	}
+}

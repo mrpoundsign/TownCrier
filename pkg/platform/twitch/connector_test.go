@@ -404,3 +404,50 @@ func TestConnectorWatchStreakAndExtendedUserNotices(t *testing.T) {
 		t.Errorf("unexpected highlighted message event: %+v", events[5])
 	}
 }
+
+func TestConnectorBotBadgeSignal(t *testing.T) {
+	var events []*chat.Event
+	conn := NewConnector(
+		func(event *chat.Event) {
+			events = append(events, event)
+		},
+		nil,
+		nil,
+	)
+
+	conn.handlePrivateMessage(twitch.PrivateMessage{
+		ID:      "msg-bot-badge",
+		Channel: "mrpoundsign",
+		User: twitch.User{
+			ID:          "bot-1",
+			Name:        "verifiedbot",
+			DisplayName: "VerifiedBot",
+			Badges:      map[string]int{"bot-badge": 1, "moderator": 1},
+		},
+		Message: "Welcome!",
+		Time:    time.Now(),
+	})
+
+	conn.handlePrivateMessage(twitch.PrivateMessage{
+		ID:      "msg-human-mod",
+		Channel: "mrpoundsign",
+		User: twitch.User{
+			ID:          "human-1",
+			Name:        "humanmod",
+			DisplayName: "HumanMod",
+			Badges:      map[string]int{"moderator": 1},
+		},
+		Message: "Hello!",
+		Time:    time.Now(),
+	})
+
+	if len(events) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(events))
+	}
+	if !events[0].IsBotSignal {
+		t.Errorf("expected IsBotSignal=true when bot-badge is present")
+	}
+	if events[1].IsBotSignal {
+		t.Errorf("expected IsBotSignal=false for human moderator without bot-badge")
+	}
+}

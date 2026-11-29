@@ -81,3 +81,18 @@ func TestEmoteSpanCheermoteJSONRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip mismatch: got %+v, want %+v", decoded, orig)
 	}
 }
+
+func TestIsPaidOrEventLikeReturnsFalse(t *testing.T) {
+	likeEv := &Event{Kind: EventKindLike, Platform: "tiktok", Count: 25, Amount: 25, Currency: "likes"}
+	if likeEv.IsPaidOrEvent() {
+		t.Fatal("expected EventKindLike.IsPaidOrEvent() to return false")
+	}
+	cheerEv := &Event{Kind: EventKindCheer, Platform: "twitch", Amount: 100}
+	if !cheerEv.IsPaidOrEvent() {
+		t.Fatal("expected EventKindCheer.IsPaidOrEvent() to return true")
+	}
+	redempEv := &Event{Kind: EventKindRedemption, Platform: "twitch", RewardTitle: "Hydrate"}
+	if !redempEv.IsPaidOrEvent() {
+		t.Fatal("expected EventKindRedemption.IsPaidOrEvent() to return true")
+	}
+}

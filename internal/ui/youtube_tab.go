@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
 
@@ -21,6 +22,7 @@ type YouTubeTabView struct {
 
 	channelEntry       *ScrollPassEntry
 	channelRow         *fyne.Container
+	statusDot          *canvas.Image
 	statusBadge        *widget.Label
 	enableCheck        *widget.Check
 	hintLabel          *widget.Label
@@ -41,10 +43,10 @@ type YouTubeTabView struct {
 	roleChecks         map[string]*widget.Check
 	paidOnlyCheck      *widget.Check
 	overrides          *PlatformOverridesControl
-	connCard           *widget.Card
-	rulesCard          *widget.Card
-	notifsCard         *widget.Card
-	overridesCard      *widget.Card
+	connCard           *SectionCard
+	rulesCard          *SectionCard
+	notifsCard         *SectionCard
+	overridesCard      *SectionCard
 	panel              *sectionedPanel
 	notifChecks        []*widget.Check
 	notifEntries       []*ScrollPassEntry
@@ -170,23 +172,24 @@ func (v *YouTubeTabView) UpdateStatus(status string, detail string) {
 		}
 		switch status {
 		case "connected", "live":
-			v.statusBadge.SetText("🟢 Live (" + detail + ")")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotGreen, "Live ("+detail+")")
 		case "waiting":
-			v.statusBadge.SetText("🟡 Waiting for Stream to Go Live (" + detail + ")...")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream to Go Live ("+detail+")...")
 		case "connecting":
-			v.statusBadge.SetText("🟡 Connecting (" + detail + ")...")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Connecting ("+detail+")...")
 		default:
 			if v.enableCheck != nil && v.enableCheck.Checked && v.channelEntry != nil && v.channelEntry.Text != "" {
-				v.statusBadge.SetText("🟡 Waiting for Stream (" + v.channelEntry.Text + ")...")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+v.channelEntry.Text+")...")
 			} else {
-				v.statusBadge.SetText("⚪ Disconnected")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disconnected")
 			}
 		}
 	})
 }
 
-func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Card {
-	v.statusBadge = widget.NewLabelWithStyle("⚪ Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCard {
+	v.statusDot = newStatusDotIcon(resStatusDotSlate)
+	v.statusBadge = widget.NewLabelWithStyle("Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
 	v.channelEntry = NewScrollPassEntry()
 	v.channelEntry.SetPlaceHolder("e.g. mrpoundsign or https://www.youtube.com/watch?v=...")
@@ -232,18 +235,10 @@ func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget
 		v.UpdateStatus(status, detail)
 	})
 
-	v.hintLabel = widget.NewLabelWithStyle(
-		"✓ Zero-Config Mode: Enter your YouTube channel name, channel URL, or live video URL (no @ required). Public chat, Super Chats, Super Stickers, Gifts (Jewels), and Memberships work automatically with no OAuth or API key needed.",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	v.hintLabel = widget.NewLabel("Zero-Config Mode: Enter your YouTube channel name, channel URL, or live video URL (no @ required). Public chat, Super Chats, Super Stickers, Gifts (Jewels), and Memberships work automatically with no OAuth or API key needed.")
 	v.hintLabel.Wrapping = fyne.TextWrapWord
 
-	v.modHintLabel = widget.NewLabelWithStyle(
-		"🛡️ Optional OAuth: Sign in with Google/YouTube to enable direct broadcast detection (including Private & Unlisted streams) and Chat Log moderation (Delete, Timeout, Ban).",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	v.modHintLabel = widget.NewLabel("Optional OAuth: Sign in with Google/YouTube to enable direct broadcast detection (including Private & Unlisted streams) and Chat Log moderation (Delete, Timeout, Ban).")
 	v.modHintLabel.Wrapping = fyne.TextWrapWord
 
 	v.oauthStatusLabel = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -316,7 +311,7 @@ func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget
 	cardContent := container.NewVBox(
 		v.enableCheck,
 		v.channelRow,
-		v.statusBadge,
+		newStatusIndicatorRow(v.statusDot, v.statusBadge),
 		v.hintLabel,
 		widget.NewSeparator(),
 		oauthRow,
@@ -324,7 +319,7 @@ func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget
 		v.modHintLabel,
 	)
 
-	return widget.NewCard("YouTube Live Connection", "Auto-detects live broadcasts and reads chat & paid events", cardContent)
+	return NewSectionCard("YouTube Live Connection", "Auto-detects live broadcasts and reads chat & paid events", cardContent)
 }
 
 func (v *YouTubeTabView) refreshOAuthState() {
@@ -463,11 +458,7 @@ func (v *YouTubeTabView) startOAuthFlow() {
 			if err != nil {
 				return err
 			}
-			appInst := fyne.CurrentApp()
-			if appInst != nil {
-				return appInst.OpenURL(u)
-			}
-			return nil
+			return openExternalURL(u)
 		})
 		fyne.Do(func() {
 			if err == nil && tok != nil && v.channelEntry != nil {
@@ -493,7 +484,7 @@ func (v *YouTubeTabView) startOAuthFlow() {
 	}()
 }
 
-func (v *YouTubeTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *YouTubeTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionCard {
 	rr := pCfg.ReadRules
 
 	v.allChatCheck = widget.NewCheck("Read All Chat Messages", func(b bool) {
@@ -641,10 +632,10 @@ func (v *YouTubeTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.
 		v.paidOnlyCheck,
 	)
 
-	return widget.NewCard("Read Rules", "Control which YouTube messages are spoken aloud", cardContent)
+	return NewSectionCard("Read Rules", "Control which YouTube messages are spoken aloud", cardContent)
 }
 
-func (v *YouTubeTabView) buildNotificationsCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *YouTubeTabView) buildNotificationsCard(pCfg config.PlatformConfig) *SectionCard {
 	v.notifChecks = nil
 	v.notifEntries = nil
 	v.notifHelpMarkers = nil
@@ -723,10 +714,10 @@ func (v *YouTubeTabView) buildNotificationsCard(pCfg config.PlatformConfig) *wid
 		notifsList.Add(row)
 	}
 
-	return widget.NewCard("Notification Events", "Spoken alert templates for YouTube Super Chats, Gifts & Memberships", notifsList)
+	return NewSectionCard("Notification Events", "Spoken alert templates for YouTube Super Chats, Gifts & Memberships", notifsList)
 }
 
-func (v *YouTubeTabView) buildOverridesCard(_ config.PlatformConfig) *widget.Card {
+func (v *YouTubeTabView) buildOverridesCard(_ config.PlatformConfig) *SectionCard {
 	v.overrides = NewPlatformOverridesControl(
 		v.window,
 		v.session,
@@ -779,11 +770,11 @@ func (v *YouTubeTabView) updateConnectionStatus(enabled bool, channel string) {
 	}
 	switch {
 	case !enabled:
-		v.statusBadge.SetText("⚪ Disabled")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disabled")
 	case channel == "":
-		v.statusBadge.SetText("🟡 Needs Channel Name or Video URL")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Needs Channel Name or Video URL")
 	default:
-		v.statusBadge.SetText("🟡 Waiting for Stream (" + channel + ")...")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+channel+")...")
 	}
 }
 

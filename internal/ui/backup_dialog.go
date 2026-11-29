@@ -398,13 +398,13 @@ func (d *BackupImportDialog) Options() config.ImportOptions {
 		mode = config.ImportModeFullRestore
 	}
 	return config.ImportOptions{
-		Mode:                        mode,
-		IncludeViewers:              d.ViewersCheck == nil || d.ViewersCheck.Checked,
-		IncludeBlockedWordsAndBots:  d.BlockedAndBotsCheck == nil || d.BlockedAndBotsCheck.Checked,
+		Mode:                         mode,
+		IncludeViewers:               d.ViewersCheck == nil || d.ViewersCheck.Checked,
+		IncludeBlockedWordsAndBots:   d.BlockedAndBotsCheck == nil || d.BlockedAndBotsCheck.Checked,
 		IncludeChatRulesAndPlatforms: d.RulesAndPlatformsCheck == nil || d.RulesAndPlatformsCheck.Checked,
-		IncludeLiveLogs:             d.LiveLogsCheck == nil || d.LiveLogsCheck.Checked,
-		IncludeTranslation:          d.TranslationCheck == nil || d.TranslationCheck.Checked,
-		PreserveMachinePaths:        d.PreserveMachinePathsCheck == nil || d.PreserveMachinePathsCheck.Checked,
+		IncludeLiveLogs:              d.LiveLogsCheck == nil || d.LiveLogsCheck.Checked,
+		IncludeTranslation:           d.TranslationCheck == nil || d.TranslationCheck.Checked,
+		PreserveMachinePaths:         d.PreserveMachinePathsCheck == nil || d.PreserveMachinePathsCheck.Checked,
 	}
 }
 

@@ -228,4 +228,3 @@ func (t *LaunchStateTracker) SetStatus(msg string) {
 		t.statusLabel.SetText(msg)
 	})
 }
-

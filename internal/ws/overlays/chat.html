@@ -286,7 +286,7 @@
   }
 
   function loadSnapshot() {
-    fetch('/api/overlay/chat?' + buildQuery(), { cache: 'no-store' })
+    fetch('/api/overlay/chat?' + buildQuery() + '&_ts=' + Date.now(), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
         const scaleOverride = parseInt(params.get('scale') || '0', 10);
@@ -306,7 +306,7 @@
 
   function refreshSummaryOnly() {
     if (!showSummary) return;
-    fetch('/api/overlay/chat?' + buildQuery(), { cache: 'no-store' })
+    fetch('/api/overlay/chat?' + buildQuery() + '&_ts=' + Date.now(), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
         showSummary = resolveShowSummary(snap);
@@ -318,8 +318,15 @@
 
   loadSnapshot();
 
+  let chatDisconnected = false;
   function connectStream() {
     const es = new EventSource('/api/overlay/stream?' + buildQuery());
+    es.onopen = function() {
+      if (chatDisconnected) {
+        chatDisconnected = false;
+        loadSnapshot();
+      }
+    };
     es.onmessage = function(e) {
       try {
         const ev = JSON.parse(e.data);
@@ -338,6 +345,11 @@
           }
         }
       } catch (_) {}
+    };
+    es.onerror = function() {
+      chatDisconnected = true;
+      es.close();
+      setTimeout(connectStream, 2000);
     };
   }
 

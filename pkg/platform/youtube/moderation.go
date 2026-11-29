@@ -44,6 +44,45 @@ func (c *Connector) resolveModContext(ctx context.Context) (httpClient *http.Cli
 	return httpClient, apiBase, token, nil
 }
 
+func (c *Connector) oauthManager() *OAuthManager {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.oauth
+}
+
+func doYouTubeRequestWithRetry(
+	ctx context.Context,
+	httpClient *http.Client,
+	oauth *OAuthManager,
+	token string,
+	buildReq func(tok string) (*http.Request, error),
+) (*http.Response, string, error) {
+	req, err := buildReq(token)
+	if err != nil {
+		return nil, token, err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, token, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && oauth != nil {
+		newTok, refErr := oauth.HandleUnauthorizedToken(ctx, token)
+		if refErr == nil && newTok != "" {
+			_ = resp.Body.Close()
+			retryReq, reqErr := buildReq(newTok)
+			if reqErr != nil {
+				return nil, newTok, reqErr
+			}
+			retryResp, retryErr := httpClient.Do(retryReq)
+			if retryErr != nil {
+				return nil, newTok, retryErr
+			}
+			return retryResp, newTok, nil
+		}
+	}
+	return resp, token, nil
+}
+
 // DeleteChatMessage deletes a single chat message via YouTube Data API v3 DELETE /liveChat/messages.
 func (c *Connector) DeleteChatMessage(ctx context.Context, messageID string) error {
 	msgID := strings.TrimSpace(messageID)
@@ -66,10 +105,11 @@ func (c *Connector) DeleteChatMessage(ctx context.Context, messageID string) err
 		}
 	}
 
-	status, bodyStr, err := c.doDeleteChatMessage(ctx, httpClient, apiBase, token, targetID)
+	status, bodyStr, updatedTok, err := c.doDeleteChatMessage(ctx, httpClient, apiBase, token, targetID)
 	if err != nil {
 		return err
 	}
+	token = updatedTok
 	if status == http.StatusNoContent || status == http.StatusOK {
 		return nil
 	}
@@ -80,7 +120,8 @@ func (c *Connector) DeleteChatMessage(ctx context.Context, messageID string) err
 		c.clearCachedLiveChatID(msgVideoID)
 		if liveChatID, lErr := c.resolveLiveChatIDForVideo(ctx, httpClient, apiBase, token, msgVideoID); lErr == nil && liveChatID != "" {
 			if retryID := NormalizeDataAPIMessageID(msgID, liveChatID); retryID != "" && retryID != targetID {
-				if rStatus, rBody, rErr := c.doDeleteChatMessage(ctx, httpClient, apiBase, token, retryID); rErr == nil {
+				if rStatus, rBody, rTok, rErr := c.doDeleteChatMessage(ctx, httpClient, apiBase, token, retryID); rErr == nil {
+					token = rTok
 					if rStatus == http.StatusNoContent || rStatus == http.StatusOK {
 						return nil
 					}
@@ -88,36 +129,34 @@ func (c *Connector) DeleteChatMessage(ctx context.Context, messageID string) err
 				}
 			}
 		}
-		if fStatus, _, fErr := c.doDeleteChatMessage(ctx, httpClient, apiBase, token, msgID); fErr == nil && (fStatus == http.StatusNoContent || fStatus == http.StatusOK) {
+		if fStatus, _, _, fErr := c.doDeleteChatMessage(ctx, httpClient, apiBase, token, msgID); fErr == nil && (fStatus == http.StatusNoContent || fStatus == http.StatusOK) {
 			return nil
 		}
 	}
 
-	if status == http.StatusUnauthorized {
-		c.handleUnauthorized(ctx)
-	}
 	return fmt.Errorf("youtube delete message HTTP %d: %s", status, bodyStr)
 }
 
-func (c *Connector) doDeleteChatMessage(ctx context.Context, httpClient *http.Client, apiBase, token, id string) (int, string, error) {
+func (c *Connector) doDeleteChatMessage(ctx context.Context, httpClient *http.Client, apiBase, token, id string) (int, string, string, error) {
 	endpoint := fmt.Sprintf("%s/liveChat/messages?id=%s", apiBase, url.QueryEscape(id))
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+	resp, updatedTok, err := doYouTubeRequestWithRetry(ctx, httpClient, c.oauthManager(), token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		return req, nil
+	})
 	if err != nil {
-		return 0, "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return 0, "", err
+		return 0, "", updatedTok, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
-		return resp.StatusCode, "", nil
+		return resp.StatusCode, "", updatedTok, nil
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return resp.StatusCode, strings.TrimSpace(string(body)), nil
+	return resp.StatusCode, strings.TrimSpace(string(body)), updatedTok, nil
 }
 
 func (c *Connector) clearCachedLiveChatID(videoID string) {
@@ -289,30 +328,26 @@ func (c *Connector) BanOrTimeoutUser(ctx context.Context, targetChannelID string
 		}
 
 		endpoint := apiBase + "/liveChat/bans?part=snippet"
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-		if rErr != nil {
-			if firstErr == nil {
-				firstErr = rErr
+		resp, updatedTok, dErr := doYouTubeRequestWithRetry(ctx, httpClient, c.oauthManager(), token, func(tok string) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+			if reqErr != nil {
+				return nil, reqErr
 			}
-			continue
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, dErr := httpClient.Do(req)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Content-Type", "application/json")
+			return req, nil
+		})
 		if dErr != nil {
 			if firstErr == nil {
 				firstErr = dErr
 			}
 			continue
 		}
+		token = updatedTok
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 			if resp.StatusCode == http.StatusNotFound {
 				c.clearCachedLiveChatID("")
-			}
-			if resp.StatusCode == http.StatusUnauthorized {
-				c.handleUnauthorized(ctx)
 			}
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
@@ -514,13 +549,11 @@ func fetchLiveChatIDByVideo(ctx context.Context, httpClient *http.Client, apiBas
 	return chatID, nil
 }
 
-func (c *Connector) handleUnauthorized(ctx context.Context) {
-	c.mu.Lock()
-	oauth := c.oauth
-	c.mu.Unlock()
-	if oauth != nil {
-		_, _ = oauth.HandleUnauthorized(ctx)
+func (c *Connector) handleUnauthorizedToken(ctx context.Context, failedToken string) (string, error) {
+	if oauth := c.oauthManager(); oauth != nil {
+		return oauth.HandleUnauthorizedToken(ctx, failedToken)
 	}
+	return "", errors.New("youtube OAuth not configured")
 }
 
 // discoverAuthenticatedBroadcast returns the first active broadcast from discoverAuthenticatedBroadcasts.
@@ -546,7 +579,9 @@ func (c *Connector) discoverAuthenticatedBroadcasts(ctx context.Context) ([]Stre
 	}
 	streams, err := fetchActiveBroadcasts(ctx, httpClient, apiBase, token)
 	if err != nil && strings.Contains(err.Error(), "HTTP 401") {
-		c.handleUnauthorized(ctx)
+		if newTok, refErr := c.handleUnauthorizedToken(ctx, token); refErr == nil && newTok != "" {
+			streams, err = fetchActiveBroadcasts(ctx, httpClient, apiBase, newTok)
+		}
 	}
 	return streams, err
 }
@@ -710,13 +745,14 @@ func (c *Connector) fetchDataAPILiveChatPage(ctx context.Context, liveChatID, pa
 	}
 
 	endpoint := apiBase + "/liveChat/messages?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, nil, "", 0, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := httpClient.Do(req)
+	resp, _, err := doYouTubeRequestWithRetry(ctx, httpClient, c.oauthManager(), token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		return req, nil
+	})
 	if err != nil {
 		return nil, nil, "", 0, err
 	}
@@ -725,9 +761,6 @@ func (c *Connector) fetchDataAPILiveChatPage(ctx context.Context, liveChatID, pa
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusNotFound {
 			c.clearCachedLiveChatID("")
-		}
-		if resp.StatusCode == http.StatusUnauthorized {
-			c.handleUnauthorized(ctx)
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, nil, "", 0, fmt.Errorf("youtube liveChat/messages HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))

@@ -263,7 +263,7 @@ func (h *PluginTabHost) showStatusPanel(state pluginhost.RunState, msg string) {
 		dlg.Show()
 	})
 
-	card := widget.NewCard(title, "Host UI kept isolated cleanly", container.NewVBox(
+	card := NewSectionCard(title, "Host UI kept isolated cleanly", container.NewVBox(
 		lbl,
 		container.NewHBox(restartBtn, logsBtn),
 	))

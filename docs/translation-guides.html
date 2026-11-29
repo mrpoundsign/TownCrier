@@ -31,6 +31,7 @@
             <div class="sidebar-heading">Documentation</div>
             <ul class="sidebar-nav" role="list">
               <li><a class="sidebar-link" href="./">Overview &amp; Home</a></li>
+              <li><a class="sidebar-link" href="getting-started.html">Getting Started (5 Min)</a></li>
               <li><a class="sidebar-link" href="features.html">Features &amp; Config Guide</a></li>
               <li><a class="sidebar-link" href="automation.html">Voice, OBS &amp; Automation</a></li>
               <li>
@@ -86,6 +87,10 @@
               <li><strong>Cascading Priority Fallback &amp; Round-Robin Load Balancing:</strong> Enable multiple providers and drag <code>&equiv;</code> or click <code>&#9650;</code>/<code>&#9660;</code> to order them. In <strong>Priority</strong> mode, TownCrier uses your #1 provider and automatically cascades down the list if a node hits a rate limit. In <strong>Round-Robin</strong> mode, TownCrier distributes requests evenly across all healthy enabled nodes.</li>
               <li><strong>Exponential Backoff (Up to 1 Hour):</strong> Transient errors or HTTP 429 rate limits place that node into an escalating cooldown (<code>15s &rarr; 30s &rarr; 1m &rarr; 2m &rarr; 5m &rarr; 15m &rarr; 30m &rarr; 1h</code>), while hard quota exhaustion or invalid API keys immediately cool down that node for <code>1h</code>. Hover over any node's status icon or badge in Settings to see the exact backoff reason.</li>
             </ul>
+            <figure class="media-card">
+              <img src="screenshots/settings-translation.png" alt="TownCrier Settings Translation cascading provider pipeline" width="1280" height="880" loading="lazy">
+              <figcaption>Settings &rarr; Translation: reorder provider nodes for Priority Failover or Round-Robin balancing, inspect live cache stats, and manage keyring API keys.</figcaption>
+            </figure>
           </section>
 
           <section id="mymemory" class="card">
@@ -184,6 +189,7 @@
           <div>&copy; TownCrier Open Source Project. Licensed under GNU AGPLv3.</div>
           <nav aria-label="Footer">
             <a href="./">Home</a>
+            <a href="getting-started.html">Getting Started</a>
             <a href="features.html">Features &amp; Config Guide</a>
             <a href="automation.html">Voice, OBS &amp; Automation</a>
             <a href="translation-guides.html">Translation Guides</a>

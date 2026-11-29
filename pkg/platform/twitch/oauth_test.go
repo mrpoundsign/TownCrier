@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -133,5 +134,116 @@ func TestRefreshToken(t *testing.T) {
 	_ = mgr.ClearTokens()
 	if mgr.HasToken() {
 		t.Error("expected HasToken to be false after ClearTokens")
+	}
+}
+
+func TestTwitchConcurrentRefreshStampede(t *testing.T) {
+	t.Parallel()
+
+	var refreshHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		n := refreshHits.Add(1)
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		if r.FormValue("refresh_token") != "refresh-1" || n > 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(TokenResponse{Status: 400, Message: "Invalid refresh token"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(TokenResponse{
+			AccessToken:  "access-2",
+			RefreshToken: "refresh-2",
+			ExpiresIn:    3600,
+		})
+	}))
+	defer ts.Close()
+
+	store := secrets.NewMemoryStore()
+	mgr := NewOAuthManager("test_client_id", store)
+	mgr.SetEndpoints(ts.URL, ts.URL)
+
+	// Save an already-expired token
+	if err := mgr.SaveTokens(&TokenResponse{
+		AccessToken:  "access-1",
+		RefreshToken: "refresh-1",
+		ExpiresIn:    1,
+	}); err != nil {
+		t.Fatalf("SaveTokens failed: %v", err)
+	}
+	_ = store.Set(SecretTwitchTokenExpiry, "1")
+
+	const workers = 10
+	var startWG sync.WaitGroup
+	startWG.Add(1)
+	var doneWG sync.WaitGroup
+	errs := make(chan error, workers)
+	toks := make(chan string, workers)
+
+	for range workers {
+		doneWG.Go(func() {
+			startWG.Wait()
+			tok, err := mgr.GetValidAccessToken(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			toks <- tok
+		})
+	}
+
+	startWG.Done()
+	doneWG.Wait()
+	close(errs)
+	close(toks)
+
+	for err := range errs {
+		t.Fatalf("unexpected GetValidAccessToken error: %v", err)
+	}
+	for tok := range toks {
+		if tok != "access-2" {
+			t.Fatalf("expected access-2, got %q", tok)
+		}
+	}
+	if got := refreshHits.Load(); got != 1 {
+		t.Fatalf("expected 1 refresh hit, got %d", got)
+	}
+	if !mgr.HasToken() {
+		t.Fatal("expected tokens to remain stored")
+	}
+}
+
+func TestTwitchTransientErrorPreservesTokens(t *testing.T) {
+	t.Parallel()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"message":"upstream error"}`))
+	}))
+	defer ts.Close()
+
+	store := secrets.NewMemoryStore()
+	mgr := NewOAuthManager("test_client_id", store)
+	mgr.SetEndpoints(ts.URL, ts.URL)
+
+	var authChanges atomic.Int32
+	mgr.SetOnAuthChange(func() { authChanges.Add(1) })
+
+	if err := mgr.SaveTokens(&TokenResponse{
+		AccessToken:  "access-1",
+		RefreshToken: "refresh-1",
+		ExpiresIn:    3600,
+	}); err != nil {
+		t.Fatalf("SaveTokens failed: %v", err)
+	}
+
+	if _, err := mgr.HandleUnauthorized(context.Background()); err == nil {
+		t.Fatal("expected error from HTTP 500 refresh")
+	}
+	if !mgr.HasToken() {
+		t.Fatal("expected HasToken() == true after transient 500 error")
+	}
+	if authChanges.Load() != 0 {
+		t.Fatalf("expected 0 auth changes on transient error, got %d", authChanges.Load())
 	}
 }

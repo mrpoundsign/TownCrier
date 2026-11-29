@@ -478,6 +478,10 @@ func (e *WhisperCppEngine) Transcribe(samples []float32, sampleRate int, spokenL
 	rawText := strings.TrimSpace(resp.Text)
 	cleaned, ok := CleanTranscript(rawText)
 	if !ok {
+		if rawText != "" {
+			log.Printf("[STT] Filtered WhisperCpp (%s / %s, %dms audio, %dms decode): raw=%q",
+				e.family, activeProv, audioDur.Milliseconds(), latency.Milliseconds(), rawText)
+		}
 		return Transcript{
 			RawText:       rawText,
 			AudioDuration: audioDur,

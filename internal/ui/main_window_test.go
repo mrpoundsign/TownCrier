@@ -41,8 +41,8 @@ func TestMainWindowCreation(t *testing.T) {
 	if mw.logsBtn.Text != "Logs" {
 		t.Errorf("expected 'Logs', got %q", mw.logsBtn.Text)
 	}
-	if mw.settingsBtn.Text != "" {
-		t.Errorf("expected empty text for settings gear button, got %q", mw.settingsBtn.Text)
+	if mw.settingsBtn.Text != "Settings" {
+		t.Errorf("expected 'Settings' for settings button, got %q", mw.settingsBtn.Text)
 	}
 
 	if mw.currentTab != TabIndexDashboard {
@@ -101,7 +101,7 @@ func TestMainWindowPanicToggle(t *testing.T) {
 	if !session.IsPanicked() {
 		t.Error("expected session to be panicked after first toggle")
 	}
-	if mw.panicBtn.Text != "🚨 PANIC MUTED — Click or Ctrl+Shift+M to Unmute" {
+	if mw.panicBtn.Text != "PANIC MUTED — Click or Ctrl+Shift+M to Unmute" {
 		t.Errorf("unexpected panicBtn text when panicked: %q", mw.panicBtn.Text)
 	}
 
@@ -320,7 +320,3 @@ func TestMainWindowGeometryPersistence(t *testing.T) {
 		t.Fatalf("expected persisted window size 1480x920, got %dx%d", savedCfg.WindowWidth, savedCfg.WindowHeight)
 	}
 }
-
-
-
-

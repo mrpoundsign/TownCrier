@@ -137,16 +137,19 @@ func (c *wsClient) sendEnvelopeFormatted(env *controlv1.ServerEnvelope, useBinar
 // Server provides a dual-mode (binary Protobuf + JSON text) WebSocket server, HTTP REST API,
 // and OBS Browser Source overlay endpoints.
 type Server struct {
-	mu                 sync.RWMutex
-	ctrl               Controller
-	host               string
-	port               int
-	authToken          string
+	mu                      sync.RWMutex
+	ctrl                    Controller
+	host                    string
+	bindPort                int
+	port                    int
+	authToken               string
 	controlEnabled          bool
 	ttsOverlayEnabled       bool
 	chatOverlayEnabled      bool
 	subtitlesOverlayEnabled bool
-	listener                net.Listener
+	listeners               []net.Listener
+	loopbackBound           bool
+	lastStartErr            string
 	httpSrv                 *http.Server
 	stopCh                  chan struct{}
 	clients                 map[*wsClient]struct{}
@@ -282,8 +285,9 @@ func (s *Server) BroadcastPluginEvent(pluginUUID, eventName, jsonPayload string)
 // to connected plugin overlay SSE subscribers.
 func (s *Server) BroadcastPluginStyle(pluginUUID, widgetID string, style config.PluginOverlayStyle, hostTheme map[string]string) {
 	styleCopy := config.PluginOverlayStyle{
-		CustomCSS:    style.CustomCSS,
-		UseHostTheme: style.UseHostTheme,
+		CustomCSS:       style.CustomCSS,
+		UseHostTheme:    style.UseHostTheme,
+		HideCardBorders: style.HideCardBorders,
 	}
 	if style.Values != nil {
 		styleCopy.Values = maps.Clone(style.Values)
@@ -403,26 +407,44 @@ func (s *Server) Start(host string, port int, authToken string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.listener != nil {
+	if len(s.listeners) > 0 {
 		return errors.New("websocket control server already running")
 	}
-	if strings.TrimSpace(host) == "" {
+	host = NormalizeHost(host)
+	if host == "" {
 		host = config.DefaultWebSocketHost
 	}
 	if port < 0 || port > 65535 {
 		port = config.DefaultWebSocketPort
 	}
 
-	addr := fmt.Sprintf("%s:%d", host, port)
+	addr := JoinHostPort(host, port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
+		s.lastStartErr = err.Error()
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 
+	actualPort := ln.Addr().(*net.TCPAddr).Port
+	listeners := []net.Listener{ln}
+	loopbackBound := true
+	if !IsLoopbackHost(host) && !IsWildcardHost(host) {
+		loopAddr := JoinHostPort("127.0.0.1", actualPort)
+		if loopLn, loopErr := net.Listen("tcp", loopAddr); loopErr == nil {
+			listeners = append(listeners, loopLn)
+		} else {
+			loopbackBound = false
+			log.Printf("[WS] Warning: bound %s but could not also bind %s: %v", JoinHostPort(host, actualPort), loopAddr, loopErr)
+		}
+	}
+
 	s.host = host
-	s.port = ln.Addr().(*net.TCPAddr).Port
+	s.bindPort = port
+	s.port = actualPort
 	s.authToken = strings.TrimSpace(authToken)
-	s.listener = ln
+	s.listeners = listeners
+	s.loopbackBound = loopbackBound
+	s.lastStartErr = ""
 	s.stopCh = make(chan struct{})
 
 	mux := http.NewServeMux()
@@ -464,22 +486,23 @@ func (s *Server) Start(host string, port int, authToken string) error {
 	mux.Handle("/api/overlay/stream", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayStream)))
 	mux.Handle("/api/overlay/subtitles", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlaySubtitles)))
 	mux.Handle("/api/overlay/subtitles/stream", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlaySubtitlesStream)))
+	mux.Handle("/api/overlay/events", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayEvents)))
 	mux.Handle("/api/overlay/style", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayStyle)))
 	mux.Handle("/plugins/", s.withCORSAndAuth(http.HandlerFunc(s.handlePluginRoutes)))
 
 	// Local pprof diagnostic endpoints (http://127.0.0.1:8765/debug/pprof/)
-	mux.Handle("/debug/pprof/", s.withCORSAndAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/debug/pprof/", s.withLoopbackOnly(s.withCORSAndAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/mutex") {
 			runtime.SetMutexProfileFraction(1)
 		} else if strings.HasSuffix(r.URL.Path, "/block") {
 			runtime.SetBlockProfileRate(10000)
 		}
 		pprof.Index(w, r)
-	})))
-	mux.Handle("/debug/pprof/cmdline", s.withCORSAndAuth(http.HandlerFunc(pprof.Cmdline)))
-	mux.Handle("/debug/pprof/profile", s.withCORSAndAuth(http.HandlerFunc(pprof.Profile)))
-	mux.Handle("/debug/pprof/symbol", s.withCORSAndAuth(http.HandlerFunc(pprof.Symbol)))
-	mux.Handle("/debug/pprof/trace", s.withCORSAndAuth(http.HandlerFunc(pprof.Trace)))
+	}))))
+	mux.Handle("/debug/pprof/cmdline", s.withLoopbackOnly(s.withCORSAndAuth(http.HandlerFunc(pprof.Cmdline))))
+	mux.Handle("/debug/pprof/profile", s.withLoopbackOnly(s.withCORSAndAuth(http.HandlerFunc(pprof.Profile))))
+	mux.Handle("/debug/pprof/symbol", s.withLoopbackOnly(s.withCORSAndAuth(http.HandlerFunc(pprof.Symbol))))
+	mux.Handle("/debug/pprof/trace", s.withLoopbackOnly(s.withCORSAndAuth(http.HandlerFunc(pprof.Trace))))
 
 	srv := &http.Server{
 		Handler:           mux,
@@ -487,13 +510,19 @@ func (s *Server) Start(host string, port int, authToken string) error {
 	}
 	s.httpSrv = srv
 
-	go func() {
-		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			log.Printf("[WS] Server stopped with error: %v", serveErr)
-		}
-	}()
+	for _, l := range listeners {
+		go func(listener net.Listener) {
+			if serveErr := srv.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				log.Printf("[WS] Server stopped with error on %s: %v", listener.Addr().String(), serveErr)
+			}
+		}(l)
+	}
 
-	log.Printf("[WS] Dual-mode Protobuf/JSON control server listening on http://%s (ws://%s/ws)", ln.Addr().String(), ln.Addr().String())
+	listenDesc := JoinHostPort(host, actualPort)
+	if !IsLoopbackHost(host) && !IsWildcardHost(host) && loopbackBound {
+		listenDesc += " (+ 127.0.0.1)"
+	}
+	log.Printf("[WS] Dual-mode Protobuf/JSON control server listening on http://%s (ws://%s/ws)", listenDesc, JoinHostPort(host, actualPort))
 	return nil
 }
 
@@ -501,10 +530,12 @@ func (s *Server) Start(host string, port int, authToken string) error {
 func (s *Server) Stop() error {
 	s.mu.Lock()
 	srv := s.httpSrv
-	ln := s.listener
+	listeners := s.listeners
 	stopCh := s.stopCh
 	s.httpSrv = nil
-	s.listener = nil
+	s.listeners = nil
+	s.loopbackBound = false
+	s.lastStartErr = ""
 	s.stopCh = nil
 	clients := make([]*wsClient, 0, len(s.clients))
 	for c := range s.clients {
@@ -525,8 +556,12 @@ func (s *Server) Stop() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
-	} else if ln != nil {
-		_ = ln.Close()
+	} else {
+		for _, ln := range listeners {
+			if ln != nil {
+				_ = ln.Close()
+			}
+		}
 	}
 	return nil
 }
@@ -535,17 +570,68 @@ func (s *Server) Stop() error {
 func (s *Server) IsRunning() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.listener != nil
+	return len(s.listeners) > 0
 }
 
 // Addr returns the bound TCP address ("host:port") if running, or empty string otherwise.
 func (s *Server) Addr() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.listener == nil {
+	if len(s.listeners) == 0 {
 		return ""
 	}
-	return s.listener.Addr().String()
+	return JoinHostPort(s.host, s.port)
+}
+
+// BindHost returns the configured bind host when running, or empty string otherwise.
+func (s *Server) BindHost() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.listeners) == 0 {
+		return ""
+	}
+	return s.host
+}
+
+// Port returns the active listening TCP port when running, or 0 otherwise.
+func (s *Server) Port() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.listeners) == 0 {
+		return 0
+	}
+	return s.port
+}
+
+// IsLoopbackBound reports whether 127.0.0.1 is reachable on the active server.
+func (s *Server) IsLoopbackBound() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.listeners) > 0 && s.loopbackBound
+}
+
+// LastError returns the most recent bind/start error message, if any.
+func (s *Server) LastError() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lastStartErr
+}
+
+// MatchesConfig reports whether the server is actively running with the given normalized host and port.
+func (s *Server) MatchesConfig(host string, port int) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.listeners) == 0 {
+		return false
+	}
+	normHost := NormalizeHost(host)
+	if normHost == "" {
+		normHost = config.DefaultWebSocketHost
+	}
+	if s.host != normHost {
+		return false
+	}
+	return port == 0 || s.port == port
 }
 
 // ClientCount returns the number of currently connected WebSocket clients.
@@ -656,6 +742,19 @@ func (s *Server) withControlRequired(next http.Handler) http.Handler {
 			s.writeHTTPEnvelope(w, r, http.StatusForbidden, &controlv1.ServerEnvelope{
 				Ok:    false,
 				Error: "external control API is disabled in TownCrier settings",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) withLoopbackOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRemoteAddr(r.RemoteAddr) {
+			s.writeHTTPEnvelope(w, r, http.StatusForbidden, &controlv1.ServerEnvelope{
+				Ok:    false,
+				Error: "diagnostic endpoints are restricted to localhost",
 			})
 			return
 		}

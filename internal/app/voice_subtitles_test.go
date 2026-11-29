@@ -1,13 +1,19 @@
 package app
 
 import (
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/websocket"
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
@@ -353,4 +359,636 @@ func TestSessionPlayWakeWordChimeOnActivation(t *testing.T) {
 		t.Fatalf("expected wake beep suppressed when panicked, got %d", got)
 	}
 	sess.ClearPanic()
+}
+
+func TestSessionLivePartialsAndSingleLanguageBypass(t *testing.T) {
+	var translateCalls atomic.Int32
+	mtServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		translateCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"responseData":{"translatedText":"should not be called","match":1.0},"responseStatus":200}`))
+	}))
+	defer mtServer.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.WebSocket.SubtitlesOverlayEnabled = true
+	cfg.VoiceSubtitles.SpokenLanguages = []string{"en"}
+	cfg.VoiceSubtitles.TargetLanguages = []string{"en"}
+	cfg.VoiceSubtitles.PartialIntervalMs = 350
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-1", Name: "Test Cmd", Enabled: true},
+	}
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-1", Name: "Trigger", Enabled: true, Phrase: "hello world", MatchMode: "contains", ActionID: "act-1"},
+	}
+
+	eng := &mockSTTEngine{text: "Hello world partial", lang: "en"}
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	sess.SetSTTModelDir(t.TempDir())
+	sess.Translator().SetHTTPClient(mtServer.Client())
+	sess.Translator().SetCloudEndpoints(mtServer.URL, mtServer.URL, mtServer.URL)
+
+	var activeSeg *mockSTTSegmenter
+	var segMu sync.Mutex
+	sess.SetSTTFactories(
+		func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+		func(scfg stt.SegmenterConfig) (stt.Segmenter, error) {
+			segMu.Lock()
+			activeSeg = &mockSTTSegmenter{cfg: scfg}
+			s := activeSeg
+			segMu.Unlock()
+			return s, nil
+		},
+	)
+
+	var voiceCmdCount atomic.Int32
+	sess.AddOnVoiceTranscript(func(ev bot.VoiceTranscriptEvent) {
+		voiceCmdCount.Add(1)
+	})
+
+	subCh := make(chan ws.SubtitleEvent, 8)
+	sess.SetOnVoiceSubtitle(func(ev ws.SubtitleEvent) {
+		subCh <- ev
+	})
+
+	if err := sess.Start(); err != nil {
+		t.Fatalf("Session.Start() failed: %v", err)
+	}
+
+	segMu.Lock()
+	seg := activeSeg
+	segMu.Unlock()
+	if seg == nil || seg.cfg.OnPartial == nil {
+		t.Fatal("expected SegmenterConfig.OnPartial to be wired when LivePartials defaults to true")
+	}
+
+	// 1. Emit interim snapshot -> produces IsPartial=true spoken-only subtitle, NO Bot Voice Commands, NO translation call.
+	seg.cfg.OnPartial([]float32{0.1, 0.2, 0.3})
+	var partialEv ws.SubtitleEvent
+	select {
+	case partialEv = <-subCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for partial subtitle event")
+	}
+	if !partialEv.IsPartial || partialEv.ID == "" || len(partialEv.Lines) != 1 || partialEv.Lines[0].Text != "Hello world partial" {
+		t.Fatalf("unexpected partial subtitle event: %+v", partialEv)
+	}
+	if voiceCmdCount.Load() != 0 {
+		t.Fatalf("expected interim partial NOT to trigger Bot Voice Commands, got %d transcripts", voiceCmdCount.Load())
+	}
+
+	// 2. Finalize utterance -> reuses partial's ID, sets IsPartial=false, skips translation HTTP calls, triggers Bot Voice Command once.
+	eng.text = "Hello world final!"
+	seg.cfg.OnSegment([]float32{0.1, 0.2, 0.3, 0.4})
+	var finalEv ws.SubtitleEvent
+	select {
+	case finalEv = <-subCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for final subtitle event")
+	}
+	if finalEv.IsPartial || finalEv.ID != partialEv.ID || len(finalEv.Lines) != 1 || finalEv.Lines[0].Text != "Hello world final!" {
+		t.Fatalf("expected final event to replace partial ID %q in-place, got %+v", partialEv.ID, finalEv)
+	}
+	if voiceCmdCount.Load() != 1 {
+		t.Fatalf("expected finalized utterance to trigger 1 voice transcript event, got %d", voiceCmdCount.Load())
+	}
+	if translateCalls.Load() != 0 {
+		t.Fatalf("expected 0 translation HTTP calls when SpokenLanguages=[en] matches TargetLanguages=[en], got %d", translateCalls.Load())
+	}
+}
+
+func TestSessionOBSMuteSyncAndBotVoiceSubtitlesControl(t *testing.T) {
+	var obsMu sync.Mutex
+	var initMuted = true
+	var activeConn *websocket.Conn
+	connReady := make(chan struct{}, 4)
+
+	sendWS := func(c *websocket.Conn, op int, d any) {
+		rawD, _ := json.Marshal(d)
+		env, _ := json.Marshal(map[string]any{"op": op, "d": json.RawMessage(rawD)})
+		_ = websocket.Message.Send(c, string(env))
+	}
+	pushOBSEvent := func(evType string, data map[string]any) {
+		obsMu.Lock()
+		if evType == "InputMuteStateChanged" {
+			if muted, ok := data["inputMuted"].(bool); ok {
+				initMuted = muted
+			}
+		}
+		c := activeConn
+		obsMu.Unlock()
+		if c != nil {
+			sendWS(c, 5, map[string]any{"eventType": evType, "eventData": data})
+		}
+	}
+
+	obsSrv := httptest.NewServer(websocket.Handler(func(conn *websocket.Conn) {
+		defer func() {
+			obsMu.Lock()
+			if activeConn == conn {
+				activeConn = nil
+			}
+			obsMu.Unlock()
+			_ = conn.Close()
+		}()
+		sendWS(conn, 0, map[string]any{"obsWebSocketVersion": "5.4.2", "rpcVersion": 1})
+		var idRaw string
+		if err := websocket.Message.Receive(conn, &idRaw); err != nil {
+			return
+		}
+		sendWS(conn, 2, map[string]any{"negotiatedRpcVersion": 1})
+		obsMu.Lock()
+		activeConn = conn
+		obsMu.Unlock()
+		select {
+		case connReady <- struct{}{}:
+		default:
+		}
+
+		for {
+			var raw string
+			if err := websocket.Message.Receive(conn, &raw); err != nil {
+				return
+			}
+			var env struct {
+				Op int             `json:"op"`
+				D  json.RawMessage `json:"d"`
+			}
+			_ = json.Unmarshal([]byte(raw), &env)
+			if env.Op != 6 {
+				continue
+			}
+			var req struct {
+				RequestType string         `json:"requestType"`
+				RequestID   string         `json:"requestId"`
+				RequestData map[string]any `json:"requestData"`
+			}
+			_ = json.Unmarshal(env.D, &req)
+			resp := map[string]any{}
+			switch req.RequestType {
+			case "GetVersion":
+				resp = map[string]any{"obsVersion": "30.2.3", "obsWebSocketVersion": "5.4.2"}
+			case "GetInputMute":
+				obsMu.Lock()
+				muted := initMuted
+				obsMu.Unlock()
+				resp = map[string]any{"inputMuted": muted}
+			case "GetInputList":
+				resp = map[string]any{"inputs": []any{map[string]any{"inputName": "Mic/Aux", "inputKind": "wasapi_input_capture"}}}
+			case "GetSceneList":
+				resp = map[string]any{"currentProgramSceneName": "Main", "scenes": []any{map[string]any{"sceneName": "Main"}}}
+			case "GetSceneTransitionList":
+				resp = map[string]any{"transitions": []any{map[string]any{"transitionName": "Fade"}}}
+			}
+			sendWS(conn, 7, map[string]any{
+				"requestType":   req.RequestType,
+				"requestId":     req.RequestID,
+				"requestStatus": map[string]any{"result": true, "code": 100},
+				"responseData":  resp,
+			})
+		}
+	}))
+	defer obsSrv.Close()
+
+	u, err := url.Parse(obsSrv.URL)
+	if err != nil {
+		t.Fatalf("parse obs url: %v", err)
+	}
+	obsHost, obsPortStr, _ := strings.Cut(u.Host, ":")
+	obsPort, _ := strconv.Atoi(obsPortStr)
+
+	cfg := config.DefaultConfig()
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.VoiceSubtitles.SpokenLanguages = []string{"en"}
+	cfg.VoiceSubtitles.TargetLanguages = []string{"en"}
+	cfg.VoiceSubtitles.PartialIntervalMs = 350
+	cfg.VoiceSubtitles.OBSMuteSyncEnabled = true
+	cfg.VoiceSubtitles.OBSMuteSyncInput = "Mic/Aux"
+	cfg.WebSocket.SubtitlesOverlayEnabled = true
+	// Bot.Enabled is FALSE initially -> OBS must still auto-connect for mute sync!
+	cfg.Bot.Enabled = false
+	cfg.Bot.OBS.Enabled = true
+	cfg.Bot.OBS.AutoReconnect = true
+	cfg.Bot.OBS.Host = obsHost
+	cfg.Bot.OBS.Port = obsPort
+
+	eng := &mockSTTEngine{text: "Unmuted caption", lang: "en"}
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	sess.SetSTTModelDir(t.TempDir())
+
+	var segMu sync.Mutex
+	var activeSeg *mockSTTSegmenter
+	sess.SetSTTFactories(
+		func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+		func(scfg stt.SegmenterConfig) (stt.Segmenter, error) {
+			segMu.Lock()
+			activeSeg = &mockSTTSegmenter{cfg: scfg}
+			s := activeSeg
+			segMu.Unlock()
+			return s, nil
+		},
+	)
+
+	subCh := make(chan ws.SubtitleEvent, 16)
+	sess.SetOnVoiceSubtitle(func(ev ws.SubtitleEvent) {
+		subCh <- ev
+	})
+	var transcriptCount atomic.Int32
+	sess.AddOnVoiceTranscript(func(_ bot.VoiceTranscriptEvent) {
+		transcriptCount.Add(1)
+	})
+
+	if err := sess.Start(); err != nil {
+		t.Fatalf("Session.Start() failed: %v", err)
+	}
+
+	// 1. Wait for OBS auto-connect even with Bot.Enabled=false, and verify initial GetInputMute=true hydrates obsSubtitlesMuted.
+	select {
+	case <-connReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OBS auto-connect with Bot.Enabled=false")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !sess.IsOBSSubtitlesMuted() {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !sess.IsOBSSubtitlesMuted() || !sess.IsVoiceSubtitlesPaused() {
+		t.Fatal("expected initial GetInputMute=true to pause Voice Subtitles on connect")
+	}
+
+	// 2. When Voice Commands are OFF and muted, captured mic samples are dropped before VAD.
+	sess.handleCapturedMicSamples([]float32{0.3, -0.3, 0.2})
+	time.Sleep(40 * time.Millisecond)
+	if transcriptCount.Load() != 0 {
+		t.Fatalf("expected samples dropped before VAD when muted and voice commands off, got %d transcripts", transcriptCount.Load())
+	}
+
+	// 3. Unmute via InputMuteStateChanged -> captions resume.
+	pushOBSEvent("InputMuteStateChanged", map[string]any{"inputName": "mic/aux", "inputMuted": false})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.IsVoiceSubtitlesPaused() {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sess.IsVoiceSubtitlesPaused() {
+		t.Fatal("expected InputMuteStateChanged(false) to resume Voice Subtitles")
+	}
+
+	// Emit a finalized subtitle while unmuted.
+	sess.handleCapturedMicSamples([]float32{0.3, -0.3, 0.2})
+	select {
+	case ev := <-subCh:
+		if ev.IsPartial || ev.OriginalText != "Unmuted caption" {
+			t.Fatalf("unexpected finalized subtitle: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unmuted finalized subtitle")
+	}
+
+	// 4. Enable Bot + Voice Commands -> muting OBS mic keeps Voice Commands running, preserves finalized caption, suppresses CC output.
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.Bot.Enabled = true
+		c.Bot.Actions = []config.BotActionDef{{ID: "act-unmute", Name: "Unmute", Enabled: true}}
+		c.Bot.VoiceCommands = []config.BotVoiceCommandDef{{
+			ID: "vc-1", Name: "Unmute Mic", Enabled: true, Phrase: "unmute mic", MatchMode: "contains", ActionID: "act-unmute",
+		}}
+	}); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+
+	// Simulate an in-flight partial first -> mute must clear the partial!
+	segMu.Lock()
+	seg := activeSeg
+	segMu.Unlock()
+	eng.text = "Partial in progress"
+	seg.cfg.OnPartial([]float32{0.2, 0.2})
+	select {
+	case ev := <-subCh:
+		if !ev.IsPartial {
+			t.Fatalf("expected partial subtitle event, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for partial subtitle")
+	}
+
+	pushOBSEvent("InputMuteStateChanged", map[string]any{"inputName": "Mic/Aux", "inputMuted": true})
+	select {
+	case clearEv := <-subCh:
+		if clearEv.Kind != "clear" {
+			t.Fatalf("expected partial subtitle to be cleared on mute, got %+v", clearEv)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for partial clear on mute")
+	}
+
+	// While muted with voice commands active, captured mic samples STILL run Whisper & voice commands,
+	// while CC output remains suppressed.
+	beforeTx := transcriptCount.Load()
+	eng.text = "please unmute mic"
+	sess.handleCapturedMicSamples([]float32{0.4, -0.4})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && transcriptCount.Load() == beforeTx {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if transcriptCount.Load() == beforeTx {
+		t.Fatal("expected Voice Commands to keep working while OBS mic is muted")
+	}
+	select {
+	case extra := <-subCh:
+		t.Fatalf("expected no subtitle emission while muted, got %+v", extra)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Unmute -> emit finalized caption -> then mute again: finalized caption must NOT be cleared on mute!
+	pushOBSEvent("InputMuteStateChanged", map[string]any{"inputName": "Mic/Aux", "inputMuted": false})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.IsVoiceSubtitlesPaused() {
+		time.Sleep(15 * time.Millisecond)
+	}
+	eng.text = "Finished sentence before mute"
+	sess.handleCapturedMicSamples([]float32{0.3, -0.2})
+	select {
+	case ev := <-subCh:
+		if ev.IsPartial || ev.OriginalText != "Finished sentence before mute" {
+			t.Fatalf("unexpected finalized subtitle: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for finalized subtitle")
+	}
+
+	pushOBSEvent("InputMuteStateChanged", map[string]any{"inputName": "Mic/Aux", "inputMuted": true})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !sess.IsOBSSubtitlesMuted() {
+		time.Sleep(15 * time.Millisecond)
+	}
+	select {
+	case extra := <-subCh:
+		t.Fatalf("expected finalized caption NOT to be cleared on mute, got %+v", extra)
+	case <-time.After(60 * time.Millisecond):
+	}
+	if snap := sess.SnapshotOverlaySubtitles(); snap.Latest == nil || snap.Latest.OriginalText != "Finished sentence before mute" {
+		t.Fatalf("expected finalized Latest subtitle to remain intact on mute, got %+v", snap.Latest)
+	}
+
+	// 5. InputNameChanged updates OBSMuteSyncInput automatically.
+	pushOBSEvent("InputNameChanged", map[string]any{"oldInputName": "Mic/Aux", "inputName": "Shure MV7"})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.Config().VoiceSubtitles.OBSMuteSyncInput != "Shure MV7" {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := sess.Config().VoiceSubtitles.OBSMuteSyncInput; got != "Shure MV7" {
+		t.Fatalf("expected InputNameChanged to update OBSMuteSyncInput to 'Shure MV7', got %q", got)
+	}
+
+	// 6. Disconnecting OBS fails open (resumes CC).
+	sess.OBSClient().Disconnect()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.IsOBSSubtitlesMuted() {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sess.IsOBSSubtitlesMuted() || sess.IsVoiceSubtitlesPaused() {
+		t.Fatal("expected fail-open (unmuted) when OBS disconnects")
+	}
+
+	// 7. ControlVoiceSubtitles runtime pause/resume/toggle/clear leaves VoiceSubtitles.Enabled preserved.
+	if err := sess.ControlVoiceSubtitles("pause"); err != nil {
+		t.Fatalf("ControlVoiceSubtitles pause: %v", err)
+	}
+	if !sess.IsBotSubtitlesPaused() || !sess.IsVoiceSubtitlesPaused() {
+		t.Fatal("expected ControlVoiceSubtitles('pause') to pause CC")
+	}
+	if !sess.Config().VoiceSubtitles.Enabled {
+		t.Fatal("expected saved VoiceSubtitles.Enabled to stay true")
+	}
+	if err := sess.ControlVoiceSubtitles("toggle"); err != nil {
+		t.Fatalf("ControlVoiceSubtitles toggle: %v", err)
+	}
+	if sess.IsVoiceSubtitlesPaused() {
+		t.Fatal("expected ControlVoiceSubtitles('toggle') to resume CC")
+	}
+	if err := sess.ControlVoiceSubtitles("clear"); err != nil {
+		t.Fatalf("ControlVoiceSubtitles clear: %v", err)
+	}
+	if snap := sess.SnapshotOverlaySubtitles(); snap.Latest != nil {
+		t.Fatalf("expected ControlVoiceSubtitles('clear') to clear Latest subtitle, got %+v", snap.Latest)
+	}
+}
+
+func TestSaveSubtitlesOverlayStyleSyncsPartialModeAndSnapshot(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.WebSocket.SubtitlesOverlayEnabled = true
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	sess.SetSTTModelDir(t.TempDir())
+
+	seedPartial := func() {
+		sess.sttMu.Lock()
+		sess.latestSubtitle = &ws.SubtitleEvent{
+			Kind:         "subtitle",
+			ID:           "part-1",
+			IsPartial:    true,
+			OriginalText: "Testing partial",
+			Lines:        []ws.SubtitleLine{{Lang: "en", Label: "EN", Text: "Testing partial", IsOriginal: true}},
+		}
+		sess.sttMu.Unlock()
+	}
+
+	if err := sess.SaveSubtitlesOverlayStyle("/* css */", `{"subPartialMode":"garbled","subOverflowMode":"strict","subEdgeFade":true}`); err != nil {
+		t.Fatalf("SaveSubtitlesOverlayStyle(garbled) failed: %v", err)
+	}
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeGarbled {
+		t.Fatalf("expected PartialMode=%q, got %q", config.SubtitlePartialModeGarbled, got)
+	}
+	if !sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=true for garbled mode")
+	}
+	seedPartial()
+	snap := sess.SnapshotOverlaySubtitles()
+	if snap.PartialMode != config.SubtitlePartialModeGarbled || snap.StyleJSON == "" || snap.Latest == nil {
+		t.Fatalf("unexpected SnapshotOverlaySubtitles for garbled: %+v", snap)
+	}
+
+	// Switching to "off" disables LivePartials and suppresses any stale partial in SnapshotOverlaySubtitles
+	if err := sess.SaveSubtitlesOverlayStyle("/* css */", `{"subPartialMode":"off","subOverflowMode":"strict","subEdgeFade":false}`); err != nil {
+		t.Fatalf("SaveSubtitlesOverlayStyle(off) failed: %v", err)
+	}
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeOff {
+		t.Fatalf("expected PartialMode=%q, got %q", config.SubtitlePartialModeOff, got)
+	}
+	if sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=false when PartialMode=off")
+	}
+	seedPartial()
+	snapOff := sess.SnapshotOverlaySubtitles()
+	if snapOff.PartialMode != config.SubtitlePartialModeOff {
+		t.Fatalf("expected snapshot PartialMode=off, got %q", snapOff.PartialMode)
+	}
+	if snapOff.Latest != nil {
+		t.Fatalf("expected stale partial Latest to be suppressed when PartialMode=off, got %+v", snapOff.Latest)
+	}
+
+	// Resetting style_json to empty restores default "italic"
+	if err := sess.SaveSubtitlesOverlayStyle("", ""); err != nil {
+		t.Fatalf("SaveSubtitlesOverlayStyle(reset) failed: %v", err)
+	}
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeItalic {
+		t.Fatalf("expected reset PartialMode=%q, got %q", config.SubtitlePartialModeItalic, got)
+	}
+}
+
+func TestPartialStabilizerProgressiveAgreement(t *testing.T) {
+	var stab partialStabilizer
+
+	// 1. First decode: everything is provisional.
+	c1, p1 := stab.Split("Hello everyone")
+	if c1 != "" || p1 != "Hello everyone" {
+		t.Fatalf("tick 1: got confirmed=%q provisional=%q, want %q / %q", c1, p1, "", "Hello everyone")
+	}
+
+	// 2. Second decode agrees on "Hello everyone", adds "welcome back" -> "Hello everyone " confirmed.
+	c2, p2 := stab.Split("Hello everyone welcome back")
+	if c2 != "Hello everyone " || p2 != "welcome back" {
+		t.Fatalf("tick 2: got confirmed=%q provisional=%q, want %q / %q", c2, p2, "Hello everyone ", "welcome back")
+	}
+
+	// 3. Third decode agrees through "welcome back", adds "to the stream".
+	c3, p3 := stab.Split("Hello everyone welcome back to the stream")
+	if c3 != "Hello everyone welcome back " || p3 != "to the stream" {
+		t.Fatalf("tick 3: got confirmed=%q provisional=%q, want %q / %q", c3, p3, "Hello everyone welcome back ", "to the stream")
+	}
+
+	// 4. Resynchronizing alignment advances through the matching tail even if an earlier word shifts,
+	// and monotonic lock never shrinks confirmed count when the trailing words diverge.
+	c4, p4 := stab.Split("Hello everybody welcome back to the stream today")
+	if c4 != "Hello everybody welcome back to the stream " || p4 != "today" {
+		t.Fatalf("tick 4 resync: got confirmed=%q provisional=%q", c4, p4)
+	}
+	c5, p5 := stab.Split("Hello everybody welcome back to the stream tomorrow maybe")
+	if c5 != "Hello everybody welcome back to the stream " || p5 != "tomorrow maybe" {
+		t.Fatalf("tick 5 monotonic: got confirmed=%q provisional=%q", c5, p5)
+	}
+
+	// 5. Reset clears state for a new utterance; CJK text confirms character-by-character without spaces.
+	stab.Reset()
+	jc1, jp1 := stab.Split("皆さんこんにちは")
+	if jc1 != "" || jp1 != "皆さんこんにちは" {
+		t.Fatalf("CJK tick 1: got %q / %q", jc1, jp1)
+	}
+	jc2, jp2 := stab.Split("皆さんこんにちは配信へ")
+	if jc2 != "皆さんこんにちは" || jp2 != "配信へ" {
+		t.Fatalf("CJK tick 2: got %q / %q, want %q / %q", jc2, jp2, "皆さんこんにちは", "配信へ")
+	}
+
+	// 6. Multi-sentence rant on first decode immediately confirms completed sentences.
+	stab.Reset()
+	sc1, sp1 := stab.Split("First sentence is done. Second sentence too! Now I am still")
+	if sc1 != "First sentence is done. Second sentence too! " || sp1 != "Now I am still" {
+		t.Fatalf("multi-sentence split: got %q / %q", sc1, sp1)
+	}
+
+	// 7. Abbreviations, single-letter initials, ellipses, and single completed sentences do NOT over-split.
+	stab.Reset()
+	ac1, ap1 := stab.Split("Dr. Smith arrived.")
+	if ac1 != "" || ap1 != "Dr. Smith arrived." {
+		t.Fatalf("single completed sentence should stay provisional: got %q / %q", ac1, ap1)
+	}
+	stab.Reset()
+	ac2, ap2 := stab.Split("Wait... Dr. Smith arrived. Then we started")
+	if ac2 != "Wait... Dr. Smith arrived. " || ap2 != "Then we started" {
+		t.Fatalf("abbrev/ellipsis split: got %q / %q", ac2, ap2)
+	}
+
+	// 8. Resynchronizing alignment keeps confirming even when Whisper inserts/edits an early word.
+	stab.Reset()
+	_, _ = stab.Split("I'm going to the store")
+	rc2, rp2 := stab.Split("Well, I am going to the store and buying milk")
+	if rc2 != "Well, I am going to the store " || rp2 != "and buying milk" {
+		t.Fatalf("resync alignment split: got %q / %q, want %q / %q", rc2, rp2, "Well, I am going to the store ", "and buying milk")
+	}
+
+	// 9. CJK completed sentence immediately confirms through sentence punctuation.
+	stab.Reset()
+	cc1, cp1 := stab.Split("皆さんこんにちは。配信へ")
+	if cc1 != "皆さんこんにちは。" || cp1 != "配信へ" {
+		t.Fatalf("CJK sentence split: got %q / %q, want %q / %q", cc1, cp1, "皆さんこんにちは。", "配信へ")
+	}
+
+	// 10. Full-range trigram resync handles 8+ word front window shifts cleanly.
+	stab.Reset()
+	_, _ = stab.Split("Yeah, well if you're not gonna hold much it's still kind of disappearing and it's kind of a pain in the ass and it's kind of like not showing up the first line")
+	wc2, wp2 := stab.Split("it's still kind of disappearing and it's kind of a pain in the ass and it's kind of like not showing up the first line and then like the next line looks kind of weird")
+	wantConf := "it's still kind of disappearing and it's kind of a pain in the ass and it's kind of like not showing up the first line "
+	if wc2 != wantConf {
+		t.Fatalf("full-range trigram shift: got confirmed=%q provisional=%q, want confirmed=%q", wc2, wp2, wantConf)
+	}
+
+	// 11. Stub regression guard ignores brief 1-2 word Whisper blips mid-utterance, but resets cleanly.
+	stab.Reset()
+	_, _ = stab.Split("it's not gonna like overlap and")
+	if !stab.IsStubRegression("and") {
+		t.Fatal("expected IsStubRegression('and')=true after 6-token partial")
+	}
+	if stab.IsStubRegression("it's not gonna like overlap and be weird") {
+		t.Fatal("expected IsStubRegression=false when partial continues growing")
+	}
+	stab.Reset()
+	if stab.IsStubRegression("and") {
+		t.Fatal("expected IsStubRegression('and')=false after Reset()")
+	}
+}
+
+func TestOrphanedPartialPromotedWhenFinalFiltered(t *testing.T) {
+	eng := &mockSTTEngine{}
+	cfg := config.DefaultConfig()
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.VoiceSubtitles.SpokenLanguages = []string{"en"}
+	cfg.VoiceSubtitles.TargetLanguages = []string{"en"}
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	sess.SetSTTModelDir(t.TempDir())
+	sess.SetSTTFactories(
+		func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+		func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
+	)
+
+	subCh := make(chan ws.SubtitleEvent, 8)
+	sess.SetOnVoiceSubtitle(func(ev ws.SubtitleEvent) {
+		subCh <- ev
+	})
+	if err := sess.Start(); err != nil {
+		t.Fatalf("Session.Start() failed: %v", err)
+	}
+
+	// Seed active partial matching uttID
+	sess.sttMu.Lock()
+	sess.latestSubtitle = &ws.SubtitleEvent{
+		Kind:         "subtitle",
+		ID:           "utt-orphan-1",
+		IsPartial:    true,
+		SourceLang:   "en",
+		OriginalText: "Partial rant before hallucination",
+		Lines: []ws.SubtitleLine{
+			{Lang: "en", Label: "EN", Text: "Partial rant before hallucination", IsOriginal: true},
+		},
+	}
+	sess.sttMu.Unlock()
+
+	// Final decode returns empty (filtered hallucination) -> orphaned partial must promote to finalized
+	eng.text = ""
+	sess.processUtteranceSamplesWithID([]float32{0.1, 0.2}, "utt-orphan-1")
+
+	select {
+	case ev := <-subCh:
+		if ev.IsPartial || ev.ID != "utt-orphan-1" || ev.OriginalText != "Partial rant before hallucination" {
+			t.Fatalf("expected promoted finalized subtitle, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for orphaned partial promotion")
+	}
 }

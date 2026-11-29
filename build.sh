@@ -10,6 +10,7 @@ set -euo pipefail
 #   ./build.sh wasm     # Build PoundControl WASM plugin into build/bin/poundcontrol-towncrier.wasm
 #   ./build.sh lint     # Run go fix --diff and golangci-lint-v2
 #   ./build.sh test     # Run unit tests
+#   ./build.sh screenshots # Regenerate isolated documentation screenshots into docs/screenshots/
 #   ./build.sh proto    # Regenerate Protobuf Go bindings from proto/
 #   ./build.sh package  # Package zip/tar.gz distributions into dist/
 #   ./build.sh package-mac # Package macOS distribution into dist/
@@ -248,6 +249,15 @@ print(f"Summary: {passed} passed, {skipped} skipped")
 run_test() {
     run_test_quiet "Unit tests (with race detector)" go test -race -timeout 180s -count=1 ./...
     run_test_quiet "Concurrent race stress tests (-count=5)" go test -race -timeout 180s -count=5 ./internal/app/... ./pkg/queue/... ./pkg/platform/... ./internal/eventlog/...
+}
+
+run_screenshots() {
+    echo "==> Generating isolated documentation screenshots into docs/screenshots/..."
+    mkdir -p "$ROOT_DIR/docs/screenshots"
+    go test -tags docshots -count=1 -run '^TestGenerateDocShots$' ./internal/ui
+    local count
+    count=$(find "$ROOT_DIR/docs/screenshots" -maxdepth 1 -name '*.png' | wc -l)
+    echo "✓ Generated $count documentation screenshot(s) in $ROOT_DIR/docs/screenshots/"
 }
 
 build_wasm() {
@@ -650,6 +660,9 @@ case "$TARGET" in
     test)
         run_test
         ;;
+    screenshots)
+        run_screenshots
+        ;;
     proto)
         run_proto
         ;;
@@ -667,7 +680,7 @@ case "$TARGET" in
         ;;
     *)
         echo "Unknown target: $TARGET"
-        echo "Valid targets: all, win, linux, mac, wasm, lint, test, proto, package, package-mac, fetch-dlls, clean"
+        echo "Valid targets: all, win, linux, mac, wasm, lint, test, screenshots, proto, package, package-mac, fetch-dlls, clean"
         exit 1
         ;;
 esac

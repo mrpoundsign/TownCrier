@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +13,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
 )
@@ -173,4 +177,145 @@ func TestSessionDeclaredSessionVarsResetOnStreamStart(t *testing.T) {
 	s.UpdatePlatformStreamState("youtube", "ytchan", true)
 	sv, _ = st.GetGlobalVar("sessionHits", true)
 	require.Equal(t, "4", sv.Value)
+}
+
+func TestSessionTriggerConsumeTTSLikeGuardAndRedemptionStatusBridge(t *testing.T) {
+	var mu sync.Mutex
+	var patchCalls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/validate":
+			_, _ = w.Write([]byte(`{"user_id":"111","login":"streamerchan"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/channel_points/custom_rewards/redemptions":
+			mu.Lock()
+			patchCalls = append(patchCalls, r.URL.RawQuery)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.TTS.OutputMode = config.TTSModeAlwaysOn
+	ttCfg := cfg.Platforms["tiktok"]
+	ttCfg.Enabled = true
+	ttCfg.AccountName = "creator"
+	cfg.Platforms["tiktok"] = ttCfg
+	twCfg := cfg.Platforms["twitch"]
+	twCfg.Enabled = true
+	twCfg.AccountName = "streamerchan"
+	cfg.Platforms["twitch"] = twCfg
+
+	cfg.Bot.Enabled = true
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{
+			ID:           "tr-redemp",
+			Name:         "Hydrate Fulfill",
+			Enabled:      true,
+			Source:       "platform_event",
+			EventKind:    "redemption",
+			Platform:     "twitch",
+			RewardFilter: "Hydrate",
+			ConsumeTTS:   true,
+			ActionID:     "act-fulfill",
+		},
+		{
+			ID:        "tr-like",
+			Name:      "TikTok Likes",
+			Enabled:   true,
+			Source:    "platform_event",
+			EventKind: "like",
+			Platform:  "tiktok",
+			MinAmount: 10,
+			ActionID:  "act-like",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-fulfill",
+			Name:    "Fulfill",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "f1", Kind: "redemption_status", Enabled: true, RedemptionStatus: "FULFILLED"},
+			},
+		},
+		{
+			ID:      "act-like",
+			Name:    "Like Counter",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "l1", Kind: "inc_var", Enabled: true, Scope: "session", Key: "like_bursts", Delta: 1},
+			},
+		},
+	}
+
+	secStore := secrets.NewMemoryStore()
+	s := NewSession(cfg, secStore, config.NewMemoryStore(cfg))
+	defer func() { _ = s.Close() }()
+
+	require.NoError(t, s.twitchOAuth.SaveTokens(&twitch.TokenResponse{AccessToken: "tok", ExpiresIn: 3600}))
+	require.NoError(t, secStore.Set(twitch.SecretTwitchUserID, "111"))
+	require.NoError(t, secStore.Set(twitch.SecretTwitchUserLogin, "streamerchan"))
+	s.twitchConnector.SetEventSubEndpoints("", srv.URL, srv.URL+"/validate", srv.Client())
+
+	memLog, err := eventlog.NewSQLiteBackend(":memory:")
+	require.NoError(t, err)
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, memLog)
+	defer func() { _ = logMgr.Close() }()
+	s.SetEventLogger(logMgr)
+
+	require.NoError(t, s.Start())
+
+	// 1. Twitch redemption matches ConsumeTTS trigger -> executes redemption_status bridge and logs OutcomeDroppedBotCommand
+	require.NoError(t, s.DispatchEvent(&chat.Event{
+		ID:          "redemp-42",
+		Platform:    "twitch",
+		Channel:     "streamerchan",
+		Kind:        chat.EventKindRedemption,
+		UserID:      "u1",
+		UserName:    "alice",
+		RewardID:    "rew-hydrate",
+		RewardTitle: "Hydrate",
+		Amount:      500,
+		Currency:    "points",
+	}))
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(patchCalls) == 1
+	}, 2*time.Second, 20*time.Millisecond)
+	mu.Lock()
+	require.Contains(t, patchCalls[0], "reward_id=rew-hydrate")
+	require.Contains(t, patchCalls[0], "id=redemp-42")
+	mu.Unlock()
+
+	res, err := memLog.Query(context.Background(), eventlog.QueryFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, res.Entries, 1)
+	require.Equal(t, eventlog.OutcomeDroppedBotCommand, res.Entries[0].Outcome)
+
+	// 2. TikTok Like event triggers bot action, but is NOT spoken or logged in EventLog
+	require.NoError(t, s.DispatchEvent(&chat.Event{
+		ID:         "tt-like-1",
+		Platform:   "tiktok",
+		Channel:    "creator",
+		Kind:       chat.EventKindLike,
+		UserID:     "u2",
+		UserName:   "liker",
+		Count:      20,
+		Amount:     20,
+		UnitAmount: 500,
+		Currency:   "likes",
+	}))
+	require.Eventually(t, func() bool {
+		v, ok := s.BotEngine().Store().GetGlobalVar("like_bursts", true)
+		return ok && v.Value == "1"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	res, err = memLog.Query(context.Background(), eventlog.QueryFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, res.Entries, 1, "EventKindLike must not spam eventlog when not configured as a spoken notification")
 }

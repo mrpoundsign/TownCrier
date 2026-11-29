@@ -50,10 +50,11 @@ type Connector struct {
 	checkLiveFn      func(ctx context.Context, channel string) (bool, error)
 	oauth            *OAuthManager
 	botOAuth         *OAuthManager
-	eventSubCancel   context.CancelFunc
-	eventSubConn     *websocket.Conn
-	eventSubWSURL    string
-	helixBaseURL     string
+	eventSubCancel         context.CancelFunc
+	eventSubConn           *websocket.Conn
+	eventSubWSURL          string
+	eventSubKeepaliveGrace time.Duration
+	helixBaseURL           string
 	oauthValidateURL string
 	httpClient       *http.Client
 	cheermotes       *CheermoteCatalog
@@ -243,6 +244,15 @@ func (c *Connector) SetEventSubEndpoints(wsURL, helixBaseURL, validateURL string
 	}
 	if httpClient != nil {
 		c.httpClient = httpClient
+	}
+}
+
+// SetEventSubKeepaliveGrace overrides the extra grace period added to Twitch EventSub keepalive_timeout_seconds (used in tests).
+func (c *Connector) SetEventSubKeepaliveGrace(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if d > 0 {
+		c.eventSubKeepaliveGrace = d
 	}
 }
 
@@ -545,6 +555,7 @@ func (c *Connector) handlePrivateMessage(msg twitch.PrivateMessage) {
 		UserName:    msg.User.Name,
 		DisplayName: displayName,
 		Roles:       roles,
+		IsBotSignal: hasTwitchBotBadge(msg.User.Badges),
 		IsReply:     isReply,
 		ReplyToUser: replyToUser,
 		Mentions:    chat.ExtractMentions(msg.Message),
@@ -782,6 +793,7 @@ func (c *Connector) handleUserNotice(msg twitch.UserNoticeMessage) {
 		UserName:    msg.User.Name,
 		DisplayName: displayName,
 		Roles:       roles,
+		IsBotSignal: hasTwitchBotBadge(msg.User.Badges),
 		Text:        text,
 		EmoteSpans:  emotes,
 		Amount:      amount,
@@ -828,6 +840,11 @@ func formatTwitchSubPlan(plan string) string {
 	default:
 		return ""
 	}
+}
+
+func hasTwitchBotBadge(badges map[string]int) bool {
+	_, ok := badges["bot-badge"]
+	return ok
 }
 
 func extractRoles(badges map[string]int) []string {

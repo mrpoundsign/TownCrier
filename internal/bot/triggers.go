@@ -236,27 +236,110 @@ func matchVoicePhrase(vc config.BotVoiceCommandDef, transcript string) (bool, st
 	return false, ""
 }
 
+func isAnyPaidEventKind(k chat.EventKind) bool {
+	switch k {
+	case chat.EventKindCheer,
+		chat.EventKindSuperChat,
+		chat.EventKindSuperSticker,
+		chat.EventKindGift,
+		chat.EventKindCharityDonation:
+		return true
+	default:
+		return false
+	}
+}
+
+func triggerEventNumericValue(ev *chat.Event) float64 {
+	if ev == nil {
+		return 0
+	}
+	switch ev.Kind {
+	case chat.EventKindRaid, chat.EventKindGiftSub, chat.EventKindWatchStreak, chat.EventKindLike:
+		if ev.Count > 0 {
+			return float64(ev.Count)
+		}
+		return ev.Amount
+	case chat.EventKindGift, chat.EventKindBitsBadgeTier:
+		if ev.Amount > 0 {
+			return ev.Amount
+		}
+		return float64(ev.Count)
+	case chat.EventKindResub:
+		if ev.Amount > 0 {
+			return ev.Amount
+		}
+		return float64(ev.Months)
+	default:
+		return ev.Amount
+	}
+}
+
+func itemFilterAppliesToKind(k chat.EventKind) bool {
+	switch k {
+	case chat.EventKindRedemption,
+		chat.EventKindGift,
+		chat.EventKindSuperSticker,
+		chat.EventKindCheer:
+		return true
+	default:
+		return false
+	}
+}
+
+func matchItemFilter(filter, candidate, mode string) bool {
+	f := strings.TrimSpace(filter)
+	c := strings.TrimSpace(candidate)
+	if f == "" || c == "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "contains":
+		return strings.Contains(strings.ToLower(c), strings.ToLower(f))
+	case "regex":
+		expr := f
+		if !strings.HasPrefix(expr, "(?i)") && !strings.HasPrefix(expr, "(?-i)") {
+			expr = "(?i)" + expr
+		}
+		re, err := regexp.Compile(expr)
+		if err != nil {
+			return false
+		}
+		return re.MatchString(c)
+	default: // "exact"
+		return strings.EqualFold(f, c)
+	}
+}
+
 func matchPlatformTrigger(tr config.BotTriggerDef, ev *chat.Event) bool {
-	if !tr.Enabled || !strings.EqualFold(strings.TrimSpace(tr.Source), "platform_event") {
+	if ev == nil || !tr.Enabled || !strings.EqualFold(strings.TrimSpace(tr.Source), "platform_event") {
 		return false
 	}
 	if p := strings.TrimSpace(tr.Platform); p != "" && !strings.EqualFold(p, ev.Platform) {
 		return false
 	}
-	if k := strings.TrimSpace(tr.EventKind); k != "" && !strings.EqualFold(k, string(ev.Kind)) {
-		return false
-	}
-	if tr.MinAmount > 0 {
-		val := ev.Amount
-		if ev.Kind == chat.EventKindRaid || ev.Kind == chat.EventKindGiftSub || ev.Kind == chat.EventKindWatchStreak || (ev.Kind == chat.EventKindGift && val == 0) {
-			val = float64(ev.Count)
-		}
-		if val < tr.MinAmount {
+	if k := strings.TrimSpace(tr.EventKind); k != "" {
+		if strings.EqualFold(k, "any_paid") {
+			if !isAnyPaidEventKind(ev.Kind) {
+				return false
+			}
+		} else if !strings.EqualFold(k, string(ev.Kind)) {
 			return false
 		}
 	}
-	if rf := strings.TrimSpace(tr.RewardFilter); rf != "" && ev.Kind == chat.EventKindRedemption {
-		if !strings.EqualFold(rf, strings.TrimSpace(ev.RewardTitle)) && !strings.EqualFold(rf, strings.TrimSpace(ev.RewardID)) {
+	if tr.MinAmount > 0 || tr.MaxAmount > 0 {
+		val := triggerEventNumericValue(ev)
+		if tr.MinAmount > 0 && val < tr.MinAmount {
+			return false
+		}
+		if tr.MaxAmount > 0 && val > tr.MaxAmount {
+			return false
+		}
+	}
+	if rf := strings.TrimSpace(tr.RewardFilter); rf != "" && itemFilterAppliesToKind(ev.Kind) {
+		matched := matchItemFilter(rf, ev.RewardTitle, tr.ItemFilterMode) ||
+			matchItemFilter(rf, ev.RewardID, tr.ItemFilterMode) ||
+			matchItemFilter(rf, ev.ItemName, tr.ItemFilterMode)
+		if !matched {
 			return false
 		}
 	}
@@ -289,22 +372,54 @@ func buildEventArgs(ev *chat.Event, rawInput string, positional []string) map[st
 		amountStr = strconv.Itoa(ev.Months)
 	}
 
+	reward := strings.TrimSpace(ev.RewardTitle)
+	item := strings.TrimSpace(ev.ItemName)
+	if item == "" {
+		item = reward
+	}
+	if reward == "" {
+		reward = item
+	}
+
+	countStr := ""
+	if ev.Count > 0 {
+		countStr = strconv.Itoa(ev.Count)
+	}
+	unitAmountStr := ""
+	if ev.UnitAmount > 0 {
+		unitAmountStr = strconv.FormatFloat(ev.UnitAmount, 'f', -1, 64)
+	}
+	monthsStr := ""
+	if ev.Months > 0 {
+		monthsStr = strconv.Itoa(ev.Months)
+	}
+	redemptionID := ""
+	if ev.Kind == chat.EventKindRedemption {
+		redemptionID = ev.ID
+	}
+
 	args := map[string]string{
-		"user":        user,
-		"userId":      ev.UserID,
-		"displayName": disp,
-		"platform":    ev.Platform,
-		"channel":     ev.Channel,
-		"kind":        string(ev.Kind),
-		"message":     ev.Text,
-		"messageId":   ev.ID,
-		"rawInput":    rawInput,
-		"targetUser":  targetUser,
-		"amount":      amountStr,
-		"currency":    ev.Currency,
-		"reward":      ev.RewardTitle,
-		"rewardId":    ev.RewardID,
-		"roles":       strings.Join(slices.Clone(ev.Roles), ","),
+		"user":         user,
+		"userId":       ev.UserID,
+		"displayName":  disp,
+		"platform":     ev.Platform,
+		"channel":      ev.Channel,
+		"kind":         string(ev.Kind),
+		"message":      ev.Text,
+		"messageId":    ev.ID,
+		"rawInput":     rawInput,
+		"targetUser":   targetUser,
+		"amount":       amountStr,
+		"currency":     ev.Currency,
+		"item":         item,
+		"count":        countStr,
+		"unitAmount":   unitAmountStr,
+		"months":       monthsStr,
+		"subTier":      ev.SubTier,
+		"reward":       reward,
+		"rewardId":     ev.RewardID,
+		"redemptionId": redemptionID,
+		"roles":        strings.Join(slices.Clone(ev.Roles), ","),
 	}
 	for i, p := range positional {
 		args[fmt.Sprintf("arg%d", i)] = p

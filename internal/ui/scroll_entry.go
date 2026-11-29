@@ -8,6 +8,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -129,6 +130,8 @@ func findEnclosingScroll(node, target fyne.CanvasObject, currentScroll fyne.Scro
 		}
 	case *widget.Card:
 		return findEnclosingScroll(co.Content, target, nextScroll)
+	case *SectionCard:
+		return findEnclosingScroll(co.Content, target, nextScroll)
 	case *container.AppTabs:
 		for _, item := range co.Items {
 			if item != nil {
@@ -203,10 +206,44 @@ func newWidthClampContainer(content fyne.CanvasObject) *fyne.Container {
 	return container.New(&panelWidthClampLayout{minWidth: defaultPanelMinWidth}, content)
 }
 
+// wrapSelectMinWidth enforces a clean minimum width on a Select widget based on its longest
+// option (or current selection) so dropdown labels never truncate prematurely with ellipses.
+func wrapSelectMinWidth(sel *widget.Select, extraOptions ...string) fyne.CanvasObject {
+	if sel == nil {
+		return widget.NewLabel("")
+	}
+	maxW := float32(140)
+	measure := func(s string) {
+		if s == "" {
+			return
+		}
+		w := fyne.MeasureText(s, theme.TextSize(), fyne.TextStyle{}).Width + 56
+		if w > maxW {
+			maxW = w
+		}
+	}
+	for _, opt := range sel.Options {
+		measure(opt)
+	}
+	for _, opt := range extraOptions {
+		measure(opt)
+	}
+	measure(sel.Selected)
+	if maxW > 340 {
+		maxW = 340
+	}
+	spacer := canvas.NewRectangle(color.Transparent)
+	spacer.SetMinSize(fyne.NewSize(maxW, 1))
+	return container.NewStack(spacer, sel)
+}
+
 // newPanelVScroll wraps content in a width-clamped vertical scroll container and
 // binds all descendant ScrollPassEntry widgets to forward unfocused wheel events to it.
 func newPanelVScroll(content fyne.CanvasObject) *container.Scroll {
-	clamped := newWidthClampContainer(content)
+	bottomPad := canvas.NewRectangle(color.Transparent)
+	bottomPad.SetMinSize(fyne.NewSize(1, 20))
+	padded := container.NewBorder(nil, bottomPad, nil, nil, content)
+	clamped := newWidthClampContainer(padded)
 	scroll := container.NewVScroll(clamped)
 	bindScrollPassEntries(content, scroll)
 	return scroll
@@ -232,6 +269,8 @@ func bindScrollPassEntries(node fyne.CanvasObject, scroll fyne.Scrollable) {
 			bindScrollPassEntries(child, scroll)
 		}
 	case *widget.Card:
+		bindScrollPassEntries(co.Content, scroll)
+	case *SectionCard:
 		bindScrollPassEntries(co.Content, scroll)
 	}
 }
@@ -270,7 +309,7 @@ func (c *scrollCatcher) MinSize() fyne.Size      { return fyne.Size{} }
 func (c *scrollCatcher) Move(p fyne.Position)    { c.pos = p }
 func (c *scrollCatcher) Position() fyne.Position { return c.pos }
 func (c *scrollCatcher) Resize(s fyne.Size)      { c.size = s }
-func (c *scrollCatcher) Size() fyne.Size          { return c.size }
+func (c *scrollCatcher) Size() fyne.Size         { return c.size }
 func (c *scrollCatcher) Hide()                   { c.hidden = true }
 func (c *scrollCatcher) Visible() bool           { return !c.hidden }
 func (c *scrollCatcher) Show()                   { c.hidden = false }

@@ -229,7 +229,7 @@ func parseChatMessage(m map[string]any) *chat.Event {
 		userID = strings.ToLower(username)
 	}
 
-	roles := extractKickRoles(sender)
+	roles, isBotSignal := extractKickRolesAndBot(sender)
 	cleanText, spans := ParseKickEmotes(content)
 
 	msgType := strings.ToLower(strings.TrimSpace(asString(msgObj["type"])))
@@ -279,6 +279,7 @@ func parseChatMessage(m map[string]any) *chat.Event {
 		UserName:    strings.ToLower(username),
 		DisplayName: username,
 		Roles:       roles,
+		IsBotSignal: isBotSignal,
 		IsReply:     isReply,
 		ReplyToUser: replyToUser,
 		Mentions:    chat.ExtractMentions(cleanText),
@@ -287,8 +288,9 @@ func parseChatMessage(m map[string]any) *chat.Event {
 	}
 }
 
-func extractKickRoles(sender map[string]any) []string {
+func extractKickRolesAndBot(sender map[string]any) ([]string, bool) {
 	var roles []string
+	var isBotSignal bool
 	seen := make(map[string]struct{})
 	add := func(r string) {
 		if _, ok := seen[r]; !ok {
@@ -323,6 +325,8 @@ func extractKickRoles(sender map[string]any) []string {
 				add("subscriber")
 			case "follower":
 				add("follower")
+			case "bot":
+				isBotSignal = true
 			}
 		}
 	}
@@ -333,7 +337,7 @@ func extractKickRoles(sender map[string]any) []string {
 		add("follower")
 	}
 
-	return roles
+	return roles, isBotSignal
 }
 
 func parseSubscription(m map[string]any) *chat.Event {
@@ -538,6 +542,7 @@ func parseKickGift(m map[string]any) *chat.Event {
 		Count:       amount,
 		UnitAmount:  1,
 		Amount:      float64(amount),
+		Currency:    "kicks",
 		ItemName:    giftName,
 		RewardTitle: giftName,
 		Text:        cleanText,

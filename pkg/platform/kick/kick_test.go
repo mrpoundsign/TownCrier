@@ -251,7 +251,7 @@ func TestParseKickFollowAndGiftEvents(t *testing.T) {
 	if err != nil || gEv == nil {
 		t.Fatalf("ParsePusherFrame(KicksGifted): err=%v ev=%v", err, gEv)
 	}
-	if gEv.Kind != chat.EventKindGift || gEv.DisplayName != "KickSupporter" || gEv.RewardTitle != "Sub Bomb" || gEv.Count != 250 || gEv.Amount != 250 || gEv.Text != "Great stream!" {
+	if gEv.Kind != chat.EventKindGift || gEv.DisplayName != "KickSupporter" || gEv.RewardTitle != "Sub Bomb" || gEv.Count != 250 || gEv.Amount != 250 || gEv.Currency != "kicks" || gEv.Text != "Great stream!" {
 		t.Errorf("unexpected gift event: %+v", gEv)
 	}
 
@@ -533,6 +533,26 @@ func TestConnectorPusherErrorBackoffAndStatusDedup(t *testing.T) {
 	}
 	if fatalDisconnectedCount != 1 {
 		t.Fatalf("expected exactly 1 deduplicated StatusDisconnected (4001) update across multiple retries, got %d (statuses=%+v)", fatalDisconnectedCount, statuses)
+	}
+}
+
+func TestParseKickBotBadgeSignal(t *testing.T) {
+	botFrame := []byte(`{"event":"App\\Events\\ChatMessageEvent","data":"{\"id\":\"kick-bot-1\",\"content\":\"!discord\",\"sender\":{\"id\":555,\"username\":\"KickBot\",\"identity\":{\"badges\":[{\"type\":\"bot\",\"text\":\"Bot\"}]}}}","channel":"chatrooms.27670567.v2"}`)
+	botEv, _, _, err := ParsePusherFrame(botFrame)
+	if err != nil || botEv == nil {
+		t.Fatalf("ParsePusherFrame(bot): err=%v ev=%v", err, botEv)
+	}
+	if !botEv.IsBotSignal {
+		t.Fatalf("expected IsBotSignal=true for Kick bot badge, got %+v", botEv)
+	}
+
+	humanFrame := []byte(`{"event":"App\\Events\\ChatMessageEvent","data":"{\"id\":\"kick-human-1\",\"content\":\"hello!\",\"sender\":{\"id\":556,\"username\":\"KickHuman\",\"identity\":{\"badges\":[{\"type\":\"subscriber\",\"text\":\"Subscriber\"}]}}}","channel":"chatrooms.27670567.v2"}`)
+	humanEv, _, _, err := ParsePusherFrame(humanFrame)
+	if err != nil || humanEv == nil {
+		t.Fatalf("ParsePusherFrame(human): err=%v ev=%v", err, humanEv)
+	}
+	if humanEv.IsBotSignal {
+		t.Fatalf("expected IsBotSignal=false for Kick non-bot badge, got %+v", humanEv)
 	}
 }
 

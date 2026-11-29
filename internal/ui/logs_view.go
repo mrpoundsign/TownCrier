@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"image/color"
 	"log"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,7 +22,6 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/pkg/bots"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
-	"github.com/mrpoundsign/TownCrier/pkg/platform"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
 
@@ -60,7 +58,7 @@ const (
 )
 
 const (
-	outcomeLabelAll      = "All Events"
+	outcomeLabelAll      = "All Statuses"
 	outcomeLabelSpoken   = "Spoken Only"
 	outcomeLabelPassed   = "Passed Filters (Spoken + Queue-Dropped)"
 	outcomeLabelDroppedQ = "Dropped in Queue (Stale / Panic / Mod / Skip)"
@@ -90,8 +88,11 @@ type LogsView struct {
 	entries      []eventlog.Entry
 	totalCount   int
 	currentPage  int
-	liveTail     bool
-	hideBots     bool
+	liveTail         bool
+	zeroChrome       bool
+	dashboardMode    bool
+	activeSpeakingID string
+	hideBots         bool
 	showSummary  bool
 	fromDate     *time.Time
 	toDate       *time.Time
@@ -126,6 +127,7 @@ type LogsView struct {
 	chatScaleCustomBox   *fyne.Container
 	animateEmotesCheck   *widget.Check
 	pruneBtn             *widget.Button
+	storageStatsRow      *fyne.Container
 	addLiveLogBtn        *widget.Button
 	disabledBanner       *fyne.Container
 
@@ -150,10 +152,10 @@ type LogsView struct {
 	heldQueueItemsBox  *fyne.Container
 	heldQueueExpanded  bool
 
-	summaryLabel    *widget.Label
-	hoverInfoLabel  *hoverCellLabel
-	prevPageBtn     *widget.Button
-	nextPageBtn     *widget.Button
+	summaryLabel     *widget.Label
+	hoverInfoLabel   *hoverCellLabel
+	prevPageBtn      *widget.Button
+	nextPageBtn      *widget.Button
 	filterToggleBtn  *widget.Button
 	filterDrawer     *fyne.Container
 	filtersExpanded  bool
@@ -474,7 +476,7 @@ func (v *LogsView) showTooltipForObject(obj fyne.CanvasObject, tip string, hover
 			}
 		}
 		if v.hoverInfoLabel != nil {
-			v.hoverInfoLabel.SetText("")
+			v.hoverInfoLabel.SetText(logsIconLegendText)
 		}
 		return
 	}
@@ -589,9 +591,10 @@ func (v *LogsView) Build() fyne.CanvasObject {
 
 	v.heldQueueContainer = v.buildHeldQueueBanner()
 
-	v.filterDrawer = v.buildFilterDrawer()
-	v.filterDrawer.Show()
-	v.filtersExpanded = true
+	primarySearch, advFilters := v.buildFilterDrawer()
+	v.filterDrawer = advFilters
+	v.filterDrawer.Hide()
+	v.filtersExpanded = false
 
 	compactTopBar := v.buildPaginationBar()
 	tableHeader := v.buildTableHeader()
@@ -615,6 +618,7 @@ func (v *LogsView) Build() fyne.CanvasObject {
 
 	topSection := container.NewVBox(
 		compactTopBar,
+		primarySearch,
 		v.filterDrawer,
 	)
 
@@ -680,11 +684,20 @@ func (v *LogsView) Build() fyne.CanvasObject {
 	return container.NewStack(mainBox, v.tooltipLayer)
 }
 
+const logsIconLegendText = "Click any username to moderate"
+
 func newFilterFieldLabel(text string) fyne.CanvasObject {
 	lbl := canvas.NewText(text, colorSlateMuted)
 	lbl.TextStyle = fyne.TextStyle{Bold: true}
 	lbl.TextSize = theme.TextSize()
 	return container.NewCenter(container.NewPadded(lbl))
+}
+
+func newFixedFilterLabel(width float32, text string) fyne.CanvasObject {
+	lbl := canvas.NewText(text, colorSlateMuted)
+	lbl.TextStyle = fyne.TextStyle{Bold: true}
+	lbl.TextSize = theme.TextSize()
+	return container.New(&fixedWidthLayout{width: width}, container.NewPadded(lbl))
 }
 
 func newBorderedControl(ctrl fyne.CanvasObject) fyne.CanvasObject {
@@ -703,25 +716,35 @@ func (v *LogsView) initSummaryTotalsBanner() {
 	totalsBorder.SetMinSize(fyne.NewSize(1, 1))
 	v.summaryTotalsContainer = container.NewStack(
 		totalsBg,
-		container.NewBorder(nil, totalsBorder, nil, nil, container.NewPadded(container.NewCenter(v.summaryTotalsItemsBox))),
+		container.NewBorder(nil, totalsBorder, nil, nil, newPaddingBox(12, 5, 12, 5, v.summaryTotalsItemsBox)),
 	)
 	v.summaryTotalsContainer.Hide()
 }
 
-func (v *LogsView) buildSummaryTotalsObjects(s eventlog.QuerySummary) []fyne.CanvasObject {
-	type item struct {
-		icon fyne.Resource
-		text string
+func pluralUnit(count int, singular, plural string) string {
+	if count == 1 {
+		return singular
 	}
-	var items []item
+	return plural
+}
+
+func pluralFloatUnit(count float64, singular, plural string) string {
+	if count == 1 {
+		return singular
+	}
+	return plural
+}
+
+func (v *LogsView) buildSummaryTotalsObjects(s eventlog.QuerySummary) []fyne.CanvasObject {
+	var items []string
 	if s.TotalBits > 0 {
-		items = append(items, item{text: fmt.Sprintf("🪙 %.0f Bits", s.TotalBits)})
+		items = append(items, fmt.Sprintf("%.0f %s", s.TotalBits, pluralFloatUnit(s.TotalBits, "Bit", "Bits")))
 	}
 	if s.TotalDiamonds > 0 {
-		items = append(items, item{text: fmt.Sprintf("💎 %.0f Diamonds", s.TotalDiamonds)})
+		items = append(items, fmt.Sprintf("%.0f %s", s.TotalDiamonds, pluralFloatUnit(s.TotalDiamonds, "Diamond", "Diamonds")))
 	}
 	if s.TotalJewels > 0 {
-		items = append(items, item{icon: resEventJewel, text: fmt.Sprintf("%.0f Jewels", s.TotalJewels)})
+		items = append(items, fmt.Sprintf("%.0f %s", s.TotalJewels, pluralFloatUnit(s.TotalJewels, "Jewel", "Jewels")))
 	}
 	if len(s.SuperChatByCurr) > 0 {
 		currs := make([]string, 0, len(s.SuperChatByCurr))
@@ -732,48 +755,54 @@ func (v *LogsView) buildSummaryTotalsObjects(s eventlog.QuerySummary) []fyne.Can
 		for _, curr := range currs {
 			amt := s.SuperChatByCurr[curr]
 			if amt > 0 {
-				items = append(items, item{text: fmt.Sprintf("💬 %.0f %s", amt, curr)})
+				items = append(items, fmt.Sprintf("%.0f %s", amt, curr))
 			}
 		}
 	}
 	if s.TotalSubs > 0 {
-		items = append(items, item{text: fmt.Sprintf("⭐ %d Subs", s.TotalSubs)})
+		items = append(items, fmt.Sprintf("%d %s", s.TotalSubs, pluralUnit(s.TotalSubs, "Sub", "Subs")))
 	}
 	if s.TotalGiftSubs > 0 {
-		items = append(items, item{text: fmt.Sprintf("🎁 %d Gift Subs", s.TotalGiftSubs)})
+		items = append(items, fmt.Sprintf("%d %s", s.TotalGiftSubs, pluralUnit(s.TotalGiftSubs, "Gift Sub", "Gift Subs")))
 	}
 	if s.TotalKicks > 0 {
-		items = append(items, item{text: fmt.Sprintf("🟢 %.0f Kicks", s.TotalKicks)})
+		items = append(items, fmt.Sprintf("%.0f %s", s.TotalKicks, pluralFloatUnit(s.TotalKicks, "Kick", "Kicks")))
 	}
 	if s.TotalFollows > 0 {
-		items = append(items, item{text: fmt.Sprintf("❤️ %d Follows", s.TotalFollows)})
+		items = append(items, fmt.Sprintf("%d %s", s.TotalFollows, pluralUnit(s.TotalFollows, "Follow", "Follows")))
 	}
 	if s.TotalRaids > 0 {
-		items = append(items, item{text: fmt.Sprintf("🚀 %d Raids", s.TotalRaids)})
+		items = append(items, fmt.Sprintf("%d %s", s.TotalRaids, pluralUnit(s.TotalRaids, "Raid", "Raids")))
 	}
 	if s.TotalRedemptions > 0 {
-		items = append(items, item{text: fmt.Sprintf("🎟️ %d Redemptions", s.TotalRedemptions)})
+		items = append(items, fmt.Sprintf("%d %s", s.TotalRedemptions, pluralUnit(s.TotalRedemptions, "Redemption", "Redemptions")))
 	}
 	if len(items) == 0 {
 		return nil
 	}
 
 	scale := v.chatScaleFactor()
-	iconSz := fyne.NewSize(18*scale, 18*scale)
 	var objs []fyne.CanvasObject
-	for i, it := range items {
-		if i > 0 {
-			objs = append(objs, widget.NewLabelWithStyle("•", fyne.TextAlignCenter, fyne.TextStyle{Bold: true}))
-		}
-		lbl := widget.NewLabelWithStyle(it.text, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-		if it.icon != nil {
-			img := canvas.NewImageFromResource(it.icon)
-			img.FillMode = canvas.ImageFillContain
-			img.SetMinSize(iconSz)
-			objs = append(objs, container.NewHBox(container.NewCenter(img), lbl))
-		} else {
-			objs = append(objs, lbl)
-		}
+	switch {
+	case v.zeroChrome && v.dashboardMode:
+		scopeLbl := canvas.NewText("Session Totals:", colorSlateMuted)
+		scopeLbl.TextSize = 12.5 * scale
+		scopeLbl.TextStyle = fyne.TextStyle{Bold: true}
+		objs = append(objs, container.NewCenter(newPaddingBox(0, 0, 2, 0, scopeLbl)))
+	case v.zeroChrome:
+		objs = append(objs, container.NewCenter(NewBadgePill("LIVE", badgeEmerald)))
+		scopeLbl := canvas.NewText("This Session:", colorSlateMuted)
+		scopeLbl.TextSize = 12.5 * scale
+		scopeLbl.TextStyle = fyne.TextStyle{Bold: true}
+		objs = append(objs, container.NewCenter(newPaddingBox(4, 0, 2, 0, scopeLbl)))
+	default:
+		matchLbl := canvas.NewText("Matching Totals:", colorSlateMuted)
+		matchLbl.TextSize = 12.5 * scale
+		matchLbl.TextStyle = fyne.TextStyle{Bold: true}
+		objs = append(objs, container.NewCenter(newPaddingBox(0, 0, 2, 0, matchLbl)))
+	}
+	for _, text := range items {
+		objs = append(objs, container.NewCenter(newPaddingBox(6, 0, 0, 0, NewBadgePill(text, badgeSlate))))
 	}
 	return objs
 }
@@ -781,13 +810,13 @@ func (v *LogsView) buildSummaryTotalsObjects(s eventlog.QuerySummary) []fyne.Can
 func formatSummaryTotals(s eventlog.QuerySummary) string {
 	var parts []string
 	if s.TotalBits > 0 {
-		parts = append(parts, fmt.Sprintf("🪙 %.0f Bits", s.TotalBits))
+		parts = append(parts, fmt.Sprintf("%.0f %s", s.TotalBits, pluralFloatUnit(s.TotalBits, "Bit", "Bits")))
 	}
 	if s.TotalDiamonds > 0 {
-		parts = append(parts, fmt.Sprintf("💎 %.0f Diamonds", s.TotalDiamonds))
+		parts = append(parts, fmt.Sprintf("%.0f %s", s.TotalDiamonds, pluralFloatUnit(s.TotalDiamonds, "Diamond", "Diamonds")))
 	}
 	if s.TotalJewels > 0 {
-		parts = append(parts, fmt.Sprintf("♦️ %.0f Jewels", s.TotalJewels))
+		parts = append(parts, fmt.Sprintf("%.0f %s", s.TotalJewels, pluralFloatUnit(s.TotalJewels, "Jewel", "Jewels")))
 	}
 	if len(s.SuperChatByCurr) > 0 {
 		currs := make([]string, 0, len(s.SuperChatByCurr))
@@ -798,27 +827,27 @@ func formatSummaryTotals(s eventlog.QuerySummary) string {
 		for _, curr := range currs {
 			amt := s.SuperChatByCurr[curr]
 			if amt > 0 {
-				parts = append(parts, fmt.Sprintf("💬 %.0f %s", amt, curr))
+				parts = append(parts, fmt.Sprintf("%.0f %s", amt, curr))
 			}
 		}
 	}
 	if s.TotalSubs > 0 {
-		parts = append(parts, fmt.Sprintf("⭐ %d Subs", s.TotalSubs))
+		parts = append(parts, fmt.Sprintf("%d %s", s.TotalSubs, pluralUnit(s.TotalSubs, "Sub", "Subs")))
 	}
 	if s.TotalGiftSubs > 0 {
-		parts = append(parts, fmt.Sprintf("🎁 %d Gift Subs", s.TotalGiftSubs))
+		parts = append(parts, fmt.Sprintf("%d %s", s.TotalGiftSubs, pluralUnit(s.TotalGiftSubs, "Gift Sub", "Gift Subs")))
 	}
 	if s.TotalKicks > 0 {
-		parts = append(parts, fmt.Sprintf("🟢 %.0f Kicks", s.TotalKicks))
+		parts = append(parts, fmt.Sprintf("%.0f %s", s.TotalKicks, pluralFloatUnit(s.TotalKicks, "Kick", "Kicks")))
 	}
 	if s.TotalFollows > 0 {
-		parts = append(parts, fmt.Sprintf("❤️ %d Follows", s.TotalFollows))
+		parts = append(parts, fmt.Sprintf("%d %s", s.TotalFollows, pluralUnit(s.TotalFollows, "Follow", "Follows")))
 	}
 	if s.TotalRaids > 0 {
-		parts = append(parts, fmt.Sprintf("🚀 %d Raids", s.TotalRaids))
+		parts = append(parts, fmt.Sprintf("%d %s", s.TotalRaids, pluralUnit(s.TotalRaids, "Raid", "Raids")))
 	}
 	if s.TotalRedemptions > 0 {
-		parts = append(parts, fmt.Sprintf("🎟️ %d Redemptions", s.TotalRedemptions))
+		parts = append(parts, fmt.Sprintf("%d %s", s.TotalRedemptions, pluralUnit(s.TotalRedemptions, "Redemption", "Redemptions")))
 	}
 	if len(parts) == 0 {
 		return ""
@@ -826,8 +855,8 @@ func formatSummaryTotals(s eventlog.QuerySummary) string {
 	return strings.Join(parts, "   •   ")
 }
 
-// BuildRetentionCard constructs the Log Retention & Storage settings card for the Settings tab.
-func (v *LogsView) BuildRetentionCard() *widget.Card {
+// BuildRetentionCard constructs the Log Retention & Display settings card for the Settings tab.
+func (v *LogsView) BuildRetentionCard() *SectionCard {
 	cfg := config.DefaultConfig()
 	if v.session != nil {
 		cfg = v.session.Config()
@@ -886,14 +915,16 @@ func (v *LogsView) BuildRetentionCard() *widget.Card {
 		}
 		deleted, err := v.session.EventLogger().PruneNow(context.Background())
 		if err != nil {
-			v.setStatus("⚠️ Log prune error: " + err.Error())
+			v.setStatus("Log prune error: " + err.Error())
 			return
 		}
 		if v.subTabs != nil {
 			v.RefreshQuery()
 		}
+		v.refreshStorageStats()
 		v.setStatus(fmt.Sprintf("✓ Pruned %d expired log entries.", deleted))
 	})
+	v.pruneBtn.Importance = widget.MediumImportance
 
 	defaultScalePct := NormalizeChatScale(cfg.Logging.ChatScale)
 	v.chatScaleCustomEntry = widget.NewEntry()
@@ -1015,21 +1046,86 @@ func (v *LogsView) BuildRetentionCard() *widget.Card {
 	})
 	v.animateEmotesCheck.SetChecked(cfg.Logging.AnimateEmotes)
 
-	topRow := container.NewBorder(nil, nil, v.enableLogCheck, v.pruneBtn)
-	ttlRow := container.NewHBox(
-		widget.NewLabel("Chat TTL:"),
-		v.chatRetSel,
-		widget.NewSeparator(),
-		widget.NewLabel("Alert/Paid TTL:"),
-		v.eventRetSel,
-	)
-	scaleRow := container.NewHBox(
-		widget.NewLabel("Default Chat Panel Scale:"),
-		v.chatScaleSel,
-		v.chatScaleCustomBox,
-	)
+	retentionGroup := NewSubgroupBox(container.NewVBox(
+		v.enableLogCheck,
+		NewFormRow(210, "Chat Message TTL:", wrapSelectMinWidth(v.chatRetSel, chatRetOptions...)),
+		NewFormRow(210, "Alert & Paid Event TTL:", wrapSelectMinWidth(v.eventRetSel, eventRetOptions...)),
+	))
 
-	return widget.NewCard("Log Retention & Storage", "Configure automatic log expiration, storage cleanup, and default chat panel scale", container.NewVBox(topRow, ttlRow, scaleRow, v.animateEmotesCheck))
+	displayGroup := NewSubgroupBox(container.NewVBox(
+		NewFormRow(210, "Default Chat Panel Scale:", container.NewHBox(wrapSelectMinWidth(v.chatScaleSel, ChatScaleOptions()...), v.chatScaleCustomBox)),
+		v.animateEmotesCheck,
+	))
+
+	body := container.NewVBox(
+		NewSubsectionHeader("Retention Policy"),
+		retentionGroup,
+		NewSubsectionHeader("Chat Feed Display"),
+		displayGroup,
+	)
+	return NewSectionCard("Log Retention & Display", "Configure automatic log expiration and default chat feed presentation", body)
+}
+
+func formatStorageBytes(n int64) string {
+	if n <= 0 {
+		return "0 KB"
+	}
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	kb := float64(n) / 1024.0
+	if kb < 1024.0 {
+		return fmt.Sprintf("%.0f KB", kb)
+	}
+	mb := kb / 1024.0
+	return fmt.Sprintf("%.1f MB", mb)
+}
+
+func (v *LogsView) refreshStorageStats() {
+	if v.storageStatsRow == nil {
+		return
+	}
+	eventCount := 0
+	sessCount := 0
+	var dbSize int64
+	if v.session != nil && v.session.EventLogger() != nil {
+		logger := v.session.EventLogger()
+		ctx := context.Background()
+		if res, err := logger.Query(ctx, eventlog.QueryFilter{Limit: 1}); err == nil && res != nil {
+			eventCount = res.TotalCount
+		}
+		if sessions, err := logger.ListSessions(ctx, 1000); err == nil {
+			sessCount = len(sessions)
+		}
+		dbSize = logger.DBFileSize()
+	}
+	v.storageStatsRow.Objects = []fyne.CanvasObject{
+		NewStatTile("Stored Events", strconv.Itoa(eventCount), "Indexed SQLite records", colorSkyBlue),
+		NewStatTile("Stream Sessions", strconv.Itoa(sessCount), "Recorded broadcast runs", colorSuccessGreen),
+		NewStatTile("Database Size", formatStorageBytes(dbSize), "Local eventlog.db footprint", colorWarningAmber),
+	}
+	v.storageStatsRow.Refresh()
+}
+
+// BuildStorageMaintenanceCard constructs the SQLite storage summary and manual cleanup card for Settings -> Event Logs.
+func (v *LogsView) BuildStorageMaintenanceCard() *SectionCard {
+	if v.pruneBtn == nil {
+		_ = v.BuildRetentionCard()
+	}
+	v.storageStatsRow = container.NewGridWithColumns(3)
+	v.refreshStorageStats()
+
+	pruneDesc := widget.NewLabel("Delete chat and alert records older than your active retention windows and reclaim database space.")
+	pruneDesc.Wrapping = fyne.TextWrapWord
+	pruneRow := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(container.NewThemeOverride(v.pruneBtn, &dangerButtonTheme{})), container.NewThemeOverride(pruneDesc, &subtleTextTheme{})))
+
+	body := container.NewVBox(
+		NewSubsectionHeader("Database Footprint"),
+		v.storageStatsRow,
+		NewSubsectionHeader("Manual Cleanup"),
+		pruneRow,
+	)
+	return NewSectionCard("Storage & Database Maintenance", "Monitor local event log storage and prune expired records on demand", body)
 }
 
 // SyncLoggingState updates retention and live tail controls to reflect whether event logging is enabled.
@@ -1100,8 +1196,8 @@ func (v *LogsView) SyncLoggingState(enabled bool) {
 	})
 }
 
-func (v *LogsView) buildFilterDrawer() *fyne.Container {
-	v.liveTailCheck = widget.NewCheck("🟢 Live Tail", func(checked bool) {
+func (v *LogsView) buildFilterDrawer() (fyne.CanvasObject, *fyne.Container) {
+	v.liveTailCheck = widget.NewCheck("Follow New Events", func(checked bool) {
 		v.mu.Lock()
 		v.liveTail = checked
 		if checked {
@@ -1114,7 +1210,7 @@ func (v *LogsView) buildFilterDrawer() *fyne.Container {
 	})
 	v.liveTailCheck.SetChecked(true)
 
-	v.hideBotsCheck = widget.NewCheck("🤖 Hide Bots", func(checked bool) {
+	v.hideBotsCheck = widget.NewCheck("Hide Bots", func(checked bool) {
 		if v.initializing {
 			return
 		}
@@ -1126,7 +1222,7 @@ func (v *LogsView) buildFilterDrawer() *fyne.Container {
 	})
 	v.hideBotsCheck.SetChecked(v.hideBots)
 
-	v.showSummaryCheck = widget.NewCheck("📊 Show Summary", func(checked bool) {
+	v.showSummaryCheck = widget.NewCheck("Show Summary", func(checked bool) {
 		if v.initializing {
 			return
 		}
@@ -1214,15 +1310,16 @@ func (v *LogsView) buildFilterDrawer() *fyne.Container {
 		v.currentPage = 0
 		v.mu.Unlock()
 		if v.multiSessionBtn != nil {
-			v.multiSessionBtn.SetText("☑")
+			v.multiSessionBtn.SetText("Multi")
 		}
 		v.RefreshQuery()
 	})
 	v.sessionSel.SetSelected(sessionOptionAll)
 
-	v.multiSessionBtn = widget.NewButton("☑", func() {
+	v.multiSessionBtn = widget.NewButton("Multi", func() {
 		v.showMultiSessionDialog()
 	})
+	v.multiSessionBtn.Importance = widget.MediumImportance
 
 	v.platformSel = widget.NewSelect([]string{platformOptionAll, "Twitch", "YouTube", "TikTok", "Kick"}, func(selected string) {
 		if v.initializing {
@@ -1276,7 +1373,7 @@ func (v *LogsView) buildFilterDrawer() *fyne.Container {
 	v.outcomeSel.SetSelected(outcomeLabelAll)
 
 	v.userSearchEntry = NewScrollPassEntry()
-	v.userSearchEntry.SetPlaceHolder("Username, display name, or unique user ID...")
+	v.userSearchEntry.SetPlaceHolder("Username or user ID...")
 	v.userSearchEntry.OnChanged = func(_ string) {
 		if v.initializing {
 			return
@@ -1302,46 +1399,53 @@ func (v *LogsView) buildFilterDrawer() *fyne.Container {
 	clearAllBtn := widget.NewButtonWithIcon("Clear All", theme.ContentClearIcon(), func() {
 		v.ResetFilters()
 	})
+	clearAllBtn.Importance = widget.MediumImportance
 
 	refreshBtn := widget.NewButtonWithIcon("Refresh", theme.ViewRefreshIcon(), func() {
 		v.refreshSessionDropdown()
 		v.RefreshQuery()
 	})
+	refreshBtn.Importance = widget.HighImportance
 
-	topRow := container.NewHBox(
-		v.liveTailCheck,
-		v.hideBotsCheck,
-		v.showSummaryCheck,
-		widget.NewSeparator(),
-		newFilterFieldLabel("Date Range:"),
+	sessionControls := container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, newBorderedControl(v.multiSessionBtn)), newBorderedControl(v.sessionSel))
+
+	searchFields := container.NewGridWithColumns(2,
+		newPaddingBox(0, 0, 8, 0, container.NewBorder(nil, nil, newFixedFilterLabel(76, "User / ID:"), nil, v.userSearchEntry)),
+		container.NewBorder(nil, nil, newFixedFilterLabel(74, "Message:"), nil, v.textSearchEntry),
+	)
+	row1 := container.NewBorder(
+		nil,
+		nil,
+		nil,
+		newPaddingBox(8, 0, 0, 0, container.NewHBox(clearAllBtn, newPaddingBox(6, 0, 0, 0, refreshBtn))),
+		searchFields,
+	)
+
+	row2 := container.NewGridWithColumns(4,
+		newPaddingBox(0, 0, 10, 0, container.NewBorder(nil, nil, newFixedFilterLabel(72, "Session:"), nil, sessionControls)),
+		newPaddingBox(0, 0, 10, 0, container.NewBorder(nil, nil, newFixedFilterLabel(76, "Platform:"), nil, newBorderedControl(v.platformSel))),
+		newPaddingBox(0, 0, 10, 0, container.NewBorder(nil, nil, newFixedFilterLabel(92, "Event Type:"), nil, newBorderedControl(v.eventTypeSel))),
+		container.NewBorder(nil, nil, newFixedFilterLabel(90, "TTS Status:"), nil, newBorderedControl(v.outcomeSel)),
+	)
+
+	dateControls := container.NewHBox(
+		newFixedFilterLabel(52, "Date:"),
 		newBorderedControl(v.datePresetSel),
-		newBorderedControl(v.fromDateBtn),
-		newBorderedControl(v.toDateBtn),
-		clearAllBtn,
-		refreshBtn,
+		newPaddingBox(6, 0, 0, 0, newBorderedControl(v.fromDateBtn)),
+		newPaddingBox(6, 0, 0, 0, newBorderedControl(v.toDateBtn)),
 	)
 
-	sessionControls := container.NewBorder(nil, nil, nil, newBorderedControl(v.multiSessionBtn), newBorderedControl(v.sessionSel))
-
-	midRow := container.NewGridWithColumns(4,
-		container.NewBorder(nil, nil, newFilterFieldLabel("Session:"), nil, sessionControls),
-		container.NewBorder(nil, nil, newFilterFieldLabel("Platform:"), nil, newBorderedControl(v.platformSel)),
-		container.NewBorder(nil, nil, newFilterFieldLabel("Type:"), nil, newBorderedControl(v.eventTypeSel)),
-		container.NewBorder(nil, nil, newFilterFieldLabel("Status:"), nil, newBorderedControl(v.outcomeSel)),
+	row3 := container.NewBorder(
+		nil,
+		nil,
+		container.NewHBox(v.hideBotsCheck, v.showSummaryCheck, v.liveTailCheck, newPaddingBox(18, 0, 0, 0, dateControls)),
+		nil,
 	)
 
-	searchRow := container.NewGridWithColumns(2,
-		container.NewBorder(nil, nil, newFilterFieldLabel("User / ID:"), nil, v.userSearchEntry),
-		container.NewBorder(nil, nil, newFilterFieldLabel("Message:"), nil, v.textSearchEntry),
-	)
-
-	drawerBg := canvas.NewRectangle(colorSlateSurface)
-	bottomBorder := canvas.NewRectangle(colorSlateBorder)
-	bottomBorder.SetMinSize(fyne.NewSize(1, 1))
-	return container.NewStack(
-		drawerBg,
-		container.NewBorder(nil, bottomBorder, nil, nil, container.NewPadded(container.NewVBox(topRow, midRow, searchRow))),
-	)
+	return NewRowCard(row1), container.NewStack(NewSubgroupBox(container.NewVBox(
+		row2,
+		newPaddingBox(0, 4, 0, 0, row3),
+	)))
 }
 
 func (v *LogsView) refreshSessionDropdown() {
@@ -1443,9 +1547,9 @@ func (v *LogsView) SetSelectedSessions(ids []int64) {
 
 	if v.multiSessionBtn != nil {
 		if len(clean) > 1 {
-			v.multiSessionBtn.SetText(fmt.Sprintf("☑ (%d)", len(clean)))
+			v.multiSessionBtn.SetText(fmt.Sprintf("Multi (%d)", len(clean)))
 		} else {
-			v.multiSessionBtn.SetText("☑")
+			v.multiSessionBtn.SetText("Multi")
 		}
 	}
 	v.refreshSessionDropdown()
@@ -1562,15 +1666,15 @@ func (v *LogsView) resolveSessionID(selectedID int64) int64 {
 }
 
 func (v *LogsView) buildPaginationBar() *fyne.Container {
-	v.filterToggleBtn = widget.NewButton("▾ Filters & Live Tail", func() {
+	v.filterToggleBtn = widget.NewButton("▸ Filters", func() {
 		v.filtersExpanded = !v.filtersExpanded
 		if v.filtersExpanded {
-			v.filterToggleBtn.SetText("▾ Filters & Live Tail")
+			v.filterToggleBtn.SetText("▾ Filters")
 			if v.filterDrawer != nil {
 				v.filterDrawer.Show()
 			}
 		} else {
-			v.filterToggleBtn.SetText("▸ Filters & Live Tail")
+			v.filterToggleBtn.SetText("▸ Filters")
 			if v.filterDrawer != nil {
 				v.filterDrawer.Hide()
 			}
@@ -1578,7 +1682,7 @@ func (v *LogsView) buildPaginationBar() *fyne.Container {
 	})
 
 	v.summaryLabel = widget.NewLabelWithStyle("0 matching events", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	v.hoverInfoLabel = v.newHoverCellLabel("", "", fyne.TextStyle{Italic: true})
+	v.hoverInfoLabel = v.newHoverCellLabel(logsIconLegendText, "", fyne.TextStyle{})
 	v.hoverInfoLabel.Alignment = fyne.TextAlignCenter
 
 	v.prevPageBtn = widget.NewButtonWithIcon("Prev", theme.NavigateBackIcon(), func() {
@@ -1605,7 +1709,7 @@ func (v *LogsView) buildPaginationBar() *fyne.Container {
 
 	leftBox := container.NewHBox(v.filterToggleBtn, widget.NewSeparator(), v.summaryLabel)
 	navBox := container.NewHBox(v.prevPageBtn, v.nextPageBtn)
-	return container.NewBorder(nil, widget.NewSeparator(), leftBox, navBox, v.hoverInfoLabel)
+	return container.NewBorder(nil, widget.NewSeparator(), leftBox, navBox, container.NewThemeOverride(v.hoverInfoLabel, &mutedTextTheme{}))
 }
 
 func (v *LogsView) buildTableHeader() fyne.CanvasObject {
@@ -1619,11 +1723,10 @@ func (v *LogsView) buildTableHeader() fyne.CanvasObject {
 
 	cols := container.New(&logTableLayout{getWidth: v.currentTableWidth, getScale: v.chatScaleFactor},
 		colHdr("Time", fyne.TextAlignLeading),
-		colHdr("Svc", fyne.TextAlignCenter),
+		colHdr("Service", fyne.TextAlignCenter),
 		colHdr("User", fyne.TextAlignLeading),
 		colHdr("Message", fyne.TextAlignLeading),
 		colHdr("TTS Status", fyne.TextAlignCenter),
-		colHdr("Mod Controls", fyne.TextAlignCenter),
 	)
 
 	return container.NewStack(
@@ -1641,7 +1744,7 @@ func (v *LogsView) ResetFilters() {
 		v.sessionSel.SetSelected(sessionOptionAll)
 	}
 	if v.multiSessionBtn != nil {
-		v.multiSessionBtn.SetText("☑")
+		v.multiSessionBtn.SetText("Multi")
 	}
 	v.setDateRange(nil, nil)
 	if v.datePresetSel != nil {
@@ -2089,186 +2192,267 @@ func (v *LogsView) renderEntries() {
 		return
 	}
 
-	for {
-		v.mu.Lock()
-		if v.closed {
-			v.mu.Unlock()
-			return
-		}
-		v.renderDirty = false
-		v.renderCount++
-		entries := make([]eventlog.Entry, len(v.entries))
-		copy(entries, v.entries)
-		total := v.totalCount
-		page := v.currentPage
-		showSum := v.showSummary
-		summary := v.summary.Clone()
+	v.mu.Lock()
+	if v.closed {
 		v.mu.Unlock()
+		return
+	}
+	v.renderDirty = false
+	v.renderCount++
+	entries := make([]eventlog.Entry, len(v.entries))
+	copy(entries, v.entries)
+	total := v.totalCount
+	page := v.currentPage
+	showSum := v.showSummary
+	summary := v.summary.Clone()
+	v.mu.Unlock()
 
-		v.renderHeldQueueLocked()
+	v.renderHeldQueueLocked()
 
-		if v.summaryLabel != nil {
-			if total == 0 || len(entries) == 0 {
-				v.summaryLabel.SetText("0 matching events")
-			} else {
-				startIdx := page*logsPageSize + 1
-				endIdx := startIdx + len(entries) - 1
-				v.summaryLabel.SetText(fmt.Sprintf("Showing %d–%d of %d matching events", startIdx, endIdx, total))
+	if v.summaryLabel != nil {
+		if total == 0 || len(entries) == 0 {
+			v.summaryLabel.SetText("0 matching events")
+		} else {
+			startIdx := page*logsPageSize + 1
+			endIdx := startIdx + len(entries) - 1
+			v.summaryLabel.SetText(fmt.Sprintf("Showing %d–%d of %d matching events", startIdx, endIdx, total))
+		}
+	}
+
+	if v.summaryTotalsLabel != nil {
+		txt := formatSummaryTotals(summary)
+		if showSum && txt != "" {
+			v.summaryTotalsLabel.SetText(txt)
+			if v.summaryTotalsItemsBox != nil {
+				v.summaryTotalsItemsBox.Objects = v.buildSummaryTotalsObjects(summary)
+				v.summaryTotalsItemsBox.Refresh()
+			}
+			if v.summaryTotalsContainer != nil {
+				v.summaryTotalsContainer.Show()
+				v.summaryTotalsContainer.Refresh()
+			}
+		} else {
+			v.summaryTotalsLabel.SetText("")
+			if v.summaryTotalsItemsBox != nil {
+				v.summaryTotalsItemsBox.Objects = nil
+				v.summaryTotalsItemsBox.Refresh()
+			}
+			if v.summaryTotalsContainer != nil {
+				v.summaryTotalsContainer.Hide()
+				v.summaryTotalsContainer.Refresh()
 			}
 		}
+	}
 
-		if v.summaryTotalsLabel != nil {
-			txt := formatSummaryTotals(summary)
-			if showSum && txt != "" {
-				v.summaryTotalsLabel.SetText(txt)
-				if v.summaryTotalsItemsBox != nil {
-					v.summaryTotalsItemsBox.Objects = v.buildSummaryTotalsObjects(summary)
-					v.summaryTotalsItemsBox.Refresh()
-				}
-				if v.summaryTotalsContainer != nil {
-					v.summaryTotalsContainer.Show()
-					v.summaryTotalsContainer.Refresh()
-				}
-			} else {
-				v.summaryTotalsLabel.SetText("")
-				if v.summaryTotalsItemsBox != nil {
-					v.summaryTotalsItemsBox.Objects = nil
-					v.summaryTotalsItemsBox.Refresh()
-				}
-				if v.summaryTotalsContainer != nil {
-					v.summaryTotalsContainer.Hide()
-					v.summaryTotalsContainer.Refresh()
-				}
-			}
-		}
-
-		if v.prevPageBtn != nil {
+	singlePage := page == 0 && total <= logsPageSize
+	if v.prevPageBtn != nil {
+		if singlePage {
+			v.prevPageBtn.Hide()
+		} else {
+			v.prevPageBtn.Show()
 			if page > 0 {
 				v.prevPageBtn.Enable()
 			} else {
 				v.prevPageBtn.Disable()
 			}
 		}
-		if v.nextPageBtn != nil {
+	}
+	if v.nextPageBtn != nil {
+		if singlePage {
+			v.nextPageBtn.Hide()
+		} else {
+			v.nextPageBtn.Show()
 			if (page+1)*logsPageSize < total {
 				v.nextPageBtn.Enable()
 			} else {
 				v.nextPageBtn.Disable()
 			}
 		}
+	}
 
+	v.mu.Lock()
+	if v.rowCache == nil {
+		v.rowCache = make(map[string]*cachedLogRow)
+	}
+	v.mu.Unlock()
+
+	newObjects := make([]fyne.CanvasObject, 0, len(entries)+10)
+	activeIDs := make(map[string]bool, len(entries))
+
+	if len(entries) == 0 {
 		v.mu.Lock()
-		if v.rowCache == nil {
-			v.rowCache = make(map[string]*cachedLogRow)
+		clearedRows := make([]*cachedLogRow, 0, len(v.rowCache))
+		for _, r := range v.rowCache {
+			clearedRows = append(clearedRows, r)
 		}
+		clear(v.rowCache)
 		v.mu.Unlock()
+		for _, r := range clearedRows {
+			r.setEmotesOnScreen(false)
+		}
+		newObjects = append(newObjects, widget.NewLabelWithStyle("No matching log entries found.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}))
+	} else {
+		lastDateKey := ""
+		for i, entry := range entries {
+			activeIDs[entry.ID] = true
+			localTime := entry.CreatedAt.Local()
+			dateKey := localTime.Format("2006-01-02")
+			if dateKey != lastDateKey {
+				lastDateKey = dateKey
+				newObjects = append(newObjects, v.buildDateSeparatorRow(localTime))
+			}
 
-		newObjects := make([]fyne.CanvasObject, 0, len(entries)+10)
-		activeIDs := make(map[string]bool, len(entries))
+			var targetBg color.Color = colorObsidianSlate
+			if i%2 == 1 {
+				targetBg = color.NRGBA{R: 0x15, G: 0x20, B: 0x33, A: 0xFF}
+			}
 
-		if len(entries) == 0 {
 			v.mu.Lock()
-			clearedRows := make([]*cachedLogRow, 0, len(v.rowCache))
-			for _, r := range v.rowCache {
-				clearedRows = append(clearedRows, r)
-			}
-			clear(v.rowCache)
+			cached, ok := v.rowCache[entry.ID]
 			v.mu.Unlock()
-			for _, r := range clearedRows {
-				r.setEmotesOnScreen(false)
-			}
-			newObjects = append(newObjects, widget.NewLabelWithStyle("No matching log entries found.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}))
-		} else {
-			lastDateKey := ""
-			for i, entry := range entries {
-				activeIDs[entry.ID] = true
-				localTime := entry.CreatedAt.Local()
-				dateKey := localTime.Format("2006-01-02")
-				if dateKey != lastDateKey {
-					lastDateKey = dateKey
-					newObjects = append(newObjects, v.buildDateSeparatorRow(localTime))
-				}
 
-				var targetBg color.Color = colorObsidianSlate
-				if i%2 == 1 {
-					targetBg = color.NRGBA{R: 0x15, G: 0x20, B: 0x33, A: 0xFF}
-				}
-
-				v.mu.Lock()
-				cached, ok := v.rowCache[entry.ID]
-				v.mu.Unlock()
-
-				var rowObj fyne.CanvasObject
-				if ok && cached != nil && cached.root != nil {
-					// In-place update of TTS status icon if outcome changed
-					if cached.entry.Spoken != entry.Spoken || cached.entry.Outcome != entry.Outcome || cached.entry.OutcomeDetail != entry.OutcomeDetail || cached.entry.Speed != entry.Speed {
-						cached.entry = entry
-						if cached.rowCols != nil && len(cached.rowCols.Objects) > 4 {
-							ttsCell := v.ttsStatusIcons(entry)
-							cached.ttsStatusCell = ttsCell
-							cached.rowCols.Objects[4] = ttsCell
-							if cached.rowLayout != nil {
-								cached.rowLayout.Invalidate()
-							}
-							cached.rowCols.Refresh()
+			var rowObj fyne.CanvasObject
+			if ok && cached != nil && cached.root != nil {
+				// In-place update of TTS status icon if outcome changed
+				if cached.entry.Spoken != entry.Spoken || cached.entry.Outcome != entry.Outcome || cached.entry.OutcomeDetail != entry.OutcomeDetail || cached.entry.Speed != entry.Speed {
+					cached.entry = entry
+					if cached.rowCols != nil && len(cached.rowCols.Objects) > 4 {
+						ttsCell := v.ttsStatusIcons(entry)
+						cached.ttsStatusCell = ttsCell
+						cached.rowCols.Objects[4] = ttsCell
+						if cached.rowLayout != nil {
+							cached.rowLayout.Invalidate()
 						}
+						cached.rowCols.Refresh()
 					}
-					// Update alternating background if needed
-					if cached.rowBg != nil && cached.rowBg.FillColor != targetBg {
-						cached.rowBg.FillColor = targetBg
-						cached.rowBg.Refresh()
-					}
-					rowObj = cached.root
-				} else {
-					var ref *cachedLogRow
-					rowObj, ref = v.buildLogRowWithRef(i, entry)
-					v.mu.Lock()
-					v.rowCache[entry.ID] = ref
-					v.mu.Unlock()
 				}
-				newObjects = append(newObjects, rowObj)
-			}
-
-			// Prune dead rows from cache
-			v.mu.Lock()
-			var prunedRows []*cachedLogRow
-			for id, r := range v.rowCache {
-				if !activeIDs[id] {
-					prunedRows = append(prunedRows, r)
-					delete(v.rowCache, id)
+				// Update alternating background if needed
+				if cached.rowBg != nil && cached.rowBg.FillColor != targetBg {
+					cached.rowBg.FillColor = targetBg
+					cached.rowBg.Refresh()
 				}
+				rowObj = cached.root
+			} else {
+				var ref *cachedLogRow
+				rowObj, ref = v.buildLogRowWithRef(i, entry)
+				v.mu.Lock()
+				v.rowCache[entry.ID] = ref
+				v.mu.Unlock()
 			}
-			v.mu.Unlock()
-			for _, r := range prunedRows {
-				r.setEmotesOnScreen(false)
-			}
+			newObjects = append(newObjects, rowObj)
 		}
 
-		v.listBox.Objects = newObjects
-		v.listBox.Refresh()
-		v.updateVisibleEmotes()
-
+		// Prune dead rows from cache
 		v.mu.Lock()
-		stillDirty := v.renderDirty && v.tabActive && !v.closed
-		v.mu.Unlock()
-		if !stillDirty {
-			break
+		var prunedRows []*cachedLogRow
+		for id, r := range v.rowCache {
+			if !activeIDs[id] {
+				prunedRows = append(prunedRows, r)
+				delete(v.rowCache, id)
+			}
 		}
+		v.mu.Unlock()
+		for _, r := range prunedRows {
+			r.setEmotesOnScreen(false)
+		}
+	}
+
+	v.listBox.Objects = newObjects
+	v.listBox.Refresh()
+	v.updateVisibleEmotes()
+
+	v.mu.Lock()
+	stillDirty := v.renderDirty && v.tabActive && !v.closed
+	v.mu.Unlock()
+	if stillDirty {
+		v.scheduleLiveRender()
 	}
 }
 
 func (v *LogsView) buildDateSeparatorRow(t time.Time) fyne.CanvasObject {
 	sepBg := canvas.NewRectangle(color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xFF})
-	accentLine := canvas.NewRectangle(colorSkyBlueDim)
+	accentLine := canvas.NewRectangle(colorRowBorder)
 	accentLine.SetMinSize(fyne.NewSize(1, 1))
 
-	dateStr := fmt.Sprintf("📅  %s  —  %s", t.Format("2006-01-02"), t.Format("Monday, January 2, 2006"))
-	lbl := v.newHoverCellLabel(dateStr, "", fyne.TextStyle{Bold: true})
+	dateStr := t.Format("Monday, January 2, 2006")
+	lbl := v.newHoverCellLabel(dateStr, t.Format("2006-01-02"), fyne.TextStyle{Bold: true})
+	lbl.fullWidth = true
 
 	return container.NewStack(
 		sepBg,
 		container.NewBorder(nil, accentLine, nil, nil, lbl),
 	)
+}
+
+func logAlertAccentColor(kind string) (color.Color, color.Color) {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "cheer", "gift", "bits_powerup", "giftsub":
+		return color.NRGBA{R: 0x22, G: 0x1F, B: 0x14, A: 0xFF}, colorWarningAmber
+	case "superchat", "super_chat", "supersticker", "super_sticker", "charity_donation":
+		return color.NRGBA{R: 0x0E, G: 0x26, B: 0x1D, A: 0xFF}, colorSuccessGreen
+	case "sub", "resub", "raid", "redemption", "follow":
+		return color.NRGBA{R: 0x13, G: 0x24, B: 0x3B, A: 0xFF}, colorSkyBlue
+	default:
+		return nil, nil
+	}
+}
+
+func logAlertBadge(kind string) (string, badgeTone) {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "gift":
+		return "GIFT", badgeAmber
+	case "cheer", "bits_powerup", "bits_badge_tier":
+		return "CHEER", badgeAmber
+	case "superchat", "super_chat", "supersticker", "super_sticker", "charity_donation":
+		return "SUPER CHAT", badgeEmerald
+	case "sub", "resub", "giftsub", "gift_sub", "membership", "gift_membership":
+		return "SUB", badgeSky
+	case "raid":
+		return "RAID", badgeSky
+	case "follow":
+		return "FOLLOW", badgeSlate
+	default:
+		return "", badgeSlate
+	}
+}
+
+// SetActiveSpeakingID highlights the currently speaking entry row with an active Speaking status pill
+// and restores any previous active row's resting TTS status in place.
+func (v *LogsView) SetActiveSpeakingID(entryID string) {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	prevID := v.activeSpeakingID
+	if prevID == entryID {
+		v.mu.Unlock()
+		return
+	}
+	v.activeSpeakingID = entryID
+	var toRefresh []*cachedLogRow
+	if prevID != "" {
+		if r := v.rowCache[prevID]; r != nil {
+			toRefresh = append(toRefresh, r)
+		}
+	}
+	if entryID != "" {
+		if r := v.rowCache[entryID]; r != nil {
+			toRefresh = append(toRefresh, r)
+		}
+	}
+	v.mu.Unlock()
+
+	for _, r := range toRefresh {
+		if r.rowCols != nil && len(r.rowCols.Objects) > 4 {
+			ttsCell := v.ttsStatusIcons(r.entry)
+			r.ttsStatusCell = ttsCell
+			r.rowCols.Objects[4] = ttsCell
+			if r.rowLayout != nil {
+				r.rowLayout.Invalidate()
+			}
+			r.rowCols.Refresh()
+		}
+	}
 }
 
 func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.CanvasObject, *cachedLogRow) {
@@ -2280,11 +2464,13 @@ func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.Canvas
 	timeTip := fmt.Sprintf("Time: %s Local (%s UTC)",
 		e.CreatedAt.Local().Format("2006-01-02 15:04:05"),
 		e.CreatedAt.UTC().Format("2006-01-02 15:04:05"))
-	timeCell := v.newTimeCellLabel(localTS, timeTip)
+	timeCell := newPaddingBox(6, 0, 0, 0, container.NewThemeOverride(v.newTimeCellLabel(localTS, timeTip), &timeMutedTheme{}))
 
-	// [1] Service icon column
+	// [1] Service icon column (top-aligned for multi-line rows)
 	platRes, platTip := entryPlatformIconAndTip(e)
-	svcCell := v.newHoverIcon(platRes, iconSz, platTip, nil)
+	topPad := canvas.NewRectangle(color.Transparent)
+	topPad.SetMinSize(fyne.NewSize(1, 4*s))
+	svcCell := container.NewVBox(topPad, container.NewCenter(v.newHoverIcon(platRes, iconSz, platTip, nil)))
 
 	// [2] User & Role/Tag icons column
 	displayName := e.DisplayName
@@ -2322,38 +2508,35 @@ func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.Canvas
 	if uName == "" {
 		uName = e.DisplayName
 	}
-	profURL := platform.ProfileURL(e.Platform, uName, e.UserID)
 	var onUserTap func()
-	if profURL != "" {
-		userTip += " • Click to open profile in browser: " + profURL
+	if uName != "" && e.Kind != "moderation" {
+		userTip += " • Click for recent chat, profile & moderation"
+		entryCopy := e
 		onUserTap = func() {
-			if u, err := url.Parse(profURL); err == nil {
-				if appInst := fyne.CurrentApp(); appInst != nil {
-					_ = appInst.OpenURL(u)
-				}
-			}
+			v.showUserModerationModal(entryCopy)
 		}
 	}
 
 	roleIcons := v.userRoleIcons(e)
-	userNameLabel := v.newClickableHoverCellLabel(displayName, userTip, fyne.TextStyle{}, onUserTap)
+
+	// [3] Message column (expanding flex, word-wrapped with inline emote support and translation toggle)
+	msgCell := v.buildMessageCell(e, s)
+
+	// [4] Self-explanatory TTS Status column
+	ttsStatusCell := v.ttsStatusIcons(e)
+
+	userNameLabel := v.newClickableWrappedUserLabel(displayName, userTip, fyne.TextStyle{Bold: true}, onUserTap)
+	var userTextObj fyne.CanvasObject = userNameLabel
+	if onUserTap != nil {
+		userTextObj = container.NewThemeOverride(userNameLabel, &linkUserTheme{})
+	}
 	var userCell fyne.CanvasObject
 	if len(roleIcons) > 0 {
 		iconBox := container.NewHBox(roleIcons...)
-		userCell = container.NewBorder(nil, nil, iconBox, nil, userNameLabel)
+		userCell = container.New(&userBadgeCellLayout{scale: s}, userTextObj, iconBox)
 	} else {
-		userCell = userNameLabel
+		userCell = userTextObj
 	}
-
-	// [3] Message column (expanding flex, word-wrapped with inline emote support and 文A translation toggle)
-	msgCell := v.buildMessageCell(e, s)
-
-	// [4] Collapsed TTS Status icon column ([Filter] [Spoken] [Voice])
-	ttsStatusCell := v.ttsStatusIcons(e)
-
-	// [5] Moderation Controls icon column ([Delete] [Timeout] [Ban] [Mute TTS])
-	modControlsCell := v.modControlIcons(e)
-
 	rowLayout := &logTableLayout{getWidth: v.currentTableWidth, getScale: v.chatScaleFactor}
 	rowCols := container.New(rowLayout,
 		timeCell,
@@ -2361,21 +2544,30 @@ func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.Canvas
 		userCell,
 		msgCell,
 		ttsStatusCell,
-		modControlsCell,
 	)
+	var rowBody fyne.CanvasObject = rowCols
 
 	var bgColor color.Color = colorObsidianSlate
 	if rowIdx%2 == 1 {
 		bgColor = color.NRGBA{R: 0x15, G: 0x20, B: 0x33, A: 0xFF}
 	}
+	var accentOverlay fyne.CanvasObject
+	if alertTint, accentCol := logAlertAccentColor(e.Kind); alertTint != nil {
+		bgColor = alertTint
+		leftAccent := canvas.NewRectangle(accentCol)
+		leftAccent.SetMinSize(fyne.NewSize(3, 1))
+		accentOverlay = container.NewBorder(nil, nil, leftAccent, nil, nil)
+	}
 	rowBg := canvas.NewRectangle(bgColor)
 	divider := canvas.NewRectangle(color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xFF})
 	divider.SetMinSize(fyne.NewSize(1, 1))
 
-	root := container.NewStack(
-		rowBg,
-		container.NewBorder(nil, divider, nil, nil, rowCols),
-	)
+	stackObjs := []fyne.CanvasObject{rowBg}
+	if accentOverlay != nil {
+		stackObjs = append(stackObjs, accentOverlay)
+	}
+	stackObjs = append(stackObjs, container.NewBorder(nil, divider, nil, nil, rowBody))
+	root := container.NewStack(stackObjs...)
 
 	cached := &cachedLogRow{
 		entry:         e,
@@ -2437,7 +2629,14 @@ func (v *LogsView) updateVisibleEmotes() {
 }
 
 func (v *LogsView) buildMessageCell(e eventlog.Entry, s float32) fyne.CanvasObject {
+	var leadingPills []fyne.CanvasObject
+	if alertLabel, alertTone := logAlertBadge(e.Kind); alertLabel != "" {
+		leadingPills = append(leadingPills, NewBadgePill(alertLabel, alertTone))
+	}
+
 	hasTranslation := strings.TrimSpace(e.TranslatedText) != ""
+	var textBody fyne.CanvasObject
+
 	if !hasTranslation {
 		msgTip := ""
 		if e.SpokenText != "" && !strings.EqualFold(e.SpokenText, e.RawText) {
@@ -2446,61 +2645,67 @@ func (v *LogsView) buildMessageCell(e eventlog.Entry, s float32) fyne.CanvasObje
 		if len(e.Emotes) > 0 {
 			ec := newScaledEmoteMessageCell(v.emoteCache, s, v.showTooltipForObject)
 			ec.SetContent(e.Platform, e.RawText, e.Emotes, msgTip, "")
-			return ec
-		}
-		msgLine := strings.ReplaceAll(strings.TrimSpace(e.RawText), "\n", " ")
-		if msgLine == "" {
-			msgLine = fmt.Sprintf("(%s event)", e.Kind)
-		}
-		return v.newWrappedCellLabel(msgLine, msgTip, fyne.TextStyle{})
-	}
-
-	v.mu.Lock()
-	if v.showOriginalByID == nil {
-		v.showOriginalByID = make(map[string]bool)
-	}
-	showOrig := v.showOriginalByID[e.ID]
-	v.mu.Unlock()
-
-	srcLang := e.SourceLang
-	if srcLang == "" {
-		srcLang = "auto"
-	}
-	langName := translate.LanguageName(srcLang)
-	targetLang := "en"
-	if v.session != nil && v.session.Config() != nil {
-		targetLang = config.NormalizeTranslationTargetLang(v.session.Config().Translation.TargetLang)
-	}
-
-	iconSz := fyne.NewSize(20*s, 20*s)
-	entryID := e.ID
-	entryCopy := e
-	toggleTap := func() {
-		v.ToggleEntryTranslationView(entryID, entryCopy)
-	}
-
-	var toggleIcon *hoverIconWidget
-	var textBody fyne.CanvasObject
-
-	if showOrig {
-		tip := fmt.Sprintf("Showing original %s (%s) • Click 文A to show translation: %s", langName, srcLang, e.TranslatedText)
-		toggleIcon = v.newHoverIcon(resLogTranslatedOriginal, iconSz, tip, toggleTap)
-		if len(e.Emotes) > 0 {
-			ec := newScaledEmoteMessageCell(v.emoteCache, s, v.showTooltipForObject)
-			ec.SetContent(e.Platform, e.RawText, e.Emotes, tip, "")
 			textBody = ec
 		} else {
-			origLine := strings.ReplaceAll(strings.TrimSpace(e.RawText), "\n", " ")
-			textBody = v.newWrappedCellLabel(origLine, tip, fyne.TextStyle{})
+			msgLine := strings.ReplaceAll(strings.TrimSpace(e.RawText), "\n", " ")
+			if msgLine == "" {
+				msgLine = fmt.Sprintf("(%s event)", e.Kind)
+			}
+			textBody = v.newWrappedCellLabel(msgLine, msgTip, fyne.TextStyle{})
 		}
 	} else {
-		tip := fmt.Sprintf("Translated from %s (%s → %s) • Click 文A to show original: %s", langName, srcLang, targetLang, e.RawText)
-		toggleIcon = v.newHoverIcon(resLogTranslated, iconSz, tip, toggleTap)
-		transLine := strings.ReplaceAll(strings.TrimSpace(e.TranslatedText), "\n", " ")
-		textBody = v.newWrappedCellLabel(transLine, tip, fyne.TextStyle{Italic: true})
+		v.mu.Lock()
+		if v.showOriginalByID == nil {
+			v.showOriginalByID = make(map[string]bool)
+		}
+		showOrig := v.showOriginalByID[e.ID]
+		v.mu.Unlock()
+
+		srcLang := e.SourceLang
+		if srcLang == "" {
+			srcLang = "auto"
+		}
+		langName := translate.LanguageName(srcLang)
+		targetLang := "en"
+		if v.session != nil && v.session.Config() != nil {
+			targetLang = config.NormalizeTranslationTargetLang(v.session.Config().Translation.TargetLang)
+		}
+
+		entryID := e.ID
+		entryCopy := e
+		toggleTap := func() {
+			v.ToggleEntryTranslationView(entryID, entryCopy)
+		}
+
+		if showOrig {
+			tip := fmt.Sprintf("Showing original %s (%s) • Click to show translation: %s", langName, srcLang, e.TranslatedText)
+			leadingPills = append(leadingPills, v.newHoverStatusPill("Original", badgeSlate, tip, toggleTap))
+			if len(e.Emotes) > 0 {
+				ec := newScaledEmoteMessageCell(v.emoteCache, s, v.showTooltipForObject)
+				ec.SetContent(e.Platform, e.RawText, e.Emotes, tip, "")
+				textBody = ec
+			} else {
+				origLine := strings.ReplaceAll(strings.TrimSpace(e.RawText), "\n", " ")
+				textBody = v.newWrappedCellLabel(origLine, tip, fyne.TextStyle{})
+			}
+		} else {
+			tip := fmt.Sprintf("Translated from %s (%s → %s) • Click to show original: %s", langName, srcLang, targetLang, e.RawText)
+			transTag := "⇄ Translated"
+			if srcLang != "" && !strings.EqualFold(srcLang, "auto") {
+				transTag = fmt.Sprintf("⇄ %s→%s", strings.ToUpper(srcLang), strings.ToUpper(targetLang))
+			}
+			leadingPills = append(leadingPills, v.newHoverStatusPill(transTag, badgeSlate, tip, toggleTap))
+			transLine := strings.ReplaceAll(strings.TrimSpace(e.TranslatedText), "\n", " ")
+			textBody = v.newWrappedCellLabel(transLine, tip, fyne.TextStyle{Italic: true})
+		}
 	}
 
-	return container.NewBorder(nil, nil, container.NewCenter(toggleIcon), nil, textBody)
+	if len(leadingPills) > 0 {
+		padL := theme.InnerPadding() * s
+		pillSlot := newPaddingBox(padL, 3*s, 2*s, 0, container.NewVBox(container.NewHBox(leadingPills...)))
+		return container.NewBorder(nil, nil, pillSlot, nil, textBody)
+	}
+	return textBody
 }
 
 // ToggleEntryTranslationView flips a translated log row between italicized translated text and original text.

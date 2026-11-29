@@ -33,9 +33,11 @@ type OverlayStyleConfig struct {
 	TTSPosition        string                     `json:"tts_position"`
 	CustomCSS          string                     `json:"custom_css"`
 	StyleJSON          string                     `json:"style_json,omitempty"`
-	SubtitlesCustomCSS string                     `json:"subtitles_custom_css,omitempty"`
-	SubtitlesStyleJSON string                     `json:"subtitles_style_json,omitempty"`
-	UnifiedWidth       int                        `json:"unified_width,omitempty"`
+	SubtitlesCustomCSS   string                     `json:"subtitles_custom_css,omitempty"`
+	SubtitlesStyleJSON   string                     `json:"subtitles_style_json,omitempty"`
+	SubtitlesPartialMode string                     `json:"subtitles_partial_mode,omitempty"`
+	OverlayRev           string                     `json:"overlay_rev,omitempty"`
+	UnifiedWidth         int                        `json:"unified_width,omitempty"`
 	UnifiedHeight      int                        `json:"unified_height,omitempty"`
 	UnifiedLayoutJSON  string                     `json:"unified_layout_json,omitempty"`
 	PluginWidgets      []PluginOverlayWidget      `json:"plugin_widgets,omitempty"`
@@ -187,19 +189,25 @@ func ResolveHostThemeVars(styleJSON string) map[string]string {
 	}
 
 	borderVal := "transparent"
+	borderWidth := "0px"
+	shadowVal := "none"
 	if showBorders {
 		borderVal = hexToRGBA(borderColor, 65)
+		borderWidth = "1px"
+		shadowVal = "0 12px 32px rgba(0, 0, 0, 0.55)"
 	}
 	return map[string]string{
-		"--tc-bg":         hexToRGBA(bgColor, bgOpacity),
-		"--tc-bg-solid":   bgColor,
-		"--tc-bg-opacity": fmt.Sprintf("%.2f", bgOpacity/100.0),
-		"--tc-border":     borderVal,
-		"--tc-accent":     nameColor,
-		"--tc-text":       textColor,
-		"--tc-muted":      "#94A3B8",
-		"--tc-radius":     fmt.Sprintf("%dpx", int(cardRadius)),
-		"--tc-font-scale": fmt.Sprintf("%.2f", fontScale/100.0),
+		"--tc-bg":           hexToRGBA(bgColor, bgOpacity),
+		"--tc-bg-solid":     bgColor,
+		"--tc-bg-opacity":   fmt.Sprintf("%.2f", bgOpacity/100.0),
+		"--tc-border":       borderVal,
+		"--tc-border-width": borderWidth,
+		"--tc-shadow":       shadowVal,
+		"--tc-accent":       nameColor,
+		"--tc-text":         textColor,
+		"--tc-muted":        "#94A3B8",
+		"--tc-radius":       fmt.Sprintf("%dpx", int(cardRadius)),
+		"--tc-font-scale":   fmt.Sprintf("%.2f", fontScale/100.0),
 	}
 }
 
@@ -230,8 +238,12 @@ func (s *Server) populateOverlayStyleMeta(cfg *OverlayStyleConfig) {
 		if len(snap.TargetLanguages) > 0 {
 			cfg.TargetLanguages = snap.TargetLanguages
 		}
+		if snap.PartialMode != "" {
+			cfg.SubtitlesPartialMode = snap.PartialMode
+		}
 	}
 	cfg.HostTheme = ResolveHostThemeVars(cfg.StyleJSON)
+	cfg.OverlayRev = OverlayRevision()
 	if pwProv, ok := s.ctrl.(PluginOverlayWidgetProvider); ok && pwProv != nil {
 		cfg.PluginWidgets = pwProv.ListPluginOverlayWidgets()
 	}
@@ -453,6 +465,61 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 			}
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
 			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.hasAnyOverlayEnabled() {
+		http.Error(w, "OBS Overlays are disabled in TownCrier Settings", http.StatusNotFound)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, ": connected\n\n")
+	flusher.Flush()
+
+	evCh := make(chan OverlayStreamEvent, 64)
+	subID := s.addOverlayStreamChan(evCh)
+	defer s.removeOverlayStreamChan(subID)
+
+	keepAlive := time.NewTicker(15 * time.Second)
+	defer keepAlive.Stop()
+
+	ctx := r.Context()
+	stopCh := s.stopChan()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stopCh:
+			return
+		case <-keepAlive.C:
+			if !s.hasAnyOverlayEnabled() {
+				return
+			}
+			_, _ = fmt.Fprintf(w, ": ping\n\n")
+			flusher.Flush()
+		case ev := <-evCh:
+			if !s.hasAnyOverlayEnabled() {
+				return
+			}
+			if ev.Kind == "reload" {
+				_, _ = fmt.Fprintf(w, "event: reload\ndata: {\"kind\":\"reload\"}\n\n")
+				flusher.Flush()
+			}
 		}
 	}
 }

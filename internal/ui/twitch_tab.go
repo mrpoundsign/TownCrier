@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
@@ -28,20 +29,26 @@ type TwitchTabView struct {
 	channelEntry        *ScrollPassEntry
 	channelRow          *fyne.Container
 	hintLabel           *widget.Label
+	statusDot           *canvas.Image
 	statusBadge         *widget.Label
+	oauthDot            *canvas.Image
 	oauthStatusLabel    *widget.Label
+	oauthBadgeSlot      *fyne.Container
 	connectBtn          *widget.Button
 	botScopeRow         *fyne.Container
 	botAccountStatusLbl *widget.Label
 	botConnectBtn       *widget.Button
 	enableCheck         *widget.Check
 	allChatCheck        *widget.Check
+	allChatHintWrap     fyne.CanvasObject
 	ignorePrefixCheck   *widget.Check
 	ignorePrefixEntry   *ScrollPassEntry
 	prefixCheck         *widget.Check
 	prefixEntry         *ScrollPassEntry
 	roleGatedCheck      *widget.Check
 	roleChecks          map[string]*widget.Check
+	roleBoxesWrap       fyne.CanvasObject
+	roleHintWrap        fyne.CanvasObject
 	paidOnlyCheck       *widget.Check
 	rewardEntry         *ScrollPassEntry
 	rewardOAuthHint     *widget.Label
@@ -52,11 +59,11 @@ type TwitchTabView struct {
 	redemptionTmplEntry *ScrollPassEntry
 	followOAuthHint     *widget.Label
 	overrides           *PlatformOverridesControl
-	connCard            *widget.Card
-	rulesCard           *widget.Card
-	settingsCard        *widget.Card
-	notifsCard          *widget.Card
-	overridesCard       *widget.Card
+	connCard            *SectionCard
+	rulesCard           *SectionCard
+	settingsCard        *SectionCard
+	notifsCard          *SectionCard
+	overridesCard       *SectionCard
 	panel               *sectionedPanel
 	notifChecks         []*widget.Check
 	notifEntries        []*ScrollPassEntry
@@ -108,20 +115,14 @@ func (v *TwitchTabView) Build() fyne.CanvasObject {
 	v.syncOAuthState()
 	v.SyncTTSState(v.ttsEnabled)
 
-	content := container.NewVBox(
-		v.connCard,
-		v.rulesCard,
-		v.settingsCard,
-		v.notifsCard,
-		v.overridesCard,
-	)
+	page1 := container.NewVBox(v.connCard, newPaddingBox(0, 6, 0, 0, v.rulesCard))
+	page2 := container.NewVBox(v.settingsCard, v.notifsCard)
+	page3 := container.NewVBox(v.overridesCard)
 
-	v.panel = newSectionedPanelVScroll(content, []panelSection{
-		{Label: "Connection", Target: v.connCard},
-		{Label: "Read Rules", Target: v.rulesCard},
-		{Label: "Twitch Settings", Target: v.settingsCard},
-		{Label: "Notifications", Target: v.notifsCard},
-		{Label: "Overrides", Target: v.overridesCard},
+	v.panel = newPagedSectionPanel([]panelSection{
+		{Label: "Connection & Read Rules", Target: page1},
+		{Label: "Features & Alerts", Target: page2},
+		{Label: "Voice & Filter Overrides", Target: page3},
 	})
 	return v.panel.Root()
 }
@@ -141,6 +142,13 @@ func (v *TwitchTabView) SyncFromConfig() {
 	}
 	if v.overrides != nil {
 		v.overrides.Refresh()
+	}
+	if v.allChatHintWrap != nil {
+		if v.allChatCheck != nil && v.allChatCheck.Checked {
+			v.allChatHintWrap.Show()
+		} else {
+			v.allChatHintWrap.Hide()
+		}
 	}
 	v.initializing = false
 	v.updateConnectionStatus(pCfg.Enabled, pCfg.AccountName)
@@ -193,16 +201,16 @@ func (v *TwitchTabView) UpdateStatus(status string, detail string) {
 		}
 		switch status {
 		case "connected", "live":
-			v.statusBadge.SetText("🟢 Live (" + detail + ")")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotGreen, "Live ("+detail+")")
 		case "waiting":
-			v.statusBadge.SetText("🟡 Connected to Chat (Waiting for Stream)...")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Connected to Chat (Waiting for Stream)...")
 		case "connecting":
-			v.statusBadge.SetText("🟡 Connecting (" + detail + ")...")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Connecting ("+detail+")...")
 		default:
 			if v.enableCheck != nil && v.enableCheck.Checked && v.channelEntry != nil && v.channelEntry.Text != "" {
-				v.statusBadge.SetText("🟡 Waiting for Stream (" + v.channelEntry.Text + ")...")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+v.channelEntry.Text+")...")
 			} else {
-				v.statusBadge.SetText("⚪ Disconnected")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disconnected")
 			}
 		}
 	})
@@ -249,15 +257,24 @@ func (v *TwitchTabView) syncOAuthState() {
 		}
 	}
 
+	if v.oauthBadgeSlot != nil {
+		if authed {
+			v.oauthBadgeSlot.Objects = []fyne.CanvasObject{NewBadgePill("OAuth Connected", badgeEmerald)}
+		} else {
+			v.oauthBadgeSlot.Objects = []fyne.CanvasObject{NewBadgePill("OAuth Not Connected", badgeAmber)}
+		}
+		v.oauthBadgeSlot.Refresh()
+	}
+
 	if v.oauthStatusLabel != nil {
 		if authed {
 			if login != "" {
-				v.oauthStatusLabel.SetText("🟢 Twitch OAuth: Connected (@" + login + ") — Full Helix API & EventSub WebSocket Mode active")
+				setStatusIndicator(v.oauthDot, v.oauthStatusLabel, resStatusDotGreen, "Twitch OAuth: Connected (@"+login+") — Full Helix API & EventSub WebSocket Mode active")
 			} else {
-				v.oauthStatusLabel.SetText("🟢 Twitch OAuth: Connected — Full Helix API & EventSub WebSocket Mode active")
+				setStatusIndicator(v.oauthDot, v.oauthStatusLabel, resStatusDotGreen, "Twitch OAuth: Connected — Full Helix API & EventSub WebSocket Mode active")
 			}
 		} else {
-			v.oauthStatusLabel.SetText("⚪ Twitch OAuth: Not Connected")
+			setStatusIndicator(v.oauthDot, v.oauthStatusLabel, resStatusDotSlate, "Helix API & EventSub inactive (public IRC chat active)")
 		}
 	}
 
@@ -274,12 +291,12 @@ func (v *TwitchTabView) syncOAuthState() {
 		if botAuthed {
 			_, botLogin, _ := v.session.TwitchBotOAuth().StoredUser()
 			if botLogin != "" {
-				v.botAccountStatusLbl.SetText("🤖 Secondary Bot Account: Connected (@" + botLogin + ")")
+				v.botAccountStatusLbl.SetText("Secondary Bot Account: Connected (@" + botLogin + ")")
 			} else {
-				v.botAccountStatusLbl.SetText("🤖 Secondary Bot Account: Connected")
+				v.botAccountStatusLbl.SetText("Secondary Bot Account: Connected")
 			}
 		} else {
-			v.botAccountStatusLbl.SetText("🤖 Secondary Bot Account: Not connected (optional — uses broadcaster account if unset)")
+			v.botAccountStatusLbl.SetText("Secondary Bot Account: Not connected (uses broadcaster account if unset)")
 		}
 		if v.botConnectBtn != nil {
 			if botAuthed {
@@ -359,9 +376,12 @@ func (v *TwitchTabView) syncOAuthState() {
 	}
 }
 
-func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Card {
-	v.statusBadge = widget.NewLabelWithStyle("⚪ Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	v.oauthStatusLabel = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCard {
+	v.statusDot = newStatusDotIcon(resStatusDotSlate)
+	v.statusBadge = widget.NewLabelWithStyle("Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	v.oauthDot = newStatusDotIcon(resStatusDotSlate)
+	v.oauthStatusLabel = widget.NewLabel("")
+	v.oauthBadgeSlot = container.NewHBox()
 
 	v.channelEntry = NewScrollPassEntry()
 	v.channelEntry.SetPlaceHolder("e.g. mrpoundsign")
@@ -404,12 +424,8 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.
 	})
 	v.connectBtn.Importance = widget.HighImportance
 
-	v.channelRow = container.NewBorder(nil, nil, widget.NewLabel("Channel Name:"), nil, v.channelEntry)
-	v.hintLabel = widget.NewLabelWithStyle(
-		"✓ Zero-Config Mode: Enter your Twitch channel name for public chat, Subs, Cheers & Raids, or connect OAuth to use official Helix API & EventSub WebSocket for everything (including Follows, Channel Points, Moderation & AutoMod).",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	v.channelRow = NewFormRow(125, "Channel Name:", container.NewHBox(container.New(&fixedWidthLayout{width: 340}, v.channelEntry))).(*fyne.Container)
+	v.hintLabel = widget.NewLabel("Enter your Twitch channel for zero-config public chat & alerts, or connect OAuth for Helix API & EventSub (Follows, Channel Points, AutoMod).")
 	v.hintLabel.Wrapping = fyne.TextWrapWord
 
 	if v.session != nil && v.session.TwitchOAuth() != nil {
@@ -427,12 +443,12 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.
 		v.startOAuthFlow()
 	})
 	grantScopesBtn.Importance = widget.HighImportance
-	scopeWarnLbl := widget.NewLabel("⚠️ Connected account is missing Twitch Bot write permissions (chat/announcements/clips/redemptions).")
+	scopeWarnLbl := widget.NewLabel("Connected account is missing Twitch Bot write permissions (chat/announcements/clips/redemptions).")
 	scopeWarnLbl.Wrapping = fyne.TextWrapWord
 	v.botScopeRow = container.NewBorder(nil, nil, nil, grantScopesBtn, scopeWarnLbl)
 	v.botScopeRow.Hide()
 
-	v.botAccountStatusLbl = widget.NewLabel("🤖 Secondary Bot Account: Not connected (optional — uses broadcaster account if unset)")
+	v.botAccountStatusLbl = widget.NewLabel("Secondary Bot Account: Not connected (uses broadcaster account if unset)")
 	v.botAccountStatusLbl.Wrapping = fyne.TextWrapWord
 	v.botConnectBtn = widget.NewButtonWithIcon("Connect Bot Account", theme.LoginIcon(), func() {
 		if v.session == nil || v.session.TwitchBotOAuth() == nil {
@@ -460,17 +476,27 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.
 		})
 	}
 
+	connOAuthRow := NewAccentRowCard(container.NewBorder(
+		nil, nil, nil, container.NewHBox(v.oauthBadgeSlot, container.NewCenter(v.connectBtn)),
+		container.NewVBox(
+			newStatusIndicatorRow(v.statusDot, v.statusBadge),
+			newStatusIndicatorRow(v.oauthDot, v.oauthStatusLabel),
+		),
+	), badgeSky)
+	botAcctRow := NewSubgroupBox(container.NewBorder(
+		nil, nil, nil, container.NewHBox(NewBadgePill("Optional", badgeSlate), container.NewCenter(v.botConnectBtn)),
+		newStatusIndicatorRow(newStatusDotIcon(resStatusDotSlate), v.botAccountStatusLbl),
+	))
 	cardContent := container.NewVBox(
 		v.enableCheck,
 		v.channelRow,
-		container.NewBorder(nil, nil, v.statusBadge, nil, v.connectBtn),
-		v.oauthStatusLabel,
+		connOAuthRow,
 		v.botScopeRow,
-		container.NewBorder(nil, nil, nil, v.botConnectBtn, v.botAccountStatusLbl),
-		v.hintLabel,
+		botAcctRow,
+		container.NewThemeOverride(v.hintLabel, &mutedTextTheme{}),
 	)
 
-	return widget.NewCard("Twitch Connection", "Auto-detects live broadcasts and reads chat & stream events", cardContent)
+	return NewSectionCard("Twitch Connection", "Auto-detects live broadcasts and reads chat & stream events", cardContent)
 }
 
 func (v *TwitchTabView) disconnectOAuth() {
@@ -547,7 +573,7 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 					app.Clipboard().SetContent(dResp.UserCode)
 				}
 				if parsed, parseErr := url.Parse(verifyURL); parseErr == nil {
-					_ = fyne.CurrentApp().OpenURL(parsed)
+					_ = openExternalURL(parsed)
 				}
 				waitLabel.SetText("✓ Code copied! Paste it on twitch.tv/activate and click Authorize.")
 			})
@@ -612,7 +638,7 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 	}()
 }
 
-func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionCard {
 	rr := pCfg.ReadRules
 
 	v.allChatCheck = widget.NewCheck("Read All Chat Messages", func(b bool) {
@@ -621,8 +647,24 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.C
 			p.ReadRules.AllChat = b
 			c.Platforms["twitch"] = p
 		})
+		if v.allChatHintWrap != nil {
+			if b {
+				v.allChatHintWrap.Show()
+			} else {
+				v.allChatHintWrap.Hide()
+			}
+		}
 	})
 	v.allChatCheck.SetChecked(rr.AllChat)
+
+	allChatHintLbl := widget.NewLabel("Reading all chat messages — uncheck above to restrict to prefix or paid events.")
+	allChatHintLbl.Wrapping = fyne.TextWrapWord
+	v.allChatHintWrap = indentLeft(22, container.NewThemeOverride(allChatHintLbl, &mutedTextTheme{}))
+	if rr.AllChat {
+		v.allChatHintWrap.Show()
+	} else {
+		v.allChatHintWrap.Hide()
+	}
 
 	v.prefixEntry = NewScrollPassEntry()
 	v.prefixEntry.SetPlaceHolder("!tts")
@@ -655,7 +697,34 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.C
 		}
 	})
 	v.prefixCheck.SetChecked(rr.PrefixOnly)
-	prefixRow := container.NewBorder(nil, nil, v.prefixCheck, nil, v.prefixEntry)
+	prefixRow := container.NewHBox(
+		v.prefixCheck,
+		newPaddingBox(8, 0, 0, 0, container.New(&fixedWidthLayout{width: 120}, v.prefixEntry)),
+	)
+
+	syncRoleBoxesVisibility := func(gated bool) {
+		for _, chk := range v.roleChecks {
+			if gated {
+				chk.Enable()
+			} else {
+				chk.Disable()
+			}
+		}
+		if v.roleBoxesWrap != nil {
+			if gated {
+				v.roleBoxesWrap.Show()
+			} else {
+				v.roleBoxesWrap.Hide()
+			}
+		}
+		if v.roleHintWrap != nil {
+			if gated {
+				v.roleHintWrap.Hide()
+			} else {
+				v.roleHintWrap.Show()
+			}
+		}
+	}
 
 	v.roleGatedCheck = widget.NewCheck("Role Gated (Only read messages from checked roles):", func(b bool) {
 		v.updateConfig(func(c *config.Config) {
@@ -663,13 +732,7 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.C
 			p.ReadRules.RoleGated = b
 			c.Platforms["twitch"] = p
 		})
-		for _, chk := range v.roleChecks {
-			if b {
-				chk.Enable()
-			} else {
-				chk.Disable()
-			}
-		}
+		syncRoleBoxesVisibility(b)
 	})
 	v.roleGatedCheck.SetChecked(rr.RoleGated)
 
@@ -693,8 +756,13 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.C
 		}
 		roleBoxes.Add(chk)
 	}
+	v.roleBoxesWrap = indentLeft(22, roleBoxes)
+	roleHintLbl := widget.NewLabel("Check Role Gated above to restrict TTS to selected chatter roles.")
+	roleHintLbl.Wrapping = fyne.TextWrapWord
+	v.roleHintWrap = indentLeft(22, container.NewThemeOverride(roleHintLbl, &mutedTextTheme{}))
+	syncRoleBoxesVisibility(rr.RoleGated)
 
-	v.paidOnlyCheck = widget.NewCheck("Paid Only (Only read Cheers, Subs, and Channel Point redemptions)", func(b bool) {
+	v.paidOnlyCheck = widget.NewCheck("Paid Only (Cheers, Subs & Redemptions)", func(b bool) {
 		v.updateConfig(func(c *config.Config) {
 			p := c.Platforms["twitch"]
 			p.ReadRules.PaidOnly = b
@@ -741,26 +809,42 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.C
 		}
 	})
 	v.ignorePrefixCheck.SetChecked(rr.IgnorePrefixes)
-	ignorePrefixRow := container.NewBorder(nil, nil, v.ignorePrefixCheck, nil, v.ignorePrefixEntry)
-
-	cardContent := container.NewVBox(
-		v.allChatCheck,
-		ignorePrefixRow,
-		prefixRow,
-		v.roleGatedCheck,
-		indentLeft(28, roleBoxes),
-		v.paidOnlyCheck,
+	ignorePrefixRow := container.NewHBox(
+		v.ignorePrefixCheck,
+		newPaddingBox(8, 0, 0, 0, container.New(&fixedWidthLayout{width: 100}, v.ignorePrefixEntry)),
 	)
 
-	return widget.NewCard("Read Rules", "Control which messages are spoken aloud", cardContent)
+	tightGroup := func(title string, body fyne.CanvasObject) fyne.CanvasObject {
+		hdr := canvas.NewText(strings.ToUpper(title), colorSkySoft)
+		hdr.TextStyle = fyne.TextStyle{Bold: true}
+		hdr.TextSize = 11.5
+		return NewSubgroupBox(container.NewVBox(hdr, body))
+	}
+
+	speakModesBox := tightGroup("Speak Modes", container.NewVBox(
+		v.allChatCheck,
+		prefixRow,
+		v.paidOnlyCheck,
+		v.allChatHintWrap,
+	))
+	filtersBox := tightGroup("Filters & Role Gating", container.NewVBox(
+		ignorePrefixRow,
+		v.roleGatedCheck,
+		v.roleBoxesWrap,
+	))
+
+	cardContent := container.NewGridWithColumns(
+		2,
+		newPaddingBox(0, 0, 5, 0, speakModesBox),
+		newPaddingBox(5, 0, 0, 0, filtersBox),
+	)
+
+	return NewSectionCard("Read Rules", "Control which messages are spoken aloud", cardContent)
 }
 
-func (v *TwitchTabView) buildTwitchSettingsCard(pCfg config.PlatformConfig) *widget.Card {
-	v.rewardOAuthHint = widget.NewLabelWithStyle(
-		"🔒 Channel Point redemptions require Twitch OAuth. Connect with Twitch OAuth above to enable this field.",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+func (v *TwitchTabView) buildTwitchSettingsCard(pCfg config.PlatformConfig) *SectionCard {
+	v.rewardOAuthHint = widget.NewLabel("Channel Point redemptions require Twitch OAuth. Connect with Twitch OAuth above to enable this field.")
+	v.rewardOAuthHint.Wrapping = fyne.TextWrapWord
 
 	v.rewardEntry = NewScrollPassEntry()
 	v.rewardEntry.SetPlaceHolder("Leave blank to speak all redemptions, or enter a Reward Title / ID")
@@ -784,15 +868,15 @@ func (v *TwitchTabView) buildTwitchSettingsCard(pCfg config.PlatformConfig) *wid
 	v.modCmdsCheck.SetChecked(pCfg.ModCommandsEnabled)
 
 	cardContent := container.NewVBox(
-		v.rewardOAuthHint,
+		container.NewThemeOverride(v.rewardOAuthHint, &mutedTextTheme{}),
 		rewardRow,
 		v.modCmdsCheck,
 	)
 
-	return widget.NewCard("Platform Features", "Twitch channel points and moderator commands", cardContent)
+	return NewSectionCard("Platform Features", "Twitch channel points and moderator commands", cardContent)
 }
 
-func (v *TwitchTabView) buildNotificationsCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *TwitchTabView) buildNotificationsCard(pCfg config.PlatformConfig) *SectionCard {
 	v.notifChecks = nil
 	v.notifEntries = nil
 	v.notifHelpMarkers = nil
@@ -800,12 +884,9 @@ func (v *TwitchTabView) buildNotificationsCard(pCfg config.PlatformConfig) *widg
 
 	notifsList := container.NewVBox()
 
-	v.followOAuthHint = widget.NewLabelWithStyle(
-		"🔒 Note: Subscriptions, Resubs, Gift Subs, Cheers, and Raids work via public IRC. Follow and Channel Point Redemption alerts require Twitch OAuth.",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
-	notifsList.Add(v.followOAuthHint)
+	v.followOAuthHint = widget.NewLabel("Subscriptions, Resubs, Gift Subs, Cheers, and Raids work via public IRC. Follow and Channel Point alerts require Twitch OAuth.")
+	v.followOAuthHint.Wrapping = fyne.TextWrapWord
+	notifsList.Add(container.NewThemeOverride(v.followOAuthHint, &mutedTextTheme{}))
 
 	events := []struct {
 		key          string
@@ -926,10 +1007,10 @@ func (v *TwitchTabView) buildNotificationsCard(pCfg config.PlatformConfig) *widg
 		notifsList.Add(row)
 	}
 
-	return widget.NewCard("Notification Events", "Spoken alert templates and minimum thresholds for stream events", notifsList)
+	return NewSectionCard("Notification Events", "Spoken alert templates and minimum thresholds for stream events", notifsList)
 }
 
-func (v *TwitchTabView) buildOverridesCard(_ config.PlatformConfig) *widget.Card {
+func (v *TwitchTabView) buildOverridesCard(_ config.PlatformConfig) *SectionCard {
 	v.overrides = NewPlatformOverridesControl(
 		v.window,
 		v.session,
@@ -974,17 +1055,20 @@ func (v *TwitchTabView) updateConnectionStatus(enabled bool, channel string) {
 	}
 	switch {
 	case !enabled:
-		v.statusBadge.SetText("⚪ Disabled")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disabled")
 	case channel == "":
-		v.statusBadge.SetText("🟡 Needs Channel Name")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Needs Channel Name")
 	default:
-		v.statusBadge.SetText("🟡 Waiting for Stream (" + channel + ")...")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+channel+")...")
 	}
 }
 
 func capitalizeRole(r string) string {
 	if r == "" {
 		return ""
+	}
+	if strings.EqualFold(r, "vip") {
+		return "VIP"
 	}
 	return strings.ToUpper(r[:1]) + r[1:]
 }

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"fyne.io/fyne/v2"
@@ -205,6 +206,37 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 	if view.vdWakeSoundCheck == nil || !view.vdWakeSoundCheck.Checked {
 		t.Fatal("expected vdWakeSoundCheck to default to checked")
 	}
+	if view.vsPartialModeSelect == nil || view.vsPartialModeSelect.Selected != "Live Text (Italics)" {
+		t.Fatalf("expected vsPartialModeSelect to default to 'Live Text (Italics)', got %v", view.vsPartialModeSelect)
+	}
+	view.vsPartialModeSelect.SetSelected("Garbled (Animated)")
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeGarbled {
+		t.Fatalf("expected EffectivePartialMode()=%q, got %q", config.SubtitlePartialModeGarbled, got)
+	}
+	if !sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=true for garbled mode")
+	}
+	view.vsPartialModeSelect.SetSelected("Blocks (Animated)")
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeBlocks {
+		t.Fatalf("expected EffectivePartialMode()=%q, got %q", config.SubtitlePartialModeBlocks, got)
+	}
+	if !sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=true for blocks mode")
+	}
+	view.vsPartialModeSelect.SetSelected("Confirmed Only (Hide Tail)")
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeConfirmed {
+		t.Fatalf("expected EffectivePartialMode()=%q, got %q", config.SubtitlePartialModeConfirmed, got)
+	}
+	if !sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=true for confirmed mode")
+	}
+	view.vsPartialModeSelect.SetSelected("Off (Final Only)")
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeOff {
+		t.Fatalf("expected EffectivePartialMode()=%q, got %q", config.SubtitlePartialModeOff, got)
+	}
+	if sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=false after selecting 'Off (Final Only)'")
+	}
 	view.vdWakeSoundCheck.SetChecked(false)
 	if sess.Config().VoiceDetection.EffectiveWakeSoundEnabled() {
 		t.Fatal("expected EffectiveWakeSoundEnabled()=false after unchecking vdWakeSoundCheck")
@@ -224,6 +256,33 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 	}
 	if minW := obj.MinSize().Width; minW > 550 {
 		t.Errorf("expected SettingsView MinSize().Width <= 550 DIPs with wake controls, got %v", minW)
+	}
+
+	// 12. OBS Mic Mute Sync controls persist source & toggle, reflect runtime pause state, and preserve width <= 550.
+	if view.vsOBSMuteSyncCheck == nil || view.vsOBSMuteSourceEntry == nil || view.vsOBSMuteStatusLabel == nil {
+		t.Fatal("expected OBS Mic Mute Sync controls to be constructed")
+	}
+	view.vsOBSMuteSourceEntry.SetText("  Mic/Aux  ")
+	view.vsOBSMuteSourceEntry.OnSubmitted("  Mic/Aux  ")
+	if got := sess.Config().VoiceSubtitles.OBSMuteSyncInput; got != "Mic/Aux" {
+		t.Fatalf("expected trimmed OBSMuteSyncInput 'Mic/Aux', got %q", got)
+	}
+	view.vsOBSMuteSyncCheck.SetChecked(true)
+	if !sess.Config().VoiceSubtitles.OBSMuteSyncEnabled {
+		t.Fatal("expected OBSMuteSyncEnabled=true after checking vsOBSMuteSyncCheck")
+	}
+	if !strings.Contains(view.vsOBSMuteStatusLabel.Text, "disconnected") {
+		t.Fatalf("expected disconnected open-mic status label, got %q", view.vsOBSMuteStatusLabel.Text)
+	}
+	if err := sess.ControlVoiceSubtitles("pause"); err != nil {
+		t.Fatalf("ControlVoiceSubtitles pause: %v", err)
+	}
+	view.SyncSTTStatus(false, false, "")
+	if !strings.Contains(view.vsSTTStatusLabel.Text, "Paused") {
+		t.Fatalf("expected vsSTTStatusLabel to reflect paused CC, got %q", view.vsSTTStatusLabel.Text)
+	}
+	if minW := obj.MinSize().Width; minW > 550 {
+		t.Errorf("expected SettingsView MinSize().Width <= 550 DIPs with OBS Mute Sync controls, got %v", minW)
 	}
 }
 

@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -36,6 +38,9 @@ type mockController struct {
 	overlayEmotes []chat.EmoteSpan
 	customCSS     string
 	styleJSON     string
+	unifiedWidth  int
+	unifiedHeight int
+	unifiedLayout string
 }
 
 func newMockController() *mockController {
@@ -182,10 +187,21 @@ func (m *mockController) emitOverlayEvent(ev OverlayStreamEvent) {
 func (m *mockController) GetOverlayStyle() OverlayStyleConfig {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	w := m.unifiedWidth
+	h := m.unifiedHeight
+	if w <= 0 {
+		w = 1920
+	}
+	if h <= 0 {
+		h = 1080
+	}
 	return OverlayStyleConfig{
-		CustomCSS:   m.customCSS,
-		StyleJSON:   m.styleJSON,
-		TTSPosition: "bottom",
+		CustomCSS:         m.customCSS,
+		StyleJSON:         m.styleJSON,
+		TTSPosition:       "bottom",
+		UnifiedWidth:      w,
+		UnifiedHeight:     h,
+		UnifiedLayoutJSON: m.unifiedLayout,
 	}
 }
 
@@ -194,6 +210,14 @@ func (m *mockController) SaveOverlayStyle(customCSS, styleJSON string) error {
 	defer m.mu.Unlock()
 	m.customCSS = customCSS
 	m.styleJSON = styleJSON
+	return nil
+}
+
+func (m *mockController) SaveUnifiedLayout(width, height int, layoutJSON string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.unifiedWidth, m.unifiedHeight = config.NormalizeUnifiedOverlaySize(width, height)
+	m.unifiedLayout = layoutJSON
 	return nil
 }
 
@@ -604,7 +628,7 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 		t.Fatalf("decode SubtitleOverlaySnapshot failed: %v", err)
 	}
 	_ = resSnap.Body.Close()
-	if snap.Position != "bottom" || !slices.Equal(snap.TargetLanguages, []string{"en", "tl", "ja"}) {
+	if snap.Position != "bottom" || snap.PartialMode != "italic" || snap.OverlayRev == "" || !slices.Equal(snap.TargetLanguages, []string{"en", "tl", "ja"}) {
 		t.Fatalf("unexpected default SubtitleOverlaySnapshot: %+v", snap)
 	}
 
@@ -623,6 +647,7 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 		srv.BroadcastSubtitleEvent(SubtitleEvent{
 			Kind:         "subtitle",
 			ID:           "sub-1",
+			IsPartial:    true,
 			SourceLang:   "tl",
 			OriginalText: "Magandang gabi po!",
 			Lines: []SubtitleLine{
@@ -641,7 +666,7 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 			break
 		}
 	}
-	if !strings.Contains(gotSSE, "こんばんは！") || !strings.Contains(gotSSE, "Good evening!") {
+	if !strings.Contains(gotSSE, "こんばんは！") || !strings.Contains(gotSSE, "Good evening!") || !strings.Contains(gotSSE, `"is_partial":true`) {
 		t.Fatalf("unexpected subtitle SSE payload: %q", gotSSE)
 	}
 
@@ -652,8 +677,103 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 	}
 	bodyUni, _ := io.ReadAll(resUni.Body)
 	_ = resUni.Body.Close()
-	if resUni.StatusCode != http.StatusOK || !strings.Contains(string(bodyUni), "TownCrier — Unified OBS Canvas Overlay") {
+	if resUni.StatusCode != http.StatusOK || !strings.Contains(string(bodyUni), "TownCrier — Unified OBS Canvas Overlay") || !strings.Contains(string(bodyUni), "--sub-text-align") || !strings.Contains(string(bodyUni), "style.zIndex") || !strings.Contains(string(bodyUni), "isolation: isolate") || !strings.Contains(string(bodyUni), "/api/overlay/events") || !strings.Contains(string(bodyUni), "ensureUnifiedReloadStream") {
 		t.Fatalf("unexpected /overlay response: status=%d", resUni.StatusCode)
+	}
+
+	resDes, err := client.Get(baseURL + "/overlay/designer")
+	if err != nil {
+		t.Fatalf("GET /overlay/designer for subtitle controls failed: %v", err)
+	}
+	bodyDes, _ := io.ReadAll(resDes.Body)
+	_ = resDes.Body.Close()
+	for _, want := range []string{"subTextOutline", "subOutlineColor", "subTextAlign", "subOverflowMode", "subOverflowDir", "subPartialMode", "provisional-tail", "confirmed", "subEdgeFade", "subPreviewHint", "tcPartialShimmer", "tcGarblePulse", "subShowCardBg", "hide_card_borders", "guideCenterX", "uniWidgetList", "uni-drag-handle", "style.zIndex", "z-index: 10000"} {
+		if !strings.Contains(string(bodyDes), want) {
+			t.Fatalf("expected /overlay/designer to contain %q", want)
+		}
+	}
+
+	resSubHTML, err := client.Get(baseURL + "/overlay/subtitles")
+	if err != nil {
+		t.Fatalf("GET /overlay/subtitles failed: %v", err)
+	}
+	bodySubHTML, _ := io.ReadAll(resSubHTML.Body)
+	_ = resSubHTML.Body.Close()
+	for _, want := range []string{"partial-blocks", "partial-garbled", "provisional-tail", "confirmed_text", "provisional_text", "overlay_rev", "rollingUtts", "fade-top", "fade-bottom", "tcPartialShimmer", "tcGarblePulse"} {
+		if !strings.Contains(string(bodySubHTML), want) {
+			t.Fatalf("expected /overlay/subtitles to contain %q", want)
+		}
+	}
+
+	// Verify /api/overlay/events streams event: reload when POST /api/overlay/style saves any target
+	evCtx, evCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer evCancel()
+	evReq, _ := http.NewRequestWithContext(evCtx, http.MethodGet, baseURL+"/api/overlay/events", nil)
+	evResp, err := http.DefaultClient.Do(evReq)
+	if err != nil {
+		t.Fatalf("GET /api/overlay/events failed: %v", err)
+	}
+	defer func() { _ = evResp.Body.Close() }()
+	if evResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on /api/overlay/events, got %d", evResp.StatusCode)
+	}
+	evReader := bufio.NewReader(evResp.Body)
+	connLine, err := evReader.ReadString('\n')
+	if err != nil || !strings.Contains(connLine, ": connected") {
+		t.Fatalf("expected : connected on /api/overlay/events, got %q (err=%v)", connLine, err)
+	}
+	_, _ = evReader.ReadString('\n')
+
+	// Verify POST /api/overlay/style target="unified" persists per-element z values and GET returns them
+	unifiedLayout := `{"tts":{"x":24,"y":4,"w":52,"h":16,"z":3,"scale":100,"visible":true},"chat":{"x":2,"y":36,"w":28,"h":60,"z":1,"scale":100,"visible":true},"subtitles":{"x":22,"y":74,"w":56,"h":22,"z":2,"scale":100,"visible":true}}`
+	uniPayload, err := json.Marshal(map[string]any{
+		"target":              "unified",
+		"unified_width":       1920,
+		"unified_height":      1080,
+		"unified_layout_json": unifiedLayout,
+	})
+	if err != nil {
+		t.Fatalf("marshal unified payload failed: %v", err)
+	}
+	resSaveUni, err := client.Post(baseURL+"/api/overlay/style", "application/json", bytes.NewReader(uniPayload))
+	if err != nil {
+		t.Fatalf("POST /api/overlay/style unified failed: %v", err)
+	}
+	_ = resSaveUni.Body.Close()
+	if resSaveUni.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK saving unified layout, got %d", resSaveUni.StatusCode)
+	}
+
+	var reloadBuf strings.Builder
+	for range 4 {
+		l, rErr := evReader.ReadString('\n')
+		if rErr != nil {
+			t.Fatalf("reading reload event from /api/overlay/events failed: %v", rErr)
+		}
+		reloadBuf.WriteString(l)
+		if strings.Contains(reloadBuf.String(), "event: reload") {
+			break
+		}
+	}
+	if !strings.Contains(reloadBuf.String(), "event: reload") {
+		t.Fatalf("expected event: reload from /api/overlay/events, got %q", reloadBuf.String())
+	}
+
+	resGetUni, err := client.Get(baseURL + "/api/overlay/style")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/style after unified save failed: %v", err)
+	}
+	var gotUniStyle OverlayStyleConfig
+	if err := json.NewDecoder(resGetUni.Body).Decode(&gotUniStyle); err != nil {
+		_ = resGetUni.Body.Close()
+		t.Fatalf("decode unified style failed: %v", err)
+	}
+	_ = resGetUni.Body.Close()
+	if gotUniStyle.UnifiedLayoutJSON != unifiedLayout {
+		t.Fatalf("unified layout JSON mismatch: got %q, want %q", gotUniStyle.UnifiedLayoutJSON, unifiedLayout)
+	}
+	if gotUniStyle.OverlayRev == "" {
+		t.Fatal("expected OverlayRev to be populated on /api/overlay/style")
 	}
 
 	// 6. Disabling SubtitlesOverlay returns 404 on both /overlay/subtitles and /overlay
@@ -762,6 +882,94 @@ func TestOverlayEmoteAndCheermoteSupport(t *testing.T) {
 	_ = resSnap.Body.Close()
 	if len(snap.Entries) == 0 || len(snap.Entries[0].Emotes) != 1 || snap.Entries[0].Emotes[0].Bits != 100 || snap.Entries[0].Emotes[0].Color != "#9c3ee8" {
 		t.Fatalf("expected cheermote metadata in /api/overlay/chat response, got %+v", snap.Entries)
+	}
+}
+
+func TestServerWildcardBindAddrAndLoopbackReachability(t *testing.T) {
+	ctrl := &mockController{mode: "always", volume: 1.0}
+	srv := NewServer(ctrl)
+	if err := srv.Start("0.0.0.0", 0, ""); err != nil {
+		t.Fatalf("Start(0.0.0.0) failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	port := srv.Port()
+	if port <= 0 {
+		t.Fatalf("expected valid port, got %d", port)
+	}
+	wantAddr := fmt.Sprintf("0.0.0.0:%d", port)
+	if got := srv.Addr(); got != wantAddr {
+		t.Fatalf("expected Addr()=%q, got %q", wantAddr, got)
+	}
+	if !srv.MatchesConfig("0.0.0.0", port) {
+		t.Fatal("expected MatchesConfig(0.0.0.0, port) to be true")
+	}
+	if !srv.MatchesConfig("0.0.0.0", 0) {
+		t.Fatal("expected MatchesConfig(0.0.0.0, 0) to be true")
+	}
+	if !srv.IsLoopbackBound() {
+		t.Fatal("expected IsLoopbackBound() to be true for 0.0.0.0")
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	res, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/status", port))
+	if err != nil {
+		t.Fatalf("GET http://127.0.0.1:%d/api/status failed: %v", port, err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on loopback /api/status, got %d", res.StatusCode)
+	}
+}
+
+func TestServerLastErrorRecordedAndCleared(t *testing.T) {
+	ctrl := &mockController{mode: "always", volume: 1.0}
+	srv := NewServer(ctrl)
+
+	if err := srv.Start("203.0.113.1", 0, ""); err == nil {
+		_ = srv.Stop()
+		t.Fatal("expected Start on unassignable TEST-NET-3 IP 203.0.113.1 to fail")
+	}
+	if srv.LastError() == "" {
+		t.Fatal("expected LastError() to be non-empty after failed Start")
+	}
+	if srv.IsRunning() {
+		t.Fatal("expected IsRunning() to be false after failed Start")
+	}
+
+	if err := srv.Start("127.0.0.1", 0, ""); err != nil {
+		t.Fatalf("recovery Start(127.0.0.1) failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+	if srv.LastError() != "" {
+		t.Fatalf("expected LastError() to clear after successful Start, got %q", srv.LastError())
+	}
+}
+
+func TestWithLoopbackOnly(t *testing.T) {
+	srv := NewServer(&mockController{mode: "always", volume: 1.0})
+	handler := srv.withLoopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, addr := range []string{"127.0.0.1:54321", "[::1]:54321"} {
+		req := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+		req.RemoteAddr = addr
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for loopback %q, got %d", addr, rec.Code)
+		}
+	}
+
+	for _, addr := range []string{"192.168.1.99:54321", ""} {
+		req := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+		req.RemoteAddr = addr
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for non-loopback %q, got %d", addr, rec.Code)
+		}
 	}
 }
 

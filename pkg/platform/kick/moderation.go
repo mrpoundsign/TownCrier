@@ -54,6 +54,35 @@ func (c *Connector) resolveModContext(ctx context.Context) (httpClient *http.Cli
 	return httpClient, apiBase, token, oauth, nil
 }
 
+func doKickRequestWithRetry(
+	ctx context.Context,
+	httpClient *http.Client,
+	oauth *OAuthManager,
+	token string,
+	buildReq func(tok string) (*http.Request, error),
+) (*http.Response, error) {
+	req, err := buildReq(token)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && oauth != nil {
+		newTok, refErr := oauth.HandleUnauthorizedToken(ctx, token)
+		if refErr == nil && newTok != "" {
+			_ = resp.Body.Close()
+			retryReq, reqErr := buildReq(newTok)
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			return httpClient.Do(retryReq)
+		}
+	}
+	return resp, nil
+}
+
 // DeleteChatMessage deletes a single chat message via Kick Public API v1 DELETE /public/v1/chat/{message_id}.
 func (c *Connector) DeleteChatMessage(ctx context.Context, messageID string) error {
 	msgID := strings.TrimSpace(messageID)
@@ -67,22 +96,20 @@ func (c *Connector) DeleteChatMessage(ctx context.Context, messageID string) err
 	}
 
 	endpoint := fmt.Sprintf("%s/chat/%s", apiBase, url.PathEscape(msgID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := httpClient.Do(req)
+	resp, err := doKickRequestWithRetry(ctx, httpClient, oauth, token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusUnauthorized && oauth != nil {
-		_, _ = oauth.HandleUnauthorized(ctx)
-	}
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("kick delete message HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
@@ -136,23 +163,21 @@ func (c *Connector) BanOrTimeoutUser(ctx context.Context, targetUserID string, d
 	}
 
 	endpoint := apiBase + "/moderation/bans"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := httpClient.Do(req)
+	resp, err := doKickRequestWithRetry(ctx, httpClient, oauth, token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusUnauthorized && oauth != nil {
-		_, _ = oauth.HandleUnauthorized(ctx)
-	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("kick ban/timeout HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
@@ -189,21 +214,21 @@ func (c *Connector) checkLivePublicV1(ctx context.Context, slug string) (bool, e
 		endpoint += "?slug=" + url.QueryEscape(cleanSlug)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return false, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := httpClient.Do(req)
+	resp, err := doKickRequestWithRetry(ctx, httpClient, oauth, token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusUnauthorized && oauth != nil {
-		_, _ = oauth.HandleUnauthorized(ctx)
+	if resp.StatusCode == http.StatusUnauthorized {
 		return false, errors.New("kick /public/v1/channels HTTP 401 unauthorized")
 	}
 	if resp.StatusCode != http.StatusOK {

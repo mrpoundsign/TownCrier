@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
@@ -23,7 +24,6 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
-	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
 func TestBotTabViewBuildTestRunAndOBSSecret(t *testing.T) {
@@ -139,16 +139,22 @@ func TestBotTabViewVoiceCommandAutoEnablesAndRespectsMasterToggle(t *testing.T) 
 
 	// Enable the voice command checkbox -> auto-enables Voice Detection
 	var vcCheck *widget.Check
-	for _, obj := range view.voiceCmdsBox.Objects {
-		if row, ok := obj.(*fyne.Container); ok {
-			for _, child := range row.Objects {
-				if chk, okChk := child.(*widget.Check); okChk {
-					vcCheck = chk
-					break
-				}
+	var findVCCheck func(obj fyne.CanvasObject)
+	findVCCheck = func(obj fyne.CanvasObject) {
+		if vcCheck != nil || obj == nil {
+			return
+		}
+		if chk, ok := obj.(*widget.Check); ok {
+			vcCheck = chk
+			return
+		}
+		if c, ok := obj.(*fyne.Container); ok {
+			for _, child := range c.Objects {
+				findVCCheck(child)
 			}
 		}
 	}
+	findVCCheck(view.voiceCmdsBox)
 	require.NotNil(t, vcCheck, "expected voice command Enabled checkbox")
 	vcCheck.SetChecked(true)
 
@@ -178,6 +184,9 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 		botOBSVolumeModeOptions,
 		botOBSMediaActionOptions,
 		botOBSStudioModeOptions,
+		botVoiceSubtitlesOpOptions,
+		botOBSEventPresetOptions,
+		botOBSMuteStateFilterOptions,
 		botVarScopeOptions,
 		botVarKindOptions,
 		botConditionOperatorOptions,
@@ -187,6 +196,10 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 		botTriggerSourceOptions,
 		botCommandMatchModeOptions,
 		botVoiceMatchModeOptions,
+		botPlatformOptions,
+		botPlatformEventOptions,
+		botItemFilterModeOptions,
+		botRedemptionStatusOptions,
 	}
 	for _, tbl := range tables {
 		labels := botOptionLabels(tbl)
@@ -209,7 +222,7 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 	}
 	view := &BotTabView{}
 	labels, labelToID, idToLabel := view.actionDisplayMap(b)
-	require.Equal(t, []string{"Welcome Shoutout", "Alert (#1)", "Alert (#2)"}, labels)
+	require.Equal(t, []string{"Alert (#1)", "Alert (#2)", "Welcome Shoutout"}, labels)
 	require.Equal(t, "act-1111111", labelToID["Welcome Shoutout"])
 	require.Equal(t, "act-2222222", labelToID["Alert (#1)"])
 	require.Equal(t, "act-3333333", labelToID["Alert (#2)"])
@@ -220,14 +233,17 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 
 	// 3. summarizeSubAction resolves friendly action names, voice names, and human labels.
 	sumRun := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "run_action", TargetActionID: "act-1111111"})
-	require.Equal(t, "Run Action → Welcome Shoutout", sumRun)
+	require.Equal(t, "Run Action > Welcome Shoutout", sumRun)
 	require.NotContains(t, sumRun, "act-1111111")
 
 	sumTTS := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "speak_tts", VoiceID: "af_bella", Text: "hi"})
-	require.Contains(t, sumTTS, tts.VoiceDisplayName("af_bella"))
+	require.Contains(t, sumTTS, cleanVoiceDisplayName("af_bella"))
 
 	sumOBS := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "obs", OBSOperation: "set_scene", OBSScene: "Main"})
-	require.Equal(t, "OBS: Switch Scene (scene=Main)", sumOBS)
+	require.Equal(t, "OBS: Switch Scene • Main", sumOBS)
+
+	sumOBSMute := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "obs", OBSOperation: "set_mute", OBSInput: "Mic/Aux", OBSMode: "toggle"})
+	require.Equal(t, "OBS: Toggle Mute • Mic/Aux", sumOBSMute)
 
 	sumOBSFilter := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "obs", OBSOperation: "set_filter_enabled", OBSSource: "Camera", OBSFilter: "EnhanceMove", OBSMode: "enable"})
 	require.Contains(t, sumOBSFilter, "src=Camera")
@@ -242,8 +258,11 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 	sumOBSCustom := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "obs", OBSOperation: "custom_request", OBSRequestType: "TriggerHotkeyByName"})
 	require.Contains(t, sumOBSCustom, "req=TriggerHotkeyByName")
 
+	sumCC := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "voice_subtitles", Operation: "pause"})
+	require.Equal(t, "Voice Subtitles (CC): Pause Subtitles", sumCC)
+
 	sumVar := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "set_var", Scope: "global_persistent", Key: "count", Value: "1"})
-	require.Equal(t, `Set Var (Global (Saved)) count = "1"`, sumVar)
+	require.Equal(t, `Set Var (Global): count = "1"`, sumVar)
 
 	sumCond := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "if_else", LHS: "%a%", Operator: "not_empty"})
 	require.Equal(t, `If "%a%" Is Not Empty ""`, sumCond)
@@ -291,6 +310,61 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 	btv.selectedActionID = "act-999"
 	btv.runSelectedActionTest()
 	require.Equal(t, "✓ Executed Test Run: Hype Wave", statusMsg)
+}
+
+func TestBotTriggerEditorOBSMutePresetAndFilters(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	win := fyneApp.NewWindow("OBS Trigger Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{{ID: "act-cc", Name: "Pause CC", Enabled: true}}
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	ed := newBotTriggerEditor(
+		win,
+		sess,
+		config.BotTriggerDef{ID: "tr-1", Enabled: true, Source: "obs_event"},
+		pluginTriggerChoices{},
+		[]string{"Pause CC"},
+		map[string]string{"Pause CC": "act-cc"},
+		map[string]string{"act-cc": "Pause CC"},
+		nil,
+	)
+	defer ed.Close()
+
+	require.True(t, ed.obsEventRow.Visible())
+	require.True(t, ed.obsInputSection.Visible())
+	require.True(t, ed.obsMuteStateRow.Visible())
+	require.False(t, ed.rawKindRow.Visible())
+
+	ed.obsInputEntry.SetText("  Mic/Aux  ")
+	ed.obsMuteStateSel.SetSelected(botOptionLabel(botOBSMuteStateFilterOptions, "muted"))
+
+	var out config.BotTriggerDef
+	ed.ApplyTo(&out)
+	require.Equal(t, "obs_event", out.Source)
+	require.Equal(t, "InputMuteStateChanged", out.EventKind)
+	require.Equal(t, "Mic/Aux", out.OBSInputFilter)
+	require.Equal(t, "muted", out.OBSMuteState)
+	require.Equal(t, "act-cc", out.ActionID)
+	require.Equal(t, "OBS Audio Mute: Mic/Aux (Muted Only)", out.Name)
+
+	// Switching preset to custom reveals Event ID entry and hides mute state row.
+	ed.obsEventSelect.SetSelected(botOptionLabel(botOBSEventPresetOptions, "custom"))
+	require.True(t, ed.rawKindRow.Visible())
+	require.False(t, ed.obsInputSection.Visible())
+	require.False(t, ed.obsMuteStateRow.Visible())
+	ed.rawKindEntry.SetText("MediaInputPlaybackEnded")
+	ed.nameEntry.SetText("")
+	ed.ApplyTo(&out)
+	require.Equal(t, "MediaInputPlaybackEnded", out.EventKind)
+	require.Empty(t, out.OBSInputFilter)
+	require.Empty(t, out.OBSMuteState)
 }
 
 func TestBotTabViewVoiceTesterAndWakeWord(t *testing.T) {
@@ -679,4 +753,316 @@ func TestBotConditionEditorOBSScenesAndBranches(t *testing.T) {
 	require.Equal(t, "%action.tmp%", ed4.lhsEntry.Text)
 }
 
+func TestBotTriggerEditorPlatformFilteringAndPersistence(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	win := fyneApp.NewWindow("Trigger Editor Test")
+	defer win.Close()
 
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-1",
+			Name:    "Celebrate",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "sa-1", Kind: "inc_var", Enabled: true, Scope: "session", Key: "trig_tests", Delta: 1},
+			},
+		},
+	}
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	actLabels := []string{"Celebrate"}
+	actToID := map[string]string{"Celebrate": "act-1"}
+	idToAct := map[string]string{"act-1": "Celebrate"}
+
+	ed := newBotTriggerEditor(win, sess, config.BotTriggerDef{
+		ID:      "tr-1",
+		Enabled: true,
+		Source:  "platform_event",
+	}, pluginTriggerChoices{}, actLabels, actToID, idToAct, nil)
+	defer ed.Close()
+
+	uiRenderMu.Lock()
+	win.SetContent(ed.CanvasObject())
+	// Switching platform to TikTok filters events to TikTok-compatible ones (no Twitch redemption)
+	ed.platSelect.SetSelected("TikTok")
+	require.NotContains(t, ed.eventSelect.Options, botOptionLabel(botPlatformEventOptions, "redemption"))
+	require.Contains(t, ed.eventSelect.Options, botOptionLabel(botPlatformEventOptions, "gift"))
+	require.Contains(t, ed.eventSelect.Options, botOptionLabel(botPlatformEventOptions, "like"))
+
+	ed.eventSelect.SetSelected(botOptionLabel(botPlatformEventOptions, "gift"))
+	require.Contains(t, ed.amtUnitLbl.Text, "Diamonds")
+	ed.mu.RLock()
+	giftOpts := append([]string(nil), ed.rewardOptions...)
+	ed.mu.RUnlock()
+	require.Contains(t, giftOpts, "Rose (1 Diamonds)")
+
+	ed.rewardEntry.SetText("Rose (1 Diamonds)")
+	require.Equal(t, "Rose", ed.rewardEntry.Text)
+
+	ed.filterModeSelect.SetSelected(botOptionLabel(botItemFilterModeOptions, "contains"))
+	ed.minAmtEntry.SetText("10")
+	ed.maxAmtEntry.SetText("500")
+	ed.globalCDEntry.SetText("5")
+	ed.userCDEntry.SetText("30")
+	ed.consumeTTSChk.SetChecked(true)
+
+	var saved config.BotTriggerDef
+	saved.ID = "tr-1"
+	saved.Enabled = true
+	ed.ApplyTo(&saved)
+	uiRenderMu.Unlock()
+
+	require.Equal(t, "platform_event", saved.Source)
+	require.Equal(t, "tiktok", saved.Platform)
+	require.Equal(t, "gift", saved.EventKind)
+	require.Equal(t, "Rose", saved.RewardFilter)
+	require.Equal(t, "contains", saved.ItemFilterMode)
+	require.Equal(t, float64(10), saved.MinAmount)
+	require.Equal(t, float64(500), saved.MaxAmount)
+	require.Equal(t, 5, saved.CooldownSec)
+	require.Equal(t, 30, saved.UserCooldownSec)
+	require.True(t, saved.ConsumeTTS)
+	require.Equal(t, "act-1", saved.ActionID)
+
+	// Verify Trigger list row includes Test button and fires TestTrigger
+	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
+		c.Bot.Triggers = []config.BotTriggerDef{saved}
+	}))
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) { lastStatus = msg })
+	_ = view.Build()
+
+	var testBtn *widget.Button
+	var walk func(obj fyne.CanvasObject)
+	walk = func(obj fyne.CanvasObject) {
+		if b, ok := obj.(*widget.Button); ok && b.Text == "Test" {
+			testBtn = b
+			return
+		}
+		if c, ok := obj.(*fyne.Container); ok {
+			for _, child := range c.Objects {
+				walk(child)
+			}
+		}
+	}
+	walk(view.triggersBox)
+	require.NotNil(t, testBtn, "expected Test button on trigger row")
+	test.Tap(testBtn)
+	require.Contains(t, lastStatus, "Tested trigger")
+	require.Eventually(t, func() bool {
+		v, ok := sess.BotEngine().Store().GetGlobalVar("trig_tests", true)
+		return ok && v.Value == "1"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// Verify redemption_status sub-action summary & BotTemplateVars coverage
+	viewOnly := &BotTabView{}
+	sumFulfill := viewOnly.summarizeSubAction(cfg.Bot, config.BotSubActionDef{Kind: "redemption_status", RedemptionStatus: "CANCELED", Platform: "twitch"})
+	require.Equal(t, "Redemption: Refund / Cancel Redemption (twitch)", sumFulfill)
+
+	var tokenSet = make(map[string]bool)
+	for _, tv := range BotTemplateVars() {
+		tokenSet[tv.Var] = true
+	}
+	for _, want := range []string{"%currency%", "%item%", "%count%", "%unitAmount%", "%rewardId%", "%redemptionId%", "%months%", "%subTier%", "%kind%"} {
+		require.True(t, tokenSet[want], "expected BotTemplateVars() to contain %s", want)
+	}
+}
+
+func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	win := fyneApp.NewWindow("Actions Sort and Collapse Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-z",
+			Name:    "Zebra Alert",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "sz", Kind: "delay", Enabled: true, DelayMs: 100},
+			},
+		},
+		{
+			ID:      "act-a",
+			Name:    "alpha Greeting",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "sa1", Kind: "delay", Enabled: true, DelayMs: 50},
+				{ID: "sa2", Kind: "delay", Enabled: true, DelayMs: 75},
+			},
+		},
+		{
+			ID:      "act-b",
+			Name:    "Beta Wave",
+			Enabled: true,
+		},
+	}
+
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-z", Name: "Zebra Voice", Enabled: true, Phrase: "zebra", ActionID: "act-z"},
+		{ID: "vc-a", Name: "alpha Voice", Enabled: true, Phrase: "alpha", ActionID: "act-a"},
+		{ID: "vc-b", Name: "Beta Voice", Enabled: true, Phrase: "beta", ActionID: "act-b"},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	view := NewBotTabView(win, sess, nil)
+	obj := view.Build()
+	tabs := obj.(*container.AppTabs)
+	actionsTabContent := tabs.Items[1].Content
+
+	// 1. Verify actionsBox rows are alphabetically sorted (alpha Greeting, Beta Wave, Zebra Alert)
+	require.Len(t, view.actionsBox.Objects, 3)
+	var findFirstContainer func(obj fyne.CanvasObject, pred func(*fyne.Container) bool) *fyne.Container
+	findFirstContainer = func(obj fyne.CanvasObject, pred func(*fyne.Container) bool) *fyne.Container {
+		c, ok := obj.(*fyne.Container)
+		if !ok {
+			return nil
+		}
+		if pred(c) {
+			return c
+		}
+		for _, child := range c.Objects {
+			if hit := findFirstContainer(child, pred); hit != nil {
+				return hit
+			}
+		}
+		return nil
+	}
+	actionPair := func(rowObj fyne.CanvasObject) *fyne.Container {
+		return findFirstContainer(rowObj, func(c *fyne.Container) bool {
+			if len(c.Objects) != 2 {
+				return false
+			}
+			hdr, ok := c.Objects[0].(*fyne.Container)
+			if !ok || len(hdr.Objects) == 0 {
+				return false
+			}
+			btn, okB := hdr.Objects[0].(*widget.Button)
+			return okB && (btn.Text == "▸" || btn.Text == "▾")
+		})
+	}
+	actionHeaderText := func(rowObj fyne.CanvasObject) string {
+		var texts []string
+		var walkTxt func(o fyne.CanvasObject)
+		walkTxt = func(o fyne.CanvasObject) {
+			switch x := o.(type) {
+			case *widget.Label:
+				texts = append(texts, x.Text)
+			case *canvas.Text:
+				texts = append(texts, x.Text)
+			case *fyne.Container:
+				for _, ch := range x.Objects {
+					walkTxt(ch)
+				}
+			}
+		}
+		hdr := actionPair(rowObj).Objects[0]
+		walkTxt(hdr)
+		return strings.Join(texts, " ")
+	}
+	actionToggleBtn := func(rowObj fyne.CanvasObject) *widget.Button {
+		hdr := actionPair(rowObj).Objects[0].(*fyne.Container)
+		return hdr.Objects[0].(*widget.Button)
+	}
+	actionDetailsBox := func(rowObj fyne.CanvasObject) *fyne.Container {
+		return actionPair(rowObj).Objects[1].(*fyne.Container)
+	}
+
+	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[0]), "alpha Greeting"))
+	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "2 steps")
+	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[1]), "Beta Wave"))
+	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[2]), "Zebra Alert"))
+	require.Contains(t, actionHeaderText(view.actionsBox.Objects[2]), "1 step")
+
+	// 2. Verify actionDisplayMap returns alphabetical order too
+	labels, _, _ := view.actionDisplayMap(cfg.Bot)
+	require.Equal(t, []string{"alpha Greeting", "Beta Wave", "Zebra Alert"}, labels)
+
+	// 3. Actions start collapsed by default; per-action toggle expands alpha Greeting only, leaving Zebra Alert collapsed
+	for _, row := range view.actionsBox.Objects {
+		require.False(t, actionDetailsBox(row).Visible())
+		require.Equal(t, "▸", actionToggleBtn(row).Text)
+	}
+	test.Tap(actionToggleBtn(view.actionsBox.Objects[0]))
+	require.True(t, actionDetailsBox(view.actionsBox.Objects[0]).Visible())
+	require.Equal(t, "▾", actionToggleBtn(view.actionsBox.Objects[0]).Text)
+	require.False(t, actionDetailsBox(view.actionsBox.Objects[2]).Visible())
+
+	// Toggle back to collapsed
+	test.Tap(actionToggleBtn(view.actionsBox.Objects[0]))
+	require.False(t, actionDetailsBox(view.actionsBox.Objects[0]).Visible())
+
+	// 4. Bulk Expand All & Collapse All buttons
+	var collapseBtn, expandBtn *widget.Button
+	var findBtns func(o fyne.CanvasObject)
+	findBtns = func(o fyne.CanvasObject) {
+		switch x := o.(type) {
+		case *widget.Button:
+			switch x.Text {
+			case "Collapse All":
+				collapseBtn = x
+			case "Expand All":
+				expandBtn = x
+			}
+		case *widget.Card:
+			findBtns(x.Content)
+		case *SectionCard:
+			findBtns(x.HeaderRight)
+			findBtns(x.Content)
+		case *container.Scroll:
+			findBtns(x.Content)
+		case *fyne.Container:
+			for _, c := range x.Objects {
+				findBtns(c)
+			}
+		}
+	}
+	findBtns(actionsTabContent)
+	require.NotNil(t, collapseBtn)
+	require.NotNil(t, expandBtn)
+
+	test.Tap(expandBtn)
+	for _, row := range view.actionsBox.Objects {
+		require.True(t, actionDetailsBox(row).Visible())
+	}
+
+	test.Tap(collapseBtn)
+	for _, row := range view.actionsBox.Objects {
+		require.False(t, actionDetailsBox(row).Visible())
+	}
+
+	// 5. Verify Whisper Voice Commands are alphabetically sorted
+	require.Len(t, view.voiceCmdsBox.Objects, 3)
+	voiceRowText := func(rowObj fyne.CanvasObject) string {
+		var first string
+		var walkLbl func(o fyne.CanvasObject)
+		walkLbl = func(o fyne.CanvasObject) {
+			if first != "" || o == nil {
+				return
+			}
+			switch x := o.(type) {
+			case *widget.Label:
+				first = x.Text
+			case *fyne.Container:
+				for _, ch := range x.Objects {
+					walkLbl(ch)
+				}
+			}
+		}
+		walkLbl(rowObj)
+		return first
+	}
+	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[0]), "alpha Voice"))
+	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[1]), "Beta Voice"))
+	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[2]), "Zebra Voice"))
+}

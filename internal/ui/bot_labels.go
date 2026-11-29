@@ -47,11 +47,13 @@ var botSubActionKindOptions = []botOption{
 	{Key: "speak_tts", Label: "Speak Text-to-Speech (TTS)"},
 	{Key: "play_sound", Label: "Play Sound File"},
 	{Key: "moderate", Label: "Moderate User / Message"},
+	{Key: "redemption_status", Label: "Fulfill / Refund Channel Point Redemption"},
 	{Key: "set_var", Label: "Set Variable"},
 	{Key: "inc_var", Label: "Increment Variable"},
 	{Key: "delay", Label: "Wait / Delay"},
 	{Key: "http_request", Label: "Send HTTP Request"},
 	{Key: "obs", Label: "Control OBS Studio"},
+	{Key: "voice_subtitles", Label: "Control Voice Subtitles (CC)"},
 	{Key: "plugin_action", Label: "Run Plugin Action"},
 	{Key: "overlay_broadcast", Label: "Send Overlay Event"},
 	{Key: "run_action", Label: "Run Another Action"},
@@ -122,6 +124,28 @@ var botOBSStudioModeOptions = []botOption{
 	{Key: "disable", Label: "Disable Studio Mode"},
 }
 
+var botVoiceSubtitlesOpOptions = []botOption{
+	{Key: "toggle", Label: "Toggle Pause / Resume"},
+	{Key: "pause", Label: "Pause Subtitles"},
+	{Key: "resume", Label: "Resume Subtitles"},
+	{Key: "clear", Label: "Clear Active Subtitle"},
+}
+
+var botOBSEventPresetOptions = []botOption{
+	{Key: "InputMuteStateChanged", Label: "Audio Source Mute Changed (InputMuteStateChanged)"},
+	{Key: "CurrentProgramSceneChanged", Label: "Program Scene Changed (CurrentProgramSceneChanged)"},
+	{Key: "CurrentPreviewSceneChanged", Label: "Preview Scene Changed (CurrentPreviewSceneChanged)"},
+	{Key: "StreamStateChanged", Label: "Stream Started / Stopped (StreamStateChanged)"},
+	{Key: "RecordStateChanged", Label: "Recording Started / Stopped (RecordStateChanged)"},
+	{Key: "custom", Label: "Custom OBS Event Type..."},
+}
+
+var botOBSMuteStateFilterOptions = []botOption{
+	{Key: "any", Label: "Any State (Muted or Unmuted)"},
+	{Key: "muted", Label: "Muted Only"},
+	{Key: "unmuted", Label: "Unmuted Only"},
+}
+
 var botVarScopeOptions = []botOption{
 	{Key: "global_persistent", Label: "Global (Saved)"},
 	{Key: "session", Label: "Session (Current Stream)"},
@@ -175,10 +199,17 @@ var botConditionLHSPresetOptions = []botOption{
 	{Key: "%obs.previousScene%", Label: "Previous OBS Scene (%obs.previousScene%)"},
 	{Key: "%obs.previewScene%", Label: "Preview OBS Scene (%obs.previewScene%)"},
 	{Key: "%obs.connected%", Label: "OBS Connected (%obs.connected%)"},
+	{Key: "%cc.paused%", Label: "Voice Subtitles Paused (%cc.paused%)"},
 	{Key: "%user%", Label: "Triggering User (%user%)"},
 	{Key: "%arg0%", Label: "First Command Arg (%arg0%)"},
 	{Key: "%rawInput%", Label: "Full Message Input (%rawInput%)"},
 	{Key: "%platform%", Label: "Platform (%platform%)"},
+	{Key: "%amount%", Label: "Event Amount (%amount%)"},
+	{Key: "%currency%", Label: "Event Currency (%currency%)"},
+	{Key: "%reward%", Label: "Reward / Title (%reward%)"},
+	{Key: "%item%", Label: "Gift / Power-Up Item (%item%)"},
+	{Key: "%count%", Label: "Item / Viewer Count (%count%)"},
+	{Key: "%kind%", Label: "Event Kind (%kind%)"},
 }
 
 var botModerationOpOptions = []botOption{
@@ -205,4 +236,113 @@ var botVoiceMatchModeOptions = []botOption{
 	{Key: "phonetic", Label: "Phonetic / Sound-Alike"},
 	{Key: "exact", Label: "Exact Match"},
 	{Key: "regex", Label: "Regular Expression (Regex)"},
+}
+
+var botPlatformOptions = []botOption{
+	{Key: "", Label: "Any Platform"},
+	{Key: "twitch", Label: "Twitch"},
+	{Key: "youtube", Label: "YouTube"},
+	{Key: "kick", Label: "Kick"},
+	{Key: "tiktok", Label: "TikTok"},
+}
+
+var botItemFilterModeOptions = []botOption{
+	{Key: "exact", Label: "Exact Match"},
+	{Key: "contains", Label: "Contains"},
+	{Key: "regex", Label: "Regular Expression (Regex)"},
+}
+
+var botRedemptionStatusOptions = []botOption{
+	{Key: "FULFILLED", Label: "Fulfill Redemption"},
+	{Key: "CANCELED", Label: "Refund / Cancel Redemption"},
+}
+
+type botPlatformEventSpec struct {
+	Key           string
+	Label         string
+	Platforms     []string
+	HasItemFilter bool
+	HasAmount     bool
+	DefaultUnit   string
+	PlatformUnits map[string]string
+}
+
+var botPlatformEventSpecs = []botPlatformEventSpec{
+	{Key: "follow", Label: "New Follow"},
+	{Key: "sub", Label: "New Subscription / Member"},
+	{Key: "resub", Label: "Resubscription / Milestone", HasAmount: true, DefaultUnit: "Months"},
+	{Key: "gift_sub", Label: "Gifted Subscriptions", HasAmount: true, DefaultUnit: "Subs"},
+	{Key: "gift_redemption", Label: "Received Gift Membership", Platforms: []string{"youtube"}},
+	{Key: "sub_upgrade", Label: "Subscription Upgrade", Platforms: []string{"twitch"}},
+	{Key: "cheer", Label: "Bits Cheer / Power-Up", Platforms: []string{"twitch"}, HasItemFilter: true, HasAmount: true, DefaultUnit: "Bits"},
+	{Key: "bits_badge_tier", Label: "Bits Badge Tier", Platforms: []string{"twitch"}, HasAmount: true, DefaultUnit: "Bits"},
+	{Key: "redemption", Label: "Channel Point Redemption", Platforms: []string{"twitch", "kick"}, HasItemFilter: true, HasAmount: true, DefaultUnit: "Points"},
+	{Key: "super_chat", Label: "Super Chat", Platforms: []string{"youtube"}, HasAmount: true, DefaultUnit: "Currency"},
+	{Key: "super_sticker", Label: "Super Sticker", Platforms: []string{"youtube"}, HasItemFilter: true, HasAmount: true, DefaultUnit: "Currency"},
+	{
+		Key:           "gift",
+		Label:         "Gift (TikTok / YouTube / Kick)",
+		Platforms:     []string{"youtube", "kick", "tiktok"},
+		HasItemFilter: true,
+		HasAmount:     true,
+		DefaultUnit:   "Amount",
+		PlatformUnits: map[string]string{"tiktok": "Diamonds", "youtube": "Jewels", "kick": "Kicks"},
+	},
+	{Key: "charity_donation", Label: "Charity Donation", Platforms: []string{"twitch", "youtube"}, HasAmount: true, DefaultUnit: "Currency"},
+	{Key: "any_paid", Label: "Any Paid Event (Cheer / Super Chat / Gift)", HasAmount: true, DefaultUnit: "Amount"},
+	{Key: "raid", Label: "Raid / Host", Platforms: []string{"twitch", "youtube", "kick"}, HasAmount: true, DefaultUnit: "Viewers"},
+	{Key: "watch_streak", Label: "Watch Streak", Platforms: []string{"twitch"}, HasAmount: true, DefaultUnit: "Streams"},
+	{Key: "announcement", Label: "Channel Announcement", Platforms: []string{"twitch"}},
+	{Key: "share", Label: "Stream Share", Platforms: []string{"tiktok"}},
+	{Key: "like", Label: "Stream Likes", Platforms: []string{"tiktok"}, HasAmount: true, DefaultUnit: "Likes"},
+	{Key: "message", Label: "Chat Message"},
+}
+
+var botPlatformEventOptions = func() []botOption {
+	out := make([]botOption, len(botPlatformEventSpecs))
+	for i, s := range botPlatformEventSpecs {
+		out[i] = botOption{Key: s.Key, Label: s.Label}
+	}
+	return out
+}()
+
+func findPlatformEventSpec(key string) (botPlatformEventSpec, bool) {
+	clean := strings.ToLower(strings.TrimSpace(key))
+	for _, s := range botPlatformEventSpecs {
+		if strings.EqualFold(s.Key, clean) {
+			return s, true
+		}
+	}
+	return botPlatformEventSpec{}, false
+}
+
+func platformEventsForPlatform(platform string) []botPlatformEventSpec {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		return append([]botPlatformEventSpec(nil), botPlatformEventSpecs...)
+	}
+	var out []botPlatformEventSpec
+	for _, s := range botPlatformEventSpecs {
+		if len(s.Platforms) == 0 {
+			out = append(out, s)
+			continue
+		}
+		for _, p := range s.Platforms {
+			if strings.EqualFold(p, plat) {
+				out = append(out, s)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func platformEventAmountUnit(spec botPlatformEventSpec, platform string) string {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat != "" && spec.PlatformUnits != nil {
+		if u, ok := spec.PlatformUnits[plat]; ok && u != "" {
+			return u
+		}
+	}
+	return spec.DefaultUnit
 }

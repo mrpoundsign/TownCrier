@@ -14,6 +14,7 @@ type TemplateContext struct {
 	Platform   string
 	UserID     string
 	LookupOBS  func(key string) (string, bool)
+	LookupCC   func(key string) (string, bool)
 }
 
 // Interpolate expands %key%, %global.key%, %user.key%, %random(min,max)%, and %pick(a,b,c)%
@@ -154,6 +155,15 @@ func evalToken(token string, ctx TemplateContext) (string, bool) {
 		}
 		if obsKey != "" {
 			if val, ok := ctx.LookupOBS(obsKey); ok {
+				return val, true
+			}
+		}
+	}
+
+	if ctx.LookupCC != nil {
+		switch lower {
+		case "cc.paused", "ccpaused", "subtitles.paused", "subtitlespaused":
+			if val, ok := ctx.LookupCC("paused"); ok {
 				return val, true
 			}
 		}

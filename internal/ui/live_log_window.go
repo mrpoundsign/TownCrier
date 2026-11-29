@@ -2,11 +2,13 @@ package ui
 
 import (
 	"fmt"
+	"image/color"
 	"strconv"
 	"strings"
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
@@ -47,70 +49,15 @@ func (v *LogsView) effectiveLiveLogPresets() []config.LiveLogPreset {
 	return config.DefaultLiveLogPresets()
 }
 
-func formatLiveLogPresetSummary(p config.LiveLogPreset) string {
-	var parts []string
-	if strings.EqualFold(strings.TrimSpace(p.SessionMode), "all") {
-		parts = append(parts, "Session: All Sessions")
-	} else {
-		parts = append(parts, "Session: Latest Session (Auto-Switching)")
-	}
-
-	plat := strings.TrimSpace(p.Platform)
-	if plat == "" {
-		plat = platformOptionAll
-	}
-	parts = append(parts, "Platform: "+plat)
-
-	evType := strings.TrimSpace(p.EventType)
-	if evType == "" {
-		evType = eventTypeAll
-	}
-	if evType != eventTypeAll {
-		parts = append(parts, "Type: "+evType)
-	}
-
-	outc := strings.TrimSpace(p.Outcome)
-	if outc == "" {
-		outc = outcomeLabelAll
-	}
-	if outc != outcomeLabelAll {
-		parts = append(parts, "Status: "+outc)
-	}
-
-	if uq := strings.TrimSpace(p.UserQuery); uq != "" {
-		parts = append(parts, "User: \""+uq+"\"")
-	}
-	if tq := strings.TrimSpace(p.TextQuery); tq != "" {
-		parts = append(parts, "Message: \""+tq+"\"")
-	}
-
-	if p.HideBots {
-		parts = append(parts, "Hide Bots: On")
-	} else {
-		parts = append(parts, "Hide Bots: Off")
-	}
-
-	if p.ShowSummary {
-		parts = append(parts, "Summary: On")
-	} else {
-		parts = append(parts, "Summary: Off")
-	}
-
-	if p.ChatScale > 0 {
-		parts = append(parts, fmt.Sprintf("Scale: %d%%", NormalizeChatScale(p.ChatScale)))
-	} else {
-		parts = append(parts, "Scale: Default")
-	}
-
-	return strings.Join(parts, "  •  ")
-}
-
 func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
-	headerTitle := widget.NewLabelWithStyle("Saved Live Log Views", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	headerSub := widget.NewLabel("Click Open Window on any card to launch a dedicated zero-chrome live log window. Use + Add Live Log to create custom filtered views.")
+	headerTitle := canvas.NewText("Saved Live Log Views", colorChromeWhite)
+	headerTitle.TextStyle = fyne.TextStyle{Bold: true}
+	headerTitle.TextSize = theme.TextHeadingSize()
+
+	headerSub := widget.NewLabel("Click Open Window on any card to launch a dedicated zero-chrome live log window. Use Add Live Log to create custom filtered views.")
 	headerSub.Wrapping = fyne.TextWrapWord
 
-	addBtn := widget.NewButtonWithIcon("+ Add Live Log", theme.ContentAddIcon(), func() {
+	addBtn := widget.NewButtonWithIcon("Add Live Log", theme.ContentAddIcon(), func() {
 		v.showLiveLogPresetDialog(nil)
 	})
 	addBtn.Importance = widget.HighImportance
@@ -119,17 +66,42 @@ func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
 		addBtn.Disable()
 	}
 
-	headerRow := container.NewBorder(nil, nil, nil, addBtn, container.NewVBox(headerTitle, headerSub))
+	headerRow := newPaddingBox(6, 0, 6, 4, container.NewBorder(nil, nil, nil, container.NewCenter(addBtn), container.NewVBox(headerTitle, headerSub)))
 
-	v.liveLogsCardsBox = container.NewGridWithColumns(2)
+	v.liveLogsCardsBox = container.NewVBox()
 	v.refreshLiveLogCards()
+
+	makeWorkflowTip := func(title, desc string, accent color.NRGBA) fyne.CanvasObject {
+		bar := canvas.NewRectangle(accent)
+		bar.SetMinSize(fyne.NewSize(3, 16))
+		bar.CornerRadius = 2
+		t := canvas.NewText(title, colorChromeWhite)
+		t.TextStyle = fyne.TextStyle{Bold: true}
+		t.TextSize = 13
+		lbl := widget.NewLabel(desc)
+		lbl.Wrapping = fyne.TextWrapWord
+		return newPaddingBox(4, 2, 4, 2, container.NewVBox(
+			container.NewHBox(bar, t),
+			container.NewThemeOverride(lbl, &mutedTextTheme{}),
+		))
+	}
+
+	workflowStrip := container.NewVBox(
+		NewSubsectionHeader("Workflow Tips & OBS Integration"),
+		NewSubgroupBox(container.NewGridWithColumns(3,
+			makeWorkflowTip("Detached Pop-Out Windows", "Open any preset as a compact, borderless feed built for OBS docks or a second monitor.", colorSkyBlue),
+			makeWorkflowTip("OBS Browser Overlay", "Assign any saved view to /overlay/chat inside Settings > OBS & Overlays.", colorSuccessGreen),
+			makeWorkflowTip("Independent Chat Zoom", "Set custom 50% to 300% text scaling per view without changing the main app.", colorWarningAmber),
+		)),
+	)
 
 	content := container.NewVBox(
 		headerRow,
 		widget.NewSeparator(),
 		v.liveLogsCardsBox,
+		newPaddingBox(6, 8, 6, 0, workflowStrip),
 	)
-	return newPanelVScroll(container.NewPadded(content))
+	return newPanelVScroll(newPaddingBox(10, 8, 16, 12, content))
 }
 
 func (v *LogsView) refreshLiveLogCards() {
@@ -149,7 +121,7 @@ func (v *LogsView) refreshLiveLogCards() {
 
 	for _, preset := range presets {
 		p := preset
-		openBtn := widget.NewButtonWithIcon("⧉ Open Window", theme.VisibilityIcon(), func() {
+		openBtn := widget.NewButtonWithIcon("Open Window", theme.VisibilityIcon(), func() {
 			v.OpenLiveLogWindow(p)
 		})
 		openBtn.Importance = widget.HighImportance
@@ -161,14 +133,51 @@ func (v *LogsView) refreshLiveLogCards() {
 			cp := p
 			v.showLiveLogPresetDialog(&cp)
 		})
+		editBtn.Importance = widget.MediumImportance
 
 		delBtn := widget.NewButtonWithIcon("Delete", theme.DeleteIcon(), func() {
 			v.deleteLiveLogPreset(p.ID)
 		})
+		delBtn.Importance = widget.MediumImportance
 
-		actions := container.NewBorder(nil, nil, nil, container.NewHBox(editBtn, delBtn), openBtn)
-		card := widget.NewCard(p.Name, formatLiveLogPresetSummary(p), actions)
-		v.liveLogsCardsBox.Add(card)
+		sessLbl := "All Sessions"
+		if strings.EqualFold(strings.TrimSpace(p.SessionMode), "latest") {
+			sessLbl = "Latest Session"
+		}
+		platLbl := strings.TrimSpace(p.Platform)
+		if platLbl == "" {
+			platLbl = platformOptionAll
+		}
+		var pills []fyne.CanvasObject
+		pills = append(pills, NewBadgePill(sessLbl, badgeSky))
+		pills = append(pills, NewBadgePill(platLbl, badgeSlate))
+		if evType := strings.TrimSpace(p.EventType); evType != "" && evType != eventTypeAll {
+			pills = append(pills, NewBadgePill(evType, badgeAmber))
+		}
+		if p.HideBots {
+			pills = append(pills, NewBadgePill("Hide Bots", badgeEmerald))
+		}
+		if p.ChatScale > 0 {
+			pills = append(pills, NewBadgePill(fmt.Sprintf("%d%% Scale", NormalizeChatScale(p.ChatScale)), badgeSlate))
+		} else {
+			pills = append(pills, NewBadgePill("Default Scale", badgeSlate))
+		}
+		pillsRow := container.NewHBox(pills...)
+
+		btnGap1 := canvas.NewRectangle(color.Transparent)
+		btnGap1.SetMinSize(fyne.NewSize(8, 1))
+		btnGap2 := canvas.NewRectangle(color.Transparent)
+		btnGap2.SetMinSize(fyne.NewSize(8, 1))
+		actions := container.NewHBox(
+			openBtn,
+			btnGap1,
+			editBtn,
+			btnGap2,
+			container.NewThemeOverride(delBtn, &dangerButtonTheme{}),
+		)
+		cardBody := newPaddingBox(0, 2, 0, 2, container.NewBorder(nil, nil, container.NewCenter(pillsRow), container.NewCenter(actions), nil))
+		card := NewSectionCard(p.Name, "", cardBody)
+		v.liveLogsCardsBox.Add(newPaddingBox(0, 3, 0, 3, card))
 	}
 	v.liveLogsCardsBox.Refresh()
 }
@@ -268,12 +277,13 @@ func (v *LogsView) OpenLiveLogWindow(preset config.LiveLogPreset) fyne.Window {
 	}
 
 	win := appInstance.NewWindow("TownCrier — " + preset.Name)
-	win.Resize(fyne.NewSize(860, 540))
+	win.Resize(fyne.NewSize(860, 514))
 
 	popView := NewLogsView(win, v.session)
 	popView.SetEmoteCache(v.emoteCache)
 	popView.SetStatusHandler(v.onStatus)
 	popView.SetOnAssignVoice(v.onAssignVoice)
+	popView.zeroChrome = true
 
 	content := popView.buildZeroChrome(preset)
 	uiRenderMu.Lock()
@@ -306,6 +316,7 @@ func (v *LogsView) OpenLiveLogWindow(preset config.LiveLogPreset) fyne.Window {
 // buildZeroChrome constructs a zero-configuration-chrome Live Log view for pop-out windows.
 // Only the optional Alerts Summary banner and the live log table are rendered.
 func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObject {
+	v.zeroChrome = true
 	v.initializing = true
 	defer func() { v.initializing = false }()
 
@@ -317,10 +328,9 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 	v.heldQueueContainer = v.buildHeldQueueBanner()
 
 	// Initialize hidden filter controls so currentFilter() and applyLivePreset() work identically.
-	_ = v.buildFilterDrawer()
+	_, _ = v.buildFilterDrawer()
 	v.refreshSessionDropdown()
 
-	tableHeader := v.buildTableHeader()
 	v.listBox = newNotifyVBoxContainer(v.updateVisibleEmotes)
 	listScroll := newPanelVScroll(v.listBox)
 	v.listScroll = listScroll
@@ -331,11 +341,12 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 	v.subscribeLiveTail()
 	v.applyLivePreset(preset)
 
-	topSection := container.NewVBox(
+	topItems := []fyne.CanvasObject{
 		v.summaryTotalsContainer,
 		v.heldQueueContainer,
-		tableHeader,
-	)
+		v.buildTableHeader(),
+	}
+	topSection := container.NewVBox(topItems...)
 
 	mainLayout := container.NewBorder(
 		topSection,

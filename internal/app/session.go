@@ -84,6 +84,7 @@ type Session struct {
 	pluginMgr         *pluginhost.Manager
 	botEngine         *bot.Engine
 	onOBSStatus       func(st obs.ClientStatus)
+	extraOBSStatus    []func(st obs.ClientStatus)
 
 	idleProvider    func() time.Duration
 	userIdle        bool
@@ -118,16 +119,23 @@ type Session struct {
 	sttSegKey        string
 	sttSegFactory    func(cfg stt.SegmenterConfig) (stt.Segmenter, error)
 	sttUttCh         chan []float32
+	sttPartialCh     chan []float32
 	sttStopCh        chan struct{}
 	sttWg            sync.WaitGroup
-	sttSpeaking      atomic.Bool
-	sttTranscribing  atomic.Bool
-	sttLastDecodeMs  atomic.Int64
-	sttSeq           atomic.Uint64
+	sttSpeaking            atomic.Bool
+	sttOverlaySpeaking     atomic.Bool
+	sttTranscribing        atomic.Bool
+	sttLastDecodeMs        atomic.Int64
+	sttSeq                 atomic.Uint64
+	sttUttGen              atomic.Uint64
+	obsMuteSyncGen         atomic.Uint64
+	obsSubtitlesMuted      atomic.Bool
+	botSubtitlesPaused     atomic.Bool
 	latestSubtitle         *ws.SubtitleEvent
 	onVoiceSubtitle        func(ev ws.SubtitleEvent)
 	onSTTStatus            func(speaking bool, transcribing bool, errText string)
 	extraSTTStatus         []func(speaking bool, transcribing bool, errText string)
+	onSubtitlesPauseState  []func()
 	recentVoiceTranscripts []bot.VoiceTranscriptEvent
 	onVoiceTranscripts     []func(bot.VoiceTranscriptEvent)
 }
@@ -218,6 +226,9 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	)
 	s.twitchConnector.SetOAuthManager(s.twitchOAuth)
 	s.twitchConnector.SetBotOAuthManager(s.twitchBotOAuth)
+	s.twitchOAuth.AddOnAuthChange(func() {
+		s.RefreshTwitchOAuth()
+	})
 	s.twitchConnector.SetOnAutoModHold(s.HandleAutoModHold)
 	s.twitchConnector.SetOnStreamStateChange(func(live bool) {
 		ch := ""
@@ -357,9 +368,10 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 					Username: username,
 				})
 			},
-			PlaySound: s.PlaySoundFile,
-			SendChat:  s.SendPlatformChat,
-			Moderate:  s.ModeratePlatformUser,
+			PlaySound:              s.PlaySoundFile,
+			SendChat:               s.SendPlatformChat,
+			Moderate:               s.ModeratePlatformUser,
+			UpdateRedemptionStatus: s.UpdatePlatformRedemptionStatus,
 			OverlayBroadcast: func(pluginUUID, eventName, jsonPayload string) {
 				if s.wsServer != nil {
 					s.wsServer.BroadcastPluginEvent(pluginUUID, eventName, jsonPayload)
@@ -379,14 +391,24 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 				return pw
 			},
 			OnOBSStatus: func(st obs.ClientStatus) {
+				s.handleOBSStatusForVoiceSubtitles(st)
 				s.mu.RLock()
 				fn := s.onOBSStatus
+				extras := slices.Clone(s.extraOBSStatus)
 				s.mu.RUnlock()
 				if fn != nil {
 					fn(st)
 				}
+				for _, extra := range extras {
+					if extra != nil {
+						extra(st)
+					}
+				}
 			},
-			Logf: log.Printf,
+			OnOBSEvent:             s.handleOBSEventForVoiceSubtitles,
+			ControlVoiceSubtitles:  s.ControlVoiceSubtitles,
+			IsVoiceSubtitlesPaused: s.IsVoiceSubtitlesPaused,
+			Logf:                   log.Printf,
 		})
 	}
 
@@ -546,6 +568,7 @@ func (s *Session) Start() error {
 	s.EvaluateIdleState()
 	s.syncVoiceSubtitles(cfg)
 	s.syncMicMonitor(cfg)
+	s.migrateLegacyWebSocketAuthToken()
 	s.syncWSServer(cfg)
 	if s.pluginMgr != nil {
 		_ = s.pluginMgr.Start()
@@ -553,8 +576,54 @@ func (s *Session) Start() error {
 	if s.botEngine != nil {
 		s.botEngine.Start()
 	}
+	s.syncOBSMuteSync(cfg)
+	s.startOAuthBackgroundRefresh()
 	syncConnectors(cfg, tw, yt, tt, kk)
 	return nil
+}
+
+func (s *Session) startOAuthBackgroundRefresh() {
+	s.mu.RLock()
+	tw := s.twitchOAuth
+	twBot := s.twitchBotOAuth
+	kk := s.kickOAuth
+	yt := s.youtubeOAuth
+	s.mu.RUnlock()
+
+	if tw != nil {
+		tw.StartBackgroundRefresh()
+	}
+	if twBot != nil {
+		twBot.StartBackgroundRefresh()
+	}
+	if kk != nil {
+		kk.StartBackgroundRefresh()
+	}
+	if yt != nil {
+		yt.StartBackgroundRefresh()
+	}
+}
+
+func (s *Session) stopOAuthBackgroundRefresh() {
+	s.mu.RLock()
+	tw := s.twitchOAuth
+	twBot := s.twitchBotOAuth
+	kk := s.kickOAuth
+	yt := s.youtubeOAuth
+	s.mu.RUnlock()
+
+	if tw != nil {
+		tw.StopBackgroundRefresh()
+	}
+	if twBot != nil {
+		twBot.StopBackgroundRefresh()
+	}
+	if kk != nil {
+		kk.StopBackgroundRefresh()
+	}
+	if yt != nil {
+		yt.StopBackgroundRefresh()
+	}
 }
 
 // Stop halts all active subsystems and transitions session to stopped state.
@@ -575,6 +644,7 @@ func (s *Session) Stop() error {
 	s.mu.Unlock()
 
 	s.stopIdleMonitor()
+	s.stopOAuthBackgroundRefresh()
 	if micMon != nil {
 		micMon.Stop()
 	}
@@ -626,6 +696,7 @@ func (s *Session) Close() error {
 	s.mu.Unlock()
 
 	s.stopIdleMonitor()
+	s.stopOAuthBackgroundRefresh()
 	if micMon != nil {
 		micMon.Stop()
 	}
@@ -684,10 +755,31 @@ func (s *Session) TwitchBotOAuth() *twitch.OAuthManager {
 	return s.twitchBotOAuth
 }
 
-// SetOnOBSStatus registers a listener invoked when OBS WebSocket v5 status changes.
+// OBSClient returns the embedded OBS WebSocket v5 client (if initialized).
+func (s *Session) OBSClient() *obs.Client {
+	s.mu.RLock()
+	eng := s.botEngine
+	s.mu.RUnlock()
+	if eng == nil {
+		return nil
+	}
+	return eng.OBSClient()
+}
+
+// SetOnOBSStatus registers the primary listener invoked when OBS WebSocket v5 status changes.
 func (s *Session) SetOnOBSStatus(fn func(obs.ClientStatus)) {
 	s.mu.Lock()
 	s.onOBSStatus = fn
+	s.mu.Unlock()
+}
+
+// AddOnOBSStatus appends an additional listener invoked when OBS WebSocket v5 status changes.
+func (s *Session) AddOnOBSStatus(fn func(obs.ClientStatus)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.extraOBSStatus = append(s.extraOBSStatus, fn)
 	s.mu.Unlock()
 }
 
@@ -776,6 +868,7 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	if s.botEngine != nil {
 		s.botEngine.SyncConfig()
 	}
+	s.syncOBSMuteSync(cfgSnap)
 	return nil
 }
 
@@ -1878,6 +1971,80 @@ func (s *Session) SetOnVolumeChanged(fn func(vol float32)) {
 	s.onVolumeChanged = fn
 }
 
+// WebSocketAuthToken returns the shared WebSocket/HTTP auth token from OS Keyring,
+// falling back to any legacy plaintext config.WebSocket.AuthToken value.
+func (s *Session) WebSocketAuthToken() string {
+	s.mu.RLock()
+	sec := s.secrets
+	var legacy string
+	if s.cfg != nil {
+		legacy = strings.TrimSpace(s.cfg.WebSocket.AuthToken)
+	}
+	s.mu.RUnlock()
+
+	if sec != nil {
+		if val, err := sec.Get(config.SecretWebSocketAuthToken); err == nil && strings.TrimSpace(val) != "" {
+			return strings.TrimSpace(val)
+		}
+	}
+	return legacy
+}
+
+// SetWebSocketAuthToken persists the WebSocket/HTTP auth token in OS Keyring (or deletes it when empty),
+// clears any legacy plaintext config.WebSocket.AuthToken field, and updates the live server.
+func (s *Session) SetWebSocketAuthToken(token string) error {
+	trimmed := strings.TrimSpace(token)
+	s.mu.RLock()
+	sec := s.secrets
+	srv := s.wsServer
+	hasLegacy := s.cfg != nil && strings.TrimSpace(s.cfg.WebSocket.AuthToken) != ""
+	s.mu.RUnlock()
+
+	if sec != nil {
+		if trimmed == "" {
+			_ = sec.Delete(config.SecretWebSocketAuthToken)
+		} else if err := sec.Set(config.SecretWebSocketAuthToken, trimmed); err != nil {
+			return err
+		}
+	}
+	if hasLegacy {
+		_ = s.UpdateConfig(func(c *config.Config) {
+			c.WebSocket.AuthToken = ""
+		})
+	}
+	if srv != nil {
+		srv.SetAuthToken(trimmed)
+		if srv.IsRunning() {
+			srv.BroadcastOverlayReload()
+		}
+	}
+	return nil
+}
+
+func (s *Session) migrateLegacyWebSocketAuthToken() {
+	s.mu.RLock()
+	sec := s.secrets
+	var legacy string
+	if s.cfg != nil {
+		legacy = strings.TrimSpace(s.cfg.WebSocket.AuthToken)
+	}
+	s.mu.RUnlock()
+
+	if sec == nil || legacy == "" {
+		return
+	}
+	existing, err := sec.Get(config.SecretWebSocketAuthToken)
+	if err != nil || strings.TrimSpace(existing) == "" {
+		if setErr := sec.Set(config.SecretWebSocketAuthToken, legacy); setErr != nil {
+			log.Printf("[Session] Warning: failed to migrate WebSocket auth token to keyring: %v", setErr)
+			return
+		}
+	}
+	_ = s.UpdateConfig(func(c *config.Config) {
+		c.WebSocket.AuthToken = ""
+	})
+}
+
 func (s *Session) syncWSServer(cfg *config.Config) {
 	if s.wsServer == nil || cfg == nil {
 		return
@@ -1886,9 +2053,10 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 	if s.pluginMgr != nil && s.pluginMgr.HasRunningOverlayWidgets() {
 		anyOn = true
 	}
+	authToken := s.WebSocketAuthToken()
 	s.wsServer.SetFeatures(controlOn, ttsOverlayOn, chatOverlayOn)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfg.EffectiveSubtitlesOverlayEnabled())
-	s.wsServer.SetAuthToken(cfg.WebSocket.AuthToken)
+	s.wsServer.SetAuthToken(authToken)
 	if !anyOn {
 		if s.wsServer.IsRunning() {
 			_ = s.wsServer.Stop()
@@ -1896,7 +2064,7 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 		return
 	}
 
-	host := strings.TrimSpace(cfg.WebSocket.Host)
+	host := ws.NormalizeHost(cfg.WebSocket.Host)
 	if host == "" {
 		host = config.DefaultWebSocketHost
 	}
@@ -1907,61 +2075,71 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 	if testing.Testing() && (cfg.WebSocket.Port == 0 || cfg.WebSocket.Port == config.DefaultWebSocketPort) {
 		port = 0
 	}
-	wantAddr := fmt.Sprintf("%s:%d", host, port)
 	if s.wsServer.IsRunning() {
-		if (port == 0 && strings.HasPrefix(s.wsServer.Addr(), host+":")) || s.wsServer.Addr() == wantAddr {
+		if s.wsServer.MatchesConfig(host, port) {
 			s.wsServer.BroadcastOverlayReload()
 			return
 		}
 		_ = s.wsServer.Stop()
 	}
-	if err := s.wsServer.Start(host, port, cfg.WebSocket.AuthToken); err != nil {
-		log.Printf("[Session] Warning: failed to start WebSocket control server on %s: %v", wantAddr, err)
+	if err := s.wsServer.Start(host, port, authToken); err != nil {
+		log.Printf("[Session] Warning: failed to start WebSocket control server on %s: %v", ws.JoinHostPort(host, port), err)
 	}
 }
 
-// OverlayURL constructs an HTTP URL pointing to the local WebSocket/Overlay server for OBS Browser Sources,
-// automatically appending any configured AuthToken and optional query parameters.
-func (s *Session) OverlayURL(path string, query map[string]string) string {
+func (s *Session) wsBindState() (bindHost, prefOverlayHost string, port int, token string, loopbackBound bool) {
 	cfg := s.Config()
-	host := config.DefaultWebSocketHost
-	port := config.DefaultWebSocketPort
-	var token string
+	bindHost = config.DefaultWebSocketHost
+	port = config.DefaultWebSocketPort
 	if cfg != nil {
-		if h := strings.TrimSpace(cfg.WebSocket.Host); h != "" && h != "0.0.0.0" {
-			host = h
+		if h := ws.NormalizeHost(cfg.WebSocket.Host); h != "" {
+			bindHost = h
 		}
+		prefOverlayHost = ws.NormalizeHost(cfg.WebSocket.OverlayHost)
 		if cfg.WebSocket.Port > 0 && cfg.WebSocket.Port <= 65535 {
 			port = cfg.WebSocket.Port
 		}
-		token = strings.TrimSpace(cfg.WebSocket.AuthToken)
 	}
+	token = s.WebSocketAuthToken()
+	loopbackBound = true
 	if s.wsServer != nil && s.wsServer.IsRunning() {
-		if addr := s.wsServer.Addr(); addr != "" {
-			if after, ok := strings.CutPrefix(addr, "0.0.0.0:"); ok {
-				addr = "127.0.0.1:" + after
-			}
-			u := &url.URL{
-				Scheme: "http",
-				Host:   addr,
-				Path:   path,
-			}
-			vals := url.Values{}
-			for k, v := range query {
-				if strings.TrimSpace(v) != "" {
-					vals.Set(k, v)
-				}
-			}
-			if token != "" {
-				vals.Set("token", token)
-			}
-			u.RawQuery = vals.Encode()
-			return u.String()
+		if bh := s.wsServer.BindHost(); bh != "" {
+			bindHost = bh
 		}
+		if p := s.wsServer.Port(); p > 0 {
+			port = p
+		}
+		loopbackBound = s.wsServer.IsLoopbackBound()
 	}
+	return bindHost, prefOverlayHost, port, token, loopbackBound
+}
+
+// ReachableOverlayHostsWith returns reachable OBS overlay hosts using the supplied LAN interface list.
+func (s *Session) ReachableOverlayHostsWith(ifaces []ws.NetworkInterface) []ws.OverlayHostOption {
+	bindHost, _, _, _, loopbackBound := s.wsBindState()
+	return ws.ReachableOverlayHosts(bindHost, loopbackBound, ifaces)
+}
+
+// ReachableOverlayHosts returns the ordered list of reachable hosts for OBS overlay URLs.
+func (s *Session) ReachableOverlayHosts() []ws.OverlayHostOption {
+	return s.ReachableOverlayHostsWith(ws.ListLANInterfaces())
+}
+
+// ResolveOverlayHostWith resolves the active OBS overlay host using the supplied LAN interface list.
+func (s *Session) ResolveOverlayHostWith(ifaces []ws.NetworkInterface) ws.OverlayHostOption {
+	bindHost, prefOverlayHost, _, _, loopbackBound := s.wsBindState()
+	return ws.ResolveOverlayHost(bindHost, prefOverlayHost, loopbackBound, ifaces)
+}
+
+// ResolveOverlayHost resolves the active host option used for generated OBS overlay URLs.
+func (s *Session) ResolveOverlayHost() ws.OverlayHostOption {
+	return s.ResolveOverlayHostWith(ws.ListLANInterfaces())
+}
+
+func buildOverlayURL(host string, port int, token, path string, query map[string]string) string {
 	u := &url.URL{
 		Scheme: "http",
-		Host:   fmt.Sprintf("%s:%d", host, port),
+		Host:   ws.JoinHostPort(host, port),
 		Path:   path,
 	}
 	vals := url.Values{}
@@ -1975,6 +2153,24 @@ func (s *Session) OverlayURL(path string, query map[string]string) string {
 	}
 	u.RawQuery = vals.Encode()
 	return u.String()
+}
+
+// OverlayURL constructs an HTTP URL pointing to the local WebSocket/Overlay server for OBS Browser Sources,
+// automatically appending any configured AuthToken and optional query parameters.
+func (s *Session) OverlayURL(path string, query map[string]string) string {
+	_, _, port, token, _ := s.wsBindState()
+	opt := s.ResolveOverlayHost()
+	return buildOverlayURL(opt.Host, port, token, path, query)
+}
+
+// LocalOverlayURL constructs an HTTP URL preferring 127.0.0.1 for local browser tools (e.g. Style Designer),
+// falling back to OverlayURL if loopback is not bound.
+func (s *Session) LocalOverlayURL(path string, query map[string]string) string {
+	_, _, port, token, loopbackBound := s.wsBindState()
+	if loopbackBound {
+		return buildOverlayURL("127.0.0.1", port, token, path, query)
+	}
+	return s.OverlayURL(path, query)
 }
 
 func (s *Session) resolveOverlayPresetAndFilter(_ context.Context, presetID string, limit int) (config.LiveLogPreset, bool, eventlog.QueryFilter) {
@@ -2264,8 +2460,9 @@ func (s *Session) SavePluginOverlayStyle(pluginUUID, widgetID string, style conf
 		return errors.New("plugin UUID and widget ID are required")
 	}
 	stCopy := config.PluginOverlayStyle{
-		CustomCSS:    style.CustomCSS,
-		UseHostTheme: style.UseHostTheme,
+		CustomCSS:       style.CustomCSS,
+		UseHostTheme:    style.UseHostTheme,
+		HideCardBorders: style.HideCardBorders,
 	}
 	if style.Values != nil {
 		stCopy.Values = maps.Clone(style.Values)
@@ -2794,7 +2991,7 @@ func (s *Session) syncAndEnrichFollowerRole(event *chat.Event) {
 	if slices.ContainsFunc(event.Roles, func(r string) bool { return strings.EqualFold(r, "follower") }) {
 		return
 	}
-	if s.bots != nil && s.bots.ShouldIgnore(event, s.Config()) {
+	if s.shouldIgnoreForBotsOrViewers(event, s.Config()) {
 		return
 	}
 
@@ -3083,6 +3280,55 @@ func formatEventLogRawTextAndEmotes(event *chat.Event) (string, []chat.EmoteSpan
 	}
 }
 
+func (s *Session) isSecondaryTwitchBot(event *chat.Event) bool {
+	if event == nil || !strings.EqualFold(event.Platform, "twitch") {
+		return false
+	}
+	s.mu.RLock()
+	botOAuth := s.twitchBotOAuth
+	s.mu.RUnlock()
+	if botOAuth == nil || !botOAuth.HasToken() {
+		return false
+	}
+	botUserID, botLogin, _ := botOAuth.StoredUser()
+	if uid := strings.TrimSpace(botUserID); uid != "" && strings.TrimSpace(event.UserID) == uid {
+		return true
+	}
+	if login := strings.TrimPrefix(strings.TrimSpace(botLogin), "@"); login != "" {
+		evLogin := strings.TrimPrefix(strings.TrimSpace(event.UserName), "@")
+		if strings.EqualFold(evLogin, login) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) shouldIgnoreForBotsOrViewers(event *chat.Event, cfg *config.Config) bool {
+	if event == nil {
+		return false
+	}
+	if cfg != nil && len(cfg.Viewers) > 0 {
+		if v, ok := config.LookupViewer(cfg.Viewers, event.Platform, event.UserID, event.UserName); ok {
+			if v.Allowed {
+				return false
+			}
+			if v.Ignored {
+				return true
+			}
+		}
+	}
+	if s.bots != nil && s.bots.ShouldIgnore(event, cfg) {
+		return true
+	}
+	if s.isSecondaryTwitchBot(event) {
+		return true
+	}
+	if s.bots == nil {
+		return event.IsBotSignal
+	}
+	return false
+}
+
 // DispatchEvent routes an inbound stream event through bot matching, routing, sanitization, and queueing.
 func (s *Session) DispatchEvent(event *chat.Event) error {
 	if event == nil {
@@ -3105,26 +3351,40 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		}
 	}
 	s.syncAndEnrichFollowerRole(event)
+	ignoredOrBot := s.shouldIgnoreForBotsOrViewers(event, cfg)
 	rawText, rawEmotes := formatEventLogRawTextAndEmotes(event)
 	consumedByBot := false
 	if s.botEngine != nil {
 		evCopy := *event
+		evCopy.IsBotSignal = ignoredOrBot
 		consumedByBot = s.botEngine.OnEvent(&evCopy)
 	}
 	if s.pluginMgr != nil {
 		evCopy := *event
+		evCopy.IsBotSignal = ignoredOrBot
 		s.pluginMgr.DispatchStreamEventWithState(&evCopy, s.EffectiveStreamSessionID(), s.IsStreamLive())
 	}
+	if event.Kind == chat.EventKindLike {
+		likeEnabled := false
+		if pCfg, ok := cfg.Platforms[event.Platform]; ok && pCfg.Notifications != nil {
+			if notif, hasNotif := pCfg.Notifications[string(chat.EventKindLike)]; hasNotif && notif.Enabled {
+				likeEnabled = true
+			}
+		}
+		if !likeEnabled {
+			return nil
+		}
+	}
 	if consumedByBot {
-		log.Printf("[Session] Event consumed by bot command: user=%q text=%q", event.UserName, event.Text)
-		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBotCommand, "Handled and consumed by bot command"))
+		log.Printf("[Session] Event consumed by bot command or trigger: user=%q text=%q", event.UserName, event.Text)
+		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBotCommand, "Handled and consumed by bot command or trigger"))
 		return nil
 	}
 
 	log.Printf("[Session] DispatchEvent: user=%q platform=%s channel=%q kind=%s text=%q roles=%v", event.UserName, event.Platform, event.Channel, event.Kind, event.Text, event.Roles)
 
-	// 1. Bot Matcher (known bots, platform bot signals, viewer blocklist/allowlist)
-	if s.bots != nil && s.bots.ShouldIgnore(event, cfg) {
+	// 1. Bot Matcher (known bots, platform bot signals, secondary bot account, viewer blocklist/allowlist)
+	if ignoredOrBot {
 		log.Printf("[Session] Event dropped by bot matcher: user=%q", event.UserName)
 		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBot, "Ignored by bot matcher or viewer blocklist"))
 		return nil
@@ -3649,6 +3909,47 @@ func (s *Session) ModeratePlatformUser(ctx context.Context, platform, action, us
 	default:
 		return fmt.Errorf("unsupported moderation platform %q", platform)
 	}
+}
+
+// UpdatePlatformRedemptionStatus fulfills or cancels a Channel Points redemption on the target platform.
+func (s *Session) UpdatePlatformRedemptionStatus(ctx context.Context, platform, rewardID, redemptionID, status string) error {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		plat = "twitch"
+	}
+	switch plat {
+	case "twitch":
+		if s.twitchConnector == nil {
+			return errors.New("twitch connector unavailable")
+		}
+		return s.twitchConnector.UpdateRedemptionStatus(ctx, rewardID, redemptionID, status)
+	default:
+		return fmt.Errorf("redemption status update is not supported on platform %q", platform)
+	}
+}
+
+// ListTwitchCustomRewards fetches the broadcaster's Twitch Channel Points custom rewards when connected via OAuth.
+func (s *Session) ListTwitchCustomRewards(ctx context.Context) ([]twitch.CustomReward, error) {
+	if s.twitchConnector == nil {
+		return nil, errors.New("twitch connector unavailable")
+	}
+	return s.twitchConnector.ListCustomRewards(ctx)
+}
+
+// ListKickCustomRewards fetches Kick channel rewards when connected via OAuth.
+func (s *Session) ListKickCustomRewards(ctx context.Context) ([]kick.CustomReward, error) {
+	if s.kickConnector == nil {
+		return nil, errors.New("kick connector unavailable")
+	}
+	return s.kickConnector.ListCustomRewards(ctx)
+}
+
+// ListTikTokGifts returns a sorted snapshot of known and live room TikTok gifts.
+func (s *Session) ListTikTokGifts() []tiktok.GiftCatalogEntry {
+	if s.tiktokConnector == nil || s.tiktokConnector.Catalog() == nil {
+		return nil
+	}
+	return s.tiktokConnector.Catalog().List()
 }
 
 func (s *Session) getBotVarProto(req *pluginv1.GetVarRequest) (*pluginv1.ActionValue, bool, error) {

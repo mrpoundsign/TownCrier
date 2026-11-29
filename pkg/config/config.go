@@ -294,15 +294,17 @@ type UpdateConfig struct {
 }
 
 const (
-	DefaultWebSocketHost = "127.0.0.1"
-	DefaultWebSocketPort = 8765
+	DefaultWebSocketHost     = "127.0.0.1"
+	DefaultWebSocketPort     = 8765
+	SecretWebSocketAuthToken = "websocket_auth_token"
 )
 
 // PluginOverlayStyle holds persisted OBS Designer styling for one plugin-provided overlay widget.
 type PluginOverlayStyle struct {
-	Values       map[string]any `json:"values,omitempty"`
-	CustomCSS    string         `json:"custom_css,omitempty"`
-	UseHostTheme bool           `json:"use_host_theme,omitempty"`
+	Values          map[string]any `json:"values,omitempty"`
+	CustomCSS       string         `json:"custom_css,omitempty"`
+	UseHostTheme    bool           `json:"use_host_theme,omitempty"`
+	HideCardBorders bool           `json:"hide_card_borders,omitempty"`
 }
 
 // WebSocketConfig configures the local dual-mode (Protobuf + JSON) WebSocket, HTTP REST control server,
@@ -322,8 +324,9 @@ type WebSocketConfig struct {
 	OverlayStyleJSON        string                        `json:"overlay_style_json,omitempty"`        // Visual style designer state JSON
 	PluginOverlayStyles     map[string]PluginOverlayStyle `json:"plugin_overlay_styles,omitempty"`     // Per-plugin-widget styles keyed by "<plugin_uuid>:<widget_id>"
 	Host                    string                        `json:"host"`
+	OverlayHost             string                        `json:"overlay_host,omitempty"` // Preferred host/IP for generated OBS overlay URLs (empty = auto)
 	Port                    int                           `json:"port"`
-	AuthToken               string                        `json:"auth_token,omitempty"`
+	AuthToken               string                        `json:"auth_token,omitempty"` // Legacy config fallback; persisted encrypted in OS Keyring under SecretWebSocketAuthToken
 }
 
 // NormalizeUnifiedOverlaySize clamps custom unified canvas dimensions to sensible bounds, defaulting to 1920x1080.
@@ -484,6 +487,7 @@ const (
 	DefaultVoiceSubtitleVadThresh   = 0.50
 	DefaultVoiceSubtitleMinSilence  = 450
 	DefaultVoiceSubtitleMaxSpeech   = 12
+	DefaultVoiceSubtitlePartialMs   = 750
 	DefaultVoiceSubtitleFadeSeconds = 10
 	DefaultVoiceSubtitleScale       = 100
 )
@@ -504,6 +508,14 @@ type PluginsConfig struct {
 	PluginSettings  map[string]map[string]any      `json:"plugin_settings,omitempty"`
 }
 
+const (
+	SubtitlePartialModeItalic    = "italic"
+	SubtitlePartialModeBlocks    = "blocks"
+	SubtitlePartialModeGarbled   = "garbled"
+	SubtitlePartialModeConfirmed = "confirmed"
+	SubtitlePartialModeOff       = "off"
+)
+
 // VoiceSubtitlesConfig configures offline microphone Speech-to-Text (Silero VAD + Whisper)
 // and multi-language OBS Browser Source subtitle fan-out.
 type VoiceSubtitlesConfig struct {
@@ -515,6 +527,9 @@ type VoiceSubtitlesConfig struct {
 	VadThreshold       float32  `json:"vad_threshold,omitempty"`        // default 0.50
 	MinSilenceMs       int      `json:"min_silence_ms,omitempty"`       // default 450
 	MaxSpeechSeconds   int      `json:"max_speech_seconds,omitempty"`   // default 12
+	LivePartials       *bool    `json:"live_partials,omitempty"`        // nil/true = emit faster self-correcting interim captions during speech
+	PartialMode        string   `json:"partial_mode,omitempty"`         // "italic" (default), "blocks", "garbled", or "off"
+	PartialIntervalMs  int      `json:"partial_interval_ms,omitempty"`  // default 750 ms between interim decodes
 	IdleUnloadMinutes  int      `json:"idle_unload_minutes,omitempty"`  // default 0 (keep warm while enabled)
 	SpokenLanguages    []string `json:"spoken_languages,omitempty"`     // default ["en", "tl"]
 	TargetLanguages    []string `json:"target_languages,omitempty"`     // default ["en", "tl", "ja"]
@@ -524,6 +539,75 @@ type VoiceSubtitlesConfig struct {
 	OverlayScale       int      `json:"overlay_scale,omitempty"`        // default 100 (50..300)
 	OverlayCustomCSS   string   `json:"overlay_custom_css,omitempty"`
 	OverlayStyleJSON   string   `json:"overlay_style_json,omitempty"`
+	OBSMuteSyncEnabled bool     `json:"obs_mute_sync_enabled,omitempty"` // pause live CC when OBSMuteSyncInput is muted in OBS
+	OBSMuteSyncInput   string   `json:"obs_mute_sync_input,omitempty"`   // OBS audio input name to mirror mute state from
+}
+
+// NormalizeVoiceSubtitlePartialMode normalizes a provisional caption display mode,
+// returning "" when unset or unrecognized.
+func NormalizeVoiceSubtitlePartialMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "off", "none", "hidden", "disabled":
+		return SubtitlePartialModeOff
+	case "blocks", "block", "redact", "redacted", "bars":
+		return SubtitlePartialModeBlocks
+	case "garbled", "garble", "scramble", "scrambled", "cipher", "decode":
+		return SubtitlePartialModeGarbled
+	case "confirmed", "stable", "hide_tail", "progressive":
+		return SubtitlePartialModeConfirmed
+	case "italic", "italics", "text", "live":
+		return SubtitlePartialModeItalic
+	default:
+		return ""
+	}
+}
+
+// EffectivePartialMode returns the active provisional caption display mode,
+// honoring legacy LivePartials=false when PartialMode is unset.
+func (v VoiceSubtitlesConfig) EffectivePartialMode() string {
+	if norm := NormalizeVoiceSubtitlePartialMode(v.PartialMode); norm != "" {
+		return norm
+	}
+	if v.LivePartials != nil && !*v.LivePartials {
+		return SubtitlePartialModeOff
+	}
+	return SubtitlePartialModeItalic
+}
+
+// EffectiveLivePartials reports whether rolling live partial captions are enabled (defaults to true when unset).
+func (v VoiceSubtitlesConfig) EffectiveLivePartials() bool {
+	return v.EffectivePartialMode() != SubtitlePartialModeOff
+}
+
+// SetLivePartials explicitly sets LivePartials so false persists across config saves
+// and keeps PartialMode synchronized.
+func (v *VoiceSubtitlesConfig) SetLivePartials(enabled bool) {
+	if v == nil {
+		return
+	}
+	val := enabled
+	v.LivePartials = &val
+	if !enabled {
+		v.PartialMode = SubtitlePartialModeOff
+		return
+	}
+	if v.PartialMode == "" || NormalizeVoiceSubtitlePartialMode(v.PartialMode) == SubtitlePartialModeOff {
+		v.PartialMode = SubtitlePartialModeItalic
+	}
+}
+
+// SetPartialMode sets the provisional caption display mode and keeps LivePartials synchronized.
+func (v *VoiceSubtitlesConfig) SetPartialMode(mode string) {
+	if v == nil {
+		return
+	}
+	norm := NormalizeVoiceSubtitlePartialMode(mode)
+	if norm == "" {
+		norm = SubtitlePartialModeItalic
+	}
+	v.PartialMode = norm
+	val := norm != SubtitlePartialModeOff
+	v.LivePartials = &val
 }
 
 func normalizeSubtitleLangCode(raw string) string {
@@ -618,8 +702,23 @@ func NormalizeVoiceSubtitlesConfig(vs *VoiceSubtitlesConfig) {
 	case vs.MaxSpeechSeconds > 30:
 		vs.MaxSpeechSeconds = 30
 	}
+	switch {
+	case vs.PartialIntervalMs <= 0:
+		vs.PartialIntervalMs = DefaultVoiceSubtitlePartialMs
+	case vs.PartialIntervalMs < 350:
+		vs.PartialIntervalMs = 350
+	case vs.PartialIntervalMs > 3000:
+		vs.PartialIntervalMs = 3000
+	}
 	if vs.IdleUnloadMinutes < 0 {
 		vs.IdleUnloadMinutes = 0
+	}
+	if strings.TrimSpace(vs.PartialMode) != "" {
+		norm := NormalizeVoiceSubtitlePartialMode(vs.PartialMode)
+		if norm == "" {
+			norm = SubtitlePartialModeItalic
+		}
+		vs.PartialMode = norm
 	}
 
 	var spoken []string
@@ -684,6 +783,7 @@ func NormalizeVoiceSubtitlesConfig(vs *VoiceSubtitlesConfig) {
 	case vs.OverlayScale > 300:
 		vs.OverlayScale = 300
 	}
+	vs.OBSMuteSyncInput = strings.TrimSpace(vs.OBSMuteSyncInput)
 }
 
 // ResolveLiveLogPreset finds a saved LiveLogPreset by ID (or case-insensitive name),
@@ -1370,6 +1470,7 @@ func DefaultConfig() *Config {
 			VadThreshold:       DefaultVoiceSubtitleVadThresh,
 			MinSilenceMs:       DefaultVoiceSubtitleMinSilence,
 			MaxSpeechSeconds:   DefaultVoiceSubtitleMaxSpeech,
+			PartialIntervalMs:  DefaultVoiceSubtitlePartialMs,
 			IdleUnloadMinutes:  0,
 			SpokenLanguages:    []string{"en", "tl"},
 			TargetLanguages:    []string{"en", "tl", "ja"},
@@ -2055,6 +2156,10 @@ func (c *Config) Clone() *Config {
 		ws := *c.VoiceDetection.WakeSoundEnabled
 		clone.VoiceDetection.WakeSoundEnabled = &ws
 	}
+	if c.VoiceSubtitles.LivePartials != nil {
+		lp := *c.VoiceSubtitles.LivePartials
+		clone.VoiceSubtitles.LivePartials = &lp
+	}
 	clone.VoiceSubtitles.SpokenLanguages = slices.Clone(c.VoiceSubtitles.SpokenLanguages)
 	clone.VoiceSubtitles.TargetLanguages = slices.Clone(c.VoiceSubtitles.TargetLanguages)
 	clone.Plugins.ExtraPaths = slices.Clone(c.Plugins.ExtraPaths)
@@ -2326,7 +2431,10 @@ func migrate(cfg *Config) error {
 	}
 	if strings.TrimSpace(cfg.WebSocket.Host) == "" {
 		cfg.WebSocket.Host = DefaultWebSocketHost
+	} else {
+		cfg.WebSocket.Host = strings.TrimSpace(cfg.WebSocket.Host)
 	}
+	cfg.WebSocket.OverlayHost = strings.TrimSpace(cfg.WebSocket.OverlayHost)
 	if cfg.WebSocket.Port <= 0 || cfg.WebSocket.Port > 65535 {
 		cfg.WebSocket.Port = DefaultWebSocketPort
 	}

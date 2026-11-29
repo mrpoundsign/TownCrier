@@ -14,8 +14,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/steampoweredtaco/gotiktoklive"
-	pb "github.com/steampoweredtaco/gotiktoklive/proto"
+	"github.com/mrpoundsign/gotiktoklive"
+	pb "github.com/mrpoundsign/gotiktoklive/proto"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -621,8 +621,22 @@ func (c *Connector) handleRawEventWithStats(rawEv gotiktoklive.Event, stats *str
 		}
 
 	case gotiktoklive.LikeEvent:
+		if e.IsHistory() {
+			if stats != nil {
+				stats.historySkipped++
+			}
+			return false
+		}
 		if stats != nil {
 			stats.likeEvents++
+		}
+		if ev := mapLikeEvent(e); ev != nil {
+			if ev.Channel == "" {
+				ev.Channel = c.Username()
+			}
+			if c.onEvent != nil {
+				c.onEvent(ev)
+			}
 		}
 
 	case gotiktoklive.RoomEvent:
@@ -1105,10 +1119,10 @@ func protoUserToTikTokUser(u *pb.User) *gotiktoklive.User {
 	}
 	username := u.GetDisplayId()
 	if username == "" {
-		username = u.GetIdStr()
+		username = u.GetNickname()
 	}
 	if username == "" {
-		username = u.GetNickname()
+		username = u.GetIdStr()
 	}
 	out := &gotiktoklive.User{
 		ID:       u.GetId(),
@@ -1181,6 +1195,40 @@ func mapUserEvent(e gotiktoklive.UserEvent) *chat.Event {
 		DisplayName:  displayName,
 		Roles:        roles,
 		FanClubLevel: fanClubLevel,
+	}
+}
+
+func mapLikeEvent(e gotiktoklive.LikeEvent) *chat.Event {
+	if e.Likes <= 0 {
+		return nil
+	}
+	userID, userName, displayName := extractUserFields(e.User)
+	roles, fanClubLevel := extractRoles(e.User, nil)
+
+	ts := time.Now()
+	if e.Timestamp > 0 {
+		ts = parseTikTokTimestamp(e.Timestamp)
+	}
+
+	msgID := "tt-like-" + strconv.FormatInt(e.MessageID, 10)
+	if e.MessageID == 0 {
+		msgID = "tt-like-" + userID + "-" + strconv.FormatInt(ts.UnixNano(), 10)
+	}
+
+	return &chat.Event{
+		ID:           msgID,
+		Platform:     "tiktok",
+		Kind:         chat.EventKindLike,
+		Timestamp:    ts,
+		UserID:       userID,
+		UserName:     userName,
+		DisplayName:  displayName,
+		Roles:        roles,
+		FanClubLevel: fanClubLevel,
+		Count:        e.Likes,
+		Amount:       float64(e.Likes),
+		UnitAmount:   float64(e.TotalLikes),
+		Currency:     "likes",
 	}
 }
 

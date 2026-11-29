@@ -142,3 +142,33 @@ func TestKickOAuthPKCEAndModeration(t *testing.T) {
 		t.Error("expected onAuthChange callback to fire on HandleUnauthorized()")
 	}
 }
+
+func TestKickTransientRefreshErrorPreservesTokens(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"server_error"}`))
+	}))
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	mgr := NewOAuthManager("cid", "sec", store)
+	mgr.SetEndpoints(srv.URL+"/oauth/authorize", srv.URL+"/oauth/token", srv.URL+"/public/v1")
+	_ = mgr.SaveToken(&TokenData{
+		AccessToken:  "kick-acc",
+		RefreshToken: "kick-ref",
+		ExpiresAt:    time.Now().Add(1 * time.Hour),
+	})
+
+	var authChanges atomic.Int32
+	mgr.SetOnAuthChange(func() { authChanges.Add(1) })
+
+	if _, err := mgr.HandleUnauthorized(context.Background()); err == nil {
+		t.Fatal("expected error from HTTP 500 refresh")
+	}
+	if !mgr.HasToken() {
+		t.Fatal("expected HasToken() == true after transient 500 error")
+	}
+	if authChanges.Load() != 0 {
+		t.Fatalf("expected 0 auth changes on transient error, got %d", authChanges.Load())
+	}
+}

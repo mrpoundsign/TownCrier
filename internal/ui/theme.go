@@ -161,21 +161,35 @@ type ObsidianTheme struct{}
 var _ fyne.Theme = (*ObsidianTheme)(nil)
 
 var (
-	colorObsidianSlate = color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xFF} // #0F172A (Window Background)
-	colorSlateSurface  = color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xFF} // #1E293B (Card & Panel Surface)
-	colorInputWell     = color.NRGBA{R: 0x0B, G: 0x11, B: 0x20, A: 0xFF} // #0B1120 (Recessed Input Field Well)
-	colorButtonSurface = color.NRGBA{R: 0x28, G: 0x35, B: 0x48, A: 0xFF} // #283548 (Elevated Button & Select Surface)
-	colorHoverSurface  = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF} // #334155 (Control Hover Highlight)
-	colorSlateBorder   = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF} // #334155 (Divider & Border)
-	colorInputBorder   = color.NRGBA{R: 0x47, G: 0x55, B: 0x69, A: 0xFF} // #475569 (Crisp Input Outline)
-	colorSkyBlue       = color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF} // #38BDF8 (Primary Accent)
-	colorSkyBlueDim    = color.NRGBA{R: 0x02, G: 0x84, B: 0xC7, A: 0xFF} // #0284C7 (Active Tab / Selection)
-	colorChromeWhite   = color.NRGBA{R: 0xF8, G: 0xFA, B: 0xFC, A: 0xFF} // #F8FAFC (Headings & Primary Text)
-	colorSlateMuted    = color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF} // #94A3B8 (Secondary / Field Label Text)
-	colorDangerRed     = color.NRGBA{R: 0xEF, G: 0x44, B: 0x44, A: 0xFF} // #EF4444 (Panic / Error)
-	colorSuccessGreen  = color.NRGBA{R: 0x22, G: 0xC5, B: 0x5E, A: 0xFF} // #22C55E (Connected / Success)
-	colorWarningAmber  = color.NRGBA{R: 0xF5, G: 0x9E, B: 0x0B, A: 0xFF} // #F59E0B (Warning / Fallback)
-	colorDisabledSlate = color.NRGBA{R: 0x47, G: 0x55, B: 0x69, A: 0xFF} // #475569 (Disabled)
+	colorObsidianSlate   = color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xFF} // #0F172A (Window Background)
+	colorFooterSurface   = color.NRGBA{R: 0x13, G: 0x1C, B: 0x2E, A: 0xFF} // #131C2E (Header & Footer Surface)
+	colorScrollTrack     = color.NRGBA{R: 0x13, G: 0x1C, B: 0x2E, A: 0xFF} // #131C2E (Scrollbar Track)
+	colorCardSurface     = color.NRGBA{R: 0x15, G: 0x1F, B: 0x32, A: 0xFF} // #151F32 (Elevated SectionCard Surface)
+	colorCardHeader      = color.NRGBA{R: 0x1A, G: 0x26, B: 0x3C, A: 0xFF} // #1A263C (SectionCard Header Band)
+	colorCardBorder      = color.NRGBA{R: 0x2B, G: 0x3B, B: 0x52, A: 0xFF} // #2B3B52 (SectionCard 1px Border)
+	colorCardHeaderSep   = color.NRGBA{R: 0x26, G: 0x35, B: 0x4C, A: 0xFF} // #26354C (Header Divider & Subsection Rule)
+	colorRowSurface      = color.NRGBA{R: 0x1B, G: 0x27, B: 0x3B, A: 0xFF} // #1B273B (Nested Row Card Surface)
+	colorRowBorder       = color.NRGBA{R: 0x2D, G: 0x3E, B: 0x57, A: 0xFF} // #2D3E57 (Nested Row Border)
+	colorSubgroupSurface = color.NRGBA{R: 0x11, G: 0x1A, B: 0x2B, A: 0xFF} // #111A2B (Inset Subgroup Panel)
+	colorSlateSurface    = color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xFF} // #1E293B (Overlay & Menu Surface)
+	colorInputWell       = color.NRGBA{R: 0x0B, G: 0x11, B: 0x20, A: 0xFF} // #0B1120 (Recessed Input Field Well)
+	colorButtonSurface   = color.NRGBA{R: 0x28, G: 0x35, B: 0x48, A: 0xFF} // #283548 (Elevated Button & Select Surface)
+	colorDisabledButton  = color.NRGBA{R: 0x14, G: 0x1E, B: 0x30, A: 0xFF} // #141E30 (Recessed Disabled Surface)
+	colorHoverSurface    = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF} // #334155 (Control Hover Highlight)
+	colorSlateBorder     = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF} // #334155 (Structural Border)
+	colorInputBorder     = color.NRGBA{R: 0x5A, G: 0x6B, B: 0x82, A: 0xFF} // #5A6B82 (Crisp >=3:1 Input & Checkbox Outline)
+	colorScrollBar       = color.NRGBA{R: 0x47, G: 0x55, B: 0x69, A: 0xCC} // #475569CC (Visible Scrollbar Thumb)
+	colorSkyBlue         = color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF} // #38BDF8 (Primary Accent & Hyperlinks)
+	colorSkySoft         = color.NRGBA{R: 0x7D, G: 0xD3, B: 0xFC, A: 0xFF} // #7DD3FC (Subsection Headers & Soft Accent Text)
+	colorSkyBlueDim      = color.NRGBA{R: 0x02, G: 0x84, B: 0xC7, A: 0xFF} // #0284C7 (Active Selection)
+	colorRailActiveBg    = color.NRGBA{R: 0x1A, G: 0x32, B: 0x52, A: 0xFF} // #1A3252 (Tinted Section Rail Active Fill)
+	colorChromeWhite     = color.NRGBA{R: 0xF8, G: 0xFA, B: 0xFC, A: 0xFF} // #F8FAFC (Headings & Primary Text)
+	colorSlateMuted      = color.NRGBA{R: 0xE2, G: 0xEA, B: 0xF4, A: 0xFF} // #E2EAF4 (Secondary / Field Label Text)
+	colorDangerRed       = color.NRGBA{R: 0xEF, G: 0x44, B: 0x44, A: 0xFF} // #EF4444 (Panic / Error)
+	colorSuccessGreen    = color.NRGBA{R: 0x22, G: 0xC5, B: 0x5E, A: 0xFF} // #22C55E (Connected / Success)
+	colorWarningAmber    = color.NRGBA{R: 0xF5, G: 0x9E, B: 0x0B, A: 0xFF} // #F59E0B (Warning / Fallback)
+	colorDisabledSlate   = color.NRGBA{R: 0xA0, G: 0xAE, B: 0xC0, A: 0xFF} // #A0AEC0 (WCAG AA Disabled & Secondary Metadata Slate)
+	colorPlaceholderGray = color.NRGBA{R: 0xA8, G: 0xB8, B: 0xCC, A: 0xFF} // #A8B8CC (Accessible Input Placeholder Text)
 )
 
 func NewObsidianTheme() *ObsidianTheme {
@@ -192,7 +206,14 @@ func (t *ObsidianTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVarian
 		return colorInputBorder
 	case theme.ColorNameForeground:
 		return colorChromeWhite
+	case theme.ColorNameForegroundOnPrimary,
+		theme.ColorNameForegroundOnError,
+		theme.ColorNameForegroundOnSuccess,
+		theme.ColorNameForegroundOnWarning:
+		return colorObsidianSlate
 	case theme.ColorNamePrimary:
+		return colorSkyBlue
+	case theme.ColorNameHyperlink:
 		return colorSkyBlue
 	case theme.ColorNameFocus:
 		return colorSkyBlue
@@ -200,6 +221,8 @@ func (t *ObsidianTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVarian
 		return colorSkyBlueDim
 	case theme.ColorNameButton:
 		return colorButtonSurface
+	case theme.ColorNameDisabledButton:
+		return colorDisabledButton
 	case theme.ColorNameHover:
 		return colorHoverSurface
 	case theme.ColorNameHeaderBackground, theme.ColorNameMenuBackground, theme.ColorNameOverlayBackground:
@@ -213,9 +236,13 @@ func (t *ObsidianTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVarian
 	case theme.ColorNameWarning:
 		return colorWarningAmber
 	case theme.ColorNameSeparator:
-		return colorSlateBorder
+		return colorCardHeaderSep
+	case theme.ColorNameScrollBar:
+		return colorScrollBar
+	case theme.ColorNameScrollBarBackground:
+		return colorScrollTrack
 	case theme.ColorNamePlaceHolder:
-		return colorSlateMuted
+		return colorPlaceholderGray
 	default:
 		return theme.DefaultTheme().Color(name, theme.VariantDark)
 	}
@@ -230,7 +257,143 @@ func (t *ObsidianTheme) Icon(name fyne.ThemeIconName) fyne.Resource {
 }
 
 func (t *ObsidianTheme) Size(name fyne.ThemeSizeName) float32 {
-	return theme.DefaultTheme().Size(name)
+	switch name {
+	case theme.SizeNameInputRadius, theme.SizeNameSelectionRadius:
+		return 6
+	case theme.SizeNameCaptionText:
+		return 12.5
+	case theme.SizeNameScrollBar:
+		return 14
+	case theme.SizeNameScrollBarSmall:
+		return 6
+	default:
+		return theme.DefaultTheme().Size(name)
+	}
+}
+
+// mutedTextTheme renders non-italic muted slate helper copy without losing readability.
+type mutedTextTheme struct {
+	ObsidianTheme
+}
+
+func (t *mutedTextTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNameForeground {
+		return color.NRGBA{R: 0xDD, G: 0xE7, B: 0xF2, A: 0xFF}
+	}
+	return t.ObsidianTheme.Color(name, variant)
+}
+
+func (t *mutedTextTheme) Size(name fyne.ThemeSizeName) float32 {
+	if name == theme.SizeNameText {
+		return 13.5
+	}
+	return t.ObsidianTheme.Size(name)
+}
+
+// dangerButtonTheme gives destructive actions (Delete) a quiet muted rose surface at rest
+// with brighter rose emphasis on hover so they stay visually distinct from neutral Edit buttons.
+type dangerButtonTheme struct {
+	ObsidianTheme
+}
+
+func (t *dangerButtonTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	switch name {
+	case theme.ColorNameButton:
+		return color.NRGBA{R: 0x52, G: 0x1B, B: 0x2E, A: 0xFF}
+	case theme.ColorNameHover:
+		return color.NRGBA{R: 0x70, G: 0x22, B: 0x3C, A: 0xFF}
+	case theme.ColorNameForeground:
+		return color.NRGBA{R: 0xFF, G: 0xE4, B: 0xE6, A: 0xFF}
+	case theme.ColorNamePrimary:
+		return color.NRGBA{R: 0xF4, G: 0x3F, B: 0x5E, A: 0xFF}
+	default:
+		return t.ObsidianTheme.Color(name, variant)
+	}
+}
+
+// skyButtonTheme gives non-primary action buttons (such as Test Run) a subtle deep-sky
+// surface at rest so they stand apart cleanly from neutral secondary controls.
+type skyButtonTheme struct {
+	ObsidianTheme
+}
+
+func (t *skyButtonTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	switch name {
+	case theme.ColorNameButton:
+		return color.NRGBA{R: 0x0C, G: 0x4A, B: 0x6E, A: 0xFF}
+	case theme.ColorNameHover:
+		return color.NRGBA{R: 0x03, G: 0x69, B: 0xA1, A: 0xFF}
+	case theme.ColorNameForeground:
+		return color.NRGBA{R: 0xE0, G: 0xF2, B: 0xFE, A: 0xFF}
+	case theme.ColorNamePrimary:
+		return color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}
+	default:
+		return t.ObsidianTheme.Color(name, variant)
+	}
+}
+
+// subtleTextTheme renders soft Chrome-Slate labels (#E2E8F0) for form field titles and callouts.
+type subtleTextTheme struct {
+	ObsidianTheme
+}
+
+func (t *subtleTextTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNameForeground {
+		return color.NRGBA{R: 0xE2, G: 0xE8, B: 0xF0, A: 0xFF}
+	}
+	return t.ObsidianTheme.Color(name, variant)
+}
+
+// linkUserTheme renders clickable chatter handles in soft Electric Sky (#BAE6FD) so interactive
+// moderation targets read as links without neon glare against Obsidian Slate rows.
+type linkUserTheme struct {
+	ObsidianTheme
+}
+
+func (t *linkUserTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNameForeground {
+		return color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF}
+	}
+	return t.ObsidianTheme.Color(name, variant)
+}
+
+// timeMutedTheme renders secondary metadata timestamps quietly behind usernames and messages.
+type timeMutedTheme struct {
+	ObsidianTheme
+}
+
+func (t *timeMutedTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNameForeground {
+		return color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}
+	}
+	return t.ObsidianTheme.Color(name, variant)
+}
+
+func (t *timeMutedTheme) Size(name fyne.ThemeSizeName) float32 {
+	if name == theme.SizeNameText {
+		return 13
+	}
+	return t.ObsidianTheme.Size(name)
+}
+
+// sectionRailTheme softens active right-hand rail buttons to a subtle tinted Slate-Blue fill.
+type sectionRailTheme struct {
+	ObsidianTheme
+}
+
+func (t *sectionRailTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	switch name {
+	case theme.ColorNamePrimary:
+		return colorRailActiveBg
+	case theme.ColorNameForegroundOnPrimary:
+		return colorSkySoft
+	case theme.ColorNameForeground:
+		return color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}
+	case theme.ColorNameHover:
+		return color.NRGBA{R: 0x1E, G: 0x2D, B: 0x45, A: 0xFF}
+	default:
+		return t.ObsidianTheme.Color(name, variant)
+	}
 }
 
 // Chat panel independent scaling constants and helpers.
@@ -394,4 +557,3 @@ func (t *ScaledChatTheme) Size(name fyne.ThemeSizeName) float32 {
 		return base
 	}
 }
-

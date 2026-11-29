@@ -64,23 +64,22 @@ func (c *Connector) SendChatMessage(ctx context.Context, text string) error {
 		}
 
 		endpoint := apiBase + "/liveChat/messages?part=snippet"
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
-		if rErr != nil {
-			if firstErr == nil {
-				firstErr = rErr
+		resp, updatedTok, dErr := doYouTubeRequestWithRetry(ctx, httpClient, c.oauthManager(), token, func(tok string) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+			if reqErr != nil {
+				return nil, reqErr
 			}
-			continue
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, dErr := httpClient.Do(req)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Content-Type", "application/json")
+			return req, nil
+		})
 		if dErr != nil {
 			if firstErr == nil {
 				firstErr = dErr
 			}
 			continue
 		}
+		token = updatedTok
 		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
 			succeeded++
 			_ = resp.Body.Close()
@@ -88,9 +87,6 @@ func (c *Connector) SendChatMessage(ctx context.Context, text string) error {
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusUnauthorized {
-			c.handleUnauthorized(ctx)
-		}
 		if firstErr == nil {
 			firstErr = fmt.Errorf("youtube send chat HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}

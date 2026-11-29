@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -77,13 +79,28 @@ func FormatTTSModeStatusSummary(mode string, speakingActive, userIdle bool, time
 	switch config.NormalizeTTSOutputMode(mode) {
 	case config.TTSModeAutoIdle:
 		if userIdle || speakingActive {
-			return fmt.Sprintf("🟢 AFK (Idle ≥%ds) — TTS Speaking Active", timeoutSec)
+			return fmt.Sprintf("AFK (Idle ≥%ds) — TTS Speaking Active", timeoutSec)
 		}
-		return fmt.Sprintf("🟡 At Computer — TTS Paused (Enables after %ds idle)", timeoutSec)
+		return fmt.Sprintf("At Computer — TTS Paused (Enables after %ds idle)", timeoutSec)
 	case config.TTSModeAlwaysOff:
-		return "⚪ TTS Muted (Standby)"
+		return "TTS Muted (Standby)"
 	default:
-		return "🟢 TTS Speaking Active (Always On)"
+		return "TTS Speaking Active"
+	}
+}
+
+// TTSModeStatusDotResource returns the bundled vector dot resource matching the given TTS mode state.
+func TTSModeStatusDotResource(mode string, speakingActive, userIdle bool) fyne.Resource {
+	switch config.NormalizeTTSOutputMode(mode) {
+	case config.TTSModeAutoIdle:
+		if userIdle || speakingActive {
+			return resStatusDotGreen
+		}
+		return resStatusDotAmber
+	case config.TTSModeAlwaysOff:
+		return resStatusDotSlate
+	default:
+		return resStatusDotGreen
 	}
 }
 
@@ -101,9 +118,20 @@ type DashboardView struct {
 	syncingModeUI bool
 	emoteCache    *EmoteCache
 
+	speakingCard       *SectionCard
 	nowPlayingLabel    *wrappedCellLabel
+	nowHeroBox         *fyne.Container
+	nowHeroTop         *fyne.Container
+	nowSpeakerText     *canvas.Text
+	nowQuoteLabel      *wrappedCellLabel
+	nowPlatIcon        *canvas.Image
+	nowVoicePill       *fyne.Container
+	nowVoicePillText   *canvas.Text
+	nowMetaLabel       *widget.Label
 	queueDepthLabel    *widget.Label
+	nextUpLabel        *widget.Label
 	ttsModeSelect      *widget.Select
+	ttsModeStatusDot   *canvas.Image
 	ttsModeStatusLabel *widget.Label
 	pauseResumeBtn     *widget.Button
 	skipBtn            *widget.Button
@@ -230,10 +258,7 @@ func (v *DashboardView) Build() fyne.CanvasObject {
 	controlsCard := v.buildControlsCard()
 	activityCard := v.buildActivityCard()
 
-	v.topSection = container.NewVBox(
-		speakingCard,
-		controlsCard,
-	)
+	v.topSection = container.NewGridWithColumns(2, speakingCard, controlsCard)
 	if !v.ttsEnabled {
 		v.topSection.Hide()
 	}
@@ -247,21 +272,68 @@ func (v *DashboardView) Build() fyne.CanvasObject {
 	)
 }
 
-func (v *DashboardView) buildSpeakingCard() *widget.Card {
+func (v *DashboardView) buildSpeakingCard() *SectionCard {
 	initialText := "Idle (No speech active)"
 	if !v.ttsEnabled {
 		initialText = "TTS Disabled"
 	}
 	v.nowPlayingLabel = newClampedWrapLabel(initialText, fyne.TextStyle{Bold: true})
 
-	cardContent := container.NewVBox(
+	v.nowPlatIcon = canvas.NewImageFromResource(resPlatformTwitch)
+	v.nowPlatIcon.FillMode = canvas.ImageFillContain
+	v.nowPlatIcon.SetMinSize(fyne.NewSize(16, 16))
+
+	v.nowSpeakerText = canvas.NewText("", colorSkySoft)
+	v.nowSpeakerText.TextStyle = fyne.TextStyle{Bold: true}
+	v.nowSpeakerText.TextSize = 16
+
+	pillFill, pillBorder, pillFg := badgeToneColors(badgeSky)
+	pillBg := canvas.NewRectangle(pillFill)
+	pillBg.CornerRadius = 10
+	pillBg.StrokeColor = pillBorder
+	pillBg.StrokeWidth = 1
+	v.nowVoicePillText = canvas.NewText("", pillFg)
+	v.nowVoicePillText.TextStyle = fyne.TextStyle{Bold: true}
+	v.nowVoicePillText.TextSize = 12.5
+	v.nowVoicePill = container.NewCenter(container.NewStack(pillBg, newPaddingBox(10, 4, 10, 4, v.nowVoicePillText)))
+	v.nowVoicePill.Hide()
+
+	v.nowQuoteLabel = newClampedWrapLabel("", fyne.TextStyle{Bold: true})
+	v.nowMetaLabel = widget.NewLabel("")
+	v.nowMetaLabel.Wrapping = fyne.TextWrapWord
+
+	nowMetaRow := NewSubgroupBox(container.NewBorder(
+		nil,
+		nil,
+		container.NewCenter(NewBadgePill("OUTPUT", badgeSlate)),
+		nil,
+		v.nowMetaLabel,
+	))
+
+	v.nowHeroTop = container.NewHBox(
+		NewBadgePill("SPEAKING LIVE", badgeEmerald),
+		container.NewCenter(v.nowPlatIcon),
+		container.NewCenter(v.nowSpeakerText),
+	)
+	v.nowHeroBox = container.NewBorder(
+		nil,
+		nowMetaRow,
+		nil, nil,
+		container.NewVBox(v.nowHeroTop, NewAccentRowCard(v.nowQuoteLabel, badgeSky)),
+	)
+	v.nowHeroBox.Hide()
+
+	cardContent := container.NewStack(
 		v.nowPlayingLabel,
+		v.nowHeroBox,
 	)
 
-	return widget.NewCard("Currently Speaking", "Active speech output", cardContent)
+	v.speakingCard = NewSectionCard("Currently Speaking", "Active speech output", cardContent)
+	v.speakingCard.SetHeaderRight(v.nowVoicePill)
+	return v.speakingCard
 }
 
-func (v *DashboardView) buildControlsCard() *widget.Card {
+func (v *DashboardView) buildControlsCard() *SectionCard {
 	q := v.session.Queue()
 	initialDepth := 0
 	isPaused := false
@@ -274,7 +346,7 @@ func (v *DashboardView) buildControlsCard() *widget.Card {
 	if !v.ttsEnabled {
 		queueText = "TTS Disabled"
 	}
-	v.queueDepthLabel = widget.NewLabel(queueText)
+	v.queueDepthLabel = widget.NewLabelWithStyle(queueText, fyne.TextAlignTrailing, fyne.TextStyle{Bold: true})
 
 	pauseText := "Pause Speech"
 	pauseIcon := theme.MediaPauseIcon()
@@ -294,6 +366,7 @@ func (v *DashboardView) buildControlsCard() *widget.Card {
 		}
 		v.SyncQueueState(q.IsPaused(), q.IsPanicked())
 	})
+	v.pauseResumeBtn.Importance = widget.HighImportance
 
 	v.skipBtn = widget.NewButtonWithIcon("Skip Current", theme.MediaFastForwardIcon(), func() {
 		if q != nil {
@@ -306,6 +379,7 @@ func (v *DashboardView) buildControlsCard() *widget.Card {
 			q.Clear()
 		}
 	})
+	v.clearBtn.Importance = widget.MediumImportance
 
 	if !v.ttsEnabled {
 		v.pauseResumeBtn.Disable()
@@ -327,6 +401,7 @@ func (v *DashboardView) buildControlsCard() *widget.Card {
 		userIdle = v.session.IsUserIdle()
 	}
 
+	v.ttsModeStatusDot = newStatusDotIcon(TTSModeStatusDotResource(curMode, speakingActive, userIdle))
 	v.ttsModeStatusLabel = widget.NewLabelWithStyle(
 		FormatTTSModeStatusSummary(curMode, speakingActive, userIdle, timeoutSec),
 		fyne.TextAlignLeading,
@@ -361,21 +436,43 @@ func (v *DashboardView) buildControlsCard() *widget.Card {
 	modeRow := container.NewBorder(
 		nil,
 		nil,
-		container.NewHBox(widget.NewLabel("TTS Mode:"), v.ttsModeSelect),
+		container.NewHBox(widget.NewLabel("TTS Mode:"), wrapSelectMinWidth(v.ttsModeSelect, TTSOutputModeOptions...)),
 		nil,
-		v.ttsModeStatusLabel,
+		newStatusIndicatorRow(v.ttsModeStatusDot, v.ttsModeStatusLabel),
 	)
 
-	buttonsRow := container.NewGridWithColumns(3, v.pauseResumeBtn, v.skipBtn, v.clearBtn)
-
-	cardContent := container.NewVBox(
-		modeRow,
-		widget.NewSeparator(),
-		container.NewBorder(nil, nil, v.queueDepthLabel, nil),
-		buttonsRow,
+	buttonsRow := container.NewHBox(
+		v.pauseResumeBtn,
+		newPaddingBox(8, 0, 0, 0, v.skipBtn),
+		layout.NewSpacer(),
+		v.clearBtn,
 	)
 
-	return widget.NewCard("Queue & Playback Controls", "Manage live TTS output mode and speech queue", cardContent)
+	v.nextUpLabel = widget.NewLabel("")
+	v.nextUpLabel.Wrapping = fyne.TextWrapWord
+	nextUpDepth := 0
+	if q != nil {
+		nextUpDepth = q.Depth()
+	}
+	v.refreshNextUpSummary(nextUpDepth)
+	nextUpRow := NewSubgroupBox(container.NewBorder(
+		nil,
+		nil,
+		container.NewCenter(NewBadgePill("NEXT UP", badgeSlate)),
+		nil,
+		v.nextUpLabel,
+	))
+
+	cardContent := container.NewBorder(
+		nil,
+		nextUpRow,
+		nil, nil,
+		container.NewVBox(modeRow, widget.NewSeparator(), buttonsRow),
+	)
+
+	card := NewSectionCard("Queue & Playback Controls", "Manage live TTS output mode and speech queue", cardContent)
+	card.SetHeaderRight(container.NewThemeOverride(v.queueDepthLabel, &subtleTextTheme{}))
+	return card
 }
 
 func (v *DashboardView) isEventLoggingActive() bool {
@@ -417,7 +514,7 @@ func activityEntryToLogEntry(e ActivityEntry) eventlog.Entry {
 	}
 }
 
-func (v *DashboardView) buildActivityCard() *widget.Card {
+func (v *DashboardView) buildActivityCard() *SectionCard {
 	v.mu.Lock()
 	if v.logView == nil {
 		v.logView = NewLogsView(v.window, v.session)
@@ -430,6 +527,7 @@ func (v *DashboardView) buildActivityCard() *widget.Card {
 	buffered := slices.Clone(v.activities)
 	v.mu.Unlock()
 
+	lv.dashboardMode = true
 	preset := v.defaultLiveLogPreset()
 	logContent := lv.buildZeroChrome(preset)
 	lv.SetTabActive(tabActive)
@@ -444,7 +542,8 @@ func (v *DashboardView) buildActivityCard() *widget.Card {
 		}
 	}
 
-	return widget.NewCard("Live Activity Feed", "Recent chatter messages and stream alerts", newWidthClampContainer(logContent))
+	card := NewSectionCard("Live Activity Feed", "Recent chatter messages & alerts  •  Click username to moderate  •  Click TTS status for voice", newWidthClampContainer(logContent))
+	return card
 }
 
 // SetTabActive notifies DashboardView whether its tab is currently visible in the main window.
@@ -715,6 +814,7 @@ func (v *DashboardView) SyncTTSState(enabled bool) {
 					depth = v.session.Queue().Depth()
 				}
 				v.queueDepthLabel.SetText(fmt.Sprintf("Queue: %d pending items", depth))
+				v.refreshNextUpSummary(depth)
 			}
 			if v.pauseResumeBtn != nil {
 				v.pauseResumeBtn.Enable()
@@ -756,7 +856,12 @@ func (v *DashboardView) SyncTTSModeState(mode string, speakingActive bool, userI
 			}
 		}
 		if v.ttsModeStatusLabel != nil {
-			v.ttsModeStatusLabel.SetText(FormatTTSModeStatusSummary(mode, speakingActive, userIdle, timeoutSec))
+			setStatusIndicator(
+				v.ttsModeStatusDot,
+				v.ttsModeStatusLabel,
+				TTSModeStatusDotResource(mode, speakingActive, userIdle),
+				FormatTTSModeStatusSummary(mode, speakingActive, userIdle, timeoutSec),
+			)
 		}
 	})
 }
@@ -788,22 +893,29 @@ func (v *DashboardView) SyncQueueState(paused, panicked bool) {
 	if v.nowPlayingLabel != nil {
 		var current *queue.Item
 		micPaused := false
+		depth := 0
 		if v.session != nil && v.session.Queue() != nil {
 			q := v.session.Queue()
 			current = q.CurrentItem()
 			micPaused = q.IsMicPaused()
+			depth = q.Depth()
 		}
+		v.refreshNextUpSummary(depth)
 		idle := current == nil
 		switch {
 		case panicked:
-			v.nowPlayingLabel.SetText("🚨 PANIC MUTE ACTIVE — All TTS Silenced (Click Unmute or press Esc to resume)")
+			v.setSpeakingHeroVisible(false)
+			v.nowPlayingLabel.SetText("PANIC MUTE ACTIVE — All TTS Silenced (Click Unmute or press Esc to resume)")
 		case paused && idle:
-			v.nowPlayingLabel.SetText("⏸️ Speech Paused")
+			v.setSpeakingHeroVisible(false)
+			v.nowPlayingLabel.SetText("Speech Paused")
 		case micPaused && idle:
-			v.nowPlayingLabel.SetText("🎙️ Speech Paused (Mic Active)")
+			v.setSpeakingHeroVisible(false)
+			v.nowPlayingLabel.SetText("Speech Paused (Mic Active)")
 		case !idle:
-			v.nowPlayingLabel.SetText(v.formatSpeakingText(current))
+			v.updateCurrentlySpeaking(current)
 		default:
+			v.setSpeakingHeroVisible(false)
 			v.nowPlayingLabel.SetText("Idle (No speech active)")
 		}
 	}
@@ -814,18 +926,53 @@ func (v *DashboardView) formatSpeakingText(item *queue.Item) string {
 	if item.Event != nil && item.Event.UserName != "" {
 		speaker = item.Event.UserName
 	}
-	prefix := "🗣️ Speaking"
+	prefix := "Speaking"
 	if v.session != nil && v.session.Queue() != nil {
 		q := v.session.Queue()
 		switch {
 		case q.IsPaused():
-			prefix = "⏸️ Paused"
+			prefix = "Paused"
 		case q.IsMicPaused():
-			prefix = "🎙️ Paused (Mic Active)"
+			prefix = "Paused (Mic Active)"
 		}
 	}
-	return fmt.Sprintf("%s [%s]: %s (Voice: %s, Speed: %.2fx)",
-		prefix, speaker, item.Text, tts.VoiceDisplayName(item.VoiceID), item.Speed)
+	return fmt.Sprintf("%s — %s: %q  •  Voice: %s  •  Speed: %.2fx",
+		prefix, speaker, item.Text, cleanVoiceDisplayName(item.VoiceID), item.Speed)
+}
+
+func (v *DashboardView) setSpeakingHeroVisible(visible bool) {
+	if v.nowPlayingLabel != nil {
+		if visible {
+			v.nowPlayingLabel.Hide()
+		} else {
+			v.nowPlayingLabel.Show()
+		}
+	}
+	if v.nowVoicePill != nil {
+		if visible {
+			v.nowVoicePill.Show()
+		} else {
+			v.nowVoicePill.Hide()
+		}
+		v.nowVoicePill.Refresh()
+	}
+	if v.nowHeroTop != nil {
+		v.nowHeroTop.Refresh()
+	}
+	if v.nowHeroBox != nil {
+		if visible {
+			v.nowHeroBox.Show()
+		} else {
+			v.nowHeroBox.Hide()
+		}
+		v.nowHeroBox.Refresh()
+	}
+	if v.speakingCard != nil {
+		v.speakingCard.Refresh()
+	}
+	if v.topSection != nil {
+		v.topSection.Refresh()
+	}
 }
 
 func (v *DashboardView) updateCurrentlySpeaking(item *queue.Item) {
@@ -836,28 +983,98 @@ func (v *DashboardView) updateCurrentlySpeaking(item *queue.Item) {
 		return
 	}
 	v.nowPlayingLabel.SetText(v.formatSpeakingText(item))
+	if v.nowHeroBox != nil {
+		speaker := "Unknown"
+		plat := ""
+		if item.Event != nil {
+			if item.Event.UserName != "" {
+				speaker = item.Event.UserName
+			}
+			plat = item.Event.Platform
+		}
+		if v.nowPlatIcon != nil {
+			v.nowPlatIcon.Resource = platformIconResource(plat)
+			v.nowPlatIcon.Refresh()
+		}
+		if v.nowSpeakerText != nil {
+			v.nowSpeakerText.Text = speaker
+			v.nowSpeakerText.Refresh()
+		}
+		if v.nowQuoteLabel != nil {
+			v.nowQuoteLabel.SetText(fmt.Sprintf("%q", item.Text))
+		}
+		if v.nowVoicePillText != nil {
+			v.nowVoicePillText.Text = fmt.Sprintf("%s • %.2fx", cleanVoiceDisplayName(item.VoiceID), item.Speed)
+			v.nowVoicePillText.Refresh()
+		}
+		if v.nowMetaLabel != nil {
+			outDesc := "Direct WASAPI Audio Output"
+			if v.session != nil && v.session.Config() != nil && strings.TrimSpace(v.session.Config().Audio.DeviceName) != "" {
+				outDesc = strings.TrimSpace(v.session.Config().Audio.DeviceName)
+			}
+			v.nowMetaLabel.SetText(outDesc + "  •  Low-latency Neural TTS Active")
+		}
+		if v.logView != nil && item.Event != nil && item.Event.ID != "" {
+			v.logView.SetActiveSpeakingID(item.Event.ID)
+		}
+		v.setSpeakingHeroVisible(true)
+	}
 }
 
 func (v *DashboardView) updateFinishedSpeaking(item *queue.Item) {
 	if !v.ttsEnabled || v.nowPlayingLabel == nil {
 		return
 	}
+	if v.logView != nil {
+		v.logView.SetActiveSpeakingID("")
+	}
+	v.setSpeakingHeroVisible(false)
 	if v.session != nil && v.session.IsPanicked() {
-		v.nowPlayingLabel.SetText("🚨 PANIC MUTE ACTIVE — All TTS Silenced (Click Unmute or press Esc to resume)")
+		v.nowPlayingLabel.SetText("PANIC MUTE ACTIVE — All TTS Silenced (Click Unmute or press Esc to resume)")
 		return
 	}
 	if v.session != nil && v.session.Queue() != nil {
 		q := v.session.Queue()
 		if q.IsPaused() {
-			v.nowPlayingLabel.SetText("⏸️ Speech Paused")
+			v.nowPlayingLabel.SetText("Speech Paused")
 			return
 		}
 		if q.IsMicPaused() {
-			v.nowPlayingLabel.SetText("🎙️ Speech Paused (Mic Active)")
+			v.nowPlayingLabel.SetText("Speech Paused (Mic Active)")
 			return
 		}
 	}
 	v.nowPlayingLabel.SetText("Idle (No speech active)")
+}
+
+func (v *DashboardView) refreshNextUpSummary(depth int) {
+	if v.nextUpLabel == nil {
+		return
+	}
+	if !v.ttsEnabled {
+		v.nextUpLabel.SetText("TTS output disabled")
+		return
+	}
+	if v.session != nil && v.session.IsPanicked() {
+		v.nextUpLabel.SetText("Output muted — pending speech held until unmuted")
+		return
+	}
+	if v.session != nil && v.session.Queue() != nil && v.session.Queue().IsPaused() {
+		if depth > 0 {
+			v.nextUpLabel.SetText(fmt.Sprintf("Speech paused — %d queued item(s) waiting", depth))
+		} else {
+			v.nextUpLabel.SetText("Speech paused — incoming messages will queue")
+		}
+		return
+	}
+	switch {
+	case depth <= 0:
+		v.nextUpLabel.SetText("Queue idle — incoming messages speak immediately")
+	case depth == 1:
+		v.nextUpLabel.SetText("1 queued message waiting in speech buffer")
+	default:
+		v.nextUpLabel.SetText(fmt.Sprintf("%d queued messages waiting in speech buffer", depth))
+	}
 }
 
 func (v *DashboardView) updateQueueDepth(depth int) {
@@ -865,4 +1082,5 @@ func (v *DashboardView) updateQueueDepth(depth int) {
 		return
 	}
 	v.queueDepthLabel.SetText(fmt.Sprintf("Queue: %d pending items", depth))
+	v.refreshNextUpSummary(depth)
 }

@@ -780,6 +780,69 @@ func TestVoiceSubtitlesConfigAndOverlayFeatureGating(t *testing.T) {
 	if loaded.VoiceSubtitles.OverlayFadeSeconds != -1 || loaded.VoiceSubtitles.OverlayPosition != "top" || loaded.VoiceSubtitles.OverlayAlign != "left" {
 		t.Fatalf("unexpected overlay properties after round-trip: %+v", loaded.VoiceSubtitles)
 	}
+
+	// Verify LivePartials defaults to true, persists false, and Clone isolates pointer
+	if !DefaultConfig().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected VoiceSubtitles.EffectiveLivePartials() to default to true")
+	}
+	cfg.VoiceSubtitles.SetLivePartials(false)
+	cfg.VoiceSubtitles.PartialIntervalMs = 100 // should clamp to 350
+	cloned := cfg.Clone()
+	cloned.VoiceSubtitles.SetLivePartials(true)
+	if cfg.VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected Clone() to isolate VoiceSubtitles.LivePartials pointer")
+	}
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save() with LivePartials=false failed: %v", err)
+	}
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() with LivePartials=false failed: %v", err)
+	}
+	if reloaded.VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected LivePartials=false to persist across Save/Load")
+	}
+	if reloaded.VoiceSubtitles.EffectivePartialMode() != SubtitlePartialModeOff {
+		t.Fatalf("expected EffectivePartialMode()=%q when LivePartials=false, got %q", SubtitlePartialModeOff, reloaded.VoiceSubtitles.EffectivePartialMode())
+	}
+	if reloaded.VoiceSubtitles.PartialIntervalMs != 350 {
+		t.Fatalf("expected PartialIntervalMs to clamp to 350, got %d", reloaded.VoiceSubtitles.PartialIntervalMs)
+	}
+
+	// Verify PartialMode normalization, SetPartialMode sync, and Save/Load round-trip
+	if NormalizeVoiceSubtitlePartialMode("GARBLED") != SubtitlePartialModeGarbled ||
+		NormalizeVoiceSubtitlePartialMode("blocks") != SubtitlePartialModeBlocks ||
+		NormalizeVoiceSubtitlePartialMode("confirmed") != SubtitlePartialModeConfirmed ||
+		NormalizeVoiceSubtitlePartialMode("hidden") != SubtitlePartialModeOff ||
+		NormalizeVoiceSubtitlePartialMode("italics") != SubtitlePartialModeItalic ||
+		NormalizeVoiceSubtitlePartialMode("unknown") != "" {
+		t.Fatal("unexpected NormalizeVoiceSubtitlePartialMode result")
+	}
+	for _, mode := range []string{SubtitlePartialModeBlocks, SubtitlePartialModeGarbled, SubtitlePartialModeConfirmed, SubtitlePartialModeOff, SubtitlePartialModeItalic} {
+		cfg.VoiceSubtitles.SetPartialMode(mode)
+		if err := Save(cfgPath, cfg); err != nil {
+			t.Fatalf("Save() with PartialMode=%q failed: %v", mode, err)
+		}
+		gotCfg, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load() with PartialMode=%q failed: %v", mode, err)
+		}
+		if gotCfg.VoiceSubtitles.EffectivePartialMode() != mode {
+			t.Fatalf("expected EffectivePartialMode()=%q after round-trip, got %q", mode, gotCfg.VoiceSubtitles.EffectivePartialMode())
+		}
+		wantLive := mode != SubtitlePartialModeOff
+		if gotCfg.VoiceSubtitles.EffectiveLivePartials() != wantLive {
+			t.Fatalf("expected EffectiveLivePartials()=%v for PartialMode=%q", wantLive, mode)
+		}
+	}
+
+	// Legacy config with LivePartials=false and empty PartialMode maps to "off"
+	legacyOff := VoiceSubtitlesConfig{}
+	offVal := false
+	legacyOff.LivePartials = &offVal
+	if legacyOff.EffectivePartialMode() != SubtitlePartialModeOff || legacyOff.EffectiveLivePartials() {
+		t.Fatalf("expected legacy LivePartials=false to map to off, got %q (live=%v)", legacyOff.EffectivePartialMode(), legacyOff.EffectiveLivePartials())
+	}
 }
 
 func TestPluginsConfigDefaultsCloneAndLegacyLoad(t *testing.T) {
@@ -997,6 +1060,42 @@ func TestVoiceDetectionMasterToggleAndGating(t *testing.T) {
 	if len(loadedWake.Bot.VoiceCommands) == 0 || !loadedWake.Bot.VoiceCommands[0].IgnoreWakeWord {
 		t.Fatalf("expected IgnoreWakeWord=true to survive JSON round-trip")
 	}
+
+	// OBS Mute Sync and OBS trigger filter round-trip & normalization
+	vsSync := VoiceSubtitlesConfig{
+		OBSMuteSyncEnabled: true,
+		OBSMuteSyncInput:   "  Mic/Aux  ",
+	}
+	NormalizeVoiceSubtitlesConfig(&vsSync)
+	if !vsSync.OBSMuteSyncEnabled || vsSync.OBSMuteSyncInput != "Mic/Aux" {
+		t.Fatalf("expected trimmed OBSMuteSyncInput='Mic/Aux', got %+v", vsSync)
+	}
+
+	cfg.VoiceSubtitles.OBSMuteSyncEnabled = true
+	cfg.VoiceSubtitles.OBSMuteSyncInput = "  Shure MV7  "
+	cfg.Bot.Triggers = append(cfg.Bot.Triggers, BotTriggerDef{
+		ID:             "tr-obs-mute",
+		Name:           "Mic Mute",
+		Enabled:        true,
+		Source:         "obs_event",
+		EventKind:      "InputMuteStateChanged",
+		OBSInputFilter: "Mic/Aux",
+		OBSMuteState:   "muted",
+		ActionID:       "act-1",
+	})
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save with OBS mute sync: %v", err)
+	}
+	loadedSync, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load with OBS mute sync: %v", err)
+	}
+	if !loadedSync.VoiceSubtitles.OBSMuteSyncEnabled || loadedSync.VoiceSubtitles.OBSMuteSyncInput != "Shure MV7" {
+		t.Fatalf("expected OBS mute sync fields to round-trip and trim, got %+v", loadedSync.VoiceSubtitles)
+	}
+	if len(loadedSync.Bot.Triggers) == 0 || loadedSync.Bot.Triggers[0].OBSInputFilter != "Mic/Aux" || loadedSync.Bot.Triggers[0].OBSMuteState != "muted" {
+		t.Fatalf("expected OBS trigger filter fields to round-trip, got %+v", loadedSync.Bot.Triggers)
+	}
 }
 
 func TestBotOBSSubActionCloneAndRoundTrip(t *testing.T) {
@@ -1176,6 +1275,75 @@ func TestPluginOverlayStylesCloneAndRoundTrip(t *testing.T) {
 	}
 	if !got.UseHostTheme || got.CustomCSS != origEntry.CustomCSS || got.Values["accent_color"] != "#38BDF8" || got.Values["show_thumbnail"] != true {
 		t.Fatalf("unexpected round-tripped PluginOverlayStyle: %+v", got)
+	}
+}
+
+func TestBotTriggerAndRedemptionSubActionCloneAndRoundTrip(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Triggers = []BotTriggerDef{
+		{
+			ID:              "tr-1",
+			Name:            "Hydrate",
+			Enabled:         true,
+			Source:          "platform_event",
+			EventKind:       "redemption",
+			Platform:        "twitch",
+			MinAmount:       100,
+			MaxAmount:       500,
+			RewardFilter:    "Hydrate",
+			ItemFilterMode:  "contains",
+			CooldownSec:     15,
+			UserCooldownSec: 60,
+			ConsumeTTS:      true,
+			ActionID:        "act-1",
+		},
+	}
+	cfg.Bot.Actions = []BotActionDef{
+		{
+			ID:      "act-1",
+			Name:    "Handle Redemption",
+			Enabled: true,
+			SubActions: []BotSubActionDef{
+				{
+					ID:               "sa-1",
+					Kind:             "redemption_status",
+					Enabled:          true,
+					Platform:         "twitch",
+					RedemptionStatus: "CANCELED",
+					RewardID:         "rew-custom",
+					RedemptionID:     "%redemptionId%",
+				},
+			},
+		},
+	}
+
+	cloned := cfg.Clone()
+	cloned.Bot.Triggers[0].MaxAmount = 999
+	cloned.Bot.Triggers[0].ConsumeTTS = false
+	cloned.Bot.Actions[0].SubActions[0].RedemptionStatus = "FULFILLED"
+	if cfg.Bot.Triggers[0].MaxAmount != 500 || !cfg.Bot.Triggers[0].ConsumeTTS {
+		t.Fatal("expected Clone() to isolate Bot.Triggers")
+	}
+	if cfg.Bot.Actions[0].SubActions[0].RedemptionStatus != "CANCELED" {
+		t.Fatal("expected Clone() to isolate Bot.Actions.SubActions")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	tr := loaded.Bot.Triggers[0]
+	if tr.MinAmount != 100 || tr.MaxAmount != 500 || tr.ItemFilterMode != "contains" || tr.UserCooldownSec != 60 || !tr.ConsumeTTS {
+		t.Fatalf("unexpected round-tripped BotTriggerDef: %+v", tr)
+	}
+	sa := loaded.Bot.Actions[0].SubActions[0]
+	if sa.RedemptionStatus != "CANCELED" || sa.RewardID != "rew-custom" || sa.RedemptionID != "%redemptionId%" {
+		t.Fatalf("unexpected round-tripped BotSubActionDef: %+v", sa)
 	}
 }
 

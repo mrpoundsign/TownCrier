@@ -50,11 +50,11 @@ func TestKickTabViewBuild(t *testing.T) {
 	kickView.enableCheck.SetChecked(true)
 	kickView.channelEntry.SetText("nanaseriously#4014200")
 	kickView.UpdateStatus("disconnected", "Channel lookup failed — enter nanaseriously#chatroom_id")
-	if kickView.statusBadge.Text != "🔴 Disconnected (Channel lookup failed — enter nanaseriously#chatroom_id)" {
+	if kickView.statusBadge.Text != "Disconnected (Channel lookup failed — enter nanaseriously#chatroom_id)" {
 		t.Errorf("unexpected statusBadge on disconnected error: %q", kickView.statusBadge.Text)
 	}
 	kickView.UpdateStatus("waiting", "nanaseriously")
-	if kickView.statusBadge.Text != "🟡 Connected to Chat (Waiting for Stream)..." {
+	if kickView.statusBadge.Text != "Connected to Chat (Waiting for Stream)..." {
 		t.Errorf("unexpected statusBadge on waiting: %q", kickView.statusBadge.Text)
 	}
 

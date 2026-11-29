@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
 
@@ -24,6 +25,7 @@ type KickTabView struct {
 
 	channelEntry       *ScrollPassEntry
 	channelRow         *fyne.Container
+	statusDot          *canvas.Image
 	statusBadge        *widget.Label
 	hintLabel          *widget.Label
 	modHintLabel       *widget.Label
@@ -42,10 +44,10 @@ type KickTabView struct {
 	roleChecks         map[string]*widget.Check
 	paidOnlyCheck      *widget.Check
 	overrides          *PlatformOverridesControl
-	connCard           *widget.Card
-	rulesCard          *widget.Card
-	notifsCard         *widget.Card
-	overridesCard      *widget.Card
+	connCard           *SectionCard
+	rulesCard          *SectionCard
+	notifsCard         *SectionCard
+	overridesCard      *SectionCard
 	panel              *sectionedPanel
 	notifChecks        []*widget.Check
 	notifEntries       []*ScrollPassEntry
@@ -171,32 +173,33 @@ func (v *KickTabView) UpdateStatus(status string, detail string) {
 		}
 		switch status {
 		case "connected", "live":
-			v.statusBadge.SetText("🟢 Live (" + detail + ")")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotGreen, "Live ("+detail+")")
 		case "waiting":
-			v.statusBadge.SetText("🟡 Connected to Chat (Waiting for Stream)...")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Connected to Chat (Waiting for Stream)...")
 		case "connecting":
-			v.statusBadge.SetText("🟡 Connecting (" + detail + ")...")
+			setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Connecting ("+detail+")...")
 		case "disconnected":
 			switch {
 			case v.enableCheck != nil && v.enableCheck.Checked && detail != "" && detail != "Stopped":
-				v.statusBadge.SetText("🔴 Disconnected (" + detail + ")")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotRed, "Disconnected ("+detail+")")
 			case v.enableCheck != nil && v.enableCheck.Checked && v.channelEntry != nil && v.channelEntry.Text != "" && detail == "":
-				v.statusBadge.SetText("🟡 Waiting for Stream (" + v.channelEntry.Text + ")...")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+v.channelEntry.Text+")...")
 			default:
-				v.statusBadge.SetText("⚪ Disconnected")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disconnected")
 			}
 		default:
 			if v.enableCheck != nil && v.enableCheck.Checked && v.channelEntry != nil && v.channelEntry.Text != "" {
-				v.statusBadge.SetText("🟡 Waiting for Stream (" + v.channelEntry.Text + ")...")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+v.channelEntry.Text+")...")
 			} else {
-				v.statusBadge.SetText("⚪ Disconnected")
+				setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disconnected")
 			}
 		}
 	})
 }
 
-func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Card {
-	v.statusBadge = widget.NewLabelWithStyle("⚪ Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCard {
+	v.statusDot = newStatusDotIcon(resStatusDotSlate)
+	v.statusBadge = widget.NewLabelWithStyle("Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
 	v.channelEntry = NewScrollPassEntry()
 	v.channelEntry.SetPlaceHolder("e.g. channelname, channelname#chatroom_id, or channelname#channel_id:chatroom_id")
@@ -242,21 +245,13 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Ca
 		v.UpdateStatus(status, detail)
 	})
 
-	v.hintLabel = widget.NewLabelWithStyle(
-		"⚠️ Unofficial Pusher WebSocket Connector (may break if Kick changes internal schema): Enter your Kick channel name or URL. Chat, subscriptions, gifted subs, and moderation deletions stream with zero OAuth required. Tip: If Cloudflare blocks automatic channel lookup, enter channelname#chatroom_id (or channelname#channel_id:chatroom_id).",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	v.hintLabel = widget.NewLabel("Unofficial Pusher WebSocket Connector (may break if Kick changes internal schema): Enter your Kick channel name or URL. Chat, subscriptions, gifted subs, and moderation deletions stream with zero OAuth required. Tip: If Cloudflare blocks automatic channel lookup, enter channelname#chatroom_id (or channelname#channel_id:chatroom_id).")
 	v.hintLabel.Wrapping = fyne.TextWrapWord
 
 	lookupURL, _ := url.Parse(kickChannelInfoLookupURL)
 	v.infoLink = widget.NewHyperlink("🔍 Look up Kick Channel & Chatroom ID (b3ck.com/kick/info)", lookupURL)
 
-	v.modHintLabel = widget.NewLabelWithStyle(
-		"🛡️ Optional OAuth: Sign in with Kick (OAuth 2.1 PKCE) to enable official Public API v1 channel/live detection and Chat Log moderation (Delete, Timeout, Ban).",
-		fyne.TextAlignLeading,
-		fyne.TextStyle{Italic: true},
-	)
+	v.modHintLabel = widget.NewLabel("Optional OAuth: Sign in with Kick (OAuth 2.1 PKCE) to enable official Public API v1 channel/live detection and Chat Log moderation (Delete, Timeout, Ban).")
 	v.modHintLabel.Wrapping = fyne.TextWrapWord
 
 	v.oauthStatusLabel = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -294,7 +289,7 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Ca
 	cardContent := container.NewVBox(
 		v.enableCheck,
 		v.channelRow,
-		v.statusBadge,
+		newStatusIndicatorRow(v.statusDot, v.statusBadge),
 		v.hintLabel,
 		v.infoLink,
 		widget.NewSeparator(),
@@ -302,7 +297,7 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *widget.Ca
 		v.modHintLabel,
 	)
 
-	return widget.NewCard("Kick Connection", "Connects to Kick live chat & events via Pusher WebSocket + Official API v1", cardContent)
+	return NewSectionCard("Kick Connection", "Connects to Kick live chat & events via Pusher WebSocket + Official API v1", cardContent)
 }
 
 func (v *KickTabView) refreshOAuthState() {
@@ -409,11 +404,7 @@ func (v *KickTabView) startOAuthFlow() {
 			if err != nil {
 				return err
 			}
-			appInst := fyne.CurrentApp()
-			if appInst != nil {
-				return appInst.OpenURL(u)
-			}
-			return nil
+			return openExternalURL(u)
 		})
 		fyne.Do(func() {
 			if err == nil && tok != nil && tok.Slug != "" && v.channelEntry != nil {
@@ -440,7 +431,7 @@ func (v *KickTabView) startOAuthFlow() {
 	}()
 }
 
-func (v *KickTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *KickTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionCard {
 	rr := pCfg.ReadRules
 
 	v.allChatCheck = widget.NewCheck("Read All Chat Messages", func(b bool) {
@@ -590,10 +581,10 @@ func (v *KickTabView) buildReadRulesCard(pCfg config.PlatformConfig) *widget.Car
 		v.paidOnlyCheck,
 	)
 
-	return widget.NewCard("Read Rules", "Control which Kick messages are spoken aloud", cardContent)
+	return NewSectionCard("Read Rules", "Control which Kick messages are spoken aloud", cardContent)
 }
 
-func (v *KickTabView) buildNotificationsCard(pCfg config.PlatformConfig) *widget.Card {
+func (v *KickTabView) buildNotificationsCard(pCfg config.PlatformConfig) *SectionCard {
 	v.notifChecks = nil
 	v.notifEntries = nil
 	v.notifHelpMarkers = nil
@@ -705,10 +696,10 @@ func (v *KickTabView) buildNotificationsCard(pCfg config.PlatformConfig) *widget
 		notifsList.Add(row)
 	}
 
-	return widget.NewCard("Notification Events", "Spoken alert templates and minimum thresholds for Kick Subscriptions, Gifted Subs, Gifts, Hosts & Follows", notifsList)
+	return NewSectionCard("Notification Events", "Spoken alert templates and minimum thresholds for Kick Subscriptions, Gifted Subs, Gifts, Hosts & Follows", notifsList)
 }
 
-func (v *KickTabView) buildOverridesCard(_ config.PlatformConfig) *widget.Card {
+func (v *KickTabView) buildOverridesCard(_ config.PlatformConfig) *SectionCard {
 	v.overrides = NewPlatformOverridesControl(
 		v.window,
 		v.session,
@@ -753,11 +744,11 @@ func (v *KickTabView) updateConnectionStatus(enabled bool, channel string) {
 	}
 	switch {
 	case !enabled:
-		v.statusBadge.SetText("⚪ Disabled")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotSlate, "Disabled")
 	case channel == "":
-		v.statusBadge.SetText("🟡 Needs Kick Channel or URL")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Needs Kick Channel or URL")
 	default:
-		v.statusBadge.SetText("🟡 Waiting for Stream (" + channel + ")...")
+		setStatusIndicator(v.statusDot, v.statusBadge, resStatusDotAmber, "Waiting for Stream ("+channel+")...")
 	}
 }
 

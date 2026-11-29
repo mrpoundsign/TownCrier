@@ -1,9 +1,12 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"image/color"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,9 +14,13 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/platform"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
 )
 
@@ -504,4 +511,422 @@ func (v *LogsView) showBanDialog(e eventlog.Entry, heldEv *twitch.AutoModHoldEve
 	}, v.window)
 	d.Resize(fyne.NewSize(500, 260))
 	d.Show()
+}
+
+// canModeratePlatform reports whether platform moderation (Delete, Timeout, Ban) is currently active
+// for the given service, along with a human-readable explanation when unavailable.
+func (v *LogsView) canModeratePlatform(plat string) (bool, string) {
+	switch strings.ToLower(strings.TrimSpace(plat)) {
+	case "twitch":
+		if v.session != nil && v.session.TwitchOAuth() != nil && v.session.TwitchOAuth().HasToken() {
+			return true, ""
+		}
+		return false, "Connect Twitch OAuth in Settings to enable Delete, Timeout, and Ban."
+	case "youtube":
+		if v.session != nil && v.session.YouTubeOAuth() != nil && v.session.YouTubeOAuth().HasToken() {
+			return true, ""
+		}
+		return false, "Connect YouTube OAuth in Settings to enable Delete, Timeout, and Ban."
+	case "kick":
+		if v.session != nil && v.session.KickOAuth() != nil && v.session.KickOAuth().HasToken() {
+			return true, ""
+		}
+		return false, "Connect Kick OAuth in Settings to enable Delete, Timeout, and Ban."
+	case "tiktok":
+		return false, "Platform moderation (Delete / Timeout / Ban) is unavailable on TikTok. Local TTS Mute & Voice Overrides stay active."
+	default:
+		return false, "Platform moderation is unavailable for this service."
+	}
+}
+
+func entryMatchesChatter(cand, target eventlog.Entry) bool {
+	if !strings.EqualFold(strings.TrimSpace(cand.Platform), strings.TrimSpace(target.Platform)) {
+		return false
+	}
+	if cand.Kind == "moderation" {
+		return false
+	}
+	if target.UserID != "" && cand.UserID != "" {
+		return cand.UserID == target.UserID
+	}
+	tUser := strings.TrimSpace(target.UserName)
+	if tUser != "" && cand.UserName != "" && strings.EqualFold(cand.UserName, tUser) {
+		return true
+	}
+	tDisp := strings.TrimSpace(target.DisplayName)
+	return tDisp != "" && cand.DisplayName != "" && strings.EqualFold(cand.DisplayName, tDisp)
+}
+
+// loadRecentUserEntries returns up to limit recent messages/events from the chatter,
+// newest first, merging persistent event logs with in-memory feed entries.
+func (v *LogsView) loadRecentUserEntries(e eventlog.Entry, limit int) []eventlog.Entry {
+	if limit <= 0 {
+		limit = 15
+	}
+	seen := make(map[string]struct{})
+	out := make([]eventlog.Entry, 0, limit)
+	addIfNew := func(cand eventlog.Entry) {
+		if !entryMatchesChatter(cand, e) {
+			return
+		}
+		key := cand.ID
+		if key == "" {
+			key = fmt.Sprintf("%s|%d|%s", cand.Platform, cand.CreatedAt.UnixNano(), cand.RawText)
+		}
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, cand)
+	}
+
+	if v.session != nil && v.session.EventLogger() != nil && v.session.EventLogger().IsEnabled() {
+		queryKey := strings.TrimSpace(e.UserName)
+		if queryKey == "" {
+			queryKey = strings.TrimSpace(e.DisplayName)
+		}
+		if queryKey != "" {
+			res, err := v.session.EventLogger().Query(context.Background(), eventlog.QueryFilter{
+				Platform:    e.Platform,
+				UserQuery:   queryKey,
+				Limit:       limit * 3,
+				SkipSummary: true,
+			})
+			if err == nil && res != nil {
+				for _, item := range res.Entries {
+					addIfNew(item)
+				}
+			}
+		}
+	}
+
+	v.mu.Lock()
+	memEntries := slices.Clone(v.entries)
+	v.mu.Unlock()
+	for _, item := range memEntries {
+		addIfNew(item)
+	}
+	addIfNew(e)
+
+	slices.SortStableFunc(out, func(a, b eventlog.Entry) int {
+		if a.CreatedAt.Equal(b.CreatedAt) {
+			return cmp.Compare(b.ID, a.ID)
+		}
+		if a.CreatedAt.After(b.CreatedAt) {
+			return -1
+		}
+		return 1
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func (v *LogsView) showUserModerationModal(e eventlog.Entry) {
+	_ = v.openUserModerationModal(e)
+}
+
+func (v *LogsView) userHistoryStatusBadge(rowEntry eventlog.Entry, activeID string) fyne.CanvasObject {
+	if rowEntry.ID != "" && activeID != "" && rowEntry.ID == activeID {
+		return NewBadgePill("Speaking", badgeEmerald)
+	}
+	switch rowEntry.Outcome {
+	case eventlog.OutcomeQueued:
+		return NewBadgePill("Queued", badgeSky)
+	case eventlog.OutcomeDroppedPanic, eventlog.OutcomeDroppedModeration:
+		return NewBadgePill("Muted", badgeRose)
+	case eventlog.OutcomeDroppedStale,
+		eventlog.OutcomeSkipped,
+		eventlog.OutcomeErrorTTS,
+		eventlog.OutcomeTTSDisabled,
+		eventlog.OutcomeDroppedBot,
+		eventlog.OutcomeDroppedBotCommand,
+		eventlog.OutcomeDroppedReadRules,
+		eventlog.OutcomeDroppedDisabled,
+		eventlog.OutcomeDroppedThreshold,
+		eventlog.OutcomeDroppedSanitized:
+		lbl := canvas.NewText("Filtered", colorDisabledSlate)
+		lbl.TextSize = 12
+		return container.NewCenter(lbl)
+	default:
+		if !rowEntry.PassedFilters {
+			lbl := canvas.NewText("Filtered", colorDisabledSlate)
+			lbl.TextSize = 12
+			return container.NewCenter(lbl)
+		}
+		lbl := canvas.NewText("✓ Spoken", colorDisabledSlate)
+		lbl.TextSize = 12
+		return container.NewCenter(lbl)
+	}
+}
+
+func (v *LogsView) openUserModerationModal(e eventlog.Entry) dialog.Dialog {
+	if v.window == nil {
+		return nil
+	}
+
+	displayName := e.DisplayName
+	if displayName == "" {
+		displayName = e.UserName
+	}
+	if displayName == "" {
+		displayName = "Viewer"
+	}
+	uName := e.UserName
+	if uName == "" {
+		uName = e.DisplayName
+	}
+
+	// Identity Header
+	platRes, _ := entryPlatformIconAndTip(e)
+	platImg := canvas.NewImageFromResource(platRes)
+	platImg.FillMode = canvas.ImageFillContain
+	platImg.SetMinSize(fyne.NewSize(24, 24))
+
+	nameTxt := canvas.NewText(displayName, colorChromeWhite)
+	nameTxt.TextStyle = fyne.TextStyle{Bold: true}
+	nameTxt.TextSize = 17
+
+	nameRowObjs := []fyne.CanvasObject{container.NewCenter(platImg), nameTxt}
+	for _, ri := range v.userRoleIcons(e) {
+		nameRowObjs = append(nameRowObjs, container.NewCenter(ri))
+	}
+
+	metaParts := make([]string, 0, 2)
+	if uName != "" {
+		metaParts = append(metaParts, "@"+uName)
+	}
+	metaParts = append(metaParts, modPlatformDisplayName(e.Platform))
+	metaTxt := canvas.NewText(strings.Join(metaParts, "  •  "), color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF})
+	metaTxt.TextSize = 12.5
+
+	identityLeft := container.NewVBox(
+		container.NewHBox(nameRowObjs...),
+		metaTxt,
+	)
+
+	profURL := platform.ProfileURL(e.Platform, uName, e.UserID)
+	profileBtn := widget.NewButtonWithIcon("Open Profile", resIconExternalLink, func() {
+		if u, err := url.Parse(profURL); err == nil {
+			_ = openExternalURL(u)
+		}
+	})
+	profileBtn.Importance = widget.MediumImportance
+	if profURL == "" {
+		profileBtn.Disable()
+	}
+
+	headerRow := NewRowCard(container.NewBorder(nil, nil, identityLeft, container.NewCenter(profileBtn), nil))
+
+	// Moderation & TTS Action Bar
+	canMod, disabledReason := v.canModeratePlatform(e.Platform)
+	entryCopy := e
+
+	timeoutBtn := widget.NewButtonWithIcon("Timeout...", resIconClock, func() {
+		v.confirmTimeoutUser(entryCopy)
+	})
+	timeoutBtn.Importance = widget.MediumImportance
+	if !canMod {
+		timeoutBtn.Disable()
+	}
+
+	ttsStatusSlot := container.NewHBox()
+	var muteBtn *widget.Button
+	refreshTTSFooter := func() {
+		muted := v.session != nil && v.session.IsUserLocallyMutedTTS(e.Platform, e.UserID, uName)
+		if muteBtn != nil {
+			if muted {
+				muteBtn.SetText("Unmute TTS")
+				muteBtn.SetIcon(theme.VolumeUpIcon())
+			} else {
+				muteBtn.SetText("Mute TTS")
+				muteBtn.SetIcon(resIconVolumeSlash)
+			}
+		}
+		var pill fyne.CanvasObject
+		if muted {
+			pill = NewBadgePill("Local TTS: Muted", badgeRose)
+		} else {
+			pill = NewBadgePill("● Local TTS: Allowed", badgeEmerald)
+		}
+		footerObjs := []fyne.CanvasObject{pill}
+		if v.session != nil && v.session.Config() != nil {
+			if vc, ok := config.LookupViewer(v.session.Config().Viewers, e.Platform, e.UserID, uName); ok && vc.Voice != "" {
+				vLbl := canvas.NewText("Voice:", color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF})
+				vLbl.TextSize = 12.5
+				vVal := canvas.NewText(cleanVoiceDisplayName(vc.Voice), colorChromeWhite)
+				vVal.TextStyle = fyne.TextStyle{Bold: true}
+				vVal.TextSize = 12.5
+				footerObjs = append(footerObjs, newPaddingBox(10, 0, 0, 0, container.NewHBox(container.NewCenter(vLbl), container.NewCenter(vVal))))
+			}
+		}
+		ttsStatusSlot.Objects = footerObjs
+		ttsStatusSlot.Refresh()
+	}
+
+	muteBtn = widget.NewButtonWithIcon("Mute TTS", resIconVolumeSlash, func() {
+		v.toggleMuteUserTTS(entryCopy)
+		refreshTTSFooter()
+	})
+	muteBtn.Importance = widget.MediumImportance
+
+	voiceBtn := widget.NewButtonWithIcon("Assign Voice", resIconMic, func() {
+		if uName != "" {
+			v.showAssignVoiceDialog(e.Platform, uName)
+		}
+	})
+	voiceBtn.Importance = widget.MediumImportance
+	if uName == "" {
+		voiceBtn.Disable()
+	}
+
+	banBtn := widget.NewButtonWithIcon("Ban User...", resIconBan, func() {
+		v.confirmBanUser(entryCopy)
+	})
+	banBtn.Importance = widget.MediumImportance
+	if !canMod {
+		banBtn.Disable()
+	}
+	var banCtrl fyne.CanvasObject = banBtn
+	if canMod {
+		banCtrl = container.NewThemeOverride(banBtn, &dangerButtonTheme{})
+	}
+
+	refreshTTSFooter()
+
+	leftActions := container.NewHBox(
+		muteBtn,
+		newPaddingBox(6, 0, 0, 0, voiceBtn),
+		newPaddingBox(6, 0, 6, 0, widget.NewSeparator()),
+		timeoutBtn,
+	)
+	actionBoxObjs := []fyne.CanvasObject{
+		NewSubgroupBox(container.NewBorder(nil, nil, leftActions, banCtrl, layout.NewSpacer())),
+	}
+	if !canMod && disabledReason != "" {
+		actionBoxObjs = append(actionBoxObjs, newPaddingBox(0, 4, 0, 0, NewCalloutBanner(disabledReason, badgeSlate)))
+	}
+	actionsSection := container.NewVBox(actionBoxObjs...)
+
+	// Recent Chat History
+	history := v.loadRecentUserEntries(e, 15)
+	v.mu.Lock()
+	activeID := v.activeSpeakingID
+	v.mu.Unlock()
+
+	historyBox := container.NewVBox()
+	for _, rowEntry := range history {
+		re := rowEntry
+		tsText := canvas.NewText(re.CreatedAt.Local().Format("15:04:05"), color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF})
+		tsText.TextSize = 12.5
+
+		var msgObjs []fyne.CanvasObject
+		if alertLbl, alertTone := logAlertBadge(re.Kind); alertLbl != "" {
+			msgObjs = append(msgObjs, container.NewCenter(NewBadgePill(alertLbl, alertTone)))
+		}
+		msgLine := strings.ReplaceAll(strings.TrimSpace(re.RawText), "\n", " ")
+		msgStyle := fyne.TextStyle{}
+		if strings.TrimSpace(re.TranslatedText) != "" {
+			msgLine = strings.ReplaceAll(strings.TrimSpace(re.TranslatedText), "\n", " ")
+			msgStyle = fyne.TextStyle{Italic: true}
+			msgObjs = append(msgObjs, container.NewCenter(NewBadgePill("Translated", badgeSky)))
+		}
+		if msgLine == "" {
+			msgLine = fmt.Sprintf("(%s event)", re.Kind)
+		}
+		msgLbl := newClampedWrapLabel(msgLine, msgStyle)
+		msgBody := fyne.CanvasObject(msgLbl)
+		if len(msgObjs) > 0 {
+			msgBody = container.NewBorder(nil, nil, newPaddingBox(0, 0, 6, 0, container.NewCenter(container.NewHBox(msgObjs...))), nil, msgLbl)
+		}
+
+		statusObj := v.userHistoryStatusBadge(re, activeID)
+		rightItems := []fyne.CanvasObject{container.NewCenter(statusObj)}
+		if canMod && re.ID != "" && !strings.HasPrefix(re.ID, "held-") {
+			delRowBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
+				v.confirmDeleteMessage(re)
+			})
+			delRowBtn.Importance = widget.LowImportance
+			rightItems = append(rightItems, newPaddingBox(6, 0, 0, 0, delRowBtn))
+		}
+
+		rowLine := container.NewBorder(
+			nil, nil,
+			newPaddingBox(0, 0, 10, 0, container.NewCenter(tsText)),
+			container.NewHBox(rightItems...),
+			msgBody,
+		)
+		selected := e.ID != "" && re.ID == e.ID
+		var fillCol, borderCol, accentCol color.NRGBA
+		if selected {
+			fillCol, borderCol, accentCol = badgeToneColors(badgeSky)
+		} else {
+			fillCol = colorRowSurface
+			borderCol = colorRowBorder
+			accentCol = color.NRGBA{R: 0, G: 0, B: 0, A: 0}
+		}
+		rowBg := canvas.NewRectangle(fillCol)
+		rowBg.CornerRadius = 8
+		rowBg.StrokeColor = borderCol
+		rowBg.StrokeWidth = 1
+		accentBar := canvas.NewRectangle(accentCol)
+		accentBar.CornerRadius = 2
+		accentBar.SetMinSize(fyne.NewSize(3, 18))
+		paddedRow := container.NewBorder(nil, nil, newPaddingBox(0, 0, 8, 0, accentBar), nil, rowLine)
+		historyBox.Add(newPaddingBox(0, 2, 0, 2, container.NewStack(rowBg, newPaddingBox(10, 6, 10, 6, paddedRow))))
+	}
+
+	var historyView fyne.CanvasObject = historyBox
+	if len(history) > 4 {
+		scroll := container.NewVScroll(historyBox)
+		scroll.SetMinSize(fyne.NewSize(0, 240))
+		historyView = scroll
+	}
+
+	var dlg dialog.Dialog
+	hideModal := func() {
+		if dlg != nil {
+			dlg.Hide()
+		}
+	}
+	topTitle := canvas.NewText("Chatter Moderation", colorChromeWhite)
+	topTitle.TextStyle = fyne.TextStyle{Bold: true}
+	topTitle.TextSize = 16
+	topCloseBtn := widget.NewButtonWithIcon("", theme.CancelIcon(), hideModal)
+	topCloseBtn.Importance = widget.LowImportance
+	titleSep := canvas.NewRectangle(colorCardHeaderSep)
+	titleSep.SetMinSize(fyne.NewSize(1, 1))
+	modalHeader := container.NewVBox(
+		newPaddingBox(0, 0, 0, 6, container.NewBorder(nil, nil, container.NewCenter(topTitle), topCloseBtn, nil)),
+		titleSep,
+	)
+
+	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), hideModal)
+	closeBtn.Importance = widget.MediumImportance
+
+	footerSep := canvas.NewRectangle(colorCardHeaderSep)
+	footerSep.SetMinSize(fyne.NewSize(1, 1))
+	footerBar := newPaddingBox(0, 4, 0, 0, container.NewBorder(nil, nil, container.NewCenter(ttsStatusSlot), closeBtn))
+
+	innerBody := container.NewVBox(
+		modalHeader,
+		newPaddingBox(0, 8, 0, 4, headerRow),
+		newPaddingBox(0, 2, 0, 4, actionsSection),
+		NewSubsectionHeader(fmt.Sprintf("Recent Messages (%d)", len(history))),
+		historyView,
+		newPaddingBox(0, 6, 0, 2, footerSep),
+		footerBar,
+	)
+	body := newPaddingBox(12, 8, 12, 8, innerBody)
+
+	dlg = dialog.NewCustomWithoutButtons("", body, v.window)
+	if len(history) <= 4 {
+		dlgH := min(float32(600), max(float32(360), body.MinSize().Height+44))
+		dlg.Resize(fyne.NewSize(700, dlgH))
+	} else {
+		dlg.Resize(fyne.NewSize(700, 560))
+	}
+	dlg.Show()
+	return dlg
 }

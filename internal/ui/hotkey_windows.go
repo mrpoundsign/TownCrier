@@ -11,20 +11,20 @@ import (
 )
 
 var (
-	user32                  = syscall.NewLazyDLL("user32.dll")
-	kernel32                = syscall.NewLazyDLL("kernel32.dll")
-	procRegisterHotKey      = user32.NewProc("RegisterHotKey")
-	procUnregisterHotKey    = user32.NewProc("UnregisterHotKey")
-	procGetMessageW         = user32.NewProc("GetMessageW")
-	procPostThreadMessageW  = user32.NewProc("PostThreadMessageW")
-	procGetCurrentThreadId  = kernel32.NewProc("GetCurrentThreadId")
+	user32                 = syscall.NewLazyDLL("user32.dll")
+	kernel32               = syscall.NewLazyDLL("kernel32.dll")
+	procRegisterHotKey     = user32.NewProc("RegisterHotKey")
+	procUnregisterHotKey   = user32.NewProc("UnregisterHotKey")
+	procGetMessageW        = user32.NewProc("GetMessageW")
+	procPostThreadMessageW = user32.NewProc("PostThreadMessageW")
+	procGetCurrentThreadId = kernel32.NewProc("GetCurrentThreadId")
 )
 
 const (
-	wmHotkey             uint32  = 0x0312
-	wmQuit               uint32  = 0x0012
-	HotkeyIDPanic        uintptr = 1
-	HotkeyIDModeToggle   uintptr = 2
+	wmHotkey           uint32  = 0x0312
+	wmQuit             uint32  = 0x0012
+	HotkeyIDPanic      uintptr = 1
+	HotkeyIDModeToggle uintptr = 2
 )
 
 type winPoint struct {

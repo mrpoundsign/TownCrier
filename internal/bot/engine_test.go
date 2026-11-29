@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/websocket"
 
+	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
@@ -624,4 +625,350 @@ func TestEngineDeclaredGlobalSessionAndPerActionVariables(t *testing.T) {
 	require.Equal(t, "12", gv.Value)
 	sv, _ = st.GetGlobalVar("deaths", true)
 	require.Equal(t, "0", sv.Value)
+}
+
+func TestPlatformTriggersRangesFiltersCooldownsAndRedemptionStatus(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{
+			ID:              "tr-exact-bits",
+			Name:            "Exact 100 Bits",
+			Enabled:         true,
+			Source:          "platform_event",
+			EventKind:       "cheer",
+			Platform:        "twitch",
+			MinAmount:       100,
+			MaxAmount:       100,
+			UserCooldownSec: 60,
+			ConsumeTTS:      true,
+			ActionID:        "act-record",
+		},
+		{
+			ID:             "tr-powerup",
+			Name:           "Celebration Power-Up",
+			Enabled:        true,
+			Source:         "platform_event",
+			EventKind:      "cheer",
+			Platform:       "twitch",
+			RewardFilter:   "celebration",
+			ItemFilterMode: "contains",
+			ActionID:       "act-record",
+		},
+		{
+			ID:             "tr-tiktok-gift",
+			Name:           "TikTok Galaxy",
+			Enabled:        true,
+			Source:         "platform_event",
+			EventKind:      "gift",
+			Platform:       "tiktok",
+			RewardFilter:   "^galaxy|universe$",
+			ItemFilterMode: "regex",
+			MinAmount:      500,
+			MaxAmount:      2000,
+			ActionID:       "act-record",
+		},
+		{
+			ID:        "tr-any-paid",
+			Name:      "Any Paid",
+			Enabled:   true,
+			Source:    "platform_event",
+			EventKind: "any_paid",
+			MinAmount: 10,
+			ActionID:  "act-paid",
+		},
+		{
+			ID:         "tr-redemp-fulfill",
+			Name:       "Hydrate Redemption",
+			Enabled:    true,
+			Source:     "platform_event",
+			EventKind:  "redemption",
+			Platform:   "twitch",
+			RewardFilter: "Hydrate",
+			ConsumeTTS: true,
+			ActionID:   "act-fulfill",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-record",
+			Name:    "Record Event",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{ID: "r1", Kind: "set_var", Enabled: true, Scope: "global_ephemeral", Key: "last_hit", VarKind: "string", Value: "%kind%|%item%|%amount%|%currency%|%count%|%months%|%subTier%"},
+			},
+		},
+		{
+			ID:      "act-paid",
+			Name:    "Record Paid",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "p1", Kind: "inc_var", Enabled: true, Scope: "global_ephemeral", Key: "paid_hits", Delta: 1},
+			},
+		},
+		{
+			ID:      "act-fulfill",
+			Name:    "Fulfill Reward",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "f1", Kind: "redemption_status", Enabled: true, RedemptionStatus: "FULFILLED"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var fulfillCalls []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		UpdateRedemptionStatus: func(_ context.Context, platform, rewardID, redemptionID, status string) error {
+			mu.Lock()
+			fulfillCalls = append(fulfillCalls, platform+":"+rewardID+":"+redemptionID+":"+status)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. Exact 100 bits matches & consumes TTS, second call from same user hits UserCooldownSec while a different user succeeds
+	require.True(t, eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindCheer, UserID: "u1", UserName: "alice", Amount: 100, Count: 100, Currency: "bits"}))
+	require.False(t, eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindCheer, UserID: "u1", UserName: "alice", Amount: 100, Count: 100, Currency: "bits"}))
+	require.True(t, eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindCheer, UserID: "u2", UserName: "bob", Amount: 100, Count: 100, Currency: "bits"}))
+	// 101 bits does NOT match exact 100..100 trigger (does not consume TTS), though it increments any_paid
+	require.False(t, eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindCheer, UserID: "u3", UserName: "carol", Amount: 101, Count: 101, Currency: "bits"}))
+
+	// 2. Power-Up cheer with ItemName="On-Screen Celebration" matches contains "celebration"
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindCheer, UserID: "u4", UserName: "dan", Amount: 500, Count: 500, Currency: "bits", ItemName: "On-Screen Celebration", RewardTitle: "On-Screen Celebration"})
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("last_hit", true)
+		return ok && v.Value == "cheer|On-Screen Celebration|500|bits|500||"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// 3. TikTok regex + range filter
+	eng.OnEvent(&chat.Event{Platform: "tiktok", Kind: chat.EventKindGift, UserID: "u5", UserName: "eve", ItemName: "Galaxy", RewardTitle: "Galaxy", Amount: 1000, Count: 1, Currency: "Diamonds"})
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("last_hit", true)
+		return ok && v.Value == "gift|Galaxy|1000|Diamonds|1||"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// 4. Channel Point redemption triggers Fulfill sub-action with %rewardId% and %redemptionId% and consumes TTS
+	consumed := eng.OnEvent(&chat.Event{
+		ID:          "red-888",
+		Platform:    "twitch",
+		Kind:        chat.EventKindRedemption,
+		UserID:      "u6",
+		UserName:    "frank",
+		RewardID:    "rew-hydrate",
+		RewardTitle: "Hydrate",
+		Amount:      500,
+		Currency:    "points",
+	})
+	require.True(t, consumed)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(fulfillCalls) == 1 && fulfillCalls[0] == "twitch:rew-hydrate:red-888:FULFILLED"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// 5. any_paid fired for all 5 paid events above (100, 100, 100, 101, 500, 1000 = 6)
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("paid_hits", true)
+		return ok && v.Value == "6"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// 6. TestTrigger synthesizes event and runs bound action
+	require.NoError(t, eng.TestTrigger(cfg.Bot.Triggers[2]))
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("last_hit", true)
+		return ok && v.Value == "gift|^galaxy|universe$|500|Diamonds|1||"
+	}, 2*time.Second, 20*time.Millisecond)
+	require.NoError(t, eng.TestTrigger(cfg.Bot.Triggers[1]))
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("last_hit", true)
+		return ok && v.Value == "cheer|celebration|100|bits|100||"
+	}, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestOBSEventTriggersMuteFilteringAndVoiceSubtitlesSubAction(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = false // Initially disabled to verify OnOBSEvent still forwards to host bridge
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{
+			ID:             "tr-mute-only",
+			Name:           "Mic Muted",
+			Enabled:        true,
+			Source:         "obs_event",
+			EventKind:      "InputMuteStateChanged",
+			OBSInputFilter: "mic/aux", // case-insensitive
+			OBSMuteState:   "muted",
+			ActionID:       "act-mute",
+		},
+		{
+			ID:             "tr-unmute-only",
+			Name:           "Mic Unmuted",
+			Enabled:        true,
+			Source:         "obs_event",
+			EventKind:      "InputMuteStateChanged",
+			OBSInputFilter: "Mic/Aux",
+			OBSMuteState:   "unmuted",
+			ActionID:       "act-unmute",
+		},
+		{
+			ID:             "tr-any-mute",
+			Name:           "Any Mute",
+			Enabled:        true,
+			Source:         "obs_event",
+			EventKind:      "InputMuteStateChanged",
+			OBSInputFilter: "Desktop Audio",
+			OBSMuteState:   "any",
+			ActionID:       "act-record-obs",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-mute",
+			Name:    "Pause CC",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "m1", Kind: "voice_subtitles", Enabled: true, Operation: "pause"},
+				{ID: "m2", Kind: "set_var", Enabled: true, Scope: "session", Key: "obs_mute_hit", VarKind: "string", Value: "%inputName%|%inputMuted%|%muteState%|%cc.paused%"},
+			},
+		},
+		{
+			ID:      "act-unmute",
+			Name:    "Resume CC",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "u1", Kind: "voice_subtitles", Enabled: true, Operation: "resume"},
+				{ID: "u2", Kind: "set_var", Enabled: true, Scope: "session", Key: "obs_unmute_hit", VarKind: "string", Value: "%inputName%|%inputMuted%|%muteState%|%cc.paused%"},
+			},
+		},
+		{
+			ID:      "act-record-obs",
+			Name:    "Record OBS Mute",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "r1", Kind: "voice_subtitles", Enabled: true, Operation: "toggle"},
+				{ID: "r2", Kind: "voice_subtitles", Enabled: true, Operation: "clear"},
+				{ID: "r3", Kind: "set_var", Enabled: true, Scope: "session", Key: "desktop_hit", VarKind: "string", Value: "%inputName%|%muteState%"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var forwarded []obs.Event
+	var ccOps []string
+	var ccPaused bool
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config {
+			mu.Lock()
+			defer mu.Unlock()
+			return cfg.Clone()
+		},
+		OnOBSEvent: func(ev obs.Event) {
+			mu.Lock()
+			forwarded = append(forwarded, ev)
+			mu.Unlock()
+		},
+		ControlVoiceSubtitles: func(op string) error {
+			mu.Lock()
+			ccOps = append(ccOps, op)
+			switch op {
+			case "pause":
+				ccPaused = true
+			case "resume":
+				ccPaused = false
+			case "toggle":
+				ccPaused = !ccPaused
+			}
+			mu.Unlock()
+			return nil
+		},
+		IsVoiceSubtitlesPaused: func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return ccPaused
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. Even with Bot.Enabled=false, OnOBSEvent forwards to HostBridge, while bot triggers do not fire.
+	eng.onOBSEvent(obs.Event{
+		Type: "InputMuteStateChanged",
+		Data: map[string]any{"inputName": "Mic/Aux", "inputMuted": true},
+	})
+	mu.Lock()
+	require.Len(t, forwarded, 1)
+	require.Empty(t, ccOps)
+	mu.Unlock()
+
+	// 2. Enable Bot -> Mic/Aux muted matches tr-mute-only only, pauses CC, and resolves %cc.paused%.
+	mu.Lock()
+	cfg.Bot.Enabled = true
+	mu.Unlock()
+
+	eng.onOBSEvent(obs.Event{
+		Type: "InputMuteStateChanged",
+		Data: map[string]any{"inputName": "Mic/Aux", "inputMuted": true},
+	})
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("obs_mute_hit", true)
+		return ok && v.Value == "Mic/Aux|true|muted|true"
+	}, 2*time.Second, 20*time.Millisecond)
+	_, unmuteFired := st.GetGlobalVar("obs_unmute_hit", true)
+	require.False(t, unmuteFired)
+
+	// 3. Mic/Aux unmuted matches tr-unmute-only and resumes CC.
+	eng.onOBSEvent(obs.Event{
+		Type: "InputMuteStateChanged",
+		Data: map[string]any{"inputName": "Mic/Aux", "inputMuted": false},
+	})
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("obs_unmute_hit", true)
+		return ok && v.Value == "Mic/Aux|false|unmuted|false"
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// 4. Different source ("Other Mic") does NOT match Mic/Aux or Desktop Audio filters.
+	eng.onOBSEvent(obs.Event{
+		Type: "InputMuteStateChanged",
+		Data: map[string]any{"inputName": "Other Mic", "inputMuted": true},
+	})
+	time.Sleep(40 * time.Millisecond)
+	_, desktopHit := st.GetGlobalVar("desktop_hit", true)
+	require.False(t, desktopHit)
+
+	// 5. Desktop Audio with OBSMuteState="any" fires and invokes toggle + clear.
+	eng.onOBSEvent(obs.Event{
+		Type: "InputMuteStateChanged",
+		Data: map[string]any{"inputName": "Desktop Audio", "inputMuted": true},
+	})
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("desktop_hit", true)
+		return ok && v.Value == "Desktop Audio|muted"
+	}, 2*time.Second, 20*time.Millisecond)
+	mu.Lock()
+	require.Equal(t, []string{"pause", "resume", "toggle", "clear"}, ccOps)
+	mu.Unlock()
+
+	// 6. TestTrigger synthesizes InputMuteStateChanged args cleanly.
+	require.NoError(t, st.DeleteGlobalVar("obs_mute_hit", true))
+	require.NoError(t, eng.TestTrigger(cfg.Bot.Triggers[0]))
+	require.Eventually(t, func() bool {
+		v, ok := st.GetGlobalVar("obs_mute_hit", true)
+		return ok && v.Value == "mic/aux|true|muted|true"
+	}, 2*time.Second, 20*time.Millisecond)
 }

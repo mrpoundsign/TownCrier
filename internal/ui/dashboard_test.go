@@ -230,5 +230,3 @@ func TestDashboardLogViewFallbackWhenLoggingDisabled(t *testing.T) {
 		t.Fatalf("expected rendered logview row 'fallback-1' in rowCache")
 	}
 }
-
-
