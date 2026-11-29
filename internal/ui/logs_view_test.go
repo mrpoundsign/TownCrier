@@ -2,14 +2,18 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/theme"
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
@@ -1287,10 +1291,22 @@ func TestLogsViewModerationAndHeldQueueFIFO(t *testing.T) {
 		t.Fatalf("expected at least 2 recent entries for noisy_chatter, got %d", len(hist))
 	}
 
-	// Open Chatter Moderation modal and verify clean dismissal.
+	// Open Chatter Moderation modal in a compact 860x514 window and verify sizing + clean dismissal.
+	w.Resize(fyne.NewSize(860, 514))
 	dlg := lv.openUserModerationModal(ytEntry)
 	if dlg == nil {
 		t.Fatal("expected non-nil Chatter Moderation dialog")
+	}
+	if modDlg, ok := dlg.(*modalPopUpDialog); !ok || modDlg.popup == nil {
+		t.Fatalf("expected *modalPopUpDialog, got %T", dlg)
+	} else {
+		popSz := modDlg.popup.Size()
+		if popSz.Width > 860-36+1 || popSz.Height > 514-36+1 {
+			t.Errorf("expected modal popup to fit inside 860x514 with margin, got %v", popSz)
+		}
+		if modDlg.popup.MinSize().Height > popSz.Height+1 {
+			t.Errorf("expected modal MinSize().Height (%v) <= popup Height (%v)", modDlg.popup.MinSize().Height, popSz.Height)
+		}
 	}
 	dlg.Hide()
 }
@@ -1457,5 +1473,366 @@ func TestLogsViewTranslationToggle(t *testing.T) {
 	lv.ToggleEntryTranslationView("trans-row-1", entry)
 	if lv.IsShowingOriginalText("trans-row-1") {
 		t.Fatal("expected IsShowingOriginalText to be false after second toggle")
+	}
+}
+
+func TestLogsViewZeroChromeChunkedLoadMore(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("ZeroChrome Load More Test")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	backend, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := eventlog.NewManager(eventlog.RetentionPolicy{}, backend)
+	sess.SetEventLogger(mgr)
+
+	ctx := context.Background()
+	baseTime := time.Now().UTC().Add(-5 * time.Hour)
+	for i := range 250 {
+		if err := mgr.Append(ctx, &eventlog.Entry{
+			ID:            fmt.Sprintf("chunk-ev-%03d", i),
+			CreatedAt:     baseTime.Add(time.Duration(i) * time.Second),
+			Platform:      "twitch",
+			Kind:          "message",
+			UserName:      "chatter",
+			DisplayName:   "Chatter",
+			RawText:       fmt.Sprintf("Message number %d", i),
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		}); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	allPreset := config.LiveLogPreset{
+		ID:          "all-events-test",
+		Name:        "All Events",
+		SessionMode: "all",
+		HideBots:    true,
+		ShowSummary: true,
+	}
+	content := lv.buildZeroChrome(allPreset)
+	w.SetContent(content)
+	w.Resize(fyne.NewSize(860, 514))
+
+	// Initial chunk = 100 rows
+	lv.mu.Lock()
+	initLen := len(lv.entries)
+	total := lv.totalCount
+	lv.mu.Unlock()
+	if initLen != liveLogChunkSize {
+		t.Fatalf("expected initial chunk of %d rows, got %d", liveLogChunkSize, initLen)
+	}
+	if total != 250 {
+		t.Fatalf("expected totalCount=250, got %d", total)
+	}
+
+	// Scroll near the bottom -> triggers loadMoreOlderEntriesAsync to 200 rows
+	scrollH := lv.listScroll.Size().Height
+	contentH := lv.listBox.Size().Height
+	if contentH <= scrollH {
+		contentH = lv.listBox.MinSize().Height
+	}
+	lv.listScroll.OnScrolled(fyne.NewPos(0, max(contentH-scrollH-10, 50)))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		lv.mu.Lock()
+		cur := len(lv.entries)
+		loading := lv.loadingMore
+		lv.mu.Unlock()
+		if cur == 200 && !loading {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	lv.mu.Lock()
+	afterChunk2 := len(lv.entries)
+	lv.mu.Unlock()
+	if afterChunk2 != 200 {
+		t.Fatalf("expected 200 rows after second chunk, got %d", afterChunk2)
+	}
+
+	// Live-tail append while older chunks are loaded must NOT trim back to maxLiveTailRows (150)
+	if err := mgr.Append(ctx, &eventlog.Entry{
+		ID:            "chunk-ev-live-251",
+		CreatedAt:     baseTime.Add(500 * time.Second),
+		Platform:      "twitch",
+		Kind:          "message",
+		UserName:      "chatter",
+		DisplayName:   "Chatter",
+		RawText:       "New live event",
+		PassedFilters: true,
+		Spoken:        true,
+		Outcome:       eventlog.OutcomeSpoken,
+	}); err != nil {
+		t.Fatalf("Append live: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	lv.mu.Lock()
+	afterLive := len(lv.entries)
+	lv.mu.Unlock()
+	if afterLive != 201 {
+		t.Fatalf("expected 201 rows preserved after live append (not trimmed to 150), got %d", afterLive)
+	}
+
+	// Load final chunk -> all 251 rows
+	lv.loadMoreOlderEntriesAsync()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		lv.mu.Lock()
+		cur := len(lv.entries)
+		loading := lv.loadingMore
+		lv.mu.Unlock()
+		if cur == 251 && !loading {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	lv.mu.Lock()
+	finalLen := len(lv.entries)
+	lv.mu.Unlock()
+	if finalLen != 251 {
+		t.Fatalf("expected 251 total rows after final chunk, got %d", finalLen)
+	}
+}
+
+func TestLogsViewSearchHistoryPageSizeAndIndicator(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("Pagination Test")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	backend, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := eventlog.NewManager(eventlog.RetentionPolicy{}, backend)
+	sess.SetEventLogger(mgr)
+
+	ctx := context.Background()
+	baseTime := time.Now().UTC().Add(-2 * time.Hour)
+	for i := range 130 {
+		if err := mgr.Append(ctx, &eventlog.Entry{
+			ID:            fmt.Sprintf("pg-ev-%03d", i),
+			CreatedAt:     baseTime.Add(time.Duration(i) * time.Second),
+			Platform:      "twitch",
+			Kind:          "message",
+			UserName:      "viewer",
+			RawText:       fmt.Sprintf("Row %d", i),
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		}); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	w.SetContent(lv.Build())
+
+	if lv.pageInfoLabel.Text != "Page 1 of 3" {
+		t.Fatalf("expected 'Page 1 of 3' at 50/page, got %q", lv.pageInfoLabel.Text)
+	}
+	if lv.summaryLabel.Text != "Showing 1–50 of 130 matching events" {
+		t.Fatalf("unexpected summaryLabel: %q", lv.summaryLabel.Text)
+	}
+
+	lv.nextPageBtn.OnTapped()
+	if lv.pageInfoLabel.Text != "Page 2 of 3" {
+		t.Fatalf("expected 'Page 2 of 3' after Next, got %q", lv.pageInfoLabel.Text)
+	}
+	if lv.summaryLabel.Text != "Showing 51–100 of 130 matching events" {
+		t.Fatalf("unexpected summaryLabel on page 2: %q", lv.summaryLabel.Text)
+	}
+
+	lv.pageSizeSel.SetSelected("100 / page")
+	if lv.pageInfoLabel.Text != "Page 1 of 2" {
+		t.Fatalf("expected 'Page 1 of 2' at 100/page, got %q", lv.pageInfoLabel.Text)
+	}
+	if lv.summaryLabel.Text != "Showing 1–100 of 130 matching events" {
+		t.Fatalf("unexpected summaryLabel at 100/page: %q", lv.summaryLabel.Text)
+	}
+
+	lv.pageSizeSel.SetSelected("250 / page")
+	if lv.pageInfoLabel.Text != "Page 1 of 1" {
+		t.Fatalf("expected 'Page 1 of 1' at 250/page, got %q", lv.pageInfoLabel.Text)
+	}
+	if lv.nextPageBtn.Visible() || lv.prevPageBtn.Visible() {
+		t.Fatalf("expected Prev/Next buttons hidden when all 130 rows fit on single 250/page")
+	}
+}
+
+func TestLogsViewSummaryBannerScopeLabel(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("Banner Scope Test")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	lv.zeroChrome = true
+	lv.initSummaryTotalsBanner()
+
+	collectText := func(objs []fyne.CanvasObject) string {
+		var sb strings.Builder
+		var walk func(o fyne.CanvasObject)
+		walk = func(o fyne.CanvasObject) {
+			if o == nil {
+				return
+			}
+			switch x := o.(type) {
+			case *canvas.Text:
+				sb.WriteString(x.Text)
+				sb.WriteByte(' ')
+			case *fyne.Container:
+				for _, child := range x.Objects {
+					walk(child)
+				}
+			}
+		}
+		for _, o := range objs {
+			walk(o)
+		}
+		return sb.String()
+	}
+
+	summary := eventlog.QuerySummary{TotalBits: 500, TotalSubs: 2}
+
+	lv.mu.Lock()
+	lv.selectedSessionID = sessionIDAll
+	lv.mu.Unlock()
+	allText := collectText(lv.buildSummaryTotalsObjects(summary))
+	if !strings.Contains(allText, "All Sessions:") {
+		t.Errorf("expected 'All Sessions:' in zeroChrome banner when selectedSessionID=sessionIDAll, got %q", allText)
+	}
+	if strings.Contains(allText, "This Session:") {
+		t.Errorf("did not expect 'This Session:' when selectedSessionID=sessionIDAll, got %q", allText)
+	}
+
+	lv.mu.Lock()
+	lv.selectedSessionID = sessionIDLatest
+	lv.mu.Unlock()
+	latestText := collectText(lv.buildSummaryTotalsObjects(summary))
+	if !strings.Contains(latestText, "This Session:") {
+		t.Errorf("expected 'This Session:' in zeroChrome banner when selectedSessionID=sessionIDLatest, got %q", latestText)
+	}
+}
+
+func TestLogsViewScaledRowWidgets(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("Scaled Row Test")
+	defer w.Close()
+
+	lv := NewLogsView(w, nil)
+	lv.presetChatScale = 200
+	defer lv.Close()
+
+	entry := eventlog.Entry{
+		ID:             "scaled-row-1",
+		CreatedAt:      time.Now(),
+		Platform:       "twitch",
+		Kind:           "cheer",
+		UserName:       "big_supporter",
+		DisplayName:    "BigSupporter",
+		Roles:          []string{"subscriber"},
+		RawText:        "Hola chat!",
+		TranslatedText: "Hello chat!",
+		SourceLang:     "es",
+		PassedFilters:  true,
+		Spoken:         true,
+		Outcome:        eventlog.OutcomeQueued,
+	}
+
+	_, cached := lv.buildLogRowWithRef(0, entry)
+	if cached == nil || cached.rowCols == nil || len(cached.rowCols.Objects) < 5 {
+		t.Fatal("expected 5 columns in cached row")
+	}
+
+	// [0] Time cell should wrap timeMutedTheme at 2.0x -> TextSize 26
+	var timeOverride *container.ThemeOverride
+	if padBox, ok := cached.rowCols.Objects[0].(*fyne.Container); ok && len(padBox.Objects) > 0 {
+		timeOverride, _ = padBox.Objects[0].(*container.ThemeOverride)
+	}
+	if timeOverride == nil {
+		t.Fatalf("expected time cell to contain *container.ThemeOverride, got %T", cached.rowCols.Objects[0])
+	}
+	if got := timeOverride.Theme.Size(theme.SizeNameText); got != 26 {
+		t.Errorf("expected 200%% timestamp theme text size 26, got %v", got)
+	}
+
+	// [2] User cell should wrap linkUserTheme at 2.0x
+	var userOverride *container.ThemeOverride
+	if userBox, ok := cached.rowCols.Objects[2].(*fyne.Container); ok && len(userBox.Objects) > 0 {
+		userOverride, _ = userBox.Objects[0].(*container.ThemeOverride)
+	}
+	if userOverride == nil {
+		t.Fatalf("expected user cell to contain *container.ThemeOverride, got %T", cached.rowCols.Objects[2])
+	}
+	wantUserSz := NewObsidianTheme().Size(theme.SizeNameText) * 2.0
+	if got := userOverride.Theme.Size(theme.SizeNameText); got != wantUserSz {
+		t.Errorf("expected 200%% linkUserTheme text size %v, got %v", wantUserSz, got)
+	}
+
+	// [3] Message cell should use msgPillBodyLayout with scaled alert & translation pills (TextSize 25)
+	msgCont, ok := cached.rowCols.Objects[3].(*fyne.Container)
+	if !ok {
+		t.Fatalf("expected message cell to be *fyne.Container, got %T", cached.rowCols.Objects[3])
+	}
+	if _, isMsgLayout := msgCont.Layout.(*msgPillBodyLayout); !isMsgLayout {
+		t.Fatalf("expected message cell layout *msgPillBodyLayout, got %T", msgCont.Layout)
+	}
+
+	var pillTextSizes []float32
+	var collectPillTextSizes func(o fyne.CanvasObject)
+	collectPillTextSizes = func(o fyne.CanvasObject) {
+		switch x := o.(type) {
+		case *canvas.Text:
+			pillTextSizes = append(pillTextSizes, x.TextSize)
+		case *hoverStatusPillWidget:
+			collectPillTextSizes(x.pill)
+		case *fyne.Container:
+			for _, child := range x.Objects {
+				collectPillTextSizes(child)
+			}
+		}
+	}
+	collectPillTextSizes(msgCont.Objects[0])
+	collectPillTextSizes(cached.rowCols.Objects[4])
+
+	if len(pillTextSizes) < 3 {
+		t.Fatalf("expected at least 3 scaled pill texts (alert, translation, TTS status), got %v", pillTextSizes)
+	}
+	for _, sz := range pillTextSizes {
+		if sz != 25 {
+			t.Errorf("expected 200%% pill text size 25, got %v (all=%v)", sz, pillTextSizes)
+		}
 	}
 }

@@ -257,6 +257,8 @@ func (s *QuerySummary) AddEntry(e Entry) {
 
 // AccumulateRow adds aggregated metrics for a kind/platform/currency group to QuerySummary.
 func (s *QuerySummary) AccumulateRow(kind, platform, currency string, rowCount int, sumAmount float64, sumCount int) {
+	platform = strings.ToLower(strings.TrimSpace(platform))
+	currency = strings.ToUpper(strings.TrimSpace(currency))
 	switch kind {
 	case "sub", "resub", "sub_upgrade", "membership":
 		s.TotalSubs += rowCount
@@ -274,7 +276,7 @@ func (s *QuerySummary) AccumulateRow(kind, platform, currency string, rowCount i
 			s.TotalKicks += val
 		case platform == "youtube" || currency == "JEWELS" || currency == "JEWEL":
 			s.TotalJewels += val
-		default:
+		case platform == "tiktok" || currency == "DIAMONDS" || currency == "DIAMOND":
 			s.TotalDiamonds += val
 		}
 	case "super_chat", "super_sticker", "superchat", "supersticker", "charity_donation":

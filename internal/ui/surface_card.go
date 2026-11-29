@@ -626,19 +626,30 @@ func badgeToneColors(tone badgeTone) (fill, border, text color.NRGBA) {
 	}
 }
 
-// NewBadgePill renders a compact bordered status pill.
+// NewBadgePill renders a compact bordered status pill at 100% scale.
 func NewBadgePill(text string, tone badgeTone) fyne.CanvasObject {
+	return NewScaledBadgePill(text, tone, 1.0)
+}
+
+// NewScaledBadgePill renders a compact bordered status pill scaled by the given multiplier.
+func NewScaledBadgePill(text string, tone badgeTone, scale float32) fyne.CanvasObject {
+	if scale <= 0 {
+		scale = 1.0
+	}
+	padS := chatPaddingScale(scale)
 	fill, border, fg := badgeToneColors(tone)
 	bg := canvas.NewRectangle(fill)
-	bg.CornerRadius = 10
+	bg.CornerRadius = 10 * padS
 	bg.StrokeColor = border
 	bg.StrokeWidth = 1
 
 	lbl := canvas.NewText(text, fg)
 	lbl.TextStyle = fyne.TextStyle{Bold: true}
-	lbl.TextSize = 12.5
+	lbl.TextSize = 12.5 * scale
 
-	return container.NewCenter(container.NewStack(bg, newPaddingBox(10, 4, 10, 4, lbl)))
+	padX := 10 * padS
+	padY := 4 * padS
+	return container.NewCenter(container.NewStack(bg, newPaddingBox(padX, padY, padX, padY, lbl)))
 }
 
 // NewCalloutBanner renders a non-italic word-wrapped informational or warning callout with a left accent bar.

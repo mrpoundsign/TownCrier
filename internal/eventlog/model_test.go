@@ -70,3 +70,31 @@ func TestQuerySummaryAddEntryAndClone(t *testing.T) {
 		t.Errorf("modifying cloned struct mutated original: %d", s.TotalSubs)
 	}
 }
+
+func TestQuerySummaryGiftCurrencyGuard(t *testing.T) {
+	var s QuerySummary
+
+	// TikTok gift (by platform or currency) increments TotalDiamonds
+	s.AddEntry(Entry{Kind: "gift", Platform: "tiktok", Amount: 25})
+	s.AccumulateRow("gift", "other", "DIAMONDS", 1, 15, 1)
+	s.AccumulateRow("gift", "other", "diamond", 1, 10, 1)
+
+	// Kick and YouTube gifts increment their respective totals
+	s.AccumulateRow("gift", "kick", "KICKS", 1, 100, 1)
+	s.AccumulateRow("gift", "youtube", "JEWELS", 1, 30, 1)
+	s.AccumulateRow("gift", "other", "jewel", 1, 12, 1)
+
+	// Unknown / Twitch gift must NOT fall through into TotalDiamonds
+	s.AddEntry(Entry{Kind: "gift", Platform: "twitch", Amount: 500, Currency: "USD"})
+	s.AccumulateRow("gift", "unknown", "", 1, 999, 999)
+
+	if s.TotalDiamonds != 50 {
+		t.Errorf("expected 50 diamonds (TikTok/DIAMONDS only), got %v", s.TotalDiamonds)
+	}
+	if s.TotalKicks != 100 {
+		t.Errorf("expected 100 kicks, got %v", s.TotalKicks)
+	}
+	if s.TotalJewels != 42 {
+		t.Errorf("expected 42 jewels, got %v", s.TotalJewels)
+	}
+}

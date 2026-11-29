@@ -347,33 +347,49 @@ func (t *subtleTextTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVari
 // linkUserTheme renders clickable chatter handles in soft Electric Sky (#BAE6FD) so interactive
 // moderation targets read as links without neon glare against Obsidian Slate rows.
 type linkUserTheme struct {
-	ObsidianTheme
+	ScaledChatTheme
+}
+
+func newLinkUserTheme(scale float32) *linkUserTheme {
+	return &linkUserTheme{ScaledChatTheme: *NewScaledChatTheme(scale)}
 }
 
 func (t *linkUserTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
 	if name == theme.ColorNameForeground {
 		return color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF}
 	}
-	return t.ObsidianTheme.Color(name, variant)
+	return t.ScaledChatTheme.Color(name, variant)
 }
 
 // timeMutedTheme renders secondary metadata timestamps quietly behind usernames and messages.
 type timeMutedTheme struct {
-	ObsidianTheme
+	ScaledChatTheme
+}
+
+func newTimeMutedTheme(scale float32) *timeMutedTheme {
+	return &timeMutedTheme{ScaledChatTheme: *NewScaledChatTheme(scale)}
 }
 
 func (t *timeMutedTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
 	if name == theme.ColorNameForeground {
 		return color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}
 	}
-	return t.ObsidianTheme.Color(name, variant)
+	return t.ScaledChatTheme.Color(name, variant)
 }
 
 func (t *timeMutedTheme) Size(name fyne.ThemeSizeName) float32 {
-	if name == theme.SizeNameText {
-		return 13
+	s := t.scale
+	if s <= 0 {
+		s = 1.0
 	}
-	return t.ObsidianTheme.Size(name)
+	switch name {
+	case theme.SizeNameText:
+		return 13 * s
+	case theme.SizeNameInnerPadding:
+		return 4 * chatPaddingScale(s)
+	default:
+		return t.ScaledChatTheme.Size(name)
+	}
 }
 
 // sectionRailTheme softens active right-hand rail buttons to a subtle tinted Slate-Blue fill.
@@ -519,6 +535,30 @@ func ParseCustomChatScaleInput(text string, fallback int) int {
 	return NormalizeChatScale(fallback)
 }
 
+// chatPaddingScale scales cell/pill padding proportionally below 1.0 and caps growth
+// above 1.0 at 1.5x so 200%-300% chat text remains crisp without wasting horizontal space.
+func chatPaddingScale(scale float32) float32 {
+	if scale <= 0 {
+		return 1.0
+	}
+	if scale > 1.5 {
+		return 1.5
+	}
+	return scale
+}
+
+// chatIconScale scales inline role and platform icons proportionally below 1.0 and caps
+// growth above 1.0 at 2.0x so 300% rows remain balanced without crowding usernames.
+func chatIconScale(scale float32) float32 {
+	if scale <= 0 {
+		return 1.0
+	}
+	if scale > 2.0 {
+		return 2.0
+	}
+	return scale
+}
+
 // ScaledChatTheme wraps ObsidianTheme to scale text, inline icons, and cell padding inside chat panels
 // without affecting the rest of the application UI.
 type ScaledChatTheme struct {
@@ -549,10 +589,11 @@ func (t *ScaledChatTheme) Size(name fyne.ThemeSizeName) float32 {
 		theme.SizeNameCaptionText,
 		theme.SizeNameHeadingText,
 		theme.SizeNameInlineIcon,
-		theme.SizeNamePadding,
-		theme.SizeNameInnerPadding,
 		theme.SizeNameLineSpacing:
 		return base * s
+	case theme.SizeNamePadding,
+		theme.SizeNameInnerPadding:
+		return base * chatPaddingScale(s)
 	default:
 		return base
 	}

@@ -334,8 +334,12 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 	v.listBox = newNotifyVBoxContainer(v.updateVisibleEmotes)
 	listScroll := newPanelVScroll(v.listBox)
 	v.listScroll = listScroll
-	listScroll.OnScrolled = func(fyne.Position) {
+	listScroll.OnScrolled = func(pos fyne.Position) {
+		v.mu.Lock()
+		v.scrolledFromTop = pos.Y > 40
+		v.mu.Unlock()
 		v.updateVisibleEmotes()
+		v.maybeLoadMoreOnScroll(pos)
 	}
 
 	v.subscribeLiveTail()
@@ -408,12 +412,26 @@ func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
 	v.presetChatScale = preset.ChatScale
 	v.liveTail = true
 	v.currentPage = 0
+	clearedRows := make([]*cachedLogRow, 0, len(v.rowCache))
+	for _, r := range v.rowCache {
+		clearedRows = append(clearedRows, r)
+	}
+	clear(v.rowCache)
 	v.mu.Unlock()
+	for _, r := range clearedRows {
+		r.setEmotesOnScreen(false)
+	}
 
 	if v.chatPanelThemeOverride != nil {
 		uiRenderMu.Lock()
 		v.chatPanelThemeOverride.Theme = NewScaledChatTheme(v.chatScaleFactor())
 		v.chatPanelThemeOverride.Refresh()
+		uiRenderMu.Unlock()
+	}
+	if v.tableHeaderThemeOverride != nil {
+		uiRenderMu.Lock()
+		v.tableHeaderThemeOverride.Theme = NewScaledChatTheme(min(v.chatScaleFactor(), 1.0))
+		v.tableHeaderThemeOverride.Refresh()
 		uiRenderMu.Unlock()
 	}
 

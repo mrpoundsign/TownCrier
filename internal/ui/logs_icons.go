@@ -406,12 +406,17 @@ func entryPlatformIconAndTip(e eventlog.Entry) (fyne.Resource, string) {
 	return res, tip
 }
 
-// userRoleIcons returns compact hoverable role/tag icons for a log entry.
+// userRoleIcons returns compact hoverable role/tag icons for a log entry at the active chat scale.
 func (v *LogsView) userRoleIcons(e eventlog.Entry) []fyne.CanvasObject {
+	return v.userRoleIconsAtScale(e, v.chatScaleFactor())
+}
+
+// userRoleIconsAtScale returns compact hoverable role/tag icons for a log entry at an explicit scale.
+func (v *LogsView) userRoleIconsAtScale(e eventlog.Entry, scale float32) []fyne.CanvasObject {
 	var icons []fyne.CanvasObject
 	seen := make(map[string]bool)
-	s := v.chatScaleFactor()
-	iconSz := fyne.NewSize(16*s, 16*s)
+	icS := chatIconScale(scale)
+	iconSz := fyne.NewSize(16*icS, 16*icS)
 
 	for _, rawRole := range e.Roles {
 		r := strings.ToLower(strings.TrimSpace(rawRole))
@@ -698,7 +703,7 @@ var (
 
 func (v *LogsView) newHoverStatusPill(label string, tone badgeTone, tooltip string, onTap func()) *hoverStatusPillWidget {
 	w := &hoverStatusPillWidget{
-		pill:    NewBadgePill(label, tone),
+		pill:    NewScaledBadgePill(label, tone, v.chatScaleFactor()),
 		tooltip: tooltip,
 		onHover: v.showTooltipForObject,
 		onTap:   onTap,
@@ -708,10 +713,12 @@ func (v *LogsView) newHoverStatusPill(label string, tone badgeTone, tooltip stri
 }
 
 func (v *LogsView) newHoverMutedStatus(text string, textCol color.Color, tooltip string, onTap func()) *hoverStatusPillWidget {
+	s := v.chatScaleFactor()
+	padS := chatPaddingScale(s)
 	lbl := canvas.NewText(text, textCol)
-	lbl.TextSize = 12.5
+	lbl.TextSize = 12.5 * s
 	w := &hoverStatusPillWidget{
-		pill:    newPaddingBox(8, 3, 8, 3, lbl),
+		pill:    newPaddingBox(8*padS, 3*padS, 8*padS, 3*padS, lbl),
 		tooltip: tooltip,
 		onHover: v.showTooltipForObject,
 		onTap:   onTap,
@@ -791,31 +798,13 @@ func (v *LogsView) newClickableWrappedUserLabel(text, tooltip string, style fyne
 }
 
 // userBadgeCellLayout pins the username at x=0 across every row while positioning role/event badges
-// immediately after the username's rendered text width.
+// immediately after the username's rendered text width, wrapping badges onto a second line when tight.
 type userBadgeCellLayout struct {
-	scale float32
+	scale     float32
+	lastWidth float32
 }
 
-func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
-	if len(objects) == 0 || objects[0] == nil {
-		return
-	}
-	userLbl := objects[0]
-	var badgeObj fyne.CanvasObject
-	var badgeSz fyne.Size
-	if len(objects) > 1 && objects[1] != nil && objects[1].Visible() {
-		badgeObj = objects[1]
-		badgeSz = badgeObj.MinSize()
-	}
-	maxLblW := size.Width
-	if badgeObj != nil {
-		maxLblW = max(size.Width-badgeSz.Width-6, 40)
-	}
-	s := l.scale
-	if s <= 0 {
-		s = 1.0
-	}
-	var naturalW float32
+func (l *userBadgeCellLayout) measureLabelWidth(userLbl fyne.CanvasObject, s, innerPad, padS float32) float32 {
 	hc, _ := userLbl.(*hoverCellLabel)
 	if hc == nil {
 		if ov, ok := userLbl.(*container.ThemeOverride); ok {
@@ -823,23 +812,77 @@ func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size
 		}
 	}
 	if hc != nil {
-		naturalW = fyne.MeasureText(hc.Text, theme.TextSize()*s, hc.TextStyle).Width + 2*theme.InnerPadding()*s + 2
-	} else {
-		naturalW = userLbl.MinSize().Width
+		return fyne.MeasureText(hc.Text, theme.TextSize()*s, hc.TextStyle).Width + 2*innerPad + 2*padS
 	}
-	lblW := min(naturalW, maxLblW)
+	return userLbl.MinSize().Width
+}
+
+func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	if len(objects) == 0 || objects[0] == nil {
+		return
+	}
+	if size.Width > 0 {
+		l.lastWidth = size.Width
+	}
+	s := l.scale
+	if s <= 0 {
+		s = 1.0
+	}
+	padS := chatPaddingScale(s)
+	innerPad := theme.InnerPadding() * padS
+	gap := 6 * padS
+
+	userLbl := objects[0]
+	var badgeObj fyne.CanvasObject
+	var badgeSz fyne.Size
+	if len(objects) > 1 && objects[1] != nil && objects[1].Visible() {
+		badgeObj = objects[1]
+		badgeSz = badgeObj.MinSize()
+	}
+
+	naturalW := l.measureLabelWidth(userLbl, s, innerPad, padS)
+	lineH := fyne.MeasureText("Ay", theme.TextSize()*s, fyne.TextStyle{Bold: true}).Height + 2*innerPad
+
+	if badgeObj == nil {
+		userLbl.Move(fyne.NewPos(0, 0))
+		userLbl.Resize(fyne.NewSize(min(naturalW, size.Width), size.Height))
+		return
+	}
+
+	remainForLbl := size.Width - badgeSz.Width - gap
+	if remainForLbl < min(naturalW, 96*padS) {
+		// Stack badges cleanly below the username so neither overlaps nor truncates to 2 chars.
+		lblW := min(naturalW, size.Width)
+		userLbl.Move(fyne.NewPos(0, 0))
+		userLbl.Resize(fyne.NewSize(lblW, lineH))
+		badgeX := max(innerPad-2*padS, 0)
+		badgeY := lineH + 2*padS
+		badgeObj.Move(fyne.NewPos(badgeX, badgeY))
+		badgeObj.Resize(fyne.NewSize(min(badgeSz.Width, max(size.Width-badgeX, 0)), badgeSz.Height))
+		return
+	}
+
+	lblW := min(naturalW, remainForLbl)
 	userLbl.Move(fyne.NewPos(0, 0))
 	userLbl.Resize(fyne.NewSize(lblW, size.Height))
-	if badgeObj != nil {
-		lineH := fyne.MeasureText("Ay", theme.TextSize()*s, fyne.TextStyle{}).Height + 2*theme.InnerPadding()*s
-		badgeY := max((lineH-badgeSz.Height)/2, 0)
-		badgeX := max(lblW-theme.InnerPadding()*s+5, 0)
-		badgeObj.Move(fyne.NewPos(badgeX, badgeY))
-		badgeObj.Resize(badgeSz)
+	badgeY := max((lineH-badgeSz.Height)/2, 0)
+	badgeX := max(lblW-innerPad+5*padS, 0)
+	if badgeX+badgeSz.Width > size.Width {
+		badgeX = max(size.Width-badgeSz.Width, 0)
 	}
+	badgeObj.Move(fyne.NewPos(badgeX, badgeY))
+	badgeObj.Resize(badgeSz)
 }
 
 func (l *userBadgeCellLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	s := l.scale
+	if s <= 0 {
+		s = 1.0
+	}
+	padS := chatPaddingScale(s)
+	innerPad := theme.InnerPadding() * padS
+	gap := 6 * padS
+
 	var w, h float32
 	for _, obj := range objects {
 		if obj != nil && obj.Visible() {
@@ -848,7 +891,15 @@ func (l *userBadgeCellLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 			h = max(h, ms.Height)
 		}
 	}
-	return fyne.NewSize(min(w, 120), h)
+	if len(objects) > 1 && objects[0] != nil && objects[1] != nil && objects[1].Visible() && l.lastWidth > 0 {
+		naturalW := l.measureLabelWidth(objects[0], s, innerPad, padS)
+		badgeSz := objects[1].MinSize()
+		if l.lastWidth-badgeSz.Width-gap < min(naturalW, 96*padS) {
+			lineH := fyne.MeasureText("Ay", theme.TextSize()*s, fyne.TextStyle{Bold: true}).Height + 2*innerPad
+			h = max(h, lineH+2*padS+badgeSz.Height)
+		}
+	}
+	return fyne.NewSize(min(w, 120*s), h)
 }
 
 func (v *LogsView) newClickableHoverCellLabel(text, tooltip string, style fyne.TextStyle, onTap func()) *hoverCellLabel {
@@ -984,17 +1035,29 @@ func (l *wrappedCellLabel) MouseOut() {
 type logTableLayout struct {
 	getWidth        func() float32
 	getScale        func() float32
+	isHeader        bool
 	lastLayout      fyne.Size
 	lastLayoutScale float32
 	lastObjects     [5]fyne.CanvasObject
 	cachedMin       fyne.Size
 	cachedMinScale  float32
+	cachedTotalW    float32
 	cachedMsgW      float32
+}
+
+type logTableColumns struct {
+	timeW    float32
+	serviceW float32
+	userW    float32
+	msgW     float32
+	ttsW     float32
+	gap      float32
+	rightPad float32
 }
 
 const (
 	colWidthTime        float32 = 74
-	colWidthService     float32 = 54
+	colWidthService     float32 = 68
 	colWidthUser        float32 = 264
 	colWidthUserCompact float32 = 248
 	colWidthTTSStatus   float32 = 104
@@ -1003,15 +1066,101 @@ const (
 	rowMinHeight        float32 = 30
 )
 
-func effectiveUserColWidth(totalWidth, scale float32) float32 {
-	if totalWidth > 0 && totalWidth < 1000*scale {
-		return colWidthUserCompact * scale
+func computeLogTableColumns(totalWidth, scale float32) logTableColumns {
+	if scale <= 0 {
+		scale = 1.0
 	}
-	return colWidthUser * scale
+	if totalWidth <= 0 {
+		totalWidth = 860
+	}
+	padS := chatPaddingScale(scale)
+
+	gap := max(min(colGap*scale, 12), 4)
+	rightPad := max(min(colRightPad*scale, 12), 4)
+
+	timeW := 64*scale + 10*padS
+	timeFloor := min(timeW, 60*scale+12*padS)
+
+	svcW := min(colWidthService*scale, 20*chatIconScale(scale)+48*padS)
+	svcFloor := min(svcW, max(20*chatIconScale(scale)+16, 68))
+
+	rawUser := colWidthUser * scale
+	if totalWidth < 1000*scale {
+		rawUser = colWidthUserCompact * scale
+	}
+	userCap := max(totalWidth*0.29, 110*padS)
+	userW := min(rawUser, userCap)
+	userFloor := min(userW, max(totalWidth*0.21, 104))
+
+	ttsW := min(colWidthTTSStatus*scale, 76*scale+28*padS)
+	ttsFloor := min(ttsW, 56*scale+24*padS)
+
+	minMsgW := min(max(totalWidth*0.24, 160), 320)
+	if totalWidth < 500 {
+		minMsgW = min(max(totalWidth*0.25, 96), totalWidth*0.4)
+	}
+	availFixed := max(totalWidth-minMsgW, 80)
+
+	fixedSum := func() float32 {
+		return timeW + svcW + userW + ttsW + 4*gap + rightPad
+	}
+
+	shrinkPair := func(a *float32, aFloor float32, b *float32, bFloor float32, excess float32) float32 {
+		slackA := max(*a-aFloor, 0)
+		slackB := max(*b-bFloor, 0)
+		totalSlack := slackA + slackB
+		if totalSlack <= 0 || excess <= 0 {
+			return excess
+		}
+		take := min(excess, totalSlack)
+		*a -= take * (slackA / totalSlack)
+		*b -= take * (slackB / totalSlack)
+		return excess - take
+	}
+
+	if excess := fixedSum() - availFixed; excess > 0 {
+		// Stage A1: shrink horizontal gutters toward 4px floor.
+		gapTotal := 4 * gap
+		gapFloorTotal := float32(4 * 4)
+		excess = shrinkPair(&gapTotal, gapFloorTotal, &rightPad, 4, excess)
+		gap = gapTotal / 4
+		// Stage A2: shrink User and Service columns toward their floors.
+		if excess > 0 {
+			excess = shrinkPair(&userW, userFloor, &svcW, svcFloor, excess)
+		}
+		// Stage B: shrink TTS Status and Time columns toward their floors.
+		if excess > 0 {
+			excess = shrinkPair(&ttsW, ttsFloor, &timeW, timeFloor, excess)
+		}
+		// Stage C: tiny-viewport guarantee so rows never overflow horizontally.
+		if excess > 0 {
+			colSum := timeW + svcW + userW + ttsW
+			availCols := max(availFixed-4*gap-rightPad, 40)
+			if colSum > availCols && colSum > 0 {
+				ratio := availCols / colSum
+				timeW *= ratio
+				svcW *= ratio
+				userW *= ratio
+				ttsW *= ratio
+			}
+		}
+	}
+
+	msgW := max(totalWidth-fixedSum(), 80)
+	return logTableColumns{
+		timeW:    timeW,
+		serviceW: svcW,
+		userW:    userW,
+		msgW:     msgW,
+		ttsW:     ttsW,
+		gap:      gap,
+		rightPad: rightPad,
+	}
 }
 
 func (l *logTableLayout) Invalidate() {
 	l.cachedMsgW = 0
+	l.cachedTotalW = 0
 	l.cachedMin = fyne.Size{}
 	l.cachedMinScale = 0
 	l.lastLayout = fyne.Size{}
@@ -1028,19 +1177,6 @@ func (l *logTableLayout) effectiveScale() float32 {
 	return 1.0
 }
 
-func computeMsgColWidth(totalWidth, scale float32) float32 {
-	if scale <= 0 {
-		scale = 1.0
-	}
-	userW := effectiveUserColWidth(totalWidth, scale)
-	fixedTotal := (colWidthTime+colWidthService+colWidthTTSStatus+(4*colGap)+colRightPad)*scale + userW
-	msgWidth := totalWidth - fixedTotal
-	if msgWidth < 160 {
-		return 340
-	}
-	return msgWidth
-}
-
 func (l *logTableLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 	if len(objects) < 5 {
 		return
@@ -1055,17 +1191,14 @@ func (l *logTableLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 	l.lastLayoutScale = s
 	l.lastObjects = objs
 
-	msgWidth := computeMsgColWidth(size.Width, s)
-	userWidth := effectiveUserColWidth(size.Width, s)
-
+	cols := computeLogTableColumns(size.Width, s)
 	widths := [5]float32{
-		colWidthTime * s,
-		colWidthService * s,
-		userWidth,
-		msgWidth,
-		colWidthTTSStatus * s,
+		cols.timeW,
+		cols.serviceW,
+		cols.userW,
+		cols.msgW,
+		cols.ttsW,
 	}
-	gap := colGap * s
 
 	var x float32
 	for i := range 5 {
@@ -1079,7 +1212,7 @@ func (l *logTableLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 		if obj.Size() != targetSz {
 			obj.Resize(targetSz)
 		}
-		x += w + gap
+		x += w + cols.gap
 	}
 }
 
@@ -1091,27 +1224,30 @@ func (l *logTableLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 	} else if l.getWidth != nil {
 		totalW = l.getWidth()
 	}
-	userW := effectiveUserColWidth(totalW, s)
-	msgW := computeMsgColWidth(totalW, s)
+	cols := computeLogTableColumns(totalW, s)
 
-	if l.cachedMsgW == msgW && l.cachedMinScale == s && l.cachedMin.Height > 0 {
+	if l.cachedMsgW == cols.msgW && l.cachedTotalW == totalW && l.cachedMinScale == s && l.cachedMin.Height > 0 {
 		return l.cachedMin
 	}
 
 	if len(objects) >= 3 && objects[2] != nil {
 		cur := objects[2].Size()
-		if cur.Width != userW {
-			objects[2].Resize(fyne.NewSize(userW, cur.Height))
+		if cur.Width != cols.userW {
+			objects[2].Resize(fyne.NewSize(cols.userW, cur.Height))
 		}
 	}
 	if len(objects) >= 4 && objects[3] != nil {
 		cur := objects[3].Size()
-		if cur.Width != msgW {
-			objects[3].Resize(fyne.NewSize(msgW, cur.Height))
+		if cur.Width != cols.msgW {
+			objects[3].Resize(fyne.NewSize(cols.msgW, cur.Height))
 		}
 	}
 
-	maxH := rowMinHeight * s
+	minHScale := s
+	if l.isHeader {
+		minHScale = min(s, 1.0)
+	}
+	maxH := rowMinHeight * minHScale
 	for _, obj := range objects {
 		if obj != nil {
 			ms := obj.MinSize()
@@ -1120,12 +1256,197 @@ func (l *logTableLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 			}
 		}
 	}
-	minW := colWidthTime + colWidthService + colWidthUser +
-		140 + colWidthTTSStatus + (4 * colGap)
-	l.cachedMsgW = msgW
+	minW := float32(480)
+	l.cachedMsgW = cols.msgW
+	l.cachedTotalW = totalW
 	l.cachedMinScale = s
 	l.cachedMin = fyne.NewSize(minW, maxH)
 	return l.cachedMin
+}
+
+// pillFlowLayout wraps horizontal pill/label badges across multiple lines when narrow.
+type pillFlowLayout struct {
+	getWidth  func() float32
+	getScale  func() float32
+	lastWidth float32
+}
+
+func (l *pillFlowLayout) effectiveScale() float32 {
+	if l.getScale != nil {
+		if s := l.getScale(); s > 0 {
+			return s
+		}
+	}
+	return 1.0
+}
+
+func (l *pillFlowLayout) effectiveWidth(sizeW float32) float32 {
+	if sizeW > 40 {
+		return sizeW
+	}
+	if l.lastWidth > 40 {
+		return l.lastWidth
+	}
+	if l.getWidth != nil {
+		if w := l.getWidth(); w > 40 {
+			return w
+		}
+	}
+	return 600
+}
+
+func (l *pillFlowLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	if size.Width > 0 {
+		l.lastWidth = size.Width
+	}
+	s := l.effectiveScale()
+	padS := chatPaddingScale(s)
+	hGap := 6 * padS
+	vGap := 4 * padS
+	maxW := l.effectiveWidth(size.Width)
+
+	type lineItem struct {
+		obj fyne.CanvasObject
+		sz  fyne.Size
+		x   float32
+	}
+	var lines [][]lineItem
+	var lineHeights []float32
+
+	var curLine []lineItem
+	var x, lineH float32
+
+	flushLine := func() {
+		if len(curLine) == 0 {
+			return
+		}
+		lines = append(lines, curLine)
+		lineHeights = append(lineHeights, lineH)
+		curLine = nil
+		x = 0
+		lineH = 0
+	}
+
+	for _, obj := range objects {
+		if obj == nil || !obj.Visible() {
+			continue
+		}
+		sz := obj.MinSize()
+		if len(curLine) > 0 && x+sz.Width > maxW {
+			flushLine()
+		}
+		curLine = append(curLine, lineItem{obj: obj, sz: sz, x: x})
+		x += sz.Width + hGap
+		lineH = max(lineH, sz.Height)
+	}
+	flushLine()
+
+	y := float32(0)
+	for idx, ln := range lines {
+		lh := lineHeights[idx]
+		for _, it := range ln {
+			yOff := max((lh-it.sz.Height)/2, 0)
+			it.obj.Move(fyne.NewPos(it.x, y+yOff))
+			it.obj.Resize(it.sz)
+		}
+		y += lh + vGap
+	}
+}
+
+func (l *pillFlowLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	s := l.effectiveScale()
+	padS := chatPaddingScale(s)
+	hGap := 6 * padS
+	vGap := 4 * padS
+	maxW := l.effectiveWidth(0)
+
+	var x, y, lineH, maxItemW float32
+	hasVisible := false
+	for _, obj := range objects {
+		if obj == nil || !obj.Visible() {
+			continue
+		}
+		hasVisible = true
+		sz := obj.MinSize()
+		maxItemW = max(maxItemW, sz.Width)
+		if x > 0 && x+sz.Width > maxW {
+			y += lineH + vGap
+			x = 0
+			lineH = 0
+		}
+		x += sz.Width + hGap
+		lineH = max(lineH, sz.Height)
+	}
+	if !hasVisible {
+		return fyne.NewSize(0, 0)
+	}
+	return fyne.NewSize(min(maxItemW, 120), y+lineH)
+}
+
+// msgPillBodyLayout places leading alert/translation pills next to message text on wide columns,
+// and stacks them cleanly above the message text when horizontal space is tight.
+type msgPillBodyLayout struct {
+	scale     float32
+	lastWidth float32
+}
+
+func (l *msgPillBodyLayout) effectiveScale() float32 {
+	if l.scale <= 0 {
+		return 1.0
+	}
+	return l.scale
+}
+
+func (l *msgPillBodyLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	if len(objects) < 2 || objects[0] == nil || objects[1] == nil {
+		return
+	}
+	if size.Width > 0 {
+		l.lastWidth = size.Width
+	}
+	s := l.effectiveScale()
+	padS := chatPaddingScale(s)
+	pillObj, bodyObj := objects[0], objects[1]
+	pillMin := pillObj.MinSize()
+
+	gap := 4 * padS
+	if size.Width-pillMin.Width >= 140*padS {
+		pillW := pillMin.Width
+		bodyW := max(size.Width-pillW-gap, 40)
+		pillObj.Move(fyne.NewPos(0, 0))
+		pillObj.Resize(fyne.NewSize(pillW, size.Height))
+		bodyObj.Move(fyne.NewPos(pillW+gap, 0))
+		bodyObj.Resize(fyne.NewSize(bodyW, size.Height))
+		return
+	}
+
+	vGap := 3 * padS
+	pillW := min(pillMin.Width, size.Width)
+	pillH := pillMin.Height
+	pillObj.Move(fyne.NewPos(0, 0))
+	pillObj.Resize(fyne.NewSize(pillW, pillH))
+	bodyObj.Move(fyne.NewPos(0, pillH+vGap))
+	bodyObj.Resize(fyne.NewSize(size.Width, max(size.Height-pillH-vGap, 0)))
+}
+
+func (l *msgPillBodyLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	if len(objects) < 2 || objects[0] == nil || objects[1] == nil {
+		return fyne.NewSize(0, 0)
+	}
+	s := l.effectiveScale()
+	padS := chatPaddingScale(s)
+	pillObj, bodyObj := objects[0], objects[1]
+	pillMin := pillObj.MinSize()
+	bodyMin := bodyObj.MinSize()
+
+	availW := l.lastWidth
+	if availW <= 0 {
+		availW = pillMin.Width + bodyObj.Size().Width
+	}
+	if availW <= 0 || availW-pillMin.Width >= 140*padS {
+		return fyne.NewSize(80, max(pillMin.Height, bodyMin.Height))
+	}
+	return fyne.NewSize(80, pillMin.Height+3*padS+bodyMin.Height)
 }
 
 // ttsStatusIcons builds a single self-explanatory status indicator for the "TTS Status" column
@@ -1153,8 +1474,9 @@ func (v *LogsView) ttsStatusIcons(e eventlog.Entry) *fyne.Container {
 	v.mu.Unlock()
 
 	s := v.chatScaleFactor()
+	padS := chatPaddingScale(s)
 	topAlign := func(obj fyne.CanvasObject) *fyne.Container {
-		return container.NewVBox(newPaddingBox(0, 3*s, 0, 0, container.NewCenter(obj)))
+		return container.NewVBox(newPaddingBox(0, 3*padS, 0, 0, container.NewCenter(obj)))
 	}
 	mutedSpoken := color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF}
 	mutedFiltered := color.NRGBA{R: 0xD4, G: 0xA3, B: 0x59, A: 0xFF}
