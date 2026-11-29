@@ -626,7 +626,7 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 		t.Fatalf("decode SubtitleOverlaySnapshot failed: %v", err)
 	}
 	_ = resSnap.Body.Close()
-	if snap.Position != "bottom" || !slices.Equal(snap.TargetLanguages, []string{"en", "tl", "ja"}) {
+	if snap.Position != "bottom" || snap.PartialMode != "italic" || snap.OverlayRev == "" || !slices.Equal(snap.TargetLanguages, []string{"en", "tl", "ja"}) {
 		t.Fatalf("unexpected default SubtitleOverlaySnapshot: %+v", snap)
 	}
 
@@ -685,9 +685,21 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 	}
 	bodyDes, _ := io.ReadAll(resDes.Body)
 	_ = resDes.Body.Close()
-	for _, want := range []string{"subTextOutline", "subOutlineColor", "subTextAlign", "subOverflowMode", "subOverflowDir", "subShowCardBg", "hide_card_borders", "guideCenterX", "uniWidgetList", "uni-drag-handle", "style.zIndex", "z-index: 10000"} {
+	for _, want := range []string{"subTextOutline", "subOutlineColor", "subTextAlign", "subOverflowMode", "subOverflowDir", "subPartialMode", "provisional-tail", "confirmed", "subEdgeFade", "subPreviewHint", "tcPartialShimmer", "tcGarblePulse", "subShowCardBg", "hide_card_borders", "guideCenterX", "uniWidgetList", "uni-drag-handle", "style.zIndex", "z-index: 10000"} {
 		if !strings.Contains(string(bodyDes), want) {
 			t.Fatalf("expected /overlay/designer to contain %q", want)
+		}
+	}
+
+	resSubHTML, err := client.Get(baseURL + "/overlay/subtitles")
+	if err != nil {
+		t.Fatalf("GET /overlay/subtitles failed: %v", err)
+	}
+	bodySubHTML, _ := io.ReadAll(resSubHTML.Body)
+	_ = resSubHTML.Body.Close()
+	for _, want := range []string{"partial-blocks", "partial-garbled", "provisional-tail", "confirmed_text", "provisional_text", "overlay_rev", "rollingUtts", "fade-top", "fade-bottom", "tcPartialShimmer", "tcGarblePulse"} {
+		if !strings.Contains(string(bodySubHTML), want) {
+			t.Fatalf("expected /overlay/subtitles to contain %q", want)
 		}
 	}
 
@@ -757,6 +769,9 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 	_ = resGetUni.Body.Close()
 	if gotUniStyle.UnifiedLayoutJSON != unifiedLayout {
 		t.Fatalf("unified layout JSON mismatch: got %q, want %q", gotUniStyle.UnifiedLayoutJSON, unifiedLayout)
+	}
+	if gotUniStyle.OverlayRev == "" {
+		t.Fatal("expected OverlayRev to be populated on /api/overlay/style")
 	}
 
 	// 6. Disabling SubtitlesOverlay returns 404 on both /overlay/subtitles and /overlay

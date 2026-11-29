@@ -333,7 +333,7 @@ type SettingsView struct {
 	vsOverlayAlignSelect    *widget.Select
 	vsOverlayFadeSelect     *widget.Select
 	vsOverlayScaleSelect    *widget.Select
-	vsLivePartialsCheck     *widget.Check
+	vsPartialModeSelect     *widget.Select
 	vsCopyOverlayURLBtn     *widget.Button
 	vsCustomizeStyleBtn     *widget.Button
 	vsClearSubtitleBtn      *widget.Button

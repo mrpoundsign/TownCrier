@@ -27,7 +27,11 @@
     --sub-text-flex: 1 1 auto;
     --sub-pill-align: center;
     --sub-flex-dir: column;
+    --sub-flex-justify: flex-end;
+    --sub-overflow: visible;
     --sub-card-max-height: none;
+    --sub-card-flex-shrink: 0;
+    --sub-card-min-height: auto;
     --sub-rows-overflow-y: visible;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -43,16 +47,18 @@
     position: fixed;
     left: 28px;
     right: 28px;
+    top: 28px;
     bottom: 28px;
     display: flex;
     flex-direction: var(--sub-flex-dir);
+    justify-content: var(--sub-flex-justify);
     align-items: center;
+    overflow: var(--sub-overflow);
     gap: 10px;
     pointer-events: none;
   }
   .stage.top {
-    bottom: auto;
-    top: 28px;
+    justify-content: flex-start;
   }
   .stage.left {
     align-items: flex-start;
@@ -102,6 +108,8 @@
     display: flex;
     flex-direction: column;
     max-height: var(--sub-card-max-height);
+    flex-shrink: var(--sub-card-flex-shrink);
+    min-height: var(--sub-card-min-height);
     background: var(--bg);
     border: 1.5px solid var(--border);
     border-radius: var(--card-radius);
@@ -129,6 +137,18 @@
   }
   .rows::-webkit-scrollbar {
     display: none;
+  }
+  .rows.fade-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+  }
+  .rows.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
+  }
+  .rows.fade-top.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
   }
   .lang-row {
     display: flex;
@@ -174,13 +194,48 @@
   .lang-row.original .lang-text {
     color: var(--orig-text);
   }
-  .card.partial .lang-text {
+  .card.partial .provisional-tail {
     opacity: 0.82;
     font-style: italic;
   }
-  .card.partial .lang-text::after {
+  .card.partial .provisional-tail::after {
     content: ' …';
     opacity: 0.7;
+  }
+  .card.partial.partial-blocks .provisional-tail,
+  .card.partial.partial-garbled .provisional-tail {
+    opacity: 0.92;
+    font-style: normal;
+  }
+  .card.partial.partial-blocks .provisional-tail::after,
+  .card.partial.partial-garbled .provisional-tail::after {
+    content: none;
+  }
+  .partial-blocks-wrap {
+    display: inline;
+  }
+  .partial-block {
+    display: inline-block;
+    height: 0.86em;
+    border-radius: 5px;
+    vertical-align: -0.1em;
+    background: linear-gradient(90deg, rgba(248, 250, 252, 0.20) 0%, rgba(56, 189, 248, 0.54) 50%, rgba(248, 250, 252, 0.20) 100%);
+    background-size: 200% 100%;
+    animation: tcPartialShimmer 1.35s ease-in-out infinite;
+  }
+  .partial-garble {
+    font-family: ui-monospace, 'Cascadia Mono', 'Consolas', monospace;
+    letter-spacing: 0.03em;
+    animation: tcGarblePulse 1.1s ease-in-out infinite;
+  }
+  @keyframes tcPartialShimmer {
+    0% { background-position: 180% 0; opacity: 0.65; }
+    50% { opacity: 0.96; }
+    100% { background-position: -20% 0; opacity: 0.65; }
+  }
+  @keyframes tcGarblePulse {
+    0%, 100% { opacity: 0.78; }
+    50% { opacity: 1; }
   }
 </style>
 <style id="customOverlayCSS"></style>
@@ -203,6 +258,8 @@
   const alignOverride = (params.get('align') || '').toLowerCase();
   const fadeOverride = params.has('fade') ? parseInt(params.get('fade'), 10) : null;
   const scaleOverride = params.has('scale') ? parseInt(params.get('scale'), 10) : null;
+  const partialOverride = (params.get('partial') || '').trim().toLowerCase();
+  const edgeFadeOverride = params.has('edgefade') ? (params.get('edgefade') !== '0' && params.get('edgefade') !== 'false') : null;
   const langsOverride = (params.get('langs') || '')
     .split(',')
     .map(function(s) { return s.trim().toLowerCase(); })
@@ -217,6 +274,121 @@
 
   let fadeSeconds = 10;
   let fadeTimer = null;
+  let partialMode = 'italic';
+  let overflowMode = 'overflow';
+  let edgeFade = (edgeFadeOverride !== null) ? edgeFadeOverride : true;
+  let garbleTimer = null;
+  let garbleEntries = [];
+  const MAX_ROLLING_UTTS = 50;
+  let scrollTimer = null;
+  let scrollRaf = 0;
+  let stalePartialTimer = null;
+  let rollingUtts = [];
+  let loadedOverlayRev = '';
+
+  const GARBLE_ASCII = '▓▒░#*+=~%?&@0123456789ABCDEF';
+  const GARBLE_WIDE = '▓▒░◇◆▪▫■□';
+  const GARBLE_PUNCT_RE = /^[\s.,!?;:'"()[\]{}…—–\-¡¿、。！？「」『』]$/;
+
+  function normalizePartialMode(raw) {
+    const v = String(raw || '').trim().toLowerCase();
+    if (v === 'off' || v === 'none' || v === 'hidden' || v === 'disabled') return 'off';
+    if (v === 'blocks' || v === 'block' || v === 'redact' || v === 'redacted' || v === 'bars') return 'blocks';
+    if (v === 'garbled' || v === 'garble' || v === 'scramble' || v === 'scrambled' || v === 'cipher' || v === 'decode') return 'garbled';
+    if (v === 'confirmed' || v === 'stable' || v === 'hide_tail' || v === 'progressive') return 'confirmed';
+    if (v === 'italic' || v === 'italics' || v === 'text' || v === 'live') return 'italic';
+    return '';
+  }
+
+  function garbleChar(ch) {
+    if (!ch || GARBLE_PUNCT_RE.test(ch)) return ch;
+    const pool = ch.charCodeAt(0) > 0x2E80 ? GARBLE_WIDE : GARBLE_ASCII;
+    return pool.charAt(Math.floor(Math.random() * pool.length));
+  }
+
+  function makeGarbledString(orig) {
+    let out = '';
+    for (let i = 0; i < orig.length; i++) {
+      out += garbleChar(orig[i]);
+    }
+    return out;
+  }
+
+  function stopGarble() {
+    if (garbleTimer) {
+      clearInterval(garbleTimer);
+      garbleTimer = null;
+    }
+    garbleEntries = [];
+  }
+
+  function startGarble() {
+    if (garbleTimer || garbleEntries.length === 0) return;
+    garbleTimer = setInterval(function() {
+      garbleEntries.forEach(function(item) {
+        if (!item.el || !item.el.isConnected) return;
+        const cur = item.chars;
+        for (let i = 0; i < cur.length; i++) {
+          if (!GARBLE_PUNCT_RE.test(item.orig[i]) && Math.random() < 0.42) {
+            cur[i] = garbleChar(item.orig[i]);
+          }
+        }
+        item.el.textContent = cur.join('');
+      });
+    }, 95);
+  }
+
+  function renderBlocksInto(containerEl, text) {
+    const wrap = document.createElement('span');
+    wrap.className = 'partial-blocks-wrap';
+    const tokens = String(text || '').split(/(\s+)/);
+    let blockIdx = 0;
+    tokens.forEach(function(tok) {
+      if (!tok) return;
+      if (/^\s+$/.test(tok)) {
+        wrap.appendChild(document.createTextNode(tok));
+        return;
+      }
+      let units = 0;
+      for (let i = 0; i < tok.length; i++) {
+        units += tok.charCodeAt(i) > 0x2E80 ? 1.65 : 0.85;
+      }
+      const wCh = Math.max(1.8, Math.min(14, units)).toFixed(2);
+      const blk = document.createElement('span');
+      blk.className = 'partial-block';
+      blk.style.width = wCh + 'ch';
+      blk.style.animationDelay = ((blockIdx % 8) * 0.11).toFixed(2) + 's';
+      wrap.appendChild(blk);
+      blockIdx++;
+    });
+    containerEl.appendChild(wrap);
+  }
+
+  function updateEdgeFade() {
+    if (!rowsEl) return;
+    if (!edgeFade || overflowMode !== 'strict') {
+      rowsEl.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    const maxScroll = rowsEl.scrollHeight - rowsEl.clientHeight;
+    if (maxScroll <= 2) {
+      rowsEl.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    rowsEl.classList.toggle('fade-top', rowsEl.scrollTop > 2);
+    rowsEl.classList.toggle('fade-bottom', rowsEl.scrollTop < maxScroll - 2);
+  }
+
+  function stopScroll() {
+    if (scrollTimer) {
+      clearTimeout(scrollTimer);
+      scrollTimer = null;
+    }
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
+    }
+  }
 
   function applyLayout(snap) {
     const pos = posOverride || (snap && snap.position) || 'bottom';
@@ -236,6 +408,31 @@
     if (customStyleEl && snap) {
       customStyleEl.textContent = snap.custom_css || '';
     }
+    if (pos === 'top') {
+      const flexDir = getComputedStyle(stage).getPropertyValue('--sub-flex-dir').trim();
+      stage.style.justifyContent = (flexDir === 'column-reverse') ? 'flex-end' : 'flex-start';
+    } else {
+      stage.style.justifyContent = '';
+    }
+
+    let parsedStyle = {};
+    if (snap && snap.style_json) {
+      try {
+        parsedStyle = JSON.parse(snap.style_json) || {};
+      } catch (_) {
+        parsedStyle = {};
+      }
+    }
+    partialMode = normalizePartialMode(partialOverride) ||
+      normalizePartialMode(snap && snap.partial_mode) ||
+      normalizePartialMode(parsedStyle.subPartialMode) ||
+      'italic';
+    overflowMode = (parsedStyle.subOverflowMode === 'strict') ? 'strict' : 'overflow';
+    if (edgeFadeOverride !== null) {
+      edgeFade = edgeFadeOverride;
+    } else {
+      edgeFade = parsedStyle.subEdgeFade !== false;
+    }
   }
 
   function clearFadeTimer() {
@@ -245,9 +442,87 @@
     }
   }
 
-  function hideCard() {
+  function stopStalePartialTimer() {
+    if (stalePartialTimer) {
+      clearTimeout(stalePartialTimer);
+      stalePartialTimer = null;
+    }
+  }
+
+  function hideCard(clearHistory) {
     clearFadeTimer();
-    card.classList.remove('visible', 'partial');
+    stopStalePartialTimer();
+    stopGarble();
+    stopScroll();
+    if (clearHistory) {
+      rollingUtts = [];
+    } else if (rollingUtts.length > 0 && rollingUtts[rollingUtts.length - 1].isPartial) {
+      rollingUtts[rollingUtts.length - 1].isPartial = false;
+    }
+    card.classList.remove('visible', 'partial', 'partial-blocks', 'partial-garbled');
+    rowsEl.classList.remove('fade-top', 'fade-bottom');
+  }
+
+  function scheduleFade() {
+    clearFadeTimer();
+    if (fadeSeconds > 0) {
+      fadeTimer = setTimeout(function() { hideCard(true); }, fadeSeconds * 1000);
+    }
+  }
+
+  function animateScrollTo(target, durationMs, onDone) {
+    stopScroll();
+    const start = rowsEl.scrollTop;
+    const delta = target - start;
+    if (Math.abs(delta) <= 1 || durationMs <= 0) {
+      rowsEl.scrollTop = target;
+      updateEdgeFade();
+      if (onDone) onDone();
+      return;
+    }
+    const startTime = performance.now();
+    function step(now) {
+      const t = Math.min(1, (now - startTime) / durationMs);
+      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      rowsEl.scrollTop = start + delta * eased;
+      updateEdgeFade();
+      if (t < 1) {
+        scrollRaf = requestAnimationFrame(step);
+      } else {
+        scrollRaf = 0;
+        if (onDone) onDone();
+      }
+    }
+    scrollRaf = requestAnimationFrame(step);
+  }
+
+  function applySubtitleScroll(prevScrollTop, wasVisible, preserveFadeTimer) {
+    stopScroll();
+    if (!preserveFadeTimer) {
+      scheduleFade();
+    }
+    if (overflowMode !== 'strict') {
+      rowsEl.scrollTop = 0;
+      updateEdgeFade();
+      return;
+    }
+    const maxScroll = Math.max(0, rowsEl.scrollHeight - rowsEl.clientHeight);
+    if (maxScroll <= 2) {
+      rowsEl.scrollTop = 0;
+      updateEdgeFade();
+      return;
+    }
+    const startPos = wasVisible ? Math.min(prevScrollTop || 0, maxScroll) : Math.max(0, maxScroll - 28);
+    rowsEl.scrollTop = startPos;
+    updateEdgeFade();
+    const delta = maxScroll - startPos;
+    if (delta > 1) {
+      const dur = Math.max(140, Math.min(320, delta * 4));
+      animateScrollTo(maxScroll, dur);
+    } else {
+      rowsEl.scrollTop = maxScroll;
+      updateEdgeFade();
+    }
   }
 
   function setSpeaking(active) {
@@ -268,35 +543,191 @@
     return out;
   }
 
-  function renderSubtitle(ev) {
-    const chosen = selectLines(ev && ev.lines);
-    if (chosen.length === 0) return;
+  function joinUtteranceSep(prevText, nextText) {
+    if (!prevText || !nextText) return '';
+    if (/\s$/.test(prevText) || /^\s/.test(nextText)) return '';
+    const lastCh = prevText.charCodeAt(prevText.length - 1);
+    const firstCh = nextText.charCodeAt(0);
+    if (lastCh > 0x2E80 && firstCh > 0x2E80) return '';
+    return ' ';
+  }
 
+  function upsertRollingUtterance(ev, chosenLines) {
+    const id = (ev && ev.id) || ('utt-' + Date.now());
     const isPartial = !!(ev && ev.is_partial);
-    clearFadeTimer();
+    const linesByLang = Object.create(null);
+    const langOrder = [];
+    chosenLines.forEach(function(ln) {
+      const code = (ln.lang || 'en').toLowerCase();
+      if (!linesByLang[code]) langOrder.push(code);
+      linesByLang[code] = ln;
+    });
+    const entry = { id: id, isPartial: isPartial, linesByLang: linesByLang, langOrder: langOrder };
+
+    if (rollingUtts.length > 0 && rollingUtts[rollingUtts.length - 1].id === id) {
+      rollingUtts[rollingUtts.length - 1] = entry;
+      return;
+    }
+    if (rollingUtts.length > 0 && rollingUtts[rollingUtts.length - 1].isPartial) {
+      rollingUtts.pop();
+    }
+    rollingUtts.push(entry);
+    while (rollingUtts.length > MAX_ROLLING_UTTS) {
+      rollingUtts.shift();
+    }
+  }
+
+  function renderRollingDOM(preserveFadeTimer) {
+    if (rollingUtts.length === 0) return;
+    const visibleUtts = rollingUtts;
+    const prevScrollTop = rowsEl.scrollTop;
+    const wasVisible = card.classList.contains('visible');
+    const mode = normalizePartialMode(partialMode) || 'italic';
+    const latestPartial = !!visibleUtts[visibleUtts.length - 1].isPartial;
+
+    if (!preserveFadeTimer) {
+      clearFadeTimer();
+    }
+    stopStalePartialTimer();
+    stopGarble();
+    stopScroll();
     rowsEl.innerHTML = '';
-    chosen.forEach(function(ln) {
-      const row = document.createElement('div');
-      row.className = 'lang-row' + (ln.is_original ? ' original' : '');
 
-      const badge = document.createElement('span');
-      badge.className = 'lang-badge';
-      badge.textContent = ln.label || (ln.lang || '').toUpperCase();
+    let baseOrder = [];
+    for (let i = visibleUtts.length - 1; i >= 0; i--) {
+      if (visibleUtts[i].langOrder.length > baseOrder.length) {
+        baseOrder = visibleUtts[i].langOrder;
+      }
+    }
+    const langOrder = baseOrder.slice();
+    visibleUtts.forEach(function(u) {
+      u.langOrder.forEach(function(c) {
+        if (langOrder.indexOf(c) === -1) langOrder.push(c);
+      });
+    });
 
+    langOrder.forEach(function(code) {
+      let badgeLabel = code.toUpperCase();
+      let isOrig = false;
       const txt = document.createElement('span');
       txt.className = 'lang-text';
-      txt.textContent = ln.text || '';
+      let prevRenderedText = '';
 
+      visibleUtts.forEach(function(u) {
+        const ln = u.linesByLang[code];
+        if (!ln) return;
+        if (ln.label) badgeLabel = ln.label;
+        if (ln.is_original) isOrig = true;
+
+        if (!u.isPartial) {
+          const text = ln.text || '';
+          if (!text) return;
+          const sep = joinUtteranceSep(prevRenderedText, text);
+          const cSpan = document.createElement('span');
+          cSpan.className = 'confirmed-part';
+          cSpan.textContent = sep + text;
+          txt.appendChild(cSpan);
+          prevRenderedText = text;
+          return;
+        }
+
+        if (mode === 'off') return;
+        const hasSplit = (typeof ln.confirmed_text === 'string' && ln.confirmed_text.length > 0) ||
+          (typeof ln.provisional_text === 'string' && ln.provisional_text.length > 0);
+        const confirmed = hasSplit ? (ln.confirmed_text || '') : '';
+        const provisional = hasSplit ? (ln.provisional_text || '') : (ln.text || '');
+
+        if (mode === 'confirmed') {
+          const cleanConf = confirmed.replace(/\s+$/, '');
+          if (!cleanConf) return;
+          const sep = joinUtteranceSep(prevRenderedText, cleanConf);
+          const cSpan = document.createElement('span');
+          cSpan.className = 'confirmed-part';
+          cSpan.textContent = sep + cleanConf;
+          txt.appendChild(cSpan);
+          prevRenderedText = cleanConf;
+          return;
+        }
+
+        if (confirmed) {
+          const sep = joinUtteranceSep(prevRenderedText, confirmed);
+          const cSpan = document.createElement('span');
+          cSpan.className = 'confirmed-part';
+          cSpan.textContent = sep + confirmed;
+          txt.appendChild(cSpan);
+          prevRenderedText = confirmed;
+        }
+        if (provisional) {
+          const sep = joinUtteranceSep(prevRenderedText, provisional);
+          if (sep) txt.appendChild(document.createTextNode(sep));
+          const pSpan = document.createElement('span');
+          pSpan.className = 'provisional-tail';
+          if (mode === 'blocks') {
+            renderBlocksInto(pSpan, provisional);
+          } else if (mode === 'garbled') {
+            const gSpan = document.createElement('span');
+            gSpan.className = 'partial-garble';
+            const chars = Array.from(makeGarbledString(provisional));
+            gSpan.textContent = chars.join('');
+            pSpan.appendChild(gSpan);
+            garbleEntries.push({ el: gSpan, orig: Array.from(provisional), chars: chars });
+          } else {
+            pSpan.textContent = provisional;
+          }
+          txt.appendChild(pSpan);
+          prevRenderedText = provisional;
+        }
+      });
+
+      if (txt.childNodes.length === 0) return;
+      const row = document.createElement('div');
+      row.className = 'lang-row' + (isOrig ? ' original' : '');
+      const badge = document.createElement('span');
+      badge.className = 'lang-badge';
+      badge.textContent = badgeLabel;
       row.appendChild(badge);
       row.appendChild(txt);
       rowsEl.appendChild(row);
     });
 
-    card.classList.toggle('partial', isPartial);
+    const hasActiveTail = latestPartial && mode !== 'off' && mode !== 'confirmed';
+    card.classList.toggle('partial', hasActiveTail);
+    card.classList.toggle('partial-blocks', hasActiveTail && mode === 'blocks');
+    card.classList.toggle('partial-garbled', hasActiveTail && mode === 'garbled');
     card.classList.add('visible');
-    if (!isPartial && fadeSeconds > 0) {
-      fadeTimer = setTimeout(hideCard, fadeSeconds * 1000);
+
+    if (hasActiveTail && mode === 'garbled' && garbleEntries.length > 0) {
+      startGarble();
     }
+    if (latestPartial && !preserveFadeTimer) {
+      stalePartialTimer = setTimeout(function() {
+        stalePartialTimer = null;
+        if (rollingUtts.length > 0 && rollingUtts[rollingUtts.length - 1].isPartial) {
+          rollingUtts[rollingUtts.length - 1].isPartial = false;
+          renderRollingDOM(true);
+        }
+      }, 4000);
+    }
+    applySubtitleScroll(prevScrollTop, wasVisible, preserveFadeTimer);
+  }
+
+  function renderSubtitle(ev) {
+    const chosen = selectLines(ev && ev.lines);
+    if (chosen.length === 0) return;
+
+    const isPartial = !!(ev && ev.is_partial);
+    const mode = normalizePartialMode(partialMode) || 'italic';
+    if (isPartial && mode === 'off') {
+      return;
+    }
+    if (isPartial && mode === 'confirmed') {
+      const hasAnyConfirmed = chosen.some(function(ln) {
+        return ln && typeof ln.confirmed_text === 'string' && ln.confirmed_text.trim().length > 0;
+      });
+      if (!hasAnyConfirmed) return;
+    }
+    upsertRollingUtterance(ev, chosen);
+    renderRollingDOM();
   }
 
   function loadSnapshot() {
@@ -304,10 +735,33 @@
     fetch(url, { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
+        if (snap && snap.overlay_rev) {
+          if (!loadedOverlayRev) {
+            loadedOverlayRev = snap.overlay_rev;
+          } else if (loadedOverlayRev !== snap.overlay_rev) {
+            window.location.reload();
+            return;
+          }
+        }
         applyLayout(snap);
         setSpeaking(snap && snap.speaking);
         if (snap && snap.latest && Array.isArray(snap.latest.lines) && snap.latest.lines.length > 0) {
-          renderSubtitle(snap.latest);
+          const last = rollingUtts.length > 0 ? rollingUtts[rollingUtts.length - 1] : null;
+          if (!last || last.id !== snap.latest.id || last.isPartial !== !!snap.latest.is_partial) {
+            renderSubtitle(snap.latest);
+            return;
+          }
+        }
+        if (card.classList.contains('visible') && rollingUtts.length > 0) {
+          if (partialMode === 'off' && rollingUtts[rollingUtts.length - 1].isPartial) {
+            rollingUtts.pop();
+          }
+          if (rollingUtts.length === 0) {
+            hideCard(true);
+            rowsEl.innerHTML = '';
+          } else {
+            renderRollingDOM(true);
+          }
         }
       })
       .catch(function() {});
@@ -338,7 +792,7 @@
             break;
           case 'clear':
             setSpeaking(false);
-            hideCard();
+            hideCard(true);
             rowsEl.innerHTML = '';
             break;
           case 'reload':

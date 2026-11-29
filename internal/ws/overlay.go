@@ -33,9 +33,11 @@ type OverlayStyleConfig struct {
 	TTSPosition        string                     `json:"tts_position"`
 	CustomCSS          string                     `json:"custom_css"`
 	StyleJSON          string                     `json:"style_json,omitempty"`
-	SubtitlesCustomCSS string                     `json:"subtitles_custom_css,omitempty"`
-	SubtitlesStyleJSON string                     `json:"subtitles_style_json,omitempty"`
-	UnifiedWidth       int                        `json:"unified_width,omitempty"`
+	SubtitlesCustomCSS   string                     `json:"subtitles_custom_css,omitempty"`
+	SubtitlesStyleJSON   string                     `json:"subtitles_style_json,omitempty"`
+	SubtitlesPartialMode string                     `json:"subtitles_partial_mode,omitempty"`
+	OverlayRev           string                     `json:"overlay_rev,omitempty"`
+	UnifiedWidth         int                        `json:"unified_width,omitempty"`
 	UnifiedHeight      int                        `json:"unified_height,omitempty"`
 	UnifiedLayoutJSON  string                     `json:"unified_layout_json,omitempty"`
 	PluginWidgets      []PluginOverlayWidget      `json:"plugin_widgets,omitempty"`
@@ -236,8 +238,12 @@ func (s *Server) populateOverlayStyleMeta(cfg *OverlayStyleConfig) {
 		if len(snap.TargetLanguages) > 0 {
 			cfg.TargetLanguages = snap.TargetLanguages
 		}
+		if snap.PartialMode != "" {
+			cfg.SubtitlesPartialMode = snap.PartialMode
+		}
 	}
 	cfg.HostTheme = ResolveHostThemeVars(cfg.StyleJSON)
+	cfg.OverlayRev = OverlayRevision()
 	if pwProv, ok := s.ctrl.(PluginOverlayWidgetProvider); ok && pwProv != nil {
 		cfg.PluginWidgets = pwProv.ListPluginOverlayWidgets()
 	}

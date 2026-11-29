@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
@@ -407,9 +410,11 @@ func (s *Session) SnapshotOverlaySubtitles() ws.SubtitleOverlaySnapshot {
 	vs := cfg.VoiceSubtitles
 	config.NormalizeVoiceSubtitlesConfig(&vs)
 
+	partialMode := vs.EffectivePartialMode()
+
 	s.sttMu.Lock()
 	var latestCopy *ws.SubtitleEvent
-	if s.latestSubtitle != nil {
+	if s.latestSubtitle != nil && (partialMode != config.SubtitlePartialModeOff || !s.latestSubtitle.IsPartial) {
 		cp := *s.latestSubtitle
 		cp.Lines = slices.Clone(s.latestSubtitle.Lines)
 		latestCopy = &cp
@@ -426,8 +431,10 @@ func (s *Session) SnapshotOverlaySubtitles() ws.SubtitleOverlaySnapshot {
 		Align:           vs.OverlayAlign,
 		FadeSeconds:     vs.OverlayFadeSeconds,
 		Scale:           vs.OverlayScale,
+		PartialMode:     partialMode,
 		TargetLanguages: slices.Clone(vs.TargetLanguages),
 		CustomCSS:       customCSS,
+		StyleJSON:       vs.OverlayStyleJSON,
 		Speaking:        s.sttSpeaking.Load() && !s.IsVoiceSubtitlesPaused(),
 		Latest:          latestCopy,
 	}
@@ -444,9 +451,23 @@ func (s *Session) GetSubtitlesOverlayStyle() (customCSS, styleJSON string) {
 
 // SaveSubtitlesOverlayStyle persists updated Voice Subtitles overlay CSS and style JSON to config.
 func (s *Session) SaveSubtitlesOverlayStyle(customCSS, styleJSON string) error {
+	var parsed struct {
+		SubPartialMode string `json:"subPartialMode"`
+	}
+	hasParsedMode := false
+	if trimmed := strings.TrimSpace(styleJSON); trimmed != "" {
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil && strings.TrimSpace(parsed.SubPartialMode) != "" {
+			hasParsedMode = true
+		}
+	}
 	return s.UpdateConfig(func(c *config.Config) {
 		c.VoiceSubtitles.OverlayCustomCSS = customCSS
 		c.VoiceSubtitles.OverlayStyleJSON = styleJSON
+		if strings.TrimSpace(styleJSON) == "" {
+			c.VoiceSubtitles.SetPartialMode(config.SubtitlePartialModeItalic)
+		} else if hasParsedMode {
+			c.VoiceSubtitles.SetPartialMode(parsed.SubPartialMode)
+		}
 	})
 }
 
@@ -636,6 +657,8 @@ func (s *Session) syncVoiceSubtitlesSync(cfg *config.Config) {
 		}
 	}
 
+	var clearPartial bool
+	var subFn func(ws.SubtitleEvent)
 	s.sttMu.Lock()
 	if needNewEngine {
 		s.sttEngine = newEng
@@ -652,7 +675,25 @@ func (s *Session) syncVoiceSubtitlesSync(cfg *config.Config) {
 	} else {
 		oldSeg = nil
 	}
+	if !livePartials && s.latestSubtitle != nil && s.latestSubtitle.IsPartial {
+		s.latestSubtitle = nil
+		clearPartial = true
+		subFn = s.onVoiceSubtitle
+	}
 	s.sttMu.Unlock()
+
+	if clearPartial {
+		clearEv := ws.SubtitleEvent{
+			Kind:      "clear",
+			Timestamp: time.Now().UTC(),
+		}
+		if s.wsServer != nil {
+			s.wsServer.BroadcastSubtitleEvent(clearEv)
+		}
+		if subFn != nil {
+			subFn(clearEv)
+		}
+	}
 
 	if oldSeg != nil {
 		go func(seg stt.Segmenter) {
@@ -789,11 +830,223 @@ func (s *Session) enqueuePartialSamples(samples []float32) {
 	}
 }
 
+type partialToken struct {
+	norm  string
+	start int
+	end   int
+}
+
+// partialStabilizer implements LocalAgreement prefix stabilization across rolling
+// interim Whisper decodes so confirmed words lock in monotonically while only the
+// trailing unconfirmed tail remains provisional.
+type partialStabilizer struct {
+	prevText    string
+	prevTokens  []partialToken
+	lockedCount int
+}
+
+func (p *partialStabilizer) Reset() {
+	p.prevText = ""
+	p.prevTokens = nil
+	p.lockedCount = 0
+}
+
+func isCJKRune(r rune) bool {
+	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul)
+}
+
+func isTrimEdgePunct(r rune) bool {
+	return unicode.IsPunct(r) || unicode.IsSymbol(r)
+}
+
+func tokenizeForStabilize(s string) []partialToken {
+	var tokens []partialToken
+	tokStart := -1
+	flush := func(end int) {
+		if tokStart < 0 || end <= tokStart {
+			tokStart = -1
+			return
+		}
+		raw := s[tokStart:end]
+		norm := strings.ToLower(strings.TrimFunc(raw, isTrimEdgePunct))
+		tokens = append(tokens, partialToken{norm: norm, start: tokStart, end: end})
+		tokStart = -1
+	}
+
+	for i := 0; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case unicode.IsSpace(r):
+			flush(i)
+		case isCJKRune(r):
+			flush(i)
+			tokens = append(tokens, partialToken{norm: s[i : i+w], start: i, end: i + w})
+		default:
+			if tokStart < 0 {
+				tokStart = i
+			}
+		}
+		i += w
+	}
+	flush(len(s))
+	return tokens
+}
+
+func isSentenceAbbreviation(lowerWord string) bool {
+	switch lowerWord {
+	case "mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.", "vs.", "etc.", "e.g.", "i.e.", "u.s.", "a.m.", "p.m.":
+		return true
+	default:
+		return false
+	}
+}
+
+func lastCompletedSentenceTokenIdx(text string, cur []partialToken) int {
+	sentAgree := 0
+	for i := 0; i < len(cur)-1; i++ {
+		raw := strings.TrimRight(text[cur[i].start:cur[i].end], "\"'”’)]}」』）")
+		if raw == "" {
+			continue
+		}
+		lastR, _ := utf8.DecodeLastRuneInString(raw)
+		if lastR != '.' && lastR != '!' && lastR != '?' && lastR != '。' && lastR != '！' && lastR != '？' {
+			continue
+		}
+		if strings.HasSuffix(raw, "..") || strings.HasSuffix(raw, "…") {
+			continue
+		}
+		if lastR == '.' {
+			clean := strings.TrimLeft(strings.ToLower(raw), "\"'“‘([{")
+			if len(clean) <= 2 || isSentenceAbbreviation(clean) {
+				continue
+			}
+		}
+		hasFollowingSpeech := false
+		for j := i + 1; j < len(cur); j++ {
+			if cur[j].norm != "" {
+				hasFollowingSpeech = true
+				break
+			}
+		}
+		if hasFollowingSpeech {
+			sentAgree = i + 1
+		}
+	}
+	return sentAgree
+}
+
+func alignedAgreementCount(prevText string, prev []partialToken, curText string, cur []partialToken) int {
+	if len(prev) == 0 || len(cur) == 0 {
+		return 0
+	}
+	tokEq := func(pi, ci int) bool {
+		if prev[pi].norm != "" && cur[ci].norm != "" {
+			return prev[pi].norm == cur[ci].norm
+		}
+		return prevText[prev[pi].start:prev[pi].end] == curText[cur[ci].start:cur[ci].end]
+	}
+
+	limit := min(len(prev), len(cur))
+	common := 0
+	for common < limit && tokEq(common, common) {
+		common++
+	}
+
+	bestAnchor := 0
+	for pi := 0; pi+1 < len(prev); pi++ {
+		if prev[pi].norm == "" && prev[pi+1].norm == "" {
+			continue
+		}
+		lo := max(0, pi-6)
+		hi := min(len(cur)-2, pi+6)
+		for ci := lo; ci <= hi; ci++ {
+			if tokEq(pi, ci) && tokEq(pi+1, ci+1) {
+				k := 2
+				for pi+k < len(prev) && ci+k < len(cur) && tokEq(pi+k, ci+k) {
+					k++
+				}
+				if endCI := ci + k; endCI > bestAnchor {
+					bestAnchor = endCI
+				}
+			}
+		}
+	}
+
+	// Full-range trigram resync handles larger window slides (e.g. 12s ring buffer shifts)
+	// where matching phrases shift by more than 6 tokens.
+	if len(prev) >= 3 && len(cur) >= 3 {
+		for pi := 0; pi+2 < len(prev); pi++ {
+			nonEmpty := 0
+			for d := range 3 {
+				if prev[pi+d].norm != "" {
+					nonEmpty++
+				}
+			}
+			if nonEmpty < 2 {
+				continue
+			}
+			for ci := 0; ci+2 < len(cur); ci++ {
+				if tokEq(pi, ci) && tokEq(pi+1, ci+1) && tokEq(pi+2, ci+2) {
+					k := 3
+					for pi+k < len(prev) && ci+k < len(cur) && tokEq(pi+k, ci+k) {
+						k++
+					}
+					if endCI := ci + k; endCI > bestAnchor {
+						bestAnchor = endCI
+					}
+				}
+			}
+		}
+	}
+
+	aligned := max(common, bestAnchor)
+	if aligned >= len(cur) && len(cur) > 0 {
+		aligned = len(cur) - 1
+	}
+	return aligned
+}
+
+func (p *partialStabilizer) IsStubRegression(text string) bool {
+	if len(p.prevTokens) < 4 {
+		return false
+	}
+	cur := tokenizeForStabilize(text)
+	return len(cur) <= 2 && len(cur)*3 <= len(p.prevTokens)
+}
+
+func (p *partialStabilizer) Split(text string) (confirmed, provisional string) {
+	cur := tokenizeForStabilize(text)
+	if len(cur) == 0 {
+		return "", text
+	}
+
+	sentAgree := lastCompletedSentenceTokenIdx(text, cur)
+	aligned := alignedAgreementCount(p.prevText, p.prevTokens, text, cur)
+	agree := max(sentAgree, aligned)
+	if p.lockedCount > agree {
+		agree = min(p.lockedCount, len(cur))
+	}
+
+	p.lockedCount = agree
+	p.prevTokens = cur
+	p.prevText = text
+
+	if agree <= 0 {
+		return "", text
+	}
+	if agree >= len(cur) {
+		return text, ""
+	}
+	splitIdx := cur[agree].start
+	return text[:splitIdx], text[splitIdx:]
+}
+
 func (s *Session) voiceSubtitleWorker(uttCh <-chan []float32, partialCh <-chan []float32, stopCh <-chan struct{}) {
 	var (
 		activeUttID   string
 		activeGen     uint64
 		lastPartialAt time.Time
+		stab          partialStabilizer
 	)
 
 	handleFinal := func(samples []float32) {
@@ -810,6 +1063,7 @@ func (s *Session) voiceSubtitleWorker(uttCh <-chan []float32, partialCh <-chan [
 		}
 		activeUttID = ""
 		lastPartialAt = time.Time{}
+		stab.Reset()
 	}
 
 	for {
@@ -853,9 +1107,10 @@ func (s *Session) voiceSubtitleWorker(uttCh <-chan []float32, partialCh <-chan [
 			if activeUttID == "" || activeGen != curGen {
 				activeUttID = fmt.Sprintf("sub-%d-%d", time.Now().UTC().UnixNano(), s.sttSeq.Add(1))
 				activeGen = curGen
+				stab.Reset()
 			}
 			lastPartialAt = time.Now()
-			s.processPartialSamples(samples, activeUttID, activeGen, uttCh)
+			s.processPartialSamples(samples, activeUttID, activeGen, uttCh, &stab)
 		}
 	}
 }
@@ -876,7 +1131,7 @@ func (s *Session) PlayWakeWordChime() error {
 	return player.Play(samples, audio.AlertSampleRate)
 }
 
-func (s *Session) processPartialSamples(samples []float32, uttID string, gen uint64, uttCh <-chan []float32) {
+func (s *Session) processPartialSamples(samples []float32, uttID string, gen uint64, uttCh <-chan []float32, stab *partialStabilizer) {
 	cfg := s.Config()
 	if cfg == nil || !cfg.EffectiveVoiceDetectionEnabled() || !cfg.EffectiveVoiceSubtitlesEnabled() || !cfg.VoiceSubtitles.EffectiveLivePartials() || s.IsVoiceSubtitlesPaused() {
 		return
@@ -909,6 +1164,21 @@ func (s *Session) processPartialSamples(samples []float32, uttID string, gen uin
 		s.notifySTTStatus("")
 		return
 	}
+	if stab != nil && stab.IsStubRegression(trimmed) {
+		s.notifySTTStatus("")
+		return
+	}
+
+	var confirmed, provisional string
+	if stab != nil {
+		confirmed, provisional = stab.Split(trimmed)
+	} else {
+		provisional = trimmed
+	}
+	if vs.EffectivePartialMode() == config.SubtitlePartialModeConfirmed && strings.TrimSpace(confirmed) == "" {
+		s.notifySTTStatus("")
+		return
+	}
 
 	lang := tr.DetectedLang
 	if strings.TrimSpace(lang) == "" && len(vs.SpokenLanguages) > 0 {
@@ -928,10 +1198,12 @@ func (s *Session) processPartialSamples(samples []float32, uttID string, gen uin
 		OriginalText: trimmed,
 		Lines: []ws.SubtitleLine{
 			{
-				Lang:       normLang,
-				Label:      translate.LanguageBadge(normLang),
-				Text:       trimmed,
-				IsOriginal: true,
+				Lang:            normLang,
+				Label:           translate.LanguageBadge(normLang),
+				Text:            trimmed,
+				ConfirmedText:   confirmed,
+				ProvisionalText: provisional,
+				IsOriginal:      true,
 			},
 		},
 	}
@@ -950,6 +1222,52 @@ func (s *Session) processPartialSamples(samples []float32, uttID string, gen uin
 		subFn(ev)
 	}
 	s.notifySTTStatus("")
+}
+
+func (s *Session) finalizeOrClearOrphanedPartial(uttID string) {
+	if strings.TrimSpace(uttID) == "" {
+		return
+	}
+	s.sttMu.Lock()
+	var origText, srcLang string
+	isMatch := s.latestSubtitle != nil && s.latestSubtitle.IsPartial && s.latestSubtitle.ID == uttID
+	if isMatch {
+		origText = strings.TrimSpace(s.latestSubtitle.OriginalText)
+		srcLang = s.latestSubtitle.SourceLang
+	}
+	s.sttMu.Unlock()
+	if !isMatch {
+		return
+	}
+
+	cfg := s.Config()
+	if origText != "" && cfg != nil && cfg.EffectiveVoiceSubtitlesEnabled() && !s.IsVoiceSubtitlesPaused() && !s.IsPanicked() {
+		if _, err := s.processVoiceSubtitleTextWithID(context.Background(), origText, srcLang, uttID); err == nil {
+			return
+		}
+	}
+
+	s.sttMu.Lock()
+	var subFn func(ws.SubtitleEvent)
+	var cleared bool
+	if s.latestSubtitle != nil && s.latestSubtitle.IsPartial && s.latestSubtitle.ID == uttID {
+		s.latestSubtitle = nil
+		subFn = s.onVoiceSubtitle
+		cleared = true
+	}
+	s.sttMu.Unlock()
+	if cleared {
+		clearEv := ws.SubtitleEvent{
+			Kind:      "clear",
+			Timestamp: time.Now().UTC(),
+		}
+		if s.wsServer != nil {
+			s.wsServer.BroadcastSubtitleEvent(clearEv)
+		}
+		if subFn != nil {
+			subFn(clearEv)
+		}
+	}
 }
 
 func (s *Session) processUtteranceSamples(samples []float32) {
@@ -976,6 +1294,7 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 
 	tr, err := eng.Transcribe(samples, stt.DefaultSampleRate, vs.SpokenLanguages)
 	if err != nil {
+		s.finalizeOrClearOrphanedPartial(uttID)
 		s.sttTranscribing.Store(false)
 		s.notifySTTStatus("Transcription error: " + err.Error())
 		return
@@ -984,6 +1303,9 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 		s.sttLastDecodeMs.Store(tr.Latency.Milliseconds())
 	}
 	if strings.TrimSpace(tr.Text) == "" || s.IsPanicked() {
+		if !s.IsPanicked() {
+			s.finalizeOrClearOrphanedPartial(uttID)
+		}
 		s.sttTranscribing.Store(false)
 		s.notifySTTStatus("")
 		return
@@ -1080,10 +1402,11 @@ func (s *Session) processVoiceSubtitleTextWithID(ctx context.Context, text strin
 		}
 		lines = []ws.SubtitleLine{
 			{
-				Lang:       langCode,
-				Label:      translate.LanguageBadge(langCode),
-				Text:       trimmed,
-				IsOriginal: true,
+				Lang:          langCode,
+				Label:         translate.LanguageBadge(langCode),
+				Text:          trimmed,
+				ConfirmedText: trimmed,
+				IsOriginal:    true,
 			},
 		}
 	} else {
@@ -1101,10 +1424,11 @@ func (s *Session) processVoiceSubtitleTextWithID(ctx context.Context, text strin
 				continue
 			}
 			lines = append(lines, ws.SubtitleLine{
-				Lang:       it.Lang,
-				Label:      it.LanguageBadge,
-				Text:       it.Text,
-				IsOriginal: it.IsOriginal,
+				Lang:          it.Lang,
+				Label:         it.LanguageBadge,
+				Text:          it.Text,
+				ConfirmedText: it.Text,
+				IsOriginal:    it.IsOriginal,
 			})
 		}
 	}

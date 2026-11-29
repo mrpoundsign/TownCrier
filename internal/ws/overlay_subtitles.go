@@ -9,10 +9,12 @@ import (
 
 // SubtitleLine represents a single translated or original language row in a multi-language subtitle card.
 type SubtitleLine struct {
-	Lang       string `json:"lang"`
-	Label      string `json:"label"`
-	Text       string `json:"text"`
-	IsOriginal bool   `json:"is_original,omitempty"`
+	Lang            string `json:"lang"`
+	Label           string `json:"label"`
+	Text            string `json:"text"`
+	ConfirmedText   string `json:"confirmed_text,omitempty"`
+	ProvisionalText string `json:"provisional_text,omitempty"`
+	IsOriginal      bool   `json:"is_original,omitempty"`
 }
 
 // SubtitleEvent represents a real-time Server-Sent Event pushed to /api/overlay/subtitles/stream subscribers.
@@ -33,8 +35,11 @@ type SubtitleOverlaySnapshot struct {
 	Align           string         `json:"align"`            // "center" or "left"
 	FadeSeconds     int            `json:"fade_seconds"`     // >0 auto-fade seconds, <=0 never fade
 	Scale           int            `json:"scale"`            // 50..300
+	PartialMode     string         `json:"partial_mode,omitempty"` // "italic", "blocks", "garbled", or "off"
 	TargetLanguages []string       `json:"target_languages"` // configured default language order
 	CustomCSS       string         `json:"custom_css,omitempty"`
+	StyleJSON       string         `json:"style_json,omitempty"`
+	OverlayRev      string         `json:"overlay_rev,omitempty"`
 	Speaking        bool           `json:"speaking"`
 	Latest          *SubtitleEvent `json:"latest,omitempty"`
 }
@@ -97,11 +102,13 @@ func (s *Server) handleAPIOverlaySubtitles(w http.ResponseWriter, r *http.Reques
 		Align:           "center",
 		FadeSeconds:     10,
 		Scale:           100,
+		PartialMode:     "italic",
 		TargetLanguages: []string{"en", "tl", "ja"},
 	}
 	if prov, ok := s.ctrl.(SubtitlesOverlayProvider); ok && prov != nil {
 		snap = prov.SnapshotOverlaySubtitles()
 	}
+	snap.OverlayRev = OverlayRevision()
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

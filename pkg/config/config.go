@@ -506,6 +506,14 @@ type PluginsConfig struct {
 	PluginSettings  map[string]map[string]any      `json:"plugin_settings,omitempty"`
 }
 
+const (
+	SubtitlePartialModeItalic    = "italic"
+	SubtitlePartialModeBlocks    = "blocks"
+	SubtitlePartialModeGarbled   = "garbled"
+	SubtitlePartialModeConfirmed = "confirmed"
+	SubtitlePartialModeOff       = "off"
+)
+
 // VoiceSubtitlesConfig configures offline microphone Speech-to-Text (Silero VAD + Whisper)
 // and multi-language OBS Browser Source subtitle fan-out.
 type VoiceSubtitlesConfig struct {
@@ -518,6 +526,7 @@ type VoiceSubtitlesConfig struct {
 	MinSilenceMs       int      `json:"min_silence_ms,omitempty"`       // default 450
 	MaxSpeechSeconds   int      `json:"max_speech_seconds,omitempty"`   // default 12
 	LivePartials       *bool    `json:"live_partials,omitempty"`        // nil/true = emit faster self-correcting interim captions during speech
+	PartialMode        string   `json:"partial_mode,omitempty"`         // "italic" (default), "blocks", "garbled", or "off"
 	PartialIntervalMs  int      `json:"partial_interval_ms,omitempty"`  // default 750 ms between interim decodes
 	IdleUnloadMinutes  int      `json:"idle_unload_minutes,omitempty"`  // default 0 (keep warm while enabled)
 	SpokenLanguages    []string `json:"spoken_languages,omitempty"`     // default ["en", "tl"]
@@ -532,20 +541,70 @@ type VoiceSubtitlesConfig struct {
 	OBSMuteSyncInput   string   `json:"obs_mute_sync_input,omitempty"`   // OBS audio input name to mirror mute state from
 }
 
-// EffectiveLivePartials reports whether rolling live partial captions are enabled (defaults to true when unset).
-func (v VoiceSubtitlesConfig) EffectiveLivePartials() bool {
-	if v.LivePartials == nil {
-		return true
+// NormalizeVoiceSubtitlePartialMode normalizes a provisional caption display mode,
+// returning "" when unset or unrecognized.
+func NormalizeVoiceSubtitlePartialMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "off", "none", "hidden", "disabled":
+		return SubtitlePartialModeOff
+	case "blocks", "block", "redact", "redacted", "bars":
+		return SubtitlePartialModeBlocks
+	case "garbled", "garble", "scramble", "scrambled", "cipher", "decode":
+		return SubtitlePartialModeGarbled
+	case "confirmed", "stable", "hide_tail", "progressive":
+		return SubtitlePartialModeConfirmed
+	case "italic", "italics", "text", "live":
+		return SubtitlePartialModeItalic
+	default:
+		return ""
 	}
-	return *v.LivePartials
 }
 
-// SetLivePartials explicitly sets LivePartials so false persists across config saves.
+// EffectivePartialMode returns the active provisional caption display mode,
+// honoring legacy LivePartials=false when PartialMode is unset.
+func (v VoiceSubtitlesConfig) EffectivePartialMode() string {
+	if norm := NormalizeVoiceSubtitlePartialMode(v.PartialMode); norm != "" {
+		return norm
+	}
+	if v.LivePartials != nil && !*v.LivePartials {
+		return SubtitlePartialModeOff
+	}
+	return SubtitlePartialModeItalic
+}
+
+// EffectiveLivePartials reports whether rolling live partial captions are enabled (defaults to true when unset).
+func (v VoiceSubtitlesConfig) EffectiveLivePartials() bool {
+	return v.EffectivePartialMode() != SubtitlePartialModeOff
+}
+
+// SetLivePartials explicitly sets LivePartials so false persists across config saves
+// and keeps PartialMode synchronized.
 func (v *VoiceSubtitlesConfig) SetLivePartials(enabled bool) {
 	if v == nil {
 		return
 	}
 	val := enabled
+	v.LivePartials = &val
+	if !enabled {
+		v.PartialMode = SubtitlePartialModeOff
+		return
+	}
+	if v.PartialMode == "" || NormalizeVoiceSubtitlePartialMode(v.PartialMode) == SubtitlePartialModeOff {
+		v.PartialMode = SubtitlePartialModeItalic
+	}
+}
+
+// SetPartialMode sets the provisional caption display mode and keeps LivePartials synchronized.
+func (v *VoiceSubtitlesConfig) SetPartialMode(mode string) {
+	if v == nil {
+		return
+	}
+	norm := NormalizeVoiceSubtitlePartialMode(mode)
+	if norm == "" {
+		norm = SubtitlePartialModeItalic
+	}
+	v.PartialMode = norm
+	val := norm != SubtitlePartialModeOff
 	v.LivePartials = &val
 }
 
@@ -651,6 +710,13 @@ func NormalizeVoiceSubtitlesConfig(vs *VoiceSubtitlesConfig) {
 	}
 	if vs.IdleUnloadMinutes < 0 {
 		vs.IdleUnloadMinutes = 0
+	}
+	if strings.TrimSpace(vs.PartialMode) != "" {
+		norm := NormalizeVoiceSubtitlePartialMode(vs.PartialMode)
+		if norm == "" {
+			norm = SubtitlePartialModeItalic
+		}
+		vs.PartialMode = norm
 	}
 
 	var spoken []string

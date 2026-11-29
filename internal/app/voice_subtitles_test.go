@@ -776,3 +776,219 @@ func TestSessionOBSMuteSyncAndBotVoiceSubtitlesControl(t *testing.T) {
 		t.Fatalf("expected ControlVoiceSubtitles('clear') to clear Latest subtitle, got %+v", snap.Latest)
 	}
 }
+
+func TestSaveSubtitlesOverlayStyleSyncsPartialModeAndSnapshot(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.WebSocket.SubtitlesOverlayEnabled = true
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	sess.SetSTTModelDir(t.TempDir())
+
+	seedPartial := func() {
+		sess.sttMu.Lock()
+		sess.latestSubtitle = &ws.SubtitleEvent{
+			Kind:         "subtitle",
+			ID:           "part-1",
+			IsPartial:    true,
+			OriginalText: "Testing partial",
+			Lines:        []ws.SubtitleLine{{Lang: "en", Label: "EN", Text: "Testing partial", IsOriginal: true}},
+		}
+		sess.sttMu.Unlock()
+	}
+
+	if err := sess.SaveSubtitlesOverlayStyle("/* css */", `{"subPartialMode":"garbled","subOverflowMode":"strict","subEdgeFade":true}`); err != nil {
+		t.Fatalf("SaveSubtitlesOverlayStyle(garbled) failed: %v", err)
+	}
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeGarbled {
+		t.Fatalf("expected PartialMode=%q, got %q", config.SubtitlePartialModeGarbled, got)
+	}
+	if !sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=true for garbled mode")
+	}
+	seedPartial()
+	snap := sess.SnapshotOverlaySubtitles()
+	if snap.PartialMode != config.SubtitlePartialModeGarbled || snap.StyleJSON == "" || snap.Latest == nil {
+		t.Fatalf("unexpected SnapshotOverlaySubtitles for garbled: %+v", snap)
+	}
+
+	// Switching to "off" disables LivePartials and suppresses any stale partial in SnapshotOverlaySubtitles
+	if err := sess.SaveSubtitlesOverlayStyle("/* css */", `{"subPartialMode":"off","subOverflowMode":"strict","subEdgeFade":false}`); err != nil {
+		t.Fatalf("SaveSubtitlesOverlayStyle(off) failed: %v", err)
+	}
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeOff {
+		t.Fatalf("expected PartialMode=%q, got %q", config.SubtitlePartialModeOff, got)
+	}
+	if sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=false when PartialMode=off")
+	}
+	seedPartial()
+	snapOff := sess.SnapshotOverlaySubtitles()
+	if snapOff.PartialMode != config.SubtitlePartialModeOff {
+		t.Fatalf("expected snapshot PartialMode=off, got %q", snapOff.PartialMode)
+	}
+	if snapOff.Latest != nil {
+		t.Fatalf("expected stale partial Latest to be suppressed when PartialMode=off, got %+v", snapOff.Latest)
+	}
+
+	// Resetting style_json to empty restores default "italic"
+	if err := sess.SaveSubtitlesOverlayStyle("", ""); err != nil {
+		t.Fatalf("SaveSubtitlesOverlayStyle(reset) failed: %v", err)
+	}
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeItalic {
+		t.Fatalf("expected reset PartialMode=%q, got %q", config.SubtitlePartialModeItalic, got)
+	}
+}
+
+func TestPartialStabilizerProgressiveAgreement(t *testing.T) {
+	var stab partialStabilizer
+
+	// 1. First decode: everything is provisional.
+	c1, p1 := stab.Split("Hello everyone")
+	if c1 != "" || p1 != "Hello everyone" {
+		t.Fatalf("tick 1: got confirmed=%q provisional=%q, want %q / %q", c1, p1, "", "Hello everyone")
+	}
+
+	// 2. Second decode agrees on "Hello everyone", adds "welcome back" -> "Hello everyone " confirmed.
+	c2, p2 := stab.Split("Hello everyone welcome back")
+	if c2 != "Hello everyone " || p2 != "welcome back" {
+		t.Fatalf("tick 2: got confirmed=%q provisional=%q, want %q / %q", c2, p2, "Hello everyone ", "welcome back")
+	}
+
+	// 3. Third decode agrees through "welcome back", adds "to the stream".
+	c3, p3 := stab.Split("Hello everyone welcome back to the stream")
+	if c3 != "Hello everyone welcome back " || p3 != "to the stream" {
+		t.Fatalf("tick 3: got confirmed=%q provisional=%q, want %q / %q", c3, p3, "Hello everyone welcome back ", "to the stream")
+	}
+
+	// 4. Resynchronizing alignment advances through the matching tail even if an earlier word shifts,
+	// and monotonic lock never shrinks confirmed count when the trailing words diverge.
+	c4, p4 := stab.Split("Hello everybody welcome back to the stream today")
+	if c4 != "Hello everybody welcome back to the stream " || p4 != "today" {
+		t.Fatalf("tick 4 resync: got confirmed=%q provisional=%q", c4, p4)
+	}
+	c5, p5 := stab.Split("Hello everybody welcome back to the stream tomorrow maybe")
+	if c5 != "Hello everybody welcome back to the stream " || p5 != "tomorrow maybe" {
+		t.Fatalf("tick 5 monotonic: got confirmed=%q provisional=%q", c5, p5)
+	}
+
+	// 5. Reset clears state for a new utterance; CJK text confirms character-by-character without spaces.
+	stab.Reset()
+	jc1, jp1 := stab.Split("皆さんこんにちは")
+	if jc1 != "" || jp1 != "皆さんこんにちは" {
+		t.Fatalf("CJK tick 1: got %q / %q", jc1, jp1)
+	}
+	jc2, jp2 := stab.Split("皆さんこんにちは配信へ")
+	if jc2 != "皆さんこんにちは" || jp2 != "配信へ" {
+		t.Fatalf("CJK tick 2: got %q / %q, want %q / %q", jc2, jp2, "皆さんこんにちは", "配信へ")
+	}
+
+	// 6. Multi-sentence rant on first decode immediately confirms completed sentences.
+	stab.Reset()
+	sc1, sp1 := stab.Split("First sentence is done. Second sentence too! Now I am still")
+	if sc1 != "First sentence is done. Second sentence too! " || sp1 != "Now I am still" {
+		t.Fatalf("multi-sentence split: got %q / %q", sc1, sp1)
+	}
+
+	// 7. Abbreviations, single-letter initials, ellipses, and single completed sentences do NOT over-split.
+	stab.Reset()
+	ac1, ap1 := stab.Split("Dr. Smith arrived.")
+	if ac1 != "" || ap1 != "Dr. Smith arrived." {
+		t.Fatalf("single completed sentence should stay provisional: got %q / %q", ac1, ap1)
+	}
+	stab.Reset()
+	ac2, ap2 := stab.Split("Wait... Dr. Smith arrived. Then we started")
+	if ac2 != "Wait... Dr. Smith arrived. " || ap2 != "Then we started" {
+		t.Fatalf("abbrev/ellipsis split: got %q / %q", ac2, ap2)
+	}
+
+	// 8. Resynchronizing alignment keeps confirming even when Whisper inserts/edits an early word.
+	stab.Reset()
+	_, _ = stab.Split("I'm going to the store")
+	rc2, rp2 := stab.Split("Well, I am going to the store and buying milk")
+	if rc2 != "Well, I am going to the store " || rp2 != "and buying milk" {
+		t.Fatalf("resync alignment split: got %q / %q, want %q / %q", rc2, rp2, "Well, I am going to the store ", "and buying milk")
+	}
+
+	// 9. CJK completed sentence immediately confirms through sentence punctuation.
+	stab.Reset()
+	cc1, cp1 := stab.Split("皆さんこんにちは。配信へ")
+	if cc1 != "皆さんこんにちは。" || cp1 != "配信へ" {
+		t.Fatalf("CJK sentence split: got %q / %q, want %q / %q", cc1, cp1, "皆さんこんにちは。", "配信へ")
+	}
+
+	// 10. Full-range trigram resync handles 8+ word front window shifts cleanly.
+	stab.Reset()
+	_, _ = stab.Split("Yeah, well if you're not gonna hold much it's still kind of disappearing and it's kind of a pain in the ass and it's kind of like not showing up the first line")
+	wc2, wp2 := stab.Split("it's still kind of disappearing and it's kind of a pain in the ass and it's kind of like not showing up the first line and then like the next line looks kind of weird")
+	wantConf := "it's still kind of disappearing and it's kind of a pain in the ass and it's kind of like not showing up the first line "
+	if wc2 != wantConf {
+		t.Fatalf("full-range trigram shift: got confirmed=%q provisional=%q, want confirmed=%q", wc2, wp2, wantConf)
+	}
+
+	// 11. Stub regression guard ignores brief 1-2 word Whisper blips mid-utterance, but resets cleanly.
+	stab.Reset()
+	_, _ = stab.Split("it's not gonna like overlap and")
+	if !stab.IsStubRegression("and") {
+		t.Fatal("expected IsStubRegression('and')=true after 6-token partial")
+	}
+	if stab.IsStubRegression("it's not gonna like overlap and be weird") {
+		t.Fatal("expected IsStubRegression=false when partial continues growing")
+	}
+	stab.Reset()
+	if stab.IsStubRegression("and") {
+		t.Fatal("expected IsStubRegression('and')=false after Reset()")
+	}
+}
+
+func TestOrphanedPartialPromotedWhenFinalFiltered(t *testing.T) {
+	eng := &mockSTTEngine{}
+	cfg := config.DefaultConfig()
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.VoiceSubtitles.SpokenLanguages = []string{"en"}
+	cfg.VoiceSubtitles.TargetLanguages = []string{"en"}
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	sess.SetSTTModelDir(t.TempDir())
+	sess.SetSTTFactories(
+		func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+		func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
+	)
+
+	subCh := make(chan ws.SubtitleEvent, 8)
+	sess.SetOnVoiceSubtitle(func(ev ws.SubtitleEvent) {
+		subCh <- ev
+	})
+	if err := sess.Start(); err != nil {
+		t.Fatalf("Session.Start() failed: %v", err)
+	}
+
+	// Seed active partial matching uttID
+	sess.sttMu.Lock()
+	sess.latestSubtitle = &ws.SubtitleEvent{
+		Kind:         "subtitle",
+		ID:           "utt-orphan-1",
+		IsPartial:    true,
+		SourceLang:   "en",
+		OriginalText: "Partial rant before hallucination",
+		Lines: []ws.SubtitleLine{
+			{Lang: "en", Label: "EN", Text: "Partial rant before hallucination", IsOriginal: true},
+		},
+	}
+	sess.sttMu.Unlock()
+
+	// Final decode returns empty (filtered hallucination) -> orphaned partial must promote to finalized
+	eng.text = ""
+	sess.processUtteranceSamplesWithID([]float32{0.1, 0.2}, "utt-orphan-1")
+
+	select {
+	case ev := <-subCh:
+		if ev.IsPartial || ev.ID != "utt-orphan-1" || ev.OriginalText != "Partial rant before hallucination" {
+			t.Fatalf("expected promoted finalized subtitle, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for orphaned partial promotion")
+	}
+}

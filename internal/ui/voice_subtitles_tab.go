@@ -59,6 +59,15 @@ var VoiceSubtitleScaleOptions = []string{
 	"200%",
 }
 
+// VoiceSubtitlePartialModeOptions lists selectable provisional caption display modes.
+var VoiceSubtitlePartialModeOptions = []string{
+	"Live Text (Italics)",
+	"Blocks (Animated)",
+	"Garbled (Animated)",
+	"Confirmed Only (Hide Tail)",
+	"Off (Final Only)",
+}
+
 // FormatSpokenLangOption formats an stt.SpokenLanguage into a UI dropdown option string.
 func FormatSpokenLangOption(code string) string {
 	norm := stt.NormalizeSpokenLang(code)
@@ -159,6 +168,36 @@ func parseSubtitleScaleOption(label string) int {
 		}
 	}
 	return config.DefaultVoiceSubtitleScale
+}
+
+func formatSubtitlePartialModeOption(mode string) string {
+	switch config.NormalizeVoiceSubtitlePartialMode(mode) {
+	case config.SubtitlePartialModeBlocks:
+		return "Blocks (Animated)"
+	case config.SubtitlePartialModeGarbled:
+		return "Garbled (Animated)"
+	case config.SubtitlePartialModeConfirmed:
+		return "Confirmed Only (Hide Tail)"
+	case config.SubtitlePartialModeOff:
+		return "Off (Final Only)"
+	default:
+		return "Live Text (Italics)"
+	}
+}
+
+func parseSubtitlePartialModeOption(label string) string {
+	switch strings.TrimSpace(label) {
+	case "Blocks (Animated)":
+		return config.SubtitlePartialModeBlocks
+	case "Garbled (Animated)":
+		return config.SubtitlePartialModeGarbled
+	case "Confirmed Only (Hide Tail)":
+		return config.SubtitlePartialModeConfirmed
+	case "Off (Final Only)":
+		return config.SubtitlePartialModeOff
+	default:
+		return config.SubtitlePartialModeItalic
+	}
 }
 
 func formatSTTThreadsOption(threads int) string {
@@ -412,7 +451,15 @@ func (v *SettingsView) SyncVoiceSubtitlePreview(ev ws.SubtitleEvent) {
 			if ev.IsPartial {
 				tag += " (Live…)"
 			}
-			fmt.Fprintf(&b, "[%s]%s  %s", ln.Label, tag, ln.Text)
+			if ev.IsPartial && strings.TrimSpace(ln.ConfirmedText) != "" {
+				if strings.TrimSpace(ln.ProvisionalText) != "" {
+					fmt.Fprintf(&b, "[%s]%s  %s[Live: %s…]", ln.Label, tag, ln.ConfirmedText, strings.TrimSpace(ln.ProvisionalText))
+				} else {
+					fmt.Fprintf(&b, "[%s]%s  %s", ln.Label, tag, ln.ConfirmedText)
+				}
+			} else {
+				fmt.Fprintf(&b, "[%s]%s  %s", ln.Label, tag, ln.Text)
+			}
 		}
 		v.vsLivePreviewLabel.SetText(b.String())
 	})
@@ -620,10 +667,10 @@ func (v *SettingsView) syncVoiceSubtitlesControlsFromConfig() {
 	if v.vsOverlayScaleSelect != nil {
 		v.vsOverlayScaleSelect.SetSelected(formatSubtitleScaleOption(vs.OverlayScale))
 	}
-	if v.vsLivePartialsCheck != nil {
+	if v.vsPartialModeSelect != nil {
 		prevInit := v.initializing
 		v.initializing = true
-		v.vsLivePartialsCheck.SetChecked(vs.EffectiveLivePartials())
+		v.vsPartialModeSelect.SetSelected(formatSubtitlePartialModeOption(vs.EffectivePartialMode()))
 		v.initializing = prevInit
 	}
 	if v.vsOBSMuteSyncCheck != nil {
@@ -1185,6 +1232,12 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	)
 
 	// --- Card 3: OBS Subtitle Overlay Layout & Live Preview ---
+	broadcastSubtitleReload := func() {
+		if v.session != nil && v.session.WSServer() != nil {
+			v.session.WSServer().BroadcastOverlayReload()
+		}
+	}
+
 	v.vsOverlayPosSelect = widget.NewSelect([]string{"Bottom", "Top"}, func(selected string) {
 		if v.initializing {
 			return
@@ -1196,6 +1249,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		v.updateConfig(func(c *config.Config) {
 			c.VoiceSubtitles.OverlayPosition = pos
 		})
+		broadcastSubtitleReload()
 	})
 	if vs.OverlayPosition == "top" {
 		v.vsOverlayPosSelect.SetSelected("Top")
@@ -1214,6 +1268,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		v.updateConfig(func(c *config.Config) {
 			c.VoiceSubtitles.OverlayAlign = align
 		})
+		broadcastSubtitleReload()
 	})
 	if vs.OverlayAlign == "left" {
 		v.vsOverlayAlignSelect.SetSelected("Left")
@@ -1229,6 +1284,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		v.updateConfig(func(c *config.Config) {
 			c.VoiceSubtitles.OverlayFadeSeconds = sec
 		})
+		broadcastSubtitleReload()
 	})
 	v.vsOverlayFadeSelect.SetSelected(formatSubtitleFadeOption(vs.OverlayFadeSeconds))
 
@@ -1240,25 +1296,28 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		v.updateConfig(func(c *config.Config) {
 			c.VoiceSubtitles.OverlayScale = pct
 		})
+		broadcastSubtitleReload()
 	})
 	v.vsOverlayScaleSelect.SetSelected(formatSubtitleScaleOption(vs.OverlayScale))
 
-	v.vsLivePartialsCheck = widget.NewCheck("Live Partial Captions (faster, self-correcting)", func(checked bool) {
+	v.vsPartialModeSelect = widget.NewSelect(VoiceSubtitlePartialModeOptions, func(selected string) {
 		if v.initializing {
 			return
 		}
+		mode := parseSubtitlePartialModeOption(selected)
 		v.updateConfig(func(c *config.Config) {
-			c.VoiceSubtitles.SetLivePartials(checked)
+			c.VoiceSubtitles.SetPartialMode(mode)
 		})
-		if checked {
-			v.setStatus("✓ Live partial captions enabled.")
+		broadcastSubtitleReload()
+		if mode == config.SubtitlePartialModeOff {
+			v.setStatus("Provisional captions off (wait for full phrase).")
 		} else {
-			v.setStatus("Live partial captions disabled (wait for full phrase).")
+			v.setStatus("✓ Provisional captions: " + selected + ".")
 		}
 	})
 	prevInitPartial := v.initializing
 	v.initializing = true
-	v.vsLivePartialsCheck.SetChecked(vs.EffectiveLivePartials())
+	v.vsPartialModeSelect.SetSelected(formatSubtitlePartialModeOption(vs.EffectivePartialMode()))
 	v.initializing = prevInitPartial
 
 	v.vsCopyOverlayURLBtn = widget.NewButtonWithIcon("Copy OBS Subtitles URL", theme.ContentCopyIcon(), func() {
@@ -1357,7 +1416,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		container.NewVBox(
 			NewSubsectionHeader("Overlay Layout & Source"),
 			layoutGrid,
-			v.vsLivePartialsCheck,
+			NewFormRow(90, "Provisional:", v.vsPartialModeSelect),
 			overlayActions,
 			NewSubsectionHeader("Live Subtitle Test"),
 			makeRow("Test Phrase:", container.NewBorder(nil, nil, nil, v.vsTestSubtitleBtn, v.vsTestPhraseEntry)),

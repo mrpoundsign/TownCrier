@@ -211,6 +211,10 @@ func (e *SherpaWhisperEngine) Transcribe(samples []float32, sampleRate int, spok
 	rawText := strings.TrimSpace(rawRes.Text)
 	cleaned, ok := CleanTranscript(rawText)
 	if !ok {
+		if rawText != "" {
+			log.Printf("[STT] Filtered Whisper (%s/%s, %dms audio, %dms decode): raw=%q",
+				e.family, e.provider, audioDur.Milliseconds(), latency.Milliseconds(), rawText)
+		}
 		return Transcript{
 			RawText:       rawText,
 			AudioDuration: audioDur,

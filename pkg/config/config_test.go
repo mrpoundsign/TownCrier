@@ -802,8 +802,46 @@ func TestVoiceSubtitlesConfigAndOverlayFeatureGating(t *testing.T) {
 	if reloaded.VoiceSubtitles.EffectiveLivePartials() {
 		t.Fatal("expected LivePartials=false to persist across Save/Load")
 	}
+	if reloaded.VoiceSubtitles.EffectivePartialMode() != SubtitlePartialModeOff {
+		t.Fatalf("expected EffectivePartialMode()=%q when LivePartials=false, got %q", SubtitlePartialModeOff, reloaded.VoiceSubtitles.EffectivePartialMode())
+	}
 	if reloaded.VoiceSubtitles.PartialIntervalMs != 350 {
 		t.Fatalf("expected PartialIntervalMs to clamp to 350, got %d", reloaded.VoiceSubtitles.PartialIntervalMs)
+	}
+
+	// Verify PartialMode normalization, SetPartialMode sync, and Save/Load round-trip
+	if NormalizeVoiceSubtitlePartialMode("GARBLED") != SubtitlePartialModeGarbled ||
+		NormalizeVoiceSubtitlePartialMode("blocks") != SubtitlePartialModeBlocks ||
+		NormalizeVoiceSubtitlePartialMode("confirmed") != SubtitlePartialModeConfirmed ||
+		NormalizeVoiceSubtitlePartialMode("hidden") != SubtitlePartialModeOff ||
+		NormalizeVoiceSubtitlePartialMode("italics") != SubtitlePartialModeItalic ||
+		NormalizeVoiceSubtitlePartialMode("unknown") != "" {
+		t.Fatal("unexpected NormalizeVoiceSubtitlePartialMode result")
+	}
+	for _, mode := range []string{SubtitlePartialModeBlocks, SubtitlePartialModeGarbled, SubtitlePartialModeConfirmed, SubtitlePartialModeOff, SubtitlePartialModeItalic} {
+		cfg.VoiceSubtitles.SetPartialMode(mode)
+		if err := Save(cfgPath, cfg); err != nil {
+			t.Fatalf("Save() with PartialMode=%q failed: %v", mode, err)
+		}
+		gotCfg, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load() with PartialMode=%q failed: %v", mode, err)
+		}
+		if gotCfg.VoiceSubtitles.EffectivePartialMode() != mode {
+			t.Fatalf("expected EffectivePartialMode()=%q after round-trip, got %q", mode, gotCfg.VoiceSubtitles.EffectivePartialMode())
+		}
+		wantLive := mode != SubtitlePartialModeOff
+		if gotCfg.VoiceSubtitles.EffectiveLivePartials() != wantLive {
+			t.Fatalf("expected EffectiveLivePartials()=%v for PartialMode=%q", wantLive, mode)
+		}
+	}
+
+	// Legacy config with LivePartials=false and empty PartialMode maps to "off"
+	legacyOff := VoiceSubtitlesConfig{}
+	offVal := false
+	legacyOff.LivePartials = &offVal
+	if legacyOff.EffectivePartialMode() != SubtitlePartialModeOff || legacyOff.EffectiveLivePartials() {
+		t.Fatalf("expected legacy LivePartials=false to map to off, got %q (live=%v)", legacyOff.EffectivePartialMode(), legacyOff.EffectiveLivePartials())
 	}
 }
 

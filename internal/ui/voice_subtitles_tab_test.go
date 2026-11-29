@@ -206,12 +206,36 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 	if view.vdWakeSoundCheck == nil || !view.vdWakeSoundCheck.Checked {
 		t.Fatal("expected vdWakeSoundCheck to default to checked")
 	}
-	if view.vsLivePartialsCheck == nil || !view.vsLivePartialsCheck.Checked {
-		t.Fatal("expected vsLivePartialsCheck to default to checked")
+	if view.vsPartialModeSelect == nil || view.vsPartialModeSelect.Selected != "Live Text (Italics)" {
+		t.Fatalf("expected vsPartialModeSelect to default to 'Live Text (Italics)', got %v", view.vsPartialModeSelect)
 	}
-	view.vsLivePartialsCheck.SetChecked(false)
+	view.vsPartialModeSelect.SetSelected("Garbled (Animated)")
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeGarbled {
+		t.Fatalf("expected EffectivePartialMode()=%q, got %q", config.SubtitlePartialModeGarbled, got)
+	}
+	if !sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=true for garbled mode")
+	}
+	view.vsPartialModeSelect.SetSelected("Blocks (Animated)")
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeBlocks {
+		t.Fatalf("expected EffectivePartialMode()=%q, got %q", config.SubtitlePartialModeBlocks, got)
+	}
+	if !sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=true for blocks mode")
+	}
+	view.vsPartialModeSelect.SetSelected("Confirmed Only (Hide Tail)")
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeConfirmed {
+		t.Fatalf("expected EffectivePartialMode()=%q, got %q", config.SubtitlePartialModeConfirmed, got)
+	}
+	if !sess.Config().VoiceSubtitles.EffectiveLivePartials() {
+		t.Fatal("expected EffectiveLivePartials()=true for confirmed mode")
+	}
+	view.vsPartialModeSelect.SetSelected("Off (Final Only)")
+	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeOff {
+		t.Fatalf("expected EffectivePartialMode()=%q, got %q", config.SubtitlePartialModeOff, got)
+	}
 	if sess.Config().VoiceSubtitles.EffectiveLivePartials() {
-		t.Fatal("expected EffectiveLivePartials()=false after unchecking vsLivePartialsCheck")
+		t.Fatal("expected EffectiveLivePartials()=false after selecting 'Off (Final Only)'")
 	}
 	view.vdWakeSoundCheck.SetChecked(false)
 	if sess.Config().VoiceDetection.EffectiveWakeSoundEnabled() {
