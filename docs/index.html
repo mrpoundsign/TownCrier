@@ -84,13 +84,11 @@
               <strong>TownCrier</strong> is an open-source Windows, Linux, and macOS desktop suite that reads livestream chat aloud via local neural TTS, aggregates multi-platform chat into one workspace, and lets you control <strong>OBS Studio, bot workflows, plugins, and variables by voice, chat, alerts, or hardware decks</strong>.
             </p>
             <p>
-              Everything runs 100% locally on your PC—from direct WASAPI virtual cable TTS routing to offline Whisper voice command recognition and OBS WebSocket v5 automation—with zero cloud subscriptions, API rate limits, character caps, or developer servers.
+              All core features run 100% locally on your PC—including neural TTS, WASAPI audio routing, offline Whisper voice recognition, OBS WebSocket v5 automation, and SQLite logs—with zero developer servers or TTS character limits. Optional live translation uses your chosen provider (cloud APIs like MyMemory, Google, or DeepL—or 100% offline via local Ollama or self-hosted LibreTranslate).
             </p>
             <div class="btn-group">
               <a class="btn" href="getting-started.html">5-Minute Quick Start</a>
               <a class="btn btn-secondary" href="https://github.com/mrpoundsign/TownCrier/releases" target="_blank" rel="noopener noreferrer">Download Latest Release</a>
-              <a class="btn btn-secondary" href="automation.html">Voice &amp; OBS Automation</a>
-              <a class="btn btn-secondary" href="features.html">Features &amp; Config Guide</a>
             </div>
             <div class="start-grid">
               <a class="start-card" href="getting-started.html">
@@ -197,7 +195,7 @@
               <li><strong>Streamlined Pop-Out Windows:</strong> Launch floating windows stripped of toolbars and sidebars—displaying only the live event feed, sticky stream metrics, and active session status. Perfect for a secondary portrait monitor or capturing directly in OBS Studio via Window Capture.</li>
             </ul>
             <figure class="media-card">
-              <img src="screenshots/live-popout.png" alt="TownCrier Streamlined Pop-Out Live Log Window" width="680" height="520" loading="lazy">
+              <img src="screenshots/live-popout.png" alt="TownCrier Streamlined Pop-Out Live Log Window" width="860" height="514" loading="lazy">
               <figcaption>Streamlined Pop-out Window: compact distraction-free feed for dual monitors or direct OBS Window Capture.</figcaption>
             </figure>
           </section>
@@ -239,13 +237,17 @@
               Manage your stream safety directly from the chat feed with built-in moderation tools:
             </p>
             <ul>
-              <li><strong>Inline Moderation Actions:</strong> Delete messages, timeout chatters, or permanently ban users on Twitch and YouTube Live (via secure OAuth 2.0 PKCE) with a single click on any chat log row.</li>
+              <li><strong>Chatter Moderation Modal:</strong> Click any username in the Dashboard, Live Logs, Search History, or Pop-Out to inspect recent chat history, open their platform profile, delete messages, timeout/ban (Twitch, YouTube, and Kick OAuth), mute local TTS, or assign a custom voice.</li>
               <li><strong>Local TTS Mute:</strong> Instantly silence irritating or spammy viewers from speech synthesis without having to timeout or ban them on the streaming platform.</li>
               <li><strong>Twitch AutoMod Held Queue:</strong> Review held messages in real-time with one-click approve or deny actions before they reach your stream.</li>
-              <li><strong>Sub-50&micro;s Emergency Panic Stop:</strong> Hit <strong>EMERGENCY STOP</strong>, press <kbd>Esc</kbd>, or trigger the global hotkey (<kbd>Ctrl+Shift+M</kbd>) to instantly cut audio buffers in under 50 microseconds and flush speech queues.</li>
+              <li><strong>Sub-50&micro;s Emergency Panic Mute:</strong> Hit <strong>PANIC MUTE</strong> in the bottom-right footer, press <kbd>Esc</kbd>, or trigger the global hotkey (<kbd>Ctrl+Shift+M</kbd>) to instantly cut audio buffers in under 50 microseconds and flush speech queues.</li>
               <li><strong>Live Moderation Sync:</strong> Moderator deletions or timeouts on Twitch and Kick immediately purge queued speech items and halt playback mid-sentence.</li>
               <li><strong>Bot &amp; Profanity Filters:</strong> One-click common profanity filter toggle, custom blocked words/phrases, and known stream bot filtering (Nightbot, StreamElements, Fossabot, etc.) with per-viewer allow/ignore overrides.</li>
             </ul>
+            <figure class="media-card">
+              <img src="screenshots/viewer-mod-modal.png" alt="TownCrier Twitch-style Chatter Moderation and Recent Chat History modal" width="1280" height="880" loading="lazy">
+              <figcaption>Chatter Moderation Modal (click any username): inspect recent messages, open profiles, mute local TTS, or timeout/ban.</figcaption>
+            </figure>
           </section>
 
           <!-- Feature: Voice Packs & TTS Engine -->
@@ -276,7 +278,7 @@
             <ul>
               <li><strong>Zero-Setup Free Default + Official Providers:</strong> Works immediately out of the box via MyMemory (up to 50,000 free chars/day with an email address), or chain together <strong>Google Cloud Translation (Basic v2)</strong>, <strong>DeepL API (Free / Pro)</strong>, <strong>LibreTranslate</strong>, and <strong>Local LLMs via Ollama</strong> using Priority Failover or Round-Robin Load Balancing.</li>
               <li><strong>Smart Sentence Splitting &amp; Two-Tier Cache:</strong> Splits messages into sentences so repeated greetings, copypastas, and bilingual chatters resolve cached or already-English sentences locally at 0 API cost. Phrases seen &ge;2 times promote to disk automatically.</li>
-              <li><strong>3-Note Notification Chime &amp; Dual-Language Logs:</strong> Plays a subtle 3-note ascending chime (or custom WAV/MP3) before speaking translated messages, and stores both original and translated text in Event Logs with a 1-click <code>文A</code> toggle.</li>
+              <li><strong>3-Note Notification Chime &amp; Dual-Language Logs:</strong> Plays a subtle 3-note ascending chime (or custom WAV/MP3) before speaking translated messages, and stores both original and translated text in Event Logs with a 1-click <code>⇄ ES→EN</code> toggle pill.</li>
             </ul>
             <div class="btn-group">
               <a class="btn btn-secondary" href="translation-guides.html">View Translation Setup Guides</a>
@@ -288,7 +290,7 @@
             <span class="badge">Live Captions</span>
             <h2>Offline Multi-Language Whisper Voice Subtitles</h2>
             <p>
-              Transcribe your microphone completely offline to stream real-time stacked multi-language captions onto your transparent OBS Canvas (<code>/overlay</code> or <code>/overlay/subtitles</code>):
+              Transcribe your microphone completely offline to stream real-time stacked multi-language captions onto your transparent OBS Canvas (copy all overlay URLs from <strong>Settings &rarr; OBS &amp; Overlays</strong>):
             </p>
             <ul>
               <li><strong>Local Whisper + Silero VAD:</strong> Bundled Vulkan-capable <code>towncrier-whisper</code> helper with 4 quantized GGML models and <strong>Integrated iGPU Only</strong> isolation so discrete gaming GPUs stay untouched.</li>
@@ -319,7 +321,7 @@
             <span class="badge">Portability &amp; Profiles</span>
             <h2>Portable <code>.zip</code> Backups, Snapshots &amp; Isolated Profiles</h2>
             <p>
-              Move configurations between streaming PCs, test another streamer's setup safely, or roll back upgrades in <strong>Settings &rarr; Backups</strong>:
+              Move configurations between streaming PCs, test another streamer's setup safely, or roll back upgrades in <strong>Settings &rarr; General</strong>:
             </p>
             <ul>
               <li><strong>One-Click <code>.zip</code> Export &amp; Selective Import:</strong> Package global rules, chatter overrides, pronunciation dictionaries, bot workflows, and WAL-checkpointed chat history (<code>events.db</code>) with OAuth &amp; API tokens automatically scrubbed. Choose <strong>Selective Merge</strong> or <strong>Full Restore</strong> while preserving your local PC audio device and hardware preset.</li>
@@ -327,7 +329,7 @@
             </ul>
             <figure class="media-card">
               <img src="screenshots/settings-backups.png" alt="TownCrier Settings Backups and Restore Management tab" width="1280" height="880" loading="lazy">
-              <figcaption>Settings &rarr; Backups: one-click portable .zip export, selective module import, and automatic pre-upgrade schema snapshots.</figcaption>
+              <figcaption>Settings &rarr; General (Backups): one-click portable .zip export, selective module import, and automatic pre-upgrade schema snapshots.</figcaption>
             </figure>
             <div class="btn-group">
               <a class="btn btn-secondary" href="features.html#backups">Step-by-Step Backup &amp; Restore Guide</a>

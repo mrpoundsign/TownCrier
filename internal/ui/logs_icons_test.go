@@ -104,6 +104,25 @@ func TestHoverCellLabelClickable(t *testing.T) {
 	}
 }
 
+func unwrapHoverCellLabel(obj fyne.CanvasObject) *hoverCellLabel {
+	for obj != nil {
+		switch x := obj.(type) {
+		case *hoverCellLabel:
+			return x
+		case *container.ThemeOverride:
+			obj = x.Content
+		case *fyne.Container:
+			if len(x.Objects) == 0 {
+				return nil
+			}
+			obj = x.Objects[0]
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
 func TestLogsViewUserCellClickableProfile(t *testing.T) {
 	testApp := test.NewApp()
 	defer testApp.Quit()
@@ -127,16 +146,9 @@ func TestLogsViewUserCellClickableProfile(t *testing.T) {
 	}
 
 	// Column [2] is userCell
-	userCell := cached.rowCols.Objects[2]
-	var userLbl *hoverCellLabel
-	if lbl, ok := userCell.(*hoverCellLabel); ok {
-		userLbl = lbl
-	} else if border, ok := userCell.(*fyne.Container); ok {
-		userLbl = border.Objects[0].(*hoverCellLabel)
-	}
-
+	userLbl := unwrapHoverCellLabel(cached.rowCols.Objects[2])
 	if userLbl == nil {
-		t.Fatalf("could not find hoverCellLabel in userCell")
+		t.Fatalf("could not find hoverCellLabel in userCell (%T)", cached.rowCols.Objects[2])
 	}
 
 	if userLbl.onTap == nil {
@@ -148,8 +160,8 @@ func TestLogsViewUserCellClickableProfile(t *testing.T) {
 	if userLbl.Text != "streamer_alice" {
 		t.Fatalf("expected Text='streamer_alice', got %q", userLbl.Text)
 	}
-	if userLbl.TextStyle.Bold {
-		t.Fatalf("expected initial userLbl.TextStyle.Bold=false")
+	if !userLbl.TextStyle.Bold {
+		t.Fatalf("expected initial userLbl.TextStyle.Bold=true")
 	}
 
 	userLbl.MouseIn(&desktop.MouseEvent{})
@@ -160,8 +172,8 @@ func TestLogsViewUserCellClickableProfile(t *testing.T) {
 	if userLbl.TextStyle.Underline {
 		t.Fatalf("expected userLbl.TextStyle.Underline=false after MouseOut")
 	}
-	if userLbl.TextStyle.Bold {
-		t.Fatalf("expected userLbl.TextStyle.Bold=false after MouseOut (not stuck bold)")
+	if !userLbl.TextStyle.Bold {
+		t.Fatalf("expected userLbl.TextStyle.Bold=true restored after MouseOut")
 	}
 }
 
@@ -194,9 +206,9 @@ func TestDashboardActivityClickableProfile(t *testing.T) {
 		t.Fatalf("expected cached log row with at least 3 columns, got %+v", cached)
 	}
 
-	userLbl, ok := cached.rowCols.Objects[2].(*hoverCellLabel)
-	if !ok {
-		t.Fatalf("expected user cell to be *hoverCellLabel, got %T", cached.rowCols.Objects[2])
+	userLbl := unwrapHoverCellLabel(cached.rowCols.Objects[2])
+	if userLbl == nil {
+		t.Fatalf("expected user cell to unwrap to *hoverCellLabel, got %T", cached.rowCols.Objects[2])
 	}
 	if userLbl.onTap == nil {
 		t.Fatalf("expected userLbl.onTap to be non-nil")
@@ -226,13 +238,12 @@ func TestLogTableLayoutSwappedChildAndScaleChange(t *testing.T) {
 		widget.NewLabel("user"),
 		widget.NewLabel("msg"),
 		ttsOrig,
-		widget.NewLabel("mod"),
 	)
 	rowCols.Resize(fyne.NewSize(rowWidth, rowHeight))
 
 	expectedTTSX := func(s float32) float32 {
 		msgW := computeMsgColWidth(rowWidth, s)
-		return (colWidthTime+colWidthService+colWidthUser+4*colGap)*s + msgW
+		return (colWidthTime+colWidthService+4*colGap)*s + effectiveUserColWidth(rowWidth, s) + msgW
 	}
 
 	wantX := expectedTTSX(1.0)

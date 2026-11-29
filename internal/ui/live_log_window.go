@@ -277,7 +277,7 @@ func (v *LogsView) OpenLiveLogWindow(preset config.LiveLogPreset) fyne.Window {
 	}
 
 	win := appInstance.NewWindow("TownCrier — " + preset.Name)
-	win.Resize(fyne.NewSize(860, 540))
+	win.Resize(fyne.NewSize(860, 514))
 
 	popView := NewLogsView(win, v.session)
 	popView.SetEmoteCache(v.emoteCache)
@@ -316,6 +316,7 @@ func (v *LogsView) OpenLiveLogWindow(preset config.LiveLogPreset) fyne.Window {
 // buildZeroChrome constructs a zero-configuration-chrome Live Log view for pop-out windows.
 // Only the optional Alerts Summary banner and the live log table are rendered.
 func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObject {
+	v.zeroChrome = true
 	v.initializing = true
 	defer func() { v.initializing = false }()
 
@@ -327,7 +328,7 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 	v.heldQueueContainer = v.buildHeldQueueBanner()
 
 	// Initialize hidden filter controls so currentFilter() and applyLivePreset() work identically.
-	_ = v.buildFilterDrawer()
+	_, _ = v.buildFilterDrawer()
 	v.refreshSessionDropdown()
 
 	v.listBox = newNotifyVBoxContainer(v.updateVisibleEmotes)

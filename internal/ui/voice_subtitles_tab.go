@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
@@ -434,6 +435,12 @@ func (v *SettingsView) SyncVoiceSubtitlePreview(ev ws.SubtitleEvent) {
 		}
 		if ev.Kind == "clear" {
 			v.vsLivePreviewLabel.SetText("Cleared active subtitle card.")
+			v.vsLivePreviewLabel.Show()
+			if v.vsLivePreviewRows != nil {
+				v.vsLivePreviewRows.Objects = nil
+				v.vsLivePreviewRows.Hide()
+				v.vsLivePreviewRows.Refresh()
+			}
 			return
 		}
 		if len(ev.Lines) == 0 {
@@ -462,6 +469,40 @@ func (v *SettingsView) SyncVoiceSubtitlePreview(ev ws.SubtitleEvent) {
 			}
 		}
 		v.vsLivePreviewLabel.SetText(b.String())
+
+		if v.vsLivePreviewRows != nil {
+			align := "center"
+			if cfg := v.currentConfig(); cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.VoiceSubtitles.OverlayAlign), "left") {
+				align = "left"
+			}
+			var rows []fyne.CanvasObject
+			for _, ln := range ev.Lines {
+				tone := badgeSlate
+				txtColor := colorSlateMuted
+				var txtStyle fyne.TextStyle
+				if ln.IsOriginal {
+					tone = badgeSky
+					txtColor = colorChromeWhite
+					txtStyle = fyne.TextStyle{Bold: true}
+				}
+				pill := NewBadgePill(ln.Label, tone)
+				txt := canvas.NewText(ln.Text, txtColor)
+				txt.TextSize = 13
+				txt.TextStyle = txtStyle
+
+				row := container.NewHBox(pill, container.NewCenter(txt))
+				rows = append(rows, row)
+			}
+			col := container.NewVBox(rows...)
+			var alignedCol fyne.CanvasObject = col
+			if align == "center" {
+				alignedCol = container.NewCenter(col)
+			}
+			v.vsLivePreviewRows.Objects = []fyne.CanvasObject{alignedCol}
+			v.vsLivePreviewRows.Show()
+			v.vsLivePreviewRows.Refresh()
+			v.vsLivePreviewLabel.Hide()
+		}
 	})
 }
 
@@ -1163,12 +1204,19 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 				rmBtn.Disable()
 			}
 
+			rankTxt := canvas.NewText(fmt.Sprintf("#%d", rowIdx+1), colorSlateMuted)
+			rankTxt.TextSize = 12
+			rankTxt.TextStyle = fyne.TextStyle{Bold: true}
+			langBadge := NewBadgePill(translate.LanguageBadge(langCode), badgeSky)
+			nameLbl := widget.NewLabelWithStyle(translate.LanguageName(langCode), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
 			left := container.NewHBox(
 				upBtn,
 				downBtn,
-				container.New(&fixedWidthLayout{width: 78}, widget.NewLabelWithStyle(fmt.Sprintf("#%d [%s]", rowIdx+1, translate.LanguageBadge(langCode)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})),
+				newPaddingBox(4, 0, 2, 0, container.NewCenter(rankTxt)),
+				langBadge,
 			)
-			row := container.NewBorder(nil, nil, left, container.NewThemeOverride(rmBtn, &dangerButtonTheme{}), widget.NewLabel(translate.LanguageName(langCode)))
+			row := NewBorderRowCard(left, container.NewThemeOverride(rmBtn, &dangerButtonTheme{}), nameLbl)
 			v.vsTargetListBox.Add(row)
 		}
 		v.vsTargetListBox.Refresh()
@@ -1197,17 +1245,18 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		}
 		v.setStatus("✓ Added OBS display language: " + translate.LanguageName(code))
 	})
-	v.vsAddTargetBtn.Importance = widget.HighImportance
+	v.vsAddTargetBtn.Importance = widget.MediumImportance
 	v.vsRefreshTargetList()
 
-	v.vsOpenTranslationTabBtn = widget.NewButtonWithIcon("Configure Shared Translation Providers", theme.SettingsIcon(), func() {
+	v.vsOpenTranslationTabBtn = widget.NewButtonWithIcon("Shared Translation Providers →", theme.SettingsIcon(), func() {
 		if v.subTabs != nil && v.translationTabItem != nil {
 			v.SyncPlatformTabVisibility()
 			v.subTabs.Select(v.translationTabItem)
 		}
 	})
+	v.vsOpenTranslationTabBtn.Importance = widget.MediumImportance
 
-	v.vsOpenVoiceDetectionBtn = widget.NewButtonWithIcon("Configure Microphone & Whisper Model", theme.SettingsIcon(), func() {
+	v.vsOpenVoiceDetectionBtn = widget.NewButtonWithIcon("Microphone & Whisper Model →", theme.SettingsIcon(), func() {
 		if v.subTabs != nil && v.generalTabItem != nil {
 			v.subTabs.Select(v.generalTabItem)
 			if v.generalPanel != nil && v.voiceDetectionCard != nil {
@@ -1220,6 +1269,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 			}
 		}
 	})
+	v.vsOpenVoiceDetectionBtn.Importance = widget.MediumImportance
 
 	targetsCard := NewSectionCard(
 		"OBS Display Languages (Configured Target List)",
@@ -1320,18 +1370,16 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	v.vsPartialModeSelect.SetSelected(formatSubtitlePartialModeOption(vs.EffectivePartialMode()))
 	v.initializing = prevInitPartial
 
-	v.vsCopyOverlayURLBtn = widget.NewButtonWithIcon("Copy OBS Subtitles URL", theme.ContentCopyIcon(), func() {
-		targetURL := v.overlayURL("/overlay/subtitles", nil)
-		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
-			app.Clipboard().SetContent(targetURL)
+	openOBSOverlaysBtn := widget.NewButton("OBS Overlay URLs & Style →", func() {
+		if v.subTabs != nil && v.obsTabItem != nil {
+			v.SyncPlatformTabVisibility()
+			v.subTabs.Select(v.obsTabItem)
+			if v.obsPanel != nil {
+				v.obsPanel.ScrollTo(1)
+			}
 		}
-		v.setStatus("✓ Copied OBS Voice Subtitles URL: " + v.displayOverlayURL(targetURL))
 	})
-	v.vsCopyOverlayURLBtn.Importance = widget.HighImportance
-
-	v.vsCustomizeStyleBtn = widget.NewButtonWithIcon("Customize Style", theme.ColorPaletteIcon(), func() {
-		v.openOverlayDesignerTab("subtitles")
-	})
+	openOBSOverlaysBtn.Importance = widget.MediumImportance
 
 	v.vsClearSubtitleBtn = widget.NewButtonWithIcon("Clear Active Subtitle", theme.ContentClearIcon(), func() {
 		if v.session != nil {
@@ -1346,6 +1394,8 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 
 	v.vsLivePreviewLabel = widget.NewLabel("Speak into your microphone or click 'Test' to preview stacked multi-language subtitles.")
 	v.vsLivePreviewLabel.Wrapping = fyne.TextWrapWord
+	v.vsLivePreviewRows = container.NewVBox()
+	v.vsLivePreviewRows.Hide()
 
 	v.vsTestSubtitleBtn = widget.NewButtonWithIcon("Test", theme.MediaPlayIcon(), func() {
 		phrase := strings.TrimSpace(v.vsTestPhraseEntry.GetText())
@@ -1402,27 +1452,34 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	})
 
 	layoutGrid := container.NewGridWithColumns(2,
-		NewFormRow(90, "Position:", v.vsOverlayPosSelect),
-		NewFormRow(90, "Align:", v.vsOverlayAlignSelect),
-		NewFormRow(90, "Auto-Fade:", v.vsOverlayFadeSelect),
-		NewFormRow(90, "Scale:", v.vsOverlayScaleSelect),
+		NewFormRow(84, "Position:", v.vsOverlayPosSelect),
+		newPaddingBox(20, 0, 0, 0, NewFormRow(54, "Align:", v.vsOverlayAlignSelect)),
+		NewFormRow(84, "Auto-Fade:", v.vsOverlayFadeSelect),
+		newPaddingBox(20, 0, 0, 0, NewFormRow(54, "Scale:", v.vsOverlayScaleSelect)),
 	)
 
-	overlayActions := container.NewHBox(v.vsCopyOverlayURLBtn, v.vsCustomizeStyleBtn, v.vsClearSubtitleBtn)
+	stageBg := canvas.NewRectangle(colorInputWell)
+	stageBg.CornerRadius = 6
+	stageBg.StrokeColor = colorCardBorder
+	stageBg.StrokeWidth = 1
+	previewStage := container.NewStack(
+		stageBg,
+		newPaddingBox(12, 5, 12, 5, container.NewVBox(v.vsLivePreviewRows, v.vsLivePreviewLabel)),
+	)
 
 	overlayCard := NewSectionCard(
-		"OBS Subtitle Overlay & Live Preview (/overlay/subtitles)",
-		"Paste the Browser Source URL into OBS (1200×350 or 1920×1080) to show live multi-language subtitles",
+		"Subtitle Display & Live Preview",
+		"Configure caption position, timing, and preview output (manage OBS URLs in OBS & Overlays)",
 		container.NewVBox(
-			NewSubsectionHeader("Overlay Layout & Source"),
+			NewSubsectionHeader("Caption Layout & Behavior"),
 			layoutGrid,
-			NewFormRow(90, "Provisional:", v.vsPartialModeSelect),
-			overlayActions,
-			NewSubsectionHeader("Live Subtitle Test"),
-			makeRow("Test Phrase:", container.NewBorder(nil, nil, nil, v.vsTestSubtitleBtn, v.vsTestPhraseEntry)),
-			NewSubgroupBox(v.vsLivePreviewLabel),
+			NewFormRow(84, "Provisional:", v.vsPartialModeSelect),
+			NewSubsectionHeader("Live Subtitle Test & Preview (Spoken Highlighted)"),
+			NewFormRow(84, "Test Phrase:", container.NewBorder(nil, nil, nil, container.NewHBox(v.vsTestSubtitleBtn, v.vsClearSubtitleBtn), v.vsTestPhraseEntry)),
+			previewStage,
 		),
 	)
+	overlayCard.SetHeaderRight(openOBSOverlaysBtn)
 
 	// --- Card 4: OBS Mic Mute Sync ---
 	applyOBSMuteSource := func(raw string) {

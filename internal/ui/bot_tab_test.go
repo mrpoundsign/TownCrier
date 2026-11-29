@@ -24,7 +24,6 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
-	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
 func TestBotTabViewBuildTestRunAndOBSSecret(t *testing.T) {
@@ -238,10 +237,13 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 	require.NotContains(t, sumRun, "act-1111111")
 
 	sumTTS := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "speak_tts", VoiceID: "af_bella", Text: "hi"})
-	require.Contains(t, sumTTS, tts.VoiceDisplayName("af_bella"))
+	require.Contains(t, sumTTS, cleanVoiceDisplayName("af_bella"))
 
 	sumOBS := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "obs", OBSOperation: "set_scene", OBSScene: "Main"})
-	require.Equal(t, "OBS: Switch Scene (scene=Main)", sumOBS)
+	require.Equal(t, "OBS: Switch Scene • Main", sumOBS)
+
+	sumOBSMute := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "obs", OBSOperation: "set_mute", OBSInput: "Mic/Aux", OBSMode: "toggle"})
+	require.Equal(t, "OBS: Toggle Mute • Mic/Aux", sumOBSMute)
 
 	sumOBSFilter := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "obs", OBSOperation: "set_filter_enabled", OBSSource: "Camera", OBSFilter: "EnhanceMove", OBSMode: "enable"})
 	require.Contains(t, sumOBSFilter, "src=Camera")
@@ -260,7 +262,7 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 	require.Equal(t, "Voice Subtitles (CC): Pause Subtitles", sumCC)
 
 	sumVar := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "set_var", Scope: "global_persistent", Key: "count", Value: "1"})
-	require.Equal(t, `Set Var (Global (Saved)) count = "1"`, sumVar)
+	require.Equal(t, `Set Var (Global): count = "1"`, sumVar)
 
 	sumCond := view.summarizeSubAction(b, config.BotSubActionDef{Kind: "if_else", LHS: "%a%", Operator: "not_empty"})
 	require.Equal(t, `If "%a%" Is Not Empty ""`, sumCond)

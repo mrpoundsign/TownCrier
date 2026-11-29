@@ -133,25 +133,107 @@ func insertVariable(entry *widget.Entry, variable string) {
 	entry.CursorColumn = col + len(toInsertRunes)
 }
 
+func templateVarSampleValue(v string) string {
+	clean := strings.Trim(strings.TrimSpace(strings.ToLower(v)), "{}")
+	switch clean {
+	case "user", "sender":
+		return "PixelKnight"
+	case "recipient":
+		return "MiraK"
+	case "months":
+		return "6"
+	case "tier":
+		return "Tier 1"
+	case "amount":
+		return "500 Bits"
+	case "currency":
+		return "USD"
+	case "viewers", "count":
+		return "42"
+	case "reward":
+		return "Hydrate Check"
+	case "item":
+		return "Galaxy Rose"
+	case "gift", "gift_count":
+		return "5"
+	case "message", "text":
+		return "Thanks for the hype!"
+	case "level":
+		return "Level 2"
+	default:
+		return "Sample"
+	}
+}
+
+func defaultSampleTemplate(vars []TemplateVar) string {
+	var hasMonths, hasUser, hasMsg bool
+	tokens := make([]string, 0, len(vars))
+	for _, tv := range vars {
+		tokens = append(tokens, tv.Var)
+		switch strings.ToLower(strings.Trim(strings.TrimSpace(tv.Var), "{}")) {
+		case "months":
+			hasMonths = true
+		case "user":
+			hasUser = true
+		case "message", "text":
+			hasMsg = true
+		}
+	}
+	if hasUser && hasMonths && hasMsg {
+		return "{user} just resubscribed for {months} months! {message}"
+	}
+	return strings.Join(tokens, " • ")
+}
+
+func renderSampleTemplate(tpl string, vars []TemplateVar) string {
+	out := tpl
+	for _, tv := range vars {
+		out = strings.ReplaceAll(out, tv.Var, templateVarSampleValue(tv.Var))
+	}
+	return out
+}
+
 func (m *templateHelpMarker) showDialog() {
 	if m.win == nil {
 		return
 	}
 
-	headerLabel := widget.NewLabel("Click any variable chip to insert it at your cursor and copy it to the clipboard.")
+	headerLabel := widget.NewLabel("Click any variable chip below to insert it into your template and copy to clipboard.")
 	headerLabel.Wrapping = fyne.TextWrapWord
 
-	statusLabel := widget.NewLabel("")
+	statusLabel := canvas.NewText("", colorSuccessGreen)
 	statusLabel.TextStyle = fyne.TextStyle{Bold: true}
+	statusLabel.TextSize = 12.5
+	statusLabel.Hide()
+
+	currentTpl := ""
+	if m.target != nil {
+		currentTpl = strings.TrimSpace(m.target.Text)
+	}
+	if currentTpl == "" {
+		currentTpl = defaultSampleTemplate(m.vars)
+	}
+
+	templatePreviewVal := widget.NewLabelWithStyle(currentTpl, fyne.TextAlignLeading, fyne.TextStyle{Monospace: true})
+	templatePreviewVal.Wrapping = fyne.TextWrapWord
+	spokenPreviewVal := widget.NewLabelWithStyle(renderSampleTemplate(currentTpl, m.vars), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	spokenPreviewVal.Wrapping = fyne.TextWrapWord
 
 	varRows := container.NewVBox()
 
 	for _, v := range m.vars {
 		variable := v.Var
+		sampleVal := templateVarSampleValue(variable)
+
 		btn := widget.NewButtonWithIcon(variable, theme.ContentAddIcon(), func() {
 			if m.target != nil {
 				insertVariable(m.target, variable)
+				currentTpl = m.target.Text
+			} else {
+				currentTpl = strings.TrimSpace(currentTpl + " " + variable)
 			}
+			templatePreviewVal.SetText(currentTpl)
+			spokenPreviewVal.SetText(renderSampleTemplate(currentTpl, m.vars))
 			if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
 				a.Clipboard().SetContent(variable)
 			}
@@ -159,24 +241,34 @@ func (m *templateHelpMarker) showDialog() {
 				m.onStatus("✓ Copied " + variable + " to clipboard")
 			}
 			if m.target != nil {
-				statusLabel.SetText("✓ Inserted " + variable + " (copied to clipboard)")
+				statusLabel.Text = "✓ Inserted " + variable + " (copied to clipboard)"
 			} else {
-				statusLabel.SetText("✓ Copied " + variable + " to clipboard")
+				statusLabel.Text = "✓ Copied " + variable + " to clipboard"
 			}
 			statusLabel.Show()
+			statusLabel.Refresh()
 		})
-		btn.Importance = widget.HighImportance
+		btn.Importance = widget.MediumImportance
 
 		descLabel := widget.NewLabel(v.Desc)
 		descLabel.Wrapping = fyne.TextWrapWord
-		chipSlot := container.New(&fixedWidthLayout{width: 136}, container.NewHBox(btn))
-		row := NewRowCard(container.NewBorder(nil, nil, newPaddingBox(0, 0, 12, 0, chipSlot), nil, descLabel))
+		samplePill := NewBadgePill("e.g. "+sampleVal, badgeSlate)
+		chipSlot := container.New(&fixedWidthLayout{width: 136}, container.NewHBox(container.NewThemeOverride(btn, &skyButtonTheme{})))
+		row := NewRowCard(container.NewBorder(
+			nil, nil,
+			newPaddingBox(0, 0, 12, 0, chipSlot),
+			newPaddingBox(10, 0, 0, 0, container.NewCenter(samplePill)),
+			descLabel,
+		))
 		varRows.Add(row)
 	}
 
-	statusLabel.Hide()
+	previewCard := NewSubgroupBox(container.NewVBox(
+		NewSubsectionHeader("Sample Rendered Output"),
+		NewFormRow(82, "Template:", templatePreviewVal),
+		NewFormRow(82, "Spoken As:", spokenPreviewVal),
+	))
 
-	scroll := container.NewVScroll(newPaddingBox(0, 4, 12, 4, varRows))
 	var dlg dialog.Dialog
 	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), func() {
 		if dlg != nil {
@@ -185,20 +277,40 @@ func (m *templateHelpMarker) showDialog() {
 	})
 	closeBtn.Importance = widget.MediumImportance
 
-	var exampleVars []string
-	for _, tv := range m.vars {
-		exampleVars = append(exampleVars, tv.Var)
-	}
-	exampleBanner := NewCalloutBanner("Use chips above to insert into your template (e.g. "+strings.Join(exampleVars, " ")+").", badgeSky)
+	footerSep := canvas.NewRectangle(colorCardHeaderSep)
+	footerSep.SetMinSize(fyne.NewSize(1, 1))
+	footerBar := newPaddingBox(0, 6, 0, 0, container.NewBorder(nil, nil, container.NewCenter(statusLabel), closeBtn))
 
-	footerBar := newPaddingBox(0, 8, 0, 0, container.NewBorder(nil, nil, statusLabel, closeBtn))
-	bottomStack := container.NewVBox(exampleBanner, footerBar)
-	topHdr := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, &subtleTextTheme{}))
-	body := container.NewBorder(topHdr, bottomStack, nil, nil, scroll)
+	headerBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, &subtleTextTheme{}))
+	previewBox := newPaddingBox(0, 6, 0, 2, previewCard)
+
+	var innerBody fyne.CanvasObject
+	if len(m.vars) <= 5 {
+		innerBody = container.NewVBox(
+			headerBox,
+			varRows,
+			previewBox,
+			newPaddingBox(0, 4, 0, 2, footerSep),
+			footerBar,
+		)
+	} else {
+		scroll := container.NewVScroll(varRows)
+		innerBody = container.NewBorder(
+			headerBox,
+			container.NewVBox(previewBox, newPaddingBox(0, 4, 0, 2, footerSep), footerBar),
+			nil, nil,
+			scroll,
+		)
+	}
+	body := newPaddingBox(12, 10, 12, 10, innerBody)
 
 	dlg = dialog.NewCustomWithoutButtons(m.title+" Template Variables", body, m.win)
-	dlgH := min(float32(600), max(float32(340), float32(260+len(m.vars)*62)))
-	dlg.Resize(fyne.NewSize(620, dlgH))
+	if len(m.vars) <= 5 {
+		dlgH := min(float32(620), max(float32(330), body.MinSize().Height+62))
+		dlg.Resize(fyne.NewSize(690, dlgH))
+	} else {
+		dlg.Resize(fyne.NewSize(690, 600))
+	}
 	dlg.Show()
 }
 

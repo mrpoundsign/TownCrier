@@ -102,7 +102,7 @@ func buildSectionedPanel(content fyne.CanvasObject, sections []panelSection, pag
 		saveDot := canvas.NewRectangle(colorSuccessGreen)
 		saveDot.CornerRadius = 3
 		saveDot.SetMinSize(fyne.NewSize(6, 6))
-		saveLbl := canvas.NewText("Changes save automatically", color.NRGBA{R: 0xD6, G: 0xE2, B: 0xEE, A: 0xFF})
+		saveLbl := canvas.NewText("Changes save automatically", colorSlateMuted)
 		saveLbl.TextSize = 13
 		autoSaveRow := container.NewHBox(container.NewCenter(saveDot), container.NewCenter(saveLbl))
 

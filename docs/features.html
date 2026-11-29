@@ -113,18 +113,15 @@
             </ul>
             <h3>Dashboard Live Activity Feed, Speech Queue &amp; Recent Chatters</h3>
             <ul>
-              <li><strong>Unified Control Center &amp; Live Activity Feed:</strong> Combines the <em>Now Speaking</em>
-                card, playback queue controls (<strong>Pause / Resume Sentence</strong>, <strong>Skip Current</strong>,
-                <strong>Clear Queue</strong>), recent spoken chatters, and an embedded zero-chrome Live Logs feed in one
-                glanceable home screen.</li>
+              <li><strong>Unified Control Center &amp; Live Activity Feed:</strong> Combines the <em>Currently Speaking</em>
+                hero card, playback queue controls (<strong>Pause Speech</strong>, <strong>Skip Current</strong>,
+                <strong>Clear Pending Queue</strong>), and the 5-column live activity feed in one glanceable home screen.</li>
               <li><strong>Multi-Stream YouTube Counter:</strong> Automatically tracks simultaneous horizontal and
                 vertical YouTube Live broadcasts with a live stream-count badge and channel tooltips on the header bar.
               </li>
-              <li><strong>Recent Spoken Messages &amp; <code>文A</code> Toggle:</strong> Shows the most recent spoken
-                events. When foreign chat translation is active, click the <code>文A</code> button in the card header to
-                toggle between translated speech text and the chatter's original language.</li>
-              <li><strong>Quick Voice Assignment:</strong> Click <strong>Assign Voice</strong> next to any chatter in
-                the recent list to immediately customize their personal voice or playback speed multiplier.</li>
+              <li><strong>Click-to-Moderate &amp; Translation Toggles:</strong> Click any sky-tinted username to open the
+                <strong>Chatter Moderation</strong> modal (recent messages, profile link, Delete, Timeout, Ban, Local TTS Mute),
+                click any <code>⇄</code> pill to toggle original text, or click <strong>TTS Status</strong> to assign a voice.</li>
             </ul>
             <h3>Bottom Status Bar &amp; Panic Mute</h3>
             <ul>
@@ -135,7 +132,7 @@
             </ul>
             <figure class="media-card">
               <img src="screenshots/dashboard.png" alt="TownCrier Dashboard showing header status indicators, speech queue controls, and live feed" width="1280" height="880" fetchpriority="high">
-              <figcaption>Dashboard &amp; Header: platform status badges, TTS output mode toggle, Test Message sender, live queue depth, and Panic Mute.</figcaption>
+              <figcaption>Dashboard &amp; Header: platform status dots, active speech hero, queue controls, live activity feed, and footer Panic Mute.</figcaption>
             </figure>
           </section>
 
@@ -199,7 +196,7 @@
             </figure>
             <figure class="media-card">
               <img src="screenshots/settings-tts-audio.png" alt="TownCrier Settings TTS and Audio device routing tab" width="1280" height="880" loading="lazy">
-              <figcaption>Settings &rarr; TTS &amp; Audio: choose primary/monitor WASAPI outputs, volume gain, Auto-Idle gating, and stereo panned earcons.</figcaption>
+              <figcaption>Settings &rarr; TTS &amp; Hardware: choose primary/monitor WASAPI outputs, volume gain, Auto-Idle gating, and stereo panned earcons.</figcaption>
             </figure>
           </section>
 
@@ -207,7 +204,7 @@
           <section id="backups" class="card">
             <span class="badge">Portability &amp; Recovery</span>
             <h2>3. Portable <code>.zip</code> Backups, Selective Import &amp; Schema Snapshots</h2>
-            <div class="path-pill">Location: Settings &rarr; Backups &bull; Optional CLI: <code>--config-dir</code>
+            <div class="path-pill">Location: Settings &rarr; General (Backups) &bull; Optional CLI: <code>--config-dir</code>
             </div>
             <p>
               TownCrier uses a unified <code>.zip</code> backup workflow so you can migrate across PCs, share a setup
@@ -216,7 +213,7 @@
             </p>
             <h3>How to Export a Backup (<code>Export Backup&hellip;</code>)</h3>
             <ol>
-              <li>Open <strong>Settings &rarr; Backups</strong>, review <strong>Backup, Restore &amp;
+              <li>Open <strong>Settings &rarr; General</strong>, scroll to <strong>Backup, Restore &amp;
                   Migration</strong>, and click <strong>Export Backup&hellip;</strong>.</li>
               <li>Choose which components to include in the archive:
                 <ul>
@@ -278,14 +275,14 @@
               custom bots, Live Log tabs, and historical chat database—from one computer to another:
             </p>
             <ol>
-              <li><strong>On Your Old PC:</strong> Open <strong>Settings &rarr; Backups</strong>, click
+              <li><strong>On Your Old PC:</strong> Open <strong>Settings &rarr; General</strong> (Backups), click
                 <strong>Export Backup&hellip;</strong>, leave both <strong>Configuration &amp; Chatter Profiles
                   (<code>config-backup.json</code>)</strong> and <strong>Event Log &amp; Chat History Database
                   (<code>events.db</code>)</strong> checked, and save the
                 <code>towncrier-backup-YYYY-MM-DD-HHMMSS-v&lt;version&gt;.zip</code> file to a USB drive, network share,
                 or cloud folder.</li>
               <li><strong>On Your New PC (Install &amp; Import):</strong> Install and launch TownCrier, open
-                <strong>Settings &rarr; Backups</strong>, click <strong>Import Backup&hellip;</strong>, and
+                <strong>Settings &rarr; General</strong> (Backups), click <strong>Import Backup&hellip;</strong>, and
                 select your <code>.zip</code> archive:
                 <ul>
                   <li>Set <strong>Configuration Mode</strong> to <strong>Full Restore (Replace settings with
@@ -301,7 +298,7 @@
               <li><strong>Post-Migration Checklist on the New PC:</strong>
                 <ul>
                   <li><strong>Select Your Audio Output Device:</strong> In <strong>Settings &rarr; TTS &amp;
-                      Audio</strong>, pick the playback device (e.g., virtual audio cable) on the new PC.</li>
+                      Hardware</strong>, pick the playback device (e.g., virtual audio cable) on the new PC.</li>
                   <li><strong>Download Voice Packs Used by Your Profiles:</strong> Open <strong>Settings &rarr; TTS
                       &amp; Hardware</strong> and check any additional voice packs (such as <em>Kokoro-82M</em> or
                     <em>Piper LibriTTS</em>) that your chatter profiles use so TownCrier downloads the model weights
@@ -331,7 +328,7 @@
             </ul>
             <figure class="media-card">
               <img src="screenshots/settings-backups.png" alt="TownCrier Settings Backups tab with export, import, and schema snapshot tools" width="1280" height="880" loading="lazy">
-              <figcaption>Settings &rarr; Backups: portable archive export/import, selective module restore, and schema snapshot recovery.</figcaption>
+              <figcaption>Settings &rarr; General (Backups): portable archive export/import, selective module restore, and schema snapshot recovery.</figcaption>
             </figure>
           </section>
 
@@ -480,7 +477,7 @@
             </ul>
             <figure class="media-card">
               <img src="screenshots/settings-platform-twitch.png" alt="TownCrier Settings Twitch Platform configuration" width="1280" height="880" loading="lazy">
-              <figcaption>Settings &rarr; Platforms &rarr; Twitch: OAuth connection, EventSub toggles, custom templates, and per-service rule overrides.</figcaption>
+              <figcaption>Settings &rarr; Twitch: OAuth connection, EventSub toggles, custom templates, and per-service rule overrides.</figcaption>
             </figure>
             <figure class="media-card">
               <img src="screenshots/template-help-modal.png" alt="TownCrier Alert Template Variables Help modal dialog" width="1280" height="880" loading="lazy">
@@ -520,7 +517,7 @@
           <section id="logs-search" class="card">
             <span class="badge">Chat Feed &amp; Database</span>
             <h2>8. Centralized Live Logs, Search History &amp; Application Log</h2>
-            <div class="path-pill">Location: Logs Navigation Tab &bull; Settings &rarr; Event Logs</div>
+            <div class="path-pill">Location: Logs Navigation Tab &bull; Settings &rarr; Log Storage</div>
             <p>
               The <strong>Logs</strong> tab combines a multi-platform live chat monitor (with optional animated GIF/WebP
               emotes) with historical search and internal diagnostics:
@@ -533,12 +530,14 @@
               <li><strong>Independent Chat Font Scaling:</strong> Adjust chat readability with 1-click zoom presets
                 (<code>80%</code>, <code>100%</code>, <code>125%</code>, <code>150%</code>) or a custom percentage
                 slider.</li>
-              <li><strong>Pop-Out Overlay Windows:</strong> Click <strong>Pop Out</strong> to open a floating,
+              <li><strong>Pop-Out Overlay Windows:</strong> Click <strong>Open Window</strong> to open a floating,
                 distraction-free chat window showing only the live feed and sticky stream metrics—ideal for a vertical
                 secondary monitor or OBS Window Capture.</li>
-              <li><strong>Inline Moderation &amp; AutoMod Queue:</strong> Click moderation icons directly on any chat
-                row to Delete, Timeout, Ban (Twitch &amp; YouTube OAuth), Local TTS Mute, or Assign Voice, and
-                approve/deny held messages in the Twitch AutoMod banner.</li>
+              <li><strong>Chatter Moderation Modal &amp; AutoMod Queue:</strong> Click any username in the Dashboard
+                activity feed, Live Logs, Search History, or a Pop-Out window to open a Twitch-style viewer moderation
+                modal showing recent chat messages, their profile link, per-message Delete, Timeout, Ban (Twitch, YouTube,
+                and Kick OAuth), Local TTS Mute, and Assign Voice. Approve or deny held messages directly in the Twitch
+                AutoMod banner.</li>
             </ul>
             <h3>FTS5 Search History, Retention &amp; Diagnostics (<code>Logs &rarr; Search History</code>)</h3>
             <ul>
@@ -546,24 +545,28 @@
                 username, broadcast session(s), calendar date range, platform, or event outcome.</li>
               <li><strong>Rotating App Log Viewer:</strong> Click <strong>About</strong> in the top header bar whenever
                 you need to inspect rotating application diagnostics or open the log folder without leaving the app.</li>
-              <li><strong>Database Retention Policy:</strong> Open <strong>Settings &rarr; Event Logs</strong> to
+              <li><strong>Database Retention Policy:</strong> Open <strong>Settings &rarr; Log Storage</strong> to
                 configure automatic pruning by maximum age in days or maximum row count, run a manual prune, or export history.</li>
             </ul>
             <figure class="media-card">
               <img src="screenshots/logs-live.png" alt="TownCrier Live Logs tab with inline emotes and badges" width="1280" height="880" loading="lazy">
-              <figcaption>Logs &rarr; Live Logs: unified chronological chat feed with inline emotes, moderation controls, and session metrics.</figcaption>
+              <figcaption>Logs &rarr; Live Logs: unified chronological chat feed with inline emotes, click-to-moderate usernames, and session metrics.</figcaption>
             </figure>
             <figure class="media-card">
               <img src="screenshots/logs-search.png" alt="TownCrier Search History tab querying SQLite FTS5 logs" width="1280" height="880" loading="lazy">
               <figcaption>Logs &rarr; Search History: typo-tolerant SQLite FTS5 trigram queries filtered by platform, event kind, user, and session.</figcaption>
             </figure>
             <figure class="media-card">
-              <img src="screenshots/live-popout.png" alt="TownCrier Live Speech Pop-out Window" width="680" height="520" loading="lazy">
+              <img src="screenshots/live-popout.png" alt="TownCrier Live Speech Pop-out Window" width="860" height="514" loading="lazy">
               <figcaption>Live Speech Pop-out: compact floating monitor ideal for dual monitors or direct OBS Window Capture.</figcaption>
             </figure>
             <figure class="media-card">
+              <img src="screenshots/viewer-mod-modal.png" alt="TownCrier Chatter Moderation and Recent Chat History modal" width="1280" height="880" loading="lazy">
+              <figcaption>Chatter Moderation Modal (click any username): inspect recent messages, open their platform profile, delete spam, timeout, ban, mute TTS, or assign a custom voice.</figcaption>
+            </figure>
+            <figure class="media-card">
               <img src="screenshots/settings-event-logs.png" alt="TownCrier Settings Event Logs retention and SQLite management" width="1280" height="880" loading="lazy">
-              <figcaption>Settings &rarr; Event Logs: SQLite retention limits (days or max rows), manual pruning, and database maintenance.</figcaption>
+              <figcaption>Settings &rarr; Log Storage: SQLite retention limits (days or max rows), manual pruning, and database maintenance.</figcaption>
             </figure>
           </section>
 
@@ -606,11 +609,11 @@
           <section id="voice-subtitles" class="card">
             <span class="badge">Live Captions</span>
             <h2>10. Offline Voice Subtitles &amp; Multi-Language Captions</h2>
-            <div class="path-pill">Location: Settings &rarr; Voice &amp; Subtitles</div>
+            <div class="path-pill">Location: Settings &rarr; Voice Subtitles</div>
             <p>
               Enable <strong>Voice Detection</strong> and <strong>Voice Subtitles</strong> in <strong>Settings &rarr;
-                General</strong> and configure them in <strong>Settings &rarr; Voice &amp; Subtitles</strong> to transcribe your microphone locally with Silero VAD + GGML Whisper and stream
-              transparent captions to OBS Studio (note: you can leave <em>Voice Subtitles</em> off if you only want
+                General</strong> and configure them in <strong>Settings &rarr; Voice Subtitles</strong> to transcribe your microphone locally with Silero VAD + GGML Whisper and stream
+              transparent captions to OBS Studio (copy all overlay URLs from <strong>Settings &rarr; OBS &amp; Overlays</strong>; leave <em>Voice Subtitles</em> off if you only want
               hands-free <a href="automation.html">Voice Control</a>!):
             </p>
             <ul>
@@ -619,12 +622,11 @@
                 (with <strong>Integrated iGPU Only</strong> isolation so discrete gaming GPUs keep 100% of their VRAM),
                 and preview real-time captions inside Settings.</li>
               <li><strong>Live Partial Captions &amp; Stacked Languages:</strong> Stream in-progress partial captions as you speak alongside finalized sentences, and pair with <strong>Settings &rarr;
-                  Translation</strong> to stack original speech with one or more translated languages live on
-                <code>/overlay/subtitles</code> and the Unified OBS Canvas (<code>/overlay</code>).</li>
+                  Translation</strong> to stack original speech with one or more translated languages (manage OBS Browser Source links in <strong>Settings &rarr; OBS &amp; Overlays</strong>).</li>
             </ul>
             <figure class="media-card">
-              <img src="screenshots/settings-voice-subtitles.png" alt="TownCrier Settings Voice and Subtitles Whisper configuration" width="1280" height="880" loading="lazy">
-              <figcaption>Settings &rarr; Voice &amp; Subtitles: pick microphone, Whisper model, Vulkan iGPU isolation, Live Partial Captions, and subtitle translation targets.</figcaption>
+              <img src="screenshots/settings-voice-subtitles.png" alt="TownCrier Settings Voice Subtitles Whisper configuration" width="1280" height="880" loading="lazy">
+              <figcaption>Settings &rarr; Voice Subtitles: pick microphone, Whisper model, Vulkan iGPU isolation, Live Partial Captions, and subtitle translation targets.</figcaption>
             </figure>
           </section>
 

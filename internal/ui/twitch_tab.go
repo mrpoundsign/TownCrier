@@ -40,6 +40,7 @@ type TwitchTabView struct {
 	botConnectBtn       *widget.Button
 	enableCheck         *widget.Check
 	allChatCheck        *widget.Check
+	allChatHintWrap     fyne.CanvasObject
 	ignorePrefixCheck   *widget.Check
 	ignorePrefixEntry   *ScrollPassEntry
 	prefixCheck         *widget.Check
@@ -141,6 +142,13 @@ func (v *TwitchTabView) SyncFromConfig() {
 	}
 	if v.overrides != nil {
 		v.overrides.Refresh()
+	}
+	if v.allChatHintWrap != nil {
+		if v.allChatCheck != nil && v.allChatCheck.Checked {
+			v.allChatHintWrap.Show()
+		} else {
+			v.allChatHintWrap.Hide()
+		}
 	}
 	v.initializing = false
 	v.updateConnectionStatus(pCfg.Enabled, pCfg.AccountName)
@@ -416,7 +424,7 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *Section
 	})
 	v.connectBtn.Importance = widget.HighImportance
 
-	v.channelRow = container.NewBorder(nil, nil, widget.NewLabel("Channel Name:"), nil, v.channelEntry)
+	v.channelRow = NewFormRow(125, "Channel Name:", container.NewHBox(container.New(&fixedWidthLayout{width: 340}, v.channelEntry))).(*fyne.Container)
 	v.hintLabel = widget.NewLabel("Enter your Twitch channel for zero-config public chat & alerts, or connect OAuth for Helix API & EventSub (Follows, Channel Points, AutoMod).")
 	v.hintLabel.Wrapping = fyne.TextWrapWord
 
@@ -639,8 +647,24 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionC
 			p.ReadRules.AllChat = b
 			c.Platforms["twitch"] = p
 		})
+		if v.allChatHintWrap != nil {
+			if b {
+				v.allChatHintWrap.Show()
+			} else {
+				v.allChatHintWrap.Hide()
+			}
+		}
 	})
 	v.allChatCheck.SetChecked(rr.AllChat)
+
+	allChatHintLbl := widget.NewLabel("Reading all chat messages — uncheck above to restrict to prefix or paid events.")
+	allChatHintLbl.Wrapping = fyne.TextWrapWord
+	v.allChatHintWrap = indentLeft(22, container.NewThemeOverride(allChatHintLbl, &mutedTextTheme{}))
+	if rr.AllChat {
+		v.allChatHintWrap.Show()
+	} else {
+		v.allChatHintWrap.Hide()
+	}
 
 	v.prefixEntry = NewScrollPassEntry()
 	v.prefixEntry.SetPlaceHolder("!tts")
@@ -674,8 +698,8 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionC
 	})
 	v.prefixCheck.SetChecked(rr.PrefixOnly)
 	prefixRow := container.NewHBox(
-		container.New(&fixedWidthLayout{width: 260}, v.prefixCheck),
-		container.New(&fixedWidthLayout{width: 240}, v.prefixEntry),
+		v.prefixCheck,
+		newPaddingBox(8, 0, 0, 0, container.New(&fixedWidthLayout{width: 120}, v.prefixEntry)),
 	)
 
 	syncRoleBoxesVisibility := func(gated bool) {
@@ -687,10 +711,18 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionC
 			}
 		}
 		if v.roleBoxesWrap != nil {
-			v.roleBoxesWrap.Show()
+			if gated {
+				v.roleBoxesWrap.Show()
+			} else {
+				v.roleBoxesWrap.Hide()
+			}
 		}
 		if v.roleHintWrap != nil {
-			v.roleHintWrap.Hide()
+			if gated {
+				v.roleHintWrap.Hide()
+			} else {
+				v.roleHintWrap.Show()
+			}
 		}
 	}
 
@@ -730,7 +762,7 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionC
 	v.roleHintWrap = indentLeft(22, container.NewThemeOverride(roleHintLbl, &mutedTextTheme{}))
 	syncRoleBoxesVisibility(rr.RoleGated)
 
-	v.paidOnlyCheck = widget.NewCheck("Paid Only (Only read Cheers, Subs, and Channel Point redemptions)", func(b bool) {
+	v.paidOnlyCheck = widget.NewCheck("Paid Only (Cheers, Subs & Redemptions)", func(b bool) {
 		v.updateConfig(func(c *config.Config) {
 			p := c.Platforms["twitch"]
 			p.ReadRules.PaidOnly = b
@@ -778,17 +810,33 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionC
 	})
 	v.ignorePrefixCheck.SetChecked(rr.IgnorePrefixes)
 	ignorePrefixRow := container.NewHBox(
-		container.New(&fixedWidthLayout{width: 260}, v.ignorePrefixCheck),
-		container.New(&fixedWidthLayout{width: 240}, v.ignorePrefixEntry),
+		v.ignorePrefixCheck,
+		newPaddingBox(8, 0, 0, 0, container.New(&fixedWidthLayout{width: 100}, v.ignorePrefixEntry)),
 	)
 
-	cardContent := container.NewVBox(
+	tightGroup := func(title string, body fyne.CanvasObject) fyne.CanvasObject {
+		hdr := canvas.NewText(strings.ToUpper(title), colorSkySoft)
+		hdr.TextStyle = fyne.TextStyle{Bold: true}
+		hdr.TextSize = 11.5
+		return NewSubgroupBox(container.NewVBox(hdr, body))
+	}
+
+	speakModesBox := tightGroup("Speak Modes", container.NewVBox(
 		v.allChatCheck,
-		ignorePrefixRow,
 		prefixRow,
+		v.paidOnlyCheck,
+		v.allChatHintWrap,
+	))
+	filtersBox := tightGroup("Filters & Role Gating", container.NewVBox(
+		ignorePrefixRow,
 		v.roleGatedCheck,
 		v.roleBoxesWrap,
-		v.paidOnlyCheck,
+	))
+
+	cardContent := container.NewGridWithColumns(
+		2,
+		newPaddingBox(0, 0, 5, 0, speakModesBox),
+		newPaddingBox(5, 0, 0, 0, filtersBox),
 	)
 
 	return NewSectionCard("Read Rules", "Control which messages are spoken aloud", cardContent)

@@ -95,9 +95,9 @@
           <section id="obs-audio" class="card">
             <span class="badge">Step 2</span>
             <h2>2. Route Audio Output to OBS &amp; Headphones</h2>
-            <div class="path-pill">Location: Settings &rarr; TTS &amp; Audio</div>
+            <div class="path-pill">Location: Settings &rarr; TTS &amp; Hardware</div>
             <p>
-              Open <strong>Settings &rarr; TTS &amp; Audio</strong> to choose where TownCrier plays synthesized speech and alert earcons:
+              Open <strong>Settings &rarr; TTS &amp; Hardware</strong> to choose where TownCrier plays synthesized speech and alert earcons:
             </p>
             <ul>
               <li><strong>Primary Playback Device:</strong> Pick your headphones, headset, or a virtual cable (such as <em>VB-Cable</em> or <em>SteelSeries Sonar</em>) so viewers hear TTS on stream without echoing into your microphone.</li>
@@ -106,16 +106,16 @@
             </ul>
             <figure class="media-card">
               <img src="screenshots/settings-tts-audio.png" alt="TownCrier Settings TTS and Audio device routing tab" width="1280" height="880" loading="lazy">
-              <figcaption>Settings &rarr; TTS &amp; Audio: choose primary/monitor WASAPI devices, volume gain, idle auto-mute rules, and per-platform stereo earcons.</figcaption>
+              <figcaption>Settings &rarr; TTS &amp; Hardware: choose primary/monitor WASAPI devices, volume gain, idle auto-mute rules, and per-platform stereo earcons.</figcaption>
             </figure>
           </section>
 
           <section id="connect-stream" class="card">
             <span class="badge">Step 3</span>
             <h2>3. Connect Twitch, YouTube, Kick, or TikTok</h2>
-            <div class="path-pill">Location: Settings &rarr; Platforms &rarr; Twitch / YouTube / Kick / TikTok</div>
+            <div class="path-pill">Location: Settings &bull; Platforms Sidebar (Twitch / YouTube / TikTok / Kick)</div>
             <p>
-              Enable one or more streaming services in <strong>Settings &rarr; Platforms</strong>. Your global speech rules apply automatically across all platforms, while per-platform checkboxes let you override voice or read rules for any single service:
+              Enable one or more streaming services from the <strong>Platforms</strong> section in the Settings sidebar. Your global speech rules apply automatically across all platforms, while per-platform controls let you override voice or read rules for any single service:
             </p>
             <ul>
               <li><strong>Twitch:</strong> Click <strong>Connect Twitch Account</strong> to sign in via loopback OAuth, then toggle EventSub channel points, bits, subs, raids, and chat filters.</li>
@@ -124,29 +124,29 @@
             </ul>
             <figure class="media-card">
               <img src="screenshots/settings-platform-twitch.png" alt="TownCrier Twitch platform connector settings" width="1280" height="880" loading="lazy">
-              <figcaption>Settings &rarr; Platforms &rarr; Twitch: OAuth connection, EventSub toggles, custom alert templates, and per-platform rule overrides.</figcaption>
+              <figcaption>Settings &rarr; Twitch: OAuth connection, EventSub toggles, custom alert templates, and per-platform rule overrides.</figcaption>
             </figure>
           </section>
 
           <section id="live-controls" class="card">
             <span class="badge">Step 4</span>
-            <h2>4. Go Live, Test Speech &amp; Use Safety Controls</h2>
+            <h2>4. Go Live, Moderate &amp; Use Safety Controls</h2>
             <div class="path-pill">Location: Dashboard &bull; Pop-out Window</div>
             <p>
               Switch back to the <strong>Dashboard</strong> to monitor aggregated chat, queue depth, and live TTS status in real time:
             </p>
             <ul>
-              <li><strong>Instant Test Message:</strong> Verify audio levels and pronunciation locally before going live without sending a real message to chat.</li>
-              <li><strong>Live Speech Pop-out:</strong> Click <strong>Pop-out</strong> in the header to detach a compact always-on-top mini window showing active speech and chat above your game or fullscreen workflow.</li>
-              <li><strong>Emergency Panic Mute (&lt;50ms):</strong> Press <code>Esc</code>, hit the global hotkey (<code>Ctrl+Shift+M</code>), or click <strong>PANIC MUTE</strong> in the header to zero audio hardware buffers immediately and flush the pending speech queue.</li>
+              <li><strong>Live Feed &amp; Quick Moderation:</strong> Monitor <strong>Currently Speaking</strong> and the <strong>Live Activity Feed</strong>; click any username to open the <strong>Chatter Moderation</strong> modal or click <strong>TTS Status</strong> to assign a custom voice.</li>
+              <li><strong>Live Speech Pop-out:</strong> Open <strong>Logs &rarr; Live Logs</strong> and click <strong>Open Window</strong> for a distraction-free monitor or OBS Window Capture source.</li>
+              <li><strong>Emergency Panic Mute (&lt;50&micro;s):</strong> Click <strong>PANIC MUTE</strong> in the bottom-right footer, press <code>Esc</code>, or trigger the global hotkey (<code>Ctrl+Shift+M</code>) to zero audio hardware buffers immediately and flush the speech queue.</li>
             </ul>
             <figure class="media-card">
               <img src="screenshots/dashboard.png" alt="TownCrier Dashboard showing live multi-platform chat and TTS queue controls" width="1280" height="880" loading="lazy">
-              <figcaption>Main Dashboard: unified multi-platform feed, live TTS queue indicator, platform earcons, and one-click Panic Mute.</figcaption>
+              <figcaption>Main Dashboard: unified multi-platform feed, live TTS controls, clickable usernames, and footer Panic Mute.</figcaption>
             </figure>
             <figure class="media-card">
-              <img src="screenshots/live-popout.png" alt="TownCrier Always-on-Top Live Speech Pop-out Window" width="680" height="520" loading="lazy">
-              <figcaption>Compact Always-on-Top Live Speech Pop-out for keeping queue controls visible during gameplay.</figcaption>
+              <img src="screenshots/live-popout.png" alt="TownCrier Live Speech Pop-out Window" width="860" height="514" loading="lazy">
+              <figcaption>Compact Live Speech Pop-out window for secondary monitors or clean OBS Window Capture.</figcaption>
             </figure>
           </section>
 

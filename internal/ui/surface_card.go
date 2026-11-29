@@ -500,6 +500,100 @@ func NewCompactRowCard(content fyne.CanvasObject) fyne.CanvasObject {
 	return newPaddingBox(0, 1, 0, 1, inner)
 }
 
+// rowCardBorderLayout places a full-bleed background rect alongside left, right, and centered children
+// inside a single container so tests inspecting direct Border children still locate left/right containers.
+type rowCardBorderLayout struct {
+	padX, padY float32
+	gap        float32
+}
+
+func (l *rowCardBorderLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	if len(objects) < 4 {
+		return
+	}
+	bg, center, left, right := objects[0], objects[1], objects[2], objects[3]
+	if bg != nil && bg.Visible() {
+		bg.Move(fyne.NewPos(0, 0))
+		bg.Resize(size)
+	}
+	innerH := max(size.Height-l.padY*2, 0)
+	var leftW, rightW float32
+	if left != nil && left.Visible() {
+		ms := left.MinSize()
+		leftW = ms.Width
+		h := min(ms.Height, innerH)
+		if ms.Height <= 0 {
+			h = innerH
+		}
+		y := l.padY + max((innerH-h)/2, 0)
+		left.Move(fyne.NewPos(l.padX, y))
+		left.Resize(fyne.NewSize(leftW, h))
+	}
+	if right != nil && right.Visible() {
+		ms := right.MinSize()
+		rightW = ms.Width
+		h := min(ms.Height, innerH)
+		if ms.Height <= 0 {
+			h = innerH
+		}
+		y := l.padY + max((innerH-h)/2, 0)
+		x := max(size.Width-l.padX-rightW, l.padX)
+		right.Move(fyne.NewPos(x, y))
+		right.Resize(fyne.NewSize(rightW, h))
+	}
+	if center != nil && center.Visible() {
+		x := l.padX
+		if leftW > 0 {
+			x += leftW + l.gap
+		}
+		endX := size.Width - l.padX
+		if rightW > 0 {
+			endX -= rightW + l.gap
+		}
+		cw := max(endX-x, 0)
+		ch := center.MinSize().Height
+		if ch <= 0 || ch > innerH {
+			ch = innerH
+		}
+		y := l.padY + max((innerH-ch)/2, 0)
+		center.Move(fyne.NewPos(x, y))
+		center.Resize(fyne.NewSize(cw, ch))
+	}
+}
+
+func (l *rowCardBorderLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	if len(objects) < 4 {
+		return fyne.Size{}
+	}
+	_, center, left, right := objects[0], objects[1], objects[2], objects[3]
+	var w, h float32
+	if left != nil && left.Visible() {
+		ms := left.MinSize()
+		w += ms.Width + l.gap
+		h = max(h, ms.Height)
+	}
+	if center != nil && center.Visible() {
+		ms := center.MinSize()
+		w += ms.Width
+		h = max(h, ms.Height)
+	}
+	if right != nil && right.Visible() {
+		ms := right.MinSize()
+		w += ms.Width + l.gap
+		h = max(h, ms.Height)
+	}
+	return fyne.NewSize(w+l.padX*2, h+l.padY*2)
+}
+
+// NewBorderRowCard renders a bordered row card preserving left and right as direct container children.
+func NewBorderRowCard(left, right, center fyne.CanvasObject) *fyne.Container {
+	bg := canvas.NewRectangle(colorRowSurface)
+	bg.CornerRadius = 8
+	bg.StrokeColor = colorRowBorder
+	bg.StrokeWidth = 1
+	return container.New(&rowCardBorderLayout{padX: 10, padY: 1, gap: 8}, bg, center, left, right)
+}
+
 // NewAccentRowCard frames a highlighted row card with a tonal fill, border, and 3px left accent bar.
 func NewAccentRowCard(content fyne.CanvasObject, tone badgeTone) fyne.CanvasObject {
 	fill, border, accent := badgeToneColors(tone)

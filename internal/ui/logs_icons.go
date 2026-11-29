@@ -44,6 +44,84 @@ var (
 			`<path d="M9.8 10.2c-.4-.4-.9-.6-1.5-.6-1.2 0-2 .9-2 2.4s.8 2.4 2 2.4c.6 0 1.1-.2 1.5-.6l1 1c-.6.7-1.5 1.1-2.5 1.1-2.1 0-3.6-1.5-3.6-3.9s1.5-3.9 3.6-3.9c1 0 1.9.4 2.5 1.1l-1 1zm7 0c-.4-.4-.9-.6-1.5-.6-1.2 0-2 .9-2 2.4s.8 2.4 2 2.4c.6 0 1.1-.2 1.5-.6l1 1c-.6.7-1.5 1.1-2.5 1.1-2.1 0-3.6-1.5-3.6-3.9s1.5-3.9 3.6-3.9c1 0 1.9.4 2.5 1.1l-1 1z" fill="#F8FAFC"/>`+
 			`</svg>`))
 
+	resTabTranslation = fyne.NewStaticResource("tab_translation.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<rect x="2.5" y="4.5" width="19" height="15" rx="3" fill="none" stroke="#F8FAFC" stroke-width="2"/>`+
+			`<path d="M7.2 6.8h1.3v1.4h3.6v1.2H11c-.3 1.4-1 2.6-1.9 3.6.9.8 1.9 1.3 3.1 1.7l-.6 1.2c-1.3-.4-2.5-1.1-3.4-2-1 .9-2.2 1.6-3.6 2L4 14.7c1.3-.4 2.4-1 3.3-1.8-.8-.8-1.4-1.9-1.7-3.1l1.1-.3c.3.9.7 1.7 1.3 2.4.6-.8 1.1-1.7 1.3-2.7H4.8V8.2h2.4V6.8z" fill="#F8FAFC"/>`+
+			`<path d="M15.4 10.6h1.5l2.8 7.4h-1.4l-.6-1.7h-3l-.6 1.7h-1.4l2.7-7.4zm-.4 4.5h2.2l-1.1-3.1-1.1 3.1z" fill="#F8FAFC"/>`+
+			`</svg>`))
+
+	resTabBot = theme.NewThemedResource(fyne.NewStaticResource("tab_bot.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<circle cx="12" cy="2.6" r="1.4" fill="#000000"/>`+
+			`<rect x="11" y="3.2" width="2" height="3.2" fill="#000000"/>`+
+			`<rect x="1.5" y="10.5" width="2" height="4" rx="1" fill="#000000"/>`+
+			`<rect x="20.5" y="10.5" width="2" height="4" rx="1" fill="#000000"/>`+
+			`<path fill-rule="evenodd" d="M7.5 6h9A3.5 3.5 0 0 1 20 9.5v6.5A3.5 3.5 0 0 1 16.5 19.5h-9A3.5 3.5 0 0 1 4 16V9.5A3.5 3.5 0 0 1 7.5 6zm0 2A1.5 1.5 0 0 0 6 9.5V16a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 18 16V9.5A1.5 1.5 0 0 0 16.5 8h-9z" fill="#000000"/>`+
+			`<circle cx="9.3" cy="11.5" r="1.4" fill="#000000"/>`+
+			`<circle cx="14.7" cy="11.5" r="1.4" fill="#000000"/>`+
+			`<rect x="8.5" y="14.7" width="7" height="1.7" rx="0.85" fill="#000000"/>`+
+			`</svg>`)))
+
+	resTabRulesSafety = fyne.NewStaticResource("tab_rules_safety.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<path d="M12 2.5L4.5 5.8v5.6c0 4.9 3.2 9.4 7.5 10.6 4.3-1.2 7.5-5.7 7.5-10.6V5.8L12 2.5zm0 2.1l5.5 2.4v4.4c0 3.9-2.4 7.5-5.5 8.6-3.1-1.1-5.5-4.7-5.5-8.6V7L12 4.6z" fill="#F8FAFC"/>`+
+			`<path d="M10.4 15.2L7.7 12.5l1.3-1.3 1.4 1.4 4.3-4.3 1.3 1.3-5.6 5.6z" fill="#F8FAFC"/>`+
+			`</svg>`))
+
+	resIconExternalLink = theme.NewThemedResource(fyne.NewStaticResource("icon_external_link.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<path d="M5 4h6v2H6v12h12v-5h2v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z" fill="#000000"/>`+
+			`<path d="M14 4h6v6h-2V7.4l-6.3 6.3-1.4-1.4L16.6 6H14V4z" fill="#000000"/>`+
+			`</svg>`)))
+
+	resIconClock = theme.NewThemedResource(fyne.NewStaticResource("icon_clock.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 1 0 19 9.5 9.5 0 0 1 0-19zm0 2a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15z" fill="#000000"/>`+
+			`<path d="M11 7h2v5.2l3.4 2-1 1.7L11 13.3V7z" fill="#000000"/>`+
+			`</svg>`)))
+
+	resIconMic = theme.NewThemedResource(fyne.NewStaticResource("icon_mic.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<rect x="9" y="3" width="6" height="10" rx="3" fill="#000000"/>`+
+			`<path d="M6.5 11a5.5 5.5 0 0 0 11 0h2a7.5 7.5 0 0 1-6.5 7.4V20h3v2H8v-2h3v-1.6A7.5 7.5 0 0 1 4.5 11h2z" fill="#000000"/>`+
+			`</svg>`)))
+
+	resIconBan = theme.NewThemedResource(fyne.NewStaticResource("icon_ban.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 1 0 19 9.5 9.5 0 0 1 0-19zm-5.9 4.8A7.5 7.5 0 0 0 16.7 17.9L6.1 7.3zm1.4-1.4L18.1 16.5A7.5 7.5 0 0 0 7.5 5.9z" fill="#000000"/>`+
+			`</svg>`)))
+
+	resIconVolumeSlash = theme.NewThemedResource(fyne.NewStaticResource("icon_volume_slash.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<path d="M3 9v6h4l5 4V5L7 9H3z" fill="#000000"/>`+
+			`<path d="M16.4 9.5L15 10.9 17.1 13 15 15.1l1.4 1.4 2.1-2.1 2.1 2.1 1.4-1.4-2.1-2.1 2.1-2.1-1.4-1.4-2.1 2.1-2.1-2.1z" fill="#000000"/>`+
+			`</svg>`)))
+
+	resIconTrashMuted = fyne.NewStaticResource("icon_trash_muted.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<path d="M9 3.5h6l1 1.5h4v2H4V5h4l1-1.5zM6 8.5h12l-1 11a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 7 19.5l-1-11zm3.5 2.5v7h1.8v-7H9.5zm3.2 0v7h1.8v-7h-1.8z" fill="#94A3B8"/>`+
+			`</svg>`))
+
+	resTabOverlays = fyne.NewStaticResource("tab_overlays.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<rect x="3" y="4" width="14" height="11" rx="2.5" fill="none" stroke="#F8FAFC" stroke-width="2"/>`+
+			`<path d="M7 18.5h12.5a2 2 0 0 0 2-2V8.5" fill="none" stroke="#F8FAFC" stroke-width="2" stroke-linecap="round"/>`+
+			`<path d="M6.5 9h7M6.5 12h4.5" stroke="#F8FAFC" stroke-width="1.8" stroke-linecap="round"/>`+
+			`</svg>`))
+
+	resTabLogStorage = fyne.NewStaticResource("tab_log_storage.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<ellipse cx="12" cy="6.2" rx="7.5" ry="2.8" fill="none" stroke="#F8FAFC" stroke-width="2"/>`+
+			`<path d="M4.5 6.2v11.6c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8V6.2" fill="none" stroke="#F8FAFC" stroke-width="2"/>`+
+			`<path d="M4.5 12c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8" fill="none" stroke="#F8FAFC" stroke-width="2"/>`+
+			`</svg>`))
+
+	resTabPlugins = fyne.NewStaticResource("tab_plugins.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<path d="M9.5 4.5a2 2 0 0 1 4 0v1h3.5a1.5 1.5 0 0 1 1.5 1.5v3.5h1a2 2 0 0 1 0 4h-1V18a1.5 1.5 0 0 1-1.5 1.5H13.5v-1a2 2 0 0 0-4 0v1H6A1.5 1.5 0 0 1 4.5 18v-3.5h1a2 2 0 0 0 0-4h-1V7A1.5 1.5 0 0 1 6 5.5h3.5v-1z" fill="none" stroke="#F8FAFC" stroke-width="1.9" stroke-linejoin="round"/>`+
+			`</svg>`))
+
 	resStatusDotAmber = fyne.NewStaticResource("status_dot_amber.svg", []byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">`+
 			`<circle cx="8" cy="8" r="5" fill="#F59E0B"/>`+
@@ -51,7 +129,7 @@ var (
 
 	resStatusDotSlate = fyne.NewStaticResource("status_dot_slate.svg", []byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">`+
-			`<circle cx="8" cy="8" r="5.5" fill="#64748B" stroke="#94A3B8" stroke-width="1"/>`+
+			`<circle cx="8" cy="8" r="4.8" fill="none" stroke="#94A3B8" stroke-width="2.2"/>`+
 			`</svg>`))
 
 	resPlatformKick = fyne.NewStaticResource("plat_kick.svg", []byte(
@@ -113,7 +191,7 @@ var (
 	resEventSub = fyne.NewStaticResource("event_sub.svg", []byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
 			`<rect x="2" y="2" width="20" height="20" rx="4" fill="#7C3AED"/>`+
-			`<polygon points="12,4.5 14.3,9.2 19.5,10 15.7,13.6 16.6,18.8 12,16.3 7.4,18.8 8.3,13.6 4.5,10 9.7,9.2" fill="#FDE047"/>`+
+			`<path d="M5 16.5L6.5 8.5L10.5 12L12 7L13.5 12L17.5 8.5L19 16.5H5ZM5 18H19V19.5H5V18Z" fill="#FDE047"/>`+
 			`</svg>`))
 
 	resEventCheer = fyne.NewStaticResource("event_cheer.svg", []byte(
@@ -228,29 +306,18 @@ var (
 			`<text x="22" y="16" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="bold" fill="#FFFFFF">Deny</text>`+
 			`</svg>`))
 
-	resModDelete = fyne.NewStaticResource("mod_delete.svg", []byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
-			`<rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>`+
-			`<path d="M9.5 5h5l.8 1.5H18v1.8H6V6.5h2.7L9.5 5zm-2 4.5h9l-.7 8.5c-.1.8-.7 1.5-1.5 1.5H9.7c-.8 0-1.4-.7-1.5-1.5L7.5 9.5zm3 1.8v5.5h1.2v-5.5h-1.2zm2.3 0v5.5H14v-5.5h-1.2z" fill="#E2E8F0"/>`+
-			`</svg>`))
-
 	resModTimeout = fyne.NewStaticResource("mod_timeout.svg", []byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
-			`<rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="#1E293B" stroke="#F59E0B" stroke-width="1.2"/>`+
-			`<rect x="9.5" y="4.2" width="5" height="1.6" rx="0.8" fill="#FBBF24"/>`+
-			`<path d="M12 7a6.5 6.5 0 1 0 6.5 6.5A6.5 6.5 0 0 0 12 7zm0 11.2a4.7 4.7 0 1 1 4.7-4.7 4.7 4.7 0 0 1-4.7 4.7zm-.8-7.7h1.6v3.4l2.4 1.4-.8 1.3-3.2-1.9V10.5z" fill="#FBBF24"/>`+
+			`<rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>`+
+			`<rect x="9.5" y="4.2" width="5" height="1.6" rx="0.8" fill="#E2E8F0"/>`+
+			`<path d="M12 7a6.5 6.5 0 1 0 6.5 6.5A6.5 6.5 0 0 0 12 7zm0 11.2a4.7 4.7 0 1 1 4.7-4.7 4.7 4.7 0 0 1-4.7 4.7zm-.8-7.7h1.6v3.4l2.4 1.4-.8 1.3-3.2-1.9V10.5z" fill="#E2E8F0"/>`+
 			`</svg>`))
 
 	resModBan = fyne.NewStaticResource("mod_ban.svg", []byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
-			`<rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="#450A0A" stroke="#EF4444" stroke-width="1.2"/>`+
-			`<path d="M14.2 5.2l3.6 3.6-2.1 2.1-3.6-3.6 2.1-2.1zM8.5 7.3l2.1-2.1 1.4 1.4-2.1 2.1-1.4-1.4zm7.8 4.2l1.4 1.4-2.1 2.1-1.4-1.4 2.1-2.1zM11.3 10.1l1.6 1.6-5.7 5.7-1.6-1.6 5.7-5.7zM6 17.8h12v1.7H6v-1.7z" fill="#FCA5A5"/>`+
-			`</svg>`))
-
-	resModMuteTTS = fyne.NewStaticResource("mod_mute_tts.svg", []byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
-			`<rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="#1E293B" stroke="#0284C7" stroke-width="1.2"/>`+
-			`<path d="M6 10v4h2.8l3.5 3.5V6.5L8.8 10H6zm8.2 2l2.1-2.1-1.1-1.1-2.1 2.1-2.1-2.1-1.1 1.1 2.1 2.1-2.1 2.1 1.1 1.1 2.1-2.1 2.1 2.1 1.1-1.1-2.1-2.1z" fill="#38BDF8"/>`+
+			`<rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="#2A1620" stroke="#7F293B" stroke-width="1.2"/>`+
+			`<circle cx="12" cy="12" r="6.2" fill="none" stroke="#F87171" stroke-width="2.1"/>`+
+			`<line x1="7.7" y1="16.3" x2="16.3" y2="7.7" stroke="#F87171" stroke-width="2.1" stroke-linecap="round"/>`+
 			`</svg>`))
 
 	resFilterHeld = fyne.NewStaticResource("filter_held.svg", []byte(
@@ -258,21 +325,6 @@ var (
 			`<path d="M12 2L4 5v6.1c0 5 3.4 9.7 8 10.9 4.6-1.2 8-5.9 8-10.9V5l-8-3z" fill="#F59E0B"/>`+
 			`<rect x="11" y="7" width="2" height="6" rx="1" fill="#0F172A"/>`+
 			`<circle cx="12" cy="16" r="1.3" fill="#0F172A"/>`+
-			`</svg>`))
-
-	// Translation Toggle Icons (文A — Active Translated vs. Original View)
-	resLogTranslated = fyne.NewStaticResource("log_translated.svg", []byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
-			`<rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="#0F172A" stroke="#38BDF8" stroke-width="1.3"/>`+
-			`<path d="M7 5.2h1.4v1.6h4.2v1.3h-1.3c-.4 1.6-1.1 3-2.1 4.1 1 .9 2.2 1.6 3.6 2l-.6 1.3c-1.5-.5-2.8-1.3-3.9-2.3-1.1 1-2.5 1.8-4.1 2.3l-.6-1.3c1.5-.4 2.7-1.1 3.7-2-.9-1-1.6-2.2-2-3.6l1.2-.4c.3 1 .8 1.9 1.5 2.7.7-.9 1.2-2 1.5-3.2H4.2V6.8H7V5.2z" fill="#38BDF8"/>`+
-			`<path d="M15.8 10.2h1.6l3.2 8.6h-1.5l-.7-2h-3.5l-.7 2h-1.5l3.1-8.6zm-.5 5.3h2.6l-1.3-3.7-1.3 3.7z" fill="#F8FAFC"/>`+
-			`</svg>`))
-
-	resLogTranslatedOriginal = fyne.NewStaticResource("log_translated_orig.svg", []byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
-			`<rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="#1E293B" stroke="#64748B" stroke-width="1.2"/>`+
-			`<path d="M7 5.2h1.4v1.6h4.2v1.3h-1.3c-.4 1.6-1.1 3-2.1 4.1 1 .9 2.2 1.6 3.6 2l-.6 1.3c-1.5-.5-2.8-1.3-3.9-2.3-1.1 1-2.5 1.8-4.1 2.3l-.6-1.3c1.5-.4 2.7-1.1 3.7-2-.9-1-1.6-2.2-2-3.6l1.2-.4c.3 1 .8 1.9 1.5 2.7.7-.9 1.2-2 1.5-3.2H4.2V6.8H7V5.2z" fill="#94A3B8"/>`+
-			`<path d="M15.8 10.2h1.6l3.2 8.6h-1.5l-.7-2h-3.5l-.7 2h-1.5l3.1-8.6zm-.5 5.3h2.6l-1.3-3.7-1.3 3.7z" fill="#94A3B8"/>`+
 			`</svg>`))
 
 	// Translation Node Health Icons
@@ -655,6 +707,19 @@ func (v *LogsView) newHoverStatusPill(label string, tone badgeTone, tooltip stri
 	return w
 }
 
+func (v *LogsView) newHoverMutedStatus(text string, textCol color.Color, tooltip string, onTap func()) *hoverStatusPillWidget {
+	lbl := canvas.NewText(text, textCol)
+	lbl.TextSize = 12.5
+	w := &hoverStatusPillWidget{
+		pill:    newPaddingBox(8, 3, 8, 3, lbl),
+		tooltip: tooltip,
+		onHover: v.showTooltipForObject,
+		onTap:   onTap,
+	}
+	w.ExtendBaseWidget(w)
+	return w
+}
+
 func (w *hoverStatusPillWidget) CreateRenderer() fyne.WidgetRenderer {
 	return widget.NewSimpleRenderer(w.pill)
 }
@@ -751,7 +816,13 @@ func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size
 		s = 1.0
 	}
 	var naturalW float32
-	if hc, ok := userLbl.(*hoverCellLabel); ok {
+	hc, _ := userLbl.(*hoverCellLabel)
+	if hc == nil {
+		if ov, ok := userLbl.(*container.ThemeOverride); ok {
+			hc, _ = ov.Content.(*hoverCellLabel)
+		}
+	}
+	if hc != nil {
 		naturalW = fyne.MeasureText(hc.Text, theme.TextSize()*s, hc.TextStyle).Width + 2*theme.InnerPadding()*s + 2
 	} else {
 		naturalW = userLbl.MinSize().Width
@@ -760,8 +831,10 @@ func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size
 	userLbl.Move(fyne.NewPos(0, 0))
 	userLbl.Resize(fyne.NewSize(lblW, size.Height))
 	if badgeObj != nil {
-		badgeY := max((size.Height-badgeSz.Height)/2, 0)
-		badgeObj.Move(fyne.NewPos(lblW+6, badgeY))
+		lineH := fyne.MeasureText("Ay", theme.TextSize()*s, fyne.TextStyle{}).Height + 2*theme.InnerPadding()*s
+		badgeY := max((lineH-badgeSz.Height)/2, 0)
+		badgeX := max(lblW-theme.InnerPadding()*s+5, 0)
+		badgeObj.Move(fyne.NewPos(badgeX, badgeY))
 		badgeObj.Resize(badgeSz)
 	}
 }
@@ -906,33 +979,32 @@ func (l *wrappedCellLabel) MouseOut() {
 	}
 }
 
-// logTableLayout aligns the 6 columns of the Event Logs table across the sticky header and all rows:
-// [0] Time | [1] Svc | [2] User & Tags | [3] Message (flex) | [4] TTS Status | [5] Mod Controls
+// logTableLayout aligns the 5 columns of the Event Logs table across the sticky header and all rows:
+// [0] Time | [1] Service | [2] User & Tags | [3] Message (flex) | [4] TTS Status
 type logTableLayout struct {
 	getWidth        func() float32
 	getScale        func() float32
 	lastLayout      fyne.Size
 	lastLayoutScale float32
-	lastObjects     [6]fyne.CanvasObject
+	lastObjects     [5]fyne.CanvasObject
 	cachedMin       fyne.Size
 	cachedMinScale  float32
 	cachedMsgW      float32
 }
 
 const (
-	colWidthTime        float32 = 76
-	colWidthService     float32 = 30
+	colWidthTime        float32 = 74
+	colWidthService     float32 = 54
 	colWidthUser        float32 = 264
-	colWidthUserCompact float32 = 164
-	colWidthTTSStatus   float32 = 96  // Collapsed [Filter] [Spoken] [Voice] HBox
-	colWidthModControl  float32 = 112 // [Delete] [Timeout] [Ban] [Mute TTS] HBox
+	colWidthUserCompact float32 = 248
+	colWidthTTSStatus   float32 = 104
 	colGap              float32 = 10
 	colRightPad         float32 = 10
 	rowMinHeight        float32 = 30
 )
 
 func effectiveUserColWidth(totalWidth, scale float32) float32 {
-	if totalWidth > 0 && totalWidth < 760*scale {
+	if totalWidth > 0 && totalWidth < 1000*scale {
 		return colWidthUserCompact * scale
 	}
 	return colWidthUser * scale
@@ -944,7 +1016,7 @@ func (l *logTableLayout) Invalidate() {
 	l.cachedMinScale = 0
 	l.lastLayout = fyne.Size{}
 	l.lastLayoutScale = 0
-	l.lastObjects = [6]fyne.CanvasObject{}
+	l.lastObjects = [5]fyne.CanvasObject{}
 }
 
 func (l *logTableLayout) effectiveScale() float32 {
@@ -961,7 +1033,7 @@ func computeMsgColWidth(totalWidth, scale float32) float32 {
 		scale = 1.0
 	}
 	userW := effectiveUserColWidth(totalWidth, scale)
-	fixedTotal := (colWidthTime+colWidthService+colWidthTTSStatus+colWidthModControl+(5*colGap)+colRightPad)*scale + userW
+	fixedTotal := (colWidthTime+colWidthService+colWidthTTSStatus+(4*colGap)+colRightPad)*scale + userW
 	msgWidth := totalWidth - fixedTotal
 	if msgWidth < 160 {
 		return 340
@@ -970,12 +1042,12 @@ func computeMsgColWidth(totalWidth, scale float32) float32 {
 }
 
 func (l *logTableLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
-	if len(objects) < 6 {
+	if len(objects) < 5 {
 		return
 	}
 
 	s := l.effectiveScale()
-	objs := [6]fyne.CanvasObject{objects[0], objects[1], objects[2], objects[3], objects[4], objects[5]}
+	objs := [5]fyne.CanvasObject{objects[0], objects[1], objects[2], objects[3], objects[4]}
 	if l.lastLayout == size && l.lastLayoutScale == s && l.lastObjects == objs {
 		return
 	}
@@ -986,18 +1058,17 @@ func (l *logTableLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 	msgWidth := computeMsgColWidth(size.Width, s)
 	userWidth := effectiveUserColWidth(size.Width, s)
 
-	widths := [6]float32{
+	widths := [5]float32{
 		colWidthTime * s,
 		colWidthService * s,
 		userWidth,
 		msgWidth,
 		colWidthTTSStatus * s,
-		colWidthModControl * s,
 	}
 	gap := colGap * s
 
 	var x float32
-	for i := range 6 {
+	for i := range 5 {
 		obj := objects[i]
 		w := widths[i]
 		pos := fyne.NewPos(x, 0)
@@ -1050,47 +1121,21 @@ func (l *logTableLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 		}
 	}
 	minW := colWidthTime + colWidthService + colWidthUser +
-		140 + colWidthTTSStatus + colWidthModControl + (5 * colGap)
+		140 + colWidthTTSStatus + (4 * colGap)
 	l.cachedMsgW = msgW
 	l.cachedMinScale = s
 	l.cachedMin = fyne.NewSize(minW, maxH)
 	return l.cachedMin
 }
 
-// ttsStatusIcons builds a single self-explanatory status pill for the "TTS Status" column
+// ttsStatusIcons builds a single self-explanatory status indicator for the "TTS Status" column
 // with a combined filter + delivery + voice hover tooltip and click-to-assign-voice action.
+// Active playback states (Speaking / Queued / Muted) render as high-emphasis pills while completed
+// Spoken / Filtered rows render cleanly recessive.
 func (v *LogsView) ttsStatusIcons(e eventlog.Entry) *fyne.Container {
 	_, filterTip := filterStatusIconAndTip(e)
 	_, spokenTip := spokenStatusIconAndTip(e)
 	_, voiceTip := voiceStatusIconAndTip(e)
-
-	label := "Spoken"
-	tone := badgeEmerald
-	switch e.Outcome {
-	case eventlog.OutcomeQueued:
-		label = "Queued"
-		tone = badgeSky
-	case eventlog.OutcomeDroppedPanic, eventlog.OutcomeDroppedModeration:
-		label = "Muted"
-		tone = badgeRose
-	case eventlog.OutcomeDroppedStale,
-		eventlog.OutcomeSkipped,
-		eventlog.OutcomeErrorTTS,
-		eventlog.OutcomeTTSDisabled,
-		eventlog.OutcomeDroppedBot,
-		eventlog.OutcomeDroppedBotCommand,
-		eventlog.OutcomeDroppedReadRules,
-		eventlog.OutcomeDroppedDisabled,
-		eventlog.OutcomeDroppedThreshold,
-		eventlog.OutcomeDroppedSanitized:
-		label = "Filtered"
-		tone = badgeSlate
-	default:
-		if !e.PassedFilters {
-			label = "Filtered"
-			tone = badgeSlate
-		}
-	}
 
 	tip := filterTip + "  •  " + spokenTip + "  •  " + voiceTip
 	var onVoiceTap func()
@@ -1103,98 +1148,43 @@ func (v *LogsView) ttsStatusIcons(e eventlog.Entry) *fyne.Container {
 		}
 	}
 
-	return container.NewCenter(v.newHoverStatusPill(label, tone, tip, onVoiceTap))
-}
+	v.mu.Lock()
+	activeID := v.activeSpeakingID
+	v.mu.Unlock()
 
-// modControlIcons builds the compact 20x20 vector icon buttons for a chat row:
-// Delete Message, Timeout User, and Ban User are only rendered when the row's platform
-// supports moderation and has an active OAuth connection; Mute User in TTS Only is always shown for chatters.
-func (v *LogsView) modControlIcons(e eventlog.Entry) *fyne.Container {
 	s := v.chatScaleFactor()
-	iconSz := fyne.NewSize(20*s, 20*s)
-
-	uName := e.UserName
-	if uName == "" {
-		uName = e.DisplayName
+	topAlign := func(obj fyne.CanvasObject) *fyne.Container {
+		return container.NewVBox(newPaddingBox(0, 3*s, 0, 0, container.NewCenter(obj)))
 	}
-	if uName == "" || e.Kind == "moderation" {
-		return container.NewCenter(container.NewHBox())
-	}
+	mutedSpoken := color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF}
+	mutedFiltered := color.NRGBA{R: 0xD4, G: 0xA3, B: 0x59, A: 0xFF}
 
-	platLower := strings.ToLower(strings.TrimSpace(e.Platform))
-	hasTwitchMod := platLower == "twitch" && v.session != nil && v.session.TwitchOAuth() != nil && v.session.TwitchOAuth().HasToken()
-	hasYouTubeMod := platLower == "youtube" && v.session != nil && v.session.YouTubeOAuth() != nil && v.session.YouTubeOAuth().HasToken()
-	hasKickMod := platLower == "kick" && v.session != nil && v.session.KickOAuth() != nil && v.session.KickOAuth().HasToken()
-
-	var icons []fyne.CanvasObject
-
-	switch {
-	case hasTwitchMod:
-		if e.ID != "" && !strings.HasPrefix(e.ID, "held-") {
-			entryCopy := e
-			icons = append(icons, v.newHoverIcon(resModDelete, iconSz, "Delete Message on Twitch & Purge TTS", func() {
-				v.confirmDeleteMessage(entryCopy)
-			}))
-		}
-		if e.UserID != "" || uName != "" {
-			entryCopy := e
-			icons = append(icons,
-				v.newHoverIcon(resModTimeout, iconSz, "Timeout @"+uName+" on Twitch (1m / 5m / 10m / 1h / 24h)", func() {
-					v.confirmTimeoutUser(entryCopy)
-				}),
-				v.newHoverIcon(resModBan, iconSz, "Permanently Ban @"+uName+" on Twitch & Ignore in TTS", func() {
-					v.confirmBanUser(entryCopy)
-				}),
-			)
-		}
-	case hasYouTubeMod:
-		if e.ID != "" {
-			entryCopy := e
-			icons = append(icons, v.newHoverIcon(resModDelete, iconSz, "Delete Message on YouTube & Purge TTS", func() {
-				v.confirmDeleteMessage(entryCopy)
-			}))
-		}
-		if e.UserID != "" {
-			entryCopy := e
-			icons = append(icons,
-				v.newHoverIcon(resModTimeout, iconSz, "Timeout @"+uName+" on YouTube (1m / 5m / 10m / 1h / 24h)", func() {
-					v.confirmTimeoutUser(entryCopy)
-				}),
-				v.newHoverIcon(resModBan, iconSz, "Permanently Ban @"+uName+" on YouTube & Ignore in TTS", func() {
-					v.confirmBanUser(entryCopy)
-				}),
-			)
-		}
-	case hasKickMod:
-		if e.ID != "" {
-			entryCopy := e
-			icons = append(icons, v.newHoverIcon(resModDelete, iconSz, "Delete Message on Kick & Purge TTS", func() {
-				v.confirmDeleteMessage(entryCopy)
-			}))
-		}
-		if e.UserID != "" {
-			entryCopy := e
-			icons = append(icons,
-				v.newHoverIcon(resModTimeout, iconSz, "Timeout @"+uName+" on Kick (1m / 5m / 10m / 1h / 24h)", func() {
-					v.confirmTimeoutUser(entryCopy)
-				}),
-				v.newHoverIcon(resModBan, iconSz, "Permanently Ban @"+uName+" on Kick & Ignore in TTS", func() {
-					v.confirmBanUser(entryCopy)
-				}),
-			)
-		}
+	if e.ID != "" && activeID != "" && e.ID == activeID {
+		return topAlign(v.newHoverStatusPill("Speaking", badgeEmerald, tip, onVoiceTap))
 	}
 
-	entryCopy := e
-	ttsTip := "Mute @" + uName + " in Local TTS Only"
-	if v.session != nil && v.session.IsUserLocallyMutedTTS(e.Platform, e.UserID, uName) {
-		ttsTip = "Unmute @" + uName + " in Local TTS (Currently Ignored)"
+	switch e.Outcome {
+	case eventlog.OutcomeQueued:
+		return topAlign(v.newHoverStatusPill("Queued", badgeSky, tip, onVoiceTap))
+	case eventlog.OutcomeDroppedPanic, eventlog.OutcomeDroppedModeration:
+		return topAlign(v.newHoverStatusPill("Muted", badgeRose, tip, onVoiceTap))
+	case eventlog.OutcomeDroppedStale,
+		eventlog.OutcomeSkipped,
+		eventlog.OutcomeErrorTTS,
+		eventlog.OutcomeTTSDisabled,
+		eventlog.OutcomeDroppedBot,
+		eventlog.OutcomeDroppedBotCommand,
+		eventlog.OutcomeDroppedReadRules,
+		eventlog.OutcomeDroppedDisabled,
+		eventlog.OutcomeDroppedThreshold,
+		eventlog.OutcomeDroppedSanitized:
+		return topAlign(v.newHoverMutedStatus("⊘ Filtered", mutedFiltered, tip, onVoiceTap))
+	default:
+		if !e.PassedFilters {
+			return topAlign(v.newHoverMutedStatus("⊘ Filtered", mutedFiltered, tip, onVoiceTap))
+		}
+		return topAlign(v.newHoverMutedStatus("✓ Spoken", mutedSpoken, tip, onVoiceTap))
 	}
-	icons = append(icons, v.newHoverIcon(resModMuteTTS, iconSz, ttsTip, func() {
-		v.toggleMuteUserTTS(entryCopy)
-	}))
-
-	return container.NewCenter(container.NewHBox(icons...))
 }
 
 // buildTooltipBubble constructs the floating non-interactive tooltip box and returns its container and text element.

@@ -617,7 +617,7 @@ func (mw *MainWindow) initViews() {
 	)
 
 	mw.dashboardBtn = widget.NewButtonWithIcon("Dashboard", theme.HomeIcon(), func() { mw.SelectTab(TabIndexDashboard) })
-	mw.botBtn = widget.NewButtonWithIcon("Bot", theme.ComputerIcon(), func() { mw.SelectTab(TabIndexBot) })
+	mw.botBtn = widget.NewButtonWithIcon("Bot", resTabBot, func() { mw.SelectTab(TabIndexBot) })
 	mw.viewersBtn = widget.NewButtonWithIcon("Viewers", theme.AccountIcon(), func() { mw.SelectTab(TabIndexViewers) })
 	mw.logsBtn = widget.NewButtonWithIcon("Logs", theme.DocumentIcon(), func() { mw.SelectTab(TabIndexLogs) })
 	mw.settingsBtn = widget.NewButtonWithIcon("Settings", theme.SettingsIcon(), func() { mw.SelectTab(TabIndexSettings) })
@@ -914,7 +914,7 @@ func (mw *MainWindow) initHeader() {
 	if vol <= 0 {
 		vol = 1.0
 	}
-	volLabel := widget.NewLabel(fmt.Sprintf("Vol: %d%%", int(vol*100)))
+	volLabel := widget.NewLabelWithStyle(fmt.Sprintf("Vol: %d%%", int(vol*100)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	mw.volumeSlider = widget.NewSlider(0, 100)
 	mw.volumeSlider.SetValue(float64(vol * 100))
 	var syncingVolumeSlider bool

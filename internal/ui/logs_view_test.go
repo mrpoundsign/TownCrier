@@ -1255,30 +1255,44 @@ func TestLogsViewModerationAndHeldQueueFIFO(t *testing.T) {
 		t.Errorf("unexpected status after unmute: %q", lastStatus)
 	}
 
-	// 7. Verify modControlIcons hides Delete/Timeout/Ban when platform lacks moderation support or OAuth is disconnected
-	ttEntry := eventlog.Entry{
-		ID:       "tt-msg-1",
-		Platform: "tiktok",
-		UserID:   "tt_123",
-		UserName: "tiktok_viewer",
-		Kind:     "message",
+	// 7. Verify platform moderation capability checks, per-user recent chat history, and Chatter Moderation modal lifecycle.
+	if ok, msg := lv.canModeratePlatform("tiktok"); ok || !strings.Contains(msg, "TikTok") {
+		t.Errorf("expected TikTok moderation unavailable, got ok=%v msg=%q", ok, msg)
 	}
-	ttIconsBox := lv.modControlIcons(ttEntry).Objects[0].(*fyne.Container)
-	if len(ttIconsBox.Objects) != 1 {
-		t.Errorf("expected only 1 icon (Mute TTS) for TikTok row, got %d", len(ttIconsBox.Objects))
+	if ok, msg := lv.canModeratePlatform("youtube"); ok || !strings.Contains(msg, "YouTube") {
+		t.Errorf("expected unauthenticated YouTube moderation unavailable, got ok=%v msg=%q", ok, msg)
 	}
-	ytUnauthBox := lv.modControlIcons(ytEntry).Objects[0].(*fyne.Container)
-	if len(ytUnauthBox.Objects) != 1 {
-		t.Errorf("expected only 1 icon (Mute TTS) for YouTube row when OAuth is disconnected, got %d", len(ytUnauthBox.Objects))
-	}
+
 	_ = sess.YouTubeOAuth().SaveToken(&youtube.TokenData{
 		AccessToken:  "yt-tok",
 		RefreshToken: "yt-ref",
 	})
-	ytAuthBox := lv.modControlIcons(ytEntry).Objects[0].(*fyne.Container)
-	if len(ytAuthBox.Objects) != 4 {
-		t.Errorf("expected all 4 icons (Delete, Timeout, Ban, Mute TTS) for YouTube row when OAuth is connected, got %d", len(ytAuthBox.Objects))
+	if ok, msg := lv.canModeratePlatform("youtube"); !ok || msg != "" {
+		t.Errorf("expected authenticated YouTube moderation enabled, got ok=%v msg=%q", ok, msg)
 	}
+
+	// Verify newest-first history aggregation merges in-memory feed entries for matching chatter.
+	lv.PushInMemoryEntry(eventlog.Entry{
+		ID:          "yt-msg-older",
+		CreatedAt:   time.Now().Add(-2 * time.Minute),
+		Platform:    "youtube",
+		UserID:      "uc_yt_123",
+		UserName:    "noisy_chatter",
+		DisplayName: "NoisyChatter",
+		Kind:        "chat",
+		RawText:     "Earlier message",
+	})
+	hist := lv.loadRecentUserEntries(ytEntry, 15)
+	if len(hist) < 2 {
+		t.Fatalf("expected at least 2 recent entries for noisy_chatter, got %d", len(hist))
+	}
+
+	// Open Chatter Moderation modal and verify clean dismissal.
+	dlg := lv.openUserModerationModal(ytEntry)
+	if dlg == nil {
+		t.Fatal("expected non-nil Chatter Moderation dialog")
+	}
+	dlg.Hide()
 }
 
 func TestLogsViewCoalescedLiveRenderAndTabDeferral(t *testing.T) {

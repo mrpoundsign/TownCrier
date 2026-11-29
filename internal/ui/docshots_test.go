@@ -14,6 +14,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/bot"
@@ -23,6 +24,9 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/platform/kick"
+	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
+	"github.com/mrpoundsign/TownCrier/pkg/platform/youtube"
 	"github.com/mrpoundsign/TownCrier/pkg/queue"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
@@ -589,6 +593,139 @@ func seedDocShotsEvents(t *testing.T, sqlStore *eventlog.SQLiteBackend) {
 
 	entries := []*eventlog.Entry{
 		{
+			ID:            "doc-ev-14",
+			SessionID:     sessRow.ID,
+			CreatedAt:     now.Add(-7 * time.Minute),
+			UpdatedAt:     now.Add(-7 * time.Minute),
+			Platform:      "twitch",
+			Channel:       "#pixelstreamer",
+			Kind:          "chat",
+			UserID:        "u-alex",
+			UserName:      "therealpixelknight_ttv",
+			DisplayName:   "TheRealPixelKnight_TTV",
+			Roles:         []string{"subscriber"},
+			RawText:       "Let's gooo! First try on Phase 3!",
+			VoiceID:       "af_bella",
+			Speed:         1.05,
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "doc-ev-15",
+			SessionID:     sessRow.ID,
+			CreatedAt:     now.Add(-5*time.Minute - 15*time.Second),
+			UpdatedAt:     now.Add(-5*time.Minute - 15*time.Second),
+			Platform:      "twitch",
+			Channel:       "#pixelstreamer",
+			Kind:          "chat",
+			UserID:        "u-alex",
+			UserName:      "therealpixelknight_ttv",
+			DisplayName:   "TheRealPixelKnight_TTV",
+			Roles:         []string{"subscriber"},
+			RawText:       "Audio ducking kicked in right on cue, sounds super clean.",
+			VoiceID:       "af_bella",
+			Speed:         1.05,
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "doc-ev-9",
+			SessionID:     sessRow.ID,
+			CreatedAt:     now.Add(-6*time.Minute - 30*time.Second),
+			UpdatedAt:     now.Add(-6*time.Minute - 30*time.Second),
+			Platform:      "twitch",
+			Channel:       "#pixelstreamer",
+			Kind:          "cheer",
+			IsPaidOrEvent: true,
+			UserID:        "u-haru",
+			UserName:      "haru_synth",
+			DisplayName:   "HaruSynth",
+			Roles:         []string{"subscriber"},
+			RawText:       "Cheer500 Hype for the final stage attempt!",
+			Amount:        500,
+			Currency:      "Bits",
+			VoiceID:       "supertonic:m1",
+			Speed:         1.0,
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "doc-ev-10",
+			SessionID:     sessRow.ID,
+			CreatedAt:     now.Add(-6 * time.Minute),
+			UpdatedAt:     now.Add(-6 * time.Minute),
+			Platform:      "youtube",
+			Channel:       "@PixelStreamer",
+			Kind:          "follow",
+			IsPaidOrEvent: true,
+			UserID:        "u-lena",
+			UserName:      "lena_r",
+			DisplayName:   "LenaR",
+			RawText:       "New channel member joined!",
+			VoiceID:       "af_bella",
+			Speed:         1.0,
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "doc-ev-11",
+			SessionID:     sessRow.ID,
+			CreatedAt:     now.Add(-5*time.Minute - 30*time.Second),
+			UpdatedAt:     now.Add(-5*time.Minute - 30*time.Second),
+			Platform:      "kick",
+			Channel:       "pixelstreamer",
+			Kind:          "chat",
+			UserID:        "u-tomas",
+			UserName:      "tomas_fps",
+			DisplayName:   "TomasFPS",
+			RawText:       "Subtitles look super clean at 100% scale.",
+			VoiceID:       "supertonic:m3",
+			Speed:         1.0,
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "doc-ev-12",
+			SessionID:     sessRow.ID,
+			CreatedAt:     now.Add(-5 * time.Minute),
+			UpdatedAt:     now.Add(-5 * time.Minute),
+			Platform:      "tiktok",
+			Channel:       "@pixelstreamer",
+			Kind:          "chat",
+			UserID:        "u-aria",
+			UserName:      "aria_ch",
+			DisplayName:   "AriaCH",
+			RawText:       "Love the dual EN/ES captions on stream!",
+			VoiceID:       "supertonic:f3",
+			Speed:         1.0,
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "doc-ev-13",
+			SessionID:     sessRow.ID,
+			CreatedAt:     now.Add(-4*time.Minute - 30*time.Second),
+			UpdatedAt:     now.Add(-4*time.Minute - 30*time.Second),
+			Platform:      "twitch",
+			Channel:       "#pixelstreamer",
+			Kind:          "chat",
+			UserID:        "u-kairo",
+			UserName:      "kairo_vfx",
+			DisplayName:   "KairoVFX",
+			RawText:       "Check out my promo link for free followers!",
+			VoiceID:       "",
+			Speed:         1.0,
+			PassedFilters: false,
+			Spoken:        false,
+			Outcome:       eventlog.OutcomeDroppedReadRules,
+		},
+		{
 			ID:            "doc-ev-1",
 			SessionID:     sessRow.ID,
 			CreatedAt:     now.Add(-4 * time.Minute),
@@ -809,8 +946,41 @@ func newDocShotsFixture(t *testing.T) *docShotsFixture {
 	}, sqlStore)
 	logMgr.SetEnabled(true)
 
-	session := app.NewSession(cfg, secrets.NewMemoryStore(), store)
+	secretStore := secrets.NewMemoryStore()
+	_ = secretStore.Set(twitch.SecretTwitchUserID, "123456")
+	_ = secretStore.Set(twitch.SecretTwitchUserLogin, "pixelstreamer")
+	_ = secretStore.Set(twitch.SecretTwitchDisplayName, "PixelStreamer")
+
+	session := app.NewSession(cfg, secretStore, store)
 	session.SetEventLogger(logMgr)
+	if session.TwitchOAuth() != nil {
+		_ = session.TwitchOAuth().SaveTokens(&twitch.TokenResponse{
+			AccessToken:  "docshot-twitch-token",
+			RefreshToken: "docshot-twitch-refresh",
+			ExpiresIn:    86400,
+			Scope:        twitch.DefaultTwitchScopes,
+		})
+	}
+	if session.YouTubeOAuth() != nil {
+		_ = session.YouTubeOAuth().SaveToken(&youtube.TokenData{
+			AccessToken:   "docshot-youtube-token",
+			RefreshToken:  "docshot-youtube-refresh",
+			ExpiresAt:     time.Now().Add(24 * time.Hour),
+			ChannelID:     "UCpixelstreamer",
+			ChannelTitle:  "PixelStreamer",
+			ChannelHandle: "@PixelStreamer",
+		})
+	}
+	if session.KickOAuth() != nil {
+		_ = session.KickOAuth().SaveToken(&kick.TokenData{
+			AccessToken:       "docshot-kick-token",
+			RefreshToken:      "docshot-kick-refresh",
+			ExpiresAt:         time.Now().Add(24 * time.Hour),
+			BroadcasterUserID: 424242,
+			Slug:              "pixelstreamer",
+			Username:          "PixelStreamer",
+		})
+	}
 
 	kokoroDir := filepath.Join(tmpDir, "models", "kokoro")
 	sttDir := filepath.Join(tmpDir, "models", "stt")
@@ -839,10 +1009,16 @@ func newDocShotsFixture(t *testing.T) *docShotsFixture {
 			{ID: "mock-headset", Name: "SteelSeries Arctis Mic", IsDefault: false},
 		}, nil
 	})
+	mw.settingsTab.SetNetworkInterfaceEnumerator(func() []ws.NetworkInterface {
+		return nil
+	})
 	mw.settingsTab.SetModelDir(kokoroDir)
 	mw.settingsTab.SetSTTModelDir(sttDir)
 	mw.settingsTab.refreshDeviceList()
 	mw.settingsTab.refreshCaptureDeviceList()
+	mw.settingsTab.refreshListenSelectOptions()
+	mw.settingsTab.refreshOverlayHostSelectOptions()
+	mw.settingsTab.refreshWSStatusLabel()
 	mw.settingsTab.refreshVoiceSubtitleModelStatus()
 	if mw.settingsTab.syncTTSControls != nil {
 		mw.settingsTab.syncTTSControls()
@@ -856,7 +1032,7 @@ func newDocShotsFixture(t *testing.T) *docShotsFixture {
 	mw.updatePlatformBadge("kick", "connected", "pixelstreamer")
 
 	mw.dashboardTab.updateCurrentlySpeaking(&queue.Item{
-		Event:   &chat.Event{UserName: "TheRealPixelKnight_TTV", Platform: "twitch"},
+		Event:   &chat.Event{ID: "doc-ev-8", UserName: "TheRealPixelKnight_TTV", Platform: "twitch"},
 		Text:    "That boss fight comeback was unreal!",
 		VoiceID: "af_bella",
 		Speed:   1.05,
@@ -909,6 +1085,9 @@ func newDocShotsFixture(t *testing.T) *docShotsFixture {
 	}
 
 	// Seed Voice Subtitles preview
+	if mw.settingsTab != nil && mw.settingsTab.vsTestPhraseEntry != nil {
+		mw.settingsTab.vsTestPhraseEntry.SetText("Let's try that boss phase one more time!")
+	}
 	mw.settingsTab.SyncVoiceSubtitlePreview(ws.SubtitleEvent{
 		Kind:         "subtitle",
 		Timestamp:    now,
@@ -983,9 +1162,36 @@ func TestGenerateDocShots(t *testing.T) {
 		captureWindowPNG(t, fix.mw.Window, filepath.Join(outDir, filename))
 	}
 
-	// 1. Dashboard
+	// 1. Dashboard & Chatter Moderation Modal
 	fix.mw.SelectTab(TabIndexDashboard)
 	shot("dashboard.png")
+
+	if fix.mw.dashboardTab != nil && fix.mw.dashboardTab.logView != nil {
+		dlg := fix.mw.dashboardTab.logView.openUserModerationModal(eventlog.Entry{
+			ID:            "doc-ev-8",
+			CreatedAt:     time.Now().Add(-10 * time.Second),
+			Platform:      "twitch",
+			Channel:       "#pixelstreamer",
+			Kind:          "chat",
+			UserID:        "u-alex",
+			UserName:      "therealpixelknight_ttv",
+			DisplayName:   "TheRealPixelKnight_TTV",
+			Roles:         []string{"subscriber"},
+			RawText:       "That boss fight comeback was unreal!",
+			VoiceID:       "af_bella",
+			Speed:         1.05,
+			PassedFilters: true,
+			Outcome:       eventlog.OutcomeQueued,
+		})
+		shot("viewer-mod-modal.png")
+		if dlg != nil {
+			dlg.Hide()
+		}
+		for _, ov := range fix.mw.Window.Canvas().Overlays().List() {
+			ov.Hide()
+			fix.mw.Window.Canvas().Overlays().Remove(ov)
+		}
+	}
 
 	// 2. Viewers
 	fix.mw.SelectTab(TabIndexViewers)
@@ -1002,14 +1208,22 @@ func TestGenerateDocShots(t *testing.T) {
 		shot("logs-search.png")
 	}
 
-	// 5. Live Log Pop-Out Window
+	// 5. Live Log Pop-Out Window (ensure Twitch OAuth stays active during capture, then reset for Twitch onboarding shot)
 	if fix.mw.chatLogsTab != nil && len(fix.session.Config().Logging.LiveLogs) > 0 {
 		popWin := fix.mw.chatLogsTab.OpenLiveLogWindow(fix.session.Config().Logging.LiveLogs[0])
 		if popWin != nil {
-			popWin.Resize(fyne.NewSize(860, 540))
+			popWin.Resize(fyne.NewSize(860, 514))
 			captureWindowPNG(t, popWin, filepath.Join(outDir, "live-popout.png"))
 			popWin.Close()
 		}
+	}
+
+	// Reset Twitch OAuth before Settings -> Twitch screenshot so onboarding state stays representative.
+	if fix.session.TwitchOAuth() != nil {
+		_ = fix.session.TwitchOAuth().ClearTokens()
+	}
+	if fix.mw.settingsTab != nil && fix.mw.settingsTab.twitchTab != nil {
+		fix.mw.settingsTab.twitchTab.syncOAuthState()
 	}
 
 	// 6-10. Bot Automation (all 5 sub-tabs)
@@ -1099,7 +1313,9 @@ func TestGenerateDocShots(t *testing.T) {
 	// 21. Template Help Modal over Settings -> Twitch
 	selectSettingsItem(st.twitchSettingsItem, nil, -1)
 	flushUIAndRefresh(fix.mw.Window)
-	marker := newTemplateHelpMarker(fix.mw.Window, "resub", "Twitch Resub", EventTemplateVars("twitch", "resub"), fix.mw.SetStatus, nil)
+	sampleEntry := widget.NewEntry()
+	sampleEntry.SetText("{user} just resubscribed for {months} months! {message}")
+	marker := newTemplateHelpMarker(fix.mw.Window, "resub", "Twitch Resub", EventTemplateVars("twitch", "resub"), fix.mw.SetStatus, sampleEntry)
 	marker.showDialog()
 	shot("template-help-modal.png")
 	for _, ov := range fix.mw.Window.Canvas().Overlays().List() {
