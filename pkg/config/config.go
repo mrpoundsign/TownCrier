@@ -323,6 +323,7 @@ type WebSocketConfig struct {
 	OverlayStyleJSON        string                        `json:"overlay_style_json,omitempty"`        // Visual style designer state JSON
 	PluginOverlayStyles     map[string]PluginOverlayStyle `json:"plugin_overlay_styles,omitempty"`     // Per-plugin-widget styles keyed by "<plugin_uuid>:<widget_id>"
 	Host                    string                        `json:"host"`
+	OverlayHost             string                        `json:"overlay_host,omitempty"` // Preferred host/IP for generated OBS overlay URLs (empty = auto)
 	Port                    int                           `json:"port"`
 	AuthToken               string                        `json:"auth_token,omitempty"`
 }
@@ -2429,7 +2430,10 @@ func migrate(cfg *Config) error {
 	}
 	if strings.TrimSpace(cfg.WebSocket.Host) == "" {
 		cfg.WebSocket.Host = DefaultWebSocketHost
+	} else {
+		cfg.WebSocket.Host = strings.TrimSpace(cfg.WebSocket.Host)
 	}
+	cfg.WebSocket.OverlayHost = strings.TrimSpace(cfg.WebSocket.OverlayHost)
 	if cfg.WebSocket.Port <= 0 || cfg.WebSocket.Port > 65535 {
 		cfg.WebSocket.Port = DefaultWebSocketPort
 	}

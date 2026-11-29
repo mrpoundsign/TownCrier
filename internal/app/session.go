@@ -1988,7 +1988,7 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 		return
 	}
 
-	host := strings.TrimSpace(cfg.WebSocket.Host)
+	host := ws.NormalizeHost(cfg.WebSocket.Host)
 	if host == "" {
 		host = config.DefaultWebSocketHost
 	}
@@ -1999,61 +1999,71 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 	if testing.Testing() && (cfg.WebSocket.Port == 0 || cfg.WebSocket.Port == config.DefaultWebSocketPort) {
 		port = 0
 	}
-	wantAddr := fmt.Sprintf("%s:%d", host, port)
 	if s.wsServer.IsRunning() {
-		if (port == 0 && strings.HasPrefix(s.wsServer.Addr(), host+":")) || s.wsServer.Addr() == wantAddr {
+		if s.wsServer.MatchesConfig(host, port) {
 			s.wsServer.BroadcastOverlayReload()
 			return
 		}
 		_ = s.wsServer.Stop()
 	}
 	if err := s.wsServer.Start(host, port, cfg.WebSocket.AuthToken); err != nil {
-		log.Printf("[Session] Warning: failed to start WebSocket control server on %s: %v", wantAddr, err)
+		log.Printf("[Session] Warning: failed to start WebSocket control server on %s: %v", ws.JoinHostPort(host, port), err)
 	}
 }
 
-// OverlayURL constructs an HTTP URL pointing to the local WebSocket/Overlay server for OBS Browser Sources,
-// automatically appending any configured AuthToken and optional query parameters.
-func (s *Session) OverlayURL(path string, query map[string]string) string {
+func (s *Session) wsBindState() (bindHost, prefOverlayHost string, port int, token string, loopbackBound bool) {
 	cfg := s.Config()
-	host := config.DefaultWebSocketHost
-	port := config.DefaultWebSocketPort
-	var token string
+	bindHost = config.DefaultWebSocketHost
+	port = config.DefaultWebSocketPort
 	if cfg != nil {
-		if h := strings.TrimSpace(cfg.WebSocket.Host); h != "" && h != "0.0.0.0" {
-			host = h
+		if h := ws.NormalizeHost(cfg.WebSocket.Host); h != "" {
+			bindHost = h
 		}
+		prefOverlayHost = ws.NormalizeHost(cfg.WebSocket.OverlayHost)
 		if cfg.WebSocket.Port > 0 && cfg.WebSocket.Port <= 65535 {
 			port = cfg.WebSocket.Port
 		}
 		token = strings.TrimSpace(cfg.WebSocket.AuthToken)
 	}
+	loopbackBound = true
 	if s.wsServer != nil && s.wsServer.IsRunning() {
-		if addr := s.wsServer.Addr(); addr != "" {
-			if after, ok := strings.CutPrefix(addr, "0.0.0.0:"); ok {
-				addr = "127.0.0.1:" + after
-			}
-			u := &url.URL{
-				Scheme: "http",
-				Host:   addr,
-				Path:   path,
-			}
-			vals := url.Values{}
-			for k, v := range query {
-				if strings.TrimSpace(v) != "" {
-					vals.Set(k, v)
-				}
-			}
-			if token != "" {
-				vals.Set("token", token)
-			}
-			u.RawQuery = vals.Encode()
-			return u.String()
+		if bh := s.wsServer.BindHost(); bh != "" {
+			bindHost = bh
 		}
+		if p := s.wsServer.Port(); p > 0 {
+			port = p
+		}
+		loopbackBound = s.wsServer.IsLoopbackBound()
 	}
+	return bindHost, prefOverlayHost, port, token, loopbackBound
+}
+
+// ReachableOverlayHostsWith returns reachable OBS overlay hosts using the supplied LAN interface list.
+func (s *Session) ReachableOverlayHostsWith(ifaces []ws.NetworkInterface) []ws.OverlayHostOption {
+	bindHost, _, _, _, loopbackBound := s.wsBindState()
+	return ws.ReachableOverlayHosts(bindHost, loopbackBound, ifaces)
+}
+
+// ReachableOverlayHosts returns the ordered list of reachable hosts for OBS overlay URLs.
+func (s *Session) ReachableOverlayHosts() []ws.OverlayHostOption {
+	return s.ReachableOverlayHostsWith(ws.ListLANInterfaces())
+}
+
+// ResolveOverlayHostWith resolves the active OBS overlay host using the supplied LAN interface list.
+func (s *Session) ResolveOverlayHostWith(ifaces []ws.NetworkInterface) ws.OverlayHostOption {
+	bindHost, prefOverlayHost, _, _, loopbackBound := s.wsBindState()
+	return ws.ResolveOverlayHost(bindHost, prefOverlayHost, loopbackBound, ifaces)
+}
+
+// ResolveOverlayHost resolves the active host option used for generated OBS overlay URLs.
+func (s *Session) ResolveOverlayHost() ws.OverlayHostOption {
+	return s.ResolveOverlayHostWith(ws.ListLANInterfaces())
+}
+
+func buildOverlayURL(host string, port int, token, path string, query map[string]string) string {
 	u := &url.URL{
 		Scheme: "http",
-		Host:   fmt.Sprintf("%s:%d", host, port),
+		Host:   ws.JoinHostPort(host, port),
 		Path:   path,
 	}
 	vals := url.Values{}
@@ -2067,6 +2077,24 @@ func (s *Session) OverlayURL(path string, query map[string]string) string {
 	}
 	u.RawQuery = vals.Encode()
 	return u.String()
+}
+
+// OverlayURL constructs an HTTP URL pointing to the local WebSocket/Overlay server for OBS Browser Sources,
+// automatically appending any configured AuthToken and optional query parameters.
+func (s *Session) OverlayURL(path string, query map[string]string) string {
+	_, _, port, token, _ := s.wsBindState()
+	opt := s.ResolveOverlayHost()
+	return buildOverlayURL(opt.Host, port, token, path, query)
+}
+
+// LocalOverlayURL constructs an HTTP URL preferring 127.0.0.1 for local browser tools (e.g. Style Designer),
+// falling back to OverlayURL if loopback is not bound.
+func (s *Session) LocalOverlayURL(path string, query map[string]string) string {
+	_, _, port, token, loopbackBound := s.wsBindState()
+	if loopbackBound {
+		return buildOverlayURL("127.0.0.1", port, token, path, query)
+	}
+	return s.OverlayURL(path, query)
 }
 
 func (s *Session) resolveOverlayPresetAndFilter(_ context.Context, presetID string, limit int) (config.LiveLogPreset, bool, eventlog.QueryFilter) {

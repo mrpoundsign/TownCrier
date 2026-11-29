@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -880,6 +882,94 @@ func TestOverlayEmoteAndCheermoteSupport(t *testing.T) {
 	_ = resSnap.Body.Close()
 	if len(snap.Entries) == 0 || len(snap.Entries[0].Emotes) != 1 || snap.Entries[0].Emotes[0].Bits != 100 || snap.Entries[0].Emotes[0].Color != "#9c3ee8" {
 		t.Fatalf("expected cheermote metadata in /api/overlay/chat response, got %+v", snap.Entries)
+	}
+}
+
+func TestServerWildcardBindAddrAndLoopbackReachability(t *testing.T) {
+	ctrl := &mockController{mode: "always", volume: 1.0}
+	srv := NewServer(ctrl)
+	if err := srv.Start("0.0.0.0", 0, ""); err != nil {
+		t.Fatalf("Start(0.0.0.0) failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	port := srv.Port()
+	if port <= 0 {
+		t.Fatalf("expected valid port, got %d", port)
+	}
+	wantAddr := fmt.Sprintf("0.0.0.0:%d", port)
+	if got := srv.Addr(); got != wantAddr {
+		t.Fatalf("expected Addr()=%q, got %q", wantAddr, got)
+	}
+	if !srv.MatchesConfig("0.0.0.0", port) {
+		t.Fatal("expected MatchesConfig(0.0.0.0, port) to be true")
+	}
+	if !srv.MatchesConfig("0.0.0.0", 0) {
+		t.Fatal("expected MatchesConfig(0.0.0.0, 0) to be true")
+	}
+	if !srv.IsLoopbackBound() {
+		t.Fatal("expected IsLoopbackBound() to be true for 0.0.0.0")
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	res, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/status", port))
+	if err != nil {
+		t.Fatalf("GET http://127.0.0.1:%d/api/status failed: %v", port, err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on loopback /api/status, got %d", res.StatusCode)
+	}
+}
+
+func TestServerLastErrorRecordedAndCleared(t *testing.T) {
+	ctrl := &mockController{mode: "always", volume: 1.0}
+	srv := NewServer(ctrl)
+
+	if err := srv.Start("203.0.113.1", 0, ""); err == nil {
+		_ = srv.Stop()
+		t.Fatal("expected Start on unassignable TEST-NET-3 IP 203.0.113.1 to fail")
+	}
+	if srv.LastError() == "" {
+		t.Fatal("expected LastError() to be non-empty after failed Start")
+	}
+	if srv.IsRunning() {
+		t.Fatal("expected IsRunning() to be false after failed Start")
+	}
+
+	if err := srv.Start("127.0.0.1", 0, ""); err != nil {
+		t.Fatalf("recovery Start(127.0.0.1) failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+	if srv.LastError() != "" {
+		t.Fatalf("expected LastError() to clear after successful Start, got %q", srv.LastError())
+	}
+}
+
+func TestWithLoopbackOnly(t *testing.T) {
+	srv := NewServer(&mockController{mode: "always", volume: 1.0})
+	handler := srv.withLoopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, addr := range []string{"127.0.0.1:54321", "[::1]:54321"} {
+		req := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+		req.RemoteAddr = addr
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for loopback %q, got %d", addr, rec.Code)
+		}
+	}
+
+	for _, addr := range []string{"192.168.1.99:54321", ""} {
+		req := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+		req.RemoteAddr = addr
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for non-loopback %q, got %d", addr, rec.Code)
+		}
 	}
 }
 

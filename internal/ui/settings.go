@@ -30,6 +30,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/internal/poundcontrol"
 	"github.com/mrpoundsign/TownCrier/internal/streamdeck"
+	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
@@ -174,6 +175,21 @@ type SettingsView struct {
 	wsTokenEntry                      *ScrollPassEntry
 	wsStatusDot                       *canvas.Image
 	wsStatusLabel                     *widget.Label
+	wsRevealLANIPs                    bool
+	wsLANIfaces                       []ws.NetworkInterface
+	wsIfaceEnumerator                 func() []ws.NetworkInterface
+	wsOverlayHostBar                  *fyne.Container
+	wsOverlayHostSelect               *widget.Select
+	wsOverlayHostMap                  map[string]ws.OverlayHostOption
+	wsOverlayCustomEntry              *ScrollPassEntry
+	wsOverlayCustomRow                *fyne.Container
+	wsRevealOverlayBtn                *widget.Button
+	wsListenSelect                    *widget.Select
+	wsListenMap                       map[string]string
+	wsCustomHostRow                   *fyne.Container
+	wsRevealNetBtn                    *widget.Button
+	wsApplyNetBtn                     *widget.Button
+	wsLANAuthWarnRow                  *fyne.Container
 	streamDeckInstallBtn              *widget.Button
 	streamDeckStatusLabel             *widget.Label
 	streamDeckPluginsDir              string
@@ -456,6 +472,14 @@ func (v *SettingsView) SetDeviceEnumerator(fn func() ([]audio.DeviceInfo, error)
 // SetCaptureDeviceEnumerator overrides the microphone capture device enumeration function (useful for tests or mocking).
 func (v *SettingsView) SetCaptureDeviceEnumerator(fn func() ([]audio.DeviceInfo, error)) {
 	v.captureDeviceEnum = fn
+}
+
+// SetNetworkInterfaceEnumerator overrides LAN interface discovery (useful for deterministic UI tests).
+func (v *SettingsView) SetNetworkInterfaceEnumerator(fn func() []ws.NetworkInterface) {
+	v.mu.Lock()
+	v.wsIfaceEnumerator = fn
+	v.wsLANIfaces = nil
+	v.mu.Unlock()
 }
 
 // SetModelDir overrides the base TTS model directory (useful for tests or custom model paths).
@@ -1071,6 +1095,13 @@ func (v *SettingsView) SyncFromConfig() {
 	if v.wsTokenEntry != nil {
 		v.wsTokenEntry.SetText(v.cfg.WebSocket.AuthToken)
 	}
+	if v.wsOverlayCustomEntry != nil {
+		v.wsOverlayCustomEntry.SetText(v.cfg.WebSocket.OverlayHost)
+	}
+	v.listLANInterfaces(true)
+	v.refreshListenSelectOptions()
+	v.refreshOverlayHostSelectOptions()
+	v.refreshWSStatusLabel()
 	if v.checkUpdatesCheck != nil {
 		v.checkUpdatesCheck.SetChecked(v.cfg.Update.CheckOnStartup)
 	}
@@ -1832,26 +1863,70 @@ func (v *SettingsView) buildTTSOutputModeCard() *SectionCard {
 	return NewSectionCard("TTS Output Mode & Auto-AFK", "Control when chat is spoken aloud vs. alerted with a chime while at your computer", cardContent)
 }
 
-func (v *SettingsView) overlayURL(path string, query map[string]string) string {
-	if v.session != nil {
-		return v.session.OverlayURL(path, query)
+func (v *SettingsView) listLANInterfaces(refresh bool) []ws.NetworkInterface {
+	v.mu.Lock()
+	enumFn := v.wsIfaceEnumerator
+	cached := v.wsLANIfaces
+	v.mu.Unlock()
+
+	if !refresh && cached != nil {
+		return cached
 	}
+	var ifaces []ws.NetworkInterface
+	if enumFn != nil {
+		ifaces = append([]ws.NetworkInterface(nil), enumFn()...)
+	} else {
+		ifaces = ws.ListLANInterfaces()
+	}
+	ws.SortNetworkInterfaces(ifaces)
+	v.mu.Lock()
+	v.wsLANIfaces = ifaces
+	v.mu.Unlock()
+	return ifaces
+}
+
+func (v *SettingsView) wsBindConfigState() (bindHost, prefOverlayHost string, port int, token string, loopbackBound bool) {
 	cfg := v.currentConfig()
-	host := config.DefaultWebSocketHost
-	port := config.DefaultWebSocketPort
-	var token string
+	bindHost = config.DefaultWebSocketHost
+	port = config.DefaultWebSocketPort
 	if cfg != nil {
-		if h := strings.TrimSpace(cfg.WebSocket.Host); h != "" && h != "0.0.0.0" {
-			host = h
+		if h := ws.NormalizeHost(cfg.WebSocket.Host); h != "" {
+			bindHost = h
 		}
+		prefOverlayHost = ws.NormalizeHost(cfg.WebSocket.OverlayHost)
 		if cfg.WebSocket.Port > 0 && cfg.WebSocket.Port <= 65535 {
 			port = cfg.WebSocket.Port
 		}
 		token = strings.TrimSpace(cfg.WebSocket.AuthToken)
 	}
+	loopbackBound = true
+	if v.session != nil && v.session.WSServer() != nil && v.session.WSServer().IsRunning() {
+		srv := v.session.WSServer()
+		if bh := srv.BindHost(); bh != "" {
+			bindHost = bh
+		}
+		if p := srv.Port(); p > 0 {
+			port = p
+		}
+		loopbackBound = srv.IsLoopbackBound()
+	}
+	return bindHost, prefOverlayHost, port, token, loopbackBound
+}
+
+func (v *SettingsView) reachableOverlayHosts() []ws.OverlayHostOption {
+	bindHost, _, _, _, loopbackBound := v.wsBindConfigState()
+	return ws.ReachableOverlayHosts(bindHost, loopbackBound, v.listLANInterfaces(false))
+}
+
+func (v *SettingsView) resolvedOverlayHost() ws.OverlayHostOption {
+	bindHost, prefOverlayHost, _, _, loopbackBound := v.wsBindConfigState()
+	return ws.ResolveOverlayHost(bindHost, prefOverlayHost, loopbackBound, v.listLANInterfaces(false))
+}
+
+func (v *SettingsView) buildURLWithHost(host string, port int, token, path string, query map[string]string) string {
 	u := &url.URL{
 		Scheme: "http",
-		Host:   fmt.Sprintf("%s:%d", host, port),
+		Host:   ws.JoinHostPort(host, port),
 		Path:   path,
 	}
 	vals := url.Values{}
@@ -1867,19 +1942,216 @@ func (v *SettingsView) overlayURL(path string, query map[string]string) string {
 	return u.String()
 }
 
+func (v *SettingsView) overlayURL(path string, query map[string]string) string {
+	_, _, port, token, _ := v.wsBindConfigState()
+	opt := v.resolvedOverlayHost()
+	return v.buildURLWithHost(opt.Host, port, token, path, query)
+}
+
+func (v *SettingsView) localOverlayURL(path string, query map[string]string) string {
+	_, _, port, token, loopbackBound := v.wsBindConfigState()
+	if loopbackBound {
+		return v.buildURLWithHost("127.0.0.1", port, token, path, query)
+	}
+	return v.overlayURL(path, query)
+}
+
+func (v *SettingsView) displayOverlayURL(rawURL string) string {
+	return ws.FormatMaskedURL(rawURL, v.resolvedOverlayHost().Label, v.wsRevealLANIPs)
+}
+
+func formatUniqueOptionLabel(opt ws.OverlayHostOption, revealIP bool, used map[string]int) string {
+	label := ws.FormatOptionLabel(opt, revealIP)
+	if opt.IsLoopback || revealIP {
+		used[label]++
+		return label
+	}
+	if used[label] == 0 {
+		used[label] = 1
+		return label
+	}
+	used[label]++
+	if before, ok := strings.CutSuffix(label, " (LAN)"); ok {
+		return fmt.Sprintf("%s #%d (LAN)", before, used[label])
+	}
+	return fmt.Sprintf("%s #%d", label, used[label])
+}
+
+func (v *SettingsView) syncRevealButtons() {
+	label := "Show LAN IPs"
+	icon := theme.VisibilityIcon()
+	if v.wsRevealLANIPs {
+		label = "Hide LAN IPs"
+		icon = theme.VisibilityOffIcon()
+	}
+	for _, btn := range []*widget.Button{v.wsRevealOverlayBtn, v.wsRevealNetBtn} {
+		if btn != nil {
+			btn.SetText(label)
+			btn.SetIcon(icon)
+		}
+	}
+	if v.wsHostEntry != nil {
+		txt := strings.TrimSpace(v.wsHostEntry.Text)
+		v.wsHostEntry.Password = !v.wsRevealLANIPs && txt != "" && !ws.IsLoopbackHost(txt) && !ws.IsWildcardHost(txt)
+		v.wsHostEntry.Refresh()
+	}
+	if v.wsOverlayCustomEntry != nil {
+		txt := strings.TrimSpace(v.wsOverlayCustomEntry.Text)
+		v.wsOverlayCustomEntry.Password = !v.wsRevealLANIPs && txt != "" && !ws.IsLoopbackHost(txt)
+		v.wsOverlayCustomEntry.Refresh()
+	}
+}
+
+func (v *SettingsView) toggleRevealLANIPs() {
+	v.wsRevealLANIPs = !v.wsRevealLANIPs
+	v.syncRevealButtons()
+	v.refreshListenSelectOptions()
+	v.refreshOverlayHostSelectOptions()
+	v.refreshWSStatusLabel()
+}
+
+func (v *SettingsView) refreshListenSelectOptions() {
+	if v.wsListenSelect == nil {
+		return
+	}
+	cfg := v.currentConfig()
+	curHost := config.DefaultWebSocketHost
+	if cfg != nil {
+		if h := ws.NormalizeHost(cfg.WebSocket.Host); h != "" {
+			curHost = h
+		}
+	}
+
+	ifaces := v.listLANInterfaces(false)
+	optMap := make(map[string]string, len(ifaces)+3)
+	options := make([]string, 0, len(ifaces)+3)
+	used := make(map[string]int)
+
+	localLabel := "Localhost only (127.0.0.1)"
+	options = append(options, localLabel)
+	optMap[localLabel] = "127.0.0.1"
+
+	selectedLabel := ""
+	if ws.IsLoopbackHost(curHost) && (curHost == "127.0.0.1" || strings.EqualFold(curHost, "localhost")) {
+		selectedLabel = localLabel
+	}
+
+	for _, iface := range ifaces {
+		opt := ws.OverlayHostOption{Host: iface.IP, Label: iface.Name, IsPrimary: iface.IsPrimary}
+		lbl := formatUniqueOptionLabel(opt, v.wsRevealLANIPs, used)
+		options = append(options, lbl)
+		optMap[lbl] = iface.IP
+		if strings.EqualFold(curHost, iface.IP) {
+			selectedLabel = lbl
+		}
+	}
+
+	allLabel := "All interfaces (0.0.0.0)"
+	options = append(options, allLabel)
+	optMap[allLabel] = "0.0.0.0"
+	if ws.IsWildcardHost(curHost) && (curHost == "0.0.0.0" || curHost == "*") {
+		selectedLabel = allLabel
+	}
+
+	customLabel := "Custom..."
+	options = append(options, customLabel)
+	optMap[customLabel] = "__custom__"
+	if selectedLabel == "" {
+		selectedLabel = customLabel
+	}
+
+	v.mu.Lock()
+	v.wsListenMap = optMap
+	v.mu.Unlock()
+
+	prevInit := v.initializing
+	v.initializing = true
+	v.wsListenSelect.Options = options
+	v.wsListenSelect.SetSelected(selectedLabel)
+	v.initializing = prevInit
+	v.wsListenSelect.Refresh()
+
+	if v.wsCustomHostRow != nil {
+		if selectedLabel == customLabel {
+			v.wsCustomHostRow.Show()
+		} else {
+			v.wsCustomHostRow.Hide()
+		}
+	}
+}
+
+func (v *SettingsView) refreshOverlayHostSelectOptions() {
+	if v.wsOverlayHostSelect == nil {
+		return
+	}
+	cfg := v.currentConfig()
+	prefHost := ""
+	if cfg != nil {
+		prefHost = ws.NormalizeHost(cfg.WebSocket.OverlayHost)
+	}
+
+	reachable := v.reachableOverlayHosts()
+	optMap := make(map[string]ws.OverlayHostOption, len(reachable)+2)
+	options := make([]string, 0, len(reachable)+2)
+	used := make(map[string]int)
+
+	selectedLabel := ""
+	for _, opt := range reachable {
+		lbl := formatUniqueOptionLabel(opt, v.wsRevealLANIPs, used)
+		options = append(options, lbl)
+		optMap[lbl] = opt
+		if prefHost != "" && strings.EqualFold(prefHost, opt.Host) {
+			selectedLabel = lbl
+		}
+	}
+
+	customLabel := "Custom..."
+	options = append(options, customLabel)
+	optMap[customLabel] = ws.OverlayHostOption{Host: "__custom__", Label: "Custom LAN", IsCustom: true}
+
+	if selectedLabel == "" {
+		if prefHost != "" && !ws.IsWildcardHost(prefHost) && !ws.IsLoopbackHost(v.resolvedOverlayHost().Host) {
+			selectedLabel = customLabel
+		} else if len(options) > 0 {
+			selectedLabel = options[0]
+		}
+	}
+
+	v.mu.Lock()
+	v.wsOverlayHostMap = optMap
+	v.mu.Unlock()
+
+	prevInit := v.initializing
+	v.initializing = true
+	v.wsOverlayHostSelect.Options = options
+	if selectedLabel != "" {
+		v.wsOverlayHostSelect.SetSelected(selectedLabel)
+	}
+	v.initializing = prevInit
+	v.wsOverlayHostSelect.Refresh()
+
+	if v.wsOverlayCustomRow != nil {
+		if selectedLabel == customLabel && v.wsOverlayHostBar != nil && v.wsOverlayHostBar.Visible() {
+			v.wsOverlayCustomRow.Show()
+		} else {
+			v.wsOverlayCustomRow.Hide()
+		}
+	}
+}
+
 func (v *SettingsView) openOverlayDesignerTab(tab string) {
 	var q map[string]string
 	if strings.TrimSpace(tab) != "" {
 		q = map[string]string{"tab": strings.TrimSpace(tab)}
 	}
-	targetURL := v.overlayURL("/overlay/designer", q)
+	targetURL := v.localOverlayURL("/overlay/designer", q)
 	if parsed, err := url.Parse(targetURL); err == nil {
 		_ = openExternalURL(parsed)
 	}
 	if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 		app.Clipboard().SetContent(targetURL)
 	}
-	v.setStatus("🎨 Opened OBS Overlay Style Designer: " + targetURL)
+	v.setStatus("🎨 Opened OBS Overlay Style Designer: " + v.displayOverlayURL(targetURL))
 }
 
 func (v *SettingsView) refreshWSStatusLabel() {
@@ -1973,7 +2245,7 @@ func (v *SettingsView) refreshWSStatusLabel() {
 			return
 		}
 		raw := v.overlayURL(path, nil)
-		link.SetText(raw)
+		link.SetText(v.displayOverlayURL(raw))
 		if parsed, err := url.Parse(raw); err == nil {
 			link.SetURL(parsed)
 		}
@@ -1982,6 +2254,44 @@ func (v *SettingsView) refreshWSStatusLabel() {
 	updateOverlayLink(v.wsTTSOverlayLink, "/overlay/tts")
 	updateOverlayLink(v.wsChatOverlayLink, "/overlay/chat")
 	updateOverlayLink(v.wsSubtitlesOverlayLink, "/overlay/subtitles")
+
+	if v.wsOverlayHostBar != nil {
+		reachable := v.reachableOverlayHosts()
+		prefOverlay := ""
+		if cfg != nil {
+			prefOverlay = ws.NormalizeHost(cfg.WebSocket.OverlayHost)
+		}
+		if len(reachable) > 1 || (prefOverlay != "" && !ws.IsLoopbackHost(prefOverlay)) {
+			v.wsOverlayHostBar.Show()
+			if v.wsOverlayCustomRow != nil {
+				if v.wsOverlayHostSelect != nil && v.wsOverlayHostSelect.Selected == "Custom..." {
+					v.wsOverlayCustomRow.Show()
+				} else {
+					v.wsOverlayCustomRow.Hide()
+				}
+			}
+		} else {
+			v.wsOverlayHostBar.Hide()
+			if v.wsOverlayCustomRow != nil {
+				v.wsOverlayCustomRow.Hide()
+			}
+		}
+	}
+	if v.wsLANAuthWarnRow != nil {
+		bindH := config.DefaultWebSocketHost
+		tok := ""
+		if cfg != nil {
+			if h := ws.NormalizeHost(cfg.WebSocket.Host); h != "" {
+				bindH = h
+			}
+			tok = strings.TrimSpace(cfg.WebSocket.AuthToken)
+		}
+		if !ws.IsLoopbackHost(bindH) && tok == "" {
+			v.wsLANAuthWarnRow.Show()
+		} else {
+			v.wsLANAuthWarnRow.Hide()
+		}
+	}
 
 	if v.wsControlCard != nil {
 		v.wsControlCard.Refresh()
@@ -2027,7 +2337,7 @@ func (v *SettingsView) refreshWSStatusLabel() {
 	}
 	featSummary := strings.Join(activeFeatures, ", ")
 
-	host := strings.TrimSpace(cfg.WebSocket.Host)
+	host := ws.NormalizeHost(cfg.WebSocket.Host)
 	if host == "" {
 		host = config.DefaultWebSocketHost
 	}
@@ -2035,13 +2345,79 @@ func (v *SettingsView) refreshWSStatusLabel() {
 	if port <= 0 || port > 65535 {
 		port = config.DefaultWebSocketPort
 	}
-	if v.session != nil && v.session.WSServer() != nil && v.session.WSServer().IsRunning() {
-		addr := v.session.WSServer().Addr()
-		clients := v.session.WSServer().ClientCount()
-		setStatusIndicator(v.wsStatusDot, v.wsStatusLabel, resStatusDotGreen, fmt.Sprintf("Listening on http://%s [%s] (%d WS clients)", addr, featSummary, clients))
-		return
+	if v.session != nil && v.session.WSServer() != nil {
+		srv := v.session.WSServer()
+		if srv.IsRunning() {
+			clients := srv.ClientCount()
+			srvPort := srv.Port()
+			if srvPort <= 0 {
+				srvPort = port
+			}
+			bindHost := srv.BindHost()
+			if bindHost == "" {
+				bindHost = host
+			}
+			var statusMsg string
+			switch {
+			case ws.IsLoopbackHost(bindHost):
+				statusMsg = fmt.Sprintf("Listening on %s [%s] (%d WS clients)", ws.JoinHostPort(bindHost, srvPort), featSummary, clients)
+			case ws.IsWildcardHost(bindHost):
+				if v.wsRevealLANIPs {
+					ifaces := v.listLANInterfaces(false)
+					ips := make([]string, 0, len(ifaces))
+					for _, iface := range ifaces {
+						ips = append(ips, iface.IP)
+					}
+					if len(ips) > 0 {
+						statusMsg = fmt.Sprintf("Listening on all interfaces (port %d · %s) [%s] (%d WS clients)", srvPort, strings.Join(ips, ", "), featSummary, clients)
+					} else {
+						statusMsg = fmt.Sprintf("Listening on all interfaces (port %d · loopback only) [%s] (%d WS clients)", srvPort, featSummary, clients)
+					}
+				} else {
+					statusMsg = fmt.Sprintf("Listening on all interfaces (port %d) [%s] (%d WS clients)", srvPort, featSummary, clients)
+				}
+			default:
+				loopSuffix := ""
+				if srv.IsLoopbackBound() {
+					if v.wsRevealLANIPs {
+						loopSuffix = " (+ 127.0.0.1)"
+					} else {
+						loopSuffix = " (+ localhost)"
+					}
+				}
+				if v.wsRevealLANIPs {
+					statusMsg = fmt.Sprintf("Listening on %s%s [%s] (%d WS clients)", ws.JoinHostPort(bindHost, srvPort), loopSuffix, featSummary, clients)
+				} else {
+					adapterLabel := "LAN"
+					for _, iface := range v.listLANInterfaces(false) {
+						if strings.EqualFold(iface.IP, bindHost) && strings.TrimSpace(iface.Name) != "" {
+							adapterLabel = strings.TrimSpace(iface.Name)
+							break
+						}
+					}
+					statusMsg = fmt.Sprintf("Listening on %s (LAN):%d%s [%s] (%d WS clients)", adapterLabel, srvPort, loopSuffix, featSummary, clients)
+				}
+			}
+			setStatusIndicator(v.wsStatusDot, v.wsStatusLabel, resStatusDotGreen, statusMsg)
+			return
+		}
+		if lastErr := srv.LastError(); lastErr != "" {
+			if !v.wsRevealLANIPs && !ws.IsLoopbackHost(host) && !ws.IsWildcardHost(host) {
+				setStatusIndicator(v.wsStatusDot, v.wsStatusLabel, resStatusDotRed, fmt.Sprintf("Failed to bind LAN interface on port %d (click Show LAN IPs for details)", port))
+			} else {
+				setStatusIndicator(v.wsStatusDot, v.wsStatusLabel, resStatusDotRed, fmt.Sprintf("Failed to listen on %s: %s", ws.JoinHostPort(host, port), lastErr))
+			}
+			return
+		}
 	}
-	setStatusIndicator(v.wsStatusDot, v.wsStatusLabel, resStatusDotGreen, fmt.Sprintf("Configured for http://%s:%d [%s]", host, port, featSummary))
+	switch {
+	case v.wsRevealLANIPs || ws.IsLoopbackHost(host):
+		setStatusIndicator(v.wsStatusDot, v.wsStatusLabel, resStatusDotGreen, fmt.Sprintf("Configured for http://%s [%s]", ws.JoinHostPort(host, port), featSummary))
+	case ws.IsWildcardHost(host):
+		setStatusIndicator(v.wsStatusDot, v.wsStatusLabel, resStatusDotGreen, fmt.Sprintf("Configured for all interfaces (port %d) [%s]", port, featSummary))
+	default:
+		setStatusIndicator(v.wsStatusDot, v.wsStatusLabel, resStatusDotGreen, fmt.Sprintf("Configured for LAN interface (port %d) [%s]", port, featSummary))
+	}
 }
 
 func (v *SettingsView) refreshPluginOverlaysSection() bool {
@@ -2082,7 +2458,7 @@ func (v *SettingsView) refreshPluginOverlaysSection() bool {
 			if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 				app.Clipboard().SetContent(targetURL)
 			}
-			v.setStatus("✓ Copied Plugin Overlay URL: " + targetURL)
+			v.setStatus("✓ Copied Plugin Overlay URL: " + v.displayOverlayURL(targetURL))
 		})
 		copyBtn.Importance = widget.HighImportance
 
@@ -2090,7 +2466,7 @@ func (v *SettingsView) refreshPluginOverlaysSection() bool {
 			v.openOverlayDesignerTab(w.Key)
 		})
 
-		link := widget.NewHyperlink(targetURL, nil)
+		link := widget.NewHyperlink(v.displayOverlayURL(targetURL), nil)
 		if parsed, err := url.Parse(targetURL); err == nil {
 			link.SetURL(parsed)
 		}
@@ -2223,7 +2599,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 			app.Clipboard().SetContent(targetURL)
 		}
-		v.setStatus("✓ Copied OBS Now-Speaking Overlay URL: " + targetURL)
+		v.setStatus("✓ Copied OBS Now-Speaking Overlay URL: " + v.displayOverlayURL(targetURL))
 	})
 	v.wsCopyTTSOverlayBtn.Importance = widget.MediumImportance
 
@@ -2285,7 +2661,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 			app.Clipboard().SetContent(targetURL)
 		}
-		v.setStatus("✓ Copied Unified OBS Canvas Overlay URL: " + targetURL)
+		v.setStatus("✓ Copied Unified OBS Canvas Overlay URL: " + v.displayOverlayURL(targetURL))
 	})
 	v.wsCopyUnifiedBtn.Importance = widget.HighImportance
 
@@ -2395,7 +2771,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 			app.Clipboard().SetContent(targetURL)
 		}
-		v.setStatus("✓ Copied OBS Chat Overlay URL: " + targetURL)
+		v.setStatus("✓ Copied OBS Chat Overlay URL: " + v.displayOverlayURL(targetURL))
 	})
 	v.wsCopyChatOverlayBtn.Importance = widget.MediumImportance
 
@@ -2450,7 +2826,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 			app.Clipboard().SetContent(targetURL)
 		}
-		v.setStatus("✓ Copied OBS Voice Subtitles Overlay URL: " + targetURL)
+		v.setStatus("✓ Copied OBS Voice Subtitles Overlay URL: " + v.displayOverlayURL(targetURL))
 	})
 	v.wsCopySubtitlesOverlayBtn.Importance = widget.MediumImportance
 
@@ -2474,6 +2850,89 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	v.wsPluginOverlaysSection = container.NewVBox()
 	v.wsPluginOverlaysSection.Hide()
 
+	v.wsRevealOverlayBtn = widget.NewButtonWithIcon("Show LAN IPs", theme.VisibilityIcon(), func() {
+		v.toggleRevealLANIPs()
+	})
+	v.wsRevealOverlayBtn.Importance = widget.LowImportance
+
+	v.wsRevealNetBtn = widget.NewButtonWithIcon("Show LAN IPs", theme.VisibilityIcon(), func() {
+		v.toggleRevealLANIPs()
+	})
+	v.wsRevealNetBtn.Importance = widget.LowImportance
+
+	v.wsOverlayCustomEntry = NewScrollPassEntry()
+	v.wsOverlayCustomEntry.SetPlaceHolder("e.g. 192.168.1.42 or gaming-pc.local")
+	if cfg != nil {
+		v.wsOverlayCustomEntry.SetText(cfg.WebSocket.OverlayHost)
+	}
+	applyCustomOverlayBtn := widget.NewButtonWithIcon("Apply", theme.ConfirmIcon(), func() {
+		customHost := ws.NormalizeHost(v.wsOverlayCustomEntry.Text)
+		if customHost == "" || ws.IsWildcardHost(customHost) {
+			v.setStatus("⚠️ Enter a valid hostname or IP for overlay URLs.")
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.OverlayHost = customHost
+		})
+		v.syncRevealButtons()
+		v.refreshOverlayHostSelectOptions()
+		v.refreshWSStatusLabel()
+		if v.wsRevealLANIPs || ws.IsLoopbackHost(customHost) {
+			v.setStatus("✓ Overlay URL host set to: " + customHost)
+		} else {
+			v.setStatus("✓ Overlay URL host updated (hidden).")
+		}
+	})
+	v.wsOverlayCustomRow = container.NewBorder(nil, nil, widget.NewLabel("Custom Overlay Host:"), applyCustomOverlayBtn, v.wsOverlayCustomEntry)
+	v.wsOverlayCustomRow.Hide()
+
+	v.wsOverlayHostSelect = widget.NewSelect(nil, func(selected string) {
+		if v.initializing {
+			return
+		}
+		v.mu.Lock()
+		opt, ok := v.wsOverlayHostMap[selected]
+		v.mu.Unlock()
+		if !ok {
+			return
+		}
+		if opt.Host == "__custom__" {
+			if v.wsOverlayCustomRow != nil {
+				v.wsOverlayCustomRow.Show()
+			}
+			return
+		}
+		if v.wsOverlayCustomRow != nil {
+			v.wsOverlayCustomRow.Hide()
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.OverlayHost = opt.Host
+		})
+		v.refreshWSStatusLabel()
+		v.setStatus("✓ Overlay URL host set to: " + formatUniqueOptionLabel(opt, v.wsRevealLANIPs, map[string]int{}))
+	})
+
+	refreshOverlayIfacesBtn := widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
+		v.listLANInterfaces(true)
+		v.refreshListenSelectOptions()
+		v.refreshOverlayHostSelectOptions()
+		v.refreshWSStatusLabel()
+		v.setStatus("✓ Refreshed network interfaces.")
+	})
+	overlayHostControls := container.NewBorder(
+		nil, nil,
+		widget.NewLabel("Overlay URL Host:"),
+		container.NewHBox(refreshOverlayIfacesBtn, v.wsRevealOverlayBtn),
+		v.wsOverlayHostSelect,
+	)
+	v.wsOverlayHostBar = container.NewVBox(
+		NewRowCard(container.NewVBox(
+			overlayHostControls,
+			v.wsOverlayCustomRow,
+		)),
+	)
+	v.wsOverlayHostBar.Hide()
+
 	// 3. External Control API & Elgato Stream Deck toggle + section
 	v.wsEnabledCheck = widget.NewCheck("Enable External Control API & Elgato Stream Deck (/ws, /api/*)", func(checked bool) {
 		if v.initializing {
@@ -2496,12 +2955,52 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 
 	hostEntry := NewScrollPassEntry()
 	hostEntry.SetPlaceHolder(config.DefaultWebSocketHost)
-	host := strings.TrimSpace(cfg.WebSocket.Host)
+	host := ws.NormalizeHost(cfg.WebSocket.Host)
 	if host == "" {
 		host = config.DefaultWebSocketHost
 	}
 	hostEntry.SetText(host)
 	v.wsHostEntry = hostEntry
+
+	v.wsListenSelect = widget.NewSelect(nil, func(selected string) {
+		if v.initializing {
+			return
+		}
+		v.mu.Lock()
+		target, ok := v.wsListenMap[selected]
+		v.mu.Unlock()
+		if !ok {
+			return
+		}
+		if target == "__custom__" {
+			if v.wsCustomHostRow != nil {
+				v.wsCustomHostRow.Show()
+			}
+			return
+		}
+		if v.wsCustomHostRow != nil {
+			v.wsCustomHostRow.Hide()
+		}
+		if v.wsHostEntry != nil {
+			v.wsHostEntry.SetText(target)
+		}
+	})
+
+	refreshNetIfacesBtn := widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
+		v.listLANInterfaces(true)
+		v.refreshListenSelectOptions()
+		v.refreshOverlayHostSelectOptions()
+		v.refreshWSStatusLabel()
+		v.setStatus("✓ Refreshed network interfaces.")
+	})
+	listenRow := container.NewBorder(
+		nil, nil,
+		widget.NewLabel("Listen On:"),
+		container.NewHBox(refreshNetIfacesBtn, v.wsRevealNetBtn),
+		v.wsListenSelect,
+	)
+	v.wsCustomHostRow = container.NewBorder(nil, nil, widget.NewLabel("Custom Bind Host:"), nil, hostEntry)
+	v.wsCustomHostRow.Hide()
 
 	portEntry := NewScrollPassEntry()
 	portEntry.SetPlaceHolder(strconv.Itoa(config.DefaultWebSocketPort))
@@ -2519,11 +3018,23 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	v.wsTokenEntry = tokenEntry
 
 	applyNetBtn := widget.NewButtonWithIcon("Apply Network Settings", theme.ConfirmIcon(), func() {
-		newHost := strings.TrimSpace(hostEntry.Text)
+		newHost := ""
+		if v.wsListenSelect != nil {
+			v.mu.Lock()
+			selHost, ok := v.wsListenMap[v.wsListenSelect.Selected]
+			v.mu.Unlock()
+			if ok && selHost != "__custom__" {
+				newHost = selHost
+			}
+		}
+		if newHost == "" {
+			newHost = ws.NormalizeHost(hostEntry.Text)
+		}
 		if newHost == "" {
 			newHost = config.DefaultWebSocketHost
-			hostEntry.SetText(newHost)
 		}
+		hostEntry.SetText(newHost)
+
 		newPort, err := strconv.Atoi(strings.TrimSpace(portEntry.Text))
 		if err != nil || newPort <= 0 || newPort > 65535 {
 			v.setStatus("⚠️ Invalid port number (must be 1..65535)")
@@ -2535,6 +3046,10 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 			c.WebSocket.Port = newPort
 			c.WebSocket.AuthToken = newToken
 		})
+		v.listLANInterfaces(true)
+		v.syncRevealButtons()
+		v.refreshListenSelectOptions()
+		v.refreshOverlayHostSelectOptions()
 		v.refreshWSStatusLabel()
 		if v.logsView != nil {
 			v.logsView.refreshLiveLogCards()
@@ -2542,22 +3057,33 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		if v.onOverlayChanged != nil {
 			v.onOverlayChanged()
 		}
-		v.setStatus(fmt.Sprintf("✓ Local Web Server network settings updated (%s:%d).", newHost, newPort))
+		if v.wsRevealLANIPs || ws.IsLoopbackHost(newHost) || ws.IsWildcardHost(newHost) {
+			v.setStatus(fmt.Sprintf("✓ Local Web Server network settings updated (%s).", ws.JoinHostPort(newHost, newPort)))
+		} else {
+			v.setStatus(fmt.Sprintf("✓ Local Web Server network settings updated (LAN interface, port %d).", newPort))
+		}
 	})
+	v.wsApplyNetBtn = applyNetBtn
 
-	netRow := container.NewGridWithColumns(3,
-		container.NewBorder(nil, nil, widget.NewLabel("Host:"), nil, hostEntry),
-		container.NewBorder(nil, nil, widget.NewLabel("Port:"), nil, portEntry),
-		applyNetBtn,
-	)
+	portApplyRow := container.NewBorder(nil, nil, widget.NewLabel("Port:"), applyNetBtn, portEntry)
 	tokenRow := container.NewBorder(nil, nil, widget.NewLabel("Auth Token:"), nil, tokenEntry)
+
+	lanWarnLbl := widget.NewLabel("⚠ Listening on LAN without an Auth Token — consider setting a token so other devices on your network cannot trigger TTS or bot actions.")
+	lanWarnLbl.Wrapping = fyne.TextWrapWord
+	v.wsLANAuthWarnRow = container.NewVBox(
+		container.NewThemeOverride(lanWarnLbl, &mutedTextTheme{}),
+	)
+	v.wsLANAuthWarnRow.Hide()
 
 	v.wsNetSection = container.NewVBox(
 		NewSubsectionHeader("Local Web Server & Auth"),
 		NewSubgroupBox(container.NewVBox(
 			newStatusIndicatorRow(v.wsStatusDot, v.wsStatusLabel),
-			netRow,
+			listenRow,
+			v.wsCustomHostRow,
+			portApplyRow,
 			tokenRow,
+			v.wsLANAuthWarnRow,
 		)),
 	)
 
@@ -2755,6 +3281,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	)
 
 	overlaysContent := container.NewVBox(
+		v.wsOverlayHostBar,
 		v.wsUnifiedSection,
 		v.wsTTSOverlayGroup,
 		v.wsChatOverlayGroup,
@@ -2772,6 +3299,10 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		v.wsNetSection,
 	)
 
+	v.listLANInterfaces(true)
+	v.syncRevealButtons()
+	v.refreshListenSelectOptions()
+	v.refreshOverlayHostSelectOptions()
 	v.refreshWSStatusLabel()
 
 	overlaysCard := NewSectionCard("OBS Browser Source Overlays", "Unified canvas, Now-Speaking caption, and Live Chat browser overlay endpoints", overlaysContent)

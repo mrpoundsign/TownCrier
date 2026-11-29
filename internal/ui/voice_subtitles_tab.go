@@ -1325,7 +1325,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 			app.Clipboard().SetContent(targetURL)
 		}
-		v.setStatus("✓ Copied OBS Voice Subtitles URL: " + targetURL)
+		v.setStatus("✓ Copied OBS Voice Subtitles URL: " + v.displayOverlayURL(targetURL))
 	})
 	v.vsCopyOverlayURLBtn.Importance = widget.HighImportance
 
