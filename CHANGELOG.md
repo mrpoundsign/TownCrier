@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.3.1 — 2026-11-29
+
+### Fixed
+- **Live Log Pop-Out Pagination & Chunked History Loading**:
+  - Replaced the hardcoded 50-row query limit in zero-chrome `"All Events"` / Live Log pop-out windows with automatic scroll-triggered chunked loading (`100` rows per chunk) and a fallback **Load Older Events** footer control, while preserving user-scrolled history during live tail updates.
+  - Added a configurable page-size selector (`50 / 100 / 250 / 500` per page) and `Page X of Y` indicator to **Logs → Search History**.
+- **Summary Totals Banner Scope & Gift Currency Guard**:
+  - Updated the Live Log summary totals banner label to display `All Sessions:` instead of `This Session:` when viewing all sessions.
+  - Tightened `QuerySummary.AccumulateRow()` so non-TikTok `gift` events without `DIAMONDS`/`DIAMOND` currency no longer increment `TotalDiamonds`.
+- **Chat Panel UI Scaling (200%–300%) & Viewport-Aware Table Columns**:
+  - Updated `timeMutedTheme` and `linkUserTheme` to inherit `ScaledChatTheme`, scaled summary/alert/translation/`TTS Status` pills and `userBadgeCellLayout` spacing (wrapping role badges cleanly below usernames on tight widths), and clamped fixed table column widths proportionally so `Message` and `TTS Status` stay visible without horizontal overflow on `860×514` and `1280×720` windows.
+- **Compact Chatter Moderation Modal Layout**:
+  - Removed the redundant `"Chatter Moderation"` title header and empty top padding, switched the modal to a responsive `widget.NewModalPopUp` border layout so recent messages fill available space cleanly on smaller pop-out windows, and kept modal role badges at `100%` scale.
+
+---
+
 ## v0.3.0 — 2026-11-29
 
 ### Added
