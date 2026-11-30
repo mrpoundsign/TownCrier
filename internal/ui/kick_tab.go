@@ -168,6 +168,8 @@ func (v *KickTabView) SyncTTSState(enabled bool) {
 // UpdateStatus updates the connection status badge on the Kick tab.
 func (v *KickTabView) UpdateStatus(status string, detail string) {
 	fyne.Do(func() {
+		uiRenderMu.Lock()
+		defer uiRenderMu.Unlock()
 		if v.statusBadge == nil {
 			return
 		}

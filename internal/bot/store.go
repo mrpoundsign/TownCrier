@@ -14,6 +14,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite" // Register pure-Go SQLite driver
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
 // VarEntry represents a persisted or ephemeral global bot variable.
@@ -45,10 +47,11 @@ type GroupMember struct {
 // Store persists bot global variables, user variables, and user permission groups in SQLite,
 // alongside in-memory ephemeral global variables.
 type Store struct {
-	mu     sync.RWMutex
-	db     *sql.DB
-	ephem  map[string]VarEntry
-	closed bool
+	mu       sync.RWMutex
+	db       *sql.DB
+	ephem    map[string]VarEntry
+	closed   bool
+	onChange func()
 }
 
 // OpenStore opens (or creates) bot_state.db (or ":memory:" for in-memory/test operation).
@@ -122,6 +125,23 @@ CREATE TABLE IF NOT EXISTS user_groups (
 	}, nil
 }
 
+// SetOnChange registers a callback invoked (outside the store lock) whenever a variable changes.
+func (s *Store) SetOnChange(fn func()) {
+	s.mu.Lock()
+	s.onChange = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) notifyChange() {
+	s.mu.RLock()
+	fn := s.onChange
+	closed := s.closed
+	s.mu.RUnlock()
+	if !closed && fn != nil {
+		fn()
+	}
+}
+
 // Close closes the underlying SQLite handle.
 func (s *Store) Close() error {
 	s.mu.Lock()
@@ -130,6 +150,7 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.onChange = nil
 	db := s.db
 	s.db = nil
 	s.mu.Unlock()
@@ -147,6 +168,8 @@ func normalizeKind(kind string) string {
 		return "float"
 	case "bool", "boolean":
 		return "bool"
+	case "list", "array":
+		return "list"
 	default:
 		return "string"
 	}
@@ -188,25 +211,35 @@ func (s *Store) SetGlobalVar(key, kind, val string, ephemeral bool) error {
 		return errors.New("global variable key cannot be empty")
 	}
 	k := normalizeKind(kind)
+	if k == "list" {
+		val = config.FormatBotList(config.ParseBotList(val))
+	}
 	now := time.Now().UTC().Unix()
 
 	if ephemeral {
 		s.mu.Lock()
 		s.ephem[clean] = VarEntry{Key: clean, Kind: k, Value: val, UpdatedAt: now}
 		s.mu.Unlock()
+		s.notifyChange()
 		return nil
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return errors.New("bot store is closed")
+	err := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return errors.New("bot store is closed")
+		}
+		_, err := s.db.Exec(
+			`INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`,
+			clean, k, val, now,
+		)
+		return err
+	}()
+	if err == nil {
+		s.notifyChange()
 	}
-	_, err := s.db.Exec(
-		`INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)
-		 ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`,
-		clean, k, val, now,
-	)
 	return err
 }
 
@@ -217,34 +250,56 @@ func (s *Store) SetGlobalVarIfAbsent(key, kind, val string, ephemeral bool) erro
 		return errors.New("global variable key cannot be empty")
 	}
 	k := normalizeKind(kind)
+	if k == "list" {
+		val = config.FormatBotList(config.ParseBotList(val))
+	}
 	now := time.Now().UTC().Unix()
 
 	if ephemeral {
+		inserted := false
 		s.mu.Lock()
 		if _, exists := s.ephem[clean]; !exists {
 			s.ephem[clean] = VarEntry{Key: clean, Kind: k, Value: val, UpdatedAt: now}
+			inserted = true
 		}
 		s.mu.Unlock()
+		if inserted {
+			s.notifyChange()
+		}
 		return nil
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return errors.New("bot store is closed")
+	inserted, err := func() (bool, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return false, errors.New("bot store is closed")
+		}
+		res, err := s.db.Exec(
+			`INSERT OR IGNORE INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)`,
+			clean, k, val, now,
+		)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		return n > 0, nil
+	}()
+	if err == nil && inserted {
+		s.notifyChange()
 	}
-	_, err := s.db.Exec(
-		`INSERT OR IGNORE INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)`,
-		clean, k, val, now,
-	)
 	return err
 }
 
 // ClearEphemeralVars removes all in-memory session/ephemeral variables.
 func (s *Store) ClearEphemeralVars() {
 	s.mu.Lock()
+	had := len(s.ephem) > 0
 	clear(s.ephem)
 	s.mu.Unlock()
+	if had {
+		s.notifyChange()
+	}
 }
 
 // DeleteGlobalVar removes a persistent or ephemeral global variable.
@@ -255,16 +310,30 @@ func (s *Store) DeleteGlobalVar(key string, ephemeral bool) error {
 	}
 	if ephemeral {
 		s.mu.Lock()
+		_, existed := s.ephem[clean]
 		delete(s.ephem, clean)
 		s.mu.Unlock()
+		if existed {
+			s.notifyChange()
+		}
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil
+	deleted, err := func() (bool, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return false, nil
+		}
+		res, err := s.db.Exec(`DELETE FROM global_vars WHERE key = ?`, clean)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		return n > 0, nil
+	}()
+	if err == nil && deleted {
+		s.notifyChange()
 	}
-	_, err := s.db.Exec(`DELETE FROM global_vars WHERE key = ?`, clean)
 	return err
 }
 
@@ -276,35 +345,173 @@ func (s *Store) IncrementGlobalVar(key string, delta float64, ephemeral bool) (f
 	}
 	now := time.Now().UTC().Unix()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	val, err := func() (float64, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 
-	if ephemeral {
-		cur := s.ephem[clean]
-		val := parseNumOrZero(cur.Value) + delta
-		kind, formatted := formatIncNumber(val, cur.Kind, delta)
-		s.ephem[clean] = VarEntry{Key: clean, Kind: kind, Value: formatted, UpdatedAt: now}
-		return val, nil
-	}
-	if s.db == nil {
-		return 0, errors.New("bot store is closed")
-	}
+		if ephemeral {
+			cur := s.ephem[clean]
+			v := parseNumOrZero(cur.Value) + delta
+			kind, formatted := formatIncNumber(v, cur.Kind, delta)
+			s.ephem[clean] = VarEntry{Key: clean, Kind: kind, Value: formatted, UpdatedAt: now}
+			return v, nil
+		}
+		if s.db == nil {
+			return 0, errors.New("bot store is closed")
+		}
 
-	var rawVal, rawKind string
-	err := s.db.QueryRow(`SELECT value, kind FROM global_vars WHERE key = ?`, clean).Scan(&rawVal, &rawKind)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
+		var rawVal, rawKind string
+		err := s.db.QueryRow(`SELECT value, kind FROM global_vars WHERE key = ?`, clean).Scan(&rawVal, &rawKind)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		v := parseNumOrZero(rawVal) + delta
+		kind, formatted := formatIncNumber(v, rawKind, delta)
+		if _, err := s.db.Exec(
+			`INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`,
+			clean, kind, formatted, now,
+		); err != nil {
+			return 0, err
+		}
+		return v, nil
+	}()
+	if err == nil {
+		s.notifyChange()
 	}
-	val := parseNumOrZero(rawVal) + delta
-	kind, formatted := formatIncNumber(val, rawKind, delta)
-	if _, err := s.db.Exec(
-		`INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)
-		 ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`,
-		clean, kind, formatted, now,
-	); err != nil {
-		return 0, err
+	return val, err
+}
+
+func mutateListItems(current []string, op, item string, caseInsensitive bool) []string {
+	cleanItem := strings.TrimSpace(item)
+	matches := func(a, b string) bool {
+		if caseInsensitive {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
 	}
-	return val, nil
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "list_clear":
+		return nil
+	case "list_append":
+		if cleanItem == "" {
+			return current
+		}
+		return append(slices.Clone(current), cleanItem)
+	case "list_add_unique":
+		if cleanItem == "" {
+			return current
+		}
+		for _, existing := range current {
+			if matches(existing, cleanItem) {
+				return current
+			}
+		}
+		return append(slices.Clone(current), cleanItem)
+	case "list_remove":
+		if cleanItem == "" || len(current) == 0 {
+			return current
+		}
+		out := make([]string, 0, len(current))
+		for _, existing := range current {
+			if !matches(existing, cleanItem) {
+				out = append(out, existing)
+			}
+		}
+		return out
+	default:
+		return current
+	}
+}
+
+// MutateGlobalListVar atomically applies a list operation (list_add_unique, list_append, list_remove, list_clear)
+// to a persistent or ephemeral global variable under the store mutex.
+func (s *Store) MutateGlobalListVar(key, op, item string, caseInsensitive, ephemeral bool) ([]string, error) {
+	clean := strings.TrimSpace(key)
+	if clean == "" {
+		return nil, errors.New("global variable key cannot be empty")
+	}
+	now := time.Now().UTC().Unix()
+
+	next, err := func() ([]string, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+
+		if ephemeral {
+			cur := s.ephem[clean]
+			items := mutateListItems(config.ParseBotList(cur.Value), op, item, caseInsensitive)
+			s.ephem[clean] = VarEntry{
+				Key:       clean,
+				Kind:      "list",
+				Value:     config.FormatBotList(items),
+				UpdatedAt: now,
+			}
+			return items, nil
+		}
+
+		if s.db == nil {
+			return nil, errors.New("bot store is closed")
+		}
+		var rawVal string
+		err := s.db.QueryRow(`SELECT value FROM global_vars WHERE key = ?`, clean).Scan(&rawVal)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		items := mutateListItems(config.ParseBotList(rawVal), op, item, caseInsensitive)
+		formatted := config.FormatBotList(items)
+		if _, err := s.db.Exec(
+			`INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, 'list', ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET kind='list', value=excluded.value, updated_at=excluded.updated_at`,
+			clean, formatted, now,
+		); err != nil {
+			return nil, err
+		}
+		return items, nil
+	}()
+	if err == nil {
+		s.notifyChange()
+	}
+	return next, err
+}
+
+// MutateUserListVar atomically applies a list operation to a per-user persisted variable under the store mutex.
+func (s *Store) MutateUserListVar(platform, userID, key, op, item string, caseInsensitive bool) ([]string, error) {
+	p := strings.ToLower(strings.TrimSpace(platform))
+	uid := strings.TrimSpace(userID)
+	k := strings.TrimSpace(key)
+	if p == "" || uid == "" || k == "" {
+		return nil, errors.New("platform, userID, and key are required for user variables")
+	}
+	now := time.Now().UTC().Unix()
+
+	next, err := func() ([]string, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return nil, errors.New("bot store is closed")
+		}
+		var rawVal string
+		err := s.db.QueryRow(
+			`SELECT value FROM user_vars WHERE platform = ? AND user_id = ? AND key = ?`, p, uid, k,
+		).Scan(&rawVal)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		items := mutateListItems(config.ParseBotList(rawVal), op, item, caseInsensitive)
+		formatted := config.FormatBotList(items)
+		if _, err := s.db.Exec(
+			`INSERT INTO user_vars(platform, user_id, key, kind, value, updated_at) VALUES (?, ?, ?, 'list', ?, ?)
+			 ON CONFLICT(platform, user_id, key) DO UPDATE SET kind='list', value=excluded.value, updated_at=excluded.updated_at`,
+			p, uid, k, formatted, now,
+		); err != nil {
+			return nil, err
+		}
+		return items, nil
+	}()
+	if err == nil {
+		s.notifyChange()
+	}
+	return next, err
 }
 
 // ListGlobalVars returns all persistent or ephemeral global variables sorted by key.
@@ -381,17 +588,26 @@ func (s *Store) SetUserVar(platform, userID, key, kind, val string) error {
 	}
 	now := time.Now().UTC().Unix()
 	normKind := normalizeKind(kind)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return errors.New("bot store is closed")
+	if normKind == "list" {
+		val = config.FormatBotList(config.ParseBotList(val))
 	}
-	_, err := s.db.Exec(
-		`INSERT INTO user_vars(platform, user_id, key, kind, value, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(platform, user_id, key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`,
-		p, uid, k, normKind, val, now,
-	)
+
+	err := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return errors.New("bot store is closed")
+		}
+		_, err := s.db.Exec(
+			`INSERT INTO user_vars(platform, user_id, key, kind, value, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(platform, user_id, key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`,
+			p, uid, k, normKind, val, now,
+		)
+		return err
+	}()
+	if err == nil {
+		s.notifyChange()
+	}
 	return err
 }
 
@@ -403,12 +619,22 @@ func (s *Store) DeleteUserVar(platform, userID, key string) error {
 	if p == "" || uid == "" || k == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil
+	deleted, err := func() (bool, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return false, nil
+		}
+		res, err := s.db.Exec(`DELETE FROM user_vars WHERE platform = ? AND user_id = ? AND key = ?`, p, uid, k)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		return n > 0, nil
+	}()
+	if err == nil && deleted {
+		s.notifyChange()
 	}
-	_, err := s.db.Exec(`DELETE FROM user_vars WHERE platform = ? AND user_id = ? AND key = ?`, p, uid, k)
 	return err
 }
 
@@ -422,28 +648,34 @@ func (s *Store) IncrementUserVar(platform, userID, key string, delta float64) (f
 	}
 	now := time.Now().UTC().Unix()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return 0, errors.New("bot store is closed")
+	val, err := func() (float64, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return 0, errors.New("bot store is closed")
+		}
+		var rawVal, rawKind string
+		err := s.db.QueryRow(
+			`SELECT value, kind FROM user_vars WHERE platform = ? AND user_id = ? AND key = ?`, p, uid, k,
+		).Scan(&rawVal, &rawKind)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		v := parseNumOrZero(rawVal) + delta
+		kind, formatted := formatIncNumber(v, rawKind, delta)
+		if _, err := s.db.Exec(
+			`INSERT INTO user_vars(platform, user_id, key, kind, value, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(platform, user_id, key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`,
+			p, uid, k, kind, formatted, now,
+		); err != nil {
+			return 0, err
+		}
+		return v, nil
+	}()
+	if err == nil {
+		s.notifyChange()
 	}
-	var rawVal, rawKind string
-	err := s.db.QueryRow(
-		`SELECT value, kind FROM user_vars WHERE platform = ? AND user_id = ? AND key = ?`, p, uid, k,
-	).Scan(&rawVal, &rawKind)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-	val := parseNumOrZero(rawVal) + delta
-	kind, formatted := formatIncNumber(val, rawKind, delta)
-	if _, err := s.db.Exec(
-		`INSERT INTO user_vars(platform, user_id, key, kind, value, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(platform, user_id, key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`,
-		p, uid, k, kind, formatted, now,
-	); err != nil {
-		return 0, err
-	}
-	return val, nil
+	return val, err
 }
 
 // ListUserVars returns user variables optionally filtered by platform and/or userID.

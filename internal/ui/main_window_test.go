@@ -98,31 +98,41 @@ func TestMainWindowPanicToggle(t *testing.T) {
 
 	// Activate Panic Mode
 	mw.triggerTogglePanic()
+	uiRenderMu.Lock()
+	panickedBtnText := mw.panicBtn.Text
+	uiRenderMu.Unlock()
 	if !session.IsPanicked() {
 		t.Error("expected session to be panicked after first toggle")
 	}
-	if mw.panicBtn.Text != "PANIC MUTED — Click or Ctrl+Shift+M to Unmute" {
-		t.Errorf("unexpected panicBtn text when panicked: %q", mw.panicBtn.Text)
+	if panickedBtnText != "PANIC MUTED — Click or Ctrl+Shift+M to Unmute" {
+		t.Errorf("unexpected panicBtn text when panicked: %q", panickedBtnText)
 	}
 
 	// Deactivate Panic Mode
 	mw.triggerTogglePanic()
+	uiRenderMu.Lock()
+	unmutedBtnText := mw.panicBtn.Text
+	uiRenderMu.Unlock()
 	if session.IsPanicked() {
 		t.Error("expected session to not be panicked after second toggle")
 	}
-	if mw.panicBtn.Text != "PANIC MUTE (Esc / Ctrl+Shift+M)" {
-		t.Errorf("unexpected panicBtn text when unmuted: %q", mw.panicBtn.Text)
+	if unmutedBtnText != "PANIC MUTE (Esc / Ctrl+Shift+M)" {
+		t.Errorf("unexpected panicBtn text when unmuted: %q", unmutedBtnText)
 	}
 
 	// Test custom hotkey application
 	_ = session.UpdateConfig(func(c *config.Config) {
 		c.Safety.PanicHotkey = "Alt+F9"
 	})
-	if err := mw.ApplyPanicHotkey("Alt+F9"); err != nil {
-		t.Errorf("ApplyPanicHotkey failed: %v", err)
+	hotkeyErr := mw.ApplyPanicHotkey("Alt+F9")
+	uiRenderMu.Lock()
+	hotkeyBtnText := mw.panicBtn.Text
+	uiRenderMu.Unlock()
+	if hotkeyErr != nil {
+		t.Errorf("ApplyPanicHotkey failed: %v", hotkeyErr)
 	}
-	if mw.panicBtn.Text != "PANIC MUTE (Esc / Alt+F9)" {
-		t.Errorf("unexpected panicBtn text after hotkey change: %q", mw.panicBtn.Text)
+	if hotkeyBtnText != "PANIC MUTE (Esc / Alt+F9)" {
+		t.Errorf("unexpected panicBtn text after hotkey change: %q", hotkeyBtnText)
 	}
 }
 
@@ -319,4 +329,67 @@ func TestMainWindowGeometryPersistence(t *testing.T) {
 	if savedCfg.WindowWidth != 1480 || savedCfg.WindowHeight != 920 {
 		t.Fatalf("expected persisted window size 1480x920, got %dx%d", savedCfg.WindowWidth, savedCfg.WindowHeight)
 	}
+}
+
+func TestMainWindowServiceVisibilityToggleWhileRunningRace(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	cfg := config.DefaultConfig()
+	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = session.Close() }()
+	_ = session.Start()
+
+	mw := NewMainWindow(appObj, session)
+	defer func() {
+		if mw.hotkeyMgr != nil {
+			mw.hotkeyMgr.Close()
+		}
+		mw.Window.Close()
+	}()
+
+	for range 3 {
+		mw.settingsTab.youtubeCheck.SetChecked(false)
+		mw.settingsTab.tiktokCheck.SetChecked(false)
+		mw.settingsTab.kickCheck.SetChecked(false)
+		mw.settingsTab.youtubeCheck.SetChecked(true)
+		mw.settingsTab.tiktokCheck.SetChecked(true)
+		mw.settingsTab.kickCheck.SetChecked(true)
+	}
+}
+
+func TestMainWindowPlatformStatusUpdateAndTapRace(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+
+	cfg := config.DefaultConfig()
+	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = session.Close() }()
+	_ = session.Start()
+
+	mw := NewMainWindow(appObj, session)
+	defer func() {
+		if mw.hotkeyMgr != nil {
+			mw.hotkeyMgr.Close()
+		}
+		mw.Window.Close()
+	}()
+
+	c := session.Config()
+	pCfg := c.Platforms["twitch"]
+	pCfg.Enabled = true
+	pCfg.AccountName = ""
+	c.Platforms["twitch"] = pCfg
+	_ = session.ReloadConfig(c)
+
+	mw.updatePlatformBadge("twitch", "connected", "live")
+	// Call Tapped directly to avoid test.Tap's unlocked WalkVisibleObjectTree racing with concurrent status updates.
+	mw.twitchStatusDot.Tapped(&fyne.PointEvent{})
+
+	pCfg.Enabled = false
+	pCfg.AccountName = ""
+	c.Platforms["twitch"] = pCfg
+	_ = session.ReloadConfig(c)
+
+	mw.updatePlatformBadge("twitch", "disconnected", "reset")
+	mw.twitchStatusDot.Tapped(&fyne.PointEvent{})
 }

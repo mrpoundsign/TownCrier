@@ -193,13 +193,18 @@ func (c *Connector) resolveUserIDFromToken(ctx context.Context, oauth *OAuthMana
 }
 
 func (c *Connector) resolveTwitchUserID(ctx context.Context, hctx helixContext, userID, login string) (string, string, error) {
+	id, _, updatedTok, err := c.resolveTwitchUser(ctx, hctx, userID, login)
+	return id, updatedTok, err
+}
+
+func (c *Connector) resolveTwitchUser(ctx context.Context, hctx helixContext, userID, login string) (id, resolvedLogin, updatedTok string, err error) {
 	cleanID := strings.TrimSpace(userID)
+	cleanLogin := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(login), "@")))
 	if cleanID != "" {
-		return cleanID, hctx.token, nil
+		return cleanID, cleanLogin, hctx.token, nil
 	}
-	cleanLogin := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(login, "@")))
 	if cleanLogin == "" {
-		return "", hctx.token, errors.New("target user ID or username is required")
+		return "", "", hctx.token, errors.New("target user ID or username is required")
 	}
 
 	uURL := fmt.Sprintf("%s/users?login=%s", hctx.helixBase, url.QueryEscape(cleanLogin))
@@ -213,20 +218,32 @@ func (c *Connector) resolveTwitchUserID(ctx context.Context, hctx helixContext, 
 		return req, nil
 	})
 	if err != nil {
-		return "", updatedTok, err
+		return "", "", updatedTok, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	var uResp struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID          string `json:"id"`
+			Login       string `json:"login"`
+			DisplayName string `json:"display_name"`
 		} `json:"data"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&uResp)
 	if resp.StatusCode == http.StatusOK && len(uResp.Data) > 0 && strings.TrimSpace(uResp.Data[0].ID) != "" {
-		return strings.TrimSpace(uResp.Data[0].ID), updatedTok, nil
+		resLogin := strings.TrimSpace(uResp.Data[0].DisplayName)
+		if resLogin == "" {
+			resLogin = strings.TrimSpace(uResp.Data[0].Login)
+		}
+		if resLogin == "" {
+			resLogin = cleanLogin
+		}
+		return strings.TrimSpace(uResp.Data[0].ID), resLogin, updatedTok, nil
 	}
-	return "", updatedTok, fmt.Errorf("could not resolve Twitch user ID for %q", cleanLogin)
+	if resp.StatusCode == http.StatusOK {
+		return "", "", updatedTok, fmt.Errorf("twitch user %q not found", cleanLogin)
+	}
+	return "", "", updatedTok, fmt.Errorf("could not resolve Twitch user ID for %q (HTTP %d)", cleanLogin, resp.StatusCode)
 }
 
 // SendChatMessage sends a Twitch chat message via Helix POST /chat/messages (preferring bot account if connected).
@@ -351,50 +368,121 @@ func (c *Connector) SendAnnouncementAs(ctx context.Context, text, color, sendAs 
 
 // SendShoutout sends a Twitch shoutout via Helix POST /chat/shoutouts (preferring bot account if connected, with automatic broadcaster fallback on 401/403).
 func (c *Connector) SendShoutout(ctx context.Context, targetUserID, targetLogin string) error {
-	sendWith := func(targetMode string) (int, bool, error) {
-		hctx, err := c.resolveWriteContextAs(ctx, targetMode)
-		if err != nil {
-			return 0, hctx.usedBot, err
+	_, _, err := c.SendShoutoutAs(ctx, targetUserID, targetLogin, "")
+	return err
+}
+
+// SendShoutoutAs validates that the target Twitch user exists via GET /users and sends a shoutout
+// via Helix POST /chat/shoutouts using sendAs ("auto", "bot", or "broadcaster").
+func (c *Connector) SendShoutoutAs(ctx context.Context, targetUserID, targetLogin, sendAs string) (resolvedLogin, resolvedID string, err error) {
+	cleanID := strings.TrimSpace(targetUserID)
+	cleanLogin := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(targetLogin), "@"))
+	if cleanID == "" && cleanLogin == "" {
+		return "", "", errors.New("target user ID or username is required for shoutout")
+	}
+	mode := normalizeSendAs(sendAs)
+
+	sendWith := func(targetMode string) (int, bool, string, string, error) {
+		hctx, ctxErr := c.resolveWriteContextAs(ctx, targetMode)
+		if ctxErr != nil {
+			return 0, hctx.usedBot, "", "", ctxErr
 		}
-		toID, updatedTok, err := c.resolveTwitchUserID(ctx, hctx, targetUserID, targetLogin)
-		if err != nil {
-			return 0, hctx.usedBot, err
+		toID, resLogin, updatedTok, uErr := c.resolveTwitchUser(ctx, hctx, cleanID, cleanLogin)
+		if uErr != nil {
+			return 0, hctx.usedBot, "", "", uErr
 		}
 		hctx.token = updatedTok
 
 		reqURL := fmt.Sprintf("%s/chat/shoutouts?from_broadcaster_id=%s&to_broadcaster_id=%s&moderator_id=%s",
 			hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(toID), url.QueryEscape(hctx.actorID))
-		resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
-			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
-			if reqErr != nil {
-				return nil, reqErr
+		resp, _, reqErr := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+			req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
+			if rErr != nil {
+				return nil, rErr
 			}
 			req.Header.Set("Authorization", "Bearer "+tok)
 			req.Header.Set("Client-Id", hctx.clientID)
 			return req, nil
 		})
-		if err != nil {
-			return 0, hctx.usedBot, err
+		if reqErr != nil {
+			return 0, hctx.usedBot, "", "", reqErr
 		}
 		defer func() { _ = resp.Body.Close() }()
 
 		if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return resp.StatusCode, hctx.usedBot, fmt.Errorf("twitch send shoutout status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			return resp.StatusCode, hctx.usedBot, "", "", fmt.Errorf("twitch send shoutout status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
-		return resp.StatusCode, hctx.usedBot, nil
+		return resp.StatusCode, hctx.usedBot, resLogin, toID, nil
 	}
 
-	status, usedBot, err := sendWith("auto")
-	if err != nil && usedBot && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
+	status, usedBot, resLogin, resID, err := sendWith(mode)
+	if err != nil && mode == "auto" && usedBot && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
 		c.mu.Lock()
 		hasPrimary := c.oauth != nil && c.oauth.HasToken()
 		c.mu.Unlock()
 		if hasPrimary {
-			_, _, err = sendWith("broadcaster")
+			_, _, resLogin, resID, err = sendWith("broadcaster")
 		}
 	}
-	return err
+	if err != nil {
+		return "", "", err
+	}
+	return resLogin, resID, nil
+}
+
+// ResolveGameID resolves a Twitch category/game name or numeric game ID to its canonical Twitch game ID.
+func (c *Connector) ResolveGameID(ctx context.Context, categoryOrID string) (string, error) {
+	clean := strings.TrimSpace(categoryOrID)
+	if clean == "" {
+		return "", errors.New("twitch category name or ID is required")
+	}
+	isDigits := true
+	for i := 0; i < len(clean); i++ {
+		if clean[i] < '0' || clean[i] > '9' {
+			isDigits = false
+			break
+		}
+	}
+	if isDigits {
+		return clean, nil
+	}
+
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	reqURL := fmt.Sprintf("%s/games?name=%s", hctx.helixBase, url.QueryEscape(clean))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", fmt.Errorf("twitch lookup category %q status %d: %s", clean, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var parsed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&parsed); err != nil {
+		return "", err
+	}
+	if len(parsed.Data) == 0 || strings.TrimSpace(parsed.Data[0].ID) == "" {
+		return "", fmt.Errorf("twitch category %q not found", clean)
+	}
+	return strings.TrimSpace(parsed.Data[0].ID), nil
 }
 
 // CustomReward represents a Twitch Channel Points custom reward configured on the broadcaster's channel.

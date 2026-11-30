@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -758,16 +759,19 @@ func splitWordsForFlow(s string) []inlineToken {
 type emoteMessageCell struct {
 	widget.BaseWidget
 
-	mu         sync.Mutex
-	onScreen   bool
-	cache      *EmoteCache
-	scale      float32
-	onHover    func(obj fyne.CanvasObject, tip string, hovered bool)
-	plainLabel *wrappedCellLabel
-	flowLayout *inlineFlowLayout
-	flowBox    *fyne.Container
-	subLabel   *wrappedCellLabel
-	rootBox    *fyne.Container
+	mu          sync.Mutex
+	onScreen    bool
+	cache       *EmoteCache
+	scale       float32
+	onHover     func(obj fyne.CanvasObject, tip string, hovered bool)
+	plainLabel  *wrappedCellLabel
+	flowLayout  *inlineFlowLayout
+	flowBox     *fyne.Container
+	subLabel    *wrappedCellLabel
+	rootBox     *fyne.Container
+	tokens      []inlineToken
+	lastFlowW   float32
+	hasLongWord bool
 }
 
 func newScaledEmoteMessageCell(cache *EmoteCache, scale float32, onHover func(obj fyne.CanvasObject, tip string, hovered bool)) *emoteMessageCell {
@@ -777,12 +781,12 @@ func newScaledEmoteMessageCell(cache *EmoteCache, scale float32, onHover func(ob
 	if scale <= 0 {
 		scale = 1.0
 	}
-	plain := newClampedWrapLabel("", fyne.TextStyle{})
+	plain := newScaledWrappedCellLabel("", "", fyne.TextStyle{}, scale)
 	plain.onHover = onHover
 	fl := &inlineFlowLayout{wrapWidth: 360, scale: scale}
 	flow := container.New(fl)
 	flow.Hide()
-	sub := newClampedWrapLabel("", fyne.TextStyle{Italic: true})
+	sub := newScaledWrappedCellLabel("", "", fyne.TextStyle{Italic: true}, scale)
 	sub.Hide()
 
 	c := &emoteMessageCell{
@@ -848,10 +852,54 @@ func (c *emoteMessageCell) SetOnScreen(visible bool) {
 	setFlowObjectsOnScreen(objs, visible)
 }
 
+func (c *emoteMessageCell) buildFlowObjects(tokens []inlineToken, maxW, s float32) ([]fyne.CanvasObject, bool) {
+	baseText := chatBaseTextSize()
+	textSz := baseText * s
+	bitsSz := (baseText - 1) * s
+	hasLong := false
+	objs := make([]fyne.CanvasObject, 0, len(tokens))
+	for _, tok := range tokens {
+		if tok.isEmote {
+			ew := newScaledEmoteInlineWidget(c.cache, tok.name, tok.imageURL, s, c.onHover)
+			if tok.bits > 0 {
+				bitsLbl := canvas.NewText(strconv.Itoa(tok.bits), parseEmoteHexColor(tok.colorHex, colorSkyBlue))
+				bitsLbl.TextSize = bitsSz
+				bitsLbl.TextStyle = fyne.TextStyle{Bold: true}
+				objs = append(objs, container.NewHBox(ew, bitsLbl))
+			} else {
+				objs = append(objs, ew)
+			}
+			continue
+		}
+		tokW := fyne.MeasureText(tok.text, textSz, fyne.TextStyle{}).Width
+		if tokW > 80*s {
+			hasLong = true
+		}
+		if maxW > 20 && tokW > maxW {
+			wrapped := wrapLongTokensForWidth(tok.text, maxW, textSz, fyne.TextStyle{})
+			for chunk := range strings.SplitSeq(wrapped, " ") {
+				if chunk == "" {
+					continue
+				}
+				lbl := canvas.NewText(chunk, colorChromeWhite)
+				lbl.TextSize = textSz
+				objs = append(objs, lbl)
+			}
+			continue
+		}
+		lbl := canvas.NewText(tok.text, colorChromeWhite)
+		lbl.TextSize = textSz
+		objs = append(objs, lbl)
+	}
+	return objs, hasLong
+}
+
 // SetContent updates the cell to display rawText with inline emotes and an optional tooltip/subtext.
 func (c *emoteMessageCell) SetContent(platform, rawText string, emotes []chat.EmoteSpan, tooltip string, subText string) {
 	s := c.effectiveScale()
 	c.flowLayout.scale = s
+	c.plainLabel.scale = s
+	c.subLabel.scale = s
 	c.plainLabel.tooltip = tooltip
 
 	c.mu.Lock()
@@ -861,6 +909,8 @@ func (c *emoteMessageCell) SetContent(platform, rawText string, emotes []chat.Em
 
 	if len(emotes) == 0 {
 		c.mu.Lock()
+		c.tokens = nil
+		c.hasLongWord = false
 		c.flowBox.Objects = nil
 		c.mu.Unlock()
 		c.flowBox.Hide()
@@ -881,26 +931,14 @@ func (c *emoteMessageCell) SetContent(platform, rawText string, emotes []chat.Em
 
 	c.plainLabel.Hide()
 	tokens := tokenizeMessageWithEmotes(platform, rawText, emotes)
-	objs := make([]fyne.CanvasObject, 0, len(tokens))
-	for _, tok := range tokens {
-		if tok.isEmote {
-			ew := newScaledEmoteInlineWidget(c.cache, tok.name, tok.imageURL, s, c.onHover)
-			if tok.bits > 0 {
-				bitsLbl := canvas.NewText(strconv.Itoa(tok.bits), parseEmoteHexColor(tok.colorHex, colorSkyBlue))
-				bitsLbl.TextSize = (theme.TextSize() - 1) * s
-				bitsLbl.TextStyle = fyne.TextStyle{Bold: true}
-				objs = append(objs, container.NewHBox(ew, bitsLbl))
-			} else {
-				objs = append(objs, ew)
-			}
-		} else {
-			lbl := canvas.NewText(tok.text, colorChromeWhite)
-			lbl.TextSize = theme.TextSize() * s
-			objs = append(objs, lbl)
-		}
-	}
+	initW := c.flowLayout.effectiveWidth(c.Size().Width)
+	objs, hasLong := c.buildFlowObjects(tokens, initW, s)
+
 	c.mu.Lock()
 	onScreen := c.onScreen
+	c.tokens = tokens
+	c.lastFlowW = initW
+	c.hasLongWord = hasLong
 	c.flowBox.Objects = objs
 	c.mu.Unlock()
 	if onScreen {
@@ -922,6 +960,43 @@ func (c *emoteMessageCell) SetContent(platform, rawText string, emotes []chat.Em
 func (c *emoteMessageCell) Resize(size fyne.Size) {
 	if size.Width > 40 {
 		c.flowLayout.wrapWidth = size.Width
+		if c.flowBox.Visible() {
+			c.mu.Lock()
+			needRebuild := len(c.tokens) > 0 && math.Abs(float64(size.Width-c.lastFlowW)) > 4
+			if needRebuild && !c.hasLongWord {
+				needRebuild = false
+				for _, obj := range c.flowBox.Objects {
+					if obj != nil && obj.MinSize().Width > size.Width {
+						needRebuild = true
+						break
+					}
+				}
+			}
+			var tokens []inlineToken
+			if needRebuild {
+				tokens = c.tokens
+			}
+			c.mu.Unlock()
+
+			if needRebuild {
+				c.mu.Lock()
+				prevObjs := slices.Clone(c.flowBox.Objects)
+				c.mu.Unlock()
+				setFlowObjectsOnScreen(prevObjs, false)
+
+				objs, hasLong := c.buildFlowObjects(tokens, size.Width, c.effectiveScale())
+				c.mu.Lock()
+				onScreen := c.onScreen
+				c.lastFlowW = size.Width
+				c.hasLongWord = hasLong
+				c.flowBox.Objects = objs
+				c.mu.Unlock()
+				if onScreen {
+					setFlowObjectsOnScreen(objs, true)
+				}
+				c.flowBox.Refresh()
+			}
+		}
 		c.plainLabel.Resize(fyne.NewSize(size.Width, c.plainLabel.Size().Height))
 		c.subLabel.Resize(fyne.NewSize(size.Width, c.subLabel.Size().Height))
 	}

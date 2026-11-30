@@ -140,12 +140,16 @@ func newDocShotsConfig() *config.Config {
 	cfg.WebSocket.SubtitlesOverlayEnabled = true
 	cfg.WebSocket.ChatOverlayPresetID = "default-latest-session"
 	cfg.WebSocket.ChatOverlayShowSummary = true
+	cfg.WebSocket.ChatOverlayFadeSeconds = 30
+
+	cfg.Bots.IgnoreBroadcaster = true
 
 	cfg.Translation.Enabled = true
 	cfg.Translation.TargetLang = "en"
 	cfg.Translation.MinConfidence = 0.65
 	cfg.Translation.PlayChimeBeforeSpeak = true
 	cfg.Translation.RoutingMode = config.TranslationRoutingPriority
+	cfg.Translation.IgnorePhrases = []string{"gg", "lol", "[pog,poggers]", "bruh"}
 	cfg.Translation.Providers = []config.TranslationProviderEntry{
 		{
 			Provider:     config.TranslationProviderMyMemory,
@@ -1282,6 +1286,13 @@ func TestGenerateDocShots(t *testing.T) {
 
 	selectSettingsItem(st.generalTabItem, st.generalPanel, 0)
 	shot("settings-general.png")
+
+	if st != nil && st.settingsSearchEntry != nil {
+		st.settingsSearchEntry.SetText("broadcaster")
+		shot("settings-search.png")
+		st.settingsSearchEntry.SetText("")
+		flushUIAndRefresh(fix.mw.Window)
+	}
 
 	selectSettingsItem(st.generalTabItem, st.generalPanel, 3)
 	shot("settings-backups.png")

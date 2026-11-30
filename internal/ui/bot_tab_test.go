@@ -3,8 +3,12 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"image/png"
 	"net"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1065,4 +1069,602 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[0]), "alpha Voice"))
 	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[1]), "Beta Voice"))
 	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[2]), "Zebra Voice"))
+}
+
+func captureBotTabShotPNG(t *testing.T, w fyne.Window, filename string) {
+	t.Helper()
+	outDir := strings.TrimSpace(os.Getenv("BOT_SCREENSHOT_DIR"))
+	if outDir == "" {
+		return
+	}
+	fyne.DoAndWait(func() {})
+	img := w.Canvas().Capture()
+	require.NotNil(t, img, "Canvas().Capture() returned nil for %s", filename)
+	require.NoError(t, os.MkdirAll(outDir, 0o755))
+	outPath := filepath.Join(outDir, filename)
+	f, err := os.Create(outPath)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, f.Close())
+	}()
+	require.NoError(t, png.Encode(f, img))
+}
+
+func TestBotTabLongSubActionWrapsWithoutOverlap(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-so",
+			Name:    "Follow GZClayground",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:       "sa-1",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Give a follow to @gzclayground at https://twitch.tv/gzclayground! He has been sick, so not talking right now. But he's an amazing creator sculpting, modeling, and painting miniatures on stream!",
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("TownCrier Bot Layout Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	view.expandedActions["act-so"] = true
+	obj := view.Build()
+	tabs := obj.(*container.AppTabs)
+	tabs.SelectIndex(1) // Actions & Sub-Actions
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(960, 540))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(tabs)
+	})
+
+	// Locate the step label and the right-hand controls inside the expanded Border row.
+	var stepLbl *widget.Label
+	var rightControls fyne.CanvasObject
+	var findBorder func(o fyne.CanvasObject) bool
+	findBorder = func(o fyne.CanvasObject) bool {
+		c, ok := o.(*fyne.Container)
+		if !ok {
+			return false
+		}
+		if len(c.Objects) == 2 {
+			if lbl, okL := c.Objects[0].(*widget.Label); okL && strings.HasPrefix(lbl.Text, "1. Send Chat (Twitch):") {
+				stepLbl = lbl
+				rightControls = c.Objects[1]
+				return true
+			}
+		}
+		return slices.ContainsFunc(c.Objects, findBorder)
+	}
+	require.Len(t, view.actionsBox.Objects, 1)
+	require.True(t, findBorder(view.actionsBox.Objects[0]), "expected Border row containing long step label and right controls")
+	require.NotNil(t, stepLbl)
+	require.NotNil(t, rightControls)
+	require.Equal(t, fyne.TextWrapWord, stepLbl.Wrapping)
+
+	lblRightEdge := stepLbl.Position().X + stepLbl.Size().Width
+	require.LessOrEqual(t, lblRightEdge, rightControls.Position().X+1, "wrapped step label should not overlap right-hand step buttons")
+	require.Greater(t, stepLbl.Size().Height, float32(30), "long step summary should wrap onto multiple lines")
+
+	captureBotTabShotPNG(t, win, "shot_1_actions_wrap.png")
+}
+
+func TestBotConditionEditorCaseInsensitiveOption(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Condition Case Sensitivity Test")
+	defer win.Close()
+
+	// Default (nil CaseInsensitive) -> checkbox starts checked.
+	sa := config.BotSubActionDef{
+		ID:       "cond-1",
+		Kind:     "if_else",
+		Enabled:  true,
+		LHS:      "%arg0%",
+		Operator: "eq",
+		RHS:      "GZClayground",
+	}
+	ed := newBotConditionEditor(win, nil, sa, []string{"Welcome Shoutout"}, map[string]string{"Welcome Shoutout": "act-1"}, map[string]string{"act-1": "Welcome Shoutout"}, nil, nil, nil)
+	defer ed.Close()
+
+	require.True(t, ed.caseInsensitiveChk.Checked)
+	require.False(t, ed.caseInsensitiveChk.Disabled())
+
+	win.SetContent(container.NewPadded(ed.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 480))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(ed.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_2_condition_ci.png")
+
+	// Switching to numeric operator disables checkbox; switching back to neq enables it.
+	ed.opSelect.SetSelected(botOptionLabel(botConditionOperatorOptions, "gt"))
+	require.True(t, ed.caseInsensitiveChk.Disabled())
+	ed.opSelect.SetSelected(botOptionLabel(botConditionOperatorOptions, "neq"))
+	require.False(t, ed.caseInsensitiveChk.Disabled())
+
+	// Unchecking sets CaseInsensitive = false and updates summary text.
+	ed.caseInsensitiveChk.SetChecked(false)
+	out := config.BotSubActionDef{Kind: "if_else"}
+	ed.ApplyTo(&out)
+	require.NotNil(t, out.CaseInsensitive)
+	require.False(t, *out.CaseInsensitive)
+
+	view := NewBotTabView(win, nil, nil)
+	sumCS := view.summarizeSubAction(config.DefaultBotAutomationConfig(), out)
+	require.Equal(t, `If "%arg0%" Does Not Equal (case-sensitive) "GZClayground"`, sumCS)
+}
+
+func TestBotSetVarEditorRegexAndArgScope(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Set Variable Regex Test")
+	defer win.Close()
+
+	cfg := config.DefaultBotAutomationConfig()
+	sa := config.BotSubActionDef{
+		ID:           "sv-1",
+		Kind:         "set_var",
+		Enabled:      true,
+		Scope:        "arg",
+		Key:          "arg0",
+		Value:        "%arg0%",
+		ValueMode:    "regex_extract",
+		RegexPattern: `^@?gzclayground$`,
+		RegexOutput:  "GZClayground",
+	}
+
+	ed := newBotSetVarEditor(win, cfg, &config.BotActionDef{ID: "act-1", Name: "Shoutout"}, sa, BotTemplateVars(), nil)
+	require.Equal(t, "Argument (Current Run)", ed.scopeSelect.Selected)
+	require.Equal(t, "arg0", ed.argKeyEntry.Text)
+	require.Equal(t, "Regex Extract (Match → Output)", ed.modeSelect.Selected)
+	require.True(t, ed.caseInsensitiveChk.Checked)
+
+	win.SetContent(container.NewPadded(ed.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 440))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(ed.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_3_setvar_regex.png")
+
+	ed.caseInsensitiveChk.SetChecked(false)
+	out := config.BotSubActionDef{Kind: "set_var"}
+	ed.ApplyTo(&out)
+	require.Equal(t, "arg", out.Scope)
+	require.Equal(t, "arg0", out.Key)
+	require.Equal(t, "regex_extract", out.ValueMode)
+	require.Equal(t, `^@?gzclayground$`, out.RegexPattern)
+	require.Equal(t, "GZClayground", out.RegexOutput)
+	require.NotNil(t, out.CaseInsensitive)
+	require.False(t, *out.CaseInsensitive)
+
+	view := NewBotTabView(win, nil, nil)
+	sum := view.summarizeSubAction(cfg, out)
+	require.Equal(t, `Set Var (Argument): arg0 = regex extract /^@?gzclayground$/ -> "GZClayground" on "%arg0%"`, sum)
+
+	// Switching to Direct Value clears regex fields on ApplyTo.
+	ed.modeSelect.SetSelected(botOptionLabel(botSetVarModeOptions, "direct"))
+	ed.valEntry.SetText("custom")
+	outDirect := config.BotSubActionDef{Kind: "set_var"}
+	ed.ApplyTo(&outDirect)
+	require.Empty(t, outDirect.ValueMode)
+	require.Empty(t, outDirect.RegexPattern)
+	require.Empty(t, outDirect.RegexOutput)
+	require.Nil(t, outDirect.CaseInsensitive)
+	require.Equal(t, `Set Var (Argument): arg0 = "custom"`, view.summarizeSubAction(cfg, outDirect))
+}
+
+func TestBotPlatformActionEditorAndSummary(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Platform Action Test")
+	defer win.Close()
+
+	// 1. Shoutout editor round-trip + screenshot
+	sa := config.BotSubActionDef{
+		ID:        "pa-1",
+		Kind:      "platform_action",
+		Enabled:   true,
+		Platform:  "twitch",
+		Operation: "shoutout",
+		Target:    "%arg0%",
+		SendAs:    "auto",
+	}
+	ed := newBotPlatformActionEditor(win, sa, BotTemplateVars(), nil)
+	win.SetContent(container.NewPadded(ed.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 320))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(ed.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_4_platform_action.png")
+
+	ed.sendAsSelect.SetSelected("Broadcaster Account")
+	outSO := config.BotSubActionDef{Kind: "platform_action"}
+	ed.ApplyTo(&outSO)
+	require.Equal(t, "twitch", outSO.Platform)
+	require.Equal(t, "shoutout", outSO.Operation)
+	require.Equal(t, "%arg0%", outSO.Target)
+	require.Equal(t, "broadcaster", outSO.SendAs)
+
+	// 2. Create Clip round-trip
+	ed.opSelect.SetSelected(botOptionLabel(botTwitchActionOpOptions, "create_clip"))
+	ed.saveVarEntry.SetText("clip_url")
+	outClip := config.BotSubActionDef{Kind: "platform_action"}
+	ed.ApplyTo(&outClip)
+	require.Equal(t, "create_clip", outClip.Operation)
+	require.Equal(t, "clip_url", outClip.SaveVar)
+
+	// 3. Stream Marker round-trip
+	ed.opSelect.SetSelected(botOptionLabel(botTwitchActionOpOptions, "stream_marker"))
+	ed.markerEntry.SetText("Epic boss clear")
+	outMarker := config.BotSubActionDef{Kind: "platform_action"}
+	ed.ApplyTo(&outMarker)
+	require.Equal(t, "stream_marker", outMarker.Operation)
+	require.Equal(t, "Epic boss clear", outMarker.Text)
+
+	// 4. Update Channel Info round-trip
+	ed.opSelect.SetSelected(botOptionLabel(botTwitchActionOpOptions, "update_channel_info"))
+	ed.titleEntry.SetText("Chill Painting")
+	ed.categoryEntry.SetText("Art")
+	ed.tagsEntry.SetText("Miniatures, Cozy")
+	outChan := config.BotSubActionDef{Kind: "platform_action"}
+	ed.ApplyTo(&outChan)
+	require.Equal(t, "update_channel_info", outChan.Operation)
+	require.Equal(t, "Chill Painting", outChan.Text)
+	require.Equal(t, "Art", outChan.ChannelCategory)
+	require.Equal(t, []string{"Miniatures", "Cozy"}, outChan.ChannelTags)
+
+	// 5. Summaries & full workflow screenshot combining all 4 tickets
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-so-full",
+			Name:    "Shoutout Command (!so)",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:           "s1",
+					Kind:         "set_var",
+					Enabled:      true,
+					Scope:        "arg",
+					Key:          "arg0",
+					Value:        "%arg0%",
+					ValueMode:    "regex_extract",
+					RegexPattern: `^@?gzclayground$`,
+					RegexOutput:  "GZClayground",
+				},
+				outSO,
+				{
+					ID:       "s3",
+					Kind:     "if_else",
+					Enabled:  true,
+					LHS:      "%arg0%",
+					Operator: "eq",
+					RHS:      "GZClayground",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "t1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "Give a follow to @GZClayground at https://twitch.tv/GZClayground! He is an amazing creator sculpting, modeling, and painting miniatures on stream!"},
+					},
+				},
+				{
+					ID:       "s4",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Go check out @%arg0% over at https://twitch.tv/%arg0%! Thank you for hanging out with us today!",
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	view := NewBotTabView(win, sess, nil)
+	view.expandedActions["act-so-full"] = true
+	tabs := view.Build().(*container.AppTabs)
+	tabs.SelectIndex(1)
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(980, 620))
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(tabs)
+	})
+	captureBotTabShotPNG(t, win, "shot_5_full_workflow.png")
+
+	require.Equal(t, "Platform (Twitch): Shoutout %arg0%", view.summarizeSubAction(cfg.Bot, outSO))
+	require.Equal(t, "Platform (Twitch): Create Clip → %clip_url%", view.summarizeSubAction(cfg.Bot, outClip))
+	require.Equal(t, `Platform (Twitch): Stream Marker "Epic boss clear"`, view.summarizeSubAction(cfg.Bot, outMarker))
+	require.Equal(t, `Platform (Twitch): Update Channel (title="Chill Painting", category=Art, tags=Miniatures,Cozy)`, view.summarizeSubAction(cfg.Bot, outChan))
+}
+
+func TestBotListVariablesEditorConditionAndWorkflow(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("List Variables Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_shoutouts", Scope: "global", Kind: "list", DefaultValue: "GZClayground, FriendTwo"},
+		{Name: "shouted_out", Scope: "session", Kind: "list", DefaultValue: ""},
+	}
+	config.NormalizeBotAutomationConfig(&cfg.Bot)
+
+	// 1. Set Variable editor in List: Add Unique Item mode + screenshot
+	saSet := config.BotSubActionDef{
+		ID:        "sv-list-1",
+		Kind:      "set_var",
+		Enabled:   true,
+		Scope:     "session",
+		Key:       "shouted_out",
+		VarKind:   "list",
+		ValueMode: "list_add_unique",
+		Value:     "%user%",
+	}
+	setEd := newBotSetVarEditor(win, cfg.Bot, &config.BotActionDef{ID: "act-1", Name: "Auto Shoutout"}, saSet, BotTemplateVarsWithDeclared(cfg.Bot, nil, nil), nil)
+	win.SetContent(container.NewPadded(setEd.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 380))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(setEd.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_6_list_setvar.png")
+
+	var outSet config.BotSubActionDef
+	outSet.Kind = "set_var"
+	setEd.ApplyTo(&outSet)
+	require.Equal(t, "session", outSet.Scope)
+	require.Equal(t, "shouted_out", outSet.Key)
+	require.Equal(t, "list_add_unique", outSet.ValueMode)
+	require.Equal(t, "%user%", outSet.Value)
+	require.NotNil(t, outSet.CaseInsensitive)
+	require.True(t, *outSet.CaseInsensitive)
+
+	// 2. If / Else Condition editor in Contains Item (List) mode + screenshot
+	saCond := config.BotSubActionDef{
+		ID:       "cond-list-1",
+		Kind:     "if_else",
+		Enabled:  true,
+		LHS:      "%session.shouted_out%",
+		Operator: "list_contains",
+		RHS:      "%user%",
+		ThenSubActions: []config.BotSubActionDef{
+			{ID: "brk-1", Kind: "break", Enabled: true},
+		},
+	}
+	condEd := newBotConditionEditor(win, nil, saCond, nil, nil, nil, BotTemplateVarsWithDeclared(cfg.Bot, nil, nil), declaredConditionPresets(cfg.Bot, nil), nil)
+	defer condEd.Close()
+	require.False(t, condEd.caseInsensitiveChk.Disabled())
+	win.SetContent(container.NewPadded(condEd.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 480))
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(condEd.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_7_list_condition.png")
+
+	outCond := config.BotSubActionDef{Kind: "if_else"}
+	condEd.ApplyTo(&outCond)
+	require.Equal(t, "list_contains", outCond.Operator)
+	require.Equal(t, "%session.shouted_out%", outCond.LHS)
+	require.Equal(t, "%user%", outCond.RHS)
+
+	// 3. Full Auto-Shoutout workflow & Queues & Variables display screenshot
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-vip-so",
+			Name:    "VIP First-Time Chatter Shoutout",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "s1",
+					Kind:           "if_else",
+					Enabled:        true,
+					LHS:            "%global.vip_shoutouts%",
+					Operator:       "list_not_contains",
+					RHS:            "%user%",
+					ThenSubActions: []config.BotSubActionDef{{ID: "b1", Kind: "break", Enabled: true}},
+				},
+				outCond,
+				{ID: "s3", Kind: "platform_action", Enabled: true, Platform: "twitch", Operation: "shoutout", Target: "%user%"},
+				outSet,
+				{ID: "s5", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "Welcome in @%user%! Check them out at https://twitch.tv/%user%!"},
+			},
+		},
+	}
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	view := NewBotTabView(win, sess, nil)
+	view.expandedActions["act-vip-so"] = true
+	tabs := view.Build().(*container.AppTabs)
+	tabs.SelectIndex(3) // Queues & Variables
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(980, 680))
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(tabs)
+	})
+	captureBotTabShotPNG(t, win, "shot_8_list_workflow.png")
+
+	require.Equal(t, `Set Var (Session): shouted_out += unique "%user%"`, view.summarizeSubAction(cfg.Bot, outSet))
+	require.Equal(t, `Set Var (Session): shouted_out = [] (Clear List)`, view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{Kind: "set_var", Scope: "session", Key: "shouted_out", ValueMode: "list_clear"}))
+}
+
+func TestBotTabQueuesAndVarsLiveRefreshOnListMutation(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "shouted_out", Scope: "session", Kind: "list", DefaultValue: ""},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-add-so",
+			Name:    "Add Shoutout User",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:        "sa-add",
+					Kind:      "set_var",
+					Enabled:   true,
+					Scope:     "session",
+					Key:       "shouted_out",
+					VarKind:   "list",
+					ValueMode: "list_add_unique",
+					Value:     "%user%",
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("Live Refresh Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	tabs := view.Build().(*container.AppTabs)
+	tabs.SelectIndex(3) // Queues & Variables
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(960, 620))
+
+	varsText := func() string {
+		var parts []string
+		var walk func(o fyne.CanvasObject)
+		walk = func(o fyne.CanvasObject) {
+			switch x := o.(type) {
+			case *widget.Label:
+				parts = append(parts, x.Text)
+			case *canvas.Text:
+				parts = append(parts, x.Text)
+			case *container.ThemeOverride:
+				walk(x.Content)
+			case *fyne.Container:
+				for _, ch := range x.Objects {
+					walk(ch)
+				}
+			}
+		}
+		uiRenderMu.Lock()
+		walk(view.varsBox)
+		uiRenderMu.Unlock()
+		return strings.Join(parts, " | ")
+	}
+
+	require.Contains(t, varsText(), "Current: 0 items")
+
+	// Run action in background; Queues & Variables must update automatically without manual v.Refresh() or tab switch.
+	require.NoError(t, sess.BotEngine().RunActionByID("act-add-so", map[string]string{"user": "GZClayground"}, false))
+	require.Eventually(t, func() bool {
+		return strings.Contains(varsText(), "Current: 1 items: GZClayground")
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// Switching away and back to Queues & Variables also refreshes cleanly from store.
+	tabs.SelectIndex(1)
+	_, err := sess.BotEngine().Store().MutateGlobalListVar("shouted_out", "list_add_unique", "FriendTwo", true, true)
+	require.NoError(t, err)
+	tabs.SelectIndex(3)
+	require.Eventually(t, func() bool {
+		return strings.Contains(varsText(), "Current: 2 items: GZClayground, FriendTwo")
+	}, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestBotForEachEditorAndSummary(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("For Each Editor")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_shoutouts", Scope: "global", Kind: "list", DefaultValue: `["GZClayground"]`},
+		{Name: "shouted_out", Scope: "session", Kind: "list", DefaultValue: ""},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-shout", Name: "Shoutout User", Enabled: true},
+	}
+
+	view := NewBotTabView(win, nil, nil)
+	targetActLabels, targetMap, targetRevMap := view.actionDisplayMap(cfg.Bot)
+
+	cur := config.BotSubActionDef{
+		ID:             "fe-1",
+		Kind:           "foreach",
+		Enabled:        true,
+		ListSource:     "%global.vip_shoutouts%",
+		TargetActionID: "act-shout",
+		ItemVar:        "item",
+		DelayMs:        0,
+		StopOnBreak:    false,
+	}
+	botVars := BotTemplateVarsWithDeclared(cfg.Bot, nil, nil)
+	ed := newBotForEachEditor(win, cfg.Bot, nil, cur, targetActLabels, targetMap, targetRevMap, botVars, nil)
+
+	require.Equal(t, []string{"%global.vip_shoutouts%", "%session.shouted_out%"}, declaredListTokens(cfg.Bot, nil))
+	require.Equal(t, "%global.vip_shoutouts%", ed.listSourceEntry.Text)
+	require.Equal(t, "item", ed.itemVarEntry.Text)
+
+	ed.listSourceEntry.SetText("%session.shouted_out%")
+	ed.itemVarEntry.SetText("arg0")
+	ed.delayEntry.SetText("500")
+	ed.stopOnBreakChk.SetChecked(true)
+
+	win.SetContent(container.NewPadded(ed.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 380))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(ed.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_9_foreach_editor.png")
+
+	out := config.BotSubActionDef{Kind: "foreach"}
+	ed.ApplyTo(&out)
+	require.Equal(t, "%session.shouted_out%", out.ListSource)
+	require.Equal(t, "act-shout", out.TargetActionID)
+	require.Equal(t, "arg0", out.ItemVar)
+	require.Equal(t, 500, out.DelayMs)
+	require.True(t, out.StopOnBreak)
+
+	require.Equal(
+		t,
+		`For Each %arg0% in "%session.shouted_out%" -> Shoutout User (500ms delay, stop on break)`,
+		view.summarizeSubAction(cfg.Bot, out),
+	)
 }

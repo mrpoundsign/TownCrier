@@ -1,10 +1,13 @@
 package bot
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
 func TestStoreGlobalEphemeralUserAndGroups(t *testing.T) {
@@ -77,4 +80,102 @@ func TestStoreConcurrentIncrement(t *testing.T) {
 	v, ok := st.GetGlobalVar("hits", true)
 	require.True(t, ok)
 	require.Equal(t, "20", v.Value)
+}
+
+func TestStoreListMutationsAndConcurrency(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	// Global persistent list
+	require.NoError(t, st.SetGlobalVar("vip_shoutouts", "list", "GZClayground, FriendTwo", false))
+	v, ok := st.GetGlobalVar("vip_shoutouts", false)
+	require.True(t, ok)
+	require.Equal(t, "list", v.Kind)
+	require.Equal(t, `["GZClayground","FriendTwo"]`, v.Value)
+
+	// list_add_unique honors case-insensitive vs case-sensitive
+	items, err := st.MutateGlobalListVar("vip_shoutouts", "list_add_unique", "gzclayground", true, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"GZClayground", "FriendTwo"}, items)
+
+	items, err = st.MutateGlobalListVar("vip_shoutouts", "list_add_unique", "gzclayground", false, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"GZClayground", "FriendTwo", "gzclayground"}, items)
+
+	// list_remove case-insensitive removes both GZClayground and gzclayground
+	items, err = st.MutateGlobalListVar("vip_shoutouts", "list_remove", "GZCLAYGROUND", true, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"FriendTwo"}, items)
+
+	// list_append allows duplicates; list_clear empties
+	items, err = st.MutateGlobalListVar("vip_shoutouts", "list_append", "FriendTwo", true, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"FriendTwo", "FriendTwo"}, items)
+
+	items, err = st.MutateGlobalListVar("vip_shoutouts", "list_clear", "", true, false)
+	require.NoError(t, err)
+	require.Empty(t, items)
+
+	// User list mutations
+	items, err = st.MutateUserListVar("twitch", "u42", "badges", "list_add_unique", "Founder", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"Founder"}, items)
+	items, err = st.MutateUserListVar("twitch", "u42", "badges", "list_add_unique", "founder", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"Founder"}, items)
+
+	// Concurrent atomic list_add_unique on ephemeral session list
+	var wg sync.WaitGroup
+	for i := range 25 {
+		idx := i
+		wg.Go(func() {
+			_, mErr := st.MutateGlobalListVar("shouted_out", "list_add_unique", fmt.Sprintf("user_%d", idx%5), true, true)
+			require.NoError(t, mErr)
+		})
+	}
+	wg.Wait()
+	sv, ok := st.GetGlobalVar("shouted_out", true)
+	require.True(t, ok)
+	require.Len(t, config.ParseBotList(sv.Value), 5)
+}
+
+func TestStoreOnChangeCallback(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	var mu sync.Mutex
+	var calls int
+	var lastVal string
+	st.SetOnChange(func() {
+		// Verify callback runs outside Store.mu so reading the store does not deadlock.
+		v, _ := st.GetGlobalVar("shouted_out", true)
+		mu.Lock()
+		calls++
+		lastVal = v.Value
+		mu.Unlock()
+	})
+
+	require.NoError(t, st.SetGlobalVar("vip", "string", "ok", false))
+	_, err = st.MutateGlobalListVar("shouted_out", "list_add_unique", "alice", true, true)
+	require.NoError(t, err)
+	_, err = st.IncrementGlobalVar("counter", 1, true)
+	require.NoError(t, err)
+	require.NoError(t, st.SetUserVar("twitch", "u1", "notes", "string", "hi"))
+	_, err = st.MutateUserListVar("twitch", "u1", "tags", "list_add_unique", "vip", true)
+	require.NoError(t, err)
+	st.ClearEphemeralVars()
+
+	mu.Lock()
+	require.Equal(t, 6, calls)
+	require.Empty(t, lastVal)
+	mu.Unlock()
+
+	// After Close(), no further notifications are delivered.
+	require.NoError(t, st.Close())
+	st.ClearEphemeralVars()
+	mu.Lock()
+	require.Equal(t, 6, calls)
+	mu.Unlock()
 }

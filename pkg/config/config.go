@@ -98,6 +98,7 @@ type TranslationConfig struct {
 	Provider             string                     `json:"provider"`
 	TargetLang           string                     `json:"target_lang"`
 	MinConfidence        float64                    `json:"min_confidence"`
+	IgnorePhrases        []string                   `json:"ignore_phrases,omitempty"`
 	ContactEmail         string                     `json:"contact_email,omitempty"`
 	EndpointURL          string                     `json:"endpoint_url,omitempty"`
 	Model                string                     `json:"model,omitempty"`
@@ -156,6 +157,32 @@ func isUntouchedDefaultProviders(providers []TranslationProviderEntry) bool {
 	return true
 }
 
+// NormalizeTranslationIgnorePhrases trims whitespace, removes empty entries,
+// and deduplicates ignore-translation phrases case-insensitively while preserving order.
+func NormalizeTranslationIgnorePhrases(phrases []string) []string {
+	if len(phrases) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(phrases))
+	seen := make(map[string]struct{}, len(phrases))
+	for _, raw := range phrases {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // NormalizeTranslationProviders ensures t.Providers contains all 5 canonical providers without duplicates,
 // migrating any legacy single-provider settings when t.Providers is empty or untouched from defaults.
 func NormalizeTranslationProviders(t *TranslationConfig) {
@@ -166,6 +193,7 @@ func NormalizeTranslationProviders(t *TranslationConfig) {
 	t.Provider = NormalizeTranslationProvider(t.Provider)
 	t.TargetLang = NormalizeTranslationTargetLang(t.TargetLang)
 	t.MinConfidence = NormalizeTranslationMinConfidence(t.MinConfidence)
+	t.IgnorePhrases = NormalizeTranslationIgnorePhrases(t.IgnorePhrases)
 
 	legacyEmpty := len(t.Providers) == 0 || (isUntouchedDefaultProviders(t.Providers) && t.Provider != TranslationProviderMyMemory)
 	var out []TranslationProviderEntry
@@ -316,6 +344,7 @@ type WebSocketConfig struct {
 	ChatOverlayEnabled      bool                          `json:"chat_overlay_enabled,omitempty"`      // OBS Live Chat & Alerts Overlay (/overlay/chat)
 	ChatOverlayPresetID     string                        `json:"chat_overlay_preset_id,omitempty"`    // Selected LiveLogPreset ID for /overlay/chat
 	ChatOverlayShowSummary  bool                          `json:"chat_overlay_show_summary,omitempty"` // Whether /overlay/chat displays the Events Summary banner
+	ChatOverlayFadeSeconds  int                           `json:"chat_overlay_fade_seconds,omitempty"` // Auto-fade chat overlay rows after N seconds (0 = never fade)
 	SubtitlesOverlayEnabled bool                          `json:"subtitles_overlay_enabled,omitempty"` // OBS Multi-Language Voice Subtitles Overlay (/overlay/subtitles)
 	UnifiedOverlayWidth     int                           `json:"unified_overlay_width,omitempty"`     // Unified OBS Canvas Overlay width (default 1920)
 	UnifiedOverlayHeight    int                           `json:"unified_overlay_height,omitempty"`    // Unified OBS Canvas Overlay height (default 1080)
@@ -348,6 +377,17 @@ func NormalizeUnifiedOverlaySize(w, h int) (int, int) {
 		h = 4320
 	}
 	return w, h
+}
+
+// NormalizeChatOverlayFadeSeconds clamps the OBS chat overlay auto-fade duration to 0..3600 seconds (0 = never fade).
+func NormalizeChatOverlayFadeSeconds(sec int) int {
+	if sec <= 0 {
+		return 0
+	}
+	if sec > 3600 {
+		return 3600
+	}
+	return sec
 }
 
 // AnyEnabled reports whether any local HTTP/WebSocket feature (Control API, TTS Overlay, Chat Overlay, or Subtitles Overlay) is enabled.
@@ -988,9 +1028,10 @@ type QueueConfig struct {
 }
 
 type BotConfig struct {
-	IgnoreKnownBots bool     `json:"ignore_known_bots"`
-	AutoUpdate      bool     `json:"auto_update"`
-	CustomBots      []string `json:"custom_bots,omitempty"`
+	IgnoreKnownBots   bool     `json:"ignore_known_bots"`
+	IgnoreBroadcaster bool     `json:"ignore_broadcaster"`
+	AutoUpdate        bool     `json:"auto_update"`
+	CustomBots        []string `json:"custom_bots,omitempty"`
 }
 
 const (
@@ -2148,6 +2189,7 @@ func (c *Config) Clone() *Config {
 	clone.Bots.CustomBots = slices.Clone(c.Bots.CustomBots)
 	clone.Logging.LiveLogs = slices.Clone(c.Logging.LiveLogs)
 	clone.Translation.Providers = slices.Clone(c.Translation.Providers)
+	clone.Translation.IgnorePhrases = slices.Clone(c.Translation.IgnorePhrases)
 	if c.VoiceDetection.Enabled != nil {
 		vd := *c.VoiceDetection.Enabled
 		clone.VoiceDetection.Enabled = &vd
@@ -2438,6 +2480,7 @@ func migrate(cfg *Config) error {
 	if cfg.WebSocket.Port <= 0 || cfg.WebSocket.Port > 65535 {
 		cfg.WebSocket.Port = DefaultWebSocketPort
 	}
+	cfg.WebSocket.ChatOverlayFadeSeconds = NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds)
 
 	if strings.TrimSpace(cfg.UIScale) == "" {
 		cfg.UIScale = "1.0"

@@ -152,13 +152,53 @@
   const summaryParam = (params.get('summary') || '').toLowerCase();
   const token = params.get('token') || '';
   const maxRows = Math.min(100, Math.max(5, parseInt(params.get('limit') || '25', 10) || 25));
-  const fadeSec = Math.max(0, parseInt(params.get('fade') || '0', 10) || 0);
+  const fadeParamRaw = params.get('fade');
+  const hasFadeOverride = fadeParamRaw !== null && fadeParamRaw.trim() !== '';
+  const fadeOverrideSec = hasFadeOverride ? Math.max(0, parseInt(fadeParamRaw, 10) || 0) : 0;
 
   const summaryBar = document.getElementById('summaryBar');
   const feed = document.getElementById('feed');
   const customStyleEl = document.getElementById('customOverlayCSS');
   let showSummary = false;
   let summaryState = {};
+  let fadeSec = hasFadeOverride ? fadeOverrideSec : 0;
+  let activeSessionID = 0;
+  let sessionMode = 'latest';
+  const fadeTimers = new Set();
+
+  function clearFadeTimers() {
+    fadeTimers.forEach(function(id) {
+      clearTimeout(id);
+    });
+    fadeTimers.clear();
+  }
+
+  function clearFeed() {
+    clearFadeTimers();
+    feed.innerHTML = '';
+  }
+
+  function scheduleFadeTimer(fn, delayMs) {
+    const id = setTimeout(function() {
+      fadeTimers.delete(id);
+      fn();
+    }, delayMs);
+    fadeTimers.add(id);
+    return id;
+  }
+
+  function computeRemainingFadeMs(entry, isSnapshot) {
+    if (fadeSec <= 0) return -1;
+    const totalMs = fadeSec * 1000;
+    if (!isSnapshot) return totalMs;
+    const ts = entry && entry.created_at ? Date.parse(entry.created_at) : NaN;
+    if (!isNaN(ts)) {
+      const ageMs = Date.now() - ts;
+      if (ageMs >= totalMs) return 0;
+      if (ageMs > 0) return totalMs - ageMs;
+    }
+    return totalMs;
+  }
 
   function applyScale(pct) {
     const clean = (!isNaN(pct) && pct >= 50 && pct <= 300) ? pct : 100;
@@ -199,7 +239,7 @@
     return '';
   }
 
-  function createRow(entry) {
+  function createRow(entry, fadeDelayMs) {
     const div = document.createElement('div');
     div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '');
     div.dataset.id = entry.id || '';
@@ -240,23 +280,25 @@
       div.appendChild(tr);
     }
 
-    if (fadeSec > 0) {
-      setTimeout(function() {
+    if (fadeDelayMs > 0) {
+      scheduleFadeTimer(function() {
         div.classList.add('fading');
-        setTimeout(function() {
+        scheduleFadeTimer(function() {
           if (div.parentNode) div.parentNode.removeChild(div);
         }, 350);
-      }, fadeSec * 1000);
+      }, fadeDelayMs);
     }
     return div;
   }
 
-  function appendEntry(entry) {
+  function appendEntry(entry, isSnapshot) {
     if (!entry) return;
     if (entry.id && feed.querySelector('[data-id="' + CSS.escape(entry.id) + '"]')) {
       return;
     }
-    const row = createRow(entry);
+    const remMs = computeRemainingFadeMs(entry, !!isSnapshot);
+    if (remMs === 0) return;
+    const row = createRow(entry, remMs);
     feed.appendChild(row);
     while (feed.children.length > maxRows) {
       feed.removeChild(feed.firstChild);
@@ -294,12 +336,15 @@
         if (customStyleEl) {
           customStyleEl.textContent = snap.custom_css || '';
         }
+        sessionMode = ((snap.preset && snap.preset.session_mode) || 'latest').toLowerCase();
+        activeSessionID = Number(snap.session_id || 0);
+        fadeSec = hasFadeOverride ? fadeOverrideSec : Math.max(0, parseInt(snap.fade_seconds || '0', 10) || 0);
         showSummary = resolveShowSummary(snap);
         summaryState = snap.summary || {};
         renderSummary(summaryState);
-        feed.innerHTML = '';
+        clearFeed();
         const list = (snap.entries || []).slice().reverse();
-        list.forEach(appendEntry);
+        list.forEach(function(e) { appendEntry(e, true); });
       })
       .catch(function() {});
   }
@@ -332,8 +377,19 @@
         const ev = JSON.parse(e.data);
         if (ev.kind === 'reload') {
           loadSnapshot();
+        } else if (ev.kind === 'chat_reload') {
+          if (sessionMode !== 'all') {
+            loadSnapshot();
+          }
         } else if (ev.kind === 'append' && ev.entry) {
-          appendEntry(ev.entry);
+          const entrySID = Number(ev.entry.session_id || 0);
+          if (sessionMode !== 'all' && entrySID > 0 && entrySID !== activeSessionID) {
+            activeSessionID = entrySID;
+            clearFeed();
+            summaryState = {};
+            renderSummary(summaryState);
+          }
+          appendEntry(ev.entry, false);
           if (showSummary && ev.entry.is_paid_or_event) {
             refreshSummaryOnly();
           }

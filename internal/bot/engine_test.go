@@ -972,3 +972,722 @@ func TestOBSEventTriggersMuteFilteringAndVoiceSubtitlesSubAction(t *testing.T) {
 		return ok && v.Value == "mic/aux|true|muted|true"
 	}, 2*time.Second, 20*time.Millisecond)
 }
+
+func TestEvalConditionCaseSensitivityAndNeqConsistency(t *testing.T) {
+	// Default (caseInsensitive=true)
+	require.True(t, evalCondition("GZClayground", "eq", "gzclayground", true))
+	require.False(t, evalCondition("GZClayground", "neq", "gzclayground", true))
+	require.True(t, evalCondition("Hello World", "contains", "world", true))
+	require.False(t, evalCondition("Alice", "eq", "Bob", true))
+	require.True(t, evalCondition("Alice", "neq", "Bob", true))
+
+	// Explicit case-sensitive (caseInsensitive=false)
+	require.False(t, evalCondition("GZClayground", "eq", "gzclayground", false))
+	require.True(t, evalCondition("GZClayground", "neq", "gzclayground", false))
+	require.True(t, evalCondition("GZClayground", "eq", "GZClayground", false))
+	require.False(t, evalCondition("GZClayground", "neq", "GZClayground", false))
+	require.False(t, evalCondition("Hello World", "contains", "world", false))
+	require.True(t, evalCondition("Hello World", "contains", "World", false))
+
+	// End-to-end execution honoring BotSubActionDef.CaseInsensitive nil (default true) vs false
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	f := false
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-cond",
+			Name:    "Condition Case Test",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "c1",
+					Kind:           "if_else",
+					Enabled:        true,
+					LHS:            "%arg0%",
+					Operator:       "eq",
+					RHS:            "GZClayground",
+					ThenSubActions: []config.BotSubActionDef{{ID: "t1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "ci-match"}},
+					ElseSubActions: []config.BotSubActionDef{{ID: "e1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "ci-miss"}},
+				},
+				{
+					ID:              "c2",
+					Kind:            "if_else",
+					Enabled:         true,
+					LHS:             "%arg0%",
+					Operator:        "neq",
+					RHS:             "GZClayground",
+					CaseInsensitive: &f,
+					ThenSubActions:  []config.BotSubActionDef{{ID: "t2", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "cs-neq"}},
+					ElseSubActions:  []config.BotSubActionDef{{ID: "e2", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "cs-eq"}},
+				},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var sent []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			sent = append(sent, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	require.NoError(t, eng.RunActionByID("act-cond", map[string]string{"arg0": "gzclayground"}, true))
+	mu.Lock()
+	require.Equal(t, []string{"ci-match", "cs-neq"}, sent)
+	sent = nil
+	mu.Unlock()
+
+	require.NoError(t, eng.RunActionByID("act-cond", map[string]string{"arg0": "GZClayground"}, true))
+	mu.Lock()
+	require.Equal(t, []string{"ci-match", "cs-eq"}, sent)
+	mu.Unlock()
+}
+
+func TestSetVarArgumentScopeAndRegexTransforms(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	f := false
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-normalize-user",
+			Name:    "Normalize User Arg",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				// 1. Strip @ via regex_extract ($1)
+				{
+					ID:           "sv-1",
+					Kind:         "set_var",
+					Enabled:      true,
+					Scope:        "arg",
+					Key:          "arg0",
+					Value:        "%arg0%",
+					ValueMode:    "regex_extract",
+					RegexPattern: `^@?([A-Za-z0-9_]+)$`,
+					RegexOutput:  "$1",
+				},
+				// 2. Canonicalize known creator casing via regex_extract literal output (case-insensitive default)
+				{
+					ID:           "sv-2",
+					Kind:         "set_var",
+					Enabled:      true,
+					Scope:        "arg",
+					Key:          "arg0",
+					Value:        "%arg0%",
+					ValueMode:    "regex_extract",
+					RegexPattern: `^gzclayground$`,
+					RegexOutput:  "GZClayground",
+				},
+				// 3. Extract named capture into targetUser
+				{
+					ID:           "sv-3",
+					Kind:         "set_var",
+					Enabled:      true,
+					Scope:        "arg",
+					Key:          "targetUser",
+					Value:        "%arg0%",
+					ValueMode:    "regex_extract",
+					RegexPattern: `^(?P<handle>[A-Za-z0-9_]+)$`,
+					RegexOutput:  "${handle}",
+				},
+				// 4. Case-sensitive regex_replace only replaces lowercase prefix "other"
+				{
+					ID:              "sv-4",
+					Kind:            "set_var",
+					Enabled:         true,
+					Scope:           "arg",
+					Key:             "tag",
+					Value:           "GZClayground",
+					ValueMode:       "regex_replace",
+					RegexPattern:    `gz`,
+					RegexOutput:     "XX",
+					CaseInsensitive: &f,
+				},
+				// 5. Invalid regex does not crash and leaves existing value intact
+				{
+					ID:           "sv-5",
+					Kind:         "set_var",
+					Enabled:      true,
+					Scope:        "arg",
+					Key:          "arg0",
+					Value:        "%arg0%",
+					ValueMode:    "regex_extract",
+					RegexPattern: `[unclosed`,
+					RegexOutput:  "broken",
+				},
+				// 6. Send chat sees updated %arg0%, %targetUser%, and %tag%
+				{
+					ID:       "sv-6",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "https://twitch.tv/%arg0% (%targetUser% | %tag%)",
+				},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var sent []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			sent = append(sent, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// @GZclayground -> GZClayground
+	require.NoError(t, eng.RunActionByID("act-normalize-user", map[string]string{"arg0": "@GZclayground"}, true))
+	// Non-matching user passes step 2 unchanged (step 1 still strips @)
+	require.NoError(t, eng.RunActionByID("act-normalize-user", map[string]string{"arg0": "@SomeOtherDev"}, true))
+
+	mu.Lock()
+	require.Equal(t, []string{
+		"https://twitch.tv/GZClayground (GZClayground | GZClayground)",
+		"https://twitch.tv/SomeOtherDev (SomeOtherDev | GZClayground)",
+	}, sent)
+	mu.Unlock()
+}
+
+func TestPlatformActionValidationAndStopOnError(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-so",
+			Name:    "Twitch Shoutout",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:        "pa-so",
+					Kind:      "platform_action",
+					Enabled:   true,
+					Platform:  "twitch",
+					Operation: "shoutout",
+					SendAs:    "auto",
+				},
+				{
+					ID:       "pa-chat",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Go follow %shoutoutUser% (%shoutoutUserId%)!",
+				},
+			},
+		},
+		{
+			ID:      "act-clip",
+			Name:    "Clip & Post",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:        "pa-clip",
+					Kind:      "platform_action",
+					Enabled:   true,
+					Platform:  "twitch",
+					Operation: "create_clip",
+					SaveVar:   "last_clip",
+				},
+				{
+					ID:       "pa-clip-chat",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Clipped: %clipUrl% | saved=%session.last_clip%",
+				},
+			},
+		},
+		{
+			ID:      "act-bad-chan",
+			Name:    "Bad Channel Update",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:        "pa-chan",
+					Kind:      "platform_action",
+					Enabled:   true,
+					Platform:  "twitch",
+					Operation: "update_channel_info",
+				},
+				{
+					ID:       "pa-chan-chat",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Should never send",
+				},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var sent []string
+	var reqs []PlatformActionRequest
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			sent = append(sent, text)
+			mu.Unlock()
+			return nil
+		},
+		PlatformAction: func(_ context.Context, req PlatformActionRequest) (PlatformActionResult, error) {
+			mu.Lock()
+			reqs = append(reqs, req)
+			mu.Unlock()
+			switch req.Operation {
+			case "shoutout":
+				if req.Target == "missinguser" {
+					return PlatformActionResult{}, context.DeadlineExceeded
+				}
+				return PlatformActionResult{ResolvedUser: "GZClayground", ResolvedID: "4242"}, nil
+			case "create_clip":
+				return PlatformActionResult{ClipURL: "https://clips.twitch.tv/ClipXYZ"}, nil
+			default:
+				return PlatformActionResult{}, nil
+			}
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. Valid shoutout strips @ from targetUser/arg0, executes, and runs downstream send_chat.
+	require.NoError(t, eng.RunActionByID("act-so", map[string]string{"targetUser": "@GZClayground"}, true))
+	mu.Lock()
+	require.Equal(t, []string{"Go follow GZClayground (4242)!"}, sent)
+	require.Len(t, reqs, 1)
+	require.Equal(t, "GZClayground", reqs[0].Target)
+	sent = nil
+	reqs = nil
+	mu.Unlock()
+
+	// 2. Empty target fails pre-validation before bridge and stops action (send_chat skipped).
+	require.NoError(t, eng.RunActionByID("act-so", map[string]string{"arg0": "   @   "}, true))
+	mu.Lock()
+	require.Empty(t, reqs)
+	require.Empty(t, sent)
+	mu.Unlock()
+
+	// 3. Bridge/API error (e.g. nonexistent user) stops action (send_chat skipped).
+	require.NoError(t, eng.RunActionByID("act-so", map[string]string{"arg0": "@missinguser"}, true))
+	mu.Lock()
+	require.Len(t, reqs, 1)
+	require.Empty(t, sent)
+	reqs = nil
+	mu.Unlock()
+
+	// 4. Create Clip sets %clipUrl% and SaveVar (%session.last_clip%) for downstream send_chat.
+	require.NoError(t, eng.RunActionByID("act-clip", nil, true))
+	mu.Lock()
+	require.Equal(t, []string{"Clipped: https://clips.twitch.tv/ClipXYZ | saved=https://clips.twitch.tv/ClipXYZ"}, sent)
+	sent = nil
+	reqs = nil
+	mu.Unlock()
+
+	// 5. Empty update_channel_info fails validation and halts before send_chat.
+	require.NoError(t, eng.RunActionByID("act-bad-chan", nil, true))
+	mu.Lock()
+	require.Empty(t, reqs)
+	require.Empty(t, sent)
+	mu.Unlock()
+}
+
+func TestListVariablesFirstTimeChatterAutoShoutoutWorkflow(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_shoutouts", Scope: "global", Kind: "list", DefaultValue: "GZClayground, FriendTwo"},
+		{Name: "shouted_out", Scope: "session", Kind: "list", DefaultValue: ""},
+	}
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{
+			ID:        "tr-chat",
+			Name:      "Auto Shoutout VIPs",
+			Enabled:   true,
+			Source:    "platform_event",
+			EventKind: "message",
+			Platform:  "twitch",
+			ActionID:  "act-vip-so",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-vip-so",
+			Name:    "VIP First-Time Chatter Shoutout",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "s1",
+					Kind:           "if_else",
+					Enabled:        true,
+					LHS:            "%global.vip_shoutouts%",
+					Operator:       "list_not_contains",
+					RHS:            "%user%",
+					ThenSubActions: []config.BotSubActionDef{{ID: "b1", Kind: "break", Enabled: true}},
+				},
+				{
+					ID:             "s2",
+					Kind:           "if_else",
+					Enabled:        true,
+					LHS:            "%session.shouted_out%",
+					Operator:       "list_contains",
+					RHS:            "%user%",
+					ThenSubActions: []config.BotSubActionDef{{ID: "b2", Kind: "break", Enabled: true}},
+				},
+				{
+					ID:        "s3",
+					Kind:      "platform_action",
+					Enabled:   true,
+					Platform:  "twitch",
+					Operation: "shoutout",
+					Target:    "%user%",
+				},
+				{
+					ID:        "s4",
+					Kind:      "set_var",
+					Enabled:   true,
+					Scope:     "session",
+					Key:       "shouted_out",
+					VarKind:   "list",
+					ValueMode: "list_add_unique",
+					Value:     "%user%",
+				},
+				{
+					ID:       "s5",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Welcome %shoutoutUser%! Shouted out %session.shouted_out.count%: %session.shouted_out.join%",
+				},
+			},
+		},
+		{
+			ID:      "act-list-ops",
+			Name:    "List Remove & Clear",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{ID: "r1", Kind: "set_var", Enabled: true, Scope: "global", Key: "vip_shoutouts", VarKind: "list", ValueMode: "list_remove", Value: "friendtwo"},
+				{ID: "c1", Kind: "set_var", Enabled: true, Scope: "session", Key: "shouted_out", VarKind: "list", ValueMode: "list_clear"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var shoutouts []string
+	var chats []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		PlatformAction: func(_ context.Context, req PlatformActionRequest) (PlatformActionResult, error) {
+			mu.Lock()
+			shoutouts = append(shoutouts, req.Target)
+			mu.Unlock()
+			return PlatformActionResult{ResolvedUser: req.Target, ResolvedID: "777"}, nil
+		},
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			chats = append(chats, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+	eng.SyncConfig()
+
+	// Substring non-match safety: "Clay" is NOT an item in ["GZClayground","FriendTwo"]
+	require.False(t, evalCondition(`["GZClayground","FriendTwo"]`, "list_contains", "Clay", true))
+
+	// 1. Non-VIP user chats -> ignored
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u9", UserName: "randomviewer", Text: "hello"})
+	// 2. Substring user "clay" chats -> ignored (no partial match!)
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u8", UserName: "clay", Text: "hi"})
+	// 3. VIP "gzclayground" chats twice (case-insensitive match!) -> shouted out ONLY ONCE
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "gzclayground", Text: "hey!"})
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "gzclayground", Text: "second msg"})
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 1
+	}, 2*time.Second, 20*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+
+	mu.Lock()
+	require.Equal(t, []string{"gzclayground"}, shoutouts)
+	require.Equal(t, []string{"Welcome gzclayground! Shouted out 1: gzclayground"}, chats)
+	shoutouts = nil
+	chats = nil
+	mu.Unlock()
+
+	// 4. New stream session resets session list -> VIP chats again and gets shouted out!
+	eng.OnStreamSessionStart()
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "GZClayground", Text: "new stream!"})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 1
+	}, 2*time.Second, 20*time.Millisecond)
+
+	mu.Lock()
+	require.Equal(t, []string{"GZClayground"}, shoutouts)
+	mu.Unlock()
+
+	// 5. list_remove & list_clear sub-actions
+	require.NoError(t, eng.RunActionByID("act-list-ops", nil, true))
+	gv, ok := st.GetGlobalVar("vip_shoutouts", false)
+	require.True(t, ok)
+	require.Equal(t, `["GZClayground"]`, gv.Value)
+	sv, ok := st.GetGlobalVar("shouted_out", true)
+	require.True(t, ok)
+	require.Equal(t, "[]", sv.Value)
+}
+
+func TestForEachSubActionLoopContinueStopDelayAndCap(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	require.NoError(t, st.SetGlobalVar("vip_list", "list", `["Alpha","BadUser","Gamma"]`, true))
+
+	huge := make([]string, 260)
+	for i := range huge {
+		huge[i] = "User" + strconv.Itoa(i)
+	}
+	require.NoError(t, st.SetGlobalVar("huge_list", "list", config.FormatBotList(huge), true))
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_list", Scope: "session", Kind: "list"},
+		{Name: "huge_list", Scope: "session", Kind: "list"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-target",
+			Name:    "Shoutout Item",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "chk-bad",
+					Kind:           "if_else",
+					Enabled:        true,
+					LHS:            "%arg0%",
+					Operator:       "eq",
+					RHS:            "BadUser",
+					ThenSubActions: []config.BotSubActionDef{{ID: "brk", Kind: "break", Enabled: true}},
+				},
+				{
+					ID:       "say",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Shoutout %arg0% (%loopIndex%/%loopCount%)",
+				},
+			},
+		},
+		{
+			ID:      "act-loop-continue",
+			Name:    "Loop Continue",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "fe-cont",
+					Kind:           "foreach",
+					Enabled:        true,
+					ListSource:     "%session.vip_list%",
+					TargetActionID: "act-target",
+					ItemVar:        "arg0",
+					StopOnBreak:    false,
+				},
+				{ID: "after-cont", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "DONE-CONT"},
+			},
+		},
+		{
+			ID:      "act-loop-stop",
+			Name:    "Loop StopOnBreak",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "fe-stop",
+					Kind:           "foreach",
+					Enabled:        true,
+					ListSource:     "%session.vip_list%",
+					TargetActionID: "act-target",
+					ItemVar:        "arg0",
+					StopOnBreak:    true,
+				},
+				{ID: "after-stop", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "DONE-STOP"},
+			},
+		},
+		{
+			ID:      "act-loop-empty",
+			Name:    "Loop Empty",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "fe-empty",
+					Kind:           "foreach",
+					Enabled:        true,
+					ListSource:     "",
+					TargetActionID: "act-target",
+				},
+			},
+		},
+		{
+			ID:      "act-count-target",
+			Name:    "Count Target",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{ID: "cnt", Kind: "inc_var", Enabled: true, Scope: "session", Key: "cap_hits", Delta: 1},
+			},
+		},
+		{
+			ID:      "act-loop-cap",
+			Name:    "Loop Cap",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "fe-cap",
+					Kind:           "foreach",
+					Enabled:        true,
+					ListSource:     "%session.huge_list%",
+					TargetActionID: "act-count-target",
+				},
+			},
+		},
+		{
+			ID:      "act-self-loop",
+			Name:    "Self Loop",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "fe-self",
+					Kind:           "foreach",
+					Enabled:        true,
+					ListSource:     "one",
+					TargetActionID: "act-self-loop",
+				},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var chats []string
+	var logs []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			chats = append(chats, text)
+			mu.Unlock()
+			return nil
+		},
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, format)
+			mu.Unlock()
+		},
+	})
+	defer func() { _ = eng.Close() }()
+	eng.SyncConfig()
+
+	// A. StopOnBreak=false skips BadUser ("continue") and completes Gamma + post-loop step.
+	require.NoError(t, eng.RunActionByID("act-loop-continue", nil, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"Shoutout Alpha (0/3)",
+		"Shoutout Gamma (2/3)",
+		"DONE-CONT",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// B. StopOnBreak=true aborts loop at BadUser, while parent action continues after foreach.
+	require.NoError(t, eng.RunActionByID("act-loop-stop", nil, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"Shoutout Alpha (0/3)",
+		"DONE-STOP",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// C. Empty list is a clean no-op.
+	require.NoError(t, eng.RunActionByID("act-loop-empty", nil, true))
+	mu.Lock()
+	require.Empty(t, chats)
+	mu.Unlock()
+
+	// D. DelayMs + cancelled context aborts promptly without running remaining items.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	eng.executeAction(ctx, cfg.Bot, config.BotActionDef{
+		ID:      "act-delay-loop",
+		Enabled: true,
+		SubActions: []config.BotSubActionDef{
+			{
+				ID:             "fe-delay",
+				Kind:           "foreach",
+				Enabled:        true,
+				ListSource:     "one, two, three",
+				TargetActionID: "act-target",
+				ItemVar:        "arg0",
+				DelayMs:        250,
+			},
+		},
+	}, &execState{})
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+	mu.Lock()
+	require.Len(t, chats, 1)
+	require.Equal(t, "Shoutout one (0/3)", chats[0])
+	chats = nil
+	mu.Unlock()
+
+	// E. Cap at maxForEachIterations (250) and log truncation.
+	require.NoError(t, eng.RunActionByID("act-loop-cap", nil, true))
+	capVar, ok := st.GetGlobalVar("cap_hits", true)
+	require.True(t, ok)
+	require.Equal(t, strconv.Itoa(maxForEachIterations), capVar.Value)
+	mu.Lock()
+	require.Contains(t, logs, "For Each capped at %d items (list had %d items)")
+	mu.Unlock()
+
+	// F. Self-recursion terminates safely at maxActionDepth without panicking or hanging.
+	require.NoError(t, eng.RunActionByID("act-self-loop", nil, true))
+}

@@ -197,6 +197,33 @@ var universalChatSlang = map[string]bool{
 	"haha": true, "hahaha": true, "hahahaha": true, "hehe": true, "wow": true,
 }
 
+var universalChatSlangRuns = buildUniversalChatSlangRuns()
+
+func buildUniversalChatSlangRuns() [][]runeRun {
+	out := make([][]runeRun, 0, len(universalChatSlang))
+	for tok := range universalChatSlang {
+		// Exclude "k" so Portuguese laughs like "kkkk"/"kkkkk" are not treated as elongated "k".
+		if tok == "k" {
+			continue
+		}
+		out = append(out, encodeRuneRuns(tok))
+	}
+	return out
+}
+
+func isUniversalChatSlangWord(w string) bool {
+	if universalChatSlang[w] {
+		return true
+	}
+	runs := encodeRuneRuns(w)
+	for _, pat := range universalChatSlangRuns {
+		if matchElongatedRuns(pat, runs) {
+			return true
+		}
+	}
+	return false
+}
+
 // StripEmoteSpans removes platform emote spans from text and collapses redundant whitespace.
 func StripEmoteSpans(text string, spans []chat.EmoteSpan) string {
 	if text == "" || len(spans) == 0 {
@@ -256,7 +283,7 @@ func isAllUniversalChatSlang(probe string) bool {
 		return true
 	}
 	for _, w := range words {
-		if !universalChatSlang[w] {
+		if !isUniversalChatSlangWord(w) {
 			return false
 		}
 	}
@@ -482,13 +509,32 @@ func refineLatinISO(probe, iso string) string {
 	return iso
 }
 
+// DetectOptions configures foreign-language detection behavior.
+type DetectOptions struct {
+	TargetLang    string
+	MinConfidence float64
+	IgnorePhrases []string
+}
+
 // DetectSentenceLang detects the ISO-639-1 language of an individual sentence within a message.
 // Short 1-word continuations (like "Hoy!") that are not universal chat slang or target-language words
 // inherit fallbackSourceLang when present.
 func DetectSentenceLang(sentence, targetLang, fallbackSourceLang string) string {
-	target := NormalizeTargetLang(targetLang)
+	return DetectSentenceLangWithOptions(sentence, fallbackSourceLang, DetectOptions{
+		TargetLang:    targetLang,
+		MinConfidence: DefaultMinConfidence,
+	})
+}
+
+// DetectSentenceLangWithOptions detects the ISO-639-1 language of an individual sentence
+// while respecting custom ignore-translation phrases.
+func DetectSentenceLangWithOptions(sentence, fallbackSourceLang string, opts DetectOptions) string {
+	target := NormalizeTargetLang(opts.TargetLang)
 	fallback := NormalizeLangCode(fallbackSourceLang)
 	probe := cleanProbeText(sentence)
+	if len(opts.IgnorePhrases) > 0 {
+		probe = NewIgnoreMatcher(opts.IgnorePhrases).StripFromProbe(probe)
+	}
 	if probe == "" || !hasTranslatableLetters(probe) {
 		return target
 	}
@@ -501,7 +547,7 @@ func DetectSentenceLang(sentence, targetLang, fallbackSourceLang string) string 
 	if hinted := refineLatinISO(probe, ""); hinted != "" {
 		return hinted
 	}
-	shouldTrans, iso, _ := ShouldTranslate(sentence, nil, target, DefaultMinConfidence)
+	shouldTrans, iso, _ := ShouldTranslateWithOptions(sentence, nil, opts)
 	if shouldTrans && iso != "" {
 		return iso
 	}
@@ -520,8 +566,17 @@ func DetectSentenceLang(sentence, targetLang, fallbackSourceLang string) string 
 
 // DetectSourceLang detects the most likely ISO-639-1 source language code for text relative to targetLang.
 func DetectSourceLang(text, targetLang string) string {
-	target := NormalizeTargetLang(targetLang)
-	shouldTrans, iso, _ := ShouldTranslate(text, nil, target, DefaultMinConfidence)
+	return DetectSourceLangWithOptions(text, DetectOptions{
+		TargetLang:    targetLang,
+		MinConfidence: DefaultMinConfidence,
+	})
+}
+
+// DetectSourceLangWithOptions detects the most likely ISO-639-1 source language code for text
+// using opts (target language, confidence threshold, and ignore phrases).
+func DetectSourceLangWithOptions(text string, opts DetectOptions) string {
+	target := NormalizeTargetLang(opts.TargetLang)
+	shouldTrans, iso, _ := ShouldTranslateWithOptions(text, nil, opts)
 	if shouldTrans && iso != "" {
 		return iso
 	}
@@ -531,11 +586,25 @@ func DetectSourceLang(text, targetLang string) string {
 // ShouldTranslate evaluates whether a chat message is in a foreign language relative to targetLang
 // and returns (shouldTranslate, detectedISOLang, cleanTextWithoutEmotes).
 func ShouldTranslate(text string, emoteSpans []chat.EmoteSpan, targetLang string, minConfidence float64) (bool, string, string) {
-	target := NormalizeTargetLang(targetLang)
-	minConf := NormalizeMinConfidence(minConfidence)
+	return ShouldTranslateWithOptions(text, emoteSpans, DetectOptions{
+		TargetLang:    targetLang,
+		MinConfidence: minConfidence,
+	})
+}
+
+// ShouldTranslateWithOptions evaluates whether a chat message is in a foreign language relative to opts.TargetLang
+// after stripping emotes, URLs, @mentions, and any configured opts.IgnorePhrases from the detection probe.
+// When translation is needed, the returned third value preserves the full cleanText (without emotes)
+// so ignored phrases in mixed messages remain intact for TTS and chat logs.
+func ShouldTranslateWithOptions(text string, emoteSpans []chat.EmoteSpan, opts DetectOptions) (bool, string, string) {
+	target := NormalizeTargetLang(opts.TargetLang)
+	minConf := NormalizeMinConfidence(opts.MinConfidence)
 
 	cleanText := StripEmoteSpans(text, emoteSpans)
 	probe := cleanProbeText(cleanText)
+	if len(opts.IgnorePhrases) > 0 {
+		probe = NewIgnoreMatcher(opts.IgnorePhrases).StripFromProbe(probe)
+	}
 	if probe == "" {
 		return false, "", ""
 	}

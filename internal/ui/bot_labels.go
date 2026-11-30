@@ -46,6 +46,7 @@ var botSubActionKindOptions = []botOption{
 	{Key: "send_chat", Label: "Send Chat Message"},
 	{Key: "speak_tts", Label: "Speak Text-to-Speech (TTS)"},
 	{Key: "play_sound", Label: "Play Sound File"},
+	{Key: "platform_action", Label: "Platform Action (Twitch)"},
 	{Key: "moderate", Label: "Moderate User / Message"},
 	{Key: "redemption_status", Label: "Fulfill / Refund Channel Point Redemption"},
 	{Key: "set_var", Label: "Set Variable"},
@@ -57,6 +58,7 @@ var botSubActionKindOptions = []botOption{
 	{Key: "plugin_action", Label: "Run Plugin Action"},
 	{Key: "overlay_broadcast", Label: "Send Overlay Event"},
 	{Key: "run_action", Label: "Run Another Action"},
+	{Key: "foreach", Label: "For Each (Loop Over List)"},
 	{Key: "if_else", Label: "If / Else Condition"},
 	{Key: "break", Label: "Stop Action (Break)"},
 }
@@ -151,6 +153,7 @@ var botVarScopeOptions = []botOption{
 	{Key: "session", Label: "Session (Current Stream)"},
 	{Key: "action", Label: "Per-Action (Current Run)"},
 	{Key: "user_persistent", Label: "Per-User (Saved)"},
+	{Key: "arg", Label: "Argument (Current Run)"},
 }
 
 var botGlobalVarScopeOptions = botVarScopeOptions[:2]
@@ -163,9 +166,21 @@ func canonicalBotVarScope(scope string) string {
 		return "action"
 	case "user", "user_persistent":
 		return "user_persistent"
+	case "arg", "argument":
+		return "arg"
 	default:
 		return "global_persistent"
 	}
+}
+
+var botSetVarModeOptions = []botOption{
+	{Key: "direct", Label: "Direct Value"},
+	{Key: "list_add_unique", Label: "List: Add Unique Item"},
+	{Key: "list_append", Label: "List: Add Item (Append)"},
+	{Key: "list_remove", Label: "List: Remove Item"},
+	{Key: "list_clear", Label: "List: Clear All Items"},
+	{Key: "regex_extract", Label: "Regex Extract (Match → Output)"},
+	{Key: "regex_replace", Label: "Regex Replace (Pattern → Output)"},
 }
 
 var botVarKindOptions = []botOption{
@@ -173,12 +188,15 @@ var botVarKindOptions = []botOption{
 	{Key: "int", Label: "Whole Number (Int)"},
 	{Key: "float", Label: "Decimal (Float)"},
 	{Key: "bool", Label: "True / False (Bool)"},
+	{Key: "list", Label: "List / Array"},
 }
 
 var botConditionOperatorOptions = []botOption{
 	{Key: "eq", Label: "Equals"},
 	{Key: "neq", Label: "Does Not Equal"},
 	{Key: "contains", Label: "Contains"},
+	{Key: "list_contains", Label: "Contains Item (List)"},
+	{Key: "list_not_contains", Label: "Does Not Contain Item (List)"},
 	{Key: "gt", Label: "Greater Than (>)"},
 	{Key: "gte", Label: "Greater Than or Equal (≥)"},
 	{Key: "lt", Label: "Less Than (<)"},
@@ -255,6 +273,17 @@ var botItemFilterModeOptions = []botOption{
 var botRedemptionStatusOptions = []botOption{
 	{Key: "FULFILLED", Label: "Fulfill Redemption"},
 	{Key: "CANCELED", Label: "Refund / Cancel Redemption"},
+}
+
+var botPlatformActionPlatformOptions = []botOption{
+	{Key: "twitch", Label: "Twitch"},
+}
+
+var botTwitchActionOpOptions = []botOption{
+	{Key: "shoutout", Label: "Send Shoutout (/shoutout)"},
+	{Key: "create_clip", Label: "Create Clip"},
+	{Key: "stream_marker", Label: "Create Stream Marker"},
+	{Key: "update_channel_info", Label: "Update Channel Info (Title / Category / Tags)"},
 }
 
 type botPlatformEventSpec struct {

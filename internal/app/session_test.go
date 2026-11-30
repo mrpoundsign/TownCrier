@@ -1,18 +1,21 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
+	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -1790,6 +1793,399 @@ func TestSessionSaveWindowGeometry(t *testing.T) {
 	}
 	if stored.WindowWidth != config.MinWindowWidth || stored.WindowHeight != 1024 || !stored.WindowMaximized {
 		t.Fatalf("unexpected persisted window geometry: %dx%d max=%v", stored.WindowWidth, stored.WindowHeight, stored.WindowMaximized)
+	}
+}
+
+func TestSessionOverlayChatReloadOnGoLive(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Bot.Enabled = false
+	cfg.Logging.Enabled = true
+	cfg.Logging.SessionResumeWindowMinutes = 60
+	cfg.WebSocket.ChatOverlayEnabled = true
+	cfg.WebSocket.ChatOverlayFadeSeconds = 30
+	cfg.WebSocket.Port = 0
+
+	sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	defer func() { _ = sqlStore.Close() }()
+
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+	defer func() { _ = logMgr.Close() }()
+
+	// Seed a closed previous stream session older than the 60m resume window
+	tOld := time.Now().UTC().Add(-2 * time.Hour)
+	oldSess, err := sqlStore.StartSession(ctx, tOld, "twitch", "streamer")
+	if err != nil {
+		t.Fatalf("StartSession(old): %v", err)
+	}
+	if err := sqlStore.Append(ctx, &eventlog.Entry{
+		ID:        "old-session-msg",
+		SessionID: oldSess.ID,
+		CreatedAt: tOld.Add(15 * time.Minute),
+		Platform:  "twitch",
+		Channel:   "streamer",
+		Kind:      "message",
+		UserID:    "u-old",
+		UserName:  "oldviewer",
+		RawText:   "From yesterday",
+		Outcome:   eventlog.OutcomeTTSDisabled,
+	}); err != nil {
+		t.Fatalf("Append(old): %v", err)
+	}
+	if err := sqlStore.EndSession(ctx, oldSess.ID, tOld.Add(20*time.Minute)); err != nil {
+		t.Fatalf("EndSession(old): %v", err)
+	}
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	sess.SetEventLogger(logMgr)
+	if err := sess.Start(); err != nil {
+		t.Fatalf("Session.Start: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	srv := sess.WSServer()
+	if srv == nil || !srv.IsRunning() {
+		t.Fatal("expected WSServer to be running for ChatOverlayEnabled")
+	}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", srv.Port())
+
+	// Connect an SSE subscriber to /api/overlay/stream
+	sseCtx, sseCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/api/overlay/stream", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /api/overlay/stream failed: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+
+	sseCh := make(chan ws.OverlayStreamEvent, 16)
+	go func() {
+		scanner := bufio.NewScanner(sseResp.Body)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if after, ok := strings.CutPrefix(line, "data: "); ok {
+				var ev ws.OverlayStreamEvent
+				if json.Unmarshal([]byte(after), &ev) == nil {
+					sseCh <- ev
+				}
+			}
+		}
+	}()
+
+	// Wait briefly for subscription registration before transitioning live
+	time.Sleep(40 * time.Millisecond)
+
+	// 1. Go live on Twitch -> starts new StreamSession (distinct from oldSess) and broadcasts chat_reload
+	sess.UpdatePlatformStreamState("twitch", "streamer", true)
+	sid1 := sess.ActiveSessionID()
+	if sid1 <= 0 || sid1 == oldSess.ID {
+		t.Fatalf("expected new session ID distinct from %d, got %d", oldSess.ID, sid1)
+	}
+
+	select {
+	case ev := <-sseCh:
+		if ev.Kind != "chat_reload" || ev.SessionID != sid1 {
+			t.Fatalf("expected chat_reload with session_id=%d, got %+v", sid1, ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for chat_reload SSE event on go-live")
+	}
+
+	// 2. Second platform joins same live session -> should NOT broadcast chat_reload
+	sess.UpdatePlatformStreamState("kick", "streamer", true)
+	if sess.ActiveSessionID() != sid1 {
+		t.Fatalf("expected kick to join session %d, got %d", sid1, sess.ActiveSessionID())
+	}
+	select {
+	case ev := <-sseCh:
+		t.Fatalf("did not expect SSE event when second platform joined existing session, got %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 3. Dispatch a live message -> stamped with sid1, streamed via SSE, and returned by /api/overlay/chat
+	if err := sess.DispatchEvent(&chat.Event{
+		ID:          "live-msg-1",
+		Platform:    "twitch",
+		Channel:     "streamer",
+		Kind:        chat.EventKindMessage,
+		UserID:      "u1",
+		UserName:    "viewer1",
+		DisplayName: "Viewer1",
+		Text:        "Hello new stream!",
+		Timestamp:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("DispatchEvent: %v", err)
+	}
+
+	select {
+	case ev := <-sseCh:
+		if ev.Kind != "append" || ev.Entry == nil || ev.Entry.ID != "live-msg-1" || ev.Entry.SessionID != sid1 {
+			t.Fatalf("expected append event for live-msg-1 in session %d, got %+v", sid1, ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for append SSE event")
+	}
+
+	resSnap, err := http.Get(baseURL + "/api/overlay/chat")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/chat failed: %v", err)
+	}
+	var snap ws.ChatOverlaySnapshot
+	if err := json.NewDecoder(resSnap.Body).Decode(&snap); err != nil {
+		_ = resSnap.Body.Close()
+		t.Fatalf("decode ChatOverlaySnapshot: %v", err)
+	}
+	_ = resSnap.Body.Close()
+	if snap.SessionID != sid1 || snap.FadeSeconds != 30 {
+		t.Fatalf("expected snapshot session_id=%d fade_seconds=30, got session_id=%d fade_seconds=%d", sid1, snap.SessionID, snap.FadeSeconds)
+	}
+	if len(snap.Entries) != 1 || snap.Entries[0].ID != "live-msg-1" {
+		t.Fatalf("expected only live-msg-1 in snapshot, got %+v", snap.Entries)
+	}
+
+	// 4. Go offline -> should NOT clear/reload overlay
+	sess.UpdatePlatformStreamState("twitch", "streamer", false)
+	sess.UpdatePlatformStreamState("kick", "streamer", false)
+	if sess.ActiveSessionID() != 0 {
+		t.Fatalf("expected ActiveSessionID=0 after going offline, got %d", sess.ActiveSessionID())
+	}
+	select {
+	case ev := <-sseCh:
+		t.Fatalf("did not expect chat_reload when going offline, got %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 5. Reconnect within resume window -> resumes sid1 and broadcasts chat_reload with sid1
+	sess.UpdatePlatformStreamState("twitch", "streamer", true)
+	if sess.ActiveSessionID() != sid1 {
+		t.Fatalf("expected resumed session %d, got %d", sid1, sess.ActiveSessionID())
+	}
+	select {
+	case ev := <-sseCh:
+		if ev.Kind != "chat_reload" || ev.SessionID != sid1 {
+			t.Fatalf("expected chat_reload with resumed session_id=%d, got %+v", sid1, ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for chat_reload on session resume")
+	}
+}
+
+func TestSessionDispatchEventIgnoreTranslationPhrases(t *testing.T) {
+	ctx := context.Background()
+	var apiHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"translatedText": "Should not be called",
+		})
+	}))
+	defer ts.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Translation.Enabled = true
+	cfg.Translation.Provider = config.TranslationProviderLibreTranslate
+	cfg.Translation.TargetLang = "en"
+	cfg.Translation.MinConfidence = 0.65
+	cfg.Translation.EndpointURL = ts.URL
+	cfg.Translation.IgnorePhrases = []string{"(hi, hello) nana"}
+
+	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	trSvc := translate.NewService()
+	trSvc.SetHTTPClient(ts.Client())
+	session.SetTranslator(trSvc)
+	if err := session.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = session.Stop() }()
+
+	itemCh := make(chan *queue.Item, 2)
+	session.Queue().SetOnItemStarted(func(item *queue.Item) {
+		itemCh <- item
+	})
+
+	ev := &chat.Event{
+		ID:          "msg-ignore-1",
+		Platform:    "twitch",
+		Channel:     "mrpoundsign",
+		UserID:      "u-viewer",
+		UserName:    "viewer",
+		DisplayName: "Viewer",
+		Kind:        chat.EventKindMessage,
+		Text:        "hiii nanaaa!!",
+	}
+	if err := session.DispatchEvent(ev); err != nil {
+		t.Fatalf("DispatchEvent failed: %v", err)
+	}
+
+	select {
+	case item := <-itemCh:
+		if item.Text != "Viewer says: hii nanaa!" {
+			t.Errorf("unexpected spoken text: %q", item.Text)
+		}
+		if item.Event != nil && item.Event.TranslatedText != "" {
+			t.Errorf("expected empty TranslatedText for ignored phrase, got %q", item.Event.TranslatedText)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for spoken item")
+	}
+
+	if apiHits.Load() != 0 {
+		t.Fatalf("expected 0 translation API hits for ignored phrase, got %d", apiHits.Load())
+	}
+
+	testRes, _, err := session.TestTranslationForProvider(ctx, "", "hiii nanaaa!!")
+	if err != nil {
+		t.Fatalf("TestTranslationForProvider failed: %v", err)
+	}
+	if testRes.TranslatedText != "" || len(testRes.Sentences) == 0 || !testRes.Sentences[0].SkippedIgnored {
+		t.Fatalf("expected SkippedIgnored test result, got %+v", testRes)
+	}
+}
+
+func TestDispatchEventIgnoreBroadcaster(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.TTS.OutputMode = config.TTSModeAlwaysOn
+	cfg.Bots.IgnoreBroadcaster = true
+	tw := cfg.Platforms["twitch"]
+	tw.Enabled = true
+	tw.AccountName = "mrpoundsign"
+	cfg.Platforms["twitch"] = tw
+
+	cfg.Bot.Enabled = true
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{
+			ID:         "cmd-ping",
+			Name:       "Ping",
+			Enabled:    true,
+			Trigger:    "!ping",
+			MatchMode:  "prefix",
+			ConsumeTTS: true,
+			ActionID:   "act-ping",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-ping",
+			Name:    "Set Ping Var",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-ping", Kind: "set_var", Enabled: true, Scope: "global_ephemeral", Key: "broadcaster_ping", VarKind: "string", Value: "%user%"},
+			},
+		},
+	}
+
+	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	if err := session.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = session.Stop() }()
+
+	spokenCh := make(chan *queue.Item, 10)
+	session.Queue().SetOnItemStarted(func(item *queue.Item) {
+		spokenCh <- item
+	})
+
+	// Broadcaster must NOT be flagged as a bot for botEngine / pluginMgr IsBotSignal
+	broadcasterEv := &chat.Event{
+		ID:          "msg-bc-1",
+		Platform:    "twitch",
+		UserName:    "mrpoundsign",
+		DisplayName: "MrPoundSign",
+		Roles:       []string{"broadcaster"},
+		Kind:        chat.EventKindMessage,
+		Text:        "hello my own chat",
+	}
+	if session.shouldIgnoreForBotsOrViewers(broadcasterEv, session.Config()) {
+		t.Fatal("expected broadcaster event not to set bot IsBotSignal")
+	}
+
+	// 1. With IgnoreBroadcaster=true, broadcaster chat is suppressed from TTS queue
+	if err := session.DispatchEvent(broadcasterEv); err != nil {
+		t.Fatalf("DispatchEvent broadcaster: %v", err)
+	}
+	select {
+	case got := <-spokenCh:
+		t.Fatalf("expected broadcaster message suppressed when IgnoreBroadcaster=true, got %q", got.Text)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Regular chatter is still spoken
+	viewerEv := &chat.Event{
+		ID:          "msg-viewer-1",
+		Platform:    "twitch",
+		UserName:    "alice",
+		DisplayName: "Alice",
+		Kind:        chat.EventKindMessage,
+		Text:        "hi streamer",
+	}
+	if err := session.DispatchEvent(viewerEv); err != nil {
+		t.Fatalf("DispatchEvent viewer: %v", err)
+	}
+	select {
+	case got := <-spokenCh:
+		if got.Text != "Alice says: hi streamer" {
+			t.Fatalf("unexpected viewer item text: %q", got.Text)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for viewer TTS item")
+	}
+
+	// Bot commands from the broadcaster still run even when IgnoreBroadcaster=true
+	cmdEv := &chat.Event{
+		ID:          "msg-bc-cmd",
+		Platform:    "twitch",
+		UserName:    "mrpoundsign",
+		DisplayName: "MrPoundSign",
+		Roles:       []string{"broadcaster"},
+		Kind:        chat.EventKindMessage,
+		Text:        "!ping",
+	}
+	if err := session.DispatchEvent(cmdEv); err != nil {
+		t.Fatalf("DispatchEvent broadcaster command: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if val, ok := session.BotEngine().Store().GetGlobalVar("broadcaster_ping", true); ok && val.Value == "mrpoundsign" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if val, ok := session.BotEngine().Store().GetGlobalVar("broadcaster_ping", true); !ok || val.Value != "mrpoundsign" {
+		t.Fatalf("expected botEngine to execute broadcaster command with IsBotSignal=false, got (%+v, %v)", val, ok)
+	}
+
+	// 2. With IgnoreBroadcaster=false, broadcaster chat IS queued for TTS
+	if err := session.UpdateConfig(func(c *config.Config) {
+		c.Bots.IgnoreBroadcaster = false
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	broadcasterEv2 := &chat.Event{
+		ID:          "msg-bc-2",
+		Platform:    "twitch",
+		UserName:    "mrpoundsign",
+		DisplayName: "MrPoundSign",
+		Roles:       []string{"broadcaster"},
+		Kind:        chat.EventKindMessage,
+		Text:        "solo test message",
+	}
+	if err := session.DispatchEvent(broadcasterEv2); err != nil {
+		t.Fatalf("DispatchEvent broadcaster after disable: %v", err)
+	}
+	select {
+	case got := <-spokenCh:
+		if got.Text != "Mr Pound Sign says: solo test message" {
+			t.Fatalf("unexpected broadcaster item text: %q", got.Text)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for broadcaster TTS item after IgnoreBroadcaster=false")
 	}
 }
 

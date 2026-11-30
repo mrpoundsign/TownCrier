@@ -18,6 +18,24 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
+// PlatformActionRequest describes a platform-native bot sub-action request (e.g., Twitch shoutout, clip, marker, channel info).
+type PlatformActionRequest struct {
+	Platform  string
+	Operation string
+	Target    string
+	Text      string
+	SendAs    string
+	Category  string
+	Tags      []string
+}
+
+// PlatformActionResult returns metadata produced by a platform-native bot sub-action.
+type PlatformActionResult struct {
+	ClipURL      string
+	ResolvedUser string
+	ResolvedID   string
+}
+
 // HostBridge connects the bot automation engine to TownCrier subsystems without import cycles.
 type HostBridge struct {
 	GetConfig        func() *config.Config
@@ -27,6 +45,7 @@ type HostBridge struct {
 	SendChat               func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error
 	Moderate               func(ctx context.Context, platform, action, userID, userName, messageID string, durationSec int, reason string) error
 	UpdateRedemptionStatus func(ctx context.Context, platform, rewardID, redemptionID, status string) error
+	PlatformAction         func(ctx context.Context, req PlatformActionRequest) (PlatformActionResult, error)
 	OverlayBroadcast       func(pluginUUID, eventName, jsonPayload string)
 	RunPluginAction  func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error)
 	GetOBSPassword         func() string

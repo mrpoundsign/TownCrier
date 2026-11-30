@@ -559,6 +559,14 @@ func chatIconScale(scale float32) float32 {
 	return scale
 }
 
+func chatBaseTextSize() float32 {
+	return (&ObsidianTheme{}).Size(theme.SizeNameText)
+}
+
+func chatBaseInnerPadding() float32 {
+	return (&ObsidianTheme{}).Size(theme.SizeNameInnerPadding)
+}
+
 // ScaledChatTheme wraps ObsidianTheme to scale text, inline icons, and cell padding inside chat panels
 // without affecting the rest of the application UI.
 type ScaledChatTheme struct {

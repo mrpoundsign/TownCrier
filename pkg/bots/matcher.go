@@ -169,3 +169,63 @@ func (m *Matcher) RemoveBot(name string) {
 	delete(m.knownBots, strings.ToLower(strings.TrimSpace(name)))
 }
 
+// IsBroadcaster reports whether the given chat event was authored by the channel's broadcaster,
+// based on event roles, configured platform AccountName, or event.Channel.
+func IsBroadcaster(event *chat.Event, cfg *config.Config) bool {
+	if event == nil {
+		return false
+	}
+
+	for _, r := range event.Roles {
+		switch strings.ToLower(strings.TrimSpace(r)) {
+		case "broadcaster", "owner", "streamer", "host":
+			return true
+		}
+	}
+
+	uNameClean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(event.UserName), "@"))
+	uIDClean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(event.UserID), "@"))
+	if uNameClean == "" && uIDClean == "" {
+		return false
+	}
+
+	if cfg != nil && len(cfg.Platforms) > 0 {
+		platKey := strings.ToLower(strings.TrimSpace(event.Platform))
+		pCfg, ok := cfg.Platforms[platKey]
+		if !ok {
+			pCfg, ok = cfg.Platforms[event.Platform]
+		}
+		if ok {
+			accClean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(pCfg.AccountName), "@"))
+			if accClean != "" && ((uNameClean != "" && uNameClean == accClean) || (uIDClean != "" && uIDClean == accClean)) {
+				return true
+			}
+		}
+	}
+
+	chClean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(event.Channel), "@"))
+	if chClean != "" && uNameClean != "" && uNameClean == chClean {
+		return true
+	}
+
+	return false
+}
+
+// ShouldIgnoreBroadcaster determines whether a chat message should be skipped from TTS
+// because IgnoreBroadcaster is enabled and the author is the broadcaster (unless explicitly Allowed).
+func ShouldIgnoreBroadcaster(event *chat.Event, cfg *config.Config) bool {
+	if event == nil || cfg == nil || !cfg.Bots.IgnoreBroadcaster {
+		return false
+	}
+	if event.Kind != "" && event.Kind != chat.EventKindMessage {
+		return false
+	}
+	if len(cfg.Viewers) > 0 {
+		if v, ok := config.LookupViewer(cfg.Viewers, event.Platform, event.UserID, event.UserName); ok && v.Allowed {
+			return false
+		}
+	}
+	return IsBroadcaster(event, cfg)
+}
+
+

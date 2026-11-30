@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
@@ -127,6 +128,7 @@ type BotActionDef struct {
 //   - "delay": delay_ms
 //   - "http_request": method, url, body, headers, save_var
 //   - "run_action": target_action_id
+//   - "foreach": list_source, target_action_id, item_var, delay_ms, stop_on_break
 //   - "overlay_broadcast": plugin_uuid, event_name, payload
 //   - "obs": obs_operation, scene, source, item_enabled, input, muted, text
 //   - "voice_subtitles": operation ("pause"|"resume"|"toggle"|"clear")
@@ -148,31 +150,40 @@ type BotSubActionDef struct {
 	AsAnnouncement bool    `json:"as_announcement,omitempty"`
 	SendAs         string  `json:"send_as,omitempty"` // "", "auto", "bot", "broadcaster"
 
-	// Moderation
-	Operation        string `json:"operation,omitempty"`
-	Target           string `json:"target,omitempty"`
-	DurationSeconds  int    `json:"duration_seconds,omitempty"`
-	Reason           string `json:"reason,omitempty"`
-	RedemptionStatus string `json:"redemption_status,omitempty"` // "FULFILLED" or "CANCELED"
-	RewardID         string `json:"reward_id,omitempty"`
-	RedemptionID     string `json:"redemption_id,omitempty"`
+	// Moderation & Platform Actions
+	Operation        string   `json:"operation,omitempty"`
+	Target           string   `json:"target,omitempty"`
+	DurationSeconds  int      `json:"duration_seconds,omitempty"`
+	Reason           string   `json:"reason,omitempty"`
+	RedemptionStatus string   `json:"redemption_status,omitempty"` // "FULFILLED" or "CANCELED"
+	RewardID         string   `json:"reward_id,omitempty"`
+	RedemptionID     string   `json:"redemption_id,omitempty"`
+	ChannelCategory  string   `json:"channel_category,omitempty"`
+	ChannelTags      []string `json:"channel_tags,omitempty"`
 
 	// Variables
-	Scope   string  `json:"scope,omitempty"`
-	Key     string  `json:"key,omitempty"`
-	VarKind string  `json:"var_kind,omitempty"`
-	Value   string  `json:"value,omitempty"`
-	Delta   float64 `json:"delta,omitempty"`
-	Delete  bool    `json:"delete,omitempty"`
+	Scope        string  `json:"scope,omitempty"`
+	Key          string  `json:"key,omitempty"`
+	VarKind      string  `json:"var_kind,omitempty"`
+	Value        string  `json:"value,omitempty"`
+	ValueMode    string  `json:"value_mode,omitempty"`    // "", "direct", "regex_extract", "regex_replace"
+	RegexPattern string  `json:"regex_pattern,omitempty"` // Go RE2 pattern for regex_extract / regex_replace
+	RegexOutput  string  `json:"regex_output,omitempty"`  // output/replacement template ($1, ${name}, or literal)
+	Delta        float64 `json:"delta,omitempty"`
+	Delete       bool    `json:"delete,omitempty"`
 
 	// Flow control & timing
-	LHS            string            `json:"lhs,omitempty"`
-	Operator       string            `json:"operator,omitempty"`
-	RHS            string            `json:"rhs,omitempty"`
-	ThenSubActions []BotSubActionDef `json:"then_sub_actions,omitempty"`
-	ElseSubActions []BotSubActionDef `json:"else_sub_actions,omitempty"`
-	DelayMs        int               `json:"delay_ms,omitempty"`
-	TargetActionID string            `json:"target_action_id,omitempty"`
+	LHS             string            `json:"lhs,omitempty"`
+	Operator        string            `json:"operator,omitempty"`
+	RHS             string            `json:"rhs,omitempty"`
+	CaseInsensitive *bool             `json:"case_insensitive,omitempty"`
+	ThenSubActions  []BotSubActionDef `json:"then_sub_actions,omitempty"`
+	ElseSubActions  []BotSubActionDef `json:"else_sub_actions,omitempty"`
+	DelayMs         int               `json:"delay_ms,omitempty"`
+	TargetActionID  string            `json:"target_action_id,omitempty"`
+	ListSource      string            `json:"list_source,omitempty"`
+	ItemVar         string            `json:"item_var,omitempty"`
+	StopOnBreak     bool              `json:"stop_on_break,omitempty"`
 
 	// HTTP request
 	Method  string            `json:"method,omitempty"`
@@ -286,9 +297,54 @@ func normalizeBotVarKind(kind string) string {
 		return "float"
 	case "bool", "boolean":
 		return "bool"
+	case "list", "array":
+		return "list"
 	default:
 		return "string"
 	}
+}
+
+// ParseBotList parses either a JSON string array (e.g. ["a","b"]) or comma/newline-separated
+// items into trimmed, non-empty list elements.
+func ParseBotList(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var parsed []string
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+			out := make([]string, 0, len(parsed))
+			for _, item := range parsed {
+				if clean := strings.TrimSpace(item); clean != "" {
+					out = append(out, clean)
+				}
+			}
+			return out
+		}
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if clean := strings.TrimSpace(p); clean != "" {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+// FormatBotList serializes list items as a canonical compact JSON array ("[]" when empty).
+func FormatBotList(items []string) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
 }
 
 func normalizeBotVarScope(scope string, actionOnly bool) string {
@@ -314,11 +370,16 @@ func normalizeBotVariables(vars []BotVariableDef, actionOnly bool) []BotVariable
 		if name == "" {
 			continue
 		}
+		normKind := normalizeBotVarKind(v.Kind)
+		defVal := v.DefaultValue
+		if normKind == "list" {
+			defVal = FormatBotList(ParseBotList(v.DefaultValue))
+		}
 		norm := BotVariableDef{
 			Name:         name,
 			Scope:        normalizeBotVarScope(v.Scope, actionOnly),
-			Kind:         normalizeBotVarKind(v.Kind),
-			DefaultValue: v.DefaultValue,
+			Kind:         normKind,
+			DefaultValue: defVal,
 		}
 		dedupeKey := norm.Scope + "\x00" + strings.ToLower(norm.Name)
 		if idx, dup := seen[dedupeKey]; dup {
@@ -332,6 +393,22 @@ func normalizeBotVariables(vars []BotVariableDef, actionOnly bool) []BotVariable
 		return nil
 	}
 	return out
+}
+
+// IsCaseInsensitive reports whether text comparisons or regex transforms ignore case (defaults to true).
+func (s BotSubActionDef) IsCaseInsensitive() bool {
+	if s.CaseInsensitive == nil {
+		return true
+	}
+	return *s.CaseInsensitive
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func cloneFloat64Ptr(p *float64) *float64 {
@@ -376,6 +453,8 @@ func cloneSubActions(src []BotSubActionDef) []BotSubActionDef {
 			maps.Copy(p, s.Params)
 			out[i].Params = p
 		}
+		out[i].CaseInsensitive = cloneBoolPtr(s.CaseInsensitive)
+		out[i].ChannelTags = slices.Clone(s.ChannelTags)
 		out[i].OBSTransform = cloneOBSTransform(s.OBSTransform)
 		out[i].ThenSubActions = cloneSubActions(s.ThenSubActions)
 		out[i].ElseSubActions = cloneSubActions(s.ElseSubActions)

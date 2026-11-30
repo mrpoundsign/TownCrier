@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.4.0 — 2026-11-30
+
+### Added
+- **Type-Ahead Settings Search (`Ctrl+K` / `Ctrl+F`)**:
+  - Added a live sidebar search bar across all enabled Settings tabs, subsections, cards, and controls with multi-token ranked matching, keyword aliases, direct jump-to-subsection scrolling, and temporary Sky Blue card highlighting.
+- **Bot Automation: `For Each` Loops, List Variables & Twitch Platform Actions (#168, #169, #172, #174)**:
+  - Added **For Each (Loop Over List)** sub-action (#174) and **List / Array** variables with atomic **Set Variable** mutations and **If/Else** item membership checks (#172).
+  - Added `Argument` scope and regex extract/replace transforms in **Set Variable** (#168).
+  - Added **Platform Action** sub-action with Twitch shoutout, clip creation, stream marker, and channel info updates, including stop-on-error validation (#169).
+  - Added a **Case-Insensitive** comparison option to **If/Else** conditions and fixed `!=` evaluation consistency (#167).
+- **Ignore-Translation Phrases**:
+  - Added configurable ignore-translation phrases with `[a,b]` array expansion and repeated-letter elongation matching in **Settings → Translation** so slang, emotes, and recurring catchphrases aren't unnecessarily translated.
+- **Chat Overlay Session Auto-Clear & Auto-Fade**:
+  - Automatically clears standalone (`/overlay/chat`) and unified (`/overlay`) chat overlays when a new livestream session starts or rolls over, and adds a configurable **Auto-Fade** timer in **Settings → OBS & Overlays → Live Chat**.
+- **Ignore Broadcaster Filter**:
+  - Restored the **Ignore Broadcaster** toggle in **Settings → Rules & Safety → Bot Filtering** to mute broadcaster self-chat from TTS while preserving bot commands and plugin dispatch.
+
+### Fixed
+- **Bot Queues & Variables Live Refresh (#173)**:
+  - Automatically refreshes **Bot → Queues & Variables** whenever bot variables change or the sub-tab is selected.
+- **Bot Sub-Action Summary Wrapping (#166)**:
+  - Wraps long Bot sub-action step summaries cleanly without overlapping row action buttons.
+- **Logs Wrapping, Unmounted Settings Layout & Concurrency Races (#170, #171)**:
+  - Fixed multi-line clipping and long-token column overflow in Logs, replaced unmounted Settings `AppTabs` to prevent layout corruption when toggling subsystems, serialized `MainWindow` and platform tab UI updates under `uiRenderMu` (#171), and cleanly tracked/drained coalesced live log render timers (#170).
+- **In-App Update Dialog & Launch Window Stability**:
+  - Sanitized Markdown images and image-comparison tables in the **Update Available** dialog so release notes never overflow the footer or action buttons.
+  - Kept the startup Launch Status checklist compact (`✓ Neural TTS: Ready` with ellipsis truncation) so multi-engine setups do not stretch the splash window.
+
+---
+
 ## v0.3.1 — 2026-11-29
 
 ### Fixed

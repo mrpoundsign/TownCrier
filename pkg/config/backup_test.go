@@ -401,3 +401,31 @@ func TestProgressiveLegacyTranslationUpgradeAndBackupMerge(t *testing.T) {
 	}
 }
 
+func TestBackupTranslationIgnorePhrases(t *testing.T) {
+	src := DefaultConfig()
+	src.Translation.Enabled = true
+	src.Translation.IgnorePhrases = []string{"(hi, hello) nana", "nana"}
+
+	raw, err := ExportBackup(src, "0.2.0")
+	if err != nil {
+		t.Fatalf("ExportBackup failed: %v", err)
+	}
+	bundle, err := ParseBackup(raw)
+	if err != nil {
+		t.Fatalf("ParseBackup failed: %v", err)
+	}
+
+	dst := DefaultConfig()
+	merged, err := ApplyBackup(dst, bundle, DefaultImportOptions())
+	if err != nil {
+		t.Fatalf("ApplyBackup failed: %v", err)
+	}
+	if !slices.Equal(merged.Translation.IgnorePhrases, src.Translation.IgnorePhrases) {
+		t.Fatalf("ApplyBackup IgnorePhrases = %#v, want %#v", merged.Translation.IgnorePhrases, src.Translation.IgnorePhrases)
+	}
+	merged.Translation.IgnorePhrases[0] = "changed"
+	if bundle.Config.Translation.IgnorePhrases[0] != "(hi, hello) nana" {
+		t.Fatal("expected ApplyBackup to clone Translation.IgnorePhrases")
+	}
+}
+

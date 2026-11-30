@@ -196,6 +196,8 @@ func (v *TwitchTabView) SyncTTSState(enabled bool) {
 // UpdateStatus updates the connection status badge on the Twitch tab.
 func (v *TwitchTabView) UpdateStatus(status string, detail string) {
 	fyne.Do(func() {
+		uiRenderMu.Lock()
+		defer uiRenderMu.Unlock()
 		if v.statusBadge == nil {
 			return
 		}

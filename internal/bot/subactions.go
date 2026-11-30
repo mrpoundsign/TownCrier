@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -14,7 +15,10 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
-const maxActionDepth = 8
+const (
+	maxActionDepth       = 8
+	maxForEachIterations = 250
+)
 
 type execState struct {
 	args           map[string]string
@@ -201,16 +205,89 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			e.bridge.Logf("Redemption status sub-action (%s) failed: %v", status, err)
 		}
 
+	case "platform_action":
+		e.execPlatformSubAction(ctx, sa, st)
+
 	case "set_var":
 		key := strings.TrimSpace(e.interpolate(sa.Key, st))
-		val := e.interpolate(sa.Value, st)
+		mode := strings.ToLower(strings.TrimSpace(sa.ValueMode))
 		scope := strings.ToLower(strings.TrimSpace(sa.Scope))
+
+		if !sa.Delete && isListSetVarMode(mode) {
+			item := ""
+			if mode != "list_clear" {
+				item = strings.TrimSpace(e.interpolate(sa.Value, st))
+			}
+			ci := sa.IsCaseInsensitive()
+			switch scope {
+			case "arg", "argument":
+				if key == "" {
+					return
+				}
+				if st.args == nil {
+					st.args = make(map[string]string)
+				}
+				canon := key
+				if existing, ok := resolveActionVarKey(st.args, key); ok {
+					canon = existing
+				}
+				next := mutateListItems(config.ParseBotList(st.args[canon]), mode, item, ci)
+				st.args[canon] = config.FormatBotList(next)
+			case "action", "local", "per_action":
+				if canon, ok := resolveActionVarKey(st.actionVars, key); ok {
+					next := mutateListItems(config.ParseBotList(st.actionVars[canon]), mode, item, ci)
+					st.actionVars[canon] = config.FormatBotList(next)
+					st.actionVarKinds[canon] = "list"
+				}
+			case "user", "user_persistent":
+				if e.store != nil {
+					_, _ = e.store.MutateUserListVar(st.platform, st.userID, key, mode, item, ci)
+				}
+			case "session", "global_ephemeral", "ephemeral":
+				if e.store != nil {
+					_, _ = e.store.MutateGlobalListVar(key, mode, item, ci, true)
+				}
+			default:
+				if e.store != nil {
+					_, _ = e.store.MutateGlobalListVar(key, mode, item, ci, false)
+				}
+			}
+			return
+		}
+
+		var val string
+		if !sa.Delete {
+			var ok bool
+			val, ok = e.evaluateSetVarValue(sa, st)
+			if !ok {
+				return
+			}
+		}
 		switch scope {
+		case "arg", "argument":
+			if key == "" {
+				return
+			}
+			if st.args == nil {
+				st.args = make(map[string]string)
+			}
+			canon := key
+			if existing, ok := resolveActionVarKey(st.args, key); ok {
+				canon = existing
+			}
+			if sa.Delete {
+				delete(st.args, canon)
+			} else {
+				st.args[canon] = val
+			}
 		case "action", "local", "per_action":
 			if canon, ok := resolveActionVarKey(st.actionVars, key); ok {
 				if sa.Delete {
 					st.actionVars[canon] = ""
 				} else {
+					if strings.EqualFold(st.actionVarKinds[canon], "list") || strings.EqualFold(sa.VarKind, "list") {
+						val = config.FormatBotList(config.ParseBotList(val))
+					}
 					st.actionVars[canon] = val
 				}
 			}
@@ -294,7 +371,7 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		lhs := e.interpolate(sa.LHS, st)
 		rhs := e.interpolate(sa.RHS, st)
 		branch := sa.ElseSubActions
-		if evalCondition(lhs, sa.Operator, rhs) {
+		if evalCondition(lhs, sa.Operator, rhs, sa.IsCaseInsensitive()) {
 			branch = sa.ThenSubActions
 		}
 		for _, child := range branch {
@@ -340,6 +417,71 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 				e.executeAction(ctx, cfg, candidate, childState)
 				maps.Copy(st.args, childState.args)
 				break
+			}
+		}
+
+	case "foreach":
+		targetID := strings.TrimSpace(sa.TargetActionID)
+		if targetID == "" || st.depth >= maxActionDepth {
+			return
+		}
+		var targetAction *config.BotActionDef
+		for i := range cfg.Actions {
+			if cfg.Actions[i].ID == targetID || strings.EqualFold(cfg.Actions[i].Name, targetID) {
+				targetAction = &cfg.Actions[i]
+				break
+			}
+		}
+		if targetAction == nil || !targetAction.Enabled {
+			return
+		}
+		rawList := e.interpolate(sa.ListSource, st)
+		items := config.ParseBotList(rawList)
+		if len(items) == 0 {
+			return
+		}
+		if len(items) > maxForEachIterations {
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("For Each capped at %d items (list had %d items)", maxForEachIterations, len(items))
+			}
+			items = items[:maxForEachIterations]
+		}
+		itemKey := strings.TrimSpace(sa.ItemVar)
+		if itemKey == "" {
+			itemKey = "item"
+		}
+		totalStr := strconv.Itoa(len(items))
+		for i, elem := range items {
+			if ctx.Err() != nil || st.broken {
+				return
+			}
+			childArgs := maps.Clone(st.args)
+			if childArgs == nil {
+				childArgs = make(map[string]string, 3)
+			}
+			childArgs[itemKey] = elem
+			childArgs["loopIndex"] = strconv.Itoa(i)
+			childArgs["loopCount"] = totalStr
+			childState := &execState{
+				args:     childArgs,
+				platform: st.platform,
+				userID:   st.userID,
+				channel:  st.channel,
+				replyID:  st.replyID,
+				depth:    st.depth + 1,
+			}
+			e.executeAction(ctx, cfg, *targetAction, childState)
+			if childState.broken && sa.StopOnBreak {
+				break
+			}
+			if sa.DelayMs > 0 && i+1 < len(items) {
+				timer := time.NewTimer(time.Duration(sa.DelayMs) * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
 			}
 		}
 
@@ -401,6 +543,102 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		if err == nil && !cont {
 			st.broken = true
 		}
+	}
+}
+
+func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActionDef, st *execState) {
+	fail := func(msg string) {
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		st.args["platformActionError"] = msg
+		st.broken = true
+		if e.bridge.Logf != nil {
+			e.bridge.Logf("Platform action failed (stopping action): %s", msg)
+		}
+	}
+
+	if e.bridge.PlatformAction == nil {
+		fail("platform action bridge unavailable")
+		return
+	}
+
+	plat := strings.ToLower(strings.TrimSpace(e.interpolate(sa.Platform, st)))
+	if plat == "" {
+		plat = strings.ToLower(strings.TrimSpace(st.platform))
+	}
+	if plat == "" {
+		plat = "twitch"
+	}
+	op := strings.ToLower(strings.TrimSpace(e.interpolate(sa.Operation, st)))
+	if op == "" {
+		fail("platform action operation is required")
+		return
+	}
+
+	target := strings.TrimSpace(e.interpolate(sa.Target, st))
+	if op == "shoutout" && target == "" {
+		target = strings.TrimSpace(st.args["targetUser"])
+		if target == "" {
+			target = strings.TrimSpace(st.args["arg0"])
+		}
+	}
+	target = strings.TrimSpace(strings.TrimPrefix(target, "@"))
+
+	text := strings.TrimSpace(e.interpolate(sa.Text, st))
+	category := strings.TrimSpace(e.interpolate(sa.ChannelCategory, st))
+	var tags []string
+	for _, rawTag := range sa.ChannelTags {
+		if cleanTag := strings.TrimSpace(e.interpolate(rawTag, st)); cleanTag != "" {
+			tags = append(tags, cleanTag)
+		}
+	}
+
+	switch op {
+	case "shoutout":
+		if target == "" {
+			fail("shoutout target username is required")
+			return
+		}
+	case "update_channel_info":
+		if text == "" && category == "" && len(tags) == 0 {
+			fail("update channel info requires a title, category, or at least one tag")
+			return
+		}
+	}
+
+	res, err := e.bridge.PlatformAction(ctx, PlatformActionRequest{
+		Platform:  plat,
+		Operation: op,
+		Target:    target,
+		Text:      text,
+		SendAs:    sa.SendAs,
+		Category:  category,
+		Tags:      tags,
+	})
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+
+	if st.args == nil {
+		st.args = make(map[string]string)
+	}
+	delete(st.args, "platformActionError")
+	if res.ClipURL != "" {
+		st.args["clipUrl"] = res.ClipURL
+		if saveKey := strings.TrimSpace(sa.SaveVar); saveKey != "" {
+			st.args[saveKey] = res.ClipURL
+			if e.store != nil {
+				_ = e.store.SetGlobalVar(saveKey, "string", res.ClipURL, true)
+			}
+		}
+	}
+	if res.ResolvedUser != "" {
+		st.args["shoutoutUser"] = res.ResolvedUser
+	}
+	if res.ResolvedID != "" {
+		st.args["shoutoutUserId"] = res.ResolvedID
 	}
 }
 
@@ -605,6 +843,60 @@ func transformFieldsFromConfig(t *config.BotOBSTransform) map[string]any {
 	return fields
 }
 
+func isListSetVarMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "list_add_unique", "list_append", "list_remove", "list_clear":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) evaluateSetVarValue(sa config.BotSubActionDef, st *execState) (string, bool) {
+	rawVal := e.interpolate(sa.Value, st)
+	mode := strings.ToLower(strings.TrimSpace(sa.ValueMode))
+	switch mode {
+	case "", "direct":
+		return rawVal, true
+	case "regex_replace", "regex_extract":
+		pat := strings.TrimSpace(sa.RegexPattern)
+		if pat == "" {
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("Set Variable (%s) skipped: empty regex pattern", mode)
+			}
+			return "", false
+		}
+		if sa.IsCaseInsensitive() && !strings.HasPrefix(pat, "(?i)") && !strings.HasPrefix(pat, "(?-i)") {
+			pat = "(?i)" + pat
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("Set Variable (%s) invalid regex %q: %v", mode, sa.RegexPattern, err)
+			}
+			return "", false
+		}
+		outTmpl := e.interpolate(sa.RegexOutput, st)
+		if mode == "regex_replace" {
+			return re.ReplaceAllString(rawVal, outTmpl), true
+		}
+		idx := re.FindStringSubmatchIndex(rawVal)
+		if idx == nil {
+			return "", false
+		}
+		if outTmpl == "" {
+			if re.NumSubexp() > 0 {
+				outTmpl = "$1"
+			} else {
+				outTmpl = "$0"
+			}
+		}
+		return string(re.ExpandString(nil, outTmpl, rawVal, idx)), true
+	default:
+		return rawVal, true
+	}
+}
+
 func resolveActionVarKey(m map[string]string, key string) (string, bool) {
 	if m == nil || key == "" {
 		return "", false
@@ -636,12 +928,35 @@ func formatActionIncNumber(val float64, kind string, delta float64) string {
 	return strconv.FormatFloat(val, 'f', -1, 64)
 }
 
-func evalCondition(lhs, op, rhs string) bool {
+func evalCondition(lhs, op, rhs string, caseInsensitive bool) bool {
 	switch strings.ToLower(strings.TrimSpace(op)) {
 	case "neq", "!=":
+		if caseInsensitive {
+			return !strings.EqualFold(lhs, rhs)
+		}
 		return lhs != rhs
 	case "contains":
-		return strings.Contains(strings.ToLower(lhs), strings.ToLower(rhs))
+		if caseInsensitive {
+			return strings.Contains(strings.ToLower(lhs), strings.ToLower(rhs))
+		}
+		return strings.Contains(lhs, rhs)
+	case "list_contains", "in_list":
+		want := strings.TrimSpace(rhs)
+		if want == "" {
+			return false
+		}
+		for _, it := range config.ParseBotList(lhs) {
+			if caseInsensitive {
+				if strings.EqualFold(it, want) {
+					return true
+				}
+			} else if it == want {
+				return true
+			}
+		}
+		return false
+	case "list_not_contains", "not_in_list":
+		return !evalCondition(lhs, "list_contains", rhs, caseInsensitive)
 	case "empty":
 		return strings.TrimSpace(lhs) == ""
 	case "not_empty":
@@ -663,7 +978,10 @@ func evalCondition(lhs, op, rhs string) bool {
 			return lf <= rf
 		}
 	default: // "eq", "=="
-		return strings.EqualFold(lhs, rhs)
+		if caseInsensitive {
+			return strings.EqualFold(lhs, rhs)
+		}
+		return lhs == rhs
 	}
 	return false
 }

@@ -372,6 +372,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			SendChat:               s.SendPlatformChat,
 			Moderate:               s.ModeratePlatformUser,
 			UpdateRedemptionStatus: s.UpdatePlatformRedemptionStatus,
+			PlatformAction:         s.ExecutePlatformAction,
 			OverlayBroadcast: func(pluginUUID, eventName, jsonPayload string) {
 				if s.wsServer != nil {
 					s.wsServer.BroadcastPluginEvent(pluginUUID, eventName, jsonPayload)
@@ -1144,12 +1145,13 @@ func (s *Session) buildTranslationChain(cfg *config.Config) []translate.Options 
 		}
 		prov := config.NormalizeTranslationProvider(entry.Provider)
 		chain = append(chain, translate.Options{
-			Provider:     prov,
-			TargetLang:   tCfg.TargetLang,
-			ContactEmail: entry.ContactEmail,
-			EndpointURL:  entry.EndpointURL,
-			Model:        entry.Model,
-			APIKey:       s.TranslationProviderAPIKey(prov),
+			Provider:      prov,
+			TargetLang:    tCfg.TargetLang,
+			ContactEmail:  entry.ContactEmail,
+			EndpointURL:   entry.EndpointURL,
+			Model:         entry.Model,
+			APIKey:        s.TranslationProviderAPIKey(prov),
+			IgnorePhrases: slices.Clone(tCfg.IgnorePhrases),
 		})
 	}
 	return chain
@@ -1169,16 +1171,19 @@ func (s *Session) buildSingleProviderOptions(cfg *config.Config, provider string
 		}
 	}
 	target := "en"
+	var ignorePhrases []string
 	if cfg != nil {
 		target = cfg.Translation.TargetLang
+		ignorePhrases = slices.Clone(cfg.Translation.IgnorePhrases)
 	}
 	return translate.Options{
-		Provider:     norm,
-		TargetLang:   target,
-		ContactEmail: entry.ContactEmail,
-		EndpointURL:  entry.EndpointURL,
-		Model:        entry.Model,
-		APIKey:       s.TranslationProviderAPIKey(norm),
+		Provider:      norm,
+		TargetLang:    target,
+		ContactEmail:  entry.ContactEmail,
+		EndpointURL:   entry.EndpointURL,
+		Model:         entry.Model,
+		APIKey:        s.TranslationProviderAPIKey(norm),
+		IgnorePhrases: ignorePhrases,
 	}
 }
 
@@ -1199,7 +1204,11 @@ func (s *Session) TestTranslationForProvider(ctx context.Context, provider strin
 	if strings.TrimSpace(sampleText) == "" {
 		sampleText = "Hola amigos, este directo está increíble hoy!"
 	}
-	detectedLang := translate.DetectSourceLang(sampleText, cfg.Translation.TargetLang)
+	detectedLang := translate.DetectSourceLangWithOptions(sampleText, translate.DetectOptions{
+		TargetLang:    cfg.Translation.TargetLang,
+		MinConfidence: cfg.Translation.MinConfidence,
+		IgnorePhrases: cfg.Translation.IgnorePhrases,
+	})
 	start := time.Now()
 	tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -1509,6 +1518,7 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 	}
 
 	if mgr != nil {
+		var startedSID int64
 		s.streamMu.Lock()
 		if len(s.livePlatforms) > 0 && s.activeSessionID == 0 {
 			now := time.Now().UTC()
@@ -1516,6 +1526,7 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 				if s.activeSessionID == 0 {
 					if sess, err := mgr.StartSession(context.Background(), now, p, ch); err == nil && sess != nil && sess.ID > 0 {
 						s.activeSessionID = sess.ID
+						startedSID = sess.ID
 					}
 				} else {
 					_ = mgr.AddSessionPlatform(context.Background(), s.activeSessionID, p, ch)
@@ -1523,6 +1534,9 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 			}
 		}
 		s.streamMu.Unlock()
+		if startedSID > 0 && s.wsServer != nil && s.wsServer.IsRunning() {
+			s.wsServer.BroadcastOverlayChatReload(startedSID)
+		}
 	}
 }
 
@@ -1577,9 +1591,14 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 
 	elog := s.EventLogger()
 
+	var prevSessionID, newSessionID int64
 	startedNewStreamSession := func() bool {
 		s.streamMu.Lock()
 		defer s.streamMu.Unlock()
+		prevSessionID = s.activeSessionID
+		defer func() {
+			newSessionID = s.activeSessionID
+		}()
 
 		if s.livePlatforms == nil {
 			s.livePlatforms = make(map[string]string)
@@ -1662,6 +1681,9 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 
 	if startedNewStreamSession && s.botEngine != nil {
 		s.botEngine.OnStreamSessionStart()
+	}
+	if (startedNewStreamSession || (newSessionID > 0 && newSessionID != prevSessionID)) && s.wsServer != nil && s.wsServer.IsRunning() {
+		s.wsServer.BroadcastOverlayChatReload(newSessionID)
 	}
 }
 
@@ -2228,6 +2250,8 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 	}
 
 	snap := &ws.ChatOverlaySnapshot{
+		SessionID:   filter.SessionID,
+		FadeSeconds: config.NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds),
 		Preset:      preset,
 		ShowSummary: showSummary,
 		Scale:       scale,
@@ -3350,6 +3374,11 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 			event.Channel = pCfg.AccountName
 		}
 	}
+	if event.Channel == "" && strings.EqualFold(event.Platform, "twitch") && s.twitchOAuth != nil {
+		if _, login, _ := s.twitchOAuth.StoredUser(); login != "" {
+			event.Channel = login
+		}
+	}
 	s.syncAndEnrichFollowerRole(event)
 	ignoredOrBot := s.shouldIgnoreForBotsOrViewers(event, cfg)
 	rawText, rawEmotes := formatEventLogRawTextAndEmotes(event)
@@ -3387,6 +3416,13 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	if ignoredOrBot {
 		log.Printf("[Session] Event dropped by bot matcher: user=%q", event.UserName)
 		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBot, "Ignored by bot matcher or viewer blocklist"))
+		return nil
+	}
+
+	// 1b. Broadcaster / Streamer Self-Chat Filter (TTS only; commands/plugins still run above)
+	if bots.ShouldIgnoreBroadcaster(event, cfg) {
+		log.Printf("[Session] Broadcaster self-chat dropped for TTS: user=%q", event.UserName)
+		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBot, "Ignored broadcaster self-chat"))
 		return nil
 	}
 
@@ -3466,11 +3502,14 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	if cfg.EffectiveTranslationEnabled(event.Platform) && strings.TrimSpace(event.Text) != "" {
 		tr := s.Translator()
 		if tr != nil {
-			shouldTrans, detectedLang, probeText := translate.ShouldTranslate(
+			shouldTrans, detectedLang, probeText := translate.ShouldTranslateWithOptions(
 				event.Text,
 				event.EmoteSpans,
-				cfg.Translation.TargetLang,
-				cfg.Translation.MinConfidence,
+				translate.DetectOptions{
+					TargetLang:    cfg.Translation.TargetLang,
+					MinConfidence: cfg.Translation.MinConfidence,
+					IgnorePhrases: cfg.Translation.IgnorePhrases,
+				},
 			)
 			if shouldTrans {
 				tCtx, tCancel := context.WithTimeout(context.Background(), translate.DefaultTimeout)
@@ -3925,6 +3964,82 @@ func (s *Session) UpdatePlatformRedemptionStatus(ctx context.Context, platform, 
 		return s.twitchConnector.UpdateRedemptionStatus(ctx, rewardID, redemptionID, status)
 	default:
 		return fmt.Errorf("redemption status update is not supported on platform %q", platform)
+	}
+}
+
+// ExecutePlatformAction executes a validated platform-native bot sub-action (e.g., Twitch shoutout, clip, marker, channel info).
+func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformActionRequest) (bot.PlatformActionResult, error) {
+	plat := strings.ToLower(strings.TrimSpace(req.Platform))
+	if plat == "" {
+		plat = "twitch"
+	}
+	if plat != "twitch" {
+		return bot.PlatformActionResult{}, fmt.Errorf("platform actions are not supported on %q", plat)
+	}
+	if s.twitchConnector == nil {
+		return bot.PlatformActionResult{}, errors.New("twitch connector unavailable")
+	}
+
+	op := strings.ToLower(strings.TrimSpace(req.Operation))
+	switch op {
+	case "shoutout":
+		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
+		if target == "" {
+			return bot.PlatformActionResult{}, errors.New("shoutout target username is required")
+		}
+		resolvedUser, resolvedID, err := s.twitchConnector.SendShoutoutAs(ctx, "", target, req.SendAs)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{
+			ResolvedUser: resolvedUser,
+			ResolvedID:   resolvedID,
+		}, nil
+
+	case "create_clip":
+		clipURL, err := s.twitchConnector.CreateClip(ctx)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{ClipURL: clipURL}, nil
+
+	case "stream_marker":
+		desc := strings.TrimSpace(req.Text)
+		if utf8.RuneCountInString(desc) > 140 {
+			return bot.PlatformActionResult{}, fmt.Errorf("twitch stream marker description exceeds 140 characters (%d)", utf8.RuneCountInString(desc))
+		}
+		if err := s.twitchConnector.CreateStreamMarker(ctx, desc); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "update_channel_info":
+		title := strings.TrimSpace(req.Text)
+		catInput := strings.TrimSpace(req.Category)
+		var tags []string
+		for _, t := range req.Tags {
+			if clean := strings.TrimSpace(t); clean != "" {
+				tags = append(tags, clean)
+			}
+		}
+		if title == "" && catInput == "" && len(tags) == 0 {
+			return bot.PlatformActionResult{}, errors.New("update channel info requires a title, category, or tag")
+		}
+		catID := ""
+		if catInput != "" {
+			var err error
+			catID, err = s.twitchConnector.ResolveGameID(ctx, catInput)
+			if err != nil {
+				return bot.PlatformActionResult{}, err
+			}
+		}
+		if err := s.twitchConnector.ModifyChannelInfo(ctx, title, catID, tags); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	default:
+		return bot.PlatformActionResult{}, fmt.Errorf("unsupported twitch platform action %q", req.Operation)
 	}
 }
 

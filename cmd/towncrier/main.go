@@ -404,7 +404,7 @@ func run() error {
 				engine = eng
 				activeEngine = eng
 				log.Printf("TTS engine ready (provider=%s)", eng.Provider())
-				tracker.SetTTSStatus(true, eng.Provider())
+				tracker.SetTTSStatus(true, "Ready")
 			}
 
 			// Brief pause so user can see all status items verified

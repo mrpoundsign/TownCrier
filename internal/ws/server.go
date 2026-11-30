@@ -219,6 +219,20 @@ func (s *Server) BroadcastOverlayReload() {
 	s.BroadcastState()
 }
 
+// BroadcastOverlayChatReload notifies connected /api/overlay/stream SSE clients that the active
+// chat session changed and they should refresh their chat snapshot without reloading TTS, subtitles, or plugins.
+func (s *Server) BroadcastOverlayChatReload(sessionID int64) {
+	s.overlaySubsMu.Lock()
+	ev := OverlayStreamEvent{Kind: "chat_reload", SessionID: sessionID}
+	for _, ch := range s.overlaySubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	s.overlaySubsMu.Unlock()
+}
+
 // BroadcastSubtitleEvent pushes a real-time multi-language voice subtitle event to all connected /api/overlay/subtitles/stream SSE subscribers.
 func (s *Server) BroadcastSubtitleEvent(ev SubtitleEvent) {
 	s.overlaySubsMu.Lock()

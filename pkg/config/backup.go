@@ -325,6 +325,7 @@ func ApplyBackup(current *Config, bundle *BackupBundle, opts ImportOptions) (*Co
 		}
 		out.Bots.CustomBots = mergeStringListLower(out.Bots.CustomBots, inc.Bots.CustomBots)
 		out.Bots.IgnoreKnownBots = inc.Bots.IgnoreKnownBots
+		out.Bots.IgnoreBroadcaster = inc.Bots.IgnoreBroadcaster
 	}
 
 	if opts.IncludeChatRulesAndPlatforms {
@@ -348,6 +349,7 @@ func ApplyBackup(current *Config, bundle *BackupBundle, opts ImportOptions) (*Co
 
 	if opts.IncludeTranslation {
 		out.Translation = inc.Translation
+		out.Translation.IgnorePhrases = slices.Clone(inc.Translation.IgnorePhrases)
 		out.VoiceSubtitles = inc.VoiceSubtitles
 		out.WebSocket.SubtitlesOverlayEnabled = inc.WebSocket.SubtitlesOverlayEnabled
 		if opts.PreserveMachinePaths {

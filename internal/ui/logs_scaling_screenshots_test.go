@@ -231,6 +231,73 @@ func TestCaptureLogsScalingScreenshots(t *testing.T) {
 			Spoken:        true,
 			Outcome:       eventlog.OutcomeSpoken,
 		},
+		{
+			ID:            "feat-7-follow-badges",
+			SessionID:     s2.ID,
+			CreatedAt:     t2.Add(7 * time.Minute),
+			Platform:      "tiktok",
+			Channel:       "@pixelstreamer",
+			Kind:          "follow",
+			IsPaidOrEvent: true,
+			UserID:        "u-follow",
+			UserName:      "draya_tt",
+			DisplayName:   "Draya",
+			Roles:         []string{"subscriber"},
+			RawText:       "Followed the channel",
+			VoiceID:       "supertonic:f1",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "feat-8-long-multiline",
+			SessionID:     s2.ID,
+			CreatedAt:     t2.Add(8 * time.Minute),
+			Platform:      "twitch",
+			Channel:       "#pixelstreamer",
+			Kind:          "message",
+			UserID:        "u-mark",
+			UserName:      "mastermark182",
+			DisplayName:   "MasterMark182",
+			RawText:       "etg and adrenaline boost hp regen, removed pain and zagustin stops and prevents bleeds for 3 minutes straight in tough raids!",
+			VoiceID:       "supertonic:m1",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "feat-9-long-url",
+			SessionID:     s2.ID,
+			CreatedAt:     t2.Add(9 * time.Minute),
+			Platform:      "twitch",
+			Channel:       "#pixelstreamer",
+			Kind:          "message",
+			UserID:        "u-url",
+			UserName:      "clip_linker",
+			DisplayName:   "ClipLinker",
+			RawText:       "https://clips.twitch.tv/VeryLongUnbrokenClipIdentifierPathSegmentForHorizontalOverflowTesting1234567890",
+			VoiceID:       "supertonic:f2",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "feat-10-long-emote",
+			SessionID:     s2.ID,
+			CreatedAt:     t2.Add(10 * time.Minute),
+			Platform:      "twitch",
+			Channel:       "#pixelstreamer",
+			Kind:          "message",
+			UserID:        "u-em-long",
+			UserName:      "emote_long",
+			DisplayName:   "EmoteLong",
+			RawText:       "Kappa SuperLongUnbrokenChatterWordThatShouldWrapCleanlyInsideColumn1234567890 Kappa",
+			Emotes:        []chat.EmoteSpan{{Start: 0, End: 5, ID: "25", Name: "Kappa"}, {Start: 78, End: 83, ID: "25", Name: "Kappa"}},
+			VoiceID:       "supertonic:f1",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
 	}
 	for i := range featured {
 		e := featured[i]
@@ -239,12 +306,15 @@ func TestCaptureLogsScalingScreenshots(t *testing.T) {
 		}
 	}
 
-	// Capture pop-out Live Log window at 100%, 200%, 300% across 860x514 and 1280x720
-	for _, pct := range []int{100, 200, 300} {
+	// Capture pop-out Live Log window at 100%, 150%, 200%, 300% across 860x514 and 1280x720
+	for _, pct := range []int{100, 150, 200, 300} {
 		for _, sz := range []fyne.Size{
 			fyne.NewSize(860, 514),
 			fyne.NewSize(1280, 720),
 		} {
+			if pct == 150 && sz.Width != 860 {
+				continue
+			}
 			popWin := testApp.NewWindow(fmt.Sprintf("Live Log %dx%d %d%%", int(sz.Width), int(sz.Height), pct))
 			popView := NewLogsView(popWin, sess)
 			popView.SetEmoteCache(cache)

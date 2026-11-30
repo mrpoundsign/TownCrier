@@ -2,6 +2,7 @@ package ui
 
 import (
 	"image/color"
+	"slices"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -11,7 +12,89 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-const settingsSidebarWidth float32 = 192
+// settingsTabModel manages the ordered list of visible Settings sub-tabs and active selection
+// without creating an unmounted Fyne AppTabs widget whose renderer would mutate TabItem.Content geometry.
+type settingsTabModel struct {
+	Items      []*container.TabItem
+	OnSelected func(*container.TabItem)
+	current    int
+}
+
+func newSettingsTabModel(items ...*container.TabItem) *settingsTabModel {
+	cur := -1
+	if len(items) > 0 {
+		cur = 0
+	}
+	return &settingsTabModel{
+		Items:   append([]*container.TabItem(nil), items...),
+		current: cur,
+	}
+}
+
+func (m *settingsTabModel) Selected() *container.TabItem {
+	if m == nil || m.current < 0 || m.current >= len(m.Items) {
+		return nil
+	}
+	return m.Items[m.current]
+}
+
+func (m *settingsTabModel) SelectedIndex() int {
+	if m == nil || len(m.Items) == 0 {
+		return -1
+	}
+	return m.current
+}
+
+func (m *settingsTabModel) Select(item *container.TabItem) {
+	if m == nil || item == nil {
+		return
+	}
+	idx := slices.Index(m.Items, item)
+	if idx < 0 || idx == m.current {
+		return
+	}
+	m.current = idx
+	if m.OnSelected != nil {
+		m.OnSelected(m.Items[idx])
+	}
+}
+
+func (m *settingsTabModel) Append(item *container.TabItem) {
+	if m == nil || item == nil {
+		return
+	}
+	m.Items = append(m.Items, item)
+	if m.current < 0 {
+		m.current = 0
+		if m.OnSelected != nil {
+			m.OnSelected(m.Items[0])
+		}
+	}
+}
+
+func (m *settingsTabModel) SetItems(items []*container.TabItem) {
+	if m == nil {
+		return
+	}
+	prev := m.Selected()
+	m.Items = append([]*container.TabItem(nil), items...)
+	if len(m.Items) == 0 {
+		m.current = -1
+		return
+	}
+	if prev != nil {
+		if idx := slices.Index(m.Items, prev); idx >= 0 {
+			m.current = idx
+			return
+		}
+	}
+	m.current = 0
+	if m.OnSelected != nil {
+		m.OnSelected(m.Items[0])
+	}
+}
+
+const settingsSidebarWidth float32 = 212
 
 var (
 	colorSidebarSurface   = color.NRGBA{R: 0x11, G: 0x19, B: 0x2A, A: 0xFF} // #11192A
@@ -220,13 +303,15 @@ func (l *sidebarWidthLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 func (v *SettingsView) buildSettingsSidebarRoot() fyne.CanvasObject {
 	v.settingsSidebarBox = container.NewVBox()
 	v.settingsContentHost = container.NewStack()
+	v.initSettingsSearch()
 
 	sidebarBg := canvas.NewRectangle(colorSidebarSurface)
 	sidebarSep := canvas.NewRectangle(colorCardHeaderSep)
 	sidebarSep.SetMinSize(fyne.NewSize(1, 1))
 
-	sidebarScroll := container.NewVScroll(newPaddingBox(8, 8, 8, 10, v.settingsSidebarBox))
-	sidebarPanel := container.NewBorder(nil, nil, nil, sidebarSep, container.NewStack(sidebarBg, sidebarScroll))
+	sidebarScroll := container.NewVScroll(newPaddingBox(8, 6, 8, 10, v.settingsSidebarBox))
+	sidebarBody := container.NewBorder(v.settingsSearchTopBox, nil, nil, nil, sidebarScroll)
+	sidebarPanel := container.NewBorder(nil, nil, nil, sidebarSep, container.NewStack(sidebarBg, sidebarBody))
 	sidebarFixed := container.New(&sidebarWidthLayout{width: settingsSidebarWidth}, sidebarPanel)
 
 	if v.subTabs != nil {
@@ -235,7 +320,8 @@ func (v *SettingsView) buildSettingsSidebarRoot() fyne.CanvasObject {
 		}
 	}
 
-	return container.New(&panelWidthClampLayout{minWidth: 520}, container.NewBorder(nil, nil, sidebarFixed, nil, v.settingsContentHost))
+	mainSplit := container.NewBorder(nil, nil, sidebarFixed, nil, v.settingsContentHost)
+	return container.New(&panelWidthClampLayout{minWidth: 520}, container.NewStack(mainSplit, v.settingsSearchOverlay))
 }
 
 func (v *SettingsView) classifySettingsSidebarItem(item *container.TabItem) int {
@@ -316,11 +402,14 @@ func (v *SettingsView) rebuildSettingsSidebar() {
 	v.settingsSidebarRows = rows
 	v.settingsSidebarBox.Objects = objs
 	v.settingsSidebarBox.Refresh()
+	v.settingsSearchDirty = true
 }
 
 func (v *SettingsView) applySelectedSettingsTab(selected *container.TabItem) {
+	v.DismissSearch()
 	if v.settingsContentHost != nil {
 		if selected != nil && selected.Content != nil {
+			selected.Content.Show()
 			if len(v.settingsContentHost.Objects) != 1 || v.settingsContentHost.Objects[0] != selected.Content {
 				v.settingsContentHost.Objects = []fyne.CanvasObject{selected.Content}
 				v.settingsContentHost.Refresh()

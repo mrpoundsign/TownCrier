@@ -108,6 +108,8 @@ func TestBotTemplateVarsCoverage(t *testing.T) {
 		"%obs.connected%":     false,
 		"%user%":              false,
 		"%arg0%":              false,
+		"%targetUser%":        false,
+		"%clipUrl%":           false,
 		"%global.<key>%":      false,
 	}
 	for _, v := range vars {

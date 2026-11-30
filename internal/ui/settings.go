@@ -39,6 +39,50 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
+// ChatOverlayFadeOptions lists selectable OBS Live Chat auto-fade durations.
+var ChatOverlayFadeOptions = []string{
+	"Never Fade (Default)",
+	"15 seconds",
+	"30 seconds",
+	"1 minute",
+	"2 minutes",
+	"5 minutes",
+}
+
+func formatChatOverlayFadeOption(sec int) string {
+	switch {
+	case sec <= 0:
+		return "Never Fade (Default)"
+	case sec <= 15:
+		return "15 seconds"
+	case sec <= 30:
+		return "30 seconds"
+	case sec <= 60:
+		return "1 minute"
+	case sec <= 120:
+		return "2 minutes"
+	default:
+		return "5 minutes"
+	}
+}
+
+func parseChatOverlayFadeOption(label string) int {
+	switch strings.TrimSpace(label) {
+	case "15 seconds":
+		return 15
+	case "30 seconds":
+		return 30
+	case "1 minute":
+		return 60
+	case "2 minutes":
+		return 120
+	case "5 minutes":
+		return 300
+	default:
+		return 0
+	}
+}
+
 // SettingsView provides the UI controls for audio, TTS, and global rules configuration.
 type SettingsView struct {
 	window      fyne.Window
@@ -61,10 +105,27 @@ type SettingsView struct {
 	onServicesChanged         func()
 	onModelsChanged           func()
 	onAssignVoice             func(platform, username string)
-	subTabs                   *container.AppTabs
+	subTabs                   *settingsTabModel
 	settingsSidebarBox        *fyne.Container
 	settingsSidebarRows       []*settingsSidebarRow
 	settingsContentHost       *fyne.Container
+	settingsSearchTopBox      *fyne.Container
+	settingsSearchEntry       *settingsSearchEntryWidget
+	settingsSearchOverlay     *fyne.Container
+	settingsSearchDropCard    *fyne.Container
+	settingsSearchResultsBox  *fyne.Container
+	settingsSearchScroll      *container.Scroll
+	settingsSearchHeaderLbl   *canvas.Text
+	settingsSearchMatches     []settingsSearchEntry
+	settingsSearchSelectedIdx int
+	settingsSearchRows        []*settingsSearchResultRow
+	settingsSearchIndex       []settingsSearchEntry
+	settingsSearchDirty       bool
+	searchHighlightedCard     *SectionCard
+	searchHighlightGen        atomic.Uint64
+	searchHighlightTimer      *time.Timer
+	searchHighlightDur        time.Duration
+	searchScheduleTimer       func(time.Duration, func()) *time.Timer
 	generalTabItem            *container.TabItem
 	obsTabItem                *container.TabItem
 	pluginsTabItem            *container.TabItem
@@ -161,6 +222,7 @@ type SettingsView struct {
 	wsChatOverlayCheck                *widget.Check
 	wsChatOverlaySection              *fyne.Container
 	wsChatOverlayPresetSelect         *widget.Select
+	wsChatOverlayFadeSelect           *widget.Select
 	wsChatOverlaySummaryCheck         *widget.Check
 	wsChatOverlayPresetMap            map[string]string
 	wsChatOverlayLink                 *widget.Hyperlink
@@ -222,6 +284,11 @@ type SettingsView struct {
 	translationScrollBody             *fyne.Container
 	translationTargetSelect           *widget.Select
 	translationConfSelect             *widget.Select
+	translationIgnoreListBox          *fyne.Container
+	translationIgnoreEntry            *ScrollPassEntry
+	translationIgnoreAddBtn           *widget.Button
+	translationIgnorePreviewLbl       *widget.Label
+	translationIgnoreRefresh          func()
 	translationRoutingSelect          *widget.Select
 	translationNodesBox               *fyne.Container
 	translationNodeHoverLbl           *widget.Label
@@ -309,6 +376,7 @@ type SettingsView struct {
 	addWordBtn                        *widget.Button
 	wordDeleteBtns                    []*widget.Button
 	knownBotsCheck                    *widget.Check
+	ignoreBroadcasterCheck            *widget.Check
 	refreshWords                      func()
 	refreshBots                       func()
 	exportBackupBtn                   *widget.Button
@@ -579,6 +647,9 @@ func (v *SettingsView) SetPlatformTabs(twitch *TwitchTabView, yt *YouTubeTabView
 
 // SelectPlatformTab switches the active Settings sub-tab to the specified platform.
 func (v *SettingsView) SelectPlatformTab(platform string) {
+	uiRenderMu.Lock()
+	defer uiRenderMu.Unlock()
+
 	if v.subTabs == nil {
 		return
 	}
@@ -757,6 +828,11 @@ func (v *SettingsView) syncPluginSettingsSubTabs() []*container.TabItem {
 
 // closePluginSubTabs releases all mounted plugin Settings sub-tabs and status subscriptions.
 func (v *SettingsView) closePluginSubTabs() {
+	if v.searchHighlightTimer != nil {
+		v.searchHighlightTimer.Stop()
+		v.searchHighlightTimer = nil
+	}
+	v.searchHighlightGen.Add(1)
 	if v.pluginSubUnsub != nil {
 		v.pluginSubUnsub()
 		v.pluginSubUnsub = nil
@@ -943,6 +1019,14 @@ func (v *SettingsView) SyncLoggingState(enabled bool) {
 
 // SyncFromConfig updates the service checkboxes in Settings when modified from a platform tab.
 func (v *SettingsView) SyncFromConfig() {
+	uiRenderMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			uiRenderMu.Unlock()
+		}
+	}()
+
 	v.currentConfig()
 	v.initializing = true
 	defer func() { v.initializing = false }()
@@ -1079,6 +1163,9 @@ func (v *SettingsView) SyncFromConfig() {
 	if v.knownBotsCheck != nil {
 		v.knownBotsCheck.SetChecked(v.cfg.Bots.IgnoreKnownBots)
 	}
+	if v.ignoreBroadcasterCheck != nil {
+		v.ignoreBroadcasterCheck.SetChecked(v.cfg.Bots.IgnoreBroadcaster)
+	}
 	if v.refreshWords != nil {
 		v.refreshWords()
 	}
@@ -1116,6 +1203,9 @@ func (v *SettingsView) SyncFromConfig() {
 	}
 	if v.wsChatOverlaySummaryCheck != nil {
 		v.wsChatOverlaySummaryCheck.SetChecked(v.cfg.WebSocket.ChatOverlayShowSummary)
+	}
+	if v.wsChatOverlayFadeSelect != nil {
+		v.wsChatOverlayFadeSelect.SetSelected(formatChatOverlayFadeOption(v.cfg.WebSocket.ChatOverlayFadeSeconds))
 	}
 	v.RefreshChatOverlayPresets()
 	if v.wsEnabledCheck != nil {
@@ -1198,9 +1288,16 @@ func (v *SettingsView) SyncFromConfig() {
 		v.translationAPIKeyEntry.SetText(keyVal)
 	}
 	v.syncTranslationProviderFields()
+	if v.translationIgnoreRefresh != nil {
+		v.translationIgnoreRefresh()
+	}
 	v.refreshWSStatusLabel()
 	if v.logsView != nil {
+		uiRenderMu.Unlock()
+		locked = false
 		v.logsView.SyncFromConfig()
+		uiRenderMu.Lock()
+		locked = true
 	}
 	v.RefreshGeneralSummary()
 }
@@ -1338,8 +1435,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 		v.kickSettingsItem = container.NewTabItemWithIcon("Kick", resPlatformKick, v.kickTab.Build())
 	}
 
-	v.subTabs = container.NewAppTabs(v.generalTabItem, v.ttsTabItem, v.rulesTabItem, v.logsTabItem)
-	v.subTabs.SetTabLocation(container.TabLocationLeading)
+	v.subTabs = newSettingsTabModel(v.generalTabItem, v.ttsTabItem, v.rulesTabItem, v.logsTabItem)
 	sidebarRoot := v.buildSettingsSidebarRoot()
 	if v.session != nil && v.session.PluginManager() != nil && v.pluginSubUnsub == nil {
 		v.pluginSubUnsub = v.session.PluginManager().SubscribeStatusChange(func() {
@@ -2838,6 +2934,18 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.RefreshChatOverlayPresets()
 
+	v.wsChatOverlayFadeSelect = widget.NewSelect(ChatOverlayFadeOptions, func(selected string) {
+		if v.initializing {
+			return
+		}
+		sec := parseChatOverlayFadeOption(selected)
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.ChatOverlayFadeSeconds = sec
+		})
+		v.setStatus("✓ OBS Chat Overlay Auto-Fade set to: " + selected)
+	})
+	v.wsChatOverlayFadeSelect.SetSelected(formatChatOverlayFadeOption(cfg.WebSocket.ChatOverlayFadeSeconds))
+
 	v.wsChatOverlaySummaryCheck = widget.NewCheck("Show Events Summary", func(checked bool) {
 		if v.initializing {
 			return
@@ -2864,20 +2972,25 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 
 	chatDesignerBtn := widget.NewButtonWithIcon("Customize Style", theme.ColorPaletteIcon(), openChatTTSDesigner)
 
-	chatOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 450×700 · Live Log, Events Summary & Style auto-update live.")
+	chatOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 450×700 · Live Log, Auto-Fade, Events Summary & Style auto-update live.")
 	chatOverlayInfo.Wrapping = fyne.TextWrapWord
 
 	v.wsChatOverlayLink = widget.NewHyperlink("", nil)
-	chatOverlayControlsRow := container.NewHBox(
+	chatOverlayControlsRow1 := container.NewHBox(
 		widget.NewLabel("Live Log:"),
 		wrapSelectMinWidth(v.wsChatOverlayPresetSelect, "Latest Session (Default)"),
+		widget.NewLabel("Auto-Fade:"),
+		wrapSelectMinWidth(v.wsChatOverlayFadeSelect, "Never Fade (Default)"),
+	)
+	chatOverlayControlsRow2 := container.NewHBox(
 		v.wsChatOverlaySummaryCheck,
 		v.wsCopyChatOverlayBtn,
 		chatDesignerBtn,
 	)
 
 	v.wsChatOverlaySection = container.NewVBox(
-		chatOverlayControlsRow,
+		chatOverlayControlsRow1,
+		chatOverlayControlsRow2,
 		container.NewHBox(widget.NewLabel("URL:"), v.wsChatOverlayLink),
 		container.NewThemeOverride(chatOverlayInfo, &mutedTextTheme{}),
 	)
@@ -6230,6 +6343,14 @@ func (v *SettingsView) buildBotsCard() *SectionCard {
 	knownBotsCheck.SetChecked(v.cfg.Bots.IgnoreKnownBots)
 	v.knownBotsCheck = knownBotsCheck
 
+	ignoreBroadcasterCheck := widget.NewCheck("Ignore Broadcaster / Streamer Self-Chat (skip reading your own chat messages aloud)", func(b bool) {
+		v.updateConfig(func(c *config.Config) {
+			c.Bots.IgnoreBroadcaster = b
+		})
+	})
+	ignoreBroadcasterCheck.SetChecked(v.cfg.Bots.IgnoreBroadcaster)
+	v.ignoreBroadcasterCheck = ignoreBroadcasterCheck
+
 	botListContainer := container.NewVBox()
 	var refreshBots func()
 	refreshBots = func() {
@@ -6280,13 +6401,14 @@ func (v *SettingsView) buildBotsCard() *SectionCard {
 
 	cardContent := container.NewVBox(
 		knownBotsCheck,
+		ignoreBroadcasterCheck,
 		widget.NewSeparator(),
 		widget.NewLabel("Custom Bot Usernames (ignored by TTS and hidden when 'Hide Bots' is active):"),
 		botListContainer,
 		addRow,
 	)
 
-	return NewSectionCard("Bot Filters", "Filter out automated stream bots", cardContent)
+	return NewSectionCard("Bot Filters", "Filter out automated stream bots and optionally skip your own broadcaster chat messages", cardContent)
 }
 
 // TranslationProviderOptions lists the selectable translation backends in the UI.
@@ -6822,6 +6944,19 @@ func FormatTestTranslationOutput(input, detName, detISO, tgtName, tgtLang, elaps
 	}
 	srcName := translate.LanguageName(srcLang)
 	if strings.TrimSpace(res.TranslatedText) == "" {
+		hasIgnored := false
+		for _, st := range res.Sentences {
+			if st.SkippedIgnored {
+				hasIgnored = true
+				break
+			}
+		}
+		if hasIgnored {
+			return fmt.Sprintf(
+				"Input — %s (%s): %q\nOutput — Ignored by translation phrase list (0 API characters used).",
+				srcName, srcLang, input,
+			)
+		}
 		return fmt.Sprintf(
 			"Input — %s (%s): %q\nOutput — Already matches target language %s (%s) (short-circuited locally, 0 API characters used).",
 			srcName, srcLang, input, tgtName, tgtLang,
@@ -6844,6 +6979,9 @@ func FormatTestTranslationOutput(input, detName, detISO, tgtName, tgtLang, elaps
 		case st.FromCache:
 			fmt.Fprintf(&b, "  • Sentence #%d [Cached — Hits: %d, %s (skipped API)]: %q → %q\n",
 				st.Index, st.CacheHits, tier, st.Original, st.Translated)
+		case st.SkippedIgnored:
+			fmt.Fprintf(&b, "  • Sentence #%d [Skipped — Ignored phrase]: %q\n",
+				st.Index, st.Original)
 		case st.SkippedTarget:
 			fmt.Fprintf(&b, "  • Sentence #%d [Skipped — Already %s (%s)]: %q\n",
 				st.Index, tgtName, tgtLang, st.Original)
@@ -6930,6 +7068,111 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 	v.translationRefreshCacheStats()
 	cacheRow := makeFieldRow("Sentence Cache (Spam Protection):", container.NewBorder(nil, nil, nil, container.NewThemeOverride(v.translationClearCacheBtn, &dangerButtonTheme{}), v.translationCacheStatsLbl))
 
+	ignoreDesc := widget.NewLabelWithStyle(
+		"Phrases matching this list are never translated (case-insensitive, punctuation-insensitive, and stretched-letter tolerant so \"hiii nanaaa\" matches \"hi nana\"). Use parentheses for array expansion: (hi, hello) nana or (, hi, hey) nana.",
+		fyne.TextAlignLeading,
+		fyne.TextStyle{Italic: true},
+	)
+	ignoreDesc.Wrapping = fyne.TextWrapWord
+
+	v.translationIgnoreListBox = container.NewVBox()
+	v.translationIgnorePreviewLbl = widget.NewLabel("")
+	v.translationIgnorePreviewLbl.Wrapping = fyne.TextWrapWord
+	v.translationIgnorePreviewLbl.Hide()
+
+	v.translationIgnoreRefresh = func() {
+		if v.translationIgnoreListBox == nil {
+			return
+		}
+		cur := v.currentConfig()
+		phrases := cur.Translation.IgnorePhrases
+		v.translationIgnoreListBox.Objects = nil
+		if len(phrases) == 0 {
+			emptyLbl := widget.NewLabelWithStyle("No ignored phrases configured.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+			v.translationIgnoreListBox.Add(container.NewThemeOverride(emptyLbl, &mutedTextTheme{}))
+		} else {
+			for _, pat := range phrases {
+				pattern := pat
+				delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+					v.updateConfig(func(c *config.Config) {
+						filtered := make([]string, 0, len(c.Translation.IgnorePhrases))
+						for _, item := range c.Translation.IgnorePhrases {
+							if !strings.EqualFold(strings.TrimSpace(item), strings.TrimSpace(pattern)) {
+								filtered = append(filtered, item)
+							}
+						}
+						c.Translation.IgnorePhrases = filtered
+					})
+					v.translationIgnoreRefresh()
+					v.setStatus(fmt.Sprintf("Removed %q from ignored translation phrases.", pattern))
+				})
+				delBtn.Importance = widget.LowImportance
+
+				expanded := translate.ExpandIgnorePhrase(pattern)
+				var trailing fyne.CanvasObject = delBtn
+				if len(expanded) > 1 {
+					countLbl := widget.NewLabel(fmt.Sprintf("(%d phrases)", len(expanded)))
+					trailing = container.NewHBox(container.NewThemeOverride(countLbl, &mutedTextTheme{}), delBtn)
+				}
+				row := container.NewBorder(nil, nil, widget.NewLabel("• "+pattern), trailing)
+				v.translationIgnoreListBox.Add(row)
+			}
+		}
+		v.translationIgnoreListBox.Refresh()
+	}
+
+	v.translationIgnoreEntry = NewScrollPassEntry()
+	v.translationIgnoreEntry.SetPlaceHolder("e.g. (hi, hello) nana or nana")
+	v.translationIgnoreEntry.OnChanged = func(text string) {
+		if v.translationIgnorePreviewLbl == nil {
+			return
+		}
+		expanded := translate.ExpandIgnorePhrase(text)
+		if len(expanded) <= 1 {
+			v.translationIgnorePreviewLbl.SetText("")
+			v.translationIgnorePreviewLbl.Hide()
+			return
+		}
+		limit := min(len(expanded), 6)
+		quoted := make([]string, limit)
+		for i := range limit {
+			quoted[i] = fmt.Sprintf("%q", expanded[i])
+		}
+		suffix := ""
+		if len(expanded) > limit {
+			suffix = ", …"
+		}
+		v.translationIgnorePreviewLbl.SetText(fmt.Sprintf("Expands to %d phrases: %s%s", len(expanded), strings.Join(quoted, ", "), suffix))
+		v.translationIgnorePreviewLbl.Show()
+	}
+
+	addIgnorePhrase := func() {
+		text := strings.TrimSpace(v.translationIgnoreEntry.GetText())
+		if text == "" {
+			return
+		}
+		cur := v.currentConfig()
+		for _, existing := range cur.Translation.IgnorePhrases {
+			if strings.EqualFold(strings.TrimSpace(existing), text) {
+				v.setStatus(fmt.Sprintf("%q is already in ignored translation phrases.", text))
+				return
+			}
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.Translation.IgnorePhrases = append(c.Translation.IgnorePhrases, text)
+		})
+		v.translationIgnoreEntry.SetText("")
+		v.translationIgnoreRefresh()
+		v.setStatus(fmt.Sprintf("✓ Added %q to ignored translation phrases.", text))
+	}
+	v.translationIgnoreEntry.OnSubmitted = func(string) {
+		addIgnorePhrase()
+	}
+	v.translationIgnoreAddBtn = widget.NewButtonWithIcon("Add Phrase", theme.ContentAddIcon(), addIgnorePhrase)
+	v.translationIgnoreRefresh()
+
+	ignoreAddRow := container.NewBorder(nil, nil, nil, v.translationIgnoreAddBtn, v.translationIgnoreEntry)
+
 	v.chatTranslationLangCard = NewSectionCard(
 		"Incoming Chat Translation (Target Language & Detection)",
 		"Choose your chat target language and foreign-message detection sensitivity",
@@ -6937,6 +7180,11 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 			detectDesc,
 			makeFieldRow("Chat Target Language:", v.translationTargetSelect),
 			makeFieldRow("Detection Sensitivity:", v.translationConfSelect),
+			NewSubsectionHeader("Ignored Phrases (Never Translate)"),
+			container.NewThemeOverride(ignoreDesc, &mutedTextTheme{}),
+			ignoreAddRow,
+			container.NewThemeOverride(v.translationIgnorePreviewLbl, &mutedTextTheme{}),
+			v.translationIgnoreListBox,
 		),
 	)
 
@@ -7373,7 +7621,11 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 		curCfg := v.currentConfig()
 		targetLang := config.NormalizeTranslationTargetLang(curCfg.Translation.TargetLang)
 		targetName := translate.LanguageName(targetLang)
-		detectedISO := translate.DetectSourceLang(sample, targetLang)
+		detectedISO := translate.DetectSourceLangWithOptions(sample, translate.DetectOptions{
+			TargetLang:    targetLang,
+			MinConfidence: curCfg.Translation.MinConfidence,
+			IgnorePhrases: curCfg.Translation.IgnorePhrases,
+		})
 		detectedName := translate.LanguageName(detectedISO)
 		targetProv := v.translationSelectedNode
 
@@ -7395,13 +7647,14 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 				entry := v.providerEntryFor(prov)
 				r, e := svc.TranslateChain(context.Background(), input, tgtLang, detISO, config.TranslationRoutingPriority, []translate.Options{
 					{
-						Provider:     prov,
-						TargetLang:   tgtLang,
-						SourceLang:   detISO,
-						ContactEmail: entry.ContactEmail,
-						EndpointURL:  entry.EndpointURL,
-						Model:        entry.Model,
-						APIKey:       strings.TrimSpace(v.translationAPIKeyEntry.GetText()),
+						Provider:      prov,
+						TargetLang:    tgtLang,
+						SourceLang:    detISO,
+						ContactEmail:  entry.ContactEmail,
+						EndpointURL:   entry.EndpointURL,
+						Model:         entry.Model,
+						APIKey:        strings.TrimSpace(v.translationAPIKeyEntry.GetText()),
+						IgnorePhrases: slices.Clone(curCfg.Translation.IgnorePhrases),
 					},
 				})
 				res = r
@@ -7483,4 +7736,5 @@ func (v *SettingsView) syncChatTranslationCardsVisibility() {
 	if v.translationPanel != nil {
 		v.translationPanel.SyncVisibility()
 	}
+	v.settingsSearchDirty = true
 }

@@ -157,6 +157,7 @@ type SentenceTrace struct {
 	SourceLang     string
 	FromCache      bool
 	SkippedTarget  bool
+	SkippedIgnored bool
 	CacheHits      int
 	PromotedToDisk bool
 	Provider       string
@@ -182,7 +183,8 @@ type Options struct {
 	Model          string
 	APIKey         string
 	BypassCache    bool
-	ForceTranslate bool // Bypasses single-language target short-circuiting (e.g. for mixed Taglish speech)
+	ForceTranslate bool     // Bypasses single-language target short-circuiting (e.g. for mixed Taglish speech)
+	IgnorePhrases  []string // Custom phrases/words (with optional array expansion) to never translate
 }
 
 // MultiTargetItem holds the resolved text for a single target language in a multi-language fan-out.
@@ -460,8 +462,34 @@ func (s *Service) Translate(ctx context.Context, text string, opts Options) (Res
 	opts.Provider = NormalizeProvider(opts.Provider)
 	opts.TargetLang = NormalizeTargetLang(opts.TargetLang)
 	opts.SourceLang = NormalizeLangCode(opts.SourceLang)
+
+	if !opts.ForceTranslate && len(opts.IgnorePhrases) > 0 {
+		matcher := NewIgnoreMatcher(opts.IgnorePhrases)
+		if matcher.IsFullyIgnored(cleanProbeText(trimmed)) {
+			return Result{
+				TranslatedText: "",
+				SourceLang:     opts.TargetLang,
+				Provider:       opts.Provider,
+				Sentences: []SentenceTrace{
+					{
+						Index:          1,
+						Original:       trimmed,
+						Translated:     trimmed,
+						SourceLang:     opts.TargetLang,
+						SkippedTarget:  true,
+						SkippedIgnored: true,
+					},
+				},
+			}, nil
+		}
+	}
+
 	if opts.SourceLang == "" || opts.SourceLang == "auto" {
-		opts.SourceLang = DetectSourceLang(trimmed, opts.TargetLang)
+		opts.SourceLang = DetectSourceLangWithOptions(trimmed, DetectOptions{
+			TargetLang:    opts.TargetLang,
+			MinConfidence: DefaultMinConfidence,
+			IgnorePhrases: opts.IgnorePhrases,
+		})
 	}
 
 	// Universal target-language short-circuit: never send a network request to any provider
@@ -631,10 +659,20 @@ func (s *Service) TranslateChain(ctx context.Context, text, targetLang, sourceLa
 		return Result{}, errors.New("translate text cannot be empty")
 	}
 
+	var ignorePhrases []string
+	if len(chain) > 0 {
+		ignorePhrases = chain[0].IgnorePhrases
+	}
+	matcher := NewIgnoreMatcher(ignorePhrases)
+
 	normTarget := NormalizeTargetLang(targetLang)
 	normSource := NormalizeLangCode(sourceLang)
 	if normSource == "" || normSource == "auto" {
-		normSource = DetectSourceLang(trimmed, normTarget)
+		normSource = DetectSourceLangWithOptions(trimmed, DetectOptions{
+			TargetLang:    normTarget,
+			MinConfidence: DefaultMinConfidence,
+			IgnorePhrases: ignorePhrases,
+		})
 	}
 
 	sentences := SplitSentences(trimmed)
@@ -660,6 +698,15 @@ func (s *Service) TranslateChain(ctx context.Context, text, targetLang, sourceLa
 			Original: sent,
 		}
 
+		if !matcher.Empty() && matcher.IsFullyIgnored(cleanProbeText(sent)) {
+			traces[i].Translated = sent
+			traces[i].SourceLang = normTarget
+			traces[i].SkippedTarget = true
+			traces[i].SkippedIgnored = true
+			resolved[i] = sent
+			continue
+		}
+
 		if !bypassAllCache && s.sentenceCache != nil {
 			if cachedItem, ok := s.sentenceCache.Lookup(normTarget, sent); ok && cachedItem.TranslatedText != "" {
 				traces[i].Translated = cachedItem.TranslatedText
@@ -680,7 +727,11 @@ func (s *Service) TranslateChain(ctx context.Context, text, targetLang, sourceLa
 			}
 		}
 
-		sentLang := DetectSentenceLang(sent, normTarget, normSource)
+		sentLang := DetectSentenceLangWithOptions(sent, normSource, DetectOptions{
+			TargetLang:    normTarget,
+			MinConfidence: DefaultMinConfidence,
+			IgnorePhrases: ignorePhrases,
+		})
 		if sentLang == "" || sentLang == normTarget || !hasTranslatableLetters(sent) {
 			traces[i].Translated = sent
 			traces[i].SourceLang = normTarget

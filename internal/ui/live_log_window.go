@@ -342,9 +342,6 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 		v.maybeLoadMoreOnScroll(pos)
 	}
 
-	v.subscribeLiveTail()
-	v.applyLivePreset(preset)
-
 	topItems := []fyne.CanvasObject{
 		v.summaryTotalsContainer,
 		v.heldQueueContainer,
@@ -362,6 +359,9 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 	uiRenderMu.Lock()
 	v.chatPanelThemeOverride = container.NewThemeOverride(mainLayout, NewScaledChatTheme(v.chatScaleFactor()))
 	uiRenderMu.Unlock()
+
+	v.subscribeLiveTail()
+	v.applyLivePreset(preset)
 
 	return container.NewStack(v.chatPanelThemeOverride, v.tooltipLayer)
 }
