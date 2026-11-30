@@ -157,6 +157,7 @@ func TestLogsViewLiveTailAndSearch(t *testing.T) {
 	}
 
 	// Switch off Live Tail to run historical search queries
+	lv.drainPendingLiveRender()
 	lv.liveTailCheck.SetChecked(false)
 
 	// By default, Hide Bots is checked (true), so only Alice and Bob (2 entries) appear
@@ -1984,4 +1985,128 @@ func TestLogsViewLongMultilineRowHeightAndColumnContainment(t *testing.T) {
 
 	lv1.Close()
 	w1.Close()
+}
+
+func TestLogsViewLiveAppendConcurrentFilterAndScaleRace(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("LogsView Live Concurrent Filter & Scale Race")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	backend, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := eventlog.NewManager(eventlog.RetentionPolicy{}, backend)
+	sess.SetEventLogger(mgr)
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	w.SetContent(lv.Build())
+	w.Resize(fyne.NewSize(1024, 720))
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for i := range 20 {
+		if err := mgr.Append(ctx, &eventlog.Entry{
+			ID:            fmt.Sprintf("race-filter-%02d", i),
+			CreatedAt:     now.Add(time.Duration(i) * time.Millisecond),
+			Platform:      "twitch",
+			Kind:          "chat",
+			UserName:      "chatter",
+			DisplayName:   "Chatter",
+			RawText:       fmt.Sprintf("Concurrent filter message %d", i),
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		}); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+
+	// Cross the 80ms coalescing boundary while mutating filters & scale directly
+	time.Sleep(75 * time.Millisecond)
+	lv.hideBotsCheck.SetChecked(false)
+	lv.showSummaryCheck.SetChecked(false)
+	_ = sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.ChatScale = 150
+	})
+	lv.ApplyChatScale()
+}
+
+func TestLogsViewZeroChromeLiveAppendAndLoadMoreRace(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("ZeroChrome Live & LoadMore Race")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	backend, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := eventlog.NewManager(eventlog.RetentionPolicy{}, backend)
+	sess.SetEventLogger(mgr)
+
+	ctx := context.Background()
+	baseTime := time.Now().UTC().Add(-2 * time.Hour)
+	for i := range 140 {
+		if err := mgr.Append(ctx, &eventlog.Entry{
+			ID:            fmt.Sprintf("race-zc-seed-%03d", i),
+			CreatedAt:     baseTime.Add(time.Duration(i) * time.Second),
+			Platform:      "twitch",
+			Kind:          "message",
+			UserName:      "chatter",
+			DisplayName:   "Chatter",
+			RawText:       fmt.Sprintf("Seed message %d", i),
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		}); err != nil {
+			t.Fatalf("Append seed %d: %v", i, err)
+		}
+	}
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	allPreset := config.LiveLogPreset{
+		ID:          "all-events-race",
+		Name:        "All Events",
+		SessionMode: "all",
+		HideBots:    true,
+		ShowSummary: true,
+		ChatScale:   150,
+	}
+	w.SetContent(lv.buildZeroChrome(allPreset))
+	w.Resize(fyne.NewSize(860, 514))
+
+	for i := range 15 {
+		if err := mgr.Append(ctx, &eventlog.Entry{
+			ID:            fmt.Sprintf("race-zc-live-%02d", i),
+			CreatedAt:     baseTime.Add(time.Duration(1000+i) * time.Second),
+			Platform:      "twitch",
+			Kind:          "message",
+			UserName:      "chatter",
+			DisplayName:   "Chatter",
+			RawText:       fmt.Sprintf("Live burst message %d", i),
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		}); err != nil {
+			t.Fatalf("Append live %d: %v", i, err)
+		}
+	}
+
+	lv.loadMoreOlderEntriesAsync()
+	time.Sleep(75 * time.Millisecond)
+	lv.ApplyChatScale()
 }

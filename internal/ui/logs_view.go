@@ -130,6 +130,7 @@ type LogsView struct {
 	unsubHeld         func()
 	searchTimer       *time.Timer
 	renderTimer       *time.Timer
+	renderWG          sync.WaitGroup
 	tabActive         bool
 	renderDirty       bool
 	renderCount       uint64
@@ -292,9 +293,8 @@ func (v *LogsView) SetTabActive(active bool) {
 	dirty := v.renderDirty
 	if active {
 		v.renderDirty = false
-	} else if v.renderTimer != nil {
-		v.renderTimer.Stop()
-		v.renderTimer = nil
+	} else {
+		v.stopRenderTimerLocked()
 	}
 	v.mu.Unlock()
 
@@ -341,14 +341,32 @@ func (v *LogsView) OnTabSelected() {
 	}
 }
 
+func (v *LogsView) stopRenderTimerLocked() {
+	if v.renderTimer != nil {
+		if v.renderTimer.Stop() {
+			v.renderWG.Done()
+		}
+		v.renderTimer = nil
+	}
+}
+
+func (v *LogsView) drainPendingLiveRender() {
+	v.mu.Lock()
+	v.stopRenderTimerLocked()
+	v.mu.Unlock()
+	v.renderWG.Wait()
+}
+
 func (v *LogsView) scheduleLiveRender() {
 	v.mu.Lock()
 	v.renderDirty = true
-	if !v.tabActive || v.renderTimer != nil {
+	if v.closed || !v.tabActive || v.renderTimer != nil {
 		v.mu.Unlock()
 		return
 	}
+	v.renderWG.Add(1)
 	v.renderTimer = time.AfterFunc(liveRenderCoalesceDuration, func() {
+		defer v.renderWG.Done()
 		v.mu.Lock()
 		v.renderTimer = nil
 		active := v.tabActive && !v.closed
@@ -593,10 +611,7 @@ func (v *LogsView) Close() {
 		v.searchTimer.Stop()
 		v.searchTimer = nil
 	}
-	if v.renderTimer != nil {
-		v.renderTimer.Stop()
-		v.renderTimer = nil
-	}
+	v.stopRenderTimerLocked()
 	if v.queryCancel != nil {
 		v.queryCancel()
 		v.queryCancel = nil
@@ -634,6 +649,7 @@ func (v *LogsView) Close() {
 	for _, lw := range toClose {
 		lw.Close()
 	}
+	v.renderWG.Wait()
 	uiRenderMu.Lock()
 	uiRenderMu.Unlock() //nolint:staticcheck // barrier ensuring any in-flight renderEntries completes before Close returns
 }
@@ -2115,10 +2131,7 @@ func (v *LogsView) RefreshQuery() {
 		v.searchTimer.Stop()
 		v.searchTimer = nil
 	}
-	if v.renderTimer != nil {
-		v.renderTimer.Stop()
-		v.renderTimer = nil
-	}
+	v.stopRenderTimerLocked()
 	if v.queryCancel != nil {
 		v.queryCancel()
 		v.queryCancel = nil
