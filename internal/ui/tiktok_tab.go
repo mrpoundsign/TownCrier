@@ -155,6 +155,8 @@ func (v *TikTokTabView) SyncTTSState(enabled bool) {
 // UpdateStatus updates the connection status badge on the TikTok tab.
 func (v *TikTokTabView) UpdateStatus(status string, detail string) {
 	fyne.Do(func() {
+		uiRenderMu.Lock()
+		defer uiRenderMu.Unlock()
 		if v.statusBadge == nil {
 			return
 		}

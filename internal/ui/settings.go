@@ -579,6 +579,9 @@ func (v *SettingsView) SetPlatformTabs(twitch *TwitchTabView, yt *YouTubeTabView
 
 // SelectPlatformTab switches the active Settings sub-tab to the specified platform.
 func (v *SettingsView) SelectPlatformTab(platform string) {
+	uiRenderMu.Lock()
+	defer uiRenderMu.Unlock()
+
 	if v.subTabs == nil {
 		return
 	}
@@ -943,6 +946,14 @@ func (v *SettingsView) SyncLoggingState(enabled bool) {
 
 // SyncFromConfig updates the service checkboxes in Settings when modified from a platform tab.
 func (v *SettingsView) SyncFromConfig() {
+	uiRenderMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			uiRenderMu.Unlock()
+		}
+	}()
+
 	v.currentConfig()
 	v.initializing = true
 	defer func() { v.initializing = false }()
@@ -1200,7 +1211,11 @@ func (v *SettingsView) SyncFromConfig() {
 	v.syncTranslationProviderFields()
 	v.refreshWSStatusLabel()
 	if v.logsView != nil {
+		uiRenderMu.Unlock()
+		locked = false
 		v.logsView.SyncFromConfig()
+		uiRenderMu.Lock()
+		locked = true
 	}
 	v.RefreshGeneralSummary()
 }

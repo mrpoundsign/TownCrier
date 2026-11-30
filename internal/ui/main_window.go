@@ -341,6 +341,8 @@ func (mw *MainWindow) initStatusBar() {
 		})
 		q.SetOnMicGateStateChanged(func(_ bool) {
 			fyne.Do(func() {
+				uiRenderMu.Lock()
+				defer uiRenderMu.Unlock()
 				if mw.dashboardTab != nil {
 					mw.dashboardTab.SyncQueueState(q.IsPaused(), q.IsPanicked())
 				}
@@ -628,14 +630,16 @@ func (mw *MainWindow) initViews() {
 
 // SelectTab activates the specified main view (Dashboard, Bot, Viewers, Logs, or Settings).
 func (mw *MainWindow) SelectTab(index int) {
-	mw.activePluginViewID = ""
-	mw.currentTab = index
 	if mw.dashboardTab != nil {
 		mw.dashboardTab.SetTabActive(index == TabIndexDashboard)
 	}
 	if mw.chatLogsTab != nil {
 		mw.chatLogsTab.SetTabActive(index == TabIndexLogs)
 	}
+
+	uiRenderMu.Lock()
+	mw.activePluginViewID = ""
+	mw.currentTab = index
 
 	if mw.dashboardObj != nil {
 		mw.dashboardObj.Hide()
@@ -684,18 +688,12 @@ func (mw *MainWindow) SelectTab(index int) {
 		if mw.botBtn != nil {
 			mw.botBtn.Importance = widget.HighImportance
 		}
-		if mw.botTab != nil {
-			mw.botTab.Refresh()
-		}
 	case TabIndexViewers:
 		if mw.viewersObj != nil {
 			mw.viewersObj.Show()
 		}
 		if mw.viewersBtn != nil {
 			mw.viewersBtn.Importance = widget.HighImportance
-		}
-		if mw.viewersTab != nil {
-			mw.viewersTab.Refresh()
 		}
 	case TabIndexLogs:
 		if mw.chatLogsObj != nil {
@@ -704,18 +702,12 @@ func (mw *MainWindow) SelectTab(index int) {
 		if mw.logsBtn != nil {
 			mw.logsBtn.Importance = widget.HighImportance
 		}
-		if mw.chatLogsTab != nil {
-			mw.chatLogsTab.OnTabSelected()
-		}
 	case TabIndexSettings:
 		if mw.settingsObj != nil {
 			mw.settingsObj.Show()
 		}
 		if mw.settingsBtn != nil {
 			mw.settingsBtn.Importance = widget.HighImportance
-		}
-		if mw.settingsTab != nil {
-			mw.settingsTab.SyncFromConfig()
 		}
 	}
 
@@ -738,9 +730,32 @@ func (mw *MainWindow) SelectTab(index int) {
 		mw.contentContainer.Refresh()
 	}
 	mw.syncPluginTabVisibilityAndHighlight()
+	uiRenderMu.Unlock()
+
+	switch index {
+	case TabIndexBot:
+		if mw.botTab != nil {
+			mw.botTab.Refresh()
+		}
+	case TabIndexViewers:
+		if mw.viewersTab != nil {
+			mw.viewersTab.Refresh()
+		}
+	case TabIndexLogs:
+		if mw.chatLogsTab != nil {
+			mw.chatLogsTab.OnTabSelected()
+		}
+	case TabIndexSettings:
+		if mw.settingsTab != nil {
+			mw.settingsTab.SyncFromConfig()
+		}
+	}
 }
 
 func (mw *MainWindow) syncServiceVisibility() {
+	uiRenderMu.Lock()
+	defer uiRenderMu.Unlock()
+
 	cfg := mw.Session.Config()
 
 	twitchCfg, hasTwitch := cfg.Platforms["twitch"]
@@ -787,10 +802,10 @@ func (mw *MainWindow) syncServiceVisibility() {
 			mw.kickStatusDot.Hide()
 		}
 	}
-	mw.updatePlatformBadge("twitch", "", "")
-	mw.updatePlatformBadge("youtube", "", "")
-	mw.updatePlatformBadge("tiktok", "", "")
-	mw.updatePlatformBadge("kick", "", "")
+	mw.updatePlatformBadgeLocked("twitch", "", "")
+	mw.updatePlatformBadgeLocked("youtube", "", "")
+	mw.updatePlatformBadgeLocked("tiktok", "", "")
+	mw.updatePlatformBadgeLocked("kick", "", "")
 	if mw.headerBar != nil {
 		mw.headerBar.Refresh()
 	}
@@ -829,8 +844,6 @@ func (mw *MainWindow) initHeader() {
 	)
 
 	mw.Session.SetOnTwitchStatus(func(status string, detail string) {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
 		if mw.twitchTab != nil {
 			mw.twitchTab.UpdateStatus(status, detail)
 		}
@@ -853,8 +866,6 @@ func (mw *MainWindow) initHeader() {
 	)
 
 	mw.Session.SetOnYouTubeStatus(func(status string, detail string) {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
 		if mw.youtubeTab != nil {
 			mw.youtubeTab.UpdateStatus(status, detail)
 		}
@@ -877,8 +888,6 @@ func (mw *MainWindow) initHeader() {
 	)
 
 	mw.Session.SetOnTikTokStatus(func(status string, detail string) {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
 		if mw.tiktokTab != nil {
 			mw.tiktokTab.UpdateStatus(status, detail)
 		}
@@ -901,8 +910,6 @@ func (mw *MainWindow) initHeader() {
 	)
 
 	mw.Session.SetOnKickStatus(func(status string, detail string) {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
 		if mw.kickTab != nil {
 			mw.kickTab.UpdateStatus(status, detail)
 		}
@@ -1371,6 +1378,9 @@ func (mw *MainWindow) syncBotState(enabled bool) {
 }
 
 func (mw *MainWindow) syncPanicUI(paused, panicked bool) {
+	uiRenderMu.Lock()
+	defer uiRenderMu.Unlock()
+
 	hk := mw.currentHotkeyLabel()
 	if mw.panicBtn != nil {
 		if panicked {
@@ -1603,6 +1613,14 @@ func formatYouTubeStreamsTooltip(baseTip string, streams []youtube.StreamInfo) s
 }
 
 func (mw *MainWindow) updatePlatformBadge(platform, status, detail string) {
+	mw.updatePlatformBadgeInternal(platform, status, detail, true)
+}
+
+func (mw *MainWindow) updatePlatformBadgeLocked(platform, status, detail string) {
+	mw.updatePlatformBadgeInternal(platform, status, detail, false)
+}
+
+func (mw *MainWindow) updatePlatformBadgeInternal(platform, status, detail string, lockRender bool) {
 	mw.statusMu.Lock()
 	if mw.platformStatuses == nil {
 		mw.platformStatuses = make(map[string]platformStatusState)
@@ -1621,7 +1639,7 @@ func (mw *MainWindow) updatePlatformBadge(platform, status, detail string) {
 		tip = formatYouTubeStreamsTooltip(tip, streams)
 	}
 
-	fyne.Do(func() {
+	applyBadge := func() {
 		switch platform {
 		case "twitch":
 			if mw.twitchStatusDot != nil {
@@ -1640,6 +1658,17 @@ func (mw *MainWindow) updatePlatformBadge(platform, status, detail string) {
 				mw.kickStatusDot.SetStatus(dot, tip)
 			}
 		}
+	}
+
+	if !lockRender {
+		applyBadge()
+		return
+	}
+
+	fyne.Do(func() {
+		uiRenderMu.Lock()
+		defer uiRenderMu.Unlock()
+		applyBadge()
 	})
 }
 
