@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -741,6 +742,203 @@ func TestTranslateMultiSpanishAndRoundRobinPivot(t *testing.T) {
 	}
 	if st := svc.ProviderStatus(ProviderDeepL); st.FailureCount != 0 {
 		t.Errorf("expected 0 DeepL failures, got %+v", st)
+	}
+}
+
+func TestExpandIgnorePhrases(t *testing.T) {
+	tests := []struct {
+		name    string
+		pattern string
+		want    []string
+	}{
+		{
+			name:    "plain phrase",
+			pattern: "  hi   nana ",
+			want:    []string{"hi nana"},
+		},
+		{
+			name:    "simple group expansion",
+			pattern: "(hi, hello) nana",
+			want:    []string{"hi nana", "hello nana"},
+		},
+		{
+			name:    "cartesian multi-group expansion",
+			pattern: "(hi, hey) (nana, nanay)",
+			want:    []string{"hi nana", "hi nanay", "hey nana", "hey nanay"},
+		},
+		{
+			name:    "optional empty branch at start",
+			pattern: "(, hi, hey) nana",
+			want:    []string{"nana", "hi nana", "hey nana"},
+		},
+		{
+			name:    "optional empty branch at end",
+			pattern: "(hi, hey, ) nana",
+			want:    []string{"hi nana", "hey nana", "nana"},
+		},
+		{
+			name:    "nested groups",
+			pattern: "((hi, hey), good (morning, night)) nana",
+			want:    []string{"hi nana", "hey nana", "good morning nana", "good night nana"},
+		},
+		{
+			name:    "unbalanced open paren degrades safely",
+			pattern: "(hi, hello nana",
+			want:    []string{"(hi, hello nana"},
+		},
+		{
+			name:    "unbalanced close paren degrades safely",
+			pattern: "(hi, hello) :)",
+			want:    []string{"hi :)", "hello :)"},
+		},
+		{
+			name:    "case-insensitive deduplication",
+			pattern: "(Hi, hi, HELLO) nana",
+			want:    []string{"Hi nana", "HELLO nana"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ExpandIgnorePhrase(tc.pattern)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("ExpandIgnorePhrase(%q) = %#v, want %#v", tc.pattern, got, tc.want)
+			}
+		})
+	}
+
+	// Verify explosion cap (max 256 per pattern, 2048 total)
+	huge := "(a,b,c,d)(e,f,g,h)(i,j,k,l)(m,n,o,p)(q,r,s,t)"
+	expHuge := ExpandIgnorePhrase(huge)
+	if len(expHuge) != maxExpandedPhrasesPerPattern {
+		t.Fatalf("expected huge pattern capped at %d, got %d", maxExpandedPhrasesPerPattern, len(expHuge))
+	}
+}
+
+func TestShouldTranslateWithIgnorePhrasesAndElongation(t *testing.T) {
+	// 1. Built-in universal chat slang elongation ("hiiii", "lmaooo") should not trigger translation
+	for _, msg := range []string{"hiiii", "heyyyy", "lmaooo", "ggwp!!", "hiiii lmaooo"} {
+		should, _, _ := ShouldTranslateWithOptions(msg, nil, DetectOptions{
+			TargetLang:    "en",
+			MinConfidence: 0.65,
+		})
+		if should {
+			t.Errorf("expected universal slang %q not to translate", msg)
+		}
+	}
+
+	// 2. Without ignore phrases, verify "(hi, hello) nana" variants match when ignored
+	opts := DetectOptions{
+		TargetLang:    "en",
+		MinConfidence: 0.65,
+		IgnorePhrases: []string{"(hi, hello) nana"},
+	}
+
+	for _, msg := range []string{
+		"hi nana",
+		"Hi, Nana!!",
+		"hiii nanaaa",
+		"hello nanaa",
+		"hellooo nannna!!",
+		"HIII NANAAA gg",
+	} {
+		should, _, _ := ShouldTranslateWithOptions(msg, nil, opts)
+		if should {
+			t.Errorf("expected %q to be ignored by %v", msg, opts.IgnorePhrases)
+		}
+	}
+
+	// 3. Single-word "nana" covers "hey nana" while NOT falsely matching "hi banana"
+	nanaOpts := DetectOptions{
+		TargetLang:    "en",
+		MinConfidence: 0.65,
+		IgnorePhrases: []string{"nana"},
+	}
+	if should, _, _ := ShouldTranslateWithOptions("hey nanaaa!!", nil, nanaOpts); should {
+		t.Error("expected 'hey nanaaa!!' to be ignored when 'nana' is ignored")
+	}
+	matcher := NewIgnoreMatcher([]string{"nana"})
+	if got := matcher.StripFromProbe("hi banana"); got != "hi banana" {
+		t.Errorf("expected 'nana' not to strip substring inside 'banana', got %q", got)
+	}
+
+	// 4. Mixed message: "Hi nana! ¡Cómo estás hoy?" still triggers translation and preserves full cleanText
+	should, iso, clean := ShouldTranslateWithOptions("Hi nana! ¡Cómo estás hoy?", nil, opts)
+	if !should || iso != "es" {
+		t.Fatalf("expected mixed message to translate as 'es', got should=%v iso=%q", should, iso)
+	}
+	if clean != "Hi nana! ¡Cómo estás hoy?" {
+		t.Fatalf("expected clean text preserved intact, got %q", clean)
+	}
+
+	// 5. CJK ignored phrase ("草")
+	cjkOpts := DetectOptions{
+		TargetLang:    "en",
+		MinConfidence: 0.65,
+		IgnorePhrases: []string{"草"},
+	}
+	if should, _, _ := ShouldTranslateWithOptions("草", nil, cjkOpts); should {
+		t.Error("expected CJK ignored phrase '草' not to translate")
+	}
+}
+
+func TestTranslateChainIgnoreOverridesCachedSentence(t *testing.T) {
+	var apiCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		q := r.URL.Query().Get("q")
+		w.Header().Set("Content-Type", "application/json")
+		trans := "Translated: " + q
+		switch q {
+		case "hi nana":
+			trans = "Hello girl"
+		case "¡Cómo estás hoy?":
+			trans = "How are you today?"
+		}
+		_, _ = w.Write([]byte(`{"responseData":{"translatedText":"` + trans + `","match":1.0},"responseStatus":200}`))
+	}))
+	defer srv.Close()
+
+	svc := NewService()
+	svc.SetHTTPClient(srv.Client())
+	svc.SetCloudEndpoints(srv.URL, srv.URL, srv.URL)
+	svc.SetDiskCachePath(t.TempDir() + "/translations.json")
+
+	// Pre-populate L1 & L2 cache with "hi nana" (2 hits promotes to disk)
+	svc.SentenceCache().Store("en", "hi nana", "Hello girl", "fr", ProviderMyMemory)
+	svc.SentenceCache().Store("en", "hi nana", "Hello girl", "fr", ProviderMyMemory)
+
+	chain := []Options{{
+		Provider:      ProviderMyMemory,
+		TargetLang:    "en",
+		IgnorePhrases: []string{"(hi, hello) nana"},
+	}}
+
+	// 1. Newly ignored phrase overrides L1/L2 cache with 0 API calls
+	res1, err := svc.TranslateChain(context.Background(), "hi nana", "en", "fr", RoutingPriority, chain)
+	if err != nil {
+		t.Fatalf("TranslateChain ignored error: %v", err)
+	}
+	if res1.TranslatedText != "" || apiCalls.Load() != 0 {
+		t.Fatalf("expected empty TranslatedText and 0 API calls, got %+v (calls=%d)", res1, apiCalls.Load())
+	}
+	if len(res1.Sentences) != 1 || !res1.Sentences[0].SkippedIgnored {
+		t.Fatalf("expected SentenceTrace SkippedIgnored=true, got %+v", res1.Sentences)
+	}
+
+	// 2. Mixed sentence: "Hi nana! ¡Cómo estás hoy?" keeps "Hi nana!" untouched and translates only the Spanish part
+	res2, err := svc.TranslateChain(context.Background(), "Hi nana! ¡Cómo estás hoy?", "en", "auto", RoutingPriority, chain)
+	if err != nil {
+		t.Fatalf("TranslateChain mixed error: %v", err)
+	}
+	if apiCalls.Load() != 1 {
+		t.Fatalf("expected 1 API call for the non-ignored sentence, got %d", apiCalls.Load())
+	}
+	if res2.TranslatedText != "Hi nana! How are you today?" {
+		t.Fatalf("expected 'Hi nana! How are you today?', got %q", res2.TranslatedText)
+	}
+	if len(res2.Sentences) != 2 || !res2.Sentences[0].SkippedIgnored || res2.Sentences[1].SkippedIgnored {
+		t.Fatalf("unexpected mixed sentence traces: %+v", res2.Sentences)
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
+	"github.com/mrpoundsign/TownCrier/pkg/translate"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
@@ -1450,5 +1451,70 @@ func TestSettingsView_AuthTokenGenerateCopyAndKeyring(t *testing.T) {
 	}
 	if view.wsTokenEntry.Text != tok {
 		t.Fatalf("expected token not to rotate before confirmation, got %q", view.wsTokenEntry.Text)
+	}
+}
+
+func TestSettingsTranslationIgnorePhrasesUI(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("Test")
+
+	cfg := config.DefaultConfig()
+	cfg.Translation.Enabled = true
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	view := NewSettingsView(w, cfg, nil, nil)
+	view.SetSession(sess)
+	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	_ = view.Build()
+
+	// Preview label expands "(hi, hello) nana" while typing
+	view.translationIgnoreEntry.SetText("(hi, hello) nana")
+	if !view.translationIgnorePreviewLbl.Visible() || !strings.Contains(view.translationIgnorePreviewLbl.Text, "Expands to 2 phrases") {
+		t.Fatalf("expected live preview label for expansion, visible=%v text=%q", view.translationIgnorePreviewLbl.Visible(), view.translationIgnorePreviewLbl.Text)
+	}
+
+	// Add phrase via button -> saved to config, entry cleared, list updated
+	view.translationIgnoreAddBtn.Tapped(nil)
+	if !slices.Equal(sess.Config().Translation.IgnorePhrases, []string{"(hi, hello) nana"}) {
+		t.Fatalf("expected saved IgnorePhrases ['(hi, hello) nana'], got %#v", sess.Config().Translation.IgnorePhrases)
+	}
+	if view.translationIgnoreEntry.Text != "" || view.translationIgnorePreviewLbl.Visible() {
+		t.Fatalf("expected entry cleared and preview hidden after add")
+	}
+	if len(view.translationIgnoreListBox.Objects) != 1 {
+		t.Fatalf("expected 1 row in ignore list, got %d", len(view.translationIgnoreListBox.Objects))
+	}
+
+	// Duplicate (case-insensitive) is rejected
+	view.translationIgnoreEntry.SetText("(HI, HELLO) NANA")
+	view.translationIgnoreAddBtn.Tapped(nil)
+	if len(sess.Config().Translation.IgnorePhrases) != 1 {
+		t.Fatalf("expected case-insensitive duplicate to be rejected, got %#v", sess.Config().Translation.IgnorePhrases)
+	}
+
+	// FormatTestTranslationOutput handles SkippedIgnored cleanly
+	ignoredOut := FormatTestTranslationOutput("hiii nanaaa", "English", "en", "English", "en", "0ms", translate.Result{
+		SourceLang: "en",
+		Sentences: []translate.SentenceTrace{
+			{Index: 1, Original: "hiii nanaaa", SkippedTarget: true, SkippedIgnored: true},
+		},
+	})
+	if !strings.Contains(ignoredOut, "Ignored by translation phrase list") {
+		t.Fatalf("unexpected ignored FormatTestTranslationOutput: %q", ignoredOut)
+	}
+
+	mixedOut := FormatTestTranslationOutput("Hi nana! Hola!", "Spanish", "es", "English", "en", "12ms", translate.Result{
+		TranslatedText: "Hi nana! Hello!",
+		SourceLang:     "es",
+		Provider:       translate.ProviderMyMemory,
+		Sentences: []translate.SentenceTrace{
+			{Index: 1, Original: "Hi nana!", SkippedTarget: true, SkippedIgnored: true},
+			{Index: 2, Original: "Hola!", Translated: "Hello!", Provider: translate.ProviderMyMemory},
+		},
+	})
+	if !strings.Contains(mixedOut, "Skipped — Ignored phrase") {
+		t.Fatalf("expected mixed FormatTestTranslationOutput to mark ignored sentence, got %q", mixedOut)
 	}
 }

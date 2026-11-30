@@ -1391,3 +1391,32 @@ func TestChatOverlayFadeSecondsNormalizationAndPersistence(t *testing.T) {
 	}
 }
 
+func TestTranslationIgnorePhrasesConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Translation.IgnorePhrases = []string{"  (hi, hello) nana ", "", "HI, HELLO) NANA", "(HI, HELLO) NANA", "nana"}
+	NormalizeTranslationProviders(&cfg.Translation)
+
+	want := []string{"(hi, hello) nana", "HI, HELLO) NANA", "nana"}
+	if !slices.Equal(cfg.Translation.IgnorePhrases, want) {
+		t.Fatalf("normalized IgnorePhrases = %#v, want %#v", cfg.Translation.IgnorePhrases, want)
+	}
+
+	cloned := cfg.Clone()
+	cloned.Translation.IgnorePhrases[0] = "mutated"
+	if cfg.Translation.IgnorePhrases[0] != "(hi, hello) nana" {
+		t.Fatalf("expected Clone() to isolate Translation.IgnorePhrases, got %#v", cfg.Translation.IgnorePhrases)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !slices.Equal(loaded.Translation.IgnorePhrases, want) {
+		t.Fatalf("round-tripped IgnorePhrases = %#v, want %#v", loaded.Translation.IgnorePhrases, want)
+	}
+}
+

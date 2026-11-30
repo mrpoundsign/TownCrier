@@ -98,6 +98,7 @@ type TranslationConfig struct {
 	Provider             string                     `json:"provider"`
 	TargetLang           string                     `json:"target_lang"`
 	MinConfidence        float64                    `json:"min_confidence"`
+	IgnorePhrases        []string                   `json:"ignore_phrases,omitempty"`
 	ContactEmail         string                     `json:"contact_email,omitempty"`
 	EndpointURL          string                     `json:"endpoint_url,omitempty"`
 	Model                string                     `json:"model,omitempty"`
@@ -156,6 +157,32 @@ func isUntouchedDefaultProviders(providers []TranslationProviderEntry) bool {
 	return true
 }
 
+// NormalizeTranslationIgnorePhrases trims whitespace, removes empty entries,
+// and deduplicates ignore-translation phrases case-insensitively while preserving order.
+func NormalizeTranslationIgnorePhrases(phrases []string) []string {
+	if len(phrases) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(phrases))
+	seen := make(map[string]struct{}, len(phrases))
+	for _, raw := range phrases {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // NormalizeTranslationProviders ensures t.Providers contains all 5 canonical providers without duplicates,
 // migrating any legacy single-provider settings when t.Providers is empty or untouched from defaults.
 func NormalizeTranslationProviders(t *TranslationConfig) {
@@ -166,6 +193,7 @@ func NormalizeTranslationProviders(t *TranslationConfig) {
 	t.Provider = NormalizeTranslationProvider(t.Provider)
 	t.TargetLang = NormalizeTranslationTargetLang(t.TargetLang)
 	t.MinConfidence = NormalizeTranslationMinConfidence(t.MinConfidence)
+	t.IgnorePhrases = NormalizeTranslationIgnorePhrases(t.IgnorePhrases)
 
 	legacyEmpty := len(t.Providers) == 0 || (isUntouchedDefaultProviders(t.Providers) && t.Provider != TranslationProviderMyMemory)
 	var out []TranslationProviderEntry
@@ -2160,6 +2188,7 @@ func (c *Config) Clone() *Config {
 	clone.Bots.CustomBots = slices.Clone(c.Bots.CustomBots)
 	clone.Logging.LiveLogs = slices.Clone(c.Logging.LiveLogs)
 	clone.Translation.Providers = slices.Clone(c.Translation.Providers)
+	clone.Translation.IgnorePhrases = slices.Clone(c.Translation.IgnorePhrases)
 	if c.VoiceDetection.Enabled != nil {
 		vd := *c.VoiceDetection.Enabled
 		clone.VoiceDetection.Enabled = &vd

@@ -1145,12 +1145,13 @@ func (s *Session) buildTranslationChain(cfg *config.Config) []translate.Options 
 		}
 		prov := config.NormalizeTranslationProvider(entry.Provider)
 		chain = append(chain, translate.Options{
-			Provider:     prov,
-			TargetLang:   tCfg.TargetLang,
-			ContactEmail: entry.ContactEmail,
-			EndpointURL:  entry.EndpointURL,
-			Model:        entry.Model,
-			APIKey:       s.TranslationProviderAPIKey(prov),
+			Provider:      prov,
+			TargetLang:    tCfg.TargetLang,
+			ContactEmail:  entry.ContactEmail,
+			EndpointURL:   entry.EndpointURL,
+			Model:         entry.Model,
+			APIKey:        s.TranslationProviderAPIKey(prov),
+			IgnorePhrases: slices.Clone(tCfg.IgnorePhrases),
 		})
 	}
 	return chain
@@ -1170,16 +1171,19 @@ func (s *Session) buildSingleProviderOptions(cfg *config.Config, provider string
 		}
 	}
 	target := "en"
+	var ignorePhrases []string
 	if cfg != nil {
 		target = cfg.Translation.TargetLang
+		ignorePhrases = slices.Clone(cfg.Translation.IgnorePhrases)
 	}
 	return translate.Options{
-		Provider:     norm,
-		TargetLang:   target,
-		ContactEmail: entry.ContactEmail,
-		EndpointURL:  entry.EndpointURL,
-		Model:        entry.Model,
-		APIKey:       s.TranslationProviderAPIKey(norm),
+		Provider:      norm,
+		TargetLang:    target,
+		ContactEmail:  entry.ContactEmail,
+		EndpointURL:   entry.EndpointURL,
+		Model:         entry.Model,
+		APIKey:        s.TranslationProviderAPIKey(norm),
+		IgnorePhrases: ignorePhrases,
 	}
 }
 
@@ -1200,7 +1204,11 @@ func (s *Session) TestTranslationForProvider(ctx context.Context, provider strin
 	if strings.TrimSpace(sampleText) == "" {
 		sampleText = "Hola amigos, este directo está increíble hoy!"
 	}
-	detectedLang := translate.DetectSourceLang(sampleText, cfg.Translation.TargetLang)
+	detectedLang := translate.DetectSourceLangWithOptions(sampleText, translate.DetectOptions{
+		TargetLang:    cfg.Translation.TargetLang,
+		MinConfidence: cfg.Translation.MinConfidence,
+		IgnorePhrases: cfg.Translation.IgnorePhrases,
+	})
 	start := time.Now()
 	tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -3482,11 +3490,14 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	if cfg.EffectiveTranslationEnabled(event.Platform) && strings.TrimSpace(event.Text) != "" {
 		tr := s.Translator()
 		if tr != nil {
-			shouldTrans, detectedLang, probeText := translate.ShouldTranslate(
+			shouldTrans, detectedLang, probeText := translate.ShouldTranslateWithOptions(
 				event.Text,
 				event.EmoteSpans,
-				cfg.Translation.TargetLang,
-				cfg.Translation.MinConfidence,
+				translate.DetectOptions{
+					TargetLang:    cfg.Translation.TargetLang,
+					MinConfidence: cfg.Translation.MinConfidence,
+					IgnorePhrases: cfg.Translation.IgnorePhrases,
+				},
 			)
 			if shouldTrans {
 				tCtx, tCancel := context.WithTimeout(context.Background(), translate.DefaultTimeout)

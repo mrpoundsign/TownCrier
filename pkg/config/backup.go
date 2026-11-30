@@ -348,6 +348,7 @@ func ApplyBackup(current *Config, bundle *BackupBundle, opts ImportOptions) (*Co
 
 	if opts.IncludeTranslation {
 		out.Translation = inc.Translation
+		out.Translation.IgnorePhrases = slices.Clone(inc.Translation.IgnorePhrases)
 		out.VoiceSubtitles = inc.VoiceSubtitles
 		out.WebSocket.SubtitlesOverlayEnabled = inc.WebSocket.SubtitlesOverlayEnabled
 		if opts.PreserveMachinePaths {

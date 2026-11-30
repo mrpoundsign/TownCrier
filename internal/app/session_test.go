@@ -1975,4 +1975,77 @@ func TestSessionOverlayChatReloadOnGoLive(t *testing.T) {
 	}
 }
 
+func TestSessionDispatchEventIgnoreTranslationPhrases(t *testing.T) {
+	ctx := context.Background()
+	var apiHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"translatedText": "Should not be called",
+		})
+	}))
+	defer ts.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Translation.Enabled = true
+	cfg.Translation.Provider = config.TranslationProviderLibreTranslate
+	cfg.Translation.TargetLang = "en"
+	cfg.Translation.MinConfidence = 0.65
+	cfg.Translation.EndpointURL = ts.URL
+	cfg.Translation.IgnorePhrases = []string{"(hi, hello) nana"}
+
+	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	trSvc := translate.NewService()
+	trSvc.SetHTTPClient(ts.Client())
+	session.SetTranslator(trSvc)
+	if err := session.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = session.Stop() }()
+
+	itemCh := make(chan *queue.Item, 2)
+	session.Queue().SetOnItemStarted(func(item *queue.Item) {
+		itemCh <- item
+	})
+
+	ev := &chat.Event{
+		ID:          "msg-ignore-1",
+		Platform:    "twitch",
+		Channel:     "mrpoundsign",
+		UserID:      "u-viewer",
+		UserName:    "viewer",
+		DisplayName: "Viewer",
+		Kind:        chat.EventKindMessage,
+		Text:        "hiii nanaaa!!",
+	}
+	if err := session.DispatchEvent(ev); err != nil {
+		t.Fatalf("DispatchEvent failed: %v", err)
+	}
+
+	select {
+	case item := <-itemCh:
+		if item.Text != "Viewer says: hii nanaa!" {
+			t.Errorf("unexpected spoken text: %q", item.Text)
+		}
+		if item.Event != nil && item.Event.TranslatedText != "" {
+			t.Errorf("expected empty TranslatedText for ignored phrase, got %q", item.Event.TranslatedText)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for spoken item")
+	}
+
+	if apiHits.Load() != 0 {
+		t.Fatalf("expected 0 translation API hits for ignored phrase, got %d", apiHits.Load())
+	}
+
+	testRes, _, err := session.TestTranslationForProvider(ctx, "", "hiii nanaaa!!")
+	if err != nil {
+		t.Fatalf("TestTranslationForProvider failed: %v", err)
+	}
+	if testRes.TranslatedText != "" || len(testRes.Sentences) == 0 || !testRes.Sentences[0].SkippedIgnored {
+		t.Fatalf("expected SkippedIgnored test result, got %+v", testRes)
+	}
+}
+
 
