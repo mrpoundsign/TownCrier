@@ -3,8 +3,12 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"image/png"
 	"net"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1065,4 +1069,97 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[0]), "alpha Voice"))
 	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[1]), "Beta Voice"))
 	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[2]), "Zebra Voice"))
+}
+
+func captureBotTabShotPNG(t *testing.T, w fyne.Window, filename string) {
+	t.Helper()
+	outDir := strings.TrimSpace(os.Getenv("BOT_SCREENSHOT_DIR"))
+	if outDir == "" {
+		return
+	}
+	fyne.DoAndWait(func() {})
+	img := w.Canvas().Capture()
+	require.NotNil(t, img, "Canvas().Capture() returned nil for %s", filename)
+	require.NoError(t, os.MkdirAll(outDir, 0o755))
+	outPath := filepath.Join(outDir, filename)
+	f, err := os.Create(outPath)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, f.Close())
+	}()
+	require.NoError(t, png.Encode(f, img))
+}
+
+func TestBotTabLongSubActionWrapsWithoutOverlap(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-so",
+			Name:    "Follow GZClayground",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:       "sa-1",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Give a follow to @gzclayground at https://twitch.tv/gzclayground! He has been sick, so not talking right now. But he's an amazing creator sculpting, modeling, and painting miniatures on stream!",
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("TownCrier Bot Layout Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	view.expandedActions["act-so"] = true
+	obj := view.Build()
+	tabs := obj.(*container.AppTabs)
+	tabs.SelectIndex(1) // Actions & Sub-Actions
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(960, 540))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(tabs)
+	})
+
+	// Locate the step label and the right-hand controls inside the expanded Border row.
+	var stepLbl *widget.Label
+	var rightControls fyne.CanvasObject
+	var findBorder func(o fyne.CanvasObject) bool
+	findBorder = func(o fyne.CanvasObject) bool {
+		c, ok := o.(*fyne.Container)
+		if !ok {
+			return false
+		}
+		if len(c.Objects) == 2 {
+			if lbl, okL := c.Objects[0].(*widget.Label); okL && strings.HasPrefix(lbl.Text, "1. Send Chat (Twitch):") {
+				stepLbl = lbl
+				rightControls = c.Objects[1]
+				return true
+			}
+		}
+		return slices.ContainsFunc(c.Objects, findBorder)
+	}
+	require.Len(t, view.actionsBox.Objects, 1)
+	require.True(t, findBorder(view.actionsBox.Objects[0]), "expected Border row containing long step label and right controls")
+	require.NotNil(t, stepLbl)
+	require.NotNil(t, rightControls)
+	require.Equal(t, fyne.TextWrapWord, stepLbl.Wrapping)
+
+	lblRightEdge := stepLbl.Position().X + stepLbl.Size().Width
+	require.LessOrEqual(t, lblRightEdge, rightControls.Position().X+1, "wrapped step label should not overlap right-hand step buttons")
+	require.Greater(t, stepLbl.Size().Height, float32(30), "long step summary should wrap onto multiple lines")
+
+	captureBotTabShotPNG(t, win, "shot_1_actions_wrap.png")
 }

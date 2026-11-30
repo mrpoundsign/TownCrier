@@ -1433,7 +1433,8 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 
 			lbl := widget.NewLabel(fmt.Sprintf("%d. %s", stepIdx+1, v.summarizeSubAction(b, step)))
 			lbl.Wrapping = fyne.TextWrapWord
-			subRows = append(subRows, container.NewHBox(lbl, layout.NewSpacer(), upBtn, downBtn, editStepBtn, newPaddingBox(8, 0, 0, 0, delStepBtn)))
+			stepBtns := container.NewVBox(container.NewHBox(upBtn, downBtn, editStepBtn, newPaddingBox(8, 0, 0, 0, delStepBtn)))
+			subRows = append(subRows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, stepBtns), lbl))
 		}
 
 		stepUnit := "steps"
@@ -1694,7 +1695,7 @@ func (v *BotTabView) openActionDialog(idx int) {
 			})
 			lbl := widget.NewLabel(fmt.Sprintf("%%action.%s%% (%s) • default = %q", av.Name, botOptionLabel(botVarKindOptions, av.Kind), av.DefaultValue))
 			lbl.Wrapping = fyne.TextWrapWord
-			rows = append(rows, container.NewHBox(lbl, layout.NewSpacer(), rmBtn))
+			rows = append(rows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, container.NewVBox(rmBtn)), lbl))
 		}
 		actionVarsBox.Objects = rows
 		actionVarsBox.Refresh()
