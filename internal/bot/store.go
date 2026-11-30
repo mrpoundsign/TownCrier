@@ -14,6 +14,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite" // Register pure-Go SQLite driver
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
 // VarEntry represents a persisted or ephemeral global bot variable.
@@ -147,6 +149,8 @@ func normalizeKind(kind string) string {
 		return "float"
 	case "bool", "boolean":
 		return "bool"
+	case "list", "array":
+		return "list"
 	default:
 		return "string"
 	}
@@ -188,6 +192,9 @@ func (s *Store) SetGlobalVar(key, kind, val string, ephemeral bool) error {
 		return errors.New("global variable key cannot be empty")
 	}
 	k := normalizeKind(kind)
+	if k == "list" {
+		val = config.FormatBotList(config.ParseBotList(val))
+	}
 	now := time.Now().UTC().Unix()
 
 	if ephemeral {
@@ -217,6 +224,9 @@ func (s *Store) SetGlobalVarIfAbsent(key, kind, val string, ephemeral bool) erro
 		return errors.New("global variable key cannot be empty")
 	}
 	k := normalizeKind(kind)
+	if k == "list" {
+		val = config.FormatBotList(config.ParseBotList(val))
+	}
 	now := time.Now().UTC().Unix()
 
 	if ephemeral {
@@ -307,6 +317,126 @@ func (s *Store) IncrementGlobalVar(key string, delta float64, ephemeral bool) (f
 	return val, nil
 }
 
+func mutateListItems(current []string, op, item string, caseInsensitive bool) []string {
+	cleanItem := strings.TrimSpace(item)
+	matches := func(a, b string) bool {
+		if caseInsensitive {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
+	}
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "list_clear":
+		return nil
+	case "list_append":
+		if cleanItem == "" {
+			return current
+		}
+		return append(slices.Clone(current), cleanItem)
+	case "list_add_unique":
+		if cleanItem == "" {
+			return current
+		}
+		for _, existing := range current {
+			if matches(existing, cleanItem) {
+				return current
+			}
+		}
+		return append(slices.Clone(current), cleanItem)
+	case "list_remove":
+		if cleanItem == "" || len(current) == 0 {
+			return current
+		}
+		out := make([]string, 0, len(current))
+		for _, existing := range current {
+			if !matches(existing, cleanItem) {
+				out = append(out, existing)
+			}
+		}
+		return out
+	default:
+		return current
+	}
+}
+
+// MutateGlobalListVar atomically applies a list operation (list_add_unique, list_append, list_remove, list_clear)
+// to a persistent or ephemeral global variable under the store mutex.
+func (s *Store) MutateGlobalListVar(key, op, item string, caseInsensitive, ephemeral bool) ([]string, error) {
+	clean := strings.TrimSpace(key)
+	if clean == "" {
+		return nil, errors.New("global variable key cannot be empty")
+	}
+	now := time.Now().UTC().Unix()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if ephemeral {
+		cur := s.ephem[clean]
+		next := mutateListItems(config.ParseBotList(cur.Value), op, item, caseInsensitive)
+		s.ephem[clean] = VarEntry{
+			Key:       clean,
+			Kind:      "list",
+			Value:     config.FormatBotList(next),
+			UpdatedAt: now,
+		}
+		return next, nil
+	}
+
+	if s.db == nil {
+		return nil, errors.New("bot store is closed")
+	}
+	var rawVal string
+	err := s.db.QueryRow(`SELECT value FROM global_vars WHERE key = ?`, clean).Scan(&rawVal)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	next := mutateListItems(config.ParseBotList(rawVal), op, item, caseInsensitive)
+	formatted := config.FormatBotList(next)
+	if _, err := s.db.Exec(
+		`INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, 'list', ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET kind='list', value=excluded.value, updated_at=excluded.updated_at`,
+		clean, formatted, now,
+	); err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
+// MutateUserListVar atomically applies a list operation to a per-user persisted variable under the store mutex.
+func (s *Store) MutateUserListVar(platform, userID, key, op, item string, caseInsensitive bool) ([]string, error) {
+	p := strings.ToLower(strings.TrimSpace(platform))
+	uid := strings.TrimSpace(userID)
+	k := strings.TrimSpace(key)
+	if p == "" || uid == "" || k == "" {
+		return nil, errors.New("platform, userID, and key are required for user variables")
+	}
+	now := time.Now().UTC().Unix()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, errors.New("bot store is closed")
+	}
+	var rawVal string
+	err := s.db.QueryRow(
+		`SELECT value FROM user_vars WHERE platform = ? AND user_id = ? AND key = ?`, p, uid, k,
+	).Scan(&rawVal)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	next := mutateListItems(config.ParseBotList(rawVal), op, item, caseInsensitive)
+	formatted := config.FormatBotList(next)
+	if _, err := s.db.Exec(
+		`INSERT INTO user_vars(platform, user_id, key, kind, value, updated_at) VALUES (?, ?, ?, 'list', ?, ?)
+		 ON CONFLICT(platform, user_id, key) DO UPDATE SET kind='list', value=excluded.value, updated_at=excluded.updated_at`,
+		p, uid, k, formatted, now,
+	); err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
 // ListGlobalVars returns all persistent or ephemeral global variables sorted by key.
 func (s *Store) ListGlobalVars(ephemeral bool) []VarEntry {
 	if ephemeral {
@@ -381,6 +511,9 @@ func (s *Store) SetUserVar(platform, userID, key, kind, val string) error {
 	}
 	now := time.Now().UTC().Unix()
 	normKind := normalizeKind(kind)
+	if normKind == "list" {
+		val = config.FormatBotList(config.ParseBotList(val))
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

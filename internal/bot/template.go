@@ -4,6 +4,8 @@ import (
 	"math/rand/v2"
 	"strconv"
 	"strings"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
 // TemplateContext provides variable & argument lookup for single-pass %token% interpolation.
@@ -90,54 +92,58 @@ func evalToken(token string, ctx TemplateContext) (string, bool) {
 	}
 
 	if strings.HasPrefix(lower, "global.") {
-		key := strings.TrimSpace(trimmed[len("global."):])
-		if key != "" && ctx.Store != nil {
-			if e, ok := ctx.Store.GetGlobalVar(key, false); ok {
-				return e.Value, true
+		rawKey := strings.TrimSpace(trimmed[len("global."):])
+		baseKey, accessor := splitVarKeyAndAccessor(rawKey)
+		if baseKey != "" && ctx.Store != nil {
+			if e, ok := ctx.Store.GetGlobalVar(baseKey, false); ok {
+				return resolveListAccessor(e.Value, accessor)
 			}
-			if e, ok := ctx.Store.GetGlobalVar(key, true); ok {
-				return e.Value, true
+			if e, ok := ctx.Store.GetGlobalVar(baseKey, true); ok {
+				return resolveListAccessor(e.Value, accessor)
 			}
-			return "", true
+			return resolveListAccessor("", accessor)
 		}
 	}
 
 	if strings.HasPrefix(lower, "session.") {
-		key := strings.TrimSpace(trimmed[len("session."):])
-		if key != "" && ctx.Store != nil {
-			if e, ok := ctx.Store.GetGlobalVar(key, true); ok {
-				return e.Value, true
+		rawKey := strings.TrimSpace(trimmed[len("session."):])
+		baseKey, accessor := splitVarKeyAndAccessor(rawKey)
+		if baseKey != "" && ctx.Store != nil {
+			if e, ok := ctx.Store.GetGlobalVar(baseKey, true); ok {
+				return resolveListAccessor(e.Value, accessor)
 			}
-			return "", true
+			return resolveListAccessor("", accessor)
 		}
 	}
 
 	if strings.HasPrefix(lower, "action.") || strings.HasPrefix(lower, "local.") {
 		dot := strings.IndexByte(trimmed, '.')
-		key := ""
+		rawKey := ""
 		if dot >= 0 && dot+1 < len(trimmed) {
-			key = strings.TrimSpace(trimmed[dot+1:])
+			rawKey = strings.TrimSpace(trimmed[dot+1:])
 		}
-		if key != "" && ctx.ActionVars != nil {
-			if val, ok := ctx.ActionVars[key]; ok {
-				return val, true
+		baseKey, accessor := splitVarKeyAndAccessor(rawKey)
+		if baseKey != "" && ctx.ActionVars != nil {
+			if val, ok := ctx.ActionVars[baseKey]; ok {
+				return resolveListAccessor(val, accessor)
 			}
 			for k, v := range ctx.ActionVars {
-				if strings.EqualFold(k, key) {
-					return v, true
+				if strings.EqualFold(k, baseKey) {
+					return resolveListAccessor(v, accessor)
 				}
 			}
-			return "", true
+			return resolveListAccessor("", accessor)
 		}
 	}
 
 	if strings.HasPrefix(lower, "user.") {
-		key := strings.TrimSpace(trimmed[len("user."):])
-		if key != "" && ctx.Store != nil {
-			if e, ok := ctx.Store.GetUserVar(ctx.Platform, ctx.UserID, key); ok {
-				return e.Value, true
+		rawKey := strings.TrimSpace(trimmed[len("user."):])
+		baseKey, accessor := splitVarKeyAndAccessor(rawKey)
+		if baseKey != "" && ctx.Store != nil {
+			if e, ok := ctx.Store.GetUserVar(ctx.Platform, ctx.UserID, baseKey); ok {
+				return resolveListAccessor(e.Value, accessor)
 			}
-			return "", true
+			return resolveListAccessor("", accessor)
 		}
 	}
 
@@ -180,4 +186,53 @@ func evalToken(token string, ctx TemplateContext) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func splitVarKeyAndAccessor(keyExpr string) (baseKey, accessor string) {
+	trimmed := strings.TrimSpace(keyExpr)
+	if trimmed == "" {
+		return "", ""
+	}
+	if strings.HasSuffix(trimmed, "]") {
+		if lb := strings.LastIndexByte(trimmed, '['); lb > 0 {
+			idxStr := strings.TrimSpace(trimmed[lb+1 : len(trimmed)-1])
+			if idx, err := strconv.Atoi(idxStr); err == nil && idx >= 0 {
+				return strings.TrimSpace(trimmed[:lb]), trimmed[lb:]
+			}
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	for _, suf := range []string{".count", ".length", ".join", ".random"} {
+		if strings.HasSuffix(lower, suf) && len(trimmed) > len(suf) {
+			return strings.TrimSpace(trimmed[:len(trimmed)-len(suf)]), suf
+		}
+	}
+	return trimmed, ""
+}
+
+func resolveListAccessor(rawVal, accessor string) (string, bool) {
+	if accessor == "" {
+		return rawVal, true
+	}
+	items := config.ParseBotList(rawVal)
+	switch strings.ToLower(accessor) {
+	case ".count", ".length":
+		return strconv.Itoa(len(items)), true
+	case ".join":
+		return strings.Join(items, ", "), true
+	case ".random":
+		if len(items) == 0 {
+			return "", true
+		}
+		return items[rand.IntN(len(items))], true
+	default:
+		if strings.HasPrefix(accessor, "[") && strings.HasSuffix(accessor, "]") {
+			idx, err := strconv.Atoi(strings.TrimSpace(accessor[1 : len(accessor)-1]))
+			if err == nil && idx >= 0 && idx < len(items) {
+				return items[idx], true
+			}
+			return "", true
+		}
+		return rawVal, true
+	}
 }

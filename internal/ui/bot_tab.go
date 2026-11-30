@@ -1573,6 +1573,14 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		return "Redemption: " + stLbl
 	case "set_var":
 		switch strings.ToLower(strings.TrimSpace(sa.ValueMode)) {
+		case "list_add_unique":
+			return fmt.Sprintf("Set Var (%s): %s += unique %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+		case "list_append":
+			return fmt.Sprintf("Set Var (%s): %s += %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+		case "list_remove":
+			return fmt.Sprintf("Set Var (%s): %s -= %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+		case "list_clear":
+			return fmt.Sprintf("Set Var (%s): %s = [] (Clear List)", cleanBotScopeLabel(sa.Scope), sa.Key)
 		case "regex_extract":
 			return fmt.Sprintf("Set Var (%s): %s = regex extract /%s/ -> %q on %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.RegexPattern, sa.RegexOutput, sa.Value)
 		case "regex_replace":
@@ -2763,6 +2771,13 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 	varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, "string"))
 	varValEntry := NewScrollPassEntry()
 	varValEntry.SetPlaceHolder("default value")
+	varKindSelect.OnChanged = func(sel string) {
+		if botOptionKey(botVarKindOptions, sel) == "list" {
+			varValEntry.SetPlaceHolder("comma-separated items (e.g. GZClayground, FriendTwo) or blank")
+		} else {
+			varValEntry.SetPlaceHolder("default value")
+		}
+	}
 	var declareDrawer fyne.CanvasObject
 	setVarBtn := widget.NewButtonWithIcon("Save Variable", theme.ContentAddIcon(), func() {
 		name := strings.TrimSpace(varKeyEntry.Text)
@@ -2776,6 +2791,9 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		}
 		kindKey := botOptionKey(botVarKindOptions, varKindSelect.Selected)
 		defVal := varValEntry.Text
+		if kindKey == "list" {
+			defVal = config.FormatBotList(config.ParseBotList(defVal))
+		}
 		err := v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			nv := config.BotVariableDef{
 				Name:         name,
@@ -3038,14 +3056,11 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 			tokenPillBg.StrokeWidth = 1
 			tokenPill := container.NewStack(tokenPillBg, newPaddingBox(6, 2, 6, 2, varToken))
 
-			kindPrefix := canvas.NewText(kindLbl+"  •  Current:", colorSlateMuted)
-			kindPrefix.TextSize = 13
-			currValTxt := canvas.NewText(fmt.Sprintf("%q", liveVal), colorChromeWhite)
-			currValTxt.TextStyle = fyne.TextStyle{Bold: true}
-			currValTxt.TextSize = 13
-			defSuffix := canvas.NewText(fmt.Sprintf("•  Default: %q", dv.DefaultValue), colorSlateMuted)
-			defSuffix.TextSize = 13
-			varInfoRow := container.NewHBox(kindPrefix, currValTxt, defSuffix)
+			currDisplay := formatBotVarCardValue(dv.Kind, liveVal)
+			defDisplay := formatBotVarCardValue(dv.Kind, dv.DefaultValue)
+			varInfoLbl := widget.NewLabel(fmt.Sprintf("%s  •  Current: %s  •  Default: %s", kindLbl, currDisplay, defDisplay))
+			varInfoLbl.Wrapping = fyne.TextWrapWord
+			varInfoRow := container.NewThemeOverride(varInfoLbl, &subtleTextTheme{})
 
 			varName := name
 			varScope := dv.Scope
@@ -3720,7 +3735,8 @@ func (e *botSetVarEditor) rebuild() {
 	}
 	items = append(items, widget.NewFormItem("Value Mode", e.modeSelect))
 
-	if mode == "regex_extract" || mode == "regex_replace" {
+	switch mode {
+	case "regex_extract", "regex_replace":
 		items = append(items,
 			widget.NewFormItem("Source Value", withBotVarHelpVars(e.win, "Source Value", e.valEntry, e.botVars, e.onStatus)),
 			widget.NewFormItem("Regex Pattern", e.regexPatternEntry),
@@ -3728,7 +3744,32 @@ func (e *botSetVarEditor) rebuild() {
 			widget.NewFormItem("Matching", e.caseInsensitiveChk),
 			widget.NewFormItem("", e.regexHintLbl),
 		)
-	} else {
+	case "list_add_unique", "list_append", "list_remove":
+		e.valEntry.SetPlaceHolder("Item to add or remove (e.g. %user% or %arg0%)")
+		items = append(items,
+			widget.NewFormItem("Item Value", withBotVarHelpVars(e.win, "List Item Value", e.valEntry, e.botVars, e.onStatus)),
+		)
+		if mode == "list_add_unique" || mode == "list_remove" {
+			items = append(items, widget.NewFormItem("Matching", e.caseInsensitiveChk))
+		}
+		listHint := "Adds the item only if it is not already in the list (atomic across concurrent runs)."
+		switch mode {
+		case "list_append":
+			listHint = "Appends the item to the end of the list even if duplicates exist."
+		case "list_remove":
+			listHint = "Removes all matching items from the list."
+		}
+		hintLbl := widget.NewLabel(listHint)
+		hintLbl.TextStyle = fyne.TextStyle{Italic: true}
+		hintLbl.Wrapping = fyne.TextWrapWord
+		items = append(items, widget.NewFormItem("", hintLbl))
+	case "list_clear":
+		clearHint := widget.NewLabel("Removes all items from the list (resets to []).")
+		clearHint.TextStyle = fyne.TextStyle{Italic: true}
+		clearHint.Wrapping = fyne.TextWrapWord
+		items = append(items, widget.NewFormItem("", clearHint))
+	default:
+		e.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
 		items = append(items,
 			widget.NewFormItem("Value", withBotVarHelpVars(e.win, "Variable Value", e.valEntry, e.botVars, e.onStatus)),
 		)
@@ -3754,18 +3795,56 @@ func (e *botSetVarEditor) ApplyTo(dst *config.BotSubActionDef) {
 		dst.Key = strings.TrimSpace(e.varOptionToKey[e.varKeySelect.Selected])
 		dst.VarKind = botOptionKey(botVarKindOptions, e.varKindSelect.Selected)
 	}
-	dst.Value = e.valEntry.Text
 	mode := botOptionKey(botSetVarModeOptions, e.modeSelect.Selected)
-	if mode == "regex_extract" || mode == "regex_replace" {
+	switch mode {
+	case "regex_extract", "regex_replace":
+		dst.Value = e.valEntry.Text
 		dst.ValueMode = mode
 		dst.RegexPattern = strings.TrimSpace(e.regexPatternEntry.Text)
 		dst.RegexOutput = e.regexOutputEntry.Text
 		ci := e.caseInsensitiveChk.Checked
 		dst.CaseInsensitive = &ci
-	} else {
+	case "list_add_unique", "list_remove":
+		dst.Value = e.valEntry.Text
+		dst.ValueMode = mode
+		dst.RegexPattern = ""
+		dst.RegexOutput = ""
+		ci := e.caseInsensitiveChk.Checked
+		dst.CaseInsensitive = &ci
+	case "list_append":
+		dst.Value = e.valEntry.Text
+		dst.ValueMode = mode
+		dst.RegexPattern = ""
+		dst.RegexOutput = ""
+		dst.CaseInsensitive = nil
+	case "list_clear":
+		dst.Value = ""
+		dst.ValueMode = mode
+		dst.RegexPattern = ""
+		dst.RegexOutput = ""
+		dst.CaseInsensitive = nil
+	default:
+		dst.Value = e.valEntry.Text
 		dst.ValueMode = ""
 		dst.RegexPattern = ""
 		dst.RegexOutput = ""
 		dst.CaseInsensitive = nil
 	}
+}
+
+func formatBotVarCardValue(kind, raw string) string {
+	if !strings.EqualFold(strings.TrimSpace(kind), "list") {
+		return fmt.Sprintf("%q", raw)
+	}
+	items := config.ParseBotList(raw)
+	if len(items) == 0 {
+		return "0 items"
+	}
+	preview := items
+	suffix := ""
+	if len(items) > 3 {
+		preview = items[:3]
+		suffix = ", …"
+	}
+	return fmt.Sprintf("%d items: %s%s", len(items), strings.Join(preview, ", "), suffix)
 }

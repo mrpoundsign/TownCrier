@@ -207,6 +207,51 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 
 	case "set_var":
 		key := strings.TrimSpace(e.interpolate(sa.Key, st))
+		mode := strings.ToLower(strings.TrimSpace(sa.ValueMode))
+		scope := strings.ToLower(strings.TrimSpace(sa.Scope))
+
+		if !sa.Delete && isListSetVarMode(mode) {
+			item := ""
+			if mode != "list_clear" {
+				item = strings.TrimSpace(e.interpolate(sa.Value, st))
+			}
+			ci := sa.IsCaseInsensitive()
+			switch scope {
+			case "arg", "argument":
+				if key == "" {
+					return
+				}
+				if st.args == nil {
+					st.args = make(map[string]string)
+				}
+				canon := key
+				if existing, ok := resolveActionVarKey(st.args, key); ok {
+					canon = existing
+				}
+				next := mutateListItems(config.ParseBotList(st.args[canon]), mode, item, ci)
+				st.args[canon] = config.FormatBotList(next)
+			case "action", "local", "per_action":
+				if canon, ok := resolveActionVarKey(st.actionVars, key); ok {
+					next := mutateListItems(config.ParseBotList(st.actionVars[canon]), mode, item, ci)
+					st.actionVars[canon] = config.FormatBotList(next)
+					st.actionVarKinds[canon] = "list"
+				}
+			case "user", "user_persistent":
+				if e.store != nil {
+					_, _ = e.store.MutateUserListVar(st.platform, st.userID, key, mode, item, ci)
+				}
+			case "session", "global_ephemeral", "ephemeral":
+				if e.store != nil {
+					_, _ = e.store.MutateGlobalListVar(key, mode, item, ci, true)
+				}
+			default:
+				if e.store != nil {
+					_, _ = e.store.MutateGlobalListVar(key, mode, item, ci, false)
+				}
+			}
+			return
+		}
+
 		var val string
 		if !sa.Delete {
 			var ok bool
@@ -215,7 +260,6 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 				return
 			}
 		}
-		scope := strings.ToLower(strings.TrimSpace(sa.Scope))
 		switch scope {
 		case "arg", "argument":
 			if key == "" {
@@ -238,6 +282,9 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 				if sa.Delete {
 					st.actionVars[canon] = ""
 				} else {
+					if strings.EqualFold(st.actionVarKinds[canon], "list") || strings.EqualFold(sa.VarKind, "list") {
+						val = config.FormatBotList(config.ParseBotList(val))
+					}
 					st.actionVars[canon] = val
 				}
 			}
@@ -728,6 +775,15 @@ func transformFieldsFromConfig(t *config.BotOBSTransform) map[string]any {
 	return fields
 }
 
+func isListSetVarMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "list_add_unique", "list_append", "list_remove", "list_clear":
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *Engine) evaluateSetVarValue(sa config.BotSubActionDef, st *execState) (string, bool) {
 	rawVal := e.interpolate(sa.Value, st)
 	mode := strings.ToLower(strings.TrimSpace(sa.ValueMode))
@@ -816,6 +872,23 @@ func evalCondition(lhs, op, rhs string, caseInsensitive bool) bool {
 			return strings.Contains(strings.ToLower(lhs), strings.ToLower(rhs))
 		}
 		return strings.Contains(lhs, rhs)
+	case "list_contains", "in_list":
+		want := strings.TrimSpace(rhs)
+		if want == "" {
+			return false
+		}
+		for _, it := range config.ParseBotList(lhs) {
+			if caseInsensitive {
+				if strings.EqualFold(it, want) {
+					return true
+				}
+			} else if it == want {
+				return true
+			}
+		}
+		return false
+	case "list_not_contains", "not_in_list":
+		return !evalCondition(lhs, "list_contains", rhs, caseInsensitive)
 	case "empty":
 		return strings.TrimSpace(lhs) == ""
 	case "not_empty":

@@ -1400,3 +1400,120 @@ func TestBotPlatformActionEditorAndSummary(t *testing.T) {
 	require.Equal(t, `Platform (Twitch): Stream Marker "Epic boss clear"`, view.summarizeSubAction(cfg.Bot, outMarker))
 	require.Equal(t, `Platform (Twitch): Update Channel (title="Chill Painting", category=Art, tags=Miniatures,Cozy)`, view.summarizeSubAction(cfg.Bot, outChan))
 }
+
+func TestBotListVariablesEditorConditionAndWorkflow(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("List Variables Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_shoutouts", Scope: "global", Kind: "list", DefaultValue: "GZClayground, FriendTwo"},
+		{Name: "shouted_out", Scope: "session", Kind: "list", DefaultValue: ""},
+	}
+	config.NormalizeBotAutomationConfig(&cfg.Bot)
+
+	// 1. Set Variable editor in List: Add Unique Item mode + screenshot
+	saSet := config.BotSubActionDef{
+		ID:        "sv-list-1",
+		Kind:      "set_var",
+		Enabled:   true,
+		Scope:     "session",
+		Key:       "shouted_out",
+		VarKind:   "list",
+		ValueMode: "list_add_unique",
+		Value:     "%user%",
+	}
+	setEd := newBotSetVarEditor(win, cfg.Bot, &config.BotActionDef{ID: "act-1", Name: "Auto Shoutout"}, saSet, BotTemplateVarsWithDeclared(cfg.Bot, nil, nil), nil)
+	win.SetContent(container.NewPadded(setEd.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 380))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(setEd.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_6_list_setvar.png")
+
+	var outSet config.BotSubActionDef
+	outSet.Kind = "set_var"
+	setEd.ApplyTo(&outSet)
+	require.Equal(t, "session", outSet.Scope)
+	require.Equal(t, "shouted_out", outSet.Key)
+	require.Equal(t, "list_add_unique", outSet.ValueMode)
+	require.Equal(t, "%user%", outSet.Value)
+	require.NotNil(t, outSet.CaseInsensitive)
+	require.True(t, *outSet.CaseInsensitive)
+
+	// 2. If / Else Condition editor in Contains Item (List) mode + screenshot
+	saCond := config.BotSubActionDef{
+		ID:       "cond-list-1",
+		Kind:     "if_else",
+		Enabled:  true,
+		LHS:      "%session.shouted_out%",
+		Operator: "list_contains",
+		RHS:      "%user%",
+		ThenSubActions: []config.BotSubActionDef{
+			{ID: "brk-1", Kind: "break", Enabled: true},
+		},
+	}
+	condEd := newBotConditionEditor(win, nil, saCond, nil, nil, nil, BotTemplateVarsWithDeclared(cfg.Bot, nil, nil), declaredConditionPresets(cfg.Bot, nil), nil)
+	defer condEd.Close()
+	require.False(t, condEd.caseInsensitiveChk.Disabled())
+	win.SetContent(container.NewPadded(condEd.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 480))
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(condEd.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_7_list_condition.png")
+
+	outCond := config.BotSubActionDef{Kind: "if_else"}
+	condEd.ApplyTo(&outCond)
+	require.Equal(t, "list_contains", outCond.Operator)
+	require.Equal(t, "%session.shouted_out%", outCond.LHS)
+	require.Equal(t, "%user%", outCond.RHS)
+
+	// 3. Full Auto-Shoutout workflow & Queues & Variables display screenshot
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-vip-so",
+			Name:    "VIP First-Time Chatter Shoutout",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "s1",
+					Kind:           "if_else",
+					Enabled:        true,
+					LHS:            "%global.vip_shoutouts%",
+					Operator:       "list_not_contains",
+					RHS:            "%user%",
+					ThenSubActions: []config.BotSubActionDef{{ID: "b1", Kind: "break", Enabled: true}},
+				},
+				outCond,
+				{ID: "s3", Kind: "platform_action", Enabled: true, Platform: "twitch", Operation: "shoutout", Target: "%user%"},
+				outSet,
+				{ID: "s5", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "Welcome in @%user%! Check them out at https://twitch.tv/%user%!"},
+			},
+		},
+	}
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	view := NewBotTabView(win, sess, nil)
+	view.expandedActions["act-vip-so"] = true
+	tabs := view.Build().(*container.AppTabs)
+	tabs.SelectIndex(3) // Queues & Variables
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(980, 680))
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(tabs)
+	})
+	captureBotTabShotPNG(t, win, "shot_8_list_workflow.png")
+
+	require.Equal(t, `Set Var (Session): shouted_out += unique "%user%"`, view.summarizeSubAction(cfg.Bot, outSet))
+	require.Equal(t, `Set Var (Session): shouted_out = [] (Clear List)`, view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{Kind: "set_var", Scope: "session", Key: "shouted_out", ValueMode: "list_clear"}))
+}

@@ -590,6 +590,7 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%session.<key>%", Desc: "Session variable lookup (resets on stream session start)"},
 		{Var: "%action.<key>%", Desc: "Per-action variable lookup (current run of this action)"},
 		{Var: "%user.<key>%", Desc: "Per-user variable lookup (replace <key> with variable name)"},
+		{Var: "%global.<list>.count%", Desc: "List item count (also .join, [0], .random on global/session/action/user lists)"},
 		{Var: "%httpStatus%", Desc: "Status code from the last HTTP Request step"},
 		{Var: "%httpResponse%", Desc: "Response body from the last HTTP Request step"},
 		{Var: "%clipUrl%", Desc: "URL returned by the last Create Twitch Clip platform action"},
@@ -613,9 +614,13 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 					val = ve.Value
 				}
 			}
+			desc := fmt.Sprintf("Session (%s) • current=%q (default=%q)", dv.Kind, val, dv.DefaultValue)
+			if strings.EqualFold(dv.Kind, "list") {
+				desc = fmt.Sprintf("Session (list) • %d item(s) • supports .count, .join, [0], .random", len(config.ParseBotList(val)))
+			}
 			out = append(out, TemplateVar{
 				Var:  fmt.Sprintf("%%session.%s%%", name),
-				Desc: fmt.Sprintf("Session (%s) • current=%q (default=%q)", dv.Kind, val, dv.DefaultValue),
+				Desc: desc,
 			})
 		} else {
 			val := dv.DefaultValue
@@ -624,9 +629,13 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 					val = ve.Value
 				}
 			}
+			desc := fmt.Sprintf("Global (%s) • current=%q (default=%q)", dv.Kind, val, dv.DefaultValue)
+			if strings.EqualFold(dv.Kind, "list") {
+				desc = fmt.Sprintf("Global (list) • %d item(s) • supports .count, .join, [0], .random", len(config.ParseBotList(val)))
+			}
 			out = append(out, TemplateVar{
 				Var:  fmt.Sprintf("%%global.%s%%", name),
-				Desc: fmt.Sprintf("Global (%s) • current=%q (default=%q)", dv.Kind, val, dv.DefaultValue),
+				Desc: desc,
 			})
 		}
 	}

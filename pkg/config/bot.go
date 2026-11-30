@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
@@ -292,9 +293,54 @@ func normalizeBotVarKind(kind string) string {
 		return "float"
 	case "bool", "boolean":
 		return "bool"
+	case "list", "array":
+		return "list"
 	default:
 		return "string"
 	}
+}
+
+// ParseBotList parses either a JSON string array (e.g. ["a","b"]) or comma/newline-separated
+// items into trimmed, non-empty list elements.
+func ParseBotList(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var parsed []string
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+			out := make([]string, 0, len(parsed))
+			for _, item := range parsed {
+				if clean := strings.TrimSpace(item); clean != "" {
+					out = append(out, clean)
+				}
+			}
+			return out
+		}
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if clean := strings.TrimSpace(p); clean != "" {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+// FormatBotList serializes list items as a canonical compact JSON array ("[]" when empty).
+func FormatBotList(items []string) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
 }
 
 func normalizeBotVarScope(scope string, actionOnly bool) string {
@@ -320,11 +366,16 @@ func normalizeBotVariables(vars []BotVariableDef, actionOnly bool) []BotVariable
 		if name == "" {
 			continue
 		}
+		normKind := normalizeBotVarKind(v.Kind)
+		defVal := v.DefaultValue
+		if normKind == "list" {
+			defVal = FormatBotList(ParseBotList(v.DefaultValue))
+		}
 		norm := BotVariableDef{
 			Name:         name,
 			Scope:        normalizeBotVarScope(v.Scope, actionOnly),
-			Kind:         normalizeBotVarKind(v.Kind),
-			DefaultValue: v.DefaultValue,
+			Kind:         normKind,
+			DefaultValue: defVal,
 		}
 		dedupeKey := norm.Scope + "\x00" + strings.ToLower(norm.Name)
 		if idx, dup := seen[dedupeKey]; dup {

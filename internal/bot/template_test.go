@@ -75,3 +75,28 @@ func TestInterpolateSessionAndActionTokens(t *testing.T) {
 	out := Interpolate("g=%global.total% s=%session.deaths% a=%action.step% l=%local.localMsg% miss=%action.missing%", tc)
 	require.Equal(t, "g=99 s=3 a=2 l=hi %global.total% miss=", out)
 }
+
+func TestInterpolateListAccessors(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	require.NoError(t, st.SetGlobalVar("vip_shoutouts", "list", `["GZClayground","FriendTwo"]`, false))
+	require.NoError(t, st.SetGlobalVar("shouted_out", "list", `["GZClayground"]`, true))
+	require.NoError(t, st.SetUserVar("twitch", "u1", "notes", "list", `["first","second"]`))
+
+	tc := TemplateContext{
+		Store:    st,
+		Platform: "twitch",
+		UserID:   "u1",
+		ActionVars: map[string]string{
+			"picks": `["onlyOne"]`,
+		},
+	}
+
+	got := Interpolate(
+		"gc=%global.vip_shoutouts.count%|gl=%global.vip_shoutouts.length%|gj=%global.vip_shoutouts.join%|g0=%global.vip_shoutouts[0]%|g1=%global.vip_shoutouts[1]%|goob=%global.vip_shoutouts[99]%|sc=%session.shouted_out.count%|ar=%action.picks.random%|uc=%user.notes.count%|uj=%user.notes.join%|miss=%session.missing.count%",
+		tc,
+	)
+	require.Equal(t, "gc=2|gl=2|gj=GZClayground, FriendTwo|g0=GZClayground|g1=FriendTwo|goob=|sc=1|ar=onlyOne|uc=2|uj=first, second|miss=0", got)
+}

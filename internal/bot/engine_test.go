@@ -1311,3 +1311,158 @@ func TestPlatformActionValidationAndStopOnError(t *testing.T) {
 	require.Empty(t, sent)
 	mu.Unlock()
 }
+
+func TestListVariablesFirstTimeChatterAutoShoutoutWorkflow(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_shoutouts", Scope: "global", Kind: "list", DefaultValue: "GZClayground, FriendTwo"},
+		{Name: "shouted_out", Scope: "session", Kind: "list", DefaultValue: ""},
+	}
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{
+			ID:        "tr-chat",
+			Name:      "Auto Shoutout VIPs",
+			Enabled:   true,
+			Source:    "platform_event",
+			EventKind: "message",
+			Platform:  "twitch",
+			ActionID:  "act-vip-so",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-vip-so",
+			Name:    "VIP First-Time Chatter Shoutout",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "s1",
+					Kind:           "if_else",
+					Enabled:        true,
+					LHS:            "%global.vip_shoutouts%",
+					Operator:       "list_not_contains",
+					RHS:            "%user%",
+					ThenSubActions: []config.BotSubActionDef{{ID: "b1", Kind: "break", Enabled: true}},
+				},
+				{
+					ID:             "s2",
+					Kind:           "if_else",
+					Enabled:        true,
+					LHS:            "%session.shouted_out%",
+					Operator:       "list_contains",
+					RHS:            "%user%",
+					ThenSubActions: []config.BotSubActionDef{{ID: "b2", Kind: "break", Enabled: true}},
+				},
+				{
+					ID:        "s3",
+					Kind:      "platform_action",
+					Enabled:   true,
+					Platform:  "twitch",
+					Operation: "shoutout",
+					Target:    "%user%",
+				},
+				{
+					ID:        "s4",
+					Kind:      "set_var",
+					Enabled:   true,
+					Scope:     "session",
+					Key:       "shouted_out",
+					VarKind:   "list",
+					ValueMode: "list_add_unique",
+					Value:     "%user%",
+				},
+				{
+					ID:       "s5",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Welcome %shoutoutUser%! Shouted out %session.shouted_out.count%: %session.shouted_out.join%",
+				},
+			},
+		},
+		{
+			ID:      "act-list-ops",
+			Name:    "List Remove & Clear",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{ID: "r1", Kind: "set_var", Enabled: true, Scope: "global", Key: "vip_shoutouts", VarKind: "list", ValueMode: "list_remove", Value: "friendtwo"},
+				{ID: "c1", Kind: "set_var", Enabled: true, Scope: "session", Key: "shouted_out", VarKind: "list", ValueMode: "list_clear"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var shoutouts []string
+	var chats []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		PlatformAction: func(_ context.Context, req PlatformActionRequest) (PlatformActionResult, error) {
+			mu.Lock()
+			shoutouts = append(shoutouts, req.Target)
+			mu.Unlock()
+			return PlatformActionResult{ResolvedUser: req.Target, ResolvedID: "777"}, nil
+		},
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			chats = append(chats, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+	eng.SyncConfig()
+
+	// Substring non-match safety: "Clay" is NOT an item in ["GZClayground","FriendTwo"]
+	require.False(t, evalCondition(`["GZClayground","FriendTwo"]`, "list_contains", "Clay", true))
+
+	// 1. Non-VIP user chats -> ignored
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u9", UserName: "randomviewer", Text: "hello"})
+	// 2. Substring user "clay" chats -> ignored (no partial match!)
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u8", UserName: "clay", Text: "hi"})
+	// 3. VIP "gzclayground" chats twice (case-insensitive match!) -> shouted out ONLY ONCE
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "gzclayground", Text: "hey!"})
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "gzclayground", Text: "second msg"})
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 1
+	}, 2*time.Second, 20*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+
+	mu.Lock()
+	require.Equal(t, []string{"gzclayground"}, shoutouts)
+	require.Equal(t, []string{"Welcome gzclayground! Shouted out 1: gzclayground"}, chats)
+	shoutouts = nil
+	chats = nil
+	mu.Unlock()
+
+	// 4. New stream session resets session list -> VIP chats again and gets shouted out!
+	eng.OnStreamSessionStart()
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "GZClayground", Text: "new stream!"})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 1
+	}, 2*time.Second, 20*time.Millisecond)
+
+	mu.Lock()
+	require.Equal(t, []string{"GZClayground"}, shoutouts)
+	mu.Unlock()
+
+	// 5. list_remove & list_clear sub-actions
+	require.NoError(t, eng.RunActionByID("act-list-ops", nil, true))
+	gv, ok := st.GetGlobalVar("vip_shoutouts", false)
+	require.True(t, ok)
+	require.Equal(t, `["GZClayground"]`, gv.Value)
+	sv, ok := st.GetGlobalVar("shouted_out", true)
+	require.True(t, ok)
+	require.Equal(t, "[]", sv.Value)
+}

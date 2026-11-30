@@ -327,7 +327,7 @@ func (e *botConditionEditor) ApplyTo(dst *config.BotSubActionDef) {
 
 func isTextConditionOp(opKey string) bool {
 	switch strings.ToLower(strings.TrimSpace(opKey)) {
-	case "", "eq", "==", "neq", "!=", "contains":
+	case "", "eq", "==", "neq", "!=", "contains", "list_contains", "in_list", "list_not_contains", "not_in_list":
 		return true
 	default:
 		return false

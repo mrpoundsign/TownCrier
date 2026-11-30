@@ -174,6 +174,10 @@ func canonicalBotVarScope(scope string) string {
 
 var botSetVarModeOptions = []botOption{
 	{Key: "direct", Label: "Direct Value"},
+	{Key: "list_add_unique", Label: "List: Add Unique Item"},
+	{Key: "list_append", Label: "List: Add Item (Append)"},
+	{Key: "list_remove", Label: "List: Remove Item"},
+	{Key: "list_clear", Label: "List: Clear All Items"},
 	{Key: "regex_extract", Label: "Regex Extract (Match → Output)"},
 	{Key: "regex_replace", Label: "Regex Replace (Pattern → Output)"},
 }
@@ -183,12 +187,15 @@ var botVarKindOptions = []botOption{
 	{Key: "int", Label: "Whole Number (Int)"},
 	{Key: "float", Label: "Decimal (Float)"},
 	{Key: "bool", Label: "True / False (Bool)"},
+	{Key: "list", Label: "List / Array"},
 }
 
 var botConditionOperatorOptions = []botOption{
 	{Key: "eq", Label: "Equals"},
 	{Key: "neq", Label: "Does Not Equal"},
 	{Key: "contains", Label: "Contains"},
+	{Key: "list_contains", Label: "Contains Item (List)"},
+	{Key: "list_not_contains", Label: "Does Not Contain Item (List)"},
 	{Key: "gt", Label: "Greater Than (>)"},
 	{Key: "gte", Label: "Greater Than or Equal (≥)"},
 	{Key: "lt", Label: "Less Than (<)"},
