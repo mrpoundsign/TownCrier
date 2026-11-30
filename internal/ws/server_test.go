@@ -471,6 +471,11 @@ func TestServerOverlayEndpointsAndFeatureGating(t *testing.T) {
 	if resChatHTML.StatusCode != http.StatusOK || !strings.Contains(string(bodyChatHTML), "TownCrier — Live Chat Overlay") {
 		t.Fatalf("unexpected /overlay/chat response: status=%d", resChatHTML.StatusCode)
 	}
+	for _, want := range []string{"chat_reload", "session_id", "fade_seconds", "fading"} {
+		if !strings.Contains(string(bodyChatHTML), want) {
+			t.Fatalf("expected /overlay/chat HTML to contain %q", want)
+		}
+	}
 
 	resSnap, err := client.Get(baseURL + "/api/overlay/chat?preset=twitch-alerts")
 	if err != nil {
@@ -970,6 +975,98 @@ func TestWithLoopbackOnly(t *testing.T) {
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("expected 403 Forbidden for non-loopback %q, got %d", addr, rec.Code)
 		}
+	}
+}
+
+func TestBroadcastOverlayChatReloadTargetsChatStreamOnly(t *testing.T) {
+	ctrl := newMockController()
+	srv := NewServer(ctrl)
+	srv.SetFeatures(false, false, true)
+	if err := srv.Start("127.0.0.1", 0, ""); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	baseURL := "http://" + srv.Addr()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Connect to /api/overlay/stream (chat SSE)
+	chatReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/overlay/stream", nil)
+	chatResp, err := http.DefaultClient.Do(chatReq)
+	if err != nil {
+		t.Fatalf("GET /api/overlay/stream failed: %v", err)
+	}
+	defer func() { _ = chatResp.Body.Close() }()
+	chatReader := bufio.NewReader(chatResp.Body)
+	if line, err := chatReader.ReadString('\n'); err != nil || !strings.Contains(line, ": connected") {
+		t.Fatalf("expected : connected on /api/overlay/stream, got %q (err=%v)", line, err)
+	}
+
+	// Connect to /api/overlay/events (unified reload SSE)
+	evReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/overlay/events", nil)
+	evResp, err := http.DefaultClient.Do(evReq)
+	if err != nil {
+		t.Fatalf("GET /api/overlay/events failed: %v", err)
+	}
+	defer func() { _ = evResp.Body.Close() }()
+	evReader := bufio.NewReader(evResp.Body)
+	if line, err := evReader.ReadString('\n'); err != nil || !strings.Contains(line, ": connected") {
+		t.Fatalf("expected : connected on /api/overlay/events, got %q (err=%v)", line, err)
+	}
+
+	// Verify /overlay unified HTML also includes chat_reload and fade markers
+	resUni, err := http.Get(baseURL + "/overlay")
+	if err != nil {
+		t.Fatalf("GET /overlay failed: %v", err)
+	}
+	bodyUni, _ := io.ReadAll(resUni.Body)
+	_ = resUni.Body.Close()
+	for _, want := range []string{"chat_reload", "session_id", "fade_seconds", "#widgetChat .msg.fading"} {
+		if !strings.Contains(string(bodyUni), want) {
+			t.Fatalf("expected /overlay HTML to contain %q", want)
+		}
+	}
+
+	// Broadcast chat_reload -> /api/overlay/stream receives it, /api/overlay/events does not
+	srv.BroadcastOverlayChatReload(42)
+
+	var gotChatLine string
+	for {
+		line, err := chatReader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read /api/overlay/stream failed: %v", err)
+		}
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			gotChatLine = strings.TrimSpace(after)
+			break
+		}
+	}
+	var gotEv OverlayStreamEvent
+	if err := json.Unmarshal([]byte(gotChatLine), &gotEv); err != nil {
+		t.Fatalf("unmarshal chat_reload event: %v (raw=%q)", err, gotChatLine)
+	}
+	if gotEv.Kind != "chat_reload" || gotEv.SessionID != 42 {
+		t.Fatalf("expected chat_reload with session_id=42, got %+v", gotEv)
+	}
+
+	evLineCh := make(chan string, 1)
+	go func() {
+		for {
+			line, err := evReader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if strings.Contains(line, "reload") {
+				evLineCh <- line
+				return
+			}
+		}
+	}()
+	select {
+	case unexpected := <-evLineCh:
+		t.Fatalf("did not expect /api/overlay/events to receive reload on BroadcastOverlayChatReload, got %q", unexpected)
+	case <-time.After(150 * time.Millisecond):
 	}
 }
 

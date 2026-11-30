@@ -1137,6 +1137,17 @@ func TestSettingsView_GranularWebServerAndOverlayToggles(t *testing.T) {
 	if view.wsChatOverlayPresetSelect == nil || len(view.wsChatOverlayPresetSelect.Options) < 2 {
 		t.Fatalf("expected wsChatOverlayPresetSelect to contain saved presets, got %v", view.wsChatOverlayPresetSelect)
 	}
+	if view.wsChatOverlayFadeSelect == nil || view.wsChatOverlayFadeSelect.Selected != "Never Fade (Default)" {
+		t.Fatalf("expected wsChatOverlayFadeSelect to default to 'Never Fade (Default)', got %v", view.wsChatOverlayFadeSelect)
+	}
+	view.wsChatOverlayFadeSelect.SetSelected("30 seconds")
+	if sess.Config().WebSocket.ChatOverlayFadeSeconds != 30 {
+		t.Fatalf("expected ChatOverlayFadeSeconds=30, got %d", sess.Config().WebSocket.ChatOverlayFadeSeconds)
+	}
+	view.wsChatOverlayFadeSelect.SetSelected("Never Fade (Default)")
+	if sess.Config().WebSocket.ChatOverlayFadeSeconds != 0 {
+		t.Fatalf("expected ChatOverlayFadeSeconds=0, got %d", sess.Config().WebSocket.ChatOverlayFadeSeconds)
+	}
 	view.wsChatOverlayPresetSelect.SetSelected("All Events")
 	if sess.Config().WebSocket.ChatOverlayPresetID != "default-all-events" {
 		t.Fatalf("expected ChatOverlayPresetID='default-all-events', got %q", sess.Config().WebSocket.ChatOverlayPresetID)

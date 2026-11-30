@@ -316,6 +316,7 @@ type WebSocketConfig struct {
 	ChatOverlayEnabled      bool                          `json:"chat_overlay_enabled,omitempty"`      // OBS Live Chat & Alerts Overlay (/overlay/chat)
 	ChatOverlayPresetID     string                        `json:"chat_overlay_preset_id,omitempty"`    // Selected LiveLogPreset ID for /overlay/chat
 	ChatOverlayShowSummary  bool                          `json:"chat_overlay_show_summary,omitempty"` // Whether /overlay/chat displays the Events Summary banner
+	ChatOverlayFadeSeconds  int                           `json:"chat_overlay_fade_seconds,omitempty"` // Auto-fade chat overlay rows after N seconds (0 = never fade)
 	SubtitlesOverlayEnabled bool                          `json:"subtitles_overlay_enabled,omitempty"` // OBS Multi-Language Voice Subtitles Overlay (/overlay/subtitles)
 	UnifiedOverlayWidth     int                           `json:"unified_overlay_width,omitempty"`     // Unified OBS Canvas Overlay width (default 1920)
 	UnifiedOverlayHeight    int                           `json:"unified_overlay_height,omitempty"`    // Unified OBS Canvas Overlay height (default 1080)
@@ -348,6 +349,17 @@ func NormalizeUnifiedOverlaySize(w, h int) (int, int) {
 		h = 4320
 	}
 	return w, h
+}
+
+// NormalizeChatOverlayFadeSeconds clamps the OBS chat overlay auto-fade duration to 0..3600 seconds (0 = never fade).
+func NormalizeChatOverlayFadeSeconds(sec int) int {
+	if sec <= 0 {
+		return 0
+	}
+	if sec > 3600 {
+		return 3600
+	}
+	return sec
 }
 
 // AnyEnabled reports whether any local HTTP/WebSocket feature (Control API, TTS Overlay, Chat Overlay, or Subtitles Overlay) is enabled.
@@ -2438,6 +2450,7 @@ func migrate(cfg *Config) error {
 	if cfg.WebSocket.Port <= 0 || cfg.WebSocket.Port > 65535 {
 		cfg.WebSocket.Port = DefaultWebSocketPort
 	}
+	cfg.WebSocket.ChatOverlayFadeSeconds = NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds)
 
 	if strings.TrimSpace(cfg.UIScale) == "" {
 		cfg.UIScale = "1.0"

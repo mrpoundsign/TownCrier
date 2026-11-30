@@ -1347,3 +1347,47 @@ func TestBotTriggerAndRedemptionSubActionCloneAndRoundTrip(t *testing.T) {
 	}
 }
 
+func TestChatOverlayFadeSecondsNormalizationAndPersistence(t *testing.T) {
+	if got := NormalizeChatOverlayFadeSeconds(-10); got != 0 {
+		t.Fatalf("expected negative fade seconds to clamp to 0, got %d", got)
+	}
+	if got := NormalizeChatOverlayFadeSeconds(0); got != 0 {
+		t.Fatalf("expected 0 fade seconds to stay 0, got %d", got)
+	}
+	if got := NormalizeChatOverlayFadeSeconds(45); got != 45 {
+		t.Fatalf("expected 45 fade seconds, got %d", got)
+	}
+	if got := NormalizeChatOverlayFadeSeconds(9999); got != 3600 {
+		t.Fatalf("expected >3600 fade seconds to clamp to 3600, got %d", got)
+	}
+
+	cfg := DefaultConfig()
+	if cfg.WebSocket.ChatOverlayFadeSeconds != 0 {
+		t.Fatalf("expected default ChatOverlayFadeSeconds=0, got %d", cfg.WebSocket.ChatOverlayFadeSeconds)
+	}
+	cfg.WebSocket.ChatOverlayFadeSeconds = 120
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.WebSocket.ChatOverlayFadeSeconds != 120 {
+		t.Fatalf("expected round-tripped ChatOverlayFadeSeconds=120, got %d", loaded.WebSocket.ChatOverlayFadeSeconds)
+	}
+
+	cfg.WebSocket.ChatOverlayFadeSeconds = 7200
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save clamped: %v", err)
+	}
+	loadedClamped, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load clamped: %v", err)
+	}
+	if loadedClamped.WebSocket.ChatOverlayFadeSeconds != 3600 {
+		t.Fatalf("expected clamped ChatOverlayFadeSeconds=3600 after Load, got %d", loadedClamped.WebSocket.ChatOverlayFadeSeconds)
+	}
+}
+

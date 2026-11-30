@@ -39,6 +39,50 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
+// ChatOverlayFadeOptions lists selectable OBS Live Chat auto-fade durations.
+var ChatOverlayFadeOptions = []string{
+	"Never Fade (Default)",
+	"15 seconds",
+	"30 seconds",
+	"1 minute",
+	"2 minutes",
+	"5 minutes",
+}
+
+func formatChatOverlayFadeOption(sec int) string {
+	switch {
+	case sec <= 0:
+		return "Never Fade (Default)"
+	case sec <= 15:
+		return "15 seconds"
+	case sec <= 30:
+		return "30 seconds"
+	case sec <= 60:
+		return "1 minute"
+	case sec <= 120:
+		return "2 minutes"
+	default:
+		return "5 minutes"
+	}
+}
+
+func parseChatOverlayFadeOption(label string) int {
+	switch strings.TrimSpace(label) {
+	case "15 seconds":
+		return 15
+	case "30 seconds":
+		return 30
+	case "1 minute":
+		return 60
+	case "2 minutes":
+		return 120
+	case "5 minutes":
+		return 300
+	default:
+		return 0
+	}
+}
+
 // SettingsView provides the UI controls for audio, TTS, and global rules configuration.
 type SettingsView struct {
 	window      fyne.Window
@@ -161,6 +205,7 @@ type SettingsView struct {
 	wsChatOverlayCheck                *widget.Check
 	wsChatOverlaySection              *fyne.Container
 	wsChatOverlayPresetSelect         *widget.Select
+	wsChatOverlayFadeSelect           *widget.Select
 	wsChatOverlaySummaryCheck         *widget.Check
 	wsChatOverlayPresetMap            map[string]string
 	wsChatOverlayLink                 *widget.Hyperlink
@@ -1127,6 +1172,9 @@ func (v *SettingsView) SyncFromConfig() {
 	}
 	if v.wsChatOverlaySummaryCheck != nil {
 		v.wsChatOverlaySummaryCheck.SetChecked(v.cfg.WebSocket.ChatOverlayShowSummary)
+	}
+	if v.wsChatOverlayFadeSelect != nil {
+		v.wsChatOverlayFadeSelect.SetSelected(formatChatOverlayFadeOption(v.cfg.WebSocket.ChatOverlayFadeSeconds))
 	}
 	v.RefreshChatOverlayPresets()
 	if v.wsEnabledCheck != nil {
@@ -2852,6 +2900,18 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.RefreshChatOverlayPresets()
 
+	v.wsChatOverlayFadeSelect = widget.NewSelect(ChatOverlayFadeOptions, func(selected string) {
+		if v.initializing {
+			return
+		}
+		sec := parseChatOverlayFadeOption(selected)
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.ChatOverlayFadeSeconds = sec
+		})
+		v.setStatus("✓ OBS Chat Overlay Auto-Fade set to: " + selected)
+	})
+	v.wsChatOverlayFadeSelect.SetSelected(formatChatOverlayFadeOption(cfg.WebSocket.ChatOverlayFadeSeconds))
+
 	v.wsChatOverlaySummaryCheck = widget.NewCheck("Show Events Summary", func(checked bool) {
 		if v.initializing {
 			return
@@ -2878,20 +2938,25 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 
 	chatDesignerBtn := widget.NewButtonWithIcon("Customize Style", theme.ColorPaletteIcon(), openChatTTSDesigner)
 
-	chatOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 450×700 · Live Log, Events Summary & Style auto-update live.")
+	chatOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 450×700 · Live Log, Auto-Fade, Events Summary & Style auto-update live.")
 	chatOverlayInfo.Wrapping = fyne.TextWrapWord
 
 	v.wsChatOverlayLink = widget.NewHyperlink("", nil)
-	chatOverlayControlsRow := container.NewHBox(
+	chatOverlayControlsRow1 := container.NewHBox(
 		widget.NewLabel("Live Log:"),
 		wrapSelectMinWidth(v.wsChatOverlayPresetSelect, "Latest Session (Default)"),
+		widget.NewLabel("Auto-Fade:"),
+		wrapSelectMinWidth(v.wsChatOverlayFadeSelect, "Never Fade (Default)"),
+	)
+	chatOverlayControlsRow2 := container.NewHBox(
 		v.wsChatOverlaySummaryCheck,
 		v.wsCopyChatOverlayBtn,
 		chatDesignerBtn,
 	)
 
 	v.wsChatOverlaySection = container.NewVBox(
-		chatOverlayControlsRow,
+		chatOverlayControlsRow1,
+		chatOverlayControlsRow2,
 		container.NewHBox(widget.NewLabel("URL:"), v.wsChatOverlayLink),
 		container.NewThemeOverride(chatOverlayInfo, &mutedTextTheme{}),
 	)

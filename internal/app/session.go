@@ -1510,6 +1510,7 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 	}
 
 	if mgr != nil {
+		var startedSID int64
 		s.streamMu.Lock()
 		if len(s.livePlatforms) > 0 && s.activeSessionID == 0 {
 			now := time.Now().UTC()
@@ -1517,6 +1518,7 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 				if s.activeSessionID == 0 {
 					if sess, err := mgr.StartSession(context.Background(), now, p, ch); err == nil && sess != nil && sess.ID > 0 {
 						s.activeSessionID = sess.ID
+						startedSID = sess.ID
 					}
 				} else {
 					_ = mgr.AddSessionPlatform(context.Background(), s.activeSessionID, p, ch)
@@ -1524,6 +1526,9 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 			}
 		}
 		s.streamMu.Unlock()
+		if startedSID > 0 && s.wsServer != nil && s.wsServer.IsRunning() {
+			s.wsServer.BroadcastOverlayChatReload(startedSID)
+		}
 	}
 }
 
@@ -1578,9 +1583,14 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 
 	elog := s.EventLogger()
 
+	var prevSessionID, newSessionID int64
 	startedNewStreamSession := func() bool {
 		s.streamMu.Lock()
 		defer s.streamMu.Unlock()
+		prevSessionID = s.activeSessionID
+		defer func() {
+			newSessionID = s.activeSessionID
+		}()
 
 		if s.livePlatforms == nil {
 			s.livePlatforms = make(map[string]string)
@@ -1663,6 +1673,9 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 
 	if startedNewStreamSession && s.botEngine != nil {
 		s.botEngine.OnStreamSessionStart()
+	}
+	if (startedNewStreamSession || (newSessionID > 0 && newSessionID != prevSessionID)) && s.wsServer != nil && s.wsServer.IsRunning() {
+		s.wsServer.BroadcastOverlayChatReload(newSessionID)
 	}
 }
 
@@ -2229,6 +2242,8 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 	}
 
 	snap := &ws.ChatOverlaySnapshot{
+		SessionID:   filter.SessionID,
+		FadeSeconds: config.NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds),
 		Preset:      preset,
 		ShowSummary: showSummary,
 		Scale:       scale,

@@ -16,6 +16,8 @@ import (
 // ChatOverlaySnapshot holds the resolved LiveLogPreset metadata, initial matching entries,
 // and aggregated summary metrics for the OBS Chat Overlay Browser Source.
 type ChatOverlaySnapshot struct {
+	SessionID   int64                 `json:"session_id"`
+	FadeSeconds int                   `json:"fade_seconds"`
 	Preset      config.LiveLogPreset  `json:"preset"`
 	ShowSummary bool                  `json:"show_summary"`
 	Scale       int                   `json:"scale"`
@@ -70,7 +72,8 @@ type PluginOverlayEvent struct {
 
 // OverlayStreamEvent represents a real-time Server-Sent Event pushed to /api/overlay/stream subscribers.
 type OverlayStreamEvent struct {
-	Kind        string                   `json:"kind"` // "append", "outcome", "reload", "plugin", or "plugin_style"
+	Kind        string                   `json:"kind"` // "append", "outcome", "reload", "chat_reload", "plugin", or "plugin_style"
+	SessionID   int64                    `json:"session_id,omitempty"`
 	Entry       *eventlog.Entry          `json:"entry,omitempty"`
 	EventID     string                   `json:"event_id,omitempty"`
 	Update      *eventlog.OutcomeUpdate  `json:"update,omitempty"`
