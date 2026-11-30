@@ -1836,3 +1836,152 @@ func TestLogsViewScaledRowWidgets(t *testing.T) {
 		}
 	}
 }
+
+func TestLogsViewLongMultilineRowHeightAndColumnContainment(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+	testApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	backend, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := eventlog.NewManager(eventlog.RetentionPolicy{}, backend)
+	mgr.SetEnabled(true)
+	sess.SetEventLogger(mgr)
+
+	now := time.Now().UTC()
+	longMsg := "etg and adrenaline boost hp regen, removed pain and zagustin stops and prevents bleeds for 3 minutes straight during heavy combat fights in labs"
+	longURL := "https://example.com/" + strings.Repeat("verylongunbrokensegment/", 6)
+	longEmoteMsg := "Kappa " + strings.Repeat("SuperLongUnbrokenToken1234567890", 4) + " Kappa"
+
+	for _, e := range []eventlog.Entry{
+		{
+			ID:            "wrap-multi-1",
+			CreatedAt:     now.Add(-3 * time.Minute),
+			Platform:      "twitch",
+			Kind:          "message",
+			UserName:      "mastermark182",
+			DisplayName:   "MasterMark182",
+			RawText:       longMsg,
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "wrap-url-2",
+			CreatedAt:     now.Add(-2 * time.Minute),
+			Platform:      "twitch",
+			Kind:          "message",
+			UserName:      "url_tester",
+			DisplayName:   "URLTester",
+			RawText:       longURL,
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "wrap-emote-3",
+			CreatedAt:     now.Add(-1 * time.Minute),
+			Platform:      "twitch",
+			Kind:          "message",
+			UserName:      "emote_spammer",
+			DisplayName:   "EmoteSpammer",
+			RawText:       longEmoteMsg,
+			Emotes:        []chat.EmoteSpan{{Start: 0, End: 5, ID: "25", Name: "Kappa"}},
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+	} {
+		ev := e
+		if err := mgr.Append(context.Background(), &ev); err != nil {
+			t.Fatalf("Append %s: %v", ev.ID, err)
+		}
+	}
+
+	cache := NewEmoteCache(t.TempDir(), nil)
+	defer cache.Close()
+	cache.Put("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0", resPlatformTwitch)
+
+	// 1. Measure row height at 100% vs 200% on 860x514 pop-out window
+	w1 := testApp.NewWindow("Wrap 100%")
+	lv1 := NewLogsView(w1, sess)
+	lv1.SetEmoteCache(cache)
+	w1.SetContent(lv1.buildZeroChrome(config.LiveLogPreset{ID: "w1", Name: "All", SessionMode: "all", ChatScale: 100}))
+	w1.Show()
+	w1.Resize(fyne.NewSize(860, 514))
+	time.Sleep(80 * time.Millisecond)
+
+	lv1.mu.Lock()
+	r1 := lv1.rowCache["wrap-multi-1"]
+	lv1.mu.Unlock()
+	if r1 == nil {
+		t.Fatal("expected wrap-multi-1 cached at 100%")
+	}
+	h100 := r1.root.Size().Height
+
+	w2 := testApp.NewWindow("Wrap 200%")
+	lv2 := NewLogsView(w2, sess)
+	lv2.SetEmoteCache(cache)
+	w2.SetContent(lv2.buildZeroChrome(config.LiveLogPreset{ID: "w2", Name: "All", SessionMode: "all", ChatScale: 200}))
+	w2.Show()
+	w2.Resize(fyne.NewSize(860, 514))
+	time.Sleep(80 * time.Millisecond)
+
+	lv2.mu.Lock()
+	r2 := lv2.rowCache["wrap-multi-1"]
+	urlRow2 := lv2.rowCache["wrap-url-2"]
+	emoteRow2 := lv2.rowCache["wrap-emote-3"]
+	lv2.mu.Unlock()
+	if r2 == nil || urlRow2 == nil || emoteRow2 == nil {
+		t.Fatal("expected all 3 rows cached at 200%")
+	}
+	h200 := r2.root.Size().Height
+	if h200 <= h100*1.4 {
+		t.Errorf("expected 200%% wrapped multi-line row height (%v) to scale substantially beyond 100%% (%v)", h200, h100)
+	}
+	if r2.root.MinSize().Height > r2.root.Size().Height+1 {
+		t.Errorf("row height clipped: Size.Height=%v < MinSize.Height=%v", r2.root.Size().Height, r2.root.MinSize().Height)
+	}
+
+	// Verify unbroken URL and emote tokens never spill into TTS Status column
+	for _, row := range []*cachedLogRow{urlRow2, emoteRow2} {
+		msgObj := row.rowCols.Objects[3]
+		ttsObj := row.rowCols.Objects[4]
+		if msgObj.Position().X+msgObj.Size().Width > ttsObj.Position().X+0.5 {
+			t.Errorf("message column (%v+%v) overlaps TTS column (%v)", msgObj.Position().X, msgObj.Size().Width, ttsObj.Position().X)
+		}
+		if row.emoteCell != nil {
+			for _, flowObj := range row.emoteCell.flowBox.Objects {
+				if txt, ok := flowObj.(*canvas.Text); ok {
+					if txt.MinSize().Width > msgObj.Size().Width+0.5 {
+						t.Errorf("emote flow text chunk %q width=%v exceeds message column width=%v", txt.Text, txt.MinSize().Width, msgObj.Size().Width)
+					}
+				}
+			}
+		}
+	}
+
+	lv2.Close()
+	w2.Close()
+
+	// 2. Resizing 100% window wider (1280x720) -> narrower (860x514) must increase wrapped row height
+	w1.Resize(fyne.NewSize(1280, 720))
+	time.Sleep(80 * time.Millisecond)
+	hWide := r1.root.MinSize().Height
+
+	w1.Resize(fyne.NewSize(860, 514))
+	time.Sleep(80 * time.Millisecond)
+	hNarrow := r1.root.MinSize().Height
+	if hNarrow <= hWide {
+		t.Errorf("expected narrowing window 1280->860 to increase wrapped row MinSize().Height (%v -> %v)", hWide, hNarrow)
+	}
+
+	lv1.Close()
+	w1.Close()
+}

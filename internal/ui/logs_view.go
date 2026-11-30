@@ -680,10 +680,6 @@ func (v *LogsView) Build() fyne.CanvasObject {
 		v.textSearchEntry.SetParentScroll(listScroll)
 	}
 
-	v.refreshSessionDropdown()
-	v.subscribeLiveTail()
-	v.RefreshQuery()
-
 	topSection := container.NewVBox(
 		compactTopBar,
 		primarySearch,
@@ -703,6 +699,10 @@ func (v *LogsView) Build() fyne.CanvasObject {
 		newResizeNotifyContainer(listScroll, v.updateVisibleEmotes),
 	)
 	v.chatPanelThemeOverride = container.NewThemeOverride(chatPanelBody, NewScaledChatTheme(v.chatScaleFactor()))
+
+	v.refreshSessionDropdown()
+	v.subscribeLiveTail()
+	v.RefreshQuery()
 
 	searchLayout := container.NewBorder(
 		topSection,
@@ -2649,6 +2649,9 @@ func (v *LogsView) renderEntries() {
 
 	v.listBox.Objects = newObjects
 	v.listBox.Refresh()
+	if v.listScroll != nil {
+		v.listScroll.Refresh()
+	}
 	v.updateVisibleEmotes()
 
 	v.mu.Lock()
@@ -2942,7 +2945,7 @@ func (v *LogsView) buildMessageCell(e eventlog.Entry, s float32) fyne.CanvasObje
 			if msgLine == "" {
 				msgLine = fmt.Sprintf("(%s event)", e.Kind)
 			}
-			textBody = v.newWrappedCellLabel(msgLine, msgTip, fyne.TextStyle{})
+			textBody = container.NewThemeOverride(v.newWrappedCellLabel(msgLine, msgTip, fyne.TextStyle{}), NewScaledChatTheme(s))
 		}
 	} else {
 		v.mu.Lock()
@@ -2977,7 +2980,7 @@ func (v *LogsView) buildMessageCell(e eventlog.Entry, s float32) fyne.CanvasObje
 				textBody = ec
 			} else {
 				origLine := strings.ReplaceAll(strings.TrimSpace(e.RawText), "\n", " ")
-				textBody = v.newWrappedCellLabel(origLine, tip, fyne.TextStyle{})
+				textBody = container.NewThemeOverride(v.newWrappedCellLabel(origLine, tip, fyne.TextStyle{}), NewScaledChatTheme(s))
 			}
 		} else {
 			tip := fmt.Sprintf("Translated from %s (%s → %s) • Click to show original: %s", langName, srcLang, targetLang, e.RawText)
@@ -2987,13 +2990,13 @@ func (v *LogsView) buildMessageCell(e eventlog.Entry, s float32) fyne.CanvasObje
 			}
 			leadingPills = append(leadingPills, v.newHoverStatusPill(transTag, badgeSlate, tip, toggleTap))
 			transLine := strings.ReplaceAll(strings.TrimSpace(e.TranslatedText), "\n", " ")
-			textBody = v.newWrappedCellLabel(transLine, tip, fyne.TextStyle{Italic: true})
+			textBody = container.NewThemeOverride(v.newWrappedCellLabel(transLine, tip, fyne.TextStyle{Italic: true}), NewScaledChatTheme(s))
 		}
 	}
 
 	if len(leadingPills) > 0 {
 		padS := chatPaddingScale(s)
-		padL := theme.InnerPadding() * padS
+		padL := chatBaseInnerPadding() * padS
 		pillSlot := newPaddingBox(padL, 3*padS, 2*padS, 0, container.NewVBox(container.NewHBox(leadingPills...)))
 		return container.New(&msgPillBodyLayout{scale: s}, pillSlot, textBody)
 	}

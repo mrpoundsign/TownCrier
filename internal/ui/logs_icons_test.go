@@ -2,6 +2,7 @@ package ui
 
 import (
 	"image/color"
+	"strings"
 	"testing"
 	"time"
 
@@ -412,5 +413,46 @@ func TestLogsViewInPlaceTTSStatusUpdateMaintainsColumnPosition(t *testing.T) {
 	}
 	if got := updatedObj.Size(); got != origSize {
 		t.Fatalf("updated TTS column size = %v, want %v", got, origSize)
+	}
+}
+
+func TestWrapLongTokensForWidth(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	// Normal prose with short words should remain untouched
+	prose := "Hello chat this is a normal sentence with short words"
+	if got := wrapLongTokensForWidth(prose, 160, 14, fyne.TextStyle{}); got != prose {
+		t.Errorf("expected prose unchanged, got %q", got)
+	}
+
+	// Long unbroken URL should be split so every resulting token fits within maxW
+	longURL := "Check out https://example.com/very/long/unbroken/path/with/many/segments/for/testing/wrapping/behavior now"
+	for _, tc := range []struct {
+		maxW     float32
+		fontSize float32
+	}{
+		{180, 14},
+		{180, 28},
+		{140, 42},
+	} {
+		wrapped := wrapLongTokensForWidth(longURL, tc.maxW, tc.fontSize, fyne.TextStyle{})
+		if !strings.Contains(wrapped, " ") {
+			t.Fatalf("expected wrapped URL to contain spaces, got %q", wrapped)
+		}
+		for tok := range strings.SplitSeq(wrapped, " ") {
+			if tok == "" {
+				continue
+			}
+			w := fyne.MeasureText(tok, tc.fontSize, fyne.TextStyle{}).Width
+			if w > tc.maxW+0.5 {
+				t.Errorf("maxW=%v fontSize=%v: token %q width=%v exceeds maxW", tc.maxW, tc.fontSize, tok, w)
+			}
+		}
+	}
+
+	// Tiny/invalid maxW is safely ignored without panicking or infinite looping
+	if got := wrapLongTokensForWidth("abcdef", 10, 14, fyne.TextStyle{}); got != "abcdef" {
+		t.Errorf("expected tiny maxW noop, got %q", got)
 	}
 }

@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"image/color"
+	"math"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -812,7 +813,7 @@ func (l *userBadgeCellLayout) measureLabelWidth(userLbl fyne.CanvasObject, s, in
 		}
 	}
 	if hc != nil {
-		return fyne.MeasureText(hc.Text, theme.TextSize()*s, hc.TextStyle).Width + 2*innerPad + 2*padS
+		return fyne.MeasureText(hc.Text, chatBaseTextSize()*s, hc.TextStyle).Width + 2*innerPad + 2*padS
 	}
 	return userLbl.MinSize().Width
 }
@@ -829,7 +830,7 @@ func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size
 		s = 1.0
 	}
 	padS := chatPaddingScale(s)
-	innerPad := theme.InnerPadding() * padS
+	innerPad := chatBaseInnerPadding() * padS
 	gap := 6 * padS
 
 	userLbl := objects[0]
@@ -841,7 +842,7 @@ func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size
 	}
 
 	naturalW := l.measureLabelWidth(userLbl, s, innerPad, padS)
-	lineH := fyne.MeasureText("Ay", theme.TextSize()*s, fyne.TextStyle{Bold: true}).Height + 2*innerPad
+	lineH := fyne.MeasureText("Ay", chatBaseTextSize()*s, fyne.TextStyle{Bold: true}).Height + 2*innerPad
 
 	if badgeObj == nil {
 		userLbl.Move(fyne.NewPos(0, 0))
@@ -880,7 +881,7 @@ func (l *userBadgeCellLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 		s = 1.0
 	}
 	padS := chatPaddingScale(s)
-	innerPad := theme.InnerPadding() * padS
+	innerPad := chatBaseInnerPadding() * padS
 	gap := 6 * padS
 
 	var w, h float32
@@ -895,7 +896,7 @@ func (l *userBadgeCellLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 		naturalW := l.measureLabelWidth(objects[0], s, innerPad, padS)
 		badgeSz := objects[1].MinSize()
 		if l.lastWidth-badgeSz.Width-gap < min(naturalW, 96*padS) {
-			lineH := fyne.MeasureText("Ay", theme.TextSize()*s, fyne.TextStyle{Bold: true}).Height + 2*innerPad
+			lineH := fyne.MeasureText("Ay", chatBaseTextSize()*s, fyne.TextStyle{Bold: true}).Height + 2*innerPad
 			h = max(h, lineH+2*padS+badgeSz.Height)
 		}
 	}
@@ -977,12 +978,65 @@ func (l *hoverCellLabel) MouseOut() {
 	}
 }
 
+// wrapLongTokensForWidth preserves normal whitespace-delimited words for Fyne's word wrapper,
+// while breaking any single unbroken token wider than maxW (e.g., long URLs or spam) into
+// space-separated chunks that fit within maxW.
+func wrapLongTokensForWidth(text string, maxW, fontSize float32, style fyne.TextStyle) string {
+	if maxW <= 20 || text == "" {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	changed := false
+	for li, line := range lines {
+		if line == "" || fyne.MeasureText(line, fontSize, style).Width <= maxW {
+			continue
+		}
+		parts := strings.Split(line, " ")
+		lineChanged := false
+		outParts := make([]string, 0, len(parts))
+		for _, tok := range parts {
+			if tok == "" || fyne.MeasureText(tok, fontSize, style).Width <= maxW {
+				outParts = append(outParts, tok)
+				continue
+			}
+			lineChanged = true
+			runes := []rune(tok)
+			for len(runes) > 0 {
+				lo, hi := 1, len(runes)
+				best := 1
+				for lo <= hi {
+					mid := lo + (hi-lo)/2
+					if fyne.MeasureText(string(runes[:mid]), fontSize, style).Width <= maxW {
+						best = mid
+						lo = mid + 1
+					} else {
+						hi = mid - 1
+					}
+				}
+				outParts = append(outParts, string(runes[:best]))
+				runes = runes[best:]
+			}
+		}
+		if lineChanged {
+			lines[li] = strings.Join(outParts, " ")
+			changed = true
+		}
+	}
+	if !changed {
+		return text
+	}
+	return strings.Join(lines, "\n")
+}
+
 // wrappedCellLabel is a multi-line word-wrapping table cell label whose MinSize width is clamped
 // so long messages wrap vertically inside their column instead of expanding the window horizontally.
 type wrappedCellLabel struct {
 	widget.Label
-	tooltip string
-	onHover func(obj fyne.CanvasObject, tip string, hovered bool)
+	tooltip   string
+	onHover   func(obj fyne.CanvasObject, tip string, hovered bool)
+	rawText   string
+	scale     float32
+	lastWrapW float32
 }
 
 var (
@@ -991,7 +1045,18 @@ var (
 )
 
 func newClampedWrapLabel(text string, style fyne.TextStyle) *wrappedCellLabel {
-	l := &wrappedCellLabel{}
+	return newScaledWrappedCellLabel(text, "", style, 1.0)
+}
+
+func newScaledWrappedCellLabel(text, tooltip string, style fyne.TextStyle, scale float32) *wrappedCellLabel {
+	if scale <= 0 {
+		scale = 1.0
+	}
+	l := &wrappedCellLabel{
+		tooltip: tooltip,
+		rawText: text,
+		scale:   scale,
+	}
 	l.Text = text
 	l.TextStyle = style
 	l.Wrapping = fyne.TextWrapWord
@@ -1000,15 +1065,41 @@ func newClampedWrapLabel(text string, style fyne.TextStyle) *wrappedCellLabel {
 }
 
 func (v *LogsView) newWrappedCellLabel(text, tooltip string, style fyne.TextStyle) *wrappedCellLabel {
-	l := &wrappedCellLabel{
-		tooltip: tooltip,
-		onHover: v.showTooltipForObject,
-	}
-	l.Text = text
-	l.TextStyle = style
-	l.Wrapping = fyne.TextWrapWord
-	l.ExtendBaseWidget(l)
+	l := newScaledWrappedCellLabel(text, tooltip, style, v.chatScaleFactor())
+	l.onHover = v.showTooltipForObject
 	return l
+}
+
+func (l *wrappedCellLabel) SetText(text string) {
+	l.rawText = text
+	if l.lastWrapW > 0 {
+		l.applyWrappedText(l.lastWrapW)
+		return
+	}
+	l.Label.SetText(text)
+}
+
+func (l *wrappedCellLabel) applyWrappedText(width float32) {
+	s := l.scale
+	if s <= 0 {
+		s = 1.0
+	}
+	availW := width - 2*chatBaseInnerPadding()*chatPaddingScale(s) - 2
+	if availW <= 20 {
+		return
+	}
+	wrapped := wrapLongTokensForWidth(l.rawText, availW, chatBaseTextSize()*s, l.TextStyle)
+	if wrapped != l.Text {
+		l.Label.SetText(wrapped)
+	}
+}
+
+func (l *wrappedCellLabel) Resize(size fyne.Size) {
+	if size.Width > 0 && math.Abs(float64(size.Width-l.lastWrapW)) > 0.5 {
+		l.lastWrapW = size.Width
+		l.applyWrappedText(size.Width)
+	}
+	l.Label.Resize(size)
 }
 
 func (l *wrappedCellLabel) MinSize() fyne.Size {
@@ -1219,10 +1310,11 @@ func (l *logTableLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 func (l *logTableLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 	s := l.effectiveScale()
 	var totalW float32
-	if l.lastLayout.Width > 0 {
-		totalW = l.lastLayout.Width
-	} else if l.getWidth != nil {
+	if l.getWidth != nil {
 		totalW = l.getWidth()
+	}
+	if totalW <= 0 {
+		totalW = l.lastLayout.Width
 	}
 	cols := computeLogTableColumns(totalW, s)
 
@@ -1420,13 +1512,12 @@ func (l *msgPillBodyLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) 
 		return
 	}
 
-	vGap := 3 * padS
 	pillW := min(pillMin.Width, size.Width)
 	pillH := pillMin.Height
 	pillObj.Move(fyne.NewPos(0, 0))
 	pillObj.Resize(fyne.NewSize(pillW, pillH))
-	bodyObj.Move(fyne.NewPos(0, pillH+vGap))
-	bodyObj.Resize(fyne.NewSize(size.Width, max(size.Height-pillH-vGap, 0)))
+	bodyObj.Move(fyne.NewPos(0, pillH))
+	bodyObj.Resize(fyne.NewSize(size.Width, max(size.Height-pillH, 0)))
 }
 
 func (l *msgPillBodyLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
@@ -1437,16 +1528,28 @@ func (l *msgPillBodyLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 	padS := chatPaddingScale(s)
 	pillObj, bodyObj := objects[0], objects[1]
 	pillMin := pillObj.MinSize()
-	bodyMin := bodyObj.MinSize()
 
 	availW := l.lastWidth
 	if availW <= 0 {
 		availW = pillMin.Width + bodyObj.Size().Width
 	}
-	if availW <= 0 || availW-pillMin.Width >= 140*padS {
+	gap := 4 * padS
+	stacked := availW > 0 && availW-pillMin.Width < 140*padS
+	if availW > 0 {
+		targetBodyW := availW
+		if !stacked {
+			targetBodyW = max(availW-pillMin.Width-gap, 40)
+		}
+		if math.Abs(float64(bodyObj.Size().Width-targetBodyW)) > 0.5 {
+			bodyObj.Resize(fyne.NewSize(targetBodyW, bodyObj.Size().Height))
+		}
+	}
+
+	bodyMin := bodyObj.MinSize()
+	if !stacked {
 		return fyne.NewSize(80, max(pillMin.Height, bodyMin.Height))
 	}
-	return fyne.NewSize(80, pillMin.Height+3*padS+bodyMin.Height)
+	return fyne.NewSize(80, pillMin.Height+bodyMin.Height)
 }
 
 // ttsStatusIcons builds a single self-explanatory status indicator for the "TTS Status" column
