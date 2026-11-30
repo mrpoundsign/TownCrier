@@ -31,6 +31,7 @@ type SectionCard struct {
 	Content     fyne.CanvasObject
 	HeaderRight fyne.CanvasObject
 	AccentColor color.Color
+	Highlighted bool
 }
 
 // NewSectionCard creates a styled SectionCard with title, subtitle, and body content.
@@ -54,6 +55,15 @@ func (c *SectionCard) SetContent(content fyne.CanvasObject) {
 // SetHeaderRight attaches an optional header-right accessory object (such as a status pill).
 func (c *SectionCard) SetHeaderRight(obj fyne.CanvasObject) {
 	c.HeaderRight = obj
+	c.Refresh()
+}
+
+// SetHighlighted toggles the Sky Blue focus border highlight used when jumping to a setting.
+func (c *SectionCard) SetHighlighted(highlighted bool) {
+	if c.Highlighted == highlighted {
+		return
+	}
+	c.Highlighted = highlighted
 	c.Refresh()
 }
 
@@ -319,6 +329,13 @@ func (r *sectionCardRenderer) syncState() {
 	} else {
 		r.accentBar.FillColor = colorSkyBlue
 	}
+	if r.card.Highlighted {
+		r.bg.StrokeColor = colorSkyBlue
+		r.bg.StrokeWidth = 2
+	} else {
+		r.bg.StrokeColor = colorCardBorder
+		r.bg.StrokeWidth = 1
+	}
 }
 
 func (r *sectionCardRenderer) Refresh() {
@@ -357,6 +374,7 @@ func (r *sectionCardRenderer) Destroy() {}
 // paddingLayout applies asymmetric horizontal/vertical inner padding around child objects.
 type paddingLayout struct {
 	padLeft, padTop, padRight, padBottom float32
+	sectionTitle                         string
 }
 
 func (l *paddingLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
@@ -468,7 +486,13 @@ func NewSubsectionHeader(title string) fyne.CanvasObject {
 		nil,
 		container.New(&vCenterRuleLayout{}, rule),
 	)
-	return newPaddingBox(0, 10, 0, 4, row)
+	return container.New(&paddingLayout{
+		padLeft:      0,
+		padTop:       10,
+		padRight:     0,
+		padBottom:    4,
+		sectionTitle: strings.TrimSpace(title),
+	}, row)
 }
 
 // NewSubgroupBox frames a related group of settings inside a subtle inset panel.

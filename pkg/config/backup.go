@@ -325,6 +325,7 @@ func ApplyBackup(current *Config, bundle *BackupBundle, opts ImportOptions) (*Co
 		}
 		out.Bots.CustomBots = mergeStringListLower(out.Bots.CustomBots, inc.Bots.CustomBots)
 		out.Bots.IgnoreKnownBots = inc.Bots.IgnoreKnownBots
+		out.Bots.IgnoreBroadcaster = inc.Bots.IgnoreBroadcaster
 	}
 
 	if opts.IncludeChatRulesAndPlatforms {

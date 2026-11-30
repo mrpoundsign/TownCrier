@@ -3374,6 +3374,11 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 			event.Channel = pCfg.AccountName
 		}
 	}
+	if event.Channel == "" && strings.EqualFold(event.Platform, "twitch") && s.twitchOAuth != nil {
+		if _, login, _ := s.twitchOAuth.StoredUser(); login != "" {
+			event.Channel = login
+		}
+	}
 	s.syncAndEnrichFollowerRole(event)
 	ignoredOrBot := s.shouldIgnoreForBotsOrViewers(event, cfg)
 	rawText, rawEmotes := formatEventLogRawTextAndEmotes(event)
@@ -3411,6 +3416,13 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	if ignoredOrBot {
 		log.Printf("[Session] Event dropped by bot matcher: user=%q", event.UserName)
 		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBot, "Ignored by bot matcher or viewer blocklist"))
+		return nil
+	}
+
+	// 1b. Broadcaster / Streamer Self-Chat Filter (TTS only; commands/plugins still run above)
+	if bots.ShouldIgnoreBroadcaster(event, cfg) {
+		log.Printf("[Session] Broadcaster self-chat dropped for TTS: user=%q", event.UserName)
+		s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, "", "", 0, false, eventlog.OutcomeDroppedBot, "Ignored broadcaster self-chat"))
 		return nil
 	}
 

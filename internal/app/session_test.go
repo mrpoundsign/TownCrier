@@ -2048,4 +2048,145 @@ func TestSessionDispatchEventIgnoreTranslationPhrases(t *testing.T) {
 	}
 }
 
+func TestDispatchEventIgnoreBroadcaster(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.TTS.OutputMode = config.TTSModeAlwaysOn
+	cfg.Bots.IgnoreBroadcaster = true
+	tw := cfg.Platforms["twitch"]
+	tw.Enabled = true
+	tw.AccountName = "mrpoundsign"
+	cfg.Platforms["twitch"] = tw
+
+	cfg.Bot.Enabled = true
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{
+			ID:         "cmd-ping",
+			Name:       "Ping",
+			Enabled:    true,
+			Trigger:    "!ping",
+			MatchMode:  "prefix",
+			ConsumeTTS: true,
+			ActionID:   "act-ping",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-ping",
+			Name:    "Set Ping Var",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-ping", Kind: "set_var", Enabled: true, Scope: "global_ephemeral", Key: "broadcaster_ping", VarKind: "string", Value: "%user%"},
+			},
+		},
+	}
+
+	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	if err := session.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = session.Stop() }()
+
+	spokenCh := make(chan *queue.Item, 10)
+	session.Queue().SetOnItemStarted(func(item *queue.Item) {
+		spokenCh <- item
+	})
+
+	// Broadcaster must NOT be flagged as a bot for botEngine / pluginMgr IsBotSignal
+	broadcasterEv := &chat.Event{
+		ID:          "msg-bc-1",
+		Platform:    "twitch",
+		UserName:    "mrpoundsign",
+		DisplayName: "MrPoundSign",
+		Roles:       []string{"broadcaster"},
+		Kind:        chat.EventKindMessage,
+		Text:        "hello my own chat",
+	}
+	if session.shouldIgnoreForBotsOrViewers(broadcasterEv, session.Config()) {
+		t.Fatal("expected broadcaster event not to set bot IsBotSignal")
+	}
+
+	// 1. With IgnoreBroadcaster=true, broadcaster chat is suppressed from TTS queue
+	if err := session.DispatchEvent(broadcasterEv); err != nil {
+		t.Fatalf("DispatchEvent broadcaster: %v", err)
+	}
+	select {
+	case got := <-spokenCh:
+		t.Fatalf("expected broadcaster message suppressed when IgnoreBroadcaster=true, got %q", got.Text)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Regular chatter is still spoken
+	viewerEv := &chat.Event{
+		ID:          "msg-viewer-1",
+		Platform:    "twitch",
+		UserName:    "alice",
+		DisplayName: "Alice",
+		Kind:        chat.EventKindMessage,
+		Text:        "hi streamer",
+	}
+	if err := session.DispatchEvent(viewerEv); err != nil {
+		t.Fatalf("DispatchEvent viewer: %v", err)
+	}
+	select {
+	case got := <-spokenCh:
+		if got.Text != "Alice says: hi streamer" {
+			t.Fatalf("unexpected viewer item text: %q", got.Text)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for viewer TTS item")
+	}
+
+	// Bot commands from the broadcaster still run even when IgnoreBroadcaster=true
+	cmdEv := &chat.Event{
+		ID:          "msg-bc-cmd",
+		Platform:    "twitch",
+		UserName:    "mrpoundsign",
+		DisplayName: "MrPoundSign",
+		Roles:       []string{"broadcaster"},
+		Kind:        chat.EventKindMessage,
+		Text:        "!ping",
+	}
+	if err := session.DispatchEvent(cmdEv); err != nil {
+		t.Fatalf("DispatchEvent broadcaster command: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if val, ok := session.BotEngine().Store().GetGlobalVar("broadcaster_ping", true); ok && val.Value == "mrpoundsign" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if val, ok := session.BotEngine().Store().GetGlobalVar("broadcaster_ping", true); !ok || val.Value != "mrpoundsign" {
+		t.Fatalf("expected botEngine to execute broadcaster command with IsBotSignal=false, got (%+v, %v)", val, ok)
+	}
+
+	// 2. With IgnoreBroadcaster=false, broadcaster chat IS queued for TTS
+	if err := session.UpdateConfig(func(c *config.Config) {
+		c.Bots.IgnoreBroadcaster = false
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	broadcasterEv2 := &chat.Event{
+		ID:          "msg-bc-2",
+		Platform:    "twitch",
+		UserName:    "mrpoundsign",
+		DisplayName: "MrPoundSign",
+		Roles:       []string{"broadcaster"},
+		Kind:        chat.EventKindMessage,
+		Text:        "solo test message",
+	}
+	if err := session.DispatchEvent(broadcasterEv2); err != nil {
+		t.Fatalf("DispatchEvent broadcaster after disable: %v", err)
+	}
+	select {
+	case got := <-spokenCh:
+		if got.Text != "Mr Pound Sign says: solo test message" {
+			t.Fatalf("unexpected broadcaster item text: %q", got.Text)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for broadcaster TTS item after IgnoreBroadcaster=false")
+	}
+}
+
 

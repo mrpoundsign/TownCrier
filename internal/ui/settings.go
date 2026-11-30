@@ -109,6 +109,23 @@ type SettingsView struct {
 	settingsSidebarBox        *fyne.Container
 	settingsSidebarRows       []*settingsSidebarRow
 	settingsContentHost       *fyne.Container
+	settingsSearchTopBox      *fyne.Container
+	settingsSearchEntry       *settingsSearchEntryWidget
+	settingsSearchOverlay     *fyne.Container
+	settingsSearchDropCard    *fyne.Container
+	settingsSearchResultsBox  *fyne.Container
+	settingsSearchScroll      *container.Scroll
+	settingsSearchHeaderLbl   *canvas.Text
+	settingsSearchMatches     []settingsSearchEntry
+	settingsSearchSelectedIdx int
+	settingsSearchRows        []*settingsSearchResultRow
+	settingsSearchIndex       []settingsSearchEntry
+	settingsSearchDirty       bool
+	searchHighlightedCard     *SectionCard
+	searchHighlightGen        atomic.Uint64
+	searchHighlightTimer      *time.Timer
+	searchHighlightDur        time.Duration
+	searchScheduleTimer       func(time.Duration, func()) *time.Timer
 	generalTabItem            *container.TabItem
 	obsTabItem                *container.TabItem
 	pluginsTabItem            *container.TabItem
@@ -359,6 +376,7 @@ type SettingsView struct {
 	addWordBtn                        *widget.Button
 	wordDeleteBtns                    []*widget.Button
 	knownBotsCheck                    *widget.Check
+	ignoreBroadcasterCheck            *widget.Check
 	refreshWords                      func()
 	refreshBots                       func()
 	exportBackupBtn                   *widget.Button
@@ -810,6 +828,11 @@ func (v *SettingsView) syncPluginSettingsSubTabs() []*container.TabItem {
 
 // closePluginSubTabs releases all mounted plugin Settings sub-tabs and status subscriptions.
 func (v *SettingsView) closePluginSubTabs() {
+	if v.searchHighlightTimer != nil {
+		v.searchHighlightTimer.Stop()
+		v.searchHighlightTimer = nil
+	}
+	v.searchHighlightGen.Add(1)
 	if v.pluginSubUnsub != nil {
 		v.pluginSubUnsub()
 		v.pluginSubUnsub = nil
@@ -1139,6 +1162,9 @@ func (v *SettingsView) SyncFromConfig() {
 	}
 	if v.knownBotsCheck != nil {
 		v.knownBotsCheck.SetChecked(v.cfg.Bots.IgnoreKnownBots)
+	}
+	if v.ignoreBroadcasterCheck != nil {
+		v.ignoreBroadcasterCheck.SetChecked(v.cfg.Bots.IgnoreBroadcaster)
 	}
 	if v.refreshWords != nil {
 		v.refreshWords()
@@ -6317,6 +6343,14 @@ func (v *SettingsView) buildBotsCard() *SectionCard {
 	knownBotsCheck.SetChecked(v.cfg.Bots.IgnoreKnownBots)
 	v.knownBotsCheck = knownBotsCheck
 
+	ignoreBroadcasterCheck := widget.NewCheck("Ignore Broadcaster / Streamer Self-Chat (skip reading your own chat messages aloud)", func(b bool) {
+		v.updateConfig(func(c *config.Config) {
+			c.Bots.IgnoreBroadcaster = b
+		})
+	})
+	ignoreBroadcasterCheck.SetChecked(v.cfg.Bots.IgnoreBroadcaster)
+	v.ignoreBroadcasterCheck = ignoreBroadcasterCheck
+
 	botListContainer := container.NewVBox()
 	var refreshBots func()
 	refreshBots = func() {
@@ -6367,13 +6401,14 @@ func (v *SettingsView) buildBotsCard() *SectionCard {
 
 	cardContent := container.NewVBox(
 		knownBotsCheck,
+		ignoreBroadcasterCheck,
 		widget.NewSeparator(),
 		widget.NewLabel("Custom Bot Usernames (ignored by TTS and hidden when 'Hide Bots' is active):"),
 		botListContainer,
 		addRow,
 	)
 
-	return NewSectionCard("Bot Filters", "Filter out automated stream bots", cardContent)
+	return NewSectionCard("Bot Filters", "Filter out automated stream bots and optionally skip your own broadcaster chat messages", cardContent)
 }
 
 // TranslationProviderOptions lists the selectable translation backends in the UI.
@@ -7701,4 +7736,5 @@ func (v *SettingsView) syncChatTranslationCardsVisibility() {
 	if v.translationPanel != nil {
 		v.translationPanel.SyncVisibility()
 	}
+	v.settingsSearchDirty = true
 }

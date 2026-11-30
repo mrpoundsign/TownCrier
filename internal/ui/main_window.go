@@ -630,6 +630,9 @@ func (mw *MainWindow) initViews() {
 
 // SelectTab activates the specified main view (Dashboard, Bot, Viewers, Logs, or Settings).
 func (mw *MainWindow) SelectTab(index int) {
+	if index != TabIndexSettings && mw.settingsTab != nil {
+		mw.settingsTab.DismissSearch()
+	}
 	if mw.dashboardTab != nil {
 		mw.dashboardTab.SetTabActive(index == TabIndexDashboard)
 	}
@@ -1446,6 +1449,28 @@ func (mw *MainWindow) initShortcuts() {
 	if err := mw.ApplyModeToggleHotkey(mw.currentModeToggleHotkeyLabel()); err != nil {
 		log.Printf("[MainWindow] Warning: failed to register global mode toggle hotkey: %v", err)
 	}
+
+	// 4. Settings Search shortcuts: Ctrl+K (anywhere -> Settings search) and Ctrl+F (inside Settings)
+	mw.Window.Canvas().AddShortcut(&desktop.CustomShortcut{
+		KeyName:  fyne.KeyK,
+		Modifier: fyne.KeyModifierShortcutDefault,
+	}, func(fyne.Shortcut) {
+		if mw.settingsTab == nil {
+			return
+		}
+		if mw.currentTab != TabIndexSettings {
+			mw.SelectTab(TabIndexSettings)
+		}
+		mw.settingsTab.FocusSearch()
+	})
+	mw.Window.Canvas().AddShortcut(&desktop.CustomShortcut{
+		KeyName:  fyne.KeyF,
+		Modifier: fyne.KeyModifierShortcutDefault,
+	}, func(fyne.Shortcut) {
+		if mw.currentTab == TabIndexSettings && mw.settingsTab != nil {
+			mw.settingsTab.FocusSearch()
+		}
+	})
 }
 
 // ApplyPanicHotkey dynamically updates both the in-window shortcut and OS-wide global hotkey.

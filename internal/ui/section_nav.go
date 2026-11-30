@@ -442,6 +442,16 @@ func walkTargetYOffset(node, target fyne.CanvasObject, accumY float32) (float32,
 				return y, true
 			}
 		}
+	case *container.ThemeOverride:
+		if co.Content != nil && co.Content.Visible() {
+			nextY := accumY + co.Content.Position().Y
+			if co.Content == target {
+				return nextY, true
+			}
+			if y, ok := walkTargetYOffset(co.Content, target, nextY); ok {
+				return y, true
+			}
+		}
 	}
 	return 0, false
 }

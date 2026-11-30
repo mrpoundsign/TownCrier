@@ -30,6 +30,9 @@ func TestDefaultConfig(t *testing.T) {
 	if !cfg.Bots.IgnoreKnownBots {
 		t.Error("expected IgnoreKnownBots to be true by default")
 	}
+	if cfg.Bots.IgnoreBroadcaster {
+		t.Error("expected IgnoreBroadcaster to be false by default")
+	}
 	if !cfg.TTS.Enabled {
 		t.Error("expected TTS.Enabled to be true by default")
 	}
@@ -1417,6 +1420,34 @@ func TestTranslationIgnorePhrasesConfig(t *testing.T) {
 	}
 	if !slices.Equal(loaded.Translation.IgnorePhrases, want) {
 		t.Fatalf("round-tripped IgnorePhrases = %#v, want %#v", loaded.Translation.IgnorePhrases, want)
+	}
+}
+
+func TestIgnoreBroadcasterPersistenceAndBackup(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Bots.IgnoreBroadcaster = true
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !loaded.Bots.IgnoreBroadcaster {
+		t.Fatal("expected IgnoreBroadcaster=true to persist across Save/Load")
+	}
+
+	cur := DefaultConfig()
+	bundle := &BackupBundle{Config: loaded}
+	opts := ImportOptions{IncludeBlockedWordsAndBots: true}
+	merged, err := ApplyBackup(cur, bundle, opts)
+	if err != nil {
+		t.Fatalf("ApplyBackup: %v", err)
+	}
+	if !merged.Bots.IgnoreBroadcaster {
+		t.Fatal("expected ApplyBackup to restore Bots.IgnoreBroadcaster=true")
 	}
 }
 

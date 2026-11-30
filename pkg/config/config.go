@@ -1028,9 +1028,10 @@ type QueueConfig struct {
 }
 
 type BotConfig struct {
-	IgnoreKnownBots bool     `json:"ignore_known_bots"`
-	AutoUpdate      bool     `json:"auto_update"`
-	CustomBots      []string `json:"custom_bots,omitempty"`
+	IgnoreKnownBots   bool     `json:"ignore_known_bots"`
+	IgnoreBroadcaster bool     `json:"ignore_broadcaster"`
+	AutoUpdate        bool     `json:"auto_update"`
+	CustomBots        []string `json:"custom_bots,omitempty"`
 }
 
 const (
