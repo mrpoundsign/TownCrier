@@ -148,14 +148,16 @@ type BotSubActionDef struct {
 	AsAnnouncement bool    `json:"as_announcement,omitempty"`
 	SendAs         string  `json:"send_as,omitempty"` // "", "auto", "bot", "broadcaster"
 
-	// Moderation
-	Operation        string `json:"operation,omitempty"`
-	Target           string `json:"target,omitempty"`
-	DurationSeconds  int    `json:"duration_seconds,omitempty"`
-	Reason           string `json:"reason,omitempty"`
-	RedemptionStatus string `json:"redemption_status,omitempty"` // "FULFILLED" or "CANCELED"
-	RewardID         string `json:"reward_id,omitempty"`
-	RedemptionID     string `json:"redemption_id,omitempty"`
+	// Moderation & Platform Actions
+	Operation        string   `json:"operation,omitempty"`
+	Target           string   `json:"target,omitempty"`
+	DurationSeconds  int      `json:"duration_seconds,omitempty"`
+	Reason           string   `json:"reason,omitempty"`
+	RedemptionStatus string   `json:"redemption_status,omitempty"` // "FULFILLED" or "CANCELED"
+	RewardID         string   `json:"reward_id,omitempty"`
+	RedemptionID     string   `json:"redemption_id,omitempty"`
+	ChannelCategory  string   `json:"channel_category,omitempty"`
+	ChannelTags      []string `json:"channel_tags,omitempty"`
 
 	// Variables
 	Scope        string  `json:"scope,omitempty"`
@@ -397,6 +399,7 @@ func cloneSubActions(src []BotSubActionDef) []BotSubActionDef {
 			out[i].Params = p
 		}
 		out[i].CaseInsensitive = cloneBoolPtr(s.CaseInsensitive)
+		out[i].ChannelTags = slices.Clone(s.ChannelTags)
 		out[i].OBSTransform = cloneOBSTransform(s.OBSTransform)
 		out[i].ThenSubActions = cloneSubActions(s.ThenSubActions)
 		out[i].ElseSubActions = cloneSubActions(s.ElseSubActions)

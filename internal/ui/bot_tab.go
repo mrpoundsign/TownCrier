@@ -1512,6 +1512,47 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		return fmt.Sprintf("Send Chat (%s): %q", modPlatformDisplayName(sa.Platform), sa.Text)
 	case "play_sound":
 		return "Play Sound: " + sa.SoundPath
+	case "platform_action":
+		platName := modPlatformDisplayName(sa.Platform)
+		if strings.TrimSpace(sa.Platform) == "" {
+			platName = "Twitch"
+		}
+		op := strings.ToLower(strings.TrimSpace(sa.Operation))
+		switch op {
+		case "shoutout":
+			target := strings.TrimSpace(sa.Target)
+			if target == "" {
+				target = "%targetUser%"
+			}
+			return fmt.Sprintf("Platform (%s): Shoutout %s", platName, target)
+		case "create_clip":
+			if sv := strings.TrimSpace(sa.SaveVar); sv != "" {
+				return fmt.Sprintf("Platform (%s): Create Clip → %%%s%%", platName, sv)
+			}
+			return fmt.Sprintf("Platform (%s): Create Clip", platName)
+		case "stream_marker":
+			if desc := strings.TrimSpace(sa.Text); desc != "" {
+				return fmt.Sprintf("Platform (%s): Stream Marker %q", platName, desc)
+			}
+			return fmt.Sprintf("Platform (%s): Create Stream Marker", platName)
+		case "update_channel_info":
+			var parts []string
+			if t := strings.TrimSpace(sa.Text); t != "" {
+				parts = append(parts, fmt.Sprintf("title=%q", t))
+			}
+			if c := strings.TrimSpace(sa.ChannelCategory); c != "" {
+				parts = append(parts, "category="+c)
+			}
+			if len(sa.ChannelTags) > 0 {
+				parts = append(parts, "tags="+strings.Join(sa.ChannelTags, ","))
+			}
+			if len(parts) > 0 {
+				return fmt.Sprintf("Platform (%s): Update Channel (%s)", platName, strings.Join(parts, ", "))
+			}
+			return fmt.Sprintf("Platform (%s): Update Channel Info", platName)
+		default:
+			return fmt.Sprintf("Platform (%s): %s", platName, botOptionLabel(botTwitchActionOpOptions, sa.Operation))
+		}
 	case "moderate":
 		return fmt.Sprintf("Moderate %s: %s %s", modPlatformDisplayName(sa.Platform), botOptionLabel(botModerationOpOptions, sa.Operation), sa.Target)
 	case "redemption_status":
@@ -1971,6 +2012,7 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	}
 
 	setVarEditor := newBotSetVarEditor(v.window, cfg, curAction, cur, botVars, v.onStatus)
+	platformEditor := newBotPlatformActionEditor(v.window, cur, botVars, v.onStatus)
 
 	deltaEntry := widget.NewEntry()
 	if cur.Delta != 0 {
@@ -2112,6 +2154,10 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			)
 		case "play_sound":
 			items = append(items, widget.NewFormItem("Audio File Path", soundPathEntry))
+		case "platform_action":
+			detailsBox.Objects = []fyne.CanvasObject{platformEditor.CanvasObject()}
+			detailsBox.Refresh()
+			return
 		case "moderate":
 			items = append(items,
 				widget.NewFormItem("Platform", platEntry),
@@ -2268,6 +2314,12 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		cur.TargetActionID = targetMap[targetActSelect.Selected]
 		if cur.Kind == "set_var" {
 			setVarEditor.ApplyTo(&cur)
+		}
+		if cur.Kind == "platform_action" {
+			platformEditor.ApplyTo(&cur)
+		} else {
+			cur.ChannelCategory = ""
+			cur.ChannelTags = nil
 		}
 		if cur.Kind != "if_else" && cur.Kind != "set_var" {
 			cur.CaseInsensitive = nil

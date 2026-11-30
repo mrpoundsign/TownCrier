@@ -46,6 +46,7 @@ var botSubActionKindOptions = []botOption{
 	{Key: "send_chat", Label: "Send Chat Message"},
 	{Key: "speak_tts", Label: "Speak Text-to-Speech (TTS)"},
 	{Key: "play_sound", Label: "Play Sound File"},
+	{Key: "platform_action", Label: "Platform Action (Twitch)"},
 	{Key: "moderate", Label: "Moderate User / Message"},
 	{Key: "redemption_status", Label: "Fulfill / Refund Channel Point Redemption"},
 	{Key: "set_var", Label: "Set Variable"},
@@ -264,6 +265,17 @@ var botItemFilterModeOptions = []botOption{
 var botRedemptionStatusOptions = []botOption{
 	{Key: "FULFILLED", Label: "Fulfill Redemption"},
 	{Key: "CANCELED", Label: "Refund / Cancel Redemption"},
+}
+
+var botPlatformActionPlatformOptions = []botOption{
+	{Key: "twitch", Label: "Twitch"},
+}
+
+var botTwitchActionOpOptions = []botOption{
+	{Key: "shoutout", Label: "Send Shoutout (/shoutout)"},
+	{Key: "create_clip", Label: "Create Clip"},
+	{Key: "stream_marker", Label: "Create Stream Marker"},
+	{Key: "update_channel_info", Label: "Update Channel Info (Title / Category / Tags)"},
 }
 
 type botPlatformEventSpec struct {

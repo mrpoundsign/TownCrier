@@ -1165,3 +1165,149 @@ func TestSetVarArgumentScopeAndRegexTransforms(t *testing.T) {
 	}, sent)
 	mu.Unlock()
 }
+
+func TestPlatformActionValidationAndStopOnError(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-so",
+			Name:    "Twitch Shoutout",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:        "pa-so",
+					Kind:      "platform_action",
+					Enabled:   true,
+					Platform:  "twitch",
+					Operation: "shoutout",
+					SendAs:    "auto",
+				},
+				{
+					ID:       "pa-chat",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Go follow %shoutoutUser% (%shoutoutUserId%)!",
+				},
+			},
+		},
+		{
+			ID:      "act-clip",
+			Name:    "Clip & Post",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:        "pa-clip",
+					Kind:      "platform_action",
+					Enabled:   true,
+					Platform:  "twitch",
+					Operation: "create_clip",
+					SaveVar:   "last_clip",
+				},
+				{
+					ID:       "pa-clip-chat",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Clipped: %clipUrl% | saved=%session.last_clip%",
+				},
+			},
+		},
+		{
+			ID:      "act-bad-chan",
+			Name:    "Bad Channel Update",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:        "pa-chan",
+					Kind:      "platform_action",
+					Enabled:   true,
+					Platform:  "twitch",
+					Operation: "update_channel_info",
+				},
+				{
+					ID:       "pa-chan-chat",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Should never send",
+				},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var sent []string
+	var reqs []PlatformActionRequest
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			sent = append(sent, text)
+			mu.Unlock()
+			return nil
+		},
+		PlatformAction: func(_ context.Context, req PlatformActionRequest) (PlatformActionResult, error) {
+			mu.Lock()
+			reqs = append(reqs, req)
+			mu.Unlock()
+			switch req.Operation {
+			case "shoutout":
+				if req.Target == "missinguser" {
+					return PlatformActionResult{}, context.DeadlineExceeded
+				}
+				return PlatformActionResult{ResolvedUser: "GZClayground", ResolvedID: "4242"}, nil
+			case "create_clip":
+				return PlatformActionResult{ClipURL: "https://clips.twitch.tv/ClipXYZ"}, nil
+			default:
+				return PlatformActionResult{}, nil
+			}
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. Valid shoutout strips @ from targetUser/arg0, executes, and runs downstream send_chat.
+	require.NoError(t, eng.RunActionByID("act-so", map[string]string{"targetUser": "@GZClayground"}, true))
+	mu.Lock()
+	require.Equal(t, []string{"Go follow GZClayground (4242)!"}, sent)
+	require.Len(t, reqs, 1)
+	require.Equal(t, "GZClayground", reqs[0].Target)
+	sent = nil
+	reqs = nil
+	mu.Unlock()
+
+	// 2. Empty target fails pre-validation before bridge and stops action (send_chat skipped).
+	require.NoError(t, eng.RunActionByID("act-so", map[string]string{"arg0": "   @   "}, true))
+	mu.Lock()
+	require.Empty(t, reqs)
+	require.Empty(t, sent)
+	mu.Unlock()
+
+	// 3. Bridge/API error (e.g. nonexistent user) stops action (send_chat skipped).
+	require.NoError(t, eng.RunActionByID("act-so", map[string]string{"arg0": "@missinguser"}, true))
+	mu.Lock()
+	require.Len(t, reqs, 1)
+	require.Empty(t, sent)
+	reqs = nil
+	mu.Unlock()
+
+	// 4. Create Clip sets %clipUrl% and SaveVar (%session.last_clip%) for downstream send_chat.
+	require.NoError(t, eng.RunActionByID("act-clip", nil, true))
+	mu.Lock()
+	require.Equal(t, []string{"Clipped: https://clips.twitch.tv/ClipXYZ | saved=https://clips.twitch.tv/ClipXYZ"}, sent)
+	sent = nil
+	reqs = nil
+	mu.Unlock()
+
+	// 5. Empty update_channel_info fails validation and halts before send_chat.
+	require.NoError(t, eng.RunActionByID("act-bad-chan", nil, true))
+	mu.Lock()
+	require.Empty(t, reqs)
+	require.Empty(t, sent)
+	mu.Unlock()
+}

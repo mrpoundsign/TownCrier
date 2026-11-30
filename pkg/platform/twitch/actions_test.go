@@ -74,6 +74,10 @@ func TestTwitchOutboundActionsWithBotAccount(t *testing.T) {
 
 		case r.Method == http.MethodGet && r.URL.Path == "/users":
 			login := r.URL.Query().Get("login")
+			if login == "missinguser" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{}})
+				return
+			}
 			id := "999"
 			switch {
 			case login == "octothorpebot":
@@ -86,8 +90,18 @@ func TestTwitchOutboundActionsWithBotAccount(t *testing.T) {
 				id = "111"
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"data": []map[string]string{{"id": id, "login": login}},
+				"data": []map[string]string{{"id": id, "login": login, "display_name": login}},
 			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/games":
+			name := r.URL.Query().Get("name")
+			if strings.EqualFold(name, "Software and Game Development") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]string{{"id": "1469308723", "name": "Software and Game Development"}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{}})
 
 		case r.Method == http.MethodPost && r.URL.Path == "/chat/messages":
 			bodyBytes, _ := io.ReadAll(r.Body)
@@ -246,4 +260,37 @@ func TestTwitchOutboundActionsWithBotAccount(t *testing.T) {
 	require.Contains(t, calls, "POST /streams/markers")
 	require.Contains(t, calls, "PATCH /channels")
 	require.Contains(t, calls, "DELETE /moderation/bans")
+
+	// 4. SendShoutoutAs validates user existence before calling POST /chat/shoutouts
+	mu.Lock()
+	callsBefore := len(calls)
+	mu.Unlock()
+	_, _, err = conn.SendShoutoutAs(ctx, "", "@missinguser", "auto")
+	require.ErrorContains(t, err, "not found")
+	mu.Lock()
+	afterCalls := calls[callsBefore:]
+	mu.Unlock()
+	require.NotContains(t, afterCalls, "POST /chat/shoutouts")
+
+	// Empty target fails immediately without network calls
+	_, _, err = conn.SendShoutoutAs(ctx, "", "   @  ", "auto")
+	require.ErrorContains(t, err, "required")
+
+	// Valid @login strips @ and resolves ID + login
+	resLogin, resID, err := conn.SendShoutoutAs(ctx, "", "@friendchan", "broadcaster")
+	require.NoError(t, err)
+	require.Equal(t, "friendchan", resLogin)
+	require.Equal(t, "999", resID)
+
+	// ResolveGameID passes numeric IDs directly, resolves known names, and rejects unknown names
+	gid, err := conn.ResolveGameID(ctx, "509658")
+	require.NoError(t, err)
+	require.Equal(t, "509658", gid)
+
+	gid, err = conn.ResolveGameID(ctx, "Software and Game Development")
+	require.NoError(t, err)
+	require.Equal(t, "1469308723", gid)
+
+	_, err = conn.ResolveGameID(ctx, "Nonexistent Category XYZ")
+	require.ErrorContains(t, err, "not found")
 }

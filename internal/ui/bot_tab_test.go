@@ -1274,3 +1274,129 @@ func TestBotSetVarEditorRegexAndArgScope(t *testing.T) {
 	require.Nil(t, outDirect.CaseInsensitive)
 	require.Equal(t, `Set Var (Argument): arg0 = "custom"`, view.summarizeSubAction(cfg, outDirect))
 }
+
+func TestBotPlatformActionEditorAndSummary(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Platform Action Test")
+	defer win.Close()
+
+	// 1. Shoutout editor round-trip + screenshot
+	sa := config.BotSubActionDef{
+		ID:        "pa-1",
+		Kind:      "platform_action",
+		Enabled:   true,
+		Platform:  "twitch",
+		Operation: "shoutout",
+		Target:    "%arg0%",
+		SendAs:    "auto",
+	}
+	ed := newBotPlatformActionEditor(win, sa, BotTemplateVars(), nil)
+	win.SetContent(container.NewPadded(ed.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 320))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(ed.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_4_platform_action.png")
+
+	ed.sendAsSelect.SetSelected("Broadcaster Account")
+	outSO := config.BotSubActionDef{Kind: "platform_action"}
+	ed.ApplyTo(&outSO)
+	require.Equal(t, "twitch", outSO.Platform)
+	require.Equal(t, "shoutout", outSO.Operation)
+	require.Equal(t, "%arg0%", outSO.Target)
+	require.Equal(t, "broadcaster", outSO.SendAs)
+
+	// 2. Create Clip round-trip
+	ed.opSelect.SetSelected(botOptionLabel(botTwitchActionOpOptions, "create_clip"))
+	ed.saveVarEntry.SetText("clip_url")
+	outClip := config.BotSubActionDef{Kind: "platform_action"}
+	ed.ApplyTo(&outClip)
+	require.Equal(t, "create_clip", outClip.Operation)
+	require.Equal(t, "clip_url", outClip.SaveVar)
+
+	// 3. Stream Marker round-trip
+	ed.opSelect.SetSelected(botOptionLabel(botTwitchActionOpOptions, "stream_marker"))
+	ed.markerEntry.SetText("Epic boss clear")
+	outMarker := config.BotSubActionDef{Kind: "platform_action"}
+	ed.ApplyTo(&outMarker)
+	require.Equal(t, "stream_marker", outMarker.Operation)
+	require.Equal(t, "Epic boss clear", outMarker.Text)
+
+	// 4. Update Channel Info round-trip
+	ed.opSelect.SetSelected(botOptionLabel(botTwitchActionOpOptions, "update_channel_info"))
+	ed.titleEntry.SetText("Chill Painting")
+	ed.categoryEntry.SetText("Art")
+	ed.tagsEntry.SetText("Miniatures, Cozy")
+	outChan := config.BotSubActionDef{Kind: "platform_action"}
+	ed.ApplyTo(&outChan)
+	require.Equal(t, "update_channel_info", outChan.Operation)
+	require.Equal(t, "Chill Painting", outChan.Text)
+	require.Equal(t, "Art", outChan.ChannelCategory)
+	require.Equal(t, []string{"Miniatures", "Cozy"}, outChan.ChannelTags)
+
+	// 5. Summaries & full workflow screenshot combining all 4 tickets
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-so-full",
+			Name:    "Shoutout Command (!so)",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:           "s1",
+					Kind:         "set_var",
+					Enabled:      true,
+					Scope:        "arg",
+					Key:          "arg0",
+					Value:        "%arg0%",
+					ValueMode:    "regex_extract",
+					RegexPattern: `^@?gzclayground$`,
+					RegexOutput:  "GZClayground",
+				},
+				outSO,
+				{
+					ID:       "s3",
+					Kind:     "if_else",
+					Enabled:  true,
+					LHS:      "%arg0%",
+					Operator: "eq",
+					RHS:      "GZClayground",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "t1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "Give a follow to @GZClayground at https://twitch.tv/GZClayground! He is an amazing creator sculpting, modeling, and painting miniatures on stream!"},
+					},
+				},
+				{
+					ID:       "s4",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Go check out @%arg0% over at https://twitch.tv/%arg0%! Thank you for hanging out with us today!",
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	view := NewBotTabView(win, sess, nil)
+	view.expandedActions["act-so-full"] = true
+	tabs := view.Build().(*container.AppTabs)
+	tabs.SelectIndex(1)
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(980, 620))
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(tabs)
+	})
+	captureBotTabShotPNG(t, win, "shot_5_full_workflow.png")
+
+	require.Equal(t, "Platform (Twitch): Shoutout %arg0%", view.summarizeSubAction(cfg.Bot, outSO))
+	require.Equal(t, "Platform (Twitch): Create Clip → %clip_url%", view.summarizeSubAction(cfg.Bot, outClip))
+	require.Equal(t, `Platform (Twitch): Stream Marker "Epic boss clear"`, view.summarizeSubAction(cfg.Bot, outMarker))
+	require.Equal(t, `Platform (Twitch): Update Channel (title="Chill Painting", category=Art, tags=Miniatures,Cozy)`, view.summarizeSubAction(cfg.Bot, outChan))
+}

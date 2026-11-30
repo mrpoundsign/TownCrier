@@ -202,6 +202,9 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			e.bridge.Logf("Redemption status sub-action (%s) failed: %v", status, err)
 		}
 
+	case "platform_action":
+		e.execPlatformSubAction(ctx, sa, st)
+
 	case "set_var":
 		key := strings.TrimSpace(e.interpolate(sa.Key, st))
 		var val string
@@ -425,6 +428,102 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		if err == nil && !cont {
 			st.broken = true
 		}
+	}
+}
+
+func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActionDef, st *execState) {
+	fail := func(msg string) {
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		st.args["platformActionError"] = msg
+		st.broken = true
+		if e.bridge.Logf != nil {
+			e.bridge.Logf("Platform action failed (stopping action): %s", msg)
+		}
+	}
+
+	if e.bridge.PlatformAction == nil {
+		fail("platform action bridge unavailable")
+		return
+	}
+
+	plat := strings.ToLower(strings.TrimSpace(e.interpolate(sa.Platform, st)))
+	if plat == "" {
+		plat = strings.ToLower(strings.TrimSpace(st.platform))
+	}
+	if plat == "" {
+		plat = "twitch"
+	}
+	op := strings.ToLower(strings.TrimSpace(e.interpolate(sa.Operation, st)))
+	if op == "" {
+		fail("platform action operation is required")
+		return
+	}
+
+	target := strings.TrimSpace(e.interpolate(sa.Target, st))
+	if op == "shoutout" && target == "" {
+		target = strings.TrimSpace(st.args["targetUser"])
+		if target == "" {
+			target = strings.TrimSpace(st.args["arg0"])
+		}
+	}
+	target = strings.TrimSpace(strings.TrimPrefix(target, "@"))
+
+	text := strings.TrimSpace(e.interpolate(sa.Text, st))
+	category := strings.TrimSpace(e.interpolate(sa.ChannelCategory, st))
+	var tags []string
+	for _, rawTag := range sa.ChannelTags {
+		if cleanTag := strings.TrimSpace(e.interpolate(rawTag, st)); cleanTag != "" {
+			tags = append(tags, cleanTag)
+		}
+	}
+
+	switch op {
+	case "shoutout":
+		if target == "" {
+			fail("shoutout target username is required")
+			return
+		}
+	case "update_channel_info":
+		if text == "" && category == "" && len(tags) == 0 {
+			fail("update channel info requires a title, category, or at least one tag")
+			return
+		}
+	}
+
+	res, err := e.bridge.PlatformAction(ctx, PlatformActionRequest{
+		Platform:  plat,
+		Operation: op,
+		Target:    target,
+		Text:      text,
+		SendAs:    sa.SendAs,
+		Category:  category,
+		Tags:      tags,
+	})
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+
+	if st.args == nil {
+		st.args = make(map[string]string)
+	}
+	delete(st.args, "platformActionError")
+	if res.ClipURL != "" {
+		st.args["clipUrl"] = res.ClipURL
+		if saveKey := strings.TrimSpace(sa.SaveVar); saveKey != "" {
+			st.args[saveKey] = res.ClipURL
+			if e.store != nil {
+				_ = e.store.SetGlobalVar(saveKey, "string", res.ClipURL, true)
+			}
+		}
+	}
+	if res.ResolvedUser != "" {
+		st.args["shoutoutUser"] = res.ResolvedUser
+	}
+	if res.ResolvedID != "" {
+		st.args["shoutoutUserId"] = res.ResolvedID
 	}
 }
 
