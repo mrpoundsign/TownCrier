@@ -151,6 +151,7 @@ var botVarScopeOptions = []botOption{
 	{Key: "session", Label: "Session (Current Stream)"},
 	{Key: "action", Label: "Per-Action (Current Run)"},
 	{Key: "user_persistent", Label: "Per-User (Saved)"},
+	{Key: "arg", Label: "Argument (Current Run)"},
 }
 
 var botGlobalVarScopeOptions = botVarScopeOptions[:2]
@@ -163,9 +164,17 @@ func canonicalBotVarScope(scope string) string {
 		return "action"
 	case "user", "user_persistent":
 		return "user_persistent"
+	case "arg", "argument":
+		return "arg"
 	default:
 		return "global_persistent"
 	}
+}
+
+var botSetVarModeOptions = []botOption{
+	{Key: "direct", Label: "Direct Value"},
+	{Key: "regex_extract", Label: "Regex Extract (Match → Output)"},
+	{Key: "regex_replace", Label: "Regex Replace (Pattern → Output)"},
 }
 
 var botVarKindOptions = []botOption{

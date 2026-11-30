@@ -1212,3 +1212,65 @@ func TestBotConditionEditorCaseInsensitiveOption(t *testing.T) {
 	sumCS := view.summarizeSubAction(config.DefaultBotAutomationConfig(), out)
 	require.Equal(t, `If "%arg0%" Does Not Equal (case-sensitive) "GZClayground"`, sumCS)
 }
+
+func TestBotSetVarEditorRegexAndArgScope(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Set Variable Regex Test")
+	defer win.Close()
+
+	cfg := config.DefaultBotAutomationConfig()
+	sa := config.BotSubActionDef{
+		ID:           "sv-1",
+		Kind:         "set_var",
+		Enabled:      true,
+		Scope:        "arg",
+		Key:          "arg0",
+		Value:        "%arg0%",
+		ValueMode:    "regex_extract",
+		RegexPattern: `^@?gzclayground$`,
+		RegexOutput:  "GZClayground",
+	}
+
+	ed := newBotSetVarEditor(win, cfg, &config.BotActionDef{ID: "act-1", Name: "Shoutout"}, sa, BotTemplateVars(), nil)
+	require.Equal(t, "Argument (Current Run)", ed.scopeSelect.Selected)
+	require.Equal(t, "arg0", ed.argKeyEntry.Text)
+	require.Equal(t, "Regex Extract (Match → Output)", ed.modeSelect.Selected)
+	require.True(t, ed.caseInsensitiveChk.Checked)
+
+	win.SetContent(container.NewPadded(ed.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 440))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(ed.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_3_setvar_regex.png")
+
+	ed.caseInsensitiveChk.SetChecked(false)
+	out := config.BotSubActionDef{Kind: "set_var"}
+	ed.ApplyTo(&out)
+	require.Equal(t, "arg", out.Scope)
+	require.Equal(t, "arg0", out.Key)
+	require.Equal(t, "regex_extract", out.ValueMode)
+	require.Equal(t, `^@?gzclayground$`, out.RegexPattern)
+	require.Equal(t, "GZClayground", out.RegexOutput)
+	require.NotNil(t, out.CaseInsensitive)
+	require.False(t, *out.CaseInsensitive)
+
+	view := NewBotTabView(win, nil, nil)
+	sum := view.summarizeSubAction(cfg, out)
+	require.Equal(t, `Set Var (Argument): arg0 = regex extract /^@?gzclayground$/ -> "GZClayground" on "%arg0%"`, sum)
+
+	// Switching to Direct Value clears regex fields on ApplyTo.
+	ed.modeSelect.SetSelected(botOptionLabel(botSetVarModeOptions, "direct"))
+	ed.valEntry.SetText("custom")
+	outDirect := config.BotSubActionDef{Kind: "set_var"}
+	ed.ApplyTo(&outDirect)
+	require.Empty(t, outDirect.ValueMode)
+	require.Empty(t, outDirect.RegexPattern)
+	require.Empty(t, outDirect.RegexOutput)
+	require.Nil(t, outDirect.CaseInsensitive)
+	require.Equal(t, `Set Var (Argument): arg0 = "custom"`, view.summarizeSubAction(cfg, outDirect))
+}

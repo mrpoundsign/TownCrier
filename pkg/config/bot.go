@@ -158,12 +158,15 @@ type BotSubActionDef struct {
 	RedemptionID     string `json:"redemption_id,omitempty"`
 
 	// Variables
-	Scope   string  `json:"scope,omitempty"`
-	Key     string  `json:"key,omitempty"`
-	VarKind string  `json:"var_kind,omitempty"`
-	Value   string  `json:"value,omitempty"`
-	Delta   float64 `json:"delta,omitempty"`
-	Delete  bool    `json:"delete,omitempty"`
+	Scope        string  `json:"scope,omitempty"`
+	Key          string  `json:"key,omitempty"`
+	VarKind      string  `json:"var_kind,omitempty"`
+	Value        string  `json:"value,omitempty"`
+	ValueMode    string  `json:"value_mode,omitempty"`    // "", "direct", "regex_extract", "regex_replace"
+	RegexPattern string  `json:"regex_pattern,omitempty"` // Go RE2 pattern for regex_extract / regex_replace
+	RegexOutput  string  `json:"regex_output,omitempty"`  // output/replacement template ($1, ${name}, or literal)
+	Delta        float64 `json:"delta,omitempty"`
+	Delete       bool    `json:"delete,omitempty"`
 
 	// Flow control & timing
 	LHS             string            `json:"lhs,omitempty"`

@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -203,9 +204,32 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 
 	case "set_var":
 		key := strings.TrimSpace(e.interpolate(sa.Key, st))
-		val := e.interpolate(sa.Value, st)
+		var val string
+		if !sa.Delete {
+			var ok bool
+			val, ok = e.evaluateSetVarValue(sa, st)
+			if !ok {
+				return
+			}
+		}
 		scope := strings.ToLower(strings.TrimSpace(sa.Scope))
 		switch scope {
+		case "arg", "argument":
+			if key == "" {
+				return
+			}
+			if st.args == nil {
+				st.args = make(map[string]string)
+			}
+			canon := key
+			if existing, ok := resolveActionVarKey(st.args, key); ok {
+				canon = existing
+			}
+			if sa.Delete {
+				delete(st.args, canon)
+			} else {
+				st.args[canon] = val
+			}
 		case "action", "local", "per_action":
 			if canon, ok := resolveActionVarKey(st.actionVars, key); ok {
 				if sa.Delete {
@@ -603,6 +627,51 @@ func transformFieldsFromConfig(t *config.BotOBSTransform) map[string]any {
 		fields["cropBottom"] = *t.CropBottom
 	}
 	return fields
+}
+
+func (e *Engine) evaluateSetVarValue(sa config.BotSubActionDef, st *execState) (string, bool) {
+	rawVal := e.interpolate(sa.Value, st)
+	mode := strings.ToLower(strings.TrimSpace(sa.ValueMode))
+	switch mode {
+	case "", "direct":
+		return rawVal, true
+	case "regex_replace", "regex_extract":
+		pat := strings.TrimSpace(sa.RegexPattern)
+		if pat == "" {
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("Set Variable (%s) skipped: empty regex pattern", mode)
+			}
+			return "", false
+		}
+		if sa.IsCaseInsensitive() && !strings.HasPrefix(pat, "(?i)") && !strings.HasPrefix(pat, "(?-i)") {
+			pat = "(?i)" + pat
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("Set Variable (%s) invalid regex %q: %v", mode, sa.RegexPattern, err)
+			}
+			return "", false
+		}
+		outTmpl := e.interpolate(sa.RegexOutput, st)
+		if mode == "regex_replace" {
+			return re.ReplaceAllString(rawVal, outTmpl), true
+		}
+		idx := re.FindStringSubmatchIndex(rawVal)
+		if idx == nil {
+			return "", false
+		}
+		if outTmpl == "" {
+			if re.NumSubexp() > 0 {
+				outTmpl = "$1"
+			} else {
+				outTmpl = "$0"
+			}
+		}
+		return string(re.ExpandString(nil, outTmpl, rawVal, idx)), true
+	default:
+		return rawVal, true
+	}
 }
 
 func resolveActionVarKey(m map[string]string, key string) (string, bool) {

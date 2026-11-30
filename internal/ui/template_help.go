@@ -569,6 +569,7 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%message%", Desc: "Full chat message text"},
 		{Var: "%rawInput%", Desc: "Arguments after the !command or voice phrase"},
 		{Var: "%arg0%", Desc: "First space-separated argument word (%arg1%, %arg2%...)"},
+		{Var: "%targetUser%", Desc: "First command argument with leading @ stripped, or event recipient"},
 		{Var: "%command%", Desc: "Matched !command trigger"},
 		{Var: "%transcript%", Desc: "Matched Whisper voice transcript"},
 		{Var: "%voicePhrase%", Desc: "Configured Whisper voice command phrase"},
@@ -591,6 +592,7 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%user.<key>%", Desc: "Per-user variable lookup (replace <key> with variable name)"},
 		{Var: "%httpStatus%", Desc: "Status code from the last HTTP Request step"},
 		{Var: "%httpResponse%", Desc: "Response body from the last HTTP Request step"},
+		{Var: "%clipUrl%", Desc: "URL returned by the last Create Twitch Clip platform action"},
 		{Var: "%random(1,100)%", Desc: "Random integer between min and max inclusive"},
 		{Var: "%pick(a,b,c)%", Desc: "Randomly pick one comma-separated option"},
 	}

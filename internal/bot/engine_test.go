@@ -1052,3 +1052,116 @@ func TestEvalConditionCaseSensitivityAndNeqConsistency(t *testing.T) {
 	require.Equal(t, []string{"ci-match", "cs-eq"}, sent)
 	mu.Unlock()
 }
+
+func TestSetVarArgumentScopeAndRegexTransforms(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	f := false
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-normalize-user",
+			Name:    "Normalize User Arg",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				// 1. Strip @ via regex_extract ($1)
+				{
+					ID:           "sv-1",
+					Kind:         "set_var",
+					Enabled:      true,
+					Scope:        "arg",
+					Key:          "arg0",
+					Value:        "%arg0%",
+					ValueMode:    "regex_extract",
+					RegexPattern: `^@?([A-Za-z0-9_]+)$`,
+					RegexOutput:  "$1",
+				},
+				// 2. Canonicalize known creator casing via regex_extract literal output (case-insensitive default)
+				{
+					ID:           "sv-2",
+					Kind:         "set_var",
+					Enabled:      true,
+					Scope:        "arg",
+					Key:          "arg0",
+					Value:        "%arg0%",
+					ValueMode:    "regex_extract",
+					RegexPattern: `^gzclayground$`,
+					RegexOutput:  "GZClayground",
+				},
+				// 3. Extract named capture into targetUser
+				{
+					ID:           "sv-3",
+					Kind:         "set_var",
+					Enabled:      true,
+					Scope:        "arg",
+					Key:          "targetUser",
+					Value:        "%arg0%",
+					ValueMode:    "regex_extract",
+					RegexPattern: `^(?P<handle>[A-Za-z0-9_]+)$`,
+					RegexOutput:  "${handle}",
+				},
+				// 4. Case-sensitive regex_replace only replaces lowercase prefix "other"
+				{
+					ID:              "sv-4",
+					Kind:            "set_var",
+					Enabled:         true,
+					Scope:           "arg",
+					Key:             "tag",
+					Value:           "GZClayground",
+					ValueMode:       "regex_replace",
+					RegexPattern:    `gz`,
+					RegexOutput:     "XX",
+					CaseInsensitive: &f,
+				},
+				// 5. Invalid regex does not crash and leaves existing value intact
+				{
+					ID:           "sv-5",
+					Kind:         "set_var",
+					Enabled:      true,
+					Scope:        "arg",
+					Key:          "arg0",
+					Value:        "%arg0%",
+					ValueMode:    "regex_extract",
+					RegexPattern: `[unclosed`,
+					RegexOutput:  "broken",
+				},
+				// 6. Send chat sees updated %arg0%, %targetUser%, and %tag%
+				{
+					ID:       "sv-6",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "https://twitch.tv/%arg0% (%targetUser% | %tag%)",
+				},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var sent []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			sent = append(sent, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// @GZclayground -> GZClayground
+	require.NoError(t, eng.RunActionByID("act-normalize-user", map[string]string{"arg0": "@GZclayground"}, true))
+	// Non-matching user passes step 2 unchanged (step 1 still strips @)
+	require.NoError(t, eng.RunActionByID("act-normalize-user", map[string]string{"arg0": "@SomeOtherDev"}, true))
+
+	mu.Lock()
+	require.Equal(t, []string{
+		"https://twitch.tv/GZClayground (GZClayground | GZClayground)",
+		"https://twitch.tv/SomeOtherDev (SomeOtherDev | GZClayground)",
+	}, sent)
+	mu.Unlock()
+}

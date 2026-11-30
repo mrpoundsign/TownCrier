@@ -1494,6 +1494,8 @@ func cleanBotScopeLabel(scope string) string {
 		return "Per-Action"
 	case "user_persistent":
 		return "Per-User"
+	case "arg":
+		return "Argument"
 	default:
 		return "Global"
 	}
@@ -1529,7 +1531,14 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		}
 		return "Redemption: " + stLbl
 	case "set_var":
-		return fmt.Sprintf("Set Var (%s): %s = %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+		switch strings.ToLower(strings.TrimSpace(sa.ValueMode)) {
+		case "regex_extract":
+			return fmt.Sprintf("Set Var (%s): %s = regex extract /%s/ -> %q on %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.RegexPattern, sa.RegexOutput, sa.Value)
+		case "regex_replace":
+			return fmt.Sprintf("Set Var (%s): %s = regex replace /%s/ -> %q on %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.RegexPattern, sa.RegexOutput, sa.Value)
+		default:
+			return fmt.Sprintf("Set Var (%s): %s = %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+		}
 	case "inc_var":
 		return fmt.Sprintf("Inc Var (%s): %s += %g", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Delta)
 	case "if_else":
@@ -1906,9 +1915,13 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	botVars := BotTemplateVarsWithDeclared(cfg, curAction, v.botStore())
 	condPresets := declaredConditionPresets(cfg, curAction)
 
+	incScopeOpts := botVarScopeOptions[:4]
 	initScope := canonicalBotVarScope(cur.Scope)
-	scopeSelect := widget.NewSelect(botOptionLabels(botVarScopeOptions), nil)
-	scopeSelect.SetSelected(botOptionLabel(botVarScopeOptions, initScope))
+	if initScope == "arg" {
+		initScope = "global_persistent"
+	}
+	scopeSelect := widget.NewSelect(botOptionLabels(incScopeOpts), nil)
+	scopeSelect.SetSelected(botOptionLabel(incScopeOpts, initScope))
 
 	varKindSelect := widget.NewSelect(botOptionLabels(botVarKindOptions), nil)
 	varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, cur.VarKind))
@@ -1942,87 +1955,14 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			varKeyBox.Refresh()
 			return
 		}
-		var opts []string
-		varOptionToKey = make(map[string]string)
-		varKeyToKind = make(map[string]string)
-		keyToOpt := make(map[string]string)
-
-		switch scopeKey {
-		case "action":
-			for _, av := range curAction.Variables {
-				lbl := fmt.Sprintf("%s (%s)", av.Name, botOptionLabel(botVarKindOptions, av.Kind))
-				opts = append(opts, lbl)
-				varOptionToKey[lbl] = av.Name
-				varKeyToKind[av.Name] = av.Kind
-				keyToOpt[strings.ToLower(av.Name)] = lbl
-			}
-		case "session":
-			for _, dv := range cfg.Variables {
-				if strings.EqualFold(dv.Scope, "session") {
-					lbl := fmt.Sprintf("%s (%s)", dv.Name, botOptionLabel(botVarKindOptions, dv.Kind))
-					opts = append(opts, lbl)
-					varOptionToKey[lbl] = dv.Name
-					varKeyToKind[dv.Name] = dv.Kind
-					keyToOpt[strings.ToLower(dv.Name)] = lbl
-				}
-			}
-		default:
-			for _, dv := range cfg.Variables {
-				if !strings.EqualFold(dv.Scope, "session") {
-					lbl := fmt.Sprintf("%s (%s)", dv.Name, botOptionLabel(botVarKindOptions, dv.Kind))
-					opts = append(opts, lbl)
-					varOptionToKey[lbl] = dv.Name
-					varKeyToKind[dv.Name] = dv.Kind
-					keyToOpt[strings.ToLower(dv.Name)] = lbl
-				}
-			}
-		}
-
-		cleanPref := strings.TrimSpace(preferredKey)
-		if cleanPref != "" {
-			if _, exists := keyToOpt[strings.ToLower(cleanPref)]; !exists {
-				legacyLbl := cleanPref + " (Undeclared)"
-				opts = append(opts, legacyLbl)
-				varOptionToKey[legacyLbl] = cleanPref
-				keyToOpt[strings.ToLower(cleanPref)] = legacyLbl
-			}
-		}
-
-		syncingVarKey = true
-		varKeySelect.Options = opts
-		if len(opts) == 0 {
-			varKeySelect.ClearSelected()
-			varKeySelect.Disable()
-			if scopeKey == "action" {
-				varKeyHintLbl.SetText("No Per-Action variables declared yet. Click Edit on this Action to declare one.")
-			} else {
-				varKeyHintLbl.SetText("No variables declared for this scope yet. Declare one in Bot → Queues & Variables.")
-			}
-			varKeyHintLbl.Show()
-		} else {
-			varKeySelect.Enable()
-			if lbl, ok := keyToOpt[strings.ToLower(cleanPref)]; ok {
-				varKeySelect.SetSelected(lbl)
-			} else {
-				varKeySelect.SetSelected(opts[0])
-			}
-			varKeyHintLbl.Hide()
-		}
-		varKeySelect.Refresh()
-		syncingVarKey = false
-
-		if selKey, ok := varOptionToKey[varKeySelect.Selected]; ok {
-			if kind, hasKind := varKeyToKind[selKey]; hasKind && kind != "" {
-				varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, kind))
-			}
-		}
+		varOptionToKey, varKeyToKind = populateBotVarKeyChoices(cfg, curAction, scopeKey, preferredKey, varKeySelect, varKeyHintLbl, varKindSelect, &syncingVarKey)
 		varKeyBox.Objects = []fyne.CanvasObject{varKeySelect, varKeyHintLbl}
 		varKeyBox.Refresh()
 	}
 
 	syncVarKeyOptions(initScope, cur.Key)
 	scopeSelect.OnChanged = func(sel string) {
-		nextScope := botOptionKey(botVarScopeOptions, sel)
+		nextScope := botOptionKey(incScopeOpts, sel)
 		pref := strings.TrimSpace(cur.Key)
 		if k, ok := varOptionToKey[varKeySelect.Selected]; ok {
 			pref = k
@@ -2030,8 +1970,8 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		syncVarKeyOptions(nextScope, pref)
 	}
 
-	valEntry := widget.NewEntry()
-	valEntry.SetText(cur.Value)
+	setVarEditor := newBotSetVarEditor(v.window, cfg, curAction, cur, botVars, v.onStatus)
+
 	deltaEntry := widget.NewEntry()
 	if cur.Delta != 0 {
 		deltaEntry.SetText(strconv.FormatFloat(cur.Delta, 'f', -1, 64))
@@ -2187,12 +2127,9 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 				widget.NewFormItem("Redemption ID", withBotVarHelpVars(v.window, "Redemption ID", redemptionIDEntry, botVars, v.onStatus)),
 			)
 		case "set_var":
-			items = append(items,
-				widget.NewFormItem("Scope", scopeSelect),
-				widget.NewFormItem("Variable", varKeyBox),
-				widget.NewFormItem("Type", varKindSelect),
-				widget.NewFormItem("Value", withBotVarHelpVars(v.window, "Variable Value", valEntry, botVars, v.onStatus)),
-			)
+			detailsBox.Objects = []fyne.CanvasObject{setVarEditor.CanvasObject()}
+			detailsBox.Refresh()
+			return
 		case "inc_var":
 			items = append(items,
 				widget.NewFormItem("Scope", scopeSelect),
@@ -2311,14 +2248,17 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			cur.RewardID = ""
 			cur.RedemptionID = ""
 		}
-		cur.Scope = botOptionKey(botVarScopeOptions, scopeSelect.Selected)
+		cur.Scope = botOptionKey(incScopeOpts, scopeSelect.Selected)
 		if cur.Scope == "user_persistent" {
 			cur.Key = strings.TrimSpace(userKeyEntry.Text)
 		} else {
 			cur.Key = strings.TrimSpace(varOptionToKey[varKeySelect.Selected])
 		}
 		cur.VarKind = botOptionKey(botVarKindOptions, varKindSelect.Selected)
-		cur.Value = valEntry.Text
+		cur.Value = ""
+		cur.ValueMode = ""
+		cur.RegexPattern = ""
+		cur.RegexOutput = ""
 		cur.Delta, _ = strconv.ParseFloat(strings.TrimSpace(deltaEntry.Text), 64)
 		cur.DelayMs, _ = strconv.Atoi(strings.TrimSpace(delayEntry.Text))
 		cur.Method = httpMethodSelect.Selected
@@ -2326,11 +2266,16 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		cur.Body = httpBodyEntry.Text
 		cur.SaveVar = strings.TrimSpace(httpSaveVarEntry.Text)
 		cur.TargetActionID = targetMap[targetActSelect.Selected]
+		if cur.Kind == "set_var" {
+			setVarEditor.ApplyTo(&cur)
+		}
+		if cur.Kind != "if_else" && cur.Kind != "set_var" {
+			cur.CaseInsensitive = nil
+		}
 		if cur.Kind != "if_else" {
 			cur.LHS = ""
 			cur.Operator = ""
 			cur.RHS = ""
-			cur.CaseInsensitive = nil
 		}
 
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
@@ -3460,4 +3405,315 @@ func splitCommaTrim(raw string) []string {
 		}
 	}
 	return out
+}
+
+func populateBotVarKeyChoices(
+	cfg config.BotAutomationConfig,
+	curAction *config.BotActionDef,
+	scopeKey, preferredKey string,
+	varKeySelect *widget.Select,
+	varKeyHintLbl *widget.Label,
+	varKindSelect *widget.Select,
+	syncing *bool,
+) (varOptionToKey, varKeyToKind map[string]string) {
+	var opts []string
+	varOptionToKey = make(map[string]string)
+	varKeyToKind = make(map[string]string)
+	keyToOpt := make(map[string]string)
+
+	switch scopeKey {
+	case "action":
+		if curAction != nil {
+			for _, av := range curAction.Variables {
+				lbl := fmt.Sprintf("%s (%s)", av.Name, botOptionLabel(botVarKindOptions, av.Kind))
+				opts = append(opts, lbl)
+				varOptionToKey[lbl] = av.Name
+				varKeyToKind[av.Name] = av.Kind
+				keyToOpt[strings.ToLower(av.Name)] = lbl
+			}
+		}
+	case "session":
+		for _, dv := range cfg.Variables {
+			if strings.EqualFold(dv.Scope, "session") {
+				lbl := fmt.Sprintf("%s (%s)", dv.Name, botOptionLabel(botVarKindOptions, dv.Kind))
+				opts = append(opts, lbl)
+				varOptionToKey[lbl] = dv.Name
+				varKeyToKind[dv.Name] = dv.Kind
+				keyToOpt[strings.ToLower(dv.Name)] = lbl
+			}
+		}
+	default:
+		for _, dv := range cfg.Variables {
+			if !strings.EqualFold(dv.Scope, "session") {
+				lbl := fmt.Sprintf("%s (%s)", dv.Name, botOptionLabel(botVarKindOptions, dv.Kind))
+				opts = append(opts, lbl)
+				varOptionToKey[lbl] = dv.Name
+				varKeyToKind[dv.Name] = dv.Kind
+				keyToOpt[strings.ToLower(dv.Name)] = lbl
+			}
+		}
+	}
+
+	cleanPref := strings.TrimSpace(preferredKey)
+	if cleanPref != "" {
+		if _, exists := keyToOpt[strings.ToLower(cleanPref)]; !exists {
+			legacyLbl := cleanPref + " (Undeclared)"
+			opts = append(opts, legacyLbl)
+			varOptionToKey[legacyLbl] = cleanPref
+			keyToOpt[strings.ToLower(cleanPref)] = legacyLbl
+		}
+	}
+
+	*syncing = true
+	varKeySelect.Options = opts
+	if len(opts) == 0 {
+		varKeySelect.ClearSelected()
+		varKeySelect.Disable()
+		if scopeKey == "action" {
+			varKeyHintLbl.SetText("No Per-Action variables declared yet. Click Edit on this Action to declare one.")
+		} else {
+			varKeyHintLbl.SetText("No variables declared for this scope yet. Declare one in Bot → Queues & Variables.")
+		}
+		varKeyHintLbl.Show()
+	} else {
+		varKeySelect.Enable()
+		if lbl, ok := keyToOpt[strings.ToLower(cleanPref)]; ok {
+			varKeySelect.SetSelected(lbl)
+		} else {
+			varKeySelect.SetSelected(opts[0])
+		}
+		varKeyHintLbl.Hide()
+	}
+	varKeySelect.Refresh()
+	*syncing = false
+
+	if selKey, ok := varOptionToKey[varKeySelect.Selected]; ok {
+		if kind, hasKind := varKeyToKind[selKey]; hasKind && kind != "" && varKindSelect != nil {
+			varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, kind))
+		}
+	}
+	return varOptionToKey, varKeyToKind
+}
+
+type botSetVarEditor struct {
+	win       fyne.Window
+	cfg       config.BotAutomationConfig
+	curAction *config.BotActionDef
+	botVars   []TemplateVar
+	onStatus  func(string)
+
+	syncing        bool
+	varOptionToKey map[string]string
+	varKeyToKind   map[string]string
+
+	scopeSelect        *widget.Select
+	userKeyEntry       *widget.Entry
+	argKeyEntry        *widget.SelectEntry
+	varKeySelect       *widget.Select
+	varKeyHintLbl      *widget.Label
+	varKeyBox          *fyne.Container
+	varKindSelect      *widget.Select
+	modeSelect         *widget.Select
+	valEntry           *widget.Entry
+	regexPatternEntry  *widget.Entry
+	regexOutputEntry   *widget.Entry
+	caseInsensitiveChk *widget.Check
+	regexHintLbl       *widget.Label
+	root               *fyne.Container
+}
+
+func newBotSetVarEditor(
+	win fyne.Window,
+	cfg config.BotAutomationConfig,
+	curAction *config.BotActionDef,
+	cur config.BotSubActionDef,
+	botVars []TemplateVar,
+	onStatus func(string),
+) *botSetVarEditor {
+	if len(botVars) == 0 {
+		botVars = BotTemplateVars()
+	}
+	ed := &botSetVarEditor{
+		win:       win,
+		cfg:       cfg,
+		curAction: curAction,
+		botVars:   botVars,
+		onStatus:  onStatus,
+	}
+
+	initScope := canonicalBotVarScope(cur.Scope)
+	ed.scopeSelect = widget.NewSelect(botOptionLabels(botVarScopeOptions), nil)
+	ed.scopeSelect.SetSelected(botOptionLabel(botVarScopeOptions, initScope))
+
+	ed.varKindSelect = widget.NewSelect(botOptionLabels(botVarKindOptions), nil)
+	ed.varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, cur.VarKind))
+
+	ed.userKeyEntry = widget.NewEntry()
+	ed.userKeyEntry.SetPlaceHolder("Per-user variable name")
+	ed.userKeyEntry.SetText(cur.Key)
+
+	ed.argKeyEntry = widget.NewSelectEntry([]string{"arg0", "arg1", "arg2", "targetUser", "rawInput"})
+	ed.argKeyEntry.SetPlaceHolder("Argument name (e.g. arg0, targetUser)")
+	ed.argKeyEntry.SetText(cur.Key)
+
+	ed.varKeyHintLbl = widget.NewLabel("")
+	ed.varKeyHintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	ed.varKeyHintLbl.Wrapping = fyne.TextWrapWord
+
+	ed.varKeySelect = widget.NewSelect(nil, func(sel string) {
+		if ed.syncing {
+			return
+		}
+		if k, ok := ed.varOptionToKey[sel]; ok {
+			if kind, hasKind := ed.varKeyToKind[k]; hasKind && kind != "" {
+				ed.varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, kind))
+			}
+		}
+	})
+	ed.varKeyBox = container.NewVBox(ed.varKeySelect, ed.varKeyHintLbl)
+
+	ed.modeSelect = widget.NewSelect(botOptionLabels(botSetVarModeOptions), nil)
+	initMode := strings.ToLower(strings.TrimSpace(cur.ValueMode))
+	if initMode == "" {
+		initMode = "direct"
+	}
+	ed.modeSelect.SetSelected(botOptionLabel(botSetVarModeOptions, initMode))
+
+	ed.valEntry = widget.NewEntry()
+	ed.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
+	ed.valEntry.SetText(cur.Value)
+
+	ed.regexPatternEntry = widget.NewEntry()
+	ed.regexPatternEntry.SetPlaceHolder("e.g. ^@?([A-Za-z0-9_]+)$")
+	ed.regexPatternEntry.SetText(cur.RegexPattern)
+
+	ed.regexOutputEntry = widget.NewEntry()
+	ed.regexOutputEntry.SetPlaceHolder("e.g. $1, ${name}, or GZClayground (blank = $1/$0)")
+	ed.regexOutputEntry.SetText(cur.RegexOutput)
+
+	ed.caseInsensitiveChk = widget.NewCheck("Case Insensitive (ignore uppercase/lowercase)", nil)
+	ed.caseInsensitiveChk.SetChecked(cur.IsCaseInsensitive())
+
+	ed.regexHintLbl = widget.NewLabel("Regex Extract leaves the variable unchanged if no match is found; use $1/${name} for captures or a literal value to normalize.")
+	ed.regexHintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	ed.regexHintLbl.Wrapping = fyne.TextWrapWord
+
+	ed.root = container.NewVBox()
+	ed.syncScopeKey(initScope, cur.Key)
+	ed.rebuild()
+
+	ed.scopeSelect.OnChanged = func(sel string) {
+		nextScope := botOptionKey(botVarScopeOptions, sel)
+		pref := strings.TrimSpace(cur.Key)
+		switch {
+		case nextScope == "arg" && strings.TrimSpace(ed.argKeyEntry.Text) != "":
+			pref = strings.TrimSpace(ed.argKeyEntry.Text)
+		case nextScope == "user_persistent" && strings.TrimSpace(ed.userKeyEntry.Text) != "":
+			pref = strings.TrimSpace(ed.userKeyEntry.Text)
+		default:
+			if k, ok := ed.varOptionToKey[ed.varKeySelect.Selected]; ok {
+				pref = k
+			}
+		}
+		ed.syncScopeKey(nextScope, pref)
+		ed.rebuild()
+	}
+	ed.modeSelect.OnChanged = func(_ string) {
+		ed.rebuild()
+	}
+
+	return ed
+}
+
+func (e *botSetVarEditor) CanvasObject() fyne.CanvasObject {
+	return e.root
+}
+
+func (e *botSetVarEditor) syncScopeKey(scopeKey, preferredKey string) {
+	switch scopeKey {
+	case "arg":
+		if strings.TrimSpace(e.argKeyEntry.Text) == "" && strings.TrimSpace(preferredKey) != "" {
+			e.argKeyEntry.SetText(strings.TrimSpace(preferredKey))
+		}
+		e.varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, "string"))
+		e.varKindSelect.Disable()
+		e.varKeyBox.Objects = []fyne.CanvasObject{e.argKeyEntry}
+		e.varKeyBox.Refresh()
+	case "user_persistent":
+		e.varKindSelect.Enable()
+		e.varKeyBox.Objects = []fyne.CanvasObject{e.userKeyEntry}
+		e.varKeyBox.Refresh()
+	default:
+		e.varKindSelect.Enable()
+		e.varOptionToKey, e.varKeyToKind = populateBotVarKeyChoices(e.cfg, e.curAction, scopeKey, preferredKey, e.varKeySelect, e.varKeyHintLbl, e.varKindSelect, &e.syncing)
+		e.varKeyBox.Objects = []fyne.CanvasObject{e.varKeySelect, e.varKeyHintLbl}
+		e.varKeyBox.Refresh()
+	}
+}
+
+func (e *botSetVarEditor) rebuild() {
+	mode := botOptionKey(botSetVarModeOptions, e.modeSelect.Selected)
+	scope := botOptionKey(botVarScopeOptions, e.scopeSelect.Selected)
+	keyLabel := "Variable"
+	if scope == "arg" {
+		keyLabel = "Argument"
+	}
+
+	items := []*widget.FormItem{
+		widget.NewFormItem("Scope", e.scopeSelect),
+		widget.NewFormItem(keyLabel, e.varKeyBox),
+	}
+	if scope != "arg" {
+		items = append(items, widget.NewFormItem("Type", e.varKindSelect))
+	}
+	items = append(items, widget.NewFormItem("Value Mode", e.modeSelect))
+
+	if mode == "regex_extract" || mode == "regex_replace" {
+		items = append(items,
+			widget.NewFormItem("Source Value", withBotVarHelpVars(e.win, "Source Value", e.valEntry, e.botVars, e.onStatus)),
+			widget.NewFormItem("Regex Pattern", e.regexPatternEntry),
+			widget.NewFormItem("Output Template", withBotVarHelpVars(e.win, "Regex Output", e.regexOutputEntry, e.botVars, e.onStatus)),
+			widget.NewFormItem("Matching", e.caseInsensitiveChk),
+			widget.NewFormItem("", e.regexHintLbl),
+		)
+	} else {
+		items = append(items,
+			widget.NewFormItem("Value", withBotVarHelpVars(e.win, "Variable Value", e.valEntry, e.botVars, e.onStatus)),
+		)
+	}
+
+	e.root.Objects = []fyne.CanvasObject{widget.NewForm(items...)}
+	e.root.Refresh()
+}
+
+func (e *botSetVarEditor) ApplyTo(dst *config.BotSubActionDef) {
+	if dst == nil {
+		return
+	}
+	dst.Scope = botOptionKey(botVarScopeOptions, e.scopeSelect.Selected)
+	switch dst.Scope {
+	case "arg":
+		dst.Key = strings.TrimSpace(e.argKeyEntry.Text)
+		dst.VarKind = "string"
+	case "user_persistent":
+		dst.Key = strings.TrimSpace(e.userKeyEntry.Text)
+		dst.VarKind = botOptionKey(botVarKindOptions, e.varKindSelect.Selected)
+	default:
+		dst.Key = strings.TrimSpace(e.varOptionToKey[e.varKeySelect.Selected])
+		dst.VarKind = botOptionKey(botVarKindOptions, e.varKindSelect.Selected)
+	}
+	dst.Value = e.valEntry.Text
+	mode := botOptionKey(botSetVarModeOptions, e.modeSelect.Selected)
+	if mode == "regex_extract" || mode == "regex_replace" {
+		dst.ValueMode = mode
+		dst.RegexPattern = strings.TrimSpace(e.regexPatternEntry.Text)
+		dst.RegexOutput = e.regexOutputEntry.Text
+		ci := e.caseInsensitiveChk.Checked
+		dst.CaseInsensitive = &ci
+	} else {
+		dst.ValueMode = ""
+		dst.RegexPattern = ""
+		dst.RegexOutput = ""
+		dst.CaseInsensitive = nil
+	}
 }
