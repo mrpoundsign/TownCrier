@@ -1517,3 +1517,88 @@ func TestBotListVariablesEditorConditionAndWorkflow(t *testing.T) {
 	require.Equal(t, `Set Var (Session): shouted_out += unique "%user%"`, view.summarizeSubAction(cfg.Bot, outSet))
 	require.Equal(t, `Set Var (Session): shouted_out = [] (Clear List)`, view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{Kind: "set_var", Scope: "session", Key: "shouted_out", ValueMode: "list_clear"}))
 }
+
+func TestBotTabQueuesAndVarsLiveRefreshOnListMutation(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "shouted_out", Scope: "session", Kind: "list", DefaultValue: ""},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-add-so",
+			Name:    "Add Shoutout User",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:        "sa-add",
+					Kind:      "set_var",
+					Enabled:   true,
+					Scope:     "session",
+					Key:       "shouted_out",
+					VarKind:   "list",
+					ValueMode: "list_add_unique",
+					Value:     "%user%",
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("Live Refresh Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	tabs := view.Build().(*container.AppTabs)
+	tabs.SelectIndex(3) // Queues & Variables
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(960, 620))
+
+	varsText := func() string {
+		var parts []string
+		var walk func(o fyne.CanvasObject)
+		walk = func(o fyne.CanvasObject) {
+			switch x := o.(type) {
+			case *widget.Label:
+				parts = append(parts, x.Text)
+			case *canvas.Text:
+				parts = append(parts, x.Text)
+			case *container.ThemeOverride:
+				walk(x.Content)
+			case *fyne.Container:
+				for _, ch := range x.Objects {
+					walk(ch)
+				}
+			}
+		}
+		uiRenderMu.Lock()
+		walk(view.varsBox)
+		uiRenderMu.Unlock()
+		return strings.Join(parts, " | ")
+	}
+
+	require.Contains(t, varsText(), "Current: 0 items")
+
+	// Run action in background; Queues & Variables must update automatically without manual v.Refresh() or tab switch.
+	require.NoError(t, sess.BotEngine().RunActionByID("act-add-so", map[string]string{"user": "GZClayground"}, false))
+	require.Eventually(t, func() bool {
+		return strings.Contains(varsText(), "Current: 1 items: GZClayground")
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// Switching away and back to Queues & Variables also refreshes cleanly from store.
+	tabs.SelectIndex(1)
+	_, err := sess.BotEngine().Store().MutateGlobalListVar("shouted_out", "list_add_unique", "FriendTwo", true, true)
+	require.NoError(t, err)
+	tabs.SelectIndex(3)
+	require.Eventually(t, func() bool {
+		return strings.Contains(varsText(), "Current: 2 items: GZClayground, FriendTwo")
+	}, 2*time.Second, 20*time.Millisecond)
+}

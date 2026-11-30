@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -47,9 +48,12 @@ type BotTabView struct {
 	actionsCard       *SectionCard
 	timersBox    *fyne.Container
 	voiceCmdsBox *fyne.Container
-	queuesBox    *fyne.Container
-	varsBox      *fyne.Container
-	groupsBox    *fyne.Container
+	queuesBox          *fyne.Container
+	varsBox            *fyne.Container
+	groupsBox          *fyne.Container
+	queuesTabItem      *container.TabItem
+	queuesTabActive    atomic.Bool
+	varsRefreshPending atomic.Bool
 
 	voiceWakeWordEntry     *ScrollPassEntry
 	voiceWakeWindowSelect  *widget.Select
@@ -150,13 +154,21 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 	v.obsStatusDot = newStatusDotIcon(resStatusDotSlate)
 	v.obsStatusLbl = widget.NewLabelWithStyle("OBS Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
+	v.queuesTabItem = container.NewTabItemWithIcon("Queues & Variables", theme.StorageIcon(), v.buildQueuesAndVarsTab())
 	subTabs := container.NewAppTabs(
 		container.NewTabItemWithIcon("Commands & Voice", theme.MailReplyAllIcon(), v.buildCommandsAndVoiceTab()),
 		container.NewTabItemWithIcon("Actions & Sub-Actions", theme.MediaPlayIcon(), v.buildActionsTab()),
 		container.NewTabItemWithIcon("Triggers & Timers", theme.HistoryIcon(), v.buildTriggersAndTimersTab()),
-		container.NewTabItemWithIcon("Queues & Variables", theme.StorageIcon(), v.buildQueuesAndVarsTab()),
+		v.queuesTabItem,
 		container.NewTabItemWithIcon("OBS Studio", theme.ComputerIcon(), v.buildOBSTab()),
 	)
+	subTabs.OnSelected = func(item *container.TabItem) {
+		active := item == v.queuesTabItem
+		v.queuesTabActive.Store(active)
+		if active {
+			v.refreshQueuesAndVars(v.currentConfig().Bot)
+		}
+	}
 
 	if v.session != nil {
 		v.session.SetOnOBSStatus(func(st obs.ClientStatus) {
@@ -175,7 +187,26 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 	}
 
 	v.Refresh()
+	if st := v.botStore(); st != nil {
+		st.SetOnChange(v.scheduleQueuesAndVarsRefresh)
+	}
 	return subTabs
+}
+
+func (v *BotTabView) scheduleQueuesAndVarsRefresh() {
+	if !v.queuesTabActive.Load() {
+		return
+	}
+	if !v.varsRefreshPending.CompareAndSwap(false, true) {
+		return
+	}
+	fyne.Do(func() {
+		v.varsRefreshPending.Store(false)
+		if v.varsBox == nil || !v.queuesTabActive.Load() {
+			return
+		}
+		v.refreshQueuesAndVars(v.currentConfig().Bot)
+	})
 }
 
 // Refresh reloads all Bot Automation lists and status labels from Session.
@@ -2933,6 +2964,9 @@ func (v *BotTabView) botStore() *bot.Store {
 }
 
 func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
+	uiRenderMu.Lock()
+	defer uiRenderMu.Unlock()
+
 	if v.queuesBox != nil {
 		statsByID := make(map[string]bot.QueueStat)
 		if v.session != nil && v.session.BotEngine() != nil {

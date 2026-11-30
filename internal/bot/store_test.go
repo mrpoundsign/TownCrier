@@ -139,3 +139,43 @@ func TestStoreListMutationsAndConcurrency(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, config.ParseBotList(sv.Value), 5)
 }
+
+func TestStoreOnChangeCallback(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	var mu sync.Mutex
+	var calls int
+	var lastVal string
+	st.SetOnChange(func() {
+		// Verify callback runs outside Store.mu so reading the store does not deadlock.
+		v, _ := st.GetGlobalVar("shouted_out", true)
+		mu.Lock()
+		calls++
+		lastVal = v.Value
+		mu.Unlock()
+	})
+
+	require.NoError(t, st.SetGlobalVar("vip", "string", "ok", false))
+	_, err = st.MutateGlobalListVar("shouted_out", "list_add_unique", "alice", true, true)
+	require.NoError(t, err)
+	_, err = st.IncrementGlobalVar("counter", 1, true)
+	require.NoError(t, err)
+	require.NoError(t, st.SetUserVar("twitch", "u1", "notes", "string", "hi"))
+	_, err = st.MutateUserListVar("twitch", "u1", "tags", "list_add_unique", "vip", true)
+	require.NoError(t, err)
+	st.ClearEphemeralVars()
+
+	mu.Lock()
+	require.Equal(t, 6, calls)
+	require.Empty(t, lastVal)
+	mu.Unlock()
+
+	// After Close(), no further notifications are delivered.
+	require.NoError(t, st.Close())
+	st.ClearEphemeralVars()
+	mu.Lock()
+	require.Equal(t, 6, calls)
+	mu.Unlock()
+}
