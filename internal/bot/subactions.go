@@ -294,7 +294,7 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		lhs := e.interpolate(sa.LHS, st)
 		rhs := e.interpolate(sa.RHS, st)
 		branch := sa.ElseSubActions
-		if evalCondition(lhs, sa.Operator, rhs) {
+		if evalCondition(lhs, sa.Operator, rhs, sa.IsCaseInsensitive()) {
 			branch = sa.ThenSubActions
 		}
 		for _, child := range branch {
@@ -636,12 +636,18 @@ func formatActionIncNumber(val float64, kind string, delta float64) string {
 	return strconv.FormatFloat(val, 'f', -1, 64)
 }
 
-func evalCondition(lhs, op, rhs string) bool {
+func evalCondition(lhs, op, rhs string, caseInsensitive bool) bool {
 	switch strings.ToLower(strings.TrimSpace(op)) {
 	case "neq", "!=":
+		if caseInsensitive {
+			return !strings.EqualFold(lhs, rhs)
+		}
 		return lhs != rhs
 	case "contains":
-		return strings.Contains(strings.ToLower(lhs), strings.ToLower(rhs))
+		if caseInsensitive {
+			return strings.Contains(strings.ToLower(lhs), strings.ToLower(rhs))
+		}
+		return strings.Contains(lhs, rhs)
 	case "empty":
 		return strings.TrimSpace(lhs) == ""
 	case "not_empty":
@@ -663,7 +669,10 @@ func evalCondition(lhs, op, rhs string) bool {
 			return lf <= rf
 		}
 	default: // "eq", "=="
-		return strings.EqualFold(lhs, rhs)
+		if caseInsensitive {
+			return strings.EqualFold(lhs, rhs)
+		}
+		return lhs == rhs
 	}
 	return false
 }

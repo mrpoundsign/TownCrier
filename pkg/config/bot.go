@@ -166,13 +166,14 @@ type BotSubActionDef struct {
 	Delete  bool    `json:"delete,omitempty"`
 
 	// Flow control & timing
-	LHS            string            `json:"lhs,omitempty"`
-	Operator       string            `json:"operator,omitempty"`
-	RHS            string            `json:"rhs,omitempty"`
-	ThenSubActions []BotSubActionDef `json:"then_sub_actions,omitempty"`
-	ElseSubActions []BotSubActionDef `json:"else_sub_actions,omitempty"`
-	DelayMs        int               `json:"delay_ms,omitempty"`
-	TargetActionID string            `json:"target_action_id,omitempty"`
+	LHS             string            `json:"lhs,omitempty"`
+	Operator        string            `json:"operator,omitempty"`
+	RHS             string            `json:"rhs,omitempty"`
+	CaseInsensitive *bool             `json:"case_insensitive,omitempty"`
+	ThenSubActions  []BotSubActionDef `json:"then_sub_actions,omitempty"`
+	ElseSubActions  []BotSubActionDef `json:"else_sub_actions,omitempty"`
+	DelayMs         int               `json:"delay_ms,omitempty"`
+	TargetActionID  string            `json:"target_action_id,omitempty"`
 
 	// HTTP request
 	Method  string            `json:"method,omitempty"`
@@ -334,6 +335,22 @@ func normalizeBotVariables(vars []BotVariableDef, actionOnly bool) []BotVariable
 	return out
 }
 
+// IsCaseInsensitive reports whether text comparisons or regex transforms ignore case (defaults to true).
+func (s BotSubActionDef) IsCaseInsensitive() bool {
+	if s.CaseInsensitive == nil {
+		return true
+	}
+	return *s.CaseInsensitive
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 func cloneFloat64Ptr(p *float64) *float64 {
 	if p == nil {
 		return nil
@@ -376,6 +393,7 @@ func cloneSubActions(src []BotSubActionDef) []BotSubActionDef {
 			maps.Copy(p, s.Params)
 			out[i].Params = p
 		}
+		out[i].CaseInsensitive = cloneBoolPtr(s.CaseInsensitive)
 		out[i].OBSTransform = cloneOBSTransform(s.OBSTransform)
 		out[i].ThenSubActions = cloneSubActions(s.ThenSubActions)
 		out[i].ElseSubActions = cloneSubActions(s.ElseSubActions)

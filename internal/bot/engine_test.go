@@ -972,3 +972,83 @@ func TestOBSEventTriggersMuteFilteringAndVoiceSubtitlesSubAction(t *testing.T) {
 		return ok && v.Value == "mic/aux|true|muted|true"
 	}, 2*time.Second, 20*time.Millisecond)
 }
+
+func TestEvalConditionCaseSensitivityAndNeqConsistency(t *testing.T) {
+	// Default (caseInsensitive=true)
+	require.True(t, evalCondition("GZClayground", "eq", "gzclayground", true))
+	require.False(t, evalCondition("GZClayground", "neq", "gzclayground", true))
+	require.True(t, evalCondition("Hello World", "contains", "world", true))
+	require.False(t, evalCondition("Alice", "eq", "Bob", true))
+	require.True(t, evalCondition("Alice", "neq", "Bob", true))
+
+	// Explicit case-sensitive (caseInsensitive=false)
+	require.False(t, evalCondition("GZClayground", "eq", "gzclayground", false))
+	require.True(t, evalCondition("GZClayground", "neq", "gzclayground", false))
+	require.True(t, evalCondition("GZClayground", "eq", "GZClayground", false))
+	require.False(t, evalCondition("GZClayground", "neq", "GZClayground", false))
+	require.False(t, evalCondition("Hello World", "contains", "world", false))
+	require.True(t, evalCondition("Hello World", "contains", "World", false))
+
+	// End-to-end execution honoring BotSubActionDef.CaseInsensitive nil (default true) vs false
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	f := false
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-cond",
+			Name:    "Condition Case Test",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "c1",
+					Kind:           "if_else",
+					Enabled:        true,
+					LHS:            "%arg0%",
+					Operator:       "eq",
+					RHS:            "GZClayground",
+					ThenSubActions: []config.BotSubActionDef{{ID: "t1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "ci-match"}},
+					ElseSubActions: []config.BotSubActionDef{{ID: "e1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "ci-miss"}},
+				},
+				{
+					ID:              "c2",
+					Kind:            "if_else",
+					Enabled:         true,
+					LHS:             "%arg0%",
+					Operator:        "neq",
+					RHS:             "GZClayground",
+					CaseInsensitive: &f,
+					ThenSubActions:  []config.BotSubActionDef{{ID: "t2", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "cs-neq"}},
+					ElseSubActions:  []config.BotSubActionDef{{ID: "e2", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "cs-eq"}},
+				},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var sent []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			sent = append(sent, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	require.NoError(t, eng.RunActionByID("act-cond", map[string]string{"arg0": "gzclayground"}, true))
+	mu.Lock()
+	require.Equal(t, []string{"ci-match", "cs-neq"}, sent)
+	sent = nil
+	mu.Unlock()
+
+	require.NoError(t, eng.RunActionByID("act-cond", map[string]string{"arg0": "GZClayground"}, true))
+	mu.Lock()
+	require.Equal(t, []string{"ci-match", "cs-eq"}, sent)
+	mu.Unlock()
+}

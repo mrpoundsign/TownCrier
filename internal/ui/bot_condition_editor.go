@@ -47,11 +47,12 @@ type botConditionEditor struct {
 	idToAct   map[string]string
 	actLabels []string
 
-	lhsEntry      *widget.SelectEntry
-	opSelect      *widget.Select
-	rhsEntry      *widget.SelectEntry
-	rhsRefreshBtn *widget.Button
-	rhsHintLbl    *widget.Label
+	lhsEntry         *widget.SelectEntry
+	opSelect         *widget.Select
+	rhsEntry         *widget.SelectEntry
+	caseInsensitiveChk *widget.Check
+	rhsRefreshBtn    *widget.Button
+	rhsHintLbl       *widget.Label
 
 	thenBranch *conditionBranchUI
 	elseBranch *conditionBranchUI
@@ -127,6 +128,9 @@ func (e *botConditionEditor) initWidgets(cur config.BotSubActionDef) {
 	e.rhsHintLbl.TextStyle = fyne.TextStyle{Italic: true}
 	e.rhsHintLbl.Wrapping = fyne.TextWrapWord
 
+	e.caseInsensitiveChk = widget.NewCheck("Case Insensitive (ignore uppercase/lowercase)", nil)
+	e.caseInsensitiveChk.SetChecked(cur.IsCaseInsensitive())
+
 	e.lhsEntry.OnChanged = func(val string) {
 		if e.syncing {
 			return
@@ -139,17 +143,21 @@ func (e *botConditionEditor) initWidgets(cur config.BotSubActionDef) {
 		e.syncRightValueOptions(false)
 	}
 
-	e.opSelect.OnChanged = func(sel string) {
+	syncOpControls := func(sel string) {
 		opKey := botOptionKey(botConditionOperatorOptions, sel)
 		if opKey == "empty" || opKey == "not_empty" {
 			e.rhsEntry.Disable()
 		} else {
 			e.rhsEntry.Enable()
 		}
+		if isTextConditionOp(opKey) {
+			e.caseInsensitiveChk.Enable()
+		} else {
+			e.caseInsensitiveChk.Disable()
+		}
 	}
-	if opKey := botOptionKey(botConditionOperatorOptions, e.opSelect.Selected); opKey == "empty" || opKey == "not_empty" {
-		e.rhsEntry.Disable()
-	}
+	e.opSelect.OnChanged = syncOpControls
+	syncOpControls(e.opSelect.Selected)
 
 	e.thenBranch = e.buildBranchUI(cur.ThenSubActions)
 	e.elseBranch = e.buildBranchUI(cur.ElseSubActions)
@@ -163,6 +171,7 @@ func (e *botConditionEditor) initWidgets(cur config.BotSubActionDef) {
 		widget.NewFormItem("Operator", e.opSelect),
 		widget.NewFormItem("Right Value", rhsRow),
 		widget.NewFormItem("", e.rhsHintLbl),
+		widget.NewFormItem("Matching", e.caseInsensitiveChk),
 		widget.NewFormItem("If True (Then)", e.thenBranch.modeSelect),
 		widget.NewFormItem("Then Action", e.thenBranch.actionRow),
 		widget.NewFormItem("If False (Else)", e.elseBranch.modeSelect),
@@ -310,8 +319,19 @@ func (e *botConditionEditor) ApplyTo(dst *config.BotSubActionDef) {
 	} else {
 		dst.RHS = e.rhsEntry.Text
 	}
+	ci := e.caseInsensitiveChk.Checked
+	dst.CaseInsensitive = &ci
 	dst.ThenSubActions = e.encodeBranch(e.thenBranch)
 	dst.ElseSubActions = e.encodeBranch(e.elseBranch)
+}
+
+func isTextConditionOp(opKey string) bool {
+	switch strings.ToLower(strings.TrimSpace(opKey)) {
+	case "", "eq", "==", "neq", "!=", "contains":
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *botConditionEditor) encodeBranch(b *conditionBranchUI) []config.BotSubActionDef {

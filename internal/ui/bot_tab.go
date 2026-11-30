@@ -1533,7 +1533,11 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 	case "inc_var":
 		return fmt.Sprintf("Inc Var (%s): %s += %g", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Delta)
 	case "if_else":
-		base := fmt.Sprintf("If %q %s %q", sa.LHS, botOptionLabel(botConditionOperatorOptions, sa.Operator), sa.RHS)
+		opLabel := botOptionLabel(botConditionOperatorOptions, sa.Operator)
+		if isTextConditionOp(sa.Operator) && !sa.IsCaseInsensitive() {
+			opLabel += " (case-sensitive)"
+		}
+		base := fmt.Sprintf("If %q %s %q", sa.LHS, opLabel, sa.RHS)
 		if len(sa.ThenSubActions) == 0 && len(sa.ElseSubActions) == 0 {
 			return base
 		}
@@ -2326,6 +2330,7 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			cur.LHS = ""
 			cur.Operator = ""
 			cur.RHS = ""
+			cur.CaseInsensitive = nil
 		}
 
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {

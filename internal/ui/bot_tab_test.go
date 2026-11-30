@@ -1163,3 +1163,52 @@ func TestBotTabLongSubActionWrapsWithoutOverlap(t *testing.T) {
 
 	captureBotTabShotPNG(t, win, "shot_1_actions_wrap.png")
 }
+
+func TestBotConditionEditorCaseInsensitiveOption(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Condition Case Sensitivity Test")
+	defer win.Close()
+
+	// Default (nil CaseInsensitive) -> checkbox starts checked.
+	sa := config.BotSubActionDef{
+		ID:       "cond-1",
+		Kind:     "if_else",
+		Enabled:  true,
+		LHS:      "%arg0%",
+		Operator: "eq",
+		RHS:      "GZClayground",
+	}
+	ed := newBotConditionEditor(win, nil, sa, []string{"Welcome Shoutout"}, map[string]string{"Welcome Shoutout": "act-1"}, map[string]string{"act-1": "Welcome Shoutout"}, nil, nil, nil)
+	defer ed.Close()
+
+	require.True(t, ed.caseInsensitiveChk.Checked)
+	require.False(t, ed.caseInsensitiveChk.Disabled())
+
+	win.SetContent(container.NewPadded(ed.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 480))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(ed.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_2_condition_ci.png")
+
+	// Switching to numeric operator disables checkbox; switching back to neq enables it.
+	ed.opSelect.SetSelected(botOptionLabel(botConditionOperatorOptions, "gt"))
+	require.True(t, ed.caseInsensitiveChk.Disabled())
+	ed.opSelect.SetSelected(botOptionLabel(botConditionOperatorOptions, "neq"))
+	require.False(t, ed.caseInsensitiveChk.Disabled())
+
+	// Unchecking sets CaseInsensitive = false and updates summary text.
+	ed.caseInsensitiveChk.SetChecked(false)
+	out := config.BotSubActionDef{Kind: "if_else"}
+	ed.ApplyTo(&out)
+	require.NotNil(t, out.CaseInsensitive)
+	require.False(t, *out.CaseInsensitive)
+
+	view := NewBotTabView(win, nil, nil)
+	sumCS := view.summarizeSubAction(config.DefaultBotAutomationConfig(), out)
+	require.Equal(t, `If "%arg0%" Does Not Equal (case-sensitive) "GZClayground"`, sumCS)
+}
