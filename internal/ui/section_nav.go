@@ -17,17 +17,19 @@ type panelSection struct {
 
 // sectionedPanel pairs a compact top section jump bar with a width-clamped vertical scroll container.
 type sectionedPanel struct {
-	root       *fyne.Container
-	scroll     *container.Scroll
-	railWrap   *fyne.Container
-	railBox    *fyne.Container
-	pageHolder *fyne.Container
-	sections   []panelSection
-	buttons    []*widget.Button
-	accentBars []*canvas.Rectangle
-	rowWraps   []fyne.CanvasObject
-	activeIdx  int
-	paged      bool
+	root        *fyne.Container
+	scroll      *container.Scroll
+	railWrap    *fyne.Container
+	railBorder  *fyne.Container
+	railCapsule *fyne.Container
+	railBox     *fyne.Container
+	pageHolder  *fyne.Container
+	sections    []panelSection
+	buttons     []*widget.Button
+	accentBars  []*canvas.Rectangle
+	rowWraps    []fyne.CanvasObject
+	activeIdx   int
+	paged       bool
 }
 
 // newSectionedPanelVScroll wraps content in a width-clamped vertical scroll container paired with
@@ -97,7 +99,7 @@ func buildSectionedPanel(content fyne.CanvasObject, sections []panelSection, pag
 		capsuleBg.CornerRadius = 8
 		capsuleBg.StrokeColor = colorCardBorder
 		capsuleBg.StrokeWidth = 1
-		capsule := container.NewStack(capsuleBg, newPaddingBox(4, 2, 4, 2, railContent))
+		sp.railCapsule = container.NewStack(capsuleBg, newPaddingBox(4, 2, 4, 2, railContent))
 
 		saveDot := canvas.NewRectangle(colorSuccessGreen)
 		saveDot.CornerRadius = 3
@@ -106,7 +108,8 @@ func buildSectionedPanel(content fyne.CanvasObject, sections []panelSection, pag
 		saveLbl.TextSize = 13
 		autoSaveRow := container.NewHBox(container.NewCenter(saveDot), container.NewCenter(saveLbl))
 
-		sp.railWrap = container.NewStack(newPaddingBox(8, 6, 12, 4, container.NewBorder(nil, nil, capsule, autoSaveRow)))
+		sp.railBorder = container.NewBorder(nil, nil, sp.railCapsule, autoSaveRow)
+		sp.railWrap = container.NewStack(newPaddingBox(8, 6, 12, 4, sp.railBorder))
 	} else {
 		hdr := canvas.NewText("JUMP TO:", colorSkySoft)
 		hdr.TextStyle = fyne.TextStyle{Bold: true}
@@ -308,6 +311,12 @@ func (sp *sectionedPanel) SyncVisibility() {
 	}
 	if sp.railBox != nil {
 		sp.railBox.Refresh()
+	}
+	if sp.railCapsule != nil {
+		sp.railCapsule.Refresh()
+	}
+	if sp.railBorder != nil {
+		sp.railBorder.Refresh()
 	}
 	if sp.root != nil {
 		sp.root.Refresh()

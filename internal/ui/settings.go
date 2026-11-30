@@ -61,7 +61,7 @@ type SettingsView struct {
 	onServicesChanged         func()
 	onModelsChanged           func()
 	onAssignVoice             func(platform, username string)
-	subTabs                   *container.AppTabs
+	subTabs                   *settingsTabModel
 	settingsSidebarBox        *fyne.Container
 	settingsSidebarRows       []*settingsSidebarRow
 	settingsContentHost       *fyne.Container
@@ -1338,8 +1338,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 		v.kickSettingsItem = container.NewTabItemWithIcon("Kick", resPlatformKick, v.kickTab.Build())
 	}
 
-	v.subTabs = container.NewAppTabs(v.generalTabItem, v.ttsTabItem, v.rulesTabItem, v.logsTabItem)
-	v.subTabs.SetTabLocation(container.TabLocationLeading)
+	v.subTabs = newSettingsTabModel(v.generalTabItem, v.ttsTabItem, v.rulesTabItem, v.logsTabItem)
 	sidebarRoot := v.buildSettingsSidebarRoot()
 	if v.session != nil && v.session.PluginManager() != nil && v.pluginSubUnsub == nil {
 		v.pluginSubUnsub = v.session.PluginManager().SubscribeStatusChange(func() {
