@@ -55,6 +55,10 @@ func NewLaunchWindow(a fyne.App) (*LaunchStateTracker, fyne.Window) {
 		progress:     widget.NewProgressBarInfinite(),
 		downloadProg: dlProg,
 	}
+	tracker.statusLabel.Truncation = fyne.TextTruncateEllipsis
+	tracker.stepConfig.Truncation = fyne.TextTruncateEllipsis
+	tracker.stepAudio.Truncation = fyne.TextTruncateEllipsis
+	tracker.stepTTS.Truncation = fyne.TextTruncateEllipsis
 
 	tracker.retryBtn = widget.NewButtonWithIcon("Retry Download", theme.ViewRefreshIcon(), func() {
 		tracker.mu.Lock()
