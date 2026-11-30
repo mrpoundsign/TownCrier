@@ -1602,3 +1602,69 @@ func TestBotTabQueuesAndVarsLiveRefreshOnListMutation(t *testing.T) {
 		return strings.Contains(varsText(), "Current: 2 items: GZClayground, FriendTwo")
 	}, 2*time.Second, 20*time.Millisecond)
 }
+
+func TestBotForEachEditorAndSummary(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("For Each Editor")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_shoutouts", Scope: "global", Kind: "list", DefaultValue: `["GZClayground"]`},
+		{Name: "shouted_out", Scope: "session", Kind: "list", DefaultValue: ""},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-shout", Name: "Shoutout User", Enabled: true},
+	}
+
+	view := NewBotTabView(win, nil, nil)
+	targetActLabels, targetMap, targetRevMap := view.actionDisplayMap(cfg.Bot)
+
+	cur := config.BotSubActionDef{
+		ID:             "fe-1",
+		Kind:           "foreach",
+		Enabled:        true,
+		ListSource:     "%global.vip_shoutouts%",
+		TargetActionID: "act-shout",
+		ItemVar:        "item",
+		DelayMs:        0,
+		StopOnBreak:    false,
+	}
+	botVars := BotTemplateVarsWithDeclared(cfg.Bot, nil, nil)
+	ed := newBotForEachEditor(win, cfg.Bot, nil, cur, targetActLabels, targetMap, targetRevMap, botVars, nil)
+
+	require.Equal(t, []string{"%global.vip_shoutouts%", "%session.shouted_out%"}, declaredListTokens(cfg.Bot, nil))
+	require.Equal(t, "%global.vip_shoutouts%", ed.listSourceEntry.Text)
+	require.Equal(t, "item", ed.itemVarEntry.Text)
+
+	ed.listSourceEntry.SetText("%session.shouted_out%")
+	ed.itemVarEntry.SetText("arg0")
+	ed.delayEntry.SetText("500")
+	ed.stopOnBreakChk.SetChecked(true)
+
+	win.SetContent(container.NewPadded(ed.CanvasObject()))
+	win.Resize(fyne.NewSize(580, 380))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(ed.CanvasObject())
+	})
+	captureBotTabShotPNG(t, win, "shot_9_foreach_editor.png")
+
+	out := config.BotSubActionDef{Kind: "foreach"}
+	ed.ApplyTo(&out)
+	require.Equal(t, "%session.shouted_out%", out.ListSource)
+	require.Equal(t, "act-shout", out.TargetActionID)
+	require.Equal(t, "arg0", out.ItemVar)
+	require.Equal(t, 500, out.DelayMs)
+	require.True(t, out.StopOnBreak)
+
+	require.Equal(
+		t,
+		`For Each %arg0% in "%session.shouted_out%" -> Shoutout User (500ms delay, stop on break)`,
+		view.summarizeSubAction(cfg.Bot, out),
+	)
+}

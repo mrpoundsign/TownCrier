@@ -1644,6 +1644,23 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		return fmt.Sprintf("HTTP %s %s", sa.Method, sa.URL)
 	case "run_action":
 		return "Run Action > " + v.actionName(b, sa.TargetActionID)
+	case "foreach":
+		itemVar := strings.TrimSpace(sa.ItemVar)
+		if itemVar == "" {
+			itemVar = "item"
+		}
+		base := fmt.Sprintf("For Each %%%s%% in %q -> %s", itemVar, strings.TrimSpace(sa.ListSource), v.actionName(b, sa.TargetActionID))
+		var extras []string
+		if sa.DelayMs > 0 {
+			extras = append(extras, fmt.Sprintf("%dms delay", sa.DelayMs))
+		}
+		if sa.StopOnBreak {
+			extras = append(extras, "stop on break")
+		}
+		if len(extras) > 0 {
+			return base + " (" + strings.Join(extras, ", ") + ")"
+		}
+		return base
 	case "overlay_broadcast":
 		return fmt.Sprintf("Overlay Event (%s): %s", v.pluginName(sa.PluginUUID), sa.EventName)
 	case "obs":
@@ -2173,6 +2190,7 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	}
 
 	condEditor := newBotConditionEditor(v.window, v.obsClient(), cur, targetActLabels, targetMap, targetRevMap, botVars, condPresets, v.onStatus)
+	forEachEditor := newBotForEachEditor(v.window, cfg, curAction, cur, targetActLabels, targetMap, targetRevMap, botVars, v.onStatus)
 
 	detailsBox := container.NewVBox()
 	rebuildDetails := func(selectedLabel string) {
@@ -2253,6 +2271,10 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			)
 		case "run_action":
 			items = append(items, widget.NewFormItem("Target Action", targetActSelect))
+		case "foreach":
+			detailsBox.Objects = []fyne.CanvasObject{forEachEditor.CanvasObject()}
+			detailsBox.Refresh()
+			return
 		case "if_else":
 			detailsBox.Objects = []fyne.CanvasObject{condEditor.CanvasObject()}
 			detailsBox.Refresh()
@@ -2351,6 +2373,13 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		cur.Body = httpBodyEntry.Text
 		cur.SaveVar = strings.TrimSpace(httpSaveVarEntry.Text)
 		cur.TargetActionID = targetMap[targetActSelect.Selected]
+		if cur.Kind == "foreach" {
+			forEachEditor.ApplyTo(&cur)
+		} else {
+			cur.ListSource = ""
+			cur.ItemVar = ""
+			cur.StopOnBreak = false
+		}
 		if cur.Kind == "set_var" {
 			setVarEditor.ApplyTo(&cur)
 		}
@@ -3881,4 +3910,122 @@ func formatBotVarCardValue(kind, raw string) string {
 		suffix = ", …"
 	}
 	return fmt.Sprintf("%d items: %s%s", len(items), strings.Join(preview, ", "), suffix)
+}
+
+func declaredListTokens(botCfg config.BotAutomationConfig, action *config.BotActionDef) []string {
+	var globalTokens, sessionTokens, actionTokens []string
+	for _, dv := range botCfg.Variables {
+		name := strings.TrimSpace(dv.Name)
+		if name == "" || !strings.EqualFold(dv.Kind, "list") {
+			continue
+		}
+		if strings.EqualFold(dv.Scope, "session") {
+			sessionTokens = append(sessionTokens, fmt.Sprintf("%%session.%s%%", name))
+		} else {
+			globalTokens = append(globalTokens, fmt.Sprintf("%%global.%s%%", name))
+		}
+	}
+	if action != nil {
+		for _, av := range action.Variables {
+			name := strings.TrimSpace(av.Name)
+			if name == "" || !strings.EqualFold(av.Kind, "list") {
+				continue
+			}
+			actionTokens = append(actionTokens, fmt.Sprintf("%%action.%s%%", name))
+		}
+	}
+	out := make([]string, 0, len(globalTokens)+len(sessionTokens)+len(actionTokens))
+	out = append(out, globalTokens...)
+	out = append(out, sessionTokens...)
+	out = append(out, actionTokens...)
+	return out
+}
+
+type botForEachEditor struct {
+	targetMap map[string]string
+
+	listSourceEntry *widget.SelectEntry
+	targetActSelect *widget.Select
+	itemVarEntry    *widget.SelectEntry
+	delayEntry      *widget.Entry
+	stopOnBreakChk  *widget.Check
+	root            *fyne.Container
+}
+
+func newBotForEachEditor(
+	win fyne.Window,
+	cfg config.BotAutomationConfig,
+	curAction *config.BotActionDef,
+	cur config.BotSubActionDef,
+	targetActLabels []string,
+	targetMap, targetRevMap map[string]string,
+	botVars []TemplateVar,
+	onStatus func(string),
+) *botForEachEditor {
+	if len(botVars) == 0 {
+		botVars = BotTemplateVars()
+	}
+	ed := &botForEachEditor{
+		targetMap: targetMap,
+	}
+
+	ed.listSourceEntry = widget.NewSelectEntry(declaredListTokens(cfg, curAction))
+	ed.listSourceEntry.SetPlaceHolder("%session.shouted_out% or %global.vip_shoutouts%")
+	ed.listSourceEntry.SetText(cur.ListSource)
+
+	ed.targetActSelect = widget.NewSelect(targetActLabels, nil)
+	if lbl, ok := targetRevMap[cur.TargetActionID]; ok {
+		ed.targetActSelect.SetSelected(lbl)
+	} else if len(targetActLabels) > 0 {
+		ed.targetActSelect.SetSelected(targetActLabels[0])
+	}
+
+	ed.itemVarEntry = widget.NewSelectEntry([]string{"item", "arg0", "targetUser"})
+	ed.itemVarEntry.SetPlaceHolder("item")
+	itemVar := strings.TrimSpace(cur.ItemVar)
+	if itemVar == "" {
+		itemVar = "item"
+	}
+	ed.itemVarEntry.SetText(itemVar)
+
+	ed.delayEntry = widget.NewEntry()
+	ed.delayEntry.SetPlaceHolder("0")
+	ed.delayEntry.SetText(strconv.Itoa(max(0, cur.DelayMs)))
+
+	ed.stopOnBreakChk = widget.NewCheck("Stop loop if target action stops (Break / Error)", nil)
+	ed.stopOnBreakChk.SetChecked(cur.StopOnBreak)
+
+	hintLbl := widget.NewLabel("Runs the target action once per list item in order. Each iteration sets the chosen argument (e.g. %item% or %arg0%) plus %loopIndex% (0-based) and %loopCount%. Unchecked Break/Error skips only the current item; capped at 250 items.")
+	hintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	hintLbl.Wrapping = fyne.TextWrapWord
+
+	form := widget.NewForm(
+		widget.NewFormItem("List Source", withBotVarHelpSelectVars(win, "List Source", ed.listSourceEntry, botVars, onStatus)),
+		widget.NewFormItem("Target Action", ed.targetActSelect),
+		widget.NewFormItem("Item Argument", ed.itemVarEntry),
+		widget.NewFormItem("Delay Between Items (ms)", ed.delayEntry),
+		widget.NewFormItem("On Break / Error", ed.stopOnBreakChk),
+	)
+	ed.root = container.NewVBox(form, hintLbl)
+	return ed
+}
+
+func (e *botForEachEditor) CanvasObject() fyne.CanvasObject {
+	return e.root
+}
+
+func (e *botForEachEditor) ApplyTo(dst *config.BotSubActionDef) {
+	if dst == nil {
+		return
+	}
+	dst.ListSource = strings.TrimSpace(e.listSourceEntry.Text)
+	dst.TargetActionID = e.targetMap[e.targetActSelect.Selected]
+	itemVar := strings.TrimSpace(e.itemVarEntry.Text)
+	if itemVar == "" {
+		itemVar = "item"
+	}
+	dst.ItemVar = itemVar
+	delayMs, _ := strconv.Atoi(strings.TrimSpace(e.delayEntry.Text))
+	dst.DelayMs = max(0, delayMs)
+	dst.StopOnBreak = e.stopOnBreakChk.Checked
 }

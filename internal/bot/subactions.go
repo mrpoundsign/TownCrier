@@ -15,7 +15,10 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
-const maxActionDepth = 8
+const (
+	maxActionDepth       = 8
+	maxForEachIterations = 250
+)
 
 type execState struct {
 	args           map[string]string
@@ -414,6 +417,71 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 				e.executeAction(ctx, cfg, candidate, childState)
 				maps.Copy(st.args, childState.args)
 				break
+			}
+		}
+
+	case "foreach":
+		targetID := strings.TrimSpace(sa.TargetActionID)
+		if targetID == "" || st.depth >= maxActionDepth {
+			return
+		}
+		var targetAction *config.BotActionDef
+		for i := range cfg.Actions {
+			if cfg.Actions[i].ID == targetID || strings.EqualFold(cfg.Actions[i].Name, targetID) {
+				targetAction = &cfg.Actions[i]
+				break
+			}
+		}
+		if targetAction == nil || !targetAction.Enabled {
+			return
+		}
+		rawList := e.interpolate(sa.ListSource, st)
+		items := config.ParseBotList(rawList)
+		if len(items) == 0 {
+			return
+		}
+		if len(items) > maxForEachIterations {
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("For Each capped at %d items (list had %d items)", maxForEachIterations, len(items))
+			}
+			items = items[:maxForEachIterations]
+		}
+		itemKey := strings.TrimSpace(sa.ItemVar)
+		if itemKey == "" {
+			itemKey = "item"
+		}
+		totalStr := strconv.Itoa(len(items))
+		for i, elem := range items {
+			if ctx.Err() != nil || st.broken {
+				return
+			}
+			childArgs := maps.Clone(st.args)
+			if childArgs == nil {
+				childArgs = make(map[string]string, 3)
+			}
+			childArgs[itemKey] = elem
+			childArgs["loopIndex"] = strconv.Itoa(i)
+			childArgs["loopCount"] = totalStr
+			childState := &execState{
+				args:     childArgs,
+				platform: st.platform,
+				userID:   st.userID,
+				channel:  st.channel,
+				replyID:  st.replyID,
+				depth:    st.depth + 1,
+			}
+			e.executeAction(ctx, cfg, *targetAction, childState)
+			if childState.broken && sa.StopOnBreak {
+				break
+			}
+			if sa.DelayMs > 0 && i+1 < len(items) {
+				timer := time.NewTimer(time.Duration(sa.DelayMs) * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
 			}
 		}
 

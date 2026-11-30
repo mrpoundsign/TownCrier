@@ -1466,3 +1466,228 @@ func TestListVariablesFirstTimeChatterAutoShoutoutWorkflow(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "[]", sv.Value)
 }
+
+func TestForEachSubActionLoopContinueStopDelayAndCap(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	require.NoError(t, st.SetGlobalVar("vip_list", "list", `["Alpha","BadUser","Gamma"]`, true))
+
+	huge := make([]string, 260)
+	for i := range huge {
+		huge[i] = "User" + strconv.Itoa(i)
+	}
+	require.NoError(t, st.SetGlobalVar("huge_list", "list", config.FormatBotList(huge), true))
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_list", Scope: "session", Kind: "list"},
+		{Name: "huge_list", Scope: "session", Kind: "list"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-target",
+			Name:    "Shoutout Item",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "chk-bad",
+					Kind:           "if_else",
+					Enabled:        true,
+					LHS:            "%arg0%",
+					Operator:       "eq",
+					RHS:            "BadUser",
+					ThenSubActions: []config.BotSubActionDef{{ID: "brk", Kind: "break", Enabled: true}},
+				},
+				{
+					ID:       "say",
+					Kind:     "send_chat",
+					Enabled:  true,
+					Platform: "twitch",
+					Text:     "Shoutout %arg0% (%loopIndex%/%loopCount%)",
+				},
+			},
+		},
+		{
+			ID:      "act-loop-continue",
+			Name:    "Loop Continue",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "fe-cont",
+					Kind:           "foreach",
+					Enabled:        true,
+					ListSource:     "%session.vip_list%",
+					TargetActionID: "act-target",
+					ItemVar:        "arg0",
+					StopOnBreak:    false,
+				},
+				{ID: "after-cont", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "DONE-CONT"},
+			},
+		},
+		{
+			ID:      "act-loop-stop",
+			Name:    "Loop StopOnBreak",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "fe-stop",
+					Kind:           "foreach",
+					Enabled:        true,
+					ListSource:     "%session.vip_list%",
+					TargetActionID: "act-target",
+					ItemVar:        "arg0",
+					StopOnBreak:    true,
+				},
+				{ID: "after-stop", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "DONE-STOP"},
+			},
+		},
+		{
+			ID:      "act-loop-empty",
+			Name:    "Loop Empty",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "fe-empty",
+					Kind:           "foreach",
+					Enabled:        true,
+					ListSource:     "",
+					TargetActionID: "act-target",
+				},
+			},
+		},
+		{
+			ID:      "act-count-target",
+			Name:    "Count Target",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{ID: "cnt", Kind: "inc_var", Enabled: true, Scope: "session", Key: "cap_hits", Delta: 1},
+			},
+		},
+		{
+			ID:      "act-loop-cap",
+			Name:    "Loop Cap",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "fe-cap",
+					Kind:           "foreach",
+					Enabled:        true,
+					ListSource:     "%session.huge_list%",
+					TargetActionID: "act-count-target",
+				},
+			},
+		},
+		{
+			ID:      "act-self-loop",
+			Name:    "Self Loop",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "fe-self",
+					Kind:           "foreach",
+					Enabled:        true,
+					ListSource:     "one",
+					TargetActionID: "act-self-loop",
+				},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var chats []string
+	var logs []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			chats = append(chats, text)
+			mu.Unlock()
+			return nil
+		},
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, format)
+			mu.Unlock()
+		},
+	})
+	defer func() { _ = eng.Close() }()
+	eng.SyncConfig()
+
+	// A. StopOnBreak=false skips BadUser ("continue") and completes Gamma + post-loop step.
+	require.NoError(t, eng.RunActionByID("act-loop-continue", nil, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"Shoutout Alpha (0/3)",
+		"Shoutout Gamma (2/3)",
+		"DONE-CONT",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// B. StopOnBreak=true aborts loop at BadUser, while parent action continues after foreach.
+	require.NoError(t, eng.RunActionByID("act-loop-stop", nil, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"Shoutout Alpha (0/3)",
+		"DONE-STOP",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// C. Empty list is a clean no-op.
+	require.NoError(t, eng.RunActionByID("act-loop-empty", nil, true))
+	mu.Lock()
+	require.Empty(t, chats)
+	mu.Unlock()
+
+	// D. DelayMs + cancelled context aborts promptly without running remaining items.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	eng.executeAction(ctx, cfg.Bot, config.BotActionDef{
+		ID:      "act-delay-loop",
+		Enabled: true,
+		SubActions: []config.BotSubActionDef{
+			{
+				ID:             "fe-delay",
+				Kind:           "foreach",
+				Enabled:        true,
+				ListSource:     "one, two, three",
+				TargetActionID: "act-target",
+				ItemVar:        "arg0",
+				DelayMs:        250,
+			},
+		},
+	}, &execState{})
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+	mu.Lock()
+	require.Len(t, chats, 1)
+	require.Equal(t, "Shoutout one (0/3)", chats[0])
+	chats = nil
+	mu.Unlock()
+
+	// E. Cap at maxForEachIterations (250) and log truncation.
+	require.NoError(t, eng.RunActionByID("act-loop-cap", nil, true))
+	capVar, ok := st.GetGlobalVar("cap_hits", true)
+	require.True(t, ok)
+	require.Equal(t, strconv.Itoa(maxForEachIterations), capVar.Value)
+	mu.Lock()
+	require.Contains(t, logs, "For Each capped at %d items (list had %d items)")
+	mu.Unlock()
+
+	// F. Self-recursion terminates safely at maxActionDepth without panicking or hanging.
+	require.NoError(t, eng.RunActionByID("act-self-loop", nil, true))
+}

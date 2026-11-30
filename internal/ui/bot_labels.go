@@ -58,6 +58,7 @@ var botSubActionKindOptions = []botOption{
 	{Key: "plugin_action", Label: "Run Plugin Action"},
 	{Key: "overlay_broadcast", Label: "Send Overlay Event"},
 	{Key: "run_action", Label: "Run Another Action"},
+	{Key: "foreach", Label: "For Each (Loop Over List)"},
 	{Key: "if_else", Label: "If / Else Condition"},
 	{Key: "break", Label: "Stop Action (Break)"},
 }

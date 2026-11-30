@@ -591,6 +591,8 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%action.<key>%", Desc: "Per-action variable lookup (current run of this action)"},
 		{Var: "%user.<key>%", Desc: "Per-user variable lookup (replace <key> with variable name)"},
 		{Var: "%global.<list>.count%", Desc: "List item count (also .join, [0], .random on global/session/action/user lists)"},
+		{Var: "%loopIndex%", Desc: "Current 0-based iteration index inside a For Each loop"},
+		{Var: "%loopCount%", Desc: "Total item count inside a For Each loop"},
 		{Var: "%httpStatus%", Desc: "Status code from the last HTTP Request step"},
 		{Var: "%httpResponse%", Desc: "Response body from the last HTTP Request step"},
 		{Var: "%clipUrl%", Desc: "URL returned by the last Create Twitch Clip platform action"},
