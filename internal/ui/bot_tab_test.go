@@ -1915,3 +1915,321 @@ func TestBotTypedVariableSelectorsFilterInvalidTypes(t *testing.T) {
 	require.False(t, condNumTokens["%user.<key>%"])
 	require.False(t, condNumTokens["%global.<list>.count%"])
 }
+
+func TestBuildActionTestRunArgsAndLookupUserEditor(t *testing.T) {
+	// 1. Default Test Run args when no action overrides exist.
+	defArgs := buildActionTestRunArgs(nil)
+	require.Equal(t, "twitch", defArgs["platform"])
+	require.Equal(t, "tester", defArgs["user"])
+	require.Equal(t, "test", defArgs["arg0"])
+	require.Equal(t, "test", defArgs["targetUser"])
+	require.Equal(t, "test", defArgs["rawInput"])
+
+	// 2. Setting %arg0% derives %targetUser% (with @ stripped) and %rawInput%, unless explicitly overridden.
+	derivedArgs := buildActionTestRunArgs(&config.BotActionDef{
+		ID: "act-1",
+		TestArgs: map[string]string{
+			"%arg0%": "@KarenChauDesigns",
+			"user":   "MrPoundsign",
+		},
+	})
+	require.Equal(t, "@KarenChauDesigns", derivedArgs["arg0"])
+	require.Equal(t, "KarenChauDesigns", derivedArgs["targetUser"])
+	require.Equal(t, "@KarenChauDesigns", derivedArgs["rawInput"])
+	require.Equal(t, "MrPoundsign", derivedArgs["user"])
+	require.Equal(t, "MrPoundsign", derivedArgs["displayName"])
+
+	// 3. Explicit targetUser & displayName overrides are respected.
+	explicitArgs := buildActionTestRunArgs(&config.BotActionDef{
+		ID: "act-2",
+		TestArgs: map[string]string{
+			"arg0":        "@Alice",
+			"targetUser":  "Bob",
+			"user":        "alice",
+			"displayName": "AliceDisplay",
+		},
+	})
+	require.Equal(t, "Bob", explicitArgs["targetUser"])
+	require.Equal(t, "AliceDisplay", explicitArgs["displayName"])
+
+	// 4. Platform Action -> Lookup User UI, ApplyTo, summary, and boolean %lookupExists% condition options.
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+	win := fyneApp.NewWindow("Lookup User Test")
+	defer win.Close()
+
+	ed := newBotPlatformActionEditor(win, config.BotSubActionDef{
+		Kind:      "platform_action",
+		Platform:  "twitch",
+		Operation: "lookup_user",
+		Target:    "%targetUser%",
+	}, nil, nil)
+	require.Equal(t, "Lookup User (Check If Exists)", ed.opSelect.Selected)
+	require.Equal(t, "%targetUser%", ed.targetEntry.Text)
+
+	outSA := config.BotSubActionDef{Kind: "platform_action"}
+	ed.ApplyTo(&outSA)
+	require.Equal(t, "twitch", outSA.Platform)
+	require.Equal(t, "lookup_user", outSA.Operation)
+	require.Equal(t, "%targetUser%", outSA.Target)
+	require.Empty(t, outSA.SendAs)
+
+	view := NewBotTabView(win, nil, nil)
+	require.Equal(t, "Platform (Twitch): Lookup User %targetUser%", view.summarizeSubAction(config.BotAutomationConfig{}, outSA))
+
+	condEd := newBotConditionEditor(win, nil, config.BotSubActionDef{
+		Kind:     "if_else",
+		LHS:      "%lookupExists%",
+		Operator: "eq",
+		RHS:      "false",
+	}, nil, nil, nil, nil, nil, nil)
+	defer condEd.Close()
+	require.False(t, condEd.rhsRefreshBtn.Visible())
+	require.Equal(t, "Choose true/false or enter a %value%.", condEd.rhsHintLbl.Text)
+}
+
+func TestBotActionGroupsFoldingAndSelectors(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Action Groups Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "a-ungrp", Name: "Quick Ping", Enabled: true},
+		{ID: "a-so", Name: "Send Shoutout", Group: "Shoutouts", Enabled: true},
+		{ID: "a-add", Name: "Add Streamer", Group: "Shoutouts", Enabled: false},
+		{ID: "a-obs", Name: "Zoom Cam", Group: "OBS", Enabled: true},
+	}
+
+	// 1. actionGroupNames sorts & deduplicates case-insensitively.
+	require.Equal(t, []string{"OBS", "Shoutouts"}, actionGroupNames(cfg.Bot.Actions))
+
+	// 2. actionDisplayMap puts grouped actions in Group / Name order before ungrouped actions.
+	view := NewBotTabView(win, nil, nil)
+	labels, labelToID, idToLabel := view.actionDisplayMap(cfg.Bot)
+	require.Equal(t, []string{
+		"OBS / Zoom Cam",
+		"Shoutouts / Add Streamer",
+		"Shoutouts / Send Shoutout",
+		"Quick Ping",
+	}, labels)
+	require.Equal(t, "a-so", labelToID["Shoutouts / Send Shoutout"])
+	require.Equal(t, "Shoutouts / Send Shoutout", idToLabel["a-so"])
+	require.Equal(t, "Shoutouts / Send Shoutout", view.actionName(cfg.Bot, "a-so"))
+	require.Equal(t, "Quick Ping", view.actionName(cfg.Bot, "a-ungrp"))
+
+	// 3. refreshActions renders foldable groups when groups exist, and honors collapsed state.
+	view.actionsSummaryBox = container.NewHBox()
+	view.actionsBox = container.NewVBox()
+	view.refreshActions(cfg.Bot)
+	require.Len(t, view.actionsBox.Objects, 3) // OBS, Shoutouts, Ungrouped sections
+
+	obsSection := view.actionsBox.Objects[0].(*fyne.Container)
+	obsCardsWrap := obsSection.Objects[1]
+	require.True(t, obsCardsWrap.Visible())
+
+	view.collapsedActionGroups["obs"] = true
+	view.refreshActions(cfg.Bot)
+	obsSectionCollapsed := view.actionsBox.Objects[0].(*fyne.Container)
+	require.False(t, obsSectionCollapsed.Objects[1].Visible())
+
+	// 4. Ungrouped-only configs keep flat rendering.
+	flatBot := config.BotAutomationConfig{
+		Actions: []config.BotActionDef{
+			{ID: "f1", Name: "Beta", Enabled: true},
+			{ID: "f2", Name: "Alpha", Enabled: true},
+		},
+	}
+	view.refreshActions(flatBot)
+	require.Len(t, view.actionsBox.Objects, 2)
+}
+
+func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_streamers", Scope: "global_persistent", Kind: "list", DefaultValue: "[]"},
+		{Name: "stream_note", Scope: "session", Kind: "string", DefaultValue: "offline"},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	st := sess.BotEngine().Store()
+	require.NoError(t, st.SetGlobalVar("vip_streamers", "list", `["Alice","Bob"]`, false))
+	require.NoError(t, st.SetGlobalVar("stream_note", "string", "live now", true))
+	require.NoError(t, st.SetGlobalVar("temp_runtime", "string", "runtime_val", false))
+	require.NoError(t, st.SetUserVar("twitch", "u-123", "points", "int", "42"))
+
+	win := fyneApp.NewWindow("Var Confirm Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	tabs := view.Build().(*container.AppTabs)
+	queuesTab := tabs.Items[3].Content
+
+	findButtons := func(root fyne.CanvasObject, pred func(*widget.Button) bool) []*widget.Button {
+		var out []*widget.Button
+		var walk func(fyne.CanvasObject)
+		walk = func(obj fyne.CanvasObject) {
+			if obj == nil {
+				return
+			}
+			if btn, ok := obj.(*widget.Button); ok {
+				if pred(btn) {
+					out = append(out, btn)
+				}
+				return
+			}
+			if c, ok := obj.(*fyne.Container); ok {
+				for _, child := range c.Objects {
+					walk(child)
+				}
+				return
+			}
+			if s, ok := obj.(*container.Scroll); ok {
+				walk(s.Content)
+				return
+			}
+			if w, ok := obj.(fyne.Widget); ok {
+				for _, child := range test.WidgetRenderer(w).Objects() {
+					walk(child)
+				}
+			}
+		}
+		walk(root)
+		return out
+	}
+
+	// 1. Real Fyne Confirm overlay is shown (and does NOT reset on click alone).
+	declaredResets := findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "Reset" && !b.Disabled()
+	})
+	require.Len(t, declaredResets, 2)
+	test.Tap(declaredResets[0]) // Global vip_streamers Reset
+	overlays := win.Canvas().Overlays().List()
+	require.NotEmpty(t, overlays, "expected confirmation dialog overlay before resetting variable")
+	gv, ok := st.GetGlobalVar("vip_streamers", false)
+	require.True(t, ok)
+	require.Equal(t, `["Alice","Bob"]`, gv.Value)
+	for _, ov := range overlays {
+		win.Canvas().Overlays().Remove(ov)
+	}
+
+	type confirmCall struct {
+		title   string
+		message string
+		label   string
+		confirm func()
+	}
+	var prompts []confirmCall
+	view.confirmActionFn = func(title, message, confirmLabel string, onConfirm func()) {
+		prompts = append(prompts, confirmCall{title: title, message: message, label: confirmLabel, confirm: onConfirm})
+	}
+	popLastPrompt := func() confirmCall {
+		require.NotEmpty(t, prompts)
+		last := prompts[len(prompts)-1]
+		prompts = prompts[:len(prompts)-1]
+		return last
+	}
+
+	// 2. Per-variable Reset (Global): Cancel keeps value, Confirm resets to default.
+	declaredResets = findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "Reset" && !b.Disabled()
+	})
+	require.Len(t, declaredResets, 2)
+	test.Tap(declaredResets[0])
+	p := popLastPrompt()
+	require.Equal(t, "Reset Global Variable", p.title)
+	require.Equal(t, "Reset", p.label)
+	require.Contains(t, p.message, "%global.vip_streamers%")
+	require.Contains(t, p.message, "Alice, Bob")
+	gv, _ = st.GetGlobalVar("vip_streamers", false)
+	require.Equal(t, `["Alice","Bob"]`, gv.Value) // not reset before Confirm
+
+	p.confirm()
+	gv, _ = st.GetGlobalVar("vip_streamers", false)
+	require.Equal(t, "[]", gv.Value)
+
+	// Re-populate global var to verify Reset Session Vars leaves globals untouched.
+	require.NoError(t, st.SetGlobalVar("vip_streamers", "list", `["Alice"]`, false))
+	view.Refresh()
+
+	// 3. Footer Reset Session Vars: Cancel keeps session var, Confirm resets session only.
+	resetSessBtns := findButtons(queuesTab, func(b *widget.Button) bool {
+		return b.Text == "Reset Session Vars"
+	})
+	require.Len(t, resetSessBtns, 1)
+	test.Tap(resetSessBtns[0])
+	p = popLastPrompt()
+	require.Equal(t, "Reset Session Variables", p.title)
+	require.Equal(t, "Reset All", p.label)
+	sv, ok := st.GetGlobalVar("stream_note", true)
+	require.True(t, ok)
+	require.Equal(t, "live now", sv.Value)
+
+	p.confirm()
+	sv, _ = st.GetGlobalVar("stream_note", true)
+	require.Equal(t, "offline", sv.Value)
+	gv, _ = st.GetGlobalVar("vip_streamers", false)
+	require.Equal(t, `["Alice"]`, gv.Value)
+
+	// 4. Declared variable Delete: Cancel keeps declaration & store value, Confirm deletes both.
+	declaredDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "" && b.Icon == resIconTrashMuted
+	})
+	require.Len(t, declaredDeletes, 2)
+	test.Tap(declaredDeletes[0])
+	p = popLastPrompt()
+	require.Equal(t, "Delete Global Variable", p.title)
+	require.Equal(t, "Delete", p.label)
+	require.Contains(t, p.message, "%global.vip_streamers%")
+	require.Len(t, sess.Config().Bot.Variables, 2)
+
+	p.confirm()
+	require.Len(t, sess.Config().Bot.Variables, 1)
+	_, ok = st.GetGlobalVar("vip_streamers", false)
+	require.False(t, ok)
+
+	// 5. Runtime and User variable Delete: Cancel keeps entries, Confirm removes them.
+	extraDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "" && b.Icon != resIconTrashMuted && b.Icon != nil
+	})
+	require.Len(t, extraDeletes, 2) // temp_runtime + twitch/u-123 points
+
+	test.Tap(extraDeletes[0])
+	p = popLastPrompt()
+	require.Equal(t, "Delete Runtime Variable", p.title)
+	require.Contains(t, p.message, "temp_runtime")
+	_, ok = st.GetGlobalVar("temp_runtime", false)
+	require.True(t, ok)
+	p.confirm()
+	_, ok = st.GetGlobalVar("temp_runtime", false)
+	require.False(t, ok)
+
+	// Remaining extra row is the user variable.
+	extraDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "" && b.Icon != resIconTrashMuted && b.Icon != nil
+	})
+	require.Len(t, extraDeletes, 1)
+	test.Tap(extraDeletes[0])
+	p = popLastPrompt()
+	require.Equal(t, "Delete User Variable", p.title)
+	require.Contains(t, p.message, "points")
+	require.Contains(t, p.message, "twitch/u-123")
+	_, ok = st.GetUserVar("twitch", "u-123", "points")
+	require.True(t, ok)
+	p.confirm()
+	_, ok = st.GetUserVar("twitch", "u-123", "points")
+	require.False(t, ok)
+}

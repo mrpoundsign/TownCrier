@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1690,4 +1691,96 @@ func TestForEachSubActionLoopContinueStopDelayAndCap(t *testing.T) {
 
 	// F. Self-recursion terminates safely at maxActionDepth without panicking or hanging.
 	require.NoError(t, eng.RunActionByID("act-self-loop", nil, true))
+}
+
+func TestBotLookupUserBranching(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-adduser",
+			Name:    "Add User",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:        "pa-lookup",
+					Kind:      "platform_action",
+					Enabled:   true,
+					Platform:  "twitch",
+					Operation: "lookup_user",
+					Target:    "%targetUser%",
+				},
+				{
+					ID:       "cond-exists",
+					Kind:     "if_else",
+					Enabled:  true,
+					LHS:      "%lookupExists%",
+					Operator: "eq",
+					RHS:      "false",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "not-found", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "MISSING:%arg0%"},
+						{ID: "brk", Kind: "break", Enabled: true},
+					},
+				},
+				{
+					ID:      "found-chat",
+					Kind:    "send_chat",
+					Enabled: true,
+					Platform: "twitch",
+					Text:    "FOUND:%lookupUser%:%lookupDisplayName%:%lookupUserId%",
+				},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var chats []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		PlatformAction: func(_ context.Context, req PlatformActionRequest) (PlatformActionResult, error) {
+			if req.Operation != "lookup_user" {
+				return PlatformActionResult{}, nil
+			}
+			if strings.EqualFold(req.Target, "KarenChauDesigns") {
+				exists := true
+				return PlatformActionResult{
+					ResolvedUser:    "karenchaudesigns",
+					ResolvedDisplay: "KarenChauDesigns",
+					ResolvedID:      "777",
+					UserExists:      &exists,
+				}, nil
+			}
+			exists := false
+			return PlatformActionResult{UserExists: &exists}, nil
+		},
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			chats = append(chats, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+	eng.SyncConfig()
+
+	require.NoError(t, eng.RunActionByID("act-adduser", map[string]string{
+		"arg0":       "@KarenChauDesigns",
+		"targetUser": "KarenChauDesigns",
+	}, true))
+	require.NoError(t, eng.RunActionByID("act-adduser", map[string]string{
+		"arg0":       "@ghost_nobody",
+		"targetUser": "ghost_nobody",
+	}, true))
+
+	mu.Lock()
+	require.Equal(t, []string{
+		"FOUND:karenchaudesigns:KarenChauDesigns:777",
+		"MISSING:@ghost_nobody",
+	}, chats)
+	mu.Unlock()
 }

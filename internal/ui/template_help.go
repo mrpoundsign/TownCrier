@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,9 +27,91 @@ var resHelpQuestion = fyne.NewStaticResource("help_question.svg", []byte(
 
 // TemplateVar defines a single template placeholder and its human-readable explanation.
 type TemplateVar struct {
-	Var    string
-	Desc   string
-	Sample string
+	Var      string
+	Desc     string
+	Sample   string
+	Category string
+}
+
+const botVarCategoryAll = "All Categories"
+
+var botVarCategoryOrder = []string{
+	"Global Variables",
+	"Session Variables",
+	"Per-Action Variables",
+	"Per-User Variables",
+	"Trigger & Event",
+	"Platform Actions",
+	"OBS & Media",
+	"Loops & HTTP",
+	"Helpers",
+}
+
+func botTemplateVarCategory(tv TemplateVar) string {
+	if c := strings.TrimSpace(tv.Category); c != "" {
+		return c
+	}
+	v := strings.ToLower(strings.TrimSpace(tv.Var))
+	switch {
+	case strings.HasPrefix(v, "%global."):
+		return "Global Variables"
+	case strings.HasPrefix(v, "%session."):
+		return "Session Variables"
+	case strings.HasPrefix(v, "%action.") || strings.HasPrefix(v, "%local."):
+		return "Per-Action Variables"
+	case strings.HasPrefix(v, "%user."):
+		return "Per-User Variables"
+	case strings.HasPrefix(v, "%obs") || strings.HasPrefix(v, "%cc.") || v == "%ccpaused%" ||
+		strings.HasPrefix(v, "%subtitles") || v == "%inputname%" || v == "%inputmuted%" || v == "%mutestate%":
+		return "OBS & Media"
+	case strings.HasPrefix(v, "%lookup") || strings.HasPrefix(v, "%shoutout") ||
+		v == "%clipurl%" || v == "%platformactionerror%":
+		return "Platform Actions"
+	case v == "%loopindex%" || v == "%loopcount%" || v == "%httpstatus%" || v == "%httpresponse%":
+		return "Loops & HTTP"
+	case strings.HasPrefix(v, "%random(") || strings.HasPrefix(v, "%pick("):
+		return "Helpers"
+	default:
+		return "Trigger & Event"
+	}
+}
+
+func botTemplateVarCategories(vars []TemplateVar) []string {
+	present := make(map[string]bool)
+	var extra []string
+	extraSeen := make(map[string]bool)
+	for _, tv := range vars {
+		cat := botTemplateVarCategory(tv)
+		present[cat] = true
+		known := slices.Contains(botVarCategoryOrder, cat)
+		if !known && !extraSeen[cat] {
+			extra = append(extra, cat)
+			extraSeen[cat] = true
+		}
+	}
+	out := []string{botVarCategoryAll}
+	for _, std := range botVarCategoryOrder {
+		if present[std] {
+			out = append(out, std)
+		}
+	}
+	return append(out, extra...)
+}
+
+func filterBotTemplateVars(vars []TemplateVar, category, query string) []TemplateVar {
+	cat := strings.TrimSpace(category)
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]TemplateVar, 0, len(vars))
+	for _, tv := range vars {
+		if cat != "" && cat != botVarCategoryAll && botTemplateVarCategory(tv) != cat {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(tv.Var), q) && !strings.Contains(strings.ToLower(tv.Desc), q) {
+			continue
+		}
+		out = append(out, tv)
+	}
+	return out
 }
 
 type templateHelpMarker struct {
@@ -229,6 +312,14 @@ func templateVarSampleValue(v string) string {
 		return "200"
 	case "httpresponse":
 		return `{"ok":true}`
+	case "lookupexists":
+		return "true"
+	case "lookupuser":
+		return "karenchaudesigns"
+	case "lookupdisplayname":
+		return "KarenChauDesigns"
+	case "lookupuserid":
+		return "4242"
 	case "clipurl":
 		return "clips.twitch.tv/xyz"
 	}
@@ -330,17 +421,17 @@ func (m *templateHelpMarker) showDialog() {
 
 	chipWidth := float32(136)
 	if isBotVars {
-		chipWidth = 212
+		chipWidth = 248
 	}
 
+	selectedCategory := botVarCategoryAll
+	searchQuery := ""
+
 	varRows := container.NewVBox()
-	buildRows := func(query string) {
-		q := strings.ToLower(strings.TrimSpace(query))
-		rows := make([]fyne.CanvasObject, 0, len(m.vars))
-		for _, v := range m.vars {
-			if q != "" && !strings.Contains(strings.ToLower(v.Var), q) && !strings.Contains(strings.ToLower(v.Desc), q) {
-				continue
-			}
+	buildRows := func() {
+		filtered := filterBotTemplateVars(m.vars, selectedCategory, searchQuery)
+		rows := make([]fyne.CanvasObject, 0, len(filtered))
+		for _, v := range filtered {
 			variable := v.Var
 			sampleVal := strings.TrimSpace(v.Sample)
 			if sampleVal == "" {
@@ -393,7 +484,7 @@ func (m *templateHelpMarker) showDialog() {
 		varRows.Objects = rows
 		varRows.Refresh()
 	}
-	buildRows("")
+	buildRows()
 
 	var dlg dialog.Dialog
 	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), func() {
@@ -417,17 +508,31 @@ func (m *templateHelpMarker) showDialog() {
 
 	headerBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, &subtleTextTheme{}))
 	if isBotVars {
+		categories := botTemplateVarCategories(m.vars)
 		searchEntry := widget.NewEntry()
 		searchEntry.SetPlaceHolder("Filter tokens (e.g. arg0, target, obs, list, loop)...")
-		searchEntry.OnChanged = buildRows
-		topArea := container.NewVBox(headerBox, newPaddingBox(0, 0, 0, 6, searchEntry))
+		searchEntry.OnChanged = func(q string) {
+			searchQuery = q
+			buildRows()
+		}
+		var filterRow fyne.CanvasObject = searchEntry
+		if len(categories) > 2 {
+			catSelect := widget.NewSelect(categories, func(sel string) {
+				selectedCategory = sel
+				buildRows()
+			})
+			catSelect.SetSelected(botVarCategoryAll)
+			catSlot := container.New(&fixedWidthLayout{width: 185}, catSelect)
+			filterRow = container.NewBorder(nil, nil, newPaddingBox(0, 0, 8, 0, catSlot), nil, searchEntry)
+		}
+		topArea := container.NewVBox(headerBox, newPaddingBox(0, 0, 0, 6, filterRow))
 		scroll := container.NewVScroll(varRows)
 		bottomArea := container.NewVBox(newPaddingBox(0, 4, 0, 2, footerSep), footerBar)
 		innerBody := container.NewBorder(topArea, bottomArea, nil, nil, scroll)
 		body := newPaddingBox(12, 10, 12, 10, innerBody)
 
 		dlg = dialog.NewCustomWithoutButtons(m.title+" Template Variables", body, m.win)
-		dlg.Resize(fyne.NewSize(760, 560))
+		dlg.Resize(fyne.NewSize(810, 560))
 		dlg.Show()
 		return
 	}
@@ -750,6 +855,10 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%loopCount%", Desc: "Total item count inside a For Each loop"},
 		{Var: "%httpStatus%", Desc: "Status code from the last HTTP Request step"},
 		{Var: "%httpResponse%", Desc: "Response body from the last HTTP Request step"},
+		{Var: "%lookupExists%", Desc: "Whether Lookup User found the account (true / false)"},
+		{Var: "%lookupUser%", Desc: "Canonical username resolved by Lookup User"},
+		{Var: "%lookupDisplayName%", Desc: "Display name resolved by Lookup User"},
+		{Var: "%lookupUserId%", Desc: "Platform user ID resolved by Lookup User"},
 		{Var: "%clipUrl%", Desc: "URL returned by the last Create Twitch Clip platform action"},
 		{Var: "%random(1,100)%", Desc: "Random integer between min and max inclusive"},
 		{Var: "%pick(a,b,c)%", Desc: "Randomly pick one comma-separated option"},

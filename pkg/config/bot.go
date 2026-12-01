@@ -109,9 +109,11 @@ type BotQueueDef struct {
 type BotActionDef struct {
 	ID         string            `json:"id"`
 	Name       string            `json:"name"`
+	Group      string            `json:"group,omitempty"`
 	Enabled    bool              `json:"enabled"`
 	QueueID    string            `json:"queue_id,omitempty"` // empty -> "default"
 	Variables  []BotVariableDef  `json:"variables,omitempty"`
+	TestArgs   map[string]string `json:"test_args,omitempty"`
 	SubActions []BotSubActionDef `json:"sub_actions,omitempty"`
 }
 
@@ -285,8 +287,28 @@ func NormalizeBotAutomationConfig(b *BotAutomationConfig) {
 	}
 	b.Variables = normalizeBotVariables(b.Variables, false)
 	for i := range b.Actions {
+		b.Actions[i].Group = strings.TrimSpace(b.Actions[i].Group)
 		b.Actions[i].Variables = normalizeBotVariables(b.Actions[i].Variables, true)
+		b.Actions[i].TestArgs = normalizeBotTestArgs(b.Actions[i].TestArgs)
 	}
+}
+
+func normalizeBotTestArgs(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		clean := strings.TrimSpace(strings.Trim(strings.TrimSpace(k), "%"))
+		if clean == "" {
+			continue
+		}
+		out[clean] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func normalizeBotVarKind(kind string) string {
@@ -494,6 +516,7 @@ func cloneBotAutomationConfig(b BotAutomationConfig) BotAutomationConfig {
 		for i, a := range b.Actions {
 			out.Actions[i] = a
 			out.Actions[i].Variables = slices.Clone(a.Variables)
+			out.Actions[i].TestArgs = maps.Clone(a.TestArgs)
 			out.Actions[i].SubActions = cloneSubActions(a.SubActions)
 		}
 	}

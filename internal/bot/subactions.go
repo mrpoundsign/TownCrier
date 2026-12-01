@@ -577,7 +577,7 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 	}
 
 	target := strings.TrimSpace(e.interpolate(sa.Target, st))
-	if op == "shoutout" && target == "" {
+	if (op == "shoutout" || op == "lookup_user") && target == "" {
 		target = strings.TrimSpace(st.args["targetUser"])
 		if target == "" {
 			target = strings.TrimSpace(st.args["arg0"])
@@ -592,6 +592,46 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		if cleanTag := strings.TrimSpace(e.interpolate(rawTag, st)); cleanTag != "" {
 			tags = append(tags, cleanTag)
 		}
+	}
+
+	if op == "lookup_user" {
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		clearLookup := func() {
+			st.args["lookupExists"] = "false"
+			st.args["lookupUser"] = ""
+			st.args["lookupDisplayName"] = ""
+			st.args["lookupUserId"] = ""
+		}
+		if target == "" {
+			clearLookup()
+			return
+		}
+		res, err := e.bridge.PlatformAction(ctx, PlatformActionRequest{
+			Platform:  plat,
+			Operation: op,
+			Target:    target,
+		})
+		if err != nil {
+			st.args["platformActionError"] = err.Error()
+			clearLookup()
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("Platform lookup_user failed: %v", err)
+			}
+			return
+		}
+		delete(st.args, "platformActionError")
+		exists := res.UserExists != nil && *res.UserExists
+		st.args["lookupExists"] = strconv.FormatBool(exists)
+		st.args["lookupUser"] = res.ResolvedUser
+		disp := strings.TrimSpace(res.ResolvedDisplay)
+		if disp == "" {
+			disp = res.ResolvedUser
+		}
+		st.args["lookupDisplayName"] = disp
+		st.args["lookupUserId"] = res.ResolvedID
+		return
 	}
 
 	switch op {

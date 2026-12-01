@@ -305,3 +305,59 @@ func TestBotListAndNumericTemplateVarsOnlyValidTypes(t *testing.T) {
 		t.Errorf("expected count sample %q, got %q", "2", got)
 	}
 }
+
+func TestBotTemplateVarCategoriesAndFilter(t *testing.T) {
+	botCfg := config.BotAutomationConfig{
+		Variables: []config.BotVariableDef{
+			{Name: "streamers", Scope: "global", Kind: "list", DefaultValue: `["Alice"]`},
+			{Name: "deaths", Scope: "session", Kind: "int", DefaultValue: "0"},
+		},
+	}
+	act := &config.BotActionDef{
+		ID:   "a1",
+		Name: "Act",
+		Variables: []config.BotVariableDef{
+			{Name: "tmp", Scope: "action", Kind: "string", DefaultValue: "hi"},
+		},
+	}
+	vars := BotTemplateVarsWithDeclared(botCfg, act, nil)
+	cats := botTemplateVarCategories(vars)
+	if len(cats) < 5 || cats[0] != botVarCategoryAll {
+		t.Fatalf("unexpected categories slice: %+v", cats)
+	}
+	catSet := make(map[string]bool, len(cats))
+	for _, c := range cats {
+		catSet[c] = true
+	}
+	for _, wantCat := range []string{"Global Variables", "Session Variables", "Per-Action Variables", "Platform Actions", "OBS & Media"} {
+		if !catSet[wantCat] {
+			t.Errorf("expected category %q in %+v", wantCat, cats)
+		}
+	}
+
+	platVars := filterBotTemplateVars(vars, "Platform Actions", "")
+	platSet := make(map[string]bool, len(platVars))
+	for _, tv := range platVars {
+		platSet[tv.Var] = true
+		if botTemplateVarCategory(tv) != "Platform Actions" {
+			t.Errorf("unexpected non-platform token %s in Platform Actions", tv.Var)
+		}
+	}
+	for _, wantTok := range []string{"%lookupExists%", "%lookupUser%", "%lookupDisplayName%", "%lookupUserId%", "%clipUrl%"} {
+		if !platSet[wantTok] {
+			t.Errorf("expected Platform Actions category to include %s", wantTok)
+		}
+	}
+
+	both := filterBotTemplateVars(vars, "Global Variables", "streamers.count")
+	if len(both) != 1 || both[0].Var != "%global.streamers.count%" {
+		t.Fatalf("expected combined filter match [%%global.streamers.count%%], got %+v", both)
+	}
+
+	listCats := botTemplateVarCategories(BotListTemplateVars(botCfg, act, nil))
+	for _, c := range listCats {
+		if c == "OBS & Media" {
+			t.Errorf("expected list-only variables not to include empty OBS & Media category, got %+v", listCats)
+		}
+	}
+}

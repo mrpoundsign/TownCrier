@@ -359,7 +359,7 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 			})
 		}()
 
-	case isOBSConnectedToken(lhs):
+	case isBooleanConditionToken(lhs):
 		e.rhsRefreshBtn.Hide()
 		e.rhsEntry.SetOptions([]string{"true", "false"})
 		e.rhsHintLbl.SetText("Choose true/false or enter a %value%.")
@@ -712,9 +712,11 @@ func isOBSSceneToken(lhs string) bool {
 	}
 }
 
-func isOBSConnectedToken(lhs string) bool {
+func isBooleanConditionToken(lhs string) bool {
 	switch strings.ToLower(strings.TrimSpace(lhs)) {
-	case "%obs.connected%", "%obsconnected%":
+	case "%obs.connected%", "%obsconnected%",
+		"%cc.paused%", "%ccpaused%", "%subtitles.paused%", "%subtitlespaused%",
+		"%inputmuted%", "%lookupexists%":
 		return true
 	default:
 		return false
