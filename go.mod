@@ -16,7 +16,7 @@ require (
 	github.com/gen2brain/malgo v0.11.26
 	github.com/k2-fsa/sherpa-onnx-go v1.13.8
 	github.com/mrpoundsign/appinstaller v0.2.0
-	github.com/mrpoundsign/gotiktoklive v0.0.5-tc.1
+	github.com/mrpoundsign/gotiktoklive v0.0.5-tc.2
 	github.com/stretchr/testify v1.11.1
 	github.com/tetratelabs/wazero v1.12.0
 	github.com/yatagai-mm/byrd v0.2.1

@@ -90,8 +90,8 @@ github.com/mattn/go-runewidth v0.0.24 h1:cpokDiIn0MGnhdHwuWnJBITySJ20QyNGnY2kR/a
 github.com/mattn/go-runewidth v0.0.24/go.mod h1:XBkDxAl56ILZc9knddidhrOlY5R/pDhgLpndooCuJAs=
 github.com/mrpoundsign/appinstaller v0.2.0 h1:cnlA5RPcT5FeSSSqYRKmD1S4Ah8HmMcA2/rPGBVjUb8=
 github.com/mrpoundsign/appinstaller v0.2.0/go.mod h1:Je6b4je9HB1M3oFSFp6lFSkmCMHN3QjPuOp92TNmop4=
-github.com/mrpoundsign/gotiktoklive v0.0.5-tc.1 h1:4FcU5V4k3p2spda5zFbO9Zvh82da2xrSfbVIWw6aqtc=
-github.com/mrpoundsign/gotiktoklive v0.0.5-tc.1/go.mod h1:bB7Dfsott0RqImGkUhnDEsaEXEz29aMIoCBbeCNerxA=
+github.com/mrpoundsign/gotiktoklive v0.0.5-tc.2 h1:iLd8m717mQBgoAOeEMRhJDx88Z6rIQE7OG/3jSZkEFU=
+github.com/mrpoundsign/gotiktoklive v0.0.5-tc.2/go.mod h1:bB7Dfsott0RqImGkUhnDEsaEXEz29aMIoCBbeCNerxA=
 github.com/ncruces/go-strftime v1.0.0 h1:HMFp8mLCTPp341M/ZnA4qaf7ZlsbTc+miZjCLOFAw7w=
 github.com/ncruces/go-strftime v1.0.0/go.mod h1:Fwc5htZGVVkseilnfgOVb9mKy6w1naJmn9CehxcKcls=
 github.com/nfnt/resize v0.0.0-20180221191011-83c6a9932646 h1:zYyBkD/k9seD2A7fsi6Oo2LfFZAehjjQMERAvZLEDnQ=
