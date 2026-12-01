@@ -165,3 +165,143 @@ func TestBotTemplateVarsWithDeclared(t *testing.T) {
 		t.Fatalf("unexpected third declared var: %+v", vars[2])
 	}
 }
+
+func TestBotTemplateVarSamplesAndDocsLinks(t *testing.T) {
+	for _, tv := range BotTemplateVars() {
+		sample := templateVarSampleValue(tv.Var)
+		if sample == "" || sample == "Sample" {
+			t.Errorf("expected realistic sample value for %s, got %q", tv.Var, sample)
+		}
+	}
+
+	if got := botTemplateDocsURL("List Source"); got != "https://mrpoundsign.com/TownCrier/actions.html#lists-loops" {
+		t.Errorf("unexpected List Source docs URL: %q", got)
+	}
+	if got := botTemplateDocsURL("Left Value"); got != "https://mrpoundsign.com/TownCrier/actions.html#conditions" {
+		t.Errorf("unexpected Left Value docs URL: %q", got)
+	}
+	if got := botTemplateDocsURL("Right Value"); got != "https://mrpoundsign.com/TownCrier/actions.html#conditions" {
+		t.Errorf("unexpected Right Value docs URL: %q", got)
+	}
+	if got := botTemplateDocsURL("Chat Message"); got != "https://mrpoundsign.com/TownCrier/actions.html#tokens" {
+		t.Errorf("unexpected Chat Message docs URL: %q", got)
+	}
+}
+
+func TestBotVarsHelpDialogLayoutAndFilter(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	app.Settings().SetTheme(NewObsidianTheme())
+	win := app.NewWindow("Bot Vars Modal")
+	win.Resize(fyne.NewSize(900, 700))
+	win.Show()
+	defer win.Close()
+
+	entry := widget.NewEntry()
+	marker := newTemplateHelpMarker(win, "bot_vars", "List Source", BotTemplateVars(), nil, entry)
+	marker.Tapped(nil)
+
+	overlays := win.Canvas().Overlays().List()
+	if len(overlays) == 0 {
+		t.Fatal("expected bot_vars help dialog overlay to be shown")
+	}
+	captureBotTabShotPNG(t, win, "shot_10_bot_vars_help.png")
+	for _, ov := range overlays {
+		ov.Hide()
+	}
+}
+
+func TestBotListAndNumericTemplateVarsOnlyValidTypes(t *testing.T) {
+	st, err := bot.OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.SetGlobalVar("runtime_vips", "list", `["Bob","Carol"]`, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetGlobalVar("streamers", "list", `["GZClayground","@Karen"]`, false); err != nil {
+		t.Fatal(err)
+	}
+
+	botCfg := config.BotAutomationConfig{
+		Variables: []config.BotVariableDef{
+			{Name: "streamers", Scope: "global", Kind: "string", DefaultValue: "[]"},
+			{Name: "user_zoom", Scope: "global", Kind: "float", DefaultValue: "0"},
+			{Name: "deaths", Scope: "session", Kind: "int", DefaultValue: "0"},
+			{Name: "shoutouts", Scope: "session", Kind: "list", DefaultValue: ""},
+			{Name: "banner", Scope: "global", Kind: "string", DefaultValue: "hi"},
+			{Name: "brb_mode", Scope: "session", Kind: "bool", DefaultValue: "false"},
+		},
+	}
+	act := &config.BotActionDef{
+		ID:   "a1",
+		Name: "Act",
+		Variables: []config.BotVariableDef{
+			{Name: "tmp_list", Scope: "action", Kind: "list", DefaultValue: `["x"]`},
+			{Name: "tmp_num", Scope: "action", Kind: "int", DefaultValue: "1"},
+			{Name: "tmp_txt", Scope: "action", Kind: "string", DefaultValue: "abc"},
+		},
+	}
+
+	listVars := BotListTemplateVars(botCfg, act, st)
+	listTokens := make(map[string]TemplateVar, len(listVars))
+	for _, tv := range listVars {
+		listTokens[tv.Var] = tv
+	}
+	for _, want := range []string{"%global.streamers%", "%global.runtime_vips%", "%session.shoutouts%", "%action.tmp_list%", "%rawInput%", "%httpResponse%"} {
+		if _, ok := listTokens[want]; !ok {
+			t.Errorf("expected BotListTemplateVars to include %s, got %+v", want, listVars)
+		}
+	}
+	for _, forbid := range []string{"%global.<list>%", "%session.<list>%", "%action.<list>%", "%user.<list>%", "%global.user_zoom%", "%session.deaths%", "%global.banner%", "%session.brb_mode%", "%action.tmp_num%", "%action.tmp_txt%", "%obs.scene%", "%amount%"} {
+		if _, ok := listTokens[forbid]; ok {
+			t.Errorf("expected BotListTemplateVars to exclude %s", forbid)
+		}
+	}
+
+	numVars := BotNumericTemplateVars(botCfg, act, st)
+	numTokens := make(map[string]TemplateVar, len(numVars))
+	for _, tv := range numVars {
+		numTokens[tv.Var] = tv
+	}
+	for _, want := range []string{"%global.user_zoom%", "%session.deaths%", "%action.tmp_num%", "%global.streamers.count%", "%global.runtime_vips.count%", "%session.shoutouts.count%", "%action.tmp_list.count%", "%amount%", "%count%", "%loopIndex%", "%httpStatus%"} {
+		if _, ok := numTokens[want]; !ok {
+			t.Errorf("expected BotNumericTemplateVars to include %s, got %+v", want, numVars)
+		}
+	}
+	for _, forbid := range []string{"%global.<key>%", "%session.<key>%", "%action.<key>%", "%user.<key>%", "%global.<list>.count%", "%global.banner%", "%session.brb_mode%", "%action.tmp_txt%", "%global.streamers%", "%obs.scene%", "%user%"} {
+		if _, ok := numTokens[forbid]; ok {
+			t.Errorf("expected BotNumericTemplateVars to exclude %s", forbid)
+		}
+	}
+
+	// Text / TTS variable helper expands list variables into readable accessors instead of raw JSON arrays.
+	textVars := BotTemplateVarsWithDeclared(botCfg, act, st)
+	textTokens := make(map[string]TemplateVar, len(textVars))
+	for _, tv := range textVars {
+		textTokens[tv.Var] = tv
+	}
+	for _, forbidRaw := range []string{"%global.streamers%", "%session.shoutouts%", "%action.tmp_list%"} {
+		if _, ok := textTokens[forbidRaw]; ok {
+			t.Errorf("expected BotTemplateVarsWithDeclared to exclude raw JSON list token %s", forbidRaw)
+		}
+	}
+	for _, wantAcc := range []string{
+		"%global.streamers.join%", "%global.streamers.count%", "%global.streamers.random%",
+		"%session.shoutouts.join%", "%action.tmp_list.join%",
+	} {
+		tv, ok := textTokens[wantAcc]
+		if !ok {
+			t.Errorf("expected BotTemplateVarsWithDeclared to include %s", wantAcc)
+		} else if tv.Sample == "" {
+			t.Errorf("expected non-empty sample for %s", wantAcc)
+		}
+	}
+	if got := textTokens["%global.streamers.join%"].Sample; got != "GZClayground, @Karen" {
+		t.Errorf("expected join sample %q, got %q", "GZClayground, @Karen", got)
+	}
+	if got := textTokens["%global.streamers.count%"].Sample; got != "2" {
+		t.Errorf("expected count sample %q, got %q", "2", got)
+	}
+}
