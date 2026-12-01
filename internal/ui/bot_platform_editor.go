@@ -149,6 +149,12 @@ func (e *botPlatformActionEditor) rebuildFields() {
 			widget.NewFormItem("Tags", e.tagsEntry),
 			widget.NewFormItem("", e.hintLbl),
 		}
+	case "lookup_user":
+		e.hintLbl.SetText("Checks whether the Twitch user exists via Helix GET /users (with in-memory TTL cache). Sets %lookupExists% (true/false), %lookupUser%, %lookupDisplayName%, and %lookupUserId%. Does not stop the action if missing — use If / Else on %lookupExists%.")
+		items = []*widget.FormItem{
+			widget.NewFormItem("Target User", withBotVarHelpVars(e.win, "Lookup Target User", e.targetEntry, e.botVars, e.onStatus)),
+			widget.NewFormItem("", e.hintLbl),
+		}
 	default: // "shoutout"
 		e.hintLbl.SetText("Validates that the Twitch user exists before sending a native /shoutout. Stops the action immediately (skipping later steps) if validation or /shoutout fails.")
 		items = []*widget.FormItem{
@@ -185,6 +191,8 @@ func (e *botPlatformActionEditor) ApplyTo(dst *config.BotSubActionDef) {
 		dst.Text = strings.TrimSpace(e.titleEntry.Text)
 		dst.ChannelCategory = strings.TrimSpace(e.categoryEntry.Text)
 		dst.ChannelTags = splitCommaTrim(e.tagsEntry.Text)
+	case "lookup_user":
+		dst.Target = strings.TrimSpace(e.targetEntry.Text)
 	default: // "shoutout"
 		dst.Target = strings.TrimSpace(e.targetEntry.Text)
 		switch e.sendAsSelect.Selected {

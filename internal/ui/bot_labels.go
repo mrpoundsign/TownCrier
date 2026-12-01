@@ -218,6 +218,7 @@ var botConditionLHSPresetOptions = []botOption{
 	{Key: "%obs.previewScene%", Label: "Preview OBS Scene (%obs.previewScene%)"},
 	{Key: "%obs.connected%", Label: "OBS Connected (%obs.connected%)"},
 	{Key: "%cc.paused%", Label: "Voice Subtitles Paused (%cc.paused%)"},
+	{Key: "%lookupExists%", Label: "Lookup User Exists (%lookupExists%)"},
 	{Key: "%user%", Label: "Triggering User (%user%)"},
 	{Key: "%arg0%", Label: "First Command Arg (%arg0%)"},
 	{Key: "%rawInput%", Label: "Full Message Input (%rawInput%)"},
@@ -281,6 +282,7 @@ var botPlatformActionPlatformOptions = []botOption{
 
 var botTwitchActionOpOptions = []botOption{
 	{Key: "shoutout", Label: "Send Shoutout (/shoutout)"},
+	{Key: "lookup_user", Label: "Lookup User (Check If Exists)"},
 	{Key: "create_clip", Label: "Create Clip"},
 	{Key: "stream_marker", Label: "Create Stream Marker"},
 	{Key: "update_channel_info", Label: "Update Channel Info (Title / Category / Tags)"},

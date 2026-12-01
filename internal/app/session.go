@@ -50,6 +50,7 @@ var (
 type Session struct {
 	mu      sync.RWMutex
 	running bool
+	closed  atomic.Bool
 
 	cfg     *config.Config
 	secrets secrets.Store
@@ -677,6 +678,9 @@ func (s *Session) Stop() error {
 
 // Close permanently shuts down the session, queue dispatcher, and platform connectors.
 func (s *Session) Close() error {
+	if !s.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	s.mu.Lock()
 	s.running = false
 	s.onTwitchStatus = nil
@@ -3982,6 +3986,19 @@ func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformAct
 
 	op := strings.ToLower(strings.TrimSpace(req.Operation))
 	switch op {
+	case "lookup_user":
+		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
+		info, exists, err := s.twitchConnector.LookupUser(ctx, target)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{
+			ResolvedUser:    info.Login,
+			ResolvedDisplay: info.DisplayName,
+			ResolvedID:      info.ID,
+			UserExists:      &exists,
+		}, nil
+
 	case "shoutout":
 		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
 		if target == "" {

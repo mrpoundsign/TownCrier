@@ -31,9 +31,11 @@ type PlatformActionRequest struct {
 
 // PlatformActionResult returns metadata produced by a platform-native bot sub-action.
 type PlatformActionResult struct {
-	ClipURL      string
-	ResolvedUser string
-	ResolvedID   string
+	ClipURL         string
+	ResolvedUser    string
+	ResolvedDisplay string
+	ResolvedID      string
+	UserExists      *bool
 }
 
 // HostBridge connects the bot automation engine to TownCrier subsystems without import cycles.

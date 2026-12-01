@@ -43,9 +43,10 @@
                   <li><a class="sidebar-sublink" href="#obs-control">3. Controlling OBS Studio</a></li>
                   <li><a class="sidebar-sublink" href="#triggers">4. All Automation Triggers</a></li>
                   <li><a class="sidebar-sublink" href="#subactions-logic">5. Sub-Actions, Logic &amp; %Vars%</a></li>
-                  <li><a class="sidebar-sublink" href="#recipes">6. Step-by-Step Recipes</a></li>
+                  <li><a class="sidebar-sublink" href="#recipes">6. Quick OBS &amp; Voice Recipes</a></li>
                 </ul>
               </li>
+              <li><a class="sidebar-link" href="actions.html">Actions, Vars &amp; Recipes</a></li>
               <li><a class="sidebar-link" href="translation-guides.html">Translation Setup Guides</a></li>
               <li><a class="sidebar-link" href="api.html">Control API Reference</a></li>
             </ul>
@@ -87,7 +88,7 @@
             </p>
             <ul>
               <li><strong>Independent from Voice Subtitles:</strong> You can enable <strong>Voice Detection (Offline Speech Recognition / Whisper)</strong> purely to trigger Bot Actions and OBS controls by voice without turning on <strong>Voice Subtitles</strong> or broadcasting captions.</li>
-              <li><strong>Reusable Actions:</strong> Every workflow you build lives in <strong>Bot &rarr; Actions &amp; Sub-Actions</strong> as an ordered list of steps. Any voice phrase, chat <code>!command</code>, stream alert, OBS event, timer, plugin trigger, or PoundControl button can invoke the same Action.</li>
+              <li><strong>Reusable, Groupable Actions &amp; Offline Testing:</strong> Every workflow lives in <strong>Bot &rarr; Actions &amp; Sub-Actions</strong>, where you can organize Actions into foldable virtual <strong>Groups</strong> and attach <strong>Test Run Variables</strong> inside <strong>Edit Bot Action</strong> to test with realistic simulated inputs via <strong>Test Run</strong>. Any voice phrase, chat <code>!command</code>, stream alert, OBS event, timer, plugin trigger, or PoundControl button can invoke the same Action.</li>
               <li><strong>Blocking &amp; Concurrent Queues:</strong> Configure named execution queues in <strong>Bot &rarr; Queues &amp; Variables</strong>. Assign camera animations or multi-step scenes to a sequential (blocking) queue so <em>Zoom &rarr; Wait &rarr; Reset</em> finishes cleanly before the next trigger fires, while lightweight alerts run concurrently.</li>
             </ul>
             <div class="callout">
@@ -366,13 +367,18 @@
             <span class="badge">Logic &amp; State</span>
             <h2>5. Sub-Actions, If/Else Conditions &amp; <code>%Variables%</code></h2>
             <p>
-              Compose Actions from 14 built-in sub-action building blocks in <strong>Bot &rarr; Actions &amp; Sub-Actions</strong>, complete with a clickable <strong><code>%values%</code></strong> helper popup next to text and condition fields:
+              Compose Actions from <strong>18 built-in sub-action building blocks</strong> in <strong>Bot &rarr; Actions &amp; Sub-Actions</strong>, complete with a categorized clickable <strong><code>?</code></strong> variable helper popup (filterable by scope/category and keyword with type-aware list/numeric presets). For deep-dive argument parsing (<code>%arg0%</code>, <code>%targetUser%</code>, <code>%rawInput%</code>), all tokens, 5 variable scopes, lists, and <code>For Each</code> loops, see the dedicated <a href="actions.html">Bot Actions, Arguments, Variables &amp; Recipes</a> guide.
             </p>
+            <div class="btn-group">
+              <a class="btn" href="actions.html">Full Actions &amp; Variables Guide</a>
+              <a class="btn btn-secondary" href="actions.html#arguments">Chat Arguments (<code>%arg0%</code> / <code>%targetUser%</code>)</a>
+              <a class="btn btn-secondary" href="actions.html#lists-loops">Lists &amp; <code>For Each</code> Loops</a>
+            </div>
 
-            <h3>All 14 Sub-Action Types</h3>
+            <h3>All 18 Sub-Action Types (Summary)</h3>
             <div tabindex="0" role="region" aria-labelledby="tbl-subactions-caption" class="table-wrapper">
               <table class="api-table table-subactions">
-                <caption id="tbl-subactions-caption">Complete list of TownCrier Bot Sub-Actions</caption>
+                <caption id="tbl-subactions-caption">Summary of all 18 TownCrier Bot Sub-Actions (see Actions Guide for full parameters)</caption>
                 <thead>
                   <tr>
                     <th scope="col">Sub-Action</th>
@@ -397,9 +403,19 @@
                     <td>Play local WAV/MP3 sound effects through your configured playback device</td>
                   </tr>
                   <tr>
+                    <th scope="row"><code>Control Voice Subtitles (CC)</code></th>
+                    <td>Audio &amp; Speech</td>
+                    <td>Toggle Pause/Resume, Pause, Resume, or Clear Active Subtitle on TownCrier's offline Whisper captions</td>
+                  </tr>
+                  <tr>
                     <th scope="row"><code>Send Chat Message</code></th>
                     <td>Chat Output</td>
-                    <td>Reply in Twitch or YouTube Live chat (with optional Twitch Announcement color/mode)</td>
+                    <td>Reply in Twitch or YouTube Live chat (with Twitch <strong>Send As</strong> Auto/Bot/Broadcaster and Announcement mode)</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Platform Action (Twitch)</code></th>
+                    <td>Platform Native</td>
+                    <td>Run validated Twitch Helix actions: <strong>Lookup User (Check If Exists)</strong> (in-memory cached, sets <code>%lookupExists%</code>/<code>%lookupUser%</code>/<code>%lookupDisplayName%</code>/<code>%lookupUserId%</code> without stopping if missing), <strong>Send Shoutout</strong>, <strong>Create Clip</strong> (<code>%clipUrl%</code>), <strong>Create Stream Marker</strong>, or <strong>Update Channel Info</strong></td>
                   </tr>
                   <tr>
                     <th scope="row"><code>Moderate User / Message</code></th>
@@ -407,14 +423,24 @@
                     <td>Delete message, Timeout (duration + reason), Ban, or Unban user on connected platforms</td>
                   </tr>
                   <tr>
+                    <th scope="row"><code>Fulfill / Refund Channel Point Redemption</code></th>
+                    <td>Platform Native</td>
+                    <td>Mark a Twitch Channel Point redemption <code>FULFILLED</code> or <code>CANCELED</code> (auto-uses <code>%rewardId%</code> and <code>%redemptionId%</code>)</td>
+                  </tr>
+                  <tr>
                     <th scope="row"><code>Set Variable</code> / <code>Increment Variable</code></th>
                     <td>Variables</td>
-                    <td>Set, delete, or add numeric deltas (<code>+1</code>, <code>-1</code>, floats) across Global, Session, Per-Action, or Per-User scopes</td>
+                    <td>Set, transform (<code>Regex Extract</code> / <code>Regex Replace</code>), mutate lists (<code>Add Unique</code>, <code>Append</code>, <code>Remove</code>, <code>Clear</code>), or add numeric deltas across Global, Session, Per-Action, Per-User, and Argument scopes</td>
                   </tr>
                   <tr>
                     <th scope="row"><code>If / Else Condition</code></th>
                     <td>Logic Flow</td>
-                    <td>Compare values using 9 operators (<code>Equals</code>, <code>Does Not Equal</code>, <code>Contains</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>Is Empty</code>, <code>Is Not Empty</code>); branch via Continue, Break, Run Action, or Run Action &amp; Stop—with live OBS scene pickers when Left Value is an OBS scene token</td>
+                    <td>Compare values using 11 operators (<code>Equals</code>, <code>Does Not Equal</code>, <code>Contains</code>, <code>Contains Item (List)</code>, <code>Does Not Contain Item (List)</code>, <code>&gt;</code>, <code>&ge;</code>, <code>&lt;</code>, <code>&le;</code>, <code>Is Empty</code>, <code>Is Not Empty</code>) with Case Insensitive toggle and live OBS scene pickers</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>For Each (Loop Over List)</code></th>
+                    <td>Logic Flow</td>
+                    <td>Iterate over up to 250 list items, invoking a Target Action per element with <code>%item%</code> / <code>%targetUser%</code>, <code>%loopIndex%</code>, <code>%loopCount%</code>, and optional delay</td>
                   </tr>
                   <tr>
                     <th scope="row"><code>Wait / Delay</code> &amp; <code>Stop Action (Break)</code></th>
@@ -440,12 +466,12 @@
               </table>
             </div>
 
-            <h3>Variable Scopes &amp; Built-In <code>%Tokens%</code></h3>
-            <p>Explicitly declare reusable Global, Session, and Per-Action variables in <strong>Bot &rarr; Queues &amp; Variables</strong> (with one-click reset to defaults) and reference them anywhere inside text, URLs, OBS Text Sources, or If/Else conditions:</p>
+            <h3>Variable Scopes &amp; Key Built-In <code>%Tokens%</code></h3>
+            <p>Declare reusable Global and Session variables (including <code>List / Array</code> lists) in <strong>Bot &rarr; Queues &amp; Variables</strong>, Per-Action variables inside <strong>Edit Bot Action</strong>, and inspect the <a href="actions.html#tokens">Complete %Token% Reference</a> for every placeholder:</p>
 
             <div tabindex="0" role="region" aria-labelledby="tbl-vars-caption" class="table-wrapper">
               <table class="api-table table-vars">
-                <caption id="tbl-vars-caption">Variable scopes, live OBS state tokens, and built-in dynamic helpers</caption>
+                <caption id="tbl-vars-caption">Five variable scopes, live OBS/subtitle tokens, and dynamic helpers</caption>
                 <thead>
                   <tr>
                     <th scope="col">Syntax / Token</th>
@@ -457,12 +483,12 @@
                   <tr>
                     <th scope="row"><code>%global.&lt;key&gt;%</code></th>
                     <td>Persistent SQLite</td>
-                    <td>Saved across TownCrier restarts (e.g. all-time sub counter, persistent settings)</td>
+                    <td>Saved across TownCrier restarts (supports <code>.count</code>, <code>.join</code>, <code>.random</code>, <code>[0]</code> on lists)</td>
                   </tr>
                   <tr>
                     <th scope="row"><code>%session.&lt;key&gt;%</code></th>
                     <td>Current Stream</td>
-                    <td>Automatically resets back to declared defaults whenever a fresh stream session begins (e.g. daily deaths counter)</td>
+                    <td>Automatically resets back to declared defaults whenever a fresh stream session begins</td>
                   </tr>
                   <tr>
                     <th scope="row"><code>%action.&lt;key&gt;%</code></th>
@@ -475,14 +501,14 @@
                     <td>Persisted individually per triggering user across restarts (e.g. loyalty points, user welcome count)</td>
                   </tr>
                   <tr>
-                    <th scope="row"><code>%obs.scene%</code>, <code>%obs.previousScene%</code>, <code>%obs.previewScene%</code>, <code>%obs.connected%</code>, <code>%obsResponse%</code></th>
-                    <td>Live OBS State</td>
-                    <td>Always reflects live OBS WebSocket program/preview/previous scene names, connection status, and last custom OBS RPC JSON</td>
+                    <th scope="row"><code>%&lt;argName&gt;%</code> (e.g. <code>%targetUser%</code>, <code>%arg0%</code>, <code>%rawInput%</code>)</th>
+                    <td>Argument (Current Run)</td>
+                    <td>Populated automatically from chat commands, voice transcripts, stream alerts, or <code>For Each</code> loops; editable via <code>Set Variable</code> (including Regex Extract/Replace)</td>
                   </tr>
                   <tr>
-                    <th scope="row"><code>%user%</code>, <code>%displayName%</code>, <code>%platform%</code>, <code>%message%</code>, <code>%rawInput%</code>, <code>%arg0%</code>, <code>%command%</code>, <code>%transcript%</code>, <code>%voicePhrase%</code>, <code>%amount%</code>, <code>%reward%</code></th>
-                    <td>Trigger Context</td>
-                    <td>Populated automatically from the chat command, Whisper voice transcript, stream event, or timer that launched the Action</td>
+                    <th scope="row"><code>%obs.scene%</code>, <code>%obs.previousScene%</code>, <code>%obs.previewScene%</code>, <code>%obs.connected%</code>, <code>%cc.paused%</code></th>
+                    <td>Live OBS &amp; Subtitles State</td>
+                    <td>Always reflects live OBS WebSocket program/preview/previous scene names, connection status, and Voice Subtitles pause state</td>
                   </tr>
                   <tr>
                     <th scope="row"><code>%random(min,max)%</code> &amp; <code>%pick(a,b,c)%</code></th>
@@ -493,8 +519,8 @@
               </table>
             </div>
             <figure class="media-card">
-              <img src="screenshots/bot-actions.png" alt="TownCrier Bot Actions tab with collapsible actions and Expand All or Collapse All controls" width="1280" height="880" loading="lazy">
-              <figcaption>Bot &rarr; Actions: collapsible Action cards (collapsed by default on launch with Expand All / Collapse All controls) and ordered Sub-Actions.</figcaption>
+              <img src="screenshots/bot-actions.png" alt="TownCrier Bot Actions tab with foldable Action Groups and Expand All or Collapse All controls" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; Actions: foldable Action Groups, collapsible Action cards with Expand All / Collapse All controls, and ordered Sub-Actions.</figcaption>
             </figure>
             <figure class="media-card">
               <img src="screenshots/bot-queues-vars.png" alt="TownCrier Bot Queues and Persistent Variables tab" width="1280" height="880" loading="lazy">
@@ -502,10 +528,13 @@
             </figure>
           </section>
 
-          <!-- 6. Step-by-Step Practical Recipes -->
+          <!-- 6. Quick OBS & Voice Recipes -->
           <section id="recipes" class="card">
             <span class="badge">Examples</span>
-            <h2>6. Practical Configuration Recipes</h2>
+            <h2>6. Quick OBS &amp; Voice Recipes (More in Actions Guide)</h2>
+            <p>
+              Below are two OBS-focused examples. For 10 complete recipes—including <code>!so</code> shoutouts with deduplication, iterating lists with <code>For Each</code> (<code>!rollcall</code>), viewer raffle queues (<code>!join</code> / <code>!pickwinner</code>), Channel Point auto-refunds, HTTP webhooks, and OBS mic-mute CC pausing—visit <a href="actions.html#recipes">Bot Actions &amp; Practical Recipes</a>.
+            </p>
 
             <h3>Recipe 1: Hands-Free Voice Camera Zoom &amp; Auto-Reset</h3>
             <p>Speak <code>&ldquo;Hey Crier, zoom in&rdquo;</code> mid-game to punch in your facecam for 4 seconds—but only when OBS is currently on your <em>Gaming</em> scene:</p>
@@ -523,25 +552,7 @@
             </ol>
             <p><strong>OBS Studio Mode tip:</strong> When Studio Mode is enabled with OBS's default <em>Duplicate Scene</em> option checked, live transform/zoom updates affect the underlying scene and won't show on Program until you transition. Click the gear icon next to the OBS Transition controls and uncheck <strong>Duplicate Scene</strong> if you want zoom/transform actions to update Program immediately.</p>
 
-            <h3>Recipe 2: Chat &amp; Voice <code>!deaths</code> Counter Updating an OBS Text Source</h3>
-            <p>Let moderators in chat (or you by voice) increment a live stream-session death counter displayed right on OBS:</p>
-            <ol>
-              <li>In <strong>Bot &rarr; Queues &amp; Variables</strong>, declare Variable Name = <code>deaths</code>, Scope = <code>Session (Current Stream)</code>, Kind = <code>Whole Number (Int)</code>, Default = <code>0</code> (resets to <code>0</code> automatically every stream).</li>
-              <li>Create an Action <code>Add Death</code> with:
-                <br>&bull; <strong>Increment Variable:</strong> Scope = <code>Session</code>, Key = <code>deaths</code>, Delta = <code>1</code>.
-                <br>&bull; <strong>Control OBS Studio:</strong> Operation = <code>Set Text Source</code>, Input = <code>DeathCounterText</code>, Text = <code>Deaths: %session.deaths%</code>.
-                <br>&bull; <strong>Speak Text-to-Speech (TTS):</strong> <code>%pick(Ouch!,Another one bites the dust!,Total is now %session.deaths%!)%</code>.
-                <br>&bull; <strong>Send Chat Message:</strong> <code>%user% logged death #%session.deaths%!</code></li>
-              <li>Attach both a Chat Command (<code>!death</code>, Mod/Broadcaster, <strong>Consume TTS</strong> checked) and a Voice Command (<code>log death</code>) to <code>Add Death</code>.</li>
-            </ol>
-
-            <h3>Recipe 3: Automatic BRB Routine When Switching OBS Scenes</h3>
-            <ol>
-              <li>Create an Action <code>Enter BRB Mode</code> that mutes your mic in OBS (<code>Mute / Unmute / Toggle Input</code> &rarr; <code>Mute</code> on <code>Mic/Aux</code>), pauses or resumes CrowdDJ via <code>Run Plugin Action</code>, and announces <code>Be right back!</code> in chat.</li>
-              <li>In <strong>Bot &rarr; Triggers &amp; Timers</strong>, add a trigger with Source = <strong>OBS Studio Event</strong>, Event = <code>CurrentProgramSceneChanged</code>, Target = <code>Enter BRB Mode</code>, and add an <code>If / Else Condition</code> checking <code>%sceneName% Equals BRB</code> (else Break) as step 1.</li>
-            </ol>
-
-            <h3>Recipe 4: Custom OBS Vendor / Hotkey JSON Request</h3>
+            <h3>Recipe 2: Custom OBS Vendor / Hotkey JSON Request</h3>
             <p>Need an OBS plugin feature not in the 17 built-in presets? Select <code>Custom OBS WebSocket Request</code>:</p>
             <figure class="code-figure">
               <figcaption id="fig-obs-custom-json">Example OBS WebSocket v5 requestType and JSON requestData:</figcaption>
@@ -562,6 +573,10 @@ TriggerHotkeyByName
 }</code></pre>
               </div>
             </figure>
+            <div class="btn-group">
+              <a class="btn" href="actions.html#recipes">Explore All 10 Bot Action Recipes</a>
+              <a class="btn btn-secondary" href="actions.html#tokens">View Complete %Token% Reference</a>
+            </div>
           </section>
         </main>
 
@@ -572,6 +587,7 @@ TriggerHotkeyByName
             <a href="getting-started.html">Getting Started</a>
             <a href="features.html">Features &amp; Config Guide</a>
             <a href="automation.html">Voice, OBS &amp; Automation</a>
+            <a href="actions.html">Actions &amp; Recipes</a>
             <a href="translation-guides.html">Translation Guides</a>
             <a href="api.html">Control API Reference</a>
             <a href="privacy.html">Privacy Policy</a>

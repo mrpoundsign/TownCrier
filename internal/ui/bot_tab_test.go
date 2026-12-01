@@ -1638,6 +1638,10 @@ func TestBotForEachEditorAndSummary(t *testing.T) {
 	ed := newBotForEachEditor(win, cfg.Bot, nil, cur, targetActLabels, targetMap, targetRevMap, botVars, nil)
 
 	require.Equal(t, []string{"%global.vip_shoutouts%", "%session.shouted_out%"}, declaredListTokens(cfg.Bot, nil))
+	require.NotNil(t, ed.listSourceSelect)
+	require.Equal(t, &ed.listSourceSelect.Entry, ed.listSourceEntry)
+	require.LessOrEqual(t, len(ed.listSourceEntry.PlaceHolder), 30)
+	require.Contains(t, ed.listHintLbl.Text, "2 declared List / Array variable(s)")
 	require.Equal(t, "%global.vip_shoutouts%", ed.listSourceEntry.Text)
 	require.Equal(t, "item", ed.itemVarEntry.Text)
 
@@ -1667,4 +1671,732 @@ func TestBotForEachEditorAndSummary(t *testing.T) {
 		`For Each %arg0% in "%session.shouted_out%" -> Shoutout User (500ms delay, stop on break)`,
 		view.summarizeSubAction(cfg.Bot, out),
 	)
+}
+
+func TestBotForEachEditorEmptyListVarsAndTyping(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("For Each Empty Lists")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	// Declare non-list variables only; List Source should NOT mount an empty SelectEntry dropdown.
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "shoutouts", Scope: "session", Kind: "string", DefaultValue: ""},
+		{Name: "deaths", Scope: "session", Kind: "int", DefaultValue: "0"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-shout", Name: "Shoutout", Enabled: true},
+	}
+
+	view := NewBotTabView(win, nil, nil)
+	targetActLabels, targetMap, targetRevMap := view.actionDisplayMap(cfg.Bot)
+	ed := newBotForEachEditor(win, cfg.Bot, nil, config.BotSubActionDef{Kind: "foreach"}, targetActLabels, targetMap, targetRevMap, nil, nil)
+
+	require.Nil(t, ed.listSourceSelect)
+	require.NotNil(t, ed.listSourceEntry)
+	require.LessOrEqual(t, len(ed.listSourceEntry.PlaceHolder), 30)
+	require.Contains(t, ed.listHintLbl.Text, "No List / Array variables declared yet")
+
+	win.SetContent(container.NewPadded(ed.CanvasObject()))
+	win.Resize(fyne.NewSize(540, 420))
+	win.Show()
+
+	test.Type(ed.listSourceEntry, "%session.shoutouts%")
+	require.Equal(t, "%session.shoutouts%", ed.listSourceEntry.Text)
+
+	out := config.BotSubActionDef{Kind: "foreach"}
+	ed.ApplyTo(&out)
+	require.Equal(t, "%session.shoutouts%", out.ListSource)
+}
+
+func TestBotForEachEditorDropdownSelection(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("For Each Dropdown")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "streamers", Scope: "global", Kind: "list", DefaultValue: `["Alice","Bob"]`},
+		{Name: "shoutouts", Scope: "session", Kind: "list", DefaultValue: ""},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-shout", Name: "Shoutout", Enabled: true},
+	}
+
+	view := NewBotTabView(win, nil, nil)
+	targetActLabels, targetMap, targetRevMap := view.actionDisplayMap(cfg.Bot)
+	ed := newBotForEachEditor(win, cfg.Bot, nil, config.BotSubActionDef{Kind: "foreach"}, targetActLabels, targetMap, targetRevMap, nil, nil)
+
+	require.NotNil(t, ed.listSourceSelect)
+	win.SetContent(container.NewPadded(ed.CanvasObject()))
+	win.Resize(fyne.NewSize(540, 420))
+	win.Show()
+
+	// Verify both dropdown tap and direct typing work cleanly.
+	if btn, ok := ed.listSourceSelect.ActionItem.(fyne.Tappable); ok {
+		test.Tap(btn)
+		require.NotEmpty(t, win.Canvas().Overlays().List())
+		for _, ov := range win.Canvas().Overlays().List() {
+			ov.Hide()
+		}
+	}
+	test.Type(ed.listSourceEntry, "%session.shoutouts%")
+	out := config.BotSubActionDef{Kind: "foreach"}
+	ed.ApplyTo(&out)
+	require.Equal(t, "%session.shoutouts%", out.ListSource)
+}
+
+func TestBotTypedVariableSelectorsFilterInvalidTypes(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Typed Bot Selectors")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "user_zoom", Scope: "global", Kind: "float", DefaultValue: "0"},
+		{Name: "banner_text", Scope: "global", Kind: "string", DefaultValue: "hello"},
+		{Name: "vip_list", Scope: "global", Kind: "list", DefaultValue: `["Alice"]`},
+		{Name: "deaths", Scope: "session", Kind: "int", DefaultValue: "0"},
+		{Name: "active_flag", Scope: "session", Kind: "bool", DefaultValue: "false"},
+		{Name: "shoutouts", Scope: "session", Kind: "list", DefaultValue: ""},
+	}
+	act := &config.BotActionDef{
+		ID:      "act-1",
+		Name:    "Test",
+		Enabled: true,
+		Variables: []config.BotVariableDef{
+			{Name: "tmp_list", Scope: "action", Kind: "list", DefaultValue: ""},
+			{Name: "tmp_int", Scope: "action", Kind: "int", DefaultValue: "1"},
+		},
+	}
+
+	// 1. For Each List Source ? helper only exposes real List / Array variables & list-capable tokens.
+	feEd := newBotForEachEditor(win, cfg.Bot, act, config.BotSubActionDef{Kind: "foreach"}, []string{"Test"}, map[string]string{"Test": "act-1"}, map[string]string{"act-1": "Test"}, BotListTemplateVars(cfg.Bot, act, nil), nil)
+	feTokens := make(map[string]bool, len(feEd.listHelpVars))
+	for _, tv := range feEd.listHelpVars {
+		feTokens[tv.Var] = true
+	}
+	require.True(t, feTokens["%global.vip_list%"])
+	require.True(t, feTokens["%session.shoutouts%"])
+	require.True(t, feTokens["%action.tmp_list%"])
+	require.True(t, feTokens["%rawInput%"])
+	require.True(t, feTokens["%httpResponse%"])
+	require.False(t, feTokens["%global.<list>%"])
+	require.False(t, feTokens["%session.<list>%"])
+	require.False(t, feTokens["%action.<list>%"])
+	require.False(t, feTokens["%user.<list>%"])
+	require.False(t, feTokens["%global.user_zoom%"])
+	require.False(t, feTokens["%global.banner_text%"])
+	require.False(t, feTokens["%session.deaths%"])
+	require.False(t, feTokens["%obs.scene%"])
+
+	// 2. Set Variable keeps all declared scope variables selectable and filters Value Mode to match the chosen variable's type.
+	setEd := newBotSetVarEditor(win, cfg.Bot, act, config.BotSubActionDef{Kind: "set_var", Scope: "global_persistent"}, nil, nil)
+	allGlobalOpts := []string{"user_zoom (Decimal (Float))", "banner_text (Text)", "vip_list (List / Array)"}
+	require.Equal(t, allGlobalOpts, setEd.varKeySelect.Options)
+
+	// Selecting user_zoom (Float) restricts Value Mode to Direct Value and locks VarKind=float.
+	setEd.varKeySelect.SetSelected("user_zoom (Decimal (Float))")
+	require.Equal(t, []string{"Direct Value"}, setEd.modeSelect.Options)
+	var outFloat config.BotSubActionDef
+	setEd.ApplyTo(&outFloat)
+	require.Equal(t, "user_zoom", outFloat.Key)
+	require.Equal(t, "float", outFloat.VarKind)
+
+	// Selecting vip_list (List) restricts Value Mode to List ops + Direct Value (no Regex) and locks VarKind=list.
+	setEd.varKeySelect.SetSelected("vip_list (List / Array)")
+	require.Equal(t, []string{
+		"List: Add Unique Item",
+		"List: Add Item (Append)",
+		"List: Remove Item",
+		"List: Clear All Items",
+		"Direct Value",
+	}, setEd.modeSelect.Options)
+	setEd.modeSelect.SetSelected("List: Add Item (Append)")
+	require.Equal(t, allGlobalOpts, setEd.varKeySelect.Options)
+	var outList config.BotSubActionDef
+	setEd.ApplyTo(&outList)
+	require.Equal(t, "vip_list", outList.Key)
+	require.Equal(t, "list", outList.VarKind)
+	require.Equal(t, "list_append", outList.ValueMode)
+
+	// Selecting banner_text (String) restricts Value Mode to Direct + Regex Extract/Replace (no List ops) and locks VarKind=string.
+	setEd.varKeySelect.SetSelected("banner_text (Text)")
+	require.Equal(t, []string{"Direct Value", "Regex Extract (Match → Output)", "Regex Replace (Pattern → Output)"}, setEd.modeSelect.Options)
+	var outStr config.BotSubActionDef
+	setEd.ApplyTo(&outStr)
+	require.Equal(t, "banner_text", outStr.Key)
+	require.Equal(t, "string", outStr.VarKind)
+
+	// Switching to Per-User scope exposes Type and changing Type updates Value Mode options.
+	setEd.scopeSelect.SetSelected(botOptionLabel(botVarScopeOptions, "user_persistent"))
+	setEd.varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, "list"))
+	require.Equal(t, []string{
+		"List: Add Unique Item",
+		"List: Add Item (Append)",
+		"List: Remove Item",
+		"List: Clear All Items",
+		"Direct Value",
+	}, setEd.modeSelect.Options)
+
+	// 3. Increment Variable selector (allowedKinds = int, float) excludes lists, strings, and bools.
+	incSel := widget.NewSelect(nil, nil)
+	incHint := widget.NewLabel("")
+	incKindSel := widget.NewSelect(botOptionLabels(botVarKindOptions), nil)
+	var syncing bool
+	optToKey, _ := populateBotVarKeyChoices(cfg.Bot, act, "global_persistent", "", []string{"int", "float"}, incSel, incHint, incKindSel, &syncing)
+	require.Equal(t, []string{"user_zoom (Decimal (Float))"}, incSel.Options)
+	require.Equal(t, "user_zoom", optToKey[incSel.Selected])
+
+	optToKeySess, _ := populateBotVarKeyChoices(cfg.Bot, act, "session", "", []string{"int", "float"}, incSel, incHint, incKindSel, &syncing)
+	require.Equal(t, []string{"deaths (Whole Number (Int))"}, incSel.Options)
+	require.Equal(t, "deaths", optToKeySess[incSel.Selected])
+
+	// 4. If / Else Condition filters Left Value presets & ? helper by operator without clearing typed LHS text.
+	condEd := newBotConditionEditor(win, nil, config.BotSubActionDef{Kind: "if_else", LHS: "%session.shoutouts%", Operator: "eq"}, nil, nil, nil, BotTemplateVarsWithDeclared(cfg.Bot, act, nil), declaredConditionPresets(cfg.Bot, act), nil)
+	defer condEd.Close()
+	condEd.SetTypedChoices(
+		declaredListConditionPresets(cfg.Bot, act),
+		declaredNumericConditionPresets(cfg.Bot, act),
+		BotListTemplateVars(cfg.Bot, act, nil),
+		BotNumericTemplateVars(cfg.Bot, act, nil),
+	)
+
+	condEd.opSelect.SetSelected(botOptionLabel(botConditionOperatorOptions, "list_contains"))
+	require.Equal(t, "%session.shoutouts%", condEd.lhsEntry.Text)
+	lhsLabels := botOptionLabels(condEd.lhsPresets)
+	require.Contains(t, lhsLabels, "Global List: vip_list (%global.vip_list%)")
+	require.NotContains(t, lhsLabels, "Global: user_zoom (%global.user_zoom%)")
+	require.NotContains(t, lhsLabels, "Current OBS Scene (%obs.scene%)")
+	require.NotEmpty(t, condEd.lhsHelp.vars)
+	condListTokens := make(map[string]bool, len(condEd.lhsHelp.vars))
+	for _, tv := range condEd.lhsHelp.vars {
+		condListTokens[tv.Var] = true
+		require.NotEqual(t, "%obs.scene%", tv.Var)
+		require.NotEqual(t, "%global.user_zoom%", tv.Var)
+	}
+	require.True(t, condListTokens["%global.vip_list%"])
+	require.True(t, condListTokens["%session.shoutouts%"])
+	require.False(t, condListTokens["%global.<list>%"])
+	require.False(t, condListTokens["%session.<list>%"])
+	require.False(t, condListTokens["%action.<list>%"])
+	require.False(t, condListTokens["%user.<list>%"])
+
+	condEd.opSelect.SetSelected(botOptionLabel(botConditionOperatorOptions, "gt"))
+	numLabels := botOptionLabels(condEd.lhsPresets)
+	require.Contains(t, numLabels, "Global: user_zoom (%global.user_zoom%)")
+	require.Contains(t, numLabels, "Session List Count: shoutouts (%session.shoutouts.count%)")
+	require.NotContains(t, numLabels, "Global: banner_text (%global.banner_text%)")
+	require.NotContains(t, numLabels, "Current OBS Scene (%obs.scene%)")
+	condNumTokens := make(map[string]bool, len(condEd.lhsHelp.vars))
+	for _, tv := range condEd.lhsHelp.vars {
+		condNumTokens[tv.Var] = true
+		require.NotEqual(t, "%obs.scene%", tv.Var)
+		require.NotEqual(t, "%global.banner_text%", tv.Var)
+	}
+	require.True(t, condNumTokens["%global.user_zoom%"])
+	require.True(t, condNumTokens["%session.deaths%"])
+	require.True(t, condNumTokens["%session.shoutouts.count%"])
+	require.False(t, condNumTokens["%global.<key>%"])
+	require.False(t, condNumTokens["%session.<key>%"])
+	require.False(t, condNumTokens["%action.<key>%"])
+	require.False(t, condNumTokens["%user.<key>%"])
+	require.False(t, condNumTokens["%global.<list>.count%"])
+}
+
+func TestBuildActionTestRunArgsAndLookupUserEditor(t *testing.T) {
+	// 1. Default Test Run args when no action overrides exist.
+	defArgs := buildActionTestRunArgs(nil)
+	require.Equal(t, "twitch", defArgs["platform"])
+	require.Equal(t, "tester", defArgs["user"])
+	require.Equal(t, "test", defArgs["arg0"])
+	require.Equal(t, "test", defArgs["targetUser"])
+	require.Equal(t, "test", defArgs["rawInput"])
+
+	// 2. Setting %arg0% derives %targetUser% (with @ stripped) and %rawInput%, unless explicitly overridden.
+	derivedArgs := buildActionTestRunArgs(&config.BotActionDef{
+		ID: "act-1",
+		TestArgs: map[string]string{
+			"%arg0%": "@KarenChauDesigns",
+			"user":   "MrPoundsign",
+		},
+	})
+	require.Equal(t, "@KarenChauDesigns", derivedArgs["arg0"])
+	require.Equal(t, "KarenChauDesigns", derivedArgs["targetUser"])
+	require.Equal(t, "@KarenChauDesigns", derivedArgs["rawInput"])
+	require.Equal(t, "MrPoundsign", derivedArgs["user"])
+	require.Equal(t, "MrPoundsign", derivedArgs["displayName"])
+
+	// 3. Explicit targetUser & displayName overrides are respected.
+	explicitArgs := buildActionTestRunArgs(&config.BotActionDef{
+		ID: "act-2",
+		TestArgs: map[string]string{
+			"arg0":        "@Alice",
+			"targetUser":  "Bob",
+			"user":        "alice",
+			"displayName": "AliceDisplay",
+		},
+	})
+	require.Equal(t, "Bob", explicitArgs["targetUser"])
+	require.Equal(t, "AliceDisplay", explicitArgs["displayName"])
+
+	// 4. Platform Action -> Lookup User UI, ApplyTo, summary, and boolean %lookupExists% condition options.
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+	win := fyneApp.NewWindow("Lookup User Test")
+	defer win.Close()
+
+	ed := newBotPlatformActionEditor(win, config.BotSubActionDef{
+		Kind:      "platform_action",
+		Platform:  "twitch",
+		Operation: "lookup_user",
+		Target:    "%targetUser%",
+	}, nil, nil)
+	require.Equal(t, "Lookup User (Check If Exists)", ed.opSelect.Selected)
+	require.Equal(t, "%targetUser%", ed.targetEntry.Text)
+
+	outSA := config.BotSubActionDef{Kind: "platform_action"}
+	ed.ApplyTo(&outSA)
+	require.Equal(t, "twitch", outSA.Platform)
+	require.Equal(t, "lookup_user", outSA.Operation)
+	require.Equal(t, "%targetUser%", outSA.Target)
+	require.Empty(t, outSA.SendAs)
+
+	view := NewBotTabView(win, nil, nil)
+	require.Equal(t, "Platform (Twitch): Lookup User %targetUser%", view.summarizeSubAction(config.BotAutomationConfig{}, outSA))
+
+	condEd := newBotConditionEditor(win, nil, config.BotSubActionDef{
+		Kind:     "if_else",
+		LHS:      "%lookupExists%",
+		Operator: "eq",
+		RHS:      "false",
+	}, nil, nil, nil, nil, nil, nil)
+	defer condEd.Close()
+	require.False(t, condEd.rhsRefreshBtn.Visible())
+	require.Equal(t, "Choose true/false or enter a %value%.", condEd.rhsHintLbl.Text)
+}
+
+func TestBotActionGroupsFoldingAndSelectors(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Action Groups Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "a-ungrp", Name: "Quick Ping", Enabled: true},
+		{ID: "a-so", Name: "Send Shoutout", Group: "Shoutouts", Enabled: true},
+		{ID: "a-add", Name: "Add Streamer", Group: "Shoutouts", Enabled: false},
+		{ID: "a-obs", Name: "Zoom Cam", Group: "OBS", Enabled: true},
+	}
+
+	// 1. actionGroupNames sorts & deduplicates case-insensitively.
+	require.Equal(t, []string{"OBS", "Shoutouts"}, actionGroupNames(cfg.Bot.Actions))
+
+	// 2. actionDisplayMap puts grouped actions in Group / Name order before ungrouped actions.
+	view := NewBotTabView(win, nil, nil)
+	labels, labelToID, idToLabel := view.actionDisplayMap(cfg.Bot)
+	require.Equal(t, []string{
+		"OBS / Zoom Cam",
+		"Shoutouts / Add Streamer",
+		"Shoutouts / Send Shoutout",
+		"Quick Ping",
+	}, labels)
+	require.Equal(t, "a-so", labelToID["Shoutouts / Send Shoutout"])
+	require.Equal(t, "Shoutouts / Send Shoutout", idToLabel["a-so"])
+	require.Equal(t, "Shoutouts / Send Shoutout", view.actionName(cfg.Bot, "a-so"))
+	require.Equal(t, "Quick Ping", view.actionName(cfg.Bot, "a-ungrp"))
+
+	// 3. refreshActions renders foldable groups when groups exist, and honors collapsed state.
+	view.actionsSummaryBox = container.NewHBox()
+	view.actionsBox = container.NewVBox()
+	view.refreshActions(cfg.Bot)
+	require.Len(t, view.actionsBox.Objects, 3) // OBS, Shoutouts, Ungrouped sections
+
+	obsSection := view.actionsBox.Objects[0].(*fyne.Container)
+	obsCardsWrap := obsSection.Objects[1]
+	require.True(t, obsCardsWrap.Visible())
+
+	view.collapsedActionGroups["obs"] = true
+	view.refreshActions(cfg.Bot)
+	obsSectionCollapsed := view.actionsBox.Objects[0].(*fyne.Container)
+	require.False(t, obsSectionCollapsed.Objects[1].Visible())
+
+	// 4. Ungrouped-only configs keep flat rendering.
+	flatBot := config.BotAutomationConfig{
+		Actions: []config.BotActionDef{
+			{ID: "f1", Name: "Beta", Enabled: true},
+			{ID: "f2", Name: "Alpha", Enabled: true},
+		},
+	}
+	view.refreshActions(flatBot)
+	require.Len(t, view.actionsBox.Objects, 2)
+}
+
+func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_streamers", Scope: "global_persistent", Kind: "list", DefaultValue: "[]"},
+		{Name: "stream_note", Scope: "session", Kind: "string", DefaultValue: "offline"},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	st := sess.BotEngine().Store()
+	require.NoError(t, st.SetGlobalVar("vip_streamers", "list", `["Alice","Bob"]`, false))
+	require.NoError(t, st.SetGlobalVar("stream_note", "string", "live now", true))
+	require.NoError(t, st.SetGlobalVar("temp_runtime", "string", "runtime_val", false))
+	require.NoError(t, st.SetUserVar("twitch", "u-123", "points", "int", "42"))
+
+	win := fyneApp.NewWindow("Var Confirm Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	tabs := view.Build().(*container.AppTabs)
+	queuesTab := tabs.Items[3].Content
+
+	findButtons := func(root fyne.CanvasObject, pred func(*widget.Button) bool) []*widget.Button {
+		var out []*widget.Button
+		var walk func(fyne.CanvasObject)
+		walk = func(obj fyne.CanvasObject) {
+			if obj == nil {
+				return
+			}
+			if btn, ok := obj.(*widget.Button); ok {
+				if pred(btn) {
+					out = append(out, btn)
+				}
+				return
+			}
+			if c, ok := obj.(*fyne.Container); ok {
+				for _, child := range c.Objects {
+					walk(child)
+				}
+				return
+			}
+			if s, ok := obj.(*container.Scroll); ok {
+				walk(s.Content)
+				return
+			}
+			if w, ok := obj.(fyne.Widget); ok {
+				for _, child := range test.WidgetRenderer(w).Objects() {
+					walk(child)
+				}
+			}
+		}
+		walk(root)
+		return out
+	}
+
+	// 1. Real Fyne Confirm overlay is shown (and does NOT reset on click alone).
+	declaredResets := findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "Reset" && !b.Disabled()
+	})
+	require.Len(t, declaredResets, 2)
+	test.Tap(declaredResets[0]) // Global vip_streamers Reset
+	overlays := win.Canvas().Overlays().List()
+	require.NotEmpty(t, overlays, "expected confirmation dialog overlay before resetting variable")
+	gv, ok := st.GetGlobalVar("vip_streamers", false)
+	require.True(t, ok)
+	require.Equal(t, `["Alice","Bob"]`, gv.Value)
+	for _, ov := range overlays {
+		win.Canvas().Overlays().Remove(ov)
+	}
+
+	type confirmCall struct {
+		title   string
+		message string
+		label   string
+		confirm func()
+	}
+	var prompts []confirmCall
+	view.confirmActionFn = func(title, message, confirmLabel string, onConfirm func()) {
+		prompts = append(prompts, confirmCall{title: title, message: message, label: confirmLabel, confirm: onConfirm})
+	}
+	popLastPrompt := func() confirmCall {
+		require.NotEmpty(t, prompts)
+		last := prompts[len(prompts)-1]
+		prompts = prompts[:len(prompts)-1]
+		return last
+	}
+
+	// 2. Per-variable Reset (Global): Cancel keeps value, Confirm resets to default.
+	declaredResets = findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "Reset" && !b.Disabled()
+	})
+	require.Len(t, declaredResets, 2)
+	test.Tap(declaredResets[0])
+	p := popLastPrompt()
+	require.Equal(t, "Reset Global Variable", p.title)
+	require.Equal(t, "Reset", p.label)
+	require.Contains(t, p.message, "%global.vip_streamers%")
+	require.Contains(t, p.message, "Alice, Bob")
+	gv, _ = st.GetGlobalVar("vip_streamers", false)
+	require.Equal(t, `["Alice","Bob"]`, gv.Value) // not reset before Confirm
+
+	p.confirm()
+	gv, _ = st.GetGlobalVar("vip_streamers", false)
+	require.Equal(t, "[]", gv.Value)
+
+	// Re-populate global var to verify Reset Session Vars leaves globals untouched.
+	require.NoError(t, st.SetGlobalVar("vip_streamers", "list", `["Alice"]`, false))
+	view.Refresh()
+
+	// 3. Footer Reset Session Vars: Cancel keeps session var, Confirm resets session only.
+	resetSessBtns := findButtons(queuesTab, func(b *widget.Button) bool {
+		return b.Text == "Reset Session Vars"
+	})
+	require.Len(t, resetSessBtns, 1)
+	test.Tap(resetSessBtns[0])
+	p = popLastPrompt()
+	require.Equal(t, "Reset Session Variables", p.title)
+	require.Equal(t, "Reset All", p.label)
+	sv, ok := st.GetGlobalVar("stream_note", true)
+	require.True(t, ok)
+	require.Equal(t, "live now", sv.Value)
+
+	p.confirm()
+	sv, _ = st.GetGlobalVar("stream_note", true)
+	require.Equal(t, "offline", sv.Value)
+	gv, _ = st.GetGlobalVar("vip_streamers", false)
+	require.Equal(t, `["Alice"]`, gv.Value)
+
+	// 4. Declared variable Delete: Cancel keeps declaration & store value, Confirm deletes both.
+	declaredDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "" && b.Icon == resIconTrashMuted
+	})
+	require.Len(t, declaredDeletes, 2)
+	test.Tap(declaredDeletes[0])
+	p = popLastPrompt()
+	require.Equal(t, "Delete Global Variable", p.title)
+	require.Equal(t, "Delete", p.label)
+	require.Contains(t, p.message, "%global.vip_streamers%")
+	require.Len(t, sess.Config().Bot.Variables, 2)
+
+	p.confirm()
+	require.Len(t, sess.Config().Bot.Variables, 1)
+	_, ok = st.GetGlobalVar("vip_streamers", false)
+	require.False(t, ok)
+
+	// 5. Runtime and User variable Delete: Cancel keeps entries, Confirm removes them.
+	extraDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "" && b.Icon != resIconTrashMuted && b.Icon != nil
+	})
+	require.Len(t, extraDeletes, 2) // temp_runtime + twitch/u-123 points
+
+	test.Tap(extraDeletes[0])
+	p = popLastPrompt()
+	require.Equal(t, "Delete Runtime Variable", p.title)
+	require.Contains(t, p.message, "temp_runtime")
+	_, ok = st.GetGlobalVar("temp_runtime", false)
+	require.True(t, ok)
+	p.confirm()
+	_, ok = st.GetGlobalVar("temp_runtime", false)
+	require.False(t, ok)
+
+	// Remaining extra row is the user variable.
+	extraDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "" && b.Icon != resIconTrashMuted && b.Icon != nil
+	})
+	require.Len(t, extraDeletes, 1)
+	test.Tap(extraDeletes[0])
+	p = popLastPrompt()
+	require.Equal(t, "Delete User Variable", p.title)
+	require.Contains(t, p.message, "points")
+	require.Contains(t, p.message, "twitch/u-123")
+	_, ok = st.GetUserVar("twitch", "u-123", "points")
+	require.True(t, ok)
+	p.confirm()
+	_, ok = st.GetUserVar("twitch", "u-123", "points")
+	require.False(t, ok)
+}
+
+func TestBotTabLongCommandTriggerDoesNotOverlapName(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{
+			ID:        "cmd-enhance",
+			Name:      "Enhance",
+			Trigger:   "!enhance",
+			MatchMode: "exact",
+			Enabled:   true,
+		},
+		{
+			ID:        "cmd-addstreamer",
+			Name:      "Add Streamer",
+			Trigger:   "!addstreamer",
+			MatchMode: "prefix",
+			Enabled:   true,
+		},
+		{
+			ID:        "cmd-long",
+			Name:      "Very Long Command",
+			Trigger:   "!averylongcustomcommandtriggername",
+			MatchMode: "prefix",
+			Enabled:   true,
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("TownCrier Command Trigger Layout Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	obj := view.Build()
+	tabs := obj.(*container.AppTabs)
+	tabs.SelectIndex(0) // Commands & Voice
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(960, 540))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(tabs)
+	})
+
+	require.Len(t, view.commandsBox.Objects, 3)
+
+	findTriggerAndName := func(rowObj fyne.CanvasObject) (trigSlot *fyne.Container, trigLbl *canvas.Text, nameLbl *widget.Label) {
+		var walk func(o fyne.CanvasObject) bool
+		walk = func(o fyne.CanvasObject) bool {
+			c, ok := o.(*fyne.Container)
+			if !ok {
+				return false
+			}
+			if len(c.Objects) >= 2 {
+				if slot, okSlot := c.Objects[0].(*fyne.Container); okSlot {
+					if lbl, okLbl := c.Objects[1].(*widget.Label); okLbl {
+						var findText func(x fyne.CanvasObject) *canvas.Text
+						findText = func(x fyne.CanvasObject) *canvas.Text {
+							switch v := x.(type) {
+							case *canvas.Text:
+								return v
+							case *fyne.Container:
+								for _, ch := range v.Objects {
+									if t := findText(ch); t != nil {
+										return t
+									}
+								}
+							}
+							return nil
+						}
+						if txt := findText(slot); txt != nil {
+							trigSlot = slot
+							trigLbl = txt
+							nameLbl = lbl
+							return true
+						}
+					}
+				}
+			}
+			return slices.ContainsFunc(c.Objects, walk)
+		}
+		require.True(t, walk(rowObj), "expected command row top HBox with trigger slot and name label")
+		return trigSlot, trigLbl, nameLbl
+	}
+
+	var nameX [3]float32
+	for i, rowObj := range view.commandsBox.Objects {
+		trigSlot, trigLbl, nameLbl := findTriggerAndName(rowObj)
+		require.GreaterOrEqual(t, trigSlot.Size().Width, trigLbl.MinSize().Width+10-0.5, "row %d trigger %q should not be truncated", i, trigLbl.Text)
+		require.Less(t, trigSlot.Position().X+trigLbl.MinSize().Width, nameLbl.Position().X, "row %d trigger %q overlaps command name %q", i, trigLbl.Text, nameLbl.Text)
+		nameX[i] = nameLbl.Position().X
+	}
+	require.InDelta(t, nameX[0], nameX[1], 0.5, "normal-length command names should stay aligned")
+}
+
+func TestBotTabVoiceCommandWakeBadgeCompact(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.SetVoiceDetectionEnabled(true)
+	cfg.VoiceDetection.WakeWord = "octothorpe, hey octo, dr thorpe, mr octo, dr octo"
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{
+			ID:             "vc-camera",
+			Name:           "Camera",
+			Phrase:         "activate Camera",
+			MatchMode:      "phonetic",
+			Enabled:        true,
+			IgnoreWakeWord: false,
+		},
+		{
+			ID:             "vc-mute",
+			Name:           "Emergency Mute",
+			Phrase:         "panic mute",
+			MatchMode:      "exact",
+			Enabled:        true,
+			IgnoreWakeWord: true,
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("TownCrier Voice Command Wake Badge Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+	require.Len(t, view.voiceCmdsBox.Objects, 2)
+
+	collectRowTexts := func(rowObj fyne.CanvasObject) []string {
+		var texts []string
+		var walk func(o fyne.CanvasObject)
+		walk = func(o fyne.CanvasObject) {
+			if o == nil {
+				return
+			}
+			switch x := o.(type) {
+			case *canvas.Text:
+				texts = append(texts, x.Text)
+			case *fyne.Container:
+				for _, ch := range x.Objects {
+					walk(ch)
+				}
+			}
+		}
+		walk(rowObj)
+		return texts
+	}
+
+	row0 := strings.Join(collectRowTexts(view.voiceCmdsBox.Objects[0]), " | ")
+	require.Contains(t, row0, "Requires Wake Word")
+	require.NotContains(t, row0, "octothorpe")
+	require.NotContains(t, row0, "hey octo")
+
+	row1 := strings.Join(collectRowTexts(view.voiceCmdsBox.Objects[1]), " | ")
+	require.Contains(t, row1, "Always Listens")
+	require.NotContains(t, row1, "Requires Wake Word")
 }

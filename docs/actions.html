@@ -1,0 +1,1018 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bot Actions, Arguments, Variables &amp; Recipes | TownCrier</title>
+  <meta name="description" content="Complete reference and cookbook for TownCrier Bot Actions: how chat command arguments (%arg0%, %targetUser%, %rawInput%) work, all %tokens%, 5 variable scopes, 18 sub-actions, 11 If/Else operators, lists, For Each loops, and practical stream recipes.">
+  <link rel="canonical" href="https://mrpoundsign.com/TownCrier/actions.html">
+  <link rel="icon" type="image/png" href="icon.png">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+  <div class="app-shell">
+    <header class="site-header">
+      <a class="brand" href="./">
+        <img src="icon.png" alt="TownCrier Logo" width="56" height="56" fetchpriority="high">
+        <div>
+          <div class="brand-title">TownCrier</div>
+          <div class="brand-subtitle">Offline Neural TTS, Voice Control, OBS Automation &amp; Live Chat</div>
+        </div>
+      </a>
+      <div class="header-actions">
+        <a class="btn" href="https://github.com/mrpoundsign/TownCrier/releases" target="_blank" rel="noopener noreferrer">Download Latest Release</a>
+        <a class="btn btn-secondary" href="https://github.com/mrpoundsign/TownCrier" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </header>
+
+    <div class="docs-layout">
+      <aside class="sidebar">
+        <nav aria-label="Documentation">
+          <div class="sidebar-group">
+            <div class="sidebar-heading">Documentation</div>
+            <ul class="sidebar-nav" role="list">
+              <li><a class="sidebar-link" href="./">Overview &amp; Home</a></li>
+              <li><a class="sidebar-link" href="getting-started.html">Getting Started (5 Min)</a></li>
+              <li><a class="sidebar-link" href="features.html">Features &amp; Config Guide</a></li>
+              <li><a class="sidebar-link" href="automation.html">Voice, OBS &amp; Automation</a></li>
+              <li>
+                <a class="sidebar-link" href="actions.html" aria-current="page">Actions, Vars &amp; Recipes</a>
+                <ul class="sidebar-subnav" role="list">
+                  <li><a class="sidebar-sublink" href="#anatomy">1. Creating &amp; Composing Actions</a></li>
+                  <li><a class="sidebar-sublink" href="#arguments">2. Chat Commands &amp; Arguments</a></li>
+                  <li><a class="sidebar-sublink" href="#tokens">3. Complete %Token% Reference</a></li>
+                  <li><a class="sidebar-sublink" href="#scopes">4. Variable Scopes &amp; Lists</a></li>
+                  <li><a class="sidebar-sublink" href="#subactions">5. All 18 Sub-Actions &amp; Regex</a></li>
+                  <li><a class="sidebar-sublink" href="#conditions">6. If / Else Logic &amp; Operators</a></li>
+                  <li><a class="sidebar-sublink" href="#lists-loops">7. Lists &amp; For Each Loops</a></li>
+                  <li><a class="sidebar-sublink" href="#recipes">8. Step-by-Step Recipes</a></li>
+                </ul>
+              </li>
+              <li><a class="sidebar-link" href="translation-guides.html">Translation Setup Guides</a></li>
+              <li><a class="sidebar-link" href="api.html">Control API Reference</a></li>
+            </ul>
+          </div>
+
+          <div class="sidebar-group">
+            <div class="sidebar-heading">Legal &amp; Policies</div>
+            <ul class="sidebar-nav" role="list">
+              <li><a class="sidebar-link" href="privacy.html">Privacy Policy</a></li>
+              <li><a class="sidebar-link" href="terms.html">Terms of Service</a></li>
+            </ul>
+          </div>
+
+          <div class="sidebar-group">
+            <div class="sidebar-heading">Project</div>
+            <ul class="sidebar-nav" role="list">
+              <li><a class="sidebar-link" href="https://github.com/mrpoundsign/TownCrier" target="_blank" rel="noopener noreferrer">GitHub Repository &#8599;</a></li>
+              <li><a class="sidebar-link" href="https://github.com/mrpoundsign/TownCrier/releases" target="_blank" rel="noopener noreferrer">Releases &amp; Installer &#8599;</a></li>
+              <li><a class="sidebar-link" href="https://github.com/mrpoundsign/TownCrier/issues" target="_blank" rel="noopener noreferrer">Report an Issue &#8599;</a></li>
+            </ul>
+          </div>
+        </nav>
+      </aside>
+
+      <div class="content-column">
+        <main>
+          <div class="page-title-banner">
+            <h1 id="main-content" tabindex="-1">Bot Actions, Arguments, Variables &amp; Recipes</h1>
+            <p>Learn how to build reusable Bot Actions, understand exactly what <code>%arg0%</code>, <code>%targetUser%</code>, and <code>%rawInput%</code> contain, manage lists and loops, and follow copy-ready recipes.</p>
+          </div>
+
+          <!-- 1. Creating & Composing Actions -->
+          <section id="anatomy" class="card">
+            <span class="badge">Fundamentals</span>
+            <h2>1. Creating &amp; Composing Actions</h2>
+            <div class="path-pill">Location: Bot &rarr; Actions &amp; Sub-Actions &bull; Bot &rarr; Commands &amp; Voice &bull; Bot &rarr; Queues &amp; Variables</div>
+            <p>
+              Every automation in TownCrier separates <strong>what triggers a workflow</strong> (a chat <code>!command</code>, Whisper voice phrase, stream alert, OBS event, timer, or hardware deck button) from <strong>what the workflow does</strong> (an <strong>Action</strong> made up of ordered <strong>Sub-Actions</strong>).
+            </p>
+
+            <h3>Three-Step Workflow to Build Any Automation</h3>
+            <ol>
+              <li><strong>Declare Shared Variables (Optional):</strong> Open <strong>Bot &rarr; Queues &amp; Variables</strong> to declare any <strong>Global</strong> (saved across restarts) or <strong>Session</strong> (resets every new stream) counters, text values, or lists. (Per-user and per-run Argument variables do not need upfront declaration.)</li>
+              <li><strong>Create the Action, Group &amp; Test Vars:</strong> Open <strong>Bot &rarr; Actions &amp; Sub-Actions</strong>, click <strong>New Action</strong>, give it a name, optionally assign an organizational <strong>Group</strong> (e.g. <code>Community &amp; Shoutouts</code>, <code>OBS &amp; Scenes</code>), choose an <strong>Execution Queue</strong>, and optionally declare <strong>Per-Action Variables</strong> or <strong>Test Run Variables</strong>. Then add your Sub-Action steps in top-to-bottom order and click <strong>Test Run</strong>.</li>
+              <li><strong>Attach Triggers:</strong> Bind a chat <code>!command</code> or Whisper voice phrase in <strong>Bot &rarr; Commands &amp; Voice</strong>, or bind stream alerts / OBS events / timers in <strong>Bot &rarr; Triggers &amp; Timers</strong>. Multiple triggers can point to the same Action.</li>
+            </ol>
+
+            <h3>Foldable Action Groups &amp; Test Run Variables</h3>
+            <ul>
+              <li><strong>Foldable Action Groups (<code>Group</code>):</strong> Keep large setups tidy by assigning a <strong>Group</strong> inside <strong>New / Edit Bot Action</strong> (existing group names autocomplete automatically). When any Action has a group, the Actions page organizes them into collapsible group folders (and <strong>Expand All</strong> / <strong>Collapse All</strong> expand or fold both groups and steps), while action dropdowns sort grouped entries cleanly as <code>Group / Action Name</code>. Groups are purely visual/organizational—they do not change variable scoping.</li>
+              <li><strong>Test Run Variables (<code>Test Run</code> Only):</strong> Add sample inputs under <strong>Test Run Variables</strong> inside <strong>Edit Bot Action</strong> (such as <code>%arg0% = "@PixelKnight"</code> or <code>%user% = "Mod_Alex"</code>) to simulate chat commands and alerts when clicking <strong>Test Run</strong>. These values are ignored during real live triggers. If you set <code>%arg0%</code> without overriding <code>%targetUser%</code>, TownCrier automatically strips any leading <code>@</code> into <code>%targetUser%</code>—matching live chat command parsing.</li>
+            </ul>
+
+            <h3>Execution Queues, Helper Actions &amp; Argument Flow</h3>
+            <ul>
+              <li><strong>Default (Blocking) vs. Concurrent (Instant) Queues:</strong> Use a <strong>Blocking</strong> queue for Actions that animate OBS cameras, use <code>Wait / Delay</code>, or loop over chat commands with delays—so two rapid triggers run cleanly one after another instead of colliding. Use <strong>Concurrent</strong> for fast, independent chat replies.</li>
+              <li><strong>Composing with Helper Actions:</strong> Instead of deeply nested inline blocks, <code>If / Else Condition</code> branches and <code>For Each (Loop Over List)</code> steps invoke another named <strong>Action</strong> (for example, a small <em>Shoutout Worker</em> action).</li>
+              <li><strong>How Arguments Flow Between Actions:</strong> Calling a child action via <code>Run Another Action</code> (or an <code>If / Else</code> branch) passes a copy of all current runtime arguments (<code>%user%</code>, <code>%targetUser%</code>, <code>%arg0%</code>, custom <code>Argument</code> variables, etc.) into the child—and merges any new or updated arguments back to the parent when the child finishes (up to a safety limit of <strong>8</strong> nested calls).</li>
+              <li><strong>Stopping Early (<code>Break</code> &amp; Validation Stops):</strong> A <code>Stop Action (Break)</code> step halts any remaining steps in the <em>current</em> Action. In addition, validating operations in <code>Platform Action (Twitch)</code> (<code>Send Shoutout</code>, <code>Create Clip</code>, <code>Create Stream Marker</code>, <code>Update Channel Info</code>) automatically stop the current Action and set <code>%platformActionError%</code> on failure, whereas <code>Lookup User (Check If Exists)</code> sets <code>%lookupExists%</code> = <code>true</code> / <code>false</code> without halting so your Action can branch cleanly with <code>If / Else</code>.</li>
+            </ul>
+            <figure class="media-card">
+              <img src="screenshots/bot-actions.png" alt="TownCrier Bot Actions tab showing foldable Action Groups and ordered Sub-Actions" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; Actions &amp; Sub-Actions: foldable Action Groups, per-action variables, ordered steps, and one-click Test Run controls.</figcaption>
+            </figure>
+            <figure class="media-card">
+              <img src="screenshots/bot-action-edit.png" alt="Edit Bot Action modal showing Action Group selector, Per-Action Variables, and Test Run Variables" width="1280" height="880" loading="lazy">
+              <figcaption>Edit Bot Action: assign an optional Action Group, declare Per-Action variables, and configure Test Run Variables for offline one-click testing.</figcaption>
+            </figure>
+          </section>
+
+          <!-- 2. Chat Commands & Arguments -->
+          <section id="arguments" class="card">
+            <span class="badge">Chat Parsing</span>
+            <h2>2. Chat Commands &amp; How Arguments Are Parsed</h2>
+            <div class="path-pill">Location: Bot &rarr; Commands &amp; Voice &rarr; Add Chat Command</div>
+            <p>
+              When a viewer or moderator types a message in chat that matches an enabled <strong>Chat Command</strong>, TownCrier automatically splits the message into ready-to-use <code>%token%</code> arguments before running the bound Action.
+            </p>
+
+            <h3>Visual Walkthrough: What Chat Types vs. What Your Action Receives</h3>
+            <p>Suppose you configure a Chat Command with <strong>Trigger</strong> = <code>!so</code>, <strong>Aliases</strong> = <code>!shoutout, !sh</code>, and <strong>Match Mode</strong> = <code>Starts With (Prefix)</code>. A Twitch moderator named <strong>Mod_Alex</strong> sends this line in chat:</p>
+            <div class="chat-example">
+              <div class="chat-example-line">
+                <span class="chat-badge">Twitch Chat</span>
+                <span class="chat-user">Mod_Alex:</span>
+                <code>!so @PixelKnight cozy pixel artist</code>
+              </div>
+              <div class="chat-example-line">
+                <span class="chat-badge chat-badge-bot">Parsed Context</span>
+                <span><code>%command%</code> = <code>!so</code> &bull; <code>%targetUser%</code> = <code>PixelKnight</code> &bull; <code>%arg0%</code> = <code>@PixelKnight</code> &bull; <code>%arg1%</code> = <code>cozy</code> &bull; <code>%rawInput%</code> = <code>@PixelKnight cozy pixel artist</code></span>
+              </div>
+            </div>
+
+            <div tabindex="0" role="region" aria-labelledby="tbl-args-caption" class="table-wrapper">
+              <table class="api-table table-args">
+                <caption id="tbl-args-caption">Exact token values produced from "!so @PixelKnight cozy pixel artist"</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Token</th>
+                    <th scope="col">Example Value</th>
+                    <th scope="col">What It Means</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><code>%command%</code></th>
+                    <td><code>!so</code></td>
+                    <td>The command's primary configured <strong>Trigger</strong> string (even if the chatter typed an alias like <code>!sh</code>).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%message%</code></th>
+                    <td><code>!so @PixelKnight cozy pixel artist</code></td>
+                    <td>The entire unmodified chat message, including the command itself.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%rawInput%</code></th>
+                    <td><code>@PixelKnight cozy pixel artist</code></td>
+                    <td>Everything <em>after</em> the matched command trigger, trimmed of leading/trailing whitespace. Empty if no arguments were given.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%arg0%</code></th>
+                    <td><code>@PixelKnight</code></td>
+                    <td>The <strong>first</strong> whitespace-separated word after the command (<strong>0-based</strong>). Keeps any leading <code>@</code> or punctuation exactly as typed.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%arg1%</code>, <code>%arg2%</code>, <code>%arg3%</code>&hellip;</th>
+                    <td><code>cozy</code>, <code>pixel</code>, <code>artist</code></td>
+                    <td>Subsequent whitespace-separated words in <code>%rawInput%</code> (<code>%arg1%</code> is the 2nd word, <code>%arg2%</code> is the 3rd, etc.).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%targetUser%</code></th>
+                    <td><code>PixelKnight</code></td>
+                    <td><strong>Convenience token:</strong> equals <code>%arg0%</code> with any leading <code>@</code> automatically stripped. When triggered by a stream event (like a Gift Sub or Sub Upgrade) instead of a chat command, it holds the event's recipient username (also with <code>@</code> stripped).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%user%</code> &amp; <code>%displayName%</code></th>
+                    <td><code>mod_alex</code> / <code>Mod_Alex</code></td>
+                    <td>The chatter who ran the command (<code>%user%</code> is login/handle; <code>%displayName%</code> preserves capitalization or localized display names).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%roles%</code></th>
+                    <td><code>mod,subscriber</code></td>
+                    <td>Comma-separated platform roles held by the chatter (<code>broadcaster</code>, <code>mod</code>/<code>moderator</code>, <code>vip</code>, <code>subscriber</code>).</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3>Choosing Between <code>%targetUser%</code>, <code>%arg0%</code>, and <code>%rawInput%</code></h3>
+            <ul>
+              <li><strong>Use <code>%targetUser%</code></strong> whenever the first word after the command is a username (<code>!so @user</code>, <code>!hug @user</code>, <code>!timeout @user</code>). It handles both <code>!so PixelKnight</code> and <code>!so @PixelKnight</code> cleanly without leaving a double <code>@@</code> when you write <code>@%targetUser%</code>.</li>
+              <li><strong>Use <code>%arg0%</code>, <code>%arg1%</code>, <code>%arg2%</code>&hellip;</strong> when your command takes fixed positional parameters (e.g., <code>!pollvote A</code>, <code>!give @Alice 50</code> where <code>%targetUser%</code> = <code>Alice</code> and <code>%arg1%</code> = <code>50</code>).</li>
+              <li><strong>Use <code>%rawInput%</code></strong> for multi-word free text after a command (e.g., <code>!title Cozy Late-Night Coding</code>, <code>!tts Hello stream!</code>, or <code>!marker Boss phase 2</code>).</li>
+            </ul>
+
+            <h3>How the Three Chat Match Modes Parse Input</h3>
+            <ul>
+              <li><strong>Starts With (Prefix)</strong> <em>(default)</em>: Checks if the first whitespace-separated word of the chat message matches <strong>Trigger</strong> or any comma-separated <strong>Alias</strong>. Everything after that first word becomes <code>%rawInput%</code>, split by whitespace into <code>%arg0%</code>, <code>%arg1%</code>, &hellip;</li>
+              <li><strong>Exact Match</strong>: Matches only when the entire trimmed chat message equals the Trigger or an Alias (for example, <code>!lurk</code> with no extra text). <code>%rawInput%</code> is empty and no <code>%argN%</code> tokens are populated.</li>
+              <li><strong>Regular Expression (Regex)</strong>: Runs a Go RE2 regular expression (case-insensitive unless <strong>Case Sensitive</strong> is checked). If your regex includes a capture group <code>(...)</code>, <code>%rawInput%</code> is set to <strong>capture group 1</strong>; otherwise <code>%rawInput%</code> is everything after the regex match. <code>%arg0%</code>, <code>%arg1%</code>, &hellip; still split <code>%rawInput%</code> by whitespace.</li>
+            </ul>
+
+            <div class="callout">
+              <p><strong>Permissions, Cooldowns &amp; Suppressing TTS:</strong> Restrict any command by <strong>Allowed Roles</strong> (<code>broadcaster, mod, vip, subscriber</code>; blank = everyone), custom <strong>Allowed Groups</strong>, <strong>Platforms</strong>, <strong>Global CD (s)</strong>, and <strong>User CD (s)</strong>. Check <strong>Suppress TTS Speech (Consume Command)</strong> so TownCrier doesn't read raw <code>!so @user</code> command lines aloud over your stream TTS.</p>
+            </div>
+          </section>
+
+          <!-- 3. Complete %Token% Reference -->
+          <section id="tokens" class="card">
+            <span class="badge">Token Reference</span>
+            <h2>3. Complete <code>%Token%</code> Reference</h2>
+            <p>
+              You can drop <code>%token%</code> placeholders into chat messages, TTS speech, OBS Text sources, HTTP URLs/bodies, file paths, variable values, and <code>If / Else</code> comparisons. Click the blue <strong><code>?</code></strong> button next to any supported field to open the categorized variable helper:
+            </p>
+            <ul>
+              <li><strong>Category Pulldown &amp; Live Filter:</strong> Narrow dozens of tokens by category (<code>All Categories</code>, <code>Global Variables</code>, <code>Session Variables</code>, <code>Per-Action Variables</code>, <code>Trigger &amp; Event</code>, <code>Platform Actions</code>, <code>OBS &amp; Media</code>, <code>Loops &amp; HTTP</code>, <code>Helpers</code>) and filter by keyword with live <code>e.g.</code> previews.</li>
+              <li><strong>Type-Aware Helpers:</strong> Speech/chat helpers automatically expand <code>List / Array</code> variables into speakable accessors (<code>.join</code>, <code>.count</code>, <code>.random</code>), while <code>For Each &rarr; List Source</code> and numeric/list <code>If / Else</code> fields show only valid variables for that operation.</li>
+              <li><strong>Single-Pass &amp; Case-Insensitive:</strong> TownCrier expands tokens in a single pass—if a viewer's <code>%message%</code> literally contains <code>%global.secret%</code>, it will <em>not</em> be expanded again. Names like <code>%targetUser%</code> and <code>%targetuser%</code> resolve identically, while unrecognized text like <code>50% off</code> stays literal.</li>
+            </ul>
+            <figure class="media-card">
+              <img src="screenshots/bot-vars-helper.png" alt="Bot Template Variables helper modal with Category dropdown, search filter, and live previews" width="1280" height="880" loading="lazy">
+              <figcaption>Bot Variable Helper (<code>?</code>): filter by category or keyword, inspect live current values, and click any chip to insert it into your field.</figcaption>
+            </figure>
+
+            <h3>Chat, User &amp; Command Context</h3>
+            <div tabindex="0" role="region" aria-labelledby="tbl-tok-chat-caption" class="table-wrapper">
+              <table class="api-table table-tokens">
+                <caption id="tbl-tok-chat-caption">Tokens populated for chat commands and platform events</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Token</th>
+                    <th scope="col">Example</th>
+                    <th scope="col">When Populated &amp; Notes</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><code>%user%</code></th>
+                    <td><code>pixelknight</code></td>
+                    <td>Triggering viewer's username / handle (always populated on chat &amp; platform events).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%displayName%</code></th>
+                    <td><code>PixelKnight</code></td>
+                    <td>Triggering viewer's display name (falls back to <code>%user%</code> if blank).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%userId%</code></th>
+                    <td><code>98765432</code></td>
+                    <td>Platform-specific user ID; also used as the key for <code>%user.*%</code> persistent variables.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%platform%</code></th>
+                    <td><code>twitch</code></td>
+                    <td>Originating platform (<code>twitch</code>, <code>youtube</code>, <code>kick</code>, or <code>tiktok</code>).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%channel%</code></th>
+                    <td><code>mrpoundsign</code></td>
+                    <td>Channel slug or ID where the message or event arrived.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%roles%</code></th>
+                    <td><code>mod,subscriber</code></td>
+                    <td>Comma-separated chatter roles attached to the event.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%kind%</code></th>
+                    <td><code>message</code>, <code>cheer</code></td>
+                    <td>Normalized event kind (<code>message</code>, <code>follow</code>, <code>sub</code>, <code>resub</code>, <code>gift_sub</code>, <code>cheer</code>, <code>redemption</code>, <code>super_chat</code>, <code>gift</code>, <code>raid</code>, etc.).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%message%</code></th>
+                    <td><code>!so @MiraK</code></td>
+                    <td>Full chat message text (or viewer message attached to a resub, cheer, Super Chat, or redemption).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%messageId%</code></th>
+                    <td><code>msg-1234abcd</code></td>
+                    <td>Platform message ID (used automatically when deleting the triggering message).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%command%</code></th>
+                    <td><code>!so</code></td>
+                    <td>Matched chat command Trigger (populated only on chat <code>!command</code> triggers).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%rawInput%</code></th>
+                    <td><code>@MiraK</code></td>
+                    <td>Command arguments string after the trigger (for voice commands, equals the matched transcript; for platform triggers, equals <code>%message%</code>).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%arg0%</code>, <code>%arg1%</code>, <code>%arg2%</code>&hellip;</th>
+                    <td><code>@MiraK</code></td>
+                    <td>0-based space-separated words from <code>%rawInput%</code>.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%targetUser%</code></th>
+                    <td><code>MiraK</code></td>
+                    <td>First command word (<code>%arg0%</code>) with leading <code>@</code> stripped, or the recipient on gift-sub / upgrade events.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3>Platform Stream Events, Voice Commands &amp; Timers</h3>
+            <div tabindex="0" role="region" aria-labelledby="tbl-tok-events-caption" class="table-wrapper">
+              <table class="api-table table-tokens">
+                <caption id="tbl-tok-events-caption">Tokens populated by stream alerts, Whisper voice commands, and recurring timers</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Token</th>
+                    <th scope="col">Example</th>
+                    <th scope="col">When Populated &amp; Notes</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><code>%amount%</code></th>
+                    <td><code>500</code>, <code>10</code></td>
+                    <td>Primary numeric value (Bits cheered, Super Chat/donation amount, Channel Points cost, raid viewer count, or months if amount is 0).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%currency%</code></th>
+                    <td><code>bits</code>, <code>USD</code></td>
+                    <td>Unit or currency code (<code>bits</code>, <code>points</code>, <code>USD</code>, <code>Diamonds</code>, <code>Jewels</code>, <code>kicks</code>, <code>likes</code>).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%item%</code></th>
+                    <td><code>Galaxy Rose</code></td>
+                    <td>TikTok/YouTube/Kick gift name, Super Sticker label, Bits Power-Up name, or Channel Point reward title. <em>(Inside a <code>For Each</code> loop, <code>%item%</code> holds the current loop element by default.)</em></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%count%</code></th>
+                    <td><code>5</code>, <code>25</code></td>
+                    <td>Gift count, gifted sub count, raid viewer count, watch streak, or like count.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%unitAmount%</code></th>
+                    <td><code>100</code></td>
+                    <td>Per-unit value (or total cumulative stream likes on TikTok Like events).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%reward%</code></th>
+                    <td><code>Hydrate</code></td>
+                    <td>Channel Point reward title (falls back to <code>%item%</code> when applicable).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%rewardId%</code> &amp; <code>%redemptionId%</code></th>
+                    <td><code>rw-9f21...</code></td>
+                    <td>Twitch/Kick reward ID and individual redemption ID—used automatically by <strong>Fulfill / Refund Channel Point Redemption</strong>.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%months%</code> &amp; <code>%subTier%</code></th>
+                    <td><code>12</code> / <code>Tier 1</code></td>
+                    <td>Cumulative subscription months and tier/membership level on Sub/Resub/Gift Sub events.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%triggerId%</code></th>
+                    <td><code>trig_abc123</code></td>
+                    <td>Internal trigger ID (or custom plugin trigger ID for Plugin Triggers).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%transcript%</code> &amp; <code>%voicePhrase%</code></th>
+                    <td><code>zoom in</code></td>
+                    <td>Matched Whisper speech transcript and configured voice command phrase.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%timerName%</code> &amp; <code>%chatLines%</code></th>
+                    <td><code>Discord Promo</code> / <code>142</code></td>
+                    <td>Timer display name and session chat-line counter when fired by a Recurring Timer.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3>Live OBS State, Subtitles, Outputs &amp; Inline Helpers</h3>
+            <div tabindex="0" role="region" aria-labelledby="tbl-tok-sys-caption" class="table-wrapper">
+              <table class="api-table table-tokens">
+                <caption id="tbl-tok-sys-caption">Live state tokens, sub-action outputs, loop counters, and inline dynamic functions</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Token</th>
+                    <th scope="col">Example</th>
+                    <th scope="col">When Populated &amp; Notes</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><code>%obs.scene%</code>, <code>%obs.previousScene%</code>, <code>%obs.previewScene%</code>, <code>%obs.connected%</code></th>
+                    <td><code>Gaming</code> / <code>true</code></td>
+                    <td>Live OBS WebSocket v5 Program, Previous, and Preview scene names plus connection boolean (<code>true</code> / <code>false</code>).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%obsEvent%</code>, <code>%sceneName%</code>, <code>%inputName%</code>, <code>%inputMuted%</code>, <code>%muteState%</code></th>
+                    <td><code>Mic/Aux</code> / <code>muted</code></td>
+                    <td>Populated by <strong>OBS Studio Event</strong> triggers (every JSON field in the OBS event payload is exposed by key, plus <code>%muteState%</code> = <code>muted</code> or <code>unmuted</code> on <code>InputMuteStateChanged</code>).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%obsResponse%</code></th>
+                    <td><code>{"currentProgramSceneName":"Gaming"}</code></td>
+                    <td>JSON response saved from the last <code>Custom OBS WebSocket Request</code> step.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%cc.paused%</code> (alias <code>%subtitles.paused%</code>)</th>
+                    <td><code>false</code></td>
+                    <td>Whether offline Whisper Voice Subtitles (CC) are currently paused (<code>true</code> / <code>false</code>).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%httpStatus%</code> &amp; <code>%httpResponse%</code></th>
+                    <td><code>200</code> / <code>{"ok":true}</code></td>
+                    <td>HTTP status code and trimmed body (up to 256 KB) from the last <code>Send HTTP Request</code> step.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%clipUrl%</code></th>
+                    <td><code>https://clips.twitch.tv/...</code></td>
+                    <td>Edit/share URL produced by <code>Platform Action (Twitch) &rarr; Create Clip</code>.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%lookupExists%</code>, <code>%lookupUser%</code>, <code>%lookupDisplayName%</code>, <code>%lookupUserId%</code></th>
+                    <td><code>true</code> / <code>pixelknight</code> / <code>PixelKnight</code></td>
+                    <td>Populated by <code>Platform Action &rarr; Lookup User (Check If Exists)</code>. <code>%lookupExists%</code> is <code>true</code> or <code>false</code> (cached in memory); the others hold canonical login, display name, and platform user ID when found.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%shoutoutUser%</code>, <code>%shoutoutUserId%</code>, <code>%platformActionError%</code></th>
+                    <td><code>PixelKnight</code></td>
+                    <td>Resolved canonical display name and ID after <code>Platform Action &rarr; Send Shoutout</code> succeeds, or the error reason if a Platform Action failed and stopped the workflow.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%loopIndex%</code> &amp; <code>%loopCount%</code></th>
+                    <td><code>0</code> / <code>5</code></td>
+                    <td>Current <strong>0-based</strong> iteration index and total item count inside a <code>For Each</code> target action (plus your chosen Item Argument, default <code>%item%</code>).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%random(min,max)%</code></th>
+                    <td><code>%random(1,100)%</code> &rarr; <code>42</code></td>
+                    <td>Generates an inclusive random integer between <code>min</code> and <code>max</code> on each evaluation.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%pick(a,b,c)%</code></th>
+                    <td><code>%pick(Nice!,Clutch!,GG!)%</code></td>
+                    <td>Randomly selects and trims one comma-separated option on each evaluation.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- 4. Variable Scopes & Data Types -->
+          <section id="scopes" class="card">
+            <span class="badge">Variables</span>
+            <h2>4. Variable Scopes &amp; Data Types</h2>
+            <div class="path-pill">Location: Bot &rarr; Queues &amp; Variables &bull; Edit Bot Action &bull; Set Variable</div>
+            <p>
+              TownCrier provides <strong>five variable scopes</strong> so you can pick the exact lifetime your workflow needs—from temporary per-run command arguments up to SQLite-backed viewer stats that survive restarts.
+            </p>
+
+            <div tabindex="0" role="region" aria-labelledby="tbl-scopes-caption" class="table-wrapper">
+              <table class="api-table table-scopes">
+                <caption id="tbl-scopes-caption">Comparison of all five bot variable scopes</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Scope</th>
+                    <th scope="col">Token Syntax</th>
+                    <th scope="col">Lifetime &amp; Storage</th>
+                    <th scope="col">Best Used For</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><strong>Global (Saved)</strong></th>
+                    <td><code>%global.&lt;key&gt;%</code></td>
+                    <td>Persisted in local SQLite (<code>bot_state.db</code>) across app restarts. Declare in <strong>Bot &rarr; Queues &amp; Variables</strong>.</td>
+                    <td>All-time counters, persistent VIP/raid target lists, saved mode toggles.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><strong>Session (Current Stream)</strong></th>
+                    <td><code>%session.&lt;key&gt;%</code></td>
+                    <td>In-memory; resets back to declared defaults whenever a new broadcast session starts (or via Reset button). Declare in <strong>Bot &rarr; Queues &amp; Variables</strong>.</td>
+                    <td>Tonight's death counter, stream shoutout history, active viewer queue/raffle.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><strong>Per-Action (Current Run)</strong></th>
+                    <td><code>%action.&lt;key&gt;%</code> (or <code>%local.&lt;key&gt;%</code>)</td>
+                    <td>Isolated to a single execution of that Action; resets to its default every run. Declare inside <strong>Edit Bot Action</strong>.</td>
+                    <td>Scratchpad counters, picked raffle winners, temporary formatted strings.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><strong>Per-User (Saved)</strong></th>
+                    <td><code>%user.&lt;key&gt;%</code></td>
+                    <td>Persisted in SQLite keyed by <code>(platform, userId, key)</code>. No upfront declaration required.</td>
+                    <td>Viewer loyalty points, personal <code>!hug</code> counters, check-in streaks.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><strong>Argument (Current Run)</strong></th>
+                    <td><code>%&lt;argName&gt;%</code> (e.g. <code>%targetUser%</code>)</td>
+                    <td>Runtime dictionary for the active execution chain. Shared into child actions via <code>Run Another Action</code> and copied back on return. <em>(Available in <code>Set Variable</code>.)</em></td>
+                    <td>Normalizing or rewriting <code>%targetUser%</code> / <code>%arg0%</code> before running downstream steps, or passing custom parameters to helper actions.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3>Five Variable Data Types</h3>
+            <ul>
+              <li><strong>Text</strong> (<code>string</code>): Arbitrary text.</li>
+              <li><strong>Whole Number (Int)</strong> (<code>int</code>) &amp; <strong>Decimal (Float)</strong> (<code>float</code>): Numbers updated cleanly with <code>Increment Variable</code> (if <code>Delta</code> is left <code>0</code>, it defaults to <code>+1</code>; use negative values like <code>-1</code> to subtract). <code>Increment Variable</code> works on Global, Session, Per-Action, and Per-User scopes and also writes the new value to <code>%&lt;key&gt;%</code> for the current run.</li>
+              <li><strong>True / False (Bool)</strong> (<code>bool</code>): <code>true</code> / <code>false</code> flags for mode toggles.</li>
+              <li><strong>List / Array</strong> (<code>list</code>): Ordered string arrays stored compactly as JSON (<code>["Alice","Bob"]</code>), with full support for comma/newline default inputs, atomic list mutations, membership checks, and <code>For Each</code> loops.</li>
+            </ul>
+            <figure class="media-card">
+              <img src="screenshots/bot-queues-vars.png" alt="TownCrier Bot Queues and Variables tab showing execution queues and Global/Session variables" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; Queues &amp; Variables: sequential vs. concurrent queues alongside live-updating Global and Session variables (including List/Array previews and Reset buttons).</figcaption>
+            </figure>
+          </section>
+
+          <!-- 5. All 18 Sub-Actions & Regex -->
+          <section id="subactions" class="card">
+            <span class="badge">Building Blocks</span>
+            <h2>5. All 18 Sub-Actions &amp; <code>Set Variable</code> Modes</h2>
+            <p>
+              Actions are built from 18 modular Sub-Action types in <strong>Bot &rarr; Actions &amp; Sub-Actions</strong>:
+            </p>
+
+            <div tabindex="0" role="region" aria-labelledby="tbl-all-subactions-caption" class="table-wrapper">
+              <table class="api-table table-subactions">
+                <caption id="tbl-all-subactions-caption">Complete reference of all 18 TownCrier Bot Sub-Actions</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Sub-Action</th>
+                    <th scope="col">Category</th>
+                    <th scope="col">Capabilities &amp; Key Fields</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><code>Send Chat Message</code></th>
+                    <td>Chat &amp; Platform</td>
+                    <td>Sends text (with <code>%tokens%</code>) to the triggering platform/channel or a specific platform, with Twitch <strong>Send As</strong> (Auto / Bot / Broadcaster) and Announcement mode.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Platform Action (Twitch)</code></th>
+                    <td>Chat &amp; Platform</td>
+                    <td>Runs native Twitch Helix actions: <strong>Lookup User (Check If Exists)</strong> (in-memory TTL cache; sets <code>%lookupExists%</code>, <code>%lookupUser%</code>, <code>%lookupDisplayName%</code>, <code>%lookupUserId%</code> without stopping if missing), <strong>Send Shoutout</strong> (<code>%shoutoutUser%</code>, <code>%shoutoutUserId%</code>), <strong>Create Clip</strong> (<code>%clipUrl%</code>), <strong>Create Stream Marker</strong> (&le;140 chars), or <strong>Update Channel Info</strong>. Non-lookup failures set <code>%platformActionError%</code> and stop the Action.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Moderate User / Message</code></th>
+                    <td>Chat &amp; Platform</td>
+                    <td>Delete Message, Timeout User (duration in seconds + reason), Ban User, or Unban User on connected platforms.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Fulfill / Refund Channel Point Redemption</code></th>
+                    <td>Chat &amp; Platform</td>
+                    <td>Marks a Twitch Channel Point redemption <strong>Fulfilled</strong> or <strong>Canceled/Refunded</strong>. Leave Reward ID and Redemption ID blank to auto-use <code>%rewardId%</code> and <code>%redemptionId%</code> from the triggering redemption.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Speak Text-to-Speech (TTS)</code></th>
+                    <td>Audio &amp; Subtitles</td>
+                    <td>Speaks <code>%tokens%</code> through TownCrier's neural TTS engine with selectable Voice ID, speed, and priority tier (automatically inherits Voice Control's Response Voice when left on Global).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Play Sound File</code></th>
+                    <td>Audio &amp; Subtitles</td>
+                    <td>Plays a local WAV/MP3 sound effect (path supports <code>%tokens%</code>) on your configured playback device.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Control Voice Subtitles (CC)</code></th>
+                    <td>Audio &amp; Subtitles</td>
+                    <td><strong>Toggle Pause / Resume</strong>, <strong>Pause Subtitles</strong>, <strong>Resume Subtitles</strong>, or <strong>Clear Active Subtitle</strong> on TownCrier's offline Whisper captions.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Control OBS Studio</code></th>
+                    <td>OBS Studio</td>
+                    <td>Runs any of the <a href="automation.html#obs-control">18 OBS WebSocket v5 operations</a> (switch scenes, toggle sources/filters, zoom, transform/snapshot, mute, 0&ndash;100% volume, text sources, media, browser refresh, replay buffer, custom RPC).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Set Variable</code></th>
+                    <td>Variables</td>
+                    <td>Assigns, transforms (via Regex Extract/Replace), or mutates (via List operations) variables across all 5 scopes: Global, Session, Per-Action, Per-User, and Argument. Declared variables lock their declared Type and filter <strong>Value Mode</strong> to compatible operations.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Increment Variable</code></th>
+                    <td>Variables</td>
+                    <td>Atomically adds or subtracts a numeric <code>Delta</code> (default <code>1</code>) on Global, Session, Per-Action, or Per-User variables.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>If / Else Condition</code></th>
+                    <td>Logic &amp; Loops</td>
+                    <td>Evaluates 11 comparison operators and branches via Continue, Stop Action (Break), Run Another Action, or Run Action &amp; Stop.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>For Each (Loop Over List)</code></th>
+                    <td>Logic &amp; Loops</td>
+                    <td>Iterates through a list (up to 250 items), calling a Target Action once per element with optional inter-item delay and break handling.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Run Another Action</code></th>
+                    <td>Logic &amp; Loops</td>
+                    <td>Calls a modular helper Action (up to recursion depth 8), passing runtime arguments down and merging updates back.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Wait / Delay</code></th>
+                    <td>Logic &amp; Loops</td>
+                    <td>Pauses execution for N milliseconds (cleanly cancelled if queues are cleared or TownCrier exits).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Stop Action (Break)</code></th>
+                    <td>Logic &amp; Loops</td>
+                    <td>Halts any remaining steps in the current Action immediately.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Send HTTP Request</code></th>
+                    <td>Integrations</td>
+                    <td>Calls external or local HTTP/HTTPS APIs (10s timeout, 256 KB cap). Sets <code>%httpStatus%</code>, <code>%httpResponse%</code>, and optionally saves the body into a Session + Argument variable.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Run Plugin Action</code></th>
+                    <td>Plugins &amp; Overlays</td>
+                    <td>Invokes an action exported by an active WASM or Native plugin (e.g., CrowdDJ), passing and merging returned arguments back.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Send Overlay Event</code></th>
+                    <td>Plugins &amp; Overlays</td>
+                    <td>Broadcasts an interpolated JSON payload over SSE to a plugin's OBS Browser Source overlay.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3><code>Set Variable</code> Value Modes &amp; Regex Normalization</h3>
+            <p>Choose how <code>Set Variable</code> computes its result using the <strong>Value Mode</strong> dropdown:</p>
+            <div tabindex="0" role="region" aria-labelledby="tbl-setvar-modes-caption" class="table-wrapper">
+              <table class="api-table table-setvar-modes">
+                <caption id="tbl-setvar-modes-caption">All seven Value Modes inside Set Variable</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Value Mode</th>
+                    <th scope="col">Fields Used</th>
+                    <th scope="col">Behavior</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><code>Direct Value</code></th>
+                    <td>Value</td>
+                    <td>Interpolates <code>%tokens%</code> and stores the resulting string (for <code>List / Array</code> variables, normalizes JSON or comma/newline text into a canonical list).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>List: Add Unique Item</code></th>
+                    <td>Item Value, Case Insensitive</td>
+                    <td>Atomically appends the item only if no matching element is already in the list.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>List: Add Item (Append)</code></th>
+                    <td>Item Value</td>
+                    <td>Atomically appends the item to the end of the list even if duplicates exist.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>List: Remove Item</code></th>
+                    <td>Item Value, Case Insensitive</td>
+                    <td>Atomically removes all matching occurrences from the list.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>List: Clear All Items</code></th>
+                    <td><em>None</em></td>
+                    <td>Empties the list back to <code>[]</code>.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Regex Extract (Match &rarr; Output)</code></th>
+                    <td>Source Value, Regex Pattern, Output Template, Case Insensitive</td>
+                    <td>Runs a Go RE2 regex against <strong>Source Value</strong>. If it matches, expands <strong>Output Template</strong> (supports <code>$1</code>, <code>${name}</code>, <code>%tokens%</code>, or a literal replacement; blank defaults to <code>$1</code> if a capture group exists else <code>$0</code>). <strong>If it does not match, the variable is left completely unchanged</strong>—making this ideal for mapping chat aliases/nicknames!</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Regex Replace (Pattern &rarr; Output)</code></th>
+                    <td>Source Value, Regex Pattern, Output Template, Case Insensitive</td>
+                    <td>Replaces every match of <strong>Regex Pattern</strong> inside <strong>Source Value</strong> with <strong>Output Template</strong> (for example, stripping unwanted prefixes or punctuation from <code>%rawInput%</code>).</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- 6. If / Else Logic & Operators -->
+          <section id="conditions" class="card">
+            <span class="badge">Branching</span>
+            <h2>6. <code>If / Else Condition</code> &amp; All 11 Operators</h2>
+            <p>
+              Gate steps on live OBS scenes, user lookup checks, missing command arguments, list membership, numeric thresholds, or HTTP status codes. When <strong>Left Value</strong> is an OBS scene token (such as <code>%obs.scene%</code>), TownCrier populates <strong>Right Value</strong> with live OBS scenes; boolean tokens (<code>%lookupExists%</code>, <code>%obs.connected%</code>, <code>%cc.paused%</code>, <code>%inputMuted%</code>) automatically offer <code>true</code> / <code>false</code> suggestions, and numeric/list operators filter <strong>Left Value</strong> presets to valid variable types.
+            </p>
+
+            <div tabindex="0" role="region" aria-labelledby="tbl-ops-caption" class="table-wrapper">
+              <table class="api-table table-ops">
+                <caption id="tbl-ops-caption">All 11 comparison operators in If / Else Condition</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Operator</th>
+                    <th scope="col">Case-Insensitive?</th>
+                    <th scope="col">Behavior &amp; Notes</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><code>Equals</code> / <code>Does Not Equal</code></th>
+                    <td>Yes (on by default)</td>
+                    <td>Exact string equality/inequality after <code>%token%</code> expansion.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Contains</code></th>
+                    <td>Yes (on by default)</td>
+                    <td>Substring match: true if <strong>Left Value</strong> contains <strong>Right Value</strong> anywhere.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Contains Item (List)</code></th>
+                    <td>Yes (on by default)</td>
+                    <td>Parses <strong>Left Value</strong> as a list (JSON array or comma/newline-separated) and checks whether any element matches the trimmed <strong>Right Value</strong>.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Does Not Contain Item (List)</code></th>
+                    <td>Yes (on by default)</td>
+                    <td>True when the trimmed <strong>Right Value</strong> is not present in the <strong>Left Value</strong> list (returns true if Right Value is blank).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Greater Than (&gt;)</code>, <code>&ge;</code>, <code>&lt;</code>, <code>&le;</code></th>
+                    <td>N/A (numeric)</td>
+                    <td>Parses both sides as decimal numbers (<code>float64</code>). Evaluates <code>false</code> if either side is empty or non-numeric.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Is Empty</code> / <code>Is Not Empty</code></th>
+                    <td>N/A</td>
+                    <td>Checks whether <strong>Left Value</strong> is blank after trimming whitespace (Right Value is disabled). Ideal for checking missing <code>%arg0%</code> / <code>%targetUser%</code> / <code>%rawInput%</code>.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3>Branch Actions (If True / If False)</h3>
+            <ul>
+              <li><strong>Continue to Next Step:</strong> Proceeds to the next sub-action in the current Action.</li>
+              <li><strong>Stop Action (Break):</strong> Immediately exits the current Action without running later steps.</li>
+              <li><strong>Run Another Action:</strong> Calls a helper Action, waits for it to finish (merging any updated arguments back), and then continues to the next step in the parent Action.</li>
+              <li><strong>Run Action &amp; Stop:</strong> Calls a helper Action (for example, sending a usage hint or refunding Channel Points) and then stops the parent Action immediately.</li>
+            </ul>
+          </section>
+
+          <!-- 7. Lists & For Each Loops -->
+          <section id="lists-loops" class="card">
+            <span class="badge">Lists &amp; Loops</span>
+            <h2>7. Working with Lists &amp; <code>For Each</code> Loops</h2>
+            <p>
+              Lists let you track queues, raffles, shouted-out streamers, or rotation pools across an entire stream (<code>Session</code>) or forever (<code>Global</code>)—and iterate over every entry cleanly without scripting.
+            </p>
+
+            <h3>List Accessor Tokens</h3>
+            <p>On any scoped list variable (<code>%global.*%</code>, <code>%session.*%</code>, <code>%action.*%</code>, or <code>%user.*%</code>), append one of four accessors inside the <code>%...%</code> token:</p>
+            <ul>
+              <li><code>%session.raffle.count%</code> (or <code>.length</code>) &rarr; total number of items (e.g. <code>4</code>, or <code>0</code> when empty).</li>
+              <li><code>%session.raffle.join%</code> &rarr; all items joined with <code>, </code> (e.g. <code>Alice, Bob, Carol</code>).</li>
+              <li><code>%session.raffle[0]%</code> &rarr; 0-based element lookup (<code>[0]</code> is first, <code>[1]</code> is second; returns empty string if out of range).</li>
+              <li><code>%session.raffle.random%</code> &rarr; picks one random item from the list (or empty string if the list is empty).</li>
+            </ul>
+            <div class="callout">
+              <p><strong>Scope Requirement:</strong> List accessors (<code>.count</code>, <code>.join</code>, <code>.random</code>, <code>[0]</code>) work on scoped variables (<code>%global.*%</code>, <code>%session.*%</code>, <code>%action.*%</code>, <code>%user.*%</code>), not on bare runtime arguments like <code>%rawInput%</code>.</p>
+            </div>
+
+            <h3>Iterating Through a List with <code>For Each (Loop Over List)</code></h3>
+            <p>Add a <strong>For Each (Loop Over List)</strong> step to run a target Action once for every element in a list:</p>
+            <ul>
+              <li><strong>List Source:</strong> Usually a list token like <code>%session.shouted_out%</code> or <code>%global.raid_targets%</code>—or even a comma-separated chat input like <code>%rawInput%</code> (any JSON array or comma/newline-separated string is parsed automatically).</li>
+              <li><strong>Target Action:</strong> The worker Action invoked once per item in order.</li>
+              <li><strong>Item Argument:</strong> The argument name set to the current element on each iteration (suggestions: <code>item</code>, <code>arg0</code>, <code>targetUser</code>, or any custom key). <strong>Tip:</strong> Setting this to <code>targetUser</code> lets you reuse an existing single-user Action (like a shoutout worker) directly inside a loop!</li>
+              <li><strong>Loop Counters:</strong> Every iteration also exposes <code>%loopIndex%</code> (0-based: <code>0</code>, <code>1</code>, <code>2</code>&hellip;) and <code>%loopCount%</code> (total items).</li>
+              <li><strong>Delay Between Items (ms):</strong> Sleeps <em>between</em> iterations (never after the final item)—essential for avoiding Twitch chat or <code>/shoutout</code> rate limits (for example, <code>3000</code> ms). Put the parent Action on a <strong>Blocking</strong> queue so overlapping triggers cannot interleave.</li>
+              <li><strong>On Break / Error (<code>Stop loop if target action stops</code>):</strong> When <em>unchecked</em> (default), a <code>Break</code> or failed <code>Platform Action</code> inside the worker skips only that item and continues the loop; when <em>checked</em>, it aborts the entire loop immediately. Loops are capped at <strong>250 items</strong>.</li>
+            </ul>
+          </section>
+
+          <!-- 8. Step-by-Step Practical Recipes -->
+          <section id="recipes" class="card">
+            <span class="badge">Cookbook</span>
+            <h2>8. Step-by-Step Practical Recipes</h2>
+            <p>Each recipe shows the exact chat command or event trigger, any required variables, and the ordered Sub-Action steps to configure in TownCrier.</p>
+
+            <!-- Recipe 1 -->
+            <h3 id="recipe-chat-args">Recipe 1: Chat Commands with Arguments &amp; Missing-Input Guard (<code>!hug</code>, <code>!title</code>, <code>!clip</code>)</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Chat Input:</strong> <code>!hug @PixelKnight</code> &bull; <code>!title Cozy Late-Night Coding</code> &bull; <code>!clip</code></span>
+              <span class="recipe-pill"><strong>Queue:</strong> Concurrent</span>
+            </div>
+            <div class="chat-example">
+              <div class="chat-example-line"><span class="chat-badge">Viewer</span><span class="chat-user">MiraK:</span><code>!hug</code> &rarr; <em>Bot replies:</em> <code>Usage: !hug @username</code></div>
+              <div class="chat-example-line"><span class="chat-badge">Viewer</span><span class="chat-user">MiraK:</span><code>!hug @PixelKnight</code> &rarr; <em>Bot replies:</em> <code>MiraK gives PixelKnight a huge hug!</code></div>
+            </div>
+            <ol>
+              <li>Create a small helper Action <code>Hug Usage Hint</code> with one step: <strong>Send Chat Message</strong> = <code>%displayName%, usage: !hug @username</code>.</li>
+              <li>Create the main Action <code>Hug Command</code>:
+                <br>&bull; <strong>Step 1 — If / Else Condition:</strong> Left = <code>%targetUser%</code>, Operator = <code>Is Empty</code>, <em>If True</em> = <code>Run Action &amp; Stop</code> &rarr; <code>Hug Usage Hint</code>, <em>If False</em> = <code>Continue to Next Step</code>.
+                <br>&bull; <strong>Step 2 — Send Chat Message:</strong> <code>%displayName% gives %targetUser% a huge hug!</code></li>
+              <li>In <strong>Bot &rarr; Commands &amp; Voice</strong>, add Chat Command Trigger = <code>!hug</code>, Match Mode = <code>Starts With (Prefix)</code>, check <strong>Suppress TTS Speech</strong>, Action = <code>Hug Command</code>.</li>
+              <li><strong>Bonus Mod Commands using <code>Platform Action (Twitch)</code>:</strong>
+                <br>&bull; <code>!title &lt;new title&gt;</code> (Mod/Broadcaster): check <code>%rawInput% Is Empty</code> &rarr; Break, then <strong>Platform Action (Twitch)</strong> &rarr; <code>Update Channel Info</code> with <strong>Stream Title</strong> = <code>%rawInput%</code>, then <strong>Send Chat Message</strong> = <code>Title updated to: %rawInput%</code>.
+                <br>&bull; <code>!clip</code> (Everyone or Sub, 30s Global CD): <strong>Platform Action (Twitch)</strong> &rarr; <code>Create Clip</code>, then <strong>Send Chat Message</strong> = <code>Clipped by %displayName%! %clipUrl%</code>.</li>
+            </ol>
+
+            <!-- Recipe 2 -->
+            <h3 id="recipe-shoutout">Recipe 2: Smart <code>!so @user</code> Shoutout with Alias Normalization &amp; Deduplication</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Chat Input:</strong> <code>!so @PixelKnight</code> or <code>!so gz</code></span>
+              <span class="recipe-pill"><strong>Session Var:</strong> <code>shouted_out</code> (List)</span>
+              <span class="recipe-pill"><strong>Queue:</strong> Default (Blocking)</span>
+            </div>
+            <p>Normalize shorthand nicknames via <code>Regex Extract</code>, validate the streamer on Twitch, skip already-shouted-out users this stream, and record them in <code>%session.shouted_out%</code> for an end-of-stream roll call:</p>
+            <ol>
+              <li>In <strong>Bot &rarr; Queues &amp; Variables</strong>, declare Variable = <code>shouted_out</code>, Scope = <code>Session (Current Stream)</code>, Type = <code>List / Array</code>, Default = <em>(blank)</em>.</li>
+              <li>Create Action <code>Smart Shoutout</code> with these steps:
+                <br>&bull; <strong>Step 1 — If / Else Condition:</strong> Left = <code>%targetUser%</code>, Operator = <code>Is Empty</code>, <em>If True</em> = <code>Stop Action (Break)</code>.
+                <br>&bull; <strong>Step 2 — Set Variable (Normalize Alias):</strong> Scope = <code>Argument (Current Run)</code>, Argument = <code>targetUser</code>, Value Mode = <code>Regex Extract (Match &rarr; Output)</code>, Source Value = <code>%targetUser%</code>, Regex Pattern = <code>^@?gz$</code>, Output Template = <code>GZClayground</code>, <strong>Case Insensitive</strong> checked. <em>(If someone types <code>!so gz</code>, <code>%targetUser%</code> becomes <code>GZClayground</code>; any other name stays unchanged!)</em>
+                <br>&bull; <strong>Step 3 — If / Else Condition (Deduplicate):</strong> Left = <code>%session.shouted_out%</code>, Operator = <code>Contains Item (List)</code>, Right = <code>%targetUser%</code>, <em>If True</em> = <code>Stop Action (Break)</code>.
+                <br>&bull; <strong>Step 4 — Platform Action (Twitch):</strong> Operation = <code>Send Shoutout (/shoutout)</code>, Target User = <code>%targetUser%</code>. <em>(If the username doesn't exist on Twitch, TownCrier stops the action right here before adding them to the list or posting in chat.)</em>
+                <br>&bull; <strong>Step 5 — Set Variable (Record):</strong> Scope = <code>Session (Current Stream)</code>, Variable = <code>shouted_out</code>, Value Mode = <code>List: Add Unique Item</code>, Item Value = <code>%shoutoutUser%</code>.
+                <br>&bull; <strong>Step 6 — Send Chat Message:</strong> <code>Go show some love to @%shoutoutUser% over at https://twitch.tv/%shoutoutUser% !</code></li>
+              <li>Bind Chat Command <code>!so</code> (Aliases: <code>!shoutout</code>, Allowed Roles: <code>broadcaster, mod</code>, Suppress TTS checked) to <code>Smart Shoutout</code>.</li>
+            </ol>
+
+            <!-- Recipe 2b -->
+            <h3 id="recipe-lookup-adduser">Recipe 2b: Verify Twitch Username Before Saving to a List (<code>!addstreamer @user</code>)</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Chat Input:</strong> <code>!addstreamer @PixelKnight</code></span>
+              <span class="recipe-pill"><strong>Global Var:</strong> <code>vip_streamers</code> (List)</span>
+              <span class="recipe-pill"><strong>Tokens:</strong> <code>%targetUser%</code>, <code>%lookupExists%</code>, <code>%lookupUser%</code></span>
+            </div>
+            <p>Use <strong>Lookup User (Check If Exists)</strong> before modifying a list so typos or fake usernames don't pollute your shoutout roster:</p>
+            <ol>
+              <li>Create helper Action <code>User Not Found Reply</code> (<strong>Send Chat Message</strong>: <code>Could not find Twitch user "%targetUser%".</code>).</li>
+              <li>Create Action <code>Add Verified Streamer</code> (and add Test Run Variable <code>arg0 = "@PixelKnight"</code> inside Edit Bot Action to test offline):
+                <br>&bull; <strong>Step 1 &mdash; Platform Action (Twitch):</strong> Operation = <code>Lookup User (Check If Exists)</code>, Target User = <code>%targetUser%</code> <em>(if starting from <code>%item%</code> or <code>%arg0%</code> with a leading <code>@</code>, strip it first using <code>Set Variable</code> &rarr; <code>Regex Replace</code> pattern <code>^@+</code> &rarr; blank)</em>.
+                <br>&bull; <strong>Step 2 &mdash; If / Else Condition:</strong> Left = <code>%lookupExists%</code>, Operator = <code>Equals</code>, Right = <code>false</code>, <em>If True</em> = <code>Run Action &amp; Stop</code> &rarr; <code>User Not Found Reply</code>.
+                <br>&bull; <strong>Step 3 &mdash; Set Variable:</strong> Scope = <code>Global (Saved)</code>, Variable = <code>vip_streamers</code>, Value Mode = <code>List: Add Unique Item</code>, Item Value = <code>%lookupUser%</code>.
+                <br>&bull; <strong>Step 4 &mdash; Send Chat Message:</strong> <code>Verified and added @%lookupDisplayName% to VIP shoutouts!</code></li>
+            </ol>
+
+            <!-- Recipe 3 -->
+            <h3 id="recipe-foreach">Recipe 3: Iterating Through a List (<code>For Each</code>) &mdash; End-of-Stream Roll Call</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Chat Input:</strong> <code>!rollcall</code></span>
+              <span class="recipe-pill"><strong>Uses:</strong> <code>%session.shouted_out%</code> + Worker Action</span>
+              <span class="recipe-pill"><strong>Queue:</strong> Default (Blocking)</span>
+            </div>
+            <div class="chat-example">
+              <div class="chat-example-line"><span class="chat-badge">Mod</span><span class="chat-user">Mod_Alex:</span><code>!rollcall</code></div>
+              <div class="chat-example-line"><span class="chat-badge chat-badge-bot">Bot</span><span><code>Thanks to all 3 streamers who stopped by: PixelKnight, MiraK, GZClayground!</code> &rarr; waits 3s between individual links.</span></div>
+            </div>
+            <ol>
+              <li>Create the worker Action <code>Roll Call Item</code> (Queue = <code>Default (Blocking)</code>):
+                <br>&bull; <strong>Send Chat Message:</strong> <code>Check out https://twitch.tv/%targetUser% !</code> <em>(Optional: include <code>#%loopIndex%</code> or <code>%loopCount%</code>, or call <code>Platform Action &rarr; Send Shoutout</code> with a longer delay.)</em></li>
+              <li>Create the parent Action <code>End of Stream Roll Call</code> (Queue = <code>Default (Blocking)</code>):
+                <br>&bull; <strong>Step 1 — If / Else Condition:</strong> Left = <code>%session.shouted_out.count%</code>, Operator = <code>Equals</code>, Right = <code>0</code>, <em>If True</em> = <code>Stop Action (Break)</code>.
+                <br>&bull; <strong>Step 2 — Send Chat Message:</strong> <code>Thanks to all %session.shouted_out.count% streamers who raided or hung out today: %session.shouted_out.join%!</code>
+                <br>&bull; <strong>Step 3 — For Each (Loop Over List):</strong> List Source = <code>%session.shouted_out%</code>, Target Action = <code>Roll Call Item</code>, Item Argument = <code>targetUser</code>, Delay Between Items (ms) = <code>3000</code>, <strong>On Break / Error</strong> = <em>unchecked</em> (so an error on one user doesn't abort the rest of the roll call).</li>
+              <li>Attach Chat Command <code>!rollcall</code> (Allowed Roles: <code>broadcaster, mod</code>) to <code>End of Stream Roll Call</code>.</li>
+            </ol>
+
+            <!-- Recipe 4 -->
+            <h3 id="recipe-queue">Recipe 4: Interactive Viewer Queue / Raffle (<code>!join</code>, <code>!leave</code>, <code>!queue</code>, <code>!pickwinner</code>, <code>!clearqueue</code>)</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Chat Inputs:</strong> <code>!join</code>, <code>!leave</code>, <code>!queue</code>, <code>!pickwinner</code>, <code>!clearqueue</code></span>
+              <span class="recipe-pill"><strong>Session Var:</strong> <code>raffle</code> (List)</span>
+            </div>
+            <ol>
+              <li>Declare Variable <code>raffle</code> in <strong>Bot &rarr; Queues &amp; Variables</strong> with Scope = <code>Session (Current Stream)</code>, Type = <code>List / Array</code>.</li>
+              <li><strong>Action <code>Join Queue</code> (<code>!join</code>, Everyone):</strong>
+                <br>&bull; <strong>If / Else Condition:</strong> Left = <code>%session.raffle%</code>, Operator = <code>Contains Item (List)</code>, Right = <code>%displayName%</code>, <em>If True</em> = <code>Stop Action (Break)</code>.
+                <br>&bull; <strong>Set Variable:</strong> Scope = <code>Session</code>, Variable = <code>raffle</code>, Value Mode = <code>List: Add Unique Item</code>, Item Value = <code>%displayName%</code>.
+                <br>&bull; <strong>Send Chat Message:</strong> <code>%displayName% joined the queue! (%session.raffle.count% in line)</code></li>
+              <li><strong>Action <code>Leave Queue</code> (<code>!leave</code>, Everyone):</strong>
+                <br>&bull; <strong>Set Variable:</strong> Scope = <code>Session</code>, Variable = <code>raffle</code>, Value Mode = <code>List: Remove Item</code>, Item Value = <code>%displayName%</code>.
+                <br>&bull; <strong>Send Chat Message:</strong> <code>%displayName% left the queue (%session.raffle.count% remaining).</code></li>
+              <li><strong>Action <code>Show Queue</code> (<code>!queue</code>, Everyone, 10s Global CD):</strong>
+                <br>&bull; <strong>If / Else Condition:</strong> <code>%session.raffle.count% Equals 0</code> &rarr; <code>Stop Action (Break)</code>.
+                <br>&bull; <strong>Send Chat Message:</strong> <code>Queue (%session.raffle.count%): %session.raffle.join% (Up next: %session.raffle[0]%)</code></li>
+              <li><strong>Action <code>Pick Winner</code> (<code>!pickwinner</code>, Mod/Broadcaster):</strong>
+                <br>&bull; Declare a <strong>Per-Action Variable</strong> inside <code>Pick Winner</code>: Name = <code>winner</code>, Type = <code>Text</code>.
+                <br>&bull; <strong>Step 1 — If / Else Condition:</strong> <code>%session.raffle.count% Equals 0</code> &rarr; <code>Stop Action (Break)</code>.
+                <br>&bull; <strong>Step 2 — Set Variable:</strong> Scope = <code>Per-Action</code>, Variable = <code>winner</code>, Value Mode = <code>Direct Value</code>, Value = <code>%session.raffle.random%</code>.
+                <br>&bull; <strong>Step 3 — Send Chat Message:</strong> <code>Congratulations %action.winner%! You were picked!</code>
+                <br>&bull; <strong>Step 4 — Speak TTS:</strong> <code>And the winner is %action.winner%!</code>
+                <br>&bull; <strong>Step 5 — Set Variable (Optional):</strong> Scope = <code>Session</code>, Variable = <code>raffle</code>, Value Mode = <code>List: Remove Item</code>, Item Value = <code>%action.winner%</code>.</li>
+              <li><strong>Action <code>Clear Queue</code> (<code>!clearqueue</code>, Mod/Broadcaster):</strong> <strong>Set Variable</strong> &rarr; <code>List: Clear All Items</code> on <code>raffle</code> + chat confirmation.</li>
+            </ol>
+
+            <!-- Recipe 5 -->
+            <h3 id="recipe-redemption">Recipe 5: Channel Point Redemption with Auto-Refund on Wrong Scene</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Trigger:</strong> Twitch Channel Point Redemption</span>
+              <span class="recipe-pill"><strong>Tokens:</strong> <code>%obs.scene%</code>, <code>%rewardId%</code>, <code>%redemptionId%</code></span>
+            </div>
+            <ol>
+              <li>Create helper Action <code>Refund Redemption</code>:
+                <br>&bull; <strong>Fulfill / Refund Channel Point Redemption:</strong> Action = <code>Refund / Cancel Redemption</code>, Platform = <code>twitch</code>, leave Reward ID and Redemption ID blank (auto-uses <code>%rewardId%</code> and <code>%redemptionId%</code>).
+                <br>&bull; <strong>Send Chat Message:</strong> <code>Sorry %displayName%, "%reward%" only works during the Gaming scene—points refunded!</code></li>
+              <li>Create main Action <code>Redeem Boss Cam</code>:
+                <br>&bull; <strong>Step 1 — If / Else Condition:</strong> Left = <code>%obs.scene%</code>, Operator = <code>Does Not Equal</code>, Right = <code>Gaming</code>, <em>If True</em> = <code>Run Action &amp; Stop</code> &rarr; <code>Refund Redemption</code>.
+                <br>&bull; <strong>Step 2+:</strong> Run your OBS filter / sound / TTS steps.
+                <br>&bull; <strong>Final Step — Fulfill / Refund Channel Point Redemption:</strong> Action = <code>Fulfill Redemption</code>.</li>
+              <li>In <strong>Bot &rarr; Triggers &amp; Timers</strong>, add Trigger: Source = <code>Platform Event</code>, Platform = <code>Twitch</code>, Event Type = <code>Channel Point Redemption</code>, Reward / Gift Filter = your reward title, Action = <code>Redeem Boss Cam</code>.</li>
+            </ol>
+
+            <!-- Recipe 6 -->
+            <h3 id="recipe-http">Recipe 6: External API / Webhook Chat Command (<code>!joke</code>)</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Chat Input:</strong> <code>!joke</code></span>
+              <span class="recipe-pill"><strong>Tokens:</strong> <code>%httpStatus%</code>, <code>%httpResponse%</code></span>
+            </div>
+            <ol>
+              <li>Create Action <code>Fetch Dad Joke</code>:
+                <br>&bull; <strong>Step 1 — Send HTTP Request:</strong> Method = <code>GET</code>, URL = <code>https://icanhazdadjoke.com/</code> (note: endpoints returning plain text work directly in <code>%httpResponse%</code>; configure headers if needed), Save Response Var = <code>lastJoke</code>.
+                <br>&bull; <strong>Step 2 — If / Else Condition:</strong> Left = <code>%httpStatus%</code>, Operator = <code>Does Not Equal</code>, Right = <code>200</code>, <em>If True</em> = <code>Stop Action (Break)</code>.
+                <br>&bull; <strong>Step 3 — Send Chat Message:</strong> <code>%httpResponse%</code> (or <strong>Speak TTS</strong>).</li>
+              <li>Bind Chat Command <code>!joke</code> (15s Global CD, Suppress TTS checked) to <code>Fetch Dad Joke</code>.</li>
+            </ol>
+
+            <!-- Recipe 7 -->
+            <h3 id="recipe-cc-mute">Recipe 7: Auto-Pause Offline Live Subtitles When Muting OBS Mic</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Trigger:</strong> OBS Studio Event (<code>InputMuteStateChanged</code>)</span>
+              <span class="recipe-pill"><strong>Sub-Action:</strong> <code>Control Voice Subtitles (CC)</code></span>
+            </div>
+            <ol>
+              <li>Create two tiny Actions: <code>Pause CC</code> (one step: <strong>Control Voice Subtitles (CC)</strong> &rarr; <code>Pause Subtitles</code>) and <code>Resume CC</code> (<code>Resume Subtitles</code>).</li>
+              <li>In <strong>Bot &rarr; Triggers &amp; Timers</strong>, add two <strong>OBS Studio Event</strong> triggers for <code>Audio Source Mute Changed (InputMuteStateChanged)</code> with <strong>Source Filter</strong> = <code>Mic/Aux</code> (picked from OBS):
+                <br>&bull; Trigger 1: <strong>Mute State</strong> = <code>Muted Only</code> &rarr; <code>Pause CC</code>.
+                <br>&bull; Trigger 2: <strong>Mute State</strong> = <code>Unmuted Only</code> &rarr; <code>Resume CC</code>.</li>
+            </ol>
+
+            <!-- Recipe 8 -->
+            <h3 id="recipe-deaths">Recipe 8: Chat &amp; Voice <code>!deaths</code> Counter Updating an OBS Text Source</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Chat / Voice:</strong> <code>!death</code> or <code>&ldquo;log death&rdquo;</code></span>
+              <span class="recipe-pill"><strong>Session Var:</strong> <code>deaths</code> (Whole Number)</span>
+            </div>
+            <ol>
+              <li>In <strong>Bot &rarr; Queues &amp; Variables</strong>, declare Variable = <code>deaths</code>, Scope = <code>Session (Current Stream)</code>, Type = <code>Whole Number (Int)</code>, Default = <code>0</code>.</li>
+              <li>Create Action <code>Add Death</code>:
+                <br>&bull; <strong>Increment Variable:</strong> Scope = <code>Session</code>, Variable = <code>deaths</code>, Delta = <code>1</code>.
+                <br>&bull; <strong>Control OBS Studio:</strong> Operation = <code>Set Text Source</code>, Input = <code>DeathCounterText</code>, Text = <code>Deaths: %session.deaths%</code>.
+                <br>&bull; <strong>Speak Text-to-Speech (TTS):</strong> <code>%pick(Ouch!,Another one bites the dust!,Total is now %session.deaths%!)%</code>
+                <br>&bull; <strong>Send Chat Message:</strong> <code>%displayName% logged death #%session.deaths%!</code></li>
+              <li>Attach both a Chat Command (<code>!death</code>, Mod/Broadcaster, Suppress TTS checked) and a Voice Command (<code>log death</code>) to <code>Add Death</code>.</li>
+            </ol>
+
+            <!-- Recipe 9 -->
+            <h3 id="recipe-voice-zoom">Recipe 9: Hands-Free Voice Camera Zoom &amp; Auto-Reset</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Voice:</strong> <code>&ldquo;Hey Crier, zoom in&rdquo;</code></span>
+              <span class="recipe-pill"><strong>Queue:</strong> Default (Blocking)</span>
+            </div>
+            <ol>
+              <li>In <strong>Bot &rarr; Commands &amp; Voice</strong>, set <strong>Wake Word</strong> to <code>hey crier</code>.</li>
+              <li>Create Action <code>Cam Dramatic Zoom</code> (Queue = <code>Default (Blocking)</code>):
+                <br>&bull; <strong>If / Else Condition:</strong> <code>%obs.scene% Equals Gaming</code>, <em>If True</em> = <code>Continue to Next Step</code>, <em>If False</em> = <code>Stop Action (Break)</code>.
+                <br>&bull; <strong>Control OBS Studio:</strong> <code>Zoom Source (Relative Step)</code>, Scene = <code>(Current Scene)</code>, Source = <code>Webcam</code>, Zoom Factor = <code>1.35</code>.
+                <br>&bull; <strong>Wait / Delay:</strong> <code>4000</code> ms.
+                <br>&bull; <strong>Control OBS Studio:</strong> <code>Reset Source Transform</code>, Scene = <code>(Current Scene)</code>, Source = <code>Webcam</code>.</li>
+              <li>Add Voice Command Phrase = <code>zoom in</code>, Match Mode = <code>Phonetic / Sound-Alike</code>, Action = <code>Cam Dramatic Zoom</code>.</li>
+            </ol>
+
+            <!-- Recipe 10 -->
+            <h3 id="recipe-brb">Recipe 10: Automatic BRB Routine When Switching OBS Scenes</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Trigger:</strong> OBS <code>CurrentProgramSceneChanged</code></span>
+              <span class="recipe-pill"><strong>Filter:</strong> Source Filter = <code>BRB</code></span>
+            </div>
+            <ol>
+              <li>Create Action <code>Enter BRB Mode</code>:
+                <br>&bull; <strong>Control OBS Studio:</strong> <code>Mute / Unmute / Toggle Input</code> &rarr; <code>Mute</code> on <code>Mic/Aux</code>.
+                <br>&bull; <strong>Run Plugin Action:</strong> Pause or switch music via CrowdDJ (optional).
+                <br>&bull; <strong>Send Chat Message:</strong> <code>Be right back!</code></li>
+              <li>In <strong>Bot &rarr; Triggers &amp; Timers</strong>, add Trigger: Source = <code>OBS Studio Event</code>, OBS Event = <code>Program Scene Changed (CurrentProgramSceneChanged)</code>, <strong>Source Filter</strong> = <code>BRB</code>, Action = <code>Enter BRB Mode</code>.</li>
+            </ol>
+
+            <div class="btn-group">
+              <a class="btn" href="automation.html">Back to Voice Control &amp; OBS Guide</a>
+              <a class="btn btn-secondary" href="api.html#rest-endpoints">Trigger Actions via REST API</a>
+            </div>
+          </section>
+        </main>
+
+        <footer>
+          <div>&copy; TownCrier Open Source Project. Licensed under GNU AGPLv3.</div>
+          <nav aria-label="Footer">
+            <a href="./">Home</a>
+            <a href="getting-started.html">Getting Started</a>
+            <a href="features.html">Features &amp; Config Guide</a>
+            <a href="automation.html">Voice, OBS &amp; Automation</a>
+            <a href="actions.html">Actions &amp; Recipes</a>
+            <a href="translation-guides.html">Translation Guides</a>
+            <a href="api.html">Control API Reference</a>
+            <a href="privacy.html">Privacy Policy</a>
+            <a href="terms.html">Terms of Service</a>
+            <a href="https://github.com/mrpoundsign/TownCrier/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>
+          </nav>
+        </footer>
+      </div>
+    </div>
+  </div>
+  <script src="site.js" defer></script>
+</body>
+</html>

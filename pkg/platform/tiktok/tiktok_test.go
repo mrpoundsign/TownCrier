@@ -2,7 +2,6 @@ package tiktok
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,8 +11,6 @@ import (
 	"time"
 
 	"github.com/mrpoundsign/gotiktoklive"
-	pb "github.com/mrpoundsign/gotiktoklive/proto"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 )
@@ -380,75 +377,81 @@ func TestGiftCatalogAndHeartMeInlineImage(t *testing.T) {
 	}
 }
 
-func TestParseDebugProtoMessages_BarrageEmoteAndSubNotify(t *testing.T) {
+func TestHandleTypedEvents_BarrageEmoteAndSubNotify(t *testing.T) {
 	var gotEvents []*chat.Event
 	c := NewConnector(func(ev *chat.Event) {
 		gotEvents = append(gotEvents, ev)
 	}, nil)
 
-	// 1. WebcastBarrageMessage (FANSLEVELUPGRADE -> Heart Me gift with inline image)
-	barrageMsg := &pb.WebcastBarrageMessage{
-		MsgType: pb.WebcastBarrageMessage_FANSLEVELUPGRADE,
-		Content: &pb.Text{
-			DefaultPattern: "sent a Heart Me",
+	// 1. BarrageEvent (FANSLEVELUPGRADE -> Heart Me gift with inline image)
+	c.handleRawEventWithStats(gotiktoklive.BarrageEvent{
+		MessageID:    1001,
+		Type:         "FANSLEVELUPGRADE",
+		Content:      "sent a Heart Me",
+		CurrentGrade: 5,
+		IconURLs:     []string{"https://p16-webcast.tiktokcdn.com/img/maliva/webcast-va/heart_me_custom.png"},
+		User: &gotiktoklive.User{
+			ID:       777,
+			Username: "heartfan",
+			Nickname: "Heart Fan",
 		},
-		Icon: &pb.Image{
-			UrlList: []string{"https://p16-webcast.tiktokcdn.com/img/maliva/webcast-va/heart_me_custom.png"},
-		},
-		FansLevelParam: &pb.WebcastBarrageMessage_BarrageTypeFansLevelParam{
-			CurrentGrade: 5,
-			User: &pb.User{
-				Id:        777,
-				DisplayId: "heartfan",
-				Nickname:  "Heart Fan",
-			},
-		},
-	}
-	rawBarrage, err := proto.Marshal(barrageMsg)
-	if err != nil {
-		t.Fatalf("proto.Marshal barrage: %v", err)
-	}
-	debugRaw := fmt.Sprintf("unimplemented type %T\n%s", barrageMsg, base64.RawStdEncoding.EncodeToString(rawBarrage))
-	decoded, err := ParseDebugProtoMessage(debugRaw)
-	if err != nil || decoded == nil {
-		t.Fatalf("expected ParseDebugProtoMessage to decode WebcastBarrageMessage, got err=%v", err)
-	}
-	c.HandleProtoMessage(decoded)
+	}, nil)
 
-	// 2. WebcastEmoteChatMessage (subscriber custom emote)
-	emoteMsg := &pb.WebcastEmoteChatMessage{
-		User: &pb.User{
-			Id:        888,
-			DisplayId: "subuser",
-			Nickname:  "Sub User",
+	// 2. BarrageEvent (SUBSCRIBE)
+	c.handleRawEventWithStats(gotiktoklive.BarrageEvent{
+		MessageID: 1002,
+		Type:      "SUBSCRIBE",
+		User: &gotiktoklive.User{
+			ID:       778,
+			Username: "newsub",
+			Nickname: "New Sub",
 		},
-		UserIdentity: &pb.UserIdentity{
-			IsSubscriberOfAnchor: true,
+	}, nil)
+
+	// 3. BarrageEvent (SUBSCRIBEGIFT)
+	c.handleRawEventWithStats(gotiktoklive.BarrageEvent{
+		MessageID:    1003,
+		Type:         "SUBSCRIBEGIFT",
+		GiftSubCount: 5,
+		User: &gotiktoklive.User{
+			ID:       779,
+			Username: "subgifter",
+			Nickname: "Sub Gifter",
 		},
-		EmoteList: []*pb.Emote{
+	}, nil)
+
+	// 4. EmoteChatEvent (subscriber custom emote)
+	c.handleRawEventWithStats(gotiktoklive.EmoteChatEvent{
+		MessageID: 1004,
+		User: &gotiktoklive.User{
+			ID:       888,
+			Username: "subuser",
+			Nickname: "Sub User",
+		},
+		UserIdentity: &gotiktoklive.UserIdentity{
+			IsSubscriber: true,
+		},
+		Emotes: []gotiktoklive.Emote{
 			{
-				EmoteId: "em_heart_1",
-				Image: &pb.Image{
-					UrlList: []string{"https://p16-webcast.tiktokcdn.com/img/emote1.png"},
-				},
+				ID:        "em_heart_1",
+				ImageURLs: []string{"https://p16-webcast.tiktokcdn.com/img/emote1.png"},
 			},
 		},
-	}
-	c.HandleProtoMessage(emoteMsg)
+	}, nil)
 
-	// 3. WebcastSubNotifyMessage (resubscription 6 months)
-	subMsg := &pb.WebcastSubNotifyMessage{
-		User: &pb.User{
-			Id:        999,
-			DisplayId: "loyalsub",
-			Nickname:  "Loyal Sub",
+	// 5. SubNotifyEvent (resubscription 6 months)
+	c.handleRawEventWithStats(gotiktoklive.SubNotifyEvent{
+		MessageID: 1005,
+		User: &gotiktoklive.User{
+			ID:       999,
+			Username: "loyalsub",
+			Nickname: "Loyal Sub",
 		},
 		SubMonth: 6,
-	}
-	c.HandleProtoMessage(subMsg)
+	}, nil)
 
-	if len(gotEvents) != 3 {
-		t.Fatalf("expected 3 events from protobuf messages, got %d", len(gotEvents))
+	if len(gotEvents) != 5 {
+		t.Fatalf("expected 5 events from typed gotiktoklive events, got %d", len(gotEvents))
 	}
 
 	// Verify Heart Me barrage gift
@@ -459,17 +462,30 @@ func TestParseDebugProtoMessages_BarrageEmoteAndSubNotify(t *testing.T) {
 	if ev0.EmoteSpans[0].URL != "https://p16-webcast.tiktokcdn.com/img/maliva/webcast-va/heart_me_custom.png" {
 		t.Errorf("unexpected Heart Me image URL: %q", ev0.EmoteSpans[0].URL)
 	}
-
-	// Verify EmoteChatMessage
-	ev1 := gotEvents[1]
-	if ev1.Kind != chat.EventKindMessage || len(ev1.EmoteSpans) != 1 || ev1.EmoteSpans[0].URL != "https://p16-webcast.tiktokcdn.com/img/emote1.png" {
-		t.Errorf("unexpected EmoteChat event: %+v", ev1)
+	if ev0.FanClubLevel != 5 {
+		t.Errorf("FanClubLevel = %d, want 5", ev0.FanClubLevel)
 	}
 
-	// Verify SubNotifyMessage
-	ev2 := gotEvents[2]
-	if ev2.Kind != chat.EventKindResub || ev2.Months != 6 {
-		t.Errorf("unexpected SubNotify event: %+v", ev2)
+	// Verify SUBSCRIBE barrage
+	if gotEvents[1].Kind != chat.EventKindSub || gotEvents[1].Months != 1 || gotEvents[1].UserName != "newsub" {
+		t.Errorf("unexpected SUBSCRIBE barrage event: %+v", gotEvents[1])
+	}
+
+	// Verify SUBSCRIBEGIFT barrage
+	if gotEvents[2].Kind != chat.EventKindGiftSub || gotEvents[2].Count != 5 || gotEvents[2].UserName != "subgifter" {
+		t.Errorf("unexpected SUBSCRIBEGIFT barrage event: %+v", gotEvents[2])
+	}
+
+	// Verify EmoteChatEvent
+	ev3 := gotEvents[3]
+	if ev3.Kind != chat.EventKindMessage || len(ev3.EmoteSpans) != 1 || ev3.EmoteSpans[0].URL != "https://p16-webcast.tiktokcdn.com/img/emote1.png" {
+		t.Errorf("unexpected EmoteChat event: %+v", ev3)
+	}
+
+	// Verify SubNotifyEvent
+	ev4 := gotEvents[4]
+	if ev4.Kind != chat.EventKindResub || ev4.Months != 6 {
+		t.Errorf("unexpected SubNotify event: %+v", ev4)
 	}
 }
 
@@ -700,43 +716,6 @@ func TestGiftCatalogListAndLikeEventEmission(t *testing.T) {
 	}
 }
 
-func TestProtoUserToTikTokUser_DisplayIdAndFallback(t *testing.T) {
-	t.Run("prefers DisplayId over Nickname and IdStr", func(t *testing.T) {
-		got := protoUserToTikTokUser(&pb.User{
-			Id:        9876543210,
-			IdStr:     "9876543210",
-			DisplayId: "real_handle",
-			Nickname:  "Cool Display ✨",
-		})
-		if got == nil {
-			t.Fatal("protoUserToTikTokUser returned nil")
-		}
-		if got.Username != "real_handle" {
-			t.Errorf("Username = %q, want %q", got.Username, "real_handle")
-		}
-		if got.Nickname != "Cool Display ✨" {
-			t.Errorf("Nickname = %q, want %q", got.Nickname, "Cool Display ✨")
-		}
-		if got.ID != 9876543210 {
-			t.Errorf("ID = %d, want 9876543210", got.ID)
-		}
-	})
-
-	t.Run("falls back to Nickname rather than numeric IdStr when DisplayId is empty", func(t *testing.T) {
-		got := protoUserToTikTokUser(&pb.User{
-			Id:       123456,
-			IdStr:    "123456",
-			Nickname: "Fallback Nick",
-		})
-		if got == nil {
-			t.Fatal("protoUserToTikTokUser returned nil")
-		}
-		if got.Username != "Fallback Nick" {
-			t.Errorf("Username = %q, want %q", got.Username, "Fallback Nick")
-		}
-	})
-}
-
 func TestMapChatEvent_PreservesSeparateUserFields(t *testing.T) {
 	ev := mapChatEvent(gotiktoklive.ChatEvent{
 		MessageID: 42,
@@ -758,6 +737,27 @@ func TestMapChatEvent_PreservesSeparateUserFields(t *testing.T) {
 	}
 	if ev.DisplayName != "Sarah ✨" {
 		t.Errorf("DisplayName = %q, want %q", ev.DisplayName, "Sarah ✨")
+	}
+}
+
+func TestMapChatEvent_InvisibleNicknameFallsBackToUsername(t *testing.T) {
+	ev := mapChatEvent(gotiktoklive.ChatEvent{
+		MessageID: 99,
+		Comment:   "Oh",
+		User: &gotiktoklive.User{
+			ID:       700999,
+			Username: "neukenleven",
+			Nickname: "\uFE0F",
+		},
+	})
+	if ev == nil {
+		t.Fatal("mapChatEvent returned nil")
+	}
+	if ev.UserName != "neukenleven" {
+		t.Errorf("UserName = %q, want %q", ev.UserName, "neukenleven")
+	}
+	if ev.DisplayName != "neukenleven" {
+		t.Errorf("DisplayName = %q, want %q", ev.DisplayName, "neukenleven")
 	}
 }
 

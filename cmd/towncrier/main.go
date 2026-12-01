@@ -487,23 +487,32 @@ func run() error {
 	myApp.Run()
 	log.Println("Fyne event loop terminated. Shutting down subsystems...")
 
-	if activeSession != nil {
-		_ = activeSession.Close()
-		if p := activeSession.Player(); p != nil {
-			_ = p.Close()
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		if activeSession != nil {
+			_ = activeSession.Close()
+			if p := activeSession.Player(); p != nil {
+				_ = p.Close()
+			}
+			if e := activeSession.Engine(); e != nil {
+				_ = e.Close()
+			}
+		} else {
+			if activePlayer != nil {
+				_ = activePlayer.Close()
+			}
+			if activeEngine != nil {
+				_ = activeEngine.Close()
+			}
 		}
-		if e := activeSession.Engine(); e != nil {
-			_ = e.Close()
-		}
-	} else {
-		if activePlayer != nil {
-			_ = activePlayer.Close()
-		}
-		if activeEngine != nil {
-			_ = activeEngine.Close()
-		}
+	}()
+	select {
+	case <-shutdownDone:
+		log.Println("Subsystems shutdown complete. Process exiting.")
+	case <-time.After(3 * time.Second):
+		log.Println("Warning: final subsystem shutdown timed out after 3s; forcing process exit.")
 	}
-	log.Println("Subsystems shutdown complete. Process exiting.")
 	return nil
 }
 

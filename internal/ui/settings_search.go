@@ -100,6 +100,38 @@ func (e *settingsSearchEntryWidget) FocusGained() {
 	}
 }
 
+type settingsSearchScrimRect struct {
+	widget.BaseWidget
+	rect  *canvas.Rectangle
+	onTap func()
+}
+
+var _ fyne.Tappable = (*settingsSearchScrimRect)(nil)
+
+func newSettingsSearchScrimRect(onTap func()) *settingsSearchScrimRect {
+	rect := canvas.NewRectangle(color.NRGBA{R: 0x05, G: 0x08, B: 0x12, A: 0xC2})
+	s := &settingsSearchScrimRect{
+		rect:  rect,
+		onTap: onTap,
+	}
+	s.ExtendBaseWidget(s)
+	return s
+}
+
+func (s *settingsSearchScrimRect) Tapped(_ *fyne.PointEvent) {
+	if s.onTap != nil {
+		s.onTap()
+	}
+}
+
+func (s *settingsSearchScrimRect) MinSize() fyne.Size {
+	return fyne.NewSize(0, 0)
+}
+
+func (s *settingsSearchScrimRect) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(s.rect)
+}
+
 type settingsSearchResultRow struct {
 	widget.BaseWidget
 	entry    settingsSearchEntry
@@ -166,30 +198,53 @@ func (r *settingsSearchResultRow) CreateRenderer() fyne.WidgetRenderer {
 	accent := canvas.NewRectangle(color.Transparent)
 	accent.CornerRadius = 1.5
 
-	title := canvas.NewText(truncateSearchText(r.entry.Setting, 56), colorChromeWhite)
+	var icon *canvas.Image
+	if r.entry.TabItem != nil && r.entry.TabItem.Icon != nil {
+		icon = canvas.NewImageFromResource(r.entry.TabItem.Icon)
+		icon.FillMode = canvas.ImageFillContain
+		icon.SetMinSize(fyne.NewSize(16, 16))
+	}
+
+	title := canvas.NewText(truncateSearchText(displaySearchRowTitle(r.entry), 62), colorChromeWhite)
 	title.TextSize = 13
 	title.TextStyle = fyne.TextStyle{Bold: true}
 
-	crumb := canvas.NewText(truncateSearchText(r.entry.Breadcrumb(), 66), colorSkySoft)
-	crumb.TextSize = 11
+	crumb := canvas.NewText(truncateSearchText(r.entry.Breadcrumb(), 68), colorSkySoft)
+	crumb.TextSize = 11.5
+
+	secBg := canvas.NewRectangle(colorRowSurface)
+	secBg.CornerRadius = 4
+	secBg.StrokeColor = colorCardBorder
+	secBg.StrokeWidth = 1
+	secTxt := canvas.NewText(truncateSearchText(r.entry.Section, 18), colorSlateMuted)
+	secTxt.TextSize = 10.5
+	secTxt.TextStyle = fyne.TextStyle{Bold: true}
+	secTxt.Alignment = fyne.TextAlignCenter
 
 	rend := &settingsSearchResultRowRenderer{
 		row:    r,
 		bg:     bg,
 		accent: accent,
+		icon:   icon,
 		title:  title,
 		crumb:  crumb,
+		secBg:  secBg,
+		secTxt: secTxt,
 	}
 	rend.sync()
 	return rend
 }
 
 type settingsSearchResultRowRenderer struct {
-	row    *settingsSearchResultRow
-	bg     *canvas.Rectangle
-	accent *canvas.Rectangle
-	title  *canvas.Text
-	crumb  *canvas.Text
+	row       *settingsSearchResultRow
+	bg        *canvas.Rectangle
+	accent    *canvas.Rectangle
+	icon      *canvas.Image
+	title     *canvas.Text
+	crumb     *canvas.Text
+	secBg     *canvas.Rectangle
+	secTxt    *canvas.Text
+	lastTextW float32
 }
 
 func (rend *settingsSearchResultRowRenderer) sync() {
@@ -200,20 +255,40 @@ func (rend *settingsSearchResultRowRenderer) sync() {
 		rend.bg.StrokeColor = colorRailActiveBorder
 		rend.accent.FillColor = colorSkyBlue
 		rend.title.Color = colorChromeWhite
+		rend.secBg.FillColor = colorCardHeader
+		rend.secBg.StrokeColor = colorSkyBlueDim
+		rend.secTxt.Color = colorSkySoft
 	case r.hovered:
 		rend.bg.FillColor = colorSlateSurface
 		rend.bg.StrokeColor = colorCardBorder
 		rend.accent.FillColor = color.Transparent
 		rend.title.Color = colorChromeWhite
+		rend.secBg.FillColor = colorRowSurface
+		rend.secBg.StrokeColor = colorCardBorder
+		rend.secTxt.Color = colorSlateMuted
 	default:
 		rend.bg.FillColor = color.Transparent
 		rend.bg.StrokeColor = color.Transparent
 		rend.accent.FillColor = color.Transparent
 		rend.title.Color = colorSlateMuted
+		rend.secBg.FillColor = colorRowSurface
+		rend.secBg.StrokeColor = colorCardBorder
+		rend.secTxt.Color = color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}
 	}
 	rend.crumb.Color = colorSkySoft
-	rend.title.Text = truncateSearchText(r.entry.Setting, 56)
-	rend.crumb.Text = truncateSearchText(r.entry.Breadcrumb(), 66)
+	rowTitle := displaySearchRowTitle(r.entry)
+	if rend.lastTextW > 20 {
+		maxW := max(float32(80), rend.lastTextW-14)
+		rend.title.Text = fitSearchTextToWidth(rowTitle, maxW, 13, fyne.TextStyle{Bold: true})
+		rend.crumb.Text = fitSearchTextToWidth(r.entry.Breadcrumb(), maxW, 11.5, fyne.TextStyle{})
+	} else {
+		rend.title.Text = truncateSearchText(rowTitle, 56)
+		rend.crumb.Text = truncateSearchText(r.entry.Breadcrumb(), 64)
+	}
+	rend.secTxt.Text = truncateSearchText(r.entry.Section, 18)
+	if rend.icon != nil && r.entry.TabItem != nil && r.entry.TabItem.Icon != nil && rend.icon.Resource != r.entry.TabItem.Icon {
+		rend.icon.Resource = r.entry.TabItem.Icon
+	}
 }
 
 func (rend *settingsSearchResultRowRenderer) Layout(size fyne.Size) {
@@ -225,7 +300,33 @@ func (rend *settingsSearchResultRowRenderer) Layout(size fyne.Size) {
 	rend.accent.Resize(fyne.NewSize(3, accentH))
 
 	textX := float32(14)
-	textW := max(float32(0), size.Width-textX-10)
+	if rend.icon != nil {
+		iconSize := float32(16)
+		rend.icon.Move(fyne.NewPos(13, (size.Height-iconSize)/2))
+		rend.icon.Resize(fyne.NewSize(iconSize, iconSize))
+		textX = 37
+	}
+
+	secMin := rend.secTxt.MinSize()
+	pillW := secMin.Width + 14
+	pillH := secMin.Height + 6
+	rightReserve := float32(10)
+	if rend.secTxt.Text != "" && size.Width > 220 {
+		pillX := size.Width - pillW - 10
+		pillY := (size.Height - pillH) / 2
+		rend.secBg.Move(fyne.NewPos(pillX, pillY))
+		rend.secBg.Resize(fyne.NewSize(pillW, pillH))
+		rend.secTxt.Move(fyne.NewPos(pillX+7, pillY+3))
+		rend.secTxt.Resize(fyne.NewSize(secMin.Width, secMin.Height))
+		rightReserve = pillW + 24
+	}
+
+	textW := max(float32(0), size.Width-textX-rightReserve)
+	rend.lastTextW = textW
+	maxTxtW := max(float32(80), textW-14)
+	rowTitle := displaySearchRowTitle(rend.row.entry)
+	rend.title.Text = fitSearchTextToWidth(rowTitle, maxTxtW, 13, fyne.TextStyle{Bold: true})
+	rend.crumb.Text = fitSearchTextToWidth(rend.row.entry.Breadcrumb(), maxTxtW, 11.5, fyne.TextStyle{})
 	titleMin := rend.title.MinSize()
 	crumbMin := rend.crumb.MinSize()
 	totalH := titleMin.Height + 2 + crumbMin.Height
@@ -238,6 +339,38 @@ func (rend *settingsSearchResultRowRenderer) Layout(size fyne.Size) {
 	rend.crumb.Resize(fyne.NewSize(textW, crumbMin.Height))
 }
 
+func displaySearchRowTitle(e settingsSearchEntry) string {
+	setting := strings.TrimSpace(e.Setting)
+	if strings.EqualFold(setting, "Broadcaster") && strings.TrimSpace(e.Section) != "" {
+		return fmt.Sprintf("%s (%s)", setting, strings.TrimSpace(e.Section))
+	}
+	return setting
+}
+
+func fitSearchTextToWidth(s string, maxW, textSize float32, style fyne.TextStyle) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxW <= 20 {
+		return s
+	}
+	if fyne.MeasureText(s, textSize, style).Width <= maxW {
+		return s
+	}
+	runes := []rune(s)
+	lo, hi := 1, len(runes)
+	best := "…"
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		cand := strings.TrimSpace(string(runes[:mid])) + "…"
+		if fyne.MeasureText(cand, textSize, style).Width <= maxW {
+			best = cand
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
+}
+
 func (rend *settingsSearchResultRowRenderer) MinSize() fyne.Size {
 	return rend.row.MinSize()
 }
@@ -246,12 +379,21 @@ func (rend *settingsSearchResultRowRenderer) Refresh() {
 	rend.sync()
 	rend.bg.Refresh()
 	rend.accent.Refresh()
+	if rend.icon != nil {
+		rend.icon.Refresh()
+	}
+	rend.secBg.Refresh()
+	rend.secTxt.Refresh()
 	rend.title.Refresh()
 	rend.crumb.Refresh()
 }
 
 func (rend *settingsSearchResultRowRenderer) Objects() []fyne.CanvasObject {
-	return []fyne.CanvasObject{rend.bg, rend.accent, rend.title, rend.crumb}
+	objs := []fyne.CanvasObject{rend.bg, rend.accent}
+	if rend.icon != nil {
+		objs = append(objs, rend.icon)
+	}
+	return append(objs, rend.secBg, rend.secTxt, rend.title, rend.crumb)
 }
 
 func (rend *settingsSearchResultRowRenderer) Destroy() {}
@@ -269,20 +411,38 @@ func (l *settingsSearchOverlayLayout) Layout(_ []fyne.CanvasObject, size fyne.Si
 	if v.settingsSearchTopBox != nil && v.settingsSearchTopBox.Size().Height > 8 {
 		topY = v.settingsSearchTopBox.Size().Height + 4
 	}
-	maxW := max(float32(240), size.Width-16)
-	dropW := min(float32(480), max(float32(340), size.Width-24))
+	if v.settingsSearchScrim != nil {
+		v.settingsSearchScrim.Move(fyne.NewPos(0, topY))
+		v.settingsSearchScrim.Resize(fyne.NewSize(size.Width, max(float32(0), size.Height-topY)))
+	}
+
+	maxW := max(float32(280), size.Width-16)
+	dropW := min(float32(580), max(float32(480), size.Width-24))
 	if dropW > maxW {
 		dropW = maxW
 	}
 
-	availH := max(float32(140), size.Height-topY-12)
-	maxDropH := min(float32(380), availH)
-	desiredH := float32(120)
-	if v.settingsSearchResultsBox != nil {
-		listMin := v.settingsSearchResultsBox.MinSize().Height
-		desiredH = listMin + 44
+	const (
+		hdrH       float32 = 34
+		ftrH       float32 = 28
+		scrollPadV float32 = 12
+	)
+	availH := max(float32(160), size.Height-topY-16)
+	maxDropH := min(float32(500), availH)
+	step := settingsSearchRowHeight + theme.Padding()
+
+	var listH float32
+	if n := len(v.settingsSearchMatches); n > 0 {
+		availRowsH := max(settingsSearchRowHeight, maxDropH-hdrH-ftrH-scrollPadV)
+		fitRows := max(1, int((availRowsH+theme.Padding())/step))
+		shownRows := min(n, fitRows)
+		listH = float32(shownRows)*settingsSearchRowHeight + float32(max(0, shownRows-1))*theme.Padding() + scrollPadV
+		v.syncSearchFooterText(shownRows, n)
+	} else {
+		listH = 52
+		v.syncSearchFooterText(0, 0)
 	}
-	dropH := min(maxDropH, max(float32(92), desiredH))
+	dropH := min(maxDropH, hdrH+ftrH+listH)
 
 	v.settingsSearchDropCard.Move(fyne.NewPos(8, topY))
 	v.settingsSearchDropCard.Resize(fyne.NewSize(dropW, dropH))
@@ -361,8 +521,8 @@ func (v *SettingsView) initSettingsSearch() {
 	v.settingsSearchHeaderLbl.TextSize = 10.5
 	v.settingsSearchHeaderLbl.TextStyle = fyne.TextStyle{Bold: true}
 
-	hintLbl := canvas.NewText("↑↓ navigate · Enter jump · Esc close", colorDisabledSlate)
-	hintLbl.TextSize = 10.5
+	hintLbl := canvas.NewText("↑↓ navigate · Enter jump · Esc close", colorSlateMuted)
+	hintLbl.TextSize = 11
 
 	dropHdrSep := canvas.NewRectangle(colorCardHeaderSep)
 	dropHdrSep.SetMinSize(fyne.NewSize(1, 1))
@@ -371,19 +531,52 @@ func (v *SettingsView) initSettingsSearch() {
 		dropHdrSep,
 	)
 
+	v.settingsSearchFooterLbl = canvas.NewText("Click a result or press Enter to jump", colorSlateMuted)
+	v.settingsSearchFooterLbl.TextSize = 11
+	dropFtrSep := canvas.NewRectangle(colorCardHeaderSep)
+	dropFtrSep.SetMinSize(fyne.NewSize(1, 1))
+	dropFooter := container.NewVBox(
+		dropFtrSep,
+		newPaddingBox(10, 5, 10, 5, container.NewBorder(nil, nil, v.settingsSearchFooterLbl, nil)),
+	)
+
 	v.settingsSearchResultsBox = container.NewVBox()
 	v.settingsSearchScroll = container.NewVScroll(newPaddingBox(6, 6, 6, 6, v.settingsSearchResultsBox))
 
 	dropBg := canvas.NewRectangle(colorCardSurface)
 	dropBg.CornerRadius = 10
-	dropBg.StrokeColor = colorSkyBlueDim
-	dropBg.StrokeWidth = 1
+	dropBg.StrokeColor = colorSkyBlue
+	dropBg.StrokeWidth = 1.5
 
-	dropContent := container.NewBorder(dropHeader, nil, nil, nil, v.settingsSearchScroll)
+	dropContent := container.NewBorder(dropHeader, dropFooter, nil, nil, v.settingsSearchScroll)
 	v.settingsSearchDropCard = container.NewStack(dropBg, dropContent)
+	v.settingsSearchScrim = newSettingsSearchScrimRect(func() {
+		v.DismissSearch()
+	})
 
-	v.settingsSearchOverlay = container.New(&settingsSearchOverlayLayout{view: v}, v.settingsSearchDropCard)
+	v.settingsSearchOverlay = container.New(&settingsSearchOverlayLayout{view: v}, v.settingsSearchScrim, v.settingsSearchDropCard)
 	v.settingsSearchOverlay.Hide()
+}
+
+func (v *SettingsView) syncSearchFooterText(shown, total int) {
+	if v.settingsSearchFooterLbl == nil {
+		return
+	}
+	var want string
+	switch {
+	case total <= 0:
+		want = "Try keywords like voice, gpu, obs, hotkey, or platform name"
+	case shown < total:
+		want = fmt.Sprintf("Showing %d of %d matches — scroll for more", shown, total)
+	case total == 1:
+		want = "1 matching setting — press Enter to jump"
+	default:
+		want = fmt.Sprintf("Showing all %d matches — press Enter to jump", total)
+	}
+	if v.settingsSearchFooterLbl.Text != want {
+		v.settingsSearchFooterLbl.Text = want
+		v.settingsSearchFooterLbl.Refresh()
+	}
 }
 
 // FocusSearch focuses the Settings type-ahead search input and re-opens matches if a query is present.
@@ -674,8 +867,14 @@ func (v *SettingsView) panelForSettingsTab(item *container.TabItem) *sectionedPa
 	switch item {
 	case v.generalTabItem:
 		return v.generalPanel
+	case v.logsTabItem:
+		return v.logsPanel
+	case v.audioDevicesTabItem:
+		return v.audioDevicesPanel
 	case v.ttsTabItem:
 		return v.ttsPanel
+	case v.speechRecTabItem:
+		return v.speechRecPanel
 	case v.rulesTabItem:
 		return v.rulesPanel
 	case v.voiceSubtitlesTabItem:
@@ -804,14 +1003,14 @@ func (v *SettingsView) isSettingsCardHidden(card *SectionCard) bool {
 	if !card.Visible() {
 		return true
 	}
-	if card == v.voiceDetectionCard && !v.voiceDetectionEnabled {
+	if (card == v.voiceDetectionCard || card == v.speechWakeCard || card == v.speechLangCard) && !v.voiceDetectionEnabled {
 		return true
 	}
-	if (card == v.chatTranslationLangCard || card == v.chatTranslationChimeCard) && !v.translationEnabled {
+	if card == v.chatTranslationLangCard && !v.translationEnabled {
 		return true
 	}
 	if !v.ttsEnabled {
-		if card == v.globalVoiceCard || card == v.audioCard || card == v.ttsOutputModeCard || card == v.micGateCard {
+		if card == v.globalVoiceCard || card == v.ttsOutputModeCard || card == v.micGateCard {
 			return true
 		}
 		if v.twitchTab != nil && (card == v.twitchTab.rulesCard || card == v.twitchTab.settingsCard || card == v.twitchTab.notifsCard || card == v.twitchTab.overridesCard) {
@@ -1052,8 +1251,16 @@ func settingsSearchAliases(section, subsection, setting string) string {
 	addIf("stream deck", "elgato poundcontrol plugin integration")
 	addIf("poundcontrol", "watch wear os stream deck integration")
 	addIf("microphone gate", "mic ducking threshold release auto duck")
-	addIf("whisper", "stt speech to text voice detection cc subtitles")
-	addIf("wake word", "voice command trigger stt")
+	addIf("microphone input", "mic input shared audio capture device level meter")
+	addIf("audio output device", "speaker playback wasapi virtual cable headset output")
+	addIf("sounds & alert", "chime alert beep notification wake offline sound wav mp3")
+	addIf("offline / auto-afk fallback", "alert sound chime fallback")
+	addIf("wake word activation beep", "wake beep chirp voice command chime")
+	addIf("chat translation notification chime", "translation chime sound cue")
+	addIf("ignored-mention alert", "mention alert chime")
+	addIf("whisper", "stt speech to text speech recognition cc subtitles")
+	addIf("wake word", "voice command trigger stt speech recognition")
+	addIf("subtitles", "cc captions closed captions obs overlay")
 	addIf("bad words", "profanity swear filter safety")
 	addIf("zalgo", "unicode glitches spam")
 	addIf("ascii", "braille art spam")

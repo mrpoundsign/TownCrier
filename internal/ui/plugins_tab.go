@@ -27,14 +27,19 @@ type PluginsTabView struct {
 	onStatus  func(string)
 	onOpenTab func(string)
 
-	enabledCheck *widget.Check
-	reloadBtn    *widget.Button
-	openDirBtn   *widget.Button
-	addPathBtn   *widget.Button
-	extraBox     *fyne.Container
-	cardsBox     *fyne.Container
-	unsub        func()
-	initializing bool
+	enabledCheck  *widget.Check
+	reloadBtn     *widget.Button
+	openDirBtn    *widget.Button
+	addPathBtn    *widget.Button
+	summaryBadge  *fyne.Container
+	runtimeCard   *SectionCard
+	runtimeBody   fyne.CanvasObject
+	runtimeToggle *widget.Button
+	runtimeOpen   bool
+	extraBox      *fyne.Container
+	cardsBox      *fyne.Container
+	unsub         func()
+	initializing  bool
 }
 
 // NewPluginsTabView constructs the Plugins management tab view.
@@ -127,9 +132,10 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 
 	v.extraBox = container.NewVBox()
 	v.cardsBox = container.NewVBox()
+	v.summaryBadge = container.NewHBox()
 
 	toolbar := container.NewVBox(
-		v.enabledCheck,
+		container.NewBorder(nil, nil, nil, v.summaryBadge, v.enabledCheck),
 		container.NewHBox(v.openDirBtn, v.addPathBtn, v.reloadBtn, layout.NewSpacer()),
 	)
 	header := container.NewVBox(
@@ -142,28 +148,58 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 		})
 	}
 
+	v.runtimeBody = NewSubgroupBox(container.NewVBox(
+		NewRowCard(container.NewBorder(nil, nil, NewBadgePill("WebAssembly (.wasm)", badgeSky), nil,
+			container.NewThemeOverride(func() *widget.Label {
+				l := widget.NewLabel("Runs inside an isolated wazero sandbox with explicit host capability grants (plugins/wasm/).")
+				l.Wrapping = fyne.TextWrapWord
+				return l
+			}(), &subtleTextTheme{}),
+		)),
+		NewRowCard(container.NewBorder(nil, nil, NewBadgePill("Native Subprocess", badgeAmber), nil,
+			container.NewThemeOverride(func() *widget.Label {
+				l := widget.NewLabel("Requires explicit manual approval per SHA-256 binary fingerprint before auto-launch (plugins/native/).")
+				l.Wrapping = fyne.TextWrapWord
+				return l
+			}(), &subtleTextTheme{}),
+		)),
+	))
+	v.runtimeToggle = widget.NewButtonWithIcon("Show Security Details", theme.MenuExpandIcon(), func() {
+		v.setRuntimeOpen(!v.runtimeOpen)
+	})
+	v.runtimeToggle.Importance = widget.LowImportance
+
 	v.Refresh()
-	runtimeCard := NewSectionCard(
+	v.runtimeCard = NewSectionCard(
 		"Plugin Runtime & Security Model",
 		"Dual-backend Protobuf plugin architecture (protocol v1.0.0)",
-		NewSubgroupBox(container.NewVBox(
-			NewRowCard(container.NewBorder(nil, nil, NewBadgePill("WebAssembly (.wasm)", badgeSky), nil,
-				container.NewThemeOverride(func() *widget.Label {
-					l := widget.NewLabel("Runs inside an isolated wazero sandbox with explicit host capability grants (plugins/wasm/).")
-					l.Wrapping = fyne.TextWrapWord
-					return l
-				}(), &subtleTextTheme{}),
-			)),
-			NewRowCard(container.NewBorder(nil, nil, NewBadgePill("Native Subprocess", badgeAmber), nil,
-				container.NewThemeOverride(func() *widget.Label {
-					l := widget.NewLabel("Requires explicit manual approval per SHA-256 binary fingerprint before auto-launch (plugins/native/).")
-					l.Wrapping = fyne.TextWrapWord
-					return l
-				}(), &subtleTextTheme{}),
-			)),
-		)),
+		v.runtimeBody,
 	)
-	return newPanelVScroll(container.NewVBox(header, v.cardsBox, runtimeCard))
+	v.runtimeCard.SetHeaderRight(v.runtimeToggle)
+	return newPanelVScroll(container.NewVBox(header, v.cardsBox, v.runtimeCard))
+}
+
+func (v *PluginsTabView) setRuntimeOpen(open bool) {
+	v.runtimeOpen = open
+	if v.runtimeBody != nil {
+		if open {
+			v.runtimeBody.Show()
+		} else {
+			v.runtimeBody.Hide()
+		}
+	}
+	if v.runtimeToggle != nil {
+		if open {
+			v.runtimeToggle.SetText("Hide Details")
+			v.runtimeToggle.SetIcon(theme.MenuDropUpIcon())
+		} else {
+			v.runtimeToggle.SetText("How Security Works")
+			v.runtimeToggle.SetIcon(theme.MenuExpandIcon())
+		}
+	}
+	if v.runtimeCard != nil {
+		v.runtimeCard.Refresh()
+	}
 }
 
 // Close unsubscribes any plugin status listener.
@@ -199,6 +235,31 @@ func (v *PluginsTabView) Refresh() {
 	}
 
 	plugins := mgr.Plugins()
+	if v.summaryBadge != nil {
+		runningCount := 0
+		pendingCount := 0
+		for _, pl := range plugins {
+			switch pl.State {
+			case pluginhost.StatusRunning:
+				runningCount++
+			case pluginhost.StatusAwaitingTrust:
+				pendingCount++
+			}
+		}
+		var summaryPills []fyne.CanvasObject
+		if len(plugins) == 0 {
+			summaryPills = append(summaryPills, NewBadgePill("0 Plugins", badgeSlate))
+		} else {
+			summaryPills = append(summaryPills, NewBadgePill(fmt.Sprintf("%d Active", runningCount), badgeEmerald))
+			if pendingCount > 0 {
+				summaryPills = append(summaryPills, NewBadgePill(fmt.Sprintf("%d Pending Approval", pendingCount), badgeAmber))
+			}
+		}
+		v.summaryBadge.Objects = summaryPills
+		v.summaryBadge.Refresh()
+	}
+	v.setRuntimeOpen(len(plugins) == 0)
+
 	if len(plugins) == 0 {
 		dirMsg := "Place .wasm modules in plugins/wasm/ or native plugin.json bundles in plugins/native/."
 		if base := mgr.BaseDir(); base != "" {
@@ -309,7 +370,7 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 
 	runtimeTone := badgeSky
 	if p.Runtime == pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE {
-		runtimeTone = badgeAmber
+		runtimeTone = badgeSlate
 	}
 	stateTone := badgeSlate
 	switch p.State {
@@ -350,8 +411,8 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 	}
 	if p.BinarySHA256 != "" {
 		shaFull := p.BinarySHA256
-		shaLbl := widget.NewLabelWithStyle(shaFull, fyne.TextAlignLeading, fyne.TextStyle{Monospace: true})
-		shaLbl.Wrapping = fyne.TextWrapBreak
+		shaLbl := widget.NewLabelWithStyle(formatGroupedSHA256(shaFull), fyne.TextAlignLeading, fyne.TextStyle{Monospace: true})
+		shaLbl.Wrapping = fyne.TextWrapWord
 		copyBtn := widget.NewButtonWithIcon("Copy Hash", theme.ContentCopyIcon(), func() {
 			if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
 				a.Clipboard().SetContent(shaFull)
@@ -381,8 +442,20 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 
 	var actions []fyne.CanvasObject
 	if p.State == pluginhost.StatusAwaitingTrust {
-		trustBtn := widget.NewButtonWithIcon("Approve & Trust", theme.ConfirmIcon(), func() {
-			msg := fmt.Sprintf("Native plugin %q runs outside the WebAssembly sandbox with your user permissions.\n\nBinary: %s\nSHA-256: %s\n\nTrust and launch this binary?", p.Name, p.BinaryPath, p.BinarySHA256)
+		trustBtn := widget.NewButtonWithIcon("Review & Approve…", theme.ConfirmIcon(), func() {
+			publisher := p.Author
+			if publisher == "" {
+				publisher = "Unknown Publisher"
+			}
+			msg := fmt.Sprintf(
+				"Native plugin %q runs outside the WebAssembly sandbox with your Windows user permissions.\n\nPublisher: %s\nPlugin ID: %s\nManifest: %s\nBinary: %s\nSHA-256: %s\n\nTrust and launch this binary?",
+				p.Name,
+				publisher,
+				p.UUID,
+				displayPath,
+				p.BinaryPath,
+				p.BinarySHA256,
+			)
 			if v.window != nil {
 				dialog.ShowConfirm("Trust Native Plugin", msg, func(ok bool) {
 					if !ok {
@@ -454,11 +527,14 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 		actions = append(actions, restartBtn)
 	}
 
+	var headerRight []fyne.CanvasObject
+	headerRight = append(headerRight, badgesRow)
 	if p.UUID != "" {
 		logsBtn := widget.NewButtonWithIcon("Logs", theme.DocumentIcon(), func() {
 			v.openPluginLogsDialog(mgr, p)
 		})
-		actions = append(actions, logsBtn)
+		logsBtn.Importance = widget.LowImportance
+		headerRight = append(headerRight, logsBtn)
 	}
 
 	if len(actions) > 0 {
@@ -466,8 +542,21 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 	}
 
 	card := NewSectionCard(title, strings.Join(subParts, " • "), container.NewVBox(body...))
-	card.SetHeaderRight(badgesRow)
+	card.SetHeaderRight(container.NewHBox(headerRight...))
 	return card
+}
+
+func formatGroupedSHA256(hex string) string {
+	clean := strings.TrimSpace(hex)
+	if len(clean) <= 8 {
+		return clean
+	}
+	var groups []string
+	for i := 0; i < len(clean); i += 8 {
+		end := min(i+8, len(clean))
+		groups = append(groups, clean[i:end])
+	}
+	return strings.Join(groups, " ")
 }
 
 func (v *PluginsTabView) openPluginSettingsDialog(mgr *pluginhost.Manager, p pluginhost.PluginStatus) {

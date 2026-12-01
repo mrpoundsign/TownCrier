@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,8 @@ const (
 	TabIndexSettings  = 3
 	TabIndexBot       = 4
 )
+
+var mainWindowCloseTimeout = 3 * time.Second
 
 // MainWindow coordinates the primary Fyne desktop window, tabs, header bar, and global panic hotkeys.
 type MainWindow struct {
@@ -85,6 +88,7 @@ type MainWindow struct {
 	kickStatusDot    *platformConnectionBadge
 	statusMu         sync.RWMutex
 	platformStatuses map[string]platformStatusState
+	closeIntercept   func()
 
 	tooltipLayer       *fyne.Container
 	tooltipBubble      *fyne.Container
@@ -167,39 +171,40 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 	w.Resize(fyne.NewSize(float32(winW), float32(winH)))
 	w.CenterOnScreen()
 
-	var closeOnce sync.Once
+	var cleanupStarted atomic.Bool
 	cleanup := func() {
-		closeOnce.Do(func() {
-			log.Println("[MainWindow] Close requested, shutting down subsystems...")
-			mw.windowGeomMu.Lock()
-			if mw.windowSaveTimer != nil {
-				mw.windowSaveTimer.Stop()
-				mw.windowSaveTimer = nil
-			}
-			mw.windowGeomMu.Unlock()
-			mw.volumeMu.Lock()
-			if mw.volumeSaveTimer != nil {
-				mw.volumeSaveTimer.Stop()
-				mw.volumeSaveTimer = nil
-			}
-			mw.volumeMu.Unlock()
-			if mw.hotkeyMgr != nil {
-				mw.hotkeyMgr.Close()
-			}
-			if mw.modeHotkeyMgr != nil {
-				mw.modeHotkeyMgr.Close()
-			}
-			_ = session.Close()
-			if p := session.Player(); p != nil {
-				_ = p.Close()
-			}
-			if e := session.Engine(); e != nil {
-				_ = e.Close()
-			}
-		})
+		if !cleanupStarted.CompareAndSwap(false, true) {
+			return
+		}
+		log.Println("[MainWindow] Close requested, shutting down subsystems...")
+		mw.windowGeomMu.Lock()
+		if mw.windowSaveTimer != nil {
+			mw.windowSaveTimer.Stop()
+			mw.windowSaveTimer = nil
+		}
+		mw.windowGeomMu.Unlock()
+		mw.volumeMu.Lock()
+		if mw.volumeSaveTimer != nil {
+			mw.volumeSaveTimer.Stop()
+			mw.volumeSaveTimer = nil
+		}
+		mw.volumeMu.Unlock()
+		if mw.hotkeyMgr != nil {
+			mw.hotkeyMgr.Close()
+		}
+		if mw.modeHotkeyMgr != nil {
+			mw.modeHotkeyMgr.Close()
+		}
+		_ = session.Close()
+		if p := session.Player(); p != nil {
+			_ = p.Close()
+		}
+		if e := session.Engine(); e != nil {
+			_ = e.Close()
+		}
 	}
 
-	w.SetCloseIntercept(func() {
+	mw.closeIntercept = func() {
 		mw.persistWindowGeometry()
 		if mw.pluginStatusUnsub != nil {
 			mw.pluginStatusUnsub()
@@ -224,14 +229,16 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 			cleanup()
 			close(done)
 		}()
+		timeout := mainWindowCloseTimeout
 		select {
 		case <-done:
-		case <-time.After(3 * time.Second):
-			log.Println("[MainWindow] Warning: subsystem shutdown timed out after 3s; forcing window close")
+		case <-time.After(timeout):
+			log.Printf("[MainWindow] Warning: subsystem shutdown timed out after %v; forcing window close", timeout)
 		}
 		w.Close()
 		fyneApp.Quit()
-	})
+	}
+	w.SetCloseIntercept(mw.closeIntercept)
 
 	w.SetOnClosed(func() {
 		if mw.dashboardTab != nil {

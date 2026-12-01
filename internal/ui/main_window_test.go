@@ -1,12 +1,15 @@
 package ui
 
 import (
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
@@ -150,15 +153,15 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 		}
 	}()
 
-	// Settings sub-tabs initially have 10 items: General, OBS & Overlays, Plugins, TTS & Hardware, Twitch, YouTube, TikTok, Kick, Rules & Safety, Event Logs
-	if len(mw.settingsTab.subTabs.Items) != 10 {
-		t.Fatalf("expected 10 settings sub-tabs initially, got %d", len(mw.settingsTab.subTabs.Items))
+	// Settings sub-tabs initially have 11 items: General, Audio & Devices, Text-to-Speech, Rules & Safety, OBS & Overlays, Logs & Backups, Plugins, Twitch, YouTube, TikTok, Kick
+	if len(mw.settingsTab.subTabs.Items) != 11 {
+		t.Fatalf("expected 11 settings sub-tabs initially, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 
 	// Disable YouTube in Settings
 	mw.settingsTab.youtubeCheck.SetChecked(false)
-	if len(mw.settingsTab.subTabs.Items) != 9 {
-		t.Fatalf("expected 9 settings sub-tabs after disabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 10 {
+		t.Fatalf("expected 10 settings sub-tabs after disabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if mw.youtubeStatusDot.Visible() {
 		t.Error("expected youtubeStatusDot to be hidden when YouTube service is disabled")
@@ -169,8 +172,8 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 
 	// Re-enable YouTube in Settings
 	mw.settingsTab.youtubeCheck.SetChecked(true)
-	if len(mw.settingsTab.subTabs.Items) != 10 {
-		t.Fatalf("expected 10 settings sub-tabs after re-enabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 11 {
+		t.Fatalf("expected 11 settings sub-tabs after re-enabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if !mw.youtubeStatusDot.Visible() {
 		t.Error("expected youtubeStatusDot to be visible when YouTube service is enabled")
@@ -181,8 +184,8 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 
 	// Disable TikTok in Settings
 	mw.settingsTab.tiktokCheck.SetChecked(false)
-	if len(mw.settingsTab.subTabs.Items) != 9 {
-		t.Fatalf("expected 9 settings sub-tabs after disabling TikTok, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 10 {
+		t.Fatalf("expected 10 settings sub-tabs after disabling TikTok, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if mw.tiktokStatusDot.Visible() {
 		t.Error("expected tiktokStatusDot to be hidden when TikTok service is disabled")
@@ -190,8 +193,8 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 
 	// Disable Kick in Settings
 	mw.settingsTab.kickCheck.SetChecked(false)
-	if len(mw.settingsTab.subTabs.Items) != 8 {
-		t.Fatalf("expected 8 settings sub-tabs after disabling Kick, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 9 {
+		t.Fatalf("expected 9 settings sub-tabs after disabling Kick, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if mw.kickStatusDot.Visible() {
 		t.Error("expected kickStatusDot to be hidden when Kick service is disabled")
@@ -392,4 +395,87 @@ func TestMainWindowPlatformStatusUpdateAndTapRace(t *testing.T) {
 
 	mw.updatePlatformBadge("twitch", "disconnected", "reset")
 	mw.twitchStatusDot.Tapped(&fyne.PointEvent{})
+}
+
+type blockingClosePlayer struct {
+	closeCalled atomic.Bool
+	unblock     chan struct{}
+	closeDone   chan struct{}
+}
+
+func (p *blockingClosePlayer) Play([]float32, int) error { return nil }
+func (p *blockingClosePlayer) PlayWithOptions([]float32, int, audio.PlayOptions) error {
+	return nil
+}
+func (p *blockingClosePlayer) Pause()                       {}
+func (p *blockingClosePlayer) Resume()                      {}
+func (p *blockingClosePlayer) ResumeFromSentenceStart()     {}
+func (p *blockingClosePlayer) RewindSentence()              {}
+func (p *blockingClosePlayer) IsPaused() bool               { return false }
+func (p *blockingClosePlayer) MarkSentenceBoundary()        {}
+func (p *blockingClosePlayer) Stop()                        {}
+func (p *blockingClosePlayer) PanicStop()                   {}
+func (p *blockingClosePlayer) ResetPanic()                  {}
+func (p *blockingClosePlayer) SwitchDevice(string) error    { return nil }
+func (p *blockingClosePlayer) SetVolume(float32)            {}
+func (p *blockingClosePlayer) Volume() float32              { return 1.0 }
+func (p *blockingClosePlayer) IsPlaying() bool              { return false }
+func (p *blockingClosePlayer) SetFallbackListener(func(string)) {}
+func (p *blockingClosePlayer) Close() error {
+	p.closeCalled.Store(true)
+	<-p.unblock
+	close(p.closeDone)
+	return nil
+}
+
+func TestMainWindowCloseTimeoutDoesNotDeadlockOnClosed(t *testing.T) {
+	prevTimeout := mainWindowCloseTimeout
+	mainWindowCloseTimeout = 50 * time.Millisecond
+	defer func() {
+		mainWindowCloseTimeout = prevTimeout
+	}()
+
+	appObj := test.NewApp()
+	defer appObj.Quit()
+
+	cfg := config.DefaultConfig()
+	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	player := &blockingClosePlayer{
+		unblock:   make(chan struct{}),
+		closeDone: make(chan struct{}),
+	}
+	defer func() {
+		close(player.unblock)
+		<-player.closeDone
+	}()
+	session.SetPlayer(player)
+	_ = session.Start()
+
+	mw := NewMainWindow(appObj, session)
+	defer func() {
+		if mw.hotkeyMgr != nil {
+			mw.hotkeyMgr.Close()
+		}
+	}()
+
+	closedDone := make(chan struct{})
+	start := time.Now()
+	go func() {
+		mw.closeIntercept()
+		close(closedDone)
+	}()
+
+	select {
+	case <-closedDone:
+	case <-time.After(time.Second):
+		t.Fatal("MainWindow closeIntercept deadlocked when subsystem cleanup timed out")
+	}
+
+	elapsed := time.Since(start)
+	if !player.closeCalled.Load() {
+		t.Error("expected blockingClosePlayer.Close() to be invoked by SetCloseIntercept")
+	}
+	if elapsed < 40*time.Millisecond {
+		t.Errorf("expected SetCloseIntercept timeout path (>=40ms) to run, elapsed=%v", elapsed)
+	}
 }

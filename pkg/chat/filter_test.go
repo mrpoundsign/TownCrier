@@ -397,3 +397,35 @@ func TestSanitizePausePunctuationAndIdempotency(t *testing.T) {
 	}
 }
 
+func TestHasVisibleTextAndSpokenNameFallback(t *testing.T) {
+	tests := []struct {
+		input string
+		want  bool
+	}{
+		{"", false},
+		{"   \t\n", false},
+		{"\uFE0F", false},
+		{"\u200B\uFE0F", false},
+		{"\u3164", false},
+		{"\u2800", false},
+		{"neukenleven", true},
+		{"Sarah ✨", true},
+		{"Νίκος", true},
+		{"😎", true},
+	}
+	for _, tc := range tests {
+		if got := HasVisibleText(tc.input); got != tc.want {
+			t.Errorf("HasVisibleText(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+
+	gotName := resolveSpokenName(&Event{
+		Platform:    "tiktok",
+		UserName:    "neukenleven",
+		DisplayName: "\uFE0F",
+	}, nil)
+	if gotName != "neukenleven" {
+		t.Errorf("resolveSpokenName() = %q, want %q", gotName, "neukenleven")
+	}
+}
+

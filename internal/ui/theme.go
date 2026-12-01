@@ -188,7 +188,7 @@ var (
 	colorDangerRed       = color.NRGBA{R: 0xEF, G: 0x44, B: 0x44, A: 0xFF} // #EF4444 (Panic / Error)
 	colorSuccessGreen    = color.NRGBA{R: 0x22, G: 0xC5, B: 0x5E, A: 0xFF} // #22C55E (Connected / Success)
 	colorWarningAmber    = color.NRGBA{R: 0xF5, G: 0x9E, B: 0x0B, A: 0xFF} // #F59E0B (Warning / Fallback)
-	colorDisabledSlate   = color.NRGBA{R: 0xA0, G: 0xAE, B: 0xC0, A: 0xFF} // #A0AEC0 (WCAG AA Disabled & Secondary Metadata Slate)
+	colorDisabledSlate   = color.NRGBA{R: 0xB4, G: 0xC2, B: 0xD4, A: 0xFF} // #B4C2D4 (WCAG AA Disabled & Secondary Metadata Slate)
 	colorPlaceholderGray = color.NRGBA{R: 0xA8, G: 0xB8, B: 0xCC, A: 0xFF} // #A8B8CC (Accessible Input Placeholder Text)
 )
 
@@ -407,6 +407,27 @@ func (t *sectionRailTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVar
 		return color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}
 	case theme.ColorNameHover:
 		return color.NRGBA{R: 0x1E, G: 0x2D, B: 0x45, A: 0xFF}
+	default:
+		return t.ObsidianTheme.Color(name, variant)
+	}
+}
+
+// pagedSectionRailTheme styles horizontal underline sub-tabs so they remain subordinate to
+// the top navigation bar and left settings sidebar without heavy filled pill boxes.
+type pagedSectionRailTheme struct {
+	ObsidianTheme
+}
+
+func (t *pagedSectionRailTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	switch name {
+	case theme.ColorNamePrimary:
+		return color.Transparent
+	case theme.ColorNameForegroundOnPrimary:
+		return colorChromeWhite
+	case theme.ColorNameForeground:
+		return color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}
+	case theme.ColorNameHover:
+		return color.NRGBA{R: 0x18, G: 0x24, B: 0x38, A: 0xFF}
 	default:
 		return t.ObsidianTheme.Color(name, variant)
 	}

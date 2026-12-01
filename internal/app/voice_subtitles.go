@@ -734,13 +734,18 @@ func (s *Session) stopVoiceSubtitlesLocked(broadcastClear bool) {
 
 	if stopCh != nil {
 		close(stopCh)
+	}
+	if eng != nil {
+		// Close the STT engine before waiting on sttWg so an external helper process
+		// (e.g., WhisperCppEngine / towncrier-whisper.exe) is terminated immediately
+		// and any in-flight Transcribe() unblocks rather than stalling shutdown.
+		_ = eng.Close()
+	}
+	if stopCh != nil {
 		s.sttWg.Wait()
 	}
 	if seg != nil {
 		_ = seg.Close()
-	}
-	if eng != nil {
-		_ = eng.Close()
 	}
 
 	wasSpeaking := s.sttSpeaking.Swap(false)

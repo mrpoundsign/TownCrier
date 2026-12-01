@@ -190,12 +190,14 @@ func (r *sectionCardRenderer) headerHeight(cardW float32) (hdrH float32, textX f
 
 func (r *sectionCardRenderer) MinSize() fyne.Size {
 	var minW float32 = 240
+	hasBody := r.card.Content != nil && r.card.Content.Visible()
 	var contentMin fyne.Size
-	if r.card.Content != nil && r.card.Content.Visible() {
+	if hasBody {
 		contentMin = r.card.Content.MinSize()
 		minW = max(minW, contentMin.Width+2*scPadX+2*scMarginX)
 	}
-	if r.hasHeader() {
+	hasHdr := r.hasHeader()
+	if hasHdr {
 		hdrNeedW := scMarginX*2 + scPadX*2 + scAccentW + scAccentGap + r.titleText.MinSize().Width
 		if r.card.HeaderRight != nil && r.card.HeaderRight.Visible() {
 			hdrNeedW += r.card.HeaderRight.MinSize().Width + 16
@@ -206,12 +208,15 @@ func (r *sectionCardRenderer) MinSize() fyne.Size {
 	layoutW := max(r.card.Size().Width, minW)
 	cardW := max(layoutW-2*scMarginX, 240)
 	hdrH, _, _, _, _, _ := r.headerHeight(cardW)
+	if hasHdr && !hasBody {
+		return fyne.NewSize(minW, 2*scMarginY+hdrH+2)
+	}
 	topOffset := scPadTop
 	if hdrH > 0 {
 		topOffset = hdrH + 1 + scPadTop
 	}
 	bodyH := float32(0)
-	if r.card.Content != nil && r.card.Content.Visible() {
+	if hasBody {
 		bodyH = contentMin.Height
 	}
 	return fyne.NewSize(minW, 2*scMarginY+topOffset+bodyH+scPadBottom)
@@ -225,6 +230,7 @@ func (r *sectionCardRenderer) Layout(size fyne.Size) {
 	r.bg.Resize(fyne.NewSize(cardW, cardH))
 
 	hasHdr := r.hasHeader()
+	hasBody := r.card.Content != nil && r.card.Content.Visible()
 	bodyTop := scMarginY + scPadTop
 
 	if hasHdr {
@@ -261,16 +267,21 @@ func (r *sectionCardRenderer) Layout(size fyne.Size) {
 		hdrW := max(cardW-2, 0)
 		r.headerBg.Show()
 		r.headerBg.Move(fyne.NewPos(scMarginX+1, scMarginY+1))
-		r.headerBg.Resize(fyne.NewSize(hdrW, max(hdrH-1, 0)))
+		if !hasBody {
+			r.headerBg.Resize(fyne.NewSize(hdrW, max(cardH-2, 0)))
+			r.headerFlat.Hide()
+			r.headerSep.Hide()
+		} else {
+			r.headerBg.Resize(fyne.NewSize(hdrW, max(hdrH-1, 0)))
+			flatH := min(float32(12), max(hdrH-1, 0))
+			r.headerFlat.Show()
+			r.headerFlat.Move(fyne.NewPos(scMarginX+1, scMarginY+hdrH-flatH))
+			r.headerFlat.Resize(fyne.NewSize(hdrW, flatH))
 
-		flatH := min(float32(12), max(hdrH-1, 0))
-		r.headerFlat.Show()
-		r.headerFlat.Move(fyne.NewPos(scMarginX+1, scMarginY+hdrH-flatH))
-		r.headerFlat.Resize(fyne.NewSize(hdrW, flatH))
-
-		r.headerSep.Show()
-		r.headerSep.Move(fyne.NewPos(scMarginX+1, scMarginY+hdrH))
-		r.headerSep.Resize(fyne.NewSize(hdrW, 1))
+			r.headerSep.Show()
+			r.headerSep.Move(fyne.NewPos(scMarginX+1, scMarginY+hdrH))
+			r.headerSep.Resize(fyne.NewSize(hdrW, 1))
+		}
 
 		accentTop := scMarginY + scHdrPadTop + 2
 		accentH := max(textBlockH-4, 14)
@@ -311,7 +322,7 @@ func (r *sectionCardRenderer) Layout(size fyne.Size) {
 		r.subWrap.Hide()
 	}
 
-	if r.card.Content != nil && r.card.Content.Visible() {
+	if hasBody {
 		contentW := max(cardW-2*scPadX, 0)
 		availH := max(size.Height-bodyTop-scMarginY-scPadBottom, 0)
 		r.card.Content.Move(fyne.NewPos(scMarginX+scPadX, bodyTop))
@@ -436,6 +447,36 @@ func (l *fixedWidthLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 		maxH = max(maxH, obj.MinSize().Height)
 	}
 	return fyne.NewSize(l.width, maxH)
+}
+
+type minWidthLayout struct {
+	minWidth float32
+}
+
+func (l *minWidthLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	for _, obj := range objects {
+		if obj == nil || !obj.Visible() {
+			continue
+		}
+		ms := obj.MinSize()
+		y := max((size.Height-ms.Height)/2, 0)
+		obj.Move(fyne.NewPos(0, y))
+		obj.Resize(fyne.NewSize(size.Width, ms.Height))
+	}
+}
+
+func (l *minWidthLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	maxW := l.minWidth
+	var maxH float32
+	for _, obj := range objects {
+		if obj == nil || !obj.Visible() {
+			continue
+		}
+		ms := obj.MinSize()
+		maxW = max(maxW, ms.Width)
+		maxH = max(maxH, ms.Height)
+	}
+	return fyne.NewSize(maxW, maxH)
 }
 
 type vCenterRuleLayout struct{}

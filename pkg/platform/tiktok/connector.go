@@ -2,7 +2,6 @@ package tiktok
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -15,10 +14,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/mrpoundsign/gotiktoklive"
-	pb "github.com/mrpoundsign/gotiktoklive/proto"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 )
@@ -132,16 +127,15 @@ func (c *Connector) ensureClient() (*gotiktoklive.TikTok, error) {
 	}
 
 	// DisableSigningLimitsValidation prevents gotiktoklive from querying EulerStream's
-	// /webcast/rate_limits endpoint on initialization; we also reuse this single instance
-	// across polls so gotiktoklive does not leak OS signal-handler goroutines every 15s.
-	tt, err := gotiktoklive.NewTikTok(gotiktoklive.DisableSigningLimitsValidation)
+	// /webcast/rate_limits endpoint on initialization, and DisableInterruptHandler lets
+	// TownCrier manage shutdown gracefully via tt.Close() without os.Exit(0).
+	tt, err := gotiktoklive.NewTikTok(
+		gotiktoklive.DisableSigningLimitsValidation,
+		gotiktoklive.DisableInterruptHandler,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("init gotiktoklive client: %w", err)
 	}
-	tt.Debug = true
-	tt.SetDebugHandler(func(args ...any) {
-		c.handleDebugArgs(args...)
-	})
 	tt.SetInfoHandler(func(args ...any) {
 		log.Printf("[TikTok] WebCast info: %v", args)
 	})
@@ -153,8 +147,18 @@ func (c *Connector) ensureClient() (*gotiktoklive.TikTok, error) {
 	})
 
 	c.ttClient = tt
-	log.Printf("[TikTok] Initialized persistent WebCast client (signingLimitsValidation=disabled)")
+	log.Printf("[TikTok] Initialized persistent WebCast client (signingLimitsValidation=disabled, interruptHandler=disabled)")
 	return tt, nil
+}
+
+func (c *Connector) closeClient() {
+	c.clientMu.Lock()
+	tt := c.ttClient
+	c.ttClient = nil
+	c.clientMu.Unlock()
+	if tt != nil {
+		tt.Close()
+	}
 }
 
 // CheckLiveUser checks whether the given TikTok username is currently live without consuming
@@ -345,8 +349,6 @@ func (c *Connector) Start(target string) error {
 // Stop halts the TikTok Live connector and cancels pending gift timers.
 func (c *Connector) Stop() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	wasRunning := c.running
 	prevStatus := c.status
 	if wasRunning || c.username != "" {
@@ -357,6 +359,9 @@ func (c *Connector) Stop() error {
 	if wasRunning || prevStatus != StatusDisconnected {
 		c.updateStatusLocked(StatusDisconnected, "Stopped")
 	}
+	c.mu.Unlock()
+
+	c.closeClient()
 	return nil
 }
 
@@ -658,6 +663,40 @@ func (c *Connector) handleRawEventWithStats(rawEv gotiktoklive.Event, stats *str
 			return true
 		}
 
+	case gotiktoklive.EmoteChatEvent:
+		if e.IsHistory() {
+			if stats != nil {
+				stats.historySkipped++
+			}
+			return false
+		}
+		if stats != nil {
+			stats.chatEvents++
+		}
+		if ev := mapEmoteChatEvent(e); ev != nil {
+			c.emitEvent(ev)
+		}
+
+	case gotiktoklive.SubNotifyEvent:
+		if e.IsHistory() {
+			if stats != nil {
+				stats.historySkipped++
+			}
+			return false
+		}
+		if ev := mapSubNotifyEvent(e); ev != nil {
+			c.emitEvent(ev)
+		}
+
+	case gotiktoklive.BarrageEvent:
+		if e.IsHistory() {
+			if stats != nil {
+				stats.historySkipped++
+			}
+			return false
+		}
+		c.handleBarrageEvent(e)
+
 	case gotiktoklive.DisconnectEvent:
 		log.Printf("[TikTok] WebSocket DisconnectEvent received for @%s; reconnecting...", c.Username())
 		return true
@@ -750,98 +789,6 @@ func (c *Connector) mapGiftEvent(e gotiktoklive.GiftEvent) GiftInput {
 	}
 }
 
-// ParseDebugProtoMessage decodes a gotiktoklive debugHandler "unimplemented type *gotiktoklive.<Type>\n<base64>" string
-// into its typed protobuf message.
-func ParseDebugProtoMessage(raw string) (proto.Message, error) {
-	const prefix = "unimplemented type "
-	_, after, ok0 := strings.Cut(raw, prefix)
-	if !ok0 {
-		return nil, nil
-	}
-	typePart, b64Part, ok := strings.Cut(after, "\n")
-	if !ok {
-		return nil, nil
-	}
-	typeName := strings.TrimSpace(typePart)
-	typeName = strings.TrimPrefix(typeName, "*")
-	if dot := strings.LastIndexByte(typeName, '.'); dot >= 0 {
-		typeName = typeName[dot+1:]
-	}
-	if typeName == "" {
-		return nil, nil
-	}
-
-	b64Clean := strings.TrimSpace(b64Part)
-	if b64Clean == "" {
-		return nil, nil
-	}
-	payload, err := base64.RawStdEncoding.DecodeString(b64Clean)
-	if err != nil {
-		payload, err = base64.StdEncoding.DecodeString(b64Clean)
-		if err != nil {
-			return nil, fmt.Errorf("decode base64 proto payload for %s: %w", typeName, err)
-		}
-	}
-
-	var msg proto.Message
-	switch typeName {
-	case "WebcastBarrageMessage":
-		msg = &pb.WebcastBarrageMessage{}
-	case "WebcastEmoteChatMessage":
-		msg = &pb.WebcastEmoteChatMessage{}
-	case "WebcastSubNotifyMessage":
-		msg = &pb.WebcastSubNotifyMessage{}
-	default:
-		mt, findErr := protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName("TikTok." + typeName))
-		if findErr != nil {
-			mt, findErr = protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName(typeName))
-		}
-		if findErr != nil {
-			return nil, fmt.Errorf("find proto message %s: %w", typeName, findErr)
-		}
-		msg = mt.New().Interface()
-	}
-
-	if err := proto.Unmarshal(payload, msg); err != nil {
-		return nil, fmt.Errorf("unmarshal proto %s: %w", typeName, err)
-	}
-	return msg, nil
-}
-
-func (c *Connector) handleDebugArgs(args ...any) {
-	for _, arg := range args {
-		if arg == nil {
-			continue
-		}
-		msg, err := ParseDebugProtoMessage(fmt.Sprint(arg))
-		if err != nil || msg == nil {
-			continue
-		}
-		c.HandleProtoMessage(msg)
-	}
-}
-
-// HandleProtoMessage translates unimplemented gotiktoklive protobuf messages (Barrage, EmoteChat, SubNotify)
-// into normalized TownCrier events.
-func (c *Connector) HandleProtoMessage(msg proto.Message) {
-	if msg == nil {
-		return
-	}
-
-	switch pt := msg.(type) {
-	case *pb.WebcastBarrageMessage:
-		c.handleBarrageMessage(pt)
-	case *pb.WebcastEmoteChatMessage:
-		if ev := mapEmoteChatMessage(pt); ev != nil {
-			c.emitEvent(ev)
-		}
-	case *pb.WebcastSubNotifyMessage:
-		if ev := mapSubNotifyMessage(pt); ev != nil {
-			c.emitEvent(ev)
-		}
-	}
-}
-
 func (c *Connector) emitEvent(ev *chat.Event) {
 	if ev == nil {
 		return
@@ -849,45 +796,28 @@ func (c *Connector) emitEvent(ev *chat.Event) {
 	if ev.Channel == "" {
 		ev.Channel = c.Username()
 	}
-	log.Printf("[TikTok] Emitting proto event (%s) on @%s: user=@%s (%s) text=%q count=%d months=%d (id=%s)",
+	log.Printf("[TikTok] Emitting typed event (%s) on @%s: user=@%s (%s) text=%q count=%d months=%d (id=%s)",
 		ev.Kind, ev.Channel, ev.UserName, ev.DisplayName, ev.Text, ev.Count, ev.Months, ev.ID)
 	if c.onEvent != nil {
 		c.onEvent(ev)
 	}
 }
 
-func (c *Connector) handleBarrageMessage(pt *pb.WebcastBarrageMessage) {
-	if pt == nil {
-		return
-	}
-
+func (c *Connector) handleBarrageEvent(e gotiktoklive.BarrageEvent) {
 	ts := time.Now()
-	var msgID int64
-	if cm := pt.GetCommon(); cm != nil {
-		msgID = cm.GetMsgId()
-		if cm.GetCreateTime() > 0 {
-			ts = parseTikTokTimestamp(cm.GetCreateTime())
-		}
+	if e.Timestamp > 0 {
+		ts = parseTikTokTimestamp(e.Timestamp)
 	}
+	msgID := e.MessageID
 
-	switch pt.GetMsgType() {
-	case pb.WebcastBarrageMessage_FANSLEVELUPGRADE:
-		var pbUser *pb.User
-		var grade int
-		if fl := pt.GetFansLevelParam(); fl != nil {
-			pbUser = fl.GetUser()
-			grade = int(fl.GetCurrentGrade())
+	switch e.Type {
+	case "FANSLEVELUPGRADE":
+		userID, userName, displayName := extractUserFields(e.User)
+		roles, fanLvl := extractRoles(e.User, nil)
+		if e.CurrentGrade > fanLvl {
+			fanLvl = e.CurrentGrade
 		}
-		if pbUser == nil {
-			pbUser = firstUserInText(pt.GetContent())
-		}
-		u := protoUserToTikTokUser(pbUser)
-		userID, userName, displayName := extractUserFields(u)
-		roles, fanLvl := extractRoles(u, nil)
-		if grade > fanLvl {
-			fanLvl = grade
-		}
-		iconURL := firstProtoImageURL(pt.GetIcon())
+		iconURL := firstNonEmptyURL(e.IconURLs)
 		if iconURL == "" && c.catalog != nil {
 			if entry, ok := c.catalog.Lookup(DefaultHeartMeGiftID, "Heart Me"); ok {
 				iconURL = entry.ImageURL
@@ -926,11 +856,9 @@ func (c *Connector) handleBarrageMessage(pt *pb.WebcastBarrageMessage) {
 			c.emitEvent(buildGiftChatEvent(in))
 		}
 
-	case pb.WebcastBarrageMessage_SUBSCRIBE:
-		pbUser := firstUserInText(pt.GetContent())
-		u := protoUserToTikTokUser(pbUser)
-		userID, userName, displayName := extractUserFields(u)
-		roles, fanLvl := extractRoles(u, nil)
+	case "SUBSCRIBE":
+		userID, userName, displayName := extractUserFields(e.User)
+		roles, fanLvl := extractRoles(e.User, nil)
 		idStr := fmt.Sprintf("tt-sub-%s-%d", userID, ts.UnixNano())
 		if msgID != 0 {
 			idStr = "tt-sub-" + strconv.FormatInt(msgID, 10)
@@ -948,14 +876,12 @@ func (c *Connector) handleBarrageMessage(pt *pb.WebcastBarrageMessage) {
 			Months:       1,
 		})
 
-	case pb.WebcastBarrageMessage_SUBSCRIBEGIFT:
-		pbUser := firstUserInText(pt.GetContent())
-		u := protoUserToTikTokUser(pbUser)
-		userID, userName, displayName := extractUserFields(u)
-		roles, fanLvl := extractRoles(u, nil)
+	case "SUBSCRIBEGIFT":
+		userID, userName, displayName := extractUserFields(e.User)
+		roles, fanLvl := extractRoles(e.User, nil)
 		count := 1
-		if sg := pt.GetSubscribeGiftParam(); sg != nil && sg.GetGiftSubCount() > 0 {
-			count = int(sg.GetGiftSubCount())
+		if e.GiftSubCount > 0 {
+			count = int(e.GiftSubCount)
 		}
 		idStr := fmt.Sprintf("tt-giftsub-%s-%d", userID, ts.UnixNano())
 		if msgID != 0 {
@@ -976,38 +902,29 @@ func (c *Connector) handleBarrageMessage(pt *pb.WebcastBarrageMessage) {
 	}
 }
 
-func mapEmoteChatMessage(pt *pb.WebcastEmoteChatMessage) *chat.Event {
-	if pt == nil || len(pt.GetEmoteList()) == 0 {
+func mapEmoteChatEvent(e gotiktoklive.EmoteChatEvent) *chat.Event {
+	if len(e.Emotes) == 0 {
 		return nil
 	}
-	u := protoUserToTikTokUser(pt.GetUser())
-	ident := protoIdentityToTikTokIdentity(pt.GetUserIdentity())
-	userID, userName, displayName := extractUserFields(u)
-	roles, fanLvl := extractRoles(u, ident)
+	userID, userName, displayName := extractUserFields(e.User)
+	roles, fanLvl := extractRoles(e.User, e.UserIdentity)
 
 	ts := time.Now()
-	var msgID int64
-	if cm := pt.GetCommon(); cm != nil {
-		msgID = cm.GetMsgId()
-		if cm.GetCreateTime() > 0 {
-			ts = parseTikTokTimestamp(cm.GetCreateTime())
-		}
+	if e.Timestamp > 0 {
+		ts = parseTikTokTimestamp(e.Timestamp)
 	}
 
 	var sb strings.Builder
 	var spans []chat.EmoteSpan
 	runeOffset := 0
 
-	for _, em := range pt.GetEmoteList() {
-		if em == nil {
-			continue
-		}
-		emID := strings.TrimSpace(em.GetEmoteId())
+	for _, em := range e.Emotes {
+		emID := strings.TrimSpace(em.ID)
 		if emID == "" {
 			emID = "emote"
 		}
 		token := ":emote_" + emID + ":"
-		imgURL := firstProtoImageURL(em.GetImage())
+		imgURL := firstNonEmptyURL(em.ImageURLs)
 
 		if sb.Len() > 0 {
 			sb.WriteByte(' ')
@@ -1030,8 +947,8 @@ func mapEmoteChatMessage(pt *pb.WebcastEmoteChatMessage) *chat.Event {
 	}
 
 	idStr := fmt.Sprintf("tt-emote-%s-%d", userID, ts.UnixNano())
-	if msgID != 0 {
-		idStr = "tt-emote-" + strconv.FormatInt(msgID, 10)
+	if e.MessageID != 0 {
+		idStr = "tt-emote-" + strconv.FormatInt(e.MessageID, 10)
 	}
 
 	return &chat.Event{
@@ -1049,24 +966,16 @@ func mapEmoteChatMessage(pt *pb.WebcastEmoteChatMessage) *chat.Event {
 	}
 }
 
-func mapSubNotifyMessage(pt *pb.WebcastSubNotifyMessage) *chat.Event {
-	if pt == nil {
-		return nil
-	}
-	u := protoUserToTikTokUser(pt.GetUser())
-	userID, userName, displayName := extractUserFields(u)
-	roles, fanLvl := extractRoles(u, nil)
+func mapSubNotifyEvent(e gotiktoklive.SubNotifyEvent) *chat.Event {
+	userID, userName, displayName := extractUserFields(e.User)
+	roles, fanLvl := extractRoles(e.User, nil)
 
 	ts := time.Now()
-	var msgID int64
-	if cm := pt.GetCommon(); cm != nil {
-		msgID = cm.GetMsgId()
-		if cm.GetCreateTime() > 0 {
-			ts = parseTikTokTimestamp(cm.GetCreateTime())
-		}
+	if e.Timestamp > 0 {
+		ts = parseTikTokTimestamp(e.Timestamp)
 	}
 
-	months := int(pt.GetSubMonth())
+	months := int(e.SubMonth)
 	if months <= 0 {
 		months = 1
 	}
@@ -1076,8 +985,8 @@ func mapSubNotifyMessage(pt *pb.WebcastSubNotifyMessage) *chat.Event {
 	}
 
 	idStr := fmt.Sprintf("tt-subnotify-%s-%d", userID, ts.UnixNano())
-	if msgID != 0 {
-		idStr = "tt-subnotify-" + strconv.FormatInt(msgID, 10)
+	if e.MessageID != 0 {
+		idStr = "tt-subnotify-" + strconv.FormatInt(e.MessageID, 10)
 	}
 
 	return &chat.Event{
@@ -1091,71 +1000,6 @@ func mapSubNotifyMessage(pt *pb.WebcastSubNotifyMessage) *chat.Event {
 		Roles:        roles,
 		FanClubLevel: fanLvl,
 		Months:       months,
-	}
-}
-
-func firstProtoImageURL(img *pb.Image) string {
-	if img == nil {
-		return ""
-	}
-	return firstNonEmptyURL(img.GetUrlList())
-}
-
-func firstUserInText(txt *pb.Text) *pb.User {
-	if txt == nil {
-		return nil
-	}
-	for _, p := range txt.GetPiecesList() {
-		if uv := p.GetUserValue(); uv != nil && uv.GetUser() != nil {
-			return uv.GetUser()
-		}
-	}
-	return nil
-}
-
-func protoUserToTikTokUser(u *pb.User) *gotiktoklive.User {
-	if u == nil {
-		return nil
-	}
-	username := u.GetDisplayId()
-	if username == "" {
-		username = u.GetNickname()
-	}
-	if username == "" {
-		username = u.GetIdStr()
-	}
-	out := &gotiktoklive.User{
-		ID:       u.GetId(),
-		Username: username,
-		Nickname: u.GetNickname(),
-	}
-	if bl := u.GetBadgeList(); len(bl) > 0 {
-		var badges []*gotiktoklive.UserBadge
-		for _, b := range bl {
-			if b == nil {
-				continue
-			}
-			badges = append(badges, &gotiktoklive.UserBadge{
-				Type: b.GetDisplayType().String(),
-				Name: b.String(),
-			})
-		}
-		out.Badge = &gotiktoklive.BadgeAttributes{Badges: badges}
-	}
-	return out
-}
-
-func protoIdentityToTikTokIdentity(uid *pb.UserIdentity) *gotiktoklive.UserIdentity {
-	if uid == nil {
-		return nil
-	}
-	return &gotiktoklive.UserIdentity{
-		IsGiftGiver:       uid.GetIsGiftGiverOfAnchor(),
-		IsSubscriber:      uid.GetIsSubscriberOfAnchor(),
-		IsMutualFollowing: uid.GetIsMutualFollowingWithAnchor(),
-		IsFollower:        uid.GetIsFollowerOfAnchor(),
-		IsModerator:       uid.GetIsModeratorOfAnchor(),
-		IsAnchor:          uid.GetIsAnchor(),
 	}
 }
 
@@ -1240,7 +1084,13 @@ func extractUserFields(u *gotiktoklive.User) (userID, userName, displayName stri
 		userID = strconv.FormatInt(u.ID, 10)
 	}
 	userName = strings.TrimLeft(strings.TrimSpace(u.Username), "@")
+	if !chat.HasVisibleText(userName) {
+		userName = ""
+	}
 	displayName = strings.TrimLeft(strings.TrimSpace(u.Nickname), "@")
+	if !chat.HasVisibleText(displayName) {
+		displayName = ""
+	}
 	if displayName == "" {
 		displayName = userName
 	}

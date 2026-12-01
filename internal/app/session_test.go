@@ -63,6 +63,10 @@ func TestSessionLifecycle(t *testing.T) {
 	if err := session.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
 	}
+	// Close must be idempotent when called multiple times
+	if err := session.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
 	if session.IsRunning() {
 		t.Error("expected session not to be running after close")
 	}

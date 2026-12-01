@@ -1234,6 +1234,88 @@ func TestBotVariableDeclarationsNormalizeCloneAndRoundTrip(t *testing.T) {
 	}
 }
 
+func TestNormalizeBotVariablesAutoPromotesJSONArrayList(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Bot.Variables = []BotVariableDef{
+		{Name: "streamers", Scope: "global", Kind: "string", DefaultValue: "[]"},
+		{Name: "vips", Scope: "session", Kind: "string", DefaultValue: `["Alice"]`},
+		{Name: "tag", Scope: "global", Kind: "string", DefaultValue: "[VIP]"},
+		{Name: "empty", Scope: "global", Kind: "string", DefaultValue: ""},
+	}
+	NormalizeBotAutomationConfig(&cfg.Bot)
+
+	got := make(map[string]BotVariableDef, len(cfg.Bot.Variables))
+	for _, dv := range cfg.Bot.Variables {
+		got[dv.Name] = dv
+	}
+	if got["streamers"].Kind != "list" {
+		t.Errorf("expected streamers kind=list, got %+v", got["streamers"])
+	}
+	if got["vips"].Kind != "list" {
+		t.Errorf("expected vips kind=list, got %+v", got["vips"])
+	}
+	if got["tag"].Kind != "string" {
+		t.Errorf("expected tag kind=string, got %+v", got["tag"])
+	}
+	if got["empty"].Kind != "string" {
+		t.Errorf("expected empty kind=string, got %+v", got["empty"])
+	}
+}
+
+func TestBotActionTestArgsNormalizeCloneAndRoundTrip(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []BotActionDef{
+		{
+			ID:      "act-test",
+			Name:    "Lookup Test",
+			Group:   "  Shoutouts  ",
+			Enabled: true,
+			TestArgs: map[string]string{
+				" %arg0% ":   "@KarenChauDesigns",
+				"targetUser": "KarenChauDesigns",
+				"   ":        "ignored",
+				"%%":         "ignored",
+			},
+		},
+	}
+
+	NormalizeBotAutomationConfig(&cfg.Bot)
+	if cfg.Bot.Actions[0].Group != "Shoutouts" {
+		t.Fatalf("expected trimmed Group %q, got %q", "Shoutouts", cfg.Bot.Actions[0].Group)
+	}
+	want := map[string]string{
+		"arg0":       "@KarenChauDesigns",
+		"targetUser": "KarenChauDesigns",
+	}
+	if len(cfg.Bot.Actions[0].TestArgs) != len(want) {
+		t.Fatalf("unexpected normalized TestArgs: %+v", cfg.Bot.Actions[0].TestArgs)
+	}
+	for k, v := range want {
+		if cfg.Bot.Actions[0].TestArgs[k] != v {
+			t.Fatalf("TestArgs[%q] = %q, want %q", k, cfg.Bot.Actions[0].TestArgs[k], v)
+		}
+	}
+
+	cloned := cfg.Clone()
+	cloned.Bot.Actions[0].TestArgs["arg0"] = "@Other"
+	if cfg.Bot.Actions[0].TestArgs["arg0"] != "@KarenChauDesigns" {
+		t.Fatal("expected Clone() to isolate BotActionDef.TestArgs")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Bot.Actions[0].Group != "Shoutouts" || loaded.Bot.Actions[0].TestArgs["arg0"] != "@KarenChauDesigns" || loaded.Bot.Actions[0].TestArgs["targetUser"] != "KarenChauDesigns" {
+		t.Fatalf("expected Group and TestArgs to survive JSON round-trip: %+v", loaded.Bot.Actions[0])
+	}
+}
+
 func TestPluginOverlayStylesCloneAndRoundTrip(t *testing.T) {
 	cfg := DefaultConfig()
 	if cfg.WebSocket.PluginOverlayStyles == nil {

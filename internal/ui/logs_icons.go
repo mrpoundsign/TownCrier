@@ -123,6 +123,20 @@ var (
 			`<path d="M9.5 4.5a2 2 0 0 1 4 0v1h3.5a1.5 1.5 0 0 1 1.5 1.5v3.5h1a2 2 0 0 1 0 4h-1V18a1.5 1.5 0 0 1-1.5 1.5H13.5v-1a2 2 0 0 0-4 0v1H6A1.5 1.5 0 0 1 4.5 18v-3.5h1a2 2 0 0 0 0-4h-1V7A1.5 1.5 0 0 1 6 5.5h3.5v-1z" fill="none" stroke="#F8FAFC" stroke-width="1.9" stroke-linejoin="round"/>`+
 			`</svg>`))
 
+	resTabAudioDevices = fyne.NewStaticResource("tab_audio_devices.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<path d="M6 4v16M12 4v16M18 4v16" stroke="#F8FAFC" stroke-width="1.9" stroke-linecap="round"/>`+
+			`<circle cx="6" cy="9" r="2.2" fill="#0F172A" stroke="#38BDF8" stroke-width="1.9"/>`+
+			`<circle cx="12" cy="15" r="2.2" fill="#0F172A" stroke="#38BDF8" stroke-width="1.9"/>`+
+			`<circle cx="18" cy="10" r="2.2" fill="#0F172A" stroke="#38BDF8" stroke-width="1.9"/>`+
+			`</svg>`))
+
+	resTabSpeechRec = fyne.NewStaticResource("tab_speech_rec.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<rect x="9" y="3" width="6" height="10" rx="3" fill="none" stroke="#F8FAFC" stroke-width="1.9"/>`+
+			`<path d="M6 11a6 6 0 0 0 12 0M12 17v4M8.5 21h7" fill="none" stroke="#F8FAFC" stroke-width="1.9" stroke-linecap="round"/>`+
+			`</svg>`))
+
 	resStatusDotAmber = fyne.NewStaticResource("status_dot_amber.svg", []byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">`+
 			`<circle cx="8" cy="8" r="5" fill="#F59E0B"/>`+

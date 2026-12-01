@@ -32,20 +32,42 @@ type followerCacheEntry struct {
 	checkedAt time.Time
 }
 
+// UserInfo holds basic Twitch user profile metadata returned by Helix GET /users.
+type UserInfo struct {
+	ID          string
+	Login       string
+	DisplayName string
+}
+
+type userLookupCacheEntry struct {
+	info      UserInfo
+	exists    bool
+	expiresAt time.Time
+}
+
+const (
+	DefaultUserLookupFoundTTL   = 10 * time.Minute
+	DefaultUserLookupMissingTTL = 60 * time.Second
+	maxUserLookupCacheEntries   = 512
+)
+
 // Connector manages the Twitch IRC and EventSub WebSocket connections for stream chat reading, alerts, and moderation.
 type Connector struct {
-	mu               sync.Mutex
-	client           *twitch.Client
-	channel          string
-	broadcasterID    string
-	status           ConnectionStatus
-	running          bool
-	isLive           bool
-	livePollCancel   context.CancelFunc
-	livePollInterval time.Duration
-	followerCache    map[string]followerCacheEntry
-	followerCacheTTL time.Duration
-	checkFollowerFn  func(ctx context.Context, channel string, userID string, userLogin string) (bool, error)
+	mu                     sync.Mutex
+	client                 *twitch.Client
+	channel                string
+	broadcasterID          string
+	status                 ConnectionStatus
+	running                bool
+	isLive                 bool
+	livePollCancel         context.CancelFunc
+	livePollInterval       time.Duration
+	followerCache          map[string]followerCacheEntry
+	followerCacheTTL       time.Duration
+	userLookupCache        map[string]userLookupCacheEntry
+	userLookupFoundTTL     time.Duration
+	userLookupMissingTTL   time.Duration
+	checkFollowerFn        func(ctx context.Context, channel string, userID string, userLogin string) (bool, error)
 	gqlURL           string
 	checkLiveFn      func(ctx context.Context, channel string) (bool, error)
 	oauth            *OAuthManager
@@ -103,8 +125,11 @@ func NewConnector(
 	return &Connector{
 		status:           StatusDisconnected,
 		livePollInterval: DefaultLivePollInterval,
-		followerCache:    make(map[string]followerCacheEntry),
-		followerCacheTTL: DefaultFollowerCacheTTL,
+		followerCache:        make(map[string]followerCacheEntry),
+		followerCacheTTL:     DefaultFollowerCacheTTL,
+		userLookupCache:      make(map[string]userLookupCacheEntry),
+		userLookupFoundTTL:   DefaultUserLookupFoundTTL,
+		userLookupMissingTTL: DefaultUserLookupMissingTTL,
 		gqlURL:           DefaultTwitchGQLURL,
 		eventSubWSURL:    DefaultEventSubWSURL,
 		helixBaseURL:     DefaultHelixBaseURL,

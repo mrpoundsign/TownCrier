@@ -294,3 +294,106 @@ func TestTwitchOutboundActionsWithBotAccount(t *testing.T) {
 	_, err = conn.ResolveGameID(ctx, "Nonexistent Category XYZ")
 	require.ErrorContains(t, err, "not found")
 }
+
+func TestLookupUserCachesFoundAndMissingAndSkipsErrors(t *testing.T) {
+	var mu sync.Mutex
+	requestCount := 0
+	returnError := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requestCount++
+		fail := returnError
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/users" {
+			http.NotFound(w, r)
+			return
+		}
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"server error"}`))
+			return
+		}
+		switch r.URL.Query().Get("login") {
+		case "karenchaudesigns":
+			_, _ = w.Write([]byte(`{"data":[{"id":"4242","login":"karenchaudesigns","display_name":"KarenChauDesigns"}]}`))
+		case "bad!name":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"Bad Request","status":400}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		}
+	}))
+	defer srv.Close()
+
+	sec := secrets.NewMemoryStore()
+	oauth := NewOAuthManager("cid", sec)
+	oauth.SetHelixBaseURL(srv.URL)
+	require.NoError(t, oauth.SaveTokens(&TokenResponse{AccessToken: "tok-broadcaster", ExpiresIn: 3600}))
+
+	conn := NewConnector(nil, nil, nil)
+	conn.helixBaseURL = srv.URL
+	conn.oauth = oauth
+
+	ctx := context.Background()
+
+	// 1. Found user populates cache; second lookup hits cache without another HTTP request.
+	info, exists, err := conn.LookupUser(ctx, "@KarenChauDesigns")
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, UserInfo{ID: "4242", Login: "karenchaudesigns", DisplayName: "KarenChauDesigns"}, info)
+	mu.Lock()
+	require.Equal(t, 1, requestCount)
+	mu.Unlock()
+
+	info2, exists2, err := conn.LookupUser(ctx, "KARENCHAUDESIGNS")
+	require.NoError(t, err)
+	require.True(t, exists2)
+	require.Equal(t, info, info2)
+	mu.Lock()
+	require.Equal(t, 1, requestCount)
+	mu.Unlock()
+
+	// 2. Missing user (empty Helix data) returns exists=false and is cached.
+	_, exists, err = conn.LookupUser(ctx, "nobody_here")
+	require.NoError(t, err)
+	require.False(t, exists)
+	mu.Lock()
+	require.Equal(t, 2, requestCount)
+	mu.Unlock()
+
+	_, exists, err = conn.LookupUser(ctx, "nobody_here")
+	require.NoError(t, err)
+	require.False(t, exists)
+	mu.Lock()
+	require.Equal(t, 2, requestCount)
+	mu.Unlock()
+
+	// 3. HTTP 400 malformed login returns exists=false without error.
+	_, exists, err = conn.LookupUser(ctx, "bad!name")
+	require.NoError(t, err)
+	require.False(t, exists)
+	mu.Lock()
+	require.Equal(t, 3, requestCount)
+	mu.Unlock()
+
+	// 4. Transient HTTP 500 returns an error and is NOT cached.
+	mu.Lock()
+	returnError = true
+	mu.Unlock()
+	_, _, err = conn.LookupUser(ctx, "flakyuser")
+	require.Error(t, err)
+	mu.Lock()
+	require.Equal(t, 4, requestCount)
+	returnError = false
+	mu.Unlock()
+
+	_, exists, err = conn.LookupUser(ctx, "flakyuser")
+	require.NoError(t, err)
+	require.False(t, exists)
+	mu.Lock()
+	require.Equal(t, 5, requestCount)
+	mu.Unlock()
+}

@@ -14,6 +14,7 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
@@ -35,6 +36,12 @@ type botConditionEditor struct {
 	obsClient  *obs.Client
 	botVars    []TemplateVar
 	lhsPresets []botOption
+	allBotVars []TemplateVar
+	listBotVars    []TemplateVar
+	numericBotVars []TemplateVar
+	allLHSPresets     []botOption
+	listLHSPresets    []botOption
+	numericLHSPresets []botOption
 	onStatus   func(string)
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -47,12 +54,13 @@ type botConditionEditor struct {
 	idToAct   map[string]string
 	actLabels []string
 
-	lhsEntry         *widget.SelectEntry
-	opSelect         *widget.Select
-	rhsEntry         *widget.SelectEntry
+	lhsEntry           *widget.SelectEntry
+	lhsHelp            *templateHelpMarker
+	opSelect           *widget.Select
+	rhsEntry           *widget.SelectEntry
 	caseInsensitiveChk *widget.Check
-	rhsRefreshBtn    *widget.Button
-	rhsHintLbl       *widget.Label
+	rhsRefreshBtn      *widget.Button
+	rhsHintLbl         *widget.Label
 
 	thenBranch *conditionBranchUI
 	elseBranch *conditionBranchUI
@@ -77,20 +85,45 @@ func newBotConditionEditor(
 	lhsPresets = append(lhsPresets, botConditionLHSPresetOptions...)
 	lhsPresets = append(lhsPresets, extraLHSPresets...)
 	ed := &botConditionEditor{
-		win:        win,
-		obsClient:  obsClient,
-		botVars:    botVars,
-		lhsPresets: lhsPresets,
-		onStatus:   onStatus,
-		ctx:        ctx,
-		cancel:     cancel,
-		actLabels:  actLabels,
-		actToID:    actLabelToID,
-		idToAct:    actIDToLabel,
+		win:               win,
+		obsClient:         obsClient,
+		botVars:           botVars,
+		allBotVars:        append([]TemplateVar(nil), botVars...),
+		listBotVars:       deriveListTemplateVars(botVars),
+		numericBotVars:    deriveNumericTemplateVars(botVars),
+		lhsPresets:        lhsPresets,
+		allLHSPresets:     append([]botOption(nil), lhsPresets...),
+		listLHSPresets:    defaultListConditionPresets(),
+		numericLHSPresets: defaultNumericConditionPresets(),
+		onStatus:          onStatus,
+		ctx:               ctx,
+		cancel:            cancel,
+		actLabels:         actLabels,
+		actToID:           actLabelToID,
+		idToAct:           actIDToLabel,
 	}
 	ed.initWidgets(cur)
 	ed.syncRightValueOptions(false)
 	return ed
+}
+
+// SetTypedChoices sets declared-variable-aware list and numeric preset lists for Left Value and its ? helper.
+func (e *botConditionEditor) SetTypedChoices(listPresets, numericPresets []botOption, listVars, numericVars []TemplateVar) {
+	if len(listPresets) > 0 {
+		e.listLHSPresets = append([]botOption(nil), listPresets...)
+	}
+	if len(numericPresets) > 0 {
+		e.numericLHSPresets = append([]botOption(nil), numericPresets...)
+	}
+	if len(listVars) > 0 {
+		e.listBotVars = append([]TemplateVar(nil), listVars...)
+	}
+	if len(numericVars) > 0 {
+		e.numericBotVars = append([]TemplateVar(nil), numericVars...)
+	}
+	if e.opSelect != nil {
+		e.syncOperatorControls(e.opSelect.Selected)
+	}
 }
 
 // Close cancels any in-flight OBS scene discovery call.
@@ -143,27 +176,16 @@ func (e *botConditionEditor) initWidgets(cur config.BotSubActionDef) {
 		e.syncRightValueOptions(false)
 	}
 
-	syncOpControls := func(sel string) {
-		opKey := botOptionKey(botConditionOperatorOptions, sel)
-		if opKey == "empty" || opKey == "not_empty" {
-			e.rhsEntry.Disable()
-		} else {
-			e.rhsEntry.Enable()
-		}
-		if isTextConditionOp(opKey) {
-			e.caseInsensitiveChk.Enable()
-		} else {
-			e.caseInsensitiveChk.Disable()
-		}
-	}
-	e.opSelect.OnChanged = syncOpControls
-	syncOpControls(e.opSelect.Selected)
+	e.lhsHelp = newTemplateHelpMarker(e.win, "bot_vars", "Left Value", e.botVars, e.onStatus, &e.lhsEntry.Entry)
+	lhsRow := container.NewBorder(nil, nil, nil, container.NewCenter(e.lhsHelp), e.lhsEntry)
+
+	e.opSelect.OnChanged = e.syncOperatorControls
+	e.syncOperatorControls(e.opSelect.Selected)
 
 	e.thenBranch = e.buildBranchUI(cur.ThenSubActions)
 	e.elseBranch = e.buildBranchUI(cur.ElseSubActions)
 
-	lhsRow := withBotVarHelpSelectVars(e.win, "Left Value", e.lhsEntry, e.botVars, e.onStatus)
-	rhsHelp := newTemplateHelpMarker(e.win, "bot_vars", "Right Value", e.botVars, e.onStatus, &e.rhsEntry.Entry)
+	rhsHelp := newTemplateHelpMarker(e.win, "bot_vars", "Right Value", e.allBotVars, e.onStatus, &e.rhsEntry.Entry)
 	rhsRow := container.NewBorder(nil, nil, nil, container.NewHBox(e.rhsRefreshBtn, container.NewCenter(rhsHelp)), e.rhsEntry)
 
 	form := widget.NewForm(
@@ -178,6 +200,48 @@ func (e *botConditionEditor) initWidgets(cur config.BotSubActionDef) {
 		widget.NewFormItem("Else Action", e.elseBranch.actionRow),
 	)
 	e.root = container.NewVBox(form)
+}
+
+func (e *botConditionEditor) syncOperatorControls(sel string) {
+	opKey := botOptionKey(botConditionOperatorOptions, sel)
+	if opKey == "empty" || opKey == "not_empty" {
+		e.rhsEntry.Disable()
+	} else {
+		e.rhsEntry.Enable()
+	}
+	if isTextConditionOp(opKey) {
+		e.caseInsensitiveChk.Enable()
+	} else {
+		e.caseInsensitiveChk.Disable()
+	}
+
+	var nextPresets []botOption
+	var nextVars []TemplateVar
+	var placeholder string
+	switch strings.ToLower(strings.TrimSpace(opKey)) {
+	case "list_contains", "in_list", "list_not_contains", "not_in_list":
+		nextPresets = e.listLHSPresets
+		nextVars = e.listBotVars
+		placeholder = "e.g. %session.shouted_out%"
+	case "gt", ">", "gte", ">=", "lt", "<", "lte", "<=":
+		nextPresets = e.numericLHSPresets
+		nextVars = e.numericBotVars
+		placeholder = "e.g. %session.deaths%, %amount%"
+	default:
+		nextPresets = e.allLHSPresets
+		nextVars = e.allBotVars
+		placeholder = "e.g. %obs.scene%, %session.count%, %action.tmp%"
+	}
+
+	e.lhsPresets = nextPresets
+	e.botVars = nextVars
+	if e.lhsEntry != nil {
+		e.lhsEntry.SetPlaceHolder(placeholder)
+		e.lhsEntry.SetOptions(botOptionLabels(nextPresets))
+	}
+	if e.lhsHelp != nil {
+		e.lhsHelp.SetVars(nextVars)
+	}
 }
 
 func (e *botConditionEditor) buildBranchUI(steps []config.BotSubActionDef) *conditionBranchUI {
@@ -295,7 +359,7 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 			})
 		}()
 
-	case isOBSConnectedToken(lhs):
+	case isBooleanConditionToken(lhs):
 		e.rhsRefreshBtn.Hide()
 		e.rhsEntry.SetOptions([]string{"true", "false"})
 		e.rhsHintLbl.SetText("Choose true/false or enter a %value%.")
@@ -423,6 +487,220 @@ func declaredConditionPresets(botCfg config.BotAutomationConfig, action *config.
 	return out
 }
 
+func defaultListConditionPresets() []botOption {
+	return []botOption{
+		{Key: "%rawInput%", Label: "Full Message Input (%rawInput%)"},
+		{Key: "%httpResponse%", Label: "HTTP Response Body (%httpResponse%)"},
+	}
+}
+
+func declaredListConditionPresets(botCfg config.BotAutomationConfig, action *config.BotActionDef) []botOption {
+	return declaredListConditionPresetsWithStore(botCfg, action, nil)
+}
+
+func declaredListConditionPresetsWithStore(botCfg config.BotAutomationConfig, action *config.BotActionDef, store *bot.Store) []botOption {
+	var out []botOption
+	seenGlobal := make(map[string]struct{})
+	seenSession := make(map[string]struct{})
+	for _, dv := range botCfg.Variables {
+		name := strings.TrimSpace(dv.Name)
+		if name == "" {
+			continue
+		}
+		isSession := strings.EqualFold(dv.Scope, "session")
+		if isSession {
+			seenSession[strings.ToLower(name)] = struct{}{}
+		} else {
+			seenGlobal[strings.ToLower(name)] = struct{}{}
+		}
+		kind, _ := effectiveDeclaredVarKind(dv, store)
+		if kind != "list" {
+			continue
+		}
+		if isSession {
+			tok := "%session." + name + "%"
+			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("Session List: %s (%s)", name, tok)})
+		} else {
+			tok := "%global." + name + "%"
+			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("Global List: %s (%s)", name, tok)})
+		}
+	}
+	if store != nil {
+		for _, ve := range store.ListGlobalVars(false) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, ok := seenGlobal[strings.ToLower(name)]; ok {
+				continue
+			}
+			if !strings.EqualFold(ve.Kind, "list") && !config.IsJSONStringArray(ve.Value) {
+				continue
+			}
+			tok := "%global." + name + "%"
+			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("Global List: %s (%s)", name, tok)})
+		}
+		for _, ve := range store.ListGlobalVars(true) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, ok := seenSession[strings.ToLower(name)]; ok {
+				continue
+			}
+			if !strings.EqualFold(ve.Kind, "list") && !config.IsJSONStringArray(ve.Value) {
+				continue
+			}
+			tok := "%session." + name + "%"
+			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("Session List: %s (%s)", name, tok)})
+		}
+	}
+	if action != nil {
+		for _, av := range action.Variables {
+			name := strings.TrimSpace(av.Name)
+			if name == "" {
+				continue
+			}
+			avCopy := av
+			avCopy.Scope = "action"
+			kind, _ := effectiveDeclaredVarKind(avCopy, nil)
+			if kind != "list" {
+				continue
+			}
+			tok := "%action." + name + "%"
+			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("Action List: %s (%s)", name, tok)})
+		}
+	}
+	return append(out, defaultListConditionPresets()...)
+}
+
+func defaultNumericConditionPresets() []botOption {
+	return []botOption{
+		{Key: "%amount%", Label: "Event Amount (%amount%)"},
+		{Key: "%count%", Label: "Item / Viewer Count (%count%)"},
+		{Key: "%months%", Label: "Subscription Months (%months%)"},
+		{Key: "%chatLines%", Label: "Session Chat Lines (%chatLines%)"},
+		{Key: "%loopIndex%", Label: "Loop Index (%loopIndex%)"},
+		{Key: "%loopCount%", Label: "Loop Total (%loopCount%)"},
+		{Key: "%httpStatus%", Label: "HTTP Status Code (%httpStatus%)"},
+	}
+}
+
+func declaredNumericConditionPresets(botCfg config.BotAutomationConfig, action *config.BotActionDef) []botOption {
+	return declaredNumericConditionPresetsWithStore(botCfg, action, nil)
+}
+
+func declaredNumericConditionPresetsWithStore(botCfg config.BotAutomationConfig, action *config.BotActionDef, store *bot.Store) []botOption {
+	var out []botOption
+	seenGlobal := make(map[string]struct{})
+	seenSession := make(map[string]struct{})
+	addVar := func(scopeLabel, prefix, name, kind string) {
+		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "int", "float":
+			tok := prefix + name + "%"
+			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("%s: %s (%s)", scopeLabel, name, tok)})
+		case "list":
+			tok := prefix + name + ".count%"
+			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("%s List Count: %s (%s)", scopeLabel, name, tok)})
+		}
+	}
+	for _, dv := range botCfg.Variables {
+		name := strings.TrimSpace(dv.Name)
+		if name == "" {
+			continue
+		}
+		kind, _ := effectiveDeclaredVarKind(dv, store)
+		if strings.EqualFold(dv.Scope, "session") {
+			seenSession[strings.ToLower(name)] = struct{}{}
+			addVar("Session", "%session.", name, kind)
+		} else {
+			seenGlobal[strings.ToLower(name)] = struct{}{}
+			addVar("Global", "%global.", name, kind)
+		}
+	}
+	if store != nil {
+		for _, ve := range store.ListGlobalVars(false) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, ok := seenGlobal[strings.ToLower(name)]; ok {
+				continue
+			}
+			kind := strings.ToLower(strings.TrimSpace(ve.Kind))
+			if kind == "" && config.IsJSONStringArray(ve.Value) {
+				kind = "list"
+			}
+			addVar("Global", "%global.", name, kind)
+		}
+		for _, ve := range store.ListGlobalVars(true) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, ok := seenSession[strings.ToLower(name)]; ok {
+				continue
+			}
+			kind := strings.ToLower(strings.TrimSpace(ve.Kind))
+			if kind == "" && config.IsJSONStringArray(ve.Value) {
+				kind = "list"
+			}
+			addVar("Session", "%session.", name, kind)
+		}
+	}
+	if action != nil {
+		for _, av := range action.Variables {
+			name := strings.TrimSpace(av.Name)
+			if name == "" {
+				continue
+			}
+			avCopy := av
+			avCopy.Scope = "action"
+			kind, _ := effectiveDeclaredVarKind(avCopy, nil)
+			addVar("Action", "%action.", name, kind)
+		}
+	}
+	return append(out, defaultNumericConditionPresets()...)
+}
+
+func deriveListTemplateVars(botVars []TemplateVar) []TemplateVar {
+	var out []TemplateVar
+	seen := make(map[string]struct{})
+	for _, tv := range botVars {
+		v := strings.ToLower(strings.TrimSpace(tv.Var))
+		d := strings.ToLower(tv.Desc)
+		if strings.Contains(v, "<list>") {
+			continue
+		}
+		if strings.Contains(d, "(list)") || v == "%rawinput%" || v == "%httpresponse%" {
+			if _, dup := seen[v]; !dup {
+				out = append(out, tv)
+				seen[v] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
+func deriveNumericTemplateVars(botVars []TemplateVar) []TemplateVar {
+	numericBuiltIns := map[string]bool{
+		"%amount%": true, "%count%": true, "%unitamount%": true, "%months%": true,
+		"%chatlines%": true, "%loopindex%": true, "%loopcount%": true, "%httpstatus%": true, "%random(1,100)%": true,
+	}
+	var out []TemplateVar
+	for _, tv := range botVars {
+		v := strings.ToLower(strings.TrimSpace(tv.Var))
+		d := strings.ToLower(tv.Desc)
+		if strings.Contains(v, "<") {
+			continue
+		}
+		if strings.Contains(d, "(int)") || strings.Contains(d, "(float)") || strings.HasSuffix(v, ".count%") || numericBuiltIns[v] {
+			out = append(out, tv)
+		}
+	}
+	return out
+}
+
 func isOBSSceneToken(lhs string) bool {
 	switch strings.ToLower(strings.TrimSpace(lhs)) {
 	case "%obs.scene%", "%obsscene%",
@@ -434,9 +712,11 @@ func isOBSSceneToken(lhs string) bool {
 	}
 }
 
-func isOBSConnectedToken(lhs string) bool {
+func isBooleanConditionToken(lhs string) bool {
 	switch strings.ToLower(strings.TrimSpace(lhs)) {
-	case "%obs.connected%", "%obsconnected%":
+	case "%obs.connected%", "%obsconnected%",
+		"%cc.paused%", "%ccpaused%", "%subtitles.paused%", "%subtitlespaused%",
+		"%inputmuted%", "%lookupexists%":
 		return true
 	default:
 		return false

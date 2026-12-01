@@ -246,6 +246,163 @@ func (c *Connector) resolveTwitchUser(ctx context.Context, hctx helixContext, us
 	return "", "", updatedTok, fmt.Errorf("could not resolve Twitch user ID for %q (HTTP %d)", cleanLogin, resp.StatusCode)
 }
 
+func (c *Connector) resolveReadHelixContext(ctx context.Context) (helixContext, error) {
+	c.mu.Lock()
+	primary := c.oauth
+	bot := c.botOAuth
+	httpClient := c.httpClient
+	helixBase := strings.TrimRight(c.helixBaseURL, "/")
+	c.mu.Unlock()
+
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 10 * time.Second}
+	}
+	if helixBase == "" {
+		helixBase = DefaultHelixBaseURL
+	}
+
+	var activeOAuth *OAuthManager
+	switch {
+	case primary != nil && primary.HasToken():
+		activeOAuth = primary
+	case bot != nil && bot.HasToken():
+		activeOAuth = bot
+	default:
+		return helixContext{}, errors.New("twitch OAuth not connected")
+	}
+
+	token, err := activeOAuth.GetValidAccessToken(ctx)
+	if err != nil || token == "" {
+		return helixContext{}, fmt.Errorf("twitch access token error: %w", err)
+	}
+	clientID := activeOAuth.ClientID()
+	if clientID == "" {
+		clientID = DefaultTwitchClientID
+	}
+	return helixContext{
+		httpClient: httpClient,
+		helixBase:  helixBase,
+		clientID:   clientID,
+		token:      token,
+		oauth:      activeOAuth,
+	}, nil
+}
+
+func (c *Connector) storeUserLookupCache(key string, entry userLookupCacheEntry, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.userLookupCache == nil {
+		c.userLookupCache = make(map[string]userLookupCacheEntry)
+	}
+	if len(c.userLookupCache) >= maxUserLookupCacheEntries {
+		for k, v := range c.userLookupCache {
+			if !now.Before(v.expiresAt) {
+				delete(c.userLookupCache, k)
+			}
+		}
+		if len(c.userLookupCache) >= maxUserLookupCacheEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range c.userLookupCache {
+				if oldestKey == "" || v.expiresAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.userLookupCache, oldestKey)
+			}
+		}
+	}
+	c.userLookupCache[key] = entry
+}
+
+// LookupUser queries Helix GET /users?login=... (with an in-memory TTL cache for hits and misses)
+// to check whether a Twitch username exists and return its normalized profile metadata.
+func (c *Connector) LookupUser(ctx context.Context, login string) (UserInfo, bool, error) {
+	cleanLogin := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(login), "@")))
+	if cleanLogin == "" {
+		return UserInfo{}, false, nil
+	}
+
+	now := time.Now()
+	c.mu.Lock()
+	foundTTL := c.userLookupFoundTTL
+	missingTTL := c.userLookupMissingTTL
+	if entry, ok := c.userLookupCache[cleanLogin]; ok && now.Before(entry.expiresAt) {
+		c.mu.Unlock()
+		return entry.info, entry.exists, nil
+	}
+	c.mu.Unlock()
+
+	if foundTTL <= 0 {
+		foundTTL = DefaultUserLookupFoundTTL
+	}
+	if missingTTL <= 0 {
+		missingTTL = DefaultUserLookupMissingTTL
+	}
+
+	hctx, err := c.resolveReadHelixContext(ctx)
+	if err != nil {
+		return UserInfo{}, false, err
+	}
+
+	uURL := fmt.Sprintf("%s/users?login=%s", hctx.helixBase, url.QueryEscape(cleanLogin))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, uURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
+	if err != nil {
+		return UserInfo{}, false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusBadRequest {
+		c.storeUserLookupCache(cleanLogin, userLookupCacheEntry{exists: false, expiresAt: time.Now().Add(missingTTL)}, time.Now())
+		return UserInfo{}, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return UserInfo{}, false, fmt.Errorf("twitch user lookup for %q failed (HTTP %d): %s", cleanLogin, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var uResp struct {
+		Data []struct {
+			ID          string `json:"id"`
+			Login       string `json:"login"`
+			DisplayName string `json:"display_name"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&uResp); err != nil {
+		return UserInfo{}, false, fmt.Errorf("decode twitch user lookup response: %w", err)
+	}
+	if len(uResp.Data) == 0 || strings.TrimSpace(uResp.Data[0].ID) == "" {
+		c.storeUserLookupCache(cleanLogin, userLookupCacheEntry{exists: false, expiresAt: time.Now().Add(missingTTL)}, time.Now())
+		return UserInfo{}, false, nil
+	}
+
+	resLogin := strings.TrimSpace(uResp.Data[0].Login)
+	if resLogin == "" {
+		resLogin = cleanLogin
+	}
+	resDisplay := strings.TrimSpace(uResp.Data[0].DisplayName)
+	if resDisplay == "" {
+		resDisplay = resLogin
+	}
+	info := UserInfo{
+		ID:          strings.TrimSpace(uResp.Data[0].ID),
+		Login:       resLogin,
+		DisplayName: resDisplay,
+	}
+	c.storeUserLookupCache(cleanLogin, userLookupCacheEntry{info: info, exists: true, expiresAt: time.Now().Add(foundTTL)}, time.Now())
+	return info, true, nil
+}
+
 // SendChatMessage sends a Twitch chat message via Helix POST /chat/messages (preferring bot account if connected).
 func (c *Connector) SendChatMessage(ctx context.Context, text string) error {
 	return c.SendChatMessageAs(ctx, text, "", "")
