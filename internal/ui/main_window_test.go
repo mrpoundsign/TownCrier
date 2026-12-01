@@ -150,15 +150,15 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 		}
 	}()
 
-	// Settings sub-tabs initially have 10 items: General, OBS & Overlays, Plugins, TTS & Hardware, Twitch, YouTube, TikTok, Kick, Rules & Safety, Event Logs
-	if len(mw.settingsTab.subTabs.Items) != 10 {
-		t.Fatalf("expected 10 settings sub-tabs initially, got %d", len(mw.settingsTab.subTabs.Items))
+	// Settings sub-tabs initially have 11 items: General, Audio & Devices, Text-to-Speech, Rules & Safety, OBS & Overlays, Logs & Backups, Plugins, Twitch, YouTube, TikTok, Kick
+	if len(mw.settingsTab.subTabs.Items) != 11 {
+		t.Fatalf("expected 11 settings sub-tabs initially, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 
 	// Disable YouTube in Settings
 	mw.settingsTab.youtubeCheck.SetChecked(false)
-	if len(mw.settingsTab.subTabs.Items) != 9 {
-		t.Fatalf("expected 9 settings sub-tabs after disabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 10 {
+		t.Fatalf("expected 10 settings sub-tabs after disabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if mw.youtubeStatusDot.Visible() {
 		t.Error("expected youtubeStatusDot to be hidden when YouTube service is disabled")
@@ -169,8 +169,8 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 
 	// Re-enable YouTube in Settings
 	mw.settingsTab.youtubeCheck.SetChecked(true)
-	if len(mw.settingsTab.subTabs.Items) != 10 {
-		t.Fatalf("expected 10 settings sub-tabs after re-enabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 11 {
+		t.Fatalf("expected 11 settings sub-tabs after re-enabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if !mw.youtubeStatusDot.Visible() {
 		t.Error("expected youtubeStatusDot to be visible when YouTube service is enabled")
@@ -181,8 +181,8 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 
 	// Disable TikTok in Settings
 	mw.settingsTab.tiktokCheck.SetChecked(false)
-	if len(mw.settingsTab.subTabs.Items) != 9 {
-		t.Fatalf("expected 9 settings sub-tabs after disabling TikTok, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 10 {
+		t.Fatalf("expected 10 settings sub-tabs after disabling TikTok, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if mw.tiktokStatusDot.Visible() {
 		t.Error("expected tiktokStatusDot to be hidden when TikTok service is disabled")
@@ -190,8 +190,8 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 
 	// Disable Kick in Settings
 	mw.settingsTab.kickCheck.SetChecked(false)
-	if len(mw.settingsTab.subTabs.Items) != 8 {
-		t.Fatalf("expected 8 settings sub-tabs after disabling Kick, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 9 {
+		t.Fatalf("expected 9 settings sub-tabs after disabling Kick, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if mw.kickStatusDot.Visible() {
 		t.Error("expected kickStatusDot to be hidden when Kick service is disabled")

@@ -751,32 +751,15 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	}
 
 	// --- Shared Offline Speech Recognition (Microphone, Silero VAD & Whisper) ---
-	v.vsMicDeviceSelect = widget.NewSelect([]string{"Default Microphone"}, func(selected string) {
-		if v.initializing {
-			return
-		}
-		v.mu.Lock()
-		devHex := v.micDeviceMap[selected]
-		v.mu.Unlock()
+	v.vsMicDeviceSelect = nil
+	v.vsMicRefreshBtn = nil
 
-		v.updateConfig(func(c *config.Config) {
-			c.Audio.MicDeviceName = selected
-			c.Audio.MicDeviceID = devHex
-		})
-		if v.micDeviceSelect != nil && v.micDeviceSelect.Selected != selected {
-			prevInit := v.initializing
-			v.initializing = true
-			v.micDeviceSelect.SetSelected(selected)
-			v.initializing = prevInit
-		}
-		v.setStatus("✓ Active microphone input: " + selected)
+	v.sttMicSourceLbl = widget.NewLabel("Default Microphone (Shared Microphone Input)")
+	v.sttMicSourceLbl.Truncation = fyne.TextTruncateEllipsis
+	sttChangeMicBtn := widget.NewButton("Change in Audio & Devices →", func() {
+		v.openAudioDevicesTab(0)
 	})
-
-	v.vsMicRefreshBtn = widget.NewButtonWithIcon("Refresh", theme.ViewRefreshIcon(), func() {
-		v.refreshCaptureDeviceList()
-		v.setStatus("Microphone input list refreshed.")
-	})
-	v.refreshCaptureDeviceList()
+	sttChangeMicBtn.Importance = widget.LowImportance
 
 	v.vsMicLevelBar = NewLevelMeter()
 
@@ -951,6 +934,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		v.updateConfig(func(c *config.Config) {
 			c.VoiceDetection.SetWakeSoundEnabled(checked)
 		})
+		v.refreshAudioSourceStrips()
 		if checked {
 			v.setStatus("✓ Wake-word activation beep enabled.")
 		} else {
@@ -962,7 +946,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	v.vdWakeSoundCheck.SetChecked(cfg.VoiceDetection.EffectiveWakeSoundEnabled())
 	v.initializing = prevInitSound
 
-	vdWakeTestBtn := widget.NewButton("Test", func() {
+	vdWakeTestBtn := widget.NewButtonWithIcon("Test", theme.MediaPlayIcon(), func() {
 		if v.session == nil {
 			return
 		}
@@ -970,6 +954,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 			_ = v.session.PlayWakeWordChime()
 		}()
 	})
+	v.vdWakeTestBtn = vdWakeTestBtn
 
 	v.vdResponseVoiceLabel = widget.NewLabel(formatVoiceResponseSummary(cfg.VoiceDetection.ResponseVoiceID, cfg.VoiceDetection.ResponseSpeed))
 	v.vdResponseVoiceLabel.Truncation = fyne.TextTruncateEllipsis
@@ -1094,30 +1079,50 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	v.vdConsumersLabel.Wrapping = fyne.TextWrapWord
 
 	sttCard := NewSectionCard(
-		"Voice Detection (Microphone, Silero VAD & Whisper GPU / iGPU / CPU)",
-		"100% local speech-to-text shared by Voice Subtitles and Bot Voice Commands (Vulkan GPU / iGPU / CPU)",
+		"Whisper Speech Recognition Engine",
+		"100% local speech-to-text shared by Subtitles and Bot Voice Commands (Vulkan GPU / iGPU / CPU)",
 		container.NewVBox(
-			NewSubsectionHeader("Microphone & Engine"),
-			makeRow("Microphone Input:", container.NewBorder(nil, nil, nil, v.vsMicRefreshBtn, v.vsMicDeviceSelect)),
-			makeRow("Live Mic & Engine:", container.NewBorder(nil, nil, nil, newStatusIndicatorRow(v.vsSTTStatusDot, v.vsSTTStatusLabel), v.vsMicLevelBar)),
+			NewSubsectionHeader("Microphone Signal & Engine"),
+			makeRow("Shared Microphone:", container.NewBorder(nil, nil, nil, sttChangeMicBtn, container.NewThemeOverride(v.sttMicSourceLbl, &mutedTextTheme{}))),
+			makeRow("Live Signal & Engine:", container.NewBorder(nil, nil, nil, newStatusIndicatorRow(v.vsSTTStatusDot, v.vsSTTStatusLabel), v.vsMicLevelBar)),
 			NewSubsectionHeader("Offline Whisper Model & Performance"),
 			makeRow("Offline Whisper Model:", v.vsModelSelect),
 			container.NewBorder(nil, nil, nil, v.vsDownloadModelBtn, v.vsModelStatusLabel),
 			makeRow("Compute Device:", container.NewBorder(nil, nil, nil, v.vsComputeRefreshBtn, v.vsComputeDeviceSelect)),
 			makeRow("CPU Helper Threads:", v.vsThreadsSelect),
 			makeRow("Phrase End Pause:", v.vsSilenceSelect),
+			widget.NewSeparator(),
+			v.vdConsumersLabel,
+		),
+	)
+
+	v.wakeBeepSummaryLbl = widget.NewLabel("On")
+	v.wakeBeepSummaryLbl.Truncation = fyne.TextTruncateEllipsis
+	editWakeBeepBtn := widget.NewButton("Edit in Sounds & Alerts →", func() {
+		v.openAudioDevicesTab(2)
+	})
+	editWakeBeepBtn.Importance = widget.LowImportance
+
+	v.speechWakeCard = NewSectionCard(
+		"Wake Word & Bot Voice Commands",
+		"Hands-free activation phrase, response voice, and confirmation beep (active even when Subtitles overlay is off)",
+		container.NewVBox(
 			makeRow("Wake Word (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(vdWakeApplyBtn, vdWakeClearBtn), v.vdWakeWordEntry)),
 			makeRow("Wake Armed Window:", v.vdWakeWindowSelect),
-			makeRow("Wake Beep:", container.NewBorder(nil, nil, nil, vdWakeTestBtn, v.vdWakeSoundCheck)),
 			makeRow("Response Voice:", container.NewBorder(nil, nil, nil, container.NewHBox(vdRespChooseBtn, vdRespClearBtn), v.vdResponseVoiceLabel)),
-			makeRow("Last Heard by Whisper:", v.vdLastHeardLabel),
-			widget.NewSeparator(),
-			widget.NewLabelWithStyle("Spoken Languages (Microphone Input)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			makeRow("Wake Beep:", container.NewBorder(nil, nil, nil, editWakeBeepBtn, container.NewThemeOverride(v.wakeBeepSummaryLbl, &mutedTextTheme{}))),
+		),
+	)
+
+	v.speechLangCard = NewSectionCard(
+		"Spoken Languages & Recent Transcript",
+		"Languages Whisper listens for on your microphone plus latest live recognition preview",
+		container.NewVBox(
 			spokenDesc,
 			makeRow("Add Spoken Language:", container.NewBorder(nil, nil, nil, v.vsAddSpokenBtn, v.vsSpokenAddSelect)),
 			v.vsSpokenListBox,
-			widget.NewSeparator(),
-			v.vdConsumersLabel,
+			NewSubsectionHeader("Diagnostics"),
+			makeRow("Last Heard by Whisper:", v.vdLastHeardLabel),
 		),
 	)
 
@@ -1125,6 +1130,19 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	v.refreshVoiceDetectionSummary()
 	v.SyncSTTStatus(false, false, "")
 	return sttCard
+}
+
+func (v *SettingsView) buildSpeechRecognitionTab() fyne.CanvasObject {
+	if v.voiceDetectionCard == nil {
+		v.voiceDetectionCard = v.buildVoiceDetectionCard()
+	}
+	v.speechRecPanel = newPagedSectionPanel([]panelSection{
+		{Label: "Whisper Engine", Target: v.voiceDetectionCard},
+		{Label: "Wake Word & Commands", Target: v.speechWakeCard},
+		{Label: "Languages & Last Heard", Target: v.speechLangCard},
+	})
+	v.syncVoiceSubtitlesPageVisibility()
+	return v.speechRecPanel.Root()
 }
 
 func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
@@ -1269,19 +1287,8 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	})
 	v.vsOpenTranslationTabBtn.Importance = widget.LowImportance
 
-	v.vsOpenVoiceDetectionBtn = widget.NewButtonWithIcon("Voice Detection (STT) →", theme.SettingsIcon(), func() {
-		if v.subTabs != nil && v.voiceSubtitlesTabItem != nil {
-			v.SyncPlatformTabVisibility()
-			v.subTabs.Select(v.voiceSubtitlesTabItem)
-			if v.voiceSubtitlesPanel != nil && v.voiceDetectionCard != nil {
-				for i, sec := range v.voiceSubtitlesPanel.sections {
-					if sec.Target == v.voiceDetectionCard {
-						v.voiceSubtitlesPanel.ScrollTo(i)
-						break
-					}
-				}
-			}
-		}
+	v.vsOpenVoiceDetectionBtn = widget.NewButtonWithIcon("Speech Recognition (Whisper STT) →", theme.SettingsIcon(), func() {
+		v.openSpeechRecognitionTab(0)
 	})
 	v.vsOpenVoiceDetectionBtn.Importance = widget.LowImportance
 
@@ -1291,7 +1298,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		container.NewVBox(
 			makeRow("Select Language:", container.NewBorder(nil, nil, nil, v.vsAddTargetBtn, v.vsTargetAddSelect)),
 			v.vsTargetListBox,
-			container.NewHBox(v.vsOpenTranslationTabBtn),
+			container.NewHBox(v.vsOpenTranslationTabBtn, v.vsOpenVoiceDetectionBtn),
 		),
 	)
 
@@ -1608,7 +1615,6 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 
 	v.voiceSubtitlesPanel = newPagedSectionPanel([]panelSection{
 		{Label: "Display & Preview", Target: v.vsDisplayPage},
-		{Label: "Voice Detection (STT)", Target: v.voiceDetectionCard},
 		{Label: "OBS Mute Sync", Target: v.vsOBSMuteCard},
 	})
 	return v.voiceSubtitlesPanel.Root()
@@ -1629,12 +1635,18 @@ func (v *SettingsView) syncVoiceSubtitlesPageVisibility() {
 			v.vsOBSMuteCard.Hide()
 		}
 	}
-	if v.voiceDetectionCard != nil {
-		if v.voiceDetectionEnabled {
-			v.voiceDetectionCard.Show()
-		} else {
-			v.voiceDetectionCard.Hide()
+	for _, card := range []*SectionCard{v.voiceDetectionCard, v.speechWakeCard, v.speechLangCard} {
+		if card == nil {
+			continue
 		}
+		if v.voiceDetectionEnabled {
+			card.Show()
+		} else {
+			card.Hide()
+		}
+	}
+	if v.speechRecPanel != nil {
+		v.speechRecPanel.SyncVisibility()
 	}
 	if v.voiceSubtitlesPanel != nil {
 		v.voiceSubtitlesPanel.SyncVisibility()

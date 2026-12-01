@@ -869,8 +869,12 @@ func (v *SettingsView) panelForSettingsTab(item *container.TabItem) *sectionedPa
 		return v.generalPanel
 	case v.logsTabItem:
 		return v.logsPanel
+	case v.audioDevicesTabItem:
+		return v.audioDevicesPanel
 	case v.ttsTabItem:
 		return v.ttsPanel
+	case v.speechRecTabItem:
+		return v.speechRecPanel
 	case v.rulesTabItem:
 		return v.rulesPanel
 	case v.voiceSubtitlesTabItem:
@@ -999,14 +1003,14 @@ func (v *SettingsView) isSettingsCardHidden(card *SectionCard) bool {
 	if !card.Visible() {
 		return true
 	}
-	if card == v.voiceDetectionCard && !v.voiceDetectionEnabled {
+	if (card == v.voiceDetectionCard || card == v.speechWakeCard || card == v.speechLangCard) && !v.voiceDetectionEnabled {
 		return true
 	}
-	if (card == v.chatTranslationLangCard || card == v.chatTranslationChimeCard) && !v.translationEnabled {
+	if card == v.chatTranslationLangCard && !v.translationEnabled {
 		return true
 	}
 	if !v.ttsEnabled {
-		if card == v.globalVoiceCard || card == v.audioCard || card == v.ttsOutputModeCard || card == v.micGateCard {
+		if card == v.globalVoiceCard || card == v.ttsOutputModeCard || card == v.micGateCard {
 			return true
 		}
 		if v.twitchTab != nil && (card == v.twitchTab.rulesCard || card == v.twitchTab.settingsCard || card == v.twitchTab.notifsCard || card == v.twitchTab.overridesCard) {
@@ -1247,8 +1251,16 @@ func settingsSearchAliases(section, subsection, setting string) string {
 	addIf("stream deck", "elgato poundcontrol plugin integration")
 	addIf("poundcontrol", "watch wear os stream deck integration")
 	addIf("microphone gate", "mic ducking threshold release auto duck")
-	addIf("whisper", "stt speech to text voice detection cc subtitles")
-	addIf("wake word", "voice command trigger stt")
+	addIf("microphone input", "mic input shared audio capture device level meter")
+	addIf("audio output device", "speaker playback wasapi virtual cable headset output")
+	addIf("sounds & alert", "chime alert beep notification wake offline sound wav mp3")
+	addIf("offline / auto-afk fallback", "alert sound chime fallback")
+	addIf("wake word activation beep", "wake beep chirp voice command chime")
+	addIf("chat translation notification chime", "translation chime sound cue")
+	addIf("ignored-mention alert", "mention alert chime")
+	addIf("whisper", "stt speech to text speech recognition cc subtitles")
+	addIf("wake word", "voice command trigger stt speech recognition")
+	addIf("subtitles", "cc captions closed captions obs overlay")
 	addIf("bad words", "profanity swear filter safety")
 	addIf("zalgo", "unicode glitches spam")
 	addIf("ascii", "braille art spam")

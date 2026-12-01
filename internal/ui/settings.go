@@ -134,14 +134,18 @@ type SettingsView struct {
 	generalTabItem            *container.TabItem
 	obsTabItem                *container.TabItem
 	pluginsTabItem            *container.TabItem
+	audioDevicesTabItem       *container.TabItem
 	ttsTabItem                *container.TabItem
+	speechRecTabItem          *container.TabItem
 	translationTabItem        *container.TabItem
 	voiceSubtitlesTabItem     *container.TabItem
 	rulesTabItem              *container.TabItem
 	logsTabItem               *container.TabItem
 	generalPanel              *sectionedPanel
 	obsPanel                  *sectionedPanel
+	audioDevicesPanel         *sectionedPanel
 	ttsPanel                  *sectionedPanel
+	speechRecPanel            *sectionedPanel
 	voiceSubtitlesPanel       *sectionedPanel
 	translationPanel          *sectionedPanel
 	rulesPanel                *sectionedPanel
@@ -336,8 +340,21 @@ type SettingsView struct {
 	translationChimeClearBtn          *widget.Button
 	translationChimeTestBtn           *widget.Button
 	globalVoiceCard                   *SectionCard
+	audioInputCard                    *SectionCard
 	audioCard                         *SectionCard
+	soundsAlertsCard                  *SectionCard
 	micGateCard                       *SectionCard
+	audioInputMicBar                  *LevelMeter
+	audioInputMicStatus               *widget.Label
+	audioInputConsumersBox            *fyne.Container
+	ttsOutputDeviceLbl                *widget.Label
+	ttsMicGateSummaryLbl              *widget.Label
+	ttsOfflineChimeLbl                *widget.Label
+	micGateSourceLbl                  *widget.Label
+	sttMicSourceLbl                   *widget.Label
+	wakeBeepSummaryLbl                *widget.Label
+	translationChimeSummaryLbl        *widget.Label
+	rulesMentionSoundSummaryLbl       *widget.Label
 	presetSelect                      *widget.Select
 	gpuCheck                          *widget.Check
 	threadsSlider                     *widget.Slider
@@ -418,8 +435,11 @@ type SettingsView struct {
 	vdWakeWordEntry         *ScrollPassEntry
 	vdWakeWindowSelect      *widget.Select
 	vdWakeSoundCheck        *widget.Check
+	vdWakeTestBtn           *widget.Button
 	vdResponseVoiceLabel    *widget.Label
 	vdLastHeardLabel        *widget.Label
+	speechWakeCard          *SectionCard
+	speechLangCard          *SectionCard
 	vsSpokenAddSelect       *widget.Select
 	vsAddSpokenBtn          *widget.Button
 	vsSpokenListBox         *fyne.Container
@@ -710,14 +730,20 @@ func (v *SettingsView) SyncPlatformTabVisibility() {
 	items := []*container.TabItem{
 		v.generalTabItem,
 	}
+	if v.audioDevicesTabItem != nil {
+		items = append(items, v.audioDevicesTabItem)
+	}
 	if v.ttsEnabled && v.ttsTabItem != nil {
 		items = append(items, v.ttsTabItem)
 	}
+	if v.voiceDetectionEnabled && v.speechRecTabItem != nil {
+		items = append(items, v.speechRecTabItem)
+	}
+	if v.voiceSubtitlesEnabled && v.voiceSubtitlesTabItem != nil {
+		items = append(items, v.voiceSubtitlesTabItem)
+	}
 	if v.ttsEnabled && v.rulesTabItem != nil {
 		items = append(items, v.rulesTabItem)
-	}
-	if (v.voiceSubtitlesEnabled || v.voiceDetectionEnabled) && v.voiceSubtitlesTabItem != nil {
-		items = append(items, v.voiceSubtitlesTabItem)
 	}
 	if (v.translationEnabled || v.voiceSubtitlesEnabled) && v.translationTabItem != nil {
 		items = append(items, v.translationTabItem)
@@ -735,6 +761,7 @@ func (v *SettingsView) SyncPlatformTabVisibility() {
 	v.syncVoiceSubtitlesPageVisibility()
 	v.syncLogsPageVisibility()
 	v.refreshWSStatusLabel()
+	v.refreshAudioSourceStrips()
 
 	addIfVisible := func(platform string, item *container.TabItem) {
 		if item == nil {
@@ -755,6 +782,124 @@ func (v *SettingsView) SyncPlatformTabVisibility() {
 	v.rebuildSettingsSidebar()
 	v.applySelectedSettingsTab(v.subTabs.Selected())
 	v.RefreshGeneralSummary()
+}
+
+func (v *SettingsView) openAudioDevicesTab(subIdx int) {
+	if v.subTabs == nil || v.audioDevicesTabItem == nil {
+		return
+	}
+	v.subTabs.Select(v.audioDevicesTabItem)
+	if v.audioDevicesPanel != nil && subIdx >= 0 {
+		v.audioDevicesPanel.ScrollTo(subIdx)
+	}
+}
+
+func (v *SettingsView) openSpeechRecognitionTab(subIdx int) {
+	if v.subTabs == nil || v.speechRecTabItem == nil {
+		return
+	}
+	v.SyncPlatformTabVisibility()
+	v.subTabs.Select(v.speechRecTabItem)
+	if v.speechRecPanel != nil && subIdx >= 0 {
+		v.speechRecPanel.ScrollTo(subIdx)
+	}
+}
+
+func (v *SettingsView) refreshAudioSourceStrips() {
+	if v == nil {
+		return
+	}
+	cfg := v.currentConfig()
+	if cfg == nil {
+		return
+	}
+	micName := strings.TrimSpace(cfg.Audio.MicDeviceName)
+	if micName == "" {
+		micName = "Default Microphone"
+	}
+	outName := strings.TrimSpace(cfg.Audio.DeviceName)
+	if outName == "" {
+		outName = "Default Audio Device"
+	}
+
+	if v.ttsOutputDeviceLbl != nil {
+		v.ttsOutputDeviceLbl.SetText(outName)
+	}
+	if v.micGateSourceLbl != nil {
+		v.micGateSourceLbl.SetText(micName + " (Shared Microphone Input)")
+	}
+	if v.sttMicSourceLbl != nil {
+		v.sttMicSourceLbl.SetText(micName + " (Shared Microphone Input)")
+	}
+
+	initThresh := cfg.Audio.MicThresholdDB
+	if initThresh == 0 {
+		initThresh = config.DefaultMicThresholdDB
+	}
+	duckPct := int(math.Round(float64(cfg.Audio.MicDuckLevel) * 100))
+	if duckPct <= 0 || duckPct > 100 {
+		duckPct = 20
+	}
+	micGateSummary := "Off (Disabled)"
+	switch config.NormalizeMicGateMode(cfg.Audio.MicGateMode) {
+	case config.MicGateModeDuck:
+		micGateSummary = fmt.Sprintf("Duck TTS to %d%% below %.0f dB", duckPct, initThresh)
+	case config.MicGateModePause:
+		micGateSummary = fmt.Sprintf("Pause speech above %.0f dB", initThresh)
+	}
+	if v.ttsMicGateSummaryLbl != nil {
+		v.ttsMicGateSummaryLbl.SetText(micGateSummary)
+	}
+
+	describeSound := func(enabled bool, customPath, builtinName string) string {
+		if !enabled {
+			return "Off"
+		}
+		clean := strings.TrimSpace(customPath)
+		if clean == "" {
+			return "On — " + builtinName
+		}
+		return "On — " + filepath.Base(clean)
+	}
+	if v.ttsOfflineChimeLbl != nil {
+		v.ttsOfflineChimeLbl.SetText(describeSound(cfg.TTS.PlayAlertWhenDisabled, cfg.TTS.AlertSoundPath, "Built-in harmonic chime"))
+	}
+	if v.wakeBeepSummaryLbl != nil {
+		v.wakeBeepSummaryLbl.SetText(describeSound(cfg.VoiceDetection.EffectiveWakeSoundEnabled(), "", "Built-in activation beep"))
+	}
+	if v.translationChimeSummaryLbl != nil {
+		v.translationChimeSummaryLbl.SetText(describeSound(cfg.Translation.PlayChimeBeforeSpeak, cfg.Translation.ChimeSoundPath, "Built-in 3-note chime"))
+	}
+	if v.rulesMentionSoundSummaryLbl != nil {
+		if config.NormalizeIgnoreMentionsMode(cfg.GlobalChatRules.IgnoreMentionsMode) == config.IgnoreMentionsOff {
+			v.rulesMentionSoundSummaryLbl.SetText("Inactive (select an ignore mode above)")
+		} else {
+			v.rulesMentionSoundSummaryLbl.SetText(describeSound(cfg.GlobalChatRules.PlayAlertOnIgnoredMention, "", "Built-in alert chime"))
+		}
+	}
+
+	if v.audioInputConsumersBox != nil {
+		gateActive := config.NormalizeMicGateMode(cfg.Audio.MicGateMode) != config.MicGateModeOff
+		gateTone := badgeSlate
+		if gateActive {
+			gateTone = badgeEmerald
+		}
+		sttTone := badgeSlate
+		if cfg.EffectiveVoiceDetectionEnabled() {
+			sttTone = badgeEmerald
+		}
+		subTone := badgeSlate
+		if cfg.EffectiveVoiceSubtitlesEnabled() {
+			subTone = badgeEmerald
+		}
+		v.audioInputConsumersBox.Objects = []fyne.CanvasObject{
+			NewBadgePill("Mic Ducking Gate", gateTone),
+			NewBadgePill("Speech Recognition (Whisper)", sttTone),
+			NewBadgePill("Live Subtitles", subTone),
+			NewBadgePill("Bot Voice Commands", sttTone),
+		}
+		v.audioInputConsumersBox.Refresh()
+	}
 }
 
 type mountedPluginSettingsTab struct {
@@ -930,13 +1075,6 @@ func (v *SettingsView) SyncTTSState(enabled bool) {
 				v.ttsOutputModeCard.Hide()
 			}
 		}
-		if v.audioCard != nil {
-			if enabled {
-				v.audioCard.Show()
-			} else {
-				v.audioCard.Hide()
-			}
-		}
 		if v.micGateCard != nil {
 			if enabled {
 				v.micGateCard.Show()
@@ -1047,9 +1185,11 @@ func (v *SettingsView) wirePanelBreadcrumbCallbacks() {
 	panels := []*sectionedPanel{
 		v.generalPanel,
 		v.logsPanel,
+		v.audioDevicesPanel,
 		v.ttsPanel,
-		v.rulesPanel,
+		v.speechRecPanel,
 		v.voiceSubtitlesPanel,
+		v.rulesPanel,
 		v.translationPanel,
 		v.obsPanel,
 	}
@@ -1414,7 +1554,6 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	if !v.ttsEnabled {
 		v.ttsOutputModeCard.Hide()
 		v.globalVoiceCard.Hide()
-		v.audioCard.Hide()
 		v.micGateCard.Hide()
 	}
 
@@ -1437,8 +1576,8 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	})
 
 	v.ttsPanel = newPagedSectionPanel([]panelSection{
-		{Label: "Voice & Output", Target: container.NewVBox(v.globalVoiceCard, newPaddingBox(0, 4, 0, 0, v.audioCard), newPaddingBox(0, 4, 0, 0, v.ttsOutputModeCard))},
-		{Label: "Microphone Gate", Target: v.micGateCard},
+		{Label: "Voice & Output Mode", Target: container.NewVBox(v.globalVoiceCard, newPaddingBox(0, 4, 0, 0, v.ttsOutputModeCard))},
+		{Label: "Mic Gate", Target: v.micGateCard},
 		{Label: "Performance & Impact", Target: ttsHardwareCard},
 		{Label: "Model Packs & Tuning", Target: ttsPacksCard},
 	})
@@ -1474,11 +1613,20 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	v.pluginsTab = NewPluginsTabView(v.window, v.session, v.setStatus)
 	v.pluginsTab.SetOnOpenTab(v.onPluginOpenTab)
 	v.pluginsTabItem = container.NewTabItemWithIcon("Plugins", resTabPlugins, v.pluginsTab.Build())
-	v.ttsTabItem = container.NewTabItemWithIcon("TTS & Audio", theme.VolumeUpIcon(), ttsTabContent)
-	v.voiceSubtitlesTabItem = container.NewTabItemWithIcon("Voice & Subtitles", resTabVoiceSubtitles, v.buildVoiceSubtitlesTab())
+	v.ttsTabItem = container.NewTabItemWithIcon("Text-to-Speech", theme.VolumeUpIcon(), ttsTabContent)
 	v.translationTabItem = container.NewTabItemWithIcon("Translation", resTabTranslation, v.buildTranslationTab())
+	v.speechRecTabItem = container.NewTabItemWithIcon("Speech Recognition", resTabSpeechRec, v.buildSpeechRecognitionTab())
+	v.voiceSubtitlesTabItem = container.NewTabItemWithIcon("Subtitles", resTabVoiceSubtitles, v.buildVoiceSubtitlesTab())
 	v.rulesTabItem = container.NewTabItemWithIcon("Rules & Safety", resTabRulesSafety, rulesTabContent)
 	v.logsTabItem = container.NewTabItemWithIcon("Logs & Backups", resTabLogStorage, logsTabContent)
+
+	v.soundsAlertsCard = v.buildSoundsAlertsCard()
+	v.audioDevicesPanel = newPagedSectionPanel([]panelSection{
+		{Label: "Input", Target: v.audioInputCard},
+		{Label: "Output", Target: v.audioCard},
+		{Label: "Sounds & Alerts", Target: v.soundsAlertsCard},
+	})
+	v.audioDevicesTabItem = container.NewTabItemWithIcon("Audio & Devices", resTabAudioDevices, v.audioDevicesPanel.Root())
 
 	if v.twitchTab != nil {
 		v.twitchSettingsItem = container.NewTabItemWithIcon("Twitch", resPlatformTwitch, v.twitchTab.Build())
@@ -1494,7 +1642,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	}
 
 	v.wirePanelBreadcrumbCallbacks()
-	v.subTabs = newSettingsTabModel(v.generalTabItem, v.ttsTabItem, v.rulesTabItem, v.logsTabItem)
+	v.subTabs = newSettingsTabModel(v.generalTabItem, v.audioDevicesTabItem, v.ttsTabItem, v.rulesTabItem, v.logsTabItem)
 	sidebarRoot := v.buildSettingsSidebarRoot()
 	if v.session != nil && v.session.PluginManager() != nil && v.pluginSubUnsub == nil {
 		v.pluginSubUnsub = v.session.PluginManager().SubscribeStatusChange(func() {
@@ -1550,13 +1698,6 @@ func (v *SettingsView) buildFeaturesCard() *SectionCard {
 				v.globalVoiceCard.Show()
 			} else {
 				v.globalVoiceCard.Hide()
-			}
-		}
-		if v.audioCard != nil {
-			if checked {
-				v.audioCard.Show()
-			} else {
-				v.audioCard.Hide()
 			}
 		}
 		if v.micGateCard != nil {
@@ -1972,6 +2113,7 @@ func (v *SettingsView) buildTTSOutputModeCard() *SectionCard {
 		v.updateConfig(func(c *config.Config) {
 			c.TTS.PlayAlertWhenDisabled = checked
 		})
+		v.refreshAudioSourceStrips()
 	})
 	v.playAlertCheck.SetChecked(cfg.TTS.PlayAlertWhenDisabled)
 
@@ -2021,6 +2163,7 @@ func (v *SettingsView) buildTTSOutputModeCard() *SectionCard {
 		v.updateConfig(func(c *config.Config) {
 			c.TTS.AlertSoundPath = trimmed
 		})
+		v.refreshAudioSourceStrips()
 	}
 
 	testBtn := widget.NewButtonWithIcon("Test", theme.MediaPlayIcon(), func() {
@@ -2046,13 +2189,28 @@ func (v *SettingsView) buildTTSOutputModeCard() *SectionCard {
 	})
 	v.alertTestBtn = testBtn
 
-	alertHintLbl := widget.NewLabel("Leave blank for the built-in harmonic chime, or browse for a custom .wav / .mp3 file.")
-	alertHintLbl.Wrapping = fyne.TextWrapWord
+	v.ttsOutputDeviceLbl = widget.NewLabel("Default Audio Device")
+	v.ttsOutputDeviceLbl.Truncation = fyne.TextTruncateEllipsis
+	changeOutputBtn := widget.NewButton("Change in Audio & Devices →", func() {
+		v.openAudioDevicesTab(1)
+	})
+	changeOutputBtn.Importance = widget.LowImportance
 
-	alertFileRow := container.NewVBox(
-		NewFormRow(136, "Alert Sound:", container.NewBorder(nil, nil, nil, container.NewHBox(browseBtn, clearBtn, testBtn), alertEntry)),
-		container.NewThemeOverride(alertHintLbl, &mutedTextTheme{}),
-	)
+	v.ttsMicGateSummaryLbl = widget.NewLabel("Off (Disabled)")
+	v.ttsMicGateSummaryLbl.Truncation = fyne.TextTruncateEllipsis
+	openMicGateBtn := widget.NewButton("Open Mic Gate →", func() {
+		if v.ttsPanel != nil {
+			v.ttsPanel.ScrollTo(1)
+		}
+	})
+	openMicGateBtn.Importance = widget.LowImportance
+
+	v.ttsOfflineChimeLbl = widget.NewLabel("Off")
+	v.ttsOfflineChimeLbl.Truncation = fyne.TextTruncateEllipsis
+	editOfflineChimeBtn := widget.NewButton("Edit in Sounds & Alerts →", func() {
+		v.openAudioDevicesTab(2)
+	})
+	editOfflineChimeBtn.Importance = widget.LowImportance
 
 	cardContent := container.NewVBox(
 		NewSubsectionHeader("Output Behavior"),
@@ -2060,10 +2218,11 @@ func (v *SettingsView) buildTTSOutputModeCard() *SectionCard {
 			modeRow,
 			container.NewThemeOverride(descLabel, &mutedTextTheme{}),
 		)),
-		NewSubsectionHeader("Offline Chime Fallback"),
+		NewSubsectionHeader("Audio Routing & Chime"),
 		NewSubgroupBox(container.NewVBox(
-			v.playAlertCheck,
-			alertFileRow,
+			NewFormRow(136, "Output Device:", container.NewBorder(nil, nil, nil, changeOutputBtn, container.NewThemeOverride(v.ttsOutputDeviceLbl, &mutedTextTheme{}))),
+			NewFormRow(136, "Mic Gate:", container.NewBorder(nil, nil, nil, openMicGateBtn, container.NewThemeOverride(v.ttsMicGateSummaryLbl, &mutedTextTheme{}))),
+			NewFormRow(136, "Offline Chime:", container.NewBorder(nil, nil, nil, editOfflineChimeBtn, container.NewThemeOverride(v.ttsOfflineChimeLbl, &mutedTextTheme{}))),
 		)),
 	)
 
@@ -3814,6 +3973,7 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 			c.Audio.DeviceName = selected
 			c.Audio.DeviceID = devHex
 		})
+		v.refreshAudioSourceStrips()
 
 		if v.player != nil {
 			go func() {
@@ -3835,7 +3995,29 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 	})
 	v.deviceRefreshBtn = refreshBtn
 
-	deviceRow := NewFormRow(136, "Output Device:", container.NewBorder(nil, nil, nil, refreshBtn, v.deviceSelect))
+	testOutputBtn := widget.NewButtonWithIcon("Test Output", theme.MediaPlayIcon(), func() {
+		go func() {
+			var err error
+			if v.session != nil {
+				err = v.session.PlayAlertSound(true)
+			} else if v.player != nil {
+				cache := audio.NewAlertSoundCache()
+				samples, rate, loadErr := cache.Resolve("")
+				if loadErr != nil {
+					err = loadErr
+				} else {
+					err = v.player.Play(samples, rate)
+				}
+			}
+			if err != nil {
+				v.setStatus("⚠️ Audio output test failed: " + err.Error())
+			} else {
+				v.setStatus("🔊 Played test chime on active audio output.")
+			}
+		}()
+	})
+
+	deviceRow := NewFormRow(136, "Output Device:", container.NewBorder(nil, nil, nil, container.NewHBox(refreshBtn, testOutputBtn), v.deviceSelect))
 
 	// --- Microphone VAD Gate & Ducking Controls ---
 	v.micGateModeSelect = widget.NewSelect(MicGateModeOptions, func(selected string) {
@@ -3848,6 +4030,7 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 		})
 		v.syncMicGateEnablement(mode)
 		v.updateMicGateStatusText(audio.MinCaptureDBFS, false)
+		v.refreshAudioSourceStrips()
 		v.setStatus("Microphone VAD Gate mode set to: " + selected)
 	})
 	v.micGateModeSelect.SetSelected(FormatMicGateModeLabel(v.cfg.Audio.MicGateMode))
@@ -3864,12 +4047,8 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 			c.Audio.MicDeviceName = selected
 			c.Audio.MicDeviceID = devHex
 		})
-		if v.vsMicDeviceSelect != nil && v.vsMicDeviceSelect.Selected != selected {
-			v.initializing = true
-			v.vsMicDeviceSelect.SetSelected(selected)
-			v.initializing = false
-		}
-		v.setStatus("Active microphone input: " + selected)
+		v.refreshAudioSourceStrips()
+		v.setStatus("✓ Active shared microphone input: " + selected)
 	})
 	v.refreshCaptureDeviceList()
 
@@ -3895,6 +4074,7 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 		v.updateConfig(func(c *config.Config) {
 			c.Audio.MicThresholdDB = float32(val)
 		})
+		v.refreshAudioSourceStrips()
 	}
 
 	initDuckPct := int(math.Round(float64(v.cfg.Audio.MicDuckLevel) * 100))
@@ -3914,6 +4094,7 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 		v.updateConfig(func(c *config.Config) {
 			c.Audio.MicDuckLevel = float32(pct) / 100.0
 		})
+		v.refreshAudioSourceStrips()
 	}
 
 	initRelMs := v.cfg.Audio.MicReleaseMs
@@ -3936,48 +4117,63 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 	}
 
 	v.micLevelBar = NewLevelMeter()
+	v.audioInputMicBar = NewLevelMeter()
+	v.audioInputMicStatus = widget.NewLabel("Listening")
+	v.audioInputConsumersBox = container.NewHBox()
 
 	v.micGateStatusLabel = widget.NewLabel("")
 	v.updateMicGateStatusText(audio.MinCaptureDBFS, false)
 	v.syncMicGateEnablement(v.cfg.Audio.MicGateMode)
 
-	micModeRow := container.NewBorder(nil, nil, widget.NewLabel("Mic VAD Gate Mode:"), nil, v.micGateModeSelect)
-	micDeviceRow := container.NewBorder(nil, nil, widget.NewLabel("Microphone Input:"), micRefreshBtn, v.micDeviceSelect)
-	micThreshRow := container.NewBorder(nil, nil, widget.NewLabel("Voice Threshold:"), v.micThresholdLabel, v.micThresholdSlider)
-	micDuckRow := container.NewBorder(nil, nil, widget.NewLabel("Ducked TTS Volume:"), v.micDuckLabel, v.micDuckSlider)
-	micReleaseRow := container.NewBorder(nil, nil, widget.NewLabel("Release Hold Delay:"), v.micReleaseLabel, v.micReleaseSlider)
-	micMeterRow := container.NewBorder(nil, nil, widget.NewLabel("Live Mic Level:"), v.micGateStatusLabel, v.micLevelBar)
+	v.audioInputCard = NewSectionCard(
+		"Microphone Input",
+		"Single shared WASAPI microphone used by Mic Gate, Speech Recognition, Live Subtitles, and Bot Voice Commands",
+		NewSubgroupBox(container.NewVBox(
+			NewFormRow(136, "Microphone Input:", container.NewBorder(nil, nil, nil, micRefreshBtn, v.micDeviceSelect)),
+			NewFormRow(136, "Live Mic Level:", container.NewBorder(nil, nil, nil, v.audioInputMicStatus, v.audioInputMicBar)),
+			NewFormRow(136, "Active Consumers:", v.audioInputConsumersBox),
+		)),
+	)
 
-	micSummaryTxt := "Off"
-	switch config.NormalizeMicGateMode(v.cfg.Audio.MicGateMode) {
-	case config.MicGateModeDuck:
-		micSummaryTxt = fmt.Sprintf("Duck TTS to %d%% below %.0f dB", initDuckPct, initThresh)
-	case config.MicGateModePause:
-		micSummaryTxt = fmt.Sprintf("Pause speech above %.0f dB", initThresh)
-	}
-	micSummaryLbl := widget.NewLabel(micSummaryTxt)
-	micGateJumpBtn := widget.NewButton("Open Microphone Gate →", func() {
-		if v.ttsPanel != nil {
-			v.ttsPanel.ScrollTo(1)
-		}
-	})
-	micGateJumpBtn.Importance = widget.LowImportance
-	micQuickRow := NewFormRow(136, "Microphone Gate:", container.NewBorder(nil, nil, nil, micGateJumpBtn, container.NewThemeOverride(micSummaryLbl, &mutedTextTheme{})))
+	outputConsumers := container.NewHBox(
+		NewBadgePill("TTS Speech", badgeEmerald),
+		NewBadgePill("Alert Chimes", badgeSky),
+		NewBadgePill("Wake Beep", badgeSky),
+		NewBadgePill("Translation Chime", badgeSky),
+	)
+	masterVolLbl := widget.NewLabel("Controlled by the Vol slider in the top header bar.")
+	masterVolLbl.Wrapping = fyne.TextWrapWord
 
 	playbackCard := NewSectionCard(
 		"Audio Output Device",
-		"WASAPI playback target for speakers, headset, or OBS virtual cable",
-		container.NewVBox(
+		"Single shared WASAPI playback target for TTS speech, chimes, wake beeps, and alerts",
+		NewSubgroupBox(container.NewVBox(
 			deviceRow,
-			micQuickRow,
-		),
+			NewFormRow(136, "Active Consumers:", outputConsumers),
+			NewFormRow(136, "Master Volume:", container.NewThemeOverride(masterVolLbl, &mutedTextTheme{})),
+		)),
 	)
+
+	v.micGateSourceLbl = widget.NewLabel("Default Microphone (Shared Microphone Input)")
+	v.micGateSourceLbl.Truncation = fyne.TextTruncateEllipsis
+	changeMicBtn := widget.NewButton("Change in Audio & Devices →", func() {
+		v.openAudioDevicesTab(0)
+	})
+	changeMicBtn.Importance = widget.LowImportance
+
+	micSourceRow := NewFormRow(146, "Shared Microphone:", container.NewBorder(nil, nil, nil, changeMicBtn, container.NewThemeOverride(v.micGateSourceLbl, &mutedTextTheme{})))
+	micModeRow := NewFormRow(146, "Mic VAD Gate Mode:", v.micGateModeSelect)
+	micThreshRow := NewFormRow(146, "Voice Threshold:", container.NewBorder(nil, nil, nil, v.micThresholdLabel, v.micThresholdSlider))
+	micDuckRow := NewFormRow(146, "Ducked TTS Volume:", container.NewBorder(nil, nil, nil, v.micDuckLabel, v.micDuckSlider))
+	micReleaseRow := NewFormRow(146, "Release Hold Delay:", container.NewBorder(nil, nil, nil, v.micReleaseLabel, v.micReleaseSlider))
+	micMeterRow := NewFormRow(146, "Calibration Meter:", container.NewBorder(nil, nil, nil, v.micGateStatusLabel, v.micLevelBar))
+
 	micGateCard := NewSectionCard(
 		"Microphone Voice Activity Gate & Ducking",
 		"Automatically duck or pause TTS speech while you speak into your microphone",
 		NewSubgroupBox(container.NewVBox(
+			micSourceRow,
 			micModeRow,
-			micDeviceRow,
 			micThreshRow,
 			micDuckRow,
 			micReleaseRow,
@@ -3986,6 +4182,71 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 	)
 
 	return playbackCard, micGateCard
+}
+
+func (v *SettingsView) buildSoundsAlertsCard() *SectionCard {
+	var sections []fyne.CanvasObject
+
+	// 1. Offline / Auto-AFK Fallback Chime
+	if v.playAlertCheck != nil && v.alertSoundEntry != nil {
+		alertHintLbl := widget.NewLabel("Leave blank for the built-in harmonic chime, or browse for a custom .wav / .mp3 file.")
+		alertHintLbl.Wrapping = fyne.TextWrapWord
+		sections = append(sections,
+			NewSubsectionHeader("Offline / Auto-AFK Fallback Chime"),
+			NewSubgroupBox(container.NewVBox(
+				v.playAlertCheck,
+				NewFormRow(136, "Sound File:", container.NewBorder(nil, nil, nil, container.NewHBox(v.alertBrowseBtn, v.alertClearBtn, v.alertTestBtn), v.alertSoundEntry)),
+				container.NewThemeOverride(alertHintLbl, &mutedTextTheme{}),
+			)),
+		)
+	}
+
+	// 2. Wake Word Activation Beep
+	if v.vdWakeSoundCheck != nil {
+		wakeDesc := widget.NewLabel("Short confirmation chirp played through your active Audio Output when the Wake Word arms voice commands.")
+		wakeDesc.Wrapping = fyne.TextWrapWord
+		sections = append(sections,
+			NewSubsectionHeader("Wake Word Activation Beep"),
+			NewSubgroupBox(container.NewVBox(
+				container.NewBorder(nil, nil, nil, v.vdWakeTestBtn, v.vdWakeSoundCheck),
+				container.NewThemeOverride(wakeDesc, &mutedTextTheme{}),
+			)),
+		)
+	}
+
+	// 3. Chat Translation Notification Chime
+	if v.translationChimeCheck != nil && v.translationChimeEntry != nil {
+		chimeBtns := container.NewHBox(v.translationChimeBrowseBtn, v.translationChimeClearBtn, v.translationChimeTestBtn)
+		transDesc := widget.NewLabel("Audio cue played immediately before a translated foreign chat message is spoken aloud.")
+		transDesc.Wrapping = fyne.TextWrapWord
+		sections = append(sections,
+			NewSubsectionHeader("Chat Translation Notification Chime"),
+			NewSubgroupBox(container.NewVBox(
+				v.translationChimeCheck,
+				NewFormRow(136, "Sound File:", container.NewBorder(nil, nil, nil, chimeBtns, v.translationChimeEntry)),
+				container.NewThemeOverride(transDesc, &mutedTextTheme{}),
+			)),
+		)
+	}
+
+	// 4. Ignored-Mention Alert Sound
+	if v.rulesPlayAlertIgnoredMentionCheck != nil {
+		mentionDesc := widget.NewLabel("Plays a soft alert cue instead of speaking when Rules & Safety → Chat Rules filters out an @mention.")
+		mentionDesc.Wrapping = fyne.TextWrapWord
+		sections = append(sections,
+			NewSubsectionHeader("Ignored-Mention Alert Sound"),
+			NewSubgroupBox(container.NewVBox(
+				v.rulesPlayAlertIgnoredMentionCheck,
+				container.NewThemeOverride(mentionDesc, &mutedTextTheme{}),
+			)),
+		)
+	}
+
+	return NewSectionCard(
+		"Sounds & Alert Chimes",
+		"Canonical home for every non-speech audio cue routed through your Audio Output Device",
+		container.NewVBox(sections...),
+	)
 }
 
 // Display labels for Microphone VAD Gate modes in the Settings UI.
@@ -4029,13 +4290,6 @@ func ParseMicGateModeLabel(label string) string {
 func (v *SettingsView) syncMicGateEnablement(mode string) {
 	norm := config.NormalizeMicGateMode(mode)
 	activeMode := norm == config.MicGateModeDuck || norm == config.MicGateModePause
-	if v.micDeviceSelect != nil {
-		if activeMode {
-			v.micDeviceSelect.Enable()
-		} else {
-			v.micDeviceSelect.Disable()
-		}
-	}
 	if v.micThresholdSlider != nil {
 		if activeMode {
 			v.micThresholdSlider.Enable()
@@ -4098,6 +4352,13 @@ func (v *SettingsView) syncMicGateControlsFromConfig() {
 }
 
 func (v *SettingsView) updateMicGateStatusText(levelDB float32, active bool) {
+	if v.audioInputMicStatus != nil {
+		if active || levelDB > audio.MinCaptureDBFS+3 {
+			v.audioInputMicStatus.SetText(fmt.Sprintf("%.0f dB • Active", levelDB))
+		} else {
+			v.audioInputMicStatus.SetText(fmt.Sprintf("%.0f dB • Listening", levelDB))
+		}
+	}
 	if v.micGateStatusLabel == nil {
 		return
 	}
@@ -4149,6 +4410,9 @@ func (v *SettingsView) SyncMicLevel(levelDB float32, active bool) {
 		}
 		if v.micLevelBar != nil {
 			v.micLevelBar.SetValue(norm)
+		}
+		if v.audioInputMicBar != nil {
+			v.audioInputMicBar.SetValue(norm)
 		}
 		if v.vsMicLevelBar != nil {
 			v.vsMicLevelBar.SetValue(norm)
@@ -4208,6 +4472,7 @@ func (v *SettingsView) refreshCaptureDeviceList() {
 		v.vsMicDeviceSelect.SetSelected(selected)
 	}
 	v.initializing = prevInit
+	v.refreshAudioSourceStrips()
 }
 
 func (v *SettingsView) refreshDeviceList() {
@@ -4258,6 +4523,7 @@ func (v *SettingsView) refreshDeviceList() {
 		}
 		v.deviceSelect.SetSelected(selected)
 	}
+	v.refreshAudioSourceStrips()
 }
 
 func (v *SettingsView) buildDisplayCard() *SectionCard {
@@ -5881,6 +6147,7 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 			c.GlobalChatRules.PlayAlertOnIgnoredMention = b
 		})
 		v.refreshPlatformOverrides()
+		v.refreshAudioSourceStrips()
 	})
 	playAlertIgnoredCheck.SetChecked(v.cfg.GlobalChatRules.PlayAlertOnIgnoredMention)
 	v.rulesPlayAlertIgnoredMentionCheck = playAlertIgnoredCheck
@@ -6009,7 +6276,18 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 	mentionHintLbl := widget.NewLabel("Reads all @ mentions and replies normally. Choose an ignore mode above to reveal broadcaster exception and chime controls.")
 	mentionHintLbl.Wrapping = fyne.TextWrapWord
 
-	mentionSubBox := indentLeft(250, container.NewGridWithColumns(2, allowBroadcasterCheck, playAlertIgnoredCheck))
+	v.rulesMentionSoundSummaryLbl = widget.NewLabel("Off")
+	v.rulesMentionSoundSummaryLbl.Truncation = fyne.TextTruncateEllipsis
+	editMentionSoundBtn := widget.NewButton("Edit in Sounds & Alerts →", func() {
+		v.openAudioDevicesTab(2)
+	})
+	editMentionSoundBtn.Importance = widget.LowImportance
+	mentionSoundRow := NewFormRow(156, "Ignored-Mention Sound:", container.NewBorder(nil, nil, nil, editMentionSoundBtn, container.NewThemeOverride(v.rulesMentionSoundSummaryLbl, &mutedTextTheme{})))
+
+	mentionSubBox := indentLeft(250, container.NewVBox(
+		allowBroadcasterCheck,
+		mentionSoundRow,
+	))
 	mentionHintWrap := indentLeft(250, container.NewThemeOverride(mentionHintLbl, &mutedTextTheme{}))
 	v.rulesMentionSubBox = mentionSubBox
 	v.rulesMentionHintWrap = mentionHintWrap
@@ -6026,6 +6304,7 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 			mentionSubBox.Hide()
 			mentionHintWrap.Show()
 		}
+		v.refreshAudioSourceStrips()
 	}
 	syncMentionVisibility(v.cfg.GlobalChatRules.IgnoreMentionsMode)
 	mentionsModeSelect.OnChanged = func(s string) {
@@ -7244,6 +7523,13 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 
 	ignoreAddRow := container.NewBorder(nil, nil, nil, v.translationIgnoreAddBtn, v.translationIgnoreEntry)
 
+	v.translationChimeSummaryLbl = widget.NewLabel("Off")
+	v.translationChimeSummaryLbl.Truncation = fyne.TextTruncateEllipsis
+	editTransChimeBtn := widget.NewButton("Edit in Sounds & Alerts →", func() {
+		v.openAudioDevicesTab(2)
+	})
+	editTransChimeBtn.Importance = widget.LowImportance
+
 	v.chatTranslationLangCard = NewSectionCard(
 		"Incoming Chat Translation (Target Language & Detection)",
 		"Choose your chat target language and foreign-message detection sensitivity",
@@ -7251,6 +7537,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 			detectDesc,
 			makeFieldRow("Chat Target Language:", v.translationTargetSelect),
 			makeFieldRow("Detection Sensitivity:", v.translationConfSelect),
+			makeFieldRow("Translation Chime:", container.NewBorder(nil, nil, nil, editTransChimeBtn, container.NewThemeOverride(v.translationChimeSummaryLbl, &mutedTextTheme{}))),
 			NewSubsectionHeader("Ignored Phrases (Never Translate)"),
 			container.NewThemeOverride(ignoreDesc, &mutedTextTheme{}),
 			ignoreAddRow,
@@ -7259,7 +7546,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 		),
 	)
 
-	// --- Translation Notification Chime Card ---
+	// --- Translation Notification Chime Controls (mounted in Audio & Devices -> Sounds & Alerts) ---
 	v.translationChimeCheck = widget.NewCheck("Play 3-note notification chime before speaking translated messages", func(checked bool) {
 		if v.initializing {
 			return
@@ -7267,11 +7554,12 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 		v.updateConfig(func(c *config.Config) {
 			c.Translation.PlayChimeBeforeSpeak = checked
 		})
+		v.refreshAudioSourceStrips()
 	})
 	v.translationChimeCheck.SetChecked(cfg.Translation.PlayChimeBeforeSpeak)
 
 	chimeEntry := NewScrollPassEntry()
-	chimeEntry.SetPlaceHolder("Built-in 3-note ascending chime (or select a custom .wav / .mp3 file)")
+	chimeEntry.SetPlaceHolder("Built-in 3-note ascending chime")
 	chimeEntry.SetText(cfg.Translation.ChimeSoundPath)
 	chimeEntry.OnChanged = func(text string) {
 		if v.initializing {
@@ -7281,6 +7569,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 		v.updateConfig(func(c *config.Config) {
 			c.Translation.ChimeSoundPath = trimmed
 		})
+		v.refreshAudioSourceStrips()
 	}
 	v.translationChimeEntry = chimeEntry
 
@@ -7333,16 +7622,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 	v.translationChimeTestBtn = chimeTestBtn
 
 	chimeBtns := container.NewHBox(chimeBrowseBtn, chimeClearBtn, chimeTestBtn)
-	chimeFileRow := container.NewBorder(nil, nil, widget.NewLabel("Translation Sound:"), chimeBtns, chimeEntry)
-
-	v.chatTranslationChimeCard = NewSectionCard(
-		"Chat Translation Notification Sound",
-		"Audio cue played immediately before a translated foreign chat message is read aloud",
-		container.NewVBox(
-			v.translationChimeCheck,
-			chimeFileRow,
-		),
-	)
+	_ = chimeBtns
 
 	// --- Multi-Provider Routing Mode & Reorderable Node List ---
 	v.translationRoutingSelect = widget.NewSelect(TranslationRoutingOptions, func(selected string) {
@@ -7790,7 +8070,6 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 	v.translationPanel = newPagedSectionPanel([]panelSection{
 		{Label: "Providers & Cache", Target: providerCard},
 		{Label: "Target Language", Target: v.chatTranslationLangCard},
-		{Label: "Translation Chime", Target: v.chatTranslationChimeCard},
 	})
 	return container.NewStack(v.translationPanel.Root(), v.translationTooltipLayer)
 }

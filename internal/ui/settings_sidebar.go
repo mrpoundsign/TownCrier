@@ -157,7 +157,7 @@ func (r *settingsSidebarRow) MouseOut() {
 
 func (r *settingsSidebarRow) MinSize() fyne.Size {
 	r.ExtendBaseWidget(r)
-	return fyne.NewSize(settingsSidebarWidth-18, 34)
+	return fyne.NewSize(settingsSidebarWidth-18, 30)
 }
 
 func (r *settingsSidebarRow) CreateRenderer() fyne.WidgetRenderer {
@@ -354,7 +354,8 @@ func (v *SettingsView) buildSettingsSidebarRoot() fyne.CanvasObject {
 
 const (
 	sidebarGroupGeneral = iota
-	sidebarGroupSpeech
+	sidebarGroupAudioSpeech
+	sidebarGroupChatRules
 	sidebarGroupPlatforms
 	sidebarGroupIntegrations
 	sidebarGroupPlugins
@@ -362,8 +363,10 @@ const (
 
 func (v *SettingsView) classifySettingsSidebarItem(item *container.TabItem) int {
 	switch item {
-	case v.ttsTabItem, v.rulesTabItem, v.voiceSubtitlesTabItem, v.translationTabItem:
-		return sidebarGroupSpeech
+	case v.audioDevicesTabItem, v.ttsTabItem, v.speechRecTabItem, v.voiceSubtitlesTabItem:
+		return sidebarGroupAudioSpeech
+	case v.rulesTabItem, v.translationTabItem:
+		return sidebarGroupChatRules
 	case v.twitchSettingsItem, v.youtubeSettingsItem, v.tiktokSettingsItem, v.kickSettingsItem:
 		return sidebarGroupPlatforms
 	case v.obsTabItem, v.pluginsTabItem:
@@ -379,8 +382,10 @@ func (v *SettingsView) classifySettingsSidebarItem(item *container.TabItem) int 
 
 func (v *SettingsView) sidebarGroupName(item *container.TabItem) string {
 	switch v.classifySettingsSidebarItem(item) {
-	case sidebarGroupSpeech:
-		return "Speech & Chat"
+	case sidebarGroupAudioSpeech:
+		return "Audio & Speech"
+	case sidebarGroupChatRules:
+		return "Chat & Rules"
 	case sidebarGroupPlatforms:
 		return "Platforms"
 	case sidebarGroupIntegrations:
@@ -396,13 +401,13 @@ func newSettingsSidebarEyebrow(title string) fyne.CanvasObject {
 	lbl := canvas.NewText(strings.ToUpper(title), colorSkySoft)
 	lbl.TextStyle = fyne.TextStyle{Bold: true}
 	lbl.TextSize = 10.5
-	return newPaddingBox(10, 4, 4, 2, lbl)
+	return newPaddingBox(8, 2, 4, 1, lbl)
 }
 
 func newSettingsSidebarDivider() fyne.CanvasObject {
 	line := canvas.NewRectangle(colorCardHeaderSep)
 	line.SetMinSize(fyne.NewSize(1, 1))
-	return newPaddingBox(8, 6, 8, 6, line)
+	return newPaddingBox(8, 3, 8, 3, line)
 }
 
 func (v *SettingsView) rebuildSettingsSidebar() {
@@ -410,14 +415,16 @@ func (v *SettingsView) rebuildSettingsSidebar() {
 		return
 	}
 
-	var generalItems, speechItems, platformItems, integrationItems, pluginItems []*container.TabItem
+	var generalItems, audioSpeechItems, chatRulesItems, platformItems, integrationItems, pluginItems []*container.TabItem
 	for _, item := range v.subTabs.Items {
 		if item == nil {
 			continue
 		}
 		switch v.classifySettingsSidebarItem(item) {
-		case sidebarGroupSpeech:
-			speechItems = append(speechItems, item)
+		case sidebarGroupAudioSpeech:
+			audioSpeechItems = append(audioSpeechItems, item)
+		case sidebarGroupChatRules:
+			chatRulesItems = append(chatRulesItems, item)
 		case sidebarGroupPlatforms:
 			platformItems = append(platformItems, item)
 		case sidebarGroupIntegrations:
@@ -455,7 +462,8 @@ func (v *SettingsView) rebuildSettingsSidebar() {
 	}
 
 	appendGroup("General", generalItems)
-	appendGroup("Speech & Chat", speechItems)
+	appendGroup("Audio & Speech", audioSpeechItems)
+	appendGroup("Chat & Rules", chatRulesItems)
 	appendGroup("Platforms", platformItems)
 	appendGroup("Integrations", integrationItems)
 	appendGroup("Plugin Settings", pluginItems)
