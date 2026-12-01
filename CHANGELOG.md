@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## v0.4.1 — 2026-12-01
 
 ### Added
 - **Bot Automation: `Lookup User` Platform Action**:
@@ -33,6 +33,9 @@
 - **Bot Typed Variable, List Accessor & Condition Selectors**:
   - Auto-promoted misclassified JSON-array bot variables to `list` on config load and normalization.
   - Fixed the **Set Variable** editor top-to-bottom layout, restricted **For Each** `List Source` and **Set Variable** editors to typed variable selectors (locking variable types against accidental changes), added human-readable list accessors (`.join`, `.count`, `.first`, `.last`) and typed token lists in the variable helper modal, and added `true` / `false` suggestions for `%lookupExists%` in **If / Else**.
+- **Bot Chat Command Trigger Width & Compact Voice Command Wake Badge**:
+  - Replaced the fixed `82` px trigger column in **Bot → Commands & Voice → Chat Commands** with a dynamic minimum-width column (`minWidthLayout`) so longer triggers (such as `!addstreamer`) never overlap the command name while keeping rows aligned.
+  - Replaced the full comma-separated wake keyword list on each **Whisper Voice Commands** row with a compact **Requires Wake Word** badge.
 
 ---
 
