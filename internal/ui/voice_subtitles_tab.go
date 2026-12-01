@@ -13,6 +13,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -1199,7 +1200,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 				}
 				v.setStatus("✓ Removed display language: " + translate.LanguageName(langCode))
 			})
-			rmBtn.Importance = widget.MediumImportance
+			rmBtn.Importance = widget.LowImportance
 			if len(cur.TargetLanguages) <= 1 {
 				rmBtn.Disable()
 			}
@@ -1216,10 +1217,22 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 				newPaddingBox(4, 0, 2, 0, container.NewCenter(rankTxt)),
 				langBadge,
 			)
-			row := NewBorderRowCard(left, container.NewThemeOverride(rmBtn, &dangerButtonTheme{}), nameLbl)
+			row := NewBorderRowCard(left, rmBtn, nameLbl)
 			v.vsTargetListBox.Add(row)
 		}
 		v.vsTargetListBox.Refresh()
+
+		if v.vsTargetAddSelect != nil {
+			selCode := ParseTranslationTargetLangOption(v.vsTargetAddSelect.Selected)
+			if selCode == "" || slices.Contains(cur.TargetLanguages, selCode) {
+				for _, opt := range v.vsTargetAddSelect.Options {
+					if optCode := ParseTranslationTargetLangOption(opt); optCode != "" && !slices.Contains(cur.TargetLanguages, optCode) {
+						v.vsTargetAddSelect.SetSelected(opt)
+						break
+					}
+				}
+			}
+		}
 	}
 
 	v.vsAddTargetBtn = widget.NewButtonWithIcon("Add Language", theme.ContentAddIcon(), func() {
@@ -1245,7 +1258,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		}
 		v.setStatus("✓ Added OBS display language: " + translate.LanguageName(code))
 	})
-	v.vsAddTargetBtn.Importance = widget.MediumImportance
+	v.vsAddTargetBtn.Importance = widget.HighImportance
 	v.vsRefreshTargetList()
 
 	v.vsOpenTranslationTabBtn = widget.NewButtonWithIcon("Shared Translation Providers →", theme.SettingsIcon(), func() {
@@ -1254,22 +1267,23 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 			v.subTabs.Select(v.translationTabItem)
 		}
 	})
-	v.vsOpenTranslationTabBtn.Importance = widget.MediumImportance
+	v.vsOpenTranslationTabBtn.Importance = widget.LowImportance
 
-	v.vsOpenVoiceDetectionBtn = widget.NewButtonWithIcon("Microphone & Whisper Model →", theme.SettingsIcon(), func() {
-		if v.subTabs != nil && v.generalTabItem != nil {
-			v.subTabs.Select(v.generalTabItem)
-			if v.generalPanel != nil && v.voiceDetectionCard != nil {
-				for i, sec := range v.generalPanel.sections {
+	v.vsOpenVoiceDetectionBtn = widget.NewButtonWithIcon("Voice Detection (STT) →", theme.SettingsIcon(), func() {
+		if v.subTabs != nil && v.voiceSubtitlesTabItem != nil {
+			v.SyncPlatformTabVisibility()
+			v.subTabs.Select(v.voiceSubtitlesTabItem)
+			if v.voiceSubtitlesPanel != nil && v.voiceDetectionCard != nil {
+				for i, sec := range v.voiceSubtitlesPanel.sections {
 					if sec.Target == v.voiceDetectionCard {
-						v.generalPanel.ScrollTo(i)
+						v.voiceSubtitlesPanel.ScrollTo(i)
 						break
 					}
 				}
 			}
 		}
 	})
-	v.vsOpenVoiceDetectionBtn.Importance = widget.MediumImportance
+	v.vsOpenVoiceDetectionBtn.Importance = widget.LowImportance
 
 	targetsCard := NewSectionCard(
 		"OBS Display Languages (Configured Target List)",
@@ -1277,7 +1291,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		container.NewVBox(
 			makeRow("Select Language:", container.NewBorder(nil, nil, nil, v.vsAddTargetBtn, v.vsTargetAddSelect)),
 			v.vsTargetListBox,
-			container.NewHBox(v.vsOpenTranslationTabBtn, v.vsOpenVoiceDetectionBtn),
+			container.NewHBox(v.vsOpenTranslationTabBtn),
 		),
 	)
 
@@ -1379,7 +1393,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 			}
 		}
 	})
-	openOBSOverlaysBtn.Importance = widget.MediumImportance
+	openOBSOverlaysBtn.Importance = widget.LowImportance
 
 	v.vsClearSubtitleBtn = widget.NewButtonWithIcon("Clear Active Subtitle", theme.ContentClearIcon(), func() {
 		if v.session != nil {
@@ -1387,6 +1401,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		}
 		v.setStatus("✓ Cleared active OBS voice subtitle.")
 	})
+	v.vsClearSubtitleBtn.Importance = widget.LowImportance
 
 	v.vsTestPhraseEntry = NewScrollPassEntry()
 	v.vsTestPhraseEntry.SetPlaceHolder("Enter a spoken or mixed-language phrase to test multi-language OBS subtitles...")
@@ -1451,11 +1466,15 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		}(phrase)
 	})
 
+	v.vsTestSubtitleBtn.Importance = widget.HighImportance
+
 	layoutGrid := container.NewGridWithColumns(2,
 		NewFormRow(84, "Position:", v.vsOverlayPosSelect),
 		newPaddingBox(20, 0, 0, 0, NewFormRow(54, "Align:", v.vsOverlayAlignSelect)),
 		NewFormRow(84, "Auto-Fade:", v.vsOverlayFadeSelect),
 		newPaddingBox(20, 0, 0, 0, NewFormRow(54, "Scale:", v.vsOverlayScaleSelect)),
+		NewFormRow(84, "Provisional:", v.vsPartialModeSelect),
+		layout.NewSpacer(),
 	)
 
 	stageBg := canvas.NewRectangle(colorInputWell)
@@ -1473,7 +1492,6 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		container.NewVBox(
 			NewSubsectionHeader("Caption Layout & Behavior"),
 			layoutGrid,
-			NewFormRow(84, "Provisional:", v.vsPartialModeSelect),
 			NewSubsectionHeader("Live Subtitle Test & Preview (Spoken Highlighted)"),
 			NewFormRow(84, "Test Phrase:", container.NewBorder(nil, nil, nil, container.NewHBox(v.vsTestSubtitleBtn, v.vsClearSubtitleBtn), v.vsTestPhraseEntry)),
 			previewStage,
@@ -1581,11 +1599,46 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	v.refreshOBSMuteSourceOptions(false)
 	v.refreshOBSMuteSyncStatus()
 
+	v.vsDisplayPage = container.NewVBox(targetsCard, overlayCard)
+	v.vsOBSMuteCard = obsMuteCard
+	if v.voiceDetectionCard == nil {
+		v.voiceDetectionCard = v.buildVoiceDetectionCard()
+	}
+	v.syncVoiceSubtitlesPageVisibility()
+
 	v.voiceSubtitlesPanel = newPagedSectionPanel([]panelSection{
-		{Label: "Display & Preview", Target: container.NewVBox(targetsCard, overlayCard)},
-		{Label: "OBS Mute Sync", Target: obsMuteCard},
+		{Label: "Display & Preview", Target: v.vsDisplayPage},
+		{Label: "Voice Detection (STT)", Target: v.voiceDetectionCard},
+		{Label: "OBS Mute Sync", Target: v.vsOBSMuteCard},
 	})
 	return v.voiceSubtitlesPanel.Root()
+}
+
+func (v *SettingsView) syncVoiceSubtitlesPageVisibility() {
+	if v.vsDisplayPage != nil {
+		if v.voiceSubtitlesEnabled {
+			v.vsDisplayPage.Show()
+		} else {
+			v.vsDisplayPage.Hide()
+		}
+	}
+	if v.vsOBSMuteCard != nil {
+		if v.voiceSubtitlesEnabled {
+			v.vsOBSMuteCard.Show()
+		} else {
+			v.vsOBSMuteCard.Hide()
+		}
+	}
+	if v.voiceDetectionCard != nil {
+		if v.voiceDetectionEnabled {
+			v.voiceDetectionCard.Show()
+		} else {
+			v.voiceDetectionCard.Hide()
+		}
+	}
+	if v.voiceSubtitlesPanel != nil {
+		v.voiceSubtitlesPanel.SyncVisibility()
+	}
 }
 
 func isOBSAudioInputKind(kind string) bool {

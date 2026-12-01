@@ -833,6 +833,7 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionC
 		ignorePrefixRow,
 		v.roleGatedCheck,
 		v.roleBoxesWrap,
+		v.roleHintWrap,
 	))
 
 	cardContent := container.NewGridWithColumns(

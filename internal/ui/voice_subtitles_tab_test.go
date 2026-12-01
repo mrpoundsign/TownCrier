@@ -149,18 +149,21 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 		t.Fatal("expected clicking Configure Shared Translation Providers to select Translation tab")
 	}
 
-	// 9. Voice Detection card lives in General and auto-enabled when Voice Subtitles turned on
+	// 9. Voice Detection card lives in Voice & Subtitles and auto-enabled when Voice Subtitles turned on
 	if !sess.Config().EffectiveVoiceDetectionEnabled() || !view.enableVoiceDetectionCheck.Checked {
 		t.Fatal("expected Voice Detection to auto-enable when Voice Subtitles is turned on")
 	}
 	if !view.voiceDetectionCard.Visible() {
-		t.Fatal("expected voiceDetectionCard in General to be visible when Voice Detection is enabled")
+		t.Fatal("expected voiceDetectionCard in Voice & Subtitles to be visible when Voice Detection is enabled")
 	}
 
-	// Clicking "Configure Microphone & Whisper Model" jumps back to General -> Voice Detection
+	// Clicking "Voice Detection (STT) →" switches to Voice & Subtitles -> Voice Detection (STT)
 	test.Tap(view.vsOpenVoiceDetectionBtn)
-	if view.subTabs.Selected() != view.generalTabItem {
-		t.Fatal("expected Configure Microphone & Whisper Model button to select General tab")
+	if view.subTabs.Selected() != view.voiceSubtitlesTabItem {
+		t.Fatal("expected Voice Detection button to select Voice & Subtitles tab")
+	}
+	if view.voiceSubtitlesPanel.ActiveSectionLabel() != "Voice Detection (STT)" {
+		t.Fatalf("expected active section 'Voice Detection (STT)', got %q", view.voiceSubtitlesPanel.ActiveSectionLabel())
 	}
 
 	// 10. Master disable of Voice Detection hides voiceDetectionCard, Voice Subtitles tab, and OBS Subtitles overlay

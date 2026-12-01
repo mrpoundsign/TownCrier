@@ -316,10 +316,13 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 		t.Fatalf("expected 4 subtabs when TTS is disabled (General, OBS & Overlays, Plugins, Event Logs), got %d", len(view.subTabs.Items))
 	}
 
-	// 2. SyncLoggingState(false) removes Event Logs subtab
+	// 2. SyncLoggingState(false) keeps Logs & Backups visible (for Backups & Recovery) while hiding Event Logs
 	view.SyncLoggingState(false)
-	if len(view.subTabs.Items) != 3 {
-		t.Fatalf("expected 3 subtabs when both TTS and Logging are disabled (General, OBS & Overlays, Plugins), got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 4 {
+		t.Fatalf("expected 4 subtabs when TTS is disabled and Logging is disabled (General, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
+	}
+	if view.logsEventPage.Visible() {
+		t.Error("expected logsEventPage to be hidden when Logging is disabled")
 	}
 
 	// 3. Re-enable both
@@ -330,6 +333,9 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 	}
 	if !view.audioCard.Visible() {
 		t.Error("expected audioCard to be visible when TTS is enabled")
+	}
+	if !view.logsEventPage.Visible() {
+		t.Error("expected logsEventPage to be visible when Logging is re-enabled")
 	}
 	if len(view.subTabs.Items) != 6 {
 		t.Fatalf("expected 6 subtabs when both are re-enabled, got %d", len(view.subTabs.Items))

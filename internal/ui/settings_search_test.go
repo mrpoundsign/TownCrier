@@ -52,8 +52,8 @@ func TestSettingsSearchIndexDiscoveryAndRanking(t *testing.T) {
 	if !hasMatch("Rules & Safety", "Chat Rules", "Allow @ mentions to broadcaster") {
 		t.Fatal("expected Allow @ mentions to broadcaster in Rules & Safety › Chat Rules")
 	}
-	if !hasMatch("General", "Display & Scaling", "UI Scale") {
-		t.Fatal("expected UI Scale in General › Display & Scaling")
+	if !hasMatch("General", "Display & Appearance", "UI Scale") {
+		t.Fatal("expected UI Scale in General › Display & Appearance")
 	}
 	if !hasMatch("Twitch", "Connection & Read Rules", "Role Gated") {
 		t.Fatal("expected Twitch Role Gated in Twitch › Connection & Read Rules")
@@ -61,10 +61,10 @@ func TestSettingsSearchIndexDiscoveryAndRanking(t *testing.T) {
 	if hasMatch("Translation", "", "") {
 		t.Fatal("expected disabled Translation tab to be excluded from search index")
 	}
-	if hasMatch("Voice Subtitles", "", "") {
-		t.Fatal("expected disabled Voice Subtitles tab to be excluded from search index")
+	if hasMatch("Voice & Subtitles", "", "") {
+		t.Fatal("expected disabled Voice & Subtitles tab to be excluded from search index")
 	}
-	if hasMatch("General", "Voice Detection", "Whisper") {
+	if hasMatch("Voice & Subtitles", "Voice Detection (STT)", "Whisper") {
 		t.Fatal("expected hidden Voice Detection card to be excluded when Voice Detection is disabled")
 	}
 

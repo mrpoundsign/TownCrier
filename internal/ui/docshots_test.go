@@ -1294,7 +1294,7 @@ func TestGenerateDocShots(t *testing.T) {
 		flushUIAndRefresh(fix.mw.Window)
 	}
 
-	selectSettingsItem(st.generalTabItem, st.generalPanel, 3)
+	selectSettingsItem(st.logsTabItem, st.logsPanel, 1)
 	shot("settings-backups.png")
 
 	selectSettingsItem(st.obsTabItem, st.obsPanel, 0)
@@ -1318,7 +1318,7 @@ func TestGenerateDocShots(t *testing.T) {
 	selectSettingsItem(st.rulesTabItem, st.rulesPanel, 0)
 	shot("settings-rules-safety.png")
 
-	selectSettingsItem(st.logsTabItem, nil, -1)
+	selectSettingsItem(st.logsTabItem, st.logsPanel, 0)
 	shot("settings-event-logs.png")
 
 	// 21. Template Help Modal over Settings -> Twitch
