@@ -740,6 +740,27 @@ func TestMapChatEvent_PreservesSeparateUserFields(t *testing.T) {
 	}
 }
 
+func TestMapChatEvent_InvisibleNicknameFallsBackToUsername(t *testing.T) {
+	ev := mapChatEvent(gotiktoklive.ChatEvent{
+		MessageID: 99,
+		Comment:   "Oh",
+		User: &gotiktoklive.User{
+			ID:       700999,
+			Username: "neukenleven",
+			Nickname: "\uFE0F",
+		},
+	})
+	if ev == nil {
+		t.Fatal("mapChatEvent returned nil")
+	}
+	if ev.UserName != "neukenleven" {
+		t.Errorf("UserName = %q, want %q", ev.UserName, "neukenleven")
+	}
+	if ev.DisplayName != "neukenleven" {
+		t.Errorf("DisplayName = %q, want %q", ev.DisplayName, "neukenleven")
+	}
+}
+
 
 
 

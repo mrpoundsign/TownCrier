@@ -134,7 +134,7 @@ func resolveSpokenName(event *Event, cfg *config.Config) string {
 		return strings.TrimLeft(viewerNickname, "@")
 	}
 	spokenName := event.DisplayName
-	if spokenName == "" {
+	if !HasVisibleText(spokenName) {
 		spokenName = event.UserName
 	}
 	spokenName = strings.TrimLeft(strings.TrimSpace(spokenName), "@")

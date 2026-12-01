@@ -481,3 +481,25 @@ func stripASCIIArt(text string) string {
 
 	return cleaned
 }
+
+// HasVisibleText reports whether s contains at least one visible printable rune,
+// rejecting whitespace, control characters, combining marks, format characters
+// (such as U+FE0F or U+200B), and invisible Hangul/Braille blank fillers.
+func HasVisibleText(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			continue
+		}
+		if unicode.In(r, unicode.Cf, unicode.Mn, unicode.Me, unicode.Mc) {
+			continue
+		}
+		switch r {
+		case 0x00AD, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180E, 0x2800, 0x3164, 0xFFA0:
+			continue
+		}
+		if unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			return true
+		}
+	}
+	return false
+}

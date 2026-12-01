@@ -1084,7 +1084,13 @@ func extractUserFields(u *gotiktoklive.User) (userID, userName, displayName stri
 		userID = strconv.FormatInt(u.ID, 10)
 	}
 	userName = strings.TrimLeft(strings.TrimSpace(u.Username), "@")
+	if !chat.HasVisibleText(userName) {
+		userName = ""
+	}
 	displayName = strings.TrimLeft(strings.TrimSpace(u.Nickname), "@")
+	if !chat.HasVisibleText(displayName) {
+		displayName = ""
+	}
 	if displayName == "" {
 		displayName = userName
 	}
