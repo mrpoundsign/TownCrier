@@ -1234,6 +1234,34 @@ func TestBotVariableDeclarationsNormalizeCloneAndRoundTrip(t *testing.T) {
 	}
 }
 
+func TestNormalizeBotVariablesAutoPromotesJSONArrayList(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Bot.Variables = []BotVariableDef{
+		{Name: "streamers", Scope: "global", Kind: "string", DefaultValue: "[]"},
+		{Name: "vips", Scope: "session", Kind: "string", DefaultValue: `["Alice"]`},
+		{Name: "tag", Scope: "global", Kind: "string", DefaultValue: "[VIP]"},
+		{Name: "empty", Scope: "global", Kind: "string", DefaultValue: ""},
+	}
+	NormalizeBotAutomationConfig(&cfg.Bot)
+
+	got := make(map[string]BotVariableDef, len(cfg.Bot.Variables))
+	for _, dv := range cfg.Bot.Variables {
+		got[dv.Name] = dv
+	}
+	if got["streamers"].Kind != "list" {
+		t.Errorf("expected streamers kind=list, got %+v", got["streamers"])
+	}
+	if got["vips"].Kind != "list" {
+		t.Errorf("expected vips kind=list, got %+v", got["vips"])
+	}
+	if got["tag"].Kind != "string" {
+		t.Errorf("expected tag kind=string, got %+v", got["tag"])
+	}
+	if got["empty"].Kind != "string" {
+		t.Errorf("expected empty kind=string, got %+v", got["empty"])
+	}
+}
+
 func TestPluginOverlayStylesCloneAndRoundTrip(t *testing.T) {
 	cfg := DefaultConfig()
 	if cfg.WebSocket.PluginOverlayStyles == nil {

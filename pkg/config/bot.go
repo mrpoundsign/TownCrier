@@ -304,6 +304,16 @@ func normalizeBotVarKind(kind string) string {
 	}
 }
 
+// IsJSONStringArray reports whether raw is a JSON-encoded string array (e.g. "[]" or `["a","b"]`).
+func IsJSONStringArray(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "[") || !strings.HasSuffix(trimmed, "]") {
+		return false
+	}
+	var parsed []string
+	return json.Unmarshal([]byte(trimmed), &parsed) == nil
+}
+
 // ParseBotList parses either a JSON string array (e.g. ["a","b"]) or comma/newline-separated
 // items into trimmed, non-empty list elements.
 func ParseBotList(raw string) []string {
@@ -371,6 +381,9 @@ func normalizeBotVariables(vars []BotVariableDef, actionOnly bool) []BotVariable
 			continue
 		}
 		normKind := normalizeBotVarKind(v.Kind)
+		if normKind == "string" && IsJSONStringArray(v.DefaultValue) {
+			normKind = "list"
+		}
 		defVal := v.DefaultValue
 		if normKind == "list" {
 			defVal = FormatBotList(ParseBotList(v.DefaultValue))
