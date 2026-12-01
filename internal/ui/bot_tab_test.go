@@ -2233,3 +2233,170 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	_, ok = st.GetUserVar("twitch", "u-123", "points")
 	require.False(t, ok)
 }
+
+func TestBotTabLongCommandTriggerDoesNotOverlapName(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{
+			ID:        "cmd-enhance",
+			Name:      "Enhance",
+			Trigger:   "!enhance",
+			MatchMode: "exact",
+			Enabled:   true,
+		},
+		{
+			ID:        "cmd-addstreamer",
+			Name:      "Add Streamer",
+			Trigger:   "!addstreamer",
+			MatchMode: "prefix",
+			Enabled:   true,
+		},
+		{
+			ID:        "cmd-long",
+			Name:      "Very Long Command",
+			Trigger:   "!averylongcustomcommandtriggername",
+			MatchMode: "prefix",
+			Enabled:   true,
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("TownCrier Command Trigger Layout Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	obj := view.Build()
+	tabs := obj.(*container.AppTabs)
+	tabs.SelectIndex(0) // Commands & Voice
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(960, 540))
+	win.Show()
+	fyne.DoAndWait(func() {
+		win.Canvas().Refresh(tabs)
+	})
+
+	require.Len(t, view.commandsBox.Objects, 3)
+
+	findTriggerAndName := func(rowObj fyne.CanvasObject) (trigSlot *fyne.Container, trigLbl *canvas.Text, nameLbl *widget.Label) {
+		var walk func(o fyne.CanvasObject) bool
+		walk = func(o fyne.CanvasObject) bool {
+			c, ok := o.(*fyne.Container)
+			if !ok {
+				return false
+			}
+			if len(c.Objects) >= 2 {
+				if slot, okSlot := c.Objects[0].(*fyne.Container); okSlot {
+					if lbl, okLbl := c.Objects[1].(*widget.Label); okLbl {
+						var findText func(x fyne.CanvasObject) *canvas.Text
+						findText = func(x fyne.CanvasObject) *canvas.Text {
+							switch v := x.(type) {
+							case *canvas.Text:
+								return v
+							case *fyne.Container:
+								for _, ch := range v.Objects {
+									if t := findText(ch); t != nil {
+										return t
+									}
+								}
+							}
+							return nil
+						}
+						if txt := findText(slot); txt != nil {
+							trigSlot = slot
+							trigLbl = txt
+							nameLbl = lbl
+							return true
+						}
+					}
+				}
+			}
+			return slices.ContainsFunc(c.Objects, walk)
+		}
+		require.True(t, walk(rowObj), "expected command row top HBox with trigger slot and name label")
+		return trigSlot, trigLbl, nameLbl
+	}
+
+	var nameX [3]float32
+	for i, rowObj := range view.commandsBox.Objects {
+		trigSlot, trigLbl, nameLbl := findTriggerAndName(rowObj)
+		require.GreaterOrEqual(t, trigSlot.Size().Width, trigLbl.MinSize().Width+10-0.5, "row %d trigger %q should not be truncated", i, trigLbl.Text)
+		require.Less(t, trigSlot.Position().X+trigLbl.MinSize().Width, nameLbl.Position().X, "row %d trigger %q overlaps command name %q", i, trigLbl.Text, nameLbl.Text)
+		nameX[i] = nameLbl.Position().X
+	}
+	require.InDelta(t, nameX[0], nameX[1], 0.5, "normal-length command names should stay aligned")
+}
+
+func TestBotTabVoiceCommandWakeBadgeCompact(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.SetVoiceDetectionEnabled(true)
+	cfg.VoiceDetection.WakeWord = "octothorpe, hey octo, dr thorpe, mr octo, dr octo"
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{
+			ID:             "vc-camera",
+			Name:           "Camera",
+			Phrase:         "activate Camera",
+			MatchMode:      "phonetic",
+			Enabled:        true,
+			IgnoreWakeWord: false,
+		},
+		{
+			ID:             "vc-mute",
+			Name:           "Emergency Mute",
+			Phrase:         "panic mute",
+			MatchMode:      "exact",
+			Enabled:        true,
+			IgnoreWakeWord: true,
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("TownCrier Voice Command Wake Badge Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+	require.Len(t, view.voiceCmdsBox.Objects, 2)
+
+	collectRowTexts := func(rowObj fyne.CanvasObject) []string {
+		var texts []string
+		var walk func(o fyne.CanvasObject)
+		walk = func(o fyne.CanvasObject) {
+			if o == nil {
+				return
+			}
+			switch x := o.(type) {
+			case *canvas.Text:
+				texts = append(texts, x.Text)
+			case *fyne.Container:
+				for _, ch := range x.Objects {
+					walk(ch)
+				}
+			}
+		}
+		walk(rowObj)
+		return texts
+	}
+
+	row0 := strings.Join(collectRowTexts(view.voiceCmdsBox.Objects[0]), " | ")
+	require.Contains(t, row0, "Requires Wake Word")
+	require.NotContains(t, row0, "octothorpe")
+	require.NotContains(t, row0, "hey octo")
+
+	row1 := strings.Join(collectRowTexts(view.voiceCmdsBox.Objects[1]), " | ")
+	require.Contains(t, row1, "Always Listens")
+	require.NotContains(t, row1, "Requires Wake Word")
+}

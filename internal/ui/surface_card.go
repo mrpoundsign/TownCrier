@@ -449,6 +449,36 @@ func (l *fixedWidthLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 	return fyne.NewSize(l.width, maxH)
 }
 
+type minWidthLayout struct {
+	minWidth float32
+}
+
+func (l *minWidthLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	for _, obj := range objects {
+		if obj == nil || !obj.Visible() {
+			continue
+		}
+		ms := obj.MinSize()
+		y := max((size.Height-ms.Height)/2, 0)
+		obj.Move(fyne.NewPos(0, y))
+		obj.Resize(fyne.NewSize(size.Width, ms.Height))
+	}
+}
+
+func (l *minWidthLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	maxW := l.minWidth
+	var maxH float32
+	for _, obj := range objects {
+		if obj == nil || !obj.Visible() {
+			continue
+		}
+		ms := obj.MinSize()
+		maxW = max(maxW, ms.Width)
+		maxH = max(maxH, ms.Height)
+	}
+	return fyne.NewSize(maxW, maxH)
+}
+
 type vCenterRuleLayout struct{}
 
 func (l *vCenterRuleLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {

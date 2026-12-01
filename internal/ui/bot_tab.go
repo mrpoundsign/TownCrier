@@ -1018,6 +1018,21 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 		if len(b.Commands) == 0 {
 			rows = append(rows, widget.NewLabel("No chat commands configured yet."))
 		}
+		const (
+			minCmdTriggerColW = float32(82)
+			maxCmdTriggerColW = float32(220)
+			cmdTriggerPadR    = float32(10)
+		)
+		triggerColW := minCmdTriggerColW
+		for _, cmd := range b.Commands {
+			w := fyne.MeasureText(cmd.Trigger, 14, fyne.TextStyle{Monospace: true}).Width + cmdTriggerPadR
+			if w > triggerColW {
+				triggerColW = w
+			}
+		}
+		if triggerColW > maxCmdTriggerColW {
+			triggerColW = maxCmdTriggerColW
+		}
 		for i, cmd := range b.Commands {
 			idx := i
 			c := cmd
@@ -1068,7 +1083,8 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			trigLbl.TextStyle = fyne.TextStyle{Monospace: true}
 			trigLbl.TextSize = 14
 			nameLbl := widget.NewLabelWithStyle(c.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-			leftMeta := []fyne.CanvasObject{container.New(&fixedWidthLayout{width: 82}, trigLbl), nameLbl, NewBadgePill(mode, badgeSlate)}
+			trigSlot := container.New(&minWidthLayout{minWidth: triggerColW}, newPaddingBox(0, 0, cmdTriggerPadR, 0, trigLbl))
+			leftMeta := []fyne.CanvasObject{trigSlot, nameLbl, NewBadgePill(mode, badgeSlate)}
 			if c.ConsumeTTS {
 				leftMeta = append(leftMeta, NewBadgePill("Suppresses TTS", badgeAmber))
 			}
@@ -2898,7 +2914,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				if item.IgnoreWakeWord {
 					subItems = append(subItems, NewBadgePill("Always Listens", badgeEmerald))
 				} else {
-					subItems = append(subItems, NewBadgePill("Wake: "+wakeWord, badgeSky))
+					subItems = append(subItems, NewBadgePill("Requires Wake Word", badgeSky))
 				}
 			}
 			rows = append(rows, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, container.NewHBox(subItems...)))))
