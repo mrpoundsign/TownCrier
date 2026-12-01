@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Bot Automation: `Lookup User` Platform Action**:
+  - Added Twitch Helix user-existence lookup with a bounded in-memory TTL cache (10m found / 60s missing; transient network/HTTP errors not cached), populating `%lookupExists%`, `%lookupUser%`, `%lookupDisplayName%`, and `%lookupUserId%` so **If / Else** steps can branch cleanly without aborting when a user does not exist.
+- **Bot Automation: Action `Test Run Variables`**:
+  - Added an optional per-action **Test Run Variables** table in **Edit Action** injected only when pressing **Test Run**, automatically deriving `%targetUser%` (with leading `@` stripped), `%rawInput%`, and `%displayName%` unless explicitly overridden.
+- **Bot Automation: Foldable Action Groups**:
+  - Added an optional **Group** field on Actions to organize them into collapsible sections on **Bot → Actions & Sub-Actions** (with **Expand All / Collapse All**, `Ungrouped` bucket when mixed, and `Group / Action` display in sub-action target selectors).
+- **Bot Variable Helper Category Filter**:
+  - Added a category pulldown (`All Categories`, `Global`, `Session`, `Action`, `User`, `Arguments`, `Lookup`, `Loop`, `OBS`, `Plugin`, `Event & Chat`) next to the search filter in the `?` Template Variables dialog, along with widened token chips so long list expressions fit cleanly.
+- **Bot Variable Reset & Delete Confirmation Gates**:
+  - Added confirmation dialogs with current/default value previews before resetting a declared variable, clicking **Reset Session Vars**, or deleting declared, runtime, or per-user variables.
+- **Documentation & Guides (`docs/actions.html`, `docs/getting-started.html`, `docs/automation.html`)**:
+  - Added a dedicated **Bot Actions, Arguments, Variables & Recipes** guide, streamlined cross-platform Getting Started steps, added verified-user `!addstreamer` / `!so` recipes, and added `bot-action-edit.png` and `bot-vars-helper.png` screenshots.
+
+### Fixed
+- **Bot Typed Variable, List Accessor & Condition Selectors**:
+  - Auto-promoted misclassified JSON-array bot variables to `list` on config load and normalization.
+  - Restricted **For Each** `List Source` and **Set Variable** editors to typed variable selectors (locking variable types against accidental changes), added human-readable list accessors (`.join`, `.count`, `.first`, `.last`), and added `true` / `false` suggestions for `%lookupExists%` in **If / Else**.
+
+---
+
 ## v0.4.0 — 2026-11-30
 
 ### Added

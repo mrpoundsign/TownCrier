@@ -2,6 +2,9 @@ package ui
 
 import (
 	"fmt"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -24,8 +27,91 @@ var resHelpQuestion = fyne.NewStaticResource("help_question.svg", []byte(
 
 // TemplateVar defines a single template placeholder and its human-readable explanation.
 type TemplateVar struct {
-	Var  string
-	Desc string
+	Var      string
+	Desc     string
+	Sample   string
+	Category string
+}
+
+const botVarCategoryAll = "All Categories"
+
+var botVarCategoryOrder = []string{
+	"Global Variables",
+	"Session Variables",
+	"Per-Action Variables",
+	"Per-User Variables",
+	"Trigger & Event",
+	"Platform Actions",
+	"OBS & Media",
+	"Loops & HTTP",
+	"Helpers",
+}
+
+func botTemplateVarCategory(tv TemplateVar) string {
+	if c := strings.TrimSpace(tv.Category); c != "" {
+		return c
+	}
+	v := strings.ToLower(strings.TrimSpace(tv.Var))
+	switch {
+	case strings.HasPrefix(v, "%global."):
+		return "Global Variables"
+	case strings.HasPrefix(v, "%session."):
+		return "Session Variables"
+	case strings.HasPrefix(v, "%action.") || strings.HasPrefix(v, "%local."):
+		return "Per-Action Variables"
+	case strings.HasPrefix(v, "%user."):
+		return "Per-User Variables"
+	case strings.HasPrefix(v, "%obs") || strings.HasPrefix(v, "%cc.") || v == "%ccpaused%" ||
+		strings.HasPrefix(v, "%subtitles") || v == "%inputname%" || v == "%inputmuted%" || v == "%mutestate%":
+		return "OBS & Media"
+	case strings.HasPrefix(v, "%lookup") || strings.HasPrefix(v, "%shoutout") ||
+		v == "%clipurl%" || v == "%platformactionerror%":
+		return "Platform Actions"
+	case v == "%loopindex%" || v == "%loopcount%" || v == "%httpstatus%" || v == "%httpresponse%":
+		return "Loops & HTTP"
+	case strings.HasPrefix(v, "%random(") || strings.HasPrefix(v, "%pick("):
+		return "Helpers"
+	default:
+		return "Trigger & Event"
+	}
+}
+
+func botTemplateVarCategories(vars []TemplateVar) []string {
+	present := make(map[string]bool)
+	var extra []string
+	extraSeen := make(map[string]bool)
+	for _, tv := range vars {
+		cat := botTemplateVarCategory(tv)
+		present[cat] = true
+		known := slices.Contains(botVarCategoryOrder, cat)
+		if !known && !extraSeen[cat] {
+			extra = append(extra, cat)
+			extraSeen[cat] = true
+		}
+	}
+	out := []string{botVarCategoryAll}
+	for _, std := range botVarCategoryOrder {
+		if present[std] {
+			out = append(out, std)
+		}
+	}
+	return append(out, extra...)
+}
+
+func filterBotTemplateVars(vars []TemplateVar, category, query string) []TemplateVar {
+	cat := strings.TrimSpace(category)
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]TemplateVar, 0, len(vars))
+	for _, tv := range vars {
+		if cat != "" && cat != botVarCategoryAll && botTemplateVarCategory(tv) != cat {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(tv.Var), q) && !strings.Contains(strings.ToLower(tv.Desc), q) {
+			continue
+		}
+		out = append(out, tv)
+	}
+	return out
 }
 
 type templateHelpMarker struct {
@@ -92,6 +178,14 @@ func (m *templateHelpMarker) Disabled() bool {
 	return m.disabled
 }
 
+// SetVars updates the template variable list displayed when the marker is clicked or hovered.
+func (m *templateHelpMarker) SetVars(vars []TemplateVar) {
+	if m == nil {
+		return
+	}
+	m.vars = append([]TemplateVar(nil), vars...)
+}
+
 func (m *templateHelpMarker) summaryText() string {
 	parts := make([]string, 0, len(m.vars))
 	for _, v := range m.vars {
@@ -134,24 +228,52 @@ func insertVariable(entry *widget.Entry, variable string) {
 }
 
 func templateVarSampleValue(v string) string {
-	clean := strings.Trim(strings.TrimSpace(strings.ToLower(v)), "{}")
+	clean := strings.Trim(strings.TrimSpace(strings.ToLower(v)), "{}%")
 	switch clean {
 	case "user", "sender":
 		return "PixelKnight"
-	case "recipient":
+	case "displayname":
+		return "PixelKnight"
+	case "userid":
+		return "98765432"
+	case "recipient", "targetuser":
 		return "MiraK"
+	case "arg0":
+		return "@MiraK"
+	case "arg1":
+		return "cozy"
+	case "rawinput":
+		return "@MiraK cozy"
+	case "command":
+		return "!so"
+	case "platform":
+		return "twitch"
+	case "channel":
+		return "mrpoundsign"
+	case "kind":
+		return "cheer"
+	case "roles":
+		return "mod,subscriber"
+	case "transcript", "voicephrase":
+		return "zoom in"
 	case "months":
 		return "6"
-	case "tier":
+	case "tier", "subtier":
 		return "Tier 1"
 	case "amount":
 		return "500 Bits"
+	case "unitamount":
+		return "100"
 	case "currency":
 		return "USD"
 	case "viewers", "count":
 		return "42"
 	case "reward":
 		return "Hydrate Check"
+	case "rewardid":
+		return "rw-9f21"
+	case "redemptionid":
+		return "rd-4a10"
 	case "item":
 		return "Galaxy Rose"
 	case "gift", "gift_count":
@@ -160,8 +282,82 @@ func templateVarSampleValue(v string) string {
 		return "Thanks for the hype!"
 	case "level":
 		return "Level 2"
+	case "timername":
+		return "Discord Promo"
+	case "chatlines":
+		return "142"
+	case "obs.scene", "obsscene":
+		return "Gaming"
+	case "obs.previousscene", "obspreviousscene":
+		return "Just Chatting"
+	case "obs.previewscene", "obspreviewscene":
+		return "BRB"
+	case "obs.connected", "obsconnected":
+		return "true"
+	case "obsresponse":
+		return `{"ok":true}`
+	case "cc.paused", "ccpaused", "subtitles.paused", "subtitlespaused":
+		return "false"
+	case "inputname":
+		return "Mic/Aux"
+	case "inputmuted":
+		return "true"
+	case "mutestate":
+		return "muted"
+	case "loopindex":
+		return "0"
+	case "loopcount":
+		return "5"
+	case "httpstatus":
+		return "200"
+	case "httpresponse":
+		return `{"ok":true}`
+	case "lookupexists":
+		return "true"
+	case "lookupuser":
+		return "karenchaudesigns"
+	case "lookupdisplayname":
+		return "KarenChauDesigns"
+	case "lookupuserid":
+		return "4242"
+	case "clipurl":
+		return "clips.twitch.tv/xyz"
+	}
+
+	switch {
+	case strings.HasPrefix(clean, "random("):
+		return "42"
+	case strings.HasPrefix(clean, "pick("):
+		return "b"
+	case strings.HasSuffix(clean, ".count"), strings.HasSuffix(clean, ".length"):
+		return "3"
+	case strings.HasSuffix(clean, ".join"):
+		return "Alice, Bob"
+	case strings.HasSuffix(clean, ".<list>"):
+		return "Alice, Bob"
+	case strings.HasSuffix(clean, ".random"), strings.HasSuffix(clean, "]"):
+		return "Alice"
+	case strings.HasPrefix(clean, "global."):
+		return "saved_val"
+	case strings.HasPrefix(clean, "session."):
+		return "stream_val"
+	case strings.HasPrefix(clean, "action."), strings.HasPrefix(clean, "local."):
+		return "temp_val"
+	case strings.HasPrefix(clean, "user."):
+		return "user_val"
 	default:
 		return "Sample"
+	}
+}
+
+func botTemplateDocsURL(title string) string {
+	switch strings.ToLower(strings.TrimSpace(title)) {
+	case "list source":
+		return "https://mrpoundsign.com/TownCrier/actions.html#lists-loops"
+	case "left value", "right value":
+		return "https://mrpoundsign.com/TownCrier/actions.html#conditions"
+	default:
+		return "https://mrpoundsign.com/TownCrier/actions.html#tokens"
 	}
 }
 
@@ -198,6 +394,7 @@ func (m *templateHelpMarker) showDialog() {
 		return
 	}
 
+	isBotVars := m.eventKey == "bot_vars"
 	headerLabel := widget.NewLabel("Click any variable chip below to insert it into your template and copy to clipboard.")
 	headerLabel.Wrapping = fyne.TextWrapWord
 
@@ -210,64 +407,84 @@ func (m *templateHelpMarker) showDialog() {
 	if m.target != nil {
 		currentTpl = strings.TrimSpace(m.target.Text)
 	}
-	if currentTpl == "" {
+	if !isBotVars && currentTpl == "" {
 		currentTpl = defaultSampleTemplate(m.vars)
 	}
 
-	templatePreviewVal := widget.NewLabelWithStyle(currentTpl, fyne.TextAlignLeading, fyne.TextStyle{Monospace: true})
-	templatePreviewVal.Wrapping = fyne.TextWrapWord
-	spokenPreviewVal := widget.NewLabelWithStyle(renderSampleTemplate(currentTpl, m.vars), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	spokenPreviewVal.Wrapping = fyne.TextWrapWord
-
-	varRows := container.NewVBox()
-
-	for _, v := range m.vars {
-		variable := v.Var
-		sampleVal := templateVarSampleValue(variable)
-
-		btn := widget.NewButtonWithIcon(variable, theme.ContentAddIcon(), func() {
-			if m.target != nil {
-				insertVariable(m.target, variable)
-				currentTpl = m.target.Text
-			} else {
-				currentTpl = strings.TrimSpace(currentTpl + " " + variable)
-			}
-			templatePreviewVal.SetText(currentTpl)
-			spokenPreviewVal.SetText(renderSampleTemplate(currentTpl, m.vars))
-			if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
-				a.Clipboard().SetContent(variable)
-			}
-			if m.onStatus != nil {
-				m.onStatus("✓ Copied " + variable + " to clipboard")
-			}
-			if m.target != nil {
-				statusLabel.Text = "✓ Inserted " + variable + " (copied to clipboard)"
-			} else {
-				statusLabel.Text = "✓ Copied " + variable + " to clipboard"
-			}
-			statusLabel.Show()
-			statusLabel.Refresh()
-		})
-		btn.Importance = widget.MediumImportance
-
-		descLabel := widget.NewLabel(v.Desc)
-		descLabel.Wrapping = fyne.TextWrapWord
-		samplePill := NewBadgePill("e.g. "+sampleVal, badgeSlate)
-		chipSlot := container.New(&fixedWidthLayout{width: 136}, container.NewHBox(container.NewThemeOverride(btn, &skyButtonTheme{})))
-		row := NewRowCard(container.NewBorder(
-			nil, nil,
-			newPaddingBox(0, 0, 12, 0, chipSlot),
-			newPaddingBox(10, 0, 0, 0, container.NewCenter(samplePill)),
-			descLabel,
-		))
-		varRows.Add(row)
+	var templatePreviewVal, spokenPreviewVal *widget.Label
+	if !isBotVars {
+		templatePreviewVal = widget.NewLabelWithStyle(currentTpl, fyne.TextAlignLeading, fyne.TextStyle{Monospace: true})
+		templatePreviewVal.Wrapping = fyne.TextWrapWord
+		spokenPreviewVal = widget.NewLabelWithStyle(renderSampleTemplate(currentTpl, m.vars), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		spokenPreviewVal.Wrapping = fyne.TextWrapWord
 	}
 
-	previewCard := NewSubgroupBox(container.NewVBox(
-		NewSubsectionHeader("Sample Rendered Output"),
-		NewFormRow(82, "Template:", templatePreviewVal),
-		NewFormRow(82, "Spoken As:", spokenPreviewVal),
-	))
+	chipWidth := float32(136)
+	if isBotVars {
+		chipWidth = 248
+	}
+
+	selectedCategory := botVarCategoryAll
+	searchQuery := ""
+
+	varRows := container.NewVBox()
+	buildRows := func() {
+		filtered := filterBotTemplateVars(m.vars, selectedCategory, searchQuery)
+		rows := make([]fyne.CanvasObject, 0, len(filtered))
+		for _, v := range filtered {
+			variable := v.Var
+			sampleVal := strings.TrimSpace(v.Sample)
+			if sampleVal == "" {
+				sampleVal = templateVarSampleValue(variable)
+			}
+
+			btn := widget.NewButtonWithIcon(variable, theme.ContentAddIcon(), func() {
+				if m.target != nil {
+					insertVariable(m.target, variable)
+					currentTpl = m.target.Text
+				} else {
+					currentTpl = strings.TrimSpace(currentTpl + " " + variable)
+				}
+				if templatePreviewVal != nil && spokenPreviewVal != nil {
+					templatePreviewVal.SetText(currentTpl)
+					spokenPreviewVal.SetText(renderSampleTemplate(currentTpl, m.vars))
+				}
+				if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
+					a.Clipboard().SetContent(variable)
+				}
+				if m.onStatus != nil {
+					m.onStatus("✓ Copied " + variable + " to clipboard")
+				}
+				if m.target != nil {
+					statusLabel.Text = "✓ Inserted " + variable + " (copied to clipboard)"
+				} else {
+					statusLabel.Text = "✓ Copied " + variable + " to clipboard"
+				}
+				statusLabel.Show()
+				statusLabel.Refresh()
+			})
+			btn.Importance = widget.MediumImportance
+
+			descLabel := widget.NewLabel(v.Desc)
+			descLabel.Wrapping = fyne.TextWrapWord
+			samplePill := NewBadgePill("e.g. "+sampleVal, badgeSlate)
+			chipSlot := container.New(&fixedWidthLayout{width: chipWidth}, container.NewHBox(container.NewThemeOverride(btn, &skyButtonTheme{})))
+			row := NewRowCard(container.NewBorder(
+				nil, nil,
+				newPaddingBox(0, 0, 12, 0, chipSlot),
+				newPaddingBox(10, 0, 0, 0, container.NewCenter(samplePill)),
+				descLabel,
+			))
+			rows = append(rows, row)
+		}
+		if len(rows) == 0 {
+			noMatch := widget.NewLabelWithStyle("No matching variables found.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
+			rows = append(rows, noMatch)
+		}
+		varRows.Objects = rows
+		varRows.Refresh()
+	}
+	buildRows()
 
 	var dlg dialog.Dialog
 	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), func() {
@@ -279,9 +496,52 @@ func (m *templateHelpMarker) showDialog() {
 
 	footerSep := canvas.NewRectangle(colorCardHeaderSep)
 	footerSep.SetMinSize(fyne.NewSize(1, 1))
-	footerBar := newPaddingBox(0, 6, 0, 0, container.NewBorder(nil, nil, container.NewCenter(statusLabel), closeBtn))
+
+	var footerRight fyne.CanvasObject = closeBtn
+	if isBotVars {
+		if docsURL, err := url.Parse(botTemplateDocsURL(m.title)); err == nil && docsURL != nil {
+			learnMoreLink := widget.NewHyperlink("Learn more in Docs", docsURL)
+			footerRight = container.NewHBox(container.NewCenter(learnMoreLink), closeBtn)
+		}
+	}
+	footerBar := newPaddingBox(0, 6, 0, 0, container.NewBorder(nil, nil, container.NewCenter(statusLabel), footerRight))
 
 	headerBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, &subtleTextTheme{}))
+	if isBotVars {
+		categories := botTemplateVarCategories(m.vars)
+		searchEntry := widget.NewEntry()
+		searchEntry.SetPlaceHolder("Filter tokens (e.g. arg0, target, obs, list, loop)...")
+		searchEntry.OnChanged = func(q string) {
+			searchQuery = q
+			buildRows()
+		}
+		var filterRow fyne.CanvasObject = searchEntry
+		if len(categories) > 2 {
+			catSelect := widget.NewSelect(categories, func(sel string) {
+				selectedCategory = sel
+				buildRows()
+			})
+			catSelect.SetSelected(botVarCategoryAll)
+			catSlot := container.New(&fixedWidthLayout{width: 185}, catSelect)
+			filterRow = container.NewBorder(nil, nil, newPaddingBox(0, 0, 8, 0, catSlot), nil, searchEntry)
+		}
+		topArea := container.NewVBox(headerBox, newPaddingBox(0, 0, 0, 6, filterRow))
+		scroll := container.NewVScroll(varRows)
+		bottomArea := container.NewVBox(newPaddingBox(0, 4, 0, 2, footerSep), footerBar)
+		innerBody := container.NewBorder(topArea, bottomArea, nil, nil, scroll)
+		body := newPaddingBox(12, 10, 12, 10, innerBody)
+
+		dlg = dialog.NewCustomWithoutButtons(m.title+" Template Variables", body, m.win)
+		dlg.Resize(fyne.NewSize(810, 560))
+		dlg.Show()
+		return
+	}
+
+	previewCard := NewSubgroupBox(container.NewVBox(
+		NewSubsectionHeader("Sample Rendered Output"),
+		NewFormRow(82, "Template:", templatePreviewVal),
+		NewFormRow(82, "Spoken As:", spokenPreviewVal),
+	))
 	previewBox := newPaddingBox(0, 6, 0, 2, previewCard)
 
 	var innerBody fyne.CanvasObject
@@ -595,49 +855,197 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%loopCount%", Desc: "Total item count inside a For Each loop"},
 		{Var: "%httpStatus%", Desc: "Status code from the last HTTP Request step"},
 		{Var: "%httpResponse%", Desc: "Response body from the last HTTP Request step"},
+		{Var: "%lookupExists%", Desc: "Whether Lookup User found the account (true / false)"},
+		{Var: "%lookupUser%", Desc: "Canonical username resolved by Lookup User"},
+		{Var: "%lookupDisplayName%", Desc: "Display name resolved by Lookup User"},
+		{Var: "%lookupUserId%", Desc: "Platform user ID resolved by Lookup User"},
 		{Var: "%clipUrl%", Desc: "URL returned by the last Create Twitch Clip platform action"},
 		{Var: "%random(1,100)%", Desc: "Random integer between min and max inclusive"},
 		{Var: "%pick(a,b,c)%", Desc: "Randomly pick one comma-separated option"},
 	}
 }
 
+func effectiveDeclaredVarKind(dv config.BotVariableDef, store *bot.Store) (kind, liveVal string) {
+	kind = strings.ToLower(strings.TrimSpace(dv.Kind))
+	if kind == "" {
+		kind = "string"
+	}
+	liveVal = dv.DefaultValue
+	name := strings.TrimSpace(dv.Name)
+	if store != nil && name != "" && !strings.EqualFold(dv.Scope, "action") {
+		isSession := strings.EqualFold(dv.Scope, "session")
+		if ve, ok := store.GetGlobalVar(name, isSession); ok {
+			liveVal = ve.Value
+			if strings.EqualFold(ve.Kind, "list") {
+				kind = "list"
+			}
+		}
+	}
+	if kind == "string" && (config.IsJSONStringArray(dv.DefaultValue) || config.IsJSONStringArray(liveVal)) {
+		kind = "list"
+	}
+	return kind, liveVal
+}
+
+func compactSamplePreview(raw, fallback string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return fallback
+	}
+	runes := []rune(clean)
+	if len(runes) > 28 {
+		return string(runes[:27]) + "…"
+	}
+	return clean
+}
+
+func listSamplePreview(items []string) string {
+	if len(items) == 0 {
+		return "Alice, Bob"
+	}
+	return compactSamplePreview(strings.Join(items, ", "), "Alice, Bob")
+}
+
 // BotTemplateVarsWithDeclared returns declared Global, Session, and Per-Action variables followed by standard bot tokens.
+// List variables expand into their readable accessors (.join, .count, .random) instead of raw JSON array strings.
 func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *config.BotActionDef, store *bot.Store) []TemplateVar {
 	var out []TemplateVar
+	appendDeclared := func(scopeLabel, prefix, name, kind, val, defVal string, includeDefault bool) {
+		if kind == "list" {
+			items := config.ParseBotList(val)
+			firstItem := "Alice"
+			if len(items) > 0 {
+				firstItem = compactSamplePreview(items[0], "Alice")
+			}
+			out = append(out,
+				TemplateVar{
+					Var:    fmt.Sprintf("%s%s.join%%", prefix, name),
+					Desc:   fmt.Sprintf("%s list joined as text • %d item(s)", scopeLabel, len(items)),
+					Sample: listSamplePreview(items),
+				},
+				TemplateVar{
+					Var:    fmt.Sprintf("%s%s.count%%", prefix, name),
+					Desc:   fmt.Sprintf("%s list item count • %d item(s)", scopeLabel, len(items)),
+					Sample: strconv.Itoa(len(items)),
+				},
+				TemplateVar{
+					Var:    fmt.Sprintf("%s%s.random%%", prefix, name),
+					Desc:   fmt.Sprintf("Random item from %s list • %d item(s)", scopeLabel, len(items)),
+					Sample: firstItem,
+				},
+			)
+			return
+		}
+		desc := fmt.Sprintf("%s (%s) • current=%q (default=%q)", scopeLabel, kind, val, defVal)
+		if !includeDefault {
+			desc = fmt.Sprintf("%s (%s) • default=%q", scopeLabel, kind, defVal)
+		}
+		out = append(out, TemplateVar{
+			Var:    fmt.Sprintf("%s%s%%", prefix, name),
+			Desc:   desc,
+			Sample: compactSamplePreview(val, ""),
+		})
+	}
+
 	for _, dv := range botCfg.Variables {
 		name := strings.TrimSpace(dv.Name)
 		if name == "" {
 			continue
 		}
+		kind, val := effectiveDeclaredVarKind(dv, store)
 		if strings.EqualFold(dv.Scope, "session") {
-			val := dv.DefaultValue
-			if store != nil {
-				if ve, ok := store.GetGlobalVar(name, true); ok {
-					val = ve.Value
-				}
+			appendDeclared("Session", "%session.", name, kind, val, dv.DefaultValue, true)
+		} else {
+			appendDeclared("Global", "%global.", name, kind, val, dv.DefaultValue, true)
+		}
+	}
+	if action != nil {
+		for _, av := range action.Variables {
+			name := strings.TrimSpace(av.Name)
+			if name == "" {
+				continue
 			}
-			desc := fmt.Sprintf("Session (%s) • current=%q (default=%q)", dv.Kind, val, dv.DefaultValue)
-			if strings.EqualFold(dv.Kind, "list") {
-				desc = fmt.Sprintf("Session (list) • %d item(s) • supports .count, .join, [0], .random", len(config.ParseBotList(val)))
-			}
+			avCopy := av
+			avCopy.Scope = "action"
+			kind, val := effectiveDeclaredVarKind(avCopy, nil)
+			appendDeclared("Per-Action", "%action.", name, kind, val, av.DefaultValue, false)
+		}
+	}
+	return append(out, BotTemplateVars()...)
+}
+
+// BotListTemplateVars returns declared and runtime List / Array variables plus list-capable runtime tokens
+// (for For Each List Source and If/Else list membership checks).
+func BotListTemplateVars(botCfg config.BotAutomationConfig, action *config.BotActionDef, store *bot.Store) []TemplateVar {
+	var out []TemplateVar
+	seenGlobal := make(map[string]struct{})
+	seenSession := make(map[string]struct{})
+
+	for _, dv := range botCfg.Variables {
+		name := strings.TrimSpace(dv.Name)
+		if name == "" {
+			continue
+		}
+		isSession := strings.EqualFold(dv.Scope, "session")
+		if isSession {
+			seenSession[strings.ToLower(name)] = struct{}{}
+		} else {
+			seenGlobal[strings.ToLower(name)] = struct{}{}
+		}
+		kind, val := effectiveDeclaredVarKind(dv, store)
+		if kind != "list" {
+			continue
+		}
+		items := config.ParseBotList(val)
+		if isSession {
 			out = append(out, TemplateVar{
-				Var:  fmt.Sprintf("%%session.%s%%", name),
-				Desc: desc,
+				Var:    fmt.Sprintf("%%session.%s%%", name),
+				Desc:   fmt.Sprintf("Session (list) • %d item(s)", len(items)),
+				Sample: listSamplePreview(items),
 			})
 		} else {
-			val := dv.DefaultValue
-			if store != nil {
-				if ve, ok := store.GetGlobalVar(name, false); ok {
-					val = ve.Value
-				}
-			}
-			desc := fmt.Sprintf("Global (%s) • current=%q (default=%q)", dv.Kind, val, dv.DefaultValue)
-			if strings.EqualFold(dv.Kind, "list") {
-				desc = fmt.Sprintf("Global (list) • %d item(s) • supports .count, .join, [0], .random", len(config.ParseBotList(val)))
-			}
 			out = append(out, TemplateVar{
-				Var:  fmt.Sprintf("%%global.%s%%", name),
-				Desc: desc,
+				Var:    fmt.Sprintf("%%global.%s%%", name),
+				Desc:   fmt.Sprintf("Global (list) • %d item(s)", len(items)),
+				Sample: listSamplePreview(items),
+			})
+		}
+	}
+	if store != nil {
+		for _, ve := range store.ListGlobalVars(false) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, ok := seenGlobal[strings.ToLower(name)]; ok {
+				continue
+			}
+			if !strings.EqualFold(ve.Kind, "list") && !config.IsJSONStringArray(ve.Value) {
+				continue
+			}
+			items := config.ParseBotList(ve.Value)
+			out = append(out, TemplateVar{
+				Var:    fmt.Sprintf("%%global.%s%%", name),
+				Desc:   fmt.Sprintf("Global (list) • %d item(s)", len(items)),
+				Sample: listSamplePreview(items),
+			})
+		}
+		for _, ve := range store.ListGlobalVars(true) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, ok := seenSession[strings.ToLower(name)]; ok {
+				continue
+			}
+			if !strings.EqualFold(ve.Kind, "list") && !config.IsJSONStringArray(ve.Value) {
+				continue
+			}
+			items := config.ParseBotList(ve.Value)
+			out = append(out, TemplateVar{
+				Var:    fmt.Sprintf("%%session.%s%%", name),
+				Desc:   fmt.Sprintf("Session (list) • %d item(s)", len(items)),
+				Sample: listSamplePreview(items),
 			})
 		}
 	}
@@ -647,13 +1055,117 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 			if name == "" {
 				continue
 			}
+			avCopy := av
+			avCopy.Scope = "action"
+			kind, val := effectiveDeclaredVarKind(avCopy, nil)
+			if kind != "list" {
+				continue
+			}
+			items := config.ParseBotList(val)
 			out = append(out, TemplateVar{
-				Var:  fmt.Sprintf("%%action.%s%%", name),
-				Desc: fmt.Sprintf("Per-Action (%s) • default=%q", av.Kind, av.DefaultValue),
+				Var:    fmt.Sprintf("%%action.%s%%", name),
+				Desc:   fmt.Sprintf("Per-Action (list) • %d default item(s)", len(items)),
+				Sample: listSamplePreview(items),
 			})
 		}
 	}
-	return append(out, BotTemplateVars()...)
+	return append(out,
+		TemplateVar{Var: "%rawInput%", Desc: "Comma-separated arguments typed after a !command"},
+		TemplateVar{Var: "%httpResponse%", Desc: "JSON array or comma/newline-separated HTTP response body"},
+	)
+}
+
+// BotNumericTemplateVars returns declared/runtime numeric (Int / Float) variables, .count tokens for lists,
+// and numeric built-in runtime tokens (for numeric If/Else comparisons).
+func BotNumericTemplateVars(botCfg config.BotAutomationConfig, action *config.BotActionDef, store *bot.Store) []TemplateVar {
+	var out []TemplateVar
+	seenGlobal := make(map[string]struct{})
+	seenSession := make(map[string]struct{})
+
+	addDeclared := func(scopeLabel, tokenPrefix, name, kind, val, defVal string) {
+		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "int", "float":
+			out = append(out, TemplateVar{
+				Var:    fmt.Sprintf("%s%s%%", tokenPrefix, name),
+				Desc:   fmt.Sprintf("%s (%s) • current=%q (default=%q)", scopeLabel, kind, val, defVal),
+				Sample: compactSamplePreview(val, ""),
+			})
+		case "list":
+			count := len(config.ParseBotList(val))
+			out = append(out, TemplateVar{
+				Var:    fmt.Sprintf("%s%s.count%%", tokenPrefix, name),
+				Desc:   fmt.Sprintf("%s list item count (%d item(s))", scopeLabel, count),
+				Sample: strconv.Itoa(count),
+			})
+		}
+	}
+	for _, dv := range botCfg.Variables {
+		name := strings.TrimSpace(dv.Name)
+		if name == "" {
+			continue
+		}
+		kind, val := effectiveDeclaredVarKind(dv, store)
+		if strings.EqualFold(dv.Scope, "session") {
+			seenSession[strings.ToLower(name)] = struct{}{}
+			addDeclared("Session", "%session.", name, kind, val, dv.DefaultValue)
+		} else {
+			seenGlobal[strings.ToLower(name)] = struct{}{}
+			addDeclared("Global", "%global.", name, kind, val, dv.DefaultValue)
+		}
+	}
+	if store != nil {
+		for _, ve := range store.ListGlobalVars(false) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, ok := seenGlobal[strings.ToLower(name)]; ok {
+				continue
+			}
+			kind := strings.ToLower(strings.TrimSpace(ve.Kind))
+			if kind == "" && config.IsJSONStringArray(ve.Value) {
+				kind = "list"
+			}
+			addDeclared("Global", "%global.", name, kind, ve.Value, "")
+		}
+		for _, ve := range store.ListGlobalVars(true) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, ok := seenSession[strings.ToLower(name)]; ok {
+				continue
+			}
+			kind := strings.ToLower(strings.TrimSpace(ve.Kind))
+			if kind == "" && config.IsJSONStringArray(ve.Value) {
+				kind = "list"
+			}
+			addDeclared("Session", "%session.", name, kind, ve.Value, "")
+		}
+	}
+	if action != nil {
+		for _, av := range action.Variables {
+			name := strings.TrimSpace(av.Name)
+			if name == "" {
+				continue
+			}
+			avCopy := av
+			avCopy.Scope = "action"
+			kind, val := effectiveDeclaredVarKind(avCopy, nil)
+			addDeclared("Per-Action", "%action.", name, kind, val, av.DefaultValue)
+		}
+	}
+	return append(out,
+		TemplateVar{Var: "%amount%", Desc: "Numeric event amount (bits, gift, donation, raid)"},
+		TemplateVar{Var: "%count%", Desc: "Item, viewer, sub gift, streak, or like count"},
+		TemplateVar{Var: "%unitAmount%", Desc: "Per-unit value (or total stream likes for TikTok Likes)"},
+		TemplateVar{Var: "%months%", Desc: "Cumulative subscription months"},
+		TemplateVar{Var: "%chatLines%", Desc: "Session chat line counter"},
+		TemplateVar{Var: "%loopIndex%", Desc: "Current 0-based iteration index inside a For Each loop"},
+		TemplateVar{Var: "%loopCount%", Desc: "Total item count inside a For Each loop"},
+		TemplateVar{Var: "%httpStatus%", Desc: "Status code from the last HTTP Request step"},
+		TemplateVar{Var: "%random(1,100)%", Desc: "Random integer between min and max inclusive"},
+	)
 }
 
 func withBotVarHelpVars(win fyne.Window, fieldTitle string, entry *widget.Entry, vars []TemplateVar, onStatus func(string)) fyne.CanvasObject {

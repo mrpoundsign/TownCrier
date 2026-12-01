@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,8 +68,9 @@ type BotTabView struct {
 	voiceTranscriptMu      sync.Mutex
 	voiceTranscriptHistory []bot.VoiceTranscriptEvent
 
-	selectedActionID string
-	expandedActions  map[string]bool
+	selectedActionID      string
+	expandedActions       map[string]bool
+	collapsedActionGroups map[string]bool
 
 	// OBS tab controls exposed for tests and programmatic updates.
 	obsEnabledCheck  *widget.Check
@@ -82,16 +84,18 @@ type BotTabView struct {
 	obsInventoryLbl  *widget.Label
 	obsRefreshBtn    *widget.Button
 
-	initializing bool
+	initializing    bool
+	confirmActionFn func(title, message, confirmLabel string, onConfirm func())
 }
 
 // NewBotTabView creates a BotTabView bound to session.
 func NewBotTabView(w fyne.Window, sess *app.Session, onStatus func(string)) *BotTabView {
 	return &BotTabView{
-		window:          w,
-		session:         sess,
-		onStatus:        onStatus,
-		expandedActions: make(map[string]bool),
+		window:                w,
+		session:               sess,
+		onStatus:              onStatus,
+		expandedActions:       make(map[string]bool),
+		collapsedActionGroups: make(map[string]bool),
 	}
 }
 
@@ -332,6 +336,81 @@ func sortedVoiceCommandIndices(cmds []config.BotVoiceCommandDef) []int {
 	})
 }
 
+func actionGroupNames(actions []config.BotActionDef) []string {
+	seen := make(map[string]string)
+	for _, a := range actions {
+		g := strings.TrimSpace(a.Group)
+		if g == "" {
+			continue
+		}
+		key := strings.ToLower(g)
+		if _, ok := seen[key]; !ok {
+			seen[key] = g
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, g := range seen {
+		out = append(out, g)
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		if c := cmp.Compare(strings.ToLower(a), strings.ToLower(b)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	return out
+}
+
+func actionDisplayLabel(a config.BotActionDef) string {
+	name := strings.TrimSpace(a.Name)
+	if name == "" {
+		name = "Untitled Action"
+	}
+	if grp := strings.TrimSpace(a.Group); grp != "" {
+		return grp + " / " + name
+	}
+	return name
+}
+
+func sortedActionIndicesByGroup(actions []config.BotActionDef) []int {
+	indices := make([]int, len(actions))
+	for i := range actions {
+		indices[i] = i
+	}
+	slices.SortFunc(indices, func(i, j int) int {
+		gi := strings.TrimSpace(actions[i].Group)
+		gj := strings.TrimSpace(actions[j].Group)
+		if (gi == "") != (gj == "") {
+			if gi == "" {
+				return 1
+			}
+			return -1
+		}
+		if c := cmp.Compare(strings.ToLower(gi), strings.ToLower(gj)); c != 0 {
+			return c
+		}
+		ni := strings.TrimSpace(actions[i].Name)
+		if ni == "" {
+			ni = "Untitled Action"
+		}
+		nj := strings.TrimSpace(actions[j].Name)
+		if nj == "" {
+			nj = "Untitled Action"
+		}
+		if c := cmp.Compare(strings.ToLower(ni), strings.ToLower(nj)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(ni, nj); c != 0 {
+			return c
+		}
+		return cmp.Compare(i, j)
+	})
+	return indices
+}
+
 func (v *BotTabView) actionDisplayMap(b config.BotAutomationConfig) (labels []string, labelToID map[string]string, idToLabel map[string]string) {
 	labelToID = make(map[string]string, len(b.Actions))
 	idToLabel = make(map[string]string, len(b.Actions))
@@ -339,16 +418,13 @@ func (v *BotTabView) actionDisplayMap(b config.BotAutomationConfig) (labels []st
 	nameCounts := make(map[string]int, len(b.Actions))
 	baseNames := make([]string, len(b.Actions))
 	for i, a := range b.Actions {
-		name := strings.TrimSpace(a.Name)
-		if name == "" {
-			name = "Untitled Action"
-		}
-		baseNames[i] = name
-		nameCounts[name]++
+		lbl := actionDisplayLabel(a)
+		baseNames[i] = lbl
+		nameCounts[lbl]++
 	}
 
 	seenCounts := make(map[string]int, len(b.Actions))
-	for _, i := range sortedActionIndices(b.Actions) {
+	for _, i := range sortedActionIndicesByGroup(b.Actions) {
 		a := b.Actions[i]
 		name := baseNames[i]
 		lbl := name
@@ -366,10 +442,7 @@ func (v *BotTabView) actionDisplayMap(b config.BotAutomationConfig) (labels []st
 func (v *BotTabView) actionName(b config.BotAutomationConfig, actionID string) string {
 	for _, a := range b.Actions {
 		if a.ID == actionID {
-			if strings.TrimSpace(a.Name) != "" {
-				return a.Name
-			}
-			return "Untitled Action"
+			return actionDisplayLabel(a)
 		}
 	}
 	if actionID == "" {
@@ -1306,6 +1379,7 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 			v.expandedActions = make(map[string]bool)
 		}
 		b := v.currentConfig().Bot
+		clear(v.collapsedActionGroups)
 		for _, a := range b.Actions {
 			v.expandedActions[a.ID] = true
 		}
@@ -1313,7 +1387,16 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 	})
 	collapseAllBtn := widget.NewButton("Collapse All", func() {
 		clear(v.expandedActions)
-		v.refreshActions(v.currentConfig().Bot)
+		b := v.currentConfig().Bot
+		if len(actionGroupNames(b.Actions)) > 0 {
+			if v.collapsedActionGroups == nil {
+				v.collapsedActionGroups = make(map[string]bool)
+			}
+			for _, a := range b.Actions {
+				v.collapsedActionGroups[strings.ToLower(strings.TrimSpace(a.Group))] = true
+			}
+		}
+		v.refreshActions(b)
 	})
 
 	actionsTip := NewCalloutBanner("Tip: Click any action chevron to inspect or reorder its sub-action steps. Use Test Run to execute an action immediately with sample variables.", badgeSky)
@@ -1331,10 +1414,161 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 	return newPanelVScroll(v.actionsCard)
 }
 
+func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int) fyne.CanvasObject {
+	a := b.Actions[actIdx]
+	qName := a.QueueID
+	if qName == "" {
+		qName = "default"
+	}
+	expanded := v.expandedActions != nil && v.expandedActions[a.ID]
+
+	toggleText := "▸"
+	if expanded {
+		toggleText = "▾"
+	}
+	toggleBtn := widget.NewButton(toggleText, func() {
+		if v.expandedActions == nil {
+			v.expandedActions = make(map[string]bool)
+		}
+		v.expandedActions[a.ID] = !expanded
+		v.refreshActions(v.currentConfig().Bot)
+	})
+	toggleBtn.Importance = widget.LowImportance
+
+	enabledChk := widget.NewCheck("Enabled", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+			if actIdx < len(cfg.Actions) {
+				cfg.Actions[actIdx].Enabled = checked
+			}
+		})
+	})
+	v.initializing = true
+	enabledChk.SetChecked(a.Enabled)
+	v.initializing = false
+
+	testBtn := widget.NewButtonWithIcon("Test Run", theme.MediaPlayIcon(), func() {
+		v.selectedActionID = a.ID
+		v.runSelectedActionTest()
+	})
+	addSubBtn := widget.NewButtonWithIcon("Add Step", theme.ContentAddIcon(), func() {
+		if v.expandedActions == nil {
+			v.expandedActions = make(map[string]bool)
+		}
+		v.expandedActions[a.ID] = true
+		v.openSubActionDialog(actIdx, -1)
+	})
+	editActBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
+		v.openActionDialog(actIdx)
+	})
+	delActBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
+		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+			if actIdx < len(cfg.Actions) {
+				cfg.Actions = slices.Delete(cfg.Actions, actIdx, actIdx+1)
+			}
+		})
+	})
+	delActBtn.Importance = widget.LowImportance
+
+	subRows := make([]fyne.CanvasObject, 0, len(a.SubActions)*2+1)
+	if len(a.SubActions) == 0 {
+		subRows = append(subRows, widget.NewLabel("  (no sub-actions — click Add Step)"))
+	}
+	for sIdx, sa := range a.SubActions {
+		if sIdx > 0 {
+			stepSep := canvas.NewRectangle(colorCardHeaderSep)
+			stepSep.SetMinSize(fyne.NewSize(1, 1))
+			subRows = append(subRows, stepSep)
+		}
+		stepIdx := sIdx
+		step := sa
+		upBtn := widget.NewButton("↑", func() {
+			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+				if actIdx < len(cfg.Actions) && stepIdx > 0 && stepIdx < len(cfg.Actions[actIdx].SubActions) {
+					sas := cfg.Actions[actIdx].SubActions
+					sas[stepIdx-1], sas[stepIdx] = sas[stepIdx], sas[stepIdx-1]
+				}
+			})
+		})
+		downBtn := widget.NewButton("↓", func() {
+			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+				if actIdx < len(cfg.Actions) && stepIdx+1 < len(cfg.Actions[actIdx].SubActions) {
+					sas := cfg.Actions[actIdx].SubActions
+					sas[stepIdx+1], sas[stepIdx] = sas[stepIdx], sas[stepIdx+1]
+				}
+			})
+		})
+		if stepIdx == 0 {
+			upBtn.Disable()
+		}
+		if stepIdx+1 >= len(a.SubActions) {
+			downBtn.Disable()
+		}
+		editStepBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+			v.openSubActionDialog(actIdx, stepIdx)
+		})
+		editStepBtn.Importance = widget.MediumImportance
+		delStepBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
+			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+				if actIdx < len(cfg.Actions) && stepIdx < len(cfg.Actions[actIdx].SubActions) {
+					cfg.Actions[actIdx].SubActions = slices.Delete(cfg.Actions[actIdx].SubActions, stepIdx, stepIdx+1)
+				}
+			})
+		})
+		delStepBtn.Importance = widget.LowImportance
+
+		lbl := widget.NewLabel(fmt.Sprintf("%d. %s", stepIdx+1, v.summarizeSubAction(b, step)))
+		lbl.Wrapping = fyne.TextWrapWord
+		stepBtns := container.NewVBox(container.NewHBox(upBtn, downBtn, editStepBtn, newPaddingBox(8, 0, 0, 0, delStepBtn)))
+		subRows = append(subRows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, stepBtns), lbl))
+	}
+
+	stepUnit := "steps"
+	if len(a.SubActions) == 1 {
+		stepUnit = "step"
+	}
+	qTone := badgeSlate
+	if strings.Contains(strings.ToLower(v.queueName(b, qName)), "concurrent") {
+		qTone = badgeSky
+	}
+	hdr := container.NewHBox(
+		toggleBtn,
+		widget.NewLabelWithStyle(a.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		NewBadgePill(v.queueName(b, qName), qTone),
+		NewBadgePill(fmt.Sprintf("%d %s", len(a.SubActions), stepUnit), badgeSlate),
+		layout.NewSpacer(),
+		enabledChk,
+		newPaddingBox(6, 0, 0, 0, container.NewThemeOverride(testBtn, &skyButtonTheme{})),
+		addSubBtn,
+		editActBtn,
+		newPaddingBox(6, 0, 0, 0, delActBtn),
+	)
+	var detailItems []fyne.CanvasObject
+	if len(a.Variables) > 0 {
+		varBadges := make([]string, 0, len(a.Variables))
+		for _, av := range a.Variables {
+			varBadges = append(varBadges, fmt.Sprintf("%%action.%s%% (%s=%q)", av.Name, av.Kind, av.DefaultValue))
+		}
+		varLbl := widget.NewLabel("Action Vars: " + strings.Join(varBadges, ", "))
+		varLbl.Wrapping = fyne.TextWrapWord
+		detailItems = append(detailItems, container.NewThemeOverride(varLbl, &subtleTextTheme{}))
+	}
+	detailItems = append(detailItems, subRows...)
+	detailsBox := newPaddingBox(16, 4, 0, 2, NewSubgroupBox(container.NewVBox(detailItems...)))
+	if !expanded {
+		detailsBox.Hide()
+	}
+
+	return NewRowCard(container.NewVBox(hdr, detailsBox))
+}
+
 func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 	if v.actionsBox == nil {
 		return
 	}
+	namedGroups := actionGroupNames(b.Actions)
 	if v.actionsSummaryBox != nil {
 		enabledCount := 0
 		totalSteps := 0
@@ -1344,169 +1578,111 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 			}
 			totalSteps += len(a.SubActions)
 		}
-		v.actionsSummaryBox.Objects = []fyne.CanvasObject{
+		summaryPills := []fyne.CanvasObject{
 			NewBadgePill(fmt.Sprintf("%d Actions", len(b.Actions)), badgeSlate),
 			NewBadgePill(fmt.Sprintf("%d Enabled", enabledCount), badgeEmerald),
 			NewBadgePill(fmt.Sprintf("%d Total Steps", totalSteps), badgeSky),
-			layout.NewSpacer(),
 		}
+		if len(namedGroups) > 0 {
+			groupUnit := "Groups"
+			if len(namedGroups) == 1 {
+				groupUnit = "Group"
+			}
+			summaryPills = append(summaryPills, NewBadgePill(fmt.Sprintf("%d %s", len(namedGroups), groupUnit), badgeAmber))
+		}
+		summaryPills = append(summaryPills, layout.NewSpacer())
+		v.actionsSummaryBox.Objects = summaryPills
 		v.actionsSummaryBox.Refresh()
 	}
-	rows := make([]fyne.CanvasObject, 0, max(1, len(b.Actions)))
-	if len(b.Actions) == 0 {
-		rows = append(rows, widget.NewLabel("No actions configured yet. Click 'New Action' to build a workflow."))
-	}
-	for _, i := range sortedActionIndices(b.Actions) {
-		actIdx := i
-		a := b.Actions[i]
-		qName := a.QueueID
-		if qName == "" {
-			qName = "default"
-		}
-		expanded := v.expandedActions != nil && v.expandedActions[a.ID]
 
-		toggleText := "▸"
-		if expanded {
-			toggleText = "▾"
+	var rows []fyne.CanvasObject
+	switch {
+	case len(b.Actions) == 0:
+		rows = []fyne.CanvasObject{widget.NewLabel("No actions configured yet. Click 'New Action' to build a workflow.")}
+	case len(namedGroups) == 0:
+		rows = make([]fyne.CanvasObject, 0, len(b.Actions))
+		for _, i := range sortedActionIndices(b.Actions) {
+			rows = append(rows, v.buildActionRowCard(b, i))
 		}
-		toggleBtn := widget.NewButton(toggleText, func() {
-			if v.expandedActions == nil {
-				v.expandedActions = make(map[string]bool)
-			}
-			v.expandedActions[a.ID] = !expanded
-			v.refreshActions(v.currentConfig().Bot)
-		})
-		toggleBtn.Importance = widget.LowImportance
-
-		enabledChk := widget.NewCheck("Enabled", func(checked bool) {
-			if v.initializing {
-				return
-			}
-			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-				if actIdx < len(cfg.Actions) {
-					cfg.Actions[actIdx].Enabled = checked
+	default:
+		type groupBucket struct {
+			key          string
+			title        string
+			indices      []int
+			enabledCount int
+		}
+		buckets := make([]*groupBucket, 0, len(namedGroups)+1)
+		byKey := make(map[string]*groupBucket, len(namedGroups)+1)
+		for _, gName := range namedGroups {
+			k := strings.ToLower(gName)
+			gb := &groupBucket{key: k, title: gName}
+			buckets = append(buckets, gb)
+			byKey[k] = gb
+		}
+		ungrouped := &groupBucket{key: "", title: "Ungrouped"}
+		for _, idx := range sortedActionIndices(b.Actions) {
+			a := b.Actions[idx]
+			k := strings.ToLower(strings.TrimSpace(a.Group))
+			target := ungrouped
+			if k != "" {
+				if gb, ok := byKey[k]; ok {
+					target = gb
 				}
-			})
-		})
-		v.initializing = true
-		enabledChk.SetChecked(a.Enabled)
-		v.initializing = false
-
-		testBtn := widget.NewButtonWithIcon("Test Run", theme.MediaPlayIcon(), func() {
-			v.selectedActionID = a.ID
-			v.runSelectedActionTest()
-		})
-		addSubBtn := widget.NewButtonWithIcon("Add Step", theme.ContentAddIcon(), func() {
-			if v.expandedActions == nil {
-				v.expandedActions = make(map[string]bool)
 			}
-			v.expandedActions[a.ID] = true
-			v.openSubActionDialog(actIdx, -1)
-		})
-		editActBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
-			v.openActionDialog(actIdx)
-		})
-		delActBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-				if actIdx < len(cfg.Actions) {
-					cfg.Actions = slices.Delete(cfg.Actions, actIdx, actIdx+1)
+			target.indices = append(target.indices, idx)
+			if a.Enabled {
+				target.enabledCount++
+			}
+		}
+		if len(ungrouped.indices) > 0 {
+			buckets = append(buckets, ungrouped)
+		}
+
+		rows = make([]fyne.CanvasObject, 0, len(buckets))
+		for _, gb := range buckets {
+			if len(gb.indices) == 0 {
+				continue
+			}
+			groupKey := gb.key
+			collapsed := v.collapsedActionGroups != nil && v.collapsedActionGroups[groupKey]
+
+			toggleText := "▾"
+			if collapsed {
+				toggleText = "▸"
+			}
+			toggleBtn := widget.NewButton(toggleText, func() {
+				if v.collapsedActionGroups == nil {
+					v.collapsedActionGroups = make(map[string]bool)
 				}
+				v.collapsedActionGroups[groupKey] = !collapsed
+				v.refreshActions(v.currentConfig().Bot)
 			})
-		})
-		delActBtn.Importance = widget.LowImportance
+			toggleBtn.Importance = widget.LowImportance
 
-		subRows := make([]fyne.CanvasObject, 0, len(a.SubActions)*2+1)
-		if len(a.SubActions) == 0 {
-			subRows = append(subRows, widget.NewLabel("  (no sub-actions — click Add Step)"))
-		}
-		for sIdx, sa := range a.SubActions {
-			if sIdx > 0 {
-				stepSep := canvas.NewRectangle(colorCardHeaderSep)
-				stepSep.SetMinSize(fyne.NewSize(1, 1))
-				subRows = append(subRows, stepSep)
+			actionUnit := "actions"
+			if len(gb.indices) == 1 {
+				actionUnit = "action"
 			}
-			stepIdx := sIdx
-			step := sa
-			upBtn := widget.NewButton("↑", func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if actIdx < len(cfg.Actions) && stepIdx > 0 && stepIdx < len(cfg.Actions[actIdx].SubActions) {
-						sas := cfg.Actions[actIdx].SubActions
-						sas[stepIdx-1], sas[stepIdx] = sas[stepIdx], sas[stepIdx-1]
-					}
-				})
-			})
-			downBtn := widget.NewButton("↓", func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if actIdx < len(cfg.Actions) && stepIdx+1 < len(cfg.Actions[actIdx].SubActions) {
-						sas := cfg.Actions[actIdx].SubActions
-						sas[stepIdx+1], sas[stepIdx] = sas[stepIdx], sas[stepIdx+1]
-					}
-				})
-			})
-			if stepIdx == 0 {
-				upBtn.Disable()
-			}
-			if stepIdx+1 >= len(a.SubActions) {
-				downBtn.Disable()
-			}
-			editStepBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
-				v.openSubActionDialog(actIdx, stepIdx)
-			})
-			editStepBtn.Importance = widget.MediumImportance
-			delStepBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if actIdx < len(cfg.Actions) && stepIdx < len(cfg.Actions[actIdx].SubActions) {
-						cfg.Actions[actIdx].SubActions = slices.Delete(cfg.Actions[actIdx].SubActions, stepIdx, stepIdx+1)
-					}
-				})
-			})
-			delStepBtn.Importance = widget.LowImportance
+			hdr := NewCompactRowCard(container.NewHBox(
+				toggleBtn,
+				widget.NewLabelWithStyle(gb.title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+				NewBadgePill(fmt.Sprintf("%d %s", len(gb.indices), actionUnit), badgeSlate),
+				NewBadgePill(fmt.Sprintf("%d enabled", gb.enabledCount), badgeEmerald),
+				layout.NewSpacer(),
+			))
 
-			lbl := widget.NewLabel(fmt.Sprintf("%d. %s", stepIdx+1, v.summarizeSubAction(b, step)))
-			lbl.Wrapping = fyne.TextWrapWord
-			stepBtns := container.NewVBox(container.NewHBox(upBtn, downBtn, editStepBtn, newPaddingBox(8, 0, 0, 0, delStepBtn)))
-			subRows = append(subRows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, stepBtns), lbl))
-		}
-
-		stepUnit := "steps"
-		if len(a.SubActions) == 1 {
-			stepUnit = "step"
-		}
-		qTone := badgeSlate
-		if strings.Contains(strings.ToLower(v.queueName(b, qName)), "concurrent") {
-			qTone = badgeSky
-		}
-		hdr := container.NewHBox(
-			toggleBtn,
-			widget.NewLabelWithStyle(a.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			NewBadgePill(v.queueName(b, qName), qTone),
-			NewBadgePill(fmt.Sprintf("%d %s", len(a.SubActions), stepUnit), badgeSlate),
-			layout.NewSpacer(),
-			enabledChk,
-			newPaddingBox(6, 0, 0, 0, container.NewThemeOverride(testBtn, &skyButtonTheme{})),
-			addSubBtn,
-			editActBtn,
-			newPaddingBox(6, 0, 0, 0, delActBtn),
-		)
-		var detailItems []fyne.CanvasObject
-		if len(a.Variables) > 0 {
-			varBadges := make([]string, 0, len(a.Variables))
-			for _, av := range a.Variables {
-				varBadges = append(varBadges, fmt.Sprintf("%%action.%s%% (%s=%q)", av.Name, av.Kind, av.DefaultValue))
+			groupCards := make([]fyne.CanvasObject, 0, len(gb.indices))
+			for _, actIdx := range gb.indices {
+				groupCards = append(groupCards, v.buildActionRowCard(b, actIdx))
 			}
-			varLbl := widget.NewLabel("Action Vars: " + strings.Join(varBadges, ", "))
-			varLbl.Wrapping = fyne.TextWrapWord
-			detailItems = append(detailItems, container.NewThemeOverride(varLbl, &subtleTextTheme{}))
+			cardsWrap := newPaddingBox(14, 2, 0, 4, container.NewVBox(groupCards...))
+			if collapsed {
+				cardsWrap.Hide()
+			}
+			rows = append(rows, container.NewVBox(hdr, cardsWrap))
 		}
-		detailItems = append(detailItems, subRows...)
-		detailsBox := newPaddingBox(16, 4, 0, 2, NewSubgroupBox(container.NewVBox(detailItems...)))
-		if !expanded {
-			detailsBox.Hide()
-		}
-
-		cardBody := NewRowCard(container.NewVBox(hdr, detailsBox))
-		rows = append(rows, cardBody)
 	}
+
 	v.actionsBox.Objects = rows
 	v.actionsBox.Refresh()
 	if v.actionsBody != nil {
@@ -1550,6 +1726,12 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		}
 		op := strings.ToLower(strings.TrimSpace(sa.Operation))
 		switch op {
+		case "lookup_user":
+			target := strings.TrimSpace(sa.Target)
+			if target == "" {
+				target = "%targetUser%"
+			}
+			return fmt.Sprintf("Platform (%s): Lookup User %s", platName, target)
 		case "shoutout":
 			target := strings.TrimSpace(sa.Target)
 			if target == "" {
@@ -1765,9 +1947,29 @@ func (v *BotTabView) openActionDialog(idx int) {
 		cur = config.BotActionDef{ID: newBotItemID("act"), Enabled: true, QueueID: "default"}
 	}
 	curVars := slices.Clone(cur.Variables)
+	curTestArgs := maps.Clone(cur.TestArgs)
+	if curTestArgs == nil {
+		curTestArgs = make(map[string]string)
+	}
 
 	nameEntry := widget.NewEntry()
 	nameEntry.SetText(cur.Name)
+
+	existingGroups := actionGroupNames(cfg.Actions)
+	var groupWidget fyne.CanvasObject
+	var groupEntry *widget.Entry
+	if len(existingGroups) > 0 {
+		groupSelect := widget.NewSelectEntry(existingGroups)
+		groupSelect.SetPlaceHolder("Optional group (e.g. Shoutouts, OBS)")
+		groupSelect.SetText(cur.Group)
+		groupWidget = groupSelect
+		groupEntry = &groupSelect.Entry
+	} else {
+		groupEntry = widget.NewEntry()
+		groupEntry.SetPlaceHolder("Optional group (e.g. Shoutouts, OBS)")
+		groupEntry.SetText(cur.Group)
+		groupWidget = groupEntry
+	}
 
 	qLabels, qLabelToID, qIDToLabel := v.queueDisplayMap(cfg)
 	qSelect := widget.NewSelect(qLabels, nil)
@@ -1840,17 +2042,68 @@ func (v *BotTabView) openActionDialog(idx int) {
 		refreshActionVars()
 	})
 
+	testArgKeyEntry := widget.NewSelectEntry([]string{
+		"arg0", "targetUser", "rawInput", "user", "displayName",
+		"platform", "message", "amount", "count", "reward", "item",
+	})
+	testArgKeyEntry.SetPlaceHolder("token (e.g. arg0)")
+	testArgValEntry := widget.NewEntry()
+	testArgValEntry.SetPlaceHolder("test value (e.g. @KarenChauDesigns)")
+	testArgsBox := container.NewVBox()
+
+	var refreshTestArgs func()
+	refreshTestArgs = func() {
+		if len(curTestArgs) == 0 {
+			testArgsBox.Objects = []fyne.CanvasObject{
+				widget.NewLabelWithStyle("No custom Test Run overrides yet (defaults: user=\"tester\", arg0=\"test\").", fyne.TextAlignLeading, fyne.TextStyle{Italic: true}),
+			}
+			testArgsBox.Refresh()
+			return
+		}
+		keys := slices.Sorted(maps.Keys(curTestArgs))
+		rows := make([]fyne.CanvasObject, 0, len(keys))
+		for _, k := range keys {
+			argKey := k
+			rmBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+				delete(curTestArgs, argKey)
+				refreshTestArgs()
+			})
+			lbl := widget.NewLabel(fmt.Sprintf("%%%s%% = %q", argKey, curTestArgs[argKey]))
+			lbl.Wrapping = fyne.TextWrapWord
+			rows = append(rows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, container.NewVBox(rmBtn)), lbl))
+		}
+		testArgsBox.Objects = rows
+		testArgsBox.Refresh()
+	}
+	refreshTestArgs()
+
+	addTestArgBtn := widget.NewButtonWithIcon("Add Test Var", theme.ContentAddIcon(), func() {
+		k := strings.TrimSpace(strings.Trim(strings.TrimSpace(testArgKeyEntry.Text), "%"))
+		if k == "" {
+			return
+		}
+		curTestArgs[k] = testArgValEntry.Text
+		testArgKeyEntry.SetText("")
+		testArgValEntry.SetText("")
+		refreshTestArgs()
+	})
+
 	form := container.NewVScroll(container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Action Name", nameEntry),
+			widget.NewFormItem("Group", groupWidget),
 			widget.NewFormItem("Execution Queue", qSelect),
 		),
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Per-Action Variables (reset to default on each run of this action)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		container.NewGridWithColumns(4, varNameEntry, varKindSel, varDefEntry, addActionVarBtn),
 		actionVarsBox,
+		widget.NewSeparator(),
+		widget.NewLabelWithStyle("Test Run Variables (applied only when pressing Test Run)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		container.NewGridWithColumns(3, testArgKeyEntry, testArgValEntry, addTestArgBtn),
+		testArgsBox,
 	))
-	form.SetMinSize(fyne.NewSize(500, 360))
+	form.SetMinSize(fyne.NewSize(520, 460))
 
 	title := "New Bot Action"
 	if editing {
@@ -1864,10 +2117,19 @@ func (v *BotTabView) openActionDialog(idx int) {
 		if cur.Name == "" {
 			cur.Name = "Untitled Action"
 		}
+		cur.Group = strings.TrimSpace(groupEntry.Text)
+		if v.collapsedActionGroups != nil {
+			delete(v.collapsedActionGroups, strings.ToLower(cur.Group))
+		}
 		if qID, ok := qLabelToID[qSelect.Selected]; ok {
 			cur.QueueID = qID
 		}
 		cur.Variables = curVars
+		if len(curTestArgs) == 0 {
+			cur.TestArgs = nil
+		} else {
+			cur.TestArgs = maps.Clone(curTestArgs)
+		}
 		if !editing {
 			if v.expandedActions == nil {
 				v.expandedActions = make(map[string]bool)
@@ -2052,7 +2314,7 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			varKeyBox.Refresh()
 			return
 		}
-		varOptionToKey, varKeyToKind = populateBotVarKeyChoices(cfg, curAction, scopeKey, preferredKey, varKeySelect, varKeyHintLbl, varKindSelect, &syncingVarKey)
+		varOptionToKey, varKeyToKind = populateBotVarKeyChoices(cfg, curAction, scopeKey, preferredKey, []string{"int", "float"}, varKeySelect, varKeyHintLbl, varKindSelect, &syncingVarKey)
 		varKeyBox.Objects = []fyne.CanvasObject{varKeySelect, varKeyHintLbl}
 		varKeyBox.Refresh()
 	}
@@ -2189,8 +2451,14 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		targetActSelect.SetSelected(targetActLabels[0])
 	}
 
+	listBotVars := BotListTemplateVars(cfg, curAction, v.botStore())
+	numericBotVars := BotNumericTemplateVars(cfg, curAction, v.botStore())
+	listCondPresets := declaredListConditionPresetsWithStore(cfg, curAction, v.botStore())
+	numericCondPresets := declaredNumericConditionPresetsWithStore(cfg, curAction, v.botStore())
+
 	condEditor := newBotConditionEditor(v.window, v.obsClient(), cur, targetActLabels, targetMap, targetRevMap, botVars, condPresets, v.onStatus)
-	forEachEditor := newBotForEachEditor(v.window, cfg, curAction, cur, targetActLabels, targetMap, targetRevMap, botVars, v.onStatus)
+	condEditor.SetTypedChoices(listCondPresets, numericCondPresets, listBotVars, numericBotVars)
+	forEachEditor := newBotForEachEditor(v.window, cfg, curAction, cur, targetActLabels, targetMap, targetRevMap, listBotVars, v.onStatus)
 
 	detailsBox := container.NewVBox()
 	rebuildDetails := func(selectedLabel string) {
@@ -2890,11 +3158,18 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 	})
 	setVarBtn.Importance = widget.HighImportance
 	resetSessVarsBtn := widget.NewButtonWithIcon("Reset Session Vars", theme.ViewRefreshIcon(), func() {
-		if v.session != nil && v.session.BotEngine() != nil {
-			v.session.BotEngine().ResetSessionVars()
-			v.Refresh()
-			v.reportStatus("✓ Session variables reset to declared defaults.")
-		}
+		v.confirmDestructiveAction(
+			"Reset Session Variables",
+			"Reset all Session variables back to their declared defaults?\n\nGlobal variables will not be affected.",
+			"Reset All",
+			func() {
+				if v.session != nil && v.session.BotEngine() != nil {
+					v.session.BotEngine().ResetSessionVars()
+					v.Refresh()
+					v.reportStatus("✓ Session variables reset to declared defaults.")
+				}
+			},
+		)
 	})
 	resetSessVarsBtn.Importance = widget.MediumImportance
 
@@ -3099,13 +3374,8 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 			} else {
 				declaredGlobal[strings.ToLower(name)] = struct{}{}
 			}
-			liveVal := dv.DefaultValue
-			if st != nil {
-				if ve, ok := st.GetGlobalVar(name, isSession); ok {
-					liveVal = ve.Value
-				}
-			}
-			kindLbl := botOptionLabel(botVarKindOptions, dv.Kind)
+			effKind, liveVal := effectiveDeclaredVarKind(dv, st)
+			kindLbl := botOptionLabel(botVarKindOptions, effKind)
 			scopeText, scopeTone := "Global", badgeSky
 			if isSession {
 				scopeText, scopeTone = "Session", badgeAmber
@@ -3119,33 +3389,53 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 			tokenPillBg.StrokeWidth = 1
 			tokenPill := container.NewStack(tokenPillBg, newPaddingBox(6, 2, 6, 2, varToken))
 
-			currDisplay := formatBotVarCardValue(dv.Kind, liveVal)
-			defDisplay := formatBotVarCardValue(dv.Kind, dv.DefaultValue)
+			currDisplay := formatBotVarCardValue(effKind, liveVal)
+			defDisplay := formatBotVarCardValue(effKind, dv.DefaultValue)
 			varInfoLbl := widget.NewLabel(fmt.Sprintf("%s  •  Current: %s  •  Default: %s", kindLbl, currDisplay, defDisplay))
 			varInfoLbl.Wrapping = fyne.TextWrapWord
 			varInfoRow := container.NewThemeOverride(varInfoLbl, &subtleTextTheme{})
 
 			varName := name
 			varScope := dv.Scope
+			token := fmt.Sprintf("%s%s%%", tokenPrefix, name)
+			scopeLabel := scopeText
+			currPreview := truncateConfirmPreview(currDisplay, 120)
+			defPreview := truncateConfirmPreview(defDisplay, 120)
 			resetBtn := widget.NewButton("Reset", func() {
-				if v.session != nil && v.session.BotEngine() != nil {
-					_ = v.session.BotEngine().ResetDeclaredVar(varScope, varName)
-					v.Refresh()
-				}
+				v.confirmDestructiveAction(
+					fmt.Sprintf("Reset %s Variable", scopeLabel),
+					fmt.Sprintf("Reset %s back to its default value?\n\nCurrent: %s\nDefault: %s", token, currPreview, defPreview),
+					"Reset",
+					func() {
+						if v.session != nil && v.session.BotEngine() != nil {
+							_ = v.session.BotEngine().ResetDeclaredVar(varScope, varName)
+							v.Refresh()
+							v.reportStatus(fmt.Sprintf("✓ Reset %s to default.", token))
+						}
+					},
+				)
 			})
 			if liveVal == dv.DefaultValue {
 				resetBtn.Disable()
 			}
 			rmBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					cfg.Variables = slices.DeleteFunc(cfg.Variables, func(item config.BotVariableDef) bool {
-						return strings.EqualFold(item.Scope, varScope) && strings.EqualFold(item.Name, varName)
-					})
-				})
-				if st != nil {
-					_ = st.DeleteGlobalVar(varName, isSession)
-				}
-				v.Refresh()
+				v.confirmDestructiveAction(
+					fmt.Sprintf("Delete %s Variable", scopeLabel),
+					fmt.Sprintf("Permanently delete %s and its stored value?\n\nCurrent: %s\n\nActions referencing this token will evaluate to empty.", token, currPreview),
+					"Delete",
+					func() {
+						_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+							cfg.Variables = slices.DeleteFunc(cfg.Variables, func(item config.BotVariableDef) bool {
+								return strings.EqualFold(item.Scope, varScope) && strings.EqualFold(item.Name, varName)
+							})
+						})
+						if st != nil {
+							_ = st.DeleteGlobalVar(varName, isSession)
+						}
+						v.Refresh()
+						v.reportStatus(fmt.Sprintf("✓ Deleted %s variable %q.", strings.ToLower(scopeLabel), varName))
+					},
+				)
 			})
 			rmBtn.Importance = widget.LowImportance
 			top := container.NewHBox(NewBadgePill(scopeText, scopeTone), container.NewCenter(tokenPill), layout.NewSpacer(), resetBtn, newPaddingBox(8, 0, 0, 0, rmBtn))
@@ -3169,9 +3459,19 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 					}
 					key := ve.Key
 					isE := ephem
+					runtimeScopeLabel := scopeLbl
+					runtimePreview := truncateConfirmPreview(formatBotVarCardValue(ve.Kind, ve.Value), 120)
 					rm := widget.NewButton("", func() {
-						_ = st.DeleteGlobalVar(key, isE)
-						v.Refresh()
+						v.confirmDestructiveAction(
+							"Delete Runtime Variable",
+							fmt.Sprintf("Permanently delete runtime %s variable %q?\n\nCurrent: %s", runtimeScopeLabel, key, runtimePreview),
+							"Delete",
+							func() {
+								_ = st.DeleteGlobalVar(key, isE)
+								v.Refresh()
+								v.reportStatus(fmt.Sprintf("✓ Deleted runtime variable %q.", key))
+							},
+						)
 					})
 					rm.SetIcon(theme.DeleteIcon())
 					rows = append(rows, container.NewHBox(
@@ -3183,9 +3483,18 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 			}
 			for _, uv := range st.ListUserVars("", "") {
 				plat, uid, key := uv.Platform, uv.UserID, uv.Key
+				userValPreview := truncateConfirmPreview(formatBotVarCardValue(uv.Kind, uv.Value), 120)
 				rm := widget.NewButton("", func() {
-					_ = st.DeleteUserVar(plat, uid, key)
-					v.Refresh()
+					v.confirmDestructiveAction(
+						"Delete User Variable",
+						fmt.Sprintf("Permanently delete user variable %q for %s/%s?\n\nCurrent: %s", key, plat, uid, userValPreview),
+						"Delete",
+						func() {
+							_ = st.DeleteUserVar(plat, uid, key)
+							v.Refresh()
+							v.reportStatus(fmt.Sprintf("✓ Deleted user variable %q.", key))
+						},
+					)
 				})
 				rm.SetIcon(theme.DeleteIcon())
 				rows = append(rows, container.NewHBox(
@@ -3380,6 +3689,40 @@ func (v *BotTabView) buildOBSTab() fyne.CanvasObject {
 	return newPanelVScroll(container.NewVBox(card, newPaddingBox(0, 4, 0, 0, capsCard)))
 }
 
+func buildActionTestRunArgs(act *config.BotActionDef) map[string]string {
+	args := map[string]string{
+		"platform":    "twitch",
+		"user":        "tester",
+		"displayName": "tester",
+		"message":     "test run",
+		"arg0":        "test",
+		"targetUser":  "test",
+		"rawInput":    "test",
+	}
+	if act == nil || len(act.TestArgs) == 0 {
+		return args
+	}
+	overridden := make(map[string]bool, len(act.TestArgs))
+	for rawKey, val := range act.TestArgs {
+		k := strings.TrimSpace(strings.Trim(strings.TrimSpace(rawKey), "%"))
+		if k == "" {
+			continue
+		}
+		args[k] = val
+		overridden[k] = true
+	}
+	if overridden["arg0"] && !overridden["targetUser"] {
+		args["targetUser"] = strings.TrimPrefix(strings.TrimSpace(args["arg0"]), "@")
+	}
+	if overridden["arg0"] && !overridden["rawInput"] {
+		args["rawInput"] = args["arg0"]
+	}
+	if overridden["user"] && !overridden["displayName"] {
+		args["displayName"] = args["user"]
+	}
+	return args
+}
+
 func (v *BotTabView) runSelectedActionTest() {
 	if v.selectedActionID == "" {
 		v.reportStatus("Select an action first.")
@@ -3389,18 +3732,20 @@ func (v *BotTabView) runSelectedActionTest() {
 		v.reportStatus("Bot engine unavailable")
 		return
 	}
-	args := map[string]string{
-		"platform":    "twitch",
-		"user":        "tester",
-		"displayName": "tester",
-		"message":     "test run",
-		"arg0":        "test",
+	cfg := v.currentConfig().Bot
+	var selectedAction *config.BotActionDef
+	for i := range cfg.Actions {
+		if cfg.Actions[i].ID == v.selectedActionID {
+			selectedAction = &cfg.Actions[i]
+			break
+		}
 	}
+	args := buildActionTestRunArgs(selectedAction)
 	if err := v.session.BotEngine().RunActionByID(v.selectedActionID, args, false); err != nil {
 		v.reportStatus("Test Run failed: " + err.Error())
 		return
 	}
-	v.reportStatus("✓ Executed Test Run: " + v.actionName(v.currentConfig().Bot, v.selectedActionID))
+	v.reportStatus("✓ Executed Test Run: " + v.actionName(cfg, v.selectedActionID))
 }
 
 func (v *BotTabView) syncOBSFieldsFromConfig(b config.BotAutomationConfig) {
@@ -3537,10 +3882,43 @@ func splitCommaTrim(raw string) []string {
 	return out
 }
 
+func varKindAllowed(kind string, allowedKinds []string) bool {
+	if len(allowedKinds) == 0 {
+		return true
+	}
+	norm := strings.ToLower(strings.TrimSpace(kind))
+	if norm == "" {
+		norm = "string"
+	}
+	for _, ak := range allowedKinds {
+		if strings.EqualFold(norm, strings.TrimSpace(ak)) {
+			return true
+		}
+	}
+	return false
+}
+
+func emptyBotVarHint(scopeKey string, allowedKinds []string) string {
+	typeDesc := ""
+	switch {
+	case len(allowedKinds) == 1 && strings.EqualFold(allowedKinds[0], "list"):
+		typeDesc = "List / Array "
+	case len(allowedKinds) == 1 && strings.EqualFold(allowedKinds[0], "string"):
+		typeDesc = "Text "
+	case len(allowedKinds) > 0 && varKindAllowed("int", allowedKinds) && varKindAllowed("float", allowedKinds):
+		typeDesc = "numeric (Int / Float) "
+	}
+	if scopeKey == "action" {
+		return fmt.Sprintf("No %sPer-Action variables declared yet. Click Edit on this Action to declare one.", typeDesc)
+	}
+	return fmt.Sprintf("No %svariables declared for this scope yet. Declare one in Bot → Queues & Variables.", typeDesc)
+}
+
 func populateBotVarKeyChoices(
 	cfg config.BotAutomationConfig,
 	curAction *config.BotActionDef,
 	scopeKey, preferredKey string,
+	allowedKinds []string,
 	varKeySelect *widget.Select,
 	varKeyHintLbl *widget.Label,
 	varKindSelect *widget.Select,
@@ -3550,43 +3928,50 @@ func populateBotVarKeyChoices(
 	varOptionToKey = make(map[string]string)
 	varKeyToKind = make(map[string]string)
 	keyToOpt := make(map[string]string)
+	allDeclared := make(map[string]struct{})
+
+	addVar := func(name, kind string) {
+		allDeclared[strings.ToLower(name)] = struct{}{}
+		if !varKindAllowed(kind, allowedKinds) {
+			return
+		}
+		lbl := fmt.Sprintf("%s (%s)", name, botOptionLabel(botVarKindOptions, kind))
+		opts = append(opts, lbl)
+		varOptionToKey[lbl] = name
+		varKeyToKind[name] = kind
+		keyToOpt[strings.ToLower(name)] = lbl
+	}
 
 	switch scopeKey {
 	case "action":
 		if curAction != nil {
 			for _, av := range curAction.Variables {
-				lbl := fmt.Sprintf("%s (%s)", av.Name, botOptionLabel(botVarKindOptions, av.Kind))
-				opts = append(opts, lbl)
-				varOptionToKey[lbl] = av.Name
-				varKeyToKind[av.Name] = av.Kind
-				keyToOpt[strings.ToLower(av.Name)] = lbl
+				avCopy := av
+				avCopy.Scope = "action"
+				effKind, _ := effectiveDeclaredVarKind(avCopy, nil)
+				addVar(av.Name, effKind)
 			}
 		}
 	case "session":
 		for _, dv := range cfg.Variables {
 			if strings.EqualFold(dv.Scope, "session") {
-				lbl := fmt.Sprintf("%s (%s)", dv.Name, botOptionLabel(botVarKindOptions, dv.Kind))
-				opts = append(opts, lbl)
-				varOptionToKey[lbl] = dv.Name
-				varKeyToKind[dv.Name] = dv.Kind
-				keyToOpt[strings.ToLower(dv.Name)] = lbl
+				effKind, _ := effectiveDeclaredVarKind(dv, nil)
+				addVar(dv.Name, effKind)
 			}
 		}
 	default:
 		for _, dv := range cfg.Variables {
 			if !strings.EqualFold(dv.Scope, "session") {
-				lbl := fmt.Sprintf("%s (%s)", dv.Name, botOptionLabel(botVarKindOptions, dv.Kind))
-				opts = append(opts, lbl)
-				varOptionToKey[lbl] = dv.Name
-				varKeyToKind[dv.Name] = dv.Kind
-				keyToOpt[strings.ToLower(dv.Name)] = lbl
+				effKind, _ := effectiveDeclaredVarKind(dv, nil)
+				addVar(dv.Name, effKind)
 			}
 		}
 	}
 
 	cleanPref := strings.TrimSpace(preferredKey)
 	if cleanPref != "" {
-		if _, exists := keyToOpt[strings.ToLower(cleanPref)]; !exists {
+		_, inScope := allDeclared[strings.ToLower(cleanPref)]
+		if _, exists := keyToOpt[strings.ToLower(cleanPref)]; !exists && !inScope {
 			legacyLbl := cleanPref + " (Undeclared)"
 			opts = append(opts, legacyLbl)
 			varOptionToKey[legacyLbl] = cleanPref
@@ -3599,11 +3984,7 @@ func populateBotVarKeyChoices(
 	if len(opts) == 0 {
 		varKeySelect.ClearSelected()
 		varKeySelect.Disable()
-		if scopeKey == "action" {
-			varKeyHintLbl.SetText("No Per-Action variables declared yet. Click Edit on this Action to declare one.")
-		} else {
-			varKeyHintLbl.SetText("No variables declared for this scope yet. Declare one in Bot → Queues & Variables.")
-		}
+		varKeyHintLbl.SetText(emptyBotVarHint(scopeKey, allowedKinds))
 		varKeyHintLbl.Show()
 	} else {
 		varKeySelect.Enable()
@@ -3690,24 +4071,38 @@ func newBotSetVarEditor(
 	ed.varKeyHintLbl.TextStyle = fyne.TextStyle{Italic: true}
 	ed.varKeyHintLbl.Wrapping = fyne.TextWrapWord
 
+	ed.modeSelect = widget.NewSelect(botOptionLabels(botSetVarModeOptions), nil)
+	initMode := strings.ToLower(strings.TrimSpace(cur.ValueMode))
+	if initMode == "" && strings.TrimSpace(cur.Key) != "" {
+		initMode = "direct"
+	}
+
 	ed.varKeySelect = widget.NewSelect(nil, func(sel string) {
 		if ed.syncing {
 			return
 		}
 		if k, ok := ed.varOptionToKey[sel]; ok {
 			if kind, hasKind := ed.varKeyToKind[k]; hasKind && kind != "" {
+				ed.syncing = true
 				ed.varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, kind))
+				ed.syncing = false
 			}
 		}
+		curScope := botOptionKey(botVarScopeOptions, ed.scopeSelect.Selected)
+		curMode := botOptionKey(botSetVarModeOptions, ed.modeSelect.Selected)
+		ed.syncModesForKind(ed.selectedVarKind(curScope), curMode)
+		ed.rebuild()
 	})
-	ed.varKeyBox = container.NewVBox(ed.varKeySelect, ed.varKeyHintLbl)
-
-	ed.modeSelect = widget.NewSelect(botOptionLabels(botSetVarModeOptions), nil)
-	initMode := strings.ToLower(strings.TrimSpace(cur.ValueMode))
-	if initMode == "" {
-		initMode = "direct"
+	ed.varKindSelect.OnChanged = func(_ string) {
+		if ed.syncing {
+			return
+		}
+		curScope := botOptionKey(botVarScopeOptions, ed.scopeSelect.Selected)
+		curMode := botOptionKey(botSetVarModeOptions, ed.modeSelect.Selected)
+		ed.syncModesForKind(ed.selectedVarKind(curScope), curMode)
+		ed.rebuild()
 	}
-	ed.modeSelect.SetSelected(botOptionLabel(botSetVarModeOptions, initMode))
+	ed.varKeyBox = container.NewVBox(ed.varKeySelect, ed.varKeyHintLbl)
 
 	ed.valEntry = widget.NewEntry()
 	ed.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
@@ -3729,10 +4124,13 @@ func newBotSetVarEditor(
 	ed.regexHintLbl.Wrapping = fyne.TextWrapWord
 
 	ed.root = container.NewVBox()
-	ed.syncScopeKey(initScope, cur.Key)
+	ed.syncScopeKey(initScope, cur.Key, initMode)
 	ed.rebuild()
 
 	ed.scopeSelect.OnChanged = func(sel string) {
+		if ed.syncing {
+			return
+		}
 		nextScope := botOptionKey(botVarScopeOptions, sel)
 		pref := strings.TrimSpace(cur.Key)
 		switch {
@@ -3745,45 +4143,139 @@ func newBotSetVarEditor(
 				pref = k
 			}
 		}
-		ed.syncScopeKey(nextScope, pref)
+		curMode := botOptionKey(botSetVarModeOptions, ed.modeSelect.Selected)
+		ed.syncScopeKey(nextScope, pref, curMode)
 		ed.rebuild()
 	}
 	ed.modeSelect.OnChanged = func(_ string) {
+		if ed.syncing {
+			return
+		}
 		ed.rebuild()
 	}
 
 	return ed
 }
 
+func setVarModesForKind(kind string) []botOption {
+	pick := func(keys ...string) []botOption {
+		out := make([]botOption, 0, len(keys))
+		for _, k := range keys {
+			for _, opt := range botSetVarModeOptions {
+				if opt.Key == k {
+					out = append(out, opt)
+					break
+				}
+			}
+		}
+		return out
+	}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "list":
+		return pick("list_add_unique", "list_append", "list_remove", "list_clear", "direct")
+	case "int", "float", "bool":
+		return pick("direct")
+	default:
+		return pick("direct", "regex_extract", "regex_replace")
+	}
+}
+
+func (e *botSetVarEditor) isDeclaredVarSelected(scope string) bool {
+	if scope == "arg" || scope == "user_persistent" {
+		return false
+	}
+	selKey := strings.TrimSpace(e.varOptionToKey[e.varKeySelect.Selected])
+	if selKey == "" {
+		return true
+	}
+	_, declared := e.varKeyToKind[selKey]
+	return declared
+}
+
+func (e *botSetVarEditor) selectedVarKind(scope string) string {
+	switch scope {
+	case "arg":
+		return "string"
+	case "user_persistent":
+		k := botOptionKey(botVarKindOptions, e.varKindSelect.Selected)
+		if k == "" {
+			return "string"
+		}
+		return k
+	default:
+		if selKey, ok := e.varOptionToKey[e.varKeySelect.Selected]; ok {
+			if kind, declared := e.varKeyToKind[selKey]; declared && strings.TrimSpace(kind) != "" {
+				return strings.ToLower(strings.TrimSpace(kind))
+			}
+		}
+		k := botOptionKey(botVarKindOptions, e.varKindSelect.Selected)
+		if k == "" {
+			return "string"
+		}
+		return k
+	}
+}
+
+func (e *botSetVarEditor) syncModesForKind(kind, preferredMode string) {
+	allowed := setVarModesForKind(kind)
+	if len(allowed) == 0 {
+		allowed = setVarModesForKind("string")
+	}
+	chosen := allowed[0].Key
+	cleanPref := strings.ToLower(strings.TrimSpace(preferredMode))
+	for _, opt := range allowed {
+		if strings.EqualFold(opt.Key, cleanPref) {
+			chosen = opt.Key
+			break
+		}
+	}
+	e.syncing = true
+	e.modeSelect.Options = botOptionLabels(allowed)
+	e.modeSelect.SetSelected(botOptionLabel(allowed, chosen))
+	e.modeSelect.Refresh()
+	e.syncing = false
+}
+
 func (e *botSetVarEditor) CanvasObject() fyne.CanvasObject {
 	return e.root
 }
 
-func (e *botSetVarEditor) syncScopeKey(scopeKey, preferredKey string) {
+func (e *botSetVarEditor) syncScopeKey(scopeKey, preferredKey, preferredMode string) {
 	switch scopeKey {
 	case "arg":
 		if strings.TrimSpace(e.argKeyEntry.Text) == "" && strings.TrimSpace(preferredKey) != "" {
 			e.argKeyEntry.SetText(strings.TrimSpace(preferredKey))
 		}
+		e.syncing = true
 		e.varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, "string"))
 		e.varKindSelect.Disable()
+		e.syncing = false
+		e.syncModesForKind("string", preferredMode)
 		e.varKeyBox.Objects = []fyne.CanvasObject{e.argKeyEntry}
 		e.varKeyBox.Refresh()
 	case "user_persistent":
 		e.varKindSelect.Enable()
+		e.syncModesForKind(e.selectedVarKind(scopeKey), preferredMode)
 		e.varKeyBox.Objects = []fyne.CanvasObject{e.userKeyEntry}
 		e.varKeyBox.Refresh()
 	default:
-		e.varKindSelect.Enable()
-		e.varOptionToKey, e.varKeyToKind = populateBotVarKeyChoices(e.cfg, e.curAction, scopeKey, preferredKey, e.varKeySelect, e.varKeyHintLbl, e.varKindSelect, &e.syncing)
+		e.varOptionToKey, e.varKeyToKind = populateBotVarKeyChoices(e.cfg, e.curAction, scopeKey, preferredKey, nil, e.varKeySelect, e.varKeyHintLbl, e.varKindSelect, &e.syncing)
+		if e.isDeclaredVarSelected(scopeKey) {
+			e.varKindSelect.Disable()
+		} else {
+			e.varKindSelect.Enable()
+		}
+		e.syncModesForKind(e.selectedVarKind(scopeKey), preferredMode)
 		e.varKeyBox.Objects = []fyne.CanvasObject{e.varKeySelect, e.varKeyHintLbl}
 		e.varKeyBox.Refresh()
 	}
 }
 
 func (e *botSetVarEditor) rebuild() {
-	mode := botOptionKey(botSetVarModeOptions, e.modeSelect.Selected)
 	scope := botOptionKey(botVarScopeOptions, e.scopeSelect.Selected)
+	kind := e.selectedVarKind(scope)
+	allowedModes := setVarModesForKind(kind)
+	mode := botOptionKey(allowedModes, e.modeSelect.Selected)
 	keyLabel := "Variable"
 	if scope == "arg" {
 		keyLabel = "Argument"
@@ -3793,10 +4285,12 @@ func (e *botSetVarEditor) rebuild() {
 		widget.NewFormItem("Scope", e.scopeSelect),
 		widget.NewFormItem(keyLabel, e.varKeyBox),
 	}
-	if scope != "arg" {
+	if scope == "user_persistent" || (scope != "arg" && !e.isDeclaredVarSelected(scope)) {
 		items = append(items, widget.NewFormItem("Type", e.varKindSelect))
 	}
-	items = append(items, widget.NewFormItem("Value Mode", e.modeSelect))
+	if len(allowedModes) > 1 {
+		items = append(items, widget.NewFormItem("Value Mode", e.modeSelect))
+	}
 
 	switch mode {
 	case "regex_extract", "regex_replace":
@@ -3832,7 +4326,11 @@ func (e *botSetVarEditor) rebuild() {
 		clearHint.Wrapping = fyne.TextWrapWord
 		items = append(items, widget.NewFormItem("", clearHint))
 	default:
-		e.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
+		if kind == "list" {
+			e.valEntry.SetPlaceHolder("Comma-separated items (e.g. Alice, Bob) or %token%")
+		} else {
+			e.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
+		}
 		items = append(items,
 			widget.NewFormItem("Value", withBotVarHelpVars(e.win, "Variable Value", e.valEntry, e.botVars, e.onStatus)),
 		)
@@ -3850,15 +4348,13 @@ func (e *botSetVarEditor) ApplyTo(dst *config.BotSubActionDef) {
 	switch dst.Scope {
 	case "arg":
 		dst.Key = strings.TrimSpace(e.argKeyEntry.Text)
-		dst.VarKind = "string"
 	case "user_persistent":
 		dst.Key = strings.TrimSpace(e.userKeyEntry.Text)
-		dst.VarKind = botOptionKey(botVarKindOptions, e.varKindSelect.Selected)
 	default:
 		dst.Key = strings.TrimSpace(e.varOptionToKey[e.varKeySelect.Selected])
-		dst.VarKind = botOptionKey(botVarKindOptions, e.varKindSelect.Selected)
 	}
-	mode := botOptionKey(botSetVarModeOptions, e.modeSelect.Selected)
+	dst.VarKind = e.selectedVarKind(dst.Scope)
+	mode := botOptionKey(setVarModesForKind(dst.VarKind), e.modeSelect.Selected)
 	switch mode {
 	case "regex_extract", "regex_replace":
 		dst.Value = e.valEntry.Text
@@ -3916,7 +4412,11 @@ func declaredListTokens(botCfg config.BotAutomationConfig, action *config.BotAct
 	var globalTokens, sessionTokens, actionTokens []string
 	for _, dv := range botCfg.Variables {
 		name := strings.TrimSpace(dv.Name)
-		if name == "" || !strings.EqualFold(dv.Kind, "list") {
+		if name == "" {
+			continue
+		}
+		kind, _ := effectiveDeclaredVarKind(dv, nil)
+		if kind != "list" {
 			continue
 		}
 		if strings.EqualFold(dv.Scope, "session") {
@@ -3928,7 +4428,13 @@ func declaredListTokens(botCfg config.BotAutomationConfig, action *config.BotAct
 	if action != nil {
 		for _, av := range action.Variables {
 			name := strings.TrimSpace(av.Name)
-			if name == "" || !strings.EqualFold(av.Kind, "list") {
+			if name == "" {
+				continue
+			}
+			avCopy := av
+			avCopy.Scope = "action"
+			kind, _ := effectiveDeclaredVarKind(avCopy, nil)
+			if kind != "list" {
 				continue
 			}
 			actionTokens = append(actionTokens, fmt.Sprintf("%%action.%s%%", name))
@@ -3941,15 +4447,58 @@ func declaredListTokens(botCfg config.BotAutomationConfig, action *config.BotAct
 	return out
 }
 
-type botForEachEditor struct {
-	targetMap map[string]string
+func filterBotListHelpVars(cfg config.BotAutomationConfig, action *config.BotActionDef, provided []TemplateVar) []TemplateVar {
+	allowed := make(map[string]struct{})
+	for _, tok := range declaredListTokens(cfg, action) {
+		allowed[strings.ToLower(tok)] = struct{}{}
+	}
+	allowed["%rawinput%"] = struct{}{}
+	allowed["%httpresponse%"] = struct{}{}
 
-	listSourceEntry *widget.SelectEntry
-	targetActSelect *widget.Select
-	itemVarEntry    *widget.SelectEntry
-	delayEntry      *widget.Entry
-	stopOnBreakChk  *widget.Check
-	root            *fyne.Container
+	var filtered []TemplateVar
+	seen := make(map[string]struct{})
+	for _, tv := range provided {
+		key := strings.ToLower(strings.TrimSpace(tv.Var))
+		if strings.Contains(key, "<list>") {
+			continue
+		}
+		_, isAllowed := allowed[key]
+		isListDesc := strings.Contains(strings.ToLower(tv.Desc), "(list)")
+		if isAllowed || isListDesc {
+			if _, dup := seen[key]; !dup {
+				filtered = append(filtered, tv)
+				seen[key] = struct{}{}
+			}
+		}
+	}
+	if len(filtered) == 0 {
+		return BotListTemplateVars(cfg, action, nil)
+	}
+	for _, fallback := range []TemplateVar{
+		{Var: "%rawInput%", Desc: "Comma-separated arguments typed after a !command"},
+		{Var: "%httpResponse%", Desc: "JSON array or comma/newline-separated HTTP response body"},
+	} {
+		key := strings.ToLower(fallback.Var)
+		if _, dup := seen[key]; !dup {
+			filtered = append(filtered, fallback)
+			seen[key] = struct{}{}
+		}
+	}
+	return filtered
+}
+
+type botForEachEditor struct {
+	targetMap    map[string]string
+	listHelpVars []TemplateVar
+
+	listSourceEntry  *widget.Entry
+	listSourceSelect *widget.SelectEntry
+	listHintLbl      *widget.Label
+	targetActSelect  *widget.Select
+	itemVarEntry     *widget.SelectEntry
+	delayEntry       *widget.Entry
+	stopOnBreakChk   *widget.Check
+	root             *fyne.Container
 }
 
 func newBotForEachEditor(
@@ -3962,16 +4511,51 @@ func newBotForEachEditor(
 	botVars []TemplateVar,
 	onStatus func(string),
 ) *botForEachEditor {
-	if len(botVars) == 0 {
-		botVars = BotTemplateVars()
-	}
+	listVars := filterBotListHelpVars(cfg, curAction, botVars)
 	ed := &botForEachEditor{
-		targetMap: targetMap,
+		targetMap:    targetMap,
+		listHelpVars: listVars,
 	}
 
-	ed.listSourceEntry = widget.NewSelectEntry(declaredListTokens(cfg, curAction))
-	ed.listSourceEntry.SetPlaceHolder("%session.shouted_out% or %global.vip_shoutouts%")
-	ed.listSourceEntry.SetText(cur.ListSource)
+	var listTokens []string
+	seenTok := make(map[string]struct{})
+	for _, tok := range declaredListTokens(cfg, curAction) {
+		k := strings.ToLower(strings.TrimSpace(tok))
+		if _, dup := seenTok[k]; !dup {
+			listTokens = append(listTokens, tok)
+			seenTok[k] = struct{}{}
+		}
+	}
+	for _, tv := range listVars {
+		if !strings.Contains(strings.ToLower(tv.Desc), "(list)") {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(tv.Var))
+		if _, dup := seenTok[k]; !dup {
+			listTokens = append(listTokens, tv.Var)
+			seenTok[k] = struct{}{}
+		}
+	}
+
+	ed.listHintLbl = widget.NewLabel("")
+	ed.listHintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	ed.listHintLbl.Wrapping = fyne.TextWrapWord
+
+	var listSourceRow fyne.CanvasObject
+	if len(listTokens) > 0 {
+		ed.listSourceSelect = widget.NewSelectEntry(listTokens)
+		ed.listSourceEntry = &ed.listSourceSelect.Entry
+		ed.listSourceSelect.SetPlaceHolder("e.g. %session.shouted_out%")
+		ed.listSourceSelect.SetText(cur.ListSource)
+		ed.listHintLbl.SetText(fmt.Sprintf("Pick from %d declared List / Array variable(s), or type a %%token%% / comma-separated list.", len(listTokens)))
+		listSourceRow = withBotVarHelpSelectVars(win, "List Source", ed.listSourceSelect, listVars, onStatus)
+	} else {
+		ed.listSourceEntry = widget.NewEntry()
+		ed.listSourceEntry.SetPlaceHolder("e.g. %session.shouted_out%")
+		ed.listSourceEntry.SetText(cur.ListSource)
+		ed.listHintLbl.SetText("No List / Array variables declared yet — declare one in Bot → Queues & Variables, or type a %token% / comma-separated list.")
+		listSourceRow = withBotVarHelpVars(win, "List Source", ed.listSourceEntry, listVars, onStatus)
+	}
 
 	ed.targetActSelect = widget.NewSelect(targetActLabels, nil)
 	if lbl, ok := targetRevMap[cur.TargetActionID]; ok {
@@ -4000,7 +4584,8 @@ func newBotForEachEditor(
 	hintLbl.Wrapping = fyne.TextWrapWord
 
 	form := widget.NewForm(
-		widget.NewFormItem("List Source", withBotVarHelpSelectVars(win, "List Source", ed.listSourceEntry, botVars, onStatus)),
+		widget.NewFormItem("List Source", listSourceRow),
+		widget.NewFormItem("", ed.listHintLbl),
 		widget.NewFormItem("Target Action", ed.targetActSelect),
 		widget.NewFormItem("Item Argument", ed.itemVarEntry),
 		widget.NewFormItem("Delay Between Items (ms)", ed.delayEntry),
@@ -4028,4 +4613,40 @@ func (e *botForEachEditor) ApplyTo(dst *config.BotSubActionDef) {
 	delayMs, _ := strconv.Atoi(strings.TrimSpace(e.delayEntry.Text))
 	dst.DelayMs = max(0, delayMs)
 	dst.StopOnBreak = e.stopOnBreakChk.Checked
+}
+
+func (v *BotTabView) confirmDestructiveAction(title, message, confirmLabel string, onConfirm func()) {
+	if onConfirm == nil {
+		return
+	}
+	if v.confirmActionFn != nil {
+		v.confirmActionFn(title, message, confirmLabel, onConfirm)
+		return
+	}
+	if v.window == nil {
+		return
+	}
+	if strings.TrimSpace(confirmLabel) == "" {
+		confirmLabel = "Confirm"
+	}
+	dlg := dialog.NewConfirm(title, message, func(ok bool) {
+		if ok {
+			onConfirm()
+		}
+	}, v.window)
+	dlg.SetDismissText("Cancel")
+	dlg.SetConfirmText(confirmLabel)
+	dlg.SetConfirmImportance(widget.DangerImportance)
+	dlg.Show()
+}
+
+func truncateConfirmPreview(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "…"
 }

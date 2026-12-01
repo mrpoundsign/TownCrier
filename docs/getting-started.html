@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Getting Started in 5 Minutes | TownCrier Documentation</title>
-  <meta name="description" content="Install TownCrier, route offline neural TTS audio into OBS Studio, connect Twitch/YouTube/Kick/TikTok chat, and test safely with --config-dir profile isolation.">
+  <meta name="description" content="Install TownCrier on Windows, macOS, or Linux, pick a voice pack, route offline neural TTS audio into OBS Studio, and connect Twitch, YouTube, Kick, or TikTok chat.">
   <link rel="canonical" href="https://mrpoundsign.com/TownCrier/getting-started.html">
   <link rel="icon" type="image/png" href="icon.png">
   <link rel="stylesheet" href="site.css">
@@ -39,11 +39,12 @@
                   <li><a class="sidebar-sublink" href="#obs-audio">2. Audio &amp; OBS Routing</a></li>
                   <li><a class="sidebar-sublink" href="#connect-stream">3. Connect Platforms</a></li>
                   <li><a class="sidebar-sublink" href="#live-controls">4. Go Live &amp; Safety</a></li>
-                  <li><a class="sidebar-sublink" href="#next-steps">5. Next Steps &amp; Profiles</a></li>
+                  <li><a class="sidebar-sublink" href="#next-steps">5. Next Steps</a></li>
                 </ul>
               </li>
               <li><a class="sidebar-link" href="features.html">Features &amp; Config Guide</a></li>
               <li><a class="sidebar-link" href="automation.html">Voice, OBS &amp; Automation</a></li>
+              <li><a class="sidebar-link" href="actions.html">Actions, Vars &amp; Recipes</a></li>
               <li><a class="sidebar-link" href="translation-guides.html">Translation Setup Guides</a></li>
               <li><a class="sidebar-link" href="api.html">Control API Reference</a></li>
             </ul>
@@ -73,22 +74,19 @@
           <div class="page-title-banner">
             <span class="badge">Quick Start</span>
             <h1>Getting Started in 5 Minutes</h1>
-            <p>Go from download to live offline neural TTS in OBS Studio without touching cloud TTS keys or risking your existing setup.</p>
+            <p>Go from download to live offline neural TTS in OBS Studio&mdash;no cloud TTS accounts or API keys required.</p>
           </div>
 
           <section id="install" class="card">
             <span class="badge">Step 1</span>
-            <h2>1. Install TownCrier &amp; Download a Voice Pack</h2>
+            <h2>1. Install &amp; Launch TownCrier</h2>
             <p>
-              Download either <strong><code>TownCrier-Setup.exe</code></strong> (recommended Windows installer with optional voice-pack pre-download and automatic SHA-256 verified updates) or the standalone <strong>portable <code>.exe</code></strong> from <a href="https://github.com/mrpoundsign/TownCrier/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>.
+              Grab the latest release for your operating system from <a href="https://github.com/mrpoundsign/TownCrier/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>:
             </p>
             <ul>
-              <li><strong>Pick a Neural Voice Engine:</strong> TownCrier ships support for <strong>Supertonic</strong> (ultra-fast multi-speaker neural TTS, ideal for CPU or rapid bursts) and <strong>Kokoro-82M</strong> (expressive multi-accent neural voices accelerated via DirectML GPU or CPU). You can install or switch models anytime in <strong>Settings &rarr; TTS &amp; Hardware</strong>.</li>
-              <li><strong>Safe Sandbox Profile (Optional):</strong> Want to test settings, record tutorials, or experiment without altering your live streaming profile? Launch TownCrier with <code>--config-dir</code>:
-                <div class="callout">
-                  <p><code>TownCrier.exe --config-dir .\sandbox-profile</code> (or set <code>TOWNCRIER_CONFIG_DIR</code>) isolates <code>config.json</code>, SQLite event logs, window state, and credentials into a separate profile directory.</p>
-                </div>
-              </li>
+              <li><strong>Windows:</strong> Download and run <strong><code>TownCrier-Setup.exe</code></strong> (installs TownCrier, optionally pre-downloads a voice pack, and enables built-in updates).</li>
+              <li><strong>macOS &amp; Linux:</strong> Download the release for your platform and launch the TownCrier app directly.</li>
+              <li><strong>Choose a Voice Pack:</strong> Start with <strong>Supertonic</strong> (fast, lightweight default) or add <strong>Kokoro-82M</strong> (with optional DirectML GPU acceleration on Windows) anytime in <strong>Settings &rarr; TTS &amp; Hardware</strong>.</li>
             </ul>
           </section>
 
@@ -160,7 +158,11 @@
               </a>
               <a class="start-card" href="automation.html">
                 <strong>Voice, OBS &amp; Automation</strong>
-                <span>Set up offline Whisper voice commands, Channel Points / Bits / cross-platform triggers, queues, variables, and OBS WebSocket v5 scenes.</span>
+                <span>Set up offline Whisper voice commands, Channel Points / Bits / cross-platform triggers, queues, and OBS WebSocket v5 scenes.</span>
+              </a>
+              <a class="start-card" href="actions.html">
+                <strong>Actions, Vars &amp; Recipes</strong>
+                <span>Learn chat arguments (<code>%arg0%</code>, <code>%targetUser%</code>), variable scopes, lists, <code>For Each</code> loops, and step-by-step recipes.</span>
               </a>
               <a class="start-card" href="translation-guides.html">
                 <strong>Translation Setup Guides</strong>
@@ -181,6 +183,7 @@
             <a href="getting-started.html">Getting Started</a>
             <a href="features.html">Features &amp; Config Guide</a>
             <a href="automation.html">Voice, OBS &amp; Automation</a>
+            <a href="actions.html">Actions &amp; Recipes</a>
             <a href="translation-guides.html">Translation Guides</a>
             <a href="api.html">Control API Reference</a>
             <a href="privacy.html">Privacy Policy</a>

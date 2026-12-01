@@ -3986,6 +3986,19 @@ func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformAct
 
 	op := strings.ToLower(strings.TrimSpace(req.Operation))
 	switch op {
+	case "lookup_user":
+		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
+		info, exists, err := s.twitchConnector.LookupUser(ctx, target)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{
+			ResolvedUser:    info.Login,
+			ResolvedDisplay: info.DisplayName,
+			ResolvedID:      info.ID,
+			UserExists:      &exists,
+		}, nil
+
 	case "shoutout":
 		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
 		if target == "" {

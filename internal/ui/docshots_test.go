@@ -270,11 +270,14 @@ func newDocShotsConfig() *config.Config {
 			{Name: "shoutout_count", Scope: "global", Kind: "int", DefaultValue: "42"},
 			{Name: "current_goal", Scope: "global", Kind: "string", DefaultValue: "Boss Rush No-Hit"},
 			{Name: "hype_streak", Scope: "session", Kind: "int", DefaultValue: "3"},
+			{Name: "vip_streamers", Scope: "global", Kind: "list", DefaultValue: `["PixelKnight","MiraK"]`},
+			{Name: "shouted_out", Scope: "session", Kind: "list", DefaultValue: `["PixelKnight"]`},
 		},
 		Actions: []config.BotActionDef{
 			{
 				ID:      "act-zoom-drama",
 				Name:    "Zoom Dramatic Camera",
+				Group:   "OBS & Scenes",
 				Enabled: true,
 				QueueID: "default",
 				SubActions: []config.BotSubActionDef{
@@ -314,6 +317,7 @@ func newDocShotsConfig() *config.Config {
 			{
 				ID:      "act-sub-celebration",
 				Name:    "New Sub Celebration",
+				Group:   "Community & Shoutouts",
 				Enabled: true,
 				QueueID: "default",
 				SubActions: []config.BotSubActionDef{
@@ -356,6 +360,7 @@ func newDocShotsConfig() *config.Config {
 			{
 				ID:      "act-brb-switch",
 				Name:    "BRB Scene Switch",
+				Group:   "OBS & Scenes",
 				Enabled: true,
 				QueueID: "concurrent",
 				SubActions: []config.BotSubActionDef{
@@ -381,6 +386,58 @@ func newDocShotsConfig() *config.Config {
 						Text:    "Stepping away for two minutes!",
 						VoiceID: "supertonic:f1",
 						Speed:   1.0,
+					},
+				},
+			},
+			{
+				ID:      "act-add-streamer",
+				Name:    "Add Verified Streamer",
+				Group:   "Community & Shoutouts",
+				Enabled: true,
+				QueueID: "default",
+				Variables: []config.BotVariableDef{
+					{Name: "status_note", Scope: "action", Kind: "string", DefaultValue: "verified"},
+				},
+				TestArgs: map[string]string{
+					"arg0": "@PixelKnight",
+					"user": "Mod_Alex",
+				},
+				SubActions: []config.BotSubActionDef{
+					{
+						ID:        "sa-add-1",
+						Kind:      "platform_action",
+						Enabled:   true,
+						Platform:  "twitch",
+						Operation: "lookup_user",
+						Target:    "%targetUser%",
+					},
+					{
+						ID:       "sa-add-2",
+						Kind:     "if_else",
+						Enabled:  true,
+						LHS:      "%lookupExists%",
+						Operator: "eq",
+						RHS:      "false",
+						ThenSubActions: []config.BotSubActionDef{
+							{ID: "sa-add-2b", Kind: "break", Enabled: true},
+						},
+					},
+					{
+						ID:        "sa-add-3",
+						Kind:      "set_var",
+						Enabled:   true,
+						Scope:     "global_persistent",
+						Key:       "vip_streamers",
+						VarKind:   "list",
+						ValueMode: "list_add_unique",
+						Value:     "%lookupUser%",
+					},
+					{
+						ID:       "sa-add-4",
+						Kind:     "send_chat",
+						Enabled:  true,
+						Platform: "twitch",
+						Text:     "Added @%lookupDisplayName% to VIP shoutouts!",
 					},
 				},
 			},
@@ -1247,8 +1304,8 @@ func TestGenerateDocShots(t *testing.T) {
 					if fix.mw.botTab.expandedActions == nil {
 						fix.mw.botTab.expandedActions = make(map[string]bool)
 					}
+					fix.mw.botTab.expandedActions["act-add-streamer"] = true
 					fix.mw.botTab.expandedActions["act-sub-celebration"] = true
-					fix.mw.botTab.expandedActions["act-brb-switch"] = true
 					fix.mw.botTab.Refresh()
 				}
 				if idx == 4 && fix.mw.botTab != nil {
@@ -1265,6 +1322,43 @@ func TestGenerateDocShots(t *testing.T) {
 					}
 				}
 				shot(name)
+				if idx == 1 && fix.mw.botTab != nil {
+					botCfg := fix.session.Config().Bot
+					actIdx := -1
+					var addAct config.BotActionDef
+					for ai, act := range botCfg.Actions {
+						if act.ID == "act-add-streamer" {
+							actIdx = ai
+							addAct = act
+							break
+						}
+					}
+					if actIdx >= 0 {
+						fix.mw.botTab.openActionDialog(actIdx)
+						shot("bot-action-edit.png")
+						for _, ov := range fix.mw.Window.Canvas().Overlays().List() {
+							ov.Hide()
+							fix.mw.Window.Canvas().Overlays().Remove(ov)
+						}
+
+						sampleBotEntry := widget.NewEntry()
+						sampleBotEntry.SetText("Added %lookupDisplayName%!")
+						botMarker := newTemplateHelpMarker(
+							fix.mw.Window,
+							"bot_vars",
+							"TTS Speech",
+							BotTemplateVarsWithDeclared(botCfg, &addAct, fix.session.BotEngine().Store()),
+							fix.mw.SetStatus,
+							sampleBotEntry,
+						)
+						botMarker.showDialog()
+						shot("bot-vars-helper.png")
+						for _, ov := range fix.mw.Window.Canvas().Overlays().List() {
+							ov.Hide()
+							fix.mw.Window.Canvas().Overlays().Remove(ov)
+						}
+					}
+				}
 			}
 		}
 	}
