@@ -46,15 +46,18 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 
 	obj := view.Build()
 
-	// 1. Neither Chat Translation nor Voice Subtitles enabled -> neither sub-tab shown
+	// 1. Neither Chat Translation, Speech Recognition, nor Subtitles enabled -> tabs hidden
 	if slices.Contains(view.subTabs.Items, view.translationTabItem) {
 		t.Fatal("expected Translation sub-tab to be hidden by default")
 	}
+	if slices.Contains(view.subTabs.Items, view.speechRecTabItem) {
+		t.Fatal("expected Speech Recognition sub-tab to be hidden by default")
+	}
 	if slices.Contains(view.subTabs.Items, view.voiceSubtitlesTabItem) {
-		t.Fatal("expected Voice Subtitles sub-tab to be hidden by default")
+		t.Fatal("expected Subtitles sub-tab to be hidden by default")
 	}
 
-	// 2. Enable ONLY Voice Subtitles -> BOTH Voice Subtitles AND shared Translation sub-tabs appear,
+	// 2. Enable ONLY Voice Subtitles -> Speech Recognition, Subtitles, AND shared Translation tabs appear,
 	// while Chat-specific cards inside Translation remain hidden!
 	view.enableVoiceSubtitlesCheck.SetChecked(true)
 	if !sess.Config().VoiceSubtitles.Enabled {
@@ -63,23 +66,26 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 	if !sess.Config().WebSocket.SubtitlesOverlayEnabled {
 		t.Fatal("expected SubtitlesOverlayEnabled to auto-enable when Voice Subtitles is turned on")
 	}
+	if !slices.Contains(view.subTabs.Items, view.speechRecTabItem) {
+		t.Fatal("expected Speech Recognition tab to appear")
+	}
 	if !slices.Contains(view.subTabs.Items, view.voiceSubtitlesTabItem) {
-		t.Fatal("expected Voice Subtitles sub-tab to appear")
+		t.Fatal("expected Subtitles tab to appear")
 	}
 	if !slices.Contains(view.subTabs.Items, view.translationTabItem) {
 		t.Fatal("expected shared Translation sub-tab to appear when Voice Subtitles is enabled")
 	}
-	if !view.chatTranslationLangCard.Hidden || !view.chatTranslationChimeCard.Hidden {
-		t.Fatal("expected Chat-specific translation cards to remain hidden when Chat Translation is off")
+	if !view.chatTranslationLangCard.Hidden {
+		t.Fatal("expected Chat-specific translation card to remain hidden when Chat Translation is off")
 	}
 	if minW := obj.MinSize().Width; minW > 550 {
 		t.Errorf("expected SettingsView MinSize().Width <= 550 DIPs with Voice Subtitles enabled, got %v", minW)
 	}
 
-	// 3. Also enable Chat Translation -> Chat-specific cards inside Translation become visible
+	// 3. Also enable Chat Translation -> Chat-specific translation card inside Translation becomes visible
 	view.enableTranslationCheck.SetChecked(true)
-	if view.chatTranslationLangCard.Hidden || view.chatTranslationChimeCard.Hidden {
-		t.Fatal("expected Chat-specific translation cards to show when Chat Translation is enabled")
+	if view.chatTranslationLangCard.Hidden {
+		t.Fatal("expected Chat-specific translation card to show when Chat Translation is enabled")
 	}
 
 	// 4. Add a Spoken Language via pulldown + Add button ("Japanese (ja)")
@@ -149,21 +155,24 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 		t.Fatal("expected clicking Configure Shared Translation Providers to select Translation tab")
 	}
 
-	// 9. Voice Detection card lives in General and auto-enabled when Voice Subtitles turned on
+	// 9. Voice Detection card lives in Speech Recognition and auto-enabled when Voice Subtitles turned on
 	if !sess.Config().EffectiveVoiceDetectionEnabled() || !view.enableVoiceDetectionCheck.Checked {
 		t.Fatal("expected Voice Detection to auto-enable when Voice Subtitles is turned on")
 	}
 	if !view.voiceDetectionCard.Visible() {
-		t.Fatal("expected voiceDetectionCard in General to be visible when Voice Detection is enabled")
+		t.Fatal("expected voiceDetectionCard in Speech Recognition to be visible when Voice Detection is enabled")
 	}
 
-	// Clicking "Configure Microphone & Whisper Model" jumps back to General -> Voice Detection
+	// Clicking "Speech Recognition (Whisper STT) →" switches to Speech Recognition -> Whisper Engine
 	test.Tap(view.vsOpenVoiceDetectionBtn)
-	if view.subTabs.Selected() != view.generalTabItem {
-		t.Fatal("expected Configure Microphone & Whisper Model button to select General tab")
+	if view.subTabs.Selected() != view.speechRecTabItem {
+		t.Fatal("expected Speech Recognition button to select Speech Recognition tab")
+	}
+	if view.speechRecPanel.ActiveSectionLabel() != "Whisper Engine" {
+		t.Fatalf("expected active section 'Whisper Engine', got %q", view.speechRecPanel.ActiveSectionLabel())
 	}
 
-	// 10. Master disable of Voice Detection hides voiceDetectionCard, Voice Subtitles tab, and OBS Subtitles overlay
+	// 10. Master disable of Voice Detection hides voiceDetectionCard, Speech Recognition tab, Subtitles tab, and OBS Subtitles overlay
 	// while preserving VoiceSubtitles.Enabled so re-enabling restores them cleanly.
 	view.enableVoiceDetectionCheck.SetChecked(false)
 	if sess.Config().EffectiveVoiceDetectionEnabled() {
@@ -175,8 +184,11 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 	if view.voiceDetectionCard.Visible() {
 		t.Fatal("expected voiceDetectionCard to hide when Voice Detection is disabled")
 	}
+	if slices.Contains(view.subTabs.Items, view.speechRecTabItem) {
+		t.Fatal("expected Speech Recognition tab to hide when Voice Detection is disabled")
+	}
 	if slices.Contains(view.subTabs.Items, view.voiceSubtitlesTabItem) {
-		t.Fatal("expected Voice Subtitles sub-tab to hide when Voice Detection is disabled")
+		t.Fatal("expected Subtitles tab to hide when Voice Detection is disabled")
 	}
 	if view.wsSubtitlesOverlayGroup.Visible() {
 		t.Fatal("expected OBS Subtitles overlay settings group to hide when Voice Detection is disabled")
@@ -185,10 +197,10 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 		t.Fatal("expected VoiceSubtitles.Enabled to remain preserved in config while Voice Detection is off")
 	}
 
-	// Re-enabling Voice Detection restores Voice Subtitles tab and OBS Subtitles overlay
+	// Re-enabling Voice Detection restores Speech Recognition and Subtitles tabs
 	view.enableVoiceDetectionCheck.SetChecked(true)
-	if !sess.Config().EffectiveVoiceSubtitlesEnabled() || !slices.Contains(view.subTabs.Items, view.voiceSubtitlesTabItem) {
-		t.Fatal("expected re-enabling Voice Detection to restore Voice Subtitles tab")
+	if !sess.Config().EffectiveVoiceSubtitlesEnabled() || !slices.Contains(view.subTabs.Items, view.voiceSubtitlesTabItem) || !slices.Contains(view.subTabs.Items, view.speechRecTabItem) {
+		t.Fatal("expected re-enabling Voice Detection to restore Speech Recognition and Subtitles tabs")
 	}
 
 	// 11. Wake word controls update Session config while preserving SettingsView MinSize().Width <= 550

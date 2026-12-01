@@ -30,6 +30,7 @@ type sectionedPanel struct {
 	rowWraps    []fyne.CanvasObject
 	activeIdx   int
 	paged       bool
+	OnChanged   func(int)
 }
 
 // newSectionedPanelVScroll wraps content in a width-clamped vertical scroll container paired with
@@ -72,7 +73,11 @@ func buildSectionedPanel(content fyne.CanvasObject, sections []panelSection, pag
 	for i, sec := range sections {
 		idx := i
 		bar := canvas.NewRectangle(color.Transparent)
-		bar.SetMinSize(fyne.NewSize(16, 2))
+		if paged {
+			bar.SetMinSize(fyne.NewSize(20, 2.5))
+		} else {
+			bar.SetMinSize(fyne.NewSize(16, 2))
+		}
 		bar.CornerRadius = 1
 
 		btn := widget.NewButton(sec.Label, func() {
@@ -94,22 +99,20 @@ func buildSectionedPanel(content fyne.CanvasObject, sections []panelSection, pag
 	}
 
 	if paged {
-		railContent := container.NewThemeOverride(railBox, &sectionRailTheme{})
-		capsuleBg := canvas.NewRectangle(colorSubgroupSurface)
-		capsuleBg.CornerRadius = 8
-		capsuleBg.StrokeColor = colorCardBorder
-		capsuleBg.StrokeWidth = 1
-		sp.railCapsule = container.NewStack(capsuleBg, newPaddingBox(4, 2, 4, 2, railContent))
-
+		railContent := container.NewThemeOverride(railBox, &pagedSectionRailTheme{})
 		saveDot := canvas.NewRectangle(colorSuccessGreen)
 		saveDot.CornerRadius = 3
 		saveDot.SetMinSize(fyne.NewSize(6, 6))
-		saveLbl := canvas.NewText("Changes save automatically", colorSlateMuted)
-		saveLbl.TextSize = 13
+		saveLbl := canvas.NewText("Changes save automatically", color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF})
+		saveLbl.TextSize = 12
 		autoSaveRow := container.NewHBox(container.NewCenter(saveDot), container.NewCenter(saveLbl))
 
-		sp.railBorder = container.NewBorder(nil, nil, sp.railCapsule, autoSaveRow)
-		sp.railWrap = container.NewStack(newPaddingBox(8, 6, 12, 4, sp.railBorder))
+		divider := canvas.NewRectangle(colorCardHeaderSep)
+		divider.SetMinSize(fyne.NewSize(1, 1))
+		topRow := container.NewBorder(nil, nil, railContent, autoSaveRow)
+		strip := container.NewBorder(nil, divider, nil, nil, newPaddingBox(10, 2, 10, 0, topRow))
+		sp.railBorder = strip
+		sp.railWrap = container.NewStack(strip)
 	} else {
 		hdr := canvas.NewText("JUMP TO:", colorSkySoft)
 		hdr.TextStyle = fyne.TextStyle{Bold: true}
@@ -348,7 +351,21 @@ func (sp *sectionedPanel) syncActiveFromScroll(scrollY float32) {
 	}
 }
 
+// ActiveSectionLabel returns the label of the active section, or empty if none.
+func (sp *sectionedPanel) ActiveSectionLabel() string {
+	if sp == nil || sp.activeIdx < 0 || sp.activeIdx >= len(sp.sections) {
+		return ""
+	}
+	return sp.sections[sp.activeIdx].Label
+}
+
+// HasVisibleRail reports whether the panel's sub-tab strip is currently visible.
+func (sp *sectionedPanel) HasVisibleRail() bool {
+	return sp != nil && sp.railWrap != nil && sp.railWrap.Visible()
+}
+
 func (sp *sectionedPanel) setActiveIndex(idx int) {
+	changed := sp.activeIdx != idx
 	sp.activeIdx = idx
 	for i, btn := range sp.buttons {
 		if btn == nil {
@@ -368,6 +385,9 @@ func (sp *sectionedPanel) setActiveIndex(idx int) {
 			sp.accentBars[i].FillColor = barCol
 			sp.accentBars[i].Refresh()
 		}
+	}
+	if changed && sp.OnChanged != nil {
+		sp.OnChanged(idx)
 	}
 }
 

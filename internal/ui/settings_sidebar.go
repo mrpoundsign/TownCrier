@@ -157,7 +157,7 @@ func (r *settingsSidebarRow) MouseOut() {
 
 func (r *settingsSidebarRow) MinSize() fyne.Size {
 	r.ExtendBaseWidget(r)
-	return fyne.NewSize(settingsSidebarWidth-18, 34)
+	return fyne.NewSize(settingsSidebarWidth-18, 30)
 }
 
 func (r *settingsSidebarRow) CreateRenderer() fyne.WidgetRenderer {
@@ -305,6 +305,33 @@ func (v *SettingsView) buildSettingsSidebarRoot() fyne.CanvasObject {
 	v.settingsContentHost = container.NewStack()
 	v.initSettingsSearch()
 
+	v.settingsBreadcrumbPrefix = canvas.NewText("Settings › General › ", color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF})
+	v.settingsBreadcrumbPrefix.TextSize = 12.5
+	v.settingsBreadcrumbCurrent = canvas.NewText("Features & Services", colorChromeWhite)
+	v.settingsBreadcrumbCurrent.TextSize = 12.5
+	v.settingsBreadcrumbCurrent.TextStyle = fyne.TextStyle{Bold: true}
+	crumbRow := container.NewHBox(
+		container.NewCenter(v.settingsBreadcrumbPrefix),
+		container.NewCenter(v.settingsBreadcrumbCurrent),
+	)
+
+	saveDot := canvas.NewRectangle(colorSuccessGreen)
+	saveDot.CornerRadius = 3
+	saveDot.SetMinSize(fyne.NewSize(6, 6))
+	saveLbl := canvas.NewText("Changes save automatically", color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF})
+	saveLbl.TextSize = 12
+	autoSaveRow := container.NewHBox(container.NewCenter(saveDot), container.NewCenter(saveLbl))
+
+	hdrSep := canvas.NewRectangle(colorCardHeaderSep)
+	hdrSep.SetMinSize(fyne.NewSize(1, 1))
+	hdrBg := canvas.NewRectangle(colorFooterSurface)
+	hdrBody := container.NewStack(
+		hdrBg,
+		newPaddingBox(14, 7, 14, 7, container.NewBorder(nil, nil, crumbRow, autoSaveRow)),
+	)
+	v.settingsHeaderBar = container.NewBorder(nil, hdrSep, nil, nil, hdrBody)
+	v.settingsHeaderBar.Hide()
+
 	sidebarBg := canvas.NewRectangle(colorSidebarSurface)
 	sidebarSep := canvas.NewRectangle(colorCardHeaderSep)
 	sidebarSep.SetMinSize(fyne.NewSize(1, 1))
@@ -320,34 +347,67 @@ func (v *SettingsView) buildSettingsSidebarRoot() fyne.CanvasObject {
 		}
 	}
 
-	mainSplit := container.NewBorder(nil, nil, sidebarFixed, nil, v.settingsContentHost)
+	contentPane := container.NewBorder(v.settingsHeaderBar, nil, nil, nil, v.settingsContentHost)
+	mainSplit := container.NewBorder(nil, nil, sidebarFixed, nil, contentPane)
 	return container.New(&panelWidthClampLayout{minWidth: 520}, container.NewStack(mainSplit, v.settingsSearchOverlay))
 }
 
+const (
+	sidebarGroupGeneral = iota
+	sidebarGroupAudioSpeech
+	sidebarGroupChatRules
+	sidebarGroupPlatforms
+	sidebarGroupIntegrations
+	sidebarGroupPlugins
+)
+
 func (v *SettingsView) classifySettingsSidebarItem(item *container.TabItem) int {
 	switch item {
+	case v.audioDevicesTabItem, v.ttsTabItem, v.speechRecTabItem, v.voiceSubtitlesTabItem:
+		return sidebarGroupAudioSpeech
+	case v.rulesTabItem, v.translationTabItem:
+		return sidebarGroupChatRules
 	case v.twitchSettingsItem, v.youtubeSettingsItem, v.tiktokSettingsItem, v.kickSettingsItem:
-		return 1
+		return sidebarGroupPlatforms
+	case v.obsTabItem, v.pluginsTabItem:
+		return sidebarGroupIntegrations
 	}
 	for _, ps := range v.pluginSubTabs {
 		if ps != nil && ps.item == item {
-			return 2
+			return sidebarGroupPlugins
 		}
 	}
-	return 0
+	return sidebarGroupGeneral
+}
+
+func (v *SettingsView) sidebarGroupName(item *container.TabItem) string {
+	switch v.classifySettingsSidebarItem(item) {
+	case sidebarGroupAudioSpeech:
+		return "Audio & Speech"
+	case sidebarGroupChatRules:
+		return "Chat & Rules"
+	case sidebarGroupPlatforms:
+		return "Platforms"
+	case sidebarGroupIntegrations:
+		return "Integrations"
+	case sidebarGroupPlugins:
+		return "Plugin Settings"
+	default:
+		return "General"
+	}
 }
 
 func newSettingsSidebarEyebrow(title string) fyne.CanvasObject {
 	lbl := canvas.NewText(strings.ToUpper(title), colorSkySoft)
 	lbl.TextStyle = fyne.TextStyle{Bold: true}
 	lbl.TextSize = 10.5
-	return newPaddingBox(10, 4, 4, 2, lbl)
+	return newPaddingBox(8, 2, 4, 1, lbl)
 }
 
 func newSettingsSidebarDivider() fyne.CanvasObject {
 	line := canvas.NewRectangle(colorCardHeaderSep)
 	line.SetMinSize(fyne.NewSize(1, 1))
-	return newPaddingBox(8, 6, 8, 6, line)
+	return newPaddingBox(8, 3, 8, 3, line)
 }
 
 func (v *SettingsView) rebuildSettingsSidebar() {
@@ -355,18 +415,24 @@ func (v *SettingsView) rebuildSettingsSidebar() {
 		return
 	}
 
-	var coreItems, platformItems, pluginItems []*container.TabItem
+	var generalItems, audioSpeechItems, chatRulesItems, platformItems, integrationItems, pluginItems []*container.TabItem
 	for _, item := range v.subTabs.Items {
 		if item == nil {
 			continue
 		}
 		switch v.classifySettingsSidebarItem(item) {
-		case 1:
+		case sidebarGroupAudioSpeech:
+			audioSpeechItems = append(audioSpeechItems, item)
+		case sidebarGroupChatRules:
+			chatRulesItems = append(chatRulesItems, item)
+		case sidebarGroupPlatforms:
 			platformItems = append(platformItems, item)
-		case 2:
+		case sidebarGroupIntegrations:
+			integrationItems = append(integrationItems, item)
+		case sidebarGroupPlugins:
 			pluginItems = append(pluginItems, item)
 		default:
-			coreItems = append(coreItems, item)
+			generalItems = append(generalItems, item)
 		}
 	}
 
@@ -374,11 +440,11 @@ func (v *SettingsView) rebuildSettingsSidebar() {
 	var objs []fyne.CanvasObject
 	var rows []*settingsSidebarRow
 
-	appendGroup := func(header string, items []*container.TabItem, withDivider bool) {
+	appendGroup := func(header string, items []*container.TabItem) {
 		if len(items) == 0 {
 			return
 		}
-		if withDivider {
+		if len(objs) > 0 {
 			objs = append(objs, newSettingsSidebarDivider())
 		}
 		objs = append(objs, newSettingsSidebarEyebrow(header))
@@ -395,14 +461,59 @@ func (v *SettingsView) rebuildSettingsSidebar() {
 		}
 	}
 
-	appendGroup("Settings", coreItems, false)
-	appendGroup("Platforms", platformItems, len(coreItems) > 0)
-	appendGroup("Plugin Settings", pluginItems, len(coreItems) > 0 || len(platformItems) > 0)
+	appendGroup("General", generalItems)
+	appendGroup("Audio & Speech", audioSpeechItems)
+	appendGroup("Chat & Rules", chatRulesItems)
+	appendGroup("Platforms", platformItems)
+	appendGroup("Integrations", integrationItems)
+	appendGroup("Plugin Settings", pluginItems)
 
 	v.settingsSidebarRows = rows
 	v.settingsSidebarBox.Objects = objs
 	v.settingsSidebarBox.Refresh()
 	v.settingsSearchDirty = true
+}
+
+func (v *SettingsView) updateSettingsBreadcrumb(selected *container.TabItem) {
+	panel := v.panelForSettingsTab(selected)
+	if v.settingsHeaderBar != nil {
+		if panel != nil && panel.HasVisibleRail() {
+			v.settingsHeaderBar.Hide()
+		} else {
+			v.settingsHeaderBar.Show()
+		}
+	}
+	if v.settingsBreadcrumbPrefix == nil || v.settingsBreadcrumbCurrent == nil {
+		return
+	}
+	if selected == nil {
+		v.settingsBreadcrumbPrefix.Text = "Settings"
+		v.settingsBreadcrumbCurrent.Text = ""
+		v.settingsBreadcrumbPrefix.Refresh()
+		v.settingsBreadcrumbCurrent.Refresh()
+		return
+	}
+	group := v.sidebarGroupName(selected)
+	tabTitle := strings.TrimSpace(selected.Text)
+	subTitle := ""
+	if panel := v.panelForSettingsTab(selected); panel != nil {
+		subTitle = strings.TrimSpace(panel.ActiveSectionLabel())
+	}
+	var prefixParts []string
+	prefixParts = append(prefixParts, "Settings")
+	if group != "" && !strings.EqualFold(group, tabTitle) {
+		prefixParts = append(prefixParts, group)
+	}
+	if subTitle != "" && !strings.EqualFold(subTitle, tabTitle) {
+		prefixParts = append(prefixParts, tabTitle)
+		v.settingsBreadcrumbPrefix.Text = strings.Join(prefixParts, " › ") + " › "
+		v.settingsBreadcrumbCurrent.Text = subTitle
+	} else {
+		v.settingsBreadcrumbPrefix.Text = strings.Join(prefixParts, " › ") + " › "
+		v.settingsBreadcrumbCurrent.Text = tabTitle
+	}
+	v.settingsBreadcrumbPrefix.Refresh()
+	v.settingsBreadcrumbCurrent.Refresh()
 }
 
 func (v *SettingsView) applySelectedSettingsTab(selected *container.TabItem) {
@@ -424,4 +535,5 @@ func (v *SettingsView) applySelectedSettingsTab(selected *container.TabItem) {
 			row.SetSelected(row.item == selected)
 		}
 	}
+	v.updateSettingsBreadcrumb(selected)
 }

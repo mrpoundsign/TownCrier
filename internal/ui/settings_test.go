@@ -58,8 +58,8 @@ func TestSettingsViewBuild(t *testing.T) {
 	if view.subTabs == nil {
 		t.Fatal("expected subTabs to be initialized")
 	}
-	if len(view.subTabs.Items) != 6 {
-		t.Errorf("expected 6 default settings sub-tabs (General, OBS & Overlays, Plugins, TTS & Hardware, Rules & Safety, Event Logs), got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 7 {
+		t.Errorf("expected 7 default settings sub-tabs (General, Audio & Devices, Text-to-Speech, Rules & Safety, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
 	}
 	if view.logsView == nil {
 		t.Error("expected logsView to be initialized")
@@ -300,26 +300,30 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 	if !view.enableTTSCheck.Checked {
 		t.Fatal("expected enableTTSCheck to be checked by default")
 	}
-	if len(view.subTabs.Items) != 6 {
-		t.Fatalf("expected 6 subtabs initially, got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 7 {
+		t.Fatalf("expected 7 subtabs initially, got %d", len(view.subTabs.Items))
 	}
 
-	// 1. SyncTTSState(false) removes TTS & Hardware, Rules & Safety subtabs and hides voice/audio cards
+	// 1. SyncTTSState(false) removes Text-to-Speech and Rules & Safety subtabs, hides TTS cards,
+	// while keeping shared Audio & Devices -> Output (audioCard) visible.
 	view.SyncTTSState(false)
 	if view.globalVoiceCard.Visible() {
 		t.Error("expected globalVoiceCard to be hidden when TTS is disabled")
 	}
-	if view.audioCard.Visible() {
-		t.Error("expected audioCard to be hidden when TTS is disabled")
+	if !view.audioCard.Visible() {
+		t.Error("expected shared audioCard (Audio & Devices -> Output) to stay visible when TTS is disabled")
 	}
-	if len(view.subTabs.Items) != 4 {
-		t.Fatalf("expected 4 subtabs when TTS is disabled (General, OBS & Overlays, Plugins, Event Logs), got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 5 {
+		t.Fatalf("expected 5 subtabs when TTS is disabled (General, Audio & Devices, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
 	}
 
-	// 2. SyncLoggingState(false) removes Event Logs subtab
+	// 2. SyncLoggingState(false) keeps Logs & Backups visible (for Backups & Recovery) while hiding Event Logs
 	view.SyncLoggingState(false)
-	if len(view.subTabs.Items) != 3 {
-		t.Fatalf("expected 3 subtabs when both TTS and Logging are disabled (General, OBS & Overlays, Plugins), got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 5 {
+		t.Fatalf("expected 5 subtabs when TTS is disabled and Logging is disabled (General, Audio & Devices, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
+	}
+	if view.logsEventPage.Visible() {
+		t.Error("expected logsEventPage to be hidden when Logging is disabled")
 	}
 
 	// 3. Re-enable both
@@ -331,8 +335,11 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 	if !view.audioCard.Visible() {
 		t.Error("expected audioCard to be visible when TTS is enabled")
 	}
-	if len(view.subTabs.Items) != 6 {
-		t.Fatalf("expected 6 subtabs when both are re-enabled, got %d", len(view.subTabs.Items))
+	if !view.logsEventPage.Visible() {
+		t.Error("expected logsEventPage to be visible when Logging is re-enabled")
+	}
+	if len(view.subTabs.Items) != 7 {
+		t.Fatalf("expected 7 subtabs when both are re-enabled, got %d", len(view.subTabs.Items))
 	}
 
 	// 4. User unchecks enableTTSCheck directly from the Application Features card
@@ -346,8 +353,8 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 	if view.globalVoiceCard.Visible() {
 		t.Error("expected globalVoiceCard to be hidden when user unchecks enableTTSCheck")
 	}
-	if view.audioCard.Visible() {
-		t.Error("expected audioCard to be hidden when user unchecks enableTTSCheck")
+	if !view.audioCard.Visible() {
+		t.Error("expected shared audioCard to remain visible when user unchecks enableTTSCheck")
 	}
 }
 
@@ -1005,8 +1012,13 @@ func TestSettingsView_MicGateControls(t *testing.T) {
 	if view.micGateModeSelect == nil || view.micDeviceSelect == nil {
 		t.Fatal("expected micGateModeSelect and micDeviceSelect to be initialized")
 	}
-	if !view.micDeviceSelect.Disabled() || !view.micDuckSlider.Disabled() {
-		t.Fatal("expected mic controls to be disabled when MicGateMode is Off")
+	// Shared Microphone Input stays enabled when MicGateMode is Off (it also serves Whisper STT),
+	// while gate threshold & duck sliders remain disabled.
+	if view.micDeviceSelect.Disabled() {
+		t.Fatal("expected shared micDeviceSelect to remain enabled when MicGateMode is Off")
+	}
+	if !view.micThresholdSlider.Disabled() || !view.micDuckSlider.Disabled() {
+		t.Fatal("expected mic threshold & duck sliders to be disabled when MicGateMode is Off")
 	}
 
 	// Switch to Duck mode
@@ -1014,8 +1026,8 @@ func TestSettingsView_MicGateControls(t *testing.T) {
 	if sess.Config().Audio.MicGateMode != config.MicGateModeDuck {
 		t.Fatalf("expected MicGateMode=%q, got %q", config.MicGateModeDuck, sess.Config().Audio.MicGateMode)
 	}
-	if view.micDeviceSelect.Disabled() || view.micDuckSlider.Disabled() {
-		t.Fatal("expected micDeviceSelect and micDuckSlider to be enabled in Duck mode")
+	if view.micThresholdSlider.Disabled() || view.micDuckSlider.Disabled() {
+		t.Fatal("expected mic threshold & duck sliders to be enabled in Duck mode")
 	}
 
 	// Select capture device and adjust sliders

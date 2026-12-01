@@ -1294,17 +1294,29 @@ func TestGenerateDocShots(t *testing.T) {
 		flushUIAndRefresh(fix.mw.Window)
 	}
 
-	selectSettingsItem(st.generalTabItem, st.generalPanel, 3)
+	selectSettingsItem(st.logsTabItem, st.logsPanel, 1)
 	shot("settings-backups.png")
 
 	selectSettingsItem(st.obsTabItem, st.obsPanel, 0)
 	shot("settings-obs-overlays.png")
+
+	selectSettingsItem(st.audioDevicesTabItem, st.audioDevicesPanel, 0)
+	shot("settings-audio-input.png")
+
+	selectSettingsItem(st.audioDevicesTabItem, st.audioDevicesPanel, 1)
+	shot("settings-audio-output.png")
+
+	selectSettingsItem(st.audioDevicesTabItem, st.audioDevicesPanel, 2)
+	shot("settings-audio-sounds.png")
 
 	selectSettingsItem(st.ttsTabItem, st.ttsPanel, 0)
 	shot("settings-tts-audio.png")
 
 	selectSettingsItem(st.ttsTabItem, st.ttsPanel, 2)
 	shot("settings-tts-hardware.png")
+
+	selectSettingsItem(st.speechRecTabItem, st.speechRecPanel, 0)
+	shot("settings-speech-recognition.png")
 
 	selectSettingsItem(st.voiceSubtitlesTabItem, st.voiceSubtitlesPanel, 0)
 	shot("settings-voice-subtitles.png")
@@ -1318,7 +1330,7 @@ func TestGenerateDocShots(t *testing.T) {
 	selectSettingsItem(st.rulesTabItem, st.rulesPanel, 0)
 	shot("settings-rules-safety.png")
 
-	selectSettingsItem(st.logsTabItem, nil, -1)
+	selectSettingsItem(st.logsTabItem, st.logsPanel, 0)
 	shot("settings-event-logs.png")
 
 	// 21. Template Help Modal over Settings -> Twitch

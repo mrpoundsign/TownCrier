@@ -1157,18 +1157,23 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		NewFormRow(210, "Alert & Paid Event TTL:", wrapSelectMinWidth(v.eventRetSel, eventRetOptions...)),
 	))
 
+	body := container.NewVBox(
+		NewSubsectionHeader("Retention Policy"),
+		retentionGroup,
+	)
+	return NewSectionCard("Log Retention Policy", "Configure automatic log expiration windows for chat and stream events", body)
+}
+
+// BuildChatDisplayCard constructs the Chat Feed Display card (scale & animated emotes) for General -> Display & Appearance.
+func (v *LogsView) BuildChatDisplayCard() *SectionCard {
+	if v.chatScaleSel == nil || v.animateEmotesCheck == nil {
+		_ = v.BuildRetentionCard()
+	}
 	displayGroup := NewSubgroupBox(container.NewVBox(
 		NewFormRow(210, "Default Chat Panel Scale:", container.NewHBox(wrapSelectMinWidth(v.chatScaleSel, ChatScaleOptions()...), v.chatScaleCustomBox)),
 		v.animateEmotesCheck,
 	))
-
-	body := container.NewVBox(
-		NewSubsectionHeader("Retention Policy"),
-		retentionGroup,
-		NewSubsectionHeader("Chat Feed Display"),
-		displayGroup,
-	)
-	return NewSectionCard("Log Retention & Display", "Configure automatic log expiration and default chat feed presentation", body)
+	return NewSectionCard("Chat Feed Display", "Configure default chat font zoom and animated emotes across Logs and Activity Feeds", displayGroup)
 }
 
 func formatStorageBytes(n int64) string {
