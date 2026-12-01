@@ -92,20 +92,30 @@
             <h3>Three-Step Workflow to Build Any Automation</h3>
             <ol>
               <li><strong>Declare Shared Variables (Optional):</strong> Open <strong>Bot &rarr; Queues &amp; Variables</strong> to declare any <strong>Global</strong> (saved across restarts) or <strong>Session</strong> (resets every new stream) counters, text values, or lists. (Per-user and per-run Argument variables do not need upfront declaration.)</li>
-              <li><strong>Create the Action &amp; Sub-Actions:</strong> Open <strong>Bot &rarr; Actions &amp; Sub-Actions</strong>, click <strong>New Bot Action</strong>, give it a name, choose an <strong>Execution Queue</strong>, and optionally declare <strong>Per-Action Variables</strong> that reset to defaults on every run. Then add your Sub-Action steps in top-to-bottom order and test immediately with the Action's <strong>Run</strong> button.</li>
+              <li><strong>Create the Action, Group &amp; Test Vars:</strong> Open <strong>Bot &rarr; Actions &amp; Sub-Actions</strong>, click <strong>New Action</strong>, give it a name, optionally assign an organizational <strong>Group</strong> (e.g. <code>Community &amp; Shoutouts</code>, <code>OBS &amp; Scenes</code>), choose an <strong>Execution Queue</strong>, and optionally declare <strong>Per-Action Variables</strong> or <strong>Test Run Variables</strong>. Then add your Sub-Action steps in top-to-bottom order and click <strong>Test Run</strong>.</li>
               <li><strong>Attach Triggers:</strong> Bind a chat <code>!command</code> or Whisper voice phrase in <strong>Bot &rarr; Commands &amp; Voice</strong>, or bind stream alerts / OBS events / timers in <strong>Bot &rarr; Triggers &amp; Timers</strong>. Multiple triggers can point to the same Action.</li>
             </ol>
+
+            <h3>Foldable Action Groups &amp; Test Run Variables</h3>
+            <ul>
+              <li><strong>Foldable Action Groups (<code>Group</code>):</strong> Keep large setups tidy by assigning a <strong>Group</strong> inside <strong>New / Edit Bot Action</strong> (existing group names autocomplete automatically). When any Action has a group, the Actions page organizes them into collapsible group folders (and <strong>Expand All</strong> / <strong>Collapse All</strong> expand or fold both groups and steps), while action dropdowns sort grouped entries cleanly as <code>Group / Action Name</code>. Groups are purely visual/organizational—they do not change variable scoping.</li>
+              <li><strong>Test Run Variables (<code>Test Run</code> Only):</strong> Add sample inputs under <strong>Test Run Variables</strong> inside <strong>Edit Bot Action</strong> (such as <code>%arg0% = "@PixelKnight"</code> or <code>%user% = "Mod_Alex"</code>) to simulate chat commands and alerts when clicking <strong>Test Run</strong>. These values are ignored during real live triggers. If you set <code>%arg0%</code> without overriding <code>%targetUser%</code>, TownCrier automatically strips any leading <code>@</code> into <code>%targetUser%</code>—matching live chat command parsing.</li>
+            </ul>
 
             <h3>Execution Queues, Helper Actions &amp; Argument Flow</h3>
             <ul>
               <li><strong>Default (Blocking) vs. Concurrent (Instant) Queues:</strong> Use a <strong>Blocking</strong> queue for Actions that animate OBS cameras, use <code>Wait / Delay</code>, or loop over chat commands with delays—so two rapid triggers run cleanly one after another instead of colliding. Use <strong>Concurrent</strong> for fast, independent chat replies.</li>
               <li><strong>Composing with Helper Actions:</strong> Instead of deeply nested inline blocks, <code>If / Else Condition</code> branches and <code>For Each (Loop Over List)</code> steps invoke another named <strong>Action</strong> (for example, a small <em>Shoutout Worker</em> action).</li>
               <li><strong>How Arguments Flow Between Actions:</strong> Calling a child action via <code>Run Another Action</code> (or an <code>If / Else</code> branch) passes a copy of all current runtime arguments (<code>%user%</code>, <code>%targetUser%</code>, <code>%arg0%</code>, custom <code>Argument</code> variables, etc.) into the child—and merges any new or updated arguments back to the parent when the child finishes (up to a safety limit of <strong>8</strong> nested calls).</li>
-              <li><strong>Stopping Early (<code>Break</code> &amp; Validation Stops):</strong> A <code>Stop Action (Break)</code> step halts any remaining steps in the <em>current</em> Action. In addition, <code>Platform Action (Twitch)</code> automatically stops the current Action (and sets <code>%platformActionError%</code>) if validation or the Twitch API fails—for example, if someone types a nonexistent username on <code>/shoutout</code>—so follow-up chat announcements won't fire.</li>
+              <li><strong>Stopping Early (<code>Break</code> &amp; Validation Stops):</strong> A <code>Stop Action (Break)</code> step halts any remaining steps in the <em>current</em> Action. In addition, validating operations in <code>Platform Action (Twitch)</code> (<code>Send Shoutout</code>, <code>Create Clip</code>, <code>Create Stream Marker</code>, <code>Update Channel Info</code>) automatically stop the current Action and set <code>%platformActionError%</code> on failure, whereas <code>Lookup User (Check If Exists)</code> sets <code>%lookupExists%</code> = <code>true</code> / <code>false</code> without halting so your Action can branch cleanly with <code>If / Else</code>.</li>
             </ul>
             <figure class="media-card">
-              <img src="screenshots/bot-actions.png" alt="TownCrier Bot Actions tab showing collapsible Action cards and ordered Sub-Actions" width="1280" height="880" loading="lazy">
-              <figcaption>Bot &rarr; Actions &amp; Sub-Actions: collapsible Action cards with ordered steps, per-action variables, and one-click Test Run controls.</figcaption>
+              <img src="screenshots/bot-actions.png" alt="TownCrier Bot Actions tab showing foldable Action Groups and ordered Sub-Actions" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; Actions &amp; Sub-Actions: foldable Action Groups, per-action variables, ordered steps, and one-click Test Run controls.</figcaption>
+            </figure>
+            <figure class="media-card">
+              <img src="screenshots/bot-action-edit.png" alt="Edit Bot Action modal showing Action Group selector, Per-Action Variables, and Test Run Variables" width="1280" height="880" loading="lazy">
+              <figcaption>Edit Bot Action: assign an optional Action Group, declare Per-Action variables, and configure Test Run Variables for offline one-click testing.</figcaption>
             </figure>
           </section>
 
@@ -211,12 +221,17 @@
             <span class="badge">Token Reference</span>
             <h2>3. Complete <code>%Token%</code> Reference</h2>
             <p>
-              You can drop <code>%token%</code> placeholders into chat messages, TTS speech, OBS Text sources, HTTP URLs/bodies, file paths, variable values, and <code>If / Else</code> comparisons (click the blue <strong><code>?</code></strong> button next to supported fields in TownCrier to browse and insert them).
+              You can drop <code>%token%</code> placeholders into chat messages, TTS speech, OBS Text sources, HTTP URLs/bodies, file paths, variable values, and <code>If / Else</code> comparisons. Click the blue <strong><code>?</code></strong> button next to any supported field to open the categorized variable helper:
             </p>
             <ul>
-              <li><strong>Single-Pass &amp; Safe:</strong> TownCrier expands tokens in a single pass—if a viewer's <code>%message%</code> literally contains <code>%global.secret%</code>, it will <em>not</em> be expanded again.</li>
-              <li><strong>Case-Insensitive Names:</strong> <code>%targetUser%</code> and <code>%targetuser%</code> resolve identically. Unrecognized text like <code>50% off</code> stays literal.</li>
+              <li><strong>Category Pulldown &amp; Live Filter:</strong> Narrow dozens of tokens by category (<code>All Categories</code>, <code>Global Variables</code>, <code>Session Variables</code>, <code>Per-Action Variables</code>, <code>Trigger &amp; Event</code>, <code>Platform Actions</code>, <code>OBS &amp; Media</code>, <code>Loops &amp; HTTP</code>, <code>Helpers</code>) and filter by keyword with live <code>e.g.</code> previews.</li>
+              <li><strong>Type-Aware Helpers:</strong> Speech/chat helpers automatically expand <code>List / Array</code> variables into speakable accessors (<code>.join</code>, <code>.count</code>, <code>.random</code>), while <code>For Each &rarr; List Source</code> and numeric/list <code>If / Else</code> fields show only valid variables for that operation.</li>
+              <li><strong>Single-Pass &amp; Case-Insensitive:</strong> TownCrier expands tokens in a single pass—if a viewer's <code>%message%</code> literally contains <code>%global.secret%</code>, it will <em>not</em> be expanded again. Names like <code>%targetUser%</code> and <code>%targetuser%</code> resolve identically, while unrecognized text like <code>50% off</code> stays literal.</li>
             </ul>
+            <figure class="media-card">
+              <img src="screenshots/bot-vars-helper.png" alt="Bot Template Variables helper modal with Category dropdown, search filter, and live previews" width="1280" height="880" loading="lazy">
+              <figcaption>Bot Variable Helper (<code>?</code>): filter by category or keyword, inspect live current values, and click any chip to insert it into your field.</figcaption>
+            </figure>
 
             <h3>Chat, User &amp; Command Context</h3>
             <div tabindex="0" role="region" aria-labelledby="tbl-tok-chat-caption" class="table-wrapper">
@@ -413,6 +428,11 @@
                     <td>Edit/share URL produced by <code>Platform Action (Twitch) &rarr; Create Clip</code>.</td>
                   </tr>
                   <tr>
+                    <th scope="row"><code>%lookupExists%</code>, <code>%lookupUser%</code>, <code>%lookupDisplayName%</code>, <code>%lookupUserId%</code></th>
+                    <td><code>true</code> / <code>pixelknight</code> / <code>PixelKnight</code></td>
+                    <td>Populated by <code>Platform Action &rarr; Lookup User (Check If Exists)</code>. <code>%lookupExists%</code> is <code>true</code> or <code>false</code> (cached in memory); the others hold canonical login, display name, and platform user ID when found.</td>
+                  </tr>
+                  <tr>
                     <th scope="row"><code>%shoutoutUser%</code>, <code>%shoutoutUserId%</code>, <code>%platformActionError%</code></th>
                     <td><code>PixelKnight</code></td>
                     <td>Resolved canonical display name and ID after <code>Platform Action &rarr; Send Shoutout</code> succeeds, or the error reason if a Platform Action failed and stopped the workflow.</td>
@@ -532,7 +552,7 @@
                   <tr>
                     <th scope="row"><code>Platform Action (Twitch)</code></th>
                     <td>Chat &amp; Platform</td>
-                    <td>Runs native Twitch Helix actions: <strong>Send Shoutout</strong> (defaults to <code>%targetUser%</code>/<code>%arg0%</code>; sets <code>%shoutoutUser%</code> &amp; <code>%shoutoutUserId%</code>), <strong>Create Clip</strong> (sets <code>%clipUrl%</code> + optional Save Var), <strong>Create Stream Marker</strong> (&le;140 chars), or <strong>Update Channel Info</strong> (title, category/game, tags). Validates &amp; stops the Action on failure (setting <code>%platformActionError%</code>).</td>
+                    <td>Runs native Twitch Helix actions: <strong>Lookup User (Check If Exists)</strong> (in-memory TTL cache; sets <code>%lookupExists%</code>, <code>%lookupUser%</code>, <code>%lookupDisplayName%</code>, <code>%lookupUserId%</code> without stopping if missing), <strong>Send Shoutout</strong> (<code>%shoutoutUser%</code>, <code>%shoutoutUserId%</code>), <strong>Create Clip</strong> (<code>%clipUrl%</code>), <strong>Create Stream Marker</strong> (&le;140 chars), or <strong>Update Channel Info</strong>. Non-lookup failures set <code>%platformActionError%</code> and stop the Action.</td>
                   </tr>
                   <tr>
                     <th scope="row"><code>Moderate User / Message</code></th>
@@ -567,7 +587,7 @@
                   <tr>
                     <th scope="row"><code>Set Variable</code></th>
                     <td>Variables</td>
-                    <td>Assigns, transforms (via Regex Extract/Replace), or mutates (via List operations) variables across all 5 scopes: Global, Session, Per-Action, Per-User, and Argument.</td>
+                    <td>Assigns, transforms (via Regex Extract/Replace), or mutates (via List operations) variables across all 5 scopes: Global, Session, Per-Action, Per-User, and Argument. Declared variables lock their declared Type and filter <strong>Value Mode</strong> to compatible operations.</td>
                   </tr>
                   <tr>
                     <th scope="row"><code>Increment Variable</code></th>
@@ -676,7 +696,7 @@
             <span class="badge">Branching</span>
             <h2>6. <code>If / Else Condition</code> &amp; All 11 Operators</h2>
             <p>
-              Gate steps on live OBS scenes, missing command arguments, list membership, numeric thresholds, or HTTP status codes. When <strong>Left Value</strong> is an OBS scene token (such as <code>%obs.scene%</code>), TownCrier automatically populates <strong>Right Value</strong> with a live dropdown of your OBS scenes.
+              Gate steps on live OBS scenes, user lookup checks, missing command arguments, list membership, numeric thresholds, or HTTP status codes. When <strong>Left Value</strong> is an OBS scene token (such as <code>%obs.scene%</code>), TownCrier populates <strong>Right Value</strong> with live OBS scenes; boolean tokens (<code>%lookupExists%</code>, <code>%obs.connected%</code>, <code>%cc.paused%</code>, <code>%inputMuted%</code>) automatically offer <code>true</code> / <code>false</code> suggestions, and numeric/list operators filter <strong>Left Value</strong> presets to valid variable types.
             </p>
 
             <div tabindex="0" role="region" aria-labelledby="tbl-ops-caption" class="table-wrapper">
@@ -810,6 +830,23 @@
                 <br>&bull; <strong>Step 5 — Set Variable (Record):</strong> Scope = <code>Session (Current Stream)</code>, Variable = <code>shouted_out</code>, Value Mode = <code>List: Add Unique Item</code>, Item Value = <code>%shoutoutUser%</code>.
                 <br>&bull; <strong>Step 6 — Send Chat Message:</strong> <code>Go show some love to @%shoutoutUser% over at https://twitch.tv/%shoutoutUser% !</code></li>
               <li>Bind Chat Command <code>!so</code> (Aliases: <code>!shoutout</code>, Allowed Roles: <code>broadcaster, mod</code>, Suppress TTS checked) to <code>Smart Shoutout</code>.</li>
+            </ol>
+
+            <!-- Recipe 2b -->
+            <h3 id="recipe-lookup-adduser">Recipe 2b: Verify Twitch Username Before Saving to a List (<code>!addstreamer @user</code>)</h3>
+            <div class="recipe-meta">
+              <span class="recipe-pill"><strong>Chat Input:</strong> <code>!addstreamer @PixelKnight</code></span>
+              <span class="recipe-pill"><strong>Global Var:</strong> <code>vip_streamers</code> (List)</span>
+              <span class="recipe-pill"><strong>Tokens:</strong> <code>%targetUser%</code>, <code>%lookupExists%</code>, <code>%lookupUser%</code></span>
+            </div>
+            <p>Use <strong>Lookup User (Check If Exists)</strong> before modifying a list so typos or fake usernames don't pollute your shoutout roster:</p>
+            <ol>
+              <li>Create helper Action <code>User Not Found Reply</code> (<strong>Send Chat Message</strong>: <code>Could not find Twitch user "%targetUser%".</code>).</li>
+              <li>Create Action <code>Add Verified Streamer</code> (and add Test Run Variable <code>arg0 = "@PixelKnight"</code> inside Edit Bot Action to test offline):
+                <br>&bull; <strong>Step 1 &mdash; Platform Action (Twitch):</strong> Operation = <code>Lookup User (Check If Exists)</code>, Target User = <code>%targetUser%</code> <em>(if starting from <code>%item%</code> or <code>%arg0%</code> with a leading <code>@</code>, strip it first using <code>Set Variable</code> &rarr; <code>Regex Replace</code> pattern <code>^@+</code> &rarr; blank)</em>.
+                <br>&bull; <strong>Step 2 &mdash; If / Else Condition:</strong> Left = <code>%lookupExists%</code>, Operator = <code>Equals</code>, Right = <code>false</code>, <em>If True</em> = <code>Run Action &amp; Stop</code> &rarr; <code>User Not Found Reply</code>.
+                <br>&bull; <strong>Step 3 &mdash; Set Variable:</strong> Scope = <code>Global (Saved)</code>, Variable = <code>vip_streamers</code>, Value Mode = <code>List: Add Unique Item</code>, Item Value = <code>%lookupUser%</code>.
+                <br>&bull; <strong>Step 4 &mdash; Send Chat Message:</strong> <code>Verified and added @%lookupDisplayName% to VIP shoutouts!</code></li>
             </ol>
 
             <!-- Recipe 3 -->

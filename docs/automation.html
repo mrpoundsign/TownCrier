@@ -88,7 +88,7 @@
             </p>
             <ul>
               <li><strong>Independent from Voice Subtitles:</strong> You can enable <strong>Voice Detection (Offline Speech Recognition / Whisper)</strong> purely to trigger Bot Actions and OBS controls by voice without turning on <strong>Voice Subtitles</strong> or broadcasting captions.</li>
-              <li><strong>Reusable Actions:</strong> Every workflow you build lives in <strong>Bot &rarr; Actions &amp; Sub-Actions</strong> as an ordered list of steps. Any voice phrase, chat <code>!command</code>, stream alert, OBS event, timer, plugin trigger, or PoundControl button can invoke the same Action.</li>
+              <li><strong>Reusable, Groupable Actions &amp; Offline Testing:</strong> Every workflow lives in <strong>Bot &rarr; Actions &amp; Sub-Actions</strong>, where you can organize Actions into foldable virtual <strong>Groups</strong> and attach <strong>Test Run Variables</strong> inside <strong>Edit Bot Action</strong> to test with realistic simulated inputs via <strong>Test Run</strong>. Any voice phrase, chat <code>!command</code>, stream alert, OBS event, timer, plugin trigger, or PoundControl button can invoke the same Action.</li>
               <li><strong>Blocking &amp; Concurrent Queues:</strong> Configure named execution queues in <strong>Bot &rarr; Queues &amp; Variables</strong>. Assign camera animations or multi-step scenes to a sequential (blocking) queue so <em>Zoom &rarr; Wait &rarr; Reset</em> finishes cleanly before the next trigger fires, while lightweight alerts run concurrently.</li>
             </ul>
             <div class="callout">
@@ -367,7 +367,7 @@
             <span class="badge">Logic &amp; State</span>
             <h2>5. Sub-Actions, If/Else Conditions &amp; <code>%Variables%</code></h2>
             <p>
-              Compose Actions from <strong>18 built-in sub-action building blocks</strong> in <strong>Bot &rarr; Actions &amp; Sub-Actions</strong>, complete with a clickable <strong><code>?</code></strong> variable helper popup next to text and condition fields. For deep-dive argument parsing (<code>%arg0%</code>, <code>%targetUser%</code>, <code>%rawInput%</code>), all tokens, 5 variable scopes, lists, and <code>For Each</code> loops, see the dedicated <a href="actions.html">Bot Actions, Arguments, Variables &amp; Recipes</a> guide.
+              Compose Actions from <strong>18 built-in sub-action building blocks</strong> in <strong>Bot &rarr; Actions &amp; Sub-Actions</strong>, complete with a categorized clickable <strong><code>?</code></strong> variable helper popup (filterable by scope/category and keyword with type-aware list/numeric presets). For deep-dive argument parsing (<code>%arg0%</code>, <code>%targetUser%</code>, <code>%rawInput%</code>), all tokens, 5 variable scopes, lists, and <code>For Each</code> loops, see the dedicated <a href="actions.html">Bot Actions, Arguments, Variables &amp; Recipes</a> guide.
             </p>
             <div class="btn-group">
               <a class="btn" href="actions.html">Full Actions &amp; Variables Guide</a>
@@ -415,7 +415,7 @@
                   <tr>
                     <th scope="row"><code>Platform Action (Twitch)</code></th>
                     <td>Platform Native</td>
-                    <td>Run validated Twitch Helix actions: <strong>Send Shoutout</strong> (<code>/shoutout</code>), <strong>Create Clip</strong> (<code>%clipUrl%</code>), <strong>Create Stream Marker</strong>, or <strong>Update Channel Info</strong> (stops Action on error)</td>
+                    <td>Run validated Twitch Helix actions: <strong>Lookup User (Check If Exists)</strong> (in-memory cached, sets <code>%lookupExists%</code>/<code>%lookupUser%</code>/<code>%lookupDisplayName%</code>/<code>%lookupUserId%</code> without stopping if missing), <strong>Send Shoutout</strong>, <strong>Create Clip</strong> (<code>%clipUrl%</code>), <strong>Create Stream Marker</strong>, or <strong>Update Channel Info</strong></td>
                   </tr>
                   <tr>
                     <th scope="row"><code>Moderate User / Message</code></th>
@@ -519,8 +519,8 @@
               </table>
             </div>
             <figure class="media-card">
-              <img src="screenshots/bot-actions.png" alt="TownCrier Bot Actions tab with collapsible actions and Expand All or Collapse All controls" width="1280" height="880" loading="lazy">
-              <figcaption>Bot &rarr; Actions: collapsible Action cards (collapsed by default on launch with Expand All / Collapse All controls) and ordered Sub-Actions.</figcaption>
+              <img src="screenshots/bot-actions.png" alt="TownCrier Bot Actions tab with foldable Action Groups and Expand All or Collapse All controls" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; Actions: foldable Action Groups, collapsible Action cards with Expand All / Collapse All controls, and ordered Sub-Actions.</figcaption>
             </figure>
             <figure class="media-card">
               <img src="screenshots/bot-queues-vars.png" alt="TownCrier Bot Queues and Persistent Variables tab" width="1280" height="880" loading="lazy">
