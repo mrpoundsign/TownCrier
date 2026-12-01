@@ -14,12 +14,25 @@
 - **Bot Variable Reset & Delete Confirmation Gates**:
   - Added confirmation dialogs with current/default value previews before resetting a declared variable, clicking **Reset Session Vars**, or deleting declared, runtime, or per-user variables.
 - **Documentation & Guides (`docs/actions.html`, `docs/getting-started.html`, `docs/automation.html`)**:
-  - Added a dedicated **Bot Actions, Arguments, Variables & Recipes** guide, streamlined cross-platform Getting Started steps, added verified-user `!addstreamer` / `!so` recipes, and added `bot-action-edit.png` and `bot-vars-helper.png` screenshots.
+  - Added a dedicated **Bot Actions, Arguments, Variables & Recipes** guide (linked from `README.md` and site navigation), streamlined cross-platform Getting Started steps for Windows, macOS, and Linux, added verified-user `!addstreamer` / `!so` recipes, and added new Settings and Bot screenshots (`settings-audio-input.png`, `settings-audio-output.png`, `settings-audio-sounds.png`, `settings-speech-recognition.png`, `bot-action-edit.png`, `bot-vars-helper.png`).
+
+### Changed
+- **Settings Navigation Redesign & Audio/Speech Consolidation**:
+  - Redesigned the Settings sidebar into grouped sections (`General`, `Audio & Speech`, `Chat & Rules`, `Platforms`, `Integrations`, `Plugin Settings`), added a breadcrumb header bar (`Settings › Group › Section`) with an auto-save indicator, replaced heavy pill sub-tabs with clean underline tabs, added a dimmed backdrop scrim for the type-ahead Settings search overlay, tightened header-only `SectionCard` spacing, and increased muted slate text contrast.
+  - Added a dedicated **Audio & Devices** Settings tab consolidating shared **Microphone Input** (with active consumer badges for Mic Ducking Gate, Speech Recognition, Live Subtitles, and Bot Voice Commands), **Audio Output Device**, and **Sounds & Alerts** (offline alert chime, wake activation beep with test button, translation chime, and ignored-mention chime) with quick-jump summary strips from dependent tabs.
+  - Renamed **TTS & Audio** to **Text-to-Speech** and split **Speech Recognition** (Whisper & Voice Detection) into its own dedicated Settings tab separate from **Subtitles** (OBS overlay captions).
+- **TikTok Connector Typed Events & Graceful Client Lifecycle (`gotiktoklive v0.0.5-tc.3`)**:
+  - Upgraded `gotiktoklive` to `v0.0.5-tc.3` for HTTP keep-alive connection reuse, first-class typed `EmoteChatEvent`, `SubNotifyEvent`, and `BarrageEvent` handling (removing raw debug-handler protobuf decoding), and graceful shutdown via `DisableInterruptHandler` and explicit `tt.Close()` on disconnect.
 
 ### Fixed
+- **Clean Shutdown & Exit Deadlock Prevention**:
+  - Fixed microphone capture (`CaptureMonitor`) exit deadlocks by moving `malgo` device and context teardown out from under `CaptureMonitor.mu`.
+  - Made `Session.Close()` idempotent, closed the STT/Whisper helper engine before waiting on `sttWg` so in-flight transcriptions unblock immediately, switched `MainWindow` cleanup to non-blocking `atomic.Bool`, and added a 3-second final subsystem shutdown timeout so closing TownCrier never hangs.
+- **Invisible Display-Name Fallback for TTS & TikTok**:
+  - Added `chat.HasVisibleText` filtering to reject whitespace, control characters, combining marks, zero-width format runes, and invisible Hangul/Braille blank fillers (`U+3164`, `U+2800`) so TTS spoken-name resolution and TikTok user extraction fall back cleanly to the viewer's username/handle.
 - **Bot Typed Variable, List Accessor & Condition Selectors**:
   - Auto-promoted misclassified JSON-array bot variables to `list` on config load and normalization.
-  - Restricted **For Each** `List Source` and **Set Variable** editors to typed variable selectors (locking variable types against accidental changes), added human-readable list accessors (`.join`, `.count`, `.first`, `.last`), and added `true` / `false` suggestions for `%lookupExists%` in **If / Else**.
+  - Fixed the **Set Variable** editor top-to-bottom layout, restricted **For Each** `List Source` and **Set Variable** editors to typed variable selectors (locking variable types against accidental changes), added human-readable list accessors (`.join`, `.count`, `.first`, `.last`) and typed token lists in the variable helper modal, and added `true` / `false` suggestions for `%lookupExists%` in **If / Else**.
 
 ---
 
