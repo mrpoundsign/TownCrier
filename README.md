@@ -89,8 +89,8 @@ Audio routes directly to any selected playback device—such as a virtual audio 
 ## Getting Started
 
 1. **Download and Launch**:
-   - Download `TownCrier-Setup.exe` (or the portable binary) from [Releases](https://github.com/mrpoundsign/TownCrier/releases), or follow the [5-Minute Getting Started Guide](https://mrpoundsign.com/TownCrier/getting-started.html).
-   - Need an isolated test profile without touching your live setup? Run `TownCrier.exe --config-dir .\sandbox-profile` (or regenerate documentation screenshots cleanly from source with `./build.sh screenshots`).
+   - **Windows**: Download and run `TownCrier-Setup.exe` from [Releases](https://github.com/mrpoundsign/TownCrier/releases).
+   - **macOS & Linux**: Download the release for your OS from [Releases](https://github.com/mrpoundsign/TownCrier/releases) and launch the app (or follow the [5-Minute Getting Started Guide](https://mrpoundsign.com/TownCrier/getting-started.html)).
 2. **Configure Audio Output**:
    - Open **Settings → TTS & Hardware** and select your playback device (e.g., a virtual audio cable configured as an Audio Output Capture source in OBS) and voice pack.
 3. **Connect Your Stream**:
