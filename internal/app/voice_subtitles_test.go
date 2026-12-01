@@ -992,3 +992,73 @@ func TestOrphanedPartialPromotedWhenFinalFiltered(t *testing.T) {
 		t.Fatal("timed out waiting for orphaned partial promotion")
 	}
 }
+
+type blockingUntilClosedSTTEngine struct {
+	started chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (e *blockingUntilClosedSTTEngine) Transcribe(samples []float32, _ int, _ []string) (stt.Transcript, error) {
+	if len(samples) == 0 {
+		return stt.Transcript{}, nil
+	}
+	close(e.started)
+	<-e.closed
+	return stt.Transcript{}, stt.ErrEngineClosed
+}
+
+func (e *blockingUntilClosedSTTEngine) ModelFamily() string            { return stt.ModelWhisperTurbo }
+func (e *blockingUntilClosedSTTEngine) Provider() string               { return "cpu" }
+func (e *blockingUntilClosedSTTEngine) SetIdleTimeout(_ time.Duration) {}
+func (e *blockingUntilClosedSTTEngine) Close() error {
+	e.once.Do(func() {
+		close(e.closed)
+	})
+	return nil
+}
+
+func TestSessionCloseUnblocksInFlightSTTTranscribe(t *testing.T) {
+	eng := &blockingUntilClosedSTTEngine{
+		started: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	cfg := config.DefaultConfig()
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.VoiceSubtitles.SpokenLanguages = []string{"en"}
+	cfg.VoiceSubtitles.TargetLanguages = []string{"en"}
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	sess.SetSTTModelDir(t.TempDir())
+	sess.SetSTTFactories(
+		func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+		func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
+	)
+
+	if err := sess.Start(); err != nil {
+		t.Fatalf("Session.Start() failed: %v", err)
+	}
+
+	// Trigger an utterance that blocks inside eng.Transcribe() until eng.Close() runs.
+	sess.handleCapturedMicSamples([]float32{0.1, -0.1, 0.2, -0.2})
+
+	select {
+	case <-eng.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for STT worker to enter Transcribe")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- sess.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Session.Close() failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Session.Close() hung instead of closing STT engine before waiting on sttWg")
+	}
+}
