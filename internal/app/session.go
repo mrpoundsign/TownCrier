@@ -50,6 +50,7 @@ var (
 type Session struct {
 	mu      sync.RWMutex
 	running bool
+	closed  atomic.Bool
 
 	cfg     *config.Config
 	secrets secrets.Store
@@ -677,6 +678,9 @@ func (s *Session) Stop() error {
 
 // Close permanently shuts down the session, queue dispatcher, and platform connectors.
 func (s *Session) Close() error {
+	if !s.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	s.mu.Lock()
 	s.running = false
 	s.onTwitchStatus = nil

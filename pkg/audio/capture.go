@@ -48,6 +48,7 @@ func ComputeRMSdBFS(samples []float32) float32 {
 // CaptureMonitor monitors a WASAPI/miniaudio microphone capture device, computing
 // real-time RMS dBFS levels and maintaining a hold/release hysteresis voice activity gate.
 type CaptureMonitor struct {
+	lifecycleMu sync.Mutex
 	mu          sync.Mutex
 	ctx         *malgo.AllocatedContext
 	device      *malgo.Device
@@ -63,6 +64,9 @@ type CaptureMonitor struct {
 	onActiveChange func(active bool)
 	onLevelUpdate  func(levelDB float32, active bool)
 	onSamples      func(samples []float32)
+
+	// testStopHook, when non-nil in tests, runs outside m.mu during hardware teardown.
+	testStopHook func()
 }
 
 // NewCaptureMonitor creates a microphone VAD/RMS gate monitor with the given threshold (dBFS) and release hold duration.
@@ -222,14 +226,30 @@ func (m *CaptureMonitor) onCaptureCallback(_, pInput []byte, frameCount uint32) 
 // Start opens and starts the microphone capture device for real-time monitoring.
 // If the monitor is already running on the same device ID, Start is a no-op.
 func (m *CaptureMonitor) Start(targetDeviceIDHex string) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.Lock()
 	if m.running && m.deviceIDHex == targetDeviceIDHex {
 		m.mu.Unlock()
 		return nil
 	}
-	m.stopLocked()
+	oldDev := m.device
+	oldCtx := m.ctx
+	wasRunning := m.running
+	stopHook := m.testStopHook
+	m.device = nil
+	m.ctx = nil
+	m.running = false
+	m.mu.Unlock()
+
+	if stopHook != nil && (oldDev != nil || oldCtx != nil || wasRunning) {
+		stopHook()
+	}
+	closeCaptureHardware(oldDev, oldCtx)
 
 	if testing.Testing() {
+		m.mu.Lock()
 		m.deviceIDHex = targetDeviceIDHex
 		m.running = true
 		m.mu.Unlock()
@@ -238,26 +258,26 @@ func (m *CaptureMonitor) Start(targetDeviceIDHex string) error {
 
 	ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
 	if err != nil {
-		m.mu.Unlock()
 		return fmt.Errorf("init capture audio context: %w", err)
 	}
-	m.ctx = ctx
 
-	if err := m.initCaptureDeviceLocked(targetDeviceIDHex, false); err != nil {
+	device, err := m.initCaptureDevice(ctx, targetDeviceIDHex, false)
+	if err != nil {
 		_ = ctx.Uninit()
 		ctx.Free()
-		m.ctx = nil
-		m.mu.Unlock()
 		return err
 	}
 
+	m.mu.Lock()
+	m.ctx = ctx
+	m.device = device
 	m.deviceIDHex = targetDeviceIDHex
 	m.running = true
 	m.mu.Unlock()
 	return nil
 }
 
-func (m *CaptureMonitor) initCaptureDeviceLocked(deviceIDHex string, isFallback bool) error {
+func (m *CaptureMonitor) initCaptureDevice(ctx *malgo.AllocatedContext, deviceIDHex string, isFallback bool) (*malgo.Device, error) {
 	deviceConfig := malgo.DefaultDeviceConfig(malgo.Capture)
 	deviceConfig.Capture.Format = malgo.FormatF32
 	deviceConfig.Capture.Channels = 1
@@ -265,7 +285,7 @@ func (m *CaptureMonitor) initCaptureDeviceLocked(deviceIDHex string, isFallback 
 	deviceConfig.Alsa.NoMMap = 1
 
 	if deviceIDHex != "" && !isFallback {
-		devices, err := m.ctx.Devices(malgo.Capture)
+		devices, err := ctx.Devices(malgo.Capture)
 		if err == nil {
 			for _, dev := range devices {
 				if MatchDeviceID(dev.ID, deviceIDHex) {
@@ -280,46 +300,54 @@ func (m *CaptureMonitor) initCaptureDeviceLocked(deviceIDHex string, isFallback 
 		Data: m.onCaptureCallback,
 	}
 
-	device, err := malgo.InitDevice(m.ctx.Context, deviceConfig, callbacks)
+	device, err := malgo.InitDevice(ctx.Context, deviceConfig, callbacks)
 	if err != nil {
 		if !isFallback && deviceIDHex != "" {
-			return m.initCaptureDeviceLocked("", true)
+			return m.initCaptureDevice(ctx, "", true)
 		}
-		return fmt.Errorf("init capture device: %w", err)
+		return nil, fmt.Errorf("init capture device: %w", err)
 	}
 
 	if err := device.Start(); err != nil {
 		device.Uninit()
 		if !isFallback && deviceIDHex != "" {
-			return m.initCaptureDeviceLocked("", true)
+			return m.initCaptureDevice(ctx, "", true)
 		}
-		return fmt.Errorf("start capture device: %w", err)
+		return nil, fmt.Errorf("start capture device: %w", err)
 	}
 
-	m.device = device
-	return nil
+	return device, nil
 }
 
-func (m *CaptureMonitor) stopLocked() {
-	if m.device != nil {
-		_ = m.device.Stop()
-		m.device.Uninit()
-		m.device = nil
+func closeCaptureHardware(dev *malgo.Device, ctx *malgo.AllocatedContext) {
+	if dev != nil {
+		_ = dev.Stop()
+		dev.Uninit()
 	}
-	if m.ctx != nil {
-		_ = m.ctx.Uninit()
-		m.ctx.Free()
-		m.ctx = nil
+	if ctx != nil {
+		_ = ctx.Uninit()
+		ctx.Free()
 	}
-	m.running = false
 }
 
 // Stop halts microphone capture, releases hardware resources, and resets the gate state.
 func (m *CaptureMonitor) Stop() {
+	m.lifecycleMu.Lock()
 	m.mu.Lock()
 	wasRunning := m.running
-	m.stopLocked()
+	dev := m.device
+	ctx := m.ctx
+	stopHook := m.testStopHook
+	m.device = nil
+	m.ctx = nil
+	m.running = false
 	m.mu.Unlock()
+
+	if stopHook != nil {
+		stopHook()
+	}
+	closeCaptureHardware(dev, ctx)
+	m.lifecycleMu.Unlock()
 
 	if wasRunning || m.active.Load() {
 		m.ForceReset()
