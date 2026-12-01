@@ -15,7 +15,7 @@ Audio routes directly to any selected playback device—such as a virtual audio 
 ### Hands-Free Voice Control, OBS Studio & Bot Automation
 - **Offline Whisper Voice Commands (Independent of Subtitles)**: Trigger multi-step automations and OBS controls completely hands-free using local Silero VAD + Vulkan `whisper.cpp` (with **Integrated iGPU Only** isolation). Supports **Same-Utterance** and **Two-Step Armed Window** wake words (with chime cue), **Phonetic / Sound-Alike** proper-noun tolerance, a **Live Transcript Tester**, and per-command cooldowns.
 - **18 Built-In OBS Studio (WebSocket v5) Operations**: Switch Program/Preview or Previous scenes, toggle sources/filters, apply **Zoom Source** & **Set Source Transform** (with 1-click *Snapshot Current from OBS*), reset transforms, mute/adjust perceptual 0–100% input audio, update OBS Text sources with `%variables%`, control media, refresh browsers, save replay buffers, run custom OBS JSON RPCs, and react to live **OBS Studio Event** triggers.
-- **7 Trigger Sources & 14 Sub-Action Types**: Combine Chat `!commands`, Channel Point Redemptions, Stream Alerts, Timers (`Live Only` + `Min Chat Lines`), Plugin triggers, and **PoundControl / Elgato Stream Deck** buttons with `If / Else` scene branching and Global/Session/Per-Action/Per-User SQLite variables. See the full [Voice Control, OBS & Automation Guide](https://mrpoundsign.com/TownCrier/automation.html).
+- **7 Trigger Sources & 18 Sub-Action Types**: Combine Chat `!commands`, Channel Point Redemptions, Stream Alerts, Timers (`Live Only` + `Min Chat Lines`), Plugin triggers, and **PoundControl / Elgato Stream Deck** buttons with 11-operator `If / Else` branching, **List / Array** variables, **For Each** loops, native **Twitch Platform Actions** (`/shoutout`, Clip, Marker, Channel Info), and Global/Session/Per-Action/Per-User/Argument variables. See the [Voice Control, OBS & Automation Guide](https://mrpoundsign.com/TownCrier/automation.html) and [Bot Actions, Variables & Recipes](https://mrpoundsign.com/TownCrier/actions.html).
 
 ### Modular Application Features & Smart TTS Output Modes
 - **Independent Subsystem Toggles**: Toggle **Text-to-Speech (TTS)**, **Event Logging**, **Bot Automation**, and **Voice Detection** independently in **Settings → General**. When TTS is disabled, TownCrier skips ONNX initialization (<40 MB RAM, <100 ms launch) and hides unused audio controls cleanly while retaining your saved settings.
@@ -110,6 +110,7 @@ TownCrier is licensed under the **GNU Affero General Public License v3.0 (AGPL-3
 - [Getting Started in 5 Minutes](https://mrpoundsign.com/TownCrier/getting-started.html)
 - [Features & Configuration Guide](https://mrpoundsign.com/TownCrier/features.html)
 - [Voice Control, OBS Studio & Bot Automation Guide](https://mrpoundsign.com/TownCrier/automation.html)
+- [Bot Actions, Arguments, Variables & Recipes](https://mrpoundsign.com/TownCrier/actions.html)
 - [Live Chat Translation Setup Guides](https://mrpoundsign.com/TownCrier/translation-guides.html)
 - [Local Control API & WebSocket Reference](https://mrpoundsign.com/TownCrier/api.html)
 - [Privacy Policy](https://mrpoundsign.com/TownCrier/privacy.html)

@@ -796,6 +796,101 @@ footer nav a:hover {
   --label-3: "Description";
 }
 
+.table-args {
+  --label-2: "Example Value";
+  --label-3: "What It Means";
+}
+
+.table-tokens {
+  --label-2: "Example";
+  --label-3: "When Populated & Notes";
+}
+
+.table-scopes {
+  --label-2: "Token Syntax";
+  --label-3: "Lifetime & Storage";
+  --label-4: "Best Used For";
+}
+
+.table-ops {
+  --label-2: "Case-Insensitive?";
+  --label-3: "Behavior & Notes";
+}
+
+.table-setvar-modes {
+  --label-2: "Fields Used";
+  --label-3: "Behavior";
+}
+
+/* Chat Command Breakdown & Recipe Meta Helpers */
+.chat-example {
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 0.95rem 1.15rem;
+  margin: 0.9rem 0 1.25rem;
+}
+
+.chat-example-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-size: 0.95rem;
+  color: var(--text-main);
+  margin-bottom: 0.55rem;
+}
+
+.chat-example-line:last-child {
+  margin-bottom: 0;
+}
+
+.chat-badge {
+  display: inline-block;
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0.12rem 0.5rem;
+  border-radius: 5px;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #7DD3FC;
+  white-space: nowrap;
+}
+
+.chat-badge-bot {
+  background: rgba(52, 211, 153, 0.12);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: #6EE7B7;
+}
+
+.chat-user {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.recipe-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.45rem 0 0.85rem;
+}
+
+.recipe-pill {
+  display: inline-block;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid var(--border-color);
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  padding: 0.22rem 0.65rem;
+  border-radius: 6px;
+}
+
+.recipe-pill strong {
+  color: var(--text-main);
+}
+
 @container (width < 600px) {
   .api-table,
   .api-table thead,
