@@ -2052,7 +2052,7 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			varKeyBox.Refresh()
 			return
 		}
-		varOptionToKey, varKeyToKind = populateBotVarKeyChoices(cfg, curAction, scopeKey, preferredKey, varKeySelect, varKeyHintLbl, varKindSelect, &syncingVarKey)
+		varOptionToKey, varKeyToKind = populateBotVarKeyChoices(cfg, curAction, scopeKey, preferredKey, []string{"int", "float"}, varKeySelect, varKeyHintLbl, varKindSelect, &syncingVarKey)
 		varKeyBox.Objects = []fyne.CanvasObject{varKeySelect, varKeyHintLbl}
 		varKeyBox.Refresh()
 	}
@@ -2189,8 +2189,14 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		targetActSelect.SetSelected(targetActLabels[0])
 	}
 
+	listBotVars := BotListTemplateVars(cfg, curAction, v.botStore())
+	numericBotVars := BotNumericTemplateVars(cfg, curAction, v.botStore())
+	listCondPresets := declaredListConditionPresetsWithStore(cfg, curAction, v.botStore())
+	numericCondPresets := declaredNumericConditionPresetsWithStore(cfg, curAction, v.botStore())
+
 	condEditor := newBotConditionEditor(v.window, v.obsClient(), cur, targetActLabels, targetMap, targetRevMap, botVars, condPresets, v.onStatus)
-	forEachEditor := newBotForEachEditor(v.window, cfg, curAction, cur, targetActLabels, targetMap, targetRevMap, botVars, v.onStatus)
+	condEditor.SetTypedChoices(listCondPresets, numericCondPresets, listBotVars, numericBotVars)
+	forEachEditor := newBotForEachEditor(v.window, cfg, curAction, cur, targetActLabels, targetMap, targetRevMap, listBotVars, v.onStatus)
 
 	detailsBox := container.NewVBox()
 	rebuildDetails := func(selectedLabel string) {
@@ -3099,13 +3105,8 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 			} else {
 				declaredGlobal[strings.ToLower(name)] = struct{}{}
 			}
-			liveVal := dv.DefaultValue
-			if st != nil {
-				if ve, ok := st.GetGlobalVar(name, isSession); ok {
-					liveVal = ve.Value
-				}
-			}
-			kindLbl := botOptionLabel(botVarKindOptions, dv.Kind)
+			effKind, liveVal := effectiveDeclaredVarKind(dv, st)
+			kindLbl := botOptionLabel(botVarKindOptions, effKind)
 			scopeText, scopeTone := "Global", badgeSky
 			if isSession {
 				scopeText, scopeTone = "Session", badgeAmber
@@ -3119,8 +3120,8 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 			tokenPillBg.StrokeWidth = 1
 			tokenPill := container.NewStack(tokenPillBg, newPaddingBox(6, 2, 6, 2, varToken))
 
-			currDisplay := formatBotVarCardValue(dv.Kind, liveVal)
-			defDisplay := formatBotVarCardValue(dv.Kind, dv.DefaultValue)
+			currDisplay := formatBotVarCardValue(effKind, liveVal)
+			defDisplay := formatBotVarCardValue(effKind, dv.DefaultValue)
 			varInfoLbl := widget.NewLabel(fmt.Sprintf("%s  •  Current: %s  •  Default: %s", kindLbl, currDisplay, defDisplay))
 			varInfoLbl.Wrapping = fyne.TextWrapWord
 			varInfoRow := container.NewThemeOverride(varInfoLbl, &subtleTextTheme{})
@@ -3537,10 +3538,43 @@ func splitCommaTrim(raw string) []string {
 	return out
 }
 
+func varKindAllowed(kind string, allowedKinds []string) bool {
+	if len(allowedKinds) == 0 {
+		return true
+	}
+	norm := strings.ToLower(strings.TrimSpace(kind))
+	if norm == "" {
+		norm = "string"
+	}
+	for _, ak := range allowedKinds {
+		if strings.EqualFold(norm, strings.TrimSpace(ak)) {
+			return true
+		}
+	}
+	return false
+}
+
+func emptyBotVarHint(scopeKey string, allowedKinds []string) string {
+	typeDesc := ""
+	switch {
+	case len(allowedKinds) == 1 && strings.EqualFold(allowedKinds[0], "list"):
+		typeDesc = "List / Array "
+	case len(allowedKinds) == 1 && strings.EqualFold(allowedKinds[0], "string"):
+		typeDesc = "Text "
+	case len(allowedKinds) > 0 && varKindAllowed("int", allowedKinds) && varKindAllowed("float", allowedKinds):
+		typeDesc = "numeric (Int / Float) "
+	}
+	if scopeKey == "action" {
+		return fmt.Sprintf("No %sPer-Action variables declared yet. Click Edit on this Action to declare one.", typeDesc)
+	}
+	return fmt.Sprintf("No %svariables declared for this scope yet. Declare one in Bot → Queues & Variables.", typeDesc)
+}
+
 func populateBotVarKeyChoices(
 	cfg config.BotAutomationConfig,
 	curAction *config.BotActionDef,
 	scopeKey, preferredKey string,
+	allowedKinds []string,
 	varKeySelect *widget.Select,
 	varKeyHintLbl *widget.Label,
 	varKindSelect *widget.Select,
@@ -3550,43 +3584,50 @@ func populateBotVarKeyChoices(
 	varOptionToKey = make(map[string]string)
 	varKeyToKind = make(map[string]string)
 	keyToOpt := make(map[string]string)
+	allDeclared := make(map[string]struct{})
+
+	addVar := func(name, kind string) {
+		allDeclared[strings.ToLower(name)] = struct{}{}
+		if !varKindAllowed(kind, allowedKinds) {
+			return
+		}
+		lbl := fmt.Sprintf("%s (%s)", name, botOptionLabel(botVarKindOptions, kind))
+		opts = append(opts, lbl)
+		varOptionToKey[lbl] = name
+		varKeyToKind[name] = kind
+		keyToOpt[strings.ToLower(name)] = lbl
+	}
 
 	switch scopeKey {
 	case "action":
 		if curAction != nil {
 			for _, av := range curAction.Variables {
-				lbl := fmt.Sprintf("%s (%s)", av.Name, botOptionLabel(botVarKindOptions, av.Kind))
-				opts = append(opts, lbl)
-				varOptionToKey[lbl] = av.Name
-				varKeyToKind[av.Name] = av.Kind
-				keyToOpt[strings.ToLower(av.Name)] = lbl
+				avCopy := av
+				avCopy.Scope = "action"
+				effKind, _ := effectiveDeclaredVarKind(avCopy, nil)
+				addVar(av.Name, effKind)
 			}
 		}
 	case "session":
 		for _, dv := range cfg.Variables {
 			if strings.EqualFold(dv.Scope, "session") {
-				lbl := fmt.Sprintf("%s (%s)", dv.Name, botOptionLabel(botVarKindOptions, dv.Kind))
-				opts = append(opts, lbl)
-				varOptionToKey[lbl] = dv.Name
-				varKeyToKind[dv.Name] = dv.Kind
-				keyToOpt[strings.ToLower(dv.Name)] = lbl
+				effKind, _ := effectiveDeclaredVarKind(dv, nil)
+				addVar(dv.Name, effKind)
 			}
 		}
 	default:
 		for _, dv := range cfg.Variables {
 			if !strings.EqualFold(dv.Scope, "session") {
-				lbl := fmt.Sprintf("%s (%s)", dv.Name, botOptionLabel(botVarKindOptions, dv.Kind))
-				opts = append(opts, lbl)
-				varOptionToKey[lbl] = dv.Name
-				varKeyToKind[dv.Name] = dv.Kind
-				keyToOpt[strings.ToLower(dv.Name)] = lbl
+				effKind, _ := effectiveDeclaredVarKind(dv, nil)
+				addVar(dv.Name, effKind)
 			}
 		}
 	}
 
 	cleanPref := strings.TrimSpace(preferredKey)
 	if cleanPref != "" {
-		if _, exists := keyToOpt[strings.ToLower(cleanPref)]; !exists {
+		_, inScope := allDeclared[strings.ToLower(cleanPref)]
+		if _, exists := keyToOpt[strings.ToLower(cleanPref)]; !exists && !inScope {
 			legacyLbl := cleanPref + " (Undeclared)"
 			opts = append(opts, legacyLbl)
 			varOptionToKey[legacyLbl] = cleanPref
@@ -3599,11 +3640,7 @@ func populateBotVarKeyChoices(
 	if len(opts) == 0 {
 		varKeySelect.ClearSelected()
 		varKeySelect.Disable()
-		if scopeKey == "action" {
-			varKeyHintLbl.SetText("No Per-Action variables declared yet. Click Edit on this Action to declare one.")
-		} else {
-			varKeyHintLbl.SetText("No variables declared for this scope yet. Declare one in Bot → Queues & Variables.")
-		}
+		varKeyHintLbl.SetText(emptyBotVarHint(scopeKey, allowedKinds))
 		varKeyHintLbl.Show()
 	} else {
 		varKeySelect.Enable()
@@ -3690,24 +3727,38 @@ func newBotSetVarEditor(
 	ed.varKeyHintLbl.TextStyle = fyne.TextStyle{Italic: true}
 	ed.varKeyHintLbl.Wrapping = fyne.TextWrapWord
 
+	ed.modeSelect = widget.NewSelect(botOptionLabels(botSetVarModeOptions), nil)
+	initMode := strings.ToLower(strings.TrimSpace(cur.ValueMode))
+	if initMode == "" && strings.TrimSpace(cur.Key) != "" {
+		initMode = "direct"
+	}
+
 	ed.varKeySelect = widget.NewSelect(nil, func(sel string) {
 		if ed.syncing {
 			return
 		}
 		if k, ok := ed.varOptionToKey[sel]; ok {
 			if kind, hasKind := ed.varKeyToKind[k]; hasKind && kind != "" {
+				ed.syncing = true
 				ed.varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, kind))
+				ed.syncing = false
 			}
 		}
+		curScope := botOptionKey(botVarScopeOptions, ed.scopeSelect.Selected)
+		curMode := botOptionKey(botSetVarModeOptions, ed.modeSelect.Selected)
+		ed.syncModesForKind(ed.selectedVarKind(curScope), curMode)
+		ed.rebuild()
 	})
-	ed.varKeyBox = container.NewVBox(ed.varKeySelect, ed.varKeyHintLbl)
-
-	ed.modeSelect = widget.NewSelect(botOptionLabels(botSetVarModeOptions), nil)
-	initMode := strings.ToLower(strings.TrimSpace(cur.ValueMode))
-	if initMode == "" {
-		initMode = "direct"
+	ed.varKindSelect.OnChanged = func(_ string) {
+		if ed.syncing {
+			return
+		}
+		curScope := botOptionKey(botVarScopeOptions, ed.scopeSelect.Selected)
+		curMode := botOptionKey(botSetVarModeOptions, ed.modeSelect.Selected)
+		ed.syncModesForKind(ed.selectedVarKind(curScope), curMode)
+		ed.rebuild()
 	}
-	ed.modeSelect.SetSelected(botOptionLabel(botSetVarModeOptions, initMode))
+	ed.varKeyBox = container.NewVBox(ed.varKeySelect, ed.varKeyHintLbl)
 
 	ed.valEntry = widget.NewEntry()
 	ed.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
@@ -3729,10 +3780,13 @@ func newBotSetVarEditor(
 	ed.regexHintLbl.Wrapping = fyne.TextWrapWord
 
 	ed.root = container.NewVBox()
-	ed.syncScopeKey(initScope, cur.Key)
+	ed.syncScopeKey(initScope, cur.Key, initMode)
 	ed.rebuild()
 
 	ed.scopeSelect.OnChanged = func(sel string) {
+		if ed.syncing {
+			return
+		}
 		nextScope := botOptionKey(botVarScopeOptions, sel)
 		pref := strings.TrimSpace(cur.Key)
 		switch {
@@ -3745,45 +3799,139 @@ func newBotSetVarEditor(
 				pref = k
 			}
 		}
-		ed.syncScopeKey(nextScope, pref)
+		curMode := botOptionKey(botSetVarModeOptions, ed.modeSelect.Selected)
+		ed.syncScopeKey(nextScope, pref, curMode)
 		ed.rebuild()
 	}
 	ed.modeSelect.OnChanged = func(_ string) {
+		if ed.syncing {
+			return
+		}
 		ed.rebuild()
 	}
 
 	return ed
 }
 
+func setVarModesForKind(kind string) []botOption {
+	pick := func(keys ...string) []botOption {
+		out := make([]botOption, 0, len(keys))
+		for _, k := range keys {
+			for _, opt := range botSetVarModeOptions {
+				if opt.Key == k {
+					out = append(out, opt)
+					break
+				}
+			}
+		}
+		return out
+	}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "list":
+		return pick("list_add_unique", "list_append", "list_remove", "list_clear", "direct")
+	case "int", "float", "bool":
+		return pick("direct")
+	default:
+		return pick("direct", "regex_extract", "regex_replace")
+	}
+}
+
+func (e *botSetVarEditor) isDeclaredVarSelected(scope string) bool {
+	if scope == "arg" || scope == "user_persistent" {
+		return false
+	}
+	selKey := strings.TrimSpace(e.varOptionToKey[e.varKeySelect.Selected])
+	if selKey == "" {
+		return true
+	}
+	_, declared := e.varKeyToKind[selKey]
+	return declared
+}
+
+func (e *botSetVarEditor) selectedVarKind(scope string) string {
+	switch scope {
+	case "arg":
+		return "string"
+	case "user_persistent":
+		k := botOptionKey(botVarKindOptions, e.varKindSelect.Selected)
+		if k == "" {
+			return "string"
+		}
+		return k
+	default:
+		if selKey, ok := e.varOptionToKey[e.varKeySelect.Selected]; ok {
+			if kind, declared := e.varKeyToKind[selKey]; declared && strings.TrimSpace(kind) != "" {
+				return strings.ToLower(strings.TrimSpace(kind))
+			}
+		}
+		k := botOptionKey(botVarKindOptions, e.varKindSelect.Selected)
+		if k == "" {
+			return "string"
+		}
+		return k
+	}
+}
+
+func (e *botSetVarEditor) syncModesForKind(kind, preferredMode string) {
+	allowed := setVarModesForKind(kind)
+	if len(allowed) == 0 {
+		allowed = setVarModesForKind("string")
+	}
+	chosen := allowed[0].Key
+	cleanPref := strings.ToLower(strings.TrimSpace(preferredMode))
+	for _, opt := range allowed {
+		if strings.EqualFold(opt.Key, cleanPref) {
+			chosen = opt.Key
+			break
+		}
+	}
+	e.syncing = true
+	e.modeSelect.Options = botOptionLabels(allowed)
+	e.modeSelect.SetSelected(botOptionLabel(allowed, chosen))
+	e.modeSelect.Refresh()
+	e.syncing = false
+}
+
 func (e *botSetVarEditor) CanvasObject() fyne.CanvasObject {
 	return e.root
 }
 
-func (e *botSetVarEditor) syncScopeKey(scopeKey, preferredKey string) {
+func (e *botSetVarEditor) syncScopeKey(scopeKey, preferredKey, preferredMode string) {
 	switch scopeKey {
 	case "arg":
 		if strings.TrimSpace(e.argKeyEntry.Text) == "" && strings.TrimSpace(preferredKey) != "" {
 			e.argKeyEntry.SetText(strings.TrimSpace(preferredKey))
 		}
+		e.syncing = true
 		e.varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, "string"))
 		e.varKindSelect.Disable()
+		e.syncing = false
+		e.syncModesForKind("string", preferredMode)
 		e.varKeyBox.Objects = []fyne.CanvasObject{e.argKeyEntry}
 		e.varKeyBox.Refresh()
 	case "user_persistent":
 		e.varKindSelect.Enable()
+		e.syncModesForKind(e.selectedVarKind(scopeKey), preferredMode)
 		e.varKeyBox.Objects = []fyne.CanvasObject{e.userKeyEntry}
 		e.varKeyBox.Refresh()
 	default:
-		e.varKindSelect.Enable()
-		e.varOptionToKey, e.varKeyToKind = populateBotVarKeyChoices(e.cfg, e.curAction, scopeKey, preferredKey, e.varKeySelect, e.varKeyHintLbl, e.varKindSelect, &e.syncing)
+		e.varOptionToKey, e.varKeyToKind = populateBotVarKeyChoices(e.cfg, e.curAction, scopeKey, preferredKey, nil, e.varKeySelect, e.varKeyHintLbl, e.varKindSelect, &e.syncing)
+		if e.isDeclaredVarSelected(scopeKey) {
+			e.varKindSelect.Disable()
+		} else {
+			e.varKindSelect.Enable()
+		}
+		e.syncModesForKind(e.selectedVarKind(scopeKey), preferredMode)
 		e.varKeyBox.Objects = []fyne.CanvasObject{e.varKeySelect, e.varKeyHintLbl}
 		e.varKeyBox.Refresh()
 	}
 }
 
 func (e *botSetVarEditor) rebuild() {
-	mode := botOptionKey(botSetVarModeOptions, e.modeSelect.Selected)
 	scope := botOptionKey(botVarScopeOptions, e.scopeSelect.Selected)
+	kind := e.selectedVarKind(scope)
+	allowedModes := setVarModesForKind(kind)
+	mode := botOptionKey(allowedModes, e.modeSelect.Selected)
 	keyLabel := "Variable"
 	if scope == "arg" {
 		keyLabel = "Argument"
@@ -3793,10 +3941,12 @@ func (e *botSetVarEditor) rebuild() {
 		widget.NewFormItem("Scope", e.scopeSelect),
 		widget.NewFormItem(keyLabel, e.varKeyBox),
 	}
-	if scope != "arg" {
+	if scope == "user_persistent" || (scope != "arg" && !e.isDeclaredVarSelected(scope)) {
 		items = append(items, widget.NewFormItem("Type", e.varKindSelect))
 	}
-	items = append(items, widget.NewFormItem("Value Mode", e.modeSelect))
+	if len(allowedModes) > 1 {
+		items = append(items, widget.NewFormItem("Value Mode", e.modeSelect))
+	}
 
 	switch mode {
 	case "regex_extract", "regex_replace":
@@ -3832,7 +3982,11 @@ func (e *botSetVarEditor) rebuild() {
 		clearHint.Wrapping = fyne.TextWrapWord
 		items = append(items, widget.NewFormItem("", clearHint))
 	default:
-		e.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
+		if kind == "list" {
+			e.valEntry.SetPlaceHolder("Comma-separated items (e.g. Alice, Bob) or %token%")
+		} else {
+			e.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
+		}
 		items = append(items,
 			widget.NewFormItem("Value", withBotVarHelpVars(e.win, "Variable Value", e.valEntry, e.botVars, e.onStatus)),
 		)
@@ -3850,15 +4004,13 @@ func (e *botSetVarEditor) ApplyTo(dst *config.BotSubActionDef) {
 	switch dst.Scope {
 	case "arg":
 		dst.Key = strings.TrimSpace(e.argKeyEntry.Text)
-		dst.VarKind = "string"
 	case "user_persistent":
 		dst.Key = strings.TrimSpace(e.userKeyEntry.Text)
-		dst.VarKind = botOptionKey(botVarKindOptions, e.varKindSelect.Selected)
 	default:
 		dst.Key = strings.TrimSpace(e.varOptionToKey[e.varKeySelect.Selected])
-		dst.VarKind = botOptionKey(botVarKindOptions, e.varKindSelect.Selected)
 	}
-	mode := botOptionKey(botSetVarModeOptions, e.modeSelect.Selected)
+	dst.VarKind = e.selectedVarKind(dst.Scope)
+	mode := botOptionKey(setVarModesForKind(dst.VarKind), e.modeSelect.Selected)
 	switch mode {
 	case "regex_extract", "regex_replace":
 		dst.Value = e.valEntry.Text
@@ -3916,7 +4068,11 @@ func declaredListTokens(botCfg config.BotAutomationConfig, action *config.BotAct
 	var globalTokens, sessionTokens, actionTokens []string
 	for _, dv := range botCfg.Variables {
 		name := strings.TrimSpace(dv.Name)
-		if name == "" || !strings.EqualFold(dv.Kind, "list") {
+		if name == "" {
+			continue
+		}
+		kind, _ := effectiveDeclaredVarKind(dv, nil)
+		if kind != "list" {
 			continue
 		}
 		if strings.EqualFold(dv.Scope, "session") {
@@ -3928,7 +4084,13 @@ func declaredListTokens(botCfg config.BotAutomationConfig, action *config.BotAct
 	if action != nil {
 		for _, av := range action.Variables {
 			name := strings.TrimSpace(av.Name)
-			if name == "" || !strings.EqualFold(av.Kind, "list") {
+			if name == "" {
+				continue
+			}
+			avCopy := av
+			avCopy.Scope = "action"
+			kind, _ := effectiveDeclaredVarKind(avCopy, nil)
+			if kind != "list" {
 				continue
 			}
 			actionTokens = append(actionTokens, fmt.Sprintf("%%action.%s%%", name))
@@ -3941,15 +4103,58 @@ func declaredListTokens(botCfg config.BotAutomationConfig, action *config.BotAct
 	return out
 }
 
-type botForEachEditor struct {
-	targetMap map[string]string
+func filterBotListHelpVars(cfg config.BotAutomationConfig, action *config.BotActionDef, provided []TemplateVar) []TemplateVar {
+	allowed := make(map[string]struct{})
+	for _, tok := range declaredListTokens(cfg, action) {
+		allowed[strings.ToLower(tok)] = struct{}{}
+	}
+	allowed["%rawinput%"] = struct{}{}
+	allowed["%httpresponse%"] = struct{}{}
 
-	listSourceEntry *widget.SelectEntry
-	targetActSelect *widget.Select
-	itemVarEntry    *widget.SelectEntry
-	delayEntry      *widget.Entry
-	stopOnBreakChk  *widget.Check
-	root            *fyne.Container
+	var filtered []TemplateVar
+	seen := make(map[string]struct{})
+	for _, tv := range provided {
+		key := strings.ToLower(strings.TrimSpace(tv.Var))
+		if strings.Contains(key, "<list>") {
+			continue
+		}
+		_, isAllowed := allowed[key]
+		isListDesc := strings.Contains(strings.ToLower(tv.Desc), "(list)")
+		if isAllowed || isListDesc {
+			if _, dup := seen[key]; !dup {
+				filtered = append(filtered, tv)
+				seen[key] = struct{}{}
+			}
+		}
+	}
+	if len(filtered) == 0 {
+		return BotListTemplateVars(cfg, action, nil)
+	}
+	for _, fallback := range []TemplateVar{
+		{Var: "%rawInput%", Desc: "Comma-separated arguments typed after a !command"},
+		{Var: "%httpResponse%", Desc: "JSON array or comma/newline-separated HTTP response body"},
+	} {
+		key := strings.ToLower(fallback.Var)
+		if _, dup := seen[key]; !dup {
+			filtered = append(filtered, fallback)
+			seen[key] = struct{}{}
+		}
+	}
+	return filtered
+}
+
+type botForEachEditor struct {
+	targetMap    map[string]string
+	listHelpVars []TemplateVar
+
+	listSourceEntry  *widget.Entry
+	listSourceSelect *widget.SelectEntry
+	listHintLbl      *widget.Label
+	targetActSelect  *widget.Select
+	itemVarEntry     *widget.SelectEntry
+	delayEntry       *widget.Entry
+	stopOnBreakChk   *widget.Check
+	root             *fyne.Container
 }
 
 func newBotForEachEditor(
@@ -3962,16 +4167,51 @@ func newBotForEachEditor(
 	botVars []TemplateVar,
 	onStatus func(string),
 ) *botForEachEditor {
-	if len(botVars) == 0 {
-		botVars = BotTemplateVars()
-	}
+	listVars := filterBotListHelpVars(cfg, curAction, botVars)
 	ed := &botForEachEditor{
-		targetMap: targetMap,
+		targetMap:    targetMap,
+		listHelpVars: listVars,
 	}
 
-	ed.listSourceEntry = widget.NewSelectEntry(declaredListTokens(cfg, curAction))
-	ed.listSourceEntry.SetPlaceHolder("%session.shouted_out% or %global.vip_shoutouts%")
-	ed.listSourceEntry.SetText(cur.ListSource)
+	var listTokens []string
+	seenTok := make(map[string]struct{})
+	for _, tok := range declaredListTokens(cfg, curAction) {
+		k := strings.ToLower(strings.TrimSpace(tok))
+		if _, dup := seenTok[k]; !dup {
+			listTokens = append(listTokens, tok)
+			seenTok[k] = struct{}{}
+		}
+	}
+	for _, tv := range listVars {
+		if !strings.Contains(strings.ToLower(tv.Desc), "(list)") {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(tv.Var))
+		if _, dup := seenTok[k]; !dup {
+			listTokens = append(listTokens, tv.Var)
+			seenTok[k] = struct{}{}
+		}
+	}
+
+	ed.listHintLbl = widget.NewLabel("")
+	ed.listHintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	ed.listHintLbl.Wrapping = fyne.TextWrapWord
+
+	var listSourceRow fyne.CanvasObject
+	if len(listTokens) > 0 {
+		ed.listSourceSelect = widget.NewSelectEntry(listTokens)
+		ed.listSourceEntry = &ed.listSourceSelect.Entry
+		ed.listSourceSelect.SetPlaceHolder("e.g. %session.shouted_out%")
+		ed.listSourceSelect.SetText(cur.ListSource)
+		ed.listHintLbl.SetText(fmt.Sprintf("Pick from %d declared List / Array variable(s), or type a %%token%% / comma-separated list.", len(listTokens)))
+		listSourceRow = withBotVarHelpSelectVars(win, "List Source", ed.listSourceSelect, listVars, onStatus)
+	} else {
+		ed.listSourceEntry = widget.NewEntry()
+		ed.listSourceEntry.SetPlaceHolder("e.g. %session.shouted_out%")
+		ed.listSourceEntry.SetText(cur.ListSource)
+		ed.listHintLbl.SetText("No List / Array variables declared yet — declare one in Bot → Queues & Variables, or type a %token% / comma-separated list.")
+		listSourceRow = withBotVarHelpVars(win, "List Source", ed.listSourceEntry, listVars, onStatus)
+	}
 
 	ed.targetActSelect = widget.NewSelect(targetActLabels, nil)
 	if lbl, ok := targetRevMap[cur.TargetActionID]; ok {
@@ -4000,7 +4240,8 @@ func newBotForEachEditor(
 	hintLbl.Wrapping = fyne.TextWrapWord
 
 	form := widget.NewForm(
-		widget.NewFormItem("List Source", withBotVarHelpSelectVars(win, "List Source", ed.listSourceEntry, botVars, onStatus)),
+		widget.NewFormItem("List Source", listSourceRow),
+		widget.NewFormItem("", ed.listHintLbl),
 		widget.NewFormItem("Target Action", ed.targetActSelect),
 		widget.NewFormItem("Item Argument", ed.itemVarEntry),
 		widget.NewFormItem("Delay Between Items (ms)", ed.delayEntry),
