@@ -14,20 +14,24 @@ const (
 	UsageKindViewer           = "viewer"
 	UsageKindPlatformOverride = "platform_override"
 	UsageKindPlatformAlert    = "platform_alert"
+	UsageKindVoiceDetection   = "voice_detection"
+	UsageKindBotAction        = "bot_action"
 )
 
 // VoiceUsage describes a single place in the user's configuration that references a voice from a specific model family.
 type VoiceUsage struct {
-	Location   string  // Human-readable location (e.g. "Global Default Voice (Settings)", "Chatter Voice: alice (Viewers Tab)", "Twitch Alert (sub)")
-	VoiceID    string  // Raw voice ID (e.g. "af_heart", "supertonic:f1")
-	VoiceLabel string  // Display label (e.g. "Heart — US Female (af_heart)")
-	FamilyID   string  // Model family ID ("kokoro", "supertonic", etc.)
-	FamilyName string  // Short model family name ("Kokoro-82M", "Supertonic INT8", etc.)
-	Kind       string  // Target kind: UsageKindGlobal, UsageKindViewer, UsageKindPlatformOverride, or UsageKindPlatformAlert
-	ViewerKey  string  // Key in cfg.Viewers (when Kind == UsageKindViewer)
-	Platform   string  // Platform key in cfg.Platforms (when Kind == UsageKindPlatformOverride or UsageKindPlatformAlert)
-	AlertKey   string  // Notification key in pCfg.Notifications (when Kind == UsageKindPlatformAlert)
-	Speed      float32 // Current configured speed multiplier for this item (defaults to 1.0)
+	Location    string  // Human-readable location (e.g. "Global Default Voice (Settings)", "Chatter Voice: alice (Viewers Tab)", "Twitch Alert (sub)")
+	VoiceID     string  // Raw voice ID (e.g. "af_heart", "supertonic:f1")
+	VoiceLabel  string  // Display label (e.g. "Heart — US Female (af_heart)")
+	FamilyID    string  // Model family ID ("kokoro", "supertonic", etc.)
+	FamilyName  string  // Short model family name ("Kokoro-82M", "Supertonic INT8", etc.)
+	Kind        string  // Target kind: UsageKindGlobal, UsageKindViewer, UsageKindPlatformOverride, UsageKindPlatformAlert, UsageKindVoiceDetection, or UsageKindBotAction
+	ViewerKey   string  // Key in cfg.Viewers (when Kind == UsageKindViewer)
+	Platform    string  // Platform key in cfg.Platforms (when Kind == UsageKindPlatformOverride or UsageKindPlatformAlert)
+	AlertKey    string  // Notification key in pCfg.Notifications (when Kind == UsageKindPlatformAlert)
+	ActionID    string  // Action ID in cfg.Bot.Actions (when Kind == UsageKindBotAction)
+	SubActionID string  // Sub-action ID (when Kind == UsageKindBotAction)
+	Speed       float32 // Current configured speed multiplier for this item (defaults to 1.0)
 }
 
 // VoiceReplacement specifies a replacement voice (and optional speed) for a single VoiceUsage.
@@ -269,6 +273,212 @@ func ApplyVoiceUsageReplacements(cfg *config.Config, usages []VoiceUsage, replac
 			nCfg.Voice = vid
 			pCfg.Notifications[u.AlertKey] = nCfg
 			cfg.Platforms[u.Platform] = pCfg
+		case UsageKindVoiceDetection:
+			cfg.VoiceDetection.ResponseVoiceID = vid
+			if spd > 0 {
+				cfg.VoiceDetection.ResponseSpeed = spd
+			}
+		case UsageKindBotAction:
+			replaceBotSubActionVoice(cfg.Bot.Actions, u.ActionID, u.SubActionID, vid, spd)
+		}
+	}
+}
+
+// FindSpecificVoiceUsages returns all configuration assignments referencing the exact canonical voiceID,
+// including Global Default, Viewers, Platform Overrides/Alerts, Voice Detection response voice, and Bot TTS sub-actions.
+func FindSpecificVoiceUsages(cfg *config.Config, voiceID string) []VoiceUsage {
+	if cfg == nil || strings.TrimSpace(voiceID) == "" {
+		return nil
+	}
+	targetID := strings.ToLower(strings.TrimSpace(VoiceIDFromLabel(voiceID)))
+	if targetID == "" {
+		return nil
+	}
+
+	fam := VoiceFamily(targetID)
+	famName := fam
+	if spec, ok := ModelSpecByID(fam); ok {
+		famName = spec.ShortName
+	}
+
+	var usages []VoiceUsage
+	matches := func(raw string) bool {
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			return false
+		}
+		return strings.EqualFold(VoiceIDFromLabel(clean), targetID)
+	}
+	add := func(u VoiceUsage) {
+		if u.Speed <= 0 {
+			u.Speed = 1.0
+		}
+		u.VoiceID = targetID
+		u.VoiceLabel = VoiceDisplayName(targetID)
+		u.FamilyID = fam
+		u.FamilyName = famName
+		usages = append(usages, u)
+	}
+
+	globalSpeed := cfg.GlobalChatRules.DefaultSpeed
+	if globalSpeed <= 0 {
+		globalSpeed = 1.0
+	}
+	if matches(cfg.GlobalChatRules.DefaultVoice) {
+		add(VoiceUsage{
+			Location: "Global Default Voice (Settings)",
+			Kind:     UsageKindGlobal,
+			Speed:    globalSpeed,
+		})
+	}
+
+	viewerKeys := make([]string, 0, len(cfg.Viewers))
+	for k := range cfg.Viewers {
+		viewerKeys = append(viewerKeys, k)
+	}
+	slices.Sort(viewerKeys)
+	for _, k := range viewerKeys {
+		v := cfg.Viewers[k]
+		if v.Ignored || !matches(v.Voice) {
+			continue
+		}
+		displayUser := strings.TrimSpace(v.UserID)
+		if displayUser == "" {
+			displayUser = k
+		}
+		if v.Nickname != "" {
+			displayUser = fmt.Sprintf("%s (%s)", displayUser, v.Nickname)
+		}
+		spd := v.Speed
+		if spd <= 0 {
+			spd = globalSpeed
+		}
+		add(VoiceUsage{
+			Location:  fmt.Sprintf("Chatter Voice: %s (Viewers Tab)", displayUser),
+			Kind:      UsageKindViewer,
+			ViewerKey: k,
+			Speed:     spd,
+		})
+	}
+
+	platKeys := make([]string, 0, len(cfg.Platforms))
+	for p := range cfg.Platforms {
+		platKeys = append(platKeys, p)
+	}
+	slices.Sort(platKeys)
+	for _, pKey := range platKeys {
+		pCfg := cfg.Platforms[pKey]
+		platTitle := pKey
+		if len(pKey) > 0 {
+			platTitle = strings.ToUpper(pKey[:1]) + pKey[1:]
+		}
+		isCustomVoiceOverride := config.NormalizeVoiceOverrideMode(pCfg.Overrides.VoiceOverrideMode) == config.OverrideModeCustom || pCfg.Overrides.OverrideRules
+		if isCustomVoiceOverride && matches(pCfg.Overrides.DefaultVoice) {
+			spd := pCfg.Overrides.DefaultSpeed
+			if spd <= 0 {
+				spd = globalSpeed
+			}
+			add(VoiceUsage{
+				Location: platTitle + " Platform Default Voice Override",
+				Kind:     UsageKindPlatformOverride,
+				Platform: pKey,
+				Speed:    spd,
+			})
+		}
+
+		notifKeys := make([]string, 0, len(pCfg.Notifications))
+		for nKey := range pCfg.Notifications {
+			notifKeys = append(notifKeys, nKey)
+		}
+		slices.Sort(notifKeys)
+		for _, nKey := range notifKeys {
+			nCfg := pCfg.Notifications[nKey]
+			if matches(nCfg.Voice) {
+				add(VoiceUsage{
+					Location: fmt.Sprintf("%s Alert (%s)", platTitle, nKey),
+					Kind:     UsageKindPlatformAlert,
+					Platform: pKey,
+					AlertKey: nKey,
+					Speed:    globalSpeed,
+				})
+			}
+		}
+	}
+
+	if matches(cfg.VoiceDetection.ResponseVoiceID) {
+		spd := cfg.VoiceDetection.ResponseSpeed
+		if spd <= 0 {
+			spd = globalSpeed
+		}
+		add(VoiceUsage{
+			Location: "Voice Command Confirmation Voice (Speech Recognition)",
+			Kind:     UsageKindVoiceDetection,
+			Speed:    spd,
+		})
+	}
+
+	var walkSubActions func(act config.BotActionDef, subs []config.BotSubActionDef)
+	walkSubActions = func(act config.BotActionDef, subs []config.BotSubActionDef) {
+		for _, sa := range subs {
+			if strings.EqualFold(strings.TrimSpace(sa.Kind), "speak_tts") && matches(sa.VoiceID) {
+				actName := strings.TrimSpace(act.Name)
+				if actName == "" {
+					actName = act.ID
+				}
+				spd := sa.Speed
+				if spd <= 0 {
+					spd = globalSpeed
+				}
+				add(VoiceUsage{
+					Location:    "Bot Action: " + actName,
+					Kind:        UsageKindBotAction,
+					ActionID:    act.ID,
+					SubActionID: sa.ID,
+					Speed:       spd,
+				})
+			}
+			if len(sa.ThenSubActions) > 0 {
+				walkSubActions(act, sa.ThenSubActions)
+			}
+			if len(sa.ElseSubActions) > 0 {
+				walkSubActions(act, sa.ElseSubActions)
+			}
+		}
+	}
+	for _, act := range cfg.Bot.Actions {
+		walkSubActions(act, act.SubActions)
+	}
+
+	return usages
+}
+
+func replaceBotSubActionVoice(actions []config.BotActionDef, actionID, subActionID, vid string, spd float32) {
+	var updateSubs func(subs []config.BotSubActionDef) bool
+	updateSubs = func(subs []config.BotSubActionDef) bool {
+		changed := false
+		for i := range subs {
+			if subs[i].ID == subActionID && strings.EqualFold(strings.TrimSpace(subs[i].Kind), "speak_tts") {
+				subs[i].VoiceID = vid
+				if vid == "" {
+					subs[i].Speed = 0
+				} else if spd > 0 {
+					subs[i].Speed = spd
+				}
+				changed = true
+			}
+			if len(subs[i].ThenSubActions) > 0 && updateSubs(subs[i].ThenSubActions) {
+				changed = true
+			}
+			if len(subs[i].ElseSubActions) > 0 && updateSubs(subs[i].ElseSubActions) {
+				changed = true
+			}
+		}
+		return changed
+	}
+	for i := range actions {
+		if actions[i].ID == actionID {
+			updateSubs(actions[i].SubActions)
+			return
 		}
 	}
 }

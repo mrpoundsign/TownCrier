@@ -158,6 +158,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	router := chat.NewRouter()
 
 	cfgClone := cfg.Clone()
+	tts.SetCustomVoiceBlends(cfgClone.TTS.CustomBlends)
 	initMode := config.NormalizeTTSOutputMode(cfgClone.TTS.OutputMode)
 	trSvc := translate.NewService()
 	if loc := strings.TrimSpace(configStore.Location()); loc != "" {
@@ -844,6 +845,7 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	s.mu.Lock()
 	s.cfg = newCfg.Clone()
 	cfgSnap := s.cfg.Clone()
+	tts.SetCustomVoiceBlends(cfgSnap.TTS.CustomBlends)
 	elog := s.eventLog
 	running := s.running
 	tw := s.twitchConnector

@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
 // VoiceGender represents the grammatical/perceived vocal gender category of a voice or chatter.
@@ -50,6 +52,26 @@ func ClassifyVoiceGender(voiceID string) VoiceGender {
 	}
 	if id == "" {
 		return GenderFeminine
+	}
+
+	// Custom blended voices: honor explicit gender tag, or infer from the dominant base voice
+	if blend, ok := tts.CustomVoiceBlendByID(id); ok {
+		switch strings.ToLower(strings.TrimSpace(blend.Gender)) {
+		case "f":
+			return GenderFeminine
+		case "m":
+			return GenderMasculine
+		case "n":
+			return GenderNeutral
+		}
+		dominant := blend.VoiceA
+		if blend.WeightB >= 0.5 && strings.TrimSpace(blend.VoiceB) != "" {
+			dominant = blend.VoiceB
+		}
+		if dominant != "" && !tts.IsCustomBlendVoiceID(dominant) {
+			return ClassifyVoiceGender(dominant)
+		}
+		return GenderNeutral
 	}
 
 	// Supertonic: supertonic:f1..f5 vs supertonic:m1..m5

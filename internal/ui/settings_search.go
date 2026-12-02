@@ -1013,6 +1013,9 @@ func (v *SettingsView) isSettingsCardHidden(card *SectionCard) bool {
 		if card == v.globalVoiceCard || card == v.ttsOutputModeCard || card == v.micGateCard {
 			return true
 		}
+		if v.voiceBlender != nil && (card == v.voiceBlender.createCard || card == v.voiceBlender.savedCard) {
+			return true
+		}
 		if v.twitchTab != nil && (card == v.twitchTab.rulesCard || card == v.twitchTab.settingsCard || card == v.twitchTab.notifsCard || card == v.twitchTab.overridesCard) {
 			return true
 		}
@@ -1269,6 +1272,8 @@ func settingsSearchAliases(section, subsection, setting string) string {
 	addIf("retention", "sqlite database cleanup prune logs")
 	addIf("coalesce", "username repeat consecutive")
 	addIf("@ mention", "reply mentions at")
+	addIf("voice blender", "custom voice blend mix interpolate style vector kokoro supertonic")
+	addIf("saved custom voices", "custom voice blend kokoro supertonic")
 
 	return strings.Join(extra, " ")
 }

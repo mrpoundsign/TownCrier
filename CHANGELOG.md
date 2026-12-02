@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- **Custom Voice Blending Slider (Kokoro-82M & Supertonic INT8, #18)**:
+  - Implemented pure-Go style-vector linear interpolation (`pkg/tts/blend.go`) supporting both **Kokoro-82M** (via a lightweight streaming ONNX `EXTERNAL`-data wrapper updating `n_speakers` paired with `voices.blended.bin`, without duplicating or modifying upstream `model*.onnx`/`voices.bin`) and **Supertonic INT8** (dynamic `voice.blended.bin`), with `blends.manifest.json` cache invalidation and automatic cleanup when no blends remain.
+  - Added **Settings → Text-to-Speech → Voice Blender** (`internal/ui/voice_blender.go`) with model family selection, Voice A/B pickers, `Swap A ⇄ B`, blend ratio slider, live sample & speed preview (`SynthesizeBlendPreview`), custom name & gender tagging, and Saved Custom Voices management (**Play**, **Edit**, and **Delete** with assignment checks).
+  - Integrated custom blended voices across `config.TTSConfig.CustomBlends`, the **Custom Blends** voice picker group, global/viewer/platform/alert/bot voice assignments, Permitted Chatter Voices, Smart Gender auto-voices (`pkg/chat/gender.go`), and Settings Search.
+
 ### Fixed
 - **Kokoro International Speaker Mapping & Runtime ONNX Metadata Lookup**:
   - Added a pure-Go ONNX `metadata_props` reader (`pkg/tts/onnx_metadata.go`) wired into `SherpaEngine` so Kokoro speaker IDs are resolved directly from the loaded model's embedded `speaker2id` / `id2speaker` / `speaker_names` metadata (falling back cleanly to built-in tables when unavailable).

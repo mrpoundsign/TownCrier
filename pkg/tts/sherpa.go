@@ -5,6 +5,8 @@ package tts
 import (
 	"fmt"
 	"log"
+	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,24 +14,29 @@ import (
 	"time"
 
 	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
 // SherpaEngine wraps sherpa-onnx OfflineTts for neural speech synthesis.
 type SherpaEngine struct {
-	mu             sync.Mutex
-	tts            *sherpa.OfflineTts
-	family         string
-	modelDir       string
-	numThreads     int
-	useGPU         bool
-	maxClauseWords int
-	idleTimeout    time.Duration
-	idleTimer      *time.Timer
-	sampleRate     int
-	numSpk         int
-	speakerMap     map[string]int
-	provider       string
-	closed         bool
+	mu              sync.Mutex
+	tts             *sherpa.OfflineTts
+	family          string
+	modelDir        string
+	numThreads      int
+	useGPU          bool
+	maxClauseWords  int
+	idleTimeout     time.Duration
+	idleTimer       *time.Timer
+	sampleRate      int
+	numSpk          int
+	speakerMap      map[string]int
+	blendSpeakerMap map[string]int
+	customBlends    []config.CustomVoiceBlend
+	previewBlend    *config.CustomVoiceBlend
+	provider        string
+	closed          bool
 }
 
 // NewFamilySherpaEngine creates a SherpaEngine for the specified model family ("kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper").
@@ -47,6 +54,7 @@ func NewFamilySherpaEngine(family string, modelDir string, numThreads int, useGP
 		numThreads:     numThreads,
 		useGPU:         useGPU,
 		maxClauseWords: DefaultMaxClauseWords,
+		customBlends:   filterBlendsForFamily(family, CustomVoiceBlends()),
 	}
 
 	if err := e.ensureLoadedLocked(); err != nil {
@@ -54,6 +62,96 @@ func NewFamilySherpaEngine(family string, modelDir string, numThreads int, useGP
 	}
 
 	return e, nil
+}
+
+func filterBlendsForFamily(family string, blends []config.CustomVoiceBlend) []config.CustomVoiceBlend {
+	canonFam := CanonicalBlendFamily(family)
+	if canonFam == "" || len(blends) == 0 {
+		return nil
+	}
+	norm := config.NormalizeCustomVoiceBlends(blends)
+	var out []config.CustomVoiceBlend
+	for _, b := range norm {
+		if CanonicalBlendFamily(b.Family) == canonFam {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func clonePreviewForFamily(family string, preview *config.CustomVoiceBlend) *config.CustomVoiceBlend {
+	if preview == nil {
+		return nil
+	}
+	canonFam := CanonicalBlendFamily(family)
+	if canonFam == "" || CanonicalBlendFamily(preview.Family) != canonFam {
+		return nil
+	}
+	pb, err := MakePreviewBlend(*preview)
+	if err != nil {
+		return nil
+	}
+	return &pb
+}
+
+func blendsEqual(a, b []config.CustomVoiceBlend) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Family != b[i].Family || a[i].VoiceA != b[i].VoiceA || a[i].VoiceB != b[i].VoiceB {
+			return false
+		}
+		if math.Abs(float64(a[i].WeightB-b[i].WeightB)) > 1e-6 {
+			return false
+		}
+	}
+	return true
+}
+
+func previewEqual(a, b *config.CustomVoiceBlend) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.ID == b.ID && a.Family == b.Family && a.VoiceA == b.VoiceA && a.VoiceB == b.VoiceB && math.Abs(float64(a.WeightB-b.WeightB)) <= 1e-6
+}
+
+// SetCustomBlends updates the custom voice blends stored on this engine for its next load.
+func (e *SherpaEngine) SetCustomBlends(blends []config.CustomVoiceBlend, preview *config.CustomVoiceBlend) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.customBlends = filterBlendsForFamily(e.family, blends)
+	e.previewBlend = clonePreviewForFamily(e.family, preview)
+}
+
+// ReloadWithBlends rebuilds derived blended voice assets and reloads the native engine only if
+// the effective blend set for this engine's model family changed.
+func (e *SherpaEngine) ReloadWithBlends(blends []config.CustomVoiceBlend, preview *config.CustomVoiceBlend) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.closed {
+		return ErrEngineClosed
+	}
+	nextBlends := filterBlendsForFamily(e.family, blends)
+	nextPreview := clonePreviewForFamily(e.family, preview)
+	if e.tts != nil && blendsEqual(e.customBlends, nextBlends) && previewEqual(e.previewBlend, nextPreview) {
+		return nil
+	}
+
+	e.customBlends = nextBlends
+	e.previewBlend = nextPreview
+	if e.tts != nil {
+		sherpa.DeleteOfflineTts(e.tts)
+		e.tts = nil
+		e.speakerMap = nil
+		e.blendSpeakerMap = nil
+		ReclaimOSMemory()
+	}
+	return e.ensureLoadedLocked()
 }
 
 func (e *SherpaEngine) ensureLoadedLocked() error {
@@ -67,9 +165,24 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 	provider := "cpu"
 	var config *sherpa.OfflineTtsConfig
 	var kokoroModelFile string
+	var kokoroINT8Fallback string
+
+	var preparedBlends *PreparedBlends
+	if canonFam := CanonicalBlendFamily(e.family); canonFam != "" {
+		pb, pbErr := PrepareFamilyBlends(canonFam, e.modelDir, e.customBlends, e.previewBlend)
+		if pbErr != nil {
+			log.Printf("[TTS] Failed to prepare custom blends for %s (falling back to stock voices): %v", e.family, pbErr)
+		} else {
+			preparedBlends = pb
+		}
+	}
 
 	switch e.family {
 	case ModelSupertonic:
+		voiceStylePath := filepath.Join(e.modelDir, "voice.bin")
+		if preparedBlends != nil && preparedBlends.BlendedVoicesPath != "" {
+			voiceStylePath = preparedBlends.BlendedVoicesPath
+		}
 		config = &sherpa.OfflineTtsConfig{
 			Model: sherpa.OfflineTtsModelConfig{
 				Supertonic: sherpa.OfflineTtsSupertonicModelConfig{
@@ -79,7 +192,7 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 					Vocoder:           filepath.Join(e.modelDir, "vocoder.int8.onnx"),
 					TtsJson:           filepath.Join(e.modelDir, "tts.json"),
 					UnicodeIndexer:    filepath.Join(e.modelDir, "unicode_indexer.bin"),
-					VoiceStyle:        filepath.Join(e.modelDir, "voice.bin"),
+					VoiceStyle:        voiceStylePath,
 				},
 				NumThreads: e.numThreads,
 				Debug:      0,
@@ -126,24 +239,36 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 		}
 	default:
 		voicesFile := filepath.Join(e.modelDir, "voices.bin")
+		fpModel := filepath.Join(e.modelDir, "model.onnx")
+		int8Model := filepath.Join(e.modelDir, "model.int8.onnx")
+		if preparedBlends != nil {
+			if preparedBlends.BlendedVoicesPath != "" {
+				voicesFile = preparedBlends.BlendedVoicesPath
+			}
+			if preparedBlends.BlendedFP32ModelPath != "" {
+				fpModel = preparedBlends.BlendedFP32ModelPath
+			}
+			if preparedBlends.BlendedINT8ModelPath != "" {
+				int8Model = preparedBlends.BlendedINT8ModelPath
+			}
+		}
+		kokoroINT8Fallback = int8Model
 		tokensFile := filepath.Join(e.modelDir, "tokens.txt")
 		dataDir := filepath.Join(e.modelDir, "espeak-ng-data")
 
 		var modelFile string
 		if e.useGPU {
-			fpModel := filepath.Join(e.modelDir, "model.onnx")
 			if _, err := os.Stat(fpModel); err == nil {
 				modelFile = fpModel
 			} else {
-				modelFile = filepath.Join(e.modelDir, "model.int8.onnx")
+				modelFile = int8Model
 			}
 			provider = "directml"
 		} else {
-			int8Model := filepath.Join(e.modelDir, "model.int8.onnx")
 			if _, err := os.Stat(int8Model); err == nil {
 				modelFile = int8Model
 			} else {
-				modelFile = filepath.Join(e.modelDir, "model.onnx")
+				modelFile = fpModel
 			}
 		}
 
@@ -178,10 +303,9 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 	if tts == nil && e.useGPU && (e.family == "" || e.family == ModelKokoro || e.family == ModelKokoroIntl) {
 		// Fallback to CPU with INT8 model if DirectML fails on host system
 		config.Model.Provider = "cpu"
-		int8Model := filepath.Join(e.modelDir, "model.int8.onnx")
-		if _, err := os.Stat(int8Model); err == nil {
-			config.Model.Kokoro.Model = int8Model
-			kokoroModelFile = int8Model
+		if kokoroINT8Fallback != "" && fileExists(kokoroINT8Fallback) {
+			config.Model.Kokoro.Model = kokoroINT8Fallback
+			kokoroModelFile = kokoroINT8Fallback
 		}
 		tts = sherpa.NewOfflineTts(config)
 		provider = "cpu"
@@ -210,6 +334,11 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 	e.sampleRate = sampleRate
 	e.numSpk = tts.NumSpeakers()
 	e.speakerMap = speakerMap
+	if preparedBlends != nil && len(preparedBlends.SpeakerMap) > 0 {
+		e.blendSpeakerMap = maps.Clone(preparedBlends.SpeakerMap)
+	} else {
+		e.blendSpeakerMap = nil
+	}
 	e.provider = provider
 
 	ReclaimOSMemory()
@@ -294,8 +423,11 @@ func (e *SherpaEngine) generateAudio(text, voiceID string, speed float32) ([]flo
 	if fallbackSR <= 0 {
 		fallbackSR = 24000
 	}
+	canonVoice := strings.ToLower(strings.TrimSpace(VoiceIDFromLabel(voiceID)))
 	var sid int
-	if e.family == "" || e.family == ModelKokoro || e.family == ModelKokoroIntl {
+	if id, ok := e.blendSpeakerMap[canonVoice]; ok && (e.numSpk <= 0 || id < e.numSpk) {
+		sid = id
+	} else if e.family == "" || e.family == ModelKokoro || e.family == ModelKokoroIntl {
 		sid = ResolveKokoroSpeakerID(voiceID, e.numSpk, e.speakerMap)
 	} else {
 		sid = ResolveFamilySpeakerID(e.family, voiceID, e.numSpk)
@@ -469,14 +601,21 @@ func (e *SherpaEngine) Synthesize(text string, voiceID string, speed float32) ([
 
 // Voices returns available voice IDs for this engine's model family.
 func (e *SherpaEngine) Voices() []string {
+	customOpts := CustomVoiceOptionsForFamily(e.family)
+	var out []string
 	if spec, ok := ModelSpecByID(e.family); ok && len(spec.Voices) > 0 {
-		out := make([]string, len(spec.Voices))
-		for i, v := range spec.Voices {
-			out[i] = v.ID
+		out = make([]string, 0, len(spec.Voices)+len(customOpts))
+		for _, v := range spec.Voices {
+			out = append(out, v.ID)
 		}
-		return out
+	} else {
+		out = make([]string, 0, len(KokoroVoiceNames)+len(customOpts))
+		out = append(out, KokoroVoiceNames...)
 	}
-	return KokoroVoiceNames
+	for _, opt := range customOpts {
+		out = append(out, opt.ID)
+	}
+	return out
 }
 
 // NumSpeakers returns the total speaker count in the loaded model.
@@ -505,6 +644,7 @@ func (e *SherpaEngine) Close() error {
 		sherpa.DeleteOfflineTts(e.tts)
 		e.tts = nil
 		e.speakerMap = nil
+		e.blendSpeakerMap = nil
 	}
 
 	ReclaimOSMemory()

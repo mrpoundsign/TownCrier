@@ -82,6 +82,21 @@ func BuildVoiceGroupsForModels(enabledModels []string, currentVoiceID string) []
 		}
 	}
 
+	if customOpts := tts.CustomVoiceOptionsForModels(enabledModels); len(customOpts) > 0 {
+		for _, vo := range customOpts {
+			if vo.ID == canonCurrent {
+				foundCurrent = true
+			}
+		}
+		groups = append([]VoiceGroup{
+			{
+				FamilyID:  "custom_blend",
+				ShortName: "Custom Blends",
+				Voices:    customOpts,
+			},
+		}, groups...)
+	}
+
 	if canonCurrent != "" && !foundCurrent {
 		fam := tts.VoiceFamily(canonCurrent)
 		shortName := fam + " (Currently Assigned)"

@@ -1533,3 +1533,94 @@ func TestIgnoreBroadcasterPersistenceAndBackup(t *testing.T) {
 	}
 }
 
+func TestCustomVoiceBlendsNormalizeCloneAndMigrate(t *testing.T) {
+	raw := []CustomVoiceBlend{
+		{
+			Name:    "  Warm Narrator  ",
+			Family:  "kokoro_intl",
+			VoiceA:  "af_bella",
+			VoiceB:  "am_adam",
+			WeightB: 1.5,
+			Gender:  "F",
+		},
+		{
+			Name:    "Warm Narrator",
+			Family:  "kokoro",
+			VoiceA:  "af_sarah",
+			VoiceB:  "am_michael",
+			WeightB: -0.2,
+			Gender:  "invalid",
+		},
+		{
+			ID:      "supertonic_blend:calm_host",
+			Name:    "Calm Host",
+			Family:  "supertonic",
+			VoiceA:  "supertonic:f1",
+			VoiceB:  "supertonic:m2",
+			WeightB: 0.35,
+			Gender:  "n",
+		},
+		{
+			Name:   "Ignored Unsupported",
+			Family: "piper",
+			VoiceA: "piper:spk_0",
+			VoiceB: "piper:spk_1",
+		},
+	}
+
+	norm := NormalizeCustomVoiceBlends(raw)
+	if len(norm) != 3 {
+		t.Fatalf("expected 3 normalized blends, got %d: %+v", len(norm), norm)
+	}
+	if norm[0].ID != "kokoro_blend:warm_narrator" || norm[0].Family != "kokoro" || norm[0].WeightB != 1.0 || norm[0].Gender != "f" {
+		t.Fatalf("unexpected norm[0]: %+v", norm[0])
+	}
+	if norm[1].ID != "kokoro_blend:warm_narrator_2" || norm[1].WeightB != 0.0 || norm[1].Gender != "" {
+		t.Fatalf("unexpected norm[1]: %+v", norm[1])
+	}
+	if norm[2].ID != "supertonic_blend:calm_host" || norm[2].Family != "supertonic" || norm[2].Gender != "n" {
+		t.Fatalf("unexpected norm[2]: %+v", norm[2])
+	}
+
+	if got := voiceFamilyFromID("kokoro_blend:warm_narrator"); got != "kokoro" {
+		t.Fatalf("expected voiceFamilyFromID(kokoro_blend) = kokoro, got %q", got)
+	}
+	if got := voiceFamilyFromID("supertonic_blend:calm_host"); got != "supertonic" {
+		t.Fatalf("expected voiceFamilyFromID(supertonic_blend) = supertonic, got %q", got)
+	}
+
+	cfg := DefaultConfig()
+	cfg.TTS.EnabledModels = []string{"supertonic"}
+	cfg.TTS.CustomBlends = raw
+	cfg.GlobalChatRules.DefaultVoice = "kokoro_blend:warm_narrator"
+	cfg.Viewers["twitch:alice"] = ViewerConfig{
+		Platform: "twitch",
+		UserID:   "alice",
+		Voice:    "supertonic_blend:calm_host",
+	}
+
+	cloned := cfg.Clone()
+	cloned.TTS.CustomBlends[0].Name = "Mutated"
+	if cfg.TTS.CustomBlends[0].Name != "  Warm Narrator  " {
+		t.Fatalf("expected Clone() to isolate TTS.CustomBlends, got %q", cfg.TTS.CustomBlends[0].Name)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(loaded.TTS.CustomBlends) != 3 {
+		t.Fatalf("expected 3 round-tripped blends, got %d", len(loaded.TTS.CustomBlends))
+	}
+	if !slices.Contains(loaded.TTS.EnabledModels, "kokoro") {
+		t.Fatalf("expected migrate() to auto-enable kokoro for kokoro_blend default voice, got %v", loaded.TTS.EnabledModels)
+	}
+	if !slices.Contains(loaded.TTS.EnabledModels, "supertonic") {
+		t.Fatalf("expected migrate() to keep supertonic enabled, got %v", loaded.TTS.EnabledModels)
+	}
+}
+

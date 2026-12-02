@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
 // MultiEngine manages one or more SherpaEngine instances across enabled model families
@@ -204,7 +206,7 @@ func (m *MultiEngine) Synthesize(text string, voiceID string, speed float32) ([]
 	return eng.Synthesize(text, resolvedVoice, speed)
 }
 
-// Voices returns the combined voice IDs of all currently loaded model families.
+// Voices returns the combined voice IDs of all currently loaded model families plus matching custom blends.
 func (m *MultiEngine) Voices() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -218,7 +220,81 @@ func (m *MultiEngine) Voices() []string {
 			all = append(all, eng.Voices()...)
 		}
 	}
+	for _, opt := range CustomVoiceOptionsForModels(m.order) {
+		all = append(all, opt.ID)
+	}
 	return all
+}
+
+// SyncCustomBlends updates the global blend registry and reloads any loaded blend-capable
+// family engines whose effective blend list changed.
+func (m *MultiEngine) SyncCustomBlends(blends []config.CustomVoiceBlend) error {
+	SetCustomVoiceBlends(blends)
+
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return ErrEngineClosed
+	}
+	seen := make(map[*SherpaEngine]struct{}, len(m.engines))
+	var targets []*SherpaEngine
+	for _, fam := range m.order {
+		if CanonicalBlendFamily(fam) == "" {
+			continue
+		}
+		eng := m.engines[fam]
+		if eng == nil {
+			continue
+		}
+		if _, dup := seen[eng]; dup {
+			continue
+		}
+		seen[eng] = struct{}{}
+		targets = append(targets, eng)
+	}
+	m.mu.RUnlock()
+
+	norm := CustomVoiceBlends()
+	for _, eng := range targets {
+		if err := eng.ReloadWithBlends(norm, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SynthesizeBlendPreview compiles a transient preview blend into the target family engine
+// (without persisting it to config) and synthesizes sample audio.
+func (m *MultiEngine) SynthesizeBlendPreview(blend config.CustomVoiceBlend, text string, speed float32) ([]float32, int, error) {
+	pb, err := MakePreviewBlend(blend)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return nil, 0, ErrEngineClosed
+	}
+	eng := m.engines[pb.Family]
+	if eng == nil && pb.Family == ModelKokoro {
+		eng = m.engines[ModelKokoroIntl]
+	}
+	m.mu.RUnlock()
+
+	if eng == nil {
+		spec, _ := ModelSpecByID(pb.Family)
+		name := pb.Family
+		if spec.ShortName != "" {
+			name = spec.ShortName
+		}
+		return nil, 0, fmt.Errorf("%s model pack is not currently enabled", name)
+	}
+
+	if err := eng.ReloadWithBlends(CustomVoiceBlends(), &pb); err != nil {
+		return nil, 0, err
+	}
+	return eng.Synthesize(text, pb.ID, speed)
 }
 
 // NumSpeakers returns the total speaker count across all loaded model families.

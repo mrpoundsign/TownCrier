@@ -2,7 +2,11 @@
 
 package tts
 
-import "time"
+import (
+	"time"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+)
 
 // SherpaEngine is a stub when built with -tags nosherpa (e.g. for standalone setup installers
 // that only use package tts for downloading model packs without linking sherpa-onnx C libraries).
@@ -14,11 +18,15 @@ func NewFamilySherpaEngine(family string, _ string, _ int, _ bool) (*SherpaEngin
 	return &SherpaEngine{family: family}, ErrEngineClosed
 }
 
-func (e *SherpaEngine) Family() string                                         { return e.family }
-func (e *SherpaEngine) Provider() string                                       { return "none" }
-func (e *SherpaEngine) SetMaxClauseWords(_ int)                                {}
-func (e *SherpaEngine) MaxClauseWords() int                                    { return DefaultMaxClauseWords }
-func (e *SherpaEngine) SetIdleTimeout(_ time.Duration)                         {}
+func (e *SherpaEngine) Family() string                                                { return e.family }
+func (e *SherpaEngine) Provider() string                                              { return "none" }
+func (e *SherpaEngine) SetMaxClauseWords(_ int)                                       {}
+func (e *SherpaEngine) MaxClauseWords() int                                           { return DefaultMaxClauseWords }
+func (e *SherpaEngine) SetIdleTimeout(_ time.Duration)                                {}
+func (e *SherpaEngine) SetCustomBlends([]config.CustomVoiceBlend, *config.CustomVoiceBlend) {}
+func (e *SherpaEngine) ReloadWithBlends([]config.CustomVoiceBlend, *config.CustomVoiceBlend) error {
+	return ErrEngineClosed
+}
 func (e *SherpaEngine) SynthesizeStream(string, string, float32, StreamCallback) error {
 	return ErrEngineClosed
 }

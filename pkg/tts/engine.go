@@ -173,7 +173,13 @@ func VoiceDisplayLabels() []string {
 
 // VoiceDisplayName returns the human-friendly display label for a voice ID across all model families.
 func VoiceDisplayName(voiceID string) string {
+	if b, ok := CustomVoiceBlendByID(voiceID); ok {
+		return FormatCustomBlendLabel(b)
+	}
 	id := VoiceIDFromLabel(voiceID)
+	if b, ok := CustomVoiceBlendByID(id); ok {
+		return FormatCustomBlendLabel(b)
+	}
 	for _, v := range AllVoiceOptions() {
 		if v.ID == id {
 			return v.Label
@@ -190,6 +196,9 @@ func VoiceIDFromLabel(labelOrID string) string {
 	s := strings.TrimSpace(labelOrID)
 	if s == "" {
 		return DefaultVoiceID
+	}
+	if b, ok := CustomVoiceBlendByID(s); ok {
+		return b.ID
 	}
 	lower := strings.ToLower(s)
 	for _, v := range AllVoiceOptions() {

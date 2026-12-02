@@ -1,0 +1,848 @@
+package ui
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+
+	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/tts"
+)
+
+const (
+	blendGenderAuto      = "Auto (from dominant voice)"
+	blendGenderFeminine  = "Feminine"
+	blendGenderMasculine = "Masculine"
+	blendGenderNeutral   = "Neutral"
+)
+
+// VoiceBlenderView manages the Settings -> Text-to-Speech -> Voice Blender UI for creating,
+// previewing, editing, and deleting custom blended Kokoro and Supertonic voices.
+type VoiceBlenderView struct {
+	window          fyne.Window
+	session         *app.Session
+	onStatus        func(msg string)
+	onBlendsChanged func()
+	onOpenPacks     func()
+
+	root           *fyne.Container
+	createCard     *SectionCard
+	savedCard      *SectionCard
+	unsupportedBox *fyne.Container
+	formBox        *fyne.Container
+
+	familySelect *widget.Select
+	voiceASelect *widget.Select
+	voiceBSelect *widget.Select
+	swapBtn      *widget.Button
+
+	ratioSlider *widget.Slider
+	ratioLabel  *widget.Label
+
+	sampleEntry *ScrollPassEntry
+	speedSlider *widget.Slider
+	speedLabel  *widget.Label
+	previewBtn  *widget.Button
+
+	nameEntry     *ScrollPassEntry
+	genderSelect  *widget.Select
+	saveBtn       *widget.Button
+	cancelEditBtn *widget.Button
+
+	savedListBox *fyne.Container
+
+	editingID       string
+	activeFamily    string
+	familyLabelToID map[string]string
+	familyIDToLabel map[string]string
+	voiceLabelToID  map[string]string
+	voiceIDToLabel  map[string]string
+	syncing         bool
+}
+
+// NewVoiceBlenderView constructs the Voice Blender cards and binds them to session state.
+func NewVoiceBlenderView(
+	w fyne.Window,
+	session *app.Session,
+	onStatus func(msg string),
+	onBlendsChanged func(),
+	onOpenPacks func(),
+) *VoiceBlenderView {
+	vb := &VoiceBlenderView{
+		window:          w,
+		session:         session,
+		onStatus:        onStatus,
+		onBlendsChanged: onBlendsChanged,
+		onOpenPacks:     onOpenPacks,
+		familyLabelToID: make(map[string]string),
+		familyIDToLabel: make(map[string]string),
+		voiceLabelToID:  make(map[string]string),
+		voiceIDToLabel:  make(map[string]string),
+	}
+	vb.build()
+	vb.RefreshFromConfig()
+	return vb
+}
+
+// Root returns the root canvas object for placement inside the Text-to-Speech sectioned panel.
+func (vb *VoiceBlenderView) Root() fyne.CanvasObject {
+	return vb.root
+}
+
+func (vb *VoiceBlenderView) setStatus(msg string) {
+	if vb.onStatus != nil {
+		vb.onStatus(msg)
+	}
+}
+
+func (vb *VoiceBlenderView) currentConfig() *config.Config {
+	if vb.session != nil {
+		return vb.session.Config()
+	}
+	return config.DefaultConfig()
+}
+
+func (vb *VoiceBlenderView) build() {
+	noticeLbl := widget.NewLabel("Enable Kokoro-82M or Supertonic INT8 in Model Packs & Tuning to blend custom voices.")
+	noticeLbl.Wrapping = fyne.TextWrapWord
+	openPacksBtn := widget.NewButton("Open Model Packs & Tuning →", func() {
+		if vb.onOpenPacks != nil {
+			vb.onOpenPacks()
+		}
+	})
+	openPacksBtn.Importance = widget.HighImportance
+	vb.unsupportedBox = container.NewVBox(
+		NewRowCard(container.NewVBox(noticeLbl, container.NewHBox(openPacksBtn))),
+	)
+	vb.unsupportedBox.Hide()
+
+	vb.familySelect = widget.NewSelect(nil, func(selected string) {
+		if vb.syncing {
+			return
+		}
+		fam := vb.familyLabelToID[selected]
+		if fam == "" || fam == vb.activeFamily {
+			return
+		}
+		vb.activeFamily = fam
+		vb.populateVoicesForFamily(fam, "", "")
+		vb.updateRatioLabel()
+	})
+
+	vb.voiceASelect = widget.NewSelect(nil, func(_ string) {
+		if vb.syncing {
+			return
+		}
+		vb.updateRatioLabel()
+	})
+	vb.voiceBSelect = widget.NewSelect(nil, func(_ string) {
+		if vb.syncing {
+			return
+		}
+		vb.updateRatioLabel()
+	})
+	vb.swapBtn = widget.NewButtonWithIcon("Swap A ⇄ B", theme.ViewRefreshIcon(), func() {
+		a := vb.voiceASelect.Selected
+		b := vb.voiceBSelect.Selected
+		if a == "" || b == "" {
+			return
+		}
+		vb.syncing = true
+		vb.voiceASelect.SetSelected(b)
+		vb.voiceBSelect.SetSelected(a)
+		vb.ratioSlider.SetValue(math.Round((1.0-vb.ratioSlider.Value)*20) / 20)
+		vb.syncing = false
+		vb.updateRatioLabel()
+	})
+
+	vb.ratioLabel = widget.NewLabelWithStyle("50% Voice A  ⇄  50% Voice B", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	vb.ratioSlider = widget.NewSlider(0.0, 1.0)
+	vb.ratioSlider.Step = 0.05
+	vb.ratioSlider.SetValue(0.5)
+	vb.ratioSlider.OnChanged = func(_ float64) {
+		vb.updateRatioLabel()
+	}
+
+	vb.sampleEntry = NewScrollPassEntry()
+	vb.sampleEntry.SetText(defaultPreviewSampleText)
+
+	vb.speedLabel = widget.NewLabel("1.00x")
+	vb.speedSlider = widget.NewSlider(0.5, 2.0)
+	vb.speedSlider.Step = 0.05
+	vb.speedSlider.SetValue(1.0)
+	vb.speedSlider.OnChanged = func(val float64) {
+		vb.speedLabel.SetText(fmt.Sprintf("%.2fx", val))
+	}
+
+	vb.previewBtn = widget.NewButtonWithIcon("Preview Blend", theme.MediaPlayIcon(), vb.onPreviewTapped)
+	vb.previewBtn.Importance = widget.HighImportance
+
+	vb.nameEntry = NewScrollPassEntry()
+	vb.nameEntry.SetPlaceHolder("Custom voice name (e.g. Warm Narrator)")
+
+	vb.genderSelect = widget.NewSelect([]string{
+		blendGenderAuto,
+		blendGenderFeminine,
+		blendGenderMasculine,
+		blendGenderNeutral,
+	}, nil)
+	vb.genderSelect.SetSelected(blendGenderAuto)
+
+	vb.saveBtn = widget.NewButtonWithIcon("Save Custom Voice", theme.DocumentSaveIcon(), vb.onSaveTapped)
+	vb.saveBtn.Importance = widget.HighImportance
+
+	vb.cancelEditBtn = widget.NewButton("Cancel Edit", func() {
+		vb.clearEditState()
+	})
+	vb.cancelEditBtn.Hide()
+
+	pairRow := container.NewGridWithColumns(
+		2,
+		NewFormRow(74, "Voice A:", vb.voiceASelect),
+		NewFormRow(74, "Voice B:", vb.voiceBSelect),
+	)
+
+	ratioBox := NewSubgroupBox(container.NewVBox(
+		container.NewBorder(nil, nil, vb.ratioLabel, vb.swapBtn),
+		vb.ratioSlider,
+	))
+
+	previewBox := NewSubgroupBox(container.NewVBox(
+		NewFormRow(120, "Sample Text:", vb.sampleEntry),
+		container.NewBorder(
+			nil,
+			nil,
+			widget.NewLabel("Preview Speed:"),
+			vb.speedLabel,
+			vb.speedSlider,
+		),
+		container.NewHBox(vb.previewBtn),
+	))
+
+	saveBox := NewSubgroupBox(container.NewVBox(
+		NewFormRow(120, "Voice Name:", vb.nameEntry),
+		NewFormRow(120, "Gender Tag:", wrapCompactSelect(vb.genderSelect, 260)),
+		container.NewHBox(vb.saveBtn, vb.cancelEditBtn),
+	))
+
+	vb.formBox = container.NewVBox(
+		NewFormRow(120, "Model Family:", wrapCompactSelect(vb.familySelect, 260)),
+		pairRow,
+		ratioBox,
+		NewSubsectionHeader("Live Blend Preview"),
+		previewBox,
+		NewSubsectionHeader("Save Custom Blended Voice"),
+		saveBox,
+	)
+
+	createContent := container.NewVBox(vb.unsupportedBox, vb.formBox)
+	vb.createCard = NewSectionCard(
+		"Voice Blender",
+		"Interpolate style vectors between two Kokoro or Supertonic voices to create unique custom speakers",
+		createContent,
+	)
+
+	vb.savedListBox = container.NewVBox()
+	vb.savedCard = NewSectionCard(
+		"Saved Custom Voices",
+		"Custom blended voices appear in all voice pickers, alerts, viewer overrides, and permitted voice pools",
+		vb.savedListBox,
+	)
+
+	vb.root = container.NewVBox(vb.createCard, vb.savedCard)
+}
+
+// RefreshFromConfig synchronizes the available model families, base voices, and saved custom blends from config.
+func (vb *VoiceBlenderView) RefreshFromConfig() {
+	cfg := vb.currentConfig()
+	enabled := cfg.TTS.EffectiveEnabledModels()
+
+	blendFamilies := enabledBlendFamilies(enabled)
+
+	vb.syncing = true
+	vb.familyLabelToID = make(map[string]string, len(blendFamilies))
+	vb.familyIDToLabel = make(map[string]string, len(blendFamilies))
+	famLabels := make([]string, 0, len(blendFamilies))
+	for _, fam := range blendFamilies {
+		lbl := fam
+		if spec, ok := tts.ModelSpecByID(fam); ok {
+			lbl = spec.ShortName
+		}
+		famLabels = append(famLabels, lbl)
+		vb.familyLabelToID[lbl] = fam
+		vb.familyIDToLabel[fam] = lbl
+	}
+
+	if len(famLabels) == 0 {
+		vb.unsupportedBox.Show()
+		vb.formBox.Hide()
+		vb.familySelect.Options = nil
+		vb.familySelect.SetSelected("")
+		vb.activeFamily = ""
+		vb.syncing = false
+	} else {
+		vb.unsupportedBox.Hide()
+		vb.formBox.Show()
+		vb.familySelect.Options = famLabels
+		targetFam := vb.activeFamily
+		if targetFam == "" || !slices.Contains(blendFamilies, targetFam) {
+			targetFam = blendFamilies[0]
+		}
+		vb.activeFamily = targetFam
+		vb.familySelect.SetSelected(vb.familyIDToLabel[targetFam])
+
+		curA := vb.voiceLabelToID[vb.voiceASelect.Selected]
+		curB := vb.voiceLabelToID[vb.voiceBSelect.Selected]
+		vb.syncing = false
+		vb.populateVoicesForFamily(targetFam, curA, curB)
+		vb.updateRatioLabel()
+	}
+
+	vb.rebuildSavedList(cfg)
+}
+
+func enabledBlendFamilies(enabledModels []string) []string {
+	var out []string
+	seen := make(map[string]bool, 2)
+	for _, m := range enabledModels {
+		fam := tts.CanonicalBlendFamily(m)
+		if fam != "" && !seen[fam] {
+			seen[fam] = true
+			out = append(out, fam)
+		}
+	}
+	return out
+}
+
+func baseVoicesForBlendFamily(family string, enabledModels []string) []tts.VoiceOption {
+	switch tts.CanonicalBlendFamily(family) {
+	case tts.ModelKokoro:
+		var out []tts.VoiceOption
+		for _, v := range tts.KokoroVoiceCatalog {
+			if v.ID == "af" {
+				continue
+			}
+			out = append(out, v)
+		}
+		for _, m := range enabledModels {
+			if strings.EqualFold(strings.TrimSpace(m), tts.ModelKokoroIntl) {
+				out = append(out, tts.KokoroIntlVoiceCatalog...)
+				break
+			}
+		}
+		return out
+	case tts.ModelSupertonic:
+		return slices.Clone(tts.SupertonicVoiceCatalog)
+	default:
+		return nil
+	}
+}
+
+func (vb *VoiceBlenderView) populateVoicesForFamily(family string, wantVoiceA string, wantVoiceB string) {
+	cfg := vb.currentConfig()
+	opts := baseVoicesForBlendFamily(family, cfg.TTS.EffectiveEnabledModels())
+
+	vb.syncing = true
+	defer func() { vb.syncing = false }()
+
+	vb.voiceLabelToID = make(map[string]string, len(opts))
+	vb.voiceIDToLabel = make(map[string]string, len(opts))
+	labels := make([]string, len(opts))
+	for i, o := range opts {
+		labels[i] = o.Label
+		vb.voiceLabelToID[o.Label] = o.ID
+		vb.voiceIDToLabel[o.ID] = o.Label
+	}
+
+	vb.voiceASelect.Options = labels
+	vb.voiceBSelect.Options = labels
+	if len(labels) == 0 {
+		vb.voiceASelect.SetSelected("")
+		vb.voiceBSelect.SetSelected("")
+		return
+	}
+
+	selA := vb.voiceIDToLabel[wantVoiceA]
+	if selA == "" {
+		selA = labels[0]
+	}
+	selB := vb.voiceIDToLabel[wantVoiceB]
+	if selB == "" {
+		// Pick a contrasting default voice for Voice B when initializing fresh
+		for _, o := range opts {
+			if o.ID != vb.voiceLabelToID[selA] && (strings.Contains(o.ID, "am_") || strings.Contains(o.ID, ":m")) {
+				selB = o.Label
+				break
+			}
+		}
+		if selB == "" {
+			if len(labels) > 1 {
+				selB = labels[1]
+			} else {
+				selB = labels[0]
+			}
+		}
+	}
+	vb.voiceASelect.SetSelected(selA)
+	vb.voiceBSelect.SetSelected(selB)
+}
+
+func shortBlendBaseName(voiceID string) string {
+	disp := tts.VoiceDisplayName(voiceID)
+	if idx := strings.Index(disp, " — "); idx > 0 {
+		return strings.TrimSpace(disp[:idx])
+	}
+	return cleanVoiceDisplayName(disp)
+}
+
+func (vb *VoiceBlenderView) updateRatioLabel() {
+	if vb.ratioLabel == nil || vb.ratioSlider == nil {
+		return
+	}
+	voiceA := vb.voiceLabelToID[vb.voiceASelect.Selected]
+	voiceB := vb.voiceLabelToID[vb.voiceBSelect.Selected]
+	nameA := shortBlendBaseName(voiceA)
+	nameB := shortBlendBaseName(voiceB)
+	if nameA == "" {
+		nameA = "Voice A"
+	}
+	if nameB == "" {
+		nameB = "Voice B"
+	}
+	pctA := int(math.Round(vb.ratioSlider.Value * 100))
+	pctB := 100 - pctA
+	vb.ratioLabel.SetText(fmt.Sprintf("%d%% %s  ⇄  %d%% %s", pctA, nameA, pctB, nameB))
+}
+
+func (vb *VoiceBlenderView) currentDraftBlend() (config.CustomVoiceBlend, error) {
+	fam := vb.activeFamily
+	if fam == "" {
+		return config.CustomVoiceBlend{}, errors.New("no blend-capable model pack enabled")
+	}
+	voiceA := vb.voiceLabelToID[vb.voiceASelect.Selected]
+	voiceB := vb.voiceLabelToID[vb.voiceBSelect.Selected]
+	if voiceA == "" || voiceB == "" {
+		return config.CustomVoiceBlend{}, errors.New("select both Voice A and Voice B")
+	}
+	weightB := float32(math.Round((1.0-vb.ratioSlider.Value)*100) / 100)
+	if weightB < 0 {
+		weightB = 0
+	} else if weightB > 1 {
+		weightB = 1
+	}
+	return config.CustomVoiceBlend{
+		Name:    strings.TrimSpace(vb.nameEntry.Text),
+		Family:  fam,
+		VoiceA:  voiceA,
+		VoiceB:  voiceB,
+		WeightB: weightB,
+		Gender:  genderCodeFromSelection(vb.genderSelect.Selected),
+	}, nil
+}
+
+func genderCodeFromSelection(sel string) string {
+	switch sel {
+	case blendGenderFeminine:
+		return "f"
+	case blendGenderMasculine:
+		return "m"
+	case blendGenderNeutral:
+		return "n"
+	default:
+		return ""
+	}
+}
+
+func genderSelectionFromCode(code string) string {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "f":
+		return blendGenderFeminine
+	case "m":
+		return blendGenderMasculine
+	case "n":
+		return blendGenderNeutral
+	default:
+		return blendGenderAuto
+	}
+}
+
+func (vb *VoiceBlenderView) onPreviewTapped() {
+	draft, err := vb.currentDraftBlend()
+	if err != nil {
+		vb.setStatus("⚠️ " + err.Error())
+		return
+	}
+	if draft.VoiceA == draft.VoiceB {
+		vb.setStatus("⚠️ Choose two different voices to preview a blend.")
+		return
+	}
+	if vb.session == nil {
+		vb.setStatus("TTS session not initialized.")
+		return
+	}
+	eng := vb.session.Engine()
+	if eng == nil {
+		vb.setStatus("TTS engine not loaded.")
+		return
+	}
+	sampleText := strings.TrimSpace(vb.sampleEntry.Text)
+	if sampleText == "" {
+		sampleText = defaultPreviewSampleText
+	}
+	speed := float32(vb.speedSlider.Value)
+	if speed <= 0 {
+		speed = 1.0
+	}
+
+	vb.previewBtn.Disable()
+	vb.setStatus("Preparing blend preview...")
+	player := vb.session.Player()
+
+	go func() {
+		t0 := time.Now()
+		if player != nil {
+			player.ResetPanic()
+			if q := vb.session.Queue(); q != nil && (q.IsPaused() || q.IsMicPaused()) {
+				player.Pause()
+			}
+		}
+
+		var (
+			samples    []float32
+			sampleRate int
+			synthErr   error
+		)
+		if me, ok := eng.(*tts.MultiEngine); ok {
+			samples, sampleRate, synthErr = me.SynthesizeBlendPreview(draft, sampleText, speed)
+		} else {
+			samples, sampleRate, synthErr = eng.Synthesize(sampleText, draft.VoiceA, speed)
+		}
+		dur := time.Since(t0)
+
+		fyne.Do(func() {
+			vb.previewBtn.Enable()
+			if synthErr != nil {
+				vb.setStatus(fmt.Sprintf("⚠️ Blend preview failed: %v", synthErr))
+				return
+			}
+			vb.setStatus(fmt.Sprintf("Synthesized blend preview in %v. Playing...", dur.Round(time.Millisecond)))
+			if player != nil {
+				player.MarkSentenceBoundary()
+				_ = player.Play(samples, sampleRate)
+			}
+		})
+	}()
+}
+
+func (vb *VoiceBlenderView) onSaveTapped() {
+	draft, err := vb.currentDraftBlend()
+	if err != nil {
+		vb.setStatus("⚠️ " + err.Error())
+		return
+	}
+	if draft.Name == "" {
+		vb.setStatus("⚠️ Enter a name for your custom blended voice.")
+		return
+	}
+	if draft.VoiceA == draft.VoiceB {
+		vb.setStatus("⚠️ Voice A and Voice B must be different voices.")
+		return
+	}
+	if vb.session == nil {
+		return
+	}
+
+	var savedBlend config.CustomVoiceBlend
+	var allBlends []config.CustomVoiceBlend
+	editingID := vb.editingID
+
+	err = vb.session.UpdateConfig(func(c *config.Config) {
+		if editingID != "" {
+			draft.ID = editingID
+			replaced := false
+			for i, existing := range c.TTS.CustomBlends {
+				if strings.EqualFold(existing.ID, editingID) {
+					if tts.CanonicalBlendFamily(existing.Family) != draft.Family {
+						draft.ID = tts.MakeCustomBlendID(draft.Family, draft.Name, c.TTS.CustomBlends)
+					}
+					c.TTS.CustomBlends[i] = draft
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				draft.ID = tts.MakeCustomBlendID(draft.Family, draft.Name, c.TTS.CustomBlends)
+				c.TTS.CustomBlends = append(c.TTS.CustomBlends, draft)
+			}
+		} else {
+			draft.ID = tts.MakeCustomBlendID(draft.Family, draft.Name, c.TTS.CustomBlends)
+			c.TTS.CustomBlends = append(c.TTS.CustomBlends, draft)
+		}
+		c.TTS.CustomBlends = config.NormalizeCustomVoiceBlends(c.TTS.CustomBlends)
+		allBlends = slices.Clone(c.TTS.CustomBlends)
+		for _, b := range allBlends {
+			if b.ID == draft.ID {
+				savedBlend = b
+				break
+			}
+		}
+		if savedBlend.ID == "" && len(allBlends) > 0 {
+			savedBlend = allBlends[len(allBlends)-1]
+		}
+	})
+	if err != nil {
+		vb.setStatus(fmt.Sprintf("⚠️ Failed to save custom voice: %v", err))
+		return
+	}
+
+	tts.SetCustomVoiceBlends(allBlends)
+	vb.clearEditState()
+	vb.RefreshFromConfig()
+	if vb.onBlendsChanged != nil {
+		vb.onBlendsChanged()
+	}
+
+	vb.syncEngineBlendsAsync(allBlends, fmt.Sprintf("✓ Saved custom voice %q", savedBlend.Name))
+}
+
+func (vb *VoiceBlenderView) clearEditState() {
+	vb.editingID = ""
+	vb.syncing = true
+	vb.nameEntry.SetText("")
+	vb.genderSelect.SetSelected(blendGenderAuto)
+	vb.saveBtn.SetText("Save Custom Voice")
+	vb.cancelEditBtn.Hide()
+	vb.syncing = false
+}
+
+func (vb *VoiceBlenderView) startEditingBlend(b config.CustomVoiceBlend) {
+	fam := tts.CanonicalBlendFamily(b.Family)
+	if fam == "" {
+		return
+	}
+	if lbl, ok := vb.familyIDToLabel[fam]; ok {
+		vb.syncing = true
+		vb.activeFamily = fam
+		vb.familySelect.SetSelected(lbl)
+		vb.syncing = false
+		vb.populateVoicesForFamily(fam, b.VoiceA, b.VoiceB)
+	}
+	vb.editingID = b.ID
+	vb.syncing = true
+	vb.ratioSlider.SetValue(min(max(1.0-float64(b.WeightB), 0), 1))
+	vb.nameEntry.SetText(b.Name)
+	vb.genderSelect.SetSelected(genderSelectionFromCode(b.Gender))
+	vb.saveBtn.SetText("Update Custom Voice")
+	vb.cancelEditBtn.Show()
+	vb.syncing = false
+	vb.updateRatioLabel()
+}
+
+func (vb *VoiceBlenderView) rebuildSavedList(cfg *config.Config) {
+	if vb.savedListBox == nil {
+		return
+	}
+	vb.savedListBox.RemoveAll()
+
+	blends := config.NormalizeCustomVoiceBlends(cfg.TTS.CustomBlends)
+	if len(blends) == 0 {
+		emptyLbl := widget.NewLabel("No custom blended voices saved yet. Use the Voice Blender above to mix two voices and save your own.")
+		emptyLbl.Wrapping = fyne.TextWrapWord
+		vb.savedListBox.Add(container.NewThemeOverride(emptyLbl, &mutedTextTheme{}))
+		vb.savedListBox.Refresh()
+		return
+	}
+
+	enabledSet := make(map[string]bool)
+	for _, m := range cfg.TTS.EffectiveEnabledModels() {
+		if fam := tts.CanonicalBlendFamily(m); fam != "" {
+			enabledSet[fam] = true
+		}
+	}
+
+	for _, b := range blends {
+		blend := b
+		fam := tts.CanonicalBlendFamily(blend.Family)
+		famShort := fam
+		if spec, ok := tts.ModelSpecByID(fam); ok {
+			famShort = spec.ShortName
+		}
+		pctB := int(math.Round(float64(blend.WeightB) * 100))
+		pctA := 100 - pctB
+
+		genderText := "Auto"
+		switch blend.Gender {
+		case "f":
+			genderText = "Feminine"
+		case "m":
+			genderText = "Masculine"
+		case "n":
+			genderText = "Neutral"
+		}
+
+		subText := fmt.Sprintf("%d%% %s + %d%% %s  •  %s  •  Gender: %s",
+			pctA, shortBlendBaseName(blend.VoiceA),
+			pctB, shortBlendBaseName(blend.VoiceB),
+			famShort, genderText)
+		if !enabledSet[fam] {
+			subText += "  (Enable " + famShort + " pack to synthesize)"
+		}
+
+		titleLbl := widget.NewLabelWithStyle(blend.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		subLbl := widget.NewLabel(subText)
+		subLbl.Wrapping = fyne.TextWrapWord
+
+		var playBtn *widget.Button
+		playBtn = widget.NewButtonWithIcon("", theme.MediaPlayIcon(), func() {
+			sp := cfg.GlobalChatRules.DefaultSpeed
+			if sp <= 0 {
+				sp = 1.0
+			}
+			SynthesizeAndPlayPreview(vb.session, defaultPreviewSampleText, blend.ID, sp, playBtn, vb.onStatus)
+		})
+		if !enabledSet[fam] {
+			playBtn.Disable()
+		}
+		editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
+			vb.startEditingBlend(blend)
+		})
+		delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+			vb.confirmDeleteBlend(blend)
+		})
+
+		badge := container.NewCenter(NewModelColorBadge(fam, "", false))
+		textCol := container.NewVBox(titleLbl, container.NewThemeOverride(subLbl, &subtleTextTheme{}))
+		actions := container.NewCenter(container.NewHBox(playBtn, editBtn, delBtn))
+		vb.savedListBox.Add(NewRowCard(container.NewBorder(nil, nil, badge, actions, textCol)))
+	}
+	vb.savedListBox.Refresh()
+}
+
+func (vb *VoiceBlenderView) confirmDeleteBlend(b config.CustomVoiceBlend) {
+	cfg := vb.currentConfig()
+	usages := tts.FindSpecificVoiceUsages(cfg, b.ID)
+	msg := fmt.Sprintf("Delete custom blended voice %q?", b.Name)
+	if len(usages) > 0 {
+		var lines []string
+		maxShown := min(5, len(usages))
+		for i := range maxShown {
+			lines = append(lines, "• "+usages[i].Location)
+		}
+		if len(usages) > maxShown {
+			lines = append(lines, fmt.Sprintf("• ...and %d more", len(usages)-maxShown))
+		}
+		msg = fmt.Sprintf(
+			"Custom voice %q is currently assigned in %d place(s):\n\n%s\n\nDeleting it will revert those assignments to default/inherited voices. Continue?",
+			b.Name, len(usages), strings.Join(lines, "\n"),
+		)
+	}
+
+	if vb.window == nil {
+		vb.deleteBlendByID(b.ID)
+		return
+	}
+	dialog.ShowConfirm("Delete Custom Voice", msg, func(confirmed bool) {
+		if confirmed {
+			vb.deleteBlendByID(b.ID)
+		}
+	}, vb.window)
+}
+
+func (vb *VoiceBlenderView) deleteBlendByID(blendID string) {
+	if vb.session == nil {
+		return
+	}
+	var allBlends []config.CustomVoiceBlend
+	err := vb.session.UpdateConfig(func(c *config.Config) {
+		usages := tts.FindSpecificVoiceUsages(c, blendID)
+		if len(usages) > 0 {
+			fallback := ""
+			for _, lbl := range tts.VoiceDisplayLabelsForModels(c.TTS.EffectiveEnabledModels()) {
+				cand := tts.VoiceIDFromLabel(lbl)
+				if cand != "" && !strings.EqualFold(cand, blendID) {
+					fallback = cand
+					break
+				}
+			}
+			if fallback == "" {
+				fallback = tts.DefaultVoiceID
+			}
+			reps := make([]tts.VoiceReplacement, len(usages))
+			for i, u := range usages {
+				if u.Kind == tts.UsageKindGlobal {
+					reps[i] = tts.VoiceReplacement{VoiceID: fallback, Speed: u.Speed}
+				} else {
+					reps[i] = tts.VoiceReplacement{VoiceID: ""}
+				}
+			}
+			tts.ApplyVoiceUsageReplacements(c, usages, reps)
+		}
+
+		filteredDisabled := make([]string, 0, len(c.GlobalChatRules.DisabledChatterVoices))
+		for _, d := range c.GlobalChatRules.DisabledChatterVoices {
+			if !strings.EqualFold(strings.TrimSpace(d), blendID) {
+				filteredDisabled = append(filteredDisabled, d)
+			}
+		}
+		c.GlobalChatRules.DisabledChatterVoices = filteredDisabled
+
+		kept := make([]config.CustomVoiceBlend, 0, len(c.TTS.CustomBlends))
+		for _, existing := range c.TTS.CustomBlends {
+			if !strings.EqualFold(existing.ID, blendID) {
+				kept = append(kept, existing)
+			}
+		}
+		c.TTS.CustomBlends = config.NormalizeCustomVoiceBlends(kept)
+		allBlends = slices.Clone(c.TTS.CustomBlends)
+	})
+	if err != nil {
+		vb.setStatus(fmt.Sprintf("⚠️ Failed to delete custom voice: %v", err))
+		return
+	}
+
+	tts.SetCustomVoiceBlends(allBlends)
+	if strings.EqualFold(vb.editingID, blendID) {
+		vb.clearEditState()
+	}
+	vb.RefreshFromConfig()
+	if vb.onBlendsChanged != nil {
+		vb.onBlendsChanged()
+	}
+
+	vb.syncEngineBlendsAsync(allBlends, "✓ Deleted custom voice.")
+}
+
+func (vb *VoiceBlenderView) syncEngineBlendsAsync(blends []config.CustomVoiceBlend, doneStatus string) {
+	if vb.session == nil {
+		vb.setStatus(doneStatus)
+		return
+	}
+	eng := vb.session.Engine()
+	me, ok := eng.(*tts.MultiEngine)
+	if !ok || me == nil {
+		vb.setStatus(doneStatus)
+		return
+	}
+
+	vb.setStatus("Compiling custom blended voice bank...")
+	go func() {
+		syncErr := me.SyncCustomBlends(blends)
+		fyne.Do(func() {
+			if syncErr != nil {
+				vb.setStatus(fmt.Sprintf("⚠️ Custom voice saved, but engine reload failed: %v", syncErr))
+				return
+			}
+			vb.setStatus(doneStatus)
+		})
+	}()
+}

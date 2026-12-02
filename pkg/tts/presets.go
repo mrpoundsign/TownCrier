@@ -232,11 +232,17 @@ func ModelSpecByID(family string) (ModelFamilySpec, bool) {
 	return ModelFamilySpec{}, false
 }
 
-// AllVoiceOptions returns all predefined VoiceOptions across all supported model families.
+// AllVoiceOptions returns all predefined VoiceOptions across all supported model families plus active custom blends.
 func AllVoiceOptions() []VoiceOption {
 	var all []VoiceOption
 	for _, spec := range AllModelFamilies {
 		all = append(all, spec.Voices...)
+	}
+	for _, b := range CustomVoiceBlends() {
+		all = append(all, VoiceOption{
+			ID:    b.ID,
+			Label: FormatCustomBlendLabel(b),
+		})
 	}
 	return all
 }
@@ -265,6 +271,10 @@ func VoiceFamily(voiceID string) string {
 		switch prefix {
 		case ModelKokoro, ModelKokoroIntl, ModelSupertonic, ModelKittenMini, ModelKittenNano, ModelPiper:
 			return prefix
+		case "kokoro_blend":
+			return ModelKokoro
+		case "supertonic_blend":
+			return ModelSupertonic
 		case "kitten":
 			return ModelKittenMini
 		}
@@ -328,6 +338,9 @@ func VoiceDisplayLabelsForModels(enabledModels []string) []string {
 			labels = append(labels, v.Label)
 		}
 	}
+	for _, opt := range CustomVoiceOptionsForModels(enabledModels) {
+		labels = append(labels, opt.Label)
+	}
 	if len(labels) == 0 {
 		return VoiceDisplayLabels()
 	}
@@ -352,6 +365,9 @@ func VoiceIDsForModels(enabledModels []string) []string {
 		for _, v := range spec.Voices {
 			ids = append(ids, v.ID)
 		}
+	}
+	for _, opt := range CustomVoiceOptionsForModels(enabledModels) {
+		ids = append(ids, opt.ID)
 	}
 	if len(ids) == 0 {
 		return KokoroVoiceNames

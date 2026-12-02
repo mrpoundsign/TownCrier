@@ -189,6 +189,7 @@ type SettingsView struct {
 	micGateStatusLabel        *widget.Label
 	uiScaleSelect             *widget.Select
 	globalVoiceField          *VoiceSpeedField
+	voiceBlender              *VoiceBlenderView
 	syncTTSControls           func()
 	refreshPackLabels         func()
 	prevModels                []string
@@ -1548,6 +1549,23 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	displayCard := v.buildDisplayCard()
 	backupCard, dataSafetyCard := v.buildBackupCards()
 	ttsHardwareCard, ttsPacksCard := v.buildTTSCards()
+	v.voiceBlender = NewVoiceBlenderView(
+		v.window,
+		v.session,
+		v.setStatus,
+		func() {
+			v.RefreshVoices()
+			if v.onModelsChanged != nil {
+				v.onModelsChanged()
+			}
+			v.settingsSearchDirty = true
+		},
+		func() {
+			if v.ttsPanel != nil {
+				v.ttsPanel.ScrollTo(3)
+			}
+		},
+	)
 	rulesCard, voicesRulesCard := v.buildRulesCards()
 	safetyCard := v.buildSafetyCard()
 
@@ -1580,6 +1598,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 		{Label: "Mic Gate", Target: v.micGateCard},
 		{Label: "Performance & Impact", Target: ttsHardwareCard},
 		{Label: "Model Packs & Tuning", Target: ttsPacksCard},
+		{Label: "Voice Blender", Target: v.voiceBlender.Root()},
 	})
 
 	generalTabContent := v.generalPanel.Root()
@@ -5084,6 +5103,9 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		idleSelect.SetSelected(idleLabelFromMinutes(cfg.TTS.IdleUnloadMinutes))
 		refreshPackLabels()
 		updateImpactUI()
+		if v.voiceBlender != nil {
+			v.voiceBlender.RefreshFromConfig()
+		}
 
 		v.mu.Lock()
 		if len(v.prevModels) == 0 {
@@ -5626,6 +5648,9 @@ func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
 
 			if onDoneUI != nil {
 				onDoneUI()
+			}
+			if v.voiceBlender != nil {
+				v.voiceBlender.RefreshFromConfig()
 			}
 			if v.onModelsChanged != nil {
 				v.onModelsChanged()

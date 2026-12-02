@@ -28,6 +28,8 @@ func ModelFamilyColor(familyID string) color.NRGBA {
 		return color.NRGBA{R: 0x93, G: 0x33, B: 0xEA, A: 0xFF} // Purple 600 (Kitten Nano)
 	case tts.ModelPiper:
 		return color.NRGBA{R: 0xE1, G: 0x1D, B: 0x48, A: 0xFF} // Rose 600 (Piper LibriTTS)
+	case "custom_blend":
+		return color.NRGBA{R: 0xA8, G: 0x55, B: 0xF7, A: 0xFF} // Purple 500 (Custom Blends)
 	default:
 		return color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}
 	}
