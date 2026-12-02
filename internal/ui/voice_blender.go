@@ -15,6 +15,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
@@ -680,20 +681,10 @@ func (vb *VoiceBlenderView) rebuildSavedList(cfg *config.Config) {
 		pctB := int(math.Round(float64(blend.WeightB) * 100))
 		pctA := 100 - pctB
 
-		genderText := "Auto"
-		switch blend.Gender {
-		case "f":
-			genderText = "Feminine"
-		case "m":
-			genderText = "Masculine"
-		case "n":
-			genderText = "Neutral"
-		}
-
-		subText := fmt.Sprintf("%d%% %s + %d%% %s  •  %s  •  Gender: %s",
+		subText := fmt.Sprintf("%d%% %s + %d%% %s  •  %s",
 			pctA, shortBlendBaseName(blend.VoiceA),
 			pctB, shortBlendBaseName(blend.VoiceB),
-			famShort, genderText)
+			famShort)
 		if !enabledSet[fam] {
 			subText += "  (Enable " + famShort + " pack to synthesize)"
 		}
@@ -721,11 +712,31 @@ func (vb *VoiceBlenderView) rebuildSavedList(cfg *config.Config) {
 		})
 
 		badge := container.NewCenter(NewModelColorBadge(fam, "", false))
+		genderPill := newVoiceGenderPill(resolveCustomBlendGender(blend))
 		textCol := container.NewVBox(titleLbl, container.NewThemeOverride(subLbl, &subtleTextTheme{}))
-		actions := container.NewCenter(container.NewHBox(playBtn, editBtn, delBtn))
+		actions := container.NewCenter(container.NewHBox(container.NewCenter(genderPill), playBtn, editBtn, delBtn))
 		vb.savedListBox.Add(NewRowCard(container.NewBorder(nil, nil, badge, actions, textCol)))
 	}
 	vb.savedListBox.Refresh()
+}
+
+func resolveCustomBlendGender(blend config.CustomVoiceBlend) chat.VoiceGender {
+	switch strings.ToLower(strings.TrimSpace(blend.Gender)) {
+	case "f":
+		return chat.GenderFeminine
+	case "m":
+		return chat.GenderMasculine
+	case "n":
+		return chat.GenderNeutral
+	}
+	dominant := blend.VoiceA
+	if blend.WeightB >= 0.5 && strings.TrimSpace(blend.VoiceB) != "" {
+		dominant = blend.VoiceB
+	}
+	if strings.TrimSpace(dominant) != "" && !tts.IsCustomBlendVoiceID(dominant) {
+		return chat.ClassifyVoiceGender(dominant)
+	}
+	return chat.GenderNeutral
 }
 
 func (vb *VoiceBlenderView) confirmDeleteBlend(b config.CustomVoiceBlend) {

@@ -8,6 +8,11 @@
   - Added **Settings → Text-to-Speech → Voice Blender** (`internal/ui/voice_blender.go`) with model family selection, Voice A/B pickers, `Swap A ⇄ B`, blend ratio slider, live sample & speed preview (`SynthesizeBlendPreview`), custom name & gender tagging, and Saved Custom Voices management (**Play**, **Edit**, and **Delete** with assignment checks).
   - Integrated custom blended voices across `config.TTSConfig.CustomBlends`, the **Custom Blends** voice picker group, global/viewer/platform/alert/bot voice assignments, Permitted Chatter Voices, Smart Gender auto-voices (`pkg/chat/gender.go`), and Settings Search.
 
+### Changed
+- **Voice Picker & Permitted Voices Gender Pills, Search, and Filtering**:
+  - Added color-coded gender pills (`Feminine`, `Masculine`, `Neutral`) across the **Edit Voice & Speed** modal, **Permitted Chatter Voices** modal, and **Voice Blender → Saved Custom Voices** cards, along with larger, more readable modal dimensions and labeled `Preview` buttons.
+  - Added live multi-term search (matching voice names, model families, languages, and exact region/language codes like `uk`, `us`, `ja`, `es`, `fr`, `hi`, `it`, `pt`, `zh`) and an `All Genders` / `Feminine` / `Masculine` / `Neutral` filter dropdown to both **Edit Voice & Speed** and **Permitted Chatter Voices** (with filter-aware `Select All` / `Deselect All` and accurate neutral voice counts).
+
 ### Fixed
 - **Kokoro International Speaker Mapping & Runtime ONNX Metadata Lookup**:
   - Added a pure-Go ONNX `metadata_props` reader (`pkg/tts/onnx_metadata.go`) wired into `SherpaEngine` so Kokoro speaker IDs are resolved directly from the loaded model's embedded `speaker2id` / `id2speaker` / `speaker_names` metadata (falling back cleanly to built-in tables when unavailable).
