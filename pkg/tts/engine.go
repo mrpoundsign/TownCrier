@@ -19,7 +19,7 @@ type VoiceOption struct {
 	ID      string
 	Label   string
 	SIDv019 int // Speaker index in kokoro-en-v0_19 (11 speakers)
-	SIDv10  int // Speaker index in kokoro-multi-lang-v1_0 (53 speakers)
+	SIDv10  int // Speaker index in kokoro-multi-lang-v1_0 (53/54 speakers)
 }
 
 // KokoroVoiceCatalog lists the built-in English Kokoro voices with human-readable labels.
@@ -70,62 +70,63 @@ var KnownKokoroVoices = map[string]int{
 	"bm_lewis":    10,
 }
 
-// KnownKokoroV10Voices maps voice ID names to speaker IDs in kokoro-multi-lang-v1_0 (53 speakers).
+// KnownKokoroV10Voices maps voice ID names to speaker IDs in kokoro-multi-lang-v1_0 (54 speakers).
 var KnownKokoroV10Voices = map[string]int{
-	"af":          3, // af_heart
-	"af_alloy":    0,
-	"af_aoede":    1,
-	"af_bella":    2,
-	"af_heart":    3,
-	"af_jessica":  4,
-	"af_kore":     5,
-	"af_nicole":   6,
-	"af_nova":     7,
-	"af_river":    8,
-	"af_sarah":    9,
-	"af_sky":      10,
-	"am_adam":     11,
-	"am_echo":     12,
-	"am_eric":     13,
-	"am_fenrir":   14,
-	"am_liam":     15,
-	"am_michael":  16,
-	"am_onyx":     17,
-	"am_puck":     18,
-	"am_santa":    19,
-	"bf_alice":    20,
-	"bf_emma":     21,
-	"bf_isabella": 22,
-	"bf_lily":     23,
-	"bm_daniel":   24,
-	"bm_fable":    25,
-	"bm_george":   26,
-	"bm_lewis":    27,
-	"ef_dora":     28,
-	"em_alex":     29,
-	"em_santa":    30,
-	"ff_siwis":    31,
-	"hf_alpha":    32,
-	"hf_beta":     33,
-	"hm_omega":    34,
-	"hm_psi":      35,
-	"if_sara":     36,
-	"im_nicola":   37,
-	"jf_alpha":    38,
-	"jf_gongitsune": 39,
-	"jf_nezumi":   40,
-	"jf_tebukuro": 41,
-	"jm_kumo":     42,
-	"pf_dora":     43,
-	"pm_alex":     44,
-	"pm_santa":    45,
-	"zf_xiaobei":  46,
-	"zf_xiaoni":   47,
-	"zf_xiaoxiao": 48,
-	"zf_xiaoyi":   49,
-	"zm_yunjian":  50,
-	"zm_yunxi":    51,
-	"zm_yunyang":  52,
+	"af":            3, // af_heart
+	"af_alloy":      0,
+	"af_aoede":      1,
+	"af_bella":      2,
+	"af_heart":      3,
+	"af_jessica":    4,
+	"af_kore":       5,
+	"af_nicole":     6,
+	"af_nova":       7,
+	"af_river":      8,
+	"af_sarah":      9,
+	"af_sky":        10,
+	"am_adam":       11,
+	"am_echo":       12,
+	"am_eric":       13,
+	"am_fenrir":     14,
+	"am_liam":       15,
+	"am_michael":    16,
+	"am_onyx":       17,
+	"am_puck":       18,
+	"am_santa":      19,
+	"bf_alice":      20,
+	"bf_emma":       21,
+	"bf_isabella":   22,
+	"bf_lily":       23,
+	"bm_daniel":     24,
+	"bm_fable":      25,
+	"bm_george":     26,
+	"bm_lewis":      27,
+	"ef_dora":       28,
+	"em_alex":       29,
+	"ff_siwis":      30,
+	"hf_alpha":      31,
+	"hf_beta":       32,
+	"hm_omega":      33,
+	"hm_psi":        34,
+	"if_sara":       35,
+	"im_nicola":     36,
+	"jf_alpha":      37,
+	"jf_gongitsune": 38,
+	"jf_nezumi":     39,
+	"jf_tebukuro":   40,
+	"jm_kumo":       41,
+	"pf_dora":       42,
+	"pm_alex":       43,
+	"pm_santa":      44,
+	"zf_xiaobei":    45,
+	"zf_xiaoni":     46,
+	"zf_xiaoxiao":   47,
+	"zf_xiaoyi":     48,
+	"zm_yunjian":    49,
+	"zm_yunxi":      50,
+	"zm_yunxia":     51,
+	"zm_yunyang":    52,
+	"em_santa":      53,
 }
 
 // KokoroVoiceNames lists all predefined voice IDs.
@@ -234,6 +235,11 @@ func ResolveSpeakerIDForModel(voiceID string, numSpeakers int) int {
 		if id, ok := KnownKokoroV10Voices[v]; ok {
 			if numSpeakers <= 0 || id < numSpeakers {
 				return id
+			}
+			if v == "em_santa" {
+				if fallback, ok := KnownKokoroV10Voices["em_alex"]; ok && fallback < numSpeakers {
+					return fallback
+				}
 			}
 		}
 	}

@@ -27,6 +27,7 @@ type SherpaEngine struct {
 	idleTimer      *time.Timer
 	sampleRate     int
 	numSpk         int
+	speakerMap     map[string]int
 	provider       string
 	closed         bool
 }
@@ -65,6 +66,7 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 
 	provider := "cpu"
 	var config *sherpa.OfflineTtsConfig
+	var kokoroModelFile string
 
 	switch e.family {
 	case ModelSupertonic:
@@ -153,6 +155,7 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 			}
 		}
 		lexiconStr := strings.Join(lexicons, ",")
+		kokoroModelFile = modelFile
 
 		config = &sherpa.OfflineTtsConfig{
 			Model: sherpa.OfflineTtsModelConfig{
@@ -178,6 +181,7 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 		int8Model := filepath.Join(e.modelDir, "model.int8.onnx")
 		if _, err := os.Stat(int8Model); err == nil {
 			config.Model.Kokoro.Model = int8Model
+			kokoroModelFile = int8Model
 		}
 		tts = sherpa.NewOfflineTts(config)
 		provider = "cpu"
@@ -192,9 +196,20 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 		sampleRate = 24000
 	}
 
+	var speakerMap map[string]int
+	if kokoroModelFile != "" {
+		spkMap, err := ReadONNXSpeakerMap(kokoroModelFile)
+		if err != nil {
+			log.Printf("[TTS] Could not read speaker metadata from %s (using built-in mapping): %v", kokoroModelFile, err)
+		} else if len(spkMap) > 0 {
+			speakerMap = spkMap
+		}
+	}
+
 	e.tts = tts
 	e.sampleRate = sampleRate
 	e.numSpk = tts.NumSpeakers()
+	e.speakerMap = speakerMap
 	e.provider = provider
 
 	ReclaimOSMemory()
@@ -261,6 +276,7 @@ func (e *SherpaEngine) unloadIfIdle() {
 	log.Printf("[TTS] Unloading idle Kokoro engine after %v of inactivity to reclaim RAM...", e.idleTimeout)
 	sherpa.DeleteOfflineTts(e.tts)
 	e.tts = nil
+	e.speakerMap = nil
 	ReclaimOSMemory()
 }
 
@@ -278,7 +294,12 @@ func (e *SherpaEngine) generateAudio(text, voiceID string, speed float32) ([]flo
 	if fallbackSR <= 0 {
 		fallbackSR = 24000
 	}
-	sid := ResolveFamilySpeakerID(e.family, voiceID, e.numSpk)
+	var sid int
+	if e.family == "" || e.family == ModelKokoro || e.family == ModelKokoroIntl {
+		sid = ResolveKokoroSpeakerID(voiceID, e.numSpk, e.speakerMap)
+	} else {
+		sid = ResolveFamilySpeakerID(e.family, voiceID, e.numSpk)
+	}
 	audio := e.tts.Generate(text, sid, speed)
 	e.resetIdleTimerLocked()
 	e.mu.Unlock()
@@ -483,6 +504,7 @@ func (e *SherpaEngine) Close() error {
 	if e.tts != nil {
 		sherpa.DeleteOfflineTts(e.tts)
 		e.tts = nil
+		e.speakerMap = nil
 	}
 
 	ReclaimOSMemory()

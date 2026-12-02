@@ -1,11 +1,14 @@
 package tts
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -702,11 +705,11 @@ func TestKokoroV10VoicesAndIntlPack(t *testing.T) {
 	if len(KokoroVoiceCatalog) != 29 {
 		t.Errorf("expected 29 voices in KokoroVoiceCatalog (28 named + 1 blend), got %d", len(KokoroVoiceCatalog))
 	}
-	if len(KokoroIntlVoiceCatalog) != 25 {
-		t.Errorf("expected 25 voices in KokoroIntlVoiceCatalog, got %d", len(KokoroIntlVoiceCatalog))
+	if len(KokoroIntlVoiceCatalog) != 26 {
+		t.Errorf("expected 26 voices in KokoroIntlVoiceCatalog, got %d", len(KokoroIntlVoiceCatalog))
 	}
-	if len(KnownKokoroV10Voices) != 54 {
-		t.Errorf("expected 54 entries in KnownKokoroV10Voices (53 speakers + 1 blend), got %d", len(KnownKokoroV10Voices))
+	if len(KnownKokoroV10Voices) != 55 {
+		t.Errorf("expected 55 entries in KnownKokoroV10Voices (54 speakers + 1 blend), got %d", len(KnownKokoroV10Voices))
 	}
 
 	testCases := []struct {
@@ -724,28 +727,67 @@ func TestKokoroV10VoicesAndIntlPack(t *testing.T) {
 		{"bm_lewis", 27, ModelKokoro},
 		{"kokoro_intl:ef_dora", 28, ModelKokoroIntl},
 		{"kokoro_intl:em_alex", 29, ModelKokoroIntl},
-		{"kokoro_intl:ff_siwis", 31, ModelKokoroIntl},
-		{"kokoro_intl:hf_alpha", 32, ModelKokoroIntl},
-		{"kokoro_intl:if_sara", 36, ModelKokoroIntl},
-		{"kokoro_intl:jf_alpha", 38, ModelKokoroIntl},
-		{"kokoro_intl:pf_dora", 43, ModelKokoroIntl},
-		{"kokoro_intl:zf_xiaobei", 46, ModelKokoroIntl},
+		{"kokoro_intl:ff_siwis", 30, ModelKokoroIntl},
+		{"kokoro_intl:hf_alpha", 31, ModelKokoroIntl},
+		{"kokoro_intl:if_sara", 35, ModelKokoroIntl},
+		{"kokoro_intl:jf_alpha", 37, ModelKokoroIntl},
+		{"kokoro_intl:pf_dora", 42, ModelKokoroIntl},
+		{"kokoro_intl:zf_xiaobei", 45, ModelKokoroIntl},
+		{"kokoro_intl:zm_yunxia", 51, ModelKokoroIntl},
 		{"kokoro_intl:zm_yunyang", 52, ModelKokoroIntl},
+		{"kokoro_intl:em_santa", 53, ModelKokoroIntl},
 	}
 
 	for _, tc := range testCases {
 		if fam := VoiceFamily(tc.voiceID); fam != tc.wantFam {
 			t.Errorf("VoiceFamily(%q) = %q, want %q", tc.voiceID, fam, tc.wantFam)
 		}
-		if sid := ResolveFamilySpeakerID(tc.wantFam, tc.voiceID, 53); sid != tc.wantSID {
-			t.Errorf("ResolveFamilySpeakerID(%q, %q, 53) = %d, want %d", tc.wantFam, tc.voiceID, sid, tc.wantSID)
+		if sid := ResolveFamilySpeakerID(tc.wantFam, tc.voiceID, 54); sid != tc.wantSID {
+			t.Errorf("ResolveFamilySpeakerID(%q, %q, 54) = %d, want %d", tc.wantFam, tc.voiceID, sid, tc.wantSID)
 		}
+	}
+
+	// Verify every English + International catalog entry matches KnownKokoroV10Voices and uniquely covers 0..53.
+	seenSID := make(map[int]string, 54)
+	for _, v := range append(slices.Clone(KokoroVoiceCatalog), KokoroIntlVoiceCatalog...) {
+		bare := strings.TrimPrefix(strings.TrimPrefix(v.ID, "kokoro:"), "kokoro_intl:")
+		mapSID, ok := KnownKokoroV10Voices[bare]
+		if !ok {
+			t.Errorf("voice %q missing from KnownKokoroV10Voices", bare)
+			continue
+		}
+		if mapSID != v.SIDv10 {
+			t.Errorf("voice %q: catalog SIDv10=%d != KnownKokoroV10Voices=%d", v.ID, v.SIDv10, mapSID)
+		}
+		fam := VoiceFamily(v.ID)
+		if gotSID := ResolveFamilySpeakerID(fam, v.ID, 54); gotSID != v.SIDv10 {
+			t.Errorf("ResolveFamilySpeakerID(%q, %q, 54) = %d, want %d", fam, v.ID, gotSID, v.SIDv10)
+		}
+		if bare != "af" {
+			if prev, dup := seenSID[v.SIDv10]; dup {
+				t.Errorf("duplicate SIDv10 %d for %q and %q", v.SIDv10, prev, v.ID)
+			}
+			seenSID[v.SIDv10] = v.ID
+		}
+	}
+	for sid := range 54 {
+		if _, ok := seenSID[sid]; !ok {
+			t.Errorf("missing catalog voice for SIDv10 %d", sid)
+		}
+	}
+
+	// Older 53-speaker v1.0 models lack SID 53 (em_santa); fall back to em_alex (29) rather than 0 (af_alloy).
+	if sid := ResolveFamilySpeakerID(ModelKokoroIntl, "kokoro_intl:em_santa", 53); sid != 29 {
+		t.Errorf("expected em_santa fallback to em_alex (29) on 53-speaker model, got %d", sid)
 	}
 
 	if fam := VoiceFamily("ef_dora"); fam != ModelKokoroIntl {
 		t.Errorf("expected kokoro_intl for raw ef_dora, got %q", fam)
 	}
-	if sid := ResolveFamilySpeakerID(ModelKokoroIntl, "ef_dora", 53); sid != 28 {
+	if fam := VoiceFamily("kokoro_intl:zm_yunxia"); fam != ModelKokoroIntl {
+		t.Errorf("expected kokoro_intl for kokoro_intl:zm_yunxia, got %q", fam)
+	}
+	if sid := ResolveFamilySpeakerID(ModelKokoroIntl, "ef_dora", 54); sid != 28 {
 		t.Errorf("expected sid 28 for raw ef_dora, got %d", sid)
 	}
 
@@ -754,6 +796,9 @@ func TestKokoroV10VoicesAndIntlPack(t *testing.T) {
 	}
 	if !IsKokoroIntlVoice("ef_dora") {
 		t.Error("expected true for raw ef_dora")
+	}
+	if !IsKokoroIntlVoice("zm_yunxia") {
+		t.Error("expected true for raw zm_yunxia")
 	}
 	if IsKokoroIntlVoice("af_nova") {
 		t.Error("expected false for af_nova")
@@ -898,6 +943,156 @@ func TestCheckModelUpdatesAndForceUpdate(t *testing.T) {
 	outdated := OutdatedModelFamilies(statuses)
 	if len(outdated) != 1 || outdated[0] != ModelSupertonic {
 		t.Fatalf("expected OutdatedModelFamilies=[supertonic], got %v", outdated)
+	}
+}
+
+func buildTestONNXModelBytes(graphPayload []byte, meta map[string]string) []byte {
+	var buf bytes.Buffer
+	writeVarint := func(b *bytes.Buffer, v uint64) {
+		var tmp [binary.MaxVarintLen64]byte
+		n := binary.PutUvarint(tmp[:], v)
+		b.Write(tmp[:n])
+	}
+	writeBytesField := func(b *bytes.Buffer, fieldNum uint64, payload []byte) {
+		writeVarint(b, (fieldNum<<3)|2)
+		writeVarint(b, uint64(len(payload)))
+		b.Write(payload)
+	}
+
+	// Field 1: ir_version (varint = 7)
+	writeVarint(&buf, 1<<3)
+	writeVarint(&buf, 7)
+
+	// Field 7: graph payload (skipped by readONNXMetadata)
+	writeBytesField(&buf, 7, graphPayload)
+
+	// Field 14: metadata_props (StringStringEntryProto: 1=key, 2=value)
+	keys := make([]string, 0, len(meta))
+	for k := range meta {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		var entry bytes.Buffer
+		writeBytesField(&entry, 1, []byte(k))
+		writeBytesField(&entry, 2, []byte(meta[k]))
+		writeBytesField(&buf, 14, entry.Bytes())
+	}
+
+	return buf.Bytes()
+}
+
+func TestReadONNXMetadataAndSpeakerMap(t *testing.T) {
+	dummyGraph := bytes.Repeat([]byte{0x42}, 1024*64)
+	rawONNX := buildTestONNXModelBytes(dummyGraph, map[string]string{
+		"model_type":    "kokoro",
+		"n_speakers":    "54",
+		"speaker2id":    "af_alloy->0,af_heart->3,ff_siwis->30,em_santa->53",
+		"id2speaker":    "0->af_alloy,3->af_heart,30->ff_siwis,53->em_santa",
+		"speaker_names": "af_alloy,af_heart",
+	})
+
+	meta, err := readONNXMetadata(bytes.NewReader(rawONNX))
+	if err != nil {
+		t.Fatalf("readONNXMetadata failed: %v", err)
+	}
+	if meta["model_type"] != "kokoro" || meta["n_speakers"] != "54" {
+		t.Fatalf("unexpected ONNX metadata: %v", meta)
+	}
+
+	// speaker2id priority
+	spkMap := ParseONNXSpeakerMap(meta)
+	want := map[string]int{"af_alloy": 0, "af_heart": 3, "ff_siwis": 30, "em_santa": 53}
+	if !maps.Equal(spkMap, want) {
+		t.Fatalf("ParseONNXSpeakerMap(speaker2id) = %v, want %v", spkMap, want)
+	}
+
+	// id2speaker fallback
+	id2Meta := map[string]string{"id2speaker": "0->af_alloy, 30 -> ff_siwis, 53->em_santa"}
+	if got := ParseONNXSpeakerMap(id2Meta); !maps.Equal(got, map[string]int{"af_alloy": 0, "ff_siwis": 30, "em_santa": 53}) {
+		t.Fatalf("ParseONNXSpeakerMap(id2speaker) = %v", got)
+	}
+
+	// speaker_names fallback
+	namesMeta := map[string]string{"speaker_names": "af_alloy, af_aoede, af_bella"}
+	if got := ParseONNXSpeakerMap(namesMeta); !maps.Equal(got, map[string]int{"af_alloy": 0, "af_aoede": 1, "af_bella": 2}) {
+		t.Fatalf("ParseONNXSpeakerMap(speaker_names) = %v", got)
+	}
+
+	// Empty/malformed metadata returns nil
+	if got := ParseONNXSpeakerMap(map[string]string{"speaker2id": "invalid"}); got != nil {
+		t.Fatalf("expected nil for malformed speaker2id, got %v", got)
+	}
+
+	// Truncated ONNX stream errors cleanly
+	if _, err := readONNXMetadata(bytes.NewReader([]byte{0x3a, 0x7f, 0x01, 0x02})); err == nil {
+		t.Fatal("expected error for truncated ONNX protobuf stream")
+	}
+
+	// Runtime ONNX map overrides static KnownKokoroV10Voices (protects against future reordering)
+	reordered := map[string]int{
+		"af_heart": 9,
+		"em_alex":  12,
+		"ff_siwis": 42,
+	}
+	if got := ResolveKokoroSpeakerID("kokoro_intl:ff_siwis", 54, reordered); got != 42 {
+		t.Errorf("expected runtime speaker map override ff_siwis=42, got %d", got)
+	}
+	if got := ResolveKokoroSpeakerID("af", 54, reordered); got != 9 {
+		t.Errorf("expected legacy 'af' alias to resolve via af_heart=9, got %d", got)
+	}
+	if got := ResolveKokoroSpeakerID("kokoro_intl:em_santa", 53, reordered); got != 12 {
+		t.Errorf("expected em_santa missing from model map to fall back to em_alex=12, got %d", got)
+	}
+	if got := ResolveKokoroSpeakerID("kokoro_intl:ff_siwis", 54, nil); got != 30 {
+		t.Errorf("expected nil model map to fall back to static ff_siwis=30, got %d", got)
+	}
+}
+
+func TestLocalKokoroONNXMetadataMatchesStaticMap(t *testing.T) {
+	candidates := []string{DefaultModelDir(), "models/kokoro-en", "../../models/kokoro-en"}
+	if matches, err := filepath.Glob("/mnt/c/Users/*/AppData/Local/com.github.mrpoundsign.towncrier/models/kokoro-en"); err == nil {
+		candidates = append(candidates, matches...)
+	}
+
+	var modelDir string
+	for _, dir := range candidates {
+		if IsCPUModelInstalled(dir) || IsGPUModelInstalled(dir) {
+			modelDir = dir
+			break
+		}
+	}
+	if modelDir == "" {
+		t.Skip("local Kokoro model not installed, skipping ONNX metadata verification")
+	}
+
+	checked := 0
+	for _, filename := range []string{"model.onnx", "model.int8.onnx"} {
+		modelPath := filepath.Join(modelDir, filename)
+		if !fileExists(modelPath) {
+			continue
+		}
+		checked++
+		spkMap, err := ReadONNXSpeakerMap(modelPath)
+		if err != nil {
+			t.Fatalf("ReadONNXSpeakerMap(%s) failed: %v", modelPath, err)
+		}
+		if len(spkMap) < 53 {
+			t.Fatalf("%s: expected at least 53 speakers in ONNX metadata, got %d", filename, len(spkMap))
+		}
+		for name, onnxSID := range spkMap {
+			staticSID, ok := KnownKokoroV10Voices[name]
+			if !ok {
+				t.Errorf("%s: ONNX speaker %q (sid=%d) missing from KnownKokoroV10Voices", filename, name, onnxSID)
+				continue
+			}
+			if staticSID != onnxSID {
+				t.Errorf("%s: speaker %q mismatch: static SID=%d, ONNX SID=%d", filename, name, staticSID, onnxSID)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Skip("no ONNX model files found in Kokoro model directory")
 	}
 }
 

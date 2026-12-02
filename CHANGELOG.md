@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- **Kokoro International Speaker Mapping & Runtime ONNX Metadata Lookup**:
+  - Added a pure-Go ONNX `metadata_props` reader (`pkg/tts/onnx_metadata.go`) wired into `SherpaEngine` so Kokoro speaker IDs are resolved directly from the loaded model's embedded `speaker2id` / `id2speaker` / `speaker_names` metadata (falling back cleanly to built-in tables when unavailable).
+  - Fixed the +1 speaker ID shift across 22 Kokoro International voices (`ff_siwis`..`zm_yunxi` at `30..50`, `em_santa` at `53` with `em_alex` fallback on older 53-speaker models) and added the missing `zm_yunxia` Mandarin Male voice (`51`, bringing the International pack to 26 voices).
 - **Bot Stacked Section Card Layout Refresh**:
   - Added `refreshPanelVScroll` and wired it into **Bot** sub-tab list refreshes (**Triggers & Timers**, **Commands & Voice**, **Queues & Variables**, and **Actions & Sub-Actions**) and the **Declare Variable** drawer toggle so adding or deleting items immediately resizes the upper section card and repositions lower cards without overlapping or requiring a window resize.
 
