@@ -38,6 +38,12 @@ type PlatformActionResult struct {
 	UserExists      *bool
 }
 
+// ChannelInfo holds a broadcaster's current or most recent stream metadata for lazy template interpolation.
+type ChannelInfo struct {
+	Title    string
+	Category string
+}
+
 // HostBridge connects the bot automation engine to TownCrier subsystems without import cycles.
 type HostBridge struct {
 	GetConfig        func() *config.Config
@@ -48,6 +54,7 @@ type HostBridge struct {
 	Moderate               func(ctx context.Context, platform, action, userID, userName, messageID string, durationSec int, reason string) error
 	UpdateRedemptionStatus func(ctx context.Context, platform, rewardID, redemptionID, status string) error
 	PlatformAction         func(ctx context.Context, req PlatformActionRequest) (PlatformActionResult, error)
+	LookupChannelInfo      func(ctx context.Context, platform, userID, userLogin string) (ChannelInfo, error)
 	OverlayBroadcast       func(pluginUUID, eventName, jsonPayload string)
 	RunPluginAction  func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error)
 	GetOBSPassword         func() string
@@ -330,7 +337,7 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 		if (tr.CooldownSec > 0 || tr.UserCooldownSec > 0) && !e.cooldowns.allowAndStamp("trig:"+tr.ID, userKey, tr.CooldownSec, tr.UserCooldownSec, now) {
 			continue
 		}
-		args := buildEventArgs(ev, ev.Text, strings.Fields(ev.Text))
+		args := buildEventArgs(ev, ev.Text, platformTriggerPositionalArgs(ev))
 		args["triggerId"] = tr.ID
 		e.dispatchActionByID(cfg, tr.ActionID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
 		if tr.ConsumeTTS {
@@ -723,7 +730,7 @@ func (e *Engine) TestTrigger(tr config.BotTriggerDef) error {
 			"displayName": "Tester",
 			"userId":      "test-user-1",
 		}
-		e.dispatchActionByID(cfg, found.ID, args, args["platform"], args["userId"], "", "", false)
+		e.dispatchAction(cfg, found.ID, args, args["platform"], args["userId"], "", "", false, "", true)
 		return nil
 	case "obs_event":
 		args := map[string]string{
@@ -750,15 +757,25 @@ func (e *Engine) TestTrigger(tr config.BotTriggerDef) error {
 			}
 			args["sceneName"] = sceneName
 		}
-		e.dispatchActionByID(cfg, found.ID, args, "", "", "", "", false)
+		e.dispatchAction(cfg, found.ID, args, "", "", "", "", false, "", true)
 		return nil
 	default:
 		ev := synthesizeTestTriggerEvent(tr)
-		args := buildEventArgs(ev, ev.Text, strings.Fields(ev.Text))
+		args := buildEventArgs(ev, ev.Text, platformTriggerPositionalArgs(ev))
 		args["triggerId"] = tr.ID
-		e.dispatchActionByID(cfg, found.ID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
+		e.dispatchAction(cfg, found.ID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false, "", true)
 		return nil
 	}
+}
+
+func platformTriggerPositionalArgs(ev *chat.Event) []string {
+	if ev == nil {
+		return nil
+	}
+	if ev.Kind == chat.EventKindMessage || ev.Kind == chat.EventKindRedemption {
+		return strings.Fields(ev.Text)
+	}
+	return nil
 }
 
 func synthesizeTestTriggerEvent(tr config.BotTriggerDef) *chat.Event {
@@ -875,6 +892,8 @@ func synthesizeTestTriggerEvent(tr config.BotTriggerDef) *chat.Event {
 	case chat.EventKindLike:
 		ev.Currency = "likes"
 		ev.UnitAmount = amt
+	case chat.EventKindRaid:
+		ev.Text = fmt.Sprintf("raided with %d viewers!", max(1, int(amt)))
 	case chat.EventKindFollow, chat.EventKindShare, chat.EventKindAnnouncement:
 		ev.Amount = 0
 		ev.Count = 0
@@ -889,7 +908,7 @@ func (e *Engine) dispatchActionByID(
 	platform, userID, channel, replyID string,
 	runImmediately bool,
 ) {
-	e.dispatchActionByIDWithQueue(cfg, actionID, args, platform, userID, channel, replyID, runImmediately, "")
+	e.dispatchAction(cfg, actionID, args, platform, userID, channel, replyID, runImmediately, "", false)
 }
 
 func (e *Engine) dispatchActionByIDWithQueue(
@@ -899,6 +918,18 @@ func (e *Engine) dispatchActionByIDWithQueue(
 	platform, userID, channel, replyID string,
 	runImmediately bool,
 	queueOverride string,
+) {
+	e.dispatchAction(cfg, actionID, args, platform, userID, channel, replyID, runImmediately, queueOverride, false)
+}
+
+func (e *Engine) dispatchAction(
+	cfg config.BotAutomationConfig,
+	actionID string,
+	args map[string]string,
+	platform, userID, channel, replyID string,
+	runImmediately bool,
+	queueOverride string,
+	isTest bool,
 ) {
 	var found *config.BotActionDef
 	for i := range cfg.Actions {
@@ -918,6 +949,7 @@ func (e *Engine) dispatchActionByIDWithQueue(
 		userID:   userID,
 		channel:  channel,
 		replyID:  replyID,
+		isTest:   isTest,
 	}
 	if st.args == nil {
 		st.args = make(map[string]string)

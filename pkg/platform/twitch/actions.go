@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -401,6 +402,144 @@ func (c *Connector) LookupUser(ctx context.Context, login string) (UserInfo, boo
 	}
 	c.storeUserLookupCache(cleanLogin, userLookupCacheEntry{info: info, exists: true, expiresAt: time.Now().Add(foundTTL)}, time.Now())
 	return info, true, nil
+}
+
+func (c *Connector) storeChannelInfoCache(key string, entry channelInfoCacheEntry, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.channelInfoCache == nil {
+		c.channelInfoCache = make(map[string]channelInfoCacheEntry)
+	}
+	if len(c.channelInfoCache) >= maxChannelInfoCacheEntries {
+		for k, v := range c.channelInfoCache {
+			if !now.Before(v.expiresAt) {
+				delete(c.channelInfoCache, k)
+			}
+		}
+		if len(c.channelInfoCache) >= maxChannelInfoCacheEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range c.channelInfoCache {
+				if oldestKey == "" || v.expiresAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.channelInfoCache, oldestKey)
+			}
+		}
+	}
+	c.channelInfoCache[key] = entry
+}
+
+// GetChannelInfo queries Helix GET /channels?broadcaster_id=... (with an in-memory TTL cache)
+// to return a Twitch broadcaster's current or most recent stream title, category, and tags.
+// When userID is empty, login is resolved first via LookupUser.
+func (c *Connector) GetChannelInfo(ctx context.Context, userID, login string) (ChannelInfo, bool, error) {
+	cleanID := strings.TrimSpace(userID)
+	cleanLogin := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(login), "@")))
+	if cleanID == "" && cleanLogin == "" {
+		return ChannelInfo{}, false, nil
+	}
+	if cleanID == "" {
+		uInfo, exists, err := c.LookupUser(ctx, cleanLogin)
+		if err != nil {
+			return ChannelInfo{}, false, err
+		}
+		if !exists || strings.TrimSpace(uInfo.ID) == "" {
+			return ChannelInfo{}, false, nil
+		}
+		cleanID = strings.TrimSpace(uInfo.ID)
+	}
+
+	now := time.Now()
+	c.mu.Lock()
+	foundTTL := c.channelInfoCacheTTL
+	missingTTL := c.channelInfoMissingTTL
+	if entry, ok := c.channelInfoCache[cleanID]; ok && now.Before(entry.expiresAt) {
+		c.mu.Unlock()
+		info := entry.info
+		info.Tags = slices.Clone(info.Tags)
+		return info, entry.found, nil
+	}
+	c.mu.Unlock()
+
+	if foundTTL <= 0 {
+		foundTTL = DefaultChannelInfoCacheTTL
+	}
+	if missingTTL <= 0 {
+		missingTTL = DefaultChannelInfoMissingTTL
+	}
+
+	hctx, err := c.resolveReadHelixContext(ctx)
+	if err != nil {
+		return ChannelInfo{}, false, err
+	}
+
+	chURL := fmt.Sprintf("%s/channels?broadcaster_id=%s", hctx.helixBase, url.QueryEscape(cleanID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, chURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
+	if err != nil {
+		return ChannelInfo{}, false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusBadRequest {
+		c.storeChannelInfoCache(cleanID, channelInfoCacheEntry{found: false, expiresAt: time.Now().Add(missingTTL)}, time.Now())
+		return ChannelInfo{}, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return ChannelInfo{}, false, fmt.Errorf("twitch channel info lookup for %q failed (HTTP %d): %s", cleanID, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var chResp struct {
+		Data []struct {
+			BroadcasterID       string   `json:"broadcaster_id"`
+			BroadcasterLogin    string   `json:"broadcaster_login"`
+			BroadcasterName     string   `json:"broadcaster_name"`
+			BroadcasterLanguage string   `json:"broadcaster_language"`
+			GameID              string   `json:"game_id"`
+			GameName            string   `json:"game_name"`
+			Title               string   `json:"title"`
+			Tags                []string `json:"tags"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&chResp); err != nil {
+		return ChannelInfo{}, false, fmt.Errorf("decode twitch channel info response: %w", err)
+	}
+	if len(chResp.Data) == 0 {
+		c.storeChannelInfoCache(cleanID, channelInfoCacheEntry{found: false, expiresAt: time.Now().Add(missingTTL)}, time.Now())
+		return ChannelInfo{}, false, nil
+	}
+
+	d := chResp.Data[0]
+	bID := strings.TrimSpace(d.BroadcasterID)
+	if bID == "" {
+		bID = cleanID
+	}
+	info := ChannelInfo{
+		BroadcasterID:    bID,
+		BroadcasterLogin: strings.TrimSpace(d.BroadcasterLogin),
+		BroadcasterName:  strings.TrimSpace(d.BroadcasterName),
+		Title:            strings.TrimSpace(d.Title),
+		Category:         strings.TrimSpace(d.GameName),
+		CategoryID:       strings.TrimSpace(d.GameID),
+		Language:         strings.TrimSpace(d.BroadcasterLanguage),
+		Tags:             slices.Clone(d.Tags),
+	}
+	c.storeChannelInfoCache(cleanID, channelInfoCacheEntry{info: info, found: true, expiresAt: time.Now().Add(foundTTL)}, time.Now())
+	out := info
+	out.Tags = slices.Clone(info.Tags)
+	return out, true, nil
 }
 
 // SendChatMessage sends a Twitch chat message via Helix POST /chat/messages (preferring bot account if connected).

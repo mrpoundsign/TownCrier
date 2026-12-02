@@ -397,3 +397,128 @@ func TestLookupUserCachesFoundAndMissingAndSkipsErrors(t *testing.T) {
 	require.Equal(t, 5, requestCount)
 	mu.Unlock()
 }
+
+func TestGetChannelInfoDirectByIDAndByLoginCaching(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	returnError := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.URL.Path+"?"+r.URL.RawQuery)
+		fail := returnError
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"upstream error"}`))
+			return
+		}
+		switch r.URL.Path {
+		case "/users":
+			switch r.URL.Query().Get("login") {
+			case "friendchan":
+				_, _ = w.Write([]byte(`{"data":[{"id":"999","login":"friendchan","display_name":"FriendChan"}]}`))
+			default:
+				_, _ = w.Write([]byte(`{"data":[]}`))
+			}
+		case "/channels":
+			switch r.URL.Query().Get("broadcaster_id") {
+			case "9001":
+				_, _ = w.Write([]byte(`{"data":[{"broadcaster_id":"9001","broadcaster_login":"raiderchan","broadcaster_name":"RaiderChan","broadcaster_language":"en","game_id":"509658","game_name":"Just Chatting","title":"Late Night Co-Working!","tags":["Cozy","Dev"]}]}`))
+			case "999":
+				_, _ = w.Write([]byte(`{"data":[{"broadcaster_id":"999","broadcaster_login":"friendchan","broadcaster_name":"FriendChan","broadcaster_language":"en","game_id":"1469308723","game_name":"Software and Game Development","title":"Building Bot Actions","tags":["Go"]}]}`))
+			case "badid":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"Bad Request","status":400}`))
+			default:
+				_, _ = w.Write([]byte(`{"data":[]}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sec := secrets.NewMemoryStore()
+	oauth := NewOAuthManager("cid", sec)
+	oauth.SetHelixBaseURL(srv.URL)
+	require.NoError(t, oauth.SaveTokens(&TokenResponse{AccessToken: "tok-broadcaster", ExpiresIn: 3600}))
+
+	conn := NewConnector(nil, nil, nil)
+	conn.helixBaseURL = srv.URL
+	conn.oauth = oauth
+
+	ctx := context.Background()
+
+	// 1. Direct lookup by userID skips /users and calls /channels once; second call hits TTL cache.
+	info, found, err := conn.GetChannelInfo(ctx, "9001", "raiderchan")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "Late Night Co-Working!", info.Title)
+	require.Equal(t, "Just Chatting", info.Category)
+	require.Equal(t, []string{"Cozy", "Dev"}, info.Tags)
+
+	info2, found2, err := conn.GetChannelInfo(ctx, "9001", "raiderchan")
+	require.NoError(t, err)
+	require.True(t, found2)
+	require.Equal(t, info, info2)
+	mu.Lock()
+	require.Equal(t, []string{"/channels?broadcaster_id=9001"}, calls)
+	mu.Unlock()
+
+	// 2. Lookup by login resolves /users once then /channels once; second call hits caches.
+	fInfo, fFound, err := conn.GetChannelInfo(ctx, "", "@FriendChan")
+	require.NoError(t, err)
+	require.True(t, fFound)
+	require.Equal(t, "Building Bot Actions", fInfo.Title)
+	require.Equal(t, "Software and Game Development", fInfo.Category)
+
+	fInfo2, fFound2, err := conn.GetChannelInfo(ctx, "", "friendchan")
+	require.NoError(t, err)
+	require.True(t, fFound2)
+	require.Equal(t, fInfo, fInfo2)
+	mu.Lock()
+	require.Equal(t, []string{
+		"/channels?broadcaster_id=9001",
+		"/users?login=friendchan",
+		"/channels?broadcaster_id=999",
+	}, calls)
+	mu.Unlock()
+
+	// 3. HTTP 400 and empty data cache missing without error.
+	_, found, err = conn.GetChannelInfo(ctx, "badid", "")
+	require.NoError(t, err)
+	require.False(t, found)
+	_, found, err = conn.GetChannelInfo(ctx, "badid", "")
+	require.NoError(t, err)
+	require.False(t, found)
+
+	_, found, err = conn.GetChannelInfo(ctx, "emptyid", "")
+	require.NoError(t, err)
+	require.False(t, found)
+	_, found, err = conn.GetChannelInfo(ctx, "emptyid", "")
+	require.NoError(t, err)
+	require.False(t, found)
+
+	// 4. Transient HTTP 500 returns error and is NOT cached; subsequent call retries and succeeds.
+	mu.Lock()
+	returnError = true
+	countBeforeErr := len(calls)
+	mu.Unlock()
+	_, _, err = conn.GetChannelInfo(ctx, "9001-flaky", "")
+	require.Error(t, err)
+
+	mu.Lock()
+	returnError = false
+	require.Equal(t, countBeforeErr+1, len(calls))
+	mu.Unlock()
+
+	_, found, err = conn.GetChannelInfo(ctx, "9001-flaky", "")
+	require.NoError(t, err)
+	require.False(t, found)
+	mu.Lock()
+	require.Equal(t, countBeforeErr+2, len(calls))
+	mu.Unlock()
+}

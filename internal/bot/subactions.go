@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
@@ -21,20 +22,29 @@ const (
 )
 
 type execState struct {
-	args           map[string]string
-	actionVars     map[string]string
-	actionVarKinds map[string]string
-	platform       string
-	userID         string
-	channel        string
-	replyID        string
-	depth          int
-	broken         bool
+	ctx              context.Context
+	args             map[string]string
+	actionVars       map[string]string
+	actionVarKinds   map[string]string
+	channelInfoCache map[string]ChannelInfo
+	platform         string
+	userID           string
+	channel          string
+	replyID          string
+	depth            int
+	broken           bool
+	isTest           bool
 }
 
 func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConfig, action config.BotActionDef, st *execState) {
 	if !action.Enabled || ctx.Err() != nil || st.depth >= maxActionDepth {
 		return
+	}
+	prevCtx := st.ctx
+	st.ctx = ctx
+	defer func() { st.ctx = prevCtx }()
+	if st.channelInfoCache == nil {
+		st.channelInfoCache = make(map[string]ChannelInfo)
 	}
 	if st.actionVars == nil {
 		st.actionVars = make(map[string]string, len(action.Variables))
@@ -103,7 +113,106 @@ func (e *Engine) templateCtx(st *execState) TemplateContext {
 			}
 			return "", false
 		},
+		LookupChannelInfo: func(subject, field string) (string, bool) {
+			return e.resolveChannelInfoToken(st, subject, field)
+		},
 	}
+}
+
+func pickChannelInfoField(ci ChannelInfo, field string) string {
+	switch field {
+	case "streamTitle":
+		return ci.Title
+	case "category":
+		return ci.Category
+	default:
+		return ""
+	}
+}
+
+func (e *Engine) resolveChannelInfoToken(st *execState, subject, field string) (string, bool) {
+	if st == nil {
+		return "", true
+	}
+	plat := strings.ToLower(strings.TrimSpace(st.platform))
+	if plat == "" && st.args != nil {
+		plat = strings.ToLower(strings.TrimSpace(st.args["platform"]))
+	}
+
+	var uid, login string
+	switch subject {
+	case "user":
+		uid = strings.TrimSpace(st.userID)
+		if uid == "" && st.args != nil {
+			uid = strings.TrimSpace(st.args["userId"])
+		}
+		if st.args != nil {
+			login = strings.TrimSpace(st.args["user"])
+		}
+	case "targetUser":
+		if st.args != nil {
+			login = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(st.args["targetUser"]), "@"))
+			if login == "" {
+				login = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(st.args["arg0"]), "@"))
+			}
+			if login != "" {
+				if strings.EqualFold(login, strings.TrimSpace(st.args["user"])) {
+					uid = strings.TrimSpace(st.userID)
+					if uid == "" {
+						uid = strings.TrimSpace(st.args["userId"])
+					}
+				} else if strings.EqualFold(login, strings.TrimSpace(st.args["lookupUser"])) && strings.TrimSpace(st.args["lookupUserId"]) != "" {
+					uid = strings.TrimSpace(st.args["lookupUserId"])
+				}
+			}
+		}
+	}
+
+	if st.isTest && (uid == "test-user-1" || strings.EqualFold(login, "tester")) {
+		return pickChannelInfoField(ChannelInfo{
+			Title:    "Test Stream Title",
+			Category: "Just Chatting",
+		}, field), true
+	}
+
+	if (uid == "" && login == "") || e.bridge.LookupChannelInfo == nil {
+		return "", true
+	}
+
+	var key string
+	if uid != "" {
+		key = plat + "|id:" + uid
+	} else {
+		key = plat + "|login:" + strings.ToLower(login)
+	}
+
+	if st.channelInfoCache == nil {
+		st.channelInfoCache = make(map[string]ChannelInfo)
+	}
+	if cached, ok := st.channelInfoCache[key]; ok {
+		return pickChannelInfoField(cached, field), true
+	}
+
+	baseCtx := st.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	lookupCtx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
+	defer cancel()
+
+	info, err := e.bridge.LookupChannelInfo(lookupCtx, plat, uid, login)
+	if err != nil {
+		if e.bridge.Logf != nil {
+			e.bridge.Logf("Channel info lookup (%s %s/%s) failed: %v", plat, uid, login, err)
+		}
+		st.channelInfoCache[key] = ChannelInfo{}
+		return "", true
+	}
+	st.channelInfoCache[key] = info
+	if uid != "" && login != "" {
+		st.channelInfoCache[plat+"|login:"+strings.ToLower(login)] = info
+	}
+	return pickChannelInfoField(info, field), true
 }
 
 func (e *Engine) interpolate(raw string, st *execState) string {
@@ -407,12 +516,15 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		for _, candidate := range cfg.Actions {
 			if candidate.ID == targetID || strings.EqualFold(candidate.Name, targetID) {
 				childState := &execState{
-					args:     maps.Clone(st.args),
-					platform: st.platform,
-					userID:   st.userID,
-					channel:  st.channel,
-					replyID:  st.replyID,
-					depth:    st.depth + 1,
+					ctx:              ctx,
+					args:             maps.Clone(st.args),
+					channelInfoCache: st.channelInfoCache,
+					platform:         st.platform,
+					userID:           st.userID,
+					channel:          st.channel,
+					replyID:          st.replyID,
+					depth:            st.depth + 1,
+					isTest:           st.isTest,
 				}
 				e.executeAction(ctx, cfg, candidate, childState)
 				maps.Copy(st.args, childState.args)
@@ -463,12 +575,15 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			childArgs["loopIndex"] = strconv.Itoa(i)
 			childArgs["loopCount"] = totalStr
 			childState := &execState{
-				args:     childArgs,
-				platform: st.platform,
-				userID:   st.userID,
-				channel:  st.channel,
-				replyID:  st.replyID,
-				depth:    st.depth + 1,
+				ctx:              ctx,
+				args:             childArgs,
+				channelInfoCache: st.channelInfoCache,
+				platform:         st.platform,
+				userID:           st.userID,
+				channel:          st.channel,
+				replyID:          st.replyID,
+				depth:            st.depth + 1,
+				isTest:           st.isTest,
 			}
 			e.executeAction(ctx, cfg, *targetAction, childState)
 			if childState.broken && sa.StopOnBreak {
@@ -581,6 +696,9 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		target = strings.TrimSpace(st.args["targetUser"])
 		if target == "" {
 			target = strings.TrimSpace(st.args["arg0"])
+		}
+		if target == "" && strings.EqualFold(strings.TrimSpace(st.args["kind"]), string(chat.EventKindRaid)) {
+			target = strings.TrimSpace(st.args["user"])
 		}
 	}
 	target = strings.TrimSpace(strings.TrimPrefix(target, "@"))

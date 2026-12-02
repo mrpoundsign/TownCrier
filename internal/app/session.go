@@ -376,6 +376,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			Moderate:               s.ModeratePlatformUser,
 			UpdateRedemptionStatus: s.UpdatePlatformRedemptionStatus,
 			PlatformAction:         s.ExecutePlatformAction,
+			LookupChannelInfo:      s.LookupBotChannelInfo,
 			OverlayBroadcast: func(pluginUUID, eventName, jsonPayload string) {
 				if s.wsServer != nil {
 					s.wsServer.BroadcastPluginEvent(pluginUUID, eventName, jsonPayload)
@@ -4062,6 +4063,29 @@ func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformAct
 	default:
 		return bot.PlatformActionResult{}, fmt.Errorf("unsupported twitch platform action %q", req.Operation)
 	}
+}
+
+// LookupBotChannelInfo lazily fetches a broadcaster's current or most recent stream title and category
+// for Bot Automation template tokens (%user.streamTitle%, %user.category%, %targetUser.streamTitle%, %targetUser.category%).
+func (s *Session) LookupBotChannelInfo(ctx context.Context, platform, userID, userLogin string) (bot.ChannelInfo, error) {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		plat = "twitch"
+	}
+	if plat != "twitch" || s.twitchConnector == nil {
+		return bot.ChannelInfo{}, nil
+	}
+	info, found, err := s.twitchConnector.GetChannelInfo(ctx, userID, userLogin)
+	if err != nil {
+		return bot.ChannelInfo{}, err
+	}
+	if !found {
+		return bot.ChannelInfo{}, nil
+	}
+	return bot.ChannelInfo{
+		Title:    info.Title,
+		Category: info.Category,
+	}, nil
 }
 
 // ListTwitchCustomRewards fetches the broadcaster's Twitch Channel Points custom rewards when connected via OAuth.
