@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## v0.4.2 — 2026-12-02
 
 ### Added
 - **Custom Voice Blending Slider (Kokoro-82M & Supertonic INT8, #18)**:
@@ -11,6 +11,9 @@
   - Moved OBS Unified Canvas layout and visual style configuration into native Fyne sections inside **Settings → OBS & Overlays** (**Canvas Layout**, **Chat & TTS Style**, **Subtitles Style**, and auto-hiding **Plugin Styles**), backed by a shared pure-Go CSS & layout engine (`internal/ws/overlay_style.go`), an interactive drag/resize/snap-grid canvas stage (`internal/ui/overlay_canvas_editor.go`), native color/opacity pickers (`internal/ui/overlay_color_picker.go`), and schema-driven style editors (`internal/ui/overlay_style_editors.go`).
   - Added a maximized, Unified-Canvas-only live browser preview at `/overlay/preview` (`internal/ws/overlays/preview.html`) with `localStorage`-persisted **Checkerboard / Dark / Light** background switching and `/overlay?preview=1` sample data for Now Speaking, Live Chat (with emotes, cheermotes, and translations), Voice Subtitles, and plugin widgets.
   - Gated the legacy web overlay designer (`/overlay/designer`) behind an opt-in `WebSocketConfig.OverlayDesignerEnabled` toggle (disabled by default, returning `404` unless enabled under **Core Overlays**), and relabeled the standalone Now-Speaking position selector (`Standalone Anchor`) with live reload broadcasting.
+- **Bot Automation: Lazy Stream Title & Category Tokens (`%user.streamTitle%`, `%user.category%`, `%targetUser.streamTitle%`, `%targetUser.category%`)**:
+  - Added on-demand Twitch Helix `GET /channels` metadata lookup (`Connector.GetChannelInfo`) with bounded in-memory TTL caching (60s hit / 30s missing) and per-action-run memoization, resolving a broadcaster's current or most recent stream title and category only when referenced (direct by user ID on raids, or via cached `LookupUser` by login for `!so` commands).
+  - Added realistic `Test Trigger` preview values (`"Test Stream Title"` / `"Just Chatting"`) with zero network calls, exposed all four canonical tokens in the `?` Template Variables modal under **Trigger & Event** and **If / Else** presets, and documented them in `docs/actions.html`.
 
 ### Changed
 - **Voice Picker & Permitted Voices Gender Pills, Search, and Filtering**:
@@ -30,6 +33,8 @@
 - **Unified Overlay Now-Speaking Display & Preview Reload Hangs**:
   - Fixed `/overlay` (`internal/ws/overlays/unified.html`) checking nonexistent `se.started` / `se.spokenText` protobuf fields instead of `se.finished` / `se.text`, restoring live Now-Speaking cards and `msg.state` hydration on the Unified Canvas.
   - Eliminated `/overlay/preview` reload hangs caused by HTTP/1.1 6-connection-per-origin exhaustion by removing `preview.html`'s duplicate `EventSource` (relaying canvas size and sync status via `postMessage`), closing all SSE/WebSocket connections on `beforeunload`/`pagehide` across overlays and `sdk.js`, deduplicating live `/overlay` reload/style events onto `/api/overlay/stream`, and returning immediately on Go SSE write errors (`internal/ws/overlay.go`, `internal/ws/overlay_subtitles.go`, `internal/ws/plugin_overlay.go`).
+- **Raid & Gift Sub `%targetUser%` and Blank Shoutout Target Resolution**:
+  - Stopped splitting synthetic event text (`"raided with N viewers!"`, `"gifted a subscription to ..."`) into `%arg0%` / `%targetUser%` on non-message, non-redemption platform triggers so `%targetUser%` preserves the raiding streamer on Raid events (and the recipient on Gift Sub events) and blank **Send Shoutout** / **Lookup User** targets resolve cleanly to the raider.
 
 ---
 
