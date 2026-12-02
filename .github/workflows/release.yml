@@ -95,7 +95,7 @@ jobs:
 
   build-linux-windows:
     name: Build & Package Desktop GUI (Windows, Linux & WASM)
-    needs: meta
+    needs: [meta, test]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.meta.outputs.version }}
@@ -141,7 +141,7 @@ jobs:
 
   build-macos:
     name: Build & Package Desktop GUI (macOS)
-    needs: meta
+    needs: [meta, test]
     runs-on: macos-latest
     env:
       VERSION: ${{ needs.meta.outputs.version }}

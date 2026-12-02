@@ -130,6 +130,10 @@ func (s *Server) handleAPIOverlaySubtitlesStream(w http.ResponseWriter, r *http.
 		return
 	}
 
+	evCh := make(chan SubtitleEvent, 64)
+	subID := s.addSubtitleStreamChan(evCh)
+	defer s.removeSubtitleStreamChan(subID)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -138,10 +142,6 @@ func (s *Server) handleAPIOverlaySubtitlesStream(w http.ResponseWriter, r *http.
 		return
 	}
 	flusher.Flush()
-
-	evCh := make(chan SubtitleEvent, 64)
-	subID := s.addSubtitleStreamChan(evCh)
-	defer s.removeSubtitleStreamChan(subID)
 
 	keepAlive := time.NewTicker(15 * time.Second)
 	defer keepAlive.Stop()

@@ -375,15 +375,6 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 
 	presetID := strings.TrimSpace(r.URL.Query().Get("preset"))
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-	if _, err := fmt.Fprintf(w, ": connected\n\n"); err != nil {
-		return
-	}
-	flusher.Flush()
-
 	evCh := make(chan OverlayStreamEvent, 64)
 	subID := s.addOverlayStreamChan(evCh)
 	defer s.removeOverlayStreamChan(subID)
@@ -395,6 +386,15 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 		}
 	})
 	defer unsub()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	if _, err := fmt.Fprintf(w, ": connected\n\n"); err != nil {
+		return
+	}
+	flusher.Flush()
 
 	keepAlive := time.NewTicker(15 * time.Second)
 	defer keepAlive.Stop()
@@ -446,6 +446,10 @@ func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	evCh := make(chan OverlayStreamEvent, 64)
+	subID := s.addOverlayStreamChan(evCh)
+	defer s.removeOverlayStreamChan(subID)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -454,10 +458,6 @@ func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	flusher.Flush()
-
-	evCh := make(chan OverlayStreamEvent, 64)
-	subID := s.addOverlayStreamChan(evCh)
-	defer s.removeOverlayStreamChan(subID)
 
 	keepAlive := time.NewTicker(15 * time.Second)
 	defer keepAlive.Stop()

@@ -268,6 +268,10 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 
 	widgetFilter := strings.TrimSpace(r.URL.Query().Get("widget"))
 
+	evCh := make(chan OverlayStreamEvent, 64)
+	subID := s.addOverlayStreamChan(evCh)
+	defer s.removeOverlayStreamChan(subID)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -276,10 +280,6 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	flusher.Flush()
-
-	evCh := make(chan OverlayStreamEvent, 64)
-	subID := s.addOverlayStreamChan(evCh)
-	defer s.removeOverlayStreamChan(subID)
 
 	// Replay the latest cached payload per event name immediately so OBS browser refreshes stay populated.
 	for _, cachedEv := range s.snapshotPluginEvents(pluginUUID) {
