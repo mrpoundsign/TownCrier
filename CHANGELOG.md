@@ -14,6 +14,10 @@
   - Fixed the +1 speaker ID shift across 22 Kokoro International voices (`ff_siwis`..`zm_yunxi` at `30..50`, `em_santa` at `53` with `em_alex` fallback on older 53-speaker models) and added the missing `zm_yunxia` Mandarin Male voice (`51`, bringing the International pack to 26 voices).
 - **Bot Stacked Section Card Layout Refresh**:
   - Added `refreshPanelVScroll` and wired it into **Bot** sub-tab list refreshes (**Triggers & Timers**, **Commands & Voice**, **Queues & Variables**, and **Actions & Sub-Actions**) and the **Declare Variable** drawer toggle so adding or deleting items immediately resizes the upper section card and repositions lower cards without overlapping or requiring a window resize.
+- **PoundControl Wasm & `/api/bot/run` Delay-Step Blocking**:
+  - Removed `"run_immediately": true` from dynamic Bot Action calls in the PoundControl Wasm plugin (`integrations/poundcontrol-wasm/main.go`) so actions dispatch onto their configured queue instead of blocking the HTTP response and hitting the 5s Wasm timeout.
+  - Added `Engine.RunActionAsync` (`internal/bot/engine.go`) and wired `POST /api/bot/run` (`Session.RunExternalBotAction`) and plugin RPC `OnRunBotAction` (`internal/app/session.go`) to dispatch asynchronously—routing `run_immediately: true` onto the built-in non-blocking `"concurrent"` queue so callers return immediately while preserving Panic Mute (`ClearQueues`) and shutdown cancellation.
+  - Added disconnected-OBS logging in `execOBSSubAction` (`internal/bot/subactions.go`) when an OBS sub-action is skipped because OBS is not connected.
 
 ---
 

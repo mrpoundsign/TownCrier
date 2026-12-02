@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1783,4 +1784,134 @@ func TestBotLookupUserBranching(t *testing.T) {
 		"MISSING:@ghost_nobody",
 	}, chats)
 	mu.Unlock()
+}
+
+func TestEngineRunActionAsyncDoesNotBlockAndBypassesBlockingQueue(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-slow",
+			Name:    "Slow Action",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s1", Kind: "speak_tts", Enabled: true, Text: "slow-start"},
+				{ID: "s2", Kind: "delay", Enabled: true, DelayMs: 5000},
+				{ID: "s3", Kind: "speak_tts", Enabled: true, Text: "slow-end"},
+			},
+		},
+		{
+			ID:      "act-fast",
+			Name:    "Fast Action",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{ID: "f1", Kind: "speak_tts", Enabled: true, Text: "fast-ran"},
+			},
+		},
+	}
+
+	slowStarted := make(chan struct{}, 1)
+	slowEnded := make(chan struct{}, 1)
+	fastRan := make(chan struct{}, 1)
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SpeakTTS: func(text, _ string, _ float32, _ int, _ string) error {
+			switch text {
+			case "slow-start":
+				select {
+				case slowStarted <- struct{}{}:
+				default:
+				}
+			case "slow-end":
+				select {
+				case slowEnded <- struct{}{}:
+				default:
+				}
+			case "fast-ran":
+				select {
+				case fastRan <- struct{}{}:
+				default:
+				}
+			}
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+	eng.SyncConfig()
+
+	require.Error(t, eng.RunActionAsync("", nil, false))
+	require.Error(t, eng.RunActionAsync("missing", nil, true))
+
+	start := time.Now()
+	require.NoError(t, eng.RunActionAsync("act-slow", nil, false))
+	require.Less(t, time.Since(start), 500*time.Millisecond)
+
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow action to start")
+	}
+
+	// While act-slow is blocked in its 5s delay on "default", bypassQueue=true should run act-fast immediately on "concurrent".
+	fastStart := time.Now()
+	require.NoError(t, eng.RunActionAsync("act-fast", nil, true))
+	require.Less(t, time.Since(fastStart), 500*time.Millisecond)
+
+	select {
+	case <-fastRan:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for bypassed fast action to run while default queue was busy")
+	}
+
+	// ClearQueues must cancel the in-flight delay so slow-end does not execute.
+	eng.ClearQueues()
+	select {
+	case <-slowEnded:
+		t.Fatal("expected ClearQueues to cancel in-flight delay before slow-end")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestEngineOBSSubActionLogsWhenDisconnected(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-obs",
+			Name:    "OBS Action",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "o1", Kind: "obs", Enabled: true, OBSOperation: "set_scene", OBSScene: "Main"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var logs []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	require.NoError(t, eng.RunActionByID("act-obs", nil, true))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Contains(t, logs, `OBS sub-action "set_scene" skipped: OBS is not connected`)
 }

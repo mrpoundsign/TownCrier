@@ -467,7 +467,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 				for k, v := range req.GetArgs().GetArgs() {
 					args[k] = botActionValueToString(v)
 				}
-				return s.botEngine.RunActionByID(req.GetActionIdOrName(), args, req.GetRunImmediately())
+				return s.botEngine.RunActionAsync(req.GetActionIdOrName(), args, req.GetRunImmediately())
 			},
 		},
 	})
@@ -3874,7 +3874,7 @@ func (s *Session) RunExternalBotAction(actionIDOrName string, args map[string]st
 	if s.botEngine == nil {
 		return errors.New("bot engine unavailable")
 	}
-	return s.botEngine.RunActionByID(actionIDOrName, args, runImmediately)
+	return s.botEngine.RunActionAsync(actionIDOrName, args, runImmediately)
 }
 
 // RunExternalPluginAction implements ws.ActionProvider, invoking an exported plugin action by UUID and action ID.

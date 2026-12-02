@@ -726,13 +726,16 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 }
 
 func (e *Engine) execOBSSubAction(ctx context.Context, sa config.BotSubActionDef, st *execState) {
+	op := strings.ToLower(strings.TrimSpace(sa.OBSOperation))
 	if e.obs == nil || !e.obs.IsConnected() {
+		if e.bridge.Logf != nil {
+			e.bridge.Logf("OBS sub-action %q skipped: OBS is not connected", op)
+		}
 		return
 	}
 	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	op := strings.ToLower(strings.TrimSpace(sa.OBSOperation))
 	mode := strings.ToLower(strings.TrimSpace(sa.OBSMode))
 	scene := strings.TrimSpace(e.interpolate(sa.OBSScene, st))
 	source := strings.TrimSpace(e.interpolate(sa.OBSSource, st))

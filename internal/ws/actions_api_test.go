@@ -15,12 +15,13 @@ import (
 )
 
 type mockActionController struct {
-	catalog    ExternalActionCatalog
-	lastBot    string
-	lastBotArg map[string]string
-	lastPlug   string
-	lastPlugAc string
-	lastPlugAr map[string]string
+	catalog               ExternalActionCatalog
+	lastBot               string
+	lastBotArg            map[string]string
+	lastBotRunImmediately bool
+	lastPlug              string
+	lastPlugAc            string
+	lastPlugAr            map[string]string
 }
 
 func (m *mockActionController) SnapshotState() *controlv1.StateSnapshot {
@@ -33,12 +34,13 @@ func (m *mockActionController) ExecutePanicAction(controlv1.PanicAction) error  
 func (m *mockActionController) ExecuteQueueAction(controlv1.QueueAction) error  { return nil }
 func (m *mockActionController) AdjustVolume(*float32, *float32) error           { return nil }
 func (m *mockActionController) ListExternalActions() ExternalActionCatalog      { return m.catalog }
-func (m *mockActionController) RunExternalBotAction(id string, args map[string]string, _ bool) error {
+func (m *mockActionController) RunExternalBotAction(id string, args map[string]string, runImmediately bool) error {
 	if id == "missing" {
 		return errors.New("not found")
 	}
 	m.lastBot = id
 	m.lastBotArg = args
+	m.lastBotRunImmediately = runImmediately
 	return nil
 }
 func (m *mockActionController) RunExternalPluginAction(_ context.Context, uuid, act string, args map[string]string) error {
@@ -103,6 +105,13 @@ func TestHTTPExternalActionsEndpoints(t *testing.T) {
 	require.Equal(t, http.StatusOK, botResp.StatusCode)
 	require.Equal(t, "act-1", ctrl.lastBot)
 	require.Equal(t, "tester", ctrl.lastBotArg["user"])
+	require.False(t, ctrl.lastBotRunImmediately)
+
+	botImmediateResp, err := http.Post(ts.URL+"/api/bot/run", "application/json", bytes.NewBufferString(`{"action_id":"act-1","run_immediately":true}`))
+	require.NoError(t, err)
+	_ = botImmediateResp.Body.Close()
+	require.Equal(t, http.StatusOK, botImmediateResp.StatusCode)
+	require.True(t, ctrl.lastBotRunImmediately)
 
 	plugResp, err := http.Post(ts.URL+"/api/plugins/run", "application/json", bytes.NewBufferString(`{"plugin_uuid":"com.github.mrpoundsign.crowddj","action_id":"skip","args":{"reason":"deck"}}`))
 	require.NoError(t, err)

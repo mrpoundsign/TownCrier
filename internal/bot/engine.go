@@ -658,6 +658,21 @@ func (e *Engine) onOBSEvent(ev obs.Event) {
 
 // RunActionByID invokes an action by ID or name (used by UI "Test Run", plugins, and sub-actions).
 func (e *Engine) RunActionByID(actionIDOrName string, args map[string]string, runImmediately bool) error {
+	return e.runAction(actionIDOrName, args, runImmediately, "")
+}
+
+// RunActionAsync invokes an action asynchronously via the bot execution queues so callers (such as HTTP
+// or plugin RPC handlers) never block on long-running delay sub-actions. When bypassQueue is true, the
+// action is dispatched onto the built-in non-blocking "concurrent" queue instead of its configured queue.
+func (e *Engine) RunActionAsync(actionIDOrName string, args map[string]string, bypassQueue bool) error {
+	queueOverride := ""
+	if bypassQueue {
+		queueOverride = "concurrent"
+	}
+	return e.runAction(actionIDOrName, args, false, queueOverride)
+}
+
+func (e *Engine) runAction(actionIDOrName string, args map[string]string, runImmediately bool, queueOverride string) error {
 	cfg := e.currentBotConfig()
 	target := strings.TrimSpace(actionIDOrName)
 	if target == "" {
@@ -665,7 +680,7 @@ func (e *Engine) RunActionByID(actionIDOrName string, args map[string]string, ru
 	}
 	for _, act := range cfg.Actions {
 		if act.ID == target || strings.EqualFold(act.Name, target) {
-			e.dispatchActionByID(cfg, act.ID, args, args["platform"], args["userId"], args["channel"], args["messageId"], runImmediately)
+			e.dispatchActionByIDWithQueue(cfg, act.ID, args, args["platform"], args["userId"], args["channel"], args["messageId"], runImmediately, queueOverride)
 			return nil
 		}
 	}
@@ -874,6 +889,17 @@ func (e *Engine) dispatchActionByID(
 	platform, userID, channel, replyID string,
 	runImmediately bool,
 ) {
+	e.dispatchActionByIDWithQueue(cfg, actionID, args, platform, userID, channel, replyID, runImmediately, "")
+}
+
+func (e *Engine) dispatchActionByIDWithQueue(
+	cfg config.BotAutomationConfig,
+	actionID string,
+	args map[string]string,
+	platform, userID, channel, replyID string,
+	runImmediately bool,
+	queueOverride string,
+) {
 	var found *config.BotActionDef
 	for i := range cfg.Actions {
 		if cfg.Actions[i].ID == actionID || strings.EqualFold(cfg.Actions[i].Name, actionID) {
@@ -904,7 +930,11 @@ func (e *Engine) dispatchActionByID(
 	if e.queues != nil {
 		actionCopy := *found
 		cfgCopy := cfg
-		e.queues.Enqueue(actionCopy.QueueID, func(ctx context.Context) {
+		queueID := actionCopy.QueueID
+		if queueOverride != "" {
+			queueID = queueOverride
+		}
+		e.queues.Enqueue(queueID, func(ctx context.Context) {
 			e.executeAction(ctx, cfgCopy, actionCopy, st)
 		})
 	}
