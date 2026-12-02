@@ -249,6 +249,19 @@ func newPanelVScroll(content fyne.CanvasObject) *container.Scroll {
 	return scroll
 }
 
+// refreshPanelVScroll forces a top-down relayout of a panel scroll container's content
+// (ensuring sibling SectionCards inside a VBox resize and reposition even when total
+// content height fits within the scroll viewport) and refreshes scroll bounds/bars.
+func refreshPanelVScroll(scroll *container.Scroll) {
+	if scroll == nil {
+		return
+	}
+	if scroll.Content != nil {
+		scroll.Content.Refresh()
+	}
+	scroll.Refresh()
+}
+
 func indentLeft(px float32, obj fyne.CanvasObject) fyne.CanvasObject {
 	spacer := canvas.NewRectangle(color.Transparent)
 	spacer.SetMinSize(fyne.NewSize(px, 1))

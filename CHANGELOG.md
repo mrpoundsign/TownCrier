@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **Bot Stacked Section Card Layout Refresh**:
+  - Added `refreshPanelVScroll` and wired it into **Bot** sub-tab list refreshes (**Triggers & Timers**, **Commands & Voice**, **Queues & Variables**, and **Actions & Sub-Actions**) and the **Declare Variable** drawer toggle so adding or deleting items immediately resizes the upper section card and repositions lower cards without overlapping or requiring a window resize.
+
+---
+
 ## v0.4.1 — 2026-12-01
 
 ### Added

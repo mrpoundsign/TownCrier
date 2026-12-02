@@ -2400,3 +2400,189 @@ func TestBotTabVoiceCommandWakeBadgeCompact(t *testing.T) {
 	require.Contains(t, row1, "Always Listens")
 	require.NotContains(t, row1, "Requires Wake Word")
 }
+
+func findStackedSectionCards(root fyne.CanvasObject, upperTitle string) (upper *SectionCard, lowerWrap fyne.CanvasObject) {
+	var walk func(obj fyne.CanvasObject) bool
+	walk = func(obj fyne.CanvasObject) bool {
+		if obj == nil {
+			return false
+		}
+		switch x := obj.(type) {
+		case *fyne.Container:
+			if len(x.Objects) >= 2 {
+				if card, ok := x.Objects[0].(*SectionCard); ok && card.Title == upperTitle {
+					upper = card
+					lowerWrap = x.Objects[1]
+					return true
+				}
+			}
+			if slices.ContainsFunc(x.Objects, walk) {
+				return true
+			}
+		case *container.Scroll:
+			return walk(x.Content)
+		case *SectionCard:
+			return walk(x.Content)
+		case *container.ThemeOverride:
+			return walk(x.Content)
+		}
+		return false
+	}
+	walk(root)
+	return upper, lowerWrap
+}
+
+func TestBotTabViewStackedCardLayoutRefreshesWithoutWindowResize(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-1", Name: "Announce", Enabled: true},
+	}
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{ID: "tr-1", Name: "Enhance", Enabled: true, Source: "platform_event", Platform: "twitch", EventKind: "channel_point", RewardFilter: "Enhance!", ActionID: "act-1"},
+		{ID: "tr-2", Name: "Dishance!", Enabled: true, Source: "platform_event", Platform: "twitch", EventKind: "channel_point", RewardFilter: "Dishance!", ActionID: "act-1"},
+	}
+	cfg.Bot.Timers = []config.BotTimerDef{
+		{ID: "tm-1", Name: "Discord", Enabled: true, IntervalSeconds: 600, MinChatLines: 10, LiveOnly: true, ActionID: "act-1"},
+	}
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{ID: "cmd-1", Name: "Hello", Enabled: true, Trigger: "!hello", MatchMode: "prefix", ActionID: "act-1"},
+	}
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-1", Name: "Wave", Enabled: true, Phrase: "wave", MatchMode: "contains", ActionID: "act-1"},
+	}
+	cfg.Bot.Queues = []config.BotQueueDef{
+		{ID: "default", Name: "Default", Blocking: true},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("Bot Tab Stacked Card Layout Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	obj := view.Build()
+	tabs, ok := obj.(*container.AppTabs)
+	require.True(t, ok)
+
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(1100, 900))
+	win.Show()
+
+	// 1. Triggers & Timers: adding/deleting triggers must grow/shrink Event Triggers card and shift Interval Timers without overlap.
+	fyne.DoAndWait(func() {
+		tabs.SelectIndex(2)
+		win.Canvas().Refresh(tabs)
+	})
+
+	trigsCard, timersWrap := findStackedSectionCards(tabs.Items[2].Content, "Event Triggers")
+	require.NotNil(t, trigsCard)
+	require.NotNil(t, timersWrap)
+
+	initialTrigH := trigsCard.Size().Height
+	initialTimerY := timersWrap.Position().Y
+	require.GreaterOrEqual(t, initialTimerY, trigsCard.Position().Y+initialTrigH)
+
+	fyne.DoAndWait(func() {
+		require.NoError(t, view.updateBotConfig(func(b *config.BotAutomationConfig) {
+			b.Triggers = append(b.Triggers, config.BotTriggerDef{
+				ID:        "tr-3",
+				Name:      "Third Trigger",
+				Enabled:   true,
+				Source:    "platform_event",
+				Platform:  "twitch",
+				EventKind: "follow",
+				ActionID:  "act-1",
+			})
+		}))
+	})
+
+	expandedTrigH := trigsCard.Size().Height
+	expandedTimerY := timersWrap.Position().Y
+	require.Greater(t, expandedTrigH, initialTrigH, "Event Triggers card height should grow after adding a trigger without resizing the window")
+	require.GreaterOrEqual(t, expandedTrigH, trigsCard.MinSize().Height)
+	require.GreaterOrEqual(t, expandedTimerY, trigsCard.Position().Y+expandedTrigH, "Interval Timers card must shift below expanded Event Triggers card with zero overlap")
+	require.Greater(t, expandedTimerY, initialTimerY)
+
+	// Delete 2 triggers and verify the card shrinks and Interval Timers shifts back up cleanly.
+	fyne.DoAndWait(func() {
+		require.NoError(t, view.updateBotConfig(func(b *config.BotAutomationConfig) {
+			b.Triggers = b.Triggers[:1]
+		}))
+	})
+
+	shrunkTrigH := trigsCard.Size().Height
+	shrunkTimerY := timersWrap.Position().Y
+	require.Less(t, shrunkTrigH, initialTrigH, "Event Triggers card height should shrink after deleting triggers")
+	require.Less(t, shrunkTimerY, initialTimerY, "Interval Timers card should shift back up after deleting triggers")
+	require.GreaterOrEqual(t, shrunkTimerY, trigsCard.Position().Y+shrunkTrigH)
+
+	// 2. Commands & Voice: adding a chat command must grow Chat Commands card and shift Whisper Voice Commands down.
+	fyne.DoAndWait(func() {
+		tabs.SelectIndex(0)
+		win.Canvas().Refresh(tabs)
+	})
+
+	cmdsCard, voiceWrap := findStackedSectionCards(tabs.Items[0].Content, "Chat Commands")
+	require.NotNil(t, cmdsCard)
+	require.NotNil(t, voiceWrap)
+
+	initialCmdH := cmdsCard.Size().Height
+	initialVoiceY := voiceWrap.Position().Y
+	require.GreaterOrEqual(t, initialVoiceY, cmdsCard.Position().Y+initialCmdH)
+
+	fyne.DoAndWait(func() {
+		require.NoError(t, view.updateBotConfig(func(b *config.BotAutomationConfig) {
+			b.Commands = append(b.Commands, config.BotCommandDef{
+				ID:        "cmd-2",
+				Name:      "Discord",
+				Enabled:   true,
+				Trigger:   "!discord",
+				MatchMode: "exact",
+				ActionID:  "act-1",
+			})
+		}))
+	})
+
+	expandedCmdH := cmdsCard.Size().Height
+	expandedVoiceY := voiceWrap.Position().Y
+	require.Greater(t, expandedCmdH, initialCmdH)
+	require.GreaterOrEqual(t, expandedCmdH, cmdsCard.MinSize().Height)
+	require.GreaterOrEqual(t, expandedVoiceY, cmdsCard.Position().Y+expandedCmdH)
+	require.Greater(t, expandedVoiceY, initialVoiceY)
+
+	// 3. Queues & Variables: adding an execution queue must grow Execution Queues card and shift Declared Variables down.
+	fyne.DoAndWait(func() {
+		tabs.SelectIndex(3)
+		win.Canvas().Refresh(tabs)
+	})
+
+	queuesCard, varsWrap := findStackedSectionCards(tabs.Items[3].Content, "Execution Queues")
+	require.NotNil(t, queuesCard)
+	require.NotNil(t, varsWrap)
+
+	initialQueuesH := queuesCard.Size().Height
+	initialVarsY := varsWrap.Position().Y
+	require.GreaterOrEqual(t, initialVarsY, queuesCard.Position().Y+initialQueuesH)
+
+	fyne.DoAndWait(func() {
+		require.NoError(t, view.updateBotConfig(func(b *config.BotAutomationConfig) {
+			b.Queues = append(b.Queues, config.BotQueueDef{
+				ID:       "q-extra",
+				Name:     "Extra Queue",
+				Blocking: false,
+			})
+		}))
+	})
+
+	expandedQueuesH := queuesCard.Size().Height
+	expandedVarsY := varsWrap.Position().Y
+	require.Greater(t, expandedQueuesH, initialQueuesH)
+	require.GreaterOrEqual(t, expandedQueuesH, queuesCard.MinSize().Height)
+	require.GreaterOrEqual(t, expandedVarsY, queuesCard.Position().Y+expandedQueuesH)
+	require.Greater(t, expandedVarsY, initialVarsY)
+}
