@@ -1,0 +1,280 @@
+package ui
+
+import (
+	"image/color"
+	"testing"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/test"
+	"github.com/stretchr/testify/require"
+
+	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/internal/ws"
+	"github.com/mrpoundsign/TownCrier/pkg/audio"
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/secrets"
+)
+
+func newIsolatedOverlaySettingsView(t *testing.T, cfg *config.Config) (*SettingsView, *app.Session) {
+	t.Helper()
+	fyneApp := test.NewApp()
+	t.Cleanup(fyneApp.Quit)
+
+	win := fyneApp.NewWindow("Overlay Settings Test")
+	t.Cleanup(win.Close)
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
+
+	view := NewSettingsView(win, cfg, nil, nil)
+	view.SetSession(sess)
+	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
+		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil
+	})
+	view.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
+		return []audio.DeviceInfo{{ID: "mic1", Name: "Mock Mic", IsDefault: true}}, nil
+	})
+	require.NotNil(t, view.Build())
+	return view, sess
+}
+
+func TestOverlayColorFieldHexAndOpacity(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	parsed, ok := parseHexColor("#38BDF8")
+	require.True(t, ok)
+	require.Equal(t, color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}, parsed)
+	require.Equal(t, "#38bdf8", formatHexColor(parsed))
+
+	_, bad := parseHexColor("not-a-color")
+	require.False(t, bad)
+
+	changed := 0
+	cf := newOverlayColorField(nil, "Accent", "#38bdf8", true, 80, func() {
+		changed++
+	})
+	require.Equal(t, "#38bdf8", cf.ColorHex())
+	require.Equal(t, 80, cf.Opacity())
+
+	cf.hexEntry.SetText("#34d399")
+	require.Equal(t, "#34d399", cf.ColorHex())
+	require.GreaterOrEqual(t, changed, 1)
+
+	cf.slider.SetValue(45)
+	require.Equal(t, 45, cf.Opacity())
+
+	cf.SetColorHex("#ff00aa")
+	cf.SetOpacity(25)
+	require.Equal(t, "#ff00aa", cf.ColorHex())
+	require.Equal(t, 25, cf.Opacity())
+}
+
+func TestOBSPanelSectionsAndOptInDesignerToggle(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.WebSocket.TTSOverlayEnabled = true
+	cfg.WebSocket.ChatOverlayEnabled = true
+	cfg.WebSocket.SubtitlesOverlayEnabled = true
+
+	view, sess := newIsolatedOverlaySettingsView(t, cfg)
+	require.NotNil(t, view.obsPanel)
+
+	labels := make([]string, 0, len(view.obsPanel.sections))
+	for _, sec := range view.obsPanel.sections {
+		labels = append(labels, sec.Label)
+	}
+	require.Equal(t, []string{
+		"Core Overlays",
+		"Canvas Layout",
+		"Chat & TTS Style",
+		"Subtitles Style",
+		"Plugin Styles",
+		"Subtitles & Plugins",
+		"Stream Deck & API",
+	}, labels)
+
+	// Plugin Styles is hidden when no plugin widgets are running.
+	require.False(t, view.overlayPluginEd.Card().Visible())
+
+	// Opt-in legacy web designer defaults to false and hides its URL section.
+	require.NotNil(t, view.wsOverlayDesignerCheck)
+	require.False(t, view.wsOverlayDesignerCheck.Checked)
+	require.False(t, view.wsOverlayDesignerSection.Visible())
+
+	view.wsOverlayDesignerCheck.SetChecked(true)
+	require.True(t, sess.Config().WebSocket.OverlayDesignerEnabled)
+	require.True(t, view.wsOverlayDesignerSection.Visible())
+	require.True(t, sess.WSServer().IsOverlayDesignerEnabled())
+
+	view.wsOverlayDesignerCheck.SetChecked(false)
+	require.False(t, sess.Config().WebSocket.OverlayDesignerEnabled)
+	require.False(t, view.wsOverlayDesignerSection.Visible())
+	require.False(t, sess.WSServer().IsOverlayDesignerEnabled())
+}
+
+func TestChatTTSStyleEditorPersistAndReset(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	view, sess := newIsolatedOverlaySettingsView(t, cfg)
+
+	ed := view.overlayChatTTSEd
+	require.NotNil(t, ed)
+
+	ed.bgColor.SetColorHex("#112233")
+	ed.bgColor.SetOpacity(55)
+	ed.showPlatformTag.SetChecked(false)
+	ed.fontScaleSlider.SetValue(125)
+	ed.cardRadiusSlider.SetValue(16)
+
+	st := ed.readState()
+	ed.persist(st.GenerateCSS(), st.MarshalJSONString(), "", false)
+
+	gotCfg := sess.Config()
+	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, "--bg: rgba(17, 34, 51, 0.55);")
+	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, ".plat, .badge { display: none !important; }")
+	require.Contains(t, gotCfg.WebSocket.OverlayStyleJSON, `"fontScale":125`)
+
+	ed.resetToDefault()
+	gotReset := sess.Config()
+	require.Empty(t, gotReset.WebSocket.OverlayCustomCSS)
+	require.Empty(t, gotReset.WebSocket.OverlayStyleJSON)
+	require.Equal(t, "#0f172a", ed.bgColor.ColorHex())
+	require.True(t, ed.showPlatformTag.Checked)
+}
+
+func TestSubtitlesStyleEditorPersistAndReset(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.VoiceSubtitles.Enabled = true
+	view, sess := newIsolatedOverlaySettingsView(t, cfg)
+
+	ed := view.overlaySubtitlesEd
+	require.NotNil(t, ed)
+
+	ed.bgColor.SetColorHex("#102030")
+	ed.textOutlineCheck.SetChecked(true)
+	ed.outlineColor.SetColorHex("#ff0000")
+	ed.outlineWidthSld.SetValue(3.0)
+	ed.textAlignSel.SetSelected("Center")
+	ed.overflowModeSel.SetSelected("Strict Box (Contain & Scroll)")
+	ed.partialModeSel.SetSelected("Blocks (Animated)")
+
+	st := ed.readState()
+	ed.persist(st.GenerateCSS(), st.MarshalJSONString(), "", false)
+
+	gotCfg := sess.Config()
+	require.Contains(t, gotCfg.VoiceSubtitles.OverlayCustomCSS, "--sub-text-align: center;")
+	require.Contains(t, gotCfg.VoiceSubtitles.OverlayCustomCSS, "--sub-overflow: hidden;")
+	require.Contains(t, gotCfg.VoiceSubtitles.OverlayCustomCSS, ".lang-text { text-shadow:")
+	require.Equal(t, config.SubtitlePartialModeBlocks, gotCfg.VoiceSubtitles.EffectivePartialMode())
+
+	ed.resetToDefault()
+	gotReset := sess.Config()
+	require.Empty(t, gotReset.VoiceSubtitles.OverlayCustomCSS)
+	require.Empty(t, gotReset.VoiceSubtitles.OverlayStyleJSON)
+	require.Equal(t, config.SubtitlePartialModeItalic, gotReset.VoiceSubtitles.EffectivePartialMode())
+}
+
+func TestOverlayCanvasEditorLayoutDragAlignZOrderAndReset(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.WebSocket.TTSOverlayEnabled = true
+	cfg.WebSocket.ChatOverlayEnabled = true
+	cfg.WebSocket.SubtitlesOverlayEnabled = true
+
+	view, sess := newIsolatedOverlaySettingsView(t, cfg)
+	ed := view.overlayCanvasEd
+	require.NotNil(t, ed)
+
+	// 1. Resolution preset updates config and Core Overlays selector
+	ed.resSelect.SetSelected("1280×720 (720p)")
+	require.Equal(t, 1280, sess.Config().WebSocket.UnifiedOverlayWidth)
+	require.Equal(t, 720, sess.Config().WebSocket.UnifiedOverlayHeight)
+	require.Equal(t, "1280×720 (720p)", view.wsUnifiedResSelect.Selected)
+
+	// 2. Z-order reorder (subtitles starts at top Z=3 -> move down swaps with chat Z=2)
+	orderedBefore := ed.enabledSortedDescending()
+	require.Len(t, orderedBefore, 3)
+	topKey := orderedBefore[0].key
+	ed.moveLayer(topKey, +1)
+	orderedAfter := ed.enabledSortedDescending()
+	require.Equal(t, topKey, orderedAfter[1].key)
+
+	// 3. Stage drag-move commits updated coordinates
+	stage := ed.stage
+	stage.Resize(fyne.NewSize(680, 400))
+	pos, sz := stage.stageMetrics(stage.Size())
+	ttsRect := ed.layoutMap["tts"]
+	hitPos := fyne.NewPos(
+		pos.X+float32((ttsRect.X+ttsRect.W/2)/100)*sz.Width,
+		pos.Y+float32((ttsRect.Y+ttsRect.H/2)/100)*sz.Height,
+	)
+	stage.Dragged(&fyne.DragEvent{
+		Position: hitPos,
+		Dragged:  fyne.Delta{DX: 40, DY: 20},
+	})
+	stage.DragEnd()
+	require.Greater(t, ed.layoutMap["tts"].X, ttsRect.X)
+
+	// 4. Reset restores 1920x1080 and clears UnifiedLayoutJSON
+	ed.resetToDefaults()
+	require.Equal(t, 1920, sess.Config().WebSocket.UnifiedOverlayWidth)
+	require.Equal(t, 1080, sess.Config().WebSocket.UnifiedOverlayHeight)
+	require.Empty(t, sess.Config().WebSocket.UnifiedLayoutJSON)
+}
+
+func TestPluginOverlayStyleEditorPersistAndReset(t *testing.T) {
+	cfg := config.DefaultConfig()
+	view, sess := newIsolatedOverlaySettingsView(t, cfg)
+
+	ed := view.overlayPluginEd
+	require.NotNil(t, ed)
+
+	// Simulate an active plugin overlay widget
+	minVal := 10.0
+	maxVal := 100.0
+	stepVal := 5.0
+	ed.widgets = []ws.PluginOverlayWidget{
+		{
+			Key:               "plugin:com.example.dj:now_playing",
+			PluginUUID:        "com.example.dj",
+			PluginName:        "CrowdDJ",
+			WidgetID:          "now_playing",
+			Name:              "Now Playing",
+			SupportsHostTheme: true,
+			AllowCustomCSS:    true,
+			StyleSchema: []ws.PluginOverlayWidgetField{
+				{Key: "accent_color", Label: "Accent Color", Type: "color", Default: "#38bdf8"},
+				{Key: "card_opacity", Label: "Card Opacity", Type: "number", Default: 80.0, Min: &minVal, Max: &maxVal, Step: &stepVal},
+				{Key: "show_art", Label: "Show Album Art", Type: "bool", Default: true},
+			},
+		},
+	}
+	ed.selectedKey = ed.widgets[0].Key
+	ed.card.Show()
+	ed.rebuildSelectedForm()
+
+	ed.activeState.Values["accent_color"] = "#34d399"
+	ed.activeState.UseHostTheme = true
+	ed.activeState.HideCardBorders = true
+	ed.activeState.CustomCSS = ".card { opacity: 0.9; }"
+	ed.persist("com.example.dj", "now_playing", ed.activeState, "", false)
+
+	saved := sess.GetPluginOverlayStyle("com.example.dj", "now_playing")
+	require.Equal(t, "#34d399", saved.Values["accent_color"])
+	require.True(t, saved.UseHostTheme)
+	require.True(t, saved.HideCardBorders)
+	require.Equal(t, ".card { opacity: 0.9; }", saved.CustomCSS)
+
+	ed.resetSelectedToDefault()
+	resetSaved := sess.GetPluginOverlayStyle("com.example.dj", "now_playing")
+	require.Equal(t, "#38bdf8", resetSaved.Values["accent_color"])
+	require.False(t, resetSaved.UseHostTheme)
+	require.False(t, resetSaved.HideCardBorders)
+	require.Empty(t, resetSaved.CustomCSS)
+}

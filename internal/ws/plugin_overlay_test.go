@@ -214,8 +214,14 @@ func TestPluginOverlayWidgetsReplayStateStyleDesignerAndSDK(t *testing.T) {
 
 	base := "http://" + srv.Addr()
 
-	// 1. /overlay, /overlay/designer, and /overlay/assets/sdk.js are available.
-	for _, route := range []string{"/overlay", "/overlay/designer", "/overlay/assets/sdk.js"} {
+	// 1. /overlay, /overlay/preview, and /overlay/assets/sdk.js are available; /overlay/designer requires opt-in.
+	desDisabledResp, err := http.Get(base + "/overlay/designer")
+	require.NoError(t, err)
+	_ = desDisabledResp.Body.Close()
+	require.Equal(t, http.StatusNotFound, desDisabledResp.StatusCode)
+
+	srv.SetOverlayDesignerEnabled(true)
+	for _, route := range []string{"/overlay", "/overlay/preview", "/overlay/designer", "/overlay/assets/sdk.js"} {
 		resp, err := http.Get(base + route)
 		require.NoError(t, err)
 		body, _ := io.ReadAll(resp.Body)
@@ -226,6 +232,9 @@ func TestPluginOverlayWidgetsReplayStateStyleDesignerAndSDK(t *testing.T) {
 			require.Contains(t, string(body), "TownCrierOverlay")
 		case "/overlay":
 			require.Contains(t, string(body), "plugin-widget-frame")
+		case "/overlay/preview":
+			require.Contains(t, string(body), "unifiedPreviewFrame")
+			require.Contains(t, string(body), `data-bg="checker"`)
 		case "/overlay/designer":
 			require.Contains(t, string(body), "controlsPluginWidget")
 			require.Contains(t, string(body), "pluginPreviewFrame")

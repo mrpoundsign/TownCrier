@@ -272,7 +272,9 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, ": connected\n\n")
+	if _, err := fmt.Fprintf(w, ": connected\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
 
 	evCh := make(chan OverlayStreamEvent, 64)
@@ -286,15 +288,21 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 			continue
 		}
 		if cachedEv.EventName != "" {
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", cachedEv.EventName, raw)
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", cachedEv.EventName, raw); err != nil {
+				return
+			}
 		} else {
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+				return
+			}
 		}
 	}
 	if widgetFilter != "" {
 		initStyle := s.resolvePluginWidgetStyle(pluginUUID, widgetFilter)
 		if rawStyle, err := json.Marshal(initStyle); err == nil {
-			_, _ = fmt.Fprintf(w, "event: style\ndata: %s\n\n", rawStyle)
+			if _, err := fmt.Fprintf(w, "event: style\ndata: %s\n\n", rawStyle); err != nil {
+				return
+			}
 		}
 	}
 	flusher.Flush()
@@ -311,11 +319,15 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 		case <-stopCh:
 			return
 		case <-keepAlive.C:
-			_, _ = fmt.Fprintf(w, ": ping\n\n")
+			if _, err := fmt.Fprintf(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		case ev := <-evCh:
 			if ev.Kind == "reload" {
-				_, _ = fmt.Fprintf(w, "event: reload\ndata: {}\n\n")
+				if _, err := fmt.Fprintf(w, "event: reload\ndata: {}\n\n"); err != nil {
+					return
+				}
 				flusher.Flush()
 				continue
 			}
@@ -330,7 +342,9 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 					HostTheme:  maps.Clone(ev.PluginStyle.HostTheme),
 				}
 				if raw, err := json.Marshal(payload); err == nil {
-					_, _ = fmt.Fprintf(w, "event: style\ndata: %s\n\n", raw)
+					if _, err := fmt.Fprintf(w, "event: style\ndata: %s\n\n", raw); err != nil {
+						return
+					}
 					flusher.Flush()
 				}
 				continue
@@ -344,9 +358,13 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 			}
 			eventName := strings.TrimSpace(ev.Plugin.EventName)
 			if eventName != "" {
-				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, raw)
+				if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, raw); err != nil {
+					return
+				}
 			} else {
-				_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+				if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+					return
+				}
 			}
 			flusher.Flush()
 		}

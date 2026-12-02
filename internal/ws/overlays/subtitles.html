@@ -732,7 +732,7 @@
 
   function loadSnapshot() {
     const url = '/api/overlay/subtitles' + (token ? '?token=' + encodeURIComponent(token) + '&' : '?') + '_ts=' + Date.now();
-    fetch(url, { cache: 'no-store' })
+    return fetch(url, { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
         if (snap && snap.overlay_rev) {
@@ -768,9 +768,37 @@
   }
 
   let sseDisconnected = false;
+  let subES = null;
+  let subReconnectTimer = null;
+  let pageUnloading = false;
+
+  function closeSSE() {
+    pageUnloading = true;
+    if (subReconnectTimer) {
+      clearTimeout(subReconnectTimer);
+      subReconnectTimer = null;
+    }
+    if (subES) {
+      try { subES.close(); } catch (_) {}
+      subES = null;
+    }
+  }
+  window.addEventListener('beforeunload', closeSSE);
+  window.addEventListener('pagehide', closeSSE);
+
   function connectSSE() {
+    if (pageUnloading) return;
+    if (subReconnectTimer) {
+      clearTimeout(subReconnectTimer);
+      subReconnectTimer = null;
+    }
+    if (subES) {
+      try { subES.close(); } catch (_) {}
+      subES = null;
+    }
     const url = '/api/overlay/subtitles/stream' + (token ? '?token=' + encodeURIComponent(token) : '');
     const es = new EventSource(url);
+    subES = es;
     es.onopen = function() {
       if (sseDisconnected) {
         sseDisconnected = false;
@@ -803,13 +831,17 @@
     };
     es.onerror = function() {
       sseDisconnected = true;
-      es.close();
-      setTimeout(connectSSE, 2000);
+      if (subES === es) {
+        subES = null;
+      }
+      try { es.close(); } catch (_) {}
+      if (!pageUnloading && !subReconnectTimer) {
+        subReconnectTimer = setTimeout(connectSSE, 2000);
+      }
     };
   }
 
-  loadSnapshot();
-  connectSSE();
+  loadSnapshot().then(connectSSE, connectSSE);
 })();
 </script>
 </body>

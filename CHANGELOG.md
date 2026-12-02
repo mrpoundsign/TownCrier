@@ -7,6 +7,10 @@
   - Implemented pure-Go style-vector linear interpolation (`pkg/tts/blend.go`) supporting both **Kokoro-82M** (via a lightweight streaming ONNX `EXTERNAL`-data wrapper updating `n_speakers` paired with `voices.blended.bin`, without duplicating or modifying upstream `model*.onnx`/`voices.bin`) and **Supertonic INT8** (dynamic `voice.blended.bin`), with `blends.manifest.json` cache invalidation and automatic cleanup when no blends remain.
   - Added **Settings → Text-to-Speech → Voice Blender** (`internal/ui/voice_blender.go`) with model family selection, Voice A/B pickers, `Swap A ⇄ B`, blend ratio slider, live sample & speed preview (`SynthesizeBlendPreview`), custom name & gender tagging, and Saved Custom Voices management (**Play**, **Edit**, and **Delete** with assignment checks).
   - Integrated custom blended voices across `config.TTSConfig.CustomBlends`, the **Custom Blends** voice picker group, global/viewer/platform/alert/bot voice assignments, Permitted Chatter Voices, Smart Gender auto-voices (`pkg/chat/gender.go`), and Settings Search.
+- **Native OBS Overlay Layout & Style Editors + Live Browser Preview (`/overlay/preview`)**:
+  - Moved OBS Unified Canvas layout and visual style configuration into native Fyne sections inside **Settings → OBS & Overlays** (**Canvas Layout**, **Chat & TTS Style**, **Subtitles Style**, and auto-hiding **Plugin Styles**), backed by a shared pure-Go CSS & layout engine (`internal/ws/overlay_style.go`), an interactive drag/resize/snap-grid canvas stage (`internal/ui/overlay_canvas_editor.go`), native color/opacity pickers (`internal/ui/overlay_color_picker.go`), and schema-driven style editors (`internal/ui/overlay_style_editors.go`).
+  - Added a maximized, Unified-Canvas-only live browser preview at `/overlay/preview` (`internal/ws/overlays/preview.html`) with `localStorage`-persisted **Checkerboard / Dark / Light** background switching and `/overlay?preview=1` sample data for Now Speaking, Live Chat (with emotes, cheermotes, and translations), Voice Subtitles, and plugin widgets.
+  - Gated the legacy web overlay designer (`/overlay/designer`) behind an opt-in `WebSocketConfig.OverlayDesignerEnabled` toggle (disabled by default, returning `404` unless enabled under **Core Overlays**), and relabeled the standalone Now-Speaking position selector (`Standalone Anchor`) with live reload broadcasting.
 
 ### Changed
 - **Voice Picker & Permitted Voices Gender Pills, Search, and Filtering**:
@@ -23,6 +27,9 @@
   - Removed `"run_immediately": true` from dynamic Bot Action calls in the PoundControl Wasm plugin (`integrations/poundcontrol-wasm/main.go`) so actions dispatch onto their configured queue instead of blocking the HTTP response and hitting the 5s Wasm timeout.
   - Added `Engine.RunActionAsync` (`internal/bot/engine.go`) and wired `POST /api/bot/run` (`Session.RunExternalBotAction`) and plugin RPC `OnRunBotAction` (`internal/app/session.go`) to dispatch asynchronously—routing `run_immediately: true` onto the built-in non-blocking `"concurrent"` queue so callers return immediately while preserving Panic Mute (`ClearQueues`) and shutdown cancellation.
   - Added disconnected-OBS logging in `execOBSSubAction` (`internal/bot/subactions.go`) when an OBS sub-action is skipped because OBS is not connected.
+- **Unified Overlay Now-Speaking Display & Preview Reload Hangs**:
+  - Fixed `/overlay` (`internal/ws/overlays/unified.html`) checking nonexistent `se.started` / `se.spokenText` protobuf fields instead of `se.finished` / `se.text`, restoring live Now-Speaking cards and `msg.state` hydration on the Unified Canvas.
+  - Eliminated `/overlay/preview` reload hangs caused by HTTP/1.1 6-connection-per-origin exhaustion by removing `preview.html`'s duplicate `EventSource` (relaying canvas size and sync status via `postMessage`), closing all SSE/WebSocket connections on `beforeunload`/`pagehide` across overlays and `sdk.js`, deduplicating live `/overlay` reload/style events onto `/api/overlay/stream`, and returning immediately on Go SSE write errors (`internal/ws/overlay.go`, `internal/ws/overlay_subtitles.go`, `internal/ws/plugin_overlay.go`).
 
 ---
 

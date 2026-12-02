@@ -342,6 +342,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	initCtrlOn, initTTSOverlayOn, initChatOverlayOn, _ := cfgClone.EffectiveWebSocketFeatures()
 	s.wsServer.SetFeatures(initCtrlOn, initTTSOverlayOn, initChatOverlayOn)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfgClone.EffectiveSubtitlesOverlayEnabled())
+	s.wsServer.SetOverlayDesignerEnabled(cfgClone.WebSocket.OverlayDesignerEnabled)
 
 	pluginBaseDir := ""
 	pluginKVPath := ":memory:"
@@ -2084,6 +2085,7 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 	authToken := s.WebSocketAuthToken()
 	s.wsServer.SetFeatures(controlOn, ttsOverlayOn, chatOverlayOn)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfg.EffectiveSubtitlesOverlayEnabled())
+	s.wsServer.SetOverlayDesignerEnabled(cfg.WebSocket.OverlayDesignerEnabled)
 	s.wsServer.SetAuthToken(authToken)
 	if !anyOn {
 		if s.wsServer.IsRunning() {

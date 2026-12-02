@@ -134,7 +134,9 @@ func (s *Server) handleAPIOverlaySubtitlesStream(w http.ResponseWriter, r *http.
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, ": connected\n\n")
+	if _, err := fmt.Fprintf(w, ": connected\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
 
 	evCh := make(chan SubtitleEvent, 64)
@@ -156,7 +158,9 @@ func (s *Server) handleAPIOverlaySubtitlesStream(w http.ResponseWriter, r *http.
 			if !s.IsSubtitlesOverlayEnabled() {
 				return
 			}
-			_, _ = fmt.Fprintf(w, ": ping\n\n")
+			if _, err := fmt.Fprintf(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		case ev := <-evCh:
 			if !s.IsSubtitlesOverlayEnabled() {
@@ -166,7 +170,9 @@ func (s *Server) handleAPIOverlaySubtitlesStream(w http.ResponseWriter, r *http.
 			if err != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}

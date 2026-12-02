@@ -352,6 +352,7 @@ type WebSocketConfig struct {
 	UnifiedLayoutJSON       string                        `json:"unified_layout_json,omitempty"`       // Unified OBS Canvas per-widget positions/sizes JSON
 	OverlayCustomCSS        string                        `json:"overlay_custom_css,omitempty"`        // Custom CSS applied to OBS overlays
 	OverlayStyleJSON        string                        `json:"overlay_style_json,omitempty"`        // Visual style designer state JSON
+	OverlayDesignerEnabled  bool                          `json:"overlay_designer_enabled,omitempty"`  // Opt-in legacy web Overlay Style Designer (/overlay/designer)
 	PluginOverlayStyles     map[string]PluginOverlayStyle `json:"plugin_overlay_styles,omitempty"`     // Per-plugin-widget styles keyed by "<plugin_uuid>:<widget_id>"
 	Host                    string                        `json:"host"`
 	OverlayHost             string                        `json:"overlay_host,omitempty"` // Preferred host/IP for generated OBS overlay URLs (empty = auto)

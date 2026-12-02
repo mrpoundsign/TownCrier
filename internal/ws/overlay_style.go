@@ -1,0 +1,622 @@
+package ws
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
+
+// ChatTTSOverlayStyle holds the visual style configuration for OBS Chat & Now-Speaking overlays.
+// JSON tags match the legacy /overlay/designer schema for backwards compatibility with config.json.
+type ChatTTSOverlayStyle struct {
+	BgColor            string  `json:"bgColor"`
+	BgOpacity          float64 `json:"bgOpacity"`
+	PaidBgColor        string  `json:"paidBgColor"`
+	PaidBgOpacity      float64 `json:"paidBgOpacity"`
+	BorderColor        string  `json:"borderColor"`
+	NameColor          string  `json:"nameColor"`
+	TextColor          string  `json:"textColor"`
+	TransColor         string  `json:"transColor"`
+	ShowPlatformTag    bool    `json:"showPlatformTag"`
+	PlatformNameColors bool    `json:"platformNameColors"`
+	ShowStatusIcon     bool    `json:"showStatusIcon"`
+	ShowOriginalTrans  bool    `json:"showOriginalTrans"`
+	ShowVoicePill      bool    `json:"showVoicePill"`
+	ShowCardBorders    bool    `json:"showCardBorders"`
+	FontScale          float64 `json:"fontScale"`
+	CardRadius         float64 `json:"cardRadius"`
+}
+
+// DefaultChatTTSOverlayStyle returns the default Obsidian Slate style for Chat & Now-Speaking overlays.
+func DefaultChatTTSOverlayStyle() ChatTTSOverlayStyle {
+	return ChatTTSOverlayStyle{
+		BgColor:            "#0f172a",
+		BgOpacity:          86,
+		PaidBgColor:        "#1e293b",
+		PaidBgOpacity:      94,
+		BorderColor:        "#38bdf8",
+		NameColor:          "#38bdf8",
+		TextColor:          "#f8fafc",
+		TransColor:         "#bae6fd",
+		ShowPlatformTag:    true,
+		PlatformNameColors: false,
+		ShowStatusIcon:     true,
+		ShowOriginalTrans:  true,
+		ShowVoicePill:      true,
+		ShowCardBorders:    true,
+		FontScale:          100,
+		CardRadius:         10,
+	}
+}
+
+// ParseChatTTSOverlayStyle parses saved StyleJSON over defaults and normalizes ranges.
+func ParseChatTTSOverlayStyle(styleJSON string) ChatTTSOverlayStyle {
+	st := DefaultChatTTSOverlayStyle()
+	if trimmed := strings.TrimSpace(styleJSON); trimmed != "" {
+		_ = json.Unmarshal([]byte(trimmed), &st)
+	}
+	st.BgColor = normalizeHexOrDefault(st.BgColor, "#0f172a")
+	st.PaidBgColor = normalizeHexOrDefault(st.PaidBgColor, "#1e293b")
+	st.BorderColor = normalizeHexOrDefault(st.BorderColor, "#38bdf8")
+	st.NameColor = normalizeHexOrDefault(st.NameColor, "#38bdf8")
+	st.TextColor = normalizeHexOrDefault(st.TextColor, "#f8fafc")
+	st.TransColor = normalizeHexOrDefault(st.TransColor, "#bae6fd")
+	st.BgOpacity = clampFloat(st.BgOpacity, 0, 100)
+	st.PaidBgOpacity = clampFloat(st.PaidBgOpacity, 0, 100)
+	if st.FontScale <= 0 {
+		st.FontScale = 100
+	} else {
+		st.FontScale = clampFloat(st.FontScale, 70, 200)
+	}
+	st.CardRadius = clampFloat(st.CardRadius, 0, 24)
+	return st
+}
+
+// MarshalJSONString serializes the Chat & Now-Speaking overlay style to JSON.
+func (s ChatTTSOverlayStyle) MarshalJSONString() string {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+// GenerateCSS produces the OBS Browser Source CSS for Chat & Now-Speaking overlays.
+func (s ChatTTSOverlayStyle) GenerateCSS() string {
+	bgRow := hexToRGBA(s.BgColor, s.BgOpacity)
+	bgPaid := hexToRGBA(s.PaidBgColor, s.PaidBgOpacity)
+	borderAlpha := 0.0
+	paidBorderAlpha := 0.0
+	if s.ShowCardBorders {
+		borderAlpha = 65
+		paidBorderAlpha = 85
+	}
+	lines := []string{
+		":root, .preview-scope {",
+		"  --bg: " + bgRow + ";",
+		"  --bg-row: " + bgRow + ";",
+		"  --bg-paid: " + bgPaid + ";",
+		"  --border: " + hexToRGBA(s.BorderColor, borderAlpha) + ";",
+		"  --border-row: " + hexToRGBA(s.BorderColor, borderAlpha) + ";",
+		"  --border-paid: " + hexToRGBA(s.BorderColor, paidBorderAlpha) + ";",
+		"  --accent: " + s.NameColor + ";",
+		"  --text: " + s.TextColor + ";",
+		"  --trans-color: " + s.TransColor + ";",
+		fmt.Sprintf("  --font-scale: %.2f;", s.FontScale/100.0),
+		fmt.Sprintf("  --card-radius: %dpx;", int(math.Round(s.CardRadius))),
+		"}",
+	}
+	if !s.ShowPlatformTag {
+		lines = append(lines, ".plat, .badge { display: none !important; }")
+	}
+	if s.PlatformNameColors {
+		lines = append(lines,
+			".user.twitch, .speaker.twitch { color: #B983FF !important; }",
+			".user.youtube, .speaker.youtube { color: #FF4D6D !important; }",
+			".user.kick, .speaker.kick { color: #53FC18 !important; }",
+			".user.tiktok, .speaker.tiktok { color: #00F2FE !important; }",
+		)
+	}
+	if !s.ShowStatusIcon {
+		lines = append(lines, ".status { display: none !important; }")
+	}
+	if !s.ShowOriginalTrans {
+		lines = append(lines, ".trans { display: none !important; }")
+	}
+	if !s.ShowVoicePill {
+		lines = append(lines, ".voice-pill { display: none !important; }")
+	}
+	if !s.ShowCardBorders {
+		lines = append(lines,
+			".msg, .msg.paid, .card { border-color: transparent !important; box-shadow: none !important; }",
+			".text, .user, .speaker, .caption { text-shadow: 0 2px 4px rgba(0,0,0,0.9) !important; }",
+		)
+	}
+	if s.BgOpacity <= 0 {
+		lines = append(lines, ".msg, .card { backdrop-filter: none !important; }")
+	}
+	if s.PaidBgOpacity <= 0 {
+		lines = append(lines, ".msg.paid { backdrop-filter: none !important; }")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// SubtitlesOverlayStyle holds the visual style configuration for the OBS Voice Subtitles overlay.
+// JSON tags match the legacy /overlay/designer schema for backwards compatibility with config.json.
+type SubtitlesOverlayStyle struct {
+	SubBgColor           string  `json:"subBgColor"`
+	SubBgOpacity         float64 `json:"subBgOpacity"`
+	SubBorderColor       string  `json:"subBorderColor"`
+	SubBadgeColor        string  `json:"subBadgeColor"`
+	SubBadgeOpacity      float64 `json:"subBadgeOpacity"`
+	SubTextColor         string  `json:"subTextColor"`
+	SubOrigTextColor     string  `json:"subOrigTextColor"`
+	SubDividerColor      string  `json:"subDividerColor"`
+	SubPillColor         string  `json:"subPillColor"`
+	SubShowMicPill       bool    `json:"subShowMicPill"`
+	SubShowLangBadges    bool    `json:"subShowLangBadges"`
+	SubHighlightOriginal bool    `json:"subHighlightOriginal"`
+	SubShowDividers      bool    `json:"subShowDividers"`
+	SubShowCardBg        bool    `json:"subShowCardBg"`
+	SubShowCardBorders   bool    `json:"subShowCardBorders"`
+	SubTextOutline       bool    `json:"subTextOutline"`
+	SubOutlineColor      string  `json:"subOutlineColor"`
+	SubOutlineWidth      float64 `json:"subOutlineWidth"`
+	SubFontScale         float64 `json:"subFontScale"`
+	SubCardRadius        float64 `json:"subCardRadius"`
+	SubPartialMode       string  `json:"subPartialMode"`
+	SubTextAlign         string  `json:"subTextAlign"`
+	SubOverflowMode      string  `json:"subOverflowMode"`
+	SubOverflowDir       string  `json:"subOverflowDir"`
+	SubEdgeFade          bool    `json:"subEdgeFade"`
+}
+
+// DefaultSubtitlesOverlayStyle returns the default Obsidian Slate style for Voice Subtitles overlays.
+func DefaultSubtitlesOverlayStyle() SubtitlesOverlayStyle {
+	return SubtitlesOverlayStyle{
+		SubBgColor:           "#0f172a",
+		SubBgOpacity:         90,
+		SubBorderColor:       "#38bdf8",
+		SubBadgeColor:        "#38bdf8",
+		SubBadgeOpacity:      18,
+		SubTextColor:         "#f8fafc",
+		SubOrigTextColor:     "#f8fafc",
+		SubDividerColor:      "#334155",
+		SubPillColor:         "#38bdf8",
+		SubShowMicPill:       true,
+		SubShowLangBadges:    true,
+		SubHighlightOriginal: true,
+		SubShowDividers:      true,
+		SubShowCardBg:        true,
+		SubShowCardBorders:   true,
+		SubTextOutline:       false,
+		SubOutlineColor:      "#000000",
+		SubOutlineWidth:      2,
+		SubFontScale:         100,
+		SubCardRadius:        14,
+		SubPartialMode:       "italic",
+		SubTextAlign:         "left",
+		SubOverflowMode:      "overflow",
+		SubOverflowDir:       "up",
+		SubEdgeFade:          true,
+	}
+}
+
+// ParseSubtitlesOverlayStyle parses saved Subtitles StyleJSON over defaults and normalizes ranges.
+func ParseSubtitlesOverlayStyle(styleJSON string) SubtitlesOverlayStyle {
+	st := DefaultSubtitlesOverlayStyle()
+	if trimmed := strings.TrimSpace(styleJSON); trimmed != "" {
+		var rawMap map[string]json.RawMessage
+		if json.Unmarshal([]byte(trimmed), &rawMap) == nil {
+			_ = json.Unmarshal([]byte(trimmed), &st)
+			if _, hasCardBg := rawMap["subShowCardBg"]; !hasCardBg {
+				if _, hasBorders := rawMap["subShowCardBorders"]; hasBorders {
+					st.SubShowCardBg = st.SubShowCardBorders
+				}
+			}
+		}
+	}
+	st.SubBgColor = normalizeHexOrDefault(st.SubBgColor, "#0f172a")
+	st.SubBorderColor = normalizeHexOrDefault(st.SubBorderColor, "#38bdf8")
+	st.SubBadgeColor = normalizeHexOrDefault(st.SubBadgeColor, "#38bdf8")
+	st.SubTextColor = normalizeHexOrDefault(st.SubTextColor, "#f8fafc")
+	st.SubOrigTextColor = normalizeHexOrDefault(st.SubOrigTextColor, "#f8fafc")
+	st.SubDividerColor = normalizeHexOrDefault(st.SubDividerColor, "#334155")
+	st.SubPillColor = normalizeHexOrDefault(st.SubPillColor, "#38bdf8")
+	st.SubOutlineColor = normalizeHexOrDefault(st.SubOutlineColor, "#000000")
+
+	st.SubBgOpacity = clampFloat(st.SubBgOpacity, 0, 100)
+	st.SubBadgeOpacity = clampFloat(st.SubBadgeOpacity, 0, 100)
+	if st.SubOutlineWidth <= 0 {
+		st.SubOutlineWidth = 2
+	} else {
+		st.SubOutlineWidth = clampFloat(st.SubOutlineWidth, 1, 5)
+	}
+	if st.SubFontScale <= 0 {
+		st.SubFontScale = 100
+	} else {
+		st.SubFontScale = clampFloat(st.SubFontScale, 60, 220)
+	}
+	st.SubCardRadius = clampFloat(st.SubCardRadius, 0, 28)
+
+	switch strings.ToLower(strings.TrimSpace(st.SubPartialMode)) {
+	case "italic", "blocks", "garbled", "confirmed", "off":
+		st.SubPartialMode = strings.ToLower(strings.TrimSpace(st.SubPartialMode))
+	default:
+		st.SubPartialMode = "italic"
+	}
+	switch strings.ToLower(strings.TrimSpace(st.SubTextAlign)) {
+	case "left", "center", "right", "justify":
+		st.SubTextAlign = strings.ToLower(strings.TrimSpace(st.SubTextAlign))
+	default:
+		st.SubTextAlign = "left"
+	}
+	switch strings.ToLower(strings.TrimSpace(st.SubOverflowMode)) {
+	case "overflow", "strict":
+		st.SubOverflowMode = strings.ToLower(strings.TrimSpace(st.SubOverflowMode))
+	default:
+		st.SubOverflowMode = "overflow"
+	}
+	switch strings.ToLower(strings.TrimSpace(st.SubOverflowDir)) {
+	case "up", "down":
+		st.SubOverflowDir = strings.ToLower(strings.TrimSpace(st.SubOverflowDir))
+	default:
+		st.SubOverflowDir = "up"
+	}
+	return st
+}
+
+// MarshalJSONString serializes the Voice Subtitles overlay style to JSON.
+func (s SubtitlesOverlayStyle) MarshalJSONString() string {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func buildTextOutlineShadow(color string, widthPx float64) string {
+	w := clampFloat(widthPx, 1, 5)
+	c := normalizeHexOrDefault(color, "#000000")
+	const steps = 16
+	shadows := make([]string, 0, steps+9)
+	for i := range steps {
+		ang := (float64(i) * 2 * math.Pi) / float64(steps)
+		dx := math.Cos(ang) * w
+		dy := math.Sin(ang) * w
+		shadows = append(shadows, fmt.Sprintf("%.2fpx %.2fpx 0 %s", dx, dy, c))
+	}
+	if w > 2 {
+		inner := w * 0.5
+		for i := range 8 {
+			ang := (float64(i) * 2 * math.Pi) / 8.0
+			dx := math.Cos(ang) * inner
+			dy := math.Sin(ang) * inner
+			shadows = append(shadows, fmt.Sprintf("%.2fpx %.2fpx 0 %s", dx, dy, c))
+		}
+	}
+	shadows = append(shadows, "0 2px 6px rgba(0,0,0,0.45)")
+	return strings.Join(shadows, ", ")
+}
+
+// GenerateCSS produces the OBS Browser Source CSS for Voice Subtitles overlays.
+func (s SubtitlesOverlayStyle) GenerateCSS() string {
+	showBg := s.SubShowCardBg && s.SubBgOpacity > 0
+	showBorder := s.SubShowCardBorders
+	bgPct := 0.0
+	if showBg {
+		bgPct = s.SubBgOpacity
+	}
+	borderPct := 0.0
+	if showBorder {
+		borderPct = 55
+	}
+	bgCard := hexToRGBA(s.SubBgColor, bgPct)
+	borderRgba := hexToRGBA(s.SubBorderColor, borderPct)
+	badgeBg := hexToRGBA(s.SubBadgeColor, s.SubBadgeOpacity)
+	badgeBorder := hexToRGBA(s.SubBadgeColor, min(100, s.SubBadgeOpacity+28))
+	origBadgeBg := badgeBg
+	origBadgeText := s.SubBadgeColor
+	if s.SubHighlightOriginal {
+		origBadgeBg = hexToRGBA(s.SubBadgeColor, min(100, s.SubBadgeOpacity+22))
+		origBadgeText = "#F8FAFC"
+	}
+	dividerPct := 0.0
+	if s.SubShowDividers {
+		dividerPct = 60
+	}
+	dividerRgba := hexToRGBA(s.SubDividerColor, dividerPct)
+	pillBg := hexToRGBA(s.SubBgColor, 85)
+
+	textAlign := "left"
+	textAlignLast := "auto"
+	rowJustify := "flex-start"
+	pillAlign := "flex-start"
+	textFlex := "1 1 auto"
+	switch s.SubTextAlign {
+	case "center":
+		textAlign = "center"
+		rowJustify = "center"
+		pillAlign = "center"
+		if s.SubShowLangBadges {
+			textFlex = "0 1 auto"
+		}
+	case "right":
+		textAlign = "right"
+		rowJustify = "flex-end"
+		pillAlign = "flex-end"
+		if s.SubShowLangBadges {
+			textFlex = "0 1 auto"
+		}
+	case "justify":
+		textAlign = "justify"
+		textAlignLast = "left"
+		rowJustify = "flex-start"
+		pillAlign = "flex-start"
+		textFlex = "1 1 auto"
+	}
+
+	isStrict := s.SubOverflowMode == "strict"
+	isDown := s.SubOverflowDir == "down"
+	flexDir := "column"
+	if isDown {
+		flexDir = "column-reverse"
+	}
+	flexJustify := "flex-end"
+	boxOverflow := "visible"
+	cardMaxHeight := "none"
+	cardFlexShrink := "0"
+	cardMinHeight := "auto"
+	rowsOverflowY := "visible"
+	if isStrict {
+		boxOverflow = "hidden"
+		cardMaxHeight = "100%"
+		cardFlexShrink = "1"
+		cardMinHeight = "0"
+		rowsOverflowY = "auto"
+	}
+
+	lines := []string{
+		":root, .subtitles-preview-scope {",
+		"  --bg: " + bgCard + ";",
+		"  --border: " + borderRgba + ";",
+		"  --accent: " + s.SubBadgeColor + ";",
+		"  --badge-bg: " + badgeBg + ";",
+		"  --badge-border: " + badgeBorder + ";",
+		"  --orig-badge-bg: " + origBadgeBg + ";",
+		"  --orig-badge-text: " + origBadgeText + ";",
+		"  --text: " + s.SubTextColor + ";",
+		"  --orig-text: " + s.SubOrigTextColor + ";",
+		"  --row-divider: " + dividerRgba + ";",
+		"  --pill-bg: " + pillBg + ";",
+		"  --pill-text: " + s.SubPillColor + ";",
+		fmt.Sprintf("  --scale: %.2f;", s.SubFontScale/100.0),
+		fmt.Sprintf("  --card-radius: %dpx;", int(math.Round(s.SubCardRadius))),
+		"  --sub-text-align: " + textAlign + ";",
+		"  --sub-text-align-last: " + textAlignLast + ";",
+		"  --sub-row-justify: " + rowJustify + ";",
+		"  --sub-text-flex: " + textFlex + ";",
+		"  --sub-pill-align: " + pillAlign + ";",
+		"  --sub-flex-dir: " + flexDir + ";",
+		"  --sub-flex-justify: " + flexJustify + ";",
+		"  --sub-overflow: " + boxOverflow + ";",
+		"  --sub-card-max-height: " + cardMaxHeight + ";",
+		"  --sub-card-flex-shrink: " + cardFlexShrink + ";",
+		"  --sub-card-min-height: " + cardMinHeight + ";",
+		"  --sub-rows-overflow-y: " + rowsOverflowY + ";",
+		"}",
+	}
+	if !s.SubShowMicPill {
+		lines = append(lines, ".mic-pill { display: none !important; }")
+	}
+	if !s.SubShowLangBadges {
+		lines = append(lines, ".lang-badge { display: none !important; }")
+	}
+	if !s.SubShowDividers {
+		lines = append(lines, ".lang-row { border-top-color: transparent !important; }")
+	}
+	if !showBg {
+		lines = append(lines, ".card { background: transparent !important; backdrop-filter: none !important; }")
+	}
+	if !showBorder {
+		lines = append(lines,
+			".card { border-color: transparent !important; box-shadow: none !important; }",
+			".mic-pill { border-color: transparent !important; box-shadow: none !important; }",
+		)
+	}
+	if s.SubTextOutline {
+		lines = append(lines, ".lang-text { text-shadow: "+buildTextOutlineShadow(s.SubOutlineColor, s.SubOutlineWidth)+" !important; }")
+	} else if !showBg {
+		lines = append(lines, ".lang-text { text-shadow: 0 2px 6px rgba(0,0,0,0.95), 0 0 12px rgba(0,0,0,0.85) !important; }")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// UnifiedWidgetLayout represents one module's placement, sizing, Z-order, scale, and visibility on the Unified Canvas.
+type UnifiedWidgetLayout struct {
+	X       float64 `json:"x"`
+	Y       float64 `json:"y"`
+	W       float64 `json:"w"`
+	H       float64 `json:"h"`
+	Z       int     `json:"z"`
+	Scale   int     `json:"scale"`
+	Visible bool    `json:"visible"`
+}
+
+// DefaultUnifiedLayout returns the default Unified OBS Canvas widget placements for built-in and plugin widgets.
+func DefaultUnifiedLayout(pluginWidgets []PluginOverlayWidget) map[string]UnifiedWidgetLayout {
+	out := map[string]UnifiedWidgetLayout{
+		"tts":       {X: 24, Y: 4, W: 52, H: 16, Z: 1, Scale: 100, Visible: true},
+		"chat":      {X: 2, Y: 36, W: 28, H: 60, Z: 2, Scale: 100, Visible: true},
+		"subtitles": {X: 22, Y: 74, W: 56, H: 22, Z: 3, Scale: 100, Visible: true},
+	}
+	for idx, w := range pluginWidgets {
+		if strings.TrimSpace(w.Key) == "" {
+			continue
+		}
+		defW := w.DefaultW
+		if defW <= 0 {
+			defW = 30
+		}
+		defH := w.DefaultH
+		if defH <= 0 {
+			defH = 20
+		}
+		out[w.Key] = UnifiedWidgetLayout{
+			X:       w.DefaultX,
+			Y:       w.DefaultY,
+			W:       defW,
+			H:       defH,
+			Z:       4 + idx,
+			Scale:   100,
+			Visible: w.DefaultVisible,
+		}
+	}
+	return out
+}
+
+// ParseUnifiedLayout merges saved UnifiedLayoutJSON onto defaults, clamping bounds and preserving extra saved plugin slots.
+func ParseUnifiedLayout(layoutJSON string, pluginWidgets []PluginOverlayWidget) map[string]UnifiedWidgetLayout {
+	out := DefaultUnifiedLayout(pluginWidgets)
+	minSizes := make(map[string][2]float64, len(pluginWidgets))
+	for _, w := range pluginWidgets {
+		if strings.TrimSpace(w.Key) == "" {
+			continue
+		}
+		mw := w.MinW
+		if mw <= 0 {
+			mw = 10
+		}
+		mh := w.MinH
+		if mh <= 0 {
+			mh = 8
+		}
+		minSizes[w.Key] = [2]float64{mw, mh}
+	}
+
+	if trimmed := strings.TrimSpace(layoutJSON); trimmed != "" {
+		var rawMap map[string]json.RawMessage
+		if json.Unmarshal([]byte(trimmed), &rawMap) == nil {
+			for k, rawVal := range rawMap {
+				base, hasBase := out[k]
+				if !hasBase {
+					base = UnifiedWidgetLayout{
+						X:       0,
+						Y:       0,
+						W:       30,
+						H:       20,
+						Z:       len(out) + 1,
+						Scale:   100,
+						Visible: true,
+					}
+				}
+				var parsed UnifiedWidgetLayout
+				if json.Unmarshal(rawVal, &parsed) != nil {
+					continue
+				}
+				var fields map[string]json.RawMessage
+				_ = json.Unmarshal(rawVal, &fields)
+				if _, ok := fields["x"]; ok {
+					base.X = parsed.X
+				}
+				if _, ok := fields["y"]; ok {
+					base.Y = parsed.Y
+				}
+				if _, ok := fields["w"]; ok {
+					base.W = parsed.W
+				}
+				if _, ok := fields["h"]; ok {
+					base.H = parsed.H
+				}
+				if _, ok := fields["z"]; ok {
+					base.Z = parsed.Z
+				}
+				if _, ok := fields["scale"]; ok {
+					base.Scale = parsed.Scale
+				}
+				if _, ok := fields["visible"]; ok {
+					base.Visible = parsed.Visible
+				}
+				out[k] = base
+			}
+		}
+	}
+
+	for k, st := range out {
+		minW, minH := 10.0, 8.0
+		if lim, ok := minSizes[k]; ok {
+			minW, minH = lim[0], lim[1]
+		}
+		st.W = clampFloat(roundTenth(st.W), minW, 100)
+		st.H = clampFloat(roundTenth(st.H), minH, 100)
+		st.X = clampFloat(roundTenth(st.X), 0, 100-st.W)
+		st.Y = clampFloat(roundTenth(st.Y), 0, 100-st.H)
+		if st.Z < -999 {
+			st.Z = -999
+		} else if st.Z > 999 {
+			st.Z = 999
+		}
+		switch {
+		case st.Scale <= 0:
+			st.Scale = 100
+		case st.Scale < 50:
+			st.Scale = 50
+		case st.Scale > 200:
+			st.Scale = 200
+		}
+		out[k] = st
+	}
+	return out
+}
+
+// MarshalUnifiedLayout serializes a unified layout map to JSON.
+func MarshalUnifiedLayout(layout map[string]UnifiedWidgetLayout) string {
+	raw, err := json.Marshal(layout)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func hexToRGBA(hex string, alphaPct float64) string {
+	clean := strings.TrimPrefix(strings.TrimSpace(hex), "#")
+	a := clampFloat(alphaPct, 0, 100) / 100.0
+	if len(clean) != 6 {
+		return fmt.Sprintf("rgba(15, 23, 42, %.2f)", a)
+	}
+	rv, err1 := strconv.ParseInt(clean[0:2], 16, 64)
+	gv, err2 := strconv.ParseInt(clean[2:4], 16, 64)
+	bv, err3 := strconv.ParseInt(clean[4:6], 16, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return fmt.Sprintf("rgba(15, 23, 42, %.2f)", a)
+	}
+	return fmt.Sprintf("rgba(%d, %d, %d, %.2f)", rv, gv, bv, a)
+}
+
+func normalizeHexOrDefault(raw, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback
+	}
+	clean := strings.TrimPrefix(trimmed, "#")
+	if len(clean) != 6 {
+		return fallback
+	}
+	if _, err := strconv.ParseUint(clean, 16, 32); err != nil {
+		return fallback
+	}
+	return "#" + clean
+}
+
+func clampFloat(v, lo, hi float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return lo
+	}
+	return max(lo, min(hi, v))
+}
+
+func roundTenth(v float64) float64 {
+	return math.Round(v*10) / 10
+}

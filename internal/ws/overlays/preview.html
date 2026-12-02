@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TownCrier — Live Overlay Preview</title>
+<style>
+  :root {
+    --ui-bg: #0B1120;
+    --ui-surface: #0F172A;
+    --ui-border: #334155;
+    --ui-text: #F8FAFC;
+    --ui-muted: #94A3B8;
+    --ui-accent: #38BDF8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+  }
+  body {
+    background: var(--ui-bg);
+    color: var(--ui-text);
+    font-family: 'Segoe UI', 'Yu Gothic UI', 'Meiryo', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', Inter, system-ui, -apple-system, sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    flex: 0 0 auto;
+    background: var(--ui-surface);
+    border-bottom: 1px solid var(--ui-border);
+    padding: 8px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .header-left {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  header h1 {
+    font-size: 1.02rem;
+    font-weight: 700;
+    color: var(--ui-accent);
+  }
+  .res-pill {
+    font-size: 0.78rem;
+    color: var(--ui-muted);
+    background: #090D16;
+    border: 1px solid var(--ui-border);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-variant-numeric: tabular-nums;
+  }
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .bg-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .bg-label {
+    font-size: 0.80rem;
+    color: var(--ui-muted);
+    margin-right: 2px;
+  }
+  button {
+    cursor: pointer;
+    border: 1px solid var(--ui-border);
+    background: #1E293B;
+    color: var(--ui-text);
+    padding: 5px 11px;
+    border-radius: 7px;
+    font-size: 0.80rem;
+    font-weight: 600;
+    transition: all 140ms ease;
+  }
+  button:hover {
+    border-color: var(--ui-accent);
+    background: #334155;
+  }
+  .bg-btn.active {
+    border-color: var(--ui-accent);
+    background: rgba(56, 189, 248, 0.22);
+    color: var(--ui-accent);
+  }
+  .status-pill {
+    font-size: 0.80rem;
+    color: #34D399;
+    font-weight: 600;
+  }
+  #previewStage {
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+    padding: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    position: relative;
+  }
+  #previewStage.checker {
+    background-image:
+      linear-gradient(45deg, #1e293b 25%, transparent 25%),
+      linear-gradient(-45deg, #1e293b 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #1e293b 75%),
+      linear-gradient(-45deg, transparent 75%, #1e293b 75%);
+    background-size: 24px 24px;
+    background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+    background-color: #0f172a;
+  }
+  #previewStage.dark { background: #090D16; }
+  #previewStage.light { background: #E2E8F0; }
+
+  .unified-frame-wrap {
+    border: 1px dashed rgba(56, 189, 248, 0.45);
+    border-radius: 6px;
+    overflow: hidden;
+    position: relative;
+    background: transparent;
+    flex: 0 0 auto;
+  }
+  #unifiedPreviewFrame {
+    width: 100%;
+    height: 100%;
+    border: none;
+    background: transparent;
+    display: block;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-left">
+    <h1>TownCrier — Live Overlay Preview</h1>
+    <span id="unifiedResLabel" class="res-pill">1920 &times; 1080</span>
+  </div>
+  <div class="header-right">
+    <div class="bg-group" role="group" aria-label="Preview Background">
+      <span class="bg-label">Background:</span>
+      <button type="button" data-bg="checker" class="bg-btn active">Checkerboard</button>
+      <button type="button" data-bg="dark" class="bg-btn">Dark</button>
+      <button type="button" data-bg="light" class="bg-btn">Light</button>
+    </div>
+    <span id="syncStatus" class="status-pill">&#10003; Live-synced</span>
+  </div>
+</header>
+
+<div id="previewStage" class="checker">
+  <div id="unifiedFrameWrap" class="unified-frame-wrap">
+    <iframe id="unifiedPreviewFrame" allowtransparency="true" frameborder="0" scrolling="no" title="Unified OBS Canvas Preview"></iframe>
+  </div>
+</div>
+
+<script>
+(function() {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('token') || '';
+  const requestedBg = (params.get('bg') || '').toLowerCase();
+
+  const previewStage = document.getElementById('previewStage');
+  const syncStatus = document.getElementById('syncStatus');
+  const unifiedFrameWrap = document.getElementById('unifiedFrameWrap');
+  const unifiedPreviewFrame = document.getElementById('unifiedPreviewFrame');
+  const unifiedResLabel = document.getElementById('unifiedResLabel');
+
+  let canvasW = 1920;
+  let canvasH = 1080;
+
+  function applyBackground(bg) {
+    const clean = (bg === 'dark' || bg === 'light') ? bg : 'checker';
+    previewStage.className = clean;
+    document.querySelectorAll('.bg-btn').forEach(function(btn) {
+      btn.classList.toggle('active', btn.dataset.bg === clean);
+    });
+    try {
+      localStorage.setItem('tc_preview_bg', clean);
+    } catch (_) {}
+  }
+
+  let initBg = requestedBg;
+  if (initBg !== 'checker' && initBg !== 'dark' && initBg !== 'light') {
+    try {
+      initBg = localStorage.getItem('tc_preview_bg') || 'checker';
+    } catch (_) {
+      initBg = 'checker';
+    }
+  }
+  applyBackground(initBg);
+
+  document.querySelectorAll('.bg-btn').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      applyBackground(btn.dataset.bg || 'checker');
+    });
+  });
+
+  function fitFrame() {
+    const pad = 20;
+    const availW = Math.max(160, (previewStage.clientWidth || window.innerWidth) - pad);
+    const availH = Math.max(120, (previewStage.clientHeight || (window.innerHeight - 52)) - pad);
+    const scale = Math.min(availW / canvasW, availH / canvasH);
+    const w = Math.max(1, Math.floor(canvasW * scale));
+    const h = Math.max(1, Math.floor(canvasH * scale));
+    unifiedFrameWrap.style.width = w + 'px';
+    unifiedFrameWrap.style.height = h + 'px';
+  }
+  window.addEventListener('resize', fitFrame);
+
+  window.addEventListener('message', function(ev) {
+    if (ev.origin !== window.location.origin || !ev.data) {
+      return;
+    }
+    if (ev.data.type === 'tc:unified:meta') {
+      canvasW = Number(ev.data.width) || 1920;
+      canvasH = Number(ev.data.height) || 1080;
+      unifiedResLabel.textContent = canvasW + ' × ' + canvasH;
+      fitFrame();
+      syncStatus.textContent = '✓ Live-synced';
+    } else if (ev.data.type === 'tc:unified:status') {
+      if (ev.data.status === 'synced') {
+        syncStatus.textContent = '✓ Live-synced';
+      } else if (ev.data.status === 'reconnecting') {
+        syncStatus.textContent = '⏳ Reconnecting...';
+      } else if (ev.data.status === 'offline') {
+        syncStatus.textContent = '⚠ Offline';
+      }
+    }
+  });
+
+  function teardownPreviewFrame() {
+    try {
+      if (unifiedPreviewFrame && unifiedPreviewFrame.contentWindow) {
+        unifiedPreviewFrame.contentWindow.postMessage({ type: 'tc:overlay:close' }, window.location.origin);
+      }
+    } catch (_) {}
+    try {
+      if (unifiedPreviewFrame) {
+        unifiedPreviewFrame.src = 'about:blank';
+      }
+    } catch (_) {}
+  }
+  window.addEventListener('beforeunload', teardownPreviewFrame);
+  window.addEventListener('pagehide', teardownPreviewFrame);
+
+  const q = new URLSearchParams();
+  q.set('preview', '1');
+  if (token) q.set('token', token);
+  fitFrame();
+  unifiedPreviewFrame.src = '/overlay?' + q.toString();
+})();
+</script>
+</body>
+</html>
