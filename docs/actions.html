@@ -181,12 +181,22 @@
                   <tr>
                     <th scope="row"><code>%targetUser%</code></th>
                     <td><code>PixelKnight</code></td>
-                    <td><strong>Convenience token:</strong> equals <code>%arg0%</code> with any leading <code>@</code> automatically stripped. When triggered by a stream event (like a Gift Sub or Sub Upgrade) instead of a chat command, it holds the event's recipient username (also with <code>@</code> stripped).</td>
+                    <td><strong>Convenience token:</strong> equals <code>%arg0%</code> with any leading <code>@</code> automatically stripped. When triggered by a stream event instead of a chat command, it holds the event's recipient username (Gift Sub / Sub Upgrade) or the raiding streamer (Raid).</td>
                   </tr>
                   <tr>
                     <th scope="row"><code>%user%</code> &amp; <code>%displayName%</code></th>
                     <td><code>mod_alex</code> / <code>Mod_Alex</code></td>
                     <td>The chatter who ran the command (<code>%user%</code> is login/handle; <code>%displayName%</code> preserves capitalization or localized display names).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%user.streamTitle%</code> &amp; <code>%user.category%</code></th>
+                    <td><code>Cozy Indie Night!</code> / <code>Just Chatting</code></td>
+                    <td>Triggering user's current or most recent Twitch stream title and category/game. Lazily fetched on demand (single cached Helix <code>GET /channels</code> request when referenced; no extra step required).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%targetUser.streamTitle%</code> &amp; <code>%targetUser.category%</code></th>
+                    <td><code>Cozy Indie Night!</code> / <code>Just Chatting</code></td>
+                    <td>Target user's (<code>%targetUser%</code>) current or most recent Twitch stream title and category/game (ideal for <code>!so @user</code> commands; lazily fetched on demand).</td>
                   </tr>
                   <tr>
                     <th scope="row"><code>%roles%</code></th>
@@ -308,7 +318,12 @@
                   <tr>
                     <th scope="row"><code>%targetUser%</code></th>
                     <td><code>MiraK</code></td>
-                    <td>First command word (<code>%arg0%</code>) with leading <code>@</code> stripped, or the recipient on gift-sub / upgrade events.</td>
+                    <td>First command word (<code>%arg0%</code>) with leading <code>@</code> stripped, the recipient on gift-sub / upgrade events, or the raiding streamer on Raid triggers.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>%user.streamTitle%</code>, <code>%user.category%</code>, <code>%targetUser.streamTitle%</code>, <code>%targetUser.category%</code></th>
+                    <td><code>Cozy Indie Night!</code> / <code>Just Chatting</code></td>
+                    <td>Current or most recent Twitch stream title and category for <code>%user%</code> or <code>%targetUser%</code>. Lazily fetched on demand (no extra Lookup step required).</td>
                   </tr>
                 </tbody>
               </table>

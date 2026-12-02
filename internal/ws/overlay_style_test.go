@@ -1,0 +1,198 @@
+package ws
+
+import (
+	"bufio"
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/stretchr/testify/require"
+)
+
+func TestChatTTSOverlayStyleParseAndCSS(t *testing.T) {
+	def := DefaultChatTTSOverlayStyle()
+	require.Equal(t, "#0f172a", def.BgColor)
+	require.Equal(t, 86.0, def.BgOpacity)
+	require.True(t, def.ShowCardBorders)
+
+	parsed := ParseChatTTSOverlayStyle(`{
+		"bgColor": "#112233",
+		"bgOpacity": 150,
+		"paidBgOpacity": -5,
+		"borderColor": "invalid",
+		"showPlatformTag": false,
+		"platformNameColors": true,
+		"showStatusIcon": false,
+		"showOriginalTrans": false,
+		"showVoicePill": false,
+		"showCardBorders": false,
+		"fontScale": 250,
+		"cardRadius": 99
+	}`)
+	require.Equal(t, "#112233", parsed.BgColor)
+	require.Equal(t, 100.0, parsed.BgOpacity)
+	require.Equal(t, 0.0, parsed.PaidBgOpacity)
+	require.Equal(t, "#38bdf8", parsed.BorderColor)
+	require.Equal(t, 200.0, parsed.FontScale)
+	require.Equal(t, 24.0, parsed.CardRadius)
+	require.False(t, parsed.ShowPlatformTag)
+	require.True(t, parsed.PlatformNameColors)
+	require.False(t, parsed.ShowCardBorders)
+
+	css := parsed.GenerateCSS()
+	require.Contains(t, css, "--bg: rgba(17, 34, 51, 1.00);")
+	require.Contains(t, css, "--bg-paid: rgba(30, 41, 59, 0.00);")
+	require.Contains(t, css, "--font-scale: 2.00;")
+	require.Contains(t, css, "--card-radius: 24px;")
+	require.Contains(t, css, ".plat, .badge { display: none !important; }")
+	require.Contains(t, css, ".user.twitch, .speaker.twitch { color: #B983FF !important; }")
+	require.Contains(t, css, ".status { display: none !important; }")
+	require.Contains(t, css, ".trans { display: none !important; }")
+	require.Contains(t, css, ".voice-pill { display: none !important; }")
+	require.Contains(t, css, "border-color: transparent !important; box-shadow: none !important;")
+	require.Contains(t, css, ".msg.paid { backdrop-filter: none !important; }")
+
+	raw := parsed.MarshalJSONString()
+	roundTrip := ParseChatTTSOverlayStyle(raw)
+	require.Equal(t, parsed, roundTrip)
+}
+
+func TestResolveHostThemeVarsParity(t *testing.T) {
+	vars := ResolveHostThemeVars(`{"nameColor":"#22D3EE","cardRadius":16,"bgOpacity":50,"showCardBorders":false}`)
+	require.Equal(t, "#22D3EE", vars["--tc-accent"])
+	require.Equal(t, "16px", vars["--tc-radius"])
+	require.Equal(t, "0.50", vars["--tc-bg-opacity"])
+	require.Equal(t, "transparent", vars["--tc-border"])
+	require.Equal(t, "0px", vars["--tc-border-width"])
+	require.Equal(t, "none", vars["--tc-shadow"])
+}
+
+func TestSubtitlesOverlayStyleParseAndCSS(t *testing.T) {
+	// Legacy fallback: when subShowCardBg is absent, subShowCardBorders controls it.
+	legacy := ParseSubtitlesOverlayStyle(`{"subShowCardBorders":false}`)
+	require.False(t, legacy.SubShowCardBorders)
+	require.False(t, legacy.SubShowCardBg)
+	legacyCSS := legacy.GenerateCSS()
+	require.Contains(t, legacyCSS, ".card { background: transparent !important; backdrop-filter: none !important; }")
+	require.Contains(t, legacyCSS, "text-shadow: 0 2px 6px rgba(0,0,0,0.95)")
+
+	custom := ParseSubtitlesOverlayStyle(`{
+		"subBgColor":"#101828",
+		"subBgOpacity":75,
+		"subShowMicPill":false,
+		"subShowLangBadges":false,
+		"subShowDividers":false,
+		"subHighlightOriginal":false,
+		"subTextOutline":true,
+		"subOutlineColor":"#111111",
+		"subOutlineWidth":3.5,
+		"subFontScale":140,
+		"subCardRadius":18,
+		"subPartialMode":"blocks",
+		"subTextAlign":"center",
+		"subOverflowMode":"strict",
+		"subOverflowDir":"down",
+		"subEdgeFade":false
+	}`)
+	require.Equal(t, "blocks", custom.SubPartialMode)
+	require.Equal(t, "center", custom.SubTextAlign)
+	require.Equal(t, "strict", custom.SubOverflowMode)
+	require.Equal(t, "down", custom.SubOverflowDir)
+	require.False(t, custom.SubEdgeFade)
+
+	css := custom.GenerateCSS()
+	require.Contains(t, css, "--sub-text-align: center;")
+	require.Contains(t, css, "--sub-flex-dir: column-reverse;")
+	require.Contains(t, css, "--sub-overflow: hidden;")
+	require.Contains(t, css, "--sub-rows-overflow-y: auto;")
+	require.Contains(t, css, ".mic-pill { display: none !important; }")
+	require.Contains(t, css, ".lang-badge { display: none !important; }")
+	require.Contains(t, css, ".lang-row { border-top-color: transparent !important; }")
+	require.Contains(t, css, ".lang-text { text-shadow:")
+	require.Contains(t, css, "3.50px")
+
+	roundTrip := ParseSubtitlesOverlayStyle(custom.MarshalJSONString())
+	require.Equal(t, custom, roundTrip)
+}
+
+func TestUnifiedLayoutParseAndMarshal(t *testing.T) {
+	plugins := []PluginOverlayWidget{
+		{
+			Key:            "plugin:com.example.dj:deck",
+			PluginUUID:     "com.example.dj",
+			WidgetID:       "deck",
+			DefaultX:       10,
+			DefaultY:       10,
+			DefaultW:       40,
+			DefaultH:       25,
+			MinW:           15,
+			MinH:           12,
+			DefaultVisible: true,
+		},
+	}
+
+	parsed := ParseUnifiedLayout(`{
+		"tts":{"x":95,"y":5,"w":30,"h":20,"z":5,"scale":250,"visible":false},
+		"plugin:com.example.dj:deck":{"w":5,"h":5,"z":2},
+		"plugin:other:saved":{"x":50,"y":50,"w":20,"h":20,"z":9,"scale":90,"visible":true}
+	}`, plugins)
+
+	require.Equal(t, 30.0, parsed["tts"].W)
+	require.Equal(t, 70.0, parsed["tts"].X) // clamped to 100 - W
+	require.Equal(t, 200, parsed["tts"].Scale)
+	require.False(t, parsed["tts"].Visible)
+	require.Equal(t, 15.0, parsed["plugin:com.example.dj:deck"].W) // clamped to MinW
+	require.Equal(t, 12.0, parsed["plugin:com.example.dj:deck"].H) // clamped to MinH
+	require.True(t, parsed["plugin:other:saved"].Visible)          // preserved extra slot
+
+	marshaled := MarshalUnifiedLayout(parsed)
+	reParsed := ParseUnifiedLayout(marshaled, plugins)
+	require.Equal(t, parsed, reParsed)
+}
+
+func TestOverlayEventsForwardsPluginStyleSSE(t *testing.T) {
+	ctrl := newMockController()
+	srv := NewServer(ctrl)
+	srv.SetFeatures(false, true, false)
+	require.NoError(t, srv.Start("127.0.0.1", 0, ""))
+	defer func() { _ = srv.Stop() }()
+
+	base := "http://" + srv.Addr()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/overlay/events", nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	reader := bufio.NewReader(resp.Body)
+	connLine, err := reader.ReadString('\n')
+	require.NoError(t, err)
+	require.Contains(t, connLine, ": connected")
+	_, _ = reader.ReadString('\n')
+
+	srv.BroadcastPluginStyle("com.example.dj", "now_playing", config.PluginOverlayStyle{
+		Values:          map[string]any{"accent_color": "#34D399"},
+		UseHostTheme:    true,
+		HideCardBorders: true,
+	}, map[string]string{"--tc-accent": "#34D399"})
+
+	var buf strings.Builder
+	for range 6 {
+		line, rErr := reader.ReadString('\n')
+		require.NoError(t, rErr)
+		buf.WriteString(line)
+		if strings.Contains(buf.String(), "#34D399") {
+			break
+		}
+	}
+	require.Contains(t, buf.String(), "event: plugin_style")
+	require.Contains(t, buf.String(), `"plugin_uuid":"com.example.dj"`)
+	require.Contains(t, buf.String(), `"--tc-accent":"#34D399"`)
+}

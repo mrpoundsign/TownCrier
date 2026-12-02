@@ -356,10 +356,13 @@ func buildEventArgs(ev *chat.Event, rawInput string, positional []string) map[st
 		user = disp
 	}
 	targetUser := ""
-	if len(positional) > 0 {
+	switch {
+	case len(positional) > 0:
 		targetUser = strings.TrimPrefix(strings.TrimSpace(positional[0]), "@")
-	} else if ev.Recipient != "" {
+	case ev.Recipient != "":
 		targetUser = strings.TrimPrefix(strings.TrimSpace(ev.Recipient), "@")
+	case ev.Kind == chat.EventKindRaid:
+		targetUser = user
 	}
 
 	amountStr := ""

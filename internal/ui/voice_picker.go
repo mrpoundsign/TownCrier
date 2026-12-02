@@ -2,12 +2,15 @@ package ui
 
 import (
 	"fmt"
+	"image/color"
 	"math"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
@@ -19,6 +22,228 @@ import (
 )
 
 const defaultPreviewSampleText = "Hello! I am reading your livestream chat with natural neural speech."
+
+const (
+	voiceGenderFilterAll      = "All Genders"
+	voiceGenderLabelFeminine  = "Feminine"
+	voiceGenderLabelMasculine = "Masculine"
+	voiceGenderLabelNeutral   = "Neutral"
+)
+
+var voiceGenderFilterOptions = []string{
+	voiceGenderFilterAll,
+	voiceGenderLabelFeminine,
+	voiceGenderLabelMasculine,
+	voiceGenderLabelNeutral,
+}
+
+func voiceGenderLabel(g chat.VoiceGender) string {
+	switch g {
+	case chat.GenderFeminine:
+		return voiceGenderLabelFeminine
+	case chat.GenderMasculine:
+		return voiceGenderLabelMasculine
+	default:
+		return voiceGenderLabelNeutral
+	}
+}
+
+func voiceGenderPillColors(g chat.VoiceGender) (fill, border, fg color.NRGBA) {
+	switch g {
+	case chat.GenderFeminine:
+		return color.NRGBA{R: 0x3B, G: 0x28, B: 0x66, A: 0xFF},
+			color.NRGBA{R: 0x8B, G: 0x5C, B: 0xF6, A: 0xAA},
+			color.NRGBA{R: 0xE9, G: 0xD5, B: 0xFF, A: 0xFF}
+	case chat.GenderMasculine:
+		return color.NRGBA{R: 0x1E, G: 0x3A, B: 0x5F, A: 0xFF},
+			color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xAA},
+			color.NRGBA{R: 0xBF, G: 0xDB, B: 0xFE, A: 0xFF}
+	default:
+		return color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF},
+			color.NRGBA{R: 0x64, G: 0x74, B: 0x8B, A: 0xCC},
+			color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}
+	}
+}
+
+func newVoiceGenderPill(g chat.VoiceGender) fyne.CanvasObject {
+	fill, border, fg := voiceGenderPillColors(g)
+	bg := canvas.NewRectangle(fill)
+	bg.CornerRadius = 10
+	bg.StrokeColor = border
+	bg.StrokeWidth = 1
+	bg.SetMinSize(fyne.NewSize(88, 24))
+
+	lbl := canvas.NewText(voiceGenderLabel(g), fg)
+	lbl.TextStyle = fyne.TextStyle{Bold: true}
+	lbl.TextSize = 12.5
+	lbl.Alignment = fyne.TextAlignCenter
+
+	return container.NewCenter(container.NewStack(bg, newPaddingBox(10, 4, 10, 4, container.NewCenter(lbl))))
+}
+
+type voiceSearchIndex struct {
+	tags      map[string]bool
+	nameWords []string
+	fullText  string
+}
+
+var exactVoiceLocaleCodes = map[string]bool{
+	"us": true, "uk": true, "gb": true, "en": true,
+	"ja": true, "jp": true, "es": true, "fr": true,
+	"hi": true, "it": true, "pt": true, "br": true,
+	"zh": true, "cn": true,
+}
+
+func splitAlphaNumWords(s string) []string {
+	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+}
+
+func voiceLocaleKeywords(voiceID, label string) []string {
+	id := strings.ToLower(strings.TrimSpace(voiceID))
+	var kw []string
+
+	if blend, ok := tts.CustomVoiceBlendByID(id); ok {
+		kw = append(kw, "custom", "blend")
+		if fam := strings.ToLower(strings.TrimSpace(blend.Family)); fam != "" {
+			kw = append(kw, splitAlphaNumWords(fam)...)
+		}
+		if strings.TrimSpace(blend.VoiceA) != "" && !tts.IsCustomBlendVoiceID(blend.VoiceA) {
+			kw = append(kw, voiceLocaleKeywords(blend.VoiceA, tts.VoiceDisplayName(blend.VoiceA))...)
+		}
+		if strings.TrimSpace(blend.VoiceB) != "" && !tts.IsCustomBlendVoiceID(blend.VoiceB) {
+			kw = append(kw, voiceLocaleKeywords(blend.VoiceB, tts.VoiceDisplayName(blend.VoiceB))...)
+		}
+		return kw
+	}
+
+	switch {
+	case id == "af" || strings.HasPrefix(id, "af_") || strings.HasPrefix(id, "am_"):
+		kw = append(kw, "us", "en", "en-us", "english", "american")
+	case strings.HasPrefix(id, "bf_") || strings.HasPrefix(id, "bm_"):
+		kw = append(kw, "uk", "gb", "en", "en-gb", "british", "english")
+	case strings.HasPrefix(id, "kokoro_intl:"):
+		code := strings.TrimPrefix(id, "kokoro_intl:")
+		switch {
+		case strings.HasPrefix(code, "ef_") || strings.HasPrefix(code, "em_"):
+			kw = append(kw, "es", "spanish", "espanol")
+		case strings.HasPrefix(code, "ff_") || strings.HasPrefix(code, "fm_"):
+			kw = append(kw, "fr", "french", "francais")
+		case strings.HasPrefix(code, "hf_") || strings.HasPrefix(code, "hm_"):
+			kw = append(kw, "hi", "hindi", "indian")
+		case strings.HasPrefix(code, "if_") || strings.HasPrefix(code, "im_"):
+			kw = append(kw, "it", "italian", "italiano")
+		case strings.HasPrefix(code, "jf_") || strings.HasPrefix(code, "jm_"):
+			kw = append(kw, "ja", "jp", "japanese")
+		case strings.HasPrefix(code, "pf_") || strings.HasPrefix(code, "pm_"):
+			kw = append(kw, "pt", "br", "portuguese")
+		case strings.HasPrefix(code, "zf_") || strings.HasPrefix(code, "zm_"):
+			kw = append(kw, "zh", "cn", "mandarin", "chinese")
+		}
+	case strings.HasPrefix(id, "supertonic:") ||
+		strings.HasPrefix(id, "kitten_mini:") ||
+		strings.HasPrefix(id, "kitten_nano:") ||
+		strings.HasPrefix(id, "piper:"):
+		kw = append(kw, "en", "english")
+	}
+
+	labelWords := splitAlphaNumWords(label)
+	for _, w := range labelWords {
+		switch w {
+		case "us":
+			kw = append(kw, "us", "en", "american")
+		case "uk":
+			kw = append(kw, "uk", "gb", "en", "british")
+		}
+	}
+	return kw
+}
+
+func buildVoiceSearchIndex(voiceID, label, familyShortName string, gender chat.VoiceGender) voiceSearchIndex {
+	tagsList := voiceLocaleKeywords(voiceID, label)
+	tags := make(map[string]bool, len(tagsList)+6)
+	for _, t := range tagsList {
+		if t != "" {
+			tags[t] = true
+		}
+	}
+	switch gender {
+	case chat.GenderFeminine:
+		tags["feminine"] = true
+		tags["female"] = true
+	case chat.GenderMasculine:
+		tags["masculine"] = true
+		tags["male"] = true
+	default:
+		tags["neutral"] = true
+	}
+	for _, fw := range splitAlphaNumWords(familyShortName) {
+		tags[fw] = true
+	}
+
+	namePart := label
+	if before, _, ok := strings.Cut(label, "—"); ok {
+		namePart = before
+	}
+	nameWords := append(splitAlphaNumWords(namePart), splitAlphaNumWords(voiceID)...)
+
+	allTags := make([]string, 0, len(tags))
+	for t := range tags {
+		allTags = append(allTags, t)
+	}
+	slices.Sort(allTags)
+
+	fullText := strings.ToLower(label + " " + voiceID + " " + familyShortName + " " + strings.Join(allTags, " "))
+	return voiceSearchIndex{
+		tags:      tags,
+		nameWords: nameWords,
+		fullText:  fullText,
+	}
+}
+
+func matchesVoiceFilter(idx voiceSearchIndex, genderLabel, query, genderFilter string) bool {
+	if genderFilter != "" && genderFilter != voiceGenderFilterAll && genderLabel != genderFilter {
+		return false
+	}
+	fields := strings.FieldsSeq(strings.ToLower(strings.TrimSpace(query)))
+	for tok := range fields {
+		if exactVoiceLocaleCodes[tok] {
+			if !idx.tags[tok] && !voiceWordsHavePrefix(idx.nameWords, tok) {
+				return false
+			}
+			continue
+		}
+		if len(tok) <= 2 {
+			if idx.tags[tok] || voiceWordsHavePrefix(idx.nameWords, tok) || hasMapKeyPrefix(idx.tags, tok) {
+				continue
+			}
+			return false
+		}
+		if !strings.Contains(idx.fullText, tok) {
+			return false
+		}
+	}
+	return true
+}
+
+func voiceWordsHavePrefix(words []string, prefix string) bool {
+	for _, w := range words {
+		if strings.HasPrefix(w, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMapKeyPrefix(tags map[string]bool, prefix string) bool {
+	for k := range tags {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
+}
 
 // VoiceGroup represents a model family section and its selectable voices inside the Voice & Speed modal picker.
 type VoiceGroup struct {
@@ -80,6 +305,21 @@ func BuildVoiceGroupsForModels(enabledModels []string, currentVoiceID string) []
 				Voices:    voices,
 			})
 		}
+	}
+
+	if customOpts := tts.CustomVoiceOptionsForModels(enabledModels); len(customOpts) > 0 {
+		for _, vo := range customOpts {
+			if vo.ID == canonCurrent {
+				foundCurrent = true
+			}
+		}
+		groups = append([]VoiceGroup{
+			{
+				FamilyID:  "custom_blend",
+				ShortName: "Custom Blends",
+				Voices:    customOpts,
+			},
+		}, groups...)
 	}
 
 	if canonCurrent != "" && !foundCurrent {
@@ -354,15 +594,31 @@ func showVoiceSpeedDialogInternal(
 		fyne.TextAlignLeading,
 		fyne.TextStyle{Bold: true},
 	)
+	selectedHeader.Truncation = fyne.TextTruncateEllipsis
+	selectedGenderSlot := container.NewStack()
+	headerRow := container.NewBorder(nil, nil, nil, selectedGenderSlot, selectedHeader)
 
 	type voiceBtnEntry struct {
-		id  string
-		btn *widget.Button
+		id          string
+		genderLabel string
+		searchIdx   voiceSearchIndex
+		btn         *widget.Button
+		row         fyne.CanvasObject
+	}
+	type voiceBtnGroup struct {
+		sep   fyne.CanvasObject
+		hdr   fyne.CanvasObject
+		items []voiceBtnEntry
 	}
 	var allVoiceBtns []voiceBtnEntry
+	var voiceGroups []*voiceBtnGroup
 
 	refreshSelectionUI := func() {
 		selectedHeader.SetText("Selected Voice: " + tts.VoiceDisplayName(selectedVoice))
+		selectedGenderSlot.Objects = []fyne.CanvasObject{
+			newVoiceGenderPill(chat.ClassifyVoiceGender(selectedVoice)),
+		}
+		selectedGenderSlot.Refresh()
 		for _, entry := range allVoiceBtns {
 			if entry.id == selectedVoice {
 				entry.btn.SetIcon(theme.RadioButtonCheckedIcon())
@@ -376,27 +632,102 @@ func showVoiceSpeedDialogInternal(
 	}
 
 	voiceListBox := container.NewVBox()
-	for gi, grp := range groups {
-		if gi > 0 {
-			voiceListBox.Add(widget.NewSeparator())
+	for _, grp := range groups {
+		var sep fyne.CanvasObject
+		if len(voiceGroups) > 0 {
+			sep = widget.NewSeparator()
+			voiceListBox.Add(sep)
 		}
-		voiceListBox.Add(NewModelColorBadge(grp.FamilyID, grp.ShortName, true))
+		hdr := newPaddingBox(0, 4, 0, 2, NewModelColorBadge(grp.FamilyID, grp.ShortName, true))
+		voiceListBox.Add(hdr)
+		grpRec := &voiceBtnGroup{sep: sep, hdr: hdr}
+
 		for _, vo := range grp.Voices {
 			opt := vo
+			gender := chat.ClassifyVoiceGender(opt.ID)
+			genderLbl := voiceGenderLabel(gender)
+
 			btn := widget.NewButtonWithIcon(opt.Label, theme.RadioButtonIcon(), nil)
 			btn.Alignment = widget.ButtonAlignLeading
 			btn.OnTapped = func() {
 				selectedVoice = opt.ID
 				refreshSelectionUI()
 			}
-			allVoiceBtns = append(allVoiceBtns, voiceBtnEntry{id: opt.ID, btn: btn})
-			voiceListBox.Add(btn)
+			pill := newVoiceGenderPill(gender)
+			row := newPaddingBox(0, 2, 10, 2, container.NewBorder(nil, nil, nil, container.NewCenter(pill), btn))
+
+			entry := voiceBtnEntry{
+				id:          opt.ID,
+				genderLabel: genderLbl,
+				searchIdx:   buildVoiceSearchIndex(opt.ID, opt.Label, grp.ShortName, gender),
+				btn:         btn,
+				row:         row,
+			}
+			allVoiceBtns = append(allVoiceBtns, entry)
+			grpRec.items = append(grpRec.items, entry)
+			voiceListBox.Add(row)
 		}
+		voiceGroups = append(voiceGroups, grpRec)
 	}
+	emptyFilterLbl := widget.NewLabelWithStyle("No voices match the current filter.", fyne.TextAlignCenter, fyne.TextStyle{})
+	emptyFilterRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyFilterLbl, &mutedTextTheme{}))
+	emptyFilterRow.Hide()
+	voiceListBox.Add(emptyFilterRow)
+
 	refreshSelectionUI()
 
-	voiceScroll := newPanelVScroll(voiceListBox)
-	voiceScroll.SetMinSize(fyne.NewSize(500, 230))
+	searchEntry := widget.NewEntry()
+	searchEntry.SetPlaceHolder("Filter voices by name, language, or code (e.g. uk, us, ja, bella)...")
+	genderSel := widget.NewSelect(voiceGenderFilterOptions, nil)
+	genderSel.SetSelected(voiceGenderFilterAll)
+
+	applyFilters := func() {
+		q := searchEntry.Text
+		gFilter := genderSel.Selected
+		visibleCount := 0
+		prevGroupVisible := false
+		for _, grp := range voiceGroups {
+			anyVisible := false
+			for _, it := range grp.items {
+				if matchesVoiceFilter(it.searchIdx, it.genderLabel, q, gFilter) {
+					it.row.Show()
+					anyVisible = true
+					visibleCount++
+				} else {
+					it.row.Hide()
+				}
+			}
+			if anyVisible {
+				grp.hdr.Show()
+				if grp.sep != nil {
+					if prevGroupVisible {
+						grp.sep.Show()
+					} else {
+						grp.sep.Hide()
+					}
+				}
+				prevGroupVisible = true
+			} else {
+				grp.hdr.Hide()
+				if grp.sep != nil {
+					grp.sep.Hide()
+				}
+			}
+		}
+		if visibleCount == 0 {
+			emptyFilterRow.Show()
+		} else {
+			emptyFilterRow.Hide()
+		}
+		voiceListBox.Refresh()
+	}
+	searchEntry.OnChanged = func(_ string) { applyFilters() }
+	genderSel.OnChanged = func(_ string) { applyFilters() }
+
+	filterBar := container.NewBorder(nil, nil, nil, genderSel, searchEntry)
+
+	voiceScroll := newPanelVScroll(newPaddingBox(2, 2, 6, 4, voiceListBox))
+	voiceScroll.SetMinSize(fyne.NewSize(660, 340))
 
 	formatSpeedText := func(val float32) string {
 		if isMultiplier {
@@ -448,7 +779,7 @@ func showVoiceSpeedDialogInternal(
 	)
 
 	content := container.NewBorder(
-		container.NewVBox(selectedHeader, widget.NewSeparator()),
+		container.NewVBox(headerRow, filterBar, widget.NewSeparator()),
 		bottomControls,
 		nil,
 		nil,
@@ -463,7 +794,7 @@ func showVoiceSpeedDialogInternal(
 			onSave(selectedVoice, float32(speedSlider.Value))
 		}
 	}, w)
-	dlg.Resize(fyne.NewSize(580, 540))
+	dlg.Resize(fyne.NewSize(740, 660))
 	dlg.Show()
 }
 
@@ -610,11 +941,16 @@ func FormatPermittedVoicesSummary(enabledModels []string, disabledVoices []strin
 		all = tts.VoiceIDsForModels([]string{tts.ModelSupertonic})
 	}
 	permitted := chat.FilterPermittedVoices(all, disabledVoices)
-	fem, masc, _ := chat.SplitVoicePoolByGender(permitted)
-	if len(permitted) == len(all) {
-		return fmt.Sprintf("All %d voices permitted (%dF / %dM)", len(all), len(fem), len(masc))
+	fem, masc, allPool := chat.SplitVoicePoolByGender(permitted)
+	neutCount := max(0, len(allPool)-len(fem)-len(masc))
+	breakdown := fmt.Sprintf("%dF / %dM", len(fem), len(masc))
+	if neutCount > 0 {
+		breakdown = fmt.Sprintf("%dF / %dM / %dN", len(fem), len(masc), neutCount)
 	}
-	return fmt.Sprintf("%d of %d voices permitted (%dF / %dM)", len(permitted), len(all), len(fem), len(masc))
+	if len(permitted) == len(all) {
+		return fmt.Sprintf("All %d voices permitted (%s)", len(all), breakdown)
+	}
+	return fmt.Sprintf("%d of %d voices permitted (%s)", len(permitted), len(all), breakdown)
 }
 
 // ShowPermittedVoicesDialog opens a modal dialog allowing the user to check/uncheck which voices are permitted for automatic chatter voice assignment.
@@ -626,6 +962,9 @@ func ShowPermittedVoicesDialog(
 	onSave func(disabledVoices []string),
 	onStatus func(msg string),
 ) {
+	if w == nil {
+		return
+	}
 	groups := BuildVoiceGroupsForModels(enabledModels, "")
 	disabledSet := make(map[string]bool, len(initialDisabled))
 	for _, d := range initialDisabled {
@@ -635,10 +974,19 @@ func ShowPermittedVoicesDialog(
 	}
 
 	type checkItem struct {
-		voiceID string
-		check   *widget.Check
+		voiceID     string
+		genderLabel string
+		searchIdx   voiceSearchIndex
+		check       *widget.Check
+		row         fyne.CanvasObject
 	}
-	var items []checkItem
+	type checkGroup struct {
+		sep   fyne.CanvasObject
+		hdr   fyne.CanvasObject
+		items []*checkItem
+	}
+	var items []*checkItem
+	var checkGroups []*checkGroup
 	var syncingChecks bool
 
 	summaryLbl := widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -652,55 +1000,127 @@ func ShowPermittedVoicesDialog(
 			}
 		}
 		permitted := chat.FilterPermittedVoices(allIDs, curDisabled)
-		fem, masc, _ := chat.SplitVoicePoolByGender(permitted)
+		fem, masc, allPool := chat.SplitVoicePoolByGender(permitted)
+		neutCount := max(0, len(allPool)-len(fem)-len(masc))
+		if neutCount > 0 {
+			summaryLbl.SetText(fmt.Sprintf("Permitted: %d of %d voices (%d Feminine, %d Masculine, %d Neutral)", len(permitted), len(allIDs), len(fem), len(masc), neutCount))
+			return
+		}
 		summaryLbl.SetText(fmt.Sprintf("Permitted: %d of %d voices (%d Feminine, %d Masculine)", len(permitted), len(allIDs), len(fem), len(masc)))
 	}
 
 	listBox := container.NewVBox()
 	for _, grp := range groups {
-		hdr := widget.NewLabelWithStyle(grp.ShortName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		var sep fyne.CanvasObject
+		if len(checkGroups) > 0 {
+			sep = widget.NewSeparator()
+			listBox.Add(sep)
+		}
+		hdr := newPaddingBox(0, 4, 0, 2, NewModelColorBadge(grp.FamilyID, grp.ShortName, true))
 		listBox.Add(hdr)
+		grpRec := &checkGroup{sep: sep, hdr: hdr}
 
 		for _, vo := range grp.Voices {
 			vid := vo.ID
 			key := chat.CanonicalVoicePoolKey(vid)
-			genderTag := "Neutral"
-			switch chat.ClassifyVoiceGender(vid) {
-			case chat.GenderFeminine:
-				genderTag = "Feminine"
-			case chat.GenderMasculine:
-				genderTag = "Masculine"
-			}
+			gender := chat.ClassifyVoiceGender(vid)
+			genderLbl := voiceGenderLabel(gender)
 
-			ck := widget.NewCheck(fmt.Sprintf("%s  [%s]", vo.Label, genderTag), func(_ bool) {
+			ck := widget.NewCheck(vo.Label, func(_ bool) {
 				if syncingChecks {
 					return
 				}
 				updateSummary()
 			})
 			ck.SetChecked(!disabledSet[key])
-			items = append(items, checkItem{voiceID: vid, check: ck})
 
+			genderPill := newVoiceGenderPill(gender)
 			var prevBtn *widget.Button
-			prevBtn = widget.NewButtonWithIcon("", theme.MediaPlayIcon(), func() {
+			prevBtn = widget.NewButtonWithIcon("Preview", theme.MediaPlayIcon(), func() {
 				previewSpeed := float32(1.0)
 				if session != nil && session.Config() != nil && session.Config().GlobalChatRules.DefaultSpeed > 0 {
 					previewSpeed = session.Config().GlobalChatRules.DefaultSpeed
 				}
 				SynthesizeAndPlayPreview(session, defaultPreviewSampleText, vid, previewSpeed, prevBtn, onStatus)
 			})
-			row := container.NewBorder(nil, nil, nil, prevBtn, ck)
+			prevBtn.Importance = widget.LowImportance
+			rightControls := container.NewHBox(container.NewCenter(genderPill), prevBtn)
+			row := newPaddingBox(0, 2, 10, 2, container.NewBorder(nil, nil, nil, rightControls, ck))
 			listBox.Add(row)
+
+			it := &checkItem{
+				voiceID:     vid,
+				genderLabel: genderLbl,
+				searchIdx:   buildVoiceSearchIndex(vid, vo.Label, grp.ShortName, gender),
+				check:       ck,
+				row:         row,
+			}
+			items = append(items, it)
+			grpRec.items = append(grpRec.items, it)
 		}
-		listBox.Add(widget.NewSeparator())
+		checkGroups = append(checkGroups, grpRec)
 	}
+	emptyFilterLbl := widget.NewLabelWithStyle("No voices match the current filter.", fyne.TextAlignCenter, fyne.TextStyle{})
+	emptyFilterRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyFilterLbl, &mutedTextTheme{}))
+	emptyFilterRow.Hide()
+	listBox.Add(emptyFilterRow)
 
 	updateSummary()
+
+	searchEntry := widget.NewEntry()
+	searchEntry.SetPlaceHolder("Filter voices by name, language, or code (e.g. uk, us, ja, bella)...")
+	genderSel := widget.NewSelect(voiceGenderFilterOptions, nil)
+	genderSel.SetSelected(voiceGenderFilterAll)
+
+	applyFilters := func() {
+		q := searchEntry.Text
+		gFilter := genderSel.Selected
+		visibleCount := 0
+		prevGroupVisible := false
+		for _, grp := range checkGroups {
+			anyVisible := false
+			for _, it := range grp.items {
+				if matchesVoiceFilter(it.searchIdx, it.genderLabel, q, gFilter) {
+					it.row.Show()
+					anyVisible = true
+					visibleCount++
+				} else {
+					it.row.Hide()
+				}
+			}
+			if anyVisible {
+				grp.hdr.Show()
+				if grp.sep != nil {
+					if prevGroupVisible {
+						grp.sep.Show()
+					} else {
+						grp.sep.Hide()
+					}
+				}
+				prevGroupVisible = true
+			} else {
+				grp.hdr.Hide()
+				if grp.sep != nil {
+					grp.sep.Hide()
+				}
+			}
+		}
+		if visibleCount == 0 {
+			emptyFilterRow.Show()
+		} else {
+			emptyFilterRow.Hide()
+		}
+		listBox.Refresh()
+	}
+	searchEntry.OnChanged = func(_ string) { applyFilters() }
+	genderSel.OnChanged = func(_ string) { applyFilters() }
 
 	selectAllBtn := widget.NewButton("Select All", func() {
 		syncingChecks = true
 		for _, it := range items {
-			it.check.SetChecked(true)
+			if it.row.Visible() {
+				it.check.SetChecked(true)
+			}
 		}
 		syncingChecks = false
 		updateSummary()
@@ -708,7 +1128,9 @@ func ShowPermittedVoicesDialog(
 	deselectAllBtn := widget.NewButton("Deselect All", func() {
 		syncingChecks = true
 		for _, it := range items {
-			it.check.SetChecked(false)
+			if it.row.Visible() {
+				it.check.SetChecked(false)
+			}
 		}
 		syncingChecks = false
 		updateSummary()
@@ -721,16 +1143,17 @@ func ShowPermittedVoicesDialog(
 		container.NewHBox(selectAllBtn, deselectAllBtn),
 		summaryLbl,
 	)
+	filterBar := container.NewBorder(nil, nil, nil, genderSel, searchEntry)
 
-	scroll := container.NewVScroll(listBox)
-	scroll.SetMinSize(fyne.NewSize(520, 360))
+	scroll := newPanelVScroll(newPaddingBox(2, 2, 6, 4, listBox))
+	scroll.SetMinSize(fyne.NewSize(660, 380))
 
 	desc := widget.NewLabel("Uncheck any voices you want to reserve (e.g. for your own alerts or VIPs) so they are never picked automatically for random chatters:")
 	desc.Wrapping = fyne.TextWrapWord
 
 	content := container.NewBorder(
-		container.NewVBox(desc, topBar, widget.NewSeparator()),
-		nil,
+		container.NewVBox(desc, topBar, filterBar, widget.NewSeparator()),
+		widget.NewSeparator(),
 		nil,
 		nil,
 		scroll,
@@ -750,6 +1173,6 @@ func ShowPermittedVoicesDialog(
 			onSave(disabled)
 		}
 	}, w)
-	dlg.Resize(fyne.NewSize(580, 500))
+	dlg.Resize(fyne.NewSize(740, 620))
 	dlg.Show()
 }

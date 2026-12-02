@@ -3,8 +3,10 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -32,6 +34,9 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
+
+// docShotsRefTime pins all displayed timestamps so repeated docshot runs are pixel-identical.
+var docShotsRefTime = time.Date(2026, 3, 15, 14, 42, 0, 0, time.Local)
 
 type docShotsFixture struct {
 	tmpDir     string
@@ -69,6 +74,7 @@ func (f *docShotsFixture) close(t *testing.T) {
 	if f.appObj != nil {
 		f.appObj.Quit()
 	}
+	tts.SetCustomVoiceBlends(nil)
 }
 
 func newDocShotsConfig() *config.Config {
@@ -84,6 +90,26 @@ func newDocShotsConfig() *config.Config {
 	cfg.TTS.UseGPU = true
 	cfg.TTS.NumThreads = 4
 	cfg.TTS.IdleUnloadMinutes = 15
+	cfg.TTS.CustomBlends = []config.CustomVoiceBlend{
+		{
+			ID:      "kokoro_blend:warm_narrator",
+			Name:    "Warm Narrator",
+			Family:  tts.ModelKokoro,
+			VoiceA:  "af_bella",
+			VoiceB:  "am_adam",
+			WeightB: 0.30,
+			Gender:  "f",
+		},
+		{
+			ID:      "supertonic_blend:calm_co_host",
+			Name:    "Calm Co-Host",
+			Family:  tts.ModelSupertonic,
+			VoiceA:  "supertonic:f1",
+			VoiceB:  "supertonic:m2",
+			WeightB: 0.35,
+			Gender:  "n",
+		},
+	}
 
 	cfg.Audio.DeviceID = "mock-vb-cable"
 	cfg.Audio.DeviceName = "VB-Cable Input (VB-Audio Virtual Cable)"
@@ -134,6 +160,7 @@ func newDocShotsConfig() *config.Config {
 
 	cfg.WebSocket.Enabled = true
 	cfg.WebSocket.Host = config.DefaultWebSocketHost
+	cfg.WebSocket.OverlayHost = config.DefaultWebSocketHost
 	cfg.WebSocket.Port = config.DefaultWebSocketPort
 	cfg.WebSocket.TTSOverlayEnabled = true
 	cfg.WebSocket.ChatOverlayEnabled = true
@@ -639,7 +666,7 @@ func createStubNativePlugin(t *testing.T, basePluginsDir string) {
 func seedDocShotsEvents(t *testing.T, sqlStore *eventlog.SQLiteBackend) {
 	t.Helper()
 	ctx := context.Background()
-	now := time.Now().UTC()
+	now := docShotsRefTime.UTC()
 
 	sessRow, err := sqlStore.StartSession(ctx, now.Add(-47*time.Minute), "twitch", "pixelstreamer")
 	if err != nil {
@@ -1004,10 +1031,12 @@ func newDocShotsFixture(t *testing.T) *docShotsFixture {
 	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{
 		ChatRetentionDays:  30,
 		EventRetentionDays: 90,
+		Now:                docShotsRefTime.UTC(),
 	}, sqlStore)
 	logMgr.SetEnabled(true)
 
 	secretStore := secrets.NewMemoryStore()
+	_ = secretStore.Set(config.SecretWebSocketAuthToken, "docshot-obs-token-0123456789abcdef")
 	_ = secretStore.Set(twitch.SecretTwitchUserID, "123456")
 	_ = secretStore.Set(twitch.SecretTwitchUserLogin, "pixelstreamer")
 	_ = secretStore.Set(twitch.SecretTwitchDisplayName, "PixelStreamer")
@@ -1077,6 +1106,9 @@ func newDocShotsFixture(t *testing.T) *docShotsFixture {
 	mw.settingsTab.SetSTTModelDir(sttDir)
 	mw.settingsTab.refreshDeviceList()
 	mw.settingsTab.refreshCaptureDeviceList()
+	if srv := session.WSServer(); srv != nil {
+		_ = srv.Stop()
+	}
 	mw.settingsTab.refreshListenSelectOptions()
 	mw.settingsTab.refreshOverlayHostSelectOptions()
 	mw.settingsTab.refreshWSStatusLabel()
@@ -1102,7 +1134,7 @@ func newDocShotsFixture(t *testing.T) *docShotsFixture {
 	mw.dashboardTab.RefreshLogs()
 
 	// Seed Bot tab live voice transcript & OBS status indicators
-	now := time.Now()
+	now := docShotsRefTime
 	mw.botTab.SyncVoiceTranscript(bot.VoiceTranscriptEvent{
 		Timestamp:    now.Add(-45 * time.Second),
 		RawText:      "Hey Crier, zoom in!",
@@ -1192,21 +1224,45 @@ func captureWindowPNG(t *testing.T, w fyne.Window, outPath string) {
 	if img == nil {
 		t.Fatalf("Canvas().Capture() returned nil for %s", outPath)
 	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png %s: %v", outPath, err)
+	}
+	if existing, err := os.ReadFile(outPath); err == nil {
+		if bytes.Equal(existing, buf.Bytes()) {
+			return
+		}
+		if oldImg, decErr := png.Decode(bytes.NewReader(existing)); decErr == nil && imagesEqualRGBA(oldImg, img) {
+			return
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		t.Fatalf("mkdir %s: %v", filepath.Dir(outPath), err)
 	}
-	f, err := os.Create(outPath)
-	if err != nil {
-		t.Fatalf("create %s: %v", outPath, err)
+	if err := os.WriteFile(outPath, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write %s: %v", outPath, err)
 	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
-			t.Errorf("close %s: %v", outPath, closeErr)
+}
+
+func imagesEqualRGBA(a, b image.Image) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ab := a.Bounds()
+	bb := b.Bounds()
+	if ab != bb {
+		return false
+	}
+	for y := ab.Min.Y; y < ab.Max.Y; y++ {
+		for x := ab.Min.X; x < ab.Max.X; x++ {
+			r1, g1, b1, a1 := a.At(x, y).RGBA()
+			r2, g2, b2, a2 := b.At(x, y).RGBA()
+			if r1 != r2 || g1 != g2 || b1 != b2 || a1 != a2 {
+				return false
+			}
 		}
-	}()
-	if err := png.Encode(f, img); err != nil {
-		t.Fatalf("encode png %s: %v", outPath, err)
 	}
+	return true
 }
 
 func TestGenerateDocShots(t *testing.T) {
@@ -1230,7 +1286,7 @@ func TestGenerateDocShots(t *testing.T) {
 	if fix.mw.dashboardTab != nil && fix.mw.dashboardTab.logView != nil {
 		dlg := fix.mw.dashboardTab.logView.openUserModerationModal(eventlog.Entry{
 			ID:            "doc-ev-8",
-			CreatedAt:     time.Now().Add(-10 * time.Second),
+			CreatedAt:     docShotsRefTime.Add(-10 * time.Second),
 			Platform:      "twitch",
 			Channel:       "#pixelstreamer",
 			Kind:          "chat",
@@ -1391,6 +1447,10 @@ func TestGenerateDocShots(t *testing.T) {
 	selectSettingsItem(st.logsTabItem, st.logsPanel, 1)
 	shot("settings-backups.png")
 
+	if srv := fix.session.WSServer(); srv != nil {
+		_ = srv.Stop()
+	}
+	st.refreshWSStatusLabel()
 	selectSettingsItem(st.obsTabItem, st.obsPanel, 0)
 	shot("settings-obs-overlays.png")
 
@@ -1408,6 +1468,9 @@ func TestGenerateDocShots(t *testing.T) {
 
 	selectSettingsItem(st.ttsTabItem, st.ttsPanel, 2)
 	shot("settings-tts-hardware.png")
+
+	selectSettingsItem(st.ttsTabItem, st.ttsPanel, 4)
+	shot("settings-tts-voice-blender.png")
 
 	selectSettingsItem(st.speechRecTabItem, st.speechRecPanel, 0)
 	shot("settings-speech-recognition.png")

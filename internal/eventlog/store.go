@@ -169,6 +169,9 @@ func (m *Manager) IsEnabled() bool {
 // SetRetentionPolicy updates the active dynamic created_at retention policy.
 func (m *Manager) SetRetentionPolicy(policy RetentionPolicy) {
 	m.mu.Lock()
+	if policy.Now.IsZero() && !m.policy.Now.IsZero() {
+		policy.Now = m.policy.Now
+	}
 	m.policy = policy
 	m.mu.Unlock()
 }

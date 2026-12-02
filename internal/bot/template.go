@@ -10,13 +10,14 @@ import (
 
 // TemplateContext provides variable & argument lookup for single-pass %token% interpolation.
 type TemplateContext struct {
-	Args       map[string]string
-	ActionVars map[string]string
-	Store      *Store
-	Platform   string
-	UserID     string
-	LookupOBS  func(key string) (string, bool)
-	LookupCC   func(key string) (string, bool)
+	Args              map[string]string
+	ActionVars        map[string]string
+	Store             *Store
+	Platform          string
+	UserID            string
+	LookupOBS         func(key string) (string, bool)
+	LookupCC          func(key string) (string, bool)
+	LookupChannelInfo func(subject, field string) (string, bool)
 }
 
 // Interpolate expands %key%, %global.key%, %user.key%, %random(min,max)%, and %pick(a,b,c)%
@@ -133,6 +134,27 @@ func evalToken(token string, ctx TemplateContext) (string, bool) {
 				}
 			}
 			return resolveListAccessor("", accessor)
+		}
+	}
+
+	if ctx.LookupChannelInfo != nil {
+		switch lower {
+		case "user.streamtitle":
+			if val, ok := ctx.LookupChannelInfo("user", "streamTitle"); ok {
+				return val, true
+			}
+		case "user.category":
+			if val, ok := ctx.LookupChannelInfo("user", "category"); ok {
+				return val, true
+			}
+		case "targetuser.streamtitle":
+			if val, ok := ctx.LookupChannelInfo("targetUser", "streamTitle"); ok {
+				return val, true
+			}
+		case "targetuser.category":
+			if val, ok := ctx.LookupChannelInfo("targetUser", "category"); ok {
+				return val, true
+			}
 		}
 	}
 

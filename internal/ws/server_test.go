@@ -550,7 +550,55 @@ func TestServerOverlayEndpointsAndFeatureGating(t *testing.T) {
 		t.Fatalf("expected SSE data containing 'Live via SSE!', got %q", gotData)
 	}
 
-	// 7. Test /overlay/designer and /api/overlay/style
+	// 7. Test /overlay/preview (always on when an overlay is enabled), opt-in /overlay/designer (404 by default), and /api/overlay/style
+	resPreview, err := client.Get(baseURL + "/overlay/preview")
+	if err != nil {
+		t.Fatalf("GET /overlay/preview failed: %v", err)
+	}
+	bodyPreview, _ := io.ReadAll(resPreview.Body)
+	_ = resPreview.Body.Close()
+	if resPreview.StatusCode != http.StatusOK || !strings.Contains(string(bodyPreview), "Live Overlay Preview") {
+		t.Fatalf("unexpected /overlay/preview response: status=%d", resPreview.StatusCode)
+	}
+	for _, want := range []string{`data-bg="checker"`, `data-bg="dark"`, `data-bg="light"`, "unifiedPreviewFrame", "q.set('preview', '1')", "fitFrame", "tc:unified:meta", "tc:overlay:close", "beforeunload", "pagehide"} {
+		if !strings.Contains(string(bodyPreview), want) {
+			t.Fatalf("expected /overlay/preview to contain %q", want)
+		}
+	}
+	if strings.Contains(string(bodyPreview), "new EventSource") {
+		t.Fatalf("expected /overlay/preview not to open a duplicate EventSource")
+	}
+
+	resUniPreview, err := client.Get(baseURL + "/overlay?preview=1")
+	if err != nil {
+		t.Fatalf("GET /overlay?preview=1 failed: %v", err)
+	}
+	bodyUniPreview, _ := io.ReadAll(resUniPreview.Body)
+	_ = resUniPreview.Body.Close()
+	if resUniPreview.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on /overlay?preview=1, got %d", resUniPreview.StatusCode)
+	}
+	for _, want := range []string{"renderPreviewDummyData", "StreamerFan42", "NightOwl:", "Carlos_MX:", "PixelHero:", "se.finished", "se.text", "beforeunload", "pagehide", "closeAllStreams", "tc:unified:meta", "tc:overlay:close", "applyPluginStyleMsg"} {
+		if !strings.Contains(string(bodyUniPreview), want) {
+			t.Fatalf("expected /overlay?preview=1 to contain %q", want)
+		}
+	}
+	for _, bad := range []string{"se.started", "se.spokenText"} {
+		if strings.Contains(string(bodyUniPreview), bad) {
+			t.Fatalf("did not expect /overlay?preview=1 to reference non-existent field %q", bad)
+		}
+	}
+
+	resDesignerOff, err := client.Get(baseURL + "/overlay/designer")
+	if err != nil {
+		t.Fatalf("GET /overlay/designer (disabled) failed: %v", err)
+	}
+	_ = resDesignerOff.Body.Close()
+	if resDesignerOff.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for opt-in /overlay/designer when disabled, got %d", resDesignerOff.StatusCode)
+	}
+
+	srv.SetOverlayDesignerEnabled(true)
 	resDesigner, err := client.Get(baseURL + "/overlay/designer")
 	if err != nil {
 		t.Fatalf("GET /overlay/designer failed: %v", err)
@@ -612,14 +660,24 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 		t.Fatalf("unexpected /overlay/subtitles response: status=%d", resSub.StatusCode)
 	}
 
-	// 2. /overlay/designer works when only Subtitles Overlay is enabled
+	// 2. /overlay/preview works when only Subtitles Overlay is enabled, while /overlay/designer requires opt-in
+	resPreviewSub, err := client.Get(baseURL + "/overlay/preview")
+	if err != nil {
+		t.Fatalf("GET /overlay/preview failed: %v", err)
+	}
+	_ = resPreviewSub.Body.Close()
+	if resPreviewSub.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on /overlay/preview when SubtitlesOverlayEnabled=true, got %d", resPreviewSub.StatusCode)
+	}
+
+	srv.SetOverlayDesignerEnabled(true)
 	resDesigner, err := client.Get(baseURL + "/overlay/designer")
 	if err != nil {
 		t.Fatalf("GET /overlay/designer failed: %v", err)
 	}
 	_ = resDesigner.Body.Close()
 	if resDesigner.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK on /overlay/designer when SubtitlesOverlayEnabled=true, got %d", resDesigner.StatusCode)
+		t.Fatalf("expected 200 OK on /overlay/designer when SubtitlesOverlayEnabled=true and opt-in enabled, got %d", resDesigner.StatusCode)
 	}
 
 	// 3. /api/overlay/subtitles snapshot -> 200 OK
@@ -781,15 +839,17 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 		t.Fatal("expected OverlayRev to be populated on /api/overlay/style")
 	}
 
-	// 6. Disabling SubtitlesOverlay returns 404 on both /overlay/subtitles and /overlay
+	// 6. Disabling SubtitlesOverlay returns 404 on /overlay/subtitles, /overlay, and /overlay/preview
 	srv.SetSubtitlesOverlayEnabled(false)
-	resDisabled, err := client.Get(baseURL + "/overlay/subtitles")
-	if err != nil {
-		t.Fatalf("GET disabled /overlay/subtitles failed: %v", err)
-	}
-	_ = resDisabled.Body.Close()
-	if resDisabled.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 when SubtitlesOverlayEnabled=false, got %d", resDisabled.StatusCode)
+	for _, route := range []string{"/overlay/subtitles", "/overlay/preview"} {
+		resDisabled, err := client.Get(baseURL + route)
+		if err != nil {
+			t.Fatalf("GET disabled %s failed: %v", route, err)
+		}
+		_ = resDisabled.Body.Close()
+		if resDisabled.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 on %s when all overlays disabled, got %d", route, resDisabled.StatusCode)
+		}
 	}
 }
 
@@ -865,6 +925,17 @@ func TestOverlayEmoteAndCheermoteSupport(t *testing.T) {
 	}
 	srv.SetAuthToken("")
 
+	resPrev, err := client.Get(baseURL + "/overlay?preview=1")
+	if err != nil {
+		t.Fatalf("GET /overlay?preview=1 failed: %v", err)
+	}
+	prevRaw, _ := io.ReadAll(resPrev.Body)
+	_ = resPrev.Body.Close()
+	if resPrev.StatusCode != http.StatusOK || !strings.Contains(string(prevRaw), "cheermote-bits") || !strings.Contains(string(prevRaw), `class="emote"`) {
+		t.Fatalf("expected /overlay?preview=1 to include sample emotes and cheermotes")
+	}
+
+	srv.SetOverlayDesignerEnabled(true)
 	resDes, err := client.Get(baseURL + "/overlay/designer")
 	if err != nil {
 		t.Fatalf("GET /overlay/designer failed: %v", err)

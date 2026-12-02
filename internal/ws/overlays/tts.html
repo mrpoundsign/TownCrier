@@ -179,6 +179,23 @@
   let activeId = '';
   let hideTimer = null;
   let wsDisconnected = false;
+  let activeWS = null;
+  let wsReconnectTimer = null;
+  let pageUnloading = false;
+
+  function closeWS() {
+    pageUnloading = true;
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    if (activeWS) {
+      try { activeWS.close(); } catch (_) {}
+      activeWS = null;
+    }
+  }
+  window.addEventListener('beforeunload', closeWS);
+  window.addEventListener('pagehide', closeWS);
 
   function showSpeech(ev) {
     if (hideTimer) {
@@ -212,9 +229,19 @@
   }
 
   function connect() {
+    if (pageUnloading) return;
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    if (activeWS) {
+      try { activeWS.close(); } catch (_) {}
+      activeWS = null;
+    }
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = proto + '//' + window.location.host + '/ws' + (token ? '?token=' + encodeURIComponent(token) : '');
     const ws = new WebSocket(wsUrl);
+    activeWS = ws;
 
     ws.onopen = function() {
       if (wsDisconnected) {
@@ -255,7 +282,12 @@
 
     ws.onclose = function() {
       wsDisconnected = true;
-      setTimeout(connect, 2000);
+      if (activeWS === ws) {
+        activeWS = null;
+      }
+      if (!pageUnloading && !wsReconnectTimer) {
+        wsReconnectTimer = setTimeout(connect, 2000);
+      }
     };
   }
 

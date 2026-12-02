@@ -459,6 +459,7 @@
 (function() {
   const params = new URLSearchParams(window.location.search);
   const token = params.get('token') || '';
+  const isPreview = params.get('preview') === '1' || params.get('preview') === 'true';
   const wOverride = parseInt(params.get('w') || '0', 10);
   const hOverride = parseInt(params.get('h') || '0', 10);
   const partialOverride = (params.get('partial') || '').trim().toLowerCase();
@@ -493,14 +494,19 @@
 
   let canvasW = 1920;
   let canvasH = 1080;
+  let pageUnloading = false;
   let chatConnected = false;
   let chatDisconnected = false;
+  let chatES = null;
   let chatReconnectTimer = null;
   let subConnected = false;
   let subDisconnected = false;
+  let subES = null;
   let subReconnectTimer = null;
   let wsConnected = false;
   let wsDisconnected = false;
+  let ttsWS = null;
+  let ttsReconnectTimer = null;
   let unifiedReloadES = null;
   let unifiedReloadDisconnected = false;
   let unifiedReloadTimer = null;
@@ -520,6 +526,14 @@
   let loadedOverlayRev = '';
   const pluginSlots = Object.create(null);
 
+  function notifyParent(payload) {
+    if (window.parent && window.parent !== window) {
+      try {
+        window.parent.postMessage(payload, window.location.origin);
+      } catch (_) {}
+    }
+  }
+
   function cacheBust(url) {
     return url + (url.indexOf('?') >= 0 ? '&' : '?') + '_ts=' + Date.now();
   }
@@ -536,6 +550,7 @@
     const asset = sanitizeAssetPath(w.entry_asset);
     const q = new URLSearchParams();
     q.set('embedded', '1');
+    if (isPreview) q.set('preview', '1');
     if (w.widget_id) q.set('widget', w.widget_id);
     if (token) q.set('token', token);
     return '/plugins/' + encodeURIComponent(w.plugin_uuid) + '/overlay/' + asset + '?' + q.toString();
@@ -553,8 +568,83 @@
     } catch (_) {}
   }
 
+  function applyPluginStyleMsg(msg) {
+    if (!msg) return;
+    const key = 'plugin:' + (msg.plugin_uuid || '') + ':' + (msg.widget_id || '');
+    const entry = pluginSlots[key];
+    if (entry && msg.style) {
+      entry.widget.style = msg.style;
+      if (msg.host_theme) entry.hostTheme = msg.host_theme;
+      postStyleToPluginFrame(entry, entry.hostTheme);
+    }
+  }
+
+  function closeUnifiedReloadStream() {
+    if (unifiedReloadTimer) {
+      clearTimeout(unifiedReloadTimer);
+      unifiedReloadTimer = null;
+    }
+    if (unifiedReloadES) {
+      try { unifiedReloadES.close(); } catch (_) {}
+      unifiedReloadES = null;
+    }
+    unifiedReloadDisconnected = false;
+  }
+
+  function closeAllStreams() {
+    pageUnloading = true;
+    closeUnifiedReloadStream();
+    if (chatReconnectTimer) {
+      clearTimeout(chatReconnectTimer);
+      chatReconnectTimer = null;
+    }
+    if (subReconnectTimer) {
+      clearTimeout(subReconnectTimer);
+      subReconnectTimer = null;
+    }
+    if (ttsReconnectTimer) {
+      clearTimeout(ttsReconnectTimer);
+      ttsReconnectTimer = null;
+    }
+    if (metaRetryTimer) {
+      clearTimeout(metaRetryTimer);
+      metaRetryTimer = null;
+    }
+    if (chatES) {
+      try { chatES.close(); } catch (_) {}
+      chatES = null;
+    }
+    if (subES) {
+      try { subES.close(); } catch (_) {}
+      subES = null;
+    }
+    if (ttsWS) {
+      try { ttsWS.close(); } catch (_) {}
+      ttsWS = null;
+    }
+    chatConnected = false;
+    subConnected = false;
+    wsConnected = false;
+    Object.keys(pluginSlots).forEach(function(k) {
+      const entry = pluginSlots[k];
+      if (entry && entry.iframe && entry.iframe.contentWindow) {
+        try {
+          entry.iframe.contentWindow.postMessage({ type: 'tc:overlay:close' }, window.location.origin);
+        } catch (_) {}
+      }
+    });
+  }
+
+  window.addEventListener('beforeunload', closeAllStreams);
+  window.addEventListener('pagehide', closeAllStreams);
+  window.addEventListener('message', function(ev) {
+    if (ev.origin === window.location.origin && ev.data && ev.data.type === 'tc:overlay:close') {
+      closeAllStreams();
+    }
+  });
+
   function ensureUnifiedReloadStream() {
-    if (unifiedReloadES) return;
+    if (pageUnloading || unifiedReloadES) return;
     if (unifiedReloadTimer) {
       clearTimeout(unifiedReloadTimer);
       unifiedReloadTimer = null;
@@ -562,6 +652,7 @@
     const es = new EventSource('/api/overlay/events' + qSuffix);
     unifiedReloadES = es;
     es.onopen = function() {
+      notifyParent({ type: 'tc:unified:status', status: 'synced' });
       if (unifiedReloadDisconnected) {
         unifiedReloadDisconnected = false;
         loadAllMeta();
@@ -569,6 +660,11 @@
     };
     es.addEventListener('reload', function() {
       loadAllMeta();
+    });
+    es.addEventListener('plugin_style', function(e) {
+      try {
+        applyPluginStyleMsg(JSON.parse(e.data || '{}'));
+      } catch (_) {}
     });
     es.onmessage = function(e) {
       try {
@@ -584,6 +680,8 @@
         unifiedReloadES = null;
       }
       try { es.close(); } catch (_) {}
+      if (pageUnloading) return;
+      notifyParent({ type: 'tc:unified:status', status: 'reconnecting' });
       if (!unifiedReloadTimer) {
         unifiedReloadTimer = setTimeout(ensureUnifiedReloadStream, 2000);
       }
@@ -752,6 +850,7 @@
       .catch(function() {});
   }
   function ensureChatStream() {
+    if (pageUnloading) return;
     loadChatSnapshot();
     if (chatConnected) return;
     if (chatReconnectTimer) {
@@ -760,6 +859,7 @@
     }
     chatConnected = true;
     const es = new EventSource('/api/overlay/stream?limit=25' + (token ? '&token=' + encodeURIComponent(token) : ''));
+    chatES = es;
     es.onopen = function() {
       if (chatDisconnected) {
         chatDisconnected = false;
@@ -771,6 +871,8 @@
         const ev = JSON.parse(e.data);
         if (ev.kind === 'reload') {
           loadAllMeta();
+        } else if (ev.kind === 'plugin_style' && ev.plugin_style) {
+          applyPluginStyleMsg(ev.plugin_style);
         } else if (ev.kind === 'chat_reload') {
           if (chatSessionMode !== 'all') {
             loadChatSnapshot();
@@ -794,8 +896,11 @@
     es.onerror = function() {
       chatConnected = false;
       chatDisconnected = true;
+      if (chatES === es) {
+        chatES = null;
+      }
       try { es.close(); } catch (_) {}
-      if (!chatReconnectTimer) {
+      if (!pageUnloading && !chatReconnectTimer) {
         chatReconnectTimer = setTimeout(ensureChatStream, 2000);
       }
     };
@@ -1190,6 +1295,7 @@
       .catch(function() {});
   }
   function ensureSubtitlesStream() {
+    if (pageUnloading) return;
     loadSubtitlesSnapshot();
     if (subConnected) return;
     if (subReconnectTimer) {
@@ -1198,6 +1304,7 @@
     }
     subConnected = true;
     const es = new EventSource('/api/overlay/subtitles/stream' + qSuffix);
+    subES = es;
     es.onopen = function() {
       if (subDisconnected) {
         subDisconnected = false;
@@ -1237,8 +1344,11 @@
     es.onerror = function() {
       subConnected = false;
       subDisconnected = true;
+      if (subES === es) {
+        subES = null;
+      }
       try { es.close(); } catch (_) {}
-      if (!subReconnectTimer) {
+      if (!pageUnloading && !subReconnectTimer) {
         subReconnectTimer = setTimeout(ensureSubtitlesStream, 2000);
       }
     };
@@ -1250,11 +1360,50 @@
   const ttsSpeaker = document.getElementById('ttsSpeaker');
   const ttsVoice = document.getElementById('ttsVoice');
   const ttsCaption = document.getElementById('ttsCaption');
+  let ttsActiveID = '';
+  let ttsHideTimer = null;
+
+  function showTTSSpeech(se) {
+    if (ttsHideTimer) {
+      clearTimeout(ttsHideTimer);
+      ttsHideTimer = null;
+    }
+    ttsActiveID = se.id || '';
+    const p = (se.platform || 'tts').toLowerCase();
+    ttsPlat.className = 'badge ' + p;
+    ttsPlat.textContent = p.toUpperCase();
+    ttsSpeaker.className = 'speaker ' + p;
+    ttsSpeaker.textContent = se.username || 'Chat TTS';
+    if (se.voiceId) {
+      ttsVoice.textContent = se.voiceId;
+      ttsVoice.style.display = 'inline-block';
+    } else {
+      ttsVoice.style.display = 'none';
+    }
+    ttsCaption.textContent = se.text || '';
+    ttsCard.classList.add('visible');
+    ttsHideTimer = setTimeout(hideTTSSpeech, 30000);
+  }
+
+  function hideTTSSpeech() {
+    if (ttsHideTimer) {
+      clearTimeout(ttsHideTimer);
+      ttsHideTimer = null;
+    }
+    ttsActiveID = '';
+    ttsCard.classList.remove('visible');
+  }
+
   function ensureTTSWS() {
-    if (wsConnected) return;
+    if (pageUnloading || wsConnected) return;
+    if (ttsReconnectTimer) {
+      clearTimeout(ttsReconnectTimer);
+      ttsReconnectTimer = null;
+    }
     wsConnected = true;
     const proto = (window.location.protocol === 'https:') ? 'wss://' : 'ws://';
     const ws = new WebSocket(proto + window.location.host + '/ws' + qSuffix);
+    ttsWS = ws;
     ws.onopen = function() {
       if (wsDisconnected) {
         wsDisconnected = false;
@@ -1266,27 +1415,105 @@
         const msg = JSON.parse(ev.data);
         if (msg.speechEvent) {
           const se = msg.speechEvent;
-          if (se.started) {
-            const p = (se.platform || 'chat').toLowerCase();
-            ttsPlat.className = 'badge ' + p;
-            ttsPlat.textContent = p;
-            ttsSpeaker.textContent = se.displayName || se.username || 'Chat';
-            ttsVoice.textContent = se.voiceId || '';
-            ttsCaption.textContent = se.spokenText || '';
-            ttsCard.classList.add('visible');
-          } else {
-            ttsCard.classList.remove('visible');
+          if (se.finished) {
+            if (!ttsActiveID || se.id === ttsActiveID) {
+              hideTTSSpeech();
+            }
+          } else if (se.text) {
+            showTTSSpeech(se);
           }
         } else if (msg.state) {
           loadAllMeta();
+          const st = msg.state;
+          if (st.panicked || !st.currentlySpeaking) {
+            hideTTSSpeech();
+          } else if (!ttsActiveID && st.currentlySpeaking) {
+            showTTSSpeech({
+              id: 'state-init',
+              text: st.currentlySpeaking,
+              voiceId: st.currentVoice || '',
+              username: 'Now Speaking',
+              platform: 'tts'
+            });
+          }
         }
       } catch (_) {}
     };
     ws.onclose = function() {
       wsConnected = false;
       wsDisconnected = true;
-      setTimeout(ensureTTSWS, 2500);
+      if (ttsWS === ws) {
+        ttsWS = null;
+      }
+      if (!pageUnloading && !ttsReconnectTimer) {
+        ttsReconnectTimer = setTimeout(ensureTTSWS, 2500);
+      }
     };
+  }
+
+  const previewSampleSentences = {
+    en: { badge: 'EN', text: 'Hello everyone, welcome back to the stream!' },
+    es: { badge: 'ES', text: '¡Hola a todos, bienvenidos de nuevo al directo!' },
+    tl: { badge: 'FIL', text: 'Kumusta sa inyong lahat, maligayang pagbabalik sa stream!' },
+    ja: { badge: 'JA', text: '皆さんこんにちは、配信にお帰りなさい！' },
+    fr: { badge: 'FR', text: 'Bonjour à tous, bon retour sur le stream !' },
+    de: { badge: 'DE', text: 'Hallo zusammen, willkommen zurück im Stream!' },
+    it: { badge: 'IT', text: 'Ciao a tutti, bentornati nella live!' },
+    pt: { badge: 'PT', text: 'Olá a todos, bem-vindos de volta à live!' },
+    ko: { badge: 'KO', text: '여러분 안녕하세요, 방송에 다시 오신 것을 환영합니다!' },
+    zh: { badge: 'ZH', text: '大家好，欢迎回到直播间！' },
+    ru: { badge: 'RU', text: 'Всем привет, с возвращением на стрим!' },
+    hi: { badge: 'HI', text: 'सभी को नमस्ते, स्ट्रीम में आपका फिर से स्वागत है!' }
+  };
+
+  function renderPreviewDummyData(data) {
+    if (data && data.tts_enabled) {
+      ttsPlat.className = 'badge twitch';
+      ttsPlat.textContent = 'TWITCH';
+      ttsSpeaker.className = 'speaker twitch';
+      ttsSpeaker.textContent = 'StreamerFan42';
+      ttsVoice.textContent = 'kokoro:af_heart';
+      ttsVoice.style.display = 'inline-block';
+      ttsCaption.textContent = 'StreamerFan42 says: This stream overlay looks awesome!';
+      ttsCard.classList.add('visible');
+    } else {
+      ttsCard.classList.remove('visible');
+    }
+
+    if (data && data.chat_enabled) {
+      clearChatFeed();
+      const rows = [
+        '<div class="msg"><span class="status">🗣️</span><span class="plat twitch">twitch</span><span class="user twitch">NightOwl:</span><span class="text">Let\'s gooo! <img class="emote" alt=":)" title=":)" src="data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 28 28\'%3E%3Ccircle cx=\'14\' cy=\'14\' r=\'12\' fill=\'%23FACC15\'/%3E%3Ccircle cx=\'10\' cy=\'11\' r=\'2\' fill=\'%230F172A\'/%3E%3Ccircle cx=\'18\' cy=\'11\' r=\'2\' fill=\'%230F172A\'/%3E%3Cpath d=\'M9 16c1.4 2.8 8.6 2.8 10 0\' stroke=\'%230F172A\' stroke-width=\'2.2\' stroke-linecap=\'round\' fill=\'none\'/%3E%3C/svg%3E"> <span class="cheermote"><img class="emote" alt="Cheer100" title="Cheer100" src="data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 28 28\'%3E%3Cpolygon points=\'14,2 25,11 14,26 3,11\' fill=\'%239C3EE8\'/%3E%3Cpolygon points=\'14,2 20,11 14,26\' fill=\'%23C084FC\' opacity=\'0.65\'/%3E%3C/svg%3E"><span class="cheermote-bits" style="color:#9c3ee8">100</span></span> Great raid earlier!</span></div>',
+        '<div class="msg"><span class="status">🗣️</span><span class="plat youtube">youtube</span><span class="user youtube">Carlos_MX:</span><span class="text">Hello friends, this stream is amazing today! <img class="emote" alt=":star:" title=":star:" src="data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 28 28\'%3E%3Cpolygon points=\'14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6\' fill=\'%2338BDF8\'/%3E%3C/svg%3E"></span><span class="trans">🌐 ¡Hola amigos, este directo está increíble hoy! <img class="emote" alt=":star:" title=":star:" src="data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 28 28\'%3E%3Cpolygon points=\'14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6\' fill=\'%2338BDF8\'/%3E%3C/svg%3E"></span></div>',
+        '<div class="msg paid"><span class="status">⏳</span><span class="plat kick">kick</span><span class="user kick">PixelHero:</span><span class="text">Raided with 45 viewers</span></div>'
+      ];
+      chatFeed.innerHTML = rows.join('');
+    } else {
+      clearChatFeed();
+    }
+
+    if (data && data.subtitles_enabled) {
+      subFadeSeconds = 0;
+      if (subFadeTimer) { clearTimeout(subFadeTimer); subFadeTimer = null; }
+      subMicPill.classList.add('visible');
+      const langs = (Array.isArray(data.target_languages) && data.target_languages.length > 0) ? data.target_languages : ['en', 'es', 'ja'];
+      const sampleLines = langs.map(function(rawCode, idx) {
+        const code = String(rawCode || 'en').toLowerCase();
+        const s = previewSampleSentences[code] || { badge: code.toUpperCase(), text: previewSampleSentences.en.text };
+        return {
+          lang: code,
+          label: s.badge,
+          text: s.text,
+          is_original: idx === 0
+        };
+      });
+      rollingUtts = [];
+      upsertRollingUtterance({ id: 'preview-sub', is_partial: false }, sampleLines);
+      renderRollingDOM(true);
+    } else {
+      hideSubCard();
+      subMicPill.classList.remove('visible');
+    }
   }
 
   function loadAllMeta() {
@@ -1311,6 +1538,7 @@
         canvasW = (wOverride > 0) ? wOverride : (data.unified_width || 1920);
         canvasH = (hOverride > 0) ? hOverride : (data.unified_height || 1080);
         fitCanvas();
+        notifyParent({ type: 'tc:unified:meta', width: canvasW, height: canvasH });
 
         chatTTSScopedCSS.textContent = scopeCSS(data.custom_css || '', '#widgetTTS, #widgetChat');
         subtitlesScopedCSS.textContent = scopeCSS(data.subtitles_custom_css || '', '#widgetSubtitles');
@@ -1359,9 +1587,16 @@
           } catch (_) {}
         }
 
-        if (applySlot(slotTTS, widgetTTS, layout.tts, !!data.tts_enabled, 1)) ensureTTSWS();
-        if (applySlot(slotChat, widgetChat, layout.chat, !!data.chat_enabled, 2)) ensureChatStream();
-        if (applySlot(slotSubtitles, widgetSubtitles, layout.subtitles, !!data.subtitles_enabled, 3)) ensureSubtitlesStream();
+        const showTTS = applySlot(slotTTS, widgetTTS, layout.tts, !!data.tts_enabled, 1);
+        const showChat = applySlot(slotChat, widgetChat, layout.chat, !!data.chat_enabled, 2);
+        const showSub = applySlot(slotSubtitles, widgetSubtitles, layout.subtitles, !!data.subtitles_enabled, 3);
+        if (isPreview) {
+          renderPreviewDummyData(data);
+        } else {
+          if (showTTS) ensureTTSWS();
+          if (showChat) ensureChatStream();
+          if (showSub) ensureSubtitlesStream();
+        }
 
         const pluginWidgets = Array.isArray(data.plugin_widgets) ? data.plugin_widgets : [];
         const hostTheme = data.host_theme || {};
@@ -1425,16 +1660,22 @@
           }
         });
 
-        ensureUnifiedReloadStream();
+        if (isPreview || !showChat) {
+          ensureUnifiedReloadStream();
+        } else {
+          // Live /overlay with active Chat SSE already receives reload & plugin_style events on /api/overlay/stream.
+          closeUnifiedReloadStream();
+        }
       })
       .catch(function() {
+        if (pageUnloading) return;
+        notifyParent({ type: 'tc:unified:status', status: 'offline' });
         if (!metaRetryTimer) {
           metaRetryTimer = setTimeout(loadAllMeta, 2500);
         }
       });
   }
 
-  ensureUnifiedReloadStream();
   loadAllMeta();
 })();
 </script>

@@ -91,32 +91,33 @@ var PiperVoiceCatalog = []VoiceOption{
 	{ID: "piper:spk_20", Label: "Piper LibriTTS — Storyteller Male (piper:spk_20)", SIDv019: 20},
 }
 
-// KokoroIntlVoiceCatalog lists the 25 multilingual international Kokoro voices (Spanish, French, Hindi, Italian, Japanese, Portuguese, Mandarin).
+// KokoroIntlVoiceCatalog lists the 26 multilingual international Kokoro voices (Spanish, French, Hindi, Italian, Japanese, Portuguese, Mandarin).
 var KokoroIntlVoiceCatalog = []VoiceOption{
 	{ID: "kokoro_intl:ef_dora", Label: "Dora — Spanish Female (kokoro_intl:ef_dora)", SIDv019: 0, SIDv10: 28},
 	{ID: "kokoro_intl:em_alex", Label: "Alex — Spanish Male (kokoro_intl:em_alex)", SIDv019: 0, SIDv10: 29},
-	{ID: "kokoro_intl:em_santa", Label: "Santa — Spanish Male (kokoro_intl:em_santa)", SIDv019: 0, SIDv10: 30},
-	{ID: "kokoro_intl:ff_siwis", Label: "Siwis — French Female (kokoro_intl:ff_siwis)", SIDv019: 0, SIDv10: 31},
-	{ID: "kokoro_intl:hf_alpha", Label: "Alpha — Hindi Female (kokoro_intl:hf_alpha)", SIDv019: 0, SIDv10: 32},
-	{ID: "kokoro_intl:hf_beta", Label: "Beta — Hindi Female (kokoro_intl:hf_beta)", SIDv019: 0, SIDv10: 33},
-	{ID: "kokoro_intl:hm_omega", Label: "Omega — Hindi Male (kokoro_intl:hm_omega)", SIDv019: 0, SIDv10: 34},
-	{ID: "kokoro_intl:hm_psi", Label: "Psi — Hindi Male (kokoro_intl:hm_psi)", SIDv019: 0, SIDv10: 35},
-	{ID: "kokoro_intl:if_sara", Label: "Sara — Italian Female (kokoro_intl:if_sara)", SIDv019: 0, SIDv10: 36},
-	{ID: "kokoro_intl:im_nicola", Label: "Nicola — Italian Male (kokoro_intl:im_nicola)", SIDv019: 0, SIDv10: 37},
-	{ID: "kokoro_intl:jf_alpha", Label: "Alpha — Japanese Female (kokoro_intl:jf_alpha)", SIDv019: 0, SIDv10: 38},
-	{ID: "kokoro_intl:jf_gongitsune", Label: "Gongitsune — Japanese Female (kokoro_intl:jf_gongitsune)", SIDv019: 0, SIDv10: 39},
-	{ID: "kokoro_intl:jf_nezumi", Label: "Nezumi — Japanese Female (kokoro_intl:jf_nezumi)", SIDv019: 0, SIDv10: 40},
-	{ID: "kokoro_intl:jf_tebukuro", Label: "Tebukuro — Japanese Female (kokoro_intl:jf_tebukuro)", SIDv019: 0, SIDv10: 41},
-	{ID: "kokoro_intl:jm_kumo", Label: "Kumo — Japanese Male (kokoro_intl:jm_kumo)", SIDv019: 0, SIDv10: 42},
-	{ID: "kokoro_intl:pf_dora", Label: "Dora — Portuguese Female (kokoro_intl:pf_dora)", SIDv019: 0, SIDv10: 43},
-	{ID: "kokoro_intl:pm_alex", Label: "Alex — Portuguese Male (kokoro_intl:pm_alex)", SIDv019: 0, SIDv10: 44},
-	{ID: "kokoro_intl:pm_santa", Label: "Santa — Portuguese Male (kokoro_intl:pm_santa)", SIDv019: 0, SIDv10: 45},
-	{ID: "kokoro_intl:zf_xiaobei", Label: "Xiaobei — Mandarin Female (kokoro_intl:zf_xiaobei)", SIDv019: 0, SIDv10: 46},
-	{ID: "kokoro_intl:zf_xiaoni", Label: "Xiaoni — Mandarin Female (kokoro_intl:zf_xiaoni)", SIDv019: 0, SIDv10: 47},
-	{ID: "kokoro_intl:zf_xiaoxiao", Label: "Xiaoxiao — Mandarin Female (kokoro_intl:zf_xiaoxiao)", SIDv019: 0, SIDv10: 48},
-	{ID: "kokoro_intl:zf_xiaoyi", Label: "Xiaoyi — Mandarin Female (kokoro_intl:zf_xiaoyi)", SIDv019: 0, SIDv10: 49},
-	{ID: "kokoro_intl:zm_yunjian", Label: "Yunjian — Mandarin Male (kokoro_intl:zm_yunjian)", SIDv019: 0, SIDv10: 50},
-	{ID: "kokoro_intl:zm_yunxi", Label: "Yunxi — Mandarin Male (kokoro_intl:zm_yunxi)", SIDv019: 0, SIDv10: 51},
+	{ID: "kokoro_intl:em_santa", Label: "Santa — Spanish Male (kokoro_intl:em_santa)", SIDv019: 0, SIDv10: 53},
+	{ID: "kokoro_intl:ff_siwis", Label: "Siwis — French Female (kokoro_intl:ff_siwis)", SIDv019: 0, SIDv10: 30},
+	{ID: "kokoro_intl:hf_alpha", Label: "Alpha — Hindi Female (kokoro_intl:hf_alpha)", SIDv019: 0, SIDv10: 31},
+	{ID: "kokoro_intl:hf_beta", Label: "Beta — Hindi Female (kokoro_intl:hf_beta)", SIDv019: 0, SIDv10: 32},
+	{ID: "kokoro_intl:hm_omega", Label: "Omega — Hindi Male (kokoro_intl:hm_omega)", SIDv019: 0, SIDv10: 33},
+	{ID: "kokoro_intl:hm_psi", Label: "Psi — Hindi Male (kokoro_intl:hm_psi)", SIDv019: 0, SIDv10: 34},
+	{ID: "kokoro_intl:if_sara", Label: "Sara — Italian Female (kokoro_intl:if_sara)", SIDv019: 0, SIDv10: 35},
+	{ID: "kokoro_intl:im_nicola", Label: "Nicola — Italian Male (kokoro_intl:im_nicola)", SIDv019: 0, SIDv10: 36},
+	{ID: "kokoro_intl:jf_alpha", Label: "Alpha — Japanese Female (kokoro_intl:jf_alpha)", SIDv019: 0, SIDv10: 37},
+	{ID: "kokoro_intl:jf_gongitsune", Label: "Gongitsune — Japanese Female (kokoro_intl:jf_gongitsune)", SIDv019: 0, SIDv10: 38},
+	{ID: "kokoro_intl:jf_nezumi", Label: "Nezumi — Japanese Female (kokoro_intl:jf_nezumi)", SIDv019: 0, SIDv10: 39},
+	{ID: "kokoro_intl:jf_tebukuro", Label: "Tebukuro — Japanese Female (kokoro_intl:jf_tebukuro)", SIDv019: 0, SIDv10: 40},
+	{ID: "kokoro_intl:jm_kumo", Label: "Kumo — Japanese Male (kokoro_intl:jm_kumo)", SIDv019: 0, SIDv10: 41},
+	{ID: "kokoro_intl:pf_dora", Label: "Dora — Portuguese Female (kokoro_intl:pf_dora)", SIDv019: 0, SIDv10: 42},
+	{ID: "kokoro_intl:pm_alex", Label: "Alex — Portuguese Male (kokoro_intl:pm_alex)", SIDv019: 0, SIDv10: 43},
+	{ID: "kokoro_intl:pm_santa", Label: "Santa — Portuguese Male (kokoro_intl:pm_santa)", SIDv019: 0, SIDv10: 44},
+	{ID: "kokoro_intl:zf_xiaobei", Label: "Xiaobei — Mandarin Female (kokoro_intl:zf_xiaobei)", SIDv019: 0, SIDv10: 45},
+	{ID: "kokoro_intl:zf_xiaoni", Label: "Xiaoni — Mandarin Female (kokoro_intl:zf_xiaoni)", SIDv019: 0, SIDv10: 46},
+	{ID: "kokoro_intl:zf_xiaoxiao", Label: "Xiaoxiao — Mandarin Female (kokoro_intl:zf_xiaoxiao)", SIDv019: 0, SIDv10: 47},
+	{ID: "kokoro_intl:zf_xiaoyi", Label: "Xiaoyi — Mandarin Female (kokoro_intl:zf_xiaoyi)", SIDv019: 0, SIDv10: 48},
+	{ID: "kokoro_intl:zm_yunjian", Label: "Yunjian — Mandarin Male (kokoro_intl:zm_yunjian)", SIDv019: 0, SIDv10: 49},
+	{ID: "kokoro_intl:zm_yunxi", Label: "Yunxi — Mandarin Male (kokoro_intl:zm_yunxi)", SIDv019: 0, SIDv10: 50},
+	{ID: "kokoro_intl:zm_yunxia", Label: "Yunxia — Mandarin Male (kokoro_intl:zm_yunxia)", SIDv019: 0, SIDv10: 51},
 	{ID: "kokoro_intl:zm_yunyang", Label: "Yunyang — Mandarin Male (kokoro_intl:zm_yunyang)", SIDv019: 0, SIDv10: 52},
 }
 
@@ -140,7 +141,7 @@ var AllModelFamilies = []ModelFamilySpec{
 	},
 	{
 		ID:             ModelKokoroIntl,
-		Name:           "Kokoro-82M International (25 Voices — ES/FR/HI/IT/JA/PT/ZH)",
+		Name:           "Kokoro-82M International (26 Voices — ES/FR/HI/IT/JA/PT/ZH)",
 		ShortName:      "Kokoro Intl",
 		SubDir:         "kokoro-en",
 		DownloadSizeMB: 0,
@@ -151,7 +152,7 @@ var AllModelFamilies = []ModelFamilySpec{
 		CPURTF:         0.74,
 		GPURTF:         0.09,
 		SupportsGPU:    true,
-		Summary:        "Adds 25 multilingual international voices (Spanish, French, Hindi, Italian, Japanese, Portuguese, Mandarin). Shares Kokoro-82M engine with zero extra RAM or download overhead.",
+		Summary:        "Adds 26 multilingual international voices (Spanish, French, Hindi, Italian, Japanese, Portuguese, Mandarin). Shares Kokoro-82M engine with zero extra RAM or download overhead.",
 		Voices:         KokoroIntlVoiceCatalog,
 	},
 	{
@@ -231,11 +232,17 @@ func ModelSpecByID(family string) (ModelFamilySpec, bool) {
 	return ModelFamilySpec{}, false
 }
 
-// AllVoiceOptions returns all predefined VoiceOptions across all supported model families.
+// AllVoiceOptions returns all predefined VoiceOptions across all supported model families plus active custom blends.
 func AllVoiceOptions() []VoiceOption {
 	var all []VoiceOption
 	for _, spec := range AllModelFamilies {
 		all = append(all, spec.Voices...)
+	}
+	for _, b := range CustomVoiceBlends() {
+		all = append(all, VoiceOption{
+			ID:    b.ID,
+			Label: FormatCustomBlendLabel(b),
+		})
 	}
 	return all
 }
@@ -264,6 +271,10 @@ func VoiceFamily(voiceID string) string {
 		switch prefix {
 		case ModelKokoro, ModelKokoroIntl, ModelSupertonic, ModelKittenMini, ModelKittenNano, ModelPiper:
 			return prefix
+		case "kokoro_blend":
+			return ModelKokoro
+		case "supertonic_blend":
+			return ModelSupertonic
 		case "kitten":
 			return ModelKittenMini
 		}
@@ -327,6 +338,9 @@ func VoiceDisplayLabelsForModels(enabledModels []string) []string {
 			labels = append(labels, v.Label)
 		}
 	}
+	for _, opt := range CustomVoiceOptionsForModels(enabledModels) {
+		labels = append(labels, opt.Label)
+	}
 	if len(labels) == 0 {
 		return VoiceDisplayLabels()
 	}
@@ -351,6 +365,9 @@ func VoiceIDsForModels(enabledModels []string) []string {
 		for _, v := range spec.Voices {
 			ids = append(ids, v.ID)
 		}
+	}
+	for _, opt := range CustomVoiceOptionsForModels(enabledModels) {
+		ids = append(ids, opt.ID)
 	}
 	if len(ids) == 0 {
 		return KokoroVoiceNames

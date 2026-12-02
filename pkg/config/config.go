@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -351,6 +352,7 @@ type WebSocketConfig struct {
 	UnifiedLayoutJSON       string                        `json:"unified_layout_json,omitempty"`       // Unified OBS Canvas per-widget positions/sizes JSON
 	OverlayCustomCSS        string                        `json:"overlay_custom_css,omitempty"`        // Custom CSS applied to OBS overlays
 	OverlayStyleJSON        string                        `json:"overlay_style_json,omitempty"`        // Visual style designer state JSON
+	OverlayDesignerEnabled  bool                          `json:"overlay_designer_enabled,omitempty"`  // Opt-in legacy web Overlay Style Designer (/overlay/designer)
 	PluginOverlayStyles     map[string]PluginOverlayStyle `json:"plugin_overlay_styles,omitempty"`     // Per-plugin-widget styles keyed by "<plugin_uuid>:<widget_id>"
 	Host                    string                        `json:"host"`
 	OverlayHost             string                        `json:"overlay_host,omitempty"` // Preferred host/IP for generated OBS overlay URLs (empty = auto)
@@ -971,21 +973,142 @@ func NextTTSOutputMode(current string) string {
 	}
 }
 
+// CustomVoiceBlend defines a user-created linear interpolation between two base voices of the same model family.
+type CustomVoiceBlend struct {
+	ID      string  `json:"id"`               // Canonical voice ID, e.g. "kokoro_blend:warm_narrator" or "supertonic_blend:calm_host"
+	Name    string  `json:"name"`             // Human-readable display name
+	Family  string  `json:"family"`           // Parent model family: "kokoro" or "supertonic"
+	VoiceA  string  `json:"voice_a"`          // Base voice A canonical ID (weight = 1 - WeightB)
+	VoiceB  string  `json:"voice_b"`          // Base voice B canonical ID (weight = WeightB)
+	WeightB float32 `json:"weight_b"`         // Interpolation factor for VoiceB in [0.0, 1.0] (default 0.5)
+	Gender  string  `json:"gender,omitempty"` // "", "f", "m", or "n" (empty = infer from dominant base voice)
+}
+
+// NormalizeCustomVoiceBlends cleans, clamps, and deduplicates saved custom voice blends.
+func NormalizeCustomVoiceBlends(blends []CustomVoiceBlend) []CustomVoiceBlend {
+	if len(blends) == 0 {
+		return nil
+	}
+	out := make([]CustomVoiceBlend, 0, len(blends))
+	seen := make(map[string]struct{}, len(blends))
+	for _, raw := range blends {
+		fam := strings.ToLower(strings.TrimSpace(raw.Family))
+		switch fam {
+		case "kokoro", "kokoro_intl":
+			fam = "kokoro"
+		case "supertonic":
+			fam = "supertonic"
+		default:
+			continue
+		}
+
+		voiceA := strings.TrimSpace(raw.VoiceA)
+		voiceB := strings.TrimSpace(raw.VoiceB)
+		if voiceA == "" || voiceB == "" {
+			continue
+		}
+
+		name := strings.TrimSpace(raw.Name)
+		if name == "" {
+			name = "Custom Voice"
+		}
+
+		prefix := "kokoro_blend:"
+		if fam == "supertonic" {
+			prefix = "supertonic_blend:"
+		}
+
+		rawID := strings.ToLower(strings.TrimSpace(raw.ID))
+		slug := ""
+		if after, ok := strings.CutPrefix(rawID, prefix); ok {
+			slug = sanitizeBlendSlug(after)
+		} else {
+			slug = sanitizeBlendSlug(name)
+		}
+		if slug == "" || slug == "__preview__" {
+			slug = "custom_voice"
+		}
+
+		candID := prefix + slug
+		if _, exists := seen[candID]; exists {
+			for n := 2; ; n++ {
+				next := fmt.Sprintf("%s%s_%d", prefix, slug, n)
+				if _, dup := seen[next]; !dup {
+					candID = next
+					break
+				}
+			}
+		}
+		seen[candID] = struct{}{}
+
+		w := raw.WeightB
+		switch {
+		case math.IsNaN(float64(w)) || math.IsInf(float64(w), 0):
+			w = 0.5
+		case w < 0:
+			w = 0
+		case w > 1:
+			w = 1
+		}
+
+		gender := strings.ToLower(strings.TrimSpace(raw.Gender))
+		switch gender {
+		case "f", "m", "n":
+		default:
+			gender = ""
+		}
+
+		out = append(out, CustomVoiceBlend{
+			ID:      candID,
+			Name:    name,
+			Family:  fam,
+			VoiceA:  voiceA,
+			VoiceB:  voiceB,
+			WeightB: w,
+			Gender:  gender,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sanitizeBlendSlug(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	lastUnderscore := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastUnderscore = false
+		} else if !lastUnderscore && b.Len() > 0 {
+			b.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
 type TTSConfig struct {
-	Enabled               bool     `json:"enabled"`
-	OutputMode            string   `json:"output_mode,omitempty"`          // "always_on", "auto_idle", "always_off"
-	IdleTimeoutSeconds    int      `json:"idle_timeout_seconds,omitempty"` // seconds of keyboard/mouse inactivity before enabling TTS in auto_idle mode
-	PlayAlertWhenDisabled bool     `json:"play_alert_when_disabled"`       // play chime/WAV/MP3 alert when TTS output is inactive
-	AlertSoundPath        string   `json:"alert_sound_path,omitempty"`     // optional custom .wav or .mp3 file path (empty = built-in chime)
-	AlertCooldownMs       int      `json:"alert_cooldown_ms,omitempty"`    // minimum interval between alert sounds in ms (default 1500)
-	Preset                string   `json:"preset,omitempty"`               // "ultra_low", "fast_lean", "balanced", "beefy", "custom"
-	EnabledModels         []string `json:"enabled_models,omitempty"`       // ["kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper"]
-	ModelFamily           string   `json:"model_family"`                   // "kokoro"
-	ModelPath             string   `json:"model_path"`
-	NumThreads            int      `json:"num_threads"`
-	UseGPU                bool     `json:"use_gpu"`
-	MaxClauseWords        int      `json:"max_clause_words,omitempty"`
-	IdleUnloadMinutes     int      `json:"idle_unload_minutes,omitempty"`
+	Enabled               bool               `json:"enabled"`
+	OutputMode            string             `json:"output_mode,omitempty"`          // "always_on", "auto_idle", "always_off"
+	IdleTimeoutSeconds    int                `json:"idle_timeout_seconds,omitempty"` // seconds of keyboard/mouse inactivity before enabling TTS in auto_idle mode
+	PlayAlertWhenDisabled bool               `json:"play_alert_when_disabled"`       // play chime/WAV/MP3 alert when TTS output is inactive
+	AlertSoundPath        string             `json:"alert_sound_path,omitempty"`     // optional custom .wav or .mp3 file path (empty = built-in chime)
+	AlertCooldownMs       int                `json:"alert_cooldown_ms,omitempty"`    // minimum interval between alert sounds in ms (default 1500)
+	Preset                string             `json:"preset,omitempty"`               // "ultra_low", "fast_lean", "balanced", "beefy", "custom"
+	EnabledModels         []string           `json:"enabled_models,omitempty"`       // ["kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper"]
+	ModelFamily           string             `json:"model_family"`                   // "kokoro"
+	ModelPath             string             `json:"model_path"`
+	NumThreads            int                `json:"num_threads"`
+	UseGPU                bool               `json:"use_gpu"`
+	MaxClauseWords        int                `json:"max_clause_words,omitempty"`
+	IdleUnloadMinutes     int                `json:"idle_unload_minutes,omitempty"`
+	CustomBlends          []CustomVoiceBlend `json:"custom_blends,omitempty"`
 }
 
 // EffectiveEnabledModels returns the non-empty list of enabled TTS model families.
@@ -2184,6 +2307,7 @@ func (c *Config) Clone() *Config {
 	}
 	clone := *c
 	clone.TTS.EnabledModels = slices.Clone(c.TTS.EnabledModels)
+	clone.TTS.CustomBlends = slices.Clone(c.TTS.CustomBlends)
 	clone.GlobalChatRules.DisabledChatterVoices = slices.Clone(c.GlobalChatRules.DisabledChatterVoices)
 	clone.Safety.BlockedWords = slices.Clone(c.Safety.BlockedWords)
 	clone.Bots.CustomBots = slices.Clone(c.Bots.CustomBots)
@@ -2388,6 +2512,10 @@ func voiceFamilyFromID(voiceID string) string {
 		switch prefix {
 		case "supertonic", "kokoro", "kokoro_intl", "kitten_mini", "kitten_nano", "piper":
 			return prefix
+		case "kokoro_blend":
+			return "kokoro"
+		case "supertonic_blend":
+			return "supertonic"
 		}
 	}
 	raw := strings.TrimPrefix(id, "kokoro:")
@@ -2407,6 +2535,7 @@ func migrate(cfg *Config) error {
 	if len(cfg.TTS.EnabledModels) == 0 {
 		cfg.TTS.EnabledModels = cfg.TTS.EffectiveEnabledModels()
 	}
+	cfg.TTS.CustomBlends = NormalizeCustomVoiceBlends(cfg.TTS.CustomBlends)
 
 	// Ensure any model family referenced by assigned voices (global, viewers, platforms) is enabled
 	enabledSet := make(map[string]bool, len(cfg.TTS.EnabledModels))

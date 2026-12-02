@@ -1379,6 +1379,9 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		v.updateConfig(func(c *config.Config) {
 			c.VoiceSubtitles.SetPartialMode(mode)
 		})
+		if v.overlaySubtitlesEd != nil {
+			v.overlaySubtitlesEd.RefreshFromConfig()
+		}
 		broadcastSubtitleReload()
 		if mode == config.SubtitlePartialModeOff {
 			v.setStatus("Provisional captions off (wait for full phrase).")
@@ -1394,10 +1397,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	openOBSOverlaysBtn := widget.NewButton("OBS Overlay URLs & Style →", func() {
 		if v.subTabs != nil && v.obsTabItem != nil {
 			v.SyncPlatformTabVisibility()
-			v.subTabs.Select(v.obsTabItem)
-			if v.obsPanel != nil {
-				v.obsPanel.ScrollTo(1)
-			}
+			v.selectOBSSection("Subtitles & Plugins")
 		}
 	})
 	openOBSOverlaysBtn.Importance = widget.LowImportance

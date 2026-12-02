@@ -1,5 +1,43 @@
 # Changelog
 
+## v0.4.2 — 2026-12-02
+
+### Added
+- **Custom Voice Blending Slider (Kokoro-82M & Supertonic INT8, #18)**:
+  - Implemented pure-Go style-vector linear interpolation (`pkg/tts/blend.go`) supporting both **Kokoro-82M** (via a lightweight streaming ONNX `EXTERNAL`-data wrapper updating `n_speakers` paired with `voices.blended.bin`, without duplicating or modifying upstream `model*.onnx`/`voices.bin`) and **Supertonic INT8** (dynamic `voice.blended.bin`), with `blends.manifest.json` cache invalidation and automatic cleanup when no blends remain.
+  - Added **Settings → Text-to-Speech → Voice Blender** (`internal/ui/voice_blender.go`) with model family selection, Voice A/B pickers, `Swap A ⇄ B`, blend ratio slider, live sample & speed preview (`SynthesizeBlendPreview`), custom name & gender tagging, and Saved Custom Voices management (**Play**, **Edit**, and **Delete** with assignment checks).
+  - Integrated custom blended voices across `config.TTSConfig.CustomBlends`, the **Custom Blends** voice picker group, global/viewer/platform/alert/bot voice assignments, Permitted Chatter Voices, Smart Gender auto-voices (`pkg/chat/gender.go`), and Settings Search.
+- **Native OBS Overlay Layout & Style Editors + Live Browser Preview (`/overlay/preview`)**:
+  - Moved OBS Unified Canvas layout and visual style configuration into native Fyne sections inside **Settings → OBS & Overlays** (**Canvas Layout**, **Chat & TTS Style**, **Subtitles Style**, and auto-hiding **Plugin Styles**), backed by a shared pure-Go CSS & layout engine (`internal/ws/overlay_style.go`), an interactive drag/resize/snap-grid canvas stage (`internal/ui/overlay_canvas_editor.go`), native color/opacity pickers (`internal/ui/overlay_color_picker.go`), and schema-driven style editors (`internal/ui/overlay_style_editors.go`).
+  - Added a maximized, Unified-Canvas-only live browser preview at `/overlay/preview` (`internal/ws/overlays/preview.html`) with `localStorage`-persisted **Checkerboard / Dark / Light** background switching and `/overlay?preview=1` sample data for Now Speaking, Live Chat (with emotes, cheermotes, and translations), Voice Subtitles, and plugin widgets.
+  - Gated the legacy web overlay designer (`/overlay/designer`) behind an opt-in `WebSocketConfig.OverlayDesignerEnabled` toggle (disabled by default, returning `404` unless enabled under **Core Overlays**), and relabeled the standalone Now-Speaking position selector (`Standalone Anchor`) with live reload broadcasting.
+- **Bot Automation: Lazy Stream Title & Category Tokens (`%user.streamTitle%`, `%user.category%`, `%targetUser.streamTitle%`, `%targetUser.category%`)**:
+  - Added on-demand Twitch Helix `GET /channels` metadata lookup (`Connector.GetChannelInfo`) with bounded in-memory TTL caching (60s hit / 30s missing) and per-action-run memoization, resolving a broadcaster's current or most recent stream title and category only when referenced (direct by user ID on raids, or via cached `LookupUser` by login for `!so` commands).
+  - Added realistic `Test Trigger` preview values (`"Test Stream Title"` / `"Just Chatting"`) with zero network calls, exposed all four canonical tokens in the `?` Template Variables modal under **Trigger & Event** and **If / Else** presets, and documented them in `docs/actions.html`.
+
+### Changed
+- **Voice Picker & Permitted Voices Gender Pills, Search, and Filtering**:
+  - Added color-coded gender pills (`Feminine`, `Masculine`, `Neutral`) across the **Edit Voice & Speed** modal, **Permitted Chatter Voices** modal, and **Voice Blender → Saved Custom Voices** cards, along with larger, more readable modal dimensions and labeled `Preview` buttons.
+  - Added live multi-term search (matching voice names, model families, languages, and exact region/language codes like `uk`, `us`, `ja`, `es`, `fr`, `hi`, `it`, `pt`, `zh`) and an `All Genders` / `Feminine` / `Masculine` / `Neutral` filter dropdown to both **Edit Voice & Speed** and **Permitted Chatter Voices** (with filter-aware `Select All` / `Deselect All` and accurate neutral voice counts).
+
+### Fixed
+- **Kokoro International Speaker Mapping & Runtime ONNX Metadata Lookup**:
+  - Added a pure-Go ONNX `metadata_props` reader (`pkg/tts/onnx_metadata.go`) wired into `SherpaEngine` so Kokoro speaker IDs are resolved directly from the loaded model's embedded `speaker2id` / `id2speaker` / `speaker_names` metadata (falling back cleanly to built-in tables when unavailable).
+  - Fixed the +1 speaker ID shift across 22 Kokoro International voices (`ff_siwis`..`zm_yunxi` at `30..50`, `em_santa` at `53` with `em_alex` fallback on older 53-speaker models) and added the missing `zm_yunxia` Mandarin Male voice (`51`, bringing the International pack to 26 voices).
+- **Bot Stacked Section Card Layout Refresh**:
+  - Added `refreshPanelVScroll` and wired it into **Bot** sub-tab list refreshes (**Triggers & Timers**, **Commands & Voice**, **Queues & Variables**, and **Actions & Sub-Actions**) and the **Declare Variable** drawer toggle so adding or deleting items immediately resizes the upper section card and repositions lower cards without overlapping or requiring a window resize.
+- **PoundControl Wasm & `/api/bot/run` Delay-Step Blocking**:
+  - Removed `"run_immediately": true` from dynamic Bot Action calls in the PoundControl Wasm plugin (`integrations/poundcontrol-wasm/main.go`) so actions dispatch onto their configured queue instead of blocking the HTTP response and hitting the 5s Wasm timeout.
+  - Added `Engine.RunActionAsync` (`internal/bot/engine.go`) and wired `POST /api/bot/run` (`Session.RunExternalBotAction`) and plugin RPC `OnRunBotAction` (`internal/app/session.go`) to dispatch asynchronously—routing `run_immediately: true` onto the built-in non-blocking `"concurrent"` queue so callers return immediately while preserving Panic Mute (`ClearQueues`) and shutdown cancellation.
+  - Added disconnected-OBS logging in `execOBSSubAction` (`internal/bot/subactions.go`) when an OBS sub-action is skipped because OBS is not connected.
+- **Unified Overlay Now-Speaking Display & Preview Reload Hangs**:
+  - Fixed `/overlay` (`internal/ws/overlays/unified.html`) checking nonexistent `se.started` / `se.spokenText` protobuf fields instead of `se.finished` / `se.text`, restoring live Now-Speaking cards and `msg.state` hydration on the Unified Canvas.
+  - Eliminated `/overlay/preview` reload hangs caused by HTTP/1.1 6-connection-per-origin exhaustion by removing `preview.html`'s duplicate `EventSource` (relaying canvas size and sync status via `postMessage`), closing all SSE/WebSocket connections on `beforeunload`/`pagehide` across overlays and `sdk.js`, deduplicating live `/overlay` reload/style events onto `/api/overlay/stream`, and returning immediately on Go SSE write errors (`internal/ws/overlay.go`, `internal/ws/overlay_subtitles.go`, `internal/ws/plugin_overlay.go`).
+- **Raid & Gift Sub `%targetUser%` and Blank Shoutout Target Resolution**:
+  - Stopped splitting synthetic event text (`"raided with N viewers!"`, `"gifted a subscription to ..."`) into `%arg0%` / `%targetUser%` on non-message, non-redemption platform triggers so `%targetUser%` preserves the raiding streamer on Raid events (and the recipient on Gift Sub events) and blank **Send Shoutout** / **Lookup User** targets resolve cleanly to the raider.
+
+---
+
 ## v0.4.1 — 2026-12-01
 
 ### Added

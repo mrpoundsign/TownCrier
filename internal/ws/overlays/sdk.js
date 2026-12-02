@@ -234,12 +234,33 @@
       });
     }
 
+    function closeConnection() {
+      closedByCaller = true;
+      if (sseReconnectTimer) {
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = null;
+      }
+      if (es) {
+        try { es.close(); } catch (_) {}
+        es = null;
+      }
+    }
+
     if (pluginUUID && (!preview || opts.connectInPreview)) {
       connectSSE();
     }
 
+    window.addEventListener('beforeunload', closeConnection);
+    window.addEventListener('pagehide', closeConnection);
     window.addEventListener('message', function(ev) {
-      if (ev.origin !== window.location.origin || !ev.data || ev.data.type !== 'tc:overlay:style') {
+      if (ev.origin !== window.location.origin || !ev.data) {
+        return;
+      }
+      if (ev.data.type === 'tc:overlay:close') {
+        closeConnection();
+        return;
+      }
+      if (ev.data.type !== 'tc:overlay:style') {
         return;
       }
       if (widgetId && ev.data.widget_id && ev.data.widget_id !== widgetId) {
@@ -272,17 +293,7 @@
       subscribeEvent: function(name) {
         bindEventName(name);
       },
-      close: function() {
-        closedByCaller = true;
-        if (sseReconnectTimer) {
-          clearTimeout(sseReconnectTimer);
-          sseReconnectTimer = null;
-        }
-        if (es) {
-          es.close();
-          es = null;
-        }
-      }
+      close: closeConnection
     };
   }
 

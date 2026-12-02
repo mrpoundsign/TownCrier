@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1782,5 +1783,339 @@ func TestBotLookupUserBranching(t *testing.T) {
 		"FOUND:karenchaudesigns:KarenChauDesigns:777",
 		"MISSING:@ghost_nobody",
 	}, chats)
+	mu.Unlock()
+}
+
+func TestEngineRunActionAsyncDoesNotBlockAndBypassesBlockingQueue(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-slow",
+			Name:    "Slow Action",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s1", Kind: "speak_tts", Enabled: true, Text: "slow-start"},
+				{ID: "s2", Kind: "delay", Enabled: true, DelayMs: 5000},
+				{ID: "s3", Kind: "speak_tts", Enabled: true, Text: "slow-end"},
+			},
+		},
+		{
+			ID:      "act-fast",
+			Name:    "Fast Action",
+			Enabled: true,
+			QueueID: "default",
+			SubActions: []config.BotSubActionDef{
+				{ID: "f1", Kind: "speak_tts", Enabled: true, Text: "fast-ran"},
+			},
+		},
+	}
+
+	slowStarted := make(chan struct{}, 1)
+	slowEnded := make(chan struct{}, 1)
+	fastRan := make(chan struct{}, 1)
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SpeakTTS: func(text, _ string, _ float32, _ int, _ string) error {
+			switch text {
+			case "slow-start":
+				select {
+				case slowStarted <- struct{}{}:
+				default:
+				}
+			case "slow-end":
+				select {
+				case slowEnded <- struct{}{}:
+				default:
+				}
+			case "fast-ran":
+				select {
+				case fastRan <- struct{}{}:
+				default:
+				}
+			}
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+	eng.SyncConfig()
+
+	require.Error(t, eng.RunActionAsync("", nil, false))
+	require.Error(t, eng.RunActionAsync("missing", nil, true))
+
+	start := time.Now()
+	require.NoError(t, eng.RunActionAsync("act-slow", nil, false))
+	require.Less(t, time.Since(start), 500*time.Millisecond)
+
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow action to start")
+	}
+
+	// While act-slow is blocked in its 5s delay on "default", bypassQueue=true should run act-fast immediately on "concurrent".
+	fastStart := time.Now()
+	require.NoError(t, eng.RunActionAsync("act-fast", nil, true))
+	require.Less(t, time.Since(fastStart), 500*time.Millisecond)
+
+	select {
+	case <-fastRan:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for bypassed fast action to run while default queue was busy")
+	}
+
+	// ClearQueues must cancel the in-flight delay so slow-end does not execute.
+	eng.ClearQueues()
+	select {
+	case <-slowEnded:
+		t.Fatal("expected ClearQueues to cancel in-flight delay before slow-end")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestEngineOBSSubActionLogsWhenDisconnected(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-obs",
+			Name:    "OBS Action",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "o1", Kind: "obs", Enabled: true, OBSOperation: "set_scene", OBSScene: "Main"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var logs []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	require.NoError(t, eng.RunActionByID("act-obs", nil, true))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Contains(t, logs, `OBS sub-action "set_scene" skipped: OBS is not connected`)
+}
+
+func TestRaidEventTargetUserAndLazyChannelInfo(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{
+			ID:        "tr-raid-plain",
+			Name:      "Raid Plain",
+			Enabled:   true,
+			Source:    "platform_event",
+			Platform:  "twitch",
+			EventKind: "raid",
+			ActionID:  "act-raid-plain",
+		},
+		{
+			ID:        "tr-raid-info",
+			Name:      "Raid Info",
+			Enabled:   true,
+			Source:    "platform_event",
+			Platform:  "twitch",
+			EventKind: "raid",
+			ActionID:  "act-raid-info",
+		},
+		{
+			ID:        "tr-giftsub",
+			Name:      "Gift Sub",
+			Enabled:   true,
+			Source:    "platform_event",
+			Platform:  "twitch",
+			EventKind: "gift_sub",
+			ActionID:  "act-giftsub",
+		},
+	}
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{
+			ID:       "cmd-so",
+			Enabled:  true,
+			Trigger:  "!so",
+			ActionID: "act-so-info",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-raid-plain",
+			Name:    "Raid Plain",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "rp1", Kind: "platform_action", Enabled: true, Platform: "twitch", Operation: "shoutout"},
+				{ID: "rp2", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "PLAIN:target=%targetUser%|arg0=%arg0%|user=%user%"},
+			},
+		},
+		{
+			ID:      "act-raid-info",
+			Name:    "Raid Info",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "ri1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "INFO:%displayName% (%count%): %user.category% - %user.streamTitle% [tcat=%targetUser.category%]"},
+			},
+		},
+		{
+			ID:      "act-giftsub",
+			Name:    "Gift Sub Check",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "gs1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "GIFT:target=%targetUser%|arg0=%arg0%"},
+			},
+		},
+		{
+			ID:      "act-so-info",
+			Name:    "SO Info",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "so1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "SO:%targetUser% -> %targetUser.category% | %targetUser.streamTitle%"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var chats []string
+	var shoutouts []string
+	var lookupCalls []string
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		PlatformAction: func(_ context.Context, req PlatformActionRequest) (PlatformActionResult, error) {
+			if req.Operation == "shoutout" {
+				mu.Lock()
+				shoutouts = append(shoutouts, req.Target)
+				mu.Unlock()
+				return PlatformActionResult{ResolvedUser: req.Target, ResolvedID: "9001"}, nil
+			}
+			return PlatformActionResult{}, nil
+		},
+		LookupChannelInfo: func(_ context.Context, platform, userID, userLogin string) (ChannelInfo, error) {
+			mu.Lock()
+			lookupCalls = append(lookupCalls, platform+":"+userID+":"+userLogin)
+			mu.Unlock()
+			return ChannelInfo{
+				Title:    "Late Night Co-Working!",
+				Category: "Just Chatting",
+			}, nil
+		},
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			chats = append(chats, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. Live Twitch raid triggers both act-raid-plain and act-raid-info:
+	//    - act-raid-plain makes 0 LookupChannelInfo calls and shouts out "raiderchan" (not "raided")
+	//    - act-raid-info uses user.category, user.streamTitle, and targetUser.category, calling LookupChannelInfo ONCE.
+	eng.OnEvent(&chat.Event{
+		Platform:    "twitch",
+		Channel:     "mychannel",
+		Kind:        chat.EventKindRaid,
+		UserID:      "9001",
+		UserName:    "raiderchan",
+		DisplayName: "RaiderChan",
+		Text:        "raided with 42 viewers!",
+		Count:       42,
+	})
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 2 && len(shoutouts) == 1
+	}, 2*time.Second, 20*time.Millisecond)
+
+	mu.Lock()
+	require.Equal(t, []string{"raiderchan"}, shoutouts)
+	require.Contains(t, chats, "PLAIN:target=raiderchan|arg0=%arg0%|user=raiderchan")
+	require.Contains(t, chats, "INFO:RaiderChan (42): Just Chatting - Late Night Co-Working! [tcat=Just Chatting]")
+	require.Equal(t, []string{"twitch:9001:raiderchan"}, lookupCalls)
+	chats = nil
+	lookupCalls = nil
+	mu.Unlock()
+
+	// 2. GiftSub event preserves Recipient in %targetUser% and leaves %arg0% unset.
+	eng.OnEvent(&chat.Event{
+		Platform:  "twitch",
+		Channel:   "mychannel",
+		Kind:      chat.EventKindGiftSub,
+		UserID:    "500",
+		UserName:  "kindgifter",
+		Recipient: "LuckyViewer",
+		Text:      "gifted a subscription to LuckyViewer",
+		Count:     1,
+	})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 1
+	}, 2*time.Second, 20*time.Millisecond)
+	mu.Lock()
+	require.Equal(t, []string{"GIFT:target=LuckyViewer|arg0=%arg0%"}, chats)
+	require.Empty(t, lookupCalls)
+	chats = nil
+	mu.Unlock()
+
+	// 3. Chat command !so @friendchan looks up targetUser ("friendchan"), NOT chatter ("mod_alex").
+	eng.OnEvent(&chat.Event{
+		Platform:    "twitch",
+		Channel:     "mychannel",
+		Kind:        chat.EventKindMessage,
+		UserID:      "77",
+		UserName:    "mod_alex",
+		DisplayName: "Mod_Alex",
+		Text:        "!so @friendchan",
+	})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 1
+	}, 2*time.Second, 20*time.Millisecond)
+	mu.Lock()
+	require.Equal(t, []string{"SO:friendchan -> Just Chatting | Late Night Co-Working!"}, chats)
+	require.Equal(t, []string{"twitch::friendchan"}, lookupCalls)
+	chats = nil
+	lookupCalls = nil
+	mu.Unlock()
+
+	// 4. TestTrigger on a Raid trigger returns sample values without invoking LookupChannelInfo.
+	require.NoError(t, eng.TestTrigger(cfg.Bot.Triggers[1]))
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 1
+	}, 2*time.Second, 20*time.Millisecond)
+	mu.Lock()
+	require.Equal(t, []string{"INFO:Tester (25): Just Chatting - Test Stream Title [tcat=Just Chatting]"}, chats)
+	require.Empty(t, lookupCalls)
 	mu.Unlock()
 }

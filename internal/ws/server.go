@@ -147,6 +147,7 @@ type Server struct {
 	ttsOverlayEnabled       bool
 	chatOverlayEnabled      bool
 	subtitlesOverlayEnabled bool
+	overlayDesignerEnabled  bool
 	listeners               []net.Listener
 	loopbackBound           bool
 	lastStartErr            string
@@ -369,6 +370,20 @@ func (s *Server) IsSubtitlesOverlayEnabled() bool {
 	return s.subtitlesOverlayEnabled
 }
 
+// SetOverlayDesignerEnabled dynamically enables or disables the opt-in legacy /overlay/designer route.
+func (s *Server) SetOverlayDesignerEnabled(enabled bool) {
+	s.mu.Lock()
+	s.overlayDesignerEnabled = enabled
+	s.mu.Unlock()
+}
+
+// IsOverlayDesignerEnabled reports whether the opt-in legacy /overlay/designer route is currently enabled.
+func (s *Server) IsOverlayDesignerEnabled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.overlayDesignerEnabled
+}
+
 // SetFeatures dynamically updates which HTTP/WebSocket routes are enabled without restarting the listener.
 func (s *Server) SetFeatures(controlEnabled, ttsOverlayEnabled, chatOverlayEnabled bool) {
 	s.mu.Lock()
@@ -495,6 +510,7 @@ func (s *Server) Start(host string, port int, authToken string) error {
 	mux.Handle("/overlay/tts", s.withCORSAndAuth(http.HandlerFunc(s.handleOverlayTTS)))
 	mux.Handle("/overlay/chat", s.withCORSAndAuth(http.HandlerFunc(s.handleOverlayChat)))
 	mux.Handle("/overlay/subtitles", s.withCORSAndAuth(http.HandlerFunc(s.handleOverlaySubtitles)))
+	mux.Handle("/overlay/preview", s.withCORSAndAuth(http.HandlerFunc(s.handleOverlayPreview)))
 	mux.Handle("/overlay/designer", s.withCORSAndAuth(http.HandlerFunc(s.handleOverlayDesigner)))
 	mux.Handle("/api/overlay/chat", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayChat)))
 	mux.Handle("/api/overlay/stream", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayStream)))

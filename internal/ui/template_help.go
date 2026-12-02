@@ -59,6 +59,9 @@ func botTemplateVarCategory(tv TemplateVar) string {
 		return "Session Variables"
 	case strings.HasPrefix(v, "%action.") || strings.HasPrefix(v, "%local."):
 		return "Per-Action Variables"
+	case v == "%user.streamtitle%" || v == "%user.category%" ||
+		v == "%targetuser.streamtitle%" || v == "%targetuser.category%":
+		return "Trigger & Event"
 	case strings.HasPrefix(v, "%user."):
 		return "Per-User Variables"
 	case strings.HasPrefix(v, "%obs") || strings.HasPrefix(v, "%cc.") || v == "%ccpaused%" ||
@@ -236,6 +239,10 @@ func templateVarSampleValue(v string) string {
 		return "PixelKnight"
 	case "userid":
 		return "98765432"
+	case "user.streamtitle", "targetuser.streamtitle":
+		return "Cozy Indie Night!"
+	case "user.category", "targetuser.category":
+		return "Just Chatting"
 	case "recipient", "targetuser":
 		return "MiraK"
 	case "arg0":
@@ -824,12 +831,16 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%user%", Desc: "Triggering username"},
 		{Var: "%displayName%", Desc: "Triggering user's display name"},
 		{Var: "%userId%", Desc: "Triggering user's platform ID"},
+		{Var: "%user.streamTitle%", Desc: "Triggering user's current or last stream title (lazy Twitch lookup)"},
+		{Var: "%user.category%", Desc: "Triggering user's current or last stream category (lazy Twitch lookup)"},
 		{Var: "%platform%", Desc: "Triggering platform (twitch, youtube, kick, tiktok)"},
 		{Var: "%channel%", Desc: "Channel name or ID"},
 		{Var: "%message%", Desc: "Full chat message text"},
 		{Var: "%rawInput%", Desc: "Arguments after the !command or voice phrase"},
 		{Var: "%arg0%", Desc: "First space-separated argument word (%arg1%, %arg2%...)"},
-		{Var: "%targetUser%", Desc: "First command argument with leading @ stripped, or event recipient"},
+		{Var: "%targetUser%", Desc: "First command argument (@ stripped), event recipient, or raiding streamer"},
+		{Var: "%targetUser.streamTitle%", Desc: "Target user's current or last stream title (lazy Twitch lookup)"},
+		{Var: "%targetUser.category%", Desc: "Target user's current or last stream category (lazy Twitch lookup)"},
 		{Var: "%command%", Desc: "Matched !command trigger"},
 		{Var: "%transcript%", Desc: "Matched Whisper voice transcript"},
 		{Var: "%voicePhrase%", Desc: "Configured Whisper voice command phrase"},

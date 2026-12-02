@@ -60,7 +60,7 @@ const (
 )
 
 // PluginVersion is overridden at build time via -ldflags "-X main.PluginVersion=...".
-var PluginVersion = "0.4.1"
+var PluginVersion = "0.4.2"
 
 type slotInstance struct {
 	Context    string
@@ -1023,7 +1023,7 @@ func handlePress(ev actionEvent, gs globalSettings) int32 {
 		)
 		if target.Kind == "bot" {
 			path = "/api/bot/run"
-			body = map[string]any{"action_id": target.ActionID, "run_immediately": true}
+			body = map[string]any{"action_id": target.ActionID}
 		} else {
 			var args map[string]string
 			if ev.Event == "dialPress" {
@@ -1113,7 +1113,7 @@ func handlePress(ev actionEvent, gs globalSettings) int32 {
 		}
 		if tType == "bot" {
 			path = "/api/bot/run"
-			body = map[string]any{"action_id": actionID, "args": args, "run_immediately": true}
+			body = map[string]any{"action_id": actionID, "args": args}
 		} else {
 			path = "/api/plugins/run"
 			body = map[string]any{

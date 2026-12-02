@@ -103,3 +103,49 @@ func TestOutcomeTTSDisabledModel(t *testing.T) {
 		t.Errorf("expected label '🔇 TTS Disabled', got %q", label)
 	}
 }
+
+func TestSetRetentionPolicyPreservesNow(t *testing.T) {
+	sqlStore, err := NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend failed: %v", err)
+	}
+
+	pinnedNow := time.Date(2026, 3, 15, 14, 42, 0, 0, time.UTC)
+	mgr := NewManager(RetentionPolicy{
+		ChatRetentionDays:  30,
+		EventRetentionDays: 90,
+		Now:                pinnedNow,
+	}, sqlStore)
+	defer func() { _ = mgr.Close() }()
+
+	// Zero Now should preserve existing pinned Now while updating retention days.
+	mgr.SetRetentionPolicy(RetentionPolicy{
+		ChatRetentionDays:  14,
+		EventRetentionDays: 60,
+	})
+	mgr.mu.RLock()
+	gotPolicy := mgr.policy
+	mgr.mu.RUnlock()
+
+	if !gotPolicy.Now.Equal(pinnedNow) {
+		t.Fatalf("expected Now %v to be preserved, got %v", pinnedNow, gotPolicy.Now)
+	}
+	if gotPolicy.ChatRetentionDays != 14 || gotPolicy.EventRetentionDays != 60 {
+		t.Fatalf("expected updated retention days (14, 60), got (%d, %d)", gotPolicy.ChatRetentionDays, gotPolicy.EventRetentionDays)
+	}
+
+	// Non-zero Now should override the existing Now.
+	nextNow := time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)
+	mgr.SetRetentionPolicy(RetentionPolicy{
+		ChatRetentionDays:  7,
+		EventRetentionDays: 30,
+		Now:                nextNow,
+	})
+	mgr.mu.RLock()
+	gotPolicy = mgr.policy
+	mgr.mu.RUnlock()
+
+	if !gotPolicy.Now.Equal(nextNow) {
+		t.Fatalf("expected Now %v to be updated, got %v", nextNow, gotPolicy.Now)
+	}
+}

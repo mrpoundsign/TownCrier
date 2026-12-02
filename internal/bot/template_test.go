@@ -100,3 +100,45 @@ func TestInterpolateListAccessors(t *testing.T) {
 	)
 	require.Equal(t, "gc=2|gl=2|gj=GZClayground, FriendTwo|g0=GZClayground|g1=FriendTwo|goob=|sc=1|ar=onlyOne|uc=2|uj=first, second|miss=0", got)
 }
+
+func TestInterpolateChannelInfoTokens(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	require.NoError(t, st.SetUserVar("twitch", "u1", "game", "string", "Custom Stored Game"))
+
+	var lookupCalls []string
+	tc := TemplateContext{
+		Store:    st,
+		Platform: "twitch",
+		UserID:   "u1",
+		LookupChannelInfo: func(subject, field string) (string, bool) {
+			lookupCalls = append(lookupCalls, subject+":"+field)
+			switch subject + "." + field {
+			case "user.streamTitle":
+				return "Title with %global.nope%", true
+			case "user.category":
+				return "Just Chatting", true
+			case "targetUser.streamTitle":
+				return "Target Title", true
+			case "targetUser.category":
+				return "Retro", true
+			default:
+				return "", false
+			}
+		},
+	}
+
+	got := Interpolate(
+		"ut=%user.streamTitle%|uc=%user.category%|tt=%targetUser.streamTitle%|tc=%targetUser.category%|ug=%user.game%",
+		tc,
+	)
+	require.Equal(t, "ut=Title with %global.nope%|uc=Just Chatting|tt=Target Title|tc=Retro|ug=Custom Stored Game", got)
+	require.Equal(t, []string{
+		"user:streamTitle",
+		"user:category",
+		"targetUser:streamTitle",
+		"targetUser:category",
+	}, lookupCalls)
+}

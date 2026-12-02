@@ -178,7 +178,7 @@ func isLegacyKokoroV019Dir(dir string) bool {
 	info, err := os.Stat(voicesPath)
 	if err == nil {
 		// v0.19 voices.bin is 5,750,784 bytes (~5.75 MB).
-		// v1.0 voices.bin is 27,701,760 bytes (~27.7 MB).
+		// v1.0 voices.bin is ~27.7–28.2 MB (53/54 speakers).
 		if info.Size() >= 5*1024*1024 && info.Size() <= 7*1024*1024 {
 			return true
 		}
@@ -186,7 +186,7 @@ func isLegacyKokoroV019Dir(dir string) bool {
 	return false
 }
 
-// hasKokoroSharedAssets checks if the Kokoro v1.0 shared assets (voices.bin 53-spk, tokens.txt, espeak-ng-data) are present.
+// hasKokoroSharedAssets checks if the Kokoro v1.0 shared assets (voices.bin 53/54-spk, tokens.txt, espeak-ng-data) are present.
 func hasKokoroSharedAssets(dir string) bool {
 	if !hasSharedAssets(dir) {
 		return false

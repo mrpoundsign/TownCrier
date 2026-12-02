@@ -117,6 +117,10 @@ func (s *Server) handleOverlayDesigner(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.IsOverlayDesignerEnabled() {
+		http.Error(w, "Web Overlay Designer is disabled in TownCrier Settings", http.StatusNotFound)
+		return
+	}
 	if !s.hasAnyOverlayEnabled() {
 		http.Error(w, "OBS Overlays are disabled in TownCrier Settings", http.StatusNotFound)
 		return
@@ -124,93 +128,42 @@ func (s *Server) handleOverlayDesigner(w http.ResponseWriter, r *http.Request) {
 	s.serveEmbeddedOverlayHTML(w, "designer.html")
 }
 
+func (s *Server) handleOverlayPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.hasAnyOverlayEnabled() {
+		http.Error(w, "OBS Overlays are disabled in TownCrier Settings", http.StatusNotFound)
+		return
+	}
+	s.serveEmbeddedOverlayHTML(w, "preview.html")
+}
+
 // ResolveHostThemeVars parses TownCrier's Obsidian Slate Designer StyleJSON and returns
 // standardized --tc-* CSS custom properties for plugin widgets with supports_host_theme.
 func ResolveHostThemeVars(styleJSON string) map[string]string {
-	type parsedStyle struct {
-		BgColor         string   `json:"bgColor"`
-		BgOpacity       *float64 `json:"bgOpacity"`
-		BorderColor     string   `json:"borderColor"`
-		NameColor       string   `json:"nameColor"`
-		TextColor       string   `json:"textColor"`
-		ShowCardBorders *bool    `json:"showCardBorders"`
-		FontScale       *float64 `json:"fontScale"`
-		CardRadius      *float64 `json:"cardRadius"`
-	}
-	bgColor := "#0f172a"
-	bgOpacity := 86.0
-	borderColor := "#38bdf8"
-	nameColor := "#38bdf8"
-	textColor := "#f8fafc"
-	showBorders := true
-	fontScale := 100.0
-	cardRadius := 10.0
-
-	if trimmed := strings.TrimSpace(styleJSON); trimmed != "" {
-		var p parsedStyle
-		if json.Unmarshal([]byte(trimmed), &p) == nil {
-			if strings.TrimSpace(p.BgColor) != "" {
-				bgColor = strings.TrimSpace(p.BgColor)
-			}
-			if p.BgOpacity != nil {
-				bgOpacity = max(0, min(100, *p.BgOpacity))
-			}
-			if strings.TrimSpace(p.BorderColor) != "" {
-				borderColor = strings.TrimSpace(p.BorderColor)
-			}
-			if strings.TrimSpace(p.NameColor) != "" {
-				nameColor = strings.TrimSpace(p.NameColor)
-			}
-			if strings.TrimSpace(p.TextColor) != "" {
-				textColor = strings.TrimSpace(p.TextColor)
-			}
-			if p.ShowCardBorders != nil {
-				showBorders = *p.ShowCardBorders
-			}
-			if p.FontScale != nil && *p.FontScale > 0 {
-				fontScale = *p.FontScale
-			}
-			if p.CardRadius != nil && *p.CardRadius >= 0 {
-				cardRadius = *p.CardRadius
-			}
-		}
-	}
-
-	hexToRGBA := func(hex string, alphaPct float64) string {
-		clean := strings.TrimPrefix(strings.TrimSpace(hex), "#")
-		if len(clean) != 6 {
-			return fmt.Sprintf("rgba(15, 23, 42, %.2f)", max(0, min(100, alphaPct))/100.0)
-		}
-		rv, err1 := strconv.ParseInt(clean[0:2], 16, 64)
-		gv, err2 := strconv.ParseInt(clean[2:4], 16, 64)
-		bv, err3 := strconv.ParseInt(clean[4:6], 16, 64)
-		if err1 != nil || err2 != nil || err3 != nil {
-			return fmt.Sprintf("rgba(15, 23, 42, %.2f)", max(0, min(100, alphaPct))/100.0)
-		}
-		a := max(0, min(100, alphaPct)) / 100.0
-		return fmt.Sprintf("rgba(%d, %d, %d, %.2f)", rv, gv, bv, a)
-	}
-
+	st := ParseChatTTSOverlayStyle(styleJSON)
 	borderVal := "transparent"
 	borderWidth := "0px"
 	shadowVal := "none"
-	if showBorders {
-		borderVal = hexToRGBA(borderColor, 65)
+	if st.ShowCardBorders {
+		borderVal = hexToRGBA(st.BorderColor, 65)
 		borderWidth = "1px"
 		shadowVal = "0 12px 32px rgba(0, 0, 0, 0.55)"
 	}
 	return map[string]string{
-		"--tc-bg":           hexToRGBA(bgColor, bgOpacity),
-		"--tc-bg-solid":     bgColor,
-		"--tc-bg-opacity":   fmt.Sprintf("%.2f", bgOpacity/100.0),
+		"--tc-bg":           hexToRGBA(st.BgColor, st.BgOpacity),
+		"--tc-bg-solid":     st.BgColor,
+		"--tc-bg-opacity":   fmt.Sprintf("%.2f", st.BgOpacity/100.0),
 		"--tc-border":       borderVal,
 		"--tc-border-width": borderWidth,
 		"--tc-shadow":       shadowVal,
-		"--tc-accent":       nameColor,
-		"--tc-text":         textColor,
+		"--tc-accent":       st.NameColor,
+		"--tc-text":         st.TextColor,
 		"--tc-muted":        "#94A3B8",
-		"--tc-radius":       fmt.Sprintf("%dpx", int(cardRadius)),
-		"--tc-font-scale":   fmt.Sprintf("%.2f", fontScale/100.0),
+		"--tc-radius":       fmt.Sprintf("%dpx", int(st.CardRadius)),
+		"--tc-font-scale":   fmt.Sprintf("%.2f", st.FontScale/100.0),
 	}
 }
 
@@ -426,7 +379,9 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, ": connected\n\n")
+	if _, err := fmt.Fprintf(w, ": connected\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
 
 	evCh := make(chan OverlayStreamEvent, 64)
@@ -456,7 +411,9 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 			if !s.isChatOverlayEnabled() {
 				return
 			}
-			_, _ = fmt.Fprintf(w, ": ping\n\n")
+			if _, err := fmt.Fprintf(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		case ev := <-evCh:
 			if !s.isChatOverlayEnabled() {
@@ -466,7 +423,9 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 			if err != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -491,7 +450,9 @@ func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, ": connected\n\n")
+	if _, err := fmt.Fprintf(w, ": connected\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
 
 	evCh := make(chan OverlayStreamEvent, 64)
@@ -513,15 +474,29 @@ func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) 
 			if !s.hasAnyOverlayEnabled() {
 				return
 			}
-			_, _ = fmt.Fprintf(w, ": ping\n\n")
+			if _, err := fmt.Fprintf(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		case ev := <-evCh:
 			if !s.hasAnyOverlayEnabled() {
 				return
 			}
-			if ev.Kind == "reload" {
-				_, _ = fmt.Fprintf(w, "event: reload\ndata: {\"kind\":\"reload\"}\n\n")
+			switch ev.Kind {
+			case "reload":
+				if _, err := fmt.Fprintf(w, "event: reload\ndata: {\"kind\":\"reload\"}\n\n"); err != nil {
+					return
+				}
 				flusher.Flush()
+			case "plugin_style":
+				if ev.PluginStyle != nil {
+					if raw, err := json.Marshal(ev.PluginStyle); err == nil {
+						if _, err := fmt.Fprintf(w, "event: plugin_style\ndata: %s\n\n", raw); err != nil {
+							return
+						}
+						flusher.Flush()
+					}
+				}
 			}
 		}
 	}

@@ -328,7 +328,7 @@
   }
 
   function loadSnapshot() {
-    fetch('/api/overlay/chat?' + buildQuery() + '&_ts=' + Date.now(), { cache: 'no-store' })
+    return fetch('/api/overlay/chat?' + buildQuery() + '&_ts=' + Date.now(), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
         const scaleOverride = parseInt(params.get('scale') || '0', 10);
@@ -361,11 +361,37 @@
       .catch(function() {});
   }
 
-  loadSnapshot();
-
   let chatDisconnected = false;
+  let chatES = null;
+  let chatReconnectTimer = null;
+  let pageUnloading = false;
+
+  function closeStream() {
+    pageUnloading = true;
+    if (chatReconnectTimer) {
+      clearTimeout(chatReconnectTimer);
+      chatReconnectTimer = null;
+    }
+    if (chatES) {
+      try { chatES.close(); } catch (_) {}
+      chatES = null;
+    }
+  }
+  window.addEventListener('beforeunload', closeStream);
+  window.addEventListener('pagehide', closeStream);
+
   function connectStream() {
+    if (pageUnloading) return;
+    if (chatReconnectTimer) {
+      clearTimeout(chatReconnectTimer);
+      chatReconnectTimer = null;
+    }
+    if (chatES) {
+      try { chatES.close(); } catch (_) {}
+      chatES = null;
+    }
     const es = new EventSource('/api/overlay/stream?' + buildQuery());
+    chatES = es;
     es.onopen = function() {
       if (chatDisconnected) {
         chatDisconnected = false;
@@ -404,12 +430,17 @@
     };
     es.onerror = function() {
       chatDisconnected = true;
-      es.close();
-      setTimeout(connectStream, 2000);
+      if (chatES === es) {
+        chatES = null;
+      }
+      try { es.close(); } catch (_) {}
+      if (!pageUnloading && !chatReconnectTimer) {
+        chatReconnectTimer = setTimeout(connectStream, 2000);
+      }
     };
   }
 
-  connectStream();
+  loadSnapshot().then(connectStream, connectStream);
 })();
 </script>
 </body>

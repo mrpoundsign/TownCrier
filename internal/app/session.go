@@ -158,6 +158,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	router := chat.NewRouter()
 
 	cfgClone := cfg.Clone()
+	tts.SetCustomVoiceBlends(cfgClone.TTS.CustomBlends)
 	initMode := config.NormalizeTTSOutputMode(cfgClone.TTS.OutputMode)
 	trSvc := translate.NewService()
 	if loc := strings.TrimSpace(configStore.Location()); loc != "" {
@@ -341,6 +342,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	initCtrlOn, initTTSOverlayOn, initChatOverlayOn, _ := cfgClone.EffectiveWebSocketFeatures()
 	s.wsServer.SetFeatures(initCtrlOn, initTTSOverlayOn, initChatOverlayOn)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfgClone.EffectiveSubtitlesOverlayEnabled())
+	s.wsServer.SetOverlayDesignerEnabled(cfgClone.WebSocket.OverlayDesignerEnabled)
 
 	pluginBaseDir := ""
 	pluginKVPath := ":memory:"
@@ -374,6 +376,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			Moderate:               s.ModeratePlatformUser,
 			UpdateRedemptionStatus: s.UpdatePlatformRedemptionStatus,
 			PlatformAction:         s.ExecutePlatformAction,
+			LookupChannelInfo:      s.LookupBotChannelInfo,
 			OverlayBroadcast: func(pluginUUID, eventName, jsonPayload string) {
 				if s.wsServer != nil {
 					s.wsServer.BroadcastPluginEvent(pluginUUID, eventName, jsonPayload)
@@ -466,7 +469,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 				for k, v := range req.GetArgs().GetArgs() {
 					args[k] = botActionValueToString(v)
 				}
-				return s.botEngine.RunActionByID(req.GetActionIdOrName(), args, req.GetRunImmediately())
+				return s.botEngine.RunActionAsync(req.GetActionIdOrName(), args, req.GetRunImmediately())
 			},
 		},
 	})
@@ -844,6 +847,7 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	s.mu.Lock()
 	s.cfg = newCfg.Clone()
 	cfgSnap := s.cfg.Clone()
+	tts.SetCustomVoiceBlends(cfgSnap.TTS.CustomBlends)
 	elog := s.eventLog
 	running := s.running
 	tw := s.twitchConnector
@@ -2082,6 +2086,7 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 	authToken := s.WebSocketAuthToken()
 	s.wsServer.SetFeatures(controlOn, ttsOverlayOn, chatOverlayOn)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfg.EffectiveSubtitlesOverlayEnabled())
+	s.wsServer.SetOverlayDesignerEnabled(cfg.WebSocket.OverlayDesignerEnabled)
 	s.wsServer.SetAuthToken(authToken)
 	if !anyOn {
 		if s.wsServer.IsRunning() {
@@ -3872,7 +3877,7 @@ func (s *Session) RunExternalBotAction(actionIDOrName string, args map[string]st
 	if s.botEngine == nil {
 		return errors.New("bot engine unavailable")
 	}
-	return s.botEngine.RunActionByID(actionIDOrName, args, runImmediately)
+	return s.botEngine.RunActionAsync(actionIDOrName, args, runImmediately)
 }
 
 // RunExternalPluginAction implements ws.ActionProvider, invoking an exported plugin action by UUID and action ID.
@@ -4058,6 +4063,29 @@ func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformAct
 	default:
 		return bot.PlatformActionResult{}, fmt.Errorf("unsupported twitch platform action %q", req.Operation)
 	}
+}
+
+// LookupBotChannelInfo lazily fetches a broadcaster's current or most recent stream title and category
+// for Bot Automation template tokens (%user.streamTitle%, %user.category%, %targetUser.streamTitle%, %targetUser.category%).
+func (s *Session) LookupBotChannelInfo(ctx context.Context, platform, userID, userLogin string) (bot.ChannelInfo, error) {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		plat = "twitch"
+	}
+	if plat != "twitch" || s.twitchConnector == nil {
+		return bot.ChannelInfo{}, nil
+	}
+	info, found, err := s.twitchConnector.GetChannelInfo(ctx, userID, userLogin)
+	if err != nil {
+		return bot.ChannelInfo{}, err
+	}
+	if !found {
+		return bot.ChannelInfo{}, nil
+	}
+	return bot.ChannelInfo{
+		Title:    info.Title,
+		Category: info.Category,
+	}, nil
 }
 
 // ListTwitchCustomRewards fetches the broadcaster's Twitch Channel Points custom rewards when connected via OAuth.

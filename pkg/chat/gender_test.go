@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
 func TestClassifyVoiceGender(t *testing.T) {
@@ -272,5 +273,47 @@ func TestRouterPermittedVoicesAndPlatformOverrides(t *testing.T) {
 	resYT := r.Resolve(evYT, cfg)
 	if resYT.VoiceID != "supertonic:f3" {
 		t.Fatalf("expected youtube to inherit global hash voices and pick supertonic:f3, got %q", resYT.VoiceID)
+	}
+}
+
+func TestClassifyVoiceGenderCustomBlends(t *testing.T) {
+	t.Cleanup(func() { tts.SetCustomVoiceBlends(nil) })
+
+	tts.SetCustomVoiceBlends([]config.CustomVoiceBlend{
+		{
+			ID:      "kokoro_blend:explicit_neutral",
+			Name:    "Explicit Neutral",
+			Family:  tts.ModelKokoro,
+			VoiceA:  "af_bella",
+			VoiceB:  "am_adam",
+			WeightB: 0.5,
+			Gender:  "n",
+		},
+		{
+			ID:      "kokoro_blend:auto_fem",
+			Name:    "Auto Fem",
+			Family:  tts.ModelKokoro,
+			VoiceA:  "af_bella",
+			VoiceB:  "am_adam",
+			WeightB: 0.3,
+		},
+		{
+			ID:      "supertonic_blend:auto_masc",
+			Name:    "Auto Masc",
+			Family:  tts.ModelSupertonic,
+			VoiceA:  "supertonic:f1",
+			VoiceB:  "supertonic:m2",
+			WeightB: 0.75,
+		},
+	})
+
+	if got := ClassifyVoiceGender("kokoro_blend:explicit_neutral"); got != GenderNeutral {
+		t.Errorf("explicit neutral blend = %q, want %q", got, GenderNeutral)
+	}
+	if got := ClassifyVoiceGender("kokoro_blend:auto_fem"); got != GenderFeminine {
+		t.Errorf("auto fem blend = %q, want %q", got, GenderFeminine)
+	}
+	if got := ClassifyVoiceGender("supertonic_blend:auto_masc"); got != GenderMasculine {
+		t.Errorf("auto masc blend = %q, want %q", got, GenderMasculine)
 	}
 }

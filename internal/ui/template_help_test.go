@@ -102,19 +102,29 @@ func TestBotTemplateVarsCoverage(t *testing.T) {
 		t.Fatalf("expected comprehensive bot template vars, got %d", len(vars))
 	}
 	want := map[string]bool{
-		"%obs.scene%":         false,
-		"%obs.previousScene%": false,
-		"%obs.previewScene%":  false,
-		"%obs.connected%":     false,
-		"%user%":              false,
-		"%arg0%":              false,
-		"%targetUser%":        false,
-		"%clipUrl%":           false,
-		"%global.<key>%":      false,
+		"%obs.scene%":              false,
+		"%obs.previousScene%":      false,
+		"%obs.previewScene%":       false,
+		"%obs.connected%":          false,
+		"%user%":                   false,
+		"%user.streamTitle%":       false,
+		"%user.category%":          false,
+		"%arg0%":                   false,
+		"%targetUser%":             false,
+		"%targetUser.streamTitle%": false,
+		"%targetUser.category%":    false,
+		"%clipUrl%":                false,
+		"%global.<key>%":           false,
 	}
 	for _, v := range vars {
 		if _, ok := want[v.Var]; ok {
 			want[v.Var] = true
+		}
+		switch v.Var {
+		case "%user.streamTitle%", "%user.category%", "%targetUser.streamTitle%", "%targetUser.category%":
+			if cat := botTemplateVarCategory(v); cat != "Trigger & Event" {
+				t.Errorf("expected %s in Trigger & Event category, got %q", v.Var, cat)
+			}
 		}
 	}
 	for k, found := range want {

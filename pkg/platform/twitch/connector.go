@@ -39,16 +39,37 @@ type UserInfo struct {
 	DisplayName string
 }
 
+// ChannelInfo holds a Twitch broadcaster's current or most recent stream metadata returned by Helix GET /channels.
+type ChannelInfo struct {
+	BroadcasterID    string
+	BroadcasterLogin string
+	BroadcasterName  string
+	Title            string
+	Category         string
+	CategoryID       string
+	Language         string
+	Tags             []string
+}
+
 type userLookupCacheEntry struct {
 	info      UserInfo
 	exists    bool
 	expiresAt time.Time
 }
 
+type channelInfoCacheEntry struct {
+	info      ChannelInfo
+	found     bool
+	expiresAt time.Time
+}
+
 const (
-	DefaultUserLookupFoundTTL   = 10 * time.Minute
-	DefaultUserLookupMissingTTL = 60 * time.Second
-	maxUserLookupCacheEntries   = 512
+	DefaultUserLookupFoundTTL    = 10 * time.Minute
+	DefaultUserLookupMissingTTL  = 60 * time.Second
+	maxUserLookupCacheEntries    = 512
+	DefaultChannelInfoCacheTTL   = 60 * time.Second
+	DefaultChannelInfoMissingTTL = 30 * time.Second
+	maxChannelInfoCacheEntries   = 256
 )
 
 // Connector manages the Twitch IRC and EventSub WebSocket connections for stream chat reading, alerts, and moderation.
@@ -67,6 +88,9 @@ type Connector struct {
 	userLookupCache        map[string]userLookupCacheEntry
 	userLookupFoundTTL     time.Duration
 	userLookupMissingTTL   time.Duration
+	channelInfoCache       map[string]channelInfoCacheEntry
+	channelInfoCacheTTL    time.Duration
+	channelInfoMissingTTL  time.Duration
 	checkFollowerFn        func(ctx context.Context, channel string, userID string, userLogin string) (bool, error)
 	gqlURL           string
 	checkLiveFn      func(ctx context.Context, channel string) (bool, error)
@@ -127,9 +151,12 @@ func NewConnector(
 		livePollInterval: DefaultLivePollInterval,
 		followerCache:        make(map[string]followerCacheEntry),
 		followerCacheTTL:     DefaultFollowerCacheTTL,
-		userLookupCache:      make(map[string]userLookupCacheEntry),
-		userLookupFoundTTL:   DefaultUserLookupFoundTTL,
-		userLookupMissingTTL: DefaultUserLookupMissingTTL,
+		userLookupCache:       make(map[string]userLookupCacheEntry),
+		userLookupFoundTTL:    DefaultUserLookupFoundTTL,
+		userLookupMissingTTL:  DefaultUserLookupMissingTTL,
+		channelInfoCache:      make(map[string]channelInfoCacheEntry),
+		channelInfoCacheTTL:   DefaultChannelInfoCacheTTL,
+		channelInfoMissingTTL: DefaultChannelInfoMissingTTL,
 		gqlURL:           DefaultTwitchGQLURL,
 		eventSubWSURL:    DefaultEventSubWSURL,
 		helixBaseURL:     DefaultHelixBaseURL,

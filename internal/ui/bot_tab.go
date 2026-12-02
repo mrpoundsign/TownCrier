@@ -41,18 +41,22 @@ type BotTabView struct {
 	obsStatusLbl    *widget.Label
 	obsBadgeMu      sync.Mutex
 
-	commandsBox       *fyne.Container
-	triggersBox       *fyne.Container
-	actionsSummaryBox *fyne.Container
-	actionsBox        *fyne.Container
-	actionsBody       *fyne.Container
-	actionsCard       *SectionCard
-	timersBox    *fyne.Container
-	voiceCmdsBox *fyne.Container
-	queuesBox          *fyne.Container
-	varsBox            *fyne.Container
-	groupsBox          *fyne.Container
-	queuesTabItem      *container.TabItem
+	commandsBox          *fyne.Container
+	triggersBox          *fyne.Container
+	commandsPanel        *sectionedPanel
+	actionsSummaryBox    *fyne.Container
+	actionsBox           *fyne.Container
+	actionsBody          *fyne.Container
+	actionsCard          *SectionCard
+	actionsScroll        *container.Scroll
+	triggersTimersScroll *container.Scroll
+	timersBox            *fyne.Container
+	voiceCmdsBox         *fyne.Container
+	queuesBox            *fyne.Container
+	varsBox              *fyne.Container
+	groupsBox            *fyne.Container
+	queuesVarsPanel      *sectionedPanel
+	queuesTabItem        *container.TabItem
 	queuesTabActive    atomic.Bool
 	varsRefreshPending atomic.Bool
 
@@ -883,11 +887,11 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		),
 	)
 
-	cmdPanel := newPagedSectionPanel([]panelSection{
+	v.commandsPanel = newPagedSectionPanel([]panelSection{
 		{Label: "Active Commands", Target: container.NewVBox(cmdsCard, newPaddingBox(0, 6, 0, 0, voiceCard))},
 		{Label: "Live Mic Monitor", Target: monitorCard},
 	})
-	return cmdPanel.Root()
+	return v.commandsPanel.Root()
 }
 
 // SyncSTTStatus updates the live Whisper listening indicator in Bot -> Commands & Voice.
@@ -1095,6 +1099,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 		}
 		v.commandsBox.Objects = rows
 		v.commandsBox.Refresh()
+		refreshPanelVScroll(v.commandsPanel.Scroll())
 	}
 
 	if v.triggersBox != nil {
@@ -1213,6 +1218,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 		}
 		v.triggersBox.Objects = rows
 		v.triggersBox.Refresh()
+		refreshPanelVScroll(v.triggersTimersScroll)
 	}
 }
 
@@ -1427,7 +1433,8 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 		v.actionsBody,
 	)
 	v.actionsCard.SetHeaderRight(container.NewHBox(expandAllBtn, collapseAllBtn, newPaddingBox(6, 0, 0, 0, addActBtn)))
-	return newPanelVScroll(v.actionsCard)
+	v.actionsScroll = newPanelVScroll(v.actionsCard)
+	return v.actionsScroll
 }
 
 func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int) fyne.CanvasObject {
@@ -1707,6 +1714,7 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 	if v.actionsCard != nil {
 		v.actionsCard.Refresh()
 	}
+	refreshPanelVScroll(v.actionsScroll)
 }
 
 func cleanBotScopeLabel(scope string) string {
@@ -2725,7 +2733,8 @@ func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
 	)
 	timersCard.SetHeaderRight(addTimerBtn)
 
-	return newPanelVScroll(container.NewVBox(trigsCard, newPaddingBox(0, 8, 0, 0, timersCard)))
+	v.triggersTimersScroll = newPanelVScroll(container.NewVBox(trigsCard, newPaddingBox(0, 8, 0, 0, timersCard)))
+	return v.triggersTimersScroll
 }
 
 func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
@@ -2791,6 +2800,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 		}
 		v.timersBox.Objects = rows
 		v.timersBox.Refresh()
+		refreshPanelVScroll(v.triggersTimersScroll)
 	}
 
 	if v.voiceCmdsBox != nil {
@@ -2921,6 +2931,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 		}
 		v.voiceCmdsBox.Objects = rows
 		v.voiceCmdsBox.Refresh()
+		refreshPanelVScroll(v.commandsPanel.Scroll())
 	}
 }
 
@@ -3211,6 +3222,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		} else {
 			declareDrawer.Show()
 		}
+		refreshPanelVScroll(v.queuesVarsPanel.Scroll())
 	})
 	declareToggleBtn.Importance = widget.HighImportance
 
@@ -3269,11 +3281,11 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		),
 	)
 
-	qvPanel := newPagedSectionPanel([]panelSection{
+	v.queuesVarsPanel = newPagedSectionPanel([]panelSection{
 		{Label: "Queues & Active Vars", Target: container.NewVBox(queuesCard, newPaddingBox(0, 6, 0, 0, varsCard))},
 		{Label: "Permission Groups", Target: groupsCard},
 	})
-	return qvPanel.Root()
+	return v.queuesVarsPanel.Root()
 }
 
 func (v *BotTabView) botStore() *bot.Store {
@@ -3556,6 +3568,7 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 		}
 		v.groupsBox.Refresh()
 	}
+	refreshPanelVScroll(v.queuesVarsPanel.Scroll())
 }
 
 func (v *BotTabView) openQueueDialog(idx int) {
