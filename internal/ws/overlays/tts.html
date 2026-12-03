@@ -11,6 +11,8 @@
     --text: #F8FAFC;
     --muted: #94A3B8;
     --accent: #38BDF8;
+    --font-scale: 1;
+    --card-radius: 14px;
     --scale: 1;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -20,6 +22,7 @@
     background: transparent;
     overflow: hidden;
     font-family: 'Segoe UI', Inter, system-ui, -apple-system, sans-serif;
+    font-size: calc(16px * var(--font-scale));
     color: var(--text);
   }
   .stage {
@@ -42,7 +45,7 @@
     max-width: min(820px, 95vw);
     background: var(--bg);
     border: 1.5px solid var(--border);
-    border-radius: 14px;
+    border-radius: var(--card-radius);
     padding: 14px 20px;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 20px rgba(56, 189, 248, 0.16);
     backdrop-filter: blur(10px);
@@ -66,7 +69,7 @@
     margin-bottom: 6px;
   }
   .badge, .badge-icon {
-    font-size: 0.72rem;
+    font-size: 0.72em;
     font-weight: 800;
     text-transform: uppercase;
     letter-spacing: 0.06em;
@@ -94,12 +97,12 @@
   .badge.kick { background: #53FC18; color: #090D16; }
   .badge.tiktok { background: #00F2FE; color: #090D16; }
   .speaker {
-    font-size: 1.02rem;
+    font-size: 1.02em;
     font-weight: 700;
     color: var(--accent);
   }
   .voice-pill {
-    font-size: 0.74rem;
+    font-size: 0.74em;
     color: var(--muted);
     background: rgba(148, 163, 184, 0.14);
     padding: 2px 8px;
@@ -127,7 +130,7 @@
     50% { transform: scaleY(1); }
   }
   .caption {
-    font-size: 1.22rem;
+    font-size: 1.22em;
     line-height: 1.4;
     font-weight: 600;
     color: var(--text);
@@ -135,6 +138,7 @@
     word-break: break-word;
   }
 </style>
+<style id="baseOverlayScale"></style>
 <style id="customOverlayCSS"></style>
 </head>
 <body>
@@ -162,6 +166,7 @@
   const speakerName = document.getElementById('speakerName');
   const voicePill = document.getElementById('voicePill');
   const captionText = document.getElementById('captionText');
+  const baseScaleStyleEl = document.getElementById('baseOverlayScale');
   const customStyleEl = document.getElementById('customOverlayCSS');
 
   const posVal = (params.get('pos') || params.get('position') || '').toLowerCase();
@@ -171,7 +176,8 @@
   if ((params.get('align') || '').toLowerCase() === 'center') {
     stage.classList.add('center');
   }
-  const scalePct = parseInt(params.get('scale') || '100', 10);
+  const scaleParamRaw = params.get('scale');
+  const scalePct = scaleParamRaw !== null && scaleParamRaw.trim() !== '' ? parseInt(scaleParamRaw, 10) : NaN;
   if (!isNaN(scalePct) && scalePct >= 50 && scalePct <= 300) {
     document.documentElement.style.setProperty('--scale', (scalePct / 100).toFixed(2));
   }
@@ -184,6 +190,22 @@
         if (!posVal) {
           const srvPos = (st.tts_position || 'bottom').toLowerCase();
           stage.classList.toggle('top', srvPos === 'top');
+        }
+        if (baseScaleStyleEl) {
+          let fontScalePct = NaN;
+          if (st.style_json) {
+            try {
+              const parsed = JSON.parse(st.style_json);
+              if (parsed && typeof parsed.fontScale === 'number') {
+                fontScalePct = parsed.fontScale;
+              }
+            } catch (_) {}
+          }
+          if (!isNaN(fontScalePct) && fontScalePct >= 50 && fontScalePct <= 300) {
+            baseScaleStyleEl.textContent = ':root { --font-scale: ' + (fontScalePct / 100).toFixed(2) + '; }';
+          } else {
+            baseScaleStyleEl.textContent = '';
+          }
         }
         if (customStyleEl) {
           customStyleEl.textContent = st.custom_css || '';

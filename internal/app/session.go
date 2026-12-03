@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"math"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -2280,15 +2281,8 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 	}
 	preset, showSummary, filter := s.resolveOverlayPresetAndFilter(ctx, presetID, limit)
 	preset.ShowSummary = showSummary
-	scale := cfg.Logging.ChatScale
-	if preset.ChatScale > 0 {
-		scale = preset.ChatScale
-	}
-	if scale < 50 {
-		scale = 100
-	} else if scale > 300 {
-		scale = 300
-	}
+	overlayStyle := ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON)
+	scale := int(math.Round(overlayStyle.FontScale))
 
 	snap := &ws.ChatOverlaySnapshot{
 		SessionID:              filter.SessionID,
@@ -2297,7 +2291,7 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 		ShowSummary:            showSummary,
 		ShowTikTokLikesCounter: cfg.WebSocket.ChatOverlayShowTikTokLikesCounter,
 		ShowTikTokLikesFeed:    cfg.WebSocket.ChatOverlayShowTikTokLikesFeed,
-		ShowUserAvatars:        ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON).ShowUserAvatars,
+		ShowUserAvatars:        overlayStyle.ShowUserAvatars,
 		Scale:                  scale,
 		CustomCSS:              cfg.WebSocket.OverlayCustomCSS,
 		Entries:                []eventlog.Entry{},

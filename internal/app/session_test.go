@@ -2193,4 +2193,56 @@ func TestDispatchEventIgnoreBroadcaster(t *testing.T) {
 	}
 }
 
+func TestQueryOverlayChatFontScaleDecoupledFromLiveLog(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Logging.ChatScale = 160
+	cfg.Logging.LiveLogs = append(cfg.Logging.LiveLogs, config.LiveLogPreset{
+		ID:        "zoomed-log",
+		Name:      "Zoomed Log",
+		ChatScale: 175,
+	})
+	cfg.WebSocket.ChatOverlayPresetID = "zoomed-log"
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	ctx := context.Background()
+
+	// 1. Default OverlayStyleJSON -> Scale is 100 even when Logging.ChatScale and preset.ChatScale are set.
+	snap, err := sess.QueryOverlayChat(ctx, "zoomed-log", 25)
+	if err != nil {
+		t.Fatalf("QueryOverlayChat (default style): %v", err)
+	}
+	if snap.Scale != 100 {
+		t.Fatalf("expected default overlay Scale=100 independent of LiveLog ChatScale, got %d", snap.Scale)
+	}
+
+	// 2. OverlayStyleJSON specifies fontScale=145 -> Scale reflects 145 and still ignores LiveLog ChatScale.
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.WebSocket.OverlayStyleJSON = `{"fontScale":145}`
+	}); err != nil {
+		t.Fatalf("UpdateConfig (fontScale=145): %v", err)
+	}
+	snap, err = sess.QueryOverlayChat(ctx, "zoomed-log", 25)
+	if err != nil {
+		t.Fatalf("QueryOverlayChat (fontScale=145): %v", err)
+	}
+	if snap.Scale != 145 {
+		t.Fatalf("expected overlay Scale=145 from OverlayStyleJSON, got %d", snap.Scale)
+	}
+
+	// 3. Clearing OverlayStyleJSON resets Scale back to 100.
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.WebSocket.OverlayStyleJSON = ""
+	}); err != nil {
+		t.Fatalf("UpdateConfig (reset): %v", err)
+	}
+	snap, err = sess.QueryOverlayChat(ctx, "zoomed-log", 25)
+	if err != nil {
+		t.Fatalf("QueryOverlayChat (reset): %v", err)
+	}
+	if snap.Scale != 100 {
+		t.Fatalf("expected reset overlay Scale=100, got %d", snap.Scale)
+	}
+}
+
+
 

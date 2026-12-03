@@ -422,8 +422,28 @@ func TestServerOverlayEndpointsAndFeatureGating(t *testing.T) {
 	}
 	bodyTTS, _ := io.ReadAll(resTTS.Body)
 	_ = resTTS.Body.Close()
-	if resTTS.StatusCode != http.StatusOK || !strings.Contains(string(bodyTTS), "TownCrier — Now Speaking Overlay") {
+	ttsHTML := string(bodyTTS)
+	if resTTS.StatusCode != http.StatusOK || !strings.Contains(ttsHTML, "TownCrier — Now Speaking Overlay") {
 		t.Fatalf("unexpected /overlay/tts response: status=%d", resTTS.StatusCode)
+	}
+	for _, want := range []string{
+		"--font-scale: 1;",
+		"--card-radius: 14px;",
+		"font-size: calc(16px * var(--font-scale));",
+		"border-radius: var(--card-radius);",
+		"font-size: 0.72em;",
+		"font-size: 1.02em;",
+		"font-size: 0.74em;",
+		"font-size: 1.22em;",
+		`<style id="baseOverlayScale"></style>`,
+		`<style id="customOverlayCSS"></style>`,
+	} {
+		if !strings.Contains(ttsHTML, want) {
+			t.Fatalf("expected /overlay/tts HTML to contain %q", want)
+		}
+	}
+	if strings.Index(ttsHTML, `<style id="baseOverlayScale"></style>`) > strings.Index(ttsHTML, `<style id="customOverlayCSS"></style>`) {
+		t.Fatal("expected /overlay/tts #baseOverlayScale to appear before #customOverlayCSS")
 	}
 
 	// 2. /overlay/chat and /api/overlay/chat are disabled -> 404 NotFound
@@ -478,13 +498,25 @@ func TestServerOverlayEndpointsAndFeatureGating(t *testing.T) {
 	}
 	bodyChatHTML, _ := io.ReadAll(resChatHTML.Body)
 	_ = resChatHTML.Body.Close()
-	if resChatHTML.StatusCode != http.StatusOK || !strings.Contains(string(bodyChatHTML), "TownCrier — Live Chat Overlay") {
+	chatHTML := string(bodyChatHTML)
+	if resChatHTML.StatusCode != http.StatusOK || !strings.Contains(chatHTML, "TownCrier — Live Chat Overlay") {
 		t.Fatalf("unexpected /overlay/chat response: status=%d", resChatHTML.StatusCode)
 	}
-	for _, want := range []string{"chat_reload", "session_id", "fade_seconds", "fading"} {
-		if !strings.Contains(string(bodyChatHTML), want) {
+	for _, want := range []string{
+		"chat_reload",
+		"session_id",
+		"fade_seconds",
+		"fading",
+		`<style id="baseOverlayScale"></style>`,
+		`<style id="customOverlayCSS"></style>`,
+		"removeProperty('--font-scale')",
+	} {
+		if !strings.Contains(chatHTML, want) {
 			t.Fatalf("expected /overlay/chat HTML to contain %q", want)
 		}
+	}
+	if strings.Index(chatHTML, `<style id="baseOverlayScale"></style>`) > strings.Index(chatHTML, `<style id="customOverlayCSS"></style>`) {
+		t.Fatal("expected /overlay/chat #baseOverlayScale to appear before #customOverlayCSS")
 	}
 
 	resSnap, err := client.Get(baseURL + "/api/overlay/chat?preset=twitch-alerts")

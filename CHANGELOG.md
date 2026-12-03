@@ -22,6 +22,11 @@
 - **Settings → OBS & Overlays Reorganization**:
   - Simplified **Core Overlays** to show only overlay enable toggles, clickable URLs, Copy URL buttons, and layout/style shortcuts; moved `Live Log`, `Auto-Fade`, `Now-Speaking Anchor`, `Show Events Summary`, and TikTok Likes toggles into **Chat & TTS Style** under **Chat Feed & Now-Speaking Options** and removed the duplicate Canvas Resolution dropdown already owned by **Canvas Layout**.
 
+### Fixed
+- **Standalone Chat & Now-Speaking OBS Overlay Font Scaling (`/overlay/chat`, `/overlay/tts`)**:
+  - Fixed `/overlay/chat` (`internal/ws/overlays/chat.html`) setting an inline `--font-scale` on `<html>` that overrode `:root` CSS from **Chat & Now-Speaking Style**, and decoupled `Session.QueryOverlayChat` (`internal/app/session.go`) from in-app Live Log zoom (`Logging.ChatScale` / `preset.ChatScale`) so explicit `?scale=` URL overrides take precedence over the overlay style's `FontScale`.
+  - Wired `--font-scale`, `em`-based typography, and `--card-radius` into `/overlay/tts` (`internal/ws/overlays/tts.html`) so standalone Now-Speaking overlays respect **Chat & Now-Speaking Style** font scale and corner radius while preserving explicit `?scale=` URL zoom.
+
 ---
 
 ## v0.4.2 — 2026-12-02

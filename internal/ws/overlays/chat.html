@@ -202,6 +202,7 @@
     line-height: 1;
   }
 </style>
+<style id="baseOverlayScale"></style>
 <style id="customOverlayCSS"></style>
 </head>
 <body>
@@ -225,6 +226,7 @@
 
   const summaryBar = document.getElementById('summaryBar');
   const feed = document.getElementById('feed');
+  const baseScaleStyleEl = document.getElementById('baseOverlayScale');
   const customStyleEl = document.getElementById('customOverlayCSS');
   let showSummary = false;
   let showTikTokLikesCounter = false;
@@ -272,9 +274,22 @@
     return totalMs;
   }
 
-  function applyScale(pct) {
-    const clean = (!isNaN(pct) && pct >= 50 && pct <= 300) ? pct : 100;
-    document.documentElement.style.setProperty('--font-scale', (clean / 100).toFixed(2));
+  function applyScale(snapScale) {
+    const scaleParamRaw = params.get('scale');
+    const scaleOverride = scaleParamRaw !== null && scaleParamRaw.trim() !== '' ? parseInt(scaleParamRaw, 10) : NaN;
+    if (!isNaN(scaleOverride) && scaleOverride >= 50 && scaleOverride <= 300) {
+      document.documentElement.style.setProperty('--font-scale', (scaleOverride / 100).toFixed(2));
+      if (baseScaleStyleEl) {
+        baseScaleStyleEl.textContent = '';
+      }
+      return;
+    }
+    document.documentElement.style.removeProperty('--font-scale');
+    const parsedSnap = parseInt(snapScale, 10);
+    const clean = (!isNaN(parsedSnap) && parsedSnap >= 50 && parsedSnap <= 300) ? parsedSnap : 100;
+    if (baseScaleStyleEl) {
+      baseScaleStyleEl.textContent = ':root { --font-scale: ' + (clean / 100).toFixed(2) + '; }';
+    }
   }
 
   function renderSummary(s, pulseLikes) {
@@ -425,8 +440,7 @@
     return fetch('/api/overlay/chat?' + buildQuery() + '&_ts=' + Date.now(), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
-        const scaleOverride = parseInt(params.get('scale') || '0', 10);
-        applyScale(scaleOverride > 0 ? scaleOverride : (snap.scale || 100));
+        applyScale(snap.scale);
         if (customStyleEl) {
           customStyleEl.textContent = snap.custom_css || '';
         }
