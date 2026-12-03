@@ -761,6 +761,59 @@ func TestMapChatEvent_InvisibleNicknameFallsBackToUsername(t *testing.T) {
 	}
 }
 
+func TestTikTokAvatarExtractionAndRoomLikesCallback(t *testing.T) {
+	ev := mapChatEvent(gotiktoklive.ChatEvent{
+		MessageID: 101,
+		Comment:   "nice!",
+		User: &gotiktoklive.User{
+			ID:       555,
+			Username: "avatar_user",
+			Nickname: "Avatar User",
+			ProfilePicture: &gotiktoklive.ProfilePicture{
+				Urls: []string{"", "https://p16-sign.tiktokcdn-us.com/avatar.webp"},
+			},
+		},
+	})
+	if ev == nil || ev.AvatarURL != "https://p16-sign.tiktokcdn-us.com/avatar.webp" {
+		t.Fatalf("expected AvatarURL on chat event, got %+v", ev)
+	}
+
+	likeEv := mapLikeEvent(gotiktoklive.LikeEvent{
+		MessageID:  102,
+		Likes:      5,
+		TotalLikes: 500,
+		User: &gotiktoklive.User{
+			ID:       556,
+			Username: "like_user",
+			Nickname: "Like User",
+			ProfilePicture: &gotiktoklive.ProfilePicture{
+				Urls: []string{"https://p16-sign.tiktokcdn-us.com/liker.webp"},
+			},
+		},
+	})
+	if likeEv == nil || likeEv.AvatarURL != "https://p16-sign.tiktokcdn-us.com/liker.webp" {
+		t.Fatalf("expected AvatarURL on like event, got %+v", likeEv)
+	}
+
+	var gotChan string
+	var gotTotal int
+	c := NewConnector(nil, nil)
+	c.SetOnRoomLikes(func(ch string, total int) {
+		gotChan = ch
+		gotTotal = total
+	})
+	c.mu.Lock()
+	cb := c.onRoomLikes
+	c.mu.Unlock()
+	if cb == nil {
+		t.Fatal("expected onRoomLikes callback to be registered")
+	}
+	cb("creator", 4200)
+	if gotChan != "creator" || gotTotal != 4200 {
+		t.Fatalf("got (%q, %d), want (%q, %d)", gotChan, gotTotal, "creator", 4200)
+	}
+}
+
 
 
 

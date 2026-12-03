@@ -37,6 +37,7 @@
   .summary-bar {
     display: none;
     flex-wrap: wrap;
+    align-items: center;
     gap: 10px;
     background: rgba(15, 23, 42, 0.92);
     border: 1px solid rgba(56, 189, 248, 0.45);
@@ -49,6 +50,23 @@
   }
   .summary-bar.visible {
     display: flex;
+  }
+  .likes-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background: rgba(254, 44, 85, 0.16);
+    border: 1px solid rgba(254, 44, 85, 0.50);
+    color: #FDA4AF;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    transition: transform 180ms ease, box-shadow 180ms ease;
+  }
+  .likes-chip.pulse {
+    transform: scale(1.07);
+    box-shadow: 0 0 12px rgba(254, 44, 85, 0.45);
   }
   .feed {
     flex: 1;
@@ -73,7 +91,54 @@
     background: var(--bg-paid);
     border-color: var(--border-paid);
   }
+  .msg.like {
+    border-color: rgba(254, 44, 85, 0.55);
+    padding: 6px 12px;
+  }
   .msg.fading {
+    opacity: 0;
+  }
+  .plat-icon {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    width: 1.15em;
+    height: 1.15em;
+    vertical-align: middle;
+    margin-right: 5px;
+    margin-top: -0.12em;
+  }
+  .plat-icon svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .avatar {
+    display: none;
+    position: relative;
+    align-items: center;
+    justify-content: center;
+    width: 1.45em;
+    height: 1.45em;
+    border-radius: 50%;
+    overflow: hidden;
+    vertical-align: middle;
+    margin-right: 6px;
+    margin-top: -0.15em;
+    flex-shrink: 0;
+    font-size: 0.78em;
+    font-weight: 800;
+    color: #0F172A;
+    border: 1px solid rgba(248, 250, 252, 0.25);
+  }
+  .avatar-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .avatar.has-img .avatar-initial {
     opacity: 0;
   }
   .plat {
@@ -150,6 +215,8 @@
   const params = new URLSearchParams(window.location.search);
   const preset = params.get('preset') || '';
   const summaryParam = (params.get('summary') || '').toLowerCase();
+  const likesParam = (params.get('likes') || '').toLowerCase();
+  const likesFeedParam = (params.get('likes_feed') || '').toLowerCase();
   const token = params.get('token') || '';
   const maxRows = Math.min(100, Math.max(5, parseInt(params.get('limit') || '25', 10) || 25));
   const fadeParamRaw = params.get('fade');
@@ -160,6 +227,11 @@
   const feed = document.getElementById('feed');
   const customStyleEl = document.getElementById('customOverlayCSS');
   let showSummary = false;
+  let showTikTokLikesCounter = false;
+  let showTikTokLikesFeed = false;
+  let showUserAvatars = false;
+  let tiktokLikesTotal = 0;
+  let likesPulseTimer = null;
   let summaryState = {};
   let fadeSec = hasFadeOverride ? fadeOverrideSec : 0;
   let activeSessionID = 0;
@@ -205,31 +277,49 @@
     document.documentElement.style.setProperty('--font-scale', (clean / 100).toFixed(2));
   }
 
-  function renderSummary(s) {
-    if (!showSummary || !s) {
-      summaryBar.classList.remove('visible');
-      return;
-    }
+  function renderSummary(s, pulseLikes) {
     const parts = [];
-    if (s.total_subs > 0) parts.push('⭐ ' + s.total_subs + ' Subs');
-    if (s.total_gift_subs > 0) parts.push('🎁 ' + s.total_gift_subs + ' Gift Subs');
-    if (s.total_bits > 0) parts.push('🪙 ' + Math.round(s.total_bits) + ' Bits');
-    if (s.total_kicks > 0) parts.push('🟢 ' + Math.round(s.total_kicks) + ' Kicks');
-    if (s.total_diamonds > 0) parts.push('💎 ' + Math.round(s.total_diamonds) + ' Diamonds');
-    if (s.total_jewels > 0) parts.push('💠 ' + Math.round(s.total_jewels) + ' Jewels');
-    if (s.super_chat_by_curr) {
-      Object.keys(s.super_chat_by_curr).sort().forEach(function(c) {
-        const v = s.super_chat_by_curr[c];
-        if (v > 0) parts.push('💵 ' + c + ' ' + v.toFixed(2));
-      });
+    if (showSummary && s) {
+      if (s.total_subs > 0) parts.push('⭐ ' + s.total_subs + ' Subs');
+      if (s.total_gift_subs > 0) parts.push('🎁 ' + s.total_gift_subs + ' Gift Subs');
+      if (s.total_bits > 0) parts.push('🪙 ' + Math.round(s.total_bits) + ' Bits');
+      if (s.total_kicks > 0) parts.push('🟢 ' + Math.round(s.total_kicks) + ' Kicks');
+      if (s.total_diamonds > 0) parts.push('💎 ' + Math.round(s.total_diamonds) + ' Diamonds');
+      if (s.total_jewels > 0) parts.push('💠 ' + Math.round(s.total_jewels) + ' Jewels');
+      if (s.super_chat_by_curr) {
+        Object.keys(s.super_chat_by_curr).sort().forEach(function(c) {
+          const v = s.super_chat_by_curr[c];
+          if (v > 0) parts.push('💵 ' + c + ' ' + v.toFixed(2));
+        });
+      }
+      if (s.total_raids > 0) parts.push('🚀 ' + s.total_raids + ' Raids (' + (s.total_raid_viewers || 0) + ')');
+      if (s.total_follows > 0) parts.push('❤️ ' + s.total_follows + ' Follows');
     }
-    if (s.total_raids > 0) parts.push('🚀 ' + s.total_raids + ' Raids (' + (s.total_raid_viewers || 0) + ')');
-    if (s.total_follows > 0) parts.push('❤️ ' + s.total_follows + ' Follows');
-    if (parts.length === 0) {
+    const hasLikesChip = showTikTokLikesCounter && tiktokLikesTotal > 0;
+    if (!hasLikesChip && parts.length === 0) {
       summaryBar.classList.remove('visible');
+      summaryBar.textContent = '';
       return;
     }
-    summaryBar.textContent = parts.join('   •   ');
+    summaryBar.textContent = '';
+    if (hasLikesChip) {
+      const chip = document.createElement('span');
+      chip.className = 'likes-chip';
+      chip.textContent = '❤️ ' + window.TownCrierOverlay.formatLikesCount(tiktokLikesTotal) + ' Likes';
+      summaryBar.appendChild(chip);
+      if (pulseLikes) {
+        chip.classList.add('pulse');
+        if (likesPulseTimer) clearTimeout(likesPulseTimer);
+        likesPulseTimer = setTimeout(function() {
+          chip.classList.remove('pulse');
+        }, 260);
+      }
+    }
+    if (parts.length > 0) {
+      const span = document.createElement('span');
+      span.textContent = (hasLikesChip ? '•   ' : '') + parts.join('   •   ');
+      summaryBar.appendChild(span);
+    }
     summaryBar.classList.add('visible');
   }
 
@@ -240,24 +330,26 @@
   }
 
   function createRow(entry, fadeDelayMs) {
+    const isLike = String(entry.kind || '').toLowerCase() === 'like';
     const div = document.createElement('div');
-    div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '');
+    div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '') + (isLike ? ' like' : '');
     div.dataset.id = entry.id || '';
 
     const st = document.createElement('span');
     st.className = 'status';
-    st.textContent = outcomeIcon(entry.outcome, entry.spoken);
+    st.textContent = isLike ? '❤️' : outcomeIcon(entry.outcome, entry.spoken);
     div.appendChild(st);
 
     const plat = (entry.platform || 'chat').toLowerCase();
-    const badge = document.createElement('span');
-    badge.className = 'plat ' + plat;
-    badge.textContent = plat;
-    div.appendChild(badge);
+    const badges = window.TownCrierOverlay.createPlatformBadge(plat, false);
+    div.appendChild(badges.iconEl);
+    div.appendChild(badges.tagEl);
+    div.appendChild(window.TownCrierOverlay.createAvatar(entry, showUserAvatars, token));
 
     const user = document.createElement('span');
     user.className = 'user ' + plat;
-    user.textContent = (entry.display_name || entry.user_name || 'Chat') + ':';
+    user.textContent = (entry.display_name || entry.user_name || 'Chat') + (isLike ? '' : ':');
+    window.TownCrierOverlay.applyUserColor(user, entry.user_color);
     div.appendChild(user);
 
     const hasTrans = !!(entry.translated_text && entry.translated_text !== entry.raw_text);
@@ -309,6 +401,8 @@
     const q = new URLSearchParams();
     if (preset) q.set('preset', preset);
     if (summaryParam) q.set('summary', summaryParam);
+    if (likesParam) q.set('likes', likesParam);
+    if (likesFeedParam) q.set('likes_feed', likesFeedParam);
     q.set('limit', String(maxRows));
     if (token) q.set('token', token);
     return q.toString();
@@ -340,8 +434,12 @@
         activeSessionID = Number(snap.session_id || 0);
         fadeSec = hasFadeOverride ? fadeOverrideSec : Math.max(0, parseInt(snap.fade_seconds || '0', 10) || 0);
         showSummary = resolveShowSummary(snap);
+        showTikTokLikesCounter = !!snap.show_tiktok_likes_counter;
+        showTikTokLikesFeed = !!snap.show_tiktok_likes_feed;
+        showUserAvatars = !!snap.show_user_avatars;
+        tiktokLikesTotal = Math.max(0, Number(snap.tiktok_likes_total || 0));
         summaryState = snap.summary || {};
-        renderSummary(summaryState);
+        renderSummary(summaryState, false);
         clearFeed();
         const list = (snap.entries || []).slice().reverse();
         list.forEach(function(e) { appendEntry(e, true); });
@@ -407,6 +505,11 @@
           if (sessionMode !== 'all') {
             loadSnapshot();
           }
+        } else if (ev.kind === 'tiktok_likes' && ev.tiktok_likes) {
+          const nextTotal = Math.max(0, Number(ev.tiktok_likes.total || 0));
+          const increased = nextTotal > tiktokLikesTotal;
+          tiktokLikesTotal = nextTotal;
+          renderSummary(summaryState, increased);
         } else if (ev.kind === 'append' && ev.entry) {
           const entrySID = Number(ev.entry.session_id || 0);
           if (sessionMode !== 'all' && entrySID > 0 && entrySID !== activeSessionID) {

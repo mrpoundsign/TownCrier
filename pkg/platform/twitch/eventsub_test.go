@@ -993,4 +993,70 @@ func TestParseEventSubBotBadgeSignal(t *testing.T) {
 	}
 }
 
+func TestParseEventSubUserColorAndLookupAvatarURL(t *testing.T) {
+	msgJSON := json.RawMessage(`{
+		"broadcaster_user_id": "9999",
+		"broadcaster_user_login": "mrpoundsign",
+		"broadcaster_user_name": "MrPoundSign",
+		"chatter_user_id": "user-99",
+		"chatter_user_login": "neonchatter",
+		"chatter_user_name": "NeonChatter",
+		"color": "#9146FF",
+		"message_id": "msg-es-color-1",
+		"message_type": "text",
+		"message": {"text": "Hello!", "fragments": []},
+		"badges": []
+	}`)
+	ev, err := ParseEventSubNotification("channel.chat.message", "msg-es-color-1", msgJSON, "mrpoundsign")
+	if err != nil {
+		t.Fatalf("ParseEventSubNotification: %v", err)
+	}
+	if ev.UserColor != "#9146ff" {
+		t.Fatalf("ev.UserColor = %q, want #9146ff", ev.UserColor)
+	}
+
+	var gqlHits int
+	var helixHits int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/gql", func(w http.ResponseWriter, r *http.Request) {
+		gqlHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"user":{"id":"u1","login":"anonuser","displayName":"AnonUser","profileImageURL":"https://cdn.test/gql-avatar.png"}}}`))
+	})
+	mux.HandleFunc("/helix/users", func(w http.ResponseWriter, r *http.Request) {
+		helixHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"u2","login":"helixuser","display_name":"HelixUser","profile_image_url":"https://cdn.test/helix-avatar.png"}]}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. Anonymous GQL fallback + caching
+	conn := NewConnector(nil, nil, nil)
+	conn.SetEventSubEndpoints("", srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+	conn.mu.Lock()
+	conn.gqlURL = srv.URL + "/gql"
+	conn.mu.Unlock()
+
+	got := conn.LookupAvatarURL(context.Background(), "@AnonUser")
+	if got != "https://cdn.test/gql-avatar.png" {
+		t.Fatalf("GQL LookupAvatarURL = %q", got)
+	}
+	gotCached := conn.LookupAvatarURL(context.Background(), "anonuser")
+	if gotCached != got || gqlHits != 1 {
+		t.Fatalf("expected cached GQL hit=1, gotHits=%d url=%q", gqlHits, gotCached)
+	}
+
+	// 2. Authenticated Helix lookup + caching
+	memStore := secrets.NewMemoryStore()
+	oauthMgr := NewOAuthManager("test-client-id", memStore)
+	_ = oauthMgr.SaveTokens(&TokenResponse{AccessToken: "tok", RefreshToken: "ref", ExpiresIn: 3600})
+	conn.SetOAuthManager(oauthMgr)
+
+	gotHelix := conn.LookupAvatarURL(context.Background(), "helixuser")
+	if gotHelix != "https://cdn.test/helix-avatar.png" || helixHits != 1 {
+		t.Fatalf("Helix LookupAvatarURL = %q (hits=%d)", gotHelix, helixHits)
+	}
+}
+
 

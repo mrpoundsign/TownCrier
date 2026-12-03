@@ -1474,6 +1474,21 @@ func TestChatOverlayFadeSecondsNormalizationAndPersistence(t *testing.T) {
 	if loadedClamped.WebSocket.ChatOverlayFadeSeconds != 3600 {
 		t.Fatalf("expected clamped ChatOverlayFadeSeconds=3600 after Load, got %d", loadedClamped.WebSocket.ChatOverlayFadeSeconds)
 	}
+
+	cfg.WebSocket.ChatOverlayShowTikTokLikesCounter = true
+	cfg.WebSocket.ChatOverlayShowTikTokLikesFeed = true
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save likes flags: %v", err)
+	}
+	loadedLikes, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load likes flags: %v", err)
+	}
+	if !loadedLikes.WebSocket.ChatOverlayShowTikTokLikesCounter || !loadedLikes.WebSocket.ChatOverlayShowTikTokLikesFeed {
+		t.Fatalf("expected TikTok likes overlay flags to round-trip as true, got counter=%v feed=%v",
+			loadedLikes.WebSocket.ChatOverlayShowTikTokLikesCounter,
+			loadedLikes.WebSocket.ChatOverlayShowTikTokLikesFeed)
+	}
 }
 
 func TestTranslationIgnorePhrasesConfig(t *testing.T) {

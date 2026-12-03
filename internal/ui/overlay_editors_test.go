@@ -126,7 +126,9 @@ func TestChatTTSStyleEditorPersistAndReset(t *testing.T) {
 
 	ed.bgColor.SetColorHex("#112233")
 	ed.bgColor.SetOpacity(55)
-	ed.showPlatformTag.SetChecked(false)
+	ed.platformBadgeMode.SetSelected("Hidden")
+	ed.showUserAvatars.SetChecked(true)
+	ed.useUserNameColors.SetChecked(true)
 	ed.fontScaleSlider.SetValue(125)
 	ed.cardRadiusSlider.SetValue(16)
 
@@ -136,14 +138,23 @@ func TestChatTTSStyleEditorPersistAndReset(t *testing.T) {
 	gotCfg := sess.Config()
 	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, "--bg: rgba(17, 34, 51, 0.55);")
 	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, ".plat, .badge { display: none !important; }")
+	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, ".avatar { display: inline-flex !important; }")
+	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, ".user.has-user-color")
 	require.Contains(t, gotCfg.WebSocket.OverlayStyleJSON, `"fontScale":125`)
+
+	ed.platformBadgeMode.SetSelected("Platform Icon")
+	stIcon := ed.readState()
+	require.Equal(t, "icon", stIcon.PlatformBadgeMode)
+	require.Contains(t, stIcon.GenerateCSS(), ".plat-icon, .badge-icon { display: inline-flex !important; }")
 
 	ed.resetToDefault()
 	gotReset := sess.Config()
 	require.Empty(t, gotReset.WebSocket.OverlayCustomCSS)
 	require.Empty(t, gotReset.WebSocket.OverlayStyleJSON)
 	require.Equal(t, "#0f172a", ed.bgColor.ColorHex())
-	require.True(t, ed.showPlatformTag.Checked)
+	require.Equal(t, "Text Tag (TWITCH, YOUTUBE...)", ed.platformBadgeMode.Selected)
+	require.False(t, ed.showUserAvatars.Checked)
+	require.False(t, ed.useUserNameColors.Checked)
 }
 
 func TestSubtitlesStyleEditorPersistAndReset(t *testing.T) {
@@ -191,11 +202,10 @@ func TestOverlayCanvasEditorLayoutDragAlignZOrderAndReset(t *testing.T) {
 	ed := view.overlayCanvasEd
 	require.NotNil(t, ed)
 
-	// 1. Resolution preset updates config and Core Overlays selector
+	// 1. Resolution preset updates config
 	ed.resSelect.SetSelected("1280×720 (720p)")
 	require.Equal(t, 1280, sess.Config().WebSocket.UnifiedOverlayWidth)
 	require.Equal(t, 720, sess.Config().WebSocket.UnifiedOverlayHeight)
-	require.Equal(t, "1280×720 (720p)", view.wsUnifiedResSelect.Selected)
 
 	// 2. Z-order reorder (subtitles starts at top Z=3 -> move down swaps with chat Z=2)
 	orderedBefore := ed.enabledSortedDescending()
@@ -277,4 +287,59 @@ func TestPluginOverlayStyleEditorPersistAndReset(t *testing.T) {
 	require.False(t, resetSaved.UseHostTheme)
 	require.False(t, resetSaved.HideCardBorders)
 	require.Empty(t, resetSaved.CustomCSS)
+}
+
+func canvasTreeContains(root, target fyne.CanvasObject) bool {
+	if root == nil || target == nil {
+		return false
+	}
+	if root == target {
+		return true
+	}
+	switch n := root.(type) {
+	case *SectionCard:
+		return canvasTreeContains(n.Content, target)
+	case *fyne.Container:
+		for _, child := range n.Objects {
+			if canvasTreeContains(child, target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestChatTTSBehaviorControlsMovedIntoStyleTab(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+
+	view, _ := newIsolatedOverlaySettingsView(t, cfg)
+	require.NotNil(t, view.wsControlCard)
+	require.NotNil(t, view.overlayChatTTSEd)
+	require.NotNil(t, view.overlayChatTTSEd.Card())
+
+	moved := []fyne.CanvasObject{
+		view.wsChatOverlayPresetSelect,
+		view.wsChatOverlayFadeSelect,
+		view.wsTTSOverlayPosSelect,
+		view.wsChatOverlaySummaryCheck,
+		view.wsChatOverlayTikTokLikesCounterCheck,
+		view.wsChatOverlayTikTokLikesFeedCheck,
+	}
+	for i, obj := range moved {
+		require.NotNil(t, obj, "moved control %d should be initialized", i)
+		require.True(t, canvasTreeContains(view.overlayChatTTSEd.Card(), obj), "moved control %d should live in Chat & TTS Style", i)
+		require.False(t, canvasTreeContains(view.wsControlCard, obj), "moved control %d should not remain in Core Overlays", i)
+	}
+
+	entries := view.buildSettingsSearchIndex()
+	foundCounter := false
+	for _, entry := range entries {
+		if entry.Setting == "Show TikTok Live Likes Counter" {
+			foundCounter = true
+			require.Equal(t, "Chat & TTS Style", entry.Subsection)
+		}
+	}
+	require.True(t, foundCounter, "expected settings search to index Show TikTok Live Likes Counter under Chat & TTS Style")
 }

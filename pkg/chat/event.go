@@ -90,6 +90,8 @@ type Event struct {
 	UserID        string      `json:"user_id"`
 	UserName      string      `json:"user_name"`
 	DisplayName   string      `json:"display_name"`
+	AvatarURL     string      `json:"avatar_url,omitempty"`
+	UserColor     string      `json:"user_color,omitempty"`
 	Roles         []string    `json:"roles,omitempty"`
 	FanClubLevel  int         `json:"fan_club_level,omitempty"`
 	IsBotSignal   bool        `json:"is_bot_signal"`
@@ -146,4 +148,30 @@ type ModerationEvent struct {
 	TargetMessageID string           `json:"target_message_id,omitempty"`
 	TargetUserID    string           `json:"target_user_id,omitempty"`
 	Timestamp       time.Time        `json:"timestamp"`
+}
+
+// NormalizeHexColor validates a 6-digit hex color (with or without leading '#') and returns
+// canonical lowercase "#rrggbb", or "" if invalid.
+func NormalizeHexColor(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "#")
+	if len(s) != 6 {
+		return ""
+	}
+	var out [7]byte
+	out[0] = '#'
+	for i := range 6 {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			out[i+1] = c
+		case c >= 'a' && c <= 'f':
+			out[i+1] = c
+		case c >= 'A' && c <= 'F':
+			out[i+1] = c + ('a' - 'A')
+		default:
+			return ""
+		}
+	}
+	return string(out[:])
 }

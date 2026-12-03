@@ -342,10 +342,12 @@ type WebSocketConfig struct {
 	Enabled                 bool                          `json:"enabled"`                             // External Control API & Elgato Stream Deck (/ws, /api/*)
 	TTSOverlayEnabled       bool                          `json:"tts_overlay_enabled,omitempty"`       // OBS "Now Speaking" Caption Overlay (/overlay/tts)
 	TTSOverlayPosition      string                        `json:"tts_overlay_position,omitempty"`      // "bottom" (default) or "top"
-	ChatOverlayEnabled      bool                          `json:"chat_overlay_enabled,omitempty"`      // OBS Live Chat & Alerts Overlay (/overlay/chat)
-	ChatOverlayPresetID     string                        `json:"chat_overlay_preset_id,omitempty"`    // Selected LiveLogPreset ID for /overlay/chat
-	ChatOverlayShowSummary  bool                          `json:"chat_overlay_show_summary,omitempty"` // Whether /overlay/chat displays the Events Summary banner
-	ChatOverlayFadeSeconds  int                           `json:"chat_overlay_fade_seconds,omitempty"` // Auto-fade chat overlay rows after N seconds (0 = never fade)
+	ChatOverlayEnabled                bool `json:"chat_overlay_enabled,omitempty"`                  // OBS Live Chat & Alerts Overlay (/overlay/chat)
+	ChatOverlayPresetID               string `json:"chat_overlay_preset_id,omitempty"`              // Selected LiveLogPreset ID for /overlay/chat
+	ChatOverlayShowSummary            bool `json:"chat_overlay_show_summary,omitempty"`             // Whether /overlay/chat displays the Events Summary banner
+	ChatOverlayShowTikTokLikesCounter bool `json:"chat_overlay_show_tiktok_likes_counter,omitempty"` // Whether /overlay/chat displays the live TikTok total likes counter
+	ChatOverlayShowTikTokLikesFeed    bool `json:"chat_overlay_show_tiktok_likes_feed,omitempty"`    // Whether /overlay/chat displays debounced TikTok like feed rows
+	ChatOverlayFadeSeconds            int  `json:"chat_overlay_fade_seconds,omitempty"`             // Auto-fade chat overlay rows after N seconds (0 = never fade)
 	SubtitlesOverlayEnabled bool                          `json:"subtitles_overlay_enabled,omitempty"` // OBS Multi-Language Voice Subtitles Overlay (/overlay/subtitles)
 	UnifiedOverlayWidth     int                           `json:"unified_overlay_width,omitempty"`     // Unified OBS Canvas Overlay width (default 1920)
 	UnifiedOverlayHeight    int                           `json:"unified_overlay_height,omitempty"`    // Unified OBS Canvas Overlay height (default 1080)

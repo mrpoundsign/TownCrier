@@ -34,9 +34,10 @@ type followerCacheEntry struct {
 
 // UserInfo holds basic Twitch user profile metadata returned by Helix GET /users.
 type UserInfo struct {
-	ID          string
-	Login       string
-	DisplayName string
+	ID              string
+	Login           string
+	DisplayName     string
+	ProfileImageURL string
 }
 
 // ChannelInfo holds a Twitch broadcaster's current or most recent stream metadata returned by Helix GET /channels.
@@ -118,6 +119,9 @@ const maxSeenEventIDs = 256
 func (c *Connector) emitEvent(ev *chat.Event) {
 	if ev == nil || c.onEvent == nil {
 		return
+	}
+	if ev.AvatarURL == "" && ev.UserName != "" {
+		ev.AvatarURL = c.cachedAvatarURL(ev.UserName)
 	}
 	if id := strings.TrimSpace(ev.ID); id != "" {
 		c.mu.Lock()
@@ -606,6 +610,7 @@ func (c *Connector) handlePrivateMessage(msg twitch.PrivateMessage) {
 		UserID:      msg.User.ID,
 		UserName:    msg.User.Name,
 		DisplayName: displayName,
+		UserColor:   extractTwitchIRCColor(msg.User.Color, msg.Tags),
 		Roles:       roles,
 		IsBotSignal: hasTwitchBotBadge(msg.User.Badges),
 		IsReply:     isReply,
@@ -844,6 +849,7 @@ func (c *Connector) handleUserNotice(msg twitch.UserNoticeMessage) {
 		UserID:      msg.User.ID,
 		UserName:    msg.User.Name,
 		DisplayName: displayName,
+		UserColor:   extractTwitchIRCColor(msg.User.Color, msg.Tags),
 		Roles:       roles,
 		IsBotSignal: hasTwitchBotBadge(msg.User.Badges),
 		Text:        text,
@@ -937,6 +943,14 @@ func mapEmotes(twitchEmotes []*twitch.Emote) []chat.EmoteSpan {
 		}
 	}
 	return spans
+}
+
+func extractTwitchIRCColor(userColor string, tags map[string]string) string {
+	c := strings.TrimSpace(userColor)
+	if c == "" && tags != nil {
+		c = strings.TrimSpace(tags["color"])
+	}
+	return chat.NormalizeHexColor(c)
 }
 
 func cleanChannelName(channel string) string {

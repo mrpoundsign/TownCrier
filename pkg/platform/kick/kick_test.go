@@ -92,6 +92,9 @@ func TestParseRecordedKickFixtures(t *testing.T) {
 	if len(ev.Roles) != 3 {
 		t.Errorf("expected 3 roles (mod, subscriber, og), got %v", ev.Roles)
 	}
+	if ev.UserColor != "#53fc18" {
+		t.Errorf("UserColor = %q, want #53fc18", ev.UserColor)
+	}
 
 	// 2. subscription.json
 	subRaw, err := os.ReadFile(filepath.Join(fixtureDir, "subscription.json"))
@@ -553,6 +556,49 @@ func TestParseKickBotBadgeSignal(t *testing.T) {
 	}
 	if humanEv.IsBotSignal {
 		t.Fatalf("expected IsBotSignal=false for Kick non-bot badge, got %+v", humanEv)
+	}
+}
+
+func TestKickInlineProfilePicAndLookupAvatarURL(t *testing.T) {
+	frame := []byte(`{"event":"App\\Events\\ChatMessageEvent","data":"{\"id\":\"kick-av-1\",\"content\":\"hi\",\"sender\":{\"id\":77,\"username\":\"AvUser\",\"profile_pic\":\"https://files.kick.com/avatars/77.jpg\",\"identity\":{\"color\":\"#FF00AA\"}}}","channel":"chatrooms.27670567.v2"}`)
+	ev, _, _, err := ParsePusherFrame(frame)
+	if err != nil || ev == nil {
+		t.Fatalf("ParsePusherFrame: err=%v ev=%v", err, ev)
+	}
+	if ev.AvatarURL != "https://files.kick.com/avatars/77.jpg" || ev.UserColor != "#ff00aa" {
+		t.Fatalf("unexpected AvatarURL/UserColor: %+v", ev)
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/api/v2/channels/mychan/users/avuser" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"profile_pic":"https://files.kick.com/avatars/cached.jpg"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	conn := NewConnector(nil, nil, nil)
+	conn.mu.Lock()
+	conn.apiBaseURL = srv.URL
+	conn.httpClient = srv.Client()
+	conn.mu.Unlock()
+
+	if got := conn.LookupAvatarURL(context.Background(), "mychan", "AvUser"); got != "https://files.kick.com/avatars/cached.jpg" {
+		t.Fatalf("LookupAvatarURL = %q", got)
+	}
+	if got := conn.LookupAvatarURL(context.Background(), "mychan", "AvUser"); got != "https://files.kick.com/avatars/cached.jpg" || hits.Load() != 1 {
+		t.Fatalf("expected cached hit=1, got hits=%d url=%q", hits.Load(), got)
+	}
+	if got := conn.LookupAvatarURL(context.Background(), "mychan", "missing"); got != "" {
+		t.Fatalf("expected empty URL for 404, got %q", got)
+	}
+	// Negative cache should prevent a second HTTP call
+	if got := conn.LookupAvatarURL(context.Background(), "mychan", "missing"); got != "" || hits.Load() != 2 {
+		t.Fatalf("expected negative cache to keep hits=2, got hits=%d url=%q", hits.Load(), got)
 	}
 }
 

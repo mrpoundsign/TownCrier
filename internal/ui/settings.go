@@ -231,7 +231,6 @@ type SettingsView struct {
 	overlaySubtitlesEd                *subtitlesStyleEditor
 	overlayPluginEd                   *pluginOverlayStyleEditor
 	wsUnifiedSection                  *fyne.Container
-	wsUnifiedResSelect                *widget.Select
 	wsUnifiedLink                     *widget.Hyperlink
 	wsCopyUnifiedBtn                  *widget.Button
 	wsUnifiedLayoutBtn                *widget.Button
@@ -244,10 +243,12 @@ type SettingsView struct {
 	wsChatOverlayGroup                *fyne.Container
 	wsChatOverlayCheck                *widget.Check
 	wsChatOverlaySection              *fyne.Container
-	wsChatOverlayPresetSelect         *widget.Select
-	wsChatOverlayFadeSelect           *widget.Select
-	wsChatOverlaySummaryCheck         *widget.Check
-	wsChatOverlayPresetMap            map[string]string
+	wsChatOverlayPresetSelect             *widget.Select
+	wsChatOverlayFadeSelect               *widget.Select
+	wsChatOverlaySummaryCheck             *widget.Check
+	wsChatOverlayTikTokLikesCounterCheck  *widget.Check
+	wsChatOverlayTikTokLikesFeedCheck     *widget.Check
+	wsChatOverlayPresetMap                map[string]string
 	wsChatOverlayLink                 *widget.Hyperlink
 	wsCopyChatOverlayBtn              *widget.Button
 	wsSubtitlesOverlayGroup           *fyne.Container
@@ -1413,6 +1414,12 @@ func (v *SettingsView) SyncFromConfig() {
 	if v.wsChatOverlaySummaryCheck != nil {
 		v.wsChatOverlaySummaryCheck.SetChecked(v.cfg.WebSocket.ChatOverlayShowSummary)
 	}
+	if v.wsChatOverlayTikTokLikesCounterCheck != nil {
+		v.wsChatOverlayTikTokLikesCounterCheck.SetChecked(v.cfg.WebSocket.ChatOverlayShowTikTokLikesCounter)
+	}
+	if v.wsChatOverlayTikTokLikesFeedCheck != nil {
+		v.wsChatOverlayTikTokLikesFeedCheck.SetChecked(v.cfg.WebSocket.ChatOverlayShowTikTokLikesFeed)
+	}
 	if v.wsChatOverlayFadeSelect != nil {
 		v.wsChatOverlayFadeSelect.SetSelected(formatChatOverlayFadeOption(v.cfg.WebSocket.ChatOverlayFadeSeconds))
 	}
@@ -1464,7 +1471,9 @@ func (v *SettingsView) SyncFromConfig() {
 	if v.wsOverlayDesignerCheck != nil {
 		v.wsOverlayDesignerCheck.SetChecked(v.cfg.WebSocket.OverlayDesignerEnabled)
 	}
-	v.syncUnifiedResolutionSelectFromConfig()
+	if v.overlayCanvasEd != nil {
+		v.overlayCanvasEd.RefreshFromConfig()
+	}
 	if v.pluginsTab != nil {
 		v.pluginsTab.Refresh()
 	}
@@ -2612,34 +2621,126 @@ func (v *SettingsView) selectOBSSection(label string) {
 	}
 }
 
-func formatUnifiedResolutionLabel(w, h int) string {
-	cw, ch := config.NormalizeUnifiedOverlaySize(w, h)
-	switch {
-	case cw == 1280 && ch == 720:
-		return "1280×720 (720p)"
-	case cw == 2560 && ch == 1440:
-		return "2560×1440 (1440p)"
-	case cw == 3840 && ch == 2160:
-		return "3840×2160 (4K)"
-	case cw == 1080 && ch == 1920:
-		return "1080×1920 (Vertical)"
-	default:
-		return "1920×1080 (1080p)"
-	}
-}
-
-func (v *SettingsView) syncUnifiedResolutionSelectFromConfig() {
-	if v == nil || v.wsUnifiedResSelect == nil {
-		return
-	}
+func (v *SettingsView) buildChatTTSBehaviorSection() fyne.CanvasObject {
 	cfg := v.currentConfig()
-	if cfg == nil {
-		return
+
+	v.wsChatOverlayPresetSelect = widget.NewSelect(nil, func(selected string) {
+		if v.initializing {
+			return
+		}
+		v.mu.Lock()
+		presetID := v.wsChatOverlayPresetMap[selected]
+		v.mu.Unlock()
+		if presetID == "" {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.ChatOverlayPresetID = presetID
+		})
+		v.setStatus("✓ OBS Chat Overlay Live Log set to: " + selected)
+	})
+	v.RefreshChatOverlayPresets()
+
+	v.wsChatOverlayFadeSelect = widget.NewSelect(ChatOverlayFadeOptions, func(selected string) {
+		if v.initializing {
+			return
+		}
+		sec := parseChatOverlayFadeOption(selected)
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.ChatOverlayFadeSeconds = sec
+		})
+		v.setStatus("✓ OBS Chat Overlay Auto-Fade set to: " + selected)
+	})
+	v.wsChatOverlayFadeSelect.SetSelected(formatChatOverlayFadeOption(cfg.WebSocket.ChatOverlayFadeSeconds))
+
+	v.wsTTSOverlayPosSelect = widget.NewSelect([]string{"Bottom", "Top"}, func(selected string) {
+		if v.initializing {
+			return
+		}
+		pos := "bottom"
+		if strings.EqualFold(strings.TrimSpace(selected), "Top") {
+			pos = "top"
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.TTSOverlayPosition = pos
+		})
+		if v.session != nil && v.session.WSServer() != nil {
+			v.session.WSServer().BroadcastOverlayReload()
+		}
+		v.setStatus("✓ Standalone /overlay/tts anchor set to: " + selected)
+	})
+	if strings.EqualFold(strings.TrimSpace(cfg.WebSocket.TTSOverlayPosition), "top") {
+		v.wsTTSOverlayPosSelect.SetSelected("Top")
+	} else {
+		v.wsTTSOverlayPosSelect.SetSelected("Bottom")
 	}
-	prevInit := v.initializing
-	v.initializing = true
-	v.wsUnifiedResSelect.SetSelected(formatUnifiedResolutionLabel(cfg.WebSocket.UnifiedOverlayWidth, cfg.WebSocket.UnifiedOverlayHeight))
-	v.initializing = prevInit
+
+	v.wsChatOverlaySummaryCheck = widget.NewCheck("Show Events Summary", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.ChatOverlayShowSummary = checked
+		})
+		if v.session != nil && v.session.WSServer() != nil {
+			v.session.WSServer().BroadcastOverlayReload()
+		}
+		if checked {
+			v.setStatus("✓ OBS Chat Overlay Events Summary enabled.")
+		} else {
+			v.setStatus("OBS Chat Overlay Events Summary disabled.")
+		}
+	})
+	v.wsChatOverlaySummaryCheck.SetChecked(cfg.WebSocket.ChatOverlayShowSummary)
+
+	v.wsChatOverlayTikTokLikesCounterCheck = widget.NewCheck("Show TikTok Live Likes Counter", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.ChatOverlayShowTikTokLikesCounter = checked
+		})
+		if v.session != nil && v.session.WSServer() != nil {
+			v.session.WSServer().BroadcastOverlayReload()
+		}
+		if checked {
+			v.setStatus("✓ OBS Chat Overlay TikTok Live Likes Counter enabled.")
+		} else {
+			v.setStatus("OBS Chat Overlay TikTok Live Likes Counter disabled.")
+		}
+	})
+	v.wsChatOverlayTikTokLikesCounterCheck.SetChecked(cfg.WebSocket.ChatOverlayShowTikTokLikesCounter)
+
+	v.wsChatOverlayTikTokLikesFeedCheck = widget.NewCheck("Show TikTok Likes in Chat Feed (Debounced)", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.ChatOverlayShowTikTokLikesFeed = checked
+		})
+		if v.session != nil && v.session.WSServer() != nil {
+			v.session.WSServer().BroadcastOverlayReload()
+		}
+		if checked {
+			v.setStatus("✓ OBS Chat Overlay TikTok Like feed rows enabled.")
+		} else {
+			v.setStatus("OBS Chat Overlay TikTok Like feed rows disabled.")
+		}
+	})
+	v.wsChatOverlayTikTokLikesFeedCheck.SetChecked(cfg.WebSocket.ChatOverlayShowTikTokLikesFeed)
+
+	return NewSubgroupBox(container.NewVBox(
+		container.NewGridWithColumns(2,
+			NewFormRow(84, "Live Log:", wrapSelectMinWidth(v.wsChatOverlayPresetSelect, "Latest Session (Default)")),
+			NewFormRow(84, "Auto-Fade:", wrapSelectMinWidth(v.wsChatOverlayFadeSelect, "Never Fade (Default)")),
+		),
+		NewFormRow(150, "Now-Speaking Anchor:", wrapCompactSelect(v.wsTTSOverlayPosSelect, 260)),
+		container.NewGridWithColumns(2,
+			v.wsChatOverlaySummaryCheck,
+			v.wsChatOverlayTikTokLikesCounterCheck,
+			v.wsChatOverlayTikTokLikesFeedCheck,
+		),
+	))
 }
 
 func (v *SettingsView) syncVoiceSubtitlesPartialSelect() {
@@ -3116,28 +3217,6 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsTTSOverlayCheck.SetChecked(cfg.WebSocket.TTSOverlayEnabled)
 
-	v.wsTTSOverlayPosSelect = widget.NewSelect([]string{"Bottom", "Top"}, func(selected string) {
-		if v.initializing {
-			return
-		}
-		pos := "bottom"
-		if strings.EqualFold(strings.TrimSpace(selected), "Top") {
-			pos = "top"
-		}
-		v.updateConfig(func(c *config.Config) {
-			c.WebSocket.TTSOverlayPosition = pos
-		})
-		if v.session != nil && v.session.WSServer() != nil {
-			v.session.WSServer().BroadcastOverlayReload()
-		}
-		v.setStatus("✓ Standalone /overlay/tts anchor set to: " + selected)
-	})
-	if strings.EqualFold(strings.TrimSpace(cfg.WebSocket.TTSOverlayPosition), "top") {
-		v.wsTTSOverlayPosSelect.SetSelected("Top")
-	} else {
-		v.wsTTSOverlayPosSelect.SetSelected("Bottom")
-	}
-
 	openChatTTSStyle := func() {
 		v.selectOBSSection("Chat & TTS Style")
 	}
@@ -3164,42 +3243,6 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsOpenDesignerBtn.Importance = widget.LowImportance
 
-	unifiedResOpts := []string{
-		"1920×1080 (1080p)",
-		"1280×720 (720p)",
-		"2560×1440 (1440p)",
-		"3840×2160 (4K)",
-		"1080×1920 (Vertical)",
-	}
-	v.wsUnifiedResSelect = widget.NewSelect(unifiedResOpts, func(selected string) {
-		if v.initializing {
-			return
-		}
-		uw, uh := 1920, 1080
-		switch selected {
-		case "1280×720 (720p)":
-			uw, uh = 1280, 720
-		case "2560×1440 (1440p)":
-			uw, uh = 2560, 1440
-		case "3840×2160 (4K)":
-			uw, uh = 3840, 2160
-		case "1080×1920 (Vertical)":
-			uw, uh = 1080, 1920
-		}
-		v.updateConfig(func(c *config.Config) {
-			c.WebSocket.UnifiedOverlayWidth = uw
-			c.WebSocket.UnifiedOverlayHeight = uh
-		})
-		if v.overlayCanvasEd != nil {
-			v.overlayCanvasEd.RefreshFromConfig()
-		}
-		if v.session != nil && v.session.WSServer() != nil {
-			v.session.WSServer().BroadcastOverlayReload()
-		}
-		v.setStatus(fmt.Sprintf("✓ Unified OBS Canvas resolution set to %d×%d.", uw, uh))
-	})
-	v.wsUnifiedResSelect.SetSelected(formatUnifiedResolutionLabel(cfg.WebSocket.UnifiedOverlayWidth, cfg.WebSocket.UnifiedOverlayHeight))
-
 	v.wsCopyUnifiedBtn = widget.NewButtonWithIcon("Copy Unified Overlay URL", theme.ContentCopyIcon(), func() {
 		targetURL := v.overlayURL("/overlay", nil)
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
@@ -3214,17 +3257,20 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 
 	v.wsUnifiedLink = widget.NewHyperlink("", nil)
-	unifiedInfo := widget.NewLabel("Recommended OBS Browser Source: matches selected canvas resolution · Drag modules in Canvas Layout.")
+	unifiedInfo := widget.NewLabel("Recommended OBS Browser Source · Configure canvas resolution & layout in Canvas Layout.")
 	unifiedInfo.Wrapping = fyne.TextWrapWord
 
 	v.wsUnifiedSection = container.NewVBox(
 		NewSubsectionHeader("Unified Canvas Overlay"),
 		NewAccentRowCard(container.NewVBox(
-			container.NewHBox(
-				widget.NewLabelWithStyle("Unified OBS Canvas Overlay (/overlay — All Enabled Modules)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-				NewBadgePill("Recommended", badgeSky),
+			container.NewBorder(
+				nil, nil, nil,
+				container.NewHBox(v.wsCopyUnifiedBtn, v.wsUnifiedLayoutBtn),
+				container.NewHBox(
+					widget.NewLabelWithStyle("Unified OBS Canvas Overlay (/overlay — All Enabled Modules)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+					NewBadgePill("Recommended", badgeSky),
+				),
 			),
-			container.NewHBox(widget.NewLabel("Canvas Resolution:"), wrapSelectMinWidth(v.wsUnifiedResSelect, unifiedResOpts...), v.wsCopyUnifiedBtn, v.wsUnifiedLayoutBtn),
 			container.NewHBox(widget.NewLabel("URL:"), v.wsUnifiedLink),
 			container.NewThemeOverride(unifiedInfo, &mutedTextTheme{}),
 		), badgeSky),
@@ -3233,12 +3279,11 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	ttsDesignerBtn := widget.NewButtonWithIcon("Customize Style", theme.ColorPaletteIcon(), openChatTTSStyle)
 	ttsDesignerBtn.Importance = widget.LowImportance
 
-	ttsOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 800×200 · Standalone Anchor applies only to /overlay/tts (Unified Canvas uses Canvas Layout).")
+	ttsOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 800×200 · Configure standalone anchor & style in Chat & TTS Style.")
 	ttsOverlayInfo.Wrapping = fyne.TextWrapWord
 
 	v.wsTTSOverlayLink = widget.NewHyperlink("", nil)
 	v.wsTTSOverlaySection = container.NewVBox(
-		NewFormRow(132, "Standalone Anchor:", wrapCompactSelect(v.wsTTSOverlayPosSelect, 260)),
 		container.NewHBox(widget.NewLabel("URL:"), v.wsTTSOverlayLink),
 		container.NewThemeOverride(ttsOverlayInfo, &mutedTextTheme{}),
 	)
@@ -3273,50 +3318,6 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsChatOverlayCheck.SetChecked(cfg.WebSocket.ChatOverlayEnabled)
 
-	v.wsChatOverlayPresetSelect = widget.NewSelect(nil, func(selected string) {
-		if v.initializing {
-			return
-		}
-		v.mu.Lock()
-		presetID := v.wsChatOverlayPresetMap[selected]
-		v.mu.Unlock()
-		if presetID == "" {
-			return
-		}
-		v.updateConfig(func(c *config.Config) {
-			c.WebSocket.ChatOverlayPresetID = presetID
-		})
-		v.setStatus("✓ OBS Chat Overlay Live Log set to: " + selected)
-	})
-	v.RefreshChatOverlayPresets()
-
-	v.wsChatOverlayFadeSelect = widget.NewSelect(ChatOverlayFadeOptions, func(selected string) {
-		if v.initializing {
-			return
-		}
-		sec := parseChatOverlayFadeOption(selected)
-		v.updateConfig(func(c *config.Config) {
-			c.WebSocket.ChatOverlayFadeSeconds = sec
-		})
-		v.setStatus("✓ OBS Chat Overlay Auto-Fade set to: " + selected)
-	})
-	v.wsChatOverlayFadeSelect.SetSelected(formatChatOverlayFadeOption(cfg.WebSocket.ChatOverlayFadeSeconds))
-
-	v.wsChatOverlaySummaryCheck = widget.NewCheck("Show Events Summary", func(checked bool) {
-		if v.initializing {
-			return
-		}
-		v.updateConfig(func(c *config.Config) {
-			c.WebSocket.ChatOverlayShowSummary = checked
-		})
-		if checked {
-			v.setStatus("✓ OBS Chat Overlay Events Summary enabled.")
-		} else {
-			v.setStatus("OBS Chat Overlay Events Summary disabled.")
-		}
-	})
-	v.wsChatOverlaySummaryCheck.SetChecked(cfg.WebSocket.ChatOverlayShowSummary)
-
 	v.wsCopyChatOverlayBtn = widget.NewButtonWithIcon("Copy Chat Overlay URL", theme.ContentCopyIcon(), func() {
 		targetURL := v.overlayURL("/overlay/chat", nil)
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
@@ -3329,18 +3330,11 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	chatDesignerBtn := widget.NewButtonWithIcon("Customize Style", theme.ColorPaletteIcon(), openChatTTSStyle)
 	chatDesignerBtn.Importance = widget.LowImportance
 
-	chatOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 450×700 · Live Log, Auto-Fade, Events Summary & Style auto-update live.")
+	chatOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 450×700 · Configure Live Log, Auto-Fade, Summary, TikTok Likes & Style in Chat & TTS Style.")
 	chatOverlayInfo.Wrapping = fyne.TextWrapWord
 
 	v.wsChatOverlayLink = widget.NewHyperlink("", nil)
-	chatOverlayControlsRow1 := container.NewGridWithColumns(2,
-		NewFormRow(84, "Live Log:", wrapSelectMinWidth(v.wsChatOverlayPresetSelect, "Latest Session (Default)")),
-		NewFormRow(84, "Auto-Fade:", wrapSelectMinWidth(v.wsChatOverlayFadeSelect, "Never Fade (Default)")),
-	)
-
 	v.wsChatOverlaySection = container.NewVBox(
-		chatOverlayControlsRow1,
-		v.wsChatOverlaySummaryCheck,
 		container.NewHBox(widget.NewLabel("URL:"), v.wsChatOverlayLink),
 		container.NewThemeOverride(chatOverlayInfo, &mutedTextTheme{}),
 	)

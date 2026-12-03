@@ -1234,7 +1234,6 @@ func (e *overlayCanvasEditor) persistSnapshot(w, h int, layoutJSON, statusMsg st
 		})
 	}
 	notify := func() {
-		e.settings.syncUnifiedResolutionSelectFromConfig()
 		if statusMsg != "" {
 			e.settings.setStatus(statusMsg)
 		}

@@ -374,9 +374,10 @@ func (c *Connector) LookupUser(ctx context.Context, login string) (UserInfo, boo
 
 	var uResp struct {
 		Data []struct {
-			ID          string `json:"id"`
-			Login       string `json:"login"`
-			DisplayName string `json:"display_name"`
+			ID              string `json:"id"`
+			Login           string `json:"login"`
+			DisplayName     string `json:"display_name"`
+			ProfileImageURL string `json:"profile_image_url"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&uResp); err != nil {
@@ -396,12 +397,131 @@ func (c *Connector) LookupUser(ctx context.Context, login string) (UserInfo, boo
 		resDisplay = resLogin
 	}
 	info := UserInfo{
-		ID:          strings.TrimSpace(uResp.Data[0].ID),
-		Login:       resLogin,
-		DisplayName: resDisplay,
+		ID:              strings.TrimSpace(uResp.Data[0].ID),
+		Login:           resLogin,
+		DisplayName:     resDisplay,
+		ProfileImageURL: strings.TrimSpace(uResp.Data[0].ProfileImageURL),
 	}
 	c.storeUserLookupCache(cleanLogin, userLookupCacheEntry{info: info, exists: true, expiresAt: time.Now().Add(foundTTL)}, time.Now())
 	return info, true, nil
+}
+
+func (c *Connector) cachedAvatarURL(login string) string {
+	cleanLogin := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(login), "@")))
+	if cleanLogin == "" || c == nil {
+		return ""
+	}
+	now := time.Now()
+	c.mu.Lock()
+	entry, ok := c.userLookupCache[cleanLogin]
+	c.mu.Unlock()
+	if ok && entry.exists && now.Before(entry.expiresAt) {
+		return entry.info.ProfileImageURL
+	}
+	return ""
+}
+
+// LookupAvatarURL resolves and caches the Twitch user's profile avatar URL via Helix (if authenticated)
+// or Twitch's public GQL endpoint when running anonymously. Returns "" on miss or error.
+func (c *Connector) LookupAvatarURL(ctx context.Context, login string) string {
+	cleanLogin := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(login), "@")))
+	if cleanLogin == "" || c == nil {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	now := time.Now()
+	c.mu.Lock()
+	foundTTL := c.userLookupFoundTTL
+	missingTTL := c.userLookupMissingTTL
+	httpClient := c.httpClient
+	gqlURL := c.gqlURL
+	hasOAuth := (c.oauth != nil && c.oauth.HasToken()) || (c.botOAuth != nil && c.botOAuth.HasToken())
+	if entry, ok := c.userLookupCache[cleanLogin]; ok && now.Before(entry.expiresAt) {
+		c.mu.Unlock()
+		if !entry.exists {
+			return ""
+		}
+		return entry.info.ProfileImageURL
+	}
+	c.mu.Unlock()
+
+	if foundTTL <= 0 {
+		foundTTL = DefaultUserLookupFoundTTL
+	}
+	if missingTTL <= 0 {
+		missingTTL = DefaultUserLookupMissingTTL
+	}
+	if hasOAuth {
+		if info, ok, err := c.LookupUser(ctx, cleanLogin); err == nil {
+			if ok {
+				return info.ProfileImageURL
+			}
+			return ""
+		}
+	}
+
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 5 * time.Second}
+	}
+	if gqlURL == "" {
+		gqlURL = DefaultTwitchGQLURL
+	}
+
+	gqlBody := map[string]any{
+		"query":     `query($login:String!){user(login:$login){id,login,displayName,profileImageURL(width:70)}}`,
+		"variables": map[string]string{"login": cleanLogin},
+	}
+	rawBody, err := json.Marshal(gqlBody)
+	if err != nil {
+		return ""
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gqlURL, bytes.NewReader(rawBody))
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Client-ID", DefaultTwitchPublicClientID)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		c.storeUserLookupCache(cleanLogin, userLookupCacheEntry{exists: false, expiresAt: time.Now().Add(missingTTL)}, time.Now())
+		return ""
+	}
+
+	var gqlResp struct {
+		Data struct {
+			User *struct {
+				ID              string `json:"id"`
+				Login           string `json:"login"`
+				DisplayName     string `json:"displayName"`
+				ProfileImageURL string `json:"profileImageURL"`
+			} `json:"user"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&gqlResp); err != nil {
+		return ""
+	}
+	u := gqlResp.Data.User
+	if u == nil || strings.TrimSpace(u.ProfileImageURL) == "" {
+		c.storeUserLookupCache(cleanLogin, userLookupCacheEntry{exists: false, expiresAt: time.Now().Add(missingTTL)}, time.Now())
+		return ""
+	}
+	avatarURL := strings.TrimSpace(u.ProfileImageURL)
+	info := UserInfo{
+		ID:              strings.TrimSpace(u.ID),
+		Login:           cleanLogin,
+		DisplayName:     strings.TrimSpace(u.DisplayName),
+		ProfileImageURL: avatarURL,
+	}
+	c.storeUserLookupCache(cleanLogin, userLookupCacheEntry{info: info, exists: true, expiresAt: time.Now().Add(foundTTL)}, time.Now())
+	return avatarURL
 }
 
 func (c *Connector) storeChannelInfoCache(key string, entry channelInfoCacheEntry, now time.Time) {

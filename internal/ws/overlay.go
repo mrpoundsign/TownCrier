@@ -16,14 +16,19 @@ import (
 // ChatOverlaySnapshot holds the resolved LiveLogPreset metadata, initial matching entries,
 // and aggregated summary metrics for the OBS Chat Overlay Browser Source.
 type ChatOverlaySnapshot struct {
-	SessionID   int64                 `json:"session_id"`
-	FadeSeconds int                   `json:"fade_seconds"`
-	Preset      config.LiveLogPreset  `json:"preset"`
-	ShowSummary bool                  `json:"show_summary"`
-	Scale       int                   `json:"scale"`
-	CustomCSS   string                `json:"custom_css,omitempty"`
-	Entries     []eventlog.Entry      `json:"entries"`
-	Summary     eventlog.QuerySummary `json:"summary"`
+	SessionID                int64                 `json:"session_id"`
+	FadeSeconds              int                   `json:"fade_seconds"`
+	Preset                   config.LiveLogPreset  `json:"preset"`
+	ShowSummary              bool                  `json:"show_summary"`
+	ShowTikTokLikesCounter   bool                  `json:"show_tiktok_likes_counter"`
+	ShowTikTokLikesFeed      bool                  `json:"show_tiktok_likes_feed"`
+	TikTokLikesTotal         int                   `json:"tiktok_likes_total"`
+	TikTokLikesChannel       string                `json:"tiktok_likes_channel,omitempty"`
+	ShowUserAvatars          bool                  `json:"show_user_avatars"`
+	Scale                    int                   `json:"scale"`
+	CustomCSS                string                `json:"custom_css,omitempty"`
+	Entries                  []eventlog.Entry      `json:"entries"`
+	Summary                  eventlog.QuerySummary `json:"summary"`
 }
 
 // OverlayStyleConfig holds the persisted visual style and custom CSS for OBS Browser Source overlays.
@@ -70,13 +75,20 @@ type PluginOverlayEvent struct {
 	Payload    json.RawMessage `json:"payload,omitempty"`
 }
 
+// TikTokLikesUpdate carries the live TikTok stream total like count for /api/overlay/stream subscribers.
+type TikTokLikesUpdate struct {
+	Channel string `json:"channel,omitempty"`
+	Total   int    `json:"total"`
+}
+
 // OverlayStreamEvent represents a real-time Server-Sent Event pushed to /api/overlay/stream subscribers.
 type OverlayStreamEvent struct {
-	Kind        string                   `json:"kind"` // "append", "outcome", "reload", "chat_reload", "plugin", or "plugin_style"
+	Kind        string                   `json:"kind"` // "append", "outcome", "reload", "chat_reload", "tiktok_likes", "plugin", or "plugin_style"
 	SessionID   int64                    `json:"session_id,omitempty"`
 	Entry       *eventlog.Entry          `json:"entry,omitempty"`
 	EventID     string                   `json:"event_id,omitempty"`
 	Update      *eventlog.OutcomeUpdate  `json:"update,omitempty"`
+	TikTokLikes *TikTokLikesUpdate       `json:"tiktok_likes,omitempty"`
 	Plugin      *PluginOverlayEvent      `json:"plugin,omitempty"`
 	PluginStyle *PluginOverlayStyleEvent `json:"plugin_style,omitempty"`
 }
@@ -86,6 +98,12 @@ type OverlayStreamEvent struct {
 type OverlayProvider interface {
 	QueryOverlayChat(ctx context.Context, presetID string, limit int) (*ChatOverlaySnapshot, error)
 	SubscribeOverlayChat(presetID string, fn func(OverlayStreamEvent)) func()
+}
+
+// AvatarProvider is an optional interface implemented by Controller (such as app.Session)
+// to lazily resolve and cache user profile image URLs for platforms like Twitch and Kick.
+type AvatarProvider interface {
+	ResolveUserAvatarURL(ctx context.Context, platform, channel, username string) string
 }
 
 func (s *Server) handleOverlayTTS(w http.ResponseWriter, r *http.Request) {
@@ -311,6 +329,8 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 
 	presetID := strings.TrimSpace(r.URL.Query().Get("preset"))
 	summaryParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("summary")))
+	likesParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("likes")))
+	likesFeedParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("likes_feed")))
 	limit := 25
 	if lStr := strings.TrimSpace(r.URL.Query().Get("limit")); lStr != "" {
 		if parsed, err := strconv.Atoi(lStr); err == nil && parsed > 0 && parsed <= 100 {
@@ -345,6 +365,18 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 		case "0", "false", "off", "no":
 			snap.ShowSummary = false
 			snap.Preset.ShowSummary = false
+		}
+		switch likesParam {
+		case "1", "true", "on", "yes":
+			snap.ShowTikTokLikesCounter = true
+		case "0", "false", "off", "no":
+			snap.ShowTikTokLikesCounter = false
+		}
+		switch likesFeedParam {
+		case "1", "true", "on", "yes":
+			snap.ShowTikTokLikesFeed = true
+		case "0", "false", "off", "no":
+			snap.ShowTikTokLikesFeed = false
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -500,4 +532,43 @@ func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
+}
+
+func (s *Server) handleAPIOverlayAvatar(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.hasAnyOverlayEnabled() {
+		http.Error(w, "OBS Overlays are disabled in TownCrier Settings", http.StatusNotFound)
+		return
+	}
+
+	platform := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("platform")))
+	username := strings.TrimSpace(r.URL.Query().Get("user"))
+	channel := strings.TrimSpace(r.URL.Query().Get("channel"))
+	if (platform != "twitch" && platform != "kick") || username == "" {
+		http.NotFound(w, r)
+		return
+	}
+
+	prov, ok := s.ctrl.(AvatarProvider)
+	if !ok || prov == nil {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		http.NotFound(w, r)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+
+	avatarURL := strings.TrimSpace(prov.ResolveUserAvatarURL(ctx, platform, channel, username))
+	if !strings.HasPrefix(avatarURL, "https://") && !strings.HasPrefix(avatarURL, "http://") {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		http.NotFound(w, r)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	http.Redirect(w, r, avatarURL, http.StatusFound)
 }

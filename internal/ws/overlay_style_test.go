@@ -17,6 +17,9 @@ func TestChatTTSOverlayStyleParseAndCSS(t *testing.T) {
 	require.Equal(t, "#0f172a", def.BgColor)
 	require.Equal(t, 86.0, def.BgOpacity)
 	require.True(t, def.ShowCardBorders)
+	require.Equal(t, "tag", def.PlatformBadgeMode)
+	require.False(t, def.ShowUserAvatars)
+	require.False(t, def.UseUserNameColors)
 
 	parsed := ParseChatTTSOverlayStyle(`{
 		"bgColor": "#112233",
@@ -39,6 +42,7 @@ func TestChatTTSOverlayStyleParseAndCSS(t *testing.T) {
 	require.Equal(t, 200.0, parsed.FontScale)
 	require.Equal(t, 24.0, parsed.CardRadius)
 	require.False(t, parsed.ShowPlatformTag)
+	require.Equal(t, "off", parsed.PlatformBadgeMode)
 	require.True(t, parsed.PlatformNameColors)
 	require.False(t, parsed.ShowCardBorders)
 
@@ -48,6 +52,8 @@ func TestChatTTSOverlayStyleParseAndCSS(t *testing.T) {
 	require.Contains(t, css, "--font-scale: 2.00;")
 	require.Contains(t, css, "--card-radius: 24px;")
 	require.Contains(t, css, ".plat, .badge { display: none !important; }")
+	require.Contains(t, css, ".plat-icon, .badge-icon { display: none !important; }")
+	require.Contains(t, css, ".avatar { display: none !important; }")
 	require.Contains(t, css, ".user.twitch, .speaker.twitch { color: #B983FF !important; }")
 	require.Contains(t, css, ".status { display: none !important; }")
 	require.Contains(t, css, ".trans { display: none !important; }")
@@ -58,6 +64,29 @@ func TestChatTTSOverlayStyleParseAndCSS(t *testing.T) {
 	raw := parsed.MarshalJSONString()
 	roundTrip := ParseChatTTSOverlayStyle(raw)
 	require.Equal(t, parsed, roundTrip)
+
+	// Test icon/both badge modes, avatars, and user name color cascade order
+	iconBoth := ParseChatTTSOverlayStyle(`{
+		"platformBadgeMode": "icon",
+		"showUserAvatars": true,
+		"platformNameColors": true,
+		"useUserNameColors": true
+	}`)
+	require.Equal(t, "icon", iconBoth.PlatformBadgeMode)
+	require.True(t, iconBoth.ShowPlatformTag)
+	iconCSS := iconBoth.GenerateCSS()
+	require.Contains(t, iconCSS, ".plat, .badge { display: none !important; }")
+	require.Contains(t, iconCSS, ".plat-icon, .badge-icon { display: inline-flex !important; }")
+	require.Contains(t, iconCSS, ".avatar { display: inline-flex !important; }")
+	platIdx := strings.Index(iconCSS, ".user.twitch")
+	userIdx := strings.Index(iconCSS, ".user.has-user-color")
+	require.Greater(t, platIdx, -1)
+	require.Greater(t, userIdx, platIdx, "user chat color rule must follow platform color rule in CSS cascade")
+
+	bothMode := ParseChatTTSOverlayStyle(`{"platformBadgeMode": "both"}`)
+	bothCSS := bothMode.GenerateCSS()
+	require.Contains(t, bothCSS, ".plat, .badge { display: inline-block !important; }")
+	require.Contains(t, bothCSS, ".plat-icon, .badge-icon { display: inline-flex !important; }")
 }
 
 func TestResolveHostThemeVarsParity(t *testing.T) {

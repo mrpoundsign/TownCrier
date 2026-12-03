@@ -20,6 +20,9 @@ type ChatTTSOverlayStyle struct {
 	TextColor          string  `json:"textColor"`
 	TransColor         string  `json:"transColor"`
 	ShowPlatformTag    bool    `json:"showPlatformTag"`
+	PlatformBadgeMode  string  `json:"platformBadgeMode,omitempty"` // "tag" (default), "icon", "both", "off"
+	ShowUserAvatars    bool    `json:"showUserAvatars"`
+	UseUserNameColors  bool    `json:"useUserNameColors"`
 	PlatformNameColors bool    `json:"platformNameColors"`
 	ShowStatusIcon     bool    `json:"showStatusIcon"`
 	ShowOriginalTrans  bool    `json:"showOriginalTrans"`
@@ -41,6 +44,9 @@ func DefaultChatTTSOverlayStyle() ChatTTSOverlayStyle {
 		TextColor:          "#f8fafc",
 		TransColor:         "#bae6fd",
 		ShowPlatformTag:    true,
+		PlatformBadgeMode:  "tag",
+		ShowUserAvatars:    false,
+		UseUserNameColors:  false,
 		PlatformNameColors: false,
 		ShowStatusIcon:     true,
 		ShowOriginalTrans:  true,
@@ -54,8 +60,15 @@ func DefaultChatTTSOverlayStyle() ChatTTSOverlayStyle {
 // ParseChatTTSOverlayStyle parses saved StyleJSON over defaults and normalizes ranges.
 func ParseChatTTSOverlayStyle(styleJSON string) ChatTTSOverlayStyle {
 	st := DefaultChatTTSOverlayStyle()
+	hasExplicitBadgeMode := false
 	if trimmed := strings.TrimSpace(styleJSON); trimmed != "" {
-		_ = json.Unmarshal([]byte(trimmed), &st)
+		var rawMap map[string]json.RawMessage
+		if json.Unmarshal([]byte(trimmed), &rawMap) == nil {
+			_ = json.Unmarshal([]byte(trimmed), &st)
+			if rawVal, ok := rawMap["platformBadgeMode"]; ok && len(rawVal) > 0 && string(rawVal) != "null" && string(rawVal) != `""` {
+				hasExplicitBadgeMode = true
+			}
+		}
 	}
 	st.BgColor = normalizeHexOrDefault(st.BgColor, "#0f172a")
 	st.PaidBgColor = normalizeHexOrDefault(st.PaidBgColor, "#1e293b")
@@ -71,7 +84,24 @@ func ParseChatTTSOverlayStyle(styleJSON string) ChatTTSOverlayStyle {
 		st.FontScale = clampFloat(st.FontScale, 70, 200)
 	}
 	st.CardRadius = clampFloat(st.CardRadius, 0, 24)
+	if !hasExplicitBadgeMode {
+		st.PlatformBadgeMode = ""
+	}
+	st.PlatformBadgeMode = normalizePlatformBadgeMode(st.PlatformBadgeMode, st.ShowPlatformTag)
+	st.ShowPlatformTag = st.PlatformBadgeMode != "off"
 	return st
+}
+
+func normalizePlatformBadgeMode(raw string, legacyShowTag bool) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "tag", "icon", "both", "off":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		if legacyShowTag {
+			return "tag"
+		}
+		return "off"
+	}
 }
 
 // MarshalJSONString serializes the Chat & Now-Speaking overlay style to JSON.
@@ -108,8 +138,30 @@ func (s ChatTTSOverlayStyle) GenerateCSS() string {
 		fmt.Sprintf("  --card-radius: %dpx;", int(math.Round(s.CardRadius))),
 		"}",
 	}
-	if !s.ShowPlatformTag {
-		lines = append(lines, ".plat, .badge { display: none !important; }")
+	badgeMode := normalizePlatformBadgeMode(s.PlatformBadgeMode, s.ShowPlatformTag)
+	switch badgeMode {
+	case "off":
+		lines = append(lines,
+			".plat, .badge { display: none !important; }",
+			".plat-icon, .badge-icon { display: none !important; }",
+		)
+	case "icon":
+		lines = append(lines,
+			".plat, .badge { display: none !important; }",
+			".plat-icon, .badge-icon { display: inline-flex !important; }",
+		)
+	case "both":
+		lines = append(lines,
+			".plat, .badge { display: inline-block !important; }",
+			".plat-icon, .badge-icon { display: inline-flex !important; }",
+		)
+	default: // "tag"
+		lines = append(lines, ".plat-icon, .badge-icon { display: none !important; }")
+	}
+	if s.ShowUserAvatars {
+		lines = append(lines, ".avatar { display: inline-flex !important; }")
+	} else {
+		lines = append(lines, ".avatar { display: none !important; }")
 	}
 	if s.PlatformNameColors {
 		lines = append(lines,
@@ -118,6 +170,9 @@ func (s ChatTTSOverlayStyle) GenerateCSS() string {
 			".user.kick, .speaker.kick { color: #53FC18 !important; }",
 			".user.tiktok, .speaker.tiktok { color: #00F2FE !important; }",
 		)
+	}
+	if s.UseUserNameColors {
+		lines = append(lines, ".user.has-user-color, .speaker.has-user-color { color: var(--user-color) !important; }")
 	}
 	if !s.ShowStatusIcon {
 		lines = append(lines, ".status { display: none !important; }")
@@ -130,7 +185,7 @@ func (s ChatTTSOverlayStyle) GenerateCSS() string {
 	}
 	if !s.ShowCardBorders {
 		lines = append(lines,
-			".msg, .msg.paid, .card { border-color: transparent !important; box-shadow: none !important; }",
+			".msg, .msg.paid, .msg.like, .card { border-color: transparent !important; box-shadow: none !important; }",
 			".text, .user, .speaker, .caption { text-shadow: 0 2px 4px rgba(0,0,0,0.9) !important; }",
 		)
 	}

@@ -28,7 +28,9 @@ type chatTTSStyleEditor struct {
 	nameColor          *overlayColorField
 	textColor          *overlayColorField
 	transColor         *overlayColorField
-	showPlatformTag    *widget.Check
+	platformBadgeMode  *widget.Select
+	showUserAvatars    *widget.Check
+	useUserNameColors  *widget.Check
 	platformNameColors *widget.Check
 	showStatusIcon     *widget.Check
 	showOriginalTrans  *widget.Check
@@ -42,6 +44,41 @@ type chatTTSStyleEditor struct {
 	mu        sync.Mutex
 	saveTimer *time.Timer
 	syncing   bool
+}
+
+var (
+	platformBadgeModeLabels = []string{
+		"Text Tag (TWITCH, YOUTUBE...)",
+		"Platform Icon",
+		"Icon + Text Tag",
+		"Hidden",
+	}
+)
+
+func platformBadgeLabelToMode(label string) string {
+	switch label {
+	case "Platform Icon":
+		return "icon"
+	case "Icon + Text Tag":
+		return "both"
+	case "Hidden":
+		return "off"
+	default:
+		return "tag"
+	}
+}
+
+func platformBadgeModeToLabel(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "icon":
+		return "Platform Icon"
+	case "both":
+		return "Icon + Text Tag"
+	case "off":
+		return "Hidden"
+	default:
+		return "Text Tag (TWITCH, YOUTUBE...)"
+	}
 }
 
 func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
@@ -82,7 +119,10 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 		cb.SetChecked(checked)
 		return cb
 	}
-	e.showPlatformTag = makeCheck("Show Platform Tag (TWITCH, YOUTUBE...)", true)
+	e.platformBadgeMode = widget.NewSelect(platformBadgeModeLabels, func(string) { onChanged() })
+	e.platformBadgeMode.SetSelected(platformBadgeModeToLabel("tag"))
+	e.showUserAvatars = makeCheck("Show User Avatars (Profile Icons)", false)
+	e.useUserNameColors = makeCheck("Use Chatter's Platform Name Color (Twitch / Kick)", false)
 	e.platformNameColors = makeCheck("Color Usernames by Platform", false)
 	e.showStatusIcon = makeCheck("Show TTS Status Icons (🗣️ / ⏳)", true)
 	e.showOriginalTrans = makeCheck("Show Original Foreign Text Line (🌐)", true)
@@ -118,13 +158,17 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 		e.transColor.Row(),
 	))
 
-	elementsBox := NewSubgroupBox(container.NewGridWithColumns(2,
-		e.showPlatformTag,
-		e.platformNameColors,
-		e.showStatusIcon,
-		e.showOriginalTrans,
-		e.showVoicePill,
-		e.showCardBorders,
+	elementsBox := NewSubgroupBox(container.NewVBox(
+		NewFormRow(150, "Platform Badge:", wrapSelectMinWidth(e.platformBadgeMode, platformBadgeModeLabels...)),
+		container.NewGridWithColumns(2,
+			e.showUserAvatars,
+			e.useUserNameColors,
+			e.platformNameColors,
+			e.showStatusIcon,
+			e.showOriginalTrans,
+			e.showVoicePill,
+			e.showCardBorders,
+		),
 	))
 
 	typoBox := NewSubgroupBox(container.NewVBox(
@@ -132,7 +176,14 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 		NewFormRow(210, "Corner Radius:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.cardRadiusLbl), e.cardRadiusSlider)),
 	))
 
-	body := container.NewVBox(
+	bodyItems := make([]fyne.CanvasObject, 0, 8)
+	if settings != nil {
+		bodyItems = append(bodyItems,
+			NewSubsectionHeader("Chat Feed & Now-Speaking Options"),
+			settings.buildChatTTSBehaviorSection(),
+		)
+	}
+	bodyItems = append(bodyItems,
 		NewSubsectionHeader("Colors & Backgrounds"),
 		colorsBox,
 		NewSubsectionHeader("Elements & Visibility"),
@@ -140,10 +191,11 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 		NewSubsectionHeader("Typography & Shape"),
 		typoBox,
 	)
+	body := container.NewVBox(bodyItems...)
 
 	e.card = NewSectionCard(
 		"Chat & Now-Speaking Style",
-		"Customize colors, visibility, and typography for /overlay/chat, /overlay/tts, and Unified Canvas",
+		"Configure feed behavior, standalone anchor, colors, visibility, and typography for /overlay/chat, /overlay/tts, and Unified Canvas",
 		body,
 	)
 	e.card.SetHeaderRight(container.NewHBox(previewBtn, resetBtn))
@@ -181,7 +233,9 @@ func (e *chatTTSStyleEditor) applyState(st ws.ChatTTSOverlayStyle) {
 	e.textColor.SetColorHex(st.TextColor)
 	e.transColor.SetColorHex(st.TransColor)
 
-	e.showPlatformTag.SetChecked(st.ShowPlatformTag)
+	e.platformBadgeMode.SetSelected(platformBadgeModeToLabel(st.PlatformBadgeMode))
+	e.showUserAvatars.SetChecked(st.ShowUserAvatars)
+	e.useUserNameColors.SetChecked(st.UseUserNameColors)
 	e.platformNameColors.SetChecked(st.PlatformNameColors)
 	e.showStatusIcon.SetChecked(st.ShowStatusIcon)
 	e.showOriginalTrans.SetChecked(st.ShowOriginalTrans)
@@ -198,6 +252,7 @@ func (e *chatTTSStyleEditor) applyState(st ws.ChatTTSOverlayStyle) {
 }
 
 func (e *chatTTSStyleEditor) readState() ws.ChatTTSOverlayStyle {
+	badgeMode := platformBadgeLabelToMode(e.platformBadgeMode.Selected)
 	return ws.ChatTTSOverlayStyle{
 		BgColor:            e.bgColor.ColorHex(),
 		BgOpacity:          float64(e.bgColor.Opacity()),
@@ -207,7 +262,10 @@ func (e *chatTTSStyleEditor) readState() ws.ChatTTSOverlayStyle {
 		NameColor:          e.nameColor.ColorHex(),
 		TextColor:          e.textColor.ColorHex(),
 		TransColor:         e.transColor.ColorHex(),
-		ShowPlatformTag:    e.showPlatformTag.Checked,
+		ShowPlatformTag:    badgeMode != "off",
+		PlatformBadgeMode:  badgeMode,
+		ShowUserAvatars:    e.showUserAvatars.Checked,
+		UseUserNameColors:  e.useUserNameColors.Checked,
 		PlatformNameColors: e.platformNameColors.Checked,
 		ShowStatusIcon:     e.showStatusIcon.Checked,
 		ShowOriginalTrans:  e.showOriginalTrans.Checked,

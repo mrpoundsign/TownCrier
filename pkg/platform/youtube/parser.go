@@ -452,32 +452,57 @@ type chatAction struct {
 	} `json:"markChatItemsByAuthorAsDeletedAction"`
 }
 
+type ytThumbnailList struct {
+	Thumbnails []struct {
+		URL string `json:"url"`
+	} `json:"thumbnails"`
+}
+
+func bestThumbnailURL(tl *ytThumbnailList) string {
+	if tl == nil {
+		return ""
+	}
+	for _, v := range slices.Backward(tl.Thumbnails) {
+		u := strings.TrimSpace(v.URL)
+		if u != "" {
+			if strings.HasPrefix(u, "//") {
+				return "https:" + u
+			}
+			return u
+		}
+	}
+	return ""
+}
+
 type textMessageRenderer struct {
-	ID                      string        `json:"id"`
-	TimestampUsec           string        `json:"timestampUsec"`
-	AuthorName              textRuns      `json:"authorName"`
-	AuthorExternalChannelID string        `json:"authorExternalChannelId"`
-	AuthorBadges            []authorBadge `json:"authorBadges"`
-	Message                 textRuns      `json:"message"`
+	ID                      string           `json:"id"`
+	TimestampUsec           string           `json:"timestampUsec"`
+	AuthorName              textRuns         `json:"authorName"`
+	AuthorPhoto             *ytThumbnailList `json:"authorPhoto"`
+	AuthorExternalChannelID string           `json:"authorExternalChannelId"`
+	AuthorBadges            []authorBadge    `json:"authorBadges"`
+	Message                 textRuns         `json:"message"`
 }
 
 type paidMessageRenderer struct {
-	ID                      string        `json:"id"`
-	TimestampUsec           string        `json:"timestampUsec"`
-	AuthorName              textRuns      `json:"authorName"`
-	AuthorExternalChannelID string        `json:"authorExternalChannelId"`
-	AuthorBadges            []authorBadge `json:"authorBadges"`
-	PurchaseAmountText      textRuns      `json:"purchaseAmountText"`
-	Message                 textRuns      `json:"message"`
+	ID                      string           `json:"id"`
+	TimestampUsec           string           `json:"timestampUsec"`
+	AuthorName              textRuns         `json:"authorName"`
+	AuthorPhoto             *ytThumbnailList `json:"authorPhoto"`
+	AuthorExternalChannelID string           `json:"authorExternalChannelId"`
+	AuthorBadges            []authorBadge    `json:"authorBadges"`
+	PurchaseAmountText      textRuns         `json:"purchaseAmountText"`
+	Message                 textRuns         `json:"message"`
 }
 
 type paidStickerRenderer struct {
-	ID                      string        `json:"id"`
-	TimestampUsec           string        `json:"timestampUsec"`
-	AuthorName              textRuns      `json:"authorName"`
-	AuthorExternalChannelID string        `json:"authorExternalChannelId"`
-	AuthorBadges            []authorBadge `json:"authorBadges"`
-	PurchaseAmountText      textRuns      `json:"purchaseAmountText"`
+	ID                      string           `json:"id"`
+	TimestampUsec           string           `json:"timestampUsec"`
+	AuthorName              textRuns         `json:"authorName"`
+	AuthorPhoto             *ytThumbnailList `json:"authorPhoto"`
+	AuthorExternalChannelID string           `json:"authorExternalChannelId"`
+	AuthorBadges            []authorBadge    `json:"authorBadges"`
+	PurchaseAmountText      textRuns         `json:"purchaseAmountText"`
 	Sticker                 *struct {
 		Thumbnails []struct {
 			URL string `json:"url"`
@@ -491,14 +516,15 @@ type paidStickerRenderer struct {
 }
 
 type membershipItemRenderer struct {
-	ID                      string        `json:"id"`
-	TimestampUsec           string        `json:"timestampUsec"`
-	AuthorName              textRuns      `json:"authorName"`
-	AuthorExternalChannelID string        `json:"authorExternalChannelId"`
-	AuthorBadges            []authorBadge `json:"authorBadges"`
-	HeaderPrimaryText       textRuns      `json:"headerPrimaryText"`
-	HeaderSubtext           textRuns      `json:"headerSubtext"`
-	Message                 textRuns      `json:"message"`
+	ID                      string           `json:"id"`
+	TimestampUsec           string           `json:"timestampUsec"`
+	AuthorName              textRuns         `json:"authorName"`
+	AuthorPhoto             *ytThumbnailList `json:"authorPhoto"`
+	AuthorExternalChannelID string           `json:"authorExternalChannelId"`
+	AuthorBadges            []authorBadge    `json:"authorBadges"`
+	HeaderPrimaryText       textRuns         `json:"headerPrimaryText"`
+	HeaderSubtext           textRuns         `json:"headerSubtext"`
+	Message                 textRuns         `json:"message"`
 }
 
 type giftPurchaseRenderer struct {
@@ -507,31 +533,34 @@ type giftPurchaseRenderer struct {
 	AuthorExternalChannelID string `json:"authorExternalChannelId"`
 	Header                  *struct {
 		LiveChatSponsorshipsHeaderRenderer *struct {
-			AuthorName   textRuns      `json:"authorName"`
-			PrimaryText  textRuns      `json:"primaryText"`
-			AuthorBadges []authorBadge `json:"authorBadges"`
+			AuthorName   textRuns         `json:"authorName"`
+			AuthorPhoto  *ytThumbnailList `json:"authorPhoto"`
+			PrimaryText  textRuns         `json:"primaryText"`
+			AuthorBadges []authorBadge    `json:"authorBadges"`
 		} `json:"liveChatSponsorshipsHeaderRenderer"`
 	} `json:"header"`
 }
 
 type giftRedemptionRenderer struct {
-	ID                      string        `json:"id"`
-	TimestampUsec           string        `json:"timestampUsec"`
-	AuthorName              textRuns      `json:"authorName"`
-	AuthorExternalChannelID string        `json:"authorExternalChannelId"`
-	AuthorBadges            []authorBadge `json:"authorBadges"`
-	Message                 textRuns      `json:"message"`
+	ID                      string           `json:"id"`
+	TimestampUsec           string           `json:"timestampUsec"`
+	AuthorName              textRuns         `json:"authorName"`
+	AuthorPhoto             *ytThumbnailList `json:"authorPhoto"`
+	AuthorExternalChannelID string           `json:"authorExternalChannelId"`
+	AuthorBadges            []authorBadge    `json:"authorBadges"`
+	Message                 textRuns         `json:"message"`
 }
 
 type donationRenderer struct {
-	ID                      string        `json:"id"`
-	TimestampUsec           string        `json:"timestampUsec"`
-	AuthorName              textRuns      `json:"authorName"`
-	AuthorExternalChannelID string        `json:"authorExternalChannelId"`
-	AuthorBadges            []authorBadge `json:"authorBadges"`
-	Subtext                 textRuns      `json:"subtext"`
-	Message                 textRuns      `json:"message"`
-	PurchaseAmountText      textRuns      `json:"purchaseAmountText"`
+	ID                      string           `json:"id"`
+	TimestampUsec           string           `json:"timestampUsec"`
+	AuthorName              textRuns         `json:"authorName"`
+	AuthorPhoto             *ytThumbnailList `json:"authorPhoto"`
+	AuthorExternalChannelID string           `json:"authorExternalChannelId"`
+	AuthorBadges            []authorBadge    `json:"authorBadges"`
+	Subtext                 textRuns         `json:"subtext"`
+	Message                 textRuns         `json:"message"`
+	PurchaseAmountText      textRuns         `json:"purchaseAmountText"`
 }
 
 type engagementMessageRenderer struct {
@@ -565,14 +594,16 @@ type viewModelImage struct {
 }
 
 type giftMessageViewModel struct {
-	ID                      string          `json:"id"`
-	TimestampUsec           string          `json:"timestampUsec"`
-	AuthorName              viewModelText   `json:"authorName"`
-	AuthorExternalChannelID string          `json:"authorExternalChannelId"`
-	AuthorBadges            []authorBadge   `json:"authorBadges"`
-	Text                    viewModelText   `json:"text"`
-	GiftImage               *viewModelImage `json:"giftImage"`
-	GiftImageA11yLabel      string          `json:"giftImageA11yLabel"`
+	ID                      string           `json:"id"`
+	TimestampUsec           string           `json:"timestampUsec"`
+	AuthorName              viewModelText    `json:"authorName"`
+	AuthorPhoto             *ytThumbnailList `json:"authorPhoto"`
+	AuthorAvatar            *viewModelImage  `json:"authorAvatar"`
+	AuthorExternalChannelID string           `json:"authorExternalChannelId"`
+	AuthorBadges            []authorBadge    `json:"authorBadges"`
+	Text                    viewModelText    `json:"text"`
+	GiftImage               *viewModelImage  `json:"giftImage"`
+	GiftImageA11yLabel      string           `json:"giftImageA11yLabel"`
 }
 
 // ParseLiveChatResponse parses a raw InnerTube get_live_chat JSON payload into normalized chat events,
@@ -727,6 +758,7 @@ func parseTextMessage(r *textMessageRenderer) *chat.Event {
 		UserID:      r.AuthorExternalChannelID,
 		UserName:    author,
 		DisplayName: author,
+		AvatarURL:   bestThumbnailURL(r.AuthorPhoto),
 		Roles:       extractAuthorRoles(r.AuthorBadges),
 		Mentions:    chat.ExtractMentions(text),
 		Text:        text,
@@ -748,6 +780,7 @@ func parsePaidMessage(r *paidMessageRenderer) *chat.Event {
 		UserID:      r.AuthorExternalChannelID,
 		UserName:    author,
 		DisplayName: author,
+		AvatarURL:   bestThumbnailURL(r.AuthorPhoto),
 		Roles:       extractAuthorRoles(r.AuthorBadges),
 		Text:        text,
 		EmoteSpans:  emotes,
@@ -804,6 +837,7 @@ func parsePaidSticker(r *paidStickerRenderer) *chat.Event {
 		UserID:      r.AuthorExternalChannelID,
 		UserName:    author,
 		DisplayName: author,
+		AvatarURL:   bestThumbnailURL(r.AuthorPhoto),
 		Roles:       extractAuthorRoles(r.AuthorBadges),
 		ItemName:    stickerLabel,
 		RewardTitle: stickerLabel,
@@ -842,6 +876,7 @@ func parseMembershipItem(r *membershipItemRenderer) *chat.Event {
 		UserID:      r.AuthorExternalChannelID,
 		UserName:    author,
 		DisplayName: author,
+		AvatarURL:   bestThumbnailURL(r.AuthorPhoto),
 		Roles:       extractAuthorRoles(r.AuthorBadges),
 		Text:        msgText,
 		EmoteSpans:  emotes,
@@ -872,6 +907,7 @@ func parseGiftPurchase(r *giftPurchaseRenderer) *chat.Event {
 		UserID:      r.AuthorExternalChannelID,
 		UserName:    author,
 		DisplayName: author,
+		AvatarURL:   bestThumbnailURL(hdr.AuthorPhoto),
 		Roles:       extractAuthorRoles(hdr.AuthorBadges),
 		Count:       count,
 	}
@@ -898,6 +934,7 @@ func parseGiftRedemption(r *giftRedemptionRenderer) *chat.Event {
 		UserID:      r.AuthorExternalChannelID,
 		UserName:    author,
 		DisplayName: author,
+		AvatarURL:   bestThumbnailURL(r.AuthorPhoto),
 		Roles:       extractAuthorRoles(r.AuthorBadges),
 		Recipient:   gifter,
 		Count:       1,
@@ -924,6 +961,7 @@ func parseDonation(r *donationRenderer) *chat.Event {
 		UserID:      r.AuthorExternalChannelID,
 		UserName:    author,
 		DisplayName: author,
+		AvatarURL:   bestThumbnailURL(r.AuthorPhoto),
 		Roles:       extractAuthorRoles(r.AuthorBadges),
 		Text:        text,
 		EmoteSpans:  emotes,
@@ -1068,6 +1106,27 @@ func parseGiftMessage(r *giftMessageViewModel) *chat.Event {
 		userID = author
 	}
 
+	avatarURL := bestThumbnailURL(r.AuthorPhoto)
+	if avatarURL == "" && r.AuthorAvatar != nil {
+		for _, v := range slices.Backward(r.AuthorAvatar.Sources) {
+			if u := strings.TrimSpace(v.URL); u != "" {
+				avatarURL = u
+				break
+			}
+		}
+		if avatarURL == "" {
+			for _, v := range slices.Backward(r.AuthorAvatar.Thumbnails) {
+				if u := strings.TrimSpace(v.URL); u != "" {
+					avatarURL = u
+					break
+				}
+			}
+		}
+		if strings.HasPrefix(avatarURL, "//") {
+			avatarURL = "https:" + avatarURL
+		}
+	}
+
 	return &chat.Event{
 		ID:          r.ID,
 		Platform:    "youtube",
@@ -1076,6 +1135,7 @@ func parseGiftMessage(r *giftMessageViewModel) *chat.Event {
 		UserID:      userID,
 		UserName:    author,
 		DisplayName: author,
+		AvatarURL:   avatarURL,
 		Roles:       extractAuthorRoles(r.AuthorBadges),
 		ItemName:    giftName,
 		RewardTitle: giftName,

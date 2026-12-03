@@ -234,6 +234,25 @@ func (s *Server) BroadcastOverlayChatReload(sessionID int64) {
 	s.overlaySubsMu.Unlock()
 }
 
+// BroadcastOverlayTikTokLikes pushes an updated live TikTok stream like count to connected /api/overlay/stream SSE clients.
+func (s *Server) BroadcastOverlayTikTokLikes(channel string, total int) {
+	s.overlaySubsMu.Lock()
+	ev := OverlayStreamEvent{
+		Kind: "tiktok_likes",
+		TikTokLikes: &TikTokLikesUpdate{
+			Channel: strings.TrimSpace(channel),
+			Total:   max(0, total),
+		},
+	}
+	for _, ch := range s.overlaySubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	s.overlaySubsMu.Unlock()
+}
+
 // BroadcastSubtitleEvent pushes a real-time multi-language voice subtitle event to all connected /api/overlay/subtitles/stream SSE subscribers.
 func (s *Server) BroadcastSubtitleEvent(ev SubtitleEvent) {
 	s.overlaySubsMu.Lock()
@@ -518,6 +537,7 @@ func (s *Server) Start(host string, port int, authToken string) error {
 	mux.Handle("/api/overlay/subtitles/stream", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlaySubtitlesStream)))
 	mux.Handle("/api/overlay/events", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayEvents)))
 	mux.Handle("/api/overlay/style", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayStyle)))
+	mux.Handle("/api/overlay/avatar", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayAvatar)))
 	mux.Handle("/plugins/", s.withCORSAndAuth(http.HandlerFunc(s.handlePluginRoutes)))
 
 	// Local pprof diagnostic endpoints (http://127.0.0.1:8765/debug/pprof/)

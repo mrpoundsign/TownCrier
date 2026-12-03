@@ -75,6 +75,7 @@ type Session struct {
 	onYouTubeStatus   func(status string, detail string)
 	tiktokConnector   *tiktok.Connector
 	onTikTokStatus    func(status string, detail string)
+	tiktokLikes       *tiktokLikeTracker
 	kickConnector     *kick.Connector
 	kickOAuth         *kick.OAuthManager
 	onKickStatus      func(status string, detail string)
@@ -109,6 +110,10 @@ type Session struct {
 	heldMessages  []twitch.AutoModHoldEvent
 	heldListeners map[uint64]func()
 	heldSubSeq    atomic.Uint64
+
+	ephemeralOverlayMu   sync.Mutex
+	ephemeralOverlaySubs map[uint64]func(*eventlog.Entry)
+	ephemeralOverlaySeq  atomic.Uint64
 
 	sttMu            sync.Mutex
 	sttSyncMu        sync.Mutex
@@ -275,6 +280,9 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			}
 			log.Printf("[Session] TikTok status update: status=%s detail=%q user=%q", status, detail, user)
 			s.UpdatePlatformStreamState("tiktok", user, status == tiktok.StatusConnected)
+			if (status == tiktok.StatusDisconnected || status == tiktok.StatusWaitingForStream) && s.tiktokLikes != nil {
+				s.tiktokLikes.Reset()
+			}
 
 			s.mu.RLock()
 			fn := s.onTikTokStatus
@@ -343,6 +351,24 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	s.wsServer.SetFeatures(initCtrlOn, initTTSOverlayOn, initChatOverlayOn)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfgClone.EffectiveSubtitlesOverlayEnabled())
 	s.wsServer.SetOverlayDesignerEnabled(cfgClone.WebSocket.OverlayDesignerEnabled)
+
+	s.tiktokLikes = newTikTokLikeTracker(
+		defaultTikTokLikeDebounce,
+		defaultTikTokLikeMaxHold,
+		func(channel string, total int) {
+			if s.wsServer != nil {
+				s.wsServer.BroadcastOverlayTikTokLikes(channel, total)
+			}
+		},
+		func(entry *eventlog.Entry) {
+			s.broadcastEphemeralOverlayEntry(entry)
+		},
+	)
+	s.tiktokConnector.SetOnRoomLikes(func(channel string, totalLikes int) {
+		if s.tiktokLikes != nil {
+			s.tiktokLikes.SeedRoomLikes(channel, totalLikes)
+		}
+	})
 
 	pluginBaseDir := ""
 	pluginKVPath := ":memory:"
@@ -671,6 +697,9 @@ func (s *Session) Stop() error {
 	if tt != nil {
 		_ = tt.Stop()
 	}
+	if s.tiktokLikes != nil {
+		s.tiktokLikes.Reset()
+	}
 	if kk != nil {
 		_ = kk.Stop()
 	}
@@ -722,6 +751,9 @@ func (s *Session) Close() error {
 	}
 	if tt != nil {
 		_ = tt.Stop()
+	}
+	if s.tiktokLikes != nil {
+		s.tiktokLikes.Close()
 	}
 	if kk != nil {
 		_ = kk.Stop()
@@ -2259,13 +2291,19 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 	}
 
 	snap := &ws.ChatOverlaySnapshot{
-		SessionID:   filter.SessionID,
-		FadeSeconds: config.NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds),
-		Preset:      preset,
-		ShowSummary: showSummary,
-		Scale:       scale,
-		CustomCSS:   cfg.WebSocket.OverlayCustomCSS,
-		Entries:     []eventlog.Entry{},
+		SessionID:              filter.SessionID,
+		FadeSeconds:            config.NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds),
+		Preset:                 preset,
+		ShowSummary:            showSummary,
+		ShowTikTokLikesCounter: cfg.WebSocket.ChatOverlayShowTikTokLikesCounter,
+		ShowTikTokLikesFeed:    cfg.WebSocket.ChatOverlayShowTikTokLikesFeed,
+		ShowUserAvatars:        ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON).ShowUserAvatars,
+		Scale:                  scale,
+		CustomCSS:              cfg.WebSocket.OverlayCustomCSS,
+		Entries:                []eventlog.Entry{},
+	}
+	if s.tiktokLikes != nil {
+		snap.TikTokLikesChannel, snap.TikTokLikesTotal = s.tiktokLikes.Snapshot()
 	}
 	elog := s.EventLogger()
 	if elog == nil {
@@ -2519,11 +2557,43 @@ func (s *Session) SavePluginOverlayStyle(pluginUUID, widgetID string, style conf
 
 // SubscribeOverlayChat implements ws.OverlayProvider, streaming real-time filtered chat and outcome updates to an OBS Chat Overlay.
 func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStreamEvent)) func() {
-	elog := s.EventLogger()
-	if elog == nil || fn == nil {
+	if fn == nil {
 		return func() {}
 	}
-	return elog.Subscribe(func(ev eventlog.LiveUpdate) {
+	unsubEphemeral := s.subscribeEphemeralOverlay(func(entry *eventlog.Entry) {
+		if entry == nil {
+			return
+		}
+		cfg := s.Config()
+		if cfg == nil || !cfg.WebSocket.ChatOverlayShowTikTokLikesFeed {
+			return
+		}
+		_, _, filter := s.resolveOverlayPresetAndFilter(context.Background(), presetID, 100)
+		if filter.Platform != "" && !strings.EqualFold(filter.Platform, "all") && !strings.EqualFold(filter.Platform, entry.Platform) {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(filter.KindFilter)) {
+		case "", "all", "alerts":
+		default:
+			return
+		}
+		if filter.OutcomeMode != "" && filter.OutcomeMode != eventlog.FilterOutcomeAll {
+			return
+		}
+		if !eventlog.EntryMatchesFilter(*entry, filter) {
+			return
+		}
+		fn(ws.OverlayStreamEvent{
+			Kind:  string(eventlog.LiveUpdateAppend),
+			Entry: entry.Clone(),
+		})
+	})
+
+	elog := s.EventLogger()
+	if elog == nil {
+		return unsubEphemeral
+	}
+	unsubLog := elog.Subscribe(func(ev eventlog.LiveUpdate) {
 		_, _, filter := s.resolveOverlayPresetAndFilter(context.Background(), presetID, 100)
 		switch ev.Kind {
 		case eventlog.LiveUpdateAppend:
@@ -2550,6 +2620,68 @@ func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStream
 			})
 		}
 	})
+	return func() {
+		unsubEphemeral()
+		unsubLog()
+	}
+}
+
+func (s *Session) subscribeEphemeralOverlay(fn func(*eventlog.Entry)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	id := s.ephemeralOverlaySeq.Add(1)
+	s.ephemeralOverlayMu.Lock()
+	if s.ephemeralOverlaySubs == nil {
+		s.ephemeralOverlaySubs = make(map[uint64]func(*eventlog.Entry))
+	}
+	s.ephemeralOverlaySubs[id] = fn
+	s.ephemeralOverlayMu.Unlock()
+	return func() {
+		s.ephemeralOverlayMu.Lock()
+		delete(s.ephemeralOverlaySubs, id)
+		s.ephemeralOverlayMu.Unlock()
+	}
+}
+
+func (s *Session) broadcastEphemeralOverlayEntry(entry *eventlog.Entry) {
+	if entry == nil {
+		return
+	}
+	cp := entry.Clone()
+	if cp.SessionID <= 0 {
+		cp.SessionID = s.ActiveSessionID()
+	}
+	s.ephemeralOverlayMu.Lock()
+	if len(s.ephemeralOverlaySubs) == 0 {
+		s.ephemeralOverlayMu.Unlock()
+		return
+	}
+	subs := make([]func(*eventlog.Entry), 0, len(s.ephemeralOverlaySubs))
+	for _, fn := range s.ephemeralOverlaySubs {
+		if fn != nil {
+			subs = append(subs, fn)
+		}
+	}
+	s.ephemeralOverlayMu.Unlock()
+	for _, fn := range subs {
+		fn(cp)
+	}
+}
+
+// ResolveUserAvatarURL implements ws.AvatarProvider, lazily resolving and caching Twitch/Kick user avatars.
+func (s *Session) ResolveUserAvatarURL(ctx context.Context, platform, channel, username string) string {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "twitch":
+		if s.twitchConnector != nil {
+			return s.twitchConnector.LookupAvatarURL(ctx, username)
+		}
+	case "kick":
+		if s.kickConnector != nil {
+			return s.kickConnector.LookupAvatarURL(ctx, channel, username)
+		}
+	}
+	return ""
 }
 
 // SnapshotState implements ws.Controller, returning the current StateSnapshot for WebSocket/HTTP clients.
@@ -2950,6 +3082,8 @@ func (s *Session) buildLogEntry(event *chat.Event, rawText string, rawEmotes []c
 		UserID:         event.UserID,
 		UserName:       event.UserName,
 		DisplayName:    displayName,
+		AvatarURL:      strings.TrimSpace(event.AvatarURL),
+		UserColor:      chat.NormalizeHexColor(event.UserColor),
 		Roles:          event.Roles,
 		RawText:        rawText,
 		Emotes:         emotesCopy,
@@ -3308,6 +3442,11 @@ func formatEventLogRawTextAndEmotes(event *chat.Event) (string, []chat.EmoteSpan
 			return msg, rawEmotes
 		}
 		return "Shared the stream", nil
+	case chat.EventKindLike:
+		if msg != "" {
+			return msg, rawEmotes
+		}
+		return formatTikTokLikeText(event.Count), nil
 	default:
 		return event.Text, rawEmotes
 	}
@@ -3408,6 +3547,10 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 			if notif, hasNotif := pCfg.Notifications[string(chat.EventKindLike)]; hasNotif && notif.Enabled {
 				likeEnabled = true
 			}
+		}
+		if s.tiktokLikes != nil && strings.EqualFold(event.Platform, "tiktok") {
+			emitFeed := !ignoredOrBot && !likeEnabled && cfg.WebSocket.ChatOverlayShowTikTokLikesFeed
+			s.tiktokLikes.RecordLike(event, emitFeed)
 		}
 		if !likeEnabled {
 			return nil

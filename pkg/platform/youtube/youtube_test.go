@@ -122,6 +122,12 @@ func TestParseLiveChatResponse(t *testing.T) {
 									"id": "msg-1",
 									"timestampUsec": "%s",
 									"authorName": {"simpleText": "@Alice"},
+									"authorPhoto": {
+										"thumbnails": [
+											{"url": "//yt3.ggpht.com/alice_32.jpg"},
+											{"url": "//yt3.ggpht.com/alice_64.jpg"}
+										]
+									},
 									"authorExternalChannelId": "UC_alice",
 									"authorBadges": [
 										{"liveChatAuthorBadgeRenderer": {"icon": {"iconType": "MODERATOR"}, "tooltip": "Moderator"}},
@@ -248,6 +254,9 @@ func TestParseLiveChatResponse(t *testing.T) {
 	}
 	if len(e0.EmoteSpans) != 1 || e0.EmoteSpans[0].Name != ":wave:" {
 		t.Errorf("expected 1 emoji span, got %+v", e0.EmoteSpans)
+	}
+	if e0.AvatarURL != "https://yt3.ggpht.com/alice_64.jpg" {
+		t.Errorf("expected AvatarURL 'https://yt3.ggpht.com/alice_64.jpg', got %q", e0.AvatarURL)
 	}
 
 	// 2. Super Chat

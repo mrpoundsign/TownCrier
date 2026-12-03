@@ -173,6 +173,16 @@ func (m *mockController) SubscribeOverlayChat(_ string, fn func(OverlayStreamEve
 	}
 }
 
+func (m *mockController) ResolveUserAvatarURL(_ context.Context, platform, channel, username string) string {
+	if platform == "twitch" && strings.EqualFold(username, "alice") {
+		return "https://cdn.test/twitch-alice.png"
+	}
+	if platform == "kick" && strings.EqualFold(channel, "chan") && strings.EqualFold(username, "bob") {
+		return "https://cdn.test/kick-bob.png"
+	}
+	return ""
+}
+
 func (m *mockController) emitOverlayEvent(ev OverlayStreamEvent) {
 	m.mu.Lock()
 	subs := slices.Clone(m.overlaySubs)
@@ -1138,6 +1148,114 @@ func TestBroadcastOverlayChatReloadTargetsChatStreamOnly(t *testing.T) {
 	case unexpected := <-evLineCh:
 		t.Fatalf("did not expect /api/overlay/events to receive reload on BroadcastOverlayChatReload, got %q", unexpected)
 	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestOverlayAvatarEndpointTikTokLikesStreamAndQueryOverrides(t *testing.T) {
+	ctrl := newMockController()
+	srv := NewServer(ctrl)
+	srv.SetFeatures(false, false, true)
+	if err := srv.Start("127.0.0.1", 0, ""); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	baseURL := "http://" + srv.Addr()
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. /api/overlay/avatar redirect on hit & 404 on miss/invalid platform
+	resHit, err := noRedirectClient.Get(baseURL + "/api/overlay/avatar?platform=twitch&user=alice")
+	if err != nil {
+		t.Fatalf("GET avatar hit: %v", err)
+	}
+	_ = resHit.Body.Close()
+	if resHit.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 Found for twitch alice, got %d", resHit.StatusCode)
+	}
+	if loc := resHit.Header.Get("Location"); loc != "https://cdn.test/twitch-alice.png" {
+		t.Fatalf("unexpected Location: %q", loc)
+	}
+	if cc := resHit.Header.Get("Cache-Control"); !strings.Contains(cc, "max-age=3600") {
+		t.Fatalf("expected Cache-Control max-age=3600, got %q", cc)
+	}
+
+	resMiss, err := noRedirectClient.Get(baseURL + "/api/overlay/avatar?platform=twitch&user=nobody")
+	if err != nil {
+		t.Fatalf("GET avatar miss: %v", err)
+	}
+	_ = resMiss.Body.Close()
+	if resMiss.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on miss, got %d", resMiss.StatusCode)
+	}
+
+	resBadPlat, err := noRedirectClient.Get(baseURL + "/api/overlay/avatar?platform=youtube&user=alice")
+	if err != nil {
+		t.Fatalf("GET avatar bad platform: %v", err)
+	}
+	_ = resBadPlat.Body.Close()
+	if resBadPlat.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on unsupported platform, got %d", resBadPlat.StatusCode)
+	}
+
+	// 2. ?likes=1&likes_feed=1 and ?likes=0&likes_feed=0 query overrides
+	resOn, err := http.Get(baseURL + "/api/overlay/chat?likes=1&likes_feed=1")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/chat?likes=1: %v", err)
+	}
+	var snapOn ChatOverlaySnapshot
+	_ = json.NewDecoder(resOn.Body).Decode(&snapOn)
+	_ = resOn.Body.Close()
+	if !snapOn.ShowTikTokLikesCounter || !snapOn.ShowTikTokLikesFeed {
+		t.Fatalf("expected ShowTikTokLikesCounter and ShowTikTokLikesFeed true, got %+v", snapOn)
+	}
+
+	resOff, err := http.Get(baseURL + "/api/overlay/chat?likes=0&likes_feed=0")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/chat?likes=0: %v", err)
+	}
+	var snapOff ChatOverlaySnapshot
+	_ = json.NewDecoder(resOff.Body).Decode(&snapOff)
+	_ = resOff.Body.Close()
+	if snapOff.ShowTikTokLikesCounter || snapOff.ShowTikTokLikesFeed {
+		t.Fatalf("expected ShowTikTokLikesCounter and ShowTikTokLikesFeed false, got %+v", snapOff)
+	}
+
+	// 3. BroadcastOverlayTikTokLikes over /api/overlay/stream
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/overlay/stream", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/overlay/stream: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	reader := bufio.NewReader(resp.Body)
+	if line, err := reader.ReadString('\n'); err != nil || !strings.Contains(line, ": connected") {
+		t.Fatalf("expected : connected, got %q (err=%v)", line, err)
+	}
+
+	srv.BroadcastOverlayTikTokLikes("creator", 1234)
+	var dataLine string
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE: %v", err)
+		}
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			dataLine = strings.TrimSpace(after)
+			break
+		}
+	}
+	var ev OverlayStreamEvent
+	if err := json.Unmarshal([]byte(dataLine), &ev); err != nil {
+		t.Fatalf("unmarshal SSE: %v", err)
+	}
+	if ev.Kind != "tiktok_likes" || ev.TikTokLikes == nil || ev.TikTokLikes.Channel != "creator" || ev.TikTokLikes.Total != 1234 {
+		t.Fatalf("unexpected tiktok_likes SSE event: %+v", ev)
 	}
 }
 

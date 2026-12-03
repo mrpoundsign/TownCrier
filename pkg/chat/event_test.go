@@ -96,3 +96,23 @@ func TestIsPaidOrEventLikeReturnsFalse(t *testing.T) {
 		t.Fatal("expected EventKindRedemption.IsPaidOrEvent() to return true")
 	}
 }
+
+func TestNormalizeHexColor(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"#53FC18", "#53fc18"},
+		{"  #9146ff  ", "#9146ff"},
+		{"FF0033", "#ff0033"},
+		{"#fff", ""},
+		{"#GGGGGG", ""},
+		{"#123456; background:red", ""},
+		{"", ""},
+	}
+	for _, tc := range tests {
+		if got := NormalizeHexColor(tc.in); got != tc.want {
+			t.Errorf("NormalizeHexColor(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

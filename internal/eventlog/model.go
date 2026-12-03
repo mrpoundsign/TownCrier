@@ -105,6 +105,8 @@ type Entry struct {
 	UserID        string           `json:"user_id"`
 	UserName      string           `json:"user_name"`
 	DisplayName   string           `json:"display_name"`
+	AvatarURL     string           `json:"avatar_url,omitempty"`
+	UserColor     string           `json:"user_color,omitempty"`
 	Roles         []string         `json:"roles,omitempty"`
 	RawText        string           `json:"raw_text"`
 	Emotes         []chat.EmoteSpan `json:"emotes,omitempty"`

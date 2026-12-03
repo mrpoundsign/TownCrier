@@ -165,6 +165,7 @@ type eventSubChatNotificationEvent struct {
 	ChatterUserID        string `json:"chatter_user_id"`
 	ChatterUserLogin     string `json:"chatter_user_login"`
 	ChatterUserName      string `json:"chatter_user_name"`
+	Color                string `json:"color"`
 	ChatterIsAnonymous   bool   `json:"chatter_is_anonymous"`
 	MessageID            string `json:"message_id"`
 	SystemMessage        string `json:"system_message"`
@@ -254,6 +255,7 @@ type eventSubChatMessageEvent struct {
 	ChatterUserID               string `json:"chatter_user_id"`
 	ChatterUserLogin            string `json:"chatter_user_login"`
 	ChatterUserName             string `json:"chatter_user_name"`
+	Color                       string `json:"color"`
 	MessageID                   string `json:"message_id"`
 	MessageType                 string `json:"message_type"`
 	ChannelPointsCustomRewardID string `json:"channel_points_custom_reward_id"`
@@ -865,6 +867,7 @@ func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fa
 		UserID:      strings.TrimSpace(me.ChatterUserID),
 		UserName:    userLogin,
 		DisplayName: displayName,
+		UserColor:   chat.NormalizeHexColor(me.Color),
 		Roles:       roles,
 		IsBotSignal: isBotSignal,
 		IsReply:     isReply,
@@ -1119,6 +1122,7 @@ func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallback
 		UserID:      userID,
 		UserName:    userLogin,
 		DisplayName: displayName,
+		UserColor:   chat.NormalizeHexColor(ce.Color),
 		Roles:       roles,
 		IsBotSignal: isBotSignal,
 		Text:        text,

@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **OBS Chat Overlay: TikTok Live Likes, Platform Icons, User Avatars & Chatter Name Colors (#178)**:
+  - Added overlay-only TikTok Live Likes tracking (`internal/app/tiktok_likes.go`) with a live room total likes counter chip (`❤️ ... Likes`) and debounced chat feed rows (`Liked the stream (×N)`), independently toggleable without writing likes to SQLite event logs or queuing TTS.
+  - Added **Platform Badge** mode selection (`Text Tag`, `Platform Icon`, `Icon + Text Tag`, `Hidden`), circular **User Avatars** (inline for YouTube/TikTok and lazy TTL-cached `/api/overlay/avatar` for Twitch/Kick with monogram fallback), and **Chatter Platform Name Colors** (Twitch/Kick) across `/overlay/chat`, `/overlay/tts`, `/overlay`, and `/overlay/designer`.
+  - Added `avatar_url` and `user_color` SQLite columns with automatic schema migration.
 - **Bot Automation: Expandable Type-Aware Variable Editing & Automatic Rename Refactoring**:
   - Replaced the 2-column variable grid in **Bot → Queues & Variables** with full-width stacked expandable cards unifying Declared (`Global` / `Session`), `Runtime`, and `Per-User` variables (`internal/ui/bot_var_editor.go`, `internal/ui/bot_tab.go`).
   - Added inline type-aware editors (`buildBotVarValueEditor`): numbered item lists with **Add** / remove (`✕`) and bounded scroll for **List / Array**, word-wrapped multi-line entries for **Text**, numeric inputs for **Int / Float**, and `true` / `false` selectors for **Bool**, while pausing background store refreshes during unsaved edits (`dirtyVarKeys`).
@@ -13,6 +17,12 @@
   - Clicking **Test Run** now opens a **Test Run Results** dialog (`internal/ui/bot_test_results.go`) showing live running/cancel controls, status and duration badges, **Run Again**, indented step-by-step execution traces with resolved outputs/warnings/errors, `before → after` variable mutations, and a collapsible **Test Variables Used** section.
 - **Documentation & Screenshots (`docs/actions.html`, `docs/automation.html`)**:
   - Documented expandable type-aware variable editing, automatic rename/scope refactoring, and the **Test Run Results** dialog; refreshed `bot-queues-vars.png` and `bot-action-edit.png` and added `bot-var-edit.png` and `bot-test-results.png` via `internal/ui/docshots_test.go`.
+
+### Changed
+- **Settings → OBS & Overlays Reorganization**:
+  - Simplified **Core Overlays** to show only overlay enable toggles, clickable URLs, Copy URL buttons, and layout/style shortcuts; moved `Live Log`, `Auto-Fade`, `Now-Speaking Anchor`, `Show Events Summary`, and TikTok Likes toggles into **Chat & TTS Style** under **Chat Feed & Now-Speaking Options** and removed the duplicate Canvas Resolution dropdown already owned by **Canvas Layout**.
+
+---
 
 ## v0.4.2 — 2026-12-02
 

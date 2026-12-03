@@ -145,4 +145,121 @@
     renderTextWithEmotes: renderTextWithEmotes,
     renderTranslatedWithEmotes: renderTranslatedWithEmotes
   };
+
+  const platformSVGs = {
+    twitch: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#9146FF"/><path d="M7 5L5 8v10h4v3l3-3h3l4-4V5H7zm10 8l-2 2h-3l-2 2v-2H7V7h10v6z" fill="#FFFFFF"/><rect x="11" y="9" width="1.8" height="4" fill="#FFFFFF"/><rect x="14" y="9" width="1.8" height="4" fill="#FFFFFF"/></svg>',
+    youtube: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="4" fill="#EF4444"/><polygon points="10,8 16.5,12 10,16" fill="#FFFFFF"/></svg>',
+    kick: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#0B0E0F" stroke="#53FC18" stroke-width="1.2"/><path d="M7.2 5.5h3.2v4.6h1.3v-1.7h1.4V6.8h3.7v3.4h-1.6v1.6h-1.6v1.8h1.6v1.6h1.6v3.3h-3.7v-1.6h-1.4v-1.7h-1.3v3.3H7.2V5.5z" fill="#53FC18"/></svg>',
+    tiktok: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#1E293B" stroke="#475569" stroke-width="1"/><path d="M16 8.2c-1.3-.3-2.3-1.3-2.6-2.6V5h-2.5v9.2c0 1.2-1 2.2-2.2 2.2s-2.2-1-2.2-2.2 1-2.2 2.2-2.2c.3 0 .5 0 .8.1V9.5c-.3 0-.5-.1-.8-.1-2.6 0-4.7 2.1-4.7 4.7S6.1 18.8 8.7 18.8s4.7-2.1 4.7-4.7V9.8c.8.6 1.8.9 2.9.9V8.2H16z" fill="#38BDF8"/></svg>'
+  };
+
+  function platformSVG(platform) {
+    const key = String(platform || '').toLowerCase();
+    return platformSVGs[key] || '';
+  }
+
+  function createPlatformBadge(platform, isTTS) {
+    const plat = String(platform || 'chat').toLowerCase();
+    const iconSpan = document.createElement('span');
+    iconSpan.className = (isTTS ? 'badge-icon ' : 'plat-icon ') + plat;
+    const svg = platformSVG(plat);
+    if (svg) {
+      iconSpan.innerHTML = svg;
+      iconSpan.title = plat.toUpperCase();
+    }
+    const tagSpan = document.createElement('span');
+    tagSpan.className = (isTTS ? 'badge ' : 'plat ') + plat;
+    tagSpan.textContent = isTTS ? plat.toUpperCase() : plat;
+    return { iconEl: iconSpan, tagEl: tagSpan };
+  }
+
+  const avatarPalette = ['#38BDF8', '#9146FF', '#F43F5E', '#10B981', '#F59E0B', '#EC4899', '#6366F1', '#14B8A6'];
+  function avatarFallbackColor(name) {
+    const str = String(name || 'C');
+    let h = 0;
+    for (let i = 0; i < str.length; i++) {
+      h = ((h << 5) - h) + str.charCodeAt(i);
+      h |= 0;
+    }
+    return avatarPalette[Math.abs(h) % avatarPalette.length];
+  }
+
+  function createAvatar(entry, showAvatars, token) {
+    const wrap = document.createElement('span');
+    const plat = String((entry && entry.platform) || 'chat').toLowerCase();
+    const name = String((entry && (entry.display_name || entry.user_name)) || 'C').trim() || 'C';
+    wrap.className = 'avatar ' + plat;
+    wrap.style.backgroundColor = avatarFallbackColor(name);
+
+    const mono = document.createElement('span');
+    mono.className = 'avatar-initial';
+    mono.textContent = Array.from(name)[0].toUpperCase();
+    wrap.appendChild(mono);
+
+    if (!showAvatars || !entry) {
+      return wrap;
+    }
+
+    let imgSrc = '';
+    const direct = String(entry.avatar_url || '').trim();
+    if (/^https?:\/\//i.test(direct)) {
+      imgSrc = direct;
+    } else if ((plat === 'twitch' || plat === 'kick') && entry.user_name) {
+      const q = new URLSearchParams();
+      q.set('platform', plat);
+      q.set('user', entry.user_name);
+      if (entry.channel) q.set('channel', entry.channel);
+      if (token) q.set('token', token);
+      imgSrc = '/api/overlay/avatar?' + q.toString();
+    }
+
+    if (imgSrc) {
+      const img = document.createElement('img');
+      img.className = 'avatar-img';
+      img.alt = '';
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.referrerPolicy = 'no-referrer';
+      img.onload = function() {
+        wrap.classList.add('has-img');
+      };
+      img.onerror = function() {
+        img.style.display = 'none';
+      };
+      img.src = imgSrc;
+      wrap.appendChild(img);
+    }
+    return wrap;
+  }
+
+  function applyUserColor(el, userColor) {
+    if (!el) return;
+    const c = String(userColor || '').trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(c)) {
+      el.style.setProperty('--user-color', c);
+      el.classList.add('has-user-color');
+    } else {
+      el.style.removeProperty('--user-color');
+      el.classList.remove('has-user-color');
+    }
+  }
+
+  function formatLikesCount(n) {
+    const val = Math.max(0, Math.floor(Number(n) || 0));
+    if (val >= 1000000) {
+      return (val / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
+    }
+    if (val >= 10000) {
+      return (val / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
+    }
+    return val.toLocaleString();
+  }
+
+  window.TownCrierOverlay = {
+    platformSVG: platformSVG,
+    createPlatformBadge: createPlatformBadge,
+    createAvatar: createAvatar,
+    applyUserColor: applyUserColor,
+    formatLikesCount: formatLikesCount
+  };
 })();
