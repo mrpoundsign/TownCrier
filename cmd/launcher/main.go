@@ -12,7 +12,7 @@ import (
 var payloadFS embed.FS
 
 var (
-	AppVersion = "0.4.2"
+	AppVersion = "0.4.3-dev"
 )
 
 const (
