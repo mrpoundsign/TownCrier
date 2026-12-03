@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -91,6 +92,7 @@ func TestBotTabViewBuildTestRunAndOBSSecret(t *testing.T) {
 	view.selectedActionID = "act-1"
 	view.runSelectedActionTest()
 	require.Contains(t, lastStatus, "Executed Test Run")
+	view.waitTestRun()
 	require.Eventually(t, func() bool {
 		v, found := sess.BotEngine().Store().GetGlobalVar("welcome_test", false)
 		return found && v.Value == "ok-tester"
@@ -313,6 +315,7 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 	btv := NewBotTabView(fyneApp.NewWindow("Test"), sess, func(msg string) { statusMsg = msg })
 	btv.selectedActionID = "act-999"
 	btv.runSelectedActionTest()
+	btv.waitTestRun()
 	require.Equal(t, "✓ Executed Test Run: Hype Wave", statusMsg)
 }
 
@@ -2185,11 +2188,11 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	require.Equal(t, `["Alice"]`, gv.Value)
 
 	// 4. Declared variable Delete: Cancel keeps declaration & store value, Confirm deletes both.
-	declaredDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
+	allDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
 		return b.Text == "" && b.Icon == resIconTrashMuted
 	})
-	require.Len(t, declaredDeletes, 2)
-	test.Tap(declaredDeletes[0])
+	require.Len(t, allDeletes, 4) // vip_streamers, stream_note, temp_runtime, twitch/u-123 points
+	test.Tap(allDeletes[0])
 	p = popLastPrompt()
 	require.Equal(t, "Delete Global Variable", p.title)
 	require.Equal(t, "Delete", p.label)
@@ -2202,12 +2205,13 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	require.False(t, ok)
 
 	// 5. Runtime and User variable Delete: Cancel keeps entries, Confirm removes them.
-	extraDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
-		return b.Text == "" && b.Icon != resIconTrashMuted && b.Icon != nil
+	// Remaining delete buttons: [0]=stream_note (declared), [1]=temp_runtime (runtime), [2]=points (user).
+	allDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "" && b.Icon == resIconTrashMuted
 	})
-	require.Len(t, extraDeletes, 2) // temp_runtime + twitch/u-123 points
+	require.Len(t, allDeletes, 3)
 
-	test.Tap(extraDeletes[0])
+	test.Tap(allDeletes[1])
 	p = popLastPrompt()
 	require.Equal(t, "Delete Runtime Variable", p.title)
 	require.Contains(t, p.message, "temp_runtime")
@@ -2217,12 +2221,12 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	_, ok = st.GetGlobalVar("temp_runtime", false)
 	require.False(t, ok)
 
-	// Remaining extra row is the user variable.
-	extraDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
-		return b.Text == "" && b.Icon != resIconTrashMuted && b.Icon != nil
+	// Remaining delete buttons: [0]=stream_note (declared), [1]=points (user).
+	allDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "" && b.Icon == resIconTrashMuted
 	})
-	require.Len(t, extraDeletes, 1)
-	test.Tap(extraDeletes[0])
+	require.Len(t, allDeletes, 2)
+	test.Tap(allDeletes[1])
 	p = popLastPrompt()
 	require.Equal(t, "Delete User Variable", p.title)
 	require.Contains(t, p.message, "points")
@@ -2585,4 +2589,351 @@ func TestBotTabViewStackedCardLayoutRefreshesWithoutWindowResize(t *testing.T) {
 	require.GreaterOrEqual(t, expandedQueuesH, queuesCard.MinSize().Height)
 	require.GreaterOrEqual(t, expandedVarsY, queuesCard.Position().Y+expandedQueuesH)
 	require.Greater(t, expandedVarsY, initialVarsY)
+}
+
+
+func findWidgetsInTree(root fyne.CanvasObject, visit func(fyne.CanvasObject)) {
+	var walk func(fyne.CanvasObject)
+	walk = func(obj fyne.CanvasObject) {
+		if obj == nil {
+			return
+		}
+		visit(obj)
+		switch x := obj.(type) {
+		case *fyne.Container:
+			for _, ch := range x.Objects {
+				walk(ch)
+			}
+		case *container.Scroll:
+			walk(x.Content)
+		case *container.ThemeOverride:
+			walk(x.Content)
+		case fyne.Widget:
+			for _, ch := range test.WidgetRenderer(x).Objects() {
+				walk(ch)
+			}
+		}
+	}
+	walk(root)
+}
+
+func TestBotTabView_ExpandableVariableEditingAndRenameRefactor(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_list", Scope: "global", Kind: "list", DefaultValue: `["Alice"]`},
+		{Name: "stream_note", Scope: "session", Kind: "string", DefaultValue: "offline"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-1",
+			Name:    "Greet VIP",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "sa-1", Kind: "set_var", Enabled: true,
+					Scope: "global_persistent", Key: "vip_list", VarKind: "list",
+					ValueMode: "list_add_unique", Value: "%user%",
+				},
+				{
+					ID: "sa-2", Kind: "if_else", Enabled: true,
+					LHS: "%global.vip_list%", Operator: "list_contains", RHS: "%user%",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "sa-2a", Kind: "send_chat", Enabled: true, Text: "VIPs (%global.vip_list.count%): %global.vip_list.join%"},
+					},
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	st := sess.BotEngine().Store()
+	require.NoError(t, st.SetGlobalVar("vip_list", "list", `["Alice","Bob"]`, false))
+
+	win := fyneApp.NewWindow("Var Edit Test")
+	defer win.Close()
+
+	var statusMu sync.Mutex
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) {
+		statusMu.Lock()
+		lastStatus = msg
+		statusMu.Unlock()
+	})
+	tabs := view.Build().(*container.AppTabs)
+	tabs.SelectIndex(3)
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(960, 700))
+
+	// 1. Expand vip_list card and verify list items render individually, add/remove items, rename + move to session.
+	var editBtns []*widget.Button
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if b, ok := o.(*widget.Button); ok && b.Text == "Edit" {
+			editBtns = append(editBtns, b)
+		}
+	})
+	require.Len(t, editBtns, 2)
+	test.Tap(editBtns[0])
+
+	var labels []string
+	var entries []*widget.Entry
+	var selects []*widget.Select
+	var btns []*widget.Button
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		switch x := o.(type) {
+		case *widget.Label:
+			labels = append(labels, x.Text)
+		case *ScrollPassEntry:
+			entries = append(entries, &x.Entry)
+		case *widget.Entry:
+			entries = append(entries, x)
+		case *widget.Select:
+			selects = append(selects, x)
+		case *widget.Button:
+			btns = append(btns, x)
+		}
+	})
+	require.Contains(t, labels, "Alice")
+	require.Contains(t, labels, "Bob")
+
+	var addItemEntry *widget.Entry
+	for _, e := range entries {
+		if e.PlaceHolder == "Add list item…" {
+			addItemEntry = e
+			break
+		}
+	}
+	require.NotNil(t, addItemEntry)
+	addItemEntry.SetText("Charlie")
+	for _, b := range btns {
+		if b.Text == "Add" {
+			test.Tap(b)
+			break
+		}
+	}
+
+	// Re-scan buttons after Add rebuilt the list, then remove first item ("✕").
+	btns = nil
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if b, ok := o.(*widget.Button); ok {
+			btns = append(btns, b)
+		}
+	})
+	for _, b := range btns {
+		if b.Text == "✕" {
+			test.Tap(b)
+			break
+		}
+	}
+
+	// Duplicate-name check: try renaming vip_list -> stream_note in Session scope and verify it's rejected.
+	var nameEntry *widget.Entry
+	for _, e := range entries {
+		if e.PlaceHolder == "variable name" {
+			nameEntry = e
+			break
+		}
+	}
+	require.NotNil(t, nameEntry)
+	require.GreaterOrEqual(t, len(selects), 2)
+	scopeSel := selects[0]
+
+	nameEntry.SetText("stream_note")
+	scopeSel.SetSelected(botOptionLabel(botGlobalVarScopeOptions, "session"))
+	for _, b := range btns {
+		if b.Text == "Save Changes" {
+			test.Tap(b)
+			break
+		}
+	}
+	_, stillExists := st.GetGlobalVar("vip_list", false)
+	require.True(t, stillExists)
+
+	// Now rename to "shoutouts" in Session scope and Save Changes.
+	nameEntry.SetText("shoutouts")
+	for _, b := range btns {
+		if b.Text == "Save Changes" {
+			test.Tap(b)
+			break
+		}
+	}
+
+	_, oldStillThere := st.GetGlobalVar("vip_list", false)
+	require.False(t, oldStillThere)
+	newVar, newOk := st.GetGlobalVar("shoutouts", true)
+	require.True(t, newOk)
+	require.Equal(t, "list", newVar.Kind)
+	require.Equal(t, `["Bob","Charlie"]`, newVar.Value)
+
+	gotBot := sess.Config().Bot
+	require.Equal(t, "session", gotBot.Actions[0].SubActions[0].Scope)
+	require.Equal(t, "shoutouts", gotBot.Actions[0].SubActions[0].Key)
+	require.Equal(t, "%session.shoutouts%", gotBot.Actions[0].SubActions[1].LHS)
+	require.Equal(t, "VIPs (%session.shoutouts.count%): %session.shoutouts.join%", gotBot.Actions[0].SubActions[1].ThenSubActions[0].Text)
+
+	statusMu.Lock()
+	require.Contains(t, lastStatus, "updated 4 reference(s) across 1 action(s)")
+	statusMu.Unlock()
+
+	// 2. Expand stream_note (string) and verify multi-line word-wrapped entry edits & saves.
+	editBtns = nil
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if b, ok := o.(*widget.Button); ok && b.Text == "Edit" {
+			editBtns = append(editBtns, b)
+		}
+	})
+	require.Len(t, editBtns, 2)
+	test.Tap(editBtns[1])
+
+	var multiEntries []*widget.Entry
+	var saveBtns []*widget.Button
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if e, ok := o.(*widget.Entry); ok && e.MultiLine {
+			multiEntries = append(multiEntries, e)
+		}
+		if b, ok := o.(*widget.Button); ok && b.Text == "Save Changes" {
+			saveBtns = append(saveBtns, b)
+		}
+	})
+	if len(multiEntries) == 0 {
+		test.Tap(editBtns[1])
+		test.Tap(editBtns[0])
+		findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+			if e, ok := o.(*widget.Entry); ok && e.MultiLine {
+				multiEntries = append(multiEntries, e)
+			}
+			if b, ok := o.(*widget.Button); ok && b.Text == "Save Changes" {
+				saveBtns = append(saveBtns, b)
+			}
+		})
+	}
+	require.NotEmpty(t, multiEntries)
+	require.Equal(t, fyne.TextWrapWord, multiEntries[0].Wrapping)
+	multiEntries[0].SetText("Welcome to the cozy stream!\nHave fun.")
+	require.NotEmpty(t, saveBtns)
+	test.Tap(saveBtns[len(saveBtns)-1])
+
+	noteVar, ok := st.GetGlobalVar("stream_note", true)
+	require.True(t, ok)
+	require.Equal(t, "Welcome to the cozy stream!\nHave fun.", noteVar.Value)
+
+	// 3. Per-action variable edit dialog saves edited name, type, and value.
+	existingActionVars := []config.BotVariableDef{
+		{Name: "tmp", Scope: "action", Kind: "string", DefaultValue: "hello"},
+	}
+	var updatedActionVar config.BotVariableDef
+	openEditActionVarDialog(win, existingActionVars, 0, func(uv config.BotVariableDef) {
+		updatedActionVar = uv
+	})
+	overlays := win.Canvas().Overlays().List()
+	require.NotEmpty(t, overlays)
+	var dlgEntries []*widget.Entry
+	var dlgSave *widget.Button
+	findWidgetsInTree(overlays[len(overlays)-1], func(o fyne.CanvasObject) {
+		if e, ok := o.(*widget.Entry); ok {
+			dlgEntries = append(dlgEntries, e)
+		}
+		if b, ok := o.(*widget.Button); ok && b.Text == "Save" {
+			dlgSave = b
+		}
+	})
+	require.GreaterOrEqual(t, len(dlgEntries), 2)
+	require.NotNil(t, dlgSave)
+	dlgEntries[0].SetText("greeting_msg")
+	dlgEntries[1].SetText("Hi there!")
+	test.Tap(dlgSave)
+	require.Equal(t, "greeting_msg", updatedActionVar.Name)
+	require.Equal(t, "Hi there!", updatedActionVar.DefaultValue)
+}
+
+func TestBotTabView_TestRunResultsDialog(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "shoutouts", Scope: "session", Kind: "list", DefaultValue: "[]"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-traced",
+			Name:    "Test Trace Action",
+			Enabled: true,
+			TestArgs: map[string]string{
+				"arg0": "@KarenChauDesigns",
+			},
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "sa-1", Kind: "set_var", Enabled: true,
+					Scope: "session", Key: "shoutouts", VarKind: "list",
+					ValueMode: "list_add_unique", Value: "%targetUser%",
+				},
+				{
+					ID: "sa-2", Kind: "if_else", Enabled: true,
+					LHS: "%session.shoutouts%", Operator: "list_contains", RHS: "KarenChauDesigns",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "sa-2a", Kind: "speak_tts", Enabled: true, Text: "Hello %targetUser%"},
+					},
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("Test Results Dialog")
+	defer win.Close()
+
+	var statusMu sync.Mutex
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) {
+		statusMu.Lock()
+		lastStatus = msg
+		statusMu.Unlock()
+	})
+	_ = view.Build()
+	view.selectedActionID = "act-traced"
+	view.runSelectedActionTest()
+	view.waitTestRun()
+
+	statusMu.Lock()
+	require.Contains(t, lastStatus, "Executed Test Run")
+	statusMu.Unlock()
+
+	require.Eventually(t, func() bool {
+		overlays := win.Canvas().Overlays().List()
+		if len(overlays) == 0 {
+			return false
+		}
+		var texts []string
+		uiRenderMu.Lock()
+		for _, ov := range overlays {
+			findWidgetsInTree(ov, func(o fyne.CanvasObject) {
+				switch x := o.(type) {
+				case *widget.Label:
+					texts = append(texts, x.Text)
+				case *canvas.Text:
+					texts = append(texts, x.Text)
+				}
+			})
+		}
+		uiRenderMu.Unlock()
+		joined := strings.Join(texts, " | ")
+		upper := strings.ToUpper(joined)
+		return strings.Contains(joined, "Completed") &&
+			strings.Contains(upper, "EXECUTION STEPS") &&
+			strings.Contains(upper, "VARIABLE CHANGES") &&
+			strings.Contains(joined, "KarenChauDesigns")
+	}, 2*time.Second, 20*time.Millisecond)
 }

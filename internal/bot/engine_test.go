@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -2118,4 +2119,169 @@ func TestRaidEventTargetUserAndLazyChannelInfo(t *testing.T) {
 	require.Equal(t, []string{"INFO:Tester (25): Just Chatting - Test Stream Title [tcat=Just Chatting]"}, chats)
 	require.Empty(t, lookupCalls)
 	mu.Unlock()
+}
+
+func TestEngineTestActionByID_TraceAndStatuses(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+	require.NoError(t, st.SetGlobalVar("vip_list", "list", `["Alice"]`, true))
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("pong"))
+	}))
+	defer httpSrv.Close()
+
+	var (
+		mu       sync.Mutex
+		chats    []string
+		speeches []string
+		chatErr  error
+	)
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_list", Scope: "session", Kind: "list", DefaultValue: "[]"},
+		{Name: "runs", Scope: "global", Kind: "int", DefaultValue: "0"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-main",
+			Name:    "Traced Main",
+			Enabled: true,
+			Variables: []config.BotVariableDef{
+				{Name: "local_note", Scope: "action", Kind: "string", DefaultValue: "init"},
+			},
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "s1", Kind: "set_var", Enabled: true,
+					Scope: "session", Key: "vip_list", VarKind: "list",
+					ValueMode: "list_add_unique", Value: "%arg0%",
+				},
+				{
+					ID: "s2", Kind: "inc_var", Enabled: true,
+					Scope: "global_persistent", Key: "runs", Delta: 2,
+				},
+				{
+					ID: "s3", Kind: "set_var", Enabled: true,
+					Scope: "action", Key: "local_note", VarKind: "string",
+					Value: "cat=%user.category%",
+				},
+				{
+					ID: "s4", Kind: "if_else", Enabled: true,
+					LHS: "%session.vip_list%", Operator: "list_contains", RHS: "Bob",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "s4a", Kind: "send_chat", Enabled: true, Text: "Added Bob (%action.local_note%)"},
+						{ID: "s4b", Kind: "speak_tts", Enabled: false, Text: "Disabled step"},
+					},
+				},
+				{
+					ID: "s5", Kind: "http_request", Enabled: true,
+					Method: "GET", URL: httpSrv.URL, SaveVar: "last_http",
+				},
+			},
+		},
+		{
+			ID:      "act-disabled",
+			Name:    "Disabled Action",
+			Enabled: false,
+		},
+		{
+			ID:      "act-break",
+			Name:    "Break Action",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "b1", Kind: "break", Enabled: true},
+				{ID: "b2", Kind: "send_chat", Enabled: true, Text: "never"},
+			},
+		},
+		{
+			ID:      "act-delay",
+			Name:    "Delay Action",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "d1", Kind: "delay", Enabled: true, DelayMs: 500},
+			},
+		},
+	}
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		SendChat: func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if chatErr != nil {
+				return chatErr
+			}
+			chats = append(chats, text)
+			return nil
+		},
+		SpeakTTS: func(text, voiceID string, speed float32, priority int, username string) error {
+			mu.Lock()
+			speeches = append(speeches, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	// 1. Normal multi-step trace with isTest mock channel info + VarChanges.
+	res, err := eng.TestActionByID(context.Background(), "act-main", map[string]string{
+		"platform": "twitch",
+		"user":     "tester",
+		"userId":   "test-user-1",
+		"arg0":     "Bob",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "completed", res.Status)
+	require.Equal(t, "Traced Main", res.ActionName)
+	require.Len(t, res.Steps, 7) // s1, s2, s3, s4, s4a(depth=1), s4b(depth=1, skipped), s5
+	require.Equal(t, 0, res.Steps[3].Depth)
+	require.Equal(t, 1, res.Steps[4].Depth)
+	require.Equal(t, StepStatusOK, res.Steps[4].Status)
+	require.Contains(t, res.Steps[4].Detail, "Added Bob (cat=Just Chatting)")
+	require.Equal(t, 1, res.Steps[5].Depth)
+	require.Equal(t, StepStatusSkipped, res.Steps[5].Status)
+	require.Equal(t, StepStatusOK, res.Steps[6].Status)
+	require.Contains(t, res.Steps[6].Detail, "HTTP 200")
+
+	require.Len(t, res.VarChanges, 4) // vip_list, runs, local_note, last_http
+	require.Equal(t, "session", res.VarChanges[0].Scope)
+	require.Equal(t, `["Alice"]`, res.VarChanges[0].Before)
+	require.Equal(t, `["Alice","Bob"]`, res.VarChanges[0].After)
+	require.Equal(t, "global", res.VarChanges[1].Scope)
+	require.Equal(t, "2", res.VarChanges[1].After)
+	require.Equal(t, "action", res.VarChanges[2].Scope)
+	require.Equal(t, "cat=Just Chatting", res.VarChanges[2].After)
+	require.Equal(t, "last_http", res.VarChanges[3].Key)
+	require.Equal(t, "pong", res.VarChanges[3].After)
+	require.Empty(t, speeches)
+
+	// 2. Disabled action returns status="disabled".
+	disRes, err := eng.TestActionByID(context.Background(), "act-disabled", nil)
+	require.NoError(t, err)
+	require.Equal(t, "disabled", disRes.Status)
+	require.Empty(t, disRes.Steps)
+
+	// 3. Break action returns status="stopped" and halts before b2.
+	brkRes, err := eng.TestActionByID(context.Background(), "act-break", map[string]string{"platform": "twitch"})
+	require.NoError(t, err)
+	require.Equal(t, "stopped", brkRes.Status)
+	require.Len(t, brkRes.Steps, 1)
+	require.Equal(t, StepStatusBreak, brkRes.Steps[0].Status)
+
+	// 4. Bridge error surfaces as status="error".
+	mu.Lock()
+	chatErr = errors.New("chat rate limited")
+	mu.Unlock()
+	errRes, err := eng.TestActionByID(context.Background(), "act-main", map[string]string{"platform": "twitch", "arg0": "Bob"})
+	require.NoError(t, err)
+	require.Equal(t, "error", errRes.Status)
+	require.Contains(t, errRes.Error, "chat rate limited")
+
+	// 5. Context cancellation during delay returns status="canceled".
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	canRes, err := eng.TestActionByID(cancelCtx, "act-delay", nil)
+	require.NoError(t, err)
+	require.Equal(t, "canceled", canRes.Status)
 }

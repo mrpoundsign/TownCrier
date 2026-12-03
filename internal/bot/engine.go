@@ -668,6 +668,89 @@ func (e *Engine) RunActionByID(actionIDOrName string, args map[string]string, ru
 	return e.runAction(actionIDOrName, args, runImmediately, "")
 }
 
+// TestActionByID synchronously executes an action with isTest=true and captures a full step-by-step
+// execution trace and variable mutation summary for the UI "Test Run" results dialog.
+func (e *Engine) TestActionByID(ctx context.Context, actionIDOrName string, args map[string]string) (*ActionRunResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := e.currentBotConfig()
+	target := strings.TrimSpace(actionIDOrName)
+	if target == "" {
+		return nil, errors.New("action ID or name cannot be empty")
+	}
+	var found *config.BotActionDef
+	for i := range cfg.Actions {
+		if cfg.Actions[i].ID == target || strings.EqualFold(cfg.Actions[i].Name, target) {
+			cp := cfg.Actions[i]
+			found = &cp
+			break
+		}
+	}
+	if found == nil {
+		return nil, fmt.Errorf("bot action %q not found", actionIDOrName)
+	}
+
+	started := time.Now()
+	inputCopy := maps.Clone(args)
+	if inputCopy == nil {
+		inputCopy = make(map[string]string)
+	}
+	res := &ActionRunResult{
+		ActionID:   found.ID,
+		ActionName: traceActionLabel(found.Name, found.ID),
+		StartedAt:  started,
+		InputArgs:  maps.Clone(inputCopy),
+	}
+
+	if !found.Enabled {
+		res.Status = "disabled"
+		res.Duration = time.Since(started)
+		return res, nil
+	}
+
+	st := &execState{
+		ctx:      ctx,
+		args:     inputCopy,
+		platform: inputCopy["platform"],
+		userID:   inputCopy["userId"],
+		channel:  inputCopy["channel"],
+		replyID:  inputCopy["messageId"],
+		isTest:   true,
+		trace:    res,
+	}
+
+	e.executeAction(ctx, cfg, *found, st)
+	res.Duration = time.Since(started)
+	if len(st.actionVars) > 0 {
+		res.FinalActionVars = maps.Clone(st.actionVars)
+	}
+	if len(st.args) > 0 {
+		res.FinalArgs = maps.Clone(st.args)
+	}
+
+	var firstErr string
+	for _, step := range res.Steps {
+		if step.Status == StepStatusError {
+			firstErr = step.Detail
+			break
+		}
+	}
+	switch {
+	case ctx.Err() != nil:
+		res.Status = "canceled"
+		res.Error = ctx.Err().Error()
+	case firstErr != "":
+		res.Status = "error"
+		res.Error = firstErr
+	case st.broken:
+		res.Status = "stopped"
+	default:
+		res.Status = "completed"
+	}
+	return res, nil
+}
+
 // RunActionAsync invokes an action asynchronously via the bot execution queues so callers (such as HTTP
 // or plugin RPC handlers) never block on long-running delay sub-actions. When bypassQueue is true, the
 // action is dispatched onto the built-in non-blocking "concurrent" queue instead of its configured queue.

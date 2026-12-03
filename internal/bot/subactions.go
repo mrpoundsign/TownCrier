@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -22,18 +23,21 @@ const (
 )
 
 type execState struct {
-	ctx              context.Context
-	args             map[string]string
-	actionVars       map[string]string
-	actionVarKinds   map[string]string
-	channelInfoCache map[string]ChannelInfo
-	platform         string
-	userID           string
-	channel          string
-	replyID          string
-	depth            int
-	broken           bool
-	isTest           bool
+	ctx               context.Context
+	args              map[string]string
+	actionVars        map[string]string
+	actionVarKinds    map[string]string
+	channelInfoCache  map[string]ChannelInfo
+	platform          string
+	userID            string
+	channel           string
+	replyID           string
+	depth             int
+	broken            bool
+	isTest            bool
+	trace             *ActionRunResult
+	traceDepth        int
+	currentActionName string
 }
 
 func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConfig, action config.BotActionDef, st *execState) {
@@ -41,8 +45,13 @@ func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConf
 		return
 	}
 	prevCtx := st.ctx
+	prevActionName := st.currentActionName
 	st.ctx = ctx
-	defer func() { st.ctx = prevCtx }()
+	st.currentActionName = traceActionLabel(action.Name, action.ID)
+	defer func() {
+		st.ctx = prevCtx
+		st.currentActionName = prevActionName
+	}()
 	if st.channelInfoCache == nil {
 		st.channelInfoCache = make(map[string]ChannelInfo)
 	}
@@ -63,6 +72,9 @@ func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConf
 			return
 		}
 		if !sa.Enabled {
+			if st.traceEnabled() {
+				st.recordStep(sa.Kind, sa.Kind, "Step is disabled", StepStatusSkipped, 0)
+			}
 			continue
 		}
 		e.executeSubAction(ctx, cfg, sa, st)
@@ -220,39 +232,67 @@ func (e *Engine) interpolate(raw string, st *execState) string {
 }
 
 func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationConfig, sa config.BotSubActionDef, st *execState) {
-	switch strings.ToLower(strings.TrimSpace(sa.Kind)) {
+	stepStart := time.Now()
+	kind := strings.ToLower(strings.TrimSpace(sa.Kind))
+	switch kind {
 	case "speak_tts":
 		text := strings.TrimSpace(e.interpolate(sa.Text, st))
-		if text != "" && e.bridge.SpeakTTS != nil {
-			user := st.args["displayName"]
-			if user == "" {
-				user = st.args["user"]
-			}
-			voiceID := strings.TrimSpace(sa.VoiceID)
-			speed := sa.Speed
-			if voiceID == "" && st.args["voicePhrase"] != "" && e.bridge.GetConfig != nil {
-				if fullCfg := e.bridge.GetConfig(); fullCfg != nil {
-					if respVoice := strings.TrimSpace(fullCfg.VoiceDetection.ResponseVoiceID); respVoice != "" {
-						voiceID = respVoice
-						if speed <= 0 && fullCfg.VoiceDetection.ResponseSpeed > 0 {
-							speed = fullCfg.VoiceDetection.ResponseSpeed
-						}
-					} else if speed <= 0 && fullCfg.VoiceDetection.ResponseSpeed > 0 {
+		if text == "" {
+			st.recordStep(kind, "Speak TTS", "Skipped: resolved speech text is empty", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		if e.bridge.SpeakTTS == nil {
+			st.recordStep(kind, "Speak TTS", fmt.Sprintf("Warning: TTS bridge unavailable (text: %q)", truncateTraceDetail(text, 200)), StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		user := st.args["displayName"]
+		if user == "" {
+			user = st.args["user"]
+		}
+		voiceID := strings.TrimSpace(sa.VoiceID)
+		speed := sa.Speed
+		if voiceID == "" && st.args["voicePhrase"] != "" && e.bridge.GetConfig != nil {
+			if fullCfg := e.bridge.GetConfig(); fullCfg != nil {
+				if respVoice := strings.TrimSpace(fullCfg.VoiceDetection.ResponseVoiceID); respVoice != "" {
+					voiceID = respVoice
+					if speed <= 0 && fullCfg.VoiceDetection.ResponseSpeed > 0 {
 						speed = fullCfg.VoiceDetection.ResponseSpeed
 					}
+				} else if speed <= 0 && fullCfg.VoiceDetection.ResponseSpeed > 0 {
+					speed = fullCfg.VoiceDetection.ResponseSpeed
 				}
 			}
-			_ = e.bridge.SpeakTTS(text, voiceID, speed, sa.Priority, user)
+		}
+		err := e.bridge.SpeakTTS(text, voiceID, speed, sa.Priority, user)
+		detail := fmt.Sprintf("Text: %q", truncateTraceDetail(text, 240))
+		if voiceID != "" {
+			detail += fmt.Sprintf(" (voice: %s)", voiceID)
+		}
+		if err != nil {
+			st.recordStep(kind, "Speak TTS", fmt.Sprintf("%s — error: %v", detail, err), StepStatusError, time.Since(stepStart))
+		} else {
+			st.recordStep(kind, "Speak TTS", detail, StepStatusOK, time.Since(stepStart))
 		}
 
 	case "play_sound":
 		soundPath := strings.TrimSpace(e.interpolate(sa.SoundPath, st))
-		if soundPath != "" && e.bridge.PlaySound != nil {
-			_ = e.bridge.PlaySound(soundPath)
+		if soundPath == "" {
+			st.recordStep(kind, "Play Sound", "Skipped: sound path is empty", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		if e.bridge.PlaySound == nil {
+			st.recordStep(kind, "Play Sound", fmt.Sprintf("Warning: sound bridge unavailable (%s)", soundPath), StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		if err := e.bridge.PlaySound(soundPath); err != nil {
+			st.recordStep(kind, "Play Sound", fmt.Sprintf("Path: %s — error: %v", soundPath, err), StepStatusError, time.Since(stepStart))
+		} else {
+			st.recordStep(kind, "Play Sound", "Path: "+soundPath, StepStatusOK, time.Since(stepStart))
 		}
 
 	case "send_chat":
 		if e.bridge.SendChat == nil {
+			st.recordStep(kind, "Send Chat", "Warning: chat bridge unavailable", StepStatusWarning, time.Since(stepStart))
 			return
 		}
 		plat := strings.TrimSpace(sa.Platform)
@@ -264,12 +304,21 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			ch = st.channel
 		}
 		text := strings.TrimSpace(e.interpolate(sa.Text, st))
-		if text != "" && plat != "" {
-			_ = e.bridge.SendChat(ctx, plat, ch, text, "", sa.AsAnnouncement, sa.SendAs)
+		if text == "" || plat == "" {
+			st.recordStep(kind, "Send Chat", "Skipped: platform or resolved message text is empty", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		err := e.bridge.SendChat(ctx, plat, ch, text, "", sa.AsAnnouncement, sa.SendAs)
+		detail := fmt.Sprintf("[%s] %q", plat, truncateTraceDetail(text, 240))
+		if err != nil {
+			st.recordStep(kind, "Send Chat", fmt.Sprintf("%s — error: %v", detail, err), StepStatusError, time.Since(stepStart))
+		} else {
+			st.recordStep(kind, "Send Chat", detail, StepStatusOK, time.Since(stepStart))
 		}
 
 	case "moderate":
 		if e.bridge.Moderate == nil {
+			st.recordStep(kind, "Moderate", "Warning: moderation bridge unavailable", StepStatusWarning, time.Since(stepStart))
 			return
 		}
 		plat := strings.TrimSpace(sa.Platform)
@@ -282,10 +331,17 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		if strings.EqualFold(sa.Operation, "delete") && target != "" {
 			msgID = target
 		}
-		_ = e.bridge.Moderate(ctx, plat, sa.Operation, st.userID, target, msgID, sa.DurationSeconds, reason)
+		err := e.bridge.Moderate(ctx, plat, sa.Operation, st.userID, target, msgID, sa.DurationSeconds, reason)
+		detail := fmt.Sprintf("[%s] %s target=%q", plat, sa.Operation, target)
+		if err != nil {
+			st.recordStep(kind, "Moderate", fmt.Sprintf("%s — error: %v", detail, err), StepStatusError, time.Since(stepStart))
+		} else {
+			st.recordStep(kind, "Moderate", detail, StepStatusOK, time.Since(stepStart))
+		}
 
 	case "redemption_status":
 		if e.bridge.UpdateRedemptionStatus == nil {
+			st.recordStep(kind, "Redemption Status", "Warning: redemption bridge unavailable", StepStatusWarning, time.Since(stepStart))
 			return
 		}
 		plat := strings.TrimSpace(e.interpolate(sa.Platform, st))
@@ -310,190 +366,63 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		if status == "" {
 			status = "FULFILLED"
 		}
-		if err := e.bridge.UpdateRedemptionStatus(ctx, plat, rewardID, redemptionID, status); err != nil && e.bridge.Logf != nil {
-			e.bridge.Logf("Redemption status sub-action (%s) failed: %v", status, err)
+		err := e.bridge.UpdateRedemptionStatus(ctx, plat, rewardID, redemptionID, status)
+		detail := fmt.Sprintf("[%s] %s (reward=%q, redemption=%q)", plat, status, rewardID, redemptionID)
+		if err != nil {
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("Redemption status sub-action (%s) failed: %v", status, err)
+			}
+			st.recordStep(kind, "Redemption Status", fmt.Sprintf("%s — error: %v", detail, err), StepStatusError, time.Since(stepStart))
+		} else {
+			st.recordStep(kind, "Redemption Status", detail, StepStatusOK, time.Since(stepStart))
 		}
 
 	case "platform_action":
 		e.execPlatformSubAction(ctx, sa, st)
 
 	case "set_var":
-		key := strings.TrimSpace(e.interpolate(sa.Key, st))
-		mode := strings.ToLower(strings.TrimSpace(sa.ValueMode))
-		scope := strings.ToLower(strings.TrimSpace(sa.Scope))
-
-		if !sa.Delete && isListSetVarMode(mode) {
-			item := ""
-			if mode != "list_clear" {
-				item = strings.TrimSpace(e.interpolate(sa.Value, st))
-			}
-			ci := sa.IsCaseInsensitive()
-			switch scope {
-			case "arg", "argument":
-				if key == "" {
-					return
-				}
-				if st.args == nil {
-					st.args = make(map[string]string)
-				}
-				canon := key
-				if existing, ok := resolveActionVarKey(st.args, key); ok {
-					canon = existing
-				}
-				next := mutateListItems(config.ParseBotList(st.args[canon]), mode, item, ci)
-				st.args[canon] = config.FormatBotList(next)
-			case "action", "local", "per_action":
-				if canon, ok := resolveActionVarKey(st.actionVars, key); ok {
-					next := mutateListItems(config.ParseBotList(st.actionVars[canon]), mode, item, ci)
-					st.actionVars[canon] = config.FormatBotList(next)
-					st.actionVarKinds[canon] = "list"
-				}
-			case "user", "user_persistent":
-				if e.store != nil {
-					_, _ = e.store.MutateUserListVar(st.platform, st.userID, key, mode, item, ci)
-				}
-			case "session", "global_ephemeral", "ephemeral":
-				if e.store != nil {
-					_, _ = e.store.MutateGlobalListVar(key, mode, item, ci, true)
-				}
-			default:
-				if e.store != nil {
-					_, _ = e.store.MutateGlobalListVar(key, mode, item, ci, false)
-				}
-			}
-			return
-		}
-
-		var val string
-		if !sa.Delete {
-			var ok bool
-			val, ok = e.evaluateSetVarValue(sa, st)
-			if !ok {
-				return
-			}
-		}
-		switch scope {
-		case "arg", "argument":
-			if key == "" {
-				return
-			}
-			if st.args == nil {
-				st.args = make(map[string]string)
-			}
-			canon := key
-			if existing, ok := resolveActionVarKey(st.args, key); ok {
-				canon = existing
-			}
-			if sa.Delete {
-				delete(st.args, canon)
-			} else {
-				st.args[canon] = val
-			}
-		case "action", "local", "per_action":
-			if canon, ok := resolveActionVarKey(st.actionVars, key); ok {
-				if sa.Delete {
-					st.actionVars[canon] = ""
-				} else {
-					if strings.EqualFold(st.actionVarKinds[canon], "list") || strings.EqualFold(sa.VarKind, "list") {
-						val = config.FormatBotList(config.ParseBotList(val))
-					}
-					st.actionVars[canon] = val
-				}
-			}
-		case "user", "user_persistent":
-			if e.store == nil {
-				return
-			}
-			if sa.Delete {
-				_ = e.store.DeleteUserVar(st.platform, st.userID, key)
-			} else {
-				_ = e.store.SetUserVar(st.platform, st.userID, key, sa.VarKind, val)
-			}
-		case "session", "global_ephemeral", "ephemeral":
-			if e.store == nil {
-				return
-			}
-			if sa.Delete {
-				_ = e.store.DeleteGlobalVar(key, true)
-			} else {
-				kind := sa.VarKind
-				if strings.TrimSpace(kind) == "" {
-					kind = declaredVarKind(cfg.Variables, "session", key)
-				}
-				_ = e.store.SetGlobalVar(key, kind, val, true)
-			}
-		default:
-			if e.store == nil {
-				return
-			}
-			if sa.Delete {
-				_ = e.store.DeleteGlobalVar(key, false)
-			} else {
-				kind := sa.VarKind
-				if strings.TrimSpace(kind) == "" {
-					kind = declaredVarKind(cfg.Variables, "global", key)
-				}
-				_ = e.store.SetGlobalVar(key, kind, val, false)
-			}
-		}
+		e.execSetVarSubAction(sa, st, stepStart)
 
 	case "inc_var":
-		key := strings.TrimSpace(e.interpolate(sa.Key, st))
-		delta := sa.Delta
-		if delta == 0 {
-			delta = 1
-		}
-		scope := strings.ToLower(strings.TrimSpace(sa.Scope))
-		switch scope {
-		case "action", "local", "per_action":
-			if canon, ok := resolveActionVarKey(st.actionVars, key); ok {
-				curVal, _ := strconv.ParseFloat(strings.TrimSpace(st.actionVars[canon]), 64)
-				newVal := curVal + delta
-				formatted := formatActionIncNumber(newVal, st.actionVarKinds[canon], delta)
-				st.actionVars[canon] = formatted
-				st.args[canon] = formatted
-			}
-		case "user", "user_persistent":
-			if e.store == nil {
-				return
-			}
-			if newVal, err := e.store.IncrementUserVar(st.platform, st.userID, key, delta); err == nil {
-				st.args[key] = strconv.FormatFloat(newVal, 'f', -1, 64)
-			}
-		case "session", "global_ephemeral", "ephemeral":
-			if e.store == nil {
-				return
-			}
-			if newVal, err := e.store.IncrementGlobalVar(key, delta, true); err == nil {
-				st.args[key] = strconv.FormatFloat(newVal, 'f', -1, 64)
-			}
-		default:
-			if e.store == nil {
-				return
-			}
-			if newVal, err := e.store.IncrementGlobalVar(key, delta, false); err == nil {
-				st.args[key] = strconv.FormatFloat(newVal, 'f', -1, 64)
-			}
-		}
+		e.execIncVarSubAction(sa, st, stepStart)
 
 	case "if_else":
 		lhs := e.interpolate(sa.LHS, st)
 		rhs := e.interpolate(sa.RHS, st)
+		matched := evalCondition(lhs, sa.Operator, rhs, sa.IsCaseInsensitive())
 		branch := sa.ElseSubActions
-		if evalCondition(lhs, sa.Operator, rhs, sa.IsCaseInsensitive()) {
+		branchLabel := "Else"
+		if matched {
 			branch = sa.ThenSubActions
+			branchLabel = "Then"
+		}
+		if st.traceEnabled() {
+			opDisp := sa.Operator
+			if strings.TrimSpace(opDisp) == "" {
+				opDisp = "eq"
+			}
+			detail := fmt.Sprintf("%q %s %q → %t (%s: %d step(s))",
+				truncateTraceDetail(lhs, 80), opDisp, truncateTraceDetail(rhs, 80), matched, branchLabel, len(branch))
+			st.recordStep(kind, "If / Else Condition", detail, StepStatusOK, time.Since(stepStart))
+			st.traceDepth++
+			defer func() { st.traceDepth-- }()
 		}
 		for _, child := range branch {
 			if ctx.Err() != nil || st.broken {
 				return
 			}
-			if child.Enabled {
-				e.executeSubAction(ctx, cfg, child, st)
+			if !child.Enabled {
+				if st.traceEnabled() {
+					st.recordStep(child.Kind, child.Kind, "Step is disabled", StepStatusSkipped, 0)
+				}
+				continue
 			}
+			e.executeSubAction(ctx, cfg, child, st)
 		}
 
 	case "break":
 		st.broken = true
+		st.recordStep(kind, "Stop Action (Break)", "Halted remaining steps", StepStatusBreak, time.Since(stepStart))
 
 	case "delay":
 		if sa.DelayMs > 0 {
@@ -501,9 +430,12 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			select {
 			case <-ctx.Done():
 				timer.Stop()
+				st.recordStep(kind, "Wait / Delay", fmt.Sprintf("Canceled during %d ms delay", sa.DelayMs), StepStatusWarning, time.Since(stepStart))
+				return
 			case <-timer.C:
 			}
 		}
+		st.recordStep(kind, "Wait / Delay", fmt.Sprintf("Waited %d ms", sa.DelayMs), StepStatusOK, time.Since(stepStart))
 
 	case "http_request":
 		e.execHTTPSubAction(ctx, sa, st)
@@ -511,30 +443,45 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 	case "run_action":
 		targetID := strings.TrimSpace(sa.TargetActionID)
 		if targetID == "" {
+			st.recordStep(kind, "Run Action", "Skipped: no target action specified", StepStatusWarning, time.Since(stepStart))
 			return
 		}
-		for _, candidate := range cfg.Actions {
-			if candidate.ID == targetID || strings.EqualFold(candidate.Name, targetID) {
-				childState := &execState{
-					ctx:              ctx,
-					args:             maps.Clone(st.args),
-					channelInfoCache: st.channelInfoCache,
-					platform:         st.platform,
-					userID:           st.userID,
-					channel:          st.channel,
-					replyID:          st.replyID,
-					depth:            st.depth + 1,
-					isTest:           st.isTest,
-				}
-				e.executeAction(ctx, cfg, candidate, childState)
-				maps.Copy(st.args, childState.args)
+		var found *config.BotActionDef
+		for i := range cfg.Actions {
+			if cfg.Actions[i].ID == targetID || strings.EqualFold(cfg.Actions[i].Name, targetID) {
+				found = &cfg.Actions[i]
 				break
 			}
 		}
+		if found == nil {
+			st.recordStep(kind, "Run Action", fmt.Sprintf("Warning: target action %q not found", targetID), StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		if !found.Enabled {
+			st.recordStep(kind, "Run Action", fmt.Sprintf("Skipped: target action %q is disabled", traceActionLabel(found.Name, found.ID)), StepStatusSkipped, time.Since(stepStart))
+			return
+		}
+		st.recordStep(kind, "Run Action", "Running "+traceActionLabel(found.Name, found.ID), StepStatusOK, time.Since(stepStart))
+		childState := &execState{
+			ctx:              ctx,
+			args:             maps.Clone(st.args),
+			channelInfoCache: st.channelInfoCache,
+			platform:         st.platform,
+			userID:           st.userID,
+			channel:          st.channel,
+			replyID:          st.replyID,
+			depth:            st.depth + 1,
+			isTest:           st.isTest,
+			trace:            st.trace,
+			traceDepth:       st.traceDepth + 1,
+		}
+		e.executeAction(ctx, cfg, *found, childState)
+		maps.Copy(st.args, childState.args)
 
 	case "foreach":
 		targetID := strings.TrimSpace(sa.TargetActionID)
 		if targetID == "" || st.depth >= maxActionDepth {
+			st.recordStep(kind, "For Each", "Skipped: missing target action or max depth reached", StepStatusWarning, time.Since(stepStart))
 			return
 		}
 		var targetAction *config.BotActionDef
@@ -545,14 +492,18 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			}
 		}
 		if targetAction == nil || !targetAction.Enabled {
+			st.recordStep(kind, "For Each", fmt.Sprintf("Skipped: target action %q unavailable or disabled", targetID), StepStatusWarning, time.Since(stepStart))
 			return
 		}
 		rawList := e.interpolate(sa.ListSource, st)
 		items := config.ParseBotList(rawList)
 		if len(items) == 0 {
+			st.recordStep(kind, "For Each", fmt.Sprintf("List %q is empty (0 iterations)", strings.TrimSpace(sa.ListSource)), StepStatusOK, time.Since(stepStart))
 			return
 		}
+		capped := false
 		if len(items) > maxForEachIterations {
+			capped = true
 			if e.bridge.Logf != nil {
 				e.bridge.Logf("For Each capped at %d items (list had %d items)", maxForEachIterations, len(items))
 			}
@@ -562,6 +513,12 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		if itemKey == "" {
 			itemKey = "item"
 		}
+		loopDetail := fmt.Sprintf("%d item(s) -> %s (%%%s%%)", len(items), traceActionLabel(targetAction.Name, targetAction.ID), itemKey)
+		if capped {
+			loopDetail += fmt.Sprintf(" [capped at %d]", maxForEachIterations)
+		}
+		st.recordStep(kind, "For Each", loopDetail, StepStatusOK, time.Since(stepStart))
+
 		totalStr := strconv.Itoa(len(items))
 		for i, elem := range items {
 			if ctx.Err() != nil || st.broken {
@@ -574,6 +531,10 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			childArgs[itemKey] = elem
 			childArgs["loopIndex"] = strconv.Itoa(i)
 			childArgs["loopCount"] = totalStr
+			if st.traceEnabled() {
+				st.traceDepth++
+				st.recordStep(kind, fmt.Sprintf("Iteration %d/%d", i+1, len(items)), fmt.Sprintf("%%%s%% = %q", itemKey, truncateTraceDetail(elem, 120)), StepStatusOK, 0)
+			}
 			childState := &execState{
 				ctx:              ctx,
 				args:             childArgs,
@@ -584,8 +545,13 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 				replyID:          st.replyID,
 				depth:            st.depth + 1,
 				isTest:           st.isTest,
+				trace:            st.trace,
+				traceDepth:       st.traceDepth + 1,
 			}
 			e.executeAction(ctx, cfg, *targetAction, childState)
+			if st.traceEnabled() {
+				st.traceDepth--
+			}
 			if childState.broken && sa.StopOnBreak {
 				break
 			}
@@ -601,28 +567,38 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		}
 
 	case "overlay_broadcast":
-		if e.bridge.OverlayBroadcast != nil {
-			payload := e.interpolate(sa.Payload, st)
-			e.bridge.OverlayBroadcast(sa.PluginUUID, sa.EventName, payload)
+		if e.bridge.OverlayBroadcast == nil {
+			st.recordStep(kind, "Overlay Event", "Warning: overlay broadcast bridge unavailable", StepStatusWarning, time.Since(stepStart))
+			return
 		}
+		payload := e.interpolate(sa.Payload, st)
+		e.bridge.OverlayBroadcast(sa.PluginUUID, sa.EventName, payload)
+		st.recordStep(kind, "Overlay Event", fmt.Sprintf("Event %q payload=%s", sa.EventName, truncateTraceDetail(payload, 180)), StepStatusOK, time.Since(stepStart))
 
 	case "obs":
 		e.execOBSSubAction(ctx, sa, st)
 
 	case "voice_subtitles":
 		if e.bridge.ControlVoiceSubtitles == nil {
+			st.recordStep(kind, "Voice Subtitles", "Warning: voice subtitles bridge unavailable", StepStatusWarning, time.Since(stepStart))
 			return
 		}
 		op := strings.ToLower(strings.TrimSpace(sa.Operation))
 		if op == "" {
 			op = "toggle"
 		}
-		if err := e.bridge.ControlVoiceSubtitles(op); err != nil && e.bridge.Logf != nil {
-			e.bridge.Logf("Voice subtitles sub-action (%s) failed: %v", op, err)
+		if err := e.bridge.ControlVoiceSubtitles(op); err != nil {
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("Voice subtitles sub-action (%s) failed: %v", op, err)
+			}
+			st.recordStep(kind, "Voice Subtitles", fmt.Sprintf("Op: %s — error: %v", op, err), StepStatusError, time.Since(stepStart))
+		} else {
+			st.recordStep(kind, "Voice Subtitles", "Op: "+op, StepStatusOK, time.Since(stepStart))
 		}
 
 	case "plugin_action":
 		if e.bridge.RunPluginAction == nil || strings.TrimSpace(sa.PluginUUID) == "" || strings.TrimSpace(sa.PluginActionID) == "" {
+			st.recordStep(kind, "Plugin Action", "Warning: plugin bridge unavailable or action ID missing", StepStatusWarning, time.Since(stepStart))
 			return
 		}
 		merged := make(map[string]any, len(st.args)+len(sa.Params))
@@ -655,13 +631,352 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 				}
 			}
 		}
-		if err == nil && !cont {
+		switch {
+		case err != nil:
+			st.recordStep(kind, "Plugin Action", fmt.Sprintf("%s — error: %v", sa.PluginActionID, err), StepStatusError, time.Since(stepStart))
+		case !cont:
 			st.broken = true
+			st.recordStep(kind, "Plugin Action", sa.PluginActionID+" (stopped chain)", StepStatusBreak, time.Since(stepStart))
+		default:
+			st.recordStep(kind, "Plugin Action", sa.PluginActionID, StepStatusOK, time.Since(stepStart))
 		}
 	}
 }
 
+func (e *Engine) readVarBeforeTrace(scope, key string, st *execState) (val, kind string, exists bool) {
+	switch scope {
+	case "arg":
+		if st.args == nil {
+			return "", "string", false
+		}
+		if canon, ok := resolveActionVarKey(st.args, key); ok {
+			return st.args[canon], "string", true
+		}
+		return "", "string", false
+	case "action":
+		if canon, ok := resolveActionVarKey(st.actionVars, key); ok {
+			return st.actionVars[canon], st.actionVarKinds[canon], true
+		}
+		return "", "", false
+	case "user":
+		if e.store == nil {
+			return "", "", false
+		}
+		if uv, ok := e.store.GetUserVar(st.platform, st.userID, key); ok {
+			return uv.Value, uv.Kind, true
+		}
+		return "", "", false
+	case "session":
+		if e.store == nil {
+			return "", "", false
+		}
+		if gv, ok := e.store.GetGlobalVar(key, true); ok {
+			return gv.Value, gv.Kind, true
+		}
+		return "", "", false
+	default:
+		if e.store == nil {
+			return "", "", false
+		}
+		if gv, ok := e.store.GetGlobalVar(key, false); ok {
+			return gv.Value, gv.Kind, true
+		}
+		return "", "", false
+	}
+}
+
+func (e *Engine) execSetVarSubAction(sa config.BotSubActionDef, st *execState, stepStart time.Time) {
+	key := strings.TrimSpace(e.interpolate(sa.Key, st))
+	mode := strings.ToLower(strings.TrimSpace(sa.ValueMode))
+	scope := strings.ToLower(strings.TrimSpace(sa.Scope))
+	scopeLbl := traceScopeLabel(scope)
+
+	if key == "" {
+		st.recordStep("set_var", "Set Variable", "Skipped: variable key is empty", StepStatusWarning, time.Since(stepStart))
+		return
+	}
+
+	beforeVal, beforeKind, beforeExists := e.readVarBeforeTrace(scopeLbl, key, st)
+	effKind := strings.TrimSpace(sa.VarKind)
+	if effKind == "" {
+		effKind = beforeKind
+	}
+
+	if !sa.Delete && isListSetVarMode(mode) {
+		item := ""
+		if mode != "list_clear" {
+			item = strings.TrimSpace(e.interpolate(sa.Value, st))
+		}
+		ci := sa.IsCaseInsensitive()
+		var afterVal string
+		var err error
+		switch scopeLbl {
+		case "arg":
+			if st.args == nil {
+				st.args = make(map[string]string)
+			}
+			canon := key
+			if existing, ok := resolveActionVarKey(st.args, key); ok {
+				canon = existing
+			}
+			next := mutateListItems(config.ParseBotList(st.args[canon]), mode, item, ci)
+			afterVal = config.FormatBotList(next)
+			st.args[canon] = afterVal
+		case "action":
+			canon, ok := resolveActionVarKey(st.actionVars, key)
+			if !ok {
+				st.recordStep("set_var", "Set Variable", fmt.Sprintf("Skipped: per-action variable %q is not declared", key), StepStatusWarning, time.Since(stepStart))
+				return
+			}
+			next := mutateListItems(config.ParseBotList(st.actionVars[canon]), mode, item, ci)
+			afterVal = config.FormatBotList(next)
+			st.actionVars[canon] = afterVal
+			st.actionVarKinds[canon] = "list"
+		case "user":
+			if e.store == nil {
+				st.recordStep("set_var", "Set Variable", "Warning: variable store unavailable", StepStatusWarning, time.Since(stepStart))
+				return
+			}
+			var next []string
+			next, err = e.store.MutateUserListVar(st.platform, st.userID, key, mode, item, ci)
+			afterVal = config.FormatBotList(next)
+		case "session":
+			if e.store == nil {
+				st.recordStep("set_var", "Set Variable", "Warning: variable store unavailable", StepStatusWarning, time.Since(stepStart))
+				return
+			}
+			var next []string
+			next, err = e.store.MutateGlobalListVar(key, mode, item, ci, true)
+			afterVal = config.FormatBotList(next)
+		default:
+			if e.store == nil {
+				st.recordStep("set_var", "Set Variable", "Warning: variable store unavailable", StepStatusWarning, time.Since(stepStart))
+				return
+			}
+			var next []string
+			next, err = e.store.MutateGlobalListVar(key, mode, item, ci, false)
+			afterVal = config.FormatBotList(next)
+		}
+		if err != nil {
+			st.recordStep("set_var", "Set Variable", fmt.Sprintf("%s.%s (%s) — error: %v", scopeLbl, key, mode, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		st.recordVarChange(scopeLbl, key, "list", beforeVal, afterVal, false)
+		detail := fmt.Sprintf("%s.%s (%s %q) → %s", scopeLbl, key, mode, truncateTraceDetail(item, 80), truncateTraceDetail(afterVal, 140))
+		if mode == "list_clear" {
+			detail = fmt.Sprintf("%s.%s (list_clear) → []", scopeLbl, key)
+		}
+		st.recordStep("set_var", "Set Variable", detail, StepStatusOK, time.Since(stepStart))
+		return
+	}
+
+	var val string
+	if !sa.Delete {
+		var ok bool
+		val, ok = e.evaluateSetVarValue(sa, st)
+		if !ok {
+			st.recordStep("set_var", "Set Variable", fmt.Sprintf("%s.%s unchanged (%s did not match or was invalid)", scopeLbl, key, mode), StepStatusWarning, time.Since(stepStart))
+			return
+		}
+	}
+
+	var err error
+	afterVal := val
+	switch scopeLbl {
+	case "arg":
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		canon := key
+		if existing, ok := resolveActionVarKey(st.args, key); ok {
+			canon = existing
+		}
+		if sa.Delete {
+			delete(st.args, canon)
+			afterVal = ""
+		} else {
+			st.args[canon] = val
+		}
+		effKind = "string"
+	case "action":
+		canon, ok := resolveActionVarKey(st.actionVars, key)
+		if !ok {
+			st.recordStep("set_var", "Set Variable", fmt.Sprintf("Skipped: per-action variable %q is not declared", key), StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		if sa.Delete {
+			st.actionVars[canon] = ""
+			afterVal = ""
+		} else {
+			if strings.EqualFold(st.actionVarKinds[canon], "list") || strings.EqualFold(sa.VarKind, "list") {
+				val = config.FormatBotList(config.ParseBotList(val))
+				effKind = "list"
+			} else if effKind == "" {
+				effKind = st.actionVarKinds[canon]
+			}
+			st.actionVars[canon] = val
+			afterVal = val
+		}
+	case "user":
+		if e.store == nil {
+			st.recordStep("set_var", "Set Variable", "Warning: variable store unavailable", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		if sa.Delete {
+			err = e.store.DeleteUserVar(st.platform, st.userID, key)
+			afterVal = ""
+		} else {
+			err = e.store.SetUserVar(st.platform, st.userID, key, sa.VarKind, val)
+			if uv, ok := e.store.GetUserVar(st.platform, st.userID, key); ok {
+				afterVal = uv.Value
+				effKind = uv.Kind
+			}
+		}
+	case "session":
+		if e.store == nil {
+			st.recordStep("set_var", "Set Variable", "Warning: variable store unavailable", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		if sa.Delete {
+			err = e.store.DeleteGlobalVar(key, true)
+			afterVal = ""
+		} else {
+			kind := sa.VarKind
+			if strings.TrimSpace(kind) == "" {
+				kind = declaredVarKind(e.currentBotConfig().Variables, "session", key)
+			}
+			err = e.store.SetGlobalVar(key, kind, val, true)
+			if gv, ok := e.store.GetGlobalVar(key, true); ok {
+				afterVal = gv.Value
+				effKind = gv.Kind
+			}
+		}
+	default:
+		if e.store == nil {
+			st.recordStep("set_var", "Set Variable", "Warning: variable store unavailable", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		if sa.Delete {
+			err = e.store.DeleteGlobalVar(key, false)
+			afterVal = ""
+		} else {
+			kind := sa.VarKind
+			if strings.TrimSpace(kind) == "" {
+				kind = declaredVarKind(e.currentBotConfig().Variables, "global", key)
+			}
+			err = e.store.SetGlobalVar(key, kind, val, false)
+			if gv, ok := e.store.GetGlobalVar(key, false); ok {
+				afterVal = gv.Value
+				effKind = gv.Kind
+			}
+		}
+	}
+
+	if err != nil {
+		st.recordStep("set_var", "Set Variable", fmt.Sprintf("%s.%s — error: %v", scopeLbl, key, err), StepStatusError, time.Since(stepStart))
+		return
+	}
+	if effKind == "" {
+		effKind = "string"
+	}
+	if sa.Delete {
+		if beforeExists {
+			st.recordVarChange(scopeLbl, key, effKind, beforeVal, "", true)
+		}
+		st.recordStep("set_var", "Set Variable", fmt.Sprintf("Deleted %s.%s", scopeLbl, key), StepStatusOK, time.Since(stepStart))
+		return
+	}
+	st.recordVarChange(scopeLbl, key, effKind, beforeVal, afterVal, false)
+	st.recordStep("set_var", "Set Variable", fmt.Sprintf("%s.%s = %q", scopeLbl, key, truncateTraceDetail(afterVal, 160)), StepStatusOK, time.Since(stepStart))
+}
+
+func (e *Engine) execIncVarSubAction(sa config.BotSubActionDef, st *execState, stepStart time.Time) {
+	key := strings.TrimSpace(e.interpolate(sa.Key, st))
+	delta := sa.Delta
+	if delta == 0 {
+		delta = 1
+	}
+	scopeLbl := traceScopeLabel(sa.Scope)
+	if key == "" {
+		st.recordStep("inc_var", "Increment Variable", "Skipped: variable key is empty", StepStatusWarning, time.Since(stepStart))
+		return
+	}
+
+	beforeVal, beforeKind, _ := e.readVarBeforeTrace(scopeLbl, key, st)
+	var afterVal string
+	var err error
+	effKind := beforeKind
+
+	switch scopeLbl {
+	case "action":
+		canon, ok := resolveActionVarKey(st.actionVars, key)
+		if !ok {
+			st.recordStep("inc_var", "Increment Variable", fmt.Sprintf("Skipped: per-action variable %q is not declared", key), StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		curVal, _ := strconv.ParseFloat(strings.TrimSpace(st.actionVars[canon]), 64)
+		newVal := curVal + delta
+		afterVal = formatActionIncNumber(newVal, st.actionVarKinds[canon], delta)
+		st.actionVars[canon] = afterVal
+		st.args[canon] = afterVal
+		effKind = st.actionVarKinds[canon]
+	case "user":
+		if e.store == nil {
+			st.recordStep("inc_var", "Increment Variable", "Warning: variable store unavailable", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		var newVal float64
+		if newVal, err = e.store.IncrementUserVar(st.platform, st.userID, key, delta); err == nil {
+			afterVal = strconv.FormatFloat(newVal, 'f', -1, 64)
+			st.args[key] = afterVal
+			if uv, ok := e.store.GetUserVar(st.platform, st.userID, key); ok {
+				afterVal = uv.Value
+				effKind = uv.Kind
+			}
+		}
+	case "session":
+		if e.store == nil {
+			st.recordStep("inc_var", "Increment Variable", "Warning: variable store unavailable", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		var newVal float64
+		if newVal, err = e.store.IncrementGlobalVar(key, delta, true); err == nil {
+			afterVal = strconv.FormatFloat(newVal, 'f', -1, 64)
+			st.args[key] = afterVal
+			if gv, ok := e.store.GetGlobalVar(key, true); ok {
+				afterVal = gv.Value
+				effKind = gv.Kind
+			}
+		}
+	default:
+		if e.store == nil {
+			st.recordStep("inc_var", "Increment Variable", "Warning: variable store unavailable", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		var newVal float64
+		if newVal, err = e.store.IncrementGlobalVar(key, delta, false); err == nil {
+			afterVal = strconv.FormatFloat(newVal, 'f', -1, 64)
+			st.args[key] = afterVal
+			if gv, ok := e.store.GetGlobalVar(key, false); ok {
+				afterVal = gv.Value
+				effKind = gv.Kind
+			}
+		}
+	}
+
+	if err != nil {
+		st.recordStep("inc_var", "Increment Variable", fmt.Sprintf("%s.%s += %g — error: %v", scopeLbl, key, delta, err), StepStatusError, time.Since(stepStart))
+		return
+	}
+	if effKind == "" {
+		effKind = "int"
+	}
+	st.recordVarChange(scopeLbl, key, effKind, beforeVal, afterVal, false)
+	st.recordStep("inc_var", "Increment Variable", fmt.Sprintf("%s.%s += %g (%q → %q)", scopeLbl, key, delta, beforeVal, afterVal), StepStatusOK, time.Since(stepStart))
+}
+
 func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActionDef, st *execState) {
+	stepStart := time.Now()
 	fail := func(msg string) {
 		if st.args == nil {
 			st.args = make(map[string]string)
@@ -671,6 +986,7 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		if e.bridge.Logf != nil {
 			e.bridge.Logf("Platform action failed (stopping action): %s", msg)
 		}
+		st.recordStep("platform_action", "Platform Action", "Error: "+msg, StepStatusError, time.Since(stepStart))
 	}
 
 	if e.bridge.PlatformAction == nil {
@@ -724,6 +1040,7 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		}
 		if target == "" {
 			clearLookup()
+			st.recordStep("platform_action", "Platform Action (Lookup User)", "Skipped: target username is empty (lookupExists=false)", StepStatusWarning, time.Since(stepStart))
 			return
 		}
 		res, err := e.bridge.PlatformAction(ctx, PlatformActionRequest{
@@ -737,6 +1054,7 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			if e.bridge.Logf != nil {
 				e.bridge.Logf("Platform lookup_user failed: %v", err)
 			}
+			st.recordStep("platform_action", "Platform Action (Lookup User)", fmt.Sprintf("[%s] %q — error: %v", plat, target, err), StepStatusError, time.Since(stepStart))
 			return
 		}
 		delete(st.args, "platformActionError")
@@ -749,6 +1067,7 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		}
 		st.args["lookupDisplayName"] = disp
 		st.args["lookupUserId"] = res.ResolvedID
+		st.recordStep("platform_action", "Platform Action (Lookup User)", fmt.Sprintf("[%s] %q → exists=%t (%s)", plat, target, exists, disp), StepStatusOK, time.Since(stepStart))
 		return
 	}
 
@@ -786,10 +1105,12 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 	if res.ClipURL != "" {
 		st.args["clipUrl"] = res.ClipURL
 		if saveKey := strings.TrimSpace(sa.SaveVar); saveKey != "" {
+			beforeVal, _, _ := e.readVarBeforeTrace("session", saveKey, st)
 			st.args[saveKey] = res.ClipURL
 			if e.store != nil {
 				_ = e.store.SetGlobalVar(saveKey, "string", res.ClipURL, true)
 			}
+			st.recordVarChange("session", saveKey, "string", beforeVal, res.ClipURL, false)
 		}
 	}
 	if res.ResolvedUser != "" {
@@ -798,11 +1119,30 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 	if res.ResolvedID != "" {
 		st.args["shoutoutUserId"] = res.ResolvedID
 	}
+
+	detail := fmt.Sprintf("[%s] %s", plat, op)
+	switch op {
+	case "shoutout":
+		detail = fmt.Sprintf("[%s] Shoutout → %s", plat, target)
+	case "create_clip":
+		if res.ClipURL != "" {
+			detail = fmt.Sprintf("[%s] Clip created: %s", plat, res.ClipURL)
+		} else {
+			detail = fmt.Sprintf("[%s] Clip created", plat)
+		}
+	case "stream_marker":
+		detail = fmt.Sprintf("[%s] Stream marker %q", plat, text)
+	case "update_channel_info":
+		detail = fmt.Sprintf("[%s] Updated channel info (title=%q category=%q)", plat, text, category)
+	}
+	st.recordStep("platform_action", "Platform Action", detail, StepStatusOK, time.Since(stepStart))
 }
 
 func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDef, st *execState) {
+	stepStart := time.Now()
 	rawURL := strings.TrimSpace(e.interpolate(sa.URL, st))
 	if !strings.HasPrefix(strings.ToLower(rawURL), "http://") && !strings.HasPrefix(strings.ToLower(rawURL), "https://") {
+		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("Skipped: invalid or empty URL %q", rawURL), StepStatusWarning, time.Since(stepStart))
 		return
 	}
 	method := strings.ToUpper(strings.TrimSpace(sa.Method))
@@ -817,6 +1157,7 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, rawURL, bodyReader)
 	if err != nil {
+		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("%s %s — build error: %v", method, rawURL, err), StepStatusError, time.Since(stepStart))
 		return
 	}
 	for hk, hv := range sa.Headers {
@@ -828,6 +1169,7 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("%s %s — error: %v", method, rawURL, err), StepStatusError, time.Since(stepStart))
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -836,19 +1178,32 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	st.args["httpStatus"] = strconv.Itoa(resp.StatusCode)
 	st.args["httpResponse"] = respText
 	if key := strings.TrimSpace(sa.SaveVar); key != "" {
+		beforeVal, _, _ := e.readVarBeforeTrace("session", key, st)
 		st.args[key] = respText
 		if e.store != nil {
 			_ = e.store.SetGlobalVar(key, "string", respText, true)
 		}
+		st.recordVarChange("session", key, "string", beforeVal, respText, false)
 	}
+	detail := fmt.Sprintf("%s %s → HTTP %d (%d bytes)", method, rawURL, resp.StatusCode, len(raw))
+	if respText != "" {
+		detail += ": " + truncateTraceDetail(respText, 120)
+	}
+	status := StepStatusOK
+	if resp.StatusCode >= 400 {
+		status = StepStatusWarning
+	}
+	st.recordStep("http_request", "HTTP Request", detail, status, time.Since(stepStart))
 }
 
 func (e *Engine) execOBSSubAction(ctx context.Context, sa config.BotSubActionDef, st *execState) {
+	stepStart := time.Now()
 	op := strings.ToLower(strings.TrimSpace(sa.OBSOperation))
 	if e.obs == nil || !e.obs.IsConnected() {
 		if e.bridge.Logf != nil {
 			e.bridge.Logf("OBS sub-action %q skipped: OBS is not connected", op)
 		}
+		st.recordStep("obs", "Control OBS", fmt.Sprintf("Skipped (%s): OBS is not connected", op), StepStatusWarning, time.Since(stepStart))
 		return
 	}
 	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -964,9 +1319,29 @@ func (e *Engine) execOBSSubAction(ctx context.Context, sa config.BotSubActionDef
 			}
 		}
 	}
-	if err != nil && e.bridge.Logf != nil {
-		e.bridge.Logf("OBS sub-action %q failed: %v", op, err)
+	var parts []string
+	parts = append(parts, op)
+	if scene != "" {
+		parts = append(parts, "scene="+scene)
 	}
+	if source != "" {
+		parts = append(parts, "source="+source)
+	}
+	if input != "" {
+		parts = append(parts, "input="+input)
+	}
+	if filter != "" {
+		parts = append(parts, "filter="+filter)
+	}
+	detail := strings.Join(parts, " • ")
+	if err != nil {
+		if e.bridge.Logf != nil {
+			e.bridge.Logf("OBS sub-action %q failed: %v", op, err)
+		}
+		st.recordStep("obs", "Control OBS", fmt.Sprintf("%s — error: %v", detail, err), StepStatusError, time.Since(stepStart))
+		return
+	}
+	st.recordStep("obs", "Control OBS", detail, StepStatusOK, time.Since(stepStart))
 }
 
 func transformFieldsFromConfig(t *config.BotOBSTransform) map[string]any {

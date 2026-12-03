@@ -75,6 +75,10 @@ type BotTabView struct {
 	selectedActionID      string
 	expandedActions       map[string]bool
 	collapsedActionGroups map[string]bool
+	varEditMu             sync.Mutex
+	expandedVars          map[string]bool
+	dirtyVarKeys          map[string]bool
+	testRunWg             sync.WaitGroup
 
 	// OBS tab controls exposed for tests and programmatic updates.
 	obsEnabledCheck  *widget.Check
@@ -100,6 +104,8 @@ func NewBotTabView(w fyne.Window, sess *app.Session, onStatus func(string)) *Bot
 		onStatus:              onStatus,
 		expandedActions:       make(map[string]bool),
 		collapsedActionGroups: make(map[string]bool),
+		expandedVars:          make(map[string]bool),
+		dirtyVarKeys:          make(map[string]bool),
 	}
 }
 
@@ -210,7 +216,7 @@ func (v *BotTabView) scheduleQueuesAndVarsRefresh() {
 	}
 	fyne.Do(func() {
 		v.varsRefreshPending.Store(false)
-		if v.varsBox == nil || !v.queuesTabActive.Load() {
+		if v.varsBox == nil || !v.queuesTabActive.Load() || v.hasDirtyVars() {
 			return
 		}
 		v.refreshQueuesAndVars(v.currentConfig().Bot)
@@ -1572,7 +1578,10 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	if len(a.Variables) > 0 {
 		varBadges := make([]string, 0, len(a.Variables))
 		for _, av := range a.Variables {
-			varBadges = append(varBadges, fmt.Sprintf("%%action.%s%% (%s=%q)", av.Name, av.Kind, av.DefaultValue))
+			avCopy := av
+			avCopy.Scope = "action"
+			effKind, _ := effectiveDeclaredVarKind(avCopy, nil)
+			varBadges = append(varBadges, fmt.Sprintf("%%action.%s%% (%s=%s)", av.Name, effKind, formatBotVarCardValue(effKind, av.DefaultValue)))
 		}
 		varLbl := widget.NewLabel("Action Vars: " + strings.Join(varBadges, ", "))
 		varLbl.Wrapping = fyne.TextWrapWord
@@ -2010,6 +2019,12 @@ func (v *BotTabView) openActionDialog(idx int) {
 	varDefEntry := widget.NewEntry()
 	varDefEntry.SetPlaceHolder("default value")
 	actionVarsBox := container.NewVBox()
+	type actionVarRename struct {
+		oldName string
+		newName string
+		newKind string
+	}
+	var pendingActionVarRenames []actionVarRename
 
 	var refreshActionVars func()
 	refreshActionVars = func() {
@@ -2023,15 +2038,38 @@ func (v *BotTabView) openActionDialog(idx int) {
 		rows := make([]fyne.CanvasObject, 0, len(curVars))
 		for i, av := range curVars {
 			vIdx := i
+			avCopy := av
+			avCopy.Scope = "action"
+			effKind, _ := effectiveDeclaredVarKind(avCopy, nil)
+			editVarBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+				if vIdx >= len(curVars) {
+					return
+				}
+				oldName := strings.TrimSpace(curVars[vIdx].Name)
+				oldKind := curVars[vIdx].Kind
+				openEditActionVarDialog(v.window, curVars, vIdx, func(updated config.BotVariableDef) {
+					curVars[vIdx] = updated
+					if oldName != updated.Name || !strings.EqualFold(oldKind, updated.Kind) {
+						pendingActionVarRenames = append(pendingActionVarRenames, actionVarRename{
+							oldName: oldName,
+							newName: updated.Name,
+							newKind: updated.Kind,
+						})
+					}
+					refreshActionVars()
+				})
+			})
+			editVarBtn.Importance = widget.LowImportance
 			rmBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
 				if vIdx < len(curVars) {
 					curVars = slices.Delete(curVars, vIdx, vIdx+1)
 					refreshActionVars()
 				}
 			})
-			lbl := widget.NewLabel(fmt.Sprintf("%%action.%s%% (%s) • default = %q", av.Name, botOptionLabel(botVarKindOptions, av.Kind), av.DefaultValue))
+			rmBtn.Importance = widget.LowImportance
+			lbl := widget.NewLabel(fmt.Sprintf("%%action.%s%% (%s) • default = %s", av.Name, botOptionLabel(botVarKindOptions, effKind), formatBotVarCardValue(effKind, av.DefaultValue)))
 			lbl.Wrapping = fyne.TextWrapWord
-			rows = append(rows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, container.NewVBox(rmBtn)), lbl))
+			rows = append(rows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, container.NewHBox(editVarBtn, rmBtn)), lbl))
 		}
 		actionVarsBox.Objects = rows
 		actionVarsBox.Refresh()
@@ -2044,11 +2082,15 @@ func (v *BotTabView) openActionDialog(idx int) {
 			return
 		}
 		kind := botOptionKey(botVarKindOptions, varKindSel.Selected)
+		defVal := varDefEntry.Text
+		if kind == "list" {
+			defVal = config.FormatBotList(config.ParseBotList(defVal))
+		}
 		nv := config.BotVariableDef{
 			Name:         name,
 			Scope:        "action",
 			Kind:         kind,
-			DefaultValue: varDefEntry.Text,
+			DefaultValue: defVal,
 		}
 		replaced := false
 		for i := range curVars {
@@ -2149,6 +2191,10 @@ func (v *BotTabView) openActionDialog(idx int) {
 			cur.QueueID = qID
 		}
 		cur.Variables = curVars
+		refactoredRefs := 0
+		for _, rn := range pendingActionVarRenames {
+			refactoredRefs += config.RefactorActionVariableUsages(&cur, rn.oldName, rn.newName, rn.newKind)
+		}
 		if len(curTestArgs) == 0 {
 			cur.TestArgs = nil
 		} else {
@@ -2167,6 +2213,9 @@ func (v *BotTabView) openActionDialog(idx int) {
 				b.Actions = append(b.Actions, cur)
 			}
 		})
+		if refactoredRefs > 0 {
+			v.reportStatus(fmt.Sprintf("✓ Saved action %q (updated %d per-action variable reference(s)).", cur.Name, refactoredRefs))
+		}
 	}, v.window)
 }
 
@@ -3372,7 +3421,6 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 
 	st := v.botStore()
 	if v.varsBox != nil {
-		var declaredCards []fyne.CanvasObject
 		var rows []fyne.CanvasObject
 		declaredGlobal := make(map[string]struct{})
 		declaredSession := make(map[string]struct{})
@@ -3394,142 +3442,29 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 			if name == "" {
 				continue
 			}
-			isSession := strings.EqualFold(dv.Scope, "session")
-			tokenPrefix := "%global."
-			if isSession {
-				tokenPrefix = "%session."
+			if strings.EqualFold(dv.Scope, "session") {
 				declaredSession[strings.ToLower(name)] = struct{}{}
 			} else {
 				declaredGlobal[strings.ToLower(name)] = struct{}{}
 			}
-			effKind, liveVal := effectiveDeclaredVarKind(dv, st)
-			kindLbl := botOptionLabel(botVarKindOptions, effKind)
-			scopeText, scopeTone := "Global", badgeSky
-			if isSession {
-				scopeText, scopeTone = "Session", badgeAmber
-			}
-			varToken := canvas.NewText(fmt.Sprintf("%s%s%%", tokenPrefix, name), colorChromeWhite)
-			varToken.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
-			varToken.TextSize = 13
-			tokenPillBg := canvas.NewRectangle(colorInputWell)
-			tokenPillBg.CornerRadius = 6
-			tokenPillBg.StrokeColor = colorRowBorder
-			tokenPillBg.StrokeWidth = 1
-			tokenPill := container.NewStack(tokenPillBg, newPaddingBox(6, 2, 6, 2, varToken))
-
-			currDisplay := formatBotVarCardValue(effKind, liveVal)
-			defDisplay := formatBotVarCardValue(effKind, dv.DefaultValue)
-			varInfoLbl := widget.NewLabel(fmt.Sprintf("%s  •  Current: %s  •  Default: %s", kindLbl, currDisplay, defDisplay))
-			varInfoLbl.Wrapping = fyne.TextWrapWord
-			varInfoRow := container.NewThemeOverride(varInfoLbl, &subtleTextTheme{})
-
-			varName := name
-			varScope := dv.Scope
-			token := fmt.Sprintf("%s%s%%", tokenPrefix, name)
-			scopeLabel := scopeText
-			currPreview := truncateConfirmPreview(currDisplay, 120)
-			defPreview := truncateConfirmPreview(defDisplay, 120)
-			resetBtn := widget.NewButton("Reset", func() {
-				v.confirmDestructiveAction(
-					fmt.Sprintf("Reset %s Variable", scopeLabel),
-					fmt.Sprintf("Reset %s back to its default value?\n\nCurrent: %s\nDefault: %s", token, currPreview, defPreview),
-					"Reset",
-					func() {
-						if v.session != nil && v.session.BotEngine() != nil {
-							_ = v.session.BotEngine().ResetDeclaredVar(varScope, varName)
-							v.Refresh()
-							v.reportStatus(fmt.Sprintf("✓ Reset %s to default.", token))
-						}
-					},
-				)
-			})
-			if liveVal == dv.DefaultValue {
-				resetBtn.Disable()
-			}
-			rmBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-				v.confirmDestructiveAction(
-					fmt.Sprintf("Delete %s Variable", scopeLabel),
-					fmt.Sprintf("Permanently delete %s and its stored value?\n\nCurrent: %s\n\nActions referencing this token will evaluate to empty.", token, currPreview),
-					"Delete",
-					func() {
-						_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-							cfg.Variables = slices.DeleteFunc(cfg.Variables, func(item config.BotVariableDef) bool {
-								return strings.EqualFold(item.Scope, varScope) && strings.EqualFold(item.Name, varName)
-							})
-						})
-						if st != nil {
-							_ = st.DeleteGlobalVar(varName, isSession)
-						}
-						v.Refresh()
-						v.reportStatus(fmt.Sprintf("✓ Deleted %s variable %q.", strings.ToLower(scopeLabel), varName))
-					},
-				)
-			})
-			rmBtn.Importance = widget.LowImportance
-			top := container.NewHBox(NewBadgePill(scopeText, scopeTone), container.NewCenter(tokenPill), layout.NewSpacer(), resetBtn, newPaddingBox(8, 0, 0, 0, rmBtn))
-			declaredCards = append(declaredCards, newPaddingBox(3, 2, 3, 2, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, varInfoRow)))))
-		}
-		if len(declaredCards) > 0 {
-			rows = append(rows, container.NewGridWithColumns(2, declaredCards...))
+			rows = append(rows, v.buildDeclaredVarCard(b, dv, st))
 		}
 
 		if st != nil {
 			for _, ephem := range []bool{false, true} {
-				scopeLbl := botOptionLabel(botVarScopeOptions, "global_persistent")
 				seenMap := declaredGlobal
 				if ephem {
-					scopeLbl = botOptionLabel(botVarScopeOptions, "session")
 					seenMap = declaredSession
 				}
 				for _, ve := range st.ListGlobalVars(ephem) {
 					if _, declared := seenMap[strings.ToLower(ve.Key)]; declared {
 						continue
 					}
-					key := ve.Key
-					isE := ephem
-					runtimeScopeLabel := scopeLbl
-					runtimePreview := truncateConfirmPreview(formatBotVarCardValue(ve.Kind, ve.Value), 120)
-					rm := widget.NewButton("", func() {
-						v.confirmDestructiveAction(
-							"Delete Runtime Variable",
-							fmt.Sprintf("Permanently delete runtime %s variable %q?\n\nCurrent: %s", runtimeScopeLabel, key, runtimePreview),
-							"Delete",
-							func() {
-								_ = st.DeleteGlobalVar(key, isE)
-								v.Refresh()
-								v.reportStatus(fmt.Sprintf("✓ Deleted runtime variable %q.", key))
-							},
-						)
-					})
-					rm.SetIcon(theme.DeleteIcon())
-					rows = append(rows, container.NewHBox(
-						widget.NewLabel(fmt.Sprintf("[%s • Runtime] %s (%s) = %q", scopeLbl, ve.Key, botOptionLabel(botVarKindOptions, ve.Kind), ve.Value)),
-						layout.NewSpacer(),
-						rm,
-					))
+					rows = append(rows, v.buildRuntimeVarCard(ve, ephem, st))
 				}
 			}
 			for _, uv := range st.ListUserVars("", "") {
-				plat, uid, key := uv.Platform, uv.UserID, uv.Key
-				userValPreview := truncateConfirmPreview(formatBotVarCardValue(uv.Kind, uv.Value), 120)
-				rm := widget.NewButton("", func() {
-					v.confirmDestructiveAction(
-						"Delete User Variable",
-						fmt.Sprintf("Permanently delete user variable %q for %s/%s?\n\nCurrent: %s", key, plat, uid, userValPreview),
-						"Delete",
-						func() {
-							_ = st.DeleteUserVar(plat, uid, key)
-							v.Refresh()
-							v.reportStatus(fmt.Sprintf("✓ Deleted user variable %q.", key))
-						},
-					)
-				})
-				rm.SetIcon(theme.DeleteIcon())
-				rows = append(rows, container.NewHBox(
-					widget.NewLabel(fmt.Sprintf("[user:%s/%s] %s (%s) = %q", uv.Platform, uv.UserID, uv.Key, uv.Kind, uv.Value)),
-					layout.NewSpacer(),
-					rm,
-				))
+				rows = append(rows, v.buildUserVarCard(uv, st))
 			}
 		}
 
@@ -3723,6 +3658,7 @@ func buildActionTestRunArgs(act *config.BotActionDef) map[string]string {
 		"platform":    "twitch",
 		"user":        "tester",
 		"displayName": "tester",
+		"userId":      "test-user-1",
 		"message":     "test run",
 		"arg0":        "test",
 		"targetUser":  "test",
@@ -3750,31 +3686,6 @@ func buildActionTestRunArgs(act *config.BotActionDef) map[string]string {
 		args["displayName"] = args["user"]
 	}
 	return args
-}
-
-func (v *BotTabView) runSelectedActionTest() {
-	if v.selectedActionID == "" {
-		v.reportStatus("Select an action first.")
-		return
-	}
-	if v.session == nil || v.session.BotEngine() == nil {
-		v.reportStatus("Bot engine unavailable")
-		return
-	}
-	cfg := v.currentConfig().Bot
-	var selectedAction *config.BotActionDef
-	for i := range cfg.Actions {
-		if cfg.Actions[i].ID == v.selectedActionID {
-			selectedAction = &cfg.Actions[i]
-			break
-		}
-	}
-	args := buildActionTestRunArgs(selectedAction)
-	if err := v.session.BotEngine().RunActionByID(v.selectedActionID, args, false); err != nil {
-		v.reportStatus("Test Run failed: " + err.Error())
-		return
-	}
-	v.reportStatus("✓ Executed Test Run: " + v.actionName(cfg, v.selectedActionID))
 }
 
 func (v *BotTabView) syncOBSFieldsFromConfig(b config.BotAutomationConfig) {

@@ -99,7 +99,7 @@
             <h3>Foldable Action Groups &amp; Test Run Variables</h3>
             <ul>
               <li><strong>Foldable Action Groups (<code>Group</code>):</strong> Keep large setups tidy by assigning a <strong>Group</strong> inside <strong>New / Edit Bot Action</strong> (existing group names autocomplete automatically). When any Action has a group, the Actions page organizes them into collapsible group folders (and <strong>Expand All</strong> / <strong>Collapse All</strong> expand or fold both groups and steps), while action dropdowns sort grouped entries cleanly as <code>Group / Action Name</code>. Groups are purely visual/organizational—they do not change variable scoping.</li>
-              <li><strong>Test Run Variables (<code>Test Run</code> Only):</strong> Add sample inputs under <strong>Test Run Variables</strong> inside <strong>Edit Bot Action</strong> (such as <code>%arg0% = "@PixelKnight"</code> or <code>%user% = "Mod_Alex"</code>) to simulate chat commands and alerts when clicking <strong>Test Run</strong>. These values are ignored during real live triggers. If you set <code>%arg0%</code> without overriding <code>%targetUser%</code>, TownCrier automatically strips any leading <code>@</code> into <code>%targetUser%</code>—matching live chat command parsing.</li>
+              <li><strong>Test Run Variables &amp; Execution Results (<code>Test Run</code>):</strong> Add sample inputs under <strong>Test Run Variables</strong> inside <strong>Edit Bot Action</strong> (such as <code>%arg0% = "@PixelKnight"</code> or <code>%user% = "Mod_Alex"</code>) to simulate chat commands and alerts when clicking <strong>Test Run</strong>. These values are ignored during real live triggers. If you set <code>%arg0%</code> without overriding <code>%targetUser%</code>, TownCrier automatically strips any leading <code>@</code> into <code>%targetUser%</code>—matching live chat command parsing. Clicking <strong>Test Run</strong> executes the real sub-action steps with those test variables and opens the <strong>Test Run Results</strong> dialog, showing live running/Cancel status, overall duration badges, an indented step-by-step trace (resolved speech/chat text, condition evaluations, HTTP responses, timings, warnings, and errors), <code>before &rarr; after</code> variable changes, a collapsible <strong>Test Variables Used</strong> section, and a <strong>Run Again</strong> button.</li>
             </ul>
 
             <h3>Execution Queues, Helper Actions &amp; Argument Flow</h3>
@@ -115,7 +115,11 @@
             </figure>
             <figure class="media-card">
               <img src="screenshots/bot-action-edit.png" alt="Edit Bot Action modal showing Action Group selector, Per-Action Variables, and Test Run Variables" width="1280" height="880" loading="lazy">
-              <figcaption>Edit Bot Action: assign an optional Action Group, declare Per-Action variables, and configure Test Run Variables for offline one-click testing.</figcaption>
+              <figcaption>Edit Bot Action: assign an optional Action Group, declare or edit Per-Action variables, and configure Test Run Variables for offline one-click testing.</figcaption>
+            </figure>
+            <figure class="media-card">
+              <img src="screenshots/bot-test-results.png" alt="Test Run Results dialog showing status badges, step-by-step execution trace, timings, and Run Again button" width="1280" height="880" loading="lazy">
+              <figcaption>Test Run Results: inspect step-by-step execution outcomes, resolved %token% output, timings, and before/after variable changes when testing an Action.</figcaption>
             </figure>
           </section>
 
@@ -534,9 +538,20 @@
               <li><strong>True / False (Bool)</strong> (<code>bool</code>): <code>true</code> / <code>false</code> flags for mode toggles.</li>
               <li><strong>List / Array</strong> (<code>list</code>): Ordered string arrays stored compactly as JSON (<code>["Alice","Bob"]</code>), with full support for comma/newline default inputs, atomic list mutations, membership checks, and <code>For Each</code> loops.</li>
             </ul>
+
+            <h3>Expanding, Editing &amp; Renaming Variables</h3>
+            <ul>
+              <li><strong>Type-Aware Inline Editor (<code>Bot &rarr; Queues &amp; Variables</code>):</strong> Click the chevron (<code>&#9656;</code>) or <strong>Edit</strong> on any Declared (<code>Global</code> / <code>Session</code>), Runtime, or Per-User variable card to expand its editor inline. <strong>List / Array</strong> variables render as a numbered item list with <strong>Add</strong> and per-item remove (<code>&#10005;</code>) buttons; <strong>Text</strong> variables open in a word-wrapped multi-line box; <strong>Int / Float</strong> use numeric inputs; and <strong>Bool</strong> uses a <code>true</code> / <code>false</code> selector. Live store updates pause automatically while you have unsaved edits open.</li>
+              <li><strong>Per-Action Variables (<code>Edit Bot Action</code>):</strong> Click the edit icon next to any Per-Action variable to modify its name, type, or type-aware default value.</li>
+              <li><strong>Automatic Usage Refactoring on Save:</strong> Renaming a variable—or moving a variable between <code>Global</code> and <code>Session</code> scope—migrates the live value in storage and automatically updates all matching <code>Set Variable</code>, <code>Increment Variable</code>, <code>Save Response Var</code>, and <code>%token%</code> / list-accessor (<code>.count</code>, <code>.length</code>, <code>.join</code>, <code>.random</code>, <code>[N]</code>) references across every Action (including nested <code>If / Else</code> branches).</li>
+            </ul>
             <figure class="media-card">
-              <img src="screenshots/bot-queues-vars.png" alt="TownCrier Bot Queues and Variables tab showing execution queues and Global/Session variables" width="1280" height="880" loading="lazy">
-              <figcaption>Bot &rarr; Queues &amp; Variables: sequential vs. concurrent queues alongside live-updating Global and Session variables (including List/Array previews and Reset buttons).</figcaption>
+              <img src="screenshots/bot-queues-vars.png" alt="TownCrier Bot Queues and Variables tab showing execution queues and full-width Global and Session variable cards" width="1280" height="880" loading="lazy">
+              <figcaption>Bot &rarr; Queues &amp; Variables: sequential vs. concurrent queues alongside full-width Global and Session variable cards with Edit, Reset, and Delete controls.</figcaption>
+            </figure>
+            <figure class="media-card">
+              <img src="screenshots/bot-var-edit.png" alt="Expanded List variable editor inside Bot Queues and Variables showing Name, Scope, Type, and numbered item editors" width="1280" height="880" loading="lazy">
+              <figcaption>Inline Variable Editor: expand any variable card to edit values with type-aware controls, move between Global and Session, or rename and auto-update all Action usages.</figcaption>
             </figure>
           </section>
 

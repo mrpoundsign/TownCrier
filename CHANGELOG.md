@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Bot Automation: Expandable Type-Aware Variable Editing & Automatic Rename Refactoring**:
+  - Replaced the 2-column variable grid in **Bot → Queues & Variables** with full-width stacked expandable cards unifying Declared (`Global` / `Session`), `Runtime`, and `Per-User` variables (`internal/ui/bot_var_editor.go`, `internal/ui/bot_tab.go`).
+  - Added inline type-aware editors (`buildBotVarValueEditor`): numbered item lists with **Add** / remove (`✕`) and bounded scroll for **List / Array**, word-wrapped multi-line entries for **Text**, numeric inputs for **Int / Float**, and `true` / `false` selectors for **Bool**, while pausing background store refreshes during unsaved edits (`dirtyVarKeys`).
+  - Added an **Edit** dialog for **Per-Action** variables inside **Edit Bot Action** (`openEditActionVarDialog`).
+  - Added automatic variable usage refactoring on save (`pkg/config/bot_var_refactor.go`): renaming a variable or moving it between `Global` and `Session` migrates live values in `bot.Store` and updates matching `set_var` / `inc_var` steps, `SaveVar` targets, and `%global.*%` / `%session.*%` / `%action.*%` / `%local.*%` tokens and list accessors (`.count`, `.length`, `.join`, `.random`, `[N]`) recursively through `if_else` branches.
+- **Bot Automation: Action `Test Run Results` Execution Tracer & Modal Dialog**:
+  - Added opt-in execution tracing (`internal/bot/trace.go`, `Engine.TestActionByID` in `internal/bot/engine.go` and `internal/bot/subactions.go`) that executes real sub-action steps with the action's configured `TestArgs` (`isTest = true`, default `userId = "test-user-1"`).
+  - Clicking **Test Run** now opens a **Test Run Results** dialog (`internal/ui/bot_test_results.go`) showing live running/cancel controls, status and duration badges, **Run Again**, indented step-by-step execution traces with resolved outputs/warnings/errors, `before → after` variable mutations, and a collapsible **Test Variables Used** section.
+- **Documentation & Screenshots (`docs/actions.html`, `docs/automation.html`)**:
+  - Documented expandable type-aware variable editing, automatic rename/scope refactoring, and the **Test Run Results** dialog; refreshed `bot-queues-vars.png` and `bot-action-edit.png` and added `bot-var-edit.png` and `bot-test-results.png` via `internal/ui/docshots_test.go`.
+
 ## v0.4.2 — 2026-12-02
 
 ### Added
