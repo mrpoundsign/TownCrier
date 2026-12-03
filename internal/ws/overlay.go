@@ -419,6 +419,13 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 	})
 	defer unsub()
 
+	stopCh := s.stopChan()
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -432,7 +439,6 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 	defer keepAlive.Stop()
 
 	ctx := r.Context()
-	stopCh := s.stopChan()
 	for {
 		select {
 		case <-ctx.Done():
@@ -482,6 +488,13 @@ func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) 
 	subID := s.addOverlayStreamChan(evCh)
 	defer s.removeOverlayStreamChan(subID)
 
+	stopCh := s.stopChan()
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -495,7 +508,6 @@ func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) 
 	defer keepAlive.Stop()
 
 	ctx := r.Context()
-	stopCh := s.stopChan()
 	for {
 		select {
 		case <-ctx.Done():

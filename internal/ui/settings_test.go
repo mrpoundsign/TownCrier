@@ -82,8 +82,10 @@ func TestUIScaleSettingAndEnv(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
 	_ = view.Build()
@@ -121,8 +123,10 @@ func TestSettingsViewAutoSave(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	var lastStatus string
 	view.SetStatusHandler(func(msg string) {
@@ -251,7 +255,9 @@ func TestSettingsView_RollbackTTSConfig(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.modelDir = t.TempDir()
 	_ = view.Build()
@@ -281,7 +287,9 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
 		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil
@@ -365,7 +373,9 @@ func TestSettingsView_StreamDeckOneClickInstall(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.streamDeckPluginsDir = t.TempDir()
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
@@ -417,8 +427,10 @@ func TestSettingsAndPlatformTab_IgnoreMentionsControls(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
 		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil
@@ -483,8 +495,10 @@ func TestSettingsView_TranslationTabAndOverrides(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
 		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil
@@ -615,7 +629,9 @@ func TestSettingsView_VoiceReplacementWizard(t *testing.T) {
 	cfg.Platforms["twitch"] = twitchCfg
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.modelDir = t.TempDir()
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
@@ -1216,7 +1232,9 @@ func TestSettingsView_SystemOverviewLiveUpdates(t *testing.T) {
 	cfg.VoiceSubtitles.Enabled = true
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
 		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil

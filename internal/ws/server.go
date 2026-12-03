@@ -444,9 +444,18 @@ func (s *Server) isChatOverlayEnabled() bool {
 	return s.chatOverlayEnabled
 }
 
+var closedStopCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 func (s *Server) stopChan() <-chan struct{} {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.stopCh == nil {
+		return closedStopCh
+	}
 	return s.stopCh
 }
 

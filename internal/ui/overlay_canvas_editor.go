@@ -562,6 +562,7 @@ type overlayCanvasEditor struct {
 
 	mu            sync.Mutex
 	saveTimer     *time.Timer
+	closed        bool
 	syncing       bool
 	canvasW       int
 	canvasH       int
@@ -1189,16 +1190,39 @@ func (e *overlayCanvasEditor) resetToDefaults() {
 	e.persistSnapshot(1920, 1080, "", "✓ Reset Unified Canvas Layout to 1920×1080 Default.", false)
 }
 
+func (e *overlayCanvasEditor) Close() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.closed = true
+	if e.saveTimer != nil {
+		e.saveTimer.Stop()
+		e.saveTimer = nil
+	}
+	e.mu.Unlock()
+}
+
 func (e *overlayCanvasEditor) scheduleSave(statusMsg string) {
 	w := e.canvasW
 	h := e.canvasH
 	layoutJSON := ws.MarshalUnifiedLayout(e.layoutMap)
 
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
 	if e.saveTimer != nil {
 		e.saveTimer.Stop()
 	}
 	e.saveTimer = time.AfterFunc(150*time.Millisecond, func() {
+		e.mu.Lock()
+		closed := e.closed
+		e.mu.Unlock()
+		if closed {
+			return
+		}
 		e.persistSnapshot(w, h, layoutJSON, statusMsg, true)
 	})
 	e.mu.Unlock()
@@ -1226,23 +1250,32 @@ func (e *overlayCanvasEditor) persistSnapshot(w, h int, layoutJSON, statusMsg st
 		if srv := e.settings.session.WSServer(); srv != nil {
 			srv.BroadcastOverlayReload()
 		}
-	} else {
+		if statusMsg != "" {
+			if asyncUI {
+				if fyne.CurrentApp() != nil {
+					fyne.Do(func() { e.settings.setStatus(statusMsg) })
+				}
+			} else {
+				e.settings.setStatus(statusMsg)
+			}
+		}
+		return
+	}
+	applyAndNotify := func() {
 		e.settings.updateConfig(func(c *config.Config) {
 			c.WebSocket.UnifiedOverlayWidth = uw
 			c.WebSocket.UnifiedOverlayHeight = uh
 			c.WebSocket.UnifiedLayoutJSON = layoutJSON
 		})
-	}
-	notify := func() {
 		if statusMsg != "" {
 			e.settings.setStatus(statusMsg)
 		}
 	}
 	if asyncUI {
 		if fyne.CurrentApp() != nil {
-			fyne.Do(notify)
+			fyne.Do(applyAndNotify)
 		}
 	} else {
-		notify()
+		applyAndNotify()
 	}
 }

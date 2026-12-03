@@ -12,7 +12,9 @@ import (
 
 func TestViewersTabViewBuild(t *testing.T) {
 	appObj := test.NewApp()
+	t.Cleanup(appObj.Quit)
 	win := appObj.NewWindow("Test")
+	t.Cleanup(win.Close)
 	cfg := config.DefaultConfig()
 	cfg.Viewers["twitch:chatter1"] = config.ViewerConfig{
 		Platform: "twitch",
@@ -23,6 +25,7 @@ func TestViewersTabViewBuild(t *testing.T) {
 	}
 
 	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = session.Close() })
 
 	view := NewViewersTabView(win, session)
 	content := view.Build()

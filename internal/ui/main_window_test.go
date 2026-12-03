@@ -211,6 +211,7 @@ func TestMainWindowPlatformStatusResolution(t *testing.T) {
 		AccountName: "",
 	}
 	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = session.Close() }()
 	mw := NewMainWindow(appObj, session)
 	defer func() {
 		if mw.hotkeyMgr != nil {
@@ -301,6 +302,7 @@ func TestMainWindowGeometryPersistence(t *testing.T) {
 	if mwDef.hotkeyMgr != nil {
 		mwDef.hotkeyMgr.Close()
 	}
+	mwDef.Window.Close()
 
 	// 2. Saved config restores custom size and persists resized dimensions on close/save
 	cfg := config.DefaultConfig()
@@ -315,6 +317,7 @@ func TestMainWindowGeometryPersistence(t *testing.T) {
 		if mw.hotkeyMgr != nil {
 			mw.hotkeyMgr.Close()
 		}
+		mw.Window.Close()
 	}()
 
 	got := mw.Window.Canvas().Size()
@@ -458,16 +461,16 @@ func TestMainWindowCloseTimeoutDoesNotDeadlockOnClosed(t *testing.T) {
 		}
 	}()
 
-	closedDone := make(chan struct{})
 	start := time.Now()
-	go func() {
-		mw.closeIntercept()
-		close(closedDone)
-	}()
+	mw.closeIntercept()
+	callElapsed := time.Since(start)
+	if callElapsed > 500*time.Millisecond {
+		t.Fatalf("expected closeIntercept to return without blocking GLFW thread, took %v", callElapsed)
+	}
 
 	select {
-	case <-closedDone:
-	case <-time.After(time.Second):
+	case <-mw.closeDone:
+	case <-time.After(2 * time.Second):
 		t.Fatal("MainWindow closeIntercept deadlocked when subsystem cleanup timed out")
 	}
 
@@ -477,5 +480,61 @@ func TestMainWindowCloseTimeoutDoesNotDeadlockOnClosed(t *testing.T) {
 	}
 	if elapsed < 40*time.Millisecond {
 		t.Errorf("expected SetCloseIntercept timeout path (>=40ms) to run, elapsed=%v", elapsed)
+	}
+}
+
+func TestMainWindowQuitWatchdogForcesExitOnHungEventLoop(t *testing.T) {
+	prevCloseTimeout := mainWindowCloseTimeout
+	prevWatchdogTimeout := mainWindowQuitWatchdogTimeout
+	prevForceExit := mainWindowForceExit
+	prevEnableTest := enableForceExitWatchdogInTest
+	mainWindowCloseTimeout = 50 * time.Millisecond
+	mainWindowQuitWatchdogTimeout = 40 * time.Millisecond
+	enableForceExitWatchdogInTest = true
+
+	exitCh := make(chan int, 1)
+	mainWindowForceExit = func(code int) {
+		select {
+		case exitCh <- code:
+		default:
+		}
+	}
+	defer func() {
+		mainWindowCloseTimeout = prevCloseTimeout
+		mainWindowQuitWatchdogTimeout = prevWatchdogTimeout
+		mainWindowForceExit = prevForceExit
+		enableForceExitWatchdogInTest = prevEnableTest
+	}()
+
+	appObj := test.NewApp()
+	defer appObj.Quit()
+
+	cfg := config.DefaultConfig()
+	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = session.Close() }()
+
+	mw := NewMainWindow(appObj, session)
+	defer func() {
+		if mw.hotkeyMgr != nil {
+			mw.hotkeyMgr.Close()
+		}
+	}()
+
+	// Do NOT call NotifyAppLoopExited(); watchdog should trigger force exit.
+	mw.closeIntercept()
+
+	select {
+	case <-mw.closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closeDone did not signal")
+	}
+
+	select {
+	case code := <-exitCh:
+		if code != 0 {
+			t.Errorf("expected force exit code 0, got %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected post-Quit watchdog to invoke force exit when app loop did not exit")
 	}
 }

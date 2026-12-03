@@ -106,6 +106,7 @@ type Session struct {
 	liveRunID       int64
 	startedAt       time.Time
 	configStore     config.Store
+	configUpdateMu  sync.Mutex
 
 	heldMu        sync.Mutex
 	heldMessages  []twitch.AutoModHoldEvent
@@ -926,6 +927,9 @@ func (s *Session) UpdateConfig(fn func(c *config.Config)) error {
 	if fn == nil {
 		return errors.New("mutator function cannot be nil")
 	}
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
 	cfg := s.Config()
 	fn(cfg)
 	if err := s.ReloadConfig(cfg); err != nil {

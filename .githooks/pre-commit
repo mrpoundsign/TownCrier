@@ -5,7 +5,7 @@ set -euo pipefail
 # Enforces:
 #   1. go fix --diff ./... (0 diff)
 #   2. golangci-lint-v2 run ./... (0 issues)
-#   3. go test -count=1 ./... (all tests pass, quiet on success)
+#   3. go test -race -count=1 ./... + concurrent stress suites (via ./build.sh test)
 
 ROOT_DIR="$(git rev-parse --show-toplevel)"
 cd "$ROOT_DIR"

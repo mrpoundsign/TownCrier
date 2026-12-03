@@ -6,6 +6,8 @@ import (
 	"image/color"
 	"log"
 	"math"
+	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +25,7 @@ import (
 	"github.com/mrpoundsign/appinstaller/pkg/updater"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/internal/logging"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/youtube"
@@ -38,7 +41,18 @@ const (
 	TabIndexBot       = 4
 )
 
-var mainWindowCloseTimeout = 3 * time.Second
+var (
+	mainWindowCloseTimeout        = 3 * time.Second
+	mainWindowQuitWatchdogTimeout = 4 * time.Second
+	mainWindowForceExit           = func(code int) { os.Exit(code) }
+	enableForceExitWatchdogInTest bool
+	appLoopExited                 atomic.Bool
+)
+
+// NotifyAppLoopExited records that the main GUI event loop (fyne.App.Run) has terminated.
+func NotifyAppLoopExited() {
+	appLoopExited.Store(true)
+}
 
 // MainWindow coordinates the primary Fyne desktop window, tabs, header bar, and global panic hotkeys.
 type MainWindow struct {
@@ -89,6 +103,7 @@ type MainWindow struct {
 	statusMu         sync.RWMutex
 	platformStatuses map[string]platformStatusState
 	closeIntercept   func()
+	closeDone        chan struct{}
 
 	tooltipLayer       *fyne.Container
 	tooltipBubble      *fyne.Container
@@ -123,10 +138,13 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 	cfg := session.Config()
 	winW, winH := config.NormalizeWindowSize(cfg.WindowWidth, cfg.WindowHeight)
 
+	appLoopExited.Store(false)
+
 	mw := &MainWindow{
 		Window:           w,
 		Session:          session,
 		platformStatuses: make(map[string]platformStatusState),
+		closeDone:        make(chan struct{}),
 		lastNormalW:      winW,
 		lastNormalH:      winH,
 		initialMaximized: cfg.WindowMaximized,
@@ -204,7 +222,18 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		}
 	}
 
+	var closeRequested atomic.Bool
+	var closeDoneOnce sync.Once
+	markCloseDone := func() {
+		closeDoneOnce.Do(func() {
+			close(mw.closeDone)
+		})
+	}
+
 	mw.closeIntercept = func() {
+		if !closeRequested.CompareAndSwap(false, true) {
+			return
+		}
 		mw.persistWindowGeometry()
 		if mw.pluginStatusUnsub != nil {
 			mw.pluginStatusUnsub()
@@ -218,25 +247,60 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 			mw.chatLogsTab.Close()
 		}
 		if mw.settingsTab != nil {
-			mw.settingsTab.closePluginSubTabs()
-			if mw.settingsTab.pluginsTab != nil {
-				mw.settingsTab.pluginsTab.Close()
-			}
+			mw.settingsTab.Close()
 		}
 		w.Hide()
-		done := make(chan struct{})
-		go func() {
-			cleanup()
-			close(done)
-		}()
+
 		timeout := mainWindowCloseTimeout
-		select {
-		case <-done:
-		case <-time.After(timeout):
-			log.Printf("[MainWindow] Warning: subsystem shutdown timed out after %v; forcing window close", timeout)
-		}
-		w.Close()
-		fyneApp.Quit()
+		watchdogTimeout := mainWindowQuitWatchdogTimeout
+		forceExitFn := mainWindowForceExit
+		runWatchdog := !testing.Testing() || enableForceExitWatchdogInTest
+
+		go func() {
+			start := time.Now()
+			done := make(chan struct{})
+			go func() {
+				cleanup()
+				close(done)
+			}()
+			select {
+			case <-done:
+				log.Printf("[MainWindow] Subsystems shut down in %v; closing window and quitting Fyne...", time.Since(start).Round(time.Millisecond))
+			case <-time.After(timeout):
+				log.Printf("[MainWindow] Warning: subsystem shutdown timed out after %v; forcing window close", timeout)
+			}
+
+			quitUI := func() {
+				defer markCloseDone()
+				w.Close()
+				fyneApp.Quit()
+			}
+			if fyne.CurrentApp() != nil {
+				fyne.Do(quitUI)
+			} else {
+				quitUI()
+			}
+
+			if runWatchdog {
+				if watchdogTimeout <= 0 {
+					watchdogTimeout = 4 * time.Second
+				}
+				go func() {
+					time.Sleep(watchdogTimeout)
+					markCloseDone()
+					if appLoopExited.Load() {
+						return
+					}
+					buf := make([]byte, 256*1024)
+					n := runtime.Stack(buf, true)
+					log.Printf("[MainWindow] FATAL: Fyne event loop did not exit within %v after Quit(); forcing process exit.\nGoroutine dump:\n%s", watchdogTimeout, string(buf[:n]))
+					logging.Close()
+					if forceExitFn != nil {
+						forceExitFn(0)
+					}
+				}()
+			}
+		}()
 	}
 	w.SetCloseIntercept(mw.closeIntercept)
 
@@ -246,6 +310,9 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		}
 		if mw.chatLogsTab != nil {
 			mw.chatLogsTab.Close()
+		}
+		if mw.settingsTab != nil {
+			mw.settingsTab.Close()
 		}
 		cleanup()
 	})

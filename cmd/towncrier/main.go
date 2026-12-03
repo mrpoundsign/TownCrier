@@ -486,6 +486,7 @@ func run() error {
 
 	log.Println("Entering Fyne event loop...")
 	myApp.Run()
+	ui.NotifyAppLoopExited()
 	log.Println("Fyne event loop terminated. Shutting down subsystems...")
 
 	shutdownDone := make(chan struct{})

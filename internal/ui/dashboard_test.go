@@ -16,11 +16,15 @@ import (
 
 func TestDashboardViewBuild(t *testing.T) {
 	appObj := test.NewApp()
+	t.Cleanup(appObj.Quit)
 	win := appObj.NewWindow("Test")
+	t.Cleanup(win.Close)
 	cfg := config.DefaultConfig()
 	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = session.Close() })
 
 	dash := NewDashboardView(win, session)
+	t.Cleanup(dash.Close)
 	content := dash.Build()
 	if content == nil {
 		t.Fatal("expected non-nil content from DashboardView.Build")
@@ -41,11 +45,15 @@ func TestDashboardViewBuild(t *testing.T) {
 
 func TestDashboardSyncTTSState(t *testing.T) {
 	appObj := test.NewApp()
+	t.Cleanup(appObj.Quit)
 	win := appObj.NewWindow("Test")
+	t.Cleanup(win.Close)
 	cfg := config.DefaultConfig()
 	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = session.Close() })
 
 	dash := NewDashboardView(win, session)
+	t.Cleanup(dash.Close)
 	_ = dash.Build()
 
 	// 1. SyncTTSState(false) completely hides the topSection (speaking card & queue controls)

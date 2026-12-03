@@ -27,6 +27,7 @@ func newIsolatedOverlaySettingsView(t *testing.T, cfg *config.Config) (*Settings
 	t.Cleanup(func() { _ = sess.Close() })
 
 	view := NewSettingsView(win, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
 		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil

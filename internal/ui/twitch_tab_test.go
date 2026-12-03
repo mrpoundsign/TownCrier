@@ -15,6 +15,7 @@ func TestTwitchTabViewBuild(t *testing.T) {
 	win := appObj.NewWindow("Test")
 	cfg := config.DefaultConfig()
 	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = session.Close() })
 
 	tab := NewTwitchTabView(win, session)
 	content := tab.Build()
@@ -61,6 +62,7 @@ func TestTwitchTabViewBuildPreEnabled(t *testing.T) {
 	p.ReadRules.Roles = []string{"mod", "broadcaster"}
 	cfg.Platforms["twitch"] = p
 	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = session.Close() })
 
 	tab := NewTwitchTabView(win, session)
 	content := tab.Build()
@@ -78,6 +80,7 @@ func TestTwitchTabStatusHandler(t *testing.T) {
 	win := appObj.NewWindow("TestStatus")
 	cfg := config.DefaultConfig()
 	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = session.Close() })
 
 	tab := NewTwitchTabView(win, session)
 	var lastStatus string
@@ -112,6 +115,7 @@ func TestTwitchTabOAuthGating(t *testing.T) {
 	cfg := config.DefaultConfig()
 	store := secrets.NewMemoryStore()
 	session := app.NewSession(cfg, store, config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = session.Close() })
 
 	tab := NewTwitchTabView(win, session)
 	_ = tab.Build()
@@ -163,6 +167,7 @@ func TestTwitchTabSyncTTSState(t *testing.T) {
 	win := appObj.NewWindow("TestTTSState")
 	cfg := config.DefaultConfig()
 	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = session.Close() })
 
 	tab := NewTwitchTabView(win, session)
 	_ = tab.Build()

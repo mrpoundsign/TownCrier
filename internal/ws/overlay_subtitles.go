@@ -134,6 +134,13 @@ func (s *Server) handleAPIOverlaySubtitlesStream(w http.ResponseWriter, r *http.
 	subID := s.addSubtitleStreamChan(evCh)
 	defer s.removeSubtitleStreamChan(subID)
 
+	stopCh := s.stopChan()
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -147,7 +154,6 @@ func (s *Server) handleAPIOverlaySubtitlesStream(w http.ResponseWriter, r *http.
 	defer keepAlive.Stop()
 
 	ctx := r.Context()
-	stopCh := s.stopChan()
 	for {
 		select {
 		case <-ctx.Done():

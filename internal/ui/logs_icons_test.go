@@ -189,6 +189,7 @@ func TestDashboardActivityClickableProfile(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = session.Close() }()
 
 	dash := NewDashboardView(w, session)
 	defer dash.Close()

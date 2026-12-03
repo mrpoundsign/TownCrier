@@ -43,6 +43,7 @@ type chatTTSStyleEditor struct {
 
 	mu        sync.Mutex
 	saveTimer *time.Timer
+	closed    bool
 	syncing   bool
 }
 
@@ -288,16 +289,39 @@ func (e *chatTTSStyleEditor) resetToDefault() {
 	e.persist("", "", "✓ Reset Chat & Now-Speaking Style to Default Obsidian Slate.", false)
 }
 
+func (e *chatTTSStyleEditor) Close() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.closed = true
+	if e.saveTimer != nil {
+		e.saveTimer.Stop()
+		e.saveTimer = nil
+	}
+	e.mu.Unlock()
+}
+
 func (e *chatTTSStyleEditor) scheduleSave(statusMsg string) {
 	st := e.readState()
 	customCSS := st.GenerateCSS()
 	styleJSON := st.MarshalJSONString()
 
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
 	if e.saveTimer != nil {
 		e.saveTimer.Stop()
 	}
 	e.saveTimer = time.AfterFunc(150*time.Millisecond, func() {
+		e.mu.Lock()
+		closed := e.closed
+		e.mu.Unlock()
+		if closed {
+			return
+		}
 		e.persist(customCSS, styleJSON, statusMsg, true)
 	})
 	e.mu.Unlock()
@@ -318,23 +342,32 @@ func (e *chatTTSStyleEditor) persist(customCSS, styleJSON, statusMsg string, asy
 			}
 			srv.BroadcastOverlayReload()
 		}
-	} else {
+		if statusMsg != "" {
+			if asyncUI {
+				if fyne.CurrentApp() != nil {
+					fyne.Do(func() { e.settings.setStatus(statusMsg) })
+				}
+			} else {
+				e.settings.setStatus(statusMsg)
+			}
+		}
+		return
+	}
+	applyAndNotify := func() {
 		e.settings.updateConfig(func(c *config.Config) {
 			c.WebSocket.OverlayCustomCSS = customCSS
 			c.WebSocket.OverlayStyleJSON = styleJSON
 		})
-	}
-	notify := func() {
 		if statusMsg != "" {
 			e.settings.setStatus(statusMsg)
 		}
 	}
 	if asyncUI {
 		if fyne.CurrentApp() != nil {
-			fyne.Do(notify)
+			fyne.Do(applyAndNotify)
 		}
 	} else {
-		notify()
+		applyAndNotify()
 	}
 }
 
@@ -371,6 +404,7 @@ type subtitlesStyleEditor struct {
 
 	mu        sync.Mutex
 	saveTimer *time.Timer
+	closed    bool
 	syncing   bool
 }
 
@@ -661,16 +695,39 @@ func (e *subtitlesStyleEditor) resetToDefault() {
 	e.persist("", "", "✓ Reset Voice Subtitles Style to Default Obsidian Slate.", false)
 }
 
+func (e *subtitlesStyleEditor) Close() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.closed = true
+	if e.saveTimer != nil {
+		e.saveTimer.Stop()
+		e.saveTimer = nil
+	}
+	e.mu.Unlock()
+}
+
 func (e *subtitlesStyleEditor) scheduleSave(statusMsg string) {
 	st := e.readState()
 	customCSS := st.GenerateCSS()
 	styleJSON := st.MarshalJSONString()
 
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
 	if e.saveTimer != nil {
 		e.saveTimer.Stop()
 	}
 	e.saveTimer = time.AfterFunc(150*time.Millisecond, func() {
+		e.mu.Lock()
+		closed := e.closed
+		e.mu.Unlock()
+		if closed {
+			return
+		}
 		e.persist(customCSS, styleJSON, statusMsg, true)
 	})
 	e.mu.Unlock()
@@ -685,20 +742,33 @@ func (e *subtitlesStyleEditor) persist(customCSS, styleJSON, statusMsg string, a
 		if srv := e.settings.session.WSServer(); srv != nil {
 			srv.BroadcastOverlayReload()
 		}
-	} else {
-		var pm string
-		if strings.TrimSpace(styleJSON) != "" {
-			pm = ws.ParseSubtitlesOverlayStyle(styleJSON).SubPartialMode
-		} else {
-			pm = config.SubtitlePartialModeItalic
+		notify := func() {
+			e.settings.syncVoiceSubtitlesPartialSelect()
+			if statusMsg != "" {
+				e.settings.setStatus(statusMsg)
+			}
 		}
+		if asyncUI {
+			if fyne.CurrentApp() != nil {
+				fyne.Do(notify)
+			}
+		} else {
+			notify()
+		}
+		return
+	}
+	var pm string
+	if strings.TrimSpace(styleJSON) != "" {
+		pm = ws.ParseSubtitlesOverlayStyle(styleJSON).SubPartialMode
+	} else {
+		pm = config.SubtitlePartialModeItalic
+	}
+	applyAndNotify := func() {
 		e.settings.updateConfig(func(c *config.Config) {
 			c.VoiceSubtitles.OverlayCustomCSS = customCSS
 			c.VoiceSubtitles.OverlayStyleJSON = styleJSON
 			c.VoiceSubtitles.SetPartialMode(pm)
 		})
-	}
-	notify := func() {
 		e.settings.syncVoiceSubtitlesPartialSelect()
 		if statusMsg != "" {
 			e.settings.setStatus(statusMsg)
@@ -706,10 +776,10 @@ func (e *subtitlesStyleEditor) persist(customCSS, styleJSON, statusMsg string, a
 	}
 	if asyncUI {
 		if fyne.CurrentApp() != nil {
-			fyne.Do(notify)
+			fyne.Do(applyAndNotify)
 		}
 	} else {
-		notify()
+		applyAndNotify()
 	}
 }
 
@@ -723,6 +793,7 @@ type pluginOverlayStyleEditor struct {
 
 	mu          sync.Mutex
 	saveTimer   *time.Timer
+	closed      bool
 	syncing     bool
 	widgets     []ws.PluginOverlayWidget
 	labelToKey  map[string]string
@@ -1197,6 +1268,19 @@ func (e *pluginOverlayStyleEditor) resetSelectedToDefault() {
 	e.persist(w.PluginUUID, w.WidgetID, def, "✓ Reset "+title+" to Default.", false)
 }
 
+func (e *pluginOverlayStyleEditor) Close() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.closed = true
+	if e.saveTimer != nil {
+		e.saveTimer.Stop()
+		e.saveTimer = nil
+	}
+	e.mu.Unlock()
+}
+
 func (e *pluginOverlayStyleEditor) scheduleSave(pluginUUID, widgetID, title string) {
 	snapshot := clonePluginOverlayStyle(e.activeState)
 	key := ws.PluginWidgetLayoutKey(pluginUUID, widgetID)
@@ -1208,10 +1292,20 @@ func (e *pluginOverlayStyleEditor) scheduleSave(pluginUUID, widgetID, title stri
 	}
 
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
 	if e.saveTimer != nil {
 		e.saveTimer.Stop()
 	}
 	e.saveTimer = time.AfterFunc(150*time.Millisecond, func() {
+		e.mu.Lock()
+		closed := e.closed
+		e.mu.Unlock()
+		if closed {
+			return
+		}
 		e.persist(pluginUUID, widgetID, snapshot, "✓ Auto-saved & Live-Updated "+title+".", true)
 	})
 	e.mu.Unlock()
@@ -1231,25 +1325,34 @@ func (e *pluginOverlayStyleEditor) persist(pluginUUID, widgetID string, st confi
 			srv.BroadcastPluginStyle(pluginUUID, widgetID, st, ws.ResolveHostThemeVars(styleJSON))
 			srv.BroadcastOverlayReload()
 		}
-	} else {
-		key := ws.PluginOverlayStyleStorageKey(pluginUUID, widgetID)
+		if statusMsg != "" {
+			if asyncUI {
+				if fyne.CurrentApp() != nil {
+					fyne.Do(func() { e.settings.setStatus(statusMsg) })
+				}
+			} else {
+				e.settings.setStatus(statusMsg)
+			}
+		}
+		return
+	}
+	key := ws.PluginOverlayStyleStorageKey(pluginUUID, widgetID)
+	applyAndNotify := func() {
 		e.settings.updateConfig(func(c *config.Config) {
 			if c.WebSocket.PluginOverlayStyles == nil {
 				c.WebSocket.PluginOverlayStyles = make(map[string]config.PluginOverlayStyle)
 			}
 			c.WebSocket.PluginOverlayStyles[key] = clonePluginOverlayStyle(st)
 		})
-	}
-	notify := func() {
 		if statusMsg != "" {
 			e.settings.setStatus(statusMsg)
 		}
 	}
 	if asyncUI {
 		if fyne.CurrentApp() != nil {
-			fyne.Do(notify)
+			fyne.Do(applyAndNotify)
 		}
 	} else {
-		notify()
+		applyAndNotify()
 	}
 }

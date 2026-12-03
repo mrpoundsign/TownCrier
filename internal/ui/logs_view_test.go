@@ -43,10 +43,12 @@ func TestLogsViewLiveTailAndSearch(t *testing.T) {
 	defer func() { _ = mgr.Close() }()
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	sess.SetEventLogger(mgr)
 
 	var lastStatus string
 	lv := NewLogsView(w, sess)
+	defer lv.Close()
 	lv.SetStatusHandler(func(msg string) {
 		lastStatus = msg
 	})
@@ -252,7 +254,9 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	lv := NewLogsView(w, sess)
+	defer lv.Close()
 	w.SetContent(lv.Build())
 
 	// Verify platform icons & tooltips
@@ -468,6 +472,7 @@ func TestLogsViewStreamSessionAndTotalsSummary(t *testing.T) {
 	})
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	sess.SetEventLogger(mgr)
 
 	lv := NewLogsView(w, sess)
@@ -606,6 +611,7 @@ func TestLogsViewLiveTailSummaryTotalsUpdate(t *testing.T) {
 	defer func() { _ = mgr.Close() }()
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	sess.SetEventLogger(mgr)
 
 	lv := NewLogsView(w, sess)
@@ -786,6 +792,7 @@ func TestLogsViewLatestSessionAutoSwitchAndThemeContrast(t *testing.T) {
 	})
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	sess.SetEventLogger(mgr)
 
 	lv := NewLogsView(w, sess)
@@ -902,6 +909,7 @@ func TestLiveLogPresetsAndZeroChromePopOutWindow(t *testing.T) {
 	})
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	sess.SetEventLogger(mgr)
 
 	lv := NewLogsView(w, sess)

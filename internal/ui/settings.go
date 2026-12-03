@@ -994,6 +994,29 @@ func (v *SettingsView) syncPluginSettingsSubTabs() []*container.TabItem {
 }
 
 // closePluginSubTabs releases all mounted plugin Settings sub-tabs and status subscriptions.
+// Close stops active overlay editor timers, plugin sub-tabs, and subscriptions owned by SettingsView.
+func (v *SettingsView) Close() {
+	if v == nil {
+		return
+	}
+	if v.overlayChatTTSEd != nil {
+		v.overlayChatTTSEd.Close()
+	}
+	if v.overlaySubtitlesEd != nil {
+		v.overlaySubtitlesEd.Close()
+	}
+	if v.overlayPluginEd != nil {
+		v.overlayPluginEd.Close()
+	}
+	if v.overlayCanvasEd != nil {
+		v.overlayCanvasEd.Close()
+	}
+	v.closePluginSubTabs()
+	if v.pluginsTab != nil {
+		v.pluginsTab.Close()
+	}
+}
+
 func (v *SettingsView) closePluginSubTabs() {
 	if v.searchHighlightTimer != nil {
 		v.searchHighlightTimer.Stop()

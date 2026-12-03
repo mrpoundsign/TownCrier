@@ -272,6 +272,13 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 	subID := s.addOverlayStreamChan(evCh)
 	defer s.removeOverlayStreamChan(subID)
 
+	stopCh := s.stopChan()
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -311,7 +318,6 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 	defer keepAlive.Stop()
 
 	ctx := r.Context()
-	stopCh := s.stopChan()
 	for {
 		select {
 		case <-ctx.Done():
