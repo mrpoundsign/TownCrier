@@ -1,0 +1,370 @@
+package streamerbot
+
+import (
+	"encoding/base64"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+)
+
+func TestNormalizeTemplate(t *testing.T) {
+	in := "Welcome %userName%! Target=%targetUserName%, arg0=%input0%, arg2=%input2%, bits=%bits%, viewers=%viewers%, scene=%currentScene%, literal 50% off, keep=%global.count%"
+	got := NormalizeTemplate(in)
+	want := "Welcome %user%! Target=%targetUser%, arg0=%arg0%, arg2=%arg2%, bits=%amount%, viewers=%count%, scene=%obs.scene%, literal 50% off, keep=%global.count%"
+	require.Equal(t, want, got)
+}
+
+func TestMapPackageComprehensive(t *testing.T) {
+	rawJSON := `{
+		"meta": {
+			"version": "1.0.0",
+			"name": "Comprehensive Compat Pack",
+			"author": "MrPoundSign"
+		},
+		"data": {
+			"queues": [
+				{"id": "q-1", "name": "Alerts Queue", "blocking": true}
+			],
+			"commands": [
+				{
+					"id": "cmd-so",
+					"name": "Shoutout",
+					"enabled": false,
+					"command": "!so",
+					"commands": ["!shoutout"],
+					"location": 0,
+					"globalCooldown": 15,
+					"userCooldown": 5,
+					"permittedGroups": ["Moderators", "Broadcaster"],
+					"sources": ["TwitchChat"]
+				}
+			],
+			"timers": [
+				{
+					"id": "tmr-1",
+					"name": "Hydrate Timer",
+					"enabled": true,
+					"interval": 900,
+					"lines": 5,
+					"onlineOnly": true,
+					"actionId": "act-reminder"
+				}
+			],
+			"actions": [
+				{
+					"id": "act-so",
+					"name": "Shoutout Workflow",
+					"group": "Moderation",
+					"subActions": [
+						{"id": "s1", "type": "Twitch.User.SendShoutout", "data": {"userName": "%input0%"}},
+						{"id": "s2", "type": "Twitch.Chat.SendMessage", "data": {"message": "Go check out %targetUserName%!", "useBot": true}},
+						{"id": "s3", "type": "SpeakerBot.Speak", "data": {"message": "Shoutout to %targetUserName%", "voiceId": "af_bella", "speed": 1.1}},
+						{"id": "s4", "type": "Core.Globals.GlobalIncrement", "data": {"variableName": "soCount", "value": 1, "persisted": true}},
+						{"id": "s5", "type": "Core.Logic.IfElse", "data": {"input": "user", "operation": "neq", "value": ""}, "subActions": [
+							{"id": "s5a", "type": "Core.Actions.RunAction", "data": {"actionId": "act-follow"}}
+						]}
+					],
+					"triggers": [
+						{"id": "t1", "type": "Core.Command", "name": "!so", "commandId": "cmd-so"}
+					]
+				},
+				{
+					"id": "act-follow",
+					"name": "Follow Alert + OBS",
+					"group": "Alerts",
+					"concurrent": true,
+					"subActions": [
+						{"id": "f1", "type": "OBS.SetActiveScene", "data": {"sceneName": "Alerts"}},
+						{"id": "f2", "type": "Core.Delay", "data": {"value": 2500}},
+						{"id": "f3", "type": "Core.Network.FetchURL", "data": {"method": "POST", "url": "https://example.com/hook", "body": "{\"user\":\"%userName%\"}", "variableName": "hookResp"}},
+						{"id": "f4", "type": "Core.WebSocket.Broadcast", "data": {"eventName": "follow_banner", "data": "{\"name\":\"%userName%\"}"}}
+					],
+					"triggers": [
+						{"id": "tf1", "type": "Twitch.Follow", "name": "Twitch Follow"}
+					]
+				},
+				{
+					"id": "act-reminder",
+					"name": "Hydrate Reminder",
+					"group": "Timers",
+					"subActions": [
+						{"id": "r1", "type": "Twitch.Chat.SendAnnouncement", "data": {"message": "Remember to hydrate!"}},
+						{"id": "r2", "type": "Core.Sounds.PlaySoundFromFolder", "data": {"folder": "C:\\sounds\\chimes"}}
+					]
+				},
+				{
+					"id": "act-csharp",
+					"name": "Custom C# Script",
+					"group": "Advanced",
+					"subActions": [
+						{"id": "c1", "type": "Core.CSharp.ExecuteCode", "name": "Counter Script", "data": {"code": "using System;\npublic class CPHInline {\n  public bool Execute() {\n    CPH.LogInfo(\"hi\");\n    return true;\n  }\n}", "references": ["System.dll"]}}
+					]
+				},
+				{
+					"id": "act-unsupported",
+					"name": "Discord Post",
+					"subActions": [
+						{"id": "u1", "type": "Discord.SendWebhook", "name": "Post Webhook"}
+					]
+				}
+			]
+		}
+	}`
+
+	pkg, err := DecodeString(rawJSON)
+	require.NoError(t, err)
+
+	res := MapPackage(pkg, MapOptions{})
+	require.Equal(t, 5, res.Summary.TotalActions)
+	require.Equal(t, 2, res.Summary.SupportedActions)
+	require.Equal(t, 1, res.Summary.PartialActions)
+	require.Equal(t, 1, res.Summary.CSharpActions)
+	require.Equal(t, 1, res.Summary.UnsupportedActions)
+	require.Equal(t, 1, res.Summary.TotalCommands)
+	require.Equal(t, 1, res.Summary.TotalTriggers)
+	require.Equal(t, 1, res.Summary.TotalTimers)
+	require.Equal(t, 1, res.Summary.TotalCSharpScripts)
+
+	// Verify Shoutout action mappings.
+	so := res.Actions[0]
+	require.Equal(t, StatusSupported, so.Status)
+	require.Len(t, so.Commands, 1)
+	require.Equal(t, "!so", so.Commands[0].Trigger)
+	require.Equal(t, []string{"!shoutout"}, so.Commands[0].Aliases)
+	require.Equal(t, []string{"mod", "broadcaster"}, so.Commands[0].AllowedRoles)
+	require.Len(t, so.Action.SubActions, 5)
+	require.Equal(t, "platform_action", so.Action.SubActions[0].Kind)
+	require.Equal(t, "shoutout", so.Action.SubActions[0].Operation)
+	require.Equal(t, "%arg0%", so.Action.SubActions[0].Target)
+	require.Equal(t, "send_chat", so.Action.SubActions[1].Kind)
+	require.Equal(t, "bot", so.Action.SubActions[1].SendAs)
+	require.Equal(t, "Go check out %targetUser%!", so.Action.SubActions[1].Text)
+	require.Equal(t, "speak_tts", so.Action.SubActions[2].Kind)
+	require.Equal(t, "af_bella", so.Action.SubActions[2].VoiceID)
+	require.Equal(t, "inc_var", so.Action.SubActions[3].Kind)
+	require.Equal(t, "if_else", so.Action.SubActions[4].Kind)
+	require.Equal(t, "%user%", so.Action.SubActions[4].LHS)
+	require.Len(t, so.Action.SubActions[4].ThenSubActions, 1)
+	require.Equal(t, "run_action", so.Action.SubActions[4].ThenSubActions[0].Kind)
+
+	// Verify Follow Alert + OBS + Concurrent queue.
+	follow := res.Actions[1]
+	require.Equal(t, StatusSupported, follow.Status)
+	require.Equal(t, "concurrent", follow.Action.QueueID)
+	require.Equal(t, "obs", follow.Action.SubActions[0].Kind)
+	require.Equal(t, "set_scene", follow.Action.SubActions[0].OBSOperation)
+	require.Equal(t, "Alerts", follow.Action.SubActions[0].OBSScene)
+	require.Equal(t, 2500, follow.Action.SubActions[1].DelayMs)
+	require.Equal(t, "http_request", follow.Action.SubActions[2].Kind)
+	require.Equal(t, "overlay_broadcast", follow.Action.SubActions[3].Kind)
+	require.Len(t, follow.Triggers, 1)
+	require.Equal(t, "platform_event", follow.Triggers[0].Source)
+	require.Equal(t, "twitch", follow.Triggers[0].Platform)
+	require.Equal(t, "follow", follow.Triggers[0].EventKind)
+
+	// Verify Timer attachment & Partial status.
+	rem := res.Actions[2]
+	require.Equal(t, StatusPartial, rem.Status)
+	require.Len(t, rem.Timers, 1)
+	require.Equal(t, 900, rem.Timers[0].IntervalSeconds)
+	require.True(t, rem.Timers[0].LiveOnly)
+	require.True(t, rem.Action.SubActions[0].AsAnnouncement)
+
+	// Verify C# detection (without plugin UUID vs with plugin UUID).
+	cs := res.Actions[3]
+	require.Equal(t, StatusCSharp, cs.Status)
+	require.True(t, cs.HasCSharp)
+	require.Len(t, cs.CSharpScripts, 1)
+	require.Equal(t, 7, cs.CSharpScripts[0].LineCount)
+	require.Empty(t, cs.Action.SubActions)
+
+	resWithPlugin := MapPackage(pkg, MapOptions{CSharpPluginUUID: "com.towncrier.sb-csharp"})
+	require.Equal(t, StatusSupported, resWithPlugin.Actions[3].Status)
+	require.Len(t, resWithPlugin.Actions[3].Action.SubActions, 1)
+	require.Equal(t, "plugin_action", resWithPlugin.Actions[3].Action.SubActions[0].Kind)
+	require.Equal(t, "com.towncrier.sb-csharp", resWithPlugin.Actions[3].Action.SubActions[0].PluginUUID)
+
+	// Verify ApplySelection collision handling, ID remapping, and normalization.
+	cfg := config.DefaultBotAutomationConfig()
+	cfg.Actions = append(cfg.Actions, config.BotActionDef{
+		ID:      "act-follow",
+		Name:    "Existing Follow Action",
+		Enabled: true,
+	})
+	sum := ApplySelection(&cfg, res, ImportSelection{
+		SelectedActionIndices:  map[int]bool{0: true, 1: true, 2: true, 3: true},
+		EnableImportedCommands: true,
+		EnableBotEngine:        true,
+	})
+	require.True(t, cfg.Enabled)
+	require.Equal(t, 4, sum.ActionsAdded)
+	require.Equal(t, 1, sum.CommandsAdded)
+	require.Equal(t, 1, sum.TriggersAdded)
+	require.Equal(t, 1, sum.TimersAdded)
+	require.Equal(t, 1, sum.CSharpSkipped)
+	require.Len(t, cfg.Actions, 5)
+	require.Equal(t, "Existing Follow Action", cfg.Actions[0].Name)
+
+	// The remapped RunAction target inside Shoutout's If/Else Then branch must point to the collision-free follow ID.
+	importedFollowID := cfg.Actions[2].ID
+	require.NotEqual(t, "act-follow", importedFollowID)
+	require.Equal(t, importedFollowID, cfg.Actions[1].SubActions[4].ThenSubActions[0].TargetActionID)
+	require.Equal(t, importedFollowID, cfg.Triggers[0].ActionID)
+	require.True(t, cfg.Commands[0].Enabled)
+}
+
+func TestSampleSBFixtureDecodesAndMaps(t *testing.T) {
+	samplePath := filepath.Join("..", "..", "..", "examples", "streamerbot", "towncrier_sample.sb")
+	pkg, err := DecodeFile(samplePath)
+	require.NoError(t, err)
+
+	res := MapPackage(pkg, MapOptions{})
+	require.Equal(t, 4, res.Summary.TotalActions)
+	require.GreaterOrEqual(t, res.Summary.SupportedActions, 2)
+	require.GreaterOrEqual(t, res.Summary.PartialActions, 1)
+	require.GreaterOrEqual(t, res.Summary.TotalCSharpScripts, 1)
+}
+
+func TestMapPackageStreamerBot10xNumericIDsAndSBAE(t *testing.T) {
+	csharpSrc := "using System;\npublic class CPHInline\n{\n    public bool Execute() => true;\n}"
+	byteCode := base64.StdEncoding.EncodeToString([]byte(csharpSrc))
+
+	rawJSON := `{
+		"meta": {"name": "SB 1.0.x Test", "author": "Tester", "version": "1.0.0"},
+		"version": 24,
+		"exportedFrom": "1.0.7",
+		"data": {
+			"commands": [
+				{
+					"id": "cmd-conv",
+					"name": "Convert Cmd",
+					"enabled": false,
+					"command": "!convert\n!conv",
+					"sources": 2098177,
+					"userCooldown": 10
+				}
+			],
+			"actions": [
+				{
+					"id": "act-conv",
+					"name": "Unit Check",
+					"group": "Tools",
+					"enabled": true,
+					"subActions": [
+						{
+							"id": "grp-opts",
+							"type": 99900,
+							"name": "Options",
+							"weight": 0.0,
+							"subActions": [
+								{"id": "sa-arg", "type": 123, "weight": 0.0, "variableName": "sendAsBot", "value": true}
+							]
+						},
+						{
+							"id": "sa-cs",
+							"type": 99999,
+							"name": "Unit Script",
+							"weight": 0.0,
+							"byteCode": "` + byteCode + `",
+							"references": ["mscorlib.dll"]
+						},
+						{
+							"id": "sa-if",
+							"type": 120,
+							"input": "%rawInput%",
+							"operation": 3,
+							"value": "(?I)floz",
+							"subActions": [
+								{
+									"id": "sa-then",
+									"type": 99901,
+									"subActions": [
+										{"id": "sa-msg", "type": 123, "variableName": "message", "value": "ok"},
+										{"id": "sa-csm", "type": 99998, "executeCodeId": "sa-cs", "method": "SendMessageToPlatform"},
+										{"id": "sa-brk", "type": 124}
+									]
+								},
+								{
+									"id": "sa-else",
+									"type": 99902,
+									"subActions": [
+										{"id": "sa-else-arg", "type": 123, "variableName": "fallback", "value": "1"}
+									]
+								}
+							]
+						}
+					],
+					"triggers": [
+						{"id": "trg-cmd", "type": 401, "commandId": "cmd-conv", "enabled": true}
+					]
+				}
+			]
+		}
+	}`
+
+	pkg, err := DecodeString(rawJSON)
+	require.NoError(t, err)
+	require.Equal(t, "1.0.7", pkg.Meta.StreamerBotVersion)
+
+	res := MapPackage(pkg, MapOptions{})
+	require.Equal(t, 1, res.Summary.TotalActions)
+	require.Equal(t, 1, res.Summary.TotalCommands)
+	require.Equal(t, 2, res.Summary.TotalCSharpScripts)
+
+	act := res.Actions[0]
+	require.Equal(t, StatusPartial, act.Status)
+	require.True(t, act.HasCSharp)
+	require.Len(t, act.Commands, 1)
+	require.Equal(t, "!convert", act.Commands[0].Trigger)
+	require.Equal(t, []string{"!conv"}, act.Commands[0].Aliases)
+	require.Equal(t, []string{"twitch", "youtube", "kick"}, act.Commands[0].Platforms)
+	require.Equal(t, "Convert Cmd", act.TriggerReports[0].SourceName)
+
+	// Flattened 99900 group yields: sa-arg (set_var), sa-cs (skipped C#), sa-if (if_else).
+	require.Len(t, act.Action.SubActions, 2)
+	require.Equal(t, "set_var", act.Action.SubActions[0].Kind)
+	require.Equal(t, "arg", act.Action.SubActions[0].Scope)
+	require.Equal(t, "sendAsBot", act.Action.SubActions[0].Key)
+	require.Equal(t, "true", act.Action.SubActions[0].Value)
+
+	// Verify friendly step names (no raw numeric IDs like "123").
+	require.Equal(t, "Options → Set Argument (sendAsBot)", act.SubActionReports[0].SourceName)
+	require.Contains(t, act.SubActionReports[2].SourceName, "If / Else")
+
+	ifStep := act.Action.SubActions[1]
+	require.Equal(t, "if_else", ifStep.Kind)
+	require.Equal(t, "regex", ifStep.Operator)
+	require.Equal(t, "(?i)floz", ifStep.RHS)
+	require.Len(t, ifStep.ThenSubActions, 2) // set_var + break (99998 skipped)
+	require.Equal(t, "set_var", ifStep.ThenSubActions[0].Kind)
+	require.Equal(t, "break", ifStep.ThenSubActions[1].Kind)
+	require.Len(t, ifStep.ElseSubActions, 1)
+	require.Equal(t, "set_var", ifStep.ElseSubActions[0].Kind)
+
+	// Verify decoded C# byteCode line count and C# method detection.
+	require.Equal(t, 5, act.CSharpScripts[0].LineCount)
+	require.Equal(t, "Execute C# Method: SendMessageToPlatform", act.CSharpScripts[1].SubActionName)
+
+	// Verify CSharpPluginUUID binds both 99999 and 99998.
+	resPlugin := MapPackage(pkg, MapOptions{CSharpPluginUUID: "com.towncrier.sb-csharp"})
+	require.Len(t, resPlugin.Actions[0].Action.SubActions, 3)
+	require.Equal(t, "plugin_action", resPlugin.Actions[0].Action.SubActions[1].Kind)
+	require.Equal(t, "run_csharp_script", resPlugin.Actions[0].Action.SubActions[1].PluginActionID)
+	require.Len(t, resPlugin.Actions[0].Action.SubActions[2].ThenSubActions, 3)
+	require.Equal(t, "plugin_action", resPlugin.Actions[0].Action.SubActions[2].ThenSubActions[1].Kind)
+	require.Equal(t, "run_csharp_method", resPlugin.Actions[0].Action.SubActions[2].ThenSubActions[1].PluginActionID)
+
+	// Verify ApplySelection counts both skipped C# entries when no plugin is bound.
+	cfg := config.DefaultBotAutomationConfig()
+	sum := ApplySelection(&cfg, res, ImportSelection{
+		SelectedActionIndices:  map[int]bool{0: true},
+		EnableImportedCommands: true,
+		EnableBotEngine:        true,
+	})
+	require.Equal(t, 1, sum.ActionsAdded)
+	require.Equal(t, 1, sum.CommandsAdded)
+	require.Equal(t, 2, sum.CSharpSkipped)
+}

@@ -1591,6 +1591,21 @@ func evalCondition(lhs, op, rhs string, caseInsensitive bool) bool {
 			return strings.Contains(strings.ToLower(lhs), strings.ToLower(rhs))
 		}
 		return strings.Contains(lhs, rhs)
+	case "regex", "not_regex":
+		pat := strings.ReplaceAll(strings.TrimSpace(rhs), "(?I)", "(?i)")
+		matched := false
+		if pat != "" {
+			if caseInsensitive && !strings.HasPrefix(pat, "(?i)") && !strings.HasPrefix(pat, "(?-i)") {
+				pat = "(?i)" + pat
+			}
+			if re, err := regexp.Compile(pat); err == nil {
+				matched = re.MatchString(lhs)
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(op), "not_regex") {
+			return !matched
+		}
+		return matched
 	case "list_contains", "in_list":
 		want := strings.TrimSpace(rhs)
 		if want == "" {

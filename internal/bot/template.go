@@ -20,40 +20,53 @@ type TemplateContext struct {
 	LookupChannelInfo func(subject, field string) (string, bool)
 }
 
-// Interpolate expands %key%, %global.key%, %user.key%, %random(min,max)%, and %pick(a,b,c)%
-// in a single pass so substituted values containing '%' cannot trigger recursive expansion.
+// Interpolate expands %key%, %global.key%, %user.key%, %random(min,max)%, %pick(a,b,c)%,
+// and inline Streamer.bot-style $math(...)$ expressions in a single pass so substituted values
+// containing '%' cannot trigger recursive token expansion.
 func Interpolate(tmpl string, ctx TemplateContext) string {
-	if tmpl == "" || !strings.Contains(tmpl, "%") {
+	if tmpl == "" {
+		return tmpl
+	}
+	hasPct := strings.Contains(tmpl, "%")
+	hasMath := containsMathExpr(tmpl)
+	if !hasPct && !hasMath {
 		return tmpl
 	}
 
-	var b strings.Builder
-	b.Grow(len(tmpl) + 16)
+	out := tmpl
+	if hasPct {
+		var b strings.Builder
+		b.Grow(len(tmpl) + 16)
 
-	i := 0
-	for i < len(tmpl) {
-		if tmpl[i] != '%' {
-			b.WriteByte(tmpl[i])
+		i := 0
+		for i < len(tmpl) {
+			if tmpl[i] != '%' {
+				b.WriteByte(tmpl[i])
+				i++
+				continue
+			}
+			endRel := strings.IndexByte(tmpl[i+1:], '%')
+			if endRel < 0 {
+				b.WriteString(tmpl[i:])
+				break
+			}
+			token := tmpl[i+1 : i+1+endRel]
+			if replacement, ok := evalToken(token, ctx); ok {
+				b.WriteString(replacement)
+				i = i + 1 + endRel + 1
+				continue
+			}
+			// Not a recognized token (e.g. "50% of %something"): keep '%' literal and continue scanning.
+			b.WriteByte('%')
 			i++
-			continue
 		}
-		endRel := strings.IndexByte(tmpl[i+1:], '%')
-		if endRel < 0 {
-			b.WriteString(tmpl[i:])
-			break
-		}
-		token := tmpl[i+1 : i+1+endRel]
-		if replacement, ok := evalToken(token, ctx); ok {
-			b.WriteString(replacement)
-			i = i + 1 + endRel + 1
-			continue
-		}
-		// Not a recognized token (e.g. "50% of %something"): keep '%' literal and continue scanning.
-		b.WriteByte('%')
-		i++
+		out = b.String()
 	}
 
-	return b.String()
+	if containsMathExpr(out) {
+		out = evalMathExpressions(out)
+	}
+	return out
 }
 
 func evalToken(token string, ctx TemplateContext) (string, bool) {

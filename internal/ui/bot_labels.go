@@ -195,6 +195,8 @@ var botConditionOperatorOptions = []botOption{
 	{Key: "eq", Label: "Equals"},
 	{Key: "neq", Label: "Does Not Equal"},
 	{Key: "contains", Label: "Contains"},
+	{Key: "regex", Label: "Matches Regex"},
+	{Key: "not_regex", Label: "Does Not Match Regex"},
 	{Key: "list_contains", Label: "Contains Item (List)"},
 	{Key: "list_not_contains", Label: "Does Not Contain Item (List)"},
 	{Key: "gt", Label: "Greater Than (>)"},

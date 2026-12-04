@@ -23,6 +23,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
+	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
@@ -1403,6 +1404,10 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 	})
 	addActBtn.Importance = widget.HighImportance
 
+	importSBBtn := widget.NewButtonWithIcon("Import .sb…", theme.FolderOpenIcon(), func() {
+		v.openSBImportDialog()
+	})
+
 	expandAllBtn := widget.NewButton("Expand All", func() {
 		if v.expandedActions == nil {
 			v.expandedActions = make(map[string]bool)
@@ -1439,9 +1444,25 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 		"Ordered workflows of TTS, chat messages, moderation, variables, HTTP, OBS, and WASM/Native plugin actions",
 		v.actionsBody,
 	)
-	v.actionsCard.SetHeaderRight(container.NewHBox(expandAllBtn, collapseAllBtn, newPaddingBox(6, 0, 0, 0, addActBtn)))
+	v.actionsCard.SetHeaderRight(container.NewHBox(importSBBtn, expandAllBtn, collapseAllBtn, newPaddingBox(6, 0, 0, 0, addActBtn)))
 	v.actionsScroll = newPanelVScroll(v.actionsCard)
 	return v.actionsScroll
+}
+
+func (v *BotTabView) openSBImportDialog() {
+	dlg := NewSBImportDialog(v.window, v.session, func(summary streamerbot.ApplySummary) {
+		if v.expandedActions == nil {
+			v.expandedActions = make(map[string]bool)
+		}
+		for _, id := range summary.ImportedActionIDs {
+			v.expandedActions[id] = true
+		}
+		v.Refresh()
+		if v.onConfigChanged != nil {
+			v.onConfigChanged()
+		}
+	}, v.onStatus)
+	dlg.Show()
 }
 
 func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int) fyne.CanvasObject {
