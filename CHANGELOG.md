@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Added
+- **Unified vs. Individual Overlay Modes, Global Overlay Theme & Per-Source Previews (`pkg/config`, `internal/ws`, `internal/app`, `internal/ui`)**:
+  - Added an explicit **Overlay Mode** switcher (`Unified Canvas` vs. `Individual Browser Sources`) in **Settings → OBS & Overlays → Core Overlays** (`WebSocketConfig.OverlayMode`) with strict server-side route gating so Unified mode disables standalone `/overlay/tts`, `/overlay/chat`, `/overlay/subtitles`, and standalone plugin HTML routes (`404`), while Individual mode disables `/overlay` (`404`).
+  - Added a shared **Global Overlay Colors & Theme** folding section at the top of **Core Overlays** (`ChatTTSOverlayStyle` + `SubtitlesOverlayStyle.UseGlobalTheme`) with independent **Override Global Colors & Style** toggles for **Live Chat**, **Now Speaking**, and **Voice Subtitles**.
+  - Embedded the **Unified Canvas Layout** editor directly inside **Core Overlays** when Unified mode is selected, with module enable checkboxes and folding **Style & Options** accordions inside each module card (Unified) and each browser source card (Individual), eliminating the separate style/canvas sub-tabs.
+  - Updated individual overlays (`tts.html`, `chat.html`, `subtitles.html`) to fill 100% of their browser source window without unified positioning or box-overflow constraints, excluded mode-irrelevant controls (`Max Lines` in Individual only; `Box Overflow`, `Overflow Direction`, and `Soft Scroll Edge Fade` in Unified only), and added per-overlay **Open Live Preview** support (`/overlay/preview?target=...`) with sample preview data.
 - **Session-Aware Chatter Voice Collision Avoidance & Pre-Compiled Auto-Blend Pool (`pkg/chat`, `pkg/tts`, `internal/app`, `internal/ui`)**:
   - Added `chat.ChatterVoiceTracker` (`pkg/chat/voice_tracker.go`) so unique chatter voices use each user's deterministic FNV-1a hash as their preferred home slot while probing forward in the same gender pool when another active chatter in the session already holds that voice (falling back to least-used / least-recently-used only when the pool is saturated).
   - Added an opt-in **Avoid assigning default & saved viewer voices to newcomers** setting (`GlobalChatRules.AvoidReservedChatterVoices`) in **Settings → Chat Rules**.

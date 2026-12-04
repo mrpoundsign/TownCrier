@@ -46,16 +46,14 @@
   }
   .stage {
     position: fixed;
-    left: 28px;
-    right: 28px;
-    top: 28px;
-    bottom: 28px;
+    inset: 0;
+    padding: 8px;
     display: flex;
-    flex-direction: var(--sub-flex-dir);
-    justify-content: var(--sub-flex-justify);
-    align-items: center;
-    overflow: var(--sub-overflow);
-    gap: 10px;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: stretch;
+    overflow: hidden;
+    gap: 8px;
     pointer-events: none;
   }
   .stage.top {
@@ -105,7 +103,8 @@
     50% { transform: scaleY(1); }
   }
   .card {
-    width: min(980px, 94vw);
+    width: 100%;
+    max-width: none;
     display: flex;
     flex-direction: column;
     max-height: var(--sub-card-max-height);
@@ -272,6 +271,17 @@
   }
 </style>
 <style id="customOverlayCSS"></style>
+<style id="standaloneFitOverride">
+  :root {
+    --sub-flex-dir: column !important;
+    --sub-flex-justify: flex-end !important;
+    --sub-overflow: hidden !important;
+    --sub-card-max-height: none !important;
+    --sub-card-flex-shrink: 0 !important;
+    --sub-card-min-height: auto !important;
+    --sub-rows-overflow-y: visible !important;
+  }
+</style>
 </head>
 <body>
 <div id="stage" class="stage">
@@ -287,6 +297,7 @@
 (function() {
   const params = new URLSearchParams(window.location.search);
   const token = params.get('token') || '';
+  const isPreview = params.get('preview') === '1' || params.get('preview') === 'true';
   const posOverride = (params.get('pos') || params.get('position') || '').toLowerCase();
   const alignOverride = (params.get('align') || '').toLowerCase();
   const fadeOverride = params.has('fade') ? parseInt(params.get('fade'), 10) : null;
@@ -495,12 +506,8 @@
       normalizePartialMode(snap && snap.partial_mode) ||
       normalizePartialMode(parsedStyle.subPartialMode) ||
       'italic';
-    overflowMode = (parsedStyle.subOverflowMode === 'strict') ? 'strict' : 'overflow';
-    if (edgeFadeOverride !== null) {
-      edgeFade = edgeFadeOverride;
-    } else {
-      edgeFade = parsedStyle.subEdgeFade !== false;
-    }
+    overflowMode = 'overflow';
+    edgeFade = false;
     if (maxLinesOverride !== null) {
       maxLines = maxLinesOverride;
     } else if (snap && typeof snap.max_lines === 'number') {
@@ -902,6 +909,26 @@
           }
         }
         applyLayout(snap);
+        if (isPreview) {
+          setSpeaking(true);
+          const langs = (snap && Array.isArray(snap.target_languages) && snap.target_languages.length > 0) ? snap.target_languages : ['en', 'es', 'ja'];
+          const sampleMap = {
+            en: { label: 'EN', text: 'Hello everyone! Welcome to the stream today.', orig: true },
+            es: { label: 'ES', text: '¡Hola a todos! Bienvenidos a la transmisión de hoy.', orig: false },
+            ja: { label: 'JA', text: '皆さんこんにちは！今日の配信へようこそ。', orig: false },
+            tl: { label: 'TL', text: 'Kumusta kayong lahat! Maligayang pagdating sa stream.', orig: false }
+          };
+          const lines = langs.map(function(code, idx) {
+            const c = String(code || '').toLowerCase();
+            const item = sampleMap[c] || { label: c.toUpperCase(), text: 'Live subtitle preview text (' + c.toUpperCase() + ')', orig: idx === 0 };
+            return { lang: c, label: item.label, text: item.text, is_original: idx === 0 || item.orig };
+          });
+          rollingUtts = [];
+          upsertRollingUtterance({ id: 'preview-sub', is_partial: false }, lines);
+          renderRollingDOM(true);
+          clearFadeTimer();
+          return;
+        }
         setSpeaking(snap && snap.speaking);
         if (snap && snap.latest && Array.isArray(snap.latest.lines) && snap.latest.lines.length > 0) {
           const last = rollingUtts.length > 0 ? rollingUtts[rollingUtts.length - 1] : null;
@@ -943,6 +970,11 @@
   }
   window.addEventListener('beforeunload', closeSSE);
   window.addEventListener('pagehide', closeSSE);
+  window.addEventListener('message', function(ev) {
+    if (ev.origin === window.location.origin && ev.data && ev.data.type === 'tc:overlay:close') {
+      closeSSE();
+    }
+  });
   window.addEventListener('resize', function() {
     if (maxLines > 0) {
       rowsEl.querySelectorAll('.lang-text').forEach(function(el) {

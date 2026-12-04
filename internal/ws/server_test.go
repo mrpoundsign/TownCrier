@@ -414,6 +414,7 @@ func TestServerHTTPRESTAndAuth(t *testing.T) {
 func TestServerOverlayEndpointsAndFeatureGating(t *testing.T) {
 	ctrl := newMockController()
 	srv := NewServer(ctrl)
+	srv.SetOverlayMode("individual")
 	// Enable only TTS Overlay initially (Control API false, Chat Overlay false)
 	srv.SetFeatures(false, true, false)
 
@@ -602,7 +603,8 @@ func TestServerOverlayEndpointsAndFeatureGating(t *testing.T) {
 		t.Fatalf("expected SSE data containing 'Live via SSE!', got %q", gotData)
 	}
 
-	// 7. Test /overlay/preview (always on when an overlay is enabled), opt-in /overlay/designer (404 by default), and /api/overlay/style
+	// 7. Test /overlay/preview (Unified mode), opt-in /overlay/designer (404 by default), and /api/overlay/style
+	srv.SetOverlayMode("unified")
 	resPreview, err := client.Get(baseURL + "/overlay/preview")
 	if err != nil {
 		t.Fatalf("GET /overlay/preview failed: %v", err)
@@ -689,6 +691,7 @@ func TestServerOverlayEndpointsAndFeatureGating(t *testing.T) {
 func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 	ctrl := newMockController()
 	srv := NewServer(ctrl)
+	srv.SetOverlayMode("individual")
 	// Disable Control API, TTS Overlay, and Chat Overlay -> ONLY Subtitles Overlay enabled
 	srv.SetFeatures(false, false, false)
 	srv.SetSubtitlesOverlayEnabled(true)
@@ -712,8 +715,8 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 		t.Fatalf("unexpected /overlay/subtitles response: status=%d", resSub.StatusCode)
 	}
 
-	// 2. /overlay/preview works when only Subtitles Overlay is enabled, while /overlay/designer requires opt-in
-	resPreviewSub, err := client.Get(baseURL + "/overlay/preview")
+	// 2. /overlay/preview?target=subtitles works when only Subtitles Overlay is enabled, while /overlay/designer requires opt-in
+	resPreviewSub, err := client.Get(baseURL + "/overlay/preview?target=subtitles")
 	if err != nil {
 		t.Fatalf("GET /overlay/preview failed: %v", err)
 	}
@@ -789,6 +792,7 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 	}
 
 	// 5. /overlay unified canvas endpoint + POST /api/overlay/style target="unified"
+	srv.SetOverlayMode("unified")
 	resUni, err := client.Get(baseURL + "/overlay")
 	if err != nil {
 		t.Fatalf("GET /overlay failed: %v", err)
@@ -811,6 +815,7 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 		}
 	}
 
+	srv.SetOverlayMode("individual")
 	resSubHTML, err := client.Get(baseURL + "/overlay/subtitles")
 	if err != nil {
 		t.Fatalf("GET /overlay/subtitles failed: %v", err)
@@ -935,6 +940,11 @@ func TestOverlayEmoteAndCheermoteSupport(t *testing.T) {
 	client := &http.Client{Timeout: 3 * time.Second}
 
 	for _, route := range []string{"/overlay/chat", "/overlay"} {
+		if route == "/overlay" {
+			srv.SetOverlayMode("unified")
+		} else {
+			srv.SetOverlayMode("individual")
+		}
 		res, err := client.Get(baseURL + route)
 		if err != nil {
 			t.Fatalf("GET %s failed: %v", route, err)
@@ -1199,6 +1209,7 @@ func TestBroadcastOverlayChatReloadTargetsChatStreamOnly(t *testing.T) {
 func TestOverlayAvatarEndpointTikTokLikesStreamAndQueryOverrides(t *testing.T) {
 	ctrl := newMockController()
 	srv := NewServer(ctrl)
+	srv.SetOverlayMode("individual")
 	srv.SetFeatures(false, false, true)
 	if err := srv.Start("127.0.0.1", 0, ""); err != nil {
 		t.Fatalf("Start failed: %v", err)
@@ -1307,6 +1318,7 @@ func TestOverlayAvatarEndpointTikTokLikesStreamAndQueryOverrides(t *testing.T) {
 func TestOverlayChatSummaryPositionAndScrollDirection(t *testing.T) {
 	ctrl := newMockController()
 	srv := NewServer(ctrl)
+	srv.SetOverlayMode("individual")
 	srv.SetFeatures(false, false, true)
 	if err := srv.Start("127.0.0.1", 0, ""); err != nil {
 		t.Fatalf("Start failed: %v", err)

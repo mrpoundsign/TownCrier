@@ -168,6 +168,11 @@ func (s *Server) servePluginOverlayAsset(w http.ResponseWriter, r *http.Request,
 		http.Error(w, "invalid overlay asset path", http.StatusBadRequest)
 		return
 	}
+	isHTMLAsset := cleanAsset == "index.html" || strings.HasSuffix(strings.ToLower(cleanAsset), ".html")
+	if s.OverlayMode() == "unified" && isHTMLAsset && r.URL.Query().Get("embedded") != "1" {
+		http.Error(w, "Individual plugin overlays are disabled in Unified mode", http.StatusNotFound)
+		return
+	}
 
 	prov, hasProv := s.ctrl.(PluginOverlayProvider)
 	if !hasProv || prov == nil {

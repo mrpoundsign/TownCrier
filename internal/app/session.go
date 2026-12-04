@@ -371,6 +371,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	s.wsServer = ws.NewServer(s)
 	initCtrlOn, initTTSOverlayOn, initChatOverlayOn, _ := cfgClone.EffectiveWebSocketFeatures()
 	s.wsServer.SetFeatures(initCtrlOn, initTTSOverlayOn, initChatOverlayOn)
+	s.wsServer.SetOverlayMode(cfgClone.WebSocket.OverlayMode)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfgClone.EffectiveSubtitlesOverlayEnabled())
 	s.wsServer.SetOverlayDesignerEnabled(cfgClone.WebSocket.OverlayDesignerEnabled)
 
@@ -2183,6 +2184,7 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 	}
 	authToken := s.WebSocketAuthToken()
 	s.wsServer.SetFeatures(controlOn, ttsOverlayOn, chatOverlayOn)
+	s.wsServer.SetOverlayMode(cfg.WebSocket.OverlayMode)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfg.EffectiveSubtitlesOverlayEnabled())
 	s.wsServer.SetOverlayDesignerEnabled(cfg.WebSocket.OverlayDesignerEnabled)
 	s.wsServer.SetAuthToken(authToken)

@@ -475,3 +475,19 @@ func walkTargetYOffset(node, target fyne.CanvasObject, accumY float32) (float32,
 	}
 	return 0, false
 }
+
+// RefreshLayout forces the sectioned panel's page holder, scroll container, and root to re-compute layout.
+func (sp *sectionedPanel) RefreshLayout() {
+	if sp == nil {
+		return
+	}
+	if sp.pageHolder != nil {
+		sp.pageHolder.Refresh()
+	}
+	if sp.scroll != nil {
+		sp.scroll.Refresh()
+	}
+	if sp.root != nil {
+		sp.root.Refresh()
+	}
+}

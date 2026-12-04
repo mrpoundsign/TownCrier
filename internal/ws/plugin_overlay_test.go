@@ -101,6 +101,7 @@ func TestPluginOverlayRoutesAndSSE(t *testing.T) {
 		},
 	}
 	srv := NewServer(ctrl)
+	srv.SetOverlayMode("individual")
 	require.NoError(t, srv.Start("127.0.0.1", 0, ""))
 	defer func() { _ = srv.Stop() }()
 
@@ -341,4 +342,66 @@ func TestPluginOverlayWidgetsReplayStateStyleDesignerAndSDK(t *testing.T) {
 	require.NoError(t, err)
 	_ = res404.Body.Close()
 	require.Equal(t, http.StatusNotFound, res404.StatusCode)
+}
+
+func TestOverlayModeStrictRouteGating(t *testing.T) {
+	ctrl := &mockPluginOverlayController{
+		assets: map[string]struct {
+			ct   string
+			body []byte
+		}{
+			"com.example.dj:index.html": {ct: "text/html; charset=utf-8", body: []byte("<html><body>deck</body></html>")},
+			"com.example.dj:app.js":     {ct: "application/javascript", body: []byte("console.log('ok');")},
+		},
+		widgets: []PluginOverlayWidget{
+			{
+				Key:        "plugin:com.example.dj:deck",
+				PluginUUID: "com.example.dj",
+				WidgetID:   "deck",
+				EntryAsset: "index.html",
+			},
+		},
+	}
+
+	srv := NewServer(ctrl)
+	srv.SetFeatures(false, true, true)
+	srv.SetSubtitlesOverlayEnabled(true)
+	require.NoError(t, srv.Start("127.0.0.1", 0, ""))
+	defer func() { _ = srv.Stop() }()
+
+	baseURL := "http://" + srv.Addr()
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	getStatus := func(path string) int {
+		resp, err := client.Get(baseURL + path)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Unified mode: /overlay + unified preview + embedded plugin assets allowed; individual HTML routes return 404.
+	srv.SetOverlayMode("unified")
+	require.Equal(t, http.StatusOK, getStatus("/overlay"))
+	require.Equal(t, http.StatusOK, getStatus("/overlay/preview"))
+	require.Equal(t, http.StatusOK, getStatus("/overlay/preview?target=unified"))
+	require.Equal(t, http.StatusOK, getStatus("/plugins/com.example.dj/overlay?embedded=1"))
+	require.Equal(t, http.StatusOK, getStatus("/plugins/com.example.dj/overlay/app.js"))
+	require.Equal(t, http.StatusNotFound, getStatus("/overlay/tts"))
+	require.Equal(t, http.StatusNotFound, getStatus("/overlay/chat"))
+	require.Equal(t, http.StatusNotFound, getStatus("/overlay/subtitles"))
+	require.Equal(t, http.StatusNotFound, getStatus("/overlay/preview?target=chat"))
+	require.Equal(t, http.StatusNotFound, getStatus("/plugins/com.example.dj/overlay"))
+
+	// Individual mode: individual HTML routes + per-target previews allowed; unified /overlay returns 404.
+	srv.SetOverlayMode("individual")
+	require.Equal(t, http.StatusNotFound, getStatus("/overlay"))
+	require.Equal(t, http.StatusNotFound, getStatus("/overlay/preview"))
+	require.Equal(t, http.StatusNotFound, getStatus("/overlay/preview?target=unified"))
+	require.Equal(t, http.StatusOK, getStatus("/overlay/tts"))
+	require.Equal(t, http.StatusOK, getStatus("/overlay/chat"))
+	require.Equal(t, http.StatusOK, getStatus("/overlay/subtitles"))
+	require.Equal(t, http.StatusOK, getStatus("/overlay/preview?target=tts"))
+	require.Equal(t, http.StatusOK, getStatus("/overlay/preview?target=chat"))
+	require.Equal(t, http.StatusOK, getStatus("/overlay/preview?target=subtitles"))
+	require.Equal(t, http.StatusOK, getStatus("/plugins/com.example.dj/overlay"))
 }

@@ -6,6 +6,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/widget"
 	"github.com/stretchr/testify/require"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
@@ -89,11 +90,6 @@ func TestOBSPanelSectionsAndOptInDesignerToggle(t *testing.T) {
 	}
 	require.Equal(t, []string{
 		"Core Overlays",
-		"Canvas Layout",
-		"Chat & TTS Style",
-		"Subtitles Style",
-		"Plugin Overlays",
-		"Plugin Styles",
 		"Stream Deck & API",
 	}, labels)
 
@@ -324,6 +320,12 @@ func canvasTreeContains(root, target fyne.CanvasObject) bool {
 				return true
 			}
 		}
+	case *widget.Accordion:
+		for _, item := range n.Items {
+			if item != nil && canvasTreeContains(item.Detail, target) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -332,6 +334,8 @@ func TestChatTTSBehaviorControlsMovedIntoStyleTab(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.TTS.Enabled = true
 	cfg.Logging.Enabled = true
+	cfg.WebSocket.TTSOverlayEnabled = true
+	cfg.WebSocket.ChatOverlayEnabled = true
 
 	view, _ := newIsolatedOverlaySettingsView(t, cfg)
 	require.NotNil(t, view.wsControlCard)
@@ -341,15 +345,14 @@ func TestChatTTSBehaviorControlsMovedIntoStyleTab(t *testing.T) {
 	moved := []fyne.CanvasObject{
 		view.wsChatOverlayPresetSelect,
 		view.wsChatOverlayFadeSelect,
-		view.wsTTSOverlayPosSelect,
 		view.wsChatOverlaySummaryCheck,
 		view.wsChatOverlayTikTokLikesCounterCheck,
 		view.wsChatOverlayTikTokLikesFeedCheck,
 	}
 	for i, obj := range moved {
 		require.NotNil(t, obj, "moved control %d should be initialized", i)
-		require.True(t, canvasTreeContains(view.overlayChatTTSEd.Card(), obj), "moved control %d should live in Chat & TTS Style", i)
-		require.False(t, canvasTreeContains(view.wsControlCard, obj), "moved control %d should not remain in Core Overlays", i)
+		require.True(t, canvasTreeContains(view.overlayChatTTSEd.ChatContent(), obj), "moved control %d should live in Chat Style", i)
+		require.True(t, canvasTreeContains(view.wsControlCard, obj), "moved control %d should now live in Core Overlays folding style section", i)
 	}
 
 	entries := view.buildSettingsSearchIndex()
@@ -357,8 +360,65 @@ func TestChatTTSBehaviorControlsMovedIntoStyleTab(t *testing.T) {
 	for _, entry := range entries {
 		if entry.Setting == "Show TikTok Live Likes Counter" {
 			foundCounter = true
-			require.Equal(t, "Chat & TTS Style", entry.Subsection)
+			require.Equal(t, "Core Overlays", entry.Subsection)
 		}
 	}
-	require.True(t, foundCounter, "expected settings search to index Show TikTok Live Likes Counter under Chat & TTS Style")
+	require.True(t, foundCounter, "expected settings search to index Show TikTok Live Likes Counter under Core Overlays")
+}
+
+func TestOverlayModeSwitchingAndModeSpecificControls(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.WebSocket.TTSOverlayEnabled = true
+	cfg.WebSocket.ChatOverlayEnabled = true
+	cfg.WebSocket.SubtitlesOverlayEnabled = true
+
+	view, sess := newIsolatedOverlaySettingsView(t, cfg)
+	require.NotNil(t, view.wsOverlayModeRadio)
+	require.NotNil(t, view.overlaySubtitlesEd)
+
+	// Unified mode by default: Unified section shown, Solo Max Lines hidden, Overflow controls shown.
+	require.Equal(t, "unified", sess.WSServer().OverlayMode())
+	require.True(t, canvasTreeContains(view.wsModeContentBox, view.wsUnifiedSection))
+	require.False(t, view.overlaySubtitlesEd.soloMaxLinesRow.Visible())
+	require.True(t, view.overlaySubtitlesEd.overflowModeRow.Visible())
+	require.True(t, view.overlaySubtitlesEd.overflowDirRow.Visible())
+	require.True(t, view.overlaySubtitlesEd.edgeFadeCheck.Visible())
+
+	// Switch to Individual Browser Sources mode.
+	view.wsOverlayModeRadio.SetSelected("Individual Browser Sources (Separate OBS Sources)")
+	require.Equal(t, "individual", sess.Config().WebSocket.OverlayMode)
+	require.Equal(t, "individual", sess.WSServer().OverlayMode())
+	require.False(t, canvasTreeContains(view.wsModeContentBox, view.wsUnifiedSection))
+	require.True(t, canvasTreeContains(view.wsModeContentBox, view.wsIndividualOverlaysHeader))
+	require.True(t, view.overlaySubtitlesEd.soloMaxLinesRow.Visible())
+	require.False(t, view.overlaySubtitlesEd.overflowModeRow.Visible())
+	require.False(t, view.overlaySubtitlesEd.overflowDirRow.Visible())
+	require.False(t, view.overlaySubtitlesEd.edgeFadeCheck.Visible())
+
+	// Independent override toggles for Chat, TTS, and Subtitles.
+	require.False(t, view.overlayChatTTSEd.chatOverrideCheck.Checked)
+	require.False(t, view.overlayChatTTSEd.chatOverrideBox.Visible())
+	view.overlayChatTTSEd.chatOverrideCheck.SetChecked(true)
+	require.True(t, view.overlayChatTTSEd.chatOverrideBox.Visible())
+
+	require.False(t, view.overlayChatTTSEd.ttsOverrideCheck.Checked)
+	require.False(t, view.overlayChatTTSEd.ttsOverrideBox.Visible())
+	view.overlayChatTTSEd.ttsOverrideCheck.SetChecked(true)
+	require.True(t, view.overlayChatTTSEd.ttsOverrideBox.Visible())
+
+	require.False(t, view.overlaySubtitlesEd.overrideGlobalCheck.Checked)
+	require.False(t, view.overlaySubtitlesEd.customStyleBox.Visible())
+	view.overlaySubtitlesEd.overrideGlobalCheck.SetChecked(true)
+	require.True(t, view.overlaySubtitlesEd.customStyleBox.Visible())
+
+	// Switch back to Unified mode cleanly without widget parenting issues.
+	view.wsOverlayModeRadio.SetSelected("Unified Canvas (Single OBS Browser Source)")
+	require.Equal(t, "unified", sess.Config().WebSocket.OverlayMode)
+	require.Equal(t, "unified", sess.WSServer().OverlayMode())
+	require.True(t, canvasTreeContains(view.wsModeContentBox, view.wsUnifiedSection))
+	require.False(t, view.overlaySubtitlesEd.soloMaxLinesRow.Visible())
+	require.True(t, view.overlaySubtitlesEd.overflowModeRow.Visible())
 }

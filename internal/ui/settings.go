@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"os"
@@ -197,244 +198,248 @@ type SettingsView struct {
 	prevUseGPU                bool
 	initializing              bool
 
-	onTTSChanged                      func(enabled bool)
-	onLoggingChanged                  func(enabled bool)
-	onBotChanged                      func(enabled bool)
-	onVoiceDetectionChanged           func(enabled bool)
-	onPluginOpenTab                   func(viewKey string)
-	onChatScaleChanged                func(pct int)
-	onLogLayoutChanged                func()
-	onAnimateEmotesChanged            func(enabled bool)
-	featuresCard                      *SectionCard
-	voiceDetectionCard                *SectionCard
-	vdConsumersLabel                  *widget.Label
-	ttsOutputModeCard                 *SectionCard
-	ttsOutputModeSelect               *widget.Select
-	idleTimeoutSelect                 *widget.Select
-	ttsModeStatusDot                  *canvas.Image
-	ttsModeStatusLabel                *widget.Label
-	ttsModeBadgeSlot                  *fyne.Container
-	playAlertCheck                    *widget.Check
-	alertSoundEntry                   *ScrollPassEntry
-	alertBrowseBtn                    *widget.Button
-	alertClearBtn                     *widget.Button
-	alertTestBtn                      *widget.Button
-	wsControlCard                     *SectionCard
-	wsPluginOverlaysCard              *SectionCard
-	wsAPICard                         *SectionCard
-	wsOpenPreviewBtn                  *widget.Button
-	wsOpenDesignerBtn                 *widget.Button
-	wsOverlayDesignerCheck            *widget.Check
-	wsOverlayDesignerSection          *fyne.Container
-	wsOverlayDesignerLink             *widget.Hyperlink
-	overlayCanvasEd                   *overlayCanvasEditor
-	overlayChatTTSEd                  *chatTTSStyleEditor
-	overlaySubtitlesEd                *subtitlesStyleEditor
-	overlayPluginEd                   *pluginOverlayStyleEditor
-	wsUnifiedSection                  *fyne.Container
-	wsUnifiedLink                     *widget.Hyperlink
-	wsCopyUnifiedBtn                  *widget.Button
-	wsUnifiedLayoutBtn                *widget.Button
-	wsIndividualOverlaysHeader        fyne.CanvasObject
-	wsTTSOverlayGroup                 *fyne.Container
-	wsTTSOverlayCheck                 *widget.Check
-	wsTTSOverlaySection               *fyne.Container
-	wsTTSOverlayPosSelect             *widget.Select
-	wsTTSOverlayLink                  *widget.Hyperlink
-	wsCopyTTSOverlayBtn               *widget.Button
-	wsChatOverlayGroup                *fyne.Container
-	wsChatOverlayCheck                *widget.Check
-	wsChatOverlaySection              *fyne.Container
+	onTTSChanged                         func(enabled bool)
+	onLoggingChanged                     func(enabled bool)
+	onBotChanged                         func(enabled bool)
+	onVoiceDetectionChanged              func(enabled bool)
+	onPluginOpenTab                      func(viewKey string)
+	onChatScaleChanged                   func(pct int)
+	onLogLayoutChanged                   func()
+	onAnimateEmotesChanged               func(enabled bool)
+	featuresCard                         *SectionCard
+	voiceDetectionCard                   *SectionCard
+	vdConsumersLabel                     *widget.Label
+	ttsOutputModeCard                    *SectionCard
+	ttsOutputModeSelect                  *widget.Select
+	idleTimeoutSelect                    *widget.Select
+	ttsModeStatusDot                     *canvas.Image
+	ttsModeStatusLabel                   *widget.Label
+	ttsModeBadgeSlot                     *fyne.Container
+	playAlertCheck                       *widget.Check
+	alertSoundEntry                      *ScrollPassEntry
+	alertBrowseBtn                       *widget.Button
+	alertClearBtn                        *widget.Button
+	alertTestBtn                         *widget.Button
+	wsControlCard                        *SectionCard
+	wsPluginOverlaysCard                 *SectionCard
+	wsAPICard                            *SectionCard
+	wsOpenPreviewBtn                     *widget.Button
+	wsOpenDesignerBtn                    *widget.Button
+	wsOverlayDesignerCheck               *widget.Check
+	wsOverlayDesignerSection             *fyne.Container
+	wsOverlayDesignerLink                *widget.Hyperlink
+	overlayCanvasEd                      *overlayCanvasEditor
+	overlayChatTTSEd                     *chatTTSStyleEditor
+	overlaySubtitlesEd                   *subtitlesStyleEditor
+	overlayPluginEd                      *pluginOverlayStyleEditor
+	wsUnifiedSection                     *fyne.Container
+	wsOverlayModeRadio                   *widget.RadioGroup
+	wsModeContentBox                     *fyne.Container
+	lastOverlayModeUISig                 string
+	wsUnifiedLink                        *widget.Hyperlink
+	wsCopyUnifiedBtn                     *widget.Button
+	wsIndividualOverlaysHeader           fyne.CanvasObject
+	wsTTSOverlayGroup                    *fyne.Container
+	wsTTSOverlayCheck                    *widget.Check
+	wsTTSOverlaySection                  *fyne.Container
+	wsTTSPreviewBtn                      *widget.Button
+	wsTTSOverlayLink                     *widget.Hyperlink
+	wsCopyTTSOverlayBtn                  *widget.Button
+	wsChatOverlayGroup                   *fyne.Container
+	wsChatOverlayCheck                   *widget.Check
+	wsChatOverlaySection                 *fyne.Container
+	wsChatPreviewBtn                     *widget.Button
 	wsChatOverlayPresetSelect            *widget.Select
 	wsChatOverlayFadeSelect              *widget.Select
 	wsChatOverlaySummaryPosSelect        *widget.Select
 	wsChatOverlayScrollDirSelect         *widget.Select
 	wsChatOverlaySummaryCheck            *widget.Check
-	wsChatOverlayTikTokLikesCounterCheck  *widget.Check
-	wsChatOverlayTikTokLikesFeedCheck     *widget.Check
-	wsChatOverlayPresetMap                map[string]string
-	wsChatOverlayLink                 *widget.Hyperlink
-	wsCopyChatOverlayBtn              *widget.Button
-	wsSubtitlesOverlayGroup           *fyne.Container
-	wsSubtitlesOverlayCheck           *widget.Check
-	wsSubtitlesOverlaySection         *fyne.Container
-	wsSubtitlesOverlayLink            *widget.Hyperlink
-	wsCopySubtitlesOverlayBtn         *widget.Button
-	wsPluginOverlaysSection           *fyne.Container
-	wsEnabledCheck                    *widget.Check
-	wsControlSection                  *fyne.Container
-	wsNetSection                      *fyne.Container
-	wsHostEntry                       *ScrollPassEntry
-	wsPortEntry                       *ScrollPassEntry
-	wsTokenEntry                      *ScrollPassEntry
-	wsGenerateTokenBtn                *widget.Button
-	wsCopyTokenBtn                    *widget.Button
-	wsStatusDot                       *canvas.Image
-	wsStatusLabel                     *widget.Label
-	wsRevealLANIPs                    bool
-	wsLANIfaces                       []ws.NetworkInterface
-	wsIfaceEnumerator                 func() []ws.NetworkInterface
-	wsOverlayHostBar                  *fyne.Container
-	wsOverlayHostSelect               *widget.Select
-	wsOverlayHostMap                  map[string]ws.OverlayHostOption
-	wsOverlayCustomEntry              *ScrollPassEntry
-	wsOverlayCustomRow                *fyne.Container
-	wsRevealOverlayBtn                *widget.Button
-	wsListenSelect                    *widget.Select
-	wsListenMap                       map[string]string
-	wsCustomHostRow                   *fyne.Container
-	wsRevealNetBtn                    *widget.Button
-	wsApplyNetBtn                     *widget.Button
-	wsLANAuthWarnRow                  *fyne.Container
-	streamDeckInstallBtn              *widget.Button
-	streamDeckStatusLabel             *widget.Label
-	streamDeckPluginsDir              string
-	poundControlInstallBtn            *widget.Button
-	poundControlStatusLabel           *widget.Label
-	poundControlWasmDir               string
-	poundControlSrcWasm               string
-	onOverlayChanged                  func()
-	generalBox                        *fyne.Container
-	obsBox                            *fyne.Container
-	ttsBox                            *fyne.Container
-	enableTTSCheck                    *widget.Check
-	enableLogCheck                    *widget.Check
-	enableBotCheck                    *widget.Check
-	enableTranslationCheck            *widget.Check
-	enableVoiceDetectionCheck         *widget.Check
-	enableVoiceSubtitlesCheck         *widget.Check
-	checkUpdatesCheck                 *widget.Check
-	generalSummarySubVal              *canvas.Text
-	generalSummaryPlatVal             *canvas.Text
-	chatTranslationLangCard           *SectionCard
-	chatTranslationChimeCard          *SectionCard
-	translationScrollBody             *fyne.Container
-	translationTargetSelect           *widget.Select
-	translationConfSelect             *widget.Select
-	translationIgnoreListBox          *fyne.Container
-	translationIgnoreEntry            *ScrollPassEntry
-	translationIgnoreAddBtn           *widget.Button
-	translationIgnorePreviewLbl       *widget.Label
-	translationIgnoreRefresh          func()
-	translationRoutingSelect          *widget.Select
-	translationNodesBox               *fyne.Container
-	translationNodeHoverLbl           *widget.Label
-	translationRefreshNodes           func()
-	translationSelectedNode           string
-	translationConfigDrawer           *fyne.Container
-	translationDoneConfigBtn          *widget.Button
-	translationProviderSelect         *widget.Select
-	translationLimitLabel             *widget.Label
-	translationGuideLink              *widget.Hyperlink
-	translationKeyLink                *widget.Hyperlink
-	translationTOSLink                *widget.Hyperlink
-	translationQuotaLink              *widget.Hyperlink
-	translationQuotaSep               *widget.Label
-	translationEmailEntry             *ScrollPassEntry
-	translationEndpointEntry          *ScrollPassEntry
-	translationModelEntry             *ScrollPassEntry
-	translationAPIKeyEntry            *ScrollPassEntry
-	translationTestEntry              *ScrollPassEntry
-	translationTestBtn                *widget.Button
-	translationTestResultLbl          *widget.Label
-	translationCacheStatsLbl          *widget.Label
-	translationClearCacheBtn          *widget.Button
-	translationRefreshCacheStats      func()
-	translationTooltipLayer           *fyne.Container
-	translationTooltipBubble          *fyne.Container
-	translationTooltipText            *canvas.Text
-	translationEmailBox               *fyne.Container
-	translationEndpointBox            *fyne.Container
-	translationModelBox               *fyne.Container
-	translationAPIKeyBox              *fyne.Container
-	translationChimeCheck             *widget.Check
-	translationChimeEntry             *ScrollPassEntry
-	translationChimeBrowseBtn         *widget.Button
-	translationChimeClearBtn          *widget.Button
-	translationChimeTestBtn           *widget.Button
-	globalVoiceCard                   *SectionCard
-	audioInputCard                    *SectionCard
-	audioCard                         *SectionCard
-	soundsAlertsCard                  *SectionCard
-	micGateCard                       *SectionCard
-	audioInputMicBar                  *LevelMeter
-	audioInputMicStatus               *widget.Label
-	audioInputConsumersBox            *fyne.Container
-	micMuteBtn                        *widget.Button
-	micMuteStateLbl                   *widget.Label
-	ttsOutputDeviceLbl                *widget.Label
-	ttsMicGateSummaryLbl              *widget.Label
-	ttsOfflineChimeLbl                *widget.Label
-	micGateSourceLbl                  *widget.Label
-	sttMicSourceLbl                   *widget.Label
-	wakeBeepSummaryLbl                *widget.Label
-	translationChimeSummaryLbl        *widget.Label
-	rulesMentionSoundSummaryLbl       *widget.Label
-	presetSelect                      *widget.Select
-	gpuCheck                          *widget.Check
-	threadsSlider                     *widget.Slider
-	idleSelect                        *widget.Select
-	modelChecks                       map[string]*widget.Check
-	modelUpdateStatuses               map[string]tts.ModelUpdateStatus
-	modelUpdatesStatusLbl             *widget.Label
-	checkModelUpdatesBtn              *widget.Button
-	updateModelsBtn                   *widget.Button
-	activeReplacementWizard           *VoiceReplacementWizard
-	deviceRefreshBtn                  *widget.Button
-	rulesNamesCheck                   *widget.Check
-	rulesNaturalizeCheck              *widget.Check
-	rulesCoalesceSelect               *widget.Select
-	rulesEmotesCheck                  *widget.Check
-	rulesDedupeCheck                  *widget.Check
-	rulesDupWordsSelect               *widget.Select
-	rulesStripZalgoCheck              *widget.Check
-	rulesStripASCIIArtCheck           *widget.Check
-	rulesCopypastaSelect              *widget.Select
-	rulesPlatformCheck                *widget.Check
-	rulesMentionsModeSelect           *widget.Select
-	rulesAllowBroadcasterCheck        *widget.Check
-	rulesPlayAlertIgnoredMentionCheck *widget.Check
-	rulesMentionSubBox                fyne.CanvasObject
-	rulesMentionHintWrap              fyne.CanvasObject
-	rulesHashVoicesCheck              *widget.Check
-	rulesSmartGenderCheck             *widget.Check
-	rulesUnknownGenderSelect          *widget.Select
-	rulesPermittedVoicesLabel         *widget.Label
-	rulesPermittedVoicesBtn           *widget.Button
-	rulesAvoidReservedCheck           *widget.Check
-	rulesAutoBlendSlider              *widget.Slider
-	rulesAutoBlendValueLabel          *widget.Label
-	rulesViewAutoBlendsBtn            *widget.Button
-	hotkeyCtrlCheck                   *widget.Check
-	hotkeyShiftCheck                  *widget.Check
-	hotkeyAltCheck                    *widget.Check
-	hotkeyKeySelect                   *widget.Select
-	hotkeyRecordBtn                   *widget.Button
-	hotkeyResetBtn                    *widget.Button
-	modeHotkeyCtrlCheck               *widget.Check
-	modeHotkeyShiftCheck              *widget.Check
-	modeHotkeyAltCheck                *widget.Check
-	modeHotkeyKeySelect               *widget.Select
-	modeHotkeyRecordBtn               *widget.Button
-	modeHotkeyResetBtn                *widget.Button
-	defaultBadWordsCheck              *widget.Check
-	newWordEntry                      *ScrollPassEntry
-	addWordBtn                        *widget.Button
-	wordDeleteBtns                    []*widget.Button
-	knownBotsCheck                    *widget.Check
-	ignoreBroadcasterCheck            *widget.Check
-	refreshWords                      func()
-	refreshBots                       func()
-	exportBackupBtn                   *widget.Button
-	importBackupBtn                   *widget.Button
-	schemaSnapshotsBtn                *widget.Button
-	onBackupApplied                   func(newCfg *config.Config, dbRestored bool)
-	ttsEnabled                        bool
-	loggingEnabled                    bool
-	botEnabled                        bool
-	translationEnabled                bool
-	voiceDetectionEnabled             bool
-	voiceSubtitlesEnabled             bool
+	wsChatOverlayTikTokLikesCounterCheck *widget.Check
+	wsChatOverlayTikTokLikesFeedCheck    *widget.Check
+	wsChatOverlayPresetMap               map[string]string
+	wsChatOverlayLink                    *widget.Hyperlink
+	wsCopyChatOverlayBtn                 *widget.Button
+	wsSubtitlesOverlayGroup              *fyne.Container
+	wsSubtitlesOverlayCheck              *widget.Check
+	wsSubtitlesOverlaySection            *fyne.Container
+	wsSubtitlesPreviewBtn                *widget.Button
+	wsSubtitlesOverlayLink               *widget.Hyperlink
+	wsCopySubtitlesOverlayBtn            *widget.Button
+	wsPluginOverlaysSection              *fyne.Container
+	wsEnabledCheck                       *widget.Check
+	wsControlSection                     *fyne.Container
+	wsNetSection                         *fyne.Container
+	wsHostEntry                          *ScrollPassEntry
+	wsPortEntry                          *ScrollPassEntry
+	wsTokenEntry                         *ScrollPassEntry
+	wsGenerateTokenBtn                   *widget.Button
+	wsCopyTokenBtn                       *widget.Button
+	wsStatusDot                          *canvas.Image
+	wsStatusLabel                        *widget.Label
+	wsRevealLANIPs                       bool
+	wsLANIfaces                          []ws.NetworkInterface
+	wsIfaceEnumerator                    func() []ws.NetworkInterface
+	wsOverlayHostBar                     *fyne.Container
+	wsOverlayHostSelect                  *widget.Select
+	wsOverlayHostMap                     map[string]ws.OverlayHostOption
+	wsOverlayCustomEntry                 *ScrollPassEntry
+	wsOverlayCustomRow                   *fyne.Container
+	wsRevealOverlayBtn                   *widget.Button
+	wsListenSelect                       *widget.Select
+	wsListenMap                          map[string]string
+	wsCustomHostRow                      *fyne.Container
+	wsRevealNetBtn                       *widget.Button
+	wsApplyNetBtn                        *widget.Button
+	wsLANAuthWarnRow                     *fyne.Container
+	streamDeckInstallBtn                 *widget.Button
+	streamDeckStatusLabel                *widget.Label
+	streamDeckPluginsDir                 string
+	poundControlInstallBtn               *widget.Button
+	poundControlStatusLabel              *widget.Label
+	poundControlWasmDir                  string
+	poundControlSrcWasm                  string
+	onOverlayChanged                     func()
+	generalBox                           *fyne.Container
+	obsBox                               *fyne.Container
+	ttsBox                               *fyne.Container
+	enableTTSCheck                       *widget.Check
+	enableLogCheck                       *widget.Check
+	enableBotCheck                       *widget.Check
+	enableTranslationCheck               *widget.Check
+	enableVoiceDetectionCheck            *widget.Check
+	enableVoiceSubtitlesCheck            *widget.Check
+	checkUpdatesCheck                    *widget.Check
+	generalSummarySubVal                 *canvas.Text
+	generalSummaryPlatVal                *canvas.Text
+	chatTranslationLangCard              *SectionCard
+	chatTranslationChimeCard             *SectionCard
+	translationScrollBody                *fyne.Container
+	translationTargetSelect              *widget.Select
+	translationConfSelect                *widget.Select
+	translationIgnoreListBox             *fyne.Container
+	translationIgnoreEntry               *ScrollPassEntry
+	translationIgnoreAddBtn              *widget.Button
+	translationIgnorePreviewLbl          *widget.Label
+	translationIgnoreRefresh             func()
+	translationRoutingSelect             *widget.Select
+	translationNodesBox                  *fyne.Container
+	translationNodeHoverLbl              *widget.Label
+	translationRefreshNodes              func()
+	translationSelectedNode              string
+	translationConfigDrawer              *fyne.Container
+	translationDoneConfigBtn             *widget.Button
+	translationProviderSelect            *widget.Select
+	translationLimitLabel                *widget.Label
+	translationGuideLink                 *widget.Hyperlink
+	translationKeyLink                   *widget.Hyperlink
+	translationTOSLink                   *widget.Hyperlink
+	translationQuotaLink                 *widget.Hyperlink
+	translationQuotaSep                  *widget.Label
+	translationEmailEntry                *ScrollPassEntry
+	translationEndpointEntry             *ScrollPassEntry
+	translationModelEntry                *ScrollPassEntry
+	translationAPIKeyEntry               *ScrollPassEntry
+	translationTestEntry                 *ScrollPassEntry
+	translationTestBtn                   *widget.Button
+	translationTestResultLbl             *widget.Label
+	translationCacheStatsLbl             *widget.Label
+	translationClearCacheBtn             *widget.Button
+	translationRefreshCacheStats         func()
+	translationTooltipLayer              *fyne.Container
+	translationTooltipBubble             *fyne.Container
+	translationTooltipText               *canvas.Text
+	translationEmailBox                  *fyne.Container
+	translationEndpointBox               *fyne.Container
+	translationModelBox                  *fyne.Container
+	translationAPIKeyBox                 *fyne.Container
+	translationChimeCheck                *widget.Check
+	translationChimeEntry                *ScrollPassEntry
+	translationChimeBrowseBtn            *widget.Button
+	translationChimeClearBtn             *widget.Button
+	translationChimeTestBtn              *widget.Button
+	globalVoiceCard                      *SectionCard
+	audioInputCard                       *SectionCard
+	audioCard                            *SectionCard
+	soundsAlertsCard                     *SectionCard
+	micGateCard                          *SectionCard
+	audioInputMicBar                     *LevelMeter
+	audioInputMicStatus                  *widget.Label
+	audioInputConsumersBox               *fyne.Container
+	micMuteBtn                           *widget.Button
+	micMuteStateLbl                      *widget.Label
+	ttsOutputDeviceLbl                   *widget.Label
+	ttsMicGateSummaryLbl                 *widget.Label
+	ttsOfflineChimeLbl                   *widget.Label
+	micGateSourceLbl                     *widget.Label
+	sttMicSourceLbl                      *widget.Label
+	wakeBeepSummaryLbl                   *widget.Label
+	translationChimeSummaryLbl           *widget.Label
+	rulesMentionSoundSummaryLbl          *widget.Label
+	presetSelect                         *widget.Select
+	gpuCheck                             *widget.Check
+	threadsSlider                        *widget.Slider
+	idleSelect                           *widget.Select
+	modelChecks                          map[string]*widget.Check
+	modelUpdateStatuses                  map[string]tts.ModelUpdateStatus
+	modelUpdatesStatusLbl                *widget.Label
+	checkModelUpdatesBtn                 *widget.Button
+	updateModelsBtn                      *widget.Button
+	activeReplacementWizard              *VoiceReplacementWizard
+	deviceRefreshBtn                     *widget.Button
+	rulesNamesCheck                      *widget.Check
+	rulesNaturalizeCheck                 *widget.Check
+	rulesCoalesceSelect                  *widget.Select
+	rulesEmotesCheck                     *widget.Check
+	rulesDedupeCheck                     *widget.Check
+	rulesDupWordsSelect                  *widget.Select
+	rulesStripZalgoCheck                 *widget.Check
+	rulesStripASCIIArtCheck              *widget.Check
+	rulesCopypastaSelect                 *widget.Select
+	rulesPlatformCheck                   *widget.Check
+	rulesMentionsModeSelect              *widget.Select
+	rulesAllowBroadcasterCheck           *widget.Check
+	rulesPlayAlertIgnoredMentionCheck    *widget.Check
+	rulesMentionSubBox                   fyne.CanvasObject
+	rulesMentionHintWrap                 fyne.CanvasObject
+	rulesHashVoicesCheck                 *widget.Check
+	rulesSmartGenderCheck                *widget.Check
+	rulesUnknownGenderSelect             *widget.Select
+	rulesPermittedVoicesLabel            *widget.Label
+	rulesPermittedVoicesBtn              *widget.Button
+	rulesAvoidReservedCheck              *widget.Check
+	rulesAutoBlendSlider                 *widget.Slider
+	rulesAutoBlendValueLabel             *widget.Label
+	rulesViewAutoBlendsBtn               *widget.Button
+	hotkeyCtrlCheck                      *widget.Check
+	hotkeyShiftCheck                     *widget.Check
+	hotkeyAltCheck                       *widget.Check
+	hotkeyKeySelect                      *widget.Select
+	hotkeyRecordBtn                      *widget.Button
+	hotkeyResetBtn                       *widget.Button
+	modeHotkeyCtrlCheck                  *widget.Check
+	modeHotkeyShiftCheck                 *widget.Check
+	modeHotkeyAltCheck                   *widget.Check
+	modeHotkeyKeySelect                  *widget.Select
+	modeHotkeyRecordBtn                  *widget.Button
+	modeHotkeyResetBtn                   *widget.Button
+	defaultBadWordsCheck                 *widget.Check
+	newWordEntry                         *ScrollPassEntry
+	addWordBtn                           *widget.Button
+	wordDeleteBtns                       []*widget.Button
+	knownBotsCheck                       *widget.Check
+	ignoreBroadcasterCheck               *widget.Check
+	refreshWords                         func()
+	refreshBots                          func()
+	exportBackupBtn                      *widget.Button
+	importBackupBtn                      *widget.Button
+	schemaSnapshotsBtn                   *widget.Button
+	onBackupApplied                      func(newCfg *config.Config, dbRestored bool)
+	ttsEnabled                           bool
+	loggingEnabled                       bool
+	botEnabled                           bool
+	translationEnabled                   bool
+	voiceDetectionEnabled                bool
+	voiceSubtitlesEnabled                bool
 
 	// Voice Detection & Subtitles controls (internal/ui/voice_subtitles_tab.go)
 	vsMicDeviceSelect       *widget.Select
@@ -1483,12 +1488,13 @@ func (v *SettingsView) SyncFromConfig() {
 	if v.wsTTSOverlayCheck != nil {
 		v.wsTTSOverlayCheck.SetChecked(v.cfg.WebSocket.TTSOverlayEnabled)
 	}
-	if v.wsTTSOverlayPosSelect != nil {
-		if strings.EqualFold(strings.TrimSpace(v.cfg.WebSocket.TTSOverlayPosition), "top") {
-			v.wsTTSOverlayPosSelect.SetSelected("Top")
+	if v.wsOverlayModeRadio != nil {
+		if config.NormalizeOverlayMode(v.cfg.WebSocket.OverlayMode) == "individual" {
+			v.wsOverlayModeRadio.SetSelected("Individual Browser Sources (Separate OBS Sources)")
 		} else {
-			v.wsTTSOverlayPosSelect.SetSelected("Bottom")
+			v.wsOverlayModeRadio.SetSelected("Unified Canvas (Single OBS Browser Source)")
 		}
+		v.lastOverlayModeUISig = ""
 	}
 	if v.wsChatOverlayCheck != nil {
 		v.wsChatOverlayCheck.SetChecked(v.cfg.WebSocket.ChatOverlayEnabled)
@@ -1711,11 +1717,6 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 
 	v.obsPanel = newPagedSectionPanel([]panelSection{
 		{Label: "Core Overlays", Target: v.wsControlCard},
-		{Label: "Canvas Layout", Target: v.overlayCanvasEd.Card()},
-		{Label: "Chat & TTS Style", Target: v.overlayChatTTSEd.Card()},
-		{Label: "Subtitles Style", Target: v.overlaySubtitlesEd.Card()},
-		{Label: "Plugin Overlays", Target: v.wsPluginOverlaysCard},
-		{Label: "Plugin Styles", Target: v.overlayPluginEd.Card()},
 		{Label: "Stream Deck & API", Target: v.wsAPICard},
 	})
 
@@ -2680,7 +2681,16 @@ func (v *SettingsView) refreshOverlayHostSelectOptions() {
 }
 
 func (v *SettingsView) openOverlayPreview() {
-	targetURL := v.localOverlayURL("/overlay/preview", nil)
+	v.openOverlayPreviewTarget("unified", nil)
+}
+
+func (v *SettingsView) openOverlayPreviewTarget(target string, extra map[string]string) {
+	q := make(map[string]string, len(extra)+1)
+	maps.Copy(q, extra)
+	if strings.TrimSpace(target) != "" {
+		q["target"] = target
+	}
+	targetURL := v.localOverlayURL("/overlay/preview", q)
 	if parsed, err := url.Parse(targetURL); err == nil {
 		_ = openExternalURL(parsed)
 	}
@@ -2688,6 +2698,177 @@ func (v *SettingsView) openOverlayPreview() {
 		app.Clipboard().SetContent(targetURL)
 	}
 	v.setStatus("👁 Opened Live Overlay Preview: " + v.displayOverlayURL(targetURL))
+}
+
+func (v *SettingsView) rebuildActiveOverlayModeUI(force bool) {
+	cfg := v.currentConfig()
+	mode := "unified"
+	var ttsOn, chatOn, subOn bool
+	if cfg != nil {
+		mode = config.NormalizeOverlayMode(cfg.WebSocket.OverlayMode)
+		ttsOn = cfg.WebSocket.TTSOverlayEnabled
+		chatOn = cfg.WebSocket.ChatOverlayEnabled
+		subOn = cfg.WebSocket.SubtitlesOverlayEnabled
+	}
+	if v.overlaySubtitlesEd != nil {
+		v.overlaySubtitlesEd.SetMode(mode)
+	}
+	if v.session != nil {
+		if srv := v.session.WSServer(); srv != nil {
+			srv.SetOverlayMode(mode)
+		}
+	}
+	if v.wsModeContentBox == nil {
+		return
+	}
+
+	var pluginWidgets []ws.PluginOverlayWidget
+	var pluginParts []string
+	if v.session != nil {
+		pluginWidgets = v.session.ListPluginOverlayWidgets()
+		for _, pw := range pluginWidgets {
+			pluginParts = append(pluginParts, pw.Key)
+		}
+	}
+	sig := fmt.Sprintf("%s|%t:%t:%t|%t:%t:%t|%s",
+		mode, v.ttsEnabled, v.loggingEnabled, v.voiceSubtitlesEnabled,
+		ttsOn, chatOn, subOn, strings.Join(pluginParts, ","),
+	)
+	if !force && sig == v.lastOverlayModeUISig {
+		return
+	}
+	v.lastOverlayModeUISig = sig
+
+	// Detach every previously mounted child before rebuilding so no Fyne widget ever has two parents.
+	v.wsModeContentBox.Objects = nil
+	if v.overlayCanvasEd != nil {
+		v.overlayCanvasEd.ClearLayers()
+	}
+
+	if mode == "unified" {
+		if v.overlayCanvasEd != nil {
+			v.overlayCanvasEd.RefreshFromConfig()
+			v.wsModeContentBox.Objects = []fyne.CanvasObject{
+				v.wsUnifiedSection,
+				v.overlayCanvasEd.Content(),
+			}
+		} else {
+			v.wsModeContentBox.Objects = []fyne.CanvasObject{v.wsUnifiedSection}
+		}
+		v.wsModeContentBox.Refresh()
+		return
+	}
+
+	items := make([]fyne.CanvasObject, 0, 5+len(pluginWidgets))
+	items = append(items, v.wsIndividualOverlaysHeader)
+
+	if v.ttsEnabled && v.wsTTSOverlayGroup != nil {
+		rows := []fyne.CanvasObject{
+			container.NewBorder(nil, nil, nil, container.NewHBox(v.wsCopyTTSOverlayBtn, v.wsTTSPreviewBtn), v.wsTTSOverlayCheck),
+		}
+		if ttsOn {
+			rows = append(rows, v.wsTTSOverlaySection)
+			if v.overlayChatTTSEd != nil {
+				rows = append(rows, newOverlayFoldingSection("Style & Options", v.overlayChatTTSEd.TTSContent(), v.refreshOverlayLayout))
+			}
+		}
+		items = append(items, NewRowCard(container.NewVBox(rows...)))
+	}
+
+	if v.loggingEnabled && v.wsChatOverlayGroup != nil {
+		rows := []fyne.CanvasObject{
+			container.NewBorder(nil, nil, nil, container.NewHBox(v.wsCopyChatOverlayBtn, v.wsChatPreviewBtn), v.wsChatOverlayCheck),
+		}
+		if chatOn {
+			rows = append(rows, v.wsChatOverlaySection)
+			if v.overlayChatTTSEd != nil {
+				rows = append(rows, newOverlayFoldingSection("Style & Options", v.overlayChatTTSEd.ChatContent(), v.refreshOverlayLayout))
+			}
+		}
+		items = append(items, NewRowCard(container.NewVBox(rows...)))
+	}
+
+	if v.voiceSubtitlesEnabled && v.wsSubtitlesOverlayGroup != nil {
+		rows := []fyne.CanvasObject{
+			container.NewBorder(nil, nil, nil, container.NewHBox(v.wsCopySubtitlesOverlayBtn, v.wsSubtitlesPreviewBtn), v.wsSubtitlesOverlayCheck),
+		}
+		if subOn {
+			rows = append(rows, v.wsSubtitlesOverlaySection)
+			if v.overlaySubtitlesEd != nil {
+				rows = append(rows, newOverlayFoldingSection("Style & Options", v.overlaySubtitlesEd.Content(), v.refreshOverlayLayout))
+			}
+		}
+		items = append(items, NewRowCard(container.NewVBox(rows...)))
+	}
+
+	if len(pluginWidgets) > 0 {
+		items = append(items, NewSubsectionHeader("Plugin Browser Sources"))
+		for _, pw := range pluginWidgets {
+			w := pw
+			asset := strings.TrimSpace(strings.TrimPrefix(w.EntryAsset, "/"))
+			pathRoute := "/plugins/" + url.PathEscape(w.PluginUUID) + "/overlay"
+			if asset != "" && asset != "index.html" {
+				pathRoute += "/" + asset
+			}
+			targetURL := v.overlayURL(pathRoute, map[string]string{"widget": w.WidgetID})
+			title := widgetDisplayTitle(w)
+
+			copyBtn := widget.NewButtonWithIcon("Copy URL", theme.ContentCopyIcon(), func() {
+				if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
+					app.Clipboard().SetContent(targetURL)
+				}
+				v.setStatus("✓ Copied Plugin Overlay URL: " + v.displayOverlayURL(targetURL))
+			})
+			copyBtn.Importance = widget.HighImportance
+
+			previewBtn := widget.NewButtonWithIcon("Open Live Preview", theme.VisibilityIcon(), func() {
+				v.openOverlayPreviewTarget("plugin:"+w.Key, map[string]string{
+					"route":  pathRoute,
+					"widget": w.WidgetID,
+					"title":  title,
+				})
+			})
+			previewBtn.Importance = widget.MediumImportance
+
+			link := widget.NewHyperlink(v.displayOverlayURL(targetURL), nil)
+			if parsed, err := url.Parse(targetURL); err == nil {
+				link.SetURL(parsed)
+			}
+
+			cardRows := []fyne.CanvasObject{
+				container.NewBorder(nil, nil, nil, container.NewHBox(copyBtn, previewBtn), widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})),
+				container.NewHBox(widget.NewLabel("URL:"), link),
+			}
+			if v.overlayPluginEd != nil {
+				cardRows = append(cardRows, newOverlayFoldingSection("Style & Options", v.overlayPluginEd.BuildWidgetContent(w), v.refreshOverlayLayout))
+			}
+			items = append(items, NewRowCard(container.NewVBox(cardRows...)))
+		}
+	}
+
+	v.wsModeContentBox.Objects = items
+	v.wsModeContentBox.Refresh()
+}
+
+func (v *SettingsView) refreshOverlayLayout() {
+	if v == nil {
+		return
+	}
+	if v.overlayCanvasEd != nil {
+		v.overlayCanvasEd.RefreshLayout()
+	}
+	if v.wsModeContentBox != nil {
+		v.wsModeContentBox.Refresh()
+	}
+	if v.wsControlCard != nil {
+		v.wsControlCard.Refresh()
+	}
+	if v.obsBox != nil {
+		v.obsBox.Refresh()
+	}
+	if v.obsPanel != nil {
+		v.obsPanel.RefreshLayout()
+	}
 }
 
 func (v *SettingsView) openOverlayDesignerTab(tab string) {
@@ -2800,28 +2981,6 @@ func (v *SettingsView) buildChatTTSBehaviorSection() fyne.CanvasObject {
 		v.wsChatOverlayScrollDirSelect.SetSelected("Scroll Up (Newest at Bottom)")
 	}
 
-	v.wsTTSOverlayPosSelect = widget.NewSelect([]string{"Bottom", "Top"}, func(selected string) {
-		if v.initializing {
-			return
-		}
-		pos := "bottom"
-		if strings.EqualFold(strings.TrimSpace(selected), "Top") {
-			pos = "top"
-		}
-		v.updateConfig(func(c *config.Config) {
-			c.WebSocket.TTSOverlayPosition = pos
-		})
-		if v.session != nil && v.session.WSServer() != nil {
-			v.session.WSServer().BroadcastOverlayReload()
-		}
-		v.setStatus("✓ Standalone /overlay/tts anchor set to: " + selected)
-	})
-	if strings.EqualFold(strings.TrimSpace(cfg.WebSocket.TTSOverlayPosition), "top") {
-		v.wsTTSOverlayPosSelect.SetSelected("Top")
-	} else {
-		v.wsTTSOverlayPosSelect.SetSelected("Bottom")
-	}
-
 	v.wsChatOverlaySummaryCheck = widget.NewCheck("Show Events Summary", func(checked bool) {
 		if v.initializing {
 			return
@@ -2885,7 +3044,6 @@ func (v *SettingsView) buildChatTTSBehaviorSection() fyne.CanvasObject {
 			NewFormRow(140, "Events & Likes Bar:", wrapSelectMinWidth(v.wsChatOverlaySummaryPosSelect, "Bottom (Default)")),
 			NewFormRow(140, "Chat Scroll Direction:", wrapSelectMinWidth(v.wsChatOverlayScrollDirSelect, "Scroll Up (Newest at Bottom)", "Scroll Down (Newest at Top)")),
 		),
-		NewFormRow(150, "Now-Speaking Anchor:", wrapCompactSelect(v.wsTTSOverlayPosSelect, 260)),
 		container.NewGridWithColumns(2,
 			v.wsChatOverlaySummaryCheck,
 			v.wsChatOverlayTikTokLikesCounterCheck,
@@ -3016,6 +3174,27 @@ func (v *SettingsView) refreshWSStatusLabel() {
 			v.wsOpenPreviewBtn.Disable()
 		}
 	}
+	if v.wsTTSPreviewBtn != nil {
+		if ttsOverlayOn {
+			v.wsTTSPreviewBtn.Enable()
+		} else {
+			v.wsTTSPreviewBtn.Disable()
+		}
+	}
+	if v.wsChatPreviewBtn != nil {
+		if chatOverlayOn {
+			v.wsChatPreviewBtn.Enable()
+		} else {
+			v.wsChatPreviewBtn.Disable()
+		}
+	}
+	if v.wsSubtitlesPreviewBtn != nil {
+		if subtitlesOverlayOn {
+			v.wsSubtitlesPreviewBtn.Enable()
+		} else {
+			v.wsSubtitlesPreviewBtn.Disable()
+		}
+	}
 	if v.wsOpenDesignerBtn != nil {
 		if anyOverlayOn {
 			v.wsOpenDesignerBtn.Enable()
@@ -3091,36 +3270,28 @@ func (v *SettingsView) refreshWSStatusLabel() {
 		}
 	}
 
-	if v.wsControlCard != nil {
-		v.wsControlCard.Refresh()
+	if v.overlayChatTTSEd != nil {
+		v.overlayChatTTSEd.RefreshFromConfig()
 	}
-	if v.wsPluginOverlaysCard != nil {
-		v.wsPluginOverlaysCard.Refresh()
-	}
-	if v.wsAPICard != nil {
-		v.wsAPICard.Refresh()
-	}
-	if v.overlayChatTTSEd != nil && v.overlayChatTTSEd.Card() != nil {
-		if v.ttsEnabled || v.loggingEnabled {
-			v.overlayChatTTSEd.Card().Show()
-			v.overlayChatTTSEd.RefreshFromConfig()
-		} else {
-			v.overlayChatTTSEd.Card().Hide()
-		}
-	}
-	if v.overlaySubtitlesEd != nil && v.overlaySubtitlesEd.Card() != nil {
-		if v.voiceSubtitlesEnabled {
-			v.overlaySubtitlesEd.Card().Show()
-			v.overlaySubtitlesEd.RefreshFromConfig()
-		} else {
-			v.overlaySubtitlesEd.Card().Hide()
-		}
-	}
-	if v.overlayCanvasEd != nil {
-		v.overlayCanvasEd.RefreshFromConfig()
+	if v.overlaySubtitlesEd != nil {
+		v.overlaySubtitlesEd.RefreshFromConfig()
 	}
 	if v.overlayPluginEd != nil {
 		v.overlayPluginEd.RefreshWidgets()
+	}
+	v.rebuildActiveOverlayModeUI(false)
+	activeMode := "unified"
+	if cfg != nil {
+		activeMode = config.NormalizeOverlayMode(cfg.WebSocket.OverlayMode)
+	}
+	if activeMode == "unified" && v.overlayCanvasEd != nil {
+		v.overlayCanvasEd.RefreshFromConfig()
+	}
+	if v.wsControlCard != nil {
+		v.wsControlCard.Refresh()
+	}
+	if v.wsAPICard != nil {
+		v.wsAPICard.Refresh()
 	}
 	if v.obsBox != nil {
 		v.obsBox.Refresh()
@@ -3285,7 +3456,7 @@ func (v *SettingsView) refreshPluginOverlaysSection() bool {
 			if v.overlayPluginEd != nil {
 				v.overlayPluginEd.SelectWidget(w.Key)
 			}
-			v.selectOBSSection("Plugin Styles")
+			v.selectOBSSection("Core Overlays")
 		})
 
 		link := widget.NewHyperlink(v.displayOverlayURL(targetURL), nil)
@@ -3390,14 +3561,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsTTSOverlayCheck.SetChecked(cfg.WebSocket.TTSOverlayEnabled)
 
-	openChatTTSStyle := func() {
-		v.selectOBSSection("Chat & TTS Style")
-	}
-	openSubtitlesStyle := func() {
-		v.selectOBSSection("Subtitles Style")
-	}
-
-	v.wsCopyTTSOverlayBtn = widget.NewButtonWithIcon("Copy Now-Speaking Overlay URL", theme.ContentCopyIcon(), func() {
+	v.wsCopyTTSOverlayBtn = widget.NewButtonWithIcon("Copy URL", theme.ContentCopyIcon(), func() {
 		targetURL := v.overlayURL("/overlay/tts", nil)
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 			app.Clipboard().SetContent(targetURL)
@@ -3425,12 +3589,8 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsCopyUnifiedBtn.Importance = widget.HighImportance
 
-	v.wsUnifiedLayoutBtn = widget.NewButtonWithIcon("Edit Canvas Layout", theme.GridIcon(), func() {
-		v.selectOBSSection("Canvas Layout")
-	})
-
 	v.wsUnifiedLink = widget.NewHyperlink("", nil)
-	unifiedInfo := widget.NewLabel("Recommended OBS Browser Source · Configure canvas resolution & layout in Canvas Layout.")
+	unifiedInfo := widget.NewLabel("Single OBS Browser Source · Drag, resize, and customize each enabled module below.")
 	unifiedInfo.Wrapping = fyne.TextWrapWord
 
 	v.wsUnifiedSection = container.NewVBox(
@@ -3438,7 +3598,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		NewAccentRowCard(container.NewVBox(
 			container.NewBorder(
 				nil, nil, nil,
-				container.NewHBox(v.wsCopyUnifiedBtn, v.wsUnifiedLayoutBtn),
+				container.NewHBox(v.wsCopyUnifiedBtn, v.wsOpenPreviewBtn),
 				container.NewHBox(
 					widget.NewLabelWithStyle("Unified OBS Canvas Overlay (/overlay — All Enabled Modules)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 					NewBadgePill("Recommended", badgeSky),
@@ -3449,25 +3609,22 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		), badgeSky),
 	)
 
-	ttsDesignerBtn := widget.NewButtonWithIcon("Customize Style", theme.ColorPaletteIcon(), openChatTTSStyle)
-	ttsDesignerBtn.Importance = widget.LowImportance
-
-	ttsOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 800×200 · Configure standalone anchor & style in Chat & TTS Style.")
+	ttsOverlayInfo := widget.NewLabel("Fills the OBS Browser Source window automatically (recommended: 800×200).")
 	ttsOverlayInfo.Wrapping = fyne.TextWrapWord
 
 	v.wsIndividualOverlaysHeader = NewSubsectionHeader("Individual Browser Sources")
+
+	v.wsTTSPreviewBtn = widget.NewButtonWithIcon("Open Live Preview", theme.VisibilityIcon(), func() {
+		v.openOverlayPreviewTarget("tts", nil)
+	})
+	v.wsTTSPreviewBtn.Importance = widget.MediumImportance
 
 	v.wsTTSOverlayLink = widget.NewHyperlink("", nil)
 	v.wsTTSOverlaySection = container.NewVBox(
 		container.NewHBox(widget.NewLabel("URL:"), v.wsTTSOverlayLink),
 		container.NewThemeOverride(ttsOverlayInfo, &mutedTextTheme{}),
 	)
-	v.wsTTSOverlayGroup = container.NewVBox(
-		NewRowCard(container.NewVBox(
-			container.NewBorder(nil, nil, nil, container.NewHBox(v.wsCopyTTSOverlayBtn, ttsDesignerBtn), v.wsTTSOverlayCheck),
-			v.wsTTSOverlaySection,
-		)),
-	)
+	v.wsTTSOverlayGroup = container.NewVBox()
 
 	// 2. OBS Live Chat & Alerts Overlay toggle + section
 	v.wsChatOverlayCheck = widget.NewCheck("Enable OBS Live Chat & Alerts Overlay (/overlay/chat)", func(checked bool) {
@@ -3492,7 +3649,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsChatOverlayCheck.SetChecked(cfg.WebSocket.ChatOverlayEnabled)
 
-	v.wsCopyChatOverlayBtn = widget.NewButtonWithIcon("Copy Chat Overlay URL", theme.ContentCopyIcon(), func() {
+	v.wsCopyChatOverlayBtn = widget.NewButtonWithIcon("Copy URL", theme.ContentCopyIcon(), func() {
 		targetURL := v.overlayURL("/overlay/chat", nil)
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 			app.Clipboard().SetContent(targetURL)
@@ -3501,10 +3658,12 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsCopyChatOverlayBtn.Importance = widget.MediumImportance
 
-	chatDesignerBtn := widget.NewButtonWithIcon("Customize Style", theme.ColorPaletteIcon(), openChatTTSStyle)
-	chatDesignerBtn.Importance = widget.LowImportance
+	v.wsChatPreviewBtn = widget.NewButtonWithIcon("Open Live Preview", theme.VisibilityIcon(), func() {
+		v.openOverlayPreviewTarget("chat", nil)
+	})
+	v.wsChatPreviewBtn.Importance = widget.MediumImportance
 
-	chatOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 450×700 · Configure Live Log, Auto-Fade, Summary, TikTok Likes & Style in Chat & TTS Style.")
+	chatOverlayInfo := widget.NewLabel("Fills the OBS Browser Source window automatically (recommended: 450×700).")
 	chatOverlayInfo.Wrapping = fyne.TextWrapWord
 
 	v.wsChatOverlayLink = widget.NewHyperlink("", nil)
@@ -3512,12 +3671,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		container.NewHBox(widget.NewLabel("URL:"), v.wsChatOverlayLink),
 		container.NewThemeOverride(chatOverlayInfo, &mutedTextTheme{}),
 	)
-	v.wsChatOverlayGroup = container.NewVBox(
-		NewRowCard(container.NewVBox(
-			container.NewBorder(nil, nil, nil, container.NewHBox(v.wsCopyChatOverlayBtn, chatDesignerBtn), v.wsChatOverlayCheck),
-			v.wsChatOverlaySection,
-		)),
-	)
+	v.wsChatOverlayGroup = container.NewVBox()
 
 	// 2b. OBS Multi-Language Voice Subtitles Overlay toggle + section
 	v.wsSubtitlesOverlayCheck = widget.NewCheck("Enable OBS Multi-Language Voice Subtitles Overlay (/overlay/subtitles)", func(checked bool) {
@@ -3539,7 +3693,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsSubtitlesOverlayCheck.SetChecked(cfg.WebSocket.SubtitlesOverlayEnabled)
 
-	v.wsCopySubtitlesOverlayBtn = widget.NewButtonWithIcon("Copy Subtitles Overlay URL", theme.ContentCopyIcon(), func() {
+	v.wsCopySubtitlesOverlayBtn = widget.NewButtonWithIcon("Copy URL", theme.ContentCopyIcon(), func() {
 		targetURL := v.overlayURL("/overlay/subtitles", nil)
 		if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 			app.Clipboard().SetContent(targetURL)
@@ -3548,22 +3702,20 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	})
 	v.wsCopySubtitlesOverlayBtn.Importance = widget.MediumImportance
 
-	subtitlesDesignerBtn := widget.NewButtonWithIcon("Customize Style", theme.ColorPaletteIcon(), openSubtitlesStyle)
-	subtitlesDesignerBtn.Importance = widget.LowImportance
-	subtitlesOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 1200×350 or 1920×1080 · Stacks languages from Voice Subtitles; configure lines & style in Subtitles Style.")
+	subtitlesOverlayInfo := widget.NewLabel("Fills the OBS Browser Source window automatically and fits to page (recommended: 1100×280).")
 	subtitlesOverlayInfo.Wrapping = fyne.TextWrapWord
+
+	v.wsSubtitlesPreviewBtn = widget.NewButtonWithIcon("Open Live Preview", theme.VisibilityIcon(), func() {
+		v.openOverlayPreviewTarget("subtitles", nil)
+	})
+	v.wsSubtitlesPreviewBtn.Importance = widget.MediumImportance
 
 	v.wsSubtitlesOverlayLink = widget.NewHyperlink("", nil)
 	v.wsSubtitlesOverlaySection = container.NewVBox(
 		container.NewHBox(widget.NewLabel("URL:"), v.wsSubtitlesOverlayLink),
 		container.NewThemeOverride(subtitlesOverlayInfo, &mutedTextTheme{}),
 	)
-	v.wsSubtitlesOverlayGroup = container.NewVBox(
-		NewRowCard(container.NewVBox(
-			container.NewBorder(nil, nil, nil, container.NewHBox(v.wsCopySubtitlesOverlayBtn, subtitlesDesignerBtn), v.wsSubtitlesOverlayCheck),
-			v.wsSubtitlesOverlaySection,
-		)),
-	)
+	v.wsSubtitlesOverlayGroup = container.NewVBox()
 
 	v.wsPluginOverlaysSection = container.NewVBox()
 	v.wsPluginOverlaysSection.Hide()
@@ -4094,22 +4246,60 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		container.NewThemeOverride(designerInfo, &mutedTextTheme{}),
 	)
 
+	const (
+		modeLabelUnified    = "Unified Canvas (Single OBS Browser Source)"
+		modeLabelIndividual = "Individual Browser Sources (Separate OBS Sources)"
+	)
+	v.wsModeContentBox = container.NewVBox()
+	v.wsOverlayModeRadio = widget.NewRadioGroup([]string{modeLabelUnified, modeLabelIndividual}, func(selected string) {
+		if v.initializing {
+			return
+		}
+		mode := "unified"
+		if selected == modeLabelIndividual {
+			mode = "individual"
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.OverlayMode = mode
+		})
+		if v.session != nil {
+			if srv := v.session.WSServer(); srv != nil {
+				srv.SetOverlayMode(mode)
+				srv.BroadcastOverlayReload()
+			}
+		}
+		v.rebuildActiveOverlayModeUI(true)
+		v.refreshWSStatusLabel()
+	})
+	v.wsOverlayModeRadio.Horizontal = true
+
+	initialMode := "unified"
+	if cfg != nil {
+		initialMode = config.NormalizeOverlayMode(cfg.WebSocket.OverlayMode)
+	}
+	if initialMode == "individual" {
+		v.wsOverlayModeRadio.SetSelected(modeLabelIndividual)
+	} else {
+		v.wsOverlayModeRadio.SetSelected(modeLabelUnified)
+	}
+
+	globalThemeAccordion := NewRowCard(newOverlayFoldingSection(
+		"Global Overlay Colors & Theme (Shared Defaults)",
+		v.overlayChatTTSEd.GlobalThemeContent(),
+		v.refreshOverlayLayout,
+	))
+
 	overlaysContent := container.NewVBox(
 		v.wsOverlayHostBar,
-		v.wsUnifiedSection,
-		v.wsIndividualOverlaysHeader,
-		v.wsTTSOverlayGroup,
-		v.wsChatOverlayGroup,
-		v.wsSubtitlesOverlayGroup,
+		NewSubsectionHeader("Overlay Mode"),
+		NewRowCard(v.wsOverlayModeRadio),
+		globalThemeAccordion,
+		v.wsModeContentBox,
 		NewSubsectionHeader("Optional Browser Tools"),
 		NewRowCard(container.NewVBox(
 			v.wsOverlayDesignerCheck,
 			v.wsOverlayDesignerSection,
 		)),
-	)
-
-	pluginOverlaysContent := container.NewVBox(
-		v.wsPluginOverlaysSection,
 	)
 
 	apiContent := container.NewVBox(
@@ -4123,14 +4313,12 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	v.syncRevealButtons()
 	v.refreshListenSelectOptions()
 	v.refreshOverlayHostSelectOptions()
+	v.rebuildActiveOverlayModeUI(true)
 	v.refreshWSStatusLabel()
 
-	overlaysCard := NewSectionCard("OBS Browser Source Overlays", "Unified canvas, Now-Speaking caption, Live Chat, and Voice Subtitles browser overlay endpoints", overlaysContent)
-	overlaysCard.SetHeaderRight(v.wsOpenPreviewBtn)
-	pluginOverlaysCard := NewSectionCard("Plugin Overlays", "OBS browser overlay routes registered by active TownCrier plugins", pluginOverlaysContent)
-	if !v.wsPluginOverlaysSection.Visible() {
-		pluginOverlaysCard.Hide()
-	}
+	overlaysCard := NewSectionCard("OBS Browser Source Overlays", "Operate in Unified Canvas or Individual Browser Sources mode", overlaysContent)
+	pluginOverlaysCard := NewSectionCard("Plugin Overlays", "OBS browser overlay routes registered by active TownCrier plugins", container.NewVBox())
+	pluginOverlaysCard.Hide()
 	apiCard := NewSectionCard("Stream Deck & Control API", "Elgato Stream Deck, PoundControl WASM, and local WebSocket/HTTP control server", apiContent)
 	return overlaysCard, pluginOverlaysCard, apiCard
 }

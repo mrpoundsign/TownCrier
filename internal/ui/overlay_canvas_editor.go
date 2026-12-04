@@ -25,6 +25,7 @@ type canvasStageItem struct {
 	key        string
 	title      string
 	sampleBody string
+	available  bool
 	enabled    bool
 	minW       float64
 	minH       float64
@@ -53,6 +54,7 @@ type unifiedCanvasStage struct {
 	dragAccumY    float32
 	lastStageSize fyne.Size
 	lastStagePos  fyne.Position
+	lastAvailW    float32
 
 	onSelect func(key string)
 	onChange func(key string, rect ws.UnifiedWidgetLayout, commit bool)
@@ -90,16 +92,17 @@ func (s *unifiedCanvasStage) SetState(w, h int, snap bool, selected string, item
 func (s *unifiedCanvasStage) stageMetrics(avail fyne.Size) (fyne.Position, fyne.Size) {
 	cw := float32(max(1, s.canvasW))
 	ch := float32(max(1, s.canvasH))
-	maxW := min(avail.Width, float32(680))
+	maxW := min(avail.Width, float32(1200))
+	maxH := float32(680)
 	if ch > cw {
-		maxW = min(avail.Width, float32(340))
+		maxW = min(avail.Width, float32(460))
+		maxH = float32(620)
 	}
 	if maxW < 120 {
 		maxW = avail.Width
 	}
-	maxH := float32(400)
 	if avail.Height > 120 {
-		maxH = min(avail.Height, float32(420))
+		maxH = min(avail.Height, maxH)
 	}
 	stageW := maxW
 	stageH := stageW * ch / cw
@@ -117,9 +120,13 @@ func (s *unifiedCanvasStage) MinSize() fyne.Size {
 	cw := float32(max(1, s.canvasW))
 	ch := float32(max(1, s.canvasH))
 	if ch > cw {
-		return fyne.NewSize(240, 380)
+		return fyne.NewSize(340, 560)
 	}
-	h := max(float32(220), min(float32(360), 540*ch/cw))
+	targetW := float32(900)
+	if s.lastAvailW > 460 {
+		targetW = min(s.lastAvailW, float32(1120))
+	}
+	h := max(float32(360), min(float32(620), targetW*ch/cw))
 	return fyne.NewSize(460, h)
 }
 
@@ -152,7 +159,7 @@ func (s *unifiedCanvasStage) hitTest(pos fyne.Position) (key string, isResize bo
 		bw := float32(it.rect.W/100) * stageSize.Width
 		bh := float32(it.rect.H/100) * stageSize.Height
 		if pos.X >= bx && pos.X <= bx+bw && pos.Y >= by && pos.Y <= by+bh {
-			handleSize := float32(20)
+			handleSize := float32(22)
 			resize := pos.X >= bx+bw-handleSize && pos.Y >= by+bh-handleSize
 			return it.key, resize, true
 		}
@@ -383,7 +390,30 @@ func (r *canvasStageRenderer) ensureBoxPool(n int) {
 	}
 }
 
+func fitCanvasText(txt *canvas.Text, raw string, maxW float32) string {
+	if txt == nil || maxW <= 8 {
+		return ""
+	}
+	txt.Text = raw
+	if txt.MinSize().Width <= maxW {
+		return raw
+	}
+	runes := []rune(raw)
+	for len(runes) > 1 {
+		runes = runes[:len(runes)-1]
+		cand := string(runes) + "…"
+		txt.Text = cand
+		if txt.MinSize().Width <= maxW {
+			return cand
+		}
+	}
+	return ""
+}
+
 func (r *canvasStageRenderer) Layout(size fyne.Size) {
+	if size.Width > 120 && math.Abs(float64(size.Width-r.stage.lastAvailW)) > 8 {
+		r.stage.lastAvailW = size.Width
+	}
 	stagePos, stageSize := r.stage.stageMetrics(size)
 	r.stage.lastStagePos = stagePos
 	r.stage.lastStageSize = stageSize
@@ -437,32 +467,45 @@ func (r *canvasStageRenderer) Layout(size fyne.Size) {
 
 		pxW := int(math.Round(it.rect.W * float64(r.stage.canvasW) / 100.0))
 		pxH := int(math.Round(it.rect.H * float64(r.stage.canvasH) / 100.0))
-		bn.title.Text = it.title
 		bn.dim.Text = fmt.Sprintf("Z:%d · %d×%d", it.rect.Z, pxW, pxH)
 
 		dimSize := bn.dim.MinSize()
-		if bw > dimSize.Width+80 {
+		showHeaderDim := bw > dimSize.Width+80
+		titleMaxW := bw - 12
+		if showHeaderDim {
 			bn.dim.Show()
 			bn.dim.Move(fyne.NewPos(bx+bw-dimSize.Width-6, by+4))
+			titleMaxW = bw - dimSize.Width - 18
 		} else {
 			bn.dim.Hide()
 		}
-		bn.title.Show()
-		bn.title.Move(fyne.NewPos(bx+6, by+3))
+		fittedTitle := fitCanvasText(bn.title, it.title, titleMaxW)
+		if fittedTitle != "" {
+			bn.title.Text = fittedTitle
+			bn.title.Show()
+			bn.title.Move(fyne.NewPos(bx+6, by+3))
+		} else {
+			bn.title.Hide()
+		}
 
-		if bh >= 48 && bw >= 90 {
-			bn.body.Text = it.sampleBody
-			bn.body.Show()
+		if !showHeaderDim && bh >= 48 && bw >= 70 {
+			dimOnly := fmt.Sprintf("%d×%d", pxW, pxH)
+			bn.body.Text = dimOnly
 			bodyMin := bn.body.MinSize()
-			bn.body.Move(fyne.NewPos(bx+6, by+hdrH+(bh-hdrH-bodyMin.Height)/2))
-			bn.body.Resize(fyne.NewSize(max(float32(0), bw-12), bodyMin.Height))
+			if bodyMin.Width <= bw-12 {
+				bn.body.Show()
+				bn.body.Move(fyne.NewPos(bx+6, by+hdrH+(bh-hdrH-bodyMin.Height)/2))
+				bn.body.Resize(fyne.NewSize(max(float32(0), bw-12), bodyMin.Height))
+			} else {
+				bn.body.Hide()
+			}
 		} else {
 			bn.body.Hide()
 		}
 
 		bn.handle.Show()
-		bn.handle.Move(fyne.NewPos(bx+bw-11, by+bh-11))
-		bn.handle.Resize(fyne.NewSize(9, 9))
+		bn.handle.Move(fyne.NewPos(bx+bw-13, by+bh-13))
+		bn.handle.Resize(fyne.NewSize(11, 11))
 	}
 }
 
@@ -552,6 +595,7 @@ type canvasModuleRowRefs struct {
 type overlayCanvasEditor struct {
 	settings *SettingsView
 	card     *SectionCard
+	body     fyne.CanvasObject
 
 	resSelect *widget.Select
 	widthEnt  *ScrollPassEntry
@@ -684,18 +728,24 @@ func newOverlayCanvasEditor(settings *SettingsView) *overlayCanvasEditor {
 		applyDimsBtn,
 	)
 
+	inlineResetBtn := widget.NewButtonWithIcon("Reset Layout", theme.ViewRefreshIcon(), func() {
+		e.resetToDefaults()
+	})
+	inlineResetBtn.Importance = widget.LowImportance
+
 	topControls := NewSubgroupBox(container.NewVBox(
 		container.NewGridWithColumns(2,
 			NewFormRow(96, "Preset:", wrapSelectMinWidth(e.resSelect, unifiedCanvasPresetOptions...)),
 			NewFormRow(96, "Size (px):", dimInputs),
 		),
-		e.snapCheck,
+		container.NewBorder(nil, nil, nil, inlineResetBtn, e.snapCheck),
 	))
 
-	helpLbl := widget.NewLabel("Drag boxes on the canvas to position, drag the bottom-right corner handle to resize, and use ↑ / ↓ below to reorder Z-layers (top = front).")
+	helpLbl := widget.NewLabel("Check modules below to include them on the unified canvas, drag boxes to position, drag the bottom-right corner to resize, and expand Style & Options to customize each module.")
 	helpLbl.Wrapping = fyne.TextWrapWord
 
 	body := container.NewVBox(
+		NewSubsectionHeader("Canvas Layout"),
 		topControls,
 		NewSubgroupBox(e.stage),
 		NewSubsectionHeader("Enabled Modules & Layers (Top = Front)"),
@@ -703,6 +753,7 @@ func newOverlayCanvasEditor(settings *SettingsView) *overlayCanvasEditor {
 		container.NewThemeOverride(helpLbl, &mutedTextTheme{}),
 	)
 
+	e.body = body
 	e.card = NewSectionCard(
 		"Unified Canvas Layout",
 		"Arrange, resize, and layer modules on /overlay directly inside TownCrier",
@@ -718,6 +769,32 @@ func (e *overlayCanvasEditor) Card() *SectionCard {
 	return e.card
 }
 
+func (e *overlayCanvasEditor) Content() fyne.CanvasObject {
+	return e.body
+}
+
+func (e *overlayCanvasEditor) ClearLayers() {
+	if e == nil || e.layersBox == nil {
+		return
+	}
+	e.layersBox.Objects = nil
+	e.lastOrderSig = ""
+	clear(e.rowRefs)
+	e.layersBox.Refresh()
+}
+
+func (e *overlayCanvasEditor) RefreshLayout() {
+	if e == nil {
+		return
+	}
+	if e.layersBox != nil {
+		e.layersBox.Refresh()
+	}
+	if e.body != nil {
+		e.body.Refresh()
+	}
+}
+
 func (e *overlayCanvasEditor) SelectWidget(key string) {
 	e.selectedKey = key
 	if e.stage != nil {
@@ -727,9 +804,13 @@ func (e *overlayCanvasEditor) SelectWidget(key string) {
 }
 
 func (e *overlayCanvasEditor) currentItems() []canvasStageItem {
+	var ttsSvc, chatSvc, subSvc bool
 	var ttsOn, chatOn, subOn bool
 	if e.settings != nil {
 		if cfg := e.settings.currentConfig(); cfg != nil {
+			ttsSvc = cfg.TTS.Enabled
+			chatSvc = cfg.Logging.Enabled
+			subSvc = cfg.VoiceSubtitles.Enabled
 			_, ttsOn, chatOn, _ = cfg.EffectiveWebSocketFeatures()
 			subOn = cfg.EffectiveSubtitlesOverlayEnabled()
 		}
@@ -740,6 +821,7 @@ func (e *overlayCanvasEditor) currentItems() []canvasStageItem {
 			key:        "tts",
 			title:      "Now Speaking",
 			sampleBody: "StreamerFan42 says: This stream overlay looks awesome!",
+			available:  ttsSvc,
 			enabled:    ttsOn,
 			minW:       10,
 			minH:       8,
@@ -749,6 +831,7 @@ func (e *overlayCanvasEditor) currentItems() []canvasStageItem {
 			key:        "chat",
 			title:      "Live Chat",
 			sampleBody: "NightOwl: Let's gooo!  •  Carlos_MX: ¡Hola amigos!",
+			available:  chatSvc,
 			enabled:    chatOn,
 			minW:       10,
 			minH:       8,
@@ -758,6 +841,7 @@ func (e *overlayCanvasEditor) currentItems() []canvasStageItem {
 			key:        "subtitles",
 			title:      "Voice Subtitles",
 			sampleBody: "[EN] Hello everyone!  •  [ES] ¡Hola a todos!",
+			available:  subSvc,
 			enabled:    subOn,
 			minW:       10,
 			minH:       8,
@@ -785,6 +869,7 @@ func (e *overlayCanvasEditor) currentItems() []canvasStageItem {
 			key:        pw.Key,
 			title:      title,
 			sampleBody: sample,
+			available:  true,
 			enabled:    true,
 			minW:       minW,
 			minH:       minH,
@@ -873,24 +958,127 @@ func (e *overlayCanvasEditor) enabledSortedDescending() []canvasStageItem {
 	return enabled
 }
 
+func (e *overlayCanvasEditor) availableSortedDescending() []canvasStageItem {
+	var avail []canvasStageItem
+	for _, it := range e.currentItems() {
+		if it.available {
+			avail = append(avail, it)
+		}
+	}
+	slices.SortStableFunc(avail, func(a, b canvasStageItem) int {
+		if a.enabled != b.enabled {
+			if a.enabled {
+				return -1
+			}
+			return 1
+		}
+		if b.rect.Z != a.rect.Z {
+			return b.rect.Z - a.rect.Z
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	return avail
+}
+
+func (e *overlayCanvasEditor) moduleStyleContent(key string) fyne.CanvasObject {
+	if e.settings == nil {
+		return nil
+	}
+	switch key {
+	case "tts":
+		if e.settings.overlayChatTTSEd != nil {
+			return e.settings.overlayChatTTSEd.TTSContent()
+		}
+	case "chat":
+		if e.settings.overlayChatTTSEd != nil {
+			return e.settings.overlayChatTTSEd.ChatContent()
+		}
+	case "subtitles":
+		if e.settings.overlaySubtitlesEd != nil {
+			return e.settings.overlaySubtitlesEd.Content()
+		}
+	default:
+		if strings.HasPrefix(key, "plugin:") && e.settings.overlayPluginEd != nil {
+			for _, pw := range e.pluginWidgets {
+				if pw.Key == key {
+					return e.settings.overlayPluginEd.BuildWidgetContent(pw)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (e *overlayCanvasEditor) setCoreModuleEnabled(key string, checked bool) {
+	if e.settings == nil {
+		return
+	}
+	e.settings.updateConfig(func(c *config.Config) {
+		switch key {
+		case "tts":
+			c.WebSocket.TTSOverlayEnabled = checked
+		case "chat":
+			c.WebSocket.ChatOverlayEnabled = checked
+		case "subtitles":
+			c.WebSocket.SubtitlesOverlayEnabled = checked
+		}
+	})
+	if e.settings.wsTTSOverlayCheck != nil && key == "tts" {
+		prevInit := e.settings.initializing
+		e.settings.initializing = true
+		e.settings.wsTTSOverlayCheck.SetChecked(checked)
+		e.settings.initializing = prevInit
+	}
+	if e.settings.wsChatOverlayCheck != nil && key == "chat" {
+		prevInit := e.settings.initializing
+		e.settings.initializing = true
+		e.settings.wsChatOverlayCheck.SetChecked(checked)
+		e.settings.initializing = prevInit
+	}
+	if e.settings.wsSubtitlesOverlayCheck != nil && key == "subtitles" {
+		prevInit := e.settings.initializing
+		e.settings.initializing = true
+		e.settings.wsSubtitlesOverlayCheck.SetChecked(checked)
+		e.settings.initializing = prevInit
+	}
+	cur := e.layoutMap[key]
+	cur.Visible = checked
+	e.layoutMap[key] = cur
+	e.lastOrderSig = ""
+	e.commitNow("✓ Updated Unified Canvas modules.")
+	e.settings.refreshWSStatusLabel()
+	if key == "chat" && e.settings.logsView != nil {
+		e.settings.logsView.refreshLiveLogCards()
+	}
+	if e.settings.onOverlayChanged != nil {
+		e.settings.onOverlayChanged()
+	}
+}
+
 func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
-	ordered := e.enabledSortedDescending()
+	prevSync := e.syncing
+	e.syncing = true
+	defer func() { e.syncing = prevSync }()
+
+	ordered := e.availableSortedDescending()
+	enabledOrdered := e.enabledSortedDescending()
 	sigParts := make([]string, 0, len(ordered))
 	for _, it := range ordered {
-		sigParts = append(sigParts, fmt.Sprintf("%s:%d", it.key, it.rect.Z))
+		sigParts = append(sigParts, fmt.Sprintf("%s:%d:%t", it.key, it.rect.Z, it.enabled))
 	}
 	sig := strings.Join(sigParts, "|")
-	if sig == e.lastOrderSig && len(e.rowRefs) == len(ordered) {
-		for _, it := range ordered {
+	if sig == e.lastOrderSig && len(e.rowRefs) == len(enabledOrdered) {
+		for _, it := range enabledOrdered {
 			e.syncRowInputs(it.key)
 		}
 		return
 	}
 	e.lastOrderSig = sig
+	e.layersBox.Objects = nil
 	clear(e.rowRefs)
 
 	if len(ordered) == 0 {
-		emptyLbl := widget.NewLabel("Enable at least one OBS overlay (Now Speaking, Live Chat, Voice Subtitles, or a plugin widget) to arrange modules here.")
+		emptyLbl := widget.NewLabel("Enable at least one service (Chat TTS, Chat Logging, Voice Subtitles, or a plugin widget) to configure modules here.")
 		emptyLbl.Wrapping = fyne.TextWrapWord
 		e.layersBox.Objects = []fyne.CanvasObject{NewSubgroupBox(container.NewThemeOverride(emptyLbl, &mutedTextTheme{}))}
 		e.layersBox.Refresh()
@@ -898,9 +1086,26 @@ func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
 	}
 
 	cards := make([]fyne.CanvasObject, 0, len(ordered))
-	for idx, item := range ordered {
+	enabledIdx := 0
+	for _, item := range ordered {
 		it := item
-		rowIdx := idx
+		isPlugin := strings.HasPrefix(it.key, "plugin:")
+
+		if !it.enabled {
+			enableCheck := widget.NewCheck(it.title, nil)
+			enableCheck.SetChecked(false)
+			enableCheck.OnChanged = func(checked bool) {
+				if e.syncing {
+					return
+				}
+				e.setCoreModuleEnabled(it.key, checked)
+			}
+			cards = append(cards, NewRowCard(enableCheck))
+			continue
+		}
+
+		rowIdx := enabledIdx
+		enabledIdx++
 
 		upBtn := widget.NewButtonWithIcon("", theme.MoveUpIcon(), func() {
 			e.moveLayer(it.key, -1)
@@ -914,12 +1119,22 @@ func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
 			e.moveLayer(it.key, +1)
 		})
 		downBtn.Importance = widget.LowImportance
-		if rowIdx == len(ordered)-1 {
+		if rowIdx == len(enabledOrdered)-1 {
 			downBtn.Disable()
 		}
 
-		visCheck := widget.NewCheck(it.title, func(checked bool) {
+		visCheck := widget.NewCheck(it.title, nil)
+		if isPlugin {
+			visCheck.SetChecked(it.rect.Visible)
+		} else {
+			visCheck.SetChecked(true)
+		}
+		visCheck.OnChanged = func(checked bool) {
 			if e.syncing {
+				return
+			}
+			if !isPlugin {
+				e.setCoreModuleEnabled(it.key, checked)
 				return
 			}
 			cur := e.layoutMap[it.key]
@@ -927,19 +1142,13 @@ func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
 			e.layoutMap[it.key] = cur
 			e.syncStageFromState()
 			e.commitNow("✓ Updated module visibility.")
-		})
-		visCheck.SetChecked(it.rect.Visible)
+		}
 
 		summaryLbl := widget.NewLabel("")
-		styleBtn := widget.NewButton("Style →", func() {
-			e.jumpToStyle(it.key)
-		})
-		styleBtn.Importance = widget.LowImportance
-
 		topRow := container.NewBorder(
 			nil, nil,
 			container.NewHBox(upBtn, downBtn, visCheck),
-			container.NewHBox(summaryLbl, styleBtn),
+			summaryLbl,
 		)
 
 		scaleLbl := widget.NewLabel(fmt.Sprintf("%d%%", it.rect.Scale))
@@ -1067,11 +1276,19 @@ func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
 			hEntry:     hEnt,
 		}
 
-		cards = append(cards, NewRowCard(container.NewVBox(
+		cardItems := []fyne.CanvasObject{
 			topRow,
 			scaleRow,
 			coordRow,
-		)))
+		}
+		if styleContent := e.moduleStyleContent(it.key); styleContent != nil {
+			var onRelayout func()
+			if e.settings != nil {
+				onRelayout = e.settings.refreshOverlayLayout
+			}
+			cardItems = append(cardItems, newOverlayFoldingSection("Style & Options", styleContent, onRelayout))
+		}
+		cards = append(cards, NewRowCard(container.NewVBox(cardItems...)))
 	}
 
 	e.layersBox.Objects = cards
@@ -1106,23 +1323,6 @@ func (e *overlayCanvasEditor) moveLayer(key string, delta int) {
 	e.syncStageFromState()
 	e.syncRowLabels()
 	e.commitNow("✓ Updated layer order.")
-}
-
-func (e *overlayCanvasEditor) jumpToStyle(key string) {
-	if e.settings == nil {
-		return
-	}
-	switch {
-	case key == "tts" || key == "chat":
-		e.settings.selectOBSSection("Chat & TTS Style")
-	case key == "subtitles":
-		e.settings.selectOBSSection("Subtitles Style")
-	case strings.HasPrefix(key, "plugin:"):
-		if e.settings.overlayPluginEd != nil {
-			e.settings.overlayPluginEd.SelectWidget(key)
-		}
-		e.settings.selectOBSSection("Plugin Styles")
-	}
 }
 
 func (e *overlayCanvasEditor) syncRowInputs(key string) {

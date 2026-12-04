@@ -252,11 +252,52 @@
   window.addEventListener('beforeunload', teardownPreviewFrame);
   window.addEventListener('pagehide', teardownPreviewFrame);
 
+  const target = (params.get('target') || 'unified').trim().toLowerCase();
+  const routeParam = (params.get('route') || '').trim();
+  const titleParam = (params.get('title') || '').trim();
+  const wParam = parseInt(params.get('w') || '0', 10);
+  const hParam = parseInt(params.get('h') || '0', 10);
+
+  const headerTitle = document.querySelector('header h1');
   const q = new URLSearchParams();
   q.set('preview', '1');
   if (token) q.set('token', token);
+
+  let frameSrc = '/overlay?' + q.toString();
+  switch (target) {
+    case 'tts':
+      canvasW = wParam > 0 ? wParam : 800;
+      canvasH = hParam > 0 ? hParam : 220;
+      if (headerTitle) headerTitle.textContent = 'TownCrier — Live Preview: Now Speaking';
+      frameSrc = '/overlay/tts?' + q.toString();
+      break;
+    case 'chat':
+      canvasW = wParam > 0 ? wParam : 450;
+      canvasH = hParam > 0 ? hParam : 700;
+      if (headerTitle) headerTitle.textContent = 'TownCrier — Live Preview: Live Chat';
+      frameSrc = '/overlay/chat?' + q.toString();
+      break;
+    case 'subtitles':
+      canvasW = wParam > 0 ? wParam : 1100;
+      canvasH = hParam > 0 ? hParam : 280;
+      if (headerTitle) headerTitle.textContent = 'TownCrier — Live Preview: Voice Subtitles';
+      frameSrc = '/overlay/subtitles?' + q.toString();
+      break;
+    default:
+      if (target.startsWith('plugin:') && routeParam.startsWith('/plugins/')) {
+        canvasW = wParam > 0 ? wParam : 640;
+        canvasH = hParam > 0 ? hParam : 360;
+        if (headerTitle) headerTitle.textContent = 'TownCrier — Live Preview: ' + (titleParam || 'Plugin Overlay');
+        const widgetParam = (params.get('widget') || '').trim();
+        if (widgetParam) q.set('widget', widgetParam);
+        const sep = routeParam.indexOf('?') >= 0 ? '&' : '?';
+        frameSrc = routeParam + sep + q.toString();
+      }
+      break;
+  }
+  unifiedResLabel.textContent = canvasW + ' × ' + canvasH;
   fitFrame();
-  unifiedPreviewFrame.src = '/overlay?' + q.toString();
+  unifiedPreviewFrame.src = frameSrc;
 })();
 </script>
 </body>

@@ -340,6 +340,7 @@ type PluginOverlayStyle struct {
 // and OBS Browser Source overlay endpoints.
 type WebSocketConfig struct {
 	Enabled                 bool                          `json:"enabled"`                             // External Control API & Elgato Stream Deck (/ws, /api/*)
+	OverlayMode             string                        `json:"overlay_mode,omitempty"`            // "unified" (default) or "individual"
 	TTSOverlayEnabled       bool                          `json:"tts_overlay_enabled,omitempty"`       // OBS "Now Speaking" Caption Overlay (/overlay/tts)
 	TTSOverlayPosition      string                        `json:"tts_overlay_position,omitempty"`      // "bottom" (default) or "top"
 	ChatOverlayEnabled                bool   `json:"chat_overlay_enabled,omitempty"`                  // OBS Live Chat & Alerts Overlay (/overlay/chat)
@@ -362,6 +363,14 @@ type WebSocketConfig struct {
 	OverlayHost             string                        `json:"overlay_host,omitempty"` // Preferred host/IP for generated OBS overlay URLs (empty = auto)
 	Port                    int                           `json:"port"`
 	AuthToken               string                        `json:"auth_token,omitempty"` // Legacy config fallback; persisted encrypted in OS Keyring under SecretWebSocketAuthToken
+}
+
+// NormalizeOverlayMode returns "individual" if explicitly set, otherwise "unified".
+func NormalizeOverlayMode(mode string) string {
+	if mode == "individual" {
+		return "individual"
+	}
+	return "unified"
 }
 
 // NormalizeUnifiedOverlaySize clamps custom unified canvas dimensions to sensible bounds, defaulting to 1920x1080.

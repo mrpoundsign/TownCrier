@@ -1092,6 +1092,15 @@ func (v *SettingsView) walkSettingsSearchTree(node fyne.CanvasObject, ctx search
 		v.walkSettingsSearchTree(co.Content, nextCtx)
 		return
 
+	case *widget.Accordion:
+		for _, item := range co.Items {
+			if item == nil {
+				continue
+			}
+			v.walkSettingsSearchTree(item.Detail, ctx)
+		}
+		return
+
 	case *widget.Check:
 		txt := strings.TrimSpace(co.Text)
 		if txt != "" {

@@ -146,6 +146,7 @@ type Server struct {
 	controlEnabled          bool
 	ttsOverlayEnabled       bool
 	chatOverlayEnabled      bool
+	overlayMode             string
 	subtitlesOverlayEnabled bool
 	overlayDesignerEnabled  bool
 	listeners               []net.Listener
@@ -172,6 +173,7 @@ func NewServer(ctrl Controller) *Server {
 		controlEnabled:          true,
 		ttsOverlayEnabled:       true,
 		chatOverlayEnabled:      true,
+		overlayMode:             "unified",
 		subtitlesOverlayEnabled: true,
 		clients:                 make(map[*wsClient]struct{}),
 		overlaySubs:             make(map[uint64]chan OverlayStreamEvent),
@@ -373,6 +375,20 @@ func (s *Server) hasActivePluginWidgets() bool {
 
 func (s *Server) hasAnyOverlayEnabled() bool {
 	return s.isTTSOverlayEnabled() || s.isChatOverlayEnabled() || s.IsSubtitlesOverlayEnabled() || s.hasActivePluginWidgets()
+}
+
+// SetOverlayMode dynamically switches between "unified" and "individual" overlay modes.
+func (s *Server) SetOverlayMode(mode string) {
+	s.mu.Lock()
+	s.overlayMode = config.NormalizeOverlayMode(mode)
+	s.mu.Unlock()
+}
+
+// OverlayMode returns the active overlay mode ("unified" or "individual").
+func (s *Server) OverlayMode() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return config.NormalizeOverlayMode(s.overlayMode)
 }
 
 // SetSubtitlesOverlayEnabled dynamically enables or disables the /overlay/subtitles endpoints without restarting the listener.

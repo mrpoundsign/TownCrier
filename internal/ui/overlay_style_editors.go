@@ -18,28 +18,92 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
-type chatTTSStyleEditor struct {
-	settings *SettingsView
-	card     *SectionCard
+func newOverlayFoldingSection(title string, detail fyne.CanvasObject, onRelayout func()) *fyne.Container {
+	expanded := false
+	detailWrap := container.NewVBox(detail)
+	detailWrap.Hide()
 
-	bgColor            *overlayColorField
-	paidBgColor        *overlayColorField
-	borderColor        *overlayColorField
-	nameColor          *overlayColorField
-	textColor          *overlayColorField
-	transColor         *overlayColorField
+	var root *fyne.Container
+	var toggleBtn *widget.Button
+	toggleBtn = widget.NewButtonWithIcon(title, theme.NavigateNextIcon(), func() {
+		expanded = !expanded
+		if expanded {
+			toggleBtn.SetIcon(theme.MenuDropDownIcon())
+			detailWrap.Show()
+		} else {
+			toggleBtn.SetIcon(theme.NavigateNextIcon())
+			detailWrap.Hide()
+		}
+		toggleBtn.Refresh()
+		if root != nil {
+			root.Refresh()
+		}
+		if onRelayout != nil {
+			onRelayout()
+		}
+	})
+	toggleBtn.Alignment = widget.ButtonAlignLeading
+	toggleBtn.Importance = widget.MediumImportance
+
+	root = container.NewVBox(toggleBtn, detailWrap)
+	return root
+}
+
+type chatTTSStyleEditor struct {
+	settings   *SettingsView
+	card       *SectionCard
+	globalBody fyne.CanvasObject
+	chatBody   fyne.CanvasObject
+	ttsBody    fyne.CanvasObject
+
+	// Global Theme controls
+	bgColor          *overlayColorField
+	paidBgColor      *overlayColorField
+	borderColor      *overlayColorField
+	nameColor        *overlayColorField
+	textColor        *overlayColorField
+	transColor       *overlayColorField
+	showCardBorders  *widget.Check
+	fontScaleSlider  *widget.Slider
+	fontScaleLbl     *widget.Label
+	cardRadiusSlider *widget.Slider
+	cardRadiusLbl    *widget.Label
+
+	// Chat-specific controls + independent color/style override
 	platformBadgeMode  *widget.Select
 	showUserAvatars    *widget.Check
 	useUserNameColors  *widget.Check
 	platformNameColors *widget.Check
 	showStatusIcon     *widget.Check
 	showOriginalTrans  *widget.Check
-	showVoicePill      *widget.Check
-	showCardBorders    *widget.Check
-	fontScaleSlider    *widget.Slider
-	fontScaleLbl       *widget.Label
-	cardRadiusSlider   *widget.Slider
-	cardRadiusLbl      *widget.Label
+	chatOverrideCheck  *widget.Check
+	chatOverrideBox    *fyne.Container
+	chatBgColor        *overlayColorField
+	chatPaidBgColor    *overlayColorField
+	chatBorderColor    *overlayColorField
+	chatNameColor      *overlayColorField
+	chatTextColor      *overlayColorField
+	chatTransColor     *overlayColorField
+	chatShowBorders    *widget.Check
+	chatFontScaleSld   *widget.Slider
+	chatFontScaleLbl   *widget.Label
+	chatCardRadiusSld  *widget.Slider
+	chatCardRadiusLbl  *widget.Label
+
+	// Now-Speaking (TTS) controls + independent color/style override
+	ttsPlatformBadgeMode *widget.Select
+	showVoicePill        *widget.Check
+	ttsOverrideCheck     *widget.Check
+	ttsOverrideBox       *fyne.Container
+	ttsBgColor           *overlayColorField
+	ttsBorderColor       *overlayColorField
+	ttsNameColor         *overlayColorField
+	ttsTextColor         *overlayColorField
+	ttsShowBorders       *widget.Check
+	ttsFontScaleSld      *widget.Slider
+	ttsFontScaleLbl      *widget.Label
+	ttsCardRadiusSld     *widget.Slider
+	ttsCardRadiusLbl     *widget.Label
 
 	mu        sync.Mutex
 	saveTimer *time.Timer
@@ -108,49 +172,37 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 		e.scheduleSave("✓ Auto-saved & Live-Updated Chat & Now-Speaking Style.")
 	}
 
-	e.bgColor = newOverlayColorField(win, "Message Background", "#0f172a", true, 86, onChanged)
+	makeSliderRow := func(minV, maxV, initV float64, unit string, onChange func()) (*widget.Slider, *widget.Label) {
+		lbl := widget.NewLabel(fmt.Sprintf("%d%s", int(math.Round(initV)), unit))
+		sld := widget.NewSlider(minV, maxV)
+		sld.Step = 1
+		sld.Value = initV
+		sld.OnChanged = func(val float64) {
+			iv := max(int(minV), min(int(maxV), int(math.Round(val))))
+			lbl.SetText(fmt.Sprintf("%d%s", iv, unit))
+			onChange()
+		}
+		return sld, lbl
+	}
+
+	// 1. Global Overlay Colors & Theme
+	e.bgColor = newOverlayColorField(win, "Card / Message Background", "#0f172a", true, 86, onChanged)
 	e.paidBgColor = newOverlayColorField(win, "Paid / Alert Background", "#1e293b", true, 94, onChanged)
 	e.borderColor = newOverlayColorField(win, "Card Border Color", "#38bdf8", false, 100, onChanged)
-	e.nameColor = newOverlayColorField(win, "Username / Speaker Color", "#38bdf8", false, 100, onChanged)
-	e.textColor = newOverlayColorField(win, "Primary Message Text Color", "#f8fafc", false, 100, onChanged)
-	e.transColor = newOverlayColorField(win, "Original Foreign Text (🌐) Color", "#bae6fd", false, 100, onChanged)
+	e.nameColor = newOverlayColorField(win, "Accent / Username / Badge Color", "#38bdf8", false, 100, onChanged)
+	e.textColor = newOverlayColorField(win, "Primary Text Color", "#f8fafc", false, 100, onChanged)
+	e.transColor = newOverlayColorField(win, "Secondary / Foreign Text Color", "#bae6fd", false, 100, onChanged)
 
 	makeCheck := func(label string, checked bool) *widget.Check {
 		cb := widget.NewCheck(label, func(bool) { onChanged() })
 		cb.SetChecked(checked)
 		return cb
 	}
-	e.platformBadgeMode = widget.NewSelect(platformBadgeModeLabels, func(string) { onChanged() })
-	e.platformBadgeMode.SetSelected(platformBadgeModeToLabel("tag"))
-	e.showUserAvatars = makeCheck("Show User Avatars (Profile Icons)", false)
-	e.useUserNameColors = makeCheck("Use Chatter's Platform Name Color (Twitch / Kick)", false)
-	e.platformNameColors = makeCheck("Color Usernames by Platform", false)
-	e.showStatusIcon = makeCheck("Show TTS Status Icons (🗣️ / ⏳)", true)
-	e.showOriginalTrans = makeCheck("Show Original Foreign Text Line (🌐)", true)
-	e.showVoicePill = makeCheck("Show Voice Badge on Now-Speaking", true)
 	e.showCardBorders = makeCheck("Show Card Borders & Drop Shadow", true)
+	e.fontScaleSlider, e.fontScaleLbl = makeSliderRow(70, 200, 100, "%", onChanged)
+	e.cardRadiusSlider, e.cardRadiusLbl = makeSliderRow(0, 24, 10, "px", onChanged)
 
-	e.fontScaleLbl = widget.NewLabel("100%")
-	e.fontScaleSlider = widget.NewSlider(70, 200)
-	e.fontScaleSlider.Step = 1
-	e.fontScaleSlider.Value = 100
-	e.fontScaleSlider.OnChanged = func(val float64) {
-		pct := max(70, min(200, int(math.Round(val))))
-		e.fontScaleLbl.SetText(fmt.Sprintf("%d%%", pct))
-		onChanged()
-	}
-
-	e.cardRadiusLbl = widget.NewLabel("10px")
-	e.cardRadiusSlider = widget.NewSlider(0, 24)
-	e.cardRadiusSlider.Step = 1
-	e.cardRadiusSlider.Value = 10
-	e.cardRadiusSlider.OnChanged = func(val float64) {
-		px := max(0, min(24, int(math.Round(val))))
-		e.cardRadiusLbl.SetText(fmt.Sprintf("%dpx", px))
-		onChanged()
-	}
-
-	colorsBox := NewSubgroupBox(container.NewVBox(
+	globalColorsBox := NewSubgroupBox(container.NewVBox(
 		e.bgColor.Row(),
 		e.paidBgColor.Row(),
 		e.borderColor.Row(),
@@ -158,8 +210,84 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 		e.textColor.Row(),
 		e.transColor.Row(),
 	))
+	globalShapeBox := NewSubgroupBox(container.NewVBox(
+		e.showCardBorders,
+		NewFormRow(210, "Font Size Scale:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.fontScaleLbl), e.fontScaleSlider)),
+		NewFormRow(210, "Corner Radius:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.cardRadiusLbl), e.cardRadiusSlider)),
+	))
+	globalResetBtn := widget.NewButtonWithIcon("Reset Global Theme to Default", theme.ViewRefreshIcon(), func() {
+		e.resetToDefault()
+	})
+	globalResetBtn.Importance = widget.LowImportance
+	globalHelp := widget.NewLabel("Shared default colors, borders, font scale, and corner radius for Live Chat, Now Speaking, Voice Subtitles, and host-themed plugins.")
+	globalHelp.Wrapping = fyne.TextWrapWord
 
-	elementsBox := NewSubgroupBox(container.NewVBox(
+	e.globalBody = container.NewVBox(
+		container.NewBorder(nil, nil, nil, globalResetBtn, container.NewThemeOverride(globalHelp, &mutedTextTheme{})),
+		NewSubsectionHeader("Shared Colors & Backgrounds"),
+		globalColorsBox,
+		NewSubsectionHeader("Shared Typography & Shape"),
+		globalShapeBox,
+	)
+
+	// 2. Live Chat Style & Options (independent tree)
+	e.platformBadgeMode = widget.NewSelect(platformBadgeModeLabels, func(sel string) {
+		if !e.syncing && e.ttsPlatformBadgeMode != nil && e.ttsPlatformBadgeMode.Selected != sel {
+			e.syncing = true
+			e.ttsPlatformBadgeMode.SetSelected(sel)
+			e.syncing = false
+		}
+		onChanged()
+	})
+	e.platformBadgeMode.SetSelected(platformBadgeModeToLabel("tag"))
+	e.showUserAvatars = makeCheck("Show User Avatars (Profile Icons)", false)
+	e.useUserNameColors = makeCheck("Use Chatter's Platform Name Color (Twitch / Kick)", false)
+	e.platformNameColors = makeCheck("Color Usernames by Platform", false)
+	e.showStatusIcon = makeCheck("Show TTS Status Icons (🗣️ / ⏳)", true)
+	e.showOriginalTrans = makeCheck("Show Original Foreign Text Line (🌐)", true)
+
+	e.chatBgColor = newOverlayColorField(win, "Message Background", "#0f172a", true, 86, onChanged)
+	e.chatPaidBgColor = newOverlayColorField(win, "Paid / Alert Background", "#1e293b", true, 94, onChanged)
+	e.chatBorderColor = newOverlayColorField(win, "Card Border Color", "#38bdf8", false, 100, onChanged)
+	e.chatNameColor = newOverlayColorField(win, "Username Color", "#38bdf8", false, 100, onChanged)
+	e.chatTextColor = newOverlayColorField(win, "Message Text Color", "#f8fafc", false, 100, onChanged)
+	e.chatTransColor = newOverlayColorField(win, "Original Foreign Text (🌐) Color", "#bae6fd", false, 100, onChanged)
+	e.chatShowBorders = makeCheck("Show Card Borders & Drop Shadow", true)
+	e.chatFontScaleSld, e.chatFontScaleLbl = makeSliderRow(70, 200, 100, "%", onChanged)
+	e.chatCardRadiusSld, e.chatCardRadiusLbl = makeSliderRow(0, 24, 10, "px", onChanged)
+
+	e.chatOverrideBox = container.NewVBox(NewSubgroupBox(container.NewVBox(
+		e.chatBgColor.Row(),
+		e.chatPaidBgColor.Row(),
+		e.chatBorderColor.Row(),
+		e.chatNameColor.Row(),
+		e.chatTextColor.Row(),
+		e.chatTransColor.Row(),
+		e.chatShowBorders,
+		NewFormRow(210, "Font Size Scale:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.chatFontScaleLbl), e.chatFontScaleSld)),
+		NewFormRow(210, "Corner Radius:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.chatCardRadiusLbl), e.chatCardRadiusSld)),
+	)))
+	e.chatOverrideBox.Hide()
+
+	e.chatOverrideCheck = widget.NewCheck("Override Global Colors & Style", func(checked bool) {
+		if checked {
+			if !e.syncing {
+				e.seedChatOverrideFromGlobal()
+			}
+			e.chatOverrideBox.Show()
+		} else {
+			e.chatOverrideBox.Hide()
+		}
+		if e.chatBody != nil {
+			e.chatBody.Refresh()
+		}
+		if e.settings != nil {
+			e.settings.refreshOverlayLayout()
+		}
+		onChanged()
+	})
+
+	chatElementsBox := NewSubgroupBox(container.NewVBox(
 		NewFormRow(150, "Platform Badge:", wrapSelectMinWidth(e.platformBadgeMode, platformBadgeModeLabels...)),
 		container.NewGridWithColumns(2,
 			e.showUserAvatars,
@@ -167,37 +295,91 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 			e.platformNameColors,
 			e.showStatusIcon,
 			e.showOriginalTrans,
-			e.showVoicePill,
-			e.showCardBorders,
 		),
 	))
 
-	typoBox := NewSubgroupBox(container.NewVBox(
-		NewFormRow(210, "Font Size Scale:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.fontScaleLbl), e.fontScaleSlider)),
-		NewFormRow(210, "Corner Radius:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.cardRadiusLbl), e.cardRadiusSlider)),
-	))
-
-	bodyItems := make([]fyne.CanvasObject, 0, 8)
+	chatItems := make([]fyne.CanvasObject, 0, 8)
 	if settings != nil {
-		bodyItems = append(bodyItems,
-			NewSubsectionHeader("Chat Feed & Now-Speaking Options"),
+		chatItems = append(chatItems,
+			NewSubsectionHeader("Chat Feed Options"),
 			settings.buildChatTTSBehaviorSection(),
 		)
 	}
-	bodyItems = append(bodyItems,
-		NewSubsectionHeader("Colors & Backgrounds"),
-		colorsBox,
+	chatItems = append(chatItems,
 		NewSubsectionHeader("Elements & Visibility"),
-		elementsBox,
-		NewSubsectionHeader("Typography & Shape"),
-		typoBox,
+		chatElementsBox,
+		NewSubsectionHeader("Colors & Shape"),
+		e.chatOverrideCheck,
+		e.chatOverrideBox,
 	)
-	body := container.NewVBox(bodyItems...)
+	e.chatBody = container.NewVBox(chatItems...)
+
+	// 3. Now Speaking (TTS) Style & Options (independent tree)
+	e.ttsPlatformBadgeMode = widget.NewSelect(platformBadgeModeLabels, func(sel string) {
+		if !e.syncing && e.platformBadgeMode != nil && e.platformBadgeMode.Selected != sel {
+			e.syncing = true
+			e.platformBadgeMode.SetSelected(sel)
+			e.syncing = false
+		}
+		onChanged()
+	})
+	e.ttsPlatformBadgeMode.SetSelected(platformBadgeModeToLabel("tag"))
+	e.showVoicePill = makeCheck("Show Voice Badge on Now-Speaking", true)
+
+	e.ttsBgColor = newOverlayColorField(win, "Card Background", "#0f172a", true, 86, onChanged)
+	e.ttsBorderColor = newOverlayColorField(win, "Card Border Color", "#38bdf8", false, 100, onChanged)
+	e.ttsNameColor = newOverlayColorField(win, "Speaker Name Color", "#38bdf8", false, 100, onChanged)
+	e.ttsTextColor = newOverlayColorField(win, "Caption Text Color", "#f8fafc", false, 100, onChanged)
+	e.ttsShowBorders = makeCheck("Show Card Borders & Drop Shadow", true)
+	e.ttsFontScaleSld, e.ttsFontScaleLbl = makeSliderRow(70, 200, 100, "%", onChanged)
+	e.ttsCardRadiusSld, e.ttsCardRadiusLbl = makeSliderRow(0, 24, 10, "px", onChanged)
+
+	e.ttsOverrideBox = container.NewVBox(NewSubgroupBox(container.NewVBox(
+		e.ttsBgColor.Row(),
+		e.ttsBorderColor.Row(),
+		e.ttsNameColor.Row(),
+		e.ttsTextColor.Row(),
+		e.ttsShowBorders,
+		NewFormRow(210, "Font Size Scale:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.ttsFontScaleLbl), e.ttsFontScaleSld)),
+		NewFormRow(210, "Corner Radius:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.ttsCardRadiusLbl), e.ttsCardRadiusSld)),
+	)))
+	e.ttsOverrideBox.Hide()
+
+	e.ttsOverrideCheck = widget.NewCheck("Override Global Colors & Style", func(checked bool) {
+		if checked {
+			if !e.syncing {
+				e.seedTTSOverrideFromGlobal()
+			}
+			e.ttsOverrideBox.Show()
+		} else {
+			e.ttsOverrideBox.Hide()
+		}
+		if e.ttsBody != nil {
+			e.ttsBody.Refresh()
+		}
+		if e.settings != nil {
+			e.settings.refreshOverlayLayout()
+		}
+		onChanged()
+	})
+
+	ttsElementsBox := NewSubgroupBox(container.NewVBox(
+		NewFormRow(150, "Platform Badge:", wrapSelectMinWidth(e.ttsPlatformBadgeMode, platformBadgeModeLabels...)),
+		e.showVoicePill,
+	))
+
+	e.ttsBody = container.NewVBox(
+		NewSubsectionHeader("Elements & Visibility"),
+		ttsElementsBox,
+		NewSubsectionHeader("Colors & Shape"),
+		e.ttsOverrideCheck,
+		e.ttsOverrideBox,
+	)
 
 	e.card = NewSectionCard(
-		"Chat & Now-Speaking Style",
-		"Configure feed behavior, standalone anchor, colors, visibility, and typography for /overlay/chat, /overlay/tts, and Unified Canvas",
-		body,
+		"Global Overlay Colors & Theme",
+		"Shared defaults for Live Chat, Now Speaking, Voice Subtitles, and host-themed plugins",
+		e.globalBody,
 	)
 	e.card.SetHeaderRight(container.NewHBox(previewBtn, resetBtn))
 	e.syncing = false
@@ -207,6 +389,59 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 
 func (e *chatTTSStyleEditor) Card() *SectionCard {
 	return e.card
+}
+
+func (e *chatTTSStyleEditor) Content() fyne.CanvasObject {
+	return e.globalBody
+}
+
+func (e *chatTTSStyleEditor) GlobalThemeContent() fyne.CanvasObject {
+	return e.globalBody
+}
+
+func (e *chatTTSStyleEditor) ChatContent() fyne.CanvasObject {
+	return e.chatBody
+}
+
+func (e *chatTTSStyleEditor) TTSContent() fyne.CanvasObject {
+	return e.ttsBody
+}
+
+func (e *chatTTSStyleEditor) seedChatOverrideFromGlobal() {
+	e.syncing = true
+	defer func() { e.syncing = false }()
+	e.chatBgColor.SetColorHex(e.bgColor.ColorHex())
+	e.chatBgColor.SetOpacity(e.bgColor.Opacity())
+	e.chatPaidBgColor.SetColorHex(e.paidBgColor.ColorHex())
+	e.chatPaidBgColor.SetOpacity(e.paidBgColor.Opacity())
+	e.chatBorderColor.SetColorHex(e.borderColor.ColorHex())
+	e.chatNameColor.SetColorHex(e.nameColor.ColorHex())
+	e.chatTextColor.SetColorHex(e.textColor.ColorHex())
+	e.chatTransColor.SetColorHex(e.transColor.ColorHex())
+	e.chatShowBorders.SetChecked(e.showCardBorders.Checked)
+	e.chatFontScaleSld.Value = e.fontScaleSlider.Value
+	e.chatFontScaleSld.Refresh()
+	e.chatFontScaleLbl.SetText(fmt.Sprintf("%d%%", int(math.Round(e.fontScaleSlider.Value))))
+	e.chatCardRadiusSld.Value = e.cardRadiusSlider.Value
+	e.chatCardRadiusSld.Refresh()
+	e.chatCardRadiusLbl.SetText(fmt.Sprintf("%dpx", int(math.Round(e.cardRadiusSlider.Value))))
+}
+
+func (e *chatTTSStyleEditor) seedTTSOverrideFromGlobal() {
+	e.syncing = true
+	defer func() { e.syncing = false }()
+	e.ttsBgColor.SetColorHex(e.bgColor.ColorHex())
+	e.ttsBgColor.SetOpacity(e.bgColor.Opacity())
+	e.ttsBorderColor.SetColorHex(e.borderColor.ColorHex())
+	e.ttsNameColor.SetColorHex(e.nameColor.ColorHex())
+	e.ttsTextColor.SetColorHex(e.textColor.ColorHex())
+	e.ttsShowBorders.SetChecked(e.showCardBorders.Checked)
+	e.ttsFontScaleSld.Value = e.fontScaleSlider.Value
+	e.ttsFontScaleSld.Refresh()
+	e.ttsFontScaleLbl.SetText(fmt.Sprintf("%d%%", int(math.Round(e.fontScaleSlider.Value))))
+	e.ttsCardRadiusSld.Value = e.cardRadiusSlider.Value
+	e.ttsCardRadiusSld.Refresh()
+	e.ttsCardRadiusLbl.SetText(fmt.Sprintf("%dpx", int(math.Round(e.cardRadiusSlider.Value))))
 }
 
 func (e *chatTTSStyleEditor) RefreshFromConfig() {
@@ -235,6 +470,9 @@ func (e *chatTTSStyleEditor) applyState(st ws.ChatTTSOverlayStyle) {
 	e.transColor.SetColorHex(st.TransColor)
 
 	e.platformBadgeMode.SetSelected(platformBadgeModeToLabel(st.PlatformBadgeMode))
+	if e.ttsPlatformBadgeMode != nil {
+		e.ttsPlatformBadgeMode.SetSelected(platformBadgeModeToLabel(st.PlatformBadgeMode))
+	}
 	e.showUserAvatars.SetChecked(st.ShowUserAvatars)
 	e.useUserNameColors.SetChecked(st.UseUserNameColors)
 	e.platformNameColors.SetChecked(st.PlatformNameColors)
@@ -250,10 +488,93 @@ func (e *chatTTSStyleEditor) applyState(st ws.ChatTTSOverlayStyle) {
 	e.cardRadiusSlider.Value = st.CardRadius
 	e.cardRadiusSlider.Refresh()
 	e.cardRadiusLbl.SetText(fmt.Sprintf("%dpx", int(math.Round(st.CardRadius))))
+
+	chatOv := ws.DefaultOverlayColorOverride(st)
+	if st.ChatOverride != nil {
+		chatOv = *st.ChatOverride
+	}
+	e.chatOverrideCheck.SetChecked(chatOv.Enabled)
+	e.chatBgColor.SetColorHex(chatOv.BgColor)
+	e.chatBgColor.SetOpacity(int(math.Round(chatOv.BgOpacity)))
+	e.chatPaidBgColor.SetColorHex(chatOv.PaidBgColor)
+	e.chatPaidBgColor.SetOpacity(int(math.Round(chatOv.PaidBgOpacity)))
+	e.chatBorderColor.SetColorHex(chatOv.BorderColor)
+	e.chatNameColor.SetColorHex(chatOv.NameColor)
+	e.chatTextColor.SetColorHex(chatOv.TextColor)
+	e.chatTransColor.SetColorHex(chatOv.TransColor)
+	e.chatShowBorders.SetChecked(chatOv.ShowCardBorders)
+	e.chatFontScaleSld.Value = chatOv.FontScale
+	e.chatFontScaleSld.Refresh()
+	e.chatFontScaleLbl.SetText(fmt.Sprintf("%d%%", int(math.Round(chatOv.FontScale))))
+	e.chatCardRadiusSld.Value = chatOv.CardRadius
+	e.chatCardRadiusSld.Refresh()
+	e.chatCardRadiusLbl.SetText(fmt.Sprintf("%dpx", int(math.Round(chatOv.CardRadius))))
+	if chatOv.Enabled {
+		e.chatOverrideBox.Show()
+	} else {
+		e.chatOverrideBox.Hide()
+	}
+
+	ttsOv := ws.DefaultOverlayColorOverride(st)
+	if st.TTSOverride != nil {
+		ttsOv = *st.TTSOverride
+	}
+	e.ttsOverrideCheck.SetChecked(ttsOv.Enabled)
+	e.ttsBgColor.SetColorHex(ttsOv.BgColor)
+	e.ttsBgColor.SetOpacity(int(math.Round(ttsOv.BgOpacity)))
+	e.ttsBorderColor.SetColorHex(ttsOv.BorderColor)
+	e.ttsNameColor.SetColorHex(ttsOv.NameColor)
+	e.ttsTextColor.SetColorHex(ttsOv.TextColor)
+	e.ttsShowBorders.SetChecked(ttsOv.ShowCardBorders)
+	e.ttsFontScaleSld.Value = ttsOv.FontScale
+	e.ttsFontScaleSld.Refresh()
+	e.ttsFontScaleLbl.SetText(fmt.Sprintf("%d%%", int(math.Round(ttsOv.FontScale))))
+	e.ttsCardRadiusSld.Value = ttsOv.CardRadius
+	e.ttsCardRadiusSld.Refresh()
+	e.ttsCardRadiusLbl.SetText(fmt.Sprintf("%dpx", int(math.Round(ttsOv.CardRadius))))
+	if ttsOv.Enabled {
+		e.ttsOverrideBox.Show()
+	} else {
+		e.ttsOverrideBox.Hide()
+	}
 }
 
 func (e *chatTTSStyleEditor) readState() ws.ChatTTSOverlayStyle {
 	badgeMode := platformBadgeLabelToMode(e.platformBadgeMode.Selected)
+	var chatOv *ws.OverlayColorOverride
+	if e.chatOverrideCheck != nil && e.chatOverrideCheck.Checked {
+		chatOv = &ws.OverlayColorOverride{
+			Enabled:         true,
+			BgColor:         e.chatBgColor.ColorHex(),
+			BgOpacity:       float64(e.chatBgColor.Opacity()),
+			PaidBgColor:     e.chatPaidBgColor.ColorHex(),
+			PaidBgOpacity:   float64(e.chatPaidBgColor.Opacity()),
+			BorderColor:     e.chatBorderColor.ColorHex(),
+			NameColor:       e.chatNameColor.ColorHex(),
+			TextColor:       e.chatTextColor.ColorHex(),
+			TransColor:      e.chatTransColor.ColorHex(),
+			ShowCardBorders: e.chatShowBorders.Checked,
+			FontScale:       math.Round(e.chatFontScaleSld.Value),
+			CardRadius:      math.Round(e.chatCardRadiusSld.Value),
+		}
+	}
+	var ttsOv *ws.OverlayColorOverride
+	if e.ttsOverrideCheck != nil && e.ttsOverrideCheck.Checked {
+		ttsOv = &ws.OverlayColorOverride{
+			Enabled:         true,
+			BgColor:         e.ttsBgColor.ColorHex(),
+			BgOpacity:       float64(e.ttsBgColor.Opacity()),
+			PaidBgColor:     e.paidBgColor.ColorHex(),
+			PaidBgOpacity:   float64(e.paidBgColor.Opacity()),
+			BorderColor:     e.ttsBorderColor.ColorHex(),
+			NameColor:       e.ttsNameColor.ColorHex(),
+			TextColor:       e.ttsTextColor.ColorHex(),
+			TransColor:      e.transColor.ColorHex(),
+			ShowCardBorders: e.ttsShowBorders.Checked,
+			FontScale:       math.Round(e.ttsFontScaleSld.Value),
+			CardRadius:      math.Round(e.ttsCardRadiusSld.Value),
+		}
+	}
 	return ws.ChatTTSOverlayStyle{
 		BgColor:            e.bgColor.ColorHex(),
 		BgOpacity:          float64(e.bgColor.Opacity()),
@@ -274,6 +595,8 @@ func (e *chatTTSStyleEditor) readState() ws.ChatTTSOverlayStyle {
 		ShowCardBorders:    e.showCardBorders.Checked,
 		FontScale:          math.Round(e.fontScaleSlider.Value),
 		CardRadius:         math.Round(e.cardRadiusSlider.Value),
+		ChatOverride:       chatOv,
+		TTSOverride:        ttsOv,
 	}
 }
 
@@ -374,6 +697,10 @@ func (e *chatTTSStyleEditor) persist(customCSS, styleJSON, statusMsg string, asy
 type subtitlesStyleEditor struct {
 	settings *SettingsView
 	card     *SectionCard
+	body     fyne.CanvasObject
+
+	overrideGlobalCheck *widget.Check
+	customStyleBox      *fyne.Container
 
 	bgColor          *overlayColorField
 	borderColor      *overlayColorField
@@ -400,7 +727,10 @@ type subtitlesStyleEditor struct {
 	textAlignSel     *widget.Select
 	overflowModeSel  *widget.Select
 	overflowDirSel   *widget.Select
+	overflowModeRow  fyne.CanvasObject
+	overflowDirRow   fyne.CanvasObject
 	maxLinesSel      *widget.Select
+	soloMaxLinesRow  fyne.CanvasObject
 	edgeFadeCheck    *widget.Check
 
 	mu        sync.Mutex
@@ -506,15 +836,45 @@ func newSubtitlesStyleEditor(settings *SettingsView) *subtitlesStyleEditor {
 	})
 	e.edgeFadeCheck = makeCheck("Soft Scroll Edge Fade", true)
 
-	colorsBox := NewSubgroupBox(container.NewVBox(
-		e.bgColor.Row(),
-		e.borderColor.Row(),
-		e.badgeColor.Row(),
-		e.textColor.Row(),
-		e.origTextColor.Row(),
-		e.dividerColor.Row(),
-		e.pillColor.Row(),
-	))
+	e.soloMaxLinesRow = NewFormRow(150, "Max Lines:", wrapSelectMinWidth(e.maxLinesSel, VoiceSubtitleMaxLinesOptions...))
+	e.overflowModeRow = NewFormRow(150, "Box Overflow:", wrapSelectMinWidth(e.overflowModeSel, subtitlesOverOptions...))
+	e.overflowDirRow = NewFormRow(150, "Overflow Direction:", wrapSelectMinWidth(e.overflowDirSel, subtitlesDirOptions...))
+
+	e.customStyleBox = container.NewVBox(
+		NewSubgroupBox(container.NewVBox(
+			e.bgColor.Row(),
+			e.borderColor.Row(),
+			e.badgeColor.Row(),
+			e.textColor.Row(),
+			e.origTextColor.Row(),
+			e.dividerColor.Row(),
+			e.pillColor.Row(),
+		)),
+		NewSubgroupBox(container.NewVBox(
+			e.showCardBorders,
+			NewFormRow(210, "Subtitle Font Scale:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.fontScaleLbl), e.fontScaleSld)),
+			NewFormRow(210, "Card Corner Radius:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.cardRadiusLbl), e.cardRadiusSld)),
+		)),
+	)
+	e.customStyleBox.Hide()
+
+	e.overrideGlobalCheck = widget.NewCheck("Override Global Colors & Style", func(checked bool) {
+		if checked {
+			if !e.syncing {
+				e.seedCustomStyleFromGlobal()
+			}
+			e.customStyleBox.Show()
+		} else {
+			e.customStyleBox.Hide()
+		}
+		if e.body != nil {
+			e.body.Refresh()
+		}
+		if e.settings != nil {
+			e.settings.refreshOverlayLayout()
+		}
+		onChanged()
+	})
 
 	elementsBox := NewSubgroupBox(container.NewGridWithColumns(2,
 		e.showMicPill,
@@ -522,39 +882,42 @@ func newSubtitlesStyleEditor(settings *SettingsView) *subtitlesStyleEditor {
 		e.highlightOrig,
 		e.showDividers,
 		e.showCardBg,
-		e.showCardBorders,
 	))
 
 	typoBox := NewSubgroupBox(container.NewVBox(
 		e.textOutlineCheck,
 		e.outlineColor.Row(),
 		NewFormRow(210, "Outline Thickness:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.outlineWidthLbl), e.outlineWidthSld)),
-		NewFormRow(210, "Subtitle Font Scale:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.fontScaleLbl), e.fontScaleSld)),
-		NewFormRow(210, "Card Corner Radius:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.cardRadiusLbl), e.cardRadiusSld)),
 	))
 
 	layoutBox := NewSubgroupBox(container.NewVBox(
-		container.NewGridWithColumns(2,
-			NewFormRow(150, "Provisional Captions:", wrapSelectMinWidth(e.partialModeSel, VoiceSubtitlePartialModeOptions...)),
-			NewFormRow(150, "Text Alignment:", wrapSelectMinWidth(e.textAlignSel, subtitlesAlignOptions...)),
-			NewFormRow(150, "Box Overflow:", wrapSelectMinWidth(e.overflowModeSel, subtitlesOverOptions...)),
-			NewFormRow(150, "Overflow Direction:", wrapSelectMinWidth(e.overflowDirSel, subtitlesDirOptions...)),
-			NewFormRow(150, "Solo Max Lines:", wrapSelectMinWidth(e.maxLinesSel, VoiceSubtitleMaxLinesOptions...)),
-			e.edgeFadeCheck,
-		),
+		NewFormRow(150, "Provisional Captions:", wrapSelectMinWidth(e.partialModeSel, VoiceSubtitlePartialModeOptions...)),
+		NewFormRow(150, "Text Alignment:", wrapSelectMinWidth(e.textAlignSel, subtitlesAlignOptions...)),
+		e.overflowModeRow,
+		e.overflowDirRow,
+		e.soloMaxLinesRow,
+		e.edgeFadeCheck,
 	))
 
+	inlineResetBtn := widget.NewButtonWithIcon("Reset Subtitles Style to Default", theme.ViewRefreshIcon(), func() {
+		e.resetToDefault()
+	})
+	inlineResetBtn.Importance = widget.LowImportance
+
 	body := container.NewVBox(
-		NewSubsectionHeader("Subtitle Card & Badge Colors"),
-		colorsBox,
 		NewSubsectionHeader("Elements & Visibility"),
 		elementsBox,
-		NewSubsectionHeader("Text Outline & Typography"),
-		typoBox,
-		NewSubsectionHeader("Alignment & Box Layout"),
+		NewSubsectionHeader("Alignment & Mode Layout"),
 		layoutBox,
+		NewSubsectionHeader("Text Outline"),
+		typoBox,
+		NewSubsectionHeader("Colors & Shape"),
+		e.overrideGlobalCheck,
+		e.customStyleBox,
+		container.NewBorder(nil, nil, nil, inlineResetBtn),
 	)
 
+	e.body = body
 	e.card = NewSectionCard(
 		"Voice Subtitles Style",
 		"Customize colors, outline, alignment, and overflow behavior for /overlay/subtitles",
@@ -566,8 +929,71 @@ func newSubtitlesStyleEditor(settings *SettingsView) *subtitlesStyleEditor {
 	return e
 }
 
+func (e *subtitlesStyleEditor) seedCustomStyleFromGlobal() {
+	if e.settings == nil {
+		return
+	}
+	cfg := e.settings.currentConfig()
+	if cfg == nil {
+		return
+	}
+	g := ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON)
+	e.syncing = true
+	defer func() { e.syncing = false }()
+	e.bgColor.SetColorHex(g.BgColor)
+	e.bgColor.SetOpacity(int(math.Round(g.BgOpacity)))
+	e.borderColor.SetColorHex(g.BorderColor)
+	e.badgeColor.SetColorHex(g.NameColor)
+	e.pillColor.SetColorHex(g.NameColor)
+	e.textColor.SetColorHex(g.TextColor)
+	e.origTextColor.SetColorHex(g.TextColor)
+	e.showCardBorders.SetChecked(g.ShowCardBorders)
+	e.fontScaleSld.Value = g.FontScale
+	e.fontScaleSld.Refresh()
+	e.fontScaleLbl.SetText(fmt.Sprintf("%d%%", int(math.Round(g.FontScale))))
+	e.cardRadiusSld.Value = g.CardRadius
+	e.cardRadiusSld.Refresh()
+	e.cardRadiusLbl.SetText(fmt.Sprintf("%dpx", int(math.Round(g.CardRadius))))
+}
+
 func (e *subtitlesStyleEditor) Card() *SectionCard {
 	return e.card
+}
+
+func (e *subtitlesStyleEditor) Content() fyne.CanvasObject {
+	return e.body
+}
+
+func (e *subtitlesStyleEditor) SetMode(mode string) {
+	isIndividual := mode == "individual"
+	if e.soloMaxLinesRow != nil {
+		if isIndividual {
+			e.soloMaxLinesRow.Show()
+		} else {
+			e.soloMaxLinesRow.Hide()
+		}
+	}
+	if e.overflowModeRow != nil {
+		if isIndividual {
+			e.overflowModeRow.Hide()
+		} else {
+			e.overflowModeRow.Show()
+		}
+	}
+	if e.overflowDirRow != nil {
+		if isIndividual {
+			e.overflowDirRow.Hide()
+		} else {
+			e.overflowDirRow.Show()
+		}
+	}
+	if e.edgeFadeCheck != nil {
+		if isIndividual {
+			e.edgeFadeCheck.Hide()
+		} else {
+			e.edgeFadeCheck.Show()
+		}
+	}
 }
 
 func (e *subtitlesStyleEditor) RefreshFromConfig() {
@@ -647,6 +1073,16 @@ func (e *subtitlesStyleEditor) applyState(st ws.SubtitlesOverlayStyle, maxLines 
 	if e.maxLinesSel != nil {
 		e.maxLinesSel.SetSelected(formatSubtitleMaxLinesOption(maxLines))
 	}
+	if e.overrideGlobalCheck != nil {
+		e.overrideGlobalCheck.SetChecked(!st.UseGlobalTheme)
+		if e.customStyleBox != nil {
+			if st.UseGlobalTheme {
+				e.customStyleBox.Hide()
+			} else {
+				e.customStyleBox.Show()
+			}
+		}
+	}
 }
 
 func (e *subtitlesStyleEditor) readState() ws.SubtitlesOverlayStyle {
@@ -667,7 +1103,12 @@ func (e *subtitlesStyleEditor) readState() ws.SubtitlesOverlayStyle {
 	if e.overflowDirSel.Selected == "Down (Anchor Top)" {
 		overDir = "down"
 	}
+	useGlobal := true
+	if e.overrideGlobalCheck != nil {
+		useGlobal = !e.overrideGlobalCheck.Checked
+	}
 	return ws.SubtitlesOverlayStyle{
+		UseGlobalTheme:       useGlobal,
 		SubBgColor:           e.bgColor.ColorHex(),
 		SubBgOpacity:         float64(e.bgColor.Opacity()),
 		SubBorderColor:       e.borderColor.ColorHex(),
@@ -761,7 +1202,13 @@ func (e *subtitlesStyleEditor) Close() {
 
 func (e *subtitlesStyleEditor) scheduleSave(statusMsg string) {
 	st := e.readState()
-	customCSS := st.GenerateCSS()
+	globalTheme := ws.DefaultChatTTSOverlayStyle()
+	if e.settings != nil {
+		if cfg := e.settings.currentConfig(); cfg != nil {
+			globalTheme = ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON)
+		}
+	}
+	customCSS := st.GenerateCSSWithTheme(globalTheme)
 	styleJSON := st.MarshalJSONString()
 
 	e.mu.Lock()
@@ -837,27 +1284,30 @@ func (e *subtitlesStyleEditor) persist(customCSS, styleJSON, statusMsg string, a
 type pluginOverlayStyleEditor struct {
 	settings *SettingsView
 	card     *SectionCard
+	body     fyne.CanvasObject
 
 	widgetSelect *widget.Select
 	selectorRow  fyne.CanvasObject
 	formBox      *fyne.Container
 
-	mu          sync.Mutex
-	saveTimer   *time.Timer
-	closed      bool
-	syncing     bool
-	widgets     []ws.PluginOverlayWidget
-	labelToKey  map[string]string
-	keyToLabel  map[string]string
-	selectedKey string
-	activeState config.PluginOverlayStyle
+	mu           sync.Mutex
+	saveTimer    *time.Timer
+	widgetTimers map[string]*time.Timer
+	closed       bool
+	syncing      bool
+	widgets      []ws.PluginOverlayWidget
+	labelToKey   map[string]string
+	keyToLabel   map[string]string
+	selectedKey  string
+	activeState  config.PluginOverlayStyle
 }
 
 func newPluginOverlayStyleEditor(settings *SettingsView) *pluginOverlayStyleEditor {
 	e := &pluginOverlayStyleEditor{
-		settings:   settings,
-		labelToKey: make(map[string]string),
-		keyToLabel: make(map[string]string),
+		settings:     settings,
+		labelToKey:   make(map[string]string),
+		keyToLabel:   make(map[string]string),
+		widgetTimers: make(map[string]*time.Timer),
 	}
 
 	previewBtn := widget.NewButtonWithIcon("Open Live Preview", theme.VisibilityIcon(), func() {
@@ -889,6 +1339,7 @@ func newPluginOverlayStyleEditor(settings *SettingsView) *pluginOverlayStyleEdit
 		e.formBox,
 	)
 
+	e.body = body
 	e.card = NewSectionCard(
 		"Plugin Overlay Styles",
 		"Configure visual options, host theme integration, and custom CSS for plugin OBS widgets",
@@ -901,6 +1352,10 @@ func newPluginOverlayStyleEditor(settings *SettingsView) *pluginOverlayStyleEdit
 
 func (e *pluginOverlayStyleEditor) Card() *SectionCard {
 	return e.card
+}
+
+func (e *pluginOverlayStyleEditor) Content() fyne.CanvasObject {
+	return e.body
 }
 
 func (e *pluginOverlayStyleEditor) SelectWidget(key string) {
@@ -1013,16 +1468,55 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 		e.formBox.Refresh()
 		return
 	}
-
-	var win fyne.Window
-	if e.settings != nil {
-		win = e.settings.window
-	}
-
 	st := normalizedPluginStyle(w)
 	e.activeState = st
+	title := widgetDisplayTitle(w)
+	objs := e.buildWidgetFormObjects(w, &e.activeState, true, func() {
+		if e.syncing {
+			return
+		}
+		e.scheduleSave(w.PluginUUID, w.WidgetID, title)
+	})
+	e.formBox.Objects = objs
+	e.formBox.Refresh()
+}
 
-	objs := make([]fyne.CanvasObject, 0, len(w.StyleSchema)+6)
+// BuildWidgetContent builds an independent, self-contained style form for a single plugin widget.
+func (e *pluginOverlayStyleEditor) BuildWidgetContent(w ws.PluginOverlayWidget) fyne.CanvasObject {
+	box := container.NewVBox()
+	var populate func(st config.PluginOverlayStyle)
+	populate = func(st config.PluginOverlayStyle) {
+		state := clonePluginOverlayStyle(st)
+		title := widgetDisplayTitle(w)
+		localSyncing := false
+		objs := e.buildWidgetFormObjects(w, &state, false, func() {
+			if localSyncing || e.syncing {
+				return
+			}
+			e.scheduleSaveWidget(w.PluginUUID, w.WidgetID, title, state)
+		})
+		resetBtn := widget.NewButtonWithIcon("Reset to Default", theme.ViewRefreshIcon(), func() {
+			def := config.PluginOverlayStyle{
+				Values:          pluginSchemaDefaults(w),
+				CustomCSS:       "",
+				UseHostTheme:    false,
+				HideCardBorders: false,
+			}
+			localSyncing = true
+			populate(def)
+			localSyncing = false
+			e.persist(w.PluginUUID, w.WidgetID, def, "✓ Reset "+title+" to Default.", false)
+		})
+		resetBtn.Importance = widget.LowImportance
+		objs = append(objs, container.NewBorder(nil, nil, nil, resetBtn))
+		box.Objects = objs
+		box.Refresh()
+	}
+	populate(normalizedPluginStyle(w))
+	return box
+}
+
+func widgetDisplayTitle(w ws.PluginOverlayWidget) string {
 	title := strings.TrimSpace(w.Name)
 	if title == "" {
 		title = w.WidgetID
@@ -1030,18 +1524,26 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 	if strings.TrimSpace(w.PluginName) != "" {
 		title = fmt.Sprintf("%s (%s)", title, w.PluginName)
 	}
-	objs = append(objs, NewSubsectionHeader(title))
+	return title
+}
+
+func (e *pluginOverlayStyleEditor) buildWidgetFormObjects(w ws.PluginOverlayWidget, state *config.PluginOverlayStyle, includeTitle bool, onChanged func()) []fyne.CanvasObject {
+	var win fyne.Window
+	if e.settings != nil {
+		win = e.settings.window
+	}
+	if state.Values == nil {
+		state.Values = make(map[string]any)
+	}
+
+	objs := make([]fyne.CanvasObject, 0, len(w.StyleSchema)+6)
+	if includeTitle {
+		objs = append(objs, NewSubsectionHeader(widgetDisplayTitle(w)))
+	}
 	if desc := strings.TrimSpace(w.Description); desc != "" {
 		descLbl := widget.NewLabel(desc)
 		descLbl.Wrapping = fyne.TextWrapWord
 		objs = append(objs, container.NewThemeOverride(descLbl, &mutedTextTheme{}))
-	}
-
-	onChanged := func() {
-		if e.syncing {
-			return
-		}
-		e.scheduleSave(w.PluginUUID, w.WidgetID, title)
 	}
 
 	currentSection := ""
@@ -1077,12 +1579,12 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 		if label == "" {
 			label = field.Key
 		}
-		val := e.activeState.Values[field.Key]
+		val := state.Values[field.Key]
 
 		switch field.Type {
 		case "bool":
 			cb := widget.NewCheck(label, func(checked bool) {
-				e.activeState.Values[field.Key] = checked
+				state.Values[field.Key] = checked
 				onChanged()
 			})
 			bVal, _ := val.(bool)
@@ -1096,7 +1598,7 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 			}
 			var cf *overlayColorField
 			cf = newOverlayColorField(win, label, hexStr, false, 100, func() {
-				e.activeState.Values[field.Key] = cf.ColorHex()
+				state.Values[field.Key] = cf.ColorHex()
 				onChanged()
 			})
 			sectionRows = append(sectionRows, cf.Row())
@@ -1114,7 +1616,7 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 				readout := widget.NewLabel(strconv.FormatFloat(sld.Value, 'f', -1, 64))
 				sld.OnChanged = func(v float64) {
 					readout.SetText(strconv.FormatFloat(v, 'f', -1, 64))
-					e.activeState.Values[field.Key] = v
+					state.Values[field.Key] = v
 					onChanged()
 				}
 				sectionRows = append(sectionRows, NewFormRow(210, label+":", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 52}, readout), sld)))
@@ -1123,7 +1625,7 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 				ent.SetText(strconv.FormatFloat(numVal, 'f', -1, 64))
 				ent.OnChanged = func(txt string) {
 					if parsed, err := strconv.ParseFloat(strings.TrimSpace(txt), 64); err == nil {
-						e.activeState.Values[field.Key] = parsed
+						state.Values[field.Key] = parsed
 						onChanged()
 					}
 				}
@@ -1145,9 +1647,9 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 			}
 			sel := widget.NewSelect(optLabels, func(picked string) {
 				if v, ok := lblToVal[picked]; ok {
-					e.activeState.Values[field.Key] = v
+					state.Values[field.Key] = v
 				} else {
-					e.activeState.Values[field.Key] = picked
+					state.Values[field.Key] = picked
 				}
 				onChanged()
 			})
@@ -1174,7 +1676,7 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 				ent.SetText(fmt.Sprint(val))
 			}
 			ent.OnChanged = func(txt string) {
-				e.activeState.Values[field.Key] = txt
+				state.Values[field.Key] = txt
 				onChanged()
 			}
 			sectionRows = append(sectionRows, widget.NewLabelWithStyle(label, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), ent)
@@ -1197,7 +1699,7 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 				ent.SetText(fmt.Sprint(val))
 			}
 			ent.OnChanged = func(txt string) {
-				e.activeState.Values[field.Key] = txt
+				state.Values[field.Key] = txt
 				onChanged()
 			}
 			sectionRows = append(sectionRows, NewFormRow(210, label+":", ent))
@@ -1213,18 +1715,18 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 
 	var themeRows []fyne.CanvasObject
 	bordersCheck := widget.NewCheck("Show Card Borders & Drop Shadow", func(checked bool) {
-		e.activeState.HideCardBorders = !checked
+		state.HideCardBorders = !checked
 		onChanged()
 	})
-	bordersCheck.SetChecked(!e.activeState.HideCardBorders)
+	bordersCheck.SetChecked(!state.HideCardBorders)
 	themeRows = append(themeRows, bordersCheck)
 
 	if w.SupportsHostTheme {
 		hostThemeCheck := widget.NewCheck("Match TownCrier Overlay Theme", func(checked bool) {
-			e.activeState.UseHostTheme = checked
+			state.UseHostTheme = checked
 			onChanged()
 		})
-		hostThemeCheck.SetChecked(e.activeState.UseHostTheme)
+		hostThemeCheck.SetChecked(state.UseHostTheme)
 		themeRows = append(themeRows, hostThemeCheck)
 	}
 
@@ -1234,9 +1736,9 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 		cssEnt.Wrapping = fyne.TextWrapWord
 		cssEnt.SetMinRowsVisible(4)
 		cssEnt.SetPlaceHolder(".card { border-radius: 16px; }")
-		cssEnt.SetText(e.activeState.CustomCSS)
+		cssEnt.SetText(state.CustomCSS)
 		cssEnt.OnChanged = func(txt string) {
-			e.activeState.CustomCSS = txt
+			state.CustomCSS = txt
 			onChanged()
 		}
 		themeRows = append(themeRows,
@@ -1249,9 +1751,7 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 		NewSubsectionHeader("Theme & Custom CSS"),
 		NewSubgroupBox(container.NewVBox(themeRows...)),
 	)
-
-	e.formBox.Objects = objs
-	e.formBox.Refresh()
+	return objs
 }
 
 func toFloat64(v any) float64 {
@@ -1329,11 +1829,21 @@ func (e *pluginOverlayStyleEditor) Close() {
 		e.saveTimer.Stop()
 		e.saveTimer = nil
 	}
+	for k, t := range e.widgetTimers {
+		if t != nil {
+			t.Stop()
+		}
+		delete(e.widgetTimers, k)
+	}
 	e.mu.Unlock()
 }
 
 func (e *pluginOverlayStyleEditor) scheduleSave(pluginUUID, widgetID, title string) {
-	snapshot := clonePluginOverlayStyle(e.activeState)
+	e.scheduleSaveWidget(pluginUUID, widgetID, title, e.activeState)
+}
+
+func (e *pluginOverlayStyleEditor) scheduleSaveWidget(pluginUUID, widgetID, title string, st config.PluginOverlayStyle) {
+	snapshot := clonePluginOverlayStyle(st)
 	key := ws.PluginWidgetLayoutKey(pluginUUID, widgetID)
 	for i := range e.widgets {
 		if e.widgets[i].Key == key {
@@ -1347,10 +1857,10 @@ func (e *pluginOverlayStyleEditor) scheduleSave(pluginUUID, widgetID, title stri
 		e.mu.Unlock()
 		return
 	}
-	if e.saveTimer != nil {
-		e.saveTimer.Stop()
+	if prev := e.widgetTimers[key]; prev != nil {
+		prev.Stop()
 	}
-	e.saveTimer = time.AfterFunc(150*time.Millisecond, func() {
+	e.widgetTimers[key] = time.AfterFunc(150*time.Millisecond, func() {
 		e.mu.Lock()
 		closed := e.closed
 		e.mu.Unlock()

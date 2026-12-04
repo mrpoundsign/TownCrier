@@ -35,6 +35,7 @@ type ChatOverlaySnapshot struct {
 
 // OverlayStyleConfig holds the persisted visual style and custom CSS for OBS Browser Source overlays.
 type OverlayStyleConfig struct {
+	OverlayMode          string                     `json:"overlay_mode,omitempty"`
 	TTSEnabled           bool                       `json:"tts_enabled"`
 	ChatEnabled          bool                       `json:"chat_enabled"`
 	SubtitlesEnabled     bool                       `json:"subtitles_enabled"`
@@ -43,6 +44,8 @@ type OverlayStyleConfig struct {
 	ChatSummaryPosition  string                     `json:"chat_summary_position,omitempty"`
 	ChatScrollDirection  string                     `json:"chat_scroll_direction,omitempty"`
 	CustomCSS            string                     `json:"custom_css"`
+	TTSCustomCSS         string                     `json:"tts_custom_css,omitempty"`
+	ChatCustomCSS        string                     `json:"chat_custom_css,omitempty"`
 	StyleJSON            string                     `json:"style_json,omitempty"`
 	SubtitlesCustomCSS   string                     `json:"subtitles_custom_css,omitempty"`
 	SubtitlesStyleJSON   string                     `json:"subtitles_style_json,omitempty"`
@@ -115,6 +118,10 @@ func (s *Server) handleOverlayTTS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.OverlayMode() != "individual" {
+		http.Error(w, "Individual OBS Overlays are disabled in Unified mode", http.StatusNotFound)
+		return
+	}
 	if !s.isTTSOverlayEnabled() {
 		http.Error(w, "OBS Now-Speaking Overlay is disabled in TownCrier Settings", http.StatusNotFound)
 		return
@@ -125,6 +132,10 @@ func (s *Server) handleOverlayTTS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleOverlayChat(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.OverlayMode() != "individual" {
+		http.Error(w, "Individual OBS Overlays are disabled in Unified mode", http.StatusNotFound)
 		return
 	}
 	if !s.isChatOverlayEnabled() {
@@ -158,6 +169,18 @@ func (s *Server) handleOverlayPreview(w http.ResponseWriter, r *http.Request) {
 	if !s.hasAnyOverlayEnabled() {
 		http.Error(w, "OBS Overlays are disabled in TownCrier Settings", http.StatusNotFound)
 		return
+	}
+	target := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("target")))
+	if target == "" || target == "unified" {
+		if s.OverlayMode() != "unified" {
+			http.Error(w, "Unified OBS Overlay Preview is disabled in Individual mode", http.StatusNotFound)
+			return
+		}
+	} else {
+		if s.OverlayMode() != "individual" {
+			http.Error(w, "Individual OBS Overlay Previews are disabled in Unified mode", http.StatusNotFound)
+			return
+		}
 	}
 	s.serveEmbeddedOverlayHTML(w, "preview.html")
 }
@@ -201,6 +224,7 @@ func (s *Server) populateOverlayStyleMeta(cfg *OverlayStyleConfig) {
 	if cfg == nil {
 		return
 	}
+	cfg.OverlayMode = s.OverlayMode()
 	cfg.TTSEnabled = s.isTTSOverlayEnabled()
 	cfg.ChatEnabled = s.isChatOverlayEnabled()
 	cfg.SubtitlesEnabled = s.IsSubtitlesOverlayEnabled()
@@ -210,8 +234,15 @@ func (s *Server) populateOverlayStyleMeta(cfg *OverlayStyleConfig) {
 	cfg.ChatSummaryPosition = config.NormalizeChatOverlaySummaryPosition(cfg.ChatSummaryPosition)
 	cfg.ChatScrollDirection = config.NormalizeChatOverlayScrollDirection(cfg.ChatScrollDirection)
 	cfg.UnifiedWidth, cfg.UnifiedHeight = config.NormalizeUnifiedOverlaySize(cfg.UnifiedWidth, cfg.UnifiedHeight)
+	globalStyle := ParseChatTTSOverlayStyle(cfg.StyleJSON)
+	cfg.TTSCustomCSS = globalStyle.GenerateTTSCSS()
+	cfg.ChatCustomCSS = globalStyle.GenerateChatCSS()
 	if subStyleProv, ok := s.ctrl.(SubtitlesStyleProvider); ok && subStyleProv != nil {
 		cfg.SubtitlesCustomCSS, cfg.SubtitlesStyleJSON = subStyleProv.GetSubtitlesOverlayStyle()
+	}
+	subStyle := ParseSubtitlesOverlayStyle(cfg.SubtitlesStyleJSON)
+	if subStyle.UseGlobalTheme || strings.TrimSpace(cfg.SubtitlesCustomCSS) == "" {
+		cfg.SubtitlesCustomCSS = subStyle.GenerateCSSWithTheme(globalStyle)
 	}
 	if subProv, ok := s.ctrl.(SubtitlesOverlayProvider); ok && subProv != nil {
 		snap := subProv.SnapshotOverlaySubtitles()
@@ -407,6 +438,12 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 			snap.ShowTikTokLikesFeed = false
 		}
 		applyLayoutOverrides(snap)
+		if styleProv, ok := s.ctrl.(OverlayStyleProvider); ok && styleProv != nil {
+			st := styleProv.GetOverlayStyle()
+			if strings.TrimSpace(st.StyleJSON) != "" {
+				snap.CustomCSS = ParseChatTTSOverlayStyle(st.StyleJSON).GenerateChatCSS()
+			}
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

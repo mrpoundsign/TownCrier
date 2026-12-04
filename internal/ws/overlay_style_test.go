@@ -225,3 +225,58 @@ func TestOverlayEventsForwardsPluginStyleSSE(t *testing.T) {
 	require.Contains(t, buf.String(), `"plugin_uuid":"com.example.dj"`)
 	require.Contains(t, buf.String(), `"--tc-accent":"#34D399"`)
 }
+
+func TestGlobalThemeOverridesAndSubtitlesInheritance(t *testing.T) {
+	raw := `{
+		"bgColor": "#111111",
+		"bgOpacity": 80,
+		"paidBgColor": "#222222",
+		"paidBgOpacity": 90,
+		"borderColor": "#333333",
+		"nameColor": "#444444",
+		"textColor": "#555555",
+		"transColor": "#666666",
+		"showCardBorders": true,
+		"fontScale": 110,
+		"cardRadius": 12,
+		"chatOverride": {
+			"enabled": true,
+			"bgColor": "#aa0000",
+			"bgOpacity": 50,
+			"paidBgColor": "#bb0000",
+			"paidBgOpacity": 75,
+			"borderColor": "#cc0000",
+			"nameColor": "#dd0000",
+			"textColor": "#ee0000",
+			"transColor": "#ff0000",
+			"showCardBorders": false,
+			"fontScale": 130,
+			"cardRadius": 4
+		}
+	}`
+	st := ParseChatTTSOverlayStyle(raw)
+	chatCSS := st.GenerateChatCSS()
+	ttsCSS := st.GenerateTTSCSS()
+
+	require.Contains(t, chatCSS, "--bg: rgba(170, 0, 0, 0.50);")
+	require.Contains(t, chatCSS, "--font-scale: 1.30;")
+	require.Contains(t, chatCSS, "--card-radius: 4px;")
+	require.Contains(t, ttsCSS, "--bg: rgba(17, 17, 17, 0.80);")
+	require.Contains(t, ttsCSS, "--font-scale: 1.10;")
+	require.Contains(t, ttsCSS, "--card-radius: 12px;")
+
+	// Empty subtitles JSON defaults UseGlobalTheme = true
+	subDefault := ParseSubtitlesOverlayStyle("")
+	require.True(t, subDefault.UseGlobalTheme)
+	subCSS := subDefault.GenerateCSSWithTheme(st)
+	require.Contains(t, subCSS, "--bg: rgba(17, 17, 17, 0.80);")
+	require.Contains(t, subCSS, "--text: #555555;")
+	require.Contains(t, subCSS, "--scale: 1.10;")
+	require.Contains(t, subCSS, "--card-radius: 12px;")
+
+	// Legacy subtitles JSON without useGlobalTheme preserves custom colors (UseGlobalTheme = false)
+	subLegacy := ParseSubtitlesOverlayStyle(`{"subBgColor":"#123456","subBgOpacity":70}`)
+	require.False(t, subLegacy.UseGlobalTheme)
+	legacyCSS := subLegacy.GenerateCSSWithTheme(st)
+	require.Contains(t, legacyCSS, "--bg: rgba(18, 52, 86, 0.70);")
+}

@@ -30,8 +30,9 @@
   .wrapper {
     display: flex;
     flex-direction: column;
+    width: 100%;
     height: 100%;
-    padding: 12px;
+    padding: 8px;
     gap: 8px;
   }
   .summary-bar {
@@ -225,6 +226,7 @@
 <script>
 (function() {
   const params = new URLSearchParams(window.location.search);
+  const isPreview = params.get('preview') === '1' || params.get('preview') === 'true';
   const preset = params.get('preset') || '';
   const summaryParam = (params.get('summary') || '').toLowerCase();
   const summaryPosParam = (params.get('summary_pos') || '').trim().toLowerCase();
@@ -500,8 +502,20 @@
         summaryState = snap.summary || {};
         renderSummary(summaryState, false);
         clearFeed();
-        const list = (snap.entries || []).slice().reverse();
-        list.forEach(function(e) { appendEntry(e, true); });
+        if (isPreview) {
+          if (showSummary) {
+            renderSummary({ total_subs: 3, total_bits: 500, total_follows: 12 }, false);
+          }
+          const nowISO = new Date().toISOString();
+          [
+            { id: 'prev-1', platform: 'twitch', username: 'NightOwl', text: 'This overlay theme looks clean!', outcome: 'spoken', spoken: true, created_at: nowISO },
+            { id: 'prev-2', platform: 'youtube', username: 'SuperFan', text: 'Keep up the awesome stream!', is_paid_or_event: true, event_label: 'Super Chat $5.00', outcome: 'spoken', spoken: true, created_at: nowISO },
+            { id: 'prev-3', platform: 'kick', username: 'Carlos_MX', text: 'Hello everyone!', original_text: '¡Hola a todos!', outcome: 'spoken', spoken: true, created_at: nowISO }
+          ].forEach(function(e) { appendEntry(e, true); });
+        } else {
+          const list = (snap.entries || []).slice().reverse();
+          list.forEach(function(e) { appendEntry(e, true); });
+        }
       })
       .catch(function() {});
   }
@@ -536,6 +550,11 @@
   }
   window.addEventListener('beforeunload', closeStream);
   window.addEventListener('pagehide', closeStream);
+  window.addEventListener('message', function(ev) {
+    if (ev.origin === window.location.origin && ev.data && ev.data.type === 'tc:overlay:close') {
+      closeStream();
+    }
+  });
 
   function connectStream() {
     if (pageUnloading) return;

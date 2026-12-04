@@ -524,7 +524,8 @@
     50% { opacity: 1; }
   }
 </style>
-<style id="chatTTSScopedCSS"></style>
+<style id="ttsScopedCSS"></style>
+<style id="chatScopedCSS"></style>
 <style id="subtitlesScopedCSS"></style>
 </head>
 <body>
@@ -600,7 +601,8 @@
   const widgetChat = document.getElementById('widgetChat');
   const widgetSubtitles = document.getElementById('widgetSubtitles');
 
-  const chatTTSScopedCSS = document.getElementById('chatTTSScopedCSS');
+  const ttsScopedCSS = document.getElementById('ttsScopedCSS');
+  const chatScopedCSS = document.getElementById('chatScopedCSS');
   const subtitlesScopedCSS = document.getElementById('subtitlesScopedCSS');
 
   let canvasW = 1920;
@@ -1802,7 +1804,8 @@
         fitCanvas();
         notifyParent({ type: 'tc:unified:meta', width: canvasW, height: canvasH });
 
-        chatTTSScopedCSS.textContent = scopeCSS(data.custom_css || '', '#widgetTTS, #widgetChat');
+        ttsScopedCSS.textContent = scopeCSS(data.tts_custom_css || data.custom_css || '', '#widgetTTS');
+        chatScopedCSS.textContent = scopeCSS(data.chat_custom_css || data.custom_css || '', '#widgetChat');
         subtitlesScopedCSS.textContent = scopeCSS(data.subtitles_custom_css || '', '#widgetSubtitles');
         let parsedSubStyle = {};
         if (data.subtitles_style_json) {

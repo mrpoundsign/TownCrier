@@ -8,28 +8,65 @@ import (
 	"strings"
 )
 
-// ChatTTSOverlayStyle holds the visual style configuration for OBS Chat & Now-Speaking overlays.
+// OverlayColorOverride stores optional per-overlay color, opacity, border, font scale,
+// and corner radius overrides on top of the Global Overlay Theme.
+type OverlayColorOverride struct {
+	Enabled         bool    `json:"enabled"`
+	BgColor         string  `json:"bgColor,omitempty"`
+	BgOpacity       float64 `json:"bgOpacity"`
+	PaidBgColor     string  `json:"paidBgColor,omitempty"`
+	PaidBgOpacity   float64 `json:"paidBgOpacity"`
+	BorderColor     string  `json:"borderColor,omitempty"`
+	NameColor       string  `json:"nameColor,omitempty"`
+	TextColor       string  `json:"textColor,omitempty"`
+	TransColor      string  `json:"transColor,omitempty"`
+	ShowCardBorders bool    `json:"showCardBorders"`
+	FontScale       float64 `json:"fontScale,omitempty"`
+	CardRadius      float64 `json:"cardRadius"`
+}
+
+// DefaultOverlayColorOverride seeds an inactive override from the supplied global style.
+func DefaultOverlayColorOverride(base ChatTTSOverlayStyle) OverlayColorOverride {
+	return OverlayColorOverride{
+		Enabled:         false,
+		BgColor:         base.BgColor,
+		BgOpacity:       base.BgOpacity,
+		PaidBgColor:     base.PaidBgColor,
+		PaidBgOpacity:   base.PaidBgOpacity,
+		BorderColor:     base.BorderColor,
+		NameColor:       base.NameColor,
+		TextColor:       base.TextColor,
+		TransColor:      base.TransColor,
+		ShowCardBorders: base.ShowCardBorders,
+		FontScale:       base.FontScale,
+		CardRadius:      base.CardRadius,
+	}
+}
+
+// ChatTTSOverlayStyle holds the Global Overlay Theme and Chat/Now-Speaking style options.
 // JSON tags match the legacy /overlay/designer schema for backwards compatibility with config.json.
 type ChatTTSOverlayStyle struct {
-	BgColor            string  `json:"bgColor"`
-	BgOpacity          float64 `json:"bgOpacity"`
-	PaidBgColor        string  `json:"paidBgColor"`
-	PaidBgOpacity      float64 `json:"paidBgOpacity"`
-	BorderColor        string  `json:"borderColor"`
-	NameColor          string  `json:"nameColor"`
-	TextColor          string  `json:"textColor"`
-	TransColor         string  `json:"transColor"`
-	ShowPlatformTag    bool    `json:"showPlatformTag"`
-	PlatformBadgeMode  string  `json:"platformBadgeMode,omitempty"` // "tag" (default), "icon", "both", "off"
-	ShowUserAvatars    bool    `json:"showUserAvatars"`
-	UseUserNameColors  bool    `json:"useUserNameColors"`
-	PlatformNameColors bool    `json:"platformNameColors"`
-	ShowStatusIcon     bool    `json:"showStatusIcon"`
-	ShowOriginalTrans  bool    `json:"showOriginalTrans"`
-	ShowVoicePill      bool    `json:"showVoicePill"`
-	ShowCardBorders    bool    `json:"showCardBorders"`
-	FontScale          float64 `json:"fontScale"`
-	CardRadius         float64 `json:"cardRadius"`
+	BgColor            string                `json:"bgColor"`
+	BgOpacity          float64               `json:"bgOpacity"`
+	PaidBgColor        string                `json:"paidBgColor"`
+	PaidBgOpacity      float64               `json:"paidBgOpacity"`
+	BorderColor        string                `json:"borderColor"`
+	NameColor          string                `json:"nameColor"`
+	TextColor          string                `json:"textColor"`
+	TransColor         string                `json:"transColor"`
+	ShowPlatformTag    bool                  `json:"showPlatformTag"`
+	PlatformBadgeMode  string                `json:"platformBadgeMode,omitempty"` // "tag" (default), "icon", "both", "off"
+	ShowUserAvatars    bool                  `json:"showUserAvatars"`
+	UseUserNameColors  bool                  `json:"useUserNameColors"`
+	PlatformNameColors bool                  `json:"platformNameColors"`
+	ShowStatusIcon     bool                  `json:"showStatusIcon"`
+	ShowOriginalTrans  bool                  `json:"showOriginalTrans"`
+	ShowVoicePill      bool                  `json:"showVoicePill"`
+	ShowCardBorders    bool                  `json:"showCardBorders"`
+	FontScale          float64               `json:"fontScale"`
+	CardRadius         float64               `json:"cardRadius"`
+	ChatOverride       *OverlayColorOverride `json:"chatOverride,omitempty"`
+	TTSOverride        *OverlayColorOverride `json:"ttsOverride,omitempty"`
 }
 
 // DefaultChatTTSOverlayStyle returns the default Obsidian Slate style for Chat & Now-Speaking overlays.
@@ -89,7 +126,70 @@ func ParseChatTTSOverlayStyle(styleJSON string) ChatTTSOverlayStyle {
 	}
 	st.PlatformBadgeMode = normalizePlatformBadgeMode(st.PlatformBadgeMode, st.ShowPlatformTag)
 	st.ShowPlatformTag = st.PlatformBadgeMode != "off"
+	st.ChatOverride = normalizeColorOverride(st.ChatOverride, st)
+	st.TTSOverride = normalizeColorOverride(st.TTSOverride, st)
 	return st
+}
+
+func normalizeColorOverride(ov *OverlayColorOverride, base ChatTTSOverlayStyle) *OverlayColorOverride {
+	if ov == nil {
+		return nil
+	}
+	cp := *ov
+	cp.BgColor = normalizeHexOrDefault(cp.BgColor, base.BgColor)
+	cp.PaidBgColor = normalizeHexOrDefault(cp.PaidBgColor, base.PaidBgColor)
+	cp.BorderColor = normalizeHexOrDefault(cp.BorderColor, base.BorderColor)
+	cp.NameColor = normalizeHexOrDefault(cp.NameColor, base.NameColor)
+	cp.TextColor = normalizeHexOrDefault(cp.TextColor, base.TextColor)
+	cp.TransColor = normalizeHexOrDefault(cp.TransColor, base.TransColor)
+	cp.BgOpacity = clampFloat(cp.BgOpacity, 0, 100)
+	cp.PaidBgOpacity = clampFloat(cp.PaidBgOpacity, 0, 100)
+	if cp.FontScale <= 0 {
+		cp.FontScale = base.FontScale
+	} else {
+		cp.FontScale = clampFloat(cp.FontScale, 70, 200)
+	}
+	cp.CardRadius = clampFloat(cp.CardRadius, 0, 24)
+	return &cp
+}
+
+func applyColorOverride(base ChatTTSOverlayStyle, ov *OverlayColorOverride) ChatTTSOverlayStyle {
+	if ov == nil || !ov.Enabled {
+		return base
+	}
+	out := base
+	out.BgColor = ov.BgColor
+	out.BgOpacity = ov.BgOpacity
+	out.PaidBgColor = ov.PaidBgColor
+	out.PaidBgOpacity = ov.PaidBgOpacity
+	out.BorderColor = ov.BorderColor
+	out.NameColor = ov.NameColor
+	out.TextColor = ov.TextColor
+	out.TransColor = ov.TransColor
+	out.ShowCardBorders = ov.ShowCardBorders
+	out.FontScale = ov.FontScale
+	out.CardRadius = ov.CardRadius
+	return out
+}
+
+// EffectiveChatStyle returns the Chat overlay style with any active ChatOverride applied.
+func (s ChatTTSOverlayStyle) EffectiveChatStyle() ChatTTSOverlayStyle {
+	return applyColorOverride(s, s.ChatOverride)
+}
+
+// EffectiveTTSStyle returns the Now-Speaking overlay style with any active TTSOverride applied.
+func (s ChatTTSOverlayStyle) EffectiveTTSStyle() ChatTTSOverlayStyle {
+	return applyColorOverride(s, s.TTSOverride)
+}
+
+// GenerateChatCSS produces CSS for the Live Chat overlay using ChatOverride if enabled.
+func (s ChatTTSOverlayStyle) GenerateChatCSS() string {
+	return s.EffectiveChatStyle().GenerateCSS()
+}
+
+// GenerateTTSCSS produces CSS for the Now-Speaking overlay using TTSOverride if enabled.
+func (s ChatTTSOverlayStyle) GenerateTTSCSS() string {
+	return s.EffectiveTTSStyle().GenerateCSS()
 }
 
 func normalizePlatformBadgeMode(raw string, legacyShowTag bool) string {
@@ -201,6 +301,7 @@ func (s ChatTTSOverlayStyle) GenerateCSS() string {
 // SubtitlesOverlayStyle holds the visual style configuration for the OBS Voice Subtitles overlay.
 // JSON tags match the legacy /overlay/designer schema for backwards compatibility with config.json.
 type SubtitlesOverlayStyle struct {
+	UseGlobalTheme       bool    `json:"useGlobalTheme"`
 	SubBgColor           string  `json:"subBgColor"`
 	SubBgOpacity         float64 `json:"subBgOpacity"`
 	SubBorderColor       string  `json:"subBorderColor"`
@@ -231,6 +332,7 @@ type SubtitlesOverlayStyle struct {
 // DefaultSubtitlesOverlayStyle returns the default Obsidian Slate style for Voice Subtitles overlays.
 func DefaultSubtitlesOverlayStyle() SubtitlesOverlayStyle {
 	return SubtitlesOverlayStyle{
+		UseGlobalTheme:       true,
 		SubBgColor:           "#0f172a",
 		SubBgOpacity:         90,
 		SubBorderColor:       "#38bdf8",
@@ -270,6 +372,9 @@ func ParseSubtitlesOverlayStyle(styleJSON string) SubtitlesOverlayStyle {
 				if _, hasBorders := rawMap["subShowCardBorders"]; hasBorders {
 					st.SubShowCardBg = st.SubShowCardBorders
 				}
+			}
+			if _, hasUseGlobal := rawMap["useGlobalTheme"]; !hasUseGlobal {
+				st.UseGlobalTheme = false
 			}
 		}
 	}
@@ -330,6 +435,31 @@ func (s SubtitlesOverlayStyle) MarshalJSONString() string {
 		return ""
 	}
 	return string(raw)
+}
+
+// EffectiveWithGlobalTheme applies global overlay theme colors, borders, font scale,
+// and corner radius when UseGlobalTheme is enabled.
+func (s SubtitlesOverlayStyle) EffectiveWithGlobalTheme(global ChatTTSOverlayStyle) SubtitlesOverlayStyle {
+	if !s.UseGlobalTheme {
+		return s
+	}
+	out := s
+	out.SubBgColor = global.BgColor
+	out.SubBgOpacity = global.BgOpacity
+	out.SubBorderColor = global.BorderColor
+	out.SubBadgeColor = global.NameColor
+	out.SubPillColor = global.NameColor
+	out.SubTextColor = global.TextColor
+	out.SubOrigTextColor = global.TextColor
+	out.SubShowCardBorders = global.ShowCardBorders
+	out.SubFontScale = global.FontScale
+	out.SubCardRadius = global.CardRadius
+	return out
+}
+
+// GenerateCSSWithTheme produces Voice Subtitles CSS, inheriting global theme when UseGlobalTheme is true.
+func (s SubtitlesOverlayStyle) GenerateCSSWithTheme(global ChatTTSOverlayStyle) string {
+	return s.EffectiveWithGlobalTheme(global).GenerateCSS()
 }
 
 func buildTextOutlineShadow(color string, widthPx float64) string {
