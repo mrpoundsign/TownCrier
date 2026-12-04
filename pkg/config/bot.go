@@ -33,8 +33,19 @@ type BotAutomationConfig struct {
 	VoiceCommands      []BotVoiceCommandDef `json:"voice_commands,omitempty"`
 	Queues             []BotQueueDef        `json:"queues,omitempty"`
 	Variables          []BotVariableDef     `json:"variables,omitempty"`
+	CSharpScripts      []BotCSharpScriptDef `json:"csharp_scripts,omitempty"`
 	OBS                BotOBSConfig         `json:"obs"`
 	StreamerBot        BotStreamerBotConfig `json:"streamerbot"`
+}
+
+// BotCSharpScriptDef persists an imported Streamer.bot C# script referenced by C# sidecar plugin actions.
+type BotCSharpScriptDef struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name,omitempty"`
+	ActionID   string   `json:"action_id,omitempty"`
+	ActionName string   `json:"action_name,omitempty"`
+	Code       string   `json:"code"`
+	References []string `json:"references,omitempty"`
 }
 
 // BotVariableDef explicitly declares a Global, Session, or Per-Action bot variable with its type and default value.
@@ -358,6 +369,19 @@ func NormalizeBotAutomationConfig(b *BotAutomationConfig) {
 		b.Actions[i].TestArgs = normalizeBotTestArgs(b.Actions[i].TestArgs)
 		normalizeBotSubActions(b.Actions[i].SubActions)
 	}
+	if len(b.CSharpScripts) > 0 {
+		cleanScripts := make([]BotCSharpScriptDef, 0, len(b.CSharpScripts))
+		seenScripts := make(map[string]bool, len(b.CSharpScripts))
+		for _, sc := range b.CSharpScripts {
+			sc.ID = strings.TrimSpace(sc.ID)
+			if sc.ID == "" || seenScripts[sc.ID] {
+				continue
+			}
+			seenScripts[sc.ID] = true
+			cleanScripts = append(cleanScripts, sc)
+		}
+		b.CSharpScripts = cleanScripts
+	}
 }
 
 var canonicalOutboundChatPlatforms = []string{"twitch", "youtube", "kick"}
@@ -659,6 +683,13 @@ func cloneBotAutomationConfig(b BotAutomationConfig) BotAutomationConfig {
 	out.VoiceCommands = slices.Clone(b.VoiceCommands)
 	out.Queues = slices.Clone(b.Queues)
 	out.Variables = slices.Clone(b.Variables)
+	if len(b.CSharpScripts) > 0 {
+		out.CSharpScripts = make([]BotCSharpScriptDef, len(b.CSharpScripts))
+		for i, sc := range b.CSharpScripts {
+			out.CSharpScripts[i] = sc
+			out.CSharpScripts[i].References = slices.Clone(sc.References)
+		}
+	}
 	if len(b.Actions) > 0 {
 		out.Actions = make([]BotActionDef, len(b.Actions))
 		for i, a := range b.Actions {

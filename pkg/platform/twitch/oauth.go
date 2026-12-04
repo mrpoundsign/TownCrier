@@ -74,7 +74,9 @@ func RequiredScopesForAction(operation string) []string {
 		return []string{"channel:edit:commercial"}
 	case "raid":
 		return []string{"channel:manage:raids"}
-	default: // "lookup_user" and read-only ops
+	case "follow_age":
+		return []string{"moderator:read:followers"}
+	default: // "lookup_user", "broadcaster_info", and read-only ops
 		return nil
 	}
 }

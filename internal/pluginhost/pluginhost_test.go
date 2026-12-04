@@ -973,3 +973,39 @@ func TestDispatchMicActivityAndSubscribers(t *testing.T) {
 	micEnt.mu.Unlock()
 	require.False(t, mgr.HasRunningMicActivitySubscribers())
 }
+
+func TestFindRunningPluginByCapabilityAndCompatStreamerBotV1(t *testing.T) {
+	t.Parallel()
+	require.Nil(t, CheckCapabilities([]string{"compat.streamerbot.v1"}))
+
+	mgr := NewManager(Options{KVDBPath: ":memory:", Secrets: secrets.NewMemoryStore()})
+	defer func() { _ = mgr.Close() }()
+
+	_, ok := mgr.FindRunningPluginByCapability("compat.streamerbot.v1")
+	require.False(t, ok)
+
+	mgr.entries["com.mrpoundsign.towncrier.sbcompat"] = &pluginEntry{
+		uuid:  "com.mrpoundsign.towncrier.sbcompat",
+		name:  "SB C# Sidecar",
+		state: StatusAwaitingTrust,
+	}
+	st, ok := mgr.FindPluginByCapability("compat.streamerbot.v1")
+	require.True(t, ok)
+	require.Equal(t, StatusAwaitingTrust, st.State)
+	_, ok = mgr.FindRunningPluginByCapability("compat.streamerbot.v1")
+	require.False(t, ok)
+
+	mgr.entries["com.mrpoundsign.towncrier.sbcompat"] = &pluginEntry{
+		uuid:  "com.mrpoundsign.towncrier.sbcompat",
+		name:  "SB C# Sidecar",
+		state: StatusRunning,
+		manifest: &pluginv1.Manifest{
+			Uuid:                 "com.mrpoundsign.towncrier.sbcompat",
+			Name:                 "SB C# Sidecar",
+			RequiredCapabilities: []string{"bot.actions.v1", "compat.streamerbot.v1"},
+		},
+	}
+	uuid, ok := mgr.FindRunningPluginByCapability("compat.streamerbot.v1")
+	require.True(t, ok)
+	require.Equal(t, "com.mrpoundsign.towncrier.sbcompat", uuid)
+}

@@ -44,6 +44,8 @@ type PlatformActionResult struct {
 	StreamTitle     string
 	Category        string
 	UserExists      *bool
+	IsFollowing     *bool
+	FollowedAt      time.Time
 }
 
 // ChannelInfo holds a broadcaster's current or most recent stream metadata for lazy template interpolation.
@@ -336,6 +338,10 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 			}
 			args := buildEventArgs(ev, rawInput, positional)
 			args["command"] = cmd.Trigger
+			args["eventType"] = "CommandTriggered"
+			if ev.Platform != "" {
+				args["commandSource"] = ev.Platform
+			}
 			e.dispatchActionByID(cfg, cmd.ActionID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
 			if cmd.ConsumeTTS {
 				consumeTTS = true

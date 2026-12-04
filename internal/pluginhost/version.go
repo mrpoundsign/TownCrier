@@ -34,6 +34,7 @@ var SupportedCapabilities = []string{
 	"bot.moderate.v1",
 	"bot.variables.v1",
 	"bot.actions.v1",
+	"compat.streamerbot.v1",
 }
 
 // HostVersionString returns the formatted host plugin API version (e.g. "1.0.0").

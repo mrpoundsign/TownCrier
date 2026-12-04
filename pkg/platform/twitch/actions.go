@@ -1480,3 +1480,199 @@ func (c *Connector) CancelRaid(ctx context.Context) error {
 	}
 	return nil
 }
+
+// BroadcasterInfo holds the connected Twitch broadcaster's identity and channel metadata.
+type BroadcasterInfo struct {
+	ID          string
+	Login       string
+	DisplayName string
+	Title       string
+	Game        string
+}
+
+// FollowAgeInfo describes whether a target Twitch user follows the broadcaster and when they followed.
+type FollowAgeInfo struct {
+	Following  bool
+	UserID     string
+	UserLogin  string
+	UserName   string
+	FollowedAt time.Time
+}
+
+// GetBroadcasterInfo resolves the connected Twitch broadcaster's profile and current stream title/category.
+func (c *Connector) GetBroadcasterInfo(ctx context.Context) (BroadcasterInfo, error) {
+	if c == nil {
+		return BroadcasterInfo{}, errors.New("twitch connector unavailable")
+	}
+
+	var out BroadcasterInfo
+	hctx, err := c.resolveWriteContextAs(ctx, "broadcaster")
+	if err != nil {
+		readCtx, rErr := c.resolveReadHelixContext(ctx)
+		if rErr != nil {
+			return BroadcasterInfo{}, err
+		}
+		hctx = readCtx
+	}
+
+	if hctx.broadcasterID != "" {
+		uURL := fmt.Sprintf("%s/users?id=%s", hctx.helixBase, url.QueryEscape(hctx.broadcasterID))
+		resp, _, rErr := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, uURL, nil)
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Client-Id", hctx.clientID)
+			return req, nil
+		})
+		if rErr != nil {
+			return BroadcasterInfo{}, rErr
+		}
+		var uResp struct {
+			Data []struct {
+				ID          string `json:"id"`
+				Login       string `json:"login"`
+				DisplayName string `json:"display_name"`
+			} `json:"data"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&uResp)
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		if status != http.StatusOK {
+			return BroadcasterInfo{}, fmt.Errorf("twitch broadcaster lookup failed (HTTP %d)", status)
+		}
+		if decErr != nil {
+			return BroadcasterInfo{}, fmt.Errorf("decode twitch broadcaster response: %w", decErr)
+		}
+		if len(uResp.Data) > 0 {
+			out.ID = strings.TrimSpace(uResp.Data[0].ID)
+			out.Login = strings.TrimSpace(uResp.Data[0].Login)
+			out.DisplayName = strings.TrimSpace(uResp.Data[0].DisplayName)
+		}
+	}
+
+	if out.Login == "" {
+		if ch := strings.TrimSpace(c.Channel()); ch != "" {
+			if uInfo, exists, lErr := c.LookupUser(ctx, ch); lErr == nil && exists {
+				if out.ID == "" {
+					out.ID = uInfo.ID
+				}
+				out.Login = uInfo.Login
+				if out.DisplayName == "" {
+					out.DisplayName = uInfo.DisplayName
+				}
+			}
+		}
+	}
+	if out.ID == "" && out.Login == "" {
+		return BroadcasterInfo{}, errors.New("could not resolve connected Twitch broadcaster")
+	}
+	if out.DisplayName == "" {
+		out.DisplayName = out.Login
+	}
+	if chInfo, found, cErr := c.GetChannelInfo(ctx, out.ID, out.Login); cErr == nil && found {
+		out.Title = chInfo.Title
+		out.Game = chInfo.Category
+	}
+	return out, nil
+}
+
+// GetFollowAge queries Helix GET /channels/followers for target against the broadcaster's channel.
+func (c *Connector) GetFollowAge(ctx context.Context, target string) (FollowAgeInfo, error) {
+	if c == nil {
+		return FollowAgeInfo{}, errors.New("twitch connector unavailable")
+	}
+	cleanTarget := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(target), "@")))
+	if cleanTarget == "" {
+		return FollowAgeInfo{Following: false}, nil
+	}
+
+	hctx, err := c.resolveWriteContextAs(ctx, "broadcaster")
+	if err != nil {
+		return FollowAgeInfo{}, err
+	}
+	if strings.TrimSpace(hctx.broadcasterID) == "" {
+		return FollowAgeInfo{}, errors.New("twitch broadcaster ID unavailable")
+	}
+
+	uInfo, exists, err := c.LookupUser(ctx, cleanTarget)
+	if err != nil {
+		return FollowAgeInfo{}, err
+	}
+	if !exists || strings.TrimSpace(uInfo.ID) == "" {
+		return FollowAgeInfo{Following: false}, nil
+	}
+	if uInfo.ID == hctx.broadcasterID {
+		return FollowAgeInfo{
+			Following: false,
+			UserID:    uInfo.ID,
+			UserLogin: uInfo.Login,
+			UserName:  uInfo.DisplayName,
+		}, nil
+	}
+
+	reqURL := fmt.Sprintf("%s/channels/followers?broadcaster_id=%s&user_id=%s",
+		hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(uInfo.ID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
+	if err != nil {
+		return FollowAgeInfo{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return FollowAgeInfo{}, fmt.Errorf("twitch follow age lookup status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var page struct {
+		Data []struct {
+			UserID     string `json:"user_id"`
+			UserLogin  string `json:"user_login"`
+			UserName   string `json:"user_name"`
+			FollowedAt string `json:"followed_at"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		return FollowAgeInfo{}, fmt.Errorf("decode twitch follow age response: %w", err)
+	}
+	if len(page.Data) == 0 {
+		return FollowAgeInfo{
+			Following: false,
+			UserID:    uInfo.ID,
+			UserLogin: uInfo.Login,
+			UserName:  uInfo.DisplayName,
+		}, nil
+	}
+
+	row := page.Data[0]
+	followedAt, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(row.FollowedAt))
+	if parseErr != nil {
+		followedAt, _ = time.Parse(time.RFC3339, strings.TrimSpace(row.FollowedAt))
+	}
+	res := FollowAgeInfo{
+		Following:  true,
+		UserID:     strings.TrimSpace(row.UserID),
+		UserLogin:  strings.TrimSpace(row.UserLogin),
+		UserName:   strings.TrimSpace(row.UserName),
+		FollowedAt: followedAt,
+	}
+	if res.UserID == "" {
+		res.UserID = uInfo.ID
+	}
+	if res.UserLogin == "" {
+		res.UserLogin = uInfo.Login
+	}
+	if res.UserName == "" {
+		res.UserName = uInfo.DisplayName
+	}
+	return res, nil
+}

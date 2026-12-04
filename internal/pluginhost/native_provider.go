@@ -29,6 +29,7 @@ const (
 	nativeHandshakeTimeout = 5 * time.Second
 	nativeCallTimeout      = 10 * time.Second
 	nativeConfigTimeout    = 20 * time.Second
+	nativeActionTimeout    = 30 * time.Second
 	nativeShutdownTimeout  = 2 * time.Second
 )
 
@@ -371,8 +372,11 @@ func (b *nativeBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope
 	env.RequestId = reqID
 
 	timeout := nativeCallTimeout
-	if _, isConfigAct := env.Payload.(*pluginv1.HostEnvelope_OnConfigAction); isConfigAct {
+	switch env.Payload.(type) {
+	case *pluginv1.HostEnvelope_OnConfigAction:
 		timeout = nativeConfigTimeout
+	case *pluginv1.HostEnvelope_RunAction:
+		timeout = nativeActionTimeout
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

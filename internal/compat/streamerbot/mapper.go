@@ -117,6 +117,7 @@ type ApplySummary struct {
 	TriggersAdded     int
 	TimersAdded       int
 	QueuesAdded       int
+	ScriptsAdded      int
 	CSharpSkipped     int
 	ImportedActionIDs []string
 }
@@ -773,6 +774,35 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		mapped, outRep := mapModerateSubAction(base, rep, srcType, sa.Raw)
 		return mapped, outRep, nil
 
+	case (sa.Type.HasInt && sa.Type.Int == 21) ||
+		matchesAnySubType(srcType, "twitch.user.addbroadcasterinfo", "addbroadcasterinfo", "getbroadcasterinfo"):
+		base.Kind = "platform_action"
+		base.Platform = "twitch"
+		base.Operation = "broadcaster_info"
+		rep.TargetKind = "platform_action"
+		rep.Status = StatusSupported
+		return &base, rep, nil
+
+	case (sa.Type.HasInt && sa.Type.Int == 50) ||
+		matchesAnySubType(srcType, "twitch.user.addtargetinfo", "addtargetinfo", "getuserinfo"):
+		base.Kind = "platform_action"
+		base.Platform = "twitch"
+		base.Operation = "lookup_user"
+		base.Target = NormalizeTemplate(rawString(sa.Raw, "userLogin", "userName", "target", "input"))
+		rep.TargetKind = "platform_action"
+		rep.Status = StatusSupported
+		return &base, rep, nil
+
+	case (sa.Type.HasInt && sa.Type.Int == 51) ||
+		matchesAnySubType(srcType, "twitch.user.getfollowage", "twitch.user.getfollowageinfo", "getfollowage", "getfollowageinfo", "followage"):
+		base.Kind = "platform_action"
+		base.Platform = "twitch"
+		base.Operation = "follow_age"
+		base.Target = NormalizeTemplate(rawString(sa.Raw, "userLogin", "userName", "target", "input"))
+		rep.TargetKind = "platform_action"
+		rep.Status = StatusSupported
+		return &base, rep, nil
+
 	case matchesAnySubType(srcType,
 		"twitch.user.sendshoutout", "twitch.channel.createclip",
 		"twitch.channel.createstreammarker", "twitch.channel.settitle",
@@ -850,6 +880,12 @@ func mapSetVarSubAction(base config.BotSubActionDef, rep SubActionReport, srcTyp
 
 func friendlySBStepName(sa SBSubAction, normType string) string {
 	switch {
+	case (sa.Type.HasInt && sa.Type.Int == 21) || matchesAnySubType(normType, "twitch.user.addbroadcasterinfo", "addbroadcasterinfo", "getbroadcasterinfo"):
+		return "Twitch: Get Broadcaster Info"
+	case (sa.Type.HasInt && sa.Type.Int == 50) || matchesAnySubType(normType, "twitch.user.addtargetinfo", "addtargetinfo", "getuserinfo"):
+		return "Twitch: Add Target Info"
+	case (sa.Type.HasInt && sa.Type.Int == 51) || matchesAnySubType(normType, "twitch.user.getfollowage", "twitch.user.getfollowageinfo", "getfollowage", "getfollowageinfo", "followage"):
+		return "Twitch: Get Follow Age"
 	case (sa.Type.HasInt && sa.Type.Int == 123) || matchesAnySubType(normType, "core.arguments.setargument", "setargument"):
 		if k := strings.TrimSpace(rawString(sa.Raw, "variableName", "name", "key", "varName")); k != "" {
 			return "Set Argument (" + k + ")"
@@ -1530,6 +1566,38 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 		boundCS := countBoundCSharpSubActions(clonedAct.SubActions)
 		if skipped := len(item.CSharpScripts) - boundCS; skipped > 0 {
 			summary.CSharpSkipped += skipped
+		}
+		for _, cs := range item.CSharpScripts {
+			if strings.TrimSpace(cs.Code) == "" || strings.TrimSpace(cs.ID) == "" {
+				continue
+			}
+			scriptActID := cs.ActionID
+			if remapped, ok := remappedActionIDs[scriptActID]; ok {
+				scriptActID = remapped
+			} else if scriptActID == "" {
+				scriptActID = newActID
+			}
+			def := config.BotCSharpScriptDef{
+				ID:         cs.ID,
+				Name:       cs.SubActionName,
+				ActionID:   scriptActID,
+				ActionName: clonedAct.Name,
+				Code:       cs.Code,
+				References: slices.Clone(cs.References),
+			}
+			idxExisting := -1
+			for si := range cfg.CSharpScripts {
+				if cfg.CSharpScripts[si].ID == def.ID {
+					idxExisting = si
+					break
+				}
+			}
+			if idxExisting >= 0 {
+				cfg.CSharpScripts[idxExisting] = def
+			} else {
+				cfg.CSharpScripts = append(cfg.CSharpScripts, def)
+				summary.ScriptsAdded++
+			}
 		}
 
 		for _, cmd := range item.Commands {

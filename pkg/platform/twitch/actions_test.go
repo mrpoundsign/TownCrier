@@ -740,3 +740,102 @@ func TestBotAccountScopesPollTokenStringAndNotify(t *testing.T) {
 	_, err = botOAuth.PollToken(t.Context(), "dev-1", 1)
 	require.Error(t, err)
 }
+
+func TestGetBroadcasterInfoAndGetFollowAge(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/users":
+			id := r.URL.Query().Get("id")
+			login := r.URL.Query().Get("login")
+			switch {
+			case id == "111" || login == "streamerchan":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]string{{"id": "111", "login": "streamerchan", "display_name": "StreamerChan"}},
+				})
+			case login == "alice":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]string{{"id": "222", "login": "alice", "display_name": "Alice"}},
+				})
+			case login == "bob":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]string{{"id": "333", "login": "bob", "display_name": "Bob"}},
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+			}
+		case "/channels":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"broadcaster_id":   "111",
+					"broadcaster_name": "StreamerChan",
+					"title":            "Late Night Coding",
+					"game_name":        "Software and Game Development",
+				}},
+			})
+		case "/channels/followers":
+			uid := r.URL.Query().Get("user_id")
+			if uid == "222" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]string{{
+						"user_id":     "222",
+						"user_login":  "alice",
+						"user_name":   "Alice",
+						"followed_at": "2024-01-15T10:20:30Z",
+					}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauth := NewOAuthManager("cid-broadcaster", store)
+	oauth.SetHelixBaseURL(srv.URL)
+	require.NoError(t, oauth.SaveTokens(&TokenResponse{AccessToken: "tok-broadcaster", ExpiresIn: 3600}))
+	require.NoError(t, store.Set(SecretTwitchUserID, "111"))
+	require.NoError(t, store.Set(SecretTwitchUserLogin, "streamerchan"))
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauth)
+	conn.mu.Lock()
+	conn.channel = "streamerchan"
+	conn.broadcasterID = "111"
+	conn.helixBaseURL = srv.URL
+	conn.httpClient = srv.Client()
+	conn.mu.Unlock()
+
+	ctx := context.Background()
+	bInfo, err := conn.GetBroadcasterInfo(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "111", bInfo.ID)
+	require.Equal(t, "streamerchan", bInfo.Login)
+	require.Equal(t, "StreamerChan", bInfo.DisplayName)
+	require.Equal(t, "Late Night Coding", bInfo.Title)
+	require.Equal(t, "Software and Game Development", bInfo.Game)
+
+	faAlice, err := conn.GetFollowAge(ctx, "@Alice")
+	require.NoError(t, err)
+	require.True(t, faAlice.Following)
+	require.Equal(t, "222", faAlice.UserID)
+	require.Equal(t, "Alice", faAlice.UserName)
+	require.Equal(t, 2024, faAlice.FollowedAt.Year())
+
+	faBob, err := conn.GetFollowAge(ctx, "bob")
+	require.NoError(t, err)
+	require.False(t, faBob.Following)
+	require.Equal(t, "333", faBob.UserID)
+
+	faSelf, err := conn.GetFollowAge(ctx, "streamerchan")
+	require.NoError(t, err)
+	require.False(t, faSelf.Following)
+
+	faMissing, err := conn.GetFollowAge(ctx, "nobody_exists")
+	require.NoError(t, err)
+	require.False(t, faMissing.Following)
+}

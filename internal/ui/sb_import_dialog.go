@@ -98,7 +98,11 @@ func (d *SBImportDialog) LoadPayload(raw string) error {
 	}
 
 	d.setError("")
-	d.result = streamerbot.MapPackage(pkg, streamerbot.MapOptions{})
+	opts := streamerbot.MapOptions{}
+	if d.session != nil {
+		opts.CSharpPluginUUID = d.session.CSharpSidecarPluginUUID()
+	}
+	d.result = streamerbot.MapPackage(pkg, opts)
 	clear(d.selectedActions)
 	clear(d.actionChecks)
 	for i, item := range d.result.Actions {
@@ -152,6 +156,9 @@ func (d *SBImportDialog) Apply() (streamerbot.ApplySummary, error) {
 	if d.onStatus != nil {
 		msg := fmt.Sprintf("✓ Imported %d Streamer.bot action(s), %d command(s), %d trigger(s), %d timer(s)",
 			summary.ActionsAdded, summary.CommandsAdded, summary.TriggersAdded, summary.TimersAdded)
+		if summary.ScriptsAdded > 0 {
+			msg += fmt.Sprintf(", %d C# script(s)", summary.ScriptsAdded)
+		}
 		if summary.CSharpSkipped > 0 {
 			msg += fmt.Sprintf(" (%d C# step(s) flagged for sidecar/manual port)", summary.CSharpSkipped)
 		}

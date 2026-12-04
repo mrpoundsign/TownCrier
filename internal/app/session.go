@@ -4355,6 +4355,33 @@ func (s *Session) executeTwitchPlatformAction(ctx context.Context, op string, re
 			UserExists:      &exists,
 		}, nil
 
+	case "broadcaster_info":
+		info, err := s.twitchConnector.GetBroadcasterInfo(ctx)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{
+			ResolvedUser:    info.Login,
+			ResolvedDisplay: info.DisplayName,
+			ResolvedID:      info.ID,
+			StreamTitle:     info.Title,
+			Category:        info.Game,
+		}, nil
+
+	case "follow_age":
+		info, err := s.twitchConnector.GetFollowAge(ctx, req.Target)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		following := info.Following
+		return bot.PlatformActionResult{
+			ResolvedUser:    info.UserLogin,
+			ResolvedDisplay: info.UserName,
+			ResolvedID:      info.UserID,
+			IsFollowing:     &following,
+			FollowedAt:      info.FollowedAt,
+		}, nil
+
 	case "shoutout":
 		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
 		if target == "" {

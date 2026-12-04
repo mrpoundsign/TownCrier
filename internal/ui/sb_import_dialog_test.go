@@ -204,4 +204,100 @@ func TestBotTabStreamerBotCompatSettingsAndSecrets(t *testing.T) {
 	require.False(t, sess.StreamerBotServer().IsSharedEnabled())
 	require.True(t, sess.StreamerBotServer().IsDedicatedRunning())
 	require.True(t, sess.StreamerBotServer().IsActive())
+
+	// Persisted C# scripts render in the C# Sidecar card and can be removed cleanly.
+	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
+		c.Bot.CSharpScripts = []config.BotCSharpScriptDef{
+			{
+				ID:         "cs-1",
+				Name:       "Unit Conv",
+				ActionID:   "act-1",
+				ActionName: "Convert",
+				Code:       "public class CPHInline { public bool Execute() { return true; } }",
+			},
+		}
+	}))
+	view.Refresh()
+	require.Contains(t, view.sbCSharpStatusLbl.Text, "Not Installed")
+	require.Len(t, view.sbCSharpScriptsBox.Objects, 1)
+
+	view.removeSBCSharpScript("cs-1")
+	require.Empty(t, sess.Config().Bot.CSharpScripts)
+}
+
+func TestNestedIfElseSliceHelpersAndCSharpViewerGuard(t *testing.T) {
+	require.True(t, isCSharpSidecarStep(config.BotSubActionDef{Kind: "plugin_action", PluginActionID: "run_csharp_script"}))
+	require.True(t, isCSharpSidecarStep(config.BotSubActionDef{Kind: "plugin_action", PluginActionID: "run_csharp_method"}))
+	require.False(t, isCSharpSidecarStep(config.BotSubActionDef{Kind: "plugin_action", PluginActionID: "custom_action"}))
+	require.False(t, isCSharpSidecarStep(config.BotSubActionDef{Kind: "send_chat"}))
+
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-nested",
+			Name:    "Unit Conversion",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:       "sa-if-cm",
+					Kind:     "if_else",
+					Enabled:  true,
+					LHS:      "%rawInput%",
+					Operator: "regex",
+					RHS:      "(?i)cm",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "sa-send", Kind: "plugin_action", Enabled: true, PluginUUID: "com.mrpoundsign.towncrier.sbcompat", PluginActionID: "run_csharp_method", Params: map[string]string{"method": "SendMessageToPlatform"}},
+						{ID: "sa-msg", Kind: "set_var", Enabled: true, Scope: "arg", Key: "message", Value: "%numValue% cm"},
+					},
+					ElseSubActions: []config.BotSubActionDef{
+						{
+							ID: "sa-nested-if", Kind: "if_else", Enabled: true,
+							ElseSubActions: []config.BotSubActionDef{
+								{ID: "sa-deep", Kind: "break", Enabled: true},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	act := cfg.Bot.Actions[0]
+	top, ok := resolveSubActionSlice(&act, nil)
+	require.True(t, ok)
+	require.Len(t, *top, 1)
+
+	thenSl, ok := resolveSubActionSlice(&act, []subActionBranchRef{{stepIdx: 0, branch: "then"}})
+	require.True(t, ok)
+	require.Len(t, *thenSl, 2)
+	(*thenSl)[0], (*thenSl)[1] = (*thenSl)[1], (*thenSl)[0]
+	require.Equal(t, "sa-msg", act.SubActions[0].ThenSubActions[0].ID)
+
+	deepSl, ok := resolveSubActionSlice(&act, []subActionBranchRef{{stepIdx: 0, branch: "else"}, {stepIdx: 0, branch: "else"}})
+	require.True(t, ok)
+	require.Len(t, *deepSl, 1)
+	require.Equal(t, "sa-deep", (*deepSl)[0].ID)
+
+	_, ok = resolveSubActionSlice(&act, []subActionBranchRef{{stepIdx: 9, branch: "then"}})
+	require.False(t, ok)
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("Nested Steps Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+	view.expandedActions["act-nested"] = true
+	key := view.ifStepExpandKey("act-nested", nil, cfg.Bot.Actions[0].SubActions[0], 0)
+	view.expandedIfSteps[key] = true
+	view.Refresh()
+
+	require.NotEmpty(t, view.actionsBox.Objects)
 }

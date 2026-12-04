@@ -357,7 +357,7 @@ func TestMapPackageStreamerBot10xNumericIDsAndSBAE(t *testing.T) {
 	require.Equal(t, "plugin_action", resPlugin.Actions[0].Action.SubActions[2].ThenSubActions[1].Kind)
 	require.Equal(t, "run_csharp_method", resPlugin.Actions[0].Action.SubActions[2].ThenSubActions[1].PluginActionID)
 
-	// Verify ApplySelection counts both skipped C# entries when no plugin is bound.
+	// Verify ApplySelection counts both skipped C# entries when no plugin is bound, and still persists script source.
 	cfg := config.DefaultBotAutomationConfig()
 	sum := ApplySelection(&cfg, res, ImportSelection{
 		SelectedActionIndices:  map[int]bool{0: true},
@@ -366,5 +366,60 @@ func TestMapPackageStreamerBot10xNumericIDsAndSBAE(t *testing.T) {
 	})
 	require.Equal(t, 1, sum.ActionsAdded)
 	require.Equal(t, 1, sum.CommandsAdded)
+	require.Equal(t, 1, sum.ScriptsAdded)
 	require.Equal(t, 2, sum.CSharpSkipped)
+	require.Len(t, cfg.CSharpScripts, 1)
+	require.Equal(t, "sa-cs", cfg.CSharpScripts[0].ID)
+	require.Contains(t, cfg.CSharpScripts[0].Code, "public class CPHInline")
+
+	// Applying bound plugin result binds sub-actions cleanly without duplicating CSharpScripts.
+	sumPlugin := ApplySelection(&cfg, resPlugin, ImportSelection{
+		SelectedActionIndices: map[int]bool{0: true},
+	})
+	require.Equal(t, 1, sumPlugin.ActionsAdded)
+	require.Equal(t, 0, sumPlugin.CSharpSkipped)
+	require.Equal(t, 0, sumPlugin.ScriptsAdded)
+	require.Len(t, cfg.CSharpScripts, 1)
+}
+
+func TestMapPackageFollowageNumericTypes21_50_51(t *testing.T) {
+	t.Parallel()
+	jsonExport := `{
+		"data": {
+			"commands": [{"id": "cmd-fa", "name": "!followage", "enabled": false, "command": "!followage", "sources": 1}],
+			"actions": [{
+				"id": "act-fa",
+				"name": "FollowageC#",
+				"enabled": true,
+				"triggers": [{"id": "tr-fa", "type": 401, "commandId": "cmd-fa", "enabled": true}],
+				"subActions": [
+					{"id": "sa-21", "type": 21, "enabled": true},
+					{"id": "sa-50", "type": 50, "userLogin": "%input0%", "enabled": true},
+					{"id": "sa-51", "type": 51, "userLogin": "%follower%", "enabled": true}
+				]
+			}]
+		}
+	}`
+	pkg, err := DecodeString(jsonExport)
+	require.NoError(t, err)
+	res := MapPackage(pkg, MapOptions{})
+	require.Len(t, res.Actions, 1)
+	act := res.Actions[0]
+	require.Equal(t, StatusSupported, act.Status)
+	require.Len(t, act.Action.SubActions, 3)
+
+	require.Equal(t, "platform_action", act.Action.SubActions[0].Kind)
+	require.Equal(t, "twitch", act.Action.SubActions[0].Platform)
+	require.Equal(t, "broadcaster_info", act.Action.SubActions[0].Operation)
+	require.Equal(t, "Twitch: Get Broadcaster Info", act.SubActionReports[0].SourceName)
+
+	require.Equal(t, "platform_action", act.Action.SubActions[1].Kind)
+	require.Equal(t, "lookup_user", act.Action.SubActions[1].Operation)
+	require.Equal(t, "%arg0%", act.Action.SubActions[1].Target)
+	require.Equal(t, "Twitch: Add Target Info", act.SubActionReports[1].SourceName)
+
+	require.Equal(t, "platform_action", act.Action.SubActions[2].Kind)
+	require.Equal(t, "follow_age", act.Action.SubActions[2].Operation)
+	require.Equal(t, "%follower%", act.Action.SubActions[2].Target)
+	require.Equal(t, "Twitch: Get Follow Age", act.SubActionReports[2].SourceName)
 }

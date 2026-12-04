@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -12,7 +13,16 @@ import (
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
+	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+)
+
+const (
+	// StreamerBotCSharpCapability is declared by the optional .NET 8 Roslyn C# sidecar plugin.
+	StreamerBotCSharpCapability = "compat.streamerbot.v1"
+	// StreamerBotCSharpDefaultUUID is the default UUID for TownCrier-SBCompat.
+	StreamerBotCSharpDefaultUUID = "com.mrpoundsign.towncrier.sbcompat"
 )
 
 type sessionSBBackend struct {
@@ -298,4 +308,68 @@ func (s *Session) SetStreamerBotBridgePassword(pw string) error {
 		return s.secrets.Delete(config.SecretStreamerBotBridgePassword)
 	}
 	return s.secrets.Set(config.SecretStreamerBotBridgePassword, pw)
+}
+
+// CSharpSidecarPluginUUID returns the UUID of the running Streamer.bot C# sidecar plugin, if any.
+func (s *Session) CSharpSidecarPluginUUID() string {
+	if s == nil || s.pluginMgr == nil {
+		return ""
+	}
+	uuid, ok := s.pluginMgr.FindRunningPluginByCapability(StreamerBotCSharpCapability)
+	if !ok {
+		return ""
+	}
+	return uuid
+}
+
+// CSharpSidecarStatus returns the discovered status of the Streamer.bot C# sidecar plugin, if installed.
+func (s *Session) CSharpSidecarStatus() (pluginhost.PluginStatus, bool) {
+	if s == nil || s.pluginMgr == nil {
+		return pluginhost.PluginStatus{}, false
+	}
+	return s.pluginMgr.FindPluginByCapability(StreamerBotCSharpCapability)
+}
+
+// CompileCSharpScript asks the running Streamer.bot C# sidecar plugin to compile scriptID and verify Roslyn diagnostics.
+func (s *Session) CompileCSharpScript(ctx context.Context, scriptID string) error {
+	if s == nil || s.pluginMgr == nil {
+		return errors.New("plugin manager unavailable")
+	}
+	uuid := s.CSharpSidecarPluginUUID()
+	if uuid == "" {
+		return errors.New("c# sidecar plugin is not running")
+	}
+	cfg := s.Config()
+	if cfg == nil {
+		return errors.New("configuration unavailable")
+	}
+	cleanID := strings.TrimSpace(scriptID)
+	var found *config.BotCSharpScriptDef
+	for i := range cfg.Bot.CSharpScripts {
+		if cfg.Bot.CSharpScripts[i].ID == cleanID {
+			found = &cfg.Bot.CSharpScripts[i]
+			break
+		}
+	}
+	if found == nil {
+		return fmt.Errorf("c# script %q not found in bot config", cleanID)
+	}
+	refsJSON := "[]"
+	if len(found.References) > 0 {
+		if b, err := json.Marshal(found.References); err == nil {
+			refsJSON = string(b)
+		}
+	}
+	pbArgs := &pluginv1.ActionArgs{
+		Args: map[string]*pluginv1.ActionValue{
+			"script_id":       {Kind: &pluginv1.ActionValue_StringVal{StringVal: found.ID}},
+			"script_name":     {Kind: &pluginv1.ActionValue_StringVal{StringVal: found.Name}},
+			"__tc_script_id":  {Kind: &pluginv1.ActionValue_StringVal{StringVal: found.ID}},
+			"__tc_script_name": {Kind: &pluginv1.ActionValue_StringVal{StringVal: found.Name}},
+			"__tc_script_code": {Kind: &pluginv1.ActionValue_StringVal{StringVal: found.Code}},
+			"__tc_script_refs": {Kind: &pluginv1.ActionValue_StringVal{StringVal: refsJSON}},
+		},
+	}
+	_, _, err := s.pluginMgr.RunPluginAction(ctx, uuid, "compile_csharp_script", pbArgs)
+	return err
 }

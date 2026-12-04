@@ -419,9 +419,20 @@ func (e *botPlatformActionEditor) rebuildFields() {
 			}
 			items = append(items, widget.NewFormItem("", e.hintLbl))
 		case "lookup_user":
-			e.hintLbl.SetText("Checks whether the Twitch user exists via Helix GET /users (with in-memory TTL cache). Sets %lookupExists% (true/false), %lookupUser%, %lookupDisplayName%, and %lookupUserId%. Does not stop the action if missing — use If / Else on %lookupExists%.")
+			e.hintLbl.SetText("Checks whether the Twitch user exists via Helix GET /users (with in-memory TTL cache). Sets %lookupExists% (true/false), %lookupUser%, %lookupDisplayName%, %lookupUserId%, and %targetUser%/%targetUserId% when found. Does not stop the action if missing — use If / Else on %lookupExists%.")
 			items = []*widget.FormItem{
 				widget.NewFormItem("Target User", withBotVarHelpVars(e.win, "Lookup Target User", e.targetEntry, e.botVars, e.onStatus)),
+				widget.NewFormItem("", e.hintLbl),
+			}
+		case "broadcaster_info":
+			e.hintLbl.SetText("Loads connected Twitch broadcaster details via Helix. Sets %broadcastUser%, %broadcastUserName%, %broadcastUserId%, %broadcastTitle%, and %broadcastGame%.")
+			items = []*widget.FormItem{
+				widget.NewFormItem("", e.hintLbl),
+			}
+		case "follow_age":
+			e.hintLbl.SetText("Queries Twitch Helix /channels/followers (requires moderator:read:followers). Sets %isFollowing% (true/false), and when following sets %followAgeLong%, %followAgeShort%, %followAge%, %followDate%, and %followDateUtc%.")
+			items = []*widget.FormItem{
+				widget.NewFormItem("Target User", withBotVarHelpVars(e.win, "Follow Age Target User", e.targetEntry, e.botVars, e.onStatus)),
 				widget.NewFormItem("", e.hintLbl),
 			}
 		default: // "shoutout"
@@ -536,8 +547,10 @@ func (e *botPlatformActionEditor) ApplyTo(dst *config.BotSubActionDef) {
 			if dst.Mode != "cancel" {
 				dst.Target = strings.TrimSpace(e.targetEntry.Text)
 			}
-		case "lookup_user":
+		case "lookup_user", "follow_age":
 			dst.Target = strings.TrimSpace(e.targetEntry.Text)
+		case "broadcaster_info":
+			// No input fields required.
 		default: // "shoutout"
 			dst.Target = strings.TrimSpace(e.targetEntry.Text)
 			dst.SendAs = selectedSendAs()

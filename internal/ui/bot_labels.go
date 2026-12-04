@@ -1,6 +1,11 @@
 package ui
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+)
 
 // botOption maps a canonical config.json key to a natural-English UI label.
 type botOption struct {
@@ -293,6 +298,8 @@ var botTwitchActionOpOptions = []botOption{
 	{Key: "shoutout", Label: "Send Shoutout (/shoutout)"},
 	{Key: "announcement", Label: "Send Announcement (/announce)"},
 	{Key: "lookup_user", Label: "Lookup User (Check If Exists)"},
+	{Key: "broadcaster_info", Label: "Get Broadcaster Info"},
+	{Key: "follow_age", Label: "Get Follow Age Info"},
 	{Key: "create_clip", Label: "Create Clip"},
 	{Key: "stream_marker", Label: "Create Stream Marker"},
 	{Key: "update_channel_info", Label: "Update Channel Info (Title / Category / Tags)"},
@@ -462,4 +469,26 @@ func platformEventAmountUnit(spec botPlatformEventSpec, platform string) string 
 		}
 	}
 	return spec.DefaultUnit
+}
+
+func formatCSharpPluginSubActionSummary(sa config.BotSubActionDef) (string, bool) {
+	switch strings.TrimSpace(sa.PluginActionID) {
+	case "run_csharp_script":
+		lbl := strings.TrimSpace(sa.Params["script_name"])
+		if lbl == "" {
+			lbl = strings.TrimSpace(sa.Params["script_id"])
+		}
+		if lbl != "" {
+			return fmt.Sprintf("C# Script: Execute() (%s)", lbl), true
+		}
+		return "C# Script: Execute()", true
+	case "run_csharp_method":
+		method := strings.TrimSpace(sa.Params["method"])
+		if method != "" {
+			return fmt.Sprintf("C# Method: %s()", method), true
+		}
+		return "C# Method", true
+	default:
+		return "", false
+	}
 }

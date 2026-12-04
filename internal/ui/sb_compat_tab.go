@@ -16,6 +16,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
+	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
@@ -176,6 +177,22 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 		),
 	)
 
+	v.sbCSharpStatusDot = newStatusDotIcon(resStatusDotSlate)
+	v.sbCSharpStatusLbl = widget.NewLabelWithStyle("C# Sidecar Not Installed", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	v.sbCSharpResultLbl = widget.NewLabel("")
+	v.sbCSharpResultLbl.Wrapping = fyne.TextWrapWord
+	v.sbCSharpScriptsBox = container.NewVBox()
+
+	csharpCard := NewSectionCard(
+		"C# Script Sidecar (Optional .NET 8 Runtime)",
+		"Executes imported Streamer.bot Execute C# Code & Method steps via an optional native .NET 8 Roslyn plugin (compat.streamerbot.v1)",
+		container.NewVBox(
+			NewAccentRowCard(newStatusIndicatorRow(v.sbCSharpStatusDot, v.sbCSharpStatusLbl), badgeSky),
+			container.NewThemeOverride(v.sbCSharpResultLbl, &subtleTextTheme{}),
+			v.sbCSharpScriptsBox,
+		),
+	)
+
 	importBtn := widget.NewButtonWithIcon("Import .sb / SBAE / SBE1…", theme.FolderOpenIcon(), func() {
 		v.openSBImportDialog()
 	})
@@ -193,6 +210,7 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 	return newPanelVScroll(container.NewVBox(
 		serverCard,
 		newPaddingBox(0, 4, 0, 0, bridgeCard),
+		newPaddingBox(0, 4, 0, 0, csharpCard),
 		newPaddingBox(0, 4, 0, 0, importCard),
 	))
 }
@@ -241,9 +259,136 @@ func (v *BotTabView) syncStreamerBotFieldsFromConfig(b config.BotAutomationConfi
 	}
 
 	v.refreshSBServerStatusLabel(b)
+	v.refreshSBCSharpCard(b)
 	if v.session != nil && v.session.StreamerBotBridge() != nil {
 		v.updateSBBridgeStatusBadge(v.session.StreamerBotBridge().Status())
 	}
+}
+
+func (v *BotTabView) refreshSBCSharpCard(b config.BotAutomationConfig) {
+	if v.sbCSharpStatusLbl == nil {
+		return
+	}
+	dotRes := resStatusDotSlate
+	statusText := "Not Installed — add TownCrier-SBCompat folder in Settings → Plugins"
+	sidecarRunning := false
+	if v.session != nil {
+		if st, ok := v.session.CSharpSidecarStatus(); ok {
+			switch st.State {
+			case pluginhost.StatusRunning:
+				dotRes = resStatusDotGreen
+				statusText = fmt.Sprintf("Running — %s (%s)", st.Name, st.UUID)
+				sidecarRunning = true
+			case pluginhost.StatusAwaitingTrust:
+				dotRes = resStatusDotAmber
+				statusText = "Awaiting Trust — approve in Settings → Plugins"
+			case pluginhost.StatusDisabled:
+				dotRes = resStatusDotSlate
+				statusText = "Disabled — enable in Settings → Plugins"
+			case pluginhost.StatusError:
+				dotRes = resStatusDotRed
+				statusText = "Error: " + st.Error
+			default:
+				dotRes = resStatusDotSlate
+				statusText = fmt.Sprintf("State: %s", st.State)
+			}
+		}
+	}
+	v.sbCSharpStatusLbl.SetText(statusText)
+	if v.sbCSharpStatusDot != nil {
+		v.sbCSharpStatusDot.Resource = dotRes
+		v.sbCSharpStatusDot.Refresh()
+	}
+
+	if v.sbCSharpScriptsBox == nil {
+		return
+	}
+	if len(b.CSharpScripts) == 0 {
+		emptyLbl := widget.NewLabel("No imported Streamer.bot C# scripts stored yet.")
+		v.sbCSharpScriptsBox.Objects = []fyne.CanvasObject{container.NewThemeOverride(emptyLbl, &subtleTextTheme{})}
+		v.sbCSharpScriptsBox.Refresh()
+		return
+	}
+
+	rows := make([]fyne.CanvasObject, 0, len(b.CSharpScripts))
+	for _, sc := range b.CSharpScripts {
+		script := sc
+		lines := 0
+		if trimmed := strings.TrimSpace(script.Code); trimmed != "" {
+			lines = strings.Count(trimmed, "\n") + 1
+		}
+		title := strings.TrimSpace(script.Name)
+		if title == "" {
+			title = "Imported C# Script"
+		}
+		meta := fmt.Sprintf("ID: %s • %d line(s)", script.ID, lines)
+		if strings.TrimSpace(script.ActionName) != "" {
+			meta = fmt.Sprintf("Action: %s • %s", script.ActionName, meta)
+		}
+
+		compileBtn := widget.NewButtonWithIcon("Verify Compile", theme.ConfirmIcon(), func() {
+			v.verifySBCSharpScript(script)
+		})
+		if !sidecarRunning {
+			compileBtn.Disable()
+		}
+		removeBtn := widget.NewButtonWithIcon("Remove", theme.DeleteIcon(), func() {
+			v.removeSBCSharpScript(script.ID)
+		})
+
+		info := container.NewVBox(
+			widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			container.NewThemeOverride(widget.NewLabel(meta), &subtleTextTheme{}),
+		)
+		rows = append(rows, NewCompactRowCard(container.NewBorder(nil, nil, nil, container.NewHBox(compileBtn, removeBtn), info)))
+	}
+	v.sbCSharpScriptsBox.Objects = rows
+	v.sbCSharpScriptsBox.Refresh()
+}
+
+func (v *BotTabView) verifySBCSharpScript(script config.BotCSharpScriptDef) {
+	if v.session == nil {
+		return
+	}
+	if v.sbCSharpResultLbl != nil {
+		v.sbCSharpResultLbl.SetText(fmt.Sprintf("Compiling %q…", script.Name))
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		err := v.session.CompileCSharpScript(ctx, script.ID)
+		fyne.Do(func() {
+			if err != nil {
+				msg := fmt.Sprintf("Compile failed (%s): %v", script.ID, err)
+				if v.sbCSharpResultLbl != nil {
+					v.sbCSharpResultLbl.SetText(msg)
+				}
+				v.reportStatus(msg)
+				return
+			}
+			msg := fmt.Sprintf("✓ Compiled %q cleanly via C# sidecar.", script.ID)
+			if v.sbCSharpResultLbl != nil {
+				v.sbCSharpResultLbl.SetText(msg)
+			}
+			v.reportStatus(msg)
+		})
+	}()
+}
+
+func (v *BotTabView) removeSBCSharpScript(scriptID string) {
+	_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
+		filtered := make([]config.BotCSharpScriptDef, 0, len(b.CSharpScripts))
+		for _, sc := range b.CSharpScripts {
+			if sc.ID != scriptID {
+				filtered = append(filtered, sc)
+			}
+		}
+		b.CSharpScripts = filtered
+	})
+	if v.sbCSharpResultLbl != nil {
+		v.sbCSharpResultLbl.SetText("")
+	}
+	v.reportStatus("Removed imported C# script " + scriptID + ".")
 }
 
 func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {

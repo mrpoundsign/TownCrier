@@ -69,8 +69,9 @@ type PluginStatus struct {
 	Path              string
 	BinaryPath        string
 	BinarySHA256      string
-	APIVersion        string
-	Permissions       *pluginv1.Permissions
+	APIVersion           string
+	RequiredCapabilities []string
+	Permissions          *pluginv1.Permissions
 	AllowedHosts      []string
 	HasGlobalSettings bool
 	GlobalSchema      []*pluginv1.SettingField

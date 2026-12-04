@@ -613,9 +613,28 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		}
 
 	case "plugin_action":
+		stepTitle := "Plugin Action"
+		isCSharp := isCSharpPluginAction(sa.PluginActionID)
+		if isCSharp {
+			stepTitle = formatCSharpPluginTraceTitle(sa)
+		}
 		if e.bridge.RunPluginAction == nil || strings.TrimSpace(sa.PluginUUID) == "" || strings.TrimSpace(sa.PluginActionID) == "" {
-			st.recordStep(kind, "Plugin Action", "Warning: plugin bridge unavailable or action ID missing", StepStatusWarning, time.Since(stepStart))
+			st.recordStep(kind, stepTitle, "Warning: plugin bridge unavailable or action ID missing", StepStatusWarning, time.Since(stepStart))
 			return
+		}
+		var scriptDef *config.BotCSharpScriptDef
+		if isCSharp {
+			scriptID := strings.TrimSpace(sa.Params["script_id"])
+			for i := range cfg.CSharpScripts {
+				if cfg.CSharpScripts[i].ID == scriptID {
+					scriptDef = &cfg.CSharpScripts[i]
+					break
+				}
+			}
+			if scriptDef == nil && strings.TrimSpace(sa.Params["code"]) == "" {
+				st.recordStep(kind, stepTitle, fmt.Sprintf("C# script %q not found in bot config", scriptID), StepStatusError, time.Since(stepStart))
+				return
+			}
 		}
 		merged := make(map[string]any, len(st.args)+len(sa.Params))
 		for k, v := range st.args {
@@ -624,37 +643,27 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		for k, v := range sa.Params {
 			merged[k] = e.interpolate(v, st)
 		}
-		pbArgs := &pluginv1.ActionArgs{Args: make(map[string]*pluginv1.ActionValue, len(merged))}
+		pbArgs := &pluginv1.ActionArgs{Args: make(map[string]*pluginv1.ActionValue, len(merged)+12)}
 		for k, v := range merged {
 			if sv, ok := v.(string); ok {
 				pbArgs.Args[k] = &pluginv1.ActionValue{Kind: &pluginv1.ActionValue_StringVal{StringVal: sv}}
 			}
 		}
+		if isCSharp {
+			populateCSharpPluginArgs(pbArgs, sa, scriptDef, st)
+		}
 		cont, updated, err := e.bridge.RunPluginAction(ctx, sa.PluginUUID, sa.PluginActionID, pbArgs)
 		if err == nil && updated != nil {
-			for k, v := range updated.GetArgs() {
-				if v != nil {
-					switch tv := v.Kind.(type) {
-					case *pluginv1.ActionValue_StringVal:
-						st.args[k] = tv.StringVal
-					case *pluginv1.ActionValue_IntVal:
-						st.args[k] = strconv.FormatInt(tv.IntVal, 10)
-					case *pluginv1.ActionValue_DoubleVal:
-						st.args[k] = strconv.FormatFloat(tv.DoubleVal, 'f', -1, 64)
-					case *pluginv1.ActionValue_BoolVal:
-						st.args[k] = strconv.FormatBool(tv.BoolVal)
-					}
-				}
-			}
+			mergeUpdatedPluginArgs(st.args, updated)
 		}
 		switch {
 		case err != nil:
-			st.recordStep(kind, "Plugin Action", fmt.Sprintf("%s — error: %v", sa.PluginActionID, err), StepStatusError, time.Since(stepStart))
+			st.recordStep(kind, stepTitle, fmt.Sprintf("%s — error: %v", sa.PluginActionID, err), StepStatusError, time.Since(stepStart))
 		case !cont:
 			st.broken = true
-			st.recordStep(kind, "Plugin Action", sa.PluginActionID+" (stopped chain)", StepStatusBreak, time.Since(stepStart))
+			st.recordStep(kind, stepTitle, sa.PluginActionID+" (stopped chain)", StepStatusBreak, time.Since(stepStart))
 		default:
-			st.recordStep(kind, "Plugin Action", sa.PluginActionID, StepStatusOK, time.Since(stepStart))
+			st.recordStep(kind, stepTitle, sa.PluginActionID, StepStatusOK, time.Since(stepStart))
 		}
 
 	case "streamerbot_action":
@@ -1051,8 +1060,13 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 	}
 	mode := strings.ToLower(strings.TrimSpace(e.interpolate(sa.Mode, st)))
 
+	rawTarget := strings.TrimSpace(sa.Target)
 	target := strings.TrimSpace(e.interpolate(sa.Target, st))
-	if (op == "shoutout" || op == "lookup_user" || (op == "raid" && mode != "cancel")) && target == "" {
+	if rawTarget != "" && target == rawTarget &&
+		strings.HasPrefix(target, "%") && strings.HasSuffix(target, "%") && strings.Count(target, "%") == 2 {
+		target = ""
+	}
+	if rawTarget == "" && (op == "shoutout" || op == "lookup_user" || op == "follow_age" || (op == "raid" && mode != "cancel")) {
 		target = strings.TrimSpace(st.args["targetUser"])
 		if target == "" {
 			target = strings.TrimSpace(st.args["arg0"])
@@ -1077,6 +1091,89 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		}
 	}
 
+	if op == "broadcaster_info" {
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		res, err := e.bridge.PlatformAction(ctx, PlatformActionRequest{
+			Platform:  plat,
+			Operation: op,
+		})
+		if err != nil {
+			st.args["platformActionError"] = err.Error()
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("Platform broadcaster_info failed: %v", err)
+			}
+			st.recordStep("platform_action", "Platform Action (Broadcaster Info)",
+				fmt.Sprintf("[%s] error: %v", plat, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		delete(st.args, "platformActionError")
+		disp := strings.TrimSpace(res.ResolvedDisplay)
+		if disp == "" {
+			disp = res.ResolvedUser
+		}
+		st.args["broadcastUser"] = disp
+		st.args["broadcastUserName"] = res.ResolvedUser
+		st.args["broadcastUserId"] = res.ResolvedID
+		st.args["broadcastTitle"] = res.StreamTitle
+		st.args["broadcastGame"] = res.Category
+		st.recordStep("platform_action", "Platform Action (Broadcaster Info)",
+			fmt.Sprintf("[%s] %s (%s)", plat, disp, res.ResolvedID), StepStatusOK, time.Since(stepStart))
+		return
+	}
+
+	if op == "follow_age" {
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		clearFollowAge := func() {
+			st.args["isFollowing"] = "false"
+			delete(st.args, "followAgeLong")
+			delete(st.args, "followAgeShort")
+			delete(st.args, "followAge")
+			delete(st.args, "followDate")
+			delete(st.args, "followDateUtc")
+		}
+		if target == "" {
+			clearFollowAge()
+			st.recordStep("platform_action", "Platform Action (Follow Age)", "Skipped: target username is empty (isFollowing=false)", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		res, err := e.bridge.PlatformAction(ctx, PlatformActionRequest{
+			Platform:  plat,
+			Operation: op,
+			Target:    target,
+		})
+		if err != nil {
+			st.args["platformActionError"] = err.Error()
+			clearFollowAge()
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("Platform follow_age failed: %v", err)
+			}
+			st.recordStep("platform_action", "Platform Action (Follow Age)",
+				fmt.Sprintf("[%s] %q — error: %v", plat, target, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		delete(st.args, "platformActionError")
+		if res.IsFollowing != nil && *res.IsFollowing && !res.FollowedAt.IsZero() {
+			longStr, shortStr := formatFollowAgeDuration(res.FollowedAt, time.Now())
+			st.args["isFollowing"] = "true"
+			st.args["followAgeLong"] = longStr
+			st.args["followAgeShort"] = shortStr
+			st.args["followAge"] = longStr
+			st.args["followDate"] = res.FollowedAt.Local().Format("2006-01-02 15:04:05")
+			st.args["followDateUtc"] = res.FollowedAt.UTC().Format(time.RFC3339)
+			st.recordStep("platform_action", "Platform Action (Follow Age)",
+				fmt.Sprintf("[%s] %q → following (%s)", plat, target, longStr), StepStatusOK, time.Since(stepStart))
+			return
+		}
+		clearFollowAge()
+		st.recordStep("platform_action", "Platform Action (Follow Age)",
+			fmt.Sprintf("[%s] %q → not following", plat, target), StepStatusOK, time.Since(stepStart))
+		return
+	}
+
 	if op == "lookup_user" {
 		if st.args == nil {
 			st.args = make(map[string]string)
@@ -1088,6 +1185,9 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			st.args["lookupUserId"] = ""
 			st.args["lookupStreamTitle"] = ""
 			st.args["lookupCategory"] = ""
+			delete(st.args, "targetUser")
+			delete(st.args, "targetUserName")
+			delete(st.args, "targetUserId")
 		}
 		if target == "" {
 			clearLookup()
@@ -1120,6 +1220,15 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		st.args["lookupUserId"] = res.ResolvedID
 		st.args["lookupStreamTitle"] = res.StreamTitle
 		st.args["lookupCategory"] = res.Category
+		if exists {
+			st.args["targetUser"] = disp
+			st.args["targetUserName"] = res.ResolvedUser
+			st.args["targetUserId"] = res.ResolvedID
+		} else {
+			delete(st.args, "targetUser")
+			delete(st.args, "targetUserName")
+			delete(st.args, "targetUserId")
+		}
 		st.recordStep("platform_action", "Platform Action (Lookup User)", fmt.Sprintf("[%s] %q → exists=%t (%s)", plat, target, exists, disp), StepStatusOK, time.Since(stepStart))
 		return
 	}

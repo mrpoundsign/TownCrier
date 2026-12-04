@@ -76,6 +76,7 @@ type BotTabView struct {
 
 	selectedActionID      string
 	expandedActions       map[string]bool
+	expandedIfSteps       map[string]bool
 	collapsedActionGroups map[string]bool
 	varEditMu             sync.Mutex
 	expandedVars          map[string]bool
@@ -119,7 +120,13 @@ type BotTabView struct {
 	sbBridgeDisconnBtn    *widget.Button
 	sbBridgeTestBtn       *widget.Button
 
-	initializing    bool
+	sbCSharpStatusDot  *canvas.Image
+	sbCSharpStatusLbl  *widget.Label
+	sbCSharpScriptsBox *fyne.Container
+	sbCSharpResultLbl  *widget.Label
+
+	pluginStatusUnsub func()
+	initializing      bool
 	confirmActionFn func(title, message, confirmLabel string, onConfirm func())
 }
 
@@ -130,6 +137,7 @@ func NewBotTabView(w fyne.Window, sess *app.Session, onStatus func(string)) *Bot
 		session:               sess,
 		onStatus:              onStatus,
 		expandedActions:       make(map[string]bool),
+		expandedIfSteps:       make(map[string]bool),
 		collapsedActionGroups: make(map[string]bool),
 		expandedVars:          make(map[string]bool),
 		dirtyVarKeys:          make(map[string]bool),
@@ -223,6 +231,13 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 				v.updateSBBridgeStatusBadge(st)
 			})
 		})
+		if mgr := v.session.PluginManager(); mgr != nil && v.pluginStatusUnsub == nil {
+			v.pluginStatusUnsub = mgr.SubscribeStatusChange(func() {
+				fyne.Do(func() {
+					v.refreshSBCSharpCard(v.currentConfig().Bot)
+				})
+			})
+		}
 		v.session.AddOnVoiceTranscript(v.SyncVoiceTranscript)
 		v.session.AddOnSTTStatus(v.SyncSTTStatus)
 		if recent := v.session.RecentVoiceTranscripts(); len(recent) > 0 {
@@ -1558,54 +1573,8 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	subRows := make([]fyne.CanvasObject, 0, len(a.SubActions)*2+1)
 	if len(a.SubActions) == 0 {
 		subRows = append(subRows, widget.NewLabel("  (no sub-actions — click Add Step)"))
-	}
-	for sIdx, sa := range a.SubActions {
-		if sIdx > 0 {
-			stepSep := canvas.NewRectangle(colorCardHeaderSep)
-			stepSep.SetMinSize(fyne.NewSize(1, 1))
-			subRows = append(subRows, stepSep)
-		}
-		stepIdx := sIdx
-		step := sa
-		upBtn := widget.NewButton("↑", func() {
-			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-				if actIdx < len(cfg.Actions) && stepIdx > 0 && stepIdx < len(cfg.Actions[actIdx].SubActions) {
-					sas := cfg.Actions[actIdx].SubActions
-					sas[stepIdx-1], sas[stepIdx] = sas[stepIdx], sas[stepIdx-1]
-				}
-			})
-		})
-		downBtn := widget.NewButton("↓", func() {
-			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-				if actIdx < len(cfg.Actions) && stepIdx+1 < len(cfg.Actions[actIdx].SubActions) {
-					sas := cfg.Actions[actIdx].SubActions
-					sas[stepIdx+1], sas[stepIdx] = sas[stepIdx], sas[stepIdx+1]
-				}
-			})
-		})
-		if stepIdx == 0 {
-			upBtn.Disable()
-		}
-		if stepIdx+1 >= len(a.SubActions) {
-			downBtn.Disable()
-		}
-		editStepBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
-			v.openSubActionDialog(actIdx, stepIdx)
-		})
-		editStepBtn.Importance = widget.MediumImportance
-		delStepBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-				if actIdx < len(cfg.Actions) && stepIdx < len(cfg.Actions[actIdx].SubActions) {
-					cfg.Actions[actIdx].SubActions = slices.Delete(cfg.Actions[actIdx].SubActions, stepIdx, stepIdx+1)
-				}
-			})
-		})
-		delStepBtn.Importance = widget.LowImportance
-
-		lbl := widget.NewLabel(fmt.Sprintf("%d. %s", stepIdx+1, v.summarizeSubAction(b, step)))
-		lbl.Wrapping = fyne.TextWrapWord
-		stepBtns := container.NewVBox(container.NewHBox(upBtn, downBtn, editStepBtn, newPaddingBox(8, 0, 0, 0, delStepBtn)))
-		subRows = append(subRows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, stepBtns), lbl))
+	} else {
+		subRows = append(subRows, v.renderSubActionRows(b, actIdx, a.ID, nil, a.SubActions, 0)...)
 	}
 
 	stepUnit := "steps"
@@ -1834,6 +1803,14 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 				target = "%targetUser%"
 			}
 			return fmt.Sprintf("Platform (%s): Lookup User %s", platName, target)
+		case "broadcaster_info":
+			return fmt.Sprintf("Platform (%s): Get Broadcaster Info", platName)
+		case "follow_age":
+			target := strings.TrimSpace(sa.Target)
+			if target == "" {
+				target = "%targetUser%"
+			}
+			return fmt.Sprintf("Platform (%s): Follow Age %s", platName, target)
 		case "shoutout":
 			target := strings.TrimSpace(sa.Target)
 			if target == "" {
@@ -2059,6 +2036,9 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		}
 		return "Voice Subtitles (CC): " + botOptionLabel(botVoiceSubtitlesOpOptions, op)
 	case "plugin_action":
+		if summary, ok := formatCSharpPluginSubActionSummary(sa); ok {
+			return summary
+		}
 		return fmt.Sprintf("Plugin Action: %s — %s", v.pluginName(sa.PluginUUID), v.pluginActionName(sa.PluginUUID, sa.PluginActionID))
 	case "streamerbot_action":
 		return "Streamer.bot Action: " + strings.TrimSpace(sa.TargetActionID)
@@ -2339,6 +2319,10 @@ func (v *BotTabView) openActionDialog(idx int) {
 }
 
 func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
+	v.openSubActionDialogAt(actIdx, nil, stepIdx)
+}
+
+func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef, stepIdx int) {
 	if v.window == nil {
 		return
 	}
@@ -2346,13 +2330,22 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	if actIdx < 0 || actIdx >= len(cfg.Actions) {
 		return
 	}
-	editing := stepIdx >= 0 && stepIdx < len(cfg.Actions[actIdx].SubActions)
+	targetSlice, ok := resolveSubActionSlice(&cfg.Actions[actIdx], path)
+	if !ok {
+		return
+	}
+	editing := stepIdx >= 0 && stepIdx < len(*targetSlice)
 	var cur config.BotSubActionDef
 	if editing {
-		cur = cfg.Actions[actIdx].SubActions[stepIdx]
+		cur = (*targetSlice)[stepIdx]
+		if isCSharpSidecarStep(cur) {
+			v.openCSharpStepViewerDialog(cfg, cur)
+			return
+		}
 	} else {
 		cur = config.BotSubActionDef{ID: newBotItemID("step"), Kind: "send_chat", Enabled: true}
 	}
+	targetPath := slices.Clone(path)
 
 	kindSelect := widget.NewSelect(botOptionLabels(botSubActionKindOptions), nil)
 	kindSelect.SetSelected(botOptionLabel(botSubActionKindOptions, cur.Kind))
@@ -2899,13 +2892,17 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		}
 
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
-			if actIdx >= len(b.Actions) {
+			if actIdx < 0 || actIdx >= len(b.Actions) {
 				return
 			}
-			if editing && stepIdx < len(b.Actions[actIdx].SubActions) {
-				b.Actions[actIdx].SubActions[stepIdx] = cur
+			sl, ok := resolveSubActionSlice(&b.Actions[actIdx], targetPath)
+			if !ok {
+				return
+			}
+			if editing && stepIdx >= 0 && stepIdx < len(*sl) {
+				(*sl)[stepIdx] = cur
 			} else {
-				b.Actions[actIdx].SubActions = append(b.Actions[actIdx].SubActions, cur)
+				*sl = append(*sl, cur)
 			}
 		})
 	}, v.window)

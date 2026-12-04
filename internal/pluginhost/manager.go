@@ -462,6 +462,7 @@ func (m *Manager) Plugins() []PluginStatus {
 	out := make([]PluginStatus, 0, len(m.entries))
 	for _, ent := range m.entries {
 		ent.mu.RLock()
+		var caps []string
 		var perms *pluginv1.Permissions
 		var allowed []string
 		var schema []*pluginv1.SettingField
@@ -471,6 +472,7 @@ func (m *Manager) Plugins() []PluginStatus {
 		var overlayWidgets []*pluginv1.OverlayWidgetDescriptor
 		apiVer := ""
 		if ent.manifest != nil {
+			caps = slices.Clone(ent.manifest.GetRequiredCapabilities())
 			perms = ent.manifest.GetPermissions()
 			if perms != nil {
 				allowed = slices.Clone(perms.GetAllowedHosts())
@@ -502,9 +504,10 @@ func (m *Manager) Plugins() []PluginStatus {
 			Runtime:           ent.runtime,
 			Path:              ent.path,
 			BinaryPath:        ent.binaryPath,
-			BinarySHA256:      ent.binarySHA256,
-			APIVersion:        apiVer,
-			Permissions:       perms,
+			BinarySHA256:         ent.binarySHA256,
+			APIVersion:           apiVer,
+			RequiredCapabilities: caps,
+			Permissions:          perms,
 			AllowedHosts:      allowed,
 			HasGlobalSettings: len(schema) > 0,
 			GlobalSchema:      schema,
@@ -529,6 +532,56 @@ func (m *Manager) Plugins() []PluginStatus {
 		return cmp.Compare(a.Path, b.Path)
 	})
 	return out
+}
+
+// FindRunningPluginByCapability returns the UUID of the first running plugin declaring capability,
+// sorted deterministically by UUID.
+func (m *Manager) FindRunningPluginByCapability(capability string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	want := strings.TrimSpace(capability)
+	if want == "" {
+		return "", false
+	}
+	var matches []string
+	for _, st := range m.Plugins() {
+		if st.State == StatusRunning && slices.Contains(st.RequiredCapabilities, want) && strings.TrimSpace(st.UUID) != "" {
+			matches = append(matches, st.UUID)
+		}
+	}
+	if len(matches) == 0 {
+		return "", false
+	}
+	slices.Sort(matches)
+	return matches[0], true
+}
+
+// FindPluginByCapability returns the status of any discovered plugin declaring capability (or matching
+// the well-known Streamer.bot C# sidecar UUID when awaiting trust before manifest discovery),
+// sorted deterministically by UUID.
+func (m *Manager) FindPluginByCapability(capability string) (PluginStatus, bool) {
+	if m == nil {
+		return PluginStatus{}, false
+	}
+	want := strings.TrimSpace(capability)
+	if want == "" {
+		return PluginStatus{}, false
+	}
+	var matches []PluginStatus
+	for _, st := range m.Plugins() {
+		if slices.Contains(st.RequiredCapabilities, want) ||
+			(want == "compat.streamerbot.v1" && strings.EqualFold(strings.TrimSpace(st.UUID), "com.mrpoundsign.towncrier.sbcompat")) {
+			matches = append(matches, st)
+		}
+	}
+	if len(matches) == 0 {
+		return PluginStatus{}, false
+	}
+	slices.SortFunc(matches, func(a, b PluginStatus) int {
+		return cmp.Compare(strings.ToLower(a.UUID), strings.ToLower(b.UUID))
+	})
+	return matches[0], true
 }
 
 // PluginLogs returns the latest buffered log lines for pluginUUID.
