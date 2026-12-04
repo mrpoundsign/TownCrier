@@ -109,6 +109,7 @@ type chatTTSStyleEditor struct {
 	saveTimer *time.Timer
 	closed    bool
 	syncing   bool
+	syncSave  bool
 }
 
 var (
@@ -635,6 +636,11 @@ func (e *chatTTSStyleEditor) scheduleSave(statusMsg string) {
 		e.mu.Unlock()
 		return
 	}
+	if e.syncSave {
+		e.mu.Unlock()
+		e.persist(customCSS, styleJSON, statusMsg, false)
+		return
+	}
 	if e.saveTimer != nil {
 		e.saveTimer.Stop()
 	}
@@ -737,6 +743,7 @@ type subtitlesStyleEditor struct {
 	saveTimer *time.Timer
 	closed    bool
 	syncing   bool
+	syncSave  bool
 }
 
 var (
@@ -1214,6 +1221,11 @@ func (e *subtitlesStyleEditor) scheduleSave(statusMsg string) {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
+		return
+	}
+	if e.syncSave {
+		e.mu.Unlock()
+		e.persist(customCSS, styleJSON, statusMsg, false)
 		return
 	}
 	if e.saveTimer != nil {

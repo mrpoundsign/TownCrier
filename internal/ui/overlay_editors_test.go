@@ -376,6 +376,12 @@ func TestOverlayModeSwitchingAndModeSpecificControls(t *testing.T) {
 	cfg.WebSocket.SubtitlesOverlayEnabled = true
 
 	view, sess := newIsolatedOverlaySettingsView(t, cfg)
+	if view.overlayChatTTSEd != nil {
+		view.overlayChatTTSEd.syncSave = true
+	}
+	if view.overlaySubtitlesEd != nil {
+		view.overlaySubtitlesEd.syncSave = true
+	}
 	require.NotNil(t, view.wsOverlayModeRadio)
 	require.NotNil(t, view.overlaySubtitlesEd)
 
