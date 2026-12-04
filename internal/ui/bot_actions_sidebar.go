@@ -1,0 +1,307 @@
+package ui
+
+import (
+	"image/color"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/widget"
+)
+
+// actionSidebarRow renders either a flush-left collapsible category header or an indented
+// selectable action item inside the Bot -> Actions & Sub-Actions left sidebar.
+type actionSidebarRow struct {
+	widget.BaseWidget
+
+	isCategory bool
+	expanded   bool
+	selected   bool
+	enabled    bool
+	title      string
+	badge      string
+	hovered    bool
+	onTap      func()
+}
+
+var (
+	_ fyne.Tappable     = (*actionSidebarRow)(nil)
+	_ desktop.Hoverable = (*actionSidebarRow)(nil)
+)
+
+func newActionCategoryRow(title, badge string, expanded bool, onTap func()) *actionSidebarRow {
+	r := &actionSidebarRow{
+		isCategory: true,
+		expanded:   expanded,
+		title:      title,
+		badge:      badge,
+		onTap:      onTap,
+	}
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+func newActionItemRow(title, badge string, enabled, selected bool, onTap func()) *actionSidebarRow {
+	r := &actionSidebarRow{
+		isCategory: false,
+		enabled:    enabled,
+		selected:   selected,
+		title:      title,
+		badge:      badge,
+		onTap:      onTap,
+	}
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+func (r *actionSidebarRow) Tapped(_ *fyne.PointEvent) {
+	if r.onTap != nil {
+		r.onTap()
+	}
+}
+
+func (r *actionSidebarRow) MouseIn(_ *desktop.MouseEvent) {
+	if !r.hovered {
+		r.hovered = true
+		r.Refresh()
+	}
+}
+
+func (r *actionSidebarRow) MouseMoved(_ *desktop.MouseEvent) {}
+
+func (r *actionSidebarRow) MouseOut() {
+	if r.hovered {
+		r.hovered = false
+		r.Refresh()
+	}
+}
+
+func (r *actionSidebarRow) MinSize() fyne.Size {
+	r.ExtendBaseWidget(r)
+	if r.isCategory {
+		return fyne.NewSize(160, 26)
+	}
+	return fyne.NewSize(160, 22)
+}
+
+func (r *actionSidebarRow) CreateRenderer() fyne.WidgetRenderer {
+	bg := canvas.NewRectangle(color.Transparent)
+	bg.CornerRadius = 5
+	bg.StrokeWidth = 1
+
+	accent := canvas.NewRectangle(color.Transparent)
+	accent.CornerRadius = 1.5
+
+	guide := canvas.NewRectangle(color.Transparent)
+
+	prefix := canvas.NewText("", colorSlateMuted)
+	title := canvas.NewText(r.title, colorChromeWhite)
+	badge := canvas.NewText(r.badge, colorDisabledSlate)
+
+	rend := &actionSidebarRowRenderer{
+		row:    r,
+		bg:     bg,
+		accent: accent,
+		guide:  guide,
+		prefix: prefix,
+		title:  title,
+		badge:  badge,
+	}
+	rend.sync()
+	return rend
+}
+
+type actionSidebarRowRenderer struct {
+	row    *actionSidebarRow
+	bg     *canvas.Rectangle
+	accent *canvas.Rectangle
+	guide  *canvas.Rectangle
+	prefix *canvas.Text
+	title  *canvas.Text
+	badge  *canvas.Text
+}
+
+func (rend *actionSidebarRowRenderer) sync() {
+	r := rend.row
+	rend.title.Text = r.title
+	rend.badge.Text = r.badge
+
+	if r.isCategory {
+		rend.guide.FillColor = color.Transparent
+		rend.accent.FillColor = color.Transparent
+		if r.hovered {
+			rend.bg.FillColor = colorHoverSurface
+			rend.bg.StrokeColor = colorCardBorder
+		} else {
+			rend.bg.FillColor = colorCardHeader
+			rend.bg.StrokeColor = colorCardHeaderSep
+		}
+		if r.expanded {
+			rend.prefix.Text = "▾"
+			rend.prefix.Color = colorSkySoft
+		} else {
+			rend.prefix.Text = "▸"
+			rend.prefix.Color = colorSlateMuted
+		}
+		rend.prefix.TextSize = 12
+		rend.prefix.TextStyle = fyne.TextStyle{Bold: true}
+		rend.title.TextSize = 12.5
+		rend.title.TextStyle = fyne.TextStyle{Bold: true}
+		rend.title.Color = colorChromeWhite
+		rend.badge.TextSize = 10.5
+		rend.badge.Color = colorDisabledSlate
+		return
+	}
+
+	// Indented action item row (smaller font than category header).
+	rend.guide.FillColor = colorCardHeaderSep
+	switch {
+	case r.selected:
+		rend.bg.FillColor = colorRailActiveBg
+		rend.bg.StrokeColor = colorRailActiveBorder
+		rend.accent.FillColor = colorSkyBlue
+		rend.title.Color = colorChromeWhite
+		rend.title.TextStyle = fyne.TextStyle{Bold: true}
+	case r.hovered:
+		rend.bg.FillColor = colorSlateSurface
+		rend.bg.StrokeColor = color.Transparent
+		rend.accent.FillColor = color.Transparent
+		rend.title.Color = colorChromeWhite
+		rend.title.TextStyle = fyne.TextStyle{}
+	default:
+		rend.bg.FillColor = color.Transparent
+		rend.bg.StrokeColor = color.Transparent
+		rend.accent.FillColor = color.Transparent
+		if r.enabled {
+			rend.title.Color = colorSlateMuted
+		} else {
+			rend.title.Color = colorDisabledSlate
+		}
+		rend.title.TextStyle = fyne.TextStyle{}
+	}
+	if r.enabled {
+		rend.prefix.Text = "●"
+		rend.prefix.Color = colorSuccessGreen
+	} else {
+		rend.prefix.Text = "○"
+		rend.prefix.Color = colorDisabledSlate
+	}
+	rend.prefix.TextSize = 8.5
+	rend.prefix.TextStyle = fyne.TextStyle{}
+	rend.title.TextSize = 11
+	rend.badge.TextSize = 10
+	rend.badge.Color = colorDisabledSlate
+}
+
+func fitActionSidebarText(txt *canvas.Text, full string, maxW float32) {
+	if maxW <= 0 || full == "" {
+		txt.Text = full
+		return
+	}
+	if fyne.MeasureText(full, txt.TextSize, txt.TextStyle).Width <= maxW {
+		txt.Text = full
+		return
+	}
+	runes := []rune(full)
+	const ellipsis = "…"
+	lo, hi := 0, len(runes)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		cand := string(runes[:mid]) + ellipsis
+		if fyne.MeasureText(cand, txt.TextSize, txt.TextStyle).Width <= maxW {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	if lo <= 0 {
+		txt.Text = ellipsis
+		return
+	}
+	txt.Text = string(runes[:lo]) + ellipsis
+}
+
+func (rend *actionSidebarRowRenderer) Layout(size fyne.Size) {
+	r := rend.row
+	if r.isCategory {
+		rend.bg.Move(fyne.NewPos(0, 1))
+		rend.bg.Resize(fyne.NewSize(size.Width, max(size.Height-2, 1)))
+		rend.guide.Resize(fyne.NewSize(0, 0))
+		rend.accent.Resize(fyne.NewSize(0, 0))
+
+		pMin := rend.prefix.MinSize()
+		bMin := rend.badge.MinSize()
+
+		rend.prefix.Move(fyne.NewPos(6, (size.Height-pMin.Height)/2))
+		rend.prefix.Resize(pMin)
+
+		badgeRightPad := float32(8)
+		badgeX := max(size.Width-bMin.Width-badgeRightPad, 40)
+		rend.badge.Move(fyne.NewPos(badgeX, (size.Height-bMin.Height)/2))
+		rend.badge.Resize(bMin)
+
+		titleX := float32(20)
+		titleW := max(badgeX-titleX-6, 20)
+		fitActionSidebarText(rend.title, r.title, titleW)
+		tMin := rend.title.MinSize()
+		rend.title.Move(fyne.NewPos(titleX, (size.Height-tMin.Height)/2))
+		rend.title.Resize(fyne.NewSize(titleW, tMin.Height))
+		return
+	}
+
+	// Indented child row with subtle vertical guide rail on the left.
+	const indentX float32 = 16
+	rend.guide.Move(fyne.NewPos(9, 0))
+	rend.guide.Resize(fyne.NewSize(1, size.Height))
+
+	rend.bg.Move(fyne.NewPos(indentX, 1))
+	rend.bg.Resize(fyne.NewSize(max(size.Width-indentX, 1), max(size.Height-2, 1)))
+
+	rend.accent.Move(fyne.NewPos(indentX+1, 4))
+	rend.accent.Resize(fyne.NewSize(2.5, max(size.Height-8, 4)))
+
+	pMin := rend.prefix.MinSize()
+	bMin := rend.badge.MinSize()
+
+	rend.prefix.Move(fyne.NewPos(indentX+7, (size.Height-pMin.Height)/2))
+	rend.prefix.Resize(pMin)
+
+	badgeRightPad := float32(8)
+	badgeX := max(size.Width-bMin.Width-badgeRightPad, indentX+40)
+	rend.badge.Move(fyne.NewPos(badgeX, (size.Height-bMin.Height)/2))
+	rend.badge.Resize(bMin)
+
+	titleX := indentX + 18
+	titleW := max(badgeX-titleX-6, 20)
+	fitActionSidebarText(rend.title, r.title, titleW)
+	tMin := rend.title.MinSize()
+	rend.title.Move(fyne.NewPos(titleX, (size.Height-tMin.Height)/2))
+	rend.title.Resize(fyne.NewSize(titleW, tMin.Height))
+}
+
+func (rend *actionSidebarRowRenderer) MinSize() fyne.Size {
+	return rend.row.MinSize()
+}
+
+func (rend *actionSidebarRowRenderer) Refresh() {
+	rend.sync()
+	rend.bg.Refresh()
+	rend.accent.Refresh()
+	rend.guide.Refresh()
+	rend.prefix.Refresh()
+	rend.title.Refresh()
+	rend.badge.Refresh()
+}
+
+func (rend *actionSidebarRowRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{
+		rend.guide,
+		rend.bg,
+		rend.accent,
+		rend.prefix,
+		rend.title,
+		rend.badge,
+	}
+}
+
+func (rend *actionSidebarRowRenderer) Destroy() {}

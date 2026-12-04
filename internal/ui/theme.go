@@ -13,12 +13,18 @@ import (
 
 // UI scale mode constants and display labels.
 const (
+	UIScale075  = "0.75"
+	UIScale085  = "0.85"
+	UIScale090  = "0.9"
 	UIScale100  = "1.0"
 	UIScale115  = "1.15"
 	UIScale125  = "1.25"
 	UIScale150  = "1.5"
 	UIScaleAuto = "auto"
 
+	uiScaleLabel075  = "75%"
+	uiScaleLabel085  = "85%"
+	uiScaleLabel090  = "90%"
 	uiScaleLabel100  = "100% (Default — Lock DPI)"
 	uiScaleLabel115  = "115%"
 	uiScaleLabel125  = "125%"
@@ -29,6 +35,9 @@ const (
 // UIScaleOptions returns the human-readable labels for the UI Scale selector.
 func UIScaleOptions() []string {
 	return []string{
+		uiScaleLabel075,
+		uiScaleLabel085,
+		uiScaleLabel090,
 		uiScaleLabel100,
 		uiScaleLabel115,
 		uiScaleLabel125,
@@ -37,9 +46,15 @@ func UIScaleOptions() []string {
 	}
 }
 
-// NormalizeUIScale Mode returns a canonical UI scale mode string ("1.0", "1.15", "1.25", "1.5", or "auto").
+// NormalizeUIScale Mode returns a canonical UI scale mode string ("0.75", "0.85", "0.9", "1.0", "1.15", "1.25", "1.5", or "auto").
 func NormalizeUIScale(mode string) string {
 	switch strings.TrimSpace(strings.ToLower(mode)) {
+	case UIScale075, "75%":
+		return UIScale075
+	case UIScale085, "85%":
+		return UIScale085
+	case UIScale090, "0.90", "90%":
+		return UIScale090
 	case UIScale100, "1", "100%":
 		return UIScale100
 	case UIScale115, "115%":
@@ -58,6 +73,12 @@ func NormalizeUIScale(mode string) string {
 // FormatUIScaleLabel maps a persisted config UIScale mode to its dropdown label.
 func FormatUIScaleLabel(mode string) string {
 	switch NormalizeUIScale(mode) {
+	case UIScale075:
+		return uiScaleLabel075
+	case UIScale085:
+		return uiScaleLabel085
+	case UIScale090:
+		return uiScaleLabel090
 	case UIScale115:
 		return uiScaleLabel115
 	case UIScale125:
@@ -74,6 +95,12 @@ func FormatUIScaleLabel(mode string) string {
 // ParseUIScaleLabel maps a dropdown label back to its persisted config UIScale mode.
 func ParseUIScaleLabel(label string) string {
 	switch strings.TrimSpace(label) {
+	case uiScaleLabel075:
+		return UIScale075
+	case uiScaleLabel085:
+		return UIScale085
+	case uiScaleLabel090:
+		return UIScale090
 	case uiScaleLabel115:
 		return UIScale115
 	case uiScaleLabel125:
@@ -623,6 +650,33 @@ func (t *ScaledChatTheme) Size(name fyne.ThemeSizeName) float32 {
 	case theme.SizeNamePadding,
 		theme.SizeNameInnerPadding:
 		return base * chatPaddingScale(s)
+	default:
+		return base
+	}
+}
+
+// compactActionsTheme renders denser, smaller typography and tighter padding for the
+// Bot Actions & Sub-Actions master-detail workspace so large workflows fit comfortably.
+type compactActionsTheme struct {
+	ObsidianTheme
+}
+
+var _ fyne.Theme = (*compactActionsTheme)(nil)
+
+func (t *compactActionsTheme) Size(name fyne.ThemeSizeName) float32 {
+	base := t.ObsidianTheme.Size(name)
+	switch name {
+	case theme.SizeNameText,
+		theme.SizeNameSubHeadingText,
+		theme.SizeNameCaptionText,
+		theme.SizeNameHeadingText,
+		theme.SizeNameInlineIcon:
+		return base * 0.84
+	case theme.SizeNameLineSpacing:
+		return base * 0.82
+	case theme.SizeNamePadding,
+		theme.SizeNameInnerPadding:
+		return base * 0.72
 	default:
 		return base
 	}

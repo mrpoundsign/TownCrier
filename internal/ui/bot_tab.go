@@ -46,10 +46,12 @@ type BotTabView struct {
 	triggersBox          *fyne.Container
 	commandsPanel        *sectionedPanel
 	actionsSummaryBox    *fyne.Container
+	actionsSidebarBox    *fyne.Container
+	actionsSidebarScroll *container.Scroll
 	actionsBox           *fyne.Container
+	actionsDetailScroll  *container.Scroll
 	actionsBody          *fyne.Container
 	actionsCard          *SectionCard
-	actionsScroll        *container.Scroll
 	triggersTimersScroll *container.Scroll
 	timerMinGapEntry     *ScrollPassEntry
 	timersBox            *fyne.Container
@@ -74,10 +76,10 @@ type BotTabView struct {
 	voiceTranscriptMu      sync.Mutex
 	voiceTranscriptHistory []bot.VoiceTranscriptEvent
 
-	selectedActionID      string
-	expandedActions       map[string]bool
-	expandedIfSteps       map[string]bool
-	collapsedActionGroups map[string]bool
+	selectedActionID     string
+	expandedActions      map[string]bool
+	expandedIfSteps      map[string]bool
+	expandedActionGroups map[string]bool
 	varEditMu             sync.Mutex
 	expandedVars          map[string]bool
 	dirtyVarKeys          map[string]bool
@@ -136,9 +138,9 @@ func NewBotTabView(w fyne.Window, sess *app.Session, onStatus func(string)) *Bot
 		window:                w,
 		session:               sess,
 		onStatus:              onStatus,
-		expandedActions:       make(map[string]bool),
-		expandedIfSteps:       make(map[string]bool),
-		collapsedActionGroups: make(map[string]bool),
+		expandedActions:      make(map[string]bool),
+		expandedIfSteps:      make(map[string]bool),
+		expandedActionGroups: make(map[string]bool),
 		expandedVars:          make(map[string]bool),
 		dirtyVarKeys:          make(map[string]bool),
 	}
@@ -1445,7 +1447,11 @@ func (v *BotTabView) openTriggerDialog(idx int) {
 
 func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 	v.actionsSummaryBox = container.NewHBox()
+	v.actionsSidebarBox = container.NewVBox()
+	v.actionsSidebarScroll = newPanelVScroll(v.actionsSidebarBox)
 	v.actionsBox = container.NewVBox()
+	v.actionsDetailScroll = newPanelVScroll(v.actionsBox)
+
 	addActBtn := widget.NewButtonWithIcon("New Action", theme.ContentAddIcon(), func() {
 		v.openActionDialog(-1)
 	})
@@ -1456,53 +1462,53 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 	})
 
 	expandAllBtn := widget.NewButton("Expand All", func() {
-		if v.expandedActions == nil {
-			v.expandedActions = make(map[string]bool)
-		}
 		b := v.currentConfig().Bot
-		clear(v.collapsedActionGroups)
+		if v.expandedActionGroups == nil {
+			v.expandedActionGroups = make(map[string]bool)
+		}
 		for _, a := range b.Actions {
-			v.expandedActions[a.ID] = true
+			v.expandedActionGroups[strings.ToLower(strings.TrimSpace(a.Group))] = true
 		}
 		v.refreshActions(b)
 	})
 	collapseAllBtn := widget.NewButton("Collapse All", func() {
-		clear(v.expandedActions)
-		b := v.currentConfig().Bot
-		if len(actionGroupNames(b.Actions)) > 0 {
-			if v.collapsedActionGroups == nil {
-				v.collapsedActionGroups = make(map[string]bool)
-			}
-			for _, a := range b.Actions {
-				v.collapsedActionGroups[strings.ToLower(strings.TrimSpace(a.Group))] = true
-			}
-		}
-		v.refreshActions(b)
+		clear(v.expandedActionGroups)
+		v.refreshActions(v.currentConfig().Bot)
 	})
 
-	actionsTip := NewCalloutBanner("Tip: Click any action chevron to inspect or reorder its sub-action steps. Use Test Run to execute an action immediately with sample variables.", badgeSky)
-	v.actionsBody = container.NewVBox(
+	split := container.NewHSplit(v.actionsSidebarScroll, v.actionsDetailScroll)
+	split.SetOffset(0.30)
+
+	actionsTip := NewCalloutBanner("Tip: Pick a category & action on the left to view, reorder, or test-run its sub-action steps.", badgeSky)
+	v.actionsBody = container.NewBorder(
 		newPaddingBox(0, 0, 0, 4, v.actionsSummaryBox),
-		v.actionsBox,
-		newPaddingBox(0, 6, 0, 0, actionsTip),
+		newPaddingBox(0, 4, 0, 0, actionsTip),
+		nil,
+		nil,
+		split,
 	)
 	v.actionsCard = NewSectionCard(
 		"Actions & Sub-Action Chains",
-		"Ordered workflows of TTS, chat messages, moderation, variables, HTTP, OBS, and WASM/Native plugin actions",
+		"Ordered workflows of TTS, chat messages, moderation, variables, HTTP, OBS, and plugin actions",
 		v.actionsBody,
 	)
 	v.actionsCard.SetHeaderRight(container.NewHBox(importSBBtn, expandAllBtn, collapseAllBtn, newPaddingBox(6, 0, 0, 0, addActBtn)))
-	v.actionsScroll = newPanelVScroll(v.actionsCard)
-	return v.actionsScroll
+	return container.NewThemeOverride(v.actionsCard, &compactActionsTheme{})
 }
 
 func (v *BotTabView) openSBImportDialog() {
 	dlg := NewSBImportDialog(v.window, v.session, func(summary streamerbot.ApplySummary) {
-		if v.expandedActions == nil {
-			v.expandedActions = make(map[string]bool)
-		}
-		for _, id := range summary.ImportedActionIDs {
-			v.expandedActions[id] = true
+		if len(summary.ImportedActionIDs) > 0 {
+			v.selectedActionID = summary.ImportedActionIDs[0]
+			if v.expandedActionGroups == nil {
+				v.expandedActionGroups = make(map[string]bool)
+			}
+			for _, a := range v.currentConfig().Bot.Actions {
+				if a.ID == v.selectedActionID {
+					v.expandedActionGroups[strings.ToLower(strings.TrimSpace(a.Group))] = true
+					break
+				}
+			}
 		}
 		v.Refresh()
 		if v.onConfigChanged != nil {
@@ -1518,20 +1524,6 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	if qName == "" {
 		qName = "default"
 	}
-	expanded := v.expandedActions != nil && v.expandedActions[a.ID]
-
-	toggleText := "▸"
-	if expanded {
-		toggleText = "▾"
-	}
-	toggleBtn := widget.NewButton(toggleText, func() {
-		if v.expandedActions == nil {
-			v.expandedActions = make(map[string]bool)
-		}
-		v.expandedActions[a.ID] = !expanded
-		v.refreshActions(v.currentConfig().Bot)
-	})
-	toggleBtn.Importance = widget.LowImportance
 
 	enabledChk := widget.NewCheck("Enabled", func(checked bool) {
 		if v.initializing {
@@ -1552,10 +1544,6 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 		v.runSelectedActionTest()
 	})
 	addSubBtn := widget.NewButtonWithIcon("Add Step", theme.ContentAddIcon(), func() {
-		if v.expandedActions == nil {
-			v.expandedActions = make(map[string]bool)
-		}
-		v.expandedActions[a.ID] = true
 		v.openSubActionDialog(actIdx, -1)
 	})
 	editActBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
@@ -1585,18 +1573,23 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	if strings.Contains(strings.ToLower(v.queueName(b, qName)), "concurrent") {
 		qTone = badgeSky
 	}
-	hdr := container.NewHBox(
-		toggleBtn,
+	hdrItems := []fyne.CanvasObject{
 		widget.NewLabelWithStyle(a.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+	}
+	if grp := strings.TrimSpace(a.Group); grp != "" {
+		hdrItems = append(hdrItems, NewBadgePill(grp, badgeAmber))
+	}
+	hdrItems = append(hdrItems,
 		NewBadgePill(v.queueName(b, qName), qTone),
 		NewBadgePill(fmt.Sprintf("%d %s", len(a.SubActions), stepUnit), badgeSlate),
 		layout.NewSpacer(),
 		enabledChk,
-		newPaddingBox(6, 0, 0, 0, container.NewThemeOverride(testBtn, &skyButtonTheme{})),
+		newPaddingBox(4, 0, 0, 0, container.NewThemeOverride(testBtn, &skyButtonTheme{})),
 		addSubBtn,
 		editActBtn,
-		newPaddingBox(6, 0, 0, 0, delActBtn),
+		newPaddingBox(4, 0, 0, 0, delActBtn),
 	)
+	hdr := container.NewHBox(hdrItems...)
 	var detailItems []fyne.CanvasObject
 	if len(a.Variables) > 0 {
 		varBadges := make([]string, 0, len(a.Variables))
@@ -1611,10 +1604,7 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 		detailItems = append(detailItems, container.NewThemeOverride(varLbl, &subtleTextTheme{}))
 	}
 	detailItems = append(detailItems, subRows...)
-	detailsBox := newPaddingBox(16, 4, 0, 2, NewSubgroupBox(container.NewVBox(detailItems...)))
-	if !expanded {
-		detailsBox.Hide()
-	}
+	detailsBox := newPaddingBox(6, 4, 0, 2, NewSubgroupBox(container.NewVBox(detailItems...)))
 
 	return NewRowCard(container.NewVBox(hdr, detailsBox))
 }
@@ -1650,23 +1640,46 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 		v.actionsSummaryBox.Refresh()
 	}
 
-	var rows []fyne.CanvasObject
-	switch {
-	case len(b.Actions) == 0:
-		rows = []fyne.CanvasObject{widget.NewLabel("No actions configured yet. Click 'New Action' to build a workflow.")}
-	case len(namedGroups) == 0:
-		rows = make([]fyne.CanvasObject, 0, len(b.Actions))
-		for _, i := range sortedActionIndices(b.Actions) {
-			rows = append(rows, v.buildActionRowCard(b, i))
+	if len(b.Actions) == 0 {
+		if v.actionsSidebarBox != nil {
+			v.actionsSidebarBox.Objects = []fyne.CanvasObject{
+				widget.NewLabel("No actions yet."),
+			}
+			v.actionsSidebarBox.Refresh()
 		}
-	default:
-		type groupBucket struct {
-			key          string
-			title        string
-			indices      []int
-			enabledCount int
+		v.actionsBox.Objects = []fyne.CanvasObject{
+			widget.NewLabel("No actions configured yet. Click 'New Action' or 'Import .sb…' to build a workflow."),
 		}
-		buckets := make([]*groupBucket, 0, len(namedGroups)+1)
+		v.actionsBox.Refresh()
+		if v.actionsBody != nil {
+			v.actionsBody.Refresh()
+		}
+		if v.actionsCard != nil {
+			v.actionsCard.Refresh()
+		}
+		refreshPanelVScroll(v.actionsSidebarScroll)
+		refreshPanelVScroll(v.actionsDetailScroll)
+		return
+	}
+
+	type groupBucket struct {
+		key          string
+		title        string
+		indices      []int
+		enabledCount int
+	}
+	var buckets []*groupBucket
+	if len(namedGroups) == 0 {
+		all := &groupBucket{key: "", title: "All Actions"}
+		for _, idx := range sortedActionIndices(b.Actions) {
+			all.indices = append(all.indices, idx)
+			if b.Actions[idx].Enabled {
+				all.enabledCount++
+			}
+		}
+		buckets = []*groupBucket{all}
+	} else {
+		buckets = make([]*groupBucket, 0, len(namedGroups)+1)
 		byKey := make(map[string]*groupBucket, len(namedGroups)+1)
 		for _, gName := range namedGroups {
 			k := strings.ToLower(gName)
@@ -1692,53 +1705,80 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 		if len(ungrouped.indices) > 0 {
 			buckets = append(buckets, ungrouped)
 		}
-
-		rows = make([]fyne.CanvasObject, 0, len(buckets))
-		for _, gb := range buckets {
-			if len(gb.indices) == 0 {
-				continue
-			}
-			groupKey := gb.key
-			collapsed := v.collapsedActionGroups != nil && v.collapsedActionGroups[groupKey]
-
-			toggleText := "▾"
-			if collapsed {
-				toggleText = "▸"
-			}
-			toggleBtn := widget.NewButton(toggleText, func() {
-				if v.collapsedActionGroups == nil {
-					v.collapsedActionGroups = make(map[string]bool)
-				}
-				v.collapsedActionGroups[groupKey] = !collapsed
-				v.refreshActions(v.currentConfig().Bot)
-			})
-			toggleBtn.Importance = widget.LowImportance
-
-			actionUnit := "actions"
-			if len(gb.indices) == 1 {
-				actionUnit = "action"
-			}
-			hdr := NewCompactRowCard(container.NewHBox(
-				toggleBtn,
-				widget.NewLabelWithStyle(gb.title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-				NewBadgePill(fmt.Sprintf("%d %s", len(gb.indices), actionUnit), badgeSlate),
-				NewBadgePill(fmt.Sprintf("%d enabled", gb.enabledCount), badgeEmerald),
-				layout.NewSpacer(),
-			))
-
-			groupCards := make([]fyne.CanvasObject, 0, len(gb.indices))
-			for _, actIdx := range gb.indices {
-				groupCards = append(groupCards, v.buildActionRowCard(b, actIdx))
-			}
-			cardsWrap := newPaddingBox(14, 2, 0, 4, container.NewVBox(groupCards...))
-			if collapsed {
-				cardsWrap.Hide()
-			}
-			rows = append(rows, container.NewVBox(hdr, cardsWrap))
-		}
 	}
 
-	v.actionsBox.Objects = rows
+	// Resolve currently selected action for the right-hand detail pane.
+	// By default everything starts collapsed with no action selected until the user clicks one.
+	selectedIdx := -1
+	for i, a := range b.Actions {
+		if a.ID == v.selectedActionID {
+			selectedIdx = i
+			break
+		}
+	}
+	if selectedIdx < 0 && v.selectedActionID == "" && len(v.expandedActions) > 0 {
+		for i, a := range b.Actions {
+			if v.expandedActions[a.ID] {
+				selectedIdx = i
+				v.selectedActionID = a.ID
+				break
+			}
+		}
+	}
+	if selectedIdx < 0 {
+		v.selectedActionID = ""
+	}
+
+	sidebarRows := make([]fyne.CanvasObject, 0, len(buckets)*2)
+	for _, gb := range buckets {
+		if len(gb.indices) == 0 {
+			continue
+		}
+		groupKey := gb.key
+		isExpanded := v.expandedActionGroups != nil && v.expandedActionGroups[groupKey]
+
+		catRow := newActionCategoryRow(gb.title, strconv.Itoa(len(gb.indices)), isExpanded, func() {
+			if v.expandedActionGroups == nil {
+				v.expandedActionGroups = make(map[string]bool)
+			}
+			if isExpanded {
+				delete(v.expandedActionGroups, groupKey)
+			} else {
+				v.expandedActionGroups[groupKey] = true
+			}
+			v.refreshActions(v.currentConfig().Bot)
+		})
+		sidebarRows = append(sidebarRows, catRow)
+
+		if isExpanded {
+			for _, actIdx := range gb.indices {
+				a := b.Actions[actIdx]
+				actID := a.ID
+				itemRow := newActionItemRow(a.Name, strconv.Itoa(len(a.SubActions)), a.Enabled, actID == v.selectedActionID, func() {
+					v.selectedActionID = actID
+					v.refreshActions(v.currentConfig().Bot)
+					if v.actionsDetailScroll != nil {
+						v.actionsDetailScroll.ScrollToTop()
+					}
+				})
+				sidebarRows = append(sidebarRows, itemRow)
+			}
+		}
+	}
+	if v.actionsSidebarBox != nil {
+		v.actionsSidebarBox.Objects = sidebarRows
+		v.actionsSidebarBox.Refresh()
+	}
+
+	if selectedIdx >= 0 && selectedIdx < len(b.Actions) {
+		v.actionsBox.Objects = []fyne.CanvasObject{v.buildActionRowCard(b, selectedIdx)}
+	} else {
+		emptyLbl := widget.NewLabel("Expand a category on the left and select an action to inspect or edit its sub-action steps.")
+		emptyLbl.Wrapping = fyne.TextWrapWord
+		v.actionsBox.Objects = []fyne.CanvasObject{
+			newPaddingBox(12, 16, 12, 16, container.NewThemeOverride(emptyLbl, &mutedTextTheme{})),
+		}
+	}
 	v.actionsBox.Refresh()
 	if v.actionsBody != nil {
 		v.actionsBody.Refresh()
@@ -1746,7 +1786,8 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 	if v.actionsCard != nil {
 		v.actionsCard.Refresh()
 	}
-	refreshPanelVScroll(v.actionsScroll)
+	refreshPanelVScroll(v.actionsSidebarScroll)
+	refreshPanelVScroll(v.actionsDetailScroll)
 }
 
 func cleanBotScopeLabel(scope string) string {
@@ -2283,9 +2324,10 @@ func (v *BotTabView) openActionDialog(idx int) {
 			cur.Name = "Untitled Action"
 		}
 		cur.Group = strings.TrimSpace(groupEntry.Text)
-		if v.collapsedActionGroups != nil {
-			delete(v.collapsedActionGroups, strings.ToLower(cur.Group))
+		if v.expandedActionGroups == nil {
+			v.expandedActionGroups = make(map[string]bool)
 		}
+		v.expandedActionGroups[strings.ToLower(cur.Group)] = true
 		if qID, ok := qLabelToID[qSelect.Selected]; ok {
 			cur.QueueID = qID
 		}
@@ -2300,10 +2342,7 @@ func (v *BotTabView) openActionDialog(idx int) {
 			cur.TestArgs = maps.Clone(curTestArgs)
 		}
 		if !editing {
-			if v.expandedActions == nil {
-				v.expandedActions = make(map[string]bool)
-			}
-			v.expandedActions[cur.ID] = true
+			v.selectedActionID = cur.ID
 		}
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			if editing && idx < len(b.Actions) {

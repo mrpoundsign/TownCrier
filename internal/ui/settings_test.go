@@ -91,6 +91,14 @@ func TestUIScaleSettingAndEnv(t *testing.T) {
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
 	_ = view.Build()
 
+	view.uiScaleSelect.SetSelected("85%")
+	if sess.Config().UIScale != "0.85" {
+		t.Errorf("expected UIScale '0.85', got %q", sess.Config().UIScale)
+	}
+	if got := os.Getenv("FYNE_SCALE"); got != "0.85" {
+		t.Errorf("expected FYNE_SCALE='0.85', got %q", got)
+	}
+
 	view.uiScaleSelect.SetSelected("125%")
 	if sess.Config().UIScale != "1.25" {
 		t.Errorf("expected UIScale '1.25', got %q", sess.Config().UIScale)

@@ -35,6 +35,8 @@ func findButtonByLabel(obj fyne.CanvasObject, label string) *widget.Button {
 		}
 	case *container.Scroll:
 		return findButtonByLabel(v.Content, label)
+	case *container.ThemeOverride:
+		return findButtonByLabel(v.Content, label)
 	case *container.AppTabs:
 		for _, item := range v.Items {
 			if found := findButtonByLabel(item.Content, label); found != nil {

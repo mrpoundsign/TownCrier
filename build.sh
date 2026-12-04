@@ -247,13 +247,52 @@ print(f"Summary: {passed} passed, {skipped} skipped")
 }
 
 run_test() {
-    run_test_quiet "Unit tests (with race detector)" go test -race -timeout 180s -count=1 ./...
-    run_test_quiet "Concurrent race stress tests (-count=5)" go test -race -timeout 180s -count=5 \
-        ./internal/app/... ./internal/ws/... ./internal/bot/... ./internal/eventlog/... \
-        ./pkg/queue/... ./pkg/platform/... ./pkg/audio/... ./pkg/stt/... ./pkg/tts/... ./pkg/translate/...
-    run_test_quiet "Plugin host race stress tests (-short -count=5)" go test -race -short -timeout 180s -count=5 ./internal/pluginhost/...
-    run_test_quiet "UI concurrency & shutdown race tests (-count=5)" go test -race -timeout 180s -count=5 \
-        -run 'Test.*(Race|Concurrent|CloseTimeout|QuitWatchdog)' ./internal/ui/...
+    local -a non_ui_pkgs
+    mapfile -t non_ui_pkgs < <(go list ./... | grep -v '/internal/ui$' || true)
+
+    run_parallel_group() {
+        local -a pids=()
+        local -a logs=()
+        local idx=0
+        while [ "$#" -gt 0 ]; do
+            local label="$1"
+            shift
+            local cmd="$1"
+            shift
+            local log_file="$BUILD_DIR/test_job_${idx}.log"
+            logs+=("$log_file")
+            (
+                set -euo pipefail
+                eval "$cmd"
+            ) >"$log_file" 2>&1 &
+            pids+=("$!")
+            idx=$((idx + 1))
+        done
+
+        local failed=0
+        local i
+        for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+                failed=1
+            fi
+            cat "${logs[$i]}"
+            rm -f "${logs[$i]}"
+        done
+        if [ "$failed" -ne 0 ]; then
+            exit 1
+        fi
+    }
+
+    run_parallel_group \
+        "non-ui" "run_test_quiet 'Unit tests — non-UI (with race detector)' go test -race -timeout 180s -count=1 ${non_ui_pkgs[*]}" \
+        "ui-1" "run_test_quiet 'Unit tests — UI [A-H] (with race detector)' go test -race -timeout 180s -count=1 -run '^Test[A-H]' ./internal/ui" \
+        "ui-2" "run_test_quiet 'Unit tests — UI [I-P] (with race detector)' go test -race -timeout 180s -count=1 -run '^Test[I-P]' ./internal/ui" \
+        "ui-3" "run_test_quiet 'Unit tests — UI [^A-P] (with race detector)' go test -race -timeout 180s -count=1 -run '^Test[^A-P]' ./internal/ui"
+
+    run_parallel_group \
+        "stress-core" "run_test_quiet 'Concurrent race stress tests (-count=5)' go test -race -timeout 180s -count=5 ./internal/app/... ./internal/ws/... ./internal/bot/... ./internal/eventlog/... ./pkg/queue/... ./pkg/platform/... ./pkg/audio/... ./pkg/stt/... ./pkg/tts/... ./pkg/translate/..." \
+        "stress-plugin" "run_test_quiet 'Plugin host race stress tests (-short -count=5)' go test -race -short -timeout 180s -count=5 ./internal/pluginhost/..." \
+        "stress-ui" "run_test_quiet 'UI concurrency & shutdown race tests (-count=5)' go test -race -timeout 180s -count=5 -run 'Test.*(Race|Concurrent|CloseTimeout|QuitWatchdog)' ./internal/ui/..."
 }
 
 run_screenshots() {

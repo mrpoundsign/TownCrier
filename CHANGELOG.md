@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+- **Compact Bot Actions Master–Detail Layout & Sub-100% Display Scaling (`internal/ui`, `build.sh`)**:
+  - Redesigned **Bot → Actions & Sub-Actions** into a collapsible left-hand category/action sidebar (collapsed by default, with flush-left bold category headers and indented smaller-font action items) + right-hand selected-action step inspector (`container.NewHSplit`) wrapped in a denser `compactActionsTheme` (~0.84x typography and tighter padding) so large action lists and multi-step workflows are easy to scan without bloat.
+  - Added sub-100% UI scale options (`75%`, `85%`, `90%`) to **Settings → Display & Scaling** (`UIScaleOptions` / `NormalizeUIScale`).
+  - Parallelized `./build.sh test` across sharded `internal/ui` and concurrent `-count=5` stress suites.
+
 ### Added
 - **Bot Automation UI: Expandable Nested `If / Else` Steps & Read-Only C# Step Inspector (`internal/ui`)**:
   - Made `If / Else` sub-action steps expandable inline (`▸` / `▾`) under **Bot → Actions & Sub-Actions** to view, add (`+ Step`), reorder (`↑` / `↓`), edit, and delete nested `Then` and `Else` steps (including nested `If / Else` blocks).

@@ -928,37 +928,37 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 	tabs := obj.(*container.AppTabs)
 	actionsTabContent := tabs.Items[1].Content
 
-	// 1. Verify actionsBox rows are alphabetically sorted (alpha Greeting, Beta Wave, Zebra Alert)
-	require.Len(t, view.actionsBox.Objects, 3)
-	var findFirstContainer func(obj fyne.CanvasObject, pred func(*fyne.Container) bool) *fyne.Container
-	findFirstContainer = func(obj fyne.CanvasObject, pred func(*fyne.Container) bool) *fyne.Container {
-		c, ok := obj.(*fyne.Container)
-		if !ok {
-			return nil
-		}
-		if pred(c) {
-			return c
-		}
-		for _, child := range c.Objects {
-			if hit := findFirstContainer(child, pred); hit != nil {
-				return hit
-			}
-		}
-		return nil
-	}
-	actionPair := func(rowObj fyne.CanvasObject) *fyne.Container {
-		return findFirstContainer(rowObj, func(c *fyne.Container) bool {
-			if len(c.Objects) != 2 {
-				return false
-			}
-			hdr, ok := c.Objects[0].(*fyne.Container)
-			if !ok || len(hdr.Objects) == 0 {
-				return false
-			}
-			btn, okB := hdr.Objects[0].(*widget.Button)
-			return okB && (btn.Text == "▸" || btn.Text == "▾")
-		})
-	}
+	// 1. Default view starts with all categories collapsed and no action selected until clicked.
+	require.Len(t, view.actionsSidebarBox.Objects, 1)
+	catRow := view.actionsSidebarBox.Objects[0].(*actionSidebarRow)
+	require.True(t, catRow.isCategory)
+	require.False(t, catRow.expanded)
+	require.Equal(t, "All Actions", catRow.title)
+	require.Equal(t, "3", catRow.badge)
+
+	// Clicking the category expands it and shows indented, smaller-font action rows in alphabetical order.
+	test.Tap(catRow)
+	require.Len(t, view.actionsSidebarBox.Objects, 4) // 1 category + 3 actions
+	catRowExpanded := view.actionsSidebarBox.Objects[0].(*actionSidebarRow)
+	require.True(t, catRowExpanded.expanded)
+	actRow0 := view.actionsSidebarBox.Objects[1].(*actionSidebarRow)
+	actRow1 := view.actionsSidebarBox.Objects[2].(*actionSidebarRow)
+	actRow2 := view.actionsSidebarBox.Objects[3].(*actionSidebarRow)
+	require.False(t, actRow0.isCategory)
+	require.Equal(t, "alpha Greeting", actRow0.title)
+	require.Equal(t, "2", actRow0.badge)
+	require.Equal(t, "Beta Wave", actRow1.title)
+	require.Equal(t, "Zebra Alert", actRow2.title)
+	require.Equal(t, "1", actRow2.badge)
+
+	// Verify visual hierarchy: category title is flush left & larger font; action item is indented & smaller font.
+	catRend := catRowExpanded.CreateRenderer().(*actionSidebarRowRenderer)
+	catRend.Layout(fyne.NewSize(240, 26))
+	actRend := actRow0.CreateRenderer().(*actionSidebarRowRenderer)
+	actRend.Layout(fyne.NewSize(240, 22))
+	require.Greater(t, catRend.title.TextSize, actRend.title.TextSize, "category font should be larger than action font")
+	require.Greater(t, actRend.title.Position().X, catRend.title.Position().X, "action row should be indented further right than category row")
+
 	actionHeaderText := func(rowObj fyne.CanvasObject) string {
 		var texts []string
 		var walkTxt func(o fyne.CanvasObject)
@@ -974,43 +974,26 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 				}
 			}
 		}
-		hdr := actionPair(rowObj).Objects[0]
-		walkTxt(hdr)
+		walkTxt(rowObj)
 		return strings.Join(texts, " ")
 	}
-	actionToggleBtn := func(rowObj fyne.CanvasObject) *widget.Button {
-		hdr := actionPair(rowObj).Objects[0].(*fyne.Container)
-		return hdr.Objects[0].(*widget.Button)
-	}
-	actionDetailsBox := func(rowObj fyne.CanvasObject) *fyne.Container {
-		return actionPair(rowObj).Objects[1].(*fyne.Container)
-	}
-
-	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[0]), "alpha Greeting"))
-	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "2 steps")
-	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[1]), "Beta Wave"))
-	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[2]), "Zebra Alert"))
-	require.Contains(t, actionHeaderText(view.actionsBox.Objects[2]), "1 step")
 
 	// 2. Verify actionDisplayMap returns alphabetical order too
 	labels, _, _ := view.actionDisplayMap(cfg.Bot)
 	require.Equal(t, []string{"alpha Greeting", "Beta Wave", "Zebra Alert"}, labels)
 
-	// 3. Actions start collapsed by default; per-action toggle expands alpha Greeting only, leaving Zebra Alert collapsed
-	for _, row := range view.actionsBox.Objects {
-		require.False(t, actionDetailsBox(row).Visible())
-		require.Equal(t, "▸", actionToggleBtn(row).Text)
-	}
-	test.Tap(actionToggleBtn(view.actionsBox.Objects[0]))
-	require.True(t, actionDetailsBox(view.actionsBox.Objects[0]).Visible())
-	require.Equal(t, "▾", actionToggleBtn(view.actionsBox.Objects[0]).Text)
-	require.False(t, actionDetailsBox(view.actionsBox.Objects[2]).Visible())
+	// 3. Clicking alpha Greeting then Zebra Alert switches the right detail pane
+	test.Tap(actRow0)
+	require.Len(t, view.actionsBox.Objects, 1)
+	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "alpha Greeting")
+	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "2 steps")
 
-	// Toggle back to collapsed
-	test.Tap(actionToggleBtn(view.actionsBox.Objects[0]))
-	require.False(t, actionDetailsBox(view.actionsBox.Objects[0]).Visible())
+	test.Tap(view.actionsSidebarBox.Objects[3].(*actionSidebarRow))
+	require.Len(t, view.actionsBox.Objects, 1)
+	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "Zebra Alert")
+	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "1 step")
 
-	// 4. Bulk Expand All & Collapse All buttons
+	// 4. Bulk Expand All & Collapse All buttons toggle the left sidebar categories
 	var collapseBtn, expandBtn *widget.Button
 	var findBtns func(o fyne.CanvasObject)
 	findBtns = func(o fyne.CanvasObject) {
@@ -1029,6 +1012,11 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 			findBtns(x.Content)
 		case *container.Scroll:
 			findBtns(x.Content)
+		case *container.ThemeOverride:
+			findBtns(x.Content)
+		case *container.Split:
+			findBtns(x.Leading)
+			findBtns(x.Trailing)
 		case *fyne.Container:
 			for _, c := range x.Objects {
 				findBtns(c)
@@ -1039,15 +1027,13 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 	require.NotNil(t, collapseBtn)
 	require.NotNil(t, expandBtn)
 
-	test.Tap(expandBtn)
-	for _, row := range view.actionsBox.Objects {
-		require.True(t, actionDetailsBox(row).Visible())
-	}
-
 	test.Tap(collapseBtn)
-	for _, row := range view.actionsBox.Objects {
-		require.False(t, actionDetailsBox(row).Visible())
-	}
+	require.Len(t, view.actionsSidebarBox.Objects, 1)
+	require.False(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
+
+	test.Tap(expandBtn)
+	require.Len(t, view.actionsSidebarBox.Objects, 4)
+	require.True(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
 
 	// 5. Verify Whisper Voice Commands are alphabetically sorted
 	require.Len(t, view.voiceCmdsBox.Objects, 3)
@@ -2027,22 +2013,27 @@ func TestBotActionGroupsFoldingAndSelectors(t *testing.T) {
 	require.Equal(t, "Shoutouts / Send Shoutout", view.actionName(cfg.Bot, "a-so"))
 	require.Equal(t, "Quick Ping", view.actionName(cfg.Bot, "a-ungrp"))
 
-	// 3. refreshActions renders foldable groups when groups exist, and honors collapsed state.
+	// 3. refreshActions renders collapsible category rows collapsed by default on the left.
 	view.actionsSummaryBox = container.NewHBox()
+	view.actionsSidebarBox = container.NewVBox()
 	view.actionsBox = container.NewVBox()
 	view.refreshActions(cfg.Bot)
-	require.Len(t, view.actionsBox.Objects, 3) // OBS, Shoutouts, Ungrouped sections
+	require.Len(t, view.actionsSidebarBox.Objects, 3) // OBS, Shoutouts, Ungrouped (all collapsed)
+	require.Equal(t, "OBS", view.actionsSidebarBox.Objects[0].(*actionSidebarRow).title)
+	require.Equal(t, "1", view.actionsSidebarBox.Objects[0].(*actionSidebarRow).badge)
+	require.False(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
+	require.Equal(t, "Shoutouts", view.actionsSidebarBox.Objects[1].(*actionSidebarRow).title)
+	require.Equal(t, "2", view.actionsSidebarBox.Objects[1].(*actionSidebarRow).badge)
+	require.Equal(t, "Ungrouped", view.actionsSidebarBox.Objects[2].(*actionSidebarRow).title)
 
-	obsSection := view.actionsBox.Objects[0].(*fyne.Container)
-	obsCardsWrap := obsSection.Objects[1]
-	require.True(t, obsCardsWrap.Visible())
-
-	view.collapsedActionGroups["obs"] = true
+	view.expandedActionGroups["obs"] = true
 	view.refreshActions(cfg.Bot)
-	obsSectionCollapsed := view.actionsBox.Objects[0].(*fyne.Container)
-	require.False(t, obsSectionCollapsed.Objects[1].Visible())
+	require.Len(t, view.actionsSidebarBox.Objects, 4) // OBS + 1 child + Shoutouts + Ungrouped
+	require.True(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
+	require.False(t, view.actionsSidebarBox.Objects[1].(*actionSidebarRow).isCategory)
 
-	// 4. Ungrouped-only configs keep flat rendering.
+	// 4. Ungrouped-only configs render a single All Actions category row (collapsed by default).
+	clear(view.expandedActionGroups)
 	flatBot := config.BotAutomationConfig{
 		Actions: []config.BotActionDef{
 			{ID: "f1", Name: "Beta", Enabled: true},
@@ -2050,7 +2041,10 @@ func TestBotActionGroupsFoldingAndSelectors(t *testing.T) {
 		},
 	}
 	view.refreshActions(flatBot)
-	require.Len(t, view.actionsBox.Objects, 2)
+	require.Len(t, view.actionsSidebarBox.Objects, 1)
+	require.Equal(t, "All Actions", view.actionsSidebarBox.Objects[0].(*actionSidebarRow).title)
+	require.Equal(t, "2", view.actionsSidebarBox.Objects[0].(*actionSidebarRow).badge)
+	require.False(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
 }
 
 func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
