@@ -50,6 +50,7 @@ type BotTabView struct {
 	actionsCard          *SectionCard
 	actionsScroll        *container.Scroll
 	triggersTimersScroll *container.Scroll
+	timerMinGapEntry     *ScrollPassEntry
 	timersBox            *fyne.Container
 	voiceCmdsBox         *fyne.Container
 	queuesBox            *fyne.Container
@@ -2775,10 +2776,41 @@ func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
 	)
 	trigsCard.SetHeaderRight(addTrigBtn)
 
+	v.timerMinGapEntry = NewScrollPassEntry()
+	v.timerMinGapEntry.SetPlaceHolder("0")
+	v.timerMinGapEntry.SetText(strconv.Itoa(v.currentConfig().Bot.TimerMinGapSeconds))
+	v.timerMinGapEntry.OnChanged = func(s string) {
+		if v.initializing || v.session == nil {
+			return
+		}
+		trimmed := strings.TrimSpace(s)
+		val := 0
+		if trimmed != "" {
+			n, err := strconv.Atoi(trimmed)
+			if err != nil || n < 0 {
+				return
+			}
+			val = n
+		}
+		_ = v.session.UpdateConfig(func(c *config.Config) {
+			c.Bot.TimerMinGapSeconds = val
+			config.NormalizeBotAutomationConfig(&c.Bot)
+		})
+		if v.onConfigChanged != nil {
+			v.onConfigChanged()
+		}
+	}
+	gapSize := v.timerMinGapEntry.MinSize()
+	pacingBar := container.NewHBox(
+		widget.NewLabel("Min Gap Between Timers (sec):"),
+		container.NewGridWrap(fyne.NewSize(80, gapSize.Height), v.timerMinGapEntry),
+		container.NewThemeOverride(widget.NewLabel("Spaces eligible timers fairly (0 = off; never delays !commands)"), &subtleTextTheme{}),
+	)
+
 	timersCard := NewSectionCard(
 		"Interval Timers",
 		"Fire actions on a fixed interval (optionally requiring live stream & minimum chat lines)",
-		v.timersBox,
+		container.NewVBox(pacingBar, widget.NewSeparator(), v.timersBox),
 	)
 	timersCard.SetHeaderRight(addTimerBtn)
 
@@ -2786,7 +2818,23 @@ func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
 	return v.triggersTimersScroll
 }
 
+func formatTimerDuration(sec int) string {
+	if sec >= 60 && sec%60 == 0 {
+		return fmt.Sprintf("%d min", sec/60)
+	}
+	return fmt.Sprintf("%ds", sec)
+}
+
 func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
+	if v.timerMinGapEntry != nil {
+		wantText := strconv.Itoa(b.TimerMinGapSeconds)
+		curTrimmed := strings.TrimSpace(v.timerMinGapEntry.Text)
+		if curTrimmed != wantText && (curTrimmed != "" || b.TimerMinGapSeconds != 0) {
+			v.initializing = true
+			v.timerMinGapEntry.SetText(wantText)
+			v.initializing = false
+		}
+	}
 	if v.timersBox != nil {
 		rows := make([]fyne.CanvasObject, 0, max(1, len(b.Timers)))
 		if len(b.Timers) == 0 {
@@ -2795,18 +2843,23 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 		for i, tm := range b.Timers {
 			idx := i
 			t := tm
-			intervalLabel := fmt.Sprintf("Every %ds", t.IntervalSeconds)
-			if t.IntervalSeconds >= 60 && t.IntervalSeconds%60 == 0 {
-				mins := t.IntervalSeconds / 60
-				intervalLabel = fmt.Sprintf("Every %d min", mins)
-			}
+			intervalLabel := "Every " + formatTimerDuration(t.IntervalSeconds)
 			var timerMeta []string
 			timerMeta = append(timerMeta, intervalLabel)
+			if t.InitialDelaySeconds > 0 {
+				timerMeta = append(timerMeta, "Start after "+formatTimerDuration(t.InitialDelaySeconds))
+			}
 			if t.MinChatLines > 0 {
 				timerMeta = append(timerMeta, fmt.Sprintf("Min %d chat lines", t.MinChatLines))
 			}
 			if t.LiveOnly {
 				timerMeta = append(timerMeta, "Live stream only")
+			}
+			if t.ResetOnManualRun {
+				timerMeta = append(timerMeta, "Resets on manual run")
+			}
+			if t.IgnoreMinGap {
+				timerMeta = append(timerMeta, "Ignores min gap")
 			}
 			timerSub := strings.Join(timerMeta, " • ")
 			if actName := v.actionName(b, t.ActionID); actName != "" {
@@ -3001,10 +3054,17 @@ func (v *BotTabView) openTimerDialog(idx int) {
 	nameEntry.SetText(cur.Name)
 	intEntry := widget.NewEntry()
 	intEntry.SetText(strconv.Itoa(cur.IntervalSeconds))
+	initDelayEntry := widget.NewEntry()
+	initDelayEntry.SetPlaceHolder("0 = full interval")
+	initDelayEntry.SetText(strconv.Itoa(cur.InitialDelaySeconds))
 	linesEntry := widget.NewEntry()
 	linesEntry.SetText(strconv.Itoa(cur.MinChatLines))
 	liveChk := widget.NewCheck("Only run while stream is live", nil)
 	liveChk.SetChecked(cur.LiveOnly)
+	resetManualChk := widget.NewCheck("Reset cooldown when action runs manually", nil)
+	resetManualChk.SetChecked(cur.ResetOnManualRun)
+	ignoreGapChk := widget.NewCheck("Ignore global min gap between timers", nil)
+	ignoreGapChk.SetChecked(cur.IgnoreMinGap)
 
 	actLabels, labelToID, idToLabel := v.actionDisplayMap(cfg)
 	actSelect := widget.NewSelect(actLabels, nil)
@@ -3018,24 +3078,31 @@ func (v *BotTabView) openTimerDialog(idx int) {
 		widget.NewForm(
 			widget.NewFormItem("Name", nameEntry),
 			widget.NewFormItem("Interval (sec)", intEntry),
+			widget.NewFormItem("Initial Delay (sec)", initDelayEntry),
 			widget.NewFormItem("Min Chat Lines", linesEntry),
 			widget.NewFormItem("Action", actSelect),
 		),
 		liveChk,
+		resetManualChk,
+		ignoreGapChk,
 	)
 	dialog.ShowCustomConfirm("Timer", "Save", "Cancel", form, func(ok bool) {
 		if !ok {
 			return
 		}
 		sec, _ := strconv.Atoi(strings.TrimSpace(intEntry.Text))
+		initDelay, _ := strconv.Atoi(strings.TrimSpace(initDelayEntry.Text))
 		lines, _ := strconv.Atoi(strings.TrimSpace(linesEntry.Text))
 		cur.Name = strings.TrimSpace(nameEntry.Text)
 		if cur.Name == "" {
 			cur.Name = "Timer"
 		}
 		cur.IntervalSeconds = max(1, sec)
+		cur.InitialDelaySeconds = max(0, initDelay)
 		cur.MinChatLines = max(0, lines)
 		cur.LiveOnly = liveChk.Checked
+		cur.ResetOnManualRun = resetManualChk.Checked
+		cur.IgnoreMinGap = ignoreGapChk.Checked
 		cur.ActionID = labelToID[actSelect.Selected]
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			if editing && idx < len(b.Timers) {

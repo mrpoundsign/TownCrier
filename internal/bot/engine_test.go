@@ -233,11 +233,17 @@ func TestTimerMinChatLinesAndLiveOnly(t *testing.T) {
 	require.Equal(t, 0, fired)
 	mu.Unlock()
 
-	// Go live + 2 chat lines -> fires!
+	// Going live anchors LiveOnly timer instead of firing immediately
 	live = true
+	eng.evaluateTimers(base.Add(3 * time.Second))
+	mu.Lock()
+	require.Equal(t, 0, fired)
+	mu.Unlock()
+
+	// 2 chat lines while live + IntervalSeconds (1s) elapsed -> fires!
 	eng.OnEvent(&chat.Event{Kind: chat.EventKindMessage, Text: "line 1"})
 	eng.OnEvent(&chat.Event{Kind: chat.EventKindMessage, Text: "line 2"})
-	eng.evaluateTimers(base.Add(3 * time.Second))
+	eng.evaluateTimers(base.Add(4 * time.Second))
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()

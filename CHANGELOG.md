@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Bot Automation: Interval Timer Pacing, Initial Delay, Live Anchoring & Manual-Run Cooldown Reset**:
+  - Added a **Min Gap Between Timers (sec)** setting (`BotAutomationConfig.TimerMinGapSeconds`) in **Bot → Triggers & Timers → Interval Timers** that spaces eligible timers across fixed intervals using a fair round-robin cursor without delaying user `!commands` or event triggers.
+  - Added per-timer **Initial Delay (sec)** (`BotTimerDef.InitialDelaySeconds`), **Reset cooldown when action runs manually** (`BotTimerDef.ResetOnManualRun`, ignored by **Test Run**), **Ignore global min gap between timers** (`BotTimerDef.IgnoreMinGap`), and offline-to-live stream anchoring for `LiveOnly` timers so multiple timers do not burst on launch or when going live.
 - **OBS Chat Overlay: TikTok Live Likes, Platform Icons, User Avatars & Chatter Name Colors (#178)**:
   - Added overlay-only TikTok Live Likes tracking (`internal/app/tiktok_likes.go`) with a live room total likes counter chip (`❤️ ... Likes`) and debounced chat feed rows (`Liked the stream (×N)`), independently toggleable without writing likes to SQLite event logs or queuing TTS.
   - Added **Platform Badge** mode selection (`Text Tag`, `Platform Icon`, `Icon + Text Tag`, `Hidden`), circular **User Avatars** (inline for YouTube/TikTok and lazy TTL-cached `/api/overlay/avatar` for Twitch/Kick with monogram fallback), and **Chatter Platform Name Colors** (Twitch/Kick) across `/overlay/chat`, `/overlay/tts`, `/overlay`, and `/overlay/designer`.

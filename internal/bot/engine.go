@@ -68,6 +68,7 @@ type HostBridge struct {
 type timerState struct {
 	lastFired time.Time
 	lastLines uint64
+	firedOnce bool
 }
 
 // Engine executes TownCrier's Streamer.bot-style triggers, queues, timers, Whisper voice triggers, and OBS v5 integration.
@@ -79,14 +80,17 @@ type Engine struct {
 	obs        *obs.Client
 	httpClient *http.Client
 
-	mu             sync.Mutex
-	closed         bool
-	stopCh         chan struct{}
-	chatLines      atomic.Uint64
-	timerStates    map[string]timerState
-	lastOBSCfg     config.BotOBSConfig
-	wakeArmedUntil time.Time
-	nowFunc        func() time.Time
+	mu                sync.Mutex
+	closed            bool
+	stopCh            chan struct{}
+	chatLines         atomic.Uint64
+	timerStates       map[string]timerState
+	timerCursor       int
+	lastAnyTimerFired time.Time
+	timerWasLive      bool
+	lastOBSCfg        config.BotOBSConfig
+	wakeArmedUntil    time.Time
+	nowFunc           func() time.Time
 }
 
 // NewEngine constructs a Bot Automation Engine backed by store and bridge.
@@ -1025,6 +1029,9 @@ func (e *Engine) dispatchAction(
 	if found == nil || !found.Enabled {
 		return
 	}
+	if !isTest && strings.TrimSpace(args["timerName"]) == "" {
+		e.resetTimersForManualAction(cfg, found.ID, found.Name, e.now())
+	}
 
 	st := &execState{
 		args:     maps.Clone(args),
@@ -1068,11 +1075,29 @@ func (e *Engine) timerLoop() {
 	}
 }
 
-func (e *Engine) evaluateTimers(now time.Time) {
-	cfg := e.currentBotConfig()
-	if !cfg.Enabled || len(cfg.Timers) == 0 {
+func (e *Engine) resetTimersForManualAction(cfg config.BotAutomationConfig, actionID, actionName string, now time.Time) {
+	if len(cfg.Timers) == 0 {
 		return
 	}
+	lines := e.chatLines.Load()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, tm := range cfg.Timers {
+		if !tm.Enabled || !tm.ResetOnManualRun || tm.IntervalSeconds <= 0 {
+			continue
+		}
+		target := strings.TrimSpace(tm.ActionID)
+		if target == "" {
+			continue
+		}
+		if target == actionID || (actionName != "" && strings.EqualFold(target, actionName)) {
+			e.timerStates[tm.ID] = timerState{lastFired: now, lastLines: lines, firedOnce: true}
+		}
+	}
+}
+
+func (e *Engine) evaluateTimers(now time.Time) {
+	cfg := e.currentBotConfig()
 	live := false
 	if e.bridge.IsStreamLive != nil {
 		live = e.bridge.IsStreamLive()
@@ -1082,25 +1107,66 @@ func (e *Engine) evaluateTimers(now time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	wentLive := live && !e.timerWasLive
+	e.timerWasLive = live
+
+	if !cfg.Enabled || len(cfg.Timers) == 0 {
+		return
+	}
+
+	activeIDs := make(map[string]struct{}, len(cfg.Timers))
 	for _, tm := range cfg.Timers {
 		if !tm.Enabled || tm.IntervalSeconds <= 0 || strings.TrimSpace(tm.ActionID) == "" {
 			continue
 		}
-		st, ok := e.timerStates[tm.ID]
-		if !ok {
-			e.timerStates[tm.ID] = timerState{lastFired: now, lastLines: lines}
+		activeIDs[tm.ID] = struct{}{}
+		if _, ok := e.timerStates[tm.ID]; !ok || (wentLive && tm.LiveOnly) {
+			e.timerStates[tm.ID] = timerState{lastFired: now, lastLines: lines, firedOnce: false}
+		}
+	}
+	for id := range e.timerStates {
+		if _, ok := activeIDs[id]; !ok {
+			delete(e.timerStates, id)
+		}
+	}
+
+	minGap := time.Duration(max(0, cfg.TimerMinGapSeconds)) * time.Second
+	inGap := minGap > 0 && !e.lastAnyTimerFired.IsZero() && now.Sub(e.lastAnyTimerFired) < minGap
+	pacedFired := false
+
+	n := len(cfg.Timers)
+	start := e.timerCursor % n
+	for offset := range n {
+		idx := (start + offset) % n
+		tm := cfg.Timers[idx]
+		if !tm.Enabled || tm.IntervalSeconds <= 0 || strings.TrimSpace(tm.ActionID) == "" {
+			continue
+		}
+		if !tm.IgnoreMinGap && (inGap || pacedFired) {
 			continue
 		}
 		if tm.LiveOnly && !live {
 			continue
 		}
-		if now.Sub(st.lastFired) < time.Duration(tm.IntervalSeconds)*time.Second {
+		st := e.timerStates[tm.ID]
+		requiredWait := time.Duration(tm.IntervalSeconds) * time.Second
+		if !st.firedOnce && tm.InitialDelaySeconds > 0 {
+			requiredWait = time.Duration(tm.InitialDelaySeconds) * time.Second
+		}
+		if now.Sub(st.lastFired) < requiredWait {
 			continue
 		}
 		if tm.MinChatLines > 0 && int(lines-st.lastLines) < tm.MinChatLines {
 			continue
 		}
-		e.timerStates[tm.ID] = timerState{lastFired: now, lastLines: lines}
+		e.timerStates[tm.ID] = timerState{lastFired: now, lastLines: lines, firedOnce: true}
+		if !tm.IgnoreMinGap {
+			e.lastAnyTimerFired = now
+			e.timerCursor = (idx + 1) % n
+			if minGap > 0 {
+				pacedFired = true
+			}
+		}
 		args := map[string]string{
 			"timerName": tm.Name,
 			"chatLines": strconv.FormatUint(lines, 10),

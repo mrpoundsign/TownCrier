@@ -2937,3 +2937,69 @@ func TestBotTabView_TestRunResultsDialog(t *testing.T) {
 			strings.Contains(joined, "KarenChauDesigns")
 	}, 2*time.Second, 20*time.Millisecond)
 }
+
+func TestBotTimerPacingAndResetSettings(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.TimerMinGapSeconds = 45
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-1", Name: "Promo", Enabled: true},
+	}
+	cfg.Bot.Timers = []config.BotTimerDef{
+		{
+			ID:                  "tm-1",
+			Name:                "Discord",
+			Enabled:             true,
+			IntervalSeconds:     300,
+			InitialDelaySeconds: 90,
+			LiveOnly:            true,
+			MinChatLines:        5,
+			ResetOnManualRun:    true,
+			IgnoreMinGap:        true,
+			ActionID:            "act-1",
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("Bot Timer Pacing Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	obj := view.Build()
+	tabs, ok := obj.(*container.AppTabs)
+	require.True(t, ok)
+
+	fyne.DoAndWait(func() {
+		tabs.SelectIndex(2)
+	})
+
+	require.NotNil(t, view.timerMinGapEntry)
+	require.Equal(t, "45", view.timerMinGapEntry.Text)
+
+	var texts []string
+	findWidgetsInTree(view.timersBox, func(o fyne.CanvasObject) {
+		if lbl, ok := o.(*widget.Label); ok {
+			texts = append(texts, lbl.Text)
+		}
+	})
+	joined := strings.Join(texts, " | ")
+	require.Contains(t, joined, "Start after 90s")
+	require.Contains(t, joined, "Resets on manual run")
+	require.Contains(t, joined, "Ignores min gap")
+
+	fyne.DoAndWait(func() {
+		view.timerMinGapEntry.SetText("100")
+	})
+	require.Equal(t, 100, sess.Config().Bot.TimerMinGapSeconds)
+
+	fyne.DoAndWait(func() {
+		view.timerMinGapEntry.SetText("")
+	})
+	require.Equal(t, 0, sess.Config().Bot.TimerMinGapSeconds)
+}

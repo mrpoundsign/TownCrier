@@ -17,15 +17,16 @@ const (
 // BotAutomationConfig configures TownCrier's Streamer.bot-class automation engine:
 // triggers, commands, timed actions, Whisper voice commands, execution queues, variables, and OBS WebSocket v5.
 type BotAutomationConfig struct {
-	Enabled       bool                 `json:"enabled"`
-	Commands      []BotCommandDef      `json:"commands,omitempty"`
-	Actions       []BotActionDef       `json:"actions,omitempty"`
-	Triggers      []BotTriggerDef      `json:"triggers,omitempty"`
-	Timers        []BotTimerDef        `json:"timers,omitempty"`
-	VoiceCommands []BotVoiceCommandDef `json:"voice_commands,omitempty"`
-	Queues        []BotQueueDef        `json:"queues,omitempty"`
-	Variables     []BotVariableDef     `json:"variables,omitempty"`
-	OBS           BotOBSConfig         `json:"obs"`
+	Enabled            bool                 `json:"enabled"`
+	TimerMinGapSeconds int                  `json:"timer_min_gap_seconds,omitempty"`
+	Commands           []BotCommandDef      `json:"commands,omitempty"`
+	Actions            []BotActionDef       `json:"actions,omitempty"`
+	Triggers           []BotTriggerDef      `json:"triggers,omitempty"`
+	Timers             []BotTimerDef        `json:"timers,omitempty"`
+	VoiceCommands      []BotVoiceCommandDef `json:"voice_commands,omitempty"`
+	Queues             []BotQueueDef        `json:"queues,omitempty"`
+	Variables          []BotVariableDef     `json:"variables,omitempty"`
+	OBS                BotOBSConfig         `json:"obs"`
 }
 
 // BotVariableDef explicitly declares a Global, Session, or Per-Action bot variable with its type and default value.
@@ -76,13 +77,16 @@ type BotTriggerDef struct {
 
 // BotTimerDef runs an action periodically when interval/stream/chat-line thresholds are met.
 type BotTimerDef struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Enabled         bool   `json:"enabled"`
-	IntervalSeconds int    `json:"interval_seconds"`
-	LiveOnly        bool   `json:"live_only,omitempty"`
-	MinChatLines    int    `json:"min_chat_lines,omitempty"`
-	ActionID        string `json:"action_id"`
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Enabled             bool   `json:"enabled"`
+	IntervalSeconds     int    `json:"interval_seconds"`
+	InitialDelaySeconds int    `json:"initial_delay_seconds,omitempty"`
+	LiveOnly            bool   `json:"live_only,omitempty"`
+	MinChatLines        int    `json:"min_chat_lines,omitempty"`
+	ResetOnManualRun    bool   `json:"reset_on_manual_run,omitempty"`
+	IgnoreMinGap        bool   `json:"ignore_min_gap,omitempty"`
+	ActionID            string `json:"action_id"`
 }
 
 // BotVoiceCommandDef binds a local Whisper STT transcript match to a BotActionDef.
@@ -284,6 +288,11 @@ func NormalizeBotAutomationConfig(b *BotAutomationConfig) {
 	}
 	if !hasConcurrent {
 		b.Queues = append(b.Queues, BotQueueDef{ID: "concurrent", Name: "Concurrent (Instant)", Blocking: false, MaxPending: 128})
+	}
+	b.TimerMinGapSeconds = max(0, b.TimerMinGapSeconds)
+	for i := range b.Timers {
+		b.Timers[i].InitialDelaySeconds = max(0, b.Timers[i].InitialDelaySeconds)
+		b.Timers[i].MinChatLines = max(0, b.Timers[i].MinChatLines)
 	}
 	b.Variables = normalizeBotVariables(b.Variables, false)
 	for i := range b.Actions {
