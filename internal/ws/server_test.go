@@ -38,9 +38,11 @@ type mockController struct {
 	overlayEmotes []chat.EmoteSpan
 	customCSS     string
 	styleJSON     string
-	unifiedWidth  int
-	unifiedHeight int
-	unifiedLayout string
+	unifiedWidth   int
+	unifiedHeight  int
+	unifiedLayout  string
+	chatSummaryPos string
+	chatScrollDir  string
 }
 
 func newMockController() *mockController {
@@ -134,13 +136,19 @@ func (m *mockController) QueryOverlayChat(_ context.Context, presetID string, li
 	if presetID == "" {
 		presetID = "latest-session"
 	}
+	m.mu.Lock()
+	summaryPos := m.chatSummaryPos
+	scrollDir := m.chatScrollDir
+	m.mu.Unlock()
 	return &ChatOverlaySnapshot{
 		Preset: config.LiveLogPreset{
 			ID:          presetID,
 			Name:        "Mock Preset",
 			ShowSummary: true,
 		},
-		Scale: 125,
+		SummaryPosition: summaryPos,
+		ScrollDirection: scrollDir,
+		Scale:           125,
 		Entries: []eventlog.Entry{
 			{
 				ID:          "ev-1",
@@ -206,12 +214,14 @@ func (m *mockController) GetOverlayStyle() OverlayStyleConfig {
 		h = 1080
 	}
 	return OverlayStyleConfig{
-		CustomCSS:         m.customCSS,
-		StyleJSON:         m.styleJSON,
-		TTSPosition:       "bottom",
-		UnifiedWidth:      w,
-		UnifiedHeight:     h,
-		UnifiedLayoutJSON: m.unifiedLayout,
+		CustomCSS:           m.customCSS,
+		StyleJSON:           m.styleJSON,
+		TTSPosition:         "bottom",
+		ChatSummaryPosition: m.chatSummaryPos,
+		ChatScrollDirection: m.chatScrollDir,
+		UnifiedWidth:        w,
+		UnifiedHeight:       h,
+		UnifiedLayoutJSON:   m.unifiedLayout,
 	}
 }
 
@@ -1291,6 +1301,104 @@ func TestOverlayAvatarEndpointTikTokLikesStreamAndQueryOverrides(t *testing.T) {
 	}
 	if ev.Kind != "tiktok_likes" || ev.TikTokLikes == nil || ev.TikTokLikes.Channel != "creator" || ev.TikTokLikes.Total != 1234 {
 		t.Fatalf("unexpected tiktok_likes SSE event: %+v", ev)
+	}
+}
+
+func TestOverlayChatSummaryPositionAndScrollDirection(t *testing.T) {
+	ctrl := newMockController()
+	srv := NewServer(ctrl)
+	srv.SetFeatures(false, false, true)
+	if err := srv.Start("127.0.0.1", 0, ""); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	baseURL := "http://" + srv.Addr()
+
+	// 1. Defaults: SummaryPosition = "bottom", ScrollDirection = "up"
+	resDef, err := http.Get(baseURL + "/api/overlay/chat")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/chat default: %v", err)
+	}
+	var snapDef ChatOverlaySnapshot
+	if err := json.NewDecoder(resDef.Body).Decode(&snapDef); err != nil {
+		t.Fatalf("decode default chat snapshot: %v", err)
+	}
+	_ = resDef.Body.Close()
+	if snapDef.SummaryPosition != config.SummaryPositionBottom {
+		t.Fatalf("default SummaryPosition = %q, want %q", snapDef.SummaryPosition, config.SummaryPositionBottom)
+	}
+	if snapDef.ScrollDirection != config.ScrollDirectionUp {
+		t.Fatalf("default ScrollDirection = %q, want %q", snapDef.ScrollDirection, config.ScrollDirectionUp)
+	}
+
+	resStyleDef, err := http.Get(baseURL + "/api/overlay/style")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/style default: %v", err)
+	}
+	var styleDef OverlayStyleConfig
+	if err := json.NewDecoder(resStyleDef.Body).Decode(&styleDef); err != nil {
+		t.Fatalf("decode default style: %v", err)
+	}
+	_ = resStyleDef.Body.Close()
+	if styleDef.ChatSummaryPosition != config.SummaryPositionBottom || styleDef.ChatScrollDirection != config.ScrollDirectionUp {
+		t.Fatalf("unexpected default style metadata: summary=%q scroll=%q", styleDef.ChatSummaryPosition, styleDef.ChatScrollDirection)
+	}
+
+	// 2. Configured values propagate to both /api/overlay/chat and /api/overlay/style
+	ctrl.mu.Lock()
+	ctrl.chatSummaryPos = config.SummaryPositionTop
+	ctrl.chatScrollDir = config.ScrollDirectionDown
+	ctrl.mu.Unlock()
+
+	resCfg, err := http.Get(baseURL + "/api/overlay/chat")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/chat configured: %v", err)
+	}
+	var snapCfg ChatOverlaySnapshot
+	_ = json.NewDecoder(resCfg.Body).Decode(&snapCfg)
+	_ = resCfg.Body.Close()
+	if snapCfg.SummaryPosition != config.SummaryPositionTop || snapCfg.ScrollDirection != config.ScrollDirectionDown {
+		t.Fatalf("expected configured top/down, got summary=%q scroll=%q", snapCfg.SummaryPosition, snapCfg.ScrollDirection)
+	}
+
+	resStyleCfg, err := http.Get(baseURL + "/api/overlay/style")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/style configured: %v", err)
+	}
+	var styleCfg OverlayStyleConfig
+	_ = json.NewDecoder(resStyleCfg.Body).Decode(&styleCfg)
+	_ = resStyleCfg.Body.Close()
+	if styleCfg.ChatSummaryPosition != config.SummaryPositionTop || styleCfg.ChatScrollDirection != config.ScrollDirectionDown {
+		t.Fatalf("expected configured style metadata top/down, got summary=%q scroll=%q", styleCfg.ChatSummaryPosition, styleCfg.ChatScrollDirection)
+	}
+
+	// 3. Query overrides (?summary_pos=bottom&scroll=up and ?summary_pos=top&scroll=down)
+	resOv1, err := http.Get(baseURL + "/api/overlay/chat?summary_pos=bottom&scroll=up")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/chat?summary_pos=bottom&scroll=up: %v", err)
+	}
+	var snapOv1 ChatOverlaySnapshot
+	_ = json.NewDecoder(resOv1.Body).Decode(&snapOv1)
+	_ = resOv1.Body.Close()
+	if snapOv1.SummaryPosition != config.SummaryPositionBottom || snapOv1.ScrollDirection != config.ScrollDirectionUp {
+		t.Fatalf("expected query override bottom/up, got summary=%q scroll=%q", snapOv1.SummaryPosition, snapOv1.ScrollDirection)
+	}
+
+	ctrl.mu.Lock()
+	ctrl.chatSummaryPos = ""
+	ctrl.chatScrollDir = ""
+	ctrl.mu.Unlock()
+
+	resOv2, err := http.Get(baseURL + "/api/overlay/chat?summary_pos=top&scroll=down")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/chat?summary_pos=top&scroll=down: %v", err)
+	}
+	var snapOv2 ChatOverlaySnapshot
+	_ = json.NewDecoder(resOv2.Body).Decode(&snapOv2)
+	_ = resOv2.Body.Close()
+	if snapOv2.SummaryPosition != config.SummaryPositionTop || snapOv2.ScrollDirection != config.ScrollDirectionDown {
+		t.Fatalf("expected query override top/down, got summary=%q scroll=%q", snapOv2.SummaryPosition, snapOv2.ScrollDirection)
 	}
 }
 

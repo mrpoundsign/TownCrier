@@ -2323,6 +2323,8 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 		FadeSeconds:            config.NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds),
 		Preset:                 preset,
 		ShowSummary:            showSummary,
+		SummaryPosition:        config.NormalizeChatOverlaySummaryPosition(cfg.WebSocket.ChatOverlaySummaryPosition),
+		ScrollDirection:        config.NormalizeChatOverlayScrollDirection(cfg.WebSocket.ChatOverlayScrollDirection),
 		ShowTikTokLikesCounter: cfg.WebSocket.ChatOverlayShowTikTokLikesCounter,
 		ShowTikTokLikesFeed:    cfg.WebSocket.ChatOverlayShowTikTokLikesFeed,
 		ShowUserAvatars:        overlayStyle.ShowUserAvatars,
@@ -2355,9 +2357,11 @@ func (s *Session) GetOverlayStyle() ws.OverlayStyleConfig {
 	cfg := s.Config()
 	if cfg == nil {
 		return ws.OverlayStyleConfig{
-			TTSPosition:   "bottom",
-			UnifiedWidth:  1920,
-			UnifiedHeight: 1080,
+			TTSPosition:         "bottom",
+			ChatSummaryPosition: config.SummaryPositionBottom,
+			ChatScrollDirection: config.ScrollDirectionUp,
+			UnifiedWidth:        1920,
+			UnifiedHeight:       1080,
 		}
 	}
 	pos := strings.ToLower(strings.TrimSpace(cfg.WebSocket.TTSOverlayPosition))
@@ -2366,12 +2370,14 @@ func (s *Session) GetOverlayStyle() ws.OverlayStyleConfig {
 	}
 	uw, uh := config.NormalizeUnifiedOverlaySize(cfg.WebSocket.UnifiedOverlayWidth, cfg.WebSocket.UnifiedOverlayHeight)
 	return ws.OverlayStyleConfig{
-		CustomCSS:         cfg.WebSocket.OverlayCustomCSS,
-		StyleJSON:         cfg.WebSocket.OverlayStyleJSON,
-		TTSPosition:       pos,
-		UnifiedWidth:      uw,
-		UnifiedHeight:     uh,
-		UnifiedLayoutJSON: cfg.WebSocket.UnifiedLayoutJSON,
+		CustomCSS:           cfg.WebSocket.OverlayCustomCSS,
+		StyleJSON:           cfg.WebSocket.OverlayStyleJSON,
+		TTSPosition:         pos,
+		ChatSummaryPosition: config.NormalizeChatOverlaySummaryPosition(cfg.WebSocket.ChatOverlaySummaryPosition),
+		ChatScrollDirection: config.NormalizeChatOverlayScrollDirection(cfg.WebSocket.ChatOverlayScrollDirection),
+		UnifiedWidth:        uw,
+		UnifiedHeight:       uh,
+		UnifiedLayoutJSON:   cfg.WebSocket.UnifiedLayoutJSON,
 	}
 }
 

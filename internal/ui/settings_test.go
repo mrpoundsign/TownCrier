@@ -1277,6 +1277,28 @@ func TestSettingsView_GranularWebServerAndOverlayToggles(t *testing.T) {
 	if !sess.Config().WebSocket.ChatOverlayShowSummary {
 		t.Fatal("expected ChatOverlayShowSummary to be true after checking wsChatOverlaySummaryCheck")
 	}
+	if view.wsChatOverlaySummaryPosSelect == nil || view.wsChatOverlaySummaryPosSelect.Selected != "Bottom (Default)" {
+		t.Fatalf("expected wsChatOverlaySummaryPosSelect to default to 'Bottom (Default)', got %v", view.wsChatOverlaySummaryPosSelect)
+	}
+	view.wsChatOverlaySummaryPosSelect.SetSelected("Top")
+	if sess.Config().WebSocket.ChatOverlaySummaryPosition != config.SummaryPositionTop {
+		t.Fatalf("expected ChatOverlaySummaryPosition=%q, got %q", config.SummaryPositionTop, sess.Config().WebSocket.ChatOverlaySummaryPosition)
+	}
+	view.wsChatOverlaySummaryPosSelect.SetSelected("Bottom (Default)")
+	if sess.Config().WebSocket.ChatOverlaySummaryPosition != config.SummaryPositionBottom {
+		t.Fatalf("expected ChatOverlaySummaryPosition=%q, got %q", config.SummaryPositionBottom, sess.Config().WebSocket.ChatOverlaySummaryPosition)
+	}
+	if view.wsChatOverlayScrollDirSelect == nil || view.wsChatOverlayScrollDirSelect.Selected != "Scroll Up (Newest at Bottom)" {
+		t.Fatalf("expected wsChatOverlayScrollDirSelect to default to 'Scroll Up (Newest at Bottom)', got %v", view.wsChatOverlayScrollDirSelect)
+	}
+	view.wsChatOverlayScrollDirSelect.SetSelected("Scroll Down (Newest at Top)")
+	if sess.Config().WebSocket.ChatOverlayScrollDirection != config.ScrollDirectionDown {
+		t.Fatalf("expected ChatOverlayScrollDirection=%q, got %q", config.ScrollDirectionDown, sess.Config().WebSocket.ChatOverlayScrollDirection)
+	}
+	view.wsChatOverlayScrollDirSelect.SetSelected("Scroll Up (Newest at Bottom)")
+	if sess.Config().WebSocket.ChatOverlayScrollDirection != config.ScrollDirectionUp {
+		t.Fatalf("expected ChatOverlayScrollDirection=%q, got %q", config.ScrollDirectionUp, sess.Config().WebSocket.ChatOverlayScrollDirection)
+	}
 	if view.wsChatOverlayTikTokLikesCounterCheck == nil || view.wsChatOverlayTikTokLikesCounterCheck.Checked {
 		t.Fatal("expected wsChatOverlayTikTokLikesCounterCheck to default to unchecked (false)")
 	}

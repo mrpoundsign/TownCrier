@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **OBS Chat Overlay: Events & Likes Summary Position (Default Bottom) & Chat Scroll Direction**:
+  - Added **Events & Likes Bar** (`WebSocketConfig.ChatOverlaySummaryPosition`: `Bottom (Default)` or `Top`, plus `?summary_pos=` URL override) and **Chat Scroll Direction** (`WebSocketConfig.ChatOverlayScrollDirection`: `Scroll Up (Newest at Bottom)` or `Scroll Down (Newest at Top)`, plus `?scroll=` URL override) in **Settings → OBS & Overlays → Chat & TTS Style** across `/overlay/chat`, Unified `/overlay`, and Live Preview.
+- **Log Windows: Configurable Scroll Direction & Alerts Summary Position**:
+  - Added global **Default Chat Scroll Direction** (`Scroll Down` default or `Scroll Up` with bottom-pinned auto-tail and top-edge infinite scroll) and **Default Alerts Summary Position** (`Top` default or `Bottom`) in **Settings → General → Display & Appearance → Chat Feed Display** (`LoggingConfig.ChatScrollDirection`, `LoggingConfig.SummaryPosition`), plus per-preset overrides on **Live Log** cards (`LiveLogPreset.ScrollDirection`, `LiveLogPreset.SummaryPosition`) across Dashboard, Search History, and pop-out Live Log windows.
 - **App-Wide Microphone Mute & OBS Mic Mute Sync (`pkg/audio`, `pkg/config`, `internal/app`, `internal/ui`)**:
   - Upgraded OBS Mic Mute Sync from subtitles-only to an app-wide microphone mute (`AudioConfig.OBSMicMuteSyncEnabled` / `OBSMicMuteSyncInput`, migrating legacy `VoiceSubtitles.OBSMuteSync*` settings automatically) so muting the synced OBS source ignores the microphone across Mic Gate, Plugin `mic_activity` ducking (e.g. CrowdDJ), Live Subtitles, and Bot Voice Commands.
   - Moved **OBS Mic Mute Sync (App-Wide)** into **Settings → Audio & Devices → Input** and added manual **Mute Mic / Unmute Mic** controls in both **Audio & Devices → Input** and the main header bar so you can temporarily unmute TownCrier for testing while keeping OBS muted (automatically re-syncing on the next OBS mute/unmute event).

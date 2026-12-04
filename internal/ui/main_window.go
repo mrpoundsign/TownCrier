@@ -343,12 +343,14 @@ func (mw *MainWindow) startStartupSchemaRegressionCheck() {
 		}
 		if mw.chatLogsTab != nil {
 			mw.chatLogsTab.SyncFromConfig()
+			mw.chatLogsTab.ApplyLogLayout()
 			if dbRestored {
 				mw.chatLogsTab.RefreshQuery()
 			}
 		}
 		if mw.dashboardTab != nil {
 			mw.dashboardTab.ApplyChatScale()
+			mw.dashboardTab.ApplyLogLayout()
 			mw.dashboardTab.SyncLiveLogPreset()
 			if dbRestored {
 				mw.dashboardTab.RefreshLogs()
@@ -615,6 +617,19 @@ func (mw *MainWindow) initViews() {
 			mw.dashboardTab.ApplyChatScale()
 		}
 	})
+	mw.settingsTab.SetLogLayoutChangedHandler(func() {
+		if mw.chatLogsTab != nil {
+			mw.chatLogsTab.ApplyLogLayout()
+		}
+		if mw.dashboardTab != nil {
+			mw.dashboardTab.ApplyLogLayout()
+		}
+	})
+	mw.chatLogsTab.SetOnLogLayoutChanged(func() {
+		if mw.dashboardTab != nil {
+			mw.dashboardTab.ApplyLogLayout()
+		}
+	})
 	DefaultEmoteCache().SetAnimationEnabled(cfg.Logging.AnimateEmotes)
 	mw.settingsTab.SetAnimateEmotesChangedHandler(func(enabled bool) {
 		DefaultEmoteCache().SetAnimationEnabled(enabled)
@@ -661,12 +676,14 @@ func (mw *MainWindow) initViews() {
 		}
 		if mw.chatLogsTab != nil {
 			mw.chatLogsTab.SyncFromConfig()
+			mw.chatLogsTab.ApplyLogLayout()
 			if dbRestored {
 				mw.chatLogsTab.RefreshQuery()
 			}
 		}
 		if mw.dashboardTab != nil {
 			mw.dashboardTab.ApplyChatScale()
+			mw.dashboardTab.ApplyLogLayout()
 			mw.dashboardTab.SyncLiveLogPreset()
 			if dbRestored {
 				mw.dashboardTab.RefreshLogs()

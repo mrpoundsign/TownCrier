@@ -572,6 +572,14 @@ func (v *DashboardView) ApplyChatScale() {
 	v.logView.ApplyChatScale()
 }
 
+// ApplyLogLayout updates the embedded live log's scroll direction and summary banner position.
+func (v *DashboardView) ApplyLogLayout() {
+	if v == nil || v.logView == nil {
+		return
+	}
+	v.logView.ApplyLogLayout()
+}
+
 // SyncLiveLogPreset reapplies the active default Live Log preset settings to the embedded dashboard log view.
 func (v *DashboardView) SyncLiveLogPreset() {
 	v.mu.Lock()

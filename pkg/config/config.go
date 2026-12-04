@@ -342,12 +342,14 @@ type WebSocketConfig struct {
 	Enabled                 bool                          `json:"enabled"`                             // External Control API & Elgato Stream Deck (/ws, /api/*)
 	TTSOverlayEnabled       bool                          `json:"tts_overlay_enabled,omitempty"`       // OBS "Now Speaking" Caption Overlay (/overlay/tts)
 	TTSOverlayPosition      string                        `json:"tts_overlay_position,omitempty"`      // "bottom" (default) or "top"
-	ChatOverlayEnabled                bool `json:"chat_overlay_enabled,omitempty"`                  // OBS Live Chat & Alerts Overlay (/overlay/chat)
+	ChatOverlayEnabled                bool   `json:"chat_overlay_enabled,omitempty"`                  // OBS Live Chat & Alerts Overlay (/overlay/chat)
 	ChatOverlayPresetID               string `json:"chat_overlay_preset_id,omitempty"`              // Selected LiveLogPreset ID for /overlay/chat
-	ChatOverlayShowSummary            bool `json:"chat_overlay_show_summary,omitempty"`             // Whether /overlay/chat displays the Events Summary banner
-	ChatOverlayShowTikTokLikesCounter bool `json:"chat_overlay_show_tiktok_likes_counter,omitempty"` // Whether /overlay/chat displays the live TikTok total likes counter
-	ChatOverlayShowTikTokLikesFeed    bool `json:"chat_overlay_show_tiktok_likes_feed,omitempty"`    // Whether /overlay/chat displays debounced TikTok like feed rows
-	ChatOverlayFadeSeconds            int  `json:"chat_overlay_fade_seconds,omitempty"`             // Auto-fade chat overlay rows after N seconds (0 = never fade)
+	ChatOverlayShowSummary            bool   `json:"chat_overlay_show_summary,omitempty"`             // Whether /overlay/chat displays the Events Summary banner
+	ChatOverlaySummaryPosition        string `json:"chat_overlay_summary_position,omitempty"`         // "bottom" (default) or "top"
+	ChatOverlayScrollDirection        string `json:"chat_overlay_scroll_direction,omitempty"`         // "up" (default, newest at bottom) or "down" (newest at top)
+	ChatOverlayShowTikTokLikesCounter bool   `json:"chat_overlay_show_tiktok_likes_counter,omitempty"` // Whether /overlay/chat displays the live TikTok total likes counter
+	ChatOverlayShowTikTokLikesFeed    bool   `json:"chat_overlay_show_tiktok_likes_feed,omitempty"`    // Whether /overlay/chat displays debounced TikTok like feed rows
+	ChatOverlayFadeSeconds            int    `json:"chat_overlay_fade_seconds,omitempty"`             // Auto-fade chat overlay rows after N seconds (0 = never fade)
 	SubtitlesOverlayEnabled bool                          `json:"subtitles_overlay_enabled,omitempty"` // OBS Multi-Language Voice Subtitles Overlay (/overlay/subtitles)
 	UnifiedOverlayWidth     int                           `json:"unified_overlay_width,omitempty"`     // Unified OBS Canvas Overlay width (default 1920)
 	UnifiedOverlayHeight    int                           `json:"unified_overlay_height,omitempty"`    // Unified OBS Canvas Overlay height (default 1080)
@@ -383,6 +385,14 @@ func NormalizeUnifiedOverlaySize(w, h int) (int, int) {
 	return w, h
 }
 
+const (
+	SummaryPositionTop    = "top"
+	SummaryPositionBottom = "bottom"
+
+	ScrollDirectionUp   = "up"
+	ScrollDirectionDown = "down"
+)
+
 // NormalizeChatOverlayFadeSeconds clamps the OBS chat overlay auto-fade duration to 0..3600 seconds (0 = never fade).
 func NormalizeChatOverlayFadeSeconds(sec int) int {
 	if sec <= 0 {
@@ -392,6 +402,62 @@ func NormalizeChatOverlayFadeSeconds(sec int) int {
 		return 3600
 	}
 	return sec
+}
+
+// NormalizeChatOverlaySummaryPosition returns "top" or "bottom" (default) for the OBS Chat Overlay summary/likes bar.
+func NormalizeChatOverlaySummaryPosition(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), SummaryPositionTop) {
+		return SummaryPositionTop
+	}
+	return SummaryPositionBottom
+}
+
+// NormalizeChatOverlayScrollDirection returns "down" or "up" (default) for the OBS Chat Overlay message scroll direction.
+func NormalizeChatOverlayScrollDirection(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), ScrollDirectionDown) {
+		return ScrollDirectionDown
+	}
+	return ScrollDirectionUp
+}
+
+// NormalizeLogScrollDirection returns "up" or "down" (default, newest at top) for Log Windows.
+func NormalizeLogScrollDirection(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), ScrollDirectionUp) {
+		return ScrollDirectionUp
+	}
+	return ScrollDirectionDown
+}
+
+// NormalizeLogSummaryPosition returns "bottom" or "top" (default) for Log Windows' Alerts Summary bar.
+func NormalizeLogSummaryPosition(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), SummaryPositionBottom) {
+		return SummaryPositionBottom
+	}
+	return SummaryPositionTop
+}
+
+// NormalizePresetScrollDirection returns "up", "down", or "" (inherit global default) for a LiveLogPreset.
+func NormalizePresetScrollDirection(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ScrollDirectionUp:
+		return ScrollDirectionUp
+	case ScrollDirectionDown:
+		return ScrollDirectionDown
+	default:
+		return ""
+	}
+}
+
+// NormalizePresetSummaryPosition returns "top", "bottom", or "" (inherit global default) for a LiveLogPreset.
+func NormalizePresetSummaryPosition(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case SummaryPositionTop:
+		return SummaryPositionTop
+	case SummaryPositionBottom:
+		return SummaryPositionBottom
+	default:
+		return ""
+	}
 }
 
 // AnyEnabled reports whether any local HTTP/WebSocket feature (Control API, TTS Overlay, Chat Overlay, or Subtitles Overlay) is enabled.
@@ -871,6 +937,8 @@ type LoggingConfig struct {
 	ChatRetentionDays          int             `json:"chat_retention_days"`
 	EventRetentionDays         int             `json:"event_retention_days"`
 	ChatScale                  int             `json:"chat_scale,omitempty"`
+	ChatScrollDirection        string          `json:"chat_scroll_direction,omitempty"` // "down" (default, newest at top) or "up" (newest at bottom)
+	SummaryPosition            string          `json:"summary_position,omitempty"`      // "top" (default) or "bottom"
 	AnimateEmotes              bool            `json:"animate_emotes"`
 	SessionResumeWindowMinutes int             `json:"session_resume_window_minutes,omitempty"`
 	LiveLogs                   []LiveLogPreset `json:"live_logs,omitempty"`
@@ -878,17 +946,19 @@ type LoggingConfig struct {
 
 // LiveLogPreset represents a saved Live Log filter card that can be opened as a zero-chrome pop-out window.
 type LiveLogPreset struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	SessionMode string `json:"session_mode"` // "latest" or "all"
-	HideBots    bool   `json:"hide_bots"`
-	ShowSummary bool   `json:"show_summary"`
-	Platform    string `json:"platform,omitempty"`
-	EventType   string `json:"event_type,omitempty"`
-	Outcome     string `json:"outcome,omitempty"`
-	UserQuery   string `json:"user_query,omitempty"`
-	TextQuery   string `json:"text_query,omitempty"`
-	ChatScale   int    `json:"chat_scale,omitempty"` // 0 = inherit LoggingConfig.ChatScale, or 50..300
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	SessionMode     string `json:"session_mode"` // "latest" or "all"
+	HideBots        bool   `json:"hide_bots"`
+	ShowSummary     bool   `json:"show_summary"`
+	Platform        string `json:"platform,omitempty"`
+	EventType       string `json:"event_type,omitempty"`
+	Outcome         string `json:"outcome,omitempty"`
+	UserQuery       string `json:"user_query,omitempty"`
+	TextQuery       string `json:"text_query,omitempty"`
+	ChatScale       int    `json:"chat_scale,omitempty"`        // 0 = inherit LoggingConfig.ChatScale, or 50..300
+	ScrollDirection string `json:"scroll_direction,omitempty"` // "" = inherit LoggingConfig.ChatScrollDirection, "up", or "down"
+	SummaryPosition string `json:"summary_position,omitempty"` // "" = inherit LoggingConfig.SummaryPosition, "top", or "bottom"
 }
 
 // DefaultLiveLogPresets returns the two default saved Live Log cards: "Latest Session" and "All Events".
@@ -2656,6 +2726,12 @@ func migrate(cfg *Config) error {
 		cfg.WebSocket.Port = DefaultWebSocketPort
 	}
 	cfg.WebSocket.ChatOverlayFadeSeconds = NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds)
+	if strings.TrimSpace(cfg.WebSocket.ChatOverlaySummaryPosition) != "" {
+		cfg.WebSocket.ChatOverlaySummaryPosition = NormalizeChatOverlaySummaryPosition(cfg.WebSocket.ChatOverlaySummaryPosition)
+	}
+	if strings.TrimSpace(cfg.WebSocket.ChatOverlayScrollDirection) != "" {
+		cfg.WebSocket.ChatOverlayScrollDirection = NormalizeChatOverlayScrollDirection(cfg.WebSocket.ChatOverlayScrollDirection)
+	}
 
 	if strings.TrimSpace(cfg.UIScale) == "" {
 		cfg.UIScale = "1.0"
@@ -2678,6 +2754,12 @@ func migrate(cfg *Config) error {
 	case cfg.Logging.ChatScale > 300:
 		cfg.Logging.ChatScale = 300
 	}
+	if strings.TrimSpace(cfg.Logging.ChatScrollDirection) != "" {
+		cfg.Logging.ChatScrollDirection = NormalizeLogScrollDirection(cfg.Logging.ChatScrollDirection)
+	}
+	if strings.TrimSpace(cfg.Logging.SummaryPosition) != "" {
+		cfg.Logging.SummaryPosition = NormalizeLogSummaryPosition(cfg.Logging.SummaryPosition)
+	}
 	if len(cfg.Logging.LiveLogs) == 0 {
 		cfg.Logging.LiveLogs = DefaultLiveLogPresets()
 	}
@@ -2691,6 +2773,8 @@ func migrate(cfg *Config) error {
 		case sc > 300:
 			cfg.Logging.LiveLogs[i].ChatScale = 300
 		}
+		cfg.Logging.LiveLogs[i].ScrollDirection = NormalizePresetScrollDirection(cfg.Logging.LiveLogs[i].ScrollDirection)
+		cfg.Logging.LiveLogs[i].SummaryPosition = NormalizePresetSummaryPosition(cfg.Logging.LiveLogs[i].SummaryPosition)
 	}
 
 	// Normalize viewer keys and populate multi-platform Accounts slice

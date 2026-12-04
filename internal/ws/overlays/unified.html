@@ -185,6 +185,15 @@
     gap: 6px;
     overflow: hidden;
   }
+  #widgetChat.summary-bottom .feed {
+    order: 1;
+  }
+  #widgetChat.summary-bottom .summary-bar {
+    order: 2;
+  }
+  #widgetChat .feed.scroll-down {
+    justify-content: flex-start;
+  }
   #widgetChat .msg {
     background: var(--bg-row);
     border: 1px solid var(--border-row);
@@ -567,6 +576,8 @@
   const chatFadeRaw = params.get('fade');
   const hasChatFadeOverride = chatFadeRaw !== null && chatFadeRaw.trim() !== '';
   const chatFadeOverrideSec = hasChatFadeOverride ? Math.max(0, parseInt(chatFadeRaw, 10) || 0) : 0;
+  const chatSummaryPosParam = (params.get('summary_pos') || '').trim().toLowerCase();
+  const chatScrollParam = (params.get('scroll') || '').trim().toLowerCase();
   const qSuffix = token ? ('?token=' + encodeURIComponent(token)) : '';
 
   const defaultLayout = {
@@ -846,12 +857,42 @@
   let chatSessionID = 0;
   let chatSessionMode = 'latest';
   let showChatSummary = false;
+  let chatSummaryPosition = 'bottom';
+  let chatScrollDirection = 'up';
   let showTikTokLikesCounter = false;
   let showUserAvatars = false;
   let tiktokLikesTotal = 0;
   let chatLikesPulseTimer = null;
   let chatSummaryState = {};
   const chatFadeTimers = new Set();
+
+  function applyChatWidgetLayout(pos, dir) {
+    let resolvedPos = String(pos || '').trim().toLowerCase() === 'top' ? 'top' : 'bottom';
+    if (chatSummaryPosParam === 'top' || chatSummaryPosParam === 'bottom') {
+      resolvedPos = chatSummaryPosParam;
+    }
+    let resolvedDir = String(dir || '').trim().toLowerCase() === 'down' ? 'down' : 'up';
+    if (chatScrollParam === 'up' || chatScrollParam === 'down') {
+      resolvedDir = chatScrollParam;
+    }
+    chatSummaryPosition = resolvedPos;
+    chatScrollDirection = resolvedDir;
+    if (widgetChat) {
+      widgetChat.classList.toggle('summary-bottom', chatSummaryPosition === 'bottom');
+    }
+    if (chatFeed) {
+      chatFeed.classList.toggle('scroll-down', chatScrollDirection === 'down');
+    }
+  }
+
+  function buildChatQuery() {
+    const q = new URLSearchParams();
+    q.set('limit', '25');
+    if (chatSummaryPosParam) q.set('summary_pos', chatSummaryPosParam);
+    if (chatScrollParam) q.set('scroll', chatScrollParam);
+    if (token) q.set('token', token);
+    return q.toString();
+  }
 
   function renderChatSummary(s, pulseLikes) {
     if (!chatSummaryBar) return;
@@ -988,19 +1029,27 @@
         }, 350);
       }, remMs);
     }
-    chatFeed.appendChild(div);
-    while (chatFeed.children.length > 25) {
-      chatFeed.removeChild(chatFeed.firstChild);
+    if (chatScrollDirection === 'down') {
+      chatFeed.insertBefore(div, chatFeed.firstChild);
+      while (chatFeed.children.length > 25) {
+        chatFeed.removeChild(chatFeed.lastChild);
+      }
+    } else {
+      chatFeed.appendChild(div);
+      while (chatFeed.children.length > 25) {
+        chatFeed.removeChild(chatFeed.firstChild);
+      }
     }
   }
   function loadChatSnapshot() {
-    fetch(cacheBust('/api/overlay/chat?limit=25' + (token ? '&token=' + encodeURIComponent(token) : '')), { cache: 'no-store' })
+    fetch(cacheBust('/api/overlay/chat?' + buildChatQuery()), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
         chatSessionMode = ((snap.preset && snap.preset.session_mode) || 'latest').toLowerCase();
         chatSessionID = Number(snap.session_id || 0);
         chatFadeSec = hasChatFadeOverride ? chatFadeOverrideSec : Math.max(0, parseInt(snap.fade_seconds || '0', 10) || 0);
         showChatSummary = !!(snap.show_summary || (snap.preset && snap.preset.show_summary));
+        applyChatWidgetLayout(snap.summary_position, snap.scroll_direction);
         showTikTokLikesCounter = !!snap.show_tiktok_likes_counter;
         showUserAvatars = !!snap.show_user_avatars;
         tiktokLikesTotal = Math.max(0, Number(snap.tiktok_likes_total || 0));
@@ -1013,7 +1062,7 @@
   }
   function refreshChatSummaryOnly() {
     if (!showChatSummary) return;
-    fetch(cacheBust('/api/overlay/chat?limit=25' + (token ? '&token=' + encodeURIComponent(token) : '')), { cache: 'no-store' })
+    fetch(cacheBust('/api/overlay/chat?' + buildChatQuery()), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
         showChatSummary = !!(snap.show_summary || (snap.preset && snap.preset.show_summary));
@@ -1031,7 +1080,7 @@
       chatReconnectTimer = null;
     }
     chatConnected = true;
-    const es = new EventSource('/api/overlay/stream?limit=25' + (token ? '&token=' + encodeURIComponent(token) : ''));
+    const es = new EventSource('/api/overlay/stream?' + buildChatQuery());
     chatES = es;
     es.onopen = function() {
       if (chatDisconnected) {
@@ -1674,6 +1723,7 @@
     }
 
     if (data && data.chat_enabled) {
+      applyChatWidgetLayout(data.chat_summary_position, data.chat_scroll_direction);
       showChatSummary = true;
       showTikTokLikesCounter = true;
       tiktokLikesTotal = 12450;
@@ -1693,6 +1743,9 @@
         '<div class="msg"><span class="status">🗣️</span>' + iconTt + '<span class="plat tiktok">tiktok</span>' + mkAv('S', '#00F2FE') + '<span class="user tiktok">SoraLive:</span><span class="text">Dropping by from TikTok Live — loving the vibe!</span></div>',
         '<div class="msg like"><span class="status">❤️</span>' + iconTt + '<span class="plat tiktok">tiktok</span>' + mkAv('M', '#00F2FE') + '<span class="user tiktok">MinaChan</span><span class="text">Liked the stream (×15)</span></div>'
       ];
+      if (chatScrollDirection === 'down') {
+        rows.reverse();
+      }
       chatFeed.innerHTML = rows.join('');
     } else {
       showChatSummary = false;
@@ -1799,6 +1852,7 @@
         const showTTS = applySlot(slotTTS, widgetTTS, layout.tts, !!data.tts_enabled, 1);
         const showChat = applySlot(slotChat, widgetChat, layout.chat, !!data.chat_enabled, 2);
         const showSub = applySlot(slotSubtitles, widgetSubtitles, layout.subtitles, !!data.subtitles_enabled, 3);
+        applyChatWidgetLayout(data.chat_summary_position, data.chat_scroll_direction);
         if (isPreview) {
           renderPreviewDummyData(data);
         } else {

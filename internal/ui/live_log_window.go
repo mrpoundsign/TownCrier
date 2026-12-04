@@ -162,6 +162,20 @@ func (v *LogsView) refreshLiveLogCards() {
 		} else {
 			pills = append(pills, NewBadgePill("Default Scale", badgeSlate))
 		}
+		if normDir := config.NormalizePresetScrollDirection(p.ScrollDirection); normDir != "" {
+			if normDir == config.ScrollDirectionUp {
+				pills = append(pills, NewBadgePill("Scroll Up", badgeSlate))
+			} else {
+				pills = append(pills, NewBadgePill("Scroll Down", badgeSlate))
+			}
+		}
+		if normPos := config.NormalizePresetSummaryPosition(p.SummaryPosition); normPos != "" {
+			if normPos == config.SummaryPositionBottom {
+				pills = append(pills, NewBadgePill("Summary: Bottom", badgeSlate))
+			} else {
+				pills = append(pills, NewBadgePill("Summary: Top", badgeSlate))
+			}
+		}
 		pillsRow := container.NewHBox(pills...)
 
 		btnGap1 := canvas.NewRectangle(color.Transparent)
@@ -335,15 +349,20 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 	listScroll := newPanelVScroll(v.listBox)
 	v.listScroll = listScroll
 	listScroll.OnScrolled = func(pos fyne.Position) {
+		away := v.isScrolledAwayFromLive(pos)
 		v.mu.Lock()
-		v.scrolledFromTop = pos.Y > 40
+		v.scrolledFromTop = away
 		v.mu.Unlock()
 		v.updateVisibleEmotes()
 		v.maybeLoadMoreOnScroll(pos)
 	}
 
+	v.summaryTopSlot = container.NewStack()
+	v.summaryBottomSlot = container.NewStack()
+	v.placeSummaryBanner()
+
 	topItems := []fyne.CanvasObject{
-		v.summaryTotalsContainer,
+		v.summaryTopSlot,
 		v.heldQueueContainer,
 		v.buildTableHeader(),
 	}
@@ -351,7 +370,7 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 
 	mainLayout := container.NewBorder(
 		topSection,
-		nil,
+		v.summaryBottomSlot,
 		nil,
 		nil,
 		newResizeNotifyContainer(listScroll, v.updateVisibleEmotes),
@@ -410,7 +429,11 @@ func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
 	v.hideBots = preset.HideBots
 	v.showSummary = preset.ShowSummary
 	v.presetChatScale = preset.ChatScale
+	v.presetScrollDir = config.NormalizePresetScrollDirection(preset.ScrollDirection)
+	v.presetSummaryPos = config.NormalizePresetSummaryPosition(preset.SummaryPosition)
 	v.liveTail = true
+	v.scrolledFromTop = false
+	v.pendingScrollToLive = true
 	v.currentPage = 0
 	clearedRows := make([]*cachedLogRow, 0, len(v.rowCache))
 	for _, r := range v.rowCache {
@@ -435,6 +458,7 @@ func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
 		uiRenderMu.Unlock()
 	}
 
+	v.placeSummaryBanner()
 	v.initializing = false
 	v.RefreshQuery()
 }
@@ -553,6 +577,23 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	customScaleBox := container.NewBorder(nil, nil, nil, widget.NewLabel("%"), customScaleEntry)
 
 	var scaleSel *widget.Select
+	var scrollDirSel *widget.Select
+	var summaryPosSel *widget.Select
+
+	defaultScrollDir := v.defaultLogScrollDirection()
+	scrollDefaultOpt := "Default (Scroll Down)"
+	if defaultScrollDir == config.ScrollDirectionUp {
+		scrollDefaultOpt = "Default (Scroll Up)"
+	}
+	scrollDirOpts := []string{scrollDefaultOpt, "Scroll Down (Newest at Top)", "Scroll Up (Newest at Bottom)"}
+
+	defaultSummaryPos := v.defaultLogSummaryPosition()
+	summaryDefaultOpt := "Default (Top)"
+	if defaultSummaryPos == config.SummaryPositionBottom {
+		summaryDefaultOpt = "Default (Bottom)"
+	}
+	summaryPosOpts := []string{summaryDefaultOpt, "Top", "Bottom"}
+
 	buildDraft := func(clampCustom bool) (config.LiveLogPreset, bool) {
 		draft := preset
 		draft.Name = strings.TrimSpace(nameEntry.Text)
@@ -571,6 +612,23 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		draft.Outcome = statusSel.Selected
 		draft.UserQuery = strings.TrimSpace(userEntry.Text)
 		draft.TextQuery = strings.TrimSpace(msgEntry.Text)
+
+		switch scrollDirSel.Selected {
+		case "Scroll Up (Newest at Bottom)":
+			draft.ScrollDirection = config.ScrollDirectionUp
+		case "Scroll Down (Newest at Top)":
+			draft.ScrollDirection = config.ScrollDirectionDown
+		default:
+			draft.ScrollDirection = ""
+		}
+		switch summaryPosSel.Selected {
+		case "Top":
+			draft.SummaryPosition = config.SummaryPositionTop
+		case "Bottom":
+			draft.SummaryPosition = config.SummaryPositionBottom
+		default:
+			draft.SummaryPosition = ""
+		}
 
 		pct, isCustom, isInherit := ParseChatScaleLabel(scaleSel.Selected)
 		switch {
@@ -619,6 +677,30 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		customScaleBox.Hide()
 	}
 
+	scrollDirSel = widget.NewSelect(scrollDirOpts, func(_ string) {
+		triggerLivePreview(false)
+	})
+	switch config.NormalizePresetScrollDirection(preset.ScrollDirection) {
+	case config.ScrollDirectionUp:
+		scrollDirSel.SetSelected("Scroll Up (Newest at Bottom)")
+	case config.ScrollDirectionDown:
+		scrollDirSel.SetSelected("Scroll Down (Newest at Top)")
+	default:
+		scrollDirSel.SetSelected(scrollDefaultOpt)
+	}
+
+	summaryPosSel = widget.NewSelect(summaryPosOpts, func(_ string) {
+		triggerLivePreview(false)
+	})
+	switch config.NormalizePresetSummaryPosition(preset.SummaryPosition) {
+	case config.SummaryPositionTop:
+		summaryPosSel.SetSelected("Top")
+	case config.SummaryPositionBottom:
+		summaryPosSel.SetSelected("Bottom")
+	default:
+		summaryPosSel.SetSelected(summaryDefaultOpt)
+	}
+
 	customScaleEntry.OnChanged = func(_ string) {
 		triggerLivePreview(false)
 	}
@@ -657,6 +739,11 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		container.NewBorder(nil, nil, newFilterFieldLabel("Status:"), nil, newBorderedControl(statusSel)),
 	)
 
+	layoutRow := container.NewGridWithColumns(2,
+		container.NewBorder(nil, nil, newFilterFieldLabel("Scroll:"), nil, newBorderedControl(scrollDirSel)),
+		container.NewBorder(nil, nil, newFilterFieldLabel("Summary:"), nil, newBorderedControl(summaryPosSel)),
+	)
+
 	searchRow := container.NewGridWithColumns(2,
 		container.NewBorder(nil, nil, newFilterFieldLabel("User / ID:"), nil, userEntry),
 		container.NewBorder(nil, nil, newFilterFieldLabel("Message:"), nil, msgEntry),
@@ -667,6 +754,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		togglesRow,
 		widget.NewSeparator(),
 		midRow,
+		layoutRow,
 		searchRow,
 	)
 	formWrap := container.NewPadded(formBox)
@@ -681,6 +769,6 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		finalDraft, _ := buildDraft(true)
 		v.saveLiveLogPreset(finalDraft)
 	}, v.window)
-	d.Resize(fyne.NewSize(680, 320))
+	d.Resize(fyne.NewSize(680, 360))
 	d.Show()
 }

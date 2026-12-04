@@ -119,9 +119,10 @@ type LogsView struct {
 	zeroChrome        bool
 	dashboardMode     bool
 	loadingMore       bool
-	loadedOlderChunks bool
-	scrolledFromTop   bool
-	activeSpeakingID  string
+	loadedOlderChunks   bool
+	scrolledFromTop     bool
+	pendingScrollToLive bool
+	activeSpeakingID    string
 	hideBots          bool
 	showSummary       bool
 	fromDate          *time.Time
@@ -157,6 +158,8 @@ type LogsView struct {
 	chatScaleSel         *widget.Select
 	chatScaleCustomEntry *widget.Entry
 	chatScaleCustomBox   *fyne.Container
+	chatScrollDirSel     *widget.Select
+	summaryPosSel        *widget.Select
 	animateEmotesCheck   *widget.Check
 	pruneBtn             *widget.Button
 	storageStatsRow      *fyne.Container
@@ -164,6 +167,8 @@ type LogsView struct {
 	disabledBanner       *fyne.Container
 
 	presetChatScale          int
+	presetScrollDir          string
+	presetSummaryPos         string
 	chatPanelThemeOverride   *container.ThemeOverride
 	tableHeaderThemeOverride *container.ThemeOverride
 
@@ -178,6 +183,8 @@ type LogsView struct {
 	summaryTotalsLabel     *widget.Label
 	summaryTotalsItemsBox  *fyne.Container
 	summaryTotalsContainer *fyne.Container
+	summaryTopSlot         *fyne.Container
+	summaryBottomSlot      *fyne.Container
 
 	heldQueueContainer *fyne.Container
 	heldQueueHeaderLbl *widget.Label
@@ -212,6 +219,7 @@ type LogsView struct {
 	onStatus               func(msg string)
 	onAssignVoice          func(platform, username string)
 	onChatScaleChanged     func(pct int)
+	onLogLayoutChanged     func()
 	onAnimateEmotesChanged func(enabled bool)
 	onLiveLogsChanged      func()
 }
@@ -401,6 +409,11 @@ func (v *LogsView) SetOnChatScaleChanged(fn func(pct int)) {
 	v.onChatScaleChanged = fn
 }
 
+// SetOnLogLayoutChanged sets the callback invoked when the default log scroll direction or summary position is updated.
+func (v *LogsView) SetOnLogLayoutChanged(fn func()) {
+	v.onLogLayoutChanged = fn
+}
+
 // SetOnAnimateEmotesChanged sets the callback invoked when the Animate Emotes setting is toggled.
 func (v *LogsView) SetOnAnimateEmotesChanged(fn func(enabled bool)) {
 	v.onAnimateEmotesChanged = fn
@@ -437,6 +450,171 @@ func (v *LogsView) effectiveChatScalePct() int {
 
 func (v *LogsView) chatScaleFactor() float32 {
 	return float32(v.effectiveChatScalePct()) / 100.0
+}
+
+var (
+	logScrollDirOptions = []string{"Scroll Down (Newest at Top)", "Scroll Up (Newest at Bottom)"}
+	logSummaryPosOptions = []string{"Top (Default)", "Bottom"}
+)
+
+func formatLogScrollDirOption(dir string) string {
+	if config.NormalizeLogScrollDirection(dir) == config.ScrollDirectionUp {
+		return "Scroll Up (Newest at Bottom)"
+	}
+	return "Scroll Down (Newest at Top)"
+}
+
+func parseLogScrollDirOption(label string) string {
+	if strings.Contains(strings.ToLower(label), "up") {
+		return config.ScrollDirectionUp
+	}
+	return config.ScrollDirectionDown
+}
+
+func formatLogSummaryPosOption(pos string) string {
+	if config.NormalizeLogSummaryPosition(pos) == config.SummaryPositionBottom {
+		return "Bottom"
+	}
+	return "Top (Default)"
+}
+
+func parseLogSummaryPosOption(label string) string {
+	if strings.EqualFold(strings.TrimSpace(label), "Bottom") {
+		return config.SummaryPositionBottom
+	}
+	return config.SummaryPositionTop
+}
+
+func (v *LogsView) defaultLogScrollDirection() string {
+	if v != nil && v.session != nil && v.session.Config() != nil {
+		return config.NormalizeLogScrollDirection(v.session.Config().Logging.ChatScrollDirection)
+	}
+	return config.ScrollDirectionDown
+}
+
+func (v *LogsView) effectiveScrollDirection() string {
+	if v == nil {
+		return config.ScrollDirectionDown
+	}
+	v.mu.Lock()
+	pDir := v.presetScrollDir
+	v.mu.Unlock()
+	if norm := config.NormalizePresetScrollDirection(pDir); norm != "" {
+		return norm
+	}
+	return v.defaultLogScrollDirection()
+}
+
+func (v *LogsView) isScrollUp() bool {
+	return v.effectiveScrollDirection() == config.ScrollDirectionUp
+}
+
+func (v *LogsView) defaultLogSummaryPosition() string {
+	if v != nil && v.session != nil && v.session.Config() != nil {
+		return config.NormalizeLogSummaryPosition(v.session.Config().Logging.SummaryPosition)
+	}
+	return config.SummaryPositionTop
+}
+
+func (v *LogsView) effectiveSummaryPosition() string {
+	if v == nil {
+		return config.SummaryPositionTop
+	}
+	v.mu.Lock()
+	pPos := v.presetSummaryPos
+	v.mu.Unlock()
+	if norm := config.NormalizePresetSummaryPosition(pPos); norm != "" {
+		return norm
+	}
+	return v.defaultLogSummaryPosition()
+}
+
+func (v *LogsView) placeSummaryBannerLocked() {
+	if v == nil || v.summaryTotalsContainer == nil {
+		return
+	}
+	pos := v.effectiveSummaryPosition()
+	syncSlot := func(slot *fyne.Container, wantVisible bool) {
+		if slot == nil {
+			return
+		}
+		if wantVisible {
+			if len(slot.Objects) == 1 && slot.Objects[0] == v.summaryTotalsContainer {
+				return
+			}
+			slot.Objects = []fyne.CanvasObject{v.summaryTotalsContainer}
+			slot.Refresh()
+		} else if len(slot.Objects) > 0 {
+			slot.Objects = nil
+			slot.Refresh()
+		}
+	}
+	syncSlot(v.summaryTopSlot, pos == config.SummaryPositionTop)
+	syncSlot(v.summaryBottomSlot, pos == config.SummaryPositionBottom)
+}
+
+func (v *LogsView) placeSummaryBanner() {
+	uiRenderMu.Lock()
+	v.placeSummaryBannerLocked()
+	uiRenderMu.Unlock()
+}
+
+func (v *LogsView) scrollToLiveEdge() {
+	if v == nil || v.listScroll == nil {
+		return
+	}
+	if v.isScrollUp() {
+		v.listScroll.ScrollToBottom()
+	} else {
+		v.listScroll.ScrollToTop()
+	}
+}
+
+func (v *LogsView) isScrolledAwayFromLive(pos fyne.Position) bool {
+	if v == nil || v.listScroll == nil || v.listBox == nil {
+		return false
+	}
+	if !v.isScrollUp() {
+		return pos.Y > 40
+	}
+	viewportH := v.listScroll.Size().Height
+	contentH := v.listBox.Size().Height
+	if contentH <= 0 {
+		contentH = v.listBox.MinSize().Height
+	}
+	if viewportH <= 0 || contentH <= viewportH {
+		return false
+	}
+	maxOffset := contentH - viewportH
+	return (maxOffset - pos.Y) > 40
+}
+
+// ApplyLogLayout updates the summary banner placement and scroll direction, re-renders rows,
+// and propagates inherited layout updates to any open Live Log pop-out windows.
+func (v *LogsView) ApplyLogLayout() {
+	fyne.Do(func() {
+		uiRenderMu.Lock()
+		v.placeSummaryBannerLocked()
+		uiRenderMu.Unlock()
+
+		v.mu.Lock()
+		v.scrolledFromTop = false
+		v.pendingScrollToLive = true
+		var inherited []*liveLogWindow
+		for _, lw := range v.openLiveWindows {
+			if lw != nil && lw.view != nil && (lw.preset.ScrollDirection == "" || lw.preset.SummaryPosition == "") {
+				inherited = append(inherited, lw)
+			}
+		}
+		v.mu.Unlock()
+
+		v.renderEntries()
+		v.refreshLiveLogCards()
+
+		for _, lw := range inherited {
+			lw.view.ApplyLogLayout()
+		}
+	})
 }
 
 // ApplyChatScale updates the scoped chat panel theme, re-renders rows at the new scale,
@@ -510,6 +688,12 @@ func (v *LogsView) SyncFromConfig() {
 	}
 	if v.animateEmotesCheck != nil && v.animateEmotesCheck.Checked != cfg.Logging.AnimateEmotes {
 		v.animateEmotesCheck.SetChecked(cfg.Logging.AnimateEmotes)
+	}
+	if v.chatScrollDirSel != nil {
+		v.chatScrollDirSel.SetSelected(formatLogScrollDirOption(cfg.Logging.ChatScrollDirection))
+	}
+	if v.summaryPosSel != nil {
+		v.summaryPosSel.SetSelected(formatLogSummaryPosOption(cfg.Logging.SummaryPosition))
 	}
 	v.refreshLiveLogCards()
 }
@@ -623,6 +807,7 @@ func (v *LogsView) Close() {
 	v.loadingMore = false
 	v.loadedOlderChunks = false
 	v.scrolledFromTop = false
+	v.pendingScrollToLive = true
 	v.querySeq++
 	var toClose []*liveLogWindow
 	for _, lw := range v.openLiveWindows {
@@ -684,8 +869,9 @@ func (v *LogsView) Build() fyne.CanvasObject {
 	listScroll := newPanelVScroll(v.listBox)
 	v.listScroll = listScroll
 	listScroll.OnScrolled = func(pos fyne.Position) {
+		away := v.isScrolledAwayFromLive(pos)
 		v.mu.Lock()
-		v.scrolledFromTop = pos.Y > 40
+		v.scrolledFromTop = away
 		v.mu.Unlock()
 		v.updateVisibleEmotes()
 	}
@@ -702,14 +888,18 @@ func (v *LogsView) Build() fyne.CanvasObject {
 		v.filterDrawer,
 	)
 
+	v.summaryTopSlot = container.NewStack()
+	v.summaryBottomSlot = container.NewStack()
+	v.placeSummaryBanner()
+
 	chatPanelHeader := container.NewVBox(
-		v.summaryTotalsContainer,
+		v.summaryTopSlot,
 		v.heldQueueContainer,
 		tableHeader,
 	)
 	chatPanelBody := container.NewBorder(
 		chatPanelHeader,
-		nil,
+		v.summaryBottomSlot,
 		nil,
 		nil,
 		newResizeNotifyContainer(listScroll, v.updateVisibleEmotes),
@@ -1151,6 +1341,42 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 	})
 	v.animateEmotesCheck.SetChecked(cfg.Logging.AnimateEmotes)
 
+	v.chatScrollDirSel = widget.NewSelect(logScrollDirOptions, func(selected string) {
+		if v.initializing {
+			return
+		}
+		dir := parseLogScrollDirOption(selected)
+		if v.session != nil {
+			_ = v.session.UpdateConfig(func(c *config.Config) {
+				c.Logging.ChatScrollDirection = dir
+			})
+		}
+		v.ApplyLogLayout()
+		if v.onLogLayoutChanged != nil {
+			v.onLogLayoutChanged()
+		}
+		v.setStatus("✓ Default log window scroll direction set to: " + selected)
+	})
+	v.chatScrollDirSel.SetSelected(formatLogScrollDirOption(cfg.Logging.ChatScrollDirection))
+
+	v.summaryPosSel = widget.NewSelect(logSummaryPosOptions, func(selected string) {
+		if v.initializing {
+			return
+		}
+		pos := parseLogSummaryPosOption(selected)
+		if v.session != nil {
+			_ = v.session.UpdateConfig(func(c *config.Config) {
+				c.Logging.SummaryPosition = pos
+			})
+		}
+		v.ApplyLogLayout()
+		if v.onLogLayoutChanged != nil {
+			v.onLogLayoutChanged()
+		}
+		v.setStatus("✓ Default alerts summary position set to: " + selected)
+	})
+	v.summaryPosSel.SetSelected(formatLogSummaryPosOption(cfg.Logging.SummaryPosition))
+
 	retentionGroup := NewSubgroupBox(container.NewVBox(
 		v.enableLogCheck,
 		NewFormRow(210, "Chat Message TTL:", wrapSelectMinWidth(v.chatRetSel, chatRetOptions...)),
@@ -1164,16 +1390,18 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 	return NewSectionCard("Log Retention Policy", "Configure automatic log expiration windows for chat and stream events", body)
 }
 
-// BuildChatDisplayCard constructs the Chat Feed Display card (scale & animated emotes) for General -> Display & Appearance.
+// BuildChatDisplayCard constructs the Chat Feed Display card (scale, scroll direction, summary position & animated emotes) for General -> Display & Appearance.
 func (v *LogsView) BuildChatDisplayCard() *SectionCard {
-	if v.chatScaleSel == nil || v.animateEmotesCheck == nil {
+	if v.chatScaleSel == nil || v.animateEmotesCheck == nil || v.chatScrollDirSel == nil || v.summaryPosSel == nil {
 		_ = v.BuildRetentionCard()
 	}
 	displayGroup := NewSubgroupBox(container.NewVBox(
 		NewFormRow(210, "Default Chat Panel Scale:", container.NewHBox(wrapSelectMinWidth(v.chatScaleSel, ChatScaleOptions()...), v.chatScaleCustomBox)),
+		NewFormRow(210, "Default Chat Scroll Direction:", wrapSelectMinWidth(v.chatScrollDirSel, logScrollDirOptions...)),
+		NewFormRow(210, "Default Alerts Summary Position:", wrapSelectMinWidth(v.summaryPosSel, logSummaryPosOptions...)),
 		v.animateEmotesCheck,
 	))
-	return NewSectionCard("Chat Feed Display", "Configure default chat font zoom and animated emotes across Logs and Activity Feeds", displayGroup)
+	return NewSectionCard("Chat Feed Display", "Configure default chat font zoom, scroll direction, summary bar position, and animated emotes across Logs and Activity Feeds", displayGroup)
 }
 
 func formatStorageBytes(n int64) string {
@@ -1803,10 +2031,10 @@ func (v *LogsView) buildPaginationBar() *fyne.Container {
 		v.mu.Lock()
 		v.pageSize = newSize
 		v.currentPage = 0
+		v.scrolledFromTop = false
+		v.pendingScrollToLive = true
 		v.mu.Unlock()
-		if v.listScroll != nil {
-			v.listScroll.ScrollToTop()
-		}
+		v.scrollToLiveEdge()
 		v.RefreshQuery()
 	})
 	prevInit := v.initializing
@@ -1825,10 +2053,10 @@ func (v *LogsView) buildPaginationBar() *fyne.Container {
 		if v.currentPage > 0 {
 			v.currentPage--
 		}
+		v.scrolledFromTop = false
+		v.pendingScrollToLive = true
 		v.mu.Unlock()
-		if v.listScroll != nil {
-			v.listScroll.ScrollToTop()
-		}
+		v.scrollToLiveEdge()
 		v.RefreshQuery()
 	})
 	v.prevPageBtn.Disable()
@@ -1837,13 +2065,13 @@ func (v *LogsView) buildPaginationBar() *fyne.Container {
 		v.mu.Lock()
 		v.currentPage++
 		v.liveTail = false
+		v.scrolledFromTop = false
+		v.pendingScrollToLive = true
 		v.mu.Unlock()
 		if v.liveTailCheck != nil {
 			v.liveTailCheck.SetChecked(false)
 		}
-		if v.listScroll != nil {
-			v.listScroll.ScrollToTop()
-		}
+		v.scrollToLiveEdge()
 		v.RefreshQuery()
 	})
 	v.nextPageBtn.Disable()
@@ -2088,6 +2316,7 @@ func (v *LogsView) runAsyncQuery() {
 	v.loadingMore = false
 	v.loadedOlderChunks = false
 	v.scrolledFromTop = false
+	v.pendingScrollToLive = true
 	v.querySeq++
 	seq := v.querySeq
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2148,6 +2377,7 @@ func (v *LogsView) RefreshQuery() {
 	v.loadingMore = false
 	v.loadedOlderChunks = false
 	v.scrolledFromTop = false
+	v.pendingScrollToLive = true
 	v.querySeq++
 	v.mu.Unlock()
 
@@ -2231,6 +2461,9 @@ func (v *LogsView) subscribeLiveTail() {
 			if !v.loadedOlderChunks && !v.scrolledFromTop && len(v.entries) > trimLimit {
 				v.entries = v.entries[:trimLimit]
 			}
+			if !v.scrolledFromTop {
+				v.pendingScrollToLive = true
+			}
 			v.totalCount++
 			if !filter.SkipSummary {
 				v.summary.AddEntry(*ev.Entry)
@@ -2309,12 +2542,20 @@ func (v *LogsView) maybeLoadMoreOnScroll(pos fyne.Position) {
 		return
 	}
 
+	scrollUp := v.isScrollUp()
 	viewportH := v.listScroll.Size().Height
 	contentH := v.listBox.Size().Height
 	if contentH <= 0 {
 		contentH = v.listBox.MinSize().Height
 	}
-	if viewportH > 0 && contentH > viewportH && pos.Y+viewportH >= contentH-liveLogScrollThresholdPx {
+	if viewportH <= 0 || contentH <= viewportH {
+		return
+	}
+	if scrollUp {
+		if pos.Y <= liveLogScrollThresholdPx {
+			v.loadMoreOlderEntriesAsync()
+		}
+	} else if pos.Y+viewportH >= contentH-liveLogScrollThresholdPx {
 		v.loadMoreOlderEntriesAsync()
 	}
 }
@@ -2337,6 +2578,7 @@ func (v *LogsView) loadMoreOlderEntriesAsync() {
 	v.loadMoreCancel = cancel
 	seq := v.querySeq
 	offset := len(v.entries)
+	v.renderWG.Add(1)
 	v.mu.Unlock()
 
 	go v.loadMoreOlderEntries(ctx, cancel, seq, offset)
@@ -2344,6 +2586,7 @@ func (v *LogsView) loadMoreOlderEntriesAsync() {
 
 func (v *LogsView) loadMoreOlderEntries(ctx context.Context, cancel context.CancelFunc, seq uint64, offset int) {
 	defer cancel()
+	defer v.renderWG.Done()
 
 	filter := v.currentFilter()
 	filter.Limit = liveLogChunkSize
@@ -2401,7 +2644,30 @@ func (v *LogsView) loadMoreOlderEntries(ctx context.Context, cancel context.Canc
 	v.mu.Unlock()
 
 	fyne.Do(func() {
+		v.mu.Lock()
+		closed := v.closed || v.querySeq != seq
+		v.mu.Unlock()
+		if closed {
+			return
+		}
+		scrollUp := v.isScrollUp()
+		var oldH float32
+		if scrollUp && v.listBox != nil {
+			uiRenderMu.Lock()
+			oldH = v.listBox.MinSize().Height
+			uiRenderMu.Unlock()
+		}
 		v.renderEntries()
+		if scrollUp && appended > 0 && v.listBox != nil && v.listScroll != nil {
+			uiRenderMu.Lock()
+			newH := v.listBox.MinSize().Height
+			if delta := newH - oldH; delta > 0 {
+				v.listScroll.Offset.Y += delta
+				v.listScroll.Refresh()
+			}
+			uiRenderMu.Unlock()
+			v.updateVisibleEmotes()
+		}
 	})
 }
 
@@ -2431,6 +2697,9 @@ func (v *LogsView) PushInMemoryEntry(entry eventlog.Entry) {
 	}
 	v.totalCount++
 	v.summary.AddEntry(entry)
+	if !v.scrolledFromTop {
+		v.pendingScrollToLive = true
+	}
 	if !v.tabActive {
 		v.renderDirty = true
 		v.mu.Unlock()
@@ -2472,10 +2741,14 @@ func (v *LogsView) renderEntries() {
 	loadedOlder := v.loadedOlderChunks
 	showSum := v.showSummary
 	summary := v.summary.Clone()
+	snapToLive := v.pendingScrollToLive
+	v.pendingScrollToLive = false
 	v.mu.Unlock()
 
+	scrollUp := v.isScrollUp()
 	pageSize := v.effectivePageSize()
 
+	v.placeSummaryBannerLocked()
 	v.renderHeldQueueLocked()
 
 	if v.summaryLabel != nil {
@@ -2579,8 +2852,42 @@ func (v *LogsView) renderEntries() {
 		}
 		newObjects = append(newObjects, widget.NewLabelWithStyle("No matching log entries found.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}))
 	} else {
+		appendLoadMoreBanner := func() {
+			if !zeroChrome || len(entries) == 0 {
+				return
+			}
+			s := v.chatScaleFactor()
+			padS := chatPaddingScale(s)
+			switch {
+			case len(entries) < total && loadingMore:
+				lbl := canvas.NewText("Loading older events...", colorSlateMuted)
+				lbl.TextSize = 12.5 * s
+				newObjects = append(newObjects, newPaddingBox(0, 8*padS, 0, 8*padS, container.NewCenter(lbl)))
+			case len(entries) < total:
+				btn := widget.NewButton(fmt.Sprintf("Load Older Events (showing %d of %d)", len(entries), total), func() {
+					v.loadMoreOlderEntriesAsync()
+				})
+				btn.Importance = widget.LowImportance
+				newObjects = append(newObjects, newPaddingBox(0, 8*padS, 0, 8*padS, container.NewCenter(btn)))
+			case loadedOlder:
+				lbl := canvas.NewText(fmt.Sprintf("All %d matching events loaded", len(entries)), colorSlateMuted)
+				lbl.TextSize = 12.5 * s
+				newObjects = append(newObjects, newPaddingBox(0, 8*padS, 0, 8*padS, container.NewCenter(lbl)))
+			}
+		}
+
+		if scrollUp {
+			appendLoadMoreBanner()
+		}
+
 		lastDateKey := ""
-		for i, entry := range entries {
+		n := len(entries)
+		for displayIdx := range n {
+			srcIdx := displayIdx
+			if scrollUp {
+				srcIdx = n - 1 - displayIdx
+			}
+			entry := entries[srcIdx]
 			activeIDs[entry.ID] = true
 			localTime := entry.CreatedAt.Local()
 			dateKey := localTime.Format("2006-01-02")
@@ -2590,7 +2897,7 @@ func (v *LogsView) renderEntries() {
 			}
 
 			var targetBg color.Color = colorObsidianSlate
-			if i%2 == 1 {
+			if displayIdx%2 == 1 {
 				targetBg = color.NRGBA{R: 0x15, G: 0x20, B: 0x33, A: 0xFF}
 			}
 
@@ -2621,7 +2928,7 @@ func (v *LogsView) renderEntries() {
 				rowObj = cached.root
 			} else {
 				var ref *cachedLogRow
-				rowObj, ref = v.buildLogRowWithRef(i, entry)
+				rowObj, ref = v.buildLogRowWithRef(displayIdx, entry)
 				v.mu.Lock()
 				v.rowCache[entry.ID] = ref
 				v.mu.Unlock()
@@ -2643,25 +2950,8 @@ func (v *LogsView) renderEntries() {
 			r.setEmotesOnScreen(false)
 		}
 
-		if zeroChrome && len(entries) > 0 {
-			s := v.chatScaleFactor()
-			padS := chatPaddingScale(s)
-			switch {
-			case len(entries) < total && loadingMore:
-				lbl := canvas.NewText("Loading older events...", colorSlateMuted)
-				lbl.TextSize = 12.5 * s
-				newObjects = append(newObjects, newPaddingBox(0, 8*padS, 0, 8*padS, container.NewCenter(lbl)))
-			case len(entries) < total:
-				btn := widget.NewButton(fmt.Sprintf("Load Older Events (showing %d of %d)", len(entries), total), func() {
-					v.loadMoreOlderEntriesAsync()
-				})
-				btn.Importance = widget.LowImportance
-				newObjects = append(newObjects, newPaddingBox(0, 8*padS, 0, 8*padS, container.NewCenter(btn)))
-			case loadedOlder:
-				lbl := canvas.NewText(fmt.Sprintf("All %d matching events loaded", len(entries)), colorSlateMuted)
-				lbl.TextSize = 12.5 * s
-				newObjects = append(newObjects, newPaddingBox(0, 8*padS, 0, 8*padS, container.NewCenter(lbl)))
-			}
+		if !scrollUp {
+			appendLoadMoreBanner()
 		}
 	}
 
@@ -2669,6 +2959,13 @@ func (v *LogsView) renderEntries() {
 	v.listBox.Refresh()
 	if v.listScroll != nil {
 		v.listScroll.Refresh()
+		if snapToLive {
+			if scrollUp {
+				v.listScroll.ScrollToBottom()
+			} else {
+				v.listScroll.ScrollToTop()
+			}
+		}
 	}
 	v.updateVisibleEmotes()
 

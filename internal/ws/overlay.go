@@ -16,43 +16,47 @@ import (
 // ChatOverlaySnapshot holds the resolved LiveLogPreset metadata, initial matching entries,
 // and aggregated summary metrics for the OBS Chat Overlay Browser Source.
 type ChatOverlaySnapshot struct {
-	SessionID                int64                 `json:"session_id"`
-	FadeSeconds              int                   `json:"fade_seconds"`
-	Preset                   config.LiveLogPreset  `json:"preset"`
-	ShowSummary              bool                  `json:"show_summary"`
-	ShowTikTokLikesCounter   bool                  `json:"show_tiktok_likes_counter"`
-	ShowTikTokLikesFeed      bool                  `json:"show_tiktok_likes_feed"`
-	TikTokLikesTotal         int                   `json:"tiktok_likes_total"`
-	TikTokLikesChannel       string                `json:"tiktok_likes_channel,omitempty"`
-	ShowUserAvatars          bool                  `json:"show_user_avatars"`
-	Scale                    int                   `json:"scale"`
-	CustomCSS                string                `json:"custom_css,omitempty"`
-	Entries                  []eventlog.Entry      `json:"entries"`
-	Summary                  eventlog.QuerySummary `json:"summary"`
+	SessionID              int64                 `json:"session_id"`
+	FadeSeconds            int                   `json:"fade_seconds"`
+	Preset                 config.LiveLogPreset  `json:"preset"`
+	ShowSummary            bool                  `json:"show_summary"`
+	SummaryPosition        string                `json:"summary_position"`
+	ScrollDirection        string                `json:"scroll_direction"`
+	ShowTikTokLikesCounter bool                  `json:"show_tiktok_likes_counter"`
+	ShowTikTokLikesFeed    bool                  `json:"show_tiktok_likes_feed"`
+	TikTokLikesTotal       int                   `json:"tiktok_likes_total"`
+	TikTokLikesChannel     string                `json:"tiktok_likes_channel,omitempty"`
+	ShowUserAvatars        bool                  `json:"show_user_avatars"`
+	Scale                  int                   `json:"scale"`
+	CustomCSS              string                `json:"custom_css,omitempty"`
+	Entries                []eventlog.Entry      `json:"entries"`
+	Summary                eventlog.QuerySummary `json:"summary"`
 }
 
 // OverlayStyleConfig holds the persisted visual style and custom CSS for OBS Browser Source overlays.
 type OverlayStyleConfig struct {
-	TTSEnabled         bool                       `json:"tts_enabled"`
-	ChatEnabled        bool                       `json:"chat_enabled"`
-	SubtitlesEnabled   bool                       `json:"subtitles_enabled"`
-	TargetLanguages    []string                   `json:"target_languages,omitempty"`
-	TTSPosition        string                     `json:"tts_position"`
-	CustomCSS          string                     `json:"custom_css"`
-	StyleJSON          string                     `json:"style_json,omitempty"`
+	TTSEnabled           bool                       `json:"tts_enabled"`
+	ChatEnabled          bool                       `json:"chat_enabled"`
+	SubtitlesEnabled     bool                       `json:"subtitles_enabled"`
+	TargetLanguages      []string                   `json:"target_languages,omitempty"`
+	TTSPosition          string                     `json:"tts_position"`
+	ChatSummaryPosition  string                     `json:"chat_summary_position,omitempty"`
+	ChatScrollDirection  string                     `json:"chat_scroll_direction,omitempty"`
+	CustomCSS            string                     `json:"custom_css"`
+	StyleJSON            string                     `json:"style_json,omitempty"`
 	SubtitlesCustomCSS   string                     `json:"subtitles_custom_css,omitempty"`
 	SubtitlesStyleJSON   string                     `json:"subtitles_style_json,omitempty"`
 	SubtitlesPartialMode string                     `json:"subtitles_partial_mode,omitempty"`
 	OverlayRev           string                     `json:"overlay_rev,omitempty"`
 	UnifiedWidth         int                        `json:"unified_width,omitempty"`
-	UnifiedHeight      int                        `json:"unified_height,omitempty"`
-	UnifiedLayoutJSON  string                     `json:"unified_layout_json,omitempty"`
-	PluginWidgets      []PluginOverlayWidget      `json:"plugin_widgets,omitempty"`
-	HostTheme          map[string]string          `json:"host_theme,omitempty"`
-	Target             string                     `json:"target,omitempty"`
-	PluginUUID         string                     `json:"plugin_uuid,omitempty"`
-	WidgetID           string                     `json:"widget_id,omitempty"`
-	PluginStyle        *config.PluginOverlayStyle `json:"plugin_style,omitempty"`
+	UnifiedHeight        int                        `json:"unified_height,omitempty"`
+	UnifiedLayoutJSON    string                     `json:"unified_layout_json,omitempty"`
+	PluginWidgets        []PluginOverlayWidget      `json:"plugin_widgets,omitempty"`
+	HostTheme            map[string]string          `json:"host_theme,omitempty"`
+	Target               string                     `json:"target,omitempty"`
+	PluginUUID           string                     `json:"plugin_uuid,omitempty"`
+	WidgetID             string                     `json:"widget_id,omitempty"`
+	PluginStyle          *config.PluginOverlayStyle `json:"plugin_style,omitempty"`
 }
 
 // OverlayStyleProvider is an optional interface implemented by Controller (such as app.Session)
@@ -203,6 +207,8 @@ func (s *Server) populateOverlayStyleMeta(cfg *OverlayStyleConfig) {
 	if cfg.TTSPosition == "" {
 		cfg.TTSPosition = "bottom"
 	}
+	cfg.ChatSummaryPosition = config.NormalizeChatOverlaySummaryPosition(cfg.ChatSummaryPosition)
+	cfg.ChatScrollDirection = config.NormalizeChatOverlayScrollDirection(cfg.ChatScrollDirection)
 	cfg.UnifiedWidth, cfg.UnifiedHeight = config.NormalizeUnifiedOverlaySize(cfg.UnifiedWidth, cfg.UnifiedHeight)
 	if subStyleProv, ok := s.ctrl.(SubtitlesStyleProvider); ok && subStyleProv != nil {
 		cfg.SubtitlesCustomCSS, cfg.SubtitlesStyleJSON = subStyleProv.GetSubtitlesOverlayStyle()
@@ -329,6 +335,8 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 
 	presetID := strings.TrimSpace(r.URL.Query().Get("preset"))
 	summaryParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("summary")))
+	summaryPosParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("summary_pos")))
+	scrollParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scroll")))
 	likesParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("likes")))
 	likesFeedParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("likes_feed")))
 	limit := 25
@@ -338,17 +346,37 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	applyLayoutOverrides := func(snap *ChatOverlaySnapshot) {
+		if snap == nil {
+			return
+		}
+		snap.SummaryPosition = config.NormalizeChatOverlaySummaryPosition(snap.SummaryPosition)
+		snap.ScrollDirection = config.NormalizeChatOverlayScrollDirection(snap.ScrollDirection)
+		switch summaryPosParam {
+		case config.SummaryPositionTop, config.SummaryPositionBottom:
+			snap.SummaryPosition = summaryPosParam
+		}
+		switch scrollParam {
+		case config.ScrollDirectionUp, config.ScrollDirectionDown:
+			snap.ScrollDirection = scrollParam
+		}
+	}
+
 	prov, ok := s.ctrl.(OverlayProvider)
 	if !ok || prov == nil {
 		defPreset := config.DefaultLiveLogPresets()[0]
 		defPreset.ShowSummary = false
+		snap := &ChatOverlaySnapshot{
+			Preset:          defPreset,
+			ShowSummary:     false,
+			SummaryPosition: config.SummaryPositionBottom,
+			ScrollDirection: config.ScrollDirectionUp,
+			Scale:           100,
+			Entries:         []eventlog.Entry{},
+		}
+		applyLayoutOverrides(snap)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(&ChatOverlaySnapshot{
-			Preset:      defPreset,
-			ShowSummary: false,
-			Scale:       100,
-			Entries:     []eventlog.Entry{},
-		})
+		_ = json.NewEncoder(w).Encode(snap)
 		return
 	}
 
@@ -378,6 +406,7 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 		case "0", "false", "off", "no":
 			snap.ShowTikTokLikesFeed = false
 		}
+		applyLayoutOverrides(snap)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

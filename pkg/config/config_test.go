@@ -1509,6 +1509,8 @@ func TestChatOverlayFadeSecondsNormalizationAndPersistence(t *testing.T) {
 
 	cfg.WebSocket.ChatOverlayShowTikTokLikesCounter = true
 	cfg.WebSocket.ChatOverlayShowTikTokLikesFeed = true
+	cfg.WebSocket.ChatOverlaySummaryPosition = "TOP"
+	cfg.WebSocket.ChatOverlayScrollDirection = "DOWN"
 	if err := Save(cfgPath, cfg); err != nil {
 		t.Fatalf("Save likes flags: %v", err)
 	}
@@ -1520,6 +1522,106 @@ func TestChatOverlayFadeSecondsNormalizationAndPersistence(t *testing.T) {
 		t.Fatalf("expected TikTok likes overlay flags to round-trip as true, got counter=%v feed=%v",
 			loadedLikes.WebSocket.ChatOverlayShowTikTokLikesCounter,
 			loadedLikes.WebSocket.ChatOverlayShowTikTokLikesFeed)
+	}
+	if loadedLikes.WebSocket.ChatOverlaySummaryPosition != SummaryPositionTop {
+		t.Fatalf("expected normalized ChatOverlaySummaryPosition=%q, got %q", SummaryPositionTop, loadedLikes.WebSocket.ChatOverlaySummaryPosition)
+	}
+	if loadedLikes.WebSocket.ChatOverlayScrollDirection != ScrollDirectionDown {
+		t.Fatalf("expected normalized ChatOverlayScrollDirection=%q, got %q", ScrollDirectionDown, loadedLikes.WebSocket.ChatOverlayScrollDirection)
+	}
+}
+
+func TestOverlayAndLogLayoutNormalizersAndRoundTrip(t *testing.T) {
+	if got := NormalizeChatOverlaySummaryPosition(""); got != SummaryPositionBottom {
+		t.Fatalf("NormalizeChatOverlaySummaryPosition(\"\") = %q, want %q", got, SummaryPositionBottom)
+	}
+	if got := NormalizeChatOverlaySummaryPosition("TOP"); got != SummaryPositionTop {
+		t.Fatalf("NormalizeChatOverlaySummaryPosition(\"TOP\") = %q, want %q", got, SummaryPositionTop)
+	}
+	if got := NormalizeChatOverlayScrollDirection(""); got != ScrollDirectionUp {
+		t.Fatalf("NormalizeChatOverlayScrollDirection(\"\") = %q, want %q", got, ScrollDirectionUp)
+	}
+	if got := NormalizeChatOverlayScrollDirection("DOWN"); got != ScrollDirectionDown {
+		t.Fatalf("NormalizeChatOverlayScrollDirection(\"DOWN\") = %q, want %q", got, ScrollDirectionDown)
+	}
+
+	if got := NormalizeLogScrollDirection(""); got != ScrollDirectionDown {
+		t.Fatalf("NormalizeLogScrollDirection(\"\") = %q, want %q", got, ScrollDirectionDown)
+	}
+	if got := NormalizeLogScrollDirection("UP"); got != ScrollDirectionUp {
+		t.Fatalf("NormalizeLogScrollDirection(\"UP\") = %q, want %q", got, ScrollDirectionUp)
+	}
+	if got := NormalizeLogSummaryPosition(""); got != SummaryPositionTop {
+		t.Fatalf("NormalizeLogSummaryPosition(\"\") = %q, want %q", got, SummaryPositionTop)
+	}
+	if got := NormalizeLogSummaryPosition("BOTTOM"); got != SummaryPositionBottom {
+		t.Fatalf("NormalizeLogSummaryPosition(\"BOTTOM\") = %q, want %q", got, SummaryPositionBottom)
+	}
+
+	if got := NormalizePresetScrollDirection("invalid"); got != "" {
+		t.Fatalf("NormalizePresetScrollDirection(\"invalid\") = %q, want \"\"", got)
+	}
+	if got := NormalizePresetScrollDirection("UP"); got != ScrollDirectionUp {
+		t.Fatalf("NormalizePresetScrollDirection(\"UP\") = %q, want %q", got, ScrollDirectionUp)
+	}
+	if got := NormalizePresetSummaryPosition("invalid"); got != "" {
+		t.Fatalf("NormalizePresetSummaryPosition(\"invalid\") = %q, want \"\"", got)
+	}
+	if got := NormalizePresetSummaryPosition("BOTTOM"); got != SummaryPositionBottom {
+		t.Fatalf("NormalizePresetSummaryPosition(\"BOTTOM\") = %q, want %q", got, SummaryPositionBottom)
+	}
+
+	cfg := DefaultConfig()
+	cfg.WebSocket.ChatOverlaySummaryPosition = "bogus"
+	cfg.WebSocket.ChatOverlayScrollDirection = "bogus"
+	cfg.Logging.ChatScrollDirection = "UP"
+	cfg.Logging.SummaryPosition = "BOTTOM"
+	cfg.Logging.LiveLogs = []LiveLogPreset{
+		{
+			ID:              "p1",
+			Name:            "Preset 1",
+			SessionMode:     "latest",
+			ScrollDirection: "DOWN",
+			SummaryPosition: "TOP",
+		},
+		{
+			ID:              "p2",
+			Name:            "Preset 2",
+			SessionMode:     "all",
+			ScrollDirection: "weird",
+			SummaryPosition: "weird",
+		},
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if loaded.WebSocket.ChatOverlaySummaryPosition != SummaryPositionBottom {
+		t.Fatalf("loaded ChatOverlaySummaryPosition = %q, want %q", loaded.WebSocket.ChatOverlaySummaryPosition, SummaryPositionBottom)
+	}
+	if loaded.WebSocket.ChatOverlayScrollDirection != ScrollDirectionUp {
+		t.Fatalf("loaded ChatOverlayScrollDirection = %q, want %q", loaded.WebSocket.ChatOverlayScrollDirection, ScrollDirectionUp)
+	}
+	if loaded.Logging.ChatScrollDirection != ScrollDirectionUp {
+		t.Fatalf("loaded Logging.ChatScrollDirection = %q, want %q", loaded.Logging.ChatScrollDirection, ScrollDirectionUp)
+	}
+	if loaded.Logging.SummaryPosition != SummaryPositionBottom {
+		t.Fatalf("loaded Logging.SummaryPosition = %q, want %q", loaded.Logging.SummaryPosition, SummaryPositionBottom)
+	}
+	if len(loaded.Logging.LiveLogs) != 2 {
+		t.Fatalf("expected 2 live logs, got %d", len(loaded.Logging.LiveLogs))
+	}
+	if loaded.Logging.LiveLogs[0].ScrollDirection != ScrollDirectionDown || loaded.Logging.LiveLogs[0].SummaryPosition != SummaryPositionTop {
+		t.Fatalf("unexpected p1 layout fields: %+v", loaded.Logging.LiveLogs[0])
+	}
+	if loaded.Logging.LiveLogs[1].ScrollDirection != "" || loaded.Logging.LiveLogs[1].SummaryPosition != "" {
+		t.Fatalf("expected p2 invalid layout fields to normalize to inherit (empty), got %+v", loaded.Logging.LiveLogs[1])
 	}
 }
 

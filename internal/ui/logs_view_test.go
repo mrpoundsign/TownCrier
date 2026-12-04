@@ -14,6 +14,7 @@ import (
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
@@ -2117,4 +2118,233 @@ func TestLogsViewZeroChromeLiveAppendAndLoadMoreRace(t *testing.T) {
 	lv.loadMoreOlderEntriesAsync()
 	time.Sleep(75 * time.Millisecond)
 	lv.ApplyChatScale()
+}
+
+func TestLogsViewScrollUpOrderSummaryPositionAndInfiniteScroll(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("ScrollUp & Summary Position Test")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Logging.ChatScrollDirection = config.ScrollDirectionUp
+	cfg.Logging.SummaryPosition = config.SummaryPositionBottom
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	backend, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := eventlog.NewManager(eventlog.RetentionPolicy{}, backend)
+	sess.SetEventLogger(mgr)
+
+	ctx := context.Background()
+	day1 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.Local)
+	day2 := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
+	for i := range 150 {
+		ts := day1.Add(time.Duration(i) * time.Second)
+		if i >= 75 {
+			ts = day2.Add(time.Duration(i) * time.Second)
+		}
+		kind := "message"
+		if i == 149 {
+			kind = "sub"
+		}
+		if err := mgr.Append(ctx, &eventlog.Entry{
+			ID:            fmt.Sprintf("up-ev-%03d", i),
+			CreatedAt:     ts,
+			Platform:      "twitch",
+			Kind:          kind,
+			UserName:      "chatter",
+			DisplayName:   "Chatter",
+			RawText:       fmt.Sprintf("Msg %03d", i),
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		}); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	preset := config.LiveLogPreset{
+		ID:          "up-preset",
+		Name:        "Scroll Up Preset",
+		SessionMode: "all",
+		HideBots:    true,
+		ShowSummary: true,
+	}
+	w.SetContent(lv.buildZeroChrome(preset))
+	w.Resize(fyne.NewSize(860, 514))
+
+	// 1. Summary banner should start in summaryBottomSlot when Logging.SummaryPosition = "bottom".
+	if len(lv.summaryTopSlot.Objects) != 0 {
+		t.Fatalf("expected summaryTopSlot empty when SummaryPosition=bottom, got %d objects", len(lv.summaryTopSlot.Objects))
+	}
+	if len(lv.summaryBottomSlot.Objects) != 1 || lv.summaryBottomSlot.Objects[0] != lv.summaryTotalsContainer {
+		t.Fatalf("expected summaryTotalsContainer in summaryBottomSlot")
+	}
+
+	// Toggle global SummaryPosition -> "top" and verify ApplyLogLayout moves it.
+	_ = sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.SummaryPosition = config.SummaryPositionTop
+	})
+	lv.ApplyLogLayout()
+	if len(lv.summaryTopSlot.Objects) != 1 || lv.summaryTopSlot.Objects[0] != lv.summaryTotalsContainer {
+		t.Fatalf("expected summaryTotalsContainer in summaryTopSlot after ApplyLogLayout")
+	}
+	if len(lv.summaryBottomSlot.Objects) != 0 {
+		t.Fatalf("expected summaryBottomSlot empty after moving summary to top")
+	}
+
+	// 2. Scroll-up rendering order: "Load Older Events" at top (index 0), oldest loaded entry before newest.
+	if len(lv.listBox.Objects) == 0 {
+		t.Fatal("expected listBox.Objects to be populated")
+	}
+	foundLoadBtnAtTop := false
+	var walkObj func(obj fyne.CanvasObject)
+	walkObj = func(obj fyne.CanvasObject) {
+		if obj == nil {
+			return
+		}
+		if btn, ok := obj.(*widget.Button); ok && strings.Contains(btn.Text, "Load Older Events") {
+			foundLoadBtnAtTop = true
+		}
+		if c, ok := obj.(*fyne.Container); ok {
+			for _, child := range c.Objects {
+				walkObj(child)
+			}
+		}
+	}
+	walkObj(lv.listBox.Objects[0])
+	if !foundLoadBtnAtTop {
+		t.Fatalf("expected Load Older Events button at index 0 in scroll-up mode")
+	}
+
+	// Verify oldest-to-newest display order across cached rows using Y positions (up-ev-050 above up-ev-149).
+	lv.mu.Lock()
+	oldestRow := lv.rowCache["up-ev-050"]
+	newestRow := lv.rowCache["up-ev-149"]
+	lv.mu.Unlock()
+	if oldestRow == nil || newestRow == nil {
+		t.Fatalf("expected up-ev-050 and up-ev-149 in rowCache, got oldest=%v newest=%v", oldestRow != nil, newestRow != nil)
+	}
+	if oldestRow.root.Position().Y >= newestRow.root.Position().Y {
+		t.Fatalf("expected oldest row Y (%.1f) < newest row Y (%.1f) in scroll-up mode",
+			oldestRow.root.Position().Y, newestRow.root.Position().Y)
+	}
+
+	// 3. Scroll-up infinite scroll: scrolling near top (pos.Y = 20) loads the remaining 50 entries and preserves Offset.Y > 20.
+	lv.listScroll.Offset.Y = 20
+	lv.listScroll.OnScrolled(fyne.NewPos(0, 20))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		lv.mu.Lock()
+		cur := len(lv.entries)
+		loading := lv.loadingMore
+		lv.mu.Unlock()
+		if cur == 150 && !loading {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	lv.renderWG.Wait()
+
+	lv.mu.Lock()
+	afterLen := len(lv.entries)
+	lv.mu.Unlock()
+	if afterLen != 150 {
+		t.Fatalf("expected 150 entries after top-edge infinite scroll, got %d", afterLen)
+	}
+	uiRenderMu.Lock()
+	gotOffsetY := lv.listScroll.Offset.Y
+	uiRenderMu.Unlock()
+	if gotOffsetY <= 20 {
+		t.Fatalf("expected listScroll.Offset.Y to advance beyond 20 to preserve viewport after prepending older rows, got %.1f", gotOffsetY)
+	}
+}
+
+func TestLogsViewPresetInheritanceAndOverridesForLayout(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	parentWin := testApp.NewWindow("Parent Logs")
+	defer parentWin.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Logging.ChatScrollDirection = config.ScrollDirectionDown
+	cfg.Logging.SummaryPosition = config.SummaryPositionTop
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	parentLV := NewLogsView(parentWin, sess)
+	defer parentLV.Close()
+	parentWin.SetContent(parentLV.Build())
+
+	inheritPreset := config.LiveLogPreset{
+		ID:          "inherit-layout",
+		Name:        "Inherit Layout",
+		SessionMode: "all",
+		ShowSummary: true,
+	}
+	overridePreset := config.LiveLogPreset{
+		ID:              "override-layout",
+		Name:            "Override Layout",
+		SessionMode:     "all",
+		ShowSummary:     true,
+		ScrollDirection: config.ScrollDirectionDown,
+		SummaryPosition: config.SummaryPositionTop,
+	}
+
+	wInherit := parentLV.OpenLiveLogWindow(inheritPreset)
+	if wInherit == nil {
+		t.Fatal("expected inherited live log window to open")
+	}
+	wOverride := parentLV.OpenLiveLogWindow(overridePreset)
+	if wOverride == nil {
+		t.Fatal("expected override live log window to open")
+	}
+
+	parentLV.mu.Lock()
+	lwInherit := parentLV.openLiveWindows[inheritPreset.ID]
+	lwOverride := parentLV.openLiveWindows[overridePreset.ID]
+	parentLV.mu.Unlock()
+
+	if lwInherit.view.effectiveScrollDirection() != config.ScrollDirectionDown || lwInherit.view.effectiveSummaryPosition() != config.SummaryPositionTop {
+		t.Fatalf("unexpected initial inherited layout: dir=%q sum=%q", lwInherit.view.effectiveScrollDirection(), lwInherit.view.effectiveSummaryPosition())
+	}
+
+	// Update global defaults -> inherited window updates, override window stays on explicit overrides.
+	_ = sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.ChatScrollDirection = config.ScrollDirectionUp
+		c.Logging.SummaryPosition = config.SummaryPositionBottom
+	})
+	parentLV.ApplyLogLayout()
+
+	if lwInherit.view.effectiveScrollDirection() != config.ScrollDirectionUp || lwInherit.view.effectiveSummaryPosition() != config.SummaryPositionBottom {
+		t.Fatalf("expected inherited window to follow global update (up/bottom), got dir=%q sum=%q",
+			lwInherit.view.effectiveScrollDirection(), lwInherit.view.effectiveSummaryPosition())
+	}
+	if lwOverride.view.effectiveScrollDirection() != config.ScrollDirectionDown || lwOverride.view.effectiveSummaryPosition() != config.SummaryPositionTop {
+		t.Fatalf("expected override window to retain down/top, got dir=%q sum=%q",
+			lwOverride.view.effectiveScrollDirection(), lwOverride.view.effectiveSummaryPosition())
+	}
+
+	// Applying a new preset directly updates overrides cleanly.
+	lwOverride.view.applyLivePreset(config.LiveLogPreset{
+		ID:              "override-layout",
+		Name:            "Override Layout",
+		SessionMode:     "all",
+		ShowSummary:     true,
+		ScrollDirection: config.ScrollDirectionUp,
+		SummaryPosition: config.SummaryPositionBottom,
+	})
+	if lwOverride.view.effectiveScrollDirection() != config.ScrollDirectionUp || lwOverride.view.effectiveSummaryPosition() != config.SummaryPositionBottom {
+		t.Fatalf("expected applyLivePreset to apply up/bottom, got dir=%q sum=%q",
+			lwOverride.view.effectiveScrollDirection(), lwOverride.view.effectiveSummaryPosition())
+	}
 }

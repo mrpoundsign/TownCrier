@@ -36,6 +36,7 @@
   }
   .summary-bar {
     display: none;
+    flex: 0 0 auto;
     flex-wrap: wrap;
     align-items: center;
     gap: 10px;
@@ -70,11 +71,21 @@
   }
   .feed {
     flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     justify-content: flex-end;
     gap: 6px;
     overflow: hidden;
+  }
+  .wrapper.summary-bottom .feed {
+    order: 1;
+  }
+  .wrapper.summary-bottom .summary-bar {
+    order: 2;
+  }
+  .feed.scroll-down {
+    justify-content: flex-start;
   }
   .msg {
     background: var(--bg-row);
@@ -216,6 +227,8 @@
   const params = new URLSearchParams(window.location.search);
   const preset = params.get('preset') || '';
   const summaryParam = (params.get('summary') || '').toLowerCase();
+  const summaryPosParam = (params.get('summary_pos') || '').trim().toLowerCase();
+  const scrollParam = (params.get('scroll') || '').trim().toLowerCase();
   const likesParam = (params.get('likes') || '').toLowerCase();
   const likesFeedParam = (params.get('likes_feed') || '').toLowerCase();
   const token = params.get('token') || '';
@@ -224,11 +237,14 @@
   const hasFadeOverride = fadeParamRaw !== null && fadeParamRaw.trim() !== '';
   const fadeOverrideSec = hasFadeOverride ? Math.max(0, parseInt(fadeParamRaw, 10) || 0) : 0;
 
+  const wrapperEl = document.querySelector('.wrapper');
   const summaryBar = document.getElementById('summaryBar');
   const feed = document.getElementById('feed');
   const baseScaleStyleEl = document.getElementById('baseOverlayScale');
   const customStyleEl = document.getElementById('customOverlayCSS');
   let showSummary = false;
+  let summaryPosition = 'bottom';
+  let scrollDirection = 'up';
   let showTikTokLikesCounter = false;
   let showTikTokLikesFeed = false;
   let showUserAvatars = false;
@@ -398,6 +414,25 @@
     return div;
   }
 
+  function applyChatLayout(pos, dir) {
+    let resolvedPos = String(pos || '').trim().toLowerCase() === 'top' ? 'top' : 'bottom';
+    if (summaryPosParam === 'top' || summaryPosParam === 'bottom') {
+      resolvedPos = summaryPosParam;
+    }
+    let resolvedDir = String(dir || '').trim().toLowerCase() === 'down' ? 'down' : 'up';
+    if (scrollParam === 'up' || scrollParam === 'down') {
+      resolvedDir = scrollParam;
+    }
+    summaryPosition = resolvedPos;
+    scrollDirection = resolvedDir;
+    if (wrapperEl) {
+      wrapperEl.classList.toggle('summary-bottom', summaryPosition === 'bottom');
+    }
+    if (feed) {
+      feed.classList.toggle('scroll-down', scrollDirection === 'down');
+    }
+  }
+
   function appendEntry(entry, isSnapshot) {
     if (!entry) return;
     if (entry.id && feed.querySelector('[data-id="' + CSS.escape(entry.id) + '"]')) {
@@ -406,9 +441,16 @@
     const remMs = computeRemainingFadeMs(entry, !!isSnapshot);
     if (remMs === 0) return;
     const row = createRow(entry, remMs);
-    feed.appendChild(row);
-    while (feed.children.length > maxRows) {
-      feed.removeChild(feed.firstChild);
+    if (scrollDirection === 'down') {
+      feed.insertBefore(row, feed.firstChild);
+      while (feed.children.length > maxRows) {
+        feed.removeChild(feed.lastChild);
+      }
+    } else {
+      feed.appendChild(row);
+      while (feed.children.length > maxRows) {
+        feed.removeChild(feed.firstChild);
+      }
     }
   }
 
@@ -416,6 +458,8 @@
     const q = new URLSearchParams();
     if (preset) q.set('preset', preset);
     if (summaryParam) q.set('summary', summaryParam);
+    if (summaryPosParam) q.set('summary_pos', summaryPosParam);
+    if (scrollParam) q.set('scroll', scrollParam);
     if (likesParam) q.set('likes', likesParam);
     if (likesFeedParam) q.set('likes_feed', likesFeedParam);
     q.set('limit', String(maxRows));
@@ -448,6 +492,7 @@
         activeSessionID = Number(snap.session_id || 0);
         fadeSec = hasFadeOverride ? fadeOverrideSec : Math.max(0, parseInt(snap.fade_seconds || '0', 10) || 0);
         showSummary = resolveShowSummary(snap);
+        applyChatLayout(snap.summary_position, snap.scroll_direction);
         showTikTokLikesCounter = !!snap.show_tiktok_likes_counter;
         showTikTokLikesFeed = !!snap.show_tiktok_likes_feed;
         showUserAvatars = !!snap.show_user_avatars;

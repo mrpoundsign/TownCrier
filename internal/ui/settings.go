@@ -203,6 +203,7 @@ type SettingsView struct {
 	onVoiceDetectionChanged           func(enabled bool)
 	onPluginOpenTab                   func(viewKey string)
 	onChatScaleChanged                func(pct int)
+	onLogLayoutChanged                func()
 	onAnimateEmotesChanged            func(enabled bool)
 	featuresCard                      *SectionCard
 	voiceDetectionCard                *SectionCard
@@ -244,9 +245,11 @@ type SettingsView struct {
 	wsChatOverlayGroup                *fyne.Container
 	wsChatOverlayCheck                *widget.Check
 	wsChatOverlaySection              *fyne.Container
-	wsChatOverlayPresetSelect             *widget.Select
-	wsChatOverlayFadeSelect               *widget.Select
-	wsChatOverlaySummaryCheck             *widget.Check
+	wsChatOverlayPresetSelect            *widget.Select
+	wsChatOverlayFadeSelect              *widget.Select
+	wsChatOverlaySummaryPosSelect        *widget.Select
+	wsChatOverlayScrollDirSelect         *widget.Select
+	wsChatOverlaySummaryCheck            *widget.Check
 	wsChatOverlayTikTokLikesCounterCheck  *widget.Check
 	wsChatOverlayTikTokLikesFeedCheck     *widget.Check
 	wsChatOverlayPresetMap                map[string]string
@@ -565,6 +568,14 @@ func (v *SettingsView) SetChatScaleChangedHandler(fn func(pct int)) {
 	v.onChatScaleChanged = fn
 	if v.logsView != nil {
 		v.logsView.SetOnChatScaleChanged(fn)
+	}
+}
+
+// SetLogLayoutChangedHandler registers a callback invoked when the default log scroll direction or summary position is updated.
+func (v *SettingsView) SetLogLayoutChangedHandler(fn func()) {
+	v.onLogLayoutChanged = fn
+	if v.logsView != nil {
+		v.logsView.SetOnLogLayoutChanged(fn)
 	}
 }
 
@@ -1477,6 +1488,20 @@ func (v *SettingsView) SyncFromConfig() {
 	if v.wsChatOverlayFadeSelect != nil {
 		v.wsChatOverlayFadeSelect.SetSelected(formatChatOverlayFadeOption(v.cfg.WebSocket.ChatOverlayFadeSeconds))
 	}
+	if v.wsChatOverlaySummaryPosSelect != nil {
+		if config.NormalizeChatOverlaySummaryPosition(v.cfg.WebSocket.ChatOverlaySummaryPosition) == config.SummaryPositionTop {
+			v.wsChatOverlaySummaryPosSelect.SetSelected("Top")
+		} else {
+			v.wsChatOverlaySummaryPosSelect.SetSelected("Bottom (Default)")
+		}
+	}
+	if v.wsChatOverlayScrollDirSelect != nil {
+		if config.NormalizeChatOverlayScrollDirection(v.cfg.WebSocket.ChatOverlayScrollDirection) == config.ScrollDirectionDown {
+			v.wsChatOverlayScrollDirSelect.SetSelected("Scroll Down (Newest at Top)")
+		} else {
+			v.wsChatOverlayScrollDirSelect.SetSelected("Scroll Up (Newest at Bottom)")
+		}
+	}
 	v.RefreshChatOverlayPresets()
 	if v.wsEnabledCheck != nil {
 		v.wsEnabledCheck.SetChecked(v.cfg.WebSocket.Enabled)
@@ -1658,6 +1683,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	v.logsView.SetStatusHandler(v.setStatus)
 	v.logsView.SetOnAssignVoice(v.onAssignVoice)
 	v.logsView.SetOnChatScaleChanged(v.onChatScaleChanged)
+	v.logsView.SetOnLogLayoutChanged(v.onLogLayoutChanged)
 	v.logsView.SetOnAnimateEmotesChanged(v.onAnimateEmotesChanged)
 
 	summaryCard := v.buildGeneralSummaryCard()
@@ -2713,6 +2739,50 @@ func (v *SettingsView) buildChatTTSBehaviorSection() fyne.CanvasObject {
 	})
 	v.wsChatOverlayFadeSelect.SetSelected(formatChatOverlayFadeOption(cfg.WebSocket.ChatOverlayFadeSeconds))
 
+	v.wsChatOverlaySummaryPosSelect = widget.NewSelect([]string{"Bottom (Default)", "Top"}, func(selected string) {
+		if v.initializing {
+			return
+		}
+		pos := config.SummaryPositionBottom
+		if strings.EqualFold(strings.TrimSpace(selected), "Top") {
+			pos = config.SummaryPositionTop
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.ChatOverlaySummaryPosition = pos
+		})
+		if v.session != nil && v.session.WSServer() != nil {
+			v.session.WSServer().BroadcastOverlayReload()
+		}
+		v.setStatus("✓ OBS Chat Overlay Events & Likes Bar set to: " + selected)
+	})
+	if config.NormalizeChatOverlaySummaryPosition(cfg.WebSocket.ChatOverlaySummaryPosition) == config.SummaryPositionTop {
+		v.wsChatOverlaySummaryPosSelect.SetSelected("Top")
+	} else {
+		v.wsChatOverlaySummaryPosSelect.SetSelected("Bottom (Default)")
+	}
+
+	v.wsChatOverlayScrollDirSelect = widget.NewSelect([]string{"Scroll Up (Newest at Bottom)", "Scroll Down (Newest at Top)"}, func(selected string) {
+		if v.initializing {
+			return
+		}
+		dir := config.ScrollDirectionUp
+		if strings.Contains(strings.ToLower(selected), "down") {
+			dir = config.ScrollDirectionDown
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.ChatOverlayScrollDirection = dir
+		})
+		if v.session != nil && v.session.WSServer() != nil {
+			v.session.WSServer().BroadcastOverlayReload()
+		}
+		v.setStatus("✓ OBS Chat Overlay Scroll Direction set to: " + selected)
+	})
+	if config.NormalizeChatOverlayScrollDirection(cfg.WebSocket.ChatOverlayScrollDirection) == config.ScrollDirectionDown {
+		v.wsChatOverlayScrollDirSelect.SetSelected("Scroll Down (Newest at Top)")
+	} else {
+		v.wsChatOverlayScrollDirSelect.SetSelected("Scroll Up (Newest at Bottom)")
+	}
+
 	v.wsTTSOverlayPosSelect = widget.NewSelect([]string{"Bottom", "Top"}, func(selected string) {
 		if v.initializing {
 			return
@@ -2793,6 +2863,10 @@ func (v *SettingsView) buildChatTTSBehaviorSection() fyne.CanvasObject {
 		container.NewGridWithColumns(2,
 			NewFormRow(84, "Live Log:", wrapSelectMinWidth(v.wsChatOverlayPresetSelect, "Latest Session (Default)")),
 			NewFormRow(84, "Auto-Fade:", wrapSelectMinWidth(v.wsChatOverlayFadeSelect, "Never Fade (Default)")),
+		),
+		container.NewGridWithColumns(2,
+			NewFormRow(140, "Events & Likes Bar:", wrapSelectMinWidth(v.wsChatOverlaySummaryPosSelect, "Bottom (Default)")),
+			NewFormRow(140, "Chat Scroll Direction:", wrapSelectMinWidth(v.wsChatOverlayScrollDirSelect, "Scroll Up (Newest at Bottom)", "Scroll Down (Newest at Top)")),
 		),
 		NewFormRow(150, "Now-Speaking Anchor:", wrapCompactSelect(v.wsTTSOverlayPosSelect, 260)),
 		container.NewGridWithColumns(2,
