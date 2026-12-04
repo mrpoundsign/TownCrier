@@ -1,6 +1,7 @@
 package pluginhost
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -762,6 +763,27 @@ func (m *Manager) DispatchTTSLifecycle(ev *pluginv1.TTSSpeechLifecycleEvent) {
 	m.mu.RUnlock()
 }
 
+// DispatchMicActivity fans out microphone activity transitions to subscribed plugins (for music ducking, etc.).
+func (m *Manager) DispatchMicActivity(ev *pluginv1.MicActivityEvent) {
+	if ev == nil {
+		return
+	}
+	req := &pluginv1.OnEventRequest{
+		Event: &pluginv1.OnEventRequest_MicActivity{MicActivity: ev},
+	}
+	m.mu.RLock()
+	for _, ent := range m.entries {
+		ent.mu.RLock()
+		ok := ent.state == StatusRunning && ent.manifest != nil && ent.manifest.GetPermissions().GetReadEvents() &&
+			eventSubscribed(ent.manifest.GetSubscribedEvents(), "mic_activity")
+		ent.mu.RUnlock()
+		if ok {
+			ent.enqueueEvent(req)
+		}
+	}
+	m.mu.RUnlock()
+}
+
 func eventSubscribed(subs []string, kind string) bool {
 	if len(subs) == 0 {
 		return true
@@ -1434,6 +1456,35 @@ func (m *Manager) HasRunningOverlayWidgets() bool {
 	return false
 }
 
+// HasRunningMicActivitySubscribers reports whether any currently running plugin explicitly subscribes to "mic_activity".
+func (m *Manager) HasRunningMicActivitySubscribers() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, ent := range m.entries {
+		if ent == nil {
+			continue
+		}
+		ent.mu.RLock()
+		has := false
+		if ent.state == StatusRunning && ent.manifest != nil && ent.manifest.GetPermissions().GetReadEvents() {
+			for _, sub := range ent.manifest.GetSubscribedEvents() {
+				if strings.EqualFold(strings.TrimSpace(sub), "mic_activity") {
+					has = true
+					break
+				}
+			}
+		}
+		ent.mu.RUnlock()
+		if has {
+			return true
+		}
+	}
+	return false
+}
+
 // NotifyOverlayStyleChanged notifies a running plugin that a declared overlay widget's Designer style changed.
 func (m *Manager) NotifyOverlayStyleChanged(ctx context.Context, pluginUUID, widgetID string, values map[string]any, customCSS string, useHostTheme bool) error {
 	_, be, man, err := m.runningBackend(pluginUUID)
@@ -1676,6 +1727,7 @@ func resolveNativeLink(linkPath string, addNative func(string)) {
 	if err != nil {
 		return
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	var desc nativeLinkDescriptor
 	if err := json.Unmarshal(raw, &desc); err != nil {
 		return

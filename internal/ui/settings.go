@@ -357,6 +357,8 @@ type SettingsView struct {
 	audioInputMicBar                  *LevelMeter
 	audioInputMicStatus               *widget.Label
 	audioInputConsumersBox            *fyne.Container
+	micMuteBtn                        *widget.Button
+	micMuteStateLbl                   *widget.Label
 	ttsOutputDeviceLbl                *widget.Label
 	ttsMicGateSummaryLbl              *widget.Label
 	ttsOfflineChimeLbl                *widget.Label
@@ -632,6 +634,25 @@ func (v *SettingsView) SetSession(s *app.Session) {
 				v.refreshOBSMuteSyncStatus()
 			})
 		})
+		s.AddOnMicMuteState(func() {
+			fyne.Do(func() {
+				v.refreshMicMuteControls()
+				v.refreshOBSMuteSyncStatus()
+				v.updateMicGateStatusText(audio.MinCaptureDBFS, false)
+				if s.IsMicMuted() {
+					if v.audioInputMicBar != nil {
+						v.audioInputMicBar.SetValue(0)
+					}
+					if v.micLevelBar != nil {
+						v.micLevelBar.SetValue(0)
+					}
+					if v.vsMicLevelBar != nil {
+						v.vsMicLevelBar.SetValue(0)
+					}
+				}
+				v.SyncSTTStatus(false, false, "")
+			})
+		})
 	}
 }
 
@@ -816,6 +837,10 @@ func (v *SettingsView) openSpeechRecognitionTab(subIdx int) {
 	}
 }
 
+func (v *SettingsView) hasRunningMicActivityPlugin() bool {
+	return v.session != nil && v.session.PluginManager() != nil && v.session.PluginManager().HasRunningMicActivitySubscribers()
+}
+
 func (v *SettingsView) refreshAudioSourceStrips() {
 	if v == nil {
 		return
@@ -903,8 +928,13 @@ func (v *SettingsView) refreshAudioSourceStrips() {
 		if cfg.EffectiveVoiceSubtitlesEnabled() {
 			subTone = badgeEmerald
 		}
+		pluginMicTone := badgeSlate
+		if v.hasRunningMicActivityPlugin() {
+			pluginMicTone = badgeEmerald
+		}
 		v.audioInputConsumersBox.Objects = []fyne.CanvasObject{
 			NewBadgePill("Mic Ducking Gate", gateTone),
+			NewBadgePill("Plugins (Mic Ducking)", pluginMicTone),
 			NewBadgePill("Speech Recognition (Whisper)", sttTone),
 			NewBadgePill("Live Subtitles", subTone),
 			NewBadgePill("Bot Voice Commands", sttTone),
@@ -1693,11 +1723,13 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	v.logsTabItem = container.NewTabItemWithIcon("Logs & Backups", resTabLogStorage, logsTabContent)
 
 	v.soundsAlertsCard = v.buildSoundsAlertsCard()
+	v.vsOBSMuteCard = v.buildOBSMicMuteCard()
 	v.audioDevicesPanel = newPagedSectionPanel([]panelSection{
-		{Label: "Input", Target: v.audioInputCard},
+		{Label: "Input", Target: container.NewVBox(v.audioInputCard, newPaddingBox(0, 6, 0, 0, v.vsOBSMuteCard))},
 		{Label: "Output", Target: v.audioCard},
 		{Label: "Sounds & Alerts", Target: v.soundsAlertsCard},
 	})
+	v.refreshMicMuteControls()
 	v.audioDevicesTabItem = container.NewTabItemWithIcon("Audio & Devices", resTabAudioDevices, v.audioDevicesPanel.Root())
 
 	if v.twitchTab != nil {
@@ -1721,6 +1753,10 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 			fyne.Do(func() {
 				v.SyncPlatformTabVisibility()
 				v.refreshWSStatusLabel()
+				v.refreshAudioSourceStrips()
+				v.syncMicGateEnablement(v.cfg.Audio.MicGateMode)
+				v.updateMicGateStatusText(audio.MinCaptureDBFS, v.micGateActive.Load())
+				v.SyncTTSState(v.ttsEnabled)
 			})
 		})
 	}
@@ -4341,6 +4377,25 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 	v.audioInputMicBar = NewLevelMeter()
 	v.audioInputMicStatus = widget.NewLabel("Listening")
 	v.audioInputConsumersBox = container.NewHBox()
+	v.micMuteStateLbl = widget.NewLabel("Active")
+	v.micMuteBtn = widget.NewButtonWithIcon("Mute Mic", theme.VolumeUpIcon(), func() {
+		if v.session == nil {
+			return
+		}
+		muted := v.session.ToggleMicMuted()
+		v.refreshMicMuteControls()
+		v.refreshOBSMuteSyncStatus()
+		switch {
+		case muted:
+			v.setStatus("🔇 Microphone muted across TownCrier.")
+		case v.session.IsMicManualOverride():
+			v.setStatus("🎙️ Microphone unmuted in TownCrier (manual override while OBS source is muted).")
+		default:
+			v.setStatus("🎙️ Microphone unmuted across TownCrier.")
+		}
+	})
+	v.micMuteBtn.Importance = widget.LowImportance
+	v.refreshMicMuteControls()
 
 	v.micGateStatusLabel = widget.NewLabel("")
 	v.updateMicGateStatusText(audio.MinCaptureDBFS, false)
@@ -4348,12 +4403,21 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 
 	v.audioInputCard = NewSectionCard(
 		"Microphone Input",
-		"Single shared WASAPI microphone used by Mic Gate, Speech Recognition, Live Subtitles, and Bot Voice Commands",
-		NewSubgroupBox(container.NewVBox(
-			NewFormRow(136, "Microphone Input:", container.NewBorder(nil, nil, nil, micRefreshBtn, v.micDeviceSelect)),
-			NewFormRow(136, "Live Mic Level:", container.NewBorder(nil, nil, nil, v.audioInputMicStatus, v.audioInputMicBar)),
-			NewFormRow(136, "Active Consumers:", v.audioInputConsumersBox),
-		)),
+		"Single shared WASAPI microphone and voice activity gate used by TTS Mic Gate, Plugins, Speech Recognition, Live Subtitles, and Bot Voice Commands",
+		container.NewVBox(
+			NewSubgroupBox(container.NewVBox(
+				NewFormRow(136, "Microphone Input:", container.NewBorder(nil, nil, nil, micRefreshBtn, v.micDeviceSelect)),
+				NewFormRow(136, "Microphone Mute:", container.NewBorder(nil, nil, nil, v.micMuteBtn, v.micMuteStateLbl)),
+				NewFormRow(136, "Live Mic Level:", container.NewBorder(nil, nil, nil, v.audioInputMicStatus, v.audioInputMicBar)),
+				NewFormRow(136, "Active Consumers:", v.audioInputConsumersBox),
+			)),
+			NewSubsectionHeader("Voice Activity Gate (Shared by TTS & Plugins)"),
+			NewSubgroupBox(container.NewVBox(
+				NewFormRow(146, "Voice Threshold:", container.NewBorder(nil, nil, nil, v.micThresholdLabel, v.micThresholdSlider)),
+				NewFormRow(146, "Release Hold Delay:", container.NewBorder(nil, nil, nil, v.micReleaseLabel, v.micReleaseSlider)),
+				NewFormRow(146, "Gate Status:", container.NewThemeOverride(v.micGateStatusLabel, &mutedTextTheme{})),
+			)),
+		),
 	)
 
 	outputConsumers := container.NewHBox(
@@ -4377,17 +4441,18 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 
 	v.micGateSourceLbl = widget.NewLabel("Default Microphone (Shared Microphone Input)")
 	v.micGateSourceLbl.Truncation = fyne.TextTruncateEllipsis
-	changeMicBtn := widget.NewButton("Change in Audio & Devices →", func() {
+	changeMicBtn := widget.NewButton("Configure in Audio & Devices →", func() {
 		v.openAudioDevicesTab(0)
 	})
 	changeMicBtn.Importance = widget.LowImportance
 
+	micGateNote := widget.NewLabel("Voice Threshold and Release Hold Delay are configured under Audio & Devices → Input and shared with plugins.")
+	micGateNote.Wrapping = fyne.TextWrapWord
+
 	micSourceRow := NewFormRow(146, "Shared Microphone:", container.NewBorder(nil, nil, nil, changeMicBtn, container.NewThemeOverride(v.micGateSourceLbl, &mutedTextTheme{})))
 	micModeRow := NewFormRow(146, "Mic VAD Gate Mode:", v.micGateModeSelect)
-	micThreshRow := NewFormRow(146, "Voice Threshold:", container.NewBorder(nil, nil, nil, v.micThresholdLabel, v.micThresholdSlider))
 	micDuckRow := NewFormRow(146, "Ducked TTS Volume:", container.NewBorder(nil, nil, nil, v.micDuckLabel, v.micDuckSlider))
-	micReleaseRow := NewFormRow(146, "Release Hold Delay:", container.NewBorder(nil, nil, nil, v.micReleaseLabel, v.micReleaseSlider))
-	micMeterRow := NewFormRow(146, "Calibration Meter:", container.NewBorder(nil, nil, nil, v.micGateStatusLabel, v.micLevelBar))
+	micMeterRow := NewFormRow(146, "Live Level:", v.micLevelBar)
 
 	micGateCard := NewSectionCard(
 		"Microphone Voice Activity Gate & Ducking",
@@ -4395,10 +4460,9 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 		NewSubgroupBox(container.NewVBox(
 			micSourceRow,
 			micModeRow,
-			micThreshRow,
 			micDuckRow,
-			micReleaseRow,
 			micMeterRow,
+			container.NewThemeOverride(micGateNote, &mutedTextTheme{}),
 		)),
 	)
 
@@ -4511,8 +4575,9 @@ func ParseMicGateModeLabel(label string) string {
 func (v *SettingsView) syncMicGateEnablement(mode string) {
 	norm := config.NormalizeMicGateMode(mode)
 	activeMode := norm == config.MicGateModeDuck || norm == config.MicGateModePause
+	micNeeded := activeMode || v.hasRunningMicActivityPlugin()
 	if v.micThresholdSlider != nil {
-		if activeMode {
+		if micNeeded {
 			v.micThresholdSlider.Enable()
 		} else {
 			v.micThresholdSlider.Disable()
@@ -4526,7 +4591,7 @@ func (v *SettingsView) syncMicGateEnablement(mode string) {
 		}
 	}
 	if v.micReleaseSlider != nil {
-		if activeMode {
+		if micNeeded {
 			v.micReleaseSlider.Enable()
 		} else {
 			v.micReleaseSlider.Disable()
@@ -4572,7 +4637,60 @@ func (v *SettingsView) syncMicGateControlsFromConfig() {
 	v.updateMicGateStatusText(audio.MinCaptureDBFS, false)
 }
 
+func (v *SettingsView) refreshMicMuteControls() {
+	if v.micMuteBtn == nil && v.micMuteStateLbl == nil {
+		return
+	}
+	muted := v.session != nil && v.session.IsMicMuted()
+	obsMuted := v.session != nil && v.session.IsOBSMicMuted()
+	override := v.session != nil && v.session.IsMicManualOverride()
+
+	if v.micMuteBtn != nil {
+		if muted {
+			v.micMuteBtn.SetText("Unmute Mic")
+			v.micMuteBtn.SetIcon(theme.VolumeMuteIcon())
+			v.micMuteBtn.Importance = widget.WarningImportance
+		} else {
+			v.micMuteBtn.SetText("Mute Mic")
+			v.micMuteBtn.SetIcon(theme.VolumeUpIcon())
+			if override {
+				v.micMuteBtn.Importance = widget.HighImportance
+			} else {
+				v.micMuteBtn.Importance = widget.LowImportance
+			}
+		}
+		v.micMuteBtn.Refresh()
+	}
+	if v.micMuteStateLbl != nil {
+		switch {
+		case muted && obsMuted:
+			v.micMuteStateLbl.SetText("🔇 Muted (synced with OBS)")
+		case muted:
+			v.micMuteStateLbl.SetText("🔇 Muted (manual)")
+		case override && obsMuted:
+			v.micMuteStateLbl.SetText("🎙️ Unmuted (manual override — OBS muted)")
+		default:
+			v.micMuteStateLbl.SetText("🎙️ Active")
+		}
+	}
+}
+
 func (v *SettingsView) updateMicGateStatusText(levelDB float32, active bool) {
+	micMuted := v.session != nil && v.session.IsMicMuted()
+	obsMuted := v.session != nil && v.session.IsOBSMicMuted()
+	if micMuted {
+		mutedText := "🔇 Muted (Manual)"
+		if obsMuted {
+			mutedText = "🔇 Muted (OBS)"
+		}
+		if v.audioInputMicStatus != nil {
+			v.audioInputMicStatus.SetText(mutedText)
+		}
+		if v.micGateStatusLabel != nil {
+			v.micGateStatusLabel.SetText(mutedText)
+		}
+		return
+	}
 	if v.audioInputMicStatus != nil {
 		if active || levelDB > audio.MinCaptureDBFS+3 {
 			v.audioInputMicStatus.SetText(fmt.Sprintf("%.0f dB • Active", levelDB))
@@ -4585,7 +4703,15 @@ func (v *SettingsView) updateMicGateStatusText(levelDB float32, active bool) {
 	}
 	mode := config.NormalizeMicGateMode(v.cfg.Audio.MicGateMode)
 	if mode == config.MicGateModeOff {
-		v.micGateStatusLabel.SetText("Gate Off")
+		if v.hasRunningMicActivityPlugin() {
+			if active {
+				v.micGateStatusLabel.SetText(fmt.Sprintf("%.0f dB • Plugins Ducking", levelDB))
+			} else {
+				v.micGateStatusLabel.SetText(fmt.Sprintf("%.0f dB • Listening (Plugins)", levelDB))
+			}
+		} else {
+			v.micGateStatusLabel.SetText("Gate Off")
+		}
 		return
 	}
 	if active {
@@ -4628,6 +4754,9 @@ func (v *SettingsView) SyncMicLevel(levelDB float32, active bool) {
 			norm = 0.0
 		} else if norm > 1.0 {
 			norm = 1.0
+		}
+		if v.session != nil && v.session.IsMicMuted() {
+			norm = 0.0
 		}
 		if v.micLevelBar != nil {
 			v.micLevelBar.SetValue(norm)

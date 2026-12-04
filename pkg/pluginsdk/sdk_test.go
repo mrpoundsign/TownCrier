@@ -126,3 +126,65 @@ func TestDispatchOnOverlayStyleChanged(t *testing.T) {
 	require.Equal(t, "bad css", respErr.GetAck().GetError().GetMessage())
 }
 
+type stubMicActivityPlugin struct {
+	BasePlugin
+	events []*pluginv1.MicActivityEvent
+	err    error
+}
+
+func (s *stubMicActivityPlugin) Manifest() *pluginv1.Manifest {
+	return &pluginv1.Manifest{Uuid: "com.example.mic", Name: "MicPlugin"}
+}
+
+func (s *stubMicActivityPlugin) OnMicActivity(ev *pluginv1.MicActivityEvent) error {
+	s.events = append(s.events, ev)
+	return s.err
+}
+
+func TestDispatchOnMicActivity(t *testing.T) {
+	// Plugin without MicActivityPlugin returns ackOK safely.
+	respPlain := dispatchEnvelope(stubPlainPlugin{}, nil, &pluginv1.HostEnvelope{
+		RequestId: 10,
+		Payload: &pluginv1.HostEnvelope_OnEvent{
+			OnEvent: &pluginv1.OnEventRequest{
+				Event: &pluginv1.OnEventRequest_MicActivity{
+					MicActivity: &pluginv1.MicActivityEvent{Active: true, LevelDb: -22.5, TimestampUnixMs: 12345},
+				},
+			},
+		},
+	})
+	require.True(t, respPlain.GetAck().GetOk())
+
+	// Plugin implementing MicActivityPlugin receives MicActivityEvent and propagates errors.
+	micPlug := &stubMicActivityPlugin{}
+	respMic := dispatchEnvelope(micPlug, nil, &pluginv1.HostEnvelope{
+		RequestId: 11,
+		Payload: &pluginv1.HostEnvelope_OnEvent{
+			OnEvent: &pluginv1.OnEventRequest{
+				Event: &pluginv1.OnEventRequest_MicActivity{
+					MicActivity: &pluginv1.MicActivityEvent{Active: true, LevelDb: -18.0, TimestampUnixMs: 999},
+				},
+			},
+		},
+	})
+	require.True(t, respMic.GetAck().GetOk())
+	require.Len(t, micPlug.events, 1)
+	require.True(t, micPlug.events[0].GetActive())
+	require.InDelta(t, -18.0, float64(micPlug.events[0].GetLevelDb()), 0.01)
+	require.Equal(t, int64(999), micPlug.events[0].GetTimestampUnixMs())
+
+	micPlug.err = &APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INTERNAL, Message: "mic fail"}
+	respErr := dispatchEnvelope(micPlug, nil, &pluginv1.HostEnvelope{
+		RequestId: 12,
+		Payload: &pluginv1.HostEnvelope_OnEvent{
+			OnEvent: &pluginv1.OnEventRequest{
+				Event: &pluginv1.OnEventRequest_MicActivity{
+					MicActivity: &pluginv1.MicActivityEvent{Active: false},
+				},
+			},
+		},
+	})
+	require.False(t, respErr.GetAck().GetOk())
+	require.Equal(t, "mic fail", respErr.GetAck().GetError().GetMessage())
+}
+

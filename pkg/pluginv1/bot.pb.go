@@ -678,6 +678,67 @@ func (x *TTSSpeechLifecycleEvent) GetFinished() bool {
 	return false
 }
 
+// MicActivityEvent notifies plugins when TownCrier's microphone voice activity gate transitions active/inactive.
+type MicActivityEvent struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Active          bool                   `protobuf:"varint,1,opt,name=active,proto3" json:"active,omitempty"`
+	LevelDb         float32                `protobuf:"fixed32,2,opt,name=level_db,json=levelDb,proto3" json:"level_db,omitempty"`
+	TimestampUnixMs int64                  `protobuf:"varint,3,opt,name=timestamp_unix_ms,json=timestampUnixMs,proto3" json:"timestamp_unix_ms,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *MicActivityEvent) Reset() {
+	*x = MicActivityEvent{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MicActivityEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MicActivityEvent) ProtoMessage() {}
+
+func (x *MicActivityEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MicActivityEvent.ProtoReflect.Descriptor instead.
+func (*MicActivityEvent) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *MicActivityEvent) GetActive() bool {
+	if x != nil {
+		return x.Active
+	}
+	return false
+}
+
+func (x *MicActivityEvent) GetLevelDb() float32 {
+	if x != nil {
+		return x.LevelDb
+	}
+	return 0
+}
+
+func (x *MicActivityEvent) GetTimestampUnixMs() int64 {
+	if x != nil {
+		return x.TimestampUnixMs
+	}
+	return 0
+}
+
 // ActionValue carries a typed argument value passed to/from actions and triggers.
 type ActionValue struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -694,7 +755,7 @@ type ActionValue struct {
 
 func (x *ActionValue) Reset() {
 	*x = ActionValue{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[4]
+	mi := &file_plugin_v1_bot_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -706,7 +767,7 @@ func (x *ActionValue) String() string {
 func (*ActionValue) ProtoMessage() {}
 
 func (x *ActionValue) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[4]
+	mi := &file_plugin_v1_bot_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -719,7 +780,7 @@ func (x *ActionValue) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActionValue.ProtoReflect.Descriptor instead.
 func (*ActionValue) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{4}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ActionValue) GetKind() isActionValue_Kind {
@@ -803,7 +864,7 @@ type ActionArgs struct {
 
 func (x *ActionArgs) Reset() {
 	*x = ActionArgs{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[5]
+	mi := &file_plugin_v1_bot_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -815,7 +876,7 @@ func (x *ActionArgs) String() string {
 func (*ActionArgs) ProtoMessage() {}
 
 func (x *ActionArgs) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[5]
+	mi := &file_plugin_v1_bot_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -828,7 +889,7 @@ func (x *ActionArgs) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActionArgs.ProtoReflect.Descriptor instead.
 func (*ActionArgs) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{5}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ActionArgs) GetArgs() map[string]*ActionValue {
@@ -849,7 +910,7 @@ type LogRequest struct {
 
 func (x *LogRequest) Reset() {
 	*x = LogRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[6]
+	mi := &file_plugin_v1_bot_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -861,7 +922,7 @@ func (x *LogRequest) String() string {
 func (*LogRequest) ProtoMessage() {}
 
 func (x *LogRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[6]
+	mi := &file_plugin_v1_bot_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -874,7 +935,7 @@ func (x *LogRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogRequest.ProtoReflect.Descriptor instead.
 func (*LogRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{6}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *LogRequest) GetLevel() LogLevel {
@@ -900,7 +961,7 @@ type GetGlobalSettingsRequest struct {
 
 func (x *GetGlobalSettingsRequest) Reset() {
 	*x = GetGlobalSettingsRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[7]
+	mi := &file_plugin_v1_bot_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -912,7 +973,7 @@ func (x *GetGlobalSettingsRequest) String() string {
 func (*GetGlobalSettingsRequest) ProtoMessage() {}
 
 func (x *GetGlobalSettingsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[7]
+	mi := &file_plugin_v1_bot_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -925,7 +986,7 @@ func (x *GetGlobalSettingsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetGlobalSettingsRequest.ProtoReflect.Descriptor instead.
 func (*GetGlobalSettingsRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{7}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{8}
 }
 
 // GetGlobalSettingsResponse returns the plugin's persisted settings.
@@ -938,7 +999,7 @@ type GetGlobalSettingsResponse struct {
 
 func (x *GetGlobalSettingsResponse) Reset() {
 	*x = GetGlobalSettingsResponse{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[8]
+	mi := &file_plugin_v1_bot_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -950,7 +1011,7 @@ func (x *GetGlobalSettingsResponse) String() string {
 func (*GetGlobalSettingsResponse) ProtoMessage() {}
 
 func (x *GetGlobalSettingsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[8]
+	mi := &file_plugin_v1_bot_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -963,7 +1024,7 @@ func (x *GetGlobalSettingsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetGlobalSettingsResponse.ProtoReflect.Descriptor instead.
 func (*GetGlobalSettingsResponse) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{8}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *GetGlobalSettingsResponse) GetSettings() *SettingsMap {
@@ -983,7 +1044,7 @@ type SaveGlobalSettingsRequest struct {
 
 func (x *SaveGlobalSettingsRequest) Reset() {
 	*x = SaveGlobalSettingsRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[9]
+	mi := &file_plugin_v1_bot_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -995,7 +1056,7 @@ func (x *SaveGlobalSettingsRequest) String() string {
 func (*SaveGlobalSettingsRequest) ProtoMessage() {}
 
 func (x *SaveGlobalSettingsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[9]
+	mi := &file_plugin_v1_bot_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1008,7 +1069,7 @@ func (x *SaveGlobalSettingsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SaveGlobalSettingsRequest.ProtoReflect.Descriptor instead.
 func (*SaveGlobalSettingsRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{9}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *SaveGlobalSettingsRequest) GetSettings() *SettingsMap {
@@ -1030,7 +1091,7 @@ type SetTimerRequest struct {
 
 func (x *SetTimerRequest) Reset() {
 	*x = SetTimerRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[10]
+	mi := &file_plugin_v1_bot_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1042,7 +1103,7 @@ func (x *SetTimerRequest) String() string {
 func (*SetTimerRequest) ProtoMessage() {}
 
 func (x *SetTimerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[10]
+	mi := &file_plugin_v1_bot_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1055,7 +1116,7 @@ func (x *SetTimerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetTimerRequest.ProtoReflect.Descriptor instead.
 func (*SetTimerRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{10}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *SetTimerRequest) GetTimerId() string {
@@ -1095,7 +1156,7 @@ type HTTPRequest struct {
 
 func (x *HTTPRequest) Reset() {
 	*x = HTTPRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[11]
+	mi := &file_plugin_v1_bot_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1107,7 +1168,7 @@ func (x *HTTPRequest) String() string {
 func (*HTTPRequest) ProtoMessage() {}
 
 func (x *HTTPRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[11]
+	mi := &file_plugin_v1_bot_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1120,7 +1181,7 @@ func (x *HTTPRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HTTPRequest.ProtoReflect.Descriptor instead.
 func (*HTTPRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{11}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *HTTPRequest) GetMethod() string {
@@ -1186,7 +1247,7 @@ type HTTPResponse struct {
 
 func (x *HTTPResponse) Reset() {
 	*x = HTTPResponse{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[12]
+	mi := &file_plugin_v1_bot_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1198,7 +1259,7 @@ func (x *HTTPResponse) String() string {
 func (*HTTPResponse) ProtoMessage() {}
 
 func (x *HTTPResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[12]
+	mi := &file_plugin_v1_bot_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1211,7 +1272,7 @@ func (x *HTTPResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HTTPResponse.ProtoReflect.Descriptor instead.
 func (*HTTPResponse) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{12}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *HTTPResponse) GetStatus() int32 {
@@ -1263,7 +1324,7 @@ type SpeakRequest struct {
 
 func (x *SpeakRequest) Reset() {
 	*x = SpeakRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[13]
+	mi := &file_plugin_v1_bot_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1275,7 +1336,7 @@ func (x *SpeakRequest) String() string {
 func (*SpeakRequest) ProtoMessage() {}
 
 func (x *SpeakRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[13]
+	mi := &file_plugin_v1_bot_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1288,7 +1349,7 @@ func (x *SpeakRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpeakRequest.ProtoReflect.Descriptor instead.
 func (*SpeakRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{13}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *SpeakRequest) GetText() string {
@@ -1336,7 +1397,7 @@ type KVGetRequest struct {
 
 func (x *KVGetRequest) Reset() {
 	*x = KVGetRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[14]
+	mi := &file_plugin_v1_bot_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1348,7 +1409,7 @@ func (x *KVGetRequest) String() string {
 func (*KVGetRequest) ProtoMessage() {}
 
 func (x *KVGetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[14]
+	mi := &file_plugin_v1_bot_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1361,7 +1422,7 @@ func (x *KVGetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KVGetRequest.ProtoReflect.Descriptor instead.
 func (*KVGetRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{14}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *KVGetRequest) GetKey() string {
@@ -1382,7 +1443,7 @@ type KVGetResponse struct {
 
 func (x *KVGetResponse) Reset() {
 	*x = KVGetResponse{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[15]
+	mi := &file_plugin_v1_bot_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1394,7 +1455,7 @@ func (x *KVGetResponse) String() string {
 func (*KVGetResponse) ProtoMessage() {}
 
 func (x *KVGetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[15]
+	mi := &file_plugin_v1_bot_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1407,7 +1468,7 @@ func (x *KVGetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KVGetResponse.ProtoReflect.Descriptor instead.
 func (*KVGetResponse) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{15}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *KVGetResponse) GetFound() bool {
@@ -1435,7 +1496,7 @@ type KVSetRequest struct {
 
 func (x *KVSetRequest) Reset() {
 	*x = KVSetRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[16]
+	mi := &file_plugin_v1_bot_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1447,7 +1508,7 @@ func (x *KVSetRequest) String() string {
 func (*KVSetRequest) ProtoMessage() {}
 
 func (x *KVSetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[16]
+	mi := &file_plugin_v1_bot_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1460,7 +1521,7 @@ func (x *KVSetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KVSetRequest.ProtoReflect.Descriptor instead.
 func (*KVSetRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{16}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *KVSetRequest) GetKey() string {
@@ -1487,7 +1548,7 @@ type KVDeleteRequest struct {
 
 func (x *KVDeleteRequest) Reset() {
 	*x = KVDeleteRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[17]
+	mi := &file_plugin_v1_bot_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1499,7 +1560,7 @@ func (x *KVDeleteRequest) String() string {
 func (*KVDeleteRequest) ProtoMessage() {}
 
 func (x *KVDeleteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[17]
+	mi := &file_plugin_v1_bot_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1512,7 +1573,7 @@ func (x *KVDeleteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KVDeleteRequest.ProtoReflect.Descriptor instead.
 func (*KVDeleteRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{17}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *KVDeleteRequest) GetKey() string {
@@ -1533,7 +1594,7 @@ type KVListRequest struct {
 
 func (x *KVListRequest) Reset() {
 	*x = KVListRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[18]
+	mi := &file_plugin_v1_bot_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1545,7 +1606,7 @@ func (x *KVListRequest) String() string {
 func (*KVListRequest) ProtoMessage() {}
 
 func (x *KVListRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[18]
+	mi := &file_plugin_v1_bot_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1558,7 +1619,7 @@ func (x *KVListRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KVListRequest.ProtoReflect.Descriptor instead.
 func (*KVListRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{18}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *KVListRequest) GetPrefix() string {
@@ -1585,7 +1646,7 @@ type KVListResponse struct {
 
 func (x *KVListResponse) Reset() {
 	*x = KVListResponse{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[19]
+	mi := &file_plugin_v1_bot_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1597,7 +1658,7 @@ func (x *KVListResponse) String() string {
 func (*KVListResponse) ProtoMessage() {}
 
 func (x *KVListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[19]
+	mi := &file_plugin_v1_bot_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1610,7 +1671,7 @@ func (x *KVListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KVListResponse.ProtoReflect.Descriptor instead.
 func (*KVListResponse) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{19}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *KVListResponse) GetKeys() []string {
@@ -1631,7 +1692,7 @@ type OverlayBroadcastRequest struct {
 
 func (x *OverlayBroadcastRequest) Reset() {
 	*x = OverlayBroadcastRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[20]
+	mi := &file_plugin_v1_bot_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1643,7 +1704,7 @@ func (x *OverlayBroadcastRequest) String() string {
 func (*OverlayBroadcastRequest) ProtoMessage() {}
 
 func (x *OverlayBroadcastRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[20]
+	mi := &file_plugin_v1_bot_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1656,7 +1717,7 @@ func (x *OverlayBroadcastRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OverlayBroadcastRequest.ProtoReflect.Descriptor instead.
 func (*OverlayBroadcastRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{20}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *OverlayBroadcastRequest) GetEventName() string {
@@ -1683,7 +1744,7 @@ type GetOverlayAssetRequest struct {
 
 func (x *GetOverlayAssetRequest) Reset() {
 	*x = GetOverlayAssetRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[21]
+	mi := &file_plugin_v1_bot_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1695,7 +1756,7 @@ func (x *GetOverlayAssetRequest) String() string {
 func (*GetOverlayAssetRequest) ProtoMessage() {}
 
 func (x *GetOverlayAssetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[21]
+	mi := &file_plugin_v1_bot_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1708,7 +1769,7 @@ func (x *GetOverlayAssetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetOverlayAssetRequest.ProtoReflect.Descriptor instead.
 func (*GetOverlayAssetRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{21}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *GetOverlayAssetRequest) GetPath() string {
@@ -1731,7 +1792,7 @@ type GetOverlayAssetResponse struct {
 
 func (x *GetOverlayAssetResponse) Reset() {
 	*x = GetOverlayAssetResponse{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[22]
+	mi := &file_plugin_v1_bot_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1743,7 +1804,7 @@ func (x *GetOverlayAssetResponse) String() string {
 func (*GetOverlayAssetResponse) ProtoMessage() {}
 
 func (x *GetOverlayAssetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[22]
+	mi := &file_plugin_v1_bot_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1756,7 +1817,7 @@ func (x *GetOverlayAssetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetOverlayAssetResponse.ProtoReflect.Descriptor instead.
 func (*GetOverlayAssetResponse) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{22}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *GetOverlayAssetResponse) GetFound() bool {
@@ -1798,7 +1859,7 @@ type RunActionRequest struct {
 
 func (x *RunActionRequest) Reset() {
 	*x = RunActionRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[23]
+	mi := &file_plugin_v1_bot_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1810,7 +1871,7 @@ func (x *RunActionRequest) String() string {
 func (*RunActionRequest) ProtoMessage() {}
 
 func (x *RunActionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[23]
+	mi := &file_plugin_v1_bot_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1823,7 +1884,7 @@ func (x *RunActionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunActionRequest.ProtoReflect.Descriptor instead.
 func (*RunActionRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{23}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *RunActionRequest) GetActionId() string {
@@ -1852,7 +1913,7 @@ type RunActionResponse struct {
 
 func (x *RunActionResponse) Reset() {
 	*x = RunActionResponse{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[24]
+	mi := &file_plugin_v1_bot_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1864,7 +1925,7 @@ func (x *RunActionResponse) String() string {
 func (*RunActionResponse) ProtoMessage() {}
 
 func (x *RunActionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[24]
+	mi := &file_plugin_v1_bot_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1877,7 +1938,7 @@ func (x *RunActionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunActionResponse.ProtoReflect.Descriptor instead.
 func (*RunActionResponse) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{24}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *RunActionResponse) GetContinueChain() bool {
@@ -1914,7 +1975,7 @@ type BeforeTTSRequest struct {
 
 func (x *BeforeTTSRequest) Reset() {
 	*x = BeforeTTSRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[25]
+	mi := &file_plugin_v1_bot_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1926,7 +1987,7 @@ func (x *BeforeTTSRequest) String() string {
 func (*BeforeTTSRequest) ProtoMessage() {}
 
 func (x *BeforeTTSRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[25]
+	mi := &file_plugin_v1_bot_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1939,7 +2000,7 @@ func (x *BeforeTTSRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeforeTTSRequest.ProtoReflect.Descriptor instead.
 func (*BeforeTTSRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{25}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *BeforeTTSRequest) GetEvent() *StreamEvent {
@@ -1983,7 +2044,7 @@ type BeforeTTSResponse struct {
 
 func (x *BeforeTTSResponse) Reset() {
 	*x = BeforeTTSResponse{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[26]
+	mi := &file_plugin_v1_bot_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1995,7 +2056,7 @@ func (x *BeforeTTSResponse) String() string {
 func (*BeforeTTSResponse) ProtoMessage() {}
 
 func (x *BeforeTTSResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[26]
+	mi := &file_plugin_v1_bot_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2008,7 +2069,7 @@ func (x *BeforeTTSResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeforeTTSResponse.ProtoReflect.Descriptor instead.
 func (*BeforeTTSResponse) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{26}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *BeforeTTSResponse) GetConsume() bool {
@@ -2054,7 +2115,7 @@ type SendChatRequest struct {
 
 func (x *SendChatRequest) Reset() {
 	*x = SendChatRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[27]
+	mi := &file_plugin_v1_bot_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2066,7 +2127,7 @@ func (x *SendChatRequest) String() string {
 func (*SendChatRequest) ProtoMessage() {}
 
 func (x *SendChatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[27]
+	mi := &file_plugin_v1_bot_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2079,7 +2140,7 @@ func (x *SendChatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendChatRequest.ProtoReflect.Descriptor instead.
 func (*SendChatRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{27}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *SendChatRequest) GetPlatform() string {
@@ -2140,7 +2201,7 @@ type ModerateRequest struct {
 
 func (x *ModerateRequest) Reset() {
 	*x = ModerateRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[28]
+	mi := &file_plugin_v1_bot_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2152,7 +2213,7 @@ func (x *ModerateRequest) String() string {
 func (*ModerateRequest) ProtoMessage() {}
 
 func (x *ModerateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[28]
+	mi := &file_plugin_v1_bot_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2165,7 +2226,7 @@ func (x *ModerateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModerateRequest.ProtoReflect.Descriptor instead.
 func (*ModerateRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{28}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ModerateRequest) GetPlatform() string {
@@ -2230,7 +2291,7 @@ type GetVarRequest struct {
 
 func (x *GetVarRequest) Reset() {
 	*x = GetVarRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[29]
+	mi := &file_plugin_v1_bot_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2242,7 +2303,7 @@ func (x *GetVarRequest) String() string {
 func (*GetVarRequest) ProtoMessage() {}
 
 func (x *GetVarRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[29]
+	mi := &file_plugin_v1_bot_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2255,7 +2316,7 @@ func (x *GetVarRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetVarRequest.ProtoReflect.Descriptor instead.
 func (*GetVarRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{29}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *GetVarRequest) GetScope() VarScope {
@@ -2297,7 +2358,7 @@ type GetVarResponse struct {
 
 func (x *GetVarResponse) Reset() {
 	*x = GetVarResponse{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[30]
+	mi := &file_plugin_v1_bot_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2309,7 +2370,7 @@ func (x *GetVarResponse) String() string {
 func (*GetVarResponse) ProtoMessage() {}
 
 func (x *GetVarResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[30]
+	mi := &file_plugin_v1_bot_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2322,7 +2383,7 @@ func (x *GetVarResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetVarResponse.ProtoReflect.Descriptor instead.
 func (*GetVarResponse) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{30}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *GetVarResponse) GetFound() bool {
@@ -2354,7 +2415,7 @@ type SetVarRequest struct {
 
 func (x *SetVarRequest) Reset() {
 	*x = SetVarRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[31]
+	mi := &file_plugin_v1_bot_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2366,7 +2427,7 @@ func (x *SetVarRequest) String() string {
 func (*SetVarRequest) ProtoMessage() {}
 
 func (x *SetVarRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[31]
+	mi := &file_plugin_v1_bot_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2379,7 +2440,7 @@ func (x *SetVarRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetVarRequest.ProtoReflect.Descriptor instead.
 func (*SetVarRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{31}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *SetVarRequest) GetScope() VarScope {
@@ -2435,7 +2496,7 @@ type EmitTriggerRequest struct {
 
 func (x *EmitTriggerRequest) Reset() {
 	*x = EmitTriggerRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[32]
+	mi := &file_plugin_v1_bot_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2447,7 +2508,7 @@ func (x *EmitTriggerRequest) String() string {
 func (*EmitTriggerRequest) ProtoMessage() {}
 
 func (x *EmitTriggerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[32]
+	mi := &file_plugin_v1_bot_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2460,7 +2521,7 @@ func (x *EmitTriggerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EmitTriggerRequest.ProtoReflect.Descriptor instead.
 func (*EmitTriggerRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{32}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *EmitTriggerRequest) GetTriggerId() string {
@@ -2489,7 +2550,7 @@ type RunBotActionRequest struct {
 
 func (x *RunBotActionRequest) Reset() {
 	*x = RunBotActionRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[33]
+	mi := &file_plugin_v1_bot_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2501,7 +2562,7 @@ func (x *RunBotActionRequest) String() string {
 func (*RunBotActionRequest) ProtoMessage() {}
 
 func (x *RunBotActionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[33]
+	mi := &file_plugin_v1_bot_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2514,7 +2575,7 @@ func (x *RunBotActionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunBotActionRequest.ProtoReflect.Descriptor instead.
 func (*RunBotActionRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{33}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *RunBotActionRequest) GetActionIdOrName() string {
@@ -2558,7 +2619,7 @@ type ActionVisualState struct {
 
 func (x *ActionVisualState) Reset() {
 	*x = ActionVisualState{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[34]
+	mi := &file_plugin_v1_bot_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2570,7 +2631,7 @@ func (x *ActionVisualState) String() string {
 func (*ActionVisualState) ProtoMessage() {}
 
 func (x *ActionVisualState) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[34]
+	mi := &file_plugin_v1_bot_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2583,7 +2644,7 @@ func (x *ActionVisualState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActionVisualState.ProtoReflect.Descriptor instead.
 func (*ActionVisualState) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{34}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ActionVisualState) GetActionId() string {
@@ -2669,7 +2730,7 @@ type OnOverlayStyleChangedRequest struct {
 
 func (x *OnOverlayStyleChangedRequest) Reset() {
 	*x = OnOverlayStyleChangedRequest{}
-	mi := &file_plugin_v1_bot_proto_msgTypes[35]
+	mi := &file_plugin_v1_bot_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2681,7 +2742,7 @@ func (x *OnOverlayStyleChangedRequest) String() string {
 func (*OnOverlayStyleChangedRequest) ProtoMessage() {}
 
 func (x *OnOverlayStyleChangedRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_bot_proto_msgTypes[35]
+	mi := &file_plugin_v1_bot_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2694,7 +2755,7 @@ func (x *OnOverlayStyleChangedRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnOverlayStyleChangedRequest.ProtoReflect.Descriptor instead.
 func (*OnOverlayStyleChangedRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{35}
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *OnOverlayStyleChangedRequest) GetWidgetId() string {
@@ -2787,7 +2848,11 @@ const file_plugin_v1_bot_proto_rawDesc = "" +
 	"\bvoice_id\x18\x03 \x01(\tR\avoiceId\x12\x1a\n" +
 	"\busername\x18\x04 \x01(\tR\busername\x12\x1a\n" +
 	"\bplatform\x18\x05 \x01(\tR\bplatform\x12\x1a\n" +
-	"\bfinished\x18\x06 \x01(\bR\bfinished\"\x8f\x01\n" +
+	"\bfinished\x18\x06 \x01(\bR\bfinished\"q\n" +
+	"\x10MicActivityEvent\x12\x16\n" +
+	"\x06active\x18\x01 \x01(\bR\x06active\x12\x19\n" +
+	"\blevel_db\x18\x02 \x01(\x02R\alevelDb\x12*\n" +
+	"\x11timestamp_unix_ms\x18\x03 \x01(\x03R\x0ftimestampUnixMs\"\x8f\x01\n" +
 	"\vActionValue\x12\x1f\n" +
 	"\n" +
 	"string_val\x18\x01 \x01(\tH\x00R\tstringVal\x12\x19\n" +
@@ -2968,7 +3033,7 @@ func file_plugin_v1_bot_proto_rawDescGZIP() []byte {
 }
 
 var file_plugin_v1_bot_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_plugin_v1_bot_proto_msgTypes = make([]protoimpl.MessageInfo, 39)
+var file_plugin_v1_bot_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
 var file_plugin_v1_bot_proto_goTypes = []any{
 	(LogLevel)(0),                        // 0: towncrier.plugin.v1.LogLevel
 	(VarScope)(0),                        // 1: towncrier.plugin.v1.VarScope
@@ -2976,65 +3041,66 @@ var file_plugin_v1_bot_proto_goTypes = []any{
 	(*StreamEvent)(nil),                  // 3: towncrier.plugin.v1.StreamEvent
 	(*ModerationEvent)(nil),              // 4: towncrier.plugin.v1.ModerationEvent
 	(*TTSSpeechLifecycleEvent)(nil),      // 5: towncrier.plugin.v1.TTSSpeechLifecycleEvent
-	(*ActionValue)(nil),                  // 6: towncrier.plugin.v1.ActionValue
-	(*ActionArgs)(nil),                   // 7: towncrier.plugin.v1.ActionArgs
-	(*LogRequest)(nil),                   // 8: towncrier.plugin.v1.LogRequest
-	(*GetGlobalSettingsRequest)(nil),     // 9: towncrier.plugin.v1.GetGlobalSettingsRequest
-	(*GetGlobalSettingsResponse)(nil),    // 10: towncrier.plugin.v1.GetGlobalSettingsResponse
-	(*SaveGlobalSettingsRequest)(nil),    // 11: towncrier.plugin.v1.SaveGlobalSettingsRequest
-	(*SetTimerRequest)(nil),              // 12: towncrier.plugin.v1.SetTimerRequest
-	(*HTTPRequest)(nil),                  // 13: towncrier.plugin.v1.HTTPRequest
-	(*HTTPResponse)(nil),                 // 14: towncrier.plugin.v1.HTTPResponse
-	(*SpeakRequest)(nil),                 // 15: towncrier.plugin.v1.SpeakRequest
-	(*KVGetRequest)(nil),                 // 16: towncrier.plugin.v1.KVGetRequest
-	(*KVGetResponse)(nil),                // 17: towncrier.plugin.v1.KVGetResponse
-	(*KVSetRequest)(nil),                 // 18: towncrier.plugin.v1.KVSetRequest
-	(*KVDeleteRequest)(nil),              // 19: towncrier.plugin.v1.KVDeleteRequest
-	(*KVListRequest)(nil),                // 20: towncrier.plugin.v1.KVListRequest
-	(*KVListResponse)(nil),               // 21: towncrier.plugin.v1.KVListResponse
-	(*OverlayBroadcastRequest)(nil),      // 22: towncrier.plugin.v1.OverlayBroadcastRequest
-	(*GetOverlayAssetRequest)(nil),       // 23: towncrier.plugin.v1.GetOverlayAssetRequest
-	(*GetOverlayAssetResponse)(nil),      // 24: towncrier.plugin.v1.GetOverlayAssetResponse
-	(*RunActionRequest)(nil),             // 25: towncrier.plugin.v1.RunActionRequest
-	(*RunActionResponse)(nil),            // 26: towncrier.plugin.v1.RunActionResponse
-	(*BeforeTTSRequest)(nil),             // 27: towncrier.plugin.v1.BeforeTTSRequest
-	(*BeforeTTSResponse)(nil),            // 28: towncrier.plugin.v1.BeforeTTSResponse
-	(*SendChatRequest)(nil),              // 29: towncrier.plugin.v1.SendChatRequest
-	(*ModerateRequest)(nil),              // 30: towncrier.plugin.v1.ModerateRequest
-	(*GetVarRequest)(nil),                // 31: towncrier.plugin.v1.GetVarRequest
-	(*GetVarResponse)(nil),               // 32: towncrier.plugin.v1.GetVarResponse
-	(*SetVarRequest)(nil),                // 33: towncrier.plugin.v1.SetVarRequest
-	(*EmitTriggerRequest)(nil),           // 34: towncrier.plugin.v1.EmitTriggerRequest
-	(*RunBotActionRequest)(nil),          // 35: towncrier.plugin.v1.RunBotActionRequest
-	(*ActionVisualState)(nil),            // 36: towncrier.plugin.v1.ActionVisualState
-	(*OnOverlayStyleChangedRequest)(nil), // 37: towncrier.plugin.v1.OnOverlayStyleChangedRequest
-	nil,                                  // 38: towncrier.plugin.v1.ActionArgs.ArgsEntry
-	nil,                                  // 39: towncrier.plugin.v1.HTTPRequest.HeadersEntry
-	nil,                                  // 40: towncrier.plugin.v1.HTTPResponse.HeadersEntry
-	(*SettingsMap)(nil),                  // 41: towncrier.plugin.v1.SettingsMap
-	(*APIError)(nil),                     // 42: towncrier.plugin.v1.APIError
+	(*MicActivityEvent)(nil),             // 6: towncrier.plugin.v1.MicActivityEvent
+	(*ActionValue)(nil),                  // 7: towncrier.plugin.v1.ActionValue
+	(*ActionArgs)(nil),                   // 8: towncrier.plugin.v1.ActionArgs
+	(*LogRequest)(nil),                   // 9: towncrier.plugin.v1.LogRequest
+	(*GetGlobalSettingsRequest)(nil),     // 10: towncrier.plugin.v1.GetGlobalSettingsRequest
+	(*GetGlobalSettingsResponse)(nil),    // 11: towncrier.plugin.v1.GetGlobalSettingsResponse
+	(*SaveGlobalSettingsRequest)(nil),    // 12: towncrier.plugin.v1.SaveGlobalSettingsRequest
+	(*SetTimerRequest)(nil),              // 13: towncrier.plugin.v1.SetTimerRequest
+	(*HTTPRequest)(nil),                  // 14: towncrier.plugin.v1.HTTPRequest
+	(*HTTPResponse)(nil),                 // 15: towncrier.plugin.v1.HTTPResponse
+	(*SpeakRequest)(nil),                 // 16: towncrier.plugin.v1.SpeakRequest
+	(*KVGetRequest)(nil),                 // 17: towncrier.plugin.v1.KVGetRequest
+	(*KVGetResponse)(nil),                // 18: towncrier.plugin.v1.KVGetResponse
+	(*KVSetRequest)(nil),                 // 19: towncrier.plugin.v1.KVSetRequest
+	(*KVDeleteRequest)(nil),              // 20: towncrier.plugin.v1.KVDeleteRequest
+	(*KVListRequest)(nil),                // 21: towncrier.plugin.v1.KVListRequest
+	(*KVListResponse)(nil),               // 22: towncrier.plugin.v1.KVListResponse
+	(*OverlayBroadcastRequest)(nil),      // 23: towncrier.plugin.v1.OverlayBroadcastRequest
+	(*GetOverlayAssetRequest)(nil),       // 24: towncrier.plugin.v1.GetOverlayAssetRequest
+	(*GetOverlayAssetResponse)(nil),      // 25: towncrier.plugin.v1.GetOverlayAssetResponse
+	(*RunActionRequest)(nil),             // 26: towncrier.plugin.v1.RunActionRequest
+	(*RunActionResponse)(nil),            // 27: towncrier.plugin.v1.RunActionResponse
+	(*BeforeTTSRequest)(nil),             // 28: towncrier.plugin.v1.BeforeTTSRequest
+	(*BeforeTTSResponse)(nil),            // 29: towncrier.plugin.v1.BeforeTTSResponse
+	(*SendChatRequest)(nil),              // 30: towncrier.plugin.v1.SendChatRequest
+	(*ModerateRequest)(nil),              // 31: towncrier.plugin.v1.ModerateRequest
+	(*GetVarRequest)(nil),                // 32: towncrier.plugin.v1.GetVarRequest
+	(*GetVarResponse)(nil),               // 33: towncrier.plugin.v1.GetVarResponse
+	(*SetVarRequest)(nil),                // 34: towncrier.plugin.v1.SetVarRequest
+	(*EmitTriggerRequest)(nil),           // 35: towncrier.plugin.v1.EmitTriggerRequest
+	(*RunBotActionRequest)(nil),          // 36: towncrier.plugin.v1.RunBotActionRequest
+	(*ActionVisualState)(nil),            // 37: towncrier.plugin.v1.ActionVisualState
+	(*OnOverlayStyleChangedRequest)(nil), // 38: towncrier.plugin.v1.OnOverlayStyleChangedRequest
+	nil,                                  // 39: towncrier.plugin.v1.ActionArgs.ArgsEntry
+	nil,                                  // 40: towncrier.plugin.v1.HTTPRequest.HeadersEntry
+	nil,                                  // 41: towncrier.plugin.v1.HTTPResponse.HeadersEntry
+	(*SettingsMap)(nil),                  // 42: towncrier.plugin.v1.SettingsMap
+	(*APIError)(nil),                     // 43: towncrier.plugin.v1.APIError
 }
 var file_plugin_v1_bot_proto_depIdxs = []int32{
 	2,  // 0: towncrier.plugin.v1.StreamEvent.emote_spans:type_name -> towncrier.plugin.v1.EmoteSpan
-	38, // 1: towncrier.plugin.v1.ActionArgs.args:type_name -> towncrier.plugin.v1.ActionArgs.ArgsEntry
+	39, // 1: towncrier.plugin.v1.ActionArgs.args:type_name -> towncrier.plugin.v1.ActionArgs.ArgsEntry
 	0,  // 2: towncrier.plugin.v1.LogRequest.level:type_name -> towncrier.plugin.v1.LogLevel
-	41, // 3: towncrier.plugin.v1.GetGlobalSettingsResponse.settings:type_name -> towncrier.plugin.v1.SettingsMap
-	41, // 4: towncrier.plugin.v1.SaveGlobalSettingsRequest.settings:type_name -> towncrier.plugin.v1.SettingsMap
-	39, // 5: towncrier.plugin.v1.HTTPRequest.headers:type_name -> towncrier.plugin.v1.HTTPRequest.HeadersEntry
-	40, // 6: towncrier.plugin.v1.HTTPResponse.headers:type_name -> towncrier.plugin.v1.HTTPResponse.HeadersEntry
-	42, // 7: towncrier.plugin.v1.GetOverlayAssetResponse.error:type_name -> towncrier.plugin.v1.APIError
-	7,  // 8: towncrier.plugin.v1.RunActionRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
-	7,  // 9: towncrier.plugin.v1.RunActionResponse.updated_args:type_name -> towncrier.plugin.v1.ActionArgs
-	42, // 10: towncrier.plugin.v1.RunActionResponse.error:type_name -> towncrier.plugin.v1.APIError
+	42, // 3: towncrier.plugin.v1.GetGlobalSettingsResponse.settings:type_name -> towncrier.plugin.v1.SettingsMap
+	42, // 4: towncrier.plugin.v1.SaveGlobalSettingsRequest.settings:type_name -> towncrier.plugin.v1.SettingsMap
+	40, // 5: towncrier.plugin.v1.HTTPRequest.headers:type_name -> towncrier.plugin.v1.HTTPRequest.HeadersEntry
+	41, // 6: towncrier.plugin.v1.HTTPResponse.headers:type_name -> towncrier.plugin.v1.HTTPResponse.HeadersEntry
+	43, // 7: towncrier.plugin.v1.GetOverlayAssetResponse.error:type_name -> towncrier.plugin.v1.APIError
+	8,  // 8: towncrier.plugin.v1.RunActionRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
+	8,  // 9: towncrier.plugin.v1.RunActionResponse.updated_args:type_name -> towncrier.plugin.v1.ActionArgs
+	43, // 10: towncrier.plugin.v1.RunActionResponse.error:type_name -> towncrier.plugin.v1.APIError
 	3,  // 11: towncrier.plugin.v1.BeforeTTSRequest.event:type_name -> towncrier.plugin.v1.StreamEvent
 	1,  // 12: towncrier.plugin.v1.GetVarRequest.scope:type_name -> towncrier.plugin.v1.VarScope
-	6,  // 13: towncrier.plugin.v1.GetVarResponse.value:type_name -> towncrier.plugin.v1.ActionValue
+	7,  // 13: towncrier.plugin.v1.GetVarResponse.value:type_name -> towncrier.plugin.v1.ActionValue
 	1,  // 14: towncrier.plugin.v1.SetVarRequest.scope:type_name -> towncrier.plugin.v1.VarScope
-	6,  // 15: towncrier.plugin.v1.SetVarRequest.value:type_name -> towncrier.plugin.v1.ActionValue
-	7,  // 16: towncrier.plugin.v1.EmitTriggerRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
-	7,  // 17: towncrier.plugin.v1.RunBotActionRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
-	41, // 18: towncrier.plugin.v1.OnOverlayStyleChangedRequest.values:type_name -> towncrier.plugin.v1.SettingsMap
-	6,  // 19: towncrier.plugin.v1.ActionArgs.ArgsEntry.value:type_name -> towncrier.plugin.v1.ActionValue
+	7,  // 15: towncrier.plugin.v1.SetVarRequest.value:type_name -> towncrier.plugin.v1.ActionValue
+	8,  // 16: towncrier.plugin.v1.EmitTriggerRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
+	8,  // 17: towncrier.plugin.v1.RunBotActionRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
+	42, // 18: towncrier.plugin.v1.OnOverlayStyleChangedRequest.values:type_name -> towncrier.plugin.v1.SettingsMap
+	7,  // 19: towncrier.plugin.v1.ActionArgs.ArgsEntry.value:type_name -> towncrier.plugin.v1.ActionValue
 	20, // [20:20] is the sub-list for method output_type
 	20, // [20:20] is the sub-list for method input_type
 	20, // [20:20] is the sub-list for extension type_name
@@ -3049,7 +3115,7 @@ func file_plugin_v1_bot_proto_init() {
 	}
 	file_plugin_v1_manifest_proto_init()
 	file_plugin_v1_version_proto_init()
-	file_plugin_v1_bot_proto_msgTypes[4].OneofWrappers = []any{
+	file_plugin_v1_bot_proto_msgTypes[5].OneofWrappers = []any{
 		(*ActionValue_StringVal)(nil),
 		(*ActionValue_IntVal)(nil),
 		(*ActionValue_DoubleVal)(nil),
@@ -3061,7 +3127,7 @@ func file_plugin_v1_bot_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plugin_v1_bot_proto_rawDesc), len(file_plugin_v1_bot_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   39,
+			NumMessages:   40,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

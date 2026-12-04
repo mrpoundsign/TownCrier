@@ -113,6 +113,7 @@ type MainWindow struct {
 	volContainer       *fyne.Container
 	volumeMu           sync.Mutex
 	volumeSaveTimer    *time.Timer
+	micMuteBtn         *widget.Button
 	updateBtn          *widget.Button
 	pluginTrustBtn     *widget.Button
 	reauthBtn          *widget.Button
@@ -1088,7 +1089,30 @@ func (mw *MainWindow) initHeader() {
 		widget.NewSeparator(),
 		mw.navButtons,
 	)
-	rightSide := container.NewHBox(volContainer, mw.reauthBtn, mw.pluginTrustBtn, mw.updateBtn, aboutBtn)
+	mw.micMuteBtn = widget.NewButtonWithIcon("Mic", theme.VolumeUpIcon(), func() {
+		if mw.Session == nil {
+			return
+		}
+		muted := mw.Session.ToggleMicMuted()
+		mw.refreshMicMuteButton()
+		switch {
+		case muted:
+			mw.SetStatus("🔇 Microphone muted across TownCrier.")
+		case mw.Session.IsMicManualOverride():
+			mw.SetStatus("🎙️ Microphone unmuted in TownCrier (manual override while OBS source is muted).")
+		default:
+			mw.SetStatus("🎙️ Microphone unmuted across TownCrier.")
+		}
+	})
+	mw.micMuteBtn.Importance = widget.LowImportance
+	mw.refreshMicMuteButton()
+	if mw.Session != nil {
+		mw.Session.AddOnMicMuteState(func() {
+			fyne.Do(mw.refreshMicMuteButton)
+		})
+	}
+
+	rightSide := container.NewHBox(mw.micMuteBtn, volContainer, mw.reauthBtn, mw.pluginTrustBtn, mw.updateBtn, aboutBtn)
 
 	mw.headerBar = container.NewStack(
 		canvas.NewRectangle(colorFooterSurface),
@@ -1201,6 +1225,29 @@ func (mw *MainWindow) openPlatformPermissionsDialog() {
 	dlg = dialog.NewCustomWithoutButtons("Update Platform Permissions", content, mw.Window)
 	dlg.Resize(fyne.NewSize(580, 340))
 	dlg.Show()
+}
+
+func (mw *MainWindow) refreshMicMuteButton() {
+	if mw.micMuteBtn == nil {
+		return
+	}
+	muted := mw.Session != nil && mw.Session.IsMicMuted()
+	override := mw.Session != nil && mw.Session.IsMicManualOverride()
+	switch {
+	case muted:
+		mw.micMuteBtn.SetText("Mic Muted")
+		mw.micMuteBtn.SetIcon(theme.VolumeMuteIcon())
+		mw.micMuteBtn.Importance = widget.WarningImportance
+	case override:
+		mw.micMuteBtn.SetText("Mic (Override)")
+		mw.micMuteBtn.SetIcon(theme.VolumeUpIcon())
+		mw.micMuteBtn.Importance = widget.HighImportance
+	default:
+		mw.micMuteBtn.SetText("Mic")
+		mw.micMuteBtn.SetIcon(theme.VolumeUpIcon())
+		mw.micMuteBtn.Importance = widget.LowImportance
+	}
+	mw.micMuteBtn.Refresh()
 }
 
 type mountedPluginMainTab struct {

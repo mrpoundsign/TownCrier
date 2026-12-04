@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Added
+- **App-Wide Microphone Mute & OBS Mic Mute Sync (`pkg/audio`, `pkg/config`, `internal/app`, `internal/ui`)**:
+  - Upgraded OBS Mic Mute Sync from subtitles-only to an app-wide microphone mute (`AudioConfig.OBSMicMuteSyncEnabled` / `OBSMicMuteSyncInput`, migrating legacy `VoiceSubtitles.OBSMuteSync*` settings automatically) so muting the synced OBS source ignores the microphone across Mic Gate, Plugin `mic_activity` ducking (e.g. CrowdDJ), Live Subtitles, and Bot Voice Commands.
+  - Moved **OBS Mic Mute Sync (App-Wide)** into **Settings → Audio & Devices → Input** and added manual **Mute Mic / Unmute Mic** controls in both **Audio & Devices → Input** and the main header bar so you can temporarily unmute TownCrier for testing while keeping OBS muted (automatically re-syncing on the next OBS mute/unmute event).
+- **Plugin Microphone Activity Events (`mic_activity`) for Music Ducking (`proto/plugin/v1`, `pkg/pluginsdk`, `internal/pluginhost`, `internal/app`, `internal/ui`)**:
+  - Added `MicActivityEvent` (`active`, `level_db`, `timestamp_unix_ms`) to `OnEventRequest`, optional `pluginsdk.MicActivityPlugin` (`OnMicActivity`) interface, and `Manager.DispatchMicActivity` / `Manager.HasRunningMicActivitySubscribers`.
+  - Automatically starts `Session.micMonitor` when any running plugin explicitly subscribes to `"mic_activity"` (even if TTS or TownCrier's own Mic Gate is Off), dispatches active/inactive transitions on RMS gate changes and clean `active=false` resets on stop, and moves the shared **Voice Threshold**, **Release Hold Delay**, and **Gate Status** controls alongside the `Plugins (Mic Ducking)` consumer badge in **Settings → Audio & Devices → Input**.
 - **Bot Automation: Expanded Multi-Platform Actions & OAuth Re-Authorization Notifications**:
   - Generalized `Platform Action` across **Twitch**, **YouTube**, and **Kick** (`BotSubActionDef.Mode`, `internal/bot`, `internal/app/session.go`, `internal/ui/bot_platform_editor.go`):
     - **Twitch**: Added **Toggle Channel Reward** (`enable`/`disable`/`pause`/`unpause`), **Clear Chat**, **Chat Mode** (`slow`, `subscribers`, `followers`, `emote_only`, `unique`), **Shield Mode**, **Run Commercial**, **Start / Cancel Raid**, and **Send Announcement (`/announce`)**.

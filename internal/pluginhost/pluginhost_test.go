@@ -245,9 +245,10 @@ func TestNativeLinkDiscoveryAndSecurityBoundaries(t *testing.T) {
 		}
 	}`
 	require.NoError(t, os.WriteFile(filepath.Join(externalDir, "plugin.json"), []byte(manifestJSON), 0o644))
+	// Include a UTF-8 BOM to verify resolveNativeLink handles PowerShell-written .link.json files cleanly.
 	require.NoError(t, os.WriteFile(
 		filepath.Join(nativeDir, "crowddj.link.json"),
-		[]byte(`{"plugin_dir":"`+filepath.ToSlash(externalDir)+`"}`),
+		append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"plugin_dir":"`+filepath.ToSlash(externalDir)+`"}`)...),
 		0o644,
 	))
 
@@ -884,4 +885,91 @@ func TestOverlayWidgetsCapabilityValidationAndStyleNotify(t *testing.T) {
 	require.True(t, gotStyleReq.GetUseHostTheme())
 	require.Equal(t, "#38BDF8", pluginsdk.GetSettingString(gotStyleReq.GetValues(), "accent", ""))
 	require.Equal(t, 85.0, pluginsdk.GetSettingNumber(gotStyleReq.GetValues(), "opacity", 0))
+}
+
+func TestDispatchMicActivityAndSubscribers(t *testing.T) {
+	t.Parallel()
+
+	mgr := NewManager(Options{})
+	defer func() { _ = mgr.Close() }()
+	require.False(t, mgr.HasRunningMicActivitySubscribers())
+
+	// Wildcard or empty subscribed_events must NOT trigger hardware mic monitoring.
+	wildcardEnt := &pluginEntry{
+		uuid:  "com.example.wildcard",
+		name:  "Wildcard",
+		state: StatusRunning,
+		manifest: &pluginv1.Manifest{
+			Uuid:             "com.example.wildcard",
+			Name:             "Wildcard",
+			SubscribedEvents: []string{"*"},
+			Permissions:      &pluginv1.Permissions{ReadEvents: true},
+		},
+	}
+	emptyEnt := &pluginEntry{
+		uuid:  "com.example.empty",
+		name:  "Empty",
+		state: StatusRunning,
+		manifest: &pluginv1.Manifest{
+			Uuid:        "com.example.empty",
+			Name:        "Empty",
+			Permissions: &pluginv1.Permissions{ReadEvents: true},
+		},
+	}
+	mgr.entries[wildcardEnt.uuid] = wildcardEnt
+	mgr.entries[emptyEnt.uuid] = emptyEnt
+	require.False(t, mgr.HasRunningMicActivitySubscribers())
+
+	// Explicit "mic_activity" subscriber triggers HasRunningMicActivitySubscribers and receives DispatchMicActivity.
+	gotCh := make(chan *pluginv1.MicActivityEvent, 4)
+	micEnt := &pluginEntry{
+		uuid:  "com.example.micduck",
+		name:  "MicDuck",
+		state: StatusRunning,
+		manifest: &pluginv1.Manifest{
+			Uuid:             "com.example.micduck",
+			Name:             "MicDuck",
+			SubscribedEvents: []string{"message", "mic_activity"},
+			Permissions:      &pluginv1.Permissions{ReadEvents: true},
+		},
+		backend: &stubBackend{
+			dispatchFn: func(_ context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
+				if onEv := env.GetOnEvent(); onEv != nil {
+					if ma := onEv.GetMicActivity(); ma != nil {
+						gotCh <- ma
+					}
+				}
+				return &pluginv1.PluginEnvelope{
+					RequestId: env.GetRequestId(),
+					Payload:   &pluginv1.PluginEnvelope_Ack{Ack: &pluginv1.AckResponse{Ok: true}},
+				}, nil
+			},
+		},
+	}
+	micEnt.startEventWorker()
+	defer micEnt.stopEventWorker()
+	mgr.entries[micEnt.uuid] = micEnt
+
+	require.True(t, mgr.HasRunningMicActivitySubscribers())
+
+	mgr.DispatchMicActivity(&pluginv1.MicActivityEvent{
+		Active:          true,
+		LevelDb:         -21.5,
+		TimestampUnixMs: 4242,
+	})
+
+	select {
+	case got := <-gotCh:
+		require.True(t, got.GetActive())
+		require.InDelta(t, -21.5, float64(got.GetLevelDb()), 0.01)
+		require.Equal(t, int64(4242), got.GetTimestampUnixMs())
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for MicActivityEvent dispatch")
+	}
+
+	// Non-running subscriber no longer reports active.
+	micEnt.mu.Lock()
+	micEnt.state = StatusStopped
+	micEnt.mu.Unlock()
+	require.False(t, mgr.HasRunningMicActivitySubscribers())
 }

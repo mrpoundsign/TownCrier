@@ -73,6 +73,13 @@ message TTSSpeechLifecycleEvent {
   bool finished = 6;
 }
 
+// MicActivityEvent notifies plugins when TownCrier's microphone voice activity gate transitions active/inactive.
+message MicActivityEvent {
+  bool active = 1;
+  float level_db = 2;
+  int64 timestamp_unix_ms = 3;
+}
+
 // ActionValue carries a typed argument value passed to/from actions and triggers.
 message ActionValue {
   oneof kind {

@@ -50,6 +50,11 @@ type ActionPlugin interface {
 	RunAction(req *pluginv1.RunActionRequest) (*pluginv1.RunActionResponse, error)
 }
 
+// MicActivityPlugin is an optional interface implemented by plugins that react to microphone activity events ("mic_activity").
+type MicActivityPlugin interface {
+	OnMicActivity(ev *pluginv1.MicActivityEvent) error
+}
+
 func (BasePlugin) Init(_ *Host) error                                    { return nil }
 func (BasePlugin) OnEvent(_ *pluginv1.StreamEvent) error                 { return nil }
 func (BasePlugin) OnModeration(_ *pluginv1.ModerationEvent) error        { return nil }
@@ -144,6 +149,12 @@ func dispatchEnvelope(p Plugin, host *Host, env *pluginv1.HostEnvelope) *pluginv
 		case *pluginv1.OnEventRequest_TtsLifecycle:
 			if err := p.OnTTSLifecycle(ev.TtsLifecycle); err != nil {
 				return ackError(reqID, err)
+			}
+		case *pluginv1.OnEventRequest_MicActivity:
+			if mp, ok := p.(MicActivityPlugin); ok {
+				if err := mp.OnMicActivity(ev.MicActivity); err != nil {
+					return ackError(reqID, err)
+				}
 			}
 		}
 		return ackOK(reqID)

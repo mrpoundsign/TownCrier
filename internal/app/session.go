@@ -137,13 +137,18 @@ type Session struct {
 	sttSeq                 atomic.Uint64
 	sttUttGen              atomic.Uint64
 	obsMuteSyncGen         atomic.Uint64
-	obsSubtitlesMuted      atomic.Bool
+	obsMuteSyncMu          sync.Mutex
+	lastOBSMuteSyncKey     string
+	micMuted               atomic.Bool
+	obsMicMuted            atomic.Bool
+	micManualOverride      atomic.Bool
 	botSubtitlesPaused     atomic.Bool
 	latestSubtitle         *ws.SubtitleEvent
 	onVoiceSubtitle        func(ev ws.SubtitleEvent)
 	onSTTStatus            func(speaking bool, transcribing bool, errText string)
 	extraSTTStatus         []func(speaking bool, transcribing bool, errText string)
 	onSubtitlesPauseState  []func()
+	onMicMuteState         []func()
 	recentVoiceTranscripts []bot.VoiceTranscriptEvent
 	onVoiceTranscripts     []func(bot.VoiceTranscriptEvent)
 }
@@ -569,6 +574,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	})
 	if s.pluginMgr != nil {
 		s.pluginMgr.SubscribeStatusChange(func() {
+			s.syncMicMonitor(s.Config())
 			s.syncWSServer(s.Config())
 			if s.wsServer != nil && s.wsServer.IsRunning() {
 				s.wsServer.BroadcastOverlayReload()
@@ -610,7 +616,7 @@ func (s *Session) Start() error {
 	if s.botEngine != nil {
 		s.botEngine.Start()
 	}
-	s.syncOBSMuteSync(cfg)
+	s.syncOBSMuteSyncForce(cfg, true)
 	s.startOAuthBackgroundRefresh()
 	syncConnectors(cfg, tw, yt, tt, kk)
 	return nil
@@ -734,6 +740,15 @@ func (s *Session) Close() error {
 	q := s.queue
 	wsSrv := s.wsServer
 	s.mu.Unlock()
+
+	s.sttMu.Lock()
+	s.onVoiceSubtitle = nil
+	s.onSTTStatus = nil
+	s.extraSTTStatus = nil
+	s.onSubtitlesPauseState = nil
+	s.onMicMuteState = nil
+	s.onVoiceTranscripts = nil
+	s.sttMu.Unlock()
 
 	s.stopIdleMonitor()
 	s.stopOAuthBackgroundRefresh()
@@ -1446,7 +1461,8 @@ func (s *Session) syncMicMonitor(cfg *config.Config) {
 	mode := config.NormalizeMicGateMode(cfg.Audio.MicGateMode)
 	needMicGate := cfg.TTS.Enabled && (mode == config.MicGateModeDuck || mode == config.MicGateModePause)
 	needVoiceDetection := cfg.EffectiveVoiceDetectionEnabled()
-	if running && (needMicGate || needVoiceDetection) {
+	needPluginMic := s.pluginMgr != nil && s.pluginMgr.HasRunningMicActivitySubscribers()
+	if running && (needMicGate || needVoiceDetection || needPluginMic) {
 		if err := mon.Start(cfg.Audio.MicDeviceID); err != nil {
 			log.Printf("[Session] Failed to start microphone capture monitor: %v", err)
 		}
@@ -1485,13 +1501,26 @@ func (s *Session) applyMicDucking() {
 	}
 }
 
-func (s *Session) handleMicGateActiveChange(_ bool) {
+func (s *Session) handleMicGateActiveChange(active bool) {
 	s.applyMicDucking()
 	s.mu.RLock()
 	q := s.queue
+	mon := s.micMonitor
+	pm := s.pluginMgr
 	s.mu.RUnlock()
 	if q != nil {
 		q.NotifyMicGateChanged()
+	}
+	if pm != nil {
+		levelDB := audio.MinCaptureDBFS
+		if mon != nil {
+			levelDB = mon.CurrentLevelDB()
+		}
+		pm.DispatchMicActivity(&pluginv1.MicActivityEvent{
+			Active:          active,
+			LevelDb:         levelDB,
+			TimestampUnixMs: time.Now().UnixMilli(),
+		})
 	}
 }
 

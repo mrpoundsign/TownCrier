@@ -168,9 +168,24 @@ func (s *Session) ReloadSTTEngine() {
 	s.syncMicMonitor(s.Config())
 }
 
+// IsMicMuted reports whether TownCrier's microphone input is currently muted app-wide (via OBS sync or manual toggle).
+func (s *Session) IsMicMuted() bool {
+	return s.micMuted.Load()
+}
+
+// IsOBSMicMuted reports whether the synced OBS audio input is currently muted.
+func (s *Session) IsOBSMicMuted() bool {
+	return s.obsMicMuted.Load()
+}
+
+// IsMicManualOverride reports whether the user manually overrode TownCrier's mic mute state relative to OBS.
+func (s *Session) IsMicManualOverride() bool {
+	return s.micManualOverride.Load()
+}
+
 // IsOBSSubtitlesMuted reports whether Voice Subtitles (CC) are currently paused due to OBS mic mute sync.
 func (s *Session) IsOBSSubtitlesMuted() bool {
-	return s.obsSubtitlesMuted.Load()
+	return s.micMuted.Load() && s.obsMicMuted.Load()
 }
 
 // IsBotSubtitlesPaused reports whether Voice Subtitles (CC) were paused via a Bot Automation sub-action.
@@ -178,9 +193,62 @@ func (s *Session) IsBotSubtitlesPaused() bool {
 	return s.botSubtitlesPaused.Load()
 }
 
-// IsVoiceSubtitlesPaused reports whether Voice Subtitles (CC) output is currently paused (by OBS mute sync or Bot action).
+// IsVoiceSubtitlesPaused reports whether Voice Subtitles (CC) output is currently paused (by app-wide mic mute or Bot action).
 func (s *Session) IsVoiceSubtitlesPaused() bool {
-	return s.obsSubtitlesMuted.Load() || s.botSubtitlesPaused.Load()
+	return s.micMuted.Load() || s.botSubtitlesPaused.Load()
+}
+
+// AddOnMicMuteState registers a listener invoked whenever app-wide mic mute or OBS override state changes.
+func (s *Session) AddOnMicMuteState(fn func()) {
+	if fn == nil {
+		return
+	}
+	s.sttMu.Lock()
+	s.onMicMuteState = append(s.onMicMuteState, fn)
+	s.sttMu.Unlock()
+}
+
+func (s *Session) notifyMicMuteState() {
+	if s.closed.Load() {
+		return
+	}
+	s.sttMu.Lock()
+	listeners := slices.Clone(s.onMicMuteState)
+	s.sttMu.Unlock()
+	for _, fn := range listeners {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+// SetMicMuted manually mutes or unmutes TownCrier's microphone across the entire app,
+// allowing temporary overrides even while OBS Mic Mute Sync is active.
+func (s *Session) SetMicMuted(muted bool) {
+	s.micManualOverride.Store(muted != s.obsMicMuted.Load())
+	s.applyEffectiveMicMute(muted)
+}
+
+// ToggleMicMuted toggles TownCrier's app-wide microphone mute state and returns the new muted state.
+func (s *Session) ToggleMicMuted() bool {
+	next := !s.IsMicMuted()
+	s.SetMicMuted(next)
+	return next
+}
+
+func (s *Session) applyEffectiveMicMute(muted bool) {
+	wasSubPaused := s.IsVoiceSubtitlesPaused()
+	prev := s.micMuted.Swap(muted)
+	if mon := s.MicMonitor(); mon != nil {
+		mon.SetMuted(muted)
+	}
+	nowSubPaused := s.IsVoiceSubtitlesPaused()
+	if (!wasSubPaused && nowSubPaused) || (muted && !prev) {
+		s.onSubtitlesPausedTransition(true)
+	} else if prev != muted {
+		s.notifySubtitlesPauseState()
+	}
+	s.notifyMicMuteState()
 }
 
 // AddOnSubtitlesPauseState registers a listener invoked whenever runtime CC pause state changes.
@@ -194,6 +262,9 @@ func (s *Session) AddOnSubtitlesPauseState(fn func()) {
 }
 
 func (s *Session) notifySubtitlesPauseState() {
+	if s.closed.Load() {
+		return
+	}
 	s.sttMu.Lock()
 	listeners := slices.Clone(s.onSubtitlesPauseState)
 	s.sttMu.Unlock()
@@ -212,7 +283,7 @@ func (s *Session) ControlVoiceSubtitles(operation string) error {
 		wasPaused := s.IsVoiceSubtitlesPaused()
 		s.botSubtitlesPaused.Store(true)
 		if !wasPaused {
-			s.onSubtitlesPausedTransition()
+			s.onSubtitlesPausedTransition(false)
 		} else {
 			s.notifySubtitlesPauseState()
 		}
@@ -225,7 +296,7 @@ func (s *Session) ControlVoiceSubtitles(operation string) error {
 		wasPaused := s.IsVoiceSubtitlesPaused()
 		s.botSubtitlesPaused.Store(!s.botSubtitlesPaused.Load())
 		if !wasPaused && s.IsVoiceSubtitlesPaused() {
-			s.onSubtitlesPausedTransition()
+			s.onSubtitlesPausedTransition(false)
 		} else {
 			s.notifySubtitlesPauseState()
 		}
@@ -238,7 +309,7 @@ func (s *Session) ControlVoiceSubtitles(operation string) error {
 	}
 }
 
-func (s *Session) onSubtitlesPausedTransition() {
+func (s *Session) onSubtitlesPausedTransition(muteAllMic bool) {
 	s.sttUttGen.Add(1)
 	cfg := s.Config()
 	voiceCmdsActive := cfg != nil && cfg.EffectiveVoiceCommandsEnabled()
@@ -261,7 +332,7 @@ func (s *Session) onSubtitlesPausedTransition() {
 		default:
 		}
 	}
-	if !voiceCmdsActive {
+	if muteAllMic || !voiceCmdsActive {
 		if uttCh != nil {
 		drainUtt:
 			for {
@@ -300,36 +371,72 @@ func (s *Session) onSubtitlesPausedTransition() {
 	s.notifySubtitlesPauseState()
 }
 
-func (s *Session) setOBSSubtitlesMuted(muted bool) {
-	wasPaused := s.IsVoiceSubtitlesPaused()
-	prev := s.obsSubtitlesMuted.Swap(muted)
-	nowPaused := s.IsVoiceSubtitlesPaused()
-	if !wasPaused && nowPaused {
-		s.onSubtitlesPausedTransition()
+func (s *Session) applyOBSMuteTarget(muted bool) {
+	s.obsMicMuted.Store(muted)
+	s.micManualOverride.Store(false)
+	s.applyEffectiveMicMute(muted)
+}
+
+func (s *Session) failOpenOBSMute() {
+	prevObs := s.obsMicMuted.Swap(false)
+	if !s.micManualOverride.Load() {
+		if s.micMuted.Load() {
+			s.applyEffectiveMicMute(false)
+			return
+		}
+		if prevObs {
+			s.notifyMicMuteState()
+		}
 		return
 	}
-	if prev != muted {
-		s.notifySubtitlesPauseState()
+	prevOv := false
+	if !s.micMuted.Load() {
+		prevOv = s.micManualOverride.Swap(false)
+	}
+	if prevObs || prevOv {
+		s.notifyMicMuteState()
 	}
 }
 
 func (s *Session) syncOBSMuteSync(cfg *config.Config) {
+	s.syncOBSMuteSyncForce(cfg, false)
+}
+
+func (s *Session) syncOBSMuteSyncForce(cfg *config.Config, force bool) {
 	gen := s.obsMuteSyncGen.Add(1)
-	if cfg == nil || !cfg.VoiceSubtitles.OBSMuteSyncEnabled {
-		s.setOBSSubtitlesMuted(false)
+	if cfg == nil || !cfg.EffectiveOBSMicMuteSyncEnabled() {
+		s.obsMuteSyncMu.Lock()
+		s.lastOBSMuteSyncKey = ""
+		s.obsMuteSyncMu.Unlock()
+		s.failOpenOBSMute()
 		return
 	}
-	input := strings.TrimSpace(cfg.VoiceSubtitles.OBSMuteSyncInput)
+	input := cfg.EffectiveOBSMicMuteSyncInput()
 	if input == "" {
-		s.setOBSSubtitlesMuted(false)
+		s.obsMuteSyncMu.Lock()
+		s.lastOBSMuteSyncKey = ""
+		s.obsMuteSyncMu.Unlock()
+		s.failOpenOBSMute()
 		return
 	}
 	client := s.OBSClient()
 	if client == nil || !client.IsConnected() {
+		s.obsMuteSyncMu.Lock()
+		s.lastOBSMuteSyncKey = ""
+		s.obsMuteSyncMu.Unlock()
 		// Fail-open: default to open mic when OBS is disconnected.
-		s.setOBSSubtitlesMuted(false)
+		s.failOpenOBSMute()
 		return
 	}
+
+	key := strings.ToLower(input)
+	s.obsMuteSyncMu.Lock()
+	if !force && s.lastOBSMuteSyncKey == key {
+		s.obsMuteSyncMu.Unlock()
+		return
+	}
+	s.lastOBSMuteSyncKey = key
+	s.obsMuteSyncMu.Unlock()
 
 	queryMute := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -340,10 +447,10 @@ func (s *Session) syncOBSMuteSync(cfg *config.Config) {
 		}
 		if err != nil {
 			// Fail-open if source is missing or query fails.
-			s.setOBSSubtitlesMuted(false)
+			s.failOpenOBSMute()
 			return
 		}
-		s.setOBSSubtitlesMuted(muted)
+		s.applyOBSMuteTarget(muted)
 	}
 	if testing.Testing() {
 		queryMute()
@@ -354,19 +461,22 @@ func (s *Session) syncOBSMuteSync(cfg *config.Config) {
 
 func (s *Session) handleOBSStatusForVoiceSubtitles(st obs.ClientStatus) {
 	if st.State == obs.StateConnected {
-		s.syncOBSMuteSync(s.Config())
+		s.syncOBSMuteSyncForce(s.Config(), true)
 		return
 	}
 	s.obsMuteSyncGen.Add(1)
-	s.setOBSSubtitlesMuted(false)
+	s.obsMuteSyncMu.Lock()
+	s.lastOBSMuteSyncKey = ""
+	s.obsMuteSyncMu.Unlock()
+	s.failOpenOBSMute()
 }
 
 func (s *Session) handleOBSEventForVoiceSubtitles(ev obs.Event) {
 	cfg := s.Config()
-	if cfg == nil || !cfg.VoiceSubtitles.OBSMuteSyncEnabled {
+	if cfg == nil || !cfg.EffectiveOBSMicMuteSyncEnabled() {
 		return
 	}
-	target := strings.TrimSpace(cfg.VoiceSubtitles.OBSMuteSyncInput)
+	target := cfg.EffectiveOBSMicMuteSyncInput()
 	if target == "" {
 		return
 	}
@@ -378,16 +488,20 @@ func (s *Session) handleOBSEventForVoiceSubtitles(ev obs.Event) {
 		}
 		muted, _ := ev.Data["inputMuted"].(bool)
 		s.obsMuteSyncGen.Add(1)
-		s.setOBSSubtitlesMuted(muted)
+		s.applyOBSMuteTarget(muted)
 	case "InputNameChanged":
 		oldName, _ := ev.Data["oldInputName"].(string)
 		newName, _ := ev.Data["inputName"].(string)
 		newName = strings.TrimSpace(newName)
 		if newName != "" && strings.EqualFold(strings.TrimSpace(oldName), target) && !strings.EqualFold(target, newName) {
+			s.obsMuteSyncMu.Lock()
+			s.lastOBSMuteSyncKey = strings.ToLower(newName)
+			s.obsMuteSyncMu.Unlock()
 			go func(expectedOld, next string) {
 				_ = s.UpdateConfig(func(c *config.Config) {
-					if strings.EqualFold(strings.TrimSpace(c.VoiceSubtitles.OBSMuteSyncInput), expectedOld) {
-						c.VoiceSubtitles.OBSMuteSyncInput = next
+					if strings.EqualFold(c.EffectiveOBSMicMuteSyncInput(), expectedOld) {
+						c.Audio.OBSMicMuteSyncInput = next
+						c.VoiceSubtitles.OBSMuteSyncInput = ""
 					}
 				})
 			}(target, newName)
@@ -396,7 +510,7 @@ func (s *Session) handleOBSEventForVoiceSubtitles(ev obs.Event) {
 		inputName, _ := ev.Data["inputName"].(string)
 		if strings.EqualFold(strings.TrimSpace(inputName), target) {
 			s.obsMuteSyncGen.Add(1)
-			s.setOBSSubtitlesMuted(false)
+			s.failOpenOBSMute()
 		}
 	}
 }
@@ -520,7 +634,7 @@ func (s *Session) ClearVoiceSubtitles() {
 }
 
 func (s *Session) handleCapturedMicSamples(samples []float32) {
-	if len(samples) == 0 || s.IsPanicked() {
+	if len(samples) == 0 || s.IsPanicked() || s.IsMicMuted() {
 		return
 	}
 	s.mu.RLock()

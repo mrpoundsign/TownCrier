@@ -287,21 +287,29 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 		t.Errorf("expected SettingsView MinSize().Width <= 550 DIPs with wake controls, got %v", minW)
 	}
 
-	// 12. OBS Mic Mute Sync controls persist source & toggle, reflect runtime pause state, and preserve width <= 550.
-	if view.vsOBSMuteSyncCheck == nil || view.vsOBSMuteSourceEntry == nil || view.vsOBSMuteStatusLabel == nil {
-		t.Fatal("expected OBS Mic Mute Sync controls to be constructed")
+	// 12. App-wide OBS Mic Mute Sync & manual mic mute controls in Audio & Devices persist source & toggle and preserve width <= 550.
+	if view.vsOBSMuteSyncCheck == nil || view.vsOBSMuteSourceEntry == nil || view.vsOBSMuteStatusLabel == nil || view.micMuteBtn == nil {
+		t.Fatal("expected OBS Mic Mute Sync and micMuteBtn controls to be constructed")
 	}
 	view.vsOBSMuteSourceEntry.SetText("  Mic/Aux  ")
 	view.vsOBSMuteSourceEntry.OnSubmitted("  Mic/Aux  ")
-	if got := sess.Config().VoiceSubtitles.OBSMuteSyncInput; got != "Mic/Aux" {
-		t.Fatalf("expected trimmed OBSMuteSyncInput 'Mic/Aux', got %q", got)
+	if got := sess.Config().Audio.OBSMicMuteSyncInput; got != "Mic/Aux" {
+		t.Fatalf("expected trimmed Audio.OBSMicMuteSyncInput 'Mic/Aux', got %q", got)
 	}
 	view.vsOBSMuteSyncCheck.SetChecked(true)
-	if !sess.Config().VoiceSubtitles.OBSMuteSyncEnabled {
-		t.Fatal("expected OBSMuteSyncEnabled=true after checking vsOBSMuteSyncCheck")
+	if !sess.Config().Audio.OBSMicMuteSyncEnabled {
+		t.Fatal("expected Audio.OBSMicMuteSyncEnabled=true after checking vsOBSMuteSyncCheck")
 	}
 	if !strings.Contains(view.vsOBSMuteStatusLabel.Text, "disconnected") {
 		t.Fatalf("expected disconnected open-mic status label, got %q", view.vsOBSMuteStatusLabel.Text)
+	}
+	test.Tap(view.micMuteBtn)
+	if !sess.IsMicMuted() {
+		t.Fatal("expected manual micMuteBtn tap to mute TownCrier microphone")
+	}
+	test.Tap(view.micMuteBtn)
+	if sess.IsMicMuted() {
+		t.Fatal("expected second micMuteBtn tap to unmute TownCrier microphone")
 	}
 	if err := sess.ControlVoiceSubtitles("pause"); err != nil {
 		t.Fatalf("ControlVoiceSubtitles pause: %v", err)

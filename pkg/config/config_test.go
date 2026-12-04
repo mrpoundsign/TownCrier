@@ -1119,8 +1119,14 @@ func TestVoiceDetectionMasterToggleAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load with OBS mute sync: %v", err)
 	}
-	if !loadedSync.VoiceSubtitles.OBSMuteSyncEnabled || loadedSync.VoiceSubtitles.OBSMuteSyncInput != "Shure MV7" {
-		t.Fatalf("expected OBS mute sync fields to round-trip and trim, got %+v", loadedSync.VoiceSubtitles)
+	if !loadedSync.Audio.OBSMicMuteSyncEnabled || loadedSync.Audio.OBSMicMuteSyncInput != "Shure MV7" {
+		t.Fatalf("expected legacy VoiceSubtitles OBS mute sync to migrate into AudioConfig, got %+v", loadedSync.Audio)
+	}
+	if loadedSync.VoiceSubtitles.OBSMuteSyncEnabled || loadedSync.VoiceSubtitles.OBSMuteSyncInput != "" {
+		t.Fatalf("expected legacy VoiceSubtitles OBS mute sync fields cleared after migration, got %+v", loadedSync.VoiceSubtitles)
+	}
+	if !loadedSync.EffectiveOBSMicMuteSyncEnabled() || loadedSync.EffectiveOBSMicMuteSyncInput() != "Shure MV7" {
+		t.Fatalf("expected EffectiveOBSMicMuteSync helpers to return migrated values")
 	}
 	if len(loadedSync.Bot.Triggers) == 0 || loadedSync.Bot.Triggers[0].OBSInputFilter != "Mic/Aux" || loadedSync.Bot.Triggers[0].OBSMuteState != "muted" {
 		t.Fatalf("expected OBS trigger filter fields to round-trip, got %+v", loadedSync.Bot.Triggers)

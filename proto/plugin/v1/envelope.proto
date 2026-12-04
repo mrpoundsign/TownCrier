@@ -35,6 +35,7 @@ message OnEventRequest {
     StreamEvent stream_event = 1;
     ModerationEvent moderation_event = 2;
     TTSSpeechLifecycleEvent tts_lifecycle = 3;
+    MicActivityEvent mic_activity = 4;
   }
 }
 

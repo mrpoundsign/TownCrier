@@ -143,3 +143,59 @@ func TestCaptureMonitorConcurrentProcessSamplesAndStop(t *testing.T) {
 	close(stopWorkers)
 	wg.Wait()
 }
+
+func TestCaptureMonitorMuteSuppressesGateAndSamples(t *testing.T) {
+	m := NewCaptureMonitor(-35.0, 200*time.Millisecond)
+
+	var activeEvents []bool
+	var levelCalls atomic.Int32
+	var sampleCalls atomic.Int32
+	m.SetOnActiveChange(func(active bool) {
+		activeEvents = append(activeEvents, active)
+	})
+	m.SetOnLevelUpdate(func(float32, bool) {
+		levelCalls.Add(1)
+	})
+	m.SetOnSamples(func([]float32) {
+		sampleCalls.Add(1)
+	})
+
+	t0 := time.Now()
+	loud := []float32{0.4, -0.4, 0.4, -0.4}
+	_, act := m.ProcessSamples(loud, t0)
+	if !act || !m.IsActive() {
+		t.Fatal("expected gate active before mute")
+	}
+
+	// Muting immediately resets active state and fires onActiveChange(false).
+	m.SetMuted(true)
+	if !m.IsMuted() || m.IsActive() {
+		t.Fatal("expected monitor muted and inactive after SetMuted(true)")
+	}
+	if len(activeEvents) != 2 || activeEvents[0] != true || activeEvents[1] != false {
+		t.Fatalf("expected activeEvents=[true, false], got %v", activeEvents)
+	}
+
+	prevLevels := levelCalls.Load()
+	prevSamples := sampleCalls.Load()
+	db, act := m.ProcessSamples(loud, t0.Add(50*time.Millisecond))
+	if db != MinCaptureDBFS || act || m.IsActive() {
+		t.Fatalf("expected muted ProcessSamples to return (%v, false), got (%v, %v)", MinCaptureDBFS, db, act)
+	}
+	if levelCalls.Load() != prevLevels || sampleCalls.Load() != prevSamples {
+		t.Fatal("expected muted ProcessSamples to suppress onLevelUpdate and onSamples")
+	}
+
+	// Unmuting restores normal processing.
+	m.SetMuted(false)
+	if m.IsMuted() {
+		t.Fatal("expected IsMuted()=false after SetMuted(false)")
+	}
+	_, act = m.ProcessSamples(loud, t0.Add(100*time.Millisecond))
+	if !act || !m.IsActive() {
+		t.Fatal("expected gate active again after unmuting")
+	}
+	if sampleCalls.Load() == prevSamples {
+		t.Fatal("expected onSamples to fire again after unmuting")
+	}
+}

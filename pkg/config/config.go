@@ -940,15 +940,38 @@ func NormalizeMicGateMode(mode string) string {
 }
 
 type AudioConfig struct {
-	DeviceID       string  `json:"device_id"`
-	DeviceName     string  `json:"device_name"`
-	Volume         float32 `json:"volume"`                     // 0.0 to 1.0
-	MicGateMode    string  `json:"mic_gate_mode,omitempty"`    // "off", "duck", "pause"
-	MicDeviceID    string  `json:"mic_device_id,omitempty"`    // capture device ID hex (empty = system default)
-	MicDeviceName  string  `json:"mic_device_name,omitempty"`  // capture device display name
-	MicThresholdDB float32 `json:"mic_threshold_db,omitempty"` // RMS activation threshold in dBFS (default -35.0)
-	MicDuckLevel   float32 `json:"mic_duck_level,omitempty"`   // ducked volume multiplier 0.05..0.80 (default 0.20)
-	MicReleaseMs   int     `json:"mic_release_ms,omitempty"`   // release hold delay in ms (default 600)
+	DeviceID              string  `json:"device_id"`
+	DeviceName            string  `json:"device_name"`
+	Volume                float32 `json:"volume"`                             // 0.0 to 1.0
+	MicGateMode           string  `json:"mic_gate_mode,omitempty"`            // "off", "duck", "pause"
+	MicDeviceID           string  `json:"mic_device_id,omitempty"`            // capture device ID hex (empty = system default)
+	MicDeviceName         string  `json:"mic_device_name,omitempty"`          // capture device display name
+	MicThresholdDB        float32 `json:"mic_threshold_db,omitempty"`         // RMS activation threshold in dBFS (default -35.0)
+	MicDuckLevel          float32 `json:"mic_duck_level,omitempty"`           // ducked volume multiplier 0.05..0.80 (default 0.20)
+	MicReleaseMs          int     `json:"mic_release_ms,omitempty"`           // release hold delay in ms (default 600)
+	OBSMicMuteSyncEnabled bool    `json:"obs_mic_mute_sync_enabled,omitempty"` // mute TownCrier mic across app when OBS input is muted
+	OBSMicMuteSyncInput   string  `json:"obs_mic_mute_sync_input,omitempty"`   // OBS audio input name to mirror mute state from
+}
+
+// EffectiveOBSMicMuteSyncEnabled reports whether app-wide OBS mic mute sync is enabled,
+// checking Audio.OBSMicMuteSyncEnabled with fallback to legacy VoiceSubtitles.OBSMuteSyncEnabled.
+func (c *Config) EffectiveOBSMicMuteSyncEnabled() bool {
+	if c == nil {
+		return false
+	}
+	return c.Audio.OBSMicMuteSyncEnabled || c.VoiceSubtitles.OBSMuteSyncEnabled
+}
+
+// EffectiveOBSMicMuteSyncInput returns the configured OBS audio input name for app-wide mic mute sync,
+// falling back to legacy VoiceSubtitles.OBSMuteSyncInput when unset.
+func (c *Config) EffectiveOBSMicMuteSyncInput() string {
+	if c == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(c.Audio.OBSMicMuteSyncInput); v != "" {
+		return v
+	}
+	return strings.TrimSpace(c.VoiceSubtitles.OBSMuteSyncInput)
 }
 
 // TTS operational output modes while the TTS engine remains warm in memory.
@@ -2607,6 +2630,15 @@ func migrate(cfg *Config) error {
 	if cfg.Audio.MicReleaseMs <= 0 {
 		cfg.Audio.MicReleaseMs = DefaultMicReleaseMs
 	}
+	if !cfg.Audio.OBSMicMuteSyncEnabled && cfg.VoiceSubtitles.OBSMuteSyncEnabled {
+		cfg.Audio.OBSMicMuteSyncEnabled = true
+	}
+	if strings.TrimSpace(cfg.Audio.OBSMicMuteSyncInput) == "" && strings.TrimSpace(cfg.VoiceSubtitles.OBSMuteSyncInput) != "" {
+		cfg.Audio.OBSMicMuteSyncInput = strings.TrimSpace(cfg.VoiceSubtitles.OBSMuteSyncInput)
+	}
+	cfg.Audio.OBSMicMuteSyncInput = strings.TrimSpace(cfg.Audio.OBSMicMuteSyncInput)
+	cfg.VoiceSubtitles.OBSMuteSyncEnabled = false
+	cfg.VoiceSubtitles.OBSMuteSyncInput = ""
 	if cfg.TTS.AlertCooldownMs <= 0 {
 		cfg.TTS.AlertCooldownMs = DefaultAlertCooldownMs
 		cfg.TTS.PlayAlertWhenDisabled = true
