@@ -265,4 +265,6 @@ func TestVoicePickerDialogsRenderSmoke(t *testing.T) {
 
 	ShowVoiceSpeedDialog(win, session, "Edit Voice & Speed", "supertonic:f1", 1.0, nil, nil)
 	ShowPermittedVoicesDialog(win, session, []string{tts.ModelSupertonic, tts.ModelKokoro}, nil, nil, nil)
+	ShowAutoBlendsDialog(win, session, []string{tts.ModelSupertonic, tts.ModelKokoro}, nil, 0, nil)
+	ShowAutoBlendsDialog(win, session, []string{tts.ModelSupertonic, tts.ModelKokoro}, []string{"af_nicole"}, 20, nil)
 }

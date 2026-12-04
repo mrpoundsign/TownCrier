@@ -54,7 +54,7 @@ func NewFamilySherpaEngine(family string, modelDir string, numThreads int, useGP
 		numThreads:     numThreads,
 		useGPU:         useGPU,
 		maxClauseWords: DefaultMaxClauseWords,
-		customBlends:   filterBlendsForFamily(family, CustomVoiceBlends()),
+		customBlends:   filterBlendsForFamily(family, AllEngineBlends()),
 	}
 
 	if err := e.ensureLoadedLocked(); err != nil {

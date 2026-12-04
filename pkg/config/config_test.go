@@ -1773,3 +1773,39 @@ func TestCustomVoiceBlendsNormalizeCloneAndMigrate(t *testing.T) {
 	}
 }
 
+func TestAutoBlendAndReservedVoiceConfigNormalization(t *testing.T) {
+	if got := NormalizeAutoBlendCount(-5); got != 0 {
+		t.Fatalf("NormalizeAutoBlendCount(-5) = %d, want 0", got)
+	}
+	if got := NormalizeAutoBlendCount(40); got != 40 {
+		t.Fatalf("NormalizeAutoBlendCount(40) = %d, want 40", got)
+	}
+	if got := NormalizeAutoBlendCount(250); got != MaxAutoBlendCount {
+		t.Fatalf("NormalizeAutoBlendCount(250) = %d, want %d", got, MaxAutoBlendCount)
+	}
+
+	cfg := DefaultConfig()
+	cfg.GlobalChatRules.AutoBlendCount = 150
+	cfg.GlobalChatRules.AvoidReservedChatterVoices = true
+
+	cloned := cfg.Clone()
+	if cloned.GlobalChatRules.AutoBlendCount != 150 || !cloned.GlobalChatRules.AvoidReservedChatterVoices {
+		t.Fatalf("expected Clone() to preserve auto-blend/reserved fields, got %+v", cloned.GlobalChatRules)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.GlobalChatRules.AutoBlendCount != MaxAutoBlendCount {
+		t.Fatalf("expected Load() to clamp AutoBlendCount to %d, got %d", MaxAutoBlendCount, loaded.GlobalChatRules.AutoBlendCount)
+	}
+	if !loaded.GlobalChatRules.AvoidReservedChatterVoices {
+		t.Fatalf("expected Load() to round-trip AvoidReservedChatterVoices=true")
+	}
+}
+

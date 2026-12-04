@@ -226,11 +226,29 @@ func (m *MultiEngine) Voices() []string {
 	return all
 }
 
-// SyncCustomBlends updates the global blend registry and reloads any loaded blend-capable
-// family engines whose effective blend list changed.
+// SyncCustomBlends updates the global custom blend registry and reloads any loaded blend-capable
+// family engines whose effective blend list (custom + auto) changed.
 func (m *MultiEngine) SyncCustomBlends(blends []config.CustomVoiceBlend) error {
 	SetCustomVoiceBlends(blends)
+	return m.reloadEngineBlends()
+}
 
+// SyncAutoBlends updates the global auto-blend registry and reloads any loaded blend-capable
+// family engines whose effective blend list (custom + auto) changed.
+func (m *MultiEngine) SyncAutoBlends(autoBlends []config.CustomVoiceBlend) error {
+	SetAutoVoiceBlends(autoBlends)
+	return m.reloadEngineBlends()
+}
+
+// SyncAllBlends updates both custom and auto-blend registries and reloads any loaded blend-capable
+// family engines whose effective blend list changed.
+func (m *MultiEngine) SyncAllBlends(customBlends, autoBlends []config.CustomVoiceBlend) error {
+	SetCustomVoiceBlends(customBlends)
+	SetAutoVoiceBlends(autoBlends)
+	return m.reloadEngineBlends()
+}
+
+func (m *MultiEngine) reloadEngineBlends() error {
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
@@ -254,7 +272,7 @@ func (m *MultiEngine) SyncCustomBlends(blends []config.CustomVoiceBlend) error {
 	}
 	m.mu.RUnlock()
 
-	norm := CustomVoiceBlends()
+	norm := AllEngineBlends()
 	for _, eng := range targets {
 		if err := eng.ReloadWithBlends(norm, nil); err != nil {
 			return err
@@ -291,7 +309,7 @@ func (m *MultiEngine) SynthesizeBlendPreview(blend config.CustomVoiceBlend, text
 		return nil, 0, fmt.Errorf("%s model pack is not currently enabled", name)
 	}
 
-	if err := eng.ReloadWithBlends(CustomVoiceBlends(), &pb); err != nil {
+	if err := eng.ReloadWithBlends(AllEngineBlends(), &pb); err != nil {
 		return nil, 0, err
 	}
 	return eng.Synthesize(text, pb.ID, speed)

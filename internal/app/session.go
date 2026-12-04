@@ -171,6 +171,12 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 
 	cfgClone := cfg.Clone()
 	tts.SetCustomVoiceBlends(cfgClone.TTS.CustomBlends)
+	tts.SetAutoVoiceBlends(tts.EffectiveAutoBlends(
+		cfgClone.TTS.EffectiveEnabledModels(),
+		cfgClone.GlobalChatRules.DisabledChatterVoices,
+		cfgClone.GlobalChatRules.HashChatterVoices,
+		cfgClone.GlobalChatRules.AutoBlendCount,
+	))
 	initMode := config.NormalizeTTSOutputMode(cfgClone.TTS.OutputMode)
 	trSvc := translate.NewService()
 	if loc := strings.TrimSpace(configStore.Location()); loc != "" {
@@ -211,15 +217,24 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	s.micMonitor.SetOnLevelUpdate(s.handleMicGateLevelUpdate)
 	s.micMonitor.SetOnSamples(s.handleCapturedMicSamples)
 	router.SetVoicePoolProvider(func(c *config.Config) []string {
+		var voices []string
+		var models []string
 		if eng := s.Engine(); eng != nil {
-			if voices := eng.Voices(); len(voices) > 0 {
-				return voices
+			voices = slices.Clone(eng.Voices())
+			if me, ok := eng.(*tts.MultiEngine); ok {
+				models = me.LoadedFamilies()
 			}
 		}
-		if c != nil {
-			return tts.VoiceIDsForModels(c.TTS.EffectiveEnabledModels())
+		if len(models) == 0 && c != nil {
+			models = c.TTS.EffectiveEnabledModels()
 		}
-		return nil
+		if len(voices) == 0 && len(models) > 0 {
+			voices = tts.VoiceIDsForModels(models)
+		}
+		if c != nil && c.GlobalChatRules.AutoBlendCount > 0 && len(models) > 0 {
+			voices = append(voices, tts.AutoVoiceIDsForModels(models)...)
+		}
+		return voices
 	})
 
 	s.twitchConnector = twitch.NewConnector(
@@ -898,6 +913,12 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	s.cfg = newCfg.Clone()
 	cfgSnap := s.cfg.Clone()
 	tts.SetCustomVoiceBlends(cfgSnap.TTS.CustomBlends)
+	tts.SetAutoVoiceBlends(tts.EffectiveAutoBlends(
+		cfgSnap.TTS.EffectiveEnabledModels(),
+		cfgSnap.GlobalChatRules.DisabledChatterVoices,
+		cfgSnap.GlobalChatRules.HashChatterVoices,
+		cfgSnap.GlobalChatRules.AutoBlendCount,
+	))
 	elog := s.eventLog
 	running := s.running
 	tw := s.twitchConnector
@@ -1609,8 +1630,13 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 			}
 		}
 		s.streamMu.Unlock()
-		if startedSID > 0 && s.wsServer != nil && s.wsServer.IsRunning() {
-			s.wsServer.BroadcastOverlayChatReload(startedSID)
+		if startedSID > 0 {
+			if s.router != nil {
+				s.router.ResetChatterVoices()
+			}
+			if s.wsServer != nil && s.wsServer.IsRunning() {
+				s.wsServer.BroadcastOverlayChatReload(startedSID)
+			}
 		}
 	}
 }
@@ -1754,8 +1780,13 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 		return false
 	}()
 
-	if startedNewStreamSession && s.botEngine != nil {
-		s.botEngine.OnStreamSessionStart()
+	if startedNewStreamSession {
+		if s.router != nil {
+			s.router.ResetChatterVoices()
+		}
+		if s.botEngine != nil {
+			s.botEngine.OnStreamSessionStart()
+		}
 	}
 	if (startedNewStreamSession || (newSessionID > 0 && newSessionID != prevSessionID)) && s.wsServer != nil && s.wsServer.IsRunning() {
 		s.wsServer.BroadcastOverlayChatReload(newSessionID)
@@ -3866,6 +3897,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	}
 	if !s.IsPanicked() && s.router != nil {
 		s.router.RecordSpoken(event, cfg)
+		s.router.RecordChatterVoice(event, resolved.VoiceID)
 	}
 
 	s.mu.RLock()

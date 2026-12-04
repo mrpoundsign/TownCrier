@@ -389,6 +389,12 @@ func run() error {
 					maxClause = tts.DefaultMaxClauseWords
 				}
 				tts.SetCustomVoiceBlends(cfg.TTS.CustomBlends)
+				tts.SetAutoVoiceBlends(tts.EffectiveAutoBlends(
+					enabledModels,
+					cfg.GlobalChatRules.DisabledChatterVoices,
+					cfg.GlobalChatRules.HashChatterVoices,
+					cfg.GlobalChatRules.AutoBlendCount,
+				))
 				log.Printf("Initializing MultiEngine (models=%v, threads=%d, gpu=%v)...", enabledModels, threads, cfg.TTS.UseGPU)
 				eng, engErr := tts.NewMultiEngine(modelDir, enabledModels, threads, cfg.TTS.UseGPU, maxClause, cfg.TTS.IdleUnloadMinutes)
 				if engErr != nil {

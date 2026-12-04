@@ -401,6 +401,10 @@ type SettingsView struct {
 	rulesUnknownGenderSelect          *widget.Select
 	rulesPermittedVoicesLabel         *widget.Label
 	rulesPermittedVoicesBtn           *widget.Button
+	rulesAvoidReservedCheck           *widget.Check
+	rulesAutoBlendSlider              *widget.Slider
+	rulesAutoBlendValueLabel          *widget.Label
+	rulesViewAutoBlendsBtn            *widget.Button
 	hotkeyCtrlCheck                   *widget.Check
 	hotkeyShiftCheck                  *widget.Check
 	hotkeyAltCheck                    *widget.Check
@@ -1108,6 +1112,7 @@ func (v *SettingsView) RefreshVoices() {
 		if v.rulesPermittedVoicesLabel != nil {
 			v.rulesPermittedVoicesLabel.SetText(FormatPermittedVoicesSummary(cfg.TTS.EffectiveEnabledModels(), cfg.GlobalChatRules.DisabledChatterVoices))
 		}
+		v.syncAutoBlendUIState(cfg)
 		v.refreshPlatformOverrides()
 	})
 }
@@ -1432,6 +1437,18 @@ func (v *SettingsView) SyncFromConfig() {
 			v.rulesPermittedVoicesBtn.Disable()
 		}
 	}
+	if v.rulesAvoidReservedCheck != nil {
+		v.rulesAvoidReservedCheck.SetChecked(v.cfg.GlobalChatRules.AvoidReservedChatterVoices)
+		if v.cfg.GlobalChatRules.HashChatterVoices {
+			v.rulesAvoidReservedCheck.Enable()
+		} else {
+			v.rulesAvoidReservedCheck.Disable()
+		}
+	}
+	if v.rulesAutoBlendSlider != nil {
+		v.rulesAutoBlendSlider.SetValue(float64(config.NormalizeAutoBlendCount(v.cfg.GlobalChatRules.AutoBlendCount)))
+	}
+	v.syncAutoBlendUIState(v.cfg)
 	if v.defaultBadWordsCheck != nil {
 		v.defaultBadWordsCheck.SetChecked(v.cfg.Safety.BlockDefaultBadWords)
 	}
@@ -6032,6 +6049,13 @@ func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
 		v.mu.Unlock()
 
 		v.setStatus("Reloading neural TTS engine(s)...")
+		curCfg := v.currentConfig()
+		tts.SetAutoVoiceBlends(tts.EffectiveAutoBlends(
+			enabledModels,
+			curCfg.GlobalChatRules.DisabledChatterVoices,
+			curCfg.GlobalChatRules.HashChatterVoices,
+			curCfg.GlobalChatRules.AutoBlendCount,
+		))
 		eng, err := tts.NewMultiEngine(v.modelDir, enabledModels, threads, useGPU, maxClause, idleMin)
 
 		fyne.Do(func() {
@@ -6189,6 +6213,13 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 		var engErr error
 		if !testing.Testing() {
 			v.setStatus("Reloading neural TTS engine(s)...")
+			curCfg := v.currentConfig()
+			tts.SetAutoVoiceBlends(tts.EffectiveAutoBlends(
+				enabledModels,
+				curCfg.GlobalChatRules.DisabledChatterVoices,
+				curCfg.GlobalChatRules.HashChatterVoices,
+				curCfg.GlobalChatRules.AutoBlendCount,
+			))
 			eng, engErr = tts.NewMultiEngine(v.modelDir, enabledModels, threads, useGPU, maxClause, idleMin)
 		}
 
@@ -6371,6 +6402,96 @@ const (
 	IgnoreMentionsOptionAll               = "Ignore All @ Mentions & Replies"
 )
 
+func formatAutoBlendSummary(enabledModels, disabledVoices []string, hashEnabled bool, count int) string {
+	if !tts.HasBlendCapableModel(enabledModels) {
+		return "Unavailable (enable Kokoro or Supertonic)"
+	}
+	cnt := config.NormalizeAutoBlendCount(count)
+	if cnt <= 0 {
+		return "0 (Off)"
+	}
+	actual, ramMB, diskMB := tts.EstimateAutoBlendFootprint(enabledModels, disabledVoices, cnt)
+	if actual <= 0 {
+		return "0 (no blendable pairs available)"
+	}
+	suffix := ""
+	if !hashEnabled {
+		suffix = " [inactive]"
+	}
+	return fmt.Sprintf("%d voices (~%.1f MB RAM, ~%.1f MB disk)%s", actual, ramMB, diskMB, suffix)
+}
+
+func (v *SettingsView) syncAutoBlendUIState(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	models := cfg.TTS.EffectiveEnabledModels()
+	hasBlendable := tts.HasBlendCapableModel(models)
+	if v.rulesAutoBlendValueLabel != nil {
+		v.rulesAutoBlendValueLabel.SetText(formatAutoBlendSummary(
+			models,
+			cfg.GlobalChatRules.DisabledChatterVoices,
+			cfg.GlobalChatRules.HashChatterVoices,
+			cfg.GlobalChatRules.AutoBlendCount,
+		))
+	}
+	if v.rulesAutoBlendSlider != nil {
+		if cfg.GlobalChatRules.HashChatterVoices && hasBlendable {
+			v.rulesAutoBlendSlider.Enable()
+		} else {
+			v.rulesAutoBlendSlider.Disable()
+		}
+	}
+	if v.rulesViewAutoBlendsBtn != nil {
+		if cfg.GlobalChatRules.HashChatterVoices && hasBlendable && config.NormalizeAutoBlendCount(cfg.GlobalChatRules.AutoBlendCount) > 0 {
+			v.rulesViewAutoBlendsBtn.Enable()
+		} else {
+			v.rulesViewAutoBlendsBtn.Disable()
+		}
+	}
+}
+
+func (v *SettingsView) syncAutoBlendsAsync() {
+	cfg := v.currentConfig()
+	autoBlends := tts.EffectiveAutoBlends(
+		cfg.TTS.EffectiveEnabledModels(),
+		cfg.GlobalChatRules.DisabledChatterVoices,
+		cfg.GlobalChatRules.HashChatterVoices,
+		cfg.GlobalChatRules.AutoBlendCount,
+	)
+	tts.SetAutoVoiceBlends(autoBlends)
+
+	if v.session == nil {
+		v.setStatus("Updated pre-compiled blended voice pool.")
+		return
+	}
+	eng := v.session.Engine()
+	me, ok := eng.(*tts.MultiEngine)
+	if !ok || me == nil {
+		v.setStatus("Updated pre-compiled blended voice pool.")
+		return
+	}
+	if testing.Testing() {
+		return
+	}
+
+	v.setStatus("Compiling pre-compiled blended voice pool...")
+	go func() {
+		syncErr := me.SyncAutoBlends(autoBlends)
+		fyne.Do(func() {
+			if syncErr != nil {
+				v.setStatus(fmt.Sprintf("⚠️ Auto-blend pool saved, but engine reload failed: %v", syncErr))
+				return
+			}
+			if len(autoBlends) == 0 {
+				v.setStatus("✓ Disabled pre-compiled blended voice pool.")
+			} else {
+				v.setStatus(fmt.Sprintf("✓ Ready: %d pre-compiled blended voices active.", len(autoBlends)))
+			}
+		})
+	}()
+}
+
 var IgnoreMentionsOptions = []string{
 	IgnoreMentionsOptionOff,
 	IgnoreMentionsOptionRepliesAndLeading,
@@ -6403,6 +6524,7 @@ const (
 	UnknownGenderOptionBalanced        = "Balanced 50/50 (Feminine & Masculine)"
 	UnknownGenderOptionPreferFeminine  = "Prefer Feminine Voices"
 	UnknownGenderOptionPreferMasculine = "Prefer Masculine Voices"
+	UnknownGenderOptionPreferNeutral   = "Prefer Neutral / Blended Voices"
 	UnknownGenderOptionDefaultVoice    = "Use Global Default Voice"
 )
 
@@ -6410,6 +6532,7 @@ var UnknownGenderPolicyOptions = []string{
 	UnknownGenderOptionBalanced,
 	UnknownGenderOptionPreferFeminine,
 	UnknownGenderOptionPreferMasculine,
+	UnknownGenderOptionPreferNeutral,
 	UnknownGenderOptionDefaultVoice,
 }
 
@@ -6419,6 +6542,8 @@ func UnknownGenderPolicyToOption(policy string) string {
 		return UnknownGenderOptionPreferFeminine
 	case config.UnknownGenderPreferMasculine:
 		return UnknownGenderOptionPreferMasculine
+	case config.UnknownGenderPreferNeutral:
+		return UnknownGenderOptionPreferNeutral
 	case config.UnknownGenderDefaultVoice:
 		return UnknownGenderOptionDefaultVoice
 	default:
@@ -6432,6 +6557,8 @@ func OptionToUnknownGenderPolicy(opt string) string {
 		return config.UnknownGenderPreferFeminine
 	case UnknownGenderOptionPreferMasculine:
 		return config.UnknownGenderPreferMasculine
+	case UnknownGenderOptionPreferNeutral:
+		return config.UnknownGenderPreferNeutral
 	case UnknownGenderOptionDefaultVoice:
 		return config.UnknownGenderDefaultVoice
 	default:
@@ -6631,7 +6758,12 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 				})
 				cfgNow := v.currentConfig()
 				permittedVoicesLabel.SetText(FormatPermittedVoicesSummary(cfgNow.TTS.EffectiveEnabledModels(), cfgNow.GlobalChatRules.DisabledChatterVoices))
-				v.setStatus("Permitted auto-assign voices updated.")
+				v.syncAutoBlendUIState(cfgNow)
+				if cfgNow.GlobalChatRules.HashChatterVoices && cfgNow.GlobalChatRules.AutoBlendCount > 0 {
+					v.syncAutoBlendsAsync()
+				} else {
+					v.setStatus("Permitted auto-assign voices updated.")
+				}
 			},
 			v.setStatus,
 		)
@@ -6639,6 +6771,79 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 	v.rulesPermittedVoicesBtn = permittedVoicesBtn
 
 	permittedVoicesRow := NewFormRow(234, "Permitted Auto-Assign Voices:", container.NewBorder(nil, nil, nil, permittedVoicesBtn, permittedVoicesLabel))
+
+	avoidReservedCheck := widget.NewCheck("Avoid assigning default & saved viewer voices to newcomers (when others are free)", func(b bool) {
+		v.updateConfig(func(c *config.Config) {
+			c.GlobalChatRules.AvoidReservedChatterVoices = b
+		})
+	})
+	avoidReservedCheck.SetChecked(v.cfg.GlobalChatRules.AvoidReservedChatterVoices)
+	v.rulesAvoidReservedCheck = avoidReservedCheck
+
+	autoBlendValueLabel := widget.NewLabel(formatAutoBlendSummary(
+		v.cfg.TTS.EffectiveEnabledModels(),
+		v.cfg.GlobalChatRules.DisabledChatterVoices,
+		v.cfg.GlobalChatRules.HashChatterVoices,
+		v.cfg.GlobalChatRules.AutoBlendCount,
+	))
+	autoBlendValueLabel.Truncation = fyne.TextTruncateEllipsis
+	v.rulesAutoBlendValueLabel = autoBlendValueLabel
+
+	viewAutoBlendsBtn := widget.NewButtonWithIcon("View Blends...", theme.VisibilityIcon(), func() {
+		cur := v.currentConfig()
+		ShowAutoBlendsDialog(
+			v.window,
+			v.session,
+			cur.TTS.EffectiveEnabledModels(),
+			cur.GlobalChatRules.DisabledChatterVoices,
+			cur.GlobalChatRules.AutoBlendCount,
+			v.setStatus,
+		)
+	})
+	v.rulesViewAutoBlendsBtn = viewAutoBlendsBtn
+
+	autoBlendSlider := widget.NewSlider(0, float64(config.MaxAutoBlendCount))
+	autoBlendSlider.Step = float64(config.AutoBlendStep)
+	autoBlendSlider.SetValue(float64(config.NormalizeAutoBlendCount(v.cfg.GlobalChatRules.AutoBlendCount)))
+	autoBlendSlider.OnChanged = func(val float64) {
+		if v.initializing {
+			return
+		}
+		cnt := config.NormalizeAutoBlendCount(int(math.Round(val)))
+		cur := v.currentConfig()
+		autoBlendValueLabel.SetText(formatAutoBlendSummary(
+			cur.TTS.EffectiveEnabledModels(),
+			cur.GlobalChatRules.DisabledChatterVoices,
+			cur.GlobalChatRules.HashChatterVoices,
+			cnt,
+		))
+		if cur.GlobalChatRules.HashChatterVoices && tts.HasBlendCapableModel(cur.TTS.EffectiveEnabledModels()) && cnt > 0 {
+			viewAutoBlendsBtn.Enable()
+		} else {
+			viewAutoBlendsBtn.Disable()
+		}
+	}
+	autoBlendSlider.OnChangeEnded = func(val float64) {
+		if v.initializing {
+			return
+		}
+		cnt := config.NormalizeAutoBlendCount(int(math.Round(val)))
+		prev := v.currentConfig().GlobalChatRules.AutoBlendCount
+		v.updateConfig(func(c *config.Config) {
+			c.GlobalChatRules.AutoBlendCount = cnt
+		})
+		cur := v.currentConfig()
+		v.syncAutoBlendUIState(cur)
+		if cnt != prev && cur.GlobalChatRules.HashChatterVoices {
+			v.syncAutoBlendsAsync()
+		}
+	}
+	v.rulesAutoBlendSlider = autoBlendSlider
+	autoBlendTrailing := container.NewHBox(
+		container.New(&minWidthLayout{minWidth: 230}, autoBlendValueLabel),
+		viewAutoBlendsBtn,
+	)
+	autoBlendRow := NewFormRow(234, "Pre-Compiled Blended Pool:", container.NewBorder(nil, nil, nil, autoBlendTrailing, autoBlendSlider))
 
 	smartGenderCheck := widget.NewCheck("Smart Gender Detection (Chat Pronouns + Username Analysis)", func(b bool) {
 		if v.cfg.GlobalChatRules.HashChatterVoices && b {
@@ -6654,10 +6859,11 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 	smartGenderCheck.SetChecked(v.cfg.GlobalChatRules.SmartGenderVoices)
 	v.rulesSmartGenderCheck = smartGenderCheck
 
-	hashVoicesCheck := widget.NewCheck("Assign Unique Voices to Chatters Automatically (Deterministic Hash — Never Pollutes Viewers List)", func(b bool) {
+	hashVoicesCheck := widget.NewCheck("Assign Unique Voices to Chatters Automatically (Collision-Aware Hash — Never Pollutes Viewers List)", func(b bool) {
 		if b {
 			smartGenderCheck.Enable()
 			permittedVoicesBtn.Enable()
+			avoidReservedCheck.Enable()
 			if smartGenderCheck.Checked {
 				unknownGenderSelect.Enable()
 			} else {
@@ -6667,10 +6873,16 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 			smartGenderCheck.Disable()
 			unknownGenderSelect.Disable()
 			permittedVoicesBtn.Disable()
+			avoidReservedCheck.Disable()
 		}
 		v.updateConfig(func(c *config.Config) {
 			c.GlobalChatRules.HashChatterVoices = b
 		})
+		cur := v.currentConfig()
+		v.syncAutoBlendUIState(cur)
+		if cur.GlobalChatRules.AutoBlendCount > 0 {
+			v.syncAutoBlendsAsync()
+		}
 		v.refreshPlatformOverrides()
 	})
 	hashVoicesCheck.SetChecked(v.cfg.GlobalChatRules.HashChatterVoices)
@@ -6680,9 +6892,11 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 		smartGenderCheck.Disable()
 		unknownGenderSelect.Disable()
 		permittedVoicesBtn.Disable()
+		avoidReservedCheck.Disable()
 	} else if !v.cfg.GlobalChatRules.SmartGenderVoices {
 		unknownGenderSelect.Disable()
 	}
+	v.syncAutoBlendUIState(v.cfg)
 
 	speakerGroup := NewSubgroupBox(container.NewVBox(
 		checkNames,
@@ -6701,6 +6915,8 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 			smartGenderCheck,
 			unknownGenderRow,
 			permittedVoicesRow,
+			avoidReservedCheck,
+			autoBlendRow,
 		)),
 	))
 	mentionHintLbl := widget.NewLabel("Reads all @ mentions and replies normally. Choose an ignore mode above to reveal broadcaster exception and chime controls.")

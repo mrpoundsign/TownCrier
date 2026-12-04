@@ -1271,19 +1271,36 @@ const (
 	UnknownGenderBalanced        = "balanced"
 	UnknownGenderPreferFeminine  = "prefer_feminine"
 	UnknownGenderPreferMasculine = "prefer_masculine"
+	UnknownGenderPreferNeutral   = "prefer_neutral"
 	UnknownGenderDefaultVoice    = "default_voice"
 
 	DefaultCoalesceConsecutiveSeconds = 20
 	DefaultCopypastaWindowSeconds     = 30
+
+	MaxAutoBlendCount = 100
+	AutoBlendStep     = 10
 )
 
-// NormalizeUnknownGenderPolicy returns a canonical UnknownGenderPolicy ("balanced", "prefer_feminine", "prefer_masculine", or "default_voice").
+// NormalizeAutoBlendCount clamps the requested pre-compiled auto-blend pool size to [0, MaxAutoBlendCount].
+func NormalizeAutoBlendCount(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if n >= MaxAutoBlendCount {
+		return MaxAutoBlendCount
+	}
+	return n
+}
+
+// NormalizeUnknownGenderPolicy returns a canonical UnknownGenderPolicy ("balanced", "prefer_feminine", "prefer_masculine", "prefer_neutral", or "default_voice").
 func NormalizeUnknownGenderPolicy(policy string) string {
 	switch strings.ToLower(strings.TrimSpace(policy)) {
 	case UnknownGenderPreferFeminine, "feminine", "female", "f":
 		return UnknownGenderPreferFeminine
 	case UnknownGenderPreferMasculine, "masculine", "male", "m":
 		return UnknownGenderPreferMasculine
+	case UnknownGenderPreferNeutral, "neutral", "n", "blended":
+		return UnknownGenderPreferNeutral
 	case UnknownGenderDefaultVoice, "default":
 		return UnknownGenderDefaultVoice
 	default:
@@ -1321,6 +1338,8 @@ type GlobalChatRules struct {
 	SmartGenderVoices                 bool     `json:"smart_gender_voices,omitempty"`
 	UnknownGenderPolicy               string   `json:"unknown_gender_policy,omitempty"`
 	DisabledChatterVoices             []string `json:"disabled_chatter_voices,omitempty"`
+	AutoBlendCount                    int      `json:"auto_blend_count,omitempty"`
+	AvoidReservedChatterVoices        bool     `json:"avoid_reserved_chatter_voices,omitempty"`
 	DefaultVoice                      string   `json:"default_voice"`
 	DefaultSpeed                      float32  `json:"default_speed"`
 }
@@ -2643,6 +2662,7 @@ func migrate(cfg *Config) error {
 		cfg.TTS.EnabledModels = cfg.TTS.EffectiveEnabledModels()
 	}
 	cfg.TTS.CustomBlends = NormalizeCustomVoiceBlends(cfg.TTS.CustomBlends)
+	cfg.GlobalChatRules.AutoBlendCount = NormalizeAutoBlendCount(cfg.GlobalChatRules.AutoBlendCount)
 
 	// Ensure any model family referenced by assigned voices (global, viewers, platforms) is enabled
 	enabledSet := make(map[string]bool, len(cfg.TTS.EnabledModels))

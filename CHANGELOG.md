@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **Session-Aware Chatter Voice Collision Avoidance & Pre-Compiled Auto-Blend Pool (`pkg/chat`, `pkg/tts`, `internal/app`, `internal/ui`)**:
+  - Added `chat.ChatterVoiceTracker` (`pkg/chat/voice_tracker.go`) so unique chatter voices use each user's deterministic FNV-1a hash as their preferred home slot while probing forward in the same gender pool when another active chatter in the session already holds that voice (falling back to least-used / least-recently-used only when the pool is saturated).
+  - Added an opt-in **Avoid assigning default & saved viewer voices to newcomers** setting (`GlobalChatRules.AvoidReservedChatterVoices`) in **Settings → Chat Rules**.
+  - Added an opt-in **Pre-Compiled Blended Pool** slider (`0–100`, step `10`, default `0`; `GlobalChatRules.AutoBlendCount`) with live RAM/disk estimates and a **View Blends...** modal (`ShowAutoBlendsDialog` with search, gender filter, and audio preview) that deterministically pre-compiles a 3-way split across Feminine (`F×F`), Masculine (`M×M`), and Neutral (`50/50 M×F`, Male then Neutral tie-break) blends across enabled Kokoro (including Kokoro International) and Supertonic voice packs without cluttering manual voice pickers or the Voice Blender, plus a **Prefer Neutral / Blended Voices** option for unknown-gender chatters (`they/them` also prefers Neutral when available).
 - **OBS Chat Overlay: Events & Likes Summary Position (Default Bottom) & Chat Scroll Direction**:
   - Added **Events & Likes Bar** (`WebSocketConfig.ChatOverlaySummaryPosition`: `Bottom (Default)` or `Top`, plus `?summary_pos=` URL override) and **Chat Scroll Direction** (`WebSocketConfig.ChatOverlayScrollDirection`: `Scroll Up (Newest at Bottom)` or `Scroll Down (Newest at Top)`, plus `?scroll=` URL override) in **Settings → OBS & Overlays → Chat & TTS Style** across `/overlay/chat`, Unified `/overlay`, and Live Preview.
 - **Log Windows: Configurable Scroll Direction & Alerts Summary Position**:
