@@ -28,6 +28,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/ui"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	pkglogging "github.com/mrpoundsign/TownCrier/pkg/logging"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
@@ -112,7 +113,8 @@ func run() error {
 	if earlyLogPath == "" && isolatedConfigDir != "" {
 		earlyLogPath = filepath.Join(isolatedConfigDir, "logs", "towncrier.log")
 	}
-	logPath, err := logging.Init(earlyLogPath)
+	earlyLogCWD := pkglogging.ParseLogCWDFlag(os.Args)
+	logPath, err := logging.InitWithMirror(earlyLogPath, earlyLogCWD)
 	if err != nil {
 		log.Printf("Warning: failed to initialize persistent log file: %v", err)
 	} else {
@@ -125,12 +127,14 @@ func run() error {
 	flag.CommandLine.SetOutput(log.Writer())
 
 	logFlag := flag.String("log", "", "Path to custom log file")
+	logCWDFlag := flag.Bool("log-cwd", false, "Also mirror logs to towncrier.log in the current working directory (for testing)")
 	configDirFlag := flag.String("config-dir", "", "Use an isolated configuration and data directory (in-memory secrets, separate instance lock)")
 	twitchChannelFlag := flag.String("twitch-channel", "", "Twitch channel name to configure")
 	pprofFlag := flag.String("pprof", "", "Start pprof HTTP server on address (e.g. 127.0.0.1:6060)")
 	cpuProfileFlag := flag.String("cpuprofile", "", "Write CPU profile to file")
 	flag.Parse()
 	_ = logFlag
+	_ = logCWDFlag
 	_ = configDirFlag
 
 	if *cpuProfileFlag != "" {

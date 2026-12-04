@@ -16,6 +16,7 @@ import (
 	"fyne.io/fyne/v2/test"
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
+	"github.com/mrpoundsign/TownCrier/internal/logging"
 	"github.com/mrpoundsign/TownCrier/internal/streamdeck"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
@@ -934,6 +935,97 @@ func TestWriteSupportBackupZipAndDialog(t *testing.T) {
 	}
 	if _, err := impDlg.TriggerImport(); err != nil {
 		t.Fatalf("impDlg.TriggerImport on .zip archive failed: %v", err)
+	}
+}
+
+func TestSupportBackupIncludesRotatedLogs(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	win := appObj.NewWindow("TestSupportBackupRotatedLogs")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	tmpDir := t.TempDir()
+	logFile := filepath.Join(tmpDir, "towncrier.log")
+	if err := os.WriteFile(logFile, []byte("2026/12/04 06:00:00 active log\n"), 0o600); err != nil {
+		t.Fatalf("write active log: %v", err)
+	}
+	rotatedName := "towncrier-2026-12-03T12-00-00.000.zip"
+	rotatedPath := filepath.Join(tmpDir, rotatedName)
+	var rotatedBuf bytes.Buffer
+	rzw := zip.NewWriter(&rotatedBuf)
+	rfw, err := rzw.Create("towncrier-2026-12-03T12-00-00.000.log")
+	if err != nil {
+		t.Fatalf("create inner zip entry: %v", err)
+	}
+	if _, err := rfw.Write([]byte("2026/12/03 12:00:00 older rotated log\n")); err != nil {
+		t.Fatalf("write inner zip entry: %v", err)
+	}
+	if err := rzw.Close(); err != nil {
+		t.Fatalf("close inner zip: %v", err)
+	}
+	if err := os.WriteFile(rotatedPath, rotatedBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write rotated zip: %v", err)
+	}
+
+	if _, err := logging.Init(logFile); err != nil {
+		t.Fatalf("logging.Init: %v", err)
+	}
+	defer logging.Close()
+
+	dlg := NewSupportBackupDialog(win, sess, nil)
+	if !strings.Contains(dlg.IncludeLogsCheck.Text, "towncrier.log + 1 archived") {
+		t.Errorf("expected checkbox label to mention 1 archived log, got %q", dlg.IncludeLogsCheck.Text)
+	}
+
+	var buf bytes.Buffer
+	files, err := WriteSupportBackupZip(&buf, sess, SupportBackupOptions{
+		IncludeConfig: true,
+		IncludeLogs:   true,
+		LogFilePath:   logFile,
+	})
+	if err != nil {
+		t.Fatalf("WriteSupportBackupZip failed: %v", err)
+	}
+
+	expectedRotatedEntry := "logs/" + rotatedName
+	if !slices.Contains(files, "towncrier.log") || !slices.Contains(files, expectedRotatedEntry) {
+		t.Fatalf("expected active and rotated logs in %v", files)
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("zip.NewReader: %v", err)
+	}
+	var foundRotatedMethod uint16
+	var foundRotatedBytes []byte
+	for _, zf := range zr.File {
+		if zf.Name == expectedRotatedEntry {
+			foundRotatedMethod = zf.Method
+			rc, openErr := zf.Open()
+			if openErr != nil {
+				t.Fatalf("open rotated entry: %v", openErr)
+			}
+			foundRotatedBytes, _ = io.ReadAll(rc)
+			_ = rc.Close()
+		}
+	}
+	if foundRotatedMethod != zip.Store {
+		t.Errorf("expected zip.Store for nested .zip archive, got method %d", foundRotatedMethod)
+	}
+	if !bytes.Equal(foundRotatedBytes, rotatedBuf.Bytes()) {
+		t.Errorf("archived rotated zip bytes mismatch")
+	}
+
+	arch, err := ParseBackupArchiveBytes(buf.Bytes())
+	if err != nil {
+		t.Fatalf("ParseBackupArchiveBytes: %v", err)
+	}
+	if !arch.HasLogFile {
+		t.Error("expected arch.HasLogFile=true")
 	}
 }
 

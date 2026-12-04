@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Rotating `.zip` Application Logging (`pkg/logging`, `internal/logging`, `cmd/towncrier`)**:
+  - Added a zero-dependency rotating log writer (`pkg/logging`) that rolls `towncrier.log` over at 10 MB into timestamped `.zip` archives (`towncrier-YYYY-MM-DDTHH-MM-SS.000.zip`), retaining up to 5 rotated archives and 30 days of history with startup crash recovery for stale temp/uncompressed rotated files.
+  - Added `-log-cwd` / `--log-cwd` CLI flag for tests/debugging to opt back into mirroring rotating logs to `towncrier.log` in the current working directory.
 - **Bot Automation: Interval Timer Pacing, Initial Delay, Live Anchoring & Manual-Run Cooldown Reset**:
   - Added a **Min Gap Between Timers (sec)** setting (`BotAutomationConfig.TimerMinGapSeconds`) in **Bot → Triggers & Timers → Interval Timers** that spaces eligible timers across fixed intervals using a fair round-robin cursor without delaying user `!commands` or event triggers.
   - Added per-timer **Initial Delay (sec)** (`BotTimerDef.InitialDelaySeconds`), **Reset cooldown when action runs manually** (`BotTimerDef.ResetOnManualRun`, ignored by **Test Run**), **Ignore global min gap between timers** (`BotTimerDef.IgnoreMinGap`), and offline-to-live stream anchoring for `LiveOnly` timers so multiple timers do not burst on launch or when going live.
@@ -22,6 +25,9 @@
   - Documented expandable type-aware variable editing, automatic rename/scope refactoring, and the **Test Run Results** dialog; refreshed `bot-queues-vars.png` and `bot-action-edit.png` and added `bot-var-edit.png` and `bot-test-results.png` via `internal/ui/docshots_test.go`.
 
 ### Changed
+- **Support Backup & Logging Storage (`internal/ui/backup_dialog.go`, `internal/logging`)**:
+  - Removed the default duplicate `./towncrier.log` mirror in the current working directory; logs now persist exclusively in `%APPDATA%\com.github.mrpoundsign.towncrier\logs\` (unless `-log` or `-log-cwd` is passed) alongside `stderr`.
+  - Updated Support Backup `.zip` exports (`WriteSupportBackupZip` / `NewSupportBackupDialog`) to include rotated `logs/towncrier-*.zip` archives alongside `towncrier.log` and display combined archived log counts and sizes.
 - **Settings → OBS & Overlays Reorganization**:
   - Simplified **Core Overlays** to show only overlay enable toggles, clickable URLs, Copy URL buttons, and layout/style shortcuts; moved `Live Log`, `Auto-Fade`, `Now-Speaking Anchor`, `Show Events Summary`, and TikTok Likes toggles into **Chat & TTS Style** under **Chat Feed & Now-Speaking Options** and removed the duplicate Canvas Resolution dropdown already owned by **Canvas Layout**.
 

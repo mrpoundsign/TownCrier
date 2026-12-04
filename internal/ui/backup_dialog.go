@@ -85,6 +85,10 @@ func ParseBackupArchiveBytes(data []byte) (*BackupArchive, error) {
 				}
 			case "towncrier.log":
 				arch.HasLogFile = true
+			default:
+				if strings.HasPrefix(strings.ToLower(filepath.ToSlash(zf.Name)), "logs/") {
+					arch.HasLogFile = true
+				}
 			}
 		}
 
@@ -854,10 +858,10 @@ func WriteSupportBackupZip(w io.Writer, session *app.Session, opts SupportBackup
 	var included []string
 	var warnings []string
 
-	addBytesToZip := func(name string, data []byte) error {
+	addBytesWithMethodToZip := func(name string, data []byte, method uint16) error {
 		hdr := &zip.FileHeader{
 			Name:     name,
-			Method:   zip.Deflate,
+			Method:   method,
 			Modified: time.Now().UTC(),
 		}
 		fw, err := zw.CreateHeader(hdr)
@@ -866,6 +870,9 @@ func WriteSupportBackupZip(w io.Writer, session *app.Session, opts SupportBackup
 		}
 		_, err = fw.Write(data)
 		return err
+	}
+	addBytesToZip := func(name string, data []byte) error {
+		return addBytesWithMethodToZip(name, data, zip.Deflate)
 	}
 
 	// 1. Optional Notes
@@ -897,9 +904,10 @@ func WriteSupportBackupZip(w io.Writer, session *app.Session, opts SupportBackup
 		included = append(included, "config-backup.json")
 	}
 
-	// 3. Application Log (towncrier.log — optional)
+	// 3. Application Log (towncrier.log + rotated archives — optional)
 	if opts.IncludeLogs {
 		logging.Sync()
+		logging.Wait()
 		logPath := strings.TrimSpace(opts.LogFilePath)
 		if logPath == "" {
 			logPath = logging.LogPath()
@@ -913,6 +921,23 @@ func WriteSupportBackupZip(w io.Writer, session *app.Session, opts SupportBackup
 				return nil, fmt.Errorf("archive towncrier.log: %w", err)
 			}
 			included = append(included, "towncrier.log")
+		}
+		for _, backupPath := range logging.BackupLogFiles(logPath) {
+			bBytes, bErr := os.ReadFile(backupPath)
+			if bErr != nil {
+				warnings = append(warnings, fmt.Sprintf("Archived log file unreadable (%s): %v", filepath.Base(backupPath), bErr))
+				continue
+			}
+			method := zip.Deflate
+			if strings.EqualFold(filepath.Ext(backupPath), ".zip") {
+				method = zip.Store
+			}
+			entryName := "logs/" + filepath.Base(backupPath)
+			if err := addBytesWithMethodToZip(entryName, bBytes, method); err != nil {
+				_ = zw.Close()
+				return nil, fmt.Errorf("archive %s: %w", entryName, err)
+			}
+			included = append(included, entryName)
 		}
 	}
 
@@ -1025,11 +1050,25 @@ func (d *SupportBackupDialog) buildUI() {
 	d.IncludeDBCheck.SetChecked(true)
 
 	logPath := logging.LogPath()
-	logSizeText := ""
+	var totalLogBytes int64
 	if fi, err := os.Stat(logPath); err == nil && fi.Size() > 0 {
-		logSizeText = fmt.Sprintf(" (~%d KB)", max(fi.Size()/1024, 1))
+		totalLogBytes += fi.Size()
 	}
-	d.IncludeLogsCheck = widget.NewCheck(fmt.Sprintf("Application Log (towncrier.log%s — optional, for troubleshooting)", logSizeText), nil)
+	backupLogs := logging.BackupLogFiles(logPath)
+	for _, bp := range backupLogs {
+		if fi, err := os.Stat(bp); err == nil && fi.Size() > 0 {
+			totalLogBytes += fi.Size()
+		}
+	}
+	logSizeText := ""
+	if totalLogBytes > 0 {
+		logSizeText = fmt.Sprintf(" (~%d KB)", max(totalLogBytes/1024, 1))
+	}
+	logLabel := fmt.Sprintf("Application Log (towncrier.log%s — optional, for troubleshooting)", logSizeText)
+	if len(backupLogs) > 0 {
+		logLabel = fmt.Sprintf("Application Log (towncrier.log + %d archived%s — optional, for troubleshooting)", len(backupLogs), logSizeText)
+	}
+	d.IncludeLogsCheck = widget.NewCheck(logLabel, nil)
 	d.IncludeLogsCheck.SetChecked(false)
 
 	d.NotesEntry = widget.NewMultiLineEntry()

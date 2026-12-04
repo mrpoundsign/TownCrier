@@ -6,7 +6,23 @@ import (
 	"testing"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	pkglogging "github.com/mrpoundsign/TownCrier/pkg/logging"
 )
+
+func TestParseLogCWDFlagEarly(t *testing.T) {
+	if pkglogging.ParseLogCWDFlag([]string{"towncrier"}) {
+		t.Error("expected false when -log-cwd is absent")
+	}
+	if !pkglogging.ParseLogCWDFlag([]string{"towncrier", "-log-cwd"}) {
+		t.Error("expected true for -log-cwd")
+	}
+	if !pkglogging.ParseLogCWDFlag([]string{"towncrier", "--log-cwd"}) {
+		t.Error("expected true for --log-cwd")
+	}
+	if pkglogging.ParseLogCWDFlag([]string{"towncrier", "-log-cwd=false"}) {
+		t.Error("expected false for -log-cwd=false")
+	}
+}
 
 func TestParseConfigDirFlagEarly(t *testing.T) {
 	t.Setenv("TOWNCRIER_CONFIG_DIR", "")
