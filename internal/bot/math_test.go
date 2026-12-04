@@ -1,9 +1,12 @@
 package bot
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
 func TestEvalMathExpressions(t *testing.T) {
@@ -66,4 +69,56 @@ func TestEvalConditionRegex(t *testing.T) {
 	require.False(t, evalCondition("abc", "regex", "[unclosed", true))
 	require.True(t, evalCondition("abc", "not_regex", "[unclosed", true))
 	require.False(t, evalCondition("abc", "regex", "", true))
+}
+
+func TestStreamerBotRemoteActionSubAction(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-remote",
+			Name:    "Remote SB",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "sa-sb",
+					Kind:           "streamerbot_action",
+					Enabled:        true,
+					TargetActionID: "SB %arg0%",
+					Params: map[string]string{
+						"target": "%targetUser%",
+						"sum":    "$math(2+3)$",
+					},
+				},
+			},
+		},
+	}
+
+	var gotTarget string
+	var gotArgs map[string]string
+	store, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	eng := NewEngine(store, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		RunStreamerBotAction: func(_ context.Context, actionIDOrName string, args map[string]string) error {
+			gotTarget = actionIDOrName
+			gotArgs = args
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	res, err := eng.TestActionByID(context.Background(), "act-remote", map[string]string{
+		"user":       "alice",
+		"arg0":       "Shoutout",
+		"targetUser": "bob",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "completed", res.Status)
+	require.Equal(t, "SB Shoutout", gotTarget)
+	require.Equal(t, "alice", gotArgs["user"])
+	require.Equal(t, "bob", gotArgs["target"])
+	require.Equal(t, "5", gotArgs["sum"])
 }

@@ -12,6 +12,13 @@ const (
 	DefaultOBSPort = 4455
 
 	SecretOBSPassword = "bot_obs_password"
+
+	DefaultStreamerBotHost     = "127.0.0.1"
+	DefaultStreamerBotPort     = 8080
+	DefaultStreamerBotEndpoint = "/"
+
+	SecretStreamerBotServerPassword = "bot_sb_server_password"
+	SecretStreamerBotBridgePassword = "bot_sb_bridge_password"
 )
 
 // BotAutomationConfig configures TownCrier's Streamer.bot-class automation engine:
@@ -27,6 +34,7 @@ type BotAutomationConfig struct {
 	Queues             []BotQueueDef        `json:"queues,omitempty"`
 	Variables          []BotVariableDef     `json:"variables,omitempty"`
 	OBS                BotOBSConfig         `json:"obs"`
+	StreamerBot        BotStreamerBotConfig `json:"streamerbot"`
 }
 
 // BotVariableDef explicitly declares a Global, Session, or Per-Action bot variable with its type and default value.
@@ -248,6 +256,22 @@ type BotOBSConfig struct {
 	Port          int    `json:"port"`
 }
 
+// BotStreamerBotConfig configures TownCrier's inbound Streamer.bot WebSocket compatibility server
+// and optional outbound WebSocket bridge to an external Streamer.bot instance.
+// Optional passwords live in the OS keyring via secrets.Store.
+type BotStreamerBotConfig struct {
+	ServerEnabled       bool   `json:"server_enabled"`
+	DedicatedListener   bool   `json:"dedicated_listener,omitempty"`
+	ServerHost          string `json:"server_host,omitempty"`
+	ServerPort          int    `json:"server_port,omitempty"`
+	BridgeEnabled       bool   `json:"bridge_enabled"`
+	BridgeAutoReconnect bool   `json:"bridge_auto_reconnect"`
+	BridgeHost          string `json:"bridge_host,omitempty"`
+	BridgePort          int    `json:"bridge_port,omitempty"`
+	BridgeEndpoint      string `json:"bridge_endpoint,omitempty"`
+	BridgeForwardEvents bool   `json:"bridge_forward_events,omitempty"`
+}
+
 // DefaultBotAutomationConfig returns sensible default bot automation settings with Disabled state.
 func DefaultBotAutomationConfig() BotAutomationConfig {
 	return BotAutomationConfig{
@@ -262,10 +286,21 @@ func DefaultBotAutomationConfig() BotAutomationConfig {
 			Host:          DefaultOBSHost,
 			Port:          DefaultOBSPort,
 		},
+		StreamerBot: BotStreamerBotConfig{
+			ServerEnabled:       false,
+			DedicatedListener:   false,
+			ServerHost:          DefaultStreamerBotHost,
+			ServerPort:          DefaultStreamerBotPort,
+			BridgeEnabled:       false,
+			BridgeAutoReconnect: true,
+			BridgeHost:          DefaultStreamerBotHost,
+			BridgePort:          DefaultStreamerBotPort,
+			BridgeEndpoint:      DefaultStreamerBotEndpoint,
+		},
 	}
 }
 
-// NormalizeBotAutomationConfig ensures required queues and OBS defaults are populated.
+// NormalizeBotAutomationConfig ensures required queues and OBS/Streamer.bot defaults are populated.
 func NormalizeBotAutomationConfig(b *BotAutomationConfig) {
 	if b == nil {
 		return
@@ -276,6 +311,25 @@ func NormalizeBotAutomationConfig(b *BotAutomationConfig) {
 	if b.OBS.Port <= 0 || b.OBS.Port > 65535 {
 		b.OBS.Port = DefaultOBSPort
 	}
+	if strings.TrimSpace(b.StreamerBot.ServerHost) == "" {
+		b.StreamerBot.ServerHost = DefaultStreamerBotHost
+	}
+	if b.StreamerBot.ServerPort <= 0 || b.StreamerBot.ServerPort > 65535 {
+		b.StreamerBot.ServerPort = DefaultStreamerBotPort
+	}
+	if strings.TrimSpace(b.StreamerBot.BridgeHost) == "" {
+		b.StreamerBot.BridgeHost = DefaultStreamerBotHost
+	}
+	if b.StreamerBot.BridgePort <= 0 || b.StreamerBot.BridgePort > 65535 {
+		b.StreamerBot.BridgePort = DefaultStreamerBotPort
+	}
+	ep := strings.TrimSpace(b.StreamerBot.BridgeEndpoint)
+	if ep == "" {
+		ep = DefaultStreamerBotEndpoint
+	} else if !strings.HasPrefix(ep, "/") {
+		ep = "/" + ep
+	}
+	b.StreamerBot.BridgeEndpoint = ep
 	hasDefault := false
 	hasConcurrent := false
 	for i := range b.Queues {

@@ -56,6 +56,7 @@ var botSubActionKindOptions = []botOption{
 	{Key: "obs", Label: "Control OBS Studio"},
 	{Key: "voice_subtitles", Label: "Control Voice Subtitles (CC)"},
 	{Key: "plugin_action", Label: "Run Plugin Action"},
+	{Key: "streamerbot_action", Label: "Streamer.bot Remote Action"},
 	{Key: "overlay_broadcast", Label: "Send Overlay Event"},
 	{Key: "run_action", Label: "Run Another Action"},
 	{Key: "foreach", Label: "For Each (Loop Over List)"},

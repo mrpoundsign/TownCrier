@@ -65,7 +65,8 @@ type HostBridge struct {
 	PlatformAction         func(ctx context.Context, req PlatformActionRequest) (PlatformActionResult, error)
 	LookupChannelInfo      func(ctx context.Context, platform, userID, userLogin string) (ChannelInfo, error)
 	OverlayBroadcast       func(pluginUUID, eventName, jsonPayload string)
-	RunPluginAction  func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error)
+	RunPluginAction        func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error)
+	RunStreamerBotAction   func(ctx context.Context, actionIDOrName string, args map[string]string) error
 	GetOBSPassword         func() string
 	OnOBSStatus            func(st obs.ClientStatus)
 	OnOBSEvent             func(ev obs.Event)

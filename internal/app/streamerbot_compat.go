@@ -1,0 +1,301 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+)
+
+type sessionSBBackend struct {
+	s *Session
+}
+
+func (b sessionSBBackend) AppVersion() string {
+	return "0.4.3-dev"
+}
+
+func (b sessionSBBackend) InstanceID() string {
+	return b.s.sbInstanceID
+}
+
+func (b sessionSBBackend) ListActions() []streamerbot.WSActionInfo {
+	cfg := b.s.Config()
+	if cfg == nil {
+		return nil
+	}
+	trigCounts := make(map[string]int, len(cfg.Bot.Actions))
+	for _, c := range cfg.Bot.Commands {
+		trigCounts[c.ActionID]++
+	}
+	for _, t := range cfg.Bot.Triggers {
+		trigCounts[t.ActionID]++
+	}
+	for _, t := range cfg.Bot.Timers {
+		trigCounts[t.ActionID]++
+	}
+
+	out := make([]streamerbot.WSActionInfo, 0, len(cfg.Bot.Actions))
+	for _, a := range cfg.Bot.Actions {
+		grp := strings.TrimSpace(a.Group)
+		if grp == "" {
+			grp = "None"
+		}
+		out = append(out, streamerbot.WSActionInfo{
+			ID:             a.ID,
+			Name:           a.Name,
+			Enabled:        a.Enabled,
+			Group:          grp,
+			SubActionCount: len(a.SubActions),
+			TriggerCount:   trigCounts[a.ID],
+		})
+	}
+	return out
+}
+
+func (b sessionSBBackend) DoAction(actionID, actionName string, args map[string]string) error {
+	target := strings.TrimSpace(actionID)
+	if target == "" {
+		target = strings.TrimSpace(actionName)
+	}
+	if target == "" {
+		return errors.New("action id or name is required")
+	}
+	return b.s.RunExternalBotAction(target, args, false)
+}
+
+func (s *Session) initStreamerBotCompat() {
+	var idBuf [8]byte
+	_, _ = rand.Read(idBuf[:])
+	s.sbInstanceID = "towncrier-" + hex.EncodeToString(idBuf[:])
+
+	s.sbServer = streamerbot.NewWSServer(sessionSBBackend{s: s})
+	s.sbBridge = streamerbot.NewWSBridge(
+		s.handleStreamerBotBridgeEvent,
+		func(st streamerbot.BridgeStatus) {
+			s.sbBridgeStatusMu.Lock()
+			fn := s.onSBBridgeStatus
+			s.sbBridgeStatusMu.Unlock()
+			if fn != nil {
+				fn(st)
+			}
+		},
+	)
+}
+
+func (s *Session) handleStreamerBotBridgeEvent(ev streamerbot.BridgeEvent) {
+	cfg := s.Config()
+	if cfg == nil || !cfg.Bot.Enabled || !cfg.Bot.StreamerBot.BridgeForwardEvents || s.botEngine == nil {
+		return
+	}
+	args := make(map[string]string, len(ev.Data)+3)
+	args["sbSource"] = ev.Source
+	args["sbEventType"] = ev.Type
+	if ev.TimeStamp != "" {
+		args["sbTimeStamp"] = ev.TimeStamp
+	}
+	for k, v := range ev.Data {
+		if v == nil {
+			continue
+		}
+		switch tv := v.(type) {
+		case string:
+			args[k] = tv
+		default:
+			args[k] = fmt.Sprint(tv)
+		}
+	}
+	if u, ok := ev.Data["user"].(map[string]any); ok {
+		if dn, ok := u["displayName"].(string); ok && dn != "" {
+			args["displayName"] = dn
+		}
+		if nm, ok := u["name"].(string); ok && nm != "" {
+			args["user"] = nm
+		}
+		if id, ok := u["id"].(string); ok && id != "" {
+			args["userId"] = id
+		}
+	}
+	trigID := strings.TrimSpace("streamerbot." + ev.Source + "." + ev.Type)
+	s.botEngine.OnPluginTrigger(trigID, args)
+}
+
+func (s *Session) syncStreamerBotCompat(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	sb := cfg.Bot.StreamerBot
+	if s.sbServer != nil {
+		s.sbServer.SetPassword(s.StreamerBotServerPassword())
+		s.sbServer.SetSharedEnabled(sb.ServerEnabled)
+		if sb.DedicatedListener {
+			if !testing.Testing() || sb.ServerPort != config.DefaultStreamerBotPort {
+				if err := s.sbServer.StartDedicated(sb.ServerHost, sb.ServerPort); err != nil {
+					log.Printf("[Session] Warning: Streamer.bot dedicated WS listener failed on %s:%d: %v", sb.ServerHost, sb.ServerPort, err)
+				}
+			}
+		} else {
+			_ = s.sbServer.StopDedicated()
+		}
+	}
+
+	if s.sbBridge == nil {
+		return
+	}
+	pw := s.StreamerBotBridgePassword()
+	bridgeKey := fmt.Sprintf("%t|%t|%s:%d%s|%t|%s",
+		sb.BridgeEnabled, sb.BridgeAutoReconnect, sb.BridgeHost, sb.BridgePort, sb.BridgeEndpoint, sb.BridgeForwardEvents, pw)
+
+	s.sbBridgeStatusMu.Lock()
+	prevKey := s.lastSBBridgeKey
+	s.lastSBBridgeKey = bridgeKey
+	s.sbBridgeStatusMu.Unlock()
+
+	if !sb.BridgeEnabled {
+		if s.sbBridge.Status().State != streamerbot.BridgeDisconnected {
+			_ = s.sbBridge.Disconnect()
+		}
+		return
+	}
+	if testing.Testing() {
+		return
+	}
+	if bridgeKey != prevKey || s.sbBridge.Status().State == streamerbot.BridgeDisconnected {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.sbBridge.Connect(ctx, sb.BridgeHost, sb.BridgePort, sb.BridgeEndpoint, pw, sb.BridgeAutoReconnect, sb.BridgeForwardEvents)
+		}()
+	}
+}
+
+func (s *Session) stopStreamerBotCompat() {
+	if s.sbServer != nil {
+		_ = s.sbServer.StopDedicated()
+	}
+	if s.sbBridge != nil {
+		_ = s.sbBridge.Disconnect()
+	}
+}
+
+func (s *Session) closeStreamerBotCompat() {
+	if s.sbServer != nil {
+		_ = s.sbServer.Close()
+	}
+	if s.sbBridge != nil {
+		_ = s.sbBridge.Close()
+	}
+}
+
+func (s *Session) broadcastStreamerBotCustomEvent(eventName, jsonPayload string) {
+	if s.sbServer != nil && s.sbServer.IsActive() {
+		s.sbServer.BroadcastCustomEvent(eventName, jsonPayload)
+	}
+}
+
+// StreamerBotServer returns the inbound Streamer.bot WebSocket compatibility server.
+func (s *Session) StreamerBotServer() *streamerbot.WSServer {
+	return s.sbServer
+}
+
+// StreamerBotBridge returns the outbound Streamer.bot WebSocket bridge client.
+func (s *Session) StreamerBotBridge() *streamerbot.WSBridge {
+	return s.sbBridge
+}
+
+// SetOnStreamerBotBridgeStatus registers a listener invoked when the outbound bridge status changes.
+func (s *Session) SetOnStreamerBotBridgeStatus(fn func(streamerbot.BridgeStatus)) {
+	s.sbBridgeStatusMu.Lock()
+	s.onSBBridgeStatus = fn
+	s.sbBridgeStatusMu.Unlock()
+}
+
+// ConnectStreamerBotBridge manually connects the outbound Streamer.bot bridge using current settings.
+func (s *Session) ConnectStreamerBotBridge(ctx context.Context) error {
+	if s.sbBridge == nil {
+		return errors.New("streamer.bot bridge unavailable")
+	}
+	cfg := s.Config()
+	if cfg == nil {
+		return errors.New("configuration unavailable")
+	}
+	sb := cfg.Bot.StreamerBot
+	return s.sbBridge.Connect(ctx, sb.BridgeHost, sb.BridgePort, sb.BridgeEndpoint, s.StreamerBotBridgePassword(), sb.BridgeAutoReconnect, sb.BridgeForwardEvents)
+}
+
+// DisconnectStreamerBotBridge disconnects the outbound Streamer.bot bridge.
+func (s *Session) DisconnectStreamerBotBridge() error {
+	if s.sbBridge == nil {
+		return nil
+	}
+	return s.sbBridge.Disconnect()
+}
+
+// TestStreamerBotBridge performs a one-shot connection check against a Streamer.bot WS server
+// without altering the active bridge connection.
+func (s *Session) TestStreamerBotBridge(ctx context.Context, host string, port int, endpoint, password string) (streamerbot.BridgeStatus, error) {
+	probe := streamerbot.NewWSBridge(nil, nil)
+	defer func() { _ = probe.Close() }()
+	if err := probe.Connect(ctx, host, port, endpoint, password, false, false); err != nil {
+		return probe.Status(), err
+	}
+	return probe.Status(), nil
+}
+
+// StreamerBotServerPassword retrieves the optional inbound Streamer.bot WS password from the OS keyring.
+func (s *Session) StreamerBotServerPassword() string {
+	if s.secrets == nil {
+		return ""
+	}
+	pw, _ := s.secrets.Get(config.SecretStreamerBotServerPassword)
+	return pw
+}
+
+// SetStreamerBotServerPassword stores (or deletes when empty) the inbound Streamer.bot WS password in the OS keyring.
+func (s *Session) SetStreamerBotServerPassword(pw string) error {
+	if s.secrets == nil {
+		return errors.New("secret store unavailable")
+	}
+	if pw == "" {
+		err := s.secrets.Delete(config.SecretStreamerBotServerPassword)
+		if s.sbServer != nil {
+			s.sbServer.SetPassword("")
+		}
+		return err
+	}
+	if err := s.secrets.Set(config.SecretStreamerBotServerPassword, pw); err != nil {
+		return err
+	}
+	if s.sbServer != nil {
+		s.sbServer.SetPassword(pw)
+	}
+	return nil
+}
+
+// StreamerBotBridgePassword retrieves the optional outbound Streamer.bot WS bridge password from the OS keyring.
+func (s *Session) StreamerBotBridgePassword() string {
+	if s.secrets == nil {
+		return ""
+	}
+	pw, _ := s.secrets.Get(config.SecretStreamerBotBridgePassword)
+	return pw
+}
+
+// SetStreamerBotBridgePassword stores (or deletes when empty) the outbound Streamer.bot WS bridge password.
+func (s *Session) SetStreamerBotBridgePassword(pw string) error {
+	if s.secrets == nil {
+		return errors.New("secret store unavailable")
+	}
+	if pw == "" {
+		return s.secrets.Delete(config.SecretStreamerBotBridgePassword)
+	}
+	return s.secrets.Set(config.SecretStreamerBotBridgePassword, pw)
+}

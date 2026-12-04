@@ -158,3 +158,50 @@ func TestSBImportDialogPreviewSelectionAndApply(t *testing.T) {
 	require.Len(t, cmdsAfter, 2)
 	require.False(t, cmdsAfter[1].Enabled)
 }
+
+func TestBotTabStreamerBotCompatSettingsAndSecrets(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	secStore := secrets.NewMemoryStore()
+	sess := app.NewSession(cfg, secStore, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("SB Compat Tab Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+
+	view.sbServerEnabledChk.SetChecked(true)
+	view.sbDedicatedChk.SetChecked(false)
+	view.sbServerHostEntry.SetText("127.0.0.1")
+	view.sbServerPortEntry.SetText("8085")
+	view.sbServerPasswordEntry.SetText("srv-pw")
+	view.saveSBServerSettings()
+
+	got := sess.Config().Bot.StreamerBot
+	require.True(t, got.ServerEnabled)
+	require.Equal(t, 8085, got.ServerPort)
+	pw, err := secStore.Get(config.SecretStreamerBotServerPassword)
+	require.NoError(t, err)
+	require.Equal(t, "srv-pw", pw)
+	require.True(t, sess.StreamerBotServer().IsEnabled())
+	require.True(t, sess.StreamerBotServer().HasPassword())
+
+	// Dedicated port and shared /sb-ws can also be toggled independently (dedicated only).
+	view.sbServerEnabledChk.SetChecked(false)
+	view.sbDedicatedChk.SetChecked(true)
+	view.sbServerPortEntry.SetText("0")
+	view.saveSBServerSettings()
+
+	got = sess.Config().Bot.StreamerBot
+	require.False(t, got.ServerEnabled)
+	require.True(t, got.DedicatedListener)
+	require.False(t, sess.StreamerBotServer().IsSharedEnabled())
+	require.True(t, sess.StreamerBotServer().IsDedicatedRunning())
+	require.True(t, sess.StreamerBotServer().IsActive())
+}

@@ -1,0 +1,506 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+
+	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+)
+
+func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
+	v.sbServerStatusDot = newStatusDotIcon(resStatusDotSlate)
+	v.sbServerStatusLbl = widget.NewLabelWithStyle("Inbound WS Disabled", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	v.sbServerURLEntry = NewScrollPassEntry()
+	v.sbServerURLEntry.Disable()
+	v.sbDedicatedURLEntry = NewScrollPassEntry()
+	v.sbDedicatedURLEntry.Disable()
+
+	v.sbServerEnabledChk = widget.NewCheck("Enable shared /sb-ws endpoint on TownCrier's WebSocket server", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
+			b.StreamerBot.ServerEnabled = checked
+		})
+	})
+
+	v.sbDedicatedChk = widget.NewCheck("Enable dedicated Streamer.bot WebSocket port (for zero-config @streamerbot/client overlays)", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
+			b.StreamerBot.DedicatedListener = checked
+		})
+	})
+
+	v.sbServerHostEntry = NewScrollPassEntry()
+	v.sbServerHostEntry.SetPlaceHolder(config.DefaultStreamerBotHost)
+	v.sbServerPortEntry = NewScrollPassEntry()
+	v.sbServerPortEntry.SetPlaceHolder(strconv.Itoa(config.DefaultStreamerBotPort))
+	v.sbServerPasswordEntry = widget.NewPasswordEntry()
+	v.sbServerPasswordEntry.SetPlaceHolder("Optional SHA-256 auth password (OS Keyring)")
+
+	copySharedURLBtn := widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() {
+		if a := fyne.CurrentApp(); a != nil && v.sbServerURLEntry != nil {
+			a.Clipboard().SetContent(v.sbServerURLEntry.Text)
+			v.reportStatus("Copied Streamer.bot /sb-ws URL.")
+		}
+	})
+	copyDedicatedURLBtn := widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() {
+		if a := fyne.CurrentApp(); a != nil && v.sbDedicatedURLEntry != nil {
+			a.Clipboard().SetContent(v.sbDedicatedURLEntry.Text)
+			v.reportStatus("Copied dedicated Streamer.bot WS URL.")
+		}
+	})
+
+	saveServerBtn := widget.NewButtonWithIcon("Save Server Settings", theme.DocumentSaveIcon(), v.saveSBServerSettings)
+	saveServerBtn.Importance = widget.HighImportance
+
+	testEventBtn := widget.NewButtonWithIcon("Send Test Event", theme.MailSendIcon(), func() {
+		if v.session == nil || v.session.StreamerBotServer() == nil {
+			v.reportStatus("Streamer.bot WS server unavailable.")
+			return
+		}
+		srv := v.session.StreamerBotServer()
+		if !srv.IsActive() {
+			v.reportStatus("Enable /sb-ws or the dedicated Streamer.bot port first.")
+			return
+		}
+		count := srv.BroadcastTestEvent()
+		v.reportStatus(fmt.Sprintf("✓ Sent Twitch.ChatMessage + General.Custom test event (%d client(s) connected).", count))
+		v.refreshSBServerStatusLabel(v.currentConfig().Bot)
+	})
+
+	serverCard := NewSectionCard(
+		"Inbound Streamer.bot WebSocket Server (@streamerbot/client)",
+		"Accepts GetInfo, GetEvents, GetActions, DoAction, Subscribe/UnSubscribe, and streams normalized Twitch/YouTube/Kick/Custom events",
+		container.NewVBox(
+			NewAccentRowCard(newStatusIndicatorRow(v.sbServerStatusDot, v.sbServerStatusLbl), badgeSky),
+			v.sbServerEnabledChk,
+			NewFormRow(155, "Shared WS URL:", container.NewBorder(nil, nil, nil, copySharedURLBtn, v.sbServerURLEntry)),
+			v.sbDedicatedChk,
+			container.NewGridWithColumns(
+				2,
+				NewFormRow(155, "Dedicated Host:", v.sbServerHostEntry),
+				NewFormRow(110, "Dedicated Port:", v.sbServerPortEntry),
+			),
+			NewFormRow(155, "Dedicated WS URL:", container.NewBorder(nil, nil, nil, copyDedicatedURLBtn, v.sbDedicatedURLEntry)),
+			NewFormRow(155, "Auth Password:", v.sbServerPasswordEntry),
+			newPaddingBox(0, 4, 0, 2, container.NewHBox(saveServerBtn, testEventBtn)),
+		),
+	)
+
+	// Outbound Streamer.bot Bridge card
+	v.sbBridgeStatusDot = newStatusDotIcon(resStatusDotSlate)
+	v.sbBridgeStatusLbl = widget.NewLabelWithStyle("Outbound Bridge Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	v.sbBridgeActionsLbl = widget.NewLabel("")
+	v.sbBridgeActionsLbl.Wrapping = fyne.TextWrapWord
+
+	v.sbBridgeEnabledChk = widget.NewCheck("Enable Outbound Bridge to External Streamer.bot", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
+			b.StreamerBot.BridgeEnabled = checked
+		})
+	})
+	v.sbBridgeAutoReconnChk = widget.NewCheck("Auto-Reconnect", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
+			b.StreamerBot.BridgeAutoReconnect = checked
+		})
+	})
+	v.sbBridgeForwardChk = widget.NewCheck("Forward remote SB events into TownCrier triggers", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
+			b.StreamerBot.BridgeForwardEvents = checked
+		})
+	})
+
+	v.sbBridgeHostEntry = NewScrollPassEntry()
+	v.sbBridgeHostEntry.SetPlaceHolder(config.DefaultStreamerBotHost)
+	v.sbBridgePortEntry = NewScrollPassEntry()
+	v.sbBridgePortEntry.SetPlaceHolder(strconv.Itoa(config.DefaultStreamerBotPort))
+	v.sbBridgeEndpointEntry = NewScrollPassEntry()
+	v.sbBridgeEndpointEntry.SetPlaceHolder(config.DefaultStreamerBotEndpoint)
+	v.sbBridgePasswordEntry = widget.NewPasswordEntry()
+	v.sbBridgePasswordEntry.SetPlaceHolder("Optional SHA-256 auth password (OS Keyring)")
+
+	v.sbBridgeConnectBtn = widget.NewButtonWithIcon("Save & Connect Bridge", theme.LoginIcon(), v.saveAndConnectSBBridge)
+	v.sbBridgeConnectBtn.Importance = widget.HighImportance
+	v.sbBridgeDisconnBtn = widget.NewButtonWithIcon("Disconnect", theme.LogoutIcon(), func() {
+		if v.session != nil {
+			_ = v.session.DisconnectStreamerBotBridge()
+			v.reportStatus("Disconnected outbound Streamer.bot bridge.")
+		}
+	})
+	v.sbBridgeTestBtn = widget.NewButtonWithIcon("Test Connection", theme.ConfirmIcon(), v.testSBBridgeConnection)
+
+	bridgeCard := NewSectionCard(
+		"Outbound Streamer.bot Bridge",
+		"Connect to a running Streamer.bot instance to invoke remote actions via 'Streamer.bot Remote Action' sub-actions",
+		container.NewVBox(
+			NewAccentRowCard(container.NewVBox(
+				newStatusIndicatorRow(v.sbBridgeStatusDot, v.sbBridgeStatusLbl),
+				container.NewThemeOverride(v.sbBridgeActionsLbl, &subtleTextTheme{}),
+			), badgeEmerald),
+			container.NewGridWithColumns(2, v.sbBridgeEnabledChk, v.sbBridgeAutoReconnChk),
+			v.sbBridgeForwardChk,
+			container.NewGridWithColumns(
+				2,
+				NewFormRow(155, "Remote Host:", v.sbBridgeHostEntry),
+				NewFormRow(110, "Remote Port:", v.sbBridgePortEntry),
+			),
+			container.NewGridWithColumns(
+				2,
+				NewFormRow(155, "WS Endpoint Path:", v.sbBridgeEndpointEntry),
+				NewFormRow(110, "Auth Password:", v.sbBridgePasswordEntry),
+			),
+			newPaddingBox(0, 4, 0, 2, container.NewHBox(v.sbBridgeConnectBtn, v.sbBridgeDisconnBtn, v.sbBridgeTestBtn)),
+		),
+	)
+
+	importBtn := widget.NewButtonWithIcon("Import .sb / SBAE / SBE1…", theme.FolderOpenIcon(), func() {
+		v.openSBImportDialog()
+	})
+	importBtn.Importance = widget.HighImportance
+	importCard := NewSectionCard(
+		"Import Streamer.bot Exports (.sb / SBAE / SBE1)",
+		"Import Streamer.bot actions, commands, triggers, and timers directly into TownCrier with a full compatibility preview",
+		container.NewHBox(
+			widget.NewLabel("Open the Import Preview modal or use examples/streamerbot/ws_test_client.html to test live WebSocket connections."),
+			layout.NewSpacer(),
+			importBtn,
+		),
+	)
+
+	return newPanelVScroll(container.NewVBox(
+		serverCard,
+		newPaddingBox(0, 4, 0, 0, bridgeCard),
+		newPaddingBox(0, 4, 0, 0, importCard),
+	))
+}
+
+func (v *BotTabView) syncStreamerBotFieldsFromConfig(b config.BotAutomationConfig) {
+	v.initializing = true
+	defer func() { v.initializing = false }()
+
+	sb := b.StreamerBot
+	if v.sbServerEnabledChk != nil {
+		v.sbServerEnabledChk.SetChecked(sb.ServerEnabled)
+	}
+	if v.sbDedicatedChk != nil {
+		v.sbDedicatedChk.SetChecked(sb.DedicatedListener)
+	}
+	if v.sbServerHostEntry != nil {
+		v.sbServerHostEntry.SetText(sb.ServerHost)
+	}
+	if v.sbServerPortEntry != nil {
+		v.sbServerPortEntry.SetText(strconv.Itoa(sb.ServerPort))
+	}
+	if v.sbServerPasswordEntry != nil && v.session != nil {
+		v.sbServerPasswordEntry.SetText(v.session.StreamerBotServerPassword())
+	}
+
+	if v.sbBridgeEnabledChk != nil {
+		v.sbBridgeEnabledChk.SetChecked(sb.BridgeEnabled)
+	}
+	if v.sbBridgeAutoReconnChk != nil {
+		v.sbBridgeAutoReconnChk.SetChecked(sb.BridgeAutoReconnect)
+	}
+	if v.sbBridgeForwardChk != nil {
+		v.sbBridgeForwardChk.SetChecked(sb.BridgeForwardEvents)
+	}
+	if v.sbBridgeHostEntry != nil {
+		v.sbBridgeHostEntry.SetText(sb.BridgeHost)
+	}
+	if v.sbBridgePortEntry != nil {
+		v.sbBridgePortEntry.SetText(strconv.Itoa(sb.BridgePort))
+	}
+	if v.sbBridgeEndpointEntry != nil {
+		v.sbBridgeEndpointEntry.SetText(sb.BridgeEndpoint)
+	}
+	if v.sbBridgePasswordEntry != nil && v.session != nil {
+		v.sbBridgePasswordEntry.SetText(v.session.StreamerBotBridgePassword())
+	}
+
+	v.refreshSBServerStatusLabel(b)
+	if v.session != nil && v.session.StreamerBotBridge() != nil {
+		v.updateSBBridgeStatusBadge(v.session.StreamerBotBridge().Status())
+	}
+}
+
+func (v *BotTabView) refreshSBServerStatusLabel(b config.BotAutomationConfig) {
+	cfg := v.currentConfig()
+	host := config.DefaultWebSocketHost
+	port := config.DefaultWebSocketPort
+	if cfg != nil {
+		if strings.TrimSpace(cfg.WebSocket.Host) != "" {
+			host = strings.TrimSpace(cfg.WebSocket.Host)
+		}
+		if cfg.WebSocket.Port > 0 {
+			port = cfg.WebSocket.Port
+		}
+	}
+	if v.session != nil && v.session.WSServer() != nil && v.session.WSServer().IsRunning() {
+		if p := v.session.WSServer().Port(); p > 0 {
+			port = p
+		}
+	}
+	sharedURL := fmt.Sprintf("ws://%s/sb-ws", net.JoinHostPort(host, strconv.Itoa(port)))
+	if v.sbServerURLEntry != nil {
+		v.sbServerURLEntry.SetText(sharedURL)
+	}
+
+	dedHost := strings.TrimSpace(b.StreamerBot.ServerHost)
+	if dedHost == "" {
+		dedHost = config.DefaultStreamerBotHost
+	}
+	dedPort := b.StreamerBot.ServerPort
+	if dedPort <= 0 {
+		dedPort = config.DefaultStreamerBotPort
+	}
+	dedURL := fmt.Sprintf("ws://%s/", net.JoinHostPort(dedHost, strconv.Itoa(dedPort)))
+	if v.session != nil && v.session.StreamerBotServer() != nil && v.session.StreamerBotServer().IsDedicatedRunning() {
+		dedURL = v.session.StreamerBotServer().DedicatedAddr()
+	}
+	if v.sbDedicatedURLEntry != nil {
+		v.sbDedicatedURLEntry.SetText(dedURL)
+	}
+
+	if v.sbServerStatusLbl == nil {
+		return
+	}
+	sharedOn := b.StreamerBot.ServerEnabled
+	dedOn := b.StreamerBot.DedicatedListener
+	if !sharedOn && !dedOn {
+		v.sbServerStatusLbl.SetText("Inbound WS Disabled")
+		if v.sbServerStatusDot != nil {
+			v.sbServerStatusDot.Resource = resStatusDotSlate
+			v.sbServerStatusDot.Refresh()
+		}
+		return
+	}
+	clients := 0
+	var dedErr string
+	dedRunning := false
+	if v.session != nil && v.session.StreamerBotServer() != nil {
+		srv := v.session.StreamerBotServer()
+		clients = srv.ClientCount()
+		dedRunning = srv.IsDedicatedRunning()
+		dedErr = srv.DedicatedError()
+	}
+	if dedOn && dedErr != "" {
+		if sharedOn {
+			v.sbServerStatusLbl.SetText(fmt.Sprintf("Shared /sb-ws Active (%d client(s)) • Dedicated Error: %s", clients, dedErr))
+			if v.sbServerStatusDot != nil {
+				v.sbServerStatusDot.Resource = resStatusDotAmber
+				v.sbServerStatusDot.Refresh()
+			}
+		} else {
+			v.sbServerStatusLbl.SetText("Dedicated Listener Error: " + dedErr)
+			if v.sbServerStatusDot != nil {
+				v.sbServerStatusDot.Resource = resStatusDotRed
+				v.sbServerStatusDot.Refresh()
+			}
+		}
+		return
+	}
+	var endpoints []string
+	if sharedOn {
+		endpoints = append(endpoints, "/sb-ws")
+	}
+	if dedRunning {
+		endpoints = append(endpoints, dedURL)
+	} else if dedOn {
+		endpoints = append(endpoints, dedURL+" (pending)")
+	}
+	v.sbServerStatusLbl.SetText(fmt.Sprintf("Listening on %s (%d client(s))", strings.Join(endpoints, " & "), clients))
+	if v.sbServerStatusDot != nil {
+		v.sbServerStatusDot.Resource = resStatusDotGreen
+		v.sbServerStatusDot.Refresh()
+	}
+}
+
+func (v *BotTabView) updateSBBridgeStatusBadge(st streamerbot.BridgeStatus) {
+	if v.sbBridgeStatusLbl == nil {
+		return
+	}
+	dotRes := resStatusDotSlate
+	text := "Outbound Bridge Disconnected"
+	actionsText := ""
+	switch st.State {
+	case streamerbot.BridgeConnected:
+		dotRes = resStatusDotGreen
+		srv := strings.TrimSpace(st.ServerName)
+		if srv == "" {
+			srv = "Streamer.bot"
+		}
+		if st.ServerVersion != "" {
+			srv += " v" + st.ServerVersion
+		}
+		text = fmt.Sprintf("Connected — %s (%s)", srv, st.Address)
+		actionsText = fmt.Sprintf("Cached %d remote Streamer.bot action(s).", st.ActionCount)
+	case streamerbot.BridgeConnecting:
+		dotRes = resStatusDotAmber
+		text = "Connecting to " + st.Address + "…"
+	case streamerbot.BridgeError:
+		dotRes = resStatusDotRed
+		text = "Bridge Error: " + st.LastError
+	}
+	v.sbBridgeStatusLbl.SetText(text)
+	if v.sbBridgeStatusDot != nil {
+		v.sbBridgeStatusDot.Resource = dotRes
+		v.sbBridgeStatusDot.Refresh()
+	}
+	if v.sbBridgeActionsLbl != nil {
+		v.sbBridgeActionsLbl.SetText(actionsText)
+	}
+}
+
+func (v *BotTabView) saveSBServerSettings() {
+	host := strings.TrimSpace(v.sbServerHostEntry.Text)
+	if host == "" {
+		host = config.DefaultStreamerBotHost
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(v.sbServerPortEntry.Text))
+	if err != nil || port <= 0 || port > 65535 {
+		port = config.DefaultStreamerBotPort
+	}
+	pw := ""
+	if v.sbServerPasswordEntry != nil {
+		pw = v.sbServerPasswordEntry.Text
+	}
+	if v.session != nil {
+		_ = v.session.SetStreamerBotServerPassword(pw)
+	}
+	_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
+		b.StreamerBot.ServerHost = host
+		b.StreamerBot.ServerPort = port
+		if v.sbServerEnabledChk != nil {
+			b.StreamerBot.ServerEnabled = v.sbServerEnabledChk.Checked
+		}
+		if v.sbDedicatedChk != nil {
+			b.StreamerBot.DedicatedListener = v.sbDedicatedChk.Checked
+		}
+	})
+	v.reportStatus("✓ Saved Streamer.bot WebSocket Server settings.")
+}
+
+func (v *BotTabView) saveAndConnectSBBridge() {
+	host, port, ep, pw := v.readSBBridgeFields()
+	if v.session != nil {
+		_ = v.session.SetStreamerBotBridgePassword(pw)
+	}
+	_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
+		b.StreamerBot.BridgeEnabled = true
+		if v.sbBridgeAutoReconnChk != nil {
+			b.StreamerBot.BridgeAutoReconnect = v.sbBridgeAutoReconnChk.Checked
+		}
+		if v.sbBridgeForwardChk != nil {
+			b.StreamerBot.BridgeForwardEvents = v.sbBridgeForwardChk.Checked
+		}
+		b.StreamerBot.BridgeHost = host
+		b.StreamerBot.BridgePort = port
+		b.StreamerBot.BridgeEndpoint = ep
+	})
+	if v.session != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := v.session.ConnectStreamerBotBridge(ctx)
+			fyne.Do(func() {
+				if err != nil {
+					v.reportStatus("Streamer.bot bridge error: " + err.Error())
+				} else {
+					v.reportStatus("✓ Connected to external Streamer.bot WebSocket.")
+				}
+				v.Refresh()
+			})
+		}()
+	}
+}
+
+func (v *BotTabView) testSBBridgeConnection() {
+	if v.session == nil {
+		return
+	}
+	host, port, ep, pw := v.readSBBridgeFields()
+	v.reportStatus(fmt.Sprintf("Testing Streamer.bot bridge at %s:%d%s…", host, port, ep))
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		st, err := v.session.TestStreamerBotBridge(ctx, host, port, ep, pw)
+		fyne.Do(func() {
+			if err != nil {
+				v.reportStatus("Streamer.bot bridge test failed: " + err.Error())
+				return
+			}
+			v.reportStatus(fmt.Sprintf("✓ Streamer.bot reachable (%s v%s — %d action(s))", st.ServerName, st.ServerVersion, st.ActionCount))
+		})
+	}()
+}
+
+func (v *BotTabView) readSBBridgeFields() (host string, port int, endpoint, password string) {
+	host = strings.TrimSpace(v.sbBridgeHostEntry.Text)
+	if host == "" {
+		host = config.DefaultStreamerBotHost
+	}
+	var err error
+	port, err = strconv.Atoi(strings.TrimSpace(v.sbBridgePortEntry.Text))
+	if err != nil || port <= 0 || port > 65535 {
+		port = config.DefaultStreamerBotPort
+	}
+	endpoint = strings.TrimSpace(v.sbBridgeEndpointEntry.Text)
+	if endpoint == "" {
+		endpoint = config.DefaultStreamerBotEndpoint
+	} else if !strings.HasPrefix(endpoint, "/") {
+		endpoint = "/" + endpoint
+	}
+	if v.sbBridgePasswordEntry != nil {
+		password = v.sbBridgePasswordEntry.Text
+	}
+	return host, port, endpoint, password
+}
+
+func parseKeyValueLines(raw string) map[string]string {
+	var out map[string]string
+	for line := range strings.SplitSeq(raw, "\n") {
+		clean := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if clean == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(clean, "=")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[key] = strings.TrimSpace(v)
+	}
+	return out
+}
+
+// Keep unused canvas import clean if needed by build tags.
+var _ = canvas.NewRectangle

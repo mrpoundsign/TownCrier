@@ -94,6 +94,31 @@ type BotTabView struct {
 	obsInventoryLbl  *widget.Label
 	obsRefreshBtn    *widget.Button
 
+	// Streamer.bot compatibility tab controls exposed for tests and programmatic updates.
+	sbServerStatusDot     *canvas.Image
+	sbServerStatusLbl     *widget.Label
+	sbServerEnabledChk    *widget.Check
+	sbDedicatedChk        *widget.Check
+	sbServerHostEntry     *ScrollPassEntry
+	sbServerPortEntry     *ScrollPassEntry
+	sbServerPasswordEntry *widget.Entry
+	sbServerURLEntry      *ScrollPassEntry
+	sbDedicatedURLEntry   *ScrollPassEntry
+
+	sbBridgeStatusDot     *canvas.Image
+	sbBridgeStatusLbl     *widget.Label
+	sbBridgeActionsLbl    *widget.Label
+	sbBridgeEnabledChk    *widget.Check
+	sbBridgeAutoReconnChk *widget.Check
+	sbBridgeForwardChk    *widget.Check
+	sbBridgeHostEntry     *ScrollPassEntry
+	sbBridgePortEntry     *ScrollPassEntry
+	sbBridgeEndpointEntry *ScrollPassEntry
+	sbBridgePasswordEntry *widget.Entry
+	sbBridgeConnectBtn    *widget.Button
+	sbBridgeDisconnBtn    *widget.Button
+	sbBridgeTestBtn       *widget.Button
+
 	initializing    bool
 	confirmActionFn func(title, message, confirmLabel string, onConfirm func())
 }
@@ -177,6 +202,7 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 		container.NewTabItemWithIcon("Triggers & Timers", theme.HistoryIcon(), v.buildTriggersAndTimersTab()),
 		v.queuesTabItem,
 		container.NewTabItemWithIcon("OBS Studio", theme.ComputerIcon(), v.buildOBSTab()),
+		container.NewTabItemWithIcon("Streamer.bot", theme.SettingsIcon(), v.buildStreamerBotTab()),
 	)
 	subTabs.OnSelected = func(item *container.TabItem) {
 		active := item == v.queuesTabItem
@@ -190,6 +216,11 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 		v.session.SetOnOBSStatus(func(st obs.ClientStatus) {
 			fyne.Do(func() {
 				v.updateOBSStatusBadge(st)
+			})
+		})
+		v.session.SetOnStreamerBotBridgeStatus(func(st streamerbot.BridgeStatus) {
+			fyne.Do(func() {
+				v.updateSBBridgeStatusBadge(st)
 			})
 		})
 		v.session.AddOnVoiceTranscript(v.SyncVoiceTranscript)
@@ -247,6 +278,7 @@ func (v *BotTabView) Refresh() {
 	v.refreshTimersAndVoice(cfg.Bot)
 	v.refreshQueuesAndVars(cfg.Bot)
 	v.syncOBSFieldsFromConfig(cfg.Bot)
+	v.syncStreamerBotFieldsFromConfig(cfg.Bot)
 }
 
 func (v *BotTabView) updateOBSStatusBadge(st obs.ClientStatus) {
@@ -2028,6 +2060,8 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		return "Voice Subtitles (CC): " + botOptionLabel(botVoiceSubtitlesOpOptions, op)
 	case "plugin_action":
 		return fmt.Sprintf("Plugin Action: %s — %s", v.pluginName(sa.PluginUUID), v.pluginActionName(sa.PluginUUID, sa.PluginActionID))
+	case "streamerbot_action":
+		return "Streamer.bot Action: " + strings.TrimSpace(sa.TargetActionID)
 	case "break":
 		return "Stop Action (Break)"
 	default:
@@ -2601,6 +2635,42 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		targetActSelect.SetSelected(targetActLabels[0])
 	}
 
+	sbTargetEntry := widget.NewEntry()
+	sbTargetEntry.SetPlaceHolder("Remote Streamer.bot Action Name or GUID")
+	if cur.Kind == "streamerbot_action" {
+		sbTargetEntry.SetText(cur.TargetActionID)
+	}
+	sbParamsEntry := widget.NewMultiLineEntry()
+	sbParamsEntry.SetPlaceHolder("Optional key=value args (one per line), e.g. target=%targetUser%")
+	sbParamsEntry.SetMinRowsVisible(3)
+	if len(cur.Params) > 0 {
+		var pLines []string
+		for k, val := range cur.Params {
+			pLines = append(pLines, k+"="+val)
+		}
+		slices.Sort(pLines)
+		sbParamsEntry.SetText(strings.Join(pLines, "\n"))
+	}
+	var sbRemoteSelect *widget.Select
+	if v.session != nil && v.session.StreamerBotBridge() != nil {
+		if remoteActs := v.session.StreamerBotBridge().CachedActions(); len(remoteActs) > 0 {
+			opts := make([]string, 0, len(remoteActs))
+			for _, ra := range remoteActs {
+				if ra.Name != "" {
+					opts = append(opts, ra.Name)
+				} else if ra.ID != "" {
+					opts = append(opts, ra.ID)
+				}
+			}
+			sbRemoteSelect = widget.NewSelect(opts, func(sel string) {
+				if sel != "" {
+					sbTargetEntry.SetText(sel)
+				}
+			})
+			sbRemoteSelect.PlaceHolder = "Pick from connected Streamer.bot..."
+		}
+	}
+
 	listBotVars := BotListTemplateVars(cfg, curAction, v.botStore())
 	numericBotVars := BotNumericTemplateVars(cfg, curAction, v.botStore())
 	listCondPresets := declaredListConditionPresetsWithStore(cfg, curAction, v.botStore())
@@ -2679,6 +2749,14 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 				widget.NewFormItem("Action", pluginActSelect),
 				widget.NewFormItem("", pluginActDescLbl),
 			)
+		case "streamerbot_action":
+			if sbRemoteSelect != nil {
+				items = append(items, widget.NewFormItem("Connected Actions", sbRemoteSelect))
+			}
+			items = append(items,
+				widget.NewFormItem("Remote Action", sbTargetEntry),
+				widget.NewFormItem("Arguments", sbParamsEntry),
+			)
 		case "overlay_broadcast":
 			items = append(items,
 				widget.NewFormItem("Plugin", overlayPluginSelect),
@@ -2740,6 +2818,8 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		case "plugin_action":
 			cur.PluginUUID = selectedPluginUUID
 			cur.PluginActionID = selectedPluginActionID
+		case "streamerbot_action":
+			cur.Params = parseKeyValueLines(sbParamsEntry.Text)
 		case "obs":
 			obsEditor.ApplyTo(&cur)
 		case "if_else":
@@ -2785,7 +2865,14 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		cur.URL = strings.TrimSpace(httpURLEntry.Text)
 		cur.Body = httpBodyEntry.Text
 		cur.SaveVar = strings.TrimSpace(httpSaveVarEntry.Text)
-		cur.TargetActionID = targetMap[targetActSelect.Selected]
+		if cur.Kind == "streamerbot_action" {
+			cur.TargetActionID = strings.TrimSpace(sbTargetEntry.Text)
+		} else {
+			cur.TargetActionID = targetMap[targetActSelect.Selected]
+			if cur.Kind != "plugin_action" {
+				cur.Params = nil
+			}
+		}
 		if cur.Kind == "foreach" {
 			forEachEditor.ApplyTo(&cur)
 		} else {

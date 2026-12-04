@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>TownCrier Streamer.bot WebSocket Test Client</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --emerald: #34d399;
+      --rose: #fb7185;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; }
+    p { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 15px; color: var(--accent); }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+    input, textarea {
+      width: 100%;
+      padding: 8px 10px;
+      background: #0b1220;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 12px;
+    }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+    button {
+      background: #0284c7;
+      color: #fff;
+      border: 0;
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.secondary { background: #334155; }
+    button.danger { background: #be123c; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .pill {
+      display: inline-block;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: #334155;
+      margin-bottom: 10px;
+    }
+    .pill.ok { background: rgba(52, 211, 153, 0.16); color: var(--emerald); border: 1px solid var(--emerald); }
+    .pill.err { background: rgba(251, 113, 133, 0.16); color: var(--rose); border: 1px solid var(--rose); }
+    .actions { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow: auto; margin-top: 10px; }
+    .action-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    pre {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      height: 320px;
+      overflow: auto;
+      font-size: 11px;
+      line-height: 1.45;
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+  <h1>TownCrier Streamer.bot WebSocket Test Client</h1>
+  <p>Tests Streamer.bot protocol compatibility (<code>Hello</code>, SHA-256 <code>Authenticate</code>, <code>GetInfo</code>, <code>GetEvents</code>, <code>GetActions</code>, <code>DoAction</code>, and <code>Subscribe</code>).</p>
+
+  <div class="grid">
+    <div class="card">
+      <h2>1. Connection &amp; Controls</h2>
+      <span id="statusPill" class="pill">Disconnected</span>
+      <label for="wsUrl">WebSocket URL</label>
+      <input id="wsUrl" value="ws://127.0.0.1:8765/sb-ws" />
+      <label for="wsPassword">Optional Auth Password</label>
+      <input id="wsPassword" type="password" placeholder="Leave blank if auth disabled" />
+      <div class="row">
+        <button id="connectBtn">Connect</button>
+        <button id="disconnectBtn" class="danger" disabled>Disconnect</button>
+        <button id="getInfoBtn" class="secondary" disabled>GetInfo</button>
+        <button id="getEventsBtn" class="secondary" disabled>GetEvents</button>
+        <button id="getActionsBtn" class="secondary" disabled>GetActions</button>
+        <button id="subBtn" class="secondary" disabled>Subscribe All</button>
+      </div>
+      <label for="actionArgs">DoAction JSON Args</label>
+      <textarea id="actionArgs" rows="3">{"user":"tester","arg0":"TownCrier","message":"Hello from SB WS client!"}</textarea>
+      <div id="actionsList" class="actions"></div>
+    </div>
+
+    <div class="card">
+      <h2>2. Live Wire Log &amp; Subscribed Events</h2>
+      <div class="row" style="margin-top:0;margin-bottom:10px;">
+        <button id="clearLogBtn" class="secondary">Clear Log</button>
+      </div>
+      <pre id="log"></pre>
+    </div>
+  </div>
+
+  <script>
+    let ws = null;
+    let seq = 0;
+
+    const $ = (id) => document.getElementById(id);
+    const logEl = $("log");
+    const pillEl = $("statusPill");
+
+    function logLine(dir, payload) {
+      const ts = new Date().toLocaleTimeString();
+      const text = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+      logEl.textContent = `[${ts}] ${dir}\n${text}\n\n` + logEl.textContent;
+    }
+
+    function setConnectedUI(connected, label, cls) {
+      pillEl.textContent = label;
+      pillEl.className = "pill" + (cls ? " " + cls : "");
+      $("connectBtn").disabled = connected;
+      $("disconnectBtn").disabled = !connected;
+      for (const id of ["getInfoBtn", "getEventsBtn", "getActionsBtn", "subBtn"]) {
+        $(id).disabled = !connected;
+      }
+    }
+
+    async function sha256Base64(str) {
+      const data = new TextEncoder().encode(str);
+      const hash = await crypto.subtle.digest("SHA-256", data);
+      let bin = "";
+      for (const b of new Uint8Array(hash)) bin += String.fromCharCode(b);
+      return btoa(bin);
+    }
+
+    function sendReq(request, extra = {}) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const msg = { request, id: `web-${++seq}`, ...extra };
+      logLine("--> SEND", msg);
+      ws.send(JSON.stringify(msg));
+    }
+
+    function renderActions(actions) {
+      const box = $("actionsList");
+      box.innerHTML = "";
+      if (!Array.isArray(actions) || actions.length === 0) {
+        box.innerHTML = '<div style="color:#94a3b8;font-size:12px;">No actions returned.</div>';
+        return;
+      }
+      for (const a of actions) {
+        const row = document.createElement("div");
+        row.className = "action-item";
+        row.innerHTML = `<div><strong>${a.name}</strong><div style="color:#94a3b8">${a.group || "None"} • ${a.subaction_count} step(s)</div></div>`;
+        const btn = document.createElement("button");
+        btn.textContent = "DoAction";
+        btn.onclick = () => {
+          let args = {};
+          try { args = JSON.parse($("actionArgs").value || "{}"); } catch (_) {}
+          sendReq("DoAction", { action: { id: a.id, name: a.name }, args });
+        };
+        row.appendChild(btn);
+        box.appendChild(row);
+      }
+    }
+
+    $("connectBtn").onclick = () => {
+      const url = $("wsUrl").value.trim();
+      ws = new WebSocket(url);
+      setConnectedUI(false, "Connecting…", "");
+      ws.onopen = () => {
+        setConnectedUI(true, "Connected", "ok");
+        logLine("SYS", `Opened ${url}`);
+      };
+      ws.onclose = (ev) => {
+        setConnectedUI(false, `Disconnected (${ev.code})`, "");
+        logLine("SYS", `Closed code=${ev.code}`);
+      };
+      ws.onerror = () => {
+        setConnectedUI(false, "Error", "err");
+        logLine("ERR", "WebSocket error");
+      };
+      ws.onmessage = async (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch (_) { logLine("<-- RAW", ev.data); return; }
+        logLine("<-- RECV", msg);
+
+        if (msg.request === "Hello" && msg.authentication) {
+          const pw = $("wsPassword").value;
+          if (!pw) {
+            logLine("ERR", "Server requires password — enter it and reconnect.");
+            return;
+          }
+          const secret = await sha256Base64(pw + msg.authentication.salt);
+          const auth = await sha256Base64(secret + msg.authentication.challenge);
+          sendReq("Authenticate", { authentication: auth });
+        } else if (msg.request === "Hello") {
+          sendReq("GetActions");
+          sendReq("Subscribe", { events: { Twitch: ["*"], YouTube: ["*"], Kick: ["*"], General: ["*"] } });
+        }
+        if (Array.isArray(msg.actions)) {
+          renderActions(msg.actions);
+        }
+      };
+    };
+
+    $("disconnectBtn").onclick = () => ws && ws.close();
+    $("getInfoBtn").onclick = () => sendReq("GetInfo");
+    $("getEventsBtn").onclick = () => sendReq("GetEvents");
+    $("getActionsBtn").onclick = () => sendReq("GetActions");
+    $("subBtn").onclick = () => sendReq("Subscribe", { events: { Twitch: ["*"], YouTube: ["*"], Kick: ["*"], General: ["*"] } });
+    $("clearLogBtn").onclick = () => { logEl.textContent = ""; };
+  </script>
+</body>
+</html>

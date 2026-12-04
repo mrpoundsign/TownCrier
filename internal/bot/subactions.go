@@ -656,6 +656,33 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		default:
 			st.recordStep(kind, "Plugin Action", sa.PluginActionID, StepStatusOK, time.Since(stepStart))
 		}
+
+	case "streamerbot_action":
+		target := strings.TrimSpace(e.interpolate(sa.TargetActionID, st))
+		if e.bridge.RunStreamerBotAction == nil || target == "" {
+			st.recordStep(kind, "Streamer.bot Remote Action", "Warning: Streamer.bot bridge unavailable or target action missing", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		merged := make(map[string]string, len(sa.Params)+5)
+		for _, k := range []string{"user", "displayName", "platform", "message", "rawInput"} {
+			if val := st.args[k]; val != "" {
+				merged[k] = val
+			}
+		}
+		for k, v := range sa.Params {
+			cleanKey := strings.TrimSpace(k)
+			if cleanKey != "" {
+				merged[cleanKey] = e.interpolate(v, st)
+			}
+		}
+		if err := e.bridge.RunStreamerBotAction(ctx, target, merged); err != nil {
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("Streamer.bot Remote Action %q failed: %v", target, err)
+			}
+			st.recordStep(kind, "Streamer.bot Remote Action", fmt.Sprintf("%s — error: %v", target, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		st.recordStep(kind, "Streamer.bot Remote Action", target, StepStatusOK, time.Since(stepStart))
 	}
 }
 

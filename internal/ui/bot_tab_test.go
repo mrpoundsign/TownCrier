@@ -81,12 +81,13 @@ func TestBotTabViewBuildTestRunAndOBSSecret(t *testing.T) {
 	obj := view.Build()
 	tabs, ok := obj.(*container.AppTabs)
 	require.True(t, ok, "expected *container.AppTabs from BotTabView.Build()")
-	require.Len(t, tabs.Items, 5)
+	require.Len(t, tabs.Items, 6)
 	require.Equal(t, "Commands & Voice", tabs.Items[0].Text)
 	require.Equal(t, "Actions & Sub-Actions", tabs.Items[1].Text)
 	require.Equal(t, "Triggers & Timers", tabs.Items[2].Text)
 	require.Equal(t, "Queues & Variables", tabs.Items[3].Text)
 	require.Equal(t, "OBS Studio", tabs.Items[4].Text)
+	require.Equal(t, "Streamer.bot", tabs.Items[5].Text)
 
 	// Verify Test Run executes the selected action via BotEngine and writes to Store
 	view.selectedActionID = "act-1"

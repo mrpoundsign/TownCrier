@@ -155,6 +155,7 @@ type Server struct {
 	httpSrv                 *http.Server
 	stopCh                  chan struct{}
 	clients                 map[*wsClient]struct{}
+	sbHandler               http.Handler
 
 	overlaySubsMu    sync.Mutex
 	overlaySubs      map[uint64]chan OverlayStreamEvent
@@ -442,6 +443,13 @@ func (s *Server) SetAuthToken(token string) {
 	s.mu.Unlock()
 }
 
+// SetStreamerBotHandler registers the HTTP/WebSocket handler mounted at `/sb-ws`.
+func (s *Server) SetStreamerBotHandler(h http.Handler) {
+	s.mu.Lock()
+	s.sbHandler = h
+	s.mu.Unlock()
+}
+
 func (s *Server) isControlEnabled() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -538,6 +546,16 @@ func (s *Server) Start(host string, port int, authToken string) error {
 		}
 		wsServer.ServeHTTP(w, r)
 	})))
+	mux.Handle("/sb-ws", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		h := s.sbHandler
+		s.mu.RUnlock()
+		if h == nil {
+			http.Error(w, "Streamer.bot compatibility server unavailable", http.StatusNotFound)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
 	mux.Handle("/api/status", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPStatus))))
 	mux.Handle("/api/speak", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPSpeak))))
 	mux.Handle("/api/mode", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPMode))))

@@ -20,6 +20,7 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
+	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
@@ -86,6 +87,12 @@ type Session struct {
 	wsServer          *ws.Server
 	pluginMgr         *pluginhost.Manager
 	botEngine         *bot.Engine
+	sbServer          *streamerbot.WSServer
+	sbBridge          *streamerbot.WSBridge
+	sbInstanceID      string
+	sbBridgeStatusMu  sync.Mutex
+	onSBBridgeStatus  func(streamerbot.BridgeStatus)
+	lastSBBridgeKey   string
 	onOBSStatus       func(st obs.ClientStatus)
 	extraOBSStatus    []func(st obs.ClientStatus)
 
@@ -374,6 +381,8 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	s.wsServer.SetOverlayMode(cfgClone.WebSocket.OverlayMode)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfgClone.EffectiveSubtitlesOverlayEnabled())
 	s.wsServer.SetOverlayDesignerEnabled(cfgClone.WebSocket.OverlayDesignerEnabled)
+	s.initStreamerBotCompat()
+	s.wsServer.SetStreamerBotHandler(s.sbServer.HTTPHandler())
 
 	s.tiktokLikes = newTikTokLikeTracker(
 		defaultTikTokLikeDebounce,
@@ -431,12 +440,19 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 				if s.wsServer != nil {
 					s.wsServer.BroadcastPluginEvent(pluginUUID, eventName, jsonPayload)
 				}
+				s.broadcastStreamerBotCustomEvent(eventName, jsonPayload)
 			},
 			RunPluginAction: func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error) {
 				if s.pluginMgr == nil {
 					return false, args, errors.New("plugin manager unavailable")
 				}
 				return s.pluginMgr.RunPluginAction(ctx, pluginUUID, actionID, args)
+			},
+			RunStreamerBotAction: func(ctx context.Context, actionIDOrName string, args map[string]string) error {
+				if s.sbBridge == nil {
+					return errors.New("streamer.bot bridge unavailable")
+				}
+				return s.sbBridge.DoAction(ctx, actionIDOrName, args)
 			},
 			GetOBSPassword: func() string {
 				if s.secrets == nil {
@@ -632,6 +648,7 @@ func (s *Session) Start() error {
 	if s.botEngine != nil {
 		s.botEngine.Start()
 	}
+	s.syncStreamerBotCompat(cfg)
 	s.syncOBSMuteSyncForce(cfg, true)
 	s.startOAuthBackgroundRefresh()
 	syncConnectors(cfg, tw, yt, tt, kk)
@@ -709,6 +726,7 @@ func (s *Session) Stop() error {
 	if s.wsServer != nil {
 		_ = s.wsServer.Stop()
 	}
+	s.stopStreamerBotCompat()
 
 	if q != nil {
 		q.Pause()
@@ -809,6 +827,7 @@ func (s *Session) Close() error {
 	if s.botEngine != nil {
 		_ = s.botEngine.Close()
 	}
+	s.closeStreamerBotCompat()
 	if s.pluginMgr != nil {
 		_ = s.pluginMgr.Close()
 	}
@@ -930,6 +949,7 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 
 	if running {
 		s.syncWSServer(cfgSnap)
+		s.syncStreamerBotCompat(cfgSnap)
 		syncConnectors(cfgSnap, tw, yt, tt, kk)
 	}
 
@@ -2179,6 +2199,9 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 		return
 	}
 	controlOn, ttsOverlayOn, chatOverlayOn, anyOn := cfg.EffectiveWebSocketFeatures()
+	if cfg.Bot.StreamerBot.ServerEnabled {
+		anyOn = true
+	}
 	if s.pluginMgr != nil && s.pluginMgr.HasRunningOverlayWidgets() {
 		anyOn = true
 	}
@@ -3602,6 +3625,11 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		evCopy := *event
 		evCopy.IsBotSignal = ignoredOrBot
 		consumedByBot = s.botEngine.OnEvent(&evCopy)
+	}
+	if s.sbServer != nil && s.sbServer.IsActive() {
+		evCopy := *event
+		evCopy.IsBotSignal = ignoredOrBot
+		s.sbServer.BroadcastChatEvent(&evCopy)
 	}
 	if s.pluginMgr != nil {
 		evCopy := *event
