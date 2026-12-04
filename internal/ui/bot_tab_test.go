@@ -1296,7 +1296,7 @@ func TestBotPlatformActionEditorAndSummary(t *testing.T) {
 		Target:    "%arg0%",
 		SendAs:    "auto",
 	}
-	ed := newBotPlatformActionEditor(win, sa, BotTemplateVars(), nil)
+	ed := newBotPlatformActionEditor(win, sa, BotTemplateVars(), nil, nil)
 	win.SetContent(container.NewPadded(ed.CanvasObject()))
 	win.Resize(fyne.NewSize(580, 320))
 	win.Show()
@@ -1967,7 +1967,7 @@ func TestBuildActionTestRunArgsAndLookupUserEditor(t *testing.T) {
 		Platform:  "twitch",
 		Operation: "lookup_user",
 		Target:    "%targetUser%",
-	}, nil, nil)
+	}, nil, nil, nil)
 	require.Equal(t, "Lookup User (Check If Exists)", ed.opSelect.Selected)
 	require.Equal(t, "%targetUser%", ed.targetEntry.Text)
 
@@ -3003,3 +3003,272 @@ func TestBotTimerPacingAndResetSettings(t *testing.T) {
 	})
 	require.Equal(t, 0, sess.Config().Bot.TimerMinGapSeconds)
 }
+
+func TestBotSendChatEditorMultiSelectAndPlatformOptions(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Send Chat Editor Test")
+	defer win.Close()
+
+	var ed *botSendChatEditor
+	fyne.DoAndWait(func() {
+		ed = newBotSendChatEditor(win, config.BotSubActionDef{
+			ID:   "sa-1",
+			Kind: "send_chat",
+			Text: "Draw on my stream!",
+		}, nil, nil)
+		win.SetContent(ed.CanvasObject())
+		win.Show()
+	})
+
+	// Initial empty platform: Triggering Platform (Auto) checked, Twitch Send As visible.
+	require.True(t, ed.autoChk.Checked)
+	require.False(t, ed.twitchChk.Checked)
+	require.False(t, ed.youtubeChk.Checked)
+	require.False(t, ed.kickChk.Checked)
+	require.True(t, ed.twitchApplicable())
+	require.Len(t, ed.optionsBox.Objects, 1)
+
+	// Selecting YouTube alone unchecks Auto and hides Twitch Send As options.
+	fyne.DoAndWait(func() {
+		ed.youtubeChk.SetChecked(true)
+	})
+	require.False(t, ed.autoChk.Checked)
+	require.False(t, ed.twitchApplicable())
+	require.Len(t, ed.optionsBox.Objects, 1) // YouTube & Kick note only
+
+	// Adding Twitch alongside YouTube brings back Twitch Send As options.
+	fyne.DoAndWait(func() {
+		ed.twitchChk.SetChecked(true)
+		ed.sendAsSel.SetSelected("Broadcaster Account")
+		ed.textEntry.SetText("Promo!")
+	})
+	require.True(t, ed.twitchApplicable())
+	require.Len(t, ed.optionsBox.Objects, 2) // Twitch Form + YouTube & Kick note
+
+	var out config.BotSubActionDef
+	ed.ApplyTo(&out)
+	require.Equal(t, []string{"twitch", "youtube"}, out.Platforms)
+	require.Empty(t, out.Platform)
+	require.Equal(t, "Promo!", out.Text)
+	require.False(t, out.AsAnnouncement)
+	require.Empty(t, out.AnnouncementColor)
+	require.Equal(t, "broadcaster", out.SendAs)
+
+	// Single explicit non-Twitch platform mirrors Platform and clears Twitch-only options.
+	fyne.DoAndWait(func() {
+		ed.twitchChk.SetChecked(false)
+		ed.youtubeChk.SetChecked(false)
+		ed.kickChk.SetChecked(true)
+	})
+	ed.ApplyTo(&out)
+	require.Equal(t, []string{"kick"}, out.Platforms)
+	require.Equal(t, "kick", out.Platform)
+	require.False(t, out.AsAnnouncement)
+	require.Empty(t, out.AnnouncementColor)
+	require.Empty(t, out.SendAs)
+
+	// Unchecking last explicit platform restores Triggering Platform (Auto).
+	fyne.DoAndWait(func() {
+		ed.kickChk.SetChecked(false)
+	})
+	require.True(t, ed.autoChk.Checked)
+	ed.ApplyTo(&out)
+	require.Nil(t, out.Platforms)
+	require.Empty(t, out.Platform)
+}
+
+func TestBotPlatformActionEditorAnnouncement(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Platform Action Announcement Test")
+	defer win.Close()
+
+	var ed *botPlatformActionEditor
+	fyne.DoAndWait(func() {
+		ed = newBotPlatformActionEditor(win, config.BotSubActionDef{
+			ID:                "sa-pa",
+			Kind:              "platform_action",
+			Platform:          "twitch",
+			Operation:         "announcement",
+			Text:              "Old banner",
+			AnnouncementColor: "blue",
+			SendAs:            "bot",
+		}, nil, nil, nil)
+		win.SetContent(ed.CanvasObject())
+		win.Show()
+	})
+
+	require.Equal(t, "Old banner", ed.announceEntry.Text)
+	require.Equal(t, "Blue", ed.colorSelect.Selected)
+	require.Equal(t, "Bot Account", ed.sendAsSelect.Selected)
+
+	fyne.DoAndWait(func() {
+		ed.announceEntry.SetText("New announcement banner!")
+		ed.colorSelect.SetSelected("Purple")
+		ed.sendAsSelect.SetSelected("Broadcaster Account")
+	})
+
+	var out config.BotSubActionDef
+	ed.ApplyTo(&out)
+	require.Equal(t, "twitch", out.Platform)
+	require.Equal(t, "announcement", out.Operation)
+	require.Equal(t, "New announcement banner!", out.Text)
+	require.Equal(t, "purple", out.AnnouncementColor)
+	require.Equal(t, "broadcaster", out.SendAs)
+}
+
+func TestBotPlatformActionEditorMultiPlatformAndScopeWarning(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Multi-Platform Action Editor Test")
+	defer win.Close()
+
+	var collectTexts func(obj fyne.CanvasObject, selects *[]*widget.Select, labels *[]string)
+	collectTexts = func(obj fyne.CanvasObject, selects *[]*widget.Select, labels *[]string) {
+		switch o := obj.(type) {
+		case *widget.Select:
+			*selects = append(*selects, o)
+		case *widget.Label:
+			if o.Visible() && strings.TrimSpace(o.Text) != "" {
+				*labels = append(*labels, o.Text)
+			}
+		case *widget.RichText:
+			if o.Visible() {
+				if s := strings.TrimSpace(o.String()); s != "" {
+					*labels = append(*labels, s)
+				}
+			}
+		case *fyne.Container:
+			if !o.Visible() {
+				return
+			}
+			for _, child := range o.Objects {
+				collectTexts(child, selects, labels)
+			}
+		case fyne.Widget:
+			if !o.Visible() {
+				return
+			}
+			if r := test.WidgetRenderer(o); r != nil {
+				for _, child := range r.Objects() {
+					collectTexts(child, selects, labels)
+				}
+			}
+		}
+	}
+
+	missingFn := func(platform, operation string) []string {
+		if platform == "twitch" && operation == "raid" {
+			return []string{"channel:manage:raids"}
+		}
+		return nil
+	}
+
+	// 1. Twitch Raid shows inline missing-scope banner when scope is missing.
+	var ed *botPlatformActionEditor
+	var selects []*widget.Select
+	var labels []string
+	fyne.DoAndWait(func() {
+		ed = newBotPlatformActionEditor(win, config.BotSubActionDef{
+			ID:        "sa-raid",
+			Kind:      "platform_action",
+			Platform:  "twitch",
+			Operation: "raid",
+			Mode:      "start",
+			Target:    "partnerstream",
+		}, nil, nil, missingFn)
+		win.SetContent(ed.CanvasObject())
+		win.Show()
+		collectTexts(ed.CanvasObject(), &selects, &labels)
+	})
+
+	require.NotEmpty(t, selects)
+	require.Contains(t, selects[0].Options, "Twitch")
+	require.Contains(t, selects[0].Options, "YouTube")
+	require.Contains(t, selects[0].Options, "Kick")
+	require.True(t, slices.ContainsFunc(labels, func(s string) bool {
+		return strings.Contains(s, "channel:manage:raids")
+	}), "expected visible missing-scope warning mentioning channel:manage:raids, got labels=%v", labels)
+
+	var raidOut config.BotSubActionDef
+	ed.ApplyTo(&raidOut)
+	require.Equal(t, "twitch", raidOut.Platform)
+	require.Equal(t, "raid", raidOut.Operation)
+	require.Equal(t, "start", raidOut.Mode)
+	require.Equal(t, "partnerstream", raidOut.Target)
+
+	// 2. Switching to YouTube updates operation options and hides Twitch scope warning.
+	fyne.DoAndWait(func() {
+		selects[0].SetSelected("YouTube")
+		selects = nil
+		labels = nil
+		collectTexts(ed.CanvasObject(), &selects, &labels)
+	})
+	require.GreaterOrEqual(t, len(selects), 2)
+	require.Contains(t, selects[1].Options, "Update Broadcast Title / Description")
+	require.Contains(t, selects[1].Options, "Insert Ad Break Cuepoint")
+	require.False(t, slices.ContainsFunc(labels, func(s string) bool {
+		return strings.Contains(s, "channel:manage:raids")
+	}))
+
+	// 3. YouTube update_broadcast and Kick toggle_reward round-trip cleanly.
+	var ytEd *botPlatformActionEditor
+	fyne.DoAndWait(func() {
+		ytEd = newBotPlatformActionEditor(win, config.BotSubActionDef{
+			ID:        "sa-yt",
+			Kind:      "platform_action",
+			Platform:  "youtube",
+			Operation: "update_broadcast",
+			Text:      "Afternoon Coding",
+			Reason:    "Building bot tools",
+		}, nil, nil, missingFn)
+	})
+	var ytOut config.BotSubActionDef
+	ytEd.ApplyTo(&ytOut)
+	require.Equal(t, "youtube", ytOut.Platform)
+	require.Equal(t, "update_broadcast", ytOut.Operation)
+	require.Equal(t, "Afternoon Coding", ytOut.Text)
+	require.Equal(t, "Building bot tools", ytOut.Reason)
+
+	var kickEd *botPlatformActionEditor
+	fyne.DoAndWait(func() {
+		kickEd = newBotPlatformActionEditor(win, config.BotSubActionDef{
+			ID:              "sa-kick",
+			Kind:            "platform_action",
+			Platform:        "kick",
+			Operation:       "toggle_reward",
+			RewardID:        "Hydrate",
+			Mode:            "enable",
+		}, nil, nil, missingFn)
+	})
+	var kickOut config.BotSubActionDef
+	kickEd.ApplyTo(&kickOut)
+	require.Equal(t, "kick", kickOut.Platform)
+	require.Equal(t, "toggle_reward", kickOut.Operation)
+	require.Equal(t, "Hydrate", kickOut.RewardID)
+	require.Equal(t, "enable", kickOut.Mode)
+
+	var kickAdEd *botPlatformActionEditor
+	fyne.DoAndWait(func() {
+		kickAdEd = newBotPlatformActionEditor(win, config.BotSubActionDef{
+			ID:              "sa-kick-ad",
+			Kind:            "platform_action",
+			Platform:        "kick",
+			Operation:       "ad_break",
+			DurationSeconds: 90,
+		}, nil, nil, missingFn)
+	})
+	var kickAdOut config.BotSubActionDef
+	kickAdEd.ApplyTo(&kickAdOut)
+	require.Equal(t, "kick", kickAdOut.Platform)
+	require.Equal(t, "ad_break", kickAdOut.Operation)
+	require.Equal(t, 90, kickAdOut.DurationSeconds)
+}
+

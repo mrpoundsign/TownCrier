@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"slices"
@@ -43,6 +45,51 @@ var BotWriteTwitchScopes = []string{
 	"channel:manage:redemptions",
 	"clips:edit",
 	"channel:manage:broadcast",
+	"moderator:manage:chat_settings",
+	"moderator:manage:shield_mode",
+	"channel:edit:commercial",
+	"channel:manage:raids",
+}
+
+// RequiredScopesForAction returns the Twitch OAuth scopes required to execute a Twitch bot platform action.
+func RequiredScopesForAction(operation string) []string {
+	switch strings.ToLower(strings.TrimSpace(operation)) {
+	case "shoutout":
+		return []string{"moderator:manage:shoutouts"}
+	case "announcement":
+		return []string{"moderator:manage:announcements"}
+	case "create_clip":
+		return []string{"clips:edit"}
+	case "stream_marker", "update_channel_info":
+		return []string{"channel:manage:broadcast"}
+	case "toggle_reward":
+		return []string{"channel:manage:redemptions"}
+	case "clear_chat":
+		return []string{"moderator:manage:chat_messages"}
+	case "chat_mode":
+		return []string{"moderator:manage:chat_settings"}
+	case "shield_mode":
+		return []string{"moderator:manage:shield_mode"}
+	case "commercial":
+		return []string{"channel:edit:commercial"}
+	case "raid":
+		return []string{"channel:manage:raids"}
+	default: // "lookup_user" and read-only ops
+		return nil
+	}
+}
+
+// BotAccountTwitchScopes lists permissions requested for the optional secondary Twitch Bot account
+// (excludes broadcaster-only / Affiliate scopes such as commercials, raids, or Channel Points rewards).
+var BotAccountTwitchScopes = []string{
+	"user:read:chat",
+	"user:write:chat",
+	"moderator:manage:announcements",
+	"moderator:manage:shoutouts",
+	"moderator:manage:chat_messages",
+	"moderator:manage:chat_settings",
+	"moderator:manage:shield_mode",
+	"moderator:manage:banned_users",
 }
 
 // DefaultTwitchScopes contains the required permissions for stream chat reading, alerts, moderation, and bot automation.
@@ -54,10 +101,14 @@ var DefaultTwitchScopes = []string{
 	"channel:read:redemptions",
 	"channel:manage:redemptions",
 	"channel:manage:broadcast",
+	"channel:edit:commercial",
+	"channel:manage:raids",
 	"clips:edit",
 	"moderator:read:chat_messages",
 	"moderator:read:followers",
 	"moderator:manage:chat_messages",
+	"moderator:manage:chat_settings",
+	"moderator:manage:shield_mode",
 	"moderator:manage:banned_users",
 	"moderator:manage:automod",
 	"moderator:manage:announcements",
@@ -89,6 +140,7 @@ type OAuthManager struct {
 	mu               sync.RWMutex
 	clientID         string
 	prefix           string
+	defaultScopes    []string
 	deviceEndpoint   string
 	tokenEndpoint    string
 	validateEndpoint string
@@ -105,7 +157,11 @@ func NewOAuthManager(clientID string, store secrets.Store) *OAuthManager {
 
 // NewBotOAuthManager creates a dedicated Twitch OAuthManager for sending chat as a separate bot account ("twitch_bot_").
 func NewBotOAuthManager(clientID string, store secrets.Store) *OAuthManager {
-	return NewOAuthManagerWithPrefix(clientID, store, "twitch_bot_")
+	m := NewOAuthManagerWithPrefix(clientID, store, "twitch_bot_")
+	m.mu.Lock()
+	m.defaultScopes = slices.Clone(BotAccountTwitchScopes)
+	m.mu.Unlock()
+	return m
 }
 
 // NewOAuthManagerWithPrefix creates a Twitch OAuthManager storing credentials under keyPrefix + "<field>".
@@ -120,12 +176,15 @@ func NewOAuthManagerWithPrefix(clientID string, store secrets.Store, keyPrefix s
 		keyPrefix += "_"
 	}
 	name := "Twitch"
+	defScopes := slices.Clone(DefaultTwitchScopes)
 	if strings.Contains(strings.ToLower(keyPrefix), "bot") {
 		name = "Twitch Bot"
+		defScopes = slices.Clone(BotAccountTwitchScopes)
 	}
 	m := &OAuthManager{
 		clientID:         clientID,
 		prefix:           keyPrefix,
+		defaultScopes:    defScopes,
 		deviceEndpoint:   DefaultTwitchDeviceEndpoint,
 		tokenEndpoint:    DefaultTwitchTokenEndpoint,
 		validateEndpoint: DefaultOAuthValidateURL,
@@ -242,7 +301,12 @@ func (m *OAuthManager) refreshLifecycleToken(ctx context.Context, refreshToken s
 	}
 
 	var tResp TokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tResp); err != nil {
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return oauth.Token{}, fmt.Errorf("read refresh response: %w", err)
+	}
+	tResp, err = decodeTokenResponse(rawBody)
+	if err != nil {
 		return oauth.Token{}, fmt.Errorf("decode refresh response: %w", err)
 	}
 	if tResp.AccessToken == "" {
@@ -405,16 +469,71 @@ func (m *OAuthManager) ClientID() string {
 	return m.clientID
 }
 
+func decodeTokenResponse(body []byte) (TokenResponse, error) {
+	var raw struct {
+		AccessToken  string          `json:"access_token"`
+		RefreshToken string          `json:"refresh_token"`
+		ExpiresIn    int             `json:"expires_in"`
+		TokenType    string          `json:"token_type"`
+		Scope        json.RawMessage `json:"scope"`
+		Message      string          `json:"message,omitempty"`
+		Error        string          `json:"error,omitempty"`
+		ErrorDesc    string          `json:"error_description,omitempty"`
+		Status       int             `json:"status,omitempty"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return TokenResponse{}, err
+	}
+	var scopes []string
+	if len(raw.Scope) > 0 && string(raw.Scope) != "null" {
+		var arr []string
+		if err := json.Unmarshal(raw.Scope, &arr); err == nil {
+			scopes = arr
+		} else {
+			var str string
+			if err := json.Unmarshal(raw.Scope, &str); err == nil {
+				scopes = strings.Fields(str)
+			}
+		}
+	}
+	msg := raw.Message
+	if msg == "" {
+		switch {
+		case raw.Error != "" && raw.ErrorDesc != "":
+			msg = raw.Error + ": " + raw.ErrorDesc
+		case raw.Error != "":
+			msg = raw.Error
+		default:
+			msg = raw.ErrorDesc
+		}
+	}
+	return TokenResponse{
+		AccessToken:  raw.AccessToken,
+		RefreshToken: raw.RefreshToken,
+		ExpiresIn:    raw.ExpiresIn,
+		TokenType:    raw.TokenType,
+		Scope:        scopes,
+		Message:      msg,
+		Status:       raw.Status,
+	}, nil
+}
+
 // RequestDeviceCode initiates the RFC 8628 Device Authorization flow with Twitch.
 func (m *OAuthManager) RequestDeviceCode(ctx context.Context, scopes []string) (*DeviceCodeResponse, error) {
 	m.mu.RLock()
 	endpoint := m.deviceEndpoint
 	cID := m.clientID
 	client := m.httpClient
+	defScopes := m.defaultScopes
+	prefix := m.prefix
 	m.mu.RUnlock()
 
 	if len(scopes) == 0 {
-		scopes = DefaultTwitchScopes
+		if len(defScopes) > 0 {
+			scopes = defScopes
+		} else {
+			scopes = DefaultTwitchScopes
+		}
 	}
 
 	formData := url.Values{
@@ -430,6 +549,7 @@ func (m *OAuthManager) RequestDeviceCode(ctx context.Context, scopes []string) (
 
 	resp, err := client.Do(req)
 	if err != nil {
+		log.Printf("[Twitch OAuth] RequestDeviceCode transport error (prefix=%s): %v", prefix, err)
 		return nil, fmt.Errorf("execute device code request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -439,6 +559,7 @@ func (m *OAuthManager) RequestDeviceCode(ctx context.Context, scopes []string) (
 			Message string `json:"message"`
 		}
 		_ = json.NewDecoder(resp.Body).Decode(&errResp)
+		log.Printf("[Twitch OAuth] RequestDeviceCode rejected (prefix=%s, status=%d): %s", prefix, resp.StatusCode, errResp.Message)
 		return nil, fmt.Errorf("device code error (status %d): %s", resp.StatusCode, errResp.Message)
 	}
 
@@ -450,6 +571,7 @@ func (m *OAuthManager) RequestDeviceCode(ctx context.Context, scopes []string) (
 	if dResp.Interval <= 0 {
 		dResp.Interval = 5
 	}
+	log.Printf("[Twitch OAuth] Device code issued (prefix=%s, scopes=%d, expires_in=%ds)", prefix, len(scopes), dResp.ExpiresIn)
 
 	return &dResp, nil
 }
@@ -461,6 +583,7 @@ func (m *OAuthManager) PollToken(ctx context.Context, deviceCode string, interva
 	endpoint := m.tokenEndpoint
 	cID := m.clientID
 	client := m.httpClient
+	prefix := m.prefix
 	m.mu.RUnlock()
 
 	if interval <= 0 {
@@ -490,22 +613,40 @@ func (m *OAuthManager) PollToken(ctx context.Context, deviceCode string, interva
 
 			resp, err := client.Do(req)
 			if err != nil {
+				log.Printf("[Twitch OAuth] PollToken transport error (prefix=%s): %v", prefix, err)
 				return nil, fmt.Errorf("poll token request: %w", err)
 			}
 
-			var tResp TokenResponse
-			decodeErr := json.NewDecoder(resp.Body).Decode(&tResp)
+			rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 			_ = resp.Body.Close()
+			if readErr != nil {
+				log.Printf("[Twitch OAuth] PollToken read error (prefix=%s, status=%d): %v", prefix, resp.StatusCode, readErr)
+				continue
+			}
 
+			tResp, decodeErr := decodeTokenResponse(rawBody)
 			if decodeErr != nil {
+				log.Printf("[Twitch OAuth] PollToken decode error (prefix=%s, status=%d): %v", prefix, resp.StatusCode, decodeErr)
+				if resp.StatusCode == http.StatusOK {
+					return nil, fmt.Errorf("decode token poll response (status %d): %w", resp.StatusCode, decodeErr)
+				}
 				continue
 			}
 
 			if resp.StatusCode == http.StatusOK && tResp.AccessToken != "" {
 				if err := m.SaveTokens(&tResp); err != nil {
+					log.Printf("[Twitch OAuth] SaveTokens failed (prefix=%s): %v", prefix, err)
 					return &tResp, fmt.Errorf("tokens received but failed to save: %w", err)
 				}
-				_, _, _, _ = m.FetchAuthenticatedUser(ctx)
+				_, login, _, userErr := m.FetchAuthenticatedUser(ctx)
+				if userErr != nil {
+					log.Printf("[Twitch OAuth] Authorized (prefix=%s, scopes=%d), user lookup warning: %v", prefix, len(tResp.Scope), userErr)
+				} else {
+					log.Printf("[Twitch OAuth] Authorized (prefix=%s, user=%s, scopes=%d)", prefix, login, len(tResp.Scope))
+				}
+				if m.lifecycle != nil {
+					m.lifecycle.NotifyAuthChange()
+				}
 				return &tResp, nil
 			}
 
@@ -519,6 +660,7 @@ func (m *OAuthManager) PollToken(ctx context.Context, deviceCode string, interva
 				ticker.Reset(pollDuration + 5*time.Second)
 				continue
 			default:
+				log.Printf("[Twitch OAuth] PollToken rejected (prefix=%s, status=%d): %s", prefix, resp.StatusCode, tResp.Message)
 				return nil, fmt.Errorf("token poll failed (status %d): %s", resp.StatusCode, tResp.Message)
 			}
 		}

@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,8 +27,8 @@ const (
 	// DefaultKickClientID is TownCrier's Kick OAuth 2.1 application Client ID.
 	DefaultKickClientID = "01M5QQNB2QMZ9M03WS4B4VQBVS"
 
-	// DefaultKickScopes grants user/channel reading, chat moderation, and reward reading via Kick Public API v1.
-	DefaultKickScopes = "user:read channel:read moderation:ban moderation:chat_message:manage chat:write channel:rewards:read"
+	// DefaultKickScopes grants user/channel reading/writing, chat moderation, ad breaks, and reward management via Kick Public API v1.
+	DefaultKickScopes = "user:read channel:read channel:write moderation:ban moderation:chat_message:manage chat:write channel:rewards:read channel:rewards:write ads:write"
 
 	// DefaultKickPublicAPIBaseURL is the base URL for Kick's official Public API v1.
 	DefaultKickPublicAPIBaseURL = "https://api.kick.com/public/v1"
@@ -219,6 +221,9 @@ func (m *OAuthManager) refreshLifecycleToken(ctx context.Context, refreshToken s
 		ExpiresAt:    time.Now().Add(time.Duration(expiresIn) * time.Second),
 	}
 	if prevTok != nil {
+		if strings.TrimSpace(tok.Scope) == "" {
+			tok.Scope = prevTok.Scope
+		}
 		tok.BroadcasterUserID = prevTok.BroadcasterUserID
 		tok.Slug = prevTok.Slug
 		tok.Username = prevTok.Username
@@ -303,6 +308,67 @@ func (m *OAuthManager) AddOnAuthChange(fn func()) {
 	if m.lifecycle != nil {
 		m.lifecycle.AddOnAuthChange(fn)
 	}
+}
+
+// BotWriteKickScopes lists the Kick Public API v1 scopes used by outbound Bot Automation actions.
+var BotWriteKickScopes = []string{
+	"chat:write",
+	"channel:write",
+	"channel:rewards:write",
+	"ads:write",
+}
+
+// RequiredScopesForAction returns the Kick OAuth scopes required to execute a Kick bot platform action.
+func RequiredScopesForAction(operation string) []string {
+	switch strings.ToLower(strings.TrimSpace(operation)) {
+	case "update_channel_info":
+		return []string{"channel:write"}
+	case "toggle_reward":
+		return []string{"channel:rewards:write"}
+	case "ad_break":
+		return []string{"ads:write"}
+	case "lookup_user":
+		return []string{"channel:read"}
+	default:
+		return nil
+	}
+}
+
+// StoredScopes returns the space-split list of granted scopes recorded on the active Kick OAuth token.
+func (m *OAuthManager) StoredScopes() []string {
+	tok, err := m.LoadToken()
+	if err != nil || tok == nil || strings.TrimSpace(tok.Scope) == "" {
+		return nil
+	}
+	return strings.Fields(strings.ToLower(tok.Scope))
+}
+
+// HasScope reports whether the authenticated Kick session holds the requested OAuth scope.
+func (m *OAuthManager) HasScope(scope string) bool {
+	target := strings.ToLower(strings.TrimSpace(scope))
+	if target == "" {
+		return true
+	}
+	return slices.Contains(m.StoredScopes(), target)
+}
+
+// MissingScopes returns any required Kick OAuth scopes not recorded in StoredScopes.
+func (m *OAuthManager) MissingScopes(required []string) []string {
+	if len(required) == 0 {
+		return nil
+	}
+	granted := make(map[string]bool)
+	for _, s := range m.StoredScopes() {
+		granted[s] = true
+	}
+	var missing []string
+	for _, r := range required {
+		clean := strings.ToLower(strings.TrimSpace(r))
+		if clean != "" && !granted[clean] {
+			missing = append(missing, clean)
+		}
+	}
+	return missing
 }
 
 // HasToken reports whether a Kick OAuth token is currently stored in the secret store.
@@ -607,6 +673,10 @@ func (m *OAuthManager) exchangeCode(ctx context.Context, code, redirectURI, code
 		return nil, err
 	}
 	_, _, _, _ = m.FetchAuthenticatedChannel(ctx)
+	log.Printf("[Kick OAuth] Authorized (scopes=%q)", tok.Scope)
+	if m.lifecycle != nil {
+		m.lifecycle.NotifyAuthChange()
+	}
 	if updated, err := m.LoadToken(); err == nil && updated != nil {
 		return updated, nil
 	}

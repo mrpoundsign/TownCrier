@@ -1160,3 +1160,323 @@ func (c *Connector) UnbanUser(ctx context.Context, targetUserID, targetLogin str
 	}
 	return nil
 }
+
+// UpdateCustomRewardState enables, disables, pauses, or unpauses a Twitch Channel Points custom reward
+// identified by reward ID or exact (case-insensitive) title via Helix PATCH /channel_points/custom_rewards.
+func (c *Connector) UpdateCustomRewardState(ctx context.Context, rewardIDOrTitle, mode string) (resolvedTitle string, err error) {
+	clean := strings.TrimSpace(rewardIDOrTitle)
+	if clean == "" {
+		return "", errors.New("reward ID or title is required")
+	}
+	normMode := strings.ToLower(strings.TrimSpace(mode))
+	var patchBody map[string]bool
+	switch normMode {
+	case "enable":
+		patchBody = map[string]bool{"is_enabled": true}
+	case "disable":
+		patchBody = map[string]bool{"is_enabled": false}
+	case "pause":
+		patchBody = map[string]bool{"is_paused": true}
+	case "unpause":
+		patchBody = map[string]bool{"is_paused": false}
+	default:
+		return "", fmt.Errorf("unsupported reward toggle mode %q", mode)
+	}
+
+	rewardID := clean
+	resolvedTitle = clean
+	if rewards, listErr := c.ListCustomRewards(ctx); listErr == nil {
+		matched := false
+		for _, r := range rewards {
+			if strings.EqualFold(strings.TrimSpace(r.ID), clean) || strings.EqualFold(strings.TrimSpace(r.Title), clean) {
+				rewardID = strings.TrimSpace(r.ID)
+				if strings.TrimSpace(r.Title) != "" {
+					resolvedTitle = strings.TrimSpace(r.Title)
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched && strings.Contains(clean, " ") {
+			return "", fmt.Errorf("twitch custom reward %q not found", clean)
+		}
+	}
+
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(patchBody)
+	if err != nil {
+		return "", err
+	}
+	reqURL := fmt.Sprintf("%s/channel_points/custom_rewards?broadcaster_id=%s&id=%s",
+		hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(rewardID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPatch, reqURL, bytes.NewReader(raw))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", fmt.Errorf("twitch update custom reward status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return resolvedTitle, nil
+}
+
+// ClearChatAs clears all messages from the broadcaster's Twitch chat via Helix DELETE /moderation/chat.
+func (c *Connector) ClearChatAs(ctx context.Context, sendAs string) error {
+	hctx, err := c.resolveWriteContextAs(ctx, sendAs)
+	if err != nil {
+		return err
+	}
+	reqURL := fmt.Sprintf("%s/moderation/chat?broadcaster_id=%s&moderator_id=%s",
+		hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(hctx.actorID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, reqURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("twitch clear chat status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// UpdateChatSettingsAs updates Twitch room chat modes (slow, emote, follower, subscriber, unique) via Helix PATCH /chat/settings.
+func (c *Connector) UpdateChatSettingsAs(ctx context.Context, mode string, duration int, sendAs string) error {
+	payload := make(map[string]any, 2)
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "slow_on":
+		wait := duration
+		if wait <= 0 {
+			wait = 30
+		}
+		wait = max(3, min(wait, 120))
+		payload["slow_mode"] = true
+		payload["slow_mode_wait_time"] = wait
+	case "slow_off":
+		payload["slow_mode"] = false
+	case "emote_on":
+		payload["emote_mode"] = true
+	case "emote_off":
+		payload["emote_mode"] = false
+	case "follower_on":
+		mins := max(0, min(duration, 129600))
+		payload["follower_mode"] = true
+		payload["follower_mode_duration"] = mins
+	case "follower_off":
+		payload["follower_mode"] = false
+	case "subscriber_on":
+		payload["subscriber_mode"] = true
+	case "subscriber_off":
+		payload["subscriber_mode"] = false
+	case "unique_on":
+		payload["unique_chat_mode"] = true
+	case "unique_off":
+		payload["unique_chat_mode"] = false
+	default:
+		return fmt.Errorf("unsupported twitch chat mode %q", mode)
+	}
+
+	hctx, err := c.resolveWriteContextAs(ctx, sendAs)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	reqURL := fmt.Sprintf("%s/chat/settings?broadcaster_id=%s&moderator_id=%s",
+		hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(hctx.actorID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPatch, reqURL, bytes.NewReader(raw))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("twitch update chat settings status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// SetShieldModeAs activates or deactivates Twitch Shield Mode via Helix PUT /moderation/shield_mode.
+func (c *Connector) SetShieldModeAs(ctx context.Context, active bool, sendAs string) error {
+	hctx, err := c.resolveWriteContextAs(ctx, sendAs)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(map[string]bool{"is_active": active})
+	if err != nil {
+		return err
+	}
+	reqURL := fmt.Sprintf("%s/moderation/shield_mode?broadcaster_id=%s&moderator_id=%s",
+		hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(hctx.actorID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, bytes.NewReader(raw))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("twitch shield mode status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// StartCommercial triggers a commercial ad break via Helix POST /channels/commercial.
+// Supported lengths on Twitch are 30, 60, 90, 120, 150, and 180 seconds.
+func (c *Connector) StartCommercial(ctx context.Context, lengthSec int) error {
+	var snapped int
+	switch {
+	case lengthSec <= 30:
+		snapped = 30
+	case lengthSec <= 60:
+		snapped = 60
+	case lengthSec <= 90:
+		snapped = 90
+	case lengthSec <= 120:
+		snapped = 120
+	case lengthSec <= 150:
+		snapped = 150
+	default:
+		snapped = 180
+	}
+
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(map[string]any{
+		"broadcaster_id": hctx.broadcasterID,
+		"length":         snapped,
+	})
+	if err != nil {
+		return err
+	}
+	reqURL := hctx.helixBase + "/channels/commercial"
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(raw))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("twitch commercial status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// StartRaid starts an outgoing raid from the broadcaster's channel to the target channel via Helix POST /raids.
+func (c *Connector) StartRaid(ctx context.Context, targetUserID, targetLogin string) (resolvedLogin, resolvedID string, err error) {
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	targetID, resolvedLogin, updatedTok, err := c.resolveTwitchUser(ctx, hctx, targetUserID, targetLogin)
+	if err != nil {
+		return "", "", err
+	}
+	hctx.token = updatedTok
+
+	reqURL := fmt.Sprintf("%s/raids?from_broadcaster_id=%s&to_broadcaster_id=%s",
+		hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(targetID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", "", fmt.Errorf("twitch start raid status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return resolvedLogin, targetID, nil
+}
+
+// CancelRaid cancels a pending outgoing raid on the broadcaster's channel via Helix DELETE /raids.
+func (c *Connector) CancelRaid(ctx context.Context) error {
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return err
+	}
+	reqURL := fmt.Sprintf("%s/raids?broadcaster_id=%s", hctx.helixBase, url.QueryEscape(hctx.broadcasterID))
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, reqURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		return req, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("twitch cancel raid status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}

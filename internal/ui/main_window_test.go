@@ -11,6 +11,8 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/platform/kick"
+	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
 
@@ -536,5 +538,133 @@ func TestMainWindowQuitWatchdogForcesExitOnHungEventLoop(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected post-Quit watchdog to invoke force exit when app loop did not exit")
+	}
+}
+
+func TestMainWindowPermissionNotifications(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	appObj.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	store := secrets.NewMemoryStore()
+	session := app.NewSession(cfg, store, config.NewMemoryStore(cfg))
+	defer func() { _ = session.Close() }()
+
+	mw := NewMainWindow(appObj, session)
+	defer func() {
+		if mw.hotkeyMgr != nil {
+			mw.hotkeyMgr.Close()
+		}
+	}()
+
+	if mw.reauthBtn == nil {
+		t.Fatal("expected non-nil reauthBtn")
+	}
+	if mw.reauthBtn.Visible() {
+		t.Fatal("expected reauthBtn hidden when no OAuth tokens exist")
+	}
+
+	// Simulate an existing Twitch login missing newer bot action scopes.
+	if err := session.TwitchOAuth().SaveTokens(&twitch.TokenResponse{
+		AccessToken: "old-twitch-tok",
+		Scope:       []string{"user:read:chat"},
+		ExpiresIn:   3600,
+	}); err != nil {
+		t.Fatalf("SaveTokens failed: %v", err)
+	}
+	fyne.DoAndWait(func() {
+		mw.refreshPermissionBadge()
+	})
+	if len(session.PendingPlatformPermissionUpdates()) == 0 {
+		t.Fatal("expected pending Twitch permission update notice")
+	}
+	if !mw.reauthBtn.Visible() {
+		t.Fatal("expected reauthBtn visible when Twitch token lacks scopes")
+	}
+
+	// Granting full default scopes hides the header notification button.
+	if err := session.TwitchOAuth().SaveTokens(&twitch.TokenResponse{
+		AccessToken: "new-twitch-tok",
+		Scope:       twitch.DefaultTwitchScopes,
+		ExpiresIn:   3600,
+	}); err != nil {
+		t.Fatalf("SaveTokens failed: %v", err)
+	}
+	fyne.DoAndWait(func() {
+		mw.refreshPermissionBadge()
+	})
+	if mw.reauthBtn.Visible() {
+		t.Fatal("expected reauthBtn hidden once Twitch token has all scopes")
+	}
+
+	// Missing Kick scopes trigger the notification until upgraded.
+	if err := session.KickOAuth().SaveToken(&kick.TokenData{
+		AccessToken: "old-kick-tok",
+		Scope:       "user:read channel:read chat:write",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("Kick SaveToken failed: %v", err)
+	}
+	fyne.DoAndWait(func() {
+		mw.refreshPermissionBadge()
+	})
+	if !mw.reauthBtn.Visible() {
+		t.Fatal("expected reauthBtn visible when Kick token lacks channel:write / channel:rewards:write")
+	}
+
+	// Opening the permissions dialog and hiding on full scope grant works cleanly.
+	fyne.DoAndWait(func() {
+		mw.openPlatformPermissionsDialog()
+		overlays := mw.Window.Canvas().Overlays().List()
+		if len(overlays) == 0 {
+			t.Error("expected permissions review dialog overlay to open")
+		}
+		for _, ov := range overlays {
+			ov.Hide()
+		}
+	})
+
+	if err := session.KickOAuth().SaveToken(&kick.TokenData{
+		AccessToken: "new-kick-tok",
+		Scope:       "user:read channel:read channel:write channel:rewards:write chat:write ads:write events:subscribe",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("Kick SaveToken failed: %v", err)
+	}
+	fyne.DoAndWait(func() {
+		mw.refreshPermissionBadge()
+	})
+	if mw.reauthBtn.Visible() {
+		t.Fatal("expected reauthBtn hidden once Kick token has all scopes")
+	}
+
+	// Secondary Twitch Bot account missing BotAccountTwitchScopes triggers notification until upgraded.
+	if err := session.TwitchBotOAuth().SaveTokens(&twitch.TokenResponse{
+		AccessToken: "old-bot-tok",
+		Scope:       []string{"user:write:chat"},
+		ExpiresIn:   3600,
+	}); err != nil {
+		t.Fatalf("TwitchBot SaveTokens failed: %v", err)
+	}
+	fyne.DoAndWait(func() {
+		mw.refreshPermissionBadge()
+	})
+	if !mw.reauthBtn.Visible() {
+		t.Fatal("expected reauthBtn visible when TwitchBot token lacks BotAccountTwitchScopes")
+	}
+
+	if err := session.TwitchBotOAuth().SaveTokens(&twitch.TokenResponse{
+		AccessToken: "new-bot-tok",
+		Scope:       twitch.BotAccountTwitchScopes,
+		ExpiresIn:   3600,
+	}); err != nil {
+		t.Fatalf("TwitchBot SaveTokens failed: %v", err)
+	}
+	fyne.DoAndWait(func() {
+		mw.refreshPermissionBadge()
+	})
+	if mw.reauthBtn.Visible() {
+		t.Fatal("expected reauthBtn hidden once TwitchBot token has BotAccountTwitchScopes")
 	}
 }

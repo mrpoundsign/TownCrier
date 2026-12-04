@@ -10,10 +10,12 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/platform/kick"
 )
 
 const kickChannelInfoLookupURL = "https://b3ck.com/kick/info/"
@@ -32,6 +34,8 @@ type KickTabView struct {
 	oauthStatusLabel   *widget.Label
 	oauthConnectBtn    *widget.Button
 	oauthDisconnectBtn *widget.Button
+	botScopeLabel      *widget.Label
+	botScopeRow        *fyne.Container
 	oauthCancel        context.CancelFunc
 	infoLink           *widget.Hyperlink
 	enableCheck        *widget.Check
@@ -279,10 +283,19 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCa
 	v.channelRow = container.NewBorder(nil, nil, widget.NewLabel("Kick Channel or URL:"), nil, v.channelEntry)
 
 	if v.session != nil && v.session.KickOAuth() != nil {
-		v.session.KickOAuth().SetOnAuthChange(func() {
+		v.session.KickOAuth().AddOnAuthChange(func() {
 			fyne.Do(v.refreshOAuthState)
 		})
 	}
+
+	grantKickScopesBtn := widget.NewButtonWithIcon("Re-authorize Kick", theme.ConfirmIcon(), func() {
+		v.startOAuthFlow()
+	})
+	grantKickScopesBtn.Importance = widget.HighImportance
+	v.botScopeLabel = widget.NewLabel("Connected Kick account is missing Bot Action permissions.")
+	v.botScopeLabel.Wrapping = fyne.TextWrapWord
+	v.botScopeRow = container.NewBorder(nil, nil, nil, container.NewCenter(grantKickScopesBtn), v.botScopeLabel)
+	v.botScopeRow.Hide()
 
 	v.refreshOAuthState()
 
@@ -296,6 +309,7 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCa
 		v.infoLink,
 		widget.NewSeparator(),
 		oauthRow,
+		v.botScopeRow,
 		v.modHintLabel,
 	)
 
@@ -377,6 +391,20 @@ func (v *KickTabView) refreshOAuthState() {
 			v.oauthDisconnectBtn.Show()
 		} else {
 			v.oauthDisconnectBtn.Hide()
+		}
+	}
+	if v.botScopeRow != nil {
+		if hasTok && v.session != nil && v.session.KickOAuth() != nil {
+			if missing := v.session.KickOAuth().MissingScopes(kick.BotWriteKickScopes); len(missing) > 0 {
+				if v.botScopeLabel != nil {
+					v.botScopeLabel.SetText("Connected Kick account is missing Bot Action permission(s): " + strings.Join(missing, ", ") + ". Re-authorize to enable Kick stream updates and reward toggles.")
+				}
+				v.botScopeRow.Show()
+			} else {
+				v.botScopeRow.Hide()
+			}
+		} else {
+			v.botScopeRow.Hide()
 		}
 	}
 }

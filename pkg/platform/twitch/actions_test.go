@@ -522,3 +522,221 @@ func TestGetChannelInfoDirectByIDAndByLoginCaching(t *testing.T) {
 	require.Equal(t, countBeforeErr+2, len(calls))
 	mu.Unlock()
 }
+
+func TestTwitchExtendedPlatformActionsAndScopes(t *testing.T) {
+	require.Contains(t, RequiredScopesForAction("toggle_reward"), "channel:manage:redemptions")
+	require.Contains(t, RequiredScopesForAction("clear_chat"), "moderator:manage:chat_messages")
+	require.Contains(t, RequiredScopesForAction("chat_mode"), "moderator:manage:chat_settings")
+	require.Contains(t, RequiredScopesForAction("shield_mode"), "moderator:manage:shield_mode")
+	require.Contains(t, RequiredScopesForAction("commercial"), "channel:edit:commercial")
+	require.Contains(t, RequiredScopesForAction("raid"), "channel:manage:raids")
+
+	var mu sync.Mutex
+	var calls []string
+	var lastPatchReward map[string]any
+	var lastChatSettings map[string]any
+	var lastShield map[string]any
+	var lastCommercial map[string]any
+	var raidToID string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+
+		switch {
+		case r.URL.Path == "/validate":
+			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "OAuth ")
+			if tok == "" {
+				tok = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			}
+			uid := "111"
+			login := "streamer"
+			if tok == "tok-bot" {
+				uid = "555"
+				login = "octothorpebot"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"user_id": uid, "login": login})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/channel_points/custom_rewards":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "rew-1", "title": "Hydrate", "is_enabled": true, "is_paused": false},
+				},
+			})
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/channel_points/custom_rewards":
+			mu.Lock()
+			_ = json.NewDecoder(r.Body).Decode(&lastPatchReward)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "rew-1", "title": "Hydrate"}}})
+
+		case r.Method == http.MethodDelete && r.URL.Path == "/moderation/chat":
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/chat/settings":
+			mu.Lock()
+			_ = json.NewDecoder(r.Body).Decode(&lastChatSettings)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{}}})
+
+		case (r.Method == http.MethodPut || r.Method == http.MethodPatch) && r.URL.Path == "/moderation/shield_mode":
+			mu.Lock()
+			_ = json.NewDecoder(r.Body).Decode(&lastShield)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"is_active": true}}})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/channels/commercial":
+			mu.Lock()
+			_ = json.NewDecoder(r.Body).Decode(&lastCommercial)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"length": 60}}})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/users":
+			login := r.URL.Query().Get("login")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]string{{"id": "777", "login": login, "display_name": login}},
+			})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/raids":
+			mu.Lock()
+			raidToID = r.URL.Query().Get("to_broadcaster_id")
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"created_at": "now"}}})
+
+		case r.Method == http.MethodDelete && r.URL.Path == "/raids":
+			w.WriteHeader(http.StatusNoContent)
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauth := NewOAuthManager("cid-b", store)
+	oauth.SetHelixBaseURL(srv.URL)
+	require.NoError(t, oauth.SaveTokens(&TokenResponse{AccessToken: "tok-b", ExpiresIn: 3600}))
+	require.NoError(t, store.Set(SecretTwitchUserID, "111"))
+	require.NoError(t, store.Set(SecretTwitchUserLogin, "streamer"))
+
+	botOAuth := NewBotOAuthManager("cid-bot", store)
+	botOAuth.SetHelixBaseURL(srv.URL)
+	require.NoError(t, botOAuth.SaveTokens(&TokenResponse{AccessToken: "tok-bot", ExpiresIn: 3600}))
+	require.NoError(t, store.Set("twitch_bot_user_id", "555"))
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauth)
+	conn.SetBotOAuthManager(botOAuth)
+	conn.mu.Lock()
+	conn.channel = "streamer"
+	conn.broadcasterID = "111"
+	conn.helixBaseURL = srv.URL
+	conn.oauthValidateURL = srv.URL + "/validate"
+	conn.httpClient = srv.Client()
+	conn.mu.Unlock()
+
+	ctx := t.Context()
+
+	title, err := conn.UpdateCustomRewardState(ctx, "Hydrate", "pause")
+	require.NoError(t, err)
+	require.Equal(t, "Hydrate", title)
+	require.Equal(t, true, lastPatchReward["is_paused"])
+
+	require.NoError(t, conn.ClearChatAs(ctx, "bot"))
+	require.NoError(t, conn.UpdateChatSettingsAs(ctx, "slow_on", 10, "bot"))
+	require.Equal(t, true, lastChatSettings["slow_mode"])
+	require.Equal(t, float64(10), lastChatSettings["slow_mode_wait_time"])
+
+	require.NoError(t, conn.SetShieldModeAs(ctx, true, "broadcaster"))
+	require.Equal(t, true, lastShield["is_active"])
+
+	require.NoError(t, conn.StartCommercial(ctx, 60))
+	require.Equal(t, float64(60), lastCommercial["length"])
+
+	resolvedLogin, resolvedID, err := conn.StartRaid(ctx, "", "@Friend")
+	require.NoError(t, err)
+	require.Equal(t, "friend", resolvedLogin)
+	require.Equal(t, "777", resolvedID)
+	require.Equal(t, "777", raidToID)
+
+	require.NoError(t, conn.CancelRaid(ctx))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Contains(t, calls, "DELETE /moderation/chat")
+	require.Contains(t, calls, "DELETE /raids")
+}
+
+func TestBotAccountScopesPollTokenStringAndNotify(t *testing.T) {
+	var requestedScopes string
+	pollCount := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/device":
+			bodyBytes, _ := io.ReadAll(r.Body)
+			requestedScopes = string(bodyBytes)
+			_ = json.NewEncoder(w).Encode(DeviceCodeResponse{
+				DeviceCode:      "dev-1",
+				UserCode:        "ABCD-EFGH",
+				VerificationURI: "https://www.twitch.tv/activate",
+				ExpiresIn:       600,
+				Interval:        1,
+			})
+		case "/token":
+			pollCount++
+			if pollCount == 1 {
+				// Space-separated string "scope" instead of JSON array should still decode cleanly.
+				_, _ = w.Write([]byte(`{"access_token":"bot-tok-1","refresh_token":"bot-ref-1","expires_in":3600,"token_type":"bearer","scope":"user:write:chat moderator:manage:announcements"}`))
+				return
+			}
+			// Malformed 200 OK payload should return an error instead of spinning forever.
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`not-json`))
+		case "/users":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]string{{"id": "555", "login": "mybot", "display_name": "MyBot"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	botOAuth := NewBotOAuthManager("cid-bot", store)
+	botOAuth.SetEndpoints(srv.URL+"/device", srv.URL+"/token")
+	botOAuth.SetHelixBaseURL(srv.URL)
+	botOAuth.SetHTTPClient(srv.Client())
+
+	authChanged := make(chan struct{}, 2)
+	botOAuth.AddOnAuthChange(func() {
+		authChanged <- struct{}{}
+	})
+
+	dResp, err := botOAuth.RequestDeviceCode(t.Context(), nil)
+	require.NoError(t, err)
+	require.Equal(t, "dev-1", dResp.DeviceCode)
+	require.Contains(t, requestedScopes, "user%3Awrite%3Achat")
+	require.NotContains(t, requestedScopes, "channel%3Aedit%3Acommercial")
+	require.NotContains(t, requestedScopes, "channel%3Amanage%3Araids")
+
+	tResp, err := botOAuth.PollToken(t.Context(), "dev-1", 1)
+	require.NoError(t, err)
+	require.Equal(t, []string{"user:write:chat", "moderator:manage:announcements"}, tResp.Scope)
+
+	select {
+	case <-authChanged:
+	default:
+		t.Fatal("expected NotifyAuthChange on PollToken completion")
+	}
+
+	_, err = botOAuth.PollToken(t.Context(), "dev-1", 1)
+	require.Error(t, err)
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"strconv"
 	"strings"
@@ -35,9 +36,13 @@ type TwitchTabView struct {
 	oauthStatusLabel    *widget.Label
 	oauthBadgeSlot      *fyne.Container
 	connectBtn          *widget.Button
+	botScopeLabel       *widget.Label
 	botScopeRow         *fyne.Container
 	botAccountStatusLbl *widget.Label
 	botConnectBtn       *widget.Button
+	botReauthBtn        *widget.Button
+	botAcctScopeLabel   *widget.Label
+	botAcctScopeRow     *fyne.Container
 	enableCheck         *widget.Check
 	allChatCheck        *widget.Check
 	allChatHintWrap     fyne.CanvasObject
@@ -281,8 +286,15 @@ func (v *TwitchTabView) syncOAuthState() {
 	}
 
 	if v.botScopeRow != nil {
-		if authed && v.session != nil && v.session.TwitchOAuth() != nil && len(v.session.TwitchOAuth().MissingScopes(twitch.BotWriteTwitchScopes)) > 0 {
-			v.botScopeRow.Show()
+		if authed && v.session != nil && v.session.TwitchOAuth() != nil {
+			if missing := v.session.TwitchOAuth().MissingScopes(twitch.BotWriteTwitchScopes); len(missing) > 0 {
+				if v.botScopeLabel != nil {
+					v.botScopeLabel.SetText("Connected Twitch account is missing Bot Action permission(s): " + strings.Join(missing, ", ") + ". Re-authorize to enable all Twitch Bot Actions.")
+				}
+				v.botScopeRow.Show()
+			} else {
+				v.botScopeRow.Hide()
+			}
 		} else {
 			v.botScopeRow.Hide()
 		}
@@ -305,6 +317,27 @@ func (v *TwitchTabView) syncOAuthState() {
 				v.botConnectBtn.SetText("Disconnect Bot Account")
 			} else {
 				v.botConnectBtn.SetText("Connect Bot Account")
+			}
+		}
+		if v.botReauthBtn != nil {
+			if botAuthed {
+				v.botReauthBtn.Show()
+			} else {
+				v.botReauthBtn.Hide()
+			}
+		}
+		if v.botAcctScopeRow != nil {
+			if botAuthed {
+				if missing := v.session.TwitchBotOAuth().MissingScopes(twitch.BotAccountTwitchScopes); len(missing) > 0 {
+					if v.botAcctScopeLabel != nil {
+						v.botAcctScopeLabel.SetText("Secondary Bot Account is missing permission(s): " + strings.Join(missing, ", ") + ". Re-authorize to use it for Twitch Bot Actions.")
+					}
+					v.botAcctScopeRow.Show()
+				} else {
+					v.botAcctScopeRow.Hide()
+				}
+			} else {
+				v.botAcctScopeRow.Hide()
 			}
 		}
 	}
@@ -441,13 +474,13 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *Section
 		})
 	}
 
-	grantScopesBtn := widget.NewButtonWithIcon("Grant Bot Permissions", theme.ConfirmIcon(), func() {
+	grantScopesBtn := widget.NewButtonWithIcon("Re-authorize Twitch", theme.ConfirmIcon(), func() {
 		v.startOAuthFlow()
 	})
 	grantScopesBtn.Importance = widget.HighImportance
-	scopeWarnLbl := widget.NewLabel("Connected account is missing Twitch Bot write permissions (chat/announcements/clips/redemptions).")
-	scopeWarnLbl.Wrapping = fyne.TextWrapWord
-	v.botScopeRow = container.NewBorder(nil, nil, nil, grantScopesBtn, scopeWarnLbl)
+	v.botScopeLabel = widget.NewLabel("Connected account is missing Twitch Bot write permissions (chat/announcements/clips/redemptions).")
+	v.botScopeLabel.Wrapping = fyne.TextWrapWord
+	v.botScopeRow = container.NewBorder(nil, nil, nil, container.NewCenter(grantScopesBtn), v.botScopeLabel)
 	v.botScopeRow.Hide()
 
 	v.botAccountStatusLbl = widget.NewLabel("Secondary Bot Account: Not connected (uses broadcaster account if unset)")
@@ -472,6 +505,24 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *Section
 		}
 		v.startOAuthFlowFor(botOAuth, v.botConnectBtn, "Secondary Twitch Bot Account")
 	})
+	v.botReauthBtn = widget.NewButtonWithIcon("Re-authorize Bot Account", theme.ViewRefreshIcon(), func() {
+		if v.session == nil || v.session.TwitchBotOAuth() == nil {
+			return
+		}
+		v.startOAuthFlowFor(v.session.TwitchBotOAuth(), v.botReauthBtn, "Secondary Twitch Bot Account")
+	})
+	v.botReauthBtn.Hide()
+	botScopeReauthBtn := widget.NewButtonWithIcon("Re-authorize Bot", theme.ConfirmIcon(), func() {
+		if v.session == nil || v.session.TwitchBotOAuth() == nil {
+			return
+		}
+		v.startOAuthFlowFor(v.session.TwitchBotOAuth(), v.botReauthBtn, "Secondary Twitch Bot Account")
+	})
+	botScopeReauthBtn.Importance = widget.HighImportance
+	v.botAcctScopeLabel = widget.NewLabel("Secondary Bot Account is missing required chat/moderation permissions.")
+	v.botAcctScopeLabel.Wrapping = fyne.TextWrapWord
+	v.botAcctScopeRow = container.NewBorder(nil, nil, nil, container.NewCenter(botScopeReauthBtn), v.botAcctScopeLabel)
+	v.botAcctScopeRow.Hide()
 	if v.session != nil && v.session.TwitchBotOAuth() != nil {
 		v.session.TwitchBotOAuth().SetOnAuthChange(func() {
 			fyne.Do(v.syncOAuthState)
@@ -485,9 +536,12 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *Section
 			newStatusIndicatorRow(v.oauthDot, v.oauthStatusLabel),
 		),
 	), badgeSky)
-	botAcctRow := NewSubgroupBox(container.NewBorder(
-		nil, nil, nil, container.NewHBox(NewBadgePill("Optional", badgeSlate), container.NewCenter(v.botConnectBtn)),
-		newStatusIndicatorRow(newStatusDotIcon(resStatusDotSlate), v.botAccountStatusLbl),
+	botAcctRow := NewSubgroupBox(container.NewVBox(
+		container.NewBorder(
+			nil, nil, nil, container.NewHBox(NewBadgePill("Optional", badgeSlate), container.NewCenter(v.botReauthBtn), container.NewCenter(v.botConnectBtn)),
+			newStatusIndicatorRow(newStatusDotIcon(resStatusDotSlate), v.botAccountStatusLbl),
+		),
+		v.botAcctScopeRow,
 	))
 	cardContent := container.NewVBox(
 		v.enableCheck,
@@ -534,8 +588,9 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 		btn.Disable()
 	}
 	if v.onStatus != nil {
-		v.onStatus("Requesting Twitch Device Code...")
+		v.onStatus("Requesting Twitch Device Code for " + modalSuffix + "...")
 	}
+	log.Printf("[Twitch UI] Starting OAuth Device Code flow for %s", modalSuffix)
 
 	go func() {
 		reqCtx, reqCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -543,6 +598,7 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 		reqCancel()
 
 		if err != nil {
+			log.Printf("[Twitch UI] RequestDeviceCode failed for %s: %v", modalSuffix, err)
 			fyne.Do(func() {
 				if btn != nil {
 					btn.Enable()
@@ -581,10 +637,18 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 			})
 			openBtn.Importance = widget.HighImportance
 
+			copyLinkBtn := widget.NewButtonWithIcon("Copy Activation Link Only (For Incognito / Bot Browser)", theme.ContentCopyIcon(), func() {
+				if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
+					app.Clipboard().SetContent(verifyURL)
+				}
+				waitLabel.SetText("✓ Activation link copied! Open it in a browser signed into your Bot account and enter code " + dResp.UserCode + ".")
+			})
+
 			content := container.NewVBox(
 				widget.NewLabel("1. Click below to copy your activation code and open Twitch:"),
 				codeLabel,
 				openBtn,
+				copyLinkBtn,
 				widget.NewSeparator(),
 				waitLabel,
 			)
@@ -613,8 +677,10 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 					}
 					if pollErr != nil {
 						if errors.Is(pollErr, context.Canceled) {
+							log.Printf("[Twitch UI] OAuth cancelled for %s", modalSuffix)
 							return
 						}
+						log.Printf("[Twitch UI] PollToken failed for %s: %v", modalSuffix, pollErr)
 						if v.onStatus != nil {
 							v.onStatus(fmt.Sprintf("Twitch OAuth failed: %v", pollErr))
 						}
@@ -622,17 +688,21 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 						return
 					}
 
+					isBot := v.session != nil && oauthMgr == v.session.TwitchBotOAuth()
 					if v.session != nil && oauthMgr == v.session.TwitchOAuth() {
 						if _, login, _ := oauthMgr.StoredUser(); login != "" && v.channelEntry != nil {
 							v.channelEntry.SetText(login)
 						}
-					}
-					if v.session != nil {
 						v.session.RefreshTwitchOAuth()
 					}
 					v.syncOAuthState()
+					log.Printf("[Twitch UI] OAuth completed cleanly for %s", modalSuffix)
 					if v.onStatus != nil {
-						v.onStatus("✓ Twitch OAuth authorized and saved!")
+						if isBot {
+							v.onStatus("✓ Secondary Twitch Bot Account authorized and saved!")
+						} else {
+							v.onStatus("✓ Twitch OAuth authorized and saved!")
+						}
 					}
 				})
 			}()

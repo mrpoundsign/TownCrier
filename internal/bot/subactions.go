@@ -292,26 +292,42 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 
 	case "send_chat":
 		if e.bridge.SendChat == nil {
+			e.logf("[Bot] Send Chat skipped: chat bridge unavailable")
 			st.recordStep(kind, "Send Chat", "Warning: chat bridge unavailable", StepStatusWarning, time.Since(stepStart))
 			return
 		}
-		plat := strings.TrimSpace(sa.Platform)
-		if plat == "" {
-			plat = st.platform
+		text := strings.TrimSpace(e.interpolate(sa.Text, st))
+		if text == "" {
+			e.logf("[Bot] Send Chat skipped: resolved message text is empty")
+			st.recordStep(kind, "Send Chat", "Skipped: resolved message text is empty", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		targets := e.resolveSendChatTargets(sa, st)
+		if len(targets) == 0 {
+			e.logf("[Bot] Send Chat skipped (%q): no target or connected outbound chat platforms", truncateTraceDetail(text, 80))
+			st.recordStep(kind, "Send Chat", "Skipped: no target or connected outbound chat platforms", StepStatusWarning, time.Since(stepStart))
+			return
 		}
 		ch := strings.TrimSpace(sa.Channel)
 		if ch == "" {
 			ch = st.channel
 		}
-		text := strings.TrimSpace(e.interpolate(sa.Text, st))
-		if text == "" || plat == "" {
-			st.recordStep(kind, "Send Chat", "Skipped: platform or resolved message text is empty", StepStatusWarning, time.Since(stepStart))
-			return
+		var errParts []string
+		for _, plat := range targets {
+			asAnn := false
+			sendAs := ""
+			if plat == "twitch" {
+				asAnn = sa.AsAnnouncement
+				sendAs = sa.SendAs
+			}
+			if err := e.bridge.SendChat(ctx, plat, ch, text, "", asAnn, sendAs); err != nil {
+				e.logf("[Bot] Send Chat (%s) failed: %v", plat, err)
+				errParts = append(errParts, fmt.Sprintf("%s: %v", plat, err))
+			}
 		}
-		err := e.bridge.SendChat(ctx, plat, ch, text, "", sa.AsAnnouncement, sa.SendAs)
-		detail := fmt.Sprintf("[%s] %q", plat, truncateTraceDetail(text, 240))
-		if err != nil {
-			st.recordStep(kind, "Send Chat", fmt.Sprintf("%s — error: %v", detail, err), StepStatusError, time.Since(stepStart))
+		detail := fmt.Sprintf("[%s] %q", strings.Join(targets, ", "), truncateTraceDetail(text, 240))
+		if len(errParts) > 0 {
+			st.recordStep(kind, "Send Chat", fmt.Sprintf("%s — error: %s", detail, strings.Join(errParts, "; ")), StepStatusError, time.Since(stepStart))
 		} else {
 			st.recordStep(kind, "Send Chat", detail, StepStatusOK, time.Since(stepStart))
 		}
@@ -1006,9 +1022,10 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		fail("platform action operation is required")
 		return
 	}
+	mode := strings.ToLower(strings.TrimSpace(e.interpolate(sa.Mode, st)))
 
 	target := strings.TrimSpace(e.interpolate(sa.Target, st))
-	if (op == "shoutout" || op == "lookup_user") && target == "" {
+	if (op == "shoutout" || op == "lookup_user" || (op == "raid" && mode != "cancel")) && target == "" {
 		target = strings.TrimSpace(st.args["targetUser"])
 		if target == "" {
 			target = strings.TrimSpace(st.args["arg0"])
@@ -1019,7 +1036,12 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 	}
 	target = strings.TrimSpace(strings.TrimPrefix(target, "@"))
 
+	rewardID := strings.TrimSpace(e.interpolate(sa.RewardID, st))
+	if op == "toggle_reward" && rewardID == "" {
+		rewardID = target
+	}
 	text := strings.TrimSpace(e.interpolate(sa.Text, st))
+	description := strings.TrimSpace(e.interpolate(sa.Reason, st))
 	category := strings.TrimSpace(e.interpolate(sa.ChannelCategory, st))
 	var tags []string
 	for _, rawTag := range sa.ChannelTags {
@@ -1037,6 +1059,8 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			st.args["lookupUser"] = ""
 			st.args["lookupDisplayName"] = ""
 			st.args["lookupUserId"] = ""
+			st.args["lookupStreamTitle"] = ""
+			st.args["lookupCategory"] = ""
 		}
 		if target == "" {
 			clearLookup()
@@ -1067,6 +1091,8 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		}
 		st.args["lookupDisplayName"] = disp
 		st.args["lookupUserId"] = res.ResolvedID
+		st.args["lookupStreamTitle"] = res.StreamTitle
+		st.args["lookupCategory"] = res.Category
 		st.recordStep("platform_action", "Platform Action (Lookup User)", fmt.Sprintf("[%s] %q → exists=%t (%s)", plat, target, exists, disp), StepStatusOK, time.Since(stepStart))
 		return
 	}
@@ -1077,21 +1103,60 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			fail("shoutout target username is required")
 			return
 		}
+	case "announcement":
+		if text == "" {
+			fail("announcement message text is required")
+			return
+		}
+	case "toggle_reward":
+		if rewardID == "" {
+			fail("reward ID or title is required")
+			return
+		}
+		if mode == "" {
+			mode = "enable"
+		}
+	case "chat_mode":
+		if mode == "" {
+			mode = "slow_on"
+		}
+	case "shield_mode":
+		if mode == "" {
+			mode = "on"
+		}
+	case "raid":
+		if mode == "" {
+			mode = "start"
+		}
+		if mode != "cancel" && target == "" {
+			fail("raid target username is required")
+			return
+		}
 	case "update_channel_info":
 		if text == "" && category == "" && len(tags) == 0 {
 			fail("update channel info requires a title, category, or at least one tag")
 			return
 		}
+	case "update_broadcast":
+		if text == "" && description == "" {
+			fail("update broadcast requires a title or description")
+			return
+		}
 	}
 
 	res, err := e.bridge.PlatformAction(ctx, PlatformActionRequest{
-		Platform:  plat,
-		Operation: op,
-		Target:    target,
-		Text:      text,
-		SendAs:    sa.SendAs,
-		Category:  category,
-		Tags:      tags,
+		Platform:    plat,
+		Operation:   op,
+		Mode:        mode,
+		Target:      target,
+		RewardID:    rewardID,
+		Text:        text,
+		Description: description,
+		Color:       sa.AnnouncementColor,
+		SendAs:      sa.SendAs,
+		Category:    category,
+		Tags:        tags,
+		Duration:    sa.DurationSeconds,
 	})
 	if err != nil {
 		fail(err.Error())
@@ -1124,6 +1189,40 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 	switch op {
 	case "shoutout":
 		detail = fmt.Sprintf("[%s] Shoutout → %s", plat, target)
+	case "announcement":
+		if sa.AnnouncementColor != "" {
+			detail = fmt.Sprintf("[%s] Announcement (%s): %q", plat, sa.AnnouncementColor, truncateTraceDetail(text, 240))
+		} else {
+			detail = fmt.Sprintf("[%s] Announcement: %q", plat, truncateTraceDetail(text, 240))
+		}
+	case "toggle_reward":
+		label := rewardID
+		if res.ResolvedTitle != "" {
+			label = res.ResolvedTitle
+		}
+		detail = fmt.Sprintf("[%s] Reward %s: %q", plat, mode, label)
+	case "clear_chat":
+		detail = fmt.Sprintf("[%s] Cleared chat", plat)
+	case "chat_mode":
+		if sa.DurationSeconds > 0 && (mode == "slow_on" || mode == "follower_on") {
+			detail = fmt.Sprintf("[%s] Chat mode → %s (%d)", plat, mode, sa.DurationSeconds)
+		} else {
+			detail = fmt.Sprintf("[%s] Chat mode → %s", plat, mode)
+		}
+	case "shield_mode":
+		detail = fmt.Sprintf("[%s] Shield Mode → %s", plat, mode)
+	case "commercial":
+		dur := sa.DurationSeconds
+		if dur <= 0 {
+			dur = 30
+		}
+		detail = fmt.Sprintf("[%s] Started %ds commercial", plat, dur)
+	case "raid":
+		if mode == "cancel" {
+			detail = fmt.Sprintf("[%s] Cancelled outgoing raid", plat)
+		} else {
+			detail = fmt.Sprintf("[%s] Started raid → %s", plat, target)
+		}
 	case "create_clip":
 		if res.ClipURL != "" {
 			detail = fmt.Sprintf("[%s] Clip created: %s", plat, res.ClipURL)
@@ -1134,6 +1233,22 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		detail = fmt.Sprintf("[%s] Stream marker %q", plat, text)
 	case "update_channel_info":
 		detail = fmt.Sprintf("[%s] Updated channel info (title=%q category=%q)", plat, text, category)
+	case "update_broadcast":
+		detail = fmt.Sprintf("[%s] Updated broadcast (title=%q)", plat, text)
+	case "ad_break":
+		dur := sa.DurationSeconds
+		if dur <= 0 {
+			if plat == "kick" {
+				dur = 60
+			} else {
+				dur = 30
+			}
+		}
+		if plat == "kick" {
+			detail = fmt.Sprintf("[%s] Started %ds ad break", plat, dur)
+		} else {
+			detail = fmt.Sprintf("[%s] Inserted %ds ad break cuepoint", plat, dur)
+		}
 	}
 	st.recordStep("platform_action", "Platform Action", detail, StepStatusOK, time.Since(stepStart))
 }
@@ -1521,3 +1636,24 @@ func evalCondition(lhs, op, rhs string, caseInsensitive bool) bool {
 	}
 	return false
 }
+
+func (e *Engine) resolveSendChatTargets(sa config.BotSubActionDef, st *execState) []string {
+	configured := sa.TargetChatPlatforms()
+	if len(configured) == 1 && configured[0] == "all" {
+		if e.bridge.ConnectedChatPlatforms != nil {
+			return e.bridge.ConnectedChatPlatforms()
+		}
+		return nil
+	}
+	if len(configured) > 0 {
+		return configured
+	}
+	if trigPlat := strings.ToLower(strings.TrimSpace(st.platform)); trigPlat != "" {
+		return []string{trigPlat}
+	}
+	if e.bridge.ConnectedChatPlatforms != nil {
+		return e.bridge.ConnectedChatPlatforms()
+	}
+	return nil
+}
+

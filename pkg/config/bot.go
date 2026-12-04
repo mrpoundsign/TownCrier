@@ -146,18 +146,21 @@ type BotSubActionDef struct {
 	Enabled bool   `json:"enabled"`
 
 	// Shared / Speech / Chat
-	Text           string  `json:"text,omitempty"`
-	VoiceID        string  `json:"voice_id,omitempty"`
-	Speed          float32 `json:"speed,omitempty"`
-	Priority       int     `json:"priority,omitempty"`
-	SoundPath      string  `json:"sound_path,omitempty"`
-	Platform       string  `json:"platform,omitempty"`
-	Channel        string  `json:"channel,omitempty"`
-	AsAnnouncement bool    `json:"as_announcement,omitempty"`
-	SendAs         string  `json:"send_as,omitempty"` // "", "auto", "bot", "broadcaster"
+	Text              string   `json:"text,omitempty"`
+	VoiceID           string   `json:"voice_id,omitempty"`
+	Speed             float32  `json:"speed,omitempty"`
+	Priority          int      `json:"priority,omitempty"`
+	SoundPath         string   `json:"sound_path,omitempty"`
+	Platform          string   `json:"platform,omitempty"`
+	Platforms         []string `json:"platforms,omitempty"`
+	Channel           string   `json:"channel,omitempty"`
+	AsAnnouncement    bool     `json:"as_announcement,omitempty"`
+	AnnouncementColor string   `json:"announcement_color,omitempty"`
+	SendAs            string   `json:"send_as,omitempty"` // "", "auto", "bot", "broadcaster"
 
 	// Moderation & Platform Actions
 	Operation        string   `json:"operation,omitempty"`
+	Mode             string   `json:"mode,omitempty"`
 	Target           string   `json:"target,omitempty"`
 	DurationSeconds  int      `json:"duration_seconds,omitempty"`
 	Reason           string   `json:"reason,omitempty"`
@@ -299,6 +302,87 @@ func NormalizeBotAutomationConfig(b *BotAutomationConfig) {
 		b.Actions[i].Group = strings.TrimSpace(b.Actions[i].Group)
 		b.Actions[i].Variables = normalizeBotVariables(b.Actions[i].Variables, true)
 		b.Actions[i].TestArgs = normalizeBotTestArgs(b.Actions[i].TestArgs)
+		normalizeBotSubActions(b.Actions[i].SubActions)
+	}
+}
+
+var canonicalOutboundChatPlatforms = []string{"twitch", "youtube", "kick"}
+
+// NormalizeChatPlatforms normalizes multi-select outbound chat platform targets (returning nil for auto/triggering).
+func NormalizeChatPlatforms(platforms []string, legacyPlatform string) []string {
+	var raw []string
+	if len(platforms) > 0 {
+		raw = platforms
+	} else if trimmed := strings.TrimSpace(legacyPlatform); trimmed != "" {
+		raw = strings.Split(trimmed, ",")
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		p := strings.ToLower(strings.TrimSpace(item))
+		if p == "" {
+			continue
+		}
+		if p == "all" || p == "connected" {
+			return []string{"all"}
+		}
+		seen[p] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, canon := range canonicalOutboundChatPlatforms {
+		if _, ok := seen[canon]; ok {
+			out = append(out, canon)
+			delete(seen, canon)
+		}
+	}
+	if len(seen) > 0 {
+		for _, item := range raw {
+			p := strings.ToLower(strings.TrimSpace(item))
+			if _, ok := seen[p]; ok {
+				out = append(out, p)
+				delete(seen, p)
+			}
+		}
+	}
+	return out
+}
+
+// TargetChatPlatforms resolves configured outbound chat platforms (nil for auto/triggering).
+func (s BotSubActionDef) TargetChatPlatforms() []string {
+	return NormalizeChatPlatforms(s.Platforms, s.Platform)
+}
+
+func normalizeAnnouncementColor(color string) string {
+	switch strings.ToLower(strings.TrimSpace(color)) {
+	case "primary", "blue", "green", "orange", "purple":
+		return strings.ToLower(strings.TrimSpace(color))
+	default:
+		return ""
+	}
+}
+
+func normalizeBotSubActions(subs []BotSubActionDef) {
+	for i := range subs {
+		subs[i].AnnouncementColor = normalizeAnnouncementColor(subs[i].AnnouncementColor)
+		if strings.EqualFold(strings.TrimSpace(subs[i].Kind), "send_chat") {
+			subs[i].Platforms = NormalizeChatPlatforms(subs[i].Platforms, subs[i].Platform)
+			if len(subs[i].Platforms) == 1 && subs[i].Platforms[0] != "all" {
+				subs[i].Platform = subs[i].Platforms[0]
+			} else {
+				subs[i].Platform = ""
+			}
+		}
+		if len(subs[i].ThenSubActions) > 0 {
+			normalizeBotSubActions(subs[i].ThenSubActions)
+		}
+		if len(subs[i].ElseSubActions) > 0 {
+			normalizeBotSubActions(subs[i].ElseSubActions)
+		}
 	}
 }
 
@@ -498,6 +582,7 @@ func cloneSubActions(src []BotSubActionDef) []BotSubActionDef {
 			out[i].Params = p
 		}
 		out[i].CaseInsensitive = cloneBoolPtr(s.CaseInsensitive)
+		out[i].Platforms = slices.Clone(s.Platforms)
 		out[i].ChannelTags = slices.Clone(s.ChannelTags)
 		out[i].OBSTransform = cloneOBSTransform(s.OBSTransform)
 		out[i].ThenSubActions = cloneSubActions(s.ThenSubActions)

@@ -1742,6 +1742,21 @@ func cleanBotScopeLabel(scope string) string {
 	}
 }
 
+func summarizeSendChatPlatforms(sa config.BotSubActionDef) string {
+	targets := sa.TargetChatPlatforms()
+	if len(targets) == 0 {
+		return "Triggering / Connected"
+	}
+	if len(targets) == 1 && targets[0] == "all" {
+		return "All Connected"
+	}
+	labels := make([]string, 0, len(targets))
+	for _, t := range targets {
+		labels = append(labels, modPlatformDisplayName(t))
+	}
+	return strings.Join(labels, ", ")
+}
+
 func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.BotSubActionDef) string {
 	switch sa.Kind {
 	case "speak_tts":
@@ -1750,7 +1765,7 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		}
 		return fmt.Sprintf("Speak TTS: %q", sa.Text)
 	case "send_chat":
-		return fmt.Sprintf("Send Chat (%s): %q", modPlatformDisplayName(sa.Platform), sa.Text)
+		return fmt.Sprintf("Send Chat (%s): %q", summarizeSendChatPlatforms(sa), sa.Text)
 	case "play_sound":
 		return "Play Sound: " + sa.SoundPath
 	case "platform_action":
@@ -1772,6 +1787,53 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 				target = "%targetUser%"
 			}
 			return fmt.Sprintf("Platform (%s): Shoutout %s", platName, target)
+		case "announcement":
+			if c := strings.TrimSpace(sa.AnnouncementColor); c != "" {
+				return fmt.Sprintf("Platform (%s): Announcement [%s] %q", platName, c, sa.Text)
+			}
+			return fmt.Sprintf("Platform (%s): Announcement %q", platName, sa.Text)
+		case "toggle_reward":
+			rw := strings.TrimSpace(sa.RewardID)
+			if rw == "" {
+				rw = strings.TrimSpace(sa.Target)
+			}
+			return fmt.Sprintf("Platform (%s): Reward (%s) %q", platName, botOptionLabel(botRewardToggleModeOptions, sa.Mode), rw)
+		case "clear_chat":
+			return fmt.Sprintf("Platform (%s): Clear Chat", platName)
+		case "chat_mode":
+			return fmt.Sprintf("Platform (%s): Chat Mode → %s", platName, botOptionLabel(botTwitchChatModeOptions, sa.Mode))
+		case "shield_mode":
+			return fmt.Sprintf("Platform (%s): Shield Mode → %s", platName, botOptionLabel(botShieldModeOptions, sa.Mode))
+		case "commercial":
+			dur := sa.DurationSeconds
+			if dur <= 0 {
+				dur = 30
+			}
+			return fmt.Sprintf("Platform (%s): Commercial (%ds)", platName, dur)
+		case "raid":
+			if strings.EqualFold(strings.TrimSpace(sa.Mode), "cancel") {
+				return fmt.Sprintf("Platform (%s): Cancel Raid", platName)
+			}
+			target := strings.TrimSpace(sa.Target)
+			if target == "" {
+				target = "%targetUser%"
+			}
+			return fmt.Sprintf("Platform (%s): Raid %s", platName, target)
+		case "update_broadcast":
+			return fmt.Sprintf("Platform (%s): Update Broadcast %q", platName, sa.Text)
+		case "ad_break":
+			dur := sa.DurationSeconds
+			if dur <= 0 {
+				if strings.EqualFold(sa.Platform, "kick") {
+					dur = 60
+				} else {
+					dur = 30
+				}
+			}
+			if strings.EqualFold(sa.Platform, "kick") {
+				return fmt.Sprintf("Platform (%s): Run Ad Break (%ds)", platName, dur)
+			}
+			return fmt.Sprintf("Platform (%s): Ad Break Cuepoint (%ds)", platName, dur)
 		case "create_clip":
 			if sv := strings.TrimSpace(sa.SaveVar); sv != "" {
 				return fmt.Sprintf("Platform (%s): Create Clip → %%%s%%", platName, sv)
@@ -1798,7 +1860,8 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 			}
 			return fmt.Sprintf("Platform (%s): Update Channel Info", platName)
 		default:
-			return fmt.Sprintf("Platform (%s): %s", platName, botOptionLabel(botTwitchActionOpOptions, sa.Operation))
+			opts := botPlatformOpOptionsFor(sa.Platform)
+			return fmt.Sprintf("Platform (%s): %s", platName, botOptionLabel(opts, sa.Operation))
 		}
 	case "moderate":
 		return fmt.Sprintf("Moderate %s: %s %s", modPlatformDisplayName(sa.Platform), botOptionLabel(botModerationOpOptions, sa.Operation), sa.Target)
@@ -2299,18 +2362,6 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	platEntry := widget.NewEntry()
 	platEntry.SetPlaceHolder("blank = triggering platform")
 	platEntry.SetText(cur.Platform)
-	announceChk := widget.NewCheck("Send as Twitch Announcement", nil)
-	announceChk.SetChecked(cur.AsAnnouncement)
-	sendAsOptions := []string{"Auto (Bot if connected)", "Bot Account", "Broadcaster Account"}
-	sendAsSel := widget.NewSelect(sendAsOptions, nil)
-	switch strings.ToLower(strings.TrimSpace(cur.SendAs)) {
-	case "bot":
-		sendAsSel.SetSelected("Bot Account")
-	case "broadcaster", "main", "primary":
-		sendAsSel.SetSelected("Broadcaster Account")
-	default:
-		sendAsSel.SetSelected("Auto (Bot if connected)")
-	}
 
 	opSelect := widget.NewSelect(botOptionLabels(botModerationOpOptions), nil)
 	if cur.Operation != "" {
@@ -2404,7 +2455,11 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	}
 
 	setVarEditor := newBotSetVarEditor(v.window, cfg, curAction, cur, botVars, v.onStatus)
-	platformEditor := newBotPlatformActionEditor(v.window, cur, botVars, v.onStatus)
+	var missingScopesFn func(platform, operation string) []string
+	if v.session != nil {
+		missingScopesFn = v.session.MissingPlatformActionScopes
+	}
+	platformEditor := newBotPlatformActionEditor(v.window, cur, botVars, v.onStatus, missingScopesFn)
 
 	deltaEntry := widget.NewEntry()
 	if cur.Delta != 0 {
@@ -2530,6 +2585,7 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	listCondPresets := declaredListConditionPresetsWithStore(cfg, curAction, v.botStore())
 	numericCondPresets := declaredNumericConditionPresetsWithStore(cfg, curAction, v.botStore())
 
+	sendChatEditor := newBotSendChatEditor(v.window, cur, botVars, v.onStatus)
 	condEditor := newBotConditionEditor(v.window, v.obsClient(), cur, targetActLabels, targetMap, targetRevMap, botVars, condPresets, v.onStatus)
 	condEditor.SetTypedChoices(listCondPresets, numericCondPresets, listBotVars, numericBotVars)
 	forEachEditor := newBotForEachEditor(v.window, cfg, curAction, cur, targetActLabels, targetMap, targetRevMap, listBotVars, v.onStatus)
@@ -2540,12 +2596,9 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		var items []*widget.FormItem
 		switch k {
 		case "send_chat":
-			items = append(items,
-				widget.NewFormItem("Platform", platEntry),
-				widget.NewFormItem("Message Text", withBotVarHelpVars(v.window, "Chat Message", textEntry, botVars, v.onStatus)),
-				widget.NewFormItem("Send As (Twitch)", sendAsSel),
-				widget.NewFormItem("Options", announceChk),
-			)
+			detailsBox.Objects = []fyne.CanvasObject{sendChatEditor.CanvasObject()}
+			detailsBox.Refresh()
+			return
 		case "speak_tts":
 			items = append(items,
 				widget.NewFormItem("Speech Text", withBotVarHelpVars(v.window, "TTS Speech", textEntry, botVars, v.onStatus)),
@@ -2650,7 +2703,13 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		}
 		cur.Kind = botOptionKey(botSubActionKindOptions, kindSelect.Selected)
 		cur.Platform = strings.TrimSpace(platEntry.Text)
+		cur.Platforms = nil
+		cur.AsAnnouncement = false
+		cur.AnnouncementColor = ""
+		cur.SendAs = ""
 		switch cur.Kind {
+		case "send_chat":
+			sendChatEditor.ApplyTo(&cur)
 		case "play_sound":
 			cur.SoundPath = strings.TrimSpace(soundPathEntry.Text)
 		case "overlay_broadcast":
@@ -2669,15 +2728,6 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		}
 		cur.VoiceID = selectedVoiceID
 		cur.Speed = selectedSpeed
-		cur.AsAnnouncement = announceChk.Checked
-		switch sendAsSel.Selected {
-		case "Bot Account":
-			cur.SendAs = "bot"
-		case "Broadcaster Account":
-			cur.SendAs = "broadcaster"
-		default:
-			cur.SendAs = ""
-		}
 		switch cur.Kind {
 		case "moderate":
 			cur.Operation = botOptionKey(botModerationOpOptions, opSelect.Selected)

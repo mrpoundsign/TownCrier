@@ -401,6 +401,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			},
 			PlaySound:              s.PlaySoundFile,
 			SendChat:               s.SendPlatformChat,
+			ConnectedChatPlatforms: s.ConnectedOutboundChatPlatforms,
 			Moderate:               s.ModeratePlatformUser,
 			UpdateRedemptionStatus: s.UpdatePlatformRedemptionStatus,
 			PlatformAction:         s.ExecutePlatformAction,
@@ -3931,6 +3932,27 @@ func (s *Session) PlaySoundFile(path string) error {
 	return player.Play(samples, rate)
 }
 
+// ConnectedOutboundChatPlatforms returns currently connected outbound chat platform IDs in canonical order.
+func (s *Session) ConnectedOutboundChatPlatforms() []string {
+	s.mu.RLock()
+	tw := s.twitchConnector
+	yt := s.youtubeConnector
+	kk := s.kickConnector
+	s.mu.RUnlock()
+
+	var out []string
+	if tw != nil && tw.Status() == twitch.StatusConnected {
+		out = append(out, "twitch")
+	}
+	if yt != nil && yt.Status() == youtube.StatusConnected {
+		out = append(out, "youtube")
+	}
+	if kk != nil && kk.Status() == kick.StatusConnected {
+		out = append(out, "kick")
+	}
+	return out
+}
+
 // SendPlatformChat dispatches an outbound chat message, reply, or announcement to the specified platform connector.
 func (s *Session) SendPlatformChat(ctx context.Context, platform, _ string, text, replyToMsgID string, asAnnouncement bool, sendAs string) error {
 	switch strings.ToLower(strings.TrimSpace(platform)) {
@@ -4117,20 +4139,111 @@ func (s *Session) UpdatePlatformRedemptionStatus(ctx context.Context, platform, 
 	}
 }
 
-// ExecutePlatformAction executes a validated platform-native bot sub-action (e.g., Twitch shoutout, clip, marker, channel info).
+// PlatformPermissionNotice describes a connected platform account whose stored OAuth token lacks newly added Bot Action scopes.
+type PlatformPermissionNotice struct {
+	Platform      string
+	DisplayName   string
+	MissingScopes []string
+	Summary       string
+}
+
+// MissingPlatformActionScopes returns any missing OAuth scopes on a connected broadcaster account for the specified platform action.
+func (s *Session) MissingPlatformActionScopes(platform, operation string) []string {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		plat = "twitch"
+	}
+	switch plat {
+	case "twitch":
+		if s.twitchOAuth == nil || !s.twitchOAuth.HasToken() {
+			return nil
+		}
+		return s.twitchOAuth.MissingScopes(twitch.RequiredScopesForAction(operation))
+	case "kick":
+		if s.kickOAuth == nil || !s.kickOAuth.HasToken() {
+			return nil
+		}
+		return s.kickOAuth.MissingScopes(kick.RequiredScopesForAction(operation))
+	default:
+		return nil
+	}
+}
+
+// PendingPlatformPermissionUpdates returns connected platform accounts that are missing newly required Bot Action scopes.
+func (s *Session) PendingPlatformPermissionUpdates() []PlatformPermissionNotice {
+	var out []PlatformPermissionNotice
+	if s.twitchOAuth != nil && s.twitchOAuth.HasToken() {
+		if missing := s.twitchOAuth.MissingScopes(twitch.BotWriteTwitchScopes); len(missing) > 0 {
+			out = append(out, PlatformPermissionNotice{
+				Platform:      "twitch",
+				DisplayName:   "Twitch",
+				MissingScopes: missing,
+				Summary:       "New Twitch bot permissions available (Chat Modes, Shield Mode, Commercials, Raids, Announcements, Rewards).",
+			})
+		}
+	}
+	if s.twitchBotOAuth != nil && s.twitchBotOAuth.HasToken() {
+		if missing := s.twitchBotOAuth.MissingScopes(twitch.BotAccountTwitchScopes); len(missing) > 0 {
+			out = append(out, PlatformPermissionNotice{
+				Platform:      "twitch",
+				DisplayName:   "Twitch Bot",
+				MissingScopes: missing,
+				Summary:       "Secondary Twitch bot account is missing chat/moderation permissions (Chat Modes, Shield Mode, Clear Chat, Announcements, Shoutouts).",
+			})
+		}
+	}
+	if s.kickOAuth != nil && s.kickOAuth.HasToken() {
+		if missing := s.kickOAuth.MissingScopes(kick.BotWriteKickScopes); len(missing) > 0 {
+			out = append(out, PlatformPermissionNotice{
+				Platform:      "kick",
+				DisplayName:   "Kick",
+				MissingScopes: missing,
+				Summary:       "New Kick bot permissions available (Update Stream Title/Category, Toggle Channel Rewards, Run Ad Break).",
+			})
+		}
+	}
+	return out
+}
+
+// ExecutePlatformAction executes a validated platform-native bot sub-action across Twitch, YouTube, and Kick.
 func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformActionRequest) (bot.PlatformActionResult, error) {
 	plat := strings.ToLower(strings.TrimSpace(req.Platform))
 	if plat == "" {
 		plat = "twitch"
 	}
-	if plat != "twitch" {
+	op := strings.ToLower(strings.TrimSpace(req.Operation))
+
+	if missing := s.MissingPlatformActionScopes(plat, op); len(missing) > 0 {
+		disp := "Twitch"
+		switch plat {
+		case "kick":
+			disp = "Kick"
+		case "youtube":
+			disp = "YouTube"
+		}
+		return bot.PlatformActionResult{}, fmt.Errorf(
+			"missing %s OAuth permission (%s) — reconnect in Settings → Platforms → %s",
+			disp, strings.Join(missing, ", "), disp,
+		)
+	}
+
+	switch plat {
+	case "twitch":
+		return s.executeTwitchPlatformAction(ctx, op, req)
+	case "youtube":
+		return s.executeYouTubePlatformAction(ctx, op, req)
+	case "kick":
+		return s.executeKickPlatformAction(ctx, op, req)
+	default:
 		return bot.PlatformActionResult{}, fmt.Errorf("platform actions are not supported on %q", plat)
 	}
+}
+
+func (s *Session) executeTwitchPlatformAction(ctx context.Context, op string, req bot.PlatformActionRequest) (bot.PlatformActionResult, error) {
 	if s.twitchConnector == nil {
 		return bot.PlatformActionResult{}, errors.New("twitch connector unavailable")
 	}
 
-	op := strings.ToLower(strings.TrimSpace(req.Operation))
 	switch op {
 	case "lookup_user":
 		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
@@ -4151,6 +4264,69 @@ func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformAct
 			return bot.PlatformActionResult{}, errors.New("shoutout target username is required")
 		}
 		resolvedUser, resolvedID, err := s.twitchConnector.SendShoutoutAs(ctx, "", target, req.SendAs)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{
+			ResolvedUser: resolvedUser,
+			ResolvedID:   resolvedID,
+		}, nil
+
+	case "announcement":
+		msg := strings.TrimSpace(req.Text)
+		if msg == "" {
+			return bot.PlatformActionResult{}, errors.New("announcement message text is required")
+		}
+		if err := s.twitchConnector.SendAnnouncementAs(ctx, msg, req.Color, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "toggle_reward":
+		rewardKey := strings.TrimSpace(req.RewardID)
+		if rewardKey == "" {
+			rewardKey = strings.TrimSpace(req.Target)
+		}
+		resolvedTitle, err := s.twitchConnector.UpdateCustomRewardState(ctx, rewardKey, req.Mode)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{ResolvedTitle: resolvedTitle}, nil
+
+	case "clear_chat":
+		if err := s.twitchConnector.ClearChatAs(ctx, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "chat_mode":
+		if err := s.twitchConnector.UpdateChatSettingsAs(ctx, req.Mode, req.Duration, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "shield_mode":
+		active := !strings.EqualFold(strings.TrimSpace(req.Mode), "off")
+		if err := s.twitchConnector.SetShieldModeAs(ctx, active, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "commercial":
+		if err := s.twitchConnector.StartCommercial(ctx, req.Duration); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "raid":
+		if strings.EqualFold(strings.TrimSpace(req.Mode), "cancel") {
+			if err := s.twitchConnector.CancelRaid(ctx); err != nil {
+				return bot.PlatformActionResult{}, err
+			}
+			return bot.PlatformActionResult{}, nil
+		}
+		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
+		resolvedUser, resolvedID, err := s.twitchConnector.StartRaid(ctx, "", target)
 		if err != nil {
 			return bot.PlatformActionResult{}, err
 		}
@@ -4203,6 +4379,74 @@ func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformAct
 
 	default:
 		return bot.PlatformActionResult{}, fmt.Errorf("unsupported twitch platform action %q", req.Operation)
+	}
+}
+
+func (s *Session) executeYouTubePlatformAction(ctx context.Context, op string, req bot.PlatformActionRequest) (bot.PlatformActionResult, error) {
+	if s.youtubeConnector == nil {
+		return bot.PlatformActionResult{}, errors.New("youtube connector unavailable")
+	}
+	switch op {
+	case "update_broadcast":
+		if err := s.youtubeConnector.UpdateBroadcastMetadata(ctx, req.Text, req.Description); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+	case "ad_break":
+		if err := s.youtubeConnector.InsertCuepoint(ctx, req.Duration); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+	default:
+		return bot.PlatformActionResult{}, fmt.Errorf("unsupported youtube platform action %q", req.Operation)
+	}
+}
+
+func (s *Session) executeKickPlatformAction(ctx context.Context, op string, req bot.PlatformActionRequest) (bot.PlatformActionResult, error) {
+	if s.kickConnector == nil {
+		return bot.PlatformActionResult{}, errors.New("kick connector unavailable")
+	}
+	switch op {
+	case "lookup_user":
+		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
+		info, exists, err := s.kickConnector.LookupChannel(ctx, target)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		var idStr string
+		if info.BroadcasterUserID > 0 {
+			idStr = strconv.FormatInt(info.BroadcasterUserID, 10)
+		}
+		return bot.PlatformActionResult{
+			ResolvedUser:    info.Slug,
+			ResolvedDisplay: info.Username,
+			ResolvedID:      idStr,
+			StreamTitle:     info.StreamTitle,
+			Category:        info.Category,
+			UserExists:      &exists,
+		}, nil
+	case "update_channel_info":
+		if err := s.kickConnector.UpdateChannelInfo(ctx, req.Text, req.Category, req.Tags); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+	case "toggle_reward":
+		rewardKey := strings.TrimSpace(req.RewardID)
+		if rewardKey == "" {
+			rewardKey = strings.TrimSpace(req.Target)
+		}
+		resolvedTitle, err := s.kickConnector.UpdateCustomRewardState(ctx, rewardKey, req.Mode)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{ResolvedTitle: resolvedTitle}, nil
+	case "ad_break":
+		if err := s.kickConnector.StartAdBreak(ctx, req.Duration); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+	default:
+		return bot.PlatformActionResult{}, fmt.Errorf("unsupported kick platform action %q", req.Operation)
 	}
 }
 

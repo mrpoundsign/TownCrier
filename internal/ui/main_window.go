@@ -17,6 +17,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
@@ -114,6 +115,8 @@ type MainWindow struct {
 	volumeSaveTimer    *time.Timer
 	updateBtn          *widget.Button
 	pluginTrustBtn     *widget.Button
+	reauthBtn          *widget.Button
+	reauthDismissed    bool
 	pendingRelease     *updater.ReleaseInfo
 	panicBtn           *widget.Button
 	hotkeyMgr          *GlobalHotkeyManager
@@ -1046,6 +1049,12 @@ func (mw *MainWindow) initHeader() {
 	mw.pluginTrustBtn.Importance = widget.WarningImportance
 	mw.pluginTrustBtn.Hide()
 
+	mw.reauthBtn = widget.NewButtonWithIcon("Update Permissions", theme.WarningIcon(), func() {
+		mw.openPlatformPermissionsDialog()
+	})
+	mw.reauthBtn.Importance = widget.WarningImportance
+	mw.reauthBtn.Hide()
+
 	mw.updateBtn = widget.NewButtonWithIcon("Update", theme.DownloadIcon(), func() {
 		if mw.pendingRelease != nil {
 			ShowTownCrierUpdateDialog(mw.Window, mw.Session, mw.pendingRelease)
@@ -1079,7 +1088,7 @@ func (mw *MainWindow) initHeader() {
 		widget.NewSeparator(),
 		mw.navButtons,
 	)
-	rightSide := container.NewHBox(volContainer, mw.pluginTrustBtn, mw.updateBtn, aboutBtn)
+	rightSide := container.NewHBox(volContainer, mw.reauthBtn, mw.pluginTrustBtn, mw.updateBtn, aboutBtn)
 
 	mw.headerBar = container.NewStack(
 		canvas.NewRectangle(colorFooterSurface),
@@ -1090,6 +1099,108 @@ func (mw *MainWindow) initHeader() {
 	)
 	mw.applyBotTabVisibility(cfg.Bot.Enabled)
 	mw.syncPluginMainTabs()
+	mw.initPermissionNotifications()
+}
+
+func (mw *MainWindow) initPermissionNotifications() {
+	mw.refreshPermissionBadge()
+	if mw.Session == nil {
+		return
+	}
+	onAuth := func() {
+		mw.reauthDismissed = false
+		if fyne.CurrentApp() != nil {
+			fyne.Do(mw.refreshPermissionBadge)
+		}
+	}
+	if twOAuth := mw.Session.TwitchOAuth(); twOAuth != nil {
+		twOAuth.AddOnAuthChange(onAuth)
+	}
+	if twBotOAuth := mw.Session.TwitchBotOAuth(); twBotOAuth != nil {
+		twBotOAuth.AddOnAuthChange(onAuth)
+	}
+	if kkOAuth := mw.Session.KickOAuth(); kkOAuth != nil {
+		kkOAuth.AddOnAuthChange(onAuth)
+	}
+}
+
+func (mw *MainWindow) refreshPermissionBadge() {
+	if mw.reauthBtn == nil {
+		return
+	}
+	var notices []app.PlatformPermissionNotice
+	if mw.Session != nil {
+		notices = mw.Session.PendingPlatformPermissionUpdates()
+	}
+	switch {
+	case len(notices) == 0:
+		mw.reauthDismissed = false
+		mw.reauthBtn.Hide()
+	case !mw.reauthDismissed:
+		if len(notices) == 1 {
+			mw.reauthBtn.SetText("Update Permissions (" + notices[0].DisplayName + ")")
+		} else {
+			mw.reauthBtn.SetText(fmt.Sprintf("Update Permissions (%d)", len(notices)))
+		}
+		mw.reauthBtn.Show()
+	default:
+		mw.reauthBtn.Hide()
+	}
+	if mw.headerBar != nil {
+		mw.headerBar.Refresh()
+	}
+}
+
+func (mw *MainWindow) openPlatformPermissionsDialog() {
+	if mw.Window == nil || mw.Session == nil {
+		return
+	}
+	notices := mw.Session.PendingPlatformPermissionUpdates()
+	if len(notices) == 0 {
+		mw.refreshPermissionBadge()
+		return
+	}
+
+	var dlg dialog.Dialog
+	rows := make([]fyne.CanvasObject, 0, len(notices)+1)
+	intro := widget.NewLabel("Your connected account token(s) were authorized before new Bot Action permissions were added. Re-authorize the platform(s) below when convenient to grant the new scopes:")
+	intro.Wrapping = fyne.TextWrapWord
+	rows = append(rows, intro)
+
+	for _, n := range notices {
+		notice := n
+		title := widget.NewLabelWithStyle(notice.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		desc := widget.NewLabel(notice.Summary + "\nMissing scopes: " + strings.Join(notice.MissingScopes, ", "))
+		desc.Wrapping = fyne.TextWrapWord
+		openBtn := widget.NewButton("Open "+notice.DisplayName+" Settings", func() {
+			if dlg != nil {
+				dlg.Hide()
+			}
+			mw.SelectTab(TabIndexSettings)
+			if mw.settingsTab != nil {
+				mw.settingsTab.SelectPlatformTab(notice.Platform)
+			}
+		})
+		openBtn.Importance = widget.HighImportance
+		card := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(openBtn), container.NewVBox(title, desc)))
+		rows = append(rows, card)
+	}
+
+	remindBtn := widget.NewButton("Remind Me Later", func() {
+		mw.reauthDismissed = true
+		mw.refreshPermissionBadge()
+		if dlg != nil {
+			dlg.Hide()
+		}
+	})
+	footer := container.NewHBox(layout.NewSpacer(), remindBtn)
+	scroll := container.NewVScroll(container.NewVBox(rows...))
+	scroll.SetMinSize(fyne.NewSize(560, 260))
+	content := container.NewBorder(nil, footer, nil, nil, scroll)
+
+	dlg = dialog.NewCustomWithoutButtons("Update Platform Permissions", content, mw.Window)
+	dlg.Resize(fyne.NewSize(580, 340))
+	dlg.Show()
 }
 
 type mountedPluginMainTab struct {

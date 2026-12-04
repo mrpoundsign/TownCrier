@@ -46,7 +46,7 @@ var botSubActionKindOptions = []botOption{
 	{Key: "send_chat", Label: "Send Chat Message"},
 	{Key: "speak_tts", Label: "Speak Text-to-Speech (TTS)"},
 	{Key: "play_sound", Label: "Play Sound File"},
-	{Key: "platform_action", Label: "Platform Action (Twitch)"},
+	{Key: "platform_action", Label: "Platform Action"},
 	{Key: "moderate", Label: "Moderate User / Message"},
 	{Key: "redemption_status", Label: "Fulfill / Refund Channel Point Redemption"},
 	{Key: "set_var", Label: "Set Variable"},
@@ -282,14 +282,93 @@ var botRedemptionStatusOptions = []botOption{
 
 var botPlatformActionPlatformOptions = []botOption{
 	{Key: "twitch", Label: "Twitch"},
+	{Key: "youtube", Label: "YouTube"},
+	{Key: "kick", Label: "Kick"},
 }
 
 var botTwitchActionOpOptions = []botOption{
 	{Key: "shoutout", Label: "Send Shoutout (/shoutout)"},
+	{Key: "announcement", Label: "Send Announcement (/announce)"},
 	{Key: "lookup_user", Label: "Lookup User (Check If Exists)"},
 	{Key: "create_clip", Label: "Create Clip"},
 	{Key: "stream_marker", Label: "Create Stream Marker"},
 	{Key: "update_channel_info", Label: "Update Channel Info (Title / Category / Tags)"},
+	{Key: "toggle_reward", Label: "Toggle / Pause Channel Point Reward"},
+	{Key: "clear_chat", Label: "Clear Chat (/clear)"},
+	{Key: "chat_mode", Label: "Set Chat Mode (Slow / Emote / Follower / Sub / Unique)"},
+	{Key: "shield_mode", Label: "Toggle Shield Mode"},
+	{Key: "commercial", Label: "Run Commercial / Ad Break"},
+	{Key: "raid", Label: "Start / Cancel Raid"},
+}
+
+var botYouTubeActionOpOptions = []botOption{
+	{Key: "update_broadcast", Label: "Update Broadcast Title / Description"},
+	{Key: "ad_break", Label: "Insert Ad Break Cuepoint"},
+}
+
+var botKickActionOpOptions = []botOption{
+	{Key: "lookup_user", Label: "Lookup Channel / User"},
+	{Key: "update_channel_info", Label: "Update Channel Info (Title / Category / Tags)"},
+	{Key: "toggle_reward", Label: "Toggle / Pause Channel Reward"},
+	{Key: "ad_break", Label: "Run Ad Break"},
+}
+
+var botRewardToggleModeOptions = []botOption{
+	{Key: "enable", Label: "Enable Reward"},
+	{Key: "disable", Label: "Disable Reward"},
+	{Key: "pause", Label: "Pause Reward"},
+	{Key: "unpause", Label: "Unpause Reward"},
+}
+
+var botTwitchChatModeOptions = []botOption{
+	{Key: "slow_on", Label: "Enable Slow Mode"},
+	{Key: "slow_off", Label: "Disable Slow Mode"},
+	{Key: "emote_on", Label: "Enable Emote-Only Mode"},
+	{Key: "emote_off", Label: "Disable Emote-Only Mode"},
+	{Key: "follower_on", Label: "Enable Follower-Only Mode"},
+	{Key: "follower_off", Label: "Disable Follower-Only Mode"},
+	{Key: "subscriber_on", Label: "Enable Subscriber-Only Mode"},
+	{Key: "subscriber_off", Label: "Disable Subscriber-Only Mode"},
+	{Key: "unique_on", Label: "Enable Unique-Chat Mode"},
+	{Key: "unique_off", Label: "Disable Unique-Chat Mode"},
+}
+
+var botShieldModeOptions = []botOption{
+	{Key: "on", Label: "Activate Shield Mode"},
+	{Key: "off", Label: "Deactivate Shield Mode"},
+}
+
+var botRaidModeOptions = []botOption{
+	{Key: "start", Label: "Start Raid"},
+	{Key: "cancel", Label: "Cancel Pending Raid"},
+}
+
+var botCommercialLengthOptions = []botOption{
+	{Key: "30", Label: "30 seconds"},
+	{Key: "60", Label: "60 seconds"},
+	{Key: "90", Label: "90 seconds"},
+	{Key: "120", Label: "120 seconds"},
+	{Key: "150", Label: "150 seconds"},
+	{Key: "180", Label: "180 seconds"},
+}
+
+func botPlatformOpOptionsFor(platform string) []botOption {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "youtube":
+		return botYouTubeActionOpOptions
+	case "kick":
+		return botKickActionOpOptions
+	default:
+		return botTwitchActionOpOptions
+	}
+}
+
+var botAnnouncementColorOptions = []botOption{
+	{Key: "", Label: "Primary (Default)"},
+	{Key: "blue", Label: "Blue"},
+	{Key: "green", Label: "Green"},
+	{Key: "orange", Label: "Orange"},
+	{Key: "purple", Label: "Purple"},
 }
 
 type botPlatformEventSpec struct {

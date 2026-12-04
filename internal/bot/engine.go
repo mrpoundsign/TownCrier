@@ -18,15 +18,20 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
-// PlatformActionRequest describes a platform-native bot sub-action request (e.g., Twitch shoutout, clip, marker, channel info).
+// PlatformActionRequest describes a platform-native bot sub-action request (e.g., Twitch shoutout/clip/chat modes, YouTube broadcast/cuepoint, Kick channel/reward).
 type PlatformActionRequest struct {
-	Platform  string
-	Operation string
-	Target    string
-	Text      string
-	SendAs    string
-	Category  string
-	Tags      []string
+	Platform    string
+	Operation   string
+	Mode        string
+	Target      string
+	RewardID    string
+	Text        string
+	Description string
+	Color       string
+	SendAs      string
+	Category    string
+	Tags        []string
+	Duration    int
 }
 
 // PlatformActionResult returns metadata produced by a platform-native bot sub-action.
@@ -35,6 +40,9 @@ type PlatformActionResult struct {
 	ResolvedUser    string
 	ResolvedDisplay string
 	ResolvedID      string
+	ResolvedTitle   string
+	StreamTitle     string
+	Category        string
 	UserExists      *bool
 }
 
@@ -48,9 +56,10 @@ type ChannelInfo struct {
 type HostBridge struct {
 	GetConfig        func() *config.Config
 	IsStreamLive     func() bool
-	SpeakTTS         func(text, voiceID string, speed float32, priority int, username string) error
-	PlaySound        func(path string) error
+	SpeakTTS               func(text, voiceID string, speed float32, priority int, username string) error
+	PlaySound              func(path string) error
 	SendChat               func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error
+	ConnectedChatPlatforms func() []string
 	Moderate               func(ctx context.Context, platform, action, userID, userName, messageID string, durationSec int, reason string) error
 	UpdateRedemptionStatus func(ctx context.Context, platform, rewardID, redemptionID, status string) error
 	PlatformAction         func(ctx context.Context, req PlatformActionRequest) (PlatformActionResult, error)
@@ -1171,6 +1180,13 @@ func (e *Engine) evaluateTimers(now time.Time) {
 			"timerName": tm.Name,
 			"chatLines": strconv.FormatUint(lines, 10),
 		}
+		e.logf("[Bot] Timer %q fired -> action %q", tm.Name, tm.ActionID)
 		e.dispatchActionByID(cfg, tm.ActionID, args, "", "", "", "", false)
+	}
+}
+
+func (e *Engine) logf(format string, args ...any) {
+	if e.bridge.Logf != nil {
+		e.bridge.Logf(format, args...)
 	}
 }
