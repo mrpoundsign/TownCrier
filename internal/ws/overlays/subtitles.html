@@ -21,6 +21,7 @@
     --pill-text: #38BDF8;
     --card-radius: 14px;
     --scale: 1;
+    --sub-max-lines: 2;
     --sub-text-align: left;
     --sub-text-align-last: auto;
     --sub-row-justify: flex-start;
@@ -194,6 +195,38 @@
   .lang-row.original .lang-text {
     color: var(--orig-text);
   }
+  .card.line-clamped .lang-row {
+    align-items: flex-start;
+  }
+  .card.line-clamped .lang-badge {
+    margin-top: calc(0.22rem * var(--scale));
+  }
+  .card.line-clamped .lang-text {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    max-height: calc(var(--sub-max-lines) * 1.42em + 6px);
+    padding: 3px 5px;
+    margin: -3px -5px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .card.line-clamped .lang-text::-webkit-scrollbar {
+    display: none;
+  }
+  .lang-text.fade-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 100%);
+  }
+  .lang-text.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 14px), transparent 100%);
+  }
+  .lang-text.fade-top.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 calc(100% - 14px), transparent 100%);
+  }
   .card.partial .provisional-tail {
     opacity: 0.82;
     font-style: italic;
@@ -260,6 +293,18 @@
   const scaleOverride = params.has('scale') ? parseInt(params.get('scale'), 10) : null;
   const partialOverride = (params.get('partial') || '').trim().toLowerCase();
   const edgeFadeOverride = params.has('edgefade') ? (params.get('edgefade') !== '0' && params.get('edgefade') !== 'false') : null;
+  let maxLinesOverride = null;
+  if (params.has('lines')) {
+    const rawLines = (params.get('lines') || '').trim().toLowerCase();
+    if (rawLines === '0' || rawLines === '-1' || rawLines === 'none' || rawLines === 'unlimited' || rawLines === 'off' || rawLines === 'all') {
+      maxLinesOverride = -1;
+    } else {
+      const parsedLines = parseInt(rawLines, 10);
+      if (!isNaN(parsedLines) && parsedLines >= 1) {
+        maxLinesOverride = Math.min(12, parsedLines);
+      }
+    }
+  }
   const langsOverride = (params.get('langs') || '')
     .split(',')
     .map(function(s) { return s.trim().toLowerCase(); })
@@ -277,11 +322,13 @@
   let partialMode = 'italic';
   let overflowMode = 'overflow';
   let edgeFade = (edgeFadeOverride !== null) ? edgeFadeOverride : true;
+  let maxLines = 2;
   let garbleTimer = null;
   let garbleEntries = [];
   const MAX_ROLLING_UTTS = 50;
   let scrollTimer = null;
   let scrollRaf = 0;
+  let langScrollRafs = [];
   let stalePartialTimer = null;
   let rollingUtts = [];
   let loadedOverlayRev = '';
@@ -379,6 +426,21 @@
     rowsEl.classList.toggle('fade-bottom', rowsEl.scrollTop < maxScroll - 2);
   }
 
+  function updateLangEdgeFade(el) {
+    if (!el) return;
+    if (!edgeFade || maxLines < 2) {
+      el.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (maxScroll <= 2) {
+      el.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    el.classList.toggle('fade-top', el.scrollTop > 2);
+    el.classList.toggle('fade-bottom', el.scrollTop < maxScroll - 2);
+  }
+
   function stopScroll() {
     if (scrollTimer) {
       clearTimeout(scrollTimer);
@@ -387,6 +449,12 @@
     if (scrollRaf) {
       cancelAnimationFrame(scrollRaf);
       scrollRaf = 0;
+    }
+    if (langScrollRafs.length > 0) {
+      langScrollRafs.forEach(function(id) {
+        cancelAnimationFrame(id);
+      });
+      langScrollRafs = [];
     }
   }
 
@@ -433,6 +501,25 @@
     } else {
       edgeFade = parsedStyle.subEdgeFade !== false;
     }
+    if (maxLinesOverride !== null) {
+      maxLines = maxLinesOverride;
+    } else if (snap && typeof snap.max_lines === 'number') {
+      if (snap.max_lines < 0) {
+        maxLines = -1;
+      } else if (snap.max_lines === 0) {
+        maxLines = 2;
+      } else {
+        maxLines = Math.min(12, Math.max(1, Math.round(snap.max_lines)));
+      }
+    } else {
+      maxLines = 2;
+    }
+    card.classList.toggle('line-clamped', maxLines > 0);
+    if (maxLines > 0) {
+      document.documentElement.style.setProperty('--sub-max-lines', String(maxLines));
+    } else {
+      document.documentElement.style.removeProperty('--sub-max-lines');
+    }
   }
 
   function clearFadeTimer() {
@@ -461,6 +548,9 @@
     }
     card.classList.remove('visible', 'partial', 'partial-blocks', 'partial-garbled');
     rowsEl.classList.remove('fade-top', 'fade-bottom');
+    rowsEl.querySelectorAll('.lang-text').forEach(function(el) {
+      el.classList.remove('fade-top', 'fade-bottom');
+    });
   }
 
   function scheduleFade() {
@@ -496,11 +586,70 @@
     scrollRaf = requestAnimationFrame(step);
   }
 
-  function applySubtitleScroll(prevScrollTop, wasVisible, preserveFadeTimer) {
+  function animateLangScrollTo(el, target, durationMs) {
+    if (!el) return;
+    const start = el.scrollTop;
+    const delta = target - start;
+    if (Math.abs(delta) <= 1 || durationMs <= 0) {
+      el.scrollTop = target;
+      updateLangEdgeFade(el);
+      return;
+    }
+    const startTime = performance.now();
+    let rafId = 0;
+    function step(now) {
+      if (!el.isConnected) {
+        rafId = 0;
+        return;
+      }
+      const t = Math.min(1, (now - startTime) / durationMs);
+      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      el.scrollTop = start + delta * eased;
+      updateLangEdgeFade(el);
+      if (t < 1) {
+        rafId = requestAnimationFrame(step);
+        langScrollRafs.push(rafId);
+      } else {
+        rafId = 0;
+      }
+    }
+    rafId = requestAnimationFrame(step);
+    langScrollRafs.push(rafId);
+  }
+
+  function applySubtitleScroll(prevScrollTop, prevLangScrollTop, wasVisible, preserveFadeTimer) {
     stopScroll();
     if (!preserveFadeTimer) {
       scheduleFade();
     }
+    rowsEl.querySelectorAll('.lang-row').forEach(function(row) {
+      const txtEl = row.querySelector('.lang-text');
+      if (!txtEl) return;
+      const code = row.dataset.lang || '';
+      if (maxLines > 0) {
+        const maxLangScroll = Math.max(0, txtEl.scrollHeight - txtEl.clientHeight);
+        if (maxLangScroll <= 2) {
+          txtEl.scrollTop = 0;
+          updateLangEdgeFade(txtEl);
+        } else {
+          const prev = (prevLangScrollTop && typeof prevLangScrollTop[code] === 'number') ? prevLangScrollTop[code] : null;
+          const startPos = (wasVisible && prev !== null) ? Math.min(prev, maxLangScroll) : Math.max(0, maxLangScroll - 28);
+          txtEl.scrollTop = startPos;
+          updateLangEdgeFade(txtEl);
+          const delta = maxLangScroll - startPos;
+          if (delta > 1) {
+            const dur = Math.max(140, Math.min(320, delta * 4));
+            animateLangScrollTo(txtEl, maxLangScroll, dur);
+          } else {
+            txtEl.scrollTop = maxLangScroll;
+            updateLangEdgeFade(txtEl);
+          }
+        }
+      } else {
+        txtEl.scrollTop = 0;
+        txtEl.classList.remove('fade-top', 'fade-bottom');
+      }
+    });
     if (overflowMode !== 'strict') {
       rowsEl.scrollTop = 0;
       updateEdgeFade();
@@ -581,6 +730,14 @@
     if (rollingUtts.length === 0) return;
     const visibleUtts = rollingUtts;
     const prevScrollTop = rowsEl.scrollTop;
+    const prevLangScrollTop = Object.create(null);
+    rowsEl.querySelectorAll('.lang-row').forEach(function(row) {
+      const code = row.dataset.lang;
+      const txtEl = row.querySelector('.lang-text');
+      if (code && txtEl) {
+        prevLangScrollTop[code] = txtEl.scrollTop;
+      }
+    });
     const wasVisible = card.classList.contains('visible');
     const mode = normalizePartialMode(partialMode) || 'italic';
     const latestPartial = !!visibleUtts[visibleUtts.length - 1].isPartial;
@@ -682,6 +839,7 @@
       if (txt.childNodes.length === 0) return;
       const row = document.createElement('div');
       row.className = 'lang-row' + (isOrig ? ' original' : '');
+      row.dataset.lang = code;
       const badge = document.createElement('span');
       badge.className = 'lang-badge';
       badge.textContent = badgeLabel;
@@ -708,7 +866,7 @@
         }
       }, 4000);
     }
-    applySubtitleScroll(prevScrollTop, wasVisible, preserveFadeTimer);
+    applySubtitleScroll(prevScrollTop, prevLangScrollTop, wasVisible, preserveFadeTimer);
   }
 
   function renderSubtitle(ev) {
@@ -785,6 +943,18 @@
   }
   window.addEventListener('beforeunload', closeSSE);
   window.addEventListener('pagehide', closeSSE);
+  window.addEventListener('resize', function() {
+    if (maxLines > 0) {
+      rowsEl.querySelectorAll('.lang-text').forEach(function(el) {
+        el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        updateLangEdgeFade(el);
+      });
+    }
+    if (overflowMode === 'strict') {
+      rowsEl.scrollTop = Math.max(0, rowsEl.scrollHeight - rowsEl.clientHeight);
+      updateEdgeFade();
+    }
+  });
 
   function connectSSE() {
     if (pageUnloading) return;

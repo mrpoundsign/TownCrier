@@ -92,12 +92,14 @@ func TestOBSPanelSectionsAndOptInDesignerToggle(t *testing.T) {
 		"Canvas Layout",
 		"Chat & TTS Style",
 		"Subtitles Style",
+		"Plugin Overlays",
 		"Plugin Styles",
-		"Subtitles & Plugins",
 		"Stream Deck & API",
 	}, labels)
 
-	// Plugin Styles is hidden when no plugin widgets are running.
+	// Subtitles overlay lives inside Core Overlays alongside TTS & Chat; Plugin Overlays & Plugin Styles hide when no plugin widgets are running.
+	require.True(t, view.wsSubtitlesOverlayGroup.Visible())
+	require.False(t, view.wsPluginOverlaysCard.Visible())
 	require.False(t, view.overlayPluginEd.Card().Visible())
 
 	// Opt-in legacy web designer defaults to false and hides its URL section.
@@ -173,6 +175,17 @@ func TestSubtitlesStyleEditorPersistAndReset(t *testing.T) {
 	ed.textAlignSel.SetSelected("Center")
 	ed.overflowModeSel.SetSelected("Strict Box (Contain & Scroll)")
 	ed.partialModeSel.SetSelected("Blocks (Animated)")
+	require.Equal(t, "2 lines (Default)", ed.maxLinesSel.Selected)
+	ed.maxLinesSel.SetSelected("4 lines")
+	require.Equal(t, 4, sess.Config().VoiceSubtitles.OverlayMaxLines)
+	if view.vsOverlayMaxLinesSelect != nil {
+		require.Equal(t, "4 lines", view.vsOverlayMaxLinesSelect.Selected)
+	}
+	ed.maxLinesSel.SetSelected("Unlimited")
+	require.Equal(t, -1, sess.Config().VoiceSubtitles.OverlayMaxLines)
+	if view.vsOverlayMaxLinesSelect != nil {
+		require.Equal(t, "Unlimited", view.vsOverlayMaxLinesSelect.Selected)
+	}
 
 	st := ed.readState()
 	ed.persist(st.GenerateCSS(), st.MarshalJSONString(), "", false)
@@ -188,6 +201,11 @@ func TestSubtitlesStyleEditorPersistAndReset(t *testing.T) {
 	require.Empty(t, gotReset.VoiceSubtitles.OverlayCustomCSS)
 	require.Empty(t, gotReset.VoiceSubtitles.OverlayStyleJSON)
 	require.Equal(t, config.SubtitlePartialModeItalic, gotReset.VoiceSubtitles.EffectivePartialMode())
+	require.Equal(t, config.DefaultVoiceSubtitleMaxLines, gotReset.VoiceSubtitles.OverlayMaxLines)
+	require.Equal(t, "2 lines (Default)", ed.maxLinesSel.Selected)
+	if view.vsOverlayMaxLinesSelect != nil {
+		require.Equal(t, "2 lines (Default)", view.vsOverlayMaxLinesSelect.Selected)
+	}
 }
 
 func TestOverlayCanvasEditorLayoutDragAlignZOrderAndReset(t *testing.T) {

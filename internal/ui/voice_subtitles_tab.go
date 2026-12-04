@@ -13,7 +13,6 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -59,6 +58,18 @@ var VoiceSubtitleScaleOptions = []string{
 	"125%",
 	"150%",
 	"200%",
+}
+
+// VoiceSubtitleMaxLinesOptions lists selectable per-language visible line limits for the solo /overlay/subtitles card.
+var VoiceSubtitleMaxLinesOptions = []string{
+	"1 line",
+	"2 lines (Default)",
+	"3 lines",
+	"4 lines",
+	"5 lines",
+	"6 lines",
+	"8 lines",
+	"Unlimited",
 }
 
 // VoiceSubtitlePartialModeOptions lists selectable provisional caption display modes.
@@ -170,6 +181,37 @@ func parseSubtitleScaleOption(label string) int {
 		}
 	}
 	return config.DefaultVoiceSubtitleScale
+}
+
+func formatSubtitleMaxLinesOption(lines int) string {
+	if lines < 0 {
+		return "Unlimited"
+	}
+	switch lines {
+	case 1:
+		return "1 line"
+	case 3, 4, 5, 6, 8:
+		return fmt.Sprintf("%d lines", lines)
+	case 0, 2:
+		return "2 lines (Default)"
+	default:
+		if lines > 0 && lines <= 12 {
+			return fmt.Sprintf("%d lines", lines)
+		}
+		return "2 lines (Default)"
+	}
+}
+
+func parseSubtitleMaxLinesOption(label string) int {
+	clean := strings.TrimSpace(label)
+	if strings.EqualFold(clean, "Unlimited") {
+		return -1
+	}
+	var n int
+	if _, err := fmt.Sscanf(clean, "%d", &n); err == nil && n >= 1 && n <= 12 {
+		return n
+	}
+	return config.DefaultVoiceSubtitleMaxLines
 }
 
 func formatSubtitlePartialModeOption(mode string) string {
@@ -708,6 +750,12 @@ func (v *SettingsView) syncVoiceSubtitlesControlsFromConfig() {
 	}
 	if v.vsOverlayScaleSelect != nil {
 		v.vsOverlayScaleSelect.SetSelected(formatSubtitleScaleOption(vs.OverlayScale))
+	}
+	if v.vsOverlayMaxLinesSelect != nil {
+		prevInit := v.initializing
+		v.initializing = true
+		v.vsOverlayMaxLinesSelect.SetSelected(formatSubtitleMaxLinesOption(vs.OverlayMaxLines))
+		v.initializing = prevInit
 	}
 	if v.vsPartialModeSelect != nil {
 		prevInit := v.initializing
@@ -1371,6 +1419,29 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	})
 	v.vsOverlayScaleSelect.SetSelected(formatSubtitleScaleOption(vs.OverlayScale))
 
+	v.vsOverlayMaxLinesSelect = widget.NewSelect(VoiceSubtitleMaxLinesOptions, func(selected string) {
+		if v.initializing {
+			return
+		}
+		lines := parseSubtitleMaxLinesOption(selected)
+		v.updateConfig(func(c *config.Config) {
+			c.VoiceSubtitles.OverlayMaxLines = lines
+		})
+		if v.overlaySubtitlesEd != nil {
+			v.overlaySubtitlesEd.RefreshFromConfig()
+		}
+		broadcastSubtitleReload()
+		if lines < 0 {
+			v.setStatus("✓ Solo CC overlay line limit set to Unlimited.")
+		} else {
+			v.setStatus(fmt.Sprintf("✓ Solo CC overlay max lines set to %d.", lines))
+		}
+	})
+	prevInitMaxLines := v.initializing
+	v.initializing = true
+	v.vsOverlayMaxLinesSelect.SetSelected(formatSubtitleMaxLinesOption(vs.OverlayMaxLines))
+	v.initializing = prevInitMaxLines
+
 	v.vsPartialModeSelect = widget.NewSelect(VoiceSubtitlePartialModeOptions, func(selected string) {
 		if v.initializing {
 			return
@@ -1397,7 +1468,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	openOBSOverlaysBtn := widget.NewButton("OBS Overlay URLs & Style →", func() {
 		if v.subTabs != nil && v.obsTabItem != nil {
 			v.SyncPlatformTabVisibility()
-			v.selectOBSSection("Subtitles & Plugins")
+			v.selectOBSSection("Core Overlays")
 		}
 	})
 	openOBSOverlaysBtn.Importance = widget.LowImportance
@@ -1481,7 +1552,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		NewFormRow(84, "Auto-Fade:", v.vsOverlayFadeSelect),
 		newPaddingBox(20, 0, 0, 0, NewFormRow(54, "Scale:", v.vsOverlayScaleSelect)),
 		NewFormRow(84, "Provisional:", v.vsPartialModeSelect),
-		layout.NewSpacer(),
+		newPaddingBox(20, 0, 0, 0, NewFormRow(54, "Lines:", v.vsOverlayMaxLinesSelect)),
 	)
 
 	stageBg := canvas.NewRectangle(colorInputWell)

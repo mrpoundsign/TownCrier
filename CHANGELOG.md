@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Voice Subtitles: Configurable Per-Language Line Limit on Solo `/overlay/subtitles`**:
+  - Added `VoiceSubtitlesConfig.OverlayMaxLines` (`1`–`12` lines per language, defaulting to `2`, or `-1` for `Unlimited`) exposed in `/api/overlay/subtitles` (`max_lines`) and configurable via **Settings → Voice Subtitles → Lines** and **Settings → OBS & Overlays → Voice Subtitles Style → Solo Max Lines**, plus a per-URL `?lines=N` override (`?lines=unlimited` / `0` / `-1` for uncapped).
+  - Updated the standalone `/overlay/subtitles` overlay (`internal/ws/overlays/subtitles.html`) to clamp each language row to the configured line count with smooth roll-up scrolling and soft edge fade without affecting the Unified Canvas (`/overlay`).
 - **Rotating `.zip` Application Logging (`pkg/logging`, `internal/logging`, `cmd/towncrier`)**:
   - Added a zero-dependency rotating log writer (`pkg/logging`) that rolls `towncrier.log` over at 10 MB into timestamped `.zip` archives (`towncrier-YYYY-MM-DDTHH-MM-SS.000.zip`), retaining up to 5 rotated archives and 30 days of history with startup crash recovery for stale temp/uncompressed rotated files.
   - Added `-log-cwd` / `--log-cwd` CLI flag for tests/debugging to opt back into mirroring rotating logs to `towncrier.log` in the current working directory.
@@ -30,6 +33,7 @@
   - Updated Support Backup `.zip` exports (`WriteSupportBackupZip` / `NewSupportBackupDialog`) to include rotated `logs/towncrier-*.zip` archives alongside `towncrier.log` and display combined archived log counts and sizes.
 - **Settings → OBS & Overlays Reorganization**:
   - Simplified **Core Overlays** to show only overlay enable toggles, clickable URLs, Copy URL buttons, and layout/style shortcuts; moved `Live Log`, `Auto-Fade`, `Now-Speaking Anchor`, `Show Events Summary`, and TikTok Likes toggles into **Chat & TTS Style** under **Chat Feed & Now-Speaking Options** and removed the duplicate Canvas Resolution dropdown already owned by **Canvas Layout**.
+  - Moved the solo Voice Subtitles overlay (`/overlay/subtitles`) into **Core Overlays → Individual Browser Sources** alongside `/overlay/tts` and `/overlay/chat` (matching their compact Copy/Customize Style row layout), and converted the remaining section into an auto-hiding **Plugin Overlays** section that hides when no plugin overlay routes are registered.
 
 ### Fixed
 - **Window Close Deadlock & Background Process Exit Hang (`internal/ui/main_window.go`, `cmd/towncrier/main.go`)**:

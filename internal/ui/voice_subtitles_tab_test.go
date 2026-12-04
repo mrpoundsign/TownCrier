@@ -221,6 +221,23 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 	if view.vsPartialModeSelect == nil || view.vsPartialModeSelect.Selected != "Live Text (Italics)" {
 		t.Fatalf("expected vsPartialModeSelect to default to 'Live Text (Italics)', got %v", view.vsPartialModeSelect)
 	}
+	if view.vsOverlayMaxLinesSelect == nil || view.vsOverlayMaxLinesSelect.Selected != "2 lines (Default)" {
+		t.Fatalf("expected vsOverlayMaxLinesSelect to default to '2 lines (Default)', got %v", view.vsOverlayMaxLinesSelect)
+	}
+	view.vsOverlayMaxLinesSelect.SetSelected("4 lines")
+	if got := sess.Config().VoiceSubtitles.OverlayMaxLines; got != 4 {
+		t.Fatalf("expected OverlayMaxLines=4, got %d", got)
+	}
+	if view.overlaySubtitlesEd != nil && view.overlaySubtitlesEd.maxLinesSel.Selected != "4 lines" {
+		t.Fatalf("expected overlaySubtitlesEd.maxLinesSel synced to '4 lines', got %q", view.overlaySubtitlesEd.maxLinesSel.Selected)
+	}
+	view.vsOverlayMaxLinesSelect.SetSelected("Unlimited")
+	if got := sess.Config().VoiceSubtitles.OverlayMaxLines; got != -1 {
+		t.Fatalf("expected OverlayMaxLines=-1 for Unlimited, got %d", got)
+	}
+	if view.overlaySubtitlesEd != nil && view.overlaySubtitlesEd.maxLinesSel.Selected != "Unlimited" {
+		t.Fatalf("expected overlaySubtitlesEd.maxLinesSel synced to 'Unlimited', got %q", view.overlaySubtitlesEd.maxLinesSel.Selected)
+	}
 	view.vsPartialModeSelect.SetSelected("Garbled (Animated)")
 	if got := sess.Config().VoiceSubtitles.EffectivePartialMode(); got != config.SubtitlePartialModeGarbled {
 		t.Fatalf("expected EffectivePartialMode()=%q, got %q", config.SubtitlePartialModeGarbled, got)

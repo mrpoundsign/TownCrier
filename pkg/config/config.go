@@ -534,6 +534,7 @@ const (
 	DefaultVoiceSubtitlePartialMs   = 750
 	DefaultVoiceSubtitleFadeSeconds = 10
 	DefaultVoiceSubtitleScale       = 100
+	DefaultVoiceSubtitleMaxLines    = 2
 )
 
 // TrustedNativePlugin records explicit user approval for an unsandboxed native plugin binary.
@@ -581,6 +582,7 @@ type VoiceSubtitlesConfig struct {
 	OverlayAlign       string   `json:"overlay_align,omitempty"`        // "center" (default) or "left"
 	OverlayFadeSeconds int      `json:"overlay_fade_seconds,omitempty"` // default 10, -1 = never fade
 	OverlayScale       int      `json:"overlay_scale,omitempty"`        // default 100 (50..300)
+	OverlayMaxLines    int      `json:"overlay_max_lines,omitempty"`    // default 2 (1..12 lines per language on solo /overlay/subtitles), -1 = unlimited
 	OverlayCustomCSS   string   `json:"overlay_custom_css,omitempty"`
 	OverlayStyleJSON   string   `json:"overlay_style_json,omitempty"`
 	OBSMuteSyncEnabled bool     `json:"obs_mute_sync_enabled,omitempty"` // pause live CC when OBSMuteSyncInput is muted in OBS
@@ -826,6 +828,15 @@ func NormalizeVoiceSubtitlesConfig(vs *VoiceSubtitlesConfig) {
 		vs.OverlayScale = 50
 	case vs.OverlayScale > 300:
 		vs.OverlayScale = 300
+	}
+
+	switch {
+	case vs.OverlayMaxLines == 0:
+		vs.OverlayMaxLines = DefaultVoiceSubtitleMaxLines
+	case vs.OverlayMaxLines < 0:
+		vs.OverlayMaxLines = -1
+	case vs.OverlayMaxLines > 12:
+		vs.OverlayMaxLines = 12
 	}
 	vs.OBSMuteSyncInput = strings.TrimSpace(vs.OBSMuteSyncInput)
 }
@@ -1644,6 +1655,7 @@ func DefaultConfig() *Config {
 			OverlayAlign:       "center",
 			OverlayFadeSeconds: DefaultVoiceSubtitleFadeSeconds,
 			OverlayScale:       DefaultVoiceSubtitleScale,
+			OverlayMaxLines:    DefaultVoiceSubtitleMaxLines,
 		},
 		Plugins: PluginsConfig{
 			Enabled:        true,

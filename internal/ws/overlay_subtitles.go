@@ -33,8 +33,9 @@ type SubtitleEvent struct {
 type SubtitleOverlaySnapshot struct {
 	Position        string         `json:"position"`         // "bottom" or "top"
 	Align           string         `json:"align"`            // "center" or "left"
-	FadeSeconds     int            `json:"fade_seconds"`     // >0 auto-fade seconds, <=0 never fade
-	Scale           int            `json:"scale"`            // 50..300
+	FadeSeconds     int            `json:"fade_seconds"`           // >0 auto-fade seconds, <=0 never fade
+	Scale           int            `json:"scale"`                  // 50..300
+	MaxLines        int            `json:"max_lines"`              // 1..12 visible lines per language on solo /overlay/subtitles, -1 = unlimited
 	PartialMode     string         `json:"partial_mode,omitempty"` // "italic", "blocks", "garbled", or "off"
 	TargetLanguages []string       `json:"target_languages"` // configured default language order
 	CustomCSS       string         `json:"custom_css,omitempty"`
@@ -102,6 +103,7 @@ func (s *Server) handleAPIOverlaySubtitles(w http.ResponseWriter, r *http.Reques
 		Align:           "center",
 		FadeSeconds:     10,
 		Scale:           100,
+		MaxLines:        2,
 		PartialMode:     "italic",
 		TargetLanguages: []string{"en", "tl", "ja"},
 	}

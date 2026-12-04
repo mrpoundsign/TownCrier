@@ -727,13 +727,16 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /api/overlay/subtitles failed: %v", err)
 	}
+	rawSnap, _ := io.ReadAll(resSnap.Body)
+	_ = resSnap.Body.Close()
+	if !strings.Contains(string(rawSnap), `"max_lines":2`) {
+		t.Fatalf("expected /api/overlay/subtitles JSON to include max_lines:2, got %s", string(rawSnap))
+	}
 	var snap SubtitleOverlaySnapshot
-	if err := json.NewDecoder(resSnap.Body).Decode(&snap); err != nil {
-		_ = resSnap.Body.Close()
+	if err := json.Unmarshal(rawSnap, &snap); err != nil {
 		t.Fatalf("decode SubtitleOverlaySnapshot failed: %v", err)
 	}
-	_ = resSnap.Body.Close()
-	if snap.Position != "bottom" || snap.PartialMode != "italic" || snap.OverlayRev == "" || !slices.Equal(snap.TargetLanguages, []string{"en", "tl", "ja"}) {
+	if snap.Position != "bottom" || snap.MaxLines != 2 || snap.PartialMode != "italic" || snap.OverlayRev == "" || !slices.Equal(snap.TargetLanguages, []string{"en", "tl", "ja"}) {
 		t.Fatalf("unexpected default SubtitleOverlaySnapshot: %+v", snap)
 	}
 
@@ -804,7 +807,7 @@ func TestServerSubtitlesOverlayAndSSE(t *testing.T) {
 	}
 	bodySubHTML, _ := io.ReadAll(resSubHTML.Body)
 	_ = resSubHTML.Body.Close()
-	for _, want := range []string{"partial-blocks", "partial-garbled", "provisional-tail", "confirmed_text", "provisional_text", "overlay_rev", "rollingUtts", "fade-top", "fade-bottom", "tcPartialShimmer", "tcGarblePulse"} {
+	for _, want := range []string{"partial-blocks", "partial-garbled", "provisional-tail", "confirmed_text", "provisional_text", "overlay_rev", "rollingUtts", "fade-top", "fade-bottom", "tcPartialShimmer", "tcGarblePulse", "line-clamped", "--sub-max-lines", "max_lines", "updateLangEdgeFade"} {
 		if !strings.Contains(string(bodySubHTML), want) {
 			t.Fatalf("expected /overlay/subtitles to contain %q", want)
 		}

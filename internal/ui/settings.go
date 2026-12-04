@@ -219,7 +219,7 @@ type SettingsView struct {
 	alertClearBtn                     *widget.Button
 	alertTestBtn                      *widget.Button
 	wsControlCard                     *SectionCard
-	wsSubtitlesCard                   *SectionCard
+	wsPluginOverlaysCard              *SectionCard
 	wsAPICard                         *SectionCard
 	wsOpenPreviewBtn                  *widget.Button
 	wsOpenDesignerBtn                 *widget.Button
@@ -234,6 +234,7 @@ type SettingsView struct {
 	wsUnifiedLink                     *widget.Hyperlink
 	wsCopyUnifiedBtn                  *widget.Button
 	wsUnifiedLayoutBtn                *widget.Button
+	wsIndividualOverlaysHeader        fyne.CanvasObject
 	wsTTSOverlayGroup                 *fyne.Container
 	wsTTSOverlayCheck                 *widget.Check
 	wsTTSOverlaySection               *fyne.Container
@@ -257,7 +258,6 @@ type SettingsView struct {
 	wsSubtitlesOverlayLink            *widget.Hyperlink
 	wsCopySubtitlesOverlayBtn         *widget.Button
 	wsPluginOverlaysSection           *fyne.Container
-	wsSubtitlesEmptyHint              fyne.CanvasObject
 	wsEnabledCheck                    *widget.Check
 	wsControlSection                  *fyne.Container
 	wsNetSection                      *fyne.Container
@@ -464,6 +464,7 @@ type SettingsView struct {
 	vsOverlayAlignSelect    *widget.Select
 	vsOverlayFadeSelect     *widget.Select
 	vsOverlayScaleSelect    *widget.Select
+	vsOverlayMaxLinesSelect *widget.Select
 	vsPartialModeSelect     *widget.Select
 	vsClearSubtitleBtn      *widget.Button
 	vsTestPhraseEntry       *ScrollPassEntry
@@ -1589,7 +1590,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	v.overlayChatTTSEd = newChatTTSStyleEditor(v)
 	v.overlaySubtitlesEd = newSubtitlesStyleEditor(v)
 	v.overlayPluginEd = newPluginOverlayStyleEditor(v)
-	v.wsControlCard, v.wsSubtitlesCard, v.wsAPICard = v.buildWSControlCards()
+	v.wsControlCard, v.wsPluginOverlaysCard, v.wsAPICard = v.buildWSControlCards()
 	servicesCard := v.buildServicesCard()
 	v.globalVoiceCard = v.buildGlobalVoiceCard()
 	v.audioCard, v.micGateCard = v.buildAudioCards()
@@ -1640,8 +1641,8 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 		{Label: "Canvas Layout", Target: v.overlayCanvasEd.Card()},
 		{Label: "Chat & TTS Style", Target: v.overlayChatTTSEd.Card()},
 		{Label: "Subtitles Style", Target: v.overlaySubtitlesEd.Card()},
+		{Label: "Plugin Overlays", Target: v.wsPluginOverlaysCard},
 		{Label: "Plugin Styles", Target: v.overlayPluginEd.Card()},
-		{Label: "Subtitles & Plugins", Target: v.wsSubtitlesCard},
 		{Label: "Stream Deck & API", Target: v.wsAPICard},
 	})
 
@@ -2780,6 +2781,22 @@ func (v *SettingsView) syncVoiceSubtitlesPartialSelect() {
 	v.initializing = prevInit
 }
 
+func (v *SettingsView) syncVoiceSubtitlesMaxLinesSelect() {
+	if v == nil || v.vsOverlayMaxLinesSelect == nil {
+		return
+	}
+	cfg := v.currentConfig()
+	if cfg == nil {
+		return
+	}
+	vs := cfg.VoiceSubtitles
+	config.NormalizeVoiceSubtitlesConfig(&vs)
+	prevInit := v.initializing
+	v.initializing = true
+	v.vsOverlayMaxLinesSelect.SetSelected(formatSubtitleMaxLinesOption(vs.OverlayMaxLines))
+	v.initializing = prevInit
+}
+
 func (v *SettingsView) refreshWSStatusLabel() {
 	cfg := v.currentConfig()
 	var controlOn, ttsOverlayOn, chatOverlayOn, subtitlesOverlayOn, anyOn bool
@@ -2791,6 +2808,13 @@ func (v *SettingsView) refreshWSStatusLabel() {
 		anyOn = controlOn || ttsOverlayOn || chatOverlayOn || subtitlesOverlayOn
 	}
 
+	if v.wsIndividualOverlaysHeader != nil {
+		if v.ttsEnabled || v.loggingEnabled || v.voiceSubtitlesEnabled {
+			v.wsIndividualOverlaysHeader.Show()
+		} else {
+			v.wsIndividualOverlaysHeader.Hide()
+		}
+	}
 	if v.wsTTSOverlayGroup != nil {
 		if v.ttsEnabled {
 			v.wsTTSOverlayGroup.Show()
@@ -2835,11 +2859,11 @@ func (v *SettingsView) refreshWSStatusLabel() {
 		}
 	}
 	pluginWidgetsOn := v.refreshPluginOverlaysSection()
-	if v.wsSubtitlesEmptyHint != nil {
-		if !v.voiceSubtitlesEnabled && !pluginWidgetsOn {
-			v.wsSubtitlesEmptyHint.Show()
+	if v.wsPluginOverlaysCard != nil {
+		if pluginWidgetsOn {
+			v.wsPluginOverlaysCard.Show()
 		} else {
-			v.wsSubtitlesEmptyHint.Hide()
+			v.wsPluginOverlaysCard.Hide()
 		}
 	}
 	anyOn = anyOn || pluginWidgetsOn
@@ -2943,8 +2967,8 @@ func (v *SettingsView) refreshWSStatusLabel() {
 	if v.wsControlCard != nil {
 		v.wsControlCard.Refresh()
 	}
-	if v.wsSubtitlesCard != nil {
-		v.wsSubtitlesCard.Refresh()
+	if v.wsPluginOverlaysCard != nil {
+		v.wsPluginOverlaysCard.Refresh()
 	}
 	if v.wsAPICard != nil {
 		v.wsAPICard.Refresh()
@@ -3104,7 +3128,6 @@ func (v *SettingsView) refreshPluginOverlaysSection() bool {
 		v.wsPluginOverlaysSection.Hide()
 		return false
 	}
-	v.wsPluginOverlaysSection.Add(widget.NewSeparator())
 	v.wsPluginOverlaysSection.Add(widget.NewLabelWithStyle("Plugin OBS Overlays (Active Plugins)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
 
 	for _, pw := range widgets {
@@ -3305,13 +3328,14 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	ttsOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 800×200 · Configure standalone anchor & style in Chat & TTS Style.")
 	ttsOverlayInfo.Wrapping = fyne.TextWrapWord
 
+	v.wsIndividualOverlaysHeader = NewSubsectionHeader("Individual Browser Sources")
+
 	v.wsTTSOverlayLink = widget.NewHyperlink("", nil)
 	v.wsTTSOverlaySection = container.NewVBox(
 		container.NewHBox(widget.NewLabel("URL:"), v.wsTTSOverlayLink),
 		container.NewThemeOverride(ttsOverlayInfo, &mutedTextTheme{}),
 	)
 	v.wsTTSOverlayGroup = container.NewVBox(
-		NewSubsectionHeader("Individual Browser Sources"),
 		NewRowCard(container.NewVBox(
 			container.NewBorder(nil, nil, nil, container.NewHBox(v.wsCopyTTSOverlayBtn, ttsDesignerBtn), v.wsTTSOverlayCheck),
 			v.wsTTSOverlaySection,
@@ -3398,18 +3422,18 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	v.wsCopySubtitlesOverlayBtn.Importance = widget.MediumImportance
 
 	subtitlesDesignerBtn := widget.NewButtonWithIcon("Customize Style", theme.ColorPaletteIcon(), openSubtitlesStyle)
-	subtitlesOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 1200×350 or 1920×1080 · Stacks languages from Voice Subtitles.")
+	subtitlesDesignerBtn.Importance = widget.LowImportance
+	subtitlesOverlayInfo := widget.NewLabel("Recommended OBS Browser Source: 1200×350 or 1920×1080 · Stacks languages from Voice Subtitles; configure lines & style in Subtitles Style.")
 	subtitlesOverlayInfo.Wrapping = fyne.TextWrapWord
 
 	v.wsSubtitlesOverlayLink = widget.NewHyperlink("", nil)
 	v.wsSubtitlesOverlaySection = container.NewVBox(
-		container.NewHBox(v.wsCopySubtitlesOverlayBtn, subtitlesDesignerBtn),
 		container.NewHBox(widget.NewLabel("URL:"), v.wsSubtitlesOverlayLink),
 		container.NewThemeOverride(subtitlesOverlayInfo, &mutedTextTheme{}),
 	)
 	v.wsSubtitlesOverlayGroup = container.NewVBox(
 		NewRowCard(container.NewVBox(
-			v.wsSubtitlesOverlayCheck,
+			container.NewBorder(nil, nil, nil, container.NewHBox(v.wsCopySubtitlesOverlayBtn, subtitlesDesignerBtn), v.wsSubtitlesOverlayCheck),
 			v.wsSubtitlesOverlaySection,
 		)),
 	)
@@ -3946,8 +3970,10 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	overlaysContent := container.NewVBox(
 		v.wsOverlayHostBar,
 		v.wsUnifiedSection,
+		v.wsIndividualOverlaysHeader,
 		v.wsTTSOverlayGroup,
 		v.wsChatOverlayGroup,
+		v.wsSubtitlesOverlayGroup,
 		NewSubsectionHeader("Optional Browser Tools"),
 		NewRowCard(container.NewVBox(
 			v.wsOverlayDesignerCheck,
@@ -3955,14 +3981,8 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 		)),
 	)
 
-	subtitlesEmptyLbl := widget.NewLabel("Enable Voice Subtitles in General settings or install an overlay plugin to expose endpoints here.")
-	subtitlesEmptyLbl.Wrapping = fyne.TextWrapWord
-	v.wsSubtitlesEmptyHint = NewSubgroupBox(container.NewThemeOverride(subtitlesEmptyLbl, &mutedTextTheme{}))
-
-	subtitlesContent := container.NewVBox(
-		v.wsSubtitlesOverlayGroup,
+	pluginOverlaysContent := container.NewVBox(
 		v.wsPluginOverlaysSection,
-		v.wsSubtitlesEmptyHint,
 	)
 
 	apiContent := container.NewVBox(
@@ -3978,14 +3998,14 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	v.refreshOverlayHostSelectOptions()
 	v.refreshWSStatusLabel()
 
-	overlaysCard := NewSectionCard("OBS Browser Source Overlays", "Unified canvas, Now-Speaking caption, and Live Chat browser overlay endpoints", overlaysContent)
+	overlaysCard := NewSectionCard("OBS Browser Source Overlays", "Unified canvas, Now-Speaking caption, Live Chat, and Voice Subtitles browser overlay endpoints", overlaysContent)
 	overlaysCard.SetHeaderRight(v.wsOpenPreviewBtn)
-	subtitlesOpenStyleBtn := widget.NewButtonWithIcon("Customize Subtitles Style", theme.ColorPaletteIcon(), openSubtitlesStyle)
-	subtitlesOpenStyleBtn.Importance = widget.MediumImportance
-	subtitlesCard := NewSectionCard("Subtitles & Plugin Overlays", "Multi-language voice subtitle source and plugin-provided OBS overlay routes", subtitlesContent)
-	subtitlesCard.SetHeaderRight(subtitlesOpenStyleBtn)
+	pluginOverlaysCard := NewSectionCard("Plugin Overlays", "OBS browser overlay routes registered by active TownCrier plugins", pluginOverlaysContent)
+	if !v.wsPluginOverlaysSection.Visible() {
+		pluginOverlaysCard.Hide()
+	}
 	apiCard := NewSectionCard("Stream Deck & Control API", "Elgato Stream Deck, PoundControl WASM, and local WebSocket/HTTP control server", apiContent)
-	return overlaysCard, subtitlesCard, apiCard
+	return overlaysCard, pluginOverlaysCard, apiCard
 }
 
 func (v *SettingsView) buildServicesCard() *SectionCard {

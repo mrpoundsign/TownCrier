@@ -431,6 +431,7 @@ func (s *Session) SnapshotOverlaySubtitles() ws.SubtitleOverlaySnapshot {
 		Align:           vs.OverlayAlign,
 		FadeSeconds:     vs.OverlayFadeSeconds,
 		Scale:           vs.OverlayScale,
+		MaxLines:        vs.OverlayMaxLines,
 		PartialMode:     partialMode,
 		TargetLanguages: slices.Clone(vs.TargetLanguages),
 		CustomCSS:       customCSS,

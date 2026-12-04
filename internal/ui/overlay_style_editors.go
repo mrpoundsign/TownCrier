@@ -400,6 +400,7 @@ type subtitlesStyleEditor struct {
 	textAlignSel     *widget.Select
 	overflowModeSel  *widget.Select
 	overflowDirSel   *widget.Select
+	maxLinesSel      *widget.Select
 	edgeFadeCheck    *widget.Check
 
 	mu        sync.Mutex
@@ -497,6 +498,12 @@ func newSubtitlesStyleEditor(settings *SettingsView) *subtitlesStyleEditor {
 	e.textAlignSel = widget.NewSelect(subtitlesAlignOptions, func(string) { onChanged() })
 	e.overflowModeSel = widget.NewSelect(subtitlesOverOptions, func(string) { onChanged() })
 	e.overflowDirSel = widget.NewSelect(subtitlesDirOptions, func(string) { onChanged() })
+	e.maxLinesSel = widget.NewSelect(VoiceSubtitleMaxLinesOptions, func(selected string) {
+		if e.syncing {
+			return
+		}
+		e.persistMaxLines(parseSubtitleMaxLinesOption(selected))
+	})
 	e.edgeFadeCheck = makeCheck("Soft Scroll Edge Fade", true)
 
 	colorsBox := NewSubgroupBox(container.NewVBox(
@@ -532,8 +539,9 @@ func newSubtitlesStyleEditor(settings *SettingsView) *subtitlesStyleEditor {
 			NewFormRow(150, "Text Alignment:", wrapSelectMinWidth(e.textAlignSel, subtitlesAlignOptions...)),
 			NewFormRow(150, "Box Overflow:", wrapSelectMinWidth(e.overflowModeSel, subtitlesOverOptions...)),
 			NewFormRow(150, "Overflow Direction:", wrapSelectMinWidth(e.overflowDirSel, subtitlesDirOptions...)),
+			NewFormRow(150, "Solo Max Lines:", wrapSelectMinWidth(e.maxLinesSel, VoiceSubtitleMaxLinesOptions...)),
+			e.edgeFadeCheck,
 		),
-		e.edgeFadeCheck,
 	))
 
 	body := container.NewVBox(
@@ -574,10 +582,12 @@ func (e *subtitlesStyleEditor) RefreshFromConfig() {
 	if pm := strings.TrimSpace(cfg.VoiceSubtitles.EffectivePartialMode()); pm != "" {
 		st.SubPartialMode = pm
 	}
-	e.applyState(st)
+	vs := cfg.VoiceSubtitles
+	config.NormalizeVoiceSubtitlesConfig(&vs)
+	e.applyState(st, vs.OverlayMaxLines)
 }
 
-func (e *subtitlesStyleEditor) applyState(st ws.SubtitlesOverlayStyle) {
+func (e *subtitlesStyleEditor) applyState(st ws.SubtitlesOverlayStyle, maxLines int) {
 	e.syncing = true
 	defer func() { e.syncing = false }()
 
@@ -634,6 +644,9 @@ func (e *subtitlesStyleEditor) applyState(st ws.SubtitlesOverlayStyle) {
 		e.overflowDirSel.SetSelected("Up (Anchor Bottom)")
 	}
 	e.edgeFadeCheck.SetChecked(st.SubEdgeFade)
+	if e.maxLinesSel != nil {
+		e.maxLinesSel.SetSelected(formatSubtitleMaxLinesOption(maxLines))
+	}
 }
 
 func (e *subtitlesStyleEditor) readState() ws.SubtitlesOverlayStyle {
@@ -691,8 +704,46 @@ func (e *subtitlesStyleEditor) resetToDefault() {
 	}
 	e.mu.Unlock()
 
-	e.applyState(ws.DefaultSubtitlesOverlayStyle())
+	e.applyState(ws.DefaultSubtitlesOverlayStyle(), config.DefaultVoiceSubtitleMaxLines)
+	if e.settings != nil {
+		if e.settings.session != nil {
+			_ = e.settings.session.UpdateConfig(func(c *config.Config) {
+				c.VoiceSubtitles.OverlayMaxLines = config.DefaultVoiceSubtitleMaxLines
+			})
+		} else {
+			e.settings.updateConfig(func(c *config.Config) {
+				c.VoiceSubtitles.OverlayMaxLines = config.DefaultVoiceSubtitleMaxLines
+			})
+		}
+		e.settings.syncVoiceSubtitlesMaxLinesSelect()
+	}
 	e.persist("", "", "✓ Reset Voice Subtitles Style to Default Obsidian Slate.", false)
+}
+
+func (e *subtitlesStyleEditor) persistMaxLines(lines int) {
+	if e.settings == nil {
+		return
+	}
+	msg := fmt.Sprintf("✓ Solo CC overlay max lines set to %d.", lines)
+	if lines < 0 {
+		msg = "✓ Solo CC overlay line limit set to Unlimited."
+	}
+	if e.settings.session != nil {
+		_ = e.settings.session.UpdateConfig(func(c *config.Config) {
+			c.VoiceSubtitles.OverlayMaxLines = lines
+		})
+		if srv := e.settings.session.WSServer(); srv != nil {
+			srv.BroadcastOverlayReload()
+		}
+		e.settings.syncVoiceSubtitlesMaxLinesSelect()
+		e.settings.setStatus(msg)
+		return
+	}
+	e.settings.updateConfig(func(c *config.Config) {
+		c.VoiceSubtitles.OverlayMaxLines = lines
+	})
+	e.settings.syncVoiceSubtitlesMaxLinesSelect()
+	e.settings.setStatus(msg)
 }
 
 func (e *subtitlesStyleEditor) Close() {

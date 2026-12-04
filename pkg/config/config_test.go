@@ -735,6 +735,9 @@ func TestVoiceSubtitlesConfigAndOverlayFeatureGating(t *testing.T) {
 	if !slices.Equal(cfg.VoiceSubtitles.TargetLanguages, []string{"en", "tl", "ja"}) {
 		t.Fatalf("expected default target languages [en tl ja], got %v", cfg.VoiceSubtitles.TargetLanguages)
 	}
+	if cfg.VoiceSubtitles.OverlayMaxLines != DefaultVoiceSubtitleMaxLines {
+		t.Fatalf("expected default OverlayMaxLines=%d, got %d", DefaultVoiceSubtitleMaxLines, cfg.VoiceSubtitles.OverlayMaxLines)
+	}
 
 	// Verify EffectiveWebSocketFeatures runs server when ONLY VoiceSubtitles + SubtitlesOverlayEnabled are on
 	cfg.TTS.Enabled = false
@@ -764,6 +767,7 @@ func TestVoiceSubtitlesConfigAndOverlayFeatureGating(t *testing.T) {
 	cfg.VoiceSubtitles.SpokenLanguages = []string{"FIL", "en", "tl"}
 	cfg.VoiceSubtitles.TargetLanguages = []string{"tl", "ja"}
 	cfg.VoiceSubtitles.OverlayFadeSeconds = -1 // never fade
+	cfg.VoiceSubtitles.OverlayMaxLines = -1    // unlimited
 	cfg.VoiceSubtitles.OverlayPosition = "TOP"
 	cfg.VoiceSubtitles.OverlayAlign = "left"
 	if err := Save(cfgPath, cfg); err != nil {
@@ -780,8 +784,30 @@ func TestVoiceSubtitlesConfigAndOverlayFeatureGating(t *testing.T) {
 	if !slices.Equal(loaded.VoiceSubtitles.TargetLanguages, []string{"tl", "ja"}) {
 		t.Fatalf("expected target languages [tl ja] (without re-adding default en), got %v", loaded.VoiceSubtitles.TargetLanguages)
 	}
-	if loaded.VoiceSubtitles.OverlayFadeSeconds != -1 || loaded.VoiceSubtitles.OverlayPosition != "top" || loaded.VoiceSubtitles.OverlayAlign != "left" {
+	if loaded.VoiceSubtitles.OverlayFadeSeconds != -1 || loaded.VoiceSubtitles.OverlayMaxLines != -1 || loaded.VoiceSubtitles.OverlayPosition != "top" || loaded.VoiceSubtitles.OverlayAlign != "left" {
 		t.Fatalf("unexpected overlay properties after round-trip: %+v", loaded.VoiceSubtitles)
+	}
+
+	vsNorm := VoiceSubtitlesConfig{OverlayMaxLines: 0}
+	NormalizeVoiceSubtitlesConfig(&vsNorm)
+	if vsNorm.OverlayMaxLines != DefaultVoiceSubtitleMaxLines {
+		t.Fatalf("expected OverlayMaxLines=0 to normalize to %d, got %d", DefaultVoiceSubtitleMaxLines, vsNorm.OverlayMaxLines)
+	}
+	vsNorm.OverlayMaxLines = 99
+	NormalizeVoiceSubtitlesConfig(&vsNorm)
+	if vsNorm.OverlayMaxLines != 12 {
+		t.Fatalf("expected OverlayMaxLines=99 to clamp to 12, got %d", vsNorm.OverlayMaxLines)
+	}
+	cfg.VoiceSubtitles.OverlayMaxLines = 4
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save() with OverlayMaxLines=4 failed: %v", err)
+	}
+	loaded4, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() with OverlayMaxLines=4 failed: %v", err)
+	}
+	if loaded4.VoiceSubtitles.OverlayMaxLines != 4 {
+		t.Fatalf("expected OverlayMaxLines=4 after round-trip, got %d", loaded4.VoiceSubtitles.OverlayMaxLines)
 	}
 
 	// Verify LivePartials defaults to true, persists false, and Clone isolates pointer
