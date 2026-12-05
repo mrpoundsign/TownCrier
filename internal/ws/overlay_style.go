@@ -46,51 +46,83 @@ func DefaultOverlayColorOverride(base ChatTTSOverlayStyle) OverlayColorOverride 
 // ChatTTSOverlayStyle holds the Global Overlay Theme and Chat/Now-Speaking style options.
 // JSON tags match the legacy /overlay/designer schema for backwards compatibility with config.json.
 type ChatTTSOverlayStyle struct {
-	BgColor            string                `json:"bgColor"`
-	BgOpacity          float64               `json:"bgOpacity"`
-	PaidBgColor        string                `json:"paidBgColor"`
-	PaidBgOpacity      float64               `json:"paidBgOpacity"`
-	BorderColor        string                `json:"borderColor"`
-	NameColor          string                `json:"nameColor"`
-	TextColor          string                `json:"textColor"`
-	TransColor         string                `json:"transColor"`
-	ShowPlatformTag    bool                  `json:"showPlatformTag"`
-	PlatformBadgeMode  string                `json:"platformBadgeMode,omitempty"` // "tag" (default), "icon", "both", "off"
-	ShowUserAvatars    bool                  `json:"showUserAvatars"`
-	UseUserNameColors  bool                  `json:"useUserNameColors"`
-	PlatformNameColors bool                  `json:"platformNameColors"`
-	ShowStatusIcon     bool                  `json:"showStatusIcon"`
-	ShowOriginalTrans  bool                  `json:"showOriginalTrans"`
-	ShowVoicePill      bool                  `json:"showVoicePill"`
-	ShowCardBorders    bool                  `json:"showCardBorders"`
-	FontScale          float64               `json:"fontScale"`
-	CardRadius         float64               `json:"cardRadius"`
-	ChatOverride       *OverlayColorOverride `json:"chatOverride,omitempty"`
-	TTSOverride        *OverlayColorOverride `json:"ttsOverride,omitempty"`
+	BgColor              string                `json:"bgColor"`
+	BgOpacity            float64               `json:"bgOpacity"`
+	PaidBgColor          string                `json:"paidBgColor"`
+	PaidBgOpacity        float64               `json:"paidBgOpacity"`
+	BorderColor          string                `json:"borderColor"`
+	NameColor            string                `json:"nameColor"`
+	TextColor            string                `json:"textColor"`
+	TransColor           string                `json:"transColor"`
+	ShowPlatformTag      bool                  `json:"showPlatformTag"`
+	PlatformBadgeMode    string                `json:"platformBadgeMode,omitempty"` // "tag" (default), "icon", "both", "off"
+	ShowUserAvatars      bool                  `json:"showUserAvatars"`
+	UseUserNameColors    bool                  `json:"useUserNameColors"`
+	PlatformNameColors   bool                  `json:"platformNameColors"`
+	PlatformRowColors    bool                  `json:"platformRowColors"`
+	PlatformBgTwitch     string                `json:"platformBgTwitch,omitempty"`
+	PlatformBgYouTube    string                `json:"platformBgYouTube,omitempty"`
+	PlatformBgKick       string                `json:"platformBgKick,omitempty"`
+	PlatformBgTikTok     string                `json:"platformBgTikTok,omitempty"`
+	EventTypeColors      bool                  `json:"eventTypeColors"`
+	EventTintOpacity     float64               `json:"eventTintOpacity"`
+	EventColorFollow     string                `json:"eventColorFollow,omitempty"`
+	EventColorSub        string                `json:"eventColorSub,omitempty"`
+	EventColorCheer      string                `json:"eventColorCheer,omitempty"`
+	EventColorSuperChat  string                `json:"eventColorSuperChat,omitempty"`
+	EventColorRaid       string                `json:"eventColorRaid,omitempty"`
+	EventColorRedemption string                `json:"eventColorRedemption,omitempty"`
+	EventColorStreak     string                `json:"eventColorStreak,omitempty"`
+	EventColorLike       string                `json:"eventColorLike,omitempty"`
+	EventColorMod        string                `json:"eventColorMod,omitempty"`
+	ShowStatusIcon       bool                  `json:"showStatusIcon"`
+	ShowOriginalTrans    bool                  `json:"showOriginalTrans"`
+	ShowVoicePill        bool                  `json:"showVoicePill"`
+	ShowCardBorders      bool                  `json:"showCardBorders"`
+	FontScale            float64               `json:"fontScale"`
+	CardRadius           float64               `json:"cardRadius"`
+	ChatOverride         *OverlayColorOverride `json:"chatOverride,omitempty"`
+	TTSOverride          *OverlayColorOverride `json:"ttsOverride,omitempty"`
 }
 
 // DefaultChatTTSOverlayStyle returns the default Obsidian Slate style for Chat & Now-Speaking overlays.
 func DefaultChatTTSOverlayStyle() ChatTTSOverlayStyle {
 	return ChatTTSOverlayStyle{
-		BgColor:            "#0f172a",
-		BgOpacity:          86,
-		PaidBgColor:        "#1e293b",
-		PaidBgOpacity:      94,
-		BorderColor:        "#38bdf8",
-		NameColor:          "#38bdf8",
-		TextColor:          "#f8fafc",
-		TransColor:         "#bae6fd",
-		ShowPlatformTag:    true,
-		PlatformBadgeMode:  "tag",
-		ShowUserAvatars:    false,
-		UseUserNameColors:  false,
-		PlatformNameColors: false,
-		ShowStatusIcon:     true,
-		ShowOriginalTrans:  true,
-		ShowVoicePill:      true,
-		ShowCardBorders:    true,
-		FontScale:          100,
-		CardRadius:         10,
+		BgColor:              "#0f172a",
+		BgOpacity:            86,
+		PaidBgColor:          "#1e293b",
+		PaidBgOpacity:        94,
+		BorderColor:          "#38bdf8",
+		NameColor:            "#38bdf8",
+		TextColor:            "#f8fafc",
+		TransColor:           "#bae6fd",
+		ShowPlatformTag:      true,
+		PlatformBadgeMode:    "tag",
+		ShowUserAvatars:      false,
+		UseUserNameColors:    false,
+		PlatformNameColors:   false,
+		PlatformRowColors:    false,
+		PlatformBgTwitch:     "#1c1433",
+		PlatformBgYouTube:    "#2a1219",
+		PlatformBgKick:       "#102418",
+		PlatformBgTikTok:     "#11222d",
+		EventTypeColors:      true,
+		EventTintOpacity:     18,
+		EventColorFollow:     "#f43f5e",
+		EventColorSub:        "#8b5cf6",
+		EventColorCheer:      "#f59e0b",
+		EventColorSuperChat:  "#10b981",
+		EventColorRaid:       "#38bdf8",
+		EventColorRedemption: "#14b8a6",
+		EventColorStreak:     "#f97316",
+		EventColorLike:       "#fe2c55",
+		EventColorMod:        "#ef4444",
+		ShowStatusIcon:       true,
+		ShowOriginalTrans:    true,
+		ShowVoicePill:        true,
+		ShowCardBorders:      true,
+		FontScale:            100,
+		CardRadius:           10,
 	}
 }
 
@@ -98,12 +130,20 @@ func DefaultChatTTSOverlayStyle() ChatTTSOverlayStyle {
 func ParseChatTTSOverlayStyle(styleJSON string) ChatTTSOverlayStyle {
 	st := DefaultChatTTSOverlayStyle()
 	hasExplicitBadgeMode := false
+	hasExplicitEventTypeColors := false
+	hasExplicitEventTintOpacity := false
 	if trimmed := strings.TrimSpace(styleJSON); trimmed != "" {
 		var rawMap map[string]json.RawMessage
 		if json.Unmarshal([]byte(trimmed), &rawMap) == nil {
 			_ = json.Unmarshal([]byte(trimmed), &st)
 			if rawVal, ok := rawMap["platformBadgeMode"]; ok && len(rawVal) > 0 && string(rawVal) != "null" && string(rawVal) != `""` {
 				hasExplicitBadgeMode = true
+			}
+			if rawVal, ok := rawMap["eventTypeColors"]; ok && len(rawVal) > 0 && string(rawVal) != "null" {
+				hasExplicitEventTypeColors = true
+			}
+			if rawVal, ok := rawMap["eventTintOpacity"]; ok && len(rawVal) > 0 && string(rawVal) != "null" {
+				hasExplicitEventTintOpacity = true
 			}
 		}
 	}
@@ -113,6 +153,27 @@ func ParseChatTTSOverlayStyle(styleJSON string) ChatTTSOverlayStyle {
 	st.NameColor = normalizeHexOrDefault(st.NameColor, "#38bdf8")
 	st.TextColor = normalizeHexOrDefault(st.TextColor, "#f8fafc")
 	st.TransColor = normalizeHexOrDefault(st.TransColor, "#bae6fd")
+	st.PlatformBgTwitch = normalizeHexOrDefault(st.PlatformBgTwitch, "#1c1433")
+	st.PlatformBgYouTube = normalizeHexOrDefault(st.PlatformBgYouTube, "#2a1219")
+	st.PlatformBgKick = normalizeHexOrDefault(st.PlatformBgKick, "#102418")
+	st.PlatformBgTikTok = normalizeHexOrDefault(st.PlatformBgTikTok, "#11222d")
+	if !hasExplicitEventTypeColors {
+		st.EventTypeColors = true
+	}
+	if !hasExplicitEventTintOpacity {
+		st.EventTintOpacity = 18
+	} else {
+		st.EventTintOpacity = clampFloat(st.EventTintOpacity, 0, 45)
+	}
+	st.EventColorFollow = normalizeHexOrDefault(st.EventColorFollow, "#f43f5e")
+	st.EventColorSub = normalizeHexOrDefault(st.EventColorSub, "#8b5cf6")
+	st.EventColorCheer = normalizeHexOrDefault(st.EventColorCheer, "#f59e0b")
+	st.EventColorSuperChat = normalizeHexOrDefault(st.EventColorSuperChat, "#10b981")
+	st.EventColorRaid = normalizeHexOrDefault(st.EventColorRaid, "#38bdf8")
+	st.EventColorRedemption = normalizeHexOrDefault(st.EventColorRedemption, "#14b8a6")
+	st.EventColorStreak = normalizeHexOrDefault(st.EventColorStreak, "#f97316")
+	st.EventColorLike = normalizeHexOrDefault(st.EventColorLike, "#fe2c55")
+	st.EventColorMod = normalizeHexOrDefault(st.EventColorMod, "#ef4444")
 	st.BgOpacity = clampFloat(st.BgOpacity, 0, 100)
 	st.PaidBgOpacity = clampFloat(st.PaidBgOpacity, 0, 100)
 	if st.FontScale <= 0 {
@@ -294,6 +355,32 @@ func (s ChatTTSOverlayStyle) GenerateCSS() string {
 	}
 	if s.PaidBgOpacity <= 0 {
 		lines = append(lines, ".msg.paid { backdrop-filter: none !important; }")
+	}
+	if s.PlatformRowColors {
+		for _, plat := range []string{"twitch", "youtube", "kick", "tiktok"} {
+			if hex, ok := s.PlatformBgHex(plat); ok {
+				lines = append(lines, fmt.Sprintf(".msg.plat-%s { background: %s !important; }", plat, hexToRGBA(hex, s.BgOpacity)))
+			}
+		}
+	}
+	if s.EventTypeColors {
+		eventAlpha := s.PaidBgOpacity
+		if eventAlpha <= 0 {
+			eventAlpha = s.BgOpacity
+		}
+		for _, cat := range orderedEventColorCategories {
+			accentHex, ok := s.eventAccentByCategory(cat)
+			if !ok {
+				continue
+			}
+			blended := BlendHexColors(s.BgColor, accentHex, s.EventTintOpacity)
+			bgRGBA := hexToRGBA(blended, eventAlpha)
+			if s.ShowCardBorders {
+				lines = append(lines, fmt.Sprintf(".msg.ev-%s { background: %s !important; border-color: %s !important; border-left: 3px solid %s !important; }", cat, bgRGBA, hexToRGBA(accentHex, 75), accentHex))
+			} else {
+				lines = append(lines, fmt.Sprintf(".msg.ev-%s { background: %s !important; border-left: 3px solid %s !important; }", cat, bgRGBA, accentHex))
+			}
+		}
 	}
 	return strings.Join(lines, "\n")
 }
@@ -804,4 +891,146 @@ func clampFloat(v, lo, hi float64) float64 {
 
 func roundTenth(v float64) float64 {
 	return math.Round(v*10) / 10
+}
+
+var orderedEventColorCategories = []string{
+	"follow",
+	"sub",
+	"cheer",
+	"superchat",
+	"raid",
+	"redemption",
+	"streak",
+	"like",
+	"moderation",
+}
+
+// EventColorCategory maps an eventlog/chat event kind into one of the 9 colorizable event categories,
+// returning "" for standard chat messages or unrecognized kinds.
+func EventColorCategory(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "follow", "share":
+		return "follow"
+	case "sub", "resub", "gift_sub", "giftsub", "gift_redemption", "sub_upgrade", "membership", "gift_membership":
+		return "sub"
+	case "cheer", "bits_powerup", "bits_badge_tier", "gift":
+		return "cheer"
+	case "super_chat", "superchat", "super_sticker", "supersticker", "charity_donation":
+		return "superchat"
+	case "raid", "announcement":
+		return "raid"
+	case "redemption":
+		return "redemption"
+	case "watch_streak":
+		return "streak"
+	case "like":
+		return "like"
+	case "moderation":
+		return "moderation"
+	default:
+		return ""
+	}
+}
+
+// PlatformBgHex returns the configured row background hex color for the given platform when PlatformRowColors is enabled.
+func (s ChatTTSOverlayStyle) PlatformBgHex(platform string) (string, bool) {
+	if !s.PlatformRowColors {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "twitch":
+		return normalizeHexOrDefault(s.PlatformBgTwitch, "#1c1433"), true
+	case "youtube":
+		return normalizeHexOrDefault(s.PlatformBgYouTube, "#2a1219"), true
+	case "kick":
+		return normalizeHexOrDefault(s.PlatformBgKick, "#102418"), true
+	case "tiktok":
+		return normalizeHexOrDefault(s.PlatformBgTikTok, "#11222d"), true
+	default:
+		return "", false
+	}
+}
+
+func (s ChatTTSOverlayStyle) eventAccentByCategory(cat string) (string, bool) {
+	switch cat {
+	case "follow":
+		return normalizeHexOrDefault(s.EventColorFollow, "#f43f5e"), true
+	case "sub":
+		return normalizeHexOrDefault(s.EventColorSub, "#8b5cf6"), true
+	case "cheer":
+		return normalizeHexOrDefault(s.EventColorCheer, "#f59e0b"), true
+	case "superchat":
+		return normalizeHexOrDefault(s.EventColorSuperChat, "#10b981"), true
+	case "raid":
+		return normalizeHexOrDefault(s.EventColorRaid, "#38bdf8"), true
+	case "redemption":
+		return normalizeHexOrDefault(s.EventColorRedemption, "#14b8a6"), true
+	case "streak":
+		return normalizeHexOrDefault(s.EventColorStreak, "#f97316"), true
+	case "like":
+		return normalizeHexOrDefault(s.EventColorLike, "#fe2c55"), true
+	case "moderation":
+		return normalizeHexOrDefault(s.EventColorMod, "#ef4444"), true
+	default:
+		return "", false
+	}
+}
+
+// EventAccentHex returns the configured accent hex color for the given event kind when EventTypeColors is enabled.
+func (s ChatTTSOverlayStyle) EventAccentHex(kind string) (string, bool) {
+	if !s.EventTypeColors {
+		return "", false
+	}
+	cat := EventColorCategory(kind)
+	if cat == "" {
+		return "", false
+	}
+	return s.eventAccentByCategory(cat)
+}
+
+// PlatformNameHex returns the canonical platform username accent color.
+func PlatformNameHex(platform string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "twitch":
+		return "#B983FF", true
+	case "youtube":
+		return "#FF4D6D", true
+	case "kick":
+		return "#53FC18", true
+	case "tiktok":
+		return "#00F2FE", true
+	default:
+		return "", false
+	}
+}
+
+func parseHexRGB(hex string) (r, g, b int, ok bool) {
+	clean := strings.TrimPrefix(strings.TrimSpace(hex), "#")
+	if len(clean) != 6 {
+		return 0, 0, 0, false
+	}
+	rv, err1 := strconv.ParseInt(clean[0:2], 16, 64)
+	gv, err2 := strconv.ParseInt(clean[2:4], 16, 64)
+	bv, err3 := strconv.ParseInt(clean[4:6], 16, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, false
+	}
+	return int(rv), int(gv), int(bv), true
+}
+
+// BlendHexColors linearly blends accentPct% (0..100) of accentHex over baseHex, returning a #rrggbb hex string.
+func BlendHexColors(baseHex, accentHex string, accentPct float64) string {
+	br, bg, bb, ok1 := parseHexRGB(baseHex)
+	if !ok1 {
+		br, bg, bb = 15, 23, 42
+	}
+	ar, ag, ab, ok2 := parseHexRGB(accentHex)
+	if !ok2 {
+		return fmt.Sprintf("#%02x%02x%02x", br, bg, bb)
+	}
+	t := clampFloat(accentPct, 0, 100) / 100.0
+	rr := max(0, min(255, int(math.Round(float64(br)*(1-t)+float64(ar)*t))))
+	rg := max(0, min(255, int(math.Round(float64(bg)*(1-t)+float64(ag)*t))))
+	rb := max(0, min(255, int(math.Round(float64(bb)*(1-t)+float64(ab)*t))))
+	return fmt.Sprintf("#%02x%02x%02x", rr, rg, rb)
 }

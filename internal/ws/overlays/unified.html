@@ -989,7 +989,7 @@
     if (remMs === 0) return;
     const isLike = String(entry.kind || '').toLowerCase() === 'like';
     const div = document.createElement('div');
-    div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '') + (isLike ? ' like' : '');
+    div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '') + (isLike ? ' like' : '') + window.TownCrierOverlay.msgExtraClasses(entry);
     div.dataset.id = entry.id || '';
     const st = document.createElement('span');
     st.className = 'status';

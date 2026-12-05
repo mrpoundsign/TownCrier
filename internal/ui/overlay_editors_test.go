@@ -156,6 +156,44 @@ func TestChatTTSStyleEditorPersistAndReset(t *testing.T) {
 	require.False(t, ed.useUserNameColors.Checked)
 }
 
+func TestChatTTSStyleEditorPlatformAndEventColorsPersistAndNotify(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	view, sess := newIsolatedOverlaySettingsView(t, cfg)
+
+	notified := 0
+	view.SetLogStyleChangedHandler(func() {
+		notified++
+	})
+
+	ed := view.overlayChatTTSEd
+	require.NotNil(t, ed)
+	ed.syncSave = true
+
+	ed.platformRowColors.SetChecked(true)
+	ed.platBgTwitch.SetColorHex("#2a1155")
+	ed.eventTypeColors.SetChecked(true)
+	ed.eventTintSlider.SetValue(30)
+	ed.evColorFollow.SetColorHex("#ff1155")
+
+	st := ed.readState()
+	ed.persist(st.GenerateCSS(), st.MarshalJSONString(), "", false)
+
+	require.GreaterOrEqual(t, notified, 1)
+	gotCfg := sess.Config()
+	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, ".msg.plat-twitch { background: rgba(42, 17, 85, 0.86) !important; }")
+	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, "border-left: 3px solid #ff1155 !important;")
+	require.Contains(t, gotCfg.WebSocket.OverlayStyleJSON, `"platformRowColors":true`)
+	require.Contains(t, gotCfg.WebSocket.OverlayStyleJSON, `"eventTintOpacity":30`)
+
+	ed.resetToDefault()
+	require.False(t, ed.platformRowColors.Checked)
+	require.True(t, ed.eventTypeColors.Checked)
+	require.Equal(t, "#1c1433", ed.platBgTwitch.ColorHex())
+	require.Equal(t, "#f43f5e", ed.evColorFollow.ColorHex())
+}
+
 func TestSubtitlesStyleEditorPersistAndReset(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.VoiceSubtitles.Enabled = true

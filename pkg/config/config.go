@@ -950,7 +950,26 @@ type LoggingConfig struct {
 	SummaryPosition            string          `json:"summary_position,omitempty"`      // "top" (default) or "bottom"
 	AnimateEmotes              bool            `json:"animate_emotes"`
 	SessionResumeWindowMinutes int             `json:"session_resume_window_minutes,omitempty"`
+	UseChatOverlayStyle        *bool           `json:"use_chat_overlay_style,omitempty"` // nil/true = sync with Live Chat overlay style
+	LogStyleJSON               string          `json:"log_style_json,omitempty"`         // Independent desktop log style JSON when UseChatOverlayStyle == false
 	LiveLogs                   []LiveLogPreset `json:"live_logs,omitempty"`
+}
+
+// EffectiveUseChatOverlayStyle reports whether desktop logs mirror the Live Chat overlay style (defaults to true).
+func (l LoggingConfig) EffectiveUseChatOverlayStyle() bool {
+	if l.UseChatOverlayStyle == nil {
+		return true
+	}
+	return *l.UseChatOverlayStyle
+}
+
+// SetUseChatOverlayStyle explicitly sets whether desktop logs mirror the Live Chat overlay style.
+func (l *LoggingConfig) SetUseChatOverlayStyle(enabled bool) {
+	if l == nil {
+		return
+	}
+	v := enabled
+	l.UseChatOverlayStyle = &v
 }
 
 // LiveLogPreset represents a saved Live Log filter card that can be opened as a zero-chrome pop-out window.
@@ -2448,6 +2467,10 @@ func (c *Config) Clone() *Config {
 	clone.Safety.BlockedWords = slices.Clone(c.Safety.BlockedWords)
 	clone.Bots.CustomBots = slices.Clone(c.Bots.CustomBots)
 	clone.Logging.LiveLogs = slices.Clone(c.Logging.LiveLogs)
+	if c.Logging.UseChatOverlayStyle != nil {
+		uc := *c.Logging.UseChatOverlayStyle
+		clone.Logging.UseChatOverlayStyle = &uc
+	}
 	clone.Translation.Providers = slices.Clone(c.Translation.Providers)
 	clone.Translation.IgnorePhrases = slices.Clone(c.Translation.IgnorePhrases)
 	if c.VoiceDetection.Enabled != nil {

@@ -580,6 +580,14 @@ func (v *DashboardView) ApplyLogLayout() {
 	v.logView.ApplyLogLayout()
 }
 
+// ApplyLogStyle invalidates cached rows in the embedded live log so updated colors, badges, and avatars render immediately.
+func (v *DashboardView) ApplyLogStyle() {
+	if v == nil || v.logView == nil {
+		return
+	}
+	v.logView.ApplyLogStyle()
+}
+
 // SyncLiveLogPreset reapplies the active default Live Log preset settings to the embedded dashboard log view.
 func (v *DashboardView) SyncLiveLogPreset() {
 	v.mu.Lock()

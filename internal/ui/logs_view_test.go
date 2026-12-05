@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"image/color"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
+	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
@@ -1786,29 +1788,29 @@ func TestLogsViewScaledRowWidgets(t *testing.T) {
 		t.Fatal("expected 5 columns in cached row")
 	}
 
-	// [0] Time cell should wrap timeMutedTheme at 2.0x -> TextSize 26
-	var timeOverride *container.ThemeOverride
+	// [0] Time cell should render directly via hoverCellLabel at 2.0x -> TextSize 26 (no ThemeOverride wrapper)
+	var timeLbl *hoverCellLabel
 	if padBox, ok := cached.rowCols.Objects[0].(*fyne.Container); ok && len(padBox.Objects) > 0 {
-		timeOverride, _ = padBox.Objects[0].(*container.ThemeOverride)
+		timeLbl, _ = padBox.Objects[0].(*hoverCellLabel)
 	}
-	if timeOverride == nil {
-		t.Fatalf("expected time cell to contain *container.ThemeOverride, got %T", cached.rowCols.Objects[0])
+	if timeLbl == nil {
+		t.Fatalf("expected time cell to contain *hoverCellLabel directly without ThemeOverride, got %T", cached.rowCols.Objects[0])
 	}
-	if got := timeOverride.Theme.Size(theme.SizeNameText); got != 26 {
-		t.Errorf("expected 200%% timestamp theme text size 26, got %v", got)
+	if got := timeLbl.effectiveTextSize(); got != 26 {
+		t.Errorf("expected 200%% timestamp text size 26, got %v", got)
 	}
 
-	// [2] User cell should wrap linkUserTheme at 2.0x
-	var userOverride *container.ThemeOverride
+	// [2] User cell should render directly via hoverCellLabel at 2.0x (no ThemeOverride wrapper)
+	var userLbl *hoverCellLabel
 	if userBox, ok := cached.rowCols.Objects[2].(*fyne.Container); ok && len(userBox.Objects) > 0 {
-		userOverride, _ = userBox.Objects[0].(*container.ThemeOverride)
+		userLbl, _ = userBox.Objects[0].(*hoverCellLabel)
 	}
-	if userOverride == nil {
-		t.Fatalf("expected user cell to contain *container.ThemeOverride, got %T", cached.rowCols.Objects[2])
+	if userLbl == nil {
+		t.Fatalf("expected user cell to contain *hoverCellLabel directly without ThemeOverride, got %T", cached.rowCols.Objects[2])
 	}
 	wantUserSz := NewObsidianTheme().Size(theme.SizeNameText) * 2.0
-	if got := userOverride.Theme.Size(theme.SizeNameText); got != wantUserSz {
-		t.Errorf("expected 200%% linkUserTheme text size %v, got %v", wantUserSz, got)
+	if got := userLbl.effectiveTextSize(); got != wantUserSz {
+		t.Errorf("expected 200%% user cell text size %v, got %v", wantUserSz, got)
 	}
 
 	// [3] Message cell should use msgPillBodyLayout with scaled alert & translation pills (TextSize 25)
@@ -2346,5 +2348,192 @@ func TestLogsViewPresetInheritanceAndOverridesForLayout(t *testing.T) {
 	if lwOverride.view.effectiveScrollDirection() != config.ScrollDirectionUp || lwOverride.view.effectiveSummaryPosition() != config.SummaryPositionBottom {
 		t.Fatalf("expected applyLivePreset to apply up/bottom, got dir=%q sum=%q",
 			lwOverride.view.effectiveScrollDirection(), lwOverride.view.effectiveSummaryPosition())
+	}
+}
+
+func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("Test Log Colorization")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	style := ws.DefaultChatTTSOverlayStyle()
+	style.PlatformRowColors = true
+	style.PlatformBgTwitch = "#221144"
+	style.PlatformNameColors = true
+	style.UseUserNameColors = true
+	style.EventTypeColors = true
+	style.EventTintOpacity = 25
+	style.EventColorFollow = "#ff2266"
+	style.ShowUserAvatars = true
+	style.PlatformBadgeMode = "both"
+	cfg.WebSocket.OverlayStyleJSON = style.MarshalJSONString()
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	lv.SetAvatarCache(NewAvatarCache(t.TempDir(), nil))
+	w.SetContent(lv.listBox)
+	w.Resize(fyne.NewSize(1000, 600))
+
+	// Default synced mode inherits Chat Overlay style
+	if !cfg.Logging.EffectiveUseChatOverlayStyle() {
+		t.Fatal("expected EffectiveUseChatOverlayStyle() to default to true")
+	}
+
+	// Build Log Appearance card and verify initial synced state
+	card := lv.BuildLogAppearanceCard()
+	if card == nil || lv.logStyleEd == nil {
+		t.Fatal("expected BuildLogAppearanceCard to initialize logStyleEd")
+	}
+	lv.logStyleEd.syncSave = true
+	if !lv.logStyleEd.useChatOverlayCheck.Checked {
+		t.Fatal("expected useChatOverlayCheck to be checked by default")
+	}
+	if lv.logStyleEd.customBox.Visible() {
+		t.Fatal("expected customBox to be hidden while synced")
+	}
+
+	// Test row rendering across chat + all event categories, dark color lift, badges, and avatars
+	lv.mu.Lock()
+	lv.entries = []eventlog.Entry{
+		{ID: "chat-tw", CreatedAt: time.Now(), Platform: "twitch", Kind: "message", UserName: "darkuser", UserColor: "#000080", RawText: "Hello"},
+		{ID: "ev-follow", CreatedAt: time.Now(), Platform: "youtube", Kind: "follow", UserName: "follower1", RawText: "followed"},
+		{ID: "ev-gsub", CreatedAt: time.Now(), Platform: "twitch", Kind: "gift_sub", UserName: "gifter", RawText: "gifted sub"},
+		{ID: "ev-cheer", CreatedAt: time.Now(), Platform: "twitch", Kind: "cheer", UserName: "cheerer", RawText: "Cheer100"},
+		{ID: "ev-sc", CreatedAt: time.Now(), Platform: "youtube", Kind: "super_chat", UserName: "superfan", RawText: "$10"},
+		{ID: "ev-raid", CreatedAt: time.Now(), Platform: "kick", Kind: "raid", UserName: "raider", RawText: "raid"},
+		{ID: "ev-redeem", CreatedAt: time.Now(), Platform: "twitch", Kind: "redemption", UserName: "redeemer", RawText: "hydrate"},
+		{ID: "ev-streak", CreatedAt: time.Now(), Platform: "twitch", Kind: "watch_streak", UserName: "streaker", RawText: "5 streams"},
+		{ID: "ev-like", CreatedAt: time.Now(), Platform: "tiktok", Kind: "like", UserName: "liker", RawText: "liked"},
+		{ID: "ev-mod", CreatedAt: time.Now(), Platform: "twitch", Kind: "message", Outcome: eventlog.OutcomeHeldForReview, UserName: "held", RawText: "held msg"},
+	}
+	lv.totalCount = len(lv.entries)
+	lv.mu.Unlock()
+
+	lv.renderEntries()
+
+	lv.mu.Lock()
+	chatCached := lv.rowCache["chat-tw"]
+	followCached := lv.rowCache["ev-follow"]
+	gsubCached := lv.rowCache["ev-gsub"]
+	modCached := lv.rowCache["ev-mod"]
+	lv.mu.Unlock()
+
+	if chatCached == nil || followCached == nil || gsubCached == nil || modCached == nil {
+		t.Fatal("expected all test rows in rowCache")
+	}
+
+	// Platform background applied to chat-tw
+	wantTwitchBg, _ := parseHexColor("#221144")
+	if chatCached.rowBg.FillColor != wantTwitchBg {
+		t.Fatalf("expected twitch chat row bg %v, got %v", wantTwitchBg, chatCached.rowBg.FillColor)
+	}
+
+	// Dark user color lifted to readable luminance on dark background, rendered without per-row ThemeOverride
+	userLbl := unwrapHoverCellLabel(chatCached.rowCols.Objects[2])
+	if userLbl == nil {
+		t.Fatal("expected Objects[2] to unwrap to hoverCellLabel even with avatar enabled")
+	}
+	if _, hasOv := chatCached.rowCols.Objects[2].(*fyne.Container).Objects[0].(*container.ThemeOverride); hasOv {
+		t.Fatal("expected userCell Objects[0] NOT to wrap in *container.ThemeOverride")
+	}
+	if padBox, ok := chatCached.rowCols.Objects[0].(*fyne.Container); ok && len(padBox.Objects) > 0 {
+		if _, hasOv := padBox.Objects[0].(*container.ThemeOverride); hasOv {
+			t.Fatal("expected timeCell NOT to wrap in *container.ThemeOverride")
+		}
+	}
+	if _, hasOv := chatCached.rowCols.Objects[3].(*container.ThemeOverride); hasOv {
+		t.Fatal("expected msgCell NOT to wrap in *container.ThemeOverride")
+	}
+	liftedFg := color.NRGBAModel.Convert(userLbl.effectiveColor()).(color.NRGBA)
+	if relativeLuminance(liftedFg) < 0.21 {
+		t.Fatalf("expected dark UserColor #000080 to be lifted for readability, got %v (lum=%v)", liftedFg, relativeLuminance(liftedFg))
+	}
+
+	// Cached-row background tint regression: re-running renderEntries() must NOT overwrite follow/gsub/mod tint back to slate!
+	followBgBefore := followCached.rowBg.FillColor
+	gsubBgBefore := gsubCached.rowBg.FillColor
+	modBgBefore := modCached.rowBg.FillColor
+	if followBgBefore == colorObsidianSlate || gsubBgBefore == colorObsidianSlate || modBgBefore == colorObsidianSlate {
+		t.Fatalf("expected event rows to have tinted backgrounds, got follow=%v gsub=%v mod=%v", followBgBefore, gsubBgBefore, modBgBefore)
+	}
+	lv.renderEntries()
+	if followCached.rowBg.FillColor != followBgBefore {
+		t.Fatalf("cached follow row lost tint on re-render: got %v, want %v", followCached.rowBg.FillColor, followBgBefore)
+	}
+	if gsubCached.rowBg.FillColor != gsubBgBefore {
+		t.Fatalf("cached gift_sub row lost tint on re-render: got %v, want %v", gsubCached.rowBg.FillColor, gsubBgBefore)
+	}
+
+	// Column collapsing when Service is off and ShowStatusIcon is false
+	colsOff := computeLogTableColumnsWithOpts(1000, 1.0, logTableColumnOpts{serviceMode: "off", hideTTS: true})
+	if colsOff.serviceW != 0 || colsOff.ttsW != 0 {
+		t.Fatalf("expected serviceW=0 and ttsW=0 when off/hidden, got svc=%v tts=%v", colsOff.serviceW, colsOff.ttsW)
+	}
+
+	// Uncheck sync toggle -> seeds from active chat overlay style and lets desktop logs customize independently
+	lv.logStyleEd.useChatOverlayCheck.SetChecked(false)
+	if sess.Config().Logging.EffectiveUseChatOverlayStyle() {
+		t.Fatal("expected EffectiveUseChatOverlayStyle() to become false")
+	}
+	if !lv.logStyleEd.customBox.Visible() {
+		t.Fatal("expected customBox to be visible when un-synced")
+	}
+	if lv.logStyleEd.platBgTwitch.ColorHex() != "#221144" {
+		t.Fatalf("expected seeded platBgTwitch '#221144', got %q", lv.logStyleEd.platBgTwitch.ColorHex())
+	}
+
+	lv.logStyleEd.platformBadgeMode.SetSelected("Hidden")
+	lv.logStyleEd.showStatusIcon.SetChecked(false)
+	lv.ApplyLogStyle()
+
+	lv.mu.Lock()
+	chatAfterOff := lv.rowCache["chat-tw"]
+	lv.mu.Unlock()
+	if chatAfterOff == nil {
+		t.Fatal("expected chat-tw rebuilt after ApplyLogStyle")
+	}
+	if chatAfterOff.rowCols.Objects[1].Visible() {
+		t.Fatal("expected Service cell hidden when platformBadgeMode='off'")
+	}
+	if chatAfterOff.rowCols.Objects[4].Visible() {
+		t.Fatal("expected TTS Status cell hidden when showStatusIcon=false")
+	}
+
+	// Verify effectiveLogStyle / effectiveColumnOpts caching across repeated layout passes and ApplyLogStyle refresh
+	lv.mu.Lock()
+	if !lv.styleCached {
+		lv.mu.Unlock()
+		t.Fatal("expected styleCached=true after render")
+	}
+	lv.mu.Unlock()
+	chatAfterOff.rowLayout.Layout(chatAfterOff.rowCols.Objects, fyne.NewSize(960, 48))
+	_ = chatAfterOff.rowLayout.MinSize(chatAfterOff.rowCols.Objects)
+	if got := lv.effectiveColumnOpts(); got.serviceMode != "off" || !got.hideTTS {
+		t.Fatalf("expected cached column opts serviceMode='off' hideTTS=true, got %+v", got)
+	}
+
+	// Hidden tab defers rebuild via renderDirty until activated again
+	lv.SetTabActive(false)
+	lv.logStyleEd.platformBadgeMode.SetSelected(platformBadgeModeToLabel("tag"))
+	lv.ApplyLogStyle()
+	lv.mu.Lock()
+	dirtyWhenHidden := lv.renderDirty
+	cacheCleared := len(lv.rowCache) == 0
+	lv.mu.Unlock()
+	if !dirtyWhenHidden || !cacheCleared {
+		t.Fatalf("expected deferred renderDirty=true and cleared rowCache when inactive, got dirty=%v cleared=%v", dirtyWhenHidden, cacheCleared)
+	}
+	lv.SetTabActive(true)
+	lv.mu.Lock()
+	rebuilt := lv.rowCache["chat-tw"]
+	lv.mu.Unlock()
+	if rebuilt == nil || !rebuilt.rowCols.Objects[1].Visible() {
+		t.Fatal("expected rowCache rebuilt and Service cell visible after SetTabActive(true)")
 	}
 }

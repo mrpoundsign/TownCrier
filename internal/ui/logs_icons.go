@@ -773,17 +773,26 @@ func (w *hoverStatusPillWidget) Tapped(*fyne.PointEvent) {
 	}
 }
 
-// hoverCellLabel is a single-line truncated table cell label that displays a tooltip on mouse hover
-// without expanding its minimum width to the full un-truncated text length.
+// hoverCellLabel is a single-line truncated table cell label rendered directly via canvas.Text
+// (avoiding widget.Label/RichText and container.ThemeOverride cache clears) that displays a tooltip
+// on mouse hover without expanding its minimum width to the full un-truncated text length.
 // When onTap is non-nil, it displays a pointer cursor, underlines on hover, and executes onTap on click.
 type hoverCellLabel struct {
-	widget.Label
-	tooltip   string
-	onHover   func(obj fyne.CanvasObject, tip string, hovered bool)
-	onTap     func()
-	hovered   bool
-	baseStyle fyne.TextStyle
-	fullWidth bool
+	widget.BaseWidget
+	Text       string
+	TextStyle  fyne.TextStyle
+	Alignment  fyne.TextAlign
+	Wrapping   fyne.TextWrap
+	Truncation fyne.TextTruncation
+	tooltip    string
+	onHover    func(obj fyne.CanvasObject, tip string, hovered bool)
+	onTap      func()
+	hovered    bool
+	baseStyle  fyne.TextStyle
+	fullWidth  bool
+	textColor  color.Color
+	textSize   float32
+	innerPad   float32
 }
 
 var (
@@ -793,16 +802,174 @@ var (
 	_ fyne.Tappable      = (*hoverCellLabel)(nil)
 )
 
+func (l *hoverCellLabel) effectiveColor() color.Color {
+	if l != nil && l.textColor != nil {
+		return l.textColor
+	}
+	return colorChromeWhite
+}
+
+func (l *hoverCellLabel) effectiveTextSize() float32 {
+	if l != nil && l.textSize > 0 {
+		return l.textSize
+	}
+	return chatBaseTextSize()
+}
+
+func (l *hoverCellLabel) effectiveInnerPad() float32 {
+	if l != nil && l.innerPad > 0 {
+		return l.innerPad
+	}
+	return chatBaseInnerPadding()
+}
+
+func (l *hoverCellLabel) SetText(text string) {
+	if l == nil {
+		return
+	}
+	if l.Text == text {
+		return
+	}
+	l.Text = text
+	l.Refresh()
+}
+
+func (l *hoverCellLabel) SetTextColor(col color.Color) {
+	if l == nil {
+		return
+	}
+	l.textColor = col
+	l.Refresh()
+}
+
+func truncateSingleLineText(text string, maxW, textSz float32, style fyne.TextStyle) string {
+	if text == "" || maxW <= 0 {
+		return text
+	}
+	if fyne.MeasureText(text, textSz, style).Width <= maxW {
+		return text
+	}
+	const ellipsis = "…"
+	if fyne.MeasureText(ellipsis, textSz, style).Width > maxW {
+		return ""
+	}
+	runes := []rune(text)
+	lo, hi := 0, len(runes)
+	best := 0
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		if fyne.MeasureText(string(runes[:mid])+ellipsis, textSz, style).Width <= maxW {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return string(runes[:best]) + ellipsis
+}
+
+type hoverCellLabelRenderer struct {
+	l         *hoverCellLabel
+	txt       *canvas.Text
+	lastText  string
+	lastW     float32
+	lastSize  float32
+	lastStyle fyne.TextStyle
+	lastTrunc fyne.TextTruncation
+	lastShown string
+	lastLineH float32
+}
+
+func (l *hoverCellLabel) CreateRenderer() fyne.WidgetRenderer {
+	txt := canvas.NewText(l.Text, l.effectiveColor())
+	txt.TextSize = l.effectiveTextSize()
+	txt.TextStyle = l.TextStyle
+	txt.Alignment = l.Alignment
+	return &hoverCellLabelRenderer{
+		l:   l,
+		txt: txt,
+	}
+}
+
+func (r *hoverCellLabelRenderer) Destroy() {}
+
+func (r *hoverCellLabelRenderer) syncText(availW float32) float32 {
+	sz := r.l.effectiveTextSize()
+	style := r.l.TextStyle
+	trunc := r.l.Truncation
+	if r.lastText != r.l.Text || r.lastSize != sz || r.lastStyle != style || r.lastTrunc != trunc || math.Abs(float64(availW-r.lastW)) > 0.5 {
+		shown := r.l.Text
+		if trunc == fyne.TextTruncateEllipsis && availW > 0 {
+			shown = truncateSingleLineText(r.l.Text, availW, sz, style)
+		}
+		r.lastText = r.l.Text
+		r.lastSize = sz
+		r.lastStyle = style
+		r.lastTrunc = trunc
+		r.lastW = availW
+		r.lastShown = shown
+		if r.txt.Text != shown {
+			r.txt.Text = shown
+		}
+		if r.lastLineH <= 0 || r.lastSize != sz || r.lastStyle != style {
+			r.lastLineH = fyne.MeasureText("Ay", sz, style).Height
+		}
+	}
+	if r.lastLineH <= 0 {
+		r.lastLineH = fyne.MeasureText("Ay", sz, style).Height
+	}
+	r.txt.Color = r.l.effectiveColor()
+	r.txt.TextSize = sz
+	r.txt.TextStyle = style
+	r.txt.Alignment = r.l.Alignment
+	return r.lastLineH
+}
+
+func (r *hoverCellLabelRenderer) Layout(size fyne.Size) {
+	pad := r.l.effectiveInnerPad()
+	availW := max(size.Width-2*pad, 0)
+	lineH := r.syncText(availW)
+	y := pad
+	if r.l.Alignment == fyne.TextAlignCenter && size.Height > lineH {
+		y = (size.Height - lineH) / 2
+	}
+	r.txt.Move(fyne.NewPos(pad, y))
+	r.txt.Resize(fyne.NewSize(availW, max(lineH, size.Height-2*pad)))
+}
+
+func (r *hoverCellLabelRenderer) MinSize() fyne.Size {
+	return r.l.MinSize()
+}
+
+func (r *hoverCellLabelRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.txt}
+}
+
+func (r *hoverCellLabelRenderer) Refresh() {
+	pad := r.l.effectiveInnerPad()
+	availW := max(r.l.Size().Width-2*pad, 0)
+	r.lastW = -1
+	r.syncText(availW)
+	r.txt.Refresh()
+}
+
 func (v *LogsView) newHoverCellLabel(text, tooltip string, style fyne.TextStyle) *hoverCellLabel {
 	return v.newClickableHoverCellLabel(text, tooltip, style, nil)
 }
 
 func (v *LogsView) newClickableWrappedUserLabel(text, tooltip string, style fyne.TextStyle, onTap func()) *hoverCellLabel {
+	s := float32(1.0)
+	if v != nil {
+		s = v.chatScaleFactor()
+	}
 	l := &hoverCellLabel{
 		tooltip:   tooltip,
 		onHover:   v.showTooltipForObject,
 		onTap:     onTap,
 		baseStyle: style,
+		textColor: color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF},
+		textSize:  chatBaseTextSize() * s,
+		innerPad:  chatBaseInnerPadding() * chatPaddingScale(s),
 	}
 	l.Text = text
 	l.TextStyle = style
@@ -812,11 +979,18 @@ func (v *LogsView) newClickableWrappedUserLabel(text, tooltip string, style fyne
 	return l
 }
 
-// userBadgeCellLayout pins the username at x=0 across every row while positioning role/event badges
-// immediately after the username's rendered text width, wrapping badges onto a second line when tight.
+// userBadgeCellLayout pins the username (and optional circular avatar) at x=0 across every row
+// while positioning role/event badges immediately after the username's rendered text width,
+// wrapping badges onto a second line when tight.
+// Objects[0] is always the username label/ThemeOverride so test helpers and accessibility traversal remain stable.
 type userBadgeCellLayout struct {
-	scale     float32
-	lastWidth float32
+	scale          float32
+	lastWidth      float32
+	avatarObj      fyne.CanvasObject
+	cachedText     string
+	cachedStyle    fyne.TextStyle
+	cachedNaturalW float32
+	cachedLineH    float32
 }
 
 func (l *userBadgeCellLayout) measureLabelWidth(userLbl fyne.CanvasObject, s, innerPad, padS float32) float32 {
@@ -827,9 +1001,33 @@ func (l *userBadgeCellLayout) measureLabelWidth(userLbl fyne.CanvasObject, s, in
 		}
 	}
 	if hc != nil {
-		return fyne.MeasureText(hc.Text, chatBaseTextSize()*s, hc.TextStyle).Width + 2*innerPad + 2*padS
+		if l.cachedNaturalW > 0 && l.cachedText == hc.Text && l.cachedStyle == hc.TextStyle {
+			return l.cachedNaturalW
+		}
+		w := fyne.MeasureText(hc.Text, chatBaseTextSize()*s, hc.TextStyle).Width + 2*innerPad + 2*padS
+		l.cachedText = hc.Text
+		l.cachedStyle = hc.TextStyle
+		l.cachedNaturalW = w
+		return w
 	}
 	return userLbl.MinSize().Width
+}
+
+func (l *userBadgeCellLayout) measureLineH(s, innerPad float32) float32 {
+	if l.cachedLineH > 0 {
+		return l.cachedLineH
+	}
+	l.cachedLineH = fyne.MeasureText("Ay", chatBaseTextSize()*s, fyne.TextStyle{Bold: true}).Height + 2*innerPad
+	return l.cachedLineH
+}
+
+func (l *userBadgeCellLayout) findBadgeObject(objects []fyne.CanvasObject) fyne.CanvasObject {
+	for _, obj := range objects[1:] {
+		if obj != nil && obj != l.avatarObj && obj.Visible() {
+			return obj
+		}
+	}
+	return nil
 }
 
 func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
@@ -848,29 +1046,39 @@ func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size
 	gap := 6 * padS
 
 	userLbl := objects[0]
-	var badgeObj fyne.CanvasObject
+	badgeObj := l.findBadgeObject(objects)
 	var badgeSz fyne.Size
-	if len(objects) > 1 && objects[1] != nil && objects[1].Visible() {
-		badgeObj = objects[1]
+	if badgeObj != nil {
 		badgeSz = badgeObj.MinSize()
 	}
 
 	naturalW := l.measureLabelWidth(userLbl, s, innerPad, padS)
-	lineH := fyne.MeasureText("Ay", chatBaseTextSize()*s, fyne.TextStyle{Bold: true}).Height + 2*innerPad
+	lineH := l.measureLineH(s, innerPad)
+
+	xOffset := float32(0)
+	availW := size.Width
+	if l.avatarObj != nil && l.avatarObj.Visible() {
+		avSz := l.avatarObj.MinSize()
+		avY := max((lineH-avSz.Height)/2, 0)
+		l.avatarObj.Move(fyne.NewPos(0, avY))
+		l.avatarObj.Resize(avSz)
+		xOffset = avSz.Width + 5*padS
+		availW = max(size.Width-xOffset, 0)
+	}
 
 	if badgeObj == nil {
-		userLbl.Move(fyne.NewPos(0, 0))
-		userLbl.Resize(fyne.NewSize(min(naturalW, size.Width), size.Height))
+		userLbl.Move(fyne.NewPos(xOffset, 0))
+		userLbl.Resize(fyne.NewSize(min(naturalW, availW), size.Height))
 		return
 	}
 
-	remainForLbl := size.Width - badgeSz.Width - gap
+	remainForLbl := availW - badgeSz.Width - gap
 	if remainForLbl < min(naturalW, 96*padS) {
 		// Stack badges cleanly below the username so neither overlaps nor truncates to 2 chars.
-		lblW := min(naturalW, size.Width)
-		userLbl.Move(fyne.NewPos(0, 0))
+		lblW := min(naturalW, availW)
+		userLbl.Move(fyne.NewPos(xOffset, 0))
 		userLbl.Resize(fyne.NewSize(lblW, lineH))
-		badgeX := max(innerPad-2*padS, 0)
+		badgeX := xOffset + max(innerPad-2*padS, 0)
 		badgeY := lineH + 2*padS
 		badgeObj.Move(fyne.NewPos(badgeX, badgeY))
 		badgeObj.Resize(fyne.NewSize(min(badgeSz.Width, max(size.Width-badgeX, 0)), badgeSz.Height))
@@ -878,10 +1086,10 @@ func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size
 	}
 
 	lblW := min(naturalW, remainForLbl)
-	userLbl.Move(fyne.NewPos(0, 0))
+	userLbl.Move(fyne.NewPos(xOffset, 0))
 	userLbl.Resize(fyne.NewSize(lblW, size.Height))
 	badgeY := max((lineH-badgeSz.Height)/2, 0)
-	badgeX := max(lblW-innerPad+5*padS, 0)
+	badgeX := xOffset + max(lblW-innerPad+5*padS, 0)
 	if badgeX+badgeSz.Width > size.Width {
 		badgeX = max(size.Width-badgeSz.Width, 0)
 	}
@@ -906,11 +1114,17 @@ func (l *userBadgeCellLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 			h = max(h, ms.Height)
 		}
 	}
-	if len(objects) > 1 && objects[0] != nil && objects[1] != nil && objects[1].Visible() && l.lastWidth > 0 {
+	var avShift float32
+	if l.avatarObj != nil && l.avatarObj.Visible() {
+		avShift = l.avatarObj.MinSize().Width + 5*padS
+	}
+	badgeObj := l.findBadgeObject(objects)
+	if len(objects) > 0 && objects[0] != nil && badgeObj != nil && l.lastWidth > 0 {
+		availW := max(l.lastWidth-avShift, 0)
 		naturalW := l.measureLabelWidth(objects[0], s, innerPad, padS)
-		badgeSz := objects[1].MinSize()
-		if l.lastWidth-badgeSz.Width-gap < min(naturalW, 96*padS) {
-			lineH := fyne.MeasureText("Ay", chatBaseTextSize()*s, fyne.TextStyle{Bold: true}).Height + 2*innerPad
+		badgeSz := badgeObj.MinSize()
+		if availW-badgeSz.Width-gap < min(naturalW, 96*padS) {
+			lineH := l.measureLineH(s, innerPad)
 			h = max(h, lineH+2*padS+badgeSz.Height)
 		}
 	}
@@ -918,11 +1132,18 @@ func (l *userBadgeCellLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 }
 
 func (v *LogsView) newClickableHoverCellLabel(text, tooltip string, style fyne.TextStyle, onTap func()) *hoverCellLabel {
+	s := float32(1.0)
+	if v != nil {
+		s = v.chatScaleFactor()
+	}
 	l := &hoverCellLabel{
 		tooltip:   tooltip,
 		onHover:   v.showTooltipForObject,
 		onTap:     onTap,
 		baseStyle: style,
+		textColor: colorChromeWhite,
+		textSize:  chatBaseTextSize() * s,
+		innerPad:  chatBaseInnerPadding() * chatPaddingScale(s),
 	}
 	l.Text = text
 	l.TextStyle = style
@@ -932,11 +1153,18 @@ func (v *LogsView) newClickableHoverCellLabel(text, tooltip string, style fyne.T
 }
 
 func (v *LogsView) newTimeCellLabel(text, tooltip string) *hoverCellLabel {
+	s := float32(1.0)
+	if v != nil {
+		s = v.chatScaleFactor()
+	}
 	l := &hoverCellLabel{
 		tooltip:   tooltip,
 		onHover:   v.showTooltipForObject,
 		baseStyle: fyne.TextStyle{Monospace: true},
 		fullWidth: true,
+		textColor: color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF},
+		textSize:  13 * s,
+		innerPad:  4 * chatPaddingScale(s),
 	}
 	l.Text = text
 	l.TextStyle = l.baseStyle
@@ -946,11 +1174,19 @@ func (v *LogsView) newTimeCellLabel(text, tooltip string) *hoverCellLabel {
 }
 
 func (l *hoverCellLabel) MinSize() fyne.Size {
-	ms := l.Label.MinSize()
-	if l.fullWidth {
-		return ms
+	l.ExtendBaseWidget(l)
+	pad := l.effectiveInnerPad()
+	sz := l.effectiveTextSize()
+	sample := l.Text
+	if sample == "" {
+		sample = "Ay"
 	}
-	return fyne.NewSize(24, ms.Height)
+	ms := fyne.MeasureText(sample, sz, l.TextStyle)
+	h := ms.Height + 2*pad
+	if l.fullWidth {
+		return fyne.NewSize(ms.Width+2*pad, h)
+	}
+	return fyne.NewSize(24, h)
 }
 
 func (l *hoverCellLabel) Cursor() desktop.Cursor {
@@ -1042,15 +1278,70 @@ func wrapLongTokensForWidth(text string, maxW, fontSize float32, style fyne.Text
 	return strings.Join(lines, "\n")
 }
 
-// wrappedCellLabel is a multi-line word-wrapping table cell label whose MinSize width is clamped
+func wrapLinesForWidth(text string, availW, textSz float32, style fyne.TextStyle) []string {
+	if text == "" {
+		return []string{""}
+	}
+	if availW <= 20 {
+		return strings.Split(text, "\n")
+	}
+	if !strings.Contains(text, "\n") && fyne.MeasureText(text, textSz, style).Width <= availW {
+		return []string{text}
+	}
+	safeText := wrapLongTokensForWidth(text, availW, textSz, style)
+	paras := strings.Split(safeText, "\n")
+	lines := make([]string, 0, len(paras))
+	for _, para := range paras {
+		if para == "" || fyne.MeasureText(para, textSz, style).Width <= availW {
+			lines = append(lines, para)
+			continue
+		}
+		words := strings.Split(para, " ")
+		cur := ""
+		for _, w := range words {
+			if cur == "" {
+				cur = w
+				continue
+			}
+			cand := cur + " " + w
+			if fyne.MeasureText(cand, textSz, style).Width <= availW {
+				cur = cand
+			} else {
+				lines = append(lines, cur)
+				cur = w
+			}
+		}
+		if cur != "" {
+			lines = append(lines, cur)
+		}
+	}
+	if len(lines) == 0 {
+		return []string{""}
+	}
+	return lines
+}
+
+// wrappedCellLabel is a multi-line word-wrapping table cell label rendered directly via canvas.Text
+// (avoiding widget.Label/RichText and container.ThemeOverride cache clears) whose MinSize width is clamped
 // so long messages wrap vertically inside their column instead of expanding the window horizontally.
 type wrappedCellLabel struct {
-	widget.Label
-	tooltip   string
-	onHover   func(obj fyne.CanvasObject, tip string, hovered bool)
-	rawText   string
-	scale     float32
-	lastWrapW float32
+	widget.BaseWidget
+	Text        string
+	TextStyle   fyne.TextStyle
+	Wrapping    fyne.TextWrap
+	tooltip     string
+	onHover     func(obj fyne.CanvasObject, tip string, hovered bool)
+	rawText     string
+	scale       float32
+	lastWrapW   float32
+	textColor   color.Color
+	cachedAvail float32
+	cachedRaw   string
+	cachedStyle fyne.TextStyle
+	cachedScale float32
+	cachedLines []string
+	cachedLineH float32
+	cachedMinH  float32
 }
 
 var (
@@ -1067,9 +1358,10 @@ func newScaledWrappedCellLabel(text, tooltip string, style fyne.TextStyle, scale
 		scale = 1.0
 	}
 	l := &wrappedCellLabel{
-		tooltip: tooltip,
-		rawText: text,
-		scale:   scale,
+		tooltip:   tooltip,
+		rawText:   text,
+		scale:     scale,
+		textColor: colorChromeWhite,
 	}
 	l.Text = text
 	l.TextStyle = style
@@ -1079,33 +1371,85 @@ func newScaledWrappedCellLabel(text, tooltip string, style fyne.TextStyle, scale
 }
 
 func (v *LogsView) newWrappedCellLabel(text, tooltip string, style fyne.TextStyle) *wrappedCellLabel {
-	l := newScaledWrappedCellLabel(text, tooltip, style, v.chatScaleFactor())
+	s := float32(1.0)
+	if v != nil {
+		s = v.chatScaleFactor()
+	}
+	l := newScaledWrappedCellLabel(text, tooltip, style, s)
 	l.onHover = v.showTooltipForObject
 	return l
 }
 
+func (l *wrappedCellLabel) effectiveColor() color.Color {
+	if l != nil && l.textColor != nil {
+		return l.textColor
+	}
+	return colorChromeWhite
+}
+
+func (l *wrappedCellLabel) effectiveScale() float32 {
+	if l != nil && l.scale > 0 {
+		return l.scale
+	}
+	return 1.0
+}
+
 func (l *wrappedCellLabel) SetText(text string) {
-	l.rawText = text
-	if l.lastWrapW > 0 {
-		l.applyWrappedText(l.lastWrapW)
+	if l == nil {
 		return
 	}
-	l.Label.SetText(text)
+	if l.rawText == text && l.cachedLines != nil {
+		return
+	}
+	l.rawText = text
+	l.Text = text
+	l.cachedLines = nil
+	if l.lastWrapW > 0 {
+		l.applyWrappedText(l.lastWrapW)
+	}
+	l.Refresh()
+}
+
+func (l *wrappedCellLabel) SetTextColor(col color.Color) {
+	if l == nil {
+		return
+	}
+	l.textColor = col
+	l.Refresh()
+}
+
+func (l *wrappedCellLabel) ensureLines(availW float32) ([]string, float32, float32, float32) {
+	s := l.effectiveScale()
+	padS := chatPaddingScale(s)
+	innerPad := chatBaseInnerPadding() * padS
+	textSz := chatBaseTextSize() * s
+
+	if l.cachedLines != nil && l.cachedRaw == l.rawText && l.cachedStyle == l.TextStyle && l.cachedScale == s && math.Abs(float64(availW-l.cachedAvail)) <= 0.5 {
+		return l.cachedLines, l.cachedLineH, innerPad, l.cachedMinH
+	}
+
+	lineH := fyne.MeasureText("Ay", textSz, l.TextStyle).Height
+	lines := wrapLinesForWidth(l.rawText, availW, textSz, l.TextStyle)
+	l.Text = strings.Join(lines, "\n")
+
+	lineGap := 4 * padS
+	nLines := max(len(lines), 1)
+	minH := float32(nLines)*lineH + float32(nLines-1)*lineGap + 2*innerPad
+
+	l.cachedLines = lines
+	l.cachedRaw = l.rawText
+	l.cachedStyle = l.TextStyle
+	l.cachedScale = s
+	l.cachedAvail = availW
+	l.cachedLineH = lineH
+	l.cachedMinH = minH
+	return lines, lineH, innerPad, minH
 }
 
 func (l *wrappedCellLabel) applyWrappedText(width float32) {
-	s := l.scale
-	if s <= 0 {
-		s = 1.0
-	}
+	s := l.effectiveScale()
 	availW := width - 2*chatBaseInnerPadding()*chatPaddingScale(s) - 2
-	if availW <= 20 {
-		return
-	}
-	wrapped := wrapLongTokensForWidth(l.rawText, availW, chatBaseTextSize()*s, l.TextStyle)
-	if wrapped != l.Text {
-		l.Label.SetText(wrapped)
-	}
+	l.ensureLines(availW)
 }
 
 func (l *wrappedCellLabel) Resize(size fyne.Size) {
@@ -1113,12 +1457,94 @@ func (l *wrappedCellLabel) Resize(size fyne.Size) {
 		l.lastWrapW = size.Width
 		l.applyWrappedText(size.Width)
 	}
-	l.Label.Resize(size)
+	l.BaseWidget.Resize(size)
 }
 
 func (l *wrappedCellLabel) MinSize() fyne.Size {
-	ms := l.Label.MinSize()
-	return fyne.NewSize(80, ms.Height)
+	l.ExtendBaseWidget(l)
+	availW := float32(0)
+	if l.lastWrapW > 0 {
+		availW = l.lastWrapW - 2*chatBaseInnerPadding()*chatPaddingScale(l.effectiveScale()) - 2
+	}
+	_, _, _, minH := l.ensureLines(availW)
+	return fyne.NewSize(80, minH)
+}
+
+type wrappedCellLabelRenderer struct {
+	l     *wrappedCellLabel
+	texts []*canvas.Text
+	objs  []fyne.CanvasObject
+}
+
+func (l *wrappedCellLabel) CreateRenderer() fyne.WidgetRenderer {
+	r := &wrappedCellLabelRenderer{l: l}
+	r.syncObjects()
+	return r
+}
+
+func (r *wrappedCellLabelRenderer) syncObjects() ([]string, float32, float32) {
+	availW := float32(0)
+	if r.l.lastWrapW > 0 {
+		availW = r.l.lastWrapW - 2*chatBaseInnerPadding()*chatPaddingScale(r.l.effectiveScale()) - 2
+	} else if r.l.Size().Width > 0 {
+		availW = r.l.Size().Width - 2*chatBaseInnerPadding()*chatPaddingScale(r.l.effectiveScale()) - 2
+	}
+	lines, lineH, innerPad, _ := r.l.ensureLines(availW)
+	s := r.l.effectiveScale()
+	textSz := chatBaseTextSize() * s
+	col := r.l.effectiveColor()
+	style := r.l.TextStyle
+
+	for len(r.texts) < len(lines) {
+		t := canvas.NewText("", col)
+		r.texts = append(r.texts, t)
+		r.objs = append(r.objs, t)
+	}
+	for i, line := range lines {
+		t := r.texts[i]
+		t.Text = line
+		t.Color = col
+		t.TextSize = textSz
+		t.TextStyle = style
+		t.Show()
+	}
+	for i := len(lines); i < len(r.texts); i++ {
+		r.texts[i].Text = ""
+		r.texts[i].Hide()
+	}
+	return lines, lineH, innerPad
+}
+
+func (r *wrappedCellLabelRenderer) Destroy() {}
+
+func (r *wrappedCellLabelRenderer) Layout(size fyne.Size) {
+	lines, lineH, innerPad := r.syncObjects()
+	s := r.l.effectiveScale()
+	lineStep := lineH + 4*chatPaddingScale(s)
+	w := max(size.Width-2*innerPad, 0)
+	for i := range lines {
+		t := r.texts[i]
+		t.Move(fyne.NewPos(innerPad, innerPad+float32(i)*lineStep))
+		t.Resize(fyne.NewSize(w, lineH))
+	}
+}
+
+func (r *wrappedCellLabelRenderer) MinSize() fyne.Size {
+	return r.l.MinSize()
+}
+
+func (r *wrappedCellLabelRenderer) Objects() []fyne.CanvasObject {
+	return r.objs
+}
+
+func (r *wrappedCellLabelRenderer) Refresh() {
+	r.syncObjects()
+	r.Layout(r.l.Size())
+	for _, t := range r.texts {
+		if t.Visible() {
+			t.Refresh()
+		}
+	}
 }
 
 func (l *wrappedCellLabel) MouseIn(*desktop.MouseEvent) {
@@ -1135,17 +1561,26 @@ func (l *wrappedCellLabel) MouseOut() {
 	}
 }
 
+// logTableColumnOpts configures optional column modes (Service badge mode and TTS Status visibility).
+type logTableColumnOpts struct {
+	serviceMode string
+	hideTTS     bool
+}
+
 // logTableLayout aligns the 5 columns of the Event Logs table across the sticky header and all rows:
 // [0] Time | [1] Service | [2] User & Tags | [3] Message (flex) | [4] TTS Status
 type logTableLayout struct {
 	getWidth        func() float32
 	getScale        func() float32
+	getOpts         func() logTableColumnOpts
 	isHeader        bool
 	lastLayout      fyne.Size
 	lastLayoutScale float32
+	lastLayoutOpts  logTableColumnOpts
 	lastObjects     [5]fyne.CanvasObject
 	cachedMin       fyne.Size
 	cachedMinScale  float32
+	cachedMinOpts   logTableColumnOpts
 	cachedTotalW    float32
 	cachedMsgW      float32
 }
@@ -1172,6 +1607,10 @@ const (
 )
 
 func computeLogTableColumns(totalWidth, scale float32) logTableColumns {
+	return computeLogTableColumnsWithOpts(totalWidth, scale, logTableColumnOpts{serviceMode: "icon"})
+}
+
+func computeLogTableColumnsWithOpts(totalWidth, scale float32, opts logTableColumnOpts) logTableColumns {
 	if scale <= 0 {
 		scale = 1.0
 	}
@@ -1186,8 +1625,22 @@ func computeLogTableColumns(totalWidth, scale float32) logTableColumns {
 	timeW := 64*scale + 10*padS
 	timeFloor := min(timeW, 60*scale+12*padS)
 
-	svcW := min(colWidthService*scale, 20*chatIconScale(scale)+48*padS)
-	svcFloor := min(svcW, max(20*chatIconScale(scale)+16, 68))
+	var svcW, svcFloor float32
+	svcMode := strings.ToLower(strings.TrimSpace(opts.serviceMode))
+	switch svcMode {
+	case "off":
+		svcW = 0
+		svcFloor = 0
+	case "tag":
+		svcW = 76 * scale
+		svcFloor = min(svcW, 64*padS)
+	case "both":
+		svcW = 104 * scale
+		svcFloor = min(svcW, 84*padS)
+	default: // "icon"
+		svcW = min(colWidthService*scale, 20*chatIconScale(scale)+48*padS)
+		svcFloor = min(svcW, max(20*chatIconScale(scale)+16, 68))
+	}
 
 	rawUser := colWidthUser * scale
 	if totalWidth < 1000*scale {
@@ -1197,8 +1650,19 @@ func computeLogTableColumns(totalWidth, scale float32) logTableColumns {
 	userW := min(rawUser, userCap)
 	userFloor := min(userW, max(totalWidth*0.21, 104))
 
-	ttsW := min(colWidthTTSStatus*scale, 76*scale+28*padS)
-	ttsFloor := min(ttsW, 56*scale+24*padS)
+	var ttsW, ttsFloor float32
+	if !opts.hideTTS {
+		ttsW = min(colWidthTTSStatus*scale, 76*scale+28*padS)
+		ttsFloor = min(ttsW, 56*scale+24*padS)
+	}
+
+	numGaps := 2
+	if svcW > 0 {
+		numGaps++
+	}
+	if ttsW > 0 {
+		numGaps++
+	}
 
 	minMsgW := min(max(totalWidth*0.24, 160), 320)
 	if totalWidth < 500 {
@@ -1207,7 +1671,7 @@ func computeLogTableColumns(totalWidth, scale float32) logTableColumns {
 	availFixed := max(totalWidth-minMsgW, 80)
 
 	fixedSum := func() float32 {
-		return timeW + svcW + userW + ttsW + 4*gap + rightPad
+		return timeW + svcW + userW + ttsW + float32(numGaps)*gap + rightPad
 	}
 
 	shrinkPair := func(a *float32, aFloor float32, b *float32, bFloor float32, excess float32) float32 {
@@ -1225,22 +1689,30 @@ func computeLogTableColumns(totalWidth, scale float32) logTableColumns {
 
 	if excess := fixedSum() - availFixed; excess > 0 {
 		// Stage A1: shrink horizontal gutters toward 4px floor.
-		gapTotal := 4 * gap
-		gapFloorTotal := float32(4 * 4)
+		gapTotal := float32(numGaps) * gap
+		gapFloorTotal := float32(numGaps * 4)
 		excess = shrinkPair(&gapTotal, gapFloorTotal, &rightPad, 4, excess)
-		gap = gapTotal / 4
+		gap = gapTotal / float32(numGaps)
 		// Stage A2: shrink User and Service columns toward their floors.
 		if excess > 0 {
-			excess = shrinkPair(&userW, userFloor, &svcW, svcFloor, excess)
+			if svcW > 0 {
+				excess = shrinkPair(&userW, userFloor, &svcW, svcFloor, excess)
+			} else {
+				excess = shrinkPair(&userW, userFloor, &userW, userFloor, excess)
+			}
 		}
 		// Stage B: shrink TTS Status and Time columns toward their floors.
 		if excess > 0 {
-			excess = shrinkPair(&ttsW, ttsFloor, &timeW, timeFloor, excess)
+			if ttsW > 0 {
+				excess = shrinkPair(&ttsW, ttsFloor, &timeW, timeFloor, excess)
+			} else {
+				excess = shrinkPair(&timeW, timeFloor, &timeW, timeFloor, excess)
+			}
 		}
 		// Stage C: tiny-viewport guarantee so rows never overflow horizontally.
 		if excess > 0 {
 			colSum := timeW + svcW + userW + ttsW
-			availCols := max(availFixed-4*gap-rightPad, 40)
+			availCols := max(availFixed-float32(numGaps)*gap-rightPad, 40)
 			if colSum > availCols && colSum > 0 {
 				ratio := availCols / colSum
 				timeW *= ratio
@@ -1268,8 +1740,10 @@ func (l *logTableLayout) Invalidate() {
 	l.cachedTotalW = 0
 	l.cachedMin = fyne.Size{}
 	l.cachedMinScale = 0
+	l.cachedMinOpts = logTableColumnOpts{}
 	l.lastLayout = fyne.Size{}
 	l.lastLayoutScale = 0
+	l.lastLayoutOpts = logTableColumnOpts{}
 	l.lastObjects = [5]fyne.CanvasObject{}
 }
 
@@ -1282,21 +1756,34 @@ func (l *logTableLayout) effectiveScale() float32 {
 	return 1.0
 }
 
+func (l *logTableLayout) effectiveOpts() logTableColumnOpts {
+	if l.getOpts != nil {
+		o := l.getOpts()
+		if o.serviceMode == "" {
+			o.serviceMode = "icon"
+		}
+		return o
+	}
+	return logTableColumnOpts{serviceMode: "icon"}
+}
+
 func (l *logTableLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 	if len(objects) < 5 {
 		return
 	}
 
 	s := l.effectiveScale()
+	opts := l.effectiveOpts()
 	objs := [5]fyne.CanvasObject{objects[0], objects[1], objects[2], objects[3], objects[4]}
-	if l.lastLayout == size && l.lastLayoutScale == s && l.lastObjects == objs {
+	if l.lastLayout == size && l.lastLayoutScale == s && l.lastLayoutOpts == opts && l.lastObjects == objs {
 		return
 	}
 	l.lastLayout = size
 	l.lastLayoutScale = s
+	l.lastLayoutOpts = opts
 	l.lastObjects = objs
 
-	cols := computeLogTableColumns(size.Width, s)
+	cols := computeLogTableColumnsWithOpts(size.Width, s, opts)
 	widths := [5]float32{
 		cols.timeW,
 		cols.serviceW,
@@ -1309,6 +1796,23 @@ func (l *logTableLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 	for i := range 5 {
 		obj := objects[i]
 		w := widths[i]
+		if w <= 0 {
+			if obj.Visible() {
+				obj.Hide()
+			}
+			pos := fyne.NewPos(x, 0)
+			if obj.Position() != pos {
+				obj.Move(pos)
+			}
+			targetSz := fyne.NewSize(0, size.Height)
+			if obj.Size() != targetSz {
+				obj.Resize(targetSz)
+			}
+			continue
+		}
+		if !obj.Visible() {
+			obj.Show()
+		}
 		pos := fyne.NewPos(x, 0)
 		if obj.Position() != pos {
 			obj.Move(pos)
@@ -1323,6 +1827,7 @@ func (l *logTableLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 
 func (l *logTableLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 	s := l.effectiveScale()
+	opts := l.effectiveOpts()
 	var totalW float32
 	if l.getWidth != nil {
 		totalW = l.getWidth()
@@ -1330,9 +1835,9 @@ func (l *logTableLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 	if totalW <= 0 {
 		totalW = l.lastLayout.Width
 	}
-	cols := computeLogTableColumns(totalW, s)
+	cols := computeLogTableColumnsWithOpts(totalW, s, opts)
 
-	if l.cachedMsgW == cols.msgW && l.cachedTotalW == totalW && l.cachedMinScale == s && l.cachedMin.Height > 0 {
+	if l.cachedMsgW == cols.msgW && l.cachedTotalW == totalW && l.cachedMinScale == s && l.cachedMinOpts == opts && l.cachedMin.Height > 0 {
 		return l.cachedMin
 	}
 
@@ -1354,18 +1859,20 @@ func (l *logTableLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 		minHScale = min(s, 1.0)
 	}
 	maxH := rowMinHeight * minHScale
-	for _, obj := range objects {
-		if obj != nil {
-			ms := obj.MinSize()
-			if ms.Height > maxH {
-				maxH = ms.Height
-			}
+	for i, obj := range objects {
+		if obj == nil || i == 1 && cols.serviceW <= 0 || i == 4 && cols.ttsW <= 0 {
+			continue
+		}
+		ms := obj.MinSize()
+		if ms.Height > maxH {
+			maxH = ms.Height
 		}
 	}
 	minW := float32(480)
 	l.cachedMsgW = cols.msgW
 	l.cachedTotalW = totalW
 	l.cachedMinScale = s
+	l.cachedMinOpts = opts
 	l.cachedMin = fyne.NewSize(minW, maxH)
 	return l.cachedMin
 }

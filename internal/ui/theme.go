@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"image/color"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -371,21 +372,77 @@ func (t *subtleTextTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVari
 	return t.ObsidianTheme.Color(name, variant)
 }
 
-// linkUserTheme renders clickable chatter handles in soft Electric Sky (#BAE6FD) so interactive
-// moderation targets read as links without neon glare against Obsidian Slate rows.
+// linkUserTheme renders clickable chatter handles with a configurable foreground color
+// (defaulting to soft Electric Sky #BAE6FD) without neon glare against Obsidian Slate rows.
 type linkUserTheme struct {
 	ScaledChatTheme
+	fg color.Color
 }
 
 func newLinkUserTheme(scale float32) *linkUserTheme {
-	return &linkUserTheme{ScaledChatTheme: *NewScaledChatTheme(scale)}
+	return newColoredUserTheme(scale, color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF})
+}
+
+func newColoredUserTheme(scale float32, fg color.Color) *linkUserTheme {
+	if fg == nil {
+		fg = color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF}
+	}
+	return &linkUserTheme{
+		ScaledChatTheme: *NewScaledChatTheme(scale),
+		fg:              fg,
+	}
 }
 
 func (t *linkUserTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
-	if name == theme.ColorNameForeground {
-		return color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF}
+	if name == theme.ColorNameForeground && t.fg != nil {
+		return t.fg
 	}
 	return t.ScaledChatTheme.Color(name, variant)
+}
+
+func srgbChannelLinear(v uint8) float64 {
+	c := float64(v) / 255.0
+	if c <= 0.04045 {
+		return c / 12.92
+	}
+	return math.Pow((c+0.055)/1.055, 2.4)
+}
+
+func relativeLuminance(c color.NRGBA) float64 {
+	return 0.2126*srgbChannelLinear(c.R) + 0.7152*srgbChannelLinear(c.G) + 0.0722*srgbChannelLinear(c.B)
+}
+
+// blendNRGBA linearly blends alpha (0..1) of accent over base, returning an opaque color.NRGBA.
+func blendNRGBA(base, accent color.NRGBA, alpha float64) color.NRGBA {
+	if alpha <= 0 {
+		base.A = 0xFF
+		return base
+	}
+	if alpha >= 1 {
+		accent.A = 0xFF
+		return accent
+	}
+	return color.NRGBA{
+		R: uint8(max(0, min(255, int(math.Round(float64(base.R)*(1-alpha)+float64(accent.R)*alpha))))),
+		G: uint8(max(0, min(255, int(math.Round(float64(base.G)*(1-alpha)+float64(accent.G)*alpha))))),
+		B: uint8(max(0, min(255, int(math.Round(float64(base.B)*(1-alpha)+float64(accent.B)*alpha))))),
+		A: 0xFF,
+	}
+}
+
+// ensureReadableOnDark lifts overly dark colors toward Chrome White so usernames and pill text stay legible on Obsidian Slate.
+func ensureReadableOnDark(c color.NRGBA) color.NRGBA {
+	c.A = 0xFF
+	if relativeLuminance(c) >= 0.22 {
+		return c
+	}
+	for step := 1; step <= 12; step++ {
+		lifted := blendNRGBA(c, colorChromeWhite, float64(step)/12.0)
+		if relativeLuminance(lifted) >= 0.22 {
+			return lifted
+		}
+	}
+	return colorChromeWhite
 }
 
 // timeMutedTheme renders secondary metadata timestamps quietly behind usernames and messages.

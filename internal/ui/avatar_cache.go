@@ -1,0 +1,611 @@
+package ui
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"image"
+	"image/color"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/widget"
+	xdraw "golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
+)
+
+const (
+	avatarRenderSize     = 48
+	avatarMaxMemoryItems = 512
+	avatarMaxBodyBytes   = 512 * 1024
+	avatarFailCooldown   = 5 * time.Minute
+)
+
+var (
+	defaultAvatarCacheOnce sync.Once
+	defaultAvatarCacheInst *AvatarCache
+
+	avatarFallbackPalette = []color.NRGBA{
+		{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF},
+		{R: 0x91, G: 0x46, B: 0xFF, A: 0xFF},
+		{R: 0xF4, G: 0x3F, B: 0x5E, A: 0xFF},
+		{R: 0x10, G: 0xB9, B: 0x81, A: 0xFF},
+		{R: 0xF5, G: 0x9E, B: 0x0B, A: 0xFF},
+		{R: 0xEC, G: 0x48, B: 0x99, A: 0xFF},
+		{R: 0x63, G: 0x66, B: 0xF1, A: 0xFF},
+		{R: 0x14, G: 0xB8, B: 0xA6, A: 0xFF},
+	}
+
+	avatarGlyph5x7 = map[rune][7]uint8{
+		'A': {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+		'B': {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E},
+		'C': {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E},
+		'D': {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C},
+		'E': {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F},
+		'F': {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10},
+		'G': {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F},
+		'H': {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+		'I': {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E},
+		'J': {0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C},
+		'K': {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11},
+		'L': {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F},
+		'M': {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11},
+		'N': {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11},
+		'O': {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
+		'P': {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10},
+		'Q': {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D},
+		'R': {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11},
+		'S': {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E},
+		'T': {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04},
+		'U': {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
+		'V': {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04},
+		'W': {0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A},
+		'X': {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11},
+		'Y': {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04},
+		'Z': {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F},
+		'0': {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},
+		'1': {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
+		'2': {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F},
+		'3': {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E},
+		'4': {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},
+		'5': {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+		'6': {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E},
+		'7': {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+		'8': {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
+		'9': {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},
+		'?': {0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04},
+	}
+)
+
+// DefaultAvatarCache returns the process-wide shared circular avatar cache.
+func DefaultAvatarCache() *AvatarCache {
+	defaultAvatarCacheOnce.Do(func() {
+		cacheDir := ""
+		if base, err := os.UserCacheDir(); err == nil && base != "" {
+			cacheDir = filepath.Join(base, "com.github.mrpoundsign.towncrier", "avatars")
+		}
+		defaultAvatarCacheInst = NewAvatarCache(cacheDir, nil)
+	})
+	return defaultAvatarCacheInst
+}
+
+// AvatarCache caches circular-cropped user avatars in memory (LRU) and on disk,
+// providing instant deterministic circular monogram fallbacks while fetching remote images asynchronously.
+type AvatarCache struct {
+	mu              sync.Mutex
+	cacheDir        string
+	httpClient      *http.Client
+	isDefaultClient bool
+	mem             map[string]fyne.Resource
+	lastUsed        map[string]uint64
+	accessSeq       uint64
+	monograms       map[string]fyne.Resource
+	inFlight        map[string][]func(fyne.Resource)
+	failedAt        map[string]time.Time
+	diskMissed      map[string]bool
+	sem             chan struct{}
+}
+
+// NewAvatarCache constructs an AvatarCache writing PNG files under cacheDir (if non-empty).
+func NewAvatarCache(cacheDir string, client *http.Client) *AvatarCache {
+	isDefault := client == nil
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	if cacheDir != "" {
+		_ = os.MkdirAll(cacheDir, 0o755)
+	}
+	return &AvatarCache{
+		cacheDir:        cacheDir,
+		httpClient:      client,
+		isDefaultClient: isDefault,
+		mem:             make(map[string]fyne.Resource),
+		lastUsed:        make(map[string]uint64),
+		monograms:       make(map[string]fyne.Resource),
+		inFlight:        make(map[string][]func(fyne.Resource)),
+		failedAt:        make(map[string]time.Time),
+		diskMissed:      make(map[string]bool),
+		sem:             make(chan struct{}, 4),
+	}
+}
+
+func avatarCacheStem(key string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(key))))
+	return hex.EncodeToString(sum[:16])
+}
+
+func (c *AvatarCache) storeMemLocked(stem string, res fyne.Resource) {
+	if res == nil {
+		return
+	}
+	c.mem[stem] = res
+	c.accessSeq++
+	c.lastUsed[stem] = c.accessSeq
+	for len(c.mem) > avatarMaxMemoryItems {
+		var oldestStem string
+		var oldestSeq uint64
+		for k, seq := range c.lastUsed {
+			if k == stem {
+				continue
+			}
+			if oldestStem == "" || seq < oldestSeq {
+				oldestStem = k
+				oldestSeq = seq
+			}
+		}
+		if oldestStem == "" {
+			break
+		}
+		delete(c.mem, oldestStem)
+		delete(c.lastUsed, oldestStem)
+	}
+}
+
+func avatarPaletteColor(name string) color.NRGBA {
+	str := strings.TrimSpace(name)
+	if str == "" {
+		str = "C"
+	}
+	var h int32
+	for _, r := range str {
+		h = (h<<5 - h) + r
+	}
+	if h < 0 {
+		h = -h
+	}
+	return avatarFallbackPalette[int(h)%len(avatarFallbackPalette)]
+}
+
+func extractAvatarInitial(name string) rune {
+	for _, r := range strings.TrimSpace(name) {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return unicode.ToUpper(r)
+		}
+	}
+	return '?'
+}
+
+func avatarPlatformBorder(platform string) color.NRGBA {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "twitch":
+		return color.NRGBA{R: 0x91, G: 0x46, B: 0xFF, A: 0xFF}
+	case "youtube":
+		return color.NRGBA{R: 0xFF, G: 0x20, B: 0x20, A: 0xFF}
+	case "kick":
+		return color.NRGBA{R: 0x53, G: 0xFC, B: 0x18, A: 0xFF}
+	case "tiktok":
+		return color.NRGBA{R: 0x25, G: 0xF4, B: 0xEE, A: 0xFF}
+	default:
+		return color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}
+	}
+}
+
+func generateMonogramAvatarResource(name, platform string) fyne.Resource {
+	const size = avatarRenderSize
+	dst := image.NewNRGBA(image.Rect(0, 0, size, size))
+	fillCol := avatarPaletteColor(name)
+	borderCol := avatarPlatformBorder(platform)
+
+	cx := float64(size-1) / 2.0
+	cy := float64(size-1) / 2.0
+	outerR := float64(size)/2.0 - 0.5
+	innerR := outerR - 2.2
+
+	for y := range size {
+		for x := range size {
+			dx := float64(x) - cx
+			dy := float64(y) - cy
+			dist := math.Hypot(dx, dy)
+			if dist > outerR {
+				continue
+			}
+			alpha := uint8(255)
+			if outerR-dist < 1.0 {
+				alpha = uint8(max(0.0, min(255.0, (outerR-dist)*255.0)))
+			}
+			if dist >= innerR {
+				c := borderCol
+				c.A = alpha
+				dst.SetNRGBA(x, y, c)
+			} else {
+				c := fillCol
+				c.A = alpha
+				dst.SetNRGBA(x, y, c)
+			}
+		}
+	}
+
+	// Contrast-aware initial glyph (dark slate on bright backgrounds like Kick/Cyan, crisp white on deep colors)
+	lum := 0.2126*float64(fillCol.R)/255.0 + 0.7152*float64(fillCol.G)/255.0 + 0.0722*float64(fillCol.B)/255.0
+	fgCol := color.NRGBA{R: 0xF8, G: 0xFA, B: 0xFC, A: 0xFF}
+	if lum > 0.45 {
+		fgCol = color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xFF}
+	}
+
+	initial := extractAvatarInitial(name)
+	rows, ok := avatarGlyph5x7[initial]
+	if !ok {
+		rows = avatarGlyph5x7['?']
+	}
+	const glyphScale = 3
+	startX := (size - 5*glyphScale) / 2
+	startY := (size - 7*glyphScale) / 2
+	for rowIdx, mask := range rows {
+		for colIdx := range 5 {
+			if (mask & (1 << (4 - colIdx))) == 0 {
+				continue
+			}
+			for dy := range glyphScale {
+				for dx := range glyphScale {
+					dst.SetNRGBA(startX+colIdx*glyphScale+dx, startY+rowIdx*glyphScale+dy, fgCol)
+				}
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, dst)
+	return fyne.NewStaticResource("avatar-mono-"+strings.ToLower(strings.TrimSpace(platform))+"-"+string(initial)+".png", buf.Bytes())
+}
+
+func encodeCircularAvatarPNG(src image.Image) []byte {
+	if src == nil {
+		return nil
+	}
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	if sw <= 0 || sh <= 0 {
+		return nil
+	}
+	// Center-square crop
+	side := min(sw, sh)
+	cropX := sb.Min.X + (sw-side)/2
+	cropY := sb.Min.Y + (sh-side)/2
+	cropRect := image.Rect(cropX, cropY, cropX+side, cropY+side)
+
+	const size = avatarRenderSize
+	scaled := image.NewNRGBA(image.Rect(0, 0, size, size))
+	xdraw.BiLinear.Scale(scaled, scaled.Bounds(), src, cropRect, xdraw.Src, nil)
+
+	cx := float64(size-1) / 2.0
+	cy := float64(size-1) / 2.0
+	outerR := float64(size)/2.0 - 0.5
+	for y := range size {
+		for x := range size {
+			dist := math.Hypot(float64(x)-cx, float64(y)-cy)
+			if dist > outerR {
+				scaled.SetNRGBA(x, y, color.NRGBA{})
+				continue
+			}
+			if outerR-dist < 1.0 {
+				c := scaled.NRGBAAt(x, y)
+				c.A = uint8(float64(c.A) * max(0.0, outerR-dist))
+				scaled.SetNRGBA(x, y, c)
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, scaled); err != nil {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+func (c *AvatarCache) monogramResource(name, platform string) fyne.Resource {
+	initial := extractAvatarInitial(name)
+	fill := avatarPaletteColor(name)
+	key := fmtKey(platform, initial, fill)
+	c.mu.Lock()
+	if res, ok := c.monograms[key]; ok && res != nil {
+		c.mu.Unlock()
+		return res
+	}
+	c.mu.Unlock()
+
+	res := generateMonogramAvatarResource(name, platform)
+	c.mu.Lock()
+	if existing, ok := c.monograms[key]; ok && existing != nil {
+		c.mu.Unlock()
+		return existing
+	}
+	c.monograms[key] = res
+	c.mu.Unlock()
+	return res
+}
+
+func fmtKey(platform string, initial rune, fill color.NRGBA) string {
+	return strings.ToLower(strings.TrimSpace(platform)) + ":" + string(initial) + ":" + string([]byte{fill.R, fill.G, fill.B})
+}
+
+// Load returns the cached circular avatar PNG resource immediately if available in memory or on disk.
+// Otherwise it returns a deterministic circular monogram fallback immediately and (when not skipped by test isolation)
+// resolves and downloads the remote avatar asynchronously, invoking onLoaded on the Fyne UI thread.
+func (c *AvatarCache) Load(key, directURL string, resolveURL func(context.Context) string, fallbackName, platform string, onLoaded func(fyne.Resource)) fyne.Resource {
+	if c == nil {
+		return generateMonogramAvatarResource(fallbackName, platform)
+	}
+	cleanDirect := strings.TrimSpace(directURL)
+	cacheKey := strings.TrimSpace(key)
+	if cacheKey == "" {
+		cacheKey = cleanDirect
+	}
+	if cacheKey == "" {
+		return c.monogramResource(fallbackName, platform)
+	}
+	stem := avatarCacheStem(cacheKey)
+
+	c.mu.Lock()
+	if res, ok := c.mem[stem]; ok && res != nil {
+		c.accessSeq++
+		c.lastUsed[stem] = c.accessSeq
+		c.mu.Unlock()
+		return res
+	}
+	cacheDir := c.cacheDir
+	diskMissed := c.diskMissed[stem]
+	c.mu.Unlock()
+
+	if cacheDir != "" && !diskMissed {
+		diskPath := filepath.Join(cacheDir, stem+".png")
+		if data, err := os.ReadFile(diskPath); err == nil && len(data) > 0 {
+			if _, _, decErr := image.DecodeConfig(bytes.NewReader(data)); decErr == nil {
+				res := fyne.NewStaticResource("avatar-"+stem+".png", data)
+				c.mu.Lock()
+				if existing, ok := c.mem[stem]; ok && existing != nil {
+					c.accessSeq++
+					c.lastUsed[stem] = c.accessSeq
+					c.mu.Unlock()
+					return existing
+				}
+				delete(c.diskMissed, stem)
+				c.storeMemLocked(stem, res)
+				c.mu.Unlock()
+				return res
+			}
+		}
+		c.mu.Lock()
+		c.diskMissed[stem] = true
+		c.mu.Unlock()
+	}
+
+	mono := c.monogramResource(fallbackName, platform)
+	if (cleanDirect == "" && resolveURL == nil) || (c.isDefaultClient && testing.Testing()) {
+		return mono
+	}
+
+	c.mu.Lock()
+	if res, ok := c.mem[stem]; ok && res != nil {
+		c.accessSeq++
+		c.lastUsed[stem] = c.accessSeq
+		c.mu.Unlock()
+		return res
+	}
+	if failTime, failed := c.failedAt[stem]; failed && time.Since(failTime) < avatarFailCooldown {
+		c.mu.Unlock()
+		return mono
+	}
+	if waiters, pending := c.inFlight[stem]; pending {
+		if onLoaded != nil {
+			c.inFlight[stem] = append(waiters, onLoaded)
+		}
+		c.mu.Unlock()
+		return mono
+	}
+	if onLoaded != nil {
+		c.inFlight[stem] = []func(fyne.Resource){onLoaded}
+	} else {
+		c.inFlight[stem] = nil
+	}
+	c.mu.Unlock()
+
+	go c.fetchAndStore(stem, cleanDirect, resolveURL)
+	return mono
+}
+
+func (c *AvatarCache) fetchAndStore(stem, directURL string, resolveURL func(context.Context) string) {
+	c.sem <- struct{}{}
+	defer func() { <-c.sem }()
+
+	var res fyne.Resource
+	defer func() {
+		c.mu.Lock()
+		waiters := c.inFlight[stem]
+		delete(c.inFlight, stem)
+		if res != nil {
+			delete(c.failedAt, stem)
+			c.storeMemLocked(stem, res)
+		} else {
+			c.failedAt[stem] = time.Now()
+		}
+		c.mu.Unlock()
+
+		if res != nil && len(waiters) > 0 {
+			loaded := res
+			invoke := func() {
+				for _, fn := range waiters {
+					if fn != nil {
+						fn(loaded)
+					}
+				}
+			}
+			if fyne.CurrentApp() != nil {
+				fyne.Do(invoke)
+			} else {
+				invoke()
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	targetURL := directURL
+	if targetURL == "" && resolveURL != nil {
+		targetURL = strings.TrimSpace(resolveURL(ctx))
+	}
+	if !strings.HasPrefix(targetURL, "https://") && !strings.HasPrefix(targetURL, "http://") {
+		return
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("User-Agent", "TownCrier/1.0")
+	req.Header.Set("Accept", "image/png,image/webp,image/jpeg,image/gif,*/*;q=0.8")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, avatarMaxBodyBytes))
+	if err != nil || len(body) == 0 {
+		return
+	}
+	srcImg, _, err := image.Decode(bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	pngBytes := encodeCircularAvatarPNG(srcImg)
+	if len(pngBytes) == 0 {
+		return
+	}
+	if c.cacheDir != "" {
+		if writeErr := os.WriteFile(filepath.Join(c.cacheDir, stem+".png"), pngBytes, 0o644); writeErr == nil {
+			c.mu.Lock()
+			delete(c.diskMissed, stem)
+			c.mu.Unlock()
+		}
+	}
+	res = fyne.NewStaticResource("avatar-"+stem+".png", pngBytes)
+}
+
+// avatarIconWidget displays a circular user avatar with hover tooltip support and live resource replacement.
+type avatarIconWidget struct {
+	widget.BaseWidget
+	mu      sync.Mutex
+	res     fyne.Resource
+	minSize fyne.Size
+	tooltip string
+	onHover func(obj fyne.CanvasObject, tip string, hovered bool)
+}
+
+var (
+	_ fyne.Widget       = (*avatarIconWidget)(nil)
+	_ desktop.Hoverable = (*avatarIconWidget)(nil)
+)
+
+func newAvatarIconWidget(res fyne.Resource, size fyne.Size, tooltip string, onHover func(obj fyne.CanvasObject, tip string, hovered bool)) *avatarIconWidget {
+	w := &avatarIconWidget{
+		res:     res,
+		minSize: size,
+		tooltip: tooltip,
+		onHover: onHover,
+	}
+	w.ExtendBaseWidget(w)
+	return w
+}
+
+func (w *avatarIconWidget) SetResource(res fyne.Resource) {
+	if w == nil || res == nil {
+		return
+	}
+	w.mu.Lock()
+	w.res = res
+	w.mu.Unlock()
+	w.Refresh()
+}
+
+func (w *avatarIconWidget) CreateRenderer() fyne.WidgetRenderer {
+	w.mu.Lock()
+	res := w.res
+	w.mu.Unlock()
+	img := canvas.NewImageFromResource(res)
+	img.FillMode = canvas.ImageFillContain
+	img.SetMinSize(w.minSize)
+	return &avatarIconRenderer{w: w, img: img}
+}
+
+func (w *avatarIconWidget) MouseIn(*desktop.MouseEvent) {
+	if w.onHover != nil && w.tooltip != "" {
+		w.onHover(w, w.tooltip, true)
+	}
+}
+
+func (w *avatarIconWidget) MouseMoved(*desktop.MouseEvent) {}
+
+func (w *avatarIconWidget) MouseOut() {
+	if w.onHover != nil {
+		w.onHover(w, "", false)
+	}
+}
+
+type avatarIconRenderer struct {
+	w   *avatarIconWidget
+	img *canvas.Image
+}
+
+func (r *avatarIconRenderer) Destroy() {}
+
+func (r *avatarIconRenderer) Layout(size fyne.Size) {
+	sz := r.w.minSize
+	x := max((size.Width-sz.Width)/2, 0)
+	y := max((size.Height-sz.Height)/2, 0)
+	r.img.Move(fyne.NewPos(x, y))
+	r.img.Resize(sz)
+}
+
+func (r *avatarIconRenderer) MinSize() fyne.Size {
+	return r.w.minSize
+}
+
+func (r *avatarIconRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.img}
+}
+
+func (r *avatarIconRenderer) Refresh() {
+	r.w.mu.Lock()
+	res := r.w.res
+	r.w.mu.Unlock()
+	r.img.Resource = res
+	r.img.Refresh()
+}

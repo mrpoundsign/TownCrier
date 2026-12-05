@@ -772,6 +772,30 @@ type emoteMessageCell struct {
 	tokens      []inlineToken
 	lastFlowW   float32
 	hasLongWord bool
+	textColor   color.Color
+}
+
+// SetTextColor overrides the text color used for non-emote text spans in this cell.
+func (c *emoteMessageCell) SetTextColor(col color.Color) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.textColor = col
+	c.mu.Unlock()
+	if c.plainLabel != nil {
+		c.plainLabel.SetTextColor(col)
+	}
+}
+
+func (c *emoteMessageCell) effectiveTextColor() color.Color {
+	c.mu.Lock()
+	col := c.textColor
+	c.mu.Unlock()
+	if col != nil {
+		return col
+	}
+	return colorChromeWhite
 }
 
 func newScaledEmoteMessageCell(cache *EmoteCache, scale float32, onHover func(obj fyne.CanvasObject, tip string, hovered bool)) *emoteMessageCell {
@@ -875,19 +899,20 @@ func (c *emoteMessageCell) buildFlowObjects(tokens []inlineToken, maxW, s float3
 		if tokW > 80*s {
 			hasLong = true
 		}
+		txtCol := c.effectiveTextColor()
 		if maxW > 20 && tokW > maxW {
 			wrapped := wrapLongTokensForWidth(tok.text, maxW, textSz, fyne.TextStyle{})
 			for chunk := range strings.SplitSeq(wrapped, " ") {
 				if chunk == "" {
 					continue
 				}
-				lbl := canvas.NewText(chunk, colorChromeWhite)
+				lbl := canvas.NewText(chunk, txtCol)
 				lbl.TextSize = textSz
 				objs = append(objs, lbl)
 			}
 			continue
 		}
-		lbl := canvas.NewText(tok.text, colorChromeWhite)
+		lbl := canvas.NewText(tok.text, txtCol)
 		lbl.TextSize = textSz
 		objs = append(objs, lbl)
 	}

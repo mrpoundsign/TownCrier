@@ -205,6 +205,7 @@ type SettingsView struct {
 	onPluginOpenTab                      func(viewKey string)
 	onChatScaleChanged                   func(pct int)
 	onLogLayoutChanged                   func()
+	onLogStyleChanged                    func()
 	onAnimateEmotesChanged               func(enabled bool)
 	featuresCard                         *SectionCard
 	voiceDetectionCard                   *SectionCard
@@ -585,6 +586,26 @@ func (v *SettingsView) SetLogLayoutChangedHandler(fn func()) {
 	v.onLogLayoutChanged = fn
 	if v.logsView != nil {
 		v.logsView.SetOnLogLayoutChanged(fn)
+	}
+}
+
+// SetLogStyleChangedHandler registers a callback invoked when desktop log or chat overlay colorization/badge/avatar settings change.
+func (v *SettingsView) SetLogStyleChangedHandler(fn func()) {
+	v.onLogStyleChanged = fn
+	if v.logsView != nil {
+		v.logsView.SetOnLogStyleChanged(fn)
+	}
+}
+
+func (v *SettingsView) notifyLogStyleChanged() {
+	if v == nil {
+		return
+	}
+	if v.logsView != nil && v.logsView.logStyleEd != nil {
+		v.logsView.logStyleEd.RefreshFromConfig()
+	}
+	if v.onLogStyleChanged != nil {
+		v.onLogStyleChanged()
 	}
 }
 
@@ -1061,6 +1082,9 @@ func (v *SettingsView) Close() {
 	}
 	if v.overlayCanvasEd != nil {
 		v.overlayCanvasEd.Close()
+	}
+	if v.logsView != nil {
+		v.logsView.Close()
 	}
 	v.closePluginSubTabs()
 	if v.pluginsTab != nil {
@@ -1707,12 +1731,13 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	v.logsView.SetOnAssignVoice(v.onAssignVoice)
 	v.logsView.SetOnChatScaleChanged(v.onChatScaleChanged)
 	v.logsView.SetOnLogLayoutChanged(v.onLogLayoutChanged)
+	v.logsView.SetOnLogStyleChanged(v.onLogStyleChanged)
 	v.logsView.SetOnAnimateEmotesChanged(v.onAnimateEmotesChanged)
 
 	summaryCard := v.buildGeneralSummaryCard()
 	v.generalPanel = newPagedSectionPanel([]panelSection{
 		{Label: "Features & Services", Target: container.NewVBox(v.featuresCard, servicesCard, newPaddingBox(0, 0, 0, 8, summaryCard))},
-		{Label: "Display & Appearance", Target: container.NewVBox(displayCard, v.logsView.BuildChatDisplayCard())},
+		{Label: "Display & Appearance", Target: container.NewVBox(displayCard, v.logsView.BuildChatDisplayCard(), v.logsView.BuildLogAppearanceCard())},
 	})
 
 	v.obsPanel = newPagedSectionPanel([]panelSection{

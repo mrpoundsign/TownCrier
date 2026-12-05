@@ -295,8 +295,10 @@ func (v *LogsView) OpenLiveLogWindow(preset config.LiveLogPreset) fyne.Window {
 
 	popView := NewLogsView(win, v.session)
 	popView.SetEmoteCache(v.emoteCache)
+	popView.SetAvatarCache(v.avatarCache)
 	popView.SetStatusHandler(v.onStatus)
 	popView.SetOnAssignVoice(v.onAssignVoice)
+	popView.SetOnLogStyleChanged(v.onLogStyleChanged)
 	popView.zeroChrome = true
 
 	content := popView.buildZeroChrome(preset)
@@ -349,6 +351,9 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 	listScroll := newPanelVScroll(v.listBox)
 	v.listScroll = listScroll
 	listScroll.OnScrolled = func(pos fyne.Position) {
+		if v.tooltipBubble != nil && v.tooltipBubble.Visible() {
+			v.tooltipBubble.Hide()
+		}
 		away := v.isScrolledAwayFromLive(pos)
 		v.mu.Lock()
 		v.scrolledFromTop = away
@@ -386,6 +391,7 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 }
 
 func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
+	v.invalidateCachedLogConfig()
 	v.initializing = true
 
 	sid := sessionIDLatest
@@ -440,6 +446,7 @@ func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
 		clearedRows = append(clearedRows, r)
 	}
 	clear(v.rowCache)
+	v.emoteRows = nil
 	v.mu.Unlock()
 	for _, r := range clearedRows {
 		r.setEmotesOnScreen(false)

@@ -982,6 +982,36 @@
       <label><input type="checkbox" id="platformNameColors"> Color Usernames by Platform</label>
     </div>
     <div class="field-row">
+      <label><input type="checkbox" id="platformRowColors"> Color Message Background by Platform</label>
+    </div>
+    <details style="margin:2px 0 4px 16px;">
+      <summary style="cursor:pointer;font-size:0.84rem;color:var(--ui-muted);user-select:none;">Platform Row Backgrounds</summary>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+        <div class="field-row"><label for="platformBgTwitch">Twitch Background</label><input type="color" id="platformBgTwitch" value="#1c1433"></div>
+        <div class="field-row"><label for="platformBgYouTube">YouTube Background</label><input type="color" id="platformBgYouTube" value="#2a1219"></div>
+        <div class="field-row"><label for="platformBgKick">Kick Background</label><input type="color" id="platformBgKick" value="#102418"></div>
+        <div class="field-row"><label for="platformBgTikTok">TikTok Background</label><input type="color" id="platformBgTikTok" value="#11222d"></div>
+      </div>
+    </details>
+    <div class="field-row">
+      <label><input type="checkbox" id="eventTypeColors" checked> Colorize by Event Type</label>
+    </div>
+    <details style="margin:2px 0 4px 16px;">
+      <summary style="cursor:pointer;font-size:0.84rem;color:var(--ui-muted);user-select:none;">Event Type Colors</summary>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+        <div class="field-row"><label for="eventTintOpacity">Row Tint Intensity</label><input type="range" id="eventTintOpacity" min="0" max="45" value="18"></div>
+        <div class="field-row"><label for="eventColorFollow">Follow / Share</label><input type="color" id="eventColorFollow" value="#f43f5e"></div>
+        <div class="field-row"><label for="eventColorSub">Sub / Gift Sub / Member</label><input type="color" id="eventColorSub" value="#8b5cf6"></div>
+        <div class="field-row"><label for="eventColorCheer">Cheer / Bits / Gift</label><input type="color" id="eventColorCheer" value="#f59e0b"></div>
+        <div class="field-row"><label for="eventColorSuperChat">Super Chat / Charity</label><input type="color" id="eventColorSuperChat" value="#10b981"></div>
+        <div class="field-row"><label for="eventColorRaid">Raid / Announcement</label><input type="color" id="eventColorRaid" value="#38bdf8"></div>
+        <div class="field-row"><label for="eventColorRedemption">Redemption</label><input type="color" id="eventColorRedemption" value="#14b8a6"></div>
+        <div class="field-row"><label for="eventColorStreak">Watch Streak</label><input type="color" id="eventColorStreak" value="#f97316"></div>
+        <div class="field-row"><label for="eventColorLike">Like</label><input type="color" id="eventColorLike" value="#fe2c55"></div>
+        <div class="field-row"><label for="eventColorMod">Moderation / Held</label><input type="color" id="eventColorMod" value="#ef4444"></div>
+      </div>
+    </details>
+    <div class="field-row">
       <label><input type="checkbox" id="showStatusIcon" checked> Show TTS Status Icons (🗣️ / ⏳)</label>
     </div>
     <div class="field-row">
@@ -1227,7 +1257,7 @@
         </div>
 
         <div id="previewChatFeedWrap" class="feed">
-          <div class="msg">
+          <div class="msg plat-twitch">
             <span class="status">🗣️</span>
             <span class="plat-icon twitch" data-plat-icon="twitch"></span>
             <span class="plat twitch">twitch</span>
@@ -1235,7 +1265,7 @@
             <span class="user twitch has-user-color" style="--user-color:#B983FF">NightOwl:</span>
             <span class="text">Let's gooo! <img class="emote" alt=":)" title=":)" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Ccircle cx='14' cy='14' r='12' fill='%23FACC15'/%3E%3Ccircle cx='10' cy='11' r='2' fill='%230F172A'/%3E%3Ccircle cx='18' cy='11' r='2' fill='%230F172A'/%3E%3Cpath d='M9 16c1.4 2.8 8.6 2.8 10 0' stroke='%230F172A' stroke-width='2.2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E"> <span class="cheermote"><img class="emote" alt="Cheer100" title="Cheer100" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 25,11 14,26 3,11' fill='%239C3EE8'/%3E%3Cpolygon points='14,2 20,11 14,26' fill='%23C084FC' opacity='0.65'/%3E%3C/svg%3E"><span class="cheermote-bits" style="color:#9c3ee8">100</span></span> Great raid earlier!</span>
           </div>
-          <div class="msg">
+          <div class="msg plat-youtube">
             <span class="status">🗣️</span>
             <span class="plat-icon youtube" data-plat-icon="youtube"></span>
             <span class="plat youtube">youtube</span>
@@ -1244,7 +1274,7 @@
             <span class="text">Hello friends, this stream is amazing today! <img class="emote" alt=":star:" title=":star:" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6' fill='%2338BDF8'/%3E%3C/svg%3E"></span>
             <span class="trans">🌐 ¡Hola amigos, este directo está increíble hoy! <img class="emote" alt=":star:" title=":star:" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6' fill='%2338BDF8'/%3E%3C/svg%3E"></span>
           </div>
-          <div class="msg paid">
+          <div class="msg paid plat-kick ev-raid">
             <span class="status">⏳</span>
             <span class="plat-icon kick" data-plat-icon="kick"></span>
             <span class="plat kick">kick</span>
@@ -1252,7 +1282,7 @@
             <span class="user kick has-user-color" style="--user-color:#53FC18">PixelHero:</span>
             <span class="text">Raided with 45 viewers</span>
           </div>
-          <div class="msg">
+          <div class="msg plat-tiktok">
             <span class="status">🗣️</span>
             <span class="plat-icon tiktok" data-plat-icon="tiktok"></span>
             <span class="plat tiktok">tiktok</span>
@@ -1260,7 +1290,7 @@
             <span class="user tiktok">SoraLive:</span>
             <span class="text">Dropping by from TikTok Live — loving the vibe!</span>
           </div>
-          <div class="msg like">
+          <div class="msg like plat-tiktok ev-like">
             <span class="status">❤️</span>
             <span class="plat-icon tiktok" data-plat-icon="tiktok"></span>
             <span class="plat tiktok">tiktok</span>
@@ -1361,6 +1391,22 @@
     showUserAvatars: false,
     useUserNameColors: false,
     platformNameColors: false,
+    platformRowColors: false,
+    platformBgTwitch: '#1c1433',
+    platformBgYouTube: '#2a1219',
+    platformBgKick: '#102418',
+    platformBgTikTok: '#11222d',
+    eventTypeColors: true,
+    eventTintOpacity: 18,
+    eventColorFollow: '#f43f5e',
+    eventColorSub: '#8b5cf6',
+    eventColorCheer: '#f59e0b',
+    eventColorSuperChat: '#10b981',
+    eventColorRaid: '#38bdf8',
+    eventColorRedemption: '#14b8a6',
+    eventColorStreak: '#f97316',
+    eventColorLike: '#fe2c55',
+    eventColorMod: '#ef4444',
     showStatusIcon: true,
     showOriginalTrans: true,
     showVoicePill: true,
@@ -1838,6 +1884,24 @@
     } else {
       postPluginPreviewStyle(w, st);
     }
+  }
+
+  function blendHexColors(baseHex, accentHex, accentPct) {
+    const c1 = (baseHex || '#0f172a').replace('#', '');
+    const c2 = (accentHex || '#38bdf8').replace('#', '');
+    const r1 = parseInt(c1.substring(0, 2), 16) || 15;
+    const g1 = parseInt(c1.substring(2, 4), 16) || 23;
+    const b1 = parseInt(c1.substring(4, 6), 16) || 42;
+    const r2 = parseInt(c2.substring(0, 2), 16);
+    const g2 = parseInt(c2.substring(2, 4), 16);
+    const b2 = parseInt(c2.substring(4, 6), 16);
+    if (Number.isNaN(r2) || Number.isNaN(g2) || Number.isNaN(b2)) return baseHex;
+    const t = Math.max(0, Math.min(100, Number(accentPct) || 0)) / 100;
+    const rr = Math.round(r1 * (1 - t) + r2 * t);
+    const rg = Math.round(g1 * (1 - t) + g2 * t);
+    const rb = Math.round(b1 * (1 - t) + b2 * t);
+    const toHex = function(n) { return Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0'); };
+    return '#' + toHex(rr) + toHex(rg) + toHex(rb);
   }
 
   function hexToRgba(hex, alphaPct) {
@@ -3138,6 +3202,22 @@
       showUserAvatars: els.showUserAvatars.checked,
       useUserNameColors: els.useUserNameColors.checked,
       platformNameColors: els.platformNameColors.checked,
+      platformRowColors: els.platformRowColors.checked,
+      platformBgTwitch: els.platformBgTwitch.value,
+      platformBgYouTube: els.platformBgYouTube.value,
+      platformBgKick: els.platformBgKick.value,
+      platformBgTikTok: els.platformBgTikTok.value,
+      eventTypeColors: els.eventTypeColors.checked,
+      eventTintOpacity: Number(els.eventTintOpacity.value),
+      eventColorFollow: els.eventColorFollow.value,
+      eventColorSub: els.eventColorSub.value,
+      eventColorCheer: els.eventColorCheer.value,
+      eventColorSuperChat: els.eventColorSuperChat.value,
+      eventColorRaid: els.eventColorRaid.value,
+      eventColorRedemption: els.eventColorRedemption.value,
+      eventColorStreak: els.eventColorStreak.value,
+      eventColorLike: els.eventColorLike.value,
+      eventColorMod: els.eventColorMod.value,
       showStatusIcon: els.showStatusIcon.checked,
       showOriginalTrans: els.showOriginalTrans.checked,
       showVoicePill: els.showVoicePill.checked,
@@ -3227,6 +3307,44 @@
     }
     if (Number(st.paidBgOpacity) <= 0) {
       lines.push(pfx + '.msg.paid { backdrop-filter: none !important; }');
+    }
+    if (st.platformRowColors) {
+      const platBgs = {
+        twitch: st.platformBgTwitch,
+        youtube: st.platformBgYouTube,
+        kick: st.platformBgKick,
+        tiktok: st.platformBgTikTok
+      };
+      Object.keys(platBgs).forEach(function(p) {
+        if (platBgs[p]) {
+          lines.push(pfx + '.msg.plat-' + p + ' { background: ' + hexToRgba(platBgs[p], st.bgOpacity) + ' !important; }');
+        }
+      });
+    }
+    if (st.eventTypeColors) {
+      const eventAlpha = Number(st.paidBgOpacity) > 0 ? Number(st.paidBgOpacity) : Number(st.bgOpacity);
+      const evAccents = {
+        follow: st.eventColorFollow,
+        sub: st.eventColorSub,
+        cheer: st.eventColorCheer,
+        superchat: st.eventColorSuperChat,
+        raid: st.eventColorRaid,
+        redemption: st.eventColorRedemption,
+        streak: st.eventColorStreak,
+        like: st.eventColorLike,
+        moderation: st.eventColorMod
+      };
+      Object.keys(evAccents).forEach(function(cat) {
+        const accentHex = evAccents[cat];
+        if (!accentHex) return;
+        const blended = blendHexColors(st.bgColor, accentHex, st.eventTintOpacity);
+        const bgRGBA = hexToRgba(blended, eventAlpha);
+        if (st.showCardBorders) {
+          lines.push(pfx + '.msg.ev-' + cat + ' { background: ' + bgRGBA + ' !important; border-color: ' + hexToRgba(accentHex, 75) + ' !important; border-left: 3px solid ' + accentHex + ' !important; }');
+        } else {
+          lines.push(pfx + '.msg.ev-' + cat + ' { background: ' + bgRGBA + ' !important; border-left: 3px solid ' + accentHex + ' !important; }');
+        }
+      });
     }
     return lines.join('\n');
   }

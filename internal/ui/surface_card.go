@@ -717,6 +717,71 @@ func NewScaledBadgePill(text string, tone badgeTone, scale float32) fyne.CanvasO
 	return container.NewCenter(container.NewStack(bg, newPaddingBox(padX, padY, padX, padY, lbl)))
 }
 
+// NewScaledCustomBadgePill renders a compact bordered status pill tinted from an arbitrary accent color.
+func NewScaledCustomBadgePill(text string, accent color.NRGBA, scale float32) fyne.CanvasObject {
+	if scale <= 0 {
+		scale = 1.0
+	}
+	padS := chatPaddingScale(scale)
+	fill := blendNRGBA(colorObsidianSlate, accent, 0.22)
+	border := color.NRGBA{R: accent.R, G: accent.G, B: accent.B, A: 0xCC}
+	fg := ensureReadableOnDark(accent)
+
+	bg := canvas.NewRectangle(fill)
+	bg.CornerRadius = 10 * padS
+	bg.StrokeColor = border
+	bg.StrokeWidth = 1
+
+	lbl := canvas.NewText(text, fg)
+	lbl.TextStyle = fyne.TextStyle{Bold: true}
+	lbl.TextSize = 12.5 * scale
+
+	padX := 10 * padS
+	padY := 4 * padS
+	return container.NewCenter(container.NewStack(bg, newPaddingBox(padX, padY, padX, padY, lbl)))
+}
+
+// NewScaledPlatformTagPill renders a compact brand-colored platform pill matching the OBS Chat Overlay tag style.
+func NewScaledPlatformTagPill(platform string, scale float32) fyne.CanvasObject {
+	if scale <= 0 {
+		scale = 1.0
+	}
+	padS := chatPaddingScale(scale)
+	label := strings.ToUpper(strings.TrimSpace(platform))
+	if label == "" {
+		label = "CHAT"
+	}
+	bgCol := color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF}
+	fgCol := colorChromeWhite
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "twitch":
+		label = "TWITCH"
+		bgCol = color.NRGBA{R: 0x91, G: 0x46, B: 0xFF, A: 0xFF}
+	case "youtube":
+		label = "YOUTUBE"
+		bgCol = color.NRGBA{R: 0xFF, G: 0x00, B: 0x33, A: 0xFF}
+	case "kick":
+		label = "KICK"
+		bgCol = color.NRGBA{R: 0x53, G: 0xFC, B: 0x18, A: 0xFF}
+		fgCol = color.NRGBA{R: 0x09, G: 0x0D, B: 0x16, A: 0xFF}
+	case "tiktok":
+		label = "TIKTOK"
+		bgCol = color.NRGBA{R: 0x00, G: 0xF2, B: 0xFE, A: 0xFF}
+		fgCol = color.NRGBA{R: 0x09, G: 0x0D, B: 0x16, A: 0xFF}
+	}
+
+	bg := canvas.NewRectangle(bgCol)
+	bg.CornerRadius = 4 * padS
+
+	lbl := canvas.NewText(label, fgCol)
+	lbl.TextStyle = fyne.TextStyle{Bold: true}
+	lbl.TextSize = 10.5 * scale
+
+	padX := 6 * padS
+	padY := 2 * padS
+	return container.NewCenter(container.NewStack(bg, newPaddingBox(padX, padY, padX, padY, lbl)))
+}
+
 // NewCalloutBanner renders a non-italic word-wrapped informational or warning callout with a left accent bar.
 func NewCalloutBanner(text string, tone badgeTone) fyne.CanvasObject {
 	fill, border, accent := badgeToneColors(tone)

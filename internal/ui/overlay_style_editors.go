@@ -74,6 +74,23 @@ type chatTTSStyleEditor struct {
 	showUserAvatars    *widget.Check
 	useUserNameColors  *widget.Check
 	platformNameColors *widget.Check
+	platformRowColors  *widget.Check
+	platBgTwitch       *overlayColorField
+	platBgYouTube      *overlayColorField
+	platBgKick         *overlayColorField
+	platBgTikTok       *overlayColorField
+	eventTypeColors    *widget.Check
+	eventTintSlider    *widget.Slider
+	eventTintLbl       *widget.Label
+	evColorFollow      *overlayColorField
+	evColorSub         *overlayColorField
+	evColorCheer       *overlayColorField
+	evColorSuperChat   *overlayColorField
+	evColorRaid        *overlayColorField
+	evColorRedemption  *overlayColorField
+	evColorStreak      *overlayColorField
+	evColorLike        *overlayColorField
+	evColorMod         *overlayColorField
 	showStatusIcon     *widget.Check
 	showOriginalTrans  *widget.Check
 	chatOverrideCheck  *widget.Check
@@ -244,8 +261,26 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 	e.showUserAvatars = makeCheck("Show User Avatars (Profile Icons)", false)
 	e.useUserNameColors = makeCheck("Use Chatter's Platform Name Color (Twitch / Kick)", false)
 	e.platformNameColors = makeCheck("Color Usernames by Platform", false)
+	e.platformRowColors = makeCheck("Color Message Background by Platform", false)
+	e.eventTypeColors = makeCheck("Colorize by Event Type", true)
 	e.showStatusIcon = makeCheck("Show TTS Status Icons (🗣️ / ⏳)", true)
 	e.showOriginalTrans = makeCheck("Show Original Foreign Text Line (🌐)", true)
+
+	e.platBgTwitch = newOverlayColorField(win, "Twitch Background", "#1c1433", false, 100, onChanged)
+	e.platBgYouTube = newOverlayColorField(win, "YouTube Background", "#2a1219", false, 100, onChanged)
+	e.platBgKick = newOverlayColorField(win, "Kick Background", "#102418", false, 100, onChanged)
+	e.platBgTikTok = newOverlayColorField(win, "TikTok Background", "#11222d", false, 100, onChanged)
+
+	e.eventTintSlider, e.eventTintLbl = makeSliderRow(0, 45, 18, "%", onChanged)
+	e.evColorFollow = newOverlayColorField(win, "Follow / Share", "#f43f5e", false, 100, onChanged)
+	e.evColorSub = newOverlayColorField(win, "Sub / Gift Sub / Member", "#8b5cf6", false, 100, onChanged)
+	e.evColorCheer = newOverlayColorField(win, "Cheer / Bits / Gift", "#f59e0b", false, 100, onChanged)
+	e.evColorSuperChat = newOverlayColorField(win, "Super Chat / Charity", "#10b981", false, 100, onChanged)
+	e.evColorRaid = newOverlayColorField(win, "Raid / Announcement", "#38bdf8", false, 100, onChanged)
+	e.evColorRedemption = newOverlayColorField(win, "Redemption", "#14b8a6", false, 100, onChanged)
+	e.evColorStreak = newOverlayColorField(win, "Watch Streak", "#f97316", false, 100, onChanged)
+	e.evColorLike = newOverlayColorField(win, "Like", "#fe2c55", false, 100, onChanged)
+	e.evColorMod = newOverlayColorField(win, "Moderation / Held", "#ef4444", false, 100, onChanged)
 
 	e.chatBgColor = newOverlayColorField(win, "Message Background", "#0f172a", true, 86, onChanged)
 	e.chatPaidBgColor = newOverlayColorField(win, "Paid / Alert Background", "#1e293b", true, 94, onChanged)
@@ -294,12 +329,38 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 			e.showUserAvatars,
 			e.useUserNameColors,
 			e.platformNameColors,
+			e.platformRowColors,
+			e.eventTypeColors,
 			e.showStatusIcon,
 			e.showOriginalTrans,
 		),
 	))
 
-	chatItems := make([]fyne.CanvasObject, 0, 8)
+	relayout := func() {
+		if e.settings != nil {
+			e.settings.refreshOverlayLayout()
+		}
+	}
+	platBgSection := newOverlayFoldingSection("Platform Row Backgrounds", NewSubgroupBox(container.NewVBox(
+		e.platBgTwitch.Row(),
+		e.platBgYouTube.Row(),
+		e.platBgKick.Row(),
+		e.platBgTikTok.Row(),
+	)), relayout)
+	eventColorsSection := newOverlayFoldingSection("Event Type Colors", NewSubgroupBox(container.NewVBox(
+		NewFormRow(210, "Row Tint Intensity:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.eventTintLbl), e.eventTintSlider)),
+		e.evColorFollow.Row(),
+		e.evColorSub.Row(),
+		e.evColorCheer.Row(),
+		e.evColorSuperChat.Row(),
+		e.evColorRaid.Row(),
+		e.evColorRedemption.Row(),
+		e.evColorStreak.Row(),
+		e.evColorLike.Row(),
+		e.evColorMod.Row(),
+	)), relayout)
+
+	chatItems := make([]fyne.CanvasObject, 0, 10)
 	if settings != nil {
 		chatItems = append(chatItems,
 			NewSubsectionHeader("Chat Feed Options"),
@@ -309,6 +370,8 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 	chatItems = append(chatItems,
 		NewSubsectionHeader("Elements & Visibility"),
 		chatElementsBox,
+		platBgSection,
+		eventColorsSection,
 		NewSubsectionHeader("Colors & Shape"),
 		e.chatOverrideCheck,
 		e.chatOverrideBox,
@@ -477,6 +540,24 @@ func (e *chatTTSStyleEditor) applyState(st ws.ChatTTSOverlayStyle) {
 	e.showUserAvatars.SetChecked(st.ShowUserAvatars)
 	e.useUserNameColors.SetChecked(st.UseUserNameColors)
 	e.platformNameColors.SetChecked(st.PlatformNameColors)
+	e.platformRowColors.SetChecked(st.PlatformRowColors)
+	e.platBgTwitch.SetColorHex(st.PlatformBgTwitch)
+	e.platBgYouTube.SetColorHex(st.PlatformBgYouTube)
+	e.platBgKick.SetColorHex(st.PlatformBgKick)
+	e.platBgTikTok.SetColorHex(st.PlatformBgTikTok)
+	e.eventTypeColors.SetChecked(st.EventTypeColors)
+	e.eventTintSlider.Value = st.EventTintOpacity
+	e.eventTintSlider.Refresh()
+	e.eventTintLbl.SetText(fmt.Sprintf("%d%%", int(math.Round(st.EventTintOpacity))))
+	e.evColorFollow.SetColorHex(st.EventColorFollow)
+	e.evColorSub.SetColorHex(st.EventColorSub)
+	e.evColorCheer.SetColorHex(st.EventColorCheer)
+	e.evColorSuperChat.SetColorHex(st.EventColorSuperChat)
+	e.evColorRaid.SetColorHex(st.EventColorRaid)
+	e.evColorRedemption.SetColorHex(st.EventColorRedemption)
+	e.evColorStreak.SetColorHex(st.EventColorStreak)
+	e.evColorLike.SetColorHex(st.EventColorLike)
+	e.evColorMod.SetColorHex(st.EventColorMod)
 	e.showStatusIcon.SetChecked(st.ShowStatusIcon)
 	e.showOriginalTrans.SetChecked(st.ShowOriginalTrans)
 	e.showVoicePill.SetChecked(st.ShowVoicePill)
@@ -587,10 +668,26 @@ func (e *chatTTSStyleEditor) readState() ws.ChatTTSOverlayStyle {
 		TransColor:         e.transColor.ColorHex(),
 		ShowPlatformTag:    badgeMode != "off",
 		PlatformBadgeMode:  badgeMode,
-		ShowUserAvatars:    e.showUserAvatars.Checked,
-		UseUserNameColors:  e.useUserNameColors.Checked,
-		PlatformNameColors: e.platformNameColors.Checked,
-		ShowStatusIcon:     e.showStatusIcon.Checked,
+		ShowUserAvatars:      e.showUserAvatars.Checked,
+		UseUserNameColors:    e.useUserNameColors.Checked,
+		PlatformNameColors:   e.platformNameColors.Checked,
+		PlatformRowColors:    e.platformRowColors.Checked,
+		PlatformBgTwitch:     e.platBgTwitch.ColorHex(),
+		PlatformBgYouTube:    e.platBgYouTube.ColorHex(),
+		PlatformBgKick:       e.platBgKick.ColorHex(),
+		PlatformBgTikTok:     e.platBgTikTok.ColorHex(),
+		EventTypeColors:      e.eventTypeColors.Checked,
+		EventTintOpacity:     math.Round(e.eventTintSlider.Value),
+		EventColorFollow:     e.evColorFollow.ColorHex(),
+		EventColorSub:        e.evColorSub.ColorHex(),
+		EventColorCheer:      e.evColorCheer.ColorHex(),
+		EventColorSuperChat:  e.evColorSuperChat.ColorHex(),
+		EventColorRaid:       e.evColorRaid.ColorHex(),
+		EventColorRedemption: e.evColorRedemption.ColorHex(),
+		EventColorStreak:     e.evColorStreak.ColorHex(),
+		EventColorLike:       e.evColorLike.ColorHex(),
+		EventColorMod:        e.evColorMod.ColorHex(),
+		ShowStatusIcon:       e.showStatusIcon.Checked,
 		ShowOriginalTrans:  e.showOriginalTrans.Checked,
 		ShowVoicePill:      e.showVoicePill.Checked,
 		ShowCardBorders:    e.showCardBorders.Checked,
@@ -671,14 +768,20 @@ func (e *chatTTSStyleEditor) persist(customCSS, styleJSON, statusMsg string, asy
 			}
 			srv.BroadcastOverlayReload()
 		}
-		if statusMsg != "" {
-			if asyncUI {
-				if fyne.CurrentApp() != nil {
-					fyne.Do(func() { e.settings.setStatus(statusMsg) })
-				}
-			} else {
+		if asyncUI {
+			if fyne.CurrentApp() != nil {
+				fyne.Do(func() {
+					if statusMsg != "" {
+						e.settings.setStatus(statusMsg)
+					}
+					e.settings.notifyLogStyleChanged()
+				})
+			}
+		} else {
+			if statusMsg != "" {
 				e.settings.setStatus(statusMsg)
 			}
+			e.settings.notifyLogStyleChanged()
 		}
 		return
 	}
@@ -690,6 +793,7 @@ func (e *chatTTSStyleEditor) persist(customCSS, styleJSON, statusMsg string, asy
 		if statusMsg != "" {
 			e.settings.setStatus(statusMsg)
 		}
+		e.settings.notifyLogStyleChanged()
 	}
 	if asyncUI {
 		if fyne.CurrentApp() != nil {

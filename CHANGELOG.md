@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+- **Unified Chat Overlay & Desktop Log Colorization, Platform Backgrounds & Circular Avatars (`pkg/config`, `internal/ws`, `internal/ui`)**:
+  - Extended `ChatTTSOverlayStyle` (`internal/ws/overlay_style.go`, `internal/ws/overlays/chat.html`, `unified.html`, `designer.html`, `emotes.js`) and the Settings Chat Style editor (`internal/ui/overlay_style_editors.go`) with opt-in **Per-Platform Message Backgrounds** (Twitch, YouTube, Kick, TikTok) and customizable **Per-Event-Type Colors** + **Row Tint Intensity** across 9 categories (`follow`/`share`, `sub`/`resub`/`gift_sub`, `cheer`/`gift`, `super_chat`/`charity`, `raid`/`announcement`, `redemption`, `watch_streak`, `like`, `moderation`/`held`).
+  - Added **Log Appearance & Colors** (`BuildLogAppearanceCard` in `internal/ui/log_style_editor.go` under **General → Display & Appearance**) synced 1:1 with the Live Chat Overlay style by default (`LoggingConfig.UseChatOverlayStyle`), with an independent override mode for Event Logs, Dashboard Activity Feed, and detached Live Log pop-outs (`LogsView.ApplyLogStyle()`).
+  - Added circular user avatars with deterministic monogram fallbacks and bounded LRU memory/disk caching (`internal/ui/avatar_cache.go`), contrast-safe chatter/platform username colors (`ensureReadableOnDark`), custom message/translation text colors, and configurable Service badge modes (`tag`, `icon`, `both`, `off`) and TTS Status column visibility (`computeLogTableColumnsWithOpts`).
+
+### Fixed
+- Fixed cached event/alert rows in `LogsView.renderEntries()` losing their row tint across subsequent live-tail ticks and aligned `gift_sub`, `watch_streak`, `like`, and `moderation` badge labels.
+- Eliminated desktop log scrolling and layout lag by replacing per-row `container.NewThemeOverride` label wrappers with direct `canvas.Text` renderers (`hoverCellLabel`, `wrappedCellLabel`) to prevent Fyne `ResetThemeCaches()` thrashing, caching resolved log styles/column options/scroll direction/emote-row subsets on `LogsView`, memoizing `AvatarCache` disk misses, hiding hover tooltips while scrolling, and deferring inactive-tab style rebuilds.
+
 ### Changed
 - **Compact Bot Actions Master–Detail Layout & Sub-100% Display Scaling (`internal/ui`, `build.sh`)**:
   - Redesigned **Bot → Actions & Sub-Actions** into a collapsible left-hand category/action sidebar (collapsed by default, with flush-left bold category headers and indented smaller-font action items) + right-hand selected-action step inspector (`container.NewHSplit`) wrapped in a denser `compactActionsTheme` (~0.84x typography and tighter padding) so large action lists and multi-step workflows are easy to scan without bloat.
