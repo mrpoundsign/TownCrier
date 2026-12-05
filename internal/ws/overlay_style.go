@@ -8,6 +8,13 @@ import (
 	"strings"
 )
 
+// PlatformEventColors holds the 3 event-category accent colors for one platform.
+type PlatformEventColors struct {
+	Positive   string `json:"positive,omitempty"`
+	Actionable string `json:"actionable,omitempty"`
+	Mod        string `json:"mod,omitempty"`
+}
+
 // OverlayColorOverride stores optional per-overlay color, opacity, border, font scale,
 // and corner radius overrides on top of the Global Overlay Theme.
 type OverlayColorOverride struct {
@@ -64,18 +71,14 @@ type ChatTTSOverlayStyle struct {
 	PlatformBgYouTube    string                `json:"platformBgYouTube,omitempty"`
 	PlatformBgKick       string                `json:"platformBgKick,omitempty"`
 	PlatformBgTikTok     string                `json:"platformBgTikTok,omitempty"`
-	EventTypeColors      bool                  `json:"eventTypeColors"`
-	EventTintOpacity     float64               `json:"eventTintOpacity"`
-	EventColorFollow     string                `json:"eventColorFollow,omitempty"`
-	EventColorSub        string                `json:"eventColorSub,omitempty"`
-	EventColorCheer      string                `json:"eventColorCheer,omitempty"`
-	EventColorSuperChat  string                `json:"eventColorSuperChat,omitempty"`
-	EventColorRaid       string                `json:"eventColorRaid,omitempty"`
-	EventColorRedemption string                `json:"eventColorRedemption,omitempty"`
-	EventColorStreak     string                `json:"eventColorStreak,omitempty"`
-	EventColorLike       string                `json:"eventColorLike,omitempty"`
-	EventColorMod        string                `json:"eventColorMod,omitempty"`
-	ShowStatusIcon       bool                  `json:"showStatusIcon"`
+	EventTypeColors       bool                           `json:"eventTypeColors"`
+	EventTintOpacity      float64                        `json:"eventTintOpacity"`
+	EventColorPositive    string                         `json:"eventColorPositive,omitempty"`
+	EventColorActionable  string                         `json:"eventColorActionable,omitempty"`
+	EventColorMod         string                         `json:"eventColorMod,omitempty"`
+	EventColorsByPlatform bool                           `json:"eventColorsByPlatform,omitempty"`
+	PlatformEventColors   map[string]PlatformEventColors `json:"platformEventColors,omitempty"`
+	ShowStatusIcon        bool                           `json:"showStatusIcon"`
 	ShowOriginalTrans    bool                  `json:"showOriginalTrans"`
 	ShowVoicePill        bool                  `json:"showVoicePill"`
 	ShowCardBorders      bool                  `json:"showCardBorders"`
@@ -108,14 +111,8 @@ func DefaultChatTTSOverlayStyle() ChatTTSOverlayStyle {
 		PlatformBgTikTok:     "#11222d",
 		EventTypeColors:      true,
 		EventTintOpacity:     18,
-		EventColorFollow:     "#f43f5e",
-		EventColorSub:        "#8b5cf6",
-		EventColorCheer:      "#f59e0b",
-		EventColorSuperChat:  "#10b981",
-		EventColorRaid:       "#38bdf8",
-		EventColorRedemption: "#14b8a6",
-		EventColorStreak:     "#f97316",
-		EventColorLike:       "#fe2c55",
+		EventColorPositive:   "#34d399",
+		EventColorActionable: "#f59e0b",
 		EventColorMod:        "#ef4444",
 		ShowStatusIcon:       true,
 		ShowOriginalTrans:    true,
@@ -165,15 +162,28 @@ func ParseChatTTSOverlayStyle(styleJSON string) ChatTTSOverlayStyle {
 	} else {
 		st.EventTintOpacity = clampFloat(st.EventTintOpacity, 0, 45)
 	}
-	st.EventColorFollow = normalizeHexOrDefault(st.EventColorFollow, "#f43f5e")
-	st.EventColorSub = normalizeHexOrDefault(st.EventColorSub, "#8b5cf6")
-	st.EventColorCheer = normalizeHexOrDefault(st.EventColorCheer, "#f59e0b")
-	st.EventColorSuperChat = normalizeHexOrDefault(st.EventColorSuperChat, "#10b981")
-	st.EventColorRaid = normalizeHexOrDefault(st.EventColorRaid, "#38bdf8")
-	st.EventColorRedemption = normalizeHexOrDefault(st.EventColorRedemption, "#14b8a6")
-	st.EventColorStreak = normalizeHexOrDefault(st.EventColorStreak, "#f97316")
-	st.EventColorLike = normalizeHexOrDefault(st.EventColorLike, "#fe2c55")
+	st.EventColorPositive = normalizeHexOrDefault(st.EventColorPositive, "#34d399")
+	st.EventColorActionable = normalizeHexOrDefault(st.EventColorActionable, "#f59e0b")
 	st.EventColorMod = normalizeHexOrDefault(st.EventColorMod, "#ef4444")
+	if len(st.PlatformEventColors) > 0 {
+		cleaned := make(map[string]PlatformEventColors, len(orderedOverlayPlatforms))
+		for rawPlat, cols := range st.PlatformEventColors {
+			plat := strings.ToLower(strings.TrimSpace(rawPlat))
+			if !isKnownOverlayPlatform(plat) {
+				continue
+			}
+			cleaned[plat] = PlatformEventColors{
+				Positive:   normalizeHexOrDefault(cols.Positive, st.EventColorPositive),
+				Actionable: normalizeHexOrDefault(cols.Actionable, st.EventColorActionable),
+				Mod:        normalizeHexOrDefault(cols.Mod, st.EventColorMod),
+			}
+		}
+		if len(cleaned) > 0 {
+			st.PlatformEventColors = cleaned
+		} else {
+			st.PlatformEventColors = nil
+		}
+	}
 	st.BgOpacity = clampFloat(st.BgOpacity, 0, 100)
 	st.PaidBgOpacity = clampFloat(st.PaidBgOpacity, 0, 100)
 	if st.FontScale <= 0 {
@@ -379,6 +389,33 @@ func (s ChatTTSOverlayStyle) GenerateCSS() string {
 				lines = append(lines, fmt.Sprintf(".msg.ev-%s { background: %s !important; border-color: %s !important; border-left: 3px solid %s !important; }", cat, bgRGBA, hexToRGBA(accentHex, 75), accentHex))
 			} else {
 				lines = append(lines, fmt.Sprintf(".msg.ev-%s { background: %s !important; border-left: 3px solid %s !important; }", cat, bgRGBA, accentHex))
+			}
+			if s.PlatformRowColors || s.EventColorsByPlatform {
+				for _, plat := range orderedOverlayPlatforms {
+					baseBg := s.BgColor
+					if s.PlatformRowColors {
+						if platHex, hasPlat := s.PlatformBgHex(plat); hasPlat {
+							baseBg = platHex
+						}
+					}
+					platAccent := accentHex
+					if s.EventColorsByPlatform {
+						if pa, hasPA := s.platformEventAccentByCategory(plat, cat); hasPA {
+							platAccent = pa
+						}
+					}
+					platBlended := BlendHexColors(baseBg, platAccent, s.EventTintOpacity)
+					platBgRGBA := hexToRGBA(platBlended, eventAlpha)
+					if s.EventColorsByPlatform {
+						if s.ShowCardBorders {
+							lines = append(lines, fmt.Sprintf(".msg.plat-%s.ev-%s { background: %s !important; border-color: %s !important; border-left: 3px solid %s !important; }", plat, cat, platBgRGBA, hexToRGBA(platAccent, 75), platAccent))
+						} else {
+							lines = append(lines, fmt.Sprintf(".msg.plat-%s.ev-%s { background: %s !important; border-left: 3px solid %s !important; }", plat, cat, platBgRGBA, platAccent))
+						}
+					} else if s.PlatformRowColors {
+						lines = append(lines, fmt.Sprintf(".msg.plat-%s.ev-%s { background: %s !important; }", plat, cat, platBgRGBA))
+					}
+				}
 			}
 		}
 	}
@@ -852,28 +889,25 @@ func MarshalUnifiedLayout(layout map[string]UnifiedWidgetLayout) string {
 	return string(raw)
 }
 
+// hexToRGBA converts a #rrggbb or #rrggbbaa color into a CSS rgba() string. The final alpha is the
+// color's own alpha channel (opaque when omitted) multiplied by alphaPct (0..100).
 func hexToRGBA(hex string, alphaPct float64) string {
-	clean := strings.TrimPrefix(strings.TrimSpace(hex), "#")
 	a := clampFloat(alphaPct, 0, 100) / 100.0
-	if len(clean) != 6 {
+	rv, gv, bv, av, ok := parseHexRGBA(hex)
+	if !ok {
 		return fmt.Sprintf("rgba(15, 23, 42, %.2f)", a)
 	}
-	rv, err1 := strconv.ParseInt(clean[0:2], 16, 64)
-	gv, err2 := strconv.ParseInt(clean[2:4], 16, 64)
-	bv, err3 := strconv.ParseInt(clean[4:6], 16, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
-		return fmt.Sprintf("rgba(15, 23, 42, %.2f)", a)
-	}
-	return fmt.Sprintf("rgba(%d, %d, %d, %.2f)", rv, gv, bv, a)
+	return fmt.Sprintf("rgba(%d, %d, %d, %.2f)", rv, gv, bv, a*float64(av)/255.0)
 }
 
+// normalizeHexOrDefault validates a #rrggbb or #rrggbbaa color, returning fallback when invalid.
 func normalizeHexOrDefault(raw, fallback string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return fallback
 	}
 	clean := strings.TrimPrefix(trimmed, "#")
-	if len(clean) != 6 {
+	if len(clean) != 6 && len(clean) != 8 {
 		return fallback
 	}
 	if _, err := strconv.ParseUint(clean, 16, 32); err != nil {
@@ -893,38 +927,41 @@ func roundTenth(v float64) float64 {
 	return math.Round(v*10) / 10
 }
 
+var orderedOverlayPlatforms = []string{
+	"twitch",
+	"youtube",
+	"kick",
+	"tiktok",
+}
+
+func isKnownOverlayPlatform(plat string) bool {
+	switch plat {
+	case "twitch", "youtube", "kick", "tiktok":
+		return true
+	default:
+		return false
+	}
+}
+
 var orderedEventColorCategories = []string{
-	"follow",
-	"sub",
-	"cheer",
-	"superchat",
-	"raid",
-	"redemption",
-	"streak",
-	"like",
+	"positive",
+	"actionable",
 	"moderation",
 }
 
-// EventColorCategory maps an eventlog/chat event kind into one of the 9 colorizable event categories,
-// returning "" for standard chat messages or unrecognized kinds.
+// EventColorCategory maps an eventlog/chat event kind into one of the 3 colorizable event categories
+// ("positive", "actionable", "moderation"), returning "" for standard chat messages, announcements,
+// or unrecognized kinds.
 func EventColorCategory(kind string) string {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "follow", "share":
-		return "follow"
-	case "sub", "resub", "gift_sub", "giftsub", "gift_redemption", "sub_upgrade", "membership", "gift_membership":
-		return "sub"
-	case "cheer", "bits_powerup", "bits_badge_tier", "gift":
-		return "cheer"
-	case "super_chat", "superchat", "super_sticker", "supersticker", "charity_donation":
-		return "superchat"
-	case "raid", "announcement":
-		return "raid"
-	case "redemption":
-		return "redemption"
-	case "watch_streak":
-		return "streak"
-	case "like":
-		return "like"
+	case "follow", "share", "like", "watch_streak",
+		"sub", "resub", "gift_sub", "giftsub", "gift_redemption", "sub_upgrade", "membership", "gift_membership",
+		"cheer", "bits_powerup", "bits_badge_tier", "gift",
+		"super_chat", "superchat", "super_sticker", "supersticker", "charity_donation",
+		"raid":
+		return "positive"
+	case "redemption", "held_for_review":
+		return "actionable"
 	case "moderation":
 		return "moderation"
 	default:
@@ -953,22 +990,10 @@ func (s ChatTTSOverlayStyle) PlatformBgHex(platform string) (string, bool) {
 
 func (s ChatTTSOverlayStyle) eventAccentByCategory(cat string) (string, bool) {
 	switch cat {
-	case "follow":
-		return normalizeHexOrDefault(s.EventColorFollow, "#f43f5e"), true
-	case "sub":
-		return normalizeHexOrDefault(s.EventColorSub, "#8b5cf6"), true
-	case "cheer":
-		return normalizeHexOrDefault(s.EventColorCheer, "#f59e0b"), true
-	case "superchat":
-		return normalizeHexOrDefault(s.EventColorSuperChat, "#10b981"), true
-	case "raid":
-		return normalizeHexOrDefault(s.EventColorRaid, "#38bdf8"), true
-	case "redemption":
-		return normalizeHexOrDefault(s.EventColorRedemption, "#14b8a6"), true
-	case "streak":
-		return normalizeHexOrDefault(s.EventColorStreak, "#f97316"), true
-	case "like":
-		return normalizeHexOrDefault(s.EventColorLike, "#fe2c55"), true
+	case "positive":
+		return normalizeHexOrDefault(s.EventColorPositive, "#34d399"), true
+	case "actionable":
+		return normalizeHexOrDefault(s.EventColorActionable, "#f59e0b"), true
 	case "moderation":
 		return normalizeHexOrDefault(s.EventColorMod, "#ef4444"), true
 	default:
@@ -976,7 +1001,56 @@ func (s ChatTTSOverlayStyle) eventAccentByCategory(cat string) (string, bool) {
 	}
 }
 
-// EventAccentHex returns the configured accent hex color for the given event kind when EventTypeColors is enabled.
+// EffectivePlatformEventColors returns the 3 event-category accent colors for platform,
+// falling back per-field to the global event colors.
+func (s ChatTTSOverlayStyle) EffectivePlatformEventColors(platform string) PlatformEventColors {
+	pos := normalizeHexOrDefault(s.EventColorPositive, "#34d399")
+	act := normalizeHexOrDefault(s.EventColorActionable, "#f59e0b")
+	mod := normalizeHexOrDefault(s.EventColorMod, "#ef4444")
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if cols, ok := s.PlatformEventColors[plat]; ok {
+		pos = normalizeHexOrDefault(cols.Positive, pos)
+		act = normalizeHexOrDefault(cols.Actionable, act)
+		mod = normalizeHexOrDefault(cols.Mod, mod)
+	}
+	return PlatformEventColors{
+		Positive:   pos,
+		Actionable: act,
+		Mod:        mod,
+	}
+}
+
+func (s ChatTTSOverlayStyle) platformEventAccentByCategory(platform, cat string) (string, bool) {
+	cols := s.EffectivePlatformEventColors(platform)
+	switch cat {
+	case "positive":
+		return cols.Positive, true
+	case "actionable":
+		return cols.Actionable, true
+	case "moderation":
+		return cols.Mod, true
+	default:
+		return "", false
+	}
+}
+
+// EventAccentForPlatform returns the configured accent hex color for platform and event kind
+// when EventTypeColors is enabled, honoring EventColorsByPlatform when active.
+func (s ChatTTSOverlayStyle) EventAccentForPlatform(platform, kind string) (string, bool) {
+	if !s.EventTypeColors {
+		return "", false
+	}
+	cat := EventColorCategory(kind)
+	if cat == "" {
+		return "", false
+	}
+	if s.EventColorsByPlatform {
+		return s.platformEventAccentByCategory(platform, cat)
+	}
+	return s.eventAccentByCategory(cat)
+}
+
+// EventAccentHex returns the configured global accent hex color for the given event kind when EventTypeColors is enabled.
 func (s ChatTTSOverlayStyle) EventAccentHex(kind string) (string, bool) {
 	if !s.EventTypeColors {
 		return "", false
@@ -1004,33 +1078,44 @@ func PlatformNameHex(platform string) (string, bool) {
 	}
 }
 
-func parseHexRGB(hex string) (r, g, b int, ok bool) {
+// parseHexRGBA parses #rrggbb (alpha 255) or #rrggbbaa into 0..255 channels.
+func parseHexRGBA(hex string) (r, g, b, a int, ok bool) {
 	clean := strings.TrimPrefix(strings.TrimSpace(hex), "#")
-	if len(clean) != 6 {
-		return 0, 0, 0, false
+	if len(clean) != 6 && len(clean) != 8 {
+		return 0, 0, 0, 0, false
 	}
-	rv, err1 := strconv.ParseInt(clean[0:2], 16, 64)
-	gv, err2 := strconv.ParseInt(clean[2:4], 16, 64)
-	bv, err3 := strconv.ParseInt(clean[4:6], 16, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
-		return 0, 0, 0, false
+	v, err := strconv.ParseUint(clean, 16, 32)
+	if err != nil {
+		return 0, 0, 0, 0, false
 	}
-	return int(rv), int(gv), int(bv), true
+	if len(clean) == 6 {
+		return int(v>>16) & 0xFF, int(v>>8) & 0xFF, int(v) & 0xFF, 0xFF, true
+	}
+	return int(v>>24) & 0xFF, int(v>>16) & 0xFF, int(v>>8) & 0xFF, int(v) & 0xFF, true
 }
 
-// BlendHexColors linearly blends accentPct% (0..100) of accentHex over baseHex, returning a #rrggbb hex string.
-func BlendHexColors(baseHex, accentHex string, accentPct float64) string {
-	br, bg, bb, ok1 := parseHexRGB(baseHex)
-	if !ok1 {
-		br, bg, bb = 15, 23, 42
+// formatHexRGBA renders #rrggbb for opaque colors and #rrggbbaa otherwise.
+func formatHexRGBA(r, g, b, a int) string {
+	if a >= 0xFF {
+		return fmt.Sprintf("#%02x%02x%02x", r, g, b)
 	}
-	ar, ag, ab, ok2 := parseHexRGB(accentHex)
+	return fmt.Sprintf("#%02x%02x%02x%02x", r, g, b, max(0, a))
+}
+
+// BlendHexColors linearly blends accentPct% (0..100) of accentHex over baseHex across all RGBA channels,
+// returning #rrggbb when the result is opaque or #rrggbbaa otherwise.
+func BlendHexColors(baseHex, accentHex string, accentPct float64) string {
+	br, bg, bb, ba, ok1 := parseHexRGBA(baseHex)
+	if !ok1 {
+		br, bg, bb, ba = 15, 23, 42, 0xFF
+	}
+	ar, ag, ab, aa, ok2 := parseHexRGBA(accentHex)
 	if !ok2 {
-		return fmt.Sprintf("#%02x%02x%02x", br, bg, bb)
+		return formatHexRGBA(br, bg, bb, ba)
 	}
 	t := clampFloat(accentPct, 0, 100) / 100.0
-	rr := max(0, min(255, int(math.Round(float64(br)*(1-t)+float64(ar)*t))))
-	rg := max(0, min(255, int(math.Round(float64(bg)*(1-t)+float64(ag)*t))))
-	rb := max(0, min(255, int(math.Round(float64(bb)*(1-t)+float64(ab)*t))))
-	return fmt.Sprintf("#%02x%02x%02x", rr, rg, rb)
+	lerp := func(x, y int) int {
+		return max(0, min(255, int(math.Round(float64(x)*(1-t)+float64(y)*t))))
+	}
+	return formatHexRGBA(lerp(br, ar), lerp(bg, ag), lerp(bb, ab), lerp(ba, aa))
 }

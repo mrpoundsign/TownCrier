@@ -2366,7 +2366,9 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 	style.UseUserNameColors = true
 	style.EventTypeColors = true
 	style.EventTintOpacity = 25
-	style.EventColorFollow = "#ff2266"
+	style.EventColorPositive = "#ff2266"
+	style.EventColorActionable = "#ffaa00"
+	style.EventColorMod = "#ee1122"
 	style.ShowUserAvatars = true
 	style.PlatformBadgeMode = "both"
 	cfg.WebSocket.OverlayStyleJSON = style.MarshalJSONString()
@@ -2410,7 +2412,9 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 		{ID: "ev-redeem", CreatedAt: time.Now(), Platform: "twitch", Kind: "redemption", UserName: "redeemer", RawText: "hydrate"},
 		{ID: "ev-streak", CreatedAt: time.Now(), Platform: "twitch", Kind: "watch_streak", UserName: "streaker", RawText: "5 streams"},
 		{ID: "ev-like", CreatedAt: time.Now(), Platform: "tiktok", Kind: "like", UserName: "liker", RawText: "liked"},
-		{ID: "ev-mod", CreatedAt: time.Now(), Platform: "twitch", Kind: "message", Outcome: eventlog.OutcomeHeldForReview, UserName: "held", RawText: "held msg"},
+		{ID: "ev-held", CreatedAt: time.Now(), Platform: "twitch", Kind: "message", Outcome: eventlog.OutcomeHeldForReview, UserName: "held", RawText: "held msg"},
+		{ID: "ev-mod", CreatedAt: time.Now(), Platform: "twitch", Kind: "moderation", Outcome: eventlog.OutcomeModerationEvent, UserName: "mod", RawText: "deleted msg"},
+		{ID: "ev-announce", CreatedAt: time.Now(), Platform: "twitch", Kind: "announcement", UserName: "broadcaster", RawText: "stream update"},
 	}
 	lv.totalCount = len(lv.entries)
 	lv.mu.Unlock()
@@ -2421,17 +2425,62 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 	chatCached := lv.rowCache["chat-tw"]
 	followCached := lv.rowCache["ev-follow"]
 	gsubCached := lv.rowCache["ev-gsub"]
+	redeemCached := lv.rowCache["ev-redeem"]
+	heldCached := lv.rowCache["ev-held"]
 	modCached := lv.rowCache["ev-mod"]
+	announceCached := lv.rowCache["ev-announce"]
 	lv.mu.Unlock()
 
-	if chatCached == nil || followCached == nil || gsubCached == nil || modCached == nil {
+	if chatCached == nil || followCached == nil || gsubCached == nil || redeemCached == nil || heldCached == nil || modCached == nil || announceCached == nil {
 		t.Fatal("expected all test rows in rowCache")
 	}
 
-	// Platform background applied to chat-tw
+	// Platform background applied to chat-tw and announcement (announcements stay uncolored like normal chat)
 	wantTwitchBg, _ := parseHexColor("#221144")
+	wantTwitchOddBg := color.NRGBA{R: wantTwitchBg.R + 6, G: wantTwitchBg.G + 9, B: wantTwitchBg.B + 12, A: wantTwitchBg.A}
 	if chatCached.rowBg.FillColor != wantTwitchBg {
 		t.Fatalf("expected twitch chat row bg %v, got %v", wantTwitchBg, chatCached.rowBg.FillColor)
+	}
+	if announceCached.rowBg.FillColor != wantTwitchOddBg {
+		t.Fatalf("expected announcement row bg %v (same as normal odd chat row), got %v", wantTwitchOddBg, announceCached.rowBg.FillColor)
+	}
+	wantActionableAccent, _ := parseHexColor("#ffaa00")
+	wantActionableTint := blendNRGBA(wantTwitchBg, wantActionableAccent, 0.25)
+	wantActionableOddTint := blendNRGBA(wantTwitchOddBg, wantActionableAccent, 0.25)
+	if redeemCached.rowBg.FillColor != wantActionableTint {
+		t.Fatalf("expected redemption row bg %v, got %v", wantActionableTint, redeemCached.rowBg.FillColor)
+	}
+	if heldCached.rowBg.FillColor != wantActionableOddTint {
+		t.Fatalf("expected held_for_review row bg %v, got %v", wantActionableOddTint, heldCached.rowBg.FillColor)
+	}
+	wantModAccent, _ := parseHexColor("#ee1122")
+	wantModTint := blendNRGBA(wantTwitchBg, wantModAccent, 0.25)
+	if modCached.rowBg.FillColor != wantModTint {
+		t.Fatalf("expected moderation row bg %v, got %v", wantModTint, modCached.rowBg.FillColor)
+	}
+
+	// Per-platform event colors override global event accents when EventColorsByPlatform is enabled
+	byPlatStyle := style
+	byPlatStyle.PlatformRowColors = false
+	byPlatStyle.EventTintOpacity = 100
+	byPlatStyle.EventColorPositive = "#34d399"
+	byPlatStyle.PlatformEventColors = map[string]ws.PlatformEventColors{
+		"twitch":  {Positive: "#9146ff"},
+		"youtube": {Positive: "#ff0000"},
+	}
+	byPlatStyle.EventColorsByPlatform = true
+	_, twAccent := resolveLogRowColors(0, eventlog.Entry{Platform: "twitch", Kind: "follow"}, byPlatStyle)
+	_, ytAccent := resolveLogRowColors(0, eventlog.Entry{Platform: "youtube", Kind: "follow"}, byPlatStyle)
+	wantTwAcc, _ := parseHexColor("#9146ff")
+	wantYtAcc, _ := parseHexColor("#ff0000")
+	if twAccent != wantTwAcc || ytAccent != wantYtAcc {
+		t.Fatalf("expected per-platform accents twitch=%v youtube=%v, got %v / %v", wantTwAcc, wantYtAcc, twAccent, ytAccent)
+	}
+	byPlatStyle.EventColorsByPlatform = false
+	_, globalAccent := resolveLogRowColors(0, eventlog.Entry{Platform: "twitch", Kind: "follow"}, byPlatStyle)
+	wantGlobalAcc, _ := parseHexColor("#34d399")
+	if globalAccent != wantGlobalAcc {
+		t.Fatalf("expected global accent %v when EventColorsByPlatform=false, got %v", wantGlobalAcc, globalAccent)
 	}
 
 	// Dark user color lifted to readable luminance on dark background, rendered without per-row ThemeOverride

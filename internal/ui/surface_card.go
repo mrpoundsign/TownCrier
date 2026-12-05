@@ -724,8 +724,9 @@ func NewScaledCustomBadgePill(text string, accent color.NRGBA, scale float32) fy
 	}
 	padS := chatPaddingScale(scale)
 	fill := blendNRGBA(colorObsidianSlate, accent, 0.22)
-	border := color.NRGBA{R: accent.R, G: accent.G, B: accent.B, A: 0xCC}
+	border := color.NRGBA{R: accent.R, G: accent.G, B: accent.B, A: uint8(int(accent.A) * 0xCC / 0xFF)}
 	fg := ensureReadableOnDark(accent)
+	fg.A = 0xFF // keep pill text legible even when the accent is translucent
 
 	bg := canvas.NewRectangle(fill)
 	bg.CornerRadius = 10 * padS

@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -70,6 +71,58 @@ func TestOverlayColorFieldHexAndOpacity(t *testing.T) {
 	cf.SetOpacity(25)
 	require.Equal(t, "#ff00aa", cf.ColorHex())
 	require.Equal(t, 25, cf.Opacity())
+}
+
+func TestOverlayColorFieldPreservesAlpha(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	parsed, ok := parseHexColor("#38BDF880")
+	require.True(t, ok)
+	require.Equal(t, color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0x80}, parsed)
+	require.Equal(t, "#38bdf880", formatHexColor(parsed))
+	require.Equal(t, "#38bdf8", formatHexColor(color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}))
+	_, bad := parseHexColor("#38bdf88")
+	require.False(t, bad)
+
+	// Plain color fields persist the picker's alpha as #rrggbbaa (regression: alpha reset to 255 on save).
+	plain := newOverlayColorField(nil, "Follow", "#f43f5e", false, 100, nil)
+	plain.applyPicked(color.NRGBA{R: 0xF4, G: 0x3F, B: 0x5E, A: 0x40})
+	require.Equal(t, "#f43f5e40", plain.ColorHex())
+	plain.SetColorHex(plain.ColorHex())
+	require.Equal(t, "#f43f5e40", plain.ColorHex())
+	plain.hexEntry.SetText("#10b981cc")
+	require.Equal(t, "#10b981cc", plain.ColorHex())
+
+	// Fields with a dedicated opacity slider route picker alpha to the slider and keep the hex opaque.
+	withOp := newOverlayColorField(nil, "Background", "#0f172a", true, 86, nil)
+	withOp.applyPicked(color.NRGBA{R: 0x11, G: 0x22, B: 0x33, A: 0x80})
+	require.Equal(t, "#112233", withOp.ColorHex())
+	require.Equal(t, 50, withOp.Opacity())
+	withOp.hexEntry.SetText("#445566ff")
+	require.Equal(t, "#445566", withOp.ColorHex())
+	require.Equal(t, 100, withOp.Opacity())
+}
+
+func TestBlendNRGBAAndReadableKeepAlpha(t *testing.T) {
+	opaque := blendNRGBA(color.NRGBA{A: 0xFF}, color.NRGBA{R: 200, A: 0xFF}, 0.5)
+	require.Equal(t, uint8(0xFF), opaque.A)
+
+	mixed := blendNRGBA(color.NRGBA{A: 0xFF}, color.NRGBA{R: 200, A: 0x00}, 0.5)
+	require.Equal(t, uint8(100), mixed.R)
+	require.Equal(t, uint8(0x80), mixed.A)
+
+	require.Equal(t, uint8(0x40), ensureReadableOnDark(color.NRGBA{R: 0x10, G: 0x10, B: 0x10, A: 0x40}).A)
+}
+
+func TestResolveLogRowColorsKeepsAlpha(t *testing.T) {
+	st := ws.DefaultChatTTSOverlayStyle()
+	st.BgColor = "#0f172a80"
+	st.EventTypeColors = false
+	bg, _ := resolveLogRowColors(0, eventlog.Entry{Kind: "message", Platform: "twitch"}, st)
+	require.Equal(t, uint8(0x80), color.NRGBAModel.Convert(bg).(color.NRGBA).A)
+	bgOdd, _ := resolveLogRowColors(1, eventlog.Entry{Kind: "message", Platform: "twitch"}, st)
+	require.Equal(t, uint8(0x80), color.NRGBAModel.Convert(bgOdd).(color.NRGBA).A)
 }
 
 func TestOBSPanelSectionsAndOptInDesignerToggle(t *testing.T) {
@@ -175,7 +228,7 @@ func TestChatTTSStyleEditorPlatformAndEventColorsPersistAndNotify(t *testing.T) 
 	ed.platBgTwitch.SetColorHex("#2a1155")
 	ed.eventTypeColors.SetChecked(true)
 	ed.eventTintSlider.SetValue(30)
-	ed.evColorFollow.SetColorHex("#ff1155")
+	ed.evColorPositive.SetColorHex("#ff1155")
 
 	st := ed.readState()
 	ed.persist(st.GenerateCSS(), st.MarshalJSONString(), "", false)
@@ -190,8 +243,54 @@ func TestChatTTSStyleEditorPlatformAndEventColorsPersistAndNotify(t *testing.T) 
 	ed.resetToDefault()
 	require.False(t, ed.platformRowColors.Checked)
 	require.True(t, ed.eventTypeColors.Checked)
+	require.False(t, ed.eventColorsByPlatform.Checked)
 	require.Equal(t, "#1c1433", ed.platBgTwitch.ColorHex())
-	require.Equal(t, "#f43f5e", ed.evColorFollow.ColorHex())
+	require.Equal(t, "#34d399", ed.evColorPositive.ColorHex())
+}
+
+func TestChatTTSStyleEditorPerPlatformEventColorsVisibilityAndPersist(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	tw := cfg.Platforms["twitch"]
+	tw.Enabled = true
+	cfg.Platforms["twitch"] = tw
+	for _, p := range []string{"youtube", "kick", "tiktok"} {
+		pc := cfg.Platforms[p]
+		pc.Enabled = false
+		cfg.Platforms[p] = pc
+	}
+
+	view, sess := newIsolatedOverlaySettingsView(t, cfg)
+	ed := view.overlayChatTTSEd
+	require.NotNil(t, ed)
+	ed.syncSave = true
+
+	require.True(t, ed.globalEvColorsBox.Visible())
+	require.False(t, ed.platEvColorsBox.Visible())
+
+	ed.eventColorsByPlatform.SetChecked(true)
+	require.False(t, ed.globalEvColorsBox.Visible())
+	require.True(t, ed.platEvColorsBox.Visible())
+	require.True(t, ed.platEvGroups["twitch"].Visible())
+	require.False(t, ed.platEvGroups["youtube"].Visible())
+	require.False(t, ed.platEvGroups["kick"].Visible())
+	require.False(t, ed.platEvGroups["tiktok"].Visible())
+
+	ed.platEvFields["twitch"].positive.SetColorHex("#9146ff")
+	st := ed.readState()
+	ed.persist(st.GenerateCSS(), st.MarshalJSONString(), "", false)
+
+	gotCfg := sess.Config()
+	require.Contains(t, gotCfg.WebSocket.OverlayStyleJSON, `"eventColorsByPlatform":true`)
+	require.Contains(t, gotCfg.WebSocket.OverlayStyleJSON, `"positive":"#9146ff"`)
+	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, ".msg.plat-twitch.ev-positive")
+	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, "border-left: 3px solid #9146ff !important;")
+
+	ed.resetToDefault()
+	require.False(t, ed.eventColorsByPlatform.Checked)
+	require.True(t, ed.globalEvColorsBox.Visible())
+	require.False(t, ed.platEvColorsBox.Visible())
 }
 
 func TestSubtitlesStyleEditorPersistAndReset(t *testing.T) {

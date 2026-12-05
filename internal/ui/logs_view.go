@@ -3251,7 +3251,10 @@ func (v *LogsView) buildDateSeparatorRow(t time.Time) fyne.CanvasObject {
 }
 
 func effectiveEventKindForColor(e eventlog.Entry) string {
-	if e.Outcome == eventlog.OutcomeHeldForReview || e.Outcome == eventlog.OutcomeModerationEvent {
+	if e.Outcome == eventlog.OutcomeHeldForReview {
+		return "held_for_review"
+	}
+	if e.Outcome == eventlog.OutcomeModerationEvent {
 		return "moderation"
 	}
 	return e.Kind
@@ -3274,12 +3277,12 @@ func resolveLogRowColors(rowIdx int, e eventlog.Entry, st ws.ChatTTSOverlayStyle
 			R: uint8(min(255, int(baseCol.R)+6)),
 			G: uint8(min(255, int(baseCol.G)+9)),
 			B: uint8(min(255, int(baseCol.B)+12)),
-			A: 0xFF,
+			A: baseCol.A,
 		}
 	}
 	if st.EventTypeColors {
 		effKind := effectiveEventKindForColor(e)
-		if accentHex, hasEv := st.EventAccentHex(effKind); hasEv {
+		if accentHex, hasEv := st.EventAccentForPlatform(e.Platform, effKind); hasEv {
 			if ac, aOK := parseHexColor(accentHex); aOK {
 				return blendNRGBA(baseCol, ac, st.EventTintOpacity/100.0), ac
 			}
@@ -3358,7 +3361,10 @@ func logAlertBadge(kind string) (string, badgeTone) {
 		return "GIFT SUB", badgeSky
 	case "raid", "announcement":
 		return "RAID", badgeSky
-	case "redemption":
+	case "redemption", "held_for_review":
+		if strings.EqualFold(strings.TrimSpace(kind), "held_for_review") {
+			return "HELD", badgeAmber
+		}
 		return "REDEEM", badgeEmerald
 	case "watch_streak":
 		return "STREAK", badgeAmber
@@ -3655,7 +3661,7 @@ func (v *LogsView) buildMessageCellWithStyle(e eventlog.Entry, s float32, st ws.
 	if alertLabel := logAlertBadgeLabel(e); alertLabel != "" {
 		var pill fyne.CanvasObject
 		if st.EventTypeColors {
-			if accentHex, ok := st.EventAccentHex(effectiveEventKindForColor(e)); ok {
+			if accentHex, ok := st.EventAccentForPlatform(e.Platform, effectiveEventKindForColor(e)); ok {
 				if ac, aOK := parseHexColor(accentHex); aOK {
 					pill = NewScaledCustomBadgePill(alertLabel, ac, s)
 				}
