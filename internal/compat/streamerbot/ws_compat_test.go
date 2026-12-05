@@ -618,3 +618,95 @@ func TestWSBridgePhase3Helpers(t *testing.T) {
 	require.Equal(t, "1", backend.firedTrigArg["x"])
 	backend.mu.Unlock()
 }
+
+func TestWSServerChatRDPayloadsAndDebugToggle(t *testing.T) {
+	srv := NewWSServer(&mockWSBackend{})
+	require.False(t, srv.IsDebug())
+	srv.SetDebug(true)
+	require.True(t, srv.IsDebug())
+
+	// 1. Twitch.ChatMessage
+	src, evType, data, ok := mapChatEventToSB(&chat.Event{
+		ID:          "tw-msg-1",
+		Platform:    "twitch",
+		Channel:     "mrpoundsign",
+		Kind:        chat.EventKindMessage,
+		UserID:      "100",
+		UserName:    "octothorpebot",
+		DisplayName: "OctothorpeBot",
+		UserColor:   "#38BDF8",
+		Roles:       []string{"moderator", "subscriber"},
+		Text:        "hello Kappa world",
+		EmoteSpans:  []chat.EmoteSpan{{ID: "25", Name: "Kappa", Start: 6, End: 11}},
+	})
+	require.True(t, ok)
+	require.Equal(t, "Twitch", src)
+	require.Equal(t, "ChatMessage", evType)
+	require.Equal(t, "tw-msg-1", data["messageId"])
+	require.NotNil(t, data["meta"])
+	u, _ := data["user"].(map[string]any)
+	require.Equal(t, "OctothorpeBot", u["name"])
+	require.Equal(t, 3, u["role"])
+	badges, _ := u["badges"].([]map[string]any)
+	require.Len(t, badges, 1)
+	require.Equal(t, "moderator", badges[0]["name"])
+	parts, _ := data["parts"].([]map[string]any)
+	require.Len(t, parts, 3)
+	require.Equal(t, "emote", parts[1]["type"])
+	require.Equal(t, "Kappa", parts[1]["text"])
+	require.Contains(t, parts[1]["imageUrl"], "emoticons/v2/25/")
+
+	// 2. Kick.ChatMessage
+	src, evType, data, ok = mapChatEventToSB(&chat.Event{
+		ID:          "kick-msg-1",
+		Platform:    "kick",
+		Channel:     "mrpoundsign",
+		Kind:        chat.EventKindMessage,
+		UserID:      "200",
+		UserName:    "mrpoundsign",
+		DisplayName: "MrPoundSign",
+		AvatarURL:   "https://example.com/avatar.png",
+		Roles:       []string{"broadcaster", "subscriber"},
+		Text:        "hi kick",
+	})
+	require.True(t, ok)
+	require.Equal(t, "Kick", src)
+	require.Equal(t, "ChatMessage", evType)
+	require.Equal(t, "kick-msg-1", data["messageId"])
+	ku, _ := data["user"].(map[string]any)
+	require.Equal(t, 4, ku["role"])
+	require.Equal(t, "https://example.com/avatar.png", ku["profilePicture"])
+	kBadges, _ := ku["badges"].([]map[string]any)
+	require.Len(t, kBadges, 2)
+	require.Equal(t, "broadcaster", kBadges[0]["id"])
+	require.NotNil(t, data["sender"])
+
+	// 3. YouTube.Message (data.message must be string + broadcast object present)
+	src, evType, data, ok = mapChatEventToSB(&chat.Event{
+		ID:                "yt-msg-1",
+		Platform:          "youtube",
+		Channel:           "UC123",
+		StreamID:          "vid-9",
+		StreamOrientation: "vertical",
+		Kind:              chat.EventKindMessage,
+		UserID:            "UCuser",
+		UserName:          "ytviewer",
+		DisplayName:       "YTViewer",
+		Roles:             []string{"subscriber"},
+		Text:              "!hello :wave:",
+	})
+	require.True(t, ok)
+	require.Equal(t, "YouTube", src)
+	require.Equal(t, "Message", evType)
+	require.Equal(t, "yt-msg-1", data["eventId"])
+	msgStr, isStr := data["message"].(string)
+	require.True(t, isStr)
+	require.Equal(t, "!hello :wave:", msgStr)
+	bc, _ := data["broadcast"].(map[string]any)
+	require.Equal(t, "vid-9", bc["id"])
+	require.Equal(t, "UC123", bc["channelId"])
+	require.Equal(t, []string{"vertical"}, bc["tags"])
+	yu, _ := data["user"].(map[string]any)
+	require.Equal(t, true, yu["isSponsor"])
+	require.Contains(t, yu["url"], "UCuser")
+}

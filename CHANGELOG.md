@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **Streamer.bot Numeric `GlobalSet` (`122`) & Host ChatRD Bridge (`internal/compat/streamerbot`, `internal/app`)**:
+  - Mapped numeric Streamer.bot `Core.Globals.GlobalSet` (`type: 122`) sub-actions in the `.sb` importer with `destination` (`0` = global, `1` = user) and `persisted` (`global_persistent` vs. `global_ephemeral`) scope detection plus readable `Set Global Variable (<name>)` step labels, and removed internal `(Part 4c)` tags from C# preview notes.
+  - Added host `PlatformAction` handlers for Twitch `automod_resolve` (`ResolveAutoModMessage`), `oauth_credentials` (`TwitchOAuthToken` / `TwitchClientId`), and YouTube `monitored_broadcasts` (`ActiveStreams` JSON snapshot).
+  - Updated `mapChatEventToSB` (`Twitch.ChatMessage`, `Kick.ChatMessage`, `YouTube.Message`) to emit Streamer.bot 1.0 `messageId`/`eventId`, structured `parts`, `badges`, `role`, `meta`, Kick `sender`/`profilePicture`, and YouTube string `message` + `broadcast` payloads, added an **Enable Streamer.bot Debug Logging** toggle (`bot.streamerbot.debug_logging`) on **Bot → Streamer.bot**, and enriched Kick `AvatarURL` via Public API v1 (`GET /public/v1/users?id=...`) with 1-hour caching (`LookupAvatarByUserID`).
 - **Optional Chat Send Bar & Error Toaster in Chat Log Windows (`pkg/config`, `internal/ui`)**:
   - Added opt-in **Show Send Chat Bar in Chat Log Windows** (`LoggingConfig.ShowChatInput` under **Settings → General → Display & Appearance → Chat Feed Display**) and per-window **Send Chat Bar** (`LiveLogPreset.ShowChatInput` in Live Log preset dialogs) for Search History, Dashboard Activity Feed, and detached Live Log windows.
   - Added a platform-icon target pulldown filtered to configured enabled platforms (`All Enabled Platforms` with best-effort delivery, or individual enabled platforms) and an in-window error toaster showing the failure reason whenever sending fails.

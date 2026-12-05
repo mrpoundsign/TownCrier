@@ -629,9 +629,9 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		}
 		rep.TargetKind = "csharp"
 		if method != "" {
-			rep.Note = fmt.Sprintf("Execute C# Method %s() — requires the optional C# Sidecar (Part 4c) or manual port", method)
+			rep.Note = fmt.Sprintf("Execute C# Method %s() — requires the optional C# Sidecar or manual port", method)
 		} else {
-			rep.Note = "Execute C# Method — requires the optional C# Sidecar (Part 4c) or manual port"
+			rep.Note = "Execute C# Method — requires the optional C# Sidecar or manual port"
 		}
 		return nil, rep, nil
 	}
@@ -678,7 +678,7 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 			return &base, rep, nil
 		}
 		rep.TargetKind = "csharp"
-		rep.Note = fmt.Sprintf("Execute C# Code (%d lines) — requires the optional C# Sidecar (Part 4c) or manual port", lines)
+		rep.Note = fmt.Sprintf("Execute C# Code (%d lines) — requires the optional C# Sidecar or manual port", lines)
 		return nil, rep, nil
 	}
 
@@ -753,12 +753,12 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		}
 		return &base, rep, nil
 
-	case (sa.Type.HasInt && sa.Type.Int == 123) ||
+	case (sa.Type.HasInt && (sa.Type.Int == 122 || sa.Type.Int == 123)) ||
 		matchesAnySubType(srcType,
 			"core.arguments.setargument", "setargument",
 			"core.globals.globalset", "globalset", "setglobal",
 			"core.globals.userglobalset", "userglobalset", "setuserglobal"):
-		mapped, outRep := mapSetVarSubAction(base, rep, srcType, srcName, sa.Raw)
+		mapped, outRep := mapSetVarSubAction(base, rep, srcType, srcName, sa.Raw, sa.Type.HasInt && sa.Type.Int == 122)
 		return mapped, outRep, nil
 
 	case matchesAnySubType(srcType,
@@ -1071,12 +1071,13 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 	}
 }
 
-func mapSetVarSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+func mapSetVarSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, raw map[string]any, isNumericGlobalSet bool) (*config.BotSubActionDef, SubActionReport) {
 	scope := "arg"
+	dest, hasDest := rawInt(raw, "destination")
 	switch {
-	case strings.Contains(srcType, "userglobal") || strings.Contains(srcType, "user"):
+	case strings.Contains(srcType, "userglobal") || strings.Contains(srcType, "user") || (isNumericGlobalSet && hasDest && dest == 1):
 		scope = "user_persistent"
-	case strings.Contains(srcType, "global"):
+	case isNumericGlobalSet || strings.Contains(srcType, "global"):
 		scope = "global_persistent"
 		if persisted, ok := rawBool(raw, "persisted", "persistent"); ok && !persisted {
 			scope = "global_ephemeral"
@@ -1109,6 +1110,11 @@ func friendlySBStepName(sa SBSubAction, normType string) string {
 		return "Twitch: Add Target Info"
 	case (sa.Type.HasInt && sa.Type.Int == 51) || matchesAnySubType(normType, "twitch.user.getfollowage", "twitch.user.getfollowageinfo", "getfollowage", "getfollowageinfo", "followage"):
 		return "Twitch: Get Follow Age"
+	case (sa.Type.HasInt && sa.Type.Int == 122) || matchesAnySubType(normType, "core.globals.globalset", "globalset", "setglobal"):
+		if k := strings.TrimSpace(rawString(sa.Raw, "variableName", "name", "key", "varName")); k != "" {
+			return "Set Global Variable (" + k + ")"
+		}
+		return "Set Global Variable"
 	case (sa.Type.HasInt && sa.Type.Int == 123) || matchesAnySubType(normType, "core.arguments.setargument", "setargument"):
 		if k := strings.TrimSpace(rawString(sa.Raw, "variableName", "name", "key", "varName")); k != "" {
 			return "Set Argument (" + k + ")"

@@ -288,6 +288,7 @@ type BotStreamerBotConfig struct {
 	BridgePort          int    `json:"bridge_port,omitempty"`
 	BridgeEndpoint      string `json:"bridge_endpoint,omitempty"`
 	BridgeForwardEvents bool   `json:"bridge_forward_events,omitempty"`
+	DebugLogging        bool   `json:"debug_logging,omitempty"`
 }
 
 // DefaultBotAutomationConfig returns sensible default bot automation settings with Disabled state.

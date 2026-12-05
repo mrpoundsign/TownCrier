@@ -698,3 +698,41 @@ func TestMapPackagePhase5TwitchHelixMappings(t *testing.T) {
 	require.Equal(t, "color", subs[9].Mode)
 	require.Equal(t, "#38BDF8", subs[9].Value)
 }
+
+func TestMapPackageNumericGlobalSet122(t *testing.T) {
+	t.Parallel()
+	jsonExport := `{
+		"data": {
+			"actions": [{
+				"id": "9835733a-5c12-4566-8c27-14db3b3caea4",
+				"name": "[YouTube] Member Emotes",
+				"enabled": true,
+				"subActions": [
+					{"id": "g-persist", "type": 122, "destination": 0, "variableName": "chatrdytcustomemotes", "persisted": true, "source": 0, "value": "%chatrdytcustomemotes%", "autoType": true, "enabled": true},
+					{"id": "g-ephem", "type": 122, "destination": 0, "variableName": "tempKey", "persisted": false, "value": "val2", "enabled": true},
+					{"id": "g-user", "type": 122, "destination": 1, "variableName": "userKey", "persisted": true, "value": "val3", "enabled": true}
+				]
+			}]
+		}
+	}`
+	pkg, err := DecodeString(jsonExport)
+	require.NoError(t, err)
+	res := MapPackage(pkg, MapOptions{})
+	require.Len(t, res.Actions, 1)
+	act := res.Actions[0]
+	require.Equal(t, StatusSupported, act.Status)
+	require.Len(t, act.Action.SubActions, 3)
+
+	require.Equal(t, "Set Global Variable (chatrdytcustomemotes)", act.SubActionReports[0].SourceName)
+	require.Equal(t, StatusSupported, act.SubActionReports[0].Status)
+	require.Equal(t, "set_var", act.Action.SubActions[0].Kind)
+	require.Equal(t, "global_persistent", act.Action.SubActions[0].Scope)
+	require.Equal(t, "chatrdytcustomemotes", act.Action.SubActions[0].Key)
+	require.Equal(t, "%chatrdytcustomemotes%", act.Action.SubActions[0].Value)
+
+	require.Equal(t, "global_ephemeral", act.Action.SubActions[1].Scope)
+	require.Equal(t, "tempKey", act.Action.SubActions[1].Key)
+
+	require.Equal(t, "user_persistent", act.Action.SubActions[2].Scope)
+	require.Equal(t, "userKey", act.Action.SubActions[2].Key)
+}

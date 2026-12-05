@@ -102,6 +102,7 @@ type BotTabView struct {
 	sbServerStatusLbl     *widget.Label
 	sbServerEnabledChk    *widget.Check
 	sbDedicatedChk        *widget.Check
+	sbDebugLoggingChk     *widget.Check
 	sbServerHostEntry     *ScrollPassEntry
 	sbServerPortEntry     *ScrollPassEntry
 	sbServerPasswordEntry *widget.Entry

@@ -644,3 +644,58 @@ func TestKickUnbanUser(t *testing.T) {
 	}
 }
 
+func TestKickLookupAvatarByUserIDPublicAPIAndFallback(t *testing.T) {
+	store := secrets.NewMemoryStore()
+	var publicHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/public/v1/users" && r.URL.Query().Get("id") == "77":
+			publicHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"user_id":77,"name":"MrPoundsign","profile_picture":"https://files.kick.com/images/user/77/avatar.webp"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/channels/mychan/users/legacyuser":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"profile_pic":"https://files.kick.com/avatars/legacy.jpg"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	oauth := NewOAuthManager("kick-cid", "kick-sec", store)
+	oauth.SetEndpoints(srv.URL+"/oauth/authorize", srv.URL+"/oauth/token", srv.URL+"/public/v1")
+	if err := oauth.SaveToken(&TokenData{
+		AccessToken: "kick-tok",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauth)
+	conn.SetPublicAPIBaseURL(srv.URL + "/public/v1")
+	conn.mu.Lock()
+	conn.apiBaseURL = srv.URL
+	conn.httpClient = srv.Client()
+	conn.mu.Unlock()
+
+	// 1. Public API v1 lookup hits /public/v1/users?id=77 once and caches both ID and slug keys.
+	const wantPublic = "https://files.kick.com/images/user/77/avatar.webp"
+	if got := conn.LookupAvatarByUserID(context.Background(), "77", "mychan", "MrPoundsign"); got != wantPublic {
+		t.Fatalf("LookupAvatarByUserID = %q, want %q", got, wantPublic)
+	}
+	if got := conn.LookupAvatarByUserID(context.Background(), "77", "mychan", "MrPoundsign"); got != wantPublic || publicHits.Load() != 1 {
+		t.Fatalf("expected cached hit=1, got hits=%d url=%q", publicHits.Load(), got)
+	}
+
+	// 2. Fallback to LookupAvatarURL when OAuth is unavailable.
+	noAuthConn := NewConnector(nil, nil, nil)
+	noAuthConn.mu.Lock()
+	noAuthConn.apiBaseURL = srv.URL
+	noAuthConn.httpClient = srv.Client()
+	noAuthConn.mu.Unlock()
+	if got := noAuthConn.LookupAvatarByUserID(context.Background(), "88", "mychan", "legacyuser"); got != "https://files.kick.com/avatars/legacy.jpg" {
+		t.Fatalf("fallback LookupAvatarByUserID = %q", got)
+	}
+}
+

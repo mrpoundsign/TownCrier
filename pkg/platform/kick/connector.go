@@ -958,21 +958,10 @@ func (c *Connector) LookupAvatarURL(ctx context.Context, channelSlug, username s
 		return ""
 	}
 
-	var avatarURL string
-	for _, k := range []string{"profile_pic", "profile_picture", "avatar"} {
-		if u := strings.TrimSpace(asString(m[k])); strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
-			avatarURL = u
-			break
-		}
-	}
+	avatarURL := extractAvatarURLFromMap(m)
 	if avatarURL == "" {
 		if uMap := asMap(m["user"]); len(uMap) > 0 {
-			for _, k := range []string{"profile_pic", "profile_picture", "avatar"} {
-				if u := strings.TrimSpace(asString(uMap[k])); strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
-					avatarURL = u
-					break
-				}
-			}
+			avatarURL = extractAvatarURLFromMap(uMap)
 		}
 	}
 
@@ -982,6 +971,119 @@ func (c *Connector) LookupAvatarURL(ctx context.Context, channelSlug, username s
 	}
 	c.storeAvatarCache(key, avatarURL, time.Now().Add(ttl))
 	return avatarURL
+}
+
+// LookupAvatarByUserID resolves a Kick chatter's profile picture via Kick Public API v1 (GET /public/v1/users?id=...)
+// when OAuth is connected, falling back to LookupAvatarURL when OAuth is unavailable or returns no picture.
+func (c *Connector) LookupAvatarByUserID(ctx context.Context, userID, channelSlug, username string) string {
+	if c == nil {
+		return ""
+	}
+	cleanID := strings.TrimSpace(userID)
+	cleanUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	cleanSlug, _ := NormalizeChannelInfo(channelSlug)
+	if cleanSlug == "" {
+		cleanSlug = c.Channel()
+	}
+	if cleanID == "" {
+		return c.LookupAvatarURL(ctx, cleanSlug, cleanUser)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	idKey := "id:" + cleanID
+	slugKey := ""
+	if cleanSlug != "" && cleanUser != "" {
+		slugKey = cleanSlug + ":" + cleanUser
+	}
+
+	now := time.Now()
+	c.mu.Lock()
+	if entry, ok := c.avatarCache[idKey]; ok && now.Before(entry.expiresAt) {
+		c.mu.Unlock()
+		return entry.url
+	}
+	if slugKey != "" {
+		if entry, ok := c.avatarCache[slugKey]; ok && now.Before(entry.expiresAt) && entry.url != "" {
+			c.mu.Unlock()
+			c.storeAvatarCache(idKey, entry.url, entry.expiresAt)
+			return entry.url
+		}
+	}
+	c.mu.Unlock()
+
+	if avatarURL, ok := c.fetchPublicAPIAvatar(ctx, cleanID); ok {
+		ttl := defaultKickAvatarMissingTTL
+		if avatarURL != "" {
+			ttl = defaultKickAvatarFoundTTL
+		}
+		exp := time.Now().Add(ttl)
+		c.storeAvatarCache(idKey, avatarURL, exp)
+		if avatarURL != "" && slugKey != "" {
+			c.storeAvatarCache(slugKey, avatarURL, exp)
+		}
+		if avatarURL != "" {
+			return avatarURL
+		}
+	}
+
+	if slugKey != "" {
+		if av := c.LookupAvatarURL(ctx, cleanSlug, cleanUser); av != "" {
+			c.storeAvatarCache(idKey, av, time.Now().Add(defaultKickAvatarFoundTTL))
+			return av
+		}
+	}
+	return ""
+}
+
+func (c *Connector) fetchPublicAPIAvatar(ctx context.Context, userID string) (string, bool) {
+	httpClient, apiBase, token, oauth, err := c.resolveModContext(ctx)
+	if err != nil {
+		return "", false
+	}
+	endpoint := apiBase + "/users?id=" + url.QueryEscape(userID)
+	resp, err := doKickRequestWithRetry(ctx, httpClient, oauth, token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	})
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return "", false
+	}
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", false
+	}
+	for _, item := range payload.Data {
+		if u := extractAvatarURLFromMap(item); u != "" {
+			return u, true
+		}
+	}
+	return "", true
+}
+
+func extractAvatarURLFromMap(m map[string]any) string {
+	for _, k := range []string{"profile_picture", "profile_pic", "avatar"} {
+		if u := strings.TrimSpace(asString(m[k])); strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
+			return u
+		}
+	}
+	return ""
 }
 
 func (c *Connector) storeAvatarCache(key, avatarURL string, expiresAt time.Time) {

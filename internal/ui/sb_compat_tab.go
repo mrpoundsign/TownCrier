@@ -46,6 +46,15 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 		})
 	})
 
+	v.sbDebugLoggingChk = widget.NewCheck("Enable Streamer.bot Debug Logging (log WS requests, subscriptions & events)", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
+			b.StreamerBot.DebugLogging = checked
+		})
+	})
+
 	v.sbServerHostEntry = NewScrollPassEntry()
 	v.sbServerHostEntry.SetPlaceHolder(config.DefaultStreamerBotHost)
 	v.sbServerPortEntry = NewScrollPassEntry()
@@ -99,6 +108,7 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 			),
 			NewFormRow(155, "Dedicated WS URL:", container.NewBorder(nil, nil, nil, copyDedicatedURLBtn, v.sbDedicatedURLEntry)),
 			NewFormRow(155, "Auth Password:", v.sbServerPasswordEntry),
+			v.sbDebugLoggingChk,
 			newPaddingBox(0, 4, 0, 2, container.NewHBox(saveServerBtn, testEventBtn)),
 		),
 	)
@@ -225,6 +235,9 @@ func (v *BotTabView) syncStreamerBotFieldsFromConfig(b config.BotAutomationConfi
 	}
 	if v.sbDedicatedChk != nil {
 		v.sbDedicatedChk.SetChecked(sb.DedicatedListener)
+	}
+	if v.sbDebugLoggingChk != nil {
+		v.sbDebugLoggingChk.SetChecked(sb.DebugLogging)
 	}
 	if v.sbServerHostEntry != nil {
 		v.sbServerHostEntry.SetText(sb.ServerHost)
@@ -543,6 +556,9 @@ func (v *BotTabView) saveSBServerSettings() {
 		}
 		if v.sbDedicatedChk != nil {
 			b.StreamerBot.DedicatedListener = v.sbDedicatedChk.Checked
+		}
+		if v.sbDebugLoggingChk != nil {
+			b.StreamerBot.DebugLogging = v.sbDebugLoggingChk.Checked
 		}
 	})
 	v.reportStatus("✓ Saved Streamer.bot WebSocket Server settings.")

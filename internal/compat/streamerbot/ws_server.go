@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -145,6 +146,8 @@ type WSServer struct {
 
 	viewersMu     sync.Mutex
 	activeViewers map[string]WSActiveViewer
+
+	debug atomic.Bool
 }
 
 type sbClient struct {
@@ -291,6 +294,16 @@ func (s *WSServer) ClientCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.clients)
+}
+
+// SetDebug enables or disables verbose [SB-WS DEBUG] request and broadcast logging.
+func (s *WSServer) SetDebug(enabled bool) {
+	s.debug.Store(enabled)
+}
+
+// IsDebug reports whether verbose [SB-WS DEBUG] logging is currently enabled.
+func (s *WSServer) IsDebug() bool {
+	return s.debug.Load()
 }
 
 // HTTPHandler returns an http.Handler suitable for mounting at `/sb-ws`.
@@ -518,12 +531,16 @@ func (s *WSServer) handleConn(conn *websocket.Conn, dedicated bool) {
 		return
 	}
 	s.clients[c] = struct{}{}
+	clientTotal := len(s.clients)
 	s.mu.Unlock()
+	log.Printf("[SB-WS] Client connected (session=%s, dedicated=%v, authRequired=%v, clients=%d)", c.sessionID, dedicated, hasAuth, clientTotal)
 
 	defer func() {
 		s.mu.Lock()
 		delete(s.clients, c)
+		remaining := len(s.clients)
 		s.mu.Unlock()
+		log.Printf("[SB-WS] Client disconnected (session=%s, dedicated=%v, clients=%d)", c.sessionID, dedicated, remaining)
 	}()
 
 	hello := map[string]any{
@@ -567,6 +584,10 @@ func (s *WSServer) handleConn(conn *websocket.Conn, dedicated bool) {
 func (s *WSServer) handleRequest(c *sbClient, req map[string]any) (closeConn bool) {
 	reqType, _ := req["request"].(string)
 	reqID, _ := req["id"].(string)
+
+	if s.debug.Load() {
+		s.logDebugRequest(c.sessionID, reqType, reqID, req)
+	}
 
 	if strings.EqualFold(reqType, "Authenticate") {
 		provided, _ := req["authentication"].(string)
@@ -1226,7 +1247,8 @@ func (s *WSServer) broadcastEvent(source, evType string, data map[string]any) {
 		s.mu.RUnlock()
 		return
 	}
-	targets := make([]*sbClient, 0, len(s.clients))
+	totalClients := len(s.clients)
+	targets := make([]*sbClient, 0, totalClients)
 	for c := range s.clients {
 		if c.authenticated && c.isSubscribed(source, evType) {
 			targets = append(targets, c)
@@ -1235,6 +1257,9 @@ func (s *WSServer) broadcastEvent(source, evType string, data map[string]any) {
 	s.mu.RUnlock()
 
 	if len(targets) == 0 {
+		if s.debug.Load() {
+			log.Printf("[SB-WS DEBUG] -> %s.%s targets=0/%d (no subscribed authenticated clients)", source, evType, totalClients)
+		}
 		return
 	}
 	envelope := map[string]any{
@@ -1249,11 +1274,51 @@ func (s *WSServer) broadcastEvent(source, evType string, data map[string]any) {
 	if err != nil {
 		return
 	}
+	if s.debug.Load() {
+		preview := string(raw)
+		if len(preview) > 600 {
+			preview = preview[:600] + "..."
+		}
+		log.Printf("[SB-WS DEBUG] -> %s.%s targets=%d/%d payload=%s", source, evType, len(targets), totalClients, preview)
+	}
 	for _, c := range targets {
 		if sendErr := c.sendRaw(raw); sendErr != nil {
 			_ = c.conn.Close()
 		}
 	}
+}
+
+func (s *WSServer) logDebugRequest(sessionID, reqType, reqID string, req map[string]any) {
+	detail := ""
+	switch reqType {
+	case "Subscribe", "UnSubscribe":
+		if evMap, ok := req["events"].(map[string]any); ok {
+			if b, err := json.Marshal(evMap); err == nil {
+				detail = " events=" + string(b)
+			}
+		}
+	case "DoAction":
+		var actID, actName string
+		if actMap, ok := req["action"].(map[string]any); ok {
+			actID, _ = actMap["id"].(string)
+			actName, _ = actMap["name"].(string)
+		} else if sName, ok := req["action"].(string); ok {
+			actName = sName
+		}
+		detail = fmt.Sprintf(" actionId=%q actionName=%q", actID, actName)
+	case "GetGlobal":
+		varName, _ := req["variable"].(string)
+		if varName == "" {
+			varName, _ = req["name"].(string)
+		}
+		detail = fmt.Sprintf(" variable=%q", varName)
+	case "ExecuteCodeTrigger":
+		trigName, _ := req["triggerName"].(string)
+		detail = fmt.Sprintf(" triggerName=%q", trigName)
+	case "Authenticate":
+		detail = " (credentials redacted)"
+	}
+	log.Printf("[SB-WS DEBUG] <- session=%s request=%q id=%q%s", sessionID, reqType, reqID, detail)
 }
 
 func (c *sbClient) sendJSON(v any) error {
@@ -1449,29 +1514,49 @@ func mapChatEventToSB(ev *chat.Event) (source, evType string, data map[string]an
 	isMod := hasAnyRole(ev.Roles, "mod", "moderator")
 	isVIP := hasAnyRole(ev.Roles, "vip")
 	isSub := hasAnyRole(ev.Roles, "subscriber", "sub")
+	isVerified := hasAnyRole(ev.Roles, "verified")
+	displayName := strings.TrimSpace(ev.DisplayName)
+	if displayName == "" {
+		displayName = ev.UserName
+	}
+	login := strings.ToLower(strings.TrimSpace(ev.UserName))
+	roleRank := sbRoleRank(ev.Roles)
+	badges := buildSBBadges(plat, ev.Roles)
 
 	user := map[string]any{
-		"id":            ev.UserID,
-		"login":         ev.UserName,
-		"name":          ev.UserName,
-		"displayName":   ev.DisplayName,
-		"color":         ev.UserColor,
-		"roles":         ev.Roles,
-		"subscribed":    isSub,
-		"isSubscribed":  isSub,
-		"isModerator":   isMod,
-		"isVip":         isVIP,
-		"isBroadcaster": isBroadcaster,
-		"type":          plat,
+		"id":               ev.UserID,
+		"login":            login,
+		"name":             displayName,
+		"displayName":      displayName,
+		"color":            ev.UserColor,
+		"role":             roleRank,
+		"roles":            ev.Roles,
+		"badges":           badges,
+		"subscribed":       isSub,
+		"isSubscribed":     isSub,
+		"isSponsor":        isSub,
+		"isModerator":      isMod,
+		"isVip":            isVIP,
+		"isBroadcaster":    isBroadcaster,
+		"isOwner":          isBroadcaster,
+		"isVerified":       isVerified,
+		"subscriptionTier": ev.SubTier,
+		"profilePicture":   ev.AvatarURL,
+		"profileImageUrl":  ev.AvatarURL,
+		"type":             plat,
 	}
-	if user["displayName"] == "" {
-		user["displayName"] = ev.UserName
+	if plat == "youtube" {
+		ytUserURL := ""
+		if strings.TrimSpace(ev.UserID) != "" {
+			ytUserURL = "https://www.youtube.com/channel/" + strings.TrimSpace(ev.UserID)
+		}
+		user["url"] = ytUserURL
 	}
 
 	data = map[string]any{
 		"user":          user,
 		"userId":        ev.UserID,
-		"userName":      ev.DisplayName,
+		"userName":      displayName,
 		"channel":       ev.Channel,
 		"platform":      plat,
 		"subscriber":    isSub,
@@ -1479,43 +1564,92 @@ func mapChatEventToSB(ev *chat.Event) (source, evType string, data map[string]an
 		"isModerator":   isMod,
 		"isVip":         isVIP,
 		"isBroadcaster": isBroadcaster,
-		"role":          sbRoleRank(ev.Roles),
+		"role":          roleRank,
 	}
 
 	switch ev.Kind {
 	case chat.EventKindMessage, chat.EventKindAnnouncement:
+		msgID := strings.TrimSpace(ev.ID)
+		if msgID == "" {
+			msgID = "tc-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		}
+		isAction := strings.HasPrefix(ev.Text, "/me ")
 		emotes := make([]map[string]any, 0, len(ev.EmoteSpans))
 		for _, sp := range ev.EmoteSpans {
 			emotes = append(emotes, map[string]any{
 				"id":         sp.ID,
 				"name":       sp.Name,
-				"imageUrl":   sp.URL,
+				"type":       plat,
+				"imageUrl":   sp.ImageURL(plat),
 				"startIndex": sp.Start,
 				"endIndex":   sp.End,
 			})
 		}
-		data["message"] = map[string]any{
-			"msgId":         ev.ID,
-			"userId":        ev.UserID,
-			"username":      ev.UserName,
-			"displayName":   ev.DisplayName,
-			"color":         ev.UserColor,
-			"message":       ev.Text,
-			"channel":       ev.Channel,
-			"subscriber":    isSub,
-			"isSubscribed":  isSub,
-			"isModerator":   isMod,
-			"isVip":         isVIP,
-			"isBroadcaster": isBroadcaster,
-			"isAction":      strings.HasPrefix(ev.Text, "/me "),
-			"isReply":       ev.IsReply,
-			"replyToUser":   ev.ReplyToUser,
-			"firstMessage":  false,
-			"emotes":        emotes,
-			"badges":        ev.Roles,
-			"role":          sbRoleRank(ev.Roles),
-		}
+		parts := buildSBMessageParts(ev.Text, ev.EmoteSpans, plat)
+
+		data["messageId"] = msgID
+		data["eventId"] = msgID
 		data["text"] = ev.Text
+		data["emotes"] = emotes
+		data["parts"] = parts
+		data["isReply"] = ev.IsReply
+		data["isInSharedChat"] = false
+		data["isFromSharedChatGuest"] = false
+		data["meta"] = map[string]any{
+			"isMe":          isAction,
+			"firstMessage":  false,
+			"isHighlighted": false,
+		}
+		if ev.IsReply {
+			data["reply"] = map[string]any{
+				"userName": ev.ReplyToUser,
+				"msgBody":  "",
+				"content":  "",
+				"sender": map[string]any{
+					"name": ev.ReplyToUser,
+				},
+			}
+		}
+
+		if plat == "youtube" {
+			data["message"] = ev.Text
+			broadcastTags := []string{}
+			if strings.EqualFold(ev.StreamOrientation, "vertical") {
+				broadcastTags = append(broadcastTags, "vertical")
+			}
+			data["broadcast"] = map[string]any{
+				"id":        ev.StreamID,
+				"channelId": ev.Channel,
+				"title":     ev.StreamTitle,
+				"tags":      broadcastTags,
+			}
+		} else {
+			data["message"] = map[string]any{
+				"msgId":         msgID,
+				"userId":        ev.UserID,
+				"username":      ev.UserName,
+				"displayName":   displayName,
+				"color":         ev.UserColor,
+				"message":       ev.Text,
+				"channel":       ev.Channel,
+				"subscriber":    isSub,
+				"isSubscribed":  isSub,
+				"isModerator":   isMod,
+				"isVip":         isVIP,
+				"isBroadcaster": isBroadcaster,
+				"isAction":      isAction,
+				"isReply":       ev.IsReply,
+				"replyToUser":   ev.ReplyToUser,
+				"firstMessage":  false,
+				"emotes":        emotes,
+				"parts":         parts,
+				"badges":        badges,
+				"role":          roleRank,
+			}
+			if plat == "kick" {
+				data["sender"] = user
+			}
+		}
 	case chat.EventKindFollow:
 		ts := ev.Timestamp
 		if ts.IsZero() {
@@ -1574,6 +1708,135 @@ func mapChatEventToSB(ev *chat.Event) (source, evType string, data map[string]an
 	}
 
 	return source, evType, maps.Clone(data), true
+}
+
+func buildSBMessageParts(text string, spans []chat.EmoteSpan, platform string) []map[string]any {
+	if len(spans) == 0 {
+		return []map[string]any{{"type": "text", "text": text}}
+	}
+	srcLabel := "Twitch"
+	switch platform {
+	case "kick":
+		srcLabel = "Kick"
+	case "youtube":
+		srcLabel = "YouTube"
+	}
+	runes := []rune(text)
+	sorted := slices.Clone(spans)
+	slices.SortFunc(sorted, func(a, b chat.EmoteSpan) int {
+		if a.Start != b.Start {
+			return a.Start - b.Start
+		}
+		return a.End - b.End
+	})
+	parts := make([]map[string]any, 0, len(sorted)*2+1)
+	cursor := 0
+	for _, sp := range sorted {
+		if sp.Start < cursor || sp.Start < 0 || sp.End > len(runes) || sp.End <= sp.Start {
+			continue
+		}
+		if sp.Start > cursor {
+			parts = append(parts, map[string]any{
+				"type": "text",
+				"text": string(runes[cursor:sp.Start]),
+			})
+		}
+		name := sp.Name
+		if name == "" {
+			name = string(runes[sp.Start:sp.End])
+		}
+		imgURL := sp.ImageURL(platform)
+		parts = append(parts, map[string]any{
+			"type":     "emote",
+			"text":     name,
+			"id":       sp.ID,
+			"source":   srcLabel,
+			"imageUrl": imgURL,
+			"url":      imgURL,
+		})
+		cursor = sp.End
+	}
+	if cursor < len(runes) {
+		parts = append(parts, map[string]any{
+			"type": "text",
+			"text": string(runes[cursor:]),
+		})
+	}
+	if len(parts) == 0 {
+		return []map[string]any{{"type": "text", "text": text}}
+	}
+	return parts
+}
+
+func buildSBBadges(platform string, roles []string) []map[string]any {
+	out := []map[string]any{}
+	if len(roles) == 0 || platform == "youtube" {
+		return out
+	}
+	seen := make(map[string]bool, len(roles))
+	switch platform {
+	case "kick":
+		for _, r := range roles {
+			id := ""
+			count := 0
+			switch strings.ToLower(strings.TrimSpace(r)) {
+			case "broadcaster", "streamer":
+				id = "broadcaster"
+			case "mod", "moderator":
+				id = "moderator"
+			case "vip":
+				id = "vip"
+			case "sub", "subscriber":
+				id = "subscriber"
+				count = 1
+			case "og":
+				id = "og"
+			case "founder":
+				id = "founder"
+			case "verified":
+				id = "verified"
+			}
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			badge := map[string]any{
+				"id":   id,
+				"text": id,
+				"type": id,
+			}
+			if count > 0 {
+				badge["count"] = count
+			}
+			out = append(out, badge)
+		}
+	case "twitch":
+		for _, r := range roles {
+			name := ""
+			imgURL := ""
+			switch strings.ToLower(strings.TrimSpace(r)) {
+			case "broadcaster", "streamer":
+				name = "broadcaster"
+				imgURL = "https://static-cdn.jtvnw.net/badges/v1/5527c58c-fb7d-422d-b71b-f309dcb85cc1/1"
+			case "mod", "moderator":
+				name = "moderator"
+				imgURL = "https://static-cdn.jtvnw.net/badges/v1/3267646d-33f0-4b17-b3df-f923a41db1d0/1"
+			case "vip":
+				name = "vip"
+				imgURL = "https://static-cdn.jtvnw.net/badges/v1/b817aba4-fad8-49e2-b88a-7cc744dfa6ec/1"
+			}
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, map[string]any{
+				"name":     name,
+				"version":  "1",
+				"imageUrl": imgURL,
+			})
+		}
+	}
+	return out
 }
 
 func hasAnyRole(roles []string, targets ...string) bool {

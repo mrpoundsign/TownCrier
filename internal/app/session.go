@@ -3678,6 +3678,13 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		}
 	}
 	s.syncAndEnrichFollowerRole(event)
+	if !testing.Testing() && strings.TrimSpace(event.AvatarURL) == "" && strings.EqualFold(event.Platform, "kick") && s.kickConnector != nil {
+		avCtx, avCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		if av := s.kickConnector.LookupAvatarByUserID(avCtx, event.UserID, event.Channel, event.UserName); av != "" {
+			event.AvatarURL = av
+		}
+		avCancel()
+	}
 	ignoredOrBot := s.shouldIgnoreForBotsOrViewers(event, cfg)
 	rawText, rawEmotes := formatEventLogRawTextAndEmotes(event)
 	consumedByBot := false
@@ -4832,6 +4839,20 @@ func (s *Session) executeTwitchPlatformAction(ctx context.Context, op string, re
 		}
 		return bot.PlatformActionResult{}, nil
 
+	case "automod_resolve":
+		msgID := strings.TrimSpace(req.Target)
+		if msgID == "" {
+			return bot.PlatformActionResult{}, errors.New("held message id is required")
+		}
+		action := strings.ToUpper(strings.TrimSpace(req.Mode))
+		if action == "" {
+			action = "ALLOW"
+		}
+		if err := s.twitchConnector.ResolveAutoModMessage(ctx, msgID, action); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
 	default:
 		return bot.PlatformActionResult{}, fmt.Errorf("unsupported twitch platform action %q", req.Operation)
 	}
@@ -5373,6 +5394,55 @@ func (s *Session) handlePluginPlatformAction(ctx context.Context, req *pluginv1.
 			return nil, err
 		}
 		return &pluginv1.PlatformActionResponse{UserExists: true}, nil
+	case "oauth_credentials":
+		if plat != "twitch" {
+			return nil, fmt.Errorf("oauth_credentials not supported on platform %q", plat)
+		}
+		clientID := twitch.DefaultTwitchClientID
+		var token string
+		if s.twitchOAuth != nil {
+			if cid := strings.TrimSpace(s.twitchOAuth.ClientID()); cid != "" {
+				clientID = cid
+			}
+			if s.twitchOAuth.HasToken() {
+				if tok, tokErr := s.twitchOAuth.GetValidAccessToken(ctx); tokErr == nil {
+					token = tok
+				}
+			}
+		}
+		raw, mErr := json.Marshal(map[string]string{
+			"token":    token,
+			"clientId": clientID,
+		})
+		if mErr != nil {
+			return nil, mErr
+		}
+		return &pluginv1.PlatformActionResponse{
+			JsonResult: string(raw),
+			UserExists: token != "",
+		}, nil
+	case "monitored_broadcasts":
+		if plat != "youtube" {
+			return nil, fmt.Errorf("monitored_broadcasts not supported on platform %q", plat)
+		}
+		var streams []youtube.StreamInfo
+		if s.youtubeConnector != nil {
+			streams = s.youtubeConnector.ActiveStreams()
+		}
+		channelID, _, _ := s.LookupBotBroadcasterInfo("youtube")
+		if s.youtubeOAuth != nil && s.youtubeOAuth.HasToken() {
+			if tok, tokErr := s.youtubeOAuth.LoadToken(); tokErr == nil && tok != nil && strings.TrimSpace(tok.ChannelID) != "" {
+				channelID = strings.TrimSpace(tok.ChannelID)
+			}
+		}
+		raw, mErr := marshalYouTubeMonitoredBroadcasts(streams, channelID)
+		if mErr != nil {
+			return nil, mErr
+		}
+		return &pluginv1.PlatformActionResponse{
+			JsonResult: raw,
+			UserExists: len(streams) > 0,
+		}, nil
 	}
 
 	res, err := s.ExecutePlatformAction(ctx, bot.PlatformActionRequest{
@@ -5423,6 +5493,32 @@ func (s *Session) handlePluginPlatformAction(ctx context.Context, req *pluginv1.
 		out.FollowedAtUnix = res.FollowedAt.Unix()
 	}
 	return out, nil
+}
+
+type sbYouTubeBroadcast struct {
+	ID         string `json:"id"`
+	ChannelID  string `json:"channelId"`
+	LiveChatID string `json:"liveChatId"`
+	Title      string `json:"title"`
+	Status     string `json:"status"`
+}
+
+func marshalYouTubeMonitoredBroadcasts(streams []youtube.StreamInfo, channelID string) (string, error) {
+	items := make([]sbYouTubeBroadcast, 0, len(streams))
+	for _, st := range streams {
+		items = append(items, sbYouTubeBroadcast{
+			ID:         st.VideoID,
+			ChannelID:  channelID,
+			LiveChatID: st.LiveChatID,
+			Title:      st.Title,
+			Status:     "live",
+		})
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 func resolveBotControlEnabled(mode string, current bool) bool {

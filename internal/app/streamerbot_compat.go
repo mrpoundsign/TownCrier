@@ -397,6 +397,7 @@ func (s *Session) syncStreamerBotCompat(cfg *config.Config) {
 	}
 	sb := cfg.Bot.StreamerBot
 	if s.sbServer != nil {
+		s.sbServer.SetDebug(sb.DebugLogging)
 		s.sbServer.SetPassword(s.StreamerBotServerPassword())
 		s.sbServer.SetSharedEnabled(sb.ServerEnabled)
 		if sb.DedicatedListener {
