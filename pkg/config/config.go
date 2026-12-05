@@ -1511,14 +1511,15 @@ type NotificationEventConfig struct {
 }
 
 type PlatformConfig struct {
-	Enabled            bool                               `json:"enabled"`
-	EverEnabled        bool                               `json:"ever_enabled"`
-	AccountName        string                             `json:"account_name"`
-	ReadRules          ReadRules                          `json:"read_rules"`
-	CustomRewardID     string                             `json:"custom_reward_id"`
-	ModCommandsEnabled bool                               `json:"mod_commands_enabled"`
-	Notifications      map[string]NotificationEventConfig `json:"notifications"`
-	Overrides          PlatformOverrides                  `json:"overrides"`
+	Enabled                  bool                               `json:"enabled"`
+	EverEnabled              bool                               `json:"ever_enabled"`
+	AccountName              string                             `json:"account_name"`
+	TikFinityOutboundEnabled bool                               `json:"tikfinity_outbound_enabled,omitempty"`
+	ReadRules                ReadRules                          `json:"read_rules"`
+	CustomRewardID           string                             `json:"custom_reward_id"`
+	ModCommandsEnabled       bool                               `json:"mod_commands_enabled"`
+	Notifications            map[string]NotificationEventConfig `json:"notifications"`
+	Overrides                PlatformOverrides                  `json:"overrides"`
 }
 
 type ViewerAccount struct {

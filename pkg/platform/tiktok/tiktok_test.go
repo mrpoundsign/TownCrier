@@ -814,6 +814,34 @@ func TestTikTokAvatarExtractionAndRoomLikesCallback(t *testing.T) {
 	}
 }
 
+func TestConnectorOutboundChatSender(t *testing.T) {
+	c := NewConnector(nil, nil)
+	if c.CanSendChat() {
+		t.Fatal("expected CanSendChat() == false before SetOutboundChatSender")
+	}
+	if err := c.SendChatMessage(t.Context(), "hello"); err == nil {
+		t.Fatal("expected error when outbound chat sender is not configured")
+	}
+
+	var sent string
+	c.SetOutboundChatSender(func(_ context.Context, text string) error {
+		sent = text
+		return nil
+	})
+	if !c.CanSendChat() {
+		t.Fatal("expected CanSendChat() == true after SetOutboundChatSender")
+	}
+	if err := c.SendChatMessage(t.Context(), "   "); err == nil {
+		t.Fatal("expected error on blank message")
+	}
+	if err := c.SendChatMessage(t.Context(), "  Hello TikTok!  "); err != nil {
+		t.Fatalf("SendChatMessage failed: %v", err)
+	}
+	if sent != "Hello TikTok!" {
+		t.Fatalf("sent = %q, want %q", sent, "Hello TikTok!")
+	}
+}
+
 
 
 

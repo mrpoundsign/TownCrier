@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -21,8 +23,14 @@ type TikTokTabView struct {
 	usernameEntry     *ScrollPassEntry
 	statusDot         *canvas.Image
 	statusBadge       *widget.Label
-	enableCheck       *widget.Check
-	allChatCheck      *widget.Check
+	enableCheck          *widget.Check
+	tikfinityEnableCheck *widget.Check
+	tikfinityStatusDot   *canvas.Image
+	tikfinityStatusLbl   *widget.Label
+	tikfinityStartSBBtn  *widget.Button
+	tikfinityTestEntry   *ScrollPassEntry
+	tikfinityTestBtn     *widget.Button
+	allChatCheck         *widget.Check
 	ignorePrefixCheck *widget.Check
 	ignorePrefixEntry *ScrollPassEntry
 	prefixCheck       *widget.Check
@@ -33,6 +41,7 @@ type TikTokTabView struct {
 	paidOnlyCheck     *widget.Check
 	overrides         *PlatformOverridesControl
 	connCard          *SectionCard
+	outboundCard      *SectionCard
 	rulesCard         *SectionCard
 	notifsCard        *SectionCard
 	overridesCard     *SectionCard
@@ -72,6 +81,7 @@ func (v *TikTokTabView) Build() fyne.CanvasObject {
 	}
 
 	v.connCard = v.buildConnectionCard(pCfg)
+	v.outboundCard = v.buildOutboundChatCard(pCfg)
 	v.rulesCard = v.buildReadRulesCard(pCfg)
 	v.notifsCard = v.buildNotificationsCard(pCfg)
 	v.overridesCard = v.buildOverridesCard(pCfg)
@@ -86,6 +96,7 @@ func (v *TikTokTabView) Build() fyne.CanvasObject {
 
 	content := container.NewVBox(
 		v.connCard,
+		v.outboundCard,
 		v.rulesCard,
 		v.notifsCard,
 		v.overridesCard,
@@ -93,6 +104,7 @@ func (v *TikTokTabView) Build() fyne.CanvasObject {
 
 	v.panel = newSectionedPanelVScroll(content, []panelSection{
 		{Label: "Connection", Target: v.connCard},
+		{Label: "Outbound Chat", Target: v.outboundCard},
 		{Label: "Read Rules", Target: v.rulesCard},
 		{Label: "Notifications", Target: v.notifsCard},
 		{Label: "Overrides", Target: v.overridesCard},
@@ -113,11 +125,15 @@ func (v *TikTokTabView) SyncFromConfig() {
 	if v.enableCheck != nil {
 		v.enableCheck.SetChecked(pCfg.Enabled)
 	}
+	if v.tikfinityEnableCheck != nil {
+		v.tikfinityEnableCheck.SetChecked(pCfg.TikFinityOutboundEnabled)
+	}
 	if v.overrides != nil {
 		v.overrides.Refresh()
 	}
 	v.initializing = false
 	v.updateConnectionStatus(pCfg.Enabled, pCfg.AccountName)
+	v.refreshTikFinityStatus()
 	v.SyncTTSState(v.session.Config().TTS.Enabled)
 }
 
@@ -236,6 +252,131 @@ func (v *TikTokTabView) buildConnectionCard(pCfg config.PlatformConfig) *Section
 	)
 
 	return NewSectionCard("TikTok Live Connection", "Auto-detects live WebCast streams and reads chat, gifts & follows", cardContent)
+}
+
+func (v *TikTokTabView) buildOutboundChatCard(pCfg config.PlatformConfig) *SectionCard {
+	v.tikfinityStatusDot = newStatusDotIcon(resStatusDotSlate)
+	v.tikfinityStatusLbl = widget.NewLabelWithStyle("Disabled", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
+	v.tikfinityEnableCheck = widget.NewCheck("Enable Outbound TikTok Chat via TikFinity (Streamer.bot WS)", func(b bool) {
+		v.updateConfig(func(c *config.Config) {
+			if c.Platforms == nil {
+				c.Platforms = make(map[string]config.PlatformConfig)
+			}
+			p, ok := c.Platforms["tiktok"]
+			if !ok {
+				p = config.DefaultConfig().Platforms["tiktok"]
+			}
+			p.TikFinityOutboundEnabled = b
+			c.Platforms["tiktok"] = p
+		})
+		v.refreshTikFinityStatus()
+	})
+	v.tikfinityEnableCheck.SetChecked(pCfg.TikFinityOutboundEnabled)
+
+	v.tikfinityStartSBBtn = widget.NewButton("Start SB WebSocket", func() {
+		v.updateConfig(func(c *config.Config) {
+			c.Bot.StreamerBot.DedicatedListener = true
+			c.Bot.StreamerBot.ServerEnabled = true
+		})
+		v.refreshTikFinityStatus()
+	})
+
+	v.tikfinityTestEntry = NewScrollPassEntry()
+	v.tikfinityTestEntry.SetPlaceHolder("Test message to send to TikTok chat via TikFinity...")
+	v.tikfinityTestEntry.SetText("Hello from TownCrier!")
+
+	v.tikfinityTestBtn = widget.NewButton("Send Test", func() {
+		if v.session == nil {
+			return
+		}
+		msg := strings.TrimSpace(v.tikfinityTestEntry.Text)
+		if msg == "" {
+			if v.onStatus != nil {
+				v.onStatus("Enter a test message first.")
+			}
+			return
+		}
+		v.tikfinityTestBtn.Disable()
+		go func() {
+			err := v.session.SendPlatformChat(context.Background(), "tiktok", "", msg, "", false, "")
+			fyne.Do(func() {
+				v.tikfinityTestBtn.Enable()
+				v.refreshTikFinityStatus()
+				if v.onStatus != nil {
+					if err != nil {
+						v.onStatus("✗ TikFinity send failed: " + err.Error())
+					} else {
+						v.onStatus("✓ Sent test message to TikFinity.")
+					}
+				}
+			})
+		}()
+	})
+
+	_, _, _, dedAddr := v.session.TikFinityBridgeStatus()
+	if dedAddr == "" {
+		dedAddr = fmt.Sprintf("ws://%s:%d/", config.DefaultStreamerBotHost, config.DefaultStreamerBotPort)
+	}
+	hintLabel := widget.NewLabel(fmt.Sprintf(
+		"Setup: Start TownCrier's Streamer.bot WebSocket (%s), connect TikFinity under Setup → Streamer.bot Connection, and enable 'Allow Streamer.bot to push messages to TikFinity' in TikFinity Chatbot settings. Recommended: log TikFinity's chatbot into a dedicated mod/bot TikTok account rather than your main creator account.",
+		dedAddr,
+	))
+	hintLabel.Wrapping = fyne.TextWrapWord
+
+	statusRow := container.NewBorder(nil, nil, nil, v.tikfinityStartSBBtn, newStatusIndicatorRow(v.tikfinityStatusDot, v.tikfinityStatusLbl))
+	testRow := container.NewBorder(nil, nil, widget.NewLabel("Test Message:"), v.tikfinityTestBtn, v.tikfinityTestEntry)
+
+	v.refreshTikFinityStatus()
+
+	cardContent := container.NewVBox(
+		v.tikfinityEnableCheck,
+		statusRow,
+		testRow,
+		container.NewThemeOverride(hintLabel, &mutedTextTheme{}),
+	)
+	return NewSectionCard("Outbound Chat (TikFinity Bridge)", "Sends Bot SendChat messages to TikTok LIVE via TikFinity's Streamer.bot connection", cardContent)
+}
+
+func (v *TikTokTabView) refreshTikFinityStatus() {
+	if v.tikfinityStatusLbl == nil || v.session == nil {
+		return
+	}
+	enabled, sbActive, clients, dedAddr := v.session.TikFinityBridgeStatus()
+	switch {
+	case !enabled:
+		setStatusIndicator(v.tikfinityStatusDot, v.tikfinityStatusLbl, resStatusDotSlate, "Disabled")
+		if v.tikfinityStartSBBtn != nil {
+			v.tikfinityStartSBBtn.Hide()
+		}
+		if v.tikfinityTestBtn != nil {
+			v.tikfinityTestBtn.Disable()
+		}
+	case !sbActive:
+		setStatusIndicator(v.tikfinityStatusDot, v.tikfinityStatusLbl, resStatusDotAmber, "Streamer.bot WS server is off")
+		if v.tikfinityStartSBBtn != nil {
+			v.tikfinityStartSBBtn.Show()
+		}
+		if v.tikfinityTestBtn != nil {
+			v.tikfinityTestBtn.Disable()
+		}
+	case clients == 0:
+		setStatusIndicator(v.tikfinityStatusDot, v.tikfinityStatusLbl, resStatusDotAmber, "Waiting for TikFinity on "+dedAddr)
+		if v.tikfinityStartSBBtn != nil {
+			v.tikfinityStartSBBtn.Hide()
+		}
+		if v.tikfinityTestBtn != nil {
+			v.tikfinityTestBtn.Enable()
+		}
+	default:
+		setStatusIndicator(v.tikfinityStatusDot, v.tikfinityStatusLbl, resStatusDotGreen, fmt.Sprintf("Ready (%d SB WS client(s) connected)", clients))
+		if v.tikfinityStartSBBtn != nil {
+			v.tikfinityStartSBBtn.Hide()
+		}
+		if v.tikfinityTestBtn != nil {
+			v.tikfinityTestBtn.Enable()
+		}
+	}
 }
 
 func (v *TikTokTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionCard {

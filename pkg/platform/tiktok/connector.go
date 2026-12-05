@@ -90,6 +90,7 @@ type Connector struct {
 	onEvent           func(event *chat.Event)
 	onStatusChange    func(status ConnectionStatus, detail string)
 	onRoomLikes       func(channel string, totalLikes int)
+	sendChatFn        func(ctx context.Context, text string) error
 }
 
 // NewConnector creates a new TikTok Live connector.
@@ -124,6 +125,35 @@ func (c *Connector) SetOnRoomLikes(fn func(channel string, totalLikes int)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.onRoomLikes = fn
+}
+
+// SetOutboundChatSender registers the outbound chat bridge (e.g. TikFinity via Streamer.bot WS).
+func (c *Connector) SetOutboundChatSender(fn func(ctx context.Context, text string) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sendChatFn = fn
+}
+
+// CanSendChat reports whether an outbound chat sender is currently configured.
+func (c *Connector) CanSendChat() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sendChatFn != nil
+}
+
+// SendChatMessage dispatches an outbound chat message through the configured TikFinity/bridge sender.
+func (c *Connector) SendChatMessage(ctx context.Context, text string) error {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return errors.New("chat message cannot be empty")
+	}
+	c.mu.Lock()
+	fn := c.sendChatFn
+	c.mu.Unlock()
+	if fn == nil {
+		return errors.New("tiktok outbound chat bridge is not configured")
+	}
+	return fn(ctx, trimmed)
 }
 
 func (c *Connector) ensureClient() (*gotiktoklive.TikTok, error) {

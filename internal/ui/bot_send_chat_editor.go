@@ -22,6 +22,7 @@ type botSendChatEditor struct {
 	twitchChk  *widget.Check
 	youtubeChk *widget.Check
 	kickChk    *widget.Check
+	tiktokChk  *widget.Check
 	hintLbl    *widget.Label
 	textEntry  *widget.Entry
 	sendAsSel  *widget.Select
@@ -56,6 +57,7 @@ func (e *botSendChatEditor) initWidgets(cur config.BotSubActionDef) {
 	e.twitchChk = widget.NewCheck("Twitch", nil)
 	e.youtubeChk = widget.NewCheck("YouTube", nil)
 	e.kickChk = widget.NewCheck("Kick", nil)
+	e.tiktokChk = widget.NewCheck("TikTok (TikFinity)", nil)
 
 	targets := cur.TargetChatPlatforms()
 	if len(targets) == 0 || (len(targets) == 1 && targets[0] == "all") {
@@ -69,6 +71,8 @@ func (e *botSendChatEditor) initWidgets(cur config.BotSubActionDef) {
 				e.youtubeChk.SetChecked(true)
 			case "kick":
 				e.kickChk.SetChecked(true)
+			case "tiktok":
+				e.tiktokChk.SetChecked(true)
 			}
 		}
 		if !e.hasExplicitPlatform() {
@@ -85,6 +89,7 @@ func (e *botSendChatEditor) initWidgets(cur config.BotSubActionDef) {
 			e.twitchChk.SetChecked(false)
 			e.youtubeChk.SetChecked(false)
 			e.kickChk.SetChecked(false)
+			e.tiktokChk.SetChecked(false)
 		} else if !e.hasExplicitPlatform() {
 			e.autoChk.SetChecked(true)
 		}
@@ -108,6 +113,7 @@ func (e *botSendChatEditor) initWidgets(cur config.BotSubActionDef) {
 	e.twitchChk.OnChanged = onExplicitChanged
 	e.youtubeChk.OnChanged = onExplicitChanged
 	e.kickChk.OnChanged = onExplicitChanged
+	e.tiktokChk.OnChanged = onExplicitChanged
 
 	e.hintLbl = widget.NewLabel("")
 	e.hintLbl.Wrapping = fyne.TextWrapWord
@@ -131,7 +137,7 @@ func (e *botSendChatEditor) initWidgets(cur config.BotSubActionDef) {
 
 	platformRow := container.NewVBox(
 		e.autoChk,
-		container.NewHBox(e.twitchChk, e.youtubeChk, e.kickChk),
+		container.NewHBox(e.twitchChk, e.youtubeChk, e.kickChk, e.tiktokChk),
 		container.NewThemeOverride(e.hintLbl, &subtleTextTheme{}),
 	)
 
@@ -145,7 +151,7 @@ func (e *botSendChatEditor) initWidgets(cur config.BotSubActionDef) {
 }
 
 func (e *botSendChatEditor) hasExplicitPlatform() bool {
-	return e.twitchChk.Checked || e.youtubeChk.Checked || e.kickChk.Checked
+	return e.twitchChk.Checked || e.youtubeChk.Checked || e.kickChk.Checked || e.tiktokChk.Checked
 }
 
 func (e *botSendChatEditor) twitchApplicable() bool {
@@ -166,6 +172,9 @@ func (e *botSendChatEditor) rebuildOptions() {
 		if e.kickChk.Checked {
 			selected = append(selected, "Kick")
 		}
+		if e.tiktokChk.Checked {
+			selected = append(selected, "TikTok")
+		}
 		e.hintLbl.SetText("Always sends to: " + strings.Join(selected, ", ") + ".")
 	}
 
@@ -179,6 +188,11 @@ func (e *botSendChatEditor) rebuildOptions() {
 		note := widget.NewLabel("YouTube & Kick send as standard chat messages using their connected OAuth accounts.")
 		note.Wrapping = fyne.TextWrapWord
 		optionObjs = append(optionObjs, container.NewThemeOverride(note, &subtleTextTheme{}))
+	}
+	if e.tiktokChk.Checked {
+		ttNote := widget.NewLabel("TikTok sends via the TikFinity Bridge (Streamer.bot WebSocket) configured on the TikTok tab.")
+		ttNote.Wrapping = fyne.TextWrapWord
+		optionObjs = append(optionObjs, container.NewThemeOverride(ttNote, &subtleTextTheme{}))
 	}
 	if e.legacyAnn {
 		legacyNote := widget.NewLabel("Note: Legacy Twitch Announcement flag will be cleared on Save. Use Platform Action (Twitch) → Send Announcement (/announce) for colored announcements.")
@@ -208,6 +222,9 @@ func (e *botSendChatEditor) ApplyTo(dst *config.BotSubActionDef) {
 		}
 		if e.kickChk.Checked {
 			plats = append(plats, "kick")
+		}
+		if e.tiktokChk.Checked {
+			plats = append(plats, "tiktok")
 		}
 		dst.Platforms = plats
 		if len(plats) == 1 {

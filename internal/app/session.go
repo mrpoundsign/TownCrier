@@ -401,6 +401,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			s.tiktokLikes.SeedRoomLikes(channel, totalLikes)
 		}
 	})
+	s.tiktokConnector.SetOutboundChatSender(s.sendTikTokChatViaTikFinity)
 
 	pluginBaseDir := ""
 	pluginKVPath := ":memory:"
@@ -4047,6 +4048,9 @@ func (s *Session) ConnectedOutboundChatPlatforms() []string {
 	if kk != nil && kk.Status() == kick.StatusConnected {
 		out = append(out, "kick")
 	}
+	if s.isTikTokOutboundChatReady() {
+		out = append(out, "tiktok")
+	}
 	return out
 }
 
@@ -4071,6 +4075,11 @@ func (s *Session) SendPlatformChat(ctx context.Context, platform, _ string, text
 			return errors.New("kick connector unavailable")
 		}
 		return s.kickConnector.SendChatMessage(ctx, text, replyToMsgID)
+	case "tiktok":
+		if s.tiktokConnector == nil {
+			return errors.New("tiktok connector unavailable")
+		}
+		return s.tiktokConnector.SendChatMessage(ctx, text)
 	default:
 		return fmt.Errorf("unsupported outbound chat platform %q", platform)
 	}

@@ -373,3 +373,71 @@ func (s *Session) CompileCSharpScript(ctx context.Context, scriptID string) erro
 	_, _, err := s.pluginMgr.RunPluginAction(ctx, uuid, "compile_csharp_script", pbArgs)
 	return err
 }
+
+// isTikTokOutboundChatReady reports whether TikTok outbound chat via TikFinity is enabled
+// and at least one Streamer.bot WebSocket client is connected to receive messages.
+func (s *Session) isTikTokOutboundChatReady() bool {
+	cfg := s.Config()
+	if cfg == nil {
+		return false
+	}
+	ttCfg, ok := cfg.Platforms["tiktok"]
+	if !ok || !ttCfg.TikFinityOutboundEnabled {
+		return false
+	}
+	return s.sbServer != nil && s.sbServer.IsActive() && s.sbServer.ClientCount() > 0
+}
+
+// TikFinityBridgeStatus returns the current TikTok outbound bridge state, whether TownCrier's
+// Streamer.bot WebSocket server is active, the connected client count, and the dedicated WS address.
+func (s *Session) TikFinityBridgeStatus() (enabled bool, sbActive bool, clientCount int, dedicatedAddr string) {
+	cfg := s.Config()
+	if cfg != nil {
+		if ttCfg, ok := cfg.Platforms["tiktok"]; ok {
+			enabled = ttCfg.TikFinityOutboundEnabled
+		}
+		sb := cfg.Bot.StreamerBot
+		host := strings.TrimSpace(sb.ServerHost)
+		if host == "" {
+			host = config.DefaultStreamerBotHost
+		}
+		port := sb.ServerPort
+		if port <= 0 {
+			port = config.DefaultStreamerBotPort
+		}
+		dedicatedAddr = fmt.Sprintf("ws://%s:%d/", host, port)
+	}
+	if s.sbServer != nil {
+		sbActive = s.sbServer.IsActive()
+		clientCount = s.sbServer.ClientCount()
+	}
+	return enabled, sbActive, clientCount, dedicatedAddr
+}
+
+func (s *Session) sendTikTokChatViaTikFinity(_ context.Context, text string) error {
+	cfg := s.Config()
+	if cfg == nil {
+		return errors.New("configuration unavailable")
+	}
+	ttCfg := cfg.Platforms["tiktok"]
+	if !ttCfg.TikFinityOutboundEnabled {
+		return errors.New("tiktok outbound chat via TikFinity is disabled (enable it on the TikTok tab)")
+	}
+	if s.sbServer == nil || !s.sbServer.IsActive() {
+		return errors.New("streamer.bot WebSocket server is not running (enable it in Bot → SB Compat or on the TikTok tab)")
+	}
+	if s.sbServer.ClientCount() == 0 {
+		return errors.New("no Streamer.bot WebSocket clients connected (connect TikFinity → Setup → Streamer.bot Connection)")
+	}
+	raw, err := json.Marshal(map[string]any{
+		"action": "sendChatbotMessage",
+		"args": map[string]string{
+			"message": text,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("marshal tikfinity payload: %w", err)
+	}
+	s.sbServer.BroadcastCustomEvent("sendChatbotMessage", string(raw))
+	return nil
+}

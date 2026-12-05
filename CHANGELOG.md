@@ -9,6 +9,9 @@
   - Parallelized `./build.sh test` across sharded `internal/ui` and concurrent `-count=5` stress suites.
 
 ### Added
+- **TikTok Outbound Chat via TikFinity Bridge (`pkg/config`, `pkg/platform/tiktok`, `internal/app`, `internal/ui`)**:
+  - Added `PlatformConfig.TikFinityOutboundEnabled` and `tiktok.Connector.SetOutboundChatSender` / `SendChatMessage`, wiring `Session.SendPlatformChat("tiktok", ...)` and `ConnectedOutboundChatPlatforms()` to dispatch `sendChatbotMessage` (`General.Custom`) payloads over TownCrier's Streamer.bot WebSocket server (`internal/compat/streamerbot`).
+  - Added the **Outbound Chat (TikFinity Bridge)** card (enable toggle, Streamer.bot WebSocket status, one-click **Start SB WebSocket**, setup/bot-account guidance, and **Send Test**) on the **TikTok** tab and added **TikTok (TikFinity)** as a target in the Bot **Send Chat** editor.
 - **Bot Automation UI: Expandable Nested `If / Else` Steps & Read-Only C# Step Inspector (`internal/ui`)**:
   - Made `If / Else` sub-action steps expandable inline (`▸` / `▾`) under **Bot → Actions & Sub-Actions** to view, add (`+ Step`), reorder (`↑` / `↓`), edit, and delete nested `Then` and `Else` steps (including nested `If / Else` blocks).
   - Replaced the generic plugin-action editor on imported `C# Script` / `C# Method` steps with a dedicated **Inspect C# Step (Read-Only)** dialog (`openCSharpStepViewerDialog`) displaying step metadata, scrollable monospace C# source, **Copy C# Code**, and **Verify Compile**.
