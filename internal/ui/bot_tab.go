@@ -2083,6 +2083,25 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		return fmt.Sprintf("Plugin Action: %s — %s", v.pluginName(sa.PluginUUID), v.pluginActionName(sa.PluginUUID, sa.PluginActionID))
 	case "streamerbot_action":
 		return "Streamer.bot Action: " + strings.TrimSpace(sa.TargetActionID)
+	case "file_io":
+		return fmt.Sprintf("File I/O (%s): %s", botOptionLabel(botFileIOOpOptions, sa.Operation), strings.TrimSpace(sa.FilePath))
+	case "bot_control":
+		opLbl := botOptionLabel(botBotControlOpOptions, sa.Operation)
+		if t := strings.TrimSpace(sa.Target); t != "" {
+			return fmt.Sprintf("Bot Control: %s • %s", opLbl, t)
+		}
+		return "Bot Control: " + opLbl
+	case "random_group":
+		return fmt.Sprintf("Random Group (%d step(s))", len(sa.SubActions))
+	case "comment":
+		prefix := "Comment"
+		if strings.EqualFold(strings.TrimSpace(sa.Operation), "log") {
+			prefix = "Log"
+		}
+		if txt := strings.TrimSpace(sa.Text); txt != "" {
+			return fmt.Sprintf("%s: %s", prefix, txt)
+		}
+		return prefix
 	case "break":
 		return "Stop Action (Break)"
 	default:
@@ -2469,6 +2488,42 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	durEntry := widget.NewEntry()
 	durEntry.SetText(strconv.Itoa(cur.DurationSeconds))
 
+	fileOpSelect := widget.NewSelect(botOptionLabels(botFileIOOpOptions), nil)
+	if strings.EqualFold(cur.Kind, "file_io") && strings.TrimSpace(cur.Operation) != "" {
+		fileOpSelect.SetSelected(botOptionLabel(botFileIOOpOptions, cur.Operation))
+	} else {
+		fileOpSelect.SetSelected(botOptionLabel(botFileIOOpOptions, "read_random_line"))
+	}
+	filePathEntry := widget.NewEntry()
+	filePathEntry.SetPlaceHolder("Path to .txt file (supports %variables%)")
+	filePathEntry.SetText(cur.FilePath)
+	fileLineIdxEntry := widget.NewEntry()
+	fileLineIdxEntry.SetPlaceHolder("0-based line index (for Read Specific Line)")
+	fileLineIdxEntry.SetText(cur.Value)
+	fileSaveVarEntry := widget.NewEntry()
+	fileSaveVarEntry.SetPlaceHolder("rawLine (default)")
+	fileSaveVarEntry.SetText(cur.SaveVar)
+
+	bcOpSelect := widget.NewSelect(botOptionLabels(botBotControlOpOptions), nil)
+	if strings.EqualFold(cur.Kind, "bot_control") && strings.TrimSpace(cur.Operation) != "" {
+		bcOpSelect.SetSelected(botOptionLabel(botBotControlOpOptions, cur.Operation))
+	} else {
+		bcOpSelect.SetSelected(botOptionLabel(botBotControlOpOptions, "set_action_enabled"))
+	}
+	bcModeEntry := widget.NewEntry()
+	bcModeEntry.SetPlaceHolder("enable / disable / toggle / clear")
+	bcModeEntry.SetText(cur.Mode)
+	bcUserKeyEntry := widget.NewEntry()
+	bcUserKeyEntry.SetPlaceHolder("blank = triggering %user%")
+	bcUserKeyEntry.SetText(cur.Key)
+
+	commentLogSelect := widget.NewSelect([]string{"Comment (trace note only)", "Log Message (write to bot log)"}, nil)
+	if strings.EqualFold(cur.Kind, "comment") && strings.EqualFold(strings.TrimSpace(cur.Operation), "log") {
+		commentLogSelect.SetSelected("Log Message (write to bot log)")
+	} else {
+		commentLogSelect.SetSelected("Comment (trace note only)")
+	}
+
 	redemptionStatusSelect := widget.NewSelect(botOptionLabels(botRedemptionStatusOptions), nil)
 	if strings.TrimSpace(cur.RedemptionStatus) != "" {
 		redemptionStatusSelect.SetSelected(botOptionLabel(botRedemptionStatusOptions, cur.RedemptionStatus))
@@ -2805,6 +2860,33 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			detailsBox.Objects = []fyne.CanvasObject{condEditor.CanvasObject()}
 			detailsBox.Refresh()
 			return
+		case "file_io":
+			items = append(items,
+				widget.NewFormItem("File Operation", fileOpSelect),
+				widget.NewFormItem("File Path", filePathEntry),
+				widget.NewFormItem("Write Text", withBotVarHelpVars(v.window, "File Write Text", textEntry, botVars, v.onStatus)),
+				widget.NewFormItem("Line Index", fileLineIdxEntry),
+				widget.NewFormItem("Save Var", fileSaveVarEntry),
+			)
+		case "bot_control":
+			items = append(items,
+				widget.NewFormItem("Operation", bcOpSelect),
+				widget.NewFormItem("Target (ID/Name/Group/Queue)", targetEntry),
+				widget.NewFormItem("Mode", bcModeEntry),
+				widget.NewFormItem("User (Group ops)", bcUserKeyEntry),
+				widget.NewFormItem("Platform (Group ops)", platEntry),
+			)
+		case "random_group":
+			rgInfo := widget.NewLabel(fmt.Sprintf("Picks one enabled branch at random (%d branch(es) configured).", len(cur.SubActions)))
+			rgInfo.Wrapping = fyne.TextWrapWord
+			detailsBox.Objects = []fyne.CanvasObject{rgInfo}
+			detailsBox.Refresh()
+			return
+		case "comment":
+			items = append(items,
+				widget.NewFormItem("Mode", commentLogSelect),
+				widget.NewFormItem("Text", withBotVarHelpVars(v.window, "Comment / Log Text", textEntry, botVars, v.onStatus)),
+			)
 		}
 		if len(items) == 0 {
 			detailsBox.Objects = []fyne.CanvasObject{widget.NewLabel("No extra parameters required — halts any remaining steps in this action.")}
@@ -2866,8 +2948,24 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			cur.Operation = botOptionKey(botModerationOpOptions, opSelect.Selected)
 		case "voice_subtitles":
 			cur.Operation = botOptionKey(botVoiceSubtitlesOpOptions, vsOpSelect.Selected)
+		case "file_io":
+			cur.Operation = botOptionKey(botFileIOOpOptions, fileOpSelect.Selected)
+		case "bot_control":
+			cur.Operation = botOptionKey(botBotControlOpOptions, bcOpSelect.Selected)
+		case "comment":
+			if strings.HasPrefix(commentLogSelect.Selected, "Log") {
+				cur.Operation = "log"
+			} else {
+				cur.Operation = ""
+			}
 		default:
 			cur.Operation = ""
+		}
+		cur.FilePath = strings.TrimSpace(filePathEntry.Text)
+		if cur.Kind == "bot_control" {
+			cur.Mode = strings.TrimSpace(bcModeEntry.Text)
+		} else if cur.Kind != "platform_action" && cur.Kind != "obs" {
+			cur.Mode = ""
 		}
 		cur.Target = strings.TrimSpace(targetEntry.Text)
 		cur.DurationSeconds, _ = strconv.Atoi(strings.TrimSpace(durEntry.Text))
@@ -2881,13 +2979,20 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			cur.RedemptionID = ""
 		}
 		cur.Scope = botOptionKey(incScopeOpts, scopeSelect.Selected)
-		if cur.Scope == "user_persistent" {
+		switch {
+		case cur.Kind == "bot_control":
+			cur.Key = strings.TrimSpace(bcUserKeyEntry.Text)
+		case cur.Scope == "user_persistent":
 			cur.Key = strings.TrimSpace(userKeyEntry.Text)
-		} else {
+		default:
 			cur.Key = strings.TrimSpace(varOptionToKey[varKeySelect.Selected])
 		}
 		cur.VarKind = botOptionKey(botVarKindOptions, varKindSelect.Selected)
-		cur.Value = ""
+		if cur.Kind == "file_io" {
+			cur.Value = strings.TrimSpace(fileLineIdxEntry.Text)
+		} else {
+			cur.Value = ""
+		}
 		cur.ValueMode = ""
 		cur.RegexPattern = ""
 		cur.RegexOutput = ""
@@ -2896,7 +3001,11 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		cur.Method = httpMethodSelect.Selected
 		cur.URL = strings.TrimSpace(httpURLEntry.Text)
 		cur.Body = httpBodyEntry.Text
-		cur.SaveVar = strings.TrimSpace(httpSaveVarEntry.Text)
+		if cur.Kind == "file_io" {
+			cur.SaveVar = strings.TrimSpace(fileSaveVarEntry.Text)
+		} else {
+			cur.SaveVar = strings.TrimSpace(httpSaveVarEntry.Text)
+		}
 		if cur.Kind == "streamerbot_action" {
 			cur.TargetActionID = strings.TrimSpace(sbTargetEntry.Text)
 		} else {

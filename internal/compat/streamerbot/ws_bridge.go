@@ -333,6 +333,123 @@ func (b *WSBridge) DoAction(ctx context.Context, actionIDOrName string, args map
 	return nil
 }
 
+// GetGlobals retrieves all persisted or temporary global variables from the remote Streamer.bot server.
+func (b *WSBridge) GetGlobals(ctx context.Context, persisted bool) (map[string]any, error) {
+	resp, err := b.sendRequest(ctx, "GetGlobals", map[string]any{"persisted": persisted})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSBWSStatus(resp, "GetGlobals"); err != nil {
+		return nil, err
+	}
+	if vars, ok := resp["variables"].(map[string]any); ok {
+		return vars, nil
+	}
+	return map[string]any{}, nil
+}
+
+// GetGlobal retrieves a single persisted or temporary global variable from the remote Streamer.bot server.
+func (b *WSBridge) GetGlobal(ctx context.Context, variable string, persisted bool) (any, bool, error) {
+	clean := strings.TrimSpace(variable)
+	if clean == "" {
+		return nil, false, errors.New("variable name is required")
+	}
+	resp, err := b.sendRequest(ctx, "GetGlobal", map[string]any{
+		"variable":  clean,
+		"persisted": persisted,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if st, _ := resp["status"].(string); st != "" && !strings.EqualFold(st, "ok") {
+		errMsg, _ := resp["error"].(string)
+		if strings.Contains(strings.ToLower(errMsg), "not found") {
+			return nil, false, nil
+		}
+		if errMsg == "" {
+			errMsg = "remote GetGlobal returned error"
+		}
+		return nil, false, errors.New(errMsg)
+	}
+	if val, ok := resp["value"]; ok {
+		return val, true, nil
+	}
+	if vars, ok := resp["variables"].(map[string]any); ok {
+		if entry, exists := vars[clean].(map[string]any); exists {
+			return entry["value"], true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// GetBroadcaster retrieves connected broadcaster/bot info from the remote Streamer.bot server.
+func (b *WSBridge) GetBroadcaster(ctx context.Context) (map[string]any, error) {
+	resp, err := b.sendRequest(ctx, "GetBroadcaster", nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSBWSStatus(resp, "GetBroadcaster"); err != nil {
+		return nil, err
+	}
+	if plats, ok := resp["platforms"].(map[string]any); ok {
+		return plats, nil
+	}
+	return map[string]any{}, nil
+}
+
+// GetCommands retrieves the configured commands list from the remote Streamer.bot server.
+func (b *WSBridge) GetCommands(ctx context.Context) ([]map[string]any, error) {
+	resp, err := b.sendRequest(ctx, "GetCommands", nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSBWSStatus(resp, "GetCommands"); err != nil {
+		return nil, err
+	}
+	rawList, _ := resp["commands"].([]any)
+	out := make([]map[string]any, 0, len(rawList))
+	for _, it := range rawList {
+		if m, ok := it.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+// ExecuteCodeTrigger fires a registered custom code trigger on the remote Streamer.bot server.
+func (b *WSBridge) ExecuteCodeTrigger(ctx context.Context, triggerName string, args map[string]string) error {
+	clean := strings.TrimSpace(triggerName)
+	if clean == "" {
+		return errors.New("triggerName is required")
+	}
+	extra := map[string]any{
+		"triggerName": clean,
+	}
+	if len(args) > 0 {
+		argCopy := make(map[string]any, len(args))
+		for k, v := range args {
+			argCopy[k] = v
+		}
+		extra["args"] = argCopy
+	}
+	resp, err := b.sendRequest(ctx, "ExecuteCodeTrigger", extra)
+	if err != nil {
+		return err
+	}
+	return checkSBWSStatus(resp, "ExecuteCodeTrigger")
+}
+
+func checkSBWSStatus(resp map[string]any, op string) error {
+	if st, _ := resp["status"].(string); st != "" && !strings.EqualFold(st, "ok") {
+		errMsg, _ := resp["error"].(string)
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("remote %s returned error", op)
+		}
+		return errors.New(errMsg)
+	}
+	return nil
+}
+
 // Disconnect closes the active outbound connection and cancels auto-reconnect.
 func (b *WSBridge) Disconnect() error {
 	b.mu.Lock()

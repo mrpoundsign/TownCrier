@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -325,12 +326,25 @@ func (c *Connector) LookupUser(ctx context.Context, login string) (UserInfo, boo
 	if cleanLogin == "" {
 		return UserInfo{}, false, nil
 	}
+	return c.lookupUser(ctx, "login", cleanLogin, cleanLogin)
+}
 
+// LookupUserByID queries Helix GET /users?id=... (with an in-memory TTL cache)
+// to resolve a Twitch user's profile metadata from their numeric user ID.
+func (c *Connector) LookupUserByID(ctx context.Context, userID string) (UserInfo, bool, error) {
+	cleanID := strings.TrimSpace(userID)
+	if cleanID == "" {
+		return UserInfo{}, false, nil
+	}
+	return c.lookupUser(ctx, "id", cleanID, "id:"+cleanID)
+}
+
+func (c *Connector) lookupUser(ctx context.Context, paramName, paramVal, cacheKey string) (UserInfo, bool, error) {
 	now := time.Now()
 	c.mu.Lock()
 	foundTTL := c.userLookupFoundTTL
 	missingTTL := c.userLookupMissingTTL
-	if entry, ok := c.userLookupCache[cleanLogin]; ok && now.Before(entry.expiresAt) {
+	if entry, ok := c.userLookupCache[cacheKey]; ok && now.Before(entry.expiresAt) {
 		c.mu.Unlock()
 		return entry.info, entry.exists, nil
 	}
@@ -348,7 +362,7 @@ func (c *Connector) LookupUser(ctx context.Context, login string) (UserInfo, boo
 		return UserInfo{}, false, err
 	}
 
-	uURL := fmt.Sprintf("%s/users?login=%s", hctx.helixBase, url.QueryEscape(cleanLogin))
+	uURL := fmt.Sprintf("%s/users?%s=%s", hctx.helixBase, paramName, url.QueryEscape(paramVal))
 	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, uURL, nil)
 		if reqErr != nil {
@@ -364,12 +378,12 @@ func (c *Connector) LookupUser(ctx context.Context, login string) (UserInfo, boo
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusBadRequest {
-		c.storeUserLookupCache(cleanLogin, userLookupCacheEntry{exists: false, expiresAt: time.Now().Add(missingTTL)}, time.Now())
+		c.storeUserLookupCache(cacheKey, userLookupCacheEntry{exists: false, expiresAt: time.Now().Add(missingTTL)}, time.Now())
 		return UserInfo{}, false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return UserInfo{}, false, fmt.Errorf("twitch user lookup for %q failed (HTTP %d): %s", cleanLogin, resp.StatusCode, strings.TrimSpace(string(body)))
+		return UserInfo{}, false, fmt.Errorf("twitch user lookup for %q failed (HTTP %d): %s", paramVal, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	var uResp struct {
@@ -378,19 +392,22 @@ func (c *Connector) LookupUser(ctx context.Context, login string) (UserInfo, boo
 			Login           string `json:"login"`
 			DisplayName     string `json:"display_name"`
 			ProfileImageURL string `json:"profile_image_url"`
+			Description     string `json:"description"`
+			BroadcasterType string `json:"broadcaster_type"`
+			CreatedAt       string `json:"created_at"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&uResp); err != nil {
 		return UserInfo{}, false, fmt.Errorf("decode twitch user lookup response: %w", err)
 	}
 	if len(uResp.Data) == 0 || strings.TrimSpace(uResp.Data[0].ID) == "" {
-		c.storeUserLookupCache(cleanLogin, userLookupCacheEntry{exists: false, expiresAt: time.Now().Add(missingTTL)}, time.Now())
+		c.storeUserLookupCache(cacheKey, userLookupCacheEntry{exists: false, expiresAt: time.Now().Add(missingTTL)}, time.Now())
 		return UserInfo{}, false, nil
 	}
 
 	resLogin := strings.TrimSpace(uResp.Data[0].Login)
-	if resLogin == "" {
-		resLogin = cleanLogin
+	if resLogin == "" && paramName == "login" {
+		resLogin = paramVal
 	}
 	resDisplay := strings.TrimSpace(uResp.Data[0].DisplayName)
 	if resDisplay == "" {
@@ -401,8 +418,11 @@ func (c *Connector) LookupUser(ctx context.Context, login string) (UserInfo, boo
 		Login:           resLogin,
 		DisplayName:     resDisplay,
 		ProfileImageURL: strings.TrimSpace(uResp.Data[0].ProfileImageURL),
+		Description:     strings.TrimSpace(uResp.Data[0].Description),
+		BroadcasterType: strings.TrimSpace(uResp.Data[0].BroadcasterType),
+		CreatedAt:       strings.TrimSpace(uResp.Data[0].CreatedAt),
 	}
-	c.storeUserLookupCache(cleanLogin, userLookupCacheEntry{info: info, exists: true, expiresAt: time.Now().Add(foundTTL)}, time.Now())
+	c.storeUserLookupCache(cacheKey, userLookupCacheEntry{info: info, exists: true, expiresAt: time.Now().Add(foundTTL)}, time.Now())
 	return info, true, nil
 }
 
@@ -903,13 +923,72 @@ func (c *Connector) ResolveGameID(ctx context.Context, categoryOrID string) (str
 
 // CustomReward represents a Twitch Channel Points custom reward configured on the broadcaster's channel.
 type CustomReward struct {
-	ID                  string `json:"id"`
-	Title               string `json:"title"`
-	Cost                int    `json:"cost"`
-	Prompt              string `json:"prompt"`
-	IsEnabled           bool   `json:"is_enabled"`
-	IsPaused            bool   `json:"is_paused"`
-	IsUserInputRequired bool   `json:"is_user_input_required"`
+	ID                    string `json:"id"`
+	Title                 string `json:"title"`
+	Cost                  int    `json:"cost"`
+	Prompt                string `json:"prompt"`
+	BackgroundColor       string `json:"background_color,omitempty"`
+	IsEnabled             bool   `json:"is_enabled"`
+	IsPaused              bool   `json:"is_paused"`
+	IsUserInputRequired   bool   `json:"is_user_input_required"`
+	GlobalCooldownSetting struct {
+		IsEnabled             bool `json:"is_enabled"`
+		GlobalCooldownSeconds int  `json:"global_cooldown_seconds"`
+	} `json:"global_cooldown_setting"`
+	MaxPerStreamSetting struct {
+		IsEnabled    bool `json:"is_enabled"`
+		MaxPerStream int  `json:"max_per_stream"`
+	} `json:"max_per_stream_setting"`
+	MaxPerUserPerStreamSetting struct {
+		IsEnabled           bool `json:"is_enabled"`
+		MaxPerUserPerStream int  `json:"max_per_user_per_stream"`
+	} `json:"max_per_user_per_stream_setting"`
+}
+
+// ClipInfo describes a Twitch clip returned by Helix GET /clips.
+type ClipInfo struct {
+	ID              string  `json:"id"`
+	URL             string  `json:"url"`
+	EmbedURL        string  `json:"embed_url"`
+	BroadcasterID   string  `json:"broadcaster_id"`
+	BroadcasterName string  `json:"broadcaster_name"`
+	CreatorID       string  `json:"creator_id"`
+	CreatorName     string  `json:"creator_name"`
+	VideoID         string  `json:"video_id"`
+	GameID          string  `json:"game_id"`
+	Language        string  `json:"language"`
+	Title           string  `json:"title"`
+	ViewCount       int     `json:"view_count"`
+	CreatedAt       string  `json:"created_at"`
+	ThumbnailURL    string  `json:"thumbnail_url"`
+	Duration        float64 `json:"duration"`
+	IsFeatured      bool    `json:"is_featured"`
+}
+
+// ClipQueryOptions configures Helix GET /clips query filters.
+type ClipQueryOptions struct {
+	BroadcasterID    string
+	BroadcasterLogin string
+	GameID           string
+	StartedAt        string
+	EndedAt          string
+	First            int
+	IsFeatured       *bool
+}
+
+// CustomRewardUpdate configures fields to update on a Twitch Channel Points custom reward.
+type CustomRewardUpdate struct {
+	Title                *string
+	Prompt               *string
+	Cost                 *int
+	CostAdditive         bool
+	BackgroundColor      *string
+	GlobalCooldownSec    *int
+	CooldownAdditive     bool
+	MaxPerStream         *int
+	MaxPerStreamAdditive bool
+	MaxPerUserPerStream  *int
+	MaxPerUserAdditive   bool
 }
 
 // ListCustomRewards fetches the broadcaster's Channel Points custom rewards via Helix GET /channel_points/custom_rewards.
@@ -1675,4 +1754,513 @@ func (c *Connector) GetFollowAge(ctx context.Context, target string) (FollowAgeI
 		res.UserName = uInfo.DisplayName
 	}
 	return res, nil
+}
+
+func (c *Connector) doHelixJSON(ctx context.Context, hctx helixContext, method, fullURL string, payload any, out any) (int, error) {
+	var rawBody []byte
+	if payload != nil {
+		var err error
+		rawBody, err = json.Marshal(payload)
+		if err != nil {
+			return 0, err
+		}
+	}
+	resp, _, err := doHelixRequestWithRetry(ctx, hctx.httpClient, hctx.oauth, hctx.token, func(tok string) (*http.Request, error) {
+		var reader io.Reader
+		if rawBody != nil {
+			reader = bytes.NewReader(rawBody)
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, method, fullURL, reader)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Client-Id", hctx.clientID)
+		if rawBody != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		return req, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return resp.StatusCode, fmt.Errorf("twitch helix %s %s status %d: %s", method, fullURL, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if out != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(out); err != nil {
+			return resp.StatusCode, err
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+// CreatePoll creates a Twitch poll via Helix POST /polls and returns the poll ID.
+func (c *Connector) CreatePoll(ctx context.Context, title string, choices []string, durationSec, channelPointsPerVote int) (string, error) {
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		return "", errors.New("poll title is required")
+	}
+	cleanChoices := make([]map[string]string, 0, len(choices))
+	for _, ch := range choices {
+		if t := strings.TrimSpace(ch); t != "" {
+			cleanChoices = append(cleanChoices, map[string]string{"title": t})
+		}
+	}
+	if len(cleanChoices) < 2 || len(cleanChoices) > 5 {
+		return "", fmt.Errorf("twitch polls require 2..5 choices (got %d)", len(cleanChoices))
+	}
+	dur := max(15, min(1800, durationSec))
+
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	payload := map[string]any{
+		"broadcaster_id": hctx.broadcasterID,
+		"title":          cleanTitle,
+		"choices":        cleanChoices,
+		"duration":       dur,
+	}
+	if channelPointsPerVote > 0 {
+		payload["channel_points_voting_enabled"] = true
+		payload["channel_points_per_vote"] = channelPointsPerVote
+	}
+	var respData struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if _, err := c.doHelixJSON(ctx, hctx, http.MethodPost, hctx.helixBase+"/polls", payload, &respData); err != nil {
+		return "", err
+	}
+	if len(respData.Data) == 0 {
+		return "", errors.New("twitch create poll returned empty data")
+	}
+	return strings.TrimSpace(respData.Data[0].ID), nil
+}
+
+// EndPoll terminates or archives a Twitch poll via Helix PATCH /polls.
+func (c *Connector) EndPoll(ctx context.Context, pollID, status string) error {
+	cleanID := strings.TrimSpace(pollID)
+	if cleanID == "" {
+		return errors.New("poll ID is required")
+	}
+	normStatus := strings.ToUpper(strings.TrimSpace(status))
+	if normStatus != "ARCHIVED" {
+		normStatus = "TERMINATED"
+	}
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"broadcaster_id": hctx.broadcasterID,
+		"id":             cleanID,
+		"status":         normStatus,
+	}
+	_, err = c.doHelixJSON(ctx, hctx, http.MethodPatch, hctx.helixBase+"/polls", payload, nil)
+	return err
+}
+
+// CreatePrediction creates a Twitch prediction via Helix POST /predictions and returns its ID.
+func (c *Connector) CreatePrediction(ctx context.Context, title string, outcomes []string, predictionWindowSec int) (string, error) {
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		return "", errors.New("prediction title is required")
+	}
+	cleanOutcomes := make([]map[string]string, 0, len(outcomes))
+	for _, o := range outcomes {
+		if t := strings.TrimSpace(o); t != "" {
+			cleanOutcomes = append(cleanOutcomes, map[string]string{"title": t})
+		}
+	}
+	if len(cleanOutcomes) < 2 || len(cleanOutcomes) > 10 {
+		return "", fmt.Errorf("twitch predictions require 2..10 outcomes (got %d)", len(cleanOutcomes))
+	}
+	winSec := max(30, min(1800, predictionWindowSec))
+
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	payload := map[string]any{
+		"broadcaster_id":    hctx.broadcasterID,
+		"title":             cleanTitle,
+		"outcomes":          cleanOutcomes,
+		"prediction_window": winSec,
+	}
+	var respData struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if _, err := c.doHelixJSON(ctx, hctx, http.MethodPost, hctx.helixBase+"/predictions", payload, &respData); err != nil {
+		return "", err
+	}
+	if len(respData.Data) == 0 {
+		return "", errors.New("twitch create prediction returned empty data")
+	}
+	return strings.TrimSpace(respData.Data[0].ID), nil
+}
+
+// EndPrediction locks, cancels, or resolves a Twitch prediction via Helix PATCH /predictions.
+func (c *Connector) EndPrediction(ctx context.Context, predictionID, status, winningOutcomeID string) error {
+	cleanID := strings.TrimSpace(predictionID)
+	if cleanID == "" {
+		return errors.New("prediction ID is required")
+	}
+	normStatus := strings.ToUpper(strings.TrimSpace(status))
+	switch normStatus {
+	case "RESOLVED", "CANCELED", "LOCKED":
+	default:
+		return fmt.Errorf("unsupported twitch prediction status %q", status)
+	}
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"broadcaster_id": hctx.broadcasterID,
+		"id":             cleanID,
+		"status":         normStatus,
+	}
+	if normStatus == "RESOLVED" {
+		winID := strings.TrimSpace(winningOutcomeID)
+		if winID == "" {
+			return errors.New("winning outcome ID is required when resolving a prediction")
+		}
+		payload["winning_outcome_id"] = winID
+	}
+	_, err = c.doHelixJSON(ctx, hctx, http.MethodPatch, hctx.helixBase+"/predictions", payload, nil)
+	return err
+}
+
+// SendWhisperAs sends a Twitch whisper via Helix POST /whispers using sendAs ("auto", "bot", or "broadcaster").
+func (c *Connector) SendWhisperAs(ctx context.Context, targetUserID, targetLogin, message, sendAs string) error {
+	msg := strings.TrimSpace(message)
+	if msg == "" {
+		return errors.New("empty whisper message")
+	}
+	mode := normalizeSendAs(sendAs)
+
+	sendWith := func(targetMode string) (int, bool, error) {
+		hctx, err := c.resolveWriteContextAs(ctx, targetMode)
+		if err != nil {
+			return 0, hctx.usedBot, err
+		}
+		toID, updatedTok, uErr := c.resolveTwitchUserID(ctx, hctx, targetUserID, targetLogin)
+		if uErr != nil {
+			return 0, hctx.usedBot, uErr
+		}
+		hctx.token = updatedTok
+		reqURL := fmt.Sprintf("%s/whispers?from_user_id=%s&to_user_id=%s",
+			hctx.helixBase, url.QueryEscape(hctx.actorID), url.QueryEscape(toID))
+		status, reqErr := c.doHelixJSON(ctx, hctx, http.MethodPost, reqURL, map[string]string{"message": msg}, nil)
+		return status, hctx.usedBot, reqErr
+	}
+
+	status, usedBot, err := sendWith(mode)
+	if err != nil && mode == "auto" && usedBot && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
+		c.mu.Lock()
+		hasPrimary := c.oauth != nil && c.oauth.HasToken()
+		c.mu.Unlock()
+		if hasPrimary {
+			_, _, err = sendWith("broadcaster")
+		}
+	}
+	return err
+}
+
+// WarnUserAs sends an official Twitch moderation warning via Helix POST /moderation/warnings.
+func (c *Connector) WarnUserAs(ctx context.Context, targetUserID, targetLogin, reason, sendAs string) error {
+	cleanReason := strings.TrimSpace(reason)
+	if cleanReason == "" {
+		return errors.New("warning reason is required")
+	}
+	mode := normalizeSendAs(sendAs)
+
+	sendWith := func(targetMode string) (int, bool, error) {
+		hctx, err := c.resolveWriteContextAs(ctx, targetMode)
+		if err != nil {
+			return 0, hctx.usedBot, err
+		}
+		toID, updatedTok, uErr := c.resolveTwitchUserID(ctx, hctx, targetUserID, targetLogin)
+		if uErr != nil {
+			return 0, hctx.usedBot, uErr
+		}
+		hctx.token = updatedTok
+		reqURL := fmt.Sprintf("%s/moderation/warnings?broadcaster_id=%s&moderator_id=%s",
+			hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(hctx.actorID))
+		payload := map[string]any{
+			"data": map[string]string{
+				"user_id": toID,
+				"reason":  cleanReason,
+			},
+		}
+		status, reqErr := c.doHelixJSON(ctx, hctx, http.MethodPost, reqURL, payload, nil)
+		return status, hctx.usedBot, reqErr
+	}
+
+	status, usedBot, err := sendWith(mode)
+	if err != nil && mode == "auto" && usedBot && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
+		c.mu.Lock()
+		hasPrimary := c.oauth != nil && c.oauth.HasToken()
+		c.mu.Unlock()
+		if hasPrimary {
+			_, _, err = sendWith("broadcaster")
+		}
+	}
+	return err
+}
+
+func (c *Connector) mutateChannelRole(ctx context.Context, path, method, targetUserID, targetLogin string) error {
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return err
+	}
+	targetID, updatedTok, err := c.resolveTwitchUserID(ctx, hctx, targetUserID, targetLogin)
+	if err != nil {
+		return err
+	}
+	hctx.token = updatedTok
+	reqURL := fmt.Sprintf("%s%s?broadcaster_id=%s&user_id=%s",
+		hctx.helixBase, path, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(targetID))
+	_, err = c.doHelixJSON(ctx, hctx, method, reqURL, nil, nil)
+	return err
+}
+
+// AddModerator grants Twitch moderator status via Helix POST /moderation/moderators.
+func (c *Connector) AddModerator(ctx context.Context, targetUserID, targetLogin string) error {
+	return c.mutateChannelRole(ctx, "/moderation/moderators", http.MethodPost, targetUserID, targetLogin)
+}
+
+// RemoveModerator revokes Twitch moderator status via Helix DELETE /moderation/moderators.
+func (c *Connector) RemoveModerator(ctx context.Context, targetUserID, targetLogin string) error {
+	return c.mutateChannelRole(ctx, "/moderation/moderators", http.MethodDelete, targetUserID, targetLogin)
+}
+
+// AddVIP grants Twitch VIP status via Helix POST /channels/vips.
+func (c *Connector) AddVIP(ctx context.Context, targetUserID, targetLogin string) error {
+	return c.mutateChannelRole(ctx, "/channels/vips", http.MethodPost, targetUserID, targetLogin)
+}
+
+// RemoveVIP revokes Twitch VIP status via Helix DELETE /channels/vips.
+func (c *Connector) RemoveVIP(ctx context.Context, targetUserID, targetLogin string) error {
+	return c.mutateChannelRole(ctx, "/channels/vips", http.MethodDelete, targetUserID, targetLogin)
+}
+
+// ListVIPs returns all VIP users on the broadcaster's channel via Helix GET /channels/vips.
+func (c *Connector) ListVIPs(ctx context.Context) ([]UserInfo, error) {
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []UserInfo
+	cursor := ""
+	for {
+		q := url.Values{}
+		q.Set("broadcaster_id", hctx.broadcasterID)
+		q.Set("first", "100")
+		if cursor != "" {
+			q.Set("after", cursor)
+		}
+		var page struct {
+			Data []struct {
+				UserID    string `json:"user_id"`
+				UserName  string `json:"user_name"`
+				UserLogin string `json:"user_login"`
+			} `json:"data"`
+			Pagination struct {
+				Cursor string `json:"cursor"`
+			} `json:"pagination"`
+		}
+		if _, err := c.doHelixJSON(ctx, hctx, http.MethodGet, hctx.helixBase+"/channels/vips?"+q.Encode(), nil, &page); err != nil {
+			return nil, err
+		}
+		for _, row := range page.Data {
+			out = append(out, UserInfo{
+				ID:          strings.TrimSpace(row.UserID),
+				Login:       strings.TrimSpace(row.UserLogin),
+				DisplayName: strings.TrimSpace(row.UserName),
+			})
+		}
+		cursor = strings.TrimSpace(page.Pagination.Cursor)
+		if cursor == "" || len(page.Data) == 0 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// GetClips queries Twitch clips via Helix GET /clips by broadcaster ID/login or game ID.
+func (c *Connector) GetClips(ctx context.Context, opts ClipQueryOptions) ([]ClipInfo, error) {
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bID := strings.TrimSpace(opts.BroadcasterID)
+	gID := strings.TrimSpace(opts.GameID)
+	if bID == "" && strings.TrimSpace(opts.BroadcasterLogin) != "" {
+		resolvedID, updatedTok, uErr := c.resolveTwitchUserID(ctx, hctx, "", opts.BroadcasterLogin)
+		if uErr != nil {
+			return nil, uErr
+		}
+		hctx.token = updatedTok
+		bID = resolvedID
+	}
+	if bID == "" && gID == "" {
+		bID = hctx.broadcasterID
+	}
+	if bID == "" && gID == "" {
+		return nil, errors.New("twitch get_clips requires broadcaster_id or game_id")
+	}
+
+	remaining := opts.First
+	var out []ClipInfo
+	cursor := ""
+	for {
+		pageSize := 100
+		if remaining > 0 && remaining < pageSize {
+			pageSize = remaining
+		}
+		q := url.Values{}
+		if bID != "" {
+			q.Set("broadcaster_id", bID)
+		} else {
+			q.Set("game_id", gID)
+		}
+		q.Set("first", strconv.Itoa(pageSize))
+		if opts.StartedAt != "" {
+			q.Set("started_at", opts.StartedAt)
+		}
+		if opts.EndedAt != "" {
+			q.Set("ended_at", opts.EndedAt)
+		}
+		if opts.IsFeatured != nil {
+			q.Set("is_featured", strconv.FormatBool(*opts.IsFeatured))
+		}
+		if cursor != "" {
+			q.Set("after", cursor)
+		}
+		var page struct {
+			Data       []ClipInfo `json:"data"`
+			Pagination struct {
+				Cursor string `json:"cursor"`
+			} `json:"pagination"`
+		}
+		if _, err := c.doHelixJSON(ctx, hctx, http.MethodGet, hctx.helixBase+"/clips?"+q.Encode(), nil, &page); err != nil {
+			return nil, err
+		}
+		for _, clip := range page.Data {
+			if opts.IsFeatured != nil && clip.IsFeatured != *opts.IsFeatured {
+				continue
+			}
+			out = append(out, clip)
+			if opts.First > 0 && len(out) >= opts.First {
+				return out, nil
+			}
+		}
+		if opts.First > 0 {
+			remaining = opts.First - len(out)
+		}
+		cursor = strings.TrimSpace(page.Pagination.Cursor)
+		if cursor == "" || len(page.Data) == 0 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// UpdateCustomReward updates title, prompt, cost, background color, cooldown, or redemption caps
+// on a Twitch Channel Points custom reward via Helix PATCH /channel_points/custom_rewards.
+func (c *Connector) UpdateCustomReward(ctx context.Context, rewardIDOrTitle string, upd CustomRewardUpdate) error {
+	clean := strings.TrimSpace(rewardIDOrTitle)
+	if clean == "" {
+		return errors.New("reward ID or title is required")
+	}
+
+	var matched *CustomReward
+	needsRewardList := upd.CostAdditive || upd.CooldownAdditive || upd.MaxPerStreamAdditive || upd.MaxPerUserAdditive || strings.Contains(clean, " ")
+	if rewards, listErr := c.ListCustomRewards(ctx); listErr == nil {
+		for i := range rewards {
+			r := rewards[i]
+			if strings.EqualFold(strings.TrimSpace(r.ID), clean) || strings.EqualFold(strings.TrimSpace(r.Title), clean) {
+				matched = &r
+				break
+			}
+		}
+	} else if needsRewardList {
+		return listErr
+	}
+	rewardID := clean
+	if matched != nil && strings.TrimSpace(matched.ID) != "" {
+		rewardID = strings.TrimSpace(matched.ID)
+	}
+
+	patch := make(map[string]any)
+	if upd.Title != nil {
+		patch["title"] = *upd.Title
+	}
+	if upd.Prompt != nil {
+		patch["prompt"] = *upd.Prompt
+	}
+	if upd.BackgroundColor != nil {
+		patch["background_color"] = *upd.BackgroundColor
+	}
+	if upd.Cost != nil {
+		val := *upd.Cost
+		if upd.CostAdditive && matched != nil {
+			val += matched.Cost
+		}
+		patch["cost"] = max(1, val)
+	}
+	if upd.GlobalCooldownSec != nil {
+		val := *upd.GlobalCooldownSec
+		if upd.CooldownAdditive && matched != nil {
+			val += matched.GlobalCooldownSetting.GlobalCooldownSeconds
+		}
+		val = max(0, val)
+		patch["is_global_cooldown_enabled"] = val > 0
+		if val > 0 {
+			patch["global_cooldown_seconds"] = val
+		}
+	}
+	if upd.MaxPerStream != nil {
+		val := *upd.MaxPerStream
+		if upd.MaxPerStreamAdditive && matched != nil {
+			val += matched.MaxPerStreamSetting.MaxPerStream
+		}
+		val = max(0, val)
+		patch["is_max_per_stream_enabled"] = val > 0
+		if val > 0 {
+			patch["max_per_stream"] = val
+		}
+	}
+	if upd.MaxPerUserPerStream != nil {
+		val := *upd.MaxPerUserPerStream
+		if upd.MaxPerUserAdditive && matched != nil {
+			val += matched.MaxPerUserPerStreamSetting.MaxPerUserPerStream
+		}
+		val = max(0, val)
+		patch["is_max_per_user_per_stream_enabled"] = val > 0
+		if val > 0 {
+			patch["max_per_user_per_stream"] = val
+		}
+	}
+	if len(patch) == 0 {
+		return errors.New("no custom reward updates specified")
+	}
+
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return err
+	}
+	reqURL := fmt.Sprintf("%s/channel_points/custom_rewards?broadcaster_id=%s&id=%s",
+		hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(rewardID))
+	_, err = c.doHelixJSON(ctx, hctx, http.MethodPatch, reqURL, patch, nil)
+	return err
 }

@@ -179,3 +179,96 @@ func TestStoreOnChangeCallback(t *testing.T) {
 	require.Equal(t, 6, calls)
 	mu.Unlock()
 }
+
+func TestStoreGroupLifecycleAndBulkUserVars(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	// Empty group lifecycle + case-insensitive matching
+	require.False(t, st.GroupExists("VIPs"))
+	require.NoError(t, st.AddGroup("VIPs"))
+	require.True(t, st.GroupExists("vips"))
+	require.Equal(t, []string{"VIPs"}, st.ListGroups())
+
+	// Add users & query by ID or userName
+	require.NoError(t, st.AddUserToGroup("VIPs", "twitch", "u1", "Alice"))
+	require.NoError(t, st.AddUserToGroup("Mods", "twitch", "u2", "Bob"))
+	require.True(t, st.IsUserInGroup("vips", "twitch", "u1"))
+	require.True(t, st.IsUserInGroupByName("VIPs", "twitch", "alice"))
+	require.Equal(t, []string{"Mods", "VIPs"}, st.ListGroups())
+
+	// Remove by name and clear group without deleting group definition
+	require.NoError(t, st.RemoveUserFromGroupByName("vips", "twitch", "ALICE"))
+	require.False(t, st.IsUserInGroup("VIPs", "twitch", "u1"))
+	require.True(t, st.GroupExists("VIPs"))
+
+	require.NoError(t, st.AddUserToGroup("VIPs", "twitch", "u3", "Charlie"))
+	require.NoError(t, st.ClearGroup("vips"))
+	require.Empty(t, st.ListGroupMembers("VIPs"))
+	require.True(t, st.GroupExists("VIPs"))
+
+	require.NoError(t, st.DeleteGroup("vips"))
+	require.False(t, st.GroupExists("VIPs"))
+	require.Equal(t, []string{"Mods"}, st.ListGroups())
+
+	// Bulk user variable listing and key-wide deletion
+	require.NoError(t, st.SetUserVar("twitch", "u1", "points", "int", "10"))
+	require.NoError(t, st.SetUserVar("twitch", "u2", "points", "int", "25"))
+	require.NoError(t, st.SetUserVar("youtube", "y1", "points", "int", "5"))
+	require.NoError(t, st.SetUserVar("twitch", "u1", "other", "string", "keep"))
+
+	twPoints := st.ListUserVarsByKey("twitch", "points")
+	require.Len(t, twPoints, 2)
+	allPoints := st.ListUserVarsByKey("", "points")
+	require.Len(t, allPoints, 3)
+
+	require.NoError(t, st.DeleteAllUserVarsByKey("twitch", "points"))
+	require.Empty(t, st.ListUserVarsByKey("twitch", "points"))
+	require.Len(t, st.ListUserVarsByKey("youtube", "points"), 1)
+	otherVal, ok := st.GetUserVar("twitch", "u1", "other")
+	require.True(t, ok)
+	require.Equal(t, "keep", otherVal.Value)
+}
+
+func TestStoreGlobalVarChangeCallback(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	var mu sync.Mutex
+	var changes []GlobalVarChange
+	st.SetOnGlobalVarChange(func(ch GlobalVarChange) {
+		// Verify callback runs outside Store.mu.
+		_ = st.ListGlobalVars(ch.Ephemeral)
+		mu.Lock()
+		changes = append(changes, ch)
+		mu.Unlock()
+	})
+
+	require.NoError(t, st.SetGlobalVar("score", "int", "10", false))
+	_, err = st.IncrementGlobalVar("score", 5, false)
+	require.NoError(t, err)
+	require.NoError(t, st.DeleteGlobalVar("score", false))
+	_, err = st.MutateGlobalListVar("vips", "list_add_unique", "Alice", true, true)
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, changes, 4)
+
+	require.Equal(t, "score", changes[0].Key)
+	require.False(t, changes[0].HasOld)
+	require.Equal(t, "10", changes[0].NewValue)
+
+	require.True(t, changes[1].HasOld)
+	require.Equal(t, "10", changes[1].OldValue)
+	require.Equal(t, "15", changes[1].NewValue)
+
+	require.True(t, changes[2].Deleted)
+	require.Equal(t, "15", changes[2].OldValue)
+
+	require.Equal(t, "vips", changes[3].Key)
+	require.True(t, changes[3].Ephemeral)
+	require.Equal(t, `["Alice"]`, changes[3].NewValue)
+}

@@ -185,6 +185,58 @@ func (c *Connector) BanOrTimeoutUser(ctx context.Context, targetUserID string, d
 	return nil
 }
 
+// UnbanUser removes an active ban or timeout for targetUserID via Kick Public API v1 DELETE /moderation/bans.
+func (c *Connector) UnbanUser(ctx context.Context, targetUserID string) error {
+	uidStr := strings.TrimSpace(targetUserID)
+	if uidStr == "" {
+		return errors.New("empty target Kick user ID")
+	}
+	uid, err := strconv.ParseInt(uidStr, 10, 64)
+	if err != nil || uid <= 0 {
+		return fmt.Errorf("invalid numeric Kick user ID %q", uidStr)
+	}
+
+	httpClient, apiBase, token, oauth, err := c.resolveModContext(ctx)
+	if err != nil {
+		return err
+	}
+	broadcasterID, err := c.resolveBroadcasterUserID(ctx, oauth)
+	if err != nil || broadcasterID <= 0 {
+		return fmt.Errorf("resolve Kick broadcaster_user_id: %w", err)
+	}
+
+	payload := kickBanRequest{
+		BroadcasterUserID: broadcasterID,
+		UserID:            uid,
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	endpoint := apiBase + "/moderation/bans"
+	resp, err := doKickRequestWithRetry(ctx, httpClient, oauth, token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, bytes.NewReader(bodyBytes))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("kick unban HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
 func (c *Connector) resolveBroadcasterUserID(ctx context.Context, oauth *OAuthManager) (int64, error) {
 	if oauth == nil {
 		return 0, errors.New("kick OAuth not configured")

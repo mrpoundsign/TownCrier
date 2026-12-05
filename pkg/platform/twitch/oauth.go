@@ -40,8 +40,10 @@ const (
 // BotWriteTwitchScopes are additional OAuth scopes needed by Bot Automation outbound actions.
 var BotWriteTwitchScopes = []string{
 	"user:write:chat",
+	"user:manage:whispers",
 	"moderator:manage:announcements",
 	"moderator:manage:shoutouts",
+	"moderator:manage:warnings",
 	"channel:manage:redemptions",
 	"clips:edit",
 	"channel:manage:broadcast",
@@ -49,6 +51,10 @@ var BotWriteTwitchScopes = []string{
 	"moderator:manage:shield_mode",
 	"channel:edit:commercial",
 	"channel:manage:raids",
+	"channel:manage:polls",
+	"channel:manage:predictions",
+	"channel:manage:moderators",
+	"channel:manage:vips",
 }
 
 // RequiredScopesForAction returns the Twitch OAuth scopes required to execute a Twitch bot platform action.
@@ -62,7 +68,7 @@ func RequiredScopesForAction(operation string) []string {
 		return []string{"clips:edit"}
 	case "stream_marker", "update_channel_info":
 		return []string{"channel:manage:broadcast"}
-	case "toggle_reward":
+	case "toggle_reward", "update_reward":
 		return []string{"channel:manage:redemptions"}
 	case "clear_chat":
 		return []string{"moderator:manage:chat_messages"}
@@ -76,28 +82,43 @@ func RequiredScopesForAction(operation string) []string {
 		return []string{"channel:manage:raids"}
 	case "follow_age":
 		return []string{"moderator:read:followers"}
-	default: // "lookup_user", "broadcaster_info", and read-only ops
+	case "create_poll", "end_poll":
+		return []string{"channel:manage:polls"}
+	case "create_prediction", "end_prediction":
+		return []string{"channel:manage:predictions"}
+	case "whisper":
+		return []string{"user:manage:whispers"}
+	case "warn_user":
+		return []string{"moderator:manage:warnings"}
+	case "add_moderator", "remove_moderator":
+		return []string{"channel:manage:moderators"}
+	case "add_vip", "remove_vip", "list_vips":
+		return []string{"channel:manage:vips"}
+	default: // "lookup_user", "broadcaster_info", "get_clips", and read-only ops
 		return nil
 	}
 }
 
 // BotAccountTwitchScopes lists permissions requested for the optional secondary Twitch Bot account
-// (excludes broadcaster-only / Affiliate scopes such as commercials, raids, or Channel Points rewards).
+// (excludes broadcaster-only / Affiliate scopes such as commercials, raids, polls, predictions, or Channel Points rewards).
 var BotAccountTwitchScopes = []string{
 	"user:read:chat",
 	"user:write:chat",
+	"user:manage:whispers",
 	"moderator:manage:announcements",
 	"moderator:manage:shoutouts",
 	"moderator:manage:chat_messages",
 	"moderator:manage:chat_settings",
 	"moderator:manage:shield_mode",
 	"moderator:manage:banned_users",
+	"moderator:manage:warnings",
 }
 
 // DefaultTwitchScopes contains the required permissions for stream chat reading, alerts, moderation, and bot automation.
 var DefaultTwitchScopes = []string{
 	"user:read:chat",
 	"user:write:chat",
+	"user:manage:whispers",
 	"bits:read",
 	"channel:read:subscriptions",
 	"channel:read:redemptions",
@@ -105,6 +126,10 @@ var DefaultTwitchScopes = []string{
 	"channel:manage:broadcast",
 	"channel:edit:commercial",
 	"channel:manage:raids",
+	"channel:manage:polls",
+	"channel:manage:predictions",
+	"channel:manage:moderators",
+	"channel:manage:vips",
 	"clips:edit",
 	"moderator:read:chat_messages",
 	"moderator:read:followers",
@@ -115,6 +140,7 @@ var DefaultTwitchScopes = []string{
 	"moderator:manage:automod",
 	"moderator:manage:announcements",
 	"moderator:manage:shoutouts",
+	"moderator:manage:warnings",
 }
 
 // DeviceCodeResponse holds the response from Twitch's device authorization endpoint.

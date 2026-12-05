@@ -105,9 +105,9 @@ func TestMapPackageComprehensive(t *testing.T) {
 				},
 				{
 					"id": "act-unsupported",
-					"name": "Discord Post",
+					"name": "VoiceMod Switch",
 					"subActions": [
-						{"id": "u1", "type": "Discord.SendWebhook", "name": "Post Webhook"}
+						{"id": "u1", "type": "VoiceMod.SelectVoice", "name": "Switch VoiceMod"}
 					]
 				}
 			]
@@ -422,4 +422,279 @@ func TestMapPackageFollowageNumericTypes21_50_51(t *testing.T) {
 	require.Equal(t, "follow_age", act.Action.SubActions[2].Operation)
 	require.Equal(t, "%follower%", act.Action.SubActions[2].Target)
 	require.Equal(t, "Twitch: Get Follow Age", act.SubActionReports[2].SourceName)
+}
+
+func TestMapPackagePhase4NumericTriggers(t *testing.T) {
+	t.Parallel()
+	jsonExport := `{
+		"data": {
+			"actions": [{
+				"id": "act-trgs",
+				"name": "All Numeric Triggers",
+				"enabled": true,
+				"triggers": [
+					{"id": "t1", "type": 101, "name": "TwFollow", "enabled": true},
+					{"id": "t2", "type": 102, "name": "TwCheer", "minBits": 100, "enabled": true},
+					{"id": "t3", "type": 103, "name": "TwSub", "enabled": true},
+					{"id": "t4", "type": 104, "name": "TwReSub", "enabled": true},
+					{"id": "t5", "type": 106, "name": "TwGiftBomb", "enabled": true},
+					{"id": "t6", "type": 107, "name": "TwRaid", "enabled": true},
+					{"id": "t7", "type": 112, "name": "TwRedeem", "rewardId": "rw-1", "enabled": true},
+					{"id": "t8", "type": 133, "name": "TwChat", "enabled": true},
+					{"id": "t9", "type": 138, "name": "TwAnnounce", "enabled": true},
+					{"id": "t10", "type": 141, "name": "TwCharity", "enabled": true},
+					{"id": "y1", "type": 4003, "name": "YTMsg", "enabled": true},
+					{"id": "y2", "type": 4006, "name": "YTSuperChat", "enabled": true},
+					{"id": "y3", "type": 4007, "name": "YTSuperSticker", "enabled": true},
+					{"id": "y4", "type": 4008, "name": "YTSub", "enabled": true},
+					{"id": "y5", "type": 4009, "name": "YTMilestone", "enabled": true},
+					{"id": "y6", "type": 4015, "name": "YTGift", "enabled": true},
+					{"id": "k1", "type": 35010, "name": "KickChat", "enabled": true},
+					{"id": "k2", "type": 35011, "name": "KickFollow", "enabled": true},
+					{"id": "k3", "type": 35014, "name": "KickSub", "enabled": true},
+					{"id": "k4", "type": 35015, "name": "KickReSub", "enabled": true},
+					{"id": "k5", "type": 35017, "name": "KickMassGift", "enabled": true},
+					{"id": "k6", "type": 35024, "name": "KickRedeem", "enabled": true},
+					{"id": "k7", "type": 35025, "name": "KickKicks", "enabled": true},
+					{"id": "o1", "type": 14004, "name": "ObsScene", "sceneName": "Live", "enabled": true},
+					{"id": "o2", "type": 14005, "name": "ObsStreamStart", "enabled": true},
+					{"id": "o3", "type": 14007, "name": "ObsRecStart", "enabled": true},
+					{"id": "o4", "type": 14003, "name": "ObsCustom", "eventName": "VendorEvent", "enabled": true},
+					{"id": "c1", "type": 18001, "name": "MyCustom", "eventName": "overlay_ping", "enabled": true},
+					{"id": "tm1", "type": 701, "name": "Every60", "intervalSeconds": 60, "liveOnly": true, "enabled": true}
+				],
+				"subActions": [{"id": "sa-c", "type": "Core.Logic.Comment", "comment": "hello", "enabled": true}]
+			}]
+		}
+	}`
+	pkg, err := DecodeString(jsonExport)
+	require.NoError(t, err)
+	res := MapPackage(pkg, MapOptions{})
+	require.Len(t, res.Actions, 1)
+	act := res.Actions[0]
+	require.Equal(t, StatusSupported, act.Status)
+	require.Len(t, act.Triggers, 28)
+	require.Len(t, act.Timers, 1)
+	require.Equal(t, 60, act.Timers[0].IntervalSeconds)
+	require.True(t, act.Timers[0].LiveOnly)
+
+	// Verify key platform, OBS, and custom trigger mappings.
+	require.Equal(t, "twitch", act.Triggers[0].Platform)
+	require.Equal(t, "follow", act.Triggers[0].EventKind)
+	require.Equal(t, float64(100), act.Triggers[1].MinAmount)
+	require.Equal(t, "announcement", act.Triggers[8].EventKind)
+	require.Equal(t, "charity_donation", act.Triggers[9].EventKind)
+	require.Equal(t, "super_chat", act.Triggers[11].EventKind)
+	require.Equal(t, "kick", act.Triggers[16].Platform)
+	require.Equal(t, "cheer", act.Triggers[22].EventKind)
+	require.Equal(t, "obs_event", act.Triggers[23].Source)
+	require.Equal(t, "CurrentProgramSceneChanged", act.Triggers[23].EventKind)
+	require.Equal(t, "Live", act.Triggers[23].OBSInputFilter)
+	require.Equal(t, "StreamStateChanged", act.Triggers[24].EventKind)
+	require.Equal(t, "RecordStateChanged", act.Triggers[25].EventKind)
+	require.Equal(t, "VendorEvent", act.Triggers[26].EventKind)
+	require.Equal(t, "plugin_trigger", act.Triggers[27].Source)
+	require.Equal(t, "overlay_ping", act.Triggers[27].EventKind)
+}
+
+func TestMapPackagePhase4SubActions(t *testing.T) {
+	t.Parallel()
+	tmpl := NormalizeTemplate("Raw=%rawInput%, uid=%userId%, game=%game%, global=~myCount~")
+	require.Equal(t, "Raw=%rawInput%, uid=%userId%, game=%category%, global=~myCount~", tmpl)
+
+	csharpSrc := "public class CPHInline { public bool Check() => false; }"
+	b64 := base64.StdEncoding.EncodeToString([]byte(csharpSrc))
+	jsonExport := `{
+		"data": {
+			"actions": [{
+				"id": "act-p4",
+				"name": "Phase 4 Showcase",
+				"enabled": true,
+				"subActions": [
+					{"id": "g1", "type": "Core.Globals.GlobalGet", "variableName": "score", "destinationVariable": "curScore", "enabled": true},
+					{"id": "g2", "type": "Core.Globals.UserGlobalGet", "variableName": "points", "destinationVariable": "uPts", "enabled": true},
+					{"id": "m1", "type": "Core.Arguments.Math", "destinationVariable": "nextScore", "expression": "%curScore% + 5", "enabled": true},
+					{"id": "r1", "type": "Core.Arguments.RandomNumber", "destinationVariable": "roll", "min": 1, "max": 20, "enabled": true},
+					{"id": "u1", "type": "Core.Arguments.Remove", "variableName": "tempVal", "enabled": true},
+					{"id": "c1", "type": "Core.Logic.Comment", "comment": "Section break", "enabled": true},
+					{"id": "l1", "type": "Core.System.Log", "message": "User %userName% rolled %roll%", "enabled": true},
+					{"id": "f1", "type": "Core.FileIO.ReadRandomLineFromFile", "filePath": "C:/quotes.txt", "variableName": "quote", "enabled": true},
+					{"id": "f2", "type": "Core.FileIO.WriteToFile", "filePath": "C:/log.txt", "value": "hi %userName%", "append": true, "enabled": true},
+					{"id": "b1", "type": "Core.Actions.SetActionState", "actionName": "Shoutout", "state": 2, "enabled": true},
+					{"id": "b2", "type": "Core.Groups.AddUserToGroup", "groupName": "VIPs", "userName": "%targetUserName%", "enabled": true},
+					{"id": "b3", "type": "Core.Actions.ClearQueue", "queueName": "Default", "enabled": true},
+					{"id": "d1", "type": "Discord.SendWebhook", "webhookUrl": "https://discord.com/api/webhooks/1/2", "content": "Hi %userName%", "username": "TownCrier", "enabled": true},
+					{
+						"id": "rg1",
+						"type": 99900,
+						"name": "Random Reply",
+						"random": true,
+						"enabled": true,
+						"subActions": [
+							{"id": "rg-a", "type": "Twitch.Chat.SendMessage", "message": "Hello!", "weight": 3, "enabled": true},
+							{"id": "rg-cs", "type": 99999, "name": "CheckScript", "byteCode": "` + b64 + `", "saveResultToVariable": true, "saveToVariable": "csResult", "weight": 2, "enabled": true}
+						]
+					},
+					{"id": "tw1", "type": "Twitch.Chat.SendAnnouncement", "message": "Live now", "color": "purple", "enabled": true},
+					{"id": "tw2", "type": "Twitch.Rewards.SetPaused", "rewardId": "rw-99", "paused": true, "enabled": true},
+					{"id": "tw3", "type": "Twitch.Chat.ClearChat", "enabled": true},
+					{"id": "tw4", "type": "Twitch.Chat.SlowMode", "enabled": true, "duration": 10},
+					{"id": "tw5", "type": "Twitch.Moderation.ShieldMode", "enabled": true},
+					{"id": "tw6", "type": "Twitch.Channel.RunCommercial", "length": 90, "enabled": true},
+					{"id": "tw7", "type": "Twitch.Channel.StartRaid", "targetUser": "%input0%", "enabled": true},
+					{"id": "yt1", "type": "YouTube.Broadcast.UpdateTitle", "title": "Cozy Stream", "description": "Testing", "enabled": true},
+					{"id": "yt2", "type": "YouTube.Broadcast.AdBreak", "duration": 45, "enabled": true},
+					{"id": "yt3", "type": "YouTube.Moderation.BanUser", "userName": "%targetUserName%", "enabled": true},
+					{"id": "kk1", "type": "Kick.Channel.AdBreak", "duration": 60, "enabled": true},
+					{"id": "obs1", "type": "OBS.SetPreviewScene", "sceneName": "Starting", "enabled": true},
+					{"id": "obs2", "type": "OBS.SetTransition", "transitionName": "Fade", "duration": 400, "enabled": true},
+					{"id": "obs3", "type": "OBS.SetStudioMode", "state": 1, "enabled": true},
+					{"id": "obs4", "type": "OBS.SetBrowserSourceUrl", "inputName": "Overlay", "url": "https://localhost:9000/%userName%", "enabled": true},
+					{"id": "obs5", "type": "OBS.SetTransform", "sceneName": "Main", "sourceName": "Cam", "positionX": 100, "scaleX": 0.5, "enabled": true}
+				]
+			}]
+		}
+	}`
+	pkg, err := DecodeString(jsonExport)
+	require.NoError(t, err)
+
+	res := MapPackage(pkg, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+	require.Len(t, res.Actions, 1)
+	act := res.Actions[0]
+	require.Equal(t, StatusSupported, act.Status)
+	subs := act.Action.SubActions
+	require.Len(t, subs, 30)
+
+	// Globals/Math/Random/Remove/Comment/Log
+	require.Equal(t, "%global.score%", subs[0].Value)
+	require.Equal(t, "%user.points%", subs[1].Value)
+	require.Equal(t, "$math(%curScore% + 5)$", subs[2].Value)
+	require.Equal(t, "%random(1,20)%", subs[3].Value)
+	require.True(t, subs[4].Delete)
+	require.Equal(t, "comment", subs[5].Kind)
+	require.Equal(t, "log", subs[6].Operation)
+	require.Equal(t, "User %user% rolled %roll%", subs[6].Text)
+
+	// FileIO + BotControl + Discord
+	require.Equal(t, "file_io", subs[7].Kind)
+	require.Equal(t, "read_random_line", subs[7].Operation)
+	require.Equal(t, "quote", subs[7].SaveVar)
+	require.Equal(t, "append_line", subs[8].Operation)
+	require.Equal(t, "bot_control", subs[9].Kind)
+	require.Equal(t, "set_action_enabled", subs[9].Operation)
+	require.Equal(t, "toggle", subs[9].Mode)
+	require.Equal(t, "add_user_to_group", subs[10].Operation)
+	require.Equal(t, "VIPs", subs[10].Target)
+	require.Equal(t, "%targetUser%", subs[10].Key)
+	require.Equal(t, "resume_queue", subs[11].Operation)
+	require.Equal(t, "clear", subs[11].Mode)
+	require.Equal(t, "http_request", subs[12].Kind)
+	require.Equal(t, "POST", subs[12].Method)
+	require.Contains(t, subs[12].Body, "Hi %user%")
+
+	// Random group + weights + C# save_result_var + remapping
+	rg := subs[13]
+	require.Equal(t, "random_group", rg.Kind)
+	require.Len(t, rg.SubActions, 2)
+	require.Equal(t, float64(3), rg.SubActions[0].Weight)
+	require.Equal(t, float64(2), rg.SubActions[1].Weight)
+	require.Equal(t, "plugin_action", rg.SubActions[1].Kind)
+	require.Equal(t, "csResult", rg.SubActions[1].Params["save_result_var"])
+
+	// Platform actions + moderation
+	require.Equal(t, "purple", subs[14].AnnouncementColor)
+	require.Equal(t, "toggle_reward", subs[15].Operation)
+	require.Equal(t, "pause", subs[15].Mode)
+	require.Equal(t, "clear_chat", subs[16].Operation)
+	require.Equal(t, "slow_on", subs[17].Mode)
+	require.Equal(t, 10, subs[17].DurationSeconds)
+	require.Equal(t, "shield_mode", subs[18].Operation)
+	require.Equal(t, "commercial", subs[19].Operation)
+	require.Equal(t, 90, subs[19].DurationSeconds)
+	require.Equal(t, "raid", subs[20].Operation)
+	require.Equal(t, "%arg0%", subs[20].Target)
+	require.Equal(t, "youtube", subs[21].Platform)
+	require.Equal(t, "update_broadcast", subs[21].Operation)
+	require.Equal(t, "ad_break", subs[22].Operation)
+	require.Equal(t, "moderate", subs[23].Kind)
+	require.Equal(t, "youtube", subs[23].Platform)
+	require.Equal(t, "kick", subs[24].Platform)
+	require.Equal(t, "ad_break", subs[24].Operation)
+
+	// OBS v5
+	require.Equal(t, "set_scene", subs[25].OBSOperation)
+	require.Equal(t, "preview", subs[25].OBSMode)
+	require.Equal(t, "set_transition", subs[26].OBSOperation)
+	require.Equal(t, 400, subs[26].OBSDurationMs)
+	require.Equal(t, "studio_mode", subs[27].OBSOperation)
+	require.Equal(t, "enable", subs[27].OBSMode)
+	require.Equal(t, "custom_request", subs[28].OBSOperation)
+	require.Equal(t, "SetInputSettings", subs[28].OBSRequestType)
+	require.Contains(t, subs[28].OBSRequestData, "https://localhost:9000/%user%")
+	require.Equal(t, "set_transform", subs[29].OBSOperation)
+	require.NotNil(t, subs[29].OBSTransform)
+	require.InDelta(t, 100.0, *subs[29].OBSTransform.PositionX, 0.001)
+
+	// Verify ApplySelection remaps nested random_group C# IDs properly.
+	cfg := config.DefaultBotAutomationConfig()
+	sum := ApplySelection(&cfg, res, ImportSelection{SelectedActionIndices: map[int]bool{0: true}})
+	require.Equal(t, 1, sum.ActionsAdded)
+	require.Equal(t, 0, sum.CSharpSkipped)
+	require.Len(t, cfg.CSharpScripts, 1)
+}
+
+func TestMapPackagePhase5TwitchHelixMappings(t *testing.T) {
+	t.Parallel()
+	jsonExport := `{
+		"data": {
+			"actions": [{
+				"id": "act-p5",
+				"name": "Phase 5 Twitch Helix",
+				"enabled": true,
+				"subActions": [
+					{"id": "s1", "type": "Twitch.Chat.SendWhisper", "userName": "%userName%", "message": "Secret hello", "enabled": true},
+					{"id": "s2", "type": "Twitch.Moderation.WarnUser", "userName": "%targetUserName%", "reason": "No spam", "enabled": true},
+					{"id": "s3", "type": "Twitch.Moderation.AddVip", "userName": "%targetUserName%", "enabled": true},
+					{"id": "s4", "type": "Twitch.Moderation.RemoveModerator", "userName": "%targetUserName%", "enabled": true},
+					{"id": "s5", "type": "Twitch.Polls.Create", "title": "Next Game?", "choices": ["Hades", "Balatro"], "duration": 90, "enabled": true},
+					{"id": "s6", "type": "Twitch.Polls.Archive", "pollId": "poll-1", "enabled": true},
+					{"id": "s7", "type": "Twitch.Predictions.Create", "title": "Win?", "outcomes": ["Yes", "No"], "duration": 180, "enabled": true},
+					{"id": "s8", "type": "Twitch.Predictions.Resolve", "predictionId": "pred-1", "winningOutcomeId": "out-1", "enabled": true},
+					{"id": "s9", "type": "Twitch.Rewards.UpdateCost", "rewardId": "rw-1", "cost": 500, "enabled": true},
+					{"id": "s10", "type": "Twitch.Rewards.UpdateBackgroundColor", "rewardId": "rw-1", "backgroundColor": "#38BDF8", "enabled": true}
+				]
+			}]
+		}
+	}`
+	pkg, err := DecodeString(jsonExport)
+	require.NoError(t, err)
+	res := MapPackage(pkg, MapOptions{})
+	require.Len(t, res.Actions, 1)
+	act := res.Actions[0]
+	require.Equal(t, StatusSupported, act.Status)
+	subs := act.Action.SubActions
+	require.Len(t, subs, 10)
+
+	require.Equal(t, "whisper", subs[0].Operation)
+	require.Equal(t, "%user%", subs[0].Target)
+	require.Equal(t, "Secret hello", subs[0].Text)
+	require.Equal(t, "warn_user", subs[1].Operation)
+	require.Equal(t, "No spam", subs[1].Reason)
+	require.Equal(t, "add_vip", subs[2].Operation)
+	require.Equal(t, "remove_moderator", subs[3].Operation)
+	require.Equal(t, "create_poll", subs[4].Operation)
+	require.Equal(t, []string{"Hades", "Balatro"}, subs[4].ChannelTags)
+	require.Equal(t, 90, subs[4].DurationSeconds)
+	require.Equal(t, "end_poll", subs[5].Operation)
+	require.Equal(t, "ARCHIVED", subs[5].Mode)
+	require.Equal(t, "create_prediction", subs[6].Operation)
+	require.Equal(t, 180, subs[6].DurationSeconds)
+	require.Equal(t, "end_prediction", subs[7].Operation)
+	require.Equal(t, "RESOLVED", subs[7].Mode)
+	require.Equal(t, "out-1", subs[7].Reason)
+	require.Equal(t, "update_reward", subs[8].Operation)
+	require.Equal(t, "cost", subs[8].Mode)
+	require.Equal(t, 500, subs[8].DurationSeconds)
+	require.Equal(t, "color", subs[9].Mode)
+	require.Equal(t, "#38BDF8", subs[9].Value)
 }

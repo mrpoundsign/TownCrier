@@ -1009,3 +1009,108 @@ func TestFindRunningPluginByCapabilityAndCompatStreamerBotV1(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "com.mrpoundsign.towncrier.sbcompat", uuid)
 }
+
+func TestV120HostCapabilitiesAndDispatch(t *testing.T) {
+	t.Parallel()
+	require.Nil(t, CheckVersion(1, 2))
+	require.Nil(t, CheckCapabilities([]string{
+		"bot.obs.v1",
+		"bot.groups.v1",
+		"bot.sound.v1",
+		"bot.platform.v1",
+		"bot.control.v1",
+	}))
+
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			OnOBS: func(_ context.Context, _ string, req *pluginv1.OBSRequest) (*pluginv1.OBSResponse, error) {
+				return &pluginv1.OBSResponse{
+					Connected:        true,
+					CurrentScene:     "Main",
+					ResponseDataJson: `{"req":"` + req.GetRequestType() + `"}`,
+				}, nil
+			},
+			OnPlaySound: func(_ context.Context, _ string, req *pluginv1.PlaySoundRequest) (*pluginv1.PlaySoundResponse, error) {
+				return &pluginv1.PlaySoundResponse{DurationSeconds: 1.5}, nil
+			},
+			OnGroup: func(_ context.Context, _ string, req *pluginv1.GroupRequest) (*pluginv1.GroupResponse, error) {
+				return &pluginv1.GroupResponse{Result: true, Groups: []string{req.GetGroupName()}}, nil
+			},
+			OnListVars: func(_ context.Context, _ string, req *pluginv1.ListVarsRequest) (*pluginv1.ListVarsResponse, error) {
+				return &pluginv1.ListVarsResponse{
+					Items: []*pluginv1.VarItem{{Key: "score", Value: pluginsdk.ActionValueInt(42)}},
+				}, nil
+			},
+			OnPlatformAction: func(_ context.Context, _ string, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
+				return &pluginv1.PlatformActionResponse{ResolvedUser: req.GetTarget(), UserExists: true}, nil
+			},
+			OnBotControl: func(_ context.Context, _ string, req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error) {
+				return &pluginv1.BotControlResponse{Result: true}, nil
+			},
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	deniedEnt := &pluginEntry{
+		uuid: "com.example.restricted",
+		manifest: &pluginv1.Manifest{
+			Permissions: &pluginv1.Permissions{},
+		},
+	}
+	rDenied := mgr.handleHostCall(context.Background(), deniedEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_ObsRequest{ObsRequest: &pluginv1.OBSRequest{Operation: "status"}},
+	})
+	require.False(t, rDenied.GetOk())
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, rDenied.GetError().GetCode())
+
+	fullEnt := &pluginEntry{
+		uuid: "com.example.full",
+		manifest: &pluginv1.Manifest{
+			Permissions: &pluginv1.Permissions{
+				RunActions: true,
+				SpeakTts:   true,
+				KvStorage:  true,
+			},
+		},
+	}
+	obsResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_ObsRequest{ObsRequest: &pluginv1.OBSRequest{RequestType: "GetVersion"}},
+	})
+	require.True(t, obsResp.GetOk())
+	require.True(t, obsResp.GetObsResponse().GetConnected())
+	require.Equal(t, "Main", obsResp.GetObsResponse().GetCurrentScene())
+
+	sndResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_PlaySound{PlaySound: &pluginv1.PlaySoundRequest{FilePath: "ding.wav", Volume: 0.8}},
+	})
+	require.True(t, sndResp.GetOk())
+	require.InDelta(t, 1.5, sndResp.GetPlaySound().GetDurationSeconds(), 0.001)
+
+	grpResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_GroupRequest{GroupRequest: &pluginv1.GroupRequest{Operation: "list_groups", GroupName: "VIPs"}},
+	})
+	require.True(t, grpResp.GetOk())
+	require.Equal(t, []string{"VIPs"}, grpResp.GetGroupResponse().GetGroups())
+
+	lvResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_ListVars{ListVars: &pluginv1.ListVarsRequest{Scope: pluginv1.VarScope_VAR_SCOPE_GLOBAL_PERSISTENT}},
+	})
+	require.True(t, lvResp.GetOk())
+	require.Len(t, lvResp.GetListVars().GetItems(), 1)
+	require.Equal(t, int64(42), lvResp.GetListVars().GetItems()[0].GetValue().GetIntVal())
+
+	platResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_PlatformAction{PlatformAction: &pluginv1.PlatformActionRequest{Platform: "twitch", Operation: "lookup_user", Target: "alice"}},
+	})
+	require.True(t, platResp.GetOk())
+	require.True(t, platResp.GetPlatformAction().GetUserExists())
+	require.Equal(t, "alice", platResp.GetPlatformAction().GetResolvedUser())
+
+	botResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_BotControl{BotControl: &pluginv1.BotControlRequest{Operation: "action_exists", Target: "Test"}},
+	})
+	require.True(t, botResp.GetOk())
+	require.True(t, botResp.GetBotControl().GetResult())
+}

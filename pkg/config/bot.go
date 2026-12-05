@@ -159,6 +159,10 @@ type BotActionDef struct {
 //   - "voice_subtitles": operation ("pause"|"resume"|"toggle"|"clear")
 //   - "plugin_action": plugin_uuid, plugin_action_id, params
 //   - "redemption_status": platform, redemption_status ("FULFILLED"|"CANCELED"), reward_id, redemption_id
+//   - "file_io": operation ("read_random_line"|"read_line"|"read_lines"|"write_line"|"append_line"), file_path, value, text, save_var
+//   - "bot_control": operation ("set_action_enabled"|"set_command_enabled"|"set_timer_enabled"|"set_action_group_enabled"|"add_user_to_group"|"remove_user_from_group"|"clear_group"|"pause_queue"|"resume_queue"|"pause_all_queues"|"resume_all_queues"), target, mode, platform, key
+//   - "random_group": sub_actions (child sub-actions with optional weight)
+//   - "comment": operation (""|"log"), text
 type BotSubActionDef struct {
 	ID      string `json:"id"`
 	Kind    string `json:"kind"`
@@ -207,11 +211,14 @@ type BotSubActionDef struct {
 	CaseInsensitive *bool             `json:"case_insensitive,omitempty"`
 	ThenSubActions  []BotSubActionDef `json:"then_sub_actions,omitempty"`
 	ElseSubActions  []BotSubActionDef `json:"else_sub_actions,omitempty"`
+	SubActions      []BotSubActionDef `json:"sub_actions,omitempty"`
+	Weight          float64           `json:"weight,omitempty"`
 	DelayMs         int               `json:"delay_ms,omitempty"`
 	TargetActionID  string            `json:"target_action_id,omitempty"`
 	ListSource      string            `json:"list_source,omitempty"`
 	ItemVar         string            `json:"item_var,omitempty"`
 	StopOnBreak     bool              `json:"stop_on_break,omitempty"`
+	FilePath        string            `json:"file_path,omitempty"`
 
 	// HTTP request
 	Method  string            `json:"method,omitempty"`
@@ -461,6 +468,9 @@ func normalizeBotSubActions(subs []BotSubActionDef) {
 		if len(subs[i].ElseSubActions) > 0 {
 			normalizeBotSubActions(subs[i].ElseSubActions)
 		}
+		if len(subs[i].SubActions) > 0 {
+			normalizeBotSubActions(subs[i].SubActions)
+		}
 	}
 }
 
@@ -665,6 +675,7 @@ func cloneSubActions(src []BotSubActionDef) []BotSubActionDef {
 		out[i].OBSTransform = cloneOBSTransform(s.OBSTransform)
 		out[i].ThenSubActions = cloneSubActions(s.ThenSubActions)
 		out[i].ElseSubActions = cloneSubActions(s.ElseSubActions)
+		out[i].SubActions = cloneSubActions(s.SubActions)
 	}
 	return out
 }

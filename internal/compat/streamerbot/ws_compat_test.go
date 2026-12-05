@@ -17,11 +17,19 @@ import (
 )
 
 type mockWSBackend struct {
-	mu       sync.Mutex
-	actions  []WSActionInfo
-	calledID string
-	calledNm string
-	args     map[string]string
+	mu           sync.Mutex
+	actions      []WSActionInfo
+	calledID     string
+	calledNm     string
+	args         map[string]string
+	globals      map[string]WSGlobalVar
+	tempGlobals  map[string]WSGlobalVar
+	userGlobals  []WSUserGlobalVar
+	broadcaster  WSBroadcasterInfo
+	commands     []WSCommandInfo
+	codeTriggers []WSCodeTriggerInfo
+	firedTrig    string
+	firedTrigArg map[string]string
 }
 
 func (m *mockWSBackend) AppVersion() string { return "0.4.3-test" }
@@ -41,6 +49,77 @@ func (m *mockWSBackend) DoAction(actionID, actionName string, args map[string]st
 	m.calledID = actionID
 	m.calledNm = actionName
 	m.args = args
+	return nil
+}
+
+func (m *mockWSBackend) ListGlobals(persisted bool) []WSGlobalVar {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src := m.globals
+	if !persisted {
+		src = m.tempGlobals
+	}
+	out := make([]WSGlobalVar, 0, len(src))
+	for _, v := range src {
+		out = append(out, v)
+	}
+	return out
+}
+
+func (m *mockWSBackend) GetGlobal(name string, persisted bool) (WSGlobalVar, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src := m.globals
+	if !persisted {
+		src = m.tempGlobals
+	}
+	v, ok := src[name]
+	return v, ok
+}
+
+func (m *mockWSBackend) ListUserGlobals(platform, variable string) []WSUserGlobalVar {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []WSUserGlobalVar
+	for _, u := range m.userGlobals {
+		if platform != "" && !strings.EqualFold(u.Platform, platform) {
+			continue
+		}
+		if variable != "" && u.Name != variable {
+			continue
+		}
+		out = append(out, u)
+	}
+	return out
+}
+
+func (m *mockWSBackend) GetBroadcaster() WSBroadcasterInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.broadcaster
+}
+
+func (m *mockWSBackend) ListCommands() []WSCommandInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]WSCommandInfo, len(m.commands))
+	copy(out, m.commands)
+	return out
+}
+
+func (m *mockWSBackend) ListCodeTriggers() []WSCodeTriggerInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]WSCodeTriggerInfo, len(m.codeTriggers))
+	copy(out, m.codeTriggers)
+	return out
+}
+
+func (m *mockWSBackend) ExecuteCodeTrigger(triggerName string, args map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.firedTrig = triggerName
+	m.firedTrigArg = args
 	return nil
 }
 
@@ -303,4 +382,239 @@ func TestWSServerDedicatedOnlyMode(t *testing.T) {
 	evMeta, _ = cPush["event"].(map[string]any)
 	require.Equal(t, "General", evMeta["source"])
 	require.Equal(t, "Custom", evMeta["type"])
+}
+
+func TestWSServerPhase3RequestsAndRichEvents(t *testing.T) {
+	now := time.Now().UTC()
+	backend := &mockWSBackend{
+		actions: []WSActionInfo{
+			{ID: "act-1", Name: "Phase3 Action", Enabled: true, Group: "Core"},
+		},
+		globals: map[string]WSGlobalVar{
+			"counter": {Name: "counter", Value: int64(7), LastWrite: now},
+		},
+		tempGlobals: map[string]WSGlobalVar{
+			"tempKey": {Name: "tempKey", Value: "abc", LastWrite: now},
+		},
+		userGlobals: []WSUserGlobalVar{
+			{Platform: "twitch", UserID: "u1", UserLogin: "alice", UserName: "Alice", Name: "pts", Value: int64(50), LastWrite: now},
+			{Platform: "youtube", UserID: "y1", UserLogin: "bob", UserName: "Bob", Name: "pts", Value: int64(12), LastWrite: now},
+		},
+		broadcaster: WSBroadcasterInfo{
+			Platforms: map[string]WSBroadcasterPlatform{
+				"twitch": {
+					UserID:       "100",
+					UserLogin:    "hostlogin",
+					UserName:     "HostDisplay",
+					BotUserID:    "101",
+					BotUserLogin: "botlogin",
+					BotUserName:  "BotDisplay",
+					Connected:    true,
+				},
+			},
+			Connected:    []string{"twitch"},
+			Disconnected: []string{"youtube", "kick"},
+		},
+		commands: []WSCommandInfo{
+			{ID: "cmd-1", Name: "Ping", Enabled: true, Commands: []string{"!ping"}, Sources: 1},
+		},
+		codeTriggers: []WSCodeTriggerInfo{
+			{Name: "Boss Spawn", EventName: "boss_spawn", Category: "Game"},
+		},
+	}
+
+	srv := NewWSServer(backend)
+	srv.SetSharedEnabled(true)
+	defer func() { _ = srv.Close() }()
+
+	ts := httptest.NewServer(srv.HTTPHandler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/"
+
+	conn := dialTestWS(t, wsURL)
+	hello := recvJSONMap(t, conn)
+	info, _ := hello["info"].(map[string]any)
+	require.Equal(t, "normal", info["mode"])
+
+	// GetGlobals & GetGlobal
+	sendJSONMap(t, conn, map[string]any{"request": "GetGlobals", "id": "g1", "persisted": true})
+	gResp := recvJSONMap(t, conn)
+	require.Equal(t, "ok", gResp["status"])
+	gVars, _ := gResp["variables"].(map[string]any)
+	counterObj, _ := gVars["counter"].(map[string]any)
+	require.Equal(t, float64(7), counterObj["value"])
+
+	sendJSONMap(t, conn, map[string]any{"request": "GetGlobal", "id": "g2", "variable": "tempKey", "persisted": false})
+	oneResp := recvJSONMap(t, conn)
+	require.Equal(t, "ok", oneResp["status"])
+	require.Equal(t, "abc", oneResp["value"])
+
+	sendJSONMap(t, conn, map[string]any{"request": "GetGlobal", "id": "g3", "variable": "missing"})
+	missResp := recvJSONMap(t, conn)
+	require.Equal(t, "error", missResp["status"])
+
+	// TwitchGetUserGlobals
+	sendJSONMap(t, conn, map[string]any{"request": "TwitchGetUserGlobals", "id": "ug1", "variable": "pts"})
+	ugResp := recvJSONMap(t, conn)
+	require.Equal(t, "ok", ugResp["status"])
+	require.Equal(t, float64(1), ugResp["count"])
+
+	// GetBroadcaster
+	sendJSONMap(t, conn, map[string]any{"request": "GetBroadcaster", "id": "b1"})
+	bResp := recvJSONMap(t, conn)
+	require.Equal(t, "ok", bResp["status"])
+	plats, _ := bResp["platforms"].(map[string]any)
+	tw, _ := plats["twitch"].(map[string]any)
+	require.Equal(t, "HostDisplay", tw["broadcastUser"])
+	require.Equal(t, "botlogin", tw["botUserName"])
+
+	// GetCommands, GetCodeTriggers, ExecuteCodeTrigger
+	sendJSONMap(t, conn, map[string]any{"request": "GetCommands", "id": "c1"})
+	cResp := recvJSONMap(t, conn)
+	require.Equal(t, float64(1), cResp["count"])
+
+	sendJSONMap(t, conn, map[string]any{"request": "GetCodeTriggers", "id": "t1"})
+	tResp := recvJSONMap(t, conn)
+	require.Equal(t, float64(1), tResp["count"])
+
+	sendJSONMap(t, conn, map[string]any{
+		"request":     "ExecuteCodeTrigger",
+		"id":          "et1",
+		"triggerName": "boss_spawn",
+		"args":        map[string]any{"boss": "Dragon"},
+	})
+	etResp := recvJSONMap(t, conn)
+	require.Equal(t, "ok", etResp["status"])
+	backend.mu.Lock()
+	require.Equal(t, "boss_spawn", backend.firedTrig)
+	require.Equal(t, "Dragon", backend.firedTrigArg["boss"])
+	backend.mu.Unlock()
+
+	// Subscribe wildcard for all new events & verify payloads + GetActiveViewers
+	sendJSONMap(t, conn, map[string]any{
+		"request": "Subscribe",
+		"id":      "sub-all",
+		"events": map[string]any{
+			"Twitch":  []string{"*"},
+			"Command": []string{"Triggered"},
+			"Misc":    []string{"GlobalVariableUpdated"},
+			"Obs":     []string{"*"},
+			"Raw":     []string{"*"},
+		},
+	})
+	_ = recvJSONMap(t, conn)
+
+	srv.BroadcastChatEvent(&chat.Event{
+		ID:          "m-rich",
+		Platform:    "twitch",
+		Channel:     "hostlogin",
+		Kind:        chat.EventKindMessage,
+		UserID:      "u1",
+		UserName:    "alice",
+		DisplayName: "Alice",
+		Roles:       []string{"moderator", "subscriber"},
+		IsReply:     true,
+		ReplyToUser: "bob",
+		Text:        "/me waves!",
+		EmoteSpans:  []chat.EmoteSpan{{ID: "e1", Name: "Wave", Start: 4, End: 8}},
+	})
+	msgEv := recvJSONMap(t, conn)
+	evData, _ := msgEv["data"].(map[string]any)
+	msgMap, _ := evData["message"].(map[string]any)
+	require.Equal(t, true, msgMap["isAction"])
+	require.Equal(t, true, msgMap["isReply"])
+	require.Equal(t, true, msgMap["isModerator"])
+	require.Equal(t, "bob", msgMap["replyToUser"])
+
+	// GetActiveViewers should now include alice
+	sendJSONMap(t, conn, map[string]any{"request": "GetActiveViewers", "id": "av1"})
+	avResp := recvJSONMap(t, conn)
+	require.Equal(t, "ok", avResp["status"])
+	require.Equal(t, float64(1), avResp["count"])
+
+	// Announcement, Command.Triggered, GlobalVariableUpdated, Obs, Raw.Action, Moderation
+	srv.BroadcastChatEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindAnnouncement, UserID: "u1", UserName: "alice", Text: "Big news!"})
+	annEv := recvJSONMap(t, conn)
+	require.Equal(t, "Announcement", annEv["event"].(map[string]any)["type"])
+
+	srv.BroadcastCommandTriggered("cmd-1", "Ping", "!ping", "twitch", "u1", "alice", "Alice", "now")
+	cmdEv := recvJSONMap(t, conn)
+	require.Equal(t, "Command", cmdEv["event"].(map[string]any)["source"])
+	require.Equal(t, "Triggered", cmdEv["event"].(map[string]any)["type"])
+
+	srv.BroadcastGlobalVariableUpdated("counter", 7, 8, true)
+	gvEv := recvJSONMap(t, conn)
+	require.Equal(t, "Misc", gvEv["event"].(map[string]any)["source"])
+	require.Equal(t, "GlobalVariableUpdated", gvEv["event"].(map[string]any)["type"])
+	require.Equal(t, float64(8), gvEv["data"].(map[string]any)["newValue"])
+
+	srv.BroadcastOBSEvent("CurrentProgramSceneChanged", map[string]any{"sceneName": "Gaming"})
+	obsEv := recvJSONMap(t, conn)
+	require.Equal(t, "Obs", obsEv["event"].(map[string]any)["source"])
+	require.Equal(t, "SceneChanged", obsEv["event"].(map[string]any)["type"])
+	require.Equal(t, "Gaming", obsEv["data"].(map[string]any)["scene"])
+
+	srv.BroadcastOBSConnectionState(true, "127.0.0.1:4455")
+	obsConnEv := recvJSONMap(t, conn)
+	require.Equal(t, "Connected", obsConnEv["event"].(map[string]any)["type"])
+
+	srv.BroadcastActionLifecycle("act-1", "Phase3 Action", false)
+	actEv := recvJSONMap(t, conn)
+	require.Equal(t, "Raw", actEv["event"].(map[string]any)["source"])
+	require.Equal(t, "Action", actEv["event"].(map[string]any)["type"])
+
+	srv.BroadcastModerationEvent(&chat.ModerationEvent{Platform: "twitch", Action: chat.ModActionDeleteMessage, TargetMessageID: "m-rich"})
+	modEv := recvJSONMap(t, conn)
+	require.Equal(t, "ChatMessageDeleted", modEv["event"].(map[string]any)["type"])
+}
+
+func TestWSBridgePhase3Helpers(t *testing.T) {
+	backend := &mockWSBackend{
+		actions: []WSActionInfo{{ID: "a1", Name: "Act", Enabled: true}},
+		globals: map[string]WSGlobalVar{"wins": {Name: "wins", Value: int64(3)}},
+		broadcaster: WSBroadcasterInfo{
+			Platforms: map[string]WSBroadcasterPlatform{
+				"twitch": {UserID: "1", UserLogin: "streamer", UserName: "Streamer", Connected: true},
+			},
+			Connected: []string{"twitch"},
+		},
+		commands: []WSCommandInfo{{ID: "c1", Name: "Hello", Enabled: true, Commands: []string{"!hi"}}},
+	}
+	srv := NewWSServer(backend)
+	require.NoError(t, srv.StartDedicated("127.0.0.1", 0))
+	defer func() { _ = srv.Close() }()
+
+	bridge := NewWSBridge(nil, nil)
+	defer func() { _ = bridge.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, bridge.Connect(ctx, "127.0.0.1", srv.DedicatedPort(), "/", "", false, false))
+
+	globals, err := bridge.GetGlobals(ctx, true)
+	require.NoError(t, err)
+	require.Contains(t, globals, "wins")
+
+	val, found, err := bridge.GetGlobal(ctx, "wins", true)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, float64(3), val)
+
+	_, found, err = bridge.GetGlobal(ctx, "nope", true)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	plats, err := bridge.GetBroadcaster(ctx)
+	require.NoError(t, err)
+	require.Contains(t, plats, "twitch")
+
+	cmds, err := bridge.GetCommands(ctx)
+	require.NoError(t, err)
+	require.Len(t, cmds, 1)
+
+	require.NoError(t, bridge.ExecuteCodeTrigger(ctx, "remote_trig", map[string]string{"x": "1"}))
+	backend.mu.Lock()
+	require.Equal(t, "remote_trig", backend.firedTrig)
+	require.Equal(t, "1", backend.firedTrigArg["x"])
+	backend.mu.Unlock()
 }

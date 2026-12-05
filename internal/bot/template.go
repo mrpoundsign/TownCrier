@@ -4,60 +4,84 @@ import (
 	"math/rand/v2"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
-// TemplateContext provides variable & argument lookup for single-pass %token% interpolation.
+// TemplateContext provides variable & argument lookup for single-pass %token% and ~global~ interpolation.
 type TemplateContext struct {
 	Args              map[string]string
 	ActionVars        map[string]string
 	Store             *Store
 	Platform          string
 	UserID            string
+	NowFunc           func() time.Time
 	LookupOBS         func(key string) (string, bool)
 	LookupCC          func(key string) (string, bool)
 	LookupChannelInfo func(subject, field string) (string, bool)
 }
 
-// Interpolate expands %key%, %global.key%, %user.key%, %random(min,max)%, %pick(a,b,c)%,
+// Interpolate expands %key%, ~global~, %global.key%, %user.key%, %random(min,max)%, %pick(a,b,c)%,
 // and inline Streamer.bot-style $math(...)$ expressions in a single pass so substituted values
-// containing '%' cannot trigger recursive token expansion.
+// containing '%' or '~' cannot trigger recursive token expansion.
 func Interpolate(tmpl string, ctx TemplateContext) string {
 	if tmpl == "" {
 		return tmpl
 	}
 	hasPct := strings.Contains(tmpl, "%")
+	hasTilde := strings.Contains(tmpl, "~")
 	hasMath := containsMathExpr(tmpl)
-	if !hasPct && !hasMath {
+	if !hasPct && !hasTilde && !hasMath {
 		return tmpl
 	}
 
 	out := tmpl
-	if hasPct {
+	if hasPct || hasTilde {
 		var b strings.Builder
 		b.Grow(len(tmpl) + 16)
 
 		i := 0
 		for i < len(tmpl) {
-			if tmpl[i] != '%' {
-				b.WriteByte(tmpl[i])
+			ch := tmpl[i]
+			if ch == '%' {
+				endRel := strings.IndexByte(tmpl[i+1:], '%')
+				if endRel < 0 {
+					b.WriteByte('%')
+					i++
+					continue
+				}
+				token := tmpl[i+1 : i+1+endRel]
+				if replacement, ok := evalToken(token, ctx); ok {
+					b.WriteString(replacement)
+					i = i + 1 + endRel + 1
+					continue
+				}
+				// Not a recognized token (e.g. "50% of %something"): keep '%' literal and continue scanning.
+				b.WriteByte('%')
 				i++
 				continue
 			}
-			endRel := strings.IndexByte(tmpl[i+1:], '%')
-			if endRel < 0 {
-				b.WriteString(tmpl[i:])
-				break
-			}
-			token := tmpl[i+1 : i+1+endRel]
-			if replacement, ok := evalToken(token, ctx); ok {
-				b.WriteString(replacement)
-				i = i + 1 + endRel + 1
+			if ch == '~' {
+				endRel := strings.IndexByte(tmpl[i+1:], '~')
+				if endRel < 0 {
+					b.WriteByte('~')
+					i++
+					continue
+				}
+				token := tmpl[i+1 : i+1+endRel]
+				if replacement, ok := evalTildeGlobalToken(token, ctx); ok {
+					b.WriteString(replacement)
+					i = i + 1 + endRel + 1
+					continue
+				}
+				// Not a known global variable (e.g. decorative "~hello~"): keep '~' literal and continue scanning.
+				b.WriteByte('~')
+				i++
 				continue
 			}
-			// Not a recognized token (e.g. "50% of %something"): keep '%' literal and continue scanning.
-			b.WriteByte('%')
+			b.WriteByte(ch)
 			i++
 		}
 		out = b.String()
@@ -67,6 +91,58 @@ func Interpolate(tmpl string, ctx TemplateContext) string {
 		out = evalMathExpressions(out)
 	}
 	return out
+}
+
+func evalTildeGlobalToken(token string, ctx TemplateContext) (string, bool) {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" || ctx.Store == nil || strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 {
+		return "", false
+	}
+	baseKey, accessor := splitVarKeyAndAccessor(trimmed)
+	if baseKey == "" {
+		return "", false
+	}
+	if e, ok := ctx.Store.GetGlobalVar(baseKey, false); ok {
+		return resolveListAccessor(e.Value, accessor)
+	}
+	if e, ok := ctx.Store.GetGlobalVar(baseKey, true); ok {
+		return resolveListAccessor(e.Value, accessor)
+	}
+	return "", false
+}
+
+func ctxNow(ctx TemplateContext) time.Time {
+	if ctx.NowFunc != nil {
+		return ctx.NowFunc()
+	}
+	return time.Now()
+}
+
+var sbDateFormatReplacer = strings.NewReplacer(
+	"yyyy", "2006",
+	"yy", "06",
+	"MMMM", "January",
+	"MMM", "Jan",
+	"MM", "01",
+	"M", "1",
+	"dddd", "Monday",
+	"ddd", "Mon",
+	"dd", "02",
+	"d", "2",
+	"HH", "15",
+	"hh", "03",
+	"h", "3",
+	"mm", "04",
+	"m", "4",
+	"ss", "05",
+	"s", "5",
+	"tt", "PM",
+	"fff", "000",
+)
+
+func formatSBDateLayout(now time.Time, rawFmt string) string {
+	layout := sbDateFormatReplacer.Replace(rawFmt)
+	return now.Format(layout)
 }
 
 func evalToken(token string, ctx TemplateContext) (string, bool) {
@@ -185,9 +261,9 @@ func evalToken(token string, ctx TemplateContext) (string, bool) {
 	if ctx.LookupOBS != nil {
 		var obsKey string
 		switch lower {
-		case "obs.scene", "obsscene":
+		case "obs.scene", "obsscene", "currentscene":
 			obsKey = "scene"
-		case "obs.previousscene", "obspreviousscene":
+		case "obs.previousscene", "obspreviousscene", "previousscene":
 			obsKey = "previous_scene"
 		case "obs.previewscene", "obspreviewscene":
 			obsKey = "preview_scene"
@@ -219,6 +295,26 @@ func evalToken(token string, ctx TemplateContext) (string, bool) {
 				return v, true
 			}
 		}
+	}
+
+	switch lower {
+	case "date":
+		return ctxNow(ctx).Format("2006/01/02"), true
+	case "time":
+		return ctxNow(ctx).Format("15:04"), true
+	case "longtime":
+		return ctxNow(ctx).Format("15:04:05"), true
+	case "unixtime":
+		return strconv.FormatInt(ctxNow(ctx).Unix(), 10), true
+	case "filedatetime":
+		return ctxNow(ctx).Format("2006-01-02_15-04-05"), true
+	case "utcdate":
+		return ctxNow(ctx).UTC().Format("2006/01/02"), true
+	case "utctime":
+		return ctxNow(ctx).UTC().Format("15:04"), true
+	}
+	if strings.HasPrefix(lower, "date:") && len(trimmed) > len("date:") {
+		return formatSBDateLayout(ctxNow(ctx), trimmed[len("date:"):]), true
 	}
 	return "", false
 }

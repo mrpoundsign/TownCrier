@@ -328,3 +328,170 @@ message OnOverlayStyleChangedRequest {
   string custom_css = 3;
   bool use_host_theme = 4;
 }
+
+// OBSRequest executes an OBS Studio WebSocket v5 control or query operation via the host.
+message OBSRequest {
+  string operation = 1; // "raw", "status", "connect", "disconnect"
+  string request_type = 2;
+  string request_data_json = 3;
+  int32 connection = 4; // 0 = primary
+}
+
+// OBSResponse returns connection state, active program scene, and raw JSON response data.
+message OBSResponse {
+  bool connected = 1;
+  string current_scene = 2;
+  string response_data_json = 3;
+}
+
+// PlaySoundRequest plays a local audio file (.wav/.mp3) through TownCrier's audio device.
+message PlaySoundRequest {
+  string file_path = 1;
+  float volume = 2;
+  bool finish_before_continuing = 3;
+}
+
+// PlaySoundResponse returns the decoded audio duration in seconds.
+message PlaySoundResponse {
+  double duration_seconds = 1;
+}
+
+// GroupMemberInfo describes a member of a bot permission group.
+message GroupMemberInfo {
+  string group_name = 1;
+  string platform = 2;
+  string user_id = 3;
+  string user_name = 4;
+}
+
+// GroupRequest manages persistent bot permission groups and user memberships.
+message GroupRequest {
+  string operation = 1; // "exists", "add_group", "delete_group", "clear_group", "list_groups", "add_user", "remove_user", "in_group", "list_members"
+  string group_name = 2;
+  string platform = 3;
+  string user_id = 4;
+  string user_name = 5;
+}
+
+// GroupResponse returns the boolean outcome, group names, or group members.
+message GroupResponse {
+  bool result = 1;
+  repeated string groups = 2;
+  repeated GroupMemberInfo members = 3;
+}
+
+// VarItem represents one global or per-user bot variable entry.
+message VarItem {
+  string platform = 1;
+  string user_id = 2;
+  string key = 3;
+  ActionValue value = 4;
+  int64 updated_at_unix = 5;
+}
+
+// ListVarsRequest enumerates or bulk-deletes global or user bot variables.
+message ListVarsRequest {
+  VarScope scope = 1;
+  string platform = 2;
+  string key = 3;
+  bool delete_all = 4;
+}
+
+// ListVarsResponse returns matching bot variables.
+message ListVarsResponse {
+  repeated VarItem items = 1;
+}
+
+// PlatformRewardInfo describes a Twitch/Kick channel point reward.
+message PlatformRewardInfo {
+  string id = 1;
+  string title = 2;
+  string prompt = 3;
+  int32 cost = 4;
+  bool input_required = 5;
+  string background_color = 6;
+  bool paused = 7;
+  bool enabled = 8;
+}
+
+// PlatformActionRequest invokes a platform-native bot API operation via the host.
+message PlatformActionRequest {
+  string platform = 1;
+  string operation = 2;
+  string mode = 3;
+  string target = 4;
+  string reward_id = 5;
+  string text = 6;
+  string description = 7;
+  string color = 8;
+  string send_as = 9;
+  string category = 10;
+  repeated string tags = 11;
+  int32 duration = 12;
+  string redemption_id = 13;
+  repeated string choices = 14;
+  int32 cost = 15;
+  string prompt = 16;
+  bool additive = 17;
+  string extra_id = 18;
+}
+
+// PlatformActionResponse returns metadata from a platform-native bot API operation.
+message PlatformActionResponse {
+  string clip_url = 1;
+  string resolved_user = 2;
+  string resolved_display = 3;
+  string resolved_id = 4;
+  string resolved_title = 5;
+  string stream_title = 6;
+  string category = 7;
+  string category_id = 8;
+  repeated string tags = 9;
+  string profile_image_url = 10;
+  string description = 11;
+  string broadcaster_type = 12;
+  string created_at = 13;
+  bool user_exists = 14;
+  bool is_following = 15;
+  int64 followed_at_unix = 16;
+  repeated PlatformRewardInfo rewards = 17;
+  string json_result = 18;
+}
+
+// BotActionInfo describes a configured TownCrier bot action.
+message BotActionInfo {
+  string id = 1;
+  string name = 2;
+  bool enabled = 3;
+  string group = 4;
+  string queue_id = 5;
+}
+
+// BotCommandInfo describes a configured TownCrier chat command.
+message BotCommandInfo {
+  string id = 1;
+  string name = 2;
+  bool enabled = 3;
+  string group = 4;
+  string match_mode = 5;
+  repeated string triggers = 6;
+  bool case_sensitive = 7;
+}
+
+// BotControlRequest inspects or mutates bot actions, commands, cooldowns, timers, and execution queues.
+message BotControlRequest {
+  string operation = 1;
+  string target = 2;
+  bool enabled = 3;
+  bool clear = 4;
+  int32 value = 5;
+  string platform = 6;
+  string user_id = 7;
+}
+
+// BotControlResponse returns query results from a bot control operation.
+message BotControlResponse {
+  bool result = 1;
+  repeated BotActionInfo actions = 2;
+  repeated BotCommandInfo commands = 3;
+}
