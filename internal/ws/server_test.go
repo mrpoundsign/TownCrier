@@ -530,6 +530,7 @@ func TestServerOverlayEndpointsAndFeatureGating(t *testing.T) {
 		t.Fatal("expected /overlay/chat #baseOverlayScale to appear before #customOverlayCSS")
 	}
 
+	// ?preset= URL overrides are ignored: the overlay always follows the Settings-assigned preset.
 	resSnap, err := client.Get(baseURL + "/api/overlay/chat?preset=twitch-alerts")
 	if err != nil {
 		t.Fatalf("GET /api/overlay/chat failed: %v", err)
@@ -540,7 +541,7 @@ func TestServerOverlayEndpointsAndFeatureGating(t *testing.T) {
 		t.Fatalf("decode ChatOverlaySnapshot failed: %v", err)
 	}
 	_ = resSnap.Body.Close()
-	if snap.Preset.ID != "twitch-alerts" || len(snap.Entries) != 1 || snap.Entries[0].RawText != "Hello OBS overlay!" {
+	if snap.Preset.ID != "latest-session" || len(snap.Entries) != 1 || snap.Entries[0].RawText != "Hello OBS overlay!" {
 		t.Fatalf("unexpected ChatOverlaySnapshot: %+v", snap)
 	}
 

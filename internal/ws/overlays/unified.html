@@ -758,6 +758,10 @@
       clearTimeout(chatReconnectTimer);
       chatReconnectTimer = null;
     }
+    if (chatOutcomeReloadTimer) {
+      clearTimeout(chatOutcomeReloadTimer);
+      chatOutcomeReloadTimer = null;
+    }
     if (subReconnectTimer) {
       clearTimeout(subReconnectTimer);
       subReconnectTimer = null;
@@ -913,7 +917,34 @@
   let tiktokLikesTotal = 0;
   let chatLikesPulseTimer = null;
   let chatSummaryState = {};
+  let chatSnapshotReady = false;
+  let chatPendingEvents = [];
+  let chatPresetOutcome = '';
+  let chatOutcomeReloadTimer = null;
   const chatFadeTimers = new Set();
+
+  function chatPresetHasOutcomeFilter() {
+    const v = String(chatPresetOutcome || '').trim().toLowerCase();
+    return v !== '' && v !== 'all' && v !== 'all events';
+  }
+
+  function scheduleChatOutcomeReload() {
+    if (chatOutcomeReloadTimer || pageUnloading) return;
+    chatOutcomeReloadTimer = setTimeout(function() {
+      chatOutcomeReloadTimer = null;
+      if (!pageUnloading) loadChatSnapshot();
+    }, 1500);
+  }
+
+  function markChatSnapshotReady() {
+    chatSnapshotReady = true;
+    const buffered = chatPendingEvents;
+    chatPendingEvents = [];
+    buffered.forEach(function(ev) {
+      if (!ev || ev.kind === 'reload' || ev.kind === 'chat_reload') return;
+      handleChatStreamEvent(ev);
+    });
+  }
 
   function applyChatWidgetLayout(pos, dir) {
     let resolvedPos = String(pos || '').trim().toLowerCase() === 'top' ? 'top' : 'bottom';
@@ -1091,10 +1122,12 @@
     }
   }
   function loadChatSnapshot() {
+    chatSnapshotReady = false;
     fetch(cacheBust('/api/overlay/chat?' + buildChatQuery()), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
         chatSessionMode = ((snap.preset && snap.preset.session_mode) || 'latest').toLowerCase();
+        chatPresetOutcome = (snap.preset && snap.preset.outcome) || '';
         chatSessionID = Number(snap.session_id || 0);
         chatFadeSec = hasChatFadeOverride ? chatFadeOverrideSec : Math.max(0, parseInt(snap.fade_seconds || '0', 10) || 0);
         showChatSummary = !!(snap.show_summary || (snap.preset && snap.preset.show_summary));
@@ -1106,8 +1139,9 @@
         renderChatSummary(chatSummaryState, false);
         clearChatFeed();
         (snap.entries || []).slice().reverse().forEach(function(e) { appendChatEntry(e, true); });
+        markChatSnapshotReady();
       })
-      .catch(function() {});
+      .catch(function() { markChatSnapshotReady(); });
   }
   function refreshChatSummaryOnly() {
     if (!showChatSummary) return;
@@ -1119,6 +1153,43 @@
         renderChatSummary(chatSummaryState, false);
       })
       .catch(function() {});
+  }
+  function handleChatStreamEvent(ev) {
+    if (!ev) return;
+    if (ev.kind === 'reload') {
+      loadAllMeta();
+    } else if (ev.kind === 'plugin_style' && ev.plugin_style) {
+      applyPluginStyleMsg(ev.plugin_style);
+    } else if (ev.kind === 'chat_reload') {
+      if (chatSessionMode !== 'all') {
+        loadChatSnapshot();
+      }
+    } else if (ev.kind === 'tiktok_likes' && ev.tiktok_likes) {
+      const nextTotal = Math.max(0, Number(ev.tiktok_likes.total || 0));
+      const increased = nextTotal > tiktokLikesTotal;
+      tiktokLikesTotal = nextTotal;
+      renderChatSummary(chatSummaryState, increased);
+    } else if (ev.kind === 'append' && ev.entry) {
+      const entrySID = Number(ev.entry.session_id || 0);
+      if (chatSessionMode !== 'all' && entrySID > 0 && entrySID !== chatSessionID) {
+        chatSessionID = entrySID;
+        clearChatFeed();
+        chatSummaryState = {};
+        renderChatSummary(chatSummaryState, false);
+      }
+      appendChatEntry(ev.entry, false);
+      if (showChatSummary && ev.entry.is_paid_or_event) {
+        refreshChatSummaryOnly();
+      }
+    } else if (ev.kind === 'outcome' && ev.event_id && ev.update) {
+      const row = chatFeed.querySelector('[data-id="' + CSS.escape(ev.event_id) + '"]');
+      if (row) {
+        const st = row.querySelector('.status');
+        if (st) st.textContent = outcomeIcon(ev.update.outcome, ev.update.spoken);
+      } else if (chatPresetHasOutcomeFilter()) {
+        scheduleChatOutcomeReload();
+      }
+    }
   }
   function ensureChatStream() {
     if (pageUnloading) return;
@@ -1140,38 +1211,12 @@
     es.onmessage = function(e) {
       try {
         const ev = JSON.parse(e.data);
-        if (ev.kind === 'reload') {
-          loadAllMeta();
-        } else if (ev.kind === 'plugin_style' && ev.plugin_style) {
-          applyPluginStyleMsg(ev.plugin_style);
-        } else if (ev.kind === 'chat_reload') {
-          if (chatSessionMode !== 'all') {
-            loadChatSnapshot();
-          }
-        } else if (ev.kind === 'tiktok_likes' && ev.tiktok_likes) {
-          const nextTotal = Math.max(0, Number(ev.tiktok_likes.total || 0));
-          const increased = nextTotal > tiktokLikesTotal;
-          tiktokLikesTotal = nextTotal;
-          renderChatSummary(chatSummaryState, increased);
-        } else if (ev.kind === 'append' && ev.entry) {
-          const entrySID = Number(ev.entry.session_id || 0);
-          if (chatSessionMode !== 'all' && entrySID > 0 && entrySID !== chatSessionID) {
-            chatSessionID = entrySID;
-            clearChatFeed();
-            chatSummaryState = {};
-            renderChatSummary(chatSummaryState, false);
-          }
-          appendChatEntry(ev.entry, false);
-          if (showChatSummary && ev.entry.is_paid_or_event) {
-            refreshChatSummaryOnly();
-          }
-        } else if (ev.kind === 'outcome' && ev.event_id && ev.update) {
-          const row = chatFeed.querySelector('[data-id="' + CSS.escape(ev.event_id) + '"]');
-          if (row) {
-            const st = row.querySelector('.status');
-            if (st) st.textContent = outcomeIcon(ev.update.outcome, ev.update.spoken);
-          }
+        if (!chatSnapshotReady) {
+          chatPendingEvents.push(ev);
+          if (chatPendingEvents.length > 200) chatPendingEvents.shift();
+          return;
         }
+        handleChatStreamEvent(ev);
       } catch (_) {}
     };
     es.onerror = function() {

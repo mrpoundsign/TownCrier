@@ -1,8 +1,6 @@
 package ui
 
 import (
-	"fmt"
-	"math"
 	"strings"
 	"sync"
 	"time"
@@ -42,11 +40,9 @@ type logStyleEditor struct {
 	platBgKick    *overlayColorField
 	platBgTikTok  *overlayColorField
 
-	eventTintSlider *widget.Slider
-	eventTintLbl    *widget.Label
 	*eventColorPickerGroup
 
-	mu sync.Mutex
+	mu        sync.Mutex
 	saveTimer *time.Timer
 	closed    bool
 	syncing   bool
@@ -76,19 +72,6 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 		cb := widget.NewCheck(label, func(bool) { onChanged() })
 		cb.SetChecked(checked)
 		return cb
-	}
-
-	makeSliderRow := func(minV, maxV, initV float64, unit string) (*widget.Slider, *widget.Label) {
-		lbl := widget.NewLabel(fmt.Sprintf("%d%s", int(math.Round(initV)), unit))
-		sld := widget.NewSlider(minV, maxV)
-		sld.Step = 1
-		sld.Value = initV
-		sld.OnChanged = func(val float64) {
-			iv := max(int(minV), min(int(maxV), int(math.Round(val))))
-			lbl.SetText(fmt.Sprintf("%d%s", iv, unit))
-			onChanged()
-		}
-		return sld, lbl
 	}
 
 	infoTxt := widget.NewLabel("Desktop Event Logs, Dashboard Activity Feed, and Live Log windows automatically mirror your Live Chat Overlay colors, platform badges, and avatars.")
@@ -126,7 +109,6 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 		}
 	}
 
-	ed.eventTintSlider, ed.eventTintLbl = makeSliderRow(0, 45, 18, "%")
 	ed.eventColorPickerGroup = newEventColorPickerGroup(
 		win,
 		func() bool { return ed.syncing },
@@ -173,9 +155,7 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 
 	eventColorsSection := newOverlayFoldingSection(
 		"Event Type Colors",
-		ed.buildSectionContent(
-			NewFormRow(210, "Row Tint Intensity:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, ed.eventTintLbl), ed.eventTintSlider)),
-		),
+		ed.buildSectionContent(),
 		relayout,
 	)
 
@@ -293,10 +273,6 @@ func (e *logStyleEditor) applyState(st ws.ChatTTSOverlayStyle) {
 	e.platBgKick.SetColorHex(st.PlatformBgKick)
 	e.platBgTikTok.SetColorHex(st.PlatformBgTikTok)
 
-	e.eventTintSlider.Value = st.EventTintOpacity
-	e.eventTintSlider.Refresh()
-	e.eventTintLbl.SetText(fmt.Sprintf("%d%%", int(math.Round(st.EventTintOpacity))))
-
 	var cfg *config.Config
 	if e.view != nil && e.view.session != nil {
 		cfg = e.view.session.Config()
@@ -329,7 +305,6 @@ func (e *logStyleEditor) readState() ws.ChatTTSOverlayStyle {
 	st.PlatformBgKick = e.platBgKick.ColorHex()
 	st.PlatformBgTikTok = e.platBgTikTok.ColorHex()
 
-	st.EventTintOpacity = math.Round(e.eventTintSlider.Value)
 	e.writeState(&st)
 	return st
 }

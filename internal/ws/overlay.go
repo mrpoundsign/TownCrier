@@ -368,7 +368,10 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	presetID := strings.TrimSpace(r.URL.Query().Get("preset"))
+	// There is exactly one /overlay/chat stream: it always follows the Live Log
+	// preset assigned in Settings (ChatOverlayPresetID). URL preset overrides
+	// are intentionally unsupported so the overlay can never silently diverge
+	// from the configured view.
 	summaryParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("summary")))
 	summaryPosParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("summary_pos")))
 	scrollParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scroll")))
@@ -415,7 +418,7 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap, err := prov.QueryOverlayChat(r.Context(), presetID, limit)
+	snap, err := prov.QueryOverlayChat(r.Context(), "", limit)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -475,13 +478,12 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	presetID := strings.TrimSpace(r.URL.Query().Get("preset"))
-
+	// Single-stream overlay: always the Settings-assigned preset (see handleAPIOverlayChat).
 	evCh := make(chan OverlayStreamEvent, 64)
 	subID := s.addOverlayStreamChan(evCh)
 	defer s.removeOverlayStreamChan(subID)
 
-	unsub := prov.SubscribeOverlayChat(presetID, func(ev OverlayStreamEvent) {
+	unsub := prov.SubscribeOverlayChat("", func(ev OverlayStreamEvent) {
 		select {
 		case evCh <- ev:
 		default:

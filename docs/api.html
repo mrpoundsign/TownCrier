@@ -1361,11 +1361,12 @@ message ServerEnvelope {
                   <tr>
                     <th scope="row"><code>/overlay/chat</code></th>
                     <td><span class="method-badge method-get">GET</span></td>
-                    <td><code>?preset=</code>, <code>?summary=1|0</code>, <code>?limit=5..100</code> (default
+                    <td><code>?summary=1|0</code>, <code>?limit=5..100</code> (default
                       <code>25</code>), <code>?fade=&lt;sec&gt;</code>, <code>?scale=50..300</code>,
                       <code>?token=</code></td>
-                    <td>Transparent live chat &amp; alerts overlay with native Twitch/YouTube/Kick emotes &amp;
-                      cheermotes via <code>/overlay/assets/emotes.js</code></td>
+                    <td>Transparent live chat &amp; alerts overlay following the Live Log preset assigned in
+                      Settings, with native Twitch/YouTube/Kick emotes &amp; cheermotes via
+                      <code>/overlay/assets/emotes.js</code></td>
                   </tr>
                   <tr>
                     <th scope="row"><code>/overlay/subtitles</code></th>
@@ -1421,15 +1422,16 @@ message ServerEnvelope {
                   <tr>
                     <th scope="row"><code>/api/overlay/chat</code></th>
                     <td><span class="method-badge method-get">GET</span></td>
-                    <td><code>?preset=</code>, <code>?limit=1..100</code> (default <code>25</code>),
+                    <td><code>?limit=1..100</code> (default <code>25</code>),
                       <code>?summary=1|true|on|yes</code> or <code>0|false|off|no</code></td>
-                    <td>Returns <code>ChatOverlaySnapshot</code> JSON (<code>preset</code>, <code>show_summary</code>,
-                      <code>scale</code>, <code>custom_css</code>, <code>entries</code>, <code>summary</code>)</td>
+                    <td>Returns <code>ChatOverlaySnapshot</code> JSON for the Settings-assigned Live Log preset
+                      (<code>preset</code>, <code>show_summary</code>, <code>scale</code>, <code>custom_css</code>,
+                      <code>entries</code>, <code>summary</code>)</td>
                   </tr>
                   <tr>
                     <th scope="row"><code>/api/overlay/stream</code></th>
                     <td><span class="method-badge method-sse">SSE</span></td>
-                    <td><code>?preset=</code>, <code>?token=</code></td>
+                    <td><code>?token=</code></td>
                     <td><code>text/event-stream</code> pushing <code>OverlayStreamEvent</code> JSON with
                       <code>kind</code>: <code>"append"</code>, <code>"outcome"</code>, or <code>"reload"</code> (plus
                       15s <code>: ping</code> keepalives)</td>
@@ -1470,7 +1472,7 @@ message ServerEnvelope {
                   <span class="tip" role="status"></span>
                 </span>
                 <pre role="region" aria-labelledby="fig-overlay-sse" tabindex="0"><code id="code-overlay-sse">const es = new EventSource(
-  "http://127.0.0.1:8765/api/overlay/stream?preset=twitch-alerts&amp;token=YOUR_TOKEN"
+  "http://127.0.0.1:8765/api/overlay/stream?token=YOUR_TOKEN"
 );
 
 es.onmessage = (event) =&gt; {

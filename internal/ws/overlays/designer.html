@@ -999,7 +999,6 @@
     <details style="margin:2px 0 4px 16px;">
       <summary style="cursor:pointer;font-size:0.84rem;color:var(--ui-muted);user-select:none;">Event Type Colors</summary>
       <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
-        <div class="field-row"><label for="eventTintOpacity">Row Tint Intensity</label><input type="range" id="eventTintOpacity" min="0" max="45" value="18"></div>
         <div class="field-row"><label><input type="checkbox" id="eventColorsByPlatform"> Per-Platform Event Colors</label></div>
         <div id="globalEventColorsWrap" style="display:flex;flex-direction:column;gap:8px;">
           <div class="field-row"><label for="eventColorPositive">Positive (Follow / Sub / Gift / Raid)</label><input type="color" id="eventColorPositive" value="#34d399"></div>
@@ -1412,7 +1411,6 @@
     platformBgKick: '#102418',
     platformBgTikTok: '#11222d',
     eventTypeColors: true,
-    eventTintOpacity: 18,
     eventColorPositive: '#34d399',
     eventColorActionable: '#f59e0b',
     eventColorMod: '#ef4444',
@@ -1931,27 +1929,6 @@
 
   function readColorInputValue(el) {
     return el.value + (el.dataset.alphaSuffix || '');
-  }
-
-  function blendHexColors(baseHex, accentHex, accentPct) {
-    const c1 = (baseHex || '#0f172a').replace('#', '');
-    const c2 = (accentHex || '#38bdf8').replace('#', '');
-    const r1 = parseInt(c1.substring(0, 2), 16) || 15;
-    const g1 = parseInt(c1.substring(2, 4), 16) || 23;
-    const b1 = parseInt(c1.substring(4, 6), 16) || 42;
-    const a1 = hexAlphaByte(c1);
-    const r2 = parseInt(c2.substring(0, 2), 16);
-    const g2 = parseInt(c2.substring(2, 4), 16);
-    const b2 = parseInt(c2.substring(4, 6), 16);
-    const a2 = hexAlphaByte(c2);
-    if (Number.isNaN(r2) || Number.isNaN(g2) || Number.isNaN(b2)) return baseHex;
-    const t = Math.max(0, Math.min(100, Number(accentPct) || 0)) / 100;
-    const rr = Math.round(r1 * (1 - t) + r2 * t);
-    const rg = Math.round(g1 * (1 - t) + g2 * t);
-    const rb = Math.round(b1 * (1 - t) + b2 * t);
-    const ra = Math.round(a1 * (1 - t) + a2 * t);
-    const toHex = function(n) { return Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0'); };
-    return '#' + toHex(rr) + toHex(rg) + toHex(rb) + (ra >= 255 ? '' : toHex(ra));
   }
 
   function hexToRgba(hex, alphaPct) {
@@ -3258,7 +3235,6 @@
       platformBgKick: els.platformBgKick.value,
       platformBgTikTok: els.platformBgTikTok.value,
       eventTypeColors: els.eventTypeColors.checked,
-      eventTintOpacity: Number(els.eventTintOpacity.value),
       eventColorPositive: els.eventColorPositive.value,
       eventColorActionable: els.eventColorActionable.value,
       eventColorMod: els.eventColorMod.value,
@@ -3410,30 +3386,17 @@
       Object.keys(evAccents).forEach(function(cat) {
         const accentHex = evAccents[cat];
         if (!accentHex) return;
-        const blended = blendHexColors(st.bgColor, accentHex, st.eventTintOpacity);
-        const bgRGBA = hexToRgba(blended, eventAlpha);
-        if (st.showCardBorders) {
-          lines.push(pfx + '.msg.ev-' + cat + ' { background: ' + bgRGBA + ' !important; border-color: ' + hexToRgba(accentHex, 75) + ' !important; border-left: 3px solid ' + accentHex + ' !important; }');
-        } else {
-          lines.push(pfx + '.msg.ev-' + cat + ' { background: ' + bgRGBA + ' !important; border-left: 3px solid ' + accentHex + ' !important; }');
-        }
-        if (st.platformRowColors || byPlat) {
+        // Event colors are solid row backgrounds, never tints: these rules are
+        // emitted after the platform background rules so event rows always win.
+        const bgRGBA = hexToRgba(accentHex, eventAlpha);
+        lines.push(pfx + '.msg.ev-' + cat + ' { background: ' + bgRGBA + ' !important; }');
+        if (byPlat) {
           const evFieldKey = (cat === 'moderation') ? 'mod' : cat;
           Object.keys(platBgs).forEach(function(p) {
-            const baseBg = (st.platformRowColors && platBgs[p]) ? platBgs[p] : st.bgColor;
             const pCols = rawPlatEv[p] || {};
-            const platAccent = (byPlat && pCols[evFieldKey]) ? pCols[evFieldKey] : accentHex;
-            const platBlended = blendHexColors(baseBg, platAccent, st.eventTintOpacity);
-            const platBgRGBA = hexToRgba(platBlended, eventAlpha);
-            if (byPlat) {
-              if (st.showCardBorders) {
-                lines.push(pfx + '.msg.plat-' + p + '.ev-' + cat + ' { background: ' + platBgRGBA + ' !important; border-color: ' + hexToRgba(platAccent, 75) + ' !important; border-left: 3px solid ' + platAccent + ' !important; }');
-              } else {
-                lines.push(pfx + '.msg.plat-' + p + '.ev-' + cat + ' { background: ' + platBgRGBA + ' !important; border-left: 3px solid ' + platAccent + ' !important; }');
-              }
-            } else if (st.platformRowColors && platBgs[p]) {
-              lines.push(pfx + '.msg.plat-' + p + '.ev-' + cat + ' { background: ' + platBgRGBA + ' !important; }');
-            }
+            const platAccent = (pCols[evFieldKey]) ? pCols[evFieldKey] : accentHex;
+            const platBgRGBA = hexToRgba(platAccent, eventAlpha);
+            lines.push(pfx + '.msg.plat-' + p + '.ev-' + cat + ' { background: ' + platBgRGBA + ' !important; }');
           });
         }
       });

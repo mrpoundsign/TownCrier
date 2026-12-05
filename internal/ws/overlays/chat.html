@@ -227,7 +227,6 @@
 (function() {
   const params = new URLSearchParams(window.location.search);
   const isPreview = params.get('preview') === '1' || params.get('preview') === 'true';
-  const preset = params.get('preset') || '';
   const summaryParam = (params.get('summary') || '').toLowerCase();
   const summaryPosParam = (params.get('summary_pos') || '').trim().toLowerCase();
   const scrollParam = (params.get('scroll') || '').trim().toLowerCase();
@@ -256,7 +255,34 @@
   let fadeSec = hasFadeOverride ? fadeOverrideSec : 0;
   let activeSessionID = 0;
   let sessionMode = 'latest';
+  let snapshotReady = false;
+  let pendingEvents = [];
+  let presetOutcome = '';
+  let outcomeReloadTimer = null;
   const fadeTimers = new Set();
+
+  function presetHasOutcomeFilter() {
+    const v = String(presetOutcome || '').trim().toLowerCase();
+    return v !== '' && v !== 'all' && v !== 'all events';
+  }
+
+  function scheduleOutcomeReload() {
+    if (outcomeReloadTimer || pageUnloading) return;
+    outcomeReloadTimer = setTimeout(function() {
+      outcomeReloadTimer = null;
+      if (!pageUnloading) loadSnapshot();
+    }, 1500);
+  }
+
+  function markSnapshotReady() {
+    snapshotReady = true;
+    const buffered = pendingEvents;
+    pendingEvents = [];
+    buffered.forEach(function(ev) {
+      if (!ev || ev.kind === 'reload' || ev.kind === 'chat_reload') return;
+      handleStreamEvent(ev);
+    });
+  }
 
   function clearFadeTimers() {
     fadeTimers.forEach(function(id) {
@@ -458,7 +484,6 @@
 
   function buildQuery() {
     const q = new URLSearchParams();
-    if (preset) q.set('preset', preset);
     if (summaryParam) q.set('summary', summaryParam);
     if (summaryPosParam) q.set('summary_pos', summaryPosParam);
     if (scrollParam) q.set('scroll', scrollParam);
@@ -483,6 +508,7 @@
   }
 
   function loadSnapshot() {
+    snapshotReady = false;
     return fetch('/api/overlay/chat?' + buildQuery() + '&_ts=' + Date.now(), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
@@ -491,6 +517,7 @@
           customStyleEl.textContent = snap.custom_css || '';
         }
         sessionMode = ((snap.preset && snap.preset.session_mode) || 'latest').toLowerCase();
+        presetOutcome = (snap.preset && snap.preset.outcome) || '';
         activeSessionID = Number(snap.session_id || 0);
         fadeSec = hasFadeOverride ? fadeOverrideSec : Math.max(0, parseInt(snap.fade_seconds || '0', 10) || 0);
         showSummary = resolveShowSummary(snap);
@@ -516,8 +543,9 @@
           const list = (snap.entries || []).slice().reverse();
           list.forEach(function(e) { appendEntry(e, true); });
         }
+        markSnapshotReady();
       })
-      .catch(function() {});
+      .catch(function() { markSnapshotReady(); });
   }
 
   function refreshSummaryOnly() {
@@ -543,6 +571,10 @@
       clearTimeout(chatReconnectTimer);
       chatReconnectTimer = null;
     }
+    if (outcomeReloadTimer) {
+      clearTimeout(outcomeReloadTimer);
+      outcomeReloadTimer = null;
+    }
     if (chatES) {
       try { chatES.close(); } catch (_) {}
       chatES = null;
@@ -555,6 +587,42 @@
       closeStream();
     }
   });
+
+  function handleStreamEvent(ev) {
+    if (!ev) return;
+    if (ev.kind === 'reload') {
+      loadSnapshot();
+    } else if (ev.kind === 'chat_reload') {
+      if (sessionMode !== 'all') {
+        loadSnapshot();
+      }
+    } else if (ev.kind === 'tiktok_likes' && ev.tiktok_likes) {
+      const nextTotal = Math.max(0, Number(ev.tiktok_likes.total || 0));
+      const increased = nextTotal > tiktokLikesTotal;
+      tiktokLikesTotal = nextTotal;
+      renderSummary(summaryState, increased);
+    } else if (ev.kind === 'append' && ev.entry) {
+      const entrySID = Number(ev.entry.session_id || 0);
+      if (sessionMode !== 'all' && entrySID > 0 && entrySID !== activeSessionID) {
+        activeSessionID = entrySID;
+        clearFeed();
+        summaryState = {};
+        renderSummary(summaryState);
+      }
+      appendEntry(ev.entry, false);
+      if (showSummary && ev.entry.is_paid_or_event) {
+        refreshSummaryOnly();
+      }
+    } else if (ev.kind === 'outcome' && ev.event_id && ev.update) {
+      const row = feed.querySelector('[data-id="' + CSS.escape(ev.event_id) + '"]');
+      if (row) {
+        const st = row.querySelector('.status');
+        if (st) st.textContent = outcomeIcon(ev.update.outcome, ev.update.spoken);
+      } else if (presetHasOutcomeFilter()) {
+        scheduleOutcomeReload();
+      }
+    }
+  }
 
   function connectStream() {
     if (pageUnloading) return;
@@ -577,36 +645,12 @@
     es.onmessage = function(e) {
       try {
         const ev = JSON.parse(e.data);
-        if (ev.kind === 'reload') {
-          loadSnapshot();
-        } else if (ev.kind === 'chat_reload') {
-          if (sessionMode !== 'all') {
-            loadSnapshot();
-          }
-        } else if (ev.kind === 'tiktok_likes' && ev.tiktok_likes) {
-          const nextTotal = Math.max(0, Number(ev.tiktok_likes.total || 0));
-          const increased = nextTotal > tiktokLikesTotal;
-          tiktokLikesTotal = nextTotal;
-          renderSummary(summaryState, increased);
-        } else if (ev.kind === 'append' && ev.entry) {
-          const entrySID = Number(ev.entry.session_id || 0);
-          if (sessionMode !== 'all' && entrySID > 0 && entrySID !== activeSessionID) {
-            activeSessionID = entrySID;
-            clearFeed();
-            summaryState = {};
-            renderSummary(summaryState);
-          }
-          appendEntry(ev.entry, false);
-          if (showSummary && ev.entry.is_paid_or_event) {
-            refreshSummaryOnly();
-          }
-        } else if (ev.kind === 'outcome' && ev.event_id && ev.update) {
-          const row = feed.querySelector('[data-id="' + CSS.escape(ev.event_id) + '"]');
-          if (row) {
-            const st = row.querySelector('.status');
-            if (st) st.textContent = outcomeIcon(ev.update.outcome, ev.update.spoken);
-          }
+        if (!snapshotReady) {
+          pendingEvents.push(ev);
+          if (pendingEvents.length > 200) pendingEvents.shift();
+          return;
         }
+        handleStreamEvent(ev);
       } catch (_) {}
     };
     es.onerror = function() {
@@ -621,7 +665,8 @@
     };
   }
 
-  loadSnapshot().then(connectStream, connectStream);
+  connectStream();
+  loadSnapshot();
 })();
 </script>
 </body>

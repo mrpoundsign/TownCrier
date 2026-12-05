@@ -303,11 +303,6 @@ func TestChatOverlayPlatformBackgroundsAndEventColors(t *testing.T) {
 	require.Equal(t, "actionable", EventColorCategory("held_for_review"))
 	require.Equal(t, "moderation", EventColorCategory("moderation"))
 
-	require.Equal(t, "#0f172a", BlendHexColors("#0f172a", "#38bdf8", 0))
-	require.Equal(t, "#38bdf8", BlendHexColors("#0f172a", "#38bdf8", 100))
-	require.Equal(t, "#38bdf800", BlendHexColors("#0f172a", "#38bdf800", 100))
-	require.Equal(t, "#0f172a80", BlendHexColors("#0f172a80", "#38bdf8", 0))
-
 	// #rrggbbaa colors survive parse/normalize and multiply into rgba() output.
 	alphaSt := ParseChatTTSOverlayStyle(`{"eventColorPositive":"#34d39980","bgColor":"#0f172a40","platformBgTwitch":"#1c1433zz"}`)
 	require.Equal(t, "#34d39980", alphaSt.EventColorPositive)
@@ -317,20 +312,19 @@ func TestChatOverlayPlatformBackgroundsAndEventColors(t *testing.T) {
 	require.Equal(t, "rgba(15, 23, 42, 0.25)", hexToRGBA("#0f172a80", 50))
 	require.Equal(t, "rgba(15, 23, 42, 0.86)", hexToRGBA("#0f172a", 86))
 
-	// Legacy JSON without eventTypeColors/eventTintOpacity preserves new defaults (true, 18, platformRowColors=false)
-	legacy := ParseChatTTSOverlayStyle(`{"bgColor":"#101828"}`)
+	// Legacy JSON without eventTypeColors preserves new defaults (true, platformRowColors=false);
+	// removed eventTintOpacity keys are ignored without error.
+	legacy := ParseChatTTSOverlayStyle(`{"bgColor":"#101828","eventTintOpacity":18}`)
 	require.True(t, legacy.EventTypeColors)
-	require.Equal(t, 18.0, legacy.EventTintOpacity)
 	require.False(t, legacy.PlatformRowColors)
 	require.Equal(t, "#1c1433", legacy.PlatformBgTwitch)
 	require.Equal(t, "#34d399", legacy.EventColorPositive)
 	require.Equal(t, "#f59e0b", legacy.EventColorActionable)
 	require.Equal(t, "#ef4444", legacy.EventColorMod)
 
-	// Explicit false / 0 values are honored
-	disabled := ParseChatTTSOverlayStyle(`{"eventTypeColors":false,"eventTintOpacity":0,"platformRowColors":true,"platformBgTwitch":"#221144"}`)
+	// Explicit false values are honored
+	disabled := ParseChatTTSOverlayStyle(`{"eventTypeColors":false,"platformRowColors":true,"platformBgTwitch":"#221144"}`)
 	require.False(t, disabled.EventTypeColors)
-	require.Equal(t, 0.0, disabled.EventTintOpacity)
 	require.True(t, disabled.PlatformRowColors)
 	require.Equal(t, "#221144", disabled.PlatformBgTwitch)
 
@@ -338,11 +332,11 @@ func TestChatOverlayPlatformBackgroundsAndEventColors(t *testing.T) {
 	require.Contains(t, disabledCSS, ".msg.plat-twitch { background: rgba(34, 17, 68, 0.86) !important; }")
 	require.NotContains(t, disabledCSS, ".msg.ev-positive")
 
-	// Platform backgrounds + event type colors cascade order + border-less stripe preservation + combined plat+ev blend
+	// Platform backgrounds + event type colors cascade order + solid event backgrounds.
+	// Event rows render the configured color exactly and always win over platform rows.
 	both := ParseChatTTSOverlayStyle(`{
 		"platformRowColors":true,
 		"eventTypeColors":true,
-		"eventTintOpacity":25,
 		"showCardBorders":false,
 		"eventColorPositive":"#ff0044"
 	}`)
@@ -354,17 +348,16 @@ func TestChatOverlayPlatformBackgroundsAndEventColors(t *testing.T) {
 	require.Greater(t, platIdx, -1)
 	require.Greater(t, noBorderIdx, -1)
 	require.Greater(t, evIdx, platIdx, "event rules must follow platform background rules")
-	require.Greater(t, evIdx, noBorderIdx, "event left accent stripe must follow borderless reset rule")
-	require.Greater(t, platEvIdx, evIdx, "combined platform+event tint rule must follow base event rule")
-	require.Contains(t, bothCSS, "border-left: 3px solid #ff0044 !important;")
-	require.Contains(t, bothCSS, ".msg.plat-twitch.ev-positive { background: rgba(")
+	require.Greater(t, evIdx, noBorderIdx, "event rules must follow borderless reset rule")
+	require.Equal(t, -1, platEvIdx, "no combined platform+event rule without per-platform event colors")
+	require.Contains(t, bothCSS, ".msg.ev-positive { background: rgba(255, 0, 68, 0.94) !important; }")
+	require.NotContains(t, bothCSS, "border-left")
 
 	// Per-platform event colors override global event accents when eventColorsByPlatform is true,
 	// falling back per-field to global colors and preserving global mode when disabled.
 	byPlat := ParseChatTTSOverlayStyle(`{
 		"eventTypeColors":true,
 		"eventColorsByPlatform":true,
-		"eventTintOpacity":25,
 		"eventColorPositive":"#34d399",
 		"platformEventColors":{
 			"twitch":{"positive":"#9146ff"},
@@ -389,14 +382,14 @@ func TestChatOverlayPlatformBackgroundsAndEventColors(t *testing.T) {
 	require.Equal(t, "#ff000080", actYt)
 
 	byPlatCSS := byPlat.GenerateCSS()
-	require.Contains(t, byPlatCSS, ".msg.plat-twitch.ev-positive { background: rgba(")
-	require.Contains(t, byPlatCSS, "border-left: 3px solid #9146ff !important;")
-	require.Contains(t, byPlatCSS, "border-left: 3px solid #ff000080 !important;")
+	require.Contains(t, byPlatCSS, ".msg.plat-twitch.ev-positive { background: rgba(145, 70, 255, 0.94) !important; }")
+	require.Contains(t, byPlatCSS, ".msg.plat-youtube.ev-actionable { background: rgba(255, 0, 0, 0.47) !important; }")
+	require.NotContains(t, byPlatCSS, "border-left")
 
 	byPlat.PlatformRowColors = true
 	byPlat.PlatformBgTwitch = "#221144"
 	byPlatWithBgCSS := byPlat.GenerateCSS()
-	require.Contains(t, byPlatWithBgCSS, ".msg.plat-twitch.ev-positive { background: rgba(62, 30, 115, 0.94) !important;")
+	require.Contains(t, byPlatWithBgCSS, ".msg.plat-twitch.ev-positive { background: rgba(145, 70, 255, 0.94) !important; }")
 
 	byPlat.EventColorsByPlatform = false
 	globalTw, ok := byPlat.EventAccentForPlatform("twitch", "follow")

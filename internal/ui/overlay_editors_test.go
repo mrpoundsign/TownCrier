@@ -119,9 +119,9 @@ func TestResolveLogRowColorsKeepsAlpha(t *testing.T) {
 	st := ws.DefaultChatTTSOverlayStyle()
 	st.BgColor = "#0f172a80"
 	st.EventTypeColors = false
-	bg, _ := resolveLogRowColors(0, eventlog.Entry{Kind: "message", Platform: "twitch"}, st)
+	bg := resolveLogRowColors(0, eventlog.Entry{Kind: "message", Platform: "twitch"}, st)
 	require.Equal(t, uint8(0x80), color.NRGBAModel.Convert(bg).(color.NRGBA).A)
-	bgOdd, _ := resolveLogRowColors(1, eventlog.Entry{Kind: "message", Platform: "twitch"}, st)
+	bgOdd := resolveLogRowColors(1, eventlog.Entry{Kind: "message", Platform: "twitch"}, st)
 	require.Equal(t, uint8(0x80), color.NRGBAModel.Convert(bgOdd).(color.NRGBA).A)
 }
 
@@ -227,7 +227,6 @@ func TestChatTTSStyleEditorPlatformAndEventColorsPersistAndNotify(t *testing.T) 
 	ed.platformRowColors.SetChecked(true)
 	ed.platBgTwitch.SetColorHex("#2a1155")
 	ed.eventTypeColors.SetChecked(true)
-	ed.eventTintSlider.SetValue(30)
 	ed.evColorPositive.SetColorHex("#ff1155")
 
 	st := ed.readState()
@@ -236,9 +235,9 @@ func TestChatTTSStyleEditorPlatformAndEventColorsPersistAndNotify(t *testing.T) 
 	require.GreaterOrEqual(t, notified, 1)
 	gotCfg := sess.Config()
 	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, ".msg.plat-twitch { background: rgba(42, 17, 85, 0.86) !important; }")
-	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, "border-left: 3px solid #ff1155 !important;")
+	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, ".msg.ev-positive { background: rgba(255, 17, 85, 0.94) !important; }")
 	require.Contains(t, gotCfg.WebSocket.OverlayStyleJSON, `"platformRowColors":true`)
-	require.Contains(t, gotCfg.WebSocket.OverlayStyleJSON, `"eventTintOpacity":30`)
+	require.Contains(t, gotCfg.WebSocket.OverlayStyleJSON, `"eventColorPositive":"#ff1155"`)
 
 	ed.resetToDefault()
 	require.False(t, ed.platformRowColors.Checked)
@@ -284,8 +283,7 @@ func TestChatTTSStyleEditorPerPlatformEventColorsVisibilityAndPersist(t *testing
 	gotCfg := sess.Config()
 	require.Contains(t, gotCfg.WebSocket.OverlayStyleJSON, `"eventColorsByPlatform":true`)
 	require.Contains(t, gotCfg.WebSocket.OverlayStyleJSON, `"positive":"#9146ff"`)
-	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, ".msg.plat-twitch.ev-positive")
-	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, "border-left: 3px solid #9146ff !important;")
+	require.Contains(t, gotCfg.WebSocket.OverlayCustomCSS, ".msg.plat-twitch.ev-positive { background: rgba(145, 70, 255, 0.94) !important; }")
 
 	ed.resetToDefault()
 	require.False(t, ed.eventColorsByPlatform.Checked)

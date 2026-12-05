@@ -2959,6 +2959,9 @@ func (v *SettingsView) buildChatTTSBehaviorSection() fyne.CanvasObject {
 		v.updateConfig(func(c *config.Config) {
 			c.WebSocket.ChatOverlayPresetID = presetID
 		})
+		if v.session != nil && v.session.WSServer() != nil {
+			v.session.WSServer().BroadcastOverlayReload()
+		}
 		v.setStatus("✓ OBS Chat Overlay Live Log set to: " + selected)
 	})
 	v.RefreshChatOverlayPresets()

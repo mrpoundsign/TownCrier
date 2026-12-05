@@ -3149,7 +3149,7 @@ func (v *LogsView) renderEntries() {
 				newObjects = append(newObjects, v.buildDateSeparatorRow(localTime))
 			}
 
-			targetBg, _ := resolveLogRowColors(displayIdx, entry, activeStyle)
+			targetBg := resolveLogRowColors(displayIdx, entry, activeStyle)
 
 			v.mu.Lock()
 			cached, ok := v.rowCache[entry.ID]
@@ -3260,7 +3260,17 @@ func effectiveEventKindForColor(e eventlog.Entry) string {
 	return e.Kind
 }
 
-func resolveLogRowColors(rowIdx int, e eventlog.Entry, st ws.ChatTTSOverlayStyle) (color.Color, color.Color) {
+func resolveLogRowColors(rowIdx int, e eventlog.Entry, st ws.ChatTTSOverlayStyle) color.Color {
+	// Event colors are solid row backgrounds, never tints: an event row always
+	// renders its configured color exactly, ahead of platform and zebra styling.
+	if st.EventTypeColors {
+		effKind := effectiveEventKindForColor(e)
+		if accentHex, hasEv := st.EventAccentForPlatform(e.Platform, effKind); hasEv {
+			if ac, aOK := parseHexColor(accentHex); aOK {
+				return ac
+			}
+		}
+	}
 	baseCol, ok := parseHexColor(st.BgColor)
 	if !ok {
 		baseCol = colorObsidianSlate
@@ -3280,15 +3290,7 @@ func resolveLogRowColors(rowIdx int, e eventlog.Entry, st ws.ChatTTSOverlayStyle
 			A: baseCol.A,
 		}
 	}
-	if st.EventTypeColors {
-		effKind := effectiveEventKindForColor(e)
-		if accentHex, hasEv := st.EventAccentForPlatform(e.Platform, effKind); hasEv {
-			if ac, aOK := parseHexColor(accentHex); aOK {
-				return blendNRGBA(baseCol, ac, st.EventTintOpacity/100.0), ac
-			}
-		}
-	}
-	return baseCol, nil
+	return baseCol
 }
 
 func resolveLogUserColor(e eventlog.Entry, st ws.ChatTTSOverlayStyle) color.NRGBA {
@@ -3576,23 +3578,15 @@ func (v *LogsView) buildLogRowWithRefAndStyle(rowIdx int, e eventlog.Entry, st w
 	)
 	var rowBody fyne.CanvasObject = rowCols
 
-	bgColor, leftAccentColor := resolveLogRowColors(rowIdx, e, st)
-	var accentOverlay fyne.CanvasObject
-	if leftAccentColor != nil {
-		leftAccent := canvas.NewRectangle(leftAccentColor)
-		leftAccent.SetMinSize(fyne.NewSize(3, 1))
-		accentOverlay = container.NewBorder(nil, nil, leftAccent, nil, nil)
-	}
+	bgColor := resolveLogRowColors(rowIdx, e, st)
 	rowBg := canvas.NewRectangle(bgColor)
 	divider := canvas.NewRectangle(color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xFF})
 	divider.SetMinSize(fyne.NewSize(1, 1))
 
-	stackObjs := []fyne.CanvasObject{rowBg}
-	if accentOverlay != nil {
-		stackObjs = append(stackObjs, accentOverlay)
-	}
-	stackObjs = append(stackObjs, container.NewBorder(nil, divider, nil, nil, rowBody))
-	root := container.NewStack(stackObjs...)
+	root := container.NewStack(
+		rowBg,
+		container.NewBorder(nil, divider, nil, nil, rowBody),
+	)
 
 	cached := &cachedLogRow{
 		entry:         e,

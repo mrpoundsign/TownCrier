@@ -53,39 +53,38 @@ func DefaultOverlayColorOverride(base ChatTTSOverlayStyle) OverlayColorOverride 
 // ChatTTSOverlayStyle holds the Global Overlay Theme and Chat/Now-Speaking style options.
 // JSON tags match the legacy /overlay/designer schema for backwards compatibility with config.json.
 type ChatTTSOverlayStyle struct {
-	BgColor              string                `json:"bgColor"`
-	BgOpacity            float64               `json:"bgOpacity"`
-	PaidBgColor          string                `json:"paidBgColor"`
-	PaidBgOpacity        float64               `json:"paidBgOpacity"`
-	BorderColor          string                `json:"borderColor"`
-	NameColor            string                `json:"nameColor"`
-	TextColor            string                `json:"textColor"`
-	TransColor           string                `json:"transColor"`
-	ShowPlatformTag      bool                  `json:"showPlatformTag"`
-	PlatformBadgeMode    string                `json:"platformBadgeMode,omitempty"` // "tag" (default), "icon", "both", "off"
-	ShowUserAvatars      bool                  `json:"showUserAvatars"`
-	UseUserNameColors    bool                  `json:"useUserNameColors"`
-	PlatformNameColors   bool                  `json:"platformNameColors"`
-	PlatformRowColors    bool                  `json:"platformRowColors"`
-	PlatformBgTwitch     string                `json:"platformBgTwitch,omitempty"`
-	PlatformBgYouTube    string                `json:"platformBgYouTube,omitempty"`
-	PlatformBgKick       string                `json:"platformBgKick,omitempty"`
-	PlatformBgTikTok     string                `json:"platformBgTikTok,omitempty"`
+	BgColor               string                         `json:"bgColor"`
+	BgOpacity             float64                        `json:"bgOpacity"`
+	PaidBgColor           string                         `json:"paidBgColor"`
+	PaidBgOpacity         float64                        `json:"paidBgOpacity"`
+	BorderColor           string                         `json:"borderColor"`
+	NameColor             string                         `json:"nameColor"`
+	TextColor             string                         `json:"textColor"`
+	TransColor            string                         `json:"transColor"`
+	ShowPlatformTag       bool                           `json:"showPlatformTag"`
+	PlatformBadgeMode     string                         `json:"platformBadgeMode,omitempty"` // "tag" (default), "icon", "both", "off"
+	ShowUserAvatars       bool                           `json:"showUserAvatars"`
+	UseUserNameColors     bool                           `json:"useUserNameColors"`
+	PlatformNameColors    bool                           `json:"platformNameColors"`
+	PlatformRowColors     bool                           `json:"platformRowColors"`
+	PlatformBgTwitch      string                         `json:"platformBgTwitch,omitempty"`
+	PlatformBgYouTube     string                         `json:"platformBgYouTube,omitempty"`
+	PlatformBgKick        string                         `json:"platformBgKick,omitempty"`
+	PlatformBgTikTok      string                         `json:"platformBgTikTok,omitempty"`
 	EventTypeColors       bool                           `json:"eventTypeColors"`
-	EventTintOpacity      float64                        `json:"eventTintOpacity"`
 	EventColorPositive    string                         `json:"eventColorPositive,omitempty"`
 	EventColorActionable  string                         `json:"eventColorActionable,omitempty"`
 	EventColorMod         string                         `json:"eventColorMod,omitempty"`
 	EventColorsByPlatform bool                           `json:"eventColorsByPlatform,omitempty"`
 	PlatformEventColors   map[string]PlatformEventColors `json:"platformEventColors,omitempty"`
 	ShowStatusIcon        bool                           `json:"showStatusIcon"`
-	ShowOriginalTrans    bool                  `json:"showOriginalTrans"`
-	ShowVoicePill        bool                  `json:"showVoicePill"`
-	ShowCardBorders      bool                  `json:"showCardBorders"`
-	FontScale            float64               `json:"fontScale"`
-	CardRadius           float64               `json:"cardRadius"`
-	ChatOverride         *OverlayColorOverride `json:"chatOverride,omitempty"`
-	TTSOverride          *OverlayColorOverride `json:"ttsOverride,omitempty"`
+	ShowOriginalTrans     bool                           `json:"showOriginalTrans"`
+	ShowVoicePill         bool                           `json:"showVoicePill"`
+	ShowCardBorders       bool                           `json:"showCardBorders"`
+	FontScale             float64                        `json:"fontScale"`
+	CardRadius            float64                        `json:"cardRadius"`
+	ChatOverride          *OverlayColorOverride          `json:"chatOverride,omitempty"`
+	TTSOverride           *OverlayColorOverride          `json:"ttsOverride,omitempty"`
 }
 
 // DefaultChatTTSOverlayStyle returns the default Obsidian Slate style for Chat & Now-Speaking overlays.
@@ -110,7 +109,6 @@ func DefaultChatTTSOverlayStyle() ChatTTSOverlayStyle {
 		PlatformBgKick:       "#102418",
 		PlatformBgTikTok:     "#11222d",
 		EventTypeColors:      true,
-		EventTintOpacity:     18,
 		EventColorPositive:   "#34d399",
 		EventColorActionable: "#f59e0b",
 		EventColorMod:        "#ef4444",
@@ -128,7 +126,6 @@ func ParseChatTTSOverlayStyle(styleJSON string) ChatTTSOverlayStyle {
 	st := DefaultChatTTSOverlayStyle()
 	hasExplicitBadgeMode := false
 	hasExplicitEventTypeColors := false
-	hasExplicitEventTintOpacity := false
 	if trimmed := strings.TrimSpace(styleJSON); trimmed != "" {
 		var rawMap map[string]json.RawMessage
 		if json.Unmarshal([]byte(trimmed), &rawMap) == nil {
@@ -138,9 +135,6 @@ func ParseChatTTSOverlayStyle(styleJSON string) ChatTTSOverlayStyle {
 			}
 			if rawVal, ok := rawMap["eventTypeColors"]; ok && len(rawVal) > 0 && string(rawVal) != "null" {
 				hasExplicitEventTypeColors = true
-			}
-			if rawVal, ok := rawMap["eventTintOpacity"]; ok && len(rawVal) > 0 && string(rawVal) != "null" {
-				hasExplicitEventTintOpacity = true
 			}
 		}
 	}
@@ -156,11 +150,6 @@ func ParseChatTTSOverlayStyle(styleJSON string) ChatTTSOverlayStyle {
 	st.PlatformBgTikTok = normalizeHexOrDefault(st.PlatformBgTikTok, "#11222d")
 	if !hasExplicitEventTypeColors {
 		st.EventTypeColors = true
-	}
-	if !hasExplicitEventTintOpacity {
-		st.EventTintOpacity = 18
-	} else {
-		st.EventTintOpacity = clampFloat(st.EventTintOpacity, 0, 45)
 	}
 	st.EventColorPositive = normalizeHexOrDefault(st.EventColorPositive, "#34d399")
 	st.EventColorActionable = normalizeHexOrDefault(st.EventColorActionable, "#f59e0b")
@@ -383,38 +372,18 @@ func (s ChatTTSOverlayStyle) GenerateCSS() string {
 			if !ok {
 				continue
 			}
-			blended := BlendHexColors(s.BgColor, accentHex, s.EventTintOpacity)
-			bgRGBA := hexToRGBA(blended, eventAlpha)
-			if s.ShowCardBorders {
-				lines = append(lines, fmt.Sprintf(".msg.ev-%s { background: %s !important; border-color: %s !important; border-left: 3px solid %s !important; }", cat, bgRGBA, hexToRGBA(accentHex, 75), accentHex))
-			} else {
-				lines = append(lines, fmt.Sprintf(".msg.ev-%s { background: %s !important; border-left: 3px solid %s !important; }", cat, bgRGBA, accentHex))
-			}
-			if s.PlatformRowColors || s.EventColorsByPlatform {
+			// Event colors are solid row backgrounds, never tints: these rules are
+			// emitted after the platform background rules so event rows always win.
+			bgRGBA := hexToRGBA(accentHex, eventAlpha)
+			lines = append(lines, fmt.Sprintf(".msg.ev-%s { background: %s !important; }", cat, bgRGBA))
+			if s.EventColorsByPlatform {
 				for _, plat := range orderedOverlayPlatforms {
-					baseBg := s.BgColor
-					if s.PlatformRowColors {
-						if platHex, hasPlat := s.PlatformBgHex(plat); hasPlat {
-							baseBg = platHex
-						}
-					}
 					platAccent := accentHex
-					if s.EventColorsByPlatform {
-						if pa, hasPA := s.platformEventAccentByCategory(plat, cat); hasPA {
-							platAccent = pa
-						}
+					if pa, hasPA := s.platformEventAccentByCategory(plat, cat); hasPA {
+						platAccent = pa
 					}
-					platBlended := BlendHexColors(baseBg, platAccent, s.EventTintOpacity)
-					platBgRGBA := hexToRGBA(platBlended, eventAlpha)
-					if s.EventColorsByPlatform {
-						if s.ShowCardBorders {
-							lines = append(lines, fmt.Sprintf(".msg.plat-%s.ev-%s { background: %s !important; border-color: %s !important; border-left: 3px solid %s !important; }", plat, cat, platBgRGBA, hexToRGBA(platAccent, 75), platAccent))
-						} else {
-							lines = append(lines, fmt.Sprintf(".msg.plat-%s.ev-%s { background: %s !important; border-left: 3px solid %s !important; }", plat, cat, platBgRGBA, platAccent))
-						}
-					} else if s.PlatformRowColors {
-						lines = append(lines, fmt.Sprintf(".msg.plat-%s.ev-%s { background: %s !important; }", plat, cat, platBgRGBA))
-					}
+					platBgRGBA := hexToRGBA(platAccent, eventAlpha)
+					lines = append(lines, fmt.Sprintf(".msg.plat-%s.ev-%s { background: %s !important; }", plat, cat, platBgRGBA))
 				}
 			}
 		}
@@ -1092,30 +1061,4 @@ func parseHexRGBA(hex string) (r, g, b, a int, ok bool) {
 		return int(v>>16) & 0xFF, int(v>>8) & 0xFF, int(v) & 0xFF, 0xFF, true
 	}
 	return int(v>>24) & 0xFF, int(v>>16) & 0xFF, int(v>>8) & 0xFF, int(v) & 0xFF, true
-}
-
-// formatHexRGBA renders #rrggbb for opaque colors and #rrggbbaa otherwise.
-func formatHexRGBA(r, g, b, a int) string {
-	if a >= 0xFF {
-		return fmt.Sprintf("#%02x%02x%02x", r, g, b)
-	}
-	return fmt.Sprintf("#%02x%02x%02x%02x", r, g, b, max(0, a))
-}
-
-// BlendHexColors linearly blends accentPct% (0..100) of accentHex over baseHex across all RGBA channels,
-// returning #rrggbb when the result is opaque or #rrggbbaa otherwise.
-func BlendHexColors(baseHex, accentHex string, accentPct float64) string {
-	br, bg, bb, ba, ok1 := parseHexRGBA(baseHex)
-	if !ok1 {
-		br, bg, bb, ba = 15, 23, 42, 0xFF
-	}
-	ar, ag, ab, aa, ok2 := parseHexRGBA(accentHex)
-	if !ok2 {
-		return formatHexRGBA(br, bg, bb, ba)
-	}
-	t := clampFloat(accentPct, 0, 100) / 100.0
-	lerp := func(x, y int) int {
-		return max(0, min(255, int(math.Round(float64(x)*(1-t)+float64(y)*t))))
-	}
-	return formatHexRGBA(lerp(br, ar), lerp(bg, ag), lerp(bb, ab), lerp(ba, aa))
 }

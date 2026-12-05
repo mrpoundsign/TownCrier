@@ -2365,7 +2365,6 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 	style.PlatformNameColors = true
 	style.UseUserNameColors = true
 	style.EventTypeColors = true
-	style.EventTintOpacity = 25
 	style.EventColorPositive = "#ff2266"
 	style.EventColorActionable = "#ffaa00"
 	style.EventColorMod = "#ee1122"
@@ -2444,43 +2443,39 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 	if announceCached.rowBg.FillColor != wantTwitchOddBg {
 		t.Fatalf("expected announcement row bg %v (same as normal odd chat row), got %v", wantTwitchOddBg, announceCached.rowBg.FillColor)
 	}
-	wantActionableAccent, _ := parseHexColor("#ffaa00")
-	wantActionableTint := blendNRGBA(wantTwitchBg, wantActionableAccent, 0.25)
-	wantActionableOddTint := blendNRGBA(wantTwitchOddBg, wantActionableAccent, 0.25)
-	if redeemCached.rowBg.FillColor != wantActionableTint {
-		t.Fatalf("expected redemption row bg %v, got %v", wantActionableTint, redeemCached.rowBg.FillColor)
+	wantActionable, _ := parseHexColor("#ffaa00")
+	if redeemCached.rowBg.FillColor != wantActionable {
+		t.Fatalf("expected redemption row bg %v, got %v", wantActionable, redeemCached.rowBg.FillColor)
 	}
-	if heldCached.rowBg.FillColor != wantActionableOddTint {
-		t.Fatalf("expected held_for_review row bg %v, got %v", wantActionableOddTint, heldCached.rowBg.FillColor)
+	if heldCached.rowBg.FillColor != wantActionable {
+		t.Fatalf("expected held_for_review row bg %v (solid, unaffected by zebra striping), got %v", wantActionable, heldCached.rowBg.FillColor)
 	}
-	wantModAccent, _ := parseHexColor("#ee1122")
-	wantModTint := blendNRGBA(wantTwitchBg, wantModAccent, 0.25)
-	if modCached.rowBg.FillColor != wantModTint {
-		t.Fatalf("expected moderation row bg %v, got %v", wantModTint, modCached.rowBg.FillColor)
+	wantMod, _ := parseHexColor("#ee1122")
+	if modCached.rowBg.FillColor != wantMod {
+		t.Fatalf("expected moderation row bg %v, got %v", wantMod, modCached.rowBg.FillColor)
 	}
 
-	// Per-platform event colors override global event accents when EventColorsByPlatform is enabled
+	// Per-platform event colors override global event colors when EventColorsByPlatform is enabled
 	byPlatStyle := style
 	byPlatStyle.PlatformRowColors = false
-	byPlatStyle.EventTintOpacity = 100
 	byPlatStyle.EventColorPositive = "#34d399"
 	byPlatStyle.PlatformEventColors = map[string]ws.PlatformEventColors{
 		"twitch":  {Positive: "#9146ff"},
 		"youtube": {Positive: "#ff0000"},
 	}
 	byPlatStyle.EventColorsByPlatform = true
-	_, twAccent := resolveLogRowColors(0, eventlog.Entry{Platform: "twitch", Kind: "follow"}, byPlatStyle)
-	_, ytAccent := resolveLogRowColors(0, eventlog.Entry{Platform: "youtube", Kind: "follow"}, byPlatStyle)
-	wantTwAcc, _ := parseHexColor("#9146ff")
-	wantYtAcc, _ := parseHexColor("#ff0000")
-	if twAccent != wantTwAcc || ytAccent != wantYtAcc {
-		t.Fatalf("expected per-platform accents twitch=%v youtube=%v, got %v / %v", wantTwAcc, wantYtAcc, twAccent, ytAccent)
+	twBg := resolveLogRowColors(0, eventlog.Entry{Platform: "twitch", Kind: "follow"}, byPlatStyle)
+	ytBg := resolveLogRowColors(0, eventlog.Entry{Platform: "youtube", Kind: "follow"}, byPlatStyle)
+	wantTwBg, _ := parseHexColor("#9146ff")
+	wantYtBg, _ := parseHexColor("#ff0000")
+	if twBg != wantTwBg || ytBg != wantYtBg {
+		t.Fatalf("expected per-platform solid bgs twitch=%v youtube=%v, got %v / %v", wantTwBg, wantYtBg, twBg, ytBg)
 	}
 	byPlatStyle.EventColorsByPlatform = false
-	_, globalAccent := resolveLogRowColors(0, eventlog.Entry{Platform: "twitch", Kind: "follow"}, byPlatStyle)
-	wantGlobalAcc, _ := parseHexColor("#34d399")
-	if globalAccent != wantGlobalAcc {
-		t.Fatalf("expected global accent %v when EventColorsByPlatform=false, got %v", wantGlobalAcc, globalAccent)
+	globalBg := resolveLogRowColors(0, eventlog.Entry{Platform: "twitch", Kind: "follow"}, byPlatStyle)
+	wantGlobalBg, _ := parseHexColor("#34d399")
+	if globalBg != wantGlobalBg {
+		t.Fatalf("expected global solid bg %v when EventColorsByPlatform=false, got %v", wantGlobalBg, globalBg)
 	}
 
 	// Dark user color lifted to readable luminance on dark background, rendered without per-row ThemeOverride

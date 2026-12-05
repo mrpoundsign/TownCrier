@@ -107,11 +107,10 @@ func newEventColorPickerGroup(win fyne.Window, isSyncing func() bool, getConfig 
 	return g
 }
 
-func (g *eventColorPickerGroup) buildSectionContent(tintRow fyne.CanvasObject) fyne.CanvasObject {
+func (g *eventColorPickerGroup) buildSectionContent() fyne.CanvasObject {
 	legendLbl := widget.NewLabel("Positive: follow, sub, cheer, gift, super chat, raid, like, streak · Actionable: redeem, held · Moderation: delete, ban, clear")
 	legendLbl.Wrapping = fyne.TextWrapWord
 	return NewSubgroupBox(container.NewVBox(
-		tintRow,
 		g.eventColorsByPlatform,
 		container.NewThemeOverride(legendLbl, &mutedTextTheme{}),
 		g.globalEvColorsBox,
@@ -255,25 +254,23 @@ type chatTTSStyleEditor struct {
 	platBgYouTube      *overlayColorField
 	platBgKick         *overlayColorField
 	platBgTikTok       *overlayColorField
-	eventTypeColors  *widget.Check
-	eventTintSlider  *widget.Slider
-	eventTintLbl     *widget.Label
+	eventTypeColors    *widget.Check
 	*eventColorPickerGroup
-	showStatusIcon     *widget.Check
-	showOriginalTrans  *widget.Check
-	chatOverrideCheck  *widget.Check
-	chatOverrideBox    *fyne.Container
-	chatBgColor        *overlayColorField
-	chatPaidBgColor    *overlayColorField
-	chatBorderColor    *overlayColorField
-	chatNameColor      *overlayColorField
-	chatTextColor      *overlayColorField
-	chatTransColor     *overlayColorField
-	chatShowBorders    *widget.Check
-	chatFontScaleSld   *widget.Slider
-	chatFontScaleLbl   *widget.Label
-	chatCardRadiusSld  *widget.Slider
-	chatCardRadiusLbl  *widget.Label
+	showStatusIcon    *widget.Check
+	showOriginalTrans *widget.Check
+	chatOverrideCheck *widget.Check
+	chatOverrideBox   *fyne.Container
+	chatBgColor       *overlayColorField
+	chatPaidBgColor   *overlayColorField
+	chatBorderColor   *overlayColorField
+	chatNameColor     *overlayColorField
+	chatTextColor     *overlayColorField
+	chatTransColor    *overlayColorField
+	chatShowBorders   *widget.Check
+	chatFontScaleSld  *widget.Slider
+	chatFontScaleLbl  *widget.Label
+	chatCardRadiusSld *widget.Slider
+	chatCardRadiusLbl *widget.Label
 
 	// Now-Speaking (TTS) controls + independent color/style override
 	ttsPlatformBadgeMode *widget.Select
@@ -447,7 +444,6 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 			e.settings.refreshOverlayLayout()
 		}
 	}
-	e.eventTintSlider, e.eventTintLbl = makeSliderRow(0, 45, 18, "%", onChanged)
 	e.eventColorPickerGroup = newEventColorPickerGroup(
 		win,
 		func() bool { return e.syncing },
@@ -523,9 +519,7 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 	)), relayout)
 	eventColorsSection := newOverlayFoldingSection(
 		"Event Type Colors",
-		e.buildSectionContent(
-			NewFormRow(210, "Row Tint Intensity:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.eventTintLbl), e.eventTintSlider)),
-		),
+		e.buildSectionContent(),
 		relayout,
 	)
 
@@ -715,9 +709,6 @@ func (e *chatTTSStyleEditor) applyState(st ws.ChatTTSOverlayStyle) {
 	e.platBgKick.SetColorHex(st.PlatformBgKick)
 	e.platBgTikTok.SetColorHex(st.PlatformBgTikTok)
 	e.eventTypeColors.SetChecked(st.EventTypeColors)
-	e.eventTintSlider.Value = st.EventTintOpacity
-	e.eventTintSlider.Refresh()
-	e.eventTintLbl.SetText(fmt.Sprintf("%d%%", int(math.Round(st.EventTintOpacity))))
 	var cfg *config.Config
 	if e.settings != nil {
 		cfg = e.settings.currentConfig()
@@ -842,7 +833,6 @@ func (e *chatTTSStyleEditor) readState() ws.ChatTTSOverlayStyle {
 		PlatformBgKick:     e.platBgKick.ColorHex(),
 		PlatformBgTikTok:   e.platBgTikTok.ColorHex(),
 		EventTypeColors:    e.eventTypeColors.Checked,
-		EventTintOpacity:   math.Round(e.eventTintSlider.Value),
 		ShowStatusIcon:     e.showStatusIcon.Checked,
 		ShowOriginalTrans:  e.showOriginalTrans.Checked,
 		ShowVoicePill:      e.showVoicePill.Checked,
