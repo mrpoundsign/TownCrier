@@ -9,6 +9,7 @@
   - Added circular user avatars with deterministic monogram fallbacks and bounded LRU memory/disk caching (`internal/ui/avatar_cache.go`), contrast-safe chatter/platform username colors (`ensureReadableOnDark`), custom message/translation text colors, and configurable Service badge modes (`tag`, `icon`, `both`, `off`) and TTS Status column visibility (`computeLogTableColumnsWithOpts`).
 
 ### Fixed
+- Fixed Voice Subtitles in the Unified OBS Overlay (`internal/ws/overlays/unified.html`, `internal/ws/overlay.go`, `internal/ui/overlay_style_editors.go`) ignoring the `Lines` (`OverlayMaxLines`) limit and pushing top language rows out of the box when multiple languages/translations grow; ported per-language `--sub-max-lines` clamping, edge fade, and smooth per-language scrolling to `unified.html` and exposed `Max Lines:` in Unified mode.
 - Fixed cached event/alert rows in `LogsView.renderEntries()` losing their row tint across subsequent live-tail ticks and aligned `gift_sub`, `watch_streak`, `like`, and `moderation` badge labels.
 - Eliminated desktop log scrolling and layout lag by replacing per-row `container.NewThemeOverride` label wrappers with direct `canvas.Text` renderers (`hoverCellLabel`, `wrappedCellLabel`) to prevent Fyne `ResetThemeCaches()` thrashing, caching resolved log styles/column options/scroll direction/emote-row subsets on `LogsView`, memoizing `AvatarCache` disk misses, hiding hover tooltips while scrolling, and deferring inactive-tab style rebuilds.
 

@@ -423,10 +423,10 @@ func TestOverlayModeSwitchingAndModeSpecificControls(t *testing.T) {
 	require.NotNil(t, view.wsOverlayModeRadio)
 	require.NotNil(t, view.overlaySubtitlesEd)
 
-	// Unified mode by default: Unified section shown, Solo Max Lines hidden, Overflow controls shown.
+	// Unified mode by default: Unified section shown, Max Lines shown, Overflow controls shown.
 	require.Equal(t, "unified", sess.WSServer().OverlayMode())
 	require.True(t, canvasTreeContains(view.wsModeContentBox, view.wsUnifiedSection))
-	require.False(t, view.overlaySubtitlesEd.soloMaxLinesRow.Visible())
+	require.True(t, view.overlaySubtitlesEd.soloMaxLinesRow.Visible())
 	require.True(t, view.overlaySubtitlesEd.overflowModeRow.Visible())
 	require.True(t, view.overlaySubtitlesEd.overflowDirRow.Visible())
 	require.True(t, view.overlaySubtitlesEd.edgeFadeCheck.Visible())
@@ -463,6 +463,6 @@ func TestOverlayModeSwitchingAndModeSpecificControls(t *testing.T) {
 	require.Equal(t, "unified", sess.Config().WebSocket.OverlayMode)
 	require.Equal(t, "unified", sess.WSServer().OverlayMode())
 	require.True(t, canvasTreeContains(view.wsModeContentBox, view.wsUnifiedSection))
-	require.False(t, view.overlaySubtitlesEd.soloMaxLinesRow.Visible())
+	require.True(t, view.overlaySubtitlesEd.soloMaxLinesRow.Visible())
 	require.True(t, view.overlaySubtitlesEd.overflowModeRow.Visible())
 }

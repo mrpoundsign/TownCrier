@@ -1078,11 +1078,7 @@ func (e *subtitlesStyleEditor) Content() fyne.CanvasObject {
 func (e *subtitlesStyleEditor) SetMode(mode string) {
 	isIndividual := mode == "individual"
 	if e.soloMaxLinesRow != nil {
-		if isIndividual {
-			e.soloMaxLinesRow.Show()
-		} else {
-			e.soloMaxLinesRow.Hide()
-		}
+		e.soloMaxLinesRow.Show()
 	}
 	if e.overflowModeRow != nil {
 		if isIndividual {

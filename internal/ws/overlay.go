@@ -50,6 +50,7 @@ type OverlayStyleConfig struct {
 	SubtitlesCustomCSS   string                     `json:"subtitles_custom_css,omitempty"`
 	SubtitlesStyleJSON   string                     `json:"subtitles_style_json,omitempty"`
 	SubtitlesPartialMode string                     `json:"subtitles_partial_mode,omitempty"`
+	SubtitlesMaxLines    int                        `json:"subtitles_max_lines,omitempty"`
 	OverlayRev           string                     `json:"overlay_rev,omitempty"`
 	UnifiedWidth         int                        `json:"unified_width,omitempty"`
 	UnifiedHeight        int                        `json:"unified_height,omitempty"`
@@ -251,6 +252,9 @@ func (s *Server) populateOverlayStyleMeta(cfg *OverlayStyleConfig) {
 		}
 		if snap.PartialMode != "" {
 			cfg.SubtitlesPartialMode = snap.PartialMode
+		}
+		if snap.MaxLines != 0 {
+			cfg.SubtitlesMaxLines = snap.MaxLines
 		}
 	}
 	cfg.HostTheme = ResolveHostThemeVars(cfg.StyleJSON)
