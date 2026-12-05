@@ -2,13 +2,20 @@ package pluginhost
 
 import (
 	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 	"github.com/stretchr/testify/require"
 )
 
@@ -124,4 +131,113 @@ func TestCuratedManualMigration(t *testing.T) {
 			require.NoFileExists(t, filepath.Join(dest, "local-settings"))
 		})
 	}
+}
+
+func TestCuratedWASMDigestVerification(t *testing.T) {
+	t.Parallel()
+	payload := []byte("fake-wasm-module-bytes")
+	sum := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "plugin.wasm")
+	require.NoError(t, downloadVerifiedCurated(t.Context(), srv.URL, dst, hexSum, 1<<20))
+	got, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
+
+	badDst := filepath.Join(t.TempDir(), "bad.wasm")
+	err = downloadVerifiedCurated(t.Context(), srv.URL, badDst, "0000000000000000000000000000000000000000000000000000000000000000", 1<<20)
+	require.ErrorContains(t, err, "SHA-256")
+}
+
+func TestCuratedWASMMigrationAndVerification(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler curated wasm test in -short mode")
+	}
+	t.Parallel()
+
+	root := repoRootFromPluginHost(t)
+	buildDir := t.TempDir()
+	builtWasm := filepath.Join(buildDir, "wsplugin.wasm")
+	cmd := exec.Command("go", "build", "-buildmode=c-shared", "-ldflags=-s -w", "-o", builtWasm, "./internal/pluginhost/testdata/wsplugin")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
+	outLog, err := cmd.CombinedOutput()
+	require.NoError(t, err, "build wsplugin.wasm failed: %s", string(outLog))
+	wasmBytes, err := os.ReadFile(builtWasm)
+	require.NoError(t, err)
+
+	const uuid = "com.github.mrpoundsign.towncrier.test.wsplugin"
+	base := t.TempDir()
+	store := config.NewMemoryStore(nil)
+	cfg, err := store.Load()
+	require.NoError(t, err)
+	cfg.Plugins.Enabled = true
+	require.NoError(t, store.Save(cfg))
+
+	mgr := NewManager(Options{
+		BaseDir:  base,
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			GetConfig: func() *config.Config { c, err := store.Load(); require.NoError(t, err); return c },
+			UpdateConfig: func(fn func(*config.Config)) error {
+				c, err := store.Load()
+				require.NoError(t, err)
+				fn(c)
+				return store.Save(c)
+			},
+		},
+	})
+	t.Cleanup(func() { require.NoError(t, mgr.Close()) })
+
+	require.NoError(t, mgr.verifyWASMStage(builtWasm, uuid, "1.0.0"))
+	sampleMan := &pluginv1.Manifest{Uuid: uuid, Version: "1.0.0"}
+	require.ErrorContains(t, checkCuratedManifestMatch(sampleMan, "com.example.wrong", "1.0.0"), "differs")
+	require.ErrorContains(t, checkCuratedManifestMatch(sampleMan, uuid, "9.9.9"), "differs")
+
+	// Simulate manual installation under a non-canonical filename.
+	manualPath := filepath.Join(base, "wasm", "wsplugin-manual.wasm")
+	require.NoError(t, os.MkdirAll(filepath.Dir(manualPath), 0o755))
+	require.NoError(t, os.WriteFile(manualPath, wasmBytes, 0o600))
+	require.NoError(t, mgr.Start())
+
+	foundManual, err := mgr.ManualCuratedInstall(uuid)
+	require.NoError(t, err)
+	require.Equal(t, manualPath, foundManual)
+
+	dest := filepath.Join(base, "wasm", uuid+".wasm")
+	stagePath := filepath.Join(buildDir, "stage.wasm")
+	require.NoError(t, os.WriteFile(stagePath, wasmBytes, 0o600))
+
+	require.ErrorContains(t, mgr.activateCuratedWASM(uuid, stagePath, dest, ""), "changed")
+	require.NoError(t, mgr.activateCuratedWASM(uuid, stagePath, dest, manualPath))
+
+	require.FileExists(t, dest)
+	require.NoFileExists(t, manualPath)
+	backups, err := filepath.Glob(filepath.Join(base, "manual-backups", "*", "wsplugin-manual.wasm"))
+	require.NoError(t, err)
+	require.Len(t, backups, 1)
+
+	// Reinstall / update when already at canonical destination requires no manual confirmation and cleans up backup.
+	nextManual, err := mgr.ManualCuratedInstall(uuid)
+	require.NoError(t, err)
+	require.Empty(t, nextManual)
+	stagePath2 := filepath.Join(buildDir, "stage2.wasm")
+	require.NoError(t, os.WriteFile(stagePath2, wasmBytes, 0o600))
+	require.NoError(t, mgr.activateCuratedWASM(uuid, stagePath2, dest, ""))
+	require.FileExists(t, dest)
+
+	var running bool
+	for _, st := range mgr.Plugins() {
+		if st.UUID == uuid && st.State == StatusRunning {
+			running = true
+		}
+	}
+	require.True(t, running)
 }

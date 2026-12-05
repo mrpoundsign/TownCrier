@@ -55,6 +55,11 @@ type MicActivityPlugin interface {
 	OnMicActivity(ev *pluginv1.MicActivityEvent) error
 }
 
+// WSPlugin is an optional interface implemented by plugins using host-managed WebSockets ("ws.v1").
+type WSPlugin interface {
+	OnWSEvent(ev *pluginv1.WSEvent) error
+}
+
 func (BasePlugin) Init(_ *Host) error                                    { return nil }
 func (BasePlugin) OnEvent(_ *pluginv1.StreamEvent) error                 { return nil }
 func (BasePlugin) OnModeration(_ *pluginv1.ModerationEvent) error        { return nil }
@@ -363,6 +368,21 @@ func dispatchEnvelope(p Plugin, host *Host, env *pluginv1.HostEnvelope) *pluginv
 				RunActionResponse: resp,
 			},
 		}
+
+	case *pluginv1.HostEnvelope_OnWsEvent:
+		wp, ok := p.(WSPlugin)
+		if !ok {
+			return ackError(reqID, &APIError{
+				Code:    pluginv1.ErrorCode_ERROR_CODE_UNSUPPORTED_CAPABILITY,
+				Message: "plugin does not implement OnWSEvent",
+			})
+		}
+		if payload.OnWsEvent != nil {
+			if err := wp.OnWSEvent(payload.OnWsEvent.GetEvent()); err != nil {
+				return ackError(reqID, err)
+			}
+		}
+		return ackOK(reqID)
 
 	default:
 		return ackError(reqID, &APIError{

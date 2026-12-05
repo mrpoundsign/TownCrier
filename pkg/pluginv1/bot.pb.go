@@ -130,6 +130,62 @@ func (VarScope) EnumDescriptor() ([]byte, []int) {
 	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{1}
 }
 
+// WSEventKind identifies lifecycle and data events emitted by a host-managed WebSocket.
+type WSEventKind int32
+
+const (
+	WSEventKind_WS_EVENT_KIND_UNSPECIFIED WSEventKind = 0
+	WSEventKind_WS_EVENT_KIND_OPEN        WSEventKind = 1
+	WSEventKind_WS_EVENT_KIND_MESSAGE     WSEventKind = 2
+	WSEventKind_WS_EVENT_KIND_CLOSED      WSEventKind = 3
+	WSEventKind_WS_EVENT_KIND_ERROR       WSEventKind = 4
+)
+
+// Enum value maps for WSEventKind.
+var (
+	WSEventKind_name = map[int32]string{
+		0: "WS_EVENT_KIND_UNSPECIFIED",
+		1: "WS_EVENT_KIND_OPEN",
+		2: "WS_EVENT_KIND_MESSAGE",
+		3: "WS_EVENT_KIND_CLOSED",
+		4: "WS_EVENT_KIND_ERROR",
+	}
+	WSEventKind_value = map[string]int32{
+		"WS_EVENT_KIND_UNSPECIFIED": 0,
+		"WS_EVENT_KIND_OPEN":        1,
+		"WS_EVENT_KIND_MESSAGE":     2,
+		"WS_EVENT_KIND_CLOSED":      3,
+		"WS_EVENT_KIND_ERROR":       4,
+	}
+)
+
+func (x WSEventKind) Enum() *WSEventKind {
+	p := new(WSEventKind)
+	*p = x
+	return p
+}
+
+func (x WSEventKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (WSEventKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_plugin_v1_bot_proto_enumTypes[2].Descriptor()
+}
+
+func (WSEventKind) Type() protoreflect.EnumType {
+	return &file_plugin_v1_bot_proto_enumTypes[2]
+}
+
+func (x WSEventKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use WSEventKind.Descriptor instead.
+func (WSEventKind) EnumDescriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{2}
+}
+
 // EmoteSpan identifies an emote substring inside StreamEvent.text by rune index.
 type EmoteSpan struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -4207,6 +4263,298 @@ func (x *BotControlResponse) GetCommands() []*BotCommandInfo {
 	return nil
 }
 
+// WSConnectRequest initiates an asynchronous host-managed WebSocket connection.
+type WSConnectRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ConnId        string                 `protobuf:"bytes,1,opt,name=conn_id,json=connId,proto3" json:"conn_id,omitempty"`
+	Url           string                 `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`
+	Headers       map[string]string      `protobuf:"bytes,3,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Subprotocols  []string               `protobuf:"bytes,4,rep,name=subprotocols,proto3" json:"subprotocols,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WSConnectRequest) Reset() {
+	*x = WSConnectRequest{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[54]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WSConnectRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WSConnectRequest) ProtoMessage() {}
+
+func (x *WSConnectRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[54]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WSConnectRequest.ProtoReflect.Descriptor instead.
+func (*WSConnectRequest) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{54}
+}
+
+func (x *WSConnectRequest) GetConnId() string {
+	if x != nil {
+		return x.ConnId
+	}
+	return ""
+}
+
+func (x *WSConnectRequest) GetUrl() string {
+	if x != nil {
+		return x.Url
+	}
+	return ""
+}
+
+func (x *WSConnectRequest) GetHeaders() map[string]string {
+	if x != nil {
+		return x.Headers
+	}
+	return nil
+}
+
+func (x *WSConnectRequest) GetSubprotocols() []string {
+	if x != nil {
+		return x.Subprotocols
+	}
+	return nil
+}
+
+// WSSendRequest transmits a text or binary WebSocket frame on an open host-managed connection.
+type WSSendRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ConnId        string                 `protobuf:"bytes,1,opt,name=conn_id,json=connId,proto3" json:"conn_id,omitempty"`
+	Text          string                 `protobuf:"bytes,2,opt,name=text,proto3" json:"text,omitempty"`
+	Binary        []byte                 `protobuf:"bytes,3,opt,name=binary,proto3" json:"binary,omitempty"`
+	IsBinary      bool                   `protobuf:"varint,4,opt,name=is_binary,json=isBinary,proto3" json:"is_binary,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WSSendRequest) Reset() {
+	*x = WSSendRequest{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[55]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WSSendRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WSSendRequest) ProtoMessage() {}
+
+func (x *WSSendRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[55]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WSSendRequest.ProtoReflect.Descriptor instead.
+func (*WSSendRequest) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{55}
+}
+
+func (x *WSSendRequest) GetConnId() string {
+	if x != nil {
+		return x.ConnId
+	}
+	return ""
+}
+
+func (x *WSSendRequest) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+func (x *WSSendRequest) GetBinary() []byte {
+	if x != nil {
+		return x.Binary
+	}
+	return nil
+}
+
+func (x *WSSendRequest) GetIsBinary() bool {
+	if x != nil {
+		return x.IsBinary
+	}
+	return false
+}
+
+// WSCloseRequest closes an active or connecting host-managed WebSocket connection.
+type WSCloseRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ConnId        string                 `protobuf:"bytes,1,opt,name=conn_id,json=connId,proto3" json:"conn_id,omitempty"`
+	Code          int32                  `protobuf:"varint,2,opt,name=code,proto3" json:"code,omitempty"`
+	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WSCloseRequest) Reset() {
+	*x = WSCloseRequest{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[56]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WSCloseRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WSCloseRequest) ProtoMessage() {}
+
+func (x *WSCloseRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[56]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WSCloseRequest.ProtoReflect.Descriptor instead.
+func (*WSCloseRequest) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{56}
+}
+
+func (x *WSCloseRequest) GetConnId() string {
+	if x != nil {
+		return x.ConnId
+	}
+	return ""
+}
+
+func (x *WSCloseRequest) GetCode() int32 {
+	if x != nil {
+		return x.Code
+	}
+	return 0
+}
+
+func (x *WSCloseRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+// WSEvent delivers asynchronous WebSocket lifecycle or incoming frame events to a plugin.
+type WSEvent struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ConnId        string                 `protobuf:"bytes,1,opt,name=conn_id,json=connId,proto3" json:"conn_id,omitempty"`
+	Kind          WSEventKind            `protobuf:"varint,2,opt,name=kind,proto3,enum=towncrier.plugin.v1.WSEventKind" json:"kind,omitempty"`
+	Text          string                 `protobuf:"bytes,3,opt,name=text,proto3" json:"text,omitempty"`
+	Binary        []byte                 `protobuf:"bytes,4,opt,name=binary,proto3" json:"binary,omitempty"`
+	IsBinary      bool                   `protobuf:"varint,5,opt,name=is_binary,json=isBinary,proto3" json:"is_binary,omitempty"`
+	CloseCode     int32                  `protobuf:"varint,6,opt,name=close_code,json=closeCode,proto3" json:"close_code,omitempty"`
+	Error         string                 `protobuf:"bytes,7,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WSEvent) Reset() {
+	*x = WSEvent{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[57]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WSEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WSEvent) ProtoMessage() {}
+
+func (x *WSEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[57]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WSEvent.ProtoReflect.Descriptor instead.
+func (*WSEvent) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{57}
+}
+
+func (x *WSEvent) GetConnId() string {
+	if x != nil {
+		return x.ConnId
+	}
+	return ""
+}
+
+func (x *WSEvent) GetKind() WSEventKind {
+	if x != nil {
+		return x.Kind
+	}
+	return WSEventKind_WS_EVENT_KIND_UNSPECIFIED
+}
+
+func (x *WSEvent) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+func (x *WSEvent) GetBinary() []byte {
+	if x != nil {
+		return x.Binary
+	}
+	return nil
+}
+
+func (x *WSEvent) GetIsBinary() bool {
+	if x != nil {
+		return x.IsBinary
+	}
+	return false
+}
+
+func (x *WSEvent) GetCloseCode() int32 {
+	if x != nil {
+		return x.CloseCode
+	}
+	return 0
+}
+
+func (x *WSEvent) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
 var File_plugin_v1_bot_proto protoreflect.FileDescriptor
 
 const file_plugin_v1_bot_proto_rawDesc = "" +
@@ -4558,7 +4906,33 @@ const file_plugin_v1_bot_proto_rawDesc = "" +
 	"\x12BotControlResponse\x12\x16\n" +
 	"\x06result\x18\x01 \x01(\bR\x06result\x12<\n" +
 	"\aactions\x18\x02 \x03(\v2\".towncrier.plugin.v1.BotActionInfoR\aactions\x12?\n" +
-	"\bcommands\x18\x03 \x03(\v2#.towncrier.plugin.v1.BotCommandInfoR\bcommands*w\n" +
+	"\bcommands\x18\x03 \x03(\v2#.towncrier.plugin.v1.BotCommandInfoR\bcommands\"\xeb\x01\n" +
+	"\x10WSConnectRequest\x12\x17\n" +
+	"\aconn_id\x18\x01 \x01(\tR\x06connId\x12\x10\n" +
+	"\x03url\x18\x02 \x01(\tR\x03url\x12L\n" +
+	"\aheaders\x18\x03 \x03(\v22.towncrier.plugin.v1.WSConnectRequest.HeadersEntryR\aheaders\x12\"\n" +
+	"\fsubprotocols\x18\x04 \x03(\tR\fsubprotocols\x1a:\n" +
+	"\fHeadersEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"q\n" +
+	"\rWSSendRequest\x12\x17\n" +
+	"\aconn_id\x18\x01 \x01(\tR\x06connId\x12\x12\n" +
+	"\x04text\x18\x02 \x01(\tR\x04text\x12\x16\n" +
+	"\x06binary\x18\x03 \x01(\fR\x06binary\x12\x1b\n" +
+	"\tis_binary\x18\x04 \x01(\bR\bisBinary\"U\n" +
+	"\x0eWSCloseRequest\x12\x17\n" +
+	"\aconn_id\x18\x01 \x01(\tR\x06connId\x12\x12\n" +
+	"\x04code\x18\x02 \x01(\x05R\x04code\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"\xd6\x01\n" +
+	"\aWSEvent\x12\x17\n" +
+	"\aconn_id\x18\x01 \x01(\tR\x06connId\x124\n" +
+	"\x04kind\x18\x02 \x01(\x0e2 .towncrier.plugin.v1.WSEventKindR\x04kind\x12\x12\n" +
+	"\x04text\x18\x03 \x01(\tR\x04text\x12\x16\n" +
+	"\x06binary\x18\x04 \x01(\fR\x06binary\x12\x1b\n" +
+	"\tis_binary\x18\x05 \x01(\bR\bisBinary\x12\x1d\n" +
+	"\n" +
+	"close_code\x18\x06 \x01(\x05R\tcloseCode\x12\x14\n" +
+	"\x05error\x18\a \x01(\tR\x05error*w\n" +
 	"\bLogLevel\x12\x19\n" +
 	"\x15LOG_LEVEL_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fLOG_LEVEL_DEBUG\x10\x01\x12\x12\n" +
@@ -4569,7 +4943,13 @@ const file_plugin_v1_bot_proto_rawDesc = "" +
 	"\x15VAR_SCOPE_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bVAR_SCOPE_GLOBAL_PERSISTENT\x10\x01\x12\x1e\n" +
 	"\x1aVAR_SCOPE_GLOBAL_EPHEMERAL\x10\x02\x12\x1d\n" +
-	"\x19VAR_SCOPE_USER_PERSISTENT\x10\x03B8Z6github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1b\x06proto3"
+	"\x19VAR_SCOPE_USER_PERSISTENT\x10\x03*\x92\x01\n" +
+	"\vWSEventKind\x12\x1d\n" +
+	"\x19WS_EVENT_KIND_UNSPECIFIED\x10\x00\x12\x16\n" +
+	"\x12WS_EVENT_KIND_OPEN\x10\x01\x12\x19\n" +
+	"\x15WS_EVENT_KIND_MESSAGE\x10\x02\x12\x18\n" +
+	"\x14WS_EVENT_KIND_CLOSED\x10\x03\x12\x17\n" +
+	"\x13WS_EVENT_KIND_ERROR\x10\x04B8Z6github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1b\x06proto3"
 
 var (
 	file_plugin_v1_bot_proto_rawDescOnce sync.Once
@@ -4583,104 +4963,112 @@ func file_plugin_v1_bot_proto_rawDescGZIP() []byte {
 	return file_plugin_v1_bot_proto_rawDescData
 }
 
-var file_plugin_v1_bot_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_plugin_v1_bot_proto_msgTypes = make([]protoimpl.MessageInfo, 57)
+var file_plugin_v1_bot_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_plugin_v1_bot_proto_msgTypes = make([]protoimpl.MessageInfo, 62)
 var file_plugin_v1_bot_proto_goTypes = []any{
 	(LogLevel)(0),                        // 0: towncrier.plugin.v1.LogLevel
 	(VarScope)(0),                        // 1: towncrier.plugin.v1.VarScope
-	(*EmoteSpan)(nil),                    // 2: towncrier.plugin.v1.EmoteSpan
-	(*StreamEvent)(nil),                  // 3: towncrier.plugin.v1.StreamEvent
-	(*ModerationEvent)(nil),              // 4: towncrier.plugin.v1.ModerationEvent
-	(*TTSSpeechLifecycleEvent)(nil),      // 5: towncrier.plugin.v1.TTSSpeechLifecycleEvent
-	(*MicActivityEvent)(nil),             // 6: towncrier.plugin.v1.MicActivityEvent
-	(*ActionValue)(nil),                  // 7: towncrier.plugin.v1.ActionValue
-	(*ActionArgs)(nil),                   // 8: towncrier.plugin.v1.ActionArgs
-	(*LogRequest)(nil),                   // 9: towncrier.plugin.v1.LogRequest
-	(*GetGlobalSettingsRequest)(nil),     // 10: towncrier.plugin.v1.GetGlobalSettingsRequest
-	(*GetGlobalSettingsResponse)(nil),    // 11: towncrier.plugin.v1.GetGlobalSettingsResponse
-	(*SaveGlobalSettingsRequest)(nil),    // 12: towncrier.plugin.v1.SaveGlobalSettingsRequest
-	(*SetTimerRequest)(nil),              // 13: towncrier.plugin.v1.SetTimerRequest
-	(*HTTPRequest)(nil),                  // 14: towncrier.plugin.v1.HTTPRequest
-	(*HTTPResponse)(nil),                 // 15: towncrier.plugin.v1.HTTPResponse
-	(*SpeakRequest)(nil),                 // 16: towncrier.plugin.v1.SpeakRequest
-	(*KVGetRequest)(nil),                 // 17: towncrier.plugin.v1.KVGetRequest
-	(*KVGetResponse)(nil),                // 18: towncrier.plugin.v1.KVGetResponse
-	(*KVSetRequest)(nil),                 // 19: towncrier.plugin.v1.KVSetRequest
-	(*KVDeleteRequest)(nil),              // 20: towncrier.plugin.v1.KVDeleteRequest
-	(*KVListRequest)(nil),                // 21: towncrier.plugin.v1.KVListRequest
-	(*KVListResponse)(nil),               // 22: towncrier.plugin.v1.KVListResponse
-	(*OverlayBroadcastRequest)(nil),      // 23: towncrier.plugin.v1.OverlayBroadcastRequest
-	(*GetOverlayAssetRequest)(nil),       // 24: towncrier.plugin.v1.GetOverlayAssetRequest
-	(*GetOverlayAssetResponse)(nil),      // 25: towncrier.plugin.v1.GetOverlayAssetResponse
-	(*RunActionRequest)(nil),             // 26: towncrier.plugin.v1.RunActionRequest
-	(*RunActionResponse)(nil),            // 27: towncrier.plugin.v1.RunActionResponse
-	(*BeforeTTSRequest)(nil),             // 28: towncrier.plugin.v1.BeforeTTSRequest
-	(*BeforeTTSResponse)(nil),            // 29: towncrier.plugin.v1.BeforeTTSResponse
-	(*SendChatRequest)(nil),              // 30: towncrier.plugin.v1.SendChatRequest
-	(*ModerateRequest)(nil),              // 31: towncrier.plugin.v1.ModerateRequest
-	(*GetVarRequest)(nil),                // 32: towncrier.plugin.v1.GetVarRequest
-	(*GetVarResponse)(nil),               // 33: towncrier.plugin.v1.GetVarResponse
-	(*SetVarRequest)(nil),                // 34: towncrier.plugin.v1.SetVarRequest
-	(*EmitTriggerRequest)(nil),           // 35: towncrier.plugin.v1.EmitTriggerRequest
-	(*RunBotActionRequest)(nil),          // 36: towncrier.plugin.v1.RunBotActionRequest
-	(*ActionVisualState)(nil),            // 37: towncrier.plugin.v1.ActionVisualState
-	(*OnOverlayStyleChangedRequest)(nil), // 38: towncrier.plugin.v1.OnOverlayStyleChangedRequest
-	(*OBSRequest)(nil),                   // 39: towncrier.plugin.v1.OBSRequest
-	(*OBSResponse)(nil),                  // 40: towncrier.plugin.v1.OBSResponse
-	(*PlaySoundRequest)(nil),             // 41: towncrier.plugin.v1.PlaySoundRequest
-	(*PlaySoundResponse)(nil),            // 42: towncrier.plugin.v1.PlaySoundResponse
-	(*GroupMemberInfo)(nil),              // 43: towncrier.plugin.v1.GroupMemberInfo
-	(*GroupRequest)(nil),                 // 44: towncrier.plugin.v1.GroupRequest
-	(*GroupResponse)(nil),                // 45: towncrier.plugin.v1.GroupResponse
-	(*VarItem)(nil),                      // 46: towncrier.plugin.v1.VarItem
-	(*ListVarsRequest)(nil),              // 47: towncrier.plugin.v1.ListVarsRequest
-	(*ListVarsResponse)(nil),             // 48: towncrier.plugin.v1.ListVarsResponse
-	(*PlatformRewardInfo)(nil),           // 49: towncrier.plugin.v1.PlatformRewardInfo
-	(*PlatformActionRequest)(nil),        // 50: towncrier.plugin.v1.PlatformActionRequest
-	(*PlatformActionResponse)(nil),       // 51: towncrier.plugin.v1.PlatformActionResponse
-	(*BotActionInfo)(nil),                // 52: towncrier.plugin.v1.BotActionInfo
-	(*BotCommandInfo)(nil),               // 53: towncrier.plugin.v1.BotCommandInfo
-	(*BotControlRequest)(nil),            // 54: towncrier.plugin.v1.BotControlRequest
-	(*BotControlResponse)(nil),           // 55: towncrier.plugin.v1.BotControlResponse
-	nil,                                  // 56: towncrier.plugin.v1.ActionArgs.ArgsEntry
-	nil,                                  // 57: towncrier.plugin.v1.HTTPRequest.HeadersEntry
-	nil,                                  // 58: towncrier.plugin.v1.HTTPResponse.HeadersEntry
-	(*SettingsMap)(nil),                  // 59: towncrier.plugin.v1.SettingsMap
-	(*APIError)(nil),                     // 60: towncrier.plugin.v1.APIError
+	(WSEventKind)(0),                     // 2: towncrier.plugin.v1.WSEventKind
+	(*EmoteSpan)(nil),                    // 3: towncrier.plugin.v1.EmoteSpan
+	(*StreamEvent)(nil),                  // 4: towncrier.plugin.v1.StreamEvent
+	(*ModerationEvent)(nil),              // 5: towncrier.plugin.v1.ModerationEvent
+	(*TTSSpeechLifecycleEvent)(nil),      // 6: towncrier.plugin.v1.TTSSpeechLifecycleEvent
+	(*MicActivityEvent)(nil),             // 7: towncrier.plugin.v1.MicActivityEvent
+	(*ActionValue)(nil),                  // 8: towncrier.plugin.v1.ActionValue
+	(*ActionArgs)(nil),                   // 9: towncrier.plugin.v1.ActionArgs
+	(*LogRequest)(nil),                   // 10: towncrier.plugin.v1.LogRequest
+	(*GetGlobalSettingsRequest)(nil),     // 11: towncrier.plugin.v1.GetGlobalSettingsRequest
+	(*GetGlobalSettingsResponse)(nil),    // 12: towncrier.plugin.v1.GetGlobalSettingsResponse
+	(*SaveGlobalSettingsRequest)(nil),    // 13: towncrier.plugin.v1.SaveGlobalSettingsRequest
+	(*SetTimerRequest)(nil),              // 14: towncrier.plugin.v1.SetTimerRequest
+	(*HTTPRequest)(nil),                  // 15: towncrier.plugin.v1.HTTPRequest
+	(*HTTPResponse)(nil),                 // 16: towncrier.plugin.v1.HTTPResponse
+	(*SpeakRequest)(nil),                 // 17: towncrier.plugin.v1.SpeakRequest
+	(*KVGetRequest)(nil),                 // 18: towncrier.plugin.v1.KVGetRequest
+	(*KVGetResponse)(nil),                // 19: towncrier.plugin.v1.KVGetResponse
+	(*KVSetRequest)(nil),                 // 20: towncrier.plugin.v1.KVSetRequest
+	(*KVDeleteRequest)(nil),              // 21: towncrier.plugin.v1.KVDeleteRequest
+	(*KVListRequest)(nil),                // 22: towncrier.plugin.v1.KVListRequest
+	(*KVListResponse)(nil),               // 23: towncrier.plugin.v1.KVListResponse
+	(*OverlayBroadcastRequest)(nil),      // 24: towncrier.plugin.v1.OverlayBroadcastRequest
+	(*GetOverlayAssetRequest)(nil),       // 25: towncrier.plugin.v1.GetOverlayAssetRequest
+	(*GetOverlayAssetResponse)(nil),      // 26: towncrier.plugin.v1.GetOverlayAssetResponse
+	(*RunActionRequest)(nil),             // 27: towncrier.plugin.v1.RunActionRequest
+	(*RunActionResponse)(nil),            // 28: towncrier.plugin.v1.RunActionResponse
+	(*BeforeTTSRequest)(nil),             // 29: towncrier.plugin.v1.BeforeTTSRequest
+	(*BeforeTTSResponse)(nil),            // 30: towncrier.plugin.v1.BeforeTTSResponse
+	(*SendChatRequest)(nil),              // 31: towncrier.plugin.v1.SendChatRequest
+	(*ModerateRequest)(nil),              // 32: towncrier.plugin.v1.ModerateRequest
+	(*GetVarRequest)(nil),                // 33: towncrier.plugin.v1.GetVarRequest
+	(*GetVarResponse)(nil),               // 34: towncrier.plugin.v1.GetVarResponse
+	(*SetVarRequest)(nil),                // 35: towncrier.plugin.v1.SetVarRequest
+	(*EmitTriggerRequest)(nil),           // 36: towncrier.plugin.v1.EmitTriggerRequest
+	(*RunBotActionRequest)(nil),          // 37: towncrier.plugin.v1.RunBotActionRequest
+	(*ActionVisualState)(nil),            // 38: towncrier.plugin.v1.ActionVisualState
+	(*OnOverlayStyleChangedRequest)(nil), // 39: towncrier.plugin.v1.OnOverlayStyleChangedRequest
+	(*OBSRequest)(nil),                   // 40: towncrier.plugin.v1.OBSRequest
+	(*OBSResponse)(nil),                  // 41: towncrier.plugin.v1.OBSResponse
+	(*PlaySoundRequest)(nil),             // 42: towncrier.plugin.v1.PlaySoundRequest
+	(*PlaySoundResponse)(nil),            // 43: towncrier.plugin.v1.PlaySoundResponse
+	(*GroupMemberInfo)(nil),              // 44: towncrier.plugin.v1.GroupMemberInfo
+	(*GroupRequest)(nil),                 // 45: towncrier.plugin.v1.GroupRequest
+	(*GroupResponse)(nil),                // 46: towncrier.plugin.v1.GroupResponse
+	(*VarItem)(nil),                      // 47: towncrier.plugin.v1.VarItem
+	(*ListVarsRequest)(nil),              // 48: towncrier.plugin.v1.ListVarsRequest
+	(*ListVarsResponse)(nil),             // 49: towncrier.plugin.v1.ListVarsResponse
+	(*PlatformRewardInfo)(nil),           // 50: towncrier.plugin.v1.PlatformRewardInfo
+	(*PlatformActionRequest)(nil),        // 51: towncrier.plugin.v1.PlatformActionRequest
+	(*PlatformActionResponse)(nil),       // 52: towncrier.plugin.v1.PlatformActionResponse
+	(*BotActionInfo)(nil),                // 53: towncrier.plugin.v1.BotActionInfo
+	(*BotCommandInfo)(nil),               // 54: towncrier.plugin.v1.BotCommandInfo
+	(*BotControlRequest)(nil),            // 55: towncrier.plugin.v1.BotControlRequest
+	(*BotControlResponse)(nil),           // 56: towncrier.plugin.v1.BotControlResponse
+	(*WSConnectRequest)(nil),             // 57: towncrier.plugin.v1.WSConnectRequest
+	(*WSSendRequest)(nil),                // 58: towncrier.plugin.v1.WSSendRequest
+	(*WSCloseRequest)(nil),               // 59: towncrier.plugin.v1.WSCloseRequest
+	(*WSEvent)(nil),                      // 60: towncrier.plugin.v1.WSEvent
+	nil,                                  // 61: towncrier.plugin.v1.ActionArgs.ArgsEntry
+	nil,                                  // 62: towncrier.plugin.v1.HTTPRequest.HeadersEntry
+	nil,                                  // 63: towncrier.plugin.v1.HTTPResponse.HeadersEntry
+	nil,                                  // 64: towncrier.plugin.v1.WSConnectRequest.HeadersEntry
+	(*SettingsMap)(nil),                  // 65: towncrier.plugin.v1.SettingsMap
+	(*APIError)(nil),                     // 66: towncrier.plugin.v1.APIError
 }
 var file_plugin_v1_bot_proto_depIdxs = []int32{
-	2,  // 0: towncrier.plugin.v1.StreamEvent.emote_spans:type_name -> towncrier.plugin.v1.EmoteSpan
-	56, // 1: towncrier.plugin.v1.ActionArgs.args:type_name -> towncrier.plugin.v1.ActionArgs.ArgsEntry
+	3,  // 0: towncrier.plugin.v1.StreamEvent.emote_spans:type_name -> towncrier.plugin.v1.EmoteSpan
+	61, // 1: towncrier.plugin.v1.ActionArgs.args:type_name -> towncrier.plugin.v1.ActionArgs.ArgsEntry
 	0,  // 2: towncrier.plugin.v1.LogRequest.level:type_name -> towncrier.plugin.v1.LogLevel
-	59, // 3: towncrier.plugin.v1.GetGlobalSettingsResponse.settings:type_name -> towncrier.plugin.v1.SettingsMap
-	59, // 4: towncrier.plugin.v1.SaveGlobalSettingsRequest.settings:type_name -> towncrier.plugin.v1.SettingsMap
-	57, // 5: towncrier.plugin.v1.HTTPRequest.headers:type_name -> towncrier.plugin.v1.HTTPRequest.HeadersEntry
-	58, // 6: towncrier.plugin.v1.HTTPResponse.headers:type_name -> towncrier.plugin.v1.HTTPResponse.HeadersEntry
-	60, // 7: towncrier.plugin.v1.GetOverlayAssetResponse.error:type_name -> towncrier.plugin.v1.APIError
-	8,  // 8: towncrier.plugin.v1.RunActionRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
-	8,  // 9: towncrier.plugin.v1.RunActionResponse.updated_args:type_name -> towncrier.plugin.v1.ActionArgs
-	60, // 10: towncrier.plugin.v1.RunActionResponse.error:type_name -> towncrier.plugin.v1.APIError
-	3,  // 11: towncrier.plugin.v1.BeforeTTSRequest.event:type_name -> towncrier.plugin.v1.StreamEvent
+	65, // 3: towncrier.plugin.v1.GetGlobalSettingsResponse.settings:type_name -> towncrier.plugin.v1.SettingsMap
+	65, // 4: towncrier.plugin.v1.SaveGlobalSettingsRequest.settings:type_name -> towncrier.plugin.v1.SettingsMap
+	62, // 5: towncrier.plugin.v1.HTTPRequest.headers:type_name -> towncrier.plugin.v1.HTTPRequest.HeadersEntry
+	63, // 6: towncrier.plugin.v1.HTTPResponse.headers:type_name -> towncrier.plugin.v1.HTTPResponse.HeadersEntry
+	66, // 7: towncrier.plugin.v1.GetOverlayAssetResponse.error:type_name -> towncrier.plugin.v1.APIError
+	9,  // 8: towncrier.plugin.v1.RunActionRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
+	9,  // 9: towncrier.plugin.v1.RunActionResponse.updated_args:type_name -> towncrier.plugin.v1.ActionArgs
+	66, // 10: towncrier.plugin.v1.RunActionResponse.error:type_name -> towncrier.plugin.v1.APIError
+	4,  // 11: towncrier.plugin.v1.BeforeTTSRequest.event:type_name -> towncrier.plugin.v1.StreamEvent
 	1,  // 12: towncrier.plugin.v1.GetVarRequest.scope:type_name -> towncrier.plugin.v1.VarScope
-	7,  // 13: towncrier.plugin.v1.GetVarResponse.value:type_name -> towncrier.plugin.v1.ActionValue
+	8,  // 13: towncrier.plugin.v1.GetVarResponse.value:type_name -> towncrier.plugin.v1.ActionValue
 	1,  // 14: towncrier.plugin.v1.SetVarRequest.scope:type_name -> towncrier.plugin.v1.VarScope
-	7,  // 15: towncrier.plugin.v1.SetVarRequest.value:type_name -> towncrier.plugin.v1.ActionValue
-	8,  // 16: towncrier.plugin.v1.EmitTriggerRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
-	8,  // 17: towncrier.plugin.v1.RunBotActionRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
-	59, // 18: towncrier.plugin.v1.OnOverlayStyleChangedRequest.values:type_name -> towncrier.plugin.v1.SettingsMap
-	43, // 19: towncrier.plugin.v1.GroupResponse.members:type_name -> towncrier.plugin.v1.GroupMemberInfo
-	7,  // 20: towncrier.plugin.v1.VarItem.value:type_name -> towncrier.plugin.v1.ActionValue
+	8,  // 15: towncrier.plugin.v1.SetVarRequest.value:type_name -> towncrier.plugin.v1.ActionValue
+	9,  // 16: towncrier.plugin.v1.EmitTriggerRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
+	9,  // 17: towncrier.plugin.v1.RunBotActionRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
+	65, // 18: towncrier.plugin.v1.OnOverlayStyleChangedRequest.values:type_name -> towncrier.plugin.v1.SettingsMap
+	44, // 19: towncrier.plugin.v1.GroupResponse.members:type_name -> towncrier.plugin.v1.GroupMemberInfo
+	8,  // 20: towncrier.plugin.v1.VarItem.value:type_name -> towncrier.plugin.v1.ActionValue
 	1,  // 21: towncrier.plugin.v1.ListVarsRequest.scope:type_name -> towncrier.plugin.v1.VarScope
-	46, // 22: towncrier.plugin.v1.ListVarsResponse.items:type_name -> towncrier.plugin.v1.VarItem
-	49, // 23: towncrier.plugin.v1.PlatformActionResponse.rewards:type_name -> towncrier.plugin.v1.PlatformRewardInfo
-	52, // 24: towncrier.plugin.v1.BotControlResponse.actions:type_name -> towncrier.plugin.v1.BotActionInfo
-	53, // 25: towncrier.plugin.v1.BotControlResponse.commands:type_name -> towncrier.plugin.v1.BotCommandInfo
-	7,  // 26: towncrier.plugin.v1.ActionArgs.ArgsEntry.value:type_name -> towncrier.plugin.v1.ActionValue
-	27, // [27:27] is the sub-list for method output_type
-	27, // [27:27] is the sub-list for method input_type
-	27, // [27:27] is the sub-list for extension type_name
-	27, // [27:27] is the sub-list for extension extendee
-	0,  // [0:27] is the sub-list for field type_name
+	47, // 22: towncrier.plugin.v1.ListVarsResponse.items:type_name -> towncrier.plugin.v1.VarItem
+	50, // 23: towncrier.plugin.v1.PlatformActionResponse.rewards:type_name -> towncrier.plugin.v1.PlatformRewardInfo
+	53, // 24: towncrier.plugin.v1.BotControlResponse.actions:type_name -> towncrier.plugin.v1.BotActionInfo
+	54, // 25: towncrier.plugin.v1.BotControlResponse.commands:type_name -> towncrier.plugin.v1.BotCommandInfo
+	64, // 26: towncrier.plugin.v1.WSConnectRequest.headers:type_name -> towncrier.plugin.v1.WSConnectRequest.HeadersEntry
+	2,  // 27: towncrier.plugin.v1.WSEvent.kind:type_name -> towncrier.plugin.v1.WSEventKind
+	8,  // 28: towncrier.plugin.v1.ActionArgs.ArgsEntry.value:type_name -> towncrier.plugin.v1.ActionValue
+	29, // [29:29] is the sub-list for method output_type
+	29, // [29:29] is the sub-list for method input_type
+	29, // [29:29] is the sub-list for extension type_name
+	29, // [29:29] is the sub-list for extension extendee
+	0,  // [0:29] is the sub-list for field type_name
 }
 
 func init() { file_plugin_v1_bot_proto_init() }
@@ -4701,8 +5089,8 @@ func file_plugin_v1_bot_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plugin_v1_bot_proto_rawDesc), len(file_plugin_v1_bot_proto_rawDesc)),
-			NumEnums:      2,
-			NumMessages:   57,
+			NumEnums:      3,
+			NumMessages:   62,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

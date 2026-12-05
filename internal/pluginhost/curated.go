@@ -22,7 +22,11 @@ import (
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
+
+// CuratedPlatformWASM identifies cross-platform curated WebAssembly plugin releases.
+const CuratedPlatformWASM = "wasm"
 
 //go:embed catalog/public.key
 var catalogKey string
@@ -37,6 +41,11 @@ type CuratedRelease struct {
 	Platform string
 	URL      string
 	SHA256   string
+}
+
+// IsWASM reports whether the curated release ships as a standalone cross-platform .wasm module.
+func (e CuratedRelease) IsWASM() bool {
+	return strings.EqualFold(strings.TrimSpace(e.Platform), CuratedPlatformWASM)
 }
 
 func verifyCatalog(raw []byte) ([]CuratedRelease, error) {
@@ -165,8 +174,90 @@ func copyZipFile(f *zip.File, path string) error {
 	return errors.Join(err, dst.Close())
 }
 
+func downloadVerifiedCurated(ctx context.Context, rawURL, dstPath, wantSHA256 string, maxBytes int64) error {
+	resp, err := fetchCurated(ctx, rawURL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download: %s", resp.Status)
+	}
+	out, err := os.Create(dstPath)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, maxBytes+1))
+	if err := errors.Join(copyErr, out.Close()); err != nil {
+		return err
+	}
+	if n > maxBytes || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), wantSHA256) {
+		return errors.New("archive SHA-256 verification failed")
+	}
+	return nil
+}
+
+func (m *Manager) probeWASMManifest(path string) (*pluginv1.Manifest, error) {
+	wasmBytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	probe := &pluginEntry{
+		name:    filepath.Base(path),
+		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
+		path:    path,
+		logs:    &logBuffer{},
+	}
+	be, manifest, apiErr, err := newWasmBackend(m, probe, path, wasmBytes)
+	if be != nil {
+		_ = be.Close()
+	}
+	if apiErr != nil {
+		return manifest, errors.New(apiErr.GetMessage())
+	}
+	if err != nil {
+		return manifest, err
+	}
+	return manifest, nil
+}
+
+func checkCuratedManifestMatch(manifest *pluginv1.Manifest, wantUUID, wantVersion string) error {
+	if manifest == nil || manifest.GetUuid() != wantUUID || manifest.GetVersion() != wantVersion {
+		return errors.New("release manifest differs from catalog")
+	}
+	return nil
+}
+
+func (m *Manager) verifyWASMStage(stagePath, wantUUID, wantVersion string) error {
+	manifest, err := m.probeWASMManifest(stagePath)
+	if err != nil {
+		return err
+	}
+	return checkCuratedManifestMatch(manifest, wantUUID, wantVersion)
+}
+
+func (m *Manager) wasmUUIDByPath(path string) string {
+	clean := filepath.Clean(path)
+	m.mu.RLock()
+	for _, ent := range m.entries {
+		if ent.runtime == pluginv1.RuntimeKind_RUNTIME_KIND_WASM && filepath.Clean(ent.path) == clean && ent.uuid != "" {
+			uuid := ent.uuid
+			m.mu.RUnlock()
+			return uuid
+		}
+	}
+	m.mu.RUnlock()
+
+	manifest, _ := m.probeWASMManifest(clean)
+	if manifest == nil {
+		return ""
+	}
+	return strings.TrimSpace(manifest.GetUuid())
+}
+
 func (m *Manager) InstallCurated(ctx context.Context, e CuratedRelease, approvedManualDir string) (installErr error) {
-	if e.Platform != runtime.GOOS+"/"+runtime.GOARCH {
+	if !e.IsWASM() && e.Platform != runtime.GOOS+"/"+runtime.GOARCH {
 		return errors.New("unsupported platform")
 	}
 	entries, _, err := CuratedCatalog(ctx)
@@ -177,7 +268,7 @@ func (m *Manager) InstallCurated(ctx context.Context, e CuratedRelease, approved
 	if !found {
 		return errors.New("selected release has changed; reopen the catalog")
 	}
-	if m.opts.BaseDir == "" || m.opts.Callbacks.UpdateConfig == nil {
+	if m.opts.BaseDir == "" || (!e.IsWASM() && m.opts.Callbacks.UpdateConfig == nil) {
 		return errors.New("plugin storage unavailable")
 	}
 	if err := os.MkdirAll(m.opts.BaseDir, 0755); err != nil {
@@ -188,26 +279,22 @@ func (m *Manager) InstallCurated(ctx context.Context, e CuratedRelease, approved
 		return err
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
+
+	if e.IsWASM() {
+		stagePath := filepath.Join(tmp, "plugin.wasm")
+		if err := downloadVerifiedCurated(ctx, e.URL, stagePath, e.SHA256, 64<<20); err != nil {
+			return err
+		}
+		if err := m.verifyWASMStage(stagePath, e.UUID, e.Version); err != nil {
+			return err
+		}
+		dest := filepath.Join(m.opts.BaseDir, "wasm", e.UUID+".wasm")
+		return m.activateCuratedWASM(e.UUID, stagePath, dest, approvedManualDir)
+	}
+
 	archive := filepath.Join(tmp, "release.zip")
-	resp, err := fetchCurated(ctx, e.URL)
-	if err != nil {
+	if err := downloadVerifiedCurated(ctx, e.URL, archive, e.SHA256, 256<<20); err != nil {
 		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("download: %s", resp.Status)
-	}
-	out, err := os.Create(archive)
-	if err != nil {
-		return err
-	}
-	h := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, 256<<20+1))
-	if err := errors.Join(copyErr, out.Close()); err != nil {
-		return err
-	}
-	if n > 256<<20 || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), e.SHA256) {
-		return errors.New("archive SHA-256 verification failed")
 	}
 	stage := filepath.Join(tmp, "package")
 	if err := unpackCurated(archive, stage); err != nil {
@@ -247,8 +334,10 @@ func (m *Manager) manualCuratedInstall(uuid string) (string, error) {
 	}
 	native := filepath.Join(m.BaseDir(), "native")
 	dest := filepath.Join(native, uuid)
+	wasmDir := filepath.Join(m.BaseDir(), "wasm")
+	destWasm := filepath.Join(wasmDir, uuid+".wasm")
 	var manual string
-	_, paths := discoverPlugins(m.BaseDir(), cfg.Plugins.ExtraPaths)
+	wasmPaths, paths := discoverPlugins(m.BaseDir(), cfg.Plugins.ExtraPaths)
 	for _, p := range paths {
 		dir := filepath.Dir(p)
 		if dir == dest && cfg.Plugins.TrustedNative[uuid].PackageSHA256 != "" {
@@ -268,6 +357,22 @@ func (m *Manager) manualCuratedInstall(uuid string) (string, error) {
 		}
 		manual = dir
 	}
+	for _, wp := range wasmPaths {
+		cleanWP := filepath.Clean(wp)
+		if cleanWP == filepath.Clean(destWasm) {
+			continue
+		}
+		if m.wasmUUIDByPath(cleanWP) != uuid {
+			continue
+		}
+		if !isSubpath(wasmDir, cleanWP) {
+			return "", fmt.Errorf("plugin is registered from %s; remove that external registration before installing", cleanWP)
+		}
+		if manual != "" && manual != cleanWP {
+			return "", fmt.Errorf("multiple manual installations found at %s and %s", manual, cleanWP)
+		}
+		manual = cleanWP
+	}
 	_, err := os.Lstat(dest)
 	if err != nil && !os.IsNotExist(err) {
 		return "", err
@@ -278,14 +383,14 @@ func (m *Manager) manualCuratedInstall(uuid string) (string, error) {
 	return manual, nil
 }
 
-func (m *Manager) activateCurated(uuid, stage, dest string, pin config.TrustedNativePlugin, approvedManualDir string) (installErr error) {
+func (m *Manager) swapCuratedInstall(uuid, stage, dest, approvedManual string, onMoved func() error) (installErr error) {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
 	manual, err := m.manualCuratedInstall(uuid)
 	if err != nil {
 		return err
 	}
-	if manual != approvedManualDir {
+	if manual != approvedManual {
 		return errors.New("the existing installation changed; select Install again to review it")
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
@@ -337,30 +442,43 @@ func (m *Manager) activateCurated(uuid, stage, dest string, pin config.TrustedNa
 	if err := os.Rename(stage, dest); err != nil {
 		return restore(err)
 	}
-	var previous config.TrustedNativePlugin
-	var hadPrevious bool
-	err = m.opts.Callbacks.UpdateConfig(func(c *config.Config) {
-		if c.Plugins.TrustedNative == nil {
-			c.Plugins.TrustedNative = map[string]config.TrustedNativePlugin{}
+	if onMoved != nil {
+		if err := onMoved(); err != nil {
+			moveErr := os.Rename(dest, stage)
+			return restore(errors.Join(err, moveErr))
 		}
-		previous, hadPrevious = c.Plugins.TrustedNative[uuid]
-		c.Plugins.TrustedNative[uuid] = pin
-	})
-	if err != nil {
-		moveErr := os.Rename(dest, stage)
-		cause := restore(errors.Join(err, moveErr))
-		// The session can apply the change in memory before persistence fails.
-		if current := m.currentConfig(); current != nil && current.Plugins.TrustedNative[uuid] == pin {
-			rollbackErr := m.opts.Callbacks.UpdateConfig(func(c *config.Config) {
-				if hadPrevious {
-					c.Plugins.TrustedNative[uuid] = previous
-				} else {
-					delete(c.Plugins.TrustedNative, uuid)
-				}
-			})
-			cause = errors.Join(cause, rollbackErr)
-		}
-		return cause
 	}
 	return nil
+}
+
+func (m *Manager) activateCuratedWASM(uuid, stagePath, dest, approvedManual string) error {
+	return m.swapCuratedInstall(uuid, stagePath, dest, approvedManual, nil)
+}
+
+func (m *Manager) activateCurated(uuid, stage, dest string, pin config.TrustedNativePlugin, approvedManualDir string) error {
+	return m.swapCuratedInstall(uuid, stage, dest, approvedManualDir, func() error {
+		var previous config.TrustedNativePlugin
+		var hadPrevious bool
+		err := m.opts.Callbacks.UpdateConfig(func(c *config.Config) {
+			if c.Plugins.TrustedNative == nil {
+				c.Plugins.TrustedNative = map[string]config.TrustedNativePlugin{}
+			}
+			previous, hadPrevious = c.Plugins.TrustedNative[uuid]
+			c.Plugins.TrustedNative[uuid] = pin
+		})
+		if err != nil {
+			// The session can apply the change in memory before persistence fails.
+			if current := m.currentConfig(); current != nil && current.Plugins.TrustedNative[uuid] == pin {
+				rollbackErr := m.opts.Callbacks.UpdateConfig(func(c *config.Config) {
+					if hadPrevious {
+						c.Plugins.TrustedNative[uuid] = previous
+					} else {
+						delete(c.Plugins.TrustedNative, uuid)
+					}
+				})
+				return errors.Join(err, rollbackErr)
+			}
+		}
+		return err
+	})
 }

@@ -495,3 +495,46 @@ message BotControlResponse {
   repeated BotActionInfo actions = 2;
   repeated BotCommandInfo commands = 3;
 }
+
+// WSEventKind identifies lifecycle and data events emitted by a host-managed WebSocket.
+enum WSEventKind {
+  WS_EVENT_KIND_UNSPECIFIED = 0;
+  WS_EVENT_KIND_OPEN = 1;
+  WS_EVENT_KIND_MESSAGE = 2;
+  WS_EVENT_KIND_CLOSED = 3;
+  WS_EVENT_KIND_ERROR = 4;
+}
+
+// WSConnectRequest initiates an asynchronous host-managed WebSocket connection.
+message WSConnectRequest {
+  string conn_id = 1;
+  string url = 2;
+  map<string, string> headers = 3;
+  repeated string subprotocols = 4;
+}
+
+// WSSendRequest transmits a text or binary WebSocket frame on an open host-managed connection.
+message WSSendRequest {
+  string conn_id = 1;
+  string text = 2;
+  bytes binary = 3;
+  bool is_binary = 4;
+}
+
+// WSCloseRequest closes an active or connecting host-managed WebSocket connection.
+message WSCloseRequest {
+  string conn_id = 1;
+  int32 code = 2;
+  string reason = 3;
+}
+
+// WSEvent delivers asynchronous WebSocket lifecycle or incoming frame events to a plugin.
+message WSEvent {
+  string conn_id = 1;
+  WSEventKind kind = 2;
+  string text = 3;
+  bytes binary = 4;
+  bool is_binary = 5;
+  int32 close_code = 6;
+  string error = 7;
+}

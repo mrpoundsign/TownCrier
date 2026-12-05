@@ -58,6 +58,10 @@ message OnHTTPResultRequest {
   HTTPResponse response = 2;
 }
 
+message OnWSEventRequest {
+  WSEvent event = 1;
+}
+
 message HostCallResponse {
   bool ok = 1;
   APIError error = 2;
@@ -95,6 +99,7 @@ message HostEnvelope {
     BeforeTTSRequest before_tts = 14;
     GetOverlayAssetRequest get_overlay_asset = 15;
     OnOverlayStyleChangedRequest on_overlay_style_changed = 16;
+    OnWSEventRequest on_ws_event = 17;
   }
 }
 
@@ -135,5 +140,8 @@ message PluginEnvelope {
     ListVarsRequest list_vars = 32;
     PlatformActionRequest platform_action = 33;
     BotControlRequest bot_control = 34;
+    WSConnectRequest ws_connect = 35;
+    WSSendRequest ws_send = 36;
+    WSCloseRequest ws_close = 37;
   }
 }

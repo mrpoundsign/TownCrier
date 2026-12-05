@@ -524,6 +524,64 @@ func (h *Host) BotControl(req *pluginv1.BotControlRequest) (*pluginv1.BotControl
 	return resp.GetBotControl(), nil
 }
 
+// WSConnect opens an asynchronous host-managed WebSocket connection identified by connID.
+// Lifecycle and incoming frame events arrive asynchronously via WSPlugin.OnWSEvent.
+func (h *Host) WSConnect(connID, rawURL string, headers map[string]string, subprotocols ...string) error {
+	_, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_WsConnect{
+			WsConnect: &pluginv1.WSConnectRequest{
+				ConnId:       connID,
+				Url:          rawURL,
+				Headers:      headers,
+				Subprotocols: subprotocols,
+			},
+		},
+	})
+	return err
+}
+
+// WSSendText transmits a UTF-8 text WebSocket frame on the host-managed connection connID.
+func (h *Host) WSSendText(connID, text string) error {
+	_, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_WsSend{
+			WsSend: &pluginv1.WSSendRequest{
+				ConnId:   connID,
+				Text:     text,
+				IsBinary: false,
+			},
+		},
+	})
+	return err
+}
+
+// WSSendBinary transmits a binary WebSocket frame on the host-managed connection connID.
+func (h *Host) WSSendBinary(connID string, data []byte) error {
+	_, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_WsSend{
+			WsSend: &pluginv1.WSSendRequest{
+				ConnId:   connID,
+				Binary:   data,
+				IsBinary: true,
+			},
+		},
+	})
+	return err
+}
+
+// WSClose closes an active or connecting host-managed WebSocket connection identified by connID.
+func (h *Host) WSClose(connID string, code int32, reason string) error {
+	_, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_WsClose{
+			WsClose: &pluginv1.WSCloseRequest{
+				ConnId: connID,
+				Code:   code,
+				Reason: reason,
+			},
+		},
+	})
+	return err
+}
+
 // ActionValueString constructs a string ActionValue.
 func ActionValueString(v string) *pluginv1.ActionValue {
 	return &pluginv1.ActionValue{Kind: &pluginv1.ActionValue_StringVal{StringVal: v}}

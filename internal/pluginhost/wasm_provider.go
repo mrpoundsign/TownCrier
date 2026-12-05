@@ -323,6 +323,7 @@ func (b *wasmBackend) freeGuestPtr(ptr uint32) {
 func (b *wasmBackend) handleCallFailure(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		b.stopAllTimers()
+		b.entry.stopWS()
 		b.entry.setError(&pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_TIMEOUT,
 			Message: "WASM plugin call timed out",

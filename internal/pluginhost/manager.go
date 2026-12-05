@@ -53,10 +53,17 @@ type pluginEntry struct {
 	apiErr       *pluginv1.APIError
 	logs         *logBuffer
 	backend      pluginBackend
+	ws           *wsHub
 
 	eventMu sync.Mutex
 	eventCh chan *pluginv1.OnEventRequest
 	stopEv  chan struct{}
+}
+
+func (e *pluginEntry) stopWS() {
+	if e != nil && e.ws != nil {
+		e.ws.Stop()
+	}
 }
 
 func (e *pluginEntry) setError(apiErr *pluginv1.APIError) {
@@ -279,11 +286,15 @@ func (m *Manager) stopAllEntries() {
 
 	for _, ent := range old {
 		ent.stopEventWorker()
+		ent.stopWS()
 		ent.mu.RLock()
 		be := ent.backend
 		ent.mu.RUnlock()
 		if be != nil {
 			_ = be.Close()
+		}
+		if ent.ws != nil {
+			ent.ws.Wait()
 		}
 	}
 }
@@ -295,6 +306,7 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
 		path:    path,
 		state:   StatusError,
 		logs:    &logBuffer{},
+		ws:      newWSHub(),
 	}
 
 	wasmBytes, err := os.ReadFile(path)
@@ -332,8 +344,11 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
 	}
 
 	ent.backend = be
+	ent.ws.Start(ent)
 	if err := m.initBackend(ent, be); err != nil {
+		ent.ws.Stop()
 		_ = be.Close()
+		ent.ws.Wait()
 		ent.backend = nil
 		ent.setError(&pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
@@ -354,6 +369,7 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) *pluginEn
 		path:    jsonPath,
 		state:   StatusError,
 		logs:    &logBuffer{},
+		ws:      newWSHub(),
 	}
 
 	desc, binPath, shaHex, err := parseNativeDescriptor(jsonPath)
@@ -428,8 +444,11 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) *pluginEn
 	}
 
 	ent.backend = be
+	ent.ws.Start(ent)
 	if err := m.initBackend(ent, be); err != nil {
+		ent.ws.Stop()
 		_ = be.Close()
+		ent.ws.Wait()
 		ent.backend = nil
 		ent.setError(&pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
@@ -1453,6 +1472,59 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 			Ok:     true,
 			Result: &pluginv1.HostCallResponse_BotControl{BotControl: resp},
 		}
+
+	case *pluginv1.PluginEnvelope_WsConnect:
+		if !slices.Contains(manifest.GetRequiredCapabilities(), "ws.v1") {
+			return &pluginv1.HostCallResponse{
+				Ok: false,
+				Error: &pluginv1.APIError{
+					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+					Message:           "plugin does not declare ws.v1 required capability",
+					MissingCapability: "ws.v1",
+				},
+			}
+		}
+		enforce := rt == pluginv1.RuntimeKind_RUNTIME_KIND_WASM || len(perms.GetAllowedHosts()) > 0
+		var allowed []string
+		if perms != nil {
+			allowed = perms.GetAllowedHosts()
+		}
+		if apiErr := ent.ws.Connect(allowed, enforce, pay.WsConnect); apiErr != nil {
+			return &pluginv1.HostCallResponse{Ok: false, Error: apiErr}
+		}
+		return &pluginv1.HostCallResponse{Ok: true}
+
+	case *pluginv1.PluginEnvelope_WsSend:
+		if !slices.Contains(manifest.GetRequiredCapabilities(), "ws.v1") {
+			return &pluginv1.HostCallResponse{
+				Ok: false,
+				Error: &pluginv1.APIError{
+					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+					Message:           "plugin does not declare ws.v1 required capability",
+					MissingCapability: "ws.v1",
+				},
+			}
+		}
+		if apiErr := ent.ws.Send(pay.WsSend); apiErr != nil {
+			return &pluginv1.HostCallResponse{Ok: false, Error: apiErr}
+		}
+		return &pluginv1.HostCallResponse{Ok: true}
+
+	case *pluginv1.PluginEnvelope_WsClose:
+		if !slices.Contains(manifest.GetRequiredCapabilities(), "ws.v1") {
+			return &pluginv1.HostCallResponse{
+				Ok: false,
+				Error: &pluginv1.APIError{
+					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+					Message:           "plugin does not declare ws.v1 required capability",
+					MissingCapability: "ws.v1",
+				},
+			}
+		}
+		if apiErr := ent.ws.CloseConn(pay.WsClose); apiErr != nil {
+			return &pluginv1.HostCallResponse{Ok: false, Error: apiErr}
+		}
+		return &pluginv1.HostCallResponse{Ok: true}
 
 	default:
 		return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_UNSUPPORTED_CAPABILITY, fmt.Sprintf("unsupported host call %T in API v%s", pEnv.Payload, HostVersionString()))

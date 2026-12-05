@@ -12,6 +12,7 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
 func (v *PluginsTabView) browseCurated() {
@@ -37,12 +38,23 @@ func (v *PluginsTabView) browseCurated() {
 			}
 			count := 0
 			for _, e := range entries {
-				if e.Platform != runtime.GOOS+"/"+runtime.GOARCH {
+				if !e.IsWASM() && e.Platform != runtime.GOOS+"/"+runtime.GOARCH {
 					continue
 				}
 				count++
 				title := "Install"
-				if pin := v.currentConfig().Plugins.TrustedNative[e.UUID]; pin.PackageSHA256 != "" {
+				if e.IsWASM() {
+					for _, st := range mgr.Plugins() {
+						if st.UUID == e.UUID && st.Runtime == pluginv1.RuntimeKind_RUNTIME_KIND_WASM {
+							if st.Version != e.Version {
+								title = "Update"
+							} else {
+								title = "Reinstall verified release"
+							}
+							break
+						}
+					}
+				} else if pin := v.currentConfig().Plugins.TrustedNative[e.UUID]; pin.PackageSHA256 != "" {
 					title = "Reinstall verified release"
 					for _, st := range mgr.Plugins() {
 						if st.UUID == e.UUID && st.Version != e.Version {
@@ -85,7 +97,11 @@ func (v *PluginsTabView) browseCurated() {
 								install("")
 								return
 							}
-							message := fmt.Sprintf("Replace the installation at\n%s\nwith %s %s?\n\nTownCrier will verify the download, stop plugins, and reload them after installation. Your original folder will be kept under\n%s.", manual, e.Name, e.Version, filepath.Join(mgr.BaseDir(), "manual-backups"))
+							itemKind := "folder"
+							if e.IsWASM() {
+								itemKind = "file"
+							}
+							message := fmt.Sprintf("Replace the installation at\n%s\nwith %s %s?\n\nTownCrier will verify the download, stop plugins, and reload them after installation. Your original %s will be kept under\n%s.", manual, e.Name, e.Version, itemKind, filepath.Join(mgr.BaseDir(), "manual-backups"))
 							confirm := dialog.NewConfirm("Stop and reinstall", message, func(ok bool) {
 								if ok {
 									install(manual)
@@ -99,7 +115,11 @@ func (v *PluginsTabView) browseCurated() {
 					}()
 				}
 				body.Add(container.NewHBox(widget.NewLabel(e.Name+" "+e.Version), button))
-				body.Add(widget.NewLabel("Native plugin. Runs with your Windows permissions"))
+				if e.IsWASM() {
+					body.Add(widget.NewLabel("Sandboxed WASM plugin (cross-platform)"))
+				} else {
+					body.Add(widget.NewLabel("Native plugin. Runs with your Windows permissions"))
+				}
 			}
 			if count == 0 {
 				body.Add(widget.NewLabel("No curated releases for this platform."))

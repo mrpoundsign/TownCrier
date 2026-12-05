@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Host-Managed WebSocket Capability (`ws.v1`) & Curated WASM Installer Support (`proto/plugin/v1`, `pkg/pluginsdk`, `internal/pluginhost`, `internal/ui`)**:
+  - Bumped Plugin API to `v1.3.0` (`HostAPIMinor = 3`) with `ws.v1` (`WSConnectRequest`, `WSSendRequest`, `WSCloseRequest`, `WSEvent` open/message/closed/error lifecycle) across both sandboxed WASM and Native Subprocess plugins, enforcing `permissions.allowed_hosts` (`ws://` / `wss://`), connection caps, payload limits, and automatic socket cleanup on plugin reload/shutdown.
+  - Added cross-platform curated `.wasm` plugin support (`platform: "wasm"`) in Browse Plugins (`internal/pluginhost/curated.go`, `internal/ui/curated_plugins.go`) with SHA-256 archive verification, embedded WASM manifest verification, and automatic manual-install backups.
 - **Wake Phrase Hover Preview & Rename (`internal/bot`, `internal/ui`) (#180)**:
   - Added info hover icons next to both wake-phrase entries listing live-expanded triggers; renamed user-visible "wake word" wording to "wake phrase" (config keys and identifiers unchanged).
 - **Voice Command Trigger Expansion with Hover Match Preview (`pkg/phrase`, `pkg/translate`, `internal/bot`, `internal/ui`) (#179)**:
