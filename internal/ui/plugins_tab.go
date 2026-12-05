@@ -136,7 +136,7 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 
 	toolbar := container.NewVBox(
 		container.NewBorder(nil, nil, nil, v.summaryBadge, v.enabledCheck),
-		container.NewHBox(v.openDirBtn, v.addPathBtn, v.reloadBtn, layout.NewSpacer()),
+		container.NewHBox(widget.NewButton("Browse Plugins", v.browseCurated), v.openDirBtn, v.addPathBtn, v.reloadBtn, layout.NewSpacer()),
 	)
 	header := container.NewVBox(
 		NewSectionCard("Plugin System", "Host sandboxed WebAssembly (.wasm) and trusted Native Subprocess plugins via Protobuf v1.0.0.", container.NewVBox(toolbar, v.extraBox)),
@@ -158,7 +158,7 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 		)),
 		NewRowCard(container.NewBorder(nil, nil, NewBadgePill("Native Subprocess", badgeAmber), nil,
 			container.NewThemeOverride(func() *widget.Label {
-				l := widget.NewLabel("Requires explicit manual approval per SHA-256 binary fingerprint before auto-launch (plugins/native/).")
+				l := widget.NewLabel("Requires manual fingerprint approval or a verified curated installation before auto-launch (plugins/native/).")
 				l.Wrapping = fyne.TextWrapWord
 				return l
 			}(), &subtleTextTheme{}),

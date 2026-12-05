@@ -184,7 +184,10 @@ func (m *Manager) Start() error {
 func (m *Manager) Reload() error {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
+	return m.reloadLocked()
+}
 
+func (m *Manager) reloadLocked() error {
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
@@ -378,6 +381,23 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) *pluginEn
 		return ent
 	}
 
+	if cfg != nil {
+		dir := filepath.Dir(jsonPath)
+		id := filepath.Base(dir)
+		if filepath.Dir(dir) == filepath.Join(m.BaseDir(), "native") && cfg.Plugins.TrustedNative[id].PackageSHA256 != "" && ent.uuid != id {
+			ent.setError(&pluginv1.APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, Message: "Curated plugin identity changed. Reinstall the verified release."})
+			return ent
+		}
+		pin := cfg.Plugins.TrustedNative[ent.uuid]
+		if pin.PackageSHA256 != "" {
+			expected := filepath.Join(m.BaseDir(), "native", ent.uuid)
+			sum, err := packageDigest(dir)
+			if err != nil || dir != expected || binPath != pin.BinaryPath || sum != pin.PackageSHA256 || shaHex != pin.SHA256 {
+				ent.setError(&pluginv1.APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, Message: "Curated package verification failed. Open Browse Plugins and reinstall the verified release."})
+				return ent
+			}
+		}
+	}
 	if !isNativeTrusted(cfg, ent.uuid, shaHex) {
 		ent.state = StatusAwaitingTrust
 		return ent
@@ -663,7 +683,13 @@ func (m *Manager) RevokeNativeTrust(pluginUUID string) error {
 	uuid := strings.TrimSpace(pluginUUID)
 	if m.opts.Callbacks.UpdateConfig != nil {
 		if err := m.opts.Callbacks.UpdateConfig(func(c *config.Config) {
-			delete(c.Plugins.TrustedNative, uuid)
+			pin := c.Plugins.TrustedNative[uuid]
+			if pin.PackageSHA256 != "" {
+				pin.SHA256 = ""
+				c.Plugins.TrustedNative[uuid] = pin
+			} else {
+				delete(c.Plugins.TrustedNative, uuid)
+			}
 		}); err != nil {
 			return err
 		}

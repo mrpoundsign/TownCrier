@@ -614,9 +614,10 @@ const (
 
 // TrustedNativePlugin records explicit user approval for an unsandboxed native plugin binary.
 type TrustedNativePlugin struct {
-	SHA256     string `json:"sha256"`
-	ApprovedAt string `json:"approved_at,omitempty"`
-	BinaryPath string `json:"binary_path,omitempty"`
+	PackageSHA256 string `json:"package_sha256,omitempty"`
+	SHA256        string `json:"sha256"`
+	ApprovedAt    string `json:"approved_at,omitempty"`
+	BinaryPath    string `json:"binary_path,omitempty"`
 }
 
 // PluginsConfig configures WASM and Native Subprocess plugins and persisted plugin settings.
