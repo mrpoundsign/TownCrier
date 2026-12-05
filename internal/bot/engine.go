@@ -75,8 +75,8 @@ type BotControlRequest struct {
 
 // HostBridge connects the bot automation engine to TownCrier subsystems without import cycles.
 type HostBridge struct {
-	GetConfig        func() *config.Config
-	IsStreamLive     func() bool
+	GetConfig              func() *config.Config
+	IsStreamLive           func() bool
 	SpeakTTS               func(text, voiceID string, speed float32, priority int, username string) error
 	PlaySound              func(path string) error
 	SendChat               func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error
@@ -682,7 +682,7 @@ func (e *Engine) evaluateVoiceTranscript(transcript string, dryRun bool) VoiceTr
 					ActionName:  actionNames[vc.ActionID],
 					MatchedText: text,
 					Fired:       false,
-					SkipReason:  fmt.Sprintf("waiting for wake word %q", wakeWord),
+					SkipReason:  fmt.Sprintf("waiting for wake phrase %q", wakeWord),
 				})
 			}
 			continue
@@ -765,14 +765,14 @@ func (e *Engine) evaluateVoiceTranscript(transcript string, dryRun bool) VoiceTr
 		ev.Note = "Would trigger: " + strings.Join(matchedNames, ", ")
 	case standaloneWake:
 		if dryRun {
-			ev.Note = fmt.Sprintf("Would arm wake word %q for %ds", wakeWord, wakeWindowSec)
+			ev.Note = fmt.Sprintf("Would arm wake phrase %q for %ds", wakeWord, wakeWindowSec)
 		} else {
-			ev.Note = fmt.Sprintf("Wake word %q armed for %ds", wakeWord, wakeWindowSec)
+			ev.Note = fmt.Sprintf("Wake phrase %q armed for %ds", wakeWord, wakeWindowSec)
 		}
 	case len(ev.Matches) > 0:
 		ev.Note = "Skipped: " + ev.Matches[0].SkipReason
 	case ev.WakeState == "waiting":
-		ev.Note = fmt.Sprintf("Waiting for wake word %q", wakeWord)
+		ev.Note = fmt.Sprintf("Waiting for wake phrase %q", wakeWord)
 	default:
 		ev.Note = "No voice command matched"
 	}

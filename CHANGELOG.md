@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- **Wake Phrase Hover Preview & Rename (`internal/bot`, `internal/ui`) (#180)**:
+  - Added info hover icons next to both wake-phrase entries listing live-expanded triggers; renamed user-visible "wake word" wording to "wake phrase" (config keys and identifiers unchanged).
 - **Voice Command Trigger Expansion with Hover Match Preview (`pkg/phrase`, `pkg/translate`, `internal/bot`, `internal/ui`) (#179)**:
   - Added shared parenthesized choice-group expansion (`pkg/phrase.Expand`, extracted from `translate.ExpandIgnorePhrase` with identical semantics and caps): `(activate, switch to) desktop` now matches either phrase in `contains` / `phonetic` / `exact` voice modes (`regex` keeps raw regex semantics).
   - Added a syntax placeholder and live "Expands to N phrases" preview in the Whisper Voice Command dialog, `(N phrases)` badges on multi-phrase rows, and hover tooltips listing every expanded match (reusing the MainWindow tooltip layer).

@@ -417,6 +417,27 @@ func TestLogsViewInPlaceTTSStatusUpdateMaintainsColumnPosition(t *testing.T) {
 	}
 }
 
+func TestWakePhraseHoverTip(t *testing.T) {
+	if got := wakePhraseHoverTip(""); got != "No wake phrase set - voice commands listen directly." {
+		t.Fatalf("wakePhraseHoverTip empty = %q", got)
+	}
+	got := wakePhraseHoverTip("octo, (hey, ok) buddy")
+	want := `Listens for 3 wake phrases: "octo", "hey buddy", "ok buddy"`
+	if got != want {
+		t.Fatalf("wakePhraseHoverTip expanded = %q, want %q", got, want)
+	}
+	gotLong := wakePhraseHoverTip("a, b, c, d, e, f, g, h, i")
+	wantLong := `Listens for 9 wake phrases: "a", "b", "c", "d", "e", "f", ...plus 3 more`
+	if gotLong != wantLong {
+		t.Fatalf("wakePhraseHoverTip capped = %q, want %q", gotLong, wantLong)
+	}
+	for _, r := range gotLong {
+		if r == '\n' || r == '•' || r == '…' {
+			t.Fatalf("wakePhraseHoverTip must stay single-line ASCII, got %q", gotLong)
+		}
+	}
+}
+
 func TestWrapLongTokensForWidth(t *testing.T) {
 	testApp := test.NewApp()
 	defer testApp.Quit()

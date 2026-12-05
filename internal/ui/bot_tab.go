@@ -66,6 +66,7 @@ type BotTabView struct {
 	varsRefreshPending   atomic.Bool
 
 	voiceWakeWordEntry     *ScrollPassEntry
+	voiceWakeInfoIcon      *hoverIconWidget
 	voiceWakeWindowSelect  *widget.Select
 	voiceWakeSoundCheck    *widget.Check
 	voiceResponseLbl       *widget.Label
@@ -756,6 +757,12 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 	v.voiceWakeWordEntry = NewScrollPassEntry()
 	v.voiceWakeWordEntry.SetPlaceHolder("Optional, comma-separated (e.g. octothorpe, hey octo, (hey, ok) buddy) — 2–3+ syllables work best")
 	v.voiceWakeWordEntry.SetText(cfg.VoiceDetection.WakeWord)
+	v.voiceWakeInfoIcon = newHoverIconWithShower(theme.InfoIcon(), fyne.NewSize(16, 16), wakePhraseHoverTip(cfg.VoiceDetection.WakeWord), v.showTooltip, nil)
+	v.voiceWakeWordEntry.OnChanged = func(text string) {
+		if v.voiceWakeInfoIcon != nil {
+			v.voiceWakeInfoIcon.tooltip = wakePhraseHoverTip(text)
+		}
+	}
 
 	saveWakeSettings := func(word string, windowSec int) {
 		clean := strings.TrimSpace(word)
@@ -773,9 +780,9 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			v.onConfigChanged()
 		}
 		if clean == "" {
-			v.reportStatus("✓ Global wake word cleared (voice commands listen directly).")
+			v.reportStatus("✓ Global wake phrase cleared (voice commands listen directly).")
 		} else {
-			v.reportStatus(fmt.Sprintf("✓ Global wake word set to %q.", clean))
+			v.reportStatus(fmt.Sprintf("✓ Global wake phrase set to %q.", clean))
 		}
 	}
 	v.voiceWakeWordEntry.OnSubmitted = func(text string) {
@@ -796,14 +803,14 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		if v.onConfigChanged != nil {
 			v.onConfigChanged()
 		}
-		v.reportStatus(fmt.Sprintf("✓ Wake word armed window set to %ds.", sec))
+		v.reportStatus(fmt.Sprintf("✓ Wake phrase armed window set to %ds.", sec))
 	})
 	prevInit := v.initializing
 	v.initializing = true
 	v.voiceWakeWindowSelect.SetSelected(formatWakeWindowOption(cfg.VoiceDetection.EffectiveWakeWindowSec()))
 	v.initializing = prevInit
 
-	saveWakeBtn := widget.NewButton("Save Wake Word", func() {
+	saveWakeBtn := widget.NewButton("Save Wake Phrase", func() {
 		saveWakeSettings(v.voiceWakeWordEntry.Text, 0)
 	})
 	clearWakeBtn := widget.NewButton("Clear", func() {
@@ -811,7 +818,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		saveWakeSettings("", 0)
 	})
 
-	v.voiceWakeSoundCheck = widget.NewCheck("Play beep when wake word activates", func(checked bool) {
+	v.voiceWakeSoundCheck = widget.NewCheck("Play beep when wake phrase activates", func(checked bool) {
 		if v.initializing {
 			return
 		}
@@ -824,9 +831,9 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			v.onConfigChanged()
 		}
 		if checked {
-			v.reportStatus("✓ Wake-word activation beep enabled.")
+			v.reportStatus("✓ Wake-phrase activation beep enabled.")
 		} else {
-			v.reportStatus("Wake-word activation beep disabled.")
+			v.reportStatus("Wake-phrase activation beep disabled.")
 		}
 	})
 	prevInitSound := v.initializing
@@ -929,7 +936,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 	testRunBtn.Importance = widget.HighImportance
 
 	wakeForm := NewSubgroupBox(container.NewVBox(
-		NewFormRow(170, "Wake Word (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(saveWakeBtn, clearWakeBtn), v.voiceWakeWordEntry)),
+		NewFormRow(170, "Wake Phrase (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(v.voiceWakeInfoIcon, saveWakeBtn, clearWakeBtn), v.voiceWakeWordEntry)),
 		NewFormRow(170, "Armed Window:", container.NewHBox(wrapSelectMinWidth(v.voiceWakeWindowSelect, voiceWakeWindowOptions...))),
 		NewFormRow(170, "Response Voice:", container.NewBorder(nil, nil, nil, container.NewHBox(chooseRespVoiceBtn, clearRespVoiceBtn), v.voiceResponseLbl)),
 		container.NewHBox(v.voiceWakeSoundCheck, testBeepBtn),
@@ -939,9 +946,9 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 
 	monitorCard := NewSectionCard(
 		"Live Whisper Monitor & Voice Command Tester",
-		"See what Whisper hears from your mic, set a wake word, and test command matching without waiting on audio",
+		"See what Whisper hears from your mic, set a wake phrase, and test command matching without waiting on audio",
 		container.NewVBox(
-			NewSubsectionHeader("Wake Word & Response"),
+			NewSubsectionHeader("Wake Phrase & Response"),
 			wakeForm,
 			NewSubsectionHeader("Live Transcript Feed"),
 			feedHeader,
@@ -3371,7 +3378,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				if item.IgnoreWakeWord {
 					subItems = append(subItems, NewBadgePill("Always Listens", badgeEmerald))
 				} else {
-					subItems = append(subItems, NewBadgePill("Requires Wake Word", badgeSky))
+					subItems = append(subItems, NewBadgePill("Requires Wake Phrase", badgeSky))
 				}
 			}
 			rows = append(rows, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, container.NewHBox(subItems...)))))
@@ -3514,12 +3521,12 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 		actSelect.SetSelected(actLabels[0])
 	}
 
-	ignoreWakeChk := widget.NewCheck("Always listen (bypass global wake word)", nil)
+	ignoreWakeChk := widget.NewCheck("Always listen (bypass global wake phrase)", nil)
 	ignoreWakeChk.SetChecked(cur.IgnoreWakeWord)
 	globalWake := strings.TrimSpace(v.currentConfig().VoiceDetection.WakeWord)
-	wakeHintText := "No global wake word configured (all enabled phrases match directly)."
+	wakeHintText := "No global wake phrase configured (all enabled phrases match directly)."
 	if globalWake != "" {
-		wakeHintText = fmt.Sprintf("Global wake word is %q — this command waits for it unless bypassed.", globalWake)
+		wakeHintText = fmt.Sprintf("Global wake phrase is %q — this command waits for it unless bypassed.", globalWake)
 	}
 	wakeHint := widget.NewLabel(wakeHintText)
 	wakeHint.Wrapping = fyne.TextWrapWord

@@ -458,6 +458,8 @@ type SettingsView struct {
 	sttGPUEnum              func() ([]stt.GPUDevice, error)
 	vsSilenceSelect         *widget.Select
 	vdWakeWordEntry         *ScrollPassEntry
+	vdWakeInfoIcon          *hoverIconWidget
+	showTooltip             func(obj fyne.CanvasObject, tip string, hovered bool)
 	vdWakeWindowSelect      *widget.Select
 	vdWakeSoundCheck        *widget.Check
 	vdWakeTestBtn           *widget.Button
@@ -700,6 +702,11 @@ func (v *SettingsView) SetSession(s *app.Session) {
 // SetStatusHandler registers a callback invoked when configuration or audio status updates.
 func (v *SettingsView) SetStatusHandler(fn func(msg string)) {
 	v.onStatus = fn
+}
+
+// SetTooltipShower registers the hover-tooltip presenter (MainWindow reuses its window-level tooltip layer).
+func (v *SettingsView) SetTooltipShower(fn func(obj fyne.CanvasObject, tip string, hovered bool)) {
+	v.showTooltip = fn
 }
 
 // SetHotkeyChangedHandler registers a callback invoked when the user changes the global Panic Mute hotkey.
@@ -4798,10 +4805,10 @@ func (v *SettingsView) buildSoundsAlertsCard() *SectionCard {
 
 	// 2. Wake Word Activation Beep
 	if v.vdWakeSoundCheck != nil {
-		wakeDesc := widget.NewLabel("Short confirmation chirp played through your active Audio Output when the Wake Word arms voice commands.")
+		wakeDesc := widget.NewLabel("Short confirmation chirp played through your active Audio Output when the Wake Phrase arms voice commands.")
 		wakeDesc.Wrapping = fyne.TextWrapWord
 		sections = append(sections,
-			NewSubsectionHeader("Wake Word Activation Beep"),
+			NewSubsectionHeader("Wake Phrase Activation Beep"),
 			NewSubgroupBox(container.NewVBox(
 				container.NewBorder(nil, nil, nil, v.vdWakeTestBtn, v.vdWakeSoundCheck),
 				container.NewThemeOverride(wakeDesc, &mutedTextTheme{}),

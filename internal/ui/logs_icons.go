@@ -14,6 +14,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
+	"github.com/mrpoundsign/TownCrier/pkg/phrase"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
@@ -761,6 +762,43 @@ func newHoverText(text string, textCol color.Color, size float32, tooltip string
 	}
 	w.ExtendBaseWidget(w)
 	return w
+}
+
+// newHoverIconWithShower builds a hoverIconWidget wired to any tooltip presenter.
+func newHoverIconWithShower(res fyne.Resource, size fyne.Size, tooltip string, shower func(obj fyne.CanvasObject, tip string, hovered bool), onTap func()) *hoverIconWidget {
+	w := &hoverIconWidget{
+		res:     res,
+		minSize: size,
+		tooltip: tooltip,
+		onHover: shower,
+		onTap:   onTap,
+	}
+	w.ExtendBaseWidget(w)
+	return w
+}
+
+// wakePhraseHoverTip renders the single-line hover text listing the expanded wake triggers
+// for raw wake field text. ASCII-only: canvas.Text tooltips cannot render newlines or bullets.
+func wakePhraseHoverTip(raw string) string {
+	expanded := phrase.ExpandList(phrase.SplitTopLevel(raw, ','))
+	if len(expanded) == 0 {
+		return "No wake phrase set - voice commands listen directly."
+	}
+	const maxTipPhrases = 6
+	limit := min(len(expanded), maxTipPhrases)
+	quoted := make([]string, limit)
+	for i := range limit {
+		quoted[i] = fmt.Sprintf("%q", expanded[i])
+	}
+	suffix := ""
+	if len(expanded) > limit {
+		suffix = fmt.Sprintf(", ...plus %d more", len(expanded)-limit)
+	}
+	name := "phrases"
+	if len(expanded) == 1 {
+		name = "phrase"
+	}
+	return fmt.Sprintf("Listens for %d wake %s: %s%s", len(expanded), name, strings.Join(quoted, ", "), suffix)
 }
 
 func (w *hoverStatusPillWidget) CreateRenderer() fyne.WidgetRenderer {

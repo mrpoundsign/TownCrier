@@ -948,9 +948,9 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 			v.initializing = prevInit
 		}
 		if clean == "" {
-			v.setStatus("✓ Voice command wake word cleared (listening directly).")
+			v.setStatus("✓ Voice command wake phrase cleared (listening directly).")
 		} else {
-			v.setStatus(fmt.Sprintf("✓ Voice command wake word set to %q.", clean))
+			v.setStatus(fmt.Sprintf("✓ Voice command wake phrase set to %q.", clean))
 		}
 	}
 	v.vdWakeWordEntry.OnSubmitted = applyWakeWord
@@ -960,6 +960,12 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	vdWakeClearBtn := widget.NewButton("Clear", func() {
 		applyWakeWord("")
 	})
+	v.vdWakeInfoIcon = newHoverIconWithShower(theme.InfoIcon(), fyne.NewSize(16, 16), wakePhraseHoverTip(cfg.VoiceDetection.WakeWord), v.showTooltip, nil)
+	v.vdWakeWordEntry.OnChanged = func(text string) {
+		if v.vdWakeInfoIcon != nil {
+			v.vdWakeInfoIcon.tooltip = wakePhraseHoverTip(text)
+		}
+	}
 
 	v.vdWakeWindowSelect = widget.NewSelect(voiceWakeWindowOptions, func(selected string) {
 		if v.initializing {
@@ -970,7 +976,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 			c.VoiceDetection.WakeWindowSec = sec
 			config.NormalizeVoiceDetectionConfig(&c.VoiceDetection)
 		})
-		v.setStatus(fmt.Sprintf("✓ Wake word armed window set to %ds.", sec))
+		v.setStatus(fmt.Sprintf("✓ Wake phrase armed window set to %ds.", sec))
 	})
 	prevInit := v.initializing
 	v.initializing = true
@@ -986,9 +992,9 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		})
 		v.refreshAudioSourceStrips()
 		if checked {
-			v.setStatus("✓ Wake-word activation beep enabled.")
+			v.setStatus("✓ Wake-phrase activation beep enabled.")
 		} else {
-			v.setStatus("Wake-word activation beep disabled.")
+			v.setStatus("Wake-phrase activation beep disabled.")
 		}
 	})
 	prevInitSound := v.initializing
@@ -1154,10 +1160,10 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	editWakeBeepBtn.Importance = widget.LowImportance
 
 	v.speechWakeCard = NewSectionCard(
-		"Wake Word & Bot Voice Commands",
+		"Wake Phrase & Bot Voice Commands",
 		"Hands-free activation phrase, response voice, and confirmation beep (active even when Subtitles overlay is off)",
 		container.NewVBox(
-			makeRow("Wake Word (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(vdWakeApplyBtn, vdWakeClearBtn), v.vdWakeWordEntry)),
+			makeRow("Wake Phrase (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(v.vdWakeInfoIcon, vdWakeApplyBtn, vdWakeClearBtn), v.vdWakeWordEntry)),
 			makeRow("Wake Armed Window:", v.vdWakeWindowSelect),
 			makeRow("Response Voice:", container.NewBorder(nil, nil, nil, container.NewHBox(vdRespChooseBtn, vdRespClearBtn), v.vdResponseVoiceLabel)),
 			makeRow("Wake Beep:", container.NewBorder(nil, nil, nil, editWakeBeepBtn, container.NewThemeOverride(v.wakeBeepSummaryLbl, &mutedTextTheme{}))),
@@ -1188,7 +1194,7 @@ func (v *SettingsView) buildSpeechRecognitionTab() fyne.CanvasObject {
 	}
 	v.speechRecPanel = newPagedSectionPanel([]panelSection{
 		{Label: "Whisper Engine", Target: v.voiceDetectionCard},
-		{Label: "Wake Word & Commands", Target: v.speechWakeCard},
+		{Label: "Wake Phrase & Commands", Target: v.speechWakeCard},
 		{Label: "Languages & Last Heard", Target: v.speechLangCard},
 	})
 	v.syncVoiceSubtitlesPageVisibility()

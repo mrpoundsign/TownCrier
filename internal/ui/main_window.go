@@ -568,6 +568,7 @@ func (mw *MainWindow) initViews() {
 	mw.settingsTab = NewSettingsView(mw.Window, cfg, player, engine)
 	mw.settingsTab.SetSession(mw.Session)
 	mw.settingsTab.SetStatusHandler(mw.SetStatus)
+	mw.settingsTab.SetTooltipShower(mw.showTooltipForObject)
 	mw.settingsTab.SetOnAssignVoice(func(platform, username string) {
 		mw.viewersTab.Refresh()
 	})

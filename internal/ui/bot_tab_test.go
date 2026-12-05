@@ -179,6 +179,28 @@ func TestBotTabVoiceRowShowsExpansionBadgeAndHoverTip(t *testing.T) {
 	require.Contains(t, hoverTips, `Matches 1 phrase: "say hello"`)
 }
 
+func TestBotTabWakeInfoIconTipUpdatesLive(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("Bot Wake Icon Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+
+	require.NotNil(t, view.voiceWakeInfoIcon)
+	view.voiceWakeWordEntry.OnChanged("octo, (hey, ok) buddy")
+	require.Equal(t, `Listens for 3 wake phrases: "octo", "hey buddy", "ok buddy"`, view.voiceWakeInfoIcon.tooltip)
+	view.voiceWakeWordEntry.OnChanged("")
+	require.Equal(t, "No wake phrase set - voice commands listen directly.", view.voiceWakeInfoIcon.tooltip)
+}
+
 func TestBotTabViewVoiceCommandAutoEnablesAndRespectsMasterToggle(t *testing.T) {
 	fyneApp := test.NewApp()
 	defer fyneApp.Quit()
@@ -2454,13 +2476,13 @@ func TestBotTabVoiceCommandWakeBadgeCompact(t *testing.T) {
 	}
 
 	row0 := strings.Join(collectRowTexts(view.voiceCmdsBox.Objects[0]), " | ")
-	require.Contains(t, row0, "Requires Wake Word")
+	require.Contains(t, row0, "Requires Wake Phrase")
 	require.NotContains(t, row0, "octothorpe")
 	require.NotContains(t, row0, "hey octo")
 
 	row1 := strings.Join(collectRowTexts(view.voiceCmdsBox.Objects[1]), " | ")
 	require.Contains(t, row1, "Always Listens")
-	require.NotContains(t, row1, "Requires Wake Word")
+	require.NotContains(t, row1, "Requires Wake Phrase")
 }
 
 func findStackedSectionCards(root fyne.CanvasObject, upperTitle string) (upper *SectionCard, lowerWrap fyne.CanvasObject) {

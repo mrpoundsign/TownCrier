@@ -128,7 +128,7 @@ func TestVoiceCommandWakeWordSameUtteranceWindowAndIgnoreFlag(t *testing.T) {
 	require.Equal(t, "waiting", ev.WakeState)
 	require.Len(t, ev.Matches, 1)
 	require.False(t, ev.Matches[0].Fired)
-	require.Contains(t, ev.Matches[0].SkipReason, "wake word")
+	require.Contains(t, ev.Matches[0].SkipReason, "wake phrase")
 
 	evAlways := eng.OnVoiceTranscript("red alert!")
 	require.Len(t, evAlways.Matches, 1)
@@ -375,7 +375,7 @@ func TestWakeWordChoiceGroupExpansion(t *testing.T) {
 		require.Equal(t, "say hello", rest)
 	})
 
-	t.Run("engine arms on expanded wake word", func(t *testing.T) {
+	t.Run("engine arms on expanded wake phrase", func(t *testing.T) {
 		cfg := config.DefaultConfig()
 		cfg.Bot.Enabled = true
 		cfg.VoiceDetection.WakeWord = "(hey, ok) computer"
