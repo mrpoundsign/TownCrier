@@ -18,6 +18,182 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
+type platformEventColorFields struct {
+	positive   *overlayColorField
+	actionable *overlayColorField
+	mod        *overlayColorField
+}
+
+type eventColorPickerGroup struct {
+	eventColorsByPlatform *widget.Check
+	evColorPositive       *overlayColorField
+	evColorActionable     *overlayColorField
+	evColorMod            *overlayColorField
+	globalEvColorsBox     *fyne.Container
+	platEvColorsBox       *fyne.Container
+	platEvGroups          map[string]*fyne.Container
+	platEvFields          map[string]*platformEventColorFields
+	platEvEmptyHint       fyne.CanvasObject
+}
+
+var eventColorPlatformOrder = []struct {
+	key   string
+	label string
+}{
+	{key: "twitch", label: "Twitch"},
+	{key: "youtube", label: "YouTube"},
+	{key: "kick", label: "Kick"},
+	{key: "tiktok", label: "TikTok"},
+}
+
+func newEventColorPickerGroup(win fyne.Window, isSyncing func() bool, getConfig func() *config.Config, relayout func(), onChanged func()) *eventColorPickerGroup {
+	g := &eventColorPickerGroup{
+		platEvGroups: make(map[string]*fyne.Container, len(eventColorPlatformOrder)),
+		platEvFields: make(map[string]*platformEventColorFields, len(eventColorPlatformOrder)),
+	}
+
+	g.evColorPositive = newOverlayColorField(win, "Positive", "#34d399", false, 100, onChanged)
+	g.evColorActionable = newOverlayColorField(win, "Actionable", "#f59e0b", false, 100, onChanged)
+	g.evColorMod = newOverlayColorField(win, "Moderation", "#ef4444", false, 100, onChanged)
+
+	g.globalEvColorsBox = container.NewVBox(
+		g.evColorPositive.Row(),
+		g.evColorActionable.Row(),
+		g.evColorMod.Row(),
+	)
+
+	hintLbl := widget.NewLabel("No platforms enabled yet — enable a platform on its tab to customize per-platform event colors (currently using Global defaults).")
+	hintLbl.Wrapping = fyne.TextWrapWord
+	g.platEvEmptyHint = container.NewThemeOverride(hintLbl, &mutedTextTheme{})
+
+	platObjs := make([]fyne.CanvasObject, 0, len(eventColorPlatformOrder)+1)
+	platObjs = append(platObjs, g.platEvEmptyHint)
+	for _, p := range eventColorPlatformOrder {
+		fields := &platformEventColorFields{
+			positive:   newOverlayColorField(win, "Positive", "#34d399", false, 100, onChanged),
+			actionable: newOverlayColorField(win, "Actionable", "#f59e0b", false, 100, onChanged),
+			mod:        newOverlayColorField(win, "Moderation", "#ef4444", false, 100, onChanged),
+		}
+		g.platEvFields[p.key] = fields
+		hdr := widget.NewLabelWithStyle(p.label, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		grp := container.NewVBox(
+			hdr,
+			fields.positive.Row(),
+			fields.actionable.Row(),
+			fields.mod.Row(),
+		)
+		g.platEvGroups[p.key] = grp
+		platObjs = append(platObjs, grp)
+	}
+	g.platEvColorsBox = container.NewVBox(platObjs...)
+	g.platEvColorsBox.Hide()
+
+	g.eventColorsByPlatform = widget.NewCheck("Per-Platform Event Colors (by Enabled Platform)", func(bool) {
+		if isSyncing != nil && isSyncing() {
+			return
+		}
+		var cfg *config.Config
+		if getConfig != nil {
+			cfg = getConfig()
+		}
+		g.syncEventColorMode(cfg)
+		if relayout != nil {
+			relayout()
+		}
+		if onChanged != nil {
+			onChanged()
+		}
+	})
+	return g
+}
+
+func (g *eventColorPickerGroup) buildSectionContent(tintRow fyne.CanvasObject) fyne.CanvasObject {
+	legendLbl := widget.NewLabel("Positive: follow, sub, cheer, gift, super chat, raid, like, streak · Actionable: redeem, held · Moderation: delete, ban, clear")
+	legendLbl.Wrapping = fyne.TextWrapWord
+	return NewSubgroupBox(container.NewVBox(
+		tintRow,
+		g.eventColorsByPlatform,
+		container.NewThemeOverride(legendLbl, &mutedTextTheme{}),
+		g.globalEvColorsBox,
+		g.platEvColorsBox,
+	))
+}
+
+func (g *eventColorPickerGroup) syncEventColorMode(cfg *config.Config) {
+	if g == nil || g.eventColorsByPlatform == nil {
+		return
+	}
+	if !g.eventColorsByPlatform.Checked {
+		g.globalEvColorsBox.Show()
+		g.platEvColorsBox.Hide()
+		return
+	}
+	g.globalEvColorsBox.Hide()
+	g.platEvColorsBox.Show()
+	enabledCount := 0
+	for _, p := range eventColorPlatformOrder {
+		grp := g.platEvGroups[p.key]
+		if grp == nil {
+			continue
+		}
+		enabled := true
+		if cfg != nil {
+			pCfg, ok := cfg.Platforms[p.key]
+			enabled = ok && pCfg.Enabled
+		}
+		if enabled {
+			grp.Show()
+			enabledCount++
+		} else {
+			grp.Hide()
+		}
+	}
+	if cfg != nil && enabledCount == 0 {
+		g.platEvEmptyHint.Show()
+	} else {
+		g.platEvEmptyHint.Hide()
+	}
+	g.platEvColorsBox.Refresh()
+}
+
+func (g *eventColorPickerGroup) applyState(st ws.ChatTTSOverlayStyle, cfg *config.Config) {
+	g.eventColorsByPlatform.SetChecked(st.EventColorsByPlatform)
+	g.evColorPositive.SetColorHex(st.EventColorPositive)
+	g.evColorActionable.SetColorHex(st.EventColorActionable)
+	g.evColorMod.SetColorHex(st.EventColorMod)
+	for _, p := range eventColorPlatformOrder {
+		fields := g.platEvFields[p.key]
+		if fields == nil {
+			continue
+		}
+		cols := st.EffectivePlatformEventColors(p.key)
+		fields.positive.SetColorHex(cols.Positive)
+		fields.actionable.SetColorHex(cols.Actionable)
+		fields.mod.SetColorHex(cols.Mod)
+	}
+	g.syncEventColorMode(cfg)
+}
+
+func (g *eventColorPickerGroup) writeState(st *ws.ChatTTSOverlayStyle) {
+	st.EventColorsByPlatform = g.eventColorsByPlatform.Checked
+	st.EventColorPositive = g.evColorPositive.ColorHex()
+	st.EventColorActionable = g.evColorActionable.ColorHex()
+	st.EventColorMod = g.evColorMod.ColorHex()
+	platMap := make(map[string]ws.PlatformEventColors, len(eventColorPlatformOrder))
+	for _, p := range eventColorPlatformOrder {
+		fields := g.platEvFields[p.key]
+		if fields == nil {
+			continue
+		}
+		platMap[p.key] = ws.PlatformEventColors{
+			Positive:   fields.positive.ColorHex(),
+			Actionable: fields.actionable.ColorHex(),
+			Mod:        fields.mod.ColorHex(),
+		}
+	}
+	st.PlatformEventColors = platMap
+}
+
 func newOverlayFoldingSection(title string, detail fyne.CanvasObject, onRelayout func()) *fyne.Container {
 	expanded := false
 	detailWrap := container.NewVBox(detail)
@@ -79,18 +255,10 @@ type chatTTSStyleEditor struct {
 	platBgYouTube      *overlayColorField
 	platBgKick         *overlayColorField
 	platBgTikTok       *overlayColorField
-	eventTypeColors    *widget.Check
-	eventTintSlider    *widget.Slider
-	eventTintLbl       *widget.Label
-	evColorFollow      *overlayColorField
-	evColorSub         *overlayColorField
-	evColorCheer       *overlayColorField
-	evColorSuperChat   *overlayColorField
-	evColorRaid        *overlayColorField
-	evColorRedemption  *overlayColorField
-	evColorStreak      *overlayColorField
-	evColorLike        *overlayColorField
-	evColorMod         *overlayColorField
+	eventTypeColors  *widget.Check
+	eventTintSlider  *widget.Slider
+	eventTintLbl     *widget.Label
+	*eventColorPickerGroup
 	showStatusIcon     *widget.Check
 	showOriginalTrans  *widget.Check
 	chatOverrideCheck  *widget.Check
@@ -271,16 +439,27 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 	e.platBgKick = newOverlayColorField(win, "Kick Background", "#102418", false, 100, onChanged)
 	e.platBgTikTok = newOverlayColorField(win, "TikTok Background", "#11222d", false, 100, onChanged)
 
+	relayout := func() {
+		if e.chatBody != nil {
+			e.chatBody.Refresh()
+		}
+		if e.settings != nil {
+			e.settings.refreshOverlayLayout()
+		}
+	}
 	e.eventTintSlider, e.eventTintLbl = makeSliderRow(0, 45, 18, "%", onChanged)
-	e.evColorFollow = newOverlayColorField(win, "Follow / Share", "#f43f5e", false, 100, onChanged)
-	e.evColorSub = newOverlayColorField(win, "Sub / Gift Sub / Member", "#8b5cf6", false, 100, onChanged)
-	e.evColorCheer = newOverlayColorField(win, "Cheer / Bits / Gift", "#f59e0b", false, 100, onChanged)
-	e.evColorSuperChat = newOverlayColorField(win, "Super Chat / Charity", "#10b981", false, 100, onChanged)
-	e.evColorRaid = newOverlayColorField(win, "Raid / Announcement", "#38bdf8", false, 100, onChanged)
-	e.evColorRedemption = newOverlayColorField(win, "Redemption", "#14b8a6", false, 100, onChanged)
-	e.evColorStreak = newOverlayColorField(win, "Watch Streak", "#f97316", false, 100, onChanged)
-	e.evColorLike = newOverlayColorField(win, "Like", "#fe2c55", false, 100, onChanged)
-	e.evColorMod = newOverlayColorField(win, "Moderation / Held", "#ef4444", false, 100, onChanged)
+	e.eventColorPickerGroup = newEventColorPickerGroup(
+		win,
+		func() bool { return e.syncing },
+		func() *config.Config {
+			if e.settings != nil {
+				return e.settings.currentConfig()
+			}
+			return nil
+		},
+		relayout,
+		onChanged,
+	)
 
 	e.chatBgColor = newOverlayColorField(win, "Message Background", "#0f172a", true, 86, onChanged)
 	e.chatPaidBgColor = newOverlayColorField(win, "Paid / Alert Background", "#1e293b", true, 94, onChanged)
@@ -336,29 +515,19 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 		),
 	))
 
-	relayout := func() {
-		if e.settings != nil {
-			e.settings.refreshOverlayLayout()
-		}
-	}
 	platBgSection := newOverlayFoldingSection("Platform Row Backgrounds", NewSubgroupBox(container.NewVBox(
 		e.platBgTwitch.Row(),
 		e.platBgYouTube.Row(),
 		e.platBgKick.Row(),
 		e.platBgTikTok.Row(),
 	)), relayout)
-	eventColorsSection := newOverlayFoldingSection("Event Type Colors", NewSubgroupBox(container.NewVBox(
-		NewFormRow(210, "Row Tint Intensity:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.eventTintLbl), e.eventTintSlider)),
-		e.evColorFollow.Row(),
-		e.evColorSub.Row(),
-		e.evColorCheer.Row(),
-		e.evColorSuperChat.Row(),
-		e.evColorRaid.Row(),
-		e.evColorRedemption.Row(),
-		e.evColorStreak.Row(),
-		e.evColorLike.Row(),
-		e.evColorMod.Row(),
-	)), relayout)
+	eventColorsSection := newOverlayFoldingSection(
+		"Event Type Colors",
+		e.buildSectionContent(
+			NewFormRow(210, "Row Tint Intensity:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, e.eventTintLbl), e.eventTintSlider)),
+		),
+		relayout,
+	)
 
 	chatItems := make([]fyne.CanvasObject, 0, 10)
 	if settings != nil {
@@ -549,15 +718,11 @@ func (e *chatTTSStyleEditor) applyState(st ws.ChatTTSOverlayStyle) {
 	e.eventTintSlider.Value = st.EventTintOpacity
 	e.eventTintSlider.Refresh()
 	e.eventTintLbl.SetText(fmt.Sprintf("%d%%", int(math.Round(st.EventTintOpacity))))
-	e.evColorFollow.SetColorHex(st.EventColorFollow)
-	e.evColorSub.SetColorHex(st.EventColorSub)
-	e.evColorCheer.SetColorHex(st.EventColorCheer)
-	e.evColorSuperChat.SetColorHex(st.EventColorSuperChat)
-	e.evColorRaid.SetColorHex(st.EventColorRaid)
-	e.evColorRedemption.SetColorHex(st.EventColorRedemption)
-	e.evColorStreak.SetColorHex(st.EventColorStreak)
-	e.evColorLike.SetColorHex(st.EventColorLike)
-	e.evColorMod.SetColorHex(st.EventColorMod)
+	var cfg *config.Config
+	if e.settings != nil {
+		cfg = e.settings.currentConfig()
+	}
+	e.eventColorPickerGroup.applyState(st, cfg)
 	e.showStatusIcon.SetChecked(st.ShowStatusIcon)
 	e.showOriginalTrans.SetChecked(st.ShowOriginalTrans)
 	e.showVoicePill.SetChecked(st.ShowVoicePill)
@@ -657,7 +822,7 @@ func (e *chatTTSStyleEditor) readState() ws.ChatTTSOverlayStyle {
 			CardRadius:      math.Round(e.ttsCardRadiusSld.Value),
 		}
 	}
-	return ws.ChatTTSOverlayStyle{
+	st := ws.ChatTTSOverlayStyle{
 		BgColor:            e.bgColor.ColorHex(),
 		BgOpacity:          float64(e.bgColor.Opacity()),
 		PaidBgColor:        e.paidBgColor.ColorHex(),
@@ -668,26 +833,17 @@ func (e *chatTTSStyleEditor) readState() ws.ChatTTSOverlayStyle {
 		TransColor:         e.transColor.ColorHex(),
 		ShowPlatformTag:    badgeMode != "off",
 		PlatformBadgeMode:  badgeMode,
-		ShowUserAvatars:      e.showUserAvatars.Checked,
-		UseUserNameColors:    e.useUserNameColors.Checked,
-		PlatformNameColors:   e.platformNameColors.Checked,
-		PlatformRowColors:    e.platformRowColors.Checked,
-		PlatformBgTwitch:     e.platBgTwitch.ColorHex(),
-		PlatformBgYouTube:    e.platBgYouTube.ColorHex(),
-		PlatformBgKick:       e.platBgKick.ColorHex(),
-		PlatformBgTikTok:     e.platBgTikTok.ColorHex(),
-		EventTypeColors:      e.eventTypeColors.Checked,
-		EventTintOpacity:     math.Round(e.eventTintSlider.Value),
-		EventColorFollow:     e.evColorFollow.ColorHex(),
-		EventColorSub:        e.evColorSub.ColorHex(),
-		EventColorCheer:      e.evColorCheer.ColorHex(),
-		EventColorSuperChat:  e.evColorSuperChat.ColorHex(),
-		EventColorRaid:       e.evColorRaid.ColorHex(),
-		EventColorRedemption: e.evColorRedemption.ColorHex(),
-		EventColorStreak:     e.evColorStreak.ColorHex(),
-		EventColorLike:       e.evColorLike.ColorHex(),
-		EventColorMod:        e.evColorMod.ColorHex(),
-		ShowStatusIcon:       e.showStatusIcon.Checked,
+		ShowUserAvatars:    e.showUserAvatars.Checked,
+		UseUserNameColors:  e.useUserNameColors.Checked,
+		PlatformNameColors: e.platformNameColors.Checked,
+		PlatformRowColors:  e.platformRowColors.Checked,
+		PlatformBgTwitch:   e.platBgTwitch.ColorHex(),
+		PlatformBgYouTube:  e.platBgYouTube.ColorHex(),
+		PlatformBgKick:     e.platBgKick.ColorHex(),
+		PlatformBgTikTok:   e.platBgTikTok.ColorHex(),
+		EventTypeColors:    e.eventTypeColors.Checked,
+		EventTintOpacity:   math.Round(e.eventTintSlider.Value),
+		ShowStatusIcon:     e.showStatusIcon.Checked,
 		ShowOriginalTrans:  e.showOriginalTrans.Checked,
 		ShowVoicePill:      e.showVoicePill.Checked,
 		ShowCardBorders:    e.showCardBorders.Checked,
@@ -696,6 +852,8 @@ func (e *chatTTSStyleEditor) readState() ws.ChatTTSOverlayStyle {
 		ChatOverride:       chatOv,
 		TTSOverride:        ttsOv,
 	}
+	e.writeState(&st)
+	return st
 }
 
 func (e *chatTTSStyleEditor) resetToDefault() {

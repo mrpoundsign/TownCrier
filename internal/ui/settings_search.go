@@ -1269,7 +1269,7 @@ func settingsSearchAliases(section, subsection, setting string) string {
 	addIf("user avatars", "user icons profile picture avatar pfp chat overlay logs")
 	addIf("chatter's platform name color", "user chat color username color twitch kick")
 	addIf("color message background by platform", "platform row background color twitch youtube kick tiktok chat overlay logs")
-	addIf("colorize by event type", "event colors follow sub cheer super chat raid redemption streak like moderation logs")
+	addIf("colorize by event type", "event colors per-platform positive actionable follow sub cheer super chat raid redemption streak like moderation logs")
 	addIf("log appearance", "colorize logs log colors avatars badges platform background event type")
 	addIf("stream deck", "elgato poundcontrol plugin integration")
 	addIf("poundcontrol", "watch wear os stream deck integration")

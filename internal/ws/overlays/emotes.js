@@ -259,7 +259,8 @@
     switch (String(kind || '').trim().toLowerCase()) {
       case 'follow':
       case 'share':
-        return 'follow';
+      case 'like':
+      case 'watch_streak':
       case 'sub':
       case 'resub':
       case 'gift_sub':
@@ -268,27 +269,20 @@
       case 'sub_upgrade':
       case 'membership':
       case 'gift_membership':
-        return 'sub';
       case 'cheer':
       case 'bits_powerup':
       case 'bits_badge_tier':
       case 'gift':
-        return 'cheer';
       case 'super_chat':
       case 'superchat':
       case 'super_sticker':
       case 'supersticker':
       case 'charity_donation':
-        return 'superchat';
       case 'raid':
-      case 'announcement':
-        return 'raid';
+        return 'positive';
       case 'redemption':
-        return 'redemption';
-      case 'watch_streak':
-        return 'streak';
-      case 'like':
-        return 'like';
+      case 'held_for_review':
+        return 'actionable';
       case 'moderation':
         return 'moderation';
       default:
@@ -304,9 +298,9 @@
       cls += ' plat-' + plat;
     }
     const out = String(entry.outcome || '').trim().toLowerCase();
-    const evCat = (out === 'held_for_review' || out === 'moderation_event')
-      ? 'moderation'
-      : eventCategory(entry.kind);
+    const evCat = out === 'held_for_review'
+      ? 'actionable'
+      : (out === 'moderation_event' ? 'moderation' : eventCategory(entry.kind));
     if (evCat) {
       cls += ' ev-' + evCat;
     }

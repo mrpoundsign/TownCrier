@@ -833,6 +833,12 @@ func (v *SettingsView) SyncPlatformTabVisibility() {
 	v.syncChatTranslationCardsVisibility()
 	v.syncVoiceSubtitlesPageVisibility()
 	v.syncLogsPageVisibility()
+	if v.overlayChatTTSEd != nil {
+		v.overlayChatTTSEd.syncEventColorMode(cfg)
+	}
+	if v.logsView != nil && v.logsView.logStyleEd != nil {
+		v.logsView.logStyleEd.syncEventColorMode(cfg)
+	}
 	v.refreshWSStatusLabel()
 	v.refreshAudioSourceStrips()
 

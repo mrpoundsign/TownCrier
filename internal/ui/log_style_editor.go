@@ -42,19 +42,11 @@ type logStyleEditor struct {
 	platBgKick    *overlayColorField
 	platBgTikTok  *overlayColorField
 
-	eventTintSlider   *widget.Slider
-	eventTintLbl      *widget.Label
-	evColorFollow     *overlayColorField
-	evColorSub        *overlayColorField
-	evColorCheer      *overlayColorField
-	evColorSuperChat  *overlayColorField
-	evColorRaid       *overlayColorField
-	evColorRedemption *overlayColorField
-	evColorStreak     *overlayColorField
-	evColorLike       *overlayColorField
-	evColorMod        *overlayColorField
+	eventTintSlider *widget.Slider
+	eventTintLbl    *widget.Label
+	*eventColorPickerGroup
 
-	mu        sync.Mutex
+	mu sync.Mutex
 	saveTimer *time.Timer
 	closed    bool
 	syncing   bool
@@ -125,22 +117,6 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 	ed.platBgKick = newOverlayColorField(win, "Kick Background", "#102418", false, 100, onChanged)
 	ed.platBgTikTok = newOverlayColorField(win, "TikTok Background", "#11222d", false, 100, onChanged)
 
-	ed.eventTintSlider, ed.eventTintLbl = makeSliderRow(0, 45, 18, "%")
-	ed.evColorFollow = newOverlayColorField(win, "Follow / Share", "#f43f5e", false, 100, onChanged)
-	ed.evColorSub = newOverlayColorField(win, "Sub / Gift Sub / Member", "#8b5cf6", false, 100, onChanged)
-	ed.evColorCheer = newOverlayColorField(win, "Cheer / Bits / Gift", "#f59e0b", false, 100, onChanged)
-	ed.evColorSuperChat = newOverlayColorField(win, "Super Chat / Charity", "#10b981", false, 100, onChanged)
-	ed.evColorRaid = newOverlayColorField(win, "Raid / Announcement", "#38bdf8", false, 100, onChanged)
-	ed.evColorRedemption = newOverlayColorField(win, "Redemption", "#14b8a6", false, 100, onChanged)
-	ed.evColorStreak = newOverlayColorField(win, "Watch Streak", "#f97316", false, 100, onChanged)
-	ed.evColorLike = newOverlayColorField(win, "Like", "#fe2c55", false, 100, onChanged)
-	ed.evColorMod = newOverlayColorField(win, "Moderation / Held", "#ef4444", false, 100, onChanged)
-
-	resetBtn := widget.NewButtonWithIcon("Reset Log Colors to Default", theme.ViewRefreshIcon(), func() {
-		ed.resetToDefault()
-	})
-	resetBtn.Importance = widget.LowImportance
-
 	relayout := func() {
 		if ed.customBox != nil {
 			ed.customBox.Refresh()
@@ -149,6 +125,25 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 			ed.card.Refresh()
 		}
 	}
+
+	ed.eventTintSlider, ed.eventTintLbl = makeSliderRow(0, 45, 18, "%")
+	ed.eventColorPickerGroup = newEventColorPickerGroup(
+		win,
+		func() bool { return ed.syncing },
+		func() *config.Config {
+			if ed.view != nil && ed.view.session != nil {
+				return ed.view.session.Config()
+			}
+			return nil
+		},
+		relayout,
+		onChanged,
+	)
+
+	resetBtn := widget.NewButtonWithIcon("Reset Log Colors to Default", theme.ViewRefreshIcon(), func() {
+		ed.resetToDefault()
+	})
+	resetBtn.Importance = widget.LowImportance
 
 	elementsBox := NewSubgroupBox(container.NewVBox(
 		NewFormRow(150, "Platform Badge:", wrapSelectMinWidth(ed.platformBadgeMode, platformBadgeModeLabels...)),
@@ -176,18 +171,13 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 		ed.platBgTikTok.Row(),
 	)), relayout)
 
-	eventColorsSection := newOverlayFoldingSection("Event Type Colors", NewSubgroupBox(container.NewVBox(
-		NewFormRow(210, "Row Tint Intensity:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, ed.eventTintLbl), ed.eventTintSlider)),
-		ed.evColorFollow.Row(),
-		ed.evColorSub.Row(),
-		ed.evColorCheer.Row(),
-		ed.evColorSuperChat.Row(),
-		ed.evColorRaid.Row(),
-		ed.evColorRedemption.Row(),
-		ed.evColorStreak.Row(),
-		ed.evColorLike.Row(),
-		ed.evColorMod.Row(),
-	)), relayout)
+	eventColorsSection := newOverlayFoldingSection(
+		"Event Type Colors",
+		ed.buildSectionContent(
+			NewFormRow(210, "Row Tint Intensity:", container.NewBorder(nil, nil, nil, container.New(&fixedWidthLayout{width: 48}, ed.eventTintLbl), ed.eventTintSlider)),
+		),
+		relayout,
+	)
 
 	ed.customBox = container.NewVBox(
 		NewSubsectionHeader("Elements & Badges"),
@@ -307,15 +297,11 @@ func (e *logStyleEditor) applyState(st ws.ChatTTSOverlayStyle) {
 	e.eventTintSlider.Refresh()
 	e.eventTintLbl.SetText(fmt.Sprintf("%d%%", int(math.Round(st.EventTintOpacity))))
 
-	e.evColorFollow.SetColorHex(st.EventColorFollow)
-	e.evColorSub.SetColorHex(st.EventColorSub)
-	e.evColorCheer.SetColorHex(st.EventColorCheer)
-	e.evColorSuperChat.SetColorHex(st.EventColorSuperChat)
-	e.evColorRaid.SetColorHex(st.EventColorRaid)
-	e.evColorRedemption.SetColorHex(st.EventColorRedemption)
-	e.evColorStreak.SetColorHex(st.EventColorStreak)
-	e.evColorLike.SetColorHex(st.EventColorLike)
-	e.evColorMod.SetColorHex(st.EventColorMod)
+	var cfg *config.Config
+	if e.view != nil && e.view.session != nil {
+		cfg = e.view.session.Config()
+	}
+	e.eventColorPickerGroup.applyState(st, cfg)
 }
 
 func (e *logStyleEditor) readState() ws.ChatTTSOverlayStyle {
@@ -344,15 +330,7 @@ func (e *logStyleEditor) readState() ws.ChatTTSOverlayStyle {
 	st.PlatformBgTikTok = e.platBgTikTok.ColorHex()
 
 	st.EventTintOpacity = math.Round(e.eventTintSlider.Value)
-	st.EventColorFollow = e.evColorFollow.ColorHex()
-	st.EventColorSub = e.evColorSub.ColorHex()
-	st.EventColorCheer = e.evColorCheer.ColorHex()
-	st.EventColorSuperChat = e.evColorSuperChat.ColorHex()
-	st.EventColorRaid = e.evColorRaid.ColorHex()
-	st.EventColorRedemption = e.evColorRedemption.ColorHex()
-	st.EventColorStreak = e.evColorStreak.ColorHex()
-	st.EventColorLike = e.evColorLike.ColorHex()
-	st.EventColorMod = e.evColorMod.ColorHex()
+	e.writeState(&st)
 	return st
 }
 

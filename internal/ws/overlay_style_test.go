@@ -282,28 +282,40 @@ func TestGlobalThemeOverridesAndSubtitlesInheritance(t *testing.T) {
 }
 
 func TestChatOverlayPlatformBackgroundsAndEventColors(t *testing.T) {
-	// Category mapping covers all stream event kinds cleanly
+	// Category mapping covers all stream event kinds cleanly across 3 categories
 	require.Equal(t, "", EventColorCategory("message"))
 	require.Equal(t, "", EventColorCategory(""))
-	require.Equal(t, "follow", EventColorCategory("follow"))
-	require.Equal(t, "follow", EventColorCategory("share"))
-	require.Equal(t, "sub", EventColorCategory("sub"))
-	require.Equal(t, "sub", EventColorCategory("gift_sub"))
-	require.Equal(t, "sub", EventColorCategory("giftsub"))
-	require.Equal(t, "sub", EventColorCategory("gift_membership"))
-	require.Equal(t, "cheer", EventColorCategory("cheer"))
-	require.Equal(t, "cheer", EventColorCategory("gift"))
-	require.Equal(t, "superchat", EventColorCategory("super_chat"))
-	require.Equal(t, "superchat", EventColorCategory("charity_donation"))
-	require.Equal(t, "raid", EventColorCategory("raid"))
-	require.Equal(t, "raid", EventColorCategory("announcement"))
-	require.Equal(t, "redemption", EventColorCategory("redemption"))
-	require.Equal(t, "streak", EventColorCategory("watch_streak"))
-	require.Equal(t, "like", EventColorCategory("like"))
+	require.Equal(t, "", EventColorCategory("announcement"))
+	require.Equal(t, "positive", EventColorCategory("follow"))
+	require.Equal(t, "positive", EventColorCategory("share"))
+	require.Equal(t, "positive", EventColorCategory("sub"))
+	require.Equal(t, "positive", EventColorCategory("gift_sub"))
+	require.Equal(t, "positive", EventColorCategory("giftsub"))
+	require.Equal(t, "positive", EventColorCategory("gift_membership"))
+	require.Equal(t, "positive", EventColorCategory("cheer"))
+	require.Equal(t, "positive", EventColorCategory("gift"))
+	require.Equal(t, "positive", EventColorCategory("super_chat"))
+	require.Equal(t, "positive", EventColorCategory("charity_donation"))
+	require.Equal(t, "positive", EventColorCategory("raid"))
+	require.Equal(t, "positive", EventColorCategory("watch_streak"))
+	require.Equal(t, "positive", EventColorCategory("like"))
+	require.Equal(t, "actionable", EventColorCategory("redemption"))
+	require.Equal(t, "actionable", EventColorCategory("held_for_review"))
 	require.Equal(t, "moderation", EventColorCategory("moderation"))
 
 	require.Equal(t, "#0f172a", BlendHexColors("#0f172a", "#38bdf8", 0))
 	require.Equal(t, "#38bdf8", BlendHexColors("#0f172a", "#38bdf8", 100))
+	require.Equal(t, "#38bdf800", BlendHexColors("#0f172a", "#38bdf800", 100))
+	require.Equal(t, "#0f172a80", BlendHexColors("#0f172a80", "#38bdf8", 0))
+
+	// #rrggbbaa colors survive parse/normalize and multiply into rgba() output.
+	alphaSt := ParseChatTTSOverlayStyle(`{"eventColorPositive":"#34d39980","bgColor":"#0f172a40","platformBgTwitch":"#1c1433zz"}`)
+	require.Equal(t, "#34d39980", alphaSt.EventColorPositive)
+	require.Equal(t, "#0f172a40", alphaSt.BgColor)
+	require.Equal(t, "#1c1433", alphaSt.PlatformBgTwitch)
+	require.Equal(t, "rgba(15, 23, 42, 0.50)", hexToRGBA("#0f172a80", 100))
+	require.Equal(t, "rgba(15, 23, 42, 0.25)", hexToRGBA("#0f172a80", 50))
+	require.Equal(t, "rgba(15, 23, 42, 0.86)", hexToRGBA("#0f172a", 86))
 
 	// Legacy JSON without eventTypeColors/eventTintOpacity preserves new defaults (true, 18, platformRowColors=false)
 	legacy := ParseChatTTSOverlayStyle(`{"bgColor":"#101828"}`)
@@ -311,7 +323,9 @@ func TestChatOverlayPlatformBackgroundsAndEventColors(t *testing.T) {
 	require.Equal(t, 18.0, legacy.EventTintOpacity)
 	require.False(t, legacy.PlatformRowColors)
 	require.Equal(t, "#1c1433", legacy.PlatformBgTwitch)
-	require.Equal(t, "#f43f5e", legacy.EventColorFollow)
+	require.Equal(t, "#34d399", legacy.EventColorPositive)
+	require.Equal(t, "#f59e0b", legacy.EventColorActionable)
+	require.Equal(t, "#ef4444", legacy.EventColorMod)
 
 	// Explicit false / 0 values are honored
 	disabled := ParseChatTTSOverlayStyle(`{"eventTypeColors":false,"eventTintOpacity":0,"platformRowColors":true,"platformBgTwitch":"#221144"}`)
@@ -322,23 +336,70 @@ func TestChatOverlayPlatformBackgroundsAndEventColors(t *testing.T) {
 
 	disabledCSS := disabled.GenerateCSS()
 	require.Contains(t, disabledCSS, ".msg.plat-twitch { background: rgba(34, 17, 68, 0.86) !important; }")
-	require.NotContains(t, disabledCSS, ".msg.ev-follow")
+	require.NotContains(t, disabledCSS, ".msg.ev-positive")
 
-	// Platform backgrounds + event type colors cascade order + border-less stripe preservation
+	// Platform backgrounds + event type colors cascade order + border-less stripe preservation + combined plat+ev blend
 	both := ParseChatTTSOverlayStyle(`{
 		"platformRowColors":true,
 		"eventTypeColors":true,
 		"eventTintOpacity":25,
 		"showCardBorders":false,
-		"eventColorFollow":"#ff0044"
+		"eventColorPositive":"#ff0044"
 	}`)
 	bothCSS := both.GenerateCSS()
 	platIdx := strings.Index(bothCSS, ".msg.plat-twitch")
 	noBorderIdx := strings.Index(bothCSS, "border-color: transparent !important; box-shadow: none !important;")
-	evIdx := strings.Index(bothCSS, ".msg.ev-follow")
+	evIdx := strings.Index(bothCSS, ".msg.ev-positive")
+	platEvIdx := strings.Index(bothCSS, ".msg.plat-twitch.ev-positive")
 	require.Greater(t, platIdx, -1)
 	require.Greater(t, noBorderIdx, -1)
 	require.Greater(t, evIdx, platIdx, "event rules must follow platform background rules")
 	require.Greater(t, evIdx, noBorderIdx, "event left accent stripe must follow borderless reset rule")
+	require.Greater(t, platEvIdx, evIdx, "combined platform+event tint rule must follow base event rule")
 	require.Contains(t, bothCSS, "border-left: 3px solid #ff0044 !important;")
+	require.Contains(t, bothCSS, ".msg.plat-twitch.ev-positive { background: rgba(")
+
+	// Per-platform event colors override global event accents when eventColorsByPlatform is true,
+	// falling back per-field to global colors and preserving global mode when disabled.
+	byPlat := ParseChatTTSOverlayStyle(`{
+		"eventTypeColors":true,
+		"eventColorsByPlatform":true,
+		"eventTintOpacity":25,
+		"eventColorPositive":"#34d399",
+		"platformEventColors":{
+			"twitch":{"positive":"#9146ff"},
+			"youtube":{"actionable":"#ff000080"},
+			"unknown":{"positive":"#123456"}
+		}
+	}`)
+	require.True(t, byPlat.EventColorsByPlatform)
+	_, hasUnknown := byPlat.PlatformEventColors["unknown"]
+	require.False(t, hasUnknown)
+
+	posTw, ok := byPlat.EventAccentForPlatform("twitch", "follow")
+	require.True(t, ok)
+	require.Equal(t, "#9146ff", posTw)
+
+	posYt, ok := byPlat.EventAccentForPlatform("youtube", "follow")
+	require.True(t, ok)
+	require.Equal(t, "#34d399", posYt)
+
+	actYt, ok := byPlat.EventAccentForPlatform("youtube", "redemption")
+	require.True(t, ok)
+	require.Equal(t, "#ff000080", actYt)
+
+	byPlatCSS := byPlat.GenerateCSS()
+	require.Contains(t, byPlatCSS, ".msg.plat-twitch.ev-positive { background: rgba(")
+	require.Contains(t, byPlatCSS, "border-left: 3px solid #9146ff !important;")
+	require.Contains(t, byPlatCSS, "border-left: 3px solid #ff000080 !important;")
+
+	byPlat.PlatformRowColors = true
+	byPlat.PlatformBgTwitch = "#221144"
+	byPlatWithBgCSS := byPlat.GenerateCSS()
+	require.Contains(t, byPlatWithBgCSS, ".msg.plat-twitch.ev-positive { background: rgba(62, 30, 115, 0.94) !important;")
+
+	byPlat.EventColorsByPlatform = false
+	globalTw, ok := byPlat.EventAccentForPlatform("twitch", "follow")
+	require.True(t, ok)
+	require.Equal(t, "#34d399", globalTw)
 }

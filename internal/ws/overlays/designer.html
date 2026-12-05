@@ -1000,15 +1000,30 @@
       <summary style="cursor:pointer;font-size:0.84rem;color:var(--ui-muted);user-select:none;">Event Type Colors</summary>
       <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
         <div class="field-row"><label for="eventTintOpacity">Row Tint Intensity</label><input type="range" id="eventTintOpacity" min="0" max="45" value="18"></div>
-        <div class="field-row"><label for="eventColorFollow">Follow / Share</label><input type="color" id="eventColorFollow" value="#f43f5e"></div>
-        <div class="field-row"><label for="eventColorSub">Sub / Gift Sub / Member</label><input type="color" id="eventColorSub" value="#8b5cf6"></div>
-        <div class="field-row"><label for="eventColorCheer">Cheer / Bits / Gift</label><input type="color" id="eventColorCheer" value="#f59e0b"></div>
-        <div class="field-row"><label for="eventColorSuperChat">Super Chat / Charity</label><input type="color" id="eventColorSuperChat" value="#10b981"></div>
-        <div class="field-row"><label for="eventColorRaid">Raid / Announcement</label><input type="color" id="eventColorRaid" value="#38bdf8"></div>
-        <div class="field-row"><label for="eventColorRedemption">Redemption</label><input type="color" id="eventColorRedemption" value="#14b8a6"></div>
-        <div class="field-row"><label for="eventColorStreak">Watch Streak</label><input type="color" id="eventColorStreak" value="#f97316"></div>
-        <div class="field-row"><label for="eventColorLike">Like</label><input type="color" id="eventColorLike" value="#fe2c55"></div>
-        <div class="field-row"><label for="eventColorMod">Moderation / Held</label><input type="color" id="eventColorMod" value="#ef4444"></div>
+        <div class="field-row"><label><input type="checkbox" id="eventColorsByPlatform"> Per-Platform Event Colors</label></div>
+        <div id="globalEventColorsWrap" style="display:flex;flex-direction:column;gap:8px;">
+          <div class="field-row"><label for="eventColorPositive">Positive (Follow / Sub / Gift / Raid)</label><input type="color" id="eventColorPositive" value="#34d399"></div>
+          <div class="field-row"><label for="eventColorActionable">Actionable (Redeem / Held)</label><input type="color" id="eventColorActionable" value="#f59e0b"></div>
+          <div class="field-row"><label for="eventColorMod">Moderation (Delete / Ban / Clear)</label><input type="color" id="eventColorMod" value="#ef4444"></div>
+        </div>
+        <div id="platEventColorsWrap" style="display:none;flex-direction:column;gap:8px;">
+          <div style="font-size:0.8rem;font-weight:700;color:var(--ui-text);">Twitch</div>
+          <div class="field-row"><label for="evPlat_twitch_positive">Positive</label><input type="color" id="evPlat_twitch_positive" value="#34d399"></div>
+          <div class="field-row"><label for="evPlat_twitch_actionable">Actionable</label><input type="color" id="evPlat_twitch_actionable" value="#f59e0b"></div>
+          <div class="field-row"><label for="evPlat_twitch_mod">Moderation</label><input type="color" id="evPlat_twitch_mod" value="#ef4444"></div>
+          <div style="font-size:0.8rem;font-weight:700;color:var(--ui-text);margin-top:4px;">YouTube</div>
+          <div class="field-row"><label for="evPlat_youtube_positive">Positive</label><input type="color" id="evPlat_youtube_positive" value="#34d399"></div>
+          <div class="field-row"><label for="evPlat_youtube_actionable">Actionable</label><input type="color" id="evPlat_youtube_actionable" value="#f59e0b"></div>
+          <div class="field-row"><label for="evPlat_youtube_mod">Moderation</label><input type="color" id="evPlat_youtube_mod" value="#ef4444"></div>
+          <div style="font-size:0.8rem;font-weight:700;color:var(--ui-text);margin-top:4px;">Kick</div>
+          <div class="field-row"><label for="evPlat_kick_positive">Positive</label><input type="color" id="evPlat_kick_positive" value="#34d399"></div>
+          <div class="field-row"><label for="evPlat_kick_actionable">Actionable</label><input type="color" id="evPlat_kick_actionable" value="#f59e0b"></div>
+          <div class="field-row"><label for="evPlat_kick_mod">Moderation</label><input type="color" id="evPlat_kick_mod" value="#ef4444"></div>
+          <div style="font-size:0.8rem;font-weight:700;color:var(--ui-text);margin-top:4px;">TikTok</div>
+          <div class="field-row"><label for="evPlat_tiktok_positive">Positive</label><input type="color" id="evPlat_tiktok_positive" value="#34d399"></div>
+          <div class="field-row"><label for="evPlat_tiktok_actionable">Actionable</label><input type="color" id="evPlat_tiktok_actionable" value="#f59e0b"></div>
+          <div class="field-row"><label for="evPlat_tiktok_mod">Moderation</label><input type="color" id="evPlat_tiktok_mod" value="#ef4444"></div>
+        </div>
       </div>
     </details>
     <div class="field-row">
@@ -1274,7 +1289,7 @@
             <span class="text">Hello friends, this stream is amazing today! <img class="emote" alt=":star:" title=":star:" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6' fill='%2338BDF8'/%3E%3C/svg%3E"></span>
             <span class="trans">🌐 ¡Hola amigos, este directo está increíble hoy! <img class="emote" alt=":star:" title=":star:" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6' fill='%2338BDF8'/%3E%3C/svg%3E"></span>
           </div>
-          <div class="msg paid plat-kick ev-raid">
+          <div class="msg paid plat-kick ev-positive">
             <span class="status">⏳</span>
             <span class="plat-icon kick" data-plat-icon="kick"></span>
             <span class="plat kick">kick</span>
@@ -1290,7 +1305,7 @@
             <span class="user tiktok">SoraLive:</span>
             <span class="text">Dropping by from TikTok Live — loving the vibe!</span>
           </div>
-          <div class="msg like plat-tiktok ev-like">
+          <div class="msg like plat-tiktok ev-positive">
             <span class="status">❤️</span>
             <span class="plat-icon tiktok" data-plat-icon="tiktok"></span>
             <span class="plat tiktok">tiktok</span>
@@ -1398,15 +1413,11 @@
     platformBgTikTok: '#11222d',
     eventTypeColors: true,
     eventTintOpacity: 18,
-    eventColorFollow: '#f43f5e',
-    eventColorSub: '#8b5cf6',
-    eventColorCheer: '#f59e0b',
-    eventColorSuperChat: '#10b981',
-    eventColorRaid: '#38bdf8',
-    eventColorRedemption: '#14b8a6',
-    eventColorStreak: '#f97316',
-    eventColorLike: '#fe2c55',
+    eventColorPositive: '#34d399',
+    eventColorActionable: '#f59e0b',
     eventColorMod: '#ef4444',
+    eventColorsByPlatform: false,
+    platformEventColors: {},
     showStatusIcon: true,
     showOriginalTrans: true,
     showVoicePill: true,
@@ -1460,9 +1471,21 @@
   const longSampleText = 'This is a much longer live caption example to test wrapping, alignment, strict box containment, and upward or downward overflow behavior inside your widget bounds without losing the latest words!';
 
   const els = {};
+  const platEvKeys = ['twitch', 'youtube', 'kick', 'tiktok'];
+  const platEvCats = ['positive', 'actionable', 'mod'];
+  const platEvEls = {};
   Object.keys(defaults).forEach(function(k) {
-    els[k] = document.getElementById(k);
+    const el = document.getElementById(k);
+    if (el) els[k] = el;
   });
+  platEvKeys.forEach(function(p) {
+    platEvEls[p] = {};
+    platEvCats.forEach(function(c) {
+      platEvEls[p][c] = document.getElementById('evPlat_' + p + '_' + c);
+    });
+  });
+  const globalEventColorsWrap = document.getElementById('globalEventColorsWrap');
+  const platEventColorsWrap = document.getElementById('platEventColorsWrap');
   if (window.TownCrierOverlay) {
     document.querySelectorAll('[data-plat-icon]').forEach(function(node) {
       node.innerHTML = window.TownCrierOverlay.platformSVG(node.getAttribute('data-plat-icon'));
@@ -1886,22 +1909,49 @@
     }
   }
 
+  function hexAlphaByte(clean) {
+    if (clean.length !== 8) return 255;
+    const a = parseInt(clean.substring(6, 8), 16);
+    return Number.isNaN(a) ? 255 : a;
+  }
+
+  // Native <input type="color"> only accepts #rrggbb, so any #rrggbbaa alpha suffix is stashed on the
+  // element and re-appended on read to avoid silently dropping transparency set in the desktop app.
+  function setColorInputValue(el, val) {
+    const raw = (typeof val === 'string') ? val.trim() : '';
+    const m = /^#?([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$/.exec(raw);
+    if (!m) {
+      el.dataset.alphaSuffix = '';
+      el.value = val;
+      return;
+    }
+    el.dataset.alphaSuffix = (m[2] && m[2].toLowerCase() !== 'ff') ? m[2].toLowerCase() : '';
+    el.value = '#' + m[1].toLowerCase();
+  }
+
+  function readColorInputValue(el) {
+    return el.value + (el.dataset.alphaSuffix || '');
+  }
+
   function blendHexColors(baseHex, accentHex, accentPct) {
     const c1 = (baseHex || '#0f172a').replace('#', '');
     const c2 = (accentHex || '#38bdf8').replace('#', '');
     const r1 = parseInt(c1.substring(0, 2), 16) || 15;
     const g1 = parseInt(c1.substring(2, 4), 16) || 23;
     const b1 = parseInt(c1.substring(4, 6), 16) || 42;
+    const a1 = hexAlphaByte(c1);
     const r2 = parseInt(c2.substring(0, 2), 16);
     const g2 = parseInt(c2.substring(2, 4), 16);
     const b2 = parseInt(c2.substring(4, 6), 16);
+    const a2 = hexAlphaByte(c2);
     if (Number.isNaN(r2) || Number.isNaN(g2) || Number.isNaN(b2)) return baseHex;
     const t = Math.max(0, Math.min(100, Number(accentPct) || 0)) / 100;
     const rr = Math.round(r1 * (1 - t) + r2 * t);
     const rg = Math.round(g1 * (1 - t) + g2 * t);
     const rb = Math.round(b1 * (1 - t) + b2 * t);
+    const ra = Math.round(a1 * (1 - t) + a2 * t);
     const toHex = function(n) { return Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0'); };
-    return '#' + toHex(rr) + toHex(rg) + toHex(rb);
+    return '#' + toHex(rr) + toHex(rg) + toHex(rb) + (ra >= 255 ? '' : toHex(ra));
   }
 
   function hexToRgba(hex, alphaPct) {
@@ -1909,7 +1959,7 @@
     const r = parseInt(clean.substring(0, 2), 16) || 15;
     const g = parseInt(clean.substring(2, 4), 16) || 23;
     const b = parseInt(clean.substring(4, 6), 16) || 42;
-    const a = (Math.max(0, Math.min(100, Number(alphaPct))) / 100).toFixed(2);
+    const a = ((Math.max(0, Math.min(100, Number(alphaPct))) / 100) * (hexAlphaByte(clean) / 255)).toFixed(2);
     return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + a + ')';
   }
 
@@ -3188,7 +3238,7 @@
 
   function readState() {
     const mode = (els.platformBadgeMode && els.platformBadgeMode.value) || 'tag';
-    return {
+    const out = {
       bgColor: els.bgColor.value,
       bgOpacity: Number(els.bgOpacity.value),
       paidBgColor: els.paidBgColor.value,
@@ -3209,15 +3259,11 @@
       platformBgTikTok: els.platformBgTikTok.value,
       eventTypeColors: els.eventTypeColors.checked,
       eventTintOpacity: Number(els.eventTintOpacity.value),
-      eventColorFollow: els.eventColorFollow.value,
-      eventColorSub: els.eventColorSub.value,
-      eventColorCheer: els.eventColorCheer.value,
-      eventColorSuperChat: els.eventColorSuperChat.value,
-      eventColorRaid: els.eventColorRaid.value,
-      eventColorRedemption: els.eventColorRedemption.value,
-      eventColorStreak: els.eventColorStreak.value,
-      eventColorLike: els.eventColorLike.value,
+      eventColorPositive: els.eventColorPositive.value,
+      eventColorActionable: els.eventColorActionable.value,
       eventColorMod: els.eventColorMod.value,
+      eventColorsByPlatform: !!(els.eventColorsByPlatform && els.eventColorsByPlatform.checked),
+      platformEventColors: {},
       showStatusIcon: els.showStatusIcon.checked,
       showOriginalTrans: els.showOriginalTrans.checked,
       showVoicePill: els.showVoicePill.checked,
@@ -3225,6 +3271,24 @@
       fontScale: Number(els.fontScale.value),
       cardRadius: Number(els.cardRadius.value)
     };
+    Object.keys(out).forEach(function(k) {
+      if (els[k] && els[k].type === 'color') out[k] = readColorInputValue(els[k]);
+    });
+    platEvKeys.forEach(function(p) {
+      const pEls = platEvEls[p];
+      if (!pEls) return;
+      out.platformEventColors[p] = {
+        positive: pEls.positive ? readColorInputValue(pEls.positive) : out.eventColorPositive,
+        actionable: pEls.actionable ? readColorInputValue(pEls.actionable) : out.eventColorActionable,
+        mod: pEls.mod ? readColorInputValue(pEls.mod) : out.eventColorMod
+      };
+    });
+    return out;
+  }
+
+  function syncEventColorModeUI(byPlat) {
+    if (globalEventColorsWrap) globalEventColorsWrap.style.display = byPlat ? 'none' : 'flex';
+    if (platEventColorsWrap) platEventColorsWrap.style.display = byPlat ? 'flex' : 'none';
   }
 
   function applyStateToControls(st) {
@@ -3233,12 +3297,25 @@
       merged.platformBadgeMode = (st && st.showPlatformTag === false) ? 'off' : 'tag';
     }
     Object.keys(defaults).forEach(function(k) {
+      if (!els[k]) return;
       if (typeof defaults[k] === 'boolean') {
         els[k].checked = !!merged[k];
+      } else if (els[k].type === 'color') {
+        setColorInputValue(els[k], merged[k]);
       } else {
         els[k].value = merged[k];
       }
     });
+    const rawPlatEv = (st && st.platformEventColors) || {};
+    platEvKeys.forEach(function(p) {
+      const pEls = platEvEls[p];
+      const pCols = rawPlatEv[p] || {};
+      if (!pEls) return;
+      if (pEls.positive) setColorInputValue(pEls.positive, pCols.positive || merged.eventColorPositive);
+      if (pEls.actionable) setColorInputValue(pEls.actionable, pCols.actionable || merged.eventColorActionable);
+      if (pEls.mod) setColorInputValue(pEls.mod, pCols.mod || merged.eventColorMod);
+    });
+    syncEventColorModeUI(!!merged.eventColorsByPlatform);
   }
 
   function generateCSS(st, scopeSelector) {
@@ -3308,13 +3385,13 @@
     if (Number(st.paidBgOpacity) <= 0) {
       lines.push(pfx + '.msg.paid { backdrop-filter: none !important; }');
     }
+    const platBgs = {
+      twitch: st.platformBgTwitch,
+      youtube: st.platformBgYouTube,
+      kick: st.platformBgKick,
+      tiktok: st.platformBgTikTok
+    };
     if (st.platformRowColors) {
-      const platBgs = {
-        twitch: st.platformBgTwitch,
-        youtube: st.platformBgYouTube,
-        kick: st.platformBgKick,
-        tiktok: st.platformBgTikTok
-      };
       Object.keys(platBgs).forEach(function(p) {
         if (platBgs[p]) {
           lines.push(pfx + '.msg.plat-' + p + ' { background: ' + hexToRgba(platBgs[p], st.bgOpacity) + ' !important; }');
@@ -3324,16 +3401,12 @@
     if (st.eventTypeColors) {
       const eventAlpha = Number(st.paidBgOpacity) > 0 ? Number(st.paidBgOpacity) : Number(st.bgOpacity);
       const evAccents = {
-        follow: st.eventColorFollow,
-        sub: st.eventColorSub,
-        cheer: st.eventColorCheer,
-        superchat: st.eventColorSuperChat,
-        raid: st.eventColorRaid,
-        redemption: st.eventColorRedemption,
-        streak: st.eventColorStreak,
-        like: st.eventColorLike,
+        positive: st.eventColorPositive,
+        actionable: st.eventColorActionable,
         moderation: st.eventColorMod
       };
+      const rawPlatEv = st.platformEventColors || {};
+      const byPlat = !!st.eventColorsByPlatform;
       Object.keys(evAccents).forEach(function(cat) {
         const accentHex = evAccents[cat];
         if (!accentHex) return;
@@ -3344,13 +3417,32 @@
         } else {
           lines.push(pfx + '.msg.ev-' + cat + ' { background: ' + bgRGBA + ' !important; border-left: 3px solid ' + accentHex + ' !important; }');
         }
+        if (st.platformRowColors || byPlat) {
+          const evFieldKey = (cat === 'moderation') ? 'mod' : cat;
+          Object.keys(platBgs).forEach(function(p) {
+            const baseBg = (st.platformRowColors && platBgs[p]) ? platBgs[p] : st.bgColor;
+            const pCols = rawPlatEv[p] || {};
+            const platAccent = (byPlat && pCols[evFieldKey]) ? pCols[evFieldKey] : accentHex;
+            const platBlended = blendHexColors(baseBg, platAccent, st.eventTintOpacity);
+            const platBgRGBA = hexToRgba(platBlended, eventAlpha);
+            if (byPlat) {
+              if (st.showCardBorders) {
+                lines.push(pfx + '.msg.plat-' + p + '.ev-' + cat + ' { background: ' + platBgRGBA + ' !important; border-color: ' + hexToRgba(platAccent, 75) + ' !important; border-left: 3px solid ' + platAccent + ' !important; }');
+              } else {
+                lines.push(pfx + '.msg.plat-' + p + '.ev-' + cat + ' { background: ' + platBgRGBA + ' !important; border-left: 3px solid ' + platAccent + ' !important; }');
+              }
+            } else if (st.platformRowColors && platBgs[p]) {
+              lines.push(pfx + '.msg.plat-' + p + '.ev-' + cat + ' { background: ' + platBgRGBA + ' !important; }');
+            }
+          });
+        }
       });
     }
     return lines.join('\n');
   }
 
   function readSubState() {
-    return {
+    const out = {
       subBgColor: subEls.subBgColor.value,
       subBgOpacity: Number(subEls.subBgOpacity.value),
       subBorderColor: subEls.subBorderColor.value,
@@ -3377,6 +3469,10 @@
       subOverflowDir: subEls.subOverflowDir.value,
       subEdgeFade: subEls.subEdgeFade ? !!subEls.subEdgeFade.checked : true
     };
+    Object.keys(out).forEach(function(k) {
+      if (subEls[k] && subEls[k].type === 'color') out[k] = readColorInputValue(subEls[k]);
+    });
+    return out;
   }
 
   function applySubStateToControls(st) {
@@ -3388,6 +3484,8 @@
       if (!subEls[k]) return;
       if (typeof subDefaults[k] === 'boolean') {
         subEls[k].checked = !!merged[k];
+      } else if (subEls[k].type === 'color') {
+        setColorInputValue(subEls[k], merged[k]);
       } else {
         subEls[k].value = merged[k];
       }
@@ -3582,8 +3680,24 @@
   }
 
   Object.keys(els).forEach(function(k) {
-    els[k].addEventListener('input', function() { syncChatTTSFromControls(true); });
-    els[k].addEventListener('change', function() { syncChatTTSFromControls(true); });
+    if (!els[k]) return;
+    els[k].addEventListener('input', function() {
+      if (k === 'eventColorsByPlatform') syncEventColorModeUI(!!els[k].checked);
+      syncChatTTSFromControls(true);
+    });
+    els[k].addEventListener('change', function() {
+      if (k === 'eventColorsByPlatform') syncEventColorModeUI(!!els[k].checked);
+      syncChatTTSFromControls(true);
+    });
+  });
+  platEvKeys.forEach(function(p) {
+    const pEls = platEvEls[p];
+    if (!pEls) return;
+    platEvCats.forEach(function(c) {
+      if (!pEls[c]) return;
+      pEls[c].addEventListener('input', function() { syncChatTTSFromControls(true); });
+      pEls[c].addEventListener('change', function() { syncChatTTSFromControls(true); });
+    });
   });
 
   Object.keys(subEls).forEach(function(k) {

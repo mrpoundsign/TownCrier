@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"image/color"
+	"math"
 	"strconv"
 	"strings"
 
@@ -14,29 +15,45 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
+// parseHexColor parses #rrggbb (opaque) or #rrggbbaa into a color.NRGBA.
 func parseHexColor(hex string) (color.NRGBA, bool) {
 	clean := strings.TrimPrefix(strings.TrimSpace(hex), "#")
-	if len(clean) != 6 {
+	if len(clean) != 6 && len(clean) != 8 {
 		return color.NRGBA{}, false
 	}
 	v, err := strconv.ParseUint(clean, 16, 32)
 	if err != nil {
 		return color.NRGBA{}, false
 	}
+	if len(clean) == 6 {
+		v = v<<8 | 0xFF
+	}
 	return color.NRGBA{
-		R: uint8((v >> 16) & 0xFF),
-		G: uint8((v >> 8) & 0xFF),
-		B: uint8(v & 0xFF),
-		A: 0xFF,
+		R: uint8((v >> 24) & 0xFF),
+		G: uint8((v >> 16) & 0xFF),
+		B: uint8((v >> 8) & 0xFF),
+		A: uint8(v & 0xFF),
 	}, true
 }
 
+// formatHexColor renders #rrggbb for opaque colors and #rrggbbaa when the color carries transparency.
 func formatHexColor(c color.Color) string {
 	if c == nil {
 		return "#000000"
 	}
 	n := color.NRGBAModel.Convert(c).(color.NRGBA)
-	return fmt.Sprintf("#%02x%02x%02x", n.R, n.G, n.B)
+	if n.A == 0xFF {
+		return fmt.Sprintf("#%02x%02x%02x", n.R, n.G, n.B)
+	}
+	return fmt.Sprintf("#%02x%02x%02x%02x", n.R, n.G, n.B, n.A)
+}
+
+func opacityPctToAlpha(pct int) uint8 {
+	return uint8(max(0, min(255, int(math.Round(float64(pct)*255/100)))))
+}
+
+func alphaToOpacityPct(a uint8) int {
+	return max(0, min(100, int(math.Round(float64(a)*100/255))))
 }
 
 type colorSwatchButton struct {
@@ -177,11 +194,14 @@ func newOverlayColorField(win fyne.Window, label, initialHex string, withOpacity
 		if !ok {
 			curCol, _ = parseHexColor(f.defaultHex)
 		}
+		if f.withOpacity {
+			curCol.A = opacityPctToAlpha(f.opacity)
+		}
 		picker := dialog.NewColorPicker(f.label, "Select color", func(picked color.Color) {
 			if picked == nil {
 				return
 			}
-			f.SetColorHex(formatHexColor(picked))
+			f.applyPicked(color.NRGBAModel.Convert(picked).(color.NRGBA))
 			if f.onChange != nil {
 				f.onChange()
 			}
@@ -192,7 +212,11 @@ func newOverlayColorField(win fyne.Window, label, initialHex string, withOpacity
 	})
 
 	f.hexEntry = NewScrollPassEntry()
-	f.hexEntry.SetPlaceHolder("#rrggbb")
+	if withOpacity {
+		f.hexEntry.SetPlaceHolder("#rrggbb")
+	} else {
+		f.hexEntry.SetPlaceHolder("#rrggbbaa")
+	}
 	f.hexEntry.SetText(f.colorHex)
 	f.hexEntry.OnChanged = func(txt string) {
 		if f.syncing {
@@ -202,8 +226,13 @@ func newOverlayColorField(win fyne.Window, label, initialHex string, withOpacity
 		if !ok {
 			return
 		}
-		norm := formatHexColor(parsed)
-		f.colorHex = norm
+		if f.withOpacity {
+			if hasHexAlpha(txt) {
+				f.SetOpacity(alphaToOpacityPct(parsed.A))
+			}
+			parsed.A = 0xFF
+		}
+		f.colorHex = formatHexColor(parsed)
 		f.swatch.SetFill(parsed)
 		if f.onChange != nil {
 			f.onChange()
@@ -215,14 +244,16 @@ func newOverlayColorField(win fyne.Window, label, initialHex string, withOpacity
 			f.SetColorHex(f.colorHex)
 			return
 		}
-		norm := formatHexColor(parsed)
-		f.SetColorHex(norm)
+		if f.withOpacity && !hasHexAlpha(txt) {
+			parsed.A = opacityPctToAlpha(f.opacity)
+		}
+		f.applyPicked(parsed)
 		if f.onChange != nil {
 			f.onChange()
 		}
 	}
 
-	hexBox := container.New(&fixedWidthLayout{width: 88}, f.hexEntry)
+	hexBox := container.New(&fixedWidthLayout{width: 104}, f.hexEntry)
 	leftPart := container.NewHBox(container.NewCenter(f.swatch), hexBox)
 
 	var control fyne.CanvasObject = leftPart
@@ -250,10 +281,27 @@ func newOverlayColorField(win fyne.Window, label, initialHex string, withOpacity
 	return f
 }
 
+// applyPicked stores a picked RGBA color. Fields with a dedicated opacity slider route the alpha
+// channel to that slider and keep their hex opaque; other fields persist alpha as #rrggbbaa.
+func (f *overlayColorField) applyPicked(c color.NRGBA) {
+	if f.withOpacity {
+		f.SetOpacity(alphaToOpacityPct(c.A))
+		c.A = 0xFF
+	}
+	f.SetColorHex(formatHexColor(c))
+}
+
+func hasHexAlpha(txt string) bool {
+	return len(strings.TrimPrefix(strings.TrimSpace(txt), "#")) == 8
+}
+
 func (f *overlayColorField) SetColorHex(hex string) {
 	parsed, ok := parseHexColor(hex)
 	if !ok {
 		parsed, _ = parseHexColor(f.defaultHex)
+	}
+	if f.withOpacity {
+		parsed.A = 0xFF
 	}
 	norm := formatHexColor(parsed)
 	f.syncing = true

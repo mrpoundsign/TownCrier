@@ -412,37 +412,45 @@ func relativeLuminance(c color.NRGBA) float64 {
 	return 0.2126*srgbChannelLinear(c.R) + 0.7152*srgbChannelLinear(c.G) + 0.0722*srgbChannelLinear(c.B)
 }
 
-// blendNRGBA linearly blends alpha (0..1) of accent over base, returning an opaque color.NRGBA.
+// blendNRGBA linearly blends alpha (0..1) of accent over base across all RGBA channels.
+// Opaque inputs always produce an opaque result.
 func blendNRGBA(base, accent color.NRGBA, alpha float64) color.NRGBA {
 	if alpha <= 0 {
-		base.A = 0xFF
 		return base
 	}
 	if alpha >= 1 {
-		accent.A = 0xFF
 		return accent
 	}
+	lerp := func(x, y uint8) uint8 {
+		return uint8(max(0, min(255, int(math.Round(float64(x)*(1-alpha)+float64(y)*alpha)))))
+	}
 	return color.NRGBA{
-		R: uint8(max(0, min(255, int(math.Round(float64(base.R)*(1-alpha)+float64(accent.R)*alpha))))),
-		G: uint8(max(0, min(255, int(math.Round(float64(base.G)*(1-alpha)+float64(accent.G)*alpha))))),
-		B: uint8(max(0, min(255, int(math.Round(float64(base.B)*(1-alpha)+float64(accent.B)*alpha))))),
-		A: 0xFF,
+		R: lerp(base.R, accent.R),
+		G: lerp(base.G, accent.G),
+		B: lerp(base.B, accent.B),
+		A: lerp(base.A, accent.A),
 	}
 }
 
 // ensureReadableOnDark lifts overly dark colors toward Chrome White so usernames and pill text stay legible on Obsidian Slate.
+// The input's alpha channel is preserved.
 func ensureReadableOnDark(c color.NRGBA) color.NRGBA {
+	alpha := c.A
 	c.A = 0xFF
 	if relativeLuminance(c) >= 0.22 {
+		c.A = alpha
 		return c
 	}
 	for step := 1; step <= 12; step++ {
 		lifted := blendNRGBA(c, colorChromeWhite, float64(step)/12.0)
 		if relativeLuminance(lifted) >= 0.22 {
+			lifted.A = alpha
 			return lifted
 		}
 	}
-	return colorChromeWhite
+	out := colorChromeWhite
+	out.A = alpha
+	return out
 }
 
 // timeMutedTheme renders secondary metadata timestamps quietly behind usernames and messages.
