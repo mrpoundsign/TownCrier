@@ -710,6 +710,7 @@ func (mw *MainWindow) initViews() {
 
 	mw.settingsTab.SetPlatformTabs(mw.twitchTab, mw.youtubeTab, mw.tiktokTab, mw.kickTab)
 	mw.botTab = NewBotTabView(mw.Window, mw.Session, mw.SetStatus)
+	mw.botTab.SetTooltipShower(mw.showTooltipForObject)
 	mw.botTab.SetOnConfigChanged(func() {
 		if mw.settingsTab != nil {
 			mw.settingsTab.SyncFromConfig()

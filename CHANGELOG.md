@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **Voice Command Trigger Expansion with Hover Match Preview (`pkg/phrase`, `pkg/translate`, `internal/bot`, `internal/ui`) (#179)**:
+  - Added shared parenthesized choice-group expansion (`pkg/phrase.Expand`, extracted from `translate.ExpandIgnorePhrase` with identical semantics and caps): `(activate, switch to) desktop` now matches either phrase in `contains` / `phonetic` / `exact` voice modes (`regex` keeps raw regex semantics).
+  - Added a syntax placeholder and live "Expands to N phrases" preview in the Whisper Voice Command dialog, `(N phrases)` badges on multi-phrase rows, and hover tooltips listing every expanded match (reusing the MainWindow tooltip layer).
+  - Extended expansion to the global wake word (`octo, (hey, ok) buddy`): top-level commas still separate aliases while each alias supports choice groups; enlarged the Whisper Voice Command dialog to 520x420.
 - **Streamer.bot Numeric `GlobalSet` (`122`) & Host ChatRD Bridge (`internal/compat/streamerbot`, `internal/app`)**:
   - Mapped numeric Streamer.bot `Core.Globals.GlobalSet` (`type: 122`) sub-actions in the `.sb` importer with `destination` (`0` = global, `1` = user) and `persisted` (`global_persistent` vs. `global_ephemeral`) scope detection plus readable `Set Global Variable (<name>)` step labels, and removed internal `(Part 4c)` tags from C# preview notes.
   - Added host `PlatformAction` handlers for Twitch `automod_resolve` (`ResolveAutoModMessage`), `oauth_credentials` (`TwitchOAuthToken` / `TwitchClientId`), and YouTube `monitored_broadcasts` (`ActiveStreams` JSON snapshot).

@@ -12,6 +12,7 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/phrase"
 )
 
 type cooldownTracker struct {
@@ -264,14 +265,14 @@ func userAuthorizedForCommand(cmd config.BotCommandDef, ev *chat.Event, store *S
 
 func matchVoicePhrase(vc config.BotVoiceCommandDef, transcript string) (bool, string) {
 	trimmed := strings.TrimSpace(transcript)
-	phrase := strings.TrimSpace(vc.Phrase)
-	if trimmed == "" || phrase == "" {
+	phraseText := strings.TrimSpace(vc.Phrase)
+	if trimmed == "" || phraseText == "" {
 		return false, ""
 	}
 	mode := strings.ToLower(strings.TrimSpace(vc.MatchMode))
-	switch mode {
-	case "regex":
-		expr := phrase
+	if mode == "regex" {
+		// Regex mode keeps the raw phrase: parens and commas are regex syntax, not choice groups.
+		expr := phraseText
 		if !strings.HasPrefix(expr, "(?i)") {
 			expr = "(?i)" + expr
 		}
@@ -282,11 +283,24 @@ func matchVoicePhrase(vc config.BotVoiceCommandDef, transcript string) (bool, st
 		if re.MatchString(trimmed) {
 			return true, trimmed
 		}
+		return false, ""
+	}
+	// All other modes expand "(a, b)" choice groups and match any expansion.
+	for _, candidate := range phrase.Expand(phraseText) {
+		if ok, matched := matchVoicePhraseCandidate(candidate, trimmed, mode); ok {
+			return true, matched
+		}
+	}
+	return false, ""
+}
+
+func matchVoicePhraseCandidate(candidate, trimmed, mode string) (bool, string) {
+	switch mode {
 	case "exact":
 		normTranscript := NormalizeVoiceText(trimmed)
-		normPhrase := NormalizeVoiceText(phrase)
+		normPhrase := NormalizeVoiceText(candidate)
 		if normPhrase == "" {
-			if strings.EqualFold(trimmed, phrase) {
+			if strings.EqualFold(trimmed, candidate) {
 				return true, trimmed
 			}
 			return false, ""
@@ -296,9 +310,9 @@ func matchVoicePhrase(vc config.BotVoiceCommandDef, transcript string) (bool, st
 		}
 	case "phonetic":
 		spoken := voiceTokens(trimmed)
-		target := voiceTokens(phrase)
+		target := voiceTokens(candidate)
 		if len(target) == 0 {
-			if strings.Contains(strings.ToLower(trimmed), strings.ToLower(phrase)) {
+			if strings.Contains(strings.ToLower(trimmed), strings.ToLower(candidate)) {
 				return true, trimmed
 			}
 			return false, ""
@@ -308,9 +322,9 @@ func matchVoicePhrase(vc config.BotVoiceCommandDef, transcript string) (bool, st
 		}
 	default: // "contains"
 		spoken := voiceTokens(trimmed)
-		target := voiceTokens(phrase)
+		target := voiceTokens(candidate)
 		if len(target) == 0 {
-			if strings.Contains(strings.ToLower(trimmed), strings.ToLower(phrase)) {
+			if strings.Contains(strings.ToLower(trimmed), strings.ToLower(candidate)) {
 				return true, trimmed
 			}
 			return false, ""

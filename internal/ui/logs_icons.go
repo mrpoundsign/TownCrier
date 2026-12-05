@@ -750,6 +750,19 @@ func (v *LogsView) newHoverMutedStatus(text string, textCol color.Color, tooltip
 	return w
 }
 
+// newHoverText renders plain text that reports hover to onHover for tooltip display.
+func newHoverText(text string, textCol color.Color, size float32, tooltip string, onHover func(obj fyne.CanvasObject, tip string, hovered bool)) *hoverStatusPillWidget {
+	lbl := canvas.NewText(text, textCol)
+	lbl.TextSize = size
+	w := &hoverStatusPillWidget{
+		pill:    lbl,
+		tooltip: tooltip,
+		onHover: onHover,
+	}
+	w.ExtendBaseWidget(w)
+	return w
+}
+
 func (w *hoverStatusPillWidget) CreateRenderer() fyne.WidgetRenderer {
 	return widget.NewSimpleRenderer(w.pill)
 }

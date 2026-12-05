@@ -933,7 +933,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	v.vsSilenceSelect.SetSelected(formatSilenceOption(vs.MinSilenceMs))
 
 	v.vdWakeWordEntry = NewScrollPassEntry()
-	v.vdWakeWordEntry.SetPlaceHolder("Optional (comma-separated, e.g. octothorpe, hey octo)")
+	v.vdWakeWordEntry.SetPlaceHolder("Optional (comma-separated, e.g. octothorpe, hey octo, (hey, ok) buddy)")
 	v.vdWakeWordEntry.SetText(cfg.VoiceDetection.WakeWord)
 	applyWakeWord := func(word string) {
 		clean := strings.TrimSpace(word)

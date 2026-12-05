@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/mrpoundsign/TownCrier/pkg/phrase"
 )
 
 // VoiceCommandMatch describes how a configured BotVoiceCommandDef evaluated against a transcript.
@@ -259,14 +261,17 @@ func stripWakeWord(transcript, wakeWord string) (matched bool, remainder string)
 	if len(spoken) == 0 {
 		return false, ""
 	}
-	for alias := range strings.SplitSeq(wakeWord, ",") {
-		target := voiceTokens(alias)
-		if len(target) == 0 {
-			continue
-		}
-		for i := range spoken {
-			if consumed, ok := matchTokensPhoneticAt(spoken, i, target); ok {
-				return true, strings.Join(spoken[i+consumed:], " ")
+	// Top-level commas separate aliases; each alias supports "(a, b)" choice groups.
+	for _, alias := range phrase.SplitTopLevel(wakeWord, ',') {
+		for _, trigger := range phrase.Expand(alias) {
+			target := voiceTokens(trigger)
+			if len(target) == 0 {
+				continue
+			}
+			for i := range spoken {
+				if consumed, ok := matchTokensPhoneticAt(spoken, i, target); ok {
+					return true, strings.Join(spoken[i+consumed:], " ")
+				}
 			}
 		}
 	}

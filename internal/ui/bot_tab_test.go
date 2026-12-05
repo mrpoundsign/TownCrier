@@ -116,6 +116,69 @@ func TestBotTabViewBuildTestRunAndOBSSecret(t *testing.T) {
 	require.Equal(t, "supersecret", pw)
 }
 
+func TestVoicePhraseMatchTip(t *testing.T) {
+	require.Equal(t, "", voicePhraseMatchTip(nil))
+	require.Equal(t, `Matches 1 phrase: "say hello"`, voicePhraseMatchTip([]string{"say hello"}))
+	require.Equal(t,
+		`Matches 2 phrases: "activate desktop", "switch to desktop"`,
+		voicePhraseMatchTip([]string{"activate desktop", "switch to desktop"}))
+
+	many := []string{"p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"}
+	tip := voicePhraseMatchTip(many)
+	require.Equal(t, `Matches 9 phrases: "p0", "p1", "p2", "p3", "p4", "p5", ...plus 3 more`, tip)
+	require.NotContains(t, tip, "\n")
+}
+
+func TestBotTabVoiceRowShowsExpansionBadgeAndHoverTip(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-1", Name: "Wave", Enabled: true},
+	}
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-1", Name: "Wave Cmd", Enabled: true, Phrase: "(activate, switch to) desktop", MatchMode: "contains", ActionID: "act-1"},
+		{ID: "vc-2", Name: "Plain Cmd", Enabled: true, Phrase: "say hello", MatchMode: "contains", ActionID: "act-1"},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("Bot Voice Expansion Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+
+	var badgeTexts []string
+	var hoverTips []string
+	var walk func(obj fyne.CanvasObject)
+	walk = func(obj fyne.CanvasObject) {
+		if obj == nil {
+			return
+		}
+		switch x := obj.(type) {
+		case *canvas.Text:
+			badgeTexts = append(badgeTexts, x.Text)
+		case *hoverStatusPillWidget:
+			hoverTips = append(hoverTips, x.tooltip)
+			walk(x.pill)
+		case *fyne.Container:
+			for _, child := range x.Objects {
+				walk(child)
+			}
+		}
+	}
+	walk(view.voiceCmdsBox)
+
+	require.Contains(t, badgeTexts, "(2 phrases)")
+	require.NotContains(t, badgeTexts, "(1 phrases)")
+	require.Contains(t, hoverTips, `Matches 2 phrases: "activate desktop", "switch to desktop"`)
+	require.Contains(t, hoverTips, `Matches 1 phrase: "say hello"`)
+}
+
 func TestBotTabViewVoiceCommandAutoEnablesAndRespectsMasterToggle(t *testing.T) {
 	fyneApp := test.NewApp()
 	defer fyneApp.Quit()
@@ -2586,7 +2649,6 @@ func TestBotTabViewStackedCardLayoutRefreshesWithoutWindowResize(t *testing.T) {
 	require.Greater(t, expandedVarsY, initialVarsY)
 }
 
-
 func findWidgetsInTree(root fyne.CanvasObject, visit func(fyne.CanvasObject)) {
 	var walk func(fyne.CanvasObject)
 	walk = func(obj fyne.CanvasObject) {
@@ -3235,12 +3297,12 @@ func TestBotPlatformActionEditorMultiPlatformAndScopeWarning(t *testing.T) {
 	var kickEd *botPlatformActionEditor
 	fyne.DoAndWait(func() {
 		kickEd = newBotPlatformActionEditor(win, config.BotSubActionDef{
-			ID:              "sa-kick",
-			Kind:            "platform_action",
-			Platform:        "kick",
-			Operation:       "toggle_reward",
-			RewardID:        "Hydrate",
-			Mode:            "enable",
+			ID:        "sa-kick",
+			Kind:      "platform_action",
+			Platform:  "kick",
+			Operation: "toggle_reward",
+			RewardID:  "Hydrate",
+			Mode:      "enable",
 		}, nil, nil, missingFn)
 	})
 	var kickOut config.BotSubActionDef
@@ -3266,4 +3328,3 @@ func TestBotPlatformActionEditorMultiPlatformAndScopeWarning(t *testing.T) {
 	require.Equal(t, "ad_break", kickAdOut.Operation)
 	require.Equal(t, 90, kickAdOut.DurationSeconds)
 }
-

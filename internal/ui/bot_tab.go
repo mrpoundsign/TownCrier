@@ -26,6 +26,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/phrase"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
@@ -61,8 +62,8 @@ type BotTabView struct {
 	groupsBox            *fyne.Container
 	queuesVarsPanel      *sectionedPanel
 	queuesTabItem        *container.TabItem
-	queuesTabActive    atomic.Bool
-	varsRefreshPending atomic.Bool
+	queuesTabActive      atomic.Bool
+	varsRefreshPending   atomic.Bool
 
 	voiceWakeWordEntry     *ScrollPassEntry
 	voiceWakeWindowSelect  *widget.Select
@@ -75,15 +76,16 @@ type BotTabView struct {
 	voiceTestResultLbl     *widget.Label
 	voiceTranscriptMu      sync.Mutex
 	voiceTranscriptHistory []bot.VoiceTranscriptEvent
+	showTooltip            func(obj fyne.CanvasObject, tip string, hovered bool)
 
 	selectedActionID     string
 	expandedActions      map[string]bool
 	expandedIfSteps      map[string]bool
 	expandedActionGroups map[string]bool
-	varEditMu             sync.Mutex
-	expandedVars          map[string]bool
-	dirtyVarKeys          map[string]bool
-	testRunWg             sync.WaitGroup
+	varEditMu            sync.Mutex
+	expandedVars         map[string]bool
+	dirtyVarKeys         map[string]bool
+	testRunWg            sync.WaitGroup
 
 	// OBS tab controls exposed for tests and programmatic updates.
 	obsEnabledCheck  *widget.Check
@@ -130,20 +132,20 @@ type BotTabView struct {
 
 	pluginStatusUnsub func()
 	initializing      bool
-	confirmActionFn func(title, message, confirmLabel string, onConfirm func())
+	confirmActionFn   func(title, message, confirmLabel string, onConfirm func())
 }
 
 // NewBotTabView creates a BotTabView bound to session.
 func NewBotTabView(w fyne.Window, sess *app.Session, onStatus func(string)) *BotTabView {
 	return &BotTabView{
-		window:                w,
-		session:               sess,
-		onStatus:              onStatus,
+		window:               w,
+		session:              sess,
+		onStatus:             onStatus,
 		expandedActions:      make(map[string]bool),
 		expandedIfSteps:      make(map[string]bool),
 		expandedActionGroups: make(map[string]bool),
-		expandedVars:          make(map[string]bool),
-		dirtyVarKeys:          make(map[string]bool),
+		expandedVars:         make(map[string]bool),
+		dirtyVarKeys:         make(map[string]bool),
 	}
 }
 
@@ -166,6 +168,11 @@ func (v *BotTabView) SetStatusHandler(fn func(string)) {
 // SetOnConfigChanged registers a callback invoked when BotTabView mutates config (e.g. auto-enabling Voice Detection).
 func (v *BotTabView) SetOnConfigChanged(fn func()) {
 	v.onConfigChanged = fn
+}
+
+// SetTooltipShower registers the hover-tooltip presenter (MainWindow reuses its window-level tooltip layer).
+func (v *BotTabView) SetTooltipShower(fn func(obj fyne.CanvasObject, tip string, hovered bool)) {
+	v.showTooltip = fn
 }
 
 func (v *BotTabView) reportStatus(msg string) {
@@ -747,7 +754,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 
 	cfg := v.currentConfig()
 	v.voiceWakeWordEntry = NewScrollPassEntry()
-	v.voiceWakeWordEntry.SetPlaceHolder("Optional, comma-separated (e.g. octothorpe, hey octo) — 2–3+ syllables work best")
+	v.voiceWakeWordEntry.SetPlaceHolder("Optional, comma-separated (e.g. octothorpe, hey octo, (hey, ok) buddy) — 2–3+ syllables work best")
 	v.voiceWakeWordEntry.SetText(cfg.VoiceDetection.WakeWord)
 
 	saveWakeSettings := func(word string, windowSec int) {
@@ -3129,7 +3136,38 @@ func formatTimerDuration(sec int) string {
 	return fmt.Sprintf("%ds", sec)
 }
 
+// voicePhraseMatchTip renders the single-line hover text listing the phrases a voice command matches.
+// The MainWindow tooltip renders through canvas.Text, which cannot display newlines or bullets,
+// so this stays plain ASCII on one line.
+func voicePhraseMatchTip(expanded []string) string {
+	if len(expanded) == 0 {
+		return ""
+	}
+	const maxTipPhrases = 6
+	limit := min(len(expanded), maxTipPhrases)
+	quoted := make([]string, limit)
+	for i := range limit {
+		quoted[i] = fmt.Sprintf("%q", expanded[i])
+	}
+	suffix := ""
+	if len(expanded) > limit {
+		suffix = fmt.Sprintf(", ...plus %d more", len(expanded)-limit)
+	}
+	name := "phrases"
+	if len(expanded) == 1 {
+		name = "phrase"
+	}
+	return fmt.Sprintf("Matches %d %s: %s%s", len(expanded), name, strings.Join(quoted, ", "), suffix)
+}
+
+func (v *BotTabView) hideTooltip() {
+	if v.showTooltip != nil {
+		v.showTooltip(nil, "", false)
+	}
+}
+
 func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
+	v.hideTooltip()
 	if v.timerMinGapEntry != nil {
 		wantText := strconv.Itoa(b.TimerMinGapSeconds)
 		curTrimmed := strings.TrimSpace(v.timerMinGapEntry.Text)
@@ -3309,13 +3347,16 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 			})
 			delBtn.Importance = widget.MediumImportance
 
-			phraseLbl := canvas.NewText(fmt.Sprintf("%q", item.Phrase), colorSkySoft)
-			phraseLbl.TextSize = 13
+			expanded := phrase.Expand(item.Phrase)
+			phraseLbl := newHoverText(fmt.Sprintf("%q", item.Phrase), colorSkySoft, 13, voicePhraseMatchTip(expanded), v.showTooltip)
 			matchLbl := botOptionLabel(botVoiceMatchModeOptions, item.MatchMode)
 			topLeft := []fyne.CanvasObject{
 				widget.NewLabelWithStyle(item.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 				container.NewCenter(phraseLbl),
 				NewBadgePill(matchLbl, badgeSlate),
+			}
+			if len(expanded) > 1 {
+				topLeft = append(topLeft, NewBadgePill(fmt.Sprintf("(%d phrases)", len(expanded)), badgeSlate))
 			}
 			if item.Enabled && !vdOn {
 				topLeft = append(topLeft, NewBadgePill("Paused", badgeAmber))
@@ -3434,7 +3475,32 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 	nameEntry := widget.NewEntry()
 	nameEntry.SetText(cur.Name)
 	phraseEntry := widget.NewEntry()
+	phraseEntry.SetPlaceHolder("e.g. (activate, switch to) desktop")
 	phraseEntry.SetText(cur.Phrase)
+	phrasePreviewLbl := widget.NewLabel("")
+	phrasePreviewLbl.Wrapping = fyne.TextWrapWord
+	phrasePreviewLbl.Hide()
+	updatePhrasePreview := func(text string) {
+		expanded := phrase.Expand(text)
+		if len(expanded) <= 1 {
+			phrasePreviewLbl.SetText("")
+			phrasePreviewLbl.Hide()
+			return
+		}
+		limit := min(len(expanded), 6)
+		quoted := make([]string, limit)
+		for i := range limit {
+			quoted[i] = fmt.Sprintf("%q", expanded[i])
+		}
+		suffix := ""
+		if len(expanded) > limit {
+			suffix = ", …"
+		}
+		phrasePreviewLbl.SetText(fmt.Sprintf("Expands to %d phrases: %s%s", len(expanded), strings.Join(quoted, ", "), suffix))
+		phrasePreviewLbl.Show()
+	}
+	phraseEntry.OnChanged = updatePhrasePreview
+	updatePhrasePreview(cur.Phrase)
 	modeSelect := widget.NewSelect(botOptionLabels(botVoiceMatchModeOptions), nil)
 	modeSelect.SetSelected(botOptionLabel(botVoiceMatchModeOptions, cur.MatchMode))
 	cdEntry := widget.NewEntry()
@@ -3466,10 +3532,11 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 			widget.NewFormItem("Cooldown (s)", cdEntry),
 			widget.NewFormItem("Action", actSelect),
 		),
+		phrasePreviewLbl,
 		ignoreWakeChk,
 		wakeHint,
 	)
-	dialog.ShowCustomConfirm("Whisper Voice Command", "Save", "Cancel", form, func(ok bool) {
+	dlg := dialog.NewCustomConfirm("Whisper Voice Command", "Save", "Cancel", form, func(ok bool) {
 		if !ok {
 			return
 		}
@@ -3501,6 +3568,8 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 			}
 		}
 	}, v.window)
+	dlg.Resize(fyne.NewSize(520, 420))
+	dlg.Show()
 }
 
 // --- Sub-tab 4: Queues & Variables ---
