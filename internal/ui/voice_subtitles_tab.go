@@ -1687,12 +1687,12 @@ func (v *SettingsView) buildOBSMicMuteCard() *SectionCard {
 		v.showOBSConnectionDialog()
 	})
 
-	obsSyncDesc := widget.NewLabel("Automatically ignores your microphone across Mic Gate, Plugin Ducking (e.g. CrowdDJ), Live Subtitles, and Bot Voice Commands when the selected OBS source is muted. You can still manually unmute/mute TownCrier above for testing while keeping OBS muted.")
+	obsSyncDesc := widget.NewLabel("Automatically suppresses Mic Gate, Plugin Ducking (e.g. CrowdDJ), and Live Subtitles when the selected OBS source is muted, while still allowing Bot Voice Commands (keyword interaction). You can still manually unmute/mute TownCrier above for testing while keeping OBS muted.")
 	obsSyncDesc.Wrapping = fyne.TextWrapWord
 
 	obsMuteCard := NewSectionCard(
-		"OBS Mic Mute Sync (App-Wide)",
-		"Mirror an OBS Studio audio input's mute state to mute TownCrier's microphone across the entire app",
+		"OBS Mic Mute Sync",
+		"Mirror an OBS Studio audio input's mute state to suppress ducking and Live Subtitles while keeping keyword commands active",
 		container.NewVBox(
 			container.NewThemeOverride(obsSyncDesc, &mutedTextTheme{}),
 			v.vsOBSMuteSyncCheck,

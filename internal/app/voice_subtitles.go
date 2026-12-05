@@ -244,7 +244,7 @@ func (s *Session) applyEffectiveMicMute(muted bool) {
 	}
 	nowSubPaused := s.IsVoiceSubtitlesPaused()
 	if (!wasSubPaused && nowSubPaused) || (muted && !prev) {
-		s.onSubtitlesPausedTransition(true)
+		s.onSubtitlesPausedTransition(false)
 	} else if prev != muted {
 		s.notifySubtitlesPauseState()
 	}
@@ -634,7 +634,7 @@ func (s *Session) ClearVoiceSubtitles() {
 }
 
 func (s *Session) handleCapturedMicSamples(samples []float32) {
-	if len(samples) == 0 || s.IsPanicked() || s.IsMicMuted() {
+	if len(samples) == 0 || s.IsPanicked() {
 		return
 	}
 	s.mu.RLock()

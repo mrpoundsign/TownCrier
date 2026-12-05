@@ -182,8 +182,11 @@ func TestCaptureMonitorMuteSuppressesGateAndSamples(t *testing.T) {
 	if db != MinCaptureDBFS || act || m.IsActive() {
 		t.Fatalf("expected muted ProcessSamples to return (%v, false), got (%v, %v)", MinCaptureDBFS, db, act)
 	}
-	if levelCalls.Load() != prevLevels || sampleCalls.Load() != prevSamples {
-		t.Fatal("expected muted ProcessSamples to suppress onLevelUpdate and onSamples")
+	if levelCalls.Load() != prevLevels {
+		t.Fatal("expected muted ProcessSamples to suppress onLevelUpdate")
+	}
+	if sampleCalls.Load() == prevSamples {
+		t.Fatal("expected muted ProcessSamples to still forward onSamples for keyword interaction")
 	}
 
 	// Unmuting restores normal processing.

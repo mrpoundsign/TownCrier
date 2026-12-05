@@ -646,9 +646,14 @@ func (s *Server) Stop() error {
 	}
 
 	if srv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
+		// SSE handlers exit on stopCh, but a graceful Shutdown still waits for
+		// every long-lived stream to drain, so cap the grace period and then
+		// force-close any connection that has not finished.
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
+		cancel()
 	} else {
 		for _, ln := range listeners {
 			if ln != nil {

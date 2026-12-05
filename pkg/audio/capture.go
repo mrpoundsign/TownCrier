@@ -112,8 +112,10 @@ func (m *CaptureMonitor) IsActive() bool {
 	return m.active.Load()
 }
 
-// SetMuted enables or disables app-wide microphone muting on the monitor.
-// Muting immediately resets any active gate state and suppresses subsequent sample processing.
+// SetMuted enables or disables microphone gate muting on the monitor.
+// Muting immediately resets any active gate state and suppresses RMS gate/level
+// callbacks (used for ducking and meters) while still forwarding raw samples to
+// onSamples so downstream keyword/voice-command listeners can remain active.
 func (m *CaptureMonitor) SetMuted(muted bool) {
 	prev := m.muted.Swap(muted)
 	if muted && (!prev || m.active.Load()) {
@@ -166,6 +168,12 @@ func (m *CaptureMonitor) SetOnSamples(fn func(samples []float32)) {
 // updating the current dBFS level and gate state with release hysteresis.
 func (m *CaptureMonitor) ProcessSamples(samples []float32, now time.Time) (levelDB float32, isActive bool) {
 	if m.muted.Load() {
+		m.mu.Lock()
+		samplesFn := m.onSamples
+		m.mu.Unlock()
+		if samplesFn != nil && len(samples) > 0 {
+			samplesFn(slices.Clone(samples))
+		}
 		return MinCaptureDBFS, false
 	}
 	db := ComputeRMSdBFS(samples)

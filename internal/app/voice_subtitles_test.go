@@ -648,8 +648,9 @@ func TestSessionOBSMuteSyncAndBotVoiceSubtitlesControl(t *testing.T) {
 		t.Fatal("timed out waiting for unmuted finalized subtitle")
 	}
 
-	// 4. Enable Bot + Voice Commands -> muting OBS mic mutes the mic app-wide (drops Voice Commands & suppresses mic gate/ducking),
-	// preserves finalized caption, clears partial caption, and allows manual unmute override for testing while OBS stays muted.
+	// 4. Enable Bot + Voice Commands -> muting OBS mic suppresses mic gate/ducking and Live Subtitles,
+	// preserves finalized caption, clears partial caption, still allows Voice Commands (keyword interaction),
+	// and allows manual unmute override for testing while OBS stays muted.
 	if err := sess.UpdateConfig(func(c *config.Config) {
 		c.Bot.Enabled = true
 		c.Bot.Actions = []config.BotActionDef{{ID: "act-unmute", Name: "Unmute", Enabled: true}}
@@ -700,16 +701,18 @@ func TestSessionOBSMuteSyncAndBotVoiceSubtitlesControl(t *testing.T) {
 			sess.IsMicMuted(), sess.IsOBSMicMuted(), sess.IsMicManualOverride(), sess.MicMonitor().IsMuted(), sess.MicMonitor().IsActive())
 	}
 
-	// While muted app-wide, both Voice Commands and MicMonitor RMS gate ignore audio.
-	if _, act := sess.MicMonitor().ProcessSamples([]float32{0.5, -0.5}, time.Now()); act {
-		t.Fatal("expected MicMonitor to ignore samples while app-wide mic is muted")
-	}
+	// While muted, MicMonitor RMS gate/ducking is suppressed, but samples still flow to Voice Commands (keyword interaction) without emitting subtitles.
 	beforeTx := transcriptCount.Load()
 	eng.text = "please unmute mic"
-	sess.handleCapturedMicSamples([]float32{0.4, -0.4})
-	time.Sleep(40 * time.Millisecond)
-	if transcriptCount.Load() != beforeTx {
-		t.Fatal("expected Voice Commands to ignore mic samples while OBS mic is muted")
+	if _, act := sess.MicMonitor().ProcessSamples([]float32{0.5, -0.5}, time.Now()); act {
+		t.Fatal("expected MicMonitor RMS gate/ducking to stay inactive while mic is muted")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && transcriptCount.Load() == beforeTx {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if transcriptCount.Load() == beforeTx {
+		t.Fatal("expected Voice Commands (keyword interaction) to remain active while OBS mic is muted")
 	}
 	select {
 	case extra := <-subCh:
