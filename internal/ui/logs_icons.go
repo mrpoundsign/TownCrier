@@ -159,6 +159,14 @@ var (
 			`<circle cx="12" cy="12" r="6" fill="#38BDF8"/>`+
 			`</svg>`))
 
+	resPlatformAll = fyne.NewStaticResource("plat_all.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<rect x="2" y="2" width="20" height="20" rx="4" fill="#1E293B" stroke="#38BDF8" stroke-width="1.2"/>`+
+			`<circle cx="12" cy="12" r="6.5" fill="none" stroke="#38BDF8" stroke-width="1.6"/>`+
+			`<ellipse cx="12" cy="12" rx="3" ry="6.5" fill="none" stroke="#38BDF8" stroke-width="1.4"/>`+
+			`<line x1="5.5" y1="12" x2="18.5" y2="12" stroke="#38BDF8" stroke-width="1.4"/>`+
+			`</svg>`))
+
 	// User Role / Tag Icons
 	resRoleBroadcaster = fyne.NewStaticResource("role_broadcaster.svg", []byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+

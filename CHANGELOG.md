@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Optional Chat Send Bar & Error Toaster in Chat Log Windows (`pkg/config`, `internal/ui`)**:
+  - Added opt-in **Show Send Chat Bar in Chat Log Windows** (`LoggingConfig.ShowChatInput` under **Settings → General → Display & Appearance → Chat Feed Display**) and per-window **Send Chat Bar** (`LiveLogPreset.ShowChatInput` in Live Log preset dialogs) for Search History, Dashboard Activity Feed, and detached Live Log windows.
+  - Added a platform-icon target pulldown filtered to configured enabled platforms (`All Enabled Platforms` with best-effort delivery, or individual enabled platforms) and an in-window error toaster showing the failure reason whenever sending fails.
 - **Streamer.bot ABI Expansion — Phase 5: Deep Twitch Helix & Kick API Additions (`proto/plugin/v1`, `pkg/platform/twitch`, `pkg/platform/kick`, `internal/bot`, `internal/app`, `internal/compat/streamerbot`)**:
   - Extended `proto/plugin/v1/bot.proto` (`PlatformActionRequest` with `choices`, `cost`, `prompt`, `additive`, `extra_id`; `PlatformActionResponse` with `json_result`) and added `pkg/platform/kick.Connector.UnbanUser` (`DELETE /moderation/bans`) wired into `ModeratePlatformUser("kick", "unban", ...)`.
   - Added Twitch Helix actions (`CreatePoll`, `EndPoll`, `CreatePrediction`, `EndPrediction`, `SendWhisperAs`, `WarnUserAs`, `AddModerator`/`RemoveModerator`, `AddVIP`/`RemoveVIP`/`ListVIPs`, `GetClips`, `UpdateCustomReward` with additive cost/cooldown/redemption-limit support) and corresponding OAuth scopes (`channel:manage:polls`, `channel:manage:predictions`, `user:manage:whispers`, `moderator:manage:warnings`, `channel:manage:moderators`, `channel:manage:vips`).

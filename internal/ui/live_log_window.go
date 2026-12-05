@@ -157,6 +157,9 @@ func (v *LogsView) refreshLiveLogCards() {
 		if p.HideBots {
 			pills = append(pills, NewBadgePill("Hide Bots", badgeEmerald))
 		}
+		if p.ShowChatInput {
+			pills = append(pills, NewBadgePill("Send Chat", badgeSky))
+		}
 		if p.ChatScale > 0 {
 			pills = append(pills, NewBadgePill(fmt.Sprintf("%d%% Scale", NormalizeChatScale(p.ChatScale)), badgeSlate))
 		} else {
@@ -384,10 +387,14 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 	v.chatPanelThemeOverride = container.NewThemeOverride(mainLayout, NewScaledChatTheme(v.chatScaleFactor()))
 	uiRenderMu.Unlock()
 
+	v.chatInputBar = v.buildChatInputBar()
+	v.toastLayer = v.buildToastLayer()
+
 	v.subscribeLiveTail()
 	v.applyLivePreset(preset)
 
-	return container.NewStack(v.chatPanelThemeOverride, v.tooltipLayer)
+	outerLayout := container.NewBorder(nil, v.chatInputBar, nil, nil, v.chatPanelThemeOverride)
+	return container.NewStack(outerLayout, v.toastLayer, v.tooltipLayer)
 }
 
 func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
@@ -437,6 +444,7 @@ func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
 	v.presetChatScale = preset.ChatScale
 	v.presetScrollDir = config.NormalizePresetScrollDirection(preset.ScrollDirection)
 	v.presetSummaryPos = config.NormalizePresetSummaryPosition(preset.SummaryPosition)
+	v.presetShowChatInput = preset.ShowChatInput
 	v.liveTail = true
 	v.scrolledFromTop = false
 	v.pendingScrollToLive = true
@@ -466,6 +474,15 @@ func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
 	}
 
 	v.placeSummaryBanner()
+	if v.chatTargetPicker != nil {
+		if normPlat := normalizePlatformOption(platOpt); normPlat != "" {
+			v.chatTargetPicker.SetSelected(normPlat)
+		} else {
+			v.chatTargetPicker.SetSelected("all")
+		}
+		v.syncChatTargetPicker()
+	}
+	v.syncChatInputVisibility()
 	v.initializing = false
 	v.RefreshQuery()
 }
@@ -518,6 +535,9 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 
 	showSummaryCheck := widget.NewCheck("📊 Show Alerts Summary", nil)
 	showSummaryCheck.SetChecked(preset.ShowSummary)
+
+	showChatInputCheck := widget.NewCheck("💬 Send Chat Bar", nil)
+	showChatInputCheck.SetChecked(preset.ShowChatInput)
 
 	sessionOpts := []string{sessionOptionLatest, sessionOptionAll}
 	sessionSel := widget.NewSelect(sessionOpts, nil)
@@ -614,6 +634,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		}
 		draft.HideBots = hideBotsCheck.Checked
 		draft.ShowSummary = showSummaryCheck.Checked
+		draft.ShowChatInput = showChatInputCheck.Checked
 		draft.Platform = platSel.Selected
 		draft.EventType = typeSel.Selected
 		draft.Outcome = statusSel.Selected
@@ -722,6 +743,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	nameEntry.OnChanged = func(_ string) { triggerLivePreview(false) }
 	hideBotsCheck.OnChanged = func(_ bool) { triggerLivePreview(false) }
 	showSummaryCheck.OnChanged = func(_ bool) { triggerLivePreview(false) }
+	showChatInputCheck.OnChanged = func(_ bool) { triggerLivePreview(false) }
 	sessionSel.OnChanged = func(_ string) { triggerLivePreview(false) }
 	platSel.OnChanged = func(_ string) { triggerLivePreview(false) }
 	typeSel.OnChanged = func(_ string) { triggerLivePreview(false) }
@@ -733,6 +755,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	togglesRow := container.NewHBox(
 		hideBotsCheck,
 		showSummaryCheck,
+		showChatInputCheck,
 		widget.NewSeparator(),
 		newFilterFieldLabel("Chat Scale:"),
 		newBorderedControl(scaleSel),

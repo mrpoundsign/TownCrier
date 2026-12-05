@@ -162,6 +162,7 @@ type LogsView struct {
 	chatScrollDirSel     *widget.Select
 	summaryPosSel        *widget.Select
 	animateEmotesCheck   *widget.Check
+	showChatInputCheck   *widget.Check
 	pruneBtn             *widget.Button
 	storageStatsRow      *fyne.Container
 	addLiveLogBtn        *widget.Button
@@ -170,8 +171,22 @@ type LogsView struct {
 	presetChatScale          int
 	presetScrollDir          string
 	presetSummaryPos         string
+	presetShowChatInput      bool
 	chatPanelThemeOverride   *container.ThemeOverride
 	tableHeaderThemeOverride *container.ThemeOverride
+	chatInputBar             *fyne.Container
+	chatTargetPicker         *chatTargetPicker
+	chatInputEntry           *widget.Entry
+	chatSendBtn              *widget.Button
+	toastLayer               *fyne.Container
+	toastBox                 *fyne.Container
+	toastTitleLbl            *widget.Label
+	toastReasonLbl           *widget.Label
+	toastTimer               *time.Timer
+	toastSeq                 uint64
+	toastDuration            time.Duration
+	sendChatFn               func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error
+	connectedChatPlatformsFn func() []string
 
 	selectedSessionID      int64
 	selectedSessionIDs     []int64
@@ -648,14 +663,16 @@ func (v *LogsView) ApplyLogLayout() {
 		uiRenderMu.Lock()
 		v.placeSummaryBannerLocked()
 		uiRenderMu.Unlock()
+		v.syncChatInputVisibility()
+		v.syncChatTargetPicker()
 
 		v.mu.Lock()
 		v.scrolledFromTop = false
 		v.pendingScrollToLive = true
-		var inherited []*liveLogWindow
+		var openWins []*liveLogWindow
 		for _, lw := range v.openLiveWindows {
-			if lw != nil && lw.view != nil && (lw.preset.ScrollDirection == "" || lw.preset.SummaryPosition == "") {
-				inherited = append(inherited, lw)
+			if lw != nil && lw.view != nil {
+				openWins = append(openWins, lw)
 			}
 		}
 		v.mu.Unlock()
@@ -663,7 +680,7 @@ func (v *LogsView) ApplyLogLayout() {
 		v.renderEntries()
 		v.refreshLiveLogCards()
 
-		for _, lw := range inherited {
+		for _, lw := range openWins {
 			lw.view.ApplyLogLayout()
 		}
 	})
@@ -866,6 +883,11 @@ func (v *LogsView) SyncFromConfig() {
 	if v.summaryPosSel != nil {
 		v.summaryPosSel.SetSelected(formatLogSummaryPosOption(cfg.Logging.SummaryPosition))
 	}
+	if v.showChatInputCheck != nil && v.showChatInputCheck.Checked != cfg.Logging.ShowChatInput {
+		v.showChatInputCheck.SetChecked(cfg.Logging.ShowChatInput)
+	}
+	v.syncChatInputVisibility()
+	v.syncChatTargetPicker()
 	if v.logStyleEd != nil {
 		v.logStyleEd.RefreshFromConfig()
 	}
@@ -969,6 +991,11 @@ func (v *LogsView) Close() {
 		v.searchTimer.Stop()
 		v.searchTimer = nil
 	}
+	if v.toastTimer != nil {
+		v.toastTimer.Stop()
+		v.toastTimer = nil
+	}
+	v.toastSeq++
 	if v.logStyleEd != nil {
 		v.logStyleEd.Close()
 	}
@@ -1090,9 +1117,12 @@ func (v *LogsView) Build() fyne.CanvasObject {
 	v.subscribeLiveTail()
 	v.RefreshQuery()
 
+	v.chatInputBar = v.buildChatInputBar()
+	v.toastLayer = v.buildToastLayer()
+
 	searchLayout := container.NewBorder(
 		topSection,
-		nil,
+		v.chatInputBar,
 		nil,
 		nil,
 		v.chatPanelThemeOverride,
@@ -1135,7 +1165,7 @@ func (v *LogsView) Build() fyne.CanvasObject {
 		v.subTabs,
 	)
 
-	return container.NewStack(mainBox, v.tooltipLayer)
+	return container.NewStack(mainBox, v.toastLayer, v.tooltipLayer)
 }
 
 const logsIconLegendText = "Click any username to moderate"
@@ -1557,6 +1587,27 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 	})
 	v.summaryPosSel.SetSelected(formatLogSummaryPosOption(cfg.Logging.SummaryPosition))
 
+	v.showChatInputCheck = widget.NewCheck("Show Send Chat Bar in Chat Log Windows", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		if v.session != nil {
+			_ = v.session.UpdateConfig(func(c *config.Config) {
+				c.Logging.ShowChatInput = checked
+			})
+		}
+		v.ApplyLogLayout()
+		if v.onLogLayoutChanged != nil {
+			v.onLogLayoutChanged()
+		}
+		if checked {
+			v.setStatus("✓ Send Chat Bar enabled across chat log windows.")
+		} else {
+			v.setStatus("✓ Send Chat Bar disabled (per-window presets still honored).")
+		}
+	})
+	v.showChatInputCheck.SetChecked(cfg.Logging.ShowChatInput)
+
 	retentionGroup := NewSubgroupBox(container.NewVBox(
 		v.enableLogCheck,
 		NewFormRow(210, "Chat Message TTL:", wrapSelectMinWidth(v.chatRetSel, chatRetOptions...)),
@@ -1572,7 +1623,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 
 // BuildChatDisplayCard constructs the Chat Feed Display card (scale, scroll direction, summary position & animated emotes) for General -> Display & Appearance.
 func (v *LogsView) BuildChatDisplayCard() *SectionCard {
-	if v.chatScaleSel == nil || v.animateEmotesCheck == nil || v.chatScrollDirSel == nil || v.summaryPosSel == nil {
+	if v.chatScaleSel == nil || v.animateEmotesCheck == nil || v.chatScrollDirSel == nil || v.summaryPosSel == nil || v.showChatInputCheck == nil {
 		_ = v.BuildRetentionCard()
 	}
 	displayGroup := NewSubgroupBox(container.NewVBox(
@@ -1580,8 +1631,9 @@ func (v *LogsView) BuildChatDisplayCard() *SectionCard {
 		NewFormRow(210, "Default Chat Scroll Direction:", wrapSelectMinWidth(v.chatScrollDirSel, logScrollDirOptions...)),
 		NewFormRow(210, "Default Alerts Summary Position:", wrapSelectMinWidth(v.summaryPosSel, logSummaryPosOptions...)),
 		v.animateEmotesCheck,
+		v.showChatInputCheck,
 	))
-	return NewSectionCard("Chat Feed Display", "Configure default chat font zoom, scroll direction, summary bar position, and animated emotes across Logs and Activity Feeds", displayGroup)
+	return NewSectionCard("Chat Feed Display", "Configure default chat font zoom, scroll direction, summary bar position, animated emotes, and chat send bar across Logs and Activity Feeds", displayGroup)
 }
 
 func formatStorageBytes(n int64) string {
@@ -2555,6 +2607,11 @@ func (v *LogsView) RefreshQuery() {
 		v.searchTimer.Stop()
 		v.searchTimer = nil
 	}
+	if v.toastTimer != nil {
+		v.toastTimer.Stop()
+		v.toastTimer = nil
+	}
+	v.toastSeq++
 	if v.logStyleEd != nil {
 		v.logStyleEd.Close()
 	}

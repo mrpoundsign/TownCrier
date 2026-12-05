@@ -4132,13 +4132,13 @@ func (s *Session) ConnectedOutboundChatPlatforms() []string {
 	s.mu.RUnlock()
 
 	var out []string
-	if tw != nil && tw.Status() == twitch.StatusConnected {
+	if tw != nil && (tw.Status() == twitch.StatusConnected || tw.Status() == twitch.StatusWaitingForStream) {
 		out = append(out, "twitch")
 	}
 	if yt != nil && yt.Status() == youtube.StatusConnected {
 		out = append(out, "youtube")
 	}
-	if kk != nil && kk.Status() == kick.StatusConnected {
+	if kk != nil && (kk.Status() == kick.StatusConnected || kk.Status() == kick.StatusWaitingForStream) {
 		out = append(out, "kick")
 	}
 	if s.isTikTokOutboundChatReady() {

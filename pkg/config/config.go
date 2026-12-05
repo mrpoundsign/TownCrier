@@ -949,6 +949,7 @@ type LoggingConfig struct {
 	ChatScrollDirection        string          `json:"chat_scroll_direction,omitempty"` // "down" (default, newest at top) or "up" (newest at bottom)
 	SummaryPosition            string          `json:"summary_position,omitempty"`      // "top" (default) or "bottom"
 	AnimateEmotes              bool            `json:"animate_emotes"`
+	ShowChatInput              bool            `json:"show_chat_input,omitempty"`
 	SessionResumeWindowMinutes int             `json:"session_resume_window_minutes,omitempty"`
 	UseChatOverlayStyle        *bool           `json:"use_chat_overlay_style,omitempty"` // nil/true = sync with Live Chat overlay style
 	LogStyleJSON               string          `json:"log_style_json,omitempty"`         // Independent desktop log style JSON when UseChatOverlayStyle == false
@@ -979,6 +980,7 @@ type LiveLogPreset struct {
 	SessionMode     string `json:"session_mode"` // "latest" or "all"
 	HideBots        bool   `json:"hide_bots"`
 	ShowSummary     bool   `json:"show_summary"`
+	ShowChatInput   bool   `json:"show_chat_input,omitempty"`
 	Platform        string `json:"platform,omitempty"`
 	EventType       string `json:"event_type,omitempty"`
 	Outcome         string `json:"outcome,omitempty"`
