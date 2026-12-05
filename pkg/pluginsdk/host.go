@@ -406,6 +406,124 @@ func (h *Host) UpdateActionVisual(st *pluginv1.ActionVisualState) error {
 	return err
 }
 
+// OBSCall executes an OBS Studio control or query request via TownCrier.
+func (h *Host) OBSCall(req *pluginv1.OBSRequest) (*pluginv1.OBSResponse, error) {
+	if req == nil {
+		return nil, &APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+			Message: "nil OBSRequest",
+		}
+	}
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_ObsRequest{
+			ObsRequest: req,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetObsResponse(), nil
+}
+
+// PlaySound plays an audio file (.wav or .mp3) through TownCrier's audio device and returns its duration in seconds.
+func (h *Host) PlaySound(filePath string, volume float32, finishBeforeContinuing bool) (float64, error) {
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_PlaySound{
+			PlaySound: &pluginv1.PlaySoundRequest{
+				FilePath:               filePath,
+				Volume:                 volume,
+				FinishBeforeContinuing: finishBeforeContinuing,
+			},
+		},
+	})
+	if err != nil {
+		return 0, err
+	}
+	if ps := resp.GetPlaySound(); ps != nil {
+		return ps.GetDurationSeconds(), nil
+	}
+	return 0, nil
+}
+
+// GroupOp queries or mutates TownCrier bot permission groups and user memberships.
+func (h *Host) GroupOp(req *pluginv1.GroupRequest) (*pluginv1.GroupResponse, error) {
+	if req == nil {
+		return nil, &APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+			Message: "nil GroupRequest",
+		}
+	}
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_GroupRequest{
+			GroupRequest: req,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetGroupResponse(), nil
+}
+
+// ListVars enumerates or bulk-deletes global or user bot variables in TownCrier.
+func (h *Host) ListVars(req *pluginv1.ListVarsRequest) ([]*pluginv1.VarItem, error) {
+	if req == nil {
+		return nil, &APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+			Message: "nil ListVarsRequest",
+		}
+	}
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_ListVars{
+			ListVars: req,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if lv := resp.GetListVars(); lv != nil {
+		return lv.GetItems(), nil
+	}
+	return nil, nil
+}
+
+// PlatformAction invokes a platform-native bot API operation (Twitch, YouTube, Kick) via TownCrier.
+func (h *Host) PlatformAction(req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
+	if req == nil {
+		return nil, &APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+			Message: "nil PlatformActionRequest",
+		}
+	}
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_PlatformAction{
+			PlatformAction: req,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetPlatformAction(), nil
+}
+
+// BotControl inspects or mutates bot actions, commands, cooldowns, timers, and execution queues.
+func (h *Host) BotControl(req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error) {
+	if req == nil {
+		return nil, &APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+			Message: "nil BotControlRequest",
+		}
+	}
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_BotControl{
+			BotControl: req,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetBotControl(), nil
+}
+
 // ActionValueString constructs a string ActionValue.
 func ActionValueString(v string) *pluginv1.ActionValue {
 	return &pluginv1.ActionValue{Kind: &pluginv1.ActionValue_StringVal{StringVal: v}}

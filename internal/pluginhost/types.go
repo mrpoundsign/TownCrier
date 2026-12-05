@@ -48,6 +48,12 @@ type HostCallbacks struct {
 	OnSetVar           func(ctx context.Context, pluginUUID string, req *pluginv1.SetVarRequest) error
 	OnEmitTrigger      func(ctx context.Context, pluginUUID string, req *pluginv1.EmitTriggerRequest) error
 	OnRunBotAction     func(ctx context.Context, pluginUUID string, req *pluginv1.RunBotActionRequest) error
+	OnOBS              func(ctx context.Context, pluginUUID string, req *pluginv1.OBSRequest) (*pluginv1.OBSResponse, error)
+	OnPlaySound        func(ctx context.Context, pluginUUID string, req *pluginv1.PlaySoundRequest) (*pluginv1.PlaySoundResponse, error)
+	OnGroup            func(ctx context.Context, pluginUUID string, req *pluginv1.GroupRequest) (*pluginv1.GroupResponse, error)
+	OnListVars         func(ctx context.Context, pluginUUID string, req *pluginv1.ListVarsRequest) (*pluginv1.ListVarsResponse, error)
+	OnPlatformAction   func(ctx context.Context, pluginUUID string, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error)
+	OnBotControl       func(ctx context.Context, pluginUUID string, req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error)
 }
 
 // Options configures a pluginhost.Manager.

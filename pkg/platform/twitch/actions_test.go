@@ -839,3 +839,121 @@ func TestGetBroadcasterInfoAndGetFollowAge(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, faMissing.Following)
 }
+
+func TestPhase5TwitchHelixPollsPredictionsWhisperWarnModsVipsClipsRewards(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, []string{"channel:manage:polls"}, RequiredScopesForAction("create_poll"))
+	require.Equal(t, []string{"channel:manage:predictions"}, RequiredScopesForAction("create_prediction"))
+	require.Equal(t, []string{"user:manage:whispers"}, RequiredScopesForAction("whisper"))
+	require.Equal(t, []string{"moderator:manage:warnings"}, RequiredScopesForAction("warn_user"))
+	require.Equal(t, []string{"channel:manage:moderators"}, RequiredScopesForAction("add_moderator"))
+	require.Equal(t, []string{"channel:manage:vips"}, RequiredScopesForAction("list_vips"))
+	require.Equal(t, []string{"channel:manage:redemptions"}, RequiredScopesForAction("update_reward"))
+	require.Nil(t, RequiredScopesForAction("get_clips"))
+
+	var mu sync.Mutex
+	var calls []string
+	var lastRewardPatch map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path+"?"+r.URL.RawQuery+" "+string(bodyBytes))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/users":
+			login := r.URL.Query().Get("login")
+			_, _ = w.Write([]byte(`{"data":[{"id":"999","login":"` + login + `","display_name":"` + login + `"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/polls":
+			_, _ = w.Write([]byte(`{"data":[{"id":"poll-123"}]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/polls":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/predictions":
+			_, _ = w.Write([]byte(`{"data":[{"id":"pred-456"}]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/predictions":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/whispers":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/moderation/warnings":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[{"user_id":"999"}]}`))
+		case (r.Method == http.MethodPost || r.Method == http.MethodDelete) && r.URL.Path == "/moderation/moderators":
+			w.WriteHeader(http.StatusNoContent)
+		case (r.Method == http.MethodPost || r.Method == http.MethodDelete) && r.URL.Path == "/channels/vips":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/channels/vips":
+			_, _ = w.Write([]byte(`{"data":[{"user_id":"77","user_login":"vip1","user_name":"VipOne"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/clips":
+			_, _ = w.Write([]byte(`{"data":[{"id":"clip-1","url":"https://clips.twitch.tv/clip-1","title":"Nice","creator_id":"42","is_featured":true,"created_at":"2026-01-01T00:00:00Z"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/channel_points/custom_rewards":
+			_, _ = w.Write([]byte(`{"data":[{"id":"rw-1","title":"Hydrate","cost":250,"is_enabled":true}]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/channel_points/custom_rewards":
+			var p map[string]any
+			_ = json.Unmarshal(bodyBytes, &p)
+			mu.Lock()
+			lastRewardPatch = p
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauth := NewOAuthManager("cid-broadcaster", store)
+	oauth.SetHelixBaseURL(srv.URL)
+	oauth.SetHTTPClient(srv.Client())
+	require.NoError(t, oauth.SaveTokens(&TokenResponse{AccessToken: "tok-b", ExpiresIn: 3600}))
+	require.NoError(t, store.Set(SecretTwitchUserID, "111"))
+	require.NoError(t, store.Set(SecretTwitchUserLogin, "streamerchan"))
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauth)
+	conn.mu.Lock()
+	conn.channel = "streamerchan"
+	conn.broadcasterID = "111"
+	conn.helixBaseURL = srv.URL
+	conn.httpClient = srv.Client()
+	conn.mu.Unlock()
+
+	ctx := context.Background()
+	pollID, err := conn.CreatePoll(ctx, "Lunch?", []string{"Pizza", "Tacos"}, 60, 100)
+	require.NoError(t, err)
+	require.Equal(t, "poll-123", pollID)
+	require.NoError(t, conn.EndPoll(ctx, pollID, "TERMINATED"))
+
+	predID, err := conn.CreatePrediction(ctx, "Win?", []string{"Yes", "No"}, 120)
+	require.NoError(t, err)
+	require.Equal(t, "pred-456", predID)
+	require.NoError(t, conn.EndPrediction(ctx, predID, "RESOLVED", "out-1"))
+
+	require.NoError(t, conn.SendWhisperAs(ctx, "", "alice", "hello", ""))
+	require.NoError(t, conn.WarnUserAs(ctx, "", "alice", "be kind", ""))
+	require.NoError(t, conn.AddModerator(ctx, "", "alice"))
+	require.NoError(t, conn.RemoveModerator(ctx, "", "alice"))
+	require.NoError(t, conn.AddVIP(ctx, "", "alice"))
+	require.NoError(t, conn.RemoveVIP(ctx, "", "alice"))
+
+	vips, err := conn.ListVIPs(ctx)
+	require.NoError(t, err)
+	require.Len(t, vips, 1)
+	require.Equal(t, "vip1", vips[0].Login)
+
+	feat := true
+	clips, err := conn.GetClips(ctx, ClipQueryOptions{BroadcasterLogin: "alice", First: 5, IsFeatured: &feat})
+	require.NoError(t, err)
+	require.Len(t, clips, 1)
+	require.Equal(t, "clip-1", clips[0].ID)
+
+	addCost := 50
+	require.NoError(t, conn.UpdateCustomReward(ctx, "Hydrate", CustomRewardUpdate{Cost: &addCost, CostAdditive: true}))
+	mu.Lock()
+	require.Equal(t, float64(300), lastRewardPatch["cost"])
+	mu.Unlock()
+	_ = calls
+}

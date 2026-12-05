@@ -17,6 +17,7 @@ import (
 	"golang.org/x/net/websocket"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
+	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
 
 func TestNormalizeChannelInfo(t *testing.T) {
@@ -599,6 +600,47 @@ func TestKickInlineProfilePicAndLookupAvatarURL(t *testing.T) {
 	// Negative cache should prevent a second HTTP call
 	if got := conn.LookupAvatarURL(context.Background(), "mychan", "missing"); got != "" || hits.Load() != 2 {
 		t.Fatalf("expected negative cache to keep hits=2, got hits=%d url=%q", hits.Load(), got)
+	}
+}
+
+func TestKickUnbanUser(t *testing.T) {
+	store := secrets.NewMemoryStore()
+	var gotMethod, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		buf := make([]byte, 256)
+		n, _ := r.Body.Read(buf)
+		gotBody = string(buf[:n])
+		if r.URL.Path == "/moderation/bans" && r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	oauth := NewOAuthManager("kick-cid", "kick-sec", store)
+	oauth.SetEndpoints(srv.URL+"/oauth/authorize", srv.URL+"/oauth/token", srv.URL)
+	if err := oauth.SaveToken(&TokenData{
+		AccessToken:       "kick-tok",
+		BroadcasterUserID: 7788,
+		ExpiresAt:         time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauth)
+	conn.SetPublicAPIBaseURL(srv.URL)
+	conn.mu.Lock()
+	conn.httpClient = srv.Client()
+	conn.mu.Unlock()
+
+	if err := conn.UnbanUser(context.Background(), "4242"); err != nil {
+		t.Fatalf("UnbanUser failed: %v", err)
+	}
+	if gotMethod != http.MethodDelete || !strings.Contains(gotBody, `"broadcaster_user_id":7788`) || !strings.Contains(gotBody, `"user_id":4242`) {
+		t.Fatalf("unexpected DELETE /moderation/bans call: method=%s body=%s", gotMethod, gotBody)
 	}
 }
 

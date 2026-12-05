@@ -590,6 +590,12 @@ type HostCallResponse struct {
 	//	*HostCallResponse_KvGet
 	//	*HostCallResponse_KvList
 	//	*HostCallResponse_GetVar
+	//	*HostCallResponse_ObsResponse
+	//	*HostCallResponse_PlaySound
+	//	*HostCallResponse_GroupResponse
+	//	*HostCallResponse_ListVars
+	//	*HostCallResponse_PlatformAction
+	//	*HostCallResponse_BotControl
 	Result        isHostCallResponse_Result `protobuf_oneof:"result"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -691,6 +697,60 @@ func (x *HostCallResponse) GetGetVar() *GetVarResponse {
 	return nil
 }
 
+func (x *HostCallResponse) GetObsResponse() *OBSResponse {
+	if x != nil {
+		if x, ok := x.Result.(*HostCallResponse_ObsResponse); ok {
+			return x.ObsResponse
+		}
+	}
+	return nil
+}
+
+func (x *HostCallResponse) GetPlaySound() *PlaySoundResponse {
+	if x != nil {
+		if x, ok := x.Result.(*HostCallResponse_PlaySound); ok {
+			return x.PlaySound
+		}
+	}
+	return nil
+}
+
+func (x *HostCallResponse) GetGroupResponse() *GroupResponse {
+	if x != nil {
+		if x, ok := x.Result.(*HostCallResponse_GroupResponse); ok {
+			return x.GroupResponse
+		}
+	}
+	return nil
+}
+
+func (x *HostCallResponse) GetListVars() *ListVarsResponse {
+	if x != nil {
+		if x, ok := x.Result.(*HostCallResponse_ListVars); ok {
+			return x.ListVars
+		}
+	}
+	return nil
+}
+
+func (x *HostCallResponse) GetPlatformAction() *PlatformActionResponse {
+	if x != nil {
+		if x, ok := x.Result.(*HostCallResponse_PlatformAction); ok {
+			return x.PlatformAction
+		}
+	}
+	return nil
+}
+
+func (x *HostCallResponse) GetBotControl() *BotControlResponse {
+	if x != nil {
+		if x, ok := x.Result.(*HostCallResponse_BotControl); ok {
+			return x.BotControl
+		}
+	}
+	return nil
+}
+
 type isHostCallResponse_Result interface {
 	isHostCallResponse_Result()
 }
@@ -715,6 +775,30 @@ type HostCallResponse_GetVar struct {
 	GetVar *GetVarResponse `protobuf:"bytes,7,opt,name=get_var,json=getVar,proto3,oneof"`
 }
 
+type HostCallResponse_ObsResponse struct {
+	ObsResponse *OBSResponse `protobuf:"bytes,8,opt,name=obs_response,json=obsResponse,proto3,oneof"`
+}
+
+type HostCallResponse_PlaySound struct {
+	PlaySound *PlaySoundResponse `protobuf:"bytes,9,opt,name=play_sound,json=playSound,proto3,oneof"`
+}
+
+type HostCallResponse_GroupResponse struct {
+	GroupResponse *GroupResponse `protobuf:"bytes,10,opt,name=group_response,json=groupResponse,proto3,oneof"`
+}
+
+type HostCallResponse_ListVars struct {
+	ListVars *ListVarsResponse `protobuf:"bytes,11,opt,name=list_vars,json=listVars,proto3,oneof"`
+}
+
+type HostCallResponse_PlatformAction struct {
+	PlatformAction *PlatformActionResponse `protobuf:"bytes,12,opt,name=platform_action,json=platformAction,proto3,oneof"`
+}
+
+type HostCallResponse_BotControl struct {
+	BotControl *BotControlResponse `protobuf:"bytes,13,opt,name=bot_control,json=botControl,proto3,oneof"`
+}
+
 func (*HostCallResponse_GlobalSettings) isHostCallResponse_Result() {}
 
 func (*HostCallResponse_HttpResponse) isHostCallResponse_Result() {}
@@ -724,6 +808,18 @@ func (*HostCallResponse_KvGet) isHostCallResponse_Result() {}
 func (*HostCallResponse_KvList) isHostCallResponse_Result() {}
 
 func (*HostCallResponse_GetVar) isHostCallResponse_Result() {}
+
+func (*HostCallResponse_ObsResponse) isHostCallResponse_Result() {}
+
+func (*HostCallResponse_PlaySound) isHostCallResponse_Result() {}
+
+func (*HostCallResponse_GroupResponse) isHostCallResponse_Result() {}
+
+func (*HostCallResponse_ListVars) isHostCallResponse_Result() {}
+
+func (*HostCallResponse_PlatformAction) isHostCallResponse_Result() {}
+
+func (*HostCallResponse_BotControl) isHostCallResponse_Result() {}
 
 // HostEnvelope carries messages from TownCrier (host) to a plugin (WASM or Native).
 type HostEnvelope struct {
@@ -1057,6 +1153,12 @@ type PluginEnvelope struct {
 	//	*PluginEnvelope_EmitTrigger
 	//	*PluginEnvelope_RunBotAction
 	//	*PluginEnvelope_UpdateActionVisual
+	//	*PluginEnvelope_ObsRequest
+	//	*PluginEnvelope_PlaySound
+	//	*PluginEnvelope_GroupRequest
+	//	*PluginEnvelope_ListVars
+	//	*PluginEnvelope_PlatformAction
+	//	*PluginEnvelope_BotControl
 	Payload       isPluginEnvelope_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1349,6 +1451,60 @@ func (x *PluginEnvelope) GetUpdateActionVisual() *ActionVisualState {
 	return nil
 }
 
+func (x *PluginEnvelope) GetObsRequest() *OBSRequest {
+	if x != nil {
+		if x, ok := x.Payload.(*PluginEnvelope_ObsRequest); ok {
+			return x.ObsRequest
+		}
+	}
+	return nil
+}
+
+func (x *PluginEnvelope) GetPlaySound() *PlaySoundRequest {
+	if x != nil {
+		if x, ok := x.Payload.(*PluginEnvelope_PlaySound); ok {
+			return x.PlaySound
+		}
+	}
+	return nil
+}
+
+func (x *PluginEnvelope) GetGroupRequest() *GroupRequest {
+	if x != nil {
+		if x, ok := x.Payload.(*PluginEnvelope_GroupRequest); ok {
+			return x.GroupRequest
+		}
+	}
+	return nil
+}
+
+func (x *PluginEnvelope) GetListVars() *ListVarsRequest {
+	if x != nil {
+		if x, ok := x.Payload.(*PluginEnvelope_ListVars); ok {
+			return x.ListVars
+		}
+	}
+	return nil
+}
+
+func (x *PluginEnvelope) GetPlatformAction() *PlatformActionRequest {
+	if x != nil {
+		if x, ok := x.Payload.(*PluginEnvelope_PlatformAction); ok {
+			return x.PlatformAction
+		}
+	}
+	return nil
+}
+
+func (x *PluginEnvelope) GetBotControl() *BotControlRequest {
+	if x != nil {
+		if x, ok := x.Payload.(*PluginEnvelope_BotControl); ok {
+			return x.BotControl
+		}
+	}
+	return nil
+}
+
 type isPluginEnvelope_Payload interface {
 	isPluginEnvelope_Payload()
 }
@@ -1461,6 +1617,30 @@ type PluginEnvelope_UpdateActionVisual struct {
 	UpdateActionVisual *ActionVisualState `protobuf:"bytes,28,opt,name=update_action_visual,json=updateActionVisual,proto3,oneof"`
 }
 
+type PluginEnvelope_ObsRequest struct {
+	ObsRequest *OBSRequest `protobuf:"bytes,29,opt,name=obs_request,json=obsRequest,proto3,oneof"`
+}
+
+type PluginEnvelope_PlaySound struct {
+	PlaySound *PlaySoundRequest `protobuf:"bytes,30,opt,name=play_sound,json=playSound,proto3,oneof"`
+}
+
+type PluginEnvelope_GroupRequest struct {
+	GroupRequest *GroupRequest `protobuf:"bytes,31,opt,name=group_request,json=groupRequest,proto3,oneof"`
+}
+
+type PluginEnvelope_ListVars struct {
+	ListVars *ListVarsRequest `protobuf:"bytes,32,opt,name=list_vars,json=listVars,proto3,oneof"`
+}
+
+type PluginEnvelope_PlatformAction struct {
+	PlatformAction *PlatformActionRequest `protobuf:"bytes,33,opt,name=platform_action,json=platformAction,proto3,oneof"`
+}
+
+type PluginEnvelope_BotControl struct {
+	BotControl *BotControlRequest `protobuf:"bytes,34,opt,name=bot_control,json=botControl,proto3,oneof"`
+}
+
 func (*PluginEnvelope_Ack) isPluginEnvelope_Payload() {}
 
 func (*PluginEnvelope_Manifest) isPluginEnvelope_Payload() {}
@@ -1515,6 +1695,18 @@ func (*PluginEnvelope_RunBotAction) isPluginEnvelope_Payload() {}
 
 func (*PluginEnvelope_UpdateActionVisual) isPluginEnvelope_Payload() {}
 
+func (*PluginEnvelope_ObsRequest) isPluginEnvelope_Payload() {}
+
+func (*PluginEnvelope_PlaySound) isPluginEnvelope_Payload() {}
+
+func (*PluginEnvelope_GroupRequest) isPluginEnvelope_Payload() {}
+
+func (*PluginEnvelope_ListVars) isPluginEnvelope_Payload() {}
+
+func (*PluginEnvelope_PlatformAction) isPluginEnvelope_Payload() {}
+
+func (*PluginEnvelope_BotControl) isPluginEnvelope_Payload() {}
+
 var File_plugin_v1_envelope_proto protoreflect.FileDescriptor
 
 const file_plugin_v1_envelope_proto_rawDesc = "" +
@@ -1550,7 +1742,7 @@ const file_plugin_v1_envelope_proto_rawDesc = "" +
 	"\bsettings\x18\x02 \x01(\v2 .towncrier.plugin.v1.SettingsMapR\bsettings\"o\n" +
 	"\x13OnHTTPResultRequest\x12\x19\n" +
 	"\basync_id\x18\x01 \x01(\tR\aasyncId\x12=\n" +
-	"\bresponse\x18\x02 \x01(\v2!.towncrier.plugin.v1.HTTPResponseR\bresponse\"\xc3\x03\n" +
+	"\bresponse\x18\x02 \x01(\v2!.towncrier.plugin.v1.HTTPResponseR\bresponse\"\x8a\a\n" +
 	"\x10HostCallResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x123\n" +
 	"\x05error\x18\x02 \x01(\v2\x1d.towncrier.plugin.v1.APIErrorR\x05error\x12Y\n" +
@@ -1558,7 +1750,16 @@ const file_plugin_v1_envelope_proto_rawDesc = "" +
 	"\rhttp_response\x18\x04 \x01(\v2!.towncrier.plugin.v1.HTTPResponseH\x00R\fhttpResponse\x12;\n" +
 	"\x06kv_get\x18\x05 \x01(\v2\".towncrier.plugin.v1.KVGetResponseH\x00R\x05kvGet\x12>\n" +
 	"\akv_list\x18\x06 \x01(\v2#.towncrier.plugin.v1.KVListResponseH\x00R\x06kvList\x12>\n" +
-	"\aget_var\x18\a \x01(\v2#.towncrier.plugin.v1.GetVarResponseH\x00R\x06getVarB\b\n" +
+	"\aget_var\x18\a \x01(\v2#.towncrier.plugin.v1.GetVarResponseH\x00R\x06getVar\x12E\n" +
+	"\fobs_response\x18\b \x01(\v2 .towncrier.plugin.v1.OBSResponseH\x00R\vobsResponse\x12G\n" +
+	"\n" +
+	"play_sound\x18\t \x01(\v2&.towncrier.plugin.v1.PlaySoundResponseH\x00R\tplaySound\x12K\n" +
+	"\x0egroup_response\x18\n" +
+	" \x01(\v2\".towncrier.plugin.v1.GroupResponseH\x00R\rgroupResponse\x12D\n" +
+	"\tlist_vars\x18\v \x01(\v2%.towncrier.plugin.v1.ListVarsResponseH\x00R\blistVars\x12V\n" +
+	"\x0fplatform_action\x18\f \x01(\v2+.towncrier.plugin.v1.PlatformActionResponseH\x00R\x0eplatformAction\x12J\n" +
+	"\vbot_control\x18\r \x01(\v2'.towncrier.plugin.v1.BotControlResponseH\x00R\n" +
+	"botControlB\b\n" +
 	"\x06result\"\xc9\t\n" +
 	"\fHostEnvelope\x12\x1d\n" +
 	"\n" +
@@ -1582,7 +1783,7 @@ const file_plugin_v1_envelope_proto_rawDesc = "" +
 	"before_tts\x18\x0e \x01(\v2%.towncrier.plugin.v1.BeforeTTSRequestH\x00R\tbeforeTts\x12Y\n" +
 	"\x11get_overlay_asset\x18\x0f \x01(\v2+.towncrier.plugin.v1.GetOverlayAssetRequestH\x00R\x0fgetOverlayAsset\x12l\n" +
 	"\x18on_overlay_style_changed\x18\x10 \x01(\v21.towncrier.plugin.v1.OnOverlayStyleChangedRequestH\x00R\x15onOverlayStyleChangedB\t\n" +
-	"\apayload\"\x8d\x10\n" +
+	"\apayload\"\xca\x13\n" +
 	"\x0ePluginEnvelope\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\x04R\trequestId\x124\n" +
@@ -1614,7 +1815,16 @@ const file_plugin_v1_envelope_proto_rawDesc = "" +
 	"\aset_var\x18\x19 \x01(\v2\".towncrier.plugin.v1.SetVarRequestH\x00R\x06setVar\x12L\n" +
 	"\femit_trigger\x18\x1a \x01(\v2'.towncrier.plugin.v1.EmitTriggerRequestH\x00R\vemitTrigger\x12P\n" +
 	"\x0erun_bot_action\x18\x1b \x01(\v2(.towncrier.plugin.v1.RunBotActionRequestH\x00R\frunBotAction\x12Z\n" +
-	"\x14update_action_visual\x18\x1c \x01(\v2&.towncrier.plugin.v1.ActionVisualStateH\x00R\x12updateActionVisualB\t\n" +
+	"\x14update_action_visual\x18\x1c \x01(\v2&.towncrier.plugin.v1.ActionVisualStateH\x00R\x12updateActionVisual\x12B\n" +
+	"\vobs_request\x18\x1d \x01(\v2\x1f.towncrier.plugin.v1.OBSRequestH\x00R\n" +
+	"obsRequest\x12F\n" +
+	"\n" +
+	"play_sound\x18\x1e \x01(\v2%.towncrier.plugin.v1.PlaySoundRequestH\x00R\tplaySound\x12H\n" +
+	"\rgroup_request\x18\x1f \x01(\v2!.towncrier.plugin.v1.GroupRequestH\x00R\fgroupRequest\x12C\n" +
+	"\tlist_vars\x18  \x01(\v2$.towncrier.plugin.v1.ListVarsRequestH\x00R\blistVars\x12U\n" +
+	"\x0fplatform_action\x18! \x01(\v2*.towncrier.plugin.v1.PlatformActionRequestH\x00R\x0eplatformAction\x12I\n" +
+	"\vbot_control\x18\" \x01(\v2&.towncrier.plugin.v1.BotControlRequestH\x00R\n" +
+	"botControlB\t\n" +
 	"\apayloadB8Z6github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1b\x06proto3"
 
 var (
@@ -1657,35 +1867,47 @@ var file_plugin_v1_envelope_proto_goTypes = []any{
 	(*KVGetResponse)(nil),                // 23: towncrier.plugin.v1.KVGetResponse
 	(*KVListResponse)(nil),               // 24: towncrier.plugin.v1.KVListResponse
 	(*GetVarResponse)(nil),               // 25: towncrier.plugin.v1.GetVarResponse
-	(*RenderViewRequest)(nil),            // 26: towncrier.plugin.v1.RenderViewRequest
-	(*UIEvent)(nil),                      // 27: towncrier.plugin.v1.UIEvent
-	(*RunActionRequest)(nil),             // 28: towncrier.plugin.v1.RunActionRequest
-	(*BeforeTTSRequest)(nil),             // 29: towncrier.plugin.v1.BeforeTTSRequest
-	(*GetOverlayAssetRequest)(nil),       // 30: towncrier.plugin.v1.GetOverlayAssetRequest
-	(*OnOverlayStyleChangedRequest)(nil), // 31: towncrier.plugin.v1.OnOverlayStyleChangedRequest
-	(*LogRequest)(nil),                   // 32: towncrier.plugin.v1.LogRequest
-	(*GetGlobalSettingsRequest)(nil),     // 33: towncrier.plugin.v1.GetGlobalSettingsRequest
-	(*SaveGlobalSettingsRequest)(nil),    // 34: towncrier.plugin.v1.SaveGlobalSettingsRequest
-	(*SetTimerRequest)(nil),              // 35: towncrier.plugin.v1.SetTimerRequest
-	(*HTTPRequest)(nil),                  // 36: towncrier.plugin.v1.HTTPRequest
-	(*SpeakRequest)(nil),                 // 37: towncrier.plugin.v1.SpeakRequest
-	(*KVGetRequest)(nil),                 // 38: towncrier.plugin.v1.KVGetRequest
-	(*KVSetRequest)(nil),                 // 39: towncrier.plugin.v1.KVSetRequest
-	(*KVDeleteRequest)(nil),              // 40: towncrier.plugin.v1.KVDeleteRequest
-	(*KVListRequest)(nil),                // 41: towncrier.plugin.v1.KVListRequest
-	(*OverlayBroadcastRequest)(nil),      // 42: towncrier.plugin.v1.OverlayBroadcastRequest
-	(*UISnapshot)(nil),                   // 43: towncrier.plugin.v1.UISnapshot
-	(*UIPatchBatch)(nil),                 // 44: towncrier.plugin.v1.UIPatchBatch
-	(*RunActionResponse)(nil),            // 45: towncrier.plugin.v1.RunActionResponse
-	(*BeforeTTSResponse)(nil),            // 46: towncrier.plugin.v1.BeforeTTSResponse
-	(*GetOverlayAssetResponse)(nil),      // 47: towncrier.plugin.v1.GetOverlayAssetResponse
-	(*SendChatRequest)(nil),              // 48: towncrier.plugin.v1.SendChatRequest
-	(*ModerateRequest)(nil),              // 49: towncrier.plugin.v1.ModerateRequest
-	(*GetVarRequest)(nil),                // 50: towncrier.plugin.v1.GetVarRequest
-	(*SetVarRequest)(nil),                // 51: towncrier.plugin.v1.SetVarRequest
-	(*EmitTriggerRequest)(nil),           // 52: towncrier.plugin.v1.EmitTriggerRequest
-	(*RunBotActionRequest)(nil),          // 53: towncrier.plugin.v1.RunBotActionRequest
-	(*ActionVisualState)(nil),            // 54: towncrier.plugin.v1.ActionVisualState
+	(*OBSResponse)(nil),                  // 26: towncrier.plugin.v1.OBSResponse
+	(*PlaySoundResponse)(nil),            // 27: towncrier.plugin.v1.PlaySoundResponse
+	(*GroupResponse)(nil),                // 28: towncrier.plugin.v1.GroupResponse
+	(*ListVarsResponse)(nil),             // 29: towncrier.plugin.v1.ListVarsResponse
+	(*PlatformActionResponse)(nil),       // 30: towncrier.plugin.v1.PlatformActionResponse
+	(*BotControlResponse)(nil),           // 31: towncrier.plugin.v1.BotControlResponse
+	(*RenderViewRequest)(nil),            // 32: towncrier.plugin.v1.RenderViewRequest
+	(*UIEvent)(nil),                      // 33: towncrier.plugin.v1.UIEvent
+	(*RunActionRequest)(nil),             // 34: towncrier.plugin.v1.RunActionRequest
+	(*BeforeTTSRequest)(nil),             // 35: towncrier.plugin.v1.BeforeTTSRequest
+	(*GetOverlayAssetRequest)(nil),       // 36: towncrier.plugin.v1.GetOverlayAssetRequest
+	(*OnOverlayStyleChangedRequest)(nil), // 37: towncrier.plugin.v1.OnOverlayStyleChangedRequest
+	(*LogRequest)(nil),                   // 38: towncrier.plugin.v1.LogRequest
+	(*GetGlobalSettingsRequest)(nil),     // 39: towncrier.plugin.v1.GetGlobalSettingsRequest
+	(*SaveGlobalSettingsRequest)(nil),    // 40: towncrier.plugin.v1.SaveGlobalSettingsRequest
+	(*SetTimerRequest)(nil),              // 41: towncrier.plugin.v1.SetTimerRequest
+	(*HTTPRequest)(nil),                  // 42: towncrier.plugin.v1.HTTPRequest
+	(*SpeakRequest)(nil),                 // 43: towncrier.plugin.v1.SpeakRequest
+	(*KVGetRequest)(nil),                 // 44: towncrier.plugin.v1.KVGetRequest
+	(*KVSetRequest)(nil),                 // 45: towncrier.plugin.v1.KVSetRequest
+	(*KVDeleteRequest)(nil),              // 46: towncrier.plugin.v1.KVDeleteRequest
+	(*KVListRequest)(nil),                // 47: towncrier.plugin.v1.KVListRequest
+	(*OverlayBroadcastRequest)(nil),      // 48: towncrier.plugin.v1.OverlayBroadcastRequest
+	(*UISnapshot)(nil),                   // 49: towncrier.plugin.v1.UISnapshot
+	(*UIPatchBatch)(nil),                 // 50: towncrier.plugin.v1.UIPatchBatch
+	(*RunActionResponse)(nil),            // 51: towncrier.plugin.v1.RunActionResponse
+	(*BeforeTTSResponse)(nil),            // 52: towncrier.plugin.v1.BeforeTTSResponse
+	(*GetOverlayAssetResponse)(nil),      // 53: towncrier.plugin.v1.GetOverlayAssetResponse
+	(*SendChatRequest)(nil),              // 54: towncrier.plugin.v1.SendChatRequest
+	(*ModerateRequest)(nil),              // 55: towncrier.plugin.v1.ModerateRequest
+	(*GetVarRequest)(nil),                // 56: towncrier.plugin.v1.GetVarRequest
+	(*SetVarRequest)(nil),                // 57: towncrier.plugin.v1.SetVarRequest
+	(*EmitTriggerRequest)(nil),           // 58: towncrier.plugin.v1.EmitTriggerRequest
+	(*RunBotActionRequest)(nil),          // 59: towncrier.plugin.v1.RunBotActionRequest
+	(*ActionVisualState)(nil),            // 60: towncrier.plugin.v1.ActionVisualState
+	(*OBSRequest)(nil),                   // 61: towncrier.plugin.v1.OBSRequest
+	(*PlaySoundRequest)(nil),             // 62: towncrier.plugin.v1.PlaySoundRequest
+	(*GroupRequest)(nil),                 // 63: towncrier.plugin.v1.GroupRequest
+	(*ListVarsRequest)(nil),              // 64: towncrier.plugin.v1.ListVarsRequest
+	(*PlatformActionRequest)(nil),        // 65: towncrier.plugin.v1.PlatformActionRequest
+	(*BotControlRequest)(nil),            // 66: towncrier.plugin.v1.BotControlRequest
 }
 var file_plugin_v1_envelope_proto_depIdxs = []int32{
 	13, // 0: towncrier.plugin.v1.ManifestResponse.manifest:type_name -> towncrier.plugin.v1.Manifest
@@ -1706,53 +1928,65 @@ var file_plugin_v1_envelope_proto_depIdxs = []int32{
 	23, // 15: towncrier.plugin.v1.HostCallResponse.kv_get:type_name -> towncrier.plugin.v1.KVGetResponse
 	24, // 16: towncrier.plugin.v1.HostCallResponse.kv_list:type_name -> towncrier.plugin.v1.KVListResponse
 	25, // 17: towncrier.plugin.v1.HostCallResponse.get_var:type_name -> towncrier.plugin.v1.GetVarResponse
-	0,  // 18: towncrier.plugin.v1.HostEnvelope.get_manifest:type_name -> towncrier.plugin.v1.GetManifestRequest
-	2,  // 19: towncrier.plugin.v1.HostEnvelope.init:type_name -> towncrier.plugin.v1.InitRequest
-	3,  // 20: towncrier.plugin.v1.HostEnvelope.shutdown:type_name -> towncrier.plugin.v1.ShutdownRequest
-	5,  // 21: towncrier.plugin.v1.HostEnvelope.on_event:type_name -> towncrier.plugin.v1.OnEventRequest
-	6,  // 22: towncrier.plugin.v1.HostEnvelope.on_timer:type_name -> towncrier.plugin.v1.OnTimerRequest
-	7,  // 23: towncrier.plugin.v1.HostEnvelope.on_global_settings:type_name -> towncrier.plugin.v1.OnGlobalSettingsRequest
-	8,  // 24: towncrier.plugin.v1.HostEnvelope.on_config_action:type_name -> towncrier.plugin.v1.OnConfigActionRequest
-	9,  // 25: towncrier.plugin.v1.HostEnvelope.on_http_result:type_name -> towncrier.plugin.v1.OnHTTPResultRequest
-	10, // 26: towncrier.plugin.v1.HostEnvelope.host_call_response:type_name -> towncrier.plugin.v1.HostCallResponse
-	26, // 27: towncrier.plugin.v1.HostEnvelope.render_view:type_name -> towncrier.plugin.v1.RenderViewRequest
-	27, // 28: towncrier.plugin.v1.HostEnvelope.on_ui_event:type_name -> towncrier.plugin.v1.UIEvent
-	28, // 29: towncrier.plugin.v1.HostEnvelope.run_action:type_name -> towncrier.plugin.v1.RunActionRequest
-	29, // 30: towncrier.plugin.v1.HostEnvelope.before_tts:type_name -> towncrier.plugin.v1.BeforeTTSRequest
-	30, // 31: towncrier.plugin.v1.HostEnvelope.get_overlay_asset:type_name -> towncrier.plugin.v1.GetOverlayAssetRequest
-	31, // 32: towncrier.plugin.v1.HostEnvelope.on_overlay_style_changed:type_name -> towncrier.plugin.v1.OnOverlayStyleChangedRequest
-	4,  // 33: towncrier.plugin.v1.PluginEnvelope.ack:type_name -> towncrier.plugin.v1.AckResponse
-	1,  // 34: towncrier.plugin.v1.PluginEnvelope.manifest:type_name -> towncrier.plugin.v1.ManifestResponse
-	32, // 35: towncrier.plugin.v1.PluginEnvelope.log:type_name -> towncrier.plugin.v1.LogRequest
-	33, // 36: towncrier.plugin.v1.PluginEnvelope.get_global_settings:type_name -> towncrier.plugin.v1.GetGlobalSettingsRequest
-	34, // 37: towncrier.plugin.v1.PluginEnvelope.save_global_settings:type_name -> towncrier.plugin.v1.SaveGlobalSettingsRequest
-	35, // 38: towncrier.plugin.v1.PluginEnvelope.set_timer:type_name -> towncrier.plugin.v1.SetTimerRequest
-	36, // 39: towncrier.plugin.v1.PluginEnvelope.http_request:type_name -> towncrier.plugin.v1.HTTPRequest
-	37, // 40: towncrier.plugin.v1.PluginEnvelope.speak:type_name -> towncrier.plugin.v1.SpeakRequest
-	38, // 41: towncrier.plugin.v1.PluginEnvelope.kv_get:type_name -> towncrier.plugin.v1.KVGetRequest
-	39, // 42: towncrier.plugin.v1.PluginEnvelope.kv_set:type_name -> towncrier.plugin.v1.KVSetRequest
-	40, // 43: towncrier.plugin.v1.PluginEnvelope.kv_delete:type_name -> towncrier.plugin.v1.KVDeleteRequest
-	41, // 44: towncrier.plugin.v1.PluginEnvelope.kv_list:type_name -> towncrier.plugin.v1.KVListRequest
-	42, // 45: towncrier.plugin.v1.PluginEnvelope.overlay_broadcast:type_name -> towncrier.plugin.v1.OverlayBroadcastRequest
-	43, // 46: towncrier.plugin.v1.PluginEnvelope.ui_snapshot:type_name -> towncrier.plugin.v1.UISnapshot
-	44, // 47: towncrier.plugin.v1.PluginEnvelope.ui_patch:type_name -> towncrier.plugin.v1.UIPatchBatch
-	45, // 48: towncrier.plugin.v1.PluginEnvelope.run_action_response:type_name -> towncrier.plugin.v1.RunActionResponse
-	46, // 49: towncrier.plugin.v1.PluginEnvelope.before_tts_response:type_name -> towncrier.plugin.v1.BeforeTTSResponse
-	47, // 50: towncrier.plugin.v1.PluginEnvelope.get_overlay_asset_response:type_name -> towncrier.plugin.v1.GetOverlayAssetResponse
-	43, // 51: towncrier.plugin.v1.PluginEnvelope.push_ui_snapshot:type_name -> towncrier.plugin.v1.UISnapshot
-	44, // 52: towncrier.plugin.v1.PluginEnvelope.push_ui_patch:type_name -> towncrier.plugin.v1.UIPatchBatch
-	48, // 53: towncrier.plugin.v1.PluginEnvelope.send_chat:type_name -> towncrier.plugin.v1.SendChatRequest
-	49, // 54: towncrier.plugin.v1.PluginEnvelope.moderate:type_name -> towncrier.plugin.v1.ModerateRequest
-	50, // 55: towncrier.plugin.v1.PluginEnvelope.get_var:type_name -> towncrier.plugin.v1.GetVarRequest
-	51, // 56: towncrier.plugin.v1.PluginEnvelope.set_var:type_name -> towncrier.plugin.v1.SetVarRequest
-	52, // 57: towncrier.plugin.v1.PluginEnvelope.emit_trigger:type_name -> towncrier.plugin.v1.EmitTriggerRequest
-	53, // 58: towncrier.plugin.v1.PluginEnvelope.run_bot_action:type_name -> towncrier.plugin.v1.RunBotActionRequest
-	54, // 59: towncrier.plugin.v1.PluginEnvelope.update_action_visual:type_name -> towncrier.plugin.v1.ActionVisualState
-	60, // [60:60] is the sub-list for method output_type
-	60, // [60:60] is the sub-list for method input_type
-	60, // [60:60] is the sub-list for extension type_name
-	60, // [60:60] is the sub-list for extension extendee
-	0,  // [0:60] is the sub-list for field type_name
+	26, // 18: towncrier.plugin.v1.HostCallResponse.obs_response:type_name -> towncrier.plugin.v1.OBSResponse
+	27, // 19: towncrier.plugin.v1.HostCallResponse.play_sound:type_name -> towncrier.plugin.v1.PlaySoundResponse
+	28, // 20: towncrier.plugin.v1.HostCallResponse.group_response:type_name -> towncrier.plugin.v1.GroupResponse
+	29, // 21: towncrier.plugin.v1.HostCallResponse.list_vars:type_name -> towncrier.plugin.v1.ListVarsResponse
+	30, // 22: towncrier.plugin.v1.HostCallResponse.platform_action:type_name -> towncrier.plugin.v1.PlatformActionResponse
+	31, // 23: towncrier.plugin.v1.HostCallResponse.bot_control:type_name -> towncrier.plugin.v1.BotControlResponse
+	0,  // 24: towncrier.plugin.v1.HostEnvelope.get_manifest:type_name -> towncrier.plugin.v1.GetManifestRequest
+	2,  // 25: towncrier.plugin.v1.HostEnvelope.init:type_name -> towncrier.plugin.v1.InitRequest
+	3,  // 26: towncrier.plugin.v1.HostEnvelope.shutdown:type_name -> towncrier.plugin.v1.ShutdownRequest
+	5,  // 27: towncrier.plugin.v1.HostEnvelope.on_event:type_name -> towncrier.plugin.v1.OnEventRequest
+	6,  // 28: towncrier.plugin.v1.HostEnvelope.on_timer:type_name -> towncrier.plugin.v1.OnTimerRequest
+	7,  // 29: towncrier.plugin.v1.HostEnvelope.on_global_settings:type_name -> towncrier.plugin.v1.OnGlobalSettingsRequest
+	8,  // 30: towncrier.plugin.v1.HostEnvelope.on_config_action:type_name -> towncrier.plugin.v1.OnConfigActionRequest
+	9,  // 31: towncrier.plugin.v1.HostEnvelope.on_http_result:type_name -> towncrier.plugin.v1.OnHTTPResultRequest
+	10, // 32: towncrier.plugin.v1.HostEnvelope.host_call_response:type_name -> towncrier.plugin.v1.HostCallResponse
+	32, // 33: towncrier.plugin.v1.HostEnvelope.render_view:type_name -> towncrier.plugin.v1.RenderViewRequest
+	33, // 34: towncrier.plugin.v1.HostEnvelope.on_ui_event:type_name -> towncrier.plugin.v1.UIEvent
+	34, // 35: towncrier.plugin.v1.HostEnvelope.run_action:type_name -> towncrier.plugin.v1.RunActionRequest
+	35, // 36: towncrier.plugin.v1.HostEnvelope.before_tts:type_name -> towncrier.plugin.v1.BeforeTTSRequest
+	36, // 37: towncrier.plugin.v1.HostEnvelope.get_overlay_asset:type_name -> towncrier.plugin.v1.GetOverlayAssetRequest
+	37, // 38: towncrier.plugin.v1.HostEnvelope.on_overlay_style_changed:type_name -> towncrier.plugin.v1.OnOverlayStyleChangedRequest
+	4,  // 39: towncrier.plugin.v1.PluginEnvelope.ack:type_name -> towncrier.plugin.v1.AckResponse
+	1,  // 40: towncrier.plugin.v1.PluginEnvelope.manifest:type_name -> towncrier.plugin.v1.ManifestResponse
+	38, // 41: towncrier.plugin.v1.PluginEnvelope.log:type_name -> towncrier.plugin.v1.LogRequest
+	39, // 42: towncrier.plugin.v1.PluginEnvelope.get_global_settings:type_name -> towncrier.plugin.v1.GetGlobalSettingsRequest
+	40, // 43: towncrier.plugin.v1.PluginEnvelope.save_global_settings:type_name -> towncrier.plugin.v1.SaveGlobalSettingsRequest
+	41, // 44: towncrier.plugin.v1.PluginEnvelope.set_timer:type_name -> towncrier.plugin.v1.SetTimerRequest
+	42, // 45: towncrier.plugin.v1.PluginEnvelope.http_request:type_name -> towncrier.plugin.v1.HTTPRequest
+	43, // 46: towncrier.plugin.v1.PluginEnvelope.speak:type_name -> towncrier.plugin.v1.SpeakRequest
+	44, // 47: towncrier.plugin.v1.PluginEnvelope.kv_get:type_name -> towncrier.plugin.v1.KVGetRequest
+	45, // 48: towncrier.plugin.v1.PluginEnvelope.kv_set:type_name -> towncrier.plugin.v1.KVSetRequest
+	46, // 49: towncrier.plugin.v1.PluginEnvelope.kv_delete:type_name -> towncrier.plugin.v1.KVDeleteRequest
+	47, // 50: towncrier.plugin.v1.PluginEnvelope.kv_list:type_name -> towncrier.plugin.v1.KVListRequest
+	48, // 51: towncrier.plugin.v1.PluginEnvelope.overlay_broadcast:type_name -> towncrier.plugin.v1.OverlayBroadcastRequest
+	49, // 52: towncrier.plugin.v1.PluginEnvelope.ui_snapshot:type_name -> towncrier.plugin.v1.UISnapshot
+	50, // 53: towncrier.plugin.v1.PluginEnvelope.ui_patch:type_name -> towncrier.plugin.v1.UIPatchBatch
+	51, // 54: towncrier.plugin.v1.PluginEnvelope.run_action_response:type_name -> towncrier.plugin.v1.RunActionResponse
+	52, // 55: towncrier.plugin.v1.PluginEnvelope.before_tts_response:type_name -> towncrier.plugin.v1.BeforeTTSResponse
+	53, // 56: towncrier.plugin.v1.PluginEnvelope.get_overlay_asset_response:type_name -> towncrier.plugin.v1.GetOverlayAssetResponse
+	49, // 57: towncrier.plugin.v1.PluginEnvelope.push_ui_snapshot:type_name -> towncrier.plugin.v1.UISnapshot
+	50, // 58: towncrier.plugin.v1.PluginEnvelope.push_ui_patch:type_name -> towncrier.plugin.v1.UIPatchBatch
+	54, // 59: towncrier.plugin.v1.PluginEnvelope.send_chat:type_name -> towncrier.plugin.v1.SendChatRequest
+	55, // 60: towncrier.plugin.v1.PluginEnvelope.moderate:type_name -> towncrier.plugin.v1.ModerateRequest
+	56, // 61: towncrier.plugin.v1.PluginEnvelope.get_var:type_name -> towncrier.plugin.v1.GetVarRequest
+	57, // 62: towncrier.plugin.v1.PluginEnvelope.set_var:type_name -> towncrier.plugin.v1.SetVarRequest
+	58, // 63: towncrier.plugin.v1.PluginEnvelope.emit_trigger:type_name -> towncrier.plugin.v1.EmitTriggerRequest
+	59, // 64: towncrier.plugin.v1.PluginEnvelope.run_bot_action:type_name -> towncrier.plugin.v1.RunBotActionRequest
+	60, // 65: towncrier.plugin.v1.PluginEnvelope.update_action_visual:type_name -> towncrier.plugin.v1.ActionVisualState
+	61, // 66: towncrier.plugin.v1.PluginEnvelope.obs_request:type_name -> towncrier.plugin.v1.OBSRequest
+	62, // 67: towncrier.plugin.v1.PluginEnvelope.play_sound:type_name -> towncrier.plugin.v1.PlaySoundRequest
+	63, // 68: towncrier.plugin.v1.PluginEnvelope.group_request:type_name -> towncrier.plugin.v1.GroupRequest
+	64, // 69: towncrier.plugin.v1.PluginEnvelope.list_vars:type_name -> towncrier.plugin.v1.ListVarsRequest
+	65, // 70: towncrier.plugin.v1.PluginEnvelope.platform_action:type_name -> towncrier.plugin.v1.PlatformActionRequest
+	66, // 71: towncrier.plugin.v1.PluginEnvelope.bot_control:type_name -> towncrier.plugin.v1.BotControlRequest
+	72, // [72:72] is the sub-list for method output_type
+	72, // [72:72] is the sub-list for method input_type
+	72, // [72:72] is the sub-list for extension type_name
+	72, // [72:72] is the sub-list for extension extendee
+	0,  // [0:72] is the sub-list for field type_name
 }
 
 func init() { file_plugin_v1_envelope_proto_init() }
@@ -1776,6 +2010,12 @@ func file_plugin_v1_envelope_proto_init() {
 		(*HostCallResponse_KvGet)(nil),
 		(*HostCallResponse_KvList)(nil),
 		(*HostCallResponse_GetVar)(nil),
+		(*HostCallResponse_ObsResponse)(nil),
+		(*HostCallResponse_PlaySound)(nil),
+		(*HostCallResponse_GroupResponse)(nil),
+		(*HostCallResponse_ListVars)(nil),
+		(*HostCallResponse_PlatformAction)(nil),
+		(*HostCallResponse_BotControl)(nil),
 	}
 	file_plugin_v1_envelope_proto_msgTypes[11].OneofWrappers = []any{
 		(*HostEnvelope_GetManifest)(nil),
@@ -1822,6 +2062,12 @@ func file_plugin_v1_envelope_proto_init() {
 		(*PluginEnvelope_EmitTrigger)(nil),
 		(*PluginEnvelope_RunBotAction)(nil),
 		(*PluginEnvelope_UpdateActionVisual)(nil),
+		(*PluginEnvelope_ObsRequest)(nil),
+		(*PluginEnvelope_PlaySound)(nil),
+		(*PluginEnvelope_GroupRequest)(nil),
+		(*PluginEnvelope_ListVars)(nil),
+		(*PluginEnvelope_PlatformAction)(nil),
+		(*PluginEnvelope_BotControl)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

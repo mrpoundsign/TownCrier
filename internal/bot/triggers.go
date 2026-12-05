@@ -2,6 +2,7 @@ package bot
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -30,25 +31,110 @@ func (ct *cooldownTracker) allowAndStamp(key, userKey string, globalSec, userSec
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
 
-	if globalSec > 0 {
-		if last, ok := ct.global[key]; ok && now.Sub(last) < time.Duration(globalSec)*time.Second {
+	if exp, ok := ct.global[key]; ok && now.Before(exp) {
+		return false
+	}
+	if userKey != "" {
+		uk := key + "|" + userKey
+		if exp, ok := ct.perUser[uk]; ok && now.Before(exp) {
 			return false
 		}
-	}
-	if userSec > 0 && userKey != "" {
-		uk := key + "|" + userKey
-		if last, ok := ct.perUser[uk]; ok && now.Sub(last) < time.Duration(userSec)*time.Second {
-			return false
+		if wKey := wildcardUserKey(userKey); wKey != "" {
+			if exp, ok := ct.perUser[key+"|"+wKey]; ok && now.Before(exp) {
+				return false
+			}
 		}
 	}
 
 	if globalSec > 0 {
-		ct.global[key] = now
+		ct.global[key] = now.Add(time.Duration(globalSec) * time.Second)
 	}
 	if userSec > 0 && userKey != "" {
-		ct.perUser[key+"|"+userKey] = now
+		ct.perUser[key+"|"+userKey] = now.Add(time.Duration(userSec) * time.Second)
 	}
 	return true
+}
+
+func wildcardUserKey(userKey string) string {
+	parts := strings.SplitN(strings.ToLower(strings.TrimSpace(userKey)), ":", 3)
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	return parts[0] + ":" + parts[1] + ":*"
+}
+
+func (ct *cooldownTracker) resetGlobal(key string) {
+	ct.mu.Lock()
+	delete(ct.global, key)
+	ct.mu.Unlock()
+}
+
+func (ct *cooldownTracker) addGlobal(key string, seconds int, now time.Time) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	if seconds <= 0 {
+		delete(ct.global, key)
+		return
+	}
+	base := now
+	if existing, ok := ct.global[key]; ok && existing.After(base) {
+		base = existing
+	}
+	ct.global[key] = base.Add(time.Duration(seconds) * time.Second)
+}
+
+func (ct *cooldownTracker) resetUser(key, platform, userID string) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	p := strings.ToLower(strings.TrimSpace(platform))
+	uid := strings.ToLower(strings.TrimSpace(userID))
+	if uid == "" {
+		return
+	}
+	prefix := key + "|"
+	for k := range ct.perUser {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(k, prefix)
+		parts := strings.SplitN(rest, ":", 3)
+		if len(parts) >= 2 && (p == "" || parts[0] == p) && (parts[1] == uid || (len(parts) == 3 && parts[2] == uid)) {
+			delete(ct.perUser, k)
+		}
+	}
+}
+
+func (ct *cooldownTracker) addUser(key, platform, userID string, seconds int, now time.Time) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	if seconds <= 0 {
+		return
+	}
+	p := strings.ToLower(strings.TrimSpace(platform))
+	if p == "" {
+		p = "twitch"
+	}
+	uid := strings.ToLower(strings.TrimSpace(userID))
+	if uid == "" {
+		return
+	}
+	wk := key + "|" + p + ":" + uid + ":*"
+	base := now
+	if existing, ok := ct.perUser[wk]; ok && existing.After(base) {
+		base = existing
+	}
+	ct.perUser[wk] = base.Add(time.Duration(seconds) * time.Second)
+}
+
+func (ct *cooldownTracker) resetAllUsers(key string) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	prefix := key + "|"
+	for k := range ct.perUser {
+		if strings.HasPrefix(k, prefix) {
+			delete(ct.perUser, k)
+		}
+	}
 }
 
 func matchCommandPattern(cmd config.BotCommandDef, text string) (matched bool, rawInput string, positional []string) {
@@ -401,31 +487,126 @@ func buildEventArgs(ev *chat.Event, rawInput string, positional []string) map[st
 		redemptionID = ev.ID
 	}
 
+	var (
+		isBroadcaster bool
+		isModerator   bool
+		isVIP         bool
+		isSubscribed  bool
+		isFounder     bool
+	)
+	for _, r := range ev.Roles {
+		switch strings.ToLower(strings.TrimSpace(r)) {
+		case "broadcaster", "streamer", "owner":
+			isBroadcaster = true
+		case "mod", "moderator":
+			isModerator = true
+		case "vip":
+			isVIP = true
+		case "subscriber", "sub":
+			isSubscribed = true
+		case "founder":
+			isFounder = true
+			isSubscribed = true
+		}
+	}
+	roleRank := "0"
+	switch {
+	case isBroadcaster:
+		roleRank = "4"
+	case isModerator:
+		roleRank = "3"
+	case isVIP:
+		roleRank = "2"
+	case isSubscribed:
+		roleRank = "1"
+	}
+
 	args := map[string]string{
-		"user":         user,
-		"userId":       ev.UserID,
-		"displayName":  disp,
-		"platform":     ev.Platform,
-		"channel":      ev.Channel,
-		"kind":         string(ev.Kind),
-		"message":      ev.Text,
-		"messageId":    ev.ID,
-		"rawInput":     rawInput,
-		"targetUser":   targetUser,
-		"amount":       amountStr,
-		"currency":     ev.Currency,
-		"item":         item,
-		"count":        countStr,
-		"unitAmount":   unitAmountStr,
-		"months":       monthsStr,
-		"subTier":      ev.SubTier,
-		"reward":       reward,
-		"rewardId":     ev.RewardID,
-		"redemptionId": redemptionID,
-		"roles":        strings.Join(slices.Clone(ev.Roles), ","),
+		"user":               user,
+		"userName":           strings.ToLower(user),
+		"userId":             ev.UserID,
+		"userType":           strings.ToLower(strings.TrimSpace(ev.Platform)),
+		"displayName":        disp,
+		"platform":           ev.Platform,
+		"channel":            ev.Channel,
+		"kind":               string(ev.Kind),
+		"message":            ev.Text,
+		"messageId":          ev.ID,
+		"msgId":              ev.ID,
+		"color":              ev.UserColor,
+		"rawInput":           rawInput,
+		"rawInputEscaped":    escapeSBArgString(rawInput),
+		"rawInputUrlEncoded": url.QueryEscape(rawInput),
+		"targetUser":         targetUser,
+		"amount":             amountStr,
+		"currency":           ev.Currency,
+		"item":               item,
+		"count":              countStr,
+		"unitAmount":         unitAmountStr,
+		"months":             monthsStr,
+		"subTier":            ev.SubTier,
+		"reward":             reward,
+		"rewardId":           ev.RewardID,
+		"redemptionId":       redemptionID,
+		"roles":              strings.Join(slices.Clone(ev.Roles), ","),
+		"role":               roleRank,
+		"isBroadcaster":      strconv.FormatBool(isBroadcaster),
+		"isModerator":        strconv.FormatBool(isModerator),
+		"isVip":              strconv.FormatBool(isVIP),
+		"isSubscribed":       strconv.FormatBool(isSubscribed),
+		"isFounder":          strconv.FormatBool(isFounder),
+		"isReply":            strconv.FormatBool(ev.IsReply),
+		"replyUser":          ev.ReplyToUser,
+	}
+	switch ev.Kind {
+	case chat.EventKindCheer:
+		args["bits"] = strconv.Itoa(int(ev.Amount))
+	case chat.EventKindSub, chat.EventKindResub, chat.EventKindGiftSub, chat.EventKindGiftRedemption:
+		args["tier"] = ev.SubTier
+		args["cumulative"] = monthsStr
+		args["cumulativeMonths"] = monthsStr
+		args["monthsSubscribed"] = monthsStr
+		args["streakMonths"] = monthsStr
+		args["recipientUser"] = ev.Recipient
+		args["recipientUserName"] = strings.ToLower(strings.TrimSpace(ev.Recipient))
+		args["gifts"] = countStr
+	case chat.EventKindRaid:
+		args["viewers"] = countStr
+	case chat.EventKindRedemption:
+		args["rewardName"] = reward
+		args["rewardTitle"] = reward
+		args["rewardCost"] = amountStr
+		args["input"] = ev.Text
 	}
 	for i, p := range positional {
 		args[fmt.Sprintf("arg%d", i)] = p
+		args[fmt.Sprintf("input%d", i)] = p
+		args[fmt.Sprintf("inputUrlEncoded%d", i)] = url.QueryEscape(p)
 	}
 	return args
+}
+
+func escapeSBArgString(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
 }

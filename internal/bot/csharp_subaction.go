@@ -151,8 +151,26 @@ func mapCSharpEventType(platform string, st *execState) string {
 		if strings.TrimSpace(st.args["command"]) != "" {
 			return "CommandTriggered"
 		}
+		if strings.TrimSpace(st.args["timerName"]) != "" {
+			return "TimedAction"
+		}
 		if oe := strings.TrimSpace(st.args["obsEvent"]); oe != "" {
-			return oe
+			switch oe {
+			case "CurrentProgramSceneChanged":
+				return "ObsSceneChanged"
+			case "StreamStateChanged":
+				if strings.EqualFold(strings.TrimSpace(st.args["outputActive"]), "false") {
+					return "ObsStreamingStopped"
+				}
+				return "ObsStreamingStarted"
+			case "RecordStateChanged":
+				if strings.EqualFold(strings.TrimSpace(st.args["outputActive"]), "false") {
+					return "ObsRecordingStopped"
+				}
+				return "ObsRecordingStarted"
+			default:
+				return "ObsEvent"
+			}
 		}
 		kind := strings.ToLower(strings.TrimSpace(st.args["kind"]))
 		plat := strings.ToLower(strings.TrimSpace(platform))
@@ -161,13 +179,15 @@ func mapCSharpEventType(platform string, st *execState) string {
 			switch kind {
 			case "message":
 				return "TwitchChatMessage"
+			case "announcement":
+				return "TwitchAnnouncement"
 			case "follow":
 				return "TwitchFollow"
 			case "sub":
 				return "TwitchSub"
 			case "resub":
 				return "TwitchReSub"
-			case "giftsub":
+			case "giftsub", "gift_redemption":
 				return "TwitchGiftSub"
 			case "cheer":
 				return "TwitchCheer"
@@ -180,10 +200,14 @@ func mapCSharpEventType(platform string, st *execState) string {
 			switch kind {
 			case "message":
 				return "YouTubeMessage"
-			case "superchat", "supersticker":
+			case "superchat":
 				return "YouTubeSuperChat"
-			case "sub", "resub", "giftsub":
+			case "supersticker":
+				return "YouTubeSuperSticker"
+			case "sub", "resub":
 				return "YouTubeNewSponsor"
+			case "giftsub":
+				return "YouTubeGiftMembershipReceived"
 			}
 		case "kick":
 			switch kind {
@@ -191,8 +215,12 @@ func mapCSharpEventType(platform string, st *execState) string {
 				return "KickChatMessage"
 			case "follow":
 				return "KickFollow"
-			case "sub", "resub", "giftsub":
+			case "sub":
 				return "KickSubscription"
+			case "resub":
+				return "KickResubscription"
+			case "giftsub":
+				return "KickGiftSubscription"
 			}
 		}
 		if st.isTest {
@@ -203,20 +231,26 @@ func mapCSharpEventType(platform string, st *execState) string {
 }
 
 func formatFollowAgeDuration(from, now time.Time) (longStr, shortStr string) {
+	longStr, shortStr, _, _, _, _, _, _ = formatFollowAgeComponents(from, now)
+	return longStr, shortStr
+}
+
+func formatFollowAgeComponents(from, now time.Time) (longStr, shortStr string, years, months, days, hours, mins, secs int) {
 	f := from.UTC()
 	n := now.UTC()
 	if f.After(n) {
-		return "less than a minute", "<1m"
+		return "less than a minute", "<1m", 0, 0, 0, 0, 0, 0
 	}
 
-	years := n.Year() - f.Year()
-	months := int(n.Month()) - int(f.Month())
-	days := n.Day() - f.Day()
-	hours := n.Hour() - f.Hour()
-	mins := n.Minute() - f.Minute()
-	secs := n.Second() - f.Second()
+	years = n.Year() - f.Year()
+	months = int(n.Month()) - int(f.Month())
+	days = n.Day() - f.Day()
+	hours = n.Hour() - f.Hour()
+	mins = n.Minute() - f.Minute()
+	secs = n.Second() - f.Second()
 
 	if secs < 0 {
+		secs += 60
 		mins--
 	}
 	if mins < 0 {
@@ -260,9 +294,9 @@ func formatFollowAgeDuration(from, now time.Time) (longStr, shortStr string) {
 	}
 
 	if len(longParts) == 0 {
-		return "less than a minute", "<1m"
+		return "less than a minute", "<1m", years, months, days, hours, mins, secs
 	}
-	return strings.Join(longParts, ", "), strings.Join(shortParts, " ")
+	return strings.Join(longParts, ", "), strings.Join(shortParts, " "), years, months, days, hours, mins, secs
 }
 
 func daysInMonth(year int, month time.Month) int {

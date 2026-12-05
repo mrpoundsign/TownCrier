@@ -1314,6 +1314,120 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		ent.mu.Unlock()
 		return &pluginv1.HostCallResponse{Ok: true}
 
+	case *pluginv1.PluginEnvelope_ObsRequest:
+		if !perms.GetRunActions() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare run_actions permission")
+		}
+		if pay.ObsRequest == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing obs_request payload")
+		}
+		if m.opts.Callbacks.OnOBS == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "obs callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnOBS(ctx, uuid, pay.ObsRequest)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_ObsResponse{ObsResponse: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_PlaySound:
+		if !perms.GetSpeakTts() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare speak_tts permission")
+		}
+		if pay.PlaySound == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing play_sound payload")
+		}
+		if m.opts.Callbacks.OnPlaySound == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "play_sound callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnPlaySound(ctx, uuid, pay.PlaySound)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_PlaySound{PlaySound: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_GroupRequest:
+		if !perms.GetKvStorage() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare kv_storage permission")
+		}
+		if pay.GroupRequest == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing group_request payload")
+		}
+		if m.opts.Callbacks.OnGroup == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "group callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnGroup(ctx, uuid, pay.GroupRequest)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_GroupResponse{GroupResponse: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_ListVars:
+		if !perms.GetKvStorage() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare kv_storage permission")
+		}
+		if pay.ListVars == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing list_vars payload")
+		}
+		if m.opts.Callbacks.OnListVars == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "list_vars callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnListVars(ctx, uuid, pay.ListVars)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_ListVars{ListVars: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_PlatformAction:
+		if !perms.GetRunActions() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare run_actions permission")
+		}
+		if pay.PlatformAction == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing platform_action payload")
+		}
+		if m.opts.Callbacks.OnPlatformAction == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "platform_action callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnPlatformAction(ctx, uuid, pay.PlatformAction)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_PlatformAction{PlatformAction: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_BotControl:
+		if !perms.GetRunActions() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare run_actions permission")
+		}
+		if pay.BotControl == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing bot_control payload")
+		}
+		if m.opts.Callbacks.OnBotControl == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "bot_control callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnBotControl(ctx, uuid, pay.BotControl)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_BotControl{BotControl: resp},
+		}
+
 	default:
 		return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_UNSUPPORTED_CAPABILITY, fmt.Sprintf("unsupported host call %T in API v%s", pEnv.Payload, HostVersionString()))
 	}

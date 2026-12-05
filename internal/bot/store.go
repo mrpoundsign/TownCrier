@@ -44,14 +44,27 @@ type GroupMember struct {
 	UserName  string `json:"user_name"`
 }
 
+// GlobalVarChange describes a mutation to a persistent or ephemeral global variable.
+type GlobalVarChange struct {
+	Key       string
+	OldKind   string
+	OldValue  string
+	HasOld    bool
+	NewKind   string
+	NewValue  string
+	Deleted   bool
+	Ephemeral bool
+}
+
 // Store persists bot global variables, user variables, and user permission groups in SQLite,
 // alongside in-memory ephemeral global variables.
 type Store struct {
-	mu       sync.RWMutex
-	db       *sql.DB
-	ephem    map[string]VarEntry
-	closed   bool
-	onChange func()
+	mu                sync.RWMutex
+	db                *sql.DB
+	ephem             map[string]VarEntry
+	closed            bool
+	onChange          func()
+	onGlobalVarChange func(GlobalVarChange)
 }
 
 // OpenStore opens (or creates) bot_state.db (or ":memory:" for in-memory/test operation).
@@ -113,6 +126,9 @@ CREATE TABLE IF NOT EXISTS user_groups (
 	user_id TEXT NOT NULL,
 	user_name TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (group_name, platform, user_id)
+);
+CREATE TABLE IF NOT EXISTS bot_groups (
+	name TEXT PRIMARY KEY
 );`
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -132,6 +148,13 @@ func (s *Store) SetOnChange(fn func()) {
 	s.mu.Unlock()
 }
 
+// SetOnGlobalVarChange registers a callback invoked (outside the store lock) whenever a global variable changes.
+func (s *Store) SetOnGlobalVarChange(fn func(GlobalVarChange)) {
+	s.mu.Lock()
+	s.onGlobalVarChange = fn
+	s.mu.Unlock()
+}
+
 func (s *Store) notifyChange() {
 	s.mu.RLock()
 	fn := s.onChange
@@ -139,6 +162,16 @@ func (s *Store) notifyChange() {
 	s.mu.RUnlock()
 	if !closed && fn != nil {
 		fn()
+	}
+}
+
+func (s *Store) notifyGlobalVarChange(ch GlobalVarChange) {
+	s.mu.RLock()
+	fn := s.onGlobalVarChange
+	closed := s.closed
+	s.mu.RUnlock()
+	if !closed && fn != nil {
+		fn(ch)
 	}
 }
 
@@ -151,6 +184,7 @@ func (s *Store) Close() error {
 	}
 	s.closed = true
 	s.onChange = nil
+	s.onGlobalVarChange = nil
 	db := s.db
 	s.db = nil
 	s.mu.Unlock()
@@ -218,17 +252,32 @@ func (s *Store) SetGlobalVar(key, kind, val string, ephemeral bool) error {
 
 	if ephemeral {
 		s.mu.Lock()
+		prev, hadOld := s.ephem[clean]
 		s.ephem[clean] = VarEntry{Key: clean, Kind: k, Value: val, UpdatedAt: now}
 		s.mu.Unlock()
 		s.notifyChange()
+		s.notifyGlobalVarChange(GlobalVarChange{
+			Key:       clean,
+			OldKind:   prev.Kind,
+			OldValue:  prev.Value,
+			HasOld:    hadOld,
+			NewKind:   k,
+			NewValue:  val,
+			Ephemeral: true,
+		})
 		return nil
 	}
 
+	var prev VarEntry
+	var hadOld bool
 	err := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.db == nil {
 			return errors.New("bot store is closed")
+		}
+		if err := s.db.QueryRow(`SELECT kind, value FROM global_vars WHERE key = ?`, clean).Scan(&prev.Kind, &prev.Value); err == nil {
+			hadOld = true
 		}
 		_, err := s.db.Exec(
 			`INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)
@@ -239,6 +288,15 @@ func (s *Store) SetGlobalVar(key, kind, val string, ephemeral bool) error {
 	}()
 	if err == nil {
 		s.notifyChange()
+		s.notifyGlobalVarChange(GlobalVarChange{
+			Key:       clean,
+			OldKind:   prev.Kind,
+			OldValue:  prev.Value,
+			HasOld:    hadOld,
+			NewKind:   k,
+			NewValue:  val,
+			Ephemeral: false,
+		})
 	}
 	return err
 }
@@ -265,6 +323,12 @@ func (s *Store) SetGlobalVarIfAbsent(key, kind, val string, ephemeral bool) erro
 		s.mu.Unlock()
 		if inserted {
 			s.notifyChange()
+			s.notifyGlobalVarChange(GlobalVarChange{
+				Key:       clean,
+				NewKind:   k,
+				NewValue:  val,
+				Ephemeral: true,
+			})
 		}
 		return nil
 	}
@@ -287,6 +351,12 @@ func (s *Store) SetGlobalVarIfAbsent(key, kind, val string, ephemeral bool) erro
 	}()
 	if err == nil && inserted {
 		s.notifyChange()
+		s.notifyGlobalVarChange(GlobalVarChange{
+			Key:       clean,
+			NewKind:   k,
+			NewValue:  val,
+			Ephemeral: false,
+		})
 	}
 	return err
 }
@@ -310,19 +380,32 @@ func (s *Store) DeleteGlobalVar(key string, ephemeral bool) error {
 	}
 	if ephemeral {
 		s.mu.Lock()
-		_, existed := s.ephem[clean]
+		prev, existed := s.ephem[clean]
 		delete(s.ephem, clean)
 		s.mu.Unlock()
 		if existed {
 			s.notifyChange()
+			s.notifyGlobalVarChange(GlobalVarChange{
+				Key:       clean,
+				OldKind:   prev.Kind,
+				OldValue:  prev.Value,
+				HasOld:    true,
+				Deleted:   true,
+				Ephemeral: true,
+			})
 		}
 		return nil
 	}
+	var prev VarEntry
+	var hadOld bool
 	deleted, err := func() (bool, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.db == nil {
 			return false, nil
+		}
+		if err := s.db.QueryRow(`SELECT kind, value FROM global_vars WHERE key = ?`, clean).Scan(&prev.Kind, &prev.Value); err == nil {
+			hadOld = true
 		}
 		res, err := s.db.Exec(`DELETE FROM global_vars WHERE key = ?`, clean)
 		if err != nil {
@@ -333,6 +416,14 @@ func (s *Store) DeleteGlobalVar(key string, ephemeral bool) error {
 	}()
 	if err == nil && deleted {
 		s.notifyChange()
+		s.notifyGlobalVarChange(GlobalVarChange{
+			Key:       clean,
+			OldKind:   prev.Kind,
+			OldValue:  prev.Value,
+			HasOld:    hadOld,
+			Deleted:   true,
+			Ephemeral: false,
+		})
 	}
 	return err
 }
@@ -345,15 +436,25 @@ func (s *Store) IncrementGlobalVar(key string, delta float64, ephemeral bool) (f
 	}
 	now := time.Now().UTC().Unix()
 
+	var change GlobalVarChange
 	val, err := func() (float64, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
 		if ephemeral {
-			cur := s.ephem[clean]
+			cur, hadOld := s.ephem[clean]
 			v := parseNumOrZero(cur.Value) + delta
 			kind, formatted := formatIncNumber(v, cur.Kind, delta)
 			s.ephem[clean] = VarEntry{Key: clean, Kind: kind, Value: formatted, UpdatedAt: now}
+			change = GlobalVarChange{
+				Key:       clean,
+				OldKind:   cur.Kind,
+				OldValue:  cur.Value,
+				HasOld:    hadOld,
+				NewKind:   kind,
+				NewValue:  formatted,
+				Ephemeral: true,
+			}
 			return v, nil
 		}
 		if s.db == nil {
@@ -365,6 +466,7 @@ func (s *Store) IncrementGlobalVar(key string, delta float64, ephemeral bool) (f
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, err
 		}
+		hadOld := err == nil
 		v := parseNumOrZero(rawVal) + delta
 		kind, formatted := formatIncNumber(v, rawKind, delta)
 		if _, err := s.db.Exec(
@@ -374,10 +476,20 @@ func (s *Store) IncrementGlobalVar(key string, delta float64, ephemeral bool) (f
 		); err != nil {
 			return 0, err
 		}
+		change = GlobalVarChange{
+			Key:       clean,
+			OldKind:   rawKind,
+			OldValue:  rawVal,
+			HasOld:    hadOld,
+			NewKind:   kind,
+			NewValue:  formatted,
+			Ephemeral: false,
+		}
 		return v, nil
 	}()
 	if err == nil {
 		s.notifyChange()
+		s.notifyGlobalVarChange(change)
 	}
 	return val, err
 }
@@ -433,18 +545,29 @@ func (s *Store) MutateGlobalListVar(key, op, item string, caseInsensitive, ephem
 	}
 	now := time.Now().UTC().Unix()
 
+	var change GlobalVarChange
 	next, err := func() ([]string, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
 		if ephemeral {
-			cur := s.ephem[clean]
+			cur, hadOld := s.ephem[clean]
 			items := mutateListItems(config.ParseBotList(cur.Value), op, item, caseInsensitive)
+			formatted := config.FormatBotList(items)
 			s.ephem[clean] = VarEntry{
 				Key:       clean,
 				Kind:      "list",
-				Value:     config.FormatBotList(items),
+				Value:     formatted,
 				UpdatedAt: now,
+			}
+			change = GlobalVarChange{
+				Key:       clean,
+				OldKind:   cur.Kind,
+				OldValue:  cur.Value,
+				HasOld:    hadOld,
+				NewKind:   "list",
+				NewValue:  formatted,
+				Ephemeral: true,
 			}
 			return items, nil
 		}
@@ -452,11 +575,12 @@ func (s *Store) MutateGlobalListVar(key, op, item string, caseInsensitive, ephem
 		if s.db == nil {
 			return nil, errors.New("bot store is closed")
 		}
-		var rawVal string
-		err := s.db.QueryRow(`SELECT value FROM global_vars WHERE key = ?`, clean).Scan(&rawVal)
+		var rawVal, rawKind string
+		err := s.db.QueryRow(`SELECT value, kind FROM global_vars WHERE key = ?`, clean).Scan(&rawVal, &rawKind)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
+		hadOld := err == nil
 		items := mutateListItems(config.ParseBotList(rawVal), op, item, caseInsensitive)
 		formatted := config.FormatBotList(items)
 		if _, err := s.db.Exec(
@@ -466,10 +590,20 @@ func (s *Store) MutateGlobalListVar(key, op, item string, caseInsensitive, ephem
 		); err != nil {
 			return nil, err
 		}
+		change = GlobalVarChange{
+			Key:       clean,
+			OldKind:   rawKind,
+			OldValue:  rawVal,
+			HasOld:    hadOld,
+			NewKind:   "list",
+			NewValue:  formatted,
+			Ephemeral: false,
+		}
 		return items, nil
 	}()
 	if err == nil {
 		s.notifyChange()
+		s.notifyGlobalVarChange(change)
 	}
 	return next, err
 }
@@ -714,6 +848,157 @@ func (s *Store) ListUserVars(platform, userID string) []UserVarEntry {
 	return out
 }
 
+// ListUserVarsByKey returns persisted user variables filtered by optional platform and exact key.
+func (s *Store) ListUserVarsByKey(platform, key string) []UserVarEntry {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db == nil {
+		return nil
+	}
+	p := strings.ToLower(strings.TrimSpace(platform))
+	k := strings.TrimSpace(key)
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	switch {
+	case p != "" && k != "":
+		rows, err = db.Query(`SELECT platform, user_id, key, kind, value, updated_at FROM user_vars WHERE platform = ? AND key = ? ORDER BY user_id ASC`, p, k)
+	case p != "":
+		rows, err = db.Query(`SELECT platform, user_id, key, kind, value, updated_at FROM user_vars WHERE platform = ? ORDER BY user_id ASC, key ASC`, p)
+	case k != "":
+		rows, err = db.Query(`SELECT platform, user_id, key, kind, value, updated_at FROM user_vars WHERE key = ? ORDER BY platform ASC, user_id ASC`, k)
+	default:
+		rows, err = db.Query(`SELECT platform, user_id, key, kind, value, updated_at FROM user_vars ORDER BY platform ASC, user_id ASC, key ASC`)
+	}
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []UserVarEntry
+	for rows.Next() {
+		var e UserVarEntry
+		if scanErr := rows.Scan(&e.Platform, &e.UserID, &e.Key, &e.Kind, &e.Value, &e.UpdatedAt); scanErr == nil {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// DeleteAllUserVarsByKey deletes persisted user variables matching key (and optional platform).
+func (s *Store) DeleteAllUserVarsByKey(platform, key string) error {
+	p := strings.ToLower(strings.TrimSpace(platform))
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return errors.New("key is required to delete user variables")
+	}
+	deleted, err := func() (bool, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return false, nil
+		}
+		var (
+			res sql.Result
+			err error
+		)
+		if p != "" {
+			res, err = s.db.Exec(`DELETE FROM user_vars WHERE platform = ? AND key = ?`, p, k)
+		} else {
+			res, err = s.db.Exec(`DELETE FROM user_vars WHERE key = ?`, k)
+		}
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		return n > 0, nil
+	}()
+	if err == nil && deleted {
+		s.notifyChange()
+	}
+	return err
+}
+
+// AddGroup creates a named permission group if no case-insensitive match exists already.
+func (s *Store) AddGroup(groupName string) error {
+	g := strings.TrimSpace(groupName)
+	if g == "" {
+		return errors.New("groupName cannot be empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return errors.New("bot store is closed")
+	}
+	var existing int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM bot_groups WHERE LOWER(name) = LOWER(?)`, g).Scan(&existing); err != nil {
+		return err
+	}
+	if existing > 0 {
+		return nil
+	}
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO bot_groups(name) VALUES (?)`, g)
+	return err
+}
+
+// DeleteGroup removes a named permission group and all of its user memberships.
+func (s *Store) DeleteGroup(groupName string) error {
+	g := strings.TrimSpace(groupName)
+	if g == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	if _, err := s.db.Exec(`DELETE FROM user_groups WHERE LOWER(group_name) = LOWER(?)`, g); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM bot_groups WHERE LOWER(name) = LOWER(?)`, g)
+	return err
+}
+
+// ClearGroup removes all users from groupName without deleting the group definition.
+func (s *Store) ClearGroup(groupName string) error {
+	g := strings.TrimSpace(groupName)
+	if g == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM user_groups WHERE LOWER(group_name) = LOWER(?)`, g)
+	return err
+}
+
+// GroupExists reports whether groupName exists in defined groups or member assignments (case-insensitive).
+func (s *Store) GroupExists(groupName string) bool {
+	g := strings.TrimSpace(groupName)
+	if g == "" {
+		return false
+	}
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db == nil {
+		return false
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(1) FROM bot_groups WHERE LOWER(name) = LOWER(?)`, g).Scan(&count); err == nil && count > 0 {
+		return true
+	}
+	if err := db.QueryRow(`SELECT COUNT(1) FROM user_groups WHERE LOWER(group_name) = LOWER(?)`, g).Scan(&count); err == nil && count > 0 {
+		return true
+	}
+	return false
+}
+
 // AddUserToGroup adds (platform, userID) to a named permission group.
 func (s *Store) AddUserToGroup(groupName, platform, userID, userName string) error {
 	g := strings.TrimSpace(groupName)
@@ -726,6 +1011,10 @@ func (s *Store) AddUserToGroup(groupName, platform, userID, userName string) err
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return errors.New("bot store is closed")
+	}
+	var existing int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM bot_groups WHERE LOWER(name) = LOWER(?)`, g).Scan(&existing); err == nil && existing == 0 {
+		_, _ = s.db.Exec(`INSERT OR IGNORE INTO bot_groups(name) VALUES (?)`, g)
 	}
 	_, err := s.db.Exec(
 		`INSERT INTO user_groups(group_name, platform, user_id, user_name) VALUES (?, ?, ?, ?)
@@ -749,6 +1038,26 @@ func (s *Store) RemoveUserFromGroup(groupName, platform, userID string) error {
 	return err
 }
 
+// RemoveUserFromGroupByName removes a member matching userName or userID from groupName.
+func (s *Store) RemoveUserFromGroupByName(groupName, platform, userName string) error {
+	g := strings.TrimSpace(groupName)
+	p := strings.ToLower(strings.TrimSpace(platform))
+	u := strings.TrimSpace(userName)
+	if g == "" || p == "" || u == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`DELETE FROM user_groups WHERE LOWER(group_name) = LOWER(?) AND platform = ? AND (LOWER(user_name) = LOWER(?) OR LOWER(user_id) = LOWER(?))`,
+		g, p, u, u,
+	)
+	return err
+}
+
 // IsUserInGroup reports whether (platform, userID) belongs to groupName (case-insensitive).
 func (s *Store) IsUserInGroup(groupName, platform, userID string) bool {
 	s.mu.RLock()
@@ -761,6 +1070,28 @@ func (s *Store) IsUserInGroup(groupName, platform, userID string) bool {
 	err := db.QueryRow(
 		`SELECT COUNT(1) FROM user_groups WHERE LOWER(group_name) = LOWER(?) AND platform = ? AND user_id = ?`,
 		strings.TrimSpace(groupName), strings.ToLower(strings.TrimSpace(platform)), strings.TrimSpace(userID),
+	).Scan(&count)
+	return err == nil && count > 0
+}
+
+// IsUserInGroupByName reports whether a user matching userName or userID belongs to groupName (case-insensitive).
+func (s *Store) IsUserInGroupByName(groupName, platform, userName string) bool {
+	g := strings.TrimSpace(groupName)
+	p := strings.ToLower(strings.TrimSpace(platform))
+	u := strings.TrimSpace(userName)
+	if g == "" || p == "" || u == "" {
+		return false
+	}
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db == nil {
+		return false
+	}
+	var count int
+	err := db.QueryRow(
+		`SELECT COUNT(1) FROM user_groups WHERE LOWER(group_name) = LOWER(?) AND platform = ? AND (LOWER(user_name) = LOWER(?) OR LOWER(user_id) = LOWER(?))`,
+		g, p, u, u,
 	).Scan(&count)
 	return err == nil && count > 0
 }
@@ -822,7 +1153,7 @@ func (s *Store) ListGroupMembers(groupName string) []GroupMember {
 	return out
 }
 
-// ListGroups returns distinct group names ordered alphabetically.
+// ListGroups returns distinct group names ordered alphabetically across defined groups and memberships.
 func (s *Store) ListGroups() []string {
 	s.mu.RLock()
 	db := s.db
@@ -830,16 +1161,24 @@ func (s *Store) ListGroups() []string {
 	if db == nil {
 		return nil
 	}
-	rows, err := db.Query(`SELECT DISTINCT group_name FROM user_groups ORDER BY group_name ASC`)
+	rows, err := db.Query(`SELECT name FROM bot_groups UNION SELECT DISTINCT group_name FROM user_groups ORDER BY 1 ASC`)
 	if err != nil {
 		return nil
 	}
 	defer func() { _ = rows.Close() }()
 	var out []string
+	seen := make(map[string]struct{})
 	for rows.Next() {
 		var g string
 		if rows.Scan(&g) == nil {
-			out = append(out, g)
+			low := strings.ToLower(strings.TrimSpace(g))
+			if low == "" {
+				continue
+			}
+			if _, ok := seen[low]; !ok {
+				seen[low] = struct{}{}
+				out = append(out, g)
+			}
 		}
 	}
 	return out

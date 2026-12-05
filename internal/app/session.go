@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -95,6 +96,7 @@ type Session struct {
 	lastSBBridgeKey   string
 	onOBSStatus       func(st obs.ClientStatus)
 	extraOBSStatus    []func(st obs.ClientStatus)
+	obsConnected      atomic.Bool
 
 	idleProvider    func() time.Duration
 	userIdle        bool
@@ -437,6 +439,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			UpdateRedemptionStatus: s.UpdatePlatformRedemptionStatus,
 			PlatformAction:         s.ExecutePlatformAction,
 			LookupChannelInfo:      s.LookupBotChannelInfo,
+			LookupBroadcasterInfo:  s.LookupBotBroadcasterInfo,
 			OverlayBroadcast: func(pluginUUID, eventName, jsonPayload string) {
 				if s.wsServer != nil {
 					s.wsServer.BroadcastPluginEvent(pluginUUID, eventName, jsonPayload)
@@ -464,6 +467,10 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			},
 			OnOBSStatus: func(st obs.ClientStatus) {
 				s.handleOBSStatusForVoiceSubtitles(st)
+				connected := st.State == obs.StateConnected
+				if prev := s.obsConnected.Swap(connected); prev != connected && s.sbServer != nil {
+					s.sbServer.BroadcastOBSConnectionState(connected, st.Address)
+				}
 				s.mu.RLock()
 				fn := s.onOBSStatus
 				extras := slices.Clone(s.extraOBSStatus)
@@ -477,10 +484,44 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 					}
 				}
 			},
-			OnOBSEvent:             s.handleOBSEventForVoiceSubtitles,
+			OnOBSEvent: func(ev obs.Event) {
+				s.handleOBSEventForVoiceSubtitles(ev)
+				if s.sbServer != nil {
+					s.sbServer.BroadcastOBSEvent(ev.Type, ev.Data)
+				}
+			},
 			ControlVoiceSubtitles:  s.ControlVoiceSubtitles,
 			IsVoiceSubtitlesPaused: s.IsVoiceSubtitlesPaused,
-			Logf:                   log.Printf,
+			OnCommandTriggered: func(cmd config.BotCommandDef, ev *chat.Event, rawInput string) {
+				if s.sbServer == nil || ev == nil {
+					return
+				}
+				cmdName := strings.TrimSpace(cmd.Name)
+				if cmdName == "" {
+					cmdName = cmd.Trigger
+				}
+				s.sbServer.BroadcastCommandTriggered(cmd.ID, cmdName, cmd.Trigger, ev.Platform, ev.UserID, ev.UserName, ev.DisplayName, rawInput)
+			},
+			OnActionLifecycle: func(actionID, actionName string, completed bool) {
+				if s.sbServer != nil {
+					s.sbServer.BroadcastActionLifecycle(actionID, actionName, completed)
+				}
+			},
+			BotControl: s.handleBotControlSubAction,
+			Logf:       log.Printf,
+		})
+		botStore.SetOnGlobalVarChange(func(ch bot.GlobalVarChange) {
+			if s.sbServer == nil || !s.sbServer.IsActive() {
+				return
+			}
+			var oldVal, newVal any
+			if ch.HasOld {
+				oldVal = parseTypedBotVarValue(ch.OldKind, ch.OldValue)
+			}
+			if !ch.Deleted {
+				newVal = parseTypedBotVarValue(ch.NewKind, ch.NewValue)
+			}
+			s.sbServer.BroadcastGlobalVariableUpdated(ch.Key, oldVal, newVal, !ch.Ephemeral)
 		})
 	}
 
@@ -537,6 +578,24 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 					args[k] = botActionValueToString(v)
 				}
 				return s.botEngine.RunActionAsync(req.GetActionIdOrName(), args, req.GetRunImmediately())
+			},
+			OnOBS: func(ctx context.Context, _ string, req *pluginv1.OBSRequest) (*pluginv1.OBSResponse, error) {
+				return s.handlePluginOBS(ctx, req)
+			},
+			OnPlaySound: func(ctx context.Context, _ string, req *pluginv1.PlaySoundRequest) (*pluginv1.PlaySoundResponse, error) {
+				return s.handlePluginPlaySound(ctx, req)
+			},
+			OnGroup: func(_ context.Context, _ string, req *pluginv1.GroupRequest) (*pluginv1.GroupResponse, error) {
+				return s.handlePluginGroup(req)
+			},
+			OnListVars: func(_ context.Context, _ string, req *pluginv1.ListVarsRequest) (*pluginv1.ListVarsResponse, error) {
+				return s.handlePluginListVars(req)
+			},
+			OnPlatformAction: func(ctx context.Context, _ string, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
+				return s.handlePluginPlatformAction(ctx, req)
+			},
+			OnBotControl: func(_ context.Context, _ string, req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error) {
+				return s.handlePluginBotControl(req)
 			},
 		},
 	})
@@ -3951,6 +4010,10 @@ func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
 	if modEvent == nil || s.queue == nil {
 		return
 	}
+	if s.sbServer != nil && s.sbServer.IsActive() {
+		modCopy := *modEvent
+		s.sbServer.BroadcastModerationEvent(&modCopy)
+	}
 	if s.pluginMgr != nil {
 		modCopy := *modEvent
 		s.pluginMgr.DispatchModerationEvent(&modCopy)
@@ -4010,24 +4073,54 @@ func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
 
 // PlaySoundFile decodes and plays an audio file (.wav or .mp3) through the active Session audio player.
 func (s *Session) PlaySoundFile(path string) error {
+	_, err := s.PlaySoundFileWithOptions(context.Background(), path, 1.0, false)
+	return err
+}
+
+// PlaySoundFileWithOptions decodes and plays a .wav or .mp3 file with gain scaling and optional blocking until completion.
+func (s *Session) PlaySoundFileWithOptions(ctx context.Context, path string, volume float32, finishBeforeContinuing bool) (float64, error) {
 	if s.IsPanicked() {
-		return nil
+		return 0, nil
 	}
 	clean := strings.TrimSpace(path)
 	if clean == "" {
-		return errors.New("sound file path cannot be empty")
+		return 0, errors.New("sound file path cannot be empty")
 	}
 	samples, rate, err := audio.LoadAlertSoundFile(clean)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	var durationSec float64
+	if rate > 0 {
+		durationSec = float64(len(samples)) / float64(rate)
+	}
+	gain := volume
+	if gain <= 0 {
+		gain = 1.0
+	}
+	if gain > 2.0 {
+		gain = 2.0
 	}
 	s.mu.RLock()
 	player := s.player
 	s.mu.RUnlock()
-	if player == nil {
-		return nil
+	if player != nil {
+		if err := player.PlayWithOptions(samples, rate, audio.PlayOptions{Gain: gain, Pan: 0}); err != nil {
+			return 0, err
+		}
 	}
-	return player.Play(samples, rate)
+	if finishBeforeContinuing && durationSec > 0 {
+		waitDur := time.Duration(min(durationSec, 300.0) * float64(time.Second))
+		if waitDur > 0 {
+			timer := time.NewTimer(waitDur)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+		}
+	}
+	return durationSec, nil
 }
 
 // ConnectedOutboundChatPlatforms returns currently connected outbound chat platform IDs in canonical order.
@@ -4210,6 +4303,12 @@ func (s *Session) ModeratePlatformUser(ctx context.Context, platform, action, us
 		if s.kickConnector == nil {
 			return errors.New("kick connector unavailable")
 		}
+		targetID := strings.TrimSpace(userID)
+		if targetID == "" && strings.TrimSpace(userName) != "" && (act == "timeout" || act == "ban" || act == "unban" || act == "untimeout") {
+			if chInfo, exists, lErr := s.kickConnector.LookupChannel(ctx, userName); lErr == nil && exists && chInfo.BroadcasterUserID > 0 {
+				targetID = strconv.FormatInt(chInfo.BroadcasterUserID, 10)
+			}
+		}
 		switch act {
 		case "delete", "delete_message":
 			return s.kickConnector.DeleteChatMessage(ctx, messageID)
@@ -4217,9 +4316,11 @@ func (s *Session) ModeratePlatformUser(ctx context.Context, platform, action, us
 			if durationSec <= 0 {
 				durationSec = 600
 			}
-			return s.kickConnector.BanOrTimeoutUser(ctx, userID, durationSec, reason)
+			return s.kickConnector.BanOrTimeoutUser(ctx, targetID, durationSec, reason)
 		case "ban":
-			return s.kickConnector.BanOrTimeoutUser(ctx, userID, 0, reason)
+			return s.kickConnector.BanOrTimeoutUser(ctx, targetID, 0, reason)
+		case "unban", "untimeout":
+			return s.kickConnector.UnbanUser(ctx, targetID)
 		default:
 			return fmt.Errorf("unsupported kick moderation action %q", action)
 		}
@@ -4351,18 +4452,40 @@ func (s *Session) executeTwitchPlatformAction(ctx context.Context, op string, re
 	}
 
 	switch op {
-	case "lookup_user":
+	case "lookup_user", "lookup_user_by_id":
 		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
-		info, exists, err := s.twitchConnector.LookupUser(ctx, target)
+		var (
+			info   twitch.UserInfo
+			exists bool
+			err    error
+		)
+		if op == "lookup_user_by_id" || strings.EqualFold(strings.TrimSpace(req.Mode), "by_id") {
+			info, exists, err = s.twitchConnector.LookupUserByID(ctx, target)
+		} else {
+			info, exists, err = s.twitchConnector.LookupUser(ctx, target)
+		}
 		if err != nil {
 			return bot.PlatformActionResult{}, err
 		}
-		return bot.PlatformActionResult{
+		res := bot.PlatformActionResult{
 			ResolvedUser:    info.Login,
 			ResolvedDisplay: info.DisplayName,
 			ResolvedID:      info.ID,
+			ProfileImageURL: info.ProfileImageURL,
+			Description:     info.Description,
+			BroadcasterType: info.BroadcasterType,
+			CreatedAt:       info.CreatedAt,
 			UserExists:      &exists,
-		}, nil
+		}
+		if exists && info.ID != "" {
+			if chInfo, found, chErr := s.twitchConnector.GetChannelInfo(ctx, info.ID, info.Login); chErr == nil && found {
+				res.StreamTitle = chInfo.Title
+				res.Category = chInfo.Category
+				res.CategoryID = chInfo.CategoryID
+				res.Tags = chInfo.Tags
+			}
+		}
+		return res, nil
 
 	case "broadcaster_info":
 		info, err := s.twitchConnector.GetBroadcasterInfo(ctx)
@@ -4394,9 +4517,13 @@ func (s *Session) executeTwitchPlatformAction(ctx context.Context, op string, re
 	case "shoutout":
 		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
 		if target == "" {
-			return bot.PlatformActionResult{}, errors.New("shoutout target username is required")
+			return bot.PlatformActionResult{}, errors.New("shoutout target username or id is required")
 		}
-		resolvedUser, resolvedID, err := s.twitchConnector.SendShoutoutAs(ctx, "", target, req.SendAs)
+		targetID, targetLogin := "", target
+		if strings.EqualFold(strings.TrimSpace(req.Mode), "by_id") {
+			targetID, targetLogin = target, ""
+		}
+		resolvedUser, resolvedID, err := s.twitchConnector.SendShoutoutAs(ctx, targetID, targetLogin, req.SendAs)
 		if err != nil {
 			return bot.PlatformActionResult{}, err
 		}
@@ -4459,7 +4586,11 @@ func (s *Session) executeTwitchPlatformAction(ctx context.Context, op string, re
 			return bot.PlatformActionResult{}, nil
 		}
 		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
-		resolvedUser, resolvedID, err := s.twitchConnector.StartRaid(ctx, "", target)
+		targetID, targetLogin := "", target
+		if strings.EqualFold(strings.TrimSpace(req.Mode), "by_id") {
+			targetID, targetLogin = target, ""
+		}
+		resolvedUser, resolvedID, err := s.twitchConnector.StartRaid(ctx, targetID, targetLogin)
 		if err != nil {
 			return bot.PlatformActionResult{}, err
 		}
@@ -4499,13 +4630,204 @@ func (s *Session) executeTwitchPlatformAction(ctx context.Context, op string, re
 		}
 		catID := ""
 		if catInput != "" {
-			var err error
-			catID, err = s.twitchConnector.ResolveGameID(ctx, catInput)
-			if err != nil {
-				return bot.PlatformActionResult{}, err
+			if strings.EqualFold(strings.TrimSpace(req.Mode), "game_id") {
+				catID = catInput
+			} else {
+				var err error
+				catID, err = s.twitchConnector.ResolveGameID(ctx, catInput)
+				if err != nil {
+					return bot.PlatformActionResult{}, err
+				}
 			}
 		}
 		if err := s.twitchConnector.ModifyChannelInfo(ctx, title, catID, tags); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "create_poll":
+		pollID, err := s.twitchConnector.CreatePoll(ctx, req.Text, req.Choices, req.Duration, req.Cost)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{ResolvedID: pollID}, nil
+
+	case "end_poll":
+		pollID := strings.TrimSpace(req.ExtraID)
+		if pollID == "" {
+			pollID = strings.TrimSpace(req.Target)
+		}
+		if err := s.twitchConnector.EndPoll(ctx, pollID, req.Mode); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "create_prediction":
+		predID, err := s.twitchConnector.CreatePrediction(ctx, req.Text, req.Choices, req.Duration)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{ResolvedID: predID}, nil
+
+	case "end_prediction":
+		predID := strings.TrimSpace(req.ExtraID)
+		if predID == "" {
+			predID = strings.TrimSpace(req.Target)
+		}
+		if err := s.twitchConnector.EndPrediction(ctx, predID, req.Mode, req.Prompt); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "whisper":
+		if err := s.twitchConnector.SendWhisperAs(ctx, "", req.Target, req.Text, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "warn_user":
+		reason := strings.TrimSpace(req.Description)
+		if reason == "" {
+			reason = strings.TrimSpace(req.Text)
+		}
+		if err := s.twitchConnector.WarnUserAs(ctx, "", req.Target, reason, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "add_moderator":
+		if err := s.twitchConnector.AddModerator(ctx, "", req.Target); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "remove_moderator":
+		if err := s.twitchConnector.RemoveModerator(ctx, "", req.Target); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "add_vip":
+		if err := s.twitchConnector.AddVIP(ctx, "", req.Target); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "remove_vip":
+		if err := s.twitchConnector.RemoveVIP(ctx, "", req.Target); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "list_vips":
+		vips, err := s.twitchConnector.ListVIPs(ctx)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		raw, err := json.Marshal(vips)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{JSONResult: string(raw)}, nil
+
+	case "get_clips":
+		clipOpts := twitch.ClipQueryOptions{
+			StartedAt: strings.TrimSpace(req.Description),
+			EndedAt:   strings.TrimSpace(req.Color),
+			First:     req.Cost,
+		}
+		if clipOpts.First <= 0 {
+			clipOpts.First = req.Duration
+		}
+		switch strings.ToLower(strings.TrimSpace(req.Mode)) {
+		case "game":
+			gID := strings.TrimSpace(req.ExtraID)
+			if gID == "" {
+				gID = strings.TrimSpace(req.Target)
+			}
+			clipOpts.GameID = gID
+		case "user":
+			clipOpts.BroadcasterLogin = strings.TrimSpace(req.Target)
+		case "user_id":
+			clipOpts.BroadcasterID = strings.TrimSpace(req.Target)
+		}
+		switch strings.ToLower(strings.TrimSpace(req.ExtraID)) {
+		case "featured_true":
+			v := true
+			clipOpts.IsFeatured = &v
+		case "featured_false":
+			v := false
+			clipOpts.IsFeatured = &v
+		}
+		clips, err := s.twitchConnector.GetClips(ctx, clipOpts)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		raw, err := json.Marshal(clips)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{JSONResult: string(raw)}, nil
+
+	case "update_reward":
+		rewardKey := strings.TrimSpace(req.RewardID)
+		if rewardKey == "" {
+			rewardKey = strings.TrimSpace(req.Target)
+		}
+		valInt := req.Cost
+		if valInt == 0 {
+			valInt = req.Duration
+		}
+		promptVal := req.Prompt
+		if promptVal == "" {
+			promptVal = req.Description
+		}
+		var upd twitch.CustomRewardUpdate
+		switch strings.ToLower(strings.TrimSpace(req.Mode)) {
+		case "title":
+			t := req.Text
+			upd.Title = &t
+		case "prompt":
+			p := promptVal
+			upd.Prompt = &p
+		case "color":
+			clr := strings.TrimSpace(req.Color)
+			upd.BackgroundColor = &clr
+		case "cost":
+			cVal := valInt
+			upd.Cost = &cVal
+			upd.CostAdditive = req.Additive
+		case "cooldown":
+			cdVal := valInt
+			upd.GlobalCooldownSec = &cdVal
+			upd.CooldownAdditive = req.Additive
+		case "max_per_stream":
+			mps := valInt
+			upd.MaxPerStream = &mps
+			upd.MaxPerStreamAdditive = req.Additive
+		case "max_per_user_per_stream":
+			mpups := valInt
+			upd.MaxPerUserPerStream = &mpups
+			upd.MaxPerUserAdditive = req.Additive
+		default: // "all"
+			if req.Text != "" {
+				t := req.Text
+				upd.Title = &t
+			}
+			if promptVal != "" {
+				p := promptVal
+				upd.Prompt = &p
+			}
+			if strings.TrimSpace(req.Color) != "" {
+				clr := strings.TrimSpace(req.Color)
+				upd.BackgroundColor = &clr
+			}
+			if valInt > 0 {
+				cVal := valInt
+				upd.Cost = &cVal
+			}
+		}
+		if err := s.twitchConnector.UpdateCustomReward(ctx, rewardKey, upd); err != nil {
 			return bot.PlatformActionResult{}, err
 		}
 		return bot.PlatformActionResult{}, nil
@@ -4581,6 +4903,60 @@ func (s *Session) executeKickPlatformAction(ctx context.Context, op string, req 
 	default:
 		return bot.PlatformActionResult{}, fmt.Errorf("unsupported kick platform action %q", req.Operation)
 	}
+}
+
+// LookupBotBroadcasterInfo returns cached broadcaster identity (without blocking network I/O)
+// so Bot Automation events and commands expose broadcastUser, broadcastUserName, and broadcastUserId.
+func (s *Session) LookupBotBroadcasterInfo(platform string) (id, login, displayName string) {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		plat = "twitch"
+	}
+	switch plat {
+	case "twitch":
+		if s.twitchOAuth != nil && s.twitchOAuth.HasToken() {
+			uid, ulogin, udisp := s.twitchOAuth.StoredUser()
+			if uid != "" || ulogin != "" || udisp != "" {
+				return uid, ulogin, udisp
+			}
+		}
+		if s.twitchConnector != nil {
+			if ch := strings.TrimSpace(s.twitchConnector.Channel()); ch != "" {
+				return "", strings.ToLower(ch), ch
+			}
+		}
+	case "kick":
+		if s.kickOAuth != nil && s.kickOAuth.HasToken() {
+			if tok, err := s.kickOAuth.LoadToken(); err == nil && tok != nil {
+				var idStr string
+				if tok.BroadcasterUserID > 0 {
+					idStr = strconv.FormatInt(tok.BroadcasterUserID, 10)
+				}
+				disp := strings.TrimSpace(tok.Username)
+				slug := strings.TrimSpace(tok.Slug)
+				if disp == "" {
+					disp = slug
+				}
+				if idStr != "" || slug != "" || disp != "" {
+					return idStr, slug, disp
+				}
+			}
+		}
+		if s.kickConnector != nil {
+			if ch := strings.TrimSpace(s.kickConnector.Channel()); ch != "" {
+				return "", strings.ToLower(ch), ch
+			}
+		}
+	case "youtube":
+		if cfg := s.Config(); cfg != nil {
+			if platCfg, ok := cfg.Platforms["youtube"]; ok {
+				if ch := strings.TrimSpace(platCfg.AccountName); ch != "" {
+					return "", ch, ch
+				}
+			}
+		}
+	}
+	return "", "", ""
 }
 
 // LookupBotChannelInfo lazily fetches a broadcaster's current or most recent stream title and category
@@ -4723,4 +5099,588 @@ func botVarToActionValue(kind, val string) *pluginv1.ActionValue {
 		}
 	}
 	return &pluginv1.ActionValue{Kind: &pluginv1.ActionValue_StringVal{StringVal: val}}
+}
+
+func (s *Session) handlePluginOBS(ctx context.Context, req *pluginv1.OBSRequest) (*pluginv1.OBSResponse, error) {
+	if s.botEngine == nil || s.botEngine.OBSClient() == nil {
+		return nil, errors.New("obs client unavailable")
+	}
+	client := s.botEngine.OBSClient()
+	op := strings.ToLower(strings.TrimSpace(req.GetOperation()))
+	if op == "" {
+		op = "raw"
+	}
+	switch op {
+	case "status":
+		return &pluginv1.OBSResponse{
+			Connected:        client.IsConnected(),
+			CurrentScene:     client.CurrentProgramScene(),
+			ResponseDataJson: "{}",
+		}, nil
+	case "connect":
+		if err := s.botEngine.ConnectOBS(ctx); err != nil {
+			return nil, err
+		}
+		return &pluginv1.OBSResponse{
+			Connected:        client.IsConnected(),
+			CurrentScene:     client.CurrentProgramScene(),
+			ResponseDataJson: "{}",
+		}, nil
+	case "disconnect":
+		s.botEngine.DisconnectOBS()
+		return &pluginv1.OBSResponse{
+			Connected:        client.IsConnected(),
+			CurrentScene:     client.CurrentProgramScene(),
+			ResponseDataJson: "{}",
+		}, nil
+	case "raw":
+		respData, err := client.CustomRequest(ctx, req.GetRequestType(), req.GetRequestDataJson())
+		if err != nil {
+			return nil, err
+		}
+		jsonStr := "{}"
+		if len(respData) > 0 {
+			if raw, mErr := json.Marshal(respData); mErr == nil {
+				jsonStr = string(raw)
+			}
+		}
+		return &pluginv1.OBSResponse{
+			Connected:        client.IsConnected(),
+			CurrentScene:     client.CurrentProgramScene(),
+			ResponseDataJson: jsonStr,
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported obs operation %q", req.GetOperation())
+	}
+}
+
+func (s *Session) handlePluginPlaySound(ctx context.Context, req *pluginv1.PlaySoundRequest) (*pluginv1.PlaySoundResponse, error) {
+	dur, err := s.PlaySoundFileWithOptions(ctx, req.GetFilePath(), req.GetVolume(), req.GetFinishBeforeContinuing())
+	if err != nil {
+		return nil, err
+	}
+	return &pluginv1.PlaySoundResponse{DurationSeconds: dur}, nil
+}
+
+func (s *Session) handlePluginGroup(req *pluginv1.GroupRequest) (*pluginv1.GroupResponse, error) {
+	if s.botEngine == nil || s.botEngine.Store() == nil {
+		return nil, errors.New("bot store unavailable")
+	}
+	st := s.botEngine.Store()
+	op := strings.ToLower(strings.TrimSpace(req.GetOperation()))
+	grp := strings.TrimSpace(req.GetGroupName())
+	plat := strings.ToLower(strings.TrimSpace(req.GetPlatform()))
+	if plat == "" {
+		plat = "twitch"
+	}
+	uid := strings.TrimSpace(req.GetUserId())
+	uname := strings.TrimSpace(req.GetUserName())
+
+	switch op {
+	case "exists":
+		return &pluginv1.GroupResponse{Result: st.GroupExists(grp)}, nil
+	case "add_group":
+		if err := st.AddGroup(grp); err != nil {
+			return nil, err
+		}
+		return &pluginv1.GroupResponse{Result: true}, nil
+	case "delete_group":
+		if err := st.DeleteGroup(grp); err != nil {
+			return nil, err
+		}
+		return &pluginv1.GroupResponse{Result: true}, nil
+	case "clear_group":
+		if err := st.ClearGroup(grp); err != nil {
+			return nil, err
+		}
+		return &pluginv1.GroupResponse{Result: true}, nil
+	case "list_groups":
+		return &pluginv1.GroupResponse{Result: true, Groups: st.ListGroups()}, nil
+	case "add_user":
+		if uid == "" {
+			uid = strings.ToLower(strings.TrimPrefix(uname, "@"))
+		}
+		if err := st.AddUserToGroup(grp, plat, uid, uname); err != nil {
+			return nil, err
+		}
+		return &pluginv1.GroupResponse{Result: true}, nil
+	case "remove_user":
+		var err error
+		if uid != "" {
+			err = st.RemoveUserFromGroup(grp, plat, uid)
+		} else {
+			err = st.RemoveUserFromGroupByName(grp, plat, uname)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &pluginv1.GroupResponse{Result: true}, nil
+	case "in_group":
+		var ok bool
+		if uid != "" {
+			ok = st.IsUserInGroup(grp, plat, uid)
+			if !ok && uname != "" {
+				ok = st.IsUserInGroupByName(grp, plat, uname)
+			}
+		} else {
+			ok = st.IsUserInGroupByName(grp, plat, uname)
+		}
+		return &pluginv1.GroupResponse{Result: ok}, nil
+	case "list_members":
+		members := st.ListGroupMembers(grp)
+		out := make([]*pluginv1.GroupMemberInfo, 0, len(members))
+		for _, m := range members {
+			out = append(out, &pluginv1.GroupMemberInfo{
+				GroupName: m.GroupName,
+				Platform:  m.Platform,
+				UserId:    m.UserID,
+				UserName:  m.UserName,
+			})
+		}
+		return &pluginv1.GroupResponse{Result: true, Members: out}, nil
+	default:
+		return nil, fmt.Errorf("unsupported group operation %q", req.GetOperation())
+	}
+}
+
+func (s *Session) handlePluginListVars(req *pluginv1.ListVarsRequest) (*pluginv1.ListVarsResponse, error) {
+	if s.botEngine == nil || s.botEngine.Store() == nil {
+		return nil, errors.New("bot store unavailable")
+	}
+	st := s.botEngine.Store()
+	if req.GetDeleteAll() && req.GetScope() == pluginv1.VarScope_VAR_SCOPE_USER_PERSISTENT {
+		if err := st.DeleteAllUserVarsByKey(req.GetPlatform(), req.GetKey()); err != nil {
+			return nil, err
+		}
+		return &pluginv1.ListVarsResponse{}, nil
+	}
+
+	var items []*pluginv1.VarItem
+	switch req.GetScope() {
+	case pluginv1.VarScope_VAR_SCOPE_USER_PERSISTENT:
+		entries := st.ListUserVarsByKey(req.GetPlatform(), req.GetKey())
+		items = make([]*pluginv1.VarItem, 0, len(entries))
+		for _, e := range entries {
+			items = append(items, &pluginv1.VarItem{
+				Platform:      e.Platform,
+				UserId:        e.UserID,
+				Key:           e.Key,
+				Value:         botVarToActionValue(e.Kind, e.Value),
+				UpdatedAtUnix: e.UpdatedAt,
+			})
+		}
+	case pluginv1.VarScope_VAR_SCOPE_GLOBAL_EPHEMERAL:
+		entries := st.ListGlobalVars(true)
+		items = make([]*pluginv1.VarItem, 0, len(entries))
+		for _, e := range entries {
+			items = append(items, &pluginv1.VarItem{
+				Key:           e.Key,
+				Value:         botVarToActionValue(e.Kind, e.Value),
+				UpdatedAtUnix: e.UpdatedAt,
+			})
+		}
+	default:
+		entries := st.ListGlobalVars(false)
+		items = make([]*pluginv1.VarItem, 0, len(entries))
+		for _, e := range entries {
+			items = append(items, &pluginv1.VarItem{
+				Key:           e.Key,
+				Value:         botVarToActionValue(e.Kind, e.Value),
+				UpdatedAtUnix: e.UpdatedAt,
+			})
+		}
+	}
+	return &pluginv1.ListVarsResponse{Items: items}, nil
+}
+
+func (s *Session) handlePluginPlatformAction(ctx context.Context, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
+	plat := strings.ToLower(strings.TrimSpace(req.GetPlatform()))
+	if plat == "" {
+		plat = "twitch"
+	}
+	op := strings.ToLower(strings.TrimSpace(req.GetOperation()))
+	switch op {
+	case "broadcaster_cached":
+		id, login, disp := s.LookupBotBroadcasterInfo(plat)
+		return &pluginv1.PlatformActionResponse{
+			ResolvedId:      id,
+			ResolvedUser:    login,
+			ResolvedDisplay: disp,
+			UserExists:      id != "" || login != "" || disp != "",
+		}, nil
+	case "bot_info":
+		if plat == "twitch" && s.twitchBotOAuth != nil && s.twitchBotOAuth.HasToken() {
+			id, login, disp := s.twitchBotOAuth.StoredUser()
+			if id != "" || login != "" || disp != "" {
+				return &pluginv1.PlatformActionResponse{
+					ResolvedId:      id,
+					ResolvedUser:    login,
+					ResolvedDisplay: disp,
+					UserExists:      true,
+				}, nil
+			}
+		}
+		id, login, disp := s.LookupBotBroadcasterInfo(plat)
+		return &pluginv1.PlatformActionResponse{
+			ResolvedId:      id,
+			ResolvedUser:    login,
+			ResolvedDisplay: disp,
+			UserExists:      id != "" || login != "" || disp != "",
+		}, nil
+	case "list_rewards":
+		var out []*pluginv1.PlatformRewardInfo
+		switch plat {
+		case "twitch":
+			rewards, err := s.ListTwitchCustomRewards(ctx)
+			if err != nil {
+				return nil, err
+			}
+			out = make([]*pluginv1.PlatformRewardInfo, 0, len(rewards))
+			for _, r := range rewards {
+				out = append(out, &pluginv1.PlatformRewardInfo{
+					Id:            r.ID,
+					Title:         r.Title,
+					Prompt:        r.Prompt,
+					Cost:          int32(r.Cost),
+					InputRequired: r.IsUserInputRequired,
+					Paused:        r.IsPaused,
+					Enabled:       r.IsEnabled,
+				})
+			}
+		case "kick":
+			rewards, err := s.ListKickCustomRewards(ctx)
+			if err != nil {
+				return nil, err
+			}
+			out = make([]*pluginv1.PlatformRewardInfo, 0, len(rewards))
+			for _, r := range rewards {
+				out = append(out, &pluginv1.PlatformRewardInfo{
+					Id:            r.ID,
+					Title:         r.Title,
+					Prompt:        r.Prompt,
+					Cost:          int32(r.Cost),
+					InputRequired: r.IsUserInputRequired,
+					Paused:        r.IsPaused,
+					Enabled:       r.IsEnabled,
+				})
+			}
+		default:
+			return nil, fmt.Errorf("list_rewards not supported on platform %q", plat)
+		}
+		return &pluginv1.PlatformActionResponse{Rewards: out}, nil
+	case "redemption_status":
+		if err := s.UpdatePlatformRedemptionStatus(ctx, plat, req.GetRewardId(), req.GetRedemptionId(), req.GetMode()); err != nil {
+			return nil, err
+		}
+		return &pluginv1.PlatformActionResponse{UserExists: true}, nil
+	}
+
+	res, err := s.ExecutePlatformAction(ctx, bot.PlatformActionRequest{
+		Platform:    plat,
+		Operation:   op,
+		Mode:        req.GetMode(),
+		Target:      req.GetTarget(),
+		RewardID:    req.GetRewardId(),
+		Text:        req.GetText(),
+		Description: req.GetDescription(),
+		Color:       req.GetColor(),
+		SendAs:      req.GetSendAs(),
+		Category:    req.GetCategory(),
+		Tags:        req.GetTags(),
+		Duration:    int(req.GetDuration()),
+		Choices:     req.GetChoices(),
+		Cost:        int(req.GetCost()),
+		Prompt:      req.GetPrompt(),
+		Additive:    req.GetAdditive(),
+		ExtraID:     req.GetExtraId(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := &pluginv1.PlatformActionResponse{
+		ClipUrl:         res.ClipURL,
+		ResolvedUser:    res.ResolvedUser,
+		ResolvedDisplay: res.ResolvedDisplay,
+		ResolvedId:      res.ResolvedID,
+		ResolvedTitle:   res.ResolvedTitle,
+		StreamTitle:     res.StreamTitle,
+		Category:        res.Category,
+		CategoryId:      res.CategoryID,
+		Tags:            res.Tags,
+		ProfileImageUrl: res.ProfileImageURL,
+		Description:     res.Description,
+		BroadcasterType: res.BroadcasterType,
+		CreatedAt:       res.CreatedAt,
+		JsonResult:      res.JSONResult,
+	}
+	if res.UserExists != nil {
+		out.UserExists = *res.UserExists
+	}
+	if res.IsFollowing != nil {
+		out.IsFollowing = *res.IsFollowing
+	}
+	if !res.FollowedAt.IsZero() {
+		out.FollowedAtUnix = res.FollowedAt.Unix()
+	}
+	return out, nil
+}
+
+func resolveBotControlEnabled(mode string, current bool) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "enable", "enabled", "true", "on", "1":
+		return true
+	case "disable", "disabled", "false", "off", "0":
+		return false
+	case "toggle":
+		return !current
+	default:
+		return current
+	}
+}
+
+func (s *Session) handleBotControlSubAction(req bot.BotControlRequest) (bool, error) {
+	if s.botEngine == nil {
+		return false, errors.New("bot engine unavailable")
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	return s.setBotTargetEnabled(req.Operation, req.Target, func(cur bool) bool {
+		return resolveBotControlEnabled(mode, cur)
+	})
+}
+
+func (s *Session) setBotTargetEnabled(op, target string, nextFn func(bool) bool) (bool, error) {
+	if s.botEngine == nil {
+		return false, errors.New("bot engine unavailable")
+	}
+	normOp := strings.ToLower(strings.TrimSpace(op))
+	needle := strings.TrimSpace(target)
+	if needle == "" {
+		return false, nil
+	}
+	matched := false
+	err := s.UpdateConfig(func(c *config.Config) {
+		switch normOp {
+		case "set_action_enabled":
+			for i := range c.Bot.Actions {
+				if c.Bot.Actions[i].ID == needle || strings.EqualFold(c.Bot.Actions[i].Name, needle) {
+					c.Bot.Actions[i].Enabled = nextFn(c.Bot.Actions[i].Enabled)
+					matched = true
+				}
+			}
+		case "set_action_group_enabled":
+			for i := range c.Bot.Actions {
+				if strings.EqualFold(strings.TrimSpace(c.Bot.Actions[i].Group), needle) {
+					c.Bot.Actions[i].Enabled = nextFn(c.Bot.Actions[i].Enabled)
+					matched = true
+				}
+			}
+		case "set_command_enabled":
+			for i := range c.Bot.Commands {
+				cmd := &c.Bot.Commands[i]
+				if cmd.ID == needle || strings.EqualFold(cmd.Name, needle) || strings.EqualFold(cmd.Trigger, needle) {
+					cmd.Enabled = nextFn(cmd.Enabled)
+					matched = true
+				}
+			}
+		case "set_timer_enabled":
+			for i := range c.Bot.Timers {
+				if c.Bot.Timers[i].ID == needle || strings.EqualFold(c.Bot.Timers[i].Name, needle) {
+					c.Bot.Timers[i].Enabled = nextFn(c.Bot.Timers[i].Enabled)
+					matched = true
+				}
+			}
+		}
+	})
+	if err != nil {
+		return false, err
+	}
+	if matched {
+		s.botEngine.SyncConfig()
+	}
+	return matched, nil
+}
+
+func (s *Session) handlePluginBotControl(req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error) {
+	if s.botEngine == nil {
+		return nil, errors.New("bot engine unavailable")
+	}
+	op := strings.ToLower(strings.TrimSpace(req.GetOperation()))
+	target := strings.TrimSpace(req.GetTarget())
+
+	matchAction := func(a config.BotActionDef, needle string) bool {
+		return a.ID == needle || strings.EqualFold(a.Name, needle)
+	}
+	matchCommand := func(c config.BotCommandDef, needle string) bool {
+		return c.ID == needle || strings.EqualFold(c.Name, needle) || strings.EqualFold(c.Trigger, needle)
+	}
+	matchTimer := func(tm config.BotTimerDef, needle string) bool {
+		return tm.ID == needle || strings.EqualFold(tm.Name, needle)
+	}
+
+	switch op {
+	case "action_exists":
+		cfg := s.Config()
+		if cfg == nil {
+			return &pluginv1.BotControlResponse{}, nil
+		}
+		for _, a := range cfg.Bot.Actions {
+			if matchAction(a, target) {
+				return &pluginv1.BotControlResponse{Result: true}, nil
+			}
+		}
+		return &pluginv1.BotControlResponse{Result: false}, nil
+
+	case "list_actions":
+		cfg := s.Config()
+		if cfg == nil {
+			return &pluginv1.BotControlResponse{}, nil
+		}
+		out := make([]*pluginv1.BotActionInfo, 0, len(cfg.Bot.Actions))
+		for _, a := range cfg.Bot.Actions {
+			out = append(out, &pluginv1.BotActionInfo{
+				Id:      a.ID,
+				Name:    a.Name,
+				Enabled: a.Enabled,
+				Group:   a.Group,
+				QueueId: a.QueueID,
+			})
+		}
+		return &pluginv1.BotControlResponse{Result: true, Actions: out}, nil
+
+	case "set_action_enabled", "set_action_group_enabled", "set_command_enabled", "set_timer_enabled":
+		matched, err := s.setBotTargetEnabled(op, target, func(bool) bool { return req.GetEnabled() })
+		if err != nil {
+			return nil, err
+		}
+		return &pluginv1.BotControlResponse{Result: matched}, nil
+
+	case "list_commands":
+		cfg := s.Config()
+		if cfg == nil {
+			return &pluginv1.BotControlResponse{}, nil
+		}
+		out := make([]*pluginv1.BotCommandInfo, 0, len(cfg.Bot.Commands))
+		for _, cmd := range cfg.Bot.Commands {
+			triggers := make([]string, 0, 1+len(cmd.Aliases))
+			if strings.TrimSpace(cmd.Trigger) != "" {
+				triggers = append(triggers, cmd.Trigger)
+			}
+			for _, al := range cmd.Aliases {
+				if strings.TrimSpace(al) != "" {
+					triggers = append(triggers, al)
+				}
+			}
+			name := cmd.Name
+			if strings.TrimSpace(name) == "" {
+				name = cmd.Trigger
+			}
+			out = append(out, &pluginv1.BotCommandInfo{
+				Id:            cmd.ID,
+				Name:          name,
+				Enabled:       cmd.Enabled,
+				MatchMode:     cmd.MatchMode,
+				Triggers:      triggers,
+				CaseSensitive: cmd.CaseSensitive,
+			})
+		}
+		return &pluginv1.BotControlResponse{Result: true, Commands: out}, nil
+
+	case "command_reset_global_cooldown":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.ResetCommandGlobalCooldown(target)}, nil
+
+	case "command_add_global_cooldown":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.AddCommandGlobalCooldown(target, int(req.GetValue()))}, nil
+
+	case "command_reset_user_cooldown":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.ResetCommandUserCooldown(target, req.GetPlatform(), req.GetUserId())}, nil
+
+	case "command_add_user_cooldown":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.AddCommandUserCooldown(target, req.GetPlatform(), req.GetUserId(), int(req.GetValue()))}, nil
+
+	case "command_reset_all_user_cooldowns":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.ResetCommandAllUserCooldowns(target)}, nil
+
+	case "command_set_global_cooldown_duration":
+		matched := false
+		val := max(0, int(req.GetValue()))
+		if err := s.UpdateConfig(func(c *config.Config) {
+			for i := range c.Bot.Commands {
+				if matchCommand(c.Bot.Commands[i], target) {
+					c.Bot.Commands[i].GlobalCooldownSec = val
+					matched = true
+				}
+			}
+		}); err != nil {
+			return nil, err
+		}
+		if matched {
+			s.botEngine.SyncConfig()
+		}
+		return &pluginv1.BotControlResponse{Result: matched}, nil
+
+	case "command_set_user_cooldown_duration":
+		matched := false
+		val := max(0, int(req.GetValue()))
+		if err := s.UpdateConfig(func(c *config.Config) {
+			for i := range c.Bot.Commands {
+				if matchCommand(c.Bot.Commands[i], target) {
+					c.Bot.Commands[i].UserCooldownSec = val
+					matched = true
+				}
+			}
+		}); err != nil {
+			return nil, err
+		}
+		if matched {
+			s.botEngine.SyncConfig()
+		}
+		return &pluginv1.BotControlResponse{Result: matched}, nil
+
+	case "get_timer_state":
+		cfg := s.Config()
+		if cfg == nil {
+			return &pluginv1.BotControlResponse{}, nil
+		}
+		for _, tm := range cfg.Bot.Timers {
+			if matchTimer(tm, target) {
+				return &pluginv1.BotControlResponse{Result: tm.Enabled}, nil
+			}
+		}
+		return &pluginv1.BotControlResponse{Result: false}, nil
+
+	case "set_timer_interval":
+		matched := false
+		val := max(1, int(req.GetValue()))
+		if err := s.UpdateConfig(func(c *config.Config) {
+			for i := range c.Bot.Timers {
+				if matchTimer(c.Bot.Timers[i], target) {
+					c.Bot.Timers[i].IntervalSeconds = val
+					matched = true
+				}
+			}
+		}); err != nil {
+			return nil, err
+		}
+		if matched {
+			s.botEngine.SyncConfig()
+		}
+		return &pluginv1.BotControlResponse{Result: matched}, nil
+
+	case "pause_queue":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.PauseQueue(target)}, nil
+
+	case "resume_queue":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.ResumeQueue(target, req.GetClear())}, nil
+
+	case "pause_all_queues":
+		s.botEngine.PauseAllQueues()
+		return &pluginv1.BotControlResponse{Result: true}, nil
+
+	case "resume_all_queues":
+		s.botEngine.ResumeAllQueues(req.GetClear())
+		return &pluginv1.BotControlResponse{Result: true}, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported bot_control operation %q", req.GetOperation())
+	}
 }

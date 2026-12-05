@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -46,11 +49,34 @@ func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConf
 	}
 	prevCtx := st.ctx
 	prevActionName := st.currentActionName
+	if st.args == nil {
+		st.args = make(map[string]string)
+	}
+	prevArgActionID, hadArgActionID := st.args["actionId"]
+	prevArgActionName, hadArgActionName := st.args["actionName"]
+	st.args["actionId"] = action.ID
+	st.args["actionName"] = action.Name
 	st.ctx = ctx
 	st.currentActionName = traceActionLabel(action.Name, action.ID)
+	if !st.isTest && e.bridge.OnActionLifecycle != nil {
+		e.bridge.OnActionLifecycle(action.ID, action.Name, false)
+	}
 	defer func() {
+		if !st.isTest && e.bridge.OnActionLifecycle != nil {
+			e.bridge.OnActionLifecycle(action.ID, action.Name, true)
+		}
 		st.ctx = prevCtx
 		st.currentActionName = prevActionName
+		if hadArgActionID {
+			st.args["actionId"] = prevArgActionID
+		} else {
+			delete(st.args, "actionId")
+		}
+		if hadArgActionName {
+			st.args["actionName"] = prevArgActionName
+		} else {
+			delete(st.args, "actionName")
+		}
 	}()
 	if st.channelInfoCache == nil {
 		st.channelInfoCache = make(map[string]ChannelInfo)
@@ -656,6 +682,14 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		if err == nil && updated != nil {
 			mergeUpdatedPluginArgs(st.args, updated)
 		}
+		if isCSharp && err == nil {
+			if saveVar := strings.TrimSpace(sa.Params["save_result_var"]); saveVar != "" {
+				resVal := strconv.FormatBool(cont)
+				st.args[saveVar] = resVal
+				st.recordStep(kind, stepTitle, fmt.Sprintf("%s (saved %s = %s)", sa.PluginActionID, saveVar, resVal), StepStatusOK, time.Since(stepStart))
+				return
+			}
+		}
 		switch {
 		case err != nil:
 			st.recordStep(kind, stepTitle, fmt.Sprintf("%s — error: %v", sa.PluginActionID, err), StepStatusError, time.Since(stepStart))
@@ -692,6 +726,26 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			return
 		}
 		st.recordStep(kind, "Streamer.bot Remote Action", target, StepStatusOK, time.Since(stepStart))
+
+	case "comment":
+		text := e.interpolate(sa.Text, st)
+		title := "Comment"
+		if strings.EqualFold(strings.TrimSpace(sa.Operation), "log") {
+			title = "Log Message"
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("[Bot Log] %s", text)
+			}
+		}
+		st.recordStep(kind, title, truncateTraceDetail(text, 240), StepStatusOK, time.Since(stepStart))
+
+	case "file_io":
+		e.execFileIOSubAction(sa, st)
+
+	case "bot_control":
+		e.execBotControlSubAction(sa, st)
+
+	case "random_group":
+		e.execRandomGroupSubAction(ctx, cfg, sa, st)
 	}
 }
 
@@ -1134,6 +1188,12 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			delete(st.args, "followAge")
 			delete(st.args, "followDate")
 			delete(st.args, "followDateUtc")
+			delete(st.args, "followAgeYears")
+			delete(st.args, "followAgeMonths")
+			delete(st.args, "followAgeDays")
+			delete(st.args, "followAgeHours")
+			delete(st.args, "followAgeMinutes")
+			delete(st.args, "followAgeSeconds")
 		}
 		if target == "" {
 			clearFollowAge()
@@ -1157,13 +1217,19 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		}
 		delete(st.args, "platformActionError")
 		if res.IsFollowing != nil && *res.IsFollowing && !res.FollowedAt.IsZero() {
-			longStr, shortStr := formatFollowAgeDuration(res.FollowedAt, time.Now())
+			longStr, shortStr, years, months, days, hours, mins, secs := formatFollowAgeComponents(res.FollowedAt, time.Now())
 			st.args["isFollowing"] = "true"
 			st.args["followAgeLong"] = longStr
 			st.args["followAgeShort"] = shortStr
 			st.args["followAge"] = longStr
 			st.args["followDate"] = res.FollowedAt.Local().Format("2006-01-02 15:04:05")
 			st.args["followDateUtc"] = res.FollowedAt.UTC().Format(time.RFC3339)
+			st.args["followAgeYears"] = strconv.Itoa(years)
+			st.args["followAgeMonths"] = strconv.Itoa(months)
+			st.args["followAgeDays"] = strconv.Itoa(days)
+			st.args["followAgeHours"] = strconv.Itoa(hours)
+			st.args["followAgeMinutes"] = strconv.Itoa(mins)
+			st.args["followAgeSeconds"] = strconv.Itoa(secs)
 			st.recordStep("platform_action", "Platform Action (Follow Age)",
 				fmt.Sprintf("[%s] %q → following (%s)", plat, target, longStr), StepStatusOK, time.Since(stepStart))
 			return
@@ -1188,6 +1254,16 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			delete(st.args, "targetUser")
 			delete(st.args, "targetUserName")
 			delete(st.args, "targetUserId")
+			delete(st.args, "targetUserProfileImageUrl")
+			delete(st.args, "targetDescription")
+			delete(st.args, "targetCreatedAt")
+			delete(st.args, "targetIsPartner")
+			delete(st.args, "targetIsAffiliate")
+			delete(st.args, "game")
+			delete(st.args, "gameId")
+			delete(st.args, "status")
+			delete(st.args, "tags")
+			delete(st.args, "tagsDelimited")
 		}
 		if target == "" {
 			clearLookup()
@@ -1224,10 +1300,31 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			st.args["targetUser"] = disp
 			st.args["targetUserName"] = res.ResolvedUser
 			st.args["targetUserId"] = res.ResolvedID
+			st.args["targetUserProfileImageUrl"] = res.ProfileImageURL
+			st.args["targetDescription"] = res.Description
+			st.args["targetCreatedAt"] = res.CreatedAt
+			bType := strings.ToLower(strings.TrimSpace(res.BroadcasterType))
+			st.args["targetIsPartner"] = strconv.FormatBool(bType == "partner")
+			st.args["targetIsAffiliate"] = strconv.FormatBool(bType == "affiliate")
+			st.args["game"] = res.Category
+			st.args["gameId"] = res.CategoryID
+			st.args["status"] = res.StreamTitle
+			st.args["tags"] = strings.Join(res.Tags, ", ")
+			st.args["tagsDelimited"] = strings.Join(res.Tags, ",")
 		} else {
 			delete(st.args, "targetUser")
 			delete(st.args, "targetUserName")
 			delete(st.args, "targetUserId")
+			delete(st.args, "targetUserProfileImageUrl")
+			delete(st.args, "targetDescription")
+			delete(st.args, "targetCreatedAt")
+			delete(st.args, "targetIsPartner")
+			delete(st.args, "targetIsAffiliate")
+			delete(st.args, "game")
+			delete(st.args, "gameId")
+			delete(st.args, "status")
+			delete(st.args, "tags")
+			delete(st.args, "tagsDelimited")
 		}
 		st.recordStep("platform_action", "Platform Action (Lookup User)", fmt.Sprintf("[%s] %q → exists=%t (%s)", plat, target, exists, disp), StepStatusOK, time.Since(stepStart))
 		return
@@ -1280,6 +1377,18 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		}
 	}
 
+	var choices []string
+	if op == "create_poll" || op == "create_prediction" {
+		choices = tags
+	}
+	cost := 0
+	if op == "update_reward" {
+		cost = sa.DurationSeconds
+	}
+	rewardColor := sa.AnnouncementColor
+	if op == "update_reward" && strings.TrimSpace(sa.Value) != "" {
+		rewardColor = strings.TrimSpace(e.interpolate(sa.Value, st))
+	}
 	res, err := e.bridge.PlatformAction(ctx, PlatformActionRequest{
 		Platform:    plat,
 		Operation:   op,
@@ -1288,11 +1397,15 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		RewardID:    rewardID,
 		Text:        text,
 		Description: description,
-		Color:       sa.AnnouncementColor,
+		Prompt:      description,
+		Color:       rewardColor,
 		SendAs:      sa.SendAs,
 		Category:    category,
 		Tags:        tags,
+		Choices:     choices,
+		Cost:        cost,
 		Duration:    sa.DurationSeconds,
+		ExtraID:     target,
 	})
 	if err != nil {
 		fail(err.Error())
@@ -1806,5 +1919,287 @@ func (e *Engine) resolveSendChatTargets(sa config.BotSubActionDef, st *execState
 		return e.bridge.ConnectedChatPlatforms()
 	}
 	return nil
+}
+
+const maxBotFileReadBytes = 2 << 20 // 2 MiB guard for bot File I/O reads
+
+func (e *Engine) execFileIOSubAction(sa config.BotSubActionDef, st *execState) {
+	stepStart := time.Now()
+	path := strings.TrimSpace(e.interpolate(sa.FilePath, st))
+	if path == "" {
+		st.recordStep("file_io", "File I/O", "Skipped: empty file path", StepStatusWarning, time.Since(stepStart))
+		return
+	}
+	op := strings.ToLower(strings.TrimSpace(sa.Operation))
+	if op == "" {
+		op = "read_random_line"
+	}
+	saveVar := strings.TrimSpace(e.interpolate(sa.SaveVar, st))
+	if saveVar == "" {
+		saveVar = "rawLine"
+	}
+
+	readCapped := func() (string, error) {
+		info, err := os.Stat(path)
+		if err != nil {
+			return "", err
+		}
+		if info.Size() > maxBotFileReadBytes {
+			return "", fmt.Errorf("file size %d exceeds %d byte limit", info.Size(), maxBotFileReadBytes)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		return string(raw), nil
+	}
+
+	splitCleanLines := func(content string, dropEmpty bool) []string {
+		rawLines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+		out := make([]string, 0, len(rawLines))
+		for _, ln := range rawLines {
+			clean := strings.TrimSuffix(ln, "\r")
+			if dropEmpty && clean == "" {
+				continue
+			}
+			out = append(out, clean)
+		}
+		return out
+	}
+
+	switch op {
+	case "read_random_line":
+		content, err := readCapped()
+		if err != nil {
+			st.recordStep("file_io", "File I/O", fmt.Sprintf("read_random_line %q — error: %v", path, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		lines := splitCleanLines(content, true)
+		st.args["lineCount"] = strconv.Itoa(len(lines))
+		if len(lines) == 0 {
+			st.args[saveVar] = ""
+			st.recordStep("file_io", "File I/O", fmt.Sprintf("read_random_line %q — file empty", path), StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		picked := lines[rand.IntN(len(lines))]
+		st.args[saveVar] = picked
+		st.recordStep("file_io", "File I/O", fmt.Sprintf("read_random_line %q -> %%%s%% (%d lines)", filepath.Base(path), saveVar, len(lines)), StepStatusOK, time.Since(stepStart))
+
+	case "read_line":
+		content, err := readCapped()
+		if err != nil {
+			st.recordStep("file_io", "File I/O", fmt.Sprintf("read_line %q — error: %v", path, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		lines := splitCleanLines(content, false)
+		idxStr := strings.TrimSpace(e.interpolate(sa.Value, st))
+		idx, convErr := strconv.Atoi(idxStr)
+		if convErr != nil || idx < 0 || idx >= len(lines) {
+			st.args[saveVar] = ""
+			st.recordStep("file_io", "File I/O", fmt.Sprintf("read_line %q index %q out of range (0..%d)", filepath.Base(path), idxStr, len(lines)-1), StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		st.args[saveVar] = lines[idx]
+		st.recordStep("file_io", "File I/O", fmt.Sprintf("read_line %q[%d] -> %%%s%%", filepath.Base(path), idx, saveVar), StepStatusOK, time.Since(stepStart))
+
+	case "read_lines", "read_text":
+		content, err := readCapped()
+		if err != nil {
+			st.recordStep("file_io", "File I/O", fmt.Sprintf("%s %q — error: %v", op, path, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		trimmed := strings.TrimRight(content, "\r\n")
+		st.args[saveVar] = trimmed
+		st.recordStep("file_io", "File I/O", fmt.Sprintf("%s %q -> %%%s%% (%d bytes)", op, filepath.Base(path), saveVar, len(trimmed)), StepStatusOK, time.Since(stepStart))
+
+	case "write_line", "write_text":
+		text := e.interpolate(sa.Text, st)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			st.recordStep("file_io", "File I/O", fmt.Sprintf("%s mkdir %q — error: %v", op, path, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			st.recordStep("file_io", "File I/O", fmt.Sprintf("%s %q — error: %v", op, path, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		st.recordStep("file_io", "File I/O", fmt.Sprintf("%s %q (%d bytes)", op, filepath.Base(path), len(text)), StepStatusOK, time.Since(stepStart))
+
+	case "append_line":
+		text := e.interpolate(sa.Text, st)
+		if !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			st.recordStep("file_io", "File I/O", fmt.Sprintf("append_line mkdir %q — error: %v", path, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			st.recordStep("file_io", "File I/O", fmt.Sprintf("append_line %q — error: %v", path, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		_, writeErr := f.WriteString(text)
+		closeErr := f.Close()
+		if writeErr == nil {
+			writeErr = closeErr
+		}
+		if writeErr != nil {
+			st.recordStep("file_io", "File I/O", fmt.Sprintf("append_line %q — error: %v", path, writeErr), StepStatusError, time.Since(stepStart))
+			return
+		}
+		st.recordStep("file_io", "File I/O", fmt.Sprintf("append_line %q (%d bytes)", filepath.Base(path), len(text)), StepStatusOK, time.Since(stepStart))
+
+	default:
+		st.recordStep("file_io", "File I/O", fmt.Sprintf("Unsupported file operation %q", op), StepStatusWarning, time.Since(stepStart))
+	}
+}
+
+func (e *Engine) execBotControlSubAction(sa config.BotSubActionDef, st *execState) {
+	stepStart := time.Now()
+	op := strings.ToLower(strings.TrimSpace(sa.Operation))
+	target := strings.TrimSpace(e.interpolate(sa.Target, st))
+	mode := strings.ToLower(strings.TrimSpace(sa.Mode))
+
+	switch op {
+	case "add_user_to_group", "remove_user_from_group", "clear_group":
+		if e.store == nil || target == "" {
+			st.recordStep("bot_control", "Bot Control", op+" skipped: store unavailable or empty group", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		if op == "clear_group" {
+			if err := e.store.ClearGroup(target); err != nil {
+				st.recordStep("bot_control", "Bot Control", fmt.Sprintf("clear_group %q — error: %v", target, err), StepStatusError, time.Since(stepStart))
+				return
+			}
+			st.recordStep("bot_control", "Bot Control", fmt.Sprintf("Cleared user group %q", target), StepStatusOK, time.Since(stepStart))
+			return
+		}
+		plat := strings.ToLower(strings.TrimSpace(e.interpolate(sa.Platform, st)))
+		if plat == "" {
+			plat = strings.ToLower(strings.TrimSpace(st.platform))
+		}
+		uname := strings.TrimSpace(e.interpolate(sa.Key, st))
+		curUser := strings.TrimSpace(st.args["user"])
+		if uname == "" {
+			uname = curUser
+		}
+		uid := strings.TrimSpace(st.userID)
+		if uid == "" {
+			uid = strings.TrimSpace(st.args["userId"])
+		}
+		if uname != "" && curUser != "" && !strings.EqualFold(uname, curUser) {
+			uid = ""
+		}
+		if uid == "" {
+			uid = uname
+		}
+		if op == "add_user_to_group" {
+			if err := e.store.AddUserToGroup(target, plat, uid, uname); err != nil {
+				st.recordStep("bot_control", "Bot Control", fmt.Sprintf("add_user_to_group %q — error: %v", target, err), StepStatusError, time.Since(stepStart))
+				return
+			}
+			st.recordStep("bot_control", "Bot Control", fmt.Sprintf("Added %q (%s) to group %q", uname, plat, target), StepStatusOK, time.Since(stepStart))
+			return
+		}
+		var err error
+		if uname != "" && (sa.Key != "" && !strings.EqualFold(uname, curUser) || uid == "") {
+			err = e.store.RemoveUserFromGroupByName(target, plat, uname)
+		} else {
+			err = e.store.RemoveUserFromGroup(target, plat, uid)
+			if err != nil && uname != "" {
+				err = e.store.RemoveUserFromGroupByName(target, plat, uname)
+			}
+		}
+		if err != nil {
+			st.recordStep("bot_control", "Bot Control", fmt.Sprintf("remove_user_from_group %q — error: %v", target, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		st.recordStep("bot_control", "Bot Control", fmt.Sprintf("Removed %q (%s) from group %q", uname, plat, target), StepStatusOK, time.Since(stepStart))
+
+	case "pause_queue":
+		ok := e.PauseQueue(target)
+		st.recordStep("bot_control", "Bot Control", fmt.Sprintf("pause_queue %q (ok=%t)", target, ok), StepStatusOK, time.Since(stepStart))
+
+	case "resume_queue":
+		clearQueue := mode == "clear"
+		ok := e.ResumeQueue(target, clearQueue)
+		st.recordStep("bot_control", "Bot Control", fmt.Sprintf("resume_queue %q clear=%t (ok=%t)", target, clearQueue, ok), StepStatusOK, time.Since(stepStart))
+
+	case "pause_all_queues":
+		e.PauseAllQueues()
+		st.recordStep("bot_control", "Bot Control", "Paused all queues", StepStatusOK, time.Since(stepStart))
+
+	case "resume_all_queues":
+		clearQueue := mode == "clear"
+		e.ResumeAllQueues(clearQueue)
+		st.recordStep("bot_control", "Bot Control", fmt.Sprintf("Resumed all queues (clear=%t)", clearQueue), StepStatusOK, time.Since(stepStart))
+
+	case "set_action_enabled", "set_command_enabled", "set_timer_enabled", "set_action_group_enabled":
+		if e.bridge.BotControl == nil {
+			st.recordStep("bot_control", "Bot Control", "Warning: bot control bridge unavailable", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		if mode == "" {
+			mode = "toggle"
+		}
+		ok, err := e.bridge.BotControl(BotControlRequest{
+			Operation: op,
+			Target:    target,
+			Mode:      mode,
+		})
+		if err != nil {
+			st.recordStep("bot_control", "Bot Control", fmt.Sprintf("%s %q (%s) — error: %v", op, target, mode, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		status := StepStatusOK
+		if !ok {
+			status = StepStatusWarning
+		}
+		st.recordStep("bot_control", "Bot Control", fmt.Sprintf("%s %q mode=%s (matched=%t)", op, target, mode, ok), status, time.Since(stepStart))
+
+	default:
+		st.recordStep("bot_control", "Bot Control", fmt.Sprintf("Unsupported bot_control operation %q", op), StepStatusWarning, time.Since(stepStart))
+	}
+}
+
+func (e *Engine) execRandomGroupSubAction(ctx context.Context, cfg config.BotAutomationConfig, sa config.BotSubActionDef, st *execState) {
+	stepStart := time.Now()
+	enabled := make([]config.BotSubActionDef, 0, len(sa.SubActions))
+	totalWeight := 0.0
+	for _, child := range sa.SubActions {
+		if !child.Enabled {
+			continue
+		}
+		w := child.Weight
+		if w <= 0 {
+			w = 1
+		}
+		enabled = append(enabled, child)
+		totalWeight += w
+	}
+	if len(enabled) == 0 {
+		st.recordStep("random_group", "Random Group", "Skipped: no enabled steps in group", StepStatusSkipped, time.Since(stepStart))
+		return
+	}
+	chosenIdx := len(enabled) - 1
+	r := rand.Float64() * totalWeight
+	acc := 0.0
+	for i, child := range enabled {
+		w := child.Weight
+		if w <= 0 {
+			w = 1
+		}
+		acc += w
+		if r < acc {
+			chosenIdx = i
+			break
+		}
+	}
+	st.recordStep("random_group", "Random Group", fmt.Sprintf("Picked 1 of %d (choice #%d)", len(enabled), chosenIdx+1), StepStatusOK, time.Since(stepStart))
+	if st.traceEnabled() {
+		st.traceDepth++
+		defer func() { st.traceDepth-- }()
+	}
+	e.executeSubAction(ctx, cfg, enabled[chosenIdx], st)
 }
 

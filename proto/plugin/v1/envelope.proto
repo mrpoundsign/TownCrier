@@ -67,6 +67,12 @@ message HostCallResponse {
     KVGetResponse kv_get = 5;
     KVListResponse kv_list = 6;
     GetVarResponse get_var = 7;
+    OBSResponse obs_response = 8;
+    PlaySoundResponse play_sound = 9;
+    GroupResponse group_response = 10;
+    ListVarsResponse list_vars = 11;
+    PlatformActionResponse platform_action = 12;
+    BotControlResponse bot_control = 13;
   }
 }
 
@@ -123,5 +129,11 @@ message PluginEnvelope {
     EmitTriggerRequest emit_trigger = 26;
     RunBotActionRequest run_bot_action = 27;
     ActionVisualState update_action_visual = 28;
+    OBSRequest obs_request = 29;
+    PlaySoundRequest play_sound = 30;
+    GroupRequest group_request = 31;
+    ListVarsRequest list_vars = 32;
+    PlatformActionRequest platform_action = 33;
+    BotControlRequest bot_control = 34;
   }
 }

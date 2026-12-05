@@ -2786,6 +2786,1427 @@ func (x *OnOverlayStyleChangedRequest) GetUseHostTheme() bool {
 	return false
 }
 
+// OBSRequest executes an OBS Studio WebSocket v5 control or query operation via the host.
+type OBSRequest struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Operation       string                 `protobuf:"bytes,1,opt,name=operation,proto3" json:"operation,omitempty"` // "raw", "status", "connect", "disconnect"
+	RequestType     string                 `protobuf:"bytes,2,opt,name=request_type,json=requestType,proto3" json:"request_type,omitempty"`
+	RequestDataJson string                 `protobuf:"bytes,3,opt,name=request_data_json,json=requestDataJson,proto3" json:"request_data_json,omitempty"`
+	Connection      int32                  `protobuf:"varint,4,opt,name=connection,proto3" json:"connection,omitempty"` // 0 = primary
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *OBSRequest) Reset() {
+	*x = OBSRequest{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OBSRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OBSRequest) ProtoMessage() {}
+
+func (x *OBSRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OBSRequest.ProtoReflect.Descriptor instead.
+func (*OBSRequest) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *OBSRequest) GetOperation() string {
+	if x != nil {
+		return x.Operation
+	}
+	return ""
+}
+
+func (x *OBSRequest) GetRequestType() string {
+	if x != nil {
+		return x.RequestType
+	}
+	return ""
+}
+
+func (x *OBSRequest) GetRequestDataJson() string {
+	if x != nil {
+		return x.RequestDataJson
+	}
+	return ""
+}
+
+func (x *OBSRequest) GetConnection() int32 {
+	if x != nil {
+		return x.Connection
+	}
+	return 0
+}
+
+// OBSResponse returns connection state, active program scene, and raw JSON response data.
+type OBSResponse struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Connected        bool                   `protobuf:"varint,1,opt,name=connected,proto3" json:"connected,omitempty"`
+	CurrentScene     string                 `protobuf:"bytes,2,opt,name=current_scene,json=currentScene,proto3" json:"current_scene,omitempty"`
+	ResponseDataJson string                 `protobuf:"bytes,3,opt,name=response_data_json,json=responseDataJson,proto3" json:"response_data_json,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *OBSResponse) Reset() {
+	*x = OBSResponse{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OBSResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OBSResponse) ProtoMessage() {}
+
+func (x *OBSResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OBSResponse.ProtoReflect.Descriptor instead.
+func (*OBSResponse) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *OBSResponse) GetConnected() bool {
+	if x != nil {
+		return x.Connected
+	}
+	return false
+}
+
+func (x *OBSResponse) GetCurrentScene() string {
+	if x != nil {
+		return x.CurrentScene
+	}
+	return ""
+}
+
+func (x *OBSResponse) GetResponseDataJson() string {
+	if x != nil {
+		return x.ResponseDataJson
+	}
+	return ""
+}
+
+// PlaySoundRequest plays a local audio file (.wav/.mp3) through TownCrier's audio device.
+type PlaySoundRequest struct {
+	state                  protoimpl.MessageState `protogen:"open.v1"`
+	FilePath               string                 `protobuf:"bytes,1,opt,name=file_path,json=filePath,proto3" json:"file_path,omitempty"`
+	Volume                 float32                `protobuf:"fixed32,2,opt,name=volume,proto3" json:"volume,omitempty"`
+	FinishBeforeContinuing bool                   `protobuf:"varint,3,opt,name=finish_before_continuing,json=finishBeforeContinuing,proto3" json:"finish_before_continuing,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
+}
+
+func (x *PlaySoundRequest) Reset() {
+	*x = PlaySoundRequest{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PlaySoundRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PlaySoundRequest) ProtoMessage() {}
+
+func (x *PlaySoundRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PlaySoundRequest.ProtoReflect.Descriptor instead.
+func (*PlaySoundRequest) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *PlaySoundRequest) GetFilePath() string {
+	if x != nil {
+		return x.FilePath
+	}
+	return ""
+}
+
+func (x *PlaySoundRequest) GetVolume() float32 {
+	if x != nil {
+		return x.Volume
+	}
+	return 0
+}
+
+func (x *PlaySoundRequest) GetFinishBeforeContinuing() bool {
+	if x != nil {
+		return x.FinishBeforeContinuing
+	}
+	return false
+}
+
+// PlaySoundResponse returns the decoded audio duration in seconds.
+type PlaySoundResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	DurationSeconds float64                `protobuf:"fixed64,1,opt,name=duration_seconds,json=durationSeconds,proto3" json:"duration_seconds,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *PlaySoundResponse) Reset() {
+	*x = PlaySoundResponse{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PlaySoundResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PlaySoundResponse) ProtoMessage() {}
+
+func (x *PlaySoundResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PlaySoundResponse.ProtoReflect.Descriptor instead.
+func (*PlaySoundResponse) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *PlaySoundResponse) GetDurationSeconds() float64 {
+	if x != nil {
+		return x.DurationSeconds
+	}
+	return 0
+}
+
+// GroupMemberInfo describes a member of a bot permission group.
+type GroupMemberInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	GroupName     string                 `protobuf:"bytes,1,opt,name=group_name,json=groupName,proto3" json:"group_name,omitempty"`
+	Platform      string                 `protobuf:"bytes,2,opt,name=platform,proto3" json:"platform,omitempty"`
+	UserId        string                 `protobuf:"bytes,3,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	UserName      string                 `protobuf:"bytes,4,opt,name=user_name,json=userName,proto3" json:"user_name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GroupMemberInfo) Reset() {
+	*x = GroupMemberInfo{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupMemberInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupMemberInfo) ProtoMessage() {}
+
+func (x *GroupMemberInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupMemberInfo.ProtoReflect.Descriptor instead.
+func (*GroupMemberInfo) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *GroupMemberInfo) GetGroupName() string {
+	if x != nil {
+		return x.GroupName
+	}
+	return ""
+}
+
+func (x *GroupMemberInfo) GetPlatform() string {
+	if x != nil {
+		return x.Platform
+	}
+	return ""
+}
+
+func (x *GroupMemberInfo) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *GroupMemberInfo) GetUserName() string {
+	if x != nil {
+		return x.UserName
+	}
+	return ""
+}
+
+// GroupRequest manages persistent bot permission groups and user memberships.
+type GroupRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Operation     string                 `protobuf:"bytes,1,opt,name=operation,proto3" json:"operation,omitempty"` // "exists", "add_group", "delete_group", "clear_group", "list_groups", "add_user", "remove_user", "in_group", "list_members"
+	GroupName     string                 `protobuf:"bytes,2,opt,name=group_name,json=groupName,proto3" json:"group_name,omitempty"`
+	Platform      string                 `protobuf:"bytes,3,opt,name=platform,proto3" json:"platform,omitempty"`
+	UserId        string                 `protobuf:"bytes,4,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	UserName      string                 `protobuf:"bytes,5,opt,name=user_name,json=userName,proto3" json:"user_name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GroupRequest) Reset() {
+	*x = GroupRequest{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupRequest) ProtoMessage() {}
+
+func (x *GroupRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupRequest.ProtoReflect.Descriptor instead.
+func (*GroupRequest) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *GroupRequest) GetOperation() string {
+	if x != nil {
+		return x.Operation
+	}
+	return ""
+}
+
+func (x *GroupRequest) GetGroupName() string {
+	if x != nil {
+		return x.GroupName
+	}
+	return ""
+}
+
+func (x *GroupRequest) GetPlatform() string {
+	if x != nil {
+		return x.Platform
+	}
+	return ""
+}
+
+func (x *GroupRequest) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *GroupRequest) GetUserName() string {
+	if x != nil {
+		return x.UserName
+	}
+	return ""
+}
+
+// GroupResponse returns the boolean outcome, group names, or group members.
+type GroupResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Result        bool                   `protobuf:"varint,1,opt,name=result,proto3" json:"result,omitempty"`
+	Groups        []string               `protobuf:"bytes,2,rep,name=groups,proto3" json:"groups,omitempty"`
+	Members       []*GroupMemberInfo     `protobuf:"bytes,3,rep,name=members,proto3" json:"members,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GroupResponse) Reset() {
+	*x = GroupResponse{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[43]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupResponse) ProtoMessage() {}
+
+func (x *GroupResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[43]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupResponse.ProtoReflect.Descriptor instead.
+func (*GroupResponse) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{43}
+}
+
+func (x *GroupResponse) GetResult() bool {
+	if x != nil {
+		return x.Result
+	}
+	return false
+}
+
+func (x *GroupResponse) GetGroups() []string {
+	if x != nil {
+		return x.Groups
+	}
+	return nil
+}
+
+func (x *GroupResponse) GetMembers() []*GroupMemberInfo {
+	if x != nil {
+		return x.Members
+	}
+	return nil
+}
+
+// VarItem represents one global or per-user bot variable entry.
+type VarItem struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Platform      string                 `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
+	UserId        string                 `protobuf:"bytes,2,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	Key           string                 `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
+	Value         *ActionValue           `protobuf:"bytes,4,opt,name=value,proto3" json:"value,omitempty"`
+	UpdatedAtUnix int64                  `protobuf:"varint,5,opt,name=updated_at_unix,json=updatedAtUnix,proto3" json:"updated_at_unix,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VarItem) Reset() {
+	*x = VarItem{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[44]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VarItem) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VarItem) ProtoMessage() {}
+
+func (x *VarItem) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[44]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VarItem.ProtoReflect.Descriptor instead.
+func (*VarItem) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{44}
+}
+
+func (x *VarItem) GetPlatform() string {
+	if x != nil {
+		return x.Platform
+	}
+	return ""
+}
+
+func (x *VarItem) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *VarItem) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *VarItem) GetValue() *ActionValue {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+func (x *VarItem) GetUpdatedAtUnix() int64 {
+	if x != nil {
+		return x.UpdatedAtUnix
+	}
+	return 0
+}
+
+// ListVarsRequest enumerates or bulk-deletes global or user bot variables.
+type ListVarsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Scope         VarScope               `protobuf:"varint,1,opt,name=scope,proto3,enum=towncrier.plugin.v1.VarScope" json:"scope,omitempty"`
+	Platform      string                 `protobuf:"bytes,2,opt,name=platform,proto3" json:"platform,omitempty"`
+	Key           string                 `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
+	DeleteAll     bool                   `protobuf:"varint,4,opt,name=delete_all,json=deleteAll,proto3" json:"delete_all,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListVarsRequest) Reset() {
+	*x = ListVarsRequest{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListVarsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListVarsRequest) ProtoMessage() {}
+
+func (x *ListVarsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListVarsRequest.ProtoReflect.Descriptor instead.
+func (*ListVarsRequest) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *ListVarsRequest) GetScope() VarScope {
+	if x != nil {
+		return x.Scope
+	}
+	return VarScope_VAR_SCOPE_UNSPECIFIED
+}
+
+func (x *ListVarsRequest) GetPlatform() string {
+	if x != nil {
+		return x.Platform
+	}
+	return ""
+}
+
+func (x *ListVarsRequest) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *ListVarsRequest) GetDeleteAll() bool {
+	if x != nil {
+		return x.DeleteAll
+	}
+	return false
+}
+
+// ListVarsResponse returns matching bot variables.
+type ListVarsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Items         []*VarItem             `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListVarsResponse) Reset() {
+	*x = ListVarsResponse{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListVarsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListVarsResponse) ProtoMessage() {}
+
+func (x *ListVarsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListVarsResponse.ProtoReflect.Descriptor instead.
+func (*ListVarsResponse) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *ListVarsResponse) GetItems() []*VarItem {
+	if x != nil {
+		return x.Items
+	}
+	return nil
+}
+
+// PlatformRewardInfo describes a Twitch/Kick channel point reward.
+type PlatformRewardInfo struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Id              string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Title           string                 `protobuf:"bytes,2,opt,name=title,proto3" json:"title,omitempty"`
+	Prompt          string                 `protobuf:"bytes,3,opt,name=prompt,proto3" json:"prompt,omitempty"`
+	Cost            int32                  `protobuf:"varint,4,opt,name=cost,proto3" json:"cost,omitempty"`
+	InputRequired   bool                   `protobuf:"varint,5,opt,name=input_required,json=inputRequired,proto3" json:"input_required,omitempty"`
+	BackgroundColor string                 `protobuf:"bytes,6,opt,name=background_color,json=backgroundColor,proto3" json:"background_color,omitempty"`
+	Paused          bool                   `protobuf:"varint,7,opt,name=paused,proto3" json:"paused,omitempty"`
+	Enabled         bool                   `protobuf:"varint,8,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *PlatformRewardInfo) Reset() {
+	*x = PlatformRewardInfo{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[47]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PlatformRewardInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PlatformRewardInfo) ProtoMessage() {}
+
+func (x *PlatformRewardInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[47]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PlatformRewardInfo.ProtoReflect.Descriptor instead.
+func (*PlatformRewardInfo) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{47}
+}
+
+func (x *PlatformRewardInfo) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *PlatformRewardInfo) GetTitle() string {
+	if x != nil {
+		return x.Title
+	}
+	return ""
+}
+
+func (x *PlatformRewardInfo) GetPrompt() string {
+	if x != nil {
+		return x.Prompt
+	}
+	return ""
+}
+
+func (x *PlatformRewardInfo) GetCost() int32 {
+	if x != nil {
+		return x.Cost
+	}
+	return 0
+}
+
+func (x *PlatformRewardInfo) GetInputRequired() bool {
+	if x != nil {
+		return x.InputRequired
+	}
+	return false
+}
+
+func (x *PlatformRewardInfo) GetBackgroundColor() string {
+	if x != nil {
+		return x.BackgroundColor
+	}
+	return ""
+}
+
+func (x *PlatformRewardInfo) GetPaused() bool {
+	if x != nil {
+		return x.Paused
+	}
+	return false
+}
+
+func (x *PlatformRewardInfo) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+// PlatformActionRequest invokes a platform-native bot API operation via the host.
+type PlatformActionRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Platform      string                 `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
+	Operation     string                 `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Mode          string                 `protobuf:"bytes,3,opt,name=mode,proto3" json:"mode,omitempty"`
+	Target        string                 `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
+	RewardId      string                 `protobuf:"bytes,5,opt,name=reward_id,json=rewardId,proto3" json:"reward_id,omitempty"`
+	Text          string                 `protobuf:"bytes,6,opt,name=text,proto3" json:"text,omitempty"`
+	Description   string                 `protobuf:"bytes,7,opt,name=description,proto3" json:"description,omitempty"`
+	Color         string                 `protobuf:"bytes,8,opt,name=color,proto3" json:"color,omitempty"`
+	SendAs        string                 `protobuf:"bytes,9,opt,name=send_as,json=sendAs,proto3" json:"send_as,omitempty"`
+	Category      string                 `protobuf:"bytes,10,opt,name=category,proto3" json:"category,omitempty"`
+	Tags          []string               `protobuf:"bytes,11,rep,name=tags,proto3" json:"tags,omitempty"`
+	Duration      int32                  `protobuf:"varint,12,opt,name=duration,proto3" json:"duration,omitempty"`
+	RedemptionId  string                 `protobuf:"bytes,13,opt,name=redemption_id,json=redemptionId,proto3" json:"redemption_id,omitempty"`
+	Choices       []string               `protobuf:"bytes,14,rep,name=choices,proto3" json:"choices,omitempty"`
+	Cost          int32                  `protobuf:"varint,15,opt,name=cost,proto3" json:"cost,omitempty"`
+	Prompt        string                 `protobuf:"bytes,16,opt,name=prompt,proto3" json:"prompt,omitempty"`
+	Additive      bool                   `protobuf:"varint,17,opt,name=additive,proto3" json:"additive,omitempty"`
+	ExtraId       string                 `protobuf:"bytes,18,opt,name=extra_id,json=extraId,proto3" json:"extra_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PlatformActionRequest) Reset() {
+	*x = PlatformActionRequest{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PlatformActionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PlatformActionRequest) ProtoMessage() {}
+
+func (x *PlatformActionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PlatformActionRequest.ProtoReflect.Descriptor instead.
+func (*PlatformActionRequest) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{48}
+}
+
+func (x *PlatformActionRequest) GetPlatform() string {
+	if x != nil {
+		return x.Platform
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetOperation() string {
+	if x != nil {
+		return x.Operation
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetTarget() string {
+	if x != nil {
+		return x.Target
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetRewardId() string {
+	if x != nil {
+		return x.RewardId
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetColor() string {
+	if x != nil {
+		return x.Color
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetSendAs() string {
+	if x != nil {
+		return x.SendAs
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetCategory() string {
+	if x != nil {
+		return x.Category
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetTags() []string {
+	if x != nil {
+		return x.Tags
+	}
+	return nil
+}
+
+func (x *PlatformActionRequest) GetDuration() int32 {
+	if x != nil {
+		return x.Duration
+	}
+	return 0
+}
+
+func (x *PlatformActionRequest) GetRedemptionId() string {
+	if x != nil {
+		return x.RedemptionId
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetChoices() []string {
+	if x != nil {
+		return x.Choices
+	}
+	return nil
+}
+
+func (x *PlatformActionRequest) GetCost() int32 {
+	if x != nil {
+		return x.Cost
+	}
+	return 0
+}
+
+func (x *PlatformActionRequest) GetPrompt() string {
+	if x != nil {
+		return x.Prompt
+	}
+	return ""
+}
+
+func (x *PlatformActionRequest) GetAdditive() bool {
+	if x != nil {
+		return x.Additive
+	}
+	return false
+}
+
+func (x *PlatformActionRequest) GetExtraId() string {
+	if x != nil {
+		return x.ExtraId
+	}
+	return ""
+}
+
+// PlatformActionResponse returns metadata from a platform-native bot API operation.
+type PlatformActionResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	ClipUrl         string                 `protobuf:"bytes,1,opt,name=clip_url,json=clipUrl,proto3" json:"clip_url,omitempty"`
+	ResolvedUser    string                 `protobuf:"bytes,2,opt,name=resolved_user,json=resolvedUser,proto3" json:"resolved_user,omitempty"`
+	ResolvedDisplay string                 `protobuf:"bytes,3,opt,name=resolved_display,json=resolvedDisplay,proto3" json:"resolved_display,omitempty"`
+	ResolvedId      string                 `protobuf:"bytes,4,opt,name=resolved_id,json=resolvedId,proto3" json:"resolved_id,omitempty"`
+	ResolvedTitle   string                 `protobuf:"bytes,5,opt,name=resolved_title,json=resolvedTitle,proto3" json:"resolved_title,omitempty"`
+	StreamTitle     string                 `protobuf:"bytes,6,opt,name=stream_title,json=streamTitle,proto3" json:"stream_title,omitempty"`
+	Category        string                 `protobuf:"bytes,7,opt,name=category,proto3" json:"category,omitempty"`
+	CategoryId      string                 `protobuf:"bytes,8,opt,name=category_id,json=categoryId,proto3" json:"category_id,omitempty"`
+	Tags            []string               `protobuf:"bytes,9,rep,name=tags,proto3" json:"tags,omitempty"`
+	ProfileImageUrl string                 `protobuf:"bytes,10,opt,name=profile_image_url,json=profileImageUrl,proto3" json:"profile_image_url,omitempty"`
+	Description     string                 `protobuf:"bytes,11,opt,name=description,proto3" json:"description,omitempty"`
+	BroadcasterType string                 `protobuf:"bytes,12,opt,name=broadcaster_type,json=broadcasterType,proto3" json:"broadcaster_type,omitempty"`
+	CreatedAt       string                 `protobuf:"bytes,13,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	UserExists      bool                   `protobuf:"varint,14,opt,name=user_exists,json=userExists,proto3" json:"user_exists,omitempty"`
+	IsFollowing     bool                   `protobuf:"varint,15,opt,name=is_following,json=isFollowing,proto3" json:"is_following,omitempty"`
+	FollowedAtUnix  int64                  `protobuf:"varint,16,opt,name=followed_at_unix,json=followedAtUnix,proto3" json:"followed_at_unix,omitempty"`
+	Rewards         []*PlatformRewardInfo  `protobuf:"bytes,17,rep,name=rewards,proto3" json:"rewards,omitempty"`
+	JsonResult      string                 `protobuf:"bytes,18,opt,name=json_result,json=jsonResult,proto3" json:"json_result,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *PlatformActionResponse) Reset() {
+	*x = PlatformActionResponse{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[49]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PlatformActionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PlatformActionResponse) ProtoMessage() {}
+
+func (x *PlatformActionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[49]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PlatformActionResponse.ProtoReflect.Descriptor instead.
+func (*PlatformActionResponse) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{49}
+}
+
+func (x *PlatformActionResponse) GetClipUrl() string {
+	if x != nil {
+		return x.ClipUrl
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetResolvedUser() string {
+	if x != nil {
+		return x.ResolvedUser
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetResolvedDisplay() string {
+	if x != nil {
+		return x.ResolvedDisplay
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetResolvedId() string {
+	if x != nil {
+		return x.ResolvedId
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetResolvedTitle() string {
+	if x != nil {
+		return x.ResolvedTitle
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetStreamTitle() string {
+	if x != nil {
+		return x.StreamTitle
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetCategory() string {
+	if x != nil {
+		return x.Category
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetCategoryId() string {
+	if x != nil {
+		return x.CategoryId
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetTags() []string {
+	if x != nil {
+		return x.Tags
+	}
+	return nil
+}
+
+func (x *PlatformActionResponse) GetProfileImageUrl() string {
+	if x != nil {
+		return x.ProfileImageUrl
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetBroadcasterType() string {
+	if x != nil {
+		return x.BroadcasterType
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetCreatedAt() string {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return ""
+}
+
+func (x *PlatformActionResponse) GetUserExists() bool {
+	if x != nil {
+		return x.UserExists
+	}
+	return false
+}
+
+func (x *PlatformActionResponse) GetIsFollowing() bool {
+	if x != nil {
+		return x.IsFollowing
+	}
+	return false
+}
+
+func (x *PlatformActionResponse) GetFollowedAtUnix() int64 {
+	if x != nil {
+		return x.FollowedAtUnix
+	}
+	return 0
+}
+
+func (x *PlatformActionResponse) GetRewards() []*PlatformRewardInfo {
+	if x != nil {
+		return x.Rewards
+	}
+	return nil
+}
+
+func (x *PlatformActionResponse) GetJsonResult() string {
+	if x != nil {
+		return x.JsonResult
+	}
+	return ""
+}
+
+// BotActionInfo describes a configured TownCrier bot action.
+type BotActionInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Enabled       bool                   `protobuf:"varint,3,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	Group         string                 `protobuf:"bytes,4,opt,name=group,proto3" json:"group,omitempty"`
+	QueueId       string                 `protobuf:"bytes,5,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BotActionInfo) Reset() {
+	*x = BotActionInfo{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[50]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BotActionInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BotActionInfo) ProtoMessage() {}
+
+func (x *BotActionInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[50]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BotActionInfo.ProtoReflect.Descriptor instead.
+func (*BotActionInfo) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{50}
+}
+
+func (x *BotActionInfo) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *BotActionInfo) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *BotActionInfo) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *BotActionInfo) GetGroup() string {
+	if x != nil {
+		return x.Group
+	}
+	return ""
+}
+
+func (x *BotActionInfo) GetQueueId() string {
+	if x != nil {
+		return x.QueueId
+	}
+	return ""
+}
+
+// BotCommandInfo describes a configured TownCrier chat command.
+type BotCommandInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Enabled       bool                   `protobuf:"varint,3,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	Group         string                 `protobuf:"bytes,4,opt,name=group,proto3" json:"group,omitempty"`
+	MatchMode     string                 `protobuf:"bytes,5,opt,name=match_mode,json=matchMode,proto3" json:"match_mode,omitempty"`
+	Triggers      []string               `protobuf:"bytes,6,rep,name=triggers,proto3" json:"triggers,omitempty"`
+	CaseSensitive bool                   `protobuf:"varint,7,opt,name=case_sensitive,json=caseSensitive,proto3" json:"case_sensitive,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BotCommandInfo) Reset() {
+	*x = BotCommandInfo{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[51]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BotCommandInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BotCommandInfo) ProtoMessage() {}
+
+func (x *BotCommandInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[51]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BotCommandInfo.ProtoReflect.Descriptor instead.
+func (*BotCommandInfo) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{51}
+}
+
+func (x *BotCommandInfo) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *BotCommandInfo) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *BotCommandInfo) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *BotCommandInfo) GetGroup() string {
+	if x != nil {
+		return x.Group
+	}
+	return ""
+}
+
+func (x *BotCommandInfo) GetMatchMode() string {
+	if x != nil {
+		return x.MatchMode
+	}
+	return ""
+}
+
+func (x *BotCommandInfo) GetTriggers() []string {
+	if x != nil {
+		return x.Triggers
+	}
+	return nil
+}
+
+func (x *BotCommandInfo) GetCaseSensitive() bool {
+	if x != nil {
+		return x.CaseSensitive
+	}
+	return false
+}
+
+// BotControlRequest inspects or mutates bot actions, commands, cooldowns, timers, and execution queues.
+type BotControlRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Operation     string                 `protobuf:"bytes,1,opt,name=operation,proto3" json:"operation,omitempty"`
+	Target        string                 `protobuf:"bytes,2,opt,name=target,proto3" json:"target,omitempty"`
+	Enabled       bool                   `protobuf:"varint,3,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	Clear         bool                   `protobuf:"varint,4,opt,name=clear,proto3" json:"clear,omitempty"`
+	Value         int32                  `protobuf:"varint,5,opt,name=value,proto3" json:"value,omitempty"`
+	Platform      string                 `protobuf:"bytes,6,opt,name=platform,proto3" json:"platform,omitempty"`
+	UserId        string                 `protobuf:"bytes,7,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BotControlRequest) Reset() {
+	*x = BotControlRequest{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[52]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BotControlRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BotControlRequest) ProtoMessage() {}
+
+func (x *BotControlRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[52]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BotControlRequest.ProtoReflect.Descriptor instead.
+func (*BotControlRequest) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{52}
+}
+
+func (x *BotControlRequest) GetOperation() string {
+	if x != nil {
+		return x.Operation
+	}
+	return ""
+}
+
+func (x *BotControlRequest) GetTarget() string {
+	if x != nil {
+		return x.Target
+	}
+	return ""
+}
+
+func (x *BotControlRequest) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *BotControlRequest) GetClear() bool {
+	if x != nil {
+		return x.Clear
+	}
+	return false
+}
+
+func (x *BotControlRequest) GetValue() int32 {
+	if x != nil {
+		return x.Value
+	}
+	return 0
+}
+
+func (x *BotControlRequest) GetPlatform() string {
+	if x != nil {
+		return x.Platform
+	}
+	return ""
+}
+
+func (x *BotControlRequest) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+// BotControlResponse returns query results from a bot control operation.
+type BotControlResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Result        bool                   `protobuf:"varint,1,opt,name=result,proto3" json:"result,omitempty"`
+	Actions       []*BotActionInfo       `protobuf:"bytes,2,rep,name=actions,proto3" json:"actions,omitempty"`
+	Commands      []*BotCommandInfo      `protobuf:"bytes,3,rep,name=commands,proto3" json:"commands,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BotControlResponse) Reset() {
+	*x = BotControlResponse{}
+	mi := &file_plugin_v1_bot_proto_msgTypes[53]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BotControlResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BotControlResponse) ProtoMessage() {}
+
+func (x *BotControlResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_bot_proto_msgTypes[53]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BotControlResponse.ProtoReflect.Descriptor instead.
+func (*BotControlResponse) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_bot_proto_rawDescGZIP(), []int{53}
+}
+
+func (x *BotControlResponse) GetResult() bool {
+	if x != nil {
+		return x.Result
+	}
+	return false
+}
+
+func (x *BotControlResponse) GetActions() []*BotActionInfo {
+	if x != nil {
+		return x.Actions
+	}
+	return nil
+}
+
+func (x *BotControlResponse) GetCommands() []*BotCommandInfo {
+	if x != nil {
+		return x.Commands
+	}
+	return nil
+}
+
 var File_plugin_v1_bot_proto protoreflect.FileDescriptor
 
 const file_plugin_v1_bot_proto_rawDesc = "" +
@@ -3007,7 +4428,137 @@ const file_plugin_v1_bot_proto_rawDesc = "" +
 	"\x06values\x18\x02 \x01(\v2 .towncrier.plugin.v1.SettingsMapR\x06values\x12\x1d\n" +
 	"\n" +
 	"custom_css\x18\x03 \x01(\tR\tcustomCss\x12$\n" +
-	"\x0euse_host_theme\x18\x04 \x01(\bR\fuseHostTheme*w\n" +
+	"\x0euse_host_theme\x18\x04 \x01(\bR\fuseHostTheme\"\x99\x01\n" +
+	"\n" +
+	"OBSRequest\x12\x1c\n" +
+	"\toperation\x18\x01 \x01(\tR\toperation\x12!\n" +
+	"\frequest_type\x18\x02 \x01(\tR\vrequestType\x12*\n" +
+	"\x11request_data_json\x18\x03 \x01(\tR\x0frequestDataJson\x12\x1e\n" +
+	"\n" +
+	"connection\x18\x04 \x01(\x05R\n" +
+	"connection\"~\n" +
+	"\vOBSResponse\x12\x1c\n" +
+	"\tconnected\x18\x01 \x01(\bR\tconnected\x12#\n" +
+	"\rcurrent_scene\x18\x02 \x01(\tR\fcurrentScene\x12,\n" +
+	"\x12response_data_json\x18\x03 \x01(\tR\x10responseDataJson\"\x81\x01\n" +
+	"\x10PlaySoundRequest\x12\x1b\n" +
+	"\tfile_path\x18\x01 \x01(\tR\bfilePath\x12\x16\n" +
+	"\x06volume\x18\x02 \x01(\x02R\x06volume\x128\n" +
+	"\x18finish_before_continuing\x18\x03 \x01(\bR\x16finishBeforeContinuing\">\n" +
+	"\x11PlaySoundResponse\x12)\n" +
+	"\x10duration_seconds\x18\x01 \x01(\x01R\x0fdurationSeconds\"\x82\x01\n" +
+	"\x0fGroupMemberInfo\x12\x1d\n" +
+	"\n" +
+	"group_name\x18\x01 \x01(\tR\tgroupName\x12\x1a\n" +
+	"\bplatform\x18\x02 \x01(\tR\bplatform\x12\x17\n" +
+	"\auser_id\x18\x03 \x01(\tR\x06userId\x12\x1b\n" +
+	"\tuser_name\x18\x04 \x01(\tR\buserName\"\x9d\x01\n" +
+	"\fGroupRequest\x12\x1c\n" +
+	"\toperation\x18\x01 \x01(\tR\toperation\x12\x1d\n" +
+	"\n" +
+	"group_name\x18\x02 \x01(\tR\tgroupName\x12\x1a\n" +
+	"\bplatform\x18\x03 \x01(\tR\bplatform\x12\x17\n" +
+	"\auser_id\x18\x04 \x01(\tR\x06userId\x12\x1b\n" +
+	"\tuser_name\x18\x05 \x01(\tR\buserName\"\x7f\n" +
+	"\rGroupResponse\x12\x16\n" +
+	"\x06result\x18\x01 \x01(\bR\x06result\x12\x16\n" +
+	"\x06groups\x18\x02 \x03(\tR\x06groups\x12>\n" +
+	"\amembers\x18\x03 \x03(\v2$.towncrier.plugin.v1.GroupMemberInfoR\amembers\"\xb0\x01\n" +
+	"\aVarItem\x12\x1a\n" +
+	"\bplatform\x18\x01 \x01(\tR\bplatform\x12\x17\n" +
+	"\auser_id\x18\x02 \x01(\tR\x06userId\x12\x10\n" +
+	"\x03key\x18\x03 \x01(\tR\x03key\x126\n" +
+	"\x05value\x18\x04 \x01(\v2 .towncrier.plugin.v1.ActionValueR\x05value\x12&\n" +
+	"\x0fupdated_at_unix\x18\x05 \x01(\x03R\rupdatedAtUnix\"\x93\x01\n" +
+	"\x0fListVarsRequest\x123\n" +
+	"\x05scope\x18\x01 \x01(\x0e2\x1d.towncrier.plugin.v1.VarScopeR\x05scope\x12\x1a\n" +
+	"\bplatform\x18\x02 \x01(\tR\bplatform\x12\x10\n" +
+	"\x03key\x18\x03 \x01(\tR\x03key\x12\x1d\n" +
+	"\n" +
+	"delete_all\x18\x04 \x01(\bR\tdeleteAll\"F\n" +
+	"\x10ListVarsResponse\x122\n" +
+	"\x05items\x18\x01 \x03(\v2\x1c.towncrier.plugin.v1.VarItemR\x05items\"\xea\x01\n" +
+	"\x12PlatformRewardInfo\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
+	"\x05title\x18\x02 \x01(\tR\x05title\x12\x16\n" +
+	"\x06prompt\x18\x03 \x01(\tR\x06prompt\x12\x12\n" +
+	"\x04cost\x18\x04 \x01(\x05R\x04cost\x12%\n" +
+	"\x0einput_required\x18\x05 \x01(\bR\rinputRequired\x12)\n" +
+	"\x10background_color\x18\x06 \x01(\tR\x0fbackgroundColor\x12\x16\n" +
+	"\x06paused\x18\a \x01(\bR\x06paused\x12\x18\n" +
+	"\aenabled\x18\b \x01(\bR\aenabled\"\xed\x03\n" +
+	"\x15PlatformActionRequest\x12\x1a\n" +
+	"\bplatform\x18\x01 \x01(\tR\bplatform\x12\x1c\n" +
+	"\toperation\x18\x02 \x01(\tR\toperation\x12\x12\n" +
+	"\x04mode\x18\x03 \x01(\tR\x04mode\x12\x16\n" +
+	"\x06target\x18\x04 \x01(\tR\x06target\x12\x1b\n" +
+	"\treward_id\x18\x05 \x01(\tR\brewardId\x12\x12\n" +
+	"\x04text\x18\x06 \x01(\tR\x04text\x12 \n" +
+	"\vdescription\x18\a \x01(\tR\vdescription\x12\x14\n" +
+	"\x05color\x18\b \x01(\tR\x05color\x12\x17\n" +
+	"\asend_as\x18\t \x01(\tR\x06sendAs\x12\x1a\n" +
+	"\bcategory\x18\n" +
+	" \x01(\tR\bcategory\x12\x12\n" +
+	"\x04tags\x18\v \x03(\tR\x04tags\x12\x1a\n" +
+	"\bduration\x18\f \x01(\x05R\bduration\x12#\n" +
+	"\rredemption_id\x18\r \x01(\tR\fredemptionId\x12\x18\n" +
+	"\achoices\x18\x0e \x03(\tR\achoices\x12\x12\n" +
+	"\x04cost\x18\x0f \x01(\x05R\x04cost\x12\x16\n" +
+	"\x06prompt\x18\x10 \x01(\tR\x06prompt\x12\x1a\n" +
+	"\badditive\x18\x11 \x01(\bR\badditive\x12\x19\n" +
+	"\bextra_id\x18\x12 \x01(\tR\aextraId\"\xa9\x05\n" +
+	"\x16PlatformActionResponse\x12\x19\n" +
+	"\bclip_url\x18\x01 \x01(\tR\aclipUrl\x12#\n" +
+	"\rresolved_user\x18\x02 \x01(\tR\fresolvedUser\x12)\n" +
+	"\x10resolved_display\x18\x03 \x01(\tR\x0fresolvedDisplay\x12\x1f\n" +
+	"\vresolved_id\x18\x04 \x01(\tR\n" +
+	"resolvedId\x12%\n" +
+	"\x0eresolved_title\x18\x05 \x01(\tR\rresolvedTitle\x12!\n" +
+	"\fstream_title\x18\x06 \x01(\tR\vstreamTitle\x12\x1a\n" +
+	"\bcategory\x18\a \x01(\tR\bcategory\x12\x1f\n" +
+	"\vcategory_id\x18\b \x01(\tR\n" +
+	"categoryId\x12\x12\n" +
+	"\x04tags\x18\t \x03(\tR\x04tags\x12*\n" +
+	"\x11profile_image_url\x18\n" +
+	" \x01(\tR\x0fprofileImageUrl\x12 \n" +
+	"\vdescription\x18\v \x01(\tR\vdescription\x12)\n" +
+	"\x10broadcaster_type\x18\f \x01(\tR\x0fbroadcasterType\x12\x1d\n" +
+	"\n" +
+	"created_at\x18\r \x01(\tR\tcreatedAt\x12\x1f\n" +
+	"\vuser_exists\x18\x0e \x01(\bR\n" +
+	"userExists\x12!\n" +
+	"\fis_following\x18\x0f \x01(\bR\visFollowing\x12(\n" +
+	"\x10followed_at_unix\x18\x10 \x01(\x03R\x0efollowedAtUnix\x12A\n" +
+	"\arewards\x18\x11 \x03(\v2'.towncrier.plugin.v1.PlatformRewardInfoR\arewards\x12\x1f\n" +
+	"\vjson_result\x18\x12 \x01(\tR\n" +
+	"jsonResult\"~\n" +
+	"\rBotActionInfo\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
+	"\aenabled\x18\x03 \x01(\bR\aenabled\x12\x14\n" +
+	"\x05group\x18\x04 \x01(\tR\x05group\x12\x19\n" +
+	"\bqueue_id\x18\x05 \x01(\tR\aqueueId\"\xc6\x01\n" +
+	"\x0eBotCommandInfo\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
+	"\aenabled\x18\x03 \x01(\bR\aenabled\x12\x14\n" +
+	"\x05group\x18\x04 \x01(\tR\x05group\x12\x1d\n" +
+	"\n" +
+	"match_mode\x18\x05 \x01(\tR\tmatchMode\x12\x1a\n" +
+	"\btriggers\x18\x06 \x03(\tR\btriggers\x12%\n" +
+	"\x0ecase_sensitive\x18\a \x01(\bR\rcaseSensitive\"\xc4\x01\n" +
+	"\x11BotControlRequest\x12\x1c\n" +
+	"\toperation\x18\x01 \x01(\tR\toperation\x12\x16\n" +
+	"\x06target\x18\x02 \x01(\tR\x06target\x12\x18\n" +
+	"\aenabled\x18\x03 \x01(\bR\aenabled\x12\x14\n" +
+	"\x05clear\x18\x04 \x01(\bR\x05clear\x12\x14\n" +
+	"\x05value\x18\x05 \x01(\x05R\x05value\x12\x1a\n" +
+	"\bplatform\x18\x06 \x01(\tR\bplatform\x12\x17\n" +
+	"\auser_id\x18\a \x01(\tR\x06userId\"\xab\x01\n" +
+	"\x12BotControlResponse\x12\x16\n" +
+	"\x06result\x18\x01 \x01(\bR\x06result\x12<\n" +
+	"\aactions\x18\x02 \x03(\v2\".towncrier.plugin.v1.BotActionInfoR\aactions\x12?\n" +
+	"\bcommands\x18\x03 \x03(\v2#.towncrier.plugin.v1.BotCommandInfoR\bcommands*w\n" +
 	"\bLogLevel\x12\x19\n" +
 	"\x15LOG_LEVEL_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fLOG_LEVEL_DEBUG\x10\x01\x12\x12\n" +
@@ -3033,7 +4584,7 @@ func file_plugin_v1_bot_proto_rawDescGZIP() []byte {
 }
 
 var file_plugin_v1_bot_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_plugin_v1_bot_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
+var file_plugin_v1_bot_proto_msgTypes = make([]protoimpl.MessageInfo, 57)
 var file_plugin_v1_bot_proto_goTypes = []any{
 	(LogLevel)(0),                        // 0: towncrier.plugin.v1.LogLevel
 	(VarScope)(0),                        // 1: towncrier.plugin.v1.VarScope
@@ -3074,24 +4625,41 @@ var file_plugin_v1_bot_proto_goTypes = []any{
 	(*RunBotActionRequest)(nil),          // 36: towncrier.plugin.v1.RunBotActionRequest
 	(*ActionVisualState)(nil),            // 37: towncrier.plugin.v1.ActionVisualState
 	(*OnOverlayStyleChangedRequest)(nil), // 38: towncrier.plugin.v1.OnOverlayStyleChangedRequest
-	nil,                                  // 39: towncrier.plugin.v1.ActionArgs.ArgsEntry
-	nil,                                  // 40: towncrier.plugin.v1.HTTPRequest.HeadersEntry
-	nil,                                  // 41: towncrier.plugin.v1.HTTPResponse.HeadersEntry
-	(*SettingsMap)(nil),                  // 42: towncrier.plugin.v1.SettingsMap
-	(*APIError)(nil),                     // 43: towncrier.plugin.v1.APIError
+	(*OBSRequest)(nil),                   // 39: towncrier.plugin.v1.OBSRequest
+	(*OBSResponse)(nil),                  // 40: towncrier.plugin.v1.OBSResponse
+	(*PlaySoundRequest)(nil),             // 41: towncrier.plugin.v1.PlaySoundRequest
+	(*PlaySoundResponse)(nil),            // 42: towncrier.plugin.v1.PlaySoundResponse
+	(*GroupMemberInfo)(nil),              // 43: towncrier.plugin.v1.GroupMemberInfo
+	(*GroupRequest)(nil),                 // 44: towncrier.plugin.v1.GroupRequest
+	(*GroupResponse)(nil),                // 45: towncrier.plugin.v1.GroupResponse
+	(*VarItem)(nil),                      // 46: towncrier.plugin.v1.VarItem
+	(*ListVarsRequest)(nil),              // 47: towncrier.plugin.v1.ListVarsRequest
+	(*ListVarsResponse)(nil),             // 48: towncrier.plugin.v1.ListVarsResponse
+	(*PlatformRewardInfo)(nil),           // 49: towncrier.plugin.v1.PlatformRewardInfo
+	(*PlatformActionRequest)(nil),        // 50: towncrier.plugin.v1.PlatformActionRequest
+	(*PlatformActionResponse)(nil),       // 51: towncrier.plugin.v1.PlatformActionResponse
+	(*BotActionInfo)(nil),                // 52: towncrier.plugin.v1.BotActionInfo
+	(*BotCommandInfo)(nil),               // 53: towncrier.plugin.v1.BotCommandInfo
+	(*BotControlRequest)(nil),            // 54: towncrier.plugin.v1.BotControlRequest
+	(*BotControlResponse)(nil),           // 55: towncrier.plugin.v1.BotControlResponse
+	nil,                                  // 56: towncrier.plugin.v1.ActionArgs.ArgsEntry
+	nil,                                  // 57: towncrier.plugin.v1.HTTPRequest.HeadersEntry
+	nil,                                  // 58: towncrier.plugin.v1.HTTPResponse.HeadersEntry
+	(*SettingsMap)(nil),                  // 59: towncrier.plugin.v1.SettingsMap
+	(*APIError)(nil),                     // 60: towncrier.plugin.v1.APIError
 }
 var file_plugin_v1_bot_proto_depIdxs = []int32{
 	2,  // 0: towncrier.plugin.v1.StreamEvent.emote_spans:type_name -> towncrier.plugin.v1.EmoteSpan
-	39, // 1: towncrier.plugin.v1.ActionArgs.args:type_name -> towncrier.plugin.v1.ActionArgs.ArgsEntry
+	56, // 1: towncrier.plugin.v1.ActionArgs.args:type_name -> towncrier.plugin.v1.ActionArgs.ArgsEntry
 	0,  // 2: towncrier.plugin.v1.LogRequest.level:type_name -> towncrier.plugin.v1.LogLevel
-	42, // 3: towncrier.plugin.v1.GetGlobalSettingsResponse.settings:type_name -> towncrier.plugin.v1.SettingsMap
-	42, // 4: towncrier.plugin.v1.SaveGlobalSettingsRequest.settings:type_name -> towncrier.plugin.v1.SettingsMap
-	40, // 5: towncrier.plugin.v1.HTTPRequest.headers:type_name -> towncrier.plugin.v1.HTTPRequest.HeadersEntry
-	41, // 6: towncrier.plugin.v1.HTTPResponse.headers:type_name -> towncrier.plugin.v1.HTTPResponse.HeadersEntry
-	43, // 7: towncrier.plugin.v1.GetOverlayAssetResponse.error:type_name -> towncrier.plugin.v1.APIError
+	59, // 3: towncrier.plugin.v1.GetGlobalSettingsResponse.settings:type_name -> towncrier.plugin.v1.SettingsMap
+	59, // 4: towncrier.plugin.v1.SaveGlobalSettingsRequest.settings:type_name -> towncrier.plugin.v1.SettingsMap
+	57, // 5: towncrier.plugin.v1.HTTPRequest.headers:type_name -> towncrier.plugin.v1.HTTPRequest.HeadersEntry
+	58, // 6: towncrier.plugin.v1.HTTPResponse.headers:type_name -> towncrier.plugin.v1.HTTPResponse.HeadersEntry
+	60, // 7: towncrier.plugin.v1.GetOverlayAssetResponse.error:type_name -> towncrier.plugin.v1.APIError
 	8,  // 8: towncrier.plugin.v1.RunActionRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
 	8,  // 9: towncrier.plugin.v1.RunActionResponse.updated_args:type_name -> towncrier.plugin.v1.ActionArgs
-	43, // 10: towncrier.plugin.v1.RunActionResponse.error:type_name -> towncrier.plugin.v1.APIError
+	60, // 10: towncrier.plugin.v1.RunActionResponse.error:type_name -> towncrier.plugin.v1.APIError
 	3,  // 11: towncrier.plugin.v1.BeforeTTSRequest.event:type_name -> towncrier.plugin.v1.StreamEvent
 	1,  // 12: towncrier.plugin.v1.GetVarRequest.scope:type_name -> towncrier.plugin.v1.VarScope
 	7,  // 13: towncrier.plugin.v1.GetVarResponse.value:type_name -> towncrier.plugin.v1.ActionValue
@@ -3099,13 +4667,20 @@ var file_plugin_v1_bot_proto_depIdxs = []int32{
 	7,  // 15: towncrier.plugin.v1.SetVarRequest.value:type_name -> towncrier.plugin.v1.ActionValue
 	8,  // 16: towncrier.plugin.v1.EmitTriggerRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
 	8,  // 17: towncrier.plugin.v1.RunBotActionRequest.args:type_name -> towncrier.plugin.v1.ActionArgs
-	42, // 18: towncrier.plugin.v1.OnOverlayStyleChangedRequest.values:type_name -> towncrier.plugin.v1.SettingsMap
-	7,  // 19: towncrier.plugin.v1.ActionArgs.ArgsEntry.value:type_name -> towncrier.plugin.v1.ActionValue
-	20, // [20:20] is the sub-list for method output_type
-	20, // [20:20] is the sub-list for method input_type
-	20, // [20:20] is the sub-list for extension type_name
-	20, // [20:20] is the sub-list for extension extendee
-	0,  // [0:20] is the sub-list for field type_name
+	59, // 18: towncrier.plugin.v1.OnOverlayStyleChangedRequest.values:type_name -> towncrier.plugin.v1.SettingsMap
+	43, // 19: towncrier.plugin.v1.GroupResponse.members:type_name -> towncrier.plugin.v1.GroupMemberInfo
+	7,  // 20: towncrier.plugin.v1.VarItem.value:type_name -> towncrier.plugin.v1.ActionValue
+	1,  // 21: towncrier.plugin.v1.ListVarsRequest.scope:type_name -> towncrier.plugin.v1.VarScope
+	46, // 22: towncrier.plugin.v1.ListVarsResponse.items:type_name -> towncrier.plugin.v1.VarItem
+	49, // 23: towncrier.plugin.v1.PlatformActionResponse.rewards:type_name -> towncrier.plugin.v1.PlatformRewardInfo
+	52, // 24: towncrier.plugin.v1.BotControlResponse.actions:type_name -> towncrier.plugin.v1.BotActionInfo
+	53, // 25: towncrier.plugin.v1.BotControlResponse.commands:type_name -> towncrier.plugin.v1.BotCommandInfo
+	7,  // 26: towncrier.plugin.v1.ActionArgs.ArgsEntry.value:type_name -> towncrier.plugin.v1.ActionValue
+	27, // [27:27] is the sub-list for method output_type
+	27, // [27:27] is the sub-list for method input_type
+	27, // [27:27] is the sub-list for extension type_name
+	27, // [27:27] is the sub-list for extension extendee
+	0,  // [0:27] is the sub-list for field type_name
 }
 
 func init() { file_plugin_v1_bot_proto_init() }
@@ -3127,7 +4702,7 @@ func file_plugin_v1_bot_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plugin_v1_bot_proto_rawDesc), len(file_plugin_v1_bot_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   40,
+			NumMessages:   57,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

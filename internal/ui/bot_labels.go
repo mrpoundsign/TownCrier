@@ -66,7 +66,33 @@ var botSubActionKindOptions = []botOption{
 	{Key: "run_action", Label: "Run Another Action"},
 	{Key: "foreach", Label: "For Each (Loop Over List)"},
 	{Key: "if_else", Label: "If / Else Condition"},
+	{Key: "random_group", Label: "Random Sub-Action Group"},
+	{Key: "file_io", Label: "File I/O (Read / Write)"},
+	{Key: "bot_control", Label: "Bot Control (State / Groups / Queues)"},
+	{Key: "comment", Label: "Comment / Log"},
 	{Key: "break", Label: "Stop Action (Break)"},
+}
+
+var botFileIOOpOptions = []botOption{
+	{Key: "read_random_line", Label: "Read Random Line"},
+	{Key: "read_line", Label: "Read Specific Line"},
+	{Key: "read_lines", Label: "Read Entire File"},
+	{Key: "write_line", Label: "Write File"},
+	{Key: "append_line", Label: "Append Line to File"},
+}
+
+var botBotControlOpOptions = []botOption{
+	{Key: "set_action_enabled", Label: "Set Action State"},
+	{Key: "set_action_group_enabled", Label: "Set Action Group State"},
+	{Key: "set_command_enabled", Label: "Set Command State"},
+	{Key: "set_timer_enabled", Label: "Set Timer State"},
+	{Key: "add_user_to_group", Label: "Add User to Group"},
+	{Key: "remove_user_from_group", Label: "Remove User from Group"},
+	{Key: "clear_group", Label: "Clear User Group"},
+	{Key: "pause_queue", Label: "Pause Queue"},
+	{Key: "resume_queue", Label: "Resume Queue"},
+	{Key: "pause_all_queues", Label: "Pause All Queues"},
+	{Key: "resume_all_queues", Label: "Resume All Queues"},
 }
 
 var botOBSOperationOptions = []botOption{

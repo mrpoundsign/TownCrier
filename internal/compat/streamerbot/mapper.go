@@ -1,6 +1,7 @@
 package streamerbot
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -123,16 +124,29 @@ type ApplySummary struct {
 }
 
 var sbTemplateAliases = map[string]string{
-	"username":         "user",
-	"rawinputescaped":  "rawInput",
-	"targetusername":   "targetUser",
-	"msgid":            "messageId",
-	"bits":             "amount",
-	"viewers":          "count",
-	"rewardname":       "reward",
-	"cumulative":       "months",
-	"monthssubscribed": "months",
-	"currentscene":     "obs.scene",
+	"username":              "user",
+	"rawinput":              "rawInput",
+	"rawinputescaped":       "rawInput",
+	"userid":                "userId",
+	"targetusername":        "targetUser",
+	"targetuserid":          "targetUserId",
+	"targetuserdisplayname": "targetUser",
+	"broadcastuser":         "broadcaster",
+	"broadcastusername":     "broadcaster",
+	"broadcastuserid":       "broadcasterId",
+	"msgid":                 "messageId",
+	"bits":                  "amount",
+	"tipamount":             "amount",
+	"viewers":               "count",
+	"rewardname":            "reward",
+	"rewardprompt":          "message",
+	"cheermessage":          "message",
+	"game":                  "category",
+	"gamename":              "category",
+	"cumulative":            "months",
+	"monthssubscribed":      "months",
+	"currentscene":          "obs.scene",
+	"previousscene":         "obs.previousScene",
 }
 
 // NormalizeTemplate rewrites common Streamer.bot %variable% tokens into TownCrier's template token names
@@ -460,8 +474,52 @@ func flattenAndMapSubActions(
 					nextPrefix = grpName
 				}
 			}
-			if isRandom, ok := rawBool(sa.Raw, "random"); ok && isRandom {
-				notes = append(notes, fmt.Sprintf("Group %q uses random selection; flattened sequentially", grpName))
+			if isRandom, ok := rawBool(sa.Raw, "random"); ok && isRandom && len(sa.SubActions) > 0 {
+				var childIdx int
+				cMapped, cReps, cScripts, cNotes := flattenAndMapSubActions(sa.SubActions, actID, actName, "", opts, &childIdx)
+				csScripts = append(csScripts, cScripts...)
+				notes = append(notes, cNotes...)
+				stepIdx := *nextIdx
+				*nextIdx++
+				dispName := grpName
+				if dispName == "" {
+					dispName = "Random Group"
+				}
+				if groupPrefix != "" {
+					dispName = groupPrefix + " → " + dispName
+				}
+				saID := strings.TrimSpace(sa.ID)
+				if saID == "" {
+					saID = fmt.Sprintf("%s-sa-%d", actID, stepIdx+1)
+				}
+				status := StatusSupported
+				for _, cr := range cReps {
+					if cr.Status != StatusSupported {
+						status = StatusPartial
+						break
+					}
+				}
+				rep := SubActionReport{
+					Index:      stepIdx,
+					SourceName: dispName,
+					SourceType: sa.Type.String(),
+					TargetKind: "random_group",
+					Status:     status,
+				}
+				if status != StatusSupported {
+					rep.Note = dispName + ": some random group branches have caveats or require C# sidecar"
+				}
+				reports = append(reports, rep)
+				if len(cMapped) > 0 {
+					mapped = append(mapped, config.BotSubActionDef{
+						ID:         saID,
+						Kind:       "random_group",
+						Enabled:    sa.IsEnabled(),
+						Weight:     sa.Weight,
+						SubActions: cMapped,
+					})
+				}
+				continue
 			}
 			cMapped, cReps, cScripts, cNotes := flattenAndMapSubActions(sa.SubActions, actID, actName, nextPrefix, opts, nextIdx)
 			mapped = append(mapped, cMapped...)
@@ -482,6 +540,9 @@ func flattenAndMapSubActions(
 			csScripts = append(csScripts, nestedCS...)
 		}
 		if mappedSA != nil {
+			if sa.Weight > 0 && mappedSA.Weight <= 0 {
+				mappedSA.Weight = sa.Weight
+			}
 			mapped = append(mapped, *mappedSA)
 		}
 		if rep.Note != "" && rep.Status != StatusSupported {
@@ -556,6 +617,11 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 				"script_id": scriptID,
 				"method":    method,
 			}
+			if saveRes, _ := rawBool(sa.Raw, "saveResultToVariable"); saveRes {
+				if saveVar := strings.TrimSpace(rawString(sa.Raw, "saveToVariable", "variableName")); saveVar != "" {
+					base.Params["save_result_var"] = saveVar
+				}
+			}
 			rep.TargetKind = "plugin_action"
 			rep.Status = StatusSupported
 			rep.Note = fmt.Sprintf("Execute C# Method %s() bound to C# sidecar plugin", method)
@@ -601,6 +667,11 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 				"script_id":   scriptID,
 				"script_name": srcName,
 			}
+			if saveRes, _ := rawBool(sa.Raw, "saveResultToVariable"); saveRes {
+				if saveVar := strings.TrimSpace(rawString(sa.Raw, "saveToVariable", "variableName")); saveVar != "" {
+					base.Params["save_result_var"] = saveVar
+				}
+			}
 			rep.TargetKind = "plugin_action"
 			rep.Status = StatusSupported
 			rep.Note = fmt.Sprintf("Execute C# Code (%d lines) bound to C# sidecar plugin", lines)
@@ -637,6 +708,9 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		base.Channel = NormalizeTemplate(rawString(sa.Raw, "channel"))
 		base.Text = text
 		base.AsAnnouncement = asAnnouncement
+		if asAnnouncement {
+			base.AnnouncementColor = rawString(sa.Raw, "color", "announcementColor")
+		}
 		base.SendAs = sendAs
 		rep.TargetKind = "send_chat"
 		rep.Status = StatusSupported
@@ -685,6 +759,133 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 			"core.globals.globalset", "globalset", "setglobal",
 			"core.globals.userglobalset", "userglobalset", "setuserglobal"):
 		mapped, outRep := mapSetVarSubAction(base, rep, srcType, srcName, sa.Raw)
+		return mapped, outRep, nil
+
+	case matchesAnySubType(srcType,
+		"core.globals.globalget", "globalget", "getglobal",
+		"core.globals.userglobalget", "userglobalget", "getuserglobal"):
+		srcVar := strings.Trim(strings.TrimSpace(NormalizeTemplate(rawString(sa.Raw, "variableName", "globalName", "sourceVariable", "name", "key"))), "%")
+		dstVar := NormalizeTemplate(rawString(sa.Raw, "destinationVariable", "outputVariable", "argumentName", "targetVariable", "variableName"))
+		if dstVar == "" {
+			dstVar = srcVar
+		}
+		prefix := "global"
+		if strings.Contains(srcType, "user") {
+			prefix = "user"
+		}
+		base.Kind = "set_var"
+		base.Scope = "arg"
+		base.Key = dstVar
+		if srcVar != "" {
+			base.Value = "%" + prefix + "." + srcVar + "%"
+		}
+		rep.TargetKind = "set_var"
+		if srcVar == "" || dstVar == "" {
+			rep.Status = StatusPartial
+			rep.Note = srcName + ": missing global/destination variable name"
+		} else {
+			rep.Status = StatusSupported
+		}
+		return &base, rep, nil
+
+	case matchesAnySubType(srcType, "core.arguments.math", "math"):
+		dstVar := NormalizeTemplate(rawString(sa.Raw, "destinationVariable", "outputVariable", "variableName", "key"))
+		expr := NormalizeTemplate(rawString(sa.Raw, "expression", "equation", "formula", "value", "input"))
+		if expr != "" && !strings.Contains(expr, "$math(") {
+			expr = "$math(" + expr + ")$"
+		}
+		base.Kind = "set_var"
+		base.Scope = "arg"
+		base.Key = dstVar
+		base.Value = expr
+		rep.TargetKind = "set_var"
+		if dstVar == "" || expr == "" {
+			rep.Status = StatusPartial
+			rep.Note = srcName + ": missing math variable or expression"
+		} else {
+			rep.Status = StatusSupported
+		}
+		return &base, rep, nil
+
+	case matchesAnySubType(srcType, "core.arguments.randomnumber", "randomnumber", "core.randomnumber"):
+		dstVar := NormalizeTemplate(rawString(sa.Raw, "destinationVariable", "outputVariable", "variableName", "key"))
+		if dstVar == "" {
+			dstVar = "randomNumber"
+		}
+		minV := 1
+		maxV := 100
+		if v, ok := rawInt(sa.Raw, "min", "minValue"); ok {
+			minV = v
+		}
+		if v, ok := rawInt(sa.Raw, "max", "maxValue"); ok {
+			maxV = v
+		}
+		base.Kind = "set_var"
+		base.Scope = "arg"
+		base.Key = dstVar
+		base.Value = fmt.Sprintf("%%random(%d,%d)%%", minV, maxV)
+		rep.TargetKind = "set_var"
+		rep.Status = StatusSupported
+		return &base, rep, nil
+
+	case matchesAnySubType(srcType, "core.arguments.remove", "core.arguments.unset", "removeargument", "unsetargument"):
+		base.Kind = "set_var"
+		base.Scope = "arg"
+		base.Key = NormalizeTemplate(rawString(sa.Raw, "variableName", "name", "key"))
+		base.Delete = true
+		rep.TargetKind = "set_var"
+		if base.Key == "" {
+			rep.Status = StatusPartial
+			rep.Note = srcName + ": missing variable name"
+		} else {
+			rep.Status = StatusSupported
+		}
+		return &base, rep, nil
+
+	case matchesAnySubType(srcType, "core.logic.comment", "comment"):
+		base.Kind = "comment"
+		base.Text = NormalizeTemplate(rawString(sa.Raw, "comment", "text", "value", "message"))
+		rep.TargetKind = "comment"
+		rep.Status = StatusSupported
+		return &base, rep, nil
+
+	case matchesAnySubType(srcType, "core.system.log", "core.log", "log"):
+		base.Kind = "comment"
+		base.Operation = "log"
+		base.Text = NormalizeTemplate(rawString(sa.Raw, "message", "text", "log", "value"))
+		rep.TargetKind = "comment"
+		rep.Status = StatusSupported
+		return &base, rep, nil
+
+	case matchesAnySubType(srcType,
+		"core.fileio.readrandomlinefromfile", "readrandomlinefromfile", "readrandomline",
+		"core.fileio.readspecificlinefromfile", "readspecificlinefromfile",
+		"core.fileio.readlinesfromfile", "readlinesfromfile",
+		"core.fileio.readfromfile", "readfromfile",
+		"core.fileio.writetofile", "writetofile",
+		"core.fileio.appendtofile", "appendtofile"):
+		mapped, outRep := mapFileIOSubAction(base, rep, srcType, srcName, sa.Raw)
+		return mapped, outRep, nil
+
+	case matchesAnySubType(srcType,
+		"core.actions.setactionstate", "setactionstate", "enableaction", "disableaction",
+		"core.actions.setactiongroupstate", "setactiongroupstate", "enableactiongroup", "disableactiongroup",
+		"core.commands.setcommandstate", "setcommandstate", "enablecommand", "disablecommand",
+		"core.timers.settimerstate", "settimerstate", "enabletimer", "disabletimer",
+		"core.groups.addusertogroup", "addusertogroup",
+		"core.groups.removeuserfromgroup", "removeuserfromgroup",
+		"core.groups.cleargroup", "cleargroup",
+		"core.actions.pausequeue", "pausequeue",
+		"core.actions.resumequeue", "resumequeue",
+		"core.actions.clearqueue", "clearqueue",
+		"core.actions.pauseallqueues", "pauseallqueues",
+		"core.actions.resumeallqueues", "resumeallqueues"):
+		mapped, outRep := mapBotControlSubAction(base, rep, srcType, srcName, sa.Raw)
+		return mapped, outRep, nil
+
+	case matchesAnySubType(srcType,
+		"discord.sendwebhook", "discord.basicwebhook", "senddiscordwebhook", "discordwebhook"):
+		mapped, outRep := mapDiscordWebhookSubAction(base, rep, srcName, sa.Raw)
 		return mapped, outRep, nil
 
 	case matchesAnySubType(srcType,
@@ -770,6 +971,9 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 	case matchesAnySubType(srcType,
 		"twitch.moderation.timeoutuser", "twitch.moderation.banuser",
 		"twitch.moderation.unbanuser", "twitch.moderation.deletemessage",
+		"youtube.moderation.timeoutuser", "youtube.moderation.banuser", "youtube.moderation.deletemessage",
+		"kick.moderation.timeoutuser", "kick.moderation.banuser",
+		"kick.moderation.unbanuser", "kick.moderation.deletemessage",
 		"moderation.timeout", "moderation.ban", "moderation.unban", "moderation.delete"):
 		mapped, outRep := mapModerateSubAction(base, rep, srcType, sa.Raw)
 		return mapped, outRep, nil
@@ -806,7 +1010,26 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 	case matchesAnySubType(srcType,
 		"twitch.user.sendshoutout", "twitch.channel.createclip",
 		"twitch.channel.createstreammarker", "twitch.channel.settitle",
-		"twitch.channel.setcategory", "twitch.channel.setgame"):
+		"twitch.channel.setcategory", "twitch.channel.setgame",
+		"twitch.chat.sendwhisper",
+		"twitch.moderation.warnuser",
+		"twitch.moderation.addvip", "twitch.moderation.removevip",
+		"twitch.moderation.addmoderator", "twitch.moderation.removemoderator",
+		"twitch.polls.create", "twitch.polls.terminate", "twitch.polls.archive",
+		"twitch.predictions.create", "twitch.predictions.resolve", "twitch.predictions.cancel", "twitch.predictions.lock",
+		"twitch.rewards.updatecost", "twitch.rewards.updatetitle", "twitch.rewards.updateprompt",
+		"twitch.rewards.updatecooldown", "twitch.rewards.updatebackgroundcolor",
+		"twitch.rewards.setenabled", "twitch.rewards.setpaused", "twitch.rewards.updatereward",
+		"enablereward", "disablereward", "pausereward", "unpausereward",
+		"twitch.chat.clearchat", "clearchat",
+		"twitch.chat.slowmode", "twitch.chat.emoteonly",
+		"twitch.chat.followeronly", "twitch.chat.subonly", "twitch.chat.uniquechat",
+		"twitch.moderation.shieldmode", "shieldmode",
+		"twitch.channel.runcommercial", "runcommercial",
+		"twitch.channel.startraid", "twitch.channel.cancelraid", "startraid", "cancelraid",
+		"youtube.broadcast.updatetitle", "youtube.channel.updatetitle",
+		"youtube.broadcast.adbreak", "youtube.channel.adbreak", "youtube.adbreak",
+		"kick.channel.adbreak", "kick.adbreak"):
 		mapped, outRep := mapPlatformActionSubAction(base, rep, srcType, sa.Raw)
 		return mapped, outRep, nil
 
@@ -1036,6 +1259,12 @@ func mapOBSSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, 
 	input := NormalizeTemplate(rawString(raw, "inputName", "input", "sourceName", "source"))
 
 	switch {
+	case strings.Contains(srcType, "setpreviewscene") || strings.Contains(srcType, "previewscene"):
+		base.OBSOperation = "set_scene"
+		base.OBSScene = scene
+		base.OBSMode = "preview"
+		rep.Status = StatusSupported
+		return &base, rep
 	case strings.Contains(srcType, "setactivescene") || strings.Contains(srcType, "setscene"):
 		base.OBSOperation = "set_scene"
 		base.OBSScene = scene
@@ -1088,6 +1317,67 @@ func mapOBSSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, 
 		base.OBSOperation = "set_text"
 		base.OBSInput = input
 		base.Text = NormalizeTemplate(rawString(raw, "text", "message"))
+		rep.Status = StatusSupported
+		return &base, rep
+	case strings.Contains(srcType, "setbrowsersourceurl") || strings.Contains(srcType, "browserurl"):
+		base.OBSOperation = "custom_request"
+		base.OBSRequestType = "SetInputSettings"
+		reqURL := NormalizeTemplate(rawString(raw, "url", "browserUrl", "text", "value"))
+		payload, _ := json.Marshal(map[string]any{
+			"inputName": input,
+			"inputSettings": map[string]any{
+				"url": reqURL,
+			},
+		})
+		base.OBSRequestData = string(payload)
+		rep.Status = StatusSupported
+		return &base, rep
+	case strings.Contains(srcType, "settransition") || strings.Contains(srcType, "setcurrentscenetransition"):
+		base.OBSOperation = "set_transition"
+		base.OBSTransition = NormalizeTemplate(rawString(raw, "transitionName", "transition", "name"))
+		if dur, ok := rawInt(raw, "duration", "transitionDuration", "durationMs"); ok && dur > 0 {
+			base.OBSDurationMs = dur
+		}
+		rep.Status = StatusSupported
+		return &base, rep
+	case strings.Contains(srcType, "studiomode"):
+		base.OBSOperation = "studio_mode"
+		if strings.Contains(srcType, "transition") || strings.Contains(rawString(raw, "action", "mode"), "transition") {
+			base.OBSMode = "transition"
+		} else {
+			mode, _ := resolveOBSTriStateMode(raw, "state", "enabled", "enable", "disable", "toggle")
+			base.OBSMode = mode
+		}
+		rep.Status = StatusSupported
+		return &base, rep
+	case strings.Contains(srcType, "resettransform"):
+		base.OBSOperation = "reset_transform"
+		base.OBSScene = scene
+		base.OBSSource = source
+		rep.Status = StatusSupported
+		return &base, rep
+	case strings.Contains(srcType, "setsourceposition") || strings.Contains(srcType, "setsourcescale") ||
+		strings.Contains(srcType, "setsourcerotation") || strings.Contains(srcType, "settransform"):
+		base.OBSOperation = "set_transform"
+		base.OBSScene = scene
+		base.OBSSource = source
+		tr := &config.BotOBSTransform{}
+		if v, ok := rawFloat(raw, "positionX", "x"); ok {
+			tr.PositionX = &v
+		}
+		if v, ok := rawFloat(raw, "positionY", "y"); ok {
+			tr.PositionY = &v
+		}
+		if v, ok := rawFloat(raw, "scaleX"); ok {
+			tr.ScaleX = &v
+		}
+		if v, ok := rawFloat(raw, "scaleY"); ok {
+			tr.ScaleY = &v
+		}
+		if v, ok := rawFloat(raw, "rotation", "angle"); ok {
+			tr.Rotation = &v
+		}
+		base.OBSTransform = tr
 		rep.Status = StatusSupported
 		return &base, rep
 	case strings.Contains(srcType, "mediacontrol"):
@@ -1185,7 +1475,7 @@ func mapModerateSubAction(base config.BotSubActionDef, rep SubActionReport, srcT
 
 func mapPlatformActionSubAction(base config.BotSubActionDef, rep SubActionReport, srcType string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
 	base.Kind = "platform_action"
-	base.Platform = "twitch"
+	base.Platform = detectPlatformFromType(srcType, raw)
 	switch {
 	case strings.Contains(srcType, "shoutout"):
 		base.Operation = "shoutout"
@@ -1195,13 +1485,312 @@ func mapPlatformActionSubAction(base config.BotSubActionDef, rep SubActionReport
 	case strings.Contains(srcType, "marker"):
 		base.Operation = "stream_marker"
 		base.Text = NormalizeTemplate(rawString(raw, "description", "text", "message"))
+	case strings.Contains(srcType, "sendwhisper"):
+		base.Operation = "whisper"
+		base.Target = NormalizeTemplate(rawString(raw, "userName", "targetUser", "user", "target"))
+		base.Text = NormalizeTemplate(rawString(raw, "message", "text"))
+	case strings.Contains(srcType, "warnuser"):
+		base.Operation = "warn_user"
+		base.Target = NormalizeTemplate(rawString(raw, "userName", "targetUser", "user", "target"))
+		base.Reason = NormalizeTemplate(rawString(raw, "reason", "message", "text"))
+	case strings.Contains(srcType, "addvip"):
+		base.Operation = "add_vip"
+		base.Target = NormalizeTemplate(rawString(raw, "userName", "targetUser", "user", "target"))
+	case strings.Contains(srcType, "removevip"):
+		base.Operation = "remove_vip"
+		base.Target = NormalizeTemplate(rawString(raw, "userName", "targetUser", "user", "target"))
+	case strings.Contains(srcType, "addmoderator"):
+		base.Operation = "add_moderator"
+		base.Target = NormalizeTemplate(rawString(raw, "userName", "targetUser", "user", "target"))
+	case strings.Contains(srcType, "removemoderator"):
+		base.Operation = "remove_moderator"
+		base.Target = NormalizeTemplate(rawString(raw, "userName", "targetUser", "user", "target"))
+	case strings.Contains(srcType, "polls.create"):
+		base.Operation = "create_poll"
+		base.Text = NormalizeTemplate(rawString(raw, "title", "question", "name"))
+		for _, ch := range rawStringSlice(raw, "choices", "options") {
+			if nt := NormalizeTemplate(ch); nt != "" {
+				base.ChannelTags = append(base.ChannelTags, nt)
+			}
+		}
+		if dur, ok := rawInt(raw, "duration", "durationSeconds"); ok && dur > 0 {
+			base.DurationSeconds = dur
+		} else {
+			base.DurationSeconds = 60
+		}
+	case strings.Contains(srcType, "polls.terminate") || strings.Contains(srcType, "polls.archive"):
+		base.Operation = "end_poll"
+		base.Target = NormalizeTemplate(rawString(raw, "pollId", "id"))
+		if strings.Contains(srcType, "archive") {
+			base.Mode = "ARCHIVED"
+		} else {
+			base.Mode = "TERMINATED"
+		}
+	case strings.Contains(srcType, "predictions.create"):
+		base.Operation = "create_prediction"
+		base.Text = NormalizeTemplate(rawString(raw, "title", "question", "name"))
+		for _, ch := range rawStringSlice(raw, "outcomes", "options", "choices") {
+			if nt := NormalizeTemplate(ch); nt != "" {
+				base.ChannelTags = append(base.ChannelTags, nt)
+			}
+		}
+		if dur, ok := rawInt(raw, "duration", "predictionWindow", "durationSeconds"); ok && dur > 0 {
+			base.DurationSeconds = dur
+		} else {
+			base.DurationSeconds = 120
+		}
+	case strings.Contains(srcType, "predictions.resolve") || strings.Contains(srcType, "predictions.cancel") || strings.Contains(srcType, "predictions.lock"):
+		base.Operation = "end_prediction"
+		base.Target = NormalizeTemplate(rawString(raw, "predictionId", "id"))
+		switch {
+		case strings.Contains(srcType, "resolve"):
+			base.Mode = "RESOLVED"
+			base.Reason = NormalizeTemplate(rawString(raw, "winningOutcomeId", "winningId", "outcomeId"))
+		case strings.Contains(srcType, "lock"):
+			base.Mode = "LOCKED"
+		default:
+			base.Mode = "CANCELED"
+		}
+	case strings.Contains(srcType, "rewards.updatecost") || strings.Contains(srcType, "rewards.updatetitle") ||
+		strings.Contains(srcType, "rewards.updateprompt") || strings.Contains(srcType, "rewards.updatecooldown") ||
+		strings.Contains(srcType, "rewards.updatebackgroundcolor"):
+		base.Operation = "update_reward"
+		base.RewardID = NormalizeTemplate(rawString(raw, "rewardId", "rewardName", "title", "id"))
+		switch {
+		case strings.Contains(srcType, "updatecost"):
+			base.Mode = "cost"
+			if v, ok := rawInt(raw, "cost", "value"); ok {
+				base.DurationSeconds = v
+			}
+		case strings.Contains(srcType, "updatetitle"):
+			base.Mode = "title"
+			base.Text = NormalizeTemplate(rawString(raw, "newTitle", "title", "value"))
+		case strings.Contains(srcType, "updateprompt"):
+			base.Mode = "prompt"
+			base.Reason = NormalizeTemplate(rawString(raw, "prompt", "value"))
+		case strings.Contains(srcType, "updatecooldown"):
+			base.Mode = "cooldown"
+			if v, ok := rawInt(raw, "cooldown", "value", "seconds"); ok {
+				base.DurationSeconds = v
+			}
+		case strings.Contains(srcType, "updatebackgroundcolor"):
+			base.Mode = "color"
+			base.Value = NormalizeTemplate(rawString(raw, "backgroundColor", "color", "value"))
+		}
+	case strings.Contains(srcType, "reward"):
+		base.Operation = "toggle_reward"
+		base.RewardID = NormalizeTemplate(rawString(raw, "rewardId", "rewardName", "title", "id"))
+		switch {
+		case strings.Contains(srcType, "unpause"):
+			base.Mode = "unpause"
+		case strings.Contains(srcType, "pause"):
+			if b, ok := rawBool(raw, "paused", "state"); ok && !b {
+				base.Mode = "unpause"
+			} else {
+				base.Mode = "pause"
+			}
+		case strings.Contains(srcType, "disable"):
+			base.Mode = "disable"
+		case strings.Contains(srcType, "enable"):
+			base.Mode = "enable"
+		default:
+			base.Mode, _ = resolveOBSTriStateMode(raw, "state", "enabled", "enable", "disable", "toggle")
+		}
+	case strings.Contains(srcType, "clearchat"):
+		base.Operation = "clear_chat"
+	case strings.Contains(srcType, "slowmode") || strings.Contains(srcType, "emoteonly") ||
+		strings.Contains(srcType, "followeronly") || strings.Contains(srcType, "subonly") ||
+		strings.Contains(srcType, "uniquechat"):
+		base.Operation = "chat_mode"
+		_, on := resolveOBSTriStateMode(raw, "state", "enabled", "on", "off", "toggle")
+		if dur, ok := rawInt(raw, "duration", "delay", "seconds"); ok && dur > 0 {
+			base.DurationSeconds = dur
+		}
+		prefix := "slow"
+		switch {
+		case strings.Contains(srcType, "emote"):
+			prefix = "emote"
+		case strings.Contains(srcType, "follower"):
+			prefix = "follower"
+		case strings.Contains(srcType, "subonly"):
+			prefix = "sub"
+		case strings.Contains(srcType, "unique"):
+			prefix = "unique"
+		}
+		if on {
+			base.Mode = prefix + "_on"
+		} else {
+			base.Mode = prefix + "_off"
+		}
+	case strings.Contains(srcType, "shieldmode"):
+		base.Operation = "shield_mode"
+		mode, _ := resolveOBSTriStateMode(raw, "state", "enabled", "on", "off", "toggle")
+		if mode == "toggle" {
+			mode = "on"
+		}
+		base.Mode = mode
+	case strings.Contains(srcType, "commercial"):
+		base.Operation = "commercial"
+		if dur, ok := rawInt(raw, "length", "duration", "seconds"); ok && dur > 0 {
+			base.DurationSeconds = dur
+		}
+	case strings.Contains(srcType, "adbreak"):
+		base.Operation = "ad_break"
+		if dur, ok := rawInt(raw, "length", "duration", "seconds"); ok && dur > 0 {
+			base.DurationSeconds = dur
+		}
+	case strings.Contains(srcType, "raid"):
+		base.Operation = "raid"
+		if strings.Contains(srcType, "cancel") {
+			base.Mode = "cancel"
+		} else {
+			base.Mode = "start"
+			base.Target = NormalizeTemplate(rawString(raw, "userName", "targetUser", "user", "target"))
+		}
+	case strings.Contains(srcType, "youtube.broadcast") || strings.Contains(srcType, "youtube.channel"):
+		base.Platform = "youtube"
+		base.Operation = "update_broadcast"
+		base.Text = NormalizeTemplate(rawString(raw, "title", "streamTitle", "text"))
+		base.Reason = NormalizeTemplate(rawString(raw, "description"))
 	default:
 		base.Operation = "update_channel_info"
 		base.Text = NormalizeTemplate(rawString(raw, "title", "streamTitle", "text"))
 		base.ChannelCategory = NormalizeTemplate(rawString(raw, "category", "game", "gameName"))
+		for _, tag := range rawStringSlice(raw, "tags") {
+			if nt := NormalizeTemplate(tag); nt != "" {
+				base.ChannelTags = append(base.ChannelTags, nt)
+			}
+		}
 	}
 	rep.TargetKind = "platform_action"
 	rep.Status = StatusSupported
+	return &base, rep
+}
+
+func mapFileIOSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+	base.Kind = "file_io"
+	base.FilePath = NormalizeTemplate(rawString(raw, "file", "filePath", "path", "fileName"))
+	base.SaveVar = NormalizeTemplate(rawString(raw, "variableName", "destinationVariable", "outputVariable", "saveVar"))
+	switch {
+	case strings.Contains(srcType, "readrandomline"):
+		base.Operation = "read_random_line"
+	case strings.Contains(srcType, "readspecificline"):
+		base.Operation = "read_line"
+		base.Value = NormalizeTemplate(rawString(raw, "lineNumber", "line", "index", "value"))
+	case strings.Contains(srcType, "readlines") || strings.Contains(srcType, "readfromfile"):
+		base.Operation = "read_lines"
+	default:
+		app, _ := rawBool(raw, "append")
+		if app || strings.Contains(srcType, "append") {
+			base.Operation = "append_line"
+		} else {
+			base.Operation = "write_line"
+		}
+		base.Text = NormalizeTemplate(rawString(raw, "value", "text", "content", "line", "message"))
+	}
+	rep.TargetKind = "file_io"
+	if strings.TrimSpace(base.FilePath) == "" {
+		rep.Status = StatusPartial
+		rep.Note = srcName + ": missing file path"
+	} else {
+		rep.Status = StatusSupported
+	}
+	return &base, rep
+}
+
+func mapBotControlSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+	base.Kind = "bot_control"
+	rep.TargetKind = "bot_control"
+
+	resolveMode := func() string {
+		if strings.Contains(srcType, "disable") {
+			return "disable"
+		}
+		if strings.Contains(srcType, "enable") {
+			return "enable"
+		}
+		mode, _ := resolveOBSTriStateMode(raw, "state", "enabled", "enable", "disable", "toggle")
+		return mode
+	}
+
+	switch {
+	case strings.Contains(srcType, "actiongroup"):
+		base.Operation = "set_action_group_enabled"
+		base.Target = NormalizeTemplate(rawString(raw, "group", "groupName", "name", "target"))
+		base.Mode = resolveMode()
+	case strings.Contains(srcType, "actionstate") || strings.Contains(srcType, "enableaction") || strings.Contains(srcType, "disableaction"):
+		base.Operation = "set_action_enabled"
+		base.Target = NormalizeTemplate(rawString(raw, "actionId", "actionName", "name", "target"))
+		base.Mode = resolveMode()
+	case strings.Contains(srcType, "command"):
+		base.Operation = "set_command_enabled"
+		base.Target = NormalizeTemplate(rawString(raw, "commandId", "commandName", "command", "name", "target"))
+		base.Mode = resolveMode()
+	case strings.Contains(srcType, "timer"):
+		base.Operation = "set_timer_enabled"
+		base.Target = NormalizeTemplate(rawString(raw, "timerId", "timerName", "name", "target"))
+		base.Mode = resolveMode()
+	case strings.Contains(srcType, "addusertogroup"):
+		base.Operation = "add_user_to_group"
+		base.Target = NormalizeTemplate(rawString(raw, "groupName", "group", "name"))
+		base.Key = NormalizeTemplate(rawString(raw, "userName", "user", "targetUser"))
+		base.Platform = detectPlatformFromType(srcType, raw)
+	case strings.Contains(srcType, "removeuserfromgroup"):
+		base.Operation = "remove_user_from_group"
+		base.Target = NormalizeTemplate(rawString(raw, "groupName", "group", "name"))
+		base.Key = NormalizeTemplate(rawString(raw, "userName", "user", "targetUser"))
+		base.Platform = detectPlatformFromType(srcType, raw)
+	case strings.Contains(srcType, "cleargroup"):
+		base.Operation = "clear_group"
+		base.Target = NormalizeTemplate(rawString(raw, "groupName", "group", "name"))
+	case strings.Contains(srcType, "pauseallqueues"):
+		base.Operation = "pause_all_queues"
+	case strings.Contains(srcType, "resumeallqueues"):
+		base.Operation = "resume_all_queues"
+	case strings.Contains(srcType, "pausequeue"):
+		base.Operation = "pause_queue"
+		base.Target = NormalizeTemplate(rawString(raw, "queueId", "queueName", "queue", "name"))
+	case strings.Contains(srcType, "clearqueue"):
+		base.Operation = "resume_queue"
+		base.Mode = "clear"
+		base.Target = NormalizeTemplate(rawString(raw, "queueId", "queueName", "queue", "name"))
+	case strings.Contains(srcType, "resumequeue"):
+		base.Operation = "resume_queue"
+		base.Target = NormalizeTemplate(rawString(raw, "queueId", "queueName", "queue", "name"))
+	}
+
+	if base.Operation == "" {
+		rep.Status = StatusPartial
+		rep.Note = srcName + ": unrecognized bot control operation"
+		return &base, rep
+	}
+	rep.Status = StatusSupported
+	return &base, rep
+}
+
+func mapDiscordWebhookSubAction(base config.BotSubActionDef, rep SubActionReport, srcName string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+	webhookURL := NormalizeTemplate(rawString(raw, "webhookUrl", "url", "webhook"))
+	content := NormalizeTemplate(rawString(raw, "content", "message", "text"))
+	payload := map[string]any{
+		"content": content,
+	}
+	if uname := NormalizeTemplate(rawString(raw, "username", "botName")); uname != "" {
+		payload["username"] = uname
+	}
+	bodyBytes, _ := json.Marshal(payload)
+
+	base.Kind = "http_request"
+	base.Method = "POST"
+	base.URL = webhookURL
+	base.Headers = map[string]string{"Content-Type": "application/json"}
+	base.Body = string(bodyBytes)
+	rep.TargetKind = "http_request"
+	if strings.TrimSpace(webhookURL) == "" {
+		rep.Status = StatusPartial
+		rep.Note = srcName + ": Discord webhook URL is empty"
+	} else {
+		rep.Status = StatusSupported
+	}
 	return &base, rep
 }
 
@@ -1263,29 +1852,22 @@ func mapTrigger(
 
 	// Timed Action trigger inline on an action.
 	if matchesAnySubType(srcType, "core.timedaction", "core.timer", "timedaction", "timer") {
-		interval := 300
-		if sec, ok := rawInt(tr.Raw, "interval", "seconds", "intervalSeconds"); ok && sec > 0 {
-			interval = sec
+		return buildInlineTimerResult(idx, actID, srcName, tr)
+	}
+
+	// Custom / Code event triggers.
+	if matchesAnySubType(srcType, "core.custom", "general.custom", "customevent", "customcodeevent") {
+		evName := rawString(tr.Raw, "eventName", "customEvent", "triggerName", "name")
+		if evName == "" {
+			evName = "custom"
 		}
-		lines, _ := rawInt(tr.Raw, "lines", "minLines", "minChatLines")
-		liveOnly, _ := rawBool(tr.Raw, "liveOnly", "onlineOnly")
-		tmr := config.BotTimerDef{
-			ID:              fmt.Sprintf("%s-tmr-%d", actID, idx+1),
-			Name:            srcName,
-			Enabled:         tr.IsEnabled(),
-			IntervalSeconds: interval,
-			LiveOnly:        liveOnly,
-			MinChatLines:    lines,
-			ActionID:        actID,
-		}
-		return mappedTriggerResult{
-			timer: &tmr,
-			report: TriggerReport{
-				SourceName:    srcName,
-				SourceType:    tr.Type.String(),
-				TargetSummary: fmt.Sprintf("Timer every %ds", interval),
-				Status:        StatusSupported,
-			},
+		return buildCustomTriggerResult(idx, actID, srcName, evName, tr)
+	}
+
+	// Numeric Streamer.bot 1.0.x EventType trigger IDs.
+	if tr.Type.HasInt {
+		if res, ok := mapNumericTrigger(idx, actID, srcName, tr); ok {
+			return res
 		}
 	}
 
@@ -1297,56 +1879,21 @@ func mapTrigger(
 			obsKind = "CurrentProgramSceneChanged"
 		case strings.Contains(srcType, "mutestatechanged") || strings.Contains(srcType, "inputmutestatechanged"):
 			obsKind = "InputMuteStateChanged"
+		case strings.Contains(srcType, "streamstarted") || strings.Contains(srcType, "streamstopped") || strings.Contains(srcType, "streamstatechanged"):
+			obsKind = "StreamStateChanged"
+		case strings.Contains(srcType, "recordstarted") || strings.Contains(srcType, "recordstopped") || strings.Contains(srcType, "recordstatechanged"):
+			obsKind = "RecordStateChanged"
+		case strings.Contains(srcType, "sceneitemenablestatechanged"):
+			obsKind = "SceneItemEnableStateChanged"
 		}
 		if obsKind != "" {
-			trg := config.BotTriggerDef{
-				ID:             fmt.Sprintf("%s-trg-%d", actID, idx+1),
-				Name:           srcName,
-				Enabled:        tr.IsEnabled(),
-				Source:         "obs_event",
-				EventKind:      obsKind,
-				OBSInputFilter: rawString(tr.Raw, "sceneName", "inputName", "sourceName"),
-				ActionID:       actID,
-			}
-			return mappedTriggerResult{
-				trigger: &trg,
-				report: TriggerReport{
-					SourceName:    srcName,
-					SourceType:    tr.Type.String(),
-					TargetSummary: "OBS " + obsKind,
-					Status:        StatusSupported,
-				},
-			}
+			return buildOBSTriggerResult(idx, actID, srcName, obsKind, tr)
 		}
 	}
 
 	// Platform event triggers (Twitch / YouTube / Kick).
 	if plat, evKind, ok := mapPlatformTriggerKind(srcType); ok {
-		trg := config.BotTriggerDef{
-			ID:           fmt.Sprintf("%s-trg-%d", actID, idx+1),
-			Name:         srcName,
-			Enabled:      tr.IsEnabled(),
-			Source:       "platform_event",
-			EventKind:    evKind,
-			Platform:     plat,
-			RewardFilter: rawString(tr.Raw, "rewardId", "rewardName", "rewardTitle"),
-			ActionID:     actID,
-		}
-		if minAmt, hasMin := rawFloat(tr.Raw, "min", "minAmount", "minBits", "minViewers"); hasMin && minAmt > 0 {
-			trg.MinAmount = minAmt
-		}
-		if maxAmt, hasMax := rawFloat(tr.Raw, "max", "maxAmount", "maxBits", "maxViewers"); hasMax && maxAmt > 0 {
-			trg.MaxAmount = maxAmt
-		}
-		return mappedTriggerResult{
-			trigger: &trg,
-			report: TriggerReport{
-				SourceName:    srcName,
-				SourceType:    tr.Type.String(),
-				TargetSummary: fmt.Sprintf("%s %s", strings.ToUpper(plat[:1])+plat[1:], evKind),
-				Status:        StatusSupported,
-			},
-		}
+		return buildPlatformTriggerResult(idx, actID, srcName, plat, evKind, tr)
 	}
 
 	return mappedTriggerResult{
@@ -1357,6 +1904,174 @@ func mapTrigger(
 			Note:       fmt.Sprintf("Trigger %q (%s): no native TownCrier equivalent", srcName, tr.Type.String()),
 		},
 	}
+}
+
+func buildInlineTimerResult(idx int, actID, srcName string, tr SBTrigger) mappedTriggerResult {
+	interval := 300
+	if sec, ok := rawInt(tr.Raw, "interval", "seconds", "intervalSeconds"); ok && sec > 0 {
+		interval = sec
+	}
+	lines, _ := rawInt(tr.Raw, "lines", "minLines", "minChatLines")
+	liveOnly, _ := rawBool(tr.Raw, "liveOnly", "onlineOnly")
+	tmr := config.BotTimerDef{
+		ID:              fmt.Sprintf("%s-tmr-%d", actID, idx+1),
+		Name:            srcName,
+		Enabled:         tr.IsEnabled(),
+		IntervalSeconds: interval,
+		LiveOnly:        liveOnly,
+		MinChatLines:    lines,
+		ActionID:        actID,
+	}
+	return mappedTriggerResult{
+		timer: &tmr,
+		report: TriggerReport{
+			SourceName:    srcName,
+			SourceType:    tr.Type.String(),
+			TargetSummary: fmt.Sprintf("Timer every %ds", interval),
+			Status:        StatusSupported,
+		},
+	}
+}
+
+func buildCustomTriggerResult(idx int, actID, srcName, evName string, tr SBTrigger) mappedTriggerResult {
+	trg := config.BotTriggerDef{
+		ID:        fmt.Sprintf("%s-trg-%d", actID, idx+1),
+		Name:      srcName,
+		Enabled:   tr.IsEnabled(),
+		Source:    "plugin_trigger",
+		EventKind: evName,
+		ActionID:  actID,
+	}
+	return mappedTriggerResult{
+		trigger: &trg,
+		report: TriggerReport{
+			SourceName:    srcName,
+			SourceType:    tr.Type.String(),
+			TargetSummary: "Custom Trigger " + evName,
+			Status:        StatusSupported,
+		},
+	}
+}
+
+func buildOBSTriggerResult(idx int, actID, srcName, obsKind string, tr SBTrigger) mappedTriggerResult {
+	trg := config.BotTriggerDef{
+		ID:             fmt.Sprintf("%s-trg-%d", actID, idx+1),
+		Name:           srcName,
+		Enabled:        tr.IsEnabled(),
+		Source:         "obs_event",
+		EventKind:      obsKind,
+		OBSInputFilter: rawString(tr.Raw, "sceneName", "inputName", "sourceName"),
+		ActionID:       actID,
+	}
+	return mappedTriggerResult{
+		trigger: &trg,
+		report: TriggerReport{
+			SourceName:    srcName,
+			SourceType:    tr.Type.String(),
+			TargetSummary: "OBS " + obsKind,
+			Status:        StatusSupported,
+		},
+	}
+}
+
+func buildPlatformTriggerResult(idx int, actID, srcName, plat, evKind string, tr SBTrigger) mappedTriggerResult {
+	trg := config.BotTriggerDef{
+		ID:           fmt.Sprintf("%s-trg-%d", actID, idx+1),
+		Name:         srcName,
+		Enabled:      tr.IsEnabled(),
+		Source:       "platform_event",
+		EventKind:    evKind,
+		Platform:     plat,
+		RewardFilter: rawString(tr.Raw, "rewardId", "rewardName", "rewardTitle"),
+		ActionID:     actID,
+	}
+	if minAmt, hasMin := rawFloat(tr.Raw, "min", "minAmount", "minBits", "minViewers"); hasMin && minAmt > 0 {
+		trg.MinAmount = minAmt
+	}
+	if maxAmt, hasMax := rawFloat(tr.Raw, "max", "maxAmount", "maxBits", "maxViewers"); hasMax && maxAmt > 0 {
+		trg.MaxAmount = maxAmt
+	}
+	return mappedTriggerResult{
+		trigger: &trg,
+		report: TriggerReport{
+			SourceName:    srcName,
+			SourceType:    tr.Type.String(),
+			TargetSummary: fmt.Sprintf("%s %s", strings.ToUpper(plat[:1])+plat[1:], evKind),
+			Status:        StatusSupported,
+		},
+	}
+}
+
+var sbNumericPlatformTriggers = map[int][2]string{
+	// Twitch
+	101: {"twitch", "follow"},
+	102: {"twitch", "cheer"},
+	103: {"twitch", "sub"},
+	104: {"twitch", "resub"},
+	105: {"twitch", "gift_sub"},
+	106: {"twitch", "gift_sub"},
+	107: {"twitch", "raid"},
+	112: {"twitch", "redemption"},
+	194: {"twitch", "redemption"},
+	196: {"twitch", "redemption"},
+	133: {"twitch", "message"},
+	138: {"twitch", "announcement"},
+	141: {"twitch", "charity_donation"},
+	// YouTube
+	4003: {"youtube", "message"},
+	4006: {"youtube", "super_chat"},
+	4007: {"youtube", "super_sticker"},
+	4008: {"youtube", "sub"},
+	4009: {"youtube", "resub"},
+	4014: {"youtube", "gift_sub"},
+	4015: {"youtube", "gift_sub"},
+	// Kick
+	35010: {"kick", "message"},
+	35011: {"kick", "follow"},
+	35014: {"kick", "sub"},
+	35015: {"kick", "resub"},
+	35016: {"kick", "gift_sub"},
+	35017: {"kick", "gift_sub"},
+	35024: {"kick", "redemption"},
+	35025: {"kick", "cheer"},
+}
+
+func mapNumericTrigger(idx int, actID, srcName string, tr SBTrigger) (mappedTriggerResult, bool) {
+	switch tr.Type.Int {
+	case 401:
+		return mappedTriggerResult{
+			report: TriggerReport{
+				SourceName: srcName,
+				SourceType: tr.Type.String(),
+				Status:     StatusPartial,
+				Note:       fmt.Sprintf("Trigger %q references missing command ID", srcName),
+			},
+		}, true
+	case 701:
+		return buildInlineTimerResult(idx, actID, srcName, tr), true
+	case 1, 18001, 18002:
+		evName := rawString(tr.Raw, "eventName", "customEvent", "triggerName", "name")
+		if evName == "" {
+			evName = "custom"
+		}
+		return buildCustomTriggerResult(idx, actID, srcName, evName, tr), true
+	case 14004:
+		return buildOBSTriggerResult(idx, actID, srcName, "CurrentProgramSceneChanged", tr), true
+	case 14005, 14006:
+		return buildOBSTriggerResult(idx, actID, srcName, "StreamStateChanged", tr), true
+	case 14007, 14008:
+		return buildOBSTriggerResult(idx, actID, srcName, "RecordStateChanged", tr), true
+	case 14003:
+		obsKind := rawString(tr.Raw, "eventName", "eventType")
+		if obsKind == "" {
+			obsKind = "ObsEvent"
+		}
+		return buildOBSTriggerResult(idx, actID, srcName, obsKind, tr), true
+	}
+	if pair, ok := sbNumericPlatformTriggers[tr.Type.Int]; ok {
+		return buildPlatformTriggerResult(idx, actID, srcName, pair[0], pair[1], tr), true
+	}
+	return mappedTriggerResult{}, false
 }
 
 func mapPlatformTriggerKind(srcType string) (platform, eventKind string, ok bool) {
@@ -1373,16 +2088,21 @@ func mapPlatformTriggerKind(srcType string) (platform, eventKind string, ok bool
 	switch {
 	case strings.Contains(srcType, "chatmessage") || strings.Contains(srcType, "message"):
 		return platform, "message", true
+	case strings.Contains(srcType, "announcement"):
+		return platform, "announcement", true
 	case strings.Contains(srcType, "follow"):
 		return platform, "follow", true
 	case strings.Contains(srcType, "resub"):
 		return platform, "resub", true
-	case strings.Contains(srcType, "giftsub") || strings.Contains(srcType, "giftmembership"):
+	case strings.Contains(srcType, "giftsub") || strings.Contains(srcType, "giftbomb") ||
+		strings.Contains(srcType, "massgift") || strings.Contains(srcType, "giftmembership"):
 		return platform, "gift_sub", true
 	case strings.Contains(srcType, "sub") || strings.Contains(srcType, "member"):
 		return platform, "sub", true
-	case strings.Contains(srcType, "cheer") || strings.Contains(srcType, "bits"):
+	case strings.Contains(srcType, "cheer") || strings.Contains(srcType, "bits") || strings.Contains(srcType, "kicksgifted"):
 		return platform, "cheer", true
+	case strings.Contains(srcType, "charity"):
+		return platform, "charity_donation", true
 	case strings.Contains(srcType, "raid"):
 		return platform, "raid", true
 	case strings.Contains(srcType, "reward") || strings.Contains(srcType, "redemption"):
@@ -1668,6 +2388,7 @@ func countBoundCSharpSubActions(subs []config.BotSubActionDef) int {
 		}
 		n += countBoundCSharpSubActions(sa.ThenSubActions)
 		n += countBoundCSharpSubActions(sa.ElseSubActions)
+		n += countBoundCSharpSubActions(sa.SubActions)
 	}
 	return n
 }
@@ -1693,6 +2414,7 @@ func remapSubActions(src []config.BotSubActionDef, actID string, idMap map[strin
 		}
 		c.ThenSubActions = remapSubActions(sa.ThenSubActions, c.ID+"-then", idMap)
 		c.ElseSubActions = remapSubActions(sa.ElseSubActions, c.ID+"-else", idMap)
+		c.SubActions = remapSubActions(sa.SubActions, c.ID+"-sub", idMap)
 		out[i] = c
 	}
 	return out

@@ -2291,3 +2291,219 @@ func TestEngineTestActionByID_TraceAndStatuses(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "canceled", canRes.Status)
 }
+
+func TestBuildEventArgsAndMetadataInjection(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cheerArgs := buildEventArgs(&chat.Event{
+		ID:          "m-1",
+		Platform:    "twitch",
+		Channel:     "streamer",
+		Kind:        chat.EventKindCheer,
+		UserID:      "u1",
+		UserName:    "Alice",
+		DisplayName: "AliceDisplay",
+		UserColor:   "#FF00AA",
+		Roles:       []string{"moderator", "subscriber"},
+		IsReply:     true,
+		ReplyToUser: "bob",
+		Text:        "Cheer100 \"hi\"\nworld",
+		Amount:      100,
+	}, "\"hi\"\nworld", []string{"hello world", "two"})
+
+	require.Equal(t, "alice", cheerArgs["userName"])
+	require.Equal(t, "twitch", cheerArgs["userType"])
+	require.Equal(t, "m-1", cheerArgs["msgId"])
+	require.Equal(t, "#FF00AA", cheerArgs["color"])
+	require.Equal(t, "true", cheerArgs["isModerator"])
+	require.Equal(t, "true", cheerArgs["isSubscribed"])
+	require.Equal(t, "false", cheerArgs["isVip"])
+	require.Equal(t, "false", cheerArgs["isBroadcaster"])
+	require.Equal(t, "3", cheerArgs["role"])
+	require.Equal(t, "true", cheerArgs["isReply"])
+	require.Equal(t, "bob", cheerArgs["replyUser"])
+	require.Equal(t, `\"hi\"\nworld`, cheerArgs["rawInputEscaped"])
+	require.Equal(t, "%22hi%22%0Aworld", cheerArgs["rawInputUrlEncoded"])
+	require.Equal(t, "hello world", cheerArgs["input0"])
+	require.Equal(t, "hello+world", cheerArgs["inputUrlEncoded0"])
+	require.Equal(t, "100", cheerArgs["bits"])
+
+	raidArgs := buildEventArgs(&chat.Event{Kind: chat.EventKindRaid, Count: 42, UserName: "raider"}, "", nil)
+	require.Equal(t, "42", raidArgs["viewers"])
+
+	subArgs := buildEventArgs(&chat.Event{Kind: chat.EventKindGiftSub, SubTier: "Tier 1", Months: 6, Count: 5, Recipient: "Lucky"}, "", nil)
+	require.Equal(t, "Tier 1", subArgs["tier"])
+	require.Equal(t, "6", subArgs["cumulativeMonths"])
+	require.Equal(t, "6", subArgs["monthsSubscribed"])
+	require.Equal(t, "Lucky", subArgs["recipientUser"])
+	require.Equal(t, "lucky", subArgs["recipientUserName"])
+	require.Equal(t, "5", subArgs["gifts"])
+
+	redArgs := buildEventArgs(&chat.Event{Kind: chat.EventKindRedemption, RewardTitle: "Hydrate", Amount: 500, Text: "drink water"}, "", nil)
+	require.Equal(t, "Hydrate", redArgs["rewardName"])
+	require.Equal(t, "500", redArgs["rewardCost"])
+	require.Equal(t, "drink water", redArgs["input"])
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{ID: "cmd-1", Name: "Echo Name", Enabled: true, Trigger: "!echo", ActionID: "act-1"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-1",
+			Name:    "Action One",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "sa-1", Kind: "send_chat", Enabled: true, Text: "%actionId%|%actionName%|%commandId%|%commandName%|%broadcastUser%|%broadcastUserName%|%broadcastUserId%"},
+			},
+		},
+	}
+
+	var sentCh = make(chan string, 1)
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		LookupBroadcasterInfo: func(platform string) (string, string, string) {
+			return "999", "mychan", "MyChan"
+		},
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			sentCh <- text
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "alice", Text: "!echo hi"})
+	select {
+	case got := <-sentCh:
+		require.Equal(t, "act-1|Action One|cmd-1|Echo Name|MyChan|mychan|999", got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for command send_chat")
+	}
+}
+
+func TestEngineQueuePauseResumeAndCommandCooldownControls(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Queues = []config.BotQueueDef{
+		{ID: "q1", Name: "WorkQueue", Blocking: true, MaxPending: 16},
+	}
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{
+			ID:                "cmd-cd",
+			Name:              "CooldownCmd",
+			Enabled:           true,
+			Trigger:           "!cd",
+			GlobalCooldownSec: 60,
+			UserCooldownSec:   60,
+			ActionID:          "act-cd",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-cd",
+			Name:    "Cooldown Action",
+			Enabled: true,
+			QueueID: "q1",
+			SubActions: []config.BotSubActionDef{
+				{ID: "sa-cd", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "ran:%rawInput%"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var chats []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			chats = append(chats, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// Pause queue -> action queued but does not run until resumed
+	require.True(t, eng.PauseQueue("WorkQueue"))
+	require.NoError(t, eng.RunActionByID("act-cd", map[string]string{"rawInput": "one"}, false))
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	require.Empty(t, chats)
+	mu.Unlock()
+
+	// Resume without clear -> executes pending job
+	require.True(t, eng.ResumeQueue("q1", false))
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 1
+	}, 2*time.Second, 15*time.Millisecond)
+	require.Equal(t, "ran:one", chats[0])
+
+	// Pause all -> enqueue -> resume with clear discards pending job
+	eng.PauseAllQueues()
+	require.NoError(t, eng.RunActionByID("act-cd", map[string]string{"rawInput": "dropped"}, false))
+	time.Sleep(40 * time.Millisecond)
+	eng.ResumeAllQueues(true)
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	require.Len(t, chats, 1)
+	mu.Unlock()
+
+	// Command cooldown programmatic controls
+	fixedNow := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	eng.nowFunc = func() time.Time { return fixedNow }
+
+	// Add user cooldown for alice -> blocked on OnEvent until reset
+	require.True(t, eng.AddCommandUserCooldown("cmd-cd", "twitch", "u1", 120))
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "alice", Text: "!cd blocked"})
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	require.Len(t, chats, 1)
+	mu.Unlock()
+
+	require.True(t, eng.ResetCommandUserCooldown("cmd-cd", "twitch", "u1"))
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "alice", Text: "!cd ok1"})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 2
+	}, 2*time.Second, 15*time.Millisecond)
+	require.Equal(t, "ran:ok1", chats[1])
+
+	// Global cooldown blocks bob until ResetCommandGlobalCooldown, then alice still blocked until ResetCommandAllUserCooldowns
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u2", UserName: "bob", Text: "!cd blocked2"})
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	require.Len(t, chats, 2)
+	mu.Unlock()
+
+	require.True(t, eng.ResetCommandGlobalCooldown("cmd-cd"))
+	require.True(t, eng.AddCommandGlobalCooldown("cmd-cd", 0))
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u2", UserName: "bob", Text: "!cd bobok"})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 3
+	}, 2*time.Second, 15*time.Millisecond)
+	require.Equal(t, "ran:bobok", chats[2])
+
+	require.True(t, eng.ResetCommandGlobalCooldown("cmd-cd"))
+	require.True(t, eng.ResetCommandAllUserCooldowns("cmd-cd"))
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "alice", Text: "!cd aliceok"})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 4
+	}, 2*time.Second, 15*time.Millisecond)
+	require.Equal(t, "ran:aliceok", chats[3])
+}

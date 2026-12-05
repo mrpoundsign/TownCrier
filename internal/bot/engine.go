@@ -32,6 +32,11 @@ type PlatformActionRequest struct {
 	Category    string
 	Tags        []string
 	Duration    int
+	Choices     []string
+	Cost        int
+	Prompt      string
+	Additive    bool
+	ExtraID     string
 }
 
 // PlatformActionResult returns metadata produced by a platform-native bot sub-action.
@@ -43,15 +48,29 @@ type PlatformActionResult struct {
 	ResolvedTitle   string
 	StreamTitle     string
 	Category        string
+	CategoryID      string
+	Tags            []string
+	ProfileImageURL string
+	Description     string
+	BroadcasterType string
+	CreatedAt       string
 	UserExists      *bool
 	IsFollowing     *bool
 	FollowedAt      time.Time
+	JSONResult      string
 }
 
 // ChannelInfo holds a broadcaster's current or most recent stream metadata for lazy template interpolation.
 type ChannelInfo struct {
 	Title    string
 	Category string
+}
+
+// BotControlRequest toggles bot actions, commands, timers, or action groups from a bot sub-action.
+type BotControlRequest struct {
+	Operation string // "set_action_enabled", "set_command_enabled", "set_timer_enabled", "set_action_group_enabled"
+	Target    string
+	Mode      string // "enable", "disable", "toggle"
 }
 
 // HostBridge connects the bot automation engine to TownCrier subsystems without import cycles.
@@ -66,6 +85,7 @@ type HostBridge struct {
 	UpdateRedemptionStatus func(ctx context.Context, platform, rewardID, redemptionID, status string) error
 	PlatformAction         func(ctx context.Context, req PlatformActionRequest) (PlatformActionResult, error)
 	LookupChannelInfo      func(ctx context.Context, platform, userID, userLogin string) (ChannelInfo, error)
+	LookupBroadcasterInfo  func(platform string) (id, login, displayName string)
 	OverlayBroadcast       func(pluginUUID, eventName, jsonPayload string)
 	RunPluginAction        func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error)
 	RunStreamerBotAction   func(ctx context.Context, actionIDOrName string, args map[string]string) error
@@ -74,6 +94,9 @@ type HostBridge struct {
 	OnOBSEvent             func(ev obs.Event)
 	ControlVoiceSubtitles  func(operation string) error
 	IsVoiceSubtitlesPaused func() bool
+	OnCommandTriggered     func(cmd config.BotCommandDef, ev *chat.Event, rawInput string)
+	OnActionLifecycle      func(actionID, actionName string, completed bool)
+	BotControl             func(req BotControlRequest) (bool, error)
 	Logf                   func(format string, args ...any)
 }
 
@@ -270,6 +293,129 @@ func (e *Engine) QueueStats() []QueueStat {
 	return e.queues.Stats()
 }
 
+// PauseQueue pauses execution of the named bot queue (or "default" if empty).
+func (e *Engine) PauseQueue(nameOrID string) bool {
+	if e.queues == nil {
+		return false
+	}
+	return e.queues.PauseQueue(nameOrID)
+}
+
+// ResumeQueue resumes the named paused bot queue, optionally clearing pending jobs.
+func (e *Engine) ResumeQueue(nameOrID string, clear bool) bool {
+	if e.queues == nil {
+		return false
+	}
+	return e.queues.ResumeQueue(nameOrID, clear)
+}
+
+// PauseAllQueues pauses all bot execution queues.
+func (e *Engine) PauseAllQueues() {
+	if e.queues != nil {
+		e.queues.PauseAllQueues()
+	}
+}
+
+// ResumeAllQueues resumes all paused bot execution queues, optionally clearing pending jobs.
+func (e *Engine) ResumeAllQueues(clear bool) {
+	if e.queues != nil {
+		e.queues.ResumeAllQueues(clear)
+	}
+}
+
+// ResolveCommandCooldownKey resolves a command ID, name, or trigger to its cooldown tracker key.
+func (e *Engine) ResolveCommandCooldownKey(cmdIDOrName string) (string, bool) {
+	needle := strings.TrimSpace(cmdIDOrName)
+	if needle == "" {
+		return "", false
+	}
+	cfg := e.currentBotConfig()
+	for _, cmd := range cfg.Commands {
+		if cmd.ID == needle || strings.EqualFold(cmd.Name, needle) || strings.EqualFold(cmd.Trigger, needle) {
+			return "cmd:" + cmd.ID + ":" + cmd.Trigger, true
+		}
+	}
+	return "", false
+}
+
+// ResetCommandGlobalCooldown clears any active global cooldown for the specified command.
+func (e *Engine) ResetCommandGlobalCooldown(cmdIDOrName string) bool {
+	key, ok := e.ResolveCommandCooldownKey(cmdIDOrName)
+	if !ok || e.cooldowns == nil {
+		return false
+	}
+	e.cooldowns.resetGlobal(key)
+	return true
+}
+
+// AddCommandGlobalCooldown extends (or starts) the global cooldown for the specified command by seconds.
+func (e *Engine) AddCommandGlobalCooldown(cmdIDOrName string, seconds int) bool {
+	key, ok := e.ResolveCommandCooldownKey(cmdIDOrName)
+	if !ok || e.cooldowns == nil {
+		return false
+	}
+	e.cooldowns.addGlobal(key, seconds, e.now())
+	return true
+}
+
+// ResetCommandUserCooldown clears any active per-user cooldown for the specified command and user.
+func (e *Engine) ResetCommandUserCooldown(cmdIDOrName, platform, userID string) bool {
+	key, ok := e.ResolveCommandCooldownKey(cmdIDOrName)
+	if !ok || e.cooldowns == nil {
+		return false
+	}
+	e.cooldowns.resetUser(key, platform, userID)
+	return true
+}
+
+// AddCommandUserCooldown extends (or starts) a per-user cooldown for the specified command and user by seconds.
+func (e *Engine) AddCommandUserCooldown(cmdIDOrName, platform, userID string, seconds int) bool {
+	key, ok := e.ResolveCommandCooldownKey(cmdIDOrName)
+	if !ok || e.cooldowns == nil {
+		return false
+	}
+	e.cooldowns.addUser(key, platform, userID, seconds, e.now())
+	return true
+}
+
+// ResetCommandAllUserCooldowns clears all per-user cooldowns for the specified command.
+func (e *Engine) ResetCommandAllUserCooldowns(cmdIDOrName string) bool {
+	key, ok := e.ResolveCommandCooldownKey(cmdIDOrName)
+	if !ok || e.cooldowns == nil {
+		return false
+	}
+	e.cooldowns.resetAllUsers(key)
+	return true
+}
+
+// ConnectOBS connects to OBS WebSocket v5 using configured host, port, and password.
+func (e *Engine) ConnectOBS(ctx context.Context) error {
+	if e.obs == nil {
+		return errors.New("obs client unavailable")
+	}
+	cfg := e.currentBotConfig()
+	host := strings.TrimSpace(cfg.OBS.Host)
+	if host == "" {
+		host = config.DefaultOBSHost
+	}
+	port := cfg.OBS.Port
+	if port <= 0 {
+		port = config.DefaultOBSPort
+	}
+	var pw string
+	if e.bridge.GetOBSPassword != nil {
+		pw = e.bridge.GetOBSPassword()
+	}
+	return e.obs.Connect(ctx, host, port, pw)
+}
+
+// DisconnectOBS closes any active OBS WebSocket connection.
+func (e *Engine) DisconnectOBS() {
+	if e.obs != nil {
+		e.obs.Disconnect()
+	}
+}
+
 // Close stops timers, queues, OBS connection, and the SQLite variable store.
 func (e *Engine) Close() error {
 	e.mu.Lock()
@@ -317,7 +463,7 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 		e.chatLines.Add(1)
 	}
 
-	now := time.Now()
+	now := e.now()
 	userKey := strings.ToLower(strings.TrimSpace(ev.Platform + ":" + ev.UserID + ":" + ev.UserName))
 
 	// 1. Evaluate chat commands
@@ -338,9 +484,19 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 			}
 			args := buildEventArgs(ev, rawInput, positional)
 			args["command"] = cmd.Trigger
+			args["commandId"] = cmd.ID
+			cmdName := strings.TrimSpace(cmd.Name)
+			if cmdName == "" {
+				cmdName = cmd.Trigger
+			}
+			args["commandName"] = cmdName
 			args["eventType"] = "CommandTriggered"
 			if ev.Platform != "" {
 				args["commandSource"] = ev.Platform
+			}
+			e.injectCachedBroadcasterArgs(args, ev.Platform)
+			if e.bridge.OnCommandTriggered != nil {
+				e.bridge.OnCommandTriggered(cmd, ev, rawInput)
 			}
 			e.dispatchActionByID(cfg, cmd.ActionID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
 			if cmd.ConsumeTTS {
@@ -359,6 +515,7 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 		}
 		args := buildEventArgs(ev, ev.Text, platformTriggerPositionalArgs(ev))
 		args["triggerId"] = tr.ID
+		e.injectCachedBroadcasterArgs(args, ev.Platform)
 		e.dispatchActionByID(cfg, tr.ActionID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
 		if tr.ConsumeTTS {
 			consumeTTS = true
@@ -366,6 +523,28 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 	}
 
 	return consumeTTS
+}
+
+func (e *Engine) injectCachedBroadcasterArgs(args map[string]string, platform string) {
+	if args == nil || e.bridge.LookupBroadcasterInfo == nil {
+		return
+	}
+	id, login, disp := e.bridge.LookupBroadcasterInfo(platform)
+	if id == "" && login == "" && disp == "" {
+		return
+	}
+	if disp == "" {
+		disp = login
+	}
+	if args["broadcastUser"] == "" && disp != "" {
+		args["broadcastUser"] = disp
+	}
+	if args["broadcastUserName"] == "" && login != "" {
+		args["broadcastUserName"] = login
+	}
+	if args["broadcastUserId"] == "" && id != "" {
+		args["broadcastUserId"] = id
+	}
 }
 
 func (e *Engine) now() time.Time {
@@ -1184,6 +1363,7 @@ func (e *Engine) evaluateTimers(now time.Time) {
 			}
 		}
 		args := map[string]string{
+			"timerId":   tm.ID,
 			"timerName": tm.Name,
 			"chatLines": strconv.FormatUint(lines, 10),
 		}

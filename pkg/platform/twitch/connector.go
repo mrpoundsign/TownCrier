@@ -38,6 +38,9 @@ type UserInfo struct {
 	Login           string
 	DisplayName     string
 	ProfileImageURL string
+	Description     string
+	BroadcasterType string
+	CreatedAt       string
 }
 
 // ChannelInfo holds a Twitch broadcaster's current or most recent stream metadata returned by Helix GET /channels.

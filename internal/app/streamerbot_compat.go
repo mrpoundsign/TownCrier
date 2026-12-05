@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +82,257 @@ func (b sessionSBBackend) DoAction(actionID, actionName string, args map[string]
 		return errors.New("action id or name is required")
 	}
 	return b.s.RunExternalBotAction(target, args, false)
+}
+
+func (b sessionSBBackend) ListGlobals(persisted bool) []streamerbot.WSGlobalVar {
+	if b.s.botEngine == nil || b.s.botEngine.Store() == nil {
+		return nil
+	}
+	entries := b.s.botEngine.Store().ListGlobalVars(!persisted)
+	out := make([]streamerbot.WSGlobalVar, 0, len(entries))
+	for _, e := range entries {
+		var lw time.Time
+		if e.UpdatedAt > 0 {
+			lw = time.Unix(e.UpdatedAt, 0).UTC()
+		}
+		out = append(out, streamerbot.WSGlobalVar{
+			Name:      e.Key,
+			Value:     parseTypedBotVarValue(e.Kind, e.Value),
+			LastWrite: lw,
+		})
+	}
+	return out
+}
+
+func (b sessionSBBackend) GetGlobal(name string, persisted bool) (streamerbot.WSGlobalVar, bool) {
+	if b.s.botEngine == nil || b.s.botEngine.Store() == nil {
+		return streamerbot.WSGlobalVar{}, false
+	}
+	e, ok := b.s.botEngine.Store().GetGlobalVar(name, !persisted)
+	if !ok {
+		return streamerbot.WSGlobalVar{}, false
+	}
+	var lw time.Time
+	if e.UpdatedAt > 0 {
+		lw = time.Unix(e.UpdatedAt, 0).UTC()
+	}
+	return streamerbot.WSGlobalVar{
+		Name:      e.Key,
+		Value:     parseTypedBotVarValue(e.Kind, e.Value),
+		LastWrite: lw,
+	}, true
+}
+
+func (b sessionSBBackend) ListUserGlobals(platform, variable string) []streamerbot.WSUserGlobalVar {
+	if b.s.botEngine == nil || b.s.botEngine.Store() == nil {
+		return nil
+	}
+	entries := b.s.botEngine.Store().ListUserVarsByKey(platform, variable)
+	out := make([]streamerbot.WSUserGlobalVar, 0, len(entries))
+	for _, e := range entries {
+		var lw time.Time
+		if e.UpdatedAt > 0 {
+			lw = time.Unix(e.UpdatedAt, 0).UTC()
+		}
+		out = append(out, streamerbot.WSUserGlobalVar{
+			Platform:  e.Platform,
+			UserID:    e.UserID,
+			UserLogin: e.UserID,
+			UserName:  e.UserID,
+			Name:      e.Key,
+			Value:     parseTypedBotVarValue(e.Kind, e.Value),
+			LastWrite: lw,
+		})
+	}
+	return out
+}
+
+func (b sessionSBBackend) GetBroadcaster() streamerbot.WSBroadcasterInfo {
+	connPlats := b.s.ConnectedOutboundChatPlatforms()
+	connSet := make(map[string]bool, len(connPlats))
+	for _, p := range connPlats {
+		connSet[p] = true
+	}
+
+	plats := make(map[string]streamerbot.WSBroadcasterPlatform, 3)
+	connected := make([]string, 0, 3)
+	disconnected := make([]string, 0, 3)
+
+	var botID, botLogin, botDisp string
+	if b.s.twitchBotOAuth != nil && b.s.twitchBotOAuth.HasToken() {
+		botID, botLogin, botDisp = b.s.twitchBotOAuth.StoredUser()
+	}
+
+	for _, plat := range []string{"twitch", "youtube", "kick"} {
+		id, login, disp := b.s.LookupBotBroadcasterInfo(plat)
+		isConn := connSet[plat]
+		if isConn {
+			connected = append(connected, plat)
+		} else {
+			disconnected = append(disconnected, plat)
+		}
+		if id == "" && login == "" && disp == "" && !isConn {
+			continue
+		}
+		if disp == "" {
+			disp = login
+		}
+		bp := streamerbot.WSBroadcasterPlatform{
+			UserID:    id,
+			UserLogin: login,
+			UserName:  disp,
+			Connected: isConn,
+		}
+		if plat == "twitch" {
+			bp.BotUserID = botID
+			bp.BotUserLogin = botLogin
+			bp.BotUserName = botDisp
+		}
+		plats[plat] = bp
+	}
+
+	return streamerbot.WSBroadcasterInfo{
+		Platforms:    plats,
+		Connected:    connected,
+		Disconnected: disconnected,
+	}
+}
+
+func (b sessionSBBackend) ListCommands() []streamerbot.WSCommandInfo {
+	cfg := b.s.Config()
+	if cfg == nil {
+		return nil
+	}
+	out := make([]streamerbot.WSCommandInfo, 0, len(cfg.Bot.Commands))
+	for _, c := range cfg.Bot.Commands {
+		triggers := make([]string, 0, 1+len(c.Aliases))
+		if strings.TrimSpace(c.Trigger) != "" {
+			triggers = append(triggers, c.Trigger)
+		}
+		for _, a := range c.Aliases {
+			if strings.TrimSpace(a) != "" {
+				triggers = append(triggers, a)
+			}
+		}
+		name := strings.TrimSpace(c.Name)
+		if name == "" && len(triggers) > 0 {
+			name = triggers[0]
+		}
+		out = append(out, streamerbot.WSCommandInfo{
+			ID:            c.ID,
+			Name:          name,
+			Enabled:       c.Enabled,
+			Group:         "",
+			Commands:      triggers,
+			CaseSensitive: c.CaseSensitive,
+			Sources:       commandPlatformsBitmask(c.Platforms),
+		})
+	}
+	return out
+}
+
+func (b sessionSBBackend) ListCodeTriggers() []streamerbot.WSCodeTriggerInfo {
+	var out []streamerbot.WSCodeTriggerInfo
+	seen := make(map[string]bool)
+	if cfg := b.s.Config(); cfg != nil {
+		for _, tr := range cfg.Bot.Triggers {
+			if !strings.EqualFold(strings.TrimSpace(tr.Source), "plugin_trigger") {
+				continue
+			}
+			evName := strings.TrimSpace(tr.EventKind)
+			if evName == "" || seen[strings.ToLower(evName)] {
+				continue
+			}
+			seen[strings.ToLower(evName)] = true
+			name := strings.TrimSpace(tr.Name)
+			if name == "" {
+				name = evName
+			}
+			out = append(out, streamerbot.WSCodeTriggerInfo{
+				Name:      name,
+				EventName: evName,
+				Category:  "Custom",
+			})
+		}
+	}
+	if b.s.pluginMgr != nil {
+		for _, p := range b.s.pluginMgr.Plugins() {
+			for _, td := range p.Triggers {
+				if td == nil {
+					continue
+				}
+				evName := strings.TrimSpace(td.GetId())
+				if evName == "" || seen[strings.ToLower(evName)] {
+					continue
+				}
+				seen[strings.ToLower(evName)] = true
+				cat := strings.TrimSpace(td.GetCategory())
+				if cat == "" {
+					cat = p.Name
+				}
+				name := strings.TrimSpace(td.GetName())
+				if name == "" {
+					name = evName
+				}
+				out = append(out, streamerbot.WSCodeTriggerInfo{
+					Name:      name,
+					EventName: evName,
+					Category:  cat,
+				})
+			}
+		}
+	}
+	return out
+}
+
+func (b sessionSBBackend) ExecuteCodeTrigger(triggerName string, args map[string]string) error {
+	clean := strings.TrimSpace(triggerName)
+	if clean == "" {
+		return errors.New("triggerName is required")
+	}
+	if b.s.botEngine == nil {
+		return errors.New("bot engine unavailable")
+	}
+	b.s.botEngine.OnPluginTrigger(clean, args)
+	return nil
+}
+
+func commandPlatformsBitmask(platforms []string) int {
+	if len(platforms) == 0 {
+		return 0
+	}
+	var mask int
+	for _, p := range platforms {
+		switch strings.ToLower(strings.TrimSpace(p)) {
+		case "twitch":
+			mask |= 1
+		case "youtube":
+			mask |= 2
+		case "kick":
+			mask |= 8
+		}
+	}
+	return mask
+}
+
+func parseTypedBotVarValue(kind, val string) any {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "int", "integer":
+		if n, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil {
+			return n
+		}
+	case "float", "double", "number":
+		if f, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil {
+			return f
+		}
+	case "bool", "boolean":
+		if b, err := strconv.ParseBool(strings.TrimSpace(val)); err == nil {
+			return b
+		}
+	case "list", "array":
+		return slices.Clone(config.ParseBotList(val))
+	}
+	return val
 }
 
 func (s *Session) initStreamerBotCompat() {

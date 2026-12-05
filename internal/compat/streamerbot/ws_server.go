@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,88 @@ type WSBackend interface {
 	DoAction(actionID, actionName string, args map[string]string) error
 }
 
+// WSGlobalVar describes one persisted or temporary global variable for GetGlobals/GetGlobal responses.
+type WSGlobalVar struct {
+	Name      string
+	Value     any
+	LastWrite time.Time
+}
+
+// WSUserGlobalVar describes one per-user global variable entry for GetUserGlobals responses.
+type WSUserGlobalVar struct {
+	Platform  string
+	UserID    string
+	UserLogin string
+	UserName  string
+	Name      string
+	Value     any
+	LastWrite time.Time
+}
+
+// WSBroadcasterPlatform summarizes connected broadcaster and bot identity for one streaming platform.
+type WSBroadcasterPlatform struct {
+	UserID       string
+	UserLogin    string
+	UserName     string
+	BotUserID    string
+	BotUserLogin string
+	BotUserName  string
+	Connected    bool
+}
+
+// WSBroadcasterInfo aggregates broadcaster state across platforms for GetBroadcaster responses.
+type WSBroadcasterInfo struct {
+	Platforms    map[string]WSBroadcasterPlatform
+	Connected    []string
+	Disconnected []string
+}
+
+// WSCommandInfo describes a configured bot chat command for GetCommands responses.
+type WSCommandInfo struct {
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Enabled       bool     `json:"enabled"`
+	Group         string   `json:"group"`
+	Commands      []string `json:"commands"`
+	CaseSensitive bool     `json:"caseSensitive"`
+	Sources       int      `json:"sources"`
+}
+
+// WSCodeTriggerInfo describes a registered custom code/plugin trigger for GetCodeTriggers responses.
+type WSCodeTriggerInfo struct {
+	Name      string `json:"name"`
+	EventName string `json:"eventName"`
+	Category  string `json:"category"`
+}
+
+// WSActiveViewer tracks a recently active chatter returned by GetActiveViewers.
+type WSActiveViewer struct {
+	ID             string    `json:"id"`
+	Login          string    `json:"login"`
+	Display        string    `json:"display"`
+	Platform       string    `json:"type"`
+	Role           int       `json:"role"`
+	Subscribed     bool      `json:"subscribed"`
+	PreviousActive time.Time `json:"previousActive"`
+	LastActive     time.Time `json:"lastActive"`
+}
+
+// WSStateBackend optionally extends WSBackend with global variables, broadcaster info, commands, and code triggers.
+type WSStateBackend interface {
+	ListGlobals(persisted bool) []WSGlobalVar
+	GetGlobal(name string, persisted bool) (WSGlobalVar, bool)
+	ListUserGlobals(platform, variable string) []WSUserGlobalVar
+	GetBroadcaster() WSBroadcasterInfo
+	ListCommands() []WSCommandInfo
+	ListCodeTriggers() []WSCodeTriggerInfo
+	ExecuteCodeTrigger(triggerName string, args map[string]string) error
+}
+
+const (
+	activeViewerTTL = 15 * time.Minute
+	maxActiveViewer = 500
+)
+
 // WSServer implements the Streamer.bot WebSocket server protocol (v0.2+ / 1.0.x)
 // for @streamerbot/client widgets and external Streamer.bot integrations.
 type WSServer struct {
@@ -59,6 +142,9 @@ type WSServer struct {
 	dedicatedPort int
 	dedicatedErr  string
 	closed        bool
+
+	viewersMu     sync.Mutex
+	activeViewers map[string]WSActiveViewer
 }
 
 type sbClient struct {
@@ -76,37 +162,69 @@ type sbClient struct {
 var sbSupportedEvents = map[string][]string{
 	"Twitch": {
 		"ChatMessage",
+		"Announcement",
 		"Follow",
 		"Sub",
 		"ReSub",
 		"GiftSub",
+		"GiftBomb",
 		"Cheer",
 		"Raid",
 		"RewardRedemption",
+		"ChatMessageDeleted",
+		"ChatCleared",
+		"UserBanned",
 	},
 	"YouTube": {
 		"Message",
+		"MessageDeleted",
 		"SuperChat",
 		"SuperSticker",
 		"NewSponsor",
+		"MemberMileStone",
 		"GiftMembershipReceived",
+		"UserBanned",
 	},
 	"Kick": {
 		"ChatMessage",
+		"ChatMessageDeleted",
+		"ChatCleared",
 		"Follow",
 		"Subscription",
+		"Resubscription",
 		"GiftedSubscriptions",
+		"RewardRedemption",
+		"UserBanned",
 	},
 	"General": {
 		"Custom",
+	},
+	"Command": {
+		"Triggered",
+	},
+	"Misc": {
+		"GlobalVariableUpdated",
+	},
+	"Obs": {
+		"Connected",
+		"Disconnected",
+		"SceneChanged",
+		"InputMuteStateChanged",
+		"StreamStateChanged",
+		"RecordStateChanged",
+	},
+	"Raw": {
+		"Action",
+		"ActionCompleted",
 	},
 }
 
 // NewWSServer creates a Streamer.bot-compatible WebSocket server backed by backend.
 func NewWSServer(backend WSBackend) *WSServer {
 	return &WSServer{
-		backend: backend,
-		clients: make(map[*sbClient]struct{}),
+		backend:       backend,
+		clients:       make(map[*sbClient]struct{}),
+		activeViewers: make(map[string]WSActiveViewer),
 	}
 }
 
@@ -557,6 +675,239 @@ func (s *WSServer) handleRequest(c *sbClient, req map[string]any) (closeConn boo
 			"events": c.snapshotSubs(),
 		})
 
+	case "GetGlobals":
+		persisted := true
+		if b, ok := req["persisted"].(bool); ok {
+			persisted = b
+		}
+		var vars []WSGlobalVar
+		if sb, ok := s.backend.(WSStateBackend); ok {
+			vars = sb.ListGlobals(persisted)
+		}
+		varMap := make(map[string]any, len(vars))
+		for _, v := range vars {
+			lw := ""
+			if !v.LastWrite.IsZero() {
+				lw = v.LastWrite.UTC().Format(time.RFC3339Nano)
+			}
+			varMap[v.Name] = map[string]any{
+				"name":      v.Name,
+				"value":     v.Value,
+				"lastWrite": lw,
+			}
+		}
+		_ = c.sendJSON(map[string]any{
+			"id":        reqID,
+			"status":    "ok",
+			"count":     len(varMap),
+			"variables": varMap,
+		})
+
+	case "GetGlobal":
+		varName, _ := req["variable"].(string)
+		if strings.TrimSpace(varName) == "" {
+			varName, _ = req["name"].(string)
+		}
+		varName = strings.TrimSpace(varName)
+		persisted := true
+		if b, ok := req["persisted"].(bool); ok {
+			persisted = b
+		}
+		sb, ok := s.backend.(WSStateBackend)
+		if !ok || varName == "" {
+			_ = c.sendJSON(map[string]any{
+				"id":     reqID,
+				"status": "error",
+				"error":  "variable not found",
+			})
+			return false
+		}
+		v, found := sb.GetGlobal(varName, persisted)
+		if !found {
+			_ = c.sendJSON(map[string]any{
+				"id":     reqID,
+				"status": "error",
+				"error":  "variable not found",
+			})
+			return false
+		}
+		lw := ""
+		if !v.LastWrite.IsZero() {
+			lw = v.LastWrite.UTC().Format(time.RFC3339Nano)
+		}
+		_ = c.sendJSON(map[string]any{
+			"id":       reqID,
+			"status":   "ok",
+			"variable": v.Name,
+			"value":    v.Value,
+			"variables": map[string]any{
+				v.Name: map[string]any{
+					"name":      v.Name,
+					"value":     v.Value,
+					"lastWrite": lw,
+				},
+			},
+		})
+
+	case "GetUserGlobals", "TwitchGetUserGlobals", "YouTubeGetUserGlobals", "KickGetUserGlobals":
+		plat := ""
+		switch reqType {
+		case "TwitchGetUserGlobals":
+			plat = "twitch"
+		case "YouTubeGetUserGlobals":
+			plat = "youtube"
+		case "KickGetUserGlobals":
+			plat = "kick"
+		}
+		if pOverride, ok := req["platform"].(string); ok && strings.TrimSpace(pOverride) != "" {
+			plat = strings.ToLower(strings.TrimSpace(pOverride))
+		}
+		varName, _ := req["variable"].(string)
+		if strings.TrimSpace(varName) == "" {
+			varName, _ = req["name"].(string)
+		}
+		var items []WSUserGlobalVar
+		if sb, ok := s.backend.(WSStateBackend); ok {
+			items = sb.ListUserGlobals(plat, strings.TrimSpace(varName))
+		}
+		varsOut := make([]map[string]any, 0, len(items))
+		for _, u := range items {
+			lw := ""
+			if !u.LastWrite.IsZero() {
+				lw = u.LastWrite.UTC().Format(time.RFC3339Nano)
+			}
+			varsOut = append(varsOut, map[string]any{
+				"id":           u.UserID,
+				"login":        u.UserLogin,
+				"name":         u.UserName,
+				"type":         u.Platform,
+				"variableName": u.Name,
+				"value":        u.Value,
+				"lastWrite":    lw,
+			})
+		}
+		_ = c.sendJSON(map[string]any{
+			"id":        reqID,
+			"status":    "ok",
+			"count":     len(varsOut),
+			"variables": varsOut,
+		})
+
+	case "GetBroadcaster":
+		var info WSBroadcasterInfo
+		if sb, ok := s.backend.(WSStateBackend); ok {
+			info = sb.GetBroadcaster()
+		}
+		platformsOut := make(map[string]any)
+		if tw, ok := info.Platforms["twitch"]; ok {
+			platformsOut["twitch"] = map[string]any{
+				"broadcastUser":     tw.UserName,
+				"broadcastUserName": tw.UserLogin,
+				"broadcastUserId":   tw.UserID,
+				"botUser":           tw.BotUserName,
+				"botUserName":       tw.BotUserLogin,
+				"botUserId":         tw.BotUserID,
+			}
+		}
+		if yt, ok := info.Platforms["youtube"]; ok {
+			platformsOut["youtube"] = map[string]any{
+				"broadcastUserName": yt.UserName,
+				"broadcastUserId":   yt.UserID,
+			}
+		}
+		if kk, ok := info.Platforms["kick"]; ok {
+			platformsOut["kick"] = map[string]any{
+				"broadcasterLogin":    kk.UserLogin,
+				"broadcasterUserName": kk.UserName,
+				"broadcasterUserId":   kk.UserID,
+			}
+		}
+		connected := info.Connected
+		if connected == nil {
+			connected = []string{}
+		}
+		disconnected := info.Disconnected
+		if disconnected == nil {
+			disconnected = []string{}
+		}
+		_ = c.sendJSON(map[string]any{
+			"id":           reqID,
+			"status":       "ok",
+			"platforms":    platformsOut,
+			"connected":    connected,
+			"disconnected": disconnected,
+		})
+
+	case "GetCommands":
+		var cmds []WSCommandInfo
+		if sb, ok := s.backend.(WSStateBackend); ok {
+			cmds = sb.ListCommands()
+		}
+		if cmds == nil {
+			cmds = []WSCommandInfo{}
+		}
+		_ = c.sendJSON(map[string]any{
+			"id":       reqID,
+			"status":   "ok",
+			"count":    len(cmds),
+			"commands": cmds,
+		})
+
+	case "GetCodeTriggers":
+		var trigs []WSCodeTriggerInfo
+		if sb, ok := s.backend.(WSStateBackend); ok {
+			trigs = sb.ListCodeTriggers()
+		}
+		if trigs == nil {
+			trigs = []WSCodeTriggerInfo{}
+		}
+		_ = c.sendJSON(map[string]any{
+			"id":       reqID,
+			"status":   "ok",
+			"count":    len(trigs),
+			"triggers": trigs,
+		})
+
+	case "ExecuteCodeTrigger":
+		trigName, _ := req["triggerName"].(string)
+		if strings.TrimSpace(trigName) == "" {
+			trigName, _ = req["eventName"].(string)
+		}
+		if strings.TrimSpace(trigName) == "" {
+			trigName, _ = req["trigger"].(string)
+		}
+		trigName = strings.TrimSpace(trigName)
+		sb, ok := s.backend.(WSStateBackend)
+		if !ok {
+			_ = c.sendJSON(map[string]any{
+				"id":     reqID,
+				"status": "error",
+				"error":  "TownCrier code trigger backend unavailable",
+			})
+			return false
+		}
+		if err := sb.ExecuteCodeTrigger(trigName, stringifyArgsMap(req["args"])); err != nil {
+			_ = c.sendJSON(map[string]any{
+				"id":     reqID,
+				"status": "error",
+				"error":  err.Error(),
+			})
+			return false
+		}
+		_ = c.sendJSON(map[string]any{
+			"id":     reqID,
+			"status": "ok",
+		})
+
+	case "GetActiveViewers":
+		viewers := s.snapshotActiveViewers()
+		_ = c.sendJSON(map[string]any{
+			"id":      reqID,
+			"status":  "ok",
+			"count":   len(viewers),
+			"viewers": viewers,
+		})
+
 	default:
 		_ = c.sendJSON(map[string]any{
 			"id":     reqID,
@@ -585,13 +936,18 @@ func (s *WSServer) buildInfoPayload() map[string]any {
 		"osVersion":  runtime.GOARCH,
 		"version":    ver,
 		"source":     "websocketServer",
+		"mode":       "normal",
 	}
 }
 
 // BroadcastChatEvent translates a TownCrier chat.Event into Streamer.bot JSON format
 // and sends it to all authenticated clients subscribed to that source/type.
 func (s *WSServer) BroadcastChatEvent(ev *chat.Event) {
-	if ev == nil || !s.IsActive() {
+	if ev == nil {
+		return
+	}
+	s.recordActiveViewer(ev)
+	if !s.IsActive() {
 		return
 	}
 	source, evType, data, ok := mapChatEventToSB(ev)
@@ -599,6 +955,219 @@ func (s *WSServer) BroadcastChatEvent(ev *chat.Event) {
 		return
 	}
 	s.broadcastEvent(source, evType, data)
+}
+
+func (s *WSServer) recordActiveViewer(ev *chat.Event) {
+	if ev == nil || (ev.UserID == "" && ev.UserName == "") {
+		return
+	}
+	plat := strings.ToLower(strings.TrimSpace(ev.Platform))
+	if plat == "" {
+		plat = "twitch"
+	}
+	ident := strings.TrimSpace(ev.UserID)
+	if ident == "" {
+		ident = strings.TrimSpace(ev.UserName)
+	}
+	key := plat + ":" + strings.ToLower(ident)
+	now := time.Now().UTC()
+	disp := strings.TrimSpace(ev.DisplayName)
+	if disp == "" {
+		disp = ev.UserName
+	}
+
+	s.viewersMu.Lock()
+	defer s.viewersMu.Unlock()
+	if s.activeViewers == nil {
+		s.activeViewers = make(map[string]WSActiveViewer)
+	}
+	for k, existing := range s.activeViewers {
+		if now.Sub(existing.LastActive) > activeViewerTTL {
+			delete(s.activeViewers, k)
+		}
+	}
+	prev := now
+	if existing, exists := s.activeViewers[key]; exists {
+		prev = existing.LastActive
+	} else if len(s.activeViewers) >= maxActiveViewer {
+		oldestKey := ""
+		var oldestTime time.Time
+		for k, existing := range s.activeViewers {
+			if oldestKey == "" || existing.LastActive.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = existing.LastActive
+			}
+		}
+		if oldestKey != "" {
+			delete(s.activeViewers, oldestKey)
+		}
+	}
+	s.activeViewers[key] = WSActiveViewer{
+		ID:             ev.UserID,
+		Login:          ev.UserName,
+		Display:        disp,
+		Platform:       plat,
+		Role:           sbRoleRank(ev.Roles),
+		Subscribed:     hasAnyRole(ev.Roles, "subscriber", "sub"),
+		PreviousActive: prev,
+		LastActive:     now,
+	}
+}
+
+func (s *WSServer) snapshotActiveViewers() []WSActiveViewer {
+	now := time.Now().UTC()
+	s.viewersMu.Lock()
+	out := make([]WSActiveViewer, 0, len(s.activeViewers))
+	for k, v := range s.activeViewers {
+		if now.Sub(v.LastActive) > activeViewerTTL {
+			delete(s.activeViewers, k)
+			continue
+		}
+		out = append(out, v)
+	}
+	s.viewersMu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].LastActive.After(out[j].LastActive)
+	})
+	return out
+}
+
+// BroadcastModerationEvent emits Twitch/YouTube/Kick moderation events to subscribed Streamer.bot WS clients.
+func (s *WSServer) BroadcastModerationEvent(ev *chat.ModerationEvent) {
+	if ev == nil || !s.IsActive() {
+		return
+	}
+	plat := strings.ToLower(strings.TrimSpace(ev.Platform))
+	var source string
+	switch plat {
+	case "twitch":
+		source = "Twitch"
+	case "youtube":
+		source = "YouTube"
+	case "kick":
+		source = "Kick"
+	default:
+		return
+	}
+	var evType string
+	switch ev.Action {
+	case chat.ModActionDeleteMessage:
+		if source == "YouTube" {
+			evType = "MessageDeleted"
+		} else {
+			evType = "ChatMessageDeleted"
+		}
+	case chat.ModActionBanUser:
+		evType = "UserBanned"
+	case chat.ModActionClearChat:
+		if source == "YouTube" {
+			return
+		}
+		evType = "ChatCleared"
+	default:
+		return
+	}
+	data := map[string]any{
+		"platform":  plat,
+		"channel":   ev.Channel,
+		"action":    string(ev.Action),
+		"messageId": ev.TargetMessageID,
+		"userId":    ev.TargetUserID,
+	}
+	s.broadcastEvent(source, evType, data)
+}
+
+// BroadcastCommandTriggered emits Command.Triggered when a bot chat command fires.
+func (s *WSServer) BroadcastCommandTriggered(cmdID, cmdName, trigger, platform, userID, userName, displayName, rawInput string) {
+	if !s.IsActive() {
+		return
+	}
+	if displayName == "" {
+		displayName = userName
+	}
+	s.broadcastEvent("Command", "Triggered", map[string]any{
+		"commandId":   cmdID,
+		"commandName": cmdName,
+		"command":     trigger,
+		"source":      platform,
+		"userId":      userID,
+		"userName":    userName,
+		"displayName": displayName,
+		"rawInput":    rawInput,
+	})
+}
+
+// BroadcastGlobalVariableUpdated emits Misc.GlobalVariableUpdated when a global variable changes.
+func (s *WSServer) BroadcastGlobalVariableUpdated(name string, oldVal, newVal any, persisted bool) {
+	if !s.IsActive() || strings.TrimSpace(name) == "" {
+		return
+	}
+	s.broadcastEvent("Misc", "GlobalVariableUpdated", map[string]any{
+		"name":      name,
+		"oldValue":  oldVal,
+		"newValue":  newVal,
+		"persisted": persisted,
+	})
+}
+
+// BroadcastOBSEvent forwards an OBS WebSocket event to subscribed Obs.* clients.
+func (s *WSServer) BroadcastOBSEvent(eventType string, data map[string]any) {
+	if !s.IsActive() {
+		return
+	}
+	var sbType string
+	switch eventType {
+	case "CurrentProgramSceneChanged":
+		sbType = "SceneChanged"
+	case "InputMuteStateChanged":
+		sbType = "InputMuteStateChanged"
+	case "StreamStateChanged":
+		sbType = "StreamStateChanged"
+	case "RecordStateChanged":
+		sbType = "RecordStateChanged"
+	default:
+		return
+	}
+	payload := maps.Clone(data)
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	if sbType == "SceneChanged" {
+		if sc, ok := payload["sceneName"].(string); ok {
+			payload["scene"] = sc
+		}
+	}
+	s.broadcastEvent("Obs", sbType, payload)
+}
+
+// BroadcastOBSConnectionState emits Obs.Connected or Obs.Disconnected on OBS connection transitions.
+func (s *WSServer) BroadcastOBSConnectionState(connected bool, address string) {
+	if !s.IsActive() {
+		return
+	}
+	evType := "Disconnected"
+	if connected {
+		evType = "Connected"
+	}
+	s.broadcastEvent("Obs", evType, map[string]any{
+		"connected": connected,
+		"address":   address,
+	})
+}
+
+// BroadcastActionLifecycle emits Raw.Action (start) or Raw.ActionCompleted (finish) when an action runs.
+func (s *WSServer) BroadcastActionLifecycle(actionID, actionName string, completed bool) {
+	if !s.IsActive() {
+		return
+	}
+	evType := "Action"
+	if completed {
+		evType = "ActionCompleted"
+	}
+	s.broadcastEvent("Raw", evType, map[string]any{
+		"id":   actionID,
+		"name": actionName,
+	})
 }
 
 // BroadcastCustomEvent emits a Streamer.bot `General.Custom` event to subscribed clients.
@@ -811,8 +1380,10 @@ func mapChatEventToSB(ev *chat.Event) (source, evType string, data map[string]an
 	case "twitch":
 		source = "Twitch"
 		switch ev.Kind {
-		case chat.EventKindMessage, chat.EventKindAnnouncement:
+		case chat.EventKindMessage:
 			evType = "ChatMessage"
+		case chat.EventKindAnnouncement:
+			evType = "Announcement"
 		case chat.EventKindFollow:
 			evType = "Follow"
 		case chat.EventKindSub:
@@ -839,8 +1410,14 @@ func mapChatEventToSB(ev *chat.Event) (source, evType string, data map[string]an
 			evType = "SuperChat"
 		case chat.EventKindSuperSticker:
 			evType = "SuperSticker"
-		case chat.EventKindSub, chat.EventKindResub:
+		case chat.EventKindSub:
 			evType = "NewSponsor"
+		case chat.EventKindResub:
+			if ev.Months > 1 {
+				evType = "MemberMileStone"
+			} else {
+				evType = "NewSponsor"
+			}
 		case chat.EventKindGiftSub:
 			evType = "GiftMembershipReceived"
 		default:
@@ -853,10 +1430,14 @@ func mapChatEventToSB(ev *chat.Event) (source, evType string, data map[string]an
 			evType = "ChatMessage"
 		case chat.EventKindFollow:
 			evType = "Follow"
-		case chat.EventKindSub, chat.EventKindResub:
+		case chat.EventKindSub:
 			evType = "Subscription"
+		case chat.EventKindResub:
+			evType = "Resubscription"
 		case chat.EventKindGiftSub:
 			evType = "GiftedSubscriptions"
+		case chat.EventKindRedemption:
+			evType = "RewardRedemption"
 		default:
 			return "", "", nil, false
 		}
@@ -864,58 +1445,120 @@ func mapChatEventToSB(ev *chat.Event) (source, evType string, data map[string]an
 		return "", "", nil, false
 	}
 
+	isBroadcaster := hasAnyRole(ev.Roles, "broadcaster", "streamer")
+	isMod := hasAnyRole(ev.Roles, "mod", "moderator")
+	isVIP := hasAnyRole(ev.Roles, "vip")
+	isSub := hasAnyRole(ev.Roles, "subscriber", "sub")
+
 	user := map[string]any{
-		"id":          ev.UserID,
-		"login":       ev.UserName,
-		"name":        ev.UserName,
-		"displayName": ev.DisplayName,
-		"color":       ev.UserColor,
-		"roles":       ev.Roles,
-		"subscribed":  hasAnyRole(ev.Roles, "subscriber", "sub"),
-		"type":        plat,
+		"id":            ev.UserID,
+		"login":         ev.UserName,
+		"name":          ev.UserName,
+		"displayName":   ev.DisplayName,
+		"color":         ev.UserColor,
+		"roles":         ev.Roles,
+		"subscribed":    isSub,
+		"isSubscribed":  isSub,
+		"isModerator":   isMod,
+		"isVip":         isVIP,
+		"isBroadcaster": isBroadcaster,
+		"type":          plat,
 	}
 	if user["displayName"] == "" {
 		user["displayName"] = ev.UserName
 	}
 
 	data = map[string]any{
-		"user":       user,
-		"userId":     ev.UserID,
-		"userName":   ev.DisplayName,
-		"channel":    ev.Channel,
-		"platform":   plat,
-		"subscriber": hasAnyRole(ev.Roles, "subscriber", "sub"),
-		"role":       sbRoleRank(ev.Roles),
+		"user":          user,
+		"userId":        ev.UserID,
+		"userName":      ev.DisplayName,
+		"channel":       ev.Channel,
+		"platform":      plat,
+		"subscriber":    isSub,
+		"isSubscribed":  isSub,
+		"isModerator":   isMod,
+		"isVip":         isVIP,
+		"isBroadcaster": isBroadcaster,
+		"role":          sbRoleRank(ev.Roles),
 	}
 
 	switch ev.Kind {
 	case chat.EventKindMessage, chat.EventKindAnnouncement:
+		emotes := make([]map[string]any, 0, len(ev.EmoteSpans))
+		for _, sp := range ev.EmoteSpans {
+			emotes = append(emotes, map[string]any{
+				"id":         sp.ID,
+				"name":       sp.Name,
+				"imageUrl":   sp.URL,
+				"startIndex": sp.Start,
+				"endIndex":   sp.End,
+			})
+		}
 		data["message"] = map[string]any{
-			"msgId":       ev.ID,
-			"userId":      ev.UserID,
-			"username":    ev.UserName,
-			"displayName": ev.DisplayName,
-			"color":       ev.UserColor,
-			"message":     ev.Text,
-			"channel":     ev.Channel,
-			"subscriber":  hasAnyRole(ev.Roles, "subscriber", "sub"),
-			"role":        sbRoleRank(ev.Roles),
+			"msgId":         ev.ID,
+			"userId":        ev.UserID,
+			"username":      ev.UserName,
+			"displayName":   ev.DisplayName,
+			"color":         ev.UserColor,
+			"message":       ev.Text,
+			"channel":       ev.Channel,
+			"subscriber":    isSub,
+			"isSubscribed":  isSub,
+			"isModerator":   isMod,
+			"isVip":         isVIP,
+			"isBroadcaster": isBroadcaster,
+			"isAction":      strings.HasPrefix(ev.Text, "/me "),
+			"isReply":       ev.IsReply,
+			"replyToUser":   ev.ReplyToUser,
+			"firstMessage":  false,
+			"emotes":        emotes,
+			"badges":        ev.Roles,
+			"role":          sbRoleRank(ev.Roles),
 		}
 		data["text"] = ev.Text
+	case chat.EventKindFollow:
+		ts := ev.Timestamp
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		data["user_id"] = ev.UserID
+		data["user_login"] = ev.UserName
+		data["user_name"] = ev.DisplayName
+		data["followed_at"] = ts.UTC().Format(time.RFC3339)
 	case chat.EventKindCheer:
 		data["bits"] = int(ev.Amount)
 		data["message"] = ev.Text
+		data["text"] = ev.Text
+		data["isAnonymous"] = ev.UserID == "" && ev.UserName == ""
 	case chat.EventKindRaid:
 		data["viewers"] = ev.Count
+		data["from"] = user
+		data["from_broadcaster_user_id"] = ev.UserID
+		data["from_broadcaster_user_login"] = ev.UserName
 		data["from_broadcaster_user_name"] = ev.DisplayName
 	case chat.EventKindSub, chat.EventKindResub, chat.EventKindGiftSub:
 		data["tier"] = ev.SubTier
+		data["subTier"] = ev.SubTier
+		data["sub_tier"] = ev.SubTier
+		data["isPrime"] = strings.EqualFold(strings.TrimSpace(ev.SubTier), "prime")
+		data["months"] = ev.Months
 		data["cumulativeMonths"] = ev.Months
 		data["streakMonths"] = ev.Months
 		data["total"] = ev.Count
+		data["gifts"] = ev.Count
 		data["recipient"] = ev.Recipient
+		data["recipientUser"] = ev.Recipient
+		data["recipientUserName"] = strings.ToLower(strings.TrimSpace(ev.Recipient))
 		data["message"] = ev.Text
 	case chat.EventKindRedemption:
+		ts := ev.Timestamp
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		data["id"] = ev.ID
+		data["redemptionId"] = ev.ID
+		data["status"] = "unfulfilled"
+		data["redeemedAt"] = ts.UTC().Format(time.RFC3339)
 		data["reward"] = map[string]any{
 			"id":     ev.RewardID,
 			"title":  ev.RewardTitle,
@@ -923,7 +1566,7 @@ func mapChatEventToSB(ev *chat.Event) (source, evType string, data map[string]an
 			"prompt": ev.Text,
 		}
 		data["userInput"] = ev.Text
-		data["redemptionId"] = ev.ID
+		data["user_input"] = ev.Text
 	case chat.EventKindSuperChat, chat.EventKindSuperSticker:
 		data["amount"] = ev.Amount
 		data["currency"] = ev.Currency

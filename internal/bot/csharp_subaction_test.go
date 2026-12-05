@@ -204,6 +204,14 @@ func TestFollowAgeBroadcasterInfoLookupAndCSharpUserArgs(t *testing.T) {
 						ResolvedID:      "222",
 						ResolvedUser:    "alice",
 						ResolvedDisplay: "Alice",
+						ProfileImageURL: "https://cdn.example/alice.png",
+						Description:     "Just streaming",
+						BroadcasterType: "partner",
+						CreatedAt:       "2020-01-02T00:00:00Z",
+						StreamTitle:     "Coding Go",
+						Category:        "Software and Game Development",
+						CategoryID:      "1469308723",
+						Tags:            []string{"Go", "CSharp"},
 						UserExists:      &userExists,
 					}, nil
 				}
@@ -272,6 +280,16 @@ func TestFollowAgeBroadcasterInfoLookupAndCSharpUserArgs(t *testing.T) {
 	require.Equal(t, "true", resTarget.FinalArgs["isFollowing"])
 	require.NotEmpty(t, resTarget.FinalArgs["followAgeLong"])
 	require.NotEmpty(t, resTarget.FinalArgs["followAgeShort"])
+	require.NotEmpty(t, resTarget.FinalArgs["followAgeDays"])
+	require.Equal(t, "https://cdn.example/alice.png", resTarget.FinalArgs["targetUserProfileImageUrl"])
+	require.Equal(t, "Just streaming", resTarget.FinalArgs["targetDescription"])
+	require.Equal(t, "true", resTarget.FinalArgs["targetIsPartner"])
+	require.Equal(t, "false", resTarget.FinalArgs["targetIsAffiliate"])
+	require.Equal(t, "Software and Game Development", resTarget.FinalArgs["game"])
+	require.Equal(t, "1469308723", resTarget.FinalArgs["gameId"])
+	require.Equal(t, "Coding Go", resTarget.FinalArgs["status"])
+	require.Equal(t, "Go, CSharp", resTarget.FinalArgs["tags"])
+	require.Equal(t, "Go,CSharp", resTarget.FinalArgs["tagsDelimited"])
 
 	// Verify calendar duration formatting.
 	longStr, shortStr := formatFollowAgeDuration(time.Date(2024, 1, 10, 12, 0, 0, 0, time.UTC), time.Date(2026, 4, 24, 12, 0, 0, 0, time.UTC))
