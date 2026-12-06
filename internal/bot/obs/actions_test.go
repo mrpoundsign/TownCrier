@@ -513,3 +513,70 @@ func TestOBSAudioTextMediaTransitionStudioAndCustomRequest(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Alice", resp["echoed"])
 }
+
+func TestOBSMuteCacheAndConnectedEvent(t *testing.T) {
+	srv := startMockOBSServer(t)
+	var (
+		evMu      sync.Mutex
+		connected []Event
+	)
+	client := NewClient(func(ev Event) {
+		if ev.Type == "Connected" {
+			evMu.Lock()
+			connected = append(connected, ev)
+			evMu.Unlock()
+		}
+	}, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx, srv.host, srv.port, ""))
+	defer client.Disconnect()
+
+	// Discovery hydrates mute state and emits synthetic Connected event afterwards.
+	require.Eventually(t, func() bool {
+		evMu.Lock()
+		defer evMu.Unlock()
+		return len(connected) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	muted, ok := client.ResolveInputMute(ctx, "mic/aux")
+	require.True(t, ok)
+	require.False(t, muted)
+
+	// SetInputMuteMode caches toggled state.
+	require.NoError(t, client.SetInputMuteMode(ctx, "Mic/Aux", "toggle"))
+	muted, ok = client.ResolveInputMute(ctx, "Mic/Aux")
+	require.True(t, ok)
+	require.True(t, muted)
+
+	// SetInputMute updates cache directly.
+	require.NoError(t, client.SetInputMute(ctx, "Mic/Aux", false))
+	muted, ok = client.ResolveInputMute(ctx, "Mic/Aux")
+	require.True(t, ok)
+	require.False(t, muted)
+
+	// Event cache updates: InputMuteStateChanged -> InputNameChanged -> InputRemoved.
+	client.applyEventState(Event{
+		Type: "InputMuteStateChanged",
+		Data: map[string]any{"inputName": "Mic/Aux", "inputMuted": true},
+	})
+	muted, ok = client.ResolveInputMute(ctx, "Mic/Aux")
+	require.True(t, ok)
+	require.True(t, muted)
+
+	client.applyEventState(Event{
+		Type: "InputNameChanged",
+		Data: map[string]any{"oldInputName": "Mic/Aux", "inputName": "PodcastMic"},
+	})
+	muted, ok = client.ResolveInputMute(ctx, "PodcastMic")
+	require.True(t, ok)
+	require.True(t, muted)
+
+	client.applyEventState(Event{
+		Type: "InputRemoved",
+		Data: map[string]any{"inputName": "PodcastMic"},
+	})
+	_, ok = client.ResolveInputMute(ctx, "PodcastMic")
+	require.False(t, ok)
+}

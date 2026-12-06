@@ -332,6 +332,8 @@ func templateVarSampleValue(v string) string {
 	}
 
 	switch {
+	case strings.HasPrefix(clean, "obs.muted("):
+		return "false"
 	case strings.HasPrefix(clean, "random("):
 		return "42"
 	case strings.HasPrefix(clean, "pick("):
@@ -823,6 +825,7 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%obs.previousScene%", Desc: "Previously active OBS program scene"},
 		{Var: "%obs.previewScene%", Desc: "Current OBS Studio Mode preview scene"},
 		{Var: "%obs.connected%", Desc: "Whether OBS WebSocket is connected (true / false)"},
+		{Var: "%obs.muted(Mic/Aux)%", Desc: "Whether the named OBS audio input is muted (true / false)"},
 		{Var: "%obsResponse%", Desc: "JSON response from the last Custom OBS Request"},
 		{Var: "%cc.paused%", Desc: "Whether Voice Subtitles (CC) are currently paused (true / false)"},
 		{Var: "%inputName%", Desc: "OBS audio input name (from InputMuteStateChanged trigger)"},
@@ -917,11 +920,12 @@ func listSamplePreview(items []string) string {
 	return compactSamplePreview(strings.Join(items, ", "), "Alice, Bob")
 }
 
-// BotTemplateVarsWithDeclared returns declared Global, Session, and Per-Action variables followed by standard bot tokens.
+// BotTemplateVarsWithDeclared returns declared Global, Session, and Per-Action variables,
+// followed by undeclared runtime Global/Session store variables and standard bot tokens.
 // List variables expand into their readable accessors (.join, .count, .random) instead of raw JSON array strings.
 func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *config.BotActionDef, store *bot.Store) []TemplateVar {
 	var out []TemplateVar
-	appendDeclared := func(scopeLabel, prefix, name, kind, val, defVal string, includeDefault bool) {
+	appendDeclared := func(scopeLabel, prefix, name, kind, val, defVal string, declared, isPerAction bool) {
 		if kind == "list" {
 			items := config.ParseBotList(val)
 			firstItem := "Alice"
@@ -947,9 +951,14 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 			)
 			return
 		}
-		desc := fmt.Sprintf("%s (%s) • current=%q (default=%q)", scopeLabel, kind, val, defVal)
-		if !includeDefault {
+		var desc string
+		switch {
+		case isPerAction:
 			desc = fmt.Sprintf("%s (%s) • default=%q", scopeLabel, kind, defVal)
+		case declared:
+			desc = fmt.Sprintf("%s (%s) • current=%q (default=%q)", scopeLabel, kind, val, defVal)
+		default:
+			desc = fmt.Sprintf("%s (%s) • current=%q", scopeLabel, kind, val)
 		}
 		out = append(out, TemplateVar{
 			Var:    fmt.Sprintf("%s%s%%", prefix, name),
@@ -958,6 +967,8 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 		})
 	}
 
+	seenGlobal := make(map[string]struct{})
+	seenSession := make(map[string]struct{})
 	for _, dv := range botCfg.Variables {
 		name := strings.TrimSpace(dv.Name)
 		if name == "" {
@@ -965,9 +976,11 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 		}
 		kind, val := effectiveDeclaredVarKind(dv, store)
 		if strings.EqualFold(dv.Scope, "session") {
-			appendDeclared("Session", "%session.", name, kind, val, dv.DefaultValue, true)
+			seenSession[strings.ToLower(name)] = struct{}{}
+			appendDeclared("Session", "%session.", name, kind, val, dv.DefaultValue, true, false)
 		} else {
-			appendDeclared("Global", "%global.", name, kind, val, dv.DefaultValue, true)
+			seenGlobal[strings.ToLower(name)] = struct{}{}
+			appendDeclared("Global", "%global.", name, kind, val, dv.DefaultValue, true, false)
 		}
 	}
 	if action != nil {
@@ -979,7 +992,38 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 			avCopy := av
 			avCopy.Scope = "action"
 			kind, val := effectiveDeclaredVarKind(avCopy, nil)
-			appendDeclared("Per-Action", "%action.", name, kind, val, av.DefaultValue, false)
+			appendDeclared("Per-Action", "%action.", name, kind, val, av.DefaultValue, true, true)
+		}
+	}
+	if store != nil {
+		runtimeKind := func(rawKind, rawVal string) string {
+			if config.IsJSONStringArray(rawVal) {
+				return "list"
+			}
+			if k := strings.ToLower(strings.TrimSpace(rawKind)); k != "" {
+				return k
+			}
+			return "string"
+		}
+		for _, ve := range store.ListGlobalVars(false) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, dup := seenGlobal[strings.ToLower(name)]; dup {
+				continue
+			}
+			appendDeclared("Global", "%global.", name, runtimeKind(ve.Kind, ve.Value), ve.Value, "", false, false)
+		}
+		for _, ve := range store.ListGlobalVars(true) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, dup := seenSession[strings.ToLower(name)]; dup {
+				continue
+			}
+			appendDeclared("Session", "%session.", name, runtimeKind(ve.Kind, ve.Value), ve.Value, "", false, false)
 		}
 	}
 	return append(out, BotTemplateVars()...)

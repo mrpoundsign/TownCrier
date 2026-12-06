@@ -126,17 +126,21 @@ type Engine struct {
 	lastOBSCfg        config.BotOBSConfig
 	wakeArmedUntil    time.Time
 	nowFunc           func() time.Time
+
+	visualsMu     sync.RWMutex
+	actionVisuals map[string]ActionVisual
 }
 
 // NewEngine constructs a Bot Automation Engine backed by store and bridge.
 func NewEngine(store *Store, bridge HostBridge) *Engine {
 	eng := &Engine{
-		store:       store,
-		bridge:      bridge,
-		cooldowns:   newCooldownTracker(),
-		httpClient:  &http.Client{Timeout: 10 * time.Second},
-		stopCh:      make(chan struct{}),
-		timerStates: make(map[string]timerState),
+		store:         store,
+		bridge:        bridge,
+		cooldowns:     newCooldownTracker(),
+		httpClient:    &http.Client{Timeout: 10 * time.Second},
+		stopCh:        make(chan struct{}),
+		timerStates:   make(map[string]timerState),
+		actionVisuals: make(map[string]ActionVisual),
 	}
 	var qDefs []config.BotQueueDef
 	if bridge.GetConfig != nil {
@@ -161,6 +165,55 @@ func (e *Engine) Store() *Store {
 // OBSClient returns the embedded OBS WebSocket v5 client.
 func (e *Engine) OBSClient() *obs.Client {
 	return e.obs
+}
+
+// SetActionVisual updates the live external deck tile visual for actionID.
+func (e *Engine) SetActionVisual(actionID string, vis ActionVisual) {
+	id := strings.TrimSpace(actionID)
+	if id == "" {
+		return
+	}
+	e.visualsMu.Lock()
+	if e.actionVisuals == nil {
+		e.actionVisuals = make(map[string]ActionVisual)
+	}
+	e.actionVisuals[id] = vis
+	e.visualsMu.Unlock()
+}
+
+// ClearActionVisual removes any live deck visual override for actionID, restoring its default appearance.
+func (e *Engine) ClearActionVisual(actionID string) {
+	id := strings.TrimSpace(actionID)
+	if id == "" {
+		return
+	}
+	e.visualsMu.Lock()
+	delete(e.actionVisuals, id)
+	e.visualsMu.Unlock()
+}
+
+// ActionVisual returns the current live deck visual override for actionID, if set.
+func (e *Engine) ActionVisual(actionID string) (ActionVisual, bool) {
+	id := strings.TrimSpace(actionID)
+	if id == "" {
+		return ActionVisual{}, false
+	}
+	e.visualsMu.RLock()
+	vis, ok := e.actionVisuals[id]
+	e.visualsMu.RUnlock()
+	return vis, ok
+}
+
+// AllActionVisuals returns a copy of all currently set live Bot Action deck visuals keyed by action ID.
+func (e *Engine) AllActionVisuals() map[string]ActionVisual {
+	e.visualsMu.RLock()
+	defer e.visualsMu.RUnlock()
+	if len(e.actionVisuals) == 0 {
+		return nil
+	}
+	out := make(map[string]ActionVisual, len(e.actionVisuals))
+	maps.Copy(out, e.actionVisuals)
+	return out
 }
 
 // SetHTTPClient overrides the outbound HTTP client for sub-action testing.
@@ -1019,7 +1072,8 @@ func (e *Engine) TestTrigger(tr config.BotTriggerDef) error {
 			"obsEvent":  tr.EventKind,
 			"triggerId": tr.ID,
 		}
-		if strings.EqualFold(strings.TrimSpace(tr.EventKind), "InputMuteStateChanged") {
+		switch strings.ToLower(strings.TrimSpace(tr.EventKind)) {
+		case "inputmutestatechanged":
 			inputName := strings.TrimSpace(tr.OBSInputFilter)
 			if inputName == "" {
 				inputName = "Mic/Aux"
@@ -1032,7 +1086,9 @@ func (e *Engine) TestTrigger(tr config.BotTriggerDef) error {
 			args["inputName"] = inputName
 			args["inputMuted"] = strconv.FormatBool(muted)
 			args["muteState"] = muteState
-		} else {
+		case "connected":
+			args["address"] = "127.0.0.1:4455"
+		default:
 			sceneName := "Main Scene"
 			if strings.TrimSpace(tr.OBSInputFilter) != "" {
 				sceneName = strings.TrimSpace(tr.OBSInputFilter)

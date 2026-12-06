@@ -139,6 +139,17 @@ func (e *Engine) templateCtx(st *execState) TemplateContext {
 				}
 				return e.obs.CurrentPreviewScene(), true
 			default:
+				if inputName, ok := strings.CutPrefix(key, "muted:"); ok {
+					if e.obs == nil {
+						return "", true
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					if muted, found := e.obs.ResolveInputMute(ctx, inputName); found {
+						return strconv.FormatBool(muted), true
+					}
+					return "", true
+				}
 				return "", false
 			}
 		},
@@ -746,7 +757,118 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 
 	case "random_group":
 		e.execRandomGroupSubAction(ctx, cfg, sa, st)
+
+	case "deck_visual":
+		e.execDeckVisualSubAction(cfg, sa, st)
 	}
+}
+
+func (e *Engine) execDeckVisualSubAction(cfg config.BotAutomationConfig, sa config.BotSubActionDef, st *execState) {
+	stepStart := time.Now()
+	rawTarget := strings.TrimSpace(sa.TargetActionID)
+	var targetAct *config.BotActionDef
+	targetID := rawTarget
+	if rawTarget == "" {
+		targetID = strings.TrimSpace(st.args["actionId"])
+		for i := range cfg.Actions {
+			if cfg.Actions[i].ID == targetID {
+				targetAct = &cfg.Actions[i]
+				break
+			}
+		}
+	} else {
+		for i := range cfg.Actions {
+			if cfg.Actions[i].ID == rawTarget || strings.EqualFold(cfg.Actions[i].Name, rawTarget) {
+				targetAct = &cfg.Actions[i]
+				targetID = cfg.Actions[i].ID
+				break
+			}
+		}
+		if targetAct == nil && targetID != strings.TrimSpace(st.args["actionId"]) {
+			st.recordStep("deck_visual", "Set Deck Visual", fmt.Sprintf("Skipped: target action %q not found", rawTarget), StepStatusWarning, time.Since(stepStart))
+			return
+		}
+	}
+	if targetID == "" {
+		st.recordStep("deck_visual", "Set Deck Visual", "Skipped: unable to determine target action ID", StepStatusWarning, time.Since(stepStart))
+		return
+	}
+
+	targetLabel := targetID
+	if targetAct != nil {
+		targetLabel = traceActionLabel(targetAct.Name, targetAct.ID)
+	}
+
+	dv := sa.DeckVisual
+	if dv != nil && dv.Reset {
+		e.ClearActionVisual(targetID)
+		st.recordStep("deck_visual", "Set Deck Visual", "Reset "+targetLabel+" to default", StepStatusOK, time.Since(stepStart))
+		return
+	}
+
+	defTitle := targetID
+	defSubtitle := ""
+	defColor := DefaultBotDeckColor
+	defBg := DefaultBotDeckBg
+	defIcon := DefaultBotDeckIcon
+	defState := 0
+	if targetAct != nil {
+		def := DefaultBotActionVisual(*targetAct)
+		defTitle = def.Title
+		defSubtitle = def.Subtitle
+		defColor = def.Color
+		defBg = def.BackgroundColor
+		defIcon = def.Icon
+		defState = def.State
+	}
+
+	title := defTitle
+	subtitle := defSubtitle
+	color := defColor
+	bg := defBg
+	icon := defIcon
+	state := defState
+
+	if dv != nil {
+		if t := strings.TrimSpace(e.interpolate(dv.Title, st)); t != "" {
+			title = t
+		}
+		if strings.TrimSpace(dv.Subtitle) != "" {
+			subtitle = strings.TrimSpace(e.interpolate(dv.Subtitle, st))
+		}
+		if c := sanitizeHexColor(e.interpolate(dv.Color, st), ""); c != "" {
+			color = c
+		}
+		if b := sanitizeHexColor(e.interpolate(dv.BackgroundColor, st), ""); b != "" {
+			bg = b
+		}
+		if ic := strings.TrimSpace(dv.Icon); ic != "" {
+			icon = NormalizeDeckIcon(ic)
+		}
+		state = dv.State
+	}
+
+	fb := subtitle
+	if fb == "" {
+		fb = title
+	}
+	vis := ActionVisual{
+		Title:           title,
+		Subtitle:        subtitle,
+		Color:           color,
+		BackgroundColor: bg,
+		Icon:            icon,
+		Image:           RenderBotDeckTileSVG(icon, color, bg, title, subtitle, state),
+		State:           state,
+		FeedbackValue:   fb,
+	}
+	e.SetActionVisual(targetID, vis)
+
+	detail := fmt.Sprintf("%s → %s • %q", targetLabel, color, title)
+	if subtitle != "" {
+		detail += fmt.Sprintf(" (%s)", subtitle)
+	}
+	st.recordStep("deck_visual", "Set Deck Visual", detail, StepStatusOK, time.Since(stepStart))
 }
 
 func (e *Engine) readVarBeforeTrace(scope, key string, st *execState) (val, kind string, exists bool) {

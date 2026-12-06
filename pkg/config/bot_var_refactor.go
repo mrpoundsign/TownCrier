@@ -186,7 +186,16 @@ func refactorSubActionVars(sa *BotSubActionDef, oldScope, oldName, newScope, new
 		rewriteField(&sa.OBSTransition)
 		rewriteField(&sa.OBSRequestType)
 		rewriteField(&sa.OBSRequestData)
+		if sa.DeckVisual != nil {
+			rewriteField(&sa.DeckVisual.Title)
+			rewriteField(&sa.DeckVisual.Subtitle)
+			rewriteField(&sa.DeckVisual.Color)
+			rewriteField(&sa.DeckVisual.BackgroundColor)
+		}
 		for k, v := range sa.Params {
+			if strings.HasPrefix(k, "__tc_") {
+				continue
+			}
 			if updated, n := rewriteTemplateVarRefs(v, oldScope, oldName, newScope, newName); n > 0 {
 				sa.Params[k] = updated
 				refs += n

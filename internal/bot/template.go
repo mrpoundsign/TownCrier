@@ -269,6 +269,14 @@ func evalToken(token string, ctx TemplateContext) (string, bool) {
 			obsKey = "preview_scene"
 		case "obs.connected", "obsconnected":
 			obsKey = "connected"
+		default:
+			if strings.HasPrefix(lower, "obs.muted(") && strings.HasSuffix(trimmed, ")") {
+				inner := strings.TrimSpace(trimmed[len("obs.muted(") : len(trimmed)-1])
+				inner = strings.Trim(inner, `"'`)
+				if inner != "" {
+					obsKey = "muted:" + inner
+				}
+			}
 		}
 		if obsKey != "" {
 			if val, ok := ctx.LookupOBS(obsKey); ok {

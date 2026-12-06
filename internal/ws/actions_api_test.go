@@ -56,7 +56,22 @@ func (m *mockActionController) RunExternalPluginAction(_ context.Context, uuid, 
 func TestHTTPExternalActionsEndpoints(t *testing.T) {
 	ctrl := &mockActionController{
 		catalog: ExternalActionCatalog{
-			BotActions: []ExternalBotAction{{ID: "act-1", Name: "Announce Live", Enabled: true, QueueID: "default"}},
+			BotActions: []ExternalBotAction{{
+				ID:           "act-1",
+				Name:         "Announce Live",
+				Enabled:      true,
+				QueueID:      "default",
+				DefaultTitle: "Announce",
+				DefaultColor: "#22C55E",
+				DefaultImage: "data:image/svg+xml;base64,botdef",
+				HideTitle:    true,
+				Visual: &ExternalActionVisual{
+					Title:    "MIC",
+					Subtitle: "LIVE",
+					Color:    "#22C55E",
+					Image:    "data:image/svg+xml;base64,botlive",
+				},
+			}},
 			PluginActions: []ExternalPluginAction{{
 				PluginUUID:   "com.github.mrpoundsign.crowddj",
 				PluginName:   "CrowdDJ",
@@ -67,6 +82,13 @@ func TestHTTPExternalActionsEndpoints(t *testing.T) {
 				DefaultColor: "#06B6D4",
 				DefaultImage: "data:image/svg+xml;utf8,test",
 				HideTitle:    true,
+				SettingsSchema: []ExternalActionSettingField{{
+					Key:     "mode",
+					Label:   "Mode",
+					Type:    "select",
+					Default: "toggle",
+					Options: []ExternalActionSettingOption{{Label: "Toggle", Value: "toggle"}},
+				}},
 				Visual: &ExternalActionVisual{
 					Title:    "SKIP",
 					Subtitle: "Queue: 2",
@@ -93,9 +115,15 @@ func TestHTTPExternalActionsEndpoints(t *testing.T) {
 	var cat ExternalActionCatalog
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&cat))
 	require.Len(t, cat.BotActions, 1)
+	require.Equal(t, "#22C55E", cat.BotActions[0].DefaultColor)
+	require.True(t, cat.BotActions[0].HideTitle)
+	require.NotNil(t, cat.BotActions[0].Visual)
+	require.Equal(t, "LIVE", cat.BotActions[0].Visual.Subtitle)
 	require.Len(t, cat.PluginActions, 1)
 	require.Equal(t, "skip", cat.PluginActions[0].ActionID)
 	require.True(t, cat.PluginActions[0].HideTitle)
+	require.Len(t, cat.PluginActions[0].SettingsSchema, 1)
+	require.Equal(t, "mode", cat.PluginActions[0].SettingsSchema[0].Key)
 	require.NotNil(t, cat.PluginActions[0].Visual)
 	require.Equal(t, "Queue: 2", cat.PluginActions[0].Visual.Subtitle)
 

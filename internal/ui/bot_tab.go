@@ -2095,7 +2095,48 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		if summary, ok := formatCSharpPluginSubActionSummary(sa); ok {
 			return summary
 		}
-		return fmt.Sprintf("Plugin Action: %s — %s", v.pluginName(sa.PluginUUID), v.pluginActionName(sa.PluginUUID, sa.PluginActionID))
+		summary := fmt.Sprintf("Plugin Action: %s — %s", v.pluginName(sa.PluginUUID), v.pluginActionName(sa.PluginUUID, sa.PluginActionID))
+		var parts []string
+		for _, k := range slices.Sorted(maps.Keys(sa.Params)) {
+			if strings.HasPrefix(k, "__tc_") {
+				continue
+			}
+			if val := strings.TrimSpace(sa.Params[k]); val != "" {
+				parts = append(parts, k+"="+val)
+			}
+		}
+		if len(parts) > 0 {
+			summary += " (" + strings.Join(parts, ", ") + ")"
+		}
+		return summary
+	case "deck_visual":
+		target := "This Action"
+		if cleanID := strings.TrimSpace(sa.TargetActionID); cleanID != "" {
+			target = v.actionName(b, cleanID)
+		}
+		dv := sa.DeckVisual
+		if dv != nil && dv.Reset {
+			return fmt.Sprintf("Set Deck Visual: %s (Reset to Default)", target)
+		}
+		var detail []string
+		if dv != nil {
+			if c := strings.TrimSpace(dv.Color); c != "" {
+				detail = append(detail, c)
+			}
+			if t := strings.TrimSpace(dv.Title); t != "" {
+				detail = append(detail, fmt.Sprintf("%q", t))
+			}
+			if s := strings.TrimSpace(dv.Subtitle); s != "" {
+				detail = append(detail, "("+s+")")
+			}
+			if len(detail) == 0 && strings.TrimSpace(dv.Icon) != "" {
+				detail = append(detail, "icon="+dv.Icon)
+			}
+		}
+		if len(detail) == 0 {
+			return "Set Deck Visual: " + target
+		}
+		return fmt.Sprintf("Set Deck Visual: %s → %s", target, strings.Join(detail, " "))
 	case "streamerbot_action":
 		return "Streamer.bot Action: " + strings.TrimSpace(sa.TargetActionID)
 	case "file_io":
@@ -2328,12 +2369,22 @@ func (v *BotTabView) openActionDialog(idx int) {
 		refreshTestArgs()
 	})
 
+	deckEditor := newBotActionDefaultDeckEditor(v.window, cur.DeckVisual, BotTemplateVarsWithDeclared(cfg, &cur, v.botStore()), v.onStatus)
+	deckAcc := widget.NewAccordion(
+		widget.NewAccordionItem("Deck Button Appearance (Optional)", deckEditor.CanvasObject()),
+	)
+	if deckEditor.HasCustom() {
+		deckAcc.Open(0)
+	}
+
 	form := container.NewVScroll(container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Action Name", nameEntry),
 			widget.NewFormItem("Group", groupWidget),
 			widget.NewFormItem("Execution Queue", qSelect),
 		),
+		widget.NewSeparator(),
+		deckAcc,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Per-Action Variables (reset to default on each run of this action)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		container.NewGridWithColumns(4, varNameEntry, varKindSel, varDefEntry, addActionVarBtn),
@@ -2365,6 +2416,7 @@ func (v *BotTabView) openActionDialog(idx int) {
 		if qID, ok := qLabelToID[qSelect.Selected]; ok {
 			cur.QueueID = qID
 		}
+		deckEditor.ApplyTo(&cur)
 		cur.Variables = curVars
 		refactoredRefs := 0
 		for _, rn := range pendingActionVarRenames {
@@ -2554,7 +2606,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 
 	curAction := &cfg.Actions[actIdx]
 	botVars := BotTemplateVarsWithDeclared(cfg, curAction, v.botStore())
-	condPresets := declaredConditionPresets(cfg, curAction)
+	condPresets := declaredConditionPresetsWithStore(cfg, curAction, v.botStore())
 
 	incScopeOpts := botVarScopeOptions[:4]
 	initScope := canonicalBotVarScope(cur.Scope)
@@ -2648,6 +2700,15 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	selectedPluginUUID := strings.TrimSpace(cur.PluginUUID)
 	selectedPluginActionID := strings.TrimSpace(cur.PluginActionID)
 
+	pluginParamsEditor := newBotPluginParamsEditor(v.window, cur.Params, botVars, v.onStatus)
+	syncPluginActionParams := func() {
+		var pPtr *pluginhost.PluginStatus
+		if st, ok := pluginByUUID[selectedPluginUUID]; ok {
+			pPtr = &st
+		}
+		pluginParamsEditor.SetAction(findPluginActionDescriptor(pPtr, selectedPluginActionID))
+	}
+
 	var actLabelToID map[string]string
 	var actDescByID map[string]string
 	pluginActDescLbl := widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
@@ -2661,6 +2722,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			selectedPluginActionID = ""
 			pluginActDescLbl.SetText("")
 		}
+		syncPluginActionParams()
 	})
 	pluginActSelect.PlaceHolder = "Select an action..."
 
@@ -2679,6 +2741,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			selectedPluginActionID = ""
 			pluginActDescLbl.SetText("Selected plugin exports no actions.")
 			pluginActSelect.Refresh()
+			syncPluginActionParams()
 			return
 		}
 		pluginActSelect.Enable()
@@ -2688,6 +2751,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			pluginActSelect.SetSelected(actLabels[0])
 		}
 		pluginActSelect.Refresh()
+		syncPluginActionParams()
 	}
 
 	pluginSelect := widget.NewSelect(pluginLabels, func(sel string) {
@@ -2705,6 +2769,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	if len(pluginLabels) == 0 {
 		pluginSelect.Disable()
 		pluginActSelect.Disable()
+		pluginParamsEditor.SetAction(nil)
 	} else {
 		if lbl, ok := pluginUUIDToLabel[selectedPluginUUID]; ok {
 			pluginSelect.SetSelected(lbl)
@@ -2782,6 +2847,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	condEditor := newBotConditionEditor(v.window, v.obsClient(), cur, targetActLabels, targetMap, targetRevMap, botVars, condPresets, v.onStatus)
 	condEditor.SetTypedChoices(listCondPresets, numericCondPresets, listBotVars, numericBotVars)
 	forEachEditor := newBotForEachEditor(v.window, cfg, curAction, cur, targetActLabels, targetMap, targetRevMap, listBotVars, v.onStatus)
+	deckVisualEditor := newBotDeckVisualEditor(v.window, cur, targetActLabels, targetMap, targetRevMap, botVars, v.onStatus)
 
 	detailsBox := container.NewVBox()
 	rebuildDetails := func(selectedLabel string) {
@@ -2846,11 +2912,22 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 				widget.NewFormItem("", vsHintLbl),
 			)
 		case "plugin_action":
-			items = append(items,
-				widget.NewFormItem("Plugin", pluginSelect),
-				widget.NewFormItem("Action", pluginActSelect),
-				widget.NewFormItem("", pluginActDescLbl),
-			)
+			detailsBox.Objects = []fyne.CanvasObject{
+				container.NewVBox(
+					widget.NewForm(
+						widget.NewFormItem("Plugin", pluginSelect),
+						widget.NewFormItem("Action", pluginActSelect),
+						widget.NewFormItem("", pluginActDescLbl),
+					),
+					pluginParamsEditor.CanvasObject(),
+				),
+			}
+			detailsBox.Refresh()
+			return
+		case "deck_visual":
+			detailsBox.Objects = []fyne.CanvasObject{deckVisualEditor.CanvasObject()}
+			detailsBox.Refresh()
+			return
 		case "streamerbot_action":
 			if sbRemoteSelect != nil {
 				items = append(items, widget.NewFormItem("Connected Actions", sbRemoteSelect))
@@ -2947,6 +3024,9 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		case "plugin_action":
 			cur.PluginUUID = selectedPluginUUID
 			cur.PluginActionID = selectedPluginActionID
+			cur.Params = pluginParamsEditor.Params()
+		case "deck_visual":
+			deckVisualEditor.ApplyTo(&cur)
 		case "streamerbot_action":
 			cur.Params = parseKeyValueLines(sbParamsEntry.Text)
 		case "obs":
@@ -3021,13 +3101,19 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		} else {
 			cur.SaveVar = strings.TrimSpace(httpSaveVarEntry.Text)
 		}
-		if cur.Kind == "streamerbot_action" {
+		switch cur.Kind {
+		case "streamerbot_action":
 			cur.TargetActionID = strings.TrimSpace(sbTargetEntry.Text)
-		} else {
+		case "deck_visual":
+			cur.Params = nil
+		default:
 			cur.TargetActionID = targetMap[targetActSelect.Selected]
 			if cur.Kind != "plugin_action" {
 				cur.Params = nil
 			}
+		}
+		if cur.Kind != "deck_visual" {
+			cur.DeckVisual = nil
 		}
 		if cur.Kind == "foreach" {
 			forEachEditor.ApplyTo(&cur)

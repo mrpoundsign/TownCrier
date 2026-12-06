@@ -128,6 +128,18 @@ type BotQueueDef struct {
 	MaxPending int    `json:"max_pending,omitempty"`
 }
 
+// BotDeckVisualDef configures default or dynamically updated external deck tile appearance
+// (PoundControl, Elgato Stream Deck, and companion surfaces) for a Bot Action.
+type BotDeckVisualDef struct {
+	Title           string `json:"title,omitempty"`
+	Subtitle        string `json:"subtitle,omitempty"`
+	Color           string `json:"color,omitempty"`            // Accent hex color (e.g. "#22C55E", "#EF4444", "#38BDF8")
+	BackgroundColor string `json:"background_color,omitempty"` // Tile background hex (default "#0F172A")
+	Icon            string `json:"icon,omitempty"`             // Preset key: "towncrier", "bolt", "mic", "mic_off", "volume", "volume_off", "eye", "eye_off", "broadcast", "record", "alert", "check", "play", "pause"
+	State           int    `json:"state,omitempty"`            // 0 = normal, 1 = active/alert
+	Reset           bool   `json:"reset,omitempty"`            // For deck_visual sub-action: clear dynamic override back to default
+}
+
 // BotActionDef defines a named ordered workflow of sub-actions executed in a queue.
 type BotActionDef struct {
 	ID         string            `json:"id"`
@@ -135,6 +147,7 @@ type BotActionDef struct {
 	Group      string            `json:"group,omitempty"`
 	Enabled    bool              `json:"enabled"`
 	QueueID    string            `json:"queue_id,omitempty"` // empty -> "default"
+	DeckVisual *BotDeckVisualDef `json:"deck_visual,omitempty"`
 	Variables  []BotVariableDef  `json:"variables,omitempty"`
 	TestArgs   map[string]string `json:"test_args,omitempty"`
 	SubActions []BotSubActionDef `json:"sub_actions,omitempty"`
@@ -162,6 +175,7 @@ type BotActionDef struct {
 //   - "file_io": operation ("read_random_line"|"read_line"|"read_lines"|"write_line"|"append_line"), file_path, value, text, save_var
 //   - "bot_control": operation ("set_action_enabled"|"set_command_enabled"|"set_timer_enabled"|"set_action_group_enabled"|"add_user_to_group"|"remove_user_from_group"|"clear_group"|"pause_queue"|"resume_queue"|"pause_all_queues"|"resume_all_queues"), target, mode, platform, key
 //   - "random_group": sub_actions (child sub-actions with optional weight)
+//   - "deck_visual": target_action_id, deck_visual (title, subtitle, color, background_color, icon, state, reset)
 //   - "comment": operation (""|"log"), text
 type BotSubActionDef struct {
 	ID      string `json:"id"`
@@ -227,12 +241,13 @@ type BotSubActionDef struct {
 	Body    string            `json:"body,omitempty"`
 	SaveVar string            `json:"save_var,omitempty"`
 
-	// Overlay & Plugins
+	// Overlay & Plugins & Deck Visuals
 	PluginUUID     string            `json:"plugin_uuid,omitempty"`
 	PluginActionID string            `json:"plugin_action_id,omitempty"`
 	EventName      string            `json:"event_name,omitempty"`
 	Payload        string            `json:"payload,omitempty"`
 	Params         map[string]string `json:"params,omitempty"`
+	DeckVisual     *BotDeckVisualDef `json:"deck_visual,omitempty"`
 
 	// OBS Studio WebSocket v5
 	OBSOperation   string           `json:"obs_operation,omitempty"` // "set_scene", "previous_scene", "set_source_visible", "set_filter_enabled", "zoom_source", "set_transform", "reset_transform", "set_mute", "set_volume", "set_text", "media_action", "refresh_browser", "set_transition", "studio_mode", "toggle_record", "toggle_stream", "save_replay", "custom_request"
@@ -636,6 +651,14 @@ func cloneFloat64Ptr(p *float64) *float64 {
 	return &v
 }
 
+func cloneDeckVisual(v *BotDeckVisualDef) *BotDeckVisualDef {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
 func cloneOBSTransform(t *BotOBSTransform) *BotOBSTransform {
 	if t == nil {
 		return nil
@@ -673,6 +696,7 @@ func cloneSubActions(src []BotSubActionDef) []BotSubActionDef {
 		out[i].CaseInsensitive = cloneBoolPtr(s.CaseInsensitive)
 		out[i].Platforms = slices.Clone(s.Platforms)
 		out[i].ChannelTags = slices.Clone(s.ChannelTags)
+		out[i].DeckVisual = cloneDeckVisual(s.DeckVisual)
 		out[i].OBSTransform = cloneOBSTransform(s.OBSTransform)
 		out[i].ThenSubActions = cloneSubActions(s.ThenSubActions)
 		out[i].ElseSubActions = cloneSubActions(s.ElseSubActions)
@@ -706,6 +730,7 @@ func cloneBotAutomationConfig(b BotAutomationConfig) BotAutomationConfig {
 		out.Actions = make([]BotActionDef, len(b.Actions))
 		for i, a := range b.Actions {
 			out.Actions[i] = a
+			out.Actions[i].DeckVisual = cloneDeckVisual(a.DeckVisual)
 			out.Actions[i].Variables = slices.Clone(a.Variables)
 			out.Actions[i].TestArgs = maps.Clone(a.TestArgs)
 			out.Actions[i].SubActions = cloneSubActions(a.SubActions)

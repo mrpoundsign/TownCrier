@@ -24,6 +24,7 @@ import (
 	"golang.org/x/net/websocket"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -3349,4 +3350,175 @@ func TestBotPlatformActionEditorMultiPlatformAndScopeWarning(t *testing.T) {
 	require.Equal(t, "kick", kickAdOut.Platform)
 	require.Equal(t, "ad_break", kickAdOut.Operation)
 	require.Equal(t, 90, kickAdOut.DurationSeconds)
+}
+
+func TestBotDeckVisualAndPluginParamsEditors(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Deck Visual & Plugin Params Test")
+	defer win.Close()
+
+	require.True(t, isBooleanConditionToken("%obs.muted(Mic/Aux)%"))
+	require.True(t, isBooleanConditionToken("%OBS.MUTED(Audio)%"))
+
+	// 1. botActionDefaultDeckEditor leaves DeckVisual nil at default and saves overrides when customized.
+	var defEd *botActionDefaultDeckEditor
+	fyne.DoAndWait(func() {
+		defEd = newBotActionDefaultDeckEditor(win, nil, nil, nil)
+	})
+	require.False(t, defEd.HasCustom())
+	act := config.BotActionDef{ID: "act-mic", Name: "Unified Mic"}
+	defEd.ApplyTo(&act)
+	require.Nil(t, act.DeckVisual)
+
+	fyne.DoAndWait(func() {
+		defEd.titleEntry.SetText("MIC")
+		defEd.subtitleEntry.SetText("LIVE")
+		defEd.iconSelect.SetSelected(botOptionLabel(botDeckIconOptions, "mic"))
+		defEd.colorEntry.SetText("#22C55E")
+		defEd.bgEntry.SetText("#111827")
+	})
+	defEd.ApplyTo(&act)
+	require.NotNil(t, act.DeckVisual)
+	require.Equal(t, "MIC", act.DeckVisual.Title)
+	require.Equal(t, "LIVE", act.DeckVisual.Subtitle)
+	require.Equal(t, "mic", act.DeckVisual.Icon)
+	require.Equal(t, "#22C55E", act.DeckVisual.Color)
+	require.Equal(t, "#111827", act.DeckVisual.BackgroundColor)
+
+	// 2. botDeckVisualEditor persists custom visual fields and reset mode.
+	var dvEd *botDeckVisualEditor
+	fyne.DoAndWait(func() {
+		dvEd = newBotDeckVisualEditor(
+			win,
+			config.BotSubActionDef{Kind: "deck_visual"},
+			[]string{"Unified Mic"},
+			map[string]string{"Unified Mic": "act-mic"},
+			map[string]string{"act-mic": "Unified Mic"},
+			nil,
+			nil,
+		)
+		dvEd.targetSelect.SetSelected("Unified Mic")
+		dvEd.titleEntry.SetText("MIC")
+		dvEd.subtitleEntry.SetText("MUTED")
+		dvEd.colorEntry.SetText("#EF4444")
+		dvEd.iconSelect.SetSelected(botOptionLabel(dvEd.iconOpts, "mic_off"))
+		dvEd.stateSelect.SetSelected(deckVisualStateActiveLabel)
+	})
+	var dvOut config.BotSubActionDef
+	dvOut.Kind = "deck_visual"
+	dvEd.ApplyTo(&dvOut)
+	require.Equal(t, "act-mic", dvOut.TargetActionID)
+	require.NotNil(t, dvOut.DeckVisual)
+	require.Equal(t, "#EF4444", dvOut.DeckVisual.Color)
+	require.Equal(t, "mic_off", dvOut.DeckVisual.Icon)
+	require.Equal(t, 1, dvOut.DeckVisual.State)
+
+	fyne.DoAndWait(func() {
+		dvEd.resetChk.SetChecked(true)
+	})
+	dvEd.ApplyTo(&dvOut)
+	require.True(t, dvOut.DeckVisual.Reset)
+
+	// 3. botPluginParamsEditor renders ParamsSchema, supports fallback when nil, and preserves __tc_*.
+	schema := &pluginv1.ActionDescriptor{
+		Id:   "set_mic_mute",
+		Name: "Set Mic Mute",
+		ParamsSchema: []*pluginv1.SettingField{
+			{
+				Key:          "mode",
+				Label:        "Mode",
+				Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_SELECT,
+				DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_StringVal{StringVal: "toggle"}},
+				Options: []*pluginv1.SelectOption{
+					{Label: "Toggle", Value: "toggle"},
+					{Label: "Unmute", Value: "unmute"},
+				},
+			},
+			{
+				Key:   "persist",
+				Label: "Persist",
+				Type:  pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL,
+			},
+			{
+				Key:   "note",
+				Label: "Note",
+				Type:  pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT,
+			},
+			{
+				Key:   "ignored_info",
+				Label: "Info",
+				Type:  pluginv1.SettingFieldType_SETTING_FIELD_TYPE_INFO,
+			},
+		},
+	}
+
+	var pEd *botPluginParamsEditor
+	fyne.DoAndWait(func() {
+		pEd = newBotPluginParamsEditor(win, map[string]string{
+			"__tc_csharp_inline": "1",
+			"mode":               "unmute",
+			"note":               "%user%",
+		}, nil, nil)
+		pEd.SetAction(schema)
+	})
+	params := pEd.Params()
+	require.Equal(t, "1", params["__tc_csharp_inline"])
+	require.Equal(t, "unmute", params["mode"])
+	require.Equal(t, "false", params["persist"])
+	require.Equal(t, "%user%", params["note"])
+	require.NotContains(t, params, "ignored_info")
+
+	// Switching to nil (offline plugin) retains fallback key=value lines and __tc_* keys.
+	fyne.DoAndWait(func() {
+		pEd.SetAction(nil)
+	})
+	require.NotNil(t, pEd.fallbackEntry)
+	offParams := pEd.Params()
+	require.Equal(t, "1", offParams["__tc_csharp_inline"])
+	require.Equal(t, "unmute", offParams["mode"])
+
+	// 4. summarizeSubAction formats deck_visual and plugin_action params concisely.
+	view := NewBotTabView(win, nil, nil)
+	bCfg := config.BotAutomationConfig{Actions: []config.BotActionDef{act}}
+	require.Equal(t, "Set Deck Visual: Unified Mic (Reset to Default)", view.summarizeSubAction(bCfg, dvOut))
+	sumPA := view.summarizeSubAction(bCfg, config.BotSubActionDef{
+		Kind:           "plugin_action",
+		PluginUUID:     "goxlr",
+		PluginActionID: "set_mic_mute",
+		Params:         map[string]string{"__tc_internal": "x", "mode": "unmute"},
+	})
+	require.Contains(t, sumPA, "(mode=unmute)")
+	require.NotContains(t, sumPA, "__tc_internal")
+
+	// 5. Runtime store bool vars appear in condition presets and auto-suggest true/false RHS options.
+	store, err := bot.OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+	require.NoError(t, store.SetGlobalVar("goxlr.mic_muted", "bool", "true", false))
+	require.NoError(t, store.SetGlobalVar("runtime_flag", "bool", "false", true))
+
+	rtBotCfg := config.BotAutomationConfig{}
+	rtBotVars := BotTemplateVarsWithDeclared(rtBotCfg, nil, store)
+	rtPresets := declaredConditionPresetsWithStore(rtBotCfg, nil, store)
+	require.True(t, slices.ContainsFunc(rtPresets, func(o botOption) bool {
+		return o.Key == "%global.goxlr.mic_muted%"
+	}))
+	require.True(t, slices.ContainsFunc(rtPresets, func(o botOption) bool {
+		return o.Key == "%session.runtime_flag%"
+	}))
+
+	var condEd *botConditionEditor
+	fyne.DoAndWait(func() {
+		condEd = newBotConditionEditor(win, nil, config.BotSubActionDef{
+			Kind:     "if_else",
+			LHS:      "%global.goxlr.mic_muted%",
+			Operator: "eq",
+		}, nil, nil, nil, rtBotVars, rtPresets, nil)
+	})
+	defer condEd.Close()
+	require.True(t, condEd.isBooleanLHS("%global.goxlr.mic_muted%"))
+	require.Equal(t, "Choose true/false or enter a %value%.", condEd.rhsHintLbl.Text)
 }

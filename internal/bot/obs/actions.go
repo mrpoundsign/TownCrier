@@ -76,12 +76,14 @@ type clientState struct {
 	transitions          []string
 	sceneItems           map[string][]SceneItemInfo
 	zoomBaselines        map[string]SceneItemTransform
+	inputMuted           map[string]bool
 }
 
 func newClientState() clientState {
 	return clientState{
 		sceneItems:    make(map[string][]SceneItemInfo),
 		zoomBaselines: make(map[string]SceneItemTransform),
+		inputMuted:    make(map[string]bool),
 	}
 }
 
@@ -92,8 +94,54 @@ func (c *Client) hydrateDiscovery() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, _ = c.ListScenes(ctx, true)
-	_, _ = c.ListInputs(ctx, true)
+	inputs, err := c.ListInputs(ctx, true)
+	if err == nil {
+		for _, inp := range inputs {
+			if ctx.Err() != nil || !c.IsConnected() {
+				break
+			}
+			_, _ = c.GetInputMute(ctx, inp.Name)
+		}
+	}
 	_, _ = c.ListTransitions(ctx, true)
+	if c.IsConnected() && c.onEvent != nil {
+		cb := c.onEvent
+		cb(Event{
+			Type: "Connected",
+			Data: map[string]any{"address": c.Status().Address},
+		})
+	}
+}
+
+func (c *Client) setCachedInputMute(inputName string, muted bool) {
+	input := strings.TrimSpace(inputName)
+	if input == "" {
+		return
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.state.inputMuted == nil {
+		c.state.inputMuted = make(map[string]bool)
+	}
+	for k := range c.state.inputMuted {
+		if strings.EqualFold(k, input) {
+			c.state.inputMuted[k] = muted
+			return
+		}
+	}
+	c.state.inputMuted[input] = muted
+}
+
+func (c *Client) deleteCachedInputMuteLocked(inputName string) {
+	input := strings.TrimSpace(inputName)
+	if input == "" || len(c.state.inputMuted) == 0 {
+		return
+	}
+	for k := range c.state.inputMuted {
+		if strings.EqualFold(k, input) {
+			delete(c.state.inputMuted, k)
+		}
+	}
 }
 
 func (c *Client) applyEventState(ev Event) {
@@ -121,8 +169,42 @@ func (c *Client) applyEventState(ev Event) {
 		if scene := strings.TrimSpace(stringMapVal(ev.Data, "sceneName")); scene != "" {
 			delete(c.state.sceneItems, scene)
 		}
-	case "InputCreated", "InputRemoved", "InputNameChanged":
+	case "InputMuteStateChanged":
+		if input := strings.TrimSpace(stringMapVal(ev.Data, "inputName")); input != "" {
+			if c.state.inputMuted == nil {
+				c.state.inputMuted = make(map[string]bool)
+			}
+			muted := boolMapVal(ev.Data, "inputMuted", false)
+			updated := false
+			for k := range c.state.inputMuted {
+				if strings.EqualFold(k, input) {
+					c.state.inputMuted[k] = muted
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				c.state.inputMuted[input] = muted
+			}
+		}
+	case "InputCreated":
 		c.state.inputs = nil
+	case "InputRemoved":
+		c.state.inputs = nil
+		c.deleteCachedInputMuteLocked(stringMapVal(ev.Data, "inputName"))
+	case "InputNameChanged":
+		c.state.inputs = nil
+		oldName := strings.TrimSpace(stringMapVal(ev.Data, "oldInputName"))
+		newName := strings.TrimSpace(stringMapVal(ev.Data, "inputName"))
+		if oldName != "" && newName != "" {
+			for k, muted := range c.state.inputMuted {
+				if strings.EqualFold(k, oldName) {
+					delete(c.state.inputMuted, k)
+					c.state.inputMuted[newName] = muted
+					break
+				}
+			}
+		}
 	}
 }
 
@@ -721,6 +803,35 @@ func (c *Client) ResetSceneItemTransform(ctx context.Context, sceneName, sourceN
 	return err
 }
 
+// ResolveInputMute returns the cached mute state for inputName, or queries OBS if connected and uncached.
+func (c *Client) ResolveInputMute(ctx context.Context, inputName string) (muted bool, ok bool) {
+	input := strings.TrimSpace(inputName)
+	if input == "" {
+		return false, false
+	}
+	c.stateMu.RLock()
+	if val, exists := c.state.inputMuted[input]; exists {
+		c.stateMu.RUnlock()
+		return val, true
+	}
+	for k, val := range c.state.inputMuted {
+		if strings.EqualFold(k, input) {
+			c.stateMu.RUnlock()
+			return val, true
+		}
+	}
+	c.stateMu.RUnlock()
+
+	if !c.IsConnected() {
+		return false, false
+	}
+	val, err := c.GetInputMute(ctx, input)
+	if err != nil {
+		return false, false
+	}
+	return val, true
+}
+
 // GetInputMute queries the current mute state of an OBS audio input source.
 func (c *Client) GetInputMute(ctx context.Context, inputName string) (bool, error) {
 	input := strings.TrimSpace(inputName)
@@ -731,15 +842,24 @@ func (c *Client) GetInputMute(ctx context.Context, inputName string) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	return boolMapVal(resp, "inputMuted", false), nil
+	muted := boolMapVal(resp, "inputMuted", false)
+	c.setCachedInputMute(input, muted)
+	return muted, nil
 }
 
 // SetInputMute sets mute state on an OBS audio input source.
 func (c *Client) SetInputMute(ctx context.Context, inputName string, muted bool) error {
+	input := strings.TrimSpace(inputName)
+	if input == "" {
+		return errors.New("inputName is required")
+	}
 	_, err := c.Call(ctx, "SetInputMute", map[string]any{
-		"inputName":  inputName,
+		"inputName":  input,
 		"inputMuted": muted,
 	})
+	if err == nil {
+		c.setCachedInputMute(input, muted)
+	}
 	return err
 }
 
@@ -755,7 +875,12 @@ func (c *Client) SetInputMuteMode(ctx context.Context, inputName, mode string) e
 	case "unmute", "false":
 		return c.SetInputMute(ctx, input, false)
 	default:
-		_, err := c.Call(ctx, "ToggleInputMute", map[string]any{"inputName": input})
+		resp, err := c.Call(ctx, "ToggleInputMute", map[string]any{"inputName": input})
+		if err == nil {
+			if m, hasMuted := resp["inputMuted"].(bool); hasMuted {
+				c.setCachedInputMute(input, m)
+			}
+		}
 		return err
 	}
 }

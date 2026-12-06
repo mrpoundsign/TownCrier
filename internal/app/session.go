@@ -4193,12 +4193,33 @@ func (s *Session) ListExternalActions() ws.ExternalActionCatalog {
 		PluginActions: make([]ws.ExternalPluginAction, 0),
 	}
 	for _, a := range cfg.Bot.Actions {
-		cat.BotActions = append(cat.BotActions, ws.ExternalBotAction{
-			ID:      a.ID,
-			Name:    a.Name,
-			Enabled: a.Enabled,
-			QueueID: a.QueueID,
-		})
+		defVis := bot.DefaultBotActionVisual(a)
+		extBot := ws.ExternalBotAction{
+			ID:           a.ID,
+			Name:         a.Name,
+			Enabled:      a.Enabled,
+			QueueID:      a.QueueID,
+			DefaultTitle: defVis.Title,
+			DefaultColor: defVis.Color,
+			DefaultImage: defVis.Image,
+			HideTitle:    true,
+		}
+		if s.botEngine != nil {
+			if live, ok := s.botEngine.ActionVisual(a.ID); ok {
+				extBot.Visual = &ws.ExternalActionVisual{
+					Title:           live.Title,
+					Subtitle:        live.Subtitle,
+					Color:           live.Color,
+					BackgroundColor: live.BackgroundColor,
+					Image:           live.Image,
+					State:           live.State,
+					HasProgress:     live.HasProgress,
+					ProgressPercent: live.ProgressPercent,
+					FeedbackValue:   live.FeedbackValue,
+				}
+			}
+		}
+		cat.BotActions = append(cat.BotActions, extBot)
 	}
 	if s.pluginMgr != nil {
 		for _, p := range s.pluginMgr.Plugins() {
@@ -4210,16 +4231,17 @@ func (s *Session) ListExternalActions() ws.ExternalActionCatalog {
 					continue
 				}
 				ext := ws.ExternalPluginAction{
-					PluginUUID:   p.UUID,
-					PluginName:   p.Name,
-					ActionID:     ad.GetId(),
-					ActionName:   ad.GetName(),
-					Description:  ad.GetDescription(),
-					Controllers:  slices.Clone(ad.GetControllers()),
-					DefaultTitle: ad.GetDefaultTitle(),
-					DefaultColor: ad.GetDefaultColor(),
-					DefaultImage: ad.GetDefaultImage(),
-					HideTitle:    ad.GetHideTitle(),
+					PluginUUID:     p.UUID,
+					PluginName:     p.Name,
+					ActionID:       ad.GetId(),
+					ActionName:     ad.GetName(),
+					Description:    ad.GetDescription(),
+					Controllers:    slices.Clone(ad.GetControllers()),
+					DefaultTitle:   ad.GetDefaultTitle(),
+					DefaultColor:   ad.GetDefaultColor(),
+					DefaultImage:   ad.GetDefaultImage(),
+					HideTitle:      ad.GetHideTitle(),
+					SettingsSchema: convertPluginParamsSchema(ad.GetParamsSchema()),
 				}
 				if av := p.ActionVisuals[ad.GetId()]; av != nil {
 					ext.Visual = &ws.ExternalActionVisual{
@@ -4239,6 +4261,81 @@ func (s *Session) ListExternalActions() ws.ExternalActionCatalog {
 		}
 	}
 	return cat
+}
+
+func convertPluginParamsSchema(fields []*pluginv1.SettingField) []ws.ExternalActionSettingField {
+	if len(fields) == 0 {
+		return nil
+	}
+	out := make([]ws.ExternalActionSettingField, 0, len(fields))
+	for _, sf := range fields {
+		if sf == nil || strings.TrimSpace(sf.GetKey()) == "" {
+			continue
+		}
+		var fieldType string
+		switch sf.GetType() {
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_SELECT:
+			fieldType = "select"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER:
+			fieldType = "number"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL:
+			fieldType = "bool"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_MULTILINE:
+			fieldType = "multiline"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_COLOR:
+			fieldType = "color"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE:
+			fieldType = "file"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_PASSWORD:
+			fieldType = "password"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_INFO,
+			pluginv1.SettingFieldType_SETTING_FIELD_TYPE_LINK,
+			pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BUTTON:
+			continue
+		default:
+			fieldType = "text"
+		}
+		var defVal any
+		if dv := sf.GetDefaultValue(); dv != nil {
+			switch k := dv.Kind.(type) {
+			case *pluginv1.SettingValue_StringVal:
+				defVal = k.StringVal
+			case *pluginv1.SettingValue_NumberVal:
+				defVal = k.NumberVal
+			case *pluginv1.SettingValue_BoolVal:
+				defVal = k.BoolVal
+			}
+		}
+		var opts []ws.ExternalActionSettingOption
+		if rawOpts := sf.GetOptions(); len(rawOpts) > 0 {
+			opts = make([]ws.ExternalActionSettingOption, 0, len(rawOpts))
+			for _, o := range rawOpts {
+				if o == nil {
+					continue
+				}
+				opts = append(opts, ws.ExternalActionSettingOption{
+					Label: o.GetLabel(),
+					Value: o.GetValue(),
+				})
+			}
+		}
+		out = append(out, ws.ExternalActionSettingField{
+			Key:            sf.GetKey(),
+			Label:          sf.GetLabel(),
+			Type:           fieldType,
+			Section:        sf.GetSection(),
+			Default:        defVal,
+			Placeholder:    sf.GetPlaceholder(),
+			Help:           sf.GetHelp(),
+			Options:        opts,
+			FileExtensions: slices.Clone(sf.GetFileExtensions()),
+			Required:       sf.GetRequired(),
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // RunExternalBotAction implements ws.ActionProvider, dispatching a configured Bot Automation action.

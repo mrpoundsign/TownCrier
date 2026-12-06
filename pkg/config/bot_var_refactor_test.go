@@ -189,3 +189,60 @@ func TestRefactorActionVariableUsages(t *testing.T) {
 	require.Equal(t, "%action.greeting%", act.SubActions[1].LHS)
 	require.Equal(t, "a=%action.greeting% l=%local.greeting% g=%global.tmp%", act.SubActions[1].ThenSubActions[0].Text)
 }
+
+func TestRefactorBotVariableUsages_DeckVisualAndPreserveInternalParams(t *testing.T) {
+	cfg := BotAutomationConfig{
+		Actions: []BotActionDef{
+			{
+				ID:      "act-mic",
+				Name:    "Toggle Mic",
+				Enabled: true,
+				DeckVisual: &BotDeckVisualDef{
+					Title:    "MIC",
+					Subtitle: "LIVE",
+					Color:    "#22C55E",
+					Icon:     "mic",
+				},
+				SubActions: []BotSubActionDef{
+					{
+						ID:             "sa-1",
+						Kind:           "deck_visual",
+						Enabled:        true,
+						TargetActionID: "act-mic",
+						DeckVisual: &BotDeckVisualDef{
+							Title:           "%session.micTitle%",
+							Subtitle:        "STATE:%session.micTitle%",
+							Color:           "%session.micColor%",
+							BackgroundColor: "%session.micBg%",
+						},
+					},
+					{
+						ID:             "sa-2",
+						Kind:           "plugin_action",
+						Enabled:        true,
+						PluginUUID:     "p1",
+						PluginActionID: "a1",
+						Params: map[string]string{
+							"__tc_script_ref": "%session.micTitle%",
+							"mode":            "%session.micTitle%",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	cloned := cloneBotAutomationConfig(cfg)
+	cloned.Actions[0].DeckVisual.Color = "#EF4444"
+	require.Equal(t, "#22C55E", cfg.Actions[0].DeckVisual.Color)
+
+	stats := RefactorBotVariableUsages(&cfg, "session", "micTitle", "global", "micLabel", "string")
+	require.Equal(t, 1, stats.ActionsUpdated)
+	require.Equal(t, 3, stats.ReferencesUpdated)
+	dv := cfg.Actions[0].SubActions[0].DeckVisual
+	require.Equal(t, "%global.micLabel%", dv.Title)
+	require.Equal(t, "STATE:%global.micLabel%", dv.Subtitle)
+	require.Equal(t, "%session.micColor%", dv.Color)
+	require.Equal(t, "%session.micTitle%", cfg.Actions[0].SubActions[1].Params["__tc_script_ref"])
+	require.Equal(t, "%global.micLabel%", cfg.Actions[0].SubActions[1].Params["mode"])
+}

@@ -69,6 +69,7 @@ var botSubActionKindOptions = []botOption{
 	{Key: "random_group", Label: "Random Sub-Action Group"},
 	{Key: "file_io", Label: "File I/O (Read / Write)"},
 	{Key: "bot_control", Label: "Bot Control (State / Groups / Queues)"},
+	{Key: "deck_visual", Label: "Set Deck Button Visual"},
 	{Key: "comment", Label: "Comment / Log"},
 	{Key: "break", Label: "Stop Action (Break)"},
 }
@@ -171,6 +172,7 @@ var botOBSEventPresetOptions = []botOption{
 	{Key: "CurrentPreviewSceneChanged", Label: "Preview Scene Changed (CurrentPreviewSceneChanged)"},
 	{Key: "StreamStateChanged", Label: "Stream Started / Stopped (StreamStateChanged)"},
 	{Key: "RecordStateChanged", Label: "Recording Started / Stopped (RecordStateChanged)"},
+	{Key: "Connected", Label: "OBS Connected (Connected)"},
 	{Key: "custom", Label: "Custom OBS Event Type..."},
 }
 
@@ -251,6 +253,7 @@ var botConditionLHSPresetOptions = []botOption{
 	{Key: "%obs.previousScene%", Label: "Previous OBS Scene (%obs.previousScene%)"},
 	{Key: "%obs.previewScene%", Label: "Preview OBS Scene (%obs.previewScene%)"},
 	{Key: "%obs.connected%", Label: "OBS Connected (%obs.connected%)"},
+	{Key: "%obs.muted(Mic/Aux)%", Label: "OBS Input Muted (%obs.muted(Input)%)"},
 	{Key: "%cc.paused%", Label: "Voice Subtitles Paused (%cc.paused%)"},
 	{Key: "%lookupExists%", Label: "Lookup User Exists (%lookupExists%)"},
 	{Key: "%user%", Label: "Triggering User (%user%)"},
@@ -517,4 +520,31 @@ func formatCSharpPluginSubActionSummary(sa config.BotSubActionDef) (string, bool
 	default:
 		return "", false
 	}
+}
+
+var botDeckIconOptions = []botOption{
+	{Key: "towncrier", Label: "TownCrier Logo (Default)"},
+	{Key: "mic", Label: "Microphone"},
+	{Key: "mic_off", Label: "Microphone Muted"},
+	{Key: "volume", Label: "Speaker / Volume"},
+	{Key: "volume_off", Label: "Speaker Muted"},
+	{Key: "eye", Label: "Eye (Visible)"},
+	{Key: "eye_off", Label: "Eye Off (Hidden)"},
+	{Key: "broadcast", Label: "Broadcast / Live"},
+	{Key: "record", Label: "Record"},
+	{Key: "alert", Label: "Alert / Warning"},
+	{Key: "check", Label: "Checkmark"},
+	{Key: "play", Label: "Play"},
+	{Key: "pause", Label: "Pause"},
+	{Key: "bolt", Label: "Lightning Bolt"},
+}
+
+var botDeckColorPresets = []botOption{
+	{Key: "#38BDF8", Label: "Electric Sky (#38BDF8)"},
+	{Key: "#22C55E", Label: "Live Green (#22C55E)"},
+	{Key: "#EF4444", Label: "Muted Red (#EF4444)"},
+	{Key: "#F59E0B", Label: "Warning Amber (#F59E0B)"},
+	{Key: "#A855F7", Label: "Accent Purple (#A855F7)"},
+	{Key: "#64748B", Label: "Muted Slate (#64748B)"},
+	{Key: "custom", Label: "Custom Hex / %variable%..."},
 }

@@ -359,7 +359,7 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 			})
 		}()
 
-	case isBooleanConditionToken(lhs):
+	case e.isBooleanLHS(lhs):
 		e.rhsRefreshBtn.Hide()
 		e.rhsEntry.SetOptions([]string{"true", "false"})
 		e.rhsHintLbl.SetText("Choose true/false or enter a %value%.")
@@ -460,16 +460,24 @@ func matchLHSPresetLabel(presets []botOption, val string) (string, bool) {
 }
 
 func declaredConditionPresets(botCfg config.BotAutomationConfig, action *config.BotActionDef) []botOption {
+	return declaredConditionPresetsWithStore(botCfg, action, nil)
+}
+
+func declaredConditionPresetsWithStore(botCfg config.BotAutomationConfig, action *config.BotActionDef, store *bot.Store) []botOption {
 	var out []botOption
+	seenGlobal := make(map[string]struct{})
+	seenSession := make(map[string]struct{})
 	for _, dv := range botCfg.Variables {
 		name := strings.TrimSpace(dv.Name)
 		if name == "" {
 			continue
 		}
 		if strings.EqualFold(dv.Scope, "session") {
+			seenSession[strings.ToLower(name)] = struct{}{}
 			tok := "%session." + name + "%"
 			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("Session: %s (%s)", name, tok)})
 		} else {
+			seenGlobal[strings.ToLower(name)] = struct{}{}
 			tok := "%global." + name + "%"
 			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("Global: %s (%s)", name, tok)})
 		}
@@ -482,6 +490,30 @@ func declaredConditionPresets(botCfg config.BotAutomationConfig, action *config.
 			}
 			tok := "%action." + name + "%"
 			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("Action: %s (%s)", name, tok)})
+		}
+	}
+	if store != nil {
+		for _, ve := range store.ListGlobalVars(false) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, dup := seenGlobal[strings.ToLower(name)]; dup {
+				continue
+			}
+			tok := "%global." + name + "%"
+			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("Global: %s (%s)", name, tok)})
+		}
+		for _, ve := range store.ListGlobalVars(true) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, dup := seenSession[strings.ToLower(name)]; dup {
+				continue
+			}
+			tok := "%session." + name + "%"
+			out = append(out, botOption{Key: tok, Label: fmt.Sprintf("Session: %s (%s)", name, tok)})
 		}
 	}
 	return out
@@ -712,8 +744,29 @@ func isOBSSceneToken(lhs string) bool {
 	}
 }
 
+func (e *botConditionEditor) isBooleanLHS(lhs string) bool {
+	if isBooleanConditionToken(lhs) {
+		return true
+	}
+	trimmed := strings.TrimSpace(lhs)
+	if trimmed == "" {
+		return false
+	}
+	for _, tv := range e.botVars {
+		if strings.EqualFold(strings.TrimSpace(tv.Var), trimmed) &&
+			strings.Contains(strings.ToLower(tv.Desc), "(bool)") {
+			return true
+		}
+	}
+	return false
+}
+
 func isBooleanConditionToken(lhs string) bool {
-	switch strings.ToLower(strings.TrimSpace(lhs)) {
+	trimmed := strings.ToLower(strings.TrimSpace(lhs))
+	if strings.HasPrefix(trimmed, "%obs.muted(") && strings.HasSuffix(trimmed, ")%") {
+		return true
+	}
+	switch trimmed {
 	case "%obs.connected%", "%obsconnected%",
 		"%cc.paused%", "%ccpaused%", "%subtitles.paused%", "%subtitlespaused%",
 		"%inputmuted%", "%lookupexists%":
