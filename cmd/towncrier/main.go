@@ -101,7 +101,11 @@ func run() error {
 	releaseInstance, lockErr := app.AcquireInstanceLock(instanceMutexName(isolatedConfigDir))
 	if lockErr != nil {
 		if errors.Is(lockErr, app.ErrInstanceAlreadyRunning) {
-			log.Println("TownCrier is already running; exiting duplicate instance.")
+			if app.FocusExistingInstance() {
+				log.Println("TownCrier is already running; focused existing window and exiting duplicate instance.")
+			} else {
+				log.Println("TownCrier is already running; exiting duplicate instance.")
+			}
 			return nil
 		}
 		log.Printf("Warning: could not acquire single-instance lock: %v", lockErr)
@@ -220,6 +224,7 @@ func run() error {
 		myApp.Quit()
 	})
 	launchWin.Show()
+	ui.BringWindowToForeground(launchWin)
 
 	// 2. Perform initialization in background goroutine so window renders instantly
 	go func() {

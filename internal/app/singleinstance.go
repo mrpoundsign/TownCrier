@@ -55,3 +55,33 @@ func AcquireInstanceLock(name string) (func(), error) {
 	}
 	return release, nil
 }
+
+func isTownCrierExePath(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return false
+	}
+	if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 {
+		trimmed = trimmed[idx+1:]
+	}
+	lower := strings.ToLower(trimmed)
+	return lower == "towncrier.exe" || lower == "towncrier-core.exe"
+}
+
+func townCrierWindowPriority(title string) int {
+	trimmed := strings.TrimSpace(title)
+	if !strings.HasPrefix(trimmed, "TownCrier ") {
+		return 0
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, " — setup") || strings.Contains(lower, " — uninstall") {
+		return 0
+	}
+	if strings.Contains(trimmed, "Streamer Neural TTS") {
+		return 3
+	}
+	if strings.Contains(trimmed, "Launching") {
+		return 2
+	}
+	return 1
+}

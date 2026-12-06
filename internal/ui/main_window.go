@@ -48,6 +48,8 @@ var (
 	mainWindowForceExit           = func(code int) { os.Exit(code) }
 	enableForceExitWatchdogInTest bool
 	appLoopExited                 atomic.Bool
+	maximizeWindowFunc            = maximizeWindow
+	bringWindowToForegroundFunc   = bringWindowToForeground
 )
 
 // NotifyAppLoopExited records that the main GUI event loop (fyne.App.Run) has terminated.
@@ -1965,12 +1967,15 @@ func (mw *MainWindow) updatePlatformBadgeInternal(platform, status, detail strin
 	})
 }
 
-// ApplyPostShowWindowState restores OS-level maximized window state after the window has been shown.
+// ApplyPostShowWindowState restores OS-level maximized window state and brings the window to the foreground.
 func (mw *MainWindow) ApplyPostShowWindowState() {
-	if mw == nil || mw.Window == nil || !mw.initialMaximized {
+	if mw == nil || mw.Window == nil {
 		return
 	}
-	maximizeWindow(mw.Window)
+	if mw.initialMaximized {
+		maximizeWindowFunc(mw.Window)
+	}
+	bringWindowToForegroundFunc(mw.Window)
 }
 
 func (mw *MainWindow) onMainWindowResized() {

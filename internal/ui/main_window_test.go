@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -666,5 +667,59 @@ func TestMainWindowPermissionNotifications(t *testing.T) {
 	})
 	if mw.reauthBtn.Visible() {
 		t.Fatal("expected reauthBtn hidden once TwitchBot token has BotAccountTwitchScopes")
+	}
+}
+
+func TestApplyPostShowWindowState_ForegroundOrder(t *testing.T) {
+	prevMax := maximizeWindowFunc
+	prevFG := bringWindowToForegroundFunc
+	t.Cleanup(func() {
+		maximizeWindowFunc = prevMax
+		bringWindowToForegroundFunc = prevFG
+	})
+
+	var calls []string
+	var maxWin, fgWin fyne.Window
+	maximizeWindowFunc = func(w fyne.Window) {
+		calls = append(calls, "maximize")
+		maxWin = w
+	}
+	bringWindowToForegroundFunc = func(w fyne.Window) {
+		calls = append(calls, "foreground")
+		fgWin = w
+	}
+
+	w := test.NewWindow(nil)
+	defer w.Close()
+
+	// Normal (non-maximized) launch should skip maximize and still bring to foreground.
+	mwNormal := &MainWindow{Window: w, initialMaximized: false}
+	mwNormal.ApplyPostShowWindowState()
+	if !slices.Equal(calls, []string{"foreground"}) {
+		t.Fatalf("normal launch calls = %v, want [foreground]", calls)
+	}
+	if maxWin != nil || fgWin != w {
+		t.Fatalf("unexpected window args for normal launch: maxWin=%v fgWin=%v", maxWin, fgWin)
+	}
+
+	// Maximized launch should maximize first, then promote to foreground.
+	calls = nil
+	maxWin = nil
+	fgWin = nil
+	mwMax := &MainWindow{Window: w, initialMaximized: true}
+	mwMax.ApplyPostShowWindowState()
+	if !slices.Equal(calls, []string{"maximize", "foreground"}) {
+		t.Fatalf("maximized launch calls = %v, want [maximize foreground]", calls)
+	}
+	if maxWin != w || fgWin != w {
+		t.Fatalf("unexpected window args for maximized launch: maxWin=%v fgWin=%v", maxWin, fgWin)
+	}
+
+	// Nil receiver/window must be safe no-ops.
+	calls = nil
+	(*MainWindow)(nil).ApplyPostShowWindowState()
+	(&MainWindow{}).ApplyPostShowWindowState()
+	if len(calls) != 0 {
+		t.Fatalf("expected nil receiver/window to be no-ops, got %v", calls)
 	}
 }
