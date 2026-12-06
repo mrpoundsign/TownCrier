@@ -77,6 +77,10 @@ type clientState struct {
 	sceneItems           map[string][]SceneItemInfo
 	zoomBaselines        map[string]SceneItemTransform
 	inputMuted           map[string]bool
+	streamActive         bool
+	streamKnown          bool
+	recordActive         bool
+	recordKnown          bool
 }
 
 func newClientState() clientState {
@@ -104,6 +108,12 @@ func (c *Client) hydrateDiscovery() {
 		}
 	}
 	_, _ = c.ListTransitions(ctx, true)
+	if active, sErr := c.Call(ctx, "GetStreamStatus", nil); sErr == nil {
+		c.setCachedStreamActiveIfUnknown(boolMapVal(active, "outputActive", false))
+	}
+	if active, rErr := c.Call(ctx, "GetRecordStatus", nil); rErr == nil {
+		c.setCachedRecordActiveIfUnknown(boolMapVal(active, "outputActive", false))
+	}
 	if c.IsConnected() && c.onEvent != nil {
 		cb := c.onEvent
 		cb(Event{
@@ -205,6 +215,12 @@ func (c *Client) applyEventState(ev Event) {
 				}
 			}
 		}
+	case "StreamStateChanged":
+		c.state.streamActive = boolMapVal(ev.Data, "outputActive", false)
+		c.state.streamKnown = true
+	case "RecordStateChanged":
+		c.state.recordActive = boolMapVal(ev.Data, "outputActive", false)
+		c.state.recordKnown = true
 	}
 }
 
@@ -1007,16 +1023,122 @@ func (c *Client) CustomRequest(ctx context.Context, requestType, requestDataJSON
 	return c.Call(ctx, reqType, reqData)
 }
 
+func (c *Client) setCachedStreamActive(active bool) {
+	c.stateMu.Lock()
+	c.state.streamActive = active
+	c.state.streamKnown = true
+	c.stateMu.Unlock()
+}
+
+func (c *Client) setCachedStreamActiveIfUnknown(active bool) {
+	c.stateMu.Lock()
+	if !c.state.streamKnown {
+		c.state.streamActive = active
+		c.state.streamKnown = true
+	}
+	c.stateMu.Unlock()
+}
+
+func (c *Client) setCachedRecordActive(active bool) {
+	c.stateMu.Lock()
+	c.state.recordActive = active
+	c.state.recordKnown = true
+	c.stateMu.Unlock()
+}
+
+func (c *Client) setCachedRecordActiveIfUnknown(active bool) {
+	c.stateMu.Lock()
+	if !c.state.recordKnown {
+		c.state.recordActive = active
+		c.state.recordKnown = true
+	}
+	c.stateMu.Unlock()
+}
+
+// GetStreamStatus queries whether OBS Studio is currently streaming and updates the cache.
+func (c *Client) GetStreamStatus(ctx context.Context) (bool, error) {
+	resp, err := c.Call(ctx, "GetStreamStatus", nil)
+	if err != nil {
+		return false, err
+	}
+	active := boolMapVal(resp, "outputActive", false)
+	c.setCachedStreamActive(active)
+	return active, nil
+}
+
+// GetRecordStatus queries whether OBS Studio is currently recording and updates the cache.
+func (c *Client) GetRecordStatus(ctx context.Context) (bool, error) {
+	resp, err := c.Call(ctx, "GetRecordStatus", nil)
+	if err != nil {
+		return false, err
+	}
+	active := boolMapVal(resp, "outputActive", false)
+	c.setCachedRecordActive(active)
+	return active, nil
+}
+
+// ResolveStreamActive returns the cached OBS streaming state, or queries OBS if connected and uncached.
+func (c *Client) ResolveStreamActive(ctx context.Context) bool {
+	if !c.IsConnected() {
+		return false
+	}
+	c.stateMu.RLock()
+	if c.state.streamKnown {
+		active := c.state.streamActive
+		c.stateMu.RUnlock()
+		return active
+	}
+	c.stateMu.RUnlock()
+
+	active, err := c.GetStreamStatus(ctx)
+	if err != nil {
+		return false
+	}
+	return active
+}
+
+// ResolveRecordActive returns the cached OBS recording state, or queries OBS if connected and uncached.
+func (c *Client) ResolveRecordActive(ctx context.Context) bool {
+	if !c.IsConnected() {
+		return false
+	}
+	c.stateMu.RLock()
+	if c.state.recordKnown {
+		active := c.state.recordActive
+		c.stateMu.RUnlock()
+		return active
+	}
+	c.stateMu.RUnlock()
+
+	active, err := c.GetRecordStatus(ctx)
+	if err != nil {
+		return false
+	}
+	return active
+}
+
 // ToggleRecord toggles OBS recording output.
 func (c *Client) ToggleRecord(ctx context.Context) error {
-	_, err := c.Call(ctx, "ToggleRecord", nil)
-	return err
+	resp, err := c.Call(ctx, "ToggleRecord", nil)
+	if err != nil {
+		return err
+	}
+	if active, ok := resp["outputActive"].(bool); ok {
+		c.setCachedRecordActive(active)
+	}
+	return nil
 }
 
 // ToggleStream toggles OBS streaming output.
 func (c *Client) ToggleStream(ctx context.Context) error {
-	_, err := c.Call(ctx, "ToggleStream", nil)
-	return err
+	resp, err := c.Call(ctx, "ToggleStream", nil)
+	if err != nil {
+		return err
+	}
+	if active, ok := resp["outputActive"].(bool); ok {
+		c.setCachedStreamActive(active)
+	}
+	return nil
 }
 
 // SaveReplayBuffer saves the active OBS replay buffer.

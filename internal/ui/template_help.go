@@ -301,6 +301,8 @@ func templateVarSampleValue(v string) string {
 		return "BRB"
 	case "obs.connected", "obsconnected":
 		return "true"
+	case "obs.streaming", "obsstreaming", "obs.recording", "obsrecording":
+		return "false"
 	case "obsresponse":
 		return `{"ok":true}`
 	case "cc.paused", "ccpaused", "subtitles.paused", "subtitlespaused":
@@ -825,6 +827,8 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%obs.previousScene%", Desc: "Previously active OBS program scene"},
 		{Var: "%obs.previewScene%", Desc: "Current OBS Studio Mode preview scene"},
 		{Var: "%obs.connected%", Desc: "Whether OBS WebSocket is connected (true / false)"},
+		{Var: "%obs.streaming%", Desc: "Whether OBS Studio is currently streaming (true / false)"},
+		{Var: "%obs.recording%", Desc: "Whether OBS Studio is currently recording (true / false)"},
 		{Var: "%obs.muted(Mic/Aux)%", Desc: "Whether the named OBS audio input is muted (true / false)"},
 		{Var: "%obsResponse%", Desc: "JSON response from the last Custom OBS Request"},
 		{Var: "%cc.paused%", Desc: "Whether Voice Subtitles (CC) are currently paused (true / false)"},

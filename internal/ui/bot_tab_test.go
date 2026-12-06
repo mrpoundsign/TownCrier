@@ -3362,6 +3362,8 @@ func TestBotDeckVisualAndPluginParamsEditors(t *testing.T) {
 
 	require.True(t, isBooleanConditionToken("%obs.muted(Mic/Aux)%"))
 	require.True(t, isBooleanConditionToken("%OBS.MUTED(Audio)%"))
+	require.True(t, isBooleanConditionToken("%obs.streaming%"))
+	require.True(t, isBooleanConditionToken("%obs.recording%"))
 
 	// 1. botActionDefaultDeckEditor leaves DeckVisual nil at default and saves overrides when customized.
 	var defEd *botActionDefaultDeckEditor

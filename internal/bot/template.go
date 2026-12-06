@@ -269,6 +269,10 @@ func evalToken(token string, ctx TemplateContext) (string, bool) {
 			obsKey = "preview_scene"
 		case "obs.connected", "obsconnected":
 			obsKey = "connected"
+		case "obs.streaming", "obsstreaming":
+			obsKey = "streaming"
+		case "obs.recording", "obsrecording":
+			obsKey = "recording"
 		default:
 			if strings.HasPrefix(lower, "obs.muted(") && strings.HasSuffix(trimmed, ")") {
 				inner := strings.TrimSpace(trimmed[len("obs.muted(") : len(trimmed)-1])

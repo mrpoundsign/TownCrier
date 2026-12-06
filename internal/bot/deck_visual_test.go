@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/websocket"
 
+	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
@@ -193,5 +194,117 @@ func TestDeckVisualSubActionAndOBSMutedCondition(t *testing.T) {
 	require.Eventually(t, func() bool {
 		_, ok := eng.ActionVisual("act-mic-btn")
 		return !ok
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestOBSStreamingAndRecordingTemplateTokens(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	streamActive := true
+	recordActive := false
+	obsSrv := httptest.NewServer(websocket.Handler(func(ws *websocket.Conn) {
+		defer func() { _ = ws.Close() }()
+		_ = sendObsTestMsg(ws, 0, map[string]any{"obsWebSocketVersion": "5.0.0", "rpcVersion": 1})
+		_, _ = recvObsTestMsg(ws)
+		_ = sendObsTestMsg(ws, 2, map[string]any{"negotiatedRpcVersion": 1})
+		for {
+			reqEnv, rErr := recvObsTestMsg(ws)
+			if rErr != nil {
+				return
+			}
+			var req struct {
+				RequestType string `json:"requestType"`
+				RequestID   string `json:"requestId"`
+			}
+			_ = json.Unmarshal(reqEnv.D, &req)
+			respData := map[string]any{}
+			switch req.RequestType {
+			case "GetStreamStatus":
+				respData["outputActive"] = streamActive
+			case "GetRecordStatus":
+				respData["outputActive"] = recordActive
+			case "ToggleStream":
+				streamActive = !streamActive
+				respData["outputActive"] = streamActive
+			case "ToggleRecord":
+				recordActive = !recordActive
+				respData["outputActive"] = recordActive
+			}
+			_ = sendObsTestMsg(ws, 7, map[string]any{
+				"requestType":   req.RequestType,
+				"requestId":     req.RequestID,
+				"requestStatus": map[string]any{"result": true, "code": 100},
+				"responseData":  respData,
+			})
+		}
+	}))
+	defer obsSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-stream-check",
+			Name:    "Check Stream Status",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "s1", Kind: "deck_visual", Enabled: true,
+					DeckVisual: &config.BotDeckVisualDef{
+						Title:    "LIVE:%obs.streaming%",
+						Subtitle: "REC:%obs.recording%",
+					},
+				},
+			},
+		},
+	}
+
+	connectedCh := make(chan struct{}, 1)
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		OnOBSEvent: func(ev obs.Event) {
+			if ev.Type == "Connected" {
+				select {
+				case connectedCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// While disconnected, both tokens evaluate to false.
+	require.NoError(t, eng.RunActionByID("act-stream-check", nil, true))
+	require.Eventually(t, func() bool {
+		vis, ok := eng.ActionVisual("act-stream-check")
+		return ok && vis.Title == "LIVE:false" && vis.Subtitle == "REC:false"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// On OBS connect, discovery hydrates initial streaming=true, recording=false before Connected fires.
+	host, portStr, _ := net.SplitHostPort(obsSrv.Listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	require.NoError(t, eng.OBSClient().Connect(context.Background(), host, port, ""))
+
+	select {
+	case <-connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OBS Connected discovery event")
+	}
+
+	require.NoError(t, eng.RunActionByID("act-stream-check", nil, true))
+	require.Eventually(t, func() bool {
+		vis, ok := eng.ActionVisual("act-stream-check")
+		return ok && vis.Title == "LIVE:true" && vis.Subtitle == "REC:false"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Toggle stream off and recording on updates cached tokens immediately.
+	require.NoError(t, eng.OBSClient().ToggleStream(context.Background()))
+	require.NoError(t, eng.OBSClient().ToggleRecord(context.Background()))
+	require.NoError(t, eng.RunActionByID("act-stream-check", nil, true))
+	require.Eventually(t, func() bool {
+		vis, ok := eng.ActionVisual("act-stream-check")
+		return ok && vis.Title == "LIVE:false" && vis.Subtitle == "REC:true"
 	}, 2*time.Second, 10*time.Millisecond)
 }

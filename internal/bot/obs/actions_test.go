@@ -30,6 +30,8 @@ type mockOBSServer struct {
 	currentScene string
 	previewScene string
 	studioMode   bool
+	streamActive bool
+	recordActive bool
 	filterOn     bool
 	itemEnabled  bool
 	inputVolMul  float64
@@ -302,6 +304,16 @@ func (m *mockOBSServer) handleRequestLocked(reqType string, data map[string]any)
 	case "SetStudioModeEnabled":
 		m.studioMode = boolMapVal(data, "studioModeEnabled", false)
 		return map[string]any{}, true, 100, ""
+	case "GetStreamStatus":
+		return map[string]any{"outputActive": m.streamActive}, true, 100, ""
+	case "GetRecordStatus":
+		return map[string]any{"outputActive": m.recordActive}, true, 100, ""
+	case "ToggleStream":
+		m.streamActive = !m.streamActive
+		return map[string]any{"outputActive": m.streamActive}, true, 100, ""
+	case "ToggleRecord":
+		m.recordActive = !m.recordActive
+		return map[string]any{"outputActive": m.recordActive}, true, 100, ""
 	case "CustomEcho":
 		return map[string]any{"echoed": stringMapVal(data, "who")}, true, 100, ""
 	default:
@@ -579,4 +591,65 @@ func TestOBSMuteCacheAndConnectedEvent(t *testing.T) {
 	})
 	_, ok = client.ResolveInputMute(ctx, "PodcastMic")
 	require.False(t, ok)
+}
+
+func TestOBSStreamAndRecordStateCache(t *testing.T) {
+	srv := startMockOBSServer(t)
+	srv.mu.Lock()
+	srv.streamActive = true
+	srv.recordActive = false
+	srv.mu.Unlock()
+
+	var (
+		evMu          sync.Mutex
+		connectedSeen bool
+		streamAtConn  bool
+		recordAtConn  bool
+	)
+	var client *Client
+	client = NewClient(func(ev Event) {
+		if ev.Type == "Connected" {
+			evMu.Lock()
+			connectedSeen = true
+			streamAtConn = client.ResolveStreamActive(context.Background())
+			recordAtConn = client.ResolveRecordActive(context.Background())
+			evMu.Unlock()
+		}
+	}, nil)
+
+	// Disconnected resolves false.
+	require.False(t, client.ResolveStreamActive(context.Background()))
+	require.False(t, client.ResolveRecordActive(context.Background()))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx, srv.host, srv.port, ""))
+
+	require.Eventually(t, func() bool {
+		evMu.Lock()
+		defer evMu.Unlock()
+		return connectedSeen
+	}, 2*time.Second, 10*time.Millisecond)
+
+	evMu.Lock()
+	require.True(t, streamAtConn, "stream status should be hydrated before Connected fires")
+	require.False(t, recordAtConn, "record status should be hydrated before Connected fires")
+	evMu.Unlock()
+
+	// ToggleStream / ToggleRecord update the cache directly from RPC outputActive responses.
+	require.NoError(t, client.ToggleStream(ctx))
+	require.False(t, client.ResolveStreamActive(ctx))
+	require.NoError(t, client.ToggleRecord(ctx))
+	require.True(t, client.ResolveRecordActive(ctx))
+
+	// Live OBS events keep cache in sync.
+	client.applyEventState(Event{Type: "StreamStateChanged", Data: map[string]any{"outputActive": true}})
+	client.applyEventState(Event{Type: "RecordStateChanged", Data: map[string]any{"outputActive": false}})
+	require.True(t, client.ResolveStreamActive(ctx))
+	require.False(t, client.ResolveRecordActive(ctx))
+
+	// Disconnect clears state back to false.
+	client.Disconnect()
+	require.False(t, client.ResolveStreamActive(context.Background()))
+	require.False(t, client.ResolveRecordActive(context.Background()))
 }

@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- **OBS Streaming & Recording Status Tokens (`internal/bot/obs`, `internal/bot`, `internal/ui`)**:
+  - Cached live OBS streaming and recording state (`GetStreamStatus`, `GetRecordStatus`, `StreamStateChanged`, `RecordStateChanged`, `ToggleStream`, `ToggleRecord`, hydrated before `Connected`) and exposed `%obs.streaming%` / `%obs.recording%` boolean condition presets, template help tokens, and `true`/`false` Right Value suggestions.
 - **Live Bot Action Deck Visuals, Plugin Action Parameters & OBS Mute/Connect Caching (`pkg/config`, `internal/bot`, `internal/bot/obs`, `internal/ws`, `internal/app`, `internal/ui`, `integrations/poundcontrol-wasm`)**:
   - Added optional resting **Deck Button Appearance** (`BotDeckVisualDef` on `BotActionDef`) and **Set Deck Button Visual** (`deck_visual` sub-action + `botDeckVisualEditor` + `botActionDefaultDeckEditor`) with interpolated titles, subtitles, accent/background colors, 14 vector icon presets defaulting to the TownCrier megaphone emblem (`RenderBotDeckTileSVG`), active/normal state selection, and reset-to-default support.
   - Added schema-driven Plugin Action parameter forms (`botPluginParamsEditor` rendering `ActionDescriptor.ParamsSchema` with `%variable%` helpers and fallback/preserving `__tc_*` internal metadata) plus readable non-internal param summaries in `BotTabView`, and forwarded `SettingsSchema` in `/api/actions` and the PoundControl WASM bridge (`settingsSchema` + keypad/encoder args).

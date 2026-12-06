@@ -253,6 +253,8 @@ var botConditionLHSPresetOptions = []botOption{
 	{Key: "%obs.previousScene%", Label: "Previous OBS Scene (%obs.previousScene%)"},
 	{Key: "%obs.previewScene%", Label: "Preview OBS Scene (%obs.previewScene%)"},
 	{Key: "%obs.connected%", Label: "OBS Connected (%obs.connected%)"},
+	{Key: "%obs.streaming%", Label: "OBS Streaming (%obs.streaming%)"},
+	{Key: "%obs.recording%", Label: "OBS Recording (%obs.recording%)"},
 	{Key: "%obs.muted(Mic/Aux)%", Label: "OBS Input Muted (%obs.muted(Input)%)"},
 	{Key: "%cc.paused%", Label: "Voice Subtitles Paused (%cc.paused%)"},
 	{Key: "%lookupExists%", Label: "Lookup User Exists (%lookupExists%)"},

@@ -121,6 +121,20 @@ func (e *Engine) templateCtx(st *execState) TemplateContext {
 					return "true", true
 				}
 				return "false", true
+			case "streaming":
+				if e.obs == nil || !e.obs.IsConnected() {
+					return "false", true
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				return strconv.FormatBool(e.obs.ResolveStreamActive(ctx)), true
+			case "recording":
+				if e.obs == nil || !e.obs.IsConnected() {
+					return "false", true
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				return strconv.FormatBool(e.obs.ResolveRecordActive(ctx)), true
 			case "scene":
 				if e.obs == nil {
 					return "", true

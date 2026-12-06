@@ -768,6 +768,8 @@ func isBooleanConditionToken(lhs string) bool {
 	}
 	switch trimmed {
 	case "%obs.connected%", "%obsconnected%",
+		"%obs.streaming%", "%obsstreaming%",
+		"%obs.recording%", "%obsrecording%",
 		"%cc.paused%", "%ccpaused%", "%subtitles.paused%", "%subtitlespaused%",
 		"%inputmuted%", "%lookupexists%":
 		return true
