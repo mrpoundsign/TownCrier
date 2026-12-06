@@ -2579,3 +2579,227 @@ func TestBotAudioOutputRoutingForPlaySoundAndSpeakTTS(t *testing.T) {
 	require.Equal(t, "Mic is still muted", ttsText)
 	require.Equal(t, "hp", ttsOutputID)
 }
+
+func TestBotRepeatSubAction(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	require.NoError(t, st.SetGlobalVar("dyn_count", "int", "2", false))
+
+	var mu sync.Mutex
+	var chats []string
+	var logs []string
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-step",
+			Name:    "Beep Step",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "s1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "step idx=%loopIndex% iter=%loopIteration% count=%loopCount%"},
+				{
+					ID: "s2", Kind: "if_else", Enabled: true,
+					LHS: "%breakOnSecond%", Operator: "eq", RHS: "true",
+					ThenSubActions: []config.BotSubActionDef{
+						{
+							ID: "s2b", Kind: "if_else", Enabled: true,
+							LHS: "%loopIteration%", Operator: "eq", RHS: "2",
+							ThenSubActions: []config.BotSubActionDef{{ID: "sb", Kind: "break", Enabled: true}},
+						},
+					},
+				},
+			},
+		},
+		{
+			ID:      "act-disabled",
+			Name:    "Disabled Action",
+			Enabled: false,
+			SubActions: []config.BotSubActionDef{
+				{ID: "sd1", Kind: "send_chat", Enabled: true, Text: "should not run"},
+			},
+		},
+		{
+			ID:      "act-count-hit",
+			Name:    "Cap Hit",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "ch1", Kind: "inc_var", Enabled: true, Scope: "session", Key: "cap_hits", Delta: 1},
+			},
+		},
+		{
+			ID:      "act-lit",
+			Name:    "Literal Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "r1", Kind: "repeat", Enabled: true, RepeatCount: "3", TargetActionID: "act-step"},
+				{ID: "r2", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "after-repeat"},
+			},
+		},
+		{
+			ID:      "act-var",
+			Name:    "Variable Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rv1", Kind: "repeat", Enabled: true, RepeatCount: "%global.dyn_count%", TargetActionID: "Beep Step"},
+			},
+		},
+		{
+			ID:      "act-stop-break",
+			Name:    "Stop On Break Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rsb1", Kind: "repeat", Enabled: true, RepeatCount: "4", TargetActionID: "act-step", StopOnBreak: true},
+				{ID: "rsb2", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "still-runs-parent"},
+			},
+		},
+		{
+			ID:      "act-ignore-break",
+			Name:    "Continue On Child Break Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rib1", Kind: "repeat", Enabled: true, RepeatCount: "3", TargetActionID: "act-step", StopOnBreak: false},
+			},
+		},
+		{
+			ID:      "act-zero-invalid",
+			Name:    "Zero and Invalid Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rz1", Kind: "repeat", Enabled: true, RepeatCount: "0", TargetActionID: "act-step"},
+				{ID: "rz2", Kind: "repeat", Enabled: true, RepeatCount: "-5", TargetActionID: "act-step"},
+				{ID: "rz3", Kind: "repeat", Enabled: true, RepeatCount: "not-a-number", TargetActionID: "act-step"},
+				{ID: "rz4", Kind: "repeat", Enabled: true, RepeatCount: "2", TargetActionID: "act-disabled"},
+			},
+		},
+		{
+			ID:      "act-cap",
+			Name:    "Capped Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rc1", Kind: "repeat", Enabled: true, RepeatCount: "400", TargetActionID: "act-count-hit"},
+			},
+		},
+		{
+			ID:      "act-self-repeat",
+			Name:    "Self Recursion Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rself", Kind: "repeat", Enabled: true, RepeatCount: "1", TargetActionID: "act-self-repeat"},
+			},
+		},
+	}
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SendChat: func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error {
+			mu.Lock()
+			chats = append(chats, text)
+			mu.Unlock()
+			return nil
+		},
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. Literal count = 3 with loop tokens + following step.
+	require.NoError(t, eng.RunActionByID("act-lit", nil, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"step idx=0 iter=1 count=3",
+		"step idx=1 iter=2 count=3",
+		"step idx=2 iter=3 count=3",
+		"after-repeat",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// 2. Interpolated %global.dyn_count% (= 2) and target by Name.
+	require.NoError(t, eng.RunActionByID("act-var", nil, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"step idx=0 iter=1 count=2",
+		"step idx=1 iter=2 count=2",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// 3. StopOnBreak stops remaining iterations once child hits break, while parent continues.
+	require.NoError(t, eng.RunActionByID("act-stop-break", map[string]string{"breakOnSecond": "true"}, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"step idx=0 iter=1 count=4",
+		"step idx=1 iter=2 count=4",
+		"still-runs-parent",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// 4. StopOnBreak=false breaks only the broken child iteration and keeps running remaining iterations.
+	require.NoError(t, eng.RunActionByID("act-ignore-break", map[string]string{"breakOnSecond": "true"}, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"step idx=0 iter=1 count=3",
+		"step idx=1 iter=2 count=3",
+		"step idx=2 iter=3 count=3",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// 5. 0, negative, invalid string, and disabled target skip safely and record trace warnings/OK as expected.
+	resZero, runErr := eng.TestActionByID(context.Background(), "act-zero-invalid", nil)
+	require.NoError(t, runErr)
+	require.Len(t, resZero.Steps, 4)
+	require.Equal(t, StepStatusOK, resZero.Steps[0].Status)
+	require.Equal(t, StepStatusOK, resZero.Steps[1].Status)
+	require.Equal(t, StepStatusWarning, resZero.Steps[2].Status)
+	require.Equal(t, StepStatusWarning, resZero.Steps[3].Status)
+	mu.Lock()
+	require.Empty(t, chats)
+	mu.Unlock()
+
+	// 6. DelayMs respects context cancellation promptly.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	eng.executeAction(ctx, cfg.Bot, config.BotActionDef{
+		ID:      "act-delay-repeat",
+		Enabled: true,
+		SubActions: []config.BotSubActionDef{
+			{
+				ID:             "rep-delay",
+				Kind:           "repeat",
+				Enabled:        true,
+				RepeatCount:    "3",
+				TargetActionID: "act-step",
+				DelayMs:        250,
+			},
+		},
+	}, &execState{})
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+	mu.Lock()
+	require.Equal(t, []string{"step idx=0 iter=1 count=3"}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// 7. Cap at maxRepeatIterations (250) and log cap warning.
+	require.NoError(t, eng.RunActionByID("act-cap", nil, true))
+	capVar, ok := st.GetGlobalVar("cap_hits", true)
+	require.True(t, ok)
+	require.Equal(t, strconv.Itoa(maxRepeatIterations), capVar.Value)
+	mu.Lock()
+	require.Contains(t, logs, fmt.Sprintf("Repeat capped at %d runs (requested 400)", maxRepeatIterations))
+	mu.Unlock()
+
+	// 8. Self-recursion terminates safely at maxActionDepth.
+	require.NoError(t, eng.RunActionByID("act-self-repeat", nil, true))
+}

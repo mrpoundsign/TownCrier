@@ -65,6 +65,7 @@ var botSubActionKindOptions = []botOption{
 	{Key: "overlay_broadcast", Label: "Send Overlay Event"},
 	{Key: "run_action", Label: "Run Another Action"},
 	{Key: "foreach", Label: "For Each (Loop Over List)"},
+	{Key: "repeat", Label: "Repeat Action (Loop N Times)"},
 	{Key: "if_else", Label: "If / Else Condition"},
 	{Key: "random_group", Label: "Random Sub-Action Group"},
 	{Key: "file_io", Label: "File I/O (Read / Write)"},
@@ -557,7 +558,7 @@ func botSubActionKindGroup(key string) string {
 		return "Chat & Audio"
 	case "platform_action", "moderate", "redemption_status":
 		return "Platform & Moderation"
-	case "set_var", "inc_var", "delay", "run_action", "foreach", "if_else", "random_group", "comment", "break":
+	case "set_var", "inc_var", "delay", "run_action", "foreach", "repeat", "if_else", "random_group", "comment", "break":
 		return "Variables & Logic"
 	case "obs", "plugin_action", "streamerbot_action", "overlay_broadcast", "deck_visual":
 		return "OBS, Plugins & Deck"

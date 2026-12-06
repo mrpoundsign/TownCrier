@@ -657,6 +657,7 @@ func defaultNumericConditionPresets() []botOption {
 		{Key: "%months%", Label: "Subscription Months (%months%)"},
 		{Key: "%chatLines%", Label: "Session Chat Lines (%chatLines%)"},
 		{Key: "%loopIndex%", Label: "Loop Index (%loopIndex%)"},
+		{Key: "%loopIteration%", Label: "Loop Iteration 1-Based (%loopIteration%)"},
 		{Key: "%loopCount%", Label: "Loop Total (%loopCount%)"},
 		{Key: "%httpStatus%", Label: "HTTP Status Code (%httpStatus%)"},
 	}
@@ -761,7 +762,7 @@ func deriveListTemplateVars(botVars []TemplateVar) []TemplateVar {
 func deriveNumericTemplateVars(botVars []TemplateVar) []TemplateVar {
 	numericBuiltIns := map[string]bool{
 		"%amount%": true, "%count%": true, "%unitamount%": true, "%months%": true,
-		"%chatlines%": true, "%loopindex%": true, "%loopcount%": true, "%httpstatus%": true, "%random(1,100)%": true,
+		"%chatlines%": true, "%loopindex%": true, "%loopiteration%": true, "%loopcount%": true, "%httpstatus%": true, "%random(1,100)%": true,
 	}
 	var out []TemplateVar
 	for _, tv := range botVars {

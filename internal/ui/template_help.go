@@ -70,7 +70,7 @@ func botTemplateVarCategory(tv TemplateVar) string {
 	case strings.HasPrefix(v, "%lookup") || strings.HasPrefix(v, "%shoutout") ||
 		v == "%clipurl%" || v == "%platformactionerror%":
 		return "Platform Actions"
-	case v == "%loopindex%" || v == "%loopcount%" || v == "%httpstatus%" || v == "%httpresponse%":
+	case v == "%loopindex%" || v == "%loopiteration%" || v == "%loopcount%" || v == "%httpstatus%" || v == "%httpresponse%":
 		return "Loops & HTTP"
 	case strings.HasPrefix(v, "%random(") || strings.HasPrefix(v, "%pick("):
 		return "Helpers"
@@ -315,6 +315,8 @@ func templateVarSampleValue(v string) string {
 		return "muted"
 	case "loopindex":
 		return "0"
+	case "loopiteration":
+		return "1"
 	case "loopcount":
 		return "5"
 	case "httpstatus":
@@ -929,8 +931,9 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%action.<key>%", Desc: "Per-action variable lookup (current run of this action)"},
 		{Var: "%user.<key>%", Desc: "Per-user variable lookup (replace <key> with variable name)"},
 		{Var: "%global.<list>.count%", Desc: "List item count (also .join, [0], .random on global/session/action/user lists)"},
-		{Var: "%loopIndex%", Desc: "Current 0-based iteration index inside a For Each loop"},
-		{Var: "%loopCount%", Desc: "Total item count inside a For Each loop"},
+		{Var: "%loopIndex%", Desc: "Current 0-based iteration index inside a For Each / Repeat loop"},
+		{Var: "%loopIteration%", Desc: "Current 1-based iteration number inside a For Each / Repeat loop"},
+		{Var: "%loopCount%", Desc: "Total item/run count inside a For Each / Repeat loop"},
 		{Var: "%httpStatus%", Desc: "Status code from the last HTTP Request step"},
 		{Var: "%httpResponse%", Desc: "Response body from the last HTTP Request step"},
 		{Var: "%lookupExists%", Desc: "Whether Lookup User found the account (true / false)"},
@@ -1280,8 +1283,9 @@ func BotNumericTemplateVars(botCfg config.BotAutomationConfig, action *config.Bo
 		TemplateVar{Var: "%unitAmount%", Desc: "Per-unit value (or total stream likes for TikTok Likes)"},
 		TemplateVar{Var: "%months%", Desc: "Cumulative subscription months"},
 		TemplateVar{Var: "%chatLines%", Desc: "Session chat line counter"},
-		TemplateVar{Var: "%loopIndex%", Desc: "Current 0-based iteration index inside a For Each loop"},
-		TemplateVar{Var: "%loopCount%", Desc: "Total item count inside a For Each loop"},
+		TemplateVar{Var: "%loopIndex%", Desc: "Current 0-based iteration index inside a For Each / Repeat loop"},
+		TemplateVar{Var: "%loopIteration%", Desc: "Current 1-based iteration number inside a For Each / Repeat loop"},
+		TemplateVar{Var: "%loopCount%", Desc: "Total item/run count inside a For Each / Repeat loop"},
 		TemplateVar{Var: "%httpStatus%", Desc: "Status code from the last HTTP Request step"},
 		TemplateVar{Var: "%random(1,100)%", Desc: "Random integer between min and max inclusive"},
 	)

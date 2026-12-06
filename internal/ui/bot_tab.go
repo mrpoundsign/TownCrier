@@ -135,6 +135,14 @@ type BotTabView struct {
 	pluginStatusUnsub func()
 	initializing      bool
 	confirmActionFn   func(title, message, confirmLabel string, onConfirm func())
+
+	actionsDragLayer    *fyne.Container
+	actionsDragLine     *canvas.Rectangle
+	actionsDragDot      *canvas.Rectangle
+	actionsDragBadgeBg  *canvas.Rectangle
+	actionsDragBadgeTxt *canvas.Text
+	actionsDragBadge    *fyne.Container
+	dragPosFn           func(obj fyne.CanvasObject) fyne.Position
 }
 
 // NewBotTabView creates a BotTabView bound to session.
@@ -235,17 +243,23 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 	if v.session != nil {
 		v.session.SetOnOBSStatus(func(st obs.ClientStatus) {
 			fyne.Do(func() {
+				uiRenderMu.Lock()
+				defer uiRenderMu.Unlock()
 				v.updateOBSStatusBadge(st)
 			})
 		})
 		v.session.SetOnStreamerBotBridgeStatus(func(st streamerbot.BridgeStatus) {
 			fyne.Do(func() {
+				uiRenderMu.Lock()
+				defer uiRenderMu.Unlock()
 				v.updateSBBridgeStatusBadge(st)
 			})
 		})
 		if mgr := v.session.PluginManager(); mgr != nil && v.pluginStatusUnsub == nil {
 			v.pluginStatusUnsub = mgr.SubscribeStatusChange(func() {
 				fyne.Do(func() {
+					uiRenderMu.Lock()
+					defer uiRenderMu.Unlock()
 					v.refreshSBCSharpCard(v.currentConfig().Bot)
 				})
 			})
@@ -285,6 +299,9 @@ func (v *BotTabView) scheduleQueuesAndVarsRefresh() {
 
 // Refresh reloads all Bot Automation lists and status labels from Session.
 func (v *BotTabView) Refresh() {
+	uiRenderMu.Lock()
+	defer uiRenderMu.Unlock()
+
 	cfg := v.currentConfig()
 	if v.engineStatusLbl != nil {
 		if cfg.Bot.Enabled {
@@ -303,7 +320,7 @@ func (v *BotTabView) Refresh() {
 	v.refreshCommandsAndTriggers(cfg.Bot)
 	v.refreshActions(cfg.Bot)
 	v.refreshTimersAndVoice(cfg.Bot)
-	v.refreshQueuesAndVars(cfg.Bot)
+	v.refreshQueuesAndVarsLocked(cfg.Bot)
 	v.syncOBSFieldsFromConfig(cfg.Bot)
 	v.syncStreamerBotFieldsFromConfig(cfg.Bot)
 }
@@ -1148,9 +1165,18 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 				v.openCommandDialog(idx)
 			})
 			delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.Commands) {
-						cfg.Commands = slices.Delete(cfg.Commands, idx, idx+1)
+				msg := fmt.Sprintf("Delete chat command %q (%s)?", c.Name, c.Trigger)
+				v.confirmDestructiveAction("Delete Command", msg, "Delete", func() {
+					deleted := false
+					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+						delIdx := findItemIndexByID(cfg.Commands, c.ID, idx, func(it config.BotCommandDef) string { return it.ID })
+						if delIdx >= 0 {
+							cfg.Commands = slices.Delete(cfg.Commands, delIdx, delIdx+1)
+							deleted = true
+						}
+					})
+					if deleted {
+						v.reportStatus(fmt.Sprintf("✓ Deleted command %q.", c.Name))
 					}
 				})
 			})
@@ -1272,9 +1298,18 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 				v.openTriggerDialog(idx)
 			})
 			delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.Triggers) {
-						cfg.Triggers = slices.Delete(cfg.Triggers, idx, idx+1)
+				msg := fmt.Sprintf("Delete event trigger %q?", t.Name)
+				v.confirmDestructiveAction("Delete Trigger", msg, "Delete", func() {
+					deleted := false
+					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+						delIdx := findItemIndexByID(cfg.Triggers, t.ID, idx, func(it config.BotTriggerDef) string { return it.ID })
+						if delIdx >= 0 {
+							cfg.Triggers = slices.Delete(cfg.Triggers, delIdx, delIdx+1)
+							deleted = true
+						}
+					})
+					if deleted {
+						v.reportStatus(fmt.Sprintf("✓ Deleted trigger %q.", t.Name))
 					}
 				})
 			})
@@ -1482,6 +1517,7 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 	v.actionsSidebarScroll = newPanelVScroll(v.actionsSidebarBox)
 	v.actionsBox = container.NewVBox()
 	v.actionsDetailScroll = newPanelVScroll(v.actionsBox)
+	v.initActionsDragLayer()
 
 	addActBtn := widget.NewButtonWithIcon("New Action", theme.ContentAddIcon(), func() {
 		v.openActionDialog(-1)
@@ -1507,7 +1543,7 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 		v.refreshActions(v.currentConfig().Bot)
 	})
 
-	split := container.NewHSplit(v.actionsSidebarScroll, v.actionsDetailScroll)
+	split := container.NewHSplit(v.actionsSidebarScroll, container.NewStack(v.actionsDetailScroll, v.actionsDragLayer))
 	split.SetOffset(0.30)
 
 	actionsTip := NewCalloutBanner("Tip: Pick a category & action on the left to view, reorder, or test-run its sub-action steps.", badgeSky)
@@ -1581,9 +1617,33 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 		v.openActionDialog(actIdx)
 	})
 	delActBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-			if actIdx < len(cfg.Actions) {
-				cfg.Actions = slices.Delete(cfg.Actions, actIdx, actIdx+1)
+		curBot := v.currentConfig().Bot
+		curAct := a
+		if curIdx := findActionIndexByID(&curBot, a.ID, actIdx); curIdx >= 0 {
+			curAct = curBot.Actions[curIdx]
+		}
+		stepTotal := countTotalSubActions(curAct.SubActions)
+		msg := fmt.Sprintf("Delete action %q (%d sub-action step(s))?", actionDisplayLabel(curAct), stepTotal)
+		if refs := describeActionReferences(curBot, curAct.ID); len(refs) > 0 {
+			shown := refs
+			extra := ""
+			if len(shown) > 6 {
+				extra = fmt.Sprintf("\n• (+%d more)", len(shown)-6)
+				shown = shown[:6]
+			}
+			msg += "\n\nWarning — Still referenced by:\n• " + strings.Join(shown, "\n• ") + extra
+		}
+		v.confirmDestructiveAction("Delete Action", msg, "Delete", func() {
+			deleted := false
+			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+				delIdx := findActionIndexByID(cfg, curAct.ID, actIdx)
+				if delIdx >= 0 {
+					cfg.Actions = slices.Delete(cfg.Actions, delIdx, delIdx+1)
+					deleted = true
+				}
+			})
+			if deleted {
+				v.reportStatus(fmt.Sprintf("✓ Deleted action %q.", actionDisplayLabel(curAct)))
 			}
 		})
 	})
@@ -1593,7 +1653,8 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	if len(a.SubActions) == 0 {
 		subRows = append(subRows, widget.NewLabel("  (no sub-actions — click Add Step)"))
 	} else {
-		subRows = append(subRows, v.renderSubActionRows(b, actIdx, a.ID, nil, a.SubActions, 0)...)
+		dragCtrl := newSubActionDragController(v, actIdx, a.ID, a)
+		subRows = append(subRows, v.renderSubActionRows(b, actIdx, a.ID, a, nil, a.SubActions, 0, dragCtrl)...)
 	}
 
 	stepUnit := "steps"
@@ -1641,6 +1702,7 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 }
 
 func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
+	v.hideSubActionDragOverlay()
 	if v.actionsBox == nil {
 		return
 	}
@@ -2110,6 +2172,23 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 			itemVar = "item"
 		}
 		base := fmt.Sprintf("For Each %%%s%% in %q -> %s", itemVar, strings.TrimSpace(sa.ListSource), v.actionName(b, sa.TargetActionID))
+		var extras []string
+		if sa.DelayMs > 0 {
+			extras = append(extras, fmt.Sprintf("%dms delay", sa.DelayMs))
+		}
+		if sa.StopOnBreak {
+			extras = append(extras, "stop on break")
+		}
+		if len(extras) > 0 {
+			return base + " (" + strings.Join(extras, ", ") + ")"
+		}
+		return base
+	case "repeat":
+		cnt := strings.TrimSpace(sa.RepeatCount)
+		if cnt == "" {
+			cnt = "0"
+		}
+		base := fmt.Sprintf("Repeat %s time(s) -> %s", cnt, v.actionName(b, sa.TargetActionID))
 		var extras []string
 		if sa.DelayMs > 0 {
 			extras = append(extras, fmt.Sprintf("%dms delay", sa.DelayMs))
@@ -3150,6 +3229,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	condEditor := newBotConditionEditor(v.window, v.obsClient(), cur, targetActLabels, targetMap, targetRevMap, botVars, condPresets, v.onStatus)
 	condEditor.SetTypedChoices(listCondPresets, numericCondPresets, listBotVars, numericBotVars)
 	forEachEditor := newBotForEachEditor(v.window, cfg, curAction, cur, targetActLabels, targetMap, targetRevMap, listBotVars, v.onStatus)
+	repeatEditor := newBotRepeatEditor(v.window, cur, targetActLabels, targetMap, targetRevMap, numericBotVars, v.onStatus)
 	deckVisualEditor := newBotDeckVisualEditor(v.window, cur, targetActLabels, targetMap, targetRevMap, botVars, v.onStatus)
 
 	detailsBox := container.NewVBox()
@@ -3262,6 +3342,10 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			items = append(items, widget.NewFormItem("Target Action", targetActPickerRow))
 		case "foreach":
 			detailsBox.Objects = []fyne.CanvasObject{forEachEditor.CanvasObject()}
+			detailsBox.Refresh()
+			return
+		case "repeat":
+			detailsBox.Objects = []fyne.CanvasObject{repeatEditor.CanvasObject()}
 			detailsBox.Refresh()
 			return
 		case "if_else":
@@ -3480,11 +3564,18 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		if cur.Kind != "deck_visual" {
 			cur.DeckVisual = nil
 		}
-		if cur.Kind == "foreach" {
+		switch cur.Kind {
+		case "foreach":
 			forEachEditor.ApplyTo(&cur)
-		} else {
+			cur.RepeatCount = ""
+		case "repeat":
+			repeatEditor.ApplyTo(&cur)
 			cur.ListSource = ""
 			cur.ItemVar = ""
+		default:
+			cur.ListSource = ""
+			cur.ItemVar = ""
+			cur.RepeatCount = ""
 			cur.StopOnBreak = false
 		}
 		if cur.Kind == "set_var" {
@@ -3684,9 +3775,18 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				v.openTimerDialog(idx)
 			})
 			delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.Timers) {
-						cfg.Timers = slices.Delete(cfg.Timers, idx, idx+1)
+				msg := fmt.Sprintf("Delete timer %q?", t.Name)
+				v.confirmDestructiveAction("Delete Timer", msg, "Delete", func() {
+					deleted := false
+					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+						delIdx := findItemIndexByID(cfg.Timers, t.ID, idx, func(it config.BotTimerDef) string { return it.ID })
+						if delIdx >= 0 {
+							cfg.Timers = slices.Delete(cfg.Timers, delIdx, delIdx+1)
+							deleted = true
+						}
+					})
+					if deleted {
+						v.reportStatus(fmt.Sprintf("✓ Deleted timer %q.", t.Name))
 					}
 				})
 			})
@@ -3797,9 +3897,18 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				v.openVoiceCmdDialog(idx)
 			})
 			delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.VoiceCommands) {
-						cfg.VoiceCommands = slices.Delete(cfg.VoiceCommands, idx, idx+1)
+				msg := fmt.Sprintf("Delete voice command %q (%q)?", item.Name, truncateConfirmPreview(item.Phrase, 60))
+				v.confirmDestructiveAction("Delete Voice Command", msg, "Delete", func() {
+					deleted := false
+					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+						delIdx := findItemIndexByID(cfg.VoiceCommands, item.ID, idx, func(it config.BotVoiceCommandDef) string { return it.ID })
+						if delIdx >= 0 {
+							cfg.VoiceCommands = slices.Delete(cfg.VoiceCommands, delIdx, delIdx+1)
+							deleted = true
+						}
+					})
+					if deleted {
+						v.reportStatus(fmt.Sprintf("✓ Deleted voice command %q.", item.Name))
 					}
 				})
 			})
@@ -4273,6 +4382,10 @@ func (v *BotTabView) botStore() *bot.Store {
 func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 	uiRenderMu.Lock()
 	defer uiRenderMu.Unlock()
+	v.refreshQueuesAndVarsLocked(b)
+}
+
+func (v *BotTabView) refreshQueuesAndVarsLocked(b config.BotAutomationConfig) {
 
 	if v.queuesBox != nil {
 		statsByID := make(map[string]bot.QueueStat)
@@ -4318,9 +4431,18 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 			var trailing fyne.CanvasObject
 			if !isBuiltIn {
 				delBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-						if idx < len(cfg.Queues) {
-							cfg.Queues = slices.Delete(cfg.Queues, idx, idx+1)
+					msg := fmt.Sprintf("Delete execution queue %q?\n\nActions assigned to this queue will fall back to the default queue.", q.Name)
+					v.confirmDestructiveAction("Delete Queue", msg, "Delete", func() {
+						deleted := false
+						_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+							delIdx := findItemIndexByID(cfg.Queues, q.ID, idx, func(it config.BotQueueDef) string { return it.ID })
+							if delIdx >= 0 {
+								cfg.Queues = slices.Delete(cfg.Queues, delIdx, delIdx+1)
+								deleted = true
+							}
+						})
+						if deleted {
+							v.reportStatus(fmt.Sprintf("✓ Deleted queue %q.", q.Name))
 						}
 					})
 				})
@@ -5488,6 +5610,90 @@ func (e *botForEachEditor) ApplyTo(dst *config.BotSubActionDef) {
 		itemVar = "item"
 	}
 	dst.ItemVar = itemVar
+	delayMs, _ := strconv.Atoi(strings.TrimSpace(e.delayEntry.Text))
+	dst.DelayMs = max(0, delayMs)
+	dst.StopOnBreak = e.stopOnBreakChk.Checked
+}
+
+type botRepeatEditor struct {
+	targetMap       map[string]string
+	countEntry      *widget.Entry
+	targetActSelect *widget.Select
+	delayEntry      *widget.Entry
+	stopOnBreakChk  *widget.Check
+	root            *fyne.Container
+}
+
+func newBotRepeatEditor(
+	win fyne.Window,
+	cur config.BotSubActionDef,
+	targetActLabels []string,
+	targetMap, targetRevMap map[string]string,
+	numericVars []TemplateVar,
+	onStatus func(string),
+) *botRepeatEditor {
+	ed := &botRepeatEditor{
+		targetMap: targetMap,
+	}
+	ed.countEntry = widget.NewEntry()
+	ed.countEntry.SetPlaceHolder("3 or %var%")
+	countText := strings.TrimSpace(cur.RepeatCount)
+	if countText == "" && strings.TrimSpace(cur.ID) == "" {
+		countText = "3"
+	}
+	ed.countEntry.SetText(countText)
+	countRow := withBotVarHelpVars(win, "Repeat Count", ed.countEntry, numericVars, onStatus)
+
+	ed.targetActSelect = widget.NewSelect(targetActLabels, nil)
+	if lbl, ok := targetRevMap[cur.TargetActionID]; ok {
+		ed.targetActSelect.SetSelected(lbl)
+	} else if len(targetActLabels) > 0 {
+		ed.targetActSelect.SetSelected(targetActLabels[0])
+	}
+	targetActTrigger := newSearchableSelectTrigger(ed.targetActSelect, "Select target action...", func() {
+		openSearchablePickerDialog(
+			win,
+			"Pick Target Action",
+			"Search Bot actions...",
+			botActionLabelsToPickerItems(targetActLabels, targetMap),
+			targetMap[ed.targetActSelect.Selected],
+			func(it botPickerItem) {
+				ed.targetActSelect.SetSelected(it.Label)
+			},
+		)
+	})
+
+	ed.delayEntry = widget.NewEntry()
+	ed.delayEntry.SetPlaceHolder("0")
+	ed.delayEntry.SetText(strconv.Itoa(max(0, cur.DelayMs)))
+
+	ed.stopOnBreakChk = widget.NewCheck("Stop loop if target action stops (Break / Error)", nil)
+	ed.stopOnBreakChk.SetChecked(cur.StopOnBreak)
+
+	hintLbl := widget.NewLabel("Runs the target action N times in order (literal number or %variable%). Each iteration sets %loopIndex% (0-based), %loopIteration% (1-based), and %loopCount%. Unchecked Break/Error skips only the current iteration; capped at 250 runs.")
+	hintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	hintLbl.Wrapping = fyne.TextWrapWord
+
+	form := widget.NewForm(
+		widget.NewFormItem("Repeat Count", countRow),
+		widget.NewFormItem("Target Action", targetActTrigger),
+		widget.NewFormItem("Delay Between Runs (ms)", ed.delayEntry),
+		widget.NewFormItem("On Break / Error", ed.stopOnBreakChk),
+	)
+	ed.root = container.NewVBox(form, hintLbl)
+	return ed
+}
+
+func (e *botRepeatEditor) CanvasObject() fyne.CanvasObject {
+	return e.root
+}
+
+func (e *botRepeatEditor) ApplyTo(dst *config.BotSubActionDef) {
+	if dst == nil {
+		return
+	}
+	dst.RepeatCount = strings.TrimSpace(e.countEntry.Text)
+	dst.TargetActionID = e.targetMap[e.targetActSelect.Selected]
 	delayMs, _ := strconv.Atoi(strings.TrimSpace(e.delayEntry.Text))
 	dst.DelayMs = max(0, delayMs)
 	dst.StopOnBreak = e.stopOnBreakChk.Checked

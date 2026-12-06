@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **Bot Action Repeat Sub-Action, Drag-and-Drop / Arrow Nested Reordering & Delete Confirmations (`pkg/config`, `internal/bot`, `internal/ui`)**:
+  - Added the **Repeat Action (Loop N Times)** (`repeat`) sub-action supporting literal counts or `%variable%` counts (capped safely at `250` runs), inter-iteration delays (`DelayMs`), `StopOnBreak`, and loop tokens `%loopIndex%` (0-based), `%loopIteration%` (1-based), and `%loopCount%` across both `repeat` and `foreach`.
+  - Upgraded Bot step reordering with a drop-on-release drag handle (`≡` with a live Sky Blue insertion bar & destination badge), boundary-crossing `↑` / `↓` buttons that step directly into/between/out of `Then` and `Else` branches, and a `⇄` quick branch picker (`Move Step To...`) with cycle and max-nesting depth protection.
+  - Added destructive confirmation prompts (`DangerImportance`) before deleting Actions (listing step count and referencing Commands, Triggers, Timers, Voice Commands, and caller Actions), Sub-Action steps (warning on nested child steps), Chat Commands, Event Triggers, Timers, Voice Commands, and Custom Execution Queues.
 - **Named Additional Audio Outputs & Built-In Alert Tones (`pkg/audio`, `pkg/config`, `pkg/queue`, `internal/app`, `internal/bot`, `internal/ui`)**:
   - Added `AudioConfig.Outputs` (`AudioOutputDef`) and Settings → Audio **Additional Audio Outputs** CRUD management (`Test`, `Edit`, `Delete`) for defining private WASAPI playback devices alongside the Primary Output Device without breaking existing configs or backups.
   - Added strict fail-closed secondary player isolation (`audio.NewStrictPlayer`) and `Session` extra output pool management (`SyncAudioOutputs`, panic stop/reset, shutdown cleanup) so disconnected private devices never leak reminders onto the primary stream bus.

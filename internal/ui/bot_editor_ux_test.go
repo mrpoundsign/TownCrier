@@ -1,0 +1,562 @@
+package ui
+
+import (
+	"strings"
+	"testing"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/widget"
+	"github.com/stretchr/testify/require"
+
+	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/secrets"
+)
+
+func TestBotRepeatEditorSummaryAndPicker(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Repeat Editor Test")
+	defer win.Close()
+
+	var repeatPicker *botPickerItem
+	for _, it := range botSubActionKindPickerItems() {
+		if it.Key == "repeat" {
+			cp := it
+			repeatPicker = &cp
+			break
+		}
+	}
+	require.NotNil(t, repeatPicker)
+	require.Equal(t, "Variables & Logic", repeatPicker.Group)
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "beeps", Scope: "global_persistent", Kind: "int", DefaultValue: "3"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-beep", Name: "Beep Private", Enabled: true},
+	}
+
+	numVars := BotNumericTemplateVars(cfg.Bot, nil, nil)
+	var hasLoopIter bool
+	for _, tv := range numVars {
+		if tv.Var == "%loopIteration%" {
+			hasLoopIter = true
+			break
+		}
+	}
+	require.True(t, hasLoopIter, "expected %%loopIteration%% in BotNumericTemplateVars")
+
+	view := NewBotTabView(win, nil, nil)
+	targetLabels := []string{"Beep Private"}
+	targetMap := map[string]string{"Beep Private": "act-beep"}
+	targetRev := map[string]string{"act-beep": "Beep Private"}
+
+	// Blank new step defaults RepeatCount to "3".
+	edNew := newBotRepeatEditor(win, config.BotSubActionDef{Kind: "repeat"}, targetLabels, targetMap, targetRev, numVars, nil)
+	require.Equal(t, "3", edNew.countEntry.Text)
+
+	// Existing step loads values cleanly and ApplyTo persists edits.
+	existing := config.BotSubActionDef{
+		ID:             "sa-rep",
+		Kind:           "repeat",
+		Enabled:        true,
+		RepeatCount:    "%global.beeps%",
+		TargetActionID: "act-beep",
+		DelayMs:        250,
+		StopOnBreak:    true,
+	}
+	ed := newBotRepeatEditor(win, existing, targetLabels, targetMap, targetRev, numVars, nil)
+	require.Equal(t, "%global.beeps%", ed.countEntry.Text)
+	require.True(t, ed.stopOnBreakChk.Checked)
+
+	ed.countEntry.SetText("5")
+	ed.delayEntry.SetText("400")
+	ed.stopOnBreakChk.SetChecked(true)
+	var applied config.BotSubActionDef
+	applied.Kind = "repeat"
+	ed.ApplyTo(&applied)
+	require.Equal(t, "5", applied.RepeatCount)
+	require.Equal(t, "act-beep", applied.TargetActionID)
+	require.Equal(t, 400, applied.DelayMs)
+	require.True(t, applied.StopOnBreak)
+
+	sum := view.summarizeSubAction(cfg.Bot, applied)
+	require.Equal(t, "Repeat 5 time(s) -> Beep Private (400ms delay, stop on break)", sum)
+
+	sumEmpty := view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{Kind: "repeat", TargetActionID: "act-beep"})
+	require.Equal(t, "Repeat 0 time(s) -> Beep Private", sumEmpty)
+}
+
+func TestSubActionMoveTreeAndBoundaryArrows(t *testing.T) {
+	act := config.BotActionDef{
+		ID:      "act-tree",
+		Name:    "Tree Test",
+		Enabled: true,
+		SubActions: []config.BotSubActionDef{
+			{ID: "A", Kind: "comment", Text: "Step A", Enabled: true},
+			{
+				ID:       "IF1",
+				Kind:     "if_else",
+				LHS:      "%user%",
+				Operator: "not_empty",
+				Enabled:  true,
+				ThenSubActions: []config.BotSubActionDef{
+					{ID: "T1", Kind: "comment", Text: "Then 1", Enabled: true},
+				},
+				ElseSubActions: []config.BotSubActionDef{
+					{ID: "E1", Kind: "comment", Text: "Else 1", Enabled: true},
+				},
+			},
+			{ID: "B", Kind: "comment", Text: "Step B", Enabled: true},
+		},
+	}
+
+	// 1. Cycle protection: cannot move IF1 into its own Then or Else branch.
+	require.False(t, moveSubAction(&act, subActionLoc{stepIdx: 1}, []subActionBranchRef{{stepIdx: 1, branch: "then"}}, 0))
+	require.False(t, moveSubAction(&act, subActionLoc{stepIdx: 1}, []subActionBranchRef{{stepIdx: 1, branch: "else"}}, 0))
+
+	// 2. Move A (at index 0, BEFORE IF1 at index 1) into IF1.Else[0]: verifies index adjustment for IF1 (1 -> 0).
+	require.True(t, moveSubAction(&act, subActionLoc{stepIdx: 0}, []subActionBranchRef{{stepIdx: 1, branch: "else"}}, 0))
+	require.Len(t, act.SubActions, 2)
+	require.Equal(t, "IF1", act.SubActions[0].ID)
+	require.Equal(t, "B", act.SubActions[1].ID)
+	require.Equal(t, []string{"A", "E1"}, []string{act.SubActions[0].ElseSubActions[0].ID, act.SubActions[0].ElseSubActions[1].ID})
+
+	// 3. Move B into IF1.Then[0].
+	require.True(t, moveSubAction(&act, subActionLoc{stepIdx: 1}, []subActionBranchRef{{stepIdx: 0, branch: "then"}}, 0))
+	require.Len(t, act.SubActions, 1)
+	require.Equal(t, []string{"B", "T1"}, []string{act.SubActions[0].ThenSubActions[0].ID, act.SubActions[0].ThenSubActions[1].ID})
+
+	// 4. Boundary-crossing Down / Up arrows walk Root -> Expanded Then -> Else -> Root cleanly.
+	// Put B back above IF1: now Root = [B, IF1(Then:[T1], Else:[A, E1])]
+	require.True(t, moveSubAction(&act, subActionLoc{path: []subActionBranchRef{{stepIdx: 0, branch: "then"}}, stepIdx: 0}, nil, 0))
+	require.Equal(t, []string{"B", "IF1"}, []string{act.SubActions[0].ID, act.SubActions[1].ID})
+
+	allExpanded := func(_ []subActionBranchRef, _ config.BotSubActionDef, _ int) bool { return true }
+	noneExpanded := func(_ []subActionBranchRef, _ config.BotSubActionDef, _ int) bool { return false }
+
+	// From B above expanded IF1 -> enters IF1.Then[0].
+	dPath, dIdx, dOK := computeStepDownTarget(&act, subActionLoc{stepIdx: 0}, allExpanded)
+	require.True(t, dOK)
+	require.Equal(t, []subActionBranchRef{{stepIdx: 1, branch: "then"}}, dPath)
+	require.Equal(t, 0, dIdx)
+	require.True(t, moveSubAction(&act, subActionLoc{stepIdx: 0}, dPath, dIdx))
+	require.Equal(t, "IF1", act.SubActions[0].ID)
+	require.Equal(t, []string{"B", "T1"}, []string{act.SubActions[0].ThenSubActions[0].ID, act.SubActions[0].ThenSubActions[1].ID})
+
+	// B at Then[0] Down -> swaps with T1 -> Then[1].
+	dPath, dIdx, dOK = computeStepDownTarget(&act, subActionLoc{path: []subActionBranchRef{{stepIdx: 0, branch: "then"}}, stepIdx: 0}, allExpanded)
+	require.True(t, dOK)
+	require.True(t, moveSubAction(&act, subActionLoc{path: []subActionBranchRef{{stepIdx: 0, branch: "then"}}, stepIdx: 0}, dPath, dIdx))
+	require.Equal(t, []string{"T1", "B"}, []string{act.SubActions[0].ThenSubActions[0].ID, act.SubActions[0].ThenSubActions[1].ID})
+
+	// B at bottom of Then -> Down hops to Else[0].
+	dPath, dIdx, dOK = computeStepDownTarget(&act, subActionLoc{path: []subActionBranchRef{{stepIdx: 0, branch: "then"}}, stepIdx: 1}, allExpanded)
+	require.True(t, dOK)
+	require.Equal(t, []subActionBranchRef{{stepIdx: 0, branch: "else"}}, dPath)
+	require.Equal(t, 0, dIdx)
+	require.True(t, moveSubAction(&act, subActionLoc{path: []subActionBranchRef{{stepIdx: 0, branch: "then"}}, stepIdx: 1}, dPath, dIdx))
+	require.Equal(t, "B", act.SubActions[0].ElseSubActions[0].ID)
+
+	// B at top of Else -> Up hops back to bottom of Then.
+	uPath, uIdx, uOK := computeStepUpTarget(&act, subActionLoc{path: []subActionBranchRef{{stepIdx: 0, branch: "else"}}, stepIdx: 0}, allExpanded)
+	require.True(t, uOK)
+	require.Equal(t, []subActionBranchRef{{stepIdx: 0, branch: "then"}}, uPath)
+	require.Equal(t, 1, uIdx)
+
+	// B at bottom of Else -> Down pops out below IF1 at Root[1].
+	require.True(t, moveSubAction(&act, subActionLoc{path: []subActionBranchRef{{stepIdx: 0, branch: "else"}}, stepIdx: 0}, []subActionBranchRef{{stepIdx: 0, branch: "else"}}, 3))
+	dPath, dIdx, dOK = computeStepDownTarget(&act, subActionLoc{path: []subActionBranchRef{{stepIdx: 0, branch: "else"}}, stepIdx: 2}, allExpanded)
+	require.True(t, dOK)
+	require.Empty(t, dPath)
+	require.Equal(t, 1, dIdx)
+	require.True(t, moveSubAction(&act, subActionLoc{path: []subActionBranchRef{{stepIdx: 0, branch: "else"}}, stepIdx: 2}, dPath, dIdx))
+	require.Equal(t, []string{"IF1", "B"}, []string{act.SubActions[0].ID, act.SubActions[1].ID})
+
+	// Collapsed IF1: Up from B skips IF1 and lands above IF1 (Root[0]).
+	uPath, uIdx, uOK = computeStepUpTarget(&act, subActionLoc{stepIdx: 1}, noneExpanded)
+	require.True(t, uOK)
+	require.Empty(t, uPath)
+	require.Equal(t, 0, uIdx)
+
+	// 5. Move target picker options list Root + Then + Else cleanly.
+	targets := collectSubActionMoveTargets(&act, subActionLoc{stepIdx: 1})
+	targetLabels := make([]string, 0, len(targets))
+	for _, tgt := range targets {
+		targetLabels = append(targetLabels, tgt.label)
+	}
+	require.Contains(t, targetLabels, "Root (Top)")
+	require.Contains(t, targetLabels, "If #1 (%user% not_empty) → Then")
+	require.Contains(t, targetLabels, "If #1 (%user% not_empty) → Else")
+
+	// 6. Max nesting depth guard rejects moving child-bearing If into depth maxSubActionNestingDepth.
+	deepLeaf := config.BotSubActionDef{ID: "leaf", Kind: "comment", Text: "deep", Enabled: true}
+	nestedIfWithChild := config.BotSubActionDef{
+		ID: "if-parent", Kind: "if_else", Enabled: true,
+		ThenSubActions: []config.BotSubActionDef{deepLeaf},
+	}
+	// Build depth 6 chain: If0 -> If1 -> ... -> If5 (len(path)=6 points into If5.Then).
+	cur := &config.BotActionDef{
+		ID:      "act-deep",
+		Enabled: true,
+		SubActions: []config.BotSubActionDef{
+			nestedIfWithChild,
+			{
+				ID: "d0", Kind: "if_else", Enabled: true,
+				ThenSubActions: []config.BotSubActionDef{{
+					ID: "d1", Kind: "if_else", Enabled: true,
+					ThenSubActions: []config.BotSubActionDef{{
+						ID: "d2", Kind: "if_else", Enabled: true,
+						ThenSubActions: []config.BotSubActionDef{{
+							ID: "d3", Kind: "if_else", Enabled: true,
+							ThenSubActions: []config.BotSubActionDef{{
+								ID: "d4", Kind: "if_else", Enabled: true,
+								ThenSubActions: []config.BotSubActionDef{{
+									ID: "d5", Kind: "if_else", Enabled: true,
+								}},
+							}},
+						}},
+					}},
+				}},
+			},
+		},
+	}
+	path6 := []subActionBranchRef{
+		{stepIdx: 1, branch: "then"},
+		{stepIdx: 0, branch: "then"},
+		{stepIdx: 0, branch: "then"},
+		{stepIdx: 0, branch: "then"},
+		{stepIdx: 0, branch: "then"},
+		{stepIdx: 0, branch: "then"},
+	}
+	// Subtree depth of nestedIfWithChild is 1; 6 + 1 = 7 > 6 -> rejected!
+	require.False(t, canMoveSubActionTo(cur, subActionLoc{stepIdx: 0}, path6))
+	// Depth 5 (path5) + 1 = 6 <= 6 -> allowed!
+	require.True(t, canMoveSubActionTo(cur, subActionLoc{stepIdx: 0}, path6[:5]))
+}
+
+func TestSubActionDropSlotsAndDragHandle(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	act := config.BotActionDef{
+		ID:      "act-drag",
+		Name:    "Drag Flow",
+		Enabled: true,
+		SubActions: []config.BotSubActionDef{
+			{ID: "step-a", Kind: "comment", Text: "Alpha", Enabled: true},
+			{
+				ID: "step-if", Kind: "if_else", LHS: "%user%", Operator: "not_empty", Enabled: true,
+			},
+			{ID: "step-b", Kind: "comment", Text: "Beta", Enabled: true},
+		},
+	}
+
+	// Pure geometry slot tests (dedupe + empty branch target + cycle filter).
+	rects := []subActionAnchorRect{
+		{x: 10, y: 0, width: 400, height: 36, path: nil, stepIdx: 0, branchLabel: "Root"},
+		{x: 10, y: 38, width: 400, height: 140, path: nil, stepIdx: 1, branchLabel: "Root"},
+		{x: 32, y: 92, width: 360, height: 22, path: []subActionBranchRef{{stepIdx: 1, branch: "then"}}, isEmptyBranch: true, branchLabel: "If #2 → Then"},
+		{x: 32, y: 140, width: 360, height: 22, path: []subActionBranchRef{{stepIdx: 1, branch: "else"}}, isEmptyBranch: true, branchLabel: "If #2 → Else"},
+		{x: 10, y: 180, width: 400, height: 36, path: nil, stepIdx: 2, branchLabel: "Root"},
+	}
+
+	slotsForA := buildSubActionDropSlots(&act, subActionLoc{stepIdx: 0}, rects)
+	closestThen, ok := findClosestDropSlot(slotsForA, 102)
+	require.True(t, ok)
+	require.Equal(t, []subActionBranchRef{{stepIdx: 1, branch: "then"}}, closestThen.path)
+	require.Equal(t, 0, closestThen.insertIdx)
+
+	// Dragging IF itself filters out its own Then/Else branch slots cleanly.
+	slotsForIf := buildSubActionDropSlots(&act, subActionLoc{stepIdx: 1}, rects)
+	for _, s := range slotsForIf {
+		require.Empty(t, s.path, "dragging IF should filter out nested Then/Else child slots")
+	}
+
+	// Full BotTabView drop-on-release drag handle test.
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{act}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("Drag Handle Test")
+	defer win.Close()
+
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) { lastStatus = msg })
+	tabs := view.Build().(*container.AppTabs)
+	tabs.SelectIndex(1)
+	view.selectedActionID = "act-drag"
+	ifKey := view.ifStepExpandKey("act-drag", nil, act.SubActions[1], 1)
+	view.expandedIfSteps[ifKey] = true
+
+	// Provide deterministic vertical positions for headless driver coordinate mapping.
+	view.dragPosFn = func(obj fyne.CanvasObject) fyne.Position {
+		if obj == view.actionsDragLayer {
+			return fyne.NewPos(0, 0)
+		}
+		if h, isHandle := obj.(*subActionDragHandle); isHandle {
+			return fyne.NewPos(16, float32(h.stepIdx)*40+10)
+		}
+		var hasAlpha, hasIf, hasThenEmpty, hasElseEmpty, hasBeta bool
+		findWidgetsInTree(obj, func(o fyne.CanvasObject) {
+			if lbl, ok := o.(*widget.Label); ok {
+				switch {
+				case strings.Contains(lbl.Text, "Alpha"):
+					hasAlpha = true
+				case strings.Contains(lbl.Text, "If %user%"):
+					hasIf = true
+				case strings.Contains(lbl.Text, "(no Then steps)"):
+					hasThenEmpty = true
+				case strings.Contains(lbl.Text, "(no Else steps)"):
+					hasElseEmpty = true
+				case strings.Contains(lbl.Text, "Beta"):
+					hasBeta = true
+				}
+			}
+		})
+		switch {
+		case hasThenEmpty && hasElseEmpty:
+			return fyne.NewPos(32, 160)
+		case hasElseEmpty:
+			return fyne.NewPos(32, 150)
+		case hasThenEmpty:
+			return fyne.NewPos(32, 110)
+		case hasAlpha:
+			return fyne.NewPos(12, 10)
+		case hasIf:
+			return fyne.NewPos(12, 50)
+		case hasBeta:
+			return fyne.NewPos(12, 200)
+		default:
+			return fyne.NewPos(12, 85)
+		}
+	}
+
+	view.Refresh()
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(960, 700))
+	if view.actionsDragLayer != nil {
+		view.actionsDragLayer.Resize(fyne.NewSize(620, 500))
+	}
+
+	var handles []*subActionDragHandle
+	findWidgetsInTree(view.actionsBox, func(o fyne.CanvasObject) {
+		if h, ok := o.(*subActionDragHandle); ok {
+			handles = append(handles, h)
+		}
+	})
+	require.Len(t, handles, 3)
+
+	dragHandleA := handles[0]
+	// Below 6px deadzone -> should not show indicator or move step on release.
+	dragHandleA.Dragged(&fyne.DragEvent{Position: fyne.NewPos(2, 2), Dragged: fyne.Delta{DX: 2, DY: 2}})
+	require.False(t, view.isSubActionDragIndicatorVisible())
+	dragHandleA.DragEnd()
+	require.Len(t, sess.Config().Bot.Actions[0].SubActions, 3)
+
+	// Drag past deadzone over Then empty slot (~Y=121 -> handle at Y=10 + ev.Position.Y=111) and release.
+	dragHandleA.Dragged(&fyne.DragEvent{Position: fyne.NewPos(0, 111), Dragged: fyne.Delta{DX: 0, DY: 111}})
+	require.True(t, view.isSubActionDragIndicatorVisible())
+	require.Contains(t, view.actionsDragBadgeTxt.Text, "Then")
+
+	dragHandleA.DragEnd()
+	require.False(t, view.isSubActionDragIndicatorVisible())
+	require.Contains(t, lastStatus, "Moved step")
+
+	updatedAct := sess.Config().Bot.Actions[0]
+	require.Len(t, updatedAct.SubActions, 2)
+	require.Equal(t, "step-if", updatedAct.SubActions[0].ID)
+	require.Len(t, updatedAct.SubActions[0].ThenSubActions, 1)
+	require.Equal(t, "step-a", updatedAct.SubActions[0].ThenSubActions[0].ID)
+}
+
+func TestBotTabDeleteConfirmations(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Queues = append(cfg.Bot.Queues, config.BotQueueDef{ID: "q-vip", Name: "VIP Queue", Blocking: true})
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{ID: "cmd-1", Name: "Hi Command", Trigger: "!hi", ActionID: "act-main", Enabled: true},
+	}
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{ID: "trig-1", Name: "Sub Alert", Source: "platform_event", EventKind: "sub", ActionID: "act-main", Enabled: true},
+	}
+	cfg.Bot.Timers = []config.BotTimerDef{
+		{ID: "tm-1", Name: "Mute Beep Timer", IntervalSeconds: 30, ActionID: "act-main", Enabled: true},
+	}
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-1", Name: "Check Mute Voice", Phrase: "am i muted", ActionID: "act-main", Enabled: true},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-main",
+			Name:    "Main Flow",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "sa-if", Kind: "if_else", LHS: "%user%", Operator: "not_empty", Enabled: true,
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "sa-t1", Kind: "comment", Text: "Child 1", Enabled: true},
+						{ID: "sa-t2", Kind: "comment", Text: "Child 2", Enabled: true},
+					},
+				},
+				{ID: "sa-tail", Kind: "comment", Text: "Tail Step", Enabled: true},
+			},
+		},
+		{
+			ID:      "act-caller",
+			Name:    "Caller Flow",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "sa-call", Kind: "run_action", TargetActionID: "act-main", Enabled: true},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("Delete Confirmations Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+	view.selectedActionID = "act-main"
+	view.Refresh()
+
+	type promptReq struct {
+		title   string
+		message string
+		label   string
+		confirm func()
+	}
+	var prompts []promptReq
+	view.confirmActionFn = func(title, message, confirmLabel string, onConfirm func()) {
+		prompts = append(prompts, promptReq{title: title, message: message, label: confirmLabel, confirm: onConfirm})
+	}
+	pop := func() promptReq {
+		require.NotEmpty(t, prompts)
+		p := prompts[len(prompts)-1]
+		prompts = prompts[:len(prompts)-1]
+		return p
+	}
+	trashButtonsIn := func(root fyne.CanvasObject, icon fyne.Resource) []*widget.Button {
+		var btns []*widget.Button
+		findWidgetsInTree(root, func(o fyne.CanvasObject) {
+			if b, ok := o.(*widget.Button); ok && b.Icon == icon && b.Text == "" {
+				btns = append(btns, b)
+			}
+		})
+		return btns
+	}
+
+	// 1. Step delete confirmation warns about nested child steps; Cancel keeps, Confirm deletes.
+	actTrashBtns := trashButtonsIn(view.actionsBox, resIconTrashMuted)
+	// [0] is action card delete button, [1] is step 1 (if_else), [2] is step 2 (tail).
+	require.GreaterOrEqual(t, len(actTrashBtns), 3)
+	test.Tap(actTrashBtns[1])
+	p := pop()
+	require.Equal(t, "Delete Step", p.title)
+	require.Equal(t, "Delete", p.label)
+	require.Contains(t, p.message, "2 nested child step(s)")
+	require.Len(t, sess.Config().Bot.Actions[0].SubActions, 2) // Cancel/unconfirmed keeps
+	p.confirm()
+	require.Len(t, sess.Config().Bot.Actions[0].SubActions, 1)
+
+	// 2. Action delete confirmation lists Command/Trigger/Timer/Voice/Action references; Confirm deletes.
+	actTrashBtns = trashButtonsIn(view.actionsBox, resIconTrashMuted)
+	require.GreaterOrEqual(t, len(actTrashBtns), 1)
+	test.Tap(actTrashBtns[0])
+	p = pop()
+	require.Equal(t, "Delete Action", p.title)
+	require.Contains(t, p.message, "Main Flow")
+	require.Contains(t, p.message, "Command !hi")
+	require.Contains(t, p.message, "Trigger Sub Alert")
+	require.Contains(t, p.message, "Timer Mute Beep Timer")
+	require.Contains(t, p.message, "Voice Command Check Mute Voice")
+	require.Contains(t, p.message, "Action Caller Flow")
+	require.Len(t, sess.Config().Bot.Actions, 2)
+	p.confirm()
+	require.Len(t, sess.Config().Bot.Actions, 1)
+
+	// 3. Chat Command delete confirmation.
+	cmdBtns := findThemeDeleteButtons(view.commandsBox)
+	require.Len(t, cmdBtns, 1)
+	test.Tap(cmdBtns[0])
+	p = pop()
+	require.Equal(t, "Delete Command", p.title)
+	require.Contains(t, p.message, "!hi")
+	require.Len(t, sess.Config().Bot.Commands, 1)
+	p.confirm()
+	require.Empty(t, sess.Config().Bot.Commands)
+
+	// 4. Event Trigger delete confirmation.
+	trigBtns := findThemeDeleteButtons(view.triggersBox)
+	require.Len(t, trigBtns, 1)
+	test.Tap(trigBtns[0])
+	p = pop()
+	require.Equal(t, "Delete Trigger", p.title)
+	require.Contains(t, p.message, "Sub Alert")
+	require.Len(t, sess.Config().Bot.Triggers, 1)
+	p.confirm()
+	require.Empty(t, sess.Config().Bot.Triggers)
+
+	// 5. Timer delete confirmation.
+	timerBtns := findThemeDeleteButtons(view.timersBox)
+	require.Len(t, timerBtns, 1)
+	test.Tap(timerBtns[0])
+	p = pop()
+	require.Equal(t, "Delete Timer", p.title)
+	require.Contains(t, p.message, "Mute Beep Timer")
+	require.Len(t, sess.Config().Bot.Timers, 1)
+	p.confirm()
+	require.Empty(t, sess.Config().Bot.Timers)
+
+	// 6. Voice Command delete confirmation.
+	vcBtns := findThemeDeleteButtons(view.voiceCmdsBox)
+	require.Len(t, vcBtns, 1)
+	test.Tap(vcBtns[0])
+	p = pop()
+	require.Equal(t, "Delete Voice Command", p.title)
+	require.Contains(t, p.message, "Check Mute Voice")
+	require.Len(t, sess.Config().Bot.VoiceCommands, 1)
+	p.confirm()
+	require.Empty(t, sess.Config().Bot.VoiceCommands)
+
+	// 7. Custom Queue delete confirmation.
+	qBtns := trashButtonsIn(view.queuesBox, resIconTrashMuted)
+	require.Len(t, qBtns, 1)
+	test.Tap(qBtns[0])
+	p = pop()
+	require.Equal(t, "Delete Queue", p.title)
+	require.Contains(t, p.message, "VIP Queue")
+	require.Len(t, sess.Config().Bot.Queues, 3) // default, concurrent, q-vip
+	p.confirm()
+	require.Len(t, sess.Config().Bot.Queues, 2)
+}
+
+func findThemeDeleteButtons(root fyne.CanvasObject) []*widget.Button {
+	var out []*widget.Button
+	findWidgetsInTree(root, func(o fyne.CanvasObject) {
+		if b, ok := o.(*widget.Button); ok && b.Text == "" && b.Importance == widget.MediumImportance && b.Icon != nil {
+			out = append(out, b)
+		}
+	})
+	return out
+}

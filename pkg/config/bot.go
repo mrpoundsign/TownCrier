@@ -167,6 +167,7 @@ type BotActionDef struct {
 //   - "http_request": method, url, body, headers, save_var
 //   - "run_action": target_action_id
 //   - "foreach": list_source, target_action_id, item_var, delay_ms, stop_on_break
+//   - "repeat": repeat_count, target_action_id, delay_ms, stop_on_break
 //   - "overlay_broadcast": plugin_uuid, event_name, payload
 //   - "obs": obs_operation, scene, source, item_enabled, input, muted, text
 //   - "voice_subtitles": operation ("pause"|"resume"|"toggle"|"clear")
@@ -234,6 +235,7 @@ type BotSubActionDef struct {
 	TargetActionID  string            `json:"target_action_id,omitempty"`
 	ListSource      string            `json:"list_source,omitempty"`
 	ItemVar         string            `json:"item_var,omitempty"`
+	RepeatCount     string            `json:"repeat_count,omitempty"`
 	StopOnBreak     bool              `json:"stop_on_break,omitempty"`
 	FilePath        string            `json:"file_path,omitempty"`
 

@@ -246,3 +246,35 @@ func TestRefactorBotVariableUsages_DeckVisualAndPreserveInternalParams(t *testin
 	require.Equal(t, "%session.micTitle%", cfg.Actions[0].SubActions[1].Params["__tc_script_ref"])
 	require.Equal(t, "%global.micLabel%", cfg.Actions[0].SubActions[1].Params["mode"])
 }
+
+func TestRefactorAndCloneBotRepeatCount(t *testing.T) {
+	cfg := BotAutomationConfig{
+		Enabled: true,
+		Actions: []BotActionDef{
+			{
+				ID:      "act-1",
+				Enabled: true,
+				SubActions: []BotSubActionDef{
+					{
+						ID:             "sa-rep",
+						Kind:           "repeat",
+						Enabled:        true,
+						RepeatCount:    "%global.beeps%",
+						TargetActionID: "act-beep",
+						DelayMs:        250,
+						StopOnBreak:    true,
+					},
+				},
+			},
+		},
+	}
+
+	cloned := cloneBotAutomationConfig(cfg)
+	cloned.Actions[0].SubActions[0].RepeatCount = "9"
+	require.Equal(t, "%global.beeps%", cfg.Actions[0].SubActions[0].RepeatCount)
+
+	stats := RefactorBotVariableUsages(&cfg, "global", "beeps", "session", "beepCount", "int")
+	require.Equal(t, 1, stats.ActionsUpdated)
+	require.Equal(t, 1, stats.ReferencesUpdated)
+	require.Equal(t, "%session.beepCount%", cfg.Actions[0].SubActions[0].RepeatCount)
+}

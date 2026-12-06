@@ -1218,10 +1218,10 @@ func TestBotTabLongSubActionWrapsWithoutOverlap(t *testing.T) {
 		if !ok {
 			return false
 		}
-		if len(c.Objects) == 2 {
+		if len(c.Objects) >= 2 {
 			if lbl, okL := c.Objects[0].(*widget.Label); okL && strings.HasPrefix(lbl.Text, "1. Send Chat (Twitch):") {
 				stepLbl = lbl
-				rightControls = c.Objects[1]
+				rightControls = c.Objects[len(c.Objects)-1]
 				return true
 			}
 		}

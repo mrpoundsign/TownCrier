@@ -170,6 +170,7 @@ func refactorSubActionVars(sa *BotSubActionDef, oldScope, oldName, newScope, new
 		rewriteField(&sa.LHS)
 		rewriteField(&sa.RHS)
 		rewriteField(&sa.ListSource)
+		rewriteField(&sa.RepeatCount)
 		rewriteField(&sa.URL)
 		rewriteField(&sa.Body)
 		for k, v := range sa.Headers {

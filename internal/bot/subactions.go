@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -23,6 +24,7 @@ import (
 const (
 	maxActionDepth       = 8
 	maxForEachIterations = 250
+	maxRepeatIterations  = 250
 )
 
 type execState struct {
@@ -629,6 +631,7 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			}
 			childArgs[itemKey] = elem
 			childArgs["loopIndex"] = strconv.Itoa(i)
+			childArgs["loopIteration"] = strconv.Itoa(i + 1)
 			childArgs["loopCount"] = totalStr
 			if st.traceEnabled() {
 				st.traceDepth++
@@ -654,16 +657,13 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			if childState.broken && sa.StopOnBreak {
 				break
 			}
-			if sa.DelayMs > 0 && i+1 < len(items) {
-				timer := time.NewTimer(time.Duration(sa.DelayMs) * time.Millisecond)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
+			if sa.DelayMs > 0 && i+1 < len(items) && !waitSubActionDelay(ctx, sa.DelayMs) {
+				return
 			}
 		}
+
+	case "repeat":
+		e.execRepeatSubAction(ctx, cfg, sa, st, stepStart)
 
 	case "overlay_broadcast":
 		if e.bridge.OverlayBroadcast == nil {
@@ -2369,5 +2369,131 @@ func (e *Engine) execRandomGroupSubAction(ctx context.Context, cfg config.BotAut
 		defer func() { st.traceDepth-- }()
 	}
 	e.executeSubAction(ctx, cfg, enabled[chosenIdx], st)
+}
+
+func findBotActionByIDOrName(cfg config.BotAutomationConfig, targetID string) *config.BotActionDef {
+	for i := range cfg.Actions {
+		if cfg.Actions[i].ID == targetID || strings.EqualFold(cfg.Actions[i].Name, targetID) {
+			return &cfg.Actions[i]
+		}
+	}
+	return nil
+}
+
+func waitSubActionDelay(ctx context.Context, delayMs int) bool {
+	if delayMs <= 0 {
+		return true
+	}
+	timer := time.NewTimer(time.Duration(delayMs) * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func parseRepeatCount(raw string) (int, bool) {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(clean); err == nil {
+		return n, true
+	}
+	f, err := strconv.ParseFloat(clean, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	if f > float64(maxRepeatIterations) {
+		if f > float64(math.MaxInt32) {
+			return maxRepeatIterations + 1, true
+		}
+		return int(f), true
+	}
+	if f <= 0 {
+		return 0, true
+	}
+	return int(f), true
+}
+
+func (e *Engine) execRepeatSubAction(ctx context.Context, cfg config.BotAutomationConfig, sa config.BotSubActionDef, st *execState, stepStart time.Time) {
+	const kind = "repeat"
+	targetID := strings.TrimSpace(sa.TargetActionID)
+	if targetID == "" || st.depth >= maxActionDepth {
+		st.recordStep(kind, "Repeat", "Skipped: missing target action or max depth reached", StepStatusWarning, time.Since(stepStart))
+		return
+	}
+	targetAction := findBotActionByIDOrName(cfg, targetID)
+	if targetAction == nil || !targetAction.Enabled {
+		st.recordStep(kind, "Repeat", fmt.Sprintf("Skipped: target action %q unavailable or disabled", targetID), StepStatusWarning, time.Since(stepStart))
+		return
+	}
+	rawCount := strings.TrimSpace(e.interpolate(sa.RepeatCount, st))
+	count, ok := parseRepeatCount(rawCount)
+	if !ok {
+		st.recordStep(kind, "Repeat", fmt.Sprintf("Skipped: invalid repeat count %q", rawCount), StepStatusWarning, time.Since(stepStart))
+		return
+	}
+	if count <= 0 {
+		st.recordStep(kind, "Repeat", fmt.Sprintf("Count %d (0 iterations)", count), StepStatusOK, time.Since(stepStart))
+		return
+	}
+	capped := false
+	requested := count
+	if count > maxRepeatIterations {
+		capped = true
+		if e.bridge.Logf != nil {
+			e.bridge.Logf("Repeat capped at %d runs (requested %d)", maxRepeatIterations, requested)
+		}
+		count = maxRepeatIterations
+	}
+	loopDetail := fmt.Sprintf("%d time(s) -> %s", count, traceActionLabel(targetAction.Name, targetAction.ID))
+	if capped {
+		loopDetail += fmt.Sprintf(" [capped at %d]", maxRepeatIterations)
+	}
+	st.recordStep(kind, "Repeat", loopDetail, StepStatusOK, time.Since(stepStart))
+
+	totalStr := strconv.Itoa(count)
+	for i := range count {
+		if ctx.Err() != nil || st.broken {
+			return
+		}
+		childArgs := maps.Clone(st.args)
+		if childArgs == nil {
+			childArgs = make(map[string]string, 3)
+		}
+		childArgs["loopIndex"] = strconv.Itoa(i)
+		childArgs["loopIteration"] = strconv.Itoa(i + 1)
+		childArgs["loopCount"] = totalStr
+		if st.traceEnabled() {
+			st.traceDepth++
+			st.recordStep(kind, fmt.Sprintf("Iteration %d/%d", i+1, count), fmt.Sprintf("Run %d of %d", i+1, count), StepStatusOK, 0)
+		}
+		childState := &execState{
+			ctx:              ctx,
+			args:             childArgs,
+			channelInfoCache: st.channelInfoCache,
+			platform:         st.platform,
+			userID:           st.userID,
+			channel:          st.channel,
+			replyID:          st.replyID,
+			depth:            st.depth + 1,
+			isTest:           st.isTest,
+			trace:            st.trace,
+			traceDepth:       st.traceDepth + 1,
+		}
+		e.executeAction(ctx, cfg, *targetAction, childState)
+		if st.traceEnabled() {
+			st.traceDepth--
+		}
+		if childState.broken && sa.StopOnBreak {
+			break
+		}
+		if sa.DelayMs > 0 && i+1 < count && !waitSubActionDelay(ctx, sa.DelayMs) {
+			return
+		}
+	}
 }
 
