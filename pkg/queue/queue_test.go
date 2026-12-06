@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"errors"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -800,6 +801,118 @@ func TestQueueMicGateConcurrentStress(t *testing.T) {
 	}
 	if q.IsMicPaused() {
 		t.Fatal("expected IsMicPaused()=false after final clear")
+	}
+}
+
+func TestQueueOutputRoutingFailClosedAndPanic(t *testing.T) {
+	primary := &mockPlayer{}
+	headphones := &mockPlayer{}
+	engine := &mockEngine{}
+	cfg := config.DefaultConfig()
+
+	q := NewQueue(primary, engine, func() *config.Config { return cfg })
+	defer q.Close()
+
+	q.SetPlayerResolver(func(outputID string) (audio.Player, error) {
+		switch outputID {
+		case "hp":
+			return headphones, nil
+		default:
+			return nil, errors.New("device disconnected")
+		}
+	})
+
+	type outcome struct {
+		id     string
+		spoken bool
+		code   string
+	}
+	outcomes := make(chan outcome, 8)
+	q.SetOnItemOutcome(func(it *Item, spoken bool, code string, _ string) {
+		outcomes <- outcome{id: it.ID, spoken: spoken, code: code}
+	})
+
+	if err := q.Enqueue(&Item{ID: "i1", Priority: 0, Text: "public stream"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue(&Item{ID: "i2", Priority: 0, Text: "private mic reminder", OutputID: "hp"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue(&Item{ID: "i3", Priority: 0, Text: "should fail closed", OutputID: "missing"}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := make([]outcome, 0, 3)
+	for range 3 {
+		select {
+		case oc := <-outcomes:
+			got = append(got, oc)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for item outcomes (%d/3)", len(got))
+		}
+	}
+	if got[0].id != "i1" || !got[0].spoken || got[1].id != "i2" || !got[1].spoken {
+		t.Fatalf("unexpected outcomes for routed items: %+v", got)
+	}
+	if got[2].id != "i3" || got[2].spoken || got[2].code != "error_tts" {
+		t.Fatalf("expected i3 to fail closed with error_tts, got %+v", got[2])
+	}
+
+	primary.mu.Lock()
+	primarySamples := len(primary.samples)
+	primary.mu.Unlock()
+	headphones.mu.Lock()
+	hpSamples := len(headphones.samples)
+	headphones.mu.Unlock()
+	if primarySamples != 3 {
+		t.Fatalf("expected only i1 samples on primary player (3), got %d", primarySamples)
+	}
+	if hpSamples != 3 {
+		t.Fatalf("expected only i2 samples on headphones player (3), got %d", hpSamples)
+	}
+
+	// Verify Panic stops an active secondary output player as well as primary.
+	headphones.playing.Store(true)
+	startedHP := make(chan struct{}, 1)
+	q.SetOnItemStarted(func(it *Item) {
+		if it.ID == "i4" {
+			startedHP <- struct{}{}
+		}
+	})
+	if err := q.Enqueue(&Item{ID: "i4", Priority: 0, Text: "interrupt me", OutputID: "hp"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-startedHP:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for i4 start")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for headphones.playing.Load() {
+		q.mu.Lock()
+		ap := q.activePlayer
+		q.mu.Unlock()
+		if ap == headphones {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for activePlayer == headphones")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	prevStop := headphones.stopCount.Load()
+	q.Panic()
+	select {
+	case oc := <-outcomes:
+		if oc.id != "i4" || oc.spoken || oc.code != "dropped_panic" {
+			t.Fatalf("expected dropped_panic outcome for i4, got %+v", oc)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for panicked i4 outcome")
+	}
+	if headphones.stopCount.Load() <= prevStop {
+		t.Fatalf("expected Panic() to stop active secondary player")
 	}
 }
 

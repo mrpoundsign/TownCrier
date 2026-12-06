@@ -175,7 +175,9 @@ type SettingsView struct {
 	kickCheck                 *widget.Check
 	modelStatus               *widget.Label
 	deviceSelect              *widget.Select
+	deviceOptions             []string
 	deviceMap                 map[string]string // device name -> hex ID
+	extraOutputsBox           *fyne.Container
 	micGateModeSelect         *widget.Select
 	micDeviceSelect           *widget.Select
 	micDeviceRefreshBtn       *widget.Button
@@ -1374,6 +1376,7 @@ func (v *SettingsView) SyncFromConfig() {
 		v.uiScaleSelect.SetSelected(FormatUIScaleLabel(v.cfg.UIScale))
 	}
 	v.syncMicGateControlsFromConfig()
+	v.refreshExtraOutputs()
 	if v.globalVoiceField != nil {
 		v.globalVoiceField.SetVoiceAndSpeed(v.cfg.GlobalChatRules.DefaultVoice, v.cfg.GlobalChatRules.DefaultSpeed)
 	}
@@ -4772,14 +4775,32 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 	masterVolLbl := widget.NewLabel("Controlled by the Vol slider in the top header bar.")
 	masterVolLbl.Wrapping = fyne.TextWrapWord
 
+	v.extraOutputsBox = container.NewVBox()
+	v.refreshExtraOutputs()
+
+	addOutputBtn := widget.NewButtonWithIcon("Add Output", theme.ContentAddIcon(), func() {
+		v.openAudioOutputDialog(-1)
+	})
+	addOutputBtn.Importance = widget.HighImportance
+	extraHeader := container.NewBorder(nil, nil, NewSubsectionHeader("Additional Audio Outputs"), addOutputBtn)
+	extraNote := widget.NewLabel("Define extra WASAPI outputs (e.g. private headphones) for Bot alerts, sound effects, and private TTS cues.")
+	extraNote.Wrapping = fyne.TextWrapWord
+
 	playbackCard := NewSectionCard(
 		"Audio Output Device",
-		"Single shared WASAPI playback target for TTS speech, chimes, wake beeps, and alerts",
-		NewSubgroupBox(container.NewVBox(
-			deviceRow,
-			NewFormRow(136, "Active Consumers:", outputConsumers),
-			NewFormRow(136, "Master Volume:", container.NewThemeOverride(masterVolLbl, &mutedTextTheme{})),
-		)),
+		"Primary WASAPI playback target and optional named secondary audio outputs",
+		container.NewVBox(
+			NewSubgroupBox(container.NewVBox(
+				deviceRow,
+				NewFormRow(136, "Active Consumers:", outputConsumers),
+				NewFormRow(136, "Master Volume:", container.NewThemeOverride(masterVolLbl, &mutedTextTheme{})),
+			)),
+			extraHeader,
+			NewSubgroupBox(container.NewVBox(
+				container.NewThemeOverride(extraNote, &mutedTextTheme{}),
+				v.extraOutputsBox,
+			)),
+		),
 	)
 
 	v.micGateSourceLbl = widget.NewLabel("Default Microphone (Shared Microphone Input)")
@@ -5190,6 +5211,7 @@ func (v *SettingsView) refreshDeviceList() {
 	}
 
 	v.mu.Lock()
+	v.deviceOptions = slices.Clone(options)
 	v.deviceMap = newMap
 	targetName := v.cfg.Audio.DeviceName
 	targetID := v.cfg.Audio.DeviceID
@@ -5217,6 +5239,177 @@ func (v *SettingsView) refreshDeviceList() {
 		v.deviceSelect.SetSelected(selected)
 	}
 	v.refreshAudioSourceStrips()
+	v.refreshExtraOutputs()
+}
+
+func (v *SettingsView) refreshExtraOutputs() {
+	if v.extraOutputsBox == nil {
+		return
+	}
+	cfg := v.currentConfig()
+	outputs := cfg.Audio.Outputs
+	if len(outputs) == 0 {
+		empty := widget.NewLabel("No extra outputs configured. Add one to route reminders or sounds privately (e.g. headphones only).")
+		empty.Wrapping = fyne.TextWrapWord
+		v.extraOutputsBox.Objects = []fyne.CanvasObject{
+			container.NewThemeOverride(empty, &mutedTextTheme{}),
+		}
+		v.extraOutputsBox.Refresh()
+		return
+	}
+
+	rows := make([]fyne.CanvasObject, 0, len(outputs))
+	for idx, out := range outputs {
+		outIdx := idx
+		outCopy := out
+
+		titleLbl := widget.NewLabelWithStyle(outCopy.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		devName := strings.TrimSpace(outCopy.DeviceName)
+		if devName == "" {
+			devName = "Default Audio Device"
+		}
+		volPct := int(outCopy.Volume*100 + 0.5)
+		subLbl := widget.NewLabel(fmt.Sprintf("%s • Volume: %d%%", devName, volPct))
+		subLbl.Wrapping = fyne.TextWrapWord
+
+		testBtn := widget.NewButtonWithIcon("", theme.MediaPlayIcon(), func() {
+			go func() {
+				var err error
+				if v.session != nil {
+					err = v.session.TestAudioOutput(outCopy.ID)
+				} else {
+					err = errors.New("audio session unavailable")
+				}
+				if err != nil {
+					v.setStatus(fmt.Sprintf("⚠️ Test failed for %q: %v", outCopy.Name, err))
+				} else {
+					v.setStatus("🔊 Played test chime on output: " + outCopy.Name)
+				}
+			}()
+		})
+		testBtn.Importance = widget.LowImportance
+
+		editBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+			v.openAudioOutputDialog(outIdx)
+		})
+		delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+			v.updateConfig(func(c *config.Config) {
+				if outIdx >= 0 && outIdx < len(c.Audio.Outputs) {
+					c.Audio.Outputs = append(c.Audio.Outputs[:outIdx], c.Audio.Outputs[outIdx+1:]...)
+				}
+			})
+			v.refreshExtraOutputs()
+			v.setStatus("Removed audio output: " + outCopy.Name)
+		})
+
+		btns := container.NewHBox(testBtn, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))
+		row := NewRowCard(container.NewBorder(
+			nil, nil, nil,
+			container.NewCenter(btns),
+			container.NewVBox(titleLbl, container.NewThemeOverride(subLbl, &mutedTextTheme{})),
+		))
+		rows = append(rows, row)
+	}
+	v.extraOutputsBox.Objects = rows
+	v.extraOutputsBox.Refresh()
+}
+
+func (v *SettingsView) openAudioOutputDialog(idx int) {
+	if v.window == nil {
+		return
+	}
+	cfg := v.currentConfig()
+	editing := idx >= 0 && idx < len(cfg.Audio.Outputs)
+	var cur config.AudioOutputDef
+	if editing {
+		cur = cfg.Audio.Outputs[idx]
+	} else {
+		cur = config.AudioOutputDef{ID: newBotItemID("out"), Volume: 1.0}
+	}
+
+	v.mu.Lock()
+	devOpts := slices.Clone(v.deviceOptions)
+	devMap := maps.Clone(v.deviceMap)
+	v.mu.Unlock()
+	if len(devOpts) == 0 {
+		devOpts = []string{"Default Audio Device"}
+	}
+	if devMap == nil {
+		devMap = map[string]string{"Default Audio Device": ""}
+	}
+
+	selectedDev := "Default Audio Device"
+	if strings.TrimSpace(cur.DeviceName) != "" {
+		if slices.Contains(devOpts, cur.DeviceName) {
+			selectedDev = cur.DeviceName
+		} else {
+			offlineLbl := cur.DeviceName + " (Offline)"
+			devOpts = append(devOpts, offlineLbl)
+			devMap[offlineLbl] = cur.DeviceID
+			selectedDev = offlineLbl
+		}
+	} else if strings.TrimSpace(cur.DeviceID) != "" {
+		for _, opt := range devOpts {
+			if audio.MatchHexDeviceIDStrings(devMap[opt], cur.DeviceID) {
+				selectedDev = opt
+				break
+			}
+		}
+	}
+
+	nameEntry := widget.NewEntry()
+	nameEntry.SetPlaceHolder("e.g. Headphones (Private)")
+	nameEntry.SetText(cur.Name)
+
+	devSelect := widget.NewSelect(devOpts, nil)
+	devSelect.SetSelected(selectedDev)
+
+	initPct := int(cur.Volume*100 + 0.5)
+	volLbl := widget.NewLabel(fmt.Sprintf("%d%%", initPct))
+	volSlider := widget.NewSlider(0, 100)
+	volSlider.Step = 5
+	volSlider.SetValue(float64(initPct))
+	volSlider.OnChanged = func(val float64) {
+		volLbl.SetText(fmt.Sprintf("%d%%", int(val+0.5)))
+	}
+	volRow := container.NewBorder(nil, nil, nil, volLbl, volSlider)
+
+	form := widget.NewForm(
+		widget.NewFormItem("Output Name", nameEntry),
+		widget.NewFormItem("Playback Device", devSelect),
+		widget.NewFormItem("Volume", volRow),
+	)
+	title := "Add Audio Output"
+	if editing {
+		title = "Edit Audio Output"
+	}
+	showCompactBotConfirm(title, "Save", "Cancel", form, func(ok bool) {
+		if !ok {
+			return
+		}
+		devLabel := devSelect.Selected
+		devID := devMap[devLabel]
+		cleanDevName := strings.TrimSuffix(devLabel, " (Offline)")
+		name := strings.TrimSpace(nameEntry.Text)
+		if name == "" {
+			name = cleanDevName
+		}
+		cur.Name = name
+		cur.DeviceID = devID
+		cur.DeviceName = cleanDevName
+		cur.Volume = float32(volSlider.Value) / 100.0
+
+		v.updateConfig(func(c *config.Config) {
+			if editing && idx < len(c.Audio.Outputs) {
+				c.Audio.Outputs[idx] = cur
+			} else {
+				c.Audio.Outputs = append(c.Audio.Outputs, cur)
+			}
+			c.Audio.Outputs = config.NormalizeAudioOutputs(c.Audio.Outputs)
+		})
+		v.refreshExtraOutputs()
+		v.setStatus("Saved audio output: " + cur.Name)
+	}, v.window, 500, 320)
 }
 
 func (v *SettingsView) buildDisplayCard() *SectionCard {

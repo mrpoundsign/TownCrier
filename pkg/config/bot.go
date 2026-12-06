@@ -155,8 +155,8 @@ type BotActionDef struct {
 
 // BotSubActionDef configures a single atomic step inside a BotActionDef.
 // Built-in kinds:
-//   - "speak_tts": text, voice_id, speed, priority
-//   - "play_sound": sound_path
+//   - "speak_tts": text, voice_id, speed, priority, audio_output_id
+//   - "play_sound": sound_preset, sound_path, sound_volume, audio_output_id
 //   - "send_chat": platform, channel, text, as_announcement
 //   - "moderate": platform, operation ("delete"|"timeout"|"ban"|"unban"), target, duration_seconds, reason
 //   - "set_var": scope ("global_persistent"|"global_ephemeral"|"user_persistent"), key, var_kind, value, delete
@@ -188,6 +188,9 @@ type BotSubActionDef struct {
 	Speed             float32  `json:"speed,omitempty"`
 	Priority          int      `json:"priority,omitempty"`
 	SoundPath         string   `json:"sound_path,omitempty"`
+	SoundPreset       string   `json:"sound_preset,omitempty"`
+	SoundVolume       float32  `json:"sound_volume,omitempty"`
+	AudioOutputID     string   `json:"audio_output_id,omitempty"`
 	Platform          string   `json:"platform,omitempty"`
 	Platforms         []string `json:"platforms,omitempty"`
 	Channel           string   `json:"channel,omitempty"`

@@ -78,7 +78,9 @@ type HostBridge struct {
 	GetConfig              func() *config.Config
 	IsStreamLive           func() bool
 	SpeakTTS               func(text, voiceID string, speed float32, priority int, username string) error
+	SpeakTTSOnOutput       func(text, voiceID string, speed float32, priority int, username, outputID string) error
 	PlaySound              func(path string) error
+	PlaySoundWithOptions   func(ctx context.Context, outputID, presetID, path string, volume float32) error
 	SendChat               func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error
 	ConnectedChatPlatforms func() []string
 	Moderate               func(ctx context.Context, platform, action, userID, userName, messageID string, durationSec int, reason string) error

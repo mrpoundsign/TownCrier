@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Added
+- **Named Additional Audio Outputs & Built-In Alert Tones (`pkg/audio`, `pkg/config`, `pkg/queue`, `internal/app`, `internal/bot`, `internal/ui`)**:
+  - Added `AudioConfig.Outputs` (`AudioOutputDef`) and Settings → Audio **Additional Audio Outputs** CRUD management (`Test`, `Edit`, `Delete`) for defining private WASAPI playback devices alongside the Primary Output Device without breaking existing configs or backups.
+  - Added strict fail-closed secondary player isolation (`audio.NewStrictPlayer`) and `Session` extra output pool management (`SyncAudioOutputs`, panic stop/reset, shutdown cleanup) so disconnected private devices never leak reminders onto the primary stream bus.
+  - Added 8 synthesized built-in notification/alert presets (`audio.BuiltinSoundPresets`, `SynthesizeSoundPreset`) including Soft Beep, Double Beep, Gentle Chime, Triple Chime, Soft Glass Bell, Descending Cue, Subtle Sonar Ping, and Woodblock Double-Tap.
+  - Wired per-step `Audio Output`, `Sound Source` (built-in preset or custom `.wav`/`.mp3` file), `Volume` slider (`10%–200%`), and `Test Sound` auditioning into Bot `play_sound` and `speak_tts` sub-actions, serializing routed TTS cleanly through `pkg/queue` (`Item.OutputID`).
 - **Consecutive Chat Message Grouping & White Log Viewport Background (`pkg/config`, `internal/ui`, `internal/ws`, `internal/app`)**:
   - Added independent **Group Consecutive Messages from Same User** toggles for Desktop Log Views (`LoggingConfig.GroupConsecutiveMessages` under **Settings → General → Display & Appearance → Chat Feed Display**, plus per-preset `LiveLogPreset.GroupMessages` `Default / On / Off` overrides) and OBS Chat Overlays (`WebSocketConfig.ChatOverlayGroupMessages` under **Settings → OBS & Overlays → Live Chat**, plus `?group=1|0` URL overrides).
   - Desktop log views (`Search History`, `Dashboard Live Activity Feed`, and `Live Log` windows) omit repeated Service badges, Usernames, Role tags, and Avatars on consecutive messages from the same `(Platform, User)` while sharing the group's zebra row color, hiding internal dividers, and removing inter-row spacing (`logListLayout`) against a crisp `#FFFFFF` log viewport background (`colorLogViewportBg`) with contrast-safe `#475569` empty/load-more controls.

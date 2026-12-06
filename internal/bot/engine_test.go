@@ -2507,3 +2507,75 @@ func TestEngineQueuePauseResumeAndCommandCooldownControls(t *testing.T) {
 	}, 2*time.Second, 15*time.Millisecond)
 	require.Equal(t, "ran:aliceok", chats[3])
 }
+
+func TestBotAudioOutputRoutingForPlaySoundAndSpeakTTS(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	var mu sync.Mutex
+	var soundCalls []string
+	var soundVol float32
+	var ttsOutputID string
+	var ttsText string
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-audio-route",
+			Name:    "Mic Muted Beep + Private Cue",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:            "s1",
+					Kind:          "play_sound",
+					Enabled:       true,
+					SoundPreset:   "double_beep",
+					SoundVolume:   0.65,
+					AudioOutputID: "hp",
+				},
+				{
+					ID:            "s2",
+					Kind:          "speak_tts",
+					Enabled:       true,
+					Text:          "Mic is still muted",
+					AudioOutputID: "hp",
+				},
+			},
+		},
+	}
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		PlaySoundWithOptions: func(_ context.Context, outputID, presetID, path string, volume float32) error {
+			mu.Lock()
+			soundCalls = append(soundCalls, outputID+":"+presetID+":"+path)
+			soundVol = volume
+			mu.Unlock()
+			return nil
+		},
+		SpeakTTSOnOutput: func(text, _ string, _ float32, _ int, _ string, outputID string) error {
+			mu.Lock()
+			ttsText = text
+			ttsOutputID = outputID
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	res, runErr := eng.TestActionByID(context.Background(), "act-audio-route", nil)
+	require.NoError(t, runErr)
+	require.NotNil(t, res)
+	require.Len(t, res.Steps, 2)
+	require.Equal(t, StepStatusOK, res.Steps[0].Status)
+	require.Equal(t, StepStatusOK, res.Steps[1].Status)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"hp:double_beep:"}, soundCalls)
+	require.InDelta(t, 0.65, float64(soundVol), 0.001)
+	require.Equal(t, "Mic is still muted", ttsText)
+	require.Equal(t, "hp", ttsOutputID)
+}

@@ -410,6 +410,22 @@ func restoreMachineSpecificSettings(cur, out *Config) {
 	}
 	out.Audio.DeviceID = cur.Audio.DeviceID
 	out.Audio.DeviceName = cur.Audio.DeviceName
+	curOutputsByID := make(map[string]AudioOutputDef, len(cur.Audio.Outputs))
+	for _, co := range cur.Audio.Outputs {
+		if id := strings.ToLower(strings.TrimSpace(co.ID)); id != "" {
+			curOutputsByID[id] = co
+		}
+	}
+	if len(out.Audio.Outputs) == 0 && len(cur.Audio.Outputs) > 0 {
+		out.Audio.Outputs = slices.Clone(cur.Audio.Outputs)
+	} else {
+		for i := range out.Audio.Outputs {
+			if co, ok := curOutputsByID[strings.ToLower(strings.TrimSpace(out.Audio.Outputs[i].ID))]; ok {
+				out.Audio.Outputs[i].DeviceID = co.DeviceID
+				out.Audio.Outputs[i].DeviceName = co.DeviceName
+			}
+		}
+	}
 	out.Audio.MicDeviceID = cur.Audio.MicDeviceID
 	out.Audio.MicDeviceName = cur.Audio.MicDeviceName
 	out.TTS.ModelPath = cur.TTS.ModelPath

@@ -50,7 +50,7 @@ func botOptionKey(opts []botOption, label string) string {
 var botSubActionKindOptions = []botOption{
 	{Key: "send_chat", Label: "Send Chat Message"},
 	{Key: "speak_tts", Label: "Speak Text-to-Speech (TTS)"},
-	{Key: "play_sound", Label: "Play Sound File"},
+	{Key: "play_sound", Label: "Play Sound / Alert Tone"},
 	{Key: "platform_action", Label: "Platform Action"},
 	{Key: "moderate", Label: "Moderate User / Message"},
 	{Key: "redemption_status", Label: "Fulfill / Refund Channel Point Redemption"},

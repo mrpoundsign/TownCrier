@@ -33,6 +33,7 @@ type SpeakRequest struct {
 	Speed    float32
 	Priority int
 	Username string
+	OutputID string
 }
 
 // Controller defines the operations exposed by the application session to the control server.

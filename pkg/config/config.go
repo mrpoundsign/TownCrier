@@ -1058,18 +1058,101 @@ func NormalizeMicGateMode(mode string) string {
 	}
 }
 
+// AudioOutputDef defines an optional named WASAPI playback output (e.g. private headphones)
+// alongside the primary AudioConfig playback device.
+type AudioOutputDef struct {
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+	DeviceID   string  `json:"device_id"`
+	DeviceName string  `json:"device_name"`
+	Volume     float32 `json:"volume"` // 0.0 to 1.0
+}
+
 type AudioConfig struct {
-	DeviceID              string  `json:"device_id"`
-	DeviceName            string  `json:"device_name"`
-	Volume                float32 `json:"volume"`                             // 0.0 to 1.0
-	MicGateMode           string  `json:"mic_gate_mode,omitempty"`            // "off", "duck", "pause"
-	MicDeviceID           string  `json:"mic_device_id,omitempty"`            // capture device ID hex (empty = system default)
-	MicDeviceName         string  `json:"mic_device_name,omitempty"`          // capture device display name
-	MicThresholdDB        float32 `json:"mic_threshold_db,omitempty"`         // RMS activation threshold in dBFS (default -35.0)
-	MicDuckLevel          float32 `json:"mic_duck_level,omitempty"`           // ducked volume multiplier 0.05..0.80 (default 0.20)
-	MicReleaseMs          int     `json:"mic_release_ms,omitempty"`           // release hold delay in ms (default 600)
-	OBSMicMuteSyncEnabled bool    `json:"obs_mic_mute_sync_enabled,omitempty"` // mute TownCrier mic across app when OBS input is muted
-	OBSMicMuteSyncInput   string  `json:"obs_mic_mute_sync_input,omitempty"`   // OBS audio input name to mirror mute state from
+	DeviceID              string           `json:"device_id"`
+	DeviceName            string           `json:"device_name"`
+	Volume                float32          `json:"volume"`                             // 0.0 to 1.0
+	Outputs               []AudioOutputDef `json:"outputs,omitempty"`                  // optional named secondary playback outputs
+	MicGateMode           string           `json:"mic_gate_mode,omitempty"`            // "off", "duck", "pause"
+	MicDeviceID           string           `json:"mic_device_id,omitempty"`            // capture device ID hex (empty = system default)
+	MicDeviceName         string           `json:"mic_device_name,omitempty"`          // capture device display name
+	MicThresholdDB        float32          `json:"mic_threshold_db,omitempty"`         // RMS activation threshold in dBFS (default -35.0)
+	MicDuckLevel          float32          `json:"mic_duck_level,omitempty"`           // ducked volume multiplier 0.05..0.80 (default 0.20)
+	MicReleaseMs          int              `json:"mic_release_ms,omitempty"`           // release hold delay in ms (default 600)
+	OBSMicMuteSyncEnabled bool             `json:"obs_mic_mute_sync_enabled,omitempty"` // mute TownCrier mic across app when OBS input is muted
+	OBSMicMuteSyncInput   string           `json:"obs_mic_mute_sync_input,omitempty"`   // OBS audio input name to mirror mute state from
+}
+
+// NormalizeAudioOutputs validates, deduplicates, and clamps volumes across named AudioConfig.Outputs.
+func NormalizeAudioOutputs(outputs []AudioOutputDef) []AudioOutputDef {
+	if len(outputs) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(outputs))
+	out := make([]AudioOutputDef, 0, len(outputs))
+	for i, o := range outputs {
+		o.ID = strings.TrimSpace(o.ID)
+		o.Name = strings.TrimSpace(o.Name)
+		o.DeviceID = strings.TrimSpace(o.DeviceID)
+		o.DeviceName = strings.TrimSpace(o.DeviceName)
+		if o.ID == "" && o.Name == "" {
+			continue
+		}
+		if o.ID == "" {
+			candidate := fmt.Sprintf("out-%d", i+1)
+			for n := 1; seen[strings.ToLower(candidate)]; n++ {
+				candidate = fmt.Sprintf("out-%d-%d", i+1, n)
+			}
+			o.ID = candidate
+		}
+		lowID := strings.ToLower(o.ID)
+		if seen[lowID] {
+			continue
+		}
+		seen[lowID] = true
+		if o.Name == "" {
+			if o.DeviceName != "" {
+				o.Name = o.DeviceName
+			} else {
+				o.Name = o.ID
+			}
+		}
+		switch {
+		case math.IsNaN(float64(o.Volume)):
+			o.Volume = 1.0
+		case o.Volume < 0:
+			o.Volume = 0
+		case o.Volume > 1.0:
+			o.Volume = 1.0
+		}
+		out = append(out, o)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// FindAudioOutput resolves a named secondary output by ID (case-insensitive) or Name.
+func (a *AudioConfig) FindAudioOutput(idOrName string) (AudioOutputDef, bool) {
+	if a == nil {
+		return AudioOutputDef{}, false
+	}
+	clean := strings.TrimSpace(idOrName)
+	if clean == "" {
+		return AudioOutputDef{}, false
+	}
+	for _, o := range a.Outputs {
+		if strings.EqualFold(strings.TrimSpace(o.ID), clean) {
+			return o, true
+		}
+	}
+	for _, o := range a.Outputs {
+		if strings.EqualFold(strings.TrimSpace(o.Name), clean) {
+			return o, true
+		}
+	}
+	return AudioOutputDef{}, false
 }
 
 // EffectiveOBSMicMuteSyncEnabled reports whether app-wide OBS mic mute sync is enabled,
@@ -2482,6 +2565,7 @@ func (c *Config) Clone() *Config {
 		return DefaultConfig()
 	}
 	clone := *c
+	clone.Audio.Outputs = slices.Clone(c.Audio.Outputs)
 	clone.TTS.EnabledModels = slices.Clone(c.TTS.EnabledModels)
 	clone.TTS.CustomBlends = slices.Clone(c.TTS.CustomBlends)
 	clone.GlobalChatRules.DisabledChatterVoices = slices.Clone(c.GlobalChatRules.DisabledChatterVoices)
@@ -2764,6 +2848,7 @@ func migrate(cfg *Config) error {
 	if cfg.TTS.IdleTimeoutSeconds <= 0 {
 		cfg.TTS.IdleTimeoutSeconds = DefaultIdleTimeoutSeconds
 	}
+	cfg.Audio.Outputs = NormalizeAudioOutputs(cfg.Audio.Outputs)
 	cfg.Audio.MicGateMode = NormalizeMicGateMode(cfg.Audio.MicGateMode)
 	if cfg.Audio.MicThresholdDB == 0 || cfg.Audio.MicThresholdDB < -58.0 || cfg.Audio.MicThresholdDB > -5.0 {
 		cfg.Audio.MicThresholdDB = DefaultMicThresholdDB

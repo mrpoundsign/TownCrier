@@ -25,6 +25,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
+	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/phrase"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
@@ -1850,17 +1851,96 @@ func summarizeSendChatPlatforms(sa config.BotSubActionDef) string {
 	return strings.Join(labels, ", ")
 }
 
+func (v *BotTabView) audioOutputDisplayMap(fullCfg config.Config, savedID string) (labels []string, labelToID map[string]string, idToLabel map[string]string) {
+	const defaultOutputLabel = "Default (Primary Output)"
+	labels = []string{defaultOutputLabel}
+	labelToID = map[string]string{defaultOutputLabel: ""}
+	idToLabel = map[string]string{"": defaultOutputLabel}
+
+	nameCounts := make(map[string]int, len(fullCfg.Audio.Outputs))
+	for _, out := range fullCfg.Audio.Outputs {
+		name := strings.TrimSpace(out.Name)
+		if name == "" {
+			name = out.ID
+		}
+		nameCounts[name]++
+	}
+	seenCounts := make(map[string]int, len(fullCfg.Audio.Outputs))
+	for _, out := range fullCfg.Audio.Outputs {
+		base := strings.TrimSpace(out.Name)
+		if base == "" {
+			base = out.ID
+		}
+		lbl := base
+		if nameCounts[base] > 1 {
+			seenCounts[base]++
+			lbl = fmt.Sprintf("%s (#%d)", base, seenCounts[base])
+		}
+		labels = append(labels, lbl)
+		labelToID[lbl] = out.ID
+		idToLabel[out.ID] = lbl
+	}
+	cleanSaved := strings.TrimSpace(savedID)
+	if cleanSaved != "" {
+		if _, ok := idToLabel[cleanSaved]; !ok {
+			if out, found := fullCfg.Audio.FindAudioOutput(cleanSaved); found {
+				if lbl, exists := idToLabel[out.ID]; exists {
+					idToLabel[cleanSaved] = lbl
+					return labels, labelToID, idToLabel
+				}
+			}
+			missingLbl := fmt.Sprintf("Missing Output (%s)", cleanSaved)
+			labels = append(labels, missingLbl)
+			labelToID[missingLbl] = cleanSaved
+			idToLabel[cleanSaved] = missingLbl
+		}
+	}
+	return labels, labelToID, idToLabel
+}
+
+func (v *BotTabView) audioOutputName(id string) string {
+	clean := strings.TrimSpace(id)
+	if clean == "" {
+		return ""
+	}
+	cfg := v.currentConfig()
+	if out, ok := cfg.Audio.FindAudioOutput(clean); ok && strings.TrimSpace(out.Name) != "" {
+		return out.Name
+	}
+	return clean
+}
+
 func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.BotSubActionDef) string {
 	switch sa.Kind {
 	case "speak_tts":
+		base := fmt.Sprintf("Speak TTS: %q", sa.Text)
 		if strings.TrimSpace(sa.VoiceID) != "" {
-			return fmt.Sprintf("Speak TTS (%s): %q", cleanVoiceDisplayName(sa.VoiceID), sa.Text)
+			base = fmt.Sprintf("Speak TTS (%s): %q", cleanVoiceDisplayName(sa.VoiceID), sa.Text)
 		}
-		return fmt.Sprintf("Speak TTS: %q", sa.Text)
+		if outName := v.audioOutputName(sa.AudioOutputID); outName != "" {
+			return base + " -> " + outName
+		}
+		return base
 	case "send_chat":
 		return fmt.Sprintf("Send Chat (%s): %q", summarizeSendChatPlatforms(sa), sa.Text)
 	case "play_sound":
-		return "Play Sound: " + sa.SoundPath
+		src := strings.TrimSpace(sa.SoundPath)
+		if strings.TrimSpace(sa.SoundPreset) != "" {
+			src = audio.SoundPresetLabel(sa.SoundPreset)
+		}
+		if src == "" {
+			src = "(none)"
+		}
+		summary := "Play Sound: " + src
+		if sa.SoundVolume > 0 {
+			if pct := int(sa.SoundVolume*100 + 0.5); pct != 100 {
+				summary += fmt.Sprintf(" (%d%%)", pct)
+			}
+		}
+		if outName := v.audioOutputName(sa.AudioOutputID); outName != "" {
+			summary += " -> " + outName
+		}
+		return summary
 	case "platform_action":
 		platName := modPlatformDisplayName(sa.Platform)
 		if strings.TrimSpace(sa.Platform) == "" {
@@ -2497,9 +2577,104 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	textEntry.SetMinRowsVisible(2)
 	textEntry.SetText(cur.Text)
 
+	fullCfg := v.currentConfig()
+	var cfgVal config.Config
+	if fullCfg != nil {
+		cfgVal = *fullCfg
+	}
+	outLabels, outLabelToID, outIDToLabel := v.audioOutputDisplayMap(cfgVal, cur.AudioOutputID)
+	selectedOutLabel := outIDToLabel[""]
+	if lbl, ok := outIDToLabel[strings.TrimSpace(cur.AudioOutputID)]; ok {
+		selectedOutLabel = lbl
+	}
+
+	ttsOutputSelect := widget.NewSelect(outLabels, nil)
+	ttsOutputSelect.SetSelected(selectedOutLabel)
+
+	const (
+		soundSrcPreset = "Built-in Alert / Beep"
+		soundSrcFile   = "Custom Audio File (.wav / .mp3)"
+	)
+	presets := audio.BuiltinSoundPresets()
+	presetLabels := make([]string, 0, len(presets))
+	presetLabelToID := make(map[string]string, len(presets))
+	presetIDToLabel := make(map[string]string, len(presets))
+	for _, p := range presets {
+		presetLabels = append(presetLabels, p.Name)
+		presetLabelToID[p.Name] = p.ID
+		presetIDToLabel[p.ID] = p.Name
+	}
+	soundPresetSelect := widget.NewSelect(presetLabels, nil)
+	if lbl, ok := presetIDToLabel[strings.ToLower(strings.TrimSpace(cur.SoundPreset))]; ok {
+		soundPresetSelect.SetSelected(lbl)
+	} else if len(presetLabels) > 0 {
+		soundPresetSelect.SetSelected(presetLabels[0])
+	}
+
 	soundPathEntry := widget.NewEntry()
-	soundPathEntry.SetPlaceHolder("Path to .wav or .mp3 audio file")
+	soundPathEntry.SetPlaceHolder("Path to .wav or .mp3 audio file (supports %variables%)")
 	soundPathEntry.SetText(cur.SoundPath)
+
+	soundOutputSelect := widget.NewSelect(outLabels, nil)
+	soundOutputSelect.SetSelected(selectedOutLabel)
+
+	initSoundVol := cur.SoundVolume
+	if initSoundVol <= 0 {
+		initSoundVol = 1.0
+	}
+	initSoundVolPct := min(200, max(10, int(initSoundVol*100+0.5)))
+	soundVolLbl := widget.NewLabel(fmt.Sprintf("%d%%", initSoundVolPct))
+	soundVolSlider := widget.NewSlider(10, 200)
+	soundVolSlider.Step = 5
+	soundVolSlider.SetValue(float64(initSoundVolPct))
+	soundVolSlider.OnChanged = func(val float64) {
+		soundVolLbl.SetText(fmt.Sprintf("%d%%", int(val+0.5)))
+	}
+	soundVolRow := container.NewBorder(nil, nil, nil, soundVolLbl, soundVolSlider)
+
+	soundSourceBox := container.NewVBox()
+	var soundSourceSelect *widget.Select
+	syncSoundSourceFields := func(src string) {
+		if src == soundSrcFile {
+			soundSourceBox.Objects = []fyne.CanvasObject{
+				widget.NewForm(widget.NewFormItem("Audio File Path", soundPathEntry)),
+			}
+		} else {
+			soundSourceBox.Objects = []fyne.CanvasObject{
+				widget.NewForm(widget.NewFormItem("Built-in Sound", soundPresetSelect)),
+			}
+		}
+		soundSourceBox.Refresh()
+	}
+	soundSourceSelect = widget.NewSelect([]string{soundSrcPreset, soundSrcFile}, syncSoundSourceFields)
+	if strings.TrimSpace(cur.SoundPreset) != "" || strings.TrimSpace(cur.SoundPath) == "" {
+		soundSourceSelect.SetSelected(soundSrcPreset)
+	} else {
+		soundSourceSelect.SetSelected(soundSrcFile)
+	}
+	syncSoundSourceFields(soundSourceSelect.Selected)
+
+	testSoundBtn := widget.NewButtonWithIcon("Test Sound", theme.MediaPlayIcon(), func() {
+		if v.session == nil {
+			v.reportStatus("Audio test requires an active session.")
+			return
+		}
+		outID := outLabelToID[soundOutputSelect.Selected]
+		vol := float32(soundVolSlider.Value) / 100.0
+		var presetID, pathStr string
+		if soundSourceSelect.Selected == soundSrcPreset {
+			presetID = presetLabelToID[soundPresetSelect.Selected]
+		} else {
+			pathStr = strings.TrimSpace(soundPathEntry.Text)
+		}
+		go func() {
+			if _, err := v.session.PlaySoundWithOptions(context.Background(), outID, presetID, pathStr, vol, false); err != nil {
+				v.reportStatus("⚠️ Sound test failed: " + err.Error())
+			} else {
+				v.reportStatus("🔊 Played test sound on " + soundOutputSelect.Selected)
+			}
+		}()
+	})
 
 	eventNameEntry := widget.NewEntry()
 	eventNameEntry.SetPlaceHolder("e.g. alert_triggered")
@@ -2990,9 +3165,22 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			items = append(items,
 				widget.NewFormItem("Speech Text", withBotVarHelpVars(v.window, "TTS Speech", textEntry, botVars, v.onStatus)),
 				widget.NewFormItem("Voice & Speed", voicePickerRow),
+				widget.NewFormItem("Audio Output", ttsOutputSelect),
 			)
 		case "play_sound":
-			items = append(items, widget.NewFormItem("Audio File Path", soundPathEntry))
+			detailsBox.Objects = []fyne.CanvasObject{
+				container.NewVBox(
+					widget.NewForm(widget.NewFormItem("Sound Source", soundSourceSelect)),
+					soundSourceBox,
+					widget.NewForm(
+						widget.NewFormItem("Audio Output", soundOutputSelect),
+						widget.NewFormItem("Volume", soundVolRow),
+					),
+					container.NewHBox(testSoundBtn, layout.NewSpacer()),
+				),
+			}
+			detailsBox.Refresh()
+			return
 		case "platform_action":
 			detailsBox.Objects = []fyne.CanvasObject{platformEditor.CanvasObject()}
 			detailsBox.Refresh()
@@ -3155,26 +3343,63 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		switch cur.Kind {
 		case "send_chat":
 			sendChatEditor.ApplyTo(&cur)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
+		case "speak_tts":
+			cur.Text = textEntry.Text
+			cur.AudioOutputID = outLabelToID[ttsOutputSelect.Selected]
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		case "play_sound":
-			cur.SoundPath = strings.TrimSpace(soundPathEntry.Text)
+			cur.AudioOutputID = outLabelToID[soundOutputSelect.Selected]
+			cur.SoundVolume = float32(soundVolSlider.Value) / 100.0
+			if soundSourceSelect.Selected == soundSrcPreset {
+				cur.SoundPreset = presetLabelToID[soundPresetSelect.Selected]
+				cur.SoundPath = ""
+			} else {
+				cur.SoundPreset = ""
+				cur.SoundPath = strings.TrimSpace(soundPathEntry.Text)
+			}
 		case "overlay_broadcast":
 			cur.Payload = payloadEntry.Text
 			cur.EventName = strings.TrimSpace(eventNameEntry.Text)
 			cur.PluginUUID = selectedOverlayPluginUUID
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		case "plugin_action":
 			cur.PluginUUID = selectedPluginUUID
 			cur.PluginActionID = selectedPluginActionID
 			cur.Params = pluginParamsEditor.Params()
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		case "deck_visual":
 			deckVisualEditor.ApplyTo(&cur)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		case "streamerbot_action":
 			cur.Params = parseKeyValueLines(sbParamsEntry.Text)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		case "obs":
 			obsEditor.ApplyTo(&cur)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		case "if_else":
 			condEditor.ApplyTo(&cur)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		default:
 			cur.Text = textEntry.Text
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		}
 		cur.VoiceID = selectedVoiceID
 		cur.Speed = selectedSpeed

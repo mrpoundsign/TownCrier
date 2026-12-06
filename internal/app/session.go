@@ -109,6 +109,10 @@ type Session struct {
 	micMonitor      *audio.CaptureMonitor
 	onMicLevel      func(levelDB float32, active bool)
 
+	extraOutputsMu     sync.Mutex
+	extraPlayers       map[string]*managedAudioOutput
+	extraPlayerFactory func(deviceID string) (audio.Player, error)
+
 	streamMu        sync.Mutex
 	livePlatforms   map[string]string
 	activeSessionID int64
@@ -350,6 +354,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	})
 
 	s.queue = queue.NewQueue(nil, nil, s.Config)
+	s.queue.SetPlayerResolver(s.resolveOutputPlayer)
 	s.queue.SetMicGateFunc(s.IsMicGatePausing)
 	s.queue.SetOnItemOutcome(func(item *queue.Item, spoken bool, outcome string, detail string) {
 		if item == nil {
@@ -432,7 +437,21 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 					Username: username,
 				})
 			},
-			PlaySound:              s.PlaySoundFile,
+			SpeakTTSOnOutput: func(text, voiceID string, speed float32, priority int, username, outputID string) error {
+				return s.SpeakCustom(ws.SpeakRequest{
+					Text:     text,
+					VoiceID:  voiceID,
+					Speed:    speed,
+					Priority: priority,
+					Username: username,
+					OutputID: outputID,
+				})
+			},
+			PlaySound: s.PlaySoundFile,
+			PlaySoundWithOptions: func(ctx context.Context, outputID, presetID, path string, volume float32) error {
+				_, err := s.PlaySoundWithOptions(ctx, outputID, presetID, path, volume, false)
+				return err
+			},
 			SendChat:               s.SendPlatformChat,
 			ConnectedChatPlatforms: s.ConnectedOutboundChatPlatforms,
 			Moderate:               s.ModeratePlatformUser,
@@ -873,6 +892,7 @@ func (s *Session) Close() error {
 	if q != nil {
 		q.Close()
 	}
+	s.closeExtraAudioOutputs()
 
 	s.endActiveStreamSession()
 
@@ -1025,6 +1045,7 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	}
 	s.syncVoiceSubtitles(cfgSnap)
 	s.syncMicMonitor(cfgSnap)
+	s.SyncAudioOutputs(cfgSnap)
 	s.EvaluateIdleState()
 	if s.botEngine != nil {
 		s.botEngine.SyncConfig()
@@ -1972,6 +1993,7 @@ func (s *Session) Panic() {
 	if s.queue != nil {
 		s.queue.Panic()
 	}
+	s.panicExtraAudioOutputs()
 	s.ClearVoiceSubtitles()
 }
 
@@ -1983,6 +2005,7 @@ func (s *Session) ClearPanic() {
 	if s.queue != nil {
 		s.queue.ClearPanic()
 	}
+	s.resetPanicExtraAudioOutputs()
 }
 
 // TogglePanic toggles Emergency Panic Mute mode on or off, returning the new panicked state.
@@ -1993,10 +2016,13 @@ func (s *Session) TogglePanic() bool {
 	if s.queue != nil {
 		panicked := s.queue.TogglePanic()
 		if panicked {
+			s.panicExtraAudioOutputs()
 			s.ClearVoiceSubtitles()
 			if s.botEngine != nil {
 				s.botEngine.ClearQueues()
 			}
+		} else {
+			s.resetPanicExtraAudioOutputs()
 		}
 		return panicked
 	}
@@ -2950,6 +2976,7 @@ func (s *Session) SpeakCustom(req ws.SpeakRequest) error {
 		Speed:      speed,
 		EnqueuedAt: time.Now(),
 		Priority:   req.Priority,
+		OutputID:   strings.TrimSpace(req.OutputID),
 	})
 }
 
@@ -4088,48 +4115,7 @@ func (s *Session) PlaySoundFile(path string) error {
 
 // PlaySoundFileWithOptions decodes and plays a .wav or .mp3 file with gain scaling and optional blocking until completion.
 func (s *Session) PlaySoundFileWithOptions(ctx context.Context, path string, volume float32, finishBeforeContinuing bool) (float64, error) {
-	if s.IsPanicked() {
-		return 0, nil
-	}
-	clean := strings.TrimSpace(path)
-	if clean == "" {
-		return 0, errors.New("sound file path cannot be empty")
-	}
-	samples, rate, err := audio.LoadAlertSoundFile(clean)
-	if err != nil {
-		return 0, err
-	}
-	var durationSec float64
-	if rate > 0 {
-		durationSec = float64(len(samples)) / float64(rate)
-	}
-	gain := volume
-	if gain <= 0 {
-		gain = 1.0
-	}
-	if gain > 2.0 {
-		gain = 2.0
-	}
-	s.mu.RLock()
-	player := s.player
-	s.mu.RUnlock()
-	if player != nil {
-		if err := player.PlayWithOptions(samples, rate, audio.PlayOptions{Gain: gain, Pan: 0}); err != nil {
-			return 0, err
-		}
-	}
-	if finishBeforeContinuing && durationSec > 0 {
-		waitDur := time.Duration(min(durationSec, 300.0) * float64(time.Second))
-		if waitDur > 0 {
-			timer := time.NewTimer(waitDur)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-			case <-timer.C:
-			}
-		}
-	}
-	return durationSec, nil
+	return s.PlaySoundWithOptions(ctx, "", "", path, volume, finishBeforeContinuing)
 }
 
 // ConnectedOutboundChatPlatforms returns currently connected outbound chat platform IDs in canonical order.

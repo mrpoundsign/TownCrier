@@ -292,7 +292,7 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			st.recordStep(kind, "Speak TTS", "Skipped: resolved speech text is empty", StepStatusWarning, time.Since(stepStart))
 			return
 		}
-		if e.bridge.SpeakTTS == nil {
+		if e.bridge.SpeakTTSOnOutput == nil && e.bridge.SpeakTTS == nil {
 			st.recordStep(kind, "Speak TTS", fmt.Sprintf("Warning: TTS bridge unavailable (text: %q)", truncateTraceDetail(text, 200)), StepStatusWarning, time.Since(stepStart))
 			return
 		}
@@ -314,10 +314,19 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 				}
 			}
 		}
-		err := e.bridge.SpeakTTS(text, voiceID, speed, sa.Priority, user)
+		outputID := strings.TrimSpace(sa.AudioOutputID)
+		var err error
+		if e.bridge.SpeakTTSOnOutput != nil {
+			err = e.bridge.SpeakTTSOnOutput(text, voiceID, speed, sa.Priority, user, outputID)
+		} else {
+			err = e.bridge.SpeakTTS(text, voiceID, speed, sa.Priority, user)
+		}
 		detail := fmt.Sprintf("Text: %q", truncateTraceDetail(text, 240))
 		if voiceID != "" {
 			detail += fmt.Sprintf(" (voice: %s)", voiceID)
+		}
+		if outputID != "" {
+			detail += " -> output: " + outputID
 		}
 		if err != nil {
 			st.recordStep(kind, "Speak TTS", fmt.Sprintf("%s — error: %v", detail, err), StepStatusError, time.Since(stepStart))
@@ -326,19 +335,42 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		}
 
 	case "play_sound":
+		preset := strings.TrimSpace(sa.SoundPreset)
 		soundPath := strings.TrimSpace(e.interpolate(sa.SoundPath, st))
-		if soundPath == "" {
-			st.recordStep(kind, "Play Sound", "Skipped: sound path is empty", StepStatusWarning, time.Since(stepStart))
+		outputID := strings.TrimSpace(sa.AudioOutputID)
+		vol := sa.SoundVolume
+		if vol <= 0 {
+			vol = 1.0
+		}
+		if preset == "" && soundPath == "" {
+			st.recordStep(kind, "Play Sound", "Skipped: sound preset and path are both empty", StepStatusWarning, time.Since(stepStart))
 			return
 		}
-		if e.bridge.PlaySound == nil {
-			st.recordStep(kind, "Play Sound", fmt.Sprintf("Warning: sound bridge unavailable (%s)", soundPath), StepStatusWarning, time.Since(stepStart))
+		if e.bridge.PlaySoundWithOptions == nil && (e.bridge.PlaySound == nil || preset != "" || outputID != "") {
+			target := soundPath
+			if preset != "" {
+				target = "preset:" + preset
+			}
+			st.recordStep(kind, "Play Sound", fmt.Sprintf("Warning: sound bridge unavailable (%s)", target), StepStatusWarning, time.Since(stepStart))
 			return
 		}
-		if err := e.bridge.PlaySound(soundPath); err != nil {
-			st.recordStep(kind, "Play Sound", fmt.Sprintf("Path: %s — error: %v", soundPath, err), StepStatusError, time.Since(stepStart))
+		var err error
+		if e.bridge.PlaySoundWithOptions != nil {
+			err = e.bridge.PlaySoundWithOptions(ctx, outputID, preset, soundPath, vol)
 		} else {
-			st.recordStep(kind, "Play Sound", "Path: "+soundPath, StepStatusOK, time.Since(stepStart))
+			err = e.bridge.PlaySound(soundPath)
+		}
+		target := "Path: " + soundPath
+		if preset != "" {
+			target = "Preset: " + preset
+		}
+		if outputID != "" {
+			target += " -> output: " + outputID
+		}
+		if err != nil {
+			st.recordStep(kind, "Play Sound", fmt.Sprintf("%s — error: %v", target, err), StepStatusError, time.Since(stepStart))
+		} else {
+			st.recordStep(kind, "Play Sound", target, StepStatusOK, time.Since(stepStart))
 		}
 
 	case "send_chat":

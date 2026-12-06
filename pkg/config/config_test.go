@@ -1847,3 +1847,77 @@ func TestAutoBlendAndReservedVoiceConfigNormalization(t *testing.T) {
 	}
 }
 
+func TestAudioOutputsNormalizationLookupCloneAndBackup(t *testing.T) {
+	norm := NormalizeAudioOutputs([]AudioOutputDef{
+		{ID: "", Name: ""},
+		{ID: " ", Name: "Headphones", DeviceID: " dev-hp ", DeviceName: " GoXLR Headphones ", Volume: 1.5},
+		{ID: "hp", Name: "Stream Alerts", Volume: 0.5},
+		{ID: "HP", Name: "Duplicate Ignored", Volume: 0.9},
+		{ID: "", Name: "", DeviceName: "Empty Dropped"},
+	})
+	if len(norm) != 2 {
+		t.Fatalf("expected 2 normalized outputs, got %d (%+v)", len(norm), norm)
+	}
+	if norm[0].ID != "out-2" || norm[0].Name != "Headphones" || norm[0].DeviceID != "dev-hp" || norm[0].Volume != 1.0 {
+		t.Fatalf("unexpected first normalized output: %+v", norm[0])
+	}
+	if norm[1].ID != "hp" || norm[1].Name != "Stream Alerts" || norm[1].Volume != 0.5 {
+		t.Fatalf("unexpected second normalized output: %+v", norm[1])
+	}
+
+	cfg := DefaultConfig()
+	cfg.Audio.Outputs = []AudioOutputDef{
+		{ID: "hp", Name: "Private Headphones", DeviceID: "wasapi-hp", DeviceName: "Headphones (GoXLR)", Volume: 0.75},
+	}
+	cfg.Bot.Actions = []BotActionDef{
+		{
+			ID:      "a1",
+			Name:    "Mute Reminder",
+			Enabled: true,
+			SubActions: []BotSubActionDef{
+				{ID: "s1", Kind: "play_sound", Enabled: true, SoundPreset: "double_beep", SoundVolume: 0.85, AudioOutputID: "hp"},
+			},
+		},
+	}
+
+	cloned := cfg.Clone()
+	cloned.Audio.Outputs[0].Name = "Mutated"
+	if cfg.Audio.Outputs[0].Name != "Private Headphones" {
+		t.Fatalf("expected Clone() to isolate Audio.Outputs slice")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	foundByID, ok := loaded.Audio.FindAudioOutput("HP")
+	if !ok || foundByID.DeviceID != "wasapi-hp" || foundByID.Volume != 0.75 {
+		t.Fatalf("FindAudioOutput by ID failed: ok=%v def=%+v", ok, foundByID)
+	}
+	foundByName, ok := loaded.Audio.FindAudioOutput("private headphones")
+	if !ok || foundByName.ID != "hp" {
+		t.Fatalf("FindAudioOutput by Name failed: ok=%v def=%+v", ok, foundByName)
+	}
+	sa := loaded.Bot.Actions[0].SubActions[0]
+	if sa.SoundPreset != "double_beep" || sa.SoundVolume != 0.85 || sa.AudioOutputID != "hp" {
+		t.Fatalf("unexpected round-tripped BotSubActionDef audio fields: %+v", sa)
+	}
+
+	cur := DefaultConfig()
+	cur.Audio.Outputs = []AudioOutputDef{
+		{ID: "hp", Name: "Headphones", DeviceID: "local-dev-id", DeviceName: "Local GoXLR", Volume: 0.6},
+	}
+	incoming := DefaultConfig()
+	incoming.Audio.Outputs = []AudioOutputDef{
+		{ID: "hp", Name: "Private Phones", DeviceID: "remote-dev-id", DeviceName: "Remote Audio", Volume: 0.9},
+	}
+	restoreMachineSpecificSettings(cur, incoming)
+	if incoming.Audio.Outputs[0].DeviceID != "local-dev-id" || incoming.Audio.Outputs[0].DeviceName != "Local GoXLR" || incoming.Audio.Outputs[0].Volume != 0.9 {
+		t.Fatalf("expected restoreMachineSpecificSettings to preserve local device mapping while keeping incoming name/volume: %+v", incoming.Audio.Outputs[0])
+	}
+}
+
