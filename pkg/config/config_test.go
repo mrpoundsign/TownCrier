@@ -1570,12 +1570,33 @@ func TestOverlayAndLogLayoutNormalizersAndRoundTrip(t *testing.T) {
 	if got := NormalizePresetSummaryPosition("BOTTOM"); got != SummaryPositionBottom {
 		t.Fatalf("NormalizePresetSummaryPosition(\"BOTTOM\") = %q, want %q", got, SummaryPositionBottom)
 	}
+	if got := NormalizePresetGroupMessages("invalid"); got != "" {
+		t.Fatalf("NormalizePresetGroupMessages(\"invalid\") = %q, want \"\"", got)
+	}
+	for _, raw := range []string{"on", "ON", "true", "1", "yes"} {
+		if got := NormalizePresetGroupMessages(raw); got != PresetToggleOn {
+			t.Fatalf("NormalizePresetGroupMessages(%q) = %q, want %q", raw, got, PresetToggleOn)
+		}
+	}
+	for _, raw := range []string{"off", "OFF", "false", "0", "no"} {
+		if got := NormalizePresetGroupMessages(raw); got != PresetToggleOff {
+			t.Fatalf("NormalizePresetGroupMessages(%q) = %q, want %q", raw, got, PresetToggleOff)
+		}
+	}
 
 	cfg := DefaultConfig()
+	if cfg.WebSocket.ChatOverlayGroupMessages {
+		t.Fatal("expected default WebSocket.ChatOverlayGroupMessages to be false")
+	}
+	if cfg.Logging.GroupConsecutiveMessages {
+		t.Fatal("expected default Logging.GroupConsecutiveMessages to be false")
+	}
 	cfg.WebSocket.ChatOverlaySummaryPosition = "bogus"
 	cfg.WebSocket.ChatOverlayScrollDirection = "bogus"
+	cfg.WebSocket.ChatOverlayGroupMessages = true
 	cfg.Logging.ChatScrollDirection = "UP"
 	cfg.Logging.SummaryPosition = "BOTTOM"
+	cfg.Logging.GroupConsecutiveMessages = true
 	cfg.Logging.LiveLogs = []LiveLogPreset{
 		{
 			ID:              "p1",
@@ -1583,6 +1604,7 @@ func TestOverlayAndLogLayoutNormalizersAndRoundTrip(t *testing.T) {
 			SessionMode:     "latest",
 			ScrollDirection: "DOWN",
 			SummaryPosition: "TOP",
+			GroupMessages:   "TRUE",
 		},
 		{
 			ID:              "p2",
@@ -1590,6 +1612,13 @@ func TestOverlayAndLogLayoutNormalizersAndRoundTrip(t *testing.T) {
 			SessionMode:     "all",
 			ScrollDirection: "weird",
 			SummaryPosition: "weird",
+			GroupMessages:   "weird",
+		},
+		{
+			ID:            "p3",
+			Name:          "Preset 3",
+			SessionMode:   "all",
+			GroupMessages: "OFF",
 		},
 	}
 
@@ -1608,20 +1637,29 @@ func TestOverlayAndLogLayoutNormalizersAndRoundTrip(t *testing.T) {
 	if loaded.WebSocket.ChatOverlayScrollDirection != ScrollDirectionUp {
 		t.Fatalf("loaded ChatOverlayScrollDirection = %q, want %q", loaded.WebSocket.ChatOverlayScrollDirection, ScrollDirectionUp)
 	}
+	if !loaded.WebSocket.ChatOverlayGroupMessages {
+		t.Fatal("expected loaded WebSocket.ChatOverlayGroupMessages to round-trip as true")
+	}
 	if loaded.Logging.ChatScrollDirection != ScrollDirectionUp {
 		t.Fatalf("loaded Logging.ChatScrollDirection = %q, want %q", loaded.Logging.ChatScrollDirection, ScrollDirectionUp)
 	}
 	if loaded.Logging.SummaryPosition != SummaryPositionBottom {
 		t.Fatalf("loaded Logging.SummaryPosition = %q, want %q", loaded.Logging.SummaryPosition, SummaryPositionBottom)
 	}
-	if len(loaded.Logging.LiveLogs) != 2 {
-		t.Fatalf("expected 2 live logs, got %d", len(loaded.Logging.LiveLogs))
+	if !loaded.Logging.GroupConsecutiveMessages {
+		t.Fatal("expected loaded Logging.GroupConsecutiveMessages to round-trip as true")
 	}
-	if loaded.Logging.LiveLogs[0].ScrollDirection != ScrollDirectionDown || loaded.Logging.LiveLogs[0].SummaryPosition != SummaryPositionTop {
+	if len(loaded.Logging.LiveLogs) != 3 {
+		t.Fatalf("expected 3 live logs, got %d", len(loaded.Logging.LiveLogs))
+	}
+	if loaded.Logging.LiveLogs[0].ScrollDirection != ScrollDirectionDown || loaded.Logging.LiveLogs[0].SummaryPosition != SummaryPositionTop || loaded.Logging.LiveLogs[0].GroupMessages != PresetToggleOn {
 		t.Fatalf("unexpected p1 layout fields: %+v", loaded.Logging.LiveLogs[0])
 	}
-	if loaded.Logging.LiveLogs[1].ScrollDirection != "" || loaded.Logging.LiveLogs[1].SummaryPosition != "" {
+	if loaded.Logging.LiveLogs[1].ScrollDirection != "" || loaded.Logging.LiveLogs[1].SummaryPosition != "" || loaded.Logging.LiveLogs[1].GroupMessages != "" {
 		t.Fatalf("expected p2 invalid layout fields to normalize to inherit (empty), got %+v", loaded.Logging.LiveLogs[1])
+	}
+	if loaded.Logging.LiveLogs[2].GroupMessages != PresetToggleOff {
+		t.Fatalf("expected p3 GroupMessages=%q, got %q", PresetToggleOff, loaded.Logging.LiveLogs[2].GroupMessages)
 	}
 }
 

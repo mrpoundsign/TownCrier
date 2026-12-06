@@ -3,8 +3,10 @@ package ui
 import (
 	"fmt"
 	"image/color"
+	"maps"
 	"math"
 	"strings"
+	"sync"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -956,7 +958,8 @@ func (r *hoverCellLabelRenderer) syncText(availW float32) float32 {
 	sz := r.l.effectiveTextSize()
 	style := r.l.TextStyle
 	trunc := r.l.Truncation
-	if r.lastText != r.l.Text || r.lastSize != sz || r.lastStyle != style || r.lastTrunc != trunc || math.Abs(float64(availW-r.lastW)) > 0.5 {
+	sizeOrStyleChanged := r.lastSize != sz || r.lastStyle != style
+	if r.lastText != r.l.Text || sizeOrStyleChanged || r.lastTrunc != trunc || math.Abs(float64(availW-r.lastW)) > 0.5 {
 		shown := r.l.Text
 		if trunc == fyne.TextTruncateEllipsis && availW > 0 {
 			shown = truncateSingleLineText(r.l.Text, availW, sz, style)
@@ -970,7 +973,7 @@ func (r *hoverCellLabelRenderer) syncText(availW float32) float32 {
 		if r.txt.Text != shown {
 			r.txt.Text = shown
 		}
-		if r.lastLineH <= 0 || r.lastSize != sz || r.lastStyle != style {
+		if r.lastLineH <= 0 || sizeOrStyleChanged {
 			r.lastLineH = fyne.MeasureText("Ay", sz, style).Height
 		}
 	}
@@ -993,7 +996,7 @@ func (r *hoverCellLabelRenderer) Layout(size fyne.Size) {
 		y = (size.Height - lineH) / 2
 	}
 	r.txt.Move(fyne.NewPos(pad, y))
-	r.txt.Resize(fyne.NewSize(availW, max(lineH, size.Height-2*pad)))
+	r.txt.Resize(fyne.NewSize(availW, lineH))
 }
 
 func (r *hoverCellLabelRenderer) MinSize() fyne.Size {
@@ -1005,10 +1008,8 @@ func (r *hoverCellLabelRenderer) Objects() []fyne.CanvasObject {
 }
 
 func (r *hoverCellLabelRenderer) Refresh() {
-	pad := r.l.effectiveInnerPad()
-	availW := max(r.l.Size().Width-2*pad, 0)
 	r.lastW = -1
-	r.syncText(availW)
+	r.Layout(r.l.Size())
 	r.txt.Refresh()
 }
 
@@ -1127,7 +1128,7 @@ func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size
 
 	if badgeObj == nil {
 		userLbl.Move(fyne.NewPos(xOffset, 0))
-		userLbl.Resize(fyne.NewSize(min(naturalW, availW), size.Height))
+		userLbl.Resize(fyne.NewSize(min(naturalW, availW), lineH))
 		return
 	}
 
@@ -1146,7 +1147,7 @@ func (l *userBadgeCellLayout) Layout(objects []fyne.CanvasObject, size fyne.Size
 
 	lblW := min(naturalW, remainForLbl)
 	userLbl.Move(fyne.NewPos(xOffset, 0))
-	userLbl.Resize(fyne.NewSize(lblW, size.Height))
+	userLbl.Resize(fyne.NewSize(lblW, lineH))
 	badgeY := max((lineH-badgeSz.Height)/2, 0)
 	badgeX := xOffset + max(lblW-innerPad+5*padS, 0)
 	if badgeX+badgeSz.Width > size.Width {
@@ -2241,4 +2242,86 @@ func cleanVoiceDisplayName(voiceID string) string {
 		return strings.TrimSpace(name[:idx])
 	}
 	return name
+}
+
+// logListLayout stacks log table rows vertically like a VBox while omitting the
+// vertical padding gap before rows marked flushWithPrev so consecutive grouped
+// messages from the same user sit together as a single visual card.
+type logListLayout struct {
+	mu            sync.RWMutex
+	flushWithPrev map[fyne.CanvasObject]bool
+	onLayout      func()
+}
+
+func (l *logListLayout) SetFlushRows(flush map[fyne.CanvasObject]bool) {
+	if l == nil {
+		return
+	}
+	var cp map[fyne.CanvasObject]bool
+	if len(flush) > 0 {
+		cp = make(map[fyne.CanvasObject]bool, len(flush))
+		maps.Copy(cp, flush)
+	}
+	l.mu.Lock()
+	l.flushWithPrev = cp
+	l.mu.Unlock()
+}
+
+func (l *logListLayout) flushMap() map[fyne.CanvasObject]bool {
+	if l == nil {
+		return nil
+	}
+	l.mu.RLock()
+	m := l.flushWithPrev
+	l.mu.RUnlock()
+	return m
+}
+
+func (l *logListLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	pad := theme.Padding()
+	flush := l.flushMap()
+	var y float32
+	first := true
+	for _, obj := range objects {
+		if obj == nil || !obj.Visible() {
+			continue
+		}
+		if !first && !flush[obj] {
+			y += pad
+		}
+		first = false
+		h := obj.MinSize().Height
+		pos := fyne.NewPos(0, y)
+		if obj.Position() != pos {
+			obj.Move(pos)
+		}
+		targetSz := fyne.NewSize(size.Width, h)
+		if obj.Size() != targetSz {
+			obj.Resize(targetSz)
+		}
+		y += h
+	}
+	if l.onLayout != nil {
+		l.onLayout()
+	}
+}
+
+func (l *logListLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	pad := theme.Padding()
+	flush := l.flushMap()
+	var minW, minH float32
+	first := true
+	for _, obj := range objects {
+		if obj == nil || !obj.Visible() {
+			continue
+		}
+		if !first && !flush[obj] {
+			minH += pad
+		}
+		first = false
+		ms := obj.MinSize()
+		minW = max(minW, ms.Width)
+		minH += ms.Height
+	}
+	return fyne.NewSize(minW, minH)
 }

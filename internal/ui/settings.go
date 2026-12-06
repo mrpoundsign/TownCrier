@@ -257,6 +257,7 @@ type SettingsView struct {
 	wsChatOverlaySummaryCheck            *widget.Check
 	wsChatOverlayTikTokLikesCounterCheck *widget.Check
 	wsChatOverlayTikTokLikesFeedCheck    *widget.Check
+	wsChatOverlayGroupCheck              *widget.Check
 	wsChatOverlayPresetMap               map[string]string
 	wsChatOverlayLink                    *widget.Hyperlink
 	wsCopyChatOverlayBtn                 *widget.Button
@@ -1544,6 +1545,9 @@ func (v *SettingsView) SyncFromConfig() {
 	}
 	if v.wsChatOverlayTikTokLikesFeedCheck != nil {
 		v.wsChatOverlayTikTokLikesFeedCheck.SetChecked(v.cfg.WebSocket.ChatOverlayShowTikTokLikesFeed)
+	}
+	if v.wsChatOverlayGroupCheck != nil {
+		v.wsChatOverlayGroupCheck.SetChecked(v.cfg.WebSocket.ChatOverlayGroupMessages)
 	}
 	if v.wsChatOverlayFadeSelect != nil {
 		v.wsChatOverlayFadeSelect.SetSelected(formatChatOverlayFadeOption(v.cfg.WebSocket.ChatOverlayFadeSeconds))
@@ -3076,6 +3080,24 @@ func (v *SettingsView) buildChatTTSBehaviorSection() fyne.CanvasObject {
 	})
 	v.wsChatOverlayTikTokLikesFeedCheck.SetChecked(cfg.WebSocket.ChatOverlayShowTikTokLikesFeed)
 
+	v.wsChatOverlayGroupCheck = widget.NewCheck("Group Consecutive Messages from Same User", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.WebSocket.ChatOverlayGroupMessages = checked
+		})
+		if v.session != nil && v.session.WSServer() != nil {
+			v.session.WSServer().BroadcastOverlayReload()
+		}
+		if checked {
+			v.setStatus("✓ OBS Chat Overlay consecutive message grouping enabled.")
+		} else {
+			v.setStatus("OBS Chat Overlay consecutive message grouping disabled.")
+		}
+	})
+	v.wsChatOverlayGroupCheck.SetChecked(cfg.WebSocket.ChatOverlayGroupMessages)
+
 	return NewSubgroupBox(container.NewVBox(
 		container.NewGridWithColumns(2,
 			NewFormRow(84, "Live Log:", wrapSelectMinWidth(v.wsChatOverlayPresetSelect, "Latest Session (Default)")),
@@ -3089,6 +3111,7 @@ func (v *SettingsView) buildChatTTSBehaviorSection() fyne.CanvasObject {
 			v.wsChatOverlaySummaryCheck,
 			v.wsChatOverlayTikTokLikesCounterCheck,
 			v.wsChatOverlayTikTokLikesFeedCheck,
+			v.wsChatOverlayGroupCheck,
 		),
 	))
 }

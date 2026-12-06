@@ -43,6 +43,7 @@ type mockController struct {
 	unifiedLayout  string
 	chatSummaryPos string
 	chatScrollDir  string
+	chatGroupMsgs  bool
 }
 
 func newMockController() *mockController {
@@ -139,6 +140,7 @@ func (m *mockController) QueryOverlayChat(_ context.Context, presetID string, li
 	m.mu.Lock()
 	summaryPos := m.chatSummaryPos
 	scrollDir := m.chatScrollDir
+	groupMsgs := m.chatGroupMsgs
 	m.mu.Unlock()
 	return &ChatOverlaySnapshot{
 		Preset: config.LiveLogPreset{
@@ -148,6 +150,7 @@ func (m *mockController) QueryOverlayChat(_ context.Context, presetID string, li
 		},
 		SummaryPosition: summaryPos,
 		ScrollDirection: scrollDir,
+		GroupMessages:   groupMsgs,
 		Scale:           125,
 		Entries: []eventlog.Entry{
 			{
@@ -219,6 +222,7 @@ func (m *mockController) GetOverlayStyle() OverlayStyleConfig {
 		TTSPosition:         "bottom",
 		ChatSummaryPosition: m.chatSummaryPos,
 		ChatScrollDirection: m.chatScrollDir,
+		ChatGroupMessages:   m.chatGroupMsgs,
 		UnifiedWidth:        w,
 		UnifiedHeight:       h,
 		UnifiedLayoutJSON:   m.unifiedLayout,
@@ -633,7 +637,7 @@ func TestServerOverlayEndpointsAndFeatureGating(t *testing.T) {
 	if resUniPreview.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK on /overlay?preview=1, got %d", resUniPreview.StatusCode)
 	}
-	for _, want := range []string{"renderPreviewDummyData", "StreamerFan42", "NightOwl:", "Carlos_MX:", "PixelHero:", "se.finished", "se.text", "beforeunload", "pagehide", "closeAllStreams", "tc:unified:meta", "tc:overlay:close", "applyPluginStyleMsg"} {
+	for _, want := range []string{"renderPreviewDummyData", "StreamerFan42", "NightOwl", "Carlos_MX", "PixelHero", "se.finished", "se.text", "beforeunload", "pagehide", "closeAllStreams", "tc:unified:meta", "tc:overlay:close", "applyPluginStyleMsg"} {
 		if !strings.Contains(string(bodyUniPreview), want) {
 			t.Fatalf("expected /overlay?preview=1 to contain %q", want)
 		}
@@ -956,7 +960,7 @@ func TestOverlayEmoteAndCheermoteSupport(t *testing.T) {
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want 200", route, res.StatusCode)
 		}
-		for _, want := range []string{"/overlay/assets/emotes.js", "TownCrierEmotes.renderTextWithEmotes", "TownCrierEmotes.renderTranslatedWithEmotes", "cheermote-bits"} {
+		for _, want := range []string{"/overlay/assets/emotes.js", "TownCrierOverlay.appendChatMessage", "cheermote-bits"} {
 			if !strings.Contains(body, want) {
 				t.Errorf("%s missing %q", route, want)
 			}
@@ -975,7 +979,7 @@ func TestOverlayEmoteAndCheermoteSupport(t *testing.T) {
 	if resAsset.StatusCode != http.StatusOK || !strings.Contains(resAsset.Header.Get("Content-Type"), "application/javascript") {
 		t.Fatalf("unexpected /overlay/assets/emotes.js response: status=%d ct=%q", resAsset.StatusCode, resAsset.Header.Get("Content-Type"))
 	}
-	for _, want := range []string{"TownCrierEmotes", "Array.from(", "buildEmoteNode"} {
+	for _, want := range []string{"TownCrierEmotes", "Array.from(", "buildEmoteNode", "TownCrierEmotes.renderTextWithEmotes", "TownCrierEmotes.renderTranslatedWithEmotes"} {
 		if !strings.Contains(string(assetRaw), want) {
 			t.Errorf("/overlay/assets/emotes.js missing %q", want)
 		}
@@ -997,7 +1001,7 @@ func TestOverlayEmoteAndCheermoteSupport(t *testing.T) {
 	}
 	prevRaw, _ := io.ReadAll(resPrev.Body)
 	_ = resPrev.Body.Close()
-	if resPrev.StatusCode != http.StatusOK || !strings.Contains(string(prevRaw), "cheermote-bits") || !strings.Contains(string(prevRaw), `class="emote"`) {
+	if resPrev.StatusCode != http.StatusOK || !strings.Contains(string(prevRaw), "cheermote-bits") || !strings.Contains(string(prevRaw), "Cheer100") || !strings.Contains(string(prevRaw), "appendChatEntry") {
 		t.Fatalf("expected /overlay?preview=1 to include sample emotes and cheermotes")
 	}
 
@@ -1412,6 +1416,126 @@ func TestOverlayChatSummaryPositionAndScrollDirection(t *testing.T) {
 	_ = resOv2.Body.Close()
 	if snapOv2.SummaryPosition != config.SummaryPositionTop || snapOv2.ScrollDirection != config.ScrollDirectionDown {
 		t.Fatalf("expected query override top/down, got summary=%q scroll=%q", snapOv2.SummaryPosition, snapOv2.ScrollDirection)
+	}
+}
+
+func TestOverlayChatGroupMessages(t *testing.T) {
+	ctrl := newMockController()
+	srv := NewServer(ctrl)
+	srv.SetOverlayMode("individual")
+	srv.SetFeatures(false, true, true)
+	if err := srv.Start("127.0.0.1", 0, ""); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	baseURL := "http://" + srv.Addr()
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	// 1. Default false in /api/overlay/chat and /api/overlay/style
+	resDef, err := client.Get(baseURL + "/api/overlay/chat")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/chat default: %v", err)
+	}
+	var snapDef ChatOverlaySnapshot
+	if err := json.NewDecoder(resDef.Body).Decode(&snapDef); err != nil {
+		t.Fatalf("decode default chat snapshot: %v", err)
+	}
+	_ = resDef.Body.Close()
+	if snapDef.GroupMessages {
+		t.Fatal("expected default GroupMessages=false")
+	}
+
+	resStyleDef, err := client.Get(baseURL + "/api/overlay/style")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/style default: %v", err)
+	}
+	var styleDef OverlayStyleConfig
+	if err := json.NewDecoder(resStyleDef.Body).Decode(&styleDef); err != nil {
+		t.Fatalf("decode default style: %v", err)
+	}
+	_ = resStyleDef.Body.Close()
+	if styleDef.ChatGroupMessages {
+		t.Fatal("expected default ChatGroupMessages=false")
+	}
+
+	// 2. Configured true propagates to both endpoints
+	ctrl.mu.Lock()
+	ctrl.chatGroupMsgs = true
+	ctrl.mu.Unlock()
+
+	resCfg, err := client.Get(baseURL + "/api/overlay/chat")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/chat configured: %v", err)
+	}
+	var snapCfg ChatOverlaySnapshot
+	_ = json.NewDecoder(resCfg.Body).Decode(&snapCfg)
+	_ = resCfg.Body.Close()
+	if !snapCfg.GroupMessages {
+		t.Fatal("expected configured GroupMessages=true")
+	}
+
+	resStyleCfg, err := client.Get(baseURL + "/api/overlay/style")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/style configured: %v", err)
+	}
+	var styleCfg OverlayStyleConfig
+	_ = json.NewDecoder(resStyleCfg.Body).Decode(&styleCfg)
+	_ = resStyleCfg.Body.Close()
+	if !styleCfg.ChatGroupMessages {
+		t.Fatal("expected configured ChatGroupMessages=true")
+	}
+
+	// 3. Query overrides ?group=0 and ?group=1
+	resOff, err := client.Get(baseURL + "/api/overlay/chat?group=0")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/chat?group=0: %v", err)
+	}
+	var snapOff ChatOverlaySnapshot
+	_ = json.NewDecoder(resOff.Body).Decode(&snapOff)
+	_ = resOff.Body.Close()
+	if snapOff.GroupMessages {
+		t.Fatal("expected ?group=0 to override GroupMessages=false")
+	}
+
+	ctrl.mu.Lock()
+	ctrl.chatGroupMsgs = false
+	ctrl.mu.Unlock()
+
+	resOn, err := client.Get(baseURL + "/api/overlay/chat?group=1")
+	if err != nil {
+		t.Fatalf("GET /api/overlay/chat?group=1: %v", err)
+	}
+	var snapOn ChatOverlaySnapshot
+	_ = json.NewDecoder(resOn.Body).Decode(&snapOn)
+	_ = resOn.Body.Close()
+	if !snapOn.GroupMessages {
+		t.Fatal("expected ?group=1 to override GroupMessages=true")
+	}
+
+	// 4. Embedded chat.html, unified.html, and emotes.js include merged-card grouping helpers.
+	for _, tc := range []struct {
+		route string
+		mode  string
+		wants []string
+	}{
+		{route: "/overlay/chat", mode: "individual", wants: []string{"appendChatMessage", "groupMessages", ".msg-line"}},
+		{route: "/overlay", mode: "unified", wants: []string{"appendChatMessage", "chatGroupMessages", "#widgetChat .msg-line"}},
+		{route: "/overlay/assets/emotes.js", mode: "unified", wants: []string{"chatGroupKey", "appendChatMessage", "msg-grouped", "msg-line"}},
+	} {
+		srv.SetOverlayMode(tc.mode)
+		res, err := client.Get(baseURL + tc.route)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.route, err)
+		}
+		raw, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		body := string(raw)
+		for _, w := range tc.wants {
+			if !strings.Contains(body, w) {
+				t.Errorf("%s missing %q", tc.route, w)
+			}
+		}
 	}
 }
 

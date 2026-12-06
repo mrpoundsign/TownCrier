@@ -22,6 +22,7 @@ type ChatOverlaySnapshot struct {
 	ShowSummary            bool                  `json:"show_summary"`
 	SummaryPosition        string                `json:"summary_position"`
 	ScrollDirection        string                `json:"scroll_direction"`
+	GroupMessages          bool                  `json:"group_messages"`
 	ShowTikTokLikesCounter bool                  `json:"show_tiktok_likes_counter"`
 	ShowTikTokLikesFeed    bool                  `json:"show_tiktok_likes_feed"`
 	TikTokLikesTotal       int                   `json:"tiktok_likes_total"`
@@ -43,6 +44,7 @@ type OverlayStyleConfig struct {
 	TTSPosition          string                     `json:"tts_position"`
 	ChatSummaryPosition  string                     `json:"chat_summary_position,omitempty"`
 	ChatScrollDirection  string                     `json:"chat_scroll_direction,omitempty"`
+	ChatGroupMessages    bool                       `json:"chat_group_messages,omitempty"`
 	CustomCSS            string                     `json:"custom_css"`
 	TTSCustomCSS         string                     `json:"tts_custom_css,omitempty"`
 	ChatCustomCSS        string                     `json:"chat_custom_css,omitempty"`
@@ -375,6 +377,7 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 	summaryParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("summary")))
 	summaryPosParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("summary_pos")))
 	scrollParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scroll")))
+	groupParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("group")))
 	likesParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("likes")))
 	likesFeedParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("likes_feed")))
 	limit := 25
@@ -397,6 +400,12 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 		switch scrollParam {
 		case config.ScrollDirectionUp, config.ScrollDirectionDown:
 			snap.ScrollDirection = scrollParam
+		}
+		switch groupParam {
+		case "1", "true", "on", "yes":
+			snap.GroupMessages = true
+		case "0", "false", "off", "no":
+			snap.GroupMessages = false
 		}
 	}
 

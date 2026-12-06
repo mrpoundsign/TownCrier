@@ -1265,6 +1265,7 @@ func settingsSearchAliases(section, subsection, setting string) string {
 	addIf("chat scroll direction", "scroll up down newest top bottom order obs chat overlay")
 	addIf("default chat scroll direction", "log window live log scroll up down newest top bottom order")
 	addIf("default alerts summary position", "log window live log alerts summary banner top bottom")
+	addIf("group consecutive messages", "combine stack repeat same user name icons chat overlay logs")
 	addIf("platform badge", "platform icon logo svg badge tag chat overlay")
 	addIf("user avatars", "user icons profile picture avatar pfp chat overlay logs")
 	addIf("chatter's platform name color", "user chat color username color twitch kick")

@@ -1321,6 +1321,16 @@ func TestSettingsView_GranularWebServerAndOverlayToggles(t *testing.T) {
 	if !sess.Config().WebSocket.ChatOverlayShowTikTokLikesFeed {
 		t.Fatal("expected ChatOverlayShowTikTokLikesFeed to be true after checking wsChatOverlayTikTokLikesFeedCheck")
 	}
+	if view.wsChatOverlayGroupCheck == nil || view.wsChatOverlayGroupCheck.Checked {
+		t.Fatal("expected wsChatOverlayGroupCheck to default to unchecked (false)")
+	}
+	view.wsChatOverlayGroupCheck.SetChecked(true)
+	if !sess.Config().WebSocket.ChatOverlayGroupMessages {
+		t.Fatal("expected ChatOverlayGroupMessages to be true after checking wsChatOverlayGroupCheck")
+	}
+	if sess.Config().Logging.GroupConsecutiveMessages {
+		t.Fatal("expected Logging.GroupConsecutiveMessages to remain independent (false) when toggling overlay grouping")
+	}
 
 	// 4. Enable Control API -> wsControlSection becomes visible too
 	view.wsEnabledCheck.SetChecked(true)

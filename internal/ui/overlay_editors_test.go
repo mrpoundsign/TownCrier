@@ -483,6 +483,7 @@ func TestChatTTSBehaviorControlsMovedIntoStyleTab(t *testing.T) {
 		view.wsChatOverlaySummaryCheck,
 		view.wsChatOverlayTikTokLikesCounterCheck,
 		view.wsChatOverlayTikTokLikesFeedCheck,
+		view.wsChatOverlayGroupCheck,
 	}
 	for i, obj := range moved {
 		require.NotNil(t, obj, "moved control %d should be initialized", i)

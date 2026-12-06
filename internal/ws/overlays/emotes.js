@@ -307,6 +307,231 @@
     return cls;
   }
 
+  function chatGroupKey(entry) {
+    if (!entry || entry.is_paid_or_event) return '';
+    const out = String(entry.outcome || '').trim().toLowerCase();
+    if (out === 'held_for_review' || out === 'moderation_event') return '';
+    const kind = String(entry.kind || '').trim().toLowerCase();
+    if (kind && kind !== 'message' && kind !== 'chat') return '';
+    const plat = String(entry.platform || '').trim().toLowerCase();
+    const uid = String(entry.user_id || '').trim();
+    if (uid) return plat + ':id:' + uid;
+    const uname = String(entry.user_name || entry.username || '').trim().toLowerCase();
+    if (uname) return plat + ':u:' + uname;
+    const dname = String(entry.display_name || '').trim().toLowerCase();
+    if (dname) return plat + ':d:' + dname;
+    return '';
+  }
+
+  function buildChatStatus(entry, isLike, outcomeIconFn) {
+    const st = document.createElement('span');
+    st.className = 'status';
+    if (isLike) {
+      st.textContent = '❤️';
+    } else if (typeof outcomeIconFn === 'function') {
+      st.textContent = outcomeIconFn(entry.outcome, entry.spoken);
+    } else if (entry.spoken || entry.outcome === 'spoken') {
+      st.textContent = '🗣️';
+    } else if (entry.outcome === 'queued') {
+      st.textContent = '⏳';
+    }
+    return st;
+  }
+
+  function buildChatHead(entry, isLike, plat, showUserAvatars, token) {
+    const head = document.createElement('span');
+    head.className = 'msg-head';
+    const badges = createPlatformBadge(plat, false);
+    head.appendChild(badges.iconEl);
+    head.appendChild(badges.tagEl);
+    head.appendChild(createAvatar(entry, showUserAvatars, token));
+    const user = document.createElement('span');
+    user.className = 'user ' + plat;
+    user.textContent = (entry.display_name || entry.user_name || entry.username || 'Chat') + (isLike ? '' : ':');
+    applyUserColor(user, entry.user_color);
+    head.appendChild(user);
+    return head;
+  }
+
+  function buildChatBody(entry, plat, parentEl) {
+    const rawText = entry.raw_text || entry.spoken_text || entry.text || '';
+    const hasTrans = !!(entry.translated_text && entry.translated_text !== rawText);
+    const txt = document.createElement('span');
+    txt.className = 'text';
+    if (hasTrans) {
+      window.TownCrierEmotes.renderTranslatedWithEmotes(txt, entry.translated_text, entry.emotes, plat);
+    } else {
+      window.TownCrierEmotes.renderTextWithEmotes(txt, rawText, entry.emotes, plat);
+    }
+    parentEl.appendChild(txt);
+    if (hasTrans && rawText) {
+      const tr = document.createElement('span');
+      tr.className = 'trans';
+      const trBody = document.createElement('span');
+      window.TownCrierEmotes.renderTextWithEmotes(trBody, rawText, entry.emotes, plat);
+      tr.appendChild(document.createTextNode('🌐 '));
+      tr.appendChild(trBody);
+      parentEl.appendChild(tr);
+    }
+  }
+
+  function promoteHeadInCard(card, removedLine) {
+    if (!card || !removedLine) return;
+    const head = removedLine.querySelector('.msg-head');
+    if (!head) return;
+    const lines = card.querySelectorAll('.msg-line');
+    for (let i = 0; i < lines.length; i++) {
+      const candidate = lines[i];
+      if (candidate === removedLine) continue;
+      candidate.classList.remove('cont');
+      const st = candidate.querySelector('.status');
+      if (st && st.nextSibling) {
+        candidate.insertBefore(head, st.nextSibling);
+      } else {
+        candidate.appendChild(head);
+      }
+      break;
+    }
+  }
+
+  function removeGroupedLine(card, line) {
+    if (!card || !line) return;
+    promoteHeadInCard(card, line);
+    if (line.parentNode === card) {
+      card.removeChild(line);
+    }
+    if (card.querySelectorAll('.msg-line').length === 0 && card.parentNode) {
+      card.parentNode.removeChild(card);
+    }
+  }
+
+  function trimChatFeed(feed, maxRows, scrollDirection) {
+    if (!feed || maxRows <= 0) return;
+    let total = feed.querySelectorAll('.msg-line, .msg:not(.msg-grouped)').length;
+    while (total > maxRows) {
+      const victimCard = scrollDirection === 'down' ? feed.lastElementChild : feed.firstElementChild;
+      if (!victimCard) break;
+      if (victimCard.classList.contains('msg-grouped')) {
+        const lines = victimCard.querySelectorAll('.msg-line');
+        if (lines.length > 1) {
+          const victimLine = scrollDirection === 'down' ? lines[lines.length - 1] : lines[0];
+          removeGroupedLine(victimCard, victimLine);
+          total--;
+          continue;
+        }
+      }
+      if (victimCard.parentNode === feed) {
+        feed.removeChild(victimCard);
+      }
+      total--;
+    }
+  }
+
+  function appendChatMessage(opts) {
+    if (!opts || !opts.feed || !opts.entry) return;
+    const feed = opts.feed;
+    const entry = opts.entry;
+    if (entry.id && feed.querySelector('[data-id="' + CSS.escape(entry.id) + '"]')) {
+      return;
+    }
+    const remMs = typeof opts.remMs === 'number' ? opts.remMs : -1;
+    if (remMs === 0) return;
+    const maxRows = typeof opts.maxRows === 'number' && opts.maxRows > 0 ? opts.maxRows : 25;
+    const scrollDirection = opts.scrollDirection === 'down' ? 'down' : 'up';
+    const isLike = String(entry.kind || '').toLowerCase() === 'like';
+    const plat = (entry.platform || 'chat').toLowerCase();
+    const groupKey = opts.groupMessages ? chatGroupKey(entry) : '';
+    const scheduleFade = typeof opts.scheduleFade === 'function' ? opts.scheduleFade : null;
+
+    if (!groupKey) {
+      const div = document.createElement('div');
+      div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '') + (isLike ? ' like' : '') + msgExtraClasses(entry);
+      div.dataset.id = entry.id || '';
+      div.appendChild(buildChatStatus(entry, isLike, opts.outcomeIcon));
+      const head = buildChatHead(entry, isLike, plat, !!opts.showUserAvatars, opts.token || '');
+      while (head.firstChild) {
+        div.appendChild(head.firstChild);
+      }
+      buildChatBody(entry, plat, div);
+      if (remMs > 0 && scheduleFade) {
+        scheduleFade(function() {
+          div.classList.add('fading');
+          scheduleFade(function() {
+            if (div.parentNode) div.parentNode.removeChild(div);
+          }, 350);
+        }, remMs);
+      }
+      if (scrollDirection === 'down') {
+        feed.insertBefore(div, feed.firstChild);
+      } else {
+        feed.appendChild(div);
+      }
+      trimChatFeed(feed, maxRows, scrollDirection);
+      return;
+    }
+
+    const edge = scrollDirection === 'down' ? feed.firstElementChild : feed.lastElementChild;
+    const canMerge = !!(edge && edge.classList.contains('msg-grouped') && !edge.classList.contains('fading') && edge.dataset.groupKey === groupKey);
+
+    const line = document.createElement('div');
+    line.className = 'msg-line';
+    line.dataset.id = entry.id || '';
+    const st = buildChatStatus(entry, isLike, opts.outcomeIcon);
+    line.appendChild(st);
+
+    let card = edge;
+    if (canMerge) {
+      if (scrollDirection === 'down') {
+        const prevTop = edge.querySelector('.msg-line');
+        const prevHead = prevTop ? prevTop.querySelector('.msg-head') : null;
+        if (prevHead) {
+          line.appendChild(prevHead);
+          prevTop.classList.add('cont');
+        } else {
+          line.appendChild(buildChatHead(entry, isLike, plat, !!opts.showUserAvatars, opts.token || ''));
+        }
+        buildChatBody(entry, plat, line);
+        edge.insertBefore(line, edge.firstChild);
+      } else {
+        line.classList.add('cont');
+        buildChatBody(entry, plat, line);
+        edge.appendChild(line);
+      }
+    } else {
+      card = document.createElement('div');
+      card.className = 'msg' + msgExtraClasses(entry) + ' msg-grouped';
+      card.dataset.groupKey = groupKey;
+      line.appendChild(buildChatHead(entry, isLike, plat, !!opts.showUserAvatars, opts.token || ''));
+      buildChatBody(entry, plat, line);
+      card.appendChild(line);
+      if (scrollDirection === 'down') {
+        feed.insertBefore(card, feed.firstChild);
+      } else {
+        feed.appendChild(card);
+      }
+    }
+
+    if (remMs > 0 && scheduleFade) {
+      const targetCard = card;
+      scheduleFade(function() {
+        const activeLines = targetCard.querySelectorAll('.msg-line:not(.fading)').length;
+        if (activeLines <= 1) {
+          targetCard.classList.add('fading');
+          scheduleFade(function() {
+            if (targetCard.parentNode) targetCard.parentNode.removeChild(targetCard);
+          }, 350);
+        } else {
+          line.classList.add('fading');
+          scheduleFade(function() {
+            removeGroupedLine(targetCard, line);
+          }, 350);
+        }
+      }, remMs);
+    }
+
+    trimChatFeed(feed, maxRows, scrollDirection);
+  }
+
   window.TownCrierOverlay = {
     platformSVG: platformSVG,
     createPlatformBadge: createPlatformBadge,
@@ -314,6 +539,8 @@
     applyUserColor: applyUserColor,
     formatLikesCount: formatLikesCount,
     eventCategory: eventCategory,
-    msgExtraClasses: msgExtraClasses
+    msgExtraClasses: msgExtraClasses,
+    chatGroupKey: chatGroupKey,
+    appendChatMessage: appendChatMessage
   };
 })();

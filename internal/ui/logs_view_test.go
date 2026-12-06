@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image/color"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2579,5 +2580,403 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 	lv.mu.Unlock()
 	if rebuilt == nil || !rebuilt.rowCols.Objects[1].Visible() {
 		t.Fatal("expected rowCache rebuilt and Service cell visible after SetTabActive(true)")
+	}
+}
+
+func TestLogsViewWhiteBackgroundAndUserGrouping(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("Test Grouping")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Logging.ChatScrollDirection = config.ScrollDirectionDown
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	_ = lv.BuildRetentionCard()
+	_ = lv.BuildChatDisplayCard()
+	w.SetContent(lv.Build())
+	w.Resize(fyne.NewSize(1000, 700))
+
+	if lv.listBg == nil || lv.listBg.FillColor != colorLogViewportBg {
+		t.Fatalf("expected white log viewport background %v, got %v", colorLogViewportBg, lv.listBg)
+	}
+
+	// Empty state renders dark readable text against the white background.
+	lv.mu.Lock()
+	lv.entries = nil
+	lv.totalCount = 0
+	lv.mu.Unlock()
+	lv.renderEntries()
+	if len(lv.listBox.Objects) != 1 {
+		t.Fatalf("expected 1 empty-state object, got %d", len(lv.listBox.Objects))
+	}
+	foundDarkEmpty := false
+	var walkEmpty func(obj fyne.CanvasObject)
+	walkEmpty = func(obj fyne.CanvasObject) {
+		if obj == nil {
+			return
+		}
+		if txt, ok := obj.(*canvas.Text); ok && txt.Text == "No matching log entries found." {
+			if txt.Color == colorLogViewportMutedText {
+				foundDarkEmpty = true
+			}
+		}
+		if c, ok := obj.(*fyne.Container); ok {
+			for _, child := range c.Objects {
+				walkEmpty(child)
+			}
+		}
+	}
+	walkEmpty(lv.listBox.Objects[0])
+	if !foundDarkEmpty {
+		t.Fatal("expected empty-state label to use dark contrast text on white background")
+	}
+
+	day2 := time.Date(2026, 12, 5, 18, 0, 0, 0, time.Local)
+	day1 := time.Date(2026, 12, 4, 23, 50, 0, 0, time.Local)
+	// Stored newest-first matching EventLogger.Query DESC order.
+	baseEntries := []eventlog.Entry{
+		{ID: "msg-a3", CreatedAt: day2.Add(30 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "third"},
+		{ID: "msg-a2", CreatedAt: day2.Add(20 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "second"},
+		{ID: "ev-sub", CreatedAt: day2.Add(15 * time.Second), Platform: "twitch", Kind: "sub", IsPaidOrEvent: true, UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "subscribed"},
+		{ID: "msg-a1", CreatedAt: day2.Add(10 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "first"},
+		{ID: "msg-b1", CreatedAt: day2.Add(5 * time.Second), Platform: "youtube", Kind: "chat", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "yt hello"},
+		{ID: "msg-c1", CreatedAt: day1.Add(20 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "day1 later"},
+		{ID: "msg-c0", CreatedAt: day1.Add(10 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "day1 earlier"},
+	}
+
+	lv.mu.Lock()
+	lv.entries = slices.Clone(baseEntries)
+	lv.totalCount = len(baseEntries)
+	lv.mu.Unlock()
+	lv.renderEntries()
+
+	// Grouping disabled by default: every row shows user & divider.
+	for _, id := range []string{"msg-a3", "msg-a2", "ev-sub", "msg-a1", "msg-b1", "msg-c1", "msg-c0"} {
+		r := lv.rowCache[id]
+		if r == nil || r.grouped {
+			t.Fatalf("expected %s ungrouped when disabled, got %+v", id, r)
+		}
+		if unwrapHoverCellLabel(r.rowCols.Objects[2]) == nil {
+			t.Fatalf("expected %s to render username label when ungrouped", id)
+		}
+		if r.divider == nil || !r.divider.Visible() {
+			t.Fatalf("expected %s divider visible when ungrouped", id)
+		}
+	}
+
+	// Enable grouping via UI check -> Scroll Down (newest at top): topmost message of each run keeps header.
+	if lv.groupMessagesCheck == nil {
+		t.Fatal("expected groupMessagesCheck initialized")
+	}
+	lv.groupMessagesCheck.SetChecked(true)
+	if !sess.Config().Logging.GroupConsecutiveMessages {
+		t.Fatal("expected Logging.GroupConsecutiveMessages=true after checking groupMessagesCheck")
+	}
+
+	assertRowState := func(id string, wantGrouped, wantDividerVis, wantFlush bool) {
+		t.Helper()
+		r := lv.rowCache[id]
+		if r == nil {
+			t.Fatalf("missing rowCache entry %q", id)
+		}
+		if r.grouped != wantGrouped {
+			t.Fatalf("%s grouped=%v, want %v", id, r.grouped, wantGrouped)
+		}
+		hasUser := unwrapHoverCellLabel(r.rowCols.Objects[2]) != nil
+		if hasUser == wantGrouped {
+			t.Fatalf("%s user label presence=%v, want %v", id, hasUser, !wantGrouped)
+		}
+		hasSvcChildren := len(r.rowCols.Objects[1].(*fyne.Container).Objects) > 0
+		if hasSvcChildren == wantGrouped {
+			t.Fatalf("%s service cell children=%v, want %v", id, hasSvcChildren, !wantGrouped)
+		}
+		if r.divider == nil || r.divider.Visible() != wantDividerVis {
+			t.Fatalf("%s divider visible=%v, want %v", id, r.divider != nil && r.divider.Visible(), wantDividerVis)
+		}
+		if gotFlush := lv.listLayout.flushMap()[r.root]; gotFlush != wantFlush {
+			t.Fatalf("%s flushWithPrev=%v, want %v", id, gotFlush, wantFlush)
+		}
+	}
+
+	assertRowState("msg-a3", false, false, false)
+	assertRowState("msg-a2", true, true, true)
+	assertRowState("ev-sub", false, true, false)
+	assertRowState("msg-a1", false, true, false)
+	assertRowState("msg-b1", false, true, false)
+	assertRowState("msg-c1", false, false, false)
+	assertRowState("msg-c0", true, true, true)
+
+	if lv.rowCache["msg-a3"].rowBg.FillColor != lv.rowCache["msg-a2"].rowBg.FillColor {
+		t.Fatalf("expected grouped rows msg-a3 and msg-a2 to share zebra bg (%v vs %v)",
+			lv.rowCache["msg-a3"].rowBg.FillColor, lv.rowCache["msg-a2"].rowBg.FillColor)
+	}
+
+	// Live append in Scroll Down from the same user promotes new top header and collapses previous top row.
+	lv.mu.Lock()
+	lv.entries = append([]eventlog.Entry{
+		{ID: "msg-a4", CreatedAt: day2.Add(40 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "fourth"},
+	}, lv.entries...)
+	lv.totalCount = len(lv.entries)
+	lv.mu.Unlock()
+	lv.renderEntries()
+
+	assertRowState("msg-a4", false, false, false)
+	assertRowState("msg-a3", true, false, true)
+	assertRowState("msg-a2", true, true, true)
+
+	// Switch to Scroll Up (newest at bottom): oldest message of each run gets header, newer rows collapse.
+	_ = sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.ChatScrollDirection = config.ScrollDirectionUp
+	})
+	lv.ApplyLogLayout()
+
+	assertRowState("msg-c0", false, false, false)
+	assertRowState("msg-c1", true, true, true)
+	assertRowState("msg-b1", false, true, false)
+	assertRowState("msg-a1", false, true, false)
+	assertRowState("ev-sub", false, true, false)
+	assertRowState("msg-a2", false, false, false)
+	assertRowState("msg-a3", true, false, true)
+	assertRowState("msg-a4", true, true, true)
+
+	if lv.rowCache["msg-a2"].rowBg.FillColor != lv.rowCache["msg-a3"].rowBg.FillColor ||
+		lv.rowCache["msg-a3"].rowBg.FillColor != lv.rowCache["msg-a4"].rowBg.FillColor {
+		t.Fatalf("expected scroll-up group msg-a2..a4 to share zebra color")
+	}
+
+	// Zero-chrome pop-out window has white background and respects preset inheritance + explicit override.
+	inheritPreset := config.LiveLogPreset{ID: "pop-inherit", Name: "Pop Inherit", SessionMode: "all"}
+	overridePreset := config.LiveLogPreset{ID: "pop-off", Name: "Pop Off", SessionMode: "all", GroupMessages: config.PresetToggleOff}
+	if lv.OpenLiveLogWindow(inheritPreset) == nil || lv.OpenLiveLogWindow(overridePreset) == nil {
+		t.Fatal("expected live log pop-out windows to open")
+	}
+	lv.mu.Lock()
+	lwInherit := lv.openLiveWindows[inheritPreset.ID]
+	lwOverride := lv.openLiveWindows[overridePreset.ID]
+	lv.mu.Unlock()
+
+	if lwInherit.view.listBg == nil || lwInherit.view.listBg.FillColor != colorLogViewportBg {
+		t.Fatal("expected pop-out zero-chrome view to have white background")
+	}
+	if !lwInherit.view.effectiveGroupMessages() {
+		t.Fatal("expected inherited preset to inherit GroupConsecutiveMessages=true")
+	}
+	if lwOverride.view.effectiveGroupMessages() {
+		t.Fatal("expected explicit 'off' preset override to keep grouping disabled")
+	}
+	_ = sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.GroupConsecutiveMessages = false
+	})
+	lv.ApplyLogLayout()
+	if lwInherit.view.effectiveGroupMessages() {
+		t.Fatal("expected inherited preset to follow global GroupConsecutiveMessages=false update")
+	}
+	lwOverride.view.applyLivePreset(config.LiveLogPreset{
+		ID:            "pop-off",
+		Name:          "Pop Off",
+		SessionMode:   "all",
+		GroupMessages: config.PresetToggleOn,
+	})
+	if !lwOverride.view.effectiveGroupMessages() {
+		t.Fatal("expected applyLivePreset with GroupMessages='on' to enable grouping")
+	}
+}
+
+func TestLiveLogPresetDirectFilterAndLegacyLabels(t *testing.T) {
+	if got := canonicalPlatformOption("twitch"); got != "Twitch" {
+		t.Fatalf("canonicalPlatformOption(twitch) = %q, want Twitch", got)
+	}
+	if got := canonicalPlatformOption("all platforms"); got != platformOptionAll {
+		t.Fatalf("canonicalPlatformOption(all platforms) = %q, want %q", got, platformOptionAll)
+	}
+	if got := canonicalEventTypeOption("chat"); got != eventTypeChatOnly {
+		t.Fatalf("canonicalEventTypeOption(chat) = %q, want %q", got, eventTypeChatOnly)
+	}
+	if got := canonicalEventTypeOption("Stream Alerts & Paid Only"); got != eventTypeAlertsOnly {
+		t.Fatalf("canonicalEventTypeOption(legacy alerts) = %q, want %q", got, eventTypeAlertsOnly)
+	}
+	if got := canonicalEventTypeOption("Subs & GiftSubs"); got != eventTypeSubs {
+		t.Fatalf("canonicalEventTypeOption(legacy subs) = %q, want %q", got, eventTypeSubs)
+	}
+	if got := canonicalOutcomeOption("All Events"); got != outcomeLabelAll {
+		t.Fatalf("canonicalOutcomeOption(All Events) = %q, want %q", got, outcomeLabelAll)
+	}
+	if got := canonicalOutcomeOption("spoken_only"); got != outcomeLabelSpoken {
+		t.Fatalf("canonicalOutcomeOption(spoken_only) = %q, want %q", got, outcomeLabelSpoken)
+	}
+	if got := canonicalOutcomeOption("Passed Filters (Spoken + Queued)"); got != outcomeLabelPassed {
+		t.Fatalf("canonicalOutcomeOption(legacy passed) = %q, want %q", got, outcomeLabelPassed)
+	}
+
+	for _, dp := range config.DefaultLiveLogPresets() {
+		if dp.Outcome != outcomeLabelAll {
+			t.Fatalf("default preset %q Outcome = %q, want %q", dp.ID, dp.Outcome, outcomeLabelAll)
+		}
+	}
+
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("TestPresetDirect")
+	defer w.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "events.db")
+	backend, err := eventlog.NewSQLiteBackend(dbPath)
+	if err != nil {
+		t.Fatalf("failed to open sqlite backend: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	mgr := eventlog.NewManager(eventlog.RetentionPolicy{
+		ChatRetentionDays:  30,
+		EventRetentionDays: 90,
+	}, backend)
+	defer func() { _ = mgr.Close() }()
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	sess.SetEventLogger(mgr)
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, entry := range []*eventlog.Entry{
+		{
+			ID:            "tw-chat-spoken",
+			CreatedAt:     now.Add(-4 * time.Minute),
+			Platform:      "twitch",
+			Channel:       "streamer",
+			Kind:          "message",
+			UserID:        "u1",
+			UserName:      "alice",
+			RawText:       "hello twitch",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "tw-follow-spoken",
+			CreatedAt:     now.Add(-3 * time.Minute),
+			Platform:      "twitch",
+			Channel:       "streamer",
+			Kind:          "follow",
+			UserID:        "u2",
+			UserName:      "bob",
+			RawText:       "bob followed",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "yt-chat-spoken",
+			CreatedAt:     now.Add(-2 * time.Minute),
+			Platform:      "youtube",
+			Channel:       "streamer",
+			Kind:          "message",
+			UserID:        "u3",
+			UserName:      "carol",
+			RawText:       "hello youtube",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "tw-chat-filtered",
+			CreatedAt:     now.Add(-1 * time.Minute),
+			Platform:      "twitch",
+			Channel:       "streamer",
+			Kind:          "message",
+			UserID:        "u4",
+			UserName:      "dave",
+			RawText:       "blocked message",
+			PassedFilters: false,
+			Spoken:        false,
+			Outcome:       eventlog.OutcomeDroppedReadRules,
+		},
+	} {
+		if err := mgr.Append(ctx, entry); err != nil {
+			t.Fatalf("Append %s failed: %v", entry.ID, err)
+		}
+	}
+
+	popView := NewLogsView(w, sess)
+	defer popView.Close()
+	obj := popView.buildZeroChrome(config.LiveLogPreset{
+		ID:          "p-legacy",
+		Name:        "Legacy Alerts",
+		SessionMode: "all",
+		Platform:    "twitch",
+		EventType:   "alerts",
+		Outcome:     "spoken_only",
+		HideBots:    true,
+	})
+	if obj == nil {
+		t.Fatal("expected non-nil zero-chrome content")
+	}
+	if popView.platformSel != nil || popView.eventTypeSel != nil || popView.outcomeSel != nil || popView.sessionSel != nil {
+		t.Fatal("expected zero-chrome view not to allocate filter drawer Select widgets")
+	}
+
+	f := popView.currentFilter()
+	if f.Platform != "twitch" || f.KindFilter != "alerts" || f.OutcomeMode != eventlog.FilterOutcomeSpokenOnly {
+		t.Fatalf("unexpected direct preset filter: %+v", f)
+	}
+
+	popView.mu.Lock()
+	gotIDs := make([]string, len(popView.entries))
+	for i, e := range popView.entries {
+		gotIDs[i] = e.ID
+	}
+	popView.mu.Unlock()
+	if !slices.Equal(gotIDs, []string{"tw-follow-spoken"}) {
+		t.Fatalf("zero-chrome filtered entries = %v, want [tw-follow-spoken]", gotIDs)
+	}
+
+	// Re-applying with legacy label strings updates activePreset and query results directly.
+	popView.applyLivePreset(config.LiveLogPreset{
+		ID:          "p-legacy",
+		Name:        "YT Chat",
+		SessionMode: "all",
+		Platform:    "youtube",
+		EventType:   "chat messages only",
+		Outcome:     "All Events",
+		HideBots:    true,
+	})
+	popView.mu.Lock()
+	ytIDs := make([]string, len(popView.entries))
+	for i, e := range popView.entries {
+		ytIDs[i] = e.ID
+	}
+	popView.mu.Unlock()
+	if !slices.Equal(ytIDs, []string{"yt-chat-spoken"}) {
+		t.Fatalf("updated preset entries = %v, want [yt-chat-spoken]", ytIDs)
+	}
+
+	// Closing the view must prevent subsequent RefreshQuery calls from mutating state.
+	popView.Close()
+	if err := mgr.Append(ctx, &eventlog.Entry{
+		ID:            "yt-after-close",
+		CreatedAt:     now,
+		Platform:      "youtube",
+		Channel:       "streamer",
+		Kind:          "message",
+		UserID:        "u5",
+		UserName:      "eve",
+		RawText:       "late event",
+		PassedFilters: true,
+		Spoken:        true,
+		Outcome:       eventlog.OutcomeSpoken,
+	}); err != nil {
+		t.Fatalf("Append yt-after-close failed: %v", err)
+	}
+	popView.RefreshQuery()
+	popView.mu.Lock()
+	afterCloseLen := len(popView.entries)
+	popView.mu.Unlock()
+	if afterCloseLen != 1 {
+		t.Fatalf("entries len after Close()+RefreshQuery() = %d, want unchanged 1", afterCloseLen)
 	}
 }

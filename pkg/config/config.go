@@ -351,6 +351,7 @@ type WebSocketConfig struct {
 	ChatOverlayShowTikTokLikesCounter bool   `json:"chat_overlay_show_tiktok_likes_counter,omitempty"` // Whether /overlay/chat displays the live TikTok total likes counter
 	ChatOverlayShowTikTokLikesFeed    bool   `json:"chat_overlay_show_tiktok_likes_feed,omitempty"`    // Whether /overlay/chat displays debounced TikTok like feed rows
 	ChatOverlayFadeSeconds            int    `json:"chat_overlay_fade_seconds,omitempty"`             // Auto-fade chat overlay rows after N seconds (0 = never fade)
+	ChatOverlayGroupMessages          bool   `json:"chat_overlay_group_messages,omitempty"`           // Whether /overlay/chat groups consecutive messages from the same user
 	SubtitlesOverlayEnabled bool                          `json:"subtitles_overlay_enabled,omitempty"` // OBS Multi-Language Voice Subtitles Overlay (/overlay/subtitles)
 	UnifiedOverlayWidth     int                           `json:"unified_overlay_width,omitempty"`     // Unified OBS Canvas Overlay width (default 1920)
 	UnifiedOverlayHeight    int                           `json:"unified_overlay_height,omitempty"`    // Unified OBS Canvas Overlay height (default 1080)
@@ -400,6 +401,9 @@ const (
 
 	ScrollDirectionUp   = "up"
 	ScrollDirectionDown = "down"
+
+	PresetToggleOn  = "on"
+	PresetToggleOff = "off"
 )
 
 // NormalizeChatOverlayFadeSeconds clamps the OBS chat overlay auto-fade duration to 0..3600 seconds (0 = never fade).
@@ -464,6 +468,18 @@ func NormalizePresetSummaryPosition(raw string) string {
 		return SummaryPositionTop
 	case SummaryPositionBottom:
 		return SummaryPositionBottom
+	default:
+		return ""
+	}
+}
+
+// NormalizePresetGroupMessages returns "on", "off", or "" (inherit global default) for a LiveLogPreset.
+func NormalizePresetGroupMessages(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case PresetToggleOn, "true", "1", "yes":
+		return PresetToggleOn
+	case PresetToggleOff, "false", "0", "no":
+		return PresetToggleOff
 	default:
 		return ""
 	}
@@ -951,6 +967,7 @@ type LoggingConfig struct {
 	SummaryPosition            string          `json:"summary_position,omitempty"`      // "top" (default) or "bottom"
 	AnimateEmotes              bool            `json:"animate_emotes"`
 	ShowChatInput              bool            `json:"show_chat_input,omitempty"`
+	GroupConsecutiveMessages   bool            `json:"group_consecutive_messages,omitempty"`
 	SessionResumeWindowMinutes int             `json:"session_resume_window_minutes,omitempty"`
 	UseChatOverlayStyle        *bool           `json:"use_chat_overlay_style,omitempty"` // nil/true = sync with Live Chat overlay style
 	LogStyleJSON               string          `json:"log_style_json,omitempty"`         // Independent desktop log style JSON when UseChatOverlayStyle == false
@@ -990,6 +1007,7 @@ type LiveLogPreset struct {
 	ChatScale       int    `json:"chat_scale,omitempty"`        // 0 = inherit LoggingConfig.ChatScale, or 50..300
 	ScrollDirection string `json:"scroll_direction,omitempty"` // "" = inherit LoggingConfig.ChatScrollDirection, "up", or "down"
 	SummaryPosition string `json:"summary_position,omitempty"` // "" = inherit LoggingConfig.SummaryPosition, "top", or "bottom"
+	GroupMessages   string `json:"group_messages,omitempty"`   // "" = inherit LoggingConfig.GroupConsecutiveMessages, "on", or "off"
 }
 
 // DefaultLiveLogPresets returns the two default saved Live Log cards: "Latest Session" and "All Events".
@@ -1003,7 +1021,7 @@ func DefaultLiveLogPresets() []LiveLogPreset {
 			ShowSummary: true,
 			Platform:    "All Platforms",
 			EventType:   "All Types",
-			Outcome:     "All Events",
+			Outcome:     "All Statuses",
 		},
 		{
 			ID:          "default-all-events",
@@ -1013,7 +1031,7 @@ func DefaultLiveLogPresets() []LiveLogPreset {
 			ShowSummary: true,
 			Platform:    "All Platforms",
 			EventType:   "All Types",
-			Outcome:     "All Events",
+			Outcome:     "All Statuses",
 		},
 	}
 }
@@ -2831,6 +2849,7 @@ func migrate(cfg *Config) error {
 		}
 		cfg.Logging.LiveLogs[i].ScrollDirection = NormalizePresetScrollDirection(cfg.Logging.LiveLogs[i].ScrollDirection)
 		cfg.Logging.LiveLogs[i].SummaryPosition = NormalizePresetSummaryPosition(cfg.Logging.LiveLogs[i].SummaryPosition)
+		cfg.Logging.LiveLogs[i].GroupMessages = NormalizePresetGroupMessages(cfg.Logging.LiveLogs[i].GroupMessages)
 	}
 
 	// Normalize viewer keys and populate multi-platform Accounts slice

@@ -110,6 +110,16 @@
   .msg.fading {
     opacity: 0;
   }
+  .msg-line {
+    display: flow-root;
+    transition: opacity 300ms ease;
+  }
+  .msg-line.cont {
+    margin-top: 4px;
+  }
+  .msg-line.fading {
+    opacity: 0;
+  }
   .plat-icon {
     display: none;
     align-items: center;
@@ -230,6 +240,7 @@
   const summaryParam = (params.get('summary') || '').toLowerCase();
   const summaryPosParam = (params.get('summary_pos') || '').trim().toLowerCase();
   const scrollParam = (params.get('scroll') || '').trim().toLowerCase();
+  const groupParam = (params.get('group') || '').trim().toLowerCase();
   const likesParam = (params.get('likes') || '').toLowerCase();
   const likesFeedParam = (params.get('likes_feed') || '').toLowerCase();
   const token = params.get('token') || '';
@@ -246,6 +257,7 @@
   let showSummary = false;
   let summaryPosition = 'bottom';
   let scrollDirection = 'up';
+  let groupMessages = false;
   let showTikTokLikesCounter = false;
   let showTikTokLikesFeed = false;
   let showUserAvatars = false;
@@ -388,58 +400,14 @@
     return '';
   }
 
-  function createRow(entry, fadeDelayMs) {
-    const isLike = String(entry.kind || '').toLowerCase() === 'like';
-    const div = document.createElement('div');
-    div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '') + (isLike ? ' like' : '') + window.TownCrierOverlay.msgExtraClasses(entry);
-    div.dataset.id = entry.id || '';
-
-    const st = document.createElement('span');
-    st.className = 'status';
-    st.textContent = isLike ? '❤️' : outcomeIcon(entry.outcome, entry.spoken);
-    div.appendChild(st);
-
-    const plat = (entry.platform || 'chat').toLowerCase();
-    const badges = window.TownCrierOverlay.createPlatformBadge(plat, false);
-    div.appendChild(badges.iconEl);
-    div.appendChild(badges.tagEl);
-    div.appendChild(window.TownCrierOverlay.createAvatar(entry, showUserAvatars, token));
-
-    const user = document.createElement('span');
-    user.className = 'user ' + plat;
-    user.textContent = (entry.display_name || entry.user_name || 'Chat') + (isLike ? '' : ':');
-    window.TownCrierOverlay.applyUserColor(user, entry.user_color);
-    div.appendChild(user);
-
-    const hasTrans = !!(entry.translated_text && entry.translated_text !== entry.raw_text);
-    const txt = document.createElement('span');
-    txt.className = 'text';
-    if (hasTrans) {
-      window.TownCrierEmotes.renderTranslatedWithEmotes(txt, entry.translated_text, entry.emotes, plat);
-    } else {
-      window.TownCrierEmotes.renderTextWithEmotes(txt, entry.raw_text || entry.spoken_text || '', entry.emotes, plat);
+  function resolveGroupMessages(snapVal) {
+    if (groupParam === '1' || groupParam === 'true' || groupParam === 'on' || groupParam === 'yes') {
+      return true;
     }
-    div.appendChild(txt);
-
-    if (hasTrans && entry.raw_text) {
-      const tr = document.createElement('span');
-      tr.className = 'trans';
-      const trBody = document.createElement('span');
-      window.TownCrierEmotes.renderTextWithEmotes(trBody, entry.raw_text, entry.emotes, plat);
-      tr.appendChild(document.createTextNode('🌐 '));
-      tr.appendChild(trBody);
-      div.appendChild(tr);
+    if (groupParam === '0' || groupParam === 'false' || groupParam === 'off' || groupParam === 'no') {
+      return false;
     }
-
-    if (fadeDelayMs > 0) {
-      scheduleFadeTimer(function() {
-        div.classList.add('fading');
-        scheduleFadeTimer(function() {
-          if (div.parentNode) div.parentNode.removeChild(div);
-        }, 350);
-      }, fadeDelayMs);
-    }
-    return div;
+    return !!snapVal;
   }
 
   function applyChatLayout(pos, dir) {
@@ -463,23 +431,20 @@
 
   function appendEntry(entry, isSnapshot) {
     if (!entry) return;
-    if (entry.id && feed.querySelector('[data-id="' + CSS.escape(entry.id) + '"]')) {
-      return;
-    }
     const remMs = computeRemainingFadeMs(entry, !!isSnapshot);
     if (remMs === 0) return;
-    const row = createRow(entry, remMs);
-    if (scrollDirection === 'down') {
-      feed.insertBefore(row, feed.firstChild);
-      while (feed.children.length > maxRows) {
-        feed.removeChild(feed.lastChild);
-      }
-    } else {
-      feed.appendChild(row);
-      while (feed.children.length > maxRows) {
-        feed.removeChild(feed.firstChild);
-      }
-    }
+    window.TownCrierOverlay.appendChatMessage({
+      feed: feed,
+      entry: entry,
+      remMs: remMs,
+      maxRows: maxRows,
+      scrollDirection: scrollDirection,
+      groupMessages: groupMessages,
+      showUserAvatars: showUserAvatars,
+      token: token,
+      scheduleFade: scheduleFadeTimer,
+      outcomeIcon: outcomeIcon
+    });
   }
 
   function buildQuery() {
@@ -487,6 +452,7 @@
     if (summaryParam) q.set('summary', summaryParam);
     if (summaryPosParam) q.set('summary_pos', summaryPosParam);
     if (scrollParam) q.set('scroll', scrollParam);
+    if (groupParam) q.set('group', groupParam);
     if (likesParam) q.set('likes', likesParam);
     if (likesFeedParam) q.set('likes_feed', likesFeedParam);
     q.set('limit', String(maxRows));
@@ -521,6 +487,7 @@
         activeSessionID = Number(snap.session_id || 0);
         fadeSec = hasFadeOverride ? fadeOverrideSec : Math.max(0, parseInt(snap.fade_seconds || '0', 10) || 0);
         showSummary = resolveShowSummary(snap);
+        groupMessages = resolveGroupMessages(snap.group_messages);
         applyChatLayout(snap.summary_position, snap.scroll_direction);
         showTikTokLikesCounter = !!snap.show_tiktok_likes_counter;
         showTikTokLikesFeed = !!snap.show_tiktok_likes_feed;
@@ -535,9 +502,10 @@
           }
           const nowISO = new Date().toISOString();
           [
-            { id: 'prev-1', platform: 'twitch', username: 'NightOwl', text: 'This overlay theme looks clean!', outcome: 'spoken', spoken: true, created_at: nowISO },
-            { id: 'prev-2', platform: 'youtube', username: 'SuperFan', text: 'Keep up the awesome stream!', is_paid_or_event: true, event_label: 'Super Chat $5.00', outcome: 'spoken', spoken: true, created_at: nowISO },
-            { id: 'prev-3', platform: 'kick', username: 'Carlos_MX', text: 'Hello everyone!', original_text: '¡Hola a todos!', outcome: 'spoken', spoken: true, created_at: nowISO }
+            { id: 'prev-1', platform: 'twitch', user_name: 'NightOwl', display_name: 'NightOwl', raw_text: 'This overlay theme looks clean!', outcome: 'spoken', spoken: true, created_at: nowISO },
+            { id: 'prev-1b', platform: 'twitch', user_name: 'NightOwl', display_name: 'NightOwl', raw_text: 'And consecutive messages stack nicely too!', outcome: 'spoken', spoken: true, created_at: nowISO },
+            { id: 'prev-2', platform: 'youtube', user_name: 'SuperFan', display_name: 'SuperFan', kind: 'super_chat', raw_text: 'Super Chat $5.00: Keep up the awesome stream!', is_paid_or_event: true, outcome: 'spoken', spoken: true, created_at: nowISO },
+            { id: 'prev-3', platform: 'kick', user_name: 'Carlos_MX', display_name: 'Carlos_MX', raw_text: '¡Hola a todos!', translated_text: 'Hello everyone!', outcome: 'spoken', spoken: true, created_at: nowISO }
           ].forEach(function(e) { appendEntry(e, true); });
         } else {
           const list = (snap.entries || []).slice().reverse();

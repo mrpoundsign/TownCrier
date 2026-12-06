@@ -478,3 +478,101 @@ func TestWrapLongTokensForWidth(t *testing.T) {
 		t.Errorf("expected tiny maxW noop, got %q", got)
 	}
 }
+
+func TestHoverCellLabelTopAlignedInTallCell(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	leading := &hoverCellLabel{
+		textSize:  15,
+		innerPad:  4,
+		baseStyle: fyne.TextStyle{Bold: true},
+	}
+	leading.Text = "alice"
+	leading.TextStyle = fyne.TextStyle{Bold: true}
+	leading.ExtendBaseWidget(leading)
+	leading.Resize(fyne.NewSize(240, 120))
+
+	rLead := test.WidgetRenderer(leading).(*hoverCellLabelRenderer)
+	leadLineH := fyne.MeasureText("Ay", 15, fyne.TextStyle{Bold: true}).Height
+	if gotH := rLead.txt.Size().Height; gotH < leadLineH-0.5 || gotH > leadLineH+0.5 {
+		t.Fatalf("leading canvas.Text height = %v, want single-line height %v", gotH, leadLineH)
+	}
+	if gotY := rLead.txt.Position().Y; gotY < 3.5 || gotY > 4.5 {
+		t.Fatalf("leading canvas.Text Y = %v, want top padding 4", gotY)
+	}
+
+	// Verify syncText updates lastLineH when textSize/style change.
+	leading.textSize = 24
+	leading.TextStyle = fyne.TextStyle{}
+	leading.Refresh()
+	bigLineH := fyne.MeasureText("Ay", 24, fyne.TextStyle{}).Height
+	if gotH := rLead.txt.Size().Height; gotH < bigLineH-0.5 || gotH > bigLineH+0.5 {
+		t.Fatalf("resized canvas.Text height = %v, want updated single-line height %v", gotH, bigLineH)
+	}
+
+	centered := &hoverCellLabel{
+		textSize: 15,
+		innerPad: 4,
+	}
+	centered.Text = "CENTER"
+	centered.Alignment = fyne.TextAlignCenter
+	centered.ExtendBaseWidget(centered)
+	centered.Resize(fyne.NewSize(240, 120))
+
+	rCtr := test.WidgetRenderer(centered).(*hoverCellLabelRenderer)
+	ctrLineH := fyne.MeasureText("Ay", 15, fyne.TextStyle{}).Height
+	wantCtrY := (120 - ctrLineH) / 2
+	if gotY := rCtr.txt.Position().Y; gotY < wantCtrY-0.5 || gotY > wantCtrY+0.5 {
+		t.Fatalf("centered canvas.Text Y = %v, want %v", gotY, wantCtrY)
+	}
+	if gotH := rCtr.txt.Size().Height; gotH < ctrLineH-0.5 || gotH > ctrLineH+0.5 {
+		t.Fatalf("centered canvas.Text height = %v, want %v", gotH, ctrLineH)
+	}
+
+	makeUserLabel := func() *hoverCellLabel {
+		lbl := &hoverCellLabel{
+			textSize:  chatBaseTextSize(),
+			innerPad:  chatBaseInnerPadding(),
+			baseStyle: fyne.TextStyle{Bold: true},
+		}
+		lbl.Text = "StreamChatter"
+		lbl.TextStyle = fyne.TextStyle{Bold: true}
+		lbl.Truncation = fyne.TextTruncateEllipsis
+		lbl.ExtendBaseWidget(lbl)
+		return lbl
+	}
+
+	// Non-badge branch in userBadgeCellLayout must top-align userLbl at single-line height.
+	uNoBadge := makeUserLabel()
+	lNoBadge := &userBadgeCellLayout{scale: 1.0}
+	cNoBadge := container.New(lNoBadge, uNoBadge)
+	cNoBadge.Resize(fyne.NewSize(240, 120))
+	wantLineH := lNoBadge.measureLineH(1.0, chatBaseInnerPadding())
+	if uNoBadge.Position().Y != 0 {
+		t.Fatalf("no-badge userLbl Y = %v, want 0", uNoBadge.Position().Y)
+	}
+	if gotH := uNoBadge.Size().Height; gotH < wantLineH-0.5 || gotH > wantLineH+0.5 {
+		t.Fatalf("no-badge userLbl height = %v, want %v", gotH, wantLineH)
+	}
+
+	// Inline badge + avatar branch in userBadgeCellLayout must also top-align userLbl.
+	uInline := makeUserLabel()
+	avRect := canvas.NewRectangle(color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF})
+	avRect.SetMinSize(fyne.NewSize(20, 20))
+	badgeRect := canvas.NewRectangle(color.NRGBA{R: 0x22, G: 0xC5, B: 0x5E, A: 0xFF})
+	badgeRect.SetMinSize(fyne.NewSize(18, 18))
+	lInline := &userBadgeCellLayout{scale: 1.0, avatarObj: avRect}
+	cInline := container.New(lInline, uInline, avRect, badgeRect)
+	cInline.Resize(fyne.NewSize(240, 120))
+	if uInline.Position().Y != 0 {
+		t.Fatalf("inline userLbl Y = %v, want 0", uInline.Position().Y)
+	}
+	if gotH := uInline.Size().Height; gotH < wantLineH-0.5 || gotH > wantLineH+0.5 {
+		t.Fatalf("inline userLbl height = %v, want %v", gotH, wantLineH)
+	}
+	rInline := test.WidgetRenderer(uInline).(*hoverCellLabelRenderer)
+	if rInline.txt.Size().Height >= 60 {
+		t.Fatalf("inline inner canvas.Text height = %v, expected single-line height < 60", rInline.txt.Size().Height)
+	}
+}
