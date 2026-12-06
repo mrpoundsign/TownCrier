@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +39,7 @@ type botTriggerEditor struct {
 	mu                   sync.RWMutex
 	syncing              bool
 	fetchGen             atomic.Uint64
+	allOBSInputOpts      []string
 	rewardOptions        []string
 	rewardDisplayToValue map[string]string
 	eventLabelToKey      map[string]string
@@ -193,6 +195,17 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 	e.obsInputEntry = widget.NewSelectEntry(nil)
 	e.obsInputEntry.SetPlaceHolder("Blank = any source / scene")
 	e.obsInputEntry.SetText(cur.OBSInputFilter)
+	e.obsInputEntry.OnChanged = func(val string) {
+		if e.syncing {
+			return
+		}
+		e.mu.RLock()
+		all := slices.Clone(e.allOBSInputOpts)
+		e.mu.RUnlock()
+		e.syncing = true
+		e.obsInputEntry.SetOptions(filterSelectOptions(all, val))
+		e.syncing = false
+	}
 	e.obsInputRefBtn = widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
 		e.refreshOBSTriggerSuggestions(true)
 	})
@@ -235,12 +248,18 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 		}
 		e.mu.RLock()
 		mapped, ok := e.rewardDisplayToValue[val]
+		all := slices.Clone(e.rewardOptions)
 		e.mu.RUnlock()
 		if ok && mapped != val {
 			e.syncing = true
 			e.rewardEntry.SetText(mapped)
+			e.rewardEntry.SetOptions(filterSelectOptions(all, mapped))
 			e.syncing = false
+			return
 		}
+		e.syncing = true
+		e.rewardEntry.SetOptions(filterSelectOptions(all, val))
+		e.syncing = false
 	}
 
 	e.rewardRefreshBtn = widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
@@ -301,7 +320,33 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 		e.obsInputHintLbl,
 	)
 	e.obsMuteStateRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Mute State", e.obsMuteStateSel)))
-	e.pluginRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Plugin Trigger", e.pluginTrigPicker)))
+	pluginTrigRow := newSearchableSelectTrigger(e.pluginTrigPicker, "Pick an exported plugin trigger...", func() {
+		items := make([]botPickerItem, 0, len(e.plugChoices.Options))
+		for _, lbl := range e.plugChoices.Options {
+			grp := "Plugin"
+			if pName, _, ok := strings.Cut(lbl, " — "); ok && strings.TrimSpace(pName) != "" {
+				grp = strings.TrimSpace(pName)
+			}
+			id := e.plugChoices.OptToID[lbl]
+			items = append(items, botPickerItem{
+				Key:      lbl,
+				Label:    lbl,
+				Group:    grp,
+				Keywords: lbl + " " + id,
+			})
+		}
+		openSearchablePickerDialog(
+			e.win,
+			"Pick Plugin Trigger",
+			"Search triggers across plugins (e.g. goxlr mic, song)...",
+			items,
+			e.pluginTrigPicker.Selected,
+			func(it botPickerItem) {
+				e.pluginTrigPicker.SetSelected(it.Label)
+			},
+		)
+	})
+	e.pluginRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Plugin Trigger", pluginTrigRow)))
 	e.rawKindRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Event ID", e.rawKindEntry)))
 
 	rewardPickerRow := container.NewBorder(nil, nil, nil, e.rewardRefreshBtn, e.rewardEntry)
@@ -324,6 +369,19 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 		widget.NewForm(widget.NewFormItem("Per-User CD (s)", e.userCDEntry)),
 	)
 
+	actPickerRow := newSearchableSelectTrigger(e.actSelect, "Select Bot action...", func() {
+		openSearchablePickerDialog(
+			e.win,
+			"Pick Bot Action",
+			"Search Bot actions...",
+			botActionLabelsToPickerItems(actLabels, e.actToID),
+			e.actToID[e.actSelect.Selected],
+			func(it botPickerItem) {
+				e.actSelect.SetSelected(it.Label)
+			},
+		)
+	})
+
 	e.root = container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Name", e.nameEntry),
@@ -340,7 +398,7 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 		e.amountSection,
 		cdGrid,
 		e.consumeTTSChk,
-		widget.NewForm(widget.NewFormItem("Action", e.actSelect)),
+		widget.NewForm(widget.NewFormItem("Action", actPickerRow)),
 	)
 }
 
@@ -491,7 +549,10 @@ func (e *botTriggerEditor) setRewardSuggestions(opts []string, displayToVal map[
 	e.rewardOptions = append([]string(nil), opts...)
 	e.rewardDisplayToValue = displayToVal
 	e.mu.Unlock()
-	e.rewardEntry.SetOptions(opts)
+	prevSync := e.syncing
+	e.syncing = true
+	e.rewardEntry.SetOptions(filterSelectOptions(opts, e.rewardEntry.Text))
+	e.syncing = prevSync
 	e.rewardHintLbl.SetText(hint)
 }
 
@@ -655,6 +716,19 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 	}
 }
 
+func (e *botTriggerEditor) setOBSInputOptions(opts []string) {
+	e.mu.Lock()
+	e.allOBSInputOpts = slices.Clone(opts)
+	e.mu.Unlock()
+	if e.obsInputEntry == nil {
+		return
+	}
+	prevSync := e.syncing
+	e.syncing = true
+	e.obsInputEntry.SetOptions(filterSelectOptions(opts, e.obsInputEntry.Text))
+	e.syncing = prevSync
+}
+
 func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
 	if e.obsInputEntry == nil {
 		return
@@ -662,7 +736,7 @@ func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
 	obsKey := e.selectedOBSEventKey()
 	isScene := obsKey == "CurrentProgramSceneChanged" || obsKey == "CurrentPreviewSceneChanged"
 	if e.session == nil || e.session.OBSClient() == nil || !e.session.OBSClient().IsConnected() {
-		e.obsInputEntry.SetOptions(nil)
+		e.setOBSInputOptions(nil)
 		if isScene {
 			e.obsInputHintLbl.SetText("Optional: filter by OBS scene name (connect to OBS to pick from your scenes, or leave blank for any).")
 		} else {
@@ -675,11 +749,11 @@ func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
 	applySnap := func() {
 		snap := client.DiscoverySnapshot()
 		if isScene {
-			e.obsInputEntry.SetOptions(snap.Scenes)
+			e.setOBSInputOptions(snap.Scenes)
 			e.obsInputHintLbl.SetText(fmt.Sprintf("🟢 Loaded %d OBS scene(s). Leave blank to match any scene change.", len(snap.Scenes)))
 		} else {
 			opts := sortedOBSInputNames(snap.Inputs, true)
-			e.obsInputEntry.SetOptions(opts)
+			e.setOBSInputOptions(opts)
 			e.obsInputHintLbl.SetText(fmt.Sprintf("🟢 Loaded %d OBS input(s) (audio sources first). Leave blank to match any input.", len(opts)))
 		}
 	}

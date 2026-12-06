@@ -1049,7 +1049,11 @@ func openEditActionVarDialog(
 		nil, nil,
 		body,
 	)
-	dlg = dialog.NewCustomWithoutButtons("Edit Per-Action Variable", newPaddingBox(10, 6, 10, 6, content), win)
-	dlg.Resize(fyne.NewSize(500, 380))
+	dlg = dialog.NewCustomWithoutButtons(
+		"Edit Per-Action Variable",
+		container.NewThemeOverride(newPaddingBox(10, 6, 10, 6, content), &compactActionsTheme{}),
+		win,
+	)
+	dlg.Resize(fitBotDialogSize(win, 500, 380))
 	dlg.Show()
 }

@@ -746,3 +746,41 @@ func (t *compactActionsTheme) Size(name fyne.ThemeSizeName) float32 {
 		return base
 	}
 }
+
+// compactSubtleTextTheme preserves compactActionsTheme's tighter scale while tinting
+// secondary labels inside Bot pickers and help popups.
+type compactSubtleTextTheme struct {
+	compactActionsTheme
+}
+
+var _ fyne.Theme = (*compactSubtleTextTheme)(nil)
+
+func (t *compactSubtleTextTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNameForeground {
+		return color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}
+	}
+	return t.compactActionsTheme.Color(name, variant)
+}
+
+// compactSkyButtonTheme preserves compactActionsTheme's tighter scale while rendering
+// subtle deep-sky pill buttons for Bot variable chips.
+type compactSkyButtonTheme struct {
+	compactActionsTheme
+}
+
+var _ fyne.Theme = (*compactSkyButtonTheme)(nil)
+
+func (t *compactSkyButtonTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	switch name {
+	case theme.ColorNameButton:
+		return color.NRGBA{R: 0x0C, G: 0x4A, B: 0x6E, A: 0xFF}
+	case theme.ColorNameHover:
+		return color.NRGBA{R: 0x03, G: 0x69, B: 0xA1, A: 0xFF}
+	case theme.ColorNameForeground:
+		return color.NRGBA{R: 0xE0, G: 0xF2, B: 0xFE, A: 0xFF}
+	case theme.ColorNamePrimary:
+		return color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}
+	default:
+		return t.compactActionsTheme.Color(name, variant)
+	}
+}

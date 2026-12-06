@@ -46,15 +46,16 @@ type botConditionEditor struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 
-	mu        sync.RWMutex
-	obsScenes []string
-	syncing   bool
-	scenesGen atomic.Uint64
-	actToID   map[string]string
-	idToAct   map[string]string
-	actLabels []string
+	mu         sync.RWMutex
+	obsScenes  []string
+	allRHSOpts []string
+	syncing    bool
+	scenesGen  atomic.Uint64
+	actToID    map[string]string
+	idToAct    map[string]string
+	actLabels  []string
 
-	lhsEntry           *widget.SelectEntry
+	lhsEntry           *widget.Entry
 	lhsHelp            *templateHelpMarker
 	opSelect           *widget.Select
 	rhsEntry           *widget.SelectEntry
@@ -141,9 +142,23 @@ func (e *botConditionEditor) CanvasObject() fyne.CanvasObject {
 }
 
 func (e *botConditionEditor) initWidgets(cur config.BotSubActionDef) {
-	e.lhsEntry = widget.NewSelectEntry(botOptionLabels(e.lhsPresets))
+	e.lhsEntry = widget.NewEntry()
 	e.lhsEntry.SetPlaceHolder("e.g. %obs.scene%, %session.count%, %action.tmp%")
 	e.lhsEntry.SetText(cur.LHS)
+	lhsDropBtn := widget.NewButtonWithIcon("", theme.MenuDropDownIcon(), func() {
+		openSearchablePickerDialog(
+			e.win,
+			"Pick Condition Left Value",
+			"Search variables & presets (e.g. obs stream, goxlr mic)...",
+			botConditionLHSPickerItems(e.lhsPresets),
+			e.normalizedLHS(),
+			func(it botPickerItem) {
+				e.lhsEntry.SetText(it.Key)
+			},
+		)
+	})
+	lhsDropBtn.Importance = widget.LowImportance
+	e.lhsEntry.ActionItem = lhsDropBtn
 
 	e.opSelect = widget.NewSelect(botOptionLabels(botConditionOperatorOptions), nil)
 	e.opSelect.SetSelected(botOptionLabel(botConditionOperatorOptions, cur.Operator))
@@ -175,8 +190,16 @@ func (e *botConditionEditor) initWidgets(cur config.BotSubActionDef) {
 		}
 		e.syncRightValueOptions(false)
 	}
+	e.rhsEntry.OnChanged = func(val string) {
+		if e.syncing {
+			return
+		}
+		e.syncing = true
+		e.rhsEntry.SetOptions(filterSelectOptions(e.allRHSOpts, val))
+		e.syncing = false
+	}
 
-	e.lhsHelp = newTemplateHelpMarker(e.win, "bot_vars", "Left Value", e.botVars, e.onStatus, &e.lhsEntry.Entry)
+	e.lhsHelp = newTemplateHelpMarker(e.win, "bot_vars", "Left Value", e.botVars, e.onStatus, e.lhsEntry)
 	lhsRow := container.NewBorder(nil, nil, nil, container.NewCenter(e.lhsHelp), e.lhsEntry)
 
 	e.opSelect.OnChanged = e.syncOperatorControls
@@ -237,7 +260,6 @@ func (e *botConditionEditor) syncOperatorControls(sel string) {
 	e.botVars = nextVars
 	if e.lhsEntry != nil {
 		e.lhsEntry.SetPlaceHolder(placeholder)
-		e.lhsEntry.SetOptions(botOptionLabels(nextPresets))
 	}
 	if e.lhsHelp != nil {
 		e.lhsHelp.SetVars(nextVars)
@@ -266,7 +288,18 @@ func (e *botConditionEditor) buildBranchUI(steps []config.BotSubActionDef) *cond
 		b.actSelect.PlaceHolder = "No actions created yet"
 		b.actSelect.Disable()
 	}
-	b.actionRow = container.NewVBox(b.actSelect)
+	b.actionRow = container.NewVBox(newSearchableSelectTrigger(b.actSelect, "Select branch action...", func() {
+		openSearchablePickerDialog(
+			e.win,
+			"Pick Branch Action",
+			"Search Bot actions...",
+			botActionLabelsToPickerItems(e.actLabels, e.actToID),
+			e.actToID[b.actSelect.Selected],
+			func(it botPickerItem) {
+				b.actSelect.SetSelected(it.Label)
+			},
+		)
+	}))
 
 	b.modeSelect = widget.NewSelect(opts, func(sel string) {
 		key := e.branchModeKey(b, sel)
@@ -305,6 +338,17 @@ func (e *botConditionEditor) normalizedLHS() string {
 	return raw
 }
 
+func (e *botConditionEditor) setRHSOptions(opts []string) {
+	e.allRHSOpts = slices.Clone(opts)
+	if e.rhsEntry == nil {
+		return
+	}
+	prevSync := e.syncing
+	e.syncing = true
+	e.rhsEntry.SetOptions(filterSelectOptions(e.allRHSOpts, e.rhsEntry.Text))
+	e.syncing = prevSync
+}
+
 func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 	lhs := e.normalizedLHS()
 	switch {
@@ -312,7 +356,7 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 		e.rhsRefreshBtn.Show()
 		if e.obsClient == nil {
 			e.rhsRefreshBtn.Disable()
-			e.rhsEntry.SetOptions(nil)
+			e.setRHSOptions(nil)
 			e.rhsHintLbl.SetText("⚪ Connect OBS in Bot → OBS Studio to populate scene dropdowns (or type a scene name / %value%).")
 			return
 		}
@@ -321,12 +365,12 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 			e.mu.Lock()
 			e.obsScenes = slices.Clone(snap.Scenes)
 			e.mu.Unlock()
-			e.rhsEntry.SetOptions(snap.Scenes)
+			e.setRHSOptions(snap.Scenes)
 		}
 		if !e.obsClient.IsConnected() {
 			e.rhsRefreshBtn.Disable()
 			if len(snap.Scenes) == 0 {
-				e.rhsEntry.SetOptions(nil)
+				e.setRHSOptions(nil)
 			}
 			e.rhsHintLbl.SetText("⚪ OBS disconnected — connect in Bot → OBS Studio to list scenes, or type a scene name.")
 			return
@@ -354,19 +398,19 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 				if e.ctx.Err() != nil || e.scenesGen.Load() != gen {
 					return
 				}
-				e.rhsEntry.SetOptions(scenes)
+				e.setRHSOptions(scenes)
 				e.rhsHintLbl.SetText(fmt.Sprintf("🟢 Pick from %d OBS scenes or type a scene name / %%value%%.", len(scenes)))
 			})
 		}()
 
 	case e.isBooleanLHS(lhs):
 		e.rhsRefreshBtn.Hide()
-		e.rhsEntry.SetOptions([]string{"true", "false"})
+		e.setRHSOptions([]string{"true", "false"})
 		e.rhsHintLbl.SetText("Choose true/false or enter a %value%.")
 
 	default:
 		e.rhsRefreshBtn.Hide()
-		e.rhsEntry.SetOptions(nil)
+		e.setRHSOptions(nil)
 		e.rhsHintLbl.SetText("Enter a comparison value or click ? to insert %values%.")
 	}
 }

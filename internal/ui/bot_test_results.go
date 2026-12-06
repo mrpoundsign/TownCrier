@@ -205,7 +205,7 @@ func (v *BotTabView) showActionTestResultsDialog(act config.BotActionDef) {
 		newPaddingBox(0, 6, 0, 4, footerSep),
 		container.NewBorder(nil, nil, footerLeft, closeBtn),
 	)
-	body := newPaddingBox(10, 8, 10, 8, container.NewBorder(nil, footer, nil, nil, scroll))
+	body := container.NewThemeOverride(newPaddingBox(10, 8, 10, 8, container.NewBorder(nil, footer, nil, nil, scroll)), &compactActionsTheme{})
 
 	dlg = dialog.NewCustomWithoutButtons("Test Run Results — "+act.Name, body, v.window)
 	dlg.SetOnClosed(func() {
@@ -218,7 +218,7 @@ func (v *BotTabView) showActionTestResultsDialog(act config.BotActionDef) {
 			c()
 		}
 	})
-	dlg.Resize(fyne.NewSize(760, 560))
+	dlg.Resize(fitBotDialogSize(v.window, 740, 540))
 	startRun(act, true)
 }
 

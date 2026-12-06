@@ -349,8 +349,8 @@ func (v *BotTabView) openCSharpStepViewerDialog(b config.BotAutomationConfig, sa
 		container.NewHBox(copyBtn, compileBtn, layout.NewSpacer()),
 	)
 
-	body := newPaddingBox(6, 4, 6, 4, container.NewBorder(top, bottom, nil, nil, codeArea))
+	body := container.NewThemeOverride(newPaddingBox(6, 4, 6, 4, container.NewBorder(top, bottom, nil, nil, codeArea)), &compactActionsTheme{})
 	dlg := dialog.NewCustom("Inspect C# Step (Read-Only)", "Close", body, v.window)
-	dlg.Resize(fyne.NewSize(740, 560))
+	dlg.Resize(fitBotDialogSize(v.window, 720, 540))
 	dlg.Show()
 }

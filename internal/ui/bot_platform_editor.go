@@ -22,6 +22,7 @@ type botPlatformActionEditor struct {
 
 	platformSelect *widget.Select
 	opSelect       *widget.Select
+	opTrigger      *searchableSelectTrigger
 	targetEntry    *widget.Entry
 	rewardEntry    *widget.Entry
 	rewardModeSel  *widget.Select
@@ -197,13 +198,6 @@ func (e *botPlatformActionEditor) initWidgets(cur config.BotSubActionDef) {
 	e.hintLbl.Wrapping = fyne.TextWrapWord
 
 	e.fieldsBox = container.NewVBox()
-	e.root = container.NewVBox(
-		widget.NewForm(
-			widget.NewFormItem("Platform", e.platformSelect),
-			widget.NewFormItem("Operation", e.opSelect),
-		),
-		e.fieldsBox,
-	)
 
 	e.platformSelect.OnChanged = func(_ string) {
 		if e.updating {
@@ -222,6 +216,25 @@ func (e *botPlatformActionEditor) initWidgets(cur config.BotSubActionDef) {
 		}
 		e.rebuildFields()
 	}
+	e.opTrigger = newSearchableSelectTrigger(e.opSelect, "Select operation...", func() {
+		openSearchablePickerDialog(
+			e.win,
+			"Pick Platform Operation",
+			"Search platform operations...",
+			botPlatformOpPickerItems(e.currentPlatformKey()),
+			e.currentOpKey(),
+			func(it botPickerItem) {
+				e.opSelect.SetSelected(it.Label)
+			},
+		)
+	})
+	e.root = container.NewVBox(
+		widget.NewForm(
+			widget.NewFormItem("Platform", e.platformSelect),
+			widget.NewFormItem("Operation", e.opTrigger),
+		),
+		e.fieldsBox,
+	)
 	e.chatModeSel.OnChanged = func(_ string) {
 		if e.updating {
 			return
@@ -251,6 +264,9 @@ func (e *botPlatformActionEditor) syncOpSelection(platKey, wantOpKey string) {
 		e.opSelect.SetSelected(opts[0].Label)
 	}
 	e.opSelect.Refresh()
+	if e.opTrigger != nil {
+		e.opTrigger.Refresh()
+	}
 }
 
 func (e *botPlatformActionEditor) currentPlatformKey() string {

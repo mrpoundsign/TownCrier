@@ -214,14 +214,14 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 	v.obsStatusDot = newStatusDotIcon(resStatusDotSlate)
 	v.obsStatusLbl = widget.NewLabelWithStyle("OBS Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
-	v.queuesTabItem = container.NewTabItemWithIcon("Queues & Variables", theme.StorageIcon(), v.buildQueuesAndVarsTab())
+	v.queuesTabItem = container.NewTabItemWithIcon("Queues & Variables", theme.StorageIcon(), container.NewThemeOverride(v.buildQueuesAndVarsTab(), &compactActionsTheme{}))
 	subTabs := container.NewAppTabs(
-		container.NewTabItemWithIcon("Commands & Voice", theme.MailReplyAllIcon(), v.buildCommandsAndVoiceTab()),
-		container.NewTabItemWithIcon("Actions & Sub-Actions", theme.MediaPlayIcon(), v.buildActionsTab()),
-		container.NewTabItemWithIcon("Triggers & Timers", theme.HistoryIcon(), v.buildTriggersAndTimersTab()),
+		container.NewTabItemWithIcon("Commands & Voice", theme.MailReplyAllIcon(), container.NewThemeOverride(v.buildCommandsAndVoiceTab(), &compactActionsTheme{})),
+		container.NewTabItemWithIcon("Actions & Sub-Actions", theme.MediaPlayIcon(), container.NewThemeOverride(v.buildActionsTab(), &compactActionsTheme{})),
+		container.NewTabItemWithIcon("Triggers & Timers", theme.HistoryIcon(), container.NewThemeOverride(v.buildTriggersAndTimersTab(), &compactActionsTheme{})),
 		v.queuesTabItem,
-		container.NewTabItemWithIcon("OBS Studio", theme.ComputerIcon(), v.buildOBSTab()),
-		container.NewTabItemWithIcon("Streamer.bot", theme.SettingsIcon(), v.buildStreamerBotTab()),
+		container.NewTabItemWithIcon("OBS Studio", theme.ComputerIcon(), container.NewThemeOverride(v.buildOBSTab(), &compactActionsTheme{})),
+		container.NewTabItemWithIcon("Streamer.bot", theme.SettingsIcon(), container.NewThemeOverride(v.buildStreamerBotTab(), &compactActionsTheme{})),
 	)
 	subTabs.OnSelected = func(item *container.TabItem) {
 		active := item == v.queuesTabItem
@@ -1343,13 +1343,28 @@ func (v *BotTabView) openCommandDialog(idx int) {
 		actSelect.SetSelected(actLabels[0])
 	}
 
+	actPickerRow := newSearchableSelectTrigger(actSelect, "Select Bot action...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Bot Action",
+			"Search Bot actions...",
+			botActionPickerItems(cfg, ""),
+			labelToID[actSelect.Selected],
+			func(it botPickerItem) {
+				if lbl, ok := idToLabel[it.Key]; ok {
+					actSelect.SetSelected(lbl)
+				}
+			},
+		)
+	})
+
 	form := container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Name", nameEntry),
 			widget.NewFormItem("Trigger", trigEntry),
 			widget.NewFormItem("Match Mode", modeSelect),
 			widget.NewFormItem("Aliases", aliasesEntry),
-			widget.NewFormItem("Action", actSelect),
+			widget.NewFormItem("Action", actPickerRow),
 			widget.NewFormItem("Global CD (s)", globalCDEntry),
 			widget.NewFormItem("User CD (s)", userCDEntry),
 			widget.NewFormItem("Allowed Roles", rolesEntry),
@@ -1365,8 +1380,8 @@ func (v *BotTabView) openCommandDialog(idx int) {
 		title = "Edit Chat Command"
 	}
 	scrollForm := container.NewVScroll(form)
-	scrollForm.SetMinSize(fyne.NewSize(460, 440))
-	dialog.ShowCustomConfirm(title, "Save", "Cancel", scrollForm, func(ok bool) {
+	scrollForm.SetMinSize(fyne.NewSize(360, 260))
+	showCompactBotConfirm(title, "Save", "Cancel", scrollForm, func(ok bool) {
 		if !ok {
 			return
 		}
@@ -1394,7 +1409,7 @@ func (v *BotTabView) openCommandDialog(idx int) {
 				b.Commands = append(b.Commands, cur)
 			}
 		})
-	}, v.window)
+	}, v.window, 560, 500)
 }
 
 func (v *BotTabView) pluginTriggerOptions() pluginTriggerChoices {
@@ -1436,13 +1451,13 @@ func (v *BotTabView) openTriggerDialog(idx int) {
 	ed := newBotTriggerEditor(v.window, v.session, cur, v.pluginTriggerOptions(), actLabels, labelToID, idToLabel, v.onStatus)
 
 	scroll := container.NewVScroll(ed.CanvasObject())
-	scroll.SetMinSize(fyne.NewSize(520, 480))
+	scroll.SetMinSize(fyne.NewSize(380, 280))
 
 	title := "Add Event Trigger"
 	if editing {
 		title = "Edit Event Trigger"
 	}
-	dialog.ShowCustomConfirm(title, "Save", "Cancel", scroll, func(ok bool) {
+	showCompactBotConfirm(title, "Save", "Cancel", scroll, func(ok bool) {
 		defer ed.Close()
 		if !ok {
 			return
@@ -1455,7 +1470,7 @@ func (v *BotTabView) openTriggerDialog(idx int) {
 				b.Triggers = append(b.Triggers, cur)
 			}
 		})
-	}, v.window)
+	}, v.window, 600, 520)
 }
 
 // --- Sub-tab 2: Actions & Sub-Actions ---
@@ -1508,7 +1523,7 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 		v.actionsBody,
 	)
 	v.actionsCard.SetHeaderRight(container.NewHBox(importSBBtn, expandAllBtn, collapseAllBtn, newPaddingBox(6, 0, 0, 0, addActBtn)))
-	return container.NewThemeOverride(v.actionsCard, &compactActionsTheme{})
+	return v.actionsCard
 }
 
 func (v *BotTabView) openSBImportDialog() {
@@ -2394,13 +2409,13 @@ func (v *BotTabView) openActionDialog(idx int) {
 		container.NewGridWithColumns(3, testArgKeyEntry, testArgValEntry, addTestArgBtn),
 		testArgsBox,
 	))
-	form.SetMinSize(fyne.NewSize(520, 460))
+	form.SetMinSize(fyne.NewSize(380, 280))
 
 	title := "New Bot Action"
 	if editing {
 		title = "Edit Bot Action"
 	}
-	dialog.ShowCustomConfirm(title, "Save", "Cancel", form, func(ok bool) {
+	showCompactBotConfirm(title, "Save", "Cancel", form, func(ok bool) {
 		if !ok {
 			return
 		}
@@ -2440,7 +2455,7 @@ func (v *BotTabView) openActionDialog(idx int) {
 		if refactoredRefs > 0 {
 			v.reportStatus(fmt.Sprintf("✓ Saved action %q (updated %d per-action variable reference(s)).", cur.Name, refactoredRefs))
 		}
-	}, v.window)
+	}, v.window, 620, 540)
 }
 
 func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
@@ -2577,6 +2592,18 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	} else {
 		bcOpSelect.SetSelected(botOptionLabel(botBotControlOpOptions, "set_action_enabled"))
 	}
+	bcOpTrigger := newSearchableSelectTrigger(bcOpSelect, "Select bot control operation...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Bot Control Operation",
+			"Search bot control operations...",
+			botBotControlOpPickerItems(),
+			botOptionKey(botBotControlOpOptions, bcOpSelect.Selected),
+			func(it botPickerItem) {
+				bcOpSelect.SetSelected(it.Label)
+			},
+		)
+	})
 	bcModeEntry := widget.NewEntry()
 	bcModeEntry.SetPlaceHolder("enable / disable / toggle / clear")
 	bcModeEntry.SetText(cur.Mode)
@@ -2726,6 +2753,30 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	})
 	pluginActSelect.PlaceHolder = "Select an action..."
 
+	allPluginActionItems := func() []botPickerItem {
+		var items []botPickerItem
+		for _, pLbl := range pluginLabels {
+			uuid := pluginLabelToUUID[pLbl]
+			st, ok := pluginByUUID[uuid]
+			if !ok {
+				continue
+			}
+			actLbls, actToID, _, actDescs := pluginActionDisplayMap(&st, "")
+			for _, aLbl := range actLbls {
+				actID := actToID[aLbl]
+				items = append(items, botPickerItem{
+					Key:      uuid + "\x00" + actID,
+					Label:    aLbl,
+					Group:    st.Name,
+					Detail:   st.Name,
+					Keywords: strings.TrimSpace(actDescs[actID] + " " + actID + " " + st.Name + " " + uuid),
+				})
+			}
+		}
+		return items
+	}
+
+	var pluginActTrigger *searchableSelectTrigger
 	syncPluginActions := func(pluginUUID, preferredActionID string) {
 		var pPtr *pluginhost.PluginStatus
 		if st, ok := pluginByUUID[pluginUUID]; ok {
@@ -2741,6 +2792,9 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			selectedPluginActionID = ""
 			pluginActDescLbl.SetText("Selected plugin exports no actions.")
 			pluginActSelect.Refresh()
+			if pluginActTrigger != nil {
+				pluginActTrigger.Refresh()
+			}
 			syncPluginActionParams()
 			return
 		}
@@ -2751,6 +2805,9 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			pluginActSelect.SetSelected(actLabels[0])
 		}
 		pluginActSelect.Refresh()
+		if pluginActTrigger != nil {
+			pluginActTrigger.Refresh()
+		}
 		syncPluginActionParams()
 	}
 
@@ -2766,9 +2823,35 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		}
 	})
 	pluginSelect.PlaceHolder = "No plugins installed"
+	pluginActTrigger = newSearchableSelectTrigger(pluginActSelect, "Select plugin action...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Plugin Action",
+			"Search across all plugins (e.g. goxlr mute, spotify, obs)...",
+			allPluginActionItems(),
+			selectedPluginUUID+"\x00"+selectedPluginActionID,
+			func(it botPickerItem) {
+				parts := strings.SplitN(it.Key, "\x00", 2)
+				if len(parts) != 2 {
+					return
+				}
+				uuid, actID := parts[0], parts[1]
+				selectedPluginActionID = actID
+				if selectedPluginUUID != uuid {
+					selectedPluginUUID = uuid
+					if pLbl, ok := pluginUUIDToLabel[uuid]; ok {
+						pluginSelect.SetSelected(pLbl)
+						return
+					}
+				}
+				syncPluginActions(uuid, actID)
+			},
+		)
+	}).SetAllowWhenEmpty(len(allPluginActionItems()) > 0)
 	if len(pluginLabels) == 0 {
 		pluginSelect.Disable()
 		pluginActSelect.Disable()
+		pluginActTrigger.Refresh()
 		pluginParamsEditor.SetAction(nil)
 	} else {
 		if lbl, ok := pluginUUIDToLabel[selectedPluginUUID]; ok {
@@ -2801,6 +2884,20 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	} else if len(targetActLabels) > 0 {
 		targetActSelect.SetSelected(targetActLabels[0])
 	}
+	targetActPickerRow := newSearchableSelectTrigger(targetActSelect, "Select target action...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Target Action",
+			"Search Bot actions...",
+			botActionPickerItems(cfg, ""),
+			targetMap[targetActSelect.Selected],
+			func(it botPickerItem) {
+				if lbl, ok := targetRevMap[it.Key]; ok {
+					targetActSelect.SetSelected(lbl)
+				}
+			},
+		)
+	})
 
 	sbTargetEntry := widget.NewEntry()
 	sbTargetEntry.SetPlaceHolder("Remote Streamer.bot Action Name or GUID")
@@ -2818,23 +2915,54 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		slices.Sort(pLines)
 		sbParamsEntry.SetText(strings.Join(pLines, "\n"))
 	}
-	var sbRemoteSelect *widget.Select
+	var sbRemoteTrigger fyne.CanvasObject
 	if v.session != nil && v.session.StreamerBotBridge() != nil {
 		if remoteActs := v.session.StreamerBotBridge().CachedActions(); len(remoteActs) > 0 {
 			opts := make([]string, 0, len(remoteActs))
+			sbItems := make([]botPickerItem, 0, len(remoteActs))
 			for _, ra := range remoteActs {
-				if ra.Name != "" {
-					opts = append(opts, ra.Name)
-				} else if ra.ID != "" {
-					opts = append(opts, ra.ID)
+				lbl := ra.Name
+				if lbl == "" {
+					lbl = ra.ID
 				}
+				if lbl == "" {
+					continue
+				}
+				opts = append(opts, lbl)
+				grp := strings.TrimSpace(ra.Group)
+				if grp == "" {
+					grp = "Streamer.bot"
+				}
+				detail := ""
+				if !ra.Enabled {
+					detail = "disabled"
+				}
+				sbItems = append(sbItems, botPickerItem{
+					Key:      lbl,
+					Label:    lbl,
+					Group:    grp,
+					Detail:   detail,
+					Keywords: strings.TrimSpace(ra.Name + " " + ra.Group + " " + ra.ID),
+				})
 			}
-			sbRemoteSelect = widget.NewSelect(opts, func(sel string) {
+			sbRemoteSelect := widget.NewSelect(opts, func(sel string) {
 				if sel != "" {
 					sbTargetEntry.SetText(sel)
 				}
 			})
 			sbRemoteSelect.PlaceHolder = "Pick from connected Streamer.bot..."
+			sbRemoteTrigger = newSearchableSelectTrigger(sbRemoteSelect, "Pick from connected Streamer.bot...", func() {
+				openSearchablePickerDialog(
+					v.window,
+					"Pick Remote Streamer.bot Action",
+					"Search remote Streamer.bot actions...",
+					sbItems,
+					sbRemoteSelect.Selected,
+					func(it botPickerItem) {
+						sbRemoteSelect.SetSelected(it.Label)
+					},
+				)
+			})
 		}
 	}
 
@@ -2916,7 +3044,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 				container.NewVBox(
 					widget.NewForm(
 						widget.NewFormItem("Plugin", pluginSelect),
-						widget.NewFormItem("Action", pluginActSelect),
+						widget.NewFormItem("Action", pluginActTrigger),
 						widget.NewFormItem("", pluginActDescLbl),
 					),
 					pluginParamsEditor.CanvasObject(),
@@ -2929,8 +3057,8 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			detailsBox.Refresh()
 			return
 		case "streamerbot_action":
-			if sbRemoteSelect != nil {
-				items = append(items, widget.NewFormItem("Connected Actions", sbRemoteSelect))
+			if sbRemoteTrigger != nil {
+				items = append(items, widget.NewFormItem("Connected Actions", sbRemoteTrigger))
 			}
 			items = append(items,
 				widget.NewFormItem("Remote Action", sbTargetEntry),
@@ -2943,7 +3071,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 				widget.NewFormItem("JSON Payload", payloadEntry),
 			)
 		case "run_action":
-			items = append(items, widget.NewFormItem("Target Action", targetActSelect))
+			items = append(items, widget.NewFormItem("Target Action", targetActPickerRow))
 		case "foreach":
 			detailsBox.Objects = []fyne.CanvasObject{forEachEditor.CanvasObject()}
 			detailsBox.Refresh()
@@ -2962,7 +3090,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			)
 		case "bot_control":
 			items = append(items,
-				widget.NewFormItem("Operation", bcOpSelect),
+				widget.NewFormItem("Operation", bcOpTrigger),
 				widget.NewFormItem("Target (ID/Name/Group/Queue)", targetEntry),
 				widget.NewFormItem("Mode", bcModeEntry),
 				widget.NewFormItem("User (Group ops)", bcUserKeyEntry),
@@ -2989,18 +3117,30 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	}
 	kindSelect.OnChanged = rebuildDetails
 	rebuildDetails(kindSelect.Selected)
+	kindPickerRow := newSearchableSelectTrigger(kindSelect, "Select step kind...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Sub-Action Kind",
+			"Search step kinds (e.g. obs, plugin, chat, var)...",
+			botSubActionKindPickerItems(),
+			botOptionKey(botSubActionKindOptions, kindSelect.Selected),
+			func(it botPickerItem) {
+				kindSelect.SetSelected(it.Label)
+			},
+		)
+	})
 
 	body := container.NewVScroll(container.NewVBox(
-		widget.NewForm(widget.NewFormItem("Step Kind", kindSelect)),
+		widget.NewForm(widget.NewFormItem("Step Kind", kindPickerRow)),
 		detailsBox,
 	))
-	body.SetMinSize(fyne.NewSize(540, 460))
+	body.SetMinSize(fyne.NewSize(400, 300))
 
 	title := "Add Sub-Action"
 	if editing {
 		title = "Edit Sub-Action"
 	}
-	dialog.ShowCustomConfirm(title, "Save", "Cancel", body, func(ok bool) {
+	showCompactBotConfirm(title, "Save", "Cancel", body, func(ok bool) {
 		defer obsEditor.Close()
 		defer condEditor.Close()
 		if !ok {
@@ -3154,7 +3294,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 				*sl = append(*sl, cur)
 			}
 		})
-	}, v.window)
+	}, v.window, 660, 560)
 }
 
 // --- Sub-tab 3: Triggers & Timers ---
@@ -3512,19 +3652,34 @@ func (v *BotTabView) openTimerDialog(idx int) {
 		actSelect.SetSelected(actLabels[0])
 	}
 
+	actPickerRow := newSearchableSelectTrigger(actSelect, "Select Bot action...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Bot Action",
+			"Search Bot actions...",
+			botActionPickerItems(cfg, ""),
+			labelToID[actSelect.Selected],
+			func(it botPickerItem) {
+				if lbl, ok := idToLabel[it.Key]; ok {
+					actSelect.SetSelected(lbl)
+				}
+			},
+		)
+	})
+
 	form := container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Name", nameEntry),
 			widget.NewFormItem("Interval (sec)", intEntry),
 			widget.NewFormItem("Initial Delay (sec)", initDelayEntry),
 			widget.NewFormItem("Min Chat Lines", linesEntry),
-			widget.NewFormItem("Action", actSelect),
+			widget.NewFormItem("Action", actPickerRow),
 		),
 		liveChk,
 		resetManualChk,
 		ignoreGapChk,
 	)
-	dialog.ShowCustomConfirm("Timer", "Save", "Cancel", form, func(ok bool) {
+	showCompactBotConfirm("Timer", "Save", "Cancel", form, func(ok bool) {
 		if !ok {
 			return
 		}
@@ -3549,7 +3704,7 @@ func (v *BotTabView) openTimerDialog(idx int) {
 				b.Timers = append(b.Timers, cur)
 			}
 		})
-	}, v.window)
+	}, v.window, 500, 400)
 }
 
 func (v *BotTabView) openVoiceCmdDialog(idx int) {
@@ -3617,19 +3772,34 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 	wakeHint := widget.NewLabel(wakeHintText)
 	wakeHint.Wrapping = fyne.TextWrapWord
 
+	actPickerRow := newSearchableSelectTrigger(actSelect, "Select Bot action...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Bot Action",
+			"Search Bot actions...",
+			botActionPickerItems(cfg, ""),
+			labelToID[actSelect.Selected],
+			func(it botPickerItem) {
+				if lbl, ok := idToLabel[it.Key]; ok {
+					actSelect.SetSelected(lbl)
+				}
+			},
+		)
+	})
+
 	form := container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Name", nameEntry),
 			widget.NewFormItem("Phrase", phraseEntry),
 			widget.NewFormItem("Match Mode", modeSelect),
 			widget.NewFormItem("Cooldown (s)", cdEntry),
-			widget.NewFormItem("Action", actSelect),
+			widget.NewFormItem("Action", actPickerRow),
 		),
 		phrasePreviewLbl,
 		ignoreWakeChk,
 		wakeHint,
 	)
-	dlg := dialog.NewCustomConfirm("Whisper Voice Command", "Save", "Cancel", form, func(ok bool) {
+	showCompactBotConfirm("Whisper Voice Command", "Save", "Cancel", form, func(ok bool) {
 		if !ok {
 			return
 		}
@@ -3660,9 +3830,7 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 				v.onConfigChanged()
 			}
 		}
-	}, v.window)
-	dlg.Resize(fyne.NewSize(520, 420))
-	dlg.Show()
+	}, v.window, 520, 430)
 }
 
 // --- Sub-tab 4: Queues & Variables ---
@@ -4066,7 +4234,7 @@ func (v *BotTabView) openQueueDialog(idx int) {
 		),
 		blockChk,
 	)
-	dialog.ShowCustomConfirm("Execution Queue", "Save", "Cancel", form, func(ok bool) {
+	showCompactBotConfirm("Execution Queue", "Save", "Cancel", form, func(ok bool) {
 		if !ok {
 			return
 		}
@@ -4084,7 +4252,7 @@ func (v *BotTabView) openQueueDialog(idx int) {
 				b.Queues = append(b.Queues, cur)
 			}
 		})
-	}, v.window)
+	}, v.window, 480, 340)
 }
 
 // --- Sub-tab 5: OBS Studio WebSocket v5 ---
@@ -5036,6 +5204,18 @@ func newBotForEachEditor(
 	} else if len(targetActLabels) > 0 {
 		ed.targetActSelect.SetSelected(targetActLabels[0])
 	}
+	targetActTrigger := newSearchableSelectTrigger(ed.targetActSelect, "Select target action...", func() {
+		openSearchablePickerDialog(
+			win,
+			"Pick Target Action",
+			"Search Bot actions...",
+			botActionLabelsToPickerItems(targetActLabels, targetMap),
+			targetMap[ed.targetActSelect.Selected],
+			func(it botPickerItem) {
+				ed.targetActSelect.SetSelected(it.Label)
+			},
+		)
+	})
 
 	ed.itemVarEntry = widget.NewSelectEntry([]string{"item", "arg0", "targetUser"})
 	ed.itemVarEntry.SetPlaceHolder("item")
@@ -5059,7 +5239,7 @@ func newBotForEachEditor(
 	form := widget.NewForm(
 		widget.NewFormItem("List Source", listSourceRow),
 		widget.NewFormItem("", ed.listHintLbl),
-		widget.NewFormItem("Target Action", ed.targetActSelect),
+		widget.NewFormItem("Target Action", targetActTrigger),
 		widget.NewFormItem("Item Argument", ed.itemVarEntry),
 		widget.NewFormItem("Delay Between Items (ms)", ed.delayEntry),
 		widget.NewFormItem("On Break / Error", ed.stopOnBreakChk),

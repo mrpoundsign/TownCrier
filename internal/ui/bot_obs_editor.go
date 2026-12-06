@@ -31,12 +31,17 @@ type obsSubActionEditor struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 
-	mu          sync.RWMutex
-	scenes      []string
-	sceneItems  []obs.SceneItemInfo
-	inputs      []obs.InputInfo
-	transitions []string
-	filters     []obs.FilterInfo
+	mu                sync.RWMutex
+	scenes            []string
+	sceneItems        []obs.SceneItemInfo
+	inputs            []obs.InputInfo
+	transitions       []string
+	filters           []obs.FilterInfo
+	allSceneOpts      []string
+	allSourceOpts     []string
+	allFilterOpts     []string
+	allInputOpts      []string
+	allTransitionOpts []string
 
 	syncing    bool
 	itemsGen   atomic.Uint64
@@ -150,6 +155,9 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 		if e.syncing {
 			return
 		}
+		e.syncing = true
+		e.sceneEntry.SetOptions(filterSelectOptions(e.allSceneOpts, val))
+		e.syncing = false
 		clean := strings.TrimSpace(val)
 		if clean == "" || clean == obsCurrentSceneOption || e.isKnownScene(clean) {
 			e.triggerSceneItemsRefresh(clean, false)
@@ -166,6 +174,9 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 		if e.syncing {
 			return
 		}
+		e.syncing = true
+		e.sourceEntry.SetOptions(filterSelectOptions(e.allSourceOpts, val))
+		e.syncing = false
 		if e.currentOp() == "set_filter_enabled" {
 			clean := strings.TrimSpace(val)
 			if clean == "" || e.isKnownFilterTarget(clean) {
@@ -177,14 +188,38 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 	e.filterEntry = widget.NewSelectEntry(nil)
 	e.filterEntry.SetPlaceHolder("Select or type filter name")
 	e.filterEntry.SetText(cur.OBSFilter)
+	e.filterEntry.OnChanged = func(val string) {
+		if e.syncing {
+			return
+		}
+		e.syncing = true
+		e.filterEntry.SetOptions(filterSelectOptions(e.allFilterOpts, val))
+		e.syncing = false
+	}
 
 	e.inputEntry = widget.NewSelectEntry(nil)
 	e.inputEntry.SetPlaceHolder("Select or type input name")
 	e.inputEntry.SetText(cur.OBSInput)
+	e.inputEntry.OnChanged = func(val string) {
+		if e.syncing {
+			return
+		}
+		e.syncing = true
+		e.inputEntry.SetOptions(filterSelectOptions(e.allInputOpts, val))
+		e.syncing = false
+	}
 
 	e.transitionEntry = widget.NewSelectEntry(nil)
 	e.transitionEntry.SetPlaceHolder("Select or type transition name")
 	e.transitionEntry.SetText(cur.OBSTransition)
+	e.transitionEntry.OnChanged = func(val string) {
+		if e.syncing {
+			return
+		}
+		e.syncing = true
+		e.transitionEntry.SetOptions(filterSelectOptions(e.allTransitionOpts, val))
+		e.syncing = false
+	}
 
 	e.sceneTargetSelect = widget.NewSelect(botOptionLabels(botOBSSceneTargetOptions), nil)
 	sceneMode := cur.OBSMode
@@ -324,11 +359,34 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 
 	e.fieldsBox = container.NewVBox()
 	topBar := container.NewBorder(nil, nil, nil, e.refreshBtn, e.statusLbl)
+	opPickerRow := newSearchableSelectTrigger(e.opSelect, "Select OBS operation...", func() {
+		openSearchablePickerDialog(
+			e.win,
+			"Pick OBS Operation",
+			"Search OBS operations (e.g. scene, mute, zoom, filter)...",
+			botOBSOperationPickerItems(),
+			e.currentOp(),
+			func(it botPickerItem) {
+				e.opSelect.SetSelected(it.Label)
+			},
+		)
+	})
 	e.root = container.NewVBox(
 		topBar,
-		widget.NewForm(widget.NewFormItem("OBS Operation", e.opSelect)),
+		widget.NewForm(widget.NewFormItem("OBS Operation", opPickerRow)),
 		e.fieldsBox,
 	)
+}
+
+func (e *obsSubActionEditor) applySelectEntryOptions(entry *widget.SelectEntry, store *[]string, opts []string) {
+	*store = slices.Clone(opts)
+	if entry == nil {
+		return
+	}
+	prevSync := e.syncing
+	e.syncing = true
+	entry.SetOptions(filterSelectOptions(*store, entry.Text))
+	e.syncing = prevSync
 }
 
 func (e *obsSubActionEditor) currentOp() string {
@@ -514,8 +572,8 @@ func (e *obsSubActionEditor) hydrateInitial(forceRefresh bool) {
 			sceneOpts := make([]string, 0, len(scenes)+1)
 			sceneOpts = append(sceneOpts, obsCurrentSceneOption)
 			sceneOpts = append(sceneOpts, scenes...)
-			e.sceneEntry.SetOptions(sceneOpts)
-			e.transitionEntry.SetOptions(transitions)
+			e.applySelectEntryOptions(e.sceneEntry, &e.allSceneOpts, sceneOpts)
+			e.applySelectEntryOptions(e.transitionEntry, &e.allTransitionOpts, transitions)
 			e.refreshInputOptionsForCurrentOp()
 			e.syncing = false
 
@@ -570,7 +628,7 @@ func (e *obsSubActionEditor) triggerSceneItemsRefresh(scene string, forceRefresh
 			if e.ctx.Err() != nil || e.itemsGen.Load() != gen {
 				return
 			}
-			e.sourceEntry.SetOptions(opts)
+			e.applySelectEntryOptions(e.sourceEntry, &e.allSourceOpts, opts)
 		})
 	}()
 }
@@ -621,7 +679,7 @@ func (e *obsSubActionEditor) triggerFilterRefreshForTarget(target string) {
 			if e.ctx.Err() != nil || e.filtersGen.Load() != gen {
 				return
 			}
-			e.filterEntry.SetOptions(opts)
+			e.applySelectEntryOptions(e.filterEntry, &e.allFilterOpts, opts)
 		})
 	}()
 }
@@ -688,7 +746,7 @@ func (e *obsSubActionEditor) refreshInputOptionsForCurrentOp() {
 	ordered := make([]string, 0, len(inputs))
 	ordered = append(ordered, preferred...)
 	ordered = append(ordered, others...)
-	e.inputEntry.SetOptions(ordered)
+	e.applySelectEntryOptions(e.inputEntry, &e.allInputOpts, ordered)
 }
 
 func inputMatchesOp(op, kind string) bool {

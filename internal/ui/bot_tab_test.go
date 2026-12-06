@@ -3291,9 +3291,10 @@ func TestBotPlatformActionEditorMultiPlatformAndScopeWarning(t *testing.T) {
 		labels = nil
 		collectTexts(ed.CanvasObject(), &selects, &labels)
 	})
-	require.GreaterOrEqual(t, len(selects), 2)
-	require.Contains(t, selects[1].Options, "Update Broadcast Title / Description")
-	require.Contains(t, selects[1].Options, "Insert Ad Break Cuepoint")
+	require.Contains(t, ed.opSelect.Options, "Update Broadcast Title / Description")
+	require.Contains(t, ed.opSelect.Options, "Insert Ad Break Cuepoint")
+	opTxt, _ := ed.opTrigger.displayText()
+	require.Equal(t, "Update Broadcast Title / Description", opTxt)
 	require.False(t, slices.ContainsFunc(labels, func(s string) bool {
 		return strings.Contains(s, "channel:manage:raids")
 	}))

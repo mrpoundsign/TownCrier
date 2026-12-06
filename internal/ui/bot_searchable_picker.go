@@ -1,0 +1,453 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+)
+
+const botPickerAllCategories = "All Categories"
+
+type botPickerItem struct {
+	Key      string
+	Label    string
+	Group    string
+	Detail   string
+	Keywords string
+}
+
+// fitBotDialogSize clamps desired modal dimensions inside the host window
+// canvas so dense Bot dialogs never overflow or clip their action buttons.
+func fitBotDialogSize(win fyne.Window, desiredW, desiredH float32) fyne.Size {
+	w, h := desiredW, desiredH
+	if win != nil && win.Canvas() != nil {
+		cs := win.Canvas().Size()
+		if cs.Width > 120 {
+			w = min(w, max(float32(320), cs.Width-36))
+		}
+		if cs.Height > 120 {
+			h = min(h, max(float32(280), cs.Height-36))
+		}
+	}
+	return fyne.NewSize(w, h)
+}
+
+func showCompactBotConfirm(title, confirm, dismiss string, content fyne.CanvasObject, cb func(bool), win fyne.Window, desiredW, desiredH float32) {
+	if win == nil {
+		return
+	}
+	wrapped := container.NewThemeOverride(content, &compactActionsTheme{})
+	dlg := dialog.NewCustomConfirm(title, confirm, dismiss, wrapped, cb, win)
+	dlg.Resize(fitBotDialogSize(win, desiredW, desiredH))
+	dlg.Show()
+}
+
+// matchesAllSearchWords performs case-insensitive multi-word matching so
+// queries like "obs mute" match "OBS InputMuteStateChanged".
+func matchesAllSearchWords(haystack, query string) bool {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(fields) == 0 {
+		return true
+	}
+	low := strings.ToLower(haystack)
+	for _, f := range fields {
+		if !strings.Contains(low, f) {
+			return false
+		}
+	}
+	return true
+}
+
+// filterSelectOptions returns live filtered options for a SelectEntry dropdown.
+// Empty queries, already-complete %token% strings, and exact option matches
+// restore the full option list so reopening a chosen field stays browseable.
+func filterSelectOptions(all []string, query string) []string {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return append([]string(nil), all...)
+	}
+	if !strings.Contains(q, " ") && strings.HasPrefix(q, "%") && strings.HasSuffix(q, "%") && len(q) >= 2 {
+		return append([]string(nil), all...)
+	}
+	for _, opt := range all {
+		if strings.EqualFold(strings.TrimSpace(opt), q) {
+			return append([]string(nil), all...)
+		}
+	}
+	out := make([]string, 0, len(all))
+	for _, opt := range all {
+		if matchesAllSearchWords(opt, q) {
+			out = append(out, opt)
+		}
+	}
+	return out
+}
+
+func botPickerItemGroups(items []botPickerItem) []string {
+	seen := make(map[string]struct{})
+	var groups []string
+	for _, it := range items {
+		g := strings.TrimSpace(it.Group)
+		if g == "" {
+			continue
+		}
+		low := strings.ToLower(g)
+		if _, ok := seen[low]; ok {
+			continue
+		}
+		seen[low] = struct{}{}
+		groups = append(groups, g)
+	}
+	return groups
+}
+
+func filterBotPickerItems(items []botPickerItem, category, query string) []botPickerItem {
+	cat := strings.TrimSpace(category)
+	out := make([]botPickerItem, 0, len(items))
+	for _, it := range items {
+		if cat != "" && cat != botPickerAllCategories && !strings.EqualFold(strings.TrimSpace(it.Group), cat) {
+			continue
+		}
+		haystack := strings.Join([]string{it.Label, it.Group, it.Detail, it.Keywords, it.Key}, " ")
+		if !matchesAllSearchWords(haystack, query) {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+// searchableSelectTrigger renders a native-looking Select pulldown button backed by a
+// hidden *widget.Select, opening the grouped searchable picker dialog directly on click
+// instead of expanding a huge ungrouped native popup menu.
+type searchableSelectTrigger struct {
+	widget.BaseWidget
+	sel            *widget.Select
+	placeholder    string
+	allowWhenEmpty bool
+	onOpen         func()
+	hovered        bool
+}
+
+var (
+	_ fyne.Widget       = (*searchableSelectTrigger)(nil)
+	_ fyne.Tappable     = (*searchableSelectTrigger)(nil)
+	_ desktop.Hoverable = (*searchableSelectTrigger)(nil)
+)
+
+func newSearchableSelectTrigger(sel *widget.Select, placeholder string, onOpen func()) *searchableSelectTrigger {
+	w := &searchableSelectTrigger{
+		sel:         sel,
+		placeholder: placeholder,
+		onOpen:      onOpen,
+	}
+	w.ExtendBaseWidget(w)
+	if sel != nil {
+		origChanged := sel.OnChanged
+		sel.OnChanged = func(s string) {
+			if origChanged != nil {
+				origChanged(s)
+			}
+			w.Refresh()
+		}
+	}
+	return w
+}
+
+func (w *searchableSelectTrigger) SetAllowWhenEmpty(allow bool) *searchableSelectTrigger {
+	w.allowWhenEmpty = allow
+	w.Refresh()
+	return w
+}
+
+func (w *searchableSelectTrigger) isDisabled() bool {
+	return w.sel != nil && w.sel.Disabled() && !w.allowWhenEmpty
+}
+
+func (w *searchableSelectTrigger) displayText() (text string, isPlaceholder bool) {
+	if w.sel != nil && strings.TrimSpace(w.sel.Selected) != "" {
+		return w.sel.Selected, false
+	}
+	if w.sel != nil && strings.TrimSpace(w.sel.PlaceHolder) != "" {
+		return w.sel.PlaceHolder, true
+	}
+	if strings.TrimSpace(w.placeholder) != "" {
+		return w.placeholder, true
+	}
+	return "Select...", true
+}
+
+func (w *searchableSelectTrigger) Tapped(*fyne.PointEvent) {
+	if w.isDisabled() || w.onOpen == nil {
+		return
+	}
+	w.onOpen()
+}
+
+func (w *searchableSelectTrigger) MouseIn(*desktop.MouseEvent) {
+	w.hovered = true
+	w.Refresh()
+}
+
+func (w *searchableSelectTrigger) MouseMoved(*desktop.MouseEvent) {}
+
+func (w *searchableSelectTrigger) MouseOut() {
+	w.hovered = false
+	w.Refresh()
+}
+
+func (w *searchableSelectTrigger) Cursor() desktop.Cursor {
+	if w.isDisabled() {
+		return desktop.DefaultCursor
+	}
+	return desktop.PointerCursor
+}
+
+func (w *searchableSelectTrigger) CreateRenderer() fyne.WidgetRenderer {
+	bg := canvas.NewRectangle(nil)
+	lbl := widget.NewLabel("")
+	lbl.Truncation = fyne.TextTruncateEllipsis
+	ico := widget.NewIcon(theme.MenuDropDownIcon())
+	r := &searchableSelectRenderer{
+		trigger: w,
+		bg:      bg,
+		label:   lbl,
+		icon:    ico,
+	}
+	r.Refresh()
+	return r
+}
+
+type searchableSelectRenderer struct {
+	trigger *searchableSelectTrigger
+	bg      *canvas.Rectangle
+	label   *widget.Label
+	icon    *widget.Icon
+}
+
+func (r *searchableSelectRenderer) Layout(size fyne.Size) {
+	t := r.trigger.Theme()
+	pad := t.Size(theme.SizeNameInnerPadding)
+	iconSz := t.Size(theme.SizeNameInlineIcon)
+
+	r.bg.Move(fyne.NewPos(0, 0))
+	r.bg.Resize(size)
+
+	r.icon.Resize(fyne.NewSize(iconSz, iconSz))
+	r.icon.Move(fyne.NewPos(size.Width-pad-iconSz, (size.Height-iconSz)/2))
+
+	labelW := max(float32(0), size.Width-pad-iconSz-pad*0.5)
+	labelMinH := r.label.MinSize().Height
+	r.label.Resize(fyne.NewSize(labelW, labelMinH))
+	r.label.Move(fyne.NewPos(0, (size.Height-labelMinH)/2))
+}
+
+func (r *searchableSelectRenderer) MinSize() fyne.Size {
+	t := r.trigger.Theme()
+	pad := t.Size(theme.SizeNameInnerPadding)
+	iconSz := t.Size(theme.SizeNameInlineIcon)
+	lblMin := r.label.MinSize()
+	return fyne.NewSize(
+		max(float32(140), lblMin.Width+iconSz+pad*1.5),
+		max(lblMin.Height, iconSz+pad),
+	)
+}
+
+func (r *searchableSelectRenderer) Refresh() {
+	t := r.trigger.Theme()
+	variant := theme.VariantDark
+	if app := fyne.CurrentApp(); app != nil {
+		variant = app.Settings().ThemeVariant()
+	}
+
+	text, isPlaceholder := r.trigger.displayText()
+	disabled := r.trigger.isDisabled()
+	r.label.Text = text
+	if isPlaceholder || disabled {
+		r.label.Importance = widget.LowImportance
+	} else {
+		r.label.Importance = widget.MediumImportance
+	}
+	r.label.Refresh()
+
+	r.bg.FillColor = t.Color(theme.ColorNameInputBackground, variant)
+	r.bg.CornerRadius = t.Size(theme.SizeNameInputRadius)
+	r.bg.StrokeWidth = max(float32(1), t.Size(theme.SizeNameInputBorder))
+	switch {
+	case disabled:
+		r.bg.StrokeColor = t.Color(theme.ColorNameDisabled, variant)
+	case r.trigger.hovered:
+		r.bg.StrokeColor = t.Color(theme.ColorNamePrimary, variant)
+	default:
+		r.bg.StrokeColor = t.Color(theme.ColorNameInputBorder, variant)
+	}
+	r.bg.Refresh()
+	r.icon.Refresh()
+}
+
+func (r *searchableSelectRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.bg, r.label, r.icon}
+}
+
+func (r *searchableSelectRenderer) Destroy() {}
+
+func openSearchablePickerDialog(
+	win fyne.Window,
+	title string,
+	placeholder string,
+	items []botPickerItem,
+	selectedKey string,
+	onSelect func(botPickerItem),
+) {
+	if win == nil {
+		return
+	}
+	if strings.TrimSpace(placeholder) == "" {
+		placeholder = "Type to filter (multiple words supported)..."
+	}
+
+	var dlg dialog.Dialog
+	groups := botPickerItemGroups(items)
+	hasGroups := len(groups) > 1
+	selectedGroup := ""
+	if !hasGroups {
+		selectedGroup = botPickerAllCategories
+	}
+	searchQuery := ""
+	var currentMatches []botPickerItem
+
+	rowsBox := container.NewVBox()
+	countLabel := widget.NewLabel("")
+	countSlot := container.NewThemeOverride(countLabel, &compactSubtleTextTheme{})
+
+	pickItem := func(it botPickerItem) {
+		if dlg != nil {
+			dlg.Hide()
+		}
+		if onSelect != nil {
+			onSelect(it)
+		}
+	}
+
+	buildRows := func() {
+		if hasGroups && strings.TrimSpace(selectedGroup) == "" && strings.TrimSpace(searchQuery) == "" {
+			currentMatches = nil
+			rowsBox.Objects = []fyne.CanvasObject{newPaddingBox(0, 16, 0, 16,
+				widget.NewLabelWithStyle("Select a group above, or type to search across all groups.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}),
+			)}
+			rowsBox.Refresh()
+			countLabel.SetText(fmt.Sprintf("%d groups (%d items) — select a group or type to search", len(groups), len(items)))
+			return
+		}
+		currentMatches = filterBotPickerItems(items, selectedGroup, searchQuery)
+		rows := make([]fyne.CanvasObject, 0, len(currentMatches)*2)
+		for i, it := range currentMatches {
+			item := it
+			isSelected := selectedKey != "" && (strings.EqualFold(item.Key, selectedKey) || strings.EqualFold(item.Label, selectedKey))
+			btnText := item.Label
+			if isSelected {
+				btnText = "✓ " + item.Label
+			}
+			btn := widget.NewButton(btnText, func() {
+				pickItem(item)
+			})
+			btn.Alignment = widget.ButtonAlignLeading
+			if isSelected {
+				btn.Importance = widget.HighImportance
+			} else {
+				btn.Importance = widget.LowImportance
+			}
+
+			detailText := strings.TrimSpace(item.Detail)
+			if detailText == "" && hasGroups && (selectedGroup == "" || selectedGroup == botPickerAllCategories) && strings.TrimSpace(item.Group) != "" {
+				detailText = strings.TrimSpace(item.Group)
+			}
+			var rowObj fyne.CanvasObject = btn
+			if detailText != "" {
+				detailLbl := widget.NewLabel(detailText)
+				detailRight := newPaddingBox(8, 0, 6, 0, container.NewCenter(container.NewThemeOverride(detailLbl, &compactSubtleTextTheme{})))
+				rowObj = container.NewBorder(nil, nil, nil, detailRight, btn)
+			}
+			rows = append(rows, rowObj)
+			if i < len(currentMatches)-1 {
+				sep := canvas.NewRectangle(colorCardHeaderSep)
+				sep.SetMinSize(fyne.NewSize(1, 1))
+				rows = append(rows, sep)
+			}
+		}
+		if len(rows) == 0 {
+			rows = append(rows, newPaddingBox(0, 12, 0, 12,
+				widget.NewLabelWithStyle("No matching items found.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}),
+			))
+		}
+		rowsBox.Objects = rows
+		rowsBox.Refresh()
+		if len(currentMatches) == len(items) {
+			countLabel.SetText(fmt.Sprintf("%d items — press Enter to select top match", len(currentMatches)))
+		} else {
+			countLabel.SetText(fmt.Sprintf("%d of %d matching — press Enter for top match", len(currentMatches), len(items)))
+		}
+	}
+	buildRows()
+
+	searchEntry := widget.NewEntry()
+	searchEntry.SetPlaceHolder(placeholder)
+	searchEntry.OnChanged = func(q string) {
+		searchQuery = q
+		buildRows()
+	}
+	searchEntry.OnSubmitted = func(_ string) {
+		if len(currentMatches) > 0 {
+			pickItem(currentMatches[0])
+		}
+	}
+
+	var filterRow fyne.CanvasObject = searchEntry
+	if hasGroups {
+		catOptions := make([]string, 0, len(groups)+1)
+		catOptions = append(catOptions, groups...)
+		catOptions = append(catOptions, botPickerAllCategories)
+		catSelect := widget.NewSelect(catOptions, func(sel string) {
+			selectedGroup = sel
+			buildRows()
+		})
+		catSelect.PlaceHolder = "Select a group..."
+		catSlot := container.New(&fixedWidthLayout{width: 170}, catSelect)
+		filterRow = container.NewBorder(nil, nil, newPaddingBox(0, 0, 6, 0, catSlot), nil, searchEntry)
+	}
+
+	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), func() {
+		if dlg != nil {
+			dlg.Hide()
+		}
+	})
+	closeBtn.Importance = widget.MediumImportance
+
+	footerSep := canvas.NewRectangle(colorCardHeaderSep)
+	footerSep.SetMinSize(fyne.NewSize(1, 1))
+
+	scroll := container.NewVScroll(rowsBox)
+	topArea := newPaddingBox(0, 0, 0, 6, filterRow)
+	bottomArea := container.NewVBox(
+		newPaddingBox(0, 4, 0, 4, footerSep),
+		container.NewBorder(nil, nil, container.NewCenter(countSlot), closeBtn),
+	)
+	body := container.NewThemeOverride(
+		newPaddingBox(8, 6, 8, 6, container.NewBorder(topArea, bottomArea, nil, nil, scroll)),
+		&compactActionsTheme{},
+	)
+
+	dlg = dialog.NewCustomWithoutButtons(title, body, win)
+	dlg.Resize(fitBotDialogSize(win, 580, 500))
+	dlg.Show()
+	if win.Canvas() != nil {
+		win.Canvas().Focus(searchEntry)
+	}
+}

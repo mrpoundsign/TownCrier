@@ -103,13 +103,13 @@ func botTemplateVarCategories(vars []TemplateVar) []string {
 
 func filterBotTemplateVars(vars []TemplateVar, category, query string) []TemplateVar {
 	cat := strings.TrimSpace(category)
-	q := strings.ToLower(strings.TrimSpace(query))
+	q := strings.TrimSpace(query)
 	out := make([]TemplateVar, 0, len(vars))
 	for _, tv := range vars {
 		if cat != "" && cat != botVarCategoryAll && botTemplateVarCategory(tv) != cat {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(tv.Var), q) && !strings.Contains(strings.ToLower(tv.Desc), q) {
+		if q != "" && !matchesAllSearchWords(tv.Var+" "+tv.Desc, q) {
 			continue
 		}
 		out = append(out, tv)
@@ -432,17 +432,69 @@ func (m *templateHelpMarker) showDialog() {
 
 	chipWidth := float32(136)
 	if isBotVars {
-		chipWidth = 248
+		chipWidth = 210
 	}
 
+	var categories []string
+	var hasCatGroups bool
 	selectedCategory := botVarCategoryAll
+	if isBotVars {
+		categories = botTemplateVarCategories(m.vars)
+		hasCatGroups = len(categories) > 2
+		if hasCatGroups {
+			selectedCategory = ""
+		}
+	}
 	searchQuery := ""
 
+	var dlg dialog.Dialog
+	applyVar := func(variable string, hideAfter bool) {
+		if m.target != nil {
+			insertVariable(m.target, variable)
+			currentTpl = m.target.Text
+		} else {
+			currentTpl = strings.TrimSpace(currentTpl + " " + variable)
+		}
+		if templatePreviewVal != nil && spokenPreviewVal != nil {
+			templatePreviewVal.SetText(currentTpl)
+			spokenPreviewVal.SetText(renderSampleTemplate(currentTpl, m.vars))
+		}
+		if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
+			a.Clipboard().SetContent(variable)
+		}
+		if m.onStatus != nil {
+			m.onStatus("✓ Copied " + variable + " to clipboard")
+		}
+		if m.target != nil {
+			statusLabel.Text = "✓ Inserted " + variable + " (copied to clipboard)"
+		} else {
+			statusLabel.Text = "✓ Copied " + variable + " to clipboard"
+		}
+		statusLabel.Show()
+		statusLabel.Refresh()
+		if hideAfter && dlg != nil {
+			dlg.Hide()
+		}
+	}
+
+	var currentFiltered []TemplateVar
 	varRows := container.NewVBox()
 	buildRows := func() {
+		if hasCatGroups && strings.TrimSpace(selectedCategory) == "" && strings.TrimSpace(searchQuery) == "" {
+			currentFiltered = nil
+			prompt := widget.NewLabelWithStyle("Select a group above, or type to search all variables.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
+			varRows.Objects = []fyne.CanvasObject{newPaddingBox(0, 16, 0, 16, prompt)}
+			varRows.Refresh()
+			return
+		}
 		filtered := filterBotTemplateVars(m.vars, selectedCategory, searchQuery)
-		rows := make([]fyne.CanvasObject, 0, len(filtered))
-		for _, v := range filtered {
+		currentFiltered = filtered
+		capRows := len(filtered)
+		if isBotVars {
+			capRows = len(filtered) * 2
+		}
+		rows := make([]fyne.CanvasObject, 0, capRows)
+		for i, v := range filtered {
 			variable := v.Var
 			sampleVal := strings.TrimSpace(v.Sample)
 			if sampleVal == "" {
@@ -450,43 +502,40 @@ func (m *templateHelpMarker) showDialog() {
 			}
 
 			btn := widget.NewButtonWithIcon(variable, theme.ContentAddIcon(), func() {
-				if m.target != nil {
-					insertVariable(m.target, variable)
-					currentTpl = m.target.Text
-				} else {
-					currentTpl = strings.TrimSpace(currentTpl + " " + variable)
-				}
-				if templatePreviewVal != nil && spokenPreviewVal != nil {
-					templatePreviewVal.SetText(currentTpl)
-					spokenPreviewVal.SetText(renderSampleTemplate(currentTpl, m.vars))
-				}
-				if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
-					a.Clipboard().SetContent(variable)
-				}
-				if m.onStatus != nil {
-					m.onStatus("✓ Copied " + variable + " to clipboard")
-				}
-				if m.target != nil {
-					statusLabel.Text = "✓ Inserted " + variable + " (copied to clipboard)"
-				} else {
-					statusLabel.Text = "✓ Copied " + variable + " to clipboard"
-				}
-				statusLabel.Show()
-				statusLabel.Refresh()
+				applyVar(variable, false)
 			})
 			btn.Importance = widget.MediumImportance
 
 			descLabel := widget.NewLabel(v.Desc)
 			descLabel.Wrapping = fyne.TextWrapWord
-			samplePill := NewBadgePill("e.g. "+sampleVal, badgeSlate)
-			chipSlot := container.New(&fixedWidthLayout{width: chipWidth}, container.NewHBox(container.NewThemeOverride(btn, &skyButtonTheme{})))
-			row := NewRowCard(container.NewBorder(
-				nil, nil,
-				newPaddingBox(0, 0, 12, 0, chipSlot),
-				newPaddingBox(10, 0, 0, 0, container.NewCenter(samplePill)),
-				descLabel,
-			))
-			rows = append(rows, row)
+			if isBotVars {
+				btn.Alignment = widget.ButtonAlignLeading
+				chipSlot := container.New(&fixedWidthLayout{width: chipWidth}, container.NewHBox(container.NewThemeOverride(btn, &compactSkyButtonTheme{})))
+				sampleLbl := widget.NewLabel("e.g. " + sampleVal)
+				sampleRight := newPaddingBox(8, 0, 4, 0, container.NewCenter(container.NewThemeOverride(sampleLbl, &compactSubtleTextTheme{})))
+				rowObj := container.NewBorder(
+					nil, nil,
+					newPaddingBox(0, 2, 8, 2, chipSlot),
+					sampleRight,
+					newPaddingBox(0, 2, 0, 2, descLabel),
+				)
+				rows = append(rows, rowObj)
+				if i < len(filtered)-1 {
+					sep := canvas.NewRectangle(colorCardHeaderSep)
+					sep.SetMinSize(fyne.NewSize(1, 1))
+					rows = append(rows, sep)
+				}
+			} else {
+				chipSlot := container.New(&fixedWidthLayout{width: chipWidth}, container.NewHBox(container.NewThemeOverride(btn, &skyButtonTheme{})))
+				samplePill := NewBadgePill("e.g. "+sampleVal, badgeSlate)
+				row := NewRowCard(container.NewBorder(
+					nil, nil,
+					newPaddingBox(0, 0, 12, 0, chipSlot),
+					newPaddingBox(10, 0, 0, 0, container.NewCenter(samplePill)),
+					descLabel,
+				))
+				rows = append(rows, row)
+			}
 		}
 		if len(rows) == 0 {
 			noMatch := widget.NewLabelWithStyle("No matching variables found.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
@@ -497,7 +546,6 @@ func (m *templateHelpMarker) showDialog() {
 	}
 	buildRows()
 
-	var dlg dialog.Dialog
 	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), func() {
 		if dlg != nil {
 			dlg.Hide()
@@ -517,36 +565,48 @@ func (m *templateHelpMarker) showDialog() {
 	}
 	footerBar := newPaddingBox(0, 6, 0, 0, container.NewBorder(nil, nil, container.NewCenter(statusLabel), footerRight))
 
-	headerBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, &subtleTextTheme{}))
 	if isBotVars {
-		categories := botTemplateVarCategories(m.vars)
+		headerLabel.SetText("Select a group or type multi-word filters and press Enter for the top match.")
+		compactHeaderBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, &compactSubtleTextTheme{}))
 		searchEntry := widget.NewEntry()
-		searchEntry.SetPlaceHolder("Filter tokens (e.g. arg0, target, obs, list, loop)...")
+		searchEntry.SetPlaceHolder("Filter tokens (e.g. obs stream, goxlr mic, arg0)...")
 		searchEntry.OnChanged = func(q string) {
 			searchQuery = q
 			buildRows()
 		}
+		searchEntry.OnSubmitted = func(_ string) {
+			if len(currentFiltered) > 0 {
+				applyVar(currentFiltered[0].Var, true)
+			}
+		}
 		var filterRow fyne.CanvasObject = searchEntry
-		if len(categories) > 2 {
-			catSelect := widget.NewSelect(categories, func(sel string) {
+		if hasCatGroups {
+			catOpts := make([]string, 0, len(categories))
+			catOpts = append(catOpts, categories[1:]...)
+			catOpts = append(catOpts, botVarCategoryAll)
+			catSelect := widget.NewSelect(catOpts, func(sel string) {
 				selectedCategory = sel
 				buildRows()
 			})
-			catSelect.SetSelected(botVarCategoryAll)
-			catSlot := container.New(&fixedWidthLayout{width: 185}, catSelect)
-			filterRow = container.NewBorder(nil, nil, newPaddingBox(0, 0, 8, 0, catSlot), nil, searchEntry)
+			catSelect.PlaceHolder = "Select a group..."
+			catSlot := container.New(&fixedWidthLayout{width: 175}, catSelect)
+			filterRow = container.NewBorder(nil, nil, newPaddingBox(0, 0, 6, 0, catSlot), nil, searchEntry)
 		}
-		topArea := container.NewVBox(headerBox, newPaddingBox(0, 0, 0, 6, filterRow))
+		topArea := container.NewVBox(compactHeaderBox, newPaddingBox(0, 0, 0, 6, filterRow))
 		scroll := container.NewVScroll(varRows)
 		bottomArea := container.NewVBox(newPaddingBox(0, 4, 0, 2, footerSep), footerBar)
 		innerBody := container.NewBorder(topArea, bottomArea, nil, nil, scroll)
-		body := newPaddingBox(12, 10, 12, 10, innerBody)
+		body := container.NewThemeOverride(newPaddingBox(8, 6, 8, 6, innerBody), &compactActionsTheme{})
 
 		dlg = dialog.NewCustomWithoutButtons(m.title+" Template Variables", body, m.win)
-		dlg.Resize(fyne.NewSize(810, 560))
+		dlg.Resize(fitBotDialogSize(m.win, 780, 560))
 		dlg.Show()
+		if m.win.Canvas() != nil {
+			m.win.Canvas().Focus(searchEntry)
+		}
 		return
 	}
+	headerBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, &subtleTextTheme{}))
 
 	previewCard := NewSubgroupBox(container.NewVBox(
 		NewSubsectionHeader("Sample Rendered Output"),

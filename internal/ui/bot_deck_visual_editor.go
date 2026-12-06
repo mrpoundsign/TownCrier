@@ -184,9 +184,33 @@ func newBotDeckVisualEditor(win fyne.Window, cur config.BotSubActionDef, targetA
 	hintLbl := widget.NewLabel("Updates the live tile on connected decks (e.g. PoundControl). Leave fields blank to keep the Action's default.")
 	hintLbl.Wrapping = fyne.TextWrapWord
 
+	targetPickerRow := newSearchableSelectTrigger(targetSelect, "Select target action...", func() {
+		items := make([]botPickerItem, 0, len(targetActLabels)+1)
+		items = append(items, botPickerItem{
+			Key:   deckVisualCurrentActionLabel,
+			Label: deckVisualCurrentActionLabel,
+			Group: "General",
+		})
+		items = append(items, botActionLabelsToPickerItems(targetActLabels, targetMap)...)
+		selectedKey := strings.TrimSpace(localTargetMap[targetSelect.Selected])
+		if targetSelect.Selected == deckVisualCurrentActionLabel {
+			selectedKey = deckVisualCurrentActionLabel
+		}
+		openSearchablePickerDialog(
+			win,
+			"Pick Target Deck Action",
+			"Search Bot actions...",
+			items,
+			selectedKey,
+			func(it botPickerItem) {
+				targetSelect.SetSelected(it.Label)
+			},
+		)
+	})
+
 	root := container.NewVBox(
 		hintLbl,
-		widget.NewForm(widget.NewFormItem("Target Action", targetSelect)),
+		widget.NewForm(widget.NewFormItem("Target Action", targetPickerRow)),
 		resetChk,
 		fieldsBox,
 	)

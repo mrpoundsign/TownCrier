@@ -550,3 +550,208 @@ var botDeckColorPresets = []botOption{
 	{Key: "#64748B", Label: "Muted Slate (#64748B)"},
 	{Key: "custom", Label: "Custom Hex / %variable%..."},
 }
+
+func botSubActionKindGroup(key string) string {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "send_chat", "speak_tts", "play_sound", "voice_subtitles":
+		return "Chat & Audio"
+	case "platform_action", "moderate", "redemption_status":
+		return "Platform & Moderation"
+	case "set_var", "inc_var", "delay", "run_action", "foreach", "if_else", "random_group", "comment", "break":
+		return "Variables & Logic"
+	case "obs", "plugin_action", "streamerbot_action", "overlay_broadcast", "deck_visual":
+		return "OBS, Plugins & Deck"
+	case "http_request", "file_io", "bot_control":
+		return "System & Bot Control"
+	default:
+		return "Other"
+	}
+}
+
+func botSubActionKindPickerItems() []botPickerItem {
+	items := make([]botPickerItem, 0, len(botSubActionKindOptions))
+	for _, opt := range botSubActionKindOptions {
+		items = append(items, botPickerItem{
+			Key:      opt.Key,
+			Label:    opt.Label,
+			Group:    botSubActionKindGroup(opt.Key),
+			Keywords: opt.Key,
+		})
+	}
+	return items
+}
+
+func botOBSOperationGroup(key string) string {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "set_scene", "previous_scene", "set_transition", "studio_mode":
+		return "Scenes & Studio"
+	case "set_source_visible", "set_filter_enabled", "zoom_source", "set_transform", "reset_transform", "set_text", "refresh_browser":
+		return "Sources & Filters"
+	case "set_mute", "set_volume", "media_action":
+		return "Audio & Media"
+	case "toggle_record", "toggle_stream", "save_replay", "custom_request":
+		return "Stream, Record & Requests"
+	default:
+		return "OBS"
+	}
+}
+
+func botOBSOperationPickerItems() []botPickerItem {
+	items := make([]botPickerItem, 0, len(botOBSOperationOptions))
+	for _, opt := range botOBSOperationOptions {
+		items = append(items, botPickerItem{
+			Key:      opt.Key,
+			Label:    opt.Label,
+			Group:    botOBSOperationGroup(opt.Key),
+			Keywords: opt.Key,
+		})
+	}
+	return items
+}
+
+func botActionPickerItems(b config.BotAutomationConfig, excludeActionID string) []botPickerItem {
+	nameCounts := make(map[string]int, len(b.Actions))
+	baseNames := make([]string, len(b.Actions))
+	for i, a := range b.Actions {
+		lbl := actionDisplayLabel(a)
+		baseNames[i] = lbl
+		nameCounts[lbl]++
+	}
+	seenCounts := make(map[string]int, len(b.Actions))
+	var items []botPickerItem
+	for _, i := range sortedActionIndicesByGroup(b.Actions) {
+		a := b.Actions[i]
+		name := baseNames[i]
+		lbl := name
+		if nameCounts[name] > 1 {
+			seenCounts[name]++
+			lbl = fmt.Sprintf("%s (#%d)", name, seenCounts[name])
+		}
+		if excludeActionID != "" && a.ID == excludeActionID {
+			continue
+		}
+		grp := strings.TrimSpace(a.Group)
+		if grp == "" {
+			grp = "Ungrouped"
+		}
+		detail := fmt.Sprintf("%d step", len(a.SubActions))
+		if len(a.SubActions) != 1 {
+			detail += "s"
+		}
+		if !a.Enabled {
+			detail += " • disabled"
+		}
+		items = append(items, botPickerItem{
+			Key:      a.ID,
+			Label:    lbl,
+			Group:    grp,
+			Detail:   detail,
+			Keywords: strings.TrimSpace(a.Name + " " + a.Group + " " + a.ID),
+		})
+	}
+	return items
+}
+
+func botActionLabelsToPickerItems(actLabels []string, actToID map[string]string) []botPickerItem {
+	items := make([]botPickerItem, 0, len(actLabels))
+	for _, lbl := range actLabels {
+		grp := "Ungrouped"
+		if g, _, ok := strings.Cut(lbl, " / "); ok && strings.TrimSpace(g) != "" {
+			grp = strings.TrimSpace(g)
+		}
+		key := lbl
+		if actToID != nil {
+			if id := strings.TrimSpace(actToID[lbl]); id != "" {
+				key = id
+			}
+		}
+		items = append(items, botPickerItem{
+			Key:      key,
+			Label:    lbl,
+			Group:    grp,
+			Keywords: lbl,
+		})
+	}
+	return items
+}
+
+func botBotControlOpGroup(key string) string {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "set_action_enabled", "set_action_group_enabled":
+		return "Actions"
+	case "set_command_enabled", "set_timer_enabled":
+		return "Commands & Timers"
+	case "add_user_to_group", "remove_user_from_group", "clear_group":
+		return "User Groups"
+	case "pause_queue", "resume_queue", "pause_all_queues", "resume_all_queues":
+		return "Execution Queues"
+	default:
+		return "Bot Control"
+	}
+}
+
+func botBotControlOpPickerItems() []botPickerItem {
+	items := make([]botPickerItem, 0, len(botBotControlOpOptions))
+	for _, opt := range botBotControlOpOptions {
+		items = append(items, botPickerItem{
+			Key:      opt.Key,
+			Label:    opt.Label,
+			Group:    botBotControlOpGroup(opt.Key),
+			Keywords: opt.Key,
+		})
+	}
+	return items
+}
+
+func botPlatformOpGroup(platform, key string) string {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "youtube":
+		return "YouTube"
+	case "kick":
+		return "Kick"
+	default:
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "shoutout", "announcement", "clear_chat", "chat_mode", "shield_mode":
+			return "Chat & Announcements"
+		case "update_channel_info", "toggle_reward", "create_clip", "stream_marker", "commercial", "raid":
+			return "Channel & Stream"
+		case "lookup_user", "broadcaster_info", "follow_age":
+			return "Users & Lookup"
+		default:
+			return "Twitch"
+		}
+	}
+}
+
+func botPlatformOpPickerItems(platform string) []botPickerItem {
+	opts := botPlatformOpOptionsFor(platform)
+	items := make([]botPickerItem, 0, len(opts))
+	for _, opt := range opts {
+		items = append(items, botPickerItem{
+			Key:      opt.Key,
+			Label:    opt.Label,
+			Group:    botPlatformOpGroup(platform, opt.Key),
+			Keywords: opt.Key,
+		})
+	}
+	return items
+}
+
+func botConditionLHSPickerItems(presets []botOption) []botPickerItem {
+	items := make([]botPickerItem, 0, len(presets))
+	for _, opt := range presets {
+		grp := botTemplateVarCategory(TemplateVar{Var: opt.Key, Desc: opt.Label})
+		detail := opt.Key
+		if strings.Contains(opt.Label, opt.Key) {
+			detail = ""
+		}
+		items = append(items, botPickerItem{
+			Key:      opt.Key,
+			Label:    opt.Label,
+			Group:    grp,
+			Detail:   detail,
+			Keywords: strings.TrimSpace(opt.Key + " " + opt.Label),
+		})
+	}
+	return items
+}

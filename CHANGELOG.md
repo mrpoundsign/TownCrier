@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Added
+- **Compact Bot Automation UI, Grouped Pulldown Pickers & Type-Ahead Dropdowns (`internal/ui`)**:
+  - Applied `compactActionsTheme` (with compact inner text/pill variants) consistently across all Bot Automation sub-tabs, dialogs, variable editors, C# inspector, and test results, with window-aware modal sizing (`fitBotDialogSize`) and relaxed scroll bounds.
+  - Replaced long ungrouped pulldowns (`searchableSelectTrigger`) so clicking the pulldown directly opens the grouped searchable picker (`openSearchablePickerDialog`) for Sub-Action Step Kind, OBS Operation, Platform Operations, Bot Control Operations, cross-plugin Plugin Action selection, Plugin Triggers, Streamer.bot Remote Actions, Bot Action selectors, and Condition Left Value (`%var%` presets).
+  - Updated grouped pickers and the Bot Template Variables (`?`) modal to open with no group selected and no items rendered until a category is chosen or multi-word search text is entered (`Enter` picks/inserts the top match).
+  - Added live multi-word type-ahead option filtering (`filterSelectOptions`) on Condition Right Value, OBS Scene/Source/Filter/Input/Transition, and Trigger OBS/Reward `SelectEntry` fields.
 - **OBS Streaming & Recording Status Tokens (`internal/bot/obs`, `internal/bot`, `internal/ui`)**:
   - Cached live OBS streaming and recording state (`GetStreamStatus`, `GetRecordStatus`, `StreamStateChanged`, `RecordStateChanged`, `ToggleStream`, `ToggleRecord`, hydrated before `Connected`) and exposed `%obs.streaming%` / `%obs.recording%` boolean condition presets, template help tokens, and `true`/`false` Right Value suggestions.
 - **Live Bot Action Deck Visuals, Plugin Action Parameters & OBS Mute/Connect Caching (`pkg/config`, `internal/bot`, `internal/bot/obs`, `internal/ws`, `internal/app`, `internal/ui`, `integrations/poundcontrol-wasm`)**:
