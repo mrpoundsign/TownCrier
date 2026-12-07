@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,17 +37,33 @@ var catalogKey string
 var fallbackCatalog []byte
 
 type CuratedRelease struct {
-	UUID     string
-	Name     string
-	Version  string
-	Platform string
-	URL      string
-	SHA256   string
+	UUID        string `json:"uuid"`
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	Platform    string `json:"platform"`
+	URL         string `json:"url"`
+	SHA256      string `json:"sha256"`
+	Description string `json:"description,omitempty"`
+	Author      string `json:"author,omitempty"`
+	IconURL     string `json:"icon_url,omitempty"`
+	Homepage    string `json:"homepage,omitempty"`
 }
 
 // IsWASM reports whether the curated release ships as a standalone cross-platform .wasm module.
 func (e CuratedRelease) IsWASM() bool {
 	return strings.EqualFold(strings.TrimSpace(e.Platform), CuratedPlatformWASM)
+}
+
+func validOptionalHTTPSURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") && u.Host != "" && u.User == nil
 }
 
 func verifyCatalog(raw []byte) ([]CuratedRelease, error) {
@@ -64,6 +81,9 @@ func verifyCatalog(raw []byte) ([]CuratedRelease, error) {
 	}
 	for _, e := range entries {
 		if !filepath.IsLocal(e.UUID) || filepath.Base(e.UUID) != e.UUID || strings.ContainsAny(e.UUID, "/\\:") || e.Name == "" || e.Version == "" || !strings.HasPrefix(e.URL, "https://") {
+			return nil, errors.New("invalid catalog entry")
+		}
+		if !validOptionalHTTPSURL(e.IconURL) || !validOptionalHTTPSURL(e.Homepage) {
 			return nil, errors.New("invalid catalog entry")
 		}
 		digest, err := hex.DecodeString(e.SHA256)

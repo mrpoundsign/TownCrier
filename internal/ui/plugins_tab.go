@@ -39,7 +39,9 @@ type PluginsTabView struct {
 	extraBox      *fyne.Container
 	cardsBox      *fyne.Container
 	unsub         func()
-	initializing  bool
+	initializing    bool
+	curatedIcons    *curatedIconCache
+	onCuratedLoaded func()
 }
 
 // NewPluginsTabView constructs the Plugins management tab view.

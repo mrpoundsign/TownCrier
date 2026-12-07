@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+- **Obsidian Slate Browse Plugins Catalog Cards with Icons, Descriptions & Refresh (`internal/pluginhost`, `internal/ui`)**:
+  - Extended `CuratedRelease` with optional verified metadata fields (`description`, `author`, `icon_url`, `homepage`) and strict `https://` validation for `icon_url` and `homepage` in `verifyCatalog`.
+  - Redesigned **Browse Plugins** (`browseCurated`) into a `660×480` scrollable modal using `NewRowCard` entries with `48×48` rounded icon tiles (async HTTPS PNG/JPEG/GIF/WebP/SVG fetching with built-in WASM & Native vector fallbacks), runtime/install status badges (`WASM • Sandboxed`, `Native • Unsandboxed`, `Installed`, `Update Available`), wrapped descriptions, author credits, clickable `Project Page ↗` links, and a header **Refresh** control.
+
 ### Fixed
 - Fixed **Browse Plugins** staying visually stuck on `Loading catalog…` after the catalog finished loading (`internal/ui`, `internal/pluginhost`): called `body.Refresh()`, `pane.Resize(...)`, and `pane.Refresh()` after asynchronously populating the curated catalog dialog, hoisted installed-plugin/config snapshots out of the entry loop, and added concise error/fallback logging for curated catalog fetches.
 

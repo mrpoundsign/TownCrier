@@ -1,16 +1,25 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
 	"github.com/stretchr/testify/require"
@@ -70,7 +79,8 @@ func TestSettingsPluginsTabVisibilityAndTrustRefresh(t *testing.T) {
 	require.Len(t, view.pluginsTab.cardsBox.Objects, 1)
 }
 
-func inspectCuratedOverlay(obj fyne.CanvasObject) (texts, buttons []string, popupWidth float32) {
+func inspectCuratedOverlay(obj fyne.CanvasObject) (texts []string, buttons map[string]*widget.Button, links []string, popupWidth float32) {
+	buttons = make(map[string]*widget.Button)
 	var walk func(fyne.CanvasObject)
 	walk = func(o fyne.CanvasObject) {
 		if o == nil {
@@ -83,8 +93,14 @@ func inspectCuratedOverlay(obj fyne.CanvasObject) (texts, buttons []string, popu
 		case *widget.Label:
 			texts = append(texts, v.Text)
 			return
+		case *canvas.Text:
+			texts = append(texts, v.Text)
+			return
 		case *widget.Button:
-			buttons = append(buttons, v.Text)
+			buttons[v.Text] = v
+			return
+		case *widget.Hyperlink:
+			links = append(links, v.Text)
 			return
 		case *fyne.Container:
 			for _, child := range v.Objects {
@@ -99,7 +115,74 @@ func inspectCuratedOverlay(obj fyne.CanvasObject) (texts, buttons []string, popu
 		}
 	}
 	walk(obj)
-	return texts, buttons, popupWidth
+	return texts, buttons, links, popupWidth
+}
+
+func testPNGBytes(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.NRGBA{R: 56, G: 189, B: 248, A: 255})
+	var buf bytes.Buffer
+	require.NoError(t, png.Encode(&buf, img))
+	return buf.Bytes()
+}
+
+func TestCuratedIconCache(t *testing.T) {
+	pngData := testPNGBytes(t)
+	svgData := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><circle cx="12" cy="12" r="8" fill="#38BDF8"/></svg>`)
+
+	var pngHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/icon.png":
+			pngHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngData)
+		case "/icon.svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			_, _ = w.Write(svgData)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cache := newCuratedIconCache(srv.Client())
+	cache.allowHTTP = true
+
+	fetch := func(u string) (curatedIconResult, error) {
+		type outcome struct {
+			res curatedIconResult
+			err error
+		}
+		ch := make(chan outcome, 1)
+		cache.Fetch(u, func(res curatedIconResult, err error) {
+			ch <- outcome{res: res, err: err}
+		})
+		out := <-ch
+		return out.res, out.err
+	}
+
+	res, err := fetch(srv.URL + "/icon.png")
+	require.NoError(t, err)
+	require.NotNil(t, res.img)
+	require.Nil(t, res.resource)
+
+	// Cached second fetch should not hit HTTP server again.
+	res2, err := fetch(srv.URL + "/icon.png")
+	require.NoError(t, err)
+	require.NotNil(t, res2.img)
+	require.Equal(t, int32(1), pngHits.Load())
+
+	svgRes, err := fetch(srv.URL + "/icon.svg")
+	require.NoError(t, err)
+	require.NotNil(t, svgRes.resource)
+	require.Equal(t, "curated_icon.svg", svgRes.resource.Name())
+
+	_, err = fetch("ftp://example.com/icon.png")
+	require.ErrorContains(t, err, "https://")
+	_, err = fetch("https://user:pass@example.com/icon.png")
+	require.ErrorContains(t, err, "credentials")
 }
 
 func TestBrowseCuratedDialogRefreshesAndResizesAfterAsyncLoad(t *testing.T) {
@@ -117,38 +200,80 @@ func TestBrowseCuratedDialogRefreshesAndResizesAfterAsyncLoad(t *testing.T) {
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), store)
 	defer func() { _ = sess.Close() }()
 
-	tab := NewPluginsTabView(w, sess, nil)
+	pngData := testPNGBytes(t)
+	iconSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngData)
+	}))
+	defer iconSrv.Close()
 
-	t.Run("success populates and resizes", func(t *testing.T) {
+	iconCache := newCuratedIconCache(iconSrv.Client())
+	iconCache.allowHTTP = true
+	warmCh := make(chan error, 1)
+	iconCache.Fetch(iconSrv.URL+"/crowddj.png", func(_ curatedIconResult, fetchErr error) {
+		warmCh <- fetchErr
+	})
+	require.NoError(t, <-warmCh)
+
+	tab := NewPluginsTabView(w, sess, nil)
+	tab.curatedIcons = iconCache
+
+	t.Run("success populates metadata cards and supports refresh", func(t *testing.T) {
 		release := make(chan struct{})
 		var releaseOnce sync.Once
 		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
 		t.Cleanup(closeRelease)
+
+		var fetchCalls atomic.Int32
+		reloaded := make(chan struct{}, 2)
+		tab.onCuratedLoaded = func() {
+			select {
+			case reloaded <- struct{}{}:
+			default:
+			}
+		}
+		t.Cleanup(func() { tab.onCuratedLoaded = nil })
 
 		var done <-chan struct{}
 		var initialTexts []string
 		var initialPopupWidth float32
 		fyne.DoAndWait(func() {
 			done = tab.browseCuratedWithFetcher(func(ctx context.Context) ([]pluginhost.CuratedRelease, bool, error) {
-				select {
-				case <-release:
-				case <-ctx.Done():
-					return nil, false, ctx.Err()
+				call := fetchCalls.Add(1)
+				if call == 1 {
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return nil, false, ctx.Err()
+					}
 				}
 				return []pluginhost.CuratedRelease{
 					{
-						UUID:     "com.example.curated.demo",
-						Name:     "Demo Curated Plugin",
-						Version:  "1.2.3",
-						Platform: pluginhost.CuratedPlatformWASM,
+						UUID:        "com.example.curated.demo",
+						Name:        "Demo Curated Plugin",
+						Version:     "1.2.3",
+						Platform:    pluginhost.CuratedPlatformWASM,
+						Author:      "mrpoundsign",
+						Description: "Play requests and automate stream scenes.",
+						IconURL:     iconSrv.URL + "/crowddj.png",
+						Homepage:    "https://github.com/mrpoundsign/CrowdDJ",
+					},
+					{
+						UUID:        "com.example.curated.native",
+						Name:        "Native Helper",
+						Version:     "0.2.1",
+						Platform:    runtime.GOOS + "/" + runtime.GOARCH,
+						Author:      "mrpoundsign",
+						Description: "Runs local desktop helper runtime.",
 					},
 				}, false, nil
 			})
 			top := w.Canvas().Overlays().Top()
 			require.NotNil(t, top)
-			initialTexts, _, initialPopupWidth = inspectCuratedOverlay(top)
+			initialTexts, _, _, initialPopupWidth = inspectCuratedOverlay(top)
 		})
 		require.Contains(t, initialTexts, "Loading catalog…")
+		require.GreaterOrEqual(t, initialPopupWidth, float32(460))
 
 		closeRelease()
 		select {
@@ -156,21 +281,47 @@ func TestBrowseCuratedDialogRefreshesAndResizesAfterAsyncLoad(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for Browse Plugins async refresh")
 		}
+		<-reloaded
 
-		var finalTexts, finalButtons []string
+		var finalTexts, finalLinks []string
+		var finalButtons map[string]*widget.Button
 		var updatedPopupWidth float32
 		fyne.DoAndWait(func() {
 			top := w.Canvas().Overlays().Top()
 			require.NotNil(t, top)
-			finalTexts, finalButtons, updatedPopupWidth = inspectCuratedOverlay(top)
-			top.Hide()
+			finalTexts, finalButtons, finalLinks, updatedPopupWidth = inspectCuratedOverlay(top)
 		})
 
 		require.NotContains(t, finalTexts, "Loading catalog…")
-		require.Contains(t, finalTexts, "Demo Curated Plugin 1.2.3")
+		require.Contains(t, finalTexts, "Demo Curated Plugin")
+		require.Contains(t, finalTexts, "v1.2.3")
+		require.Contains(t, finalTexts, "by mrpoundsign")
+		require.Contains(t, finalTexts, "Play requests and automate stream scenes.")
+		require.Contains(t, finalTexts, "WASM • Sandboxed")
+		require.Contains(t, finalTexts, "Native Helper")
+		require.Contains(t, finalTexts, "Native • Unsandboxed")
+		require.Contains(t, finalTexts, "2 Available")
+		require.Contains(t, finalLinks, "Project Page ↗")
 		require.Contains(t, finalButtons, "Install")
+		require.Contains(t, finalButtons, "Refresh")
 		require.GreaterOrEqual(t, updatedPopupWidth, float32(460))
-		require.Greater(t, updatedPopupWidth, initialPopupWidth)
+
+		// Verify manual Refresh triggers another catalog fetch cleanly.
+		fyne.DoAndWait(func() {
+			test.Tap(finalButtons["Refresh"])
+		})
+		select {
+		case <-reloaded:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for manual catalog refresh")
+		}
+		require.Equal(t, int32(2), fetchCalls.Load())
+
+		fyne.DoAndWait(func() {
+			if top := w.Canvas().Overlays().Top(); top != nil {
+				top.Hide()
+			}
+		})
 	})
 
 	t.Run("error replaces loading label", func(t *testing.T) {
@@ -201,10 +352,11 @@ func TestBrowseCuratedDialogRefreshesAndResizesAfterAsyncLoad(t *testing.T) {
 		fyne.DoAndWait(func() {
 			top := w.Canvas().Overlays().Top()
 			require.NotNil(t, top)
-			finalTexts, _, _ = inspectCuratedOverlay(top)
+			finalTexts, _, _, _ = inspectCuratedOverlay(top)
 			top.Hide()
 		})
 		require.NotContains(t, finalTexts, "Loading catalog…")
+		require.Contains(t, finalTexts, "Catalog Error")
 		require.Contains(t, finalTexts, "catalog unavailable")
 	})
 }

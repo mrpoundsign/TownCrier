@@ -2,7 +2,10 @@ package pluginhost
 
 import (
 	"archive/zip"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -30,6 +34,89 @@ func TestCuratedCatalogSignature(t *testing.T) {
 	require.NoError(t, err)
 	_, err = verifyCatalog(modified)
 	require.ErrorContains(t, err, "signature")
+}
+
+func TestCuratedCatalogOptionalMetadataValidation(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	origKey := catalogKey
+	catalogKey = base64.RawURLEncoding.EncodeToString(pub)
+	t.Cleanup(func() { catalogKey = origKey })
+
+	signEntries := func(entries []CuratedRelease) []byte {
+		payload, marshalErr := json.Marshal(entries)
+		require.NoError(t, marshalErr)
+		sig := ed25519.Sign(priv, payload)
+		raw, envErr := json.Marshal(struct {
+			Payload   []byte `json:"payload"`
+			Signature []byte `json:"signature"`
+		}{Payload: payload, Signature: sig})
+		require.NoError(t, envErr)
+		return raw
+	}
+
+	validSHA := strings.Repeat("ab", 32)
+	entries, err := verifyCatalog(signEntries([]CuratedRelease{
+		{
+			UUID:        "com.example.full",
+			Name:        "Full Plugin",
+			Version:     "1.0.0",
+			Platform:    "wasm",
+			URL:         "https://example.com/plugin.wasm",
+			SHA256:      validSHA,
+			Description: "Helpful plugin description.",
+			Author:      "mrpoundsign",
+			IconURL:     "https://example.com/icon.svg",
+			Homepage:    "https://example.com/project",
+		},
+		{
+			UUID:     "com.example.minimal",
+			Name:     "Minimal Plugin",
+			Version:  "0.1.0",
+			Platform: "wasm",
+			URL:      "https://example.com/min.wasm",
+			SHA256:   validSHA,
+		},
+	}))
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	require.Equal(t, "Helpful plugin description.", entries[0].Description)
+	require.Equal(t, "mrpoundsign", entries[0].Author)
+	require.Equal(t, "https://example.com/icon.svg", entries[0].IconURL)
+	require.Equal(t, "https://example.com/project", entries[0].Homepage)
+
+	for _, bad := range []CuratedRelease{
+		{
+			UUID:     "com.example.badicon",
+			Name:     "Bad Icon Scheme",
+			Version:  "1.0.0",
+			Platform: "wasm",
+			URL:      "https://example.com/plugin.wasm",
+			SHA256:   validSHA,
+			IconURL:  "http://example.com/icon.png",
+		},
+		{
+			UUID:     "com.example.badauth",
+			Name:     "Bad Icon Userinfo",
+			Version:  "1.0.0",
+			Platform: "wasm",
+			URL:      "https://example.com/plugin.wasm",
+			SHA256:   validSHA,
+			IconURL:  "https://user:pass@example.com/icon.png",
+		},
+		{
+			UUID:     "com.example.badhome",
+			Name:     "Bad Homepage Scheme",
+			Version:  "1.0.0",
+			Platform: "wasm",
+			URL:      "https://example.com/plugin.wasm",
+			SHA256:   validSHA,
+			Homepage: "javascript:alert(1)",
+		},
+	} {
+		_, err := verifyCatalog(signEntries([]CuratedRelease{bad}))
+		require.ErrorContains(t, err, "invalid catalog entry")
+	}
 }
 
 func TestCuratedPackageIncludesLibrariesAndNames(t *testing.T) {
