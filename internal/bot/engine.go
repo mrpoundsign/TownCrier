@@ -1034,7 +1034,11 @@ func (e *Engine) TestActionByID(ctx context.Context, actionIDOrName string, args
 	e.executeAction(ctx, cfg, *found, st)
 	res.Duration = time.Since(started)
 	if len(st.actionVars) > 0 {
-		res.FinalActionVars = maps.Clone(st.actionVars)
+		finalVars := make(map[string]string, len(st.actionVars))
+		for k, v := range st.actionVars {
+			finalVars[k] = maskSensitiveValue(v, st.actionVarSensitive[k])
+		}
+		res.FinalActionVars = finalVars
 	}
 	if len(st.args) > 0 {
 		res.FinalArgs = maps.Clone(st.args)

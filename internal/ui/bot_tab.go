@@ -88,6 +88,7 @@ type BotTabView struct {
 	varEditMu            sync.Mutex
 	expandedVars         map[string]bool
 	dirtyVarKeys         map[string]bool
+	revealedVarKeys      map[string]bool
 	testRunWg            sync.WaitGroup
 
 	// OBS tab controls exposed for tests and programmatic updates.
@@ -1690,7 +1691,8 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 			avCopy := av
 			avCopy.Scope = "action"
 			effKind, _ := effectiveDeclaredVarKind(avCopy, nil)
-			varBadges = append(varBadges, fmt.Sprintf("%%action.%s%% (%s=%s)", av.Name, effKind, formatBotVarCardValue(effKind, av.DefaultValue)))
+			valDisp := formatBotVarDisplayValue(effKind, av.DefaultValue, av.Sensitive, false)
+			varBadges = append(varBadges, fmt.Sprintf("%%action.%s%% (%s=%s)", av.Name, effKind, valDisp))
 		}
 		varLbl := widget.NewLabel("Action Vars: " + strings.Join(varBadges, ", "))
 		varLbl.Wrapping = fyne.TextWrapWord
@@ -2126,21 +2128,25 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		}
 		return "Redemption: " + stLbl
 	case "set_var":
+		valDisp := fmt.Sprintf("%q", sa.Value)
+		if isBotSubActionVarSensitive(b, v.selectedActionID, sa) && strings.TrimSpace(sa.Value) != "" {
+			valDisp = maskedSecretDisplay
+		}
 		switch strings.ToLower(strings.TrimSpace(sa.ValueMode)) {
 		case "list_add_unique":
-			return fmt.Sprintf("Set Var (%s): %s += unique %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s += unique %s", cleanBotScopeLabel(sa.Scope), sa.Key, valDisp)
 		case "list_append":
-			return fmt.Sprintf("Set Var (%s): %s += %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s += %s", cleanBotScopeLabel(sa.Scope), sa.Key, valDisp)
 		case "list_remove":
-			return fmt.Sprintf("Set Var (%s): %s -= %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s -= %s", cleanBotScopeLabel(sa.Scope), sa.Key, valDisp)
 		case "list_clear":
 			return fmt.Sprintf("Set Var (%s): %s = [] (Clear List)", cleanBotScopeLabel(sa.Scope), sa.Key)
 		case "regex_extract":
-			return fmt.Sprintf("Set Var (%s): %s = regex extract /%s/ -> %q on %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.RegexPattern, sa.RegexOutput, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s = regex extract /%s/ -> %q on %s", cleanBotScopeLabel(sa.Scope), sa.Key, sa.RegexPattern, sa.RegexOutput, valDisp)
 		case "regex_replace":
-			return fmt.Sprintf("Set Var (%s): %s = regex replace /%s/ -> %q on %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.RegexPattern, sa.RegexOutput, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s = regex replace /%s/ -> %q on %s", cleanBotScopeLabel(sa.Scope), sa.Key, sa.RegexPattern, sa.RegexOutput, valDisp)
 		default:
-			return fmt.Sprintf("Set Var (%s): %s = %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s = %s", cleanBotScopeLabel(sa.Scope), sa.Key, valDisp)
 		}
 	case "inc_var":
 		return fmt.Sprintf("Inc Var (%s): %s += %g", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Delta)
@@ -2437,6 +2443,30 @@ func (v *BotTabView) openActionDialog(idx int) {
 	varKindSel.SetSelected(botOptionLabel(botVarKindOptions, "string"))
 	varDefEntry := widget.NewEntry()
 	varDefEntry.SetPlaceHolder("default value")
+	var varDefToggleBtn *widget.Button
+	varDefToggleBtn = widget.NewButtonWithIcon("", theme.VisibilityIcon(), func() {
+		varDefEntry.Password = !varDefEntry.Password
+		if varDefEntry.Password {
+			varDefToggleBtn.SetIcon(theme.VisibilityIcon())
+		} else {
+			varDefToggleBtn.SetIcon(theme.VisibilityOffIcon())
+		}
+		varDefEntry.Refresh()
+	})
+	varDefToggleBtn.Importance = widget.LowImportance
+	varDefToggleBtn.Hide()
+	varDefSensChk := widget.NewCheck("Sensitive (mask value)", func(checked bool) {
+		varDefEntry.Password = checked
+		if checked {
+			varDefToggleBtn.SetIcon(theme.VisibilityIcon())
+			varDefToggleBtn.Show()
+		} else {
+			varDefToggleBtn.Hide()
+		}
+		varDefEntry.Refresh()
+	})
+	varDefBox := container.NewBorder(nil, nil, nil, varDefToggleBtn, varDefEntry)
+	revealedActionVars := make(map[string]bool)
 	actionVarsBox := container.NewVBox()
 	type actionVarRename struct {
 		oldName string
@@ -2460,6 +2490,8 @@ func (v *BotTabView) openActionDialog(idx int) {
 			avCopy := av
 			avCopy.Scope = "action"
 			effKind, _ := effectiveDeclaredVarKind(avCopy, nil)
+			varKeyLower := strings.ToLower(strings.TrimSpace(av.Name))
+			revealed := revealedActionVars[varKeyLower]
 			editVarBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
 				if vIdx >= len(curVars) {
 					return
@@ -2475,20 +2507,41 @@ func (v *BotTabView) openActionDialog(idx int) {
 							newKind: updated.Kind,
 						})
 					}
+					delete(revealedActionVars, strings.ToLower(strings.TrimSpace(oldName)))
 					refreshActionVars()
 				})
 			})
 			editVarBtn.Importance = widget.LowImportance
 			rmBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
 				if vIdx < len(curVars) {
+					delete(revealedActionVars, strings.ToLower(strings.TrimSpace(curVars[vIdx].Name)))
 					curVars = slices.Delete(curVars, vIdx, vIdx+1)
 					refreshActionVars()
 				}
 			})
 			rmBtn.Importance = widget.LowImportance
-			lbl := widget.NewLabel(fmt.Sprintf("%%action.%s%% (%s) • default = %s", av.Name, botOptionLabel(botVarKindOptions, effKind), formatBotVarCardValue(effKind, av.DefaultValue)))
+			valDisp := formatBotVarDisplayValue(effKind, av.DefaultValue, av.Sensitive, revealed)
+			sensTag := ""
+			if av.Sensitive {
+				sensTag = " [Sensitive]"
+			}
+			lbl := widget.NewLabel(fmt.Sprintf("%%action.%s%% (%s%s) • default = %s", av.Name, botOptionLabel(botVarKindOptions, effKind), sensTag, valDisp))
 			lbl.Wrapping = fyne.TextWrapWord
-			rows = append(rows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, container.NewHBox(editVarBtn, rmBtn)), lbl))
+			btnItems := make([]fyne.CanvasObject, 0, 3)
+			if av.Sensitive {
+				revIcon := theme.VisibilityIcon()
+				if revealed {
+					revIcon = theme.VisibilityOffIcon()
+				}
+				revBtn := widget.NewButtonWithIcon("", revIcon, func() {
+					revealedActionVars[varKeyLower] = !revealed
+					refreshActionVars()
+				})
+				revBtn.Importance = widget.LowImportance
+				btnItems = append(btnItems, revBtn)
+			}
+			btnItems = append(btnItems, editVarBtn, rmBtn)
+			rows = append(rows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, container.NewHBox(btnItems...)), lbl))
 		}
 		actionVarsBox.Objects = rows
 		actionVarsBox.Refresh()
@@ -2510,6 +2563,7 @@ func (v *BotTabView) openActionDialog(idx int) {
 			Scope:        "action",
 			Kind:         kind,
 			DefaultValue: defVal,
+			Sensitive:    varDefSensChk.Checked,
 		}
 		replaced := false
 		for i := range curVars {
@@ -2524,6 +2578,8 @@ func (v *BotTabView) openActionDialog(idx int) {
 		}
 		varNameEntry.SetText("")
 		varDefEntry.SetText("")
+		varDefSensChk.SetChecked(false)
+		delete(revealedActionVars, strings.ToLower(strings.TrimSpace(name)))
 		refreshActionVars()
 	})
 
@@ -2591,7 +2647,10 @@ func (v *BotTabView) openActionDialog(idx int) {
 		deckAcc,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Per-Action Variables (reset to default on each run of this action)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		container.NewGridWithColumns(4, varNameEntry, varKindSel, varDefEntry, addActionVarBtn),
+		container.NewVBox(
+			container.NewGridWithColumns(4, varNameEntry, varKindSel, varDefBox, addActionVarBtn),
+			varDefSensChk,
+		),
 		actionVarsBox,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Test Run Variables (applied only when pressing Test Run)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -4344,6 +4403,29 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 	varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, "string"))
 	varValEntry := NewScrollPassEntry()
 	varValEntry.SetPlaceHolder("default value")
+	var varValToggleBtn *widget.Button
+	varValToggleBtn = widget.NewButtonWithIcon("", theme.VisibilityIcon(), func() {
+		varValEntry.Password = !varValEntry.Password
+		if varValEntry.Password {
+			varValToggleBtn.SetIcon(theme.VisibilityIcon())
+		} else {
+			varValToggleBtn.SetIcon(theme.VisibilityOffIcon())
+		}
+		varValEntry.Refresh()
+	})
+	varValToggleBtn.Importance = widget.LowImportance
+	varValToggleBtn.Hide()
+	varSensitiveChk := widget.NewCheck("Sensitive (mask value in UI & test traces)", func(checked bool) {
+		varValEntry.Password = checked
+		if checked {
+			varValToggleBtn.SetIcon(theme.VisibilityIcon())
+			varValToggleBtn.Show()
+		} else {
+			varValToggleBtn.Hide()
+		}
+		varValEntry.Refresh()
+	})
+	varValField := container.NewBorder(nil, nil, nil, varValToggleBtn, varValEntry)
 	varKindSelect.OnChanged = func(sel string) {
 		if botOptionKey(botVarKindOptions, sel) == "list" {
 			varValEntry.SetPlaceHolder("comma-separated items (e.g. GZClayground, FriendTwo) or blank")
@@ -4373,6 +4455,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 				Scope:        scope,
 				Kind:         kindKey,
 				DefaultValue: defVal,
+				Sensitive:    varSensitiveChk.Checked,
 			}
 			replaced := false
 			for i := range b.Variables {
@@ -4395,6 +4478,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		}
 		varKeyEntry.SetText("")
 		varValEntry.SetText("")
+		varSensitiveChk.SetChecked(false)
 		if declareDrawer != nil {
 			declareDrawer.Hide()
 		}
@@ -4420,16 +4504,19 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 
 	declareDrawer = container.NewVBox(
 		NewSubsectionHeader("Declare New Variable"),
-		NewSubgroupBox(container.NewBorder(
-			nil, nil, nil,
-			newPaddingBox(10, 0, 0, 0, newBotFieldColumn("", setVarBtn)),
-			container.NewGridWithColumns(
-				4,
-				newBotFieldColumn("SCOPE", varScopeSelect),
-				newBotFieldColumn("VARIABLE NAME", varKeyEntry),
-				newBotFieldColumn("TYPE", varKindSelect),
-				newBotFieldColumn("DEFAULT VALUE", varValEntry),
+		NewSubgroupBox(container.NewVBox(
+			container.NewBorder(
+				nil, nil, nil,
+				newPaddingBox(10, 0, 0, 0, newBotFieldColumn("", setVarBtn)),
+				container.NewGridWithColumns(
+					4,
+					newBotFieldColumn("SCOPE", varScopeSelect),
+					newBotFieldColumn("VARIABLE NAME", varKeyEntry),
+					newBotFieldColumn("TYPE", varKindSelect),
+					newBotFieldColumn("DEFAULT VALUE", varValField),
+				),
 			),
+			varSensitiveChk,
 		)),
 	)
 	declareDrawer.Hide()
@@ -5149,6 +5236,10 @@ type botSetVarEditor struct {
 	modeSelect         *widget.Select
 	valEntry           *widget.Entry
 	defaultValEntry    *widget.Entry
+	valRevealed        bool
+	defRevealed        bool
+	valToggleBtn       *widget.Button
+	defToggleBtn       *widget.Button
 	regexPatternEntry  *widget.Entry
 	regexOutputEntry   *widget.Entry
 	caseInsensitiveChk *widget.Check
@@ -5213,6 +5304,8 @@ func newBotSetVarEditor(
 		}
 		curScope := botOptionKey(botVarScopeOptions, ed.scopeSelect.Selected)
 		curMode := botOptionKey(botSetVarModeOptions, ed.modeSelect.Selected)
+		ed.valRevealed = false
+		ed.defRevealed = false
 		ed.syncModesForKind(ed.selectedVarKind(curScope), curMode)
 		ed.rebuild()
 	})
@@ -5230,10 +5323,32 @@ func newBotSetVarEditor(
 	ed.valEntry = widget.NewEntry()
 	ed.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
 	ed.valEntry.SetText(cur.Value)
+	ed.valToggleBtn = widget.NewButtonWithIcon("", theme.VisibilityIcon(), func() {
+		ed.valRevealed = !ed.valRevealed
+		if ed.valRevealed {
+			ed.valToggleBtn.SetIcon(theme.VisibilityOffIcon())
+		} else {
+			ed.valToggleBtn.SetIcon(theme.VisibilityIcon())
+		}
+		ed.valEntry.Password = !ed.valRevealed
+		ed.valEntry.Refresh()
+	})
+	ed.valToggleBtn.Importance = widget.LowImportance
 
 	ed.defaultValEntry = widget.NewEntry()
 	ed.defaultValEntry.SetPlaceHolder("Optional fallback when value is empty")
 	ed.defaultValEntry.SetText(cur.DefaultValue)
+	ed.defToggleBtn = widget.NewButtonWithIcon("", theme.VisibilityIcon(), func() {
+		ed.defRevealed = !ed.defRevealed
+		if ed.defRevealed {
+			ed.defToggleBtn.SetIcon(theme.VisibilityOffIcon())
+		} else {
+			ed.defToggleBtn.SetIcon(theme.VisibilityIcon())
+		}
+		ed.defaultValEntry.Password = !ed.defRevealed
+		ed.defaultValEntry.Refresh()
+	})
+	ed.defToggleBtn.Importance = widget.LowImportance
 
 	ed.regexPatternEntry = widget.NewEntry()
 	ed.regexPatternEntry.SetPlaceHolder("e.g. ^@?([A-Za-z0-9_]+)$")
@@ -5271,6 +5386,8 @@ func newBotSetVarEditor(
 			}
 		}
 		curMode := botOptionKey(botSetVarModeOptions, ed.modeSelect.Selected)
+		ed.valRevealed = false
+		ed.defRevealed = false
 		ed.syncScopeKey(nextScope, pref, curMode)
 		ed.rebuild()
 	}
@@ -5398,11 +5515,104 @@ func (e *botSetVarEditor) syncScopeKey(scopeKey, preferredKey, preferredMode str
 	}
 }
 
+func isBotSubActionVarSensitive(b config.BotAutomationConfig, selectedActionID string, sa config.BotSubActionDef) bool {
+	if !strings.EqualFold(strings.TrimSpace(sa.Kind), "set_var") && !strings.EqualFold(strings.TrimSpace(sa.Kind), "inc_var") {
+		return false
+	}
+	scope := canonicalBotVarScope(sa.Scope)
+	key := strings.TrimSpace(sa.Key)
+	if key == "" {
+		return false
+	}
+	switch scope {
+	case "action":
+		for _, a := range b.Actions {
+			if selectedActionID != "" && a.ID == selectedActionID {
+				return a.IsActionVariableSensitive(key)
+			}
+		}
+		if sa.ID != "" {
+			for _, a := range b.Actions {
+				if subActionsContainID(a.SubActions, sa.ID) && a.IsActionVariableSensitive(key) {
+					return true
+				}
+			}
+		}
+		return false
+	case "global_persistent", "session":
+		return b.IsVariableSensitive(scope, key)
+	default:
+		return false
+	}
+}
+
+func subActionsContainID(steps []config.BotSubActionDef, id string) bool {
+	for _, s := range steps {
+		if s.ID == id {
+			return true
+		}
+		if subActionsContainID(s.ThenSubActions, id) ||
+			subActionsContainID(s.ElseSubActions, id) ||
+			subActionsContainID(s.SubActions, id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *botSetVarEditor) isSelectedVarSensitive(scope string) bool {
+	switch scope {
+	case "arg", "user_persistent":
+		return false
+	case "action":
+		if e.curAction == nil {
+			return false
+		}
+		selKey := strings.TrimSpace(e.varOptionToKey[e.varKeySelect.Selected])
+		return e.curAction.IsActionVariableSensitive(selKey)
+	default:
+		selKey := strings.TrimSpace(e.varOptionToKey[e.varKeySelect.Selected])
+		return e.cfg.IsVariableSensitive(scope, selKey)
+	}
+}
+
+func (e *botSetVarEditor) syncSensitiveMasking(sensitive bool) {
+	if !sensitive {
+		e.valEntry.Password = false
+		e.defaultValEntry.Password = false
+		e.valEntry.Refresh()
+		e.defaultValEntry.Refresh()
+		return
+	}
+	e.valEntry.Password = !e.valRevealed
+	if e.valRevealed {
+		e.valToggleBtn.SetIcon(theme.VisibilityOffIcon())
+	} else {
+		e.valToggleBtn.SetIcon(theme.VisibilityIcon())
+	}
+	e.defaultValEntry.Password = !e.defRevealed
+	if e.defRevealed {
+		e.defToggleBtn.SetIcon(theme.VisibilityOffIcon())
+	} else {
+		e.defToggleBtn.SetIcon(theme.VisibilityIcon())
+	}
+	e.valEntry.Refresh()
+	e.defaultValEntry.Refresh()
+}
+
 func (e *botSetVarEditor) rebuild() {
 	scope := botOptionKey(botVarScopeOptions, e.scopeSelect.Selected)
 	kind := e.selectedVarKind(scope)
 	allowedModes := setVarModesForKind(kind)
 	mode := botOptionKey(allowedModes, e.modeSelect.Selected)
+	sensitive := e.isSelectedVarSensitive(scope)
+	e.syncSensitiveMasking(sensitive)
+	wrapSensitive := func(field fyne.CanvasObject, btn *widget.Button) fyne.CanvasObject {
+		if !sensitive {
+			return field
+		}
+		return container.NewBorder(nil, nil, nil, newPaddingBox(4, 0, 0, 0, btn), field)
+	}
 	keyLabel := "Variable"
 	if scope == "arg" {
 		keyLabel = "Argument"
@@ -5459,8 +5669,8 @@ func (e *botSetVarEditor) rebuild() {
 			e.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
 		}
 		items = append(items,
-			widget.NewFormItem("Value", withBotVarHelpVars(e.win, "Variable Value", e.valEntry, e.botVars, e.onStatus)),
-			widget.NewFormItem("Default Value", withBotVarHelpVars(e.win, "Default Value", e.defaultValEntry, e.botVars, e.onStatus)),
+			widget.NewFormItem("Value", wrapSensitive(withBotVarHelpVars(e.win, "Variable Value", e.valEntry, e.botVars, e.onStatus), e.valToggleBtn)),
+			widget.NewFormItem("Default Value", wrapSensitive(withBotVarHelpVars(e.win, "Default Value", e.defaultValEntry, e.botVars, e.onStatus), e.defToggleBtn)),
 		)
 	}
 

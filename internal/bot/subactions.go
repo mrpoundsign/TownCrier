@@ -29,11 +29,12 @@ const (
 )
 
 type execState struct {
-	ctx               context.Context
-	args              map[string]string
-	actionVars        map[string]string
-	actionVarKinds    map[string]string
-	channelInfoCache  map[string]ChannelInfo
+	ctx                context.Context
+	args               map[string]string
+	actionVars         map[string]string
+	actionVarKinds     map[string]string
+	actionVarSensitive map[string]bool
+	channelInfoCache   map[string]ChannelInfo
 	platform          string
 	userID            string
 	channel           string
@@ -87,6 +88,7 @@ func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConf
 	if st.actionVars == nil {
 		st.actionVars = make(map[string]string, len(action.Variables))
 		st.actionVarKinds = make(map[string]string, len(action.Variables))
+		st.actionVarSensitive = make(map[string]bool, len(action.Variables))
 		for _, v := range action.Variables {
 			name := strings.TrimSpace(v.Name)
 			if name == "" {
@@ -94,6 +96,7 @@ func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConf
 			}
 			st.actionVars[name] = v.DefaultValue
 			st.actionVarKinds[name] = v.Kind
+			st.actionVarSensitive[name] = v.Sensitive
 		}
 	}
 	for _, sa := range action.SubActions {
@@ -1066,8 +1069,16 @@ func (e *Engine) execSetVarSubAction(sa config.BotSubActionDef, st *execState, s
 			st.recordStep("set_var", "Set Variable", fmt.Sprintf("%s.%s (%s) — error: %v", scopeLbl, key, mode, err), StepStatusError, time.Since(stepStart))
 			return
 		}
-		st.recordVarChange(scopeLbl, key, "list", beforeVal, afterVal, false)
-		detail := fmt.Sprintf("%s.%s (%s %q) → %s", scopeLbl, key, mode, truncateTraceDetail(item, 80), truncateTraceDetail(afterVal, 140))
+		sens := e.recordVarChange(st, scopeLbl, key, "list", beforeVal, afterVal, false)
+		itemDisp := truncateTraceDetail(item, 80)
+		afterDisp := truncateTraceDetail(afterVal, 140)
+		if sens {
+			if strings.TrimSpace(item) != "" {
+				itemDisp = SensitiveValueMask
+			}
+			afterDisp = maskSensitiveValue(afterVal, true)
+		}
+		detail := fmt.Sprintf("%s.%s (%s %q) → %s", scopeLbl, key, mode, itemDisp, afterDisp)
 		if mode == "list_clear" {
 			detail = fmt.Sprintf("%s.%s (list_clear) → []", scopeLbl, key)
 		}
@@ -1189,13 +1200,48 @@ func (e *Engine) execSetVarSubAction(sa config.BotSubActionDef, st *execState, s
 	}
 	if sa.Delete {
 		if beforeExists {
-			st.recordVarChange(scopeLbl, key, effKind, beforeVal, "", true)
+			e.recordVarChange(st, scopeLbl, key, effKind, beforeVal, "", true)
 		}
 		st.recordStep("set_var", "Set Variable", fmt.Sprintf("Deleted %s.%s", scopeLbl, key), StepStatusOK, time.Since(stepStart))
 		return
 	}
-	st.recordVarChange(scopeLbl, key, effKind, beforeVal, afterVal, false)
-	st.recordStep("set_var", "Set Variable", fmt.Sprintf("%s.%s = %q", scopeLbl, key, truncateTraceDetail(afterVal, 160)), StepStatusOK, time.Since(stepStart))
+	sens := e.recordVarChange(st, scopeLbl, key, effKind, beforeVal, afterVal, false)
+	valDisp := fmt.Sprintf("%q", truncateTraceDetail(afterVal, 160))
+	if sens {
+		valDisp = maskSensitiveValue(afterVal, true)
+		if valDisp == "" {
+			valDisp = "(empty)"
+		}
+	}
+	st.recordStep("set_var", "Set Variable", fmt.Sprintf("%s.%s = %s", scopeLbl, key, valDisp), StepStatusOK, time.Since(stepStart))
+}
+
+func (e *Engine) isVarSensitive(scopeLbl, key string, st *execState) bool {
+	switch strings.ToLower(strings.TrimSpace(scopeLbl)) {
+	case "action":
+		if st == nil || len(st.actionVarSensitive) == 0 {
+			return false
+		}
+		if canon, ok := resolveActionVarKey(st.actionVars, key); ok {
+			return st.actionVarSensitive[canon]
+		}
+		for k, sens := range st.actionVarSensitive {
+			if strings.EqualFold(k, strings.TrimSpace(key)) {
+				return sens
+			}
+		}
+		return false
+	case "global", "session":
+		return e.currentBotConfig().IsVariableSensitive(scopeLbl, key)
+	default:
+		return false
+	}
+}
+
+func (e *Engine) recordVarChange(st *execState, scope, key, kind, before, after string, deleted bool) bool {
+	sens := e.isVarSensitive(scope, key, st)
+	st.recordVarChange(scope, key, kind, before, after, deleted, sens)
+	return sens
 }
 
 func (e *Engine) execIncVarSubAction(sa config.BotSubActionDef, st *execState, stepStart time.Time) {
@@ -1279,8 +1325,14 @@ func (e *Engine) execIncVarSubAction(sa config.BotSubActionDef, st *execState, s
 	if effKind == "" {
 		effKind = "int"
 	}
-	st.recordVarChange(scopeLbl, key, effKind, beforeVal, afterVal, false)
-	st.recordStep("inc_var", "Increment Variable", fmt.Sprintf("%s.%s += %g (%q → %q)", scopeLbl, key, delta, beforeVal, afterVal), StepStatusOK, time.Since(stepStart))
+	sens := e.recordVarChange(st, scopeLbl, key, effKind, beforeVal, afterVal, false)
+	bDisp := fmt.Sprintf("%q", beforeVal)
+	aDisp := fmt.Sprintf("%q", afterVal)
+	if sens {
+		bDisp = maskSensitiveValue(beforeVal, true)
+		aDisp = maskSensitiveValue(afterVal, true)
+	}
+	st.recordStep("inc_var", "Increment Variable", fmt.Sprintf("%s.%s += %g (%s → %s)", scopeLbl, key, delta, bDisp, aDisp), StepStatusOK, time.Since(stepStart))
 }
 
 func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActionDef, st *execState) {
@@ -1626,7 +1678,7 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			if e.store != nil {
 				_ = e.store.SetGlobalVar(saveKey, "string", res.ClipURL, true)
 			}
-			st.recordVarChange("session", saveKey, "string", beforeVal, res.ClipURL, false)
+			e.recordVarChange(st, "session", saveKey, "string", beforeVal, res.ClipURL, false)
 		}
 	}
 	if res.ResolvedUser != "" {
@@ -1743,17 +1795,22 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	respText := strings.TrimSpace(string(raw))
 	st.args["httpStatus"] = strconv.Itoa(resp.StatusCode)
 	st.args["httpResponse"] = respText
+	savedSensitive := false
 	if key := strings.TrimSpace(sa.SaveVar); key != "" {
 		beforeVal, _, _ := e.readVarBeforeTrace("session", key, st)
 		st.args[key] = respText
 		if e.store != nil {
 			_ = e.store.SetGlobalVar(key, "string", respText, true)
 		}
-		st.recordVarChange("session", key, "string", beforeVal, respText, false)
+		savedSensitive = e.recordVarChange(st, "session", key, "string", beforeVal, respText, false)
 	}
 	detail := fmt.Sprintf("%s %s → HTTP %d (%d bytes)", method, rawURL, resp.StatusCode, len(raw))
 	if respText != "" {
-		detail += ": " + truncateTraceDetail(respText, 120)
+		if savedSensitive {
+			detail += ": " + SensitiveValueMask
+		} else {
+			detail += ": " + truncateTraceDetail(respText, 120)
+		}
 	}
 	status := StepStatusOK
 	if resp.StatusCode >= 400 {

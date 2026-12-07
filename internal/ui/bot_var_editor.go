@@ -72,6 +72,67 @@ func (v *BotTabView) setVarDirty(key string, dirty bool) {
 	v.varEditMu.Unlock()
 }
 
+const maskedSecretDisplay = "••••••••"
+
+func (v *BotTabView) isVarRevealed(key string) bool {
+	v.varEditMu.Lock()
+	defer v.varEditMu.Unlock()
+	return v.revealedVarKeys != nil && v.revealedVarKeys[key]
+}
+
+func (v *BotTabView) setVarRevealed(key string, revealed bool) {
+	v.varEditMu.Lock()
+	if v.revealedVarKeys == nil {
+		v.revealedVarKeys = make(map[string]bool)
+	}
+	if revealed {
+		v.revealedVarKeys[key] = true
+	} else {
+		delete(v.revealedVarKeys, key)
+	}
+	v.varEditMu.Unlock()
+}
+
+func formatBotVarDisplayValue(kind, val string, sensitive, revealed bool) string {
+	if sensitive && !revealed {
+		normKind := strings.ToLower(strings.TrimSpace(kind))
+		if normKind == "list" {
+			if len(config.ParseBotList(val)) == 0 {
+				return "(empty)"
+			}
+			return maskedSecretDisplay
+		}
+		if strings.TrimSpace(val) == "" {
+			return "(empty)"
+		}
+		return maskedSecretDisplay
+	}
+	return formatBotVarCardValue(kind, val)
+}
+
+func buildMaskedBotEntry(initialVal, placeholder string, onChange func()) (fyne.CanvasObject, *ScrollPassEntry, *widget.Button) {
+	entry := NewScrollPassEntry()
+	entry.Password = true
+	entry.SetPlaceHolder(placeholder)
+	entry.SetText(initialVal)
+	if onChange != nil {
+		entry.OnChanged = func(_ string) { onChange() }
+	}
+	var toggleBtn *widget.Button
+	toggleBtn = widget.NewButtonWithIcon("", theme.VisibilityIcon(), func() {
+		entry.Password = !entry.Password
+		if entry.Password {
+			toggleBtn.SetIcon(theme.VisibilityIcon())
+		} else {
+			toggleBtn.SetIcon(theme.VisibilityOffIcon())
+		}
+		entry.Refresh()
+	})
+	toggleBtn.Importance = widget.LowImportance
+	row := container.NewBorder(nil, nil, nil, newPaddingBox(4, 0, 0, 0, toggleBtn), entry)
+	return row, entry, toggleBtn
+}
+
 func (v *BotTabView) hasDirtyVars() bool {
 	v.varEditMu.Lock()
 	defer v.varEditMu.Unlock()
@@ -92,7 +153,35 @@ func newBotVarTokenPill(token string) fyne.CanvasObject {
 // buildBotVarValueEditor builds a type-aware value editor widget and returns its CanvasObject
 // along with a getter returning the current serialized value.
 func buildBotVarValueEditor(kind, initialVal string, onChange func()) (fyne.CanvasObject, func() string) {
+	return buildBotVarValueEditorWithOpts(kind, initialVal, false, onChange)
+}
+
+func buildBotVarValueEditorWithOpts(kind, initialVal string, sensitive bool, onChange func()) (fyne.CanvasObject, func() string) {
 	normKind := strings.ToLower(strings.TrimSpace(kind))
+	if sensitive && normKind != "bool" && normKind != "boolean" {
+		initText := initialVal
+		placeholder := "Sensitive value"
+		switch normKind {
+		case "list", "array":
+			initText = strings.Join(config.ParseBotList(initialVal), ", ")
+			placeholder = "Comma-separated sensitive items"
+		case "int", "integer":
+			placeholder = "0"
+		case "float", "double", "number":
+			placeholder = "0.0"
+		}
+		row, entry, _ := buildMaskedBotEntry(initText, placeholder, onChange)
+		return row, func() string {
+			switch normKind {
+			case "list", "array":
+				return config.FormatBotList(config.ParseBotList(entry.Text))
+			case "int", "integer", "float", "double", "number":
+				return strings.TrimSpace(entry.Text)
+			default:
+				return entry.Text
+			}
+		}
+	}
 	switch normKind {
 	case "list", "array":
 		items := config.ParseBotList(initialVal)
@@ -235,6 +324,7 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 	kindLbl := botOptionLabel(botVarKindOptions, effKind)
 	cardKey := varCardKey(oldScope, name)
 	expanded := v.isVarExpanded(cardKey)
+	revealed := v.isVarRevealed(cardKey)
 
 	toggleText := "▸"
 	if expanded {
@@ -243,6 +333,7 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 	toggleBtn := widget.NewButton(toggleText, func() {
 		if expanded {
 			v.setVarDirty(cardKey, false)
+			v.setVarRevealed(cardKey, false)
 			v.setVarExpanded(cardKey, false)
 		} else {
 			v.setVarExpanded(cardKey, true)
@@ -254,8 +345,8 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 	token := fmt.Sprintf("%s%s%%", tokenPrefix, name)
 	tokenPill := newBotVarTokenPill(token)
 
-	currDisplay := formatBotVarCardValue(effKind, liveVal)
-	defDisplay := formatBotVarCardValue(effKind, dv.DefaultValue)
+	currDisplay := formatBotVarDisplayValue(effKind, liveVal, dv.Sensitive, revealed)
+	defDisplay := formatBotVarDisplayValue(effKind, dv.DefaultValue, dv.Sensitive, revealed)
 	varInfoLbl := widget.NewLabel(fmt.Sprintf("%s  •  Current: %s  •  Default: %s", kindLbl, currDisplay, defDisplay))
 	varInfoLbl.Wrapping = fyne.TextWrapWord
 	varInfoRow := container.NewThemeOverride(varInfoLbl, &subtleTextTheme{})
@@ -263,6 +354,7 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 	editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 		if expanded {
 			v.setVarDirty(cardKey, false)
+			v.setVarRevealed(cardKey, false)
 			v.setVarExpanded(cardKey, false)
 		} else {
 			v.setVarExpanded(cardKey, true)
@@ -270,8 +362,8 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 		v.refreshQueuesAndVars(v.currentConfig().Bot)
 	})
 
-	currPreview := truncateConfirmPreview(currDisplay, 120)
-	defPreview := truncateConfirmPreview(defDisplay, 120)
+	currPreview := truncateConfirmPreview(formatBotVarDisplayValue(effKind, liveVal, dv.Sensitive, false), 120)
+	defPreview := truncateConfirmPreview(formatBotVarDisplayValue(effKind, dv.DefaultValue, dv.Sensitive, false), 120)
 	varScope := dv.Scope
 	varName := name
 	scopeLabel := scopeText
@@ -301,6 +393,7 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 			"Delete",
 			func() {
 				v.setVarDirty(cardKey, false)
+				v.setVarRevealed(cardKey, false)
 				v.setVarExpanded(cardKey, false)
 				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
 					cfg.Variables = slices.DeleteFunc(cfg.Variables, func(item config.BotVariableDef) bool {
@@ -317,15 +410,28 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 	})
 	rmBtn.Importance = widget.LowImportance
 
-	top := container.NewHBox(
+	topItems := []fyne.CanvasObject{
 		toggleBtn,
 		NewBadgePill(scopeText, scopeTone),
-		container.NewCenter(tokenPill),
-		layout.NewSpacer(),
-		editBtn,
-		resetBtn,
-		newPaddingBox(6, 0, 0, 0, rmBtn),
-	)
+	}
+	if dv.Sensitive {
+		topItems = append(topItems, NewBadgePill("Sensitive", badgeRose))
+	}
+	topItems = append(topItems, container.NewCenter(tokenPill), layout.NewSpacer())
+	if dv.Sensitive {
+		revealIcon := theme.VisibilityIcon()
+		if revealed {
+			revealIcon = theme.VisibilityOffIcon()
+		}
+		revealBtn := widget.NewButtonWithIcon("", revealIcon, func() {
+			v.setVarRevealed(cardKey, !revealed)
+			v.refreshQueuesAndVars(v.currentConfig().Bot)
+		})
+		revealBtn.Importance = widget.LowImportance
+		topItems = append(topItems, revealBtn)
+	}
+	topItems = append(topItems, editBtn, resetBtn, newPaddingBox(6, 0, 0, 0, rmBtn))
+	top := container.NewHBox(topItems...)
 	cardChildren := []fyne.CanvasObject{
 		top,
 		newPaddingBox(2, 2, 0, 1, varInfoRow),
@@ -375,19 +481,20 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 	curSlot := container.NewVBox()
 	defSlot := container.NewVBox()
 
-	rebuildValueSlots := func(kindKey string) {
-		curObj, curFn := buildBotVarValueEditor(kindKey, draftCur, markDirty)
+	rebuildValueSlots := func(kindKey string, sensitive bool) {
+		curObj, curFn := buildBotVarValueEditorWithOpts(kindKey, draftCur, sensitive, markDirty)
 		getCurVal = curFn
 		curSlot.Objects = []fyne.CanvasObject{curObj}
 		curSlot.Refresh()
 
-		defObj, defFn := buildBotVarValueEditor(kindKey, draftDef, markDirty)
+		defObj, defFn := buildBotVarValueEditorWithOpts(kindKey, draftDef, sensitive, markDirty)
 		getDefVal = defFn
 		defSlot.Objects = []fyne.CanvasObject{defObj}
 		defSlot.Refresh()
 	}
-	rebuildValueSlots(effKind)
+	rebuildValueSlots(effKind, dv.Sensitive)
 
+	var sensitiveChk *widget.Check
 	syncingKind := false
 	kindSel := widget.NewSelect(botOptionLabels(botVarKindOptions), func(sel string) {
 		if syncingKind {
@@ -400,11 +507,29 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 			draftDef = getDefVal()
 		}
 		nextKind := botOptionKey(botVarKindOptions, sel)
-		rebuildValueSlots(nextKind)
+		rebuildValueSlots(nextKind, sensitiveChk != nil && sensitiveChk.Checked)
 		markDirty()
 	})
 	syncingKind = true
 	kindSel.SetSelected(botOptionLabel(botVarKindOptions, effKind))
+	syncingKind = false
+
+	sensitiveChk = widget.NewCheck("Sensitive (mask value in UI & test traces)", func(checked bool) {
+		if syncingKind {
+			return
+		}
+		if getCurVal != nil {
+			draftCur = getCurVal()
+		}
+		if getDefVal != nil {
+			draftDef = getDefVal()
+		}
+		curKind := botOptionKey(botVarKindOptions, kindSel.Selected)
+		rebuildValueSlots(curKind, checked)
+		markDirty()
+	})
+	syncingKind = true
+	sensitiveChk.SetChecked(dv.Sensitive)
 	syncingKind = false
 
 	errTxt := canvas.NewText("", colorDangerRed)
@@ -414,6 +539,7 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 
 	cancelBtn := widget.NewButton("Cancel", func() {
 		v.setVarDirty(cardKey, false)
+		v.setVarRevealed(cardKey, false)
 		v.setVarExpanded(cardKey, false)
 		v.refreshQueuesAndVars(v.currentConfig().Bot)
 	})
@@ -465,6 +591,7 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 
 		errTxt.Hide()
 		v.setVarDirty(cardKey, false)
+		v.setVarRevealed(cardKey, false)
 		v.setVarExpanded(cardKey, false)
 
 		if st != nil {
@@ -478,29 +605,26 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 		needsRefactor := oldScope != newScope || oldName != newName || !strings.EqualFold(effKind, newKind)
 		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
 			updated := false
+			newDef := config.BotVariableDef{
+				Name:         newName,
+				Scope:        newScope,
+				Kind:         newKind,
+				DefaultValue: newDefVal,
+				Sensitive:    sensitiveChk.Checked,
+			}
 			for i := range cfg.Variables {
 				itemScope := "global"
 				if strings.EqualFold(cfg.Variables[i].Scope, "session") {
 					itemScope = "session"
 				}
 				if itemScope == oldScope && strings.EqualFold(strings.TrimSpace(cfg.Variables[i].Name), oldName) {
-					cfg.Variables[i] = config.BotVariableDef{
-						Name:         newName,
-						Scope:        newScope,
-						Kind:         newKind,
-						DefaultValue: newDefVal,
-					}
+					cfg.Variables[i] = newDef
 					updated = true
 					break
 				}
 			}
 			if !updated {
-				cfg.Variables = append(cfg.Variables, config.BotVariableDef{
-					Name:         newName,
-					Scope:        newScope,
-					Kind:         newKind,
-					DefaultValue: newDefVal,
-				})
+				cfg.Variables = append(cfg.Variables, newDef)
 			}
 			if needsRefactor {
 				stats = config.RefactorBotVariableUsages(cfg, oldScope, oldName, newScope, newName, newKind)
@@ -536,6 +660,7 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 	return newPaddingBox(14, 4, 0, 2, NewSubgroupBox(container.NewVBox(
 		metaRow,
 		valuesGrid,
+		sensitiveChk,
 		btnRow,
 	)))
 }
@@ -647,14 +772,15 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 		draftVal := ve.Value
 		var getVal func() string
 		valSlot := container.NewVBox()
-		rebuildSlot := func(k string) {
-			obj, fn := buildBotVarValueEditor(k, draftVal, markDirty)
+		rebuildSlot := func(k string, sensitive bool) {
+			obj, fn := buildBotVarValueEditorWithOpts(k, draftVal, sensitive, markDirty)
 			getVal = fn
 			valSlot.Objects = []fyne.CanvasObject{obj}
 			valSlot.Refresh()
 		}
-		rebuildSlot(effKind)
+		rebuildSlot(effKind, false)
 
+		var sensitiveChk *widget.Check
 		syncingKind := false
 		kindSel := widget.NewSelect(botOptionLabels(botVarKindOptions), func(sel string) {
 			if syncingKind {
@@ -663,12 +789,24 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 			if getVal != nil {
 				draftVal = getVal()
 			}
-			rebuildSlot(botOptionKey(botVarKindOptions, sel))
+			rebuildSlot(botOptionKey(botVarKindOptions, sel), sensitiveChk != nil && sensitiveChk.Checked)
 			markDirty()
 		})
 		syncingKind = true
 		kindSel.SetSelected(botOptionLabel(botVarKindOptions, effKind))
 		syncingKind = false
+
+		sensitiveChk = widget.NewCheck("Sensitive (promotes to Declared variable & masks value)", func(checked bool) {
+			if syncingKind {
+				return
+			}
+			if getVal != nil {
+				draftVal = getVal()
+			}
+			curKind := botOptionKey(botVarKindOptions, kindSel.Selected)
+			rebuildSlot(curKind, checked)
+			markDirty()
+		})
 
 		errTxt := canvas.NewText("", colorDangerRed)
 		errTxt.TextStyle = fyne.TextStyle{Bold: true}
@@ -736,9 +874,21 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 			}
 
 			var stats config.BotVarRefactorStats
-			if oldScope != newScope || key != newName || !strings.EqualFold(effKind, newKind) {
+			promoteSensitive := sensitiveChk.Checked
+			if promoteSensitive || oldScope != newScope || key != newName || !strings.EqualFold(effKind, newKind) {
 				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					stats = config.RefactorBotVariableUsages(cfg, oldScope, key, newScope, newName, newKind)
+					if promoteSensitive {
+						cfg.Variables = append(cfg.Variables, config.BotVariableDef{
+							Name:         newName,
+							Scope:        newScope,
+							Kind:         newKind,
+							DefaultValue: newVal,
+							Sensitive:    true,
+						})
+					}
+					if oldScope != newScope || key != newName || !strings.EqualFold(effKind, newKind) {
+						stats = config.RefactorBotVariableUsages(cfg, oldScope, key, newScope, newName, newKind)
+					}
 				})
 			} else {
 				v.Refresh()
@@ -748,10 +898,13 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 			if newScope == "session" {
 				newPrefix = "%session."
 			}
-			if stats.ReferencesUpdated > 0 {
+			switch {
+			case promoteSensitive:
+				v.reportStatus(fmt.Sprintf("✓ Marked %s%s%% as Sensitive.", newPrefix, newName))
+			case stats.ReferencesUpdated > 0:
 				v.reportStatus(fmt.Sprintf("✓ Saved %s%s%% (updated %d reference(s) across %d action(s)).",
 					newPrefix, newName, stats.ReferencesUpdated, stats.ActionsUpdated))
-			} else {
+			default:
 				v.reportStatus(fmt.Sprintf("✓ Saved %s%s%%.", newPrefix, newName))
 			}
 		})
@@ -765,6 +918,7 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 				newBotFieldColumn("TYPE", kindSel),
 			),
 			newBotFieldColumn("CURRENT VALUE", valSlot),
+			sensitiveChk,
 			container.NewHBox(container.NewCenter(errTxt), layout.NewSpacer(), cancelBtn, saveBtn),
 		)))
 		cardChildren = append(cardChildren, editor)
@@ -961,14 +1115,15 @@ func openEditActionVarDialog(
 	draftDef := orig.DefaultValue
 	var getDefVal func() string
 	defSlot := container.NewVBox()
-	rebuildDef := func(kindKey string) {
-		obj, fn := buildBotVarValueEditor(kindKey, draftDef, nil)
+	rebuildDef := func(kindKey string, sensitive bool) {
+		obj, fn := buildBotVarValueEditorWithOpts(kindKey, draftDef, sensitive, nil)
 		getDefVal = fn
 		defSlot.Objects = []fyne.CanvasObject{obj}
 		defSlot.Refresh()
 	}
-	rebuildDef(origKind)
+	rebuildDef(origKind, orig.Sensitive)
 
+	var sensitiveChk *widget.Check
 	syncing := false
 	kindSel := widget.NewSelect(botOptionLabels(botVarKindOptions), func(sel string) {
 		if syncing {
@@ -977,10 +1132,23 @@ func openEditActionVarDialog(
 		if getDefVal != nil {
 			draftDef = getDefVal()
 		}
-		rebuildDef(botOptionKey(botVarKindOptions, sel))
+		rebuildDef(botOptionKey(botVarKindOptions, sel), sensitiveChk != nil && sensitiveChk.Checked)
 	})
 	syncing = true
 	kindSel.SetSelected(botOptionLabel(botVarKindOptions, origKind))
+	syncing = false
+
+	sensitiveChk = widget.NewCheck("Sensitive (mask value in UI & test traces)", func(checked bool) {
+		if syncing {
+			return
+		}
+		if getDefVal != nil {
+			draftDef = getDefVal()
+		}
+		rebuildDef(botOptionKey(botVarKindOptions, kindSel.Selected), checked)
+	})
+	syncing = true
+	sensitiveChk.SetChecked(orig.Sensitive)
 	syncing = false
 
 	errTxt := canvas.NewText("", colorDangerRed)
@@ -992,6 +1160,7 @@ func openEditActionVarDialog(
 		newBotFieldColumn("VARIABLE NAME", nameEntry),
 		newBotFieldColumn("TYPE", kindSel),
 		newBotFieldColumn("DEFAULT VALUE", defSlot),
+		sensitiveChk,
 		errTxt,
 	))
 	body.SetMinSize(fyne.NewSize(460, 290))
@@ -1038,6 +1207,7 @@ func openEditActionVarDialog(
 				Scope:        "action",
 				Kind:         newKind,
 				DefaultValue: defVal,
+				Sensitive:    sensitiveChk.Checked,
 			})
 		}
 	})

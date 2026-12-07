@@ -307,19 +307,36 @@ func buildActionTestResultWidgets(res *bot.ActionRunResult, runErr error) []fyne
 			default:
 				scopeTone = badgeSlate
 			}
-			beforeDisp := formatBotVarCardValue(vc.Kind, vc.Before)
-			afterDisp := formatBotVarCardValue(vc.Kind, vc.After)
-			if vc.Deleted {
-				afterDisp = "(deleted)"
+			var beforeDisp, afterDisp string
+			if vc.Sensitive {
+				beforeDisp = "(empty)"
+				if strings.TrimSpace(vc.Before) != "" {
+					beforeDisp = bot.SensitiveValueMask
+				}
+				afterDisp = "(empty)"
+				if vc.Deleted {
+					afterDisp = "(deleted)"
+				} else if strings.TrimSpace(vc.After) != "" {
+					afterDisp = bot.SensitiveValueMask
+				}
+			} else {
+				beforeDisp = formatBotVarCardValue(vc.Kind, vc.Before)
+				afterDisp = formatBotVarCardValue(vc.Kind, vc.After)
+				if vc.Deleted {
+					afterDisp = "(deleted)"
+				}
 			}
 			diffLbl := widget.NewLabel(fmt.Sprintf("%s  →  %s", beforeDisp, afterDisp))
 			diffLbl.Wrapping = fyne.TextWrapWord
 
-			top := container.NewHBox(
+			topItems := []fyne.CanvasObject{
 				NewBadgePill(cleanBotScopeLabel(vc.Scope), scopeTone),
-				container.NewCenter(newBotVarTokenPill(vc.Key)),
-				layout.NewSpacer(),
-			)
+			}
+			if vc.Sensitive {
+				topItems = append(topItems, NewBadgePill("Sensitive", badgeRose))
+			}
+			topItems = append(topItems, container.NewCenter(newBotVarTokenPill(vc.Key)), layout.NewSpacer())
+			top := container.NewHBox(topItems...)
 			out = append(out, NewCompactRowCard(container.NewVBox(top, container.NewThemeOverride(diffLbl, &subtleTextTheme{}))))
 		}
 	}

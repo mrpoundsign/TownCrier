@@ -298,3 +298,40 @@ func TestNormalizeCommentColor(t *testing.T) {
 		require.Equal(t, tc.want, NormalizeCommentColor(tc.in), "input=%q", tc.in)
 	}
 }
+
+func TestSensitiveVariableHelpersAndClone(t *testing.T) {
+	t.Parallel()
+	cfg := BotAutomationConfig{
+		Variables: []BotVariableDef{
+			{Name: "apiKey", Scope: "global", Kind: "string", DefaultValue: "sec-1", Sensitive: true},
+			{Name: "sessTok", Scope: "session", Kind: "string", DefaultValue: "tok-2", Sensitive: true},
+			{Name: "publicVar", Scope: "global", Kind: "string", DefaultValue: "hello", Sensitive: false},
+		},
+		Actions: []BotActionDef{
+			{
+				ID:   "act-1",
+				Name: "Act",
+				Variables: []BotVariableDef{
+					{Name: "localSec", Scope: "action", Kind: "string", DefaultValue: "loc", Sensitive: true},
+					{Name: "localPub", Scope: "action", Kind: "string", DefaultValue: "pub", Sensitive: false},
+				},
+			},
+		},
+	}
+
+	require.True(t, cfg.IsVariableSensitive("global", "apiKey"))
+	require.True(t, cfg.IsVariableSensitive("global_persistent", "APIKEY"))
+	require.True(t, cfg.IsVariableSensitive("session", "sesstok"))
+	require.True(t, cfg.IsVariableSensitive("global_ephemeral", "sessTok"))
+	require.False(t, cfg.IsVariableSensitive("global", "publicVar"))
+	require.False(t, cfg.IsVariableSensitive("user_persistent", "apiKey"))
+
+	require.True(t, cfg.Actions[0].IsActionVariableSensitive("LOCALSEC"))
+	require.False(t, cfg.Actions[0].IsActionVariableSensitive("localPub"))
+	require.False(t, cfg.Actions[0].IsActionVariableSensitive("missing"))
+
+	cloned := cloneBotAutomationConfig(cfg)
+	cloned.Variables[0].Sensitive = false
+	require.True(t, cfg.Variables[0].Sensitive)
+	require.True(t, cloned.Actions[0].Variables[0].Sensitive)
+}

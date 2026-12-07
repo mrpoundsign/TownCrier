@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Sensitive Bot Variables with Show/Hide Masking & Trace Redaction (`pkg/config`, `internal/bot`, `internal/ui`)**:
+  - Added `BotVariableDef.Sensitive` (`sensitive`) for Global, Session, and Per-Action variables, plus runtime variable card promotion directly to a declared Sensitive variable.
+  - Masked sensitive values (`••••••••`) by default across variable cards, confirmation prompts, Action `Action Vars:` summaries, `Set Variable` step summaries, `Test Run Results` (`VarChanges`, step traces, and `FinalActionVars`), and editing controls, with per-field Show/Hide eye toggles (`VisibilityIcon` / `VisibilityOffIcon`).
 - **First-Class Bot Comment Styling, Highlight Colors & Zero-Overhead Literal Execution (`pkg/config`, `internal/bot`, `internal/compat/streamerbot`, `internal/ui`)**:
   - Added `CommentColor` (`comment_color` + `config.NormalizeCommentColor` supporting `#RGB`, `#RRGGBB`, and `#AARRGGBB`) on Comment sub-actions, mapped automatically from Streamer.bot `type: 1009` `"color"` highlights and editable via a color swatch picker + clear action inside the Comment step dialog (hidden when `Log Message` mode is active).
   - Rendered plain Comments in Bot step lists as italicized `// ...` note cards with a left accent bar and soft highlight tint (`buildCommentStepRow`) while preserving drag-and-drop, arrow reordering, edit, and delete controls.

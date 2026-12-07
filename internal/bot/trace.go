@@ -9,6 +9,9 @@ import (
 type StepStatus string
 
 const (
+	// SensitiveValueMask redacts sensitive variable values in test traces and logs.
+	SensitiveValueMask = "••••••••"
+
 	StepStatusOK      StepStatus = "ok"
 	StepStatusSkipped StepStatus = "skipped"
 	StepStatusWarning StepStatus = "warning"
@@ -30,12 +33,23 @@ type StepTrace struct {
 
 // VarChange records a variable created, updated, or deleted during a traced test run.
 type VarChange struct {
-	Scope   string `json:"scope"`
-	Key     string `json:"key"`
-	Kind    string `json:"kind"`
-	Before  string `json:"before"`
-	After   string `json:"after"`
-	Deleted bool   `json:"deleted,omitempty"`
+	Scope     string `json:"scope"`
+	Key       string `json:"key"`
+	Kind      string `json:"kind"`
+	Before    string `json:"before"`
+	After     string `json:"after"`
+	Deleted   bool   `json:"deleted,omitempty"`
+	Sensitive bool   `json:"sensitive,omitempty"`
+}
+
+func maskSensitiveValue(val string, sensitive bool) string {
+	if !sensitive {
+		return val
+	}
+	if strings.TrimSpace(val) == "" {
+		return ""
+	}
+	return SensitiveValueMask
 }
 
 // ActionRunResult captures the full step-by-step execution trace and variable mutations of a test run.
@@ -74,17 +88,24 @@ func (st *execState) recordStep(kind, summary, detail string, status StepStatus,
 	})
 }
 
-func (st *execState) recordVarChange(scope, key, kind, before, after string, deleted bool) {
+func (st *execState) recordVarChange(scope, key, kind, before, after string, deleted, sensitive bool) {
 	if !st.traceEnabled() {
 		return
 	}
+	if sensitive {
+		before = maskSensitiveValue(before, true)
+		if !deleted {
+			after = maskSensitiveValue(after, true)
+		}
+	}
 	st.trace.VarChanges = append(st.trace.VarChanges, VarChange{
-		Scope:   scope,
-		Key:     key,
-		Kind:    kind,
-		Before:  before,
-		After:   after,
-		Deleted: deleted,
+		Scope:     scope,
+		Key:       key,
+		Kind:      kind,
+		Before:    before,
+		After:     after,
+		Deleted:   deleted,
+		Sensitive: sensitive,
 	})
 }
 

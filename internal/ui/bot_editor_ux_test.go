@@ -7,10 +7,12 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/stretchr/testify/require"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
@@ -586,4 +588,115 @@ func TestCommentStepRowStylingAndLogDistinction(t *testing.T) {
 		})
 		require.Contains(t, gotTexts, tc.want)
 	}
+}
+
+func TestSensitiveVariableUIRevealSummaryEditorAndPromotion(t *testing.T) {
+	require.Equal(t, "(empty)", formatBotVarDisplayValue("string", "", true, false))
+	require.Equal(t, "(empty)", formatBotVarDisplayValue("list", "[]", true, false))
+	require.Equal(t, maskedSecretDisplay, formatBotVarDisplayValue("string", "secret-val", true, false))
+	require.Equal(t, `"secret-val"`, formatBotVarDisplayValue("string", "secret-val", true, true))
+
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+	win := fyneApp.NewWindow("Sensitive Vars Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "apiKey", Scope: "global", Kind: "string", DefaultValue: "def-secret", Sensitive: true},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-1",
+			Name:    "Use Key",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "sa-1", Kind: "set_var", Enabled: true, Scope: "global_persistent", Key: "apiKey", Value: "live-secret-999"},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+	st := sess.BotEngine().Store()
+	require.NoError(t, st.SetGlobalVar("apiKey", "string", "live-secret-999", false))
+	require.NoError(t, st.SetGlobalVar("rtSecret", "string", "runtime-tok", false))
+
+	view := NewBotTabView(win, sess, nil)
+	view.selectedActionID = "act-1"
+
+	// 1. Sub-action summary masks sensitive variable value.
+	sum := view.summarizeSubAction(sess.Config().Bot, cfg.Bot.Actions[0].SubActions[0])
+	require.NotContains(t, sum, "live-secret-999")
+	require.Contains(t, sum, maskedSecretDisplay)
+
+	// 2. Declared variable card masks by default, reveals when eye icon tapped, and re-hides on second tap.
+	cardHidden := view.buildDeclaredVarCard(sess.Config().Bot, cfg.Bot.Variables[0], st)
+	var hiddenTexts []string
+	var eyeBtn *widget.Button
+	findWidgetsInTree(cardHidden, func(o fyne.CanvasObject) {
+		if l, ok := o.(*widget.Label); ok {
+			hiddenTexts = append(hiddenTexts, l.Text)
+		}
+		if b, ok := o.(*widget.Button); ok && b.Icon == theme.VisibilityIcon() {
+			eyeBtn = b
+		}
+	})
+	joinedHidden := strings.Join(hiddenTexts, " ")
+	require.NotContains(t, joinedHidden, "live-secret-999")
+	require.NotContains(t, joinedHidden, "def-secret")
+	require.Contains(t, joinedHidden, maskedSecretDisplay)
+	require.NotNil(t, eyeBtn)
+
+	test.Tap(eyeBtn)
+	cardShown := view.buildDeclaredVarCard(sess.Config().Bot, cfg.Bot.Variables[0], st)
+	var shownTexts []string
+	var hideBtn *widget.Button
+	findWidgetsInTree(cardShown, func(o fyne.CanvasObject) {
+		if l, ok := o.(*widget.Label); ok {
+			shownTexts = append(shownTexts, l.Text)
+		}
+		if b, ok := o.(*widget.Button); ok && b.Icon == theme.VisibilityOffIcon() {
+			hideBtn = b
+		}
+	})
+	joinedShown := strings.Join(shownTexts, " ")
+	require.Contains(t, joinedShown, "live-secret-999")
+	require.Contains(t, joinedShown, "def-secret")
+	require.NotNil(t, hideBtn)
+
+	test.Tap(hideBtn)
+	require.False(t, view.isVarRevealed(varCardKey("global", "apiKey")))
+
+	// 3. set_var editor masks Password field for sensitive targets and toggles via eye button.
+	ed := newBotSetVarEditor(win, cfg.Bot, &cfg.Bot.Actions[0], cfg.Bot.Actions[0].SubActions[0], BotTemplateVars(), nil)
+	require.True(t, ed.valEntry.Password)
+	require.True(t, ed.defaultValEntry.Password)
+	test.Tap(ed.valToggleBtn)
+	require.False(t, ed.valEntry.Password)
+	test.Tap(ed.valToggleBtn)
+	require.True(t, ed.valEntry.Password)
+
+	// 4. Runtime variable inline editor allows promoting runtime variable to Declared Sensitive.
+	rtKey := runtimeVarCardKey(false, "rtSecret")
+	view.setVarExpanded(rtKey, true)
+	rtCard := view.buildRuntimeVarCard(bot.VarEntry{Key: "rtSecret", Kind: "string", Value: "runtime-tok"}, false, st)
+	var sensChk *widget.Check
+	var saveBtn *widget.Button
+	findWidgetsInTree(rtCard, func(o fyne.CanvasObject) {
+		if c, ok := o.(*widget.Check); ok && strings.Contains(c.Text, "Sensitive") {
+			sensChk = c
+		}
+		if b, ok := o.(*widget.Button); ok && b.Text == "Save Changes" {
+			saveBtn = b
+		}
+	})
+	require.NotNil(t, sensChk)
+	require.NotNil(t, saveBtn)
+	sensChk.SetChecked(true)
+	test.Tap(saveBtn)
+	require.True(t, sess.Config().Bot.IsVariableSensitive("global", "rtSecret"))
 }

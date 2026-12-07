@@ -54,6 +54,7 @@ type BotVariableDef struct {
 	Scope        string `json:"scope,omitempty"` // "global" (persists across restarts), "session" (resets on stream session start), "action" (per-run local)
 	Kind         string `json:"kind,omitempty"`  // "string", "int", "float", "bool"
 	DefaultValue string `json:"default_value,omitempty"`
+	Sensitive    bool   `json:"sensitive,omitempty"`
 }
 
 // BotCommandDef defines a chat command trigger (e.g., !so, !lurk, !hug) and its permissions/cooldowns.
@@ -623,6 +624,7 @@ func normalizeBotVariables(vars []BotVariableDef, actionOnly bool) []BotVariable
 			Scope:        normalizeBotVarScope(v.Scope, actionOnly),
 			Kind:         normKind,
 			DefaultValue: defVal,
+			Sensitive:    v.Sensitive,
 		}
 		dedupeKey := norm.Scope + "\x00" + strings.ToLower(norm.Name)
 		if idx, dup := seen[dedupeKey]; dup {
@@ -748,6 +750,47 @@ func cloneBotAutomationConfig(b BotAutomationConfig) BotAutomationConfig {
 		}
 	}
 	return out
+}
+
+// IsActionVariableSensitive reports whether a declared per-action variable is marked sensitive.
+func (a BotActionDef) IsActionVariableSensitive(key string) bool {
+	target := strings.TrimSpace(key)
+	if target == "" {
+		return false
+	}
+	for _, v := range a.Variables {
+		if strings.EqualFold(strings.TrimSpace(v.Name), target) {
+			return v.Sensitive
+		}
+	}
+	return false
+}
+
+// IsVariableSensitive reports whether a declared Global or Session variable is marked sensitive.
+func (b BotAutomationConfig) IsVariableSensitive(scope, key string) bool {
+	targetKey := strings.TrimSpace(key)
+	if targetKey == "" {
+		return false
+	}
+	var targetScope string
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "global_ephemeral", "session":
+		targetScope = "session"
+	case "", "global", "global_persistent":
+		targetScope = "global"
+	default:
+		return false
+	}
+	for _, v := range b.Variables {
+		vScope := "global"
+		if strings.EqualFold(strings.TrimSpace(v.Scope), "session") {
+			vScope = "session"
+		}
+		if vScope == targetScope && strings.EqualFold(strings.TrimSpace(v.Name), targetKey) {
+			return v.Sensitive
+		}
+	}
+	return false
 }
 
 // HasEnabledVoiceCommands reports whether Bot Automation and at least one Whisper voice command are enabled.

@@ -355,3 +355,69 @@ func TestOBSToggleStreamModes(t *testing.T) {
 	defer reqMu.Unlock()
 	require.Equal(t, []string{"StartStream", "StopStream", "ToggleStream"}, reqTypes)
 }
+
+func TestSensitiveVariableTraceMaskingAndLiveInterpolation(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "apiKey", Scope: "global", Kind: "string", DefaultValue: "init-key", Sensitive: true},
+		{Name: "sessToken", Scope: "session", Kind: "string", DefaultValue: "init-tok", Sensitive: true},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-sec",
+			Name:    "Sensitive Flow",
+			Enabled: true,
+			Variables: []config.BotVariableDef{
+				{Name: "localSec", Scope: "action", Kind: "string", DefaultValue: "loc-init", Sensitive: true},
+			},
+			SubActions: []config.BotSubActionDef{
+				{ID: "s1", Kind: "set_var", Enabled: true, Scope: "global_persistent", Key: "apiKey", Value: "super-secret-123"},
+				{ID: "s2", Kind: "set_var", Enabled: true, Scope: "session", Key: "sessToken", Value: "sess-secret-456"},
+				{ID: "s3", Kind: "set_var", Enabled: true, Scope: "action", Key: "localSec", Value: "local-secret-789"},
+				{ID: "s4", Kind: "set_var", Enabled: true, Scope: "arg", Key: "combined", Value: "%global.apiKey%|%session.sessToken%|%action.localSec%"},
+			},
+		},
+	}
+
+	require.NoError(t, st.SetGlobalVar("apiKey", "string", "old-key", false))
+
+	eng := NewEngine(st, HostBridge{GetConfig: func() *config.Config { return cfg }})
+	defer func() { _ = eng.Close() }()
+
+	res, err := eng.TestActionByID(context.Background(), "act-sec", nil)
+	require.NoError(t, err)
+	require.Equal(t, "completed", res.Status)
+
+	// Runtime interpolation sees real values, while stored DB keeps real secrets.
+	require.Equal(t, "super-secret-123|sess-secret-456|local-secret-789", res.FinalArgs["combined"])
+	gv, ok := st.GetGlobalVar("apiKey", false)
+	require.True(t, ok)
+	require.Equal(t, "super-secret-123", gv.Value)
+
+	// FinalActionVars and VarChanges mask sensitive values while preserving empty as empty.
+	require.Equal(t, SensitiveValueMask, res.FinalActionVars["localSec"])
+	require.Len(t, res.VarChanges, 4)
+	for _, vc := range res.VarChanges[:3] {
+		require.True(t, vc.Sensitive)
+		require.Equal(t, SensitiveValueMask, vc.After)
+		require.NotContains(t, vc.After, "secret")
+	}
+	require.False(t, res.VarChanges[3].Sensitive)
+	require.Equal(t, SensitiveValueMask, res.VarChanges[0].Before)
+	require.Equal(t, "", res.VarChanges[1].Before)
+	require.Equal(t, SensitiveValueMask, res.VarChanges[2].Before)
+
+	// Trace step details for sensitive set_var steps must not leak secret values.
+	for _, step := range res.Steps[:3] {
+		require.Contains(t, step.Detail, SensitiveValueMask)
+		require.NotContains(t, step.Detail, "super-secret-123")
+		require.NotContains(t, step.Detail, "sess-secret-456")
+		require.NotContains(t, step.Detail, "local-secret-789")
+	}
+}
