@@ -175,6 +175,7 @@
   - Moved the solo Voice Subtitles overlay (`/overlay/subtitles`) into **Core Overlays → Individual Browser Sources** alongside `/overlay/tts` and `/overlay/chat` (matching their compact Copy/Customize Style row layout), and converted the remaining section into an auto-hiding **Plugin Overlays** section that hides when no plugin overlay routes are registered.
 
 ### Fixed
+- Fixed a YouTube connector race (`pkg/platform/youtube`) where chat workers could deliver events before `StatusConnected` was published, causing `CheckLiveTarget` to return `false` for active private OAuth streams.
 - Fixed Streamer.bot command, variable, and template parity issues discovered against PhaiTing `.sb` workflows (`internal/bot`, `internal/compat/streamerbot`):
   - Translated `.NET` named capture groups (`(?<name>...)`) in regex chat commands and exported `%match[N]%` plus named capture variables into command action args (`matchCommandPattern` / `OnEvent`).
   - Stripped Twitch reply `@replyUser ` mention prefixes before matching chat commands while preserving the full raw `%message%`.
