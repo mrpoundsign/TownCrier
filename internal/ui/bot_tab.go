@@ -2161,6 +2161,9 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		}
 		return base + " (" + strings.Join(parts, "; ") + ")"
 	case "delay":
+		if expr := strings.TrimSpace(sa.DelayExpr); expr != "" {
+			return fmt.Sprintf("Wait %s ms", expr)
+		}
 		return fmt.Sprintf("Wait %d ms", sa.DelayMs)
 	case "http_request":
 		return fmt.Sprintf("HTTP %s %s", sa.Method, sa.URL)
@@ -2208,6 +2211,16 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 				return fmt.Sprintf("OBS: Switch Scene (%s) • %s", botOptionLabel(botOBSSceneTargetOptions, m), strings.TrimSpace(sa.OBSScene))
 			}
 			return "OBS: Switch Scene • " + strings.TrimSpace(sa.OBSScene)
+		}
+		if strings.EqualFold(sa.OBSOperation, "toggle_stream") {
+			switch strings.ToLower(strings.TrimSpace(sa.OBSMode)) {
+			case "start":
+				return "OBS: Start Streaming"
+			case "stop":
+				return "OBS: Stop Streaming"
+			default:
+				return "OBS: Toggle Streaming"
+			}
 		}
 		if strings.EqualFold(sa.OBSOperation, "set_mute") {
 			verb := "Toggle Mute"
@@ -2321,6 +2334,22 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 			return fmt.Sprintf("Bot Control: %s • %s", opLbl, t)
 		}
 		return "Bot Control: " + opLbl
+	case "while":
+		opLbl := botOptionLabel(botConditionOperatorOptions, sa.Operator)
+		return fmt.Sprintf("While %q %s %q (%d step(s))", sa.LHS, opLbl, sa.RHS, len(sa.SubActions))
+	case "notification":
+		title := strings.TrimSpace(sa.Title)
+		msg := strings.TrimSpace(sa.Text)
+		if title != "" && msg != "" {
+			return fmt.Sprintf("Notification: %s — %s", title, msg)
+		}
+		if title != "" {
+			return "Notification: " + title
+		}
+		if msg != "" {
+			return "Notification: " + msg
+		}
+		return "OS Desktop Notification"
 	case "random_group":
 		return fmt.Sprintf("Random Group (%d step(s))", len(sa.SubActions))
 	case "comment":
@@ -2656,6 +2685,10 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	textEntry.SetMinRowsVisible(2)
 	textEntry.SetText(cur.Text)
 
+	notifTitleEntry := widget.NewEntry()
+	notifTitleEntry.SetPlaceHolder("TownCrier")
+	notifTitleEntry.SetText(cur.Title)
+
 	fullCfg := v.currentConfig()
 	var cfgVal config.Config
 	if fullCfg != nil {
@@ -2959,7 +2992,12 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	}
 
 	delayEntry := widget.NewEntry()
-	delayEntry.SetText(strconv.Itoa(cur.DelayMs))
+	delayEntry.SetPlaceHolder("Milliseconds (e.g. 500) or %var% / $math(...)$")
+	if strings.TrimSpace(cur.DelayExpr) != "" {
+		delayEntry.SetText(cur.DelayExpr)
+	} else {
+		delayEntry.SetText(strconv.Itoa(cur.DelayMs))
+	}
 
 	httpMethodSelect := widget.NewSelect([]string{"GET", "POST", "PUT", "PATCH"}, nil)
 	if cur.Method != "" {
@@ -3290,7 +3328,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 				widget.NewFormItem("Delta", deltaEntry),
 			)
 		case "delay":
-			items = append(items, widget.NewFormItem("Delay (ms)", delayEntry))
+			items = append(items, widget.NewFormItem("Delay (ms)", withBotVarHelpVars(v.window, "Delay (ms)", delayEntry, botVars, v.onStatus)))
 		case "http_request":
 			items = append(items,
 				widget.NewFormItem("Method", httpMethodSelect),
@@ -3352,6 +3390,18 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			detailsBox.Objects = []fyne.CanvasObject{condEditor.CanvasObject()}
 			detailsBox.Refresh()
 			return
+		case "while":
+			whileHint := widget.NewLabel(fmt.Sprintf("Repeats %d nested step(s) while condition is true (capped at 1000 iterations).", len(cur.SubActions)))
+			whileHint.TextStyle = fyne.TextStyle{Italic: true}
+			whileHint.Wrapping = fyne.TextWrapWord
+			detailsBox.Objects = []fyne.CanvasObject{container.NewVBox(condEditor.CanvasObject(), whileHint)}
+			detailsBox.Refresh()
+			return
+		case "notification":
+			items = append(items,
+				widget.NewFormItem("Title", withBotVarHelpVars(v.window, "Notification Title", notifTitleEntry, botVars, v.onStatus)),
+				widget.NewFormItem("Message", withBotVarHelpVars(v.window, "Notification Message", textEntry, botVars, v.onStatus)),
+			)
 		case "file_io":
 			items = append(items,
 				widget.NewFormItem("File Operation", fileOpSelect),
@@ -3479,6 +3529,11 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			cur.AudioOutputID = ""
 			cur.SoundPreset = ""
 			cur.SoundVolume = 0
+		case "while":
+			condEditor.ApplyTo(&cur)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		default:
 			cur.Text = textEntry.Text
 			cur.AudioOutputID = ""
@@ -3541,7 +3596,24 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		cur.RegexPattern = ""
 		cur.RegexOutput = ""
 		cur.Delta, _ = strconv.ParseFloat(strings.TrimSpace(deltaEntry.Text), 64)
-		cur.DelayMs, _ = strconv.Atoi(strings.TrimSpace(delayEntry.Text))
+		if cur.Kind == "delay" {
+			rawDelay := strings.TrimSpace(delayEntry.Text)
+			if n, err := strconv.Atoi(rawDelay); err == nil {
+				cur.DelayMs = max(0, n)
+				cur.DelayExpr = ""
+			} else {
+				cur.DelayMs = 0
+				cur.DelayExpr = rawDelay
+			}
+		} else {
+			cur.DelayMs, _ = strconv.Atoi(strings.TrimSpace(delayEntry.Text))
+			cur.DelayExpr = ""
+		}
+		if cur.Kind == "notification" {
+			cur.Title = strings.TrimSpace(notifTitleEntry.Text)
+		} else {
+			cur.Title = ""
+		}
 		cur.Method = httpMethodSelect.Selected
 		cur.URL = strings.TrimSpace(httpURLEntry.Text)
 		cur.Body = httpBodyEntry.Text
@@ -3587,10 +3659,10 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			cur.ChannelCategory = ""
 			cur.ChannelTags = nil
 		}
-		if cur.Kind != "if_else" && cur.Kind != "set_var" {
+		if cur.Kind != "if_else" && cur.Kind != "while" && cur.Kind != "set_var" {
 			cur.CaseInsensitive = nil
 		}
-		if cur.Kind != "if_else" {
+		if cur.Kind != "if_else" && cur.Kind != "while" {
 			cur.LHS = ""
 			cur.Operator = ""
 			cur.RHS = ""
@@ -5014,6 +5086,7 @@ type botSetVarEditor struct {
 	varKindSelect      *widget.Select
 	modeSelect         *widget.Select
 	valEntry           *widget.Entry
+	defaultValEntry    *widget.Entry
 	regexPatternEntry  *widget.Entry
 	regexOutputEntry   *widget.Entry
 	caseInsensitiveChk *widget.Check
@@ -5095,6 +5168,10 @@ func newBotSetVarEditor(
 	ed.valEntry = widget.NewEntry()
 	ed.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
 	ed.valEntry.SetText(cur.Value)
+
+	ed.defaultValEntry = widget.NewEntry()
+	ed.defaultValEntry.SetPlaceHolder("Optional fallback when value is empty")
+	ed.defaultValEntry.SetText(cur.DefaultValue)
 
 	ed.regexPatternEntry = widget.NewEntry()
 	ed.regexPatternEntry.SetPlaceHolder("e.g. ^@?([A-Za-z0-9_]+)$")
@@ -5321,6 +5398,7 @@ func (e *botSetVarEditor) rebuild() {
 		}
 		items = append(items,
 			widget.NewFormItem("Value", withBotVarHelpVars(e.win, "Variable Value", e.valEntry, e.botVars, e.onStatus)),
+			widget.NewFormItem("Default Value", withBotVarHelpVars(e.win, "Default Value", e.defaultValEntry, e.botVars, e.onStatus)),
 		)
 	}
 
@@ -5346,6 +5424,7 @@ func (e *botSetVarEditor) ApplyTo(dst *config.BotSubActionDef) {
 	switch mode {
 	case "regex_extract", "regex_replace":
 		dst.Value = e.valEntry.Text
+		dst.DefaultValue = ""
 		dst.ValueMode = mode
 		dst.RegexPattern = strings.TrimSpace(e.regexPatternEntry.Text)
 		dst.RegexOutput = e.regexOutputEntry.Text
@@ -5353,6 +5432,7 @@ func (e *botSetVarEditor) ApplyTo(dst *config.BotSubActionDef) {
 		dst.CaseInsensitive = &ci
 	case "list_add_unique", "list_remove":
 		dst.Value = e.valEntry.Text
+		dst.DefaultValue = ""
 		dst.ValueMode = mode
 		dst.RegexPattern = ""
 		dst.RegexOutput = ""
@@ -5360,18 +5440,21 @@ func (e *botSetVarEditor) ApplyTo(dst *config.BotSubActionDef) {
 		dst.CaseInsensitive = &ci
 	case "list_append":
 		dst.Value = e.valEntry.Text
+		dst.DefaultValue = ""
 		dst.ValueMode = mode
 		dst.RegexPattern = ""
 		dst.RegexOutput = ""
 		dst.CaseInsensitive = nil
 	case "list_clear":
 		dst.Value = ""
+		dst.DefaultValue = ""
 		dst.ValueMode = mode
 		dst.RegexPattern = ""
 		dst.RegexOutput = ""
 		dst.CaseInsensitive = nil
 	default:
 		dst.Value = e.valEntry.Text
+		dst.DefaultValue = e.defaultValEntry.Text
 		dst.ValueMode = ""
 		dst.RegexPattern = ""
 		dst.RegexOutput = ""

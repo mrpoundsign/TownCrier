@@ -155,6 +155,11 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		lastNormalH:      winH,
 		initialMaximized: cfg.WindowMaximized,
 	}
+	if session != nil && fyneApp != nil {
+		session.SetNotificationHandler(func(title, body string) {
+			fyneApp.SendNotification(fyne.NewNotification(title, body))
+		})
+	}
 
 	mw.initStatusBar()
 	log.Println("[MainWindow] Initializing views...")

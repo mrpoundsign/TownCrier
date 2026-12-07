@@ -596,12 +596,14 @@ func (c *Connector) handlePrivateMessage(msg twitch.PrivateMessage) {
 
 	var isReply bool
 	var replyToUser string
+	var replyToText string
 	if msg.Reply != nil && (msg.Reply.ParentMsgID != "" || msg.Reply.ParentUserLogin != "" || msg.Reply.ParentDisplayName != "") {
 		isReply = true
 		replyToUser = strings.TrimSpace(msg.Reply.ParentUserLogin)
 		if replyToUser == "" {
 			replyToUser = strings.TrimSpace(msg.Reply.ParentDisplayName)
 		}
+		replyToText = strings.TrimSpace(msg.Reply.ParentMsgBody)
 	}
 
 	ev := &chat.Event{
@@ -618,6 +620,7 @@ func (c *Connector) handlePrivateMessage(msg twitch.PrivateMessage) {
 		IsBotSignal: hasTwitchBotBadge(msg.User.Badges),
 		IsReply:     isReply,
 		ReplyToUser: replyToUser,
+		ReplyToText: replyToText,
 		Mentions:    chat.ExtractMentions(msg.Message),
 		Text:        msg.Message,
 		EmoteSpans:  emotes,

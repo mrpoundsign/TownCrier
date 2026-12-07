@@ -161,9 +161,10 @@ type BotActionDef struct {
 //   - "moderate": platform, operation ("delete"|"timeout"|"ban"|"unban"), target, duration_seconds, reason
 //   - "set_var": scope ("global_persistent"|"global_ephemeral"|"user_persistent"), key, var_kind, value, delete
 //   - "inc_var": scope, key, delta
-//   - "if_else": lhs, operator ("eq"|"neq"|"contains"|"gt"|"gte"|"lt"|"lte"|"empty"|"not_empty"), rhs, then_sub_actions, else_sub_actions
+//   - "if_else": lhs, operator ("eq"|"neq"|"contains"|"regex"|"not_regex"|"list_contains"|"list_not_contains"|"gt"|"gte"|"lt"|"lte"|"empty"|"not_empty"), rhs, then_sub_actions, else_sub_actions
+//   - "while": lhs, operator, rhs, case_insensitive, sub_actions
 //   - "break": (halts current action chain)
-//   - "delay": delay_ms
+//   - "delay": delay_ms, delay_expr
 //   - "http_request": method, url, body, headers, save_var
 //   - "run_action": target_action_id
 //   - "foreach": list_source, target_action_id, item_var, delay_ms, stop_on_break
@@ -173,17 +174,19 @@ type BotActionDef struct {
 //   - "voice_subtitles": operation ("pause"|"resume"|"toggle"|"clear")
 //   - "plugin_action": plugin_uuid, plugin_action_id, params
 //   - "redemption_status": platform, redemption_status ("FULFILLED"|"CANCELED"), reward_id, redemption_id
-//   - "file_io": operation ("read_random_line"|"read_line"|"read_lines"|"write_line"|"append_line"), file_path, value, text, save_var
+//   - "file_io": operation ("read_random_line"|"read_line"|"read_lines"|"write_line"|"append_line"|"file_exists"|"folder_exists"), file_path, value, text, save_var
 //   - "bot_control": operation ("set_action_enabled"|"set_command_enabled"|"set_timer_enabled"|"set_action_group_enabled"|"add_user_to_group"|"remove_user_from_group"|"clear_group"|"pause_queue"|"resume_queue"|"pause_all_queues"|"resume_all_queues"), target, mode, platform, key
 //   - "random_group": sub_actions (child sub-actions with optional weight)
 //   - "deck_visual": target_action_id, deck_visual (title, subtitle, color, background_color, icon, state, reset)
 //   - "comment": operation (""|"log"), text
+//   - "notification": title, text
 type BotSubActionDef struct {
 	ID      string `json:"id"`
 	Kind    string `json:"kind"`
 	Enabled bool   `json:"enabled"`
 
 	// Shared / Speech / Chat
+	Title             string   `json:"title,omitempty"`
 	Text              string   `json:"text,omitempty"`
 	VoiceID           string   `json:"voice_id,omitempty"`
 	Speed             float32  `json:"speed,omitempty"`
@@ -216,6 +219,7 @@ type BotSubActionDef struct {
 	Key          string  `json:"key,omitempty"`
 	VarKind      string  `json:"var_kind,omitempty"`
 	Value        string  `json:"value,omitempty"`
+	DefaultValue string  `json:"default_value,omitempty"`
 	ValueMode    string  `json:"value_mode,omitempty"`    // "", "direct", "regex_extract", "regex_replace"
 	RegexPattern string  `json:"regex_pattern,omitempty"` // Go RE2 pattern for regex_extract / regex_replace
 	RegexOutput  string  `json:"regex_output,omitempty"`  // output/replacement template ($1, ${name}, or literal)
@@ -232,6 +236,7 @@ type BotSubActionDef struct {
 	SubActions      []BotSubActionDef `json:"sub_actions,omitempty"`
 	Weight          float64           `json:"weight,omitempty"`
 	DelayMs         int               `json:"delay_ms,omitempty"`
+	DelayExpr       string            `json:"delay_expr,omitempty"`
 	TargetActionID  string            `json:"target_action_id,omitempty"`
 	ListSource      string            `json:"list_source,omitempty"`
 	ItemVar         string            `json:"item_var,omitempty"`

@@ -22,6 +22,7 @@ func TestEvalMathExpressions(t *testing.T) {
 		{name: "negative_40", in: "-40°C is $math(round(-40*1.8+32,1))$°F", want: "-40°C is -40°F"},
 		{name: "floor_ceil_abs_sqrt", in: "$math(floor(3.9))$ $math(ceil(3.1))$ $math(abs(-7))$ $math(sqrt(16))$", want: "3 4 7 4"},
 		{name: "min_max_pow_mod", in: "$math(min(5,2,9))$ $math(max(1,8,3))$ $math(pow(2,5))$ $math(2^3)$ $math(10%3)$", want: "2 8 32 8 1"},
+		{name: "hash_modulo_alias", in: "$math(125 # 60)$ $math(10#3)$", want: "5 1"},
 		{name: "case_insensitive_tag", in: "$MATH(1 + 2)$", want: "3"},
 		{name: "div_zero_preserved", in: "$math(10/0)$", want: "$math(10/0)$"},
 		{name: "empty_operand_preserved", in: "$math(round((*1.8)+32,1))$", want: "$math(round((*1.8)+32,1))$"},

@@ -25,6 +25,7 @@ const (
 	maxActionDepth       = 8
 	maxForEachIterations = 250
 	maxRepeatIterations  = 250
+	maxWhileIterations   = 1000
 )
 
 type execState struct {
@@ -490,7 +491,10 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 	case "if_else":
 		lhs := e.interpolate(sa.LHS, st)
 		rhs := e.interpolate(sa.RHS, st)
-		matched := evalCondition(lhs, sa.Operator, rhs, sa.IsCaseInsensitive())
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		matched := evalConditionWithCaptures(lhs, sa.Operator, rhs, sa.IsCaseInsensitive(), st.args)
 		branch := sa.ElseSubActions
 		branchLabel := "Else"
 		if matched {
@@ -521,22 +525,32 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			e.executeSubAction(ctx, cfg, child, st)
 		}
 
+	case "while":
+		e.execWhileSubAction(ctx, cfg, sa, st, stepStart)
+
 	case "break":
 		st.broken = true
 		st.recordStep(kind, "Stop Action (Break)", "Halted remaining steps", StepStatusBreak, time.Since(stepStart))
 
 	case "delay":
-		if sa.DelayMs > 0 {
-			timer := time.NewTimer(time.Duration(sa.DelayMs) * time.Millisecond)
+		ms := sa.DelayMs
+		if expr := strings.TrimSpace(sa.DelayExpr); expr != "" {
+			raw := strings.TrimSpace(e.interpolate(expr, st))
+			if f, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				ms = max(int(math.Round(f)), 0)
+			}
+		}
+		if ms > 0 {
+			timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				st.recordStep(kind, "Wait / Delay", fmt.Sprintf("Canceled during %d ms delay", sa.DelayMs), StepStatusWarning, time.Since(stepStart))
+				st.recordStep(kind, "Wait / Delay", fmt.Sprintf("Canceled during %d ms delay", ms), StepStatusWarning, time.Since(stepStart))
 				return
 			case <-timer.C:
 			}
 		}
-		st.recordStep(kind, "Wait / Delay", fmt.Sprintf("Waited %d ms", sa.DelayMs), StepStatusOK, time.Since(stepStart))
+		st.recordStep(kind, "Wait / Delay", fmt.Sprintf("Waited %d ms", ms), StepStatusOK, time.Since(stepStart))
 
 	case "http_request":
 		e.execHTTPSubAction(ctx, sa, st)
@@ -806,6 +820,20 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 
 	case "deck_visual":
 		e.execDeckVisualSubAction(cfg, sa, st)
+
+	case "notification":
+		title := strings.TrimSpace(e.interpolate(sa.Title, st))
+		if title == "" {
+			title = "TownCrier"
+		}
+		body := strings.TrimSpace(e.interpolate(sa.Text, st))
+		if e.bridge.SendNotification != nil {
+			e.bridge.SendNotification(title, body)
+		}
+		if e.bridge.Logf != nil {
+			e.bridge.Logf("[Bot Notification] %s: %s", title, body)
+		}
+		st.recordStep(kind, "Desktop Notification", truncateTraceDetail(title+": "+body, 200), StepStatusOK, time.Since(stepStart))
 	}
 }
 
@@ -1051,6 +1079,9 @@ func (e *Engine) execSetVarSubAction(sa config.BotSubActionDef, st *execState, s
 		if !ok {
 			st.recordStep("set_var", "Set Variable", fmt.Sprintf("%s.%s unchanged (%s did not match or was invalid)", scopeLbl, key, mode), StepStatusWarning, time.Since(stepStart))
 			return
+		}
+		if val == "" && strings.TrimSpace(sa.DefaultValue) != "" {
+			val = e.interpolate(sa.DefaultValue, st)
 		}
 	}
 
@@ -1835,7 +1866,14 @@ func (e *Engine) execOBSSubAction(ctx context.Context, sa config.BotSubActionDef
 	case "toggle_record":
 		err = e.obs.ToggleRecord(opCtx)
 	case "toggle_stream":
-		err = e.obs.ToggleStream(opCtx)
+		switch mode {
+		case "start":
+			err = e.obs.StartStream(opCtx)
+		case "stop":
+			err = e.obs.StopStream(opCtx)
+		default:
+			err = e.obs.ToggleStream(opCtx)
+		}
 	case "save_replay":
 		err = e.obs.SaveReplayBuffer(opCtx)
 	case "custom_request":
@@ -1997,6 +2035,10 @@ func formatActionIncNumber(val float64, kind string, delta float64) string {
 }
 
 func evalCondition(lhs, op, rhs string, caseInsensitive bool) bool {
+	return evalConditionWithCaptures(lhs, op, rhs, caseInsensitive, nil)
+}
+
+func evalConditionWithCaptures(lhs, op, rhs string, caseInsensitive bool, dstArgs map[string]string) bool {
 	switch strings.ToLower(strings.TrimSpace(op)) {
 	case "neq", "!=":
 		if caseInsensitive {
@@ -2009,14 +2051,27 @@ func evalCondition(lhs, op, rhs string, caseInsensitive bool) bool {
 		}
 		return strings.Contains(lhs, rhs)
 	case "regex", "not_regex":
-		pat := strings.ReplaceAll(strings.TrimSpace(rhs), "(?I)", "(?i)")
+		pat := translateDotNetRegex(strings.TrimSpace(rhs))
 		matched := false
 		if pat != "" {
 			if caseInsensitive && !strings.HasPrefix(pat, "(?i)") && !strings.HasPrefix(pat, "(?-i)") {
 				pat = "(?i)" + pat
 			}
 			if re, err := regexp.Compile(pat); err == nil {
-				matched = re.MatchString(lhs)
+				if dstArgs != nil && !strings.EqualFold(strings.TrimSpace(op), "not_regex") {
+					if matches := re.FindStringSubmatch(lhs); matches != nil {
+						matched = true
+						names := re.SubexpNames()
+						for i, val := range matches {
+							dstArgs[fmt.Sprintf("match[%d]", i)] = val
+							if i < len(names) && names[i] != "" {
+								dstArgs[names[i]] = val
+							}
+						}
+					}
+				} else {
+					matched = re.MatchString(lhs)
+				}
 			}
 		}
 		if strings.EqualFold(strings.TrimSpace(op), "not_regex") {
@@ -2216,6 +2271,40 @@ func (e *Engine) execFileIOSubAction(sa config.BotSubActionDef, st *execState) {
 			return
 		}
 		st.recordStep("file_io", "File I/O", fmt.Sprintf("append_line %q (%d bytes)", filepath.Base(path), len(text)), StepStatusOK, time.Since(stepStart))
+
+	case "file_exists":
+		targetVar := saveVar
+		if strings.TrimSpace(sa.SaveVar) == "" {
+			targetVar = "fileExists"
+		}
+		info, err := os.Stat(path)
+		exists := err == nil && !info.IsDir()
+		val := "False"
+		if exists {
+			val = "True"
+		}
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		st.args[targetVar] = val
+		st.recordStep("file_io", "File I/O", fmt.Sprintf("file_exists %q -> %%%s%% = %s", filepath.Base(path), targetVar, val), StepStatusOK, time.Since(stepStart))
+
+	case "folder_exists":
+		targetVar := saveVar
+		if strings.TrimSpace(sa.SaveVar) == "" {
+			targetVar = "folderExists"
+		}
+		info, err := os.Stat(path)
+		exists := err == nil && info.IsDir()
+		val := "False"
+		if exists {
+			val = "True"
+		}
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		st.args[targetVar] = val
+		st.recordStep("file_io", "File I/O", fmt.Sprintf("folder_exists %q -> %%%s%% = %s", filepath.Base(path), targetVar, val), StepStatusOK, time.Since(stepStart))
 
 	default:
 		st.recordStep("file_io", "File I/O", fmt.Sprintf("Unsupported file operation %q", op), StepStatusWarning, time.Since(stepStart))
@@ -2495,5 +2584,58 @@ func (e *Engine) execRepeatSubAction(ctx context.Context, cfg config.BotAutomati
 			return
 		}
 	}
+}
+
+func (e *Engine) execWhileSubAction(ctx context.Context, cfg config.BotAutomationConfig, sa config.BotSubActionDef, st *execState, stepStart time.Time) {
+	const kind = "while"
+	if st.args == nil {
+		st.args = make(map[string]string)
+	}
+	iterations := 0
+	capped := false
+	for iterations < maxWhileIterations {
+		if ctx.Err() != nil || st.broken {
+			break
+		}
+		lhs := e.interpolate(sa.LHS, st)
+		rhs := e.interpolate(sa.RHS, st)
+		if !evalConditionWithCaptures(lhs, sa.Operator, rhs, sa.IsCaseInsensitive(), st.args) {
+			break
+		}
+		iterations++
+		if st.traceEnabled() {
+			st.traceDepth++
+		}
+		for _, child := range sa.SubActions {
+			if ctx.Err() != nil || st.broken {
+				break
+			}
+			if !child.Enabled {
+				continue
+			}
+			e.executeSubAction(ctx, cfg, child, st)
+		}
+		if st.traceEnabled() {
+			st.traceDepth--
+		}
+		if iterations == maxWhileIterations {
+			capped = true
+		}
+	}
+	if capped {
+		if e.bridge.Logf != nil {
+			e.bridge.Logf("While loop capped at %d iterations", maxWhileIterations)
+		}
+		st.recordStep(kind, "While Loop", fmt.Sprintf("Ran %d iterations [capped at %d]", iterations, maxWhileIterations), StepStatusWarning, time.Since(stepStart))
+		return
+	}
+	st.recordStep(kind, "While Loop", fmt.Sprintf("Completed %d iteration(s)", iterations), StepStatusOK, time.Since(stepStart))
+}
+
+var dotNetNamedGroupRe = regexp.MustCompile(`\(\?<([A-Za-z_][A-Za-z0-9_]*)>`)
+
+func translateDotNetRegex(pat string) string {
+	out := strings.ReplaceAll(pat, "(?I)", "(?i)")
+	return dotNetNamedGroupRe.ReplaceAllString(out, "(?P<$1>")
 }
 

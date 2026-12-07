@@ -243,11 +243,19 @@ func MapPackage(pkg *ExportPackage, opts MapOptions) *MappingResult {
 	}
 	linkedCmdIDs := make(map[string]bool)
 
+	timerByID := make(map[string]SBTimer, len(pkg.Data.Timers))
+	for _, tmr := range pkg.Data.Timers {
+		if id := strings.TrimSpace(tmr.ID); id != "" {
+			timerByID[id] = tmr
+		}
+	}
+	linkedTimerIDs := make(map[string]bool)
+
 	actionIndexByID := make(map[string]int, len(pkg.Data.Actions))
 	actionIndexByName := make(map[string]int, len(pkg.Data.Actions))
 
 	for i, sbAct := range pkg.Data.Actions {
-		item := mapSingleAction(i, sbAct, queueNames, cmdByID, linkedCmdIDs, opts)
+		item := mapSingleAction(i, sbAct, queueNames, cmdByID, linkedCmdIDs, timerByID, linkedTimerIDs, opts)
 		res.Actions = append(res.Actions, item)
 		if id := strings.TrimSpace(sbAct.ID); id != "" {
 			actionIndexByID[id] = i
@@ -259,6 +267,9 @@ func MapPackage(pkg *ExportPackage, opts MapOptions) *MappingResult {
 
 	// Attach exported Timers referencing actions in this package; keep unlinked ones as standalone.
 	for ti, tmr := range pkg.Data.Timers {
+		if linkedTimerIDs[strings.TrimSpace(tmr.ID)] {
+			continue
+		}
 		mappedTimer := mapSBTimer(ti, tmr)
 		targetIdx := -1
 		if id := strings.TrimSpace(tmr.ActionID); id != "" {
@@ -350,6 +361,8 @@ func mapSingleAction(
 	queueNames map[string]string,
 	cmdByID map[string]SBCommand,
 	linkedCmdIDs map[string]bool,
+	timerByID map[string]SBTimer,
+	linkedTimerIDs map[string]bool,
 	opts MapOptions,
 ) MappedActionItem {
 	actID := strings.TrimSpace(sbAct.ID)
@@ -399,7 +412,7 @@ func mapSingleAction(
 	item.Notes = append(item.Notes, subNotes...)
 
 	for ti, tr := range sbAct.Triggers {
-		resTr := mapTrigger(ti, actID, tr, cmdByID, linkedCmdIDs)
+		resTr := mapTrigger(ti, actID, tr, cmdByID, linkedCmdIDs, timerByID, linkedTimerIDs)
 		item.TriggerReports = append(item.TriggerReports, resTr.report)
 		if resTr.cmd != nil {
 			item.Commands = append(item.Commands, *resTr.cmd)
@@ -759,11 +772,18 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		}
 		return &base, rep, nil
 
-	case matchesAnySubType(srcType, "core.delay", "delay", "wait"):
-		ms, isRandom := resolveDelayMs(sa.Raw)
+	case (sa.Type.HasInt && sa.Type.Int == 1002) ||
+		matchesAnySubType(srcType, "core.delay", "delay", "wait"):
 		base.Kind = "delay"
-		base.DelayMs = ms
 		rep.TargetKind = "delay"
+		rawExpr := strings.TrimSpace(rawString(sa.Raw, "delayMs", "ms", "value", "delay"))
+		if rawExpr != "" && (strings.Contains(rawExpr, "%") || containsDollarMath(rawExpr)) {
+			base.DelayExpr = NormalizeTemplate(rawExpr)
+			rep.Status = StatusSupported
+			return &base, rep, nil
+		}
+		ms, isRandom := resolveDelayMs(sa.Raw)
+		base.DelayMs = ms
 		if isRandom {
 			rep.Status = StatusPartial
 			rep.Note = fmt.Sprintf("%s: random delay mapped to fixed %d ms", srcName, ms)
@@ -780,23 +800,34 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		mapped, outRep := mapSetVarSubAction(base, rep, srcType, srcName, sa.Raw, sa.Type.HasInt && sa.Type.Int == 122)
 		return mapped, outRep, nil
 
-	case matchesAnySubType(srcType,
-		"core.globals.globalget", "globalget", "getglobal",
-		"core.globals.userglobalget", "userglobalget", "getuserglobal"):
+	case (sa.Type.HasInt && sa.Type.Int == 121) ||
+		matchesAnySubType(srcType,
+			"core.globals.globalget", "globalget", "getglobal",
+			"core.globals.userglobalget", "userglobalget", "getuserglobal"):
 		srcVar := strings.Trim(strings.TrimSpace(NormalizeTemplate(rawString(sa.Raw, "variableName", "globalName", "sourceVariable", "name", "key"))), "%")
-		dstVar := NormalizeTemplate(rawString(sa.Raw, "destinationVariable", "outputVariable", "argumentName", "targetVariable", "variableName"))
-		if dstVar == "" {
-			dstVar = srcVar
+		dstVar := NormalizeTemplate(rawString(sa.Raw, "destinationVariable", "outputVariable", "argumentName", "targetVariable"))
+		isUser := strings.Contains(srcType, "user")
+		if dstVar == "" && srcVar != "" {
+			if isUser {
+				dstVar = "user_" + srcVar
+			} else {
+				dstVar = "global_" + srcVar
+			}
 		}
 		prefix := "global"
-		if strings.Contains(srcType, "user") {
+		if isUser {
 			prefix = "user"
+		} else if persisted, ok := rawBool(sa.Raw, "persisted", "persistent"); ok && !persisted {
+			prefix = "session"
 		}
 		base.Kind = "set_var"
 		base.Scope = "arg"
 		base.Key = dstVar
 		if srcVar != "" {
 			base.Value = "%" + prefix + "." + srcVar + "%"
+		}
+		if defVal := rawString(sa.Raw, "defaultValue"); defVal != "" {
+			base.DefaultValue = NormalizeTemplate(defVal)
 		}
 		rep.TargetKind = "set_var"
 		if srcVar == "" || dstVar == "" {
@@ -869,7 +900,8 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		rep.Status = StatusSupported
 		return &base, rep, nil
 
-	case matchesAnySubType(srcType, "core.system.log", "core.log", "log"):
+	case (sa.Type.HasInt && sa.Type.Int == 1020) ||
+		matchesAnySubType(srcType, "core.system.log", "core.log", "log"):
 		base.Kind = "comment"
 		base.Operation = "log"
 		base.Text = NormalizeTemplate(rawString(sa.Raw, "message", "text", "log", "value"))
@@ -877,34 +909,48 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		rep.Status = StatusSupported
 		return &base, rep, nil
 
-	case matchesAnySubType(srcType,
-		"core.fileio.readrandomlinefromfile", "readrandomlinefromfile", "readrandomline",
-		"core.fileio.readspecificlinefromfile", "readspecificlinefromfile",
-		"core.fileio.readlinesfromfile", "readlinesfromfile",
-		"core.fileio.readfromfile", "readfromfile",
-		"core.fileio.writetofile", "writetofile",
-		"core.fileio.appendtofile", "appendtofile"):
-		mapped, outRep := mapFileIOSubAction(base, rep, srcType, srcName, sa.Raw)
+	case (sa.Type.HasInt && sa.Type.Int == 1024) ||
+		matchesAnySubType(srcType, "core.system.toastnotification", "toastnotification", "toast"):
+		base.Kind = "notification"
+		base.Title = NormalizeTemplate(rawString(sa.Raw, "title", "heading"))
+		base.Text = NormalizeTemplate(rawString(sa.Raw, "text", "message", "body"))
+		rep.TargetKind = "notification"
+		rep.Status = StatusSupported
+		return &base, rep, nil
+
+	case (sa.Type.HasInt && (sa.Type.Int == 3 || sa.Type.Int == 1039 || sa.Type.Int == 1040)) ||
+		matchesAnySubType(srcType,
+			"core.fileio.readrandomlinefromfile", "readrandomlinefromfile", "readrandomline",
+			"core.fileio.readspecificlinefromfile", "readspecificlinefromfile",
+			"core.fileio.readlinesfromfile", "readlinesfromfile",
+			"core.fileio.readfromfile", "readfromfile",
+			"core.fileio.writetofile", "writetofile",
+			"core.fileio.appendtofile", "appendtofile",
+			"core.fileio.fileexists", "fileexists",
+			"core.fileio.folderexists", "folderexists"):
+		mapped, outRep := mapFileIOSubAction(base, rep, srcType, srcName, sa, sa.Raw)
 		return mapped, outRep, nil
 
-	case matchesAnySubType(srcType,
-		"core.actions.setactionstate", "setactionstate", "enableaction", "disableaction",
-		"core.actions.setactiongroupstate", "setactiongroupstate", "enableactiongroup", "disableactiongroup",
-		"core.commands.setcommandstate", "setcommandstate", "enablecommand", "disablecommand",
-		"core.timers.settimerstate", "settimerstate", "enabletimer", "disabletimer",
-		"core.groups.addusertogroup", "addusertogroup",
-		"core.groups.removeuserfromgroup", "removeuserfromgroup",
-		"core.groups.cleargroup", "cleargroup",
-		"core.actions.pausequeue", "pausequeue",
-		"core.actions.resumequeue", "resumequeue",
-		"core.actions.clearqueue", "clearqueue",
-		"core.actions.pauseallqueues", "pauseallqueues",
-		"core.actions.resumeallqueues", "resumeallqueues"):
-		mapped, outRep := mapBotControlSubAction(base, rep, srcType, srcName, sa.Raw)
+	case (sa.Type.HasInt && sa.Type.Int == 8) ||
+		matchesAnySubType(srcType,
+			"core.actions.setactionstate", "setactionstate", "enableaction", "disableaction",
+			"core.actions.setactiongroupstate", "setactiongroupstate", "enableactiongroup", "disableactiongroup",
+			"core.commands.setcommandstate", "setcommandstate", "enablecommand", "disablecommand",
+			"core.timers.settimerstate", "settimerstate", "enabletimer", "disabletimer",
+			"core.groups.addusertogroup", "addusertogroup",
+			"core.groups.removeuserfromgroup", "removeuserfromgroup",
+			"core.groups.cleargroup", "cleargroup",
+			"core.actions.pausequeue", "pausequeue",
+			"core.actions.resumequeue", "resumequeue",
+			"core.actions.clearqueue", "clearqueue",
+			"core.actions.pauseallqueues", "pauseallqueues",
+			"core.actions.resumeallqueues", "resumeallqueues"):
+		mapped, outRep := mapBotControlSubAction(base, rep, srcType, srcName, sa, sa.Raw)
 		return mapped, outRep, nil
 
-	case matchesAnySubType(srcType,
-		"discord.sendwebhook", "discord.basicwebhook", "senddiscordwebhook", "discordwebhook"):
+	case (sa.Type.HasInt && sa.Type.Int == 7001) ||
+		matchesAnySubType(srcType,
+			"discord.sendwebhook", "discord.basicwebhook", "senddiscordwebhook", "discordwebhook"):
 		mapped, outRep := mapDiscordWebhookSubAction(base, rep, srcName, sa.Raw)
 		return mapped, outRep, nil
 
@@ -949,6 +995,10 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		matchesAnySubType(srcType, "core.logic.ifelse", "ifelse", "logic.ifelse", "logicifelse"):
 		return mapIfElseSubAction(base, rep, actID, actName, sa, opts)
 
+	case (sa.Type.HasInt && sa.Type.Int == 128) ||
+		matchesAnySubType(srcType, "core.logic.while", "while", "logic.while"):
+		return mapWhileSubAction(base, rep, actID, actName, sa, opts)
+
 	case (sa.Type.HasInt && sa.Type.Int == 124) ||
 		matchesAnySubType(srcType, "core.logic.break", "break", "logic.break"):
 		base.Kind = "break"
@@ -956,7 +1006,8 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		rep.Status = StatusSupported
 		return &base, rep, nil
 
-	case matchesAnySubType(srcType, "core.actions.runaction", "runaction"):
+	case (sa.Type.HasInt && sa.Type.Int == 4) ||
+		matchesAnySubType(srcType, "core.actions.runaction", "runaction"):
 		target := rawString(sa.Raw, "actionId", "targetActionId", "actionName")
 		base.Kind = "run_action"
 		base.TargetActionID = target
@@ -984,9 +1035,27 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		rep.Status = StatusSupported
 		return &base, rep, nil
 
-	case strings.HasPrefix(srcType, "obs.") || strings.Contains(srcType, ".obs."):
-		mapped, outRep := mapOBSSubAction(base, rep, srcType, srcName, sa.Raw)
+	case (sa.Type.HasInt && (sa.Type.Int == 30 || sa.Type.Int == 33 || sa.Type.Int == 38)) ||
+		strings.HasPrefix(srcType, "obs.") || strings.Contains(srcType, ".obs."):
+		mapped, outRep := mapOBSSubAction(base, rep, srcType, srcName, sa, sa.Raw)
 		return mapped, outRep, nil
+
+	case sa.Type.HasInt && sa.Type.Int == 23:
+		base.Kind = "platform_action"
+		base.Platform = "twitch"
+		base.Operation = "announcement"
+		base.Text = NormalizeTemplate(rawString(sa.Raw, "text", "message"))
+		base.AnnouncementColor = mapSBAnnouncementColor(sa.Raw)
+		if useBot, ok := rawBool(sa.Raw, "useBot", "bot"); ok {
+			if useBot {
+				base.SendAs = "bot"
+			} else {
+				base.SendAs = "broadcaster"
+			}
+		}
+		rep.TargetKind = "platform_action"
+		rep.Status = StatusSupported
+		return &base, rep, nil
 
 	case matchesAnySubType(srcType,
 		"twitch.moderation.timeoutuser", "twitch.moderation.banuser",
@@ -1126,6 +1195,48 @@ func friendlySBStepName(sa SBSubAction, normType string) string {
 	switch {
 	case (sa.Type.HasInt && sa.Type.Int == 10) || matchesAnySubType(normType, "twitch.chat.sendmessage"):
 		return "Twitch: Send Message"
+	case (sa.Type.HasInt && sa.Type.Int == 23) || matchesAnySubType(normType, "twitch.chat.sendannouncement"):
+		return "Twitch: Send Announcement"
+	case (sa.Type.HasInt && sa.Type.Int == 3) || matchesAnySubType(normType, "core.fileio.writetofile", "writetofile", "core.fileio.appendtofile", "appendtofile"):
+		return "File I/O: Write to File"
+	case (sa.Type.HasInt && sa.Type.Int == 4) || matchesAnySubType(normType, "core.actions.runaction", "runaction"):
+		return "Run Action"
+	case (sa.Type.HasInt && sa.Type.Int == 8) || matchesAnySubType(normType, "core.timers.settimerstate", "settimerstate"):
+		return "Set Timer State"
+	case (sa.Type.HasInt && sa.Type.Int == 30):
+		return "OBS: Set Source Visibility"
+	case (sa.Type.HasInt && sa.Type.Int == 33):
+		return "OBS: Set Streaming State"
+	case (sa.Type.HasInt && sa.Type.Int == 38):
+		return "OBS: Set Browser Source URL"
+	case (sa.Type.HasInt && sa.Type.Int == 121) || matchesAnySubType(normType, "core.globals.globalget", "globalget", "getglobal"):
+		if k := strings.TrimSpace(rawString(sa.Raw, "variableName", "globalName", "sourceVariable", "name", "key")); k != "" {
+			return "Get Global Variable (" + k + ")"
+		}
+		return "Get Global Variable"
+	case (sa.Type.HasInt && sa.Type.Int == 128) || matchesAnySubType(normType, "core.logic.while", "while", "logic.while"):
+		lhs := NormalizeTemplate(rawString(sa.Raw, "input", "lhs", "variableName", "variable", "left"))
+		rhs := NormalizeTemplate(rawString(sa.Raw, "value", "rhs", "compareValue", "right"))
+		op := mapSBWhileOperator(rawString(sa.Raw, "operation", "operator", "condition"))
+		if lhs != "" || rhs != "" {
+			return fmt.Sprintf("While (%s %s %s)", lhs, op, rhs)
+		}
+		return "While"
+	case (sa.Type.HasInt && sa.Type.Int == 1002) || matchesAnySubType(normType, "core.delay", "delay", "wait"):
+		return "Delay"
+	case (sa.Type.HasInt && sa.Type.Int == 1020) || matchesAnySubType(normType, "core.system.log", "core.log", "log"):
+		return "System Log"
+	case (sa.Type.HasInt && sa.Type.Int == 1024) || matchesAnySubType(normType, "core.system.toastnotification", "toastnotification", "toast"):
+		if t := strings.TrimSpace(rawString(sa.Raw, "title")); t != "" {
+			return "Toast Notification (" + t + ")"
+		}
+		return "Toast Notification"
+	case (sa.Type.HasInt && sa.Type.Int == 1039) || matchesAnySubType(normType, "core.fileio.fileexists", "fileexists"):
+		return "File Exists"
+	case (sa.Type.HasInt && sa.Type.Int == 1040) || matchesAnySubType(normType, "core.fileio.folderexists", "folderexists"):
+		return "Folder Exists"
+	case (sa.Type.HasInt && sa.Type.Int == 7001) || matchesAnySubType(normType, "discord.basicwebhook", "discord.sendwebhook", "discordwebhook"):
+		return "Discord: Basic Webhook"
 	case (sa.Type.HasInt && sa.Type.Int == 1009) || matchesAnySubType(normType, "core.logic.comment", "comment"):
 		preview := strings.Join(strings.Fields(rawString(sa.Raw, "comment", "text", "value", "message")), " ")
 		if preview == "" {
@@ -1179,13 +1290,18 @@ func mapIfElseSubAction(base config.BotSubActionDef, rep SubActionReport, actID,
 		lhs = "%" + lhs + "%"
 	}
 	rhs := NormalizeTemplate(rawString(sa.Raw, "value", "rhs", "compareValue", "right"))
-	op := mapSBOperator(rawString(sa.Raw, "operation", "operator", "condition"))
+	rawOp := strings.ToLower(strings.TrimSpace(rawString(sa.Raw, "operation", "operator", "condition")))
+	op := mapSBOperator(rawOp)
 	if op == "regex" || op == "not_regex" {
 		rhs = strings.ReplaceAll(rhs, "(?I)", "(?i)")
 	}
 	ci := true
-	if caseSensitive, ok := rawBool(sa.Raw, "caseSensitive"); ok {
+	if rawOp == "7" || rawOp == "8" {
+		ci = true
+	} else if caseSensitive, ok := rawBool(sa.Raw, "caseSensitive"); ok {
 		ci = !caseSensitive
+	} else if ignoreCase, ok := rawBool(sa.Raw, "ignoreCase"); ok {
+		ci = ignoreCase
 	}
 
 	base.Kind = "if_else"
@@ -1266,6 +1382,57 @@ func mapIfElseSubAction(base config.BotSubActionDef, rep SubActionReport, actID,
 	return &base, rep, nestedCS
 }
 
+func mapWhileSubAction(base config.BotSubActionDef, rep SubActionReport, actID, actName string, sa SBSubAction, opts MapOptions) (*config.BotSubActionDef, SubActionReport, []ImportedCSharpScript) {
+	lhs := NormalizeTemplate(rawString(sa.Raw, "input", "lhs", "variableName", "variable", "left"))
+	if lhs != "" && !strings.Contains(lhs, "%") {
+		lhs = "%" + lhs + "%"
+	}
+	rhs := NormalizeTemplate(rawString(sa.Raw, "value", "rhs", "compareValue", "right"))
+	rawOp := strings.ToLower(strings.TrimSpace(rawString(sa.Raw, "operation", "operator", "condition")))
+	op := mapSBWhileOperator(rawOp)
+	if op == "regex" || op == "not_regex" {
+		rhs = strings.ReplaceAll(rhs, "(?I)", "(?i)")
+	}
+	ci := true
+	if rawOp == "7" || rawOp == "8" {
+		ci = true
+	} else if caseSensitive, ok := rawBool(sa.Raw, "caseSensitive"); ok {
+		ci = !caseSensitive
+	} else if ignoreCase, ok := rawBool(sa.Raw, "ignoreCase"); ok {
+		ci = ignoreCase
+	}
+
+	base.Kind = "while"
+	base.LHS = lhs
+	base.Operator = op
+	base.RHS = rhs
+	base.CaseInsensitive = &ci
+
+	var branchIdx int
+	cMapped, cReps, cScripts, cNotes := flattenAndMapSubActions(sa.SubActions, actID, actName, "While", opts, &branchIdx)
+	base.SubActions = cMapped
+
+	worst := StatusSupported
+	unsupportedChildren := 0
+	for _, cr := range cReps {
+		if cr.Status != StatusSupported {
+			worst = StatusPartial
+		}
+		if cr.Status == StatusUnsupported {
+			unsupportedChildren++
+		}
+		unsupportedChildren += cr.UnsupportedChildren
+	}
+
+	rep.TargetKind = "while"
+	rep.Status = worst
+	rep.UnsupportedChildren = unsupportedChildren
+	if len(cNotes) > 0 {
+		rep.Note = strings.Join(cNotes, "; ")
+	}
+	return &base, rep, cScripts
+}
+
 func mapSBOperator(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "1", "neq", "notequals", "not_equals", "!=":
@@ -1284,16 +1451,53 @@ func mapSBOperator(raw string) string {
 		return "lt"
 	case "lte", "lessthanorequal", "<=":
 		return "lte"
-	case "6", "empty", "isempty":
+	case "6", "9", "empty", "isempty":
 		return "empty"
-	case "7", "8", "notempty", "not_empty", "isnotempty":
+	case "7":
+		return "eq"
+	case "8":
+		return "neq"
+	case "notempty", "not_empty", "isnotempty":
 		return "not_empty"
 	default:
 		return "eq"
 	}
 }
 
-func mapOBSSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+func mapSBWhileOperator(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "4":
+		return "gt"
+	case "5":
+		return "lt"
+	default:
+		return mapSBOperator(raw)
+	}
+}
+
+func mapSBAnnouncementColor(raw map[string]any) string {
+	if n, ok := rawInt(raw, "color"); ok {
+		switch n {
+		case 1:
+			return "blue"
+		case 2:
+			return "green"
+		case 3:
+			return "orange"
+		case 4:
+			return "purple"
+		default:
+			return "primary"
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(rawString(raw, "color")))
+}
+
+func containsDollarMath(s string) bool {
+	return strings.Contains(strings.ToLower(s), "$math(")
+}
+
+func mapOBSSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, sa SBSubAction, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
 	base.Kind = "obs"
 	rep.TargetKind = "obs"
 	scene := NormalizeTemplate(rawString(raw, "sceneName", "scene"))
@@ -1302,6 +1506,44 @@ func mapOBSSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, 
 	input := NormalizeTemplate(rawString(raw, "inputName", "input", "sourceName", "source"))
 
 	switch {
+	case (sa.Type.HasInt && sa.Type.Int == 30):
+		base.OBSOperation = "set_source_visible"
+		base.OBSScene = scene
+		base.OBSSource = source
+		mode, vis := resolveSBNumericOBSVisibility(raw)
+		base.OBSMode = mode
+		base.OBSVisible = vis
+		rep.Status = StatusSupported
+		return &base, rep
+	case (sa.Type.HasInt && sa.Type.Int == 33):
+		base.OBSOperation = "toggle_stream"
+		if stVal, ok := rawInt(raw, "state"); ok {
+			switch stVal {
+			case 0:
+				base.OBSMode = "stop"
+			case 1:
+				base.OBSMode = "start"
+			default:
+				base.OBSMode = "toggle"
+			}
+		} else {
+			base.OBSMode = "toggle"
+		}
+		rep.Status = StatusSupported
+		return &base, rep
+	case (sa.Type.HasInt && sa.Type.Int == 38):
+		base.OBSOperation = "custom_request"
+		base.OBSRequestType = "SetInputSettings"
+		reqURL := NormalizeTemplate(rawString(raw, "url", "browserUrl", "text", "value"))
+		payload, _ := json.Marshal(map[string]any{
+			"inputName": input,
+			"inputSettings": map[string]any{
+				"url": reqURL,
+			},
+		})
+		base.OBSRequestData = string(payload)
+		rep.Status = StatusSupported
+		return &base, rep
 	case strings.Contains(srcType, "setpreviewscene") || strings.Contains(srcType, "previewscene"):
 		base.OBSOperation = "set_scene"
 		base.OBSScene = scene
@@ -1488,6 +1730,21 @@ func resolveOBSTriStateMode(raw map[string]any, stateKey, boolKey, onWord, offWo
 		return offWord, false
 	}
 	return toggleWord, false
+}
+
+// Streamer.bot numeric Set Source Visibility (type 30) uses 0=Visible/Show, 1=Hidden/Hide, 2=Toggle.
+func resolveSBNumericOBSVisibility(raw map[string]any) (string, bool) {
+	if stVal, ok := rawInt(raw, "state"); ok {
+		switch stVal {
+		case 0:
+			return "show", true
+		case 1:
+			return "hide", false
+		default:
+			return "toggle", false
+		}
+	}
+	return resolveOBSTriStateMode(raw, "state", "visible", "show", "hide", "toggle")
 }
 
 func mapModerateSubAction(base config.BotSubActionDef, rep SubActionReport, srcType string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
@@ -1710,11 +1967,21 @@ func mapPlatformActionSubAction(base config.BotSubActionDef, rep SubActionReport
 	return &base, rep
 }
 
-func mapFileIOSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+func mapFileIOSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, sa SBSubAction, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
 	base.Kind = "file_io"
-	base.FilePath = NormalizeTemplate(rawString(raw, "file", "filePath", "path", "fileName"))
+	base.FilePath = NormalizeTemplate(rawString(raw, "file", "filePath", "path", "fileName", "folder", "folderPath"))
 	base.SaveVar = NormalizeTemplate(rawString(raw, "variableName", "destinationVariable", "outputVariable", "saveVar"))
 	switch {
+	case (sa.Type.HasInt && sa.Type.Int == 1039) || strings.Contains(srcType, "fileexists"):
+		base.Operation = "file_exists"
+		if base.SaveVar == "" {
+			base.SaveVar = "fileExists"
+		}
+	case (sa.Type.HasInt && sa.Type.Int == 1040) || strings.Contains(srcType, "folderexists"):
+		base.Operation = "folder_exists"
+		if base.SaveVar == "" {
+			base.SaveVar = "folderExists"
+		}
 	case strings.Contains(srcType, "readrandomline"):
 		base.Operation = "read_random_line"
 	case strings.Contains(srcType, "readspecificline"):
@@ -1741,7 +2008,7 @@ func mapFileIOSubAction(base config.BotSubActionDef, rep SubActionReport, srcTyp
 	return &base, rep
 }
 
-func mapBotControlSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+func mapBotControlSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, sa SBSubAction, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
 	base.Kind = "bot_control"
 	rep.TargetKind = "bot_control"
 
@@ -1757,6 +2024,22 @@ func mapBotControlSubAction(base config.BotSubActionDef, rep SubActionReport, sr
 	}
 
 	switch {
+	case sa.Type.HasInt && sa.Type.Int == 8:
+		base.Operation = "set_timer_enabled"
+		base.Target = NormalizeTemplate(rawString(raw, "timerId", "timerName", "name", "target"))
+		// Streamer.bot numeric Set Timer State (type 8) uses 0=Enable, 1=Disable, 2=Toggle.
+		if stVal, ok := rawInt(raw, "state"); ok {
+			switch stVal {
+			case 0:
+				base.Mode = "enable"
+			case 1:
+				base.Mode = "disable"
+			default:
+				base.Mode = "toggle"
+			}
+		} else {
+			base.Mode = resolveMode()
+		}
 	case strings.Contains(srcType, "actiongroup"):
 		base.Operation = "set_action_group_enabled"
 		base.Target = NormalizeTemplate(rawString(raw, "group", "groupName", "name", "target"))
@@ -1850,6 +2133,8 @@ func mapTrigger(
 	tr SBTrigger,
 	cmdByID map[string]SBCommand,
 	linkedCmdIDs map[string]bool,
+	timerByID map[string]SBTimer,
+	linkedTimerIDs map[string]bool,
 ) mappedTriggerResult {
 	srcType := normalizeSBIdent(tr.Type.String())
 	srcName := strings.TrimSpace(tr.Name)
@@ -1893,8 +2178,29 @@ func mapTrigger(
 		}
 	}
 
-	// Timed Action trigger inline on an action.
-	if matchesAnySubType(srcType, "core.timedaction", "core.timer", "timedaction", "timer") {
+	// Timed Action trigger inline on an action or referencing an exported timerId.
+	if (tr.Type.HasInt && tr.Type.Int == 701) ||
+		matchesAnySubType(srcType, "core.timedaction", "core.timer", "timedaction", "timer") {
+		if timerID := strings.TrimSpace(rawString(tr.Raw, "timerId", "timer_id")); timerID != "" {
+			if sbTmr, ok := timerByID[timerID]; ok {
+				linkedTimerIDs[timerID] = true
+				mappedTimer := mapSBTimer(idx, sbTmr)
+				mappedTimer.ActionID = actID
+				dispName := strings.TrimSpace(sbTmr.Name)
+				if dispName == "" {
+					dispName = srcName
+				}
+				return mappedTriggerResult{
+					timer: &mappedTimer,
+					report: TriggerReport{
+						SourceName:    dispName,
+						SourceType:    tr.Type.String(),
+						TargetSummary: fmt.Sprintf("Timer every %ds", mappedTimer.IntervalSeconds),
+						Status:        StatusSupported,
+					},
+				}
+			}
+		}
 		return buildInlineTimerResult(idx, actID, srcName, tr)
 	}
 
@@ -2055,6 +2361,8 @@ var sbNumericPlatformTriggers = map[int][2]string{
 	106: {"twitch", "gift_sub"},
 	107: {"twitch", "raid"},
 	112: {"twitch", "redemption"},
+	120: {"twitch", "first_words"},
+	159: {"twitch", "outgoing_raid"},
 	194: {"twitch", "redemption"},
 	196: {"twitch", "redemption"},
 	133: {"twitch", "message"},
@@ -2305,6 +2613,7 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 	// First pass: assign final collision-free action IDs for all selected actions so cross-action
 	// Run Action references can be remapped cleanly in pass two.
 	remappedActionIDs := make(map[string]string, len(res.Actions))
+	remappedTimerIDs := make(map[string]string)
 	selectedIndices := make([]int, 0, len(res.Actions))
 	for idx, item := range res.Actions {
 		if sel.SelectedActionIndices != nil && !sel.SelectedActionIndices[idx] {
@@ -2316,13 +2625,42 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 		selectedIndices = append(selectedIndices, idx)
 	}
 
+	precomputedTimers := make(map[int][]config.BotTimerDef, len(selectedIndices))
+	for _, idx := range selectedIndices {
+		item := res.Actions[idx]
+		newActID := remappedActionIDs[item.Action.ID]
+		for _, tmr := range item.Timers {
+			t := tmr
+			t.ID = uniqueBotID("sb-tmr", tmr.ID, usedTmrIDs)
+			t.ActionID = newActID
+			if tmr.ID != "" {
+				remappedTimerIDs[tmr.ID] = t.ID
+			}
+			precomputedTimers[idx] = append(precomputedTimers[idx], t)
+		}
+	}
+	var precomputedStandaloneTimers []config.BotTimerDef
+	if sel.IncludeStandaloneTimers {
+		for _, tmr := range res.StandaloneTimers {
+			t := tmr
+			t.ID = uniqueBotID("sb-tmr", tmr.ID, usedTmrIDs)
+			if target, ok := remappedActionIDs[t.ActionID]; ok {
+				t.ActionID = target
+			}
+			if tmr.ID != "" {
+				remappedTimerIDs[tmr.ID] = t.ID
+			}
+			precomputedStandaloneTimers = append(precomputedStandaloneTimers, t)
+		}
+	}
+
 	for _, idx := range selectedIndices {
 		item := res.Actions[idx]
 		newActID := remappedActionIDs[item.Action.ID]
 
 		clonedAct := item.Action
 		clonedAct.ID = newActID
-		clonedAct.SubActions = remapSubActions(item.Action.SubActions, newActID, remappedActionIDs)
+		clonedAct.SubActions = remapSubActions(item.Action.SubActions, newActID, remappedActionIDs, remappedTimerIDs)
 		cfg.Actions = append(cfg.Actions, clonedAct)
 		summary.ActionsAdded++
 		summary.ImportedActionIDs = append(summary.ImportedActionIDs, newActID)
@@ -2380,11 +2718,8 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 			cfg.Triggers = append(cfg.Triggers, t)
 			summary.TriggersAdded++
 		}
-		for _, tmr := range item.Timers {
-			t := tmr
-			t.ID = uniqueBotID("sb-tmr", tmr.ID, usedTmrIDs)
-			t.ActionID = newActID
-			cfg.Timers = append(cfg.Timers, t)
+		for _, tmr := range precomputedTimers[idx] {
+			cfg.Timers = append(cfg.Timers, tmr)
 			summary.TimersAdded++
 		}
 	}
@@ -2405,12 +2740,7 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 	}
 
 	if sel.IncludeStandaloneTimers {
-		for _, tmr := range res.StandaloneTimers {
-			t := tmr
-			t.ID = uniqueBotID("sb-tmr", tmr.ID, usedTmrIDs)
-			if target, ok := remappedActionIDs[t.ActionID]; ok {
-				t.ActionID = target
-			}
+		for _, t := range precomputedStandaloneTimers {
 			cfg.Timers = append(cfg.Timers, t)
 			summary.TimersAdded++
 		}
@@ -2436,7 +2766,7 @@ func countBoundCSharpSubActions(subs []config.BotSubActionDef) int {
 	return n
 }
 
-func remapSubActions(src []config.BotSubActionDef, actID string, idMap map[string]string) []config.BotSubActionDef {
+func remapSubActions(src []config.BotSubActionDef, actID string, idMap, timerMap map[string]string) []config.BotSubActionDef {
 	if len(src) == 0 {
 		return nil
 	}
@@ -2455,9 +2785,14 @@ func remapSubActions(src []config.BotSubActionDef, actID string, idMap map[strin
 				c.TargetActionID = remapped
 			}
 		}
-		c.ThenSubActions = remapSubActions(sa.ThenSubActions, c.ID+"-then", idMap)
-		c.ElseSubActions = remapSubActions(sa.ElseSubActions, c.ID+"-else", idMap)
-		c.SubActions = remapSubActions(sa.SubActions, c.ID+"-sub", idMap)
+		if sa.Kind == "bot_control" && sa.Operation == "set_timer_enabled" && sa.Target != "" {
+			if remapped, ok := timerMap[sa.Target]; ok {
+				c.Target = remapped
+			}
+		}
+		c.ThenSubActions = remapSubActions(sa.ThenSubActions, c.ID+"-then", idMap, timerMap)
+		c.ElseSubActions = remapSubActions(sa.ElseSubActions, c.ID+"-else", idMap, timerMap)
+		c.SubActions = remapSubActions(sa.SubActions, c.ID+"-sub", idMap, timerMap)
 		out[i] = c
 	}
 	return out

@@ -66,10 +66,12 @@ var botSubActionKindOptions = []botOption{
 	{Key: "run_action", Label: "Run Another Action"},
 	{Key: "foreach", Label: "For Each (Loop Over List)"},
 	{Key: "repeat", Label: "Repeat Action (Loop N Times)"},
+	{Key: "while", Label: "While Loop"},
 	{Key: "if_else", Label: "If / Else Condition"},
 	{Key: "random_group", Label: "Random Sub-Action Group"},
 	{Key: "file_io", Label: "File I/O (Read / Write)"},
 	{Key: "bot_control", Label: "Bot Control (State / Groups / Queues)"},
+	{Key: "notification", Label: "OS Desktop Notification"},
 	{Key: "deck_visual", Label: "Set Deck Button Visual"},
 	{Key: "comment", Label: "Comment / Log"},
 	{Key: "break", Label: "Stop Action (Break)"},
@@ -81,6 +83,8 @@ var botFileIOOpOptions = []botOption{
 	{Key: "read_lines", Label: "Read Entire File"},
 	{Key: "write_line", Label: "Write File"},
 	{Key: "append_line", Label: "Append Line to File"},
+	{Key: "file_exists", Label: "Check File Exists"},
+	{Key: "folder_exists", Label: "Check Folder Exists"},
 }
 
 var botBotControlOpOptions = []botOption{
@@ -158,6 +162,12 @@ var botOBSStudioModeOptions = []botOption{
 	{Key: "toggle", Label: "Toggle Studio Mode"},
 	{Key: "enable", Label: "Enable Studio Mode"},
 	{Key: "disable", Label: "Disable Studio Mode"},
+}
+
+var botOBSStreamModeOptions = []botOption{
+	{Key: "toggle", Label: "Toggle Streaming"},
+	{Key: "start", Label: "Start Streaming"},
+	{Key: "stop", Label: "Stop Streaming"},
 }
 
 var botVoiceSubtitlesOpOptions = []botOption{
@@ -447,8 +457,10 @@ var botPlatformEventSpecs = []botPlatformEventSpec{
 	{Key: "charity_donation", Label: "Charity Donation", Platforms: []string{"twitch", "youtube"}, HasAmount: true, DefaultUnit: "Currency"},
 	{Key: "any_paid", Label: "Any Paid Event (Cheer / Super Chat / Gift)", HasAmount: true, DefaultUnit: "Amount"},
 	{Key: "raid", Label: "Raid / Host", Platforms: []string{"twitch", "youtube", "kick"}, HasAmount: true, DefaultUnit: "Viewers"},
+	{Key: "outgoing_raid", Label: "Outgoing Raid Completed", Platforms: []string{"twitch"}, HasAmount: true, DefaultUnit: "Viewers"},
 	{Key: "watch_streak", Label: "Watch Streak", Platforms: []string{"twitch"}, HasAmount: true, DefaultUnit: "Streams"},
 	{Key: "announcement", Label: "Channel Announcement", Platforms: []string{"twitch"}},
+	{Key: "first_words", Label: "First Words (First Message in Session)"},
 	{Key: "share", Label: "Stream Share", Platforms: []string{"tiktok"}},
 	{Key: "like", Label: "Stream Likes", Platforms: []string{"tiktok"}, HasAmount: true, DefaultUnit: "Likes"},
 	{Key: "message", Label: "Chat Message"},
@@ -558,11 +570,11 @@ func botSubActionKindGroup(key string) string {
 		return "Chat & Audio"
 	case "platform_action", "moderate", "redemption_status":
 		return "Platform & Moderation"
-	case "set_var", "inc_var", "delay", "run_action", "foreach", "repeat", "if_else", "random_group", "comment", "break":
+	case "set_var", "inc_var", "delay", "run_action", "foreach", "repeat", "while", "if_else", "random_group", "comment", "break":
 		return "Variables & Logic"
 	case "obs", "plugin_action", "streamerbot_action", "overlay_broadcast", "deck_visual":
 		return "OBS, Plugins & Deck"
-	case "http_request", "file_io", "bot_control":
+	case "http_request", "file_io", "bot_control", "notification":
 		return "System & Bot Control"
 	default:
 		return "Other"

@@ -164,6 +164,9 @@ type Session struct {
 	onMicMuteState         []func()
 	recentVoiceTranscripts []bot.VoiceTranscriptEvent
 	onVoiceTranscripts     []func(bot.VoiceTranscriptEvent)
+
+	notifyMu      sync.RWMutex
+	notifyHandler func(title, body string)
 }
 
 // NewSession creates an application session initialized with configuration, secret store, and config store.
@@ -526,8 +529,9 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 					s.sbServer.BroadcastActionLifecycle(actionID, actionName, completed)
 				}
 			},
-			BotControl: s.handleBotControlSubAction,
-			Logf:       log.Printf,
+			BotControl:       s.handleBotControlSubAction,
+			SendNotification: s.sendOSNotification,
+			Logf:             log.Printf,
 		})
 		botStore.SetOnGlobalVarChange(func(ch bot.GlobalVarChange) {
 			if s.sbServer == nil || !s.sbServer.IsActive() {
@@ -5863,5 +5867,21 @@ func (s *Session) handlePluginBotControl(req *pluginv1.BotControlRequest) (*plug
 
 	default:
 		return nil, fmt.Errorf("unsupported bot_control operation %q", req.GetOperation())
+	}
+}
+
+// SetNotificationHandler registers the desktop UI handler used by bot OS notification sub-actions.
+func (s *Session) SetNotificationHandler(fn func(title, body string)) {
+	s.notifyMu.Lock()
+	s.notifyHandler = fn
+	s.notifyMu.Unlock()
+}
+
+func (s *Session) sendOSNotification(title, body string) {
+	s.notifyMu.RLock()
+	fn := s.notifyHandler
+	s.notifyMu.RUnlock()
+	if fn != nil {
+		fn(title, body)
 	}
 }

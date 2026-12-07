@@ -1141,6 +1141,24 @@ func (c *Client) ToggleStream(ctx context.Context) error {
 	return nil
 }
 
+// StartStream starts OBS streaming output.
+func (c *Client) StartStream(ctx context.Context) error {
+	if _, err := c.Call(ctx, "StartStream", nil); err != nil {
+		return err
+	}
+	c.setCachedStreamActive(true)
+	return nil
+}
+
+// StopStream stops OBS streaming output.
+func (c *Client) StopStream(ctx context.Context) error {
+	if _, err := c.Call(ctx, "StopStream", nil); err != nil {
+		return err
+	}
+	c.setCachedStreamActive(false)
+	return nil
+}
+
 // SaveReplayBuffer saves the active OBS replay buffer.
 func (c *Client) SaveReplayBuffer(ctx context.Context) error {
 	_, err := c.Call(ctx, "SaveReplayBuffer", nil)

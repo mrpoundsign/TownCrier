@@ -837,3 +837,167 @@ func TestMapPackageUnsupportedStepsSummaryCount(t *testing.T) {
 	require.Equal(t, 0, res.Summary.UnsupportedActions)
 	require.Equal(t, 3, res.Summary.UnsupportedSteps)
 }
+
+func TestMapPackageExtendedSubActionsTriggersAndTimerRemapping(t *testing.T) {
+	t.Parallel()
+	jsonExport := `{
+		"data": {
+			"timers": [
+				{"id": "sb-tm-1", "name": "Hourly Shoutout", "enabled": true, "interval": 3600, "repeat": true}
+			],
+			"actions": [
+				{
+					"id": "act-target",
+					"name": "Target Action",
+					"enabled": true,
+					"subActions": [
+						{"id": "s-log", "type": 1020, "logLevel": 1, "message": "Timer ran for %user%", "enabled": true}
+					],
+					"triggers": [
+						{"id": "trg-timer", "type": 701, "timerId": "sb-tm-1", "enabled": true},
+						{"id": "trg-fw", "type": 120, "enabled": true},
+						{"id": "trg-raid", "type": 159, "enabled": true}
+					]
+				},
+				{
+					"id": "act-all",
+					"name": "All New SubActions",
+					"enabled": true,
+					"subActions": [
+						{"id": "s-write", "type": 3, "file": "C:/alerts/notes.txt", "text": "hello", "append": true, "enabled": true},
+						{"id": "s-run", "type": 4, "actionId": "act-target", "runImmediately": true, "enabled": true},
+						{"id": "s-tm-en", "type": 8, "timerId": "sb-tm-1", "state": 0, "enabled": true},
+						{"id": "s-tm-dis", "type": 8, "timerId": "sb-tm-1", "state": 1, "enabled": true},
+						{"id": "s-tm-tog", "type": 8, "timerId": "sb-tm-1", "state": 2, "enabled": true},
+						{"id": "s-ann", "type": 23, "text": "Hello stream!", "color": 4, "enabled": true},
+						{"id": "s-vis-show", "type": 30, "sceneName": "Main", "sourceName": "Banner", "state": 0, "enabled": true},
+						{"id": "s-vis-hide", "type": 30, "sceneName": "Main", "sourceName": "Banner", "state": 1, "enabled": true},
+						{"id": "s-vis-tog", "type": 30, "sceneName": "Main", "sourceName": "Banner", "state": 2, "enabled": true},
+						{"id": "s-strm-stop", "type": 33, "state": 0, "enabled": true},
+						{"id": "s-strm-start", "type": 33, "state": 1, "enabled": true},
+						{"id": "s-strm-tog", "type": 33, "state": 2, "enabled": true},
+						{"id": "s-browser", "type": 38, "sourceName": "AlertBox", "url": "https://example.com/%user%", "enabled": true},
+						{"id": "s-gget-def", "type": 121, "variableName": "counter", "persisted": true, "defaultValue": "42", "enabled": true},
+						{"id": "s-gget-sess", "type": 121, "variableName": "ephem", "destinationVariable": "localEphem", "persisted": false, "enabled": true},
+						{
+							"id": "s-while", "type": 128, "input": "%n%", "operation": 4, "value": "0", "enabled": true,
+							"subActions": [
+								{"id": "s-delay-dyn", "type": 1002, "value": "%waitMs%", "enabled": true}
+							]
+						},
+						{
+							"id": "s-if-ops", "type": 120, "input": "%msg%", "operation": 7, "value": "hi", "enabled": true,
+							"subActions": [
+								{"id": "b-then", "type": 99901, "subActions": [
+									{"id": "s-toast", "type": 1024, "title": "Alert", "message": "Toast %user%", "enabled": true}
+								]},
+								{"id": "b-else", "type": 99902, "subActions": [
+									{"id": "s-fexists", "type": 1039, "file": "C:/tmp/a.txt", "variableName": "fileFound", "enabled": true},
+									{"id": "s-dexists", "type": 1040, "folder": "C:/tmp", "variableName": "dirFound", "enabled": true},
+									{"id": "s-discord", "type": 7001, "webhookUrl": "https://discord.com/api/webhooks/1/2", "content": "Hi discord", "username": "Bot", "enabled": true}
+								]}
+							]
+						},
+						{"id": "s-if-neq", "type": 120, "input": "%a%", "operation": 8, "value": "b", "enabled": true},
+						{"id": "s-if-empty6", "type": 120, "input": "%a%", "operation": 6, "enabled": true},
+						{"id": "s-if-empty9", "type": 120, "input": "%a%", "operation": 9, "enabled": true}
+					]
+				}
+			]
+		}
+	}`
+
+	pkg, err := DecodeString(jsonExport)
+	require.NoError(t, err)
+
+	res := MapPackage(pkg, MapOptions{})
+	require.Equal(t, 0, res.Summary.UnsupportedSteps)
+	require.Equal(t, 0, res.Summary.UnsupportedActions)
+	require.Equal(t, 2, res.Summary.SupportedActions)
+
+	// Verify triggers on act-target
+	var targetAct, allAct MappedActionItem
+	for _, a := range res.Actions {
+		if a.Action.Name == "Target Action" {
+			targetAct = a
+		} else {
+			allAct = a
+		}
+	}
+	require.Len(t, targetAct.Timers, 1)
+	require.Equal(t, "Hourly Shoutout", targetAct.Timers[0].Name)
+	require.Equal(t, 3600, targetAct.Timers[0].IntervalSeconds)
+	require.Len(t, targetAct.Triggers, 2)
+	require.Equal(t, "first_words", targetAct.Triggers[0].EventKind)
+	require.Equal(t, "outgoing_raid", targetAct.Triggers[1].EventKind)
+	require.Equal(t, "comment", targetAct.Action.SubActions[0].Kind)
+	require.Equal(t, "log", targetAct.Action.SubActions[0].Operation)
+
+	// Verify mapped sub-actions on act-all
+	sas := allAct.Action.SubActions
+	require.Len(t, sas, 20)
+	require.Equal(t, "file_io", sas[0].Kind)
+	require.Equal(t, "append_line", sas[0].Operation)
+	require.Equal(t, "run_action", sas[1].Kind)
+	require.Equal(t, "act-target", sas[1].TargetActionID)
+	require.Equal(t, "bot_control", sas[2].Kind)
+	require.Equal(t, "enable", sas[2].Mode)
+	require.Equal(t, "disable", sas[3].Mode)
+	require.Equal(t, "toggle", sas[4].Mode)
+	require.Equal(t, "platform_action", sas[5].Kind)
+	require.Equal(t, "announcement", sas[5].Operation)
+	require.Equal(t, "purple", sas[5].AnnouncementColor)
+	require.Equal(t, "show", sas[6].OBSMode)
+	require.Equal(t, "hide", sas[7].OBSMode)
+	require.Equal(t, "toggle", sas[8].OBSMode)
+	require.Equal(t, "stop", sas[9].OBSMode)
+	require.Equal(t, "start", sas[10].OBSMode)
+	require.Equal(t, "toggle", sas[11].OBSMode)
+	require.Equal(t, "custom_request", sas[12].OBSOperation)
+	require.Equal(t, "SetInputSettings", sas[12].OBSRequestType)
+	require.Contains(t, sas[12].OBSRequestData, "https://example.com/%user%")
+	require.Equal(t, "set_var", sas[13].Kind)
+	require.Equal(t, "global_counter", sas[13].Key)
+	require.Equal(t, "42", sas[13].DefaultValue)
+	require.Equal(t, "%global.counter%", sas[13].Value)
+	require.Equal(t, "%session.ephem%", sas[14].Value)
+	require.Equal(t, "while", sas[15].Kind)
+	require.Equal(t, "gt", sas[15].Operator)
+	require.Len(t, sas[15].SubActions, 1)
+	require.Equal(t, "delay", sas[15].SubActions[0].Kind)
+	require.Equal(t, "%waitMs%", sas[15].SubActions[0].DelayExpr)
+	require.Equal(t, "if_else", sas[16].Kind)
+	require.Equal(t, "eq", sas[16].Operator)
+	require.True(t, sas[16].IsCaseInsensitive())
+	require.Equal(t, "notification", sas[16].ThenSubActions[0].Kind)
+	require.Equal(t, "Alert", sas[16].ThenSubActions[0].Title)
+	require.Equal(t, "file_exists", sas[16].ElseSubActions[0].Operation)
+	require.Equal(t, "folder_exists", sas[16].ElseSubActions[1].Operation)
+	require.Equal(t, "http_request", sas[16].ElseSubActions[2].Kind)
+	require.Equal(t, "POST", sas[16].ElseSubActions[2].Method)
+	require.Equal(t, "neq", sas[17].Operator)
+	require.True(t, sas[17].IsCaseInsensitive())
+	require.Equal(t, "empty", sas[18].Operator)
+	require.Equal(t, "empty", sas[19].Operator)
+
+	// Also verify mapSBWhileOperator(5) -> lt
+	require.Equal(t, "lt", mapSBWhileOperator("5"))
+
+	// Verify ApplySelection remaps set_timer_enabled TargetActionID when "sb-tm-1" collides with an existing timer ID.
+	cfg := config.BotAutomationConfig{
+		Timers: []config.BotTimerDef{{ID: "sb-tm-1", Name: "Existing Timer"}},
+	}
+	sum := ApplySelection(&cfg, res, ImportSelection{SelectedActionIndices: map[int]bool{0: true, 1: true}})
+	require.Equal(t, 2, sum.ActionsAdded)
+	require.Equal(t, 1, sum.TimersAdded)
+	require.Len(t, cfg.Timers, 2)
+	newTimerID := cfg.Timers[1].ID
+	require.NotEqual(t, "sb-tm-1", newTimerID)
+	var remappedTarget string
+	for _, a := range cfg.Actions {
+		if a.Name == "All New SubActions" {
+			remappedTarget = a.SubActions[2].Target
+		}
+	}
+	require.Equal(t, newTimerID, remappedTarget)
+}

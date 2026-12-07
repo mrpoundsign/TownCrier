@@ -64,6 +64,7 @@ type obsSubActionEditor struct {
 	volModeSelect     *widget.Select
 	mediaActionSelect *widget.Select
 	studioModeSelect  *widget.Select
+	streamModeSelect  *widget.Select
 
 	zoomFactorEntry *widget.Entry
 	volPctEntry     *widget.Entry
@@ -283,6 +284,13 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 		studioMode = "transition"
 	}
 	e.studioModeSelect.SetSelected(botOptionLabel(botOBSStudioModeOptions, studioMode))
+
+	e.streamModeSelect = widget.NewSelect(botOptionLabels(botOBSStreamModeOptions), nil)
+	streamMode := cur.OBSMode
+	if streamMode == "" {
+		streamMode = "toggle"
+	}
+	e.streamModeSelect.SetSelected(botOptionLabel(botOBSStreamModeOptions, streamMode))
 
 	e.zoomFactorEntry = widget.NewEntry()
 	e.zoomFactorEntry.SetPlaceHolder("1.25")
@@ -517,7 +525,10 @@ func (e *obsSubActionEditor) rebuildFields() {
 	case "studio_mode":
 		items = append(items, widget.NewFormItem("Studio Action", e.studioModeSelect))
 
-	case "toggle_record", "toggle_stream", "save_replay":
+	case "toggle_stream":
+		items = append(items, widget.NewFormItem("Streaming Action", e.streamModeSelect))
+
+	case "toggle_record", "save_replay":
 		extras = append(extras, widget.NewLabel("No extra parameters required."))
 
 	case "custom_request":
@@ -848,6 +859,8 @@ func (e *obsSubActionEditor) ApplyTo(dst *config.BotSubActionDef) {
 		dst.OBSMode = botOptionKey(botOBSMediaActionOptions, e.mediaActionSelect.Selected)
 	case "studio_mode":
 		dst.OBSMode = botOptionKey(botOBSStudioModeOptions, e.studioModeSelect.Selected)
+	case "toggle_stream":
+		dst.OBSMode = botOptionKey(botOBSStreamModeOptions, e.streamModeSelect.Selected)
 	default:
 		dst.OBSMode = ""
 	}

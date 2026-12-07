@@ -19,6 +19,7 @@ const (
 	EventKindCheer           EventKind = "cheer"
 	EventKindBitsBadgeTier   EventKind = "bits_badge_tier"
 	EventKindRaid            EventKind = "raid"
+	EventKindOutgoingRaid    EventKind = "outgoing_raid"
 	EventKindRedemption      EventKind = "redemption"
 	EventKindWatchStreak     EventKind = "watch_streak"
 	EventKindSuperChat       EventKind = "super_chat"
@@ -97,6 +98,7 @@ type Event struct {
 	IsBotSignal   bool        `json:"is_bot_signal"`
 	IsReply       bool        `json:"is_reply,omitempty"`
 	ReplyToUser   string      `json:"reply_to_user,omitempty"`
+	ReplyToText   string      `json:"reply_to_text,omitempty"`
 	Mentions      []string    `json:"mentions,omitempty"`
 	Text           string      `json:"text"`
 	EmoteSpans     []EmoteSpan `json:"emote_spans,omitempty"`

@@ -150,6 +150,7 @@ func refactorSubActionVars(sa *BotSubActionDef, oldScope, oldName, newScope, new
 			}
 		}
 
+		rewriteField(&sa.Title)
 		rewriteField(&sa.Text)
 		rewriteField(&sa.SoundPath)
 		rewriteField(&sa.Platform)
@@ -166,11 +167,13 @@ func refactorSubActionVars(sa *BotSubActionDef, oldScope, oldName, newScope, new
 			rewriteField(&sa.Key)
 		}
 		rewriteField(&sa.Value)
+		rewriteField(&sa.DefaultValue)
 		rewriteField(&sa.RegexOutput)
 		rewriteField(&sa.LHS)
 		rewriteField(&sa.RHS)
 		rewriteField(&sa.ListSource)
 		rewriteField(&sa.RepeatCount)
+		rewriteField(&sa.DelayExpr)
 		rewriteField(&sa.URL)
 		rewriteField(&sa.Body)
 		for k, v := range sa.Headers {
@@ -204,9 +207,10 @@ func refactorSubActionVars(sa *BotSubActionDef, oldScope, oldName, newScope, new
 		}
 	}
 
-	// 4. Recurse into if_else branches.
+	// 4. Recurse into if_else / while / random_group child branches.
 	refs += refactorSubActionsVars(sa.ThenSubActions, oldScope, oldName, newScope, newName, newKind)
 	refs += refactorSubActionsVars(sa.ElseSubActions, oldScope, oldName, newScope, newName, newKind)
+	refs += refactorSubActionsVars(sa.SubActions, oldScope, oldName, newScope, newName, newKind)
 
 	return refs
 }

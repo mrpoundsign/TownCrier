@@ -99,6 +99,7 @@ type HostBridge struct {
 	OnCommandTriggered     func(cmd config.BotCommandDef, ev *chat.Event, rawInput string)
 	OnActionLifecycle      func(actionID, actionName string, completed bool)
 	BotControl             func(req BotControlRequest) (bool, error)
+	SendNotification       func(title, body string)
 	Logf                   func(format string, args ...any)
 }
 
@@ -128,6 +129,7 @@ type Engine struct {
 	lastOBSCfg        config.BotOBSConfig
 	wakeArmedUntil    time.Time
 	nowFunc           func() time.Time
+	firstWordsSeen    map[string]bool
 
 	visualsMu     sync.RWMutex
 	actionVisuals map[string]ActionVisual
@@ -140,9 +142,10 @@ func NewEngine(store *Store, bridge HostBridge) *Engine {
 		bridge:        bridge,
 		cooldowns:     newCooldownTracker(),
 		httpClient:    &http.Client{Timeout: 10 * time.Second},
-		stopCh:        make(chan struct{}),
-		timerStates:   make(map[string]timerState),
-		actionVisuals: make(map[string]ActionVisual),
+		stopCh:         make(chan struct{}),
+		timerStates:    make(map[string]timerState),
+		firstWordsSeen: make(map[string]bool),
+		actionVisuals:  make(map[string]ActionVisual),
 	}
 	var qDefs []config.BotQueueDef
 	if bridge.GetConfig != nil {
@@ -538,6 +541,7 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 				continue
 			}
 			args := buildEventArgs(ev, rawInput, positional)
+			args["triggerName"] = "Command"
 			args["command"] = cmd.Trigger
 			args["commandId"] = cmd.ID
 			cmdName := strings.TrimSpace(cmd.Name)
@@ -549,6 +553,7 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 			if ev.Platform != "" {
 				args["commandSource"] = ev.Platform
 			}
+			e.injectUserGroupsArg(args, ev)
 			e.injectCachedBroadcasterArgs(args, ev.Platform)
 			if e.bridge.OnCommandTriggered != nil {
 				e.bridge.OnCommandTriggered(cmd, ev, rawInput)
@@ -556,6 +561,39 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 			e.dispatchActionByID(cfg, cmd.ActionID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
 			if cmd.ConsumeTTS {
 				consumeTTS = true
+			}
+		}
+
+		// 1b. Evaluate First Words triggers (first chat message from user in this session).
+		if userKey != "" {
+			e.mu.Lock()
+			isFirst := !e.firstWordsSeen[userKey]
+			if isFirst {
+				e.firstWordsSeen[userKey] = true
+			}
+			e.mu.Unlock()
+			if isFirst {
+				for _, tr := range cfg.Triggers {
+					if !tr.Enabled || !strings.EqualFold(strings.TrimSpace(tr.Source), "platform_event") ||
+						!strings.EqualFold(strings.TrimSpace(tr.EventKind), "first_words") || strings.TrimSpace(tr.ActionID) == "" {
+						continue
+					}
+					if p := strings.TrimSpace(tr.Platform); p != "" && !strings.EqualFold(p, ev.Platform) {
+						continue
+					}
+					if (tr.CooldownSec > 0 || tr.UserCooldownSec > 0) && !e.cooldowns.allowAndStamp("trig:"+tr.ID, userKey, tr.CooldownSec, tr.UserCooldownSec, now) {
+						continue
+					}
+					args := buildEventArgs(ev, ev.Text, strings.Fields(ev.Text))
+					args["triggerId"] = tr.ID
+					args["triggerName"] = "First Words"
+					e.injectUserGroupsArg(args, ev)
+					e.injectCachedBroadcasterArgs(args, ev.Platform)
+					e.dispatchActionByID(cfg, tr.ActionID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
+					if tr.ConsumeTTS {
+						consumeTTS = true
+					}
+				}
 			}
 		}
 	}
@@ -570,6 +608,8 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 		}
 		args := buildEventArgs(ev, ev.Text, platformTriggerPositionalArgs(ev))
 		args["triggerId"] = tr.ID
+		args["triggerName"] = string(ev.Kind)
+		e.injectUserGroupsArg(args, ev)
 		e.injectCachedBroadcasterArgs(args, ev.Platform)
 		e.dispatchActionByID(cfg, tr.ActionID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
 		if tr.ConsumeTTS {
@@ -578,6 +618,23 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 	}
 
 	return consumeTTS
+}
+
+func (e *Engine) injectUserGroupsArg(args map[string]string, ev *chat.Event) {
+	if args == nil || ev == nil || e.store == nil {
+		return
+	}
+	uid := strings.TrimSpace(ev.UserID)
+	if uid == "" {
+		uid = strings.TrimSpace(ev.UserName)
+	}
+	if uid == "" {
+		return
+	}
+	groups := e.store.UserGroups(ev.Platform, uid)
+	if len(groups) > 0 {
+		args["userGroups"] = strings.Join(groups, ",")
+	}
 }
 
 func (e *Engine) injectCachedBroadcasterArgs(args map[string]string, platform string) {
@@ -1421,9 +1478,10 @@ func (e *Engine) evaluateTimers(now time.Time) {
 			}
 		}
 		args := map[string]string{
-			"timerId":   tm.ID,
-			"timerName": tm.Name,
-			"chatLines": strconv.FormatUint(lines, 10),
+			"timerId":     tm.ID,
+			"timerName":   tm.Name,
+			"triggerName": "Timed Actions",
+			"chatLines":   strconv.FormatUint(lines, 10),
 		}
 		e.logf("[Bot] Timer %q fired -> action %q", tm.Name, tm.ActionID)
 		e.dispatchActionByID(cfg, tm.ActionID, args, "", "", "", "", false)

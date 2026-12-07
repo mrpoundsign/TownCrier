@@ -173,7 +173,7 @@ func (p *mathParser) parseMulDiv() (float64, error) {
 			break
 		}
 		op := p.src[p.pos]
-		if op != '*' && op != '/' && op != '%' {
+		if op != '*' && op != '/' && op != '%' && op != '#' {
 			break
 		}
 		p.pos++
@@ -189,7 +189,7 @@ func (p *mathParser) parseMulDiv() (float64, error) {
 				return 0, errors.New("division by zero")
 			}
 			left /= right
-		case '%':
+		case '%', '#':
 			if right == 0 {
 				return 0, errors.New("modulo by zero")
 			}

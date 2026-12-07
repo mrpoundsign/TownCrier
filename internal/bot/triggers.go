@@ -354,7 +354,7 @@ func triggerEventNumericValue(ev *chat.Event) float64 {
 		return 0
 	}
 	switch ev.Kind {
-	case chat.EventKindRaid, chat.EventKindGiftSub, chat.EventKindWatchStreak, chat.EventKindLike:
+	case chat.EventKindRaid, chat.EventKindOutgoingRaid, chat.EventKindGiftSub, chat.EventKindWatchStreak, chat.EventKindLike:
 		if ev.Count > 0 {
 			return float64(ev.Count)
 		}
@@ -418,6 +418,9 @@ func matchPlatformTrigger(tr config.BotTriggerDef, ev *chat.Event) bool {
 		return false
 	}
 	if k := strings.TrimSpace(tr.EventKind); k != "" {
+		if strings.EqualFold(k, "first_words") {
+			return false
+		}
 		if strings.EqualFold(k, "any_paid") {
 			if !isAnyPaidEventKind(ev.Kind) {
 				return false
@@ -572,6 +575,12 @@ func buildEventArgs(ev *chat.Event, rawInput string, positional []string) map[st
 		"isReply":            strconv.FormatBool(ev.IsReply),
 		"replyUser":          ev.ReplyToUser,
 	}
+	if ev.IsReply {
+		args["reply.userName"] = ev.ReplyToUser
+		if body := strings.TrimSpace(ev.ReplyToText); body != "" {
+			args["reply.msgBody"] = body
+		}
+	}
 	switch ev.Kind {
 	case chat.EventKindCheer:
 		args["bits"] = strconv.Itoa(int(ev.Amount))
@@ -584,7 +593,7 @@ func buildEventArgs(ev *chat.Event, rawInput string, positional []string) map[st
 		args["recipientUser"] = ev.Recipient
 		args["recipientUserName"] = strings.ToLower(strings.TrimSpace(ev.Recipient))
 		args["gifts"] = countStr
-	case chat.EventKindRaid:
+	case chat.EventKindRaid, chat.EventKindOutgoingRaid:
 		args["viewers"] = countStr
 	case chat.EventKindRedemption:
 		args["rewardName"] = reward

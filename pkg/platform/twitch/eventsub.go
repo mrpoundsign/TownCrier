@@ -248,6 +248,16 @@ type eventSubChatNotificationEvent struct {
 	} `json:"watch_streak"`
 }
 
+type eventSubChannelRaidEvent struct {
+	FromBroadcasterUserID    string `json:"from_broadcaster_user_id"`
+	FromBroadcasterUserLogin string `json:"from_broadcaster_user_login"`
+	FromBroadcasterUserName  string `json:"from_broadcaster_user_name"`
+	ToBroadcasterUserID      string `json:"to_broadcaster_user_id"`
+	ToBroadcasterUserLogin    string `json:"to_broadcaster_user_login"`
+	ToBroadcasterUserName     string `json:"to_broadcaster_user_name"`
+	Viewers                  int    `json:"viewers"`
+}
+
 type eventSubChatMessageEvent struct {
 	BroadcasterUserID           string `json:"broadcaster_user_id"`
 	BroadcasterUserLogin        string `json:"broadcaster_user_login"`
@@ -469,6 +479,40 @@ func parseEventSubNotificationWithOptions(subType string, msgID string, eventRaw
 
 	case "channel.chat.message":
 		return parseChatMessageEventWithOptions(msgID, eventRaw, fallbackChannel, catalog, opts)
+
+	case "channel.raid":
+		var re eventSubChannelRaidEvent
+		if err := json.Unmarshal(eventRaw, &re); err != nil {
+			return nil, fmt.Errorf("unmarshal channel.raid event: %w", err)
+		}
+		toLogin := strings.ToLower(strings.TrimSpace(re.ToBroadcasterUserLogin))
+		toName := strings.TrimSpace(re.ToBroadcasterUserName)
+		if toName == "" {
+			toName = toLogin
+		}
+		if toName == "" {
+			return nil, nil
+		}
+		ch := cleanChannelName(re.FromBroadcasterUserLogin)
+		if ch == "" {
+			ch = fallbackChannel
+		}
+		id := msgID
+		if id == "" {
+			id = fmt.Sprintf("twitch-outgoing-raid-%s-%d", toLogin, time.Now().UnixNano())
+		}
+		return &chat.Event{
+			ID:          id,
+			Platform:    "twitch",
+			Channel:     ch,
+			Kind:        chat.EventKindOutgoingRaid,
+			Timestamp:   time.Now(),
+			UserID:      strings.TrimSpace(re.ToBroadcasterUserID),
+			UserName:    toLogin,
+			DisplayName: toName,
+			Count:       re.Viewers,
+			Text:        fmt.Sprintf("raided %s with %d viewers!", toName, re.Viewers),
+		}, nil
 	}
 
 	return nil, nil
@@ -805,12 +849,14 @@ func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fa
 
 	var isReply bool
 	var replyToUser string
+	var replyToText string
 	if me.Reply != nil && (me.Reply.ParentMessageID != "" || me.Reply.ParentUserLogin != "" || me.Reply.ParentUserName != "") {
 		isReply = true
 		replyToUser = strings.TrimSpace(me.Reply.ParentUserLogin)
 		if replyToUser == "" {
 			replyToUser = strings.TrimSpace(me.Reply.ParentUserName)
 		}
+		replyToText = strings.TrimSpace(me.Reply.ParentMessageBody)
 	}
 
 	kind := chat.EventKindMessage
@@ -872,6 +918,7 @@ func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fa
 		IsBotSignal: isBotSignal,
 		IsReply:     isReply,
 		ReplyToUser: replyToUser,
+		ReplyToText: replyToText,
 		Mentions:    mentions,
 		Text:        me.Message.Text,
 		EmoteSpans:  emotes,
@@ -1593,6 +1640,17 @@ func (c *Connector) connectAndStreamEventSub(ctx context.Context, wsURL string, 
 					}); err != nil && errors.Is(err, errEventSubUnauthorized) {
 						return "", err
 					}
+				}
+
+				if err := subscribeWithRetry(sessionID, "channel.raid", "1", map[string]string{
+					"from_broadcaster_user_id": broadcasterID,
+				}); err != nil {
+					log.Printf("[Twitch EventSub] Failed to subscribe to channel.raid (outgoing) for #%s: %v", channel, err)
+					if errors.Is(err, errEventSubUnauthorized) {
+						return "", err
+					}
+				} else {
+					log.Printf("[Twitch EventSub] Subscribed to channel.raid (outgoing) for #%s", channel)
 				}
 			}
 
