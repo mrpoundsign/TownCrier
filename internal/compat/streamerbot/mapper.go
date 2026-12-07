@@ -44,13 +44,14 @@ type ImportedCSharpScript struct {
 
 // SubActionReport captures compatibility details for a single Streamer.bot sub-action.
 type SubActionReport struct {
-	Index      int                   `json:"index"`
-	SourceName string                `json:"source_name"`
-	SourceType string                `json:"source_type"`
-	TargetKind string                `json:"target_kind,omitempty"`
-	Status     SupportStatus         `json:"status"`
-	Note       string                `json:"note,omitempty"`
-	CSharp     *ImportedCSharpScript `json:"csharp,omitempty"`
+	Index               int                   `json:"index"`
+	SourceName          string                `json:"source_name"`
+	SourceType          string                `json:"source_type"`
+	TargetKind          string                `json:"target_kind,omitempty"`
+	Status              SupportStatus         `json:"status"`
+	Note                string                `json:"note,omitempty"`
+	CSharp              *ImportedCSharpScript `json:"csharp,omitempty"`
+	UnsupportedChildren int                   `json:"unsupported_children,omitempty"`
 }
 
 // TriggerReport captures compatibility details for a single Streamer.bot trigger or timer.
@@ -85,6 +86,7 @@ type ImportSummary struct {
 	SupportedActions   int `json:"supported_actions"`
 	PartialActions     int `json:"partial_actions"`
 	UnsupportedActions int `json:"unsupported_actions"`
+	UnsupportedSteps   int `json:"unsupported_steps"`
 	CSharpActions      int `json:"csharp_actions"`
 	TotalCommands      int `json:"total_commands"`
 	TotalTriggers      int `json:"total_triggers"`
@@ -325,6 +327,17 @@ func MapPackage(pkg *ExportPackage, opts MapOptions) *MappingResult {
 		res.Summary.TotalTriggers += len(res.Actions[i].Triggers)
 		res.Summary.TotalTimers += len(res.Actions[i].Timers)
 		res.Summary.TotalCSharpScripts += len(res.Actions[i].CSharpScripts)
+		for _, tr := range res.Actions[i].TriggerReports {
+			if tr.Status == StatusUnsupported {
+				res.Summary.UnsupportedSteps++
+			}
+		}
+		for _, sr := range res.Actions[i].SubActionReports {
+			if sr.Status == StatusUnsupported {
+				res.Summary.UnsupportedSteps++
+			}
+			res.Summary.UnsupportedSteps += sr.UnsupportedChildren
+		}
 	}
 	res.Summary.TotalCommands += len(res.StandaloneCommands)
 	res.Summary.TotalTimers += len(res.StandaloneTimers)
@@ -493,18 +506,23 @@ func flattenAndMapSubActions(
 					saID = fmt.Sprintf("%s-sa-%d", actID, stepIdx+1)
 				}
 				status := StatusSupported
+				unsupportedChildren := 0
 				for _, cr := range cReps {
 					if cr.Status != StatusSupported {
 						status = StatusPartial
-						break
 					}
+					if cr.Status == StatusUnsupported {
+						unsupportedChildren++
+					}
+					unsupportedChildren += cr.UnsupportedChildren
 				}
 				rep := SubActionReport{
-					Index:      stepIdx,
-					SourceName: dispName,
-					SourceType: sa.Type.String(),
-					TargetKind: "random_group",
-					Status:     status,
+					Index:               stepIdx,
+					SourceName:          dispName,
+					SourceType:          sa.Type.String(),
+					TargetKind:          "random_group",
+					Status:              status,
+					UnsupportedChildren: unsupportedChildren,
 				}
 				if status != StatusSupported {
 					rep.Note = dispName + ": some random group branches have caveats or require C# sidecar"
@@ -684,10 +702,11 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 
 	// 2. Match known Streamer.bot sub-action types (numeric 1.0.x IDs, string names, and field patterns).
 	switch {
-	case matchesAnySubType(srcType,
-		"twitch.chat.sendmessage", "twitch.chat.sendannouncement",
-		"youtube.chat.sendmessage", "kick.chat.sendmessage",
-		"core.chat.sendmessage", "sendmessage", "sendchat", "chat.sendmessage") ||
+	case (sa.Type.HasInt && sa.Type.Int == 10) ||
+		matchesAnySubType(srcType,
+			"twitch.chat.sendmessage", "twitch.chat.sendannouncement",
+			"youtube.chat.sendmessage", "kick.chat.sendmessage",
+			"core.chat.sendmessage", "sendmessage", "sendchat", "chat.sendmessage") ||
 		(srcType == "" && rawString(sa.Raw, "message") != "" && rawString(sa.Raw, "voice", "voiceAlias") == ""):
 		plat := detectPlatformFromType(srcType, sa.Raw)
 		text := NormalizeTemplate(rawString(sa.Raw, "message", "text"))
@@ -842,7 +861,8 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		}
 		return &base, rep, nil
 
-	case matchesAnySubType(srcType, "core.logic.comment", "comment"):
+	case (sa.Type.HasInt && sa.Type.Int == 1009) ||
+		matchesAnySubType(srcType, "core.logic.comment", "comment"):
 		base.Kind = "comment"
 		base.Text = NormalizeTemplate(rawString(sa.Raw, "comment", "text", "value", "message"))
 		rep.TargetKind = "comment"
@@ -1104,6 +1124,17 @@ func mapSetVarSubAction(base config.BotSubActionDef, rep SubActionReport, srcTyp
 
 func friendlySBStepName(sa SBSubAction, normType string) string {
 	switch {
+	case (sa.Type.HasInt && sa.Type.Int == 10) || matchesAnySubType(normType, "twitch.chat.sendmessage"):
+		return "Twitch: Send Message"
+	case (sa.Type.HasInt && sa.Type.Int == 1009) || matchesAnySubType(normType, "core.logic.comment", "comment"):
+		preview := strings.Join(strings.Fields(rawString(sa.Raw, "comment", "text", "value", "message")), " ")
+		if preview == "" {
+			return "Comment"
+		}
+		if runes := []rune(preview); len(runes) > 60 {
+			preview = string(runes[:60]) + "…"
+		}
+		return "Comment (" + preview + ")"
 	case (sa.Type.HasInt && sa.Type.Int == 21) || matchesAnySubType(normType, "twitch.user.addbroadcasterinfo", "addbroadcasterinfo", "getbroadcasterinfo"):
 		return "Twitch: Get Broadcaster Info"
 	case (sa.Type.HasInt && sa.Type.Int == 50) || matchesAnySubType(normType, "twitch.user.addtargetinfo", "addtargetinfo", "getuserinfo"):
@@ -1166,6 +1197,7 @@ func mapIfElseSubAction(base config.BotSubActionDef, rep SubActionReport, actID,
 	var childNotes []string
 	var nestedCS []ImportedCSharpScript
 	worst := StatusSupported
+	unsupportedChildren := 0
 
 	var hasBranchContainers bool
 	for _, child := range sa.SubActions {
@@ -1183,6 +1215,10 @@ func mapIfElseSubAction(base config.BotSubActionDef, rep SubActionReport, actID,
 			if cr.Status != StatusSupported {
 				worst = StatusPartial
 			}
+			if cr.Status == StatusUnsupported {
+				unsupportedChildren++
+			}
+			unsupportedChildren += cr.UnsupportedChildren
 		}
 		childNotes = append(childNotes, cNotes...)
 		return cMapped
@@ -1223,6 +1259,7 @@ func mapIfElseSubAction(base config.BotSubActionDef, rep SubActionReport, actID,
 
 	rep.TargetKind = "if_else"
 	rep.Status = worst
+	rep.UnsupportedChildren = unsupportedChildren
 	if len(childNotes) > 0 {
 		rep.Note = strings.Join(childNotes, "; ")
 	}

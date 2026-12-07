@@ -736,3 +736,104 @@ func TestMapPackageNumericGlobalSet122(t *testing.T) {
 	require.Equal(t, "user_persistent", act.Action.SubActions[2].Scope)
 	require.Equal(t, "userKey", act.Action.SubActions[2].Key)
 }
+
+func TestMapPackageNumericSendMessage10AndComment1009(t *testing.T) {
+	t.Parallel()
+	csCode := "public class CPHInline { public bool Execute() { CPH.SetArgument(\"calculatorResponse\", \"42\"); return true; } }"
+	csB64 := base64.StdEncoding.EncodeToString([]byte(csCode))
+	jsonExport := `{
+		"meta": {"name": "Calculator", "author": "PhaiTing", "version": "4.0.0"},
+		"version": 24,
+		"exportedFrom": "1.0.7",
+		"data": {
+			"commands": [
+				{"id": "cmd-calc", "name": "Calculator", "enabled": false, "mode": 1, "command": "^=", "sources": 1}
+			],
+			"actions": [{
+				"id": "act-calc",
+				"name": "Calculator",
+				"enabled": true,
+				"subActions": [
+					{"id": "c-1", "type": 1009, "value": "CALCULATOR by PhaiTing", "color": "", "enabled": true, "index": 0},
+					{"id": "c-2", "type": 1009, "value": "  Example:\n  \"= (3 + 4) * 5\"  ", "color": "", "enabled": true, "index": 1},
+					{"id": "cs-1", "type": 99999, "name": "Calculator script", "byteCode": "` + csB64 + `", "enabled": true, "index": 2},
+					{"id": "msg-1", "type": 10, "text": "@%user% %calculatorResponse%", "pin": false, "pinToStreamEnd": false, "useBot": true, "fallback": true, "enabled": true, "index": 3}
+				],
+				"triggers": [
+					{"id": "trg-calc", "type": 401, "commandId": "cmd-calc", "enabled": true}
+				]
+			}]
+		}
+	}`
+
+	pkg, err := DecodeString(jsonExport)
+	require.NoError(t, err)
+
+	res := MapPackage(pkg, MapOptions{CSharpPluginUUID: "com.mrpoundsign.towncrier.sbcompat"})
+	require.Equal(t, 1, res.Summary.SupportedActions)
+	require.Equal(t, 0, res.Summary.PartialActions)
+	require.Equal(t, 0, res.Summary.UnsupportedActions)
+	require.Equal(t, 0, res.Summary.UnsupportedSteps)
+	require.Equal(t, 1, res.Summary.TotalCSharpScripts)
+	require.Equal(t, 1, res.Summary.TotalCommands)
+
+	require.Len(t, res.Actions, 1)
+	act := res.Actions[0]
+	require.Equal(t, StatusSupported, act.Status)
+	require.Len(t, act.Action.SubActions, 4)
+
+	require.Equal(t, "comment", act.Action.SubActions[0].Kind)
+	require.Equal(t, "CALCULATOR by PhaiTing", act.Action.SubActions[0].Text)
+	require.Equal(t, "Comment (CALCULATOR by PhaiTing)", act.SubActionReports[0].SourceName)
+
+	require.Equal(t, "comment", act.Action.SubActions[1].Kind)
+	require.Equal(t, "Comment (Example: \"= (3 + 4) * 5\")", act.SubActionReports[1].SourceName)
+
+	require.Equal(t, "plugin_action", act.Action.SubActions[2].Kind)
+	require.Equal(t, "run_csharp_script", act.Action.SubActions[2].PluginActionID)
+
+	send := act.Action.SubActions[3]
+	require.Equal(t, "send_chat", send.Kind)
+	require.Equal(t, "twitch", send.Platform)
+	require.Equal(t, "bot", send.SendAs)
+	require.Equal(t, "@%user% %calculatorResponse%", send.Text)
+	require.Equal(t, "Twitch: Send Message", act.SubActionReports[3].SourceName)
+}
+
+func TestMapPackageUnsupportedStepsSummaryCount(t *testing.T) {
+	t.Parallel()
+	jsonExport := `{
+		"data": {
+			"commands": [
+				{"id": "cmd-1", "name": "TestCmd", "enabled": true, "command": "!test"}
+			],
+			"actions": [{
+				"id": "act-mixed",
+				"name": "Mixed Action",
+				"enabled": true,
+				"subActions": [
+					{"id": "s-ok", "type": 123, "variableName": "x", "value": "1", "enabled": true},
+					{"id": "s-unsup-1", "type": 88888, "enabled": true},
+					{"id": "s-unsup-2", "type": 88889, "enabled": true},
+					{"id": "s-if", "type": 120, "input": "%x%", "operation": "0", "value": "1", "enabled": true, "subActions": [
+						{"id": "b-then", "type": 99901, "subActions": [
+							{"id": "s-unsup-nested", "type": 88890, "enabled": true}
+						]}
+					]}
+				],
+				"triggers": [
+					{"id": "trg-1", "type": 401, "commandId": "cmd-1", "enabled": true}
+				]
+			}]
+		}
+	}`
+
+	pkg, err := DecodeString(jsonExport)
+	require.NoError(t, err)
+
+	res := MapPackage(pkg, MapOptions{})
+	require.Len(t, res.Actions, 1)
+	require.Equal(t, StatusPartial, res.Actions[0].Status)
+	require.Equal(t, 0, res.Summary.UnsupportedActions)
+	require.Equal(t, 3, res.Summary.UnsupportedSteps)
+}

@@ -429,11 +429,15 @@ func (d *SBImportDialog) refreshPreview() {
 	}
 
 	s := d.result.Summary
+	unsupportedLbl := fmt.Sprintf("%d Unsupported Steps", s.UnsupportedSteps)
+	if s.UnsupportedSteps == 1 {
+		unsupportedLbl = "1 Unsupported Step"
+	}
 	pills := []fyne.CanvasObject{
 		NewBadgePill(fmt.Sprintf("%d Supported", s.SupportedActions), badgeEmerald),
 		NewBadgePill(fmt.Sprintf("%d Partial", s.PartialActions), badgeAmber),
 		NewBadgePill(fmt.Sprintf("%d C# Code", s.TotalCSharpScripts), badgeSky),
-		NewBadgePill(fmt.Sprintf("%d Unsupported", s.UnsupportedActions), badgeRose),
+		NewBadgePill(unsupportedLbl, badgeRose),
 	}
 	if s.TotalCommands > 0 {
 		pills = append(pills, NewBadgePill(fmt.Sprintf("%d Commands", s.TotalCommands), badgeSlate))

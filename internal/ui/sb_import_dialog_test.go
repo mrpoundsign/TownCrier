@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
@@ -302,4 +303,78 @@ func TestNestedIfElseSliceHelpersAndCSharpViewerGuard(t *testing.T) {
 	view.Refresh()
 
 	require.NotEmpty(t, view.actionsBox.Objects)
+}
+
+func collectCanvasTexts(obj fyne.CanvasObject) []string {
+	if obj == nil {
+		return nil
+	}
+	var out []string
+	switch v := obj.(type) {
+	case *canvas.Text:
+		out = append(out, v.Text)
+	case *fyne.Container:
+		for _, child := range v.Objects {
+			out = append(out, collectCanvasTexts(child)...)
+		}
+	case *container.Scroll:
+		out = append(out, collectCanvasTexts(v.Content)...)
+	case *container.ThemeOverride:
+		out = append(out, collectCanvasTexts(v.Content)...)
+	}
+	return out
+}
+
+func TestSBImportDialogUnsupportedStepsPill(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("SB Import Unsupported Steps Pill Test")
+	defer win.Close()
+
+	dlg := NewSBImportDialog(win, sess, nil, nil)
+
+	twoUnsupportedJSON := `{
+		"data": {
+			"commands": [{"id": "c1", "name": "Cmd", "enabled": true, "command": "!c"}],
+			"actions": [{
+				"id": "a1",
+				"name": "Partial Two",
+				"subActions": [
+					{"id": "s1", "type": 123, "variableName": "v", "value": "1"},
+					{"id": "u1", "type": 88888},
+					{"id": "u2", "type": 88889}
+				],
+				"triggers": [{"id": "t1", "type": 401, "commandId": "c1"}]
+			}]
+		}
+	}`
+	require.NoError(t, dlg.LoadPayload(twoUnsupportedJSON))
+	require.Equal(t, 0, dlg.Result().Summary.UnsupportedActions)
+	require.Equal(t, 2, dlg.Result().Summary.UnsupportedSteps)
+	require.Contains(t, collectCanvasTexts(dlg.summaryBox), "2 Unsupported Steps")
+
+	oneUnsupportedJSON := `{
+		"data": {
+			"commands": [{"id": "c1", "name": "Cmd", "enabled": true, "command": "!c"}],
+			"actions": [{
+				"id": "a1",
+				"name": "Partial One",
+				"subActions": [
+					{"id": "s1", "type": 123, "variableName": "v", "value": "1"},
+					{"id": "u1", "type": 88888}
+				],
+				"triggers": [{"id": "t1", "type": 401, "commandId": "c1"}]
+			}]
+		}
+	}`
+	require.NoError(t, dlg.LoadPayload(oneUnsupportedJSON))
+	require.Equal(t, 0, dlg.Result().Summary.UnsupportedActions)
+	require.Equal(t, 1, dlg.Result().Summary.UnsupportedSteps)
+	require.Contains(t, collectCanvasTexts(dlg.summaryBox), "1 Unsupported Step")
 }
