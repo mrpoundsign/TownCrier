@@ -128,7 +128,6 @@ type ApplySummary struct {
 var sbTemplateAliases = map[string]string{
 	"username":              "user",
 	"rawinput":              "rawInput",
-	"rawinputescaped":       "rawInput",
 	"userid":                "userId",
 	"targetusername":        "targetUser",
 	"targetuserid":          "targetUserId",

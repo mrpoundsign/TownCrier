@@ -11,9 +11,9 @@ import (
 )
 
 func TestNormalizeTemplate(t *testing.T) {
-	in := "Welcome %userName%! Target=%targetUserName%, arg0=%input0%, arg2=%input2%, bits=%bits%, viewers=%viewers%, scene=%currentScene%, literal 50% off, keep=%global.count%"
+	in := "Welcome %userName%! Target=%targetUserName%, arg0=%input0%, arg2=%input2%, esc=%rawInputEscaped%, bits=%bits%, viewers=%viewers%, scene=%currentScene%, literal 50% off, keep=%global.count%"
 	got := NormalizeTemplate(in)
-	want := "Welcome %user%! Target=%targetUser%, arg0=%arg0%, arg2=%arg2%, bits=%amount%, viewers=%count%, scene=%obs.scene%, literal 50% off, keep=%global.count%"
+	want := "Welcome %user%! Target=%targetUser%, arg0=%arg0%, arg2=%arg2%, esc=%rawInputEscaped%, bits=%amount%, viewers=%count%, scene=%obs.scene%, literal 50% off, keep=%global.count%"
 	require.Equal(t, want, got)
 }
 

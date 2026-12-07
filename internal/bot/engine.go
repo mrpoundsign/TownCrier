@@ -527,11 +527,12 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 
 	// 1. Evaluate chat commands
 	if ev.Kind == chat.EventKindMessage {
+		cmdText := stripReplyMentionForCommand(ev)
 		for _, cmd := range cfg.Commands {
 			if !cmd.Enabled || strings.TrimSpace(cmd.ActionID) == "" {
 				continue
 			}
-			matched, rawInput, positional := matchCommandPattern(cmd, ev.Text)
+			matched, rawInput, positional, captures := matchCommandPattern(cmd, cmdText)
 			if !matched {
 				continue
 			}
@@ -542,6 +543,9 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 				continue
 			}
 			args := buildEventArgs(ev, rawInput, positional)
+			if len(captures) > 0 {
+				maps.Copy(args, captures)
+			}
 			args["triggerName"] = "Command"
 			args["command"] = cmd.Trigger
 			args["commandId"] = cmd.ID
@@ -657,6 +661,16 @@ func (e *Engine) injectCachedBroadcasterArgs(args map[string]string, platform st
 	}
 	if args["broadcastUserId"] == "" && id != "" {
 		args["broadcastUserId"] = id
+	}
+	broadcaster := login
+	if broadcaster == "" {
+		broadcaster = disp
+	}
+	if args["broadcaster"] == "" && broadcaster != "" {
+		args["broadcaster"] = broadcaster
+	}
+	if args["broadcasterId"] == "" && id != "" {
+		args["broadcasterId"] = id
 	}
 }
 
@@ -863,10 +877,13 @@ func (e *Engine) evaluateVoiceTranscript(transcript string, dryRun bool) VoiceTr
 		}
 		for _, d := range dispatches {
 			args := map[string]string{
+				"user":        "",
+				"displayName": "",
 				"transcript":  d.text,
 				"rawInput":    d.text,
 				"voicePhrase": d.vc.Phrase,
 			}
+			e.injectCachedBroadcasterArgs(args, "twitch")
 			e.dispatchActionByID(cfg, d.vc.ActionID, args, "", "", "", "", false)
 		}
 	}
@@ -1008,6 +1025,11 @@ func (e *Engine) TestActionByID(ctx context.Context, actionIDOrName string, args
 	if inputCopy == nil {
 		inputCopy = make(map[string]string)
 	}
+	plat := strings.TrimSpace(inputCopy["platform"])
+	if plat == "" {
+		plat = "twitch"
+	}
+	e.injectCachedBroadcasterArgs(inputCopy, plat)
 	res := &ActionRunResult{
 		ActionID:   found.ID,
 		ActionName: traceActionLabel(found.Name, found.ID),
@@ -1483,11 +1505,14 @@ func (e *Engine) evaluateTimers(now time.Time) {
 			}
 		}
 		args := map[string]string{
+			"user":        "",
+			"displayName": "",
 			"timerId":     tm.ID,
 			"timerName":   tm.Name,
 			"triggerName": "Timed Actions",
 			"chatLines":   strconv.FormatUint(lines, 10),
 		}
+		e.injectCachedBroadcasterArgs(args, "twitch")
 		e.logf("[Bot] Timer %q fired -> action %q", tm.Name, tm.ActionID)
 		e.dispatchActionByID(cfg, tm.ActionID, args, "", "", "", "", false)
 	}

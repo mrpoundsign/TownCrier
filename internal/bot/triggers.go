@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -138,10 +139,30 @@ func (ct *cooldownTracker) resetAllUsers(key string) {
 	}
 }
 
-func matchCommandPattern(cmd config.BotCommandDef, text string) (matched bool, rawInput string, positional []string) {
+func stripReplyMentionForCommand(ev *chat.Event) string {
+	if ev == nil {
+		return ""
+	}
+	text := strings.TrimSpace(ev.Text)
+	if !ev.IsReply || !strings.HasPrefix(text, "@") {
+		return text
+	}
+	sp := strings.IndexFunc(text, unicode.IsSpace)
+	if sp < 0 {
+		return text
+	}
+	mention := strings.TrimRight(strings.TrimPrefix(text[:sp], "@"), ",:")
+	replyUser := strings.TrimSpace(ev.ReplyToUser)
+	if replyUser == "" || strings.EqualFold(mention, replyUser) {
+		return strings.TrimSpace(text[sp+1:])
+	}
+	return text
+}
+
+func matchCommandPattern(cmd config.BotCommandDef, text string) (matched bool, rawInput string, positional []string, captures map[string]string) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
-		return false, "", nil
+		return false, "", nil, nil
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(cmd.MatchMode))
@@ -159,14 +180,14 @@ func matchCommandPattern(cmd config.BotCommandDef, text string) (matched bool, r
 		}
 	}
 	if len(candidates) == 0 {
-		return false, "", nil
+		return false, "", nil, nil
 	}
 
 	for _, pat := range candidates {
 		switch mode {
 		case "regex":
-			expr := pat
-			if !cmd.CaseSensitive && !strings.HasPrefix(expr, "(?i)") {
+			expr := translateDotNetRegex(pat)
+			if !cmd.CaseSensitive && !strings.HasPrefix(expr, "(?i)") && !strings.HasPrefix(expr, "(?-i)") {
 				expr = "(?i)" + expr
 			}
 			re, err := regexp.Compile(expr)
@@ -175,6 +196,14 @@ func matchCommandPattern(cmd config.BotCommandDef, text string) (matched bool, r
 			}
 			locs := re.FindStringSubmatch(trimmed)
 			if locs != nil {
+				captures := make(map[string]string, len(locs)*2)
+				names := re.SubexpNames()
+				for i, val := range locs {
+					captures[fmt.Sprintf("match[%d]", i)] = val
+					if i < len(names) && names[i] != "" {
+						captures[names[i]] = val
+					}
+				}
 				var rest string
 				if len(locs) > 1 {
 					rest = strings.TrimSpace(locs[1])
@@ -184,7 +213,7 @@ func matchCommandPattern(cmd config.BotCommandDef, text string) (matched bool, r
 						rest = strings.TrimSpace(trimmed[locIdx[1]:])
 					}
 				}
-				return true, rest, strings.Fields(rest)
+				return true, rest, strings.Fields(rest), captures
 			}
 
 		case "exact":
@@ -193,7 +222,7 @@ func matchCommandPattern(cmd config.BotCommandDef, text string) (matched bool, r
 				ok = strings.EqualFold(trimmed, pat)
 			}
 			if ok {
-				return true, "", nil
+				return true, "", nil, nil
 			}
 
 		default: // "prefix": exact token match followed by optional arguments
@@ -208,11 +237,11 @@ func matchCommandPattern(cmd config.BotCommandDef, text string) (matched bool, r
 			}
 			if ok {
 				rest := strings.TrimSpace(trimmed[len(head):])
-				return true, rest, fields[1:]
+				return true, rest, fields[1:], nil
 			}
 		}
 	}
-	return false, "", nil
+	return false, "", nil, nil
 }
 
 func userAuthorizedForCommand(cmd config.BotCommandDef, ev *chat.Event, store *Store) bool {
@@ -571,9 +600,13 @@ func buildEventArgs(ev *chat.Event, rawInput string, positional []string) map[st
 		"isModerator":        strconv.FormatBool(isModerator),
 		"isVip":              strconv.FormatBool(isVIP),
 		"isSubscribed":       strconv.FormatBool(isSubscribed),
+		"isSubscriber":       strconv.FormatBool(isSubscribed),
 		"isFounder":          strconv.FormatBool(isFounder),
 		"isReply":            strconv.FormatBool(ev.IsReply),
 		"replyUser":          ev.ReplyToUser,
+		"reply.userName":     "",
+		"reply.msgBody":      "",
+		"userGroups":         "",
 	}
 	if ev.IsReply {
 		args["reply.userName"] = ev.ReplyToUser

@@ -174,10 +174,10 @@ func TestInterpolateTildeGlobalsDateTimeAndCurrentScene(t *testing.T) {
 	}
 
 	got := Interpolate(
-		"d=~deaths~ s=~streak~ vip0=~vips[0]~ lit=~unknown~ sp=~not a global~ | %rawInput% | dt=%date% fmt=%date:yyyy-MM-dd% t=%time% lt=%longtime% ut=%unixtime% fdt=%filedatetime% ud=%utcdate% utm=%utctime% | sc=%currentScene% prev=%previousScene%",
+		"d=~deaths~ s=~streak~ vip0=~vips[0]~ lit=~unknown~ sp=~not a global~ | %rawInput% | dt=%date% fmt=%date:yyyy-MM-dd% t=%time% tf=%time:HH:mm:ss% lt=%longtime% ut=%unixtime% fdt=%filedatetime% ud=%utcdate% udf=%utcdate:yyyy-MM-dd% utm=%utctime% utf=%utctime:HH:mm% | sc=%currentScene% prev=%previousScene%",
 		tc,
 	)
-	want := "d=7 s=boss~raw~%user% vip0=Alice lit=~unknown~ sp=~not a global~ | ~deaths~ should stay literal | dt=2026/04/24 fmt=2026-04-24 t=15:04 lt=15:04:05 ut=1777068245 fdt=2026-04-24_15-04-05 ud=2026/04/24 utm=22:04 | sc=Gameplay prev=Starting"
+	want := "d=7 s=boss~raw~%user% vip0=Alice lit=~unknown~ sp=~not a global~ | ~deaths~ should stay literal | dt=2026/04/24 fmt=2026-04-24 t=15:04 tf=15:04:05 lt=15:04:05 ut=1777068245 fdt=2026-04-24_15-04-05 ud=2026/04/24 udf=2026-04-24 utm=22:04 utf=22:04 | sc=Gameplay prev=Starting"
 	require.Equal(t, want, got)
 
 	// Unpaired '%' or '~' must not abort scanning subsequent tokens.

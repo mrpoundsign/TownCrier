@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -504,7 +505,7 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		e.execIncVarSubAction(sa, st, stepStart)
 
 	case "if_else":
-		lhs := e.interpolate(sa.LHS, st)
+		lhs := normalizeEmptyConditionLHS(sa.LHS, e.interpolate(sa.LHS, st), sa.Operator)
 		rhs := e.interpolate(sa.RHS, st)
 		if st.args == nil {
 			st.args = make(map[string]string)
@@ -1436,6 +1437,13 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		st.args["broadcastUser"] = disp
 		st.args["broadcastUserName"] = res.ResolvedUser
 		st.args["broadcastUserId"] = res.ResolvedID
+		broadcaster := strings.TrimSpace(res.ResolvedUser)
+		if broadcaster == "" {
+			broadcaster = disp
+		}
+		st.args["broadcaster"] = broadcaster
+		st.args["broadcasterId"] = res.ResolvedID
+		st.args["category"] = res.Category
 		st.args["broadcastTitle"] = res.StreamTitle
 		st.args["broadcastGame"] = res.Category
 		st.recordStep("platform_action", "Platform Action (Broadcaster Info)",
@@ -1573,6 +1581,7 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			st.args["targetIsPartner"] = strconv.FormatBool(bType == "partner")
 			st.args["targetIsAffiliate"] = strconv.FormatBool(bType == "affiliate")
 			st.args["game"] = res.Category
+			st.args["category"] = res.Category
 			st.args["gameId"] = res.CategoryID
 			st.args["status"] = res.StreamTitle
 			st.args["tags"] = strings.Join(res.Tags, ", ")
@@ -1587,6 +1596,7 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			delete(st.args, "targetIsPartner")
 			delete(st.args, "targetIsAffiliate")
 			delete(st.args, "game")
+			delete(st.args, "category")
 			delete(st.args, "gameId")
 			delete(st.args, "status")
 			delete(st.args, "tags")
@@ -2104,6 +2114,26 @@ func formatActionIncNumber(val float64, kind string, delta float64) string {
 		return strconv.FormatInt(int64(val), 10)
 	}
 	return strconv.FormatFloat(val, 'f', -1, 64)
+}
+
+func isUnresolvedSingleToken(rawExpr, interpolated string) bool {
+	raw := strings.TrimSpace(rawExpr)
+	return len(raw) >= 3 &&
+		raw[0] == '%' &&
+		raw[len(raw)-1] == '%' &&
+		strings.IndexByte(raw[1:len(raw)-1], '%') < 0 &&
+		strings.IndexFunc(raw[1:len(raw)-1], unicode.IsSpace) < 0 &&
+		strings.TrimSpace(interpolated) == raw
+}
+
+func normalizeEmptyConditionLHS(rawExpr, interpolated, op string) string {
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "empty", "not_empty":
+		if isUnresolvedSingleToken(rawExpr, interpolated) {
+			return ""
+		}
+	}
+	return interpolated
 }
 
 func evalCondition(lhs, op, rhs string, caseInsensitive bool) bool {
@@ -2674,7 +2704,7 @@ func (e *Engine) execWhileSubAction(ctx context.Context, cfg config.BotAutomatio
 		if ctx.Err() != nil || st.broken {
 			break
 		}
-		lhs := e.interpolate(sa.LHS, st)
+		lhs := normalizeEmptyConditionLHS(sa.LHS, e.interpolate(sa.LHS, st), sa.Operator)
 		rhs := e.interpolate(sa.RHS, st)
 		if !evalConditionWithCaptures(lhs, sa.Operator, rhs, sa.IsCaseInsensitive(), st.args) {
 			break

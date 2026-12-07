@@ -484,3 +484,211 @@ func TestNestedRunActionPreservesCallerActionNameAndRelativeBotDataDir(t *testin
 	require.NoError(t, err)
 	require.Contains(t, string(diskBytes), "ok=true")
 }
+
+func TestPhaiTingParityFixes(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID: "act-2param", Name: "2 Param", Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-2p", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "p1=%param1%|p2=%param2%|m0=%match[0]%|m1=%match[1]%"},
+			},
+		},
+		{
+			ID: "act-spotlight", Name: "Spotlight Command", Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-sp", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "spot=%spotlightUser%|sub=%isSubscriber%|sub2=%isSubscribed%|bc=%broadcaster%|bcId=%broadcasterId%"},
+			},
+		},
+		{
+			ID: "act-vtimer", Name: "Visual Timer", Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-vt", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "vt=%match[1]%"},
+			},
+		},
+		{
+			ID: "act-note", Name: "Stream Notes", Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "s-note-reply", Kind: "if_else", Enabled: true,
+					LHS: "%reply.msgBody%", Operator: "empty",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "s-note-no-reply", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "note:%rawInput%|msg=%message%|bc=%broadcaster%|ug=%userGroups%|reply=none"},
+					},
+					ElseSubActions: []config.BotSubActionDef{
+						{ID: "s-note-with-reply", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "note:%rawInput%|msg=%message%|bc=%broadcaster%|ru=%reply.userName%|rb=%reply.msgBody%"},
+					},
+				},
+			},
+		},
+		{
+			ID: "act-unset", Name: "Unset And Voice", Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "s-unset-check", Kind: "if_else", Enabled: true,
+					LHS: "%neverSetVar%", Operator: "empty",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "s-unset-empty", Kind: "set_var", Enabled: true, Scope: "arg", Key: "unsetResult", Value: "empty"},
+					},
+					ElseSubActions: []config.BotSubActionDef{
+						{ID: "s-unset-not-empty", Kind: "set_var", Enabled: true, Scope: "arg", Key: "unsetResult", Value: "not-empty"},
+					},
+				},
+				{
+					ID: "s-not-empty-check", Kind: "if_else", Enabled: true,
+					LHS: "%neverSetVar%", Operator: "not_empty",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "s-not-empty-then", Kind: "set_var", Enabled: true, Scope: "arg", Key: "notEmptyResult", Value: "truthy"},
+					},
+					ElseSubActions: []config.BotSubActionDef{
+						{ID: "s-not-empty-else", Kind: "set_var", Enabled: true, Scope: "arg", Key: "notEmptyResult", Value: "falsy"},
+					},
+				},
+				{
+					ID: "s-lit-pct-check", Kind: "if_else", Enabled: true,
+					LHS: "%not a token%", Operator: "empty",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "s-lit-empty", Kind: "set_var", Enabled: true, Scope: "arg", Key: "litResult", Value: "empty"},
+					},
+					ElseSubActions: []config.BotSubActionDef{
+						{ID: "s-lit-not-empty", Kind: "set_var", Enabled: true, Scope: "arg", Key: "litResult", Value: "literal"},
+					},
+				},
+				{
+					ID: "s-user-eq", Kind: "if_else", Enabled: true,
+					LHS: "%user%", Operator: "eq", RHS: "",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "s-user-blank", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "voice:nouser|bc=%broadcaster%|tr=%transcript%"},
+					},
+					ElseSubActions: []config.BotSubActionDef{
+						{ID: "s-user-present", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "voice:user=%user%"},
+					},
+				},
+			},
+		},
+	}
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{ID: "cmd-2p", Name: "2 Param", Enabled: true, Trigger: `!2param (?<param1>\S+)(\s+(?<param2>\S+))?`, MatchMode: "regex", ActionID: "act-2param"},
+		{ID: "cmd-sp", Name: "Spotlight", Enabled: true, Trigger: `!spotlight @?(?<spotlightUser>.*)`, MatchMode: "regex", ActionID: "act-spotlight"},
+		{ID: "cmd-vt", Name: "Visual Timer", Enabled: true, Trigger: `!vtimer (.*)`, MatchMode: "regex", ActionID: "act-vtimer"},
+		{ID: "cmd-note", Name: "Stream Notes", Enabled: true, Trigger: "!note", MatchMode: "prefix", ActionID: "act-note"},
+	}
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-clip", Name: "Voice Clip", Enabled: true, Phrase: "clip it", MatchMode: "contains", IgnoreWakeWord: true, ActionID: "act-unset"},
+	}
+
+	var mu sync.Mutex
+	var sent []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		LookupBroadcasterInfo: func(platform string) (string, string, string) {
+			if platform == "twitch" {
+				return "999", "mrpoundsign", "MrPoundsign"
+			}
+			return "", "", ""
+		},
+		SendChat: func(_ context.Context, _ string, _ string, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			sent = append(sent, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. Regex commands with .NET named captures & %match[N]% + subscriber/broadcaster aliases.
+	eng.OnEvent(&chat.Event{
+		Platform:    "twitch",
+		Kind:        chat.EventKindMessage,
+		UserID:      "u1",
+		UserName:    "alice",
+		DisplayName: "Alice",
+		Roles:       []string{"subscriber"},
+		Text:        "!2param foo bar",
+	})
+	eng.OnEvent(&chat.Event{
+		Platform:    "twitch",
+		Kind:        chat.EventKindMessage,
+		UserID:      "u1",
+		UserName:    "alice",
+		DisplayName: "Alice",
+		Roles:       []string{"subscriber"},
+		Text:        "!spotlight @Bob",
+	})
+	eng.OnEvent(&chat.Event{
+		Platform:    "twitch",
+		Kind:        chat.EventKindMessage,
+		UserID:      "u1",
+		UserName:    "alice",
+		DisplayName: "Alice",
+		Text:        "!vtimer 5:00",
+	})
+
+	// 2. Twitch reply strips leading @replyUser before prefix command matching while keeping full %message%.
+	eng.OnEvent(&chat.Event{
+		Platform:    "twitch",
+		Kind:        chat.EventKindMessage,
+		UserID:      "u2",
+		UserName:    "bob",
+		DisplayName: "Bob",
+		IsReply:     true,
+		ReplyToUser: "KarenChauDesigns",
+		ReplyToText: "Check this out",
+		Text:        "@KarenChauDesigns !note great idea",
+	})
+	// Non-reply @mention before !note must NOT match prefix command.
+	eng.OnEvent(&chat.Event{
+		Platform:    "twitch",
+		Kind:        chat.EventKindMessage,
+		UserID:      "u2",
+		UserName:    "bob",
+		DisplayName: "Bob",
+		IsReply:     false,
+		Text:        "@KarenChauDesigns !note should not fire",
+	})
+	// Non-reply !note must have empty %reply.msgBody% and %userGroups%.
+	eng.OnEvent(&chat.Event{
+		Platform:    "twitch",
+		Kind:        chat.EventKindMessage,
+		UserID:      "u2",
+		UserName:    "bob",
+		DisplayName: "Bob",
+		Text:        "!note solo note",
+	})
+
+	// 3. Voice trigger seeds %user%="" and %broadcaster%.
+	ev := eng.OnVoiceTranscript("Clip it.")
+	require.True(t, ev.Matches[0].Fired)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(sent) == 6
+	}, 2*time.Second, 10*time.Millisecond)
+
+	mu.Lock()
+	gotSent := append([]string(nil), sent...)
+	mu.Unlock()
+	require.Contains(t, gotSent, "p1=foo|p2=bar|m0=!2param foo bar|m1=foo")
+	require.Contains(t, gotSent, "spot=Bob|sub=true|sub2=true|bc=mrpoundsign|bcId=999")
+	require.Contains(t, gotSent, "vt=5:00")
+	require.Contains(t, gotSent, "note:great idea|msg=@KarenChauDesigns !note great idea|bc=mrpoundsign|ru=KarenChauDesigns|rb=Check this out")
+	require.Contains(t, gotSent, "note:solo note|msg=!note solo note|bc=mrpoundsign|ug=|reply=none")
+	require.Contains(t, gotSent, "voice:nouser|bc=mrpoundsign|tr=Clip it.")
+
+	// 4. TestActionByID injects broadcaster args and empty/not_empty handles unresolved single %token%.
+	testRes, err := eng.TestActionByID(context.Background(), "act-unset", nil)
+	require.NoError(t, err)
+	require.Equal(t, "completed", testRes.Status)
+	require.Equal(t, "empty", testRes.FinalArgs["unsetResult"])
+	require.Equal(t, "falsy", testRes.FinalArgs["notEmptyResult"])
+	require.Equal(t, "literal", testRes.FinalArgs["litResult"])
+	require.Equal(t, "mrpoundsign", testRes.FinalArgs["broadcaster"])
+	require.Equal(t, "999", testRes.FinalArgs["broadcasterId"])
+}

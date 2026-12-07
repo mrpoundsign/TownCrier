@@ -328,6 +328,15 @@ func evalToken(token string, ctx TemplateContext) (string, bool) {
 	if strings.HasPrefix(lower, "date:") && len(trimmed) > len("date:") {
 		return formatSBDateLayout(ctxNow(ctx), trimmed[len("date:"):]), true
 	}
+	if strings.HasPrefix(lower, "time:") && len(trimmed) > len("time:") {
+		return formatSBDateLayout(ctxNow(ctx), trimmed[len("time:"):]), true
+	}
+	if strings.HasPrefix(lower, "utcdate:") && len(trimmed) > len("utcdate:") {
+		return formatSBDateLayout(ctxNow(ctx).UTC(), trimmed[len("utcdate:"):]), true
+	}
+	if strings.HasPrefix(lower, "utctime:") && len(trimmed) > len("utctime:") {
+		return formatSBDateLayout(ctxNow(ctx).UTC(), trimmed[len("utctime:"):]), true
+	}
 	return "", false
 }
 
