@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -469,10 +470,11 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			st.recordStep(kind, "Send Chat", "Skipped: no target or connected outbound chat platforms", StepStatusWarning, time.Since(stepStart))
 			return
 		}
-		ch := strings.TrimSpace(sa.Channel)
+		ch := strings.TrimSpace(e.interpolate(sa.Channel, st))
 		if ch == "" {
 			ch = st.channel
 		}
+		replyTo := strings.TrimSpace(e.interpolate(sa.ReplyToMessageID, st))
 		var errParts []string
 		for _, plat := range targets {
 			asAnn := false
@@ -481,7 +483,7 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 				asAnn = sa.AsAnnouncement
 				sendAs = sa.SendAs
 			}
-			if err := e.bridge.SendChat(ctx, plat, ch, text, "", asAnn, sendAs); err != nil {
+			if err := e.bridge.SendChat(ctx, plat, ch, text, replyTo, asAnn, sendAs); err != nil {
 				e.logf("[Bot] Send Chat (%s) failed: %v", plat, err)
 				errParts = append(errParts, fmt.Sprintf("%s: %v", plat, err))
 			}
@@ -899,6 +901,15 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 	case "deck_visual":
 		e.execDeckVisualSubAction(cfg, sa, st)
 
+	case "quote":
+		e.execQuoteSubAction(sa, st)
+
+	case "input_dialog":
+		e.execInputDialogSubAction(ctx, sa, st)
+
+	case "run_program":
+		e.execRunProgramSubAction(ctx, cfg, sa, st)
+
 	case "notification":
 		title := strings.TrimSpace(e.interpolate(sa.Title, st))
 		if title == "" {
@@ -936,7 +947,7 @@ func (e *Engine) execDeckVisualSubAction(cfg config.BotAutomationConfig, sa conf
 				break
 			}
 		}
-		if targetAct == nil && targetID != strings.TrimSpace(st.args["actionId"]) {
+		if targetAct == nil && targetID != strings.TrimSpace(st.args["actionId"]) && sa.DeckVisual == nil {
 			st.recordStep("deck_visual", "Set Deck Visual", fmt.Sprintf("Skipped: target action %q not found", rawTarget), StepStatusWarning, time.Since(stepStart))
 			return
 		}
@@ -964,7 +975,14 @@ func (e *Engine) execDeckVisualSubAction(cfg config.BotAutomationConfig, sa conf
 	defBg := DefaultBotDeckBg
 	defIcon := DefaultBotDeckIcon
 	defState := 0
-	if targetAct != nil {
+	if existing, ok := e.ActionVisual(targetID); ok {
+		defTitle = existing.Title
+		defSubtitle = existing.Subtitle
+		defColor = existing.Color
+		defBg = existing.BackgroundColor
+		defIcon = existing.Icon
+		defState = existing.State
+	} else if targetAct != nil {
 		def := DefaultBotActionVisual(*targetAct)
 		defTitle = def.Title
 		defSubtitle = def.Subtitle
@@ -1684,6 +1702,14 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		if mode == "" {
 			mode = "enable"
 		}
+	case "toggle_reward_group":
+		if target == "" {
+			fail("reward group name is required")
+			return
+		}
+		if mode == "" {
+			mode = "enable"
+		}
 	case "chat_mode":
 		if mode == "" {
 			mode = "slow_on"
@@ -1739,6 +1765,7 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		Tags:        tags,
 		Choices:     choices,
 		Cost:        cost,
+		Count:       sa.Count,
 		Duration:    sa.DurationSeconds,
 		ExtraID:     target,
 	})
@@ -1751,6 +1778,89 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		st.args = make(map[string]string)
 	}
 	delete(st.args, "platformActionError")
+	switch op {
+	case "viewer_count":
+		st.args["viewerCount"] = strconv.Itoa(res.IntResult)
+		if res.BoolResult != nil {
+			st.args["isLive"] = strconv.FormatBool(*res.BoolResult)
+		}
+	case "follower_count":
+		st.args["followerCount"] = strconv.Itoa(res.IntResult)
+	case "team_info":
+		var teams []struct {
+			ID              string `json:"id"`
+			TeamName        string `json:"team_name"`
+			TeamDisplayName string `json:"team_display_name"`
+		}
+		if strings.TrimSpace(res.JSONResult) != "" {
+			_ = json.Unmarshal([]byte(res.JSONResult), &teams)
+		}
+		st.args["teamCount"] = strconv.Itoa(len(teams))
+		if len(teams) > 0 {
+			st.args["foundTeam"] = "True"
+			st.args["teamId"] = teams[0].ID
+			st.args["teamName"] = teams[0].TeamName
+			st.args["teamDisplayName"] = teams[0].TeamDisplayName
+		} else {
+			st.args["foundTeam"] = "False"
+			delete(st.args, "teamId")
+			delete(st.args, "teamName")
+			delete(st.args, "teamDisplayName")
+		}
+	case "random_users":
+		var users []struct {
+			ID          string `json:"ID"`
+			Login       string `json:"Login"`
+			DisplayName string `json:"DisplayName"`
+		}
+		if strings.TrimSpace(res.JSONResult) != "" {
+			_ = json.Unmarshal([]byte(res.JSONResult), &users)
+		}
+		st.args["randomUsersCount"] = strconv.Itoa(len(users))
+		for i, u := range users {
+			disp := u.DisplayName
+			if disp == "" {
+				disp = u.Login
+			}
+			st.args[fmt.Sprintf("randomUser%d", i)] = disp
+			st.args[fmt.Sprintf("randomUserName%d", i)] = u.Login
+			st.args[fmt.Sprintf("randomUserId%d", i)] = u.ID
+		}
+		if len(users) > 0 {
+			disp := users[0].DisplayName
+			if disp == "" {
+				disp = users[0].Login
+			}
+			st.args["randomUser"] = disp
+			st.args["randomUserName"] = users[0].Login
+			st.args["randomUserId"] = users[0].ID
+		}
+	case "present_user":
+		var payload struct {
+			Total int `json:"total"`
+			User  *struct {
+				ID          string `json:"ID"`
+				Login       string `json:"Login"`
+				DisplayName string `json:"DisplayName"`
+			} `json:"user"`
+		}
+		if strings.TrimSpace(res.JSONResult) != "" {
+			_ = json.Unmarshal([]byte(res.JSONResult), &payload)
+		}
+		st.args["presentUserCount"] = strconv.Itoa(payload.Total)
+		if payload.User != nil && (payload.User.ID != "" || payload.User.Login != "") {
+			disp := payload.User.DisplayName
+			if disp == "" {
+				disp = payload.User.Login
+			}
+			st.args["presentUserFound"] = "True"
+			st.args["presentUser"] = disp
+			st.args["presentUserName"] = payload.User.Login
+			st.args["presentUserId"] = payload.User.ID
+		} else {
+			st.args["presentUserFound"] = "False"
+		}
+	}
 	if res.ClipURL != "" {
 		st.args["clipUrl"] = res.ClipURL
 		if saveKey := strings.TrimSpace(sa.SaveVar); saveKey != "" {
@@ -1785,6 +1895,18 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			label = res.ResolvedTitle
 		}
 		detail = fmt.Sprintf("[%s] Reward %s: %q", plat, mode, label)
+	case "toggle_reward_group":
+		detail = fmt.Sprintf("[%s] Reward group %q → %s", plat, target, mode)
+	case "viewer_count":
+		detail = fmt.Sprintf("[%s] Viewer count → %d", plat, res.IntResult)
+	case "follower_count":
+		detail = fmt.Sprintf("[%s] Follower count → %d", plat, res.IntResult)
+	case "team_info":
+		detail = fmt.Sprintf("[%s] Team info (found=%s)", plat, st.args["foundTeam"])
+	case "random_users":
+		detail = fmt.Sprintf("[%s] Random users (%s)", plat, st.args["randomUsersCount"])
+	case "present_user":
+		detail = fmt.Sprintf("[%s] Present user (found=%s)", plat, st.args["presentUserFound"])
 	case "clear_chat":
 		detail = fmt.Sprintf("[%s] Cleared chat", plat)
 	case "chat_mode":
@@ -1898,6 +2020,18 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 		}
 		savedSensitive = e.recordVarChange(st, "session", key, "string", beforeVal, respText, false)
 	}
+	if sa.ParseJSON && respText != "" {
+		var parsed any
+		dec := json.NewDecoder(strings.NewReader(respText))
+		dec.UseNumber()
+		if dec.Decode(&parsed) == nil {
+			prefix := strings.TrimSpace(sa.SaveVar)
+			if prefix == "" {
+				prefix = "json"
+			}
+			flattenJSONToArgs(prefix, parsed, st.args, 0)
+		}
+	}
 	detail := fmt.Sprintf("%s %s → HTTP %d (%d bytes)", method, rawURL, resp.StatusCode, len(raw))
 	if respText != "" {
 		if savedSensitive {
@@ -1943,6 +2077,13 @@ func (e *Engine) execOBSSubAction(ctx context.Context, sa config.BotSubActionDef
 				err = e.obs.SetCurrentProgramScene(opCtx, scene)
 			}
 		}
+	case "get_current_scene":
+		cur := e.obs.ResolveCurrentProgramScene(opCtx)
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		st.args["currentScene"] = cur
+		st.args["obs.scene"] = cur
 	case "previous_scene":
 		err = e.obs.SwitchToPreviousScene(opCtx)
 	case "set_source_visible":
@@ -2038,7 +2179,18 @@ func (e *Engine) execOBSSubAction(ctx context.Context, sa config.BotSubActionDef
 			resp, err = e.obs.CustomRequest(opCtx, reqType, reqData)
 			if err == nil && len(resp) > 0 {
 				if raw, mErr := json.Marshal(resp); mErr == nil {
+					if st.args == nil {
+						st.args = make(map[string]string)
+					}
 					st.args["obsResponse"] = string(raw)
+					if sa.ParseJSON || strings.TrimSpace(sa.Prefix) != "" {
+						prefix := strings.TrimSpace(sa.Prefix)
+						if prefix == "" {
+							prefix = "obsRaw"
+						}
+						st.args[prefix] = string(raw)
+						flattenJSONToArgs(prefix, resp, st.args, 0)
+					}
 				}
 			}
 		}
@@ -2380,12 +2532,28 @@ func (e *Engine) execFileIOSubAction(sa config.BotSubActionDef, st *execState) {
 		st.args["lineCount"] = strconv.Itoa(len(lines))
 		if len(lines) == 0 {
 			st.args[saveVar] = ""
+			st.args["randomLine"] = ""
 			st.recordStep("file_io", "File I/O", fmt.Sprintf("read_random_line %q — file empty", path), StepStatusWarning, time.Since(stepStart))
 			return
 		}
-		picked := lines[rand.IntN(len(lines))]
+		count := sa.Count
+		if count <= 1 {
+			picked := lines[rand.IntN(len(lines))]
+			st.args[saveVar] = picked
+			st.args["randomLine"] = picked
+			st.args["randomLine0"] = picked
+			st.recordStep("file_io", "File I/O", fmt.Sprintf("read_random_line %q -> %%%s%% (%d lines)", filepath.Base(path), saveVar, len(lines)), StepStatusOK, time.Since(stepStart))
+			return
+		}
+		nPick := min(count, len(lines))
+		perm := rand.Perm(len(lines))
+		for i := range nPick {
+			st.args[fmt.Sprintf("randomLine%d", i)] = lines[perm[i]]
+		}
+		picked := lines[perm[0]]
 		st.args[saveVar] = picked
-		st.recordStep("file_io", "File I/O", fmt.Sprintf("read_random_line %q -> %%%s%% (%d lines)", filepath.Base(path), saveVar, len(lines)), StepStatusOK, time.Since(stepStart))
+		st.args["randomLine"] = picked
+		st.recordStep("file_io", "File I/O", fmt.Sprintf("read_random_line %q x%d (%d lines)", filepath.Base(path), nPick, len(lines)), StepStatusOK, time.Since(stepStart))
 
 	case "read_line":
 		content, err := readCapped()
@@ -2412,6 +2580,12 @@ func (e *Engine) execFileIOSubAction(sa config.BotSubActionDef, st *execState) {
 		}
 		trimmed := strings.TrimRight(content, "\r\n")
 		st.args[saveVar] = trimmed
+		lines := splitCleanLines(trimmed, false)
+		st.args[saveVar+"Count"] = strconv.Itoa(len(lines))
+		limit := min(len(lines), 200)
+		for i := range limit {
+			st.args[fmt.Sprintf("line%d", i)] = lines[i]
+		}
 		st.recordStep("file_io", "File I/O", fmt.Sprintf("%s %q -> %%%s%% (%d bytes)", op, filepath.Base(path), saveVar, len(trimmed)), StepStatusOK, time.Since(stepStart))
 
 	case "write_line", "write_text":
@@ -2551,6 +2725,87 @@ func (e *Engine) execBotControlSubAction(sa config.BotSubActionDef, st *execStat
 			return
 		}
 		st.recordStep("bot_control", "Bot Control", fmt.Sprintf("Removed %q (%s) from group %q", uname, plat, target), StepStatusOK, time.Since(stepStart))
+
+	case "user_in_group":
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		if e.store == nil || target == "" {
+			st.args["inGroup"] = "False"
+			st.recordStep("bot_control", "Bot Control", "user_in_group skipped: store unavailable or empty group", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		plat := strings.ToLower(strings.TrimSpace(e.interpolate(sa.Platform, st)))
+		if plat == "" {
+			plat = strings.ToLower(strings.TrimSpace(st.platform))
+		}
+		if plat == "" {
+			plat = "twitch"
+		}
+		uname := strings.TrimSpace(e.interpolate(sa.Key, st))
+		if uname == "" {
+			uname = strings.TrimSpace(st.args["user"])
+		}
+		uid := strings.TrimSpace(st.userID)
+		if uid == "" {
+			uid = strings.TrimSpace(st.args["userId"])
+		}
+		if uname != "" && !strings.EqualFold(uname, strings.TrimSpace(st.args["user"])) {
+			uid = ""
+		}
+		inGrp := false
+		if uid != "" {
+			inGrp = e.store.IsUserInGroup(target, plat, uid)
+		}
+		if !inGrp && uname != "" {
+			inGrp = e.store.IsUserInGroupByName(target, plat, uname)
+		}
+		val := "False"
+		if inGrp {
+			val = "True"
+		}
+		st.args["inGroup"] = val
+		st.recordStep("bot_control", "Bot Control", fmt.Sprintf("user_in_group %q in %q -> %s", uname, target, val), StepStatusOK, time.Since(stepStart))
+
+	case "get_commands":
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		cfg := e.currentBotConfig()
+		var triggers []string
+		type cmdInfo struct {
+			ID      string `json:"id"`
+			Name    string `json:"name"`
+			Group   string `json:"group,omitempty"`
+			Trigger string `json:"trigger"`
+			Enabled bool   `json:"enabled"`
+		}
+		var infos []cmdInfo
+		for _, cmd := range cfg.Commands {
+			if target != "" && !strings.EqualFold(strings.TrimSpace(cmd.Group), target) {
+				continue
+			}
+			if t := strings.TrimSpace(cmd.Trigger); t != "" {
+				triggers = append(triggers, t)
+			}
+			infos = append(infos, cmdInfo{
+				ID:      cmd.ID,
+				Name:    cmd.Name,
+				Group:   cmd.Group,
+				Trigger: cmd.Trigger,
+				Enabled: cmd.Enabled,
+			})
+		}
+		saveVar := strings.TrimSpace(e.interpolate(sa.SaveVar, st))
+		if saveVar == "" {
+			saveVar = "commands"
+		}
+		st.args[saveVar] = strings.Join(triggers, ", ")
+		st.args["commandCount"] = strconv.Itoa(len(infos))
+		if raw, mErr := json.Marshal(infos); mErr == nil {
+			st.args[saveVar+"Json"] = string(raw)
+		}
+		st.recordStep("bot_control", "Bot Control", fmt.Sprintf("get_commands (%d matched) -> %%%s%%", len(infos), saveVar), StepStatusOK, time.Since(stepStart))
 
 	case "pause_queue":
 		ok := e.PauseQueue(target)
@@ -2816,5 +3071,290 @@ var dotNetNamedGroupRe = regexp.MustCompile(`\(\?<([A-Za-z_][A-Za-z0-9_]*)>`)
 func translateDotNetRegex(pat string) string {
 	out := strings.ReplaceAll(pat, "(?I)", "(?i)")
 	return dotNetNamedGroupRe.ReplaceAllString(out, "(?P<$1>")
+}
+
+func (e *Engine) execQuoteSubAction(sa config.BotSubActionDef, st *execState) {
+	stepStart := time.Now()
+	if st.args == nil {
+		st.args = make(map[string]string)
+	}
+	if e.store == nil {
+		st.recordStep("quote", "Quotes", "Warning: bot quote store unavailable", StepStatusWarning, time.Since(stepStart))
+		return
+	}
+	op := strings.ToLower(strings.TrimSpace(sa.Operation))
+	if op == "" {
+		op = "get"
+	}
+	switch op {
+	case "add":
+		text := strings.TrimSpace(e.interpolate(sa.Text, st))
+		if text == "" && strings.TrimSpace(sa.Key) != "" {
+			if canon, ok := resolveActionVarKey(st.args, strings.TrimSpace(sa.Key)); ok {
+				text = strings.TrimSpace(st.args[canon])
+			}
+		}
+		if text == "" {
+			st.recordStep("quote", "Add Quote", "Skipped: quote text is empty", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		plat := strings.ToLower(strings.TrimSpace(st.platform))
+		if plat == "" {
+			plat = "twitch"
+		}
+		user := strings.TrimSpace(st.args["displayName"])
+		if user == "" {
+			user = strings.TrimSpace(st.args["user"])
+		}
+		game := strings.TrimSpace(st.args["category"])
+		if game == "" {
+			game = strings.TrimSpace(st.args["game"])
+		}
+		id, err := e.store.AddQuote(plat, st.userID, user, game, text)
+		if err != nil {
+			st.recordStep("quote", "Add Quote", fmt.Sprintf("Error: %v", err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		st.args["quoteId"] = strconv.Itoa(id)
+		st.args["quote"] = text
+		st.args["quoteCount"] = strconv.Itoa(e.store.QuoteCount())
+		st.recordStep("quote", "Add Quote", fmt.Sprintf("Added quote #%d: %q", id, truncateTraceDetail(text, 120)), StepStatusOK, time.Since(stepStart))
+
+	case "delete":
+		idStr := strings.TrimSpace(e.interpolate(sa.Value, st))
+		id, err := strconv.Atoi(idStr)
+		if err != nil || id <= 0 {
+			st.args["quoteDeleted"] = "False"
+			st.recordStep("quote", "Delete Quote", fmt.Sprintf("Skipped: invalid quote ID %q", idStr), StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		deleted, err := e.store.DeleteQuote(id)
+		if err != nil {
+			st.args["quoteDeleted"] = "False"
+			st.recordStep("quote", "Delete Quote", fmt.Sprintf("Error: %v", err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		if deleted {
+			st.args["quoteDeleted"] = "True"
+		} else {
+			st.args["quoteDeleted"] = "False"
+		}
+		st.args["quoteCount"] = strconv.Itoa(e.store.QuoteCount())
+		st.recordStep("quote", "Delete Quote", fmt.Sprintf("Quote #%d deleted=%s", id, st.args["quoteDeleted"]), StepStatusOK, time.Since(stepStart))
+
+	default: // "get"
+		var (
+			entry QuoteEntry
+			found bool
+		)
+		if strings.EqualFold(strings.TrimSpace(sa.Mode), "by_id") {
+			idStr := strings.TrimSpace(e.interpolate(sa.Value, st))
+			if id, err := strconv.Atoi(idStr); err == nil && id > 0 {
+				entry, found = e.store.GetQuote(id)
+			}
+		} else {
+			entry, found = e.store.GetRandomQuote()
+		}
+		st.args["quoteCount"] = strconv.Itoa(e.store.QuoteCount())
+		if !found {
+			st.args["quoteFound"] = "False"
+			st.args["quote"] = ""
+			st.args["quoteId"] = "0"
+			st.recordStep("quote", "Get Quote", "No quote found", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		st.args["quoteFound"] = "True"
+		st.args["quoteId"] = strconv.Itoa(entry.ID)
+		st.args["quote"] = entry.Quote
+		st.args["quoteUser"] = entry.UserName
+		st.args["quoteUserId"] = entry.UserID
+		st.args["quoteGame"] = entry.GameName
+		st.args["quoteTimestamp"] = time.Unix(entry.Timestamp, 0).Local().Format("2006-01-02 15:04:05")
+		if !st.isTest && st.depth < 2 {
+			e.OnPluginTrigger("quote_show", map[string]string{
+				"quoteId":        st.args["quoteId"],
+				"quote":          entry.Quote,
+				"quoteUser":      entry.UserName,
+				"quoteUserId":    entry.UserID,
+				"quoteGame":      entry.GameName,
+				"quoteTimestamp": st.args["quoteTimestamp"],
+				"platform":       entry.Platform,
+			})
+		}
+		st.recordStep("quote", "Get Quote", fmt.Sprintf("Quote #%d: %q", entry.ID, truncateTraceDetail(entry.Quote, 120)), StepStatusOK, time.Since(stepStart))
+	}
+}
+
+func (e *Engine) execInputDialogSubAction(ctx context.Context, sa config.BotSubActionDef, st *execState) {
+	stepStart := time.Now()
+	if st.args == nil {
+		st.args = make(map[string]string)
+	}
+	title := strings.TrimSpace(e.interpolate(sa.Title, st))
+	if title == "" {
+		title = "Input Required"
+	}
+	prompt := strings.TrimSpace(e.interpolate(sa.Text, st))
+	defVal := e.interpolate(sa.DefaultValue, st)
+	saveVar := strings.TrimSpace(e.interpolate(sa.SaveVar, st))
+	if saveVar == "" {
+		saveVar = "userInput"
+	}
+	if e.bridge.PromptInput != nil && !st.isTest {
+		val, ok := e.bridge.PromptInput(ctx, title, prompt, defVal)
+		if ok {
+			st.args[saveVar] = val
+			st.args["inputCanceled"] = "False"
+			st.recordStep("input_dialog", "Input Dialog", fmt.Sprintf("%s -> %%%s%% = %q", title, saveVar, truncateTraceDetail(val, 120)), StepStatusOK, time.Since(stepStart))
+			return
+		}
+		st.args[saveVar] = defVal
+		st.args["inputCanceled"] = "True"
+		st.recordStep("input_dialog", "Input Dialog", fmt.Sprintf("%s canceled (used default %q)", title, truncateTraceDetail(defVal, 80)), StepStatusWarning, time.Since(stepStart))
+		return
+	}
+	st.args[saveVar] = defVal
+	st.args["inputCanceled"] = "False"
+	st.recordStep("input_dialog", "Input Dialog", fmt.Sprintf("%s -> %%%s%% = %q (headless default)", title, saveVar, truncateTraceDetail(defVal, 120)), StepStatusOK, time.Since(stepStart))
+}
+
+func (e *Engine) execRunProgramSubAction(ctx context.Context, cfg config.BotAutomationConfig, sa config.BotSubActionDef, st *execState) {
+	stepStart := time.Now()
+	if st.args == nil {
+		st.args = make(map[string]string)
+	}
+	if !cfg.AllowRunProgram || !sa.Approved {
+		msg := "Blocked: Run Program requires BotAutomationConfig.AllowRunProgram opt-in and per-step approval"
+		if e.bridge.Logf != nil {
+			e.bridge.Logf("[Bot] %s (target=%q)", msg, sa.FilePath)
+		}
+		st.recordStep("run_program", "Run Program", msg, StepStatusWarning, time.Since(stepStart))
+		return
+	}
+	prog := strings.TrimSpace(e.interpolate(sa.FilePath, st))
+	if prog == "" {
+		st.recordStep("run_program", "Run Program", "Skipped: program path is empty", StepStatusWarning, time.Since(stepStart))
+		return
+	}
+	argStr := e.interpolate(sa.ProgramArgs, st)
+	args := splitShellArgs(argStr)
+	workDir := strings.TrimSpace(e.interpolate(sa.WorkingDir, st))
+
+	if sa.WaitForExit {
+		runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(runCtx, prog, args...)
+		if workDir != "" {
+			cmd.Dir = workDir
+		}
+		outBytes, err := cmd.CombinedOutput()
+		if len(outBytes) > 64*1024 {
+			outBytes = outBytes[:64*1024]
+		}
+		outText := strings.TrimSpace(string(outBytes))
+		if saveVar := strings.TrimSpace(e.interpolate(sa.SaveVar, st)); saveVar != "" {
+			st.args[saveVar] = outText
+		}
+		if err != nil {
+			exitCode := 1
+			if cmd.ProcessState != nil {
+				exitCode = cmd.ProcessState.ExitCode()
+			}
+			st.args["programExitCode"] = strconv.Itoa(exitCode)
+			st.recordStep("run_program", "Run Program", fmt.Sprintf("%s exited with error: %v", filepath.Base(prog), err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		st.args["programExitCode"] = "0"
+		st.recordStep("run_program", "Run Program", fmt.Sprintf("Ran %s (exit 0)", filepath.Base(prog)), StepStatusOK, time.Since(stepStart))
+		return
+	}
+
+	cmd := exec.Command(prog, args...)
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	if err := cmd.Start(); err != nil {
+		st.recordStep("run_program", "Run Program", fmt.Sprintf("Start %s failed: %v", filepath.Base(prog), err), StepStatusError, time.Since(stepStart))
+		return
+	}
+	go func() { _ = cmd.Wait() }()
+	st.recordStep("run_program", "Run Program", "Started "+filepath.Base(prog), StepStatusOK, time.Since(stepStart))
+}
+
+func flattenJSONToArgs(prefix string, val any, dst map[string]string, depth int) {
+	if dst == nil || depth > 8 || val == nil {
+		return
+	}
+	switch v := val.(type) {
+	case map[string]any:
+		for k, item := range v {
+			key := k
+			if prefix != "" {
+				key = prefix + "." + k
+			}
+			flattenJSONToArgs(key, item, dst, depth+1)
+		}
+	case []any:
+		if prefix != "" {
+			dst[prefix+".length"] = strconv.Itoa(len(v))
+		}
+		limit := min(len(v), 50)
+		for i := range limit {
+			key := fmt.Sprintf("%s.%d", prefix, i)
+			if prefix == "" {
+				key = strconv.Itoa(i)
+			}
+			flattenJSONToArgs(key, v[i], dst, depth+1)
+		}
+	case string:
+		if prefix != "" {
+			dst[prefix] = v
+		}
+	case json.Number:
+		if prefix != "" {
+			dst[prefix] = v.String()
+		}
+	case bool:
+		if prefix != "" {
+			dst[prefix] = strconv.FormatBool(v)
+		}
+	default:
+		if prefix != "" {
+			dst[prefix] = fmt.Sprint(v)
+		}
+	}
+}
+
+func splitShellArgs(raw string) []string {
+	var args []string
+	var cur strings.Builder
+	var quote rune
+	inToken := false
+	for _, r := range raw {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+		case r == '"' || r == '\'':
+			quote = r
+			inToken = true
+		case unicode.IsSpace(r):
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteRune(r)
+			inToken = true
+		}
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args
 }
 

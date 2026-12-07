@@ -371,7 +371,8 @@ func isAnyPaidEventKind(k chat.EventKind) bool {
 		chat.EventKindSuperChat,
 		chat.EventKindSuperSticker,
 		chat.EventKindGift,
-		chat.EventKindCharityDonation:
+		chat.EventKindCharityDonation,
+		chat.EventKind("donation"):
 		return true
 	default:
 		return false

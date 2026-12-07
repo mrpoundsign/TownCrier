@@ -1366,9 +1366,9 @@ func (c *Connector) UpdateChatSettingsAs(ctx context.Context, mode string, durat
 		payload["follower_mode_duration"] = mins
 	case "follower_off":
 		payload["follower_mode"] = false
-	case "subscriber_on":
+	case "subscriber_on", "sub_on":
 		payload["subscriber_mode"] = true
-	case "subscriber_off":
+	case "subscriber_off", "sub_off":
 		payload["subscriber_mode"] = false
 	case "unique_on":
 		payload["unique_chat_mode"] = true
@@ -2263,4 +2263,236 @@ func (c *Connector) UpdateCustomReward(ctx context.Context, rewardIDOrTitle stri
 		hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(rewardID))
 	_, err = c.doHelixJSON(ctx, hctx, http.MethodPatch, reqURL, patch, nil)
 	return err
+}
+
+// TeamInfo describes a Twitch stream team returned by Helix GET /teams/channel.
+type TeamInfo struct {
+	ID              string `json:"id"`
+	TeamName        string `json:"team_name"`
+	TeamDisplayName string `json:"team_display_name"`
+}
+
+// GetChannelTeams fetches Twitch team memberships for targetLoginOrID (or the broadcaster when empty)
+// via Helix GET /teams/channel.
+func (c *Connector) GetChannelTeams(ctx context.Context, targetLoginOrID string) ([]TeamInfo, error) {
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bID := hctx.broadcasterID
+	if target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(targetLoginOrID), "@")); target != "" {
+		isNumeric := true
+		for i := range len(target) {
+			if target[i] < '0' || target[i] > '9' {
+				isNumeric = false
+				break
+			}
+		}
+		if isNumeric {
+			bID = target
+		} else {
+			resolvedID, updatedTok, uErr := c.resolveTwitchUserID(ctx, hctx, "", target)
+			if uErr != nil {
+				return nil, uErr
+			}
+			hctx.token = updatedTok
+			bID = resolvedID
+		}
+	}
+	var respData struct {
+		Data []struct {
+			ID              string `json:"id"`
+			TeamName        string `json:"team_name"`
+			TeamDisplayName string `json:"team_display_name"`
+		} `json:"data"`
+	}
+	reqURL := fmt.Sprintf("%s/teams/channel?broadcaster_id=%s", hctx.helixBase, url.QueryEscape(bID))
+	if _, err := c.doHelixJSON(ctx, hctx, http.MethodGet, reqURL, nil, &respData); err != nil {
+		return nil, err
+	}
+	out := make([]TeamInfo, 0, len(respData.Data))
+	for _, item := range respData.Data {
+		out = append(out, TeamInfo{
+			ID:              strings.TrimSpace(item.ID),
+			TeamName:        strings.TrimSpace(item.TeamName),
+			TeamDisplayName: strings.TrimSpace(item.TeamDisplayName),
+		})
+	}
+	return out, nil
+}
+
+// GetStreamViewerCount queries the broadcaster's live viewer count via Helix GET /streams.
+func (c *Connector) GetStreamViewerCount(ctx context.Context) (viewerCount int, isLive bool, err error) {
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	var respData struct {
+		Data []struct {
+			ViewerCount int `json:"viewer_count"`
+		} `json:"data"`
+	}
+	reqURL := fmt.Sprintf("%s/streams?user_id=%s", hctx.helixBase, url.QueryEscape(hctx.broadcasterID))
+	if _, err := c.doHelixJSON(ctx, hctx, http.MethodGet, reqURL, nil, &respData); err != nil {
+		return 0, false, err
+	}
+	if len(respData.Data) == 0 {
+		return 0, false, nil
+	}
+	return respData.Data[0].ViewerCount, true, nil
+}
+
+// GetFollowerCount queries the broadcaster's total follower count via Helix GET /channels/followers.
+func (c *Connector) GetFollowerCount(ctx context.Context) (int, error) {
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var respData struct {
+		Total int `json:"total"`
+	}
+	reqURL := fmt.Sprintf("%s/channels/followers?broadcaster_id=%s&first=1",
+		hctx.helixBase, url.QueryEscape(hctx.broadcasterID))
+	if _, err := c.doHelixJSON(ctx, hctx, http.MethodGet, reqURL, nil, &respData); err != nil {
+		return 0, err
+	}
+	return respData.Total, nil
+}
+
+// GetChatters lists users currently connected to the broadcaster's chat via Helix GET /chat/chatters.
+func (c *Connector) GetChatters(ctx context.Context, maxCount int) ([]UserInfo, error) {
+	hctx, err := c.resolveWriteContextAs(ctx, "auto")
+	if err != nil {
+		return nil, err
+	}
+	limit := maxCount
+	if limit <= 0 {
+		limit = 100
+	}
+	var out []UserInfo
+	cursor := ""
+	for {
+		pageSize := min(100, limit-len(out))
+		if pageSize <= 0 {
+			break
+		}
+		q := url.Values{}
+		q.Set("broadcaster_id", hctx.broadcasterID)
+		q.Set("moderator_id", hctx.actorID)
+		q.Set("first", strconv.Itoa(pageSize))
+		if cursor != "" {
+			q.Set("after", cursor)
+		}
+		var page struct {
+			Data []struct {
+				UserID    string `json:"user_id"`
+				UserLogin string `json:"user_login"`
+				UserName  string `json:"user_name"`
+			} `json:"data"`
+			Pagination struct {
+				Cursor string `json:"cursor"`
+			} `json:"pagination"`
+		}
+		if _, err := c.doHelixJSON(ctx, hctx, http.MethodGet, hctx.helixBase+"/chat/chatters?"+q.Encode(), nil, &page); err != nil {
+			return nil, err
+		}
+		for _, row := range page.Data {
+			out = append(out, UserInfo{
+				ID:          strings.TrimSpace(row.UserID),
+				Login:       strings.TrimSpace(row.UserLogin),
+				DisplayName: strings.TrimSpace(row.UserName),
+			})
+			if len(out) >= limit {
+				return out, nil
+			}
+		}
+		cursor = strings.TrimSpace(page.Pagination.Cursor)
+		if cursor == "" || len(page.Data) == 0 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// AddBlockedTerm adds a blocked AutoMod term to the broadcaster's channel via Helix POST /moderation/blocked_terms.
+func (c *Connector) AddBlockedTerm(ctx context.Context, term string) error {
+	clean := strings.TrimSpace(term)
+	if clean == "" {
+		return errors.New("blocked term text is required")
+	}
+	hctx, err := c.resolveWriteContextAs(ctx, "auto")
+	if err != nil {
+		return err
+	}
+	reqURL := fmt.Sprintf("%s/moderation/blocked_terms?broadcaster_id=%s&moderator_id=%s",
+		hctx.helixBase, url.QueryEscape(hctx.broadcasterID), url.QueryEscape(hctx.actorID))
+	_, err = c.doHelixJSON(ctx, hctx, http.MethodPost, reqURL, map[string]string{"text": clean}, nil)
+	return err
+}
+
+// AddChannelTag adds tag to the broadcaster's Twitch channel tags (case-insensitive dedupe, max 10 tags).
+func (c *Connector) AddChannelTag(ctx context.Context, tag string) error {
+	clean := strings.TrimSpace(tag)
+	if clean == "" {
+		return errors.New("channel tag is required")
+	}
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return err
+	}
+	chInfo, found, err := c.GetChannelInfo(ctx, hctx.broadcasterID, "")
+	if err != nil {
+		return err
+	}
+	var tags []string
+	if found {
+		tags = slices.Clone(chInfo.Tags)
+	}
+	for _, existing := range tags {
+		if strings.EqualFold(strings.TrimSpace(existing), clean) {
+			return nil
+		}
+	}
+	if len(tags) >= 10 {
+		return errors.New("twitch allows at most 10 channel tags")
+	}
+	tags = append(tags, clean)
+	return c.ModifyChannelInfo(ctx, "", "", tags)
+}
+
+// RemoveChannelTag removes tag (case-insensitive) from the broadcaster's Twitch channel tags.
+func (c *Connector) RemoveChannelTag(ctx context.Context, tag string) error {
+	clean := strings.TrimSpace(tag)
+	if clean == "" {
+		return errors.New("channel tag is required")
+	}
+	hctx, err := c.resolveModContext(ctx)
+	if err != nil {
+		return err
+	}
+	chInfo, found, err := c.GetChannelInfo(ctx, hctx.broadcasterID, "")
+	if err != nil {
+		return err
+	}
+	if !found || len(chInfo.Tags) == 0 {
+		return nil
+	}
+	updated := make([]string, 0, len(chInfo.Tags))
+	removed := false
+	for _, existing := range chInfo.Tags {
+		if strings.EqualFold(strings.TrimSpace(existing), clean) {
+			removed = true
+			continue
+		}
+		updated = append(updated, existing)
+	}
+	if !removed {
+		return nil
+	}
+	if len(updated) == 0 {
+		reqURL := fmt.Sprintf("%s/channels?broadcaster_id=%s", hctx.helixBase, url.QueryEscape(hctx.broadcasterID))
+		_, err = c.doHelixJSON(ctx, hctx, http.MethodPatch, reqURL, map[string]any{"tags": []string{}}, nil)
+		return err
+	}
+	return c.ModifyChannelInfo(ctx, "", "", updated)
 }

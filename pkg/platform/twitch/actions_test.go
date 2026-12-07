@@ -957,3 +957,108 @@ func TestPhase5TwitchHelixPollsPredictionsWhisperWarnModsVipsClipsRewards(t *tes
 	mu.Unlock()
 	_ = calls
 }
+
+func TestCommunityAuditTwitchHelixEndpoints(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, []string{"moderator:manage:blocked_terms"}, RequiredScopesForAction("add_blocked_term"))
+	require.Equal(t, []string{"channel:manage:broadcast"}, RequiredScopesForAction("add_channel_tag"))
+	require.Equal(t, []string{"channel:manage:redemptions"}, RequiredScopesForAction("toggle_reward_group"))
+	require.Equal(t, []string{"moderator:read:followers"}, RequiredScopesForAction("follower_count"))
+	require.Equal(t, []string{"moderator:read:chatters"}, RequiredScopesForAction("random_users"))
+	require.Nil(t, RequiredScopesForAction("viewer_count"))
+
+	var mu sync.Mutex
+	var patchPayloads []string
+	var lastBlockedTerm string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/users":
+			_, _ = w.Write([]byte(`{"data":[{"id":"222","login":"targetuser","display_name":"TargetUser"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/streams":
+			_, _ = w.Write([]byte(`{"data":[{"viewer_count":421}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/channels/followers":
+			_, _ = w.Write([]byte(`{"total":9876,"data":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/teams/channel":
+			_, _ = w.Write([]byte(`{"data":[{"id":"tm-1","team_name":"coolteam","team_display_name":"Cool Team"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/chat/chatters":
+			_, _ = w.Write([]byte(`{"data":[{"user_id":"10","user_login":"chatter1","user_name":"Chatter1"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/channels":
+			_, _ = w.Write([]byte(`{"data":[{"broadcaster_id":"111","title":"Test","game_name":"Coding","tags":["Go","Live"]}]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/channels":
+			mu.Lock()
+			patchPayloads = append(patchPayloads, string(body))
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/moderation/blocked_terms":
+			mu.Lock()
+			lastBlockedTerm = string(body)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[{"id":"bt-1"}]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/chat/settings":
+			mu.Lock()
+			patchPayloads = append(patchPayloads, string(body))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauth := NewOAuthManager("cid-b", store)
+	oauth.SetHelixBaseURL(srv.URL)
+	oauth.SetHTTPClient(srv.Client())
+	require.NoError(t, oauth.SaveTokens(&TokenResponse{AccessToken: "tok-b", ExpiresIn: 3600}))
+	require.NoError(t, store.Set(SecretTwitchUserID, "111"))
+	require.NoError(t, store.Set(SecretTwitchUserLogin, "streamerchan"))
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauth)
+	conn.mu.Lock()
+	conn.channel = "streamerchan"
+	conn.broadcasterID = "111"
+	conn.helixBaseURL = srv.URL
+	conn.httpClient = srv.Client()
+	conn.mu.Unlock()
+
+	ctx := context.Background()
+	vc, live, err := conn.GetStreamViewerCount(ctx)
+	require.NoError(t, err)
+	require.True(t, live)
+	require.Equal(t, 421, vc)
+
+	fc, err := conn.GetFollowerCount(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 9876, fc)
+
+	teams, err := conn.GetChannelTeams(ctx, "targetuser")
+	require.NoError(t, err)
+	require.Len(t, teams, 1)
+	require.Equal(t, "Cool Team", teams[0].TeamDisplayName)
+
+	chatters, err := conn.GetChatters(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, chatters, 1)
+	require.Equal(t, "chatter1", chatters[0].Login)
+
+	require.NoError(t, conn.AddBlockedTerm(ctx, "badword"))
+	require.NoError(t, conn.AddChannelTag(ctx, "TTS"))
+	require.NoError(t, conn.RemoveChannelTag(ctx, "Live"))
+	require.NoError(t, conn.UpdateChatSettingsAs(ctx, "sub_on", 0, ""))
+	require.NoError(t, conn.UpdateChatSettingsAs(ctx, "sub_off", 0, ""))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Contains(t, lastBlockedTerm, `"badword"`)
+	require.Len(t, patchPayloads, 4)
+	require.Contains(t, patchPayloads[0], `"TTS"`)
+	require.NotContains(t, patchPayloads[1], `"Live"`)
+	require.Contains(t, patchPayloads[2], `"subscriber_mode":true`)
+	require.Contains(t, patchPayloads[3], `"subscriber_mode":false`)
+}

@@ -2342,6 +2342,26 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 			return fmt.Sprintf("Bot Control: %s • %s", opLbl, t)
 		}
 		return "Bot Control: " + opLbl
+	case "quote":
+		op := strings.TrimSpace(sa.Operation)
+		if op == "" {
+			op = "get"
+		}
+		return fmt.Sprintf("Quote (%s)", op)
+	case "input_dialog":
+		if t := strings.TrimSpace(sa.Title); t != "" {
+			return "Input Dialog: " + t
+		}
+		return "Input Dialog"
+	case "run_program":
+		state := "Blocked (Needs Approval)"
+		if sa.Approved {
+			state = "Approved"
+		}
+		if p := strings.TrimSpace(sa.FilePath); p != "" {
+			return fmt.Sprintf("Run Program (%s): %s", state, p)
+		}
+		return "Run Program (" + state + ")"
 	case "while":
 		opLbl := botOptionLabel(botConditionOperatorOptions, sa.Operator)
 		return fmt.Sprintf("While %q %s %q (%d step(s))", sa.LHS, opLbl, sa.RHS, len(sa.SubActions))

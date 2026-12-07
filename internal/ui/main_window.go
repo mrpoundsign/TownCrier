@@ -159,6 +159,40 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		session.SetNotificationHandler(func(title, body string) {
 			fyneApp.SendNotification(fyne.NewNotification(title, body))
 		})
+		session.SetPromptInputHandler(func(ctx context.Context, title, prompt, defaultVal string) (string, bool) {
+			type promptResp struct {
+				val string
+				ok  bool
+			}
+			ch := make(chan promptResp, 1)
+			fyne.Do(func() {
+				entry := widget.NewEntry()
+				entry.SetText(defaultVal)
+				var items []fyne.CanvasObject
+				if strings.TrimSpace(prompt) != "" {
+					lbl := widget.NewLabel(prompt)
+					lbl.Wrapping = fyne.TextWrapWord
+					items = append(items, lbl)
+				}
+				items = append(items, entry)
+				content := container.NewVBox(items...)
+				dlg := dialog.NewCustomConfirm(title, "OK", "Cancel", content, func(confirmed bool) {
+					if confirmed {
+						ch <- promptResp{val: entry.Text, ok: true}
+					} else {
+						ch <- promptResp{val: defaultVal, ok: false}
+					}
+				}, w)
+				dlg.Resize(fyne.NewSize(380, 160))
+				dlg.Show()
+			})
+			select {
+			case <-ctx.Done():
+				return defaultVal, false
+			case res := <-ch:
+				return res.val, res.ok
+			}
+		})
 	}
 
 	mw.initStatusBar()

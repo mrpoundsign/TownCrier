@@ -71,6 +71,9 @@ var botSubActionKindOptions = []botOption{
 	{Key: "random_group", Label: "Random Sub-Action Group"},
 	{Key: "file_io", Label: "File I/O (Read / Write)"},
 	{Key: "bot_control", Label: "Bot Control (State / Groups / Queues)"},
+	{Key: "quote", Label: "Quotes (Add / Get / Delete)"},
+	{Key: "input_dialog", Label: "Input Dialog (Prompt User)"},
+	{Key: "run_program", Label: "Run Program (Opt-In)"},
 	{Key: "notification", Label: "OS Desktop Notification"},
 	{Key: "deck_visual", Label: "Set Deck Button Visual"},
 	{Key: "comment", Label: "Comment / Log"},
@@ -94,7 +97,9 @@ var botBotControlOpOptions = []botOption{
 	{Key: "set_timer_enabled", Label: "Set Timer State"},
 	{Key: "add_user_to_group", Label: "Add User to Group"},
 	{Key: "remove_user_from_group", Label: "Remove User from Group"},
+	{Key: "user_in_group", Label: "Check User in Group"},
 	{Key: "clear_group", Label: "Clear User Group"},
+	{Key: "get_commands", Label: "Get Commands"},
 	{Key: "pause_queue", Label: "Pause Queue"},
 	{Key: "resume_queue", Label: "Resume Queue"},
 	{Key: "pause_all_queues", Label: "Pause All Queues"},
@@ -574,7 +579,7 @@ func botSubActionKindGroup(key string) string {
 		return "Variables & Logic"
 	case "obs", "plugin_action", "streamerbot_action", "overlay_broadcast", "deck_visual":
 		return "OBS, Plugins & Deck"
-	case "http_request", "file_io", "bot_control", "notification":
+	case "http_request", "file_io", "bot_control", "quote", "input_dialog", "run_program", "notification":
 		return "System & Bot Control"
 	default:
 		return "Other"
@@ -692,9 +697,9 @@ func botBotControlOpGroup(key string) string {
 	switch strings.ToLower(strings.TrimSpace(key)) {
 	case "set_action_enabled", "set_action_group_enabled":
 		return "Actions"
-	case "set_command_enabled", "set_timer_enabled":
+	case "set_command_enabled", "get_commands", "set_timer_enabled":
 		return "Commands & Timers"
-	case "add_user_to_group", "remove_user_from_group", "clear_group":
+	case "add_user_to_group", "remove_user_from_group", "user_in_group", "clear_group":
 		return "User Groups"
 	case "pause_queue", "resume_queue", "pause_all_queues", "resume_all_queues":
 		return "Execution Queues"

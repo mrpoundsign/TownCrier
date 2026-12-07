@@ -66,9 +66,9 @@ func RequiredScopesForAction(operation string) []string {
 		return []string{"moderator:manage:announcements"}
 	case "create_clip":
 		return []string{"clips:edit"}
-	case "stream_marker", "update_channel_info":
+	case "stream_marker", "update_channel_info", "add_channel_tag", "remove_channel_tag":
 		return []string{"channel:manage:broadcast"}
-	case "toggle_reward", "update_reward":
+	case "toggle_reward", "toggle_reward_group", "update_reward":
 		return []string{"channel:manage:redemptions"}
 	case "clear_chat":
 		return []string{"moderator:manage:chat_messages"}
@@ -80,8 +80,12 @@ func RequiredScopesForAction(operation string) []string {
 		return []string{"channel:edit:commercial"}
 	case "raid":
 		return []string{"channel:manage:raids"}
-	case "follow_age":
+	case "follow_age", "follower_count":
 		return []string{"moderator:read:followers"}
+	case "random_users", "present_user":
+		return []string{"moderator:read:chatters"}
+	case "add_blocked_term":
+		return []string{"moderator:manage:blocked_terms"}
 	case "create_poll", "end_poll":
 		return []string{"channel:manage:polls"}
 	case "create_prediction", "end_prediction":
@@ -94,7 +98,7 @@ func RequiredScopesForAction(operation string) []string {
 		return []string{"channel:manage:moderators"}
 	case "add_vip", "remove_vip", "list_vips":
 		return []string{"channel:manage:vips"}
-	default: // "lookup_user", "broadcaster_info", "get_clips", and read-only ops
+	default: // "lookup_user", "broadcaster_info", "get_clips", "viewer_count", "team_info", and read-only ops
 		return nil
 	}
 }

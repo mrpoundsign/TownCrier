@@ -44,6 +44,26 @@ type GroupMember struct {
 	UserName  string `json:"user_name"`
 }
 
+// QuoteEntry represents a persisted stream quote stored in bot_state.db.
+type QuoteEntry struct {
+	ID        int    `json:"id"`
+	Platform  string `json:"platform"`
+	UserID    string `json:"user_id"`
+	UserName  string `json:"user_name"`
+	GameName  string `json:"game_name"`
+	Quote     string `json:"quote"`
+	Timestamp int64  `json:"timestamp"`
+}
+
+// RewardUserCounter tracks per-user redemption counts for a channel point reward.
+type RewardUserCounter struct {
+	UserID       string `json:"user_id"`
+	UserLogin    string `json:"user_login"`
+	UserName     string `json:"user_name"`
+	Count        int    `json:"count"`
+	LastRedeemed int64  `json:"last_redeemed"`
+}
+
 // GlobalVarChange describes a mutation to a persistent or ephemeral global variable.
 type GlobalVarChange struct {
 	Key       string
@@ -129,6 +149,24 @@ CREATE TABLE IF NOT EXISTS user_groups (
 );
 CREATE TABLE IF NOT EXISTS bot_groups (
 	name TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS bot_quotes (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	platform TEXT NOT NULL DEFAULT 'twitch',
+	user_id TEXT NOT NULL DEFAULT '',
+	user_name TEXT NOT NULL DEFAULT '',
+	game_name TEXT NOT NULL DEFAULT '',
+	quote TEXT NOT NULL,
+	created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS reward_user_counters (
+	reward_id TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	user_login TEXT NOT NULL DEFAULT '',
+	user_name TEXT NOT NULL DEFAULT '',
+	count INTEGER NOT NULL DEFAULT 0,
+	last_redeemed INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (reward_id, user_id)
 );`
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -1197,4 +1235,285 @@ func formatIncNumber(val float64, prevKind string, delta float64) (kind string, 
 		return "int", strconv.FormatInt(int64(val), 10)
 	}
 	return "float", strconv.FormatFloat(val, 'f', -1, 64)
+}
+
+// IncrementUsersVar atomically increments (or creates) a persisted user variable for each ID in userIDs.
+func (s *Store) IncrementUsersVar(platform string, userIDs []string, key string, delta float64) error {
+	p := strings.ToLower(strings.TrimSpace(platform))
+	k := strings.TrimSpace(key)
+	if p == "" || k == "" {
+		return errors.New("platform and key are required for batch user variable increment")
+	}
+	if len(userIDs) == 0 {
+		return nil
+	}
+	now := time.Now().UTC().Unix()
+	changed := false
+	err := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return errors.New("bot store is closed")
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		for _, rawUID := range userIDs {
+			uid := strings.TrimSpace(rawUID)
+			if uid == "" {
+				continue
+			}
+			var rawVal, rawKind string
+			qErr := tx.QueryRow(
+				`SELECT value, kind FROM user_vars WHERE platform = ? AND user_id = ? AND key = ?`, p, uid, k,
+			).Scan(&rawVal, &rawKind)
+			if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return qErr
+			}
+			v := parseNumOrZero(rawVal) + delta
+			kind, formatted := formatIncNumber(v, rawKind, delta)
+			if _, execErr := tx.Exec(
+				`INSERT INTO user_vars(platform, user_id, key, kind, value, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(platform, user_id, key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`,
+				p, uid, k, kind, formatted, now,
+			); execErr != nil {
+				return execErr
+			}
+			changed = true
+		}
+		return tx.Commit()
+	}()
+	if err == nil && changed {
+		s.notifyChange()
+	}
+	return err
+}
+
+// IncrementAllUsersVar increments an existing persisted user variable across all users on platform.
+func (s *Store) IncrementAllUsersVar(platform, key string, delta float64) error {
+	p := strings.ToLower(strings.TrimSpace(platform))
+	k := strings.TrimSpace(key)
+	if p == "" || k == "" {
+		return errors.New("platform and key are required for increment all users variable")
+	}
+	now := time.Now().UTC().Unix()
+	changed := false
+	err := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return errors.New("bot store is closed")
+		}
+		rows, err := s.db.Query(
+			`SELECT user_id, value, kind FROM user_vars WHERE platform = ? AND key = ?`, p, k,
+		)
+		if err != nil {
+			return err
+		}
+		type rowItem struct {
+			uid, val, kind string
+		}
+		var items []rowItem
+		for rows.Next() {
+			var it rowItem
+			if scanErr := rows.Scan(&it.uid, &it.val, &it.kind); scanErr == nil {
+				items = append(items, it)
+			}
+		}
+		_ = rows.Close()
+		if len(items) == 0 {
+			return nil
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		for _, it := range items {
+			v := parseNumOrZero(it.val) + delta
+			kind, formatted := formatIncNumber(v, it.kind, delta)
+			if _, execErr := tx.Exec(
+				`UPDATE user_vars SET kind = ?, value = ?, updated_at = ? WHERE platform = ? AND user_id = ? AND key = ?`,
+				kind, formatted, now, p, it.uid, k,
+			); execErr != nil {
+				return execErr
+			}
+			changed = true
+		}
+		return tx.Commit()
+	}()
+	if err == nil && changed {
+		s.notifyChange()
+	}
+	return err
+}
+
+// AddQuote inserts a new quote into bot_quotes and returns its assigned integer ID.
+func (s *Store) AddQuote(platform, userID, userName, gameName, quote string) (int, error) {
+	q := strings.TrimSpace(quote)
+	if q == "" {
+		return 0, errors.New("quote text cannot be empty")
+	}
+	p := strings.ToLower(strings.TrimSpace(platform))
+	if p == "" {
+		p = "twitch"
+	}
+	now := time.Now().UTC().Unix()
+	var id int64
+	err := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return errors.New("bot store is closed")
+		}
+		res, err := s.db.Exec(
+			`INSERT INTO bot_quotes(platform, user_id, user_name, game_name, quote, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+			p, strings.TrimSpace(userID), strings.TrimSpace(userName), strings.TrimSpace(gameName), q, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		return err
+	}()
+	if err == nil {
+		s.notifyChange()
+	}
+	return int(id), err
+}
+
+// GetQuote retrieves a quote by its numeric ID.
+func (s *Store) GetQuote(id int) (QuoteEntry, bool) {
+	if id <= 0 {
+		return QuoteEntry{}, false
+	}
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db == nil {
+		return QuoteEntry{}, false
+	}
+	var out QuoteEntry
+	err := db.QueryRow(
+		`SELECT id, platform, user_id, user_name, game_name, quote, created_at FROM bot_quotes WHERE id = ?`, id,
+	).Scan(&out.ID, &out.Platform, &out.UserID, &out.UserName, &out.GameName, &out.Quote, &out.Timestamp)
+	if err != nil {
+		return QuoteEntry{}, false
+	}
+	return out, true
+}
+
+// GetRandomQuote retrieves a random quote from bot_quotes.
+func (s *Store) GetRandomQuote() (QuoteEntry, bool) {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db == nil {
+		return QuoteEntry{}, false
+	}
+	var out QuoteEntry
+	err := db.QueryRow(
+		`SELECT id, platform, user_id, user_name, game_name, quote, created_at FROM bot_quotes ORDER BY RANDOM() LIMIT 1`,
+	).Scan(&out.ID, &out.Platform, &out.UserID, &out.UserName, &out.GameName, &out.Quote, &out.Timestamp)
+	if err != nil {
+		return QuoteEntry{}, false
+	}
+	return out, true
+}
+
+// QuoteCount returns the total number of stored quotes.
+func (s *Store) QuoteCount() int {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db == nil {
+		return 0
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(1) FROM bot_quotes`).Scan(&count); err != nil {
+		return 0
+	}
+	return count
+}
+
+// DeleteQuote deletes a quote by ID and reports whether a row was removed.
+func (s *Store) DeleteQuote(id int) (bool, error) {
+	if id <= 0 {
+		return false, nil
+	}
+	deleted, err := func() (bool, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return false, nil
+		}
+		res, err := s.db.Exec(`DELETE FROM bot_quotes WHERE id = ?`, id)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		return n > 0, nil
+	}()
+	if err == nil && deleted {
+		s.notifyChange()
+	}
+	return deleted, err
+}
+
+// IncrementRewardUserCounter records a channel point redemption for (rewardID, userID).
+func (s *Store) IncrementRewardUserCounter(rewardID, userID, userLogin, userName string) error {
+	rid := strings.TrimSpace(rewardID)
+	uid := strings.TrimSpace(userID)
+	if rid == "" || uid == "" {
+		return nil
+	}
+	now := time.Now().UTC().Unix()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return errors.New("bot store is closed")
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO reward_user_counters(reward_id, user_id, user_login, user_name, count, last_redeemed)
+		 VALUES (?, ?, ?, ?, 1, ?)
+		 ON CONFLICT(reward_id, user_id) DO UPDATE SET
+		   user_login = CASE WHEN excluded.user_login <> '' THEN excluded.user_login ELSE reward_user_counters.user_login END,
+		   user_name = CASE WHEN excluded.user_name <> '' THEN excluded.user_name ELSE reward_user_counters.user_name END,
+		   count = reward_user_counters.count + 1,
+		   last_redeemed = excluded.last_redeemed`,
+		rid, uid, strings.TrimSpace(userLogin), strings.TrimSpace(userName), now,
+	)
+	return err
+}
+
+// GetRewardUserCounters returns all per-user redemption counters for rewardID ordered by count descending.
+func (s *Store) GetRewardUserCounters(rewardID string) []RewardUserCounter {
+	rid := strings.TrimSpace(rewardID)
+	if rid == "" {
+		return nil
+	}
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db == nil {
+		return nil
+	}
+	rows, err := db.Query(
+		`SELECT user_id, user_login, user_name, count, last_redeemed FROM reward_user_counters WHERE reward_id = ? ORDER BY count DESC, user_id ASC`,
+		rid,
+	)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+	var out []RewardUserCounter
+	for rows.Next() {
+		var c RewardUserCounter
+		if rows.Scan(&c.UserID, &c.UserLogin, &c.UserName, &c.Count, &c.LastRedeemed) == nil {
+			out = append(out, c)
+		}
+	}
+	return out
 }

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,8 @@ import (
 	"log"
 	"maps"
 	"math"
+	"math/rand/v2"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -167,6 +170,8 @@ type Session struct {
 
 	notifyMu      sync.RWMutex
 	notifyHandler func(title, body string)
+	promptMu      sync.RWMutex
+	promptHandler func(ctx context.Context, title, prompt, defaultVal string) (string, bool)
 	botDataDir    string
 }
 
@@ -535,6 +540,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			},
 			BotControl:       s.handleBotControlSubAction,
 			SendNotification: s.sendOSNotification,
+			PromptInput:      s.promptInput,
 			BotDataDir:       botDataDir,
 			Logf:             log.Printf,
 		})
@@ -4954,6 +4960,123 @@ func (s *Session) executeTwitchPlatformAction(ctx context.Context, op string, re
 		}
 		return bot.PlatformActionResult{}, nil
 
+	case "viewer_count":
+		cnt, live, err := s.twitchConnector.GetStreamViewerCount(ctx)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{IntResult: cnt, BoolResult: &live}, nil
+
+	case "follower_count":
+		cnt, err := s.twitchConnector.GetFollowerCount(ctx)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{IntResult: cnt}, nil
+
+	case "team_info":
+		teams, err := s.twitchConnector.GetChannelTeams(ctx, req.Target)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		raw, err := json.Marshal(teams)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{JSONResult: string(raw)}, nil
+
+	case "random_users":
+		chatters, err := s.twitchConnector.GetChatters(ctx, 100)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		want := max(1, req.Count)
+		picked := make([]twitch.UserInfo, 0, min(want, len(chatters)))
+		if len(chatters) > 0 {
+			perm := rand.Perm(len(chatters))
+			for i := range min(want, len(chatters)) {
+				picked = append(picked, chatters[perm[i]])
+			}
+		}
+		raw, err := json.Marshal(picked)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{JSONResult: string(raw)}, nil
+
+	case "present_user":
+		chatters, err := s.twitchConnector.GetChatters(ctx, 100)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		payload := struct {
+			Total int              `json:"total"`
+			User  *twitch.UserInfo `json:"user,omitempty"`
+		}{Total: len(chatters)}
+		if len(chatters) > 0 {
+			idx := req.Count
+			if idx < 0 || idx >= len(chatters) {
+				idx = 0
+			}
+			u := chatters[idx]
+			payload.User = &u
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{JSONResult: string(raw)}, nil
+
+	case "toggle_reward_group":
+		groupName := strings.TrimSpace(req.Target)
+		if groupName == "" {
+			return bot.PlatformActionResult{}, errors.New("reward group name is required")
+		}
+		rewards, err := s.twitchConnector.ListCustomRewards(ctx)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		var matched []twitch.CustomReward
+		prefix := "[" + strings.ToLower(groupName) + "]"
+		for _, r := range rewards {
+			t := strings.TrimSpace(r.Title)
+			if strings.EqualFold(t, groupName) || strings.HasPrefix(strings.ToLower(t), prefix) {
+				matched = append(matched, r)
+			}
+		}
+		if len(matched) == 0 {
+			lowGroup := strings.ToLower(groupName)
+			for _, r := range rewards {
+				if strings.Contains(strings.ToLower(r.Title), lowGroup) {
+					matched = append(matched, r)
+				}
+			}
+		}
+		for _, r := range matched {
+			if _, updErr := s.twitchConnector.UpdateCustomRewardState(ctx, r.ID, req.Mode); updErr != nil {
+				return bot.PlatformActionResult{}, updErr
+			}
+		}
+		return bot.PlatformActionResult{IntResult: len(matched)}, nil
+
+	case "add_channel_tag":
+		if err := s.twitchConnector.AddChannelTag(ctx, req.Text); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "remove_channel_tag":
+		if err := s.twitchConnector.RemoveChannelTag(ctx, req.Text); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "add_blocked_term":
+		if err := s.twitchConnector.AddBlockedTerm(ctx, req.Text); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
 	default:
 		return bot.PlatformActionResult{}, fmt.Errorf("unsupported twitch platform action %q", req.Operation)
 	}
@@ -5544,6 +5667,177 @@ func (s *Session) handlePluginPlatformAction(ctx context.Context, req *pluginv1.
 			JsonResult: raw,
 			UserExists: len(streams) > 0,
 		}, nil
+	case "send_notification":
+		s.sendOSNotification(req.GetText(), req.GetDescription())
+		return &pluginv1.PlatformActionResponse{UserExists: true}, nil
+	case "discord_webhook":
+		webhookURL := strings.TrimSpace(req.GetTarget())
+		lowURL := strings.ToLower(webhookURL)
+		if !strings.HasPrefix(lowURL, "https://") && !strings.HasPrefix(lowURL, "http://") {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		payload := map[string]string{"content": req.GetText()}
+		if uname := strings.TrimSpace(req.GetDescription()); uname != "" {
+			payload["username"] = uname
+		}
+		if avatar := strings.TrimSpace(req.GetPrompt()); avatar != "" {
+			payload["avatar_url"] = avatar
+		}
+		rawBody, mErr := json.Marshal(payload)
+		if mErr != nil {
+			return nil, mErr
+		}
+		httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(rawBody))
+		if reqErr != nil {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, doErr := client.Do(httpReq)
+		if doErr != nil {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		_ = resp.Body.Close()
+		return &pluginv1.PlatformActionResponse{
+			UserExists: resp.StatusCode >= 200 && resp.StatusCode < 300,
+		}, nil
+	case "reward_user_counters":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return &pluginv1.PlatformActionResponse{JsonResult: "[]"}, nil
+		}
+		counters := s.botEngine.Store().GetRewardUserCounters(req.GetRewardId())
+		raw, mErr := json.Marshal(counters)
+		if mErr != nil {
+			return nil, mErr
+		}
+		return &pluginv1.PlatformActionResponse{JsonResult: string(raw)}, nil
+	case "increment_users_var":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return nil, errors.New("bot store unavailable")
+		}
+		delta, err := strconv.ParseFloat(strings.TrimSpace(req.GetText()), 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid increment delta %q: %w", req.GetText(), err)
+		}
+		if err := s.botEngine.Store().IncrementUsersVar(plat, req.GetChoices(), req.GetTarget(), delta); err != nil {
+			return nil, err
+		}
+		return &pluginv1.PlatformActionResponse{UserExists: true}, nil
+	case "increment_all_users_var":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return nil, errors.New("bot store unavailable")
+		}
+		delta, err := strconv.ParseFloat(strings.TrimSpace(req.GetText()), 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid increment delta %q: %w", req.GetText(), err)
+		}
+		if err := s.botEngine.Store().IncrementAllUsersVar(plat, req.GetTarget(), delta); err != nil {
+			return nil, err
+		}
+		return &pluginv1.PlatformActionResponse{UserExists: true}, nil
+	case "quote_add":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return nil, errors.New("bot store unavailable")
+		}
+		var userID, userName string
+		if strings.EqualFold(strings.TrimSpace(req.GetMode()), "by_id") {
+			userID = strings.TrimSpace(req.GetTarget())
+		} else {
+			userName = strings.TrimSpace(req.GetTarget())
+		}
+		id, err := s.botEngine.Store().AddQuote(plat, userID, userName, req.GetCategory(), req.GetText())
+		if err != nil {
+			return nil, err
+		}
+		return &pluginv1.PlatformActionResponse{
+			ResolvedId: strconv.Itoa(id),
+			UserExists: true,
+		}, nil
+	case "quote_get":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		entry, ok := s.botEngine.Store().GetQuote(int(req.GetCost()))
+		if !ok {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		raw, mErr := json.Marshal(entry)
+		if mErr != nil {
+			return nil, mErr
+		}
+		return &pluginv1.PlatformActionResponse{
+			JsonResult: string(raw),
+			UserExists: true,
+		}, nil
+	case "quote_count":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return &pluginv1.PlatformActionResponse{ResolvedId: "0", UserExists: true}, nil
+		}
+		return &pluginv1.PlatformActionResponse{
+			ResolvedId: strconv.Itoa(s.botEngine.Store().QuoteCount()),
+			UserExists: true,
+		}, nil
+	case "quote_delete":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		deleted, err := s.botEngine.Store().DeleteQuote(int(req.GetCost()))
+		if err != nil {
+			return nil, err
+		}
+		return &pluginv1.PlatformActionResponse{UserExists: deleted}, nil
+	case "deck_visual_set":
+		if s.botEngine == nil {
+			return nil, errors.New("bot engine unavailable")
+		}
+		buttonID := strings.TrimSpace(req.GetTarget())
+		if buttonID == "" {
+			return nil, errors.New("buttonId is required")
+		}
+		var vis bot.ActionVisual
+		if existing, ok := s.botEngine.ActionVisual(buttonID); ok {
+			vis = existing
+		} else {
+			var foundAct *config.BotActionDef
+			if cfg := s.Config(); cfg != nil {
+				for i := range cfg.Bot.Actions {
+					if cfg.Bot.Actions[i].ID == buttonID || strings.EqualFold(cfg.Bot.Actions[i].Name, buttonID) {
+						cp := cfg.Bot.Actions[i]
+						foundAct = &cp
+						buttonID = cp.ID
+						break
+					}
+				}
+			}
+			if foundAct != nil {
+				vis = bot.DefaultBotActionVisual(*foundAct)
+			} else {
+				vis = bot.ActionVisual{
+					Title:           buttonID,
+					Color:           bot.DefaultBotDeckColor,
+					BackgroundColor: bot.DefaultBotDeckBg,
+					Icon:            bot.DefaultBotDeckIcon,
+				}
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(req.GetMode())) {
+		case "title":
+			vis.Title = req.GetText()
+		case "background_color":
+			if clr := strings.TrimSpace(req.GetColor()); clr != "" {
+				vis.BackgroundColor = clr
+			}
+		case "value":
+			vis.Subtitle = req.GetText()
+		}
+		fb := vis.Subtitle
+		if fb == "" {
+			fb = vis.Title
+		}
+		vis.FeedbackValue = fb
+		vis.Image = bot.RenderBotDeckTileSVG(vis.Icon, vis.Color, vis.BackgroundColor, vis.Title, vis.Subtitle, vis.State)
+		s.botEngine.SetActionVisual(buttonID, vis)
+		return &pluginv1.PlatformActionResponse{UserExists: true}, nil
 	}
 
 	res, err := s.ExecutePlatformAction(ctx, bot.PlatformActionRequest{
@@ -5775,6 +6069,7 @@ func (s *Session) handlePluginBotControl(req *pluginv1.BotControlRequest) (*plug
 				Id:            cmd.ID,
 				Name:          name,
 				Enabled:       cmd.Enabled,
+				Group:         cmd.Group,
 				MatchMode:     cmd.MatchMode,
 				Triggers:      triggers,
 				CaseSensitive: cmd.CaseSensitive,
@@ -5896,6 +6191,23 @@ func (s *Session) sendOSNotification(title, body string) {
 	if fn != nil {
 		fn(title, body)
 	}
+}
+
+// SetPromptInputHandler registers the desktop UI handler used by interactive bot Input Dialog sub-actions.
+func (s *Session) SetPromptInputHandler(fn func(ctx context.Context, title, prompt, defaultVal string) (string, bool)) {
+	s.promptMu.Lock()
+	s.promptHandler = fn
+	s.promptMu.Unlock()
+}
+
+func (s *Session) promptInput(ctx context.Context, title, prompt, defaultVal string) (string, bool) {
+	s.promptMu.RLock()
+	fn := s.promptHandler
+	s.promptMu.RUnlock()
+	if fn == nil {
+		return defaultVal, true
+	}
+	return fn(ctx, title, prompt, defaultVal)
 }
 
 // BotDataDir returns the persistent directory used for relative bot File I/O and C# sidecar script configs.

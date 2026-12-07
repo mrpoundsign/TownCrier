@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -428,4 +429,124 @@ func TestSessionPluginChatRDPlatformActions(t *testing.T) {
 	require.Equal(t, "lc-1", broadcasts[0].LiveChatID)
 	require.Equal(t, "Gaming Live", broadcasts[0].Title)
 	require.Equal(t, "live", broadcasts[0].Status)
+}
+
+func TestSessionPluginCommunityParityRPCs(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{{ID: "btn-1", Name: "Deck Button", Enabled: true}}
+	s := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = s.Close() }()
+
+	var gotTitle, gotBody string
+	s.SetNotificationHandler(func(title, body string) {
+		gotTitle = title
+		gotBody = body
+	})
+
+	var gotWebhookBody string
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotWebhookBody = string(b)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer whSrv.Close()
+
+	ctx := context.Background()
+
+	// 1. OS Notification
+	nResp, err := s.handlePluginPlatformAction(ctx, &pluginv1.PlatformActionRequest{
+		Operation:   "send_notification",
+		Text:        "Test Title",
+		Description: "Test Body",
+	})
+	require.NoError(t, err)
+	require.True(t, nResp.GetUserExists())
+	require.Equal(t, "Test Title", gotTitle)
+	require.Equal(t, "Test Body", gotBody)
+
+	// 2. Discord Webhook
+	dResp, err := s.handlePluginPlatformAction(ctx, &pluginv1.PlatformActionRequest{
+		Operation:   "discord_webhook",
+		Target:      whSrv.URL,
+		Text:        "Hello Discord",
+		Description: "BotName",
+	})
+	require.NoError(t, err)
+	require.True(t, dResp.GetUserExists())
+	require.Contains(t, gotWebhookBody, `"Hello Discord"`)
+
+	// 3. Quotes RPCs
+	qaResp, err := s.handlePluginPlatformAction(ctx, &pluginv1.PlatformActionRequest{
+		Platform:  "twitch",
+		Operation: "quote_add",
+		Target:    "Alice",
+		Text:      "Great stream!",
+	})
+	require.NoError(t, err)
+	require.True(t, qaResp.GetUserExists())
+	require.Equal(t, "1", qaResp.GetResolvedId())
+
+	qcResp, err := s.handlePluginPlatformAction(ctx, &pluginv1.PlatformActionRequest{Operation: "quote_count"})
+	require.NoError(t, err)
+	require.Equal(t, "1", qcResp.GetResolvedId())
+
+	qgResp, err := s.handlePluginPlatformAction(ctx, &pluginv1.PlatformActionRequest{Operation: "quote_get", Cost: 1})
+	require.NoError(t, err)
+	require.True(t, qgResp.GetUserExists())
+	require.Contains(t, qgResp.GetJsonResult(), `"Great stream!"`)
+
+	qdResp, err := s.handlePluginPlatformAction(ctx, &pluginv1.PlatformActionRequest{Operation: "quote_delete", Cost: 1})
+	require.NoError(t, err)
+	require.True(t, qdResp.GetUserExists())
+
+	// 4. Deck visual set
+	_, err = s.handlePluginPlatformAction(ctx, &pluginv1.PlatformActionRequest{
+		Operation: "deck_visual_set",
+		Target:    "btn-1",
+		Mode:      "title",
+		Text:      "LIVE",
+	})
+	require.NoError(t, err)
+	_, err = s.handlePluginPlatformAction(ctx, &pluginv1.PlatformActionRequest{
+		Operation: "deck_visual_set",
+		Target:    "btn-1",
+		Mode:      "background_color",
+		Color:     "#22C55E",
+	})
+	require.NoError(t, err)
+	vis, ok := s.botEngine.ActionVisual("btn-1")
+	require.True(t, ok)
+	require.Equal(t, "LIVE", vis.Title)
+	require.Equal(t, "#22C55E", vis.BackgroundColor)
+
+	// 5. Batch user vars + reward counters
+	_, err = s.handlePluginPlatformAction(ctx, &pluginv1.PlatformActionRequest{
+		Platform:  "twitch",
+		Operation: "increment_users_var",
+		Target:    "coins",
+		Text:      "10",
+		Choices:   []string{"u1", "u2"},
+	})
+	require.NoError(t, err)
+	_, err = s.handlePluginPlatformAction(ctx, &pluginv1.PlatformActionRequest{
+		Platform:  "twitch",
+		Operation: "increment_all_users_var",
+		Target:    "coins",
+		Text:      "5",
+	})
+	require.NoError(t, err)
+	uv, ok := s.botEngine.Store().GetUserVar("twitch", "u1", "coins")
+	require.True(t, ok)
+	require.Equal(t, "15", uv.Value)
+
+	require.NoError(t, s.botEngine.Store().IncrementRewardUserCounter("rw-1", "u1", "alice", "Alice"))
+	rwResp, err := s.handlePluginPlatformAction(ctx, &pluginv1.PlatformActionRequest{
+		Platform:  "twitch",
+		Operation: "reward_user_counters",
+		RewardId:  "rw-1",
+	})
+	require.NoError(t, err)
+	require.Contains(t, rwResp.GetJsonResult(), `"user_id":"u1"`)
 }

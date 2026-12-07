@@ -16,6 +16,7 @@ import (
 const (
 	sbaeMagic           = "SBAE"
 	sbe1Magic           = "SBE1"
+	ns4eMagic           = "NS4E"
 	maxDecompressedSize = 16 << 20 // 16 MiB gzip bomb guard
 )
 
@@ -163,6 +164,23 @@ func (a SBAction) IsEnabled() bool {
 	return *a.Enabled
 }
 
+// UnmarshalJSON decodes SBAction and falls back to the legacy v0.1/v0.2 "actions" key when subActions is empty.
+func (a *SBAction) UnmarshalJSON(data []byte) error {
+	type alias SBAction
+	var parsed struct {
+		alias
+		LegacyActions []SBSubAction `json:"actions,omitempty"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return err
+	}
+	*a = SBAction(parsed.alias)
+	if len(a.SubActions) == 0 && len(parsed.LegacyActions) > 0 {
+		a.SubActions = parsed.LegacyActions
+	}
+	return nil
+}
+
 // SBTrigger represents a trigger attached to a Streamer.bot action.
 type SBTrigger struct {
 	ID        string         `json:"id"`
@@ -226,10 +244,14 @@ func (s SBSubAction) IsEnabled() bool {
 	return *s.Enabled
 }
 
-// UnmarshalJSON decodes SBSubAction and preserves both top-level and nested "data" properties in Raw.
+// UnmarshalJSON decodes SBSubAction and preserves both top-level and nested "data" properties in Raw,
+// falling back to the legacy v0.1/v0.2 "actions" key when subActions is empty.
 func (s *SBSubAction) UnmarshalJSON(data []byte) error {
 	type alias SBSubAction
-	var parsed alias
+	var parsed struct {
+		alias
+		LegacyActions []SBSubAction `json:"actions,omitempty"`
+	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return err
 	}
@@ -237,7 +259,10 @@ func (s *SBSubAction) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	*s = SBSubAction(parsed)
+	*s = SBSubAction(parsed.alias)
+	if len(s.SubActions) == 0 && len(parsed.LegacyActions) > 0 {
+		s.SubActions = parsed.LegacyActions
+	}
 	s.Raw = raw
 	if s.Type.String() == "" {
 		if typ := rawString(raw, "actionType", "subActionType", "typeName", "kind"); typ != "" {
@@ -405,6 +430,11 @@ func EncodeSBAE(pkg *ExportPackage) (string, error) {
 	return encodeWithMagic(pkg, sbaeMagic)
 }
 
+// EncodeNS4E serializes pkg as a legacy Base64-encoded NS4E+Gzip export string (`TlM0...`).
+func EncodeNS4E(pkg *ExportPackage) (string, error) {
+	return encodeWithMagic(pkg, ns4eMagic)
+}
+
 func encodeWithMagic(pkg *ExportPackage, magic string) (string, error) {
 	if pkg == nil {
 		return "", errors.New("nil export package")
@@ -440,7 +470,7 @@ func unwrapPayloadToJSON(cleaned []byte) ([]byte, error) {
 	compact := stripWhitespace(cleaned)
 	decoded, err := decodeBase64Flexible(compact)
 	if err != nil {
-		return nil, fmt.Errorf("unrecognized Streamer.bot export format (expected SBAE/SBE1/Base64, Gzip, or JSON): %w", err)
+		return nil, fmt.Errorf("unrecognized Streamer.bot export format (expected SBAE/SBE1/NS4E/Base64, Gzip, or JSON): %w", err)
 	}
 	decoded = bytes.TrimSpace(decoded)
 	if len(decoded) == 0 {
@@ -455,11 +485,11 @@ func unwrapPayloadToJSON(cleaned []byte) ([]byte, error) {
 	if decoded[0] == '{' {
 		return decoded, nil
 	}
-	return nil, errors.New("decoded payload does not contain valid SBAE, SBE1, Gzip, or JSON data")
+	return nil, errors.New("decoded payload does not contain valid SBAE, SBE1, NS4E, Gzip, or JSON data")
 }
 
 func matchMagicHeader(b []byte) (string, bool) {
-	for _, magic := range []string{sbaeMagic, sbe1Magic} {
+	for _, magic := range []string{sbaeMagic, sbe1Magic, ns4eMagic} {
 		if bytes.HasPrefix(b, []byte(magic)) {
 			return magic, true
 		}

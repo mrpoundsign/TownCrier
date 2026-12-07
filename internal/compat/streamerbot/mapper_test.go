@@ -1034,3 +1034,239 @@ func TestMapPackageCommentHighlightColorAndLiteralText(t *testing.T) {
 	require.Equal(t, "Plain muted note", sas[1].Text)
 	require.Equal(t, "", sas[1].CommentColor)
 }
+
+func TestCommunityAuditNumericSubActionsTriggersAndRemapping(t *testing.T) {
+	t.Parallel()
+	jsonExport := `{
+		"data": {
+			"commands": [
+				{"id": "cmd-1", "name": "Ping", "group": "Utility", "command": "!ping", "enabled": true}
+			],
+			"actions": [
+				{
+					"id": "act-target",
+					"name": "Target Action",
+					"enabled": true,
+					"subActions": [{"id": "sa-t", "type": 10, "message": "target"}]
+				},
+				{
+					"id": "act-audit",
+					"name": "Audit All",
+					"enabled": true,
+					"triggers": [
+						{"id": "tr-702", "type": 702, "name": "Test", "variables": {"user": "Alice", "%customArg%": "val1"}},
+						{"id": "tr-108", "type": 108},
+						{"id": "tr-111", "type": 111},
+						{"id": "tr-118", "type": 118},
+						{"id": "tr-124", "type": 124},
+						{"id": "tr-136", "type": 136},
+						{"id": "tr-139", "type": 139},
+						{"id": "tr-145", "type": 145},
+						{"id": "tr-154", "type": 154},
+						{"id": "tr-155", "type": 155},
+						{"id": "tr-173", "type": 173},
+						{"id": "tr-4017", "type": 4017},
+						{"id": "tr-35009", "type": 35009},
+						{"id": "tr-201", "type": 201},
+						{"id": "tr-1201", "type": 1201},
+						{"id": "tr-7001", "type": 7001},
+						{"id": "tr-402", "type": 402, "commandId": "cmd-1"},
+						{"id": "tr-504", "type": 504},
+						{"id": "tr-602", "type": 602},
+						{"id": "tr-803", "type": 803},
+						{"id": "tr-804", "type": 804},
+						{"id": "tr-805", "type": 805},
+						{"id": "tr-14001", "type": 14001},
+						{"id": "tr-14002", "type": 14002},
+						{"id": "tr-25009", "type": 25009}
+					],
+					"subActions": [
+						{"id": "sa-1", "type": 1, "soundFile": "ding.wav", "volume": 0.75},
+						{"id": "sa-5", "type": 5, "file": "lines.txt", "count": 2},
+						{"id": "sa-6", "type": 6, "program": "notepad.exe", "arguments": "test.txt", "waitForExit": true},
+						{"id": "sa-9-en", "type": 9, "commandId": "cmd-1", "state": 0},
+						{"id": "sa-9-dis", "type": 9, "commandId": "cmd-1", "state": 1},
+						{"id": "sa-9-tog", "type": 9, "commandId": "cmd-1", "state": 2},
+						{"id": "sa-12-on", "type": 12, "status": 0},
+						{"id": "sa-12-off", "type": 12, "status": 1},
+						{"id": "sa-13-on", "type": 13, "status": 0},
+						{"id": "sa-13-off", "type": 13, "status": 1},
+						{"id": "sa-14-on", "type": 14, "status": 0, "duration": 15},
+						{"id": "sa-14-off", "type": 14, "status": 1},
+						{"id": "sa-16", "type": 16, "game": "Just Chatting"},
+						{"id": "sa-17", "type": 17, "description": "Boss fight"},
+						{"id": "sa-19", "type": 19, "duration": 60},
+						{"id": "sa-20", "type": 20, "displayName": "troll", "duration": 120, "reason": "spam"},
+						{"id": "sa-22", "type": 22, "count": 3},
+						{"id": "sa-24", "type": 24},
+						{"id": "sa-28-on", "type": 28, "status": 0, "duration": 43200},
+						{"id": "sa-28-off", "type": 28, "status": 1},
+						{"id": "sa-29", "type": 29, "userLogin": "friend"},
+						{"id": "sa-34", "type": 34, "sceneName": "Gaming"},
+						{"id": "sa-39", "type": 39, "sceneName": "Main", "sourceName": "Banner", "text": "Live!"},
+						{"id": "sa-43", "type": 43},
+						{"id": "sa-46", "type": 46, "raw": "{\"requestType\":\"GetVersion\",\"requestData\":{}}", "prefix": "obsRaw", "resultsToArgs": true},
+						{"id": "sa-52", "type": 52, "userLogin": "teammate"},
+						{"id": "sa-211-en", "type": 211, "groupName": "Alerts", "state": 0},
+						{"id": "sa-211-dis", "type": 211, "groupName": "Alerts", "state": 1},
+						{"id": "sa-211-tog", "type": 211, "groupName": "Alerts", "state": 2},
+						{"id": "sa-500", "type": 500, "userLogin": "raidtarget"},
+						{"id": "sa-506", "type": 506},
+						{"id": "sa-550", "type": 550, "userIndex": 2},
+						{"id": "sa-553", "type": 553, "userLogin": "alice", "groupName": "VIPs"},
+						{"id": "sa-558", "type": 558, "userLogin": "alice", "groupName": "VIPs"},
+						{"id": "sa-560", "type": 560, "text": "hi back", "replyId": "%msgId%", "preferredAccount": "bot"},
+						{"id": "sa-601", "type": 601, "alias": "en_US-amy", "message": "hello TTS"},
+						{"id": "sa-1000-rnd", "type": 1000, "quoteType": 0},
+						{"id": "sa-1000-id", "type": 1000, "quoteType": 1, "quoteId": "42"},
+						{"id": "sa-1004-en", "type": 1004, "actionId": "act-target", "state": 0},
+						{"id": "sa-1004-dis", "type": 1004, "actionId": "act-target", "state": 1},
+						{"id": "sa-1004-tog", "type": 1004, "actionId": "act-target", "state": 2},
+						{"id": "sa-1006", "type": 1006, "file": "notes.txt", "variableName": "notes"},
+						{"id": "sa-1007", "type": 1007, "url": "https://example.com/api.json", "variableName": "apiData", "parseAsJson": true},
+						{"id": "sa-1013", "type": 1013, "groupName": "Utility", "variableName": "cmds"},
+						{"id": "sa-1021", "type": 1021, "file": "notes.txt", "count": 4, "variableName": "line4"},
+						{"id": "sa-1023", "type": 1023, "title": "Reason", "prompt": "Why?", "originalText": "default", "variableName": "reason"},
+						{"id": "sa-1036", "type": 1036, "quoteId": "42"},
+						{"id": "sa-1037", "type": 1037, "quoteVariable": "newQuote"},
+						{"id": "sa-11001", "type": 11001, "buttonId": "btn-1", "title": "ON AIR", "state": 1},
+						{"id": "sa-11002", "type": 11002, "buttonId": "btn-1", "color": "#22C55E", "state": 0},
+						{"id": "sa-11008", "type": 11008, "buttonId": "btn-1", "value": "42"},
+						{"id": "sa-120-v02", "type": 120, "input": "%user%", "value": "Alice", "actionId": "act-target", "falseActionId": "00000000-0000-0000-0000-000000000000", "afterAction": 0},
+						{"id": "sa-120-nil", "type": 120, "input": "%user%", "value": "Bob", "actionId": "00000000-0000-0000-0000-000000000000", "afterAction": 1}
+					]
+				}
+			]
+		}
+	}`
+
+	pkg, err := DecodeString(jsonExport)
+	require.NoError(t, err)
+	res := MapPackage(pkg, MapOptions{})
+	require.Len(t, res.Actions, 2)
+	audit := res.Actions[1]
+
+	// Trigger 702 merges variables into TestArgs and is StatusSupported.
+	require.Equal(t, map[string]string{"user": "Alice", "customArg": "val1"}, audit.Action.TestArgs)
+	require.Equal(t, StatusSupported, audit.TriggerReports[0].Status)
+	require.Contains(t, audit.TriggerReports[0].TargetSummary, "2 test args")
+
+	// Verify 25009 (Trovo) is StatusPartial, and none of the triggers are StatusUnsupported.
+	var trovoFound, cooldownFound, obsConnFound, obsDiscFound bool
+	for _, tr := range audit.TriggerReports {
+		require.NotEqual(t, StatusUnsupported, tr.Status, "unexpected unsupported trigger: %+v", tr)
+		if tr.SourceType == "25009" {
+			trovoFound = true
+			require.Equal(t, StatusPartial, tr.Status)
+		}
+	}
+	for _, trg := range audit.Triggers {
+		switch trg.EventKind {
+		case "command_cooldown":
+			cooldownFound = true
+		case "ObsConnected":
+			obsConnFound = true
+		case "ObsDisconnected":
+			obsDiscFound = true
+		}
+	}
+	require.True(t, trovoFound)
+	require.True(t, cooldownFound)
+	require.True(t, obsConnFound)
+	require.True(t, obsDiscFound)
+
+	sas := audit.Action.SubActions
+	require.Len(t, sas, 53)
+	// Polarity & mapping spot checks across all added sub-actions.
+	require.Equal(t, "play_sound", sas[0].Kind)
+	require.InDelta(t, float32(0.75), sas[0].SoundVolume, 0.001)
+	require.Equal(t, "read_random_line", sas[1].Operation)
+	require.Equal(t, 2, sas[1].Count)
+	require.Equal(t, "run_program", sas[2].Kind)
+	require.False(t, sas[2].Enabled)
+	require.False(t, sas[2].Approved)
+	require.Equal(t, "enable", sas[3].Mode)
+	require.Equal(t, "disable", sas[4].Mode)
+	require.Equal(t, "toggle", sas[5].Mode)
+	require.Equal(t, "sub_on", sas[6].Mode)
+	require.Equal(t, "sub_off", sas[7].Mode)
+	require.Equal(t, "emote_on", sas[8].Mode)
+	require.Equal(t, "emote_off", sas[9].Mode)
+	require.Equal(t, "slow_on", sas[10].Mode)
+	require.Equal(t, 15, sas[10].DurationSeconds)
+	require.Equal(t, "slow_off", sas[11].Mode)
+	require.Equal(t, "follower_on", sas[18].Mode)
+	require.Equal(t, 43200, sas[18].DurationSeconds)
+	require.Equal(t, "follower_off", sas[19].Mode)
+	require.Equal(t, "GetVersion", sas[24].OBSRequestType)
+	require.Equal(t, "obsRaw", sas[24].Prefix)
+	require.True(t, sas[24].ParseJSON)
+	require.Equal(t, "enable", sas[26].Mode)
+	require.Equal(t, "disable", sas[27].Mode)
+	require.Equal(t, "toggle", sas[28].Mode)
+	require.Equal(t, "user_in_group", sas[33].Operation)
+	require.Equal(t, "%messageId%", sas[34].ReplyToMessageID)
+	require.Equal(t, "bot", sas[34].SendAs)
+	require.Equal(t, "speak_tts", sas[35].Kind)
+	require.Equal(t, "en_US-amy", sas[35].VoiceID)
+	require.Equal(t, "quote", sas[36].Kind)
+	require.Equal(t, "random", sas[36].Mode)
+	require.Equal(t, "by_id", sas[37].Mode)
+	require.Equal(t, "42", sas[37].Value)
+	require.Equal(t, "enable", sas[38].Mode)
+	require.Equal(t, "disable", sas[39].Mode)
+	require.Equal(t, "toggle", sas[40].Mode)
+	require.Equal(t, "http_request", sas[42].Kind)
+	require.True(t, sas[42].ParseJSON)
+	require.Equal(t, "get_commands", sas[43].Operation)
+	require.Equal(t, "4", sas[44].Value)
+	require.Equal(t, "input_dialog", sas[45].Kind)
+	require.Equal(t, "default", sas[45].DefaultValue)
+	require.Equal(t, "delete", sas[46].Operation)
+	require.Equal(t, "add", sas[47].Operation)
+	require.Equal(t, "deck_visual", sas[48].Kind)
+	require.Equal(t, "ON AIR", sas[48].DeckVisual.Title)
+	require.Equal(t, "#22C55E", sas[49].DeckVisual.BackgroundColor)
+	require.Equal(t, "42", sas[50].DeckVisual.Subtitle)
+
+	// v0.2 If/Else (120): actionId + afterAction:0 break + nil GUID ignored.
+	ifV02 := sas[51]
+	require.Len(t, ifV02.ThenSubActions, 2)
+	require.Equal(t, "run_action", ifV02.ThenSubActions[0].Kind)
+	require.Equal(t, "act-target", ifV02.ThenSubActions[0].TargetActionID)
+	require.Equal(t, "break", ifV02.ThenSubActions[1].Kind)
+	require.Empty(t, ifV02.ElseSubActions)
+
+	ifNil := sas[52]
+	require.Empty(t, ifNil.ThenSubActions)
+	require.Empty(t, ifNil.ElseSubActions)
+
+	// Verify ApplySelection remaps set_command_enabled and set_action_enabled IDs when collisions exist.
+	cfg := config.BotAutomationConfig{
+		Actions:  []config.BotActionDef{{ID: "act-target", Name: "Collision Act"}},
+		Commands: []config.BotCommandDef{{ID: "cmd-1", Name: "Collision Cmd"}},
+	}
+	ApplySelection(&cfg, res, ImportSelection{
+		SelectedActionIndices:     map[int]bool{0: true, 1: true},
+		IncludeStandaloneCommands: true,
+	})
+	var newTargetActID, newCmdID string
+	for _, a := range cfg.Actions {
+		if a.Name == "Target Action" {
+			newTargetActID = a.ID
+		}
+	}
+	for _, c := range cfg.Commands {
+		if c.Name == "Ping" {
+			newCmdID = c.ID
+		}
+	}
+	require.NotEqual(t, "act-target", newTargetActID)
+	require.NotEqual(t, "cmd-1", newCmdID)
+	for _, a := range cfg.Actions {
+		if a.Name == "Audit All" {
+			require.Equal(t, newCmdID, a.SubActions[3].Target)
+			require.Equal(t, newTargetActID, a.SubActions[38].Target)
+		}
+	}
+}

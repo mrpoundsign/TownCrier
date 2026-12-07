@@ -272,3 +272,58 @@ func TestStoreGlobalVarChangeCallback(t *testing.T) {
 	require.True(t, changes[3].Ephemeral)
 	require.Equal(t, `["Alice"]`, changes[3].NewValue)
 }
+
+func TestStoreQuotesCountersAndBatchUserVarIncrements(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	// Quotes CRUD
+	require.Equal(t, 0, st.QuoteCount())
+	_, err = st.AddQuote("twitch", "u1", "Alice", "Chess", "   ")
+	require.Error(t, err)
+
+	q1, err := st.AddQuote("twitch", "u1", "Alice", "Chess", "First quote")
+	require.NoError(t, err)
+	q2, err := st.AddQuote("twitch", "u2", "Bob", "Valorant", "Second quote")
+	require.NoError(t, err)
+	require.Equal(t, 2, st.QuoteCount())
+
+	got, ok := st.GetQuote(q1)
+	require.True(t, ok)
+	require.Equal(t, "First quote", got.Quote)
+	require.Equal(t, "Alice", got.UserName)
+	require.Equal(t, "Chess", got.GameName)
+
+	rnd, ok := st.GetRandomQuote()
+	require.True(t, ok)
+	require.Contains(t, []int{q1, q2}, rnd.ID)
+
+	deleted, err := st.DeleteQuote(q1)
+	require.NoError(t, err)
+	require.True(t, deleted)
+	require.Equal(t, 1, st.QuoteCount())
+	_, ok = st.GetQuote(q1)
+	require.False(t, ok)
+
+	// Reward user counters
+	require.NoError(t, st.IncrementRewardUserCounter("rw-1", "u1", "alice", "Alice"))
+	require.NoError(t, st.IncrementRewardUserCounter("rw-1", "u1", "alice", "Alice"))
+	require.NoError(t, st.IncrementRewardUserCounter("rw-1", "u2", "bob", "Bob"))
+	counters := st.GetRewardUserCounters("rw-1")
+	require.Len(t, counters, 2)
+	require.Equal(t, "u1", counters[0].UserID)
+	require.Equal(t, 2, counters[0].Count)
+	require.Equal(t, 1, counters[1].Count)
+
+	// Batch user variable increments
+	require.NoError(t, st.IncrementUsersVar("twitch", []string{"u1", "u2"}, "points", 5))
+	require.NoError(t, st.IncrementAllUsersVar("twitch", "points", 2))
+	u1v, ok := st.GetUserVar("twitch", "u1", "points")
+	require.True(t, ok)
+	require.Equal(t, "7", u1v.Value)
+	u2v, ok := st.GetUserVar("twitch", "u2", "points")
+	require.True(t, ok)
+	require.Equal(t, "7", u2v.Value)
+}

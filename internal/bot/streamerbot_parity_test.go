@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -861,4 +862,123 @@ func TestJSONAwareInterpolationEscapesQuotesBackslashesAndNewlines(t *testing.T)
 	require.Equal(t, "Browser", parsedOBS.InputName)
 	require.Equal(t, localPath, parsedOBS.InputSettings["url"])
 	obsMu.Unlock()
+}
+
+func TestCommunityAuditRuntimeSubActionsAndTriggers(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	require.NoError(t, st.AddUserToGroup("VIPs", "twitch", "u-1", "Alice"))
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"user":{"name":"Alice","level":9}}`))
+	}))
+	defer apiSrv.Close()
+
+	var sentReplyID string
+	var cooldownFired atomic.Bool
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.AllowRunProgram = false
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{ID: "cmd-ping", Name: "Ping", Group: "Utility", Enabled: true, Trigger: "!ping", GlobalCooldownSec: 60, ActionID: "act-noop"},
+	}
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{ID: "trg-cd", Name: "Cooldown", Enabled: true, Source: "plugin_trigger", EventKind: "command_cooldown", ActionID: "act-cd"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-noop", Name: "Noop", Enabled: true},
+		{
+			ID: "act-cd", Name: "OnCooldown", Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "cd-1", Kind: "set_var", Enabled: true, Scope: "global_ephemeral", Key: "cdHit", Value: "%command%"},
+			},
+		},
+		{
+			ID: "act-parity", Name: "Parity", Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "q-add", Kind: "quote", Enabled: true, Operation: "add", Text: "Quote one"},
+				{ID: "q-get", Kind: "quote", Enabled: true, Operation: "get", Mode: "by_id", Value: "%quoteId%"},
+				{ID: "q-del", Kind: "quote", Enabled: true, Operation: "delete", Value: "%quoteId%"},
+				{ID: "bc-uig", Kind: "bot_control", Enabled: true, Operation: "user_in_group", Target: "VIPs", Platform: "twitch", Key: "Alice"},
+				{ID: "bc-gc", Kind: "bot_control", Enabled: true, Operation: "get_commands", Target: "Utility", SaveVar: "utilCmds"},
+				{ID: "sc-1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "reply", ReplyToMessageID: "%msgId%"},
+				{ID: "ht-1", Kind: "http_request", Enabled: true, Method: "GET", URL: apiSrv.URL, SaveVar: "api", ParseJSON: true},
+				{ID: "id-1", Kind: "input_dialog", Enabled: true, Title: "Ask", DefaultValue: "fallbackVal", SaveVar: "dlgVal"},
+				{ID: "rp-1", Kind: "run_program", Enabled: true, Approved: false, FilePath: "cmd.exe", ProgramArgs: "/c echo hi"},
+				{ID: "dv-1", Kind: "deck_visual", Enabled: true, TargetActionID: "btn-ext", DeckVisual: &config.BotDeckVisualDef{Title: "T1"}},
+				{ID: "dv-2", Kind: "deck_visual", Enabled: true, TargetActionID: "btn-ext", DeckVisual: &config.BotDeckVisualDef{Subtitle: "S1"}},
+			},
+		},
+	}
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SendChat: func(_ context.Context, _, _, _, replyToMsgID string, _ bool, _ string) error {
+			sentReplyID = replyToMsgID
+			return nil
+		},
+	})
+	eng.SetHTTPClient(apiSrv.Client())
+	defer func() { _ = eng.Close() }()
+
+	res, err := eng.TestActionByID(context.Background(), "act-parity", map[string]string{
+		"platform": "twitch",
+		"user":     "Alice",
+		"userId":   "u-1",
+		"msgId":    "msg-99",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "Quote one", res.FinalArgs["quote"])
+	require.Equal(t, "True", res.FinalArgs["quoteFound"])
+	require.Equal(t, "True", res.FinalArgs["quoteDeleted"])
+	require.Equal(t, "True", res.FinalArgs["inGroup"])
+	require.Equal(t, "!ping", res.FinalArgs["utilCmds"])
+	require.Equal(t, "msg-99", sentReplyID)
+	require.Equal(t, "Alice", res.FinalArgs["api.user.name"])
+	require.Equal(t, "9", res.FinalArgs["api.user.level"])
+	require.Equal(t, "fallbackVal", res.FinalArgs["dlgVal"])
+
+	// Sequential deck_visual updates merge title + subtitle cleanly.
+	vis, ok := eng.ActionVisual("btn-ext")
+	require.True(t, ok)
+	require.Equal(t, "T1", vis.Title)
+	require.Equal(t, "S1", vis.Subtitle)
+
+	// Command cooldown fires command_cooldown trigger.
+	eng.OnEvent(&chat.Event{Kind: chat.EventKindMessage, Platform: "twitch", UserID: "u-1", UserName: "Alice", Text: "!ping"})
+	eng.OnEvent(&chat.Event{Kind: chat.EventKindMessage, Platform: "twitch", UserID: "u-1", UserName: "Alice", Text: "!ping"})
+	require.Eventually(t, func() bool {
+		if gv, gOk := st.GetGlobalVar("cdHit", true); gOk && gv.Value == "!ping" {
+			cooldownFired.Store(true)
+			return true
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond)
+	require.True(t, cooldownFired.Load())
+
+	// InputDialog interactive callback & RunProgram opt-in gate checks via direct execution.
+	execSt := &execState{args: map[string]string{}, platform: "twitch"}
+	eng.bridge.PromptInput = func(_ context.Context, _, _, _ string) (string, bool) {
+		return "typed", true
+	}
+	eng.execInputDialogSubAction(context.Background(), config.BotSubActionDef{Title: "Prompt", DefaultValue: "def", SaveVar: "ans"}, execSt)
+	require.Equal(t, "typed", execSt.args["ans"])
+	require.Equal(t, "False", execSt.args["inputCanceled"])
+
+	eng.bridge.PromptInput = func(_ context.Context, _, _, def string) (string, bool) {
+		return def, false
+	}
+	eng.execInputDialogSubAction(context.Background(), config.BotSubActionDef{Title: "Prompt", DefaultValue: "def", SaveVar: "ans"}, execSt)
+	require.Equal(t, "def", execSt.args["ans"])
+	require.Equal(t, "True", execSt.args["inputCanceled"])
+
+	// RunProgram gated unless BOTH AllowRunProgram and Approved are true.
+	traceRes := &ActionRunResult{}
+	gatedSt := &execState{args: map[string]string{}, trace: traceRes}
+	eng.execRunProgramSubAction(context.Background(), cfg.Bot, config.BotSubActionDef{FilePath: "echo", Approved: true}, gatedSt)
+	require.Equal(t, StepStatusWarning, traceRes.Steps[0].Status)
 }

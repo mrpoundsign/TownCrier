@@ -25,6 +25,7 @@ const (
 // triggers, commands, timed actions, Whisper voice commands, execution queues, variables, and OBS WebSocket v5.
 type BotAutomationConfig struct {
 	Enabled            bool                 `json:"enabled"`
+	AllowRunProgram    bool                 `json:"allow_run_program,omitempty"`
 	TimerMinGapSeconds int                  `json:"timer_min_gap_seconds,omitempty"`
 	Commands           []BotCommandDef      `json:"commands,omitempty"`
 	Actions            []BotActionDef       `json:"actions,omitempty"`
@@ -61,6 +62,7 @@ type BotVariableDef struct {
 type BotCommandDef struct {
 	ID                string   `json:"id"`
 	Name              string   `json:"name"`
+	Group             string   `json:"group,omitempty"`
 	Enabled           bool     `json:"enabled"`
 	Trigger           string   `json:"trigger"`
 	Aliases           []string `json:"aliases,omitempty"`
@@ -179,6 +181,9 @@ type BotActionDef struct {
 //   - "bot_control": operation ("set_action_enabled"|"set_command_enabled"|"set_timer_enabled"|"set_action_group_enabled"|"add_user_to_group"|"remove_user_from_group"|"clear_group"|"pause_queue"|"resume_queue"|"pause_all_queues"|"resume_all_queues"), target, mode, platform, key
 //   - "random_group": sub_actions (child sub-actions with optional weight)
 //   - "deck_visual": target_action_id, deck_visual (title, subtitle, color, background_color, icon, state, reset)
+//   - "quote": mode ("random"|"by_id"), operation ("get"|"add"|"delete"), value, text, key
+//   - "input_dialog": title, text, default_value, save_var
+//   - "run_program": file_path, program_args, working_dir, wait_for_exit, save_var, approved
 //   - "comment": operation (""|"log"), text, comment_color
 //   - "notification": title, text
 type BotSubActionDef struct {
@@ -200,6 +205,7 @@ type BotSubActionDef struct {
 	Platform          string   `json:"platform,omitempty"`
 	Platforms         []string `json:"platforms,omitempty"`
 	Channel           string   `json:"channel,omitempty"`
+	ReplyToMessageID  string   `json:"reply_to_message_id,omitempty"`
 	AsAnnouncement    bool     `json:"as_announcement,omitempty"`
 	AnnouncementColor string   `json:"announcement_color,omitempty"`
 	SendAs            string   `json:"send_as,omitempty"` // "", "auto", "bot", "broadcaster"
@@ -245,13 +251,20 @@ type BotSubActionDef struct {
 	RepeatCount     string            `json:"repeat_count,omitempty"`
 	StopOnBreak     bool              `json:"stop_on_break,omitempty"`
 	FilePath        string            `json:"file_path,omitempty"`
+	Count           int               `json:"count,omitempty"`
+	ProgramArgs     string            `json:"program_args,omitempty"`
+	WorkingDir      string            `json:"working_dir,omitempty"`
+	WaitForExit     bool              `json:"wait_for_exit,omitempty"`
+	Approved        bool              `json:"approved,omitempty"`
 
 	// HTTP request
-	Method  string            `json:"method,omitempty"`
-	URL     string            `json:"url,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Body    string            `json:"body,omitempty"`
-	SaveVar string            `json:"save_var,omitempty"`
+	Method    string            `json:"method,omitempty"`
+	URL       string            `json:"url,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Body      string            `json:"body,omitempty"`
+	SaveVar   string            `json:"save_var,omitempty"`
+	ParseJSON bool              `json:"parse_json,omitempty"`
+	Prefix    string            `json:"prefix,omitempty"`
 
 	// Overlay & Plugins & Deck Visuals
 	PluginUUID     string            `json:"plugin_uuid,omitempty"`

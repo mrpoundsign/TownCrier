@@ -490,6 +490,9 @@ func (c *Client) closeActiveConn(manual bool, waitErr error) {
 	conn := c.conn
 	c.conn = nil
 	c.manualClose = manual
+	wasConnected := c.status.State == StateConnected
+	onEv := c.onEvent
+	closing := c.closing
 	if waitErr == nil {
 		waitErr = errors.New("OBS connection closed")
 	}
@@ -509,6 +512,9 @@ func (c *Client) closeActiveConn(manual bool, waitErr error) {
 	}
 	for _, ch := range waiters {
 		ch <- pendingResult{err: waitErr}
+	}
+	if wasConnected && onEv != nil && !closing {
+		go onEv(Event{Type: "ObsDisconnected"})
 	}
 }
 

@@ -34,6 +34,7 @@ type PlatformActionRequest struct {
 	Duration    int
 	Choices     []string
 	Cost        int
+	Count       int
 	Prompt      string
 	Additive    bool
 	ExtraID     string
@@ -57,6 +58,8 @@ type PlatformActionResult struct {
 	UserExists      *bool
 	IsFollowing     *bool
 	FollowedAt      time.Time
+	IntResult       int
+	BoolResult      *bool
 	JSONResult      string
 }
 
@@ -100,6 +103,7 @@ type HostBridge struct {
 	OnActionLifecycle      func(actionID, actionName string, completed bool)
 	BotControl             func(req BotControlRequest) (bool, error)
 	SendNotification       func(title, body string)
+	PromptInput            func(ctx context.Context, title, prompt, defaultVal string) (string, bool)
 	BotDataDir             string // Base directory for relative File I/O sub-action paths (optional)
 	Logf                   func(format string, args ...any)
 }
@@ -522,6 +526,10 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 		e.chatLines.Add(1)
 	}
 
+	if ev.Kind == chat.EventKindRedemption && e.store != nil && strings.TrimSpace(ev.RewardID) != "" && strings.TrimSpace(ev.UserID) != "" {
+		_ = e.store.IncrementRewardUserCounter(ev.RewardID, ev.UserID, ev.UserName, ev.DisplayName)
+	}
+
 	now := e.now()
 	userKey := strings.ToLower(strings.TrimSpace(ev.Platform + ":" + ev.UserID + ":" + ev.UserName))
 
@@ -540,6 +548,14 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 				continue
 			}
 			if !e.cooldowns.allowAndStamp("cmd:"+cmd.ID+":"+cmd.Trigger, userKey, cmd.GlobalCooldownSec, cmd.UserCooldownSec, now) {
+				e.OnPluginTrigger("command_cooldown", map[string]string{
+					"command":   cmd.Trigger,
+					"commandId": cmd.ID,
+					"user":      ev.UserName,
+					"userId":    ev.UserID,
+					"platform":  ev.Platform,
+					"channel":   ev.Channel,
+				})
 				continue
 			}
 			args := buildEventArgs(ev, rawInput, positional)
@@ -955,7 +971,7 @@ func (e *Engine) onOBSEvent(ev obs.Event) {
 		if !tr.Enabled || !strings.EqualFold(strings.TrimSpace(tr.Source), "obs_event") {
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(tr.EventKind), strings.TrimSpace(ev.Type)) {
+		if !matchOBSEventKind(tr.EventKind, ev.Type) {
 			continue
 		}
 		if filter := strings.TrimSpace(tr.OBSInputFilter); filter != "" {
@@ -1284,7 +1300,7 @@ func synthesizeTestTriggerEvent(tr config.BotTriggerDef) *chat.Event {
 	case chat.EventKindRedemption:
 		ev.Currency = "points"
 		ev.RewardID = "test-reward-id"
-	case chat.EventKindSuperChat, chat.EventKindSuperSticker, chat.EventKindCharityDonation:
+	case chat.EventKindSuperChat, chat.EventKindSuperSticker, chat.EventKindCharityDonation, chat.EventKind("donation"):
 		ev.Currency = "USD"
 		ev.UnitAmount = amt
 		ev.Count = 1
@@ -1516,6 +1532,21 @@ func (e *Engine) evaluateTimers(now time.Time) {
 		e.logf("[Bot] Timer %q fired -> action %q", tm.Name, tm.ActionID)
 		e.dispatchActionByID(cfg, tm.ActionID, args, "", "", "", "", false)
 	}
+}
+
+func matchOBSEventKind(triggerKind, eventType string) bool {
+	tk := strings.ToLower(strings.TrimSpace(triggerKind))
+	et := strings.ToLower(strings.TrimSpace(eventType))
+	if tk == et {
+		return true
+	}
+	if (tk == "obsconnected" || tk == "connected") && (et == "obsconnected" || et == "connected") {
+		return true
+	}
+	if (tk == "obsdisconnected" || tk == "disconnected") && (et == "obsdisconnected" || et == "disconnected") {
+		return true
+	}
+	return false
 }
 
 func (e *Engine) logf(format string, args ...any) {

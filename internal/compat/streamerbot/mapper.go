@@ -411,6 +411,31 @@ func mapSingleAction(
 	item.Notes = append(item.Notes, subNotes...)
 
 	for ti, tr := range sbAct.Triggers {
+		if tr.Type.HasInt && tr.Type.Int == 702 {
+			vars := rawStringMap(tr.Raw, "variables", "args")
+			if len(vars) > 0 {
+				if item.Action.TestArgs == nil {
+					item.Action.TestArgs = make(map[string]string, len(vars))
+				}
+				for k, v := range vars {
+					cleanKey := strings.TrimSpace(strings.Trim(strings.TrimSpace(k), "%"))
+					if cleanKey != "" {
+						item.Action.TestArgs[cleanKey] = v
+					}
+				}
+			}
+			dispName := strings.TrimSpace(tr.Name)
+			if dispName == "" {
+				dispName = "Test Trigger"
+			}
+			item.TriggerReports = append(item.TriggerReports, TriggerReport{
+				SourceName:    dispName,
+				SourceType:    tr.Type.String(),
+				TargetSummary: fmt.Sprintf("Test Trigger (%d test args)", len(vars)),
+				Status:        StatusSupported,
+			})
+			continue
+		}
 		resTr := mapTrigger(ti, actID, tr, cmdByID, linkedCmdIDs, timerByID, linkedTimerIDs)
 		item.TriggerReports = append(item.TriggerReports, resTr.report)
 		if resTr.cmd != nil {
@@ -714,9 +739,10 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 
 	// 2. Match known Streamer.bot sub-action types (numeric 1.0.x IDs, string names, and field patterns).
 	switch {
-	case (sa.Type.HasInt && sa.Type.Int == 10) ||
+	case (sa.Type.HasInt && (sa.Type.Int == 10 || sa.Type.Int == 560)) ||
 		matchesAnySubType(srcType,
 			"twitch.chat.sendmessage", "twitch.chat.sendannouncement",
+			"twitch.chat.replytomessage", "replytomessage",
 			"youtube.chat.sendmessage", "kick.chat.sendmessage",
 			"core.chat.sendmessage", "sendmessage", "sendchat", "chat.sendmessage") ||
 		(srcType == "" && rawString(sa.Raw, "message") != "" && rawString(sa.Raw, "voice", "voiceAlias") == ""):
@@ -733,10 +759,18 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 			} else {
 				sendAs = "broadcaster"
 			}
+		} else if pref := strings.ToLower(strings.TrimSpace(rawString(sa.Raw, "preferredAccount"))); pref != "" {
+			switch pref {
+			case "1", "bot":
+				sendAs = "bot"
+			case "0", "broadcaster":
+				sendAs = "broadcaster"
+			}
 		}
 		base.Kind = "send_chat"
 		base.Platform = plat
 		base.Channel = NormalizeTemplate(rawString(sa.Raw, "channel"))
+		base.ReplyToMessageID = NormalizeTemplate(rawString(sa.Raw, "replyId", "replyToMessageId"))
 		base.Text = text
 		base.AsAnnouncement = asAnnouncement
 		if asAnnouncement {
@@ -747,11 +781,12 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		rep.Status = StatusSupported
 		return &base, rep, nil
 
-	case matchesAnySubType(srcType,
-		"speakerbot.speak", "core.tts", "core.tts.speak", "tts.speak", "speak", "texttospeech"):
+	case (sa.Type.HasInt && sa.Type.Int == 601) ||
+		matchesAnySubType(srcType,
+			"speakerbot.speak", "core.tts", "core.tts.speak", "tts.speak", "speak", "texttospeech"):
 		base.Kind = "speak_tts"
 		base.Text = NormalizeTemplate(rawString(sa.Raw, "message", "text", "speak", "tts"))
-		base.VoiceID = rawString(sa.Raw, "voiceId", "voiceAlias", "voice")
+		base.VoiceID = rawString(sa.Raw, "alias", "voiceId", "voiceAlias", "voice")
 		if spd, ok := rawFloat(sa.Raw, "speed", "rate"); ok && spd > 0 {
 			base.Speed = float32(spd)
 		}
@@ -759,9 +794,16 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		rep.Status = StatusSupported
 		return &base, rep, nil
 
-	case matchesAnySubType(srcType, "core.sounds.playsound", "playsound", "sound.play", "core.sounds.playsoundfromfolder"):
+	case (sa.Type.HasInt && sa.Type.Int == 1) ||
+		matchesAnySubType(srcType, "core.sounds.playsound", "playsound", "sound.play", "core.sounds.playsoundfromfolder"):
 		base.Kind = "play_sound"
 		base.SoundPath = rawString(sa.Raw, "soundFile", "fileName", "path", "file", "folder")
+		if vol, ok := rawFloat(sa.Raw, "volume"); ok && vol > 0 {
+			if vol > 2.0 {
+				vol /= 100.0
+			}
+			base.SoundVolume = float32(vol)
+		}
 		rep.TargetKind = "play_sound"
 		if strings.Contains(srcType, "folder") {
 			rep.Status = StatusPartial
@@ -918,7 +960,7 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		rep.Status = StatusSupported
 		return &base, rep, nil
 
-	case (sa.Type.HasInt && (sa.Type.Int == 3 || sa.Type.Int == 1039 || sa.Type.Int == 1040)) ||
+	case (sa.Type.HasInt && (sa.Type.Int == 3 || sa.Type.Int == 5 || sa.Type.Int == 1006 || sa.Type.Int == 1021 || sa.Type.Int == 1039 || sa.Type.Int == 1040)) ||
 		matchesAnySubType(srcType,
 			"core.fileio.readrandomlinefromfile", "readrandomlinefromfile", "readrandomline",
 			"core.fileio.readspecificlinefromfile", "readspecificlinefromfile",
@@ -931,14 +973,16 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		mapped, outRep := mapFileIOSubAction(base, rep, srcType, srcName, sa, sa.Raw)
 		return mapped, outRep, nil
 
-	case (sa.Type.HasInt && sa.Type.Int == 8) ||
+	case (sa.Type.HasInt && (sa.Type.Int == 8 || sa.Type.Int == 9 || sa.Type.Int == 553 || sa.Type.Int == 558 || sa.Type.Int == 1004 || sa.Type.Int == 1013)) ||
 		matchesAnySubType(srcType,
 			"core.actions.setactionstate", "setactionstate", "enableaction", "disableaction",
 			"core.actions.setactiongroupstate", "setactiongroupstate", "enableactiongroup", "disableactiongroup",
 			"core.commands.setcommandstate", "setcommandstate", "enablecommand", "disablecommand",
+			"core.commands.getcommands", "getcommands",
 			"core.timers.settimerstate", "settimerstate", "enabletimer", "disabletimer",
 			"core.groups.addusertogroup", "addusertogroup",
 			"core.groups.removeuserfromgroup", "removeuserfromgroup",
+			"core.groups.useringroup", "useringroup",
 			"core.groups.cleargroup", "cleargroup",
 			"core.actions.pausequeue", "pausequeue",
 			"core.actions.resumequeue", "resumequeue",
@@ -946,6 +990,44 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 			"core.actions.pauseallqueues", "pauseallqueues",
 			"core.actions.resumeallqueues", "resumeallqueues"):
 		mapped, outRep := mapBotControlSubAction(base, rep, srcType, srcName, sa, sa.Raw)
+		return mapped, outRep, nil
+
+	case (sa.Type.HasInt && (sa.Type.Int == 1000 || sa.Type.Int == 1036 || sa.Type.Int == 1037)) ||
+		matchesAnySubType(srcType, "core.quotes.getquote", "core.quotes.addquote", "core.quotes.deletequote", "getquote", "addquote", "deletequote"):
+		mapped, outRep := mapQuoteSubAction(base, rep, srcType, srcName, sa, sa.Raw)
+		return mapped, outRep, nil
+
+	case (sa.Type.HasInt && sa.Type.Int == 1023) ||
+		matchesAnySubType(srcType, "core.system.inputdialog", "inputdialog"):
+		base.Kind = "input_dialog"
+		base.Title = NormalizeTemplate(rawString(sa.Raw, "title", "heading"))
+		base.Text = NormalizeTemplate(rawString(sa.Raw, "prompt", "text", "message"))
+		base.DefaultValue = NormalizeTemplate(rawString(sa.Raw, "originalText", "defaultValue", "value"))
+		base.SaveVar = NormalizeTemplate(rawString(sa.Raw, "variableName", "destinationVariable", "saveVar"))
+		rep.TargetKind = "input_dialog"
+		rep.Status = StatusSupported
+		return &base, rep, nil
+
+	case (sa.Type.HasInt && sa.Type.Int == 6) ||
+		matchesAnySubType(srcType, "core.system.runaprogram", "runaprogram", "runprogram"):
+		base.Kind = "run_program"
+		base.Enabled = false
+		base.Approved = false
+		base.FilePath = NormalizeTemplate(rawString(sa.Raw, "program", "file", "fileName", "path", "target"))
+		base.ProgramArgs = NormalizeTemplate(rawString(sa.Raw, "arguments", "args"))
+		base.WorkingDir = NormalizeTemplate(rawString(sa.Raw, "workingDirectory", "workingDir"))
+		if w, ok := rawBool(sa.Raw, "waitForExit", "wait"); ok {
+			base.WaitForExit = w
+		}
+		base.SaveVar = NormalizeTemplate(rawString(sa.Raw, "variableName", "outputVariable"))
+		rep.TargetKind = "run_program"
+		rep.Status = StatusPartial
+		rep.Note = srcName + ": Run Program imported disabled for security; requires AllowRunProgram opt-in and step approval"
+		return &base, rep, nil
+
+	case (sa.Type.HasInt && (sa.Type.Int == 11001 || sa.Type.Int == 11002 || sa.Type.Int == 11008)) ||
+		matchesAnySubType(srcType, "streamdeck.settitle", "streamdeck.setbackgroundcolor", "streamdeck.setvalue"):
+		mapped, outRep := mapDeckVisualSubAction(base, rep, srcType, srcName, sa, sa.Raw)
 		return mapped, outRep, nil
 
 	case (sa.Type.HasInt && sa.Type.Int == 7001) ||
@@ -1020,7 +1102,8 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		}
 		return &base, rep, nil
 
-	case matchesAnySubType(srcType, "core.network.fetchurl", "fetchurl", "httprequest", "core.network.httprequest"):
+	case (sa.Type.HasInt && sa.Type.Int == 1007) ||
+		matchesAnySubType(srcType, "core.network.fetchurl", "fetchurl", "httprequest", "core.network.httprequest"):
 		method := strings.ToUpper(strings.TrimSpace(rawString(sa.Raw, "method")))
 		if method == "" {
 			method = "GET"
@@ -1031,11 +1114,14 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		base.Body = NormalizeTemplate(rawString(sa.Raw, "body", "content", "payload"))
 		base.Headers = rawStringMap(sa.Raw, "headers")
 		base.SaveVar = rawString(sa.Raw, "variableName", "parseVar", "saveVar")
+		if pj, ok := rawBool(sa.Raw, "parseAsJson", "parseJson"); ok {
+			base.ParseJSON = pj
+		}
 		rep.TargetKind = "http_request"
 		rep.Status = StatusSupported
 		return &base, rep, nil
 
-	case (sa.Type.HasInt && (sa.Type.Int == 30 || sa.Type.Int == 33 || sa.Type.Int == 38)) ||
+	case (sa.Type.HasInt && (sa.Type.Int == 30 || sa.Type.Int == 33 || sa.Type.Int == 34 || sa.Type.Int == 38 || sa.Type.Int == 39 || sa.Type.Int == 43 || sa.Type.Int == 46)) ||
 		strings.HasPrefix(srcType, "obs.") || strings.Contains(srcType, ".obs."):
 		mapped, outRep := mapOBSSubAction(base, rep, srcType, srcName, sa, sa.Raw)
 		return mapped, outRep, nil
@@ -1057,14 +1143,15 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		rep.Status = StatusSupported
 		return &base, rep, nil
 
-	case matchesAnySubType(srcType,
-		"twitch.moderation.timeoutuser", "twitch.moderation.banuser",
-		"twitch.moderation.unbanuser", "twitch.moderation.deletemessage",
-		"youtube.moderation.timeoutuser", "youtube.moderation.banuser", "youtube.moderation.deletemessage",
-		"kick.moderation.timeoutuser", "kick.moderation.banuser",
-		"kick.moderation.unbanuser", "kick.moderation.deletemessage",
-		"moderation.timeout", "moderation.ban", "moderation.unban", "moderation.delete"):
-		mapped, outRep := mapModerateSubAction(base, rep, srcType, sa.Raw)
+	case (sa.Type.HasInt && sa.Type.Int == 20) ||
+		matchesAnySubType(srcType,
+			"twitch.moderation.timeoutuser", "twitch.moderation.banuser",
+			"twitch.moderation.unbanuser", "twitch.moderation.deletemessage",
+			"youtube.moderation.timeoutuser", "youtube.moderation.banuser", "youtube.moderation.deletemessage",
+			"kick.moderation.timeoutuser", "kick.moderation.banuser",
+			"kick.moderation.unbanuser", "kick.moderation.deletemessage",
+			"moderation.timeout", "moderation.ban", "moderation.unban", "moderation.delete"):
+		mapped, outRep := mapModerateSubAction(base, rep, srcType, sa, sa.Raw)
 		return mapped, outRep, nil
 
 	case (sa.Type.HasInt && sa.Type.Int == 21) ||
@@ -1096,30 +1183,34 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 		rep.Status = StatusSupported
 		return &base, rep, nil
 
-	case matchesAnySubType(srcType,
-		"twitch.user.sendshoutout", "twitch.channel.createclip",
-		"twitch.channel.createstreammarker", "twitch.channel.settitle",
-		"twitch.channel.setcategory", "twitch.channel.setgame",
-		"twitch.chat.sendwhisper",
-		"twitch.moderation.warnuser",
-		"twitch.moderation.addvip", "twitch.moderation.removevip",
-		"twitch.moderation.addmoderator", "twitch.moderation.removemoderator",
-		"twitch.polls.create", "twitch.polls.terminate", "twitch.polls.archive",
-		"twitch.predictions.create", "twitch.predictions.resolve", "twitch.predictions.cancel", "twitch.predictions.lock",
-		"twitch.rewards.updatecost", "twitch.rewards.updatetitle", "twitch.rewards.updateprompt",
-		"twitch.rewards.updatecooldown", "twitch.rewards.updatebackgroundcolor",
-		"twitch.rewards.setenabled", "twitch.rewards.setpaused", "twitch.rewards.updatereward",
-		"enablereward", "disablereward", "pausereward", "unpausereward",
-		"twitch.chat.clearchat", "clearchat",
-		"twitch.chat.slowmode", "twitch.chat.emoteonly",
-		"twitch.chat.followeronly", "twitch.chat.subonly", "twitch.chat.uniquechat",
-		"twitch.moderation.shieldmode", "shieldmode",
-		"twitch.channel.runcommercial", "runcommercial",
-		"twitch.channel.startraid", "twitch.channel.cancelraid", "startraid", "cancelraid",
-		"youtube.broadcast.updatetitle", "youtube.channel.updatetitle",
-		"youtube.broadcast.adbreak", "youtube.channel.adbreak", "youtube.adbreak",
-		"kick.channel.adbreak", "kick.adbreak"):
-		mapped, outRep := mapPlatformActionSubAction(base, rep, srcType, sa.Raw)
+	case (sa.Type.HasInt && (sa.Type.Int == 12 || sa.Type.Int == 13 || sa.Type.Int == 14 || sa.Type.Int == 16 || sa.Type.Int == 17 || sa.Type.Int == 19 || sa.Type.Int == 22 || sa.Type.Int == 24 || sa.Type.Int == 28 || sa.Type.Int == 29 || sa.Type.Int == 52 || sa.Type.Int == 211 || sa.Type.Int == 500 || sa.Type.Int == 506 || sa.Type.Int == 550)) ||
+		matchesAnySubType(srcType,
+			"twitch.user.sendshoutout", "twitch.channel.createclip",
+			"twitch.channel.createstreammarker", "twitch.channel.settitle",
+			"twitch.channel.setcategory", "twitch.channel.setgame",
+			"twitch.chat.sendwhisper",
+			"twitch.moderation.warnuser",
+			"twitch.moderation.addvip", "twitch.moderation.removevip",
+			"twitch.moderation.addmoderator", "twitch.moderation.removemoderator",
+			"twitch.polls.create", "twitch.polls.terminate", "twitch.polls.archive",
+			"twitch.predictions.create", "twitch.predictions.resolve", "twitch.predictions.cancel", "twitch.predictions.lock",
+			"twitch.rewards.updatecost", "twitch.rewards.updatetitle", "twitch.rewards.updateprompt",
+			"twitch.rewards.updatecooldown", "twitch.rewards.updatebackgroundcolor",
+			"twitch.rewards.setenabled", "twitch.rewards.setpaused", "twitch.rewards.updatereward",
+			"twitch.rewards.groupsetenabled", "rewardgroupsetenabled",
+			"enablereward", "disablereward", "pausereward", "unpausereward",
+			"twitch.chat.clearchat", "clearchat",
+			"twitch.chat.slowmode", "twitch.chat.emoteonly",
+			"twitch.chat.followeronly", "twitch.chat.subonly", "twitch.chat.uniquechat",
+			"twitch.moderation.shieldmode", "shieldmode",
+			"twitch.channel.runcommercial", "runcommercial",
+			"twitch.channel.startraid", "twitch.channel.cancelraid", "startraid", "cancelraid",
+			"twitch.user.addrandomusers", "twitch.user.addpresentuser",
+			"twitch.channel.addviewercount", "twitch.channel.getfollowercount", "twitch.user.getteaminfo",
+			"youtube.broadcast.updatetitle", "youtube.channel.updatetitle",
+			"youtube.broadcast.adbreak", "youtube.channel.adbreak", "youtube.adbreak",
+			"kick.channel.adbreak", "kick.adbreak"):
+		mapped, outRep := mapPlatformActionSubAction(base, rep, srcType, sa, sa.Raw)
 		return mapped, outRep, nil
 
 	case matchesAnySubType(srcType, "twitch.rewards.updateredemptionstatus", "updateredemptionstatus"):
@@ -1193,10 +1284,40 @@ func mapSetVarSubAction(base config.BotSubActionDef, rep SubActionReport, srcTyp
 
 func friendlySBStepName(sa SBSubAction, normType string) string {
 	switch {
+	case (sa.Type.HasInt && sa.Type.Int == 1) || matchesAnySubType(normType, "core.sounds.playsound", "playsound", "sound.play"):
+		return "Play Sound"
+	case (sa.Type.HasInt && sa.Type.Int == 5) || matchesAnySubType(normType, "core.fileio.readrandomlinefromfile", "readrandomlinefromfile", "readrandomline"):
+		return "File I/O: Read Random Line"
+	case (sa.Type.HasInt && sa.Type.Int == 6) || matchesAnySubType(normType, "core.system.runaprogram", "runaprogram", "runprogram"):
+		return "Run a Program"
+	case (sa.Type.HasInt && sa.Type.Int == 9) || matchesAnySubType(normType, "core.commands.setcommandstate", "setcommandstate", "enablecommand", "disablecommand"):
+		return "Set Command State"
 	case (sa.Type.HasInt && sa.Type.Int == 10) || matchesAnySubType(normType, "twitch.chat.sendmessage"):
 		return "Twitch: Send Message"
+	case (sa.Type.HasInt && sa.Type.Int == 12) || matchesAnySubType(normType, "twitch.chat.subonly"):
+		return "Twitch: Subscriber-Only Mode"
+	case (sa.Type.HasInt && sa.Type.Int == 13) || matchesAnySubType(normType, "twitch.chat.emoteonly"):
+		return "Twitch: Emote-Only Mode"
+	case (sa.Type.HasInt && sa.Type.Int == 14) || matchesAnySubType(normType, "twitch.chat.slowmode"):
+		return "Twitch: Slow Mode"
+	case (sa.Type.HasInt && sa.Type.Int == 16) || matchesAnySubType(normType, "twitch.channel.setgame", "twitch.channel.setcategory"):
+		return "Twitch: Set Channel Game"
+	case (sa.Type.HasInt && sa.Type.Int == 17) || matchesAnySubType(normType, "twitch.channel.createstreammarker"):
+		return "Twitch: Create Stream Marker"
+	case (sa.Type.HasInt && sa.Type.Int == 19) || matchesAnySubType(normType, "twitch.channel.runcommercial", "runcommercial"):
+		return "Twitch: Run Commercial"
+	case (sa.Type.HasInt && sa.Type.Int == 20) || matchesAnySubType(normType, "twitch.moderation.timeoutuser"):
+		return "Twitch: Timeout User"
+	case (sa.Type.HasInt && sa.Type.Int == 22) || matchesAnySubType(normType, "twitch.user.addrandomusers"):
+		return "Twitch: Add Random Users"
 	case (sa.Type.HasInt && sa.Type.Int == 23) || matchesAnySubType(normType, "twitch.chat.sendannouncement"):
 		return "Twitch: Send Announcement"
+	case (sa.Type.HasInt && sa.Type.Int == 24) || matchesAnySubType(normType, "twitch.channel.addviewercount"):
+		return "Twitch: Add Viewer Count"
+	case (sa.Type.HasInt && sa.Type.Int == 28) || matchesAnySubType(normType, "twitch.chat.followeronly"):
+		return "Twitch: Follower-Only Mode"
+	case (sa.Type.HasInt && sa.Type.Int == 29) || matchesAnySubType(normType, "twitch.user.sendshoutout"):
+		return "Twitch: Send Shoutout"
 	case (sa.Type.HasInt && sa.Type.Int == 3) || matchesAnySubType(normType, "core.fileio.writetofile", "writetofile", "core.fileio.appendtofile", "appendtofile"):
 		return "File I/O: Write to File"
 	case (sa.Type.HasInt && sa.Type.Int == 4) || matchesAnySubType(normType, "core.actions.runaction", "runaction"):
@@ -1207,8 +1328,58 @@ func friendlySBStepName(sa SBSubAction, normType string) string {
 		return "OBS: Set Source Visibility"
 	case (sa.Type.HasInt && sa.Type.Int == 33):
 		return "OBS: Set Streaming State"
+	case (sa.Type.HasInt && sa.Type.Int == 34):
+		return "OBS: Set Active Scene"
 	case (sa.Type.HasInt && sa.Type.Int == 38):
 		return "OBS: Set Browser Source URL"
+	case (sa.Type.HasInt && sa.Type.Int == 39):
+		return "OBS: Set GDI Text"
+	case (sa.Type.HasInt && sa.Type.Int == 43):
+		return "OBS: Get Current Scene"
+	case (sa.Type.HasInt && sa.Type.Int == 46):
+		return "OBS: Raw Request"
+	case (sa.Type.HasInt && sa.Type.Int == 52) || matchesAnySubType(normType, "twitch.user.getteaminfo"):
+		return "Twitch: Get Team Info for Target"
+	case (sa.Type.HasInt && sa.Type.Int == 211) || matchesAnySubType(normType, "twitch.rewards.groupsetenabled", "rewardgroupsetenabled"):
+		return "Twitch: Reward Group Set Enabled"
+	case (sa.Type.HasInt && sa.Type.Int == 500) || matchesAnySubType(normType, "twitch.channel.startraid", "startraid"):
+		return "Twitch: Start Raid"
+	case (sa.Type.HasInt && sa.Type.Int == 506) || matchesAnySubType(normType, "twitch.channel.getfollowercount"):
+		return "Twitch: Get Follower Count"
+	case (sa.Type.HasInt && sa.Type.Int == 550) || matchesAnySubType(normType, "twitch.user.addpresentuser"):
+		return "Twitch: Add Present User"
+	case (sa.Type.HasInt && sa.Type.Int == 553) || matchesAnySubType(normType, "core.groups.addusertogroup", "addusertogroup"):
+		return "Add User to Group"
+	case (sa.Type.HasInt && sa.Type.Int == 558) || matchesAnySubType(normType, "core.groups.useringroup", "useringroup"):
+		return "User in Group"
+	case (sa.Type.HasInt && sa.Type.Int == 560) || matchesAnySubType(normType, "twitch.chat.replytomessage", "replytomessage"):
+		return "Twitch: Reply to Message"
+	case (sa.Type.HasInt && sa.Type.Int == 601) || matchesAnySubType(normType, "speakerbot.speak"):
+		return "Speaker.bot: Speak"
+	case (sa.Type.HasInt && sa.Type.Int == 1000) || matchesAnySubType(normType, "core.quotes.getquote", "getquote"):
+		return "Quotes: Get Quote"
+	case (sa.Type.HasInt && sa.Type.Int == 1004) || matchesAnySubType(normType, "core.actions.setactionstate", "setactionstate", "enableaction", "disableaction"):
+		return "Set Action State"
+	case (sa.Type.HasInt && sa.Type.Int == 1006) || matchesAnySubType(normType, "core.fileio.readlinesfromfile", "readlinesfromfile"):
+		return "File I/O: Read Lines from File"
+	case (sa.Type.HasInt && sa.Type.Int == 1007) || matchesAnySubType(normType, "core.network.fetchurl", "fetchurl"):
+		return "Network: Fetch URL"
+	case (sa.Type.HasInt && sa.Type.Int == 1013) || matchesAnySubType(normType, "core.commands.getcommands", "getcommands"):
+		return "Commands: Get Commands"
+	case (sa.Type.HasInt && sa.Type.Int == 1021) || matchesAnySubType(normType, "core.fileio.readspecificlinefromfile", "readspecificlinefromfile"):
+		return "File I/O: Read Specific Line"
+	case (sa.Type.HasInt && sa.Type.Int == 1023) || matchesAnySubType(normType, "core.system.inputdialog", "inputdialog"):
+		return "Input Dialog"
+	case (sa.Type.HasInt && sa.Type.Int == 1036) || matchesAnySubType(normType, "core.quotes.deletequote", "deletequote"):
+		return "Quotes: Delete Quote"
+	case (sa.Type.HasInt && sa.Type.Int == 1037) || matchesAnySubType(normType, "core.quotes.addquote", "addquote"):
+		return "Quotes: Add Quote"
+	case (sa.Type.HasInt && sa.Type.Int == 11001) || matchesAnySubType(normType, "streamdeck.settitle"):
+		return "Stream Deck: Set Title"
+	case (sa.Type.HasInt && sa.Type.Int == 11002) || matchesAnySubType(normType, "streamdeck.setbackgroundcolor"):
+		return "Stream Deck: Set Background Color"
+	case (sa.Type.HasInt && sa.Type.Int == 11008) || matchesAnySubType(normType, "streamdeck.setvalue"):
+		return "Stream Deck: Set Value"
 	case (sa.Type.HasInt && sa.Type.Int == 121) || matchesAnySubType(normType, "core.globals.globalget", "globalget", "getglobal"):
 		if k := strings.TrimSpace(rawString(sa.Raw, "variableName", "globalName", "sourceVariable", "name", "key")); k != "" {
 			return "Get Global Variable (" + k + ")"
@@ -1355,21 +1526,36 @@ func mapIfElseSubAction(base config.BotSubActionDef, rep SubActionReport, actID,
 		base.ThenSubActions = append(base.ThenSubActions, applyBranch(sa.SubActions, "")...)
 	}
 
-	// Streamer.bot also supports trueActionId / falseActionId references on If/Else sub-actions.
-	if trueAct := rawString(sa.Raw, "trueActionId", "doActionId"); trueAct != "" {
+	// Streamer.bot also supports actionId / trueActionId / falseActionId references on If/Else sub-actions,
+	// using the nil GUID 00000000-0000-0000-0000-000000000000 when unset.
+	if trueAct := rawString(sa.Raw, "trueActionId", "doActionId", "actionId"); isValidSBActionRef(trueAct) {
 		base.ThenSubActions = append(base.ThenSubActions, config.BotSubActionDef{
 			ID:             base.ID + "-then-run",
 			Kind:           "run_action",
 			Enabled:        true,
-			TargetActionID: trueAct,
+			TargetActionID: strings.TrimSpace(trueAct),
 		})
 	}
-	if falseAct := rawString(sa.Raw, "falseActionId", "elseActionId"); falseAct != "" {
+	if afterAct, hasAfter := rawInt(sa.Raw, "afterAction"); hasAfter && afterAct == 0 {
+		base.ThenSubActions = append(base.ThenSubActions, config.BotSubActionDef{
+			ID:      base.ID + "-then-break",
+			Kind:    "break",
+			Enabled: true,
+		})
+	}
+	if falseAct := rawString(sa.Raw, "falseActionId", "elseActionId"); isValidSBActionRef(falseAct) {
 		base.ElseSubActions = append(base.ElseSubActions, config.BotSubActionDef{
 			ID:             base.ID + "-else-run",
 			Kind:           "run_action",
 			Enabled:        true,
-			TargetActionID: falseAct,
+			TargetActionID: strings.TrimSpace(falseAct),
+		})
+	}
+	if falseAfter, hasFalseAfter := rawInt(sa.Raw, "falseAfterAction"); hasFalseAfter && falseAfter == 0 {
+		base.ElseSubActions = append(base.ElseSubActions, config.BotSubActionDef{
+			ID:      base.ID + "-else-break",
+			Kind:    "break",
+			Enabled: true,
 		})
 	}
 
@@ -1528,6 +1714,34 @@ func mapOBSSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, 
 			}
 		} else {
 			base.OBSMode = "toggle"
+		}
+		rep.Status = StatusSupported
+		return &base, rep
+	case (sa.Type.HasInt && sa.Type.Int == 34):
+		base.OBSOperation = "set_scene"
+		base.OBSScene = scene
+		rep.Status = StatusSupported
+		return &base, rep
+	case (sa.Type.HasInt && sa.Type.Int == 39):
+		base.OBSOperation = "set_text"
+		base.OBSScene = scene
+		base.OBSSource = source
+		base.OBSInput = input
+		base.Text = NormalizeTemplate(rawString(raw, "text", "message"))
+		rep.Status = StatusSupported
+		return &base, rep
+	case (sa.Type.HasInt && sa.Type.Int == 43):
+		base.OBSOperation = "get_current_scene"
+		rep.Status = StatusSupported
+		return &base, rep
+	case (sa.Type.HasInt && sa.Type.Int == 46):
+		base.OBSOperation = "custom_request"
+		reqType, reqData := parseSBObsRawPayload(raw)
+		base.OBSRequestType = reqType
+		base.OBSRequestData = NormalizeTemplate(reqData)
+		base.Prefix = rawString(raw, "prefix")
+		if rta, ok := rawBool(raw, "resultsToArgs"); ok {
+			base.ParseJSON = rta
 		}
 		rep.Status = StatusSupported
 		return &base, rep
@@ -1747,17 +1961,22 @@ func resolveSBNumericOBSVisibility(raw map[string]any) (string, bool) {
 	return resolveOBSTriStateMode(raw, "state", "visible", "show", "hide", "toggle")
 }
 
-func mapModerateSubAction(base config.BotSubActionDef, rep SubActionReport, srcType string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+func mapModerateSubAction(base config.BotSubActionDef, rep SubActionReport, srcType string, sa SBSubAction, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
 	base.Kind = "moderate"
 	base.Platform = detectPlatformFromType(srcType, raw)
-	base.Target = NormalizeTemplate(rawString(raw, "userName", "user", "target", "messageId"))
+	base.Target = NormalizeTemplate(rawString(raw, "displayName", "userName", "specificId", "user", "target", "messageId"))
 	base.Reason = NormalizeTemplate(rawString(raw, "reason"))
 	if dur, ok := rawInt(raw, "duration", "durationSeconds"); ok && dur > 0 {
 		base.DurationSeconds = dur
 	}
 	switch {
-	case strings.Contains(srcType, "timeout"):
+	case (sa.Type.HasInt && sa.Type.Int == 20) || strings.Contains(srcType, "timeout"):
 		base.Operation = "timeout"
+		if base.Target == "" {
+			if tt, ok := rawInt(raw, "timeoutType"); ok && tt == 0 {
+				base.Target = "%user%"
+			}
+		}
 		if base.DurationSeconds <= 0 {
 			base.DurationSeconds = 600
 		}
@@ -1773,10 +1992,114 @@ func mapModerateSubAction(base config.BotSubActionDef, rep SubActionReport, srcT
 	return &base, rep
 }
 
-func mapPlatformActionSubAction(base config.BotSubActionDef, rep SubActionReport, srcType string, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+func mapPlatformActionSubAction(base config.BotSubActionDef, rep SubActionReport, srcType string, sa SBSubAction, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
 	base.Kind = "platform_action"
 	base.Platform = detectPlatformFromType(srcType, raw)
 	switch {
+	case sa.Type.HasInt && sa.Type.Int == 12:
+		base.Operation = "chat_mode"
+		if resolveSBNumericChatModeOn(raw) {
+			base.Mode = "sub_on"
+		} else {
+			base.Mode = "sub_off"
+		}
+	case sa.Type.HasInt && sa.Type.Int == 13:
+		base.Operation = "chat_mode"
+		if resolveSBNumericChatModeOn(raw) {
+			base.Mode = "emote_on"
+		} else {
+			base.Mode = "emote_off"
+		}
+	case sa.Type.HasInt && sa.Type.Int == 14:
+		base.Operation = "chat_mode"
+		if resolveSBNumericChatModeOn(raw) {
+			base.Mode = "slow_on"
+		} else {
+			base.Mode = "slow_off"
+		}
+		if dur, ok := rawInt(raw, "duration", "delay", "seconds"); ok && dur > 0 {
+			base.DurationSeconds = dur
+		}
+	case sa.Type.HasInt && sa.Type.Int == 28:
+		base.Operation = "chat_mode"
+		if resolveSBNumericChatModeOn(raw) {
+			base.Mode = "follower_on"
+		} else {
+			base.Mode = "follower_off"
+		}
+		if dur, ok := rawInt(raw, "duration", "minutes"); ok && dur > 0 {
+			base.DurationSeconds = dur
+		}
+	case sa.Type.HasInt && sa.Type.Int == 16:
+		base.Operation = "update_channel_info"
+		base.ChannelCategory = NormalizeTemplate(rawString(raw, "game", "category", "gameName"))
+		if base.ChannelCategory == "" {
+			if gid := strings.TrimSpace(rawString(raw, "gameId")); gid != "" {
+				base.Mode = "game_id"
+				base.ChannelCategory = NormalizeTemplate(gid)
+			}
+		}
+	case sa.Type.HasInt && sa.Type.Int == 17:
+		base.Operation = "stream_marker"
+		base.Text = NormalizeTemplate(rawString(raw, "description", "text", "message"))
+	case sa.Type.HasInt && sa.Type.Int == 19:
+		base.Operation = "commercial"
+		if dur, ok := rawInt(raw, "duration", "length", "seconds"); ok && dur > 0 {
+			base.DurationSeconds = dur
+		}
+	case sa.Type.HasInt && sa.Type.Int == 22:
+		base.Operation = "random_users"
+		if cnt, ok := rawInt(raw, "count"); ok && cnt > 0 {
+			base.Count = cnt
+		} else {
+			base.Count = 1
+		}
+	case sa.Type.HasInt && sa.Type.Int == 24:
+		base.Operation = "viewer_count"
+	case sa.Type.HasInt && sa.Type.Int == 29:
+		base.Operation = "shoutout"
+		base.Target = NormalizeTemplate(rawString(raw, "userLogin", "userName", "targetUser", "user", "target"))
+	case sa.Type.HasInt && sa.Type.Int == 52:
+		base.Operation = "team_info"
+		base.Target = NormalizeTemplate(rawString(raw, "userLogin", "userName", "targetUser", "user", "target"))
+	case sa.Type.HasInt && sa.Type.Int == 211:
+		base.Operation = "toggle_reward_group"
+		base.Target = NormalizeTemplate(rawString(raw, "groupName", "group", "name"))
+		base.Mode = resolveSBNumericEnableState(raw)
+	case sa.Type.HasInt && sa.Type.Int == 500:
+		base.Operation = "raid"
+		base.Mode = "start"
+		base.Target = NormalizeTemplate(rawString(raw, "userLogin", "userName", "targetUser", "user", "target"))
+	case sa.Type.HasInt && sa.Type.Int == 506:
+		base.Operation = "follower_count"
+	case sa.Type.HasInt && sa.Type.Int == 550:
+		base.Operation = "present_user"
+		if idx, ok := rawInt(raw, "userIndex", "index", "count"); ok && idx >= 0 {
+			base.Count = idx
+		}
+	case strings.Contains(srcType, "addrandomusers"):
+		base.Operation = "random_users"
+		if cnt, ok := rawInt(raw, "count"); ok && cnt > 0 {
+			base.Count = cnt
+		} else {
+			base.Count = 1
+		}
+	case strings.Contains(srcType, "addpresentuser"):
+		base.Operation = "present_user"
+		if idx, ok := rawInt(raw, "userIndex", "index", "count"); ok && idx >= 0 {
+			base.Count = idx
+		}
+	case strings.Contains(srcType, "addviewercount"):
+		base.Operation = "viewer_count"
+	case strings.Contains(srcType, "getfollowercount"):
+		base.Operation = "follower_count"
+	case strings.Contains(srcType, "getteaminfo"):
+		base.Operation = "team_info"
+		base.Target = NormalizeTemplate(rawString(raw, "userLogin", "userName", "targetUser", "user", "target"))
+	case strings.Contains(srcType, "rewardgroupsetenabled") || strings.Contains(srcType, "rewards.groupsetenabled"):
+		base.Operation = "toggle_reward_group"
+		base.Target = NormalizeTemplate(rawString(raw, "groupName", "group", "name"))
+		base.Mode = resolveSBNumericEnableState(raw)
 	case strings.Contains(srcType, "shoutout"):
 		base.Operation = "shoutout"
 		base.Target = NormalizeTemplate(rawString(raw, "userName", "targetUser", "user", "target"))
@@ -1982,12 +2305,18 @@ func mapFileIOSubAction(base config.BotSubActionDef, rep SubActionReport, srcTyp
 		if base.SaveVar == "" {
 			base.SaveVar = "folderExists"
 		}
-	case strings.Contains(srcType, "readrandomline"):
+	case (sa.Type.HasInt && sa.Type.Int == 5) || strings.Contains(srcType, "readrandomline"):
 		base.Operation = "read_random_line"
-	case strings.Contains(srcType, "readspecificline"):
+		if cnt, ok := rawInt(raw, "count"); ok && cnt > 0 {
+			base.Count = cnt
+		}
+		if base.SaveVar == "" {
+			base.SaveVar = "randomLine"
+		}
+	case (sa.Type.HasInt && sa.Type.Int == 1021) || strings.Contains(srcType, "readspecificline"):
 		base.Operation = "read_line"
-		base.Value = NormalizeTemplate(rawString(raw, "lineNumber", "line", "index", "value"))
-	case strings.Contains(srcType, "readlines") || strings.Contains(srcType, "readfromfile"):
+		base.Value = NormalizeTemplate(rawString(raw, "count", "lineNumber", "line", "index", "value"))
+	case (sa.Type.HasInt && sa.Type.Int == 1006) || strings.Contains(srcType, "readlines") || strings.Contains(srcType, "readfromfile"):
 		base.Operation = "read_lines"
 	default:
 		app, _ := rawBool(raw, "append")
@@ -2027,18 +2356,31 @@ func mapBotControlSubAction(base config.BotSubActionDef, rep SubActionReport, sr
 	case sa.Type.HasInt && sa.Type.Int == 8:
 		base.Operation = "set_timer_enabled"
 		base.Target = NormalizeTemplate(rawString(raw, "timerId", "timerName", "name", "target"))
-		// Streamer.bot numeric Set Timer State (type 8) uses 0=Enable, 1=Disable, 2=Toggle.
-		if stVal, ok := rawInt(raw, "state"); ok {
-			switch stVal {
-			case 0:
-				base.Mode = "enable"
-			case 1:
-				base.Mode = "disable"
-			default:
-				base.Mode = "toggle"
-			}
-		} else {
-			base.Mode = resolveMode()
+		base.Mode = resolveSBNumericEnableState(raw)
+	case sa.Type.HasInt && sa.Type.Int == 9:
+		base.Operation = "set_command_enabled"
+		base.Target = NormalizeTemplate(rawString(raw, "commandId", "commandName", "command", "name", "target"))
+		base.Mode = resolveSBNumericEnableState(raw)
+	case sa.Type.HasInt && sa.Type.Int == 1004:
+		base.Operation = "set_action_enabled"
+		base.Target = NormalizeTemplate(rawString(raw, "actionId", "actionName", "name", "target"))
+		base.Mode = resolveSBNumericEnableState(raw)
+	case sa.Type.HasInt && sa.Type.Int == 553:
+		base.Operation = "add_user_to_group"
+		base.Target = NormalizeTemplate(rawString(raw, "groupName", "group", "name"))
+		base.Key = NormalizeTemplate(rawString(raw, "userLogin", "userName", "user", "targetUser"))
+		base.Platform = detectPlatformFromType(srcType, raw)
+	case sa.Type.HasInt && sa.Type.Int == 558:
+		base.Operation = "user_in_group"
+		base.Target = NormalizeTemplate(rawString(raw, "groupName", "group", "name"))
+		base.Key = NormalizeTemplate(rawString(raw, "userLogin", "userName", "user", "targetUser"))
+		base.Platform = detectPlatformFromType(srcType, raw)
+	case sa.Type.HasInt && sa.Type.Int == 1013:
+		base.Operation = "get_commands"
+		base.Target = NormalizeTemplate(rawString(raw, "groupName", "group"))
+		base.SaveVar = NormalizeTemplate(rawString(raw, "variableName", "destinationVariable", "saveVar"))
+		if base.SaveVar == "" {
+			base.SaveVar = "commands"
 		}
 	case strings.Contains(srcType, "actiongroup"):
 		base.Operation = "set_action_group_enabled"
@@ -2048,6 +2390,13 @@ func mapBotControlSubAction(base config.BotSubActionDef, rep SubActionReport, sr
 		base.Operation = "set_action_enabled"
 		base.Target = NormalizeTemplate(rawString(raw, "actionId", "actionName", "name", "target"))
 		base.Mode = resolveMode()
+	case strings.Contains(srcType, "getcommands"):
+		base.Operation = "get_commands"
+		base.Target = NormalizeTemplate(rawString(raw, "groupName", "group"))
+		base.SaveVar = NormalizeTemplate(rawString(raw, "variableName", "destinationVariable", "saveVar"))
+		if base.SaveVar == "" {
+			base.SaveVar = "commands"
+		}
 	case strings.Contains(srcType, "command"):
 		base.Operation = "set_command_enabled"
 		base.Target = NormalizeTemplate(rawString(raw, "commandId", "commandName", "command", "name", "target"))
@@ -2056,10 +2405,15 @@ func mapBotControlSubAction(base config.BotSubActionDef, rep SubActionReport, sr
 		base.Operation = "set_timer_enabled"
 		base.Target = NormalizeTemplate(rawString(raw, "timerId", "timerName", "name", "target"))
 		base.Mode = resolveMode()
+	case strings.Contains(srcType, "useringroup"):
+		base.Operation = "user_in_group"
+		base.Target = NormalizeTemplate(rawString(raw, "groupName", "group", "name"))
+		base.Key = NormalizeTemplate(rawString(raw, "userLogin", "userName", "user", "targetUser"))
+		base.Platform = detectPlatformFromType(srcType, raw)
 	case strings.Contains(srcType, "addusertogroup"):
 		base.Operation = "add_user_to_group"
 		base.Target = NormalizeTemplate(rawString(raw, "groupName", "group", "name"))
-		base.Key = NormalizeTemplate(rawString(raw, "userName", "user", "targetUser"))
+		base.Key = NormalizeTemplate(rawString(raw, "userLogin", "userName", "user", "targetUser"))
 		base.Platform = detectPlatformFromType(srcType, raw)
 	case strings.Contains(srcType, "removeuserfromgroup"):
 		base.Operation = "remove_user_from_group"
@@ -2120,6 +2474,127 @@ func mapDiscordWebhookSubAction(base config.BotSubActionDef, rep SubActionReport
 	return &base, rep
 }
 
+const sbNilGUID = "00000000-0000-0000-0000-000000000000"
+
+func isValidSBActionRef(id string) bool {
+	trimmed := strings.TrimSpace(id)
+	return trimmed != "" && trimmed != sbNilGUID
+}
+
+// resolveSBNumericEnableState maps Streamer.bot numeric tri-state (0=Enable, 1=Disable, 2=Toggle) to TownCrier mode.
+func resolveSBNumericEnableState(raw map[string]any) string {
+	if stVal, ok := rawInt(raw, "state"); ok {
+		switch stVal {
+		case 0:
+			return "enable"
+		case 1:
+			return "disable"
+		default:
+			return "toggle"
+		}
+	}
+	mode, _ := resolveOBSTriStateMode(raw, "state", "enabled", "enable", "disable", "toggle")
+	return mode
+}
+
+// resolveSBNumericChatModeOn maps Streamer.bot numeric Twitch mode status (0=Enable, 1=Disable).
+func resolveSBNumericChatModeOn(raw map[string]any) bool {
+	if stVal, ok := rawInt(raw, "status"); ok {
+		return stVal == 0
+	}
+	if b, ok := rawBool(raw, "enabled"); ok {
+		return b
+	}
+	_, on := resolveOBSTriStateMode(raw, "state", "enabled", "on", "off", "toggle")
+	return on
+}
+
+func parseSBObsRawPayload(raw map[string]any) (reqType, reqData string) {
+	reqType = rawString(raw, "requestType", "request")
+	reqData = rawString(raw, "requestData", "data", "payload")
+	rawBlob := strings.TrimSpace(rawString(raw, "raw"))
+	if rawBlob == "" {
+		return reqType, reqData
+	}
+	var parsed map[string]any
+	if json.Unmarshal([]byte(rawBlob), &parsed) == nil && len(parsed) > 0 {
+		if reqType == "" {
+			reqType = rawString(parsed, "requestType", "request")
+		}
+		if reqData == "" {
+			if rd, ok := parsed["requestData"]; ok && rd != nil {
+				switch v := rd.(type) {
+				case string:
+					reqData = v
+				default:
+					if b, err := json.Marshal(v); err == nil {
+						reqData = string(b)
+					}
+				}
+			}
+		}
+		return reqType, reqData
+	}
+	if reqData == "" {
+		reqData = rawBlob
+	}
+	return reqType, reqData
+}
+
+func mapQuoteSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, sa SBSubAction, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+	base.Kind = "quote"
+	rep.TargetKind = "quote"
+	switch {
+	case (sa.Type.HasInt && sa.Type.Int == 1036) || strings.Contains(srcType, "deletequote"):
+		base.Operation = "delete"
+		base.Value = NormalizeTemplate(rawString(raw, "quoteId", "id", "value"))
+	case (sa.Type.HasInt && sa.Type.Int == 1037) || strings.Contains(srcType, "addquote"):
+		base.Operation = "add"
+		qVar := strings.Trim(strings.TrimSpace(rawString(raw, "quoteVariable", "variableName")), "%")
+		base.Key = qVar
+		base.Text = NormalizeTemplate(rawString(raw, "quote", "text", "message"))
+		if base.Text == "" && qVar != "" {
+			base.Text = "%" + qVar + "%"
+		}
+	default: // 1000 Get Quote
+		base.Operation = "get"
+		qt, hasType := rawInt(raw, "quoteType")
+		qID := NormalizeTemplate(rawString(raw, "quoteId", "id"))
+		if (hasType && qt == 1) || (!hasType && qID != "" && qID != "0") {
+			base.Mode = "by_id"
+			base.Value = qID
+		} else {
+			base.Mode = "random"
+		}
+	}
+	rep.Status = StatusSupported
+	return &base, rep
+}
+
+func mapDeckVisualSubAction(base config.BotSubActionDef, rep SubActionReport, srcType, srcName string, sa SBSubAction, raw map[string]any) (*config.BotSubActionDef, SubActionReport) {
+	base.Kind = "deck_visual"
+	rep.TargetKind = "deck_visual"
+	base.TargetActionID = strings.TrimSpace(rawString(raw, "buttonId", "actionId", "target"))
+	dv := &config.BotDeckVisualDef{}
+	if stVal, ok := rawInt(raw, "state"); ok {
+		dv.State = stVal
+	}
+	switch {
+	case (sa.Type.HasInt && sa.Type.Int == 11001) || strings.Contains(srcType, "settitle"):
+		dv.Title = NormalizeTemplate(rawString(raw, "title", "text"))
+	case (sa.Type.HasInt && sa.Type.Int == 11002) || strings.Contains(srcType, "setbackground"):
+		dv.BackgroundColor = NormalizeTemplate(rawString(raw, "color", "backgroundColor"))
+		if img := strings.TrimSpace(rawString(raw, "image")); img != "" && dv.BackgroundColor == "" {
+			rep.Note = srcName + ": Stream Deck background image path cannot be imported; set a hex color or icon preset"
+		}
+	case (sa.Type.HasInt && sa.Type.Int == 11008) || strings.Contains(srcType, "setvalue"):
+		dv.Subtitle = NormalizeTemplate(rawString(raw, "value", "text"))
+	}
+	base.DeckVisual = dv
+	rep.Status = StatusSupported
+	return &base, rep
+}
+
 type mappedTriggerResult struct {
 	cmd     *config.BotCommandDef
 	trigger *config.BotTriggerDef
@@ -2145,8 +2620,8 @@ func mapTrigger(
 		srcName = fmt.Sprintf("Trigger %d", idx+1)
 	}
 
-	// Command trigger referencing an exported commandId.
-	if cmdID := strings.TrimSpace(tr.CommandID); cmdID != "" {
+	// Command trigger referencing an exported commandId (402 is Command Cooldown, handled below).
+	if cmdID := strings.TrimSpace(tr.CommandID); cmdID != "" && (!tr.Type.HasInt || tr.Type.Int != 402) {
 		if sbCmd, ok := cmdByID[cmdID]; ok {
 			linkedCmdIDs[cmdID] = true
 			if mappedCmd, valid := mapSBCommand(idx, sbCmd, actID); valid {
@@ -2360,14 +2835,24 @@ var sbNumericPlatformTriggers = map[int][2]string{
 	105: {"twitch", "gift_sub"},
 	106: {"twitch", "gift_sub"},
 	107: {"twitch", "raid"},
+	108: {"twitch", "hype_train_start"},
+	111: {"twitch", "hype_train_end"},
 	112: {"twitch", "redemption"},
+	118: {"twitch", "stream_update"},
 	120: {"twitch", "first_words"},
+	124: {"twitch", "present_viewers"},
+	133: {"twitch", "message"},
+	136: {"twitch", "user_timed_out"},
+	138: {"twitch", "announcement"},
+	139: {"twitch", "ad_run"},
+	141: {"twitch", "charity_donation"},
+	145: {"twitch", "user_unbanned"},
+	154: {"twitch", "stream_online"},
+	155: {"twitch", "stream_offline"},
 	159: {"twitch", "outgoing_raid"},
+	173: {"twitch", "broadcaster_authenticated"},
 	194: {"twitch", "redemption"},
 	196: {"twitch", "redemption"},
-	133: {"twitch", "message"},
-	138: {"twitch", "announcement"},
-	141: {"twitch", "charity_donation"},
 	// YouTube
 	4003: {"youtube", "message"},
 	4006: {"youtube", "super_chat"},
@@ -2376,7 +2861,9 @@ var sbNumericPlatformTriggers = map[int][2]string{
 	4009: {"youtube", "resub"},
 	4014: {"youtube", "gift_sub"},
 	4015: {"youtube", "gift_sub"},
+	4017: {"youtube", "present_viewers"},
 	// Kick
+	35009: {"kick", "present_viewers"},
 	35010: {"kick", "message"},
 	35011: {"kick", "follow"},
 	35014: {"kick", "sub"},
@@ -2385,6 +2872,10 @@ var sbNumericPlatformTriggers = map[int][2]string{
 	35017: {"kick", "gift_sub"},
 	35024: {"kick", "redemption"},
 	35025: {"kick", "cheer"},
+	// Donation integrations
+	201:  {"streamlabs", "donation"},
+	1201: {"streamelements", "donation"},
+	7001: {"kofi", "donation"},
 }
 
 func mapNumericTrigger(idx int, actID, srcName string, tr SBTrigger) (mappedTriggerResult, bool) {
@@ -2398,6 +2889,18 @@ func mapNumericTrigger(idx int, actID, srcName string, tr SBTrigger) (mappedTrig
 				Note:       fmt.Sprintf("Trigger %q references missing command ID", srcName),
 			},
 		}, true
+	case 402:
+		return buildCustomTriggerResult(idx, actID, srcName, "command_cooldown", tr), true
+	case 504:
+		return buildCustomTriggerResult(idx, actID, srcName, "file_watcher", tr), true
+	case 602:
+		return buildCustomTriggerResult(idx, actID, srcName, "quote_show", tr), true
+	case 803:
+		return buildCustomTriggerResult(idx, actID, srcName, "ws_client_opened", tr), true
+	case 804:
+		return buildCustomTriggerResult(idx, actID, srcName, "ws_client_closed", tr), true
+	case 805:
+		return buildCustomTriggerResult(idx, actID, srcName, "ws_client_message", tr), true
 	case 701:
 		return buildInlineTimerResult(idx, actID, srcName, tr), true
 	case 1, 18001, 18002:
@@ -2406,6 +2909,10 @@ func mapNumericTrigger(idx int, actID, srcName string, tr SBTrigger) (mappedTrig
 			evName = "custom"
 		}
 		return buildCustomTriggerResult(idx, actID, srcName, evName, tr), true
+	case 14001:
+		return buildOBSTriggerResult(idx, actID, srcName, "ObsConnected", tr), true
+	case 14002:
+		return buildOBSTriggerResult(idx, actID, srcName, "ObsDisconnected", tr), true
 	case 14004:
 		return buildOBSTriggerResult(idx, actID, srcName, "CurrentProgramSceneChanged", tr), true
 	case 14005, 14006:
@@ -2418,6 +2925,15 @@ func mapNumericTrigger(idx int, actID, srcName string, tr SBTrigger) (mappedTrig
 			obsKind = "ObsEvent"
 		}
 		return buildOBSTriggerResult(idx, actID, srcName, obsKind, tr), true
+	case 25009:
+		return mappedTriggerResult{
+			report: TriggerReport{
+				SourceName: srcName,
+				SourceType: tr.Type.String(),
+				Status:     StatusPartial,
+				Note:       fmt.Sprintf("Trigger %q (Trovo Present Viewers): Trovo is not a TownCrier platform", srcName),
+			},
+		}, true
 	}
 	if pair, ok := sbNumericPlatformTriggers[tr.Type.Int]; ok {
 		return buildPlatformTriggerResult(idx, actID, srcName, pair[0], pair[1], tr), true
@@ -2535,6 +3051,7 @@ func mapSBCommand(idx int, cmd SBCommand, actionID string) (config.BotCommandDef
 	return config.BotCommandDef{
 		ID:                cmdID,
 		Name:              name,
+		Group:             strings.TrimSpace(cmd.Group),
 		Enabled:           cmd.IsEnabled(),
 		Trigger:           triggers[0],
 		Aliases:           triggers[1:],
@@ -2613,6 +3130,7 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 	// First pass: assign final collision-free action IDs for all selected actions so cross-action
 	// Run Action references can be remapped cleanly in pass two.
 	remappedActionIDs := make(map[string]string, len(res.Actions))
+	remappedCmdIDs := make(map[string]string)
 	remappedTimerIDs := make(map[string]string)
 	selectedIndices := make([]int, 0, len(res.Actions))
 	for idx, item := range res.Actions {
@@ -2625,10 +3143,23 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 		selectedIndices = append(selectedIndices, idx)
 	}
 
+	precomputedCmds := make(map[int][]config.BotCommandDef, len(selectedIndices))
 	precomputedTimers := make(map[int][]config.BotTimerDef, len(selectedIndices))
 	for _, idx := range selectedIndices {
 		item := res.Actions[idx]
 		newActID := remappedActionIDs[item.Action.ID]
+		for _, cmd := range item.Commands {
+			c := cmd
+			c.ID = uniqueBotID("sb-cmd", cmd.ID, usedCmdIDs)
+			c.ActionID = newActID
+			if sel.EnableImportedCommands {
+				c.Enabled = true
+			}
+			if cmd.ID != "" {
+				remappedCmdIDs[cmd.ID] = c.ID
+			}
+			precomputedCmds[idx] = append(precomputedCmds[idx], c)
+		}
 		for _, tmr := range item.Timers {
 			t := tmr
 			t.ID = uniqueBotID("sb-tmr", tmr.ID, usedTmrIDs)
@@ -2637,6 +3168,23 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 				remappedTimerIDs[tmr.ID] = t.ID
 			}
 			precomputedTimers[idx] = append(precomputedTimers[idx], t)
+		}
+	}
+	var precomputedStandaloneCmds []config.BotCommandDef
+	if sel.IncludeStandaloneCommands {
+		for _, cmd := range res.StandaloneCommands {
+			c := cmd
+			c.ID = uniqueBotID("sb-cmd", cmd.ID, usedCmdIDs)
+			if target, ok := remappedActionIDs[c.ActionID]; ok {
+				c.ActionID = target
+			}
+			if sel.EnableImportedCommands {
+				c.Enabled = true
+			}
+			if cmd.ID != "" {
+				remappedCmdIDs[cmd.ID] = c.ID
+			}
+			precomputedStandaloneCmds = append(precomputedStandaloneCmds, c)
 		}
 	}
 	var precomputedStandaloneTimers []config.BotTimerDef
@@ -2660,7 +3208,7 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 
 		clonedAct := item.Action
 		clonedAct.ID = newActID
-		clonedAct.SubActions = remapSubActions(item.Action.SubActions, newActID, remappedActionIDs, remappedTimerIDs)
+		clonedAct.SubActions = remapSubActions(item.Action.SubActions, newActID, remappedActionIDs, remappedCmdIDs, remappedTimerIDs)
 		cfg.Actions = append(cfg.Actions, clonedAct)
 		summary.ActionsAdded++
 		summary.ImportedActionIDs = append(summary.ImportedActionIDs, newActID)
@@ -2701,13 +3249,7 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 			}
 		}
 
-		for _, cmd := range item.Commands {
-			c := cmd
-			c.ID = uniqueBotID("sb-cmd", cmd.ID, usedCmdIDs)
-			c.ActionID = newActID
-			if sel.EnableImportedCommands {
-				c.Enabled = true
-			}
+		for _, c := range precomputedCmds[idx] {
 			cfg.Commands = append(cfg.Commands, c)
 			summary.CommandsAdded++
 		}
@@ -2725,15 +3267,7 @@ func ApplySelection(cfg *config.BotAutomationConfig, res *MappingResult, sel Imp
 	}
 
 	if sel.IncludeStandaloneCommands {
-		for _, cmd := range res.StandaloneCommands {
-			c := cmd
-			c.ID = uniqueBotID("sb-cmd", cmd.ID, usedCmdIDs)
-			if target, ok := remappedActionIDs[c.ActionID]; ok {
-				c.ActionID = target
-			}
-			if sel.EnableImportedCommands {
-				c.Enabled = true
-			}
+		for _, c := range precomputedStandaloneCmds {
 			cfg.Commands = append(cfg.Commands, c)
 			summary.CommandsAdded++
 		}
@@ -2766,7 +3300,7 @@ func countBoundCSharpSubActions(subs []config.BotSubActionDef) int {
 	return n
 }
 
-func remapSubActions(src []config.BotSubActionDef, actID string, idMap, timerMap map[string]string) []config.BotSubActionDef {
+func remapSubActions(src []config.BotSubActionDef, actID string, idMap, cmdMap, timerMap map[string]string) []config.BotSubActionDef {
 	if len(src) == 0 {
 		return nil
 	}
@@ -2785,14 +3319,25 @@ func remapSubActions(src []config.BotSubActionDef, actID string, idMap, timerMap
 				c.TargetActionID = remapped
 			}
 		}
-		if sa.Kind == "bot_control" && sa.Operation == "set_timer_enabled" && sa.Target != "" {
-			if remapped, ok := timerMap[sa.Target]; ok {
-				c.Target = remapped
+		if sa.Kind == "bot_control" && sa.Target != "" {
+			switch sa.Operation {
+			case "set_timer_enabled":
+				if remapped, ok := timerMap[sa.Target]; ok {
+					c.Target = remapped
+				}
+			case "set_command_enabled":
+				if remapped, ok := cmdMap[sa.Target]; ok {
+					c.Target = remapped
+				}
+			case "set_action_enabled":
+				if remapped, ok := idMap[sa.Target]; ok {
+					c.Target = remapped
+				}
 			}
 		}
-		c.ThenSubActions = remapSubActions(sa.ThenSubActions, c.ID+"-then", idMap, timerMap)
-		c.ElseSubActions = remapSubActions(sa.ElseSubActions, c.ID+"-else", idMap, timerMap)
-		c.SubActions = remapSubActions(sa.SubActions, c.ID+"-sub", idMap, timerMap)
+		c.ThenSubActions = remapSubActions(sa.ThenSubActions, c.ID+"-then", idMap, cmdMap, timerMap)
+		c.ElseSubActions = remapSubActions(sa.ElseSubActions, c.ID+"-else", idMap, cmdMap, timerMap)
+		c.SubActions = remapSubActions(sa.SubActions, c.ID+"-sub", idMap, cmdMap, timerMap)
 		out[i] = c
 	}
 	return out
