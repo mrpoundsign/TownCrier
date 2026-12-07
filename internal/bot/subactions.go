@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -299,6 +300,64 @@ func (e *Engine) resolveChannelInfoToken(st *execState, subject, field string) (
 
 func (e *Engine) interpolate(raw string, st *execState) string {
 	return Interpolate(raw, e.templateCtx(st))
+}
+
+func (e *Engine) interpolateJSONValue(v any, st *execState) any {
+	switch val := v.(type) {
+	case string:
+		return e.interpolate(val, st)
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = e.interpolateJSONValue(item, st)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[e.interpolate(k, st)] = e.interpolateJSONValue(item, st)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func (e *Engine) interpolateJSONAware(raw string, st *execState) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return e.interpolate(raw, st)
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return e.interpolate(raw, st)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return e.interpolate(raw, st)
+	}
+	interpolated := e.interpolateJSONValue(parsed, st)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(interpolated); err != nil {
+		return e.interpolate(raw, st)
+	}
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+func hasNonJSONContentType(headers map[string]string) bool {
+	for k, v := range headers {
+		if strings.EqualFold(strings.TrimSpace(k), "Content-Type") {
+			ct := strings.ToLower(strings.TrimSpace(v))
+			if ct != "" && !strings.Contains(ct, "json") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationConfig, sa config.BotSubActionDef, st *execState) {
@@ -700,7 +759,7 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			st.recordStep(kind, "Overlay Event", "Warning: overlay broadcast bridge unavailable", StepStatusWarning, time.Since(stepStart))
 			return
 		}
-		payload := e.interpolate(sa.Payload, st)
+		payload := e.interpolateJSONAware(sa.Payload, st)
 		e.bridge.OverlayBroadcast(sa.PluginUUID, sa.EventName, payload)
 		st.recordStep(kind, "Overlay Event", fmt.Sprintf("Event %q payload=%s", sa.EventName, truncateTraceDetail(payload, 180)), StepStatusOK, time.Since(stepStart))
 
@@ -1789,9 +1848,22 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	if method == "" {
 		method = http.MethodGet
 	}
+	var interpolatedHeaders map[string]string
+	if len(sa.Headers) > 0 {
+		interpolatedHeaders = make(map[string]string, len(sa.Headers))
+		for hk, hv := range sa.Headers {
+			interpolatedHeaders[hk] = e.interpolate(hv, st)
+		}
+	}
 	var bodyReader io.Reader
 	if sa.Body != "" {
-		bodyReader = strings.NewReader(e.interpolate(sa.Body, st))
+		var bodyStr string
+		if hasNonJSONContentType(interpolatedHeaders) {
+			bodyStr = e.interpolate(sa.Body, st)
+		} else {
+			bodyStr = e.interpolateJSONAware(sa.Body, st)
+		}
+		bodyReader = strings.NewReader(bodyStr)
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -1800,8 +1872,8 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("%s %s — build error: %v", method, rawURL, err), StepStatusError, time.Since(stepStart))
 		return
 	}
-	for hk, hv := range sa.Headers {
-		req.Header.Set(hk, e.interpolate(hv, st))
+	for hk, hv := range interpolatedHeaders {
+		req.Header.Set(hk, hv)
 	}
 	client := e.httpClient
 	if client == nil {
@@ -1961,7 +2033,7 @@ func (e *Engine) execOBSSubAction(ctx context.Context, sa config.BotSubActionDef
 	case "custom_request":
 		reqType := strings.TrimSpace(e.interpolate(sa.OBSRequestType, st))
 		if reqType != "" {
-			reqData := e.interpolate(sa.OBSRequestData, st)
+			reqData := e.interpolateJSONAware(sa.OBSRequestData, st)
 			var resp map[string]any
 			resp, err = e.obs.CustomRequest(opCtx, reqType, reqData)
 			if err == nil && len(resp) > 0 {

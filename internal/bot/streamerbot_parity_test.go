@@ -3,7 +3,9 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -691,4 +693,172 @@ func TestPhaiTingParityFixes(t *testing.T) {
 	require.Equal(t, "literal", testRes.FinalArgs["litResult"])
 	require.Equal(t, "mrpoundsign", testRes.FinalArgs["broadcaster"])
 	require.Equal(t, "999", testRes.FinalArgs["broadcasterId"])
+}
+
+func TestJSONAwareInterpolationEscapesQuotesBackslashesAndNewlines(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	type capturedHTTP struct {
+		Path string
+		Body string
+	}
+	var httpMu sync.Mutex
+	var gotHTTP []capturedHTTP
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		httpMu.Lock()
+		gotHTTP = append(gotHTTP, capturedHTTP{Path: r.URL.Path, Body: string(raw)})
+		httpMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpSrv.Close()
+
+	var obsMu sync.Mutex
+	var gotOBSData json.RawMessage
+	obsSrv := httptest.NewServer(websocket.Handler(func(ws *websocket.Conn) {
+		defer func() { _ = ws.Close() }()
+		_ = sendObsTestMsg(ws, 0, map[string]any{"obsWebSocketVersion": "5.0.0", "rpcVersion": 1})
+		_, _ = recvObsTestMsg(ws)
+		_ = sendObsTestMsg(ws, 2, map[string]any{"negotiatedRpcVersion": 1})
+		for {
+			reqEnv, rErr := recvObsTestMsg(ws)
+			if rErr != nil {
+				return
+			}
+			var req struct {
+				RequestType string          `json:"requestType"`
+				RequestID   string          `json:"requestId"`
+				RequestData json.RawMessage `json:"requestData"`
+			}
+			_ = json.Unmarshal(reqEnv.D, &req)
+			if req.RequestType == "SetInputSettings" {
+				obsMu.Lock()
+				gotOBSData = append([]byte(nil), req.RequestData...)
+				obsMu.Unlock()
+			}
+			_ = sendObsTestMsg(ws, 7, map[string]any{
+				"requestType":   req.RequestType,
+				"requestId":     req.RequestID,
+				"requestStatus": map[string]any{"result": true, "code": 100},
+				"responseData":  map[string]any{},
+			})
+		}
+	}))
+	defer obsSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID: "act-json", Name: "JSON Interpolation", Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "http-json", Kind: "http_request", Enabled: true,
+					Method: "POST", URL: httpSrv.URL + "/json",
+					Headers: map[string]string{"Content-Type": "application/json"},
+					Body:    `{"content":"%prefix% %streamNote%"}`,
+				},
+				{
+					ID: "http-plain", Kind: "http_request", Enabled: true,
+					Method: "POST", URL: httpSrv.URL + "/plain",
+					Headers: map[string]string{"Content-Type": "text/plain"},
+					Body:    `{"raw":"%rawText%"}`,
+				},
+				{
+					ID: "http-num", Kind: "http_request", Enabled: true,
+					Method: "POST", URL: httpSrv.URL + "/num",
+					Headers: map[string]string{"Content-Type": "application/json"},
+					Body:    `{"count": %n%}`,
+				},
+				{
+					ID: "ov-json", Kind: "overlay_broadcast", Enabled: true,
+					PluginUUID: "ov-plug", EventName: "note",
+					Payload: `{"text":"%streamNote%"}`,
+				},
+				{
+					ID: "obs-json", Kind: "obs", Enabled: true,
+					OBSOperation:   "custom_request",
+					OBSRequestType: "SetInputSettings",
+					OBSRequestData: `{"inputName":"Browser","inputSettings":{"url":"%localPath%"}}`,
+				},
+			},
+		},
+	}
+
+	var ovMu sync.Mutex
+	var gotOverlay string
+	connectedCh := make(chan struct{}, 1)
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		OverlayBroadcast: func(_, _, jsonPayload string) {
+			ovMu.Lock()
+			gotOverlay = jsonPayload
+			ovMu.Unlock()
+		},
+		OnOBSEvent: func(ev obs.Event) {
+			if ev.Type == "Connected" {
+				select {
+				case connectedCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	host, portStr, _ := net.SplitHostPort(obsSrv.Listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	require.NoError(t, eng.OBSClient().Connect(context.Background(), host, port, ""))
+	select {
+	case <-connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OBS Connected")
+	}
+
+	specialNote := "Line 1 \"quoted\" <tag> & C:\\notes\nLine 2"
+	localPath := `C:\overlays\"timer".html`
+	res, err := eng.TestActionByID(context.Background(), "act-json", map[string]string{
+		"prefix":     "Note:",
+		"streamNote": specialNote,
+		"rawText":    `say "hi"`,
+		"n":          "42",
+		"localPath":  localPath,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "completed", res.Status)
+
+	httpMu.Lock()
+	require.Len(t, gotHTTP, 3)
+	require.Equal(t, "/json", gotHTTP[0].Path)
+	require.NotContains(t, gotHTTP[0].Body, `\u0026`)
+	require.NotContains(t, gotHTTP[0].Body, `\u003c`)
+	var parsedHTTP map[string]string
+	require.NoError(t, json.Unmarshal([]byte(gotHTTP[0].Body), &parsedHTTP))
+	require.Equal(t, "Note: "+specialNote, parsedHTTP["content"])
+
+	require.Equal(t, "/plain", gotHTTP[1].Path)
+	require.Equal(t, `{"raw":"say "hi""}`, gotHTTP[1].Body)
+
+	require.Equal(t, "/num", gotHTTP[2].Path)
+	require.Equal(t, `{"count": 42}`, gotHTTP[2].Body)
+	httpMu.Unlock()
+
+	ovMu.Lock()
+	var parsedOv map[string]string
+	require.NoError(t, json.Unmarshal([]byte(gotOverlay), &parsedOv))
+	require.Equal(t, specialNote, parsedOv["text"])
+	ovMu.Unlock()
+
+	obsMu.Lock()
+	var parsedOBS struct {
+		InputName     string            `json:"inputName"`
+		InputSettings map[string]string `json:"inputSettings"`
+	}
+	require.NoError(t, json.Unmarshal(gotOBSData, &parsedOBS))
+	require.Equal(t, "Browser", parsedOBS.InputName)
+	require.Equal(t, localPath, parsedOBS.InputSettings["url"])
+	obsMu.Unlock()
 }
