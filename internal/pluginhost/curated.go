@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -82,22 +83,41 @@ func fetchCurated(ctx context.Context, url string) (*http.Response, error) {
 }
 
 func CuratedCatalog(ctx context.Context) (entries []CuratedRelease, fallback bool, err error) {
+	start := time.Now()
+	elapsed := func() time.Duration { return time.Since(start).Round(time.Millisecond) }
+
 	resp, err := fetchCurated(ctx, "https://github.com/mrpoundsign/TownCrier-Plugins/releases/latest/download/catalog.json")
-	if err == nil {
+	if err != nil {
+		log.Printf("[CuratedCatalog] fetch failed after %v: %v; falling back to bundled catalog", elapsed(), err)
+	} else {
 		defer func() { _ = resp.Body.Close() }()
+		host := ""
+		if resp.Request != nil && resp.Request.URL != nil {
+			host = resp.Request.URL.Host
+		}
 		if resp.StatusCode == http.StatusOK {
-			data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
-			if err != nil {
-				return nil, false, err
+			data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
+			if readErr != nil {
+				log.Printf("[CuratedCatalog] read body failed after %v: %v", elapsed(), readErr)
+				return nil, false, readErr
 			}
 			if len(data) > 1<<20 {
+				log.Printf("[CuratedCatalog] catalog too large (%d bytes) after %v", len(data), elapsed())
 				return nil, false, errors.New("catalog too large")
 			}
-			entries, err = verifyCatalog(data)
-			return entries, false, err
+			entries, verifyErr := verifyCatalog(data)
+			if verifyErr != nil {
+				log.Printf("[CuratedCatalog] verify live catalog failed after %v: %v", elapsed(), verifyErr)
+				return nil, false, verifyErr
+			}
+			return entries, false, nil
 		}
+		log.Printf("[CuratedCatalog] unexpected HTTP status %s after %v (host=%s); falling back to bundled catalog", resp.Status, elapsed(), host)
 	}
 	entries, err = verifyCatalog(fallbackCatalog)
+	if err != nil {
+		log.Printf("[CuratedCatalog] bundled fallback catalog failed after %v: %v", elapsed(), err)
+	}
 	return entries, true, err
 }
 

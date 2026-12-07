@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"log"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -16,8 +17,14 @@ import (
 )
 
 func (v *PluginsTabView) browseCurated() {
+	v.browseCuratedWithFetcher(pluginhost.CuratedCatalog)
+}
+
+func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Context) ([]pluginhost.CuratedRelease, bool, error)) <-chan struct{} {
+	done := make(chan struct{})
 	if v.window == nil || v.session == nil || v.session.PluginManager() == nil {
-		return
+		close(done)
+		return done
 	}
 	mgr := v.session.PluginManager()
 	body := container.NewVBox(widget.NewLabel("Loading catalog…"))
@@ -26,8 +33,32 @@ func (v *PluginsTabView) browseCurated() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		entries, offline, err := pluginhost.CuratedCatalog(ctx)
+		entries, offline, err := fetchCatalog(ctx)
+		if err != nil {
+			log.Printf("[BrowsePlugins] catalog load failed: %v", err)
+		}
 		fyne.Do(func() {
+			defer close(done)
+			defer func() {
+				body.Refresh()
+				target := pane.MinSize()
+				if target.Width < 460 {
+					target.Width = 460
+				}
+				if v.window != nil && v.window.Canvas() != nil {
+					if winSize := v.window.Canvas().Size(); !winSize.IsZero() {
+						if maxW := winSize.Width - 40; maxW > 200 && target.Width > maxW {
+							target.Width = maxW
+						}
+						if maxH := winSize.Height - 40; maxH > 160 && target.Height > maxH {
+							target.Height = maxH
+						}
+					}
+				}
+				pane.Resize(target)
+				pane.Refresh()
+			}()
+
 			body.RemoveAll()
 			if err != nil {
 				body.Add(widget.NewLabel(err.Error()))
@@ -36,6 +67,9 @@ func (v *PluginsTabView) browseCurated() {
 			if offline {
 				body.Add(widget.NewLabel("Using the bundled catalog."))
 			}
+			installed := mgr.Plugins()
+			cfg := v.currentConfig()
+
 			count := 0
 			for _, e := range entries {
 				if !e.IsWASM() && e.Platform != runtime.GOOS+"/"+runtime.GOARCH {
@@ -44,7 +78,7 @@ func (v *PluginsTabView) browseCurated() {
 				count++
 				title := "Install"
 				if e.IsWASM() {
-					for _, st := range mgr.Plugins() {
+					for _, st := range installed {
 						if st.UUID == e.UUID && st.Runtime == pluginv1.RuntimeKind_RUNTIME_KIND_WASM {
 							if st.Version != e.Version {
 								title = "Update"
@@ -54,9 +88,9 @@ func (v *PluginsTabView) browseCurated() {
 							break
 						}
 					}
-				} else if pin := v.currentConfig().Plugins.TrustedNative[e.UUID]; pin.PackageSHA256 != "" {
+				} else if pin := cfg.Plugins.TrustedNative[e.UUID]; pin.PackageSHA256 != "" {
 					title = "Reinstall verified release"
-					for _, st := range mgr.Plugins() {
+					for _, st := range installed {
 						if st.UUID == e.UUID && st.Version != e.Version {
 							title = "Update"
 						}
@@ -126,4 +160,5 @@ func (v *PluginsTabView) browseCurated() {
 			}
 		})
 	}()
+	return done
 }

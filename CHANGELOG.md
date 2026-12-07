@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- Fixed **Browse Plugins** staying visually stuck on `Loading catalog…` after the catalog finished loading (`internal/ui`, `internal/pluginhost`): called `body.Refresh()`, `pane.Resize(...)`, and `pane.Refresh()` after asynchronously populating the curated catalog dialog, hoisted installed-plugin/config snapshots out of the entry loop, and added concise error/fallback logging for curated catalog fetches.
+
 ---
 
 ## v0.5.0-beta1 — 2026-12-06
