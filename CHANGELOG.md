@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+---
+
+## v0.5.0-beta1 — 2026-12-07
+
 ### Added
 - **Streamer.bot Community Import & Runtime Parity (`internal/compat/streamerbot`, `internal/bot`, `pkg/platform/twitch`, `internal/app`, `internal/ui`, `pkg/config`)**:
   - **Decoder & Legacy Format Support**: Added `NS4E` legacy magic header (`TlM0...`) decoding (`EncodeNS4E`), legacy `"actions": [...]` sub-action fallback on both `SBAction` and nested `SBSubAction` (v0.1.x / v0.2.x exports), and v0.2 `If/Else` (`type: 120`) `actionId` / nil-GUID (`00000000-0000-0000-0000-000000000000`) / `afterAction: 0` break handling.
@@ -11,15 +15,6 @@
 - **Obsidian Slate Browse Plugins Catalog Cards with Icons, Descriptions & Refresh (`internal/pluginhost`, `internal/ui`)**:
   - Extended `CuratedRelease` with optional verified metadata fields (`description`, `author`, `icon_url`, `homepage`) and strict `https://` validation for `icon_url` and `homepage` in `verifyCatalog`.
   - Redesigned **Browse Plugins** (`browseCurated`) into a `660×480` scrollable modal using `NewRowCard` entries with `48×48` rounded icon tiles (async HTTPS PNG/JPEG/GIF/WebP/SVG fetching with built-in WASM & Native vector fallbacks), runtime/install status badges (`WASM • Sandboxed`, `Native • Unsandboxed`, `Installed`, `Update Available`), wrapped descriptions, author credits, clickable `Project Page ↗` links, and a header **Refresh** control.
-
-### Fixed
-- Fixed **Browse Plugins** staying visually stuck on `Loading catalog…` after the catalog finished loading (`internal/ui`, `internal/pluginhost`): called `body.Refresh()`, `pane.Resize(...)`, and `pane.Refresh()` after asynchronously populating the curated catalog dialog, hoisted installed-plugin/config snapshots out of the entry loop, and added concise error/fallback logging for curated catalog fetches.
-
----
-
-## v0.5.0-beta1 — 2026-12-06
-
-### Added
 - **Persistent `bot-data` Working Directory & Open Bot Data Folder Control (`internal/bot`, `internal/pluginhost`, `internal/app`, `internal/ui`)**:
   - Dedicated `%APPDATA%\com.github.mrpoundsign.towncrier\bot-data` as the working directory for the `TownCrier.SBCompat` C# sidecar plugin (`PluginWorkDirs`) and relative `file_io` sub-action paths (`HostBridge.BotDataDir`), preventing helper configs (like Stream Notes' `config\Stream Notes with Discord.config`) from landing inside plugin binary directories.
   - Added an **Open Bot Data Folder** button on **Bot → Streamer.bot** and preserved caller/root `%actionName%` and `%actionId%` across nested `run_action` calls so Streamer.bot utility actions like `[Utilities] Configuration Helper` name config files after the calling action.
@@ -188,6 +183,7 @@
   - Moved the solo Voice Subtitles overlay (`/overlay/subtitles`) into **Core Overlays → Individual Browser Sources** alongside `/overlay/tts` and `/overlay/chat` (matching their compact Copy/Customize Style row layout), and converted the remaining section into an auto-hiding **Plugin Overlays** section that hides when no plugin overlay routes are registered.
 
 ### Fixed
+- Fixed **Browse Plugins** staying visually stuck on `Loading catalog…` after the catalog finished loading (`internal/ui`, `internal/pluginhost`): called `body.Refresh()`, `pane.Resize(...)`, and `pane.Refresh()` after asynchronously populating the curated catalog dialog, hoisted installed-plugin/config snapshots out of the entry loop, and added concise error/fallback logging for curated catalog fetches.
 - Fixed a YouTube connector race (`pkg/platform/youtube`) where chat workers could deliver events before `StatusConnected` was published, causing `CheckLiveTarget` to return `false` for active private OAuth streams.
 - Fixed Streamer.bot command, variable, and template parity issues discovered against PhaiTing `.sb` workflows (`internal/bot`, `internal/compat/streamerbot`):
   - Translated `.NET` named capture groups (`(?<name>...)`) in regex chat commands and exported `%match[N]%` plus named capture variables into command action args (`matchCommandPattern` / `OnEvent`).

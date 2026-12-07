@@ -5,7 +5,7 @@ Website = "https://github.com/mrpoundsign/TownCrier"
   Name = "TownCrier"
   ID = "com.github.mrpoundsign.towncrier"
   Version = "0.5.0-beta1"
-  Build = 27
+  Build = 28
 
 [Migrations]
   fyneDo = true
