@@ -58,10 +58,11 @@ type HostCallbacks struct {
 
 // Options configures a pluginhost.Manager.
 type Options struct {
-	BaseDir    string // Directory containing wasm/ and native/ plugin subfolders; empty disables default disk scan unless ExtraPaths is set.
-	KVDBPath   string // Path to plugins_kv.db (":memory:" in tests; empty disables lazy disk open until BaseDir is set).
-	Secrets    secrets.Store
-	Callbacks  HostCallbacks
+	BaseDir        string            // Directory containing wasm/ and native/ plugin subfolders; empty disables default disk scan unless ExtraPaths is set.
+	KVDBPath       string            // Path to plugins_kv.db (":memory:" in tests; empty disables lazy disk open until BaseDir is set).
+	PluginWorkDirs map[string]string // Optional working directory overrides keyed by plugin UUID (case-insensitive) for native plugins.
+	Secrets        secrets.Store
+	Callbacks      HostCallbacks
 }
 
 // PluginStatus summarizes one discovered plugin for UI rendering and diagnostics.

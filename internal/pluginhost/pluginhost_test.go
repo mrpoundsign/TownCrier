@@ -1114,3 +1114,29 @@ func TestV120HostCapabilitiesAndDispatch(t *testing.T) {
 	require.True(t, botResp.GetOk())
 	require.True(t, botResp.GetBotControl().GetResult())
 }
+
+func TestResolveNativeWorkDir(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "plugins", "native", "sbcompat")
+	binPath := filepath.Join(binDir, "plugin.exe")
+	botDataDir := filepath.Join(tmp, "bot-data")
+
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		PluginWorkDirs: map[string]string{
+			"COM.MRPOUNDSIGN.TOWNCRIER.SBCOMPAT": botDataDir,
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	gotMatched := resolveNativeWorkDir(mgr, &pluginEntry{uuid: "com.mrpoundsign.towncrier.sbcompat"}, NativeDescriptor{UUID: "com.mrpoundsign.towncrier.sbcompat"}, binPath)
+	require.Equal(t, botDataDir, gotMatched)
+	st, err := os.Stat(botDataDir)
+	require.NoError(t, err)
+	require.True(t, st.IsDir())
+
+	gotOther := resolveNativeWorkDir(mgr, &pluginEntry{uuid: "com.other.plugin"}, NativeDescriptor{UUID: "com.other.plugin"}, binPath)
+	require.Equal(t, binDir, gotOther)
+}

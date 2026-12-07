@@ -100,6 +100,7 @@ type HostBridge struct {
 	OnActionLifecycle      func(actionID, actionName string, completed bool)
 	BotControl             func(req BotControlRequest) (bool, error)
 	SendNotification       func(title, body string)
+	BotDataDir             string // Base directory for relative File I/O sub-action paths (optional)
 	Logf                   func(format string, args ...any)
 }
 

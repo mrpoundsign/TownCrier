@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -699,4 +701,41 @@ func TestSensitiveVariableUIRevealSummaryEditorAndPromotion(t *testing.T) {
 	sensChk.SetChecked(true)
 	test.Tap(saveBtn)
 	require.True(t, sess.Config().Bot.IsVariableSensitive("global", "rtSecret"))
+}
+
+func TestBotTabOpenBotDataFolderButton(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+	win := fyneApp.NewWindow("Bot Data Folder Test")
+	defer win.Close()
+
+	tmpDir := t.TempDir()
+	cfg := config.DefaultConfig()
+	store, err := config.NewFileStore(config.TestLocations(tmpDir))
+	require.NoError(t, err)
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), store)
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	wantDir := filepath.Join(tmpDir, "bot-data")
+	require.Equal(t, wantDir, sess.BotDataDir())
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+	require.NotNil(t, view.sbOpenBotDataBtn)
+
+	origOpenFolder := openFolderFunc
+	defer func() { openFolderFunc = origOpenFolder }()
+	var openedDir string
+	openFolderFunc = func(dir string) error {
+		openedDir = dir
+		return nil
+	}
+
+	test.Tap(view.sbOpenBotDataBtn)
+	require.Equal(t, wantDir, openedDir)
+	st, statErr := os.Stat(wantDir)
+	require.NoError(t, statErr)
+	require.True(t, st.IsDir())
 }

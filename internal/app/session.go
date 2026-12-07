@@ -167,6 +167,7 @@ type Session struct {
 
 	notifyMu      sync.RWMutex
 	notifyHandler func(title, body string)
+	botDataDir    string
 }
 
 // NewSession creates an application session initialized with configuration, secret store, and config store.
@@ -416,14 +417,17 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	pluginBaseDir := ""
 	pluginKVPath := ":memory:"
 	botDBPath := ":memory:"
+	botDataDir := ""
 	if loc := strings.TrimSpace(configStore.Location()); loc != "" && loc != "memory" {
 		baseDir := filepath.Dir(loc)
 		pluginBaseDir = filepath.Join(baseDir, "plugins")
 		pluginKVPath = filepath.Join(pluginBaseDir, "plugins_kv.db")
+		botDataDir = filepath.Join(baseDir, "bot-data")
 		if !testing.Testing() {
 			botDBPath = filepath.Join(baseDir, "bot_state.db")
 		}
 	}
+	s.botDataDir = botDataDir
 
 	if botStore, bErr := bot.OpenStore(botDBPath); bErr != nil {
 		log.Printf("[Session] Warning: failed to open bot state store (%s): %v", botDBPath, bErr)
@@ -531,6 +535,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			},
 			BotControl:       s.handleBotControlSubAction,
 			SendNotification: s.sendOSNotification,
+			BotDataDir:       botDataDir,
 			Logf:             log.Printf,
 		})
 		botStore.SetOnGlobalVarChange(func(ch bot.GlobalVarChange) {
@@ -548,10 +553,17 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 		})
 	}
 
+	var pluginWorkDirs map[string]string
+	if botDataDir != "" {
+		pluginWorkDirs = map[string]string{
+			"com.mrpoundsign.towncrier.sbcompat": botDataDir,
+		}
+	}
 	s.pluginMgr = pluginhost.NewManager(pluginhost.Options{
-		BaseDir:  pluginBaseDir,
-		KVDBPath: pluginKVPath,
-		Secrets:  store,
+		BaseDir:        pluginBaseDir,
+		KVDBPath:       pluginKVPath,
+		PluginWorkDirs: pluginWorkDirs,
+		Secrets:        store,
 		Callbacks: pluginhost.HostCallbacks{
 			OnSpeak: func(req pluginhost.SpeakRequest) error {
 				return s.SpeakCustom(ws.SpeakRequest{
@@ -5884,4 +5896,9 @@ func (s *Session) sendOSNotification(title, body string) {
 	if fn != nil {
 		fn(title, body)
 	}
+}
+
+// BotDataDir returns the persistent directory used for relative bot File I/O and C# sidecar script configs.
+func (s *Session) BotDataDir() string {
+	return s.botDataDir
 }

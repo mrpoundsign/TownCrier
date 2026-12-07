@@ -58,8 +58,16 @@ func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConf
 	}
 	prevArgActionID, hadArgActionID := st.args["actionId"]
 	prevArgActionName, hadArgActionName := st.args["actionName"]
-	st.args["actionId"] = action.ID
-	st.args["actionName"] = action.Name
+	// Preserve root/caller actionId and actionName across nested run_action calls so helper scripts
+	// (such as Streamer.bot Configuration Helper) resolve the caller's config filename.
+	setArgActionID := !hadArgActionID || strings.TrimSpace(prevArgActionID) == ""
+	setArgActionName := !hadArgActionName || strings.TrimSpace(prevArgActionName) == ""
+	if setArgActionID {
+		st.args["actionId"] = action.ID
+	}
+	if setArgActionName {
+		st.args["actionName"] = action.Name
+	}
 	st.ctx = ctx
 	st.currentActionName = traceActionLabel(action.Name, action.ID)
 	if !st.isTest && e.bridge.OnActionLifecycle != nil {
@@ -71,15 +79,19 @@ func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConf
 		}
 		st.ctx = prevCtx
 		st.currentActionName = prevActionName
-		if hadArgActionID {
-			st.args["actionId"] = prevArgActionID
-		} else {
-			delete(st.args, "actionId")
+		if setArgActionID {
+			if hadArgActionID {
+				st.args["actionId"] = prevArgActionID
+			} else {
+				delete(st.args, "actionId")
+			}
 		}
-		if hadArgActionName {
-			st.args["actionName"] = prevArgActionName
-		} else {
-			delete(st.args, "actionName")
+		if setArgActionName {
+			if hadArgActionName {
+				st.args["actionName"] = prevArgActionName
+			} else {
+				delete(st.args, "actionName")
+			}
 		}
 	}()
 	if st.channelInfoCache == nil {
@@ -2212,6 +2224,11 @@ func (e *Engine) execFileIOSubAction(sa config.BotSubActionDef, st *execState) {
 	if path == "" {
 		st.recordStep("file_io", "File I/O", "Skipped: empty file path", StepStatusWarning, time.Since(stepStart))
 		return
+	}
+	if !filepath.IsAbs(path) {
+		if baseDir := strings.TrimSpace(e.bridge.BotDataDir); baseDir != "" {
+			path = filepath.Join(baseDir, path)
+		}
 	}
 	op := strings.ToLower(strings.TrimSpace(sa.Operation))
 	if op == "" {

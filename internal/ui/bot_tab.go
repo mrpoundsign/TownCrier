@@ -133,6 +133,7 @@ type BotTabView struct {
 	sbCSharpStatusLbl  *widget.Label
 	sbCSharpScriptsBox *fyne.Container
 	sbCSharpResultLbl  *widget.Label
+	sbOpenBotDataBtn   *widget.Button
 
 	pluginStatusUnsub func()
 	initializing      bool

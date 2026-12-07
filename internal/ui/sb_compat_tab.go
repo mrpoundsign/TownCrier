@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -193,15 +194,47 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 	v.sbCSharpResultLbl.Wrapping = fyne.TextWrapWord
 	v.sbCSharpScriptsBox = container.NewVBox()
 
+	botDataDir := ""
+	if v.session != nil {
+		botDataDir = strings.TrimSpace(v.session.BotDataDir())
+	}
+	v.sbOpenBotDataBtn = widget.NewButtonWithIcon("Open Bot Data Folder", theme.FolderOpenIcon(), func() {
+		dir := ""
+		if v.session != nil {
+			dir = strings.TrimSpace(v.session.BotDataDir())
+		}
+		if dir == "" {
+			v.reportStatus("Bot data folder is unavailable in memory-only mode.")
+			return
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			v.reportStatus("Failed to prepare bot data folder: " + err.Error())
+			return
+		}
+		if err := openFolderFunc(dir); err != nil {
+			v.reportStatus("Failed to open bot data folder: " + err.Error())
+		}
+	})
+	v.sbOpenBotDataBtn.Importance = widget.MediumImportance
+
+	botDataHint := "Relative C# script & File I/O paths resolve inside your persistent bot-data folder."
+	if botDataDir != "" {
+		botDataHint = "Relative C# script & File I/O paths (e.g. config\\*.config) resolve in: " + botDataDir
+	}
+	botDataHintLbl := widget.NewLabel(botDataHint)
+	botDataHintLbl.Wrapping = fyne.TextWrapWord
+
 	csharpCard := NewSectionCard(
 		"C# Script Sidecar (Optional .NET 8 Runtime)",
 		"Executes imported Streamer.bot Execute C# Code & Method steps via an optional native .NET 8 Roslyn plugin (compat.streamerbot.v1)",
 		container.NewVBox(
 			NewAccentRowCard(newStatusIndicatorRow(v.sbCSharpStatusDot, v.sbCSharpStatusLbl), badgeSky),
+			container.NewThemeOverride(botDataHintLbl, &subtleTextTheme{}),
 			container.NewThemeOverride(v.sbCSharpResultLbl, &subtleTextTheme{}),
 			v.sbCSharpScriptsBox,
 		),
 	)
+	csharpCard.SetHeaderRight(v.sbOpenBotDataBtn)
 
 	importBtn := widget.NewButtonWithIcon("Import .sb / SBAE / SBE1…", theme.FolderOpenIcon(), func() {
 		v.openSBImportDialog()

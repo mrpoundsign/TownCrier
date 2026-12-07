@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Persistent `bot-data` Working Directory & Open Bot Data Folder Control (`internal/bot`, `internal/pluginhost`, `internal/app`, `internal/ui`)**:
+  - Dedicated `%APPDATA%\com.github.mrpoundsign.towncrier\bot-data` as the working directory for the `TownCrier.SBCompat` C# sidecar plugin (`PluginWorkDirs`) and relative `file_io` sub-action paths (`HostBridge.BotDataDir`), preventing helper configs (like Stream Notes' `config\Stream Notes with Discord.config`) from landing inside plugin binary directories.
+  - Added an **Open Bot Data Folder** button on **Bot → Streamer.bot** and preserved caller/root `%actionName%` and `%actionId%` across nested `run_action` calls so Streamer.bot utility actions like `[Utilities] Configuration Helper` name config files after the calling action.
 - **Sensitive Bot Variables with Show/Hide Masking & Trace Redaction (`pkg/config`, `internal/bot`, `internal/ui`)**:
   - Added `BotVariableDef.Sensitive` (`sensitive`) for Global, Session, and Per-Action variables, plus runtime variable card promotion directly to a declared Sensitive variable.
   - Masked sensitive values (`••••••••`) by default across variable cards, confirmation prompts, Action `Action Vars:` summaries, `Set Variable` step summaries, `Test Run Results` (`VarChanges`, step traces, and `FinalActionVars`), and editing controls, with per-field Show/Hide eye toggles (`VisibilityIcon` / `VisibilityOffIcon`).

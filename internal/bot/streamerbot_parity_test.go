@@ -421,3 +421,66 @@ func TestSensitiveVariableTraceMaskingAndLiveInterpolation(t *testing.T) {
 		require.NotContains(t, step.Detail, "local-secret-789")
 	}
 }
+
+func TestNestedRunActionPreservesCallerActionNameAndRelativeBotDataDir(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	botDataDir := filepath.Join(t.TempDir(), "bot-data")
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-caller",
+			Name:    "Stream Notes with Discord",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "call-helper", Kind: "run_action", Enabled: true, TargetActionID: "act-helper"},
+				{ID: "caller-capture", Kind: "set_var", Enabled: true, Scope: "arg", Key: "callerAfterHelper", Value: "%actionName%|%actionId%"},
+				{ID: "rel-write", Kind: "file_io", Enabled: true, Operation: "write_line", FilePath: filepath.Join("config", "%actionName%.config"), Text: "ok=true"},
+				{ID: "rel-exists", Kind: "file_io", Enabled: true, Operation: "file_exists", FilePath: filepath.Join("config", "%actionName%.config"), SaveVar: "cfgExists"},
+				{ID: "rel-read", Kind: "file_io", Enabled: true, Operation: "read_lines", FilePath: filepath.Join("config", "%actionName%.config"), SaveVar: "cfgContent"},
+			},
+		},
+		{
+			ID:      "act-helper",
+			Name:    "[Utilities] Configuration Helper",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "helper-capture", Kind: "set_var", Enabled: true, Scope: "arg", Key: "helperSawAction", Value: "%actionName%|%actionId%"},
+			},
+		},
+	}
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig:  func() *config.Config { return cfg },
+		BotDataDir: botDataDir,
+	})
+	defer func() { _ = eng.Close() }()
+
+	res, err := eng.TestActionByID(context.Background(), "act-caller", nil)
+	require.NoError(t, err)
+	require.Equal(t, "completed", res.Status)
+
+	// Helper and subsequent caller steps both saw the caller's actionName and actionId.
+	require.Equal(t, "Stream Notes with Discord|act-caller", res.FinalArgs["helperSawAction"])
+	require.Equal(t, "Stream Notes with Discord|act-caller", res.FinalArgs["callerAfterHelper"])
+
+	// Helper's trace step still records its own action name for Test Run debugging.
+	var helperStepFound bool
+	for _, step := range res.Steps {
+		if step.Kind == "set_var" && step.ActionName == "[Utilities] Configuration Helper" {
+			helperStepFound = true
+		}
+	}
+	require.True(t, helperStepFound)
+
+	// Relative file_io paths resolve inside BotDataDir instead of process CWD.
+	require.Equal(t, "True", res.FinalArgs["cfgExists"])
+	require.Equal(t, "ok=true", res.FinalArgs["cfgContent"])
+	diskBytes, err := os.ReadFile(filepath.Join(botDataDir, "config", "Stream Notes with Discord.config"))
+	require.NoError(t, err)
+	require.Contains(t, string(diskBytes), "ok=true")
+}
