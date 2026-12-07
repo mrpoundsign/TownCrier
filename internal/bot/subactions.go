@@ -799,15 +799,18 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		st.recordStep(kind, "Streamer.bot Remote Action", target, StepStatusOK, time.Since(stepStart))
 
 	case "comment":
-		text := e.interpolate(sa.Text, st)
-		title := "Comment"
 		if strings.EqualFold(strings.TrimSpace(sa.Operation), "log") {
-			title = "Log Message"
+			text := e.interpolate(sa.Text, st)
 			if e.bridge.Logf != nil {
 				e.bridge.Logf("[Bot Log] %s", text)
 			}
+			st.recordStep(kind, "Log Message", truncateTraceDetail(text, 240), StepStatusOK, time.Since(stepStart))
+			return
 		}
-		st.recordStep(kind, title, truncateTraceDetail(text, 240), StepStatusOK, time.Since(stepStart))
+		if !st.traceEnabled() {
+			return
+		}
+		st.recordStep(kind, "Comment", truncateTraceDetail(sa.Text, 240), StepStatusOK, time.Since(stepStart))
 
 	case "file_io":
 		e.execFileIOSubAction(sa, st)

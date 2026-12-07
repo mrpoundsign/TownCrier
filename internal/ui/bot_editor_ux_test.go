@@ -560,3 +560,30 @@ func findThemeDeleteButtons(root fyne.CanvasObject) []*widget.Button {
 	})
 	return out
 }
+
+func TestCommentStepRowStylingAndLogDistinction(t *testing.T) {
+	plain := config.BotSubActionDef{ID: "c1", Kind: "comment", Text: "Section Header", CommentColor: "#0080FF", Enabled: true}
+	emptyPlain := config.BotSubActionDef{ID: "c2", Kind: "comment", Enabled: true}
+	logStep := config.BotSubActionDef{ID: "c3", Kind: "comment", Operation: "log", Text: "Hello %user%", Enabled: true}
+
+	require.True(t, isPlainCommentStep(plain))
+	require.True(t, isPlainCommentStep(emptyPlain))
+	require.False(t, isPlainCommentStep(logStep))
+
+	for _, tc := range []struct {
+		step config.BotSubActionDef
+		want string
+	}{
+		{step: plain, want: "// Section Header"},
+		{step: emptyPlain, want: "// (empty comment)"},
+	} {
+		row := buildCommentStepRow(tc.step, widget.NewLabel(""), widget.NewLabel(""))
+		var gotTexts []string
+		findWidgetsInTree(row, func(o fyne.CanvasObject) {
+			if l, ok := o.(*widget.Label); ok && l.Text != "" {
+				gotTexts = append(gotTexts, l.Text)
+			}
+		})
+		require.Contains(t, gotTexts, tc.want)
+	}
+}

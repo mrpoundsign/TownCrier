@@ -895,7 +895,8 @@ func mapSubActionWithNested(idx int, actID, actName, groupPrefix string, sa SBSu
 	case (sa.Type.HasInt && sa.Type.Int == 1009) ||
 		matchesAnySubType(srcType, "core.logic.comment", "comment"):
 		base.Kind = "comment"
-		base.Text = NormalizeTemplate(rawString(sa.Raw, "comment", "text", "value", "message"))
+		base.Text = rawString(sa.Raw, "comment", "text", "value", "message")
+		base.CommentColor = config.NormalizeCommentColor(rawString(sa.Raw, "color", "highlightColor"))
 		rep.TargetKind = "comment"
 		rep.Status = StatusSupported
 		return &base, rep, nil

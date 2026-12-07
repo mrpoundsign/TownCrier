@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **First-Class Bot Comment Styling, Highlight Colors & Zero-Overhead Literal Execution (`pkg/config`, `internal/bot`, `internal/compat/streamerbot`, `internal/ui`)**:
+  - Added `CommentColor` (`comment_color` + `config.NormalizeCommentColor` supporting `#RGB`, `#RRGGBB`, and `#AARRGGBB`) on Comment sub-actions, mapped automatically from Streamer.bot `type: 1009` `"color"` highlights and editable via a color swatch picker + clear action inside the Comment step dialog (hidden when `Log Message` mode is active).
+  - Rendered plain Comments in Bot step lists as italicized `// ...` note cards with a left accent bar and soft highlight tint (`buildCommentStepRow`) while preserving drag-and-drop, arrow reordering, edit, and delete controls.
+  - Kept plain Comment text literal (preserving `%var%` and `$math(...)` documentation examples without template rewriting) and skipped runtime work completely when tracing is disabled.
 - **Streamer.bot Runtime Parity Sub-Actions, Triggers, Tokens & Twitch Outgoing Raid (`pkg/chat`, `pkg/config`, `pkg/platform/twitch`, `internal/bot`, `internal/app`, `internal/ui`)**:
   - Added the **While Loop** (`while`) sub-action (with `1000`-iteration safety cap), **OS Desktop Notification** (`notification`) sub-action wired to `fyne.App.SendNotification`, `file_exists` / `folder_exists` File I/O checks, dynamic `DelayExpr` (`%var%` / `$math(...)$`) support on `delay`, `DefaultValue` fallback on `set_var`, OBS `StartStream` / `StopStream` (`toggle_stream` modes), and `#` modulo alias inside `$math(...)$`.
   - Added `first_words` (session-first message trigger) and Twitch `outgoing_raid` (`EventKindOutgoingRaid`, subscribed via EventSub `channel.raid` `from_broadcaster_user_id`), plus IRC/EventSub `ReplyToText` capture and built-in bot variables `%triggerName%`, `%userGroups%`, `%reply.userName%`, `%reply.msgBody%`, and regex capture tokens (`%match[0]%`, `%match[1]%`, plus C# `(?<name>...)` named captures).

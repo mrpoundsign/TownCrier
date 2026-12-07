@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"image/color"
 	"maps"
 	"slices"
 	"strconv"
@@ -2905,6 +2906,51 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		commentLogSelect.SetSelected("Comment (trace note only)")
 	}
 
+	defaultCommentSwatchCol := color.NRGBA{R: 0x64, G: 0x74, B: 0x8B, A: 0xFF}
+	initCommentHex := config.NormalizeCommentColor(cur.CommentColor)
+	initCommentCol := defaultCommentSwatchCol
+	if parsedCol, ok := parseHexColor(initCommentHex); ok {
+		initCommentCol = parsedCol
+	}
+	commentColorEntry := widget.NewEntry()
+	commentColorEntry.SetPlaceHolder("#0080ff (optional — blank for default)")
+	commentColorEntry.SetText(initCommentHex)
+	var commentColorSwatch *colorSwatchButton
+	commentColorSwatch = newColorSwatchButton(initCommentCol, func() {
+		if v.window == nil {
+			return
+		}
+		curCol := defaultCommentSwatchCol
+		if parsedCol, ok := parseHexColor(config.NormalizeCommentColor(commentColorEntry.Text)); ok {
+			curCol = parsedCol
+		}
+		picker := dialog.NewColorPicker("Comment Highlight Color", "Select highlight color", func(picked color.Color) {
+			if picked == nil {
+				return
+			}
+			n := color.NRGBAModel.Convert(picked).(color.NRGBA)
+			n.A = 0xFF
+			hex := formatHexColor(n)
+			commentColorEntry.SetText(hex)
+			commentColorSwatch.SetFill(n)
+		}, v.window)
+		picker.Advanced = true
+		picker.SetColor(curCol)
+		picker.Show()
+	})
+	commentColorEntry.OnChanged = func(txt string) {
+		if parsedCol, ok := parseHexColor(config.NormalizeCommentColor(txt)); ok {
+			commentColorSwatch.SetFill(parsedCol)
+		} else {
+			commentColorSwatch.SetFill(defaultCommentSwatchCol)
+		}
+	}
+	clearCommentColorBtn := widget.NewButton("Clear", func() {
+		commentColorEntry.SetText("")
+	})
+	clearCommentColorBtn.Importance = widget.LowImportance
+	commentColorRow := container.NewBorder(nil, nil, commentColorSwatch, clearCommentColorBtn, commentColorEntry)
+
 	redemptionStatusSelect := widget.NewSelect(botOptionLabels(botRedemptionStatusOptions), nil)
 	if strings.TrimSpace(cur.RedemptionStatus) != "" {
 		redemptionStatusSelect.SetSelected(botOptionLabel(botRedemptionStatusOptions, cur.RedemptionStatus))
@@ -3425,10 +3471,18 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			detailsBox.Refresh()
 			return
 		case "comment":
-			items = append(items,
-				widget.NewFormItem("Mode", commentLogSelect),
-				widget.NewFormItem("Text", withBotVarHelpVars(v.window, "Comment / Log Text", textEntry, botVars, v.onStatus)),
-			)
+			if strings.HasPrefix(commentLogSelect.Selected, "Log") {
+				items = append(items,
+					widget.NewFormItem("Mode", commentLogSelect),
+					widget.NewFormItem("Log Text", withBotVarHelpVars(v.window, "Log Text", textEntry, botVars, v.onStatus)),
+				)
+			} else {
+				items = append(items,
+					widget.NewFormItem("Mode", commentLogSelect),
+					widget.NewFormItem("Highlight Color", commentColorRow),
+					widget.NewFormItem("Comment", textEntry),
+				)
+			}
 		}
 		if len(items) == 0 {
 			detailsBox.Objects = []fyne.CanvasObject{widget.NewLabel("No extra parameters required — halts any remaining steps in this action.")}
@@ -3436,6 +3490,11 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			detailsBox.Objects = []fyne.CanvasObject{widget.NewForm(items...)}
 		}
 		detailsBox.Refresh()
+	}
+	commentLogSelect.OnChanged = func(_ string) {
+		if botOptionKey(botSubActionKindOptions, kindSelect.Selected) == "comment" {
+			rebuildDetails(kindSelect.Selected)
+		}
 	}
 	kindSelect.OnChanged = rebuildDetails
 	rebuildDetails(kindSelect.Selected)
@@ -3554,11 +3613,14 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		case "comment":
 			if strings.HasPrefix(commentLogSelect.Selected, "Log") {
 				cur.Operation = "log"
+				cur.CommentColor = ""
 			} else {
 				cur.Operation = ""
+				cur.CommentColor = config.NormalizeCommentColor(commentColorEntry.Text)
 			}
 		default:
 			cur.Operation = ""
+			cur.CommentColor = ""
 		}
 		cur.FilePath = strings.TrimSpace(filePathEntry.Text)
 		if cur.Kind == "bot_control" {

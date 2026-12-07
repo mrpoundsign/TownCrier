@@ -178,7 +178,7 @@ type BotActionDef struct {
 //   - "bot_control": operation ("set_action_enabled"|"set_command_enabled"|"set_timer_enabled"|"set_action_group_enabled"|"add_user_to_group"|"remove_user_from_group"|"clear_group"|"pause_queue"|"resume_queue"|"pause_all_queues"|"resume_all_queues"), target, mode, platform, key
 //   - "random_group": sub_actions (child sub-actions with optional weight)
 //   - "deck_visual": target_action_id, deck_visual (title, subtitle, color, background_color, icon, state, reset)
-//   - "comment": operation (""|"log"), text
+//   - "comment": operation (""|"log"), text, comment_color
 //   - "notification": title, text
 type BotSubActionDef struct {
 	ID      string `json:"id"`
@@ -188,6 +188,7 @@ type BotSubActionDef struct {
 	// Shared / Speech / Chat
 	Title             string   `json:"title,omitempty"`
 	Text              string   `json:"text,omitempty"`
+	CommentColor      string   `json:"comment_color,omitempty"`
 	VoiceID           string   `json:"voice_id,omitempty"`
 	Speed             float32  `json:"speed,omitempty"`
 	Priority          int      `json:"priority,omitempty"`
@@ -760,4 +761,29 @@ func (b BotAutomationConfig) HasEnabledVoiceCommands() bool {
 		}
 	}
 	return false
+}
+
+// NormalizeCommentColor canonicalizes #RGB, #RRGGBB, or #AARRGGBB hex strings into lowercase #rrggbb.
+// Returns "" if raw is empty or not a valid hex color.
+func NormalizeCommentColor(raw string) string {
+	clean := strings.TrimPrefix(strings.TrimSpace(raw), "#")
+	if clean == "" {
+		return ""
+	}
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return ""
+		}
+	}
+	switch len(clean) {
+	case 3:
+		return "#" + strings.ToLower(string([]byte{clean[0], clean[0], clean[1], clean[1], clean[2], clean[2]}))
+	case 6:
+		return "#" + strings.ToLower(clean)
+	case 8:
+		return "#" + strings.ToLower(clean[2:])
+	default:
+		return ""
+	}
 }

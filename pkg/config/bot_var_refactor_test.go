@@ -278,3 +278,23 @@ func TestRefactorAndCloneBotRepeatCount(t *testing.T) {
 	require.Equal(t, 1, stats.ReferencesUpdated)
 	require.Equal(t, "%session.beepCount%", cfg.Actions[0].SubActions[0].RepeatCount)
 }
+
+func TestNormalizeCommentColor(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "#0080FF", want: "#0080ff"},
+		{in: " 0080ff ", want: "#0080ff"},
+		{in: "#08F", want: "#0088ff"},
+		{in: "#FF0080FF", want: "#0080ff"},
+		{in: "80112233", want: "#112233"},
+		{in: "", want: ""},
+		{in: "not-a-color", want: ""},
+		{in: "#12345", want: ""},
+	}
+	for _, tc := range cases {
+		require.Equal(t, tc.want, NormalizeCommentColor(tc.in), "input=%q", tc.in)
+	}
+}

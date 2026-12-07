@@ -1001,3 +1001,36 @@ func TestMapPackageExtendedSubActionsTriggersAndTimerRemapping(t *testing.T) {
 	}
 	require.Equal(t, newTimerID, remappedTarget)
 }
+
+func TestMapPackageCommentHighlightColorAndLiteralText(t *testing.T) {
+	t.Parallel()
+	jsonExport := `{
+		"data": {
+			"actions": [{
+				"id": "act-comments",
+				"name": "Comment Styling",
+				"enabled": true,
+				"subActions": [
+					{"id": "c-blue", "type": 1009, "value": "Example: $math(1+1)$ %user%", "color": "#0080FF", "enabled": true},
+					{"id": "c-empty", "type": 1009, "value": "Plain muted note", "color": "", "enabled": true}
+				]
+			}]
+		}
+	}`
+
+	pkg, err := DecodeString(jsonExport)
+	require.NoError(t, err)
+
+	res := MapPackage(pkg, MapOptions{})
+	require.Len(t, res.Actions, 1)
+	sas := res.Actions[0].Action.SubActions
+	require.Len(t, sas, 2)
+
+	require.Equal(t, "comment", sas[0].Kind)
+	require.Equal(t, "Example: $math(1+1)$ %user%", sas[0].Text)
+	require.Equal(t, "#0080ff", sas[0].CommentColor)
+
+	require.Equal(t, "comment", sas[1].Kind)
+	require.Equal(t, "Plain muted note", sas[1].Text)
+	require.Equal(t, "", sas[1].CommentColor)
+}

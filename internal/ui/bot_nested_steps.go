@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"image/color"
 	"math"
 	"slices"
 	"strconv"
@@ -1258,7 +1259,12 @@ func (v *BotTabView) renderSubActionRows(
 		}
 		btnItems = append(btnItems, editStepBtn, newPaddingBox(8, 0, 0, 0, delStepBtn))
 		stepBtns := container.NewVBox(container.NewHBox(btnItems...))
-		stepRow := container.NewBorder(nil, nil, leftLead, newPaddingBox(8, 0, 0, 0, stepBtns), lbl)
+		var stepRow fyne.CanvasObject
+		if isPlainCommentStep(step) {
+			stepRow = buildCommentStepRow(step, leftLead, stepBtns)
+		} else {
+			stepRow = container.NewBorder(nil, nil, leftLead, newPaddingBox(8, 0, 0, 0, stepBtns), lbl)
+		}
 		dragCtrl.registerRow(curPath, stepIdx, branchLabel, stepRow, expandedChildren)
 
 		rows = append(rows, stepRow)
@@ -1267,6 +1273,45 @@ func (v *BotTabView) renderSubActionRows(
 		}
 	}
 	return rows
+}
+
+func isPlainCommentStep(step config.BotSubActionDef) bool {
+	return strings.EqualFold(strings.TrimSpace(step.Kind), "comment") &&
+		!strings.EqualFold(strings.TrimSpace(step.Operation), "log")
+}
+
+func buildCommentStepRow(step config.BotSubActionDef, leftLead, stepBtns fyne.CanvasObject) fyne.CanvasObject {
+	txt := strings.TrimSpace(step.Text)
+	displayText := "// (empty comment)"
+	if txt != "" {
+		displayText = "// " + txt
+	}
+	lbl := widget.NewLabel(displayText)
+	lbl.Wrapping = fyne.TextWrapWord
+	lbl.TextStyle = fyne.TextStyle{Italic: true}
+
+	accentCol := color.NRGBA{R: 0x64, G: 0x74, B: 0x8B, A: 0xFF}
+	fillCol := color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0x70}
+	borderCol := color.NRGBA{R: 0x47, G: 0x55, B: 0x69, A: 0x90}
+	if col, ok := parseHexColor(config.NormalizeCommentColor(step.CommentColor)); ok {
+		accentCol = color.NRGBA{R: col.R, G: col.G, B: col.B, A: 0xFF}
+		fillCol = color.NRGBA{R: col.R, G: col.G, B: col.B, A: 0x24}
+		borderCol = color.NRGBA{R: col.R, G: col.G, B: col.B, A: 0x88}
+	}
+
+	bg := canvas.NewRectangle(fillCol)
+	bg.CornerRadius = 6
+	bg.StrokeColor = borderCol
+	bg.StrokeWidth = 1
+
+	bar := canvas.NewRectangle(accentCol)
+	bar.SetMinSize(fyne.NewSize(3, 14))
+	bar.CornerRadius = 2
+
+	leadWithBar := container.NewHBox(leftLead, newPaddingBox(2, 2, 4, 2, bar))
+	styledLbl := container.NewThemeOverride(lbl, &compactSubtleTextTheme{})
+	inner := container.NewBorder(nil, nil, leadWithBar, newPaddingBox(8, 0, 0, 0, stepBtns), styledLbl)
+	return container.NewStack(bg, newPaddingBox(4, 2, 6, 2, inner))
 }
 
 func branchDisplayLabel(path []subActionBranchRef) string {

@@ -113,4 +113,32 @@ func TestPhase4FileIOBotControlRandomGroupCommentAndCSharpSaveVar(t *testing.T) 
 	require.True(t, store.IsUserInGroupByName("VIPs", "twitch", "alice"))
 	require.Equal(t, []BotControlRequest{{Operation: "set_action_enabled", Target: "Other", Mode: "disable"}}, bcReqs)
 	require.NotEmpty(t, logged)
+
+	// Plain comment records literal text in trace without interpolating %user%, whereas Operation=log interpolates.
+	var cmtStep, logStep *StepTrace
+	for i := range res.Steps {
+		if res.Steps[i].Kind == "comment" && res.Steps[i].Summary == "Comment" {
+			cmtStep = &res.Steps[i]
+		}
+		if res.Steps[i].Kind == "comment" && res.Steps[i].Summary == "Log Message" {
+			logStep = &res.Steps[i]
+		}
+	}
+	require.NotNil(t, cmtStep)
+	require.Equal(t, "Trace only %user%", cmtStep.Detail)
+	require.NotNil(t, logStep)
+	require.Equal(t, "Hello Alice", logStep.Detail)
+
+	// On live runs without tracing, plain comments skip without logging.
+	logged = nil
+	cfg.Bot.Actions = append(cfg.Bot.Actions, config.BotActionDef{
+		ID:      "act-cmt-live",
+		Name:    "Live Comment",
+		Enabled: true,
+		SubActions: []config.BotSubActionDef{
+			{ID: "c1", Kind: "comment", Enabled: true, Text: "Live note $math(1+1)$ %user%"},
+		},
+	})
+	require.NoError(t, eng.RunActionByID("act-cmt-live", map[string]string{"user": "Alice"}, true))
+	require.Empty(t, logged)
 }
