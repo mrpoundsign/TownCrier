@@ -1043,6 +1043,7 @@ func TestLogsViewChatPanelScaling(t *testing.T) {
 	defer cache.Close()
 	cache.Put("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0", resPlatformTwitch)
 	lv := NewLogsView(w, sess)
+	lv.liveRenderCoalesce = 200 * time.Millisecond
 	lv.SetEmoteCache(cache)
 	defer lv.Close()
 	w.SetContent(lv.Build())
@@ -1349,6 +1350,7 @@ func TestLogsViewCoalescedLiveRenderAndTabDeferral(t *testing.T) {
 	defer cache.Close()
 	cache.Put("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0", resPlatformTwitch)
 	lv := NewLogsView(w, sess)
+	lv.liveRenderCoalesce = 200 * time.Millisecond
 	lv.SetEmoteCache(cache)
 	defer lv.Close()
 	w.SetContent(lv.Build())
@@ -1416,7 +1418,16 @@ func TestLogsViewCoalescedLiveRenderAndTabDeferral(t *testing.T) {
 			Outcome:       eventlog.OutcomeSpoken,
 		})
 	}
-	time.Sleep(100 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		lv.mu.Lock()
+		done := lv.renderCount > rendersAfterActivate && !lv.renderDirty && lv.renderTimer == nil
+		lv.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 
 	lv.mu.Lock()
 	rendersAfterActiveBurst := lv.renderCount

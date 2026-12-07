@@ -135,9 +135,10 @@ type LogsView struct {
 	toDate            *time.Time
 	unsubLive         func()
 	unsubHeld         func()
-	searchTimer       *time.Timer
-	renderTimer       *time.Timer
-	renderWG          sync.WaitGroup
+	searchTimer        *time.Timer
+	renderTimer        *time.Timer
+	liveRenderCoalesce time.Duration
+	renderWG           sync.WaitGroup
 	tabActive         bool
 	renderDirty       bool
 	renderCount       uint64
@@ -425,7 +426,11 @@ func (v *LogsView) scheduleLiveRender() {
 		return
 	}
 	v.renderWG.Add(1)
-	v.renderTimer = time.AfterFunc(liveRenderCoalesceDuration, func() {
+	delay := v.liveRenderCoalesce
+	if delay <= 0 {
+		delay = liveRenderCoalesceDuration
+	}
+	v.renderTimer = time.AfterFunc(delay, func() {
 		defer v.renderWG.Done()
 		v.mu.Lock()
 		v.renderTimer = nil
