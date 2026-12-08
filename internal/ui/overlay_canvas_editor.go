@@ -750,7 +750,7 @@ func newOverlayCanvasEditor(settings *SettingsView) *overlayCanvasEditor {
 		NewSubgroupBox(e.stage),
 		NewSubsectionHeader("Enabled Modules & Layers (Top = Front)"),
 		e.layersBox,
-		container.NewThemeOverride(helpLbl, &mutedTextTheme{}),
+		container.NewThemeOverride(helpLbl, sharedMutedTextTheme),
 	)
 
 	e.body = body
@@ -1080,7 +1080,7 @@ func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
 	if len(ordered) == 0 {
 		emptyLbl := widget.NewLabel("Enable at least one service (Chat TTS, Chat Logging, Voice Subtitles, or a plugin widget) to configure modules here.")
 		emptyLbl.Wrapping = fyne.TextWrapWord
-		e.layersBox.Objects = []fyne.CanvasObject{NewSubgroupBox(container.NewThemeOverride(emptyLbl, &mutedTextTheme{}))}
+		e.layersBox.Objects = []fyne.CanvasObject{NewSubgroupBox(container.NewThemeOverride(emptyLbl, sharedMutedTextTheme))}
 		e.layersBox.Refresh()
 		return
 	}

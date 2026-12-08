@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+- **Unified Remote Processing Offload (TTS, Whisper STT & Translation, `pkg/remote`, `cmd/towncrier-worker`)**:
+  - Added `cmd/towncrier-worker` (with multi-stage CUDA `Dockerfile`, GPU `docker-compose.yml` pairing Ollama, and `./build.sh worker`) to host neural TTS (`sherpa-onnx` CUDA/CPU multi-model), Whisper STT (CUDA `towncrier-whisper`, CUDA/CPU `sherpa-onnx`, or `--whisper-url` sidecar), and Ollama translation behind one authenticated HTTP/LAN-discovery API (`:8770/tcp`, `:8771/udp`).
+  - Added client-driven on-demand model installation (`POST /v1/models/ensure`) that automatically resolves all TTS model families referenced by existing global, platform, notification, viewer, and custom voice blend mappings (`tts.CollectRequiredTTSModels`), isolates multi-client custom blends via content-hashed IDs (`remote.BlendContentID`), enforces a hard **100-blend** cap with configurable no-reference idle eviction (`--blend-idle`, default `24h`), and tracks live per-model download/load/update state.
+  - Added safe automatic model updates gated on 1 hour of zero active clients (`active_clients == 0` and idle `>= 1h`) alongside manual check/apply triggers (`POST /v1/models/check-updates`, `POST /v1/models/apply-updates`).
+  - Added `tts.FailoverEngine`, `stt.FailoverEngine`, and `translate.ProviderRemote` with **Hybrid Local + Remote TTS routing** (`RemoteConfig.TTSModels`, defaulting to GPU `kokoro` remote while keeping CPU models local), letting users pick per-model checkboxes for which TTS families run over LAN vs locally while waiting seamlessly on remote downloads/updates and falling back to installed local models only when the server is offline.
+  - Added **Settings → Remote Processing** (`internal/ui/remote_settings.go`) with LAN worker scanning, connection testing, keyring-backed Bearer token storage (`remote_auth_token`), per-model LAN TTS checkboxes (`GPU Only (Kokoro)` / `All TTS Models`), STT/Translate offload & offline-fallback toggles, live GPU/VRAM and per-model download progress rows, and inline active/hybrid mode banners on the TTS, Speech Recognition, and Translation tabs.
+  - Fixed `TranslationProviderShortName` / `FormatTranslationProviderOption` to label the LAN worker as **Remote Processing (LAN / Cloud)** instead of falling back to `"MyMemory Translated API (Free)"` in translation test traces, made the Translation Remote Processing banner explicitly call out **Primary Translation via LAN Ollama**, and pinned a live **`Primary` `LAN`** row at the top of the Translation routing chain (`internal/ui/settings.go`).
+- **Voice Subtitles & Silero VAD Pre-Roll (`pkg/stt`)**: Added a sample-accurate **300 ms pre-roll ring buffer** (`vadPreRollRing`) for finalized Silero VAD utterances in `SherpaSegmenter` and lowered `DefaultMinSpeechMs` from `250 ms` to `150 ms` so Whisper preserves opening words after quiet pauses without clipping.
+- **Client Memory & Heartbeat Churn Reductions (`internal/ui`, `internal/pluginhost`, `internal/app`, `cmd/towncrier`, `cmd/launcher`, `pkg/tts`)**: Guarded `refreshRemoteStatusUI`, `refreshSingleRemoteModeBannerLocked`, and `MainWindow` LAN pill updates against rebuilding unchanged widgets on 15s heartbeats, reused singleton theme instances across `container.NewThemeOverride`, prevented `PluginsTabView.Build()` from triggering a duplicate `Manager.Reload()` on startup, released raw `.wasm` byte slices after WASM instantiation, replaced full `Config.Clone()` (`cloneSubActions`) calls in `SnapshotState`, `ListExternalActions`, and remote status polling with lock-scoped shallow reads, defaulted `GOGC=50` + `FYNE_CACHE=15s`, and added `tts.ReclaimOSMemory()` after initial window render, on runtime remote-TTS switches, and on `tts.FailoverEngine.Close()`.
+
 ---
 
 ## v0.5.0-beta1 — 2026-12-07
@@ -58,7 +69,6 @@
 - **Twitch Bot Account OAuth Scopes & Kick Token Refresh (`pkg/platform/twitch`, `pkg/platform/kick`)**: Stopped secondary Twitch Bot Account Device Code OAuth from requesting broadcaster/Affiliate-only scopes, handled string/array `"scope"` responses, and preserved Kick OAuth scopes when omitted on token refresh.
 
 ---
-
 ## v0.4.2 — 2026-12-02
 
 ### Added

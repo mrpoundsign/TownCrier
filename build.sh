@@ -6,6 +6,7 @@ set -euo pipefail
 #   ./build.sh          # Run lint, test, build Windows & Linux binaries, and package into dist/
 #   ./build.sh win      # Build Windows GUI executable into build/bin/TownCrier.exe
 #   ./build.sh linux    # Build Linux GUI executable into build/bin/towncrier
+#   ./build.sh worker   # Build headless Linux remote processing worker into build/bin/towncrier-worker
 #   ./build.sh mac      # Build macOS GUI executable into build/bin/towncrier
 #   ./build.sh wasm     # Build PoundControl WASM plugin into build/bin/poundcontrol-towncrier.wasm
 #   ./build.sh lint     # Run go fix --diff and golangci-lint-v2
@@ -653,6 +654,17 @@ with zipfile.ZipFile('$zip_file', 'w', zipfile.ZIP_DEFLATED) as zf:
     fi
 }
 
+build_worker() {
+    fetch_linux_libs
+    echo "==> Building towncrier-worker (Linux headless remote processing server v${VERSION})..."
+    local norm_ver="${VERSION#v}"
+    CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+        go build -trimpath \
+        -ldflags="-s -w -X main.AppVersion=${norm_ver} -extldflags '-Wl,-rpath,\$ORIGIN'" \
+        -o "$BIN_DIR/towncrier-worker" ./cmd/towncrier-worker
+    echo "✓ Built $BIN_DIR/towncrier-worker"
+}
+
 run_proto() {
     echo "==> Generating Protobuf Go bindings..."
     if ! command -v protoc &>/dev/null; then
@@ -692,6 +704,9 @@ case "$TARGET" in
     linux)
         build_linux
         ;;
+    worker)
+        build_worker
+        ;;
     mac|osx)
         build_mac
         ;;
@@ -724,7 +739,7 @@ case "$TARGET" in
         ;;
     *)
         echo "Unknown target: $TARGET"
-        echo "Valid targets: all, win, linux, mac, wasm, lint, test, screenshots, proto, package, package-mac, fetch-dlls, clean"
+        echo "Valid targets: all, win, linux, worker, mac, wasm, lint, test, screenshots, proto, package, package-mac, fetch-dlls, clean"
         exit 1
         ;;
 esac

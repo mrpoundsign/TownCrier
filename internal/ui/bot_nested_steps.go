@@ -1213,13 +1213,13 @@ func (v *BotTabView) renderSubActionRows(
 
 				thenHdr := container.NewHBox(
 					NewBadgePill("Then", badgeEmerald),
-					container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ThenSubActions))), &subtleTextTheme{}),
+					container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ThenSubActions))), sharedSubtleTextTheme),
 					layout.NewSpacer(),
 					addThenBtn,
 				)
 				branchObjs := []fyne.CanvasObject{thenHdr}
 				if len(step.ThenSubActions) == 0 {
-					thenEmpty := container.NewThemeOverride(widget.NewLabel("  (no Then steps)"), &subtleTextTheme{})
+					thenEmpty := container.NewThemeOverride(widget.NewLabel("  (no Then steps)"), sharedSubtleTextTheme)
 					branchObjs = append(branchObjs, thenEmpty)
 					dragCtrl.registerEmptyBranch(thenPath, thenLabel, thenEmpty)
 				} else {
@@ -1231,7 +1231,7 @@ func (v *BotTabView) renderSubActionRows(
 				branchSep.SetMinSize(fyne.NewSize(1, 1))
 				elseHdr := container.NewHBox(
 					NewBadgePill("Else", badgeAmber),
-					container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ElseSubActions))), &subtleTextTheme{}),
+					container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ElseSubActions))), sharedSubtleTextTheme),
 					layout.NewSpacer(),
 					addElseBtn,
 				)
@@ -1240,7 +1240,7 @@ func (v *BotTabView) renderSubActionRows(
 					elseHdr,
 				)
 				if len(step.ElseSubActions) == 0 {
-					elseEmpty := container.NewThemeOverride(widget.NewLabel("  (no Else steps)"), &subtleTextTheme{})
+					elseEmpty := container.NewThemeOverride(widget.NewLabel("  (no Else steps)"), sharedSubtleTextTheme)
 					branchObjs = append(branchObjs, elseEmpty)
 					dragCtrl.registerEmptyBranch(elsePath, elseLabel, elseEmpty)
 				} else {
@@ -1309,7 +1309,7 @@ func buildCommentStepRow(step config.BotSubActionDef, leftLead, stepBtns fyne.Ca
 	bar.CornerRadius = 2
 
 	leadWithBar := container.NewHBox(leftLead, newPaddingBox(2, 2, 4, 2, bar))
-	styledLbl := container.NewThemeOverride(lbl, &compactSubtleTextTheme{})
+	styledLbl := container.NewThemeOverride(lbl, sharedCompactSubtleTextTheme)
 	inner := container.NewBorder(nil, nil, leadWithBar, newPaddingBox(8, 0, 0, 0, stepBtns), styledLbl)
 	return container.NewStack(bg, newPaddingBox(4, 2, 6, 2, inner))
 }
@@ -1443,11 +1443,11 @@ func (v *BotTabView) openCSharpStepViewerDialog(b config.BotAutomationConfig, sa
 		newPaddingBox(0, 6, 0, 2, widget.NewLabelWithStyle(codeLabelHeader, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})),
 	)
 	bottom := container.NewVBox(
-		container.NewThemeOverride(resultLbl, &subtleTextTheme{}),
+		container.NewThemeOverride(resultLbl, sharedSubtleTextTheme),
 		container.NewHBox(copyBtn, compileBtn, layout.NewSpacer()),
 	)
 
-	body := container.NewThemeOverride(newPaddingBox(6, 4, 6, 4, container.NewBorder(top, bottom, nil, nil, codeArea)), &compactActionsTheme{})
+	body := container.NewThemeOverride(newPaddingBox(6, 4, 6, 4, container.NewBorder(top, bottom, nil, nil, codeArea)), sharedCompactActionsTheme)
 	dlg := dialog.NewCustom("Inspect C# Step (Read-Only)", "Close", body, v.window)
 	dlg.Resize(fitBotDialogSize(v.window, 720, 540))
 	dlg.Show()

@@ -1613,7 +1613,7 @@ func showStaticActionTestResultsDialog(win fyne.Window, res *bot.ActionRunResult
 	}
 	contentBox := container.NewVBox(buildActionTestResultWidgets(res, nil)...)
 	runAgainBtn := widget.NewButtonWithIcon("Run Again", theme.MediaPlayIcon(), func() {})
-	footerLeft := container.NewHBox(container.NewThemeOverride(runAgainBtn, &skyButtonTheme{}))
+	footerLeft := container.NewHBox(container.NewThemeOverride(runAgainBtn, sharedSkyButtonTheme))
 
 	var dlg dialog.Dialog
 	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), func() {

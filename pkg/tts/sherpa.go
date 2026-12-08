@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -263,7 +264,14 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 			} else {
 				modelFile = int8Model
 			}
-			provider = "directml"
+			switch runtime.GOOS {
+			case "linux":
+				provider = "cuda"
+			case "darwin":
+				provider = "coreml"
+			default:
+				provider = "directml"
+			}
 		} else {
 			if _, err := os.Stat(int8Model); err == nil {
 				modelFile = int8Model
@@ -350,7 +358,7 @@ func (e *SherpaEngine) Family() string {
 	return e.family
 }
 
-// Provider returns the active execution provider ("directml" or "cpu").
+// Provider returns the active execution provider ("directml", "cuda", "coreml", or "cpu").
 func (e *SherpaEngine) Provider() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()

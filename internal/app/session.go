@@ -39,13 +39,17 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/platform/youtube"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/queue"
+	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
-const translationAPIKeySecretKey = "translation_api_key"
+const (
+	translationAPIKeySecretKey = "translation_api_key"
+	remoteAuthTokenSecretKey   = "remote_auth_token"
+)
 
 var (
 	ErrAlreadyStarted = errors.New("session already started")
@@ -173,6 +177,12 @@ type Session struct {
 	promptMu      sync.RWMutex
 	promptHandler func(ctx context.Context, title, prompt, defaultVal string) (string, bool)
 	botDataDir    string
+
+	remoteMu       sync.RWMutex
+	remoteClient   *remote.Client
+	remoteUnsub    func()
+	onRemoteStatus map[uint64]func(connected bool, info remote.InfoResponse, lastErr string)
+	remoteSubSeq   atomic.Uint64
 }
 
 // NewSession creates an application session initialized with configuration, secret store, and config store.
@@ -933,6 +943,7 @@ func (s *Session) Close() error {
 	if s.pluginMgr != nil {
 		_ = s.pluginMgr.Close()
 	}
+	s.SetRemoteClient(nil)
 	return nil
 }
 
@@ -1018,6 +1029,18 @@ func (s *Session) ChatScale() int {
 	return s.cfg.Logging.ChatScale
 }
 
+// RemoteConfig returns a shallow copy of the active RemoteConfig without cloning the full Config.
+func (s *Session) RemoteConfig() config.RemoteConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cfg == nil {
+		return config.DefaultConfig().Remote
+	}
+	rc := s.cfg.Remote
+	rc.TTSModels = slices.Clone(rc.TTSModels)
+	return rc
+}
+
 // Secrets returns the secret store.
 func (s *Session) Secrets() secrets.Store {
 	s.mu.RLock()
@@ -1073,6 +1096,7 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 		s.botEngine.SyncConfig()
 	}
 	s.syncOBSMuteSync(cfgSnap)
+	s.SyncRemoteState(cfgSnap)
 	return nil
 }
 
@@ -1344,7 +1368,27 @@ func (s *Session) buildTranslationChain(cfg *config.Config) []translate.Options 
 	}
 	tCfg := cfg.Translation
 	config.NormalizeTranslationProviders(&tCfg)
-	chain := make([]translate.Options, 0, len(tCfg.Providers))
+
+	var chain []translate.Options
+	if cfg.EffectiveRemoteTranslateEnabled() {
+		model := strings.TrimSpace(cfg.Remote.TranslateModel)
+		if model == "" {
+			model = config.DefaultOllamaModel
+		}
+		remoteOpt := translate.Options{
+			Provider:      translate.ProviderRemote,
+			TargetLang:    tCfg.TargetLang,
+			EndpointURL:   cfg.Remote.EndpointURL,
+			Model:         model,
+			APIKey:        s.RemoteAuthToken(),
+			IgnorePhrases: slices.Clone(tCfg.IgnorePhrases),
+		}
+		if !cfg.Remote.FallbackToLocal {
+			return []translate.Options{remoteOpt}
+		}
+		chain = append(chain, remoteOpt)
+	}
+
 	for _, entry := range tCfg.Providers {
 		if !entry.Enabled {
 			continue
@@ -1361,6 +1405,185 @@ func (s *Session) buildTranslationChain(cfg *config.Config) []translate.Options 
 		})
 	}
 	return chain
+}
+
+// RemoteAuthToken returns the stored remote processing Bearer token from OS Keyring,
+// falling back to Config.Remote.AuthToken if not stored in the keyring.
+func (s *Session) RemoteAuthToken() string {
+	s.mu.RLock()
+	sec := s.secrets
+	var fallback string
+	if s.cfg != nil {
+		fallback = strings.TrimSpace(s.cfg.Remote.AuthToken)
+	}
+	s.mu.RUnlock()
+
+	if sec != nil {
+		if val, err := sec.Get(remoteAuthTokenSecretKey); err == nil && strings.TrimSpace(val) != "" {
+			return strings.TrimSpace(val)
+		}
+	}
+	return fallback
+}
+
+// SetRemoteAuthToken persists the remote processing Bearer token in the OS Keyring (or deletes it when empty).
+func (s *Session) SetRemoteAuthToken(token string) error {
+	trimmed := strings.TrimSpace(token)
+	s.mu.RLock()
+	sec := s.secrets
+	s.mu.RUnlock()
+
+	if sec != nil {
+		if trimmed == "" {
+			_ = sec.Delete(remoteAuthTokenSecretKey)
+		} else if err := sec.Set(remoteAuthTokenSecretKey, trimmed); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetRemoteClient attaches (or replaces/clears) the active *remote.Client for this session,
+// closing the previous client if replaced.
+func (s *Session) SetRemoteClient(cli *remote.Client) {
+	s.remoteMu.Lock()
+	prevCli := s.remoteClient
+	prevUnsub := s.remoteUnsub
+	s.remoteClient = cli
+	s.remoteUnsub = nil
+	if cli != nil {
+		s.remoteUnsub = cli.SubscribeStatus(func(connected bool, info remote.InfoResponse, lastErr string) {
+			if connected && s.translator != nil {
+				s.translator.ResetProviderBackoff(translate.ProviderRemote)
+			}
+			s.notifyRemoteStatus(connected, info, lastErr)
+		})
+	}
+	s.remoteMu.Unlock()
+
+	if prevUnsub != nil {
+		prevUnsub()
+	}
+	if prevCli != nil && prevCli != cli {
+		_ = prevCli.Close()
+	}
+	if cli != nil {
+		conn, info, lastErr := cli.Status()
+		s.notifyRemoteStatus(conn, info, lastErr)
+	}
+}
+
+// RemoteClient returns the active *remote.Client attached to this session, if any.
+func (s *Session) RemoteClient() *remote.Client {
+	s.remoteMu.RLock()
+	defer s.remoteMu.RUnlock()
+	return s.remoteClient
+}
+
+// AddOnRemoteStatus subscribes to remote server connectivity and model-state updates.
+func (s *Session) AddOnRemoteStatus(fn func(connected bool, info remote.InfoResponse, lastErr string)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	id := s.remoteSubSeq.Add(1)
+	s.remoteMu.Lock()
+	if s.onRemoteStatus == nil {
+		s.onRemoteStatus = make(map[uint64]func(connected bool, info remote.InfoResponse, lastErr string))
+	}
+	s.onRemoteStatus[id] = fn
+	s.remoteMu.Unlock()
+
+	return func() {
+		s.remoteMu.Lock()
+		delete(s.onRemoteStatus, id)
+		s.remoteMu.Unlock()
+	}
+}
+
+func (s *Session) notifyRemoteStatus(connected bool, info remote.InfoResponse, lastErr string) {
+	s.remoteMu.RLock()
+	subs := make([]func(bool, remote.InfoResponse, string), 0, len(s.onRemoteStatus))
+	for _, fn := range s.onRemoteStatus {
+		subs = append(subs, fn)
+	}
+	s.remoteMu.RUnlock()
+	for _, fn := range subs {
+		fn(connected, info, lastErr)
+	}
+}
+
+// BuildEnsureRemoteModelsRequest constructs the full list of TTS, STT, Translate models, and
+// custom voice blends required by cfg so the remote server installs and keeps them ready.
+func (s *Session) BuildEnsureRemoteModelsRequest(cfg *config.Config) remote.EnsureModelsRequest {
+	if cfg == nil {
+		return remote.EnsureModelsRequest{}
+	}
+	var req remote.EnsureModelsRequest
+	if cfg.EffectiveRemoteTTSEnabled() {
+		allRequired := tts.CollectRequiredTTSModels(cfg)
+		remoteModels := cfg.EffectiveRemoteTTSModels(allRequired)
+		req.TTSModels = remoteModels
+		if len(remoteModels) > 0 {
+			for _, b := range cfg.TTS.CustomBlends {
+				fam := tts.CanonicalBlendFamily(b.Family)
+				if slices.Contains(remoteModels, fam) {
+					req.CustomBlends = append(req.CustomBlends, b)
+				}
+			}
+		}
+	}
+	if cfg.EffectiveRemoteSTTEnabled() {
+		fam := stt.NormalizeModelFamily(cfg.VoiceSubtitles.ModelFamily)
+		if fam != "" {
+			req.STTModels = []string{fam}
+		}
+	}
+	if cfg.EffectiveRemoteTranslateEnabled() {
+		m := strings.TrimSpace(cfg.Remote.TranslateModel)
+		if m == "" {
+			m = config.DefaultOllamaModel
+		}
+		req.TranslateModels = []string{m}
+	}
+	return req
+}
+
+// EnsureRemoteModels pushes the client's currently required models & custom blends to the remote worker.
+func (s *Session) EnsureRemoteModels(ctx context.Context) (remote.InfoResponse, error) {
+	cli := s.RemoteClient()
+	if cli == nil {
+		return remote.InfoResponse{}, errors.New("remote client is not configured")
+	}
+	req := s.BuildEnsureRemoteModelsRequest(s.Config())
+	return cli.EnsureModels(ctx, req)
+}
+
+// SyncRemoteState propagates updated fallback flags and desired models to active remote engines.
+func (s *Session) SyncRemoteState(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	if eng := s.Engine(); eng != nil {
+		if fe, ok := eng.(*tts.FailoverEngine); ok {
+			fe.SetFallbackToLocal(cfg.Remote.FallbackToLocal)
+			remoteModels := cfg.EffectiveRemoteTTSModels(tts.CollectRequiredTTSModels(cfg))
+			fe.SetRemoteFamilies(remoteModels)
+			fe.RemoteEngine().SetDesiredModels(remoteModels)
+		}
+	}
+	s.sttMu.Lock()
+	sttEng := s.sttEngine
+	s.sttMu.Unlock()
+	if fe, ok := sttEng.(*stt.FailoverEngine); ok {
+		fe.SetFallbackToLocal(cfg.Remote.FallbackToLocal)
+	}
+	if cli := s.RemoteClient(); cli != nil && cfg.EffectiveRemoteEnabled() && !testing.Testing() {
+		go func(r remote.EnsureModelsRequest) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _ = cli.EnsureModels(ctx, r)
+		}(s.BuildEnsureRemoteModelsRequest(cfg))
+	}
 }
 
 func (s *Session) buildSingleProviderOptions(cfg *config.Config, provider string) translate.Options {
@@ -1416,7 +1639,13 @@ func (s *Session) TestTranslationForProvider(ctx context.Context, provider strin
 		IgnorePhrases: cfg.Translation.IgnorePhrases,
 	})
 	start := time.Now()
-	tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	testTimeout := 5 * time.Second
+	if (strings.TrimSpace(provider) == "" && cfg.EffectiveRemoteTranslateEnabled()) ||
+		config.NormalizeTranslationProvider(provider) == config.TranslationProviderOllama ||
+		config.NormalizeTranslationProvider(provider) == config.TranslationProviderRemote {
+		testTimeout = 20 * time.Second
+	}
+	tCtx, cancel := context.WithTimeout(ctx, testTimeout)
 	defer cancel()
 
 	var chain []translate.Options
@@ -2886,10 +3115,30 @@ func (s *Session) ResolveUserAvatarURL(ctx context.Context, platform, channel, u
 
 // SnapshotState implements ws.Controller, returning the current StateSnapshot for WebSocket/HTTP clients.
 func (s *Session) SnapshotState() *controlv1.StateSnapshot {
-	cfg := s.Config()
-	if cfg == nil {
-		cfg = config.DefaultConfig()
+	s.mu.RLock()
+	var (
+		ttsEnabled     bool
+		outputMode     string
+		idleTimeoutSec int
+		cfgVol         float32
+		defaultVoice   string
+	)
+	if s.cfg != nil {
+		ttsEnabled = s.cfg.TTS.Enabled
+		outputMode = s.cfg.TTS.OutputMode
+		idleTimeoutSec = s.cfg.TTS.IdleTimeoutSeconds
+		cfgVol = s.cfg.Audio.Volume
+		defaultVoice = s.cfg.GlobalChatRules.DefaultVoice
+	} else {
+		def := config.DefaultConfig()
+		ttsEnabled = def.TTS.Enabled
+		outputMode = def.TTS.OutputMode
+		idleTimeoutSec = def.TTS.IdleTimeoutSeconds
+		cfgVol = def.Audio.Volume
+		defaultVoice = def.GlobalChatRules.DefaultVoice
 	}
+	s.mu.RUnlock()
+
 	idleDur := s.CurrentIdleDuration()
 	q := s.Queue()
 	var (
@@ -2906,17 +3155,17 @@ func (s *Session) SnapshotState() *controlv1.StateSnapshot {
 			curText = cur.Text
 		}
 	}
-	vol := cfg.Audio.Volume
+	vol := cfgVol
 	if p := s.Player(); p != nil {
 		vol = p.Volume()
 	}
-	timeoutSec := cfg.TTS.IdleTimeoutSeconds
+	timeoutSec := idleTimeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = config.DefaultIdleTimeoutSeconds
 	}
 	return &controlv1.StateSnapshot{
-		TtsEnabled:         cfg.TTS.Enabled,
-		OutputMode:         ws.ModeToProto(cfg.TTS.OutputMode),
+		TtsEnabled:         ttsEnabled,
+		OutputMode:         ws.ModeToProto(outputMode),
 		UserIdle:           s.IsUserIdle(),
 		IdleSeconds:        int64(idleDur.Seconds()),
 		IdleTimeoutSeconds: int32(timeoutSec),
@@ -2925,7 +3174,7 @@ func (s *Session) SnapshotState() *controlv1.StateSnapshot {
 		Panicked:           panicked,
 		QueueDepth:         int32(queueDepth),
 		Volume:             vol,
-		CurrentVoice:       cfg.GlobalChatRules.DefaultVoice,
+		CurrentVoice:       defaultVoice,
 		CurrentlySpeaking:  curText,
 	}
 }
@@ -4197,26 +4446,38 @@ func (s *Session) SendPlatformChat(ctx context.Context, platform, _ string, text
 
 // ListExternalActions implements ws.ActionProvider, enumerating enabled/configured Bot Actions and loaded Plugin Actions.
 func (s *Session) ListExternalActions() ws.ExternalActionCatalog {
-	cfg := s.Config()
+	s.mu.RLock()
+	var botActions []ws.ExternalBotAction
+	if s.cfg != nil && len(s.cfg.Bot.Actions) > 0 {
+		botActions = make([]ws.ExternalBotAction, 0, len(s.cfg.Bot.Actions))
+		for _, a := range s.cfg.Bot.Actions {
+			defVis := bot.DefaultBotActionVisual(a)
+			botActions = append(botActions, ws.ExternalBotAction{
+				ID:           a.ID,
+				Name:         a.Name,
+				Enabled:      a.Enabled,
+				QueueID:      a.QueueID,
+				DefaultTitle: defVis.Title,
+				DefaultColor: defVis.Color,
+				DefaultImage: defVis.Image,
+				HideTitle:    true,
+			})
+		}
+	} else {
+		botActions = make([]ws.ExternalBotAction, 0)
+	}
+	botEng := s.botEngine
+	plugMgr := s.pluginMgr
+	s.mu.RUnlock()
+
 	cat := ws.ExternalActionCatalog{
-		BotActions:    make([]ws.ExternalBotAction, 0, len(cfg.Bot.Actions)),
+		BotActions:    botActions,
 		PluginActions: make([]ws.ExternalPluginAction, 0),
 	}
-	for _, a := range cfg.Bot.Actions {
-		defVis := bot.DefaultBotActionVisual(a)
-		extBot := ws.ExternalBotAction{
-			ID:           a.ID,
-			Name:         a.Name,
-			Enabled:      a.Enabled,
-			QueueID:      a.QueueID,
-			DefaultTitle: defVis.Title,
-			DefaultColor: defVis.Color,
-			DefaultImage: defVis.Image,
-			HideTitle:    true,
-		}
-		if s.botEngine != nil {
-			if live, ok := s.botEngine.ActionVisual(a.ID); ok {
-				extBot.Visual = &ws.ExternalActionVisual{
+	if botEng != nil {
+		for i := range cat.BotActions {
+			if live, ok := botEng.ActionVisual(cat.BotActions[i].ID); ok {
+				cat.BotActions[i].Visual = &ws.ExternalActionVisual{
 					Title:           live.Title,
 					Subtitle:        live.Subtitle,
 					Color:           live.Color,
@@ -4229,10 +4490,9 @@ func (s *Session) ListExternalActions() ws.ExternalActionCatalog {
 				}
 			}
 		}
-		cat.BotActions = append(cat.BotActions, extBot)
 	}
-	if s.pluginMgr != nil {
-		for _, p := range s.pluginMgr.Plugins() {
+	if plugMgr != nil {
+		for _, p := range plugMgr.Plugins() {
 			if p.State != pluginhost.StatusRunning {
 				continue
 			}

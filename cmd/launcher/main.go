@@ -31,6 +31,9 @@ func main() {
 }
 
 func run() (int, error) {
+	if os.Getenv("FYNE_CACHE") == "" {
+		_ = os.Setenv("FYNE_CACHE", "15s")
+	}
 	return launcher.Run(launcher.Config{
 		AppID:          AppID,
 		AppVersion:     AppVersion,

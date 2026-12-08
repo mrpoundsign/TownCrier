@@ -62,6 +62,12 @@ func TestSettingsPluginsTabVisibilityAndTrustRefresh(t *testing.T) {
 	}`), 0o644))
 	require.NoError(t, sess.PluginManager().Start())
 
+	var reloadCalls atomic.Int32
+	unsubReload := sess.PluginManager().SubscribeStatusChange(func() {
+		reloadCalls.Add(1)
+	})
+	defer unsubReload()
+
 	view := NewSettingsView(w, cfg, nil, nil)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
@@ -74,6 +80,7 @@ func TestSettingsPluginsTabVisibilityAndTrustRefresh(t *testing.T) {
 		}
 	}()
 
+	require.Zero(t, reloadCalls.Load(), "PluginsTabView.Build must not trigger Manager.Reload()")
 	require.True(t, slices.Contains(view.subTabs.Items, view.pluginsTabItem), "expected Plugins sub-tab to always be visible")
 	require.NotNil(t, view.pluginsTab)
 	require.Len(t, view.pluginsTab.cardsBox.Objects, 1)

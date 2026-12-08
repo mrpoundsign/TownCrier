@@ -83,6 +83,7 @@ func ScrubSecrets(cfg *Config) *Config {
 	}
 	clean := cfg.Clone()
 	clean.WebSocket.AuthToken = ""
+	clean.Remote.AuthToken = ""
 	clean.Translation.APIKey = ""
 	for i := range clean.Translation.Providers {
 		clean.Translation.Providers[i].APIKey = ""

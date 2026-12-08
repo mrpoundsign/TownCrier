@@ -64,7 +64,7 @@ func newEventColorPickerGroup(win fyne.Window, isSyncing func() bool, getConfig 
 
 	hintLbl := widget.NewLabel("No platforms enabled yet — enable a platform on its tab to customize per-platform event colors (currently using Global defaults).")
 	hintLbl.Wrapping = fyne.TextWrapWord
-	g.platEvEmptyHint = container.NewThemeOverride(hintLbl, &mutedTextTheme{})
+	g.platEvEmptyHint = container.NewThemeOverride(hintLbl, sharedMutedTextTheme)
 
 	platObjs := make([]fyne.CanvasObject, 0, len(eventColorPlatformOrder)+1)
 	platObjs = append(platObjs, g.platEvEmptyHint)
@@ -112,7 +112,7 @@ func (g *eventColorPickerGroup) buildSectionContent() fyne.CanvasObject {
 	legendLbl.Wrapping = fyne.TextWrapWord
 	return NewSubgroupBox(container.NewVBox(
 		g.eventColorsByPlatform,
-		container.NewThemeOverride(legendLbl, &mutedTextTheme{}),
+		container.NewThemeOverride(legendLbl, sharedMutedTextTheme),
 		g.globalEvColorsBox,
 		g.platEvColorsBox,
 	))
@@ -406,7 +406,7 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 	globalHelp.Wrapping = fyne.TextWrapWord
 
 	e.globalBody = container.NewVBox(
-		container.NewBorder(nil, nil, nil, globalResetBtn, container.NewThemeOverride(globalHelp, &mutedTextTheme{})),
+		container.NewBorder(nil, nil, nil, globalResetBtn, container.NewThemeOverride(globalHelp, sharedMutedTextTheme)),
 		NewSubsectionHeader("Shared Colors & Backgrounds"),
 		globalColorsBox,
 		NewSubsectionHeader("Shared Typography & Shape"),
@@ -1803,7 +1803,7 @@ func (e *pluginOverlayStyleEditor) buildWidgetFormObjects(w ws.PluginOverlayWidg
 	if desc := strings.TrimSpace(w.Description); desc != "" {
 		descLbl := widget.NewLabel(desc)
 		descLbl.Wrapping = fyne.TextWrapWord
-		objs = append(objs, container.NewThemeOverride(descLbl, &mutedTextTheme{}))
+		objs = append(objs, container.NewThemeOverride(descLbl, sharedMutedTextTheme))
 	}
 
 	currentSection := ""
@@ -1948,7 +1948,7 @@ func (e *pluginOverlayStyleEditor) buildWidgetFormObjects(w ws.PluginOverlayWidg
 			}
 			infoLbl := widget.NewLabel(infoStr)
 			infoLbl.Wrapping = fyne.TextWrapWord
-			sectionRows = append(sectionRows, NewFormRow(210, label+":", container.NewThemeOverride(infoLbl, &mutedTextTheme{})))
+			sectionRows = append(sectionRows, NewFormRow(210, label+":", container.NewThemeOverride(infoLbl, sharedMutedTextTheme)))
 
 		default:
 			ent := NewScrollPassEntry()
@@ -1968,7 +1968,7 @@ func (e *pluginOverlayStyleEditor) buildWidgetFormObjects(w ws.PluginOverlayWidg
 		if help := strings.TrimSpace(field.Help); help != "" {
 			hLbl := widget.NewLabel(help)
 			hLbl.Wrapping = fyne.TextWrapWord
-			sectionRows = append(sectionRows, container.NewThemeOverride(hLbl, &mutedTextTheme{}))
+			sectionRows = append(sectionRows, container.NewThemeOverride(hLbl, sharedMutedTextTheme))
 		}
 	}
 	flushSection()

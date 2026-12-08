@@ -248,7 +248,7 @@ func (v *TikTokTabView) buildConnectionCard(pCfg config.PlatformConfig) *Section
 		v.enableCheck,
 		container.NewBorder(nil, nil, widget.NewLabel("TikTok Username or Live URL:"), nil, v.usernameEntry),
 		newStatusIndicatorRow(v.statusDot, v.statusBadge),
-		container.NewThemeOverride(hintLabel, &mutedTextTheme{}),
+		container.NewThemeOverride(hintLabel, sharedMutedTextTheme),
 	)
 
 	return NewSectionCard("TikTok Live Connection", "Auto-detects live WebCast streams and reads chat, gifts & follows", cardContent)
@@ -333,7 +333,7 @@ func (v *TikTokTabView) buildOutboundChatCard(pCfg config.PlatformConfig) *Secti
 		v.tikfinityEnableCheck,
 		statusRow,
 		testRow,
-		container.NewThemeOverride(hintLabel, &mutedTextTheme{}),
+		container.NewThemeOverride(hintLabel, sharedMutedTextTheme),
 	)
 	return NewSectionCard("Outbound Chat (TikFinity Bridge)", "Sends Bot SendChat messages to TikTok LIVE via TikFinity's Streamer.bot connection", cardContent)
 }

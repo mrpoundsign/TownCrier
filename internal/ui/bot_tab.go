@@ -226,14 +226,14 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 	v.obsStatusDot = newStatusDotIcon(resStatusDotSlate)
 	v.obsStatusLbl = widget.NewLabelWithStyle("OBS Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
-	v.queuesTabItem = container.NewTabItemWithIcon("Queues & Variables", theme.StorageIcon(), container.NewThemeOverride(v.buildQueuesAndVarsTab(), &compactActionsTheme{}))
+	v.queuesTabItem = container.NewTabItemWithIcon("Queues & Variables", theme.StorageIcon(), container.NewThemeOverride(v.buildQueuesAndVarsTab(), sharedCompactActionsTheme))
 	subTabs := container.NewAppTabs(
-		container.NewTabItemWithIcon("Commands & Voice", theme.MailReplyAllIcon(), container.NewThemeOverride(v.buildCommandsAndVoiceTab(), &compactActionsTheme{})),
-		container.NewTabItemWithIcon("Actions & Sub-Actions", theme.MediaPlayIcon(), container.NewThemeOverride(v.buildActionsTab(), &compactActionsTheme{})),
-		container.NewTabItemWithIcon("Triggers & Timers", theme.HistoryIcon(), container.NewThemeOverride(v.buildTriggersAndTimersTab(), &compactActionsTheme{})),
+		container.NewTabItemWithIcon("Commands & Voice", theme.MailReplyAllIcon(), container.NewThemeOverride(v.buildCommandsAndVoiceTab(), sharedCompactActionsTheme)),
+		container.NewTabItemWithIcon("Actions & Sub-Actions", theme.MediaPlayIcon(), container.NewThemeOverride(v.buildActionsTab(), sharedCompactActionsTheme)),
+		container.NewTabItemWithIcon("Triggers & Timers", theme.HistoryIcon(), container.NewThemeOverride(v.buildTriggersAndTimersTab(), sharedCompactActionsTheme)),
 		v.queuesTabItem,
-		container.NewTabItemWithIcon("OBS Studio", theme.ComputerIcon(), container.NewThemeOverride(v.buildOBSTab(), &compactActionsTheme{})),
-		container.NewTabItemWithIcon("Streamer.bot", theme.SettingsIcon(), container.NewThemeOverride(v.buildStreamerBotTab(), &compactActionsTheme{})),
+		container.NewTabItemWithIcon("OBS Studio", theme.ComputerIcon(), container.NewThemeOverride(v.buildOBSTab(), sharedCompactActionsTheme)),
+		container.NewTabItemWithIcon("Streamer.bot", theme.SettingsIcon(), container.NewThemeOverride(v.buildStreamerBotTab(), sharedCompactActionsTheme)),
 	)
 	subTabs.OnSelected = func(item *container.TabItem) {
 		active := item == v.queuesTabItem
@@ -976,7 +976,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			NewSubgroupBox(v.voiceTranscriptScroll),
 			NewSubsectionHeader("Interactive Phrase Tester"),
 			testerRow,
-			container.NewThemeOverride(v.voiceTestResultLbl, &subtleTextTheme{}),
+			container.NewThemeOverride(v.voiceTestResultLbl, sharedSubtleTextTheme),
 		),
 	)
 
@@ -1194,7 +1194,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			if c.ConsumeTTS {
 				leftMeta = append(leftMeta, NewBadgePill("Suppresses TTS", badgeAmber))
 			}
-			top := container.NewHBox(append(leftMeta, layout.NewSpacer(), enabledChk, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
+			top := container.NewHBox(append(leftMeta, layout.NewSpacer(), enabledChk, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
 			subTxt := canvas.NewText(strings.Join(details, " • "), colorSlateMuted)
 			subTxt.TextSize = 13
 			rows = append(rows, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, subTxt))))
@@ -1322,10 +1322,10 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			if t.ConsumeTTS {
 				left = append(left, NewBadgePill("Suppresses TTS", badgeAmber))
 			}
-			top := container.NewHBox(append(left, layout.NewSpacer(), enabledChk, testBtn, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
+			top := container.NewHBox(append(left, layout.NewSpacer(), enabledChk, testBtn, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
 			sub := widget.NewLabel(subText)
 			sub.Wrapping = fyne.TextWrapWord
-			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, &subtleTextTheme{}))))
+			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, sharedSubtleTextTheme))))
 		}
 		v.triggersBox.Objects = rows
 		v.triggersBox.Refresh()
@@ -1679,7 +1679,7 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 		NewBadgePill(fmt.Sprintf("%d %s", len(a.SubActions), stepUnit), badgeSlate),
 		layout.NewSpacer(),
 		enabledChk,
-		newPaddingBox(4, 0, 0, 0, container.NewThemeOverride(testBtn, &skyButtonTheme{})),
+		newPaddingBox(4, 0, 0, 0, container.NewThemeOverride(testBtn, sharedSkyButtonTheme)),
 		addSubBtn,
 		editActBtn,
 		newPaddingBox(4, 0, 0, 0, delActBtn),
@@ -1697,7 +1697,7 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 		}
 		varLbl := widget.NewLabel("Action Vars: " + strings.Join(varBadges, ", "))
 		varLbl.Wrapping = fyne.TextWrapWord
-		detailItems = append(detailItems, container.NewThemeOverride(varLbl, &subtleTextTheme{}))
+		detailItems = append(detailItems, container.NewThemeOverride(varLbl, sharedSubtleTextTheme))
 	}
 	detailItems = append(detailItems, subRows...)
 	detailsBox := newPaddingBox(6, 4, 0, 2, NewSubgroupBox(container.NewVBox(detailItems...)))
@@ -1873,7 +1873,7 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 		emptyLbl := widget.NewLabel("Expand a category on the left and select an action to inspect or edit its sub-action steps.")
 		emptyLbl.Wrapping = fyne.TextWrapWord
 		v.actionsBox.Objects = []fyne.CanvasObject{
-			newPaddingBox(12, 16, 12, 16, container.NewThemeOverride(emptyLbl, &mutedTextTheme{})),
+			newPaddingBox(12, 16, 12, 16, container.NewThemeOverride(emptyLbl, sharedMutedTextTheme)),
 		}
 	}
 	v.actionsBox.Refresh()
@@ -3878,7 +3878,7 @@ func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
 	pacingBar := container.NewHBox(
 		widget.NewLabel("Min Gap Between Timers (sec):"),
 		container.NewGridWrap(fyne.NewSize(80, gapSize.Height), v.timerMinGapEntry),
-		container.NewThemeOverride(widget.NewLabel("Spaces eligible timers fairly (0 = off; never delays !commands)"), &subtleTextTheme{}),
+		container.NewThemeOverride(widget.NewLabel("Spaces eligible timers fairly (0 = off; never delays !commands)"), sharedSubtleTextTheme),
 	)
 
 	timersCard := NewSectionCard(
@@ -4009,10 +4009,10 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 			if t.LiveOnly {
 				tLeft = append(tLeft, NewBadgePill("Live Only", badgeEmerald))
 			}
-			top := container.NewHBox(append(tLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
+			top := container.NewHBox(append(tLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
 			sub := widget.NewLabel(timerSub)
 			sub.Wrapping = fyne.TextWrapWord
-			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, &subtleTextTheme{}))))
+			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, sharedSubtleTextTheme))))
 		}
 		v.timersBox.Objects = rows
 		v.timersBox.Refresh()
@@ -4142,7 +4142,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 			if item.Enabled && !vdOn {
 				topLeft = append(topLeft, NewBadgePill("Paused", badgeAmber))
 			}
-			top := container.NewHBox(append(topLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
+			top := container.NewHBox(append(topLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
 
 			metaText := fmt.Sprintf("Action: %s  •  Cooldown: %ds", v.actionName(b, item.ActionID), item.CooldownSec)
 			subTxt := canvas.NewText(metaText, colorSlateMuted)
@@ -4787,7 +4787,7 @@ func (v *BotTabView) refreshQueuesAndVarsLocked(b config.BotAutomationConfig) {
 				}
 			}
 			if len(rows) == 0 {
-				rows = append(rows, NewRowCard(container.NewThemeOverride(widget.NewLabel("No group members stored yet."), &mutedTextTheme{})))
+				rows = append(rows, NewRowCard(container.NewThemeOverride(widget.NewLabel("No group members stored yet."), sharedMutedTextTheme)))
 			}
 			v.groupsBox.Objects = rows
 		}
@@ -4918,7 +4918,7 @@ func (v *BotTabView) buildOBSTab() fyne.CanvasObject {
 		container.NewVBox(
 			NewAccentRowCard(container.NewVBox(
 				newStatusIndicatorRow(v.obsStatusDot, v.obsStatusLbl),
-				container.NewThemeOverride(v.obsInventoryLbl, &subtleTextTheme{}),
+				container.NewThemeOverride(v.obsInventoryLbl, sharedSubtleTextTheme),
 			), badgeEmerald),
 			container.NewGridWithColumns(2, v.obsEnabledCheck, v.obsAutoReconnChk),
 			NewSubsectionHeader("Connection Credentials"),
@@ -4931,11 +4931,11 @@ func (v *BotTabView) buildOBSTab() fyne.CanvasObject {
 		"Sub-actions and state queries exposed via obs-websocket v5",
 		NewSubgroupBox(container.NewVBox(
 			NewCompactRowCard(container.NewBorder(nil, nil, NewBadgePill("Scenes & Transitions", badgeSky), nil,
-				container.NewThemeOverride(widget.NewLabel("Switch program scenes, trigger Studio Mode transitions, and read active scene state."), &subtleTextTheme{}))),
+				container.NewThemeOverride(widget.NewLabel("Switch program scenes, trigger Studio Mode transitions, and read active scene state."), sharedSubtleTextTheme))),
 			NewCompactRowCard(container.NewBorder(nil, nil, NewBadgePill("Sources & Filters", badgeEmerald), nil,
-				container.NewThemeOverride(widget.NewLabel("Show/hide sources, toggle filters, and zoom or reset scene item transforms smoothly."), &subtleTextTheme{}))),
+				container.NewThemeOverride(widget.NewLabel("Show/hide sources, toggle filters, and zoom or reset scene item transforms smoothly."), sharedSubtleTextTheme))),
 			NewCompactRowCard(container.NewBorder(nil, nil, NewBadgePill("Audio & Recording", badgeSlate), nil,
-				container.NewThemeOverride(widget.NewLabel("Mute/unmute OBS audio inputs, save replay buffers, and manage stream/record state."), &subtleTextTheme{}))),
+				container.NewThemeOverride(widget.NewLabel("Mute/unmute OBS audio inputs, save replay buffers, and manage stream/record state."), sharedSubtleTextTheme))),
 		)),
 	)
 

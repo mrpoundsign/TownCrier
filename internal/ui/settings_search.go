@@ -869,6 +869,8 @@ func (v *SettingsView) panelForSettingsTab(item *container.TabItem) *sectionedPa
 		return v.generalPanel
 	case v.logsTabItem:
 		return v.logsPanel
+	case v.remoteTabItem:
+		return v.remotePanel
 	case v.audioDevicesTabItem:
 		return v.audioDevicesPanel
 	case v.ttsTabItem:

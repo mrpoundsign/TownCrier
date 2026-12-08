@@ -93,7 +93,7 @@ func (c *SectionCard) CreateRenderer() fyne.WidgetRenderer {
 
 	subLabel := widget.NewLabel(c.Subtitle)
 	subLabel.Wrapping = fyne.TextWrapWord
-	subWrap := container.NewThemeOverride(subLabel, &mutedTextTheme{})
+	subWrap := container.NewThemeOverride(subLabel, sharedMutedTextTheme)
 
 	r := &sectionCardRenderer{
 		card:       c,
@@ -804,14 +804,14 @@ func NewCalloutBanner(text string, tone badgeTone) fyne.CanvasObject {
 	lbl := widget.NewLabel(text)
 	lbl.Wrapping = fyne.TextWrapWord
 
-	body := container.NewBorder(nil, nil, container.NewHBox(bar, container.NewCenter(ico)), nil, container.NewThemeOverride(lbl, &subtleTextTheme{}))
+	body := container.NewBorder(nil, nil, container.NewHBox(bar, container.NewCenter(ico)), nil, container.NewThemeOverride(lbl, sharedSubtleTextTheme))
 	return container.NewStack(bg, newPaddingBox(10, 8, 12, 8, body))
 }
 
 // NewFormRow aligns a fixed-width label column with a right-hand control so form fields share one vertical axis.
 func NewFormRow(labelWidth float32, label string, control fyne.CanvasObject) fyne.CanvasObject {
 	lbl := widget.NewLabel(label)
-	left := container.New(&fixedWidthLayout{width: labelWidth}, container.NewThemeOverride(lbl, &subtleTextTheme{}))
+	left := container.New(&fixedWidthLayout{width: labelWidth}, container.NewThemeOverride(lbl, sharedSubtleTextTheme))
 	return container.NewBorder(nil, nil, left, nil, control)
 }
 

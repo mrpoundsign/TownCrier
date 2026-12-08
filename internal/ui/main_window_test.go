@@ -2,6 +2,7 @@ package ui
 
 import (
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/kick"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
+	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
 
@@ -156,15 +158,15 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 		}
 	}()
 
-	// Settings sub-tabs initially have 11 items: General, Audio & Devices, Text-to-Speech, Rules & Safety, OBS & Overlays, Logs & Backups, Plugins, Twitch, YouTube, TikTok, Kick
-	if len(mw.settingsTab.subTabs.Items) != 11 {
-		t.Fatalf("expected 11 settings sub-tabs initially, got %d", len(mw.settingsTab.subTabs.Items))
+	// Settings sub-tabs initially have 12 items: General, Audio & Devices, Text-to-Speech, Rules & Safety, OBS & Overlays, Logs & Backups, Remote Processing, Plugins, Twitch, YouTube, TikTok, Kick
+	if len(mw.settingsTab.subTabs.Items) != 12 {
+		t.Fatalf("expected 12 settings sub-tabs initially, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 
 	// Disable YouTube in Settings
 	mw.settingsTab.youtubeCheck.SetChecked(false)
-	if len(mw.settingsTab.subTabs.Items) != 10 {
-		t.Fatalf("expected 10 settings sub-tabs after disabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 11 {
+		t.Fatalf("expected 11 settings sub-tabs after disabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if mw.youtubeStatusDot.Visible() {
 		t.Error("expected youtubeStatusDot to be hidden when YouTube service is disabled")
@@ -175,8 +177,8 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 
 	// Re-enable YouTube in Settings
 	mw.settingsTab.youtubeCheck.SetChecked(true)
-	if len(mw.settingsTab.subTabs.Items) != 11 {
-		t.Fatalf("expected 11 settings sub-tabs after re-enabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 12 {
+		t.Fatalf("expected 12 settings sub-tabs after re-enabling YouTube, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if !mw.youtubeStatusDot.Visible() {
 		t.Error("expected youtubeStatusDot to be visible when YouTube service is enabled")
@@ -187,8 +189,8 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 
 	// Disable TikTok in Settings
 	mw.settingsTab.tiktokCheck.SetChecked(false)
-	if len(mw.settingsTab.subTabs.Items) != 10 {
-		t.Fatalf("expected 10 settings sub-tabs after disabling TikTok, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 11 {
+		t.Fatalf("expected 11 settings sub-tabs after disabling TikTok, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if mw.tiktokStatusDot.Visible() {
 		t.Error("expected tiktokStatusDot to be hidden when TikTok service is disabled")
@@ -196,8 +198,8 @@ func TestMainWindowServiceVisibilityToggle(t *testing.T) {
 
 	// Disable Kick in Settings
 	mw.settingsTab.kickCheck.SetChecked(false)
-	if len(mw.settingsTab.subTabs.Items) != 9 {
-		t.Fatalf("expected 9 settings sub-tabs after disabling Kick, got %d", len(mw.settingsTab.subTabs.Items))
+	if len(mw.settingsTab.subTabs.Items) != 10 {
+		t.Fatalf("expected 10 settings sub-tabs after disabling Kick, got %d", len(mw.settingsTab.subTabs.Items))
 	}
 	if mw.kickStatusDot.Visible() {
 		t.Error("expected kickStatusDot to be hidden when Kick service is disabled")
@@ -721,5 +723,65 @@ func TestApplyPostShowWindowState_ForegroundOrder(t *testing.T) {
 	(&MainWindow{}).ApplyPostShowWindowState()
 	if len(calls) != 0 {
 		t.Fatalf("expected nil receiver/window to be no-ops, got %v", calls)
+	}
+}
+
+func TestMainWindowRemoteStatusPill(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+
+	cfg := config.DefaultConfig()
+	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = session.Close() }()
+
+	mw := NewMainWindow(appObj, session)
+	defer func() {
+		if mw.hotkeyMgr != nil {
+			mw.hotkeyMgr.Close()
+		}
+		mw.Window.Close()
+	}()
+
+	// 1. Disabled -> pill hidden.
+	mw.refreshRemoteStatusPill()
+	if mw.remotePillBox.Visible() {
+		t.Fatal("expected remote status pill hidden when remote offload is disabled")
+	}
+
+	// 2. Enable Remote Config -> offline fallback shows Amber pill with "Local Fallback".
+	_ = session.UpdateConfig(func(c *config.Config) {
+		c.Remote.Enabled = true
+		c.Remote.EndpointURL = "http://192.168.86.125:8770"
+		c.Remote.FallbackToLocal = true
+	})
+	mw.syncRemoteStatusPill(false, remote.InfoResponse{}, "dial tcp: timeout")
+	if !mw.remotePillBox.Visible() {
+		t.Fatal("expected remote status pill visible when remote is enabled")
+	}
+	if mw.remotePillDot.Resource != resStatusDotAmber || !strings.Contains(mw.remotePillBtn.Text, "Local Fallback") {
+		t.Fatalf("expected Amber Local Fallback pill, got text=%q", mw.remotePillBtn.Text)
+	}
+
+	// 3. Downloading model -> Amber pill showing progress %.
+	mw.syncRemoteStatusPill(true, remote.InfoResponse{
+		State: remote.StateLoading,
+		Models: map[string]remote.ModelState{
+			"tts:kokoro": {Kind: remote.ModelKindTTS, ID: "kokoro", DisplayName: "Kokoro-82M", Status: remote.ModelStatusDownloading, ProgressPct: 62},
+		},
+	}, "")
+	if mw.remotePillDot.Resource != resStatusDotAmber || !strings.Contains(mw.remotePillBtn.Text, "Downloading Kokoro-82M (62%)") {
+		t.Fatalf("expected Downloading Kokoro-82M (62%%), got %q", mw.remotePillBtn.Text)
+	}
+
+	// 4. Connected Ready with RTX 2070 SUPER -> Green pill with GPU name + VRAM.
+	mw.syncRemoteStatusPill(true, remote.InfoResponse{
+		State: remote.StateReady,
+		GPU:   &remote.GPUInfo{Name: "NVIDIA GeForce RTX 2070 SUPER", VRAMUsedMB: 1536, VRAMTotalMB: 8192},
+		Models: map[string]remote.ModelState{
+			"tts:kokoro": {Kind: remote.ModelKindTTS, ID: "kokoro", DisplayName: "Kokoro-82M", Status: remote.ModelStatusReady, ProgressPct: 100},
+		},
+	}, "")
+	if mw.remotePillDot.Resource != resStatusDotGreen || !strings.Contains(mw.remotePillBtn.Text, "RTX 2070 SUPER") {
+		t.Fatalf("expected Green RTX 2070 SUPER pill, got %q", mw.remotePillBtn.Text)
 	}
 }

@@ -549,7 +549,7 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *Section
 		connOAuthRow,
 		v.botScopeRow,
 		botAcctRow,
-		container.NewThemeOverride(v.hintLabel, &mutedTextTheme{}),
+		container.NewThemeOverride(v.hintLabel, sharedMutedTextTheme),
 	)
 
 	return NewSectionCard("Twitch Connection", "Auto-detects live broadcasts and reads chat & stream events", cardContent)
@@ -731,7 +731,7 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionC
 
 	allChatHintLbl := widget.NewLabel("Reading all chat messages — uncheck above to restrict to prefix or paid events.")
 	allChatHintLbl.Wrapping = fyne.TextWrapWord
-	v.allChatHintWrap = indentLeft(22, container.NewThemeOverride(allChatHintLbl, &mutedTextTheme{}))
+	v.allChatHintWrap = indentLeft(22, container.NewThemeOverride(allChatHintLbl, sharedMutedTextTheme))
 	if rr.AllChat {
 		v.allChatHintWrap.Show()
 	} else {
@@ -831,7 +831,7 @@ func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionC
 	v.roleBoxesWrap = indentLeft(22, roleBoxes)
 	roleHintLbl := widget.NewLabel("Check Role Gated above to restrict TTS to selected chatter roles.")
 	roleHintLbl.Wrapping = fyne.TextWrapWord
-	v.roleHintWrap = indentLeft(22, container.NewThemeOverride(roleHintLbl, &mutedTextTheme{}))
+	v.roleHintWrap = indentLeft(22, container.NewThemeOverride(roleHintLbl, sharedMutedTextTheme))
 	syncRoleBoxesVisibility(rr.RoleGated)
 
 	v.paidOnlyCheck = widget.NewCheck("Paid Only (Cheers, Subs & Redemptions)", func(b bool) {
@@ -941,7 +941,7 @@ func (v *TwitchTabView) buildTwitchSettingsCard(pCfg config.PlatformConfig) *Sec
 	v.modCmdsCheck.SetChecked(pCfg.ModCommandsEnabled)
 
 	cardContent := container.NewVBox(
-		container.NewThemeOverride(v.rewardOAuthHint, &mutedTextTheme{}),
+		container.NewThemeOverride(v.rewardOAuthHint, sharedMutedTextTheme),
 		rewardRow,
 		v.modCmdsCheck,
 	)
@@ -959,7 +959,7 @@ func (v *TwitchTabView) buildNotificationsCard(pCfg config.PlatformConfig) *Sect
 
 	v.followOAuthHint = widget.NewLabel("Subscriptions, Resubs, Gift Subs, Cheers, and Raids work via public IRC. Follow and Channel Point alerts require Twitch OAuth.")
 	v.followOAuthHint.Wrapping = fyne.TextWrapWord
-	notifsList.Add(container.NewThemeOverride(v.followOAuthHint, &mutedTextTheme{}))
+	notifsList.Add(container.NewThemeOverride(v.followOAuthHint, sharedMutedTextTheme))
 
 	events := []struct {
 		key          string

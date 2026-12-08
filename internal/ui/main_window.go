@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/youtube"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+	"github.com/mrpoundsign/TownCrier/pkg/remote"
 )
 
 // Tab index constants for the top-level main window views.
@@ -82,6 +84,7 @@ type MainWindow struct {
 	pluginTabsOrder    []string
 	activePluginViewID string
 	pluginStatusUnsub  func()
+	remoteStatusUnsub  func()
 
 	dashboardObj fyne.CanvasObject
 	botObj       fyne.CanvasObject
@@ -121,6 +124,9 @@ type MainWindow struct {
 	reauthBtn          *widget.Button
 	reauthDismissed    bool
 	pendingRelease     *updater.ReleaseInfo
+	remotePillBox      *fyne.Container
+	remotePillDot      *canvas.Image
+	remotePillBtn      *widget.Button
 	panicBtn           *widget.Button
 	hotkeyMgr          *GlobalHotkeyManager
 	activeShortcut     *desktop.CustomShortcut
@@ -206,6 +212,26 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 	mw.syncTTSState(session.Config().TTS.Enabled)
 	mw.syncLoggingState(session.Config().Logging.Enabled)
 	mw.syncBotState(session.Config().Bot.Enabled)
+	mw.remoteStatusUnsub = session.AddOnRemoteStatus(func(connected bool, info remote.InfoResponse, lastErr string) {
+		rc := session.RemoteConfig()
+		if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
+			return
+		}
+		fyne.Do(func() {
+			mw.syncRemoteStatusPill(connected, info, lastErr)
+			switch {
+			case !connected && rc.FallbackToLocal:
+				mw.SetStatus("Remote worker offline — using installed local fallback.")
+			case !connected:
+				mw.SetStatus("Remote worker offline.")
+			case info.State == remote.StateUpdating:
+				mw.SetStatus("Remote worker is updating models...")
+			case info.State == remote.StateReady:
+				mw.SetStatus("Remote worker ready (" + rc.EndpointURL + ").")
+			}
+		})
+	})
+	mw.refreshRemoteStatusPill()
 	log.Println("[MainWindow] Setting window content...")
 
 	uiRenderMu.Lock()
@@ -283,6 +309,10 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		if mw.pluginStatusUnsub != nil {
 			mw.pluginStatusUnsub()
 			mw.pluginStatusUnsub = nil
+		}
+		if mw.remoteStatusUnsub != nil {
+			mw.remoteStatusUnsub()
+			mw.remoteStatusUnsub = nil
 		}
 		mw.closeAllPluginTabs()
 		if mw.dashboardTab != nil {
@@ -473,9 +503,19 @@ func (mw *MainWindow) initStatusBar() {
 		})
 	}
 
+	mw.remotePillDot = newStatusDotIcon(resStatusDotSlate)
+	mw.remotePillBtn = widget.NewButton("LAN: Connecting...", mw.openRemoteProcessingSettings)
+	mw.remotePillBtn.Importance = widget.LowImportance
+	mw.remotePillBox = container.NewHBox(
+		newPaddingBox(2, 0, 2, 0, container.NewCenter(mw.remotePillDot)),
+		mw.remotePillBtn,
+	)
+	mw.remotePillBox.Hide()
+
 	statusDot := newStatusDotIcon(resStatusDotGreen)
 	statusLeft := container.NewBorder(nil, nil, newPaddingBox(2, 0, 4, 0, container.NewCenter(statusDot)), nil, mw.statusLabel)
-	statusRow := container.NewBorder(nil, nil, nil, mw.panicBtn, statusLeft)
+	rightControls := container.NewHBox(mw.remotePillBox, mw.panicBtn)
+	statusRow := container.NewBorder(nil, nil, nil, rightControls, statusLeft)
 	mw.statusBar = container.NewStack(
 		canvas.NewRectangle(colorFooterSurface),
 		container.NewVBox(
@@ -492,6 +532,130 @@ func (mw *MainWindow) SetStatus(msg string) {
 			mw.statusLabel.SetText(msg)
 		}
 	})
+}
+
+func (mw *MainWindow) openRemoteProcessingSettings() {
+	mw.SelectTab(TabIndexSettings)
+	if mw.settingsTab != nil {
+		mw.settingsTab.OpenRemoteProcessingTab()
+	}
+}
+
+func (mw *MainWindow) refreshRemoteStatusPill() {
+	if mw.remotePillBox == nil || mw.Session == nil {
+		return
+	}
+	rc := mw.Session.RemoteConfig()
+	if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
+		if !mw.remotePillBox.Hidden {
+			mw.remotePillBox.Hide()
+		}
+		return
+	}
+	cli := mw.Session.RemoteClient()
+	if cli == nil {
+		mw.syncRemoteStatusPill(false, remote.InfoResponse{}, "connecting")
+		return
+	}
+	conn, info, lastErr := cli.Status()
+	mw.syncRemoteStatusPill(conn, info, lastErr)
+}
+
+func (mw *MainWindow) syncRemoteStatusPill(connected bool, info remote.InfoResponse, lastErr string) {
+	if mw.remotePillBox == nil || mw.remotePillBtn == nil || mw.Session == nil {
+		return
+	}
+	rc := mw.Session.RemoteConfig()
+	if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
+		if !mw.remotePillBox.Hidden {
+			mw.remotePillBox.Hide()
+		}
+		return
+	}
+
+	var (
+		dotRes fyne.Resource
+		label  string
+	)
+
+	if !connected {
+		switch {
+		case strings.Contains(strings.ToLower(lastErr), "unauthorized"):
+			dotRes = resStatusDotRed
+			label = "LAN: Auth Failed"
+		case strings.EqualFold(strings.TrimSpace(lastErr), "connecting"):
+			dotRes = resStatusDotAmber
+			label = "LAN: Connecting..."
+		case rc.FallbackToLocal:
+			dotRes = resStatusDotAmber
+			label = "LAN: Offline (Local Fallback)"
+		default:
+			dotRes = resStatusDotRed
+			label = "LAN: Offline"
+		}
+	} else {
+		dotRes, label = formatConnectedRemotePill(info)
+	}
+
+	if mw.remotePillDot != nil && dotRes != nil && mw.remotePillDot.Resource != dotRes {
+		mw.remotePillDot.Resource = dotRes
+		mw.remotePillDot.Refresh()
+	}
+	if mw.remotePillBtn.Text != label {
+		mw.remotePillBtn.SetText(label)
+	}
+	if mw.remotePillBox.Hidden {
+		mw.remotePillBox.Show()
+	}
+}
+
+func formatConnectedRemotePill(info remote.InfoResponse) (fyne.Resource, string) {
+	keys := make([]string, 0, len(info.Models))
+	for k := range info.Models {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var firstErr *remote.ModelState
+	for _, k := range keys {
+		m := info.Models[k]
+		name := firstNonEmpty(m.DisplayName, m.ID)
+		switch m.Status {
+		case remote.ModelStatusDownloading:
+			return resStatusDotAmber, fmt.Sprintf("LAN: Downloading %s (%d%%)", name, m.ProgressPct)
+		case remote.ModelStatusUpdating:
+			return resStatusDotAmber, fmt.Sprintf("LAN: Updating %s (%d%%)", name, m.ProgressPct)
+		case remote.ModelStatusLoading, remote.ModelStatusQueued:
+			return resStatusDotAmber, fmt.Sprintf("LAN: Loading %s...", name)
+		case remote.ModelStatusError:
+			if firstErr == nil {
+				cp := m
+				firstErr = &cp
+			}
+		}
+	}
+	if firstErr != nil {
+		return resStatusDotRed, fmt.Sprintf("LAN: %s Error", firstNonEmpty(firstErr.DisplayName, firstErr.ID))
+	}
+	if info.State == remote.StateUpdating {
+		return resStatusDotAmber, "LAN: Updating models..."
+	}
+	if info.State == remote.StateLoading {
+		return resStatusDotAmber, "LAN: Loading models..."
+	}
+	if info.GPU != nil && strings.TrimSpace(info.GPU.Name) != "" {
+		shortGPU := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(info.GPU.Name), "NVIDIA GeForce "))
+		if info.GPU.VRAMTotalMB > 0 {
+			return resStatusDotGreen, fmt.Sprintf(
+				"LAN: %s (%.1f/%.1f GB)",
+				shortGPU,
+				float64(info.GPU.VRAMUsedMB)/1024.0,
+				float64(info.GPU.VRAMTotalMB)/1024.0,
+			)
+		}
+		return resStatusDotGreen, "LAN: " + shortGPU
+	}
+	return resStatusDotGreen, "LAN: Ready"
 }
 
 func (mw *MainWindow) showTooltipForObject(obj fyne.CanvasObject, tip string, hovered bool) {
@@ -703,6 +867,9 @@ func (mw *MainWindow) initViews() {
 		if mw.dashboardTab != nil {
 			mw.dashboardTab.SyncLiveLogPreset()
 		}
+	})
+	mw.settingsTab.SetRemoteChangedHandler(func() {
+		fyne.Do(mw.refreshRemoteStatusPill)
 	})
 	mw.settingsTab.SetModelsChangedHandler(func() {
 		if mw.settingsTab != nil {

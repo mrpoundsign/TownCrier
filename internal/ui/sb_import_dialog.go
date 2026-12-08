@@ -207,7 +207,7 @@ func (d *SBImportDialog) build() {
 	d.errorBox = container.NewVBox()
 	d.errorBox.Hide()
 
-	sourceBar := container.NewHBox(browseBtn, layout.NewSpacer(), clearBtn, container.NewThemeOverride(previewBtn, &skyButtonTheme{}))
+	sourceBar := container.NewHBox(browseBtn, layout.NewSpacer(), clearBtn, container.NewThemeOverride(previewBtn, sharedSkyButtonTheme))
 	sourceSection := container.NewVBox(
 		d.sourceLbl,
 		sourceBar,

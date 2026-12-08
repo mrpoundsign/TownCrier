@@ -471,7 +471,7 @@ func (v *DashboardView) buildControlsCard() *SectionCard {
 	)
 
 	card := NewSectionCard("Queue & Playback Controls", "Manage live TTS output mode and speech queue", cardContent)
-	card.SetHeaderRight(container.NewThemeOverride(v.queueDepthLabel, &subtleTextTheme{}))
+	card.SetHeaderRight(container.NewThemeOverride(v.queueDepthLabel, sharedSubtleTextTheme))
 	return card
 }
 

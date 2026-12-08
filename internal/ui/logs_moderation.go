@@ -845,7 +845,7 @@ func (v *LogsView) openUserModerationModal(e eventlog.Entry) dialog.Dialog {
 	}
 	var banCtrl fyne.CanvasObject = banBtn
 	if canMod {
-		banCtrl = container.NewThemeOverride(banBtn, &dangerButtonTheme{})
+		banCtrl = container.NewThemeOverride(banBtn, sharedDangerButtonTheme)
 	}
 
 	refreshTTSFooter()

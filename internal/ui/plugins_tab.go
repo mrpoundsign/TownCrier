@@ -79,7 +79,9 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 		}
 		v.Refresh()
 	})
+	v.initializing = true
 	v.enabledCheck.SetChecked(cfg.Plugins.Enabled)
+	v.initializing = false
 
 	v.reloadBtn = widget.NewButtonWithIcon("Reload All", theme.ViewRefreshIcon(), func() {
 		if v.session == nil || v.session.PluginManager() == nil {
@@ -156,14 +158,14 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 				l := widget.NewLabel("Runs inside an isolated wazero sandbox with explicit host capability grants (plugins/wasm/).")
 				l.Wrapping = fyne.TextWrapWord
 				return l
-			}(), &subtleTextTheme{}),
+			}(), sharedSubtleTextTheme),
 		)),
 		NewRowCard(container.NewBorder(nil, nil, NewBadgePill("Native Subprocess", badgeAmber), nil,
 			container.NewThemeOverride(func() *widget.Label {
 				l := widget.NewLabel("Requires manual fingerprint approval or a verified curated installation before auto-launch (plugins/native/).")
 				l.Wrapping = fyne.TextWrapWord
 				return l
-			}(), &subtleTextTheme{}),
+			}(), sharedSubtleTextTheme),
 		)),
 	))
 	v.runtimeToggle = widget.NewButtonWithIcon("Show Security Details", theme.MenuExpandIcon(), func() {

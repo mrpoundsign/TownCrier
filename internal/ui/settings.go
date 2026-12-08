@@ -303,6 +303,7 @@ type SettingsView struct {
 	poundControlWasmDir                  string
 	poundControlSrcWasm                  string
 	onOverlayChanged                     func()
+	onRemoteChanged                      func()
 	generalBox                           *fyne.Container
 	obsBox                               *fyne.Container
 	ttsBox                               *fyne.Container
@@ -326,7 +327,10 @@ type SettingsView struct {
 	translationIgnorePreviewLbl          *widget.Label
 	translationIgnoreRefresh             func()
 	translationRoutingSelect             *widget.Select
+	translationChainDesc                 *widget.Label
 	translationNodesBox                  *fyne.Container
+	translationRemoteBadgeBg             *canvas.Rectangle
+	translationRemoteBadgeLbl            *canvas.Text
 	translationNodeHoverLbl              *widget.Label
 	translationRefreshNodes              func()
 	translationSelectedNode              string
@@ -444,6 +448,35 @@ type SettingsView struct {
 	translationEnabled                   bool
 	voiceDetectionEnabled                bool
 	voiceSubtitlesEnabled                bool
+
+	remoteTabItem                        *container.TabItem
+	remotePanel                          *sectionedPanel
+	remoteEnableCheck                    *widget.Check
+	remoteEndpointEntry                  *widget.Entry
+	remoteTokenEntry                     *widget.Entry
+	remoteOffloadTTSCheck                *widget.Check
+	remoteTTSModelChecks                 map[string]*widget.Check
+	remoteTTSModelsBox                   fyne.CanvasObject
+	remoteTTSPresetGPUOnlyBtn            *widget.Button
+	remoteTTSPresetAllBtn                *widget.Button
+	remoteOffloadSTTCheck                *widget.Check
+	remoteOffloadTranslateCheck          *widget.Check
+	remoteTranslateModelEntry            *widget.Entry
+	remoteFallbackCheck                  *widget.Check
+	remoteServerStatusDot                *canvas.Image
+	remoteServerStatusLbl                *widget.Label
+	remoteIdleInfoLbl                    *widget.Label
+	remoteModelsListBox                  *fyne.Container
+	remoteCheckUpdatesBtn                *widget.Button
+	remoteApplyUpdatesBtn                *widget.Button
+	remoteSyncModelsBtn                  *widget.Button
+	remoteStatusUnsub                    func()
+	remoteLastToken                      string
+	remoteModelsSig                      string
+	remoteModeBanners                    map[string]*remoteModeBanner
+	remoteUIMu                           sync.Mutex
+	remoteClosed                         atomic.Bool
+	remoteReloadWG                       sync.WaitGroup
 
 	// Voice Detection & Subtitles controls (internal/ui/voice_subtitles_tab.go)
 	vsMicDeviceSelect       *widget.Select
@@ -737,6 +770,22 @@ func (v *SettingsView) SetModelsChangedHandler(fn func()) {
 	v.onModelsChanged = fn
 }
 
+// SetRemoteChangedHandler registers a callback invoked when remote worker configuration changes.
+func (v *SettingsView) SetRemoteChangedHandler(fn func()) {
+	v.onRemoteChanged = fn
+}
+
+// OpenRemoteProcessingTab switches Settings to the Remote Processing sub-tab (Server & Model State section).
+func (v *SettingsView) OpenRemoteProcessingTab() {
+	if v.subTabs != nil && v.remoteTabItem != nil {
+		v.SyncPlatformTabVisibility()
+		v.subTabs.Select(v.remoteTabItem)
+	}
+	if v.remotePanel != nil {
+		v.remotePanel.ScrollTo(2)
+	}
+}
+
 // SetBackupAppliedHandler registers a callback invoked when a backup or schema snapshot is applied.
 func (v *SettingsView) SetBackupAppliedHandler(fn func(newCfg *config.Config, dbRestored bool)) {
 	v.onBackupApplied = fn
@@ -836,6 +885,9 @@ func (v *SettingsView) SyncPlatformTabVisibility() {
 	}
 	if v.logsTabItem != nil {
 		items = append(items, v.logsTabItem)
+	}
+	if v.remoteTabItem != nil {
+		items = append(items, v.remoteTabItem)
 	}
 	if v.pluginsTabItem != nil {
 		items = append(items, v.pluginsTabItem)
@@ -1118,6 +1170,12 @@ func (v *SettingsView) closePluginSubTabs() {
 		v.pluginSubUnsub()
 		v.pluginSubUnsub = nil
 	}
+	v.remoteClosed.Store(true)
+	if v.remoteStatusUnsub != nil {
+		v.remoteStatusUnsub()
+		v.remoteStatusUnsub = nil
+	}
+	v.remoteReloadWG.Wait()
 	for _, ps := range v.pluginSubTabs {
 		if ps.host != nil {
 			ps.host.Close()
@@ -1661,6 +1719,7 @@ func (v *SettingsView) SyncFromConfig() {
 		uiRenderMu.Lock()
 		locked = true
 	}
+	v.syncRemoteControlsFromConfig()
 	v.RefreshGeneralSummary()
 }
 
@@ -1766,7 +1825,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	})
 
 	v.ttsPanel = newPagedSectionPanel([]panelSection{
-		{Label: "Voice & Output Mode", Target: container.NewVBox(v.globalVoiceCard, newPaddingBox(0, 4, 0, 0, v.ttsOutputModeCard))},
+		{Label: "Voice & Output Mode", Target: container.NewVBox(v.buildRemoteModeBanner("tts"), v.globalVoiceCard, newPaddingBox(0, 4, 0, 0, v.ttsOutputModeCard))},
 		{Label: "Mic Gate", Target: v.micGateCard},
 		{Label: "Performance & Impact", Target: ttsHardwareCard},
 		{Label: "Model Packs & Tuning", Target: ttsPacksCard},
@@ -1809,6 +1868,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	v.speechRecTabItem = container.NewTabItemWithIcon("Speech Recognition", resTabSpeechRec, v.buildSpeechRecognitionTab())
 	v.voiceSubtitlesTabItem = container.NewTabItemWithIcon("Subtitles", resTabVoiceSubtitles, v.buildVoiceSubtitlesTab())
 	v.rulesTabItem = container.NewTabItemWithIcon("Rules & Safety", resTabRulesSafety, rulesTabContent)
+	v.remoteTabItem = container.NewTabItemWithIcon("Remote Processing", theme.ComputerIcon(), v.buildRemoteProcessingTab())
 	v.logsTabItem = container.NewTabItemWithIcon("Logs & Backups", resTabLogStorage, logsTabContent)
 
 	v.soundsAlertsCard = v.buildSoundsAlertsCard()
@@ -2413,13 +2473,13 @@ func (v *SettingsView) buildTTSOutputModeCard() *SectionCard {
 		NewSubsectionHeader("Output Behavior"),
 		NewSubgroupBox(container.NewVBox(
 			modeRow,
-			container.NewThemeOverride(descLabel, &mutedTextTheme{}),
+			container.NewThemeOverride(descLabel, sharedMutedTextTheme),
 		)),
 		NewSubsectionHeader("Audio Routing & Chime"),
 		NewSubgroupBox(container.NewVBox(
-			NewFormRow(136, "Output Device:", container.NewBorder(nil, nil, nil, changeOutputBtn, container.NewThemeOverride(v.ttsOutputDeviceLbl, &mutedTextTheme{}))),
-			NewFormRow(136, "Mic Gate:", container.NewBorder(nil, nil, nil, openMicGateBtn, container.NewThemeOverride(v.ttsMicGateSummaryLbl, &mutedTextTheme{}))),
-			NewFormRow(136, "Offline Chime:", container.NewBorder(nil, nil, nil, editOfflineChimeBtn, container.NewThemeOverride(v.ttsOfflineChimeLbl, &mutedTextTheme{}))),
+			NewFormRow(136, "Output Device:", container.NewBorder(nil, nil, nil, changeOutputBtn, container.NewThemeOverride(v.ttsOutputDeviceLbl, sharedMutedTextTheme))),
+			NewFormRow(136, "Mic Gate:", container.NewBorder(nil, nil, nil, openMicGateBtn, container.NewThemeOverride(v.ttsMicGateSummaryLbl, sharedMutedTextTheme))),
+			NewFormRow(136, "Offline Chime:", container.NewBorder(nil, nil, nil, editOfflineChimeBtn, container.NewThemeOverride(v.ttsOfflineChimeLbl, sharedMutedTextTheme))),
 		)),
 	)
 
@@ -3672,7 +3732,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 				),
 			),
 			container.NewHBox(widget.NewLabel("URL:"), v.wsUnifiedLink),
-			container.NewThemeOverride(unifiedInfo, &mutedTextTheme{}),
+			container.NewThemeOverride(unifiedInfo, sharedMutedTextTheme),
 		), badgeSky),
 	)
 
@@ -3689,7 +3749,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	v.wsTTSOverlayLink = widget.NewHyperlink("", nil)
 	v.wsTTSOverlaySection = container.NewVBox(
 		container.NewHBox(widget.NewLabel("URL:"), v.wsTTSOverlayLink),
-		container.NewThemeOverride(ttsOverlayInfo, &mutedTextTheme{}),
+		container.NewThemeOverride(ttsOverlayInfo, sharedMutedTextTheme),
 	)
 	v.wsTTSOverlayGroup = container.NewVBox()
 
@@ -3736,7 +3796,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	v.wsChatOverlayLink = widget.NewHyperlink("", nil)
 	v.wsChatOverlaySection = container.NewVBox(
 		container.NewHBox(widget.NewLabel("URL:"), v.wsChatOverlayLink),
-		container.NewThemeOverride(chatOverlayInfo, &mutedTextTheme{}),
+		container.NewThemeOverride(chatOverlayInfo, sharedMutedTextTheme),
 	)
 	v.wsChatOverlayGroup = container.NewVBox()
 
@@ -3780,7 +3840,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	v.wsSubtitlesOverlayLink = widget.NewHyperlink("", nil)
 	v.wsSubtitlesOverlaySection = container.NewVBox(
 		container.NewHBox(widget.NewLabel("URL:"), v.wsSubtitlesOverlayLink),
-		container.NewThemeOverride(subtitlesOverlayInfo, &mutedTextTheme{}),
+		container.NewThemeOverride(subtitlesOverlayInfo, sharedMutedTextTheme),
 	)
 	v.wsSubtitlesOverlayGroup = container.NewVBox()
 
@@ -4074,7 +4134,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	lanWarnLbl := widget.NewLabel("⚠ Listening on LAN without an Auth Token — consider setting a token so other devices on your network cannot trigger TTS or bot actions.")
 	lanWarnLbl.Wrapping = fyne.TextWrapWord
 	v.wsLANAuthWarnRow = container.NewVBox(
-		container.NewThemeOverride(lanWarnLbl, &mutedTextTheme{}),
+		container.NewThemeOverride(lanWarnLbl, sharedMutedTextTheme),
 	)
 	v.wsLANAuthWarnRow.Hide()
 
@@ -4310,7 +4370,7 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	designerInfo.Wrapping = fyne.TextWrapWord
 	v.wsOverlayDesignerSection = container.NewVBox(
 		container.NewBorder(nil, nil, widget.NewLabel("URL:"), v.wsOpenDesignerBtn, v.wsOverlayDesignerLink),
-		container.NewThemeOverride(designerInfo, &mutedTextTheme{}),
+		container.NewThemeOverride(designerInfo, sharedMutedTextTheme),
 	)
 
 	const (
@@ -4761,7 +4821,7 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 			NewSubgroupBox(container.NewVBox(
 				NewFormRow(146, "Voice Threshold:", container.NewBorder(nil, nil, nil, v.micThresholdLabel, v.micThresholdSlider)),
 				NewFormRow(146, "Release Hold Delay:", container.NewBorder(nil, nil, nil, v.micReleaseLabel, v.micReleaseSlider)),
-				NewFormRow(146, "Gate Status:", container.NewThemeOverride(v.micGateStatusLabel, &mutedTextTheme{})),
+				NewFormRow(146, "Gate Status:", container.NewThemeOverride(v.micGateStatusLabel, sharedMutedTextTheme)),
 			)),
 		),
 	)
@@ -4793,11 +4853,11 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 			NewSubgroupBox(container.NewVBox(
 				deviceRow,
 				NewFormRow(136, "Active Consumers:", outputConsumers),
-				NewFormRow(136, "Master Volume:", container.NewThemeOverride(masterVolLbl, &mutedTextTheme{})),
+				NewFormRow(136, "Master Volume:", container.NewThemeOverride(masterVolLbl, sharedMutedTextTheme)),
 			)),
 			extraHeader,
 			NewSubgroupBox(container.NewVBox(
-				container.NewThemeOverride(extraNote, &mutedTextTheme{}),
+				container.NewThemeOverride(extraNote, sharedMutedTextTheme),
 				v.extraOutputsBox,
 			)),
 		),
@@ -4813,7 +4873,7 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 	micGateNote := widget.NewLabel("Voice Threshold and Release Hold Delay are configured under Audio & Devices → Input and shared with plugins.")
 	micGateNote.Wrapping = fyne.TextWrapWord
 
-	micSourceRow := NewFormRow(146, "Shared Microphone:", container.NewBorder(nil, nil, nil, changeMicBtn, container.NewThemeOverride(v.micGateSourceLbl, &mutedTextTheme{})))
+	micSourceRow := NewFormRow(146, "Shared Microphone:", container.NewBorder(nil, nil, nil, changeMicBtn, container.NewThemeOverride(v.micGateSourceLbl, sharedMutedTextTheme)))
 	micModeRow := NewFormRow(146, "Mic VAD Gate Mode:", v.micGateModeSelect)
 	micDuckRow := NewFormRow(146, "Ducked TTS Volume:", container.NewBorder(nil, nil, nil, v.micDuckLabel, v.micDuckSlider))
 	micMeterRow := NewFormRow(146, "Live Level:", v.micLevelBar)
@@ -4826,7 +4886,7 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 			micModeRow,
 			micDuckRow,
 			micMeterRow,
-			container.NewThemeOverride(micGateNote, &mutedTextTheme{}),
+			container.NewThemeOverride(micGateNote, sharedMutedTextTheme),
 		)),
 	)
 
@@ -4845,7 +4905,7 @@ func (v *SettingsView) buildSoundsAlertsCard() *SectionCard {
 			NewSubgroupBox(container.NewVBox(
 				v.playAlertCheck,
 				NewFormRow(136, "Sound File:", container.NewBorder(nil, nil, nil, container.NewHBox(v.alertBrowseBtn, v.alertClearBtn, v.alertTestBtn), v.alertSoundEntry)),
-				container.NewThemeOverride(alertHintLbl, &mutedTextTheme{}),
+				container.NewThemeOverride(alertHintLbl, sharedMutedTextTheme),
 			)),
 		)
 	}
@@ -4858,7 +4918,7 @@ func (v *SettingsView) buildSoundsAlertsCard() *SectionCard {
 			NewSubsectionHeader("Wake Phrase Activation Beep"),
 			NewSubgroupBox(container.NewVBox(
 				container.NewBorder(nil, nil, nil, v.vdWakeTestBtn, v.vdWakeSoundCheck),
-				container.NewThemeOverride(wakeDesc, &mutedTextTheme{}),
+				container.NewThemeOverride(wakeDesc, sharedMutedTextTheme),
 			)),
 		)
 	}
@@ -4873,7 +4933,7 @@ func (v *SettingsView) buildSoundsAlertsCard() *SectionCard {
 			NewSubgroupBox(container.NewVBox(
 				v.translationChimeCheck,
 				NewFormRow(136, "Sound File:", container.NewBorder(nil, nil, nil, chimeBtns, v.translationChimeEntry)),
-				container.NewThemeOverride(transDesc, &mutedTextTheme{}),
+				container.NewThemeOverride(transDesc, sharedMutedTextTheme),
 			)),
 		)
 	}
@@ -4886,7 +4946,7 @@ func (v *SettingsView) buildSoundsAlertsCard() *SectionCard {
 			NewSubsectionHeader("Ignored-Mention Alert Sound"),
 			NewSubgroupBox(container.NewVBox(
 				v.rulesPlayAlertIgnoredMentionCheck,
-				container.NewThemeOverride(mentionDesc, &mutedTextTheme{}),
+				container.NewThemeOverride(mentionDesc, sharedMutedTextTheme),
 			)),
 		)
 	}
@@ -5252,7 +5312,7 @@ func (v *SettingsView) refreshExtraOutputs() {
 		empty := widget.NewLabel("No extra outputs configured. Add one to route reminders or sounds privately (e.g. headphones only).")
 		empty.Wrapping = fyne.TextWrapWord
 		v.extraOutputsBox.Objects = []fyne.CanvasObject{
-			container.NewThemeOverride(empty, &mutedTextTheme{}),
+			container.NewThemeOverride(empty, sharedMutedTextTheme),
 		}
 		v.extraOutputsBox.Refresh()
 		return
@@ -5302,11 +5362,11 @@ func (v *SettingsView) refreshExtraOutputs() {
 			v.setStatus("Removed audio output: " + outCopy.Name)
 		})
 
-		btns := container.NewHBox(testBtn, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))
+		btns := container.NewHBox(testBtn, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))
 		row := NewRowCard(container.NewBorder(
 			nil, nil, nil,
 			container.NewCenter(btns),
-			container.NewVBox(titleLbl, container.NewThemeOverride(subLbl, &mutedTextTheme{})),
+			container.NewVBox(titleLbl, container.NewThemeOverride(subLbl, sharedMutedTextTheme)),
 		))
 		rows = append(rows, row)
 	}
@@ -5488,7 +5548,7 @@ func (v *SettingsView) buildBackupCards() (*SectionCard, *SectionCard) {
 	)
 
 	cardContent := container.NewVBox(
-		newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(descLbl, &subtleTextTheme{})),
+		newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(descLbl, sharedSubtleTextTheme)),
 		bundleStrip,
 		widget.NewSeparator(),
 		btnRow,
@@ -5512,11 +5572,11 @@ func (v *SettingsView) buildBackupCards() (*SectionCard, *SectionCard) {
 
 	safetyContent := container.NewVBox(
 		NewSubsectionHeader("Automatic Schema Snapshots"),
-		NewSubgroupBox(container.NewBorder(nil, nil, NewBadgePill("Active", badgeEmerald), inspectSnapBtn, container.NewThemeOverride(snapDescLbl, &mutedTextTheme{}))),
+		NewSubgroupBox(container.NewBorder(nil, nil, NewBadgePill("Active", badgeEmerald), inspectSnapBtn, container.NewThemeOverride(snapDescLbl, sharedMutedTextTheme))),
 		NewSubsectionHeader("Local Storage & Credential Isolation"),
 		NewSubgroupBox(container.NewVBox(
-			NewFormRow(175, "Local Profiles & DB:", container.NewThemeOverride(configInfoLbl, &mutedTextTheme{})),
-			NewFormRow(175, "OAuth & API Keys:", container.NewThemeOverride(oauthInfoLbl, &mutedTextTheme{})),
+			NewFormRow(175, "Local Profiles & DB:", container.NewThemeOverride(configInfoLbl, sharedMutedTextTheme)),
+			NewFormRow(175, "OAuth & API Keys:", container.NewThemeOverride(oauthInfoLbl, sharedMutedTextTheme)),
 		)),
 		NewCalloutBanner("Export a portable .zip backup before migrating to a new streaming PC to carry over all custom voices, viewer overrides, and Event Logs.", badgeSky),
 	)
@@ -5574,7 +5634,7 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 			nil,
 			container.NewHBox(tradeoffBar, container.NewCenter(widget.NewIcon(theme.InfoIcon()))),
 			nil,
-			container.NewThemeOverride(tradeoffLabel, &subtleTextTheme{}),
+			container.NewThemeOverride(tradeoffLabel, sharedSubtleTextTheme),
 		)),
 	)
 
@@ -5684,7 +5744,7 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		return NewCompactRowCard(container.NewVBox(
 			container.NewBorder(nil, nil, titleLbl, rightHeader),
 			detail,
-			container.NewThemeOverride(breakdown, &subtleTextTheme{}),
+			container.NewThemeOverride(breakdown, sharedSubtleTextTheme),
 			bar,
 		))
 	}
@@ -6096,7 +6156,7 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		checkHeader := container.NewBorder(nil, nil, colorDot, badgeSlot, chk)
 		bodyItems := []fyne.CanvasObject{
 			checkHeader,
-			indentLeft(22, container.NewThemeOverride(summaryLbl, &mutedTextTheme{})),
+			indentLeft(22, container.NewThemeOverride(summaryLbl, sharedMutedTextTheme)),
 		}
 		if famSpec.ID == tts.ModelKokoro {
 			bodyItems = append(bodyItems, indentLeft(22, gpuCheck))
@@ -6263,11 +6323,11 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 	openPacksBtn.Importance = widget.LowImportance
 
 	hwContent := container.NewVBox(
-		container.NewThemeOverride(v.modelStatus, &subtleTextTheme{}),
+		container.NewThemeOverride(v.modelStatus, sharedSubtleTextTheme),
 		NewSubsectionHeader("Performance Preset"),
 		NewRowCard(container.NewVBox(
 			presetRow,
-			container.NewBorder(nil, nil, nil, container.NewCenter(openPacksBtn), container.NewThemeOverride(presetDescLabel, &mutedTextTheme{})),
+			container.NewBorder(nil, nil, nil, container.NewCenter(openPacksBtn), container.NewThemeOverride(presetDescLabel, sharedMutedTextTheme)),
 		)),
 		metersBox,
 	)
@@ -6365,6 +6425,13 @@ func (v *SettingsView) rollbackTTSConfig(prevModels []string, prevPreset string,
 }
 
 func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
+	curCfg := v.currentConfig()
+	if curCfg.EffectiveRemoteEnabled() && len(curCfg.EffectiveRemoteTTSModels(tts.CollectRequiredTTSModels(curCfg))) > 0 &&
+		v.session != nil && v.session.RemoteClient() != nil {
+		v.reloadRemoteTTSEngine(curCfg, onDoneUI)
+		return
+	}
+
 	// Skip background model downloads/reloads in headless unit tests where base modelDir is not populated
 	if !tts.IsAnyModelFamilyInstalled(v.modelDir) {
 		return
@@ -7373,13 +7440,13 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 		v.openAudioDevicesTab(2)
 	})
 	editMentionSoundBtn.Importance = widget.LowImportance
-	mentionSoundRow := NewFormRow(156, "Ignored-Mention Sound:", container.NewBorder(nil, nil, nil, editMentionSoundBtn, container.NewThemeOverride(v.rulesMentionSoundSummaryLbl, &mutedTextTheme{})))
+	mentionSoundRow := NewFormRow(156, "Ignored-Mention Sound:", container.NewBorder(nil, nil, nil, editMentionSoundBtn, container.NewThemeOverride(v.rulesMentionSoundSummaryLbl, sharedMutedTextTheme)))
 
 	mentionSubBox := indentLeft(250, container.NewVBox(
 		allowBroadcasterCheck,
 		mentionSoundRow,
 	))
-	mentionHintWrap := indentLeft(250, container.NewThemeOverride(mentionHintLbl, &mutedTextTheme{}))
+	mentionHintWrap := indentLeft(250, container.NewThemeOverride(mentionHintLbl, sharedMutedTextTheme))
 	v.rulesMentionSubBox = mentionSubBox
 	v.rulesMentionHintWrap = mentionHintWrap
 
@@ -7870,6 +7937,8 @@ func FormatTranslationProviderOption(provider string) string {
 		return "LibreTranslate (Local / Self-Hosted)"
 	case config.TranslationProviderOllama:
 		return "Local LLM (Ollama / OpenAI API)"
+	case config.TranslationProviderRemote:
+		return "Remote Processing (LAN / Cloud)"
 	default:
 		return "MyMemory Translated API (Free — Zero Setup, 5k–50k chars/day)"
 	}
@@ -7991,6 +8060,8 @@ func TranslationProviderShortName(provider string) string {
 		return "LibreTranslate"
 	case config.TranslationProviderOllama:
 		return "Local LLM (Ollama / OpenAI)"
+	case config.TranslationProviderRemote:
+		return "Remote Processing (LAN / Cloud)"
 	default:
 		return "MyMemory Translated API (Free)"
 	}
@@ -8507,7 +8578,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 	})
 	v.translationClearCacheBtn.Importance = widget.MediumImportance
 	v.translationRefreshCacheStats()
-	cacheRow := makeFieldRow("Sentence Cache (Spam Protection):", container.NewBorder(nil, nil, nil, container.NewThemeOverride(v.translationClearCacheBtn, &dangerButtonTheme{}), v.translationCacheStatsLbl))
+	cacheRow := makeFieldRow("Sentence Cache (Spam Protection):", container.NewBorder(nil, nil, nil, container.NewThemeOverride(v.translationClearCacheBtn, sharedDangerButtonTheme), v.translationCacheStatsLbl))
 
 	ignoreDesc := widget.NewLabelWithStyle(
 		"Phrases matching this list are never translated (case-insensitive, punctuation-insensitive, and stretched-letter tolerant so \"hiii nanaaa\" matches \"hi nana\"). Use parentheses for array expansion: (hi, hello) nana or (, hi, hey) nana.",
@@ -8530,7 +8601,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 		v.translationIgnoreListBox.Objects = nil
 		if len(phrases) == 0 {
 			emptyLbl := widget.NewLabelWithStyle("No ignored phrases configured.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
-			v.translationIgnoreListBox.Add(container.NewThemeOverride(emptyLbl, &mutedTextTheme{}))
+			v.translationIgnoreListBox.Add(container.NewThemeOverride(emptyLbl, sharedMutedTextTheme))
 		} else {
 			for _, pat := range phrases {
 				pattern := pat
@@ -8553,7 +8624,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 				var trailing fyne.CanvasObject = delBtn
 				if len(expanded) > 1 {
 					countLbl := widget.NewLabel(fmt.Sprintf("(%d phrases)", len(expanded)))
-					trailing = container.NewHBox(container.NewThemeOverride(countLbl, &mutedTextTheme{}), delBtn)
+					trailing = container.NewHBox(container.NewThemeOverride(countLbl, sharedMutedTextTheme), delBtn)
 				}
 				row := container.NewBorder(nil, nil, widget.NewLabel("• "+pattern), trailing)
 				v.translationIgnoreListBox.Add(row)
@@ -8628,11 +8699,11 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 			detectDesc,
 			makeFieldRow("Chat Target Language:", v.translationTargetSelect),
 			makeFieldRow("Detection Sensitivity:", v.translationConfSelect),
-			makeFieldRow("Translation Chime:", container.NewBorder(nil, nil, nil, editTransChimeBtn, container.NewThemeOverride(v.translationChimeSummaryLbl, &mutedTextTheme{}))),
+			makeFieldRow("Translation Chime:", container.NewBorder(nil, nil, nil, editTransChimeBtn, container.NewThemeOverride(v.translationChimeSummaryLbl, sharedMutedTextTheme))),
 			NewSubsectionHeader("Ignored Phrases (Never Translate)"),
-			container.NewThemeOverride(ignoreDesc, &mutedTextTheme{}),
+			container.NewThemeOverride(ignoreDesc, sharedMutedTextTheme),
 			ignoreAddRow,
-			container.NewThemeOverride(v.translationIgnorePreviewLbl, &mutedTextTheme{}),
+			container.NewThemeOverride(v.translationIgnorePreviewLbl, sharedMutedTextTheme),
 			v.translationIgnoreListBox,
 		),
 	)
@@ -8728,6 +8799,9 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 	})
 	v.translationRoutingSelect.SetSelected(FormatTranslationRoutingOption(cfg.Translation.RoutingMode))
 
+	v.translationChainDesc = widget.NewLabel("")
+	v.translationChainDesc.Wrapping = fyne.TextWrapWord
+
 	v.translationNodesBox = container.NewVBox()
 	defaultHoverMsg := ""
 	v.translationNodeHoverLbl = widget.NewLabel(defaultHoverMsg)
@@ -8771,6 +8845,100 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 		}
 		now := time.Now()
 		v.translationNodesBox.Objects = nil
+
+		remoteActive := cur.EffectiveRemoteTranslateEnabled()
+		if v.translationChainDesc != nil {
+			switch {
+			case remoteActive && cur.Remote.FallbackToLocal:
+				v.translationChainDesc.SetText("Remote LAN worker runs first as Primary; enabled providers below act as fallback on errors (15s–1h exponential backoff). Drag '≡' or use ▲/▼ to reorder fallbacks.")
+			case remoteActive && !cur.Remote.FallbackToLocal:
+				v.translationChainDesc.SetText("Remote LAN worker runs strictly as Primary (local fallback is disabled in Remote Processing; providers below are bypassed).")
+			default:
+				v.translationChainDesc.SetText("Falls through on HTTP 429, quota, or offline errors (15s–1h exponential backoff). Drag '≡' or use ▲/▼ to reorder.")
+			}
+		}
+
+		if remoteActive {
+			host := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(cur.Remote.EndpointURL), "http://"), "https://")
+			if host == "" {
+				host = "unconfigured"
+			}
+			model := firstNonEmpty(cur.Remote.TranslateModel, config.DefaultOllamaModel)
+			remSt := statuses[translate.ProviderRemote]
+			iconRes, badgeText, tipText := FormatTranslationNodeStatus(config.TranslationProviderEntry{
+				Provider: config.TranslationProviderRemote,
+				Enabled:  true,
+			}, remSt, now)
+			statusTone := badgeEmerald
+			switch {
+			case remSt.InBackoff(now):
+				statusTone = badgeAmber
+			case v.session != nil && v.session.RemoteClient() != nil:
+				if conn, _, lastErr := v.session.RemoteClient().Status(); !conn {
+					iconRes = resNodeBackoff
+					badgeText = "Offline"
+					statusTone = badgeAmber
+					tipText = fmt.Sprintf("Node: Remote Processing (%s) — Offline (%s)", host, firstNonEmpty(lastErr, "disconnected"))
+				}
+			default:
+				badgeText = "Connecting..."
+				statusTone = badgeSky
+			}
+
+			remHoverIcon := &hoverIconWidget{
+				res:     iconRes,
+				minSize: fyne.NewSize(20, 20),
+				tooltip: tipText,
+				onHover: v.showTranslationTooltip,
+			}
+			remHoverIcon.ExtendBaseWidget(remHoverIcon)
+
+			fill, border, fg := badgeToneColors(statusTone)
+			remBadgeBg := canvas.NewRectangle(fill)
+			remBadgeBg.CornerRadius = 10
+			remBadgeBg.StrokeColor = border
+			remBadgeBg.StrokeWidth = 1
+			remBadgeLbl := canvas.NewText(badgeText, fg)
+			remBadgeLbl.TextStyle = fyne.TextStyle{Bold: true}
+			remBadgeLbl.TextSize = 12.5
+			remBadgePill := container.NewCenter(container.NewStack(remBadgeBg, newPaddingBox(10, 4, 10, 4, remBadgeLbl)))
+
+			v.remoteUIMu.Lock()
+			v.translationRemoteBadgeBg = remBadgeBg
+			v.translationRemoteBadgeLbl = remBadgeLbl
+			v.remoteUIMu.Unlock()
+
+			remRight := []fyne.CanvasObject{remHoverIcon, remBadgePill}
+			if remSt.InBackoff(now) {
+				resetRemBtn := widget.NewButtonWithIcon("Reset", theme.ViewRefreshIcon(), func() {
+					if v.session != nil && v.session.Translator() != nil {
+						v.session.Translator().ResetProviderBackoff(translate.ProviderRemote)
+					}
+					if v.translationRefreshNodes != nil {
+						v.translationRefreshNodes()
+					}
+					v.setStatus("✓ Cleared backoff cooldown for Remote Processing (LAN / Cloud)")
+				})
+				remRight = append(remRight, resetRemBtn)
+			}
+			remSettingsBtn := widget.NewButtonWithIcon("Remote Settings", theme.SettingsIcon(), func() {
+				v.OpenRemoteProcessingTab()
+			})
+			remSettingsBtn.Importance = widget.LowImportance
+			remRight = append(remRight, remSettingsBtn)
+
+			remLeft := container.NewHBox(
+				NewBadgePill("Primary", badgeEmerald),
+				NewBadgePill("LAN", badgeSky),
+				widget.NewLabelWithStyle(fmt.Sprintf("Remote Processing (%s • %s)", host, model), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			)
+			v.translationNodesBox.Add(NewRowCard(container.NewBorder(nil, nil, remLeft, container.NewHBox(remRight...), widget.NewLabel(""))))
+		} else {
+			v.remoteUIMu.Lock()
+			v.translationRemoteBadgeBg = nil
+			v.translationRemoteBadgeLbl = nil
+			v.remoteUIMu.Unlock()
+		}
 
 		for idx, entry := range tCfg.Providers {
 			rowIdx := idx
@@ -8902,9 +9070,6 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 		resetAllBtn,
 		v.translationRoutingSelect,
 	)
-
-	chainDesc := widget.NewLabel("Falls through on HTTP 429, quota, or offline errors (15s–1h exponential backoff). Drag '≡' or use ▲/▼ to reorder.")
-	chainDesc.Wrapping = fyne.TextWrapWord
 
 	// --- Collapsible Selected Provider Configuration Drawer ---
 	v.translationLimitLabel = widget.NewLabel("")
@@ -9144,7 +9309,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 		container.NewVBox(
 			NewSubsectionHeader("Routing & Provider Chain"),
 			routingHeader,
-			container.NewThemeOverride(chainDesc, &mutedTextTheme{}),
+			container.NewThemeOverride(v.translationChainDesc, sharedMutedTextTheme),
 			v.translationNodesBox,
 			v.translationNodeHoverLbl,
 			v.translationConfigDrawer,
@@ -9159,7 +9324,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 	v.syncChatTranslationCardsVisibility()
 
 	v.translationPanel = newPagedSectionPanel([]panelSection{
-		{Label: "Providers & Cache", Target: providerCard},
+		{Label: "Providers & Cache", Target: container.NewVBox(v.buildRemoteModeBanner("translate"), providerCard)},
 		{Label: "Target Language", Target: v.chatTranslationLangCard},
 	})
 	return container.NewStack(v.translationPanel.Root(), v.translationTooltipLayer)

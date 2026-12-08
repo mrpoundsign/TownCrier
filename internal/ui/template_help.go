@@ -512,9 +512,9 @@ func (m *templateHelpMarker) showDialog() {
 			descLabel.Wrapping = fyne.TextWrapWord
 			if isBotVars {
 				btn.Alignment = widget.ButtonAlignLeading
-				chipSlot := container.New(&fixedWidthLayout{width: chipWidth}, container.NewHBox(container.NewThemeOverride(btn, &compactSkyButtonTheme{})))
+				chipSlot := container.New(&fixedWidthLayout{width: chipWidth}, container.NewHBox(container.NewThemeOverride(btn, sharedCompactSkyButtonTheme)))
 				sampleLbl := widget.NewLabel("e.g. " + sampleVal)
-				sampleRight := newPaddingBox(8, 0, 4, 0, container.NewCenter(container.NewThemeOverride(sampleLbl, &compactSubtleTextTheme{})))
+				sampleRight := newPaddingBox(8, 0, 4, 0, container.NewCenter(container.NewThemeOverride(sampleLbl, sharedCompactSubtleTextTheme)))
 				rowObj := container.NewBorder(
 					nil, nil,
 					newPaddingBox(0, 2, 8, 2, chipSlot),
@@ -528,7 +528,7 @@ func (m *templateHelpMarker) showDialog() {
 					rows = append(rows, sep)
 				}
 			} else {
-				chipSlot := container.New(&fixedWidthLayout{width: chipWidth}, container.NewHBox(container.NewThemeOverride(btn, &skyButtonTheme{})))
+				chipSlot := container.New(&fixedWidthLayout{width: chipWidth}, container.NewHBox(container.NewThemeOverride(btn, sharedSkyButtonTheme)))
 				samplePill := NewBadgePill("e.g. "+sampleVal, badgeSlate)
 				row := NewRowCard(container.NewBorder(
 					nil, nil,
@@ -569,7 +569,7 @@ func (m *templateHelpMarker) showDialog() {
 
 	if isBotVars {
 		headerLabel.SetText("Select a group or type multi-word filters and press Enter for the top match.")
-		compactHeaderBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, &compactSubtleTextTheme{}))
+		compactHeaderBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, sharedCompactSubtleTextTheme))
 		searchEntry := widget.NewEntry()
 		searchEntry.SetPlaceHolder("Filter tokens (e.g. obs stream, goxlr mic, arg0)...")
 		searchEntry.OnChanged = func(q string) {
@@ -598,7 +598,7 @@ func (m *templateHelpMarker) showDialog() {
 		scroll := container.NewVScroll(varRows)
 		bottomArea := container.NewVBox(newPaddingBox(0, 4, 0, 2, footerSep), footerBar)
 		innerBody := container.NewBorder(topArea, bottomArea, nil, nil, scroll)
-		body := container.NewThemeOverride(newPaddingBox(8, 6, 8, 6, innerBody), &compactActionsTheme{})
+		body := container.NewThemeOverride(newPaddingBox(8, 6, 8, 6, innerBody), sharedCompactActionsTheme)
 
 		dlg = dialog.NewCustomWithoutButtons(m.title+" Template Variables", body, m.win)
 		dlg.Resize(fitBotDialogSize(m.win, 780, 560))
@@ -608,7 +608,7 @@ func (m *templateHelpMarker) showDialog() {
 		}
 		return
 	}
-	headerBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, &subtleTextTheme{}))
+	headerBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, sharedSubtleTextTheme))
 
 	previewCard := NewSubgroupBox(container.NewVBox(
 		NewSubsectionHeader("Sample Rendered Output"),

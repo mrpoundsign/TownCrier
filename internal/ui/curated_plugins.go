@@ -355,7 +355,7 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 	subtitleLbl := widget.NewLabel("Signed, SHA-256 verified plugins from the TownCrier catalog")
 	subtitleLbl.Wrapping = fyne.TextWrapWord
 	headerLeft := container.NewVBox(
-		container.NewThemeOverride(subtitleLbl, &mutedTextTheme{}),
+		container.NewThemeOverride(subtitleLbl, sharedMutedTextTheme),
 		statusPillBox,
 	)
 
@@ -459,10 +459,10 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 
 		titleRow := container.NewHBox(
 			widget.NewLabelWithStyle(e.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			container.NewThemeOverride(widget.NewLabel("v"+e.Version), &subtleTextTheme{}),
+			container.NewThemeOverride(widget.NewLabel("v"+e.Version), sharedSubtleTextTheme),
 		)
 		if author := strings.TrimSpace(e.Author); author != "" {
-			titleRow.Add(container.NewThemeOverride(widget.NewLabel("by "+author), &mutedTextTheme{}))
+			titleRow.Add(container.NewThemeOverride(widget.NewLabel("by "+author), sharedMutedTextTheme))
 		}
 
 		runtimeLabel := "Native • Unsandboxed"
@@ -487,7 +487,7 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 		if !e.IsWASM() {
 			secLbl := widget.NewLabel("Runs unsandboxed with your Windows user permissions.")
 			secLbl.Wrapping = fyne.TextWrapWord
-			footerItems = append(footerItems, container.NewThemeOverride(secLbl, &subtleTextTheme{}))
+			footerItems = append(footerItems, container.NewThemeOverride(secLbl, sharedSubtleTextTheme))
 		}
 		if homeRaw := strings.TrimSpace(e.Homepage); homeRaw != "" {
 			if parsed, parseErr := url.Parse(homeRaw); parseErr == nil && strings.EqualFold(parsed.Scheme, "https") && parsed.Host != "" && parsed.User == nil {

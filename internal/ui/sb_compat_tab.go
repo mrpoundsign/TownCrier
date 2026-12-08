@@ -170,7 +170,7 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 		container.NewVBox(
 			NewAccentRowCard(container.NewVBox(
 				newStatusIndicatorRow(v.sbBridgeStatusDot, v.sbBridgeStatusLbl),
-				container.NewThemeOverride(v.sbBridgeActionsLbl, &subtleTextTheme{}),
+				container.NewThemeOverride(v.sbBridgeActionsLbl, sharedSubtleTextTheme),
 			), badgeEmerald),
 			container.NewGridWithColumns(2, v.sbBridgeEnabledChk, v.sbBridgeAutoReconnChk),
 			v.sbBridgeForwardChk,
@@ -229,8 +229,8 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 		"Executes imported Streamer.bot Execute C# Code & Method steps via an optional native .NET 8 Roslyn plugin (compat.streamerbot.v1)",
 		container.NewVBox(
 			NewAccentRowCard(newStatusIndicatorRow(v.sbCSharpStatusDot, v.sbCSharpStatusLbl), badgeSky),
-			container.NewThemeOverride(botDataHintLbl, &subtleTextTheme{}),
-			container.NewThemeOverride(v.sbCSharpResultLbl, &subtleTextTheme{}),
+			container.NewThemeOverride(botDataHintLbl, sharedSubtleTextTheme),
+			container.NewThemeOverride(v.sbCSharpResultLbl, sharedSubtleTextTheme),
 			v.sbCSharpScriptsBox,
 		),
 	)
@@ -351,7 +351,7 @@ func (v *BotTabView) refreshSBCSharpCard(b config.BotAutomationConfig) {
 	}
 	if len(b.CSharpScripts) == 0 {
 		emptyLbl := widget.NewLabel("No imported Streamer.bot C# scripts stored yet.")
-		v.sbCSharpScriptsBox.Objects = []fyne.CanvasObject{container.NewThemeOverride(emptyLbl, &subtleTextTheme{})}
+		v.sbCSharpScriptsBox.Objects = []fyne.CanvasObject{container.NewThemeOverride(emptyLbl, sharedSubtleTextTheme)}
 		v.sbCSharpScriptsBox.Refresh()
 		return
 	}
@@ -384,7 +384,7 @@ func (v *BotTabView) refreshSBCSharpCard(b config.BotAutomationConfig) {
 
 		info := container.NewVBox(
 			widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			container.NewThemeOverride(widget.NewLabel(meta), &subtleTextTheme{}),
+			container.NewThemeOverride(widget.NewLabel(meta), sharedSubtleTextTheme),
 		)
 		rows = append(rows, NewCompactRowCard(container.NewBorder(nil, nil, nil, container.NewHBox(compileBtn, removeBtn), info)))
 	}

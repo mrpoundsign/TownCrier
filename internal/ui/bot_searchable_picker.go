@@ -43,7 +43,7 @@ func showCompactBotConfirm(title, confirm, dismiss string, content fyne.CanvasOb
 	if win == nil {
 		return
 	}
-	wrapped := container.NewThemeOverride(content, &compactActionsTheme{})
+	wrapped := container.NewThemeOverride(content, sharedCompactActionsTheme)
 	dlg := dialog.NewCustomConfirm(title, confirm, dismiss, wrapped, cb, win)
 	dlg.Resize(fitBotDialogSize(win, desiredW, desiredH))
 	dlg.Show()
@@ -325,7 +325,7 @@ func openSearchablePickerDialog(
 
 	rowsBox := container.NewVBox()
 	countLabel := widget.NewLabel("")
-	countSlot := container.NewThemeOverride(countLabel, &compactSubtleTextTheme{})
+	countSlot := container.NewThemeOverride(countLabel, sharedCompactSubtleTextTheme)
 
 	pickItem := func(it botPickerItem) {
 		if dlg != nil {
@@ -372,7 +372,7 @@ func openSearchablePickerDialog(
 			var rowObj fyne.CanvasObject = btn
 			if detailText != "" {
 				detailLbl := widget.NewLabel(detailText)
-				detailRight := newPaddingBox(8, 0, 6, 0, container.NewCenter(container.NewThemeOverride(detailLbl, &compactSubtleTextTheme{})))
+				detailRight := newPaddingBox(8, 0, 6, 0, container.NewCenter(container.NewThemeOverride(detailLbl, sharedCompactSubtleTextTheme)))
 				rowObj = container.NewBorder(nil, nil, nil, detailRight, btn)
 			}
 			rows = append(rows, rowObj)
@@ -441,7 +441,7 @@ func openSearchablePickerDialog(
 	)
 	body := container.NewThemeOverride(
 		newPaddingBox(8, 6, 8, 6, container.NewBorder(topArea, bottomArea, nil, nil, scroll)),
-		&compactActionsTheme{},
+		sharedCompactActionsTheme,
 	)
 
 	dlg = dialog.NewCustomWithoutButtons(title, body, win)

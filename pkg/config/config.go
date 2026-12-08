@@ -43,6 +43,7 @@ type Config struct {
 	Bots                BotConfig                 `json:"bots"`
 	Logging             LoggingConfig             `json:"logging"`
 	WebSocket           WebSocketConfig           `json:"websocket"`
+	Remote              RemoteConfig              `json:"remote"`
 	Translation         TranslationConfig         `json:"translation"`
 	VoiceDetection      VoiceDetectionConfig      `json:"voice_detection,omitzero"`
 	VoiceSubtitles      VoiceSubtitlesConfig      `json:"voice_subtitles"`
@@ -59,6 +60,7 @@ const (
 	TranslationProviderDeepL          = "deepl"
 	TranslationProviderLibreTranslate = "libretranslate"
 	TranslationProviderOllama         = "ollama"
+	TranslationProviderRemote         = "remote"
 
 	TranslationRoutingPriority   = "priority"
 	TranslationRoutingRoundRobin = "round_robin"
@@ -77,6 +79,187 @@ var AllTranslationProviders = []string{
 	TranslationProviderDeepL,
 	TranslationProviderLibreTranslate,
 	TranslationProviderOllama,
+}
+
+// RemoteConfig configures optional offloading of TTS, STT, and Translation to a remote
+// TownCrier worker (LAN GPU server or cloud endpoint) with optional local fallback when offline.
+type RemoteConfig struct {
+	Enabled          bool     `json:"enabled"`
+	EndpointURL      string   `json:"endpoint_url,omitempty"`
+	AuthToken        string   `json:"auth_token,omitempty"`
+	OffloadTTS       bool     `json:"offload_tts"`
+	TTSModels        []string `json:"tts_models,omitempty"`
+	OffloadSTT       bool     `json:"offload_stt"`
+	OffloadTranslate bool     `json:"offload_translate"`
+	FallbackToLocal  bool     `json:"fallback_to_local"`
+	TranslateModel   string   `json:"translate_model,omitempty"`
+}
+
+// DefaultRemoteTTSModels lists the TTS model families offloaded to remote workers by default (GPU-accelerated Kokoro).
+var DefaultRemoteTTSModels = []string{"kokoro"}
+
+// AllRemoteTTSModels is the ordered list of canonical TTS model families configurable for remote offload.
+var AllRemoteTTSModels = []string{"kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper"}
+
+// NormalizeRemoteTTSModels lowercases, canonicalizes (kokoro_intl -> kokoro), validates, and deduplicates
+// a slice of TTS model family IDs configured for remote offload.
+func NormalizeRemoteTTSModels(models []string) []string {
+	if len(models) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(models))
+	seen := make(map[string]struct{}, len(models))
+	for _, raw := range models {
+		fam := strings.ToLower(strings.TrimSpace(raw))
+		if fam == "kokoro_intl" {
+			fam = "kokoro"
+		}
+		if !slices.Contains(AllRemoteTTSModels, fam) {
+			continue
+		}
+		if _, dup := seen[fam]; dup {
+			continue
+		}
+		seen[fam] = struct{}{}
+		out = append(out, fam)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// DefaultRemoteConfig returns the default RemoteConfig with GPU Kokoro TTS, STT, Translate offload, and offline local fallback ready.
+func DefaultRemoteConfig() RemoteConfig {
+	return RemoteConfig{
+		Enabled:          false,
+		OffloadTTS:       true,
+		TTSModels:        slices.Clone(DefaultRemoteTTSModels),
+		OffloadSTT:       true,
+		OffloadTranslate: true,
+		FallbackToLocal:  true,
+		TranslateModel:   DefaultOllamaModel,
+	}
+}
+
+// NormalizeRemoteConfig normalizes RemoteConfig fields and applies defaults for legacy zero-value configs.
+func NormalizeRemoteConfig(r *RemoteConfig) {
+	if r == nil {
+		return
+	}
+	r.EndpointURL = strings.TrimSpace(r.EndpointURL)
+	r.AuthToken = strings.TrimSpace(r.AuthToken)
+	r.TranslateModel = strings.TrimSpace(r.TranslateModel)
+	if !r.Enabled && r.EndpointURL == "" && r.AuthToken == "" &&
+		!r.OffloadTTS && len(r.TTSModels) == 0 && !r.OffloadSTT && !r.OffloadTranslate && !r.FallbackToLocal &&
+		r.TranslateModel == "" {
+		*r = DefaultRemoteConfig()
+		return
+	}
+	r.TTSModels = NormalizeRemoteTTSModels(r.TTSModels)
+	if r.OffloadTTS && len(r.TTSModels) == 0 {
+		r.TTSModels = slices.Clone(DefaultRemoteTTSModels)
+	}
+	if r.TranslateModel == "" {
+		r.TranslateModel = DefaultOllamaModel
+	}
+}
+
+// EffectiveTTSModels returns the normalized list of TTS model families selected for remote offload.
+func (r RemoteConfig) EffectiveTTSModels() []string {
+	norm := NormalizeRemoteTTSModels(r.TTSModels)
+	if len(norm) == 0 && r.OffloadTTS {
+		return slices.Clone(DefaultRemoteTTSModels)
+	}
+	return norm
+}
+
+// EffectiveRemoteEnabled reports whether remote processing is enabled with a non-empty endpoint URL.
+func (c *Config) EffectiveRemoteEnabled() bool {
+	return c != nil && c.Remote.Enabled && strings.TrimSpace(c.Remote.EndpointURL) != ""
+}
+
+// EffectiveRemoteTTSEnabled reports whether TTS requests should route to the remote server.
+func (c *Config) EffectiveRemoteTTSEnabled() bool {
+	return c.EffectiveRemoteEnabled() && c.Remote.OffloadTTS
+}
+
+// IsTTSModelOffloaded reports whether the given TTS model family should run on the remote worker.
+func (c *Config) IsTTSModelOffloaded(family string) bool {
+	if !c.EffectiveRemoteTTSEnabled() {
+		return false
+	}
+	fam := strings.ToLower(strings.TrimSpace(family))
+	if fam == "kokoro_intl" {
+		fam = "kokoro"
+	}
+	return slices.Contains(c.Remote.EffectiveTTSModels(), fam)
+}
+
+// EffectiveRemoteTTSModels returns the deduplicated canonical families from required that are offloaded to LAN.
+func (c *Config) EffectiveRemoteTTSModels(required []string) []string {
+	if !c.EffectiveRemoteTTSEnabled() {
+		return nil
+	}
+	allowed := c.Remote.EffectiveTTSModels()
+	if len(allowed) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(required))
+	seen := make(map[string]struct{}, len(required))
+	for _, raw := range required {
+		fam := strings.ToLower(strings.TrimSpace(raw))
+		if fam == "kokoro_intl" {
+			fam = "kokoro"
+		}
+		if fam == "" || !slices.Contains(allowed, fam) {
+			continue
+		}
+		if _, dup := seen[fam]; dup {
+			continue
+		}
+		seen[fam] = struct{}{}
+		out = append(out, fam)
+	}
+	return out
+}
+
+// EffectiveLocalTTSModels returns the deduplicated canonical families from required that should run locally.
+func (c *Config) EffectiveLocalTTSModels(required []string) []string {
+	remoteSet := make(map[string]struct{})
+	for _, fam := range c.EffectiveRemoteTTSModels(required) {
+		remoteSet[fam] = struct{}{}
+	}
+	out := make([]string, 0, len(required))
+	seen := make(map[string]struct{}, len(required))
+	for _, raw := range required {
+		fam := strings.ToLower(strings.TrimSpace(raw))
+		if fam == "kokoro_intl" {
+			fam = "kokoro"
+		}
+		if fam == "" {
+			continue
+		}
+		if _, isRemote := remoteSet[fam]; isRemote {
+			continue
+		}
+		if _, dup := seen[fam]; dup {
+			continue
+		}
+		seen[fam] = struct{}{}
+		out = append(out, fam)
+	}
+	return out
+}
+
+// EffectiveRemoteSTTEnabled reports whether Speech-to-Text requests should route to the remote server.
+func (c *Config) EffectiveRemoteSTTEnabled() bool {
+	return c.EffectiveRemoteEnabled() && c.Remote.OffloadSTT
+}
+
+// EffectiveRemoteTranslateEnabled reports whether Translation requests should route to the remote server.
+func (c *Config) EffectiveRemoteTranslateEnabled() bool {
+	return c.EffectiveRemoteEnabled() && c.Remote.OffloadTranslate
 }
 
 // TranslationProviderEntry configures a single translation provider node in the fallback/load-balancing chain.
@@ -286,6 +469,8 @@ func NormalizeTranslationProvider(p string) string {
 		return TranslationProviderLibreTranslate
 	case TranslationProviderOllama, "llm", "openai":
 		return TranslationProviderOllama
+	case TranslationProviderRemote:
+		return TranslationProviderRemote
 	default:
 		return TranslationProviderMyMemory
 	}
@@ -1211,6 +1396,9 @@ func NextTTSOutputMode(current string) string {
 	}
 }
 
+// MaxCustomVoiceBlends is the hard upper limit on saved or active custom voice blends.
+const MaxCustomVoiceBlends = 100
+
 // CustomVoiceBlend defines a user-created linear interpolation between two base voices of the same model family.
 type CustomVoiceBlend struct {
 	ID      string  `json:"id"`               // Canonical voice ID, e.g. "kokoro_blend:warm_narrator" or "supertonic_blend:calm_host"
@@ -1227,9 +1415,12 @@ func NormalizeCustomVoiceBlends(blends []CustomVoiceBlend) []CustomVoiceBlend {
 	if len(blends) == 0 {
 		return nil
 	}
-	out := make([]CustomVoiceBlend, 0, len(blends))
-	seen := make(map[string]struct{}, len(blends))
+	out := make([]CustomVoiceBlend, 0, min(len(blends), MaxCustomVoiceBlends))
+	seen := make(map[string]struct{}, min(len(blends), MaxCustomVoiceBlends))
 	for _, raw := range blends {
+		if len(out) >= MaxCustomVoiceBlends {
+			break
+		}
 		fam := strings.ToLower(strings.TrimSpace(raw.Family))
 		switch fam {
 		case "kokoro", "kokoro_intl":
@@ -1873,6 +2064,7 @@ func DefaultConfig() *Config {
 			AuthToken:           "",
 			PluginOverlayStyles: make(map[string]PluginOverlayStyle),
 		},
+		Remote: DefaultRemoteConfig(),
 		Translation: TranslationConfig{
 			Enabled:              false,
 			RoutingMode:          TranslationRoutingPriority,
@@ -2568,6 +2760,7 @@ func (c *Config) Clone() *Config {
 	clone.Audio.Outputs = slices.Clone(c.Audio.Outputs)
 	clone.TTS.EnabledModels = slices.Clone(c.TTS.EnabledModels)
 	clone.TTS.CustomBlends = slices.Clone(c.TTS.CustomBlends)
+	clone.Remote.TTSModels = slices.Clone(c.Remote.TTSModels)
 	clone.GlobalChatRules.DisabledChatterVoices = slices.Clone(c.GlobalChatRules.DisabledChatterVoices)
 	clone.Safety.BlockedWords = slices.Clone(c.Safety.BlockedWords)
 	clone.Bots.CustomBots = slices.Clone(c.Bots.CustomBots)
@@ -3043,6 +3236,7 @@ func migrate(cfg *Config) error {
 	}
 	cfg.GlobalChatRules.IgnoreMentionsMode = NormalizeIgnoreMentionsMode(cfg.GlobalChatRules.IgnoreMentionsMode)
 	NormalizeTranslationProviders(&cfg.Translation)
+	NormalizeRemoteConfig(&cfg.Remote)
 	NormalizeVoiceDetectionConfig(&cfg.VoiceDetection)
 	NormalizeVoiceSubtitlesConfig(&cfg.VoiceSubtitles)
 	if cfg.Plugins.TrustedNative == nil {

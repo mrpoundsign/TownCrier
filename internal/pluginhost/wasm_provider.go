@@ -81,6 +81,7 @@ func newWasmBackend(mgr *Manager, entry *pluginEntry, path string, wasmBytes []b
 		}
 	}
 
+	b.wasmData = nil
 	return b, manifest, nil, nil
 }
 
@@ -421,6 +422,7 @@ func (b *wasmBackend) Close() error {
 		return nil
 	}
 	b.closed = true
+	b.wasmData = nil
 	b.callMu.Unlock()
 
 	return b.closeRuntimeOnly()

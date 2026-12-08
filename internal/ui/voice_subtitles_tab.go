@@ -1139,7 +1139,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		"100% local speech-to-text shared by Subtitles and Bot Voice Commands (Vulkan GPU / iGPU / CPU)",
 		container.NewVBox(
 			NewSubsectionHeader("Microphone Signal & Engine"),
-			makeRow("Shared Microphone:", container.NewBorder(nil, nil, nil, sttChangeMicBtn, container.NewThemeOverride(v.sttMicSourceLbl, &mutedTextTheme{}))),
+			makeRow("Shared Microphone:", container.NewBorder(nil, nil, nil, sttChangeMicBtn, container.NewThemeOverride(v.sttMicSourceLbl, sharedMutedTextTheme))),
 			makeRow("Live Signal & Engine:", container.NewBorder(nil, nil, nil, newStatusIndicatorRow(v.vsSTTStatusDot, v.vsSTTStatusLabel), v.vsMicLevelBar)),
 			NewSubsectionHeader("Offline Whisper Model & Performance"),
 			makeRow("Offline Whisper Model:", v.vsModelSelect),
@@ -1166,7 +1166,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 			makeRow("Wake Phrase (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(v.vdWakeInfoIcon, vdWakeApplyBtn, vdWakeClearBtn), v.vdWakeWordEntry)),
 			makeRow("Wake Armed Window:", v.vdWakeWindowSelect),
 			makeRow("Response Voice:", container.NewBorder(nil, nil, nil, container.NewHBox(vdRespChooseBtn, vdRespClearBtn), v.vdResponseVoiceLabel)),
-			makeRow("Wake Beep:", container.NewBorder(nil, nil, nil, editWakeBeepBtn, container.NewThemeOverride(v.wakeBeepSummaryLbl, &mutedTextTheme{}))),
+			makeRow("Wake Beep:", container.NewBorder(nil, nil, nil, editWakeBeepBtn, container.NewThemeOverride(v.wakeBeepSummaryLbl, sharedMutedTextTheme))),
 		),
 	)
 
@@ -1193,7 +1193,7 @@ func (v *SettingsView) buildSpeechRecognitionTab() fyne.CanvasObject {
 		v.voiceDetectionCard = v.buildVoiceDetectionCard()
 	}
 	v.speechRecPanel = newPagedSectionPanel([]panelSection{
-		{Label: "Whisper Engine", Target: v.voiceDetectionCard},
+		{Label: "Whisper Engine", Target: container.NewVBox(v.buildRemoteModeBanner("stt"), v.voiceDetectionCard)},
 		{Label: "Wake Phrase & Commands", Target: v.speechWakeCard},
 		{Label: "Languages & Last Heard", Target: v.speechLangCard},
 	})
@@ -1700,7 +1700,7 @@ func (v *SettingsView) buildOBSMicMuteCard() *SectionCard {
 		"OBS Mic Mute Sync",
 		"Mirror an OBS Studio audio input's mute state to suppress ducking and Live Subtitles while keeping keyword commands active",
 		container.NewVBox(
-			container.NewThemeOverride(obsSyncDesc, &mutedTextTheme{}),
+			container.NewThemeOverride(obsSyncDesc, sharedMutedTextTheme),
 			v.vsOBSMuteSyncCheck,
 			NewFormRow(130, "OBS Audio Source:", container.NewBorder(nil, nil, nil, container.NewHBox(v.vsOBSMuteApplyBtn, v.vsOBSMuteRefreshBtn), v.vsOBSMuteSourceEntry)),
 			NewFormRow(130, "OBS Sync Status:", container.NewBorder(nil, nil, nil, v.vsOBSConfigBtn, v.vsOBSMuteStatusLabel)),

@@ -523,8 +523,10 @@ func (vb *VoiceBlenderView) onPreviewTapped() {
 			sampleRate int
 			synthErr   error
 		)
-		if me, ok := eng.(*tts.MultiEngine); ok {
-			samples, sampleRate, synthErr = me.SynthesizeBlendPreview(draft, sampleText, speed)
+		if previewer, ok := eng.(interface {
+			SynthesizeBlendPreview(config.CustomVoiceBlend, string, float32) ([]float32, int, error)
+		}); ok {
+			samples, sampleRate, synthErr = previewer.SynthesizeBlendPreview(draft, sampleText, speed)
 		} else {
 			samples, sampleRate, synthErr = eng.Synthesize(sampleText, draft.VoiceA, speed)
 		}
@@ -566,6 +568,10 @@ func (vb *VoiceBlenderView) onSaveTapped() {
 	var savedBlend config.CustomVoiceBlend
 	var allBlends []config.CustomVoiceBlend
 	editingID := vb.editingID
+	if editingID == "" && len(config.NormalizeCustomVoiceBlends(vb.currentConfig().TTS.CustomBlends)) >= config.MaxCustomVoiceBlends {
+		vb.setStatus(fmt.Sprintf("⚠️ Maximum of %d custom voices reached. Delete or edit an existing custom voice first.", config.MaxCustomVoiceBlends))
+		return
+	}
 
 	err = vb.session.UpdateConfig(func(c *config.Config) {
 		if editingID != "" {
@@ -659,7 +665,7 @@ func (vb *VoiceBlenderView) rebuildSavedList(cfg *config.Config) {
 	if len(blends) == 0 {
 		emptyLbl := widget.NewLabel("No custom blended voices saved yet. Use the Voice Blender above to mix two voices and save your own.")
 		emptyLbl.Wrapping = fyne.TextWrapWord
-		vb.savedListBox.Add(container.NewThemeOverride(emptyLbl, &mutedTextTheme{}))
+		vb.savedListBox.Add(container.NewThemeOverride(emptyLbl, sharedMutedTextTheme))
 		vb.savedListBox.Refresh()
 		return
 	}
@@ -713,7 +719,7 @@ func (vb *VoiceBlenderView) rebuildSavedList(cfg *config.Config) {
 
 		badge := container.NewCenter(NewModelColorBadge(fam, "", false))
 		genderPill := newVoiceGenderPill(resolveCustomBlendGender(blend))
-		textCol := container.NewVBox(titleLbl, container.NewThemeOverride(subLbl, &subtleTextTheme{}))
+		textCol := container.NewVBox(titleLbl, container.NewThemeOverride(subLbl, sharedSubtleTextTheme))
 		actions := container.NewCenter(container.NewHBox(container.NewCenter(genderPill), playBtn, editBtn, delBtn))
 		vb.savedListBox.Add(NewRowCard(container.NewBorder(nil, nil, badge, actions, textCol)))
 	}
@@ -839,15 +845,17 @@ func (vb *VoiceBlenderView) syncEngineBlendsAsync(blends []config.CustomVoiceBle
 		return
 	}
 	eng := vb.session.Engine()
-	me, ok := eng.(*tts.MultiEngine)
-	if !ok || me == nil {
+	syncer, ok := eng.(interface {
+		SyncCustomBlends([]config.CustomVoiceBlend) error
+	})
+	if !ok || syncer == nil {
 		vb.setStatus(doneStatus)
 		return
 	}
 
 	vb.setStatus("Compiling custom blended voice bank...")
 	go func() {
-		syncErr := me.SyncCustomBlends(blends)
+		syncErr := syncer.SyncCustomBlends(blends)
 		fyne.Do(func() {
 			if syncErr != nil {
 				vb.setStatus(fmt.Sprintf("⚠️ Custom voice saved, but engine reload failed: %v", syncErr))

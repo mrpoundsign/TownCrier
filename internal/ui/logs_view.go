@@ -1799,7 +1799,7 @@ func (v *LogsView) BuildStorageMaintenanceCard() *SectionCard {
 
 	pruneDesc := widget.NewLabel("Delete chat and alert records older than your active retention windows and reclaim database space.")
 	pruneDesc.Wrapping = fyne.TextWrapWord
-	pruneRow := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(container.NewThemeOverride(v.pruneBtn, &dangerButtonTheme{})), container.NewThemeOverride(pruneDesc, &subtleTextTheme{})))
+	pruneRow := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(container.NewThemeOverride(v.pruneBtn, sharedDangerButtonTheme)), container.NewThemeOverride(pruneDesc, sharedSubtleTextTheme)))
 
 	body := container.NewVBox(
 		NewSubsectionHeader("Database Footprint"),

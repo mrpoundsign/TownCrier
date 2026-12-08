@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -186,5 +187,51 @@ func TestVoiceBlenderUnsupportedFamilyAndSettingsSearch(t *testing.T) {
 	}
 	if !foundBlender {
 		t.Fatalf("expected settings search for 'blender' to find Voice Blender, got %+v", matches)
+	}
+}
+
+func TestVoiceBlenderEnforcesMax100Blends(t *testing.T) {
+	t.Cleanup(func() { tts.SetCustomVoiceBlends(nil) })
+
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	win := appObj.NewWindow("Test VoiceBlender Cap")
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.EnabledModels = []string{tts.ModelKokoro}
+	for i := range config.MaxCustomVoiceBlends {
+		cfg.TTS.CustomBlends = append(cfg.TTS.CustomBlends, config.CustomVoiceBlend{
+			ID:      fmt.Sprintf("kokoro_blend:b_%03d", i),
+			Name:    fmt.Sprintf("Blend %03d", i),
+			Family:  tts.ModelKokoro,
+			VoiceA:  "af_bella",
+			VoiceB:  "am_adam",
+			WeightB: 0.4,
+		})
+	}
+	tts.SetCustomVoiceBlends(cfg.TTS.CustomBlends)
+
+	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = session.Close() }()
+
+	var statusMsg string
+	vb := NewVoiceBlenderView(win, session, func(msg string) { statusMsg = msg }, nil, nil)
+
+	// Attempting to add a 101st blend must be blocked with a clear warning.
+	vb.nameEntry.SetText("Blend 101")
+	vb.onSaveTapped()
+	if !strings.Contains(statusMsg, "Maximum of 100") {
+		t.Fatalf("expected maximum 100 warning, got %q", statusMsg)
+	}
+	if got := len(session.Config().TTS.CustomBlends); got != config.MaxCustomVoiceBlends {
+		t.Fatalf("expected blend count to stay %d, got %d", config.MaxCustomVoiceBlends, got)
+	}
+
+	// Editing an existing blend at the 100 cap must still succeed.
+	vb.startEditingBlend(session.Config().TTS.CustomBlends[0])
+	vb.nameEntry.SetText("Blend 000 Edited")
+	vb.onSaveTapped()
+	if after := session.Config().TTS.CustomBlends; len(after) != config.MaxCustomVoiceBlends || after[0].Name != "Blend 000 Edited" {
+		t.Fatalf("expected in-place edit at cap 100 to succeed, got len=%d name=%q status=%q", len(after), after[0].Name, statusMsg)
 	}
 }

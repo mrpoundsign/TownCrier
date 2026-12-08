@@ -59,8 +59,8 @@ func TestSettingsViewBuild(t *testing.T) {
 	if view.subTabs == nil {
 		t.Fatal("expected subTabs to be initialized")
 	}
-	if len(view.subTabs.Items) != 7 {
-		t.Errorf("expected 7 default settings sub-tabs (General, Audio & Devices, Text-to-Speech, Rules & Safety, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 8 {
+		t.Errorf("expected 8 default settings sub-tabs (General, Audio & Devices, Text-to-Speech, Remote Processing, Rules & Safety, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
 	}
 	if view.logsView == nil {
 		t.Error("expected logsView to be initialized")
@@ -317,8 +317,8 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 	if !view.enableTTSCheck.Checked {
 		t.Fatal("expected enableTTSCheck to be checked by default")
 	}
-	if len(view.subTabs.Items) != 7 {
-		t.Fatalf("expected 7 subtabs initially, got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 8 {
+		t.Fatalf("expected 8 subtabs initially, got %d", len(view.subTabs.Items))
 	}
 
 	// 1. SyncTTSState(false) removes Text-to-Speech and Rules & Safety subtabs, hides TTS cards,
@@ -330,14 +330,14 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 	if !view.audioCard.Visible() {
 		t.Error("expected shared audioCard (Audio & Devices -> Output) to stay visible when TTS is disabled")
 	}
-	if len(view.subTabs.Items) != 5 {
-		t.Fatalf("expected 5 subtabs when TTS is disabled (General, Audio & Devices, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 6 {
+		t.Fatalf("expected 6 subtabs when TTS is disabled (General, Audio & Devices, Remote Processing, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
 	}
 
 	// 2. SyncLoggingState(false) keeps Logs & Backups visible (for Backups & Recovery) while hiding Event Logs
 	view.SyncLoggingState(false)
-	if len(view.subTabs.Items) != 5 {
-		t.Fatalf("expected 5 subtabs when TTS is disabled and Logging is disabled (General, Audio & Devices, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 6 {
+		t.Fatalf("expected 6 subtabs when TTS is disabled and Logging is disabled (General, Audio & Devices, Remote Processing, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
 	}
 	if view.logsEventPage.Visible() {
 		t.Error("expected logsEventPage to be hidden when Logging is disabled")
@@ -355,8 +355,8 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 	if !view.logsEventPage.Visible() {
 		t.Error("expected logsEventPage to be visible when Logging is re-enabled")
 	}
-	if len(view.subTabs.Items) != 7 {
-		t.Fatalf("expected 7 subtabs when both are re-enabled, got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 8 {
+		t.Fatalf("expected 8 subtabs when both are re-enabled, got %d", len(view.subTabs.Items))
 	}
 
 	// 4. User unchecks enableTTSCheck directly from the Application Features card
@@ -1692,5 +1692,26 @@ func TestSettingsTranslationIgnorePhrasesUI(t *testing.T) {
 	})
 	if !strings.Contains(mixedOut, "Skipped — Ignored phrase") {
 		t.Fatalf("expected mixed FormatTestTranslationOutput to mark ignored sentence, got %q", mixedOut)
+	}
+
+	if got := TranslationProviderShortName(config.TranslationProviderRemote); got != "Remote Processing (LAN / Cloud)" {
+		t.Fatalf("expected Remote short name %q, got %q", "Remote Processing (LAN / Cloud)", got)
+	}
+	if got := FormatTranslationProviderOption(config.TranslationProviderRemote); got != "Remote Processing (LAN / Cloud)" {
+		t.Fatalf("expected Remote option label %q, got %q", "Remote Processing (LAN / Cloud)", got)
+	}
+	remoteOut := FormatTestTranslationOutput("Hola!", "Spanish", "es", "English", "en", "111ms", translate.Result{
+		TranslatedText: "Hello!",
+		SourceLang:     "es",
+		Provider:       translate.ProviderRemote,
+		Sentences: []translate.SentenceTrace{
+			{Index: 1, Original: "Hola!", Translated: "Hello!", Provider: translate.ProviderRemote},
+		},
+	})
+	if !strings.Contains(remoteOut, "Remote Processing (LAN / Cloud)") {
+		t.Fatalf("expected FormatTestTranslationOutput to show Remote Processing (LAN / Cloud), got %q", remoteOut)
+	}
+	if strings.Contains(remoteOut, "MyMemory") {
+		t.Fatalf("expected FormatTestTranslationOutput not to mislabel remote provider as MyMemory, got %q", remoteOut)
 	}
 }

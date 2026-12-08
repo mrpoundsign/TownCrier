@@ -784,3 +784,17 @@ func (t *compactSkyButtonTheme) Color(name fyne.ThemeColorName, variant fyne.The
 		return t.compactActionsTheme.Color(name, variant)
 	}
 }
+
+// Shared immutable theme singletons reused across container.NewThemeOverride sites
+// so Fyne font/style caches share stable theme instances without per-widget allocations.
+var (
+	sharedMutedTextTheme         fyne.Theme = &mutedTextTheme{}
+	sharedDangerButtonTheme      fyne.Theme = &dangerButtonTheme{}
+	sharedSkyButtonTheme         fyne.Theme = &skyButtonTheme{}
+	sharedSubtleTextTheme        fyne.Theme = &subtleTextTheme{}
+	sharedSectionRailTheme       fyne.Theme = &sectionRailTheme{}
+	sharedPagedSectionRailTheme  fyne.Theme = &pagedSectionRailTheme{}
+	sharedCompactActionsTheme    fyne.Theme = &compactActionsTheme{}
+	sharedCompactSubtleTextTheme fyne.Theme = &compactSubtleTextTheme{}
+	sharedCompactSkyButtonTheme  fyne.Theme = &compactSkyButtonTheme{}
+)

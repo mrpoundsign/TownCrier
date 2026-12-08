@@ -26,7 +26,8 @@ const (
 
 	DefaultVadThreshold      float32 = 0.50
 	DefaultMinSilenceMs      int     = 450
-	DefaultMinSpeechMs       int     = 250
+	DefaultMinSpeechMs       int     = 150
+	DefaultPreRollMs         int     = 300
 	DefaultMaxSpeechSec      int     = 12
 	DefaultPartialIntervalMs int     = 750
 )
@@ -345,6 +346,7 @@ type SegmenterConfig struct {
 	Threshold         float32
 	MinSilenceMs      int
 	MinSpeechMs       int
+	PreRollMs         int
 	MaxSpeechSeconds  int
 	PartialIntervalMs int
 	NumThreads        int

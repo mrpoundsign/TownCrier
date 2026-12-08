@@ -689,16 +689,39 @@ func (s *Session) syncVoiceSubtitlesSync(cfg *config.Config) {
 
 	baseDir := s.STTModelDir()
 	s.sttMu.Lock()
+	hasCustomEngineFactory := s.sttEngineFactory != nil
 	hasCustomFactories := s.sttEngineFactory != nil || s.sttSegFactory != nil
 	s.sttMu.Unlock()
 
-	if !hasCustomFactories && !stt.IsModelInstalled(baseDir, vs.ModelFamily) {
+	remCli := s.RemoteClient()
+	useRemoteSTT := cfg.EffectiveRemoteSTTEnabled() && remCli != nil && !hasCustomEngineFactory
+
+	if useRemoteSTT {
+		if !stt.IsVadInstalled(baseDir) {
+			if testing.Testing() && !hasCustomFactories {
+				s.stopVoiceSubtitlesLocked(false)
+				s.notifySTTStatus("Silero VAD model missing — download required for voice activity detection.")
+				return
+			}
+			vadCtx, vadCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			vadErr := stt.EnsureVadModel(vadCtx, baseDir)
+			vadCancel()
+			if vadErr != nil {
+				s.stopVoiceSubtitlesLocked(false)
+				s.notifySTTStatus("VAD download failed: " + vadErr.Error())
+				return
+			}
+		}
+	} else if !hasCustomFactories && !stt.IsModelInstalled(baseDir, vs.ModelFamily) {
 		s.stopVoiceSubtitlesLocked(false)
 		s.notifySTTStatus("Model not installed — click 'Download Model' to enable offline recognition.")
 		return
 	}
 
-	wantEngineKey := fmt.Sprintf("%s|%s|%d|%s", vs.ModelFamily, baseDir, vs.NumThreads, vs.ComputeDevice)
+	wantEngineKey := fmt.Sprintf("%s|%s|%d|%s|remote=%t|%s|fb=%t",
+		vs.ModelFamily, baseDir, vs.NumThreads, vs.ComputeDevice,
+		useRemoteSTT, strings.TrimSpace(cfg.Remote.EndpointURL), cfg.Remote.FallbackToLocal,
+	)
 	livePartials := vs.EffectiveLivePartials()
 	wantSegKey := fmt.Sprintf("%s|%.3f|%d|%d|%t|%d", baseDir, vs.VadThreshold, vs.MinSilenceMs, vs.MaxSpeechSeconds, livePartials, vs.PartialIntervalMs)
 
@@ -726,9 +749,45 @@ func (s *Session) syncVoiceSubtitlesSync(cfg *config.Config) {
 	var newEng stt.Engine
 	if needNewEngine {
 		var err error
-		if engFactory != nil {
+		switch {
+		case engFactory != nil:
 			newEng, err = engFactory(vs.ModelFamily, baseDir, vs.NumThreads, vs.ComputeDevice != "cpu")
-		} else {
+		case useRemoteSTT:
+			var remSTT *stt.RemoteEngine
+			remSTT, err = stt.NewRemoteEngine(remCli, vs.ModelFamily)
+			if err == nil {
+				localFamily := vs.ModelFamily
+				localThreads := vs.NumThreads
+				localDev := vs.ComputeDevice
+				newEng, err = stt.NewFailoverEngine(stt.FailoverConfig{
+					Remote:          remSTT,
+					FallbackToLocal: cfg.Remote.FallbackToLocal,
+					LocalReadyCheck: func() bool {
+						return stt.IsModelInstalled(baseDir, localFamily)
+					},
+					LocalFactory: func() (stt.Engine, error) {
+						return stt.NewBestEngine(localFamily, baseDir, localThreads, localDev)
+					},
+					OnModeChange: func(mode, detail string) {
+						switch mode {
+						case stt.ModeLocalFallback:
+							s.notifySTTStatus("Remote offline — using local Whisper fallback")
+						case stt.ModeOffline:
+							s.notifySTTStatus("Remote STT offline (no local fallback)")
+						case stt.ModeRemote:
+							s.notifySTTStatus("")
+						}
+					},
+				})
+				if err == nil && !testing.Testing() {
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						_, _ = s.EnsureRemoteModels(ctx)
+					}()
+				}
+			}
+		default:
 			newEng, err = stt.NewBestEngine(vs.ModelFamily, baseDir, vs.NumThreads, vs.ComputeDevice)
 		}
 		if err != nil {

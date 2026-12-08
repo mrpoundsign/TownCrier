@@ -82,7 +82,7 @@ func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
 		lbl.Wrapping = fyne.TextWrapWord
 		return newPaddingBox(4, 2, 4, 2, container.NewVBox(
 			container.NewHBox(bar, t),
-			container.NewThemeOverride(lbl, &mutedTextTheme{}),
+			container.NewThemeOverride(lbl, sharedMutedTextTheme),
 		))
 	}
 
@@ -196,7 +196,7 @@ func (v *LogsView) refreshLiveLogCards() {
 			btnGap1,
 			editBtn,
 			btnGap2,
-			container.NewThemeOverride(delBtn, &dangerButtonTheme{}),
+			container.NewThemeOverride(delBtn, sharedDangerButtonTheme),
 		)
 		cardBody := newPaddingBox(0, 2, 0, 2, container.NewBorder(nil, nil, container.NewCenter(pillsRow), container.NewCenter(actions), nil))
 		card := NewSectionCard(p.Name, "", cardBody)

@@ -670,7 +670,7 @@ func showVoiceSpeedDialogInternal(
 		voiceGroups = append(voiceGroups, grpRec)
 	}
 	emptyFilterLbl := widget.NewLabelWithStyle("No voices match the current filter.", fyne.TextAlignCenter, fyne.TextStyle{})
-	emptyFilterRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyFilterLbl, &mutedTextTheme{}))
+	emptyFilterRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyFilterLbl, sharedMutedTextTheme))
 	emptyFilterRow.Hide()
 	voiceListBox.Add(emptyFilterRow)
 
@@ -1061,7 +1061,7 @@ func ShowPermittedVoicesDialog(
 		checkGroups = append(checkGroups, grpRec)
 	}
 	emptyFilterLbl := widget.NewLabelWithStyle("No voices match the current filter.", fyne.TextAlignCenter, fyne.TextStyle{})
-	emptyFilterRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyFilterLbl, &mutedTextTheme{}))
+	emptyFilterRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyFilterLbl, sharedMutedTextTheme))
 	emptyFilterRow.Hide()
 	listBox.Add(emptyFilterRow)
 
@@ -1307,7 +1307,7 @@ func ShowAutoBlendsDialog(
 	addGroup(tts.ModelSupertonic, "Supertonic INT8", supertonicBlends)
 
 	emptyStateLbl := widget.NewLabelWithStyle("No pre-compiled blended voices match the current filter.", fyne.TextAlignCenter, fyne.TextStyle{})
-	emptyStateRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyStateLbl, &mutedTextTheme{}))
+	emptyStateRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyStateLbl, sharedMutedTextTheme))
 	if actualCount > 0 {
 		emptyStateRow.Hide()
 	} else {

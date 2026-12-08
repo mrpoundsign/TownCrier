@@ -138,7 +138,7 @@ func (e *botSendChatEditor) initWidgets(cur config.BotSubActionDef) {
 	platformRow := container.NewVBox(
 		e.autoChk,
 		container.NewHBox(e.twitchChk, e.youtubeChk, e.kickChk, e.tiktokChk),
-		container.NewThemeOverride(e.hintLbl, &subtleTextTheme{}),
+		container.NewThemeOverride(e.hintLbl, sharedSubtleTextTheme),
 	)
 
 	e.root = container.NewVBox(
@@ -187,17 +187,17 @@ func (e *botSendChatEditor) rebuildOptions() {
 	if e.youtubeChk.Checked || e.kickChk.Checked {
 		note := widget.NewLabel("YouTube & Kick send as standard chat messages using their connected OAuth accounts.")
 		note.Wrapping = fyne.TextWrapWord
-		optionObjs = append(optionObjs, container.NewThemeOverride(note, &subtleTextTheme{}))
+		optionObjs = append(optionObjs, container.NewThemeOverride(note, sharedSubtleTextTheme))
 	}
 	if e.tiktokChk.Checked {
 		ttNote := widget.NewLabel("TikTok sends via the TikFinity Bridge (Streamer.bot WebSocket) configured on the TikTok tab.")
 		ttNote.Wrapping = fyne.TextWrapWord
-		optionObjs = append(optionObjs, container.NewThemeOverride(ttNote, &subtleTextTheme{}))
+		optionObjs = append(optionObjs, container.NewThemeOverride(ttNote, sharedSubtleTextTheme))
 	}
 	if e.legacyAnn {
 		legacyNote := widget.NewLabel("Note: Legacy Twitch Announcement flag will be cleared on Save. Use Platform Action (Twitch) → Send Announcement (/announce) for colored announcements.")
 		legacyNote.Wrapping = fyne.TextWrapWord
-		optionObjs = append(optionObjs, container.NewThemeOverride(legacyNote, &subtleTextTheme{}))
+		optionObjs = append(optionObjs, container.NewThemeOverride(legacyNote, sharedSubtleTextTheme))
 	}
 	e.optionsBox.Objects = optionObjs
 	e.optionsBox.Refresh()

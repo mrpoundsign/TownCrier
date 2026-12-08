@@ -192,7 +192,7 @@ func buildBotVarValueEditorWithOpts(kind, initialVal string, sensitive bool, onC
 		rebuildList = func() {
 			if len(items) == 0 {
 				emptyLbl := widget.NewLabelWithStyle("(empty list — add items below)", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
-				itemsBox.Objects = []fyne.CanvasObject{container.NewThemeOverride(emptyLbl, &mutedTextTheme{})}
+				itemsBox.Objects = []fyne.CanvasObject{container.NewThemeOverride(emptyLbl, sharedMutedTextTheme)}
 			} else {
 				rows := make([]fyne.CanvasObject, 0, len(items))
 				for i, elem := range items {
@@ -349,7 +349,7 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 	defDisplay := formatBotVarDisplayValue(effKind, dv.DefaultValue, dv.Sensitive, revealed)
 	varInfoLbl := widget.NewLabel(fmt.Sprintf("%s  •  Current: %s  •  Default: %s", kindLbl, currDisplay, defDisplay))
 	varInfoLbl.Wrapping = fyne.TextWrapWord
-	varInfoRow := container.NewThemeOverride(varInfoLbl, &subtleTextTheme{})
+	varInfoRow := container.NewThemeOverride(varInfoLbl, sharedSubtleTextTheme)
 
 	editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 		if expanded {
@@ -751,7 +751,7 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 	)
 	cardChildren := []fyne.CanvasObject{
 		top,
-		newPaddingBox(2, 2, 0, 1, container.NewThemeOverride(infoLbl, &subtleTextTheme{})),
+		newPaddingBox(2, 2, 0, 1, container.NewThemeOverride(infoLbl, sharedSubtleTextTheme)),
 	}
 
 	if expanded {
@@ -999,7 +999,7 @@ func (v *BotTabView) buildUserVarCard(uv bot.UserVarEntry, st *bot.Store) fyne.C
 	)
 	cardChildren := []fyne.CanvasObject{
 		top,
-		newPaddingBox(2, 2, 0, 1, container.NewThemeOverride(infoLbl, &subtleTextTheme{})),
+		newPaddingBox(2, 2, 0, 1, container.NewThemeOverride(infoLbl, sharedSubtleTextTheme)),
 	}
 
 	if expanded {
@@ -1221,7 +1221,7 @@ func openEditActionVarDialog(
 	)
 	dlg = dialog.NewCustomWithoutButtons(
 		"Edit Per-Action Variable",
-		container.NewThemeOverride(newPaddingBox(10, 6, 10, 6, content), &compactActionsTheme{}),
+		container.NewThemeOverride(newPaddingBox(10, 6, 10, 6, content), sharedCompactActionsTheme),
 		win,
 	)
 	dlg.Resize(fitBotDialogSize(win, 500, 380))

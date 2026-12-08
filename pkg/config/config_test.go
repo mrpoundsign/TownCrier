@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1918,6 +1919,26 @@ func TestAudioOutputsNormalizationLookupCloneAndBackup(t *testing.T) {
 	restoreMachineSpecificSettings(cur, incoming)
 	if incoming.Audio.Outputs[0].DeviceID != "local-dev-id" || incoming.Audio.Outputs[0].DeviceName != "Local GoXLR" || incoming.Audio.Outputs[0].Volume != 0.9 {
 		t.Fatalf("expected restoreMachineSpecificSettings to preserve local device mapping while keeping incoming name/volume: %+v", incoming.Audio.Outputs[0])
+	}
+}
+
+func TestNormalizeCustomVoiceBlendsCapsAt100(t *testing.T) {
+	many := make([]CustomVoiceBlend, MaxCustomVoiceBlends+15)
+	for i := range many {
+		many[i] = CustomVoiceBlend{
+			Name:    fmt.Sprintf("Blend %03d", i),
+			Family:  "kokoro",
+			VoiceA:  "af_bella",
+			VoiceB:  "am_adam",
+			WeightB: 0.5,
+		}
+	}
+	norm := NormalizeCustomVoiceBlends(many)
+	if len(norm) != MaxCustomVoiceBlends {
+		t.Fatalf("expected %d normalized blends, got %d", MaxCustomVoiceBlends, len(norm))
+	}
+	if norm[0].Name != "Blend 000" || norm[MaxCustomVoiceBlends-1].Name != "Blend 099" {
+		t.Fatalf("unexpected first/last normalized blend: %q / %q", norm[0].Name, norm[MaxCustomVoiceBlends-1].Name)
 	}
 }
 

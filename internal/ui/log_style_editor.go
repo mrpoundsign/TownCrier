@@ -76,7 +76,7 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 
 	infoTxt := widget.NewLabel("Desktop Event Logs, Dashboard Activity Feed, and Live Log windows automatically mirror your Live Chat Overlay colors, platform badges, and avatars.")
 	infoTxt.Wrapping = fyne.TextWrapWord
-	ed.syncedInfoLabel = container.NewThemeOverride(infoTxt, &mutedTextTheme{})
+	ed.syncedInfoLabel = container.NewThemeOverride(infoTxt, sharedMutedTextTheme)
 
 	ed.platformBadgeMode = widget.NewSelect(platformBadgeModeLabels, func(string) {
 		onChanged()

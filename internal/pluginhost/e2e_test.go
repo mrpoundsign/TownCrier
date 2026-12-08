@@ -135,6 +135,13 @@ func TestEndToEndWasmAndNativeReferencePlugins(t *testing.T) {
 	require.Equal(t, StatusRunning, wasmSt.State)
 	require.Equal(t, StatusAwaitingTrust, nativeSt.State)
 
+	mgr.mu.RLock()
+	wasmEnt := mgr.entries[wasmSt.UUID]
+	mgr.mu.RUnlock()
+	if wb, ok := wasmEnt.backend.(*wasmBackend); !ok || wb.wasmData != nil {
+		t.Fatalf("expected wasmBackend.wasmData to be released after instantiation, got %T (len=%d)", wasmEnt.backend, len(wb.wasmData))
+	}
+
 	// Approve native plugin trust -> both should be StatusRunning
 	require.NoError(t, mgr.TrustNativePlugin(nativeSt.UUID))
 	for _, s := range mgr.Plugins() {

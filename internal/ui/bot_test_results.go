@@ -189,7 +189,7 @@ func (v *BotTabView) showActionTestResultsDialog(act config.BotActionDef) {
 					}
 					startRun(nextAct, false)
 				})
-				footerLeft.Objects = []fyne.CanvasObject{container.NewThemeOverride(runAgainBtn, &skyButtonTheme{})}
+				footerLeft.Objects = []fyne.CanvasObject{container.NewThemeOverride(runAgainBtn, sharedSkyButtonTheme)}
 				footerLeft.Refresh()
 
 				contentBox.Objects = buildActionTestResultWidgets(res, err)
@@ -205,7 +205,7 @@ func (v *BotTabView) showActionTestResultsDialog(act config.BotActionDef) {
 		newPaddingBox(0, 6, 0, 4, footerSep),
 		container.NewBorder(nil, nil, footerLeft, closeBtn),
 	)
-	body := container.NewThemeOverride(newPaddingBox(10, 8, 10, 8, container.NewBorder(nil, footer, nil, nil, scroll)), &compactActionsTheme{})
+	body := container.NewThemeOverride(newPaddingBox(10, 8, 10, 8, container.NewBorder(nil, footer, nil, nil, scroll)), sharedCompactActionsTheme)
 
 	dlg = dialog.NewCustomWithoutButtons("Test Run Results — "+act.Name, body, v.window)
 	dlg.SetOnClosed(func() {
@@ -282,7 +282,7 @@ func buildActionTestResultWidgets(res *bot.ActionRunResult, runErr error) []fyne
 			if strings.TrimSpace(step.Detail) != "" {
 				detLbl := widget.NewLabel(step.Detail)
 				detLbl.Wrapping = fyne.TextWrapWord
-				stepContent.Add(container.NewThemeOverride(detLbl, &subtleTextTheme{}))
+				stepContent.Add(container.NewThemeOverride(detLbl, sharedSubtleTextTheme))
 			}
 
 			card := NewCompactRowCard(stepContent)
@@ -337,7 +337,7 @@ func buildActionTestResultWidgets(res *bot.ActionRunResult, runErr error) []fyne
 			}
 			topItems = append(topItems, container.NewCenter(newBotVarTokenPill(vc.Key)), layout.NewSpacer())
 			top := container.NewHBox(topItems...)
-			out = append(out, NewCompactRowCard(container.NewVBox(top, container.NewThemeOverride(diffLbl, &subtleTextTheme{}))))
+			out = append(out, NewCompactRowCard(container.NewVBox(top, container.NewThemeOverride(diffLbl, sharedSubtleTextTheme))))
 		}
 	}
 
@@ -350,7 +350,7 @@ func buildActionTestResultWidgets(res *bot.ActionRunResult, runErr error) []fyne
 		}
 		argsLbl := widget.NewLabel(strings.Join(argLines, "\n"))
 		argsLbl.Wrapping = fyne.TextWrapWord
-		argsBox := NewSubgroupBox(container.NewThemeOverride(argsLbl, &subtleTextTheme{}))
+		argsBox := NewSubgroupBox(container.NewThemeOverride(argsLbl, sharedSubtleTextTheme))
 		argsBox.Hide()
 
 		expanded := false

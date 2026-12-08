@@ -16,6 +16,7 @@ const (
 	ProviderDeepL          = "deepl"
 	ProviderLibreTranslate = "libretranslate"
 	ProviderOllama         = "ollama"
+	ProviderRemote         = "remote"
 
 	RoutingPriority   = "priority"
 	RoutingRoundRobin = "round_robin"
@@ -63,6 +64,8 @@ func NormalizeProvider(p string) string {
 		return ProviderLibreTranslate
 	case ProviderOllama, "llm", "openai":
 		return ProviderOllama
+	case ProviderRemote:
+		return ProviderRemote
 	default:
 		return ProviderMyMemory
 	}
@@ -532,6 +535,8 @@ func (s *Service) Translate(ctx context.Context, text string, opts Options) (Res
 		res, err = s.translateLibreTranslate(ctx, trimmed, opts)
 	case ProviderOllama:
 		res, err = s.translateOllama(ctx, trimmed, opts)
+	case ProviderRemote:
+		res, err = s.translateRemote(ctx, trimmed, opts)
 	default:
 		res, err = s.translateMyMemory(ctx, trimmed, opts)
 	}
@@ -572,12 +577,34 @@ func (s *Service) translateRawChain(ctx context.Context, text, normTarget, normS
 
 	mode := NormalizeRoutingMode(routingMode)
 	n := len(chain)
-	startIdx := 0
-	if mode == RoutingRoundRobin && n > 1 {
-		s.mu.Lock()
-		startIdx = int(s.rrCursor % uint64(n))
-		s.rrCursor++
-		s.mu.Unlock()
+	order := make([]int, 0, n)
+	if n > 1 && NormalizeProvider(chain[0].Provider) == ProviderRemote {
+		// Remote LAN/cloud offload always acts as primary; Round-Robin rotates only among fallbacks (1..n-1).
+		order = append(order, 0)
+		if mode == RoutingRoundRobin && n > 2 {
+			s.mu.Lock()
+			fbStart := int(s.rrCursor % uint64(n-1))
+			s.rrCursor++
+			s.mu.Unlock()
+			for off := range n - 1 {
+				order = append(order, 1+((fbStart+off)%(n-1)))
+			}
+		} else {
+			for i := 1; i < n; i++ {
+				order = append(order, i)
+			}
+		}
+	} else {
+		startIdx := 0
+		if mode == RoutingRoundRobin && n > 1 {
+			s.mu.Lock()
+			startIdx = int(s.rrCursor % uint64(n))
+			s.rrCursor++
+			s.mu.Unlock()
+		}
+		for offset := range n {
+			order = append(order, (startIdx+offset)%n)
+		}
 	}
 
 	var lastErr error
@@ -593,8 +620,7 @@ func (s *Service) translateRawChain(ctx context.Context, text, normTarget, normS
 		}
 	}
 
-	for offset := range n {
-		idx := (startIdx + offset) % n
+	for _, idx := range order {
 		cand := chain[idx]
 		cand.Provider = NormalizeProvider(cand.Provider)
 		cand.TargetLang = normTarget
@@ -944,7 +970,7 @@ func (s *Service) TranslateMulti(
 		timeout := defaultMultiRESTTimeout
 		for _, opt := range chain {
 			p := NormalizeProvider(opt.Provider)
-			if p == ProviderOllama || p == ProviderLibreTranslate {
+			if p == ProviderOllama || p == ProviderLibreTranslate || p == ProviderRemote {
 				timeout = defaultMultiOllamaTimeout
 				break
 			}

@@ -5,6 +5,7 @@ package stt
 import (
 	"fmt"
 	"log"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -72,14 +73,16 @@ func (e *SherpaWhisperEngine) ensureLoadedLocked(whisperLang string) error {
 		return nil
 	}
 
-	// Bundled sherpa-onnx-go binaries are CPU-only; always prefer INT8 ONNX weights on CPU so FP32 weights
-	// are never silently loaded onto CPU threads.
-	encPath, decPath, tokPath, _, err := ResolveWhisperFiles(e.baseSTTDir, e.family, false)
+	useCUDA := e.useGPU && runtime.GOOS == "linux"
+	encPath, decPath, tokPath, _, err := ResolveWhisperFiles(e.baseSTTDir, e.family, useCUDA)
 	if err != nil {
 		return err
 	}
 
 	provider := "cpu"
+	if useCUDA {
+		provider = "cuda"
+	}
 	cfg := sherpa.OfflineRecognizerConfig{
 		FeatConfig: sherpa.FeatureConfig{
 			SampleRate: DefaultSampleRate,
@@ -102,6 +105,19 @@ func (e *SherpaWhisperEngine) ensureLoadedLocked(whisperLang string) error {
 	}
 
 	rec := sherpa.NewOfflineRecognizer(&cfg)
+	if rec == nil && provider == "cuda" {
+		// Fall back cleanly to CPU + INT8 weights if CUDA execution provider libraries are unavailable.
+		log.Printf("[STT] Whisper CUDA provider unavailable for %s; falling back to CPU INT8", e.family)
+		cpuEnc, cpuDec, cpuTok, _, cpuErr := ResolveWhisperFiles(e.baseSTTDir, e.family, false)
+		if cpuErr == nil {
+			provider = "cpu"
+			cfg.ModelConfig.Provider = "cpu"
+			cfg.ModelConfig.Whisper.Encoder = cpuEnc
+			cfg.ModelConfig.Whisper.Decoder = cpuDec
+			cfg.ModelConfig.Tokens = cpuTok
+			rec = sherpa.NewOfflineRecognizer(&cfg)
+		}
+	}
 	if rec == nil {
 		return fmt.Errorf("initialize sherpa-onnx OfflineRecognizer (%s) from %s: %w", e.family, e.baseSTTDir, ErrModelNotFound)
 	}
@@ -109,7 +125,11 @@ func (e *SherpaWhisperEngine) ensureLoadedLocked(whisperLang string) error {
 	e.recognizer = rec
 	e.activeConfig = cfg
 	e.activeLang = whisperLang
-	e.provider = fmt.Sprintf("cpu-onnx (%d threads)", e.numThreads)
+	if provider == "cuda" {
+		e.provider = "cuda-onnx"
+	} else {
+		e.provider = fmt.Sprintf("cpu-onnx (%d threads)", e.numThreads)
+	}
 	e.providerAtom.Store(e.provider)
 	tts.ReclaimOSMemory()
 	return nil
@@ -285,6 +305,7 @@ type vadCmd struct {
 type SherpaSegmenter struct {
 	cfg      SegmenterConfig
 	vad      *sherpa.VoiceActivityDetector
+	preRoll  *vadPreRollRing
 	partial  *partialAccumulator
 	cmdCh    chan vadCmd
 	stopCh   chan struct{}
@@ -312,6 +333,9 @@ func NewSherpaSegmenter(cfg SegmenterConfig) (*SherpaSegmenter, error) {
 	}
 	if cfg.MinSpeechMs <= 0 {
 		cfg.MinSpeechMs = DefaultMinSpeechMs
+	}
+	if cfg.PreRollMs <= 0 {
+		cfg.PreRollMs = DefaultPreRollMs
 	}
 	if cfg.MaxSpeechSeconds <= 0 {
 		cfg.MaxSpeechSeconds = DefaultMaxSpeechSec
@@ -354,6 +378,7 @@ func NewSherpaSegmenter(cfg SegmenterConfig) (*SherpaSegmenter, error) {
 	seg := &SherpaSegmenter{
 		cfg:     cfg,
 		vad:     vad,
+		preRoll: newVadPreRollRing(cfg.SampleRate, cfg.PreRollMs, cfg.MaxSpeechSeconds),
 		partial: partialAcc,
 		cmdCh:   make(chan vadCmd, 256),
 		stopCh:  make(chan struct{}),
@@ -371,6 +396,9 @@ func (s *SherpaSegmenter) workerLoop() {
 			switch cmd.kind {
 			case vadCmdSamples:
 				if len(cmd.samples) > 0 && s.vad != nil {
+					if s.preRoll != nil {
+						s.preRoll.appendSamples(cmd.samples)
+					}
 					s.vad.AcceptWaveform(cmd.samples)
 					s.syncSpeechStateAndDrain(cmd.samples)
 				}
@@ -389,6 +417,9 @@ func (s *SherpaSegmenter) workerLoop() {
 				if s.vad != nil {
 					s.vad.Clear()
 					s.vad.Reset()
+				}
+				if s.preRoll != nil {
+					s.preRoll.reset()
 				}
 				if s.partial != nil {
 					s.partial.reset(true)
@@ -418,7 +449,11 @@ func (s *SherpaSegmenter) syncSpeechStateAndDrain(chunk []float32) {
 		front := s.vad.Front()
 		var segSamples []float32
 		if front != nil && len(front.Samples) > 0 {
-			segSamples = slices.Clone(front.Samples)
+			if s.preRoll != nil {
+				segSamples = s.preRoll.prependPreRoll(front.Start, front.Samples)
+			} else {
+				segSamples = slices.Clone(front.Samples)
+			}
 		}
 		s.vad.Pop()
 		if len(segSamples) > 0 {
