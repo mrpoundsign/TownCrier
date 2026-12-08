@@ -420,3 +420,37 @@ func TestRouterCoalesceConsecutiveMessages(t *testing.T) {
 	}
 }
 
+func TestRouterOutgoingRaidFormatting(t *testing.T) {
+	router := NewRouter()
+
+	ev := &Event{
+		Platform:    "twitch",
+		Channel:     "mrpoundsign",
+		Kind:        EventKindOutgoingRaid,
+		UserID:      "9001",
+		UserName:    "peeper49",
+		DisplayName: "Peeper49",
+		Count:       4,
+		Text:        "raided Peeper49 with 4 viewers!",
+	}
+
+	// Default config includes Twitch "outgoing_raid" template (with NaturalizeNames=true).
+	cfg := config.DefaultConfig()
+	res := router.Resolve(ev, cfg)
+	if res.Text != "Raiding Peeper 49 with 4 viewers!" {
+		t.Fatalf("expected default outgoing_raid speech %q, got %q", "Raiding Peeper 49 with 4 viewers!", res.Text)
+	}
+
+	// Without a configured notification template, formatEventText must still use
+	// the EventKindOutgoingRaid template instead of falling back to "{user}: {message}".
+	noNotifCfg := config.DefaultConfig()
+	pCfg := noNotifCfg.Platforms["twitch"]
+	pCfg.Notifications = nil
+	noNotifCfg.Platforms["twitch"] = pCfg
+	resFallback := router.Resolve(ev, noNotifCfg)
+	if resFallback.Text != "Raiding Peeper 49 with 4 viewers!" {
+		t.Fatalf("expected fallback outgoing_raid speech %q, got %q", "Raiding Peeper 49 with 4 viewers!", resFallback.Text)
+	}
+}
+
+

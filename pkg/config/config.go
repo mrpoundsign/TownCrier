@@ -2190,6 +2190,12 @@ func DefaultConfig() *Config {
 						Voice:     "",
 						Threshold: 5,
 					},
+					"outgoing_raid": {
+						Enabled:   true,
+						Template:  "Raiding {user} with {viewers} viewers!",
+						Voice:     "",
+						Threshold: 0,
+					},
 					"redemption": {
 						Enabled:   true,
 						Template:  "{user} redeemed {reward}: {message}",

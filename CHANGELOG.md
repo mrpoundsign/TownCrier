@@ -21,6 +21,9 @@
   - Replaced UI-chrome Unicode emojis and system-fallback symbols with bundled font glyphs, SVG status dots, and `theme.*Icon()` buttons so startup avoids parsing Windows `seguiemj.ttf` COLRv1 tables while keeping Fyne's embedded `EmojiOneColor.otf` for viewer chat messages.
 - **Version (`v0.5.0-beta2`)**: Bumped application, installer, launcher, and plugin version constants to `0.5.0-beta2`.
 
+### Fixed
+- **Twitch Outgoing Raid Speech Formatting (`pkg/chat`, `pkg/config`, `internal/app`, `internal/ui`)**: Added `EventKindOutgoingRaid` formatting (`"Raiding {user} with {count} viewers!"`) in `Router.formatEventText`, a configurable **Outgoing Raid** (`outgoing_raid`) notification entry in `DefaultConfig()` and **Settings → Twitch**, and outgoing raid log/threshold handling so outgoing raids no longer fall back to `"{user}: {message}"` (e.g. `"Peeper 49: raided Peeper49 with 4 viewers!"`).
+
 ---
 
 ## v0.5.0-beta1 — 2026-12-07

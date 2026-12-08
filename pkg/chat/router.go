@@ -415,6 +415,8 @@ func (r *Router) formatEventText(event *Event, spokenName string, pCfg config.Pl
 			}
 		case EventKindRaid:
 			template = "{user} is raiding with {count} viewers!"
+		case EventKindOutgoingRaid:
+			template = "Raiding {user} with {count} viewers!"
 		case EventKindFollow:
 			template = "{user} is now following!"
 		case EventKindWatchStreak:

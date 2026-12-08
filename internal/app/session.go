@@ -3776,13 +3776,23 @@ func formatEventLogRawTextAndEmotes(event *chat.Event) (string, []chat.EmoteSpan
 			return prefix + msg, shiftEmoteSpans(rawEmotes, utf8.RuneCountInString(prefix))
 		}
 		return base, nil
-	case chat.EventKindRaid:
+	case chat.EventKindRaid, chat.EventKindOutgoingRaid:
 		if msg != "" {
 			return msg, rawEmotes
 		}
 		count := event.Count
 		if count <= 0 {
 			count = 1
+		}
+		if event.Kind == chat.EventKindOutgoingRaid {
+			target := strings.TrimSpace(event.DisplayName)
+			if target == "" {
+				target = strings.TrimSpace(event.UserName)
+			}
+			if target != "" {
+				return fmt.Sprintf("Raided %s with %d viewers", target, count), nil
+			}
+			return fmt.Sprintf("Outgoing raid with %d viewers", count), nil
 		}
 		return fmt.Sprintf("Raided with %d viewers", count), nil
 	case chat.EventKindRedemption:
@@ -4072,7 +4082,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 				}
 				if notif.Threshold > 0 {
 					val := event.Amount
-					if event.Kind == chat.EventKindRaid || event.Kind == chat.EventKindGiftSub || event.Kind == chat.EventKindWatchStreak || (event.Kind == chat.EventKindGift && val == 0) || (event.Kind == chat.EventKindBitsBadgeTier && val == 0) {
+					if event.Kind == chat.EventKindRaid || event.Kind == chat.EventKindOutgoingRaid || event.Kind == chat.EventKindGiftSub || event.Kind == chat.EventKindWatchStreak || (event.Kind == chat.EventKindGift && val == 0) || (event.Kind == chat.EventKindBitsBadgeTier && val == 0) {
 						val = float64(event.Count)
 					}
 					if val < notif.Threshold {

@@ -976,6 +976,7 @@ func (v *TwitchTabView) buildNotificationsCard(pCfg config.PlatformConfig) *Sect
 		{"cheer", "Cheer (Bits)", "{user} cheered {amount} bits: {message}", true, true},
 		{"bits_badge_tier", "Bits Badge Tier", "{user} unlocked the {amount} bits badge! {message}", true, true},
 		{"raid", "Raid", "{user} raided with {count} viewers!", true, true},
+		{"outgoing_raid", "Outgoing Raid", "Raiding {user} with {viewers} viewers!", true, true},
 		{"redemption", "Channel Point Redemption", "{user} redeemed {reward}: {message}", false, true},
 		{"charity_donation", "Charity Donation", "{user} donated {amount} {currency} to {reward}! {message}", true, true},
 		{"announcement", "Chat Announcement (/announce)", "Announcement from {user}: {message}", false, false},
