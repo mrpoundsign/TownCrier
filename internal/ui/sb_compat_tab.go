@@ -90,7 +90,7 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 			return
 		}
 		count := srv.BroadcastTestEvent()
-		v.reportStatus(fmt.Sprintf("✓ Sent Twitch.ChatMessage + General.Custom test event (%d client(s) connected).", count))
+		v.reportStatus(fmt.Sprintf("Sent Twitch.ChatMessage + General.Custom test event (%d client(s) connected).", count))
 		v.refreshSBServerStatusLabel(v.currentConfig().Bot)
 	})
 
@@ -412,7 +412,7 @@ func (v *BotTabView) verifySBCSharpScript(script config.BotCSharpScriptDef) {
 				v.reportStatus(msg)
 				return
 			}
-			msg := fmt.Sprintf("✓ Compiled %q cleanly via C# sidecar.", script.ID)
+			msg := fmt.Sprintf("Compiled %q cleanly via C# sidecar.", script.ID)
 			if v.sbCSharpResultLbl != nil {
 				v.sbCSharpResultLbl.SetText(msg)
 			}
@@ -594,7 +594,7 @@ func (v *BotTabView) saveSBServerSettings() {
 			b.StreamerBot.DebugLogging = v.sbDebugLoggingChk.Checked
 		}
 	})
-	v.reportStatus("✓ Saved Streamer.bot WebSocket Server settings.")
+	v.reportStatus("Saved Streamer.bot WebSocket Server settings.")
 }
 
 func (v *BotTabView) saveAndConnectSBBridge() {
@@ -623,7 +623,7 @@ func (v *BotTabView) saveAndConnectSBBridge() {
 				if err != nil {
 					v.reportStatus("Streamer.bot bridge error: " + err.Error())
 				} else {
-					v.reportStatus("✓ Connected to external Streamer.bot WebSocket.")
+					v.reportStatus("Connected to external Streamer.bot WebSocket.")
 				}
 				v.Refresh()
 			})
@@ -646,7 +646,7 @@ func (v *BotTabView) testSBBridgeConnection() {
 				v.reportStatus("Streamer.bot bridge test failed: " + err.Error())
 				return
 			}
-			v.reportStatus(fmt.Sprintf("✓ Streamer.bot reachable (%s v%s — %d action(s))", st.ServerName, st.ServerVersion, st.ActionCount))
+			v.reportStatus(fmt.Sprintf("Streamer.bot reachable (%s v%s — %d action(s))", st.ServerName, st.ServerVersion, st.ActionCount))
 		})
 	}()
 }

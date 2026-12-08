@@ -151,8 +151,8 @@ func TestSettingsViewAutoSave(t *testing.T) {
 	if sess.Config().GlobalChatRules.SpeakNames {
 		t.Error("expected SpeakNames to be updated to false in session")
 	}
-	if lastStatus != "✓ Settings saved." {
-		t.Errorf("expected '✓ Settings saved.', got %q", lastStatus)
+	if lastStatus != "Settings saved." {
+		t.Errorf("expected 'Settings saved.', got %q", lastStatus)
 	}
 }
 
@@ -1713,5 +1713,42 @@ func TestSettingsTranslationIgnorePhrasesUI(t *testing.T) {
 	}
 	if strings.Contains(remoteOut, "MyMemory") {
 		t.Fatalf("expected FormatTestTranslationOutput not to mislabel remote provider as MyMemory, got %q", remoteOut)
+	}
+}
+
+func TestPluginOverlayStyleEditorNoStartupSave(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	w := a.NewWindow("OverlayStyleNoSave")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	sv := NewSettingsView(w, cfg, nil, nil)
+	sv.SetSession(sess)
+
+	ed := newPluginOverlayStyleEditor(sv)
+	defer ed.Close()
+
+	pw := ws.PluginOverlayWidget{
+		Key:        "plug-1:wid-1",
+		PluginUUID: "plug-1",
+		PluginName: "TestPlugin",
+		WidgetID:   "wid-1",
+		Name:       "Widget",
+		StyleSchema: []ws.PluginOverlayWidgetField{
+			{Key: "theme", Label: "Theme", Type: "select", Default: "dark", Options: []ws.PluginOverlaySelectOption{{Label: "Dark", Value: "dark"}, {Label: "Light", Value: "light"}}},
+			{Key: "compact", Label: "Compact", Type: "checkbox", Default: false},
+		},
+	}
+	_ = ed.BuildWidgetContent(pw)
+
+	ed.mu.Lock()
+	timers := len(ed.widgetTimers)
+	ed.mu.Unlock()
+	if timers != 0 {
+		t.Fatalf("expected BuildWidgetContent not to schedule any initial save timer, got %d", timers)
 	}
 }

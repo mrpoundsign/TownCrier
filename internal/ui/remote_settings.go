@@ -104,7 +104,7 @@ func (v *SettingsView) refreshSingleRemoteModeBannerLocked(subsystem string) {
 	if v.session != nil && subsystem != "tts" {
 		rc = v.session.RemoteConfig()
 	} else {
-		cfg = v.currentConfig()
+		cfg = v.readConfig()
 		rc = cfg.Remote
 	}
 	if !rc.Enabled {
@@ -697,7 +697,7 @@ func (v *SettingsView) scanLANRemoteWorkers() {
 				v.remoteEndpointEntry.SetText(beacons[0].URL)
 				v.remoteEnableCheck.SetChecked(true)
 				v.applyRemoteConfig()
-				v.setStatus(fmt.Sprintf("✓ Selected discovered worker %q (%s)", beacons[0].Name, beacons[0].URL))
+				v.setStatus(fmt.Sprintf("Selected discovered worker %q (%s)", beacons[0].Name, beacons[0].URL))
 				return
 			}
 
@@ -720,7 +720,7 @@ func (v *SettingsView) scanLANRemoteWorkers() {
 						v.remoteEndpointEntry.SetText(beacons[i].URL)
 						v.remoteEnableCheck.SetChecked(true)
 						v.applyRemoteConfig()
-						v.setStatus(fmt.Sprintf("✓ Selected discovered worker %q (%s)", beacons[i].Name, beacons[i].URL))
+						v.setStatus(fmt.Sprintf("Selected discovered worker %q (%s)", beacons[i].Name, beacons[i].URL))
 						return
 					}
 				}
@@ -743,11 +743,11 @@ func (v *SettingsView) testRemoteConnection() {
 		info, rtt, err := remote.TestConnection(ctx, endpoint, token)
 		fyne.Do(func() {
 			if err != nil {
-				v.setStatus("⚠️ Remote connection failed: " + err.Error())
+				v.setStatus("Warning: Remote connection failed: " + err.Error())
 				setStatusIndicator(v.remoteServerStatusDot, v.remoteServerStatusLbl, resStatusDotRed, "Offline / Error: "+err.Error())
 				return
 			}
-			v.setStatus(fmt.Sprintf("✓ Connected to %s (%s, %s)", endpoint, info.State, rtt.Round(time.Millisecond)))
+			v.setStatus(fmt.Sprintf("Connected to %s (%s, %s)", endpoint, info.State, rtt.Round(time.Millisecond)))
 			if v.session != nil {
 				if cli := v.session.RemoteClient(); cli != nil {
 					cli.UpdateInfoFromResponse(*info)
@@ -777,7 +777,7 @@ func (v *SettingsView) triggerRemoteEnsureModels() {
 			if err != nil {
 				v.setStatus("Model sync failed: " + err.Error())
 			} else {
-				v.setStatus("✓ Requested models synced to remote worker.")
+				v.setStatus("Requested models synced to remote worker.")
 			}
 			v.refreshRemoteStatusUI()
 		})
@@ -802,7 +802,7 @@ func (v *SettingsView) triggerRemoteCheckUpdates() {
 			if info.UpdatesPending {
 				v.setStatus("Model updates available on remote worker (auto-applies after 1h idle, or click Apply Updates Now).")
 			} else {
-				v.setStatus("✓ All remote worker models are up to date.")
+				v.setStatus("All remote worker models are up to date.")
 			}
 			v.refreshRemoteStatusUI()
 		})
@@ -822,7 +822,7 @@ func (v *SettingsView) triggerRemoteApplyUpdates() {
 			if err != nil {
 				v.setStatus("Remote update failed: " + err.Error())
 			} else {
-				v.setStatus("✓ Remote worker models updated and reloaded.")
+				v.setStatus("Remote worker models updated and reloaded.")
 			}
 			v.refreshRemoteStatusUI()
 		})
@@ -1083,7 +1083,7 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 					dlErr = tts.DownloadModelFamily(modelDir, fam, useGPU, nil)
 				}
 				if dlErr != nil {
-					v.setStatus(fmt.Sprintf("⚠️ Failed to download local model %s: %v", spec.ShortName, dlErr))
+					v.setStatus(fmt.Sprintf("Warning: Failed to download local model %s: %v", spec.ShortName, dlErr))
 					return
 				}
 			}
@@ -1181,7 +1181,7 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 			if v.onModelsChanged != nil {
 				v.onModelsChanged()
 			}
-			v.setStatus("✓ Remote TTS active: " + failover.Provider())
+			v.setStatus("Remote TTS active: " + failover.Provider())
 			v.refreshRemoteModeBanners()
 		})
 	})

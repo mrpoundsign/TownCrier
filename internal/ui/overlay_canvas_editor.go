@@ -667,7 +667,7 @@ func newOverlayCanvasEditor(settings *SettingsView) *overlayCanvasEditor {
 		e.syncResolutionControls()
 		e.syncStageFromState()
 		e.syncRowLabels()
-		e.commitNow("✓ Unified OBS Canvas layout updated.")
+		e.commitNow("Unified OBS Canvas layout updated.")
 	})
 
 	e.widthEnt = NewScrollPassEntry()
@@ -691,7 +691,7 @@ func newOverlayCanvasEditor(settings *SettingsView) *overlayCanvasEditor {
 		e.syncResolutionControls()
 		e.syncStageFromState()
 		e.syncRowLabels()
-		e.commitNow(fmt.Sprintf("✓ Unified OBS Canvas resolution set to %d×%d.", e.canvasW, e.canvasH))
+		e.commitNow(fmt.Sprintf("Unified OBS Canvas resolution set to %d×%d.", e.canvasW, e.canvasH))
 	}
 	e.widthEnt.OnSubmitted = func(string) { applyCustomDims() }
 	e.heightEnt.OnSubmitted = func(string) { applyCustomDims() }
@@ -714,7 +714,7 @@ func newOverlayCanvasEditor(settings *SettingsView) *overlayCanvasEditor {
 			e.syncRowInputs(key)
 			e.syncRowLabels()
 			if commit {
-				e.commitNow("✓ Auto-saved Unified Canvas placement.")
+				e.commitNow("Auto-saved Unified Canvas placement.")
 			}
 		},
 	)
@@ -1045,7 +1045,7 @@ func (e *overlayCanvasEditor) setCoreModuleEnabled(key string, checked bool) {
 	cur.Visible = checked
 	e.layoutMap[key] = cur
 	e.lastOrderSig = ""
-	e.commitNow("✓ Updated Unified Canvas modules.")
+	e.commitNow("Updated Unified Canvas modules.")
 	e.settings.refreshWSStatusLabel()
 	if key == "chat" && e.settings.logsView != nil {
 		e.settings.logsView.refreshLiveLogCards()
@@ -1141,7 +1141,7 @@ func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
 			cur.Visible = checked
 			e.layoutMap[it.key] = cur
 			e.syncStageFromState()
-			e.commitNow("✓ Updated module visibility.")
+			e.commitNow("Updated module visibility.")
 		}
 
 		summaryLbl := widget.NewLabel("")
@@ -1166,7 +1166,7 @@ func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
 			scaleLbl.SetText(fmt.Sprintf("%d%%", sc))
 			e.syncStageFromState()
 			e.syncRowLabels()
-			e.scheduleSave("✓ Auto-saved widget scale.")
+			e.scheduleSave("Auto-saved widget scale.")
 		}
 
 		alignBtn := func(lbl string, fn func(r *ws.UnifiedWidgetLayout)) *widget.Button {
@@ -1179,7 +1179,7 @@ func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
 				e.syncRowInputs(it.key)
 				e.syncStageFromState()
 				e.syncRowLabels()
-				e.commitNow("✓ Aligned module on Unified Canvas.")
+				e.commitNow("Aligned module on Unified Canvas.")
 			})
 			b.Importance = widget.LowImportance
 			return b
@@ -1226,7 +1226,7 @@ func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
 				e.syncRowInputs(it.key)
 				e.syncStageFromState()
 				e.syncRowLabels()
-				e.commitNow("✓ Updated module geometry.")
+				e.commitNow("Updated module geometry.")
 			}
 			ent.OnSubmitted = commitCoord
 			return ent
@@ -1322,7 +1322,7 @@ func (e *overlayCanvasEditor) moveLayer(key string, delta int) {
 	e.rebuildLayerRowsIfNeeded()
 	e.syncStageFromState()
 	e.syncRowLabels()
-	e.commitNow("✓ Updated layer order.")
+	e.commitNow("Updated layer order.")
 }
 
 func (e *overlayCanvasEditor) syncRowInputs(key string) {
@@ -1387,7 +1387,7 @@ func (e *overlayCanvasEditor) resetToDefaults() {
 	e.rebuildLayerRowsIfNeeded()
 	e.syncStageFromState()
 	e.syncRowLabels()
-	e.persistSnapshot(1920, 1080, "", "✓ Reset Unified Canvas Layout to 1920×1080 Default.", false)
+	e.persistSnapshot(1920, 1080, "", "Reset Unified Canvas Layout to 1920×1080 Default.", false)
 }
 
 func (e *overlayCanvasEditor) Close() {

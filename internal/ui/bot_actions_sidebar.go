@@ -137,10 +137,10 @@ func (rend *actionSidebarRowRenderer) sync() {
 			rend.bg.StrokeColor = colorCardHeaderSep
 		}
 		if r.expanded {
-			rend.prefix.Text = "▾"
+			rend.prefix.Text = "v"
 			rend.prefix.Color = colorSkySoft
 		} else {
-			rend.prefix.Text = "▸"
+			rend.prefix.Text = ">"
 			rend.prefix.Color = colorSlateMuted
 		}
 		rend.prefix.TextSize = 12

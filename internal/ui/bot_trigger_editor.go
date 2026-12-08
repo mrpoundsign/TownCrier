@@ -617,7 +617,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 		for _, a := range autoOpts {
 			d2v[a] = a
 		}
-		e.setRewardSuggestions(autoOpts, d2v, "🟡 Loading Twitch custom Channel Points rewards...")
+		e.setRewardSuggestions(autoOpts, d2v, "Loading Twitch custom Channel Points rewards...")
 		if e.session == nil {
 			e.rewardRefreshBtn.Disable()
 			e.rewardHintLbl.SetText("Pick an automatic Twitch reward or type a custom reward title.")
@@ -641,7 +641,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 					if forceRefresh && e.onStatus != nil {
 						e.onStatus("Could not fetch Twitch custom rewards: " + err.Error())
 					}
-					e.rewardHintLbl.SetText("⚪ Connect Twitch OAuth (with broadcaster Channel Points access) to list custom rewards, or type a reward title.")
+					e.rewardHintLbl.SetText("Connect Twitch OAuth (with broadcaster Channel Points access) to list custom rewards, or type a reward title.")
 				})
 				return
 			}
@@ -662,13 +662,13 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 				if e.ctx.Err() != nil || e.fetchGen.Load() != gen {
 					return
 				}
-				e.setRewardSuggestions(opts, nextMap, fmt.Sprintf("🟢 Loaded %d Twitch custom reward(s) + automatic rewards. Type or pick one.", len(rewards)))
+				e.setRewardSuggestions(opts, nextMap, fmt.Sprintf("Loaded %d Twitch custom reward(s) + automatic rewards. Type or pick one.", len(rewards)))
 			})
 		}()
 
 	case evKey == "redemption" && plat == "kick":
 		e.rewardRefreshBtn.Show()
-		e.setRewardSuggestions(nil, map[string]string{}, "🟡 Loading Kick channel rewards...")
+		e.setRewardSuggestions(nil, map[string]string{}, "Loading Kick channel rewards...")
 		if e.session == nil {
 			e.rewardRefreshBtn.Disable()
 			e.rewardHintLbl.SetText("Type a Kick reward title.")
@@ -692,7 +692,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 					if forceRefresh && e.onStatus != nil {
 						e.onStatus("Could not fetch Kick rewards: " + err.Error())
 					}
-					e.setRewardSuggestions(nil, map[string]string{}, "⚪ Connect Kick OAuth to load rewards or type a reward title.")
+					e.setRewardSuggestions(nil, map[string]string{}, "Connect Kick OAuth to load rewards or type a reward title.")
 					return
 				}
 				if len(rewards) == 0 {
@@ -706,7 +706,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 					opts = append(opts, lbl)
 					nextMap[lbl] = rw.Title
 				}
-				e.setRewardSuggestions(opts, nextMap, fmt.Sprintf("🟢 Loaded %d Kick channel reward(s).", len(rewards)))
+				e.setRewardSuggestions(opts, nextMap, fmt.Sprintf("Loaded %d Kick channel reward(s).", len(rewards)))
 			})
 		}()
 
@@ -750,11 +750,11 @@ func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
 		snap := client.DiscoverySnapshot()
 		if isScene {
 			e.setOBSInputOptions(snap.Scenes)
-			e.obsInputHintLbl.SetText(fmt.Sprintf("🟢 Loaded %d OBS scene(s). Leave blank to match any scene change.", len(snap.Scenes)))
+			e.obsInputHintLbl.SetText(fmt.Sprintf("Loaded %d OBS scene(s). Leave blank to match any scene change.", len(snap.Scenes)))
 		} else {
 			opts := sortedOBSInputNames(snap.Inputs, true)
 			e.setOBSInputOptions(opts)
-			e.obsInputHintLbl.SetText(fmt.Sprintf("🟢 Loaded %d OBS input(s) (audio sources first). Leave blank to match any input.", len(opts)))
+			e.obsInputHintLbl.SetText(fmt.Sprintf("Loaded %d OBS input(s) (audio sources first). Leave blank to match any input.", len(opts)))
 		}
 	}
 

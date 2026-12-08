@@ -90,7 +90,7 @@ func (v *BotTabView) runSelectedActionTest() {
 	}
 
 	actName := v.actionName(cfg, selectedAction.ID)
-	v.reportStatus("✓ Executed Test Run: " + actName)
+	v.reportStatus("Executed Test Run: " + actName)
 
 	if v.window == nil {
 		args := buildActionTestRunArgs(selectedAction)
@@ -355,13 +355,13 @@ func buildActionTestResultWidgets(res *bot.ActionRunResult, runErr error) []fyne
 
 		expanded := false
 		var toggleBtn *widget.Button
-		toggleBtn = widget.NewButton(fmt.Sprintf("▸ Test Variables Used (%d)", len(keys)), func() {
+		toggleBtn = widget.NewButton(fmt.Sprintf("> Test Variables Used (%d)", len(keys)), func() {
 			expanded = !expanded
 			if expanded {
-				toggleBtn.SetText(fmt.Sprintf("▾ Test Variables Used (%d)", len(keys)))
+				toggleBtn.SetText(fmt.Sprintf("v Test Variables Used (%d)", len(keys)))
 				argsBox.Show()
 			} else {
-				toggleBtn.SetText(fmt.Sprintf("▸ Test Variables Used (%d)", len(keys)))
+				toggleBtn.SetText(fmt.Sprintf("> Test Variables Used (%d)", len(keys)))
 				argsBox.Hide()
 			}
 			argsBox.Refresh()

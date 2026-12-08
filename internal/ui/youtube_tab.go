@@ -268,7 +268,7 @@ func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *Sectio
 		}
 		v.refreshOAuthState()
 		if v.onStatus != nil {
-			v.onStatus("✓ Disconnected YouTube profile.")
+			v.onStatus("Disconnected YouTube profile.")
 		}
 	})
 
@@ -294,7 +294,7 @@ func (v *YouTubeTabView) buildConnectionCard(pCfg config.PlatformConfig) *Sectio
 		}
 		v.refreshOAuthState()
 		if v.onStatus != nil {
-			v.onStatus("✓ Switched YouTube profile to " + prof.DisplayLabel())
+			v.onStatus("Switched YouTube profile to " + prof.DisplayLabel())
 		}
 	})
 	v.profileRow = container.NewBorder(nil, nil, widget.NewLabel("Connected Profile:"), nil, v.profileSelect)
@@ -399,20 +399,20 @@ func (v *YouTubeTabView) refreshOAuthState() {
 	}
 	if v.modHintLabel != nil {
 		if hasTok {
-			v.modHintLabel.SetText("✓ Authenticated Mode: Direct broadcast, Private & Unlisted stream detection, automatic liveChatId resolution, and Chat Log moderation (Delete, Timeout, Ban) are active.")
+			v.modHintLabel.SetText("Authenticated Mode: Direct broadcast, Private & Unlisted stream detection, automatic liveChatId resolution, and Chat Log moderation (Delete, Timeout, Ban) are active.")
 		} else {
-			v.modHintLabel.SetText("🛡️ Optional OAuth: Sign in with Google/YouTube to enable direct broadcast detection (including Private & Unlisted streams) and Chat Log moderation (Delete, Timeout, Ban).")
+			v.modHintLabel.SetText("Optional OAuth: Sign in with Google/YouTube to enable direct broadcast detection (including Private & Unlisted streams) and Chat Log moderation (Delete, Timeout, Ban).")
 		}
 	}
 	if v.oauthStatusLabel != nil {
 		if hasTok {
 			if channelIdent != "" {
-				v.oauthStatusLabel.SetText("🟢 YouTube OAuth: Connected (" + channelIdent + ")")
+				v.oauthStatusLabel.SetText("YouTube OAuth: Connected (" + channelIdent + ")")
 			} else {
-				v.oauthStatusLabel.SetText("🟢 YouTube OAuth: Connected")
+				v.oauthStatusLabel.SetText("YouTube OAuth: Connected")
 			}
 		} else {
-			v.oauthStatusLabel.SetText("⚪ YouTube OAuth: Not Connected")
+			v.oauthStatusLabel.SetText("YouTube OAuth: Not Connected")
 		}
 	}
 	if v.oauthConnectBtn != nil {
@@ -450,7 +450,7 @@ func (v *YouTubeTabView) startOAuthFlow() {
 		v.oauthConnectBtn.Disable()
 	}
 	if v.oauthStatusLabel != nil {
-		v.oauthStatusLabel.SetText("🟡 Select your Google account & YouTube profile in browser...")
+		v.oauthStatusLabel.SetText("Select your Google account & YouTube profile in browser...")
 	}
 
 	go func() {
@@ -475,12 +475,12 @@ func (v *YouTubeTabView) startOAuthFlow() {
 			v.refreshOAuthState()
 			if err != nil {
 				if v.onStatus != nil {
-					v.onStatus("⚠️ YouTube OAuth error: " + err.Error())
+					v.onStatus("Warning: YouTube OAuth error: " + err.Error())
 				}
 				return
 			}
 			if v.onStatus != nil {
-				v.onStatus("✓ Connected YouTube profile!")
+				v.onStatus("Connected YouTube profile!")
 			}
 		})
 	}()
@@ -793,6 +793,6 @@ func (v *YouTubeTabView) updateConfig(fn func(c *config.Config)) {
 		_ = v.session.UpdateConfig(fn)
 	}
 	if v.onStatus != nil {
-		v.onStatus("✓ Settings saved.")
+		v.onStatus("Settings saved.")
 	}
 }

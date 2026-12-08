@@ -9,6 +9,12 @@ services:
       - OLLAMA_KEEP_ALIVE=30m
     volumes:
       - ./ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
     deploy:
       resources:
         reservations:
@@ -25,7 +31,8 @@ services:
     network_mode: host
     restart: unless-stopped
     depends_on:
-      - ollama
+      ollama:
+        condition: service_healthy
     environment:
       - TOWNCRIER_REMOTE_TOKEN=${TOWNCRIER_REMOTE_TOKEN:-}
     volumes:

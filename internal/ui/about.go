@@ -25,7 +25,7 @@ import (
 var thirdPartyNotices string
 
 var (
-	AppVersion = "v0.5.0-beta1"
+	AppVersion = "v0.5.0-beta2"
 )
 
 const (

@@ -2184,12 +2184,12 @@ func (v *LogsView) ttsStatusIcons(e eventlog.Entry) *fyne.Container {
 		eventlog.OutcomeDroppedDisabled,
 		eventlog.OutcomeDroppedThreshold,
 		eventlog.OutcomeDroppedSanitized:
-		return topAlign(v.newHoverMutedStatus("⊘ Filtered", mutedFiltered, tip, onVoiceTap))
+		return topAlign(v.newHoverMutedStatus("Filtered", mutedFiltered, tip, onVoiceTap))
 	default:
 		if !e.PassedFilters {
-			return topAlign(v.newHoverMutedStatus("⊘ Filtered", mutedFiltered, tip, onVoiceTap))
+			return topAlign(v.newHoverMutedStatus("Filtered", mutedFiltered, tip, onVoiceTap))
 		}
-		return topAlign(v.newHoverMutedStatus("✓ Spoken", mutedSpoken, tip, onVoiceTap))
+		return topAlign(v.newHoverMutedStatus("Spoken", mutedSpoken, tip, onVoiceTap))
 	}
 }
 

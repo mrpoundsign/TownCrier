@@ -465,12 +465,12 @@ func (m *templateHelpMarker) showDialog() {
 			a.Clipboard().SetContent(variable)
 		}
 		if m.onStatus != nil {
-			m.onStatus("✓ Copied " + variable + " to clipboard")
+			m.onStatus("Copied " + variable + " to clipboard")
 		}
 		if m.target != nil {
-			statusLabel.Text = "✓ Inserted " + variable + " (copied to clipboard)"
+			statusLabel.Text = "Inserted " + variable + " (copied to clipboard)"
 		} else {
-			statusLabel.Text = "✓ Copied " + variable + " to clipboard"
+			statusLabel.Text = "Copied " + variable + " to clipboard"
 		}
 		statusLabel.Show()
 		statusLabel.Refresh()

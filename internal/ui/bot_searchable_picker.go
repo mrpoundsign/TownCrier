@@ -351,13 +351,16 @@ func openSearchablePickerDialog(
 		for i, it := range currentMatches {
 			item := it
 			isSelected := selectedKey != "" && (strings.EqualFold(item.Key, selectedKey) || strings.EqualFold(item.Label, selectedKey))
-			btnText := item.Label
+			var btn *widget.Button
 			if isSelected {
-				btnText = "✓ " + item.Label
+				btn = widget.NewButtonWithIcon(item.Label, theme.ConfirmIcon(), func() {
+					pickItem(item)
+				})
+			} else {
+				btn = widget.NewButton(item.Label, func() {
+					pickItem(item)
+				})
 			}
-			btn := widget.NewButton(btnText, func() {
-				pickItem(item)
-			})
 			btn.Alignment = widget.ButtonAlignLeading
 			if isSelected {
 				btn.Importance = widget.HighImportance

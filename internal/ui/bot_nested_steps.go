@@ -338,7 +338,7 @@ func (h *subActionDragHandle) DragEnd() {
 		}
 	})
 	if moved {
-		v.reportStatus("✓ Moved step: " + slot.label)
+		v.reportStatus("Moved step: " + slot.label)
 	}
 }
 
@@ -1085,7 +1085,7 @@ func (v *BotTabView) renderSubActionRows(
 		var moveBtn *widget.Button
 		if hasBranching && v.window != nil {
 			moveTargets := collectSubActionMoveTargets(&actSnap, curLoc)
-			moveBtn = widget.NewButton("⇄", func() {
+			moveBtn = widget.NewButton("<->", func() {
 				targets := moveTargets
 				if len(targets) == 0 {
 					return
@@ -1122,7 +1122,7 @@ func (v *BotTabView) renderSubActionRows(
 								v.expandAncestorsForPath(cfg.Actions[aIdx].ID, &cfg.Actions[aIdx], adjPath)
 							}
 						})
-						v.reportStatus("✓ Moved step to " + chosen.label)
+						v.reportStatus("Moved step to " + chosen.label)
 					},
 				)
 			})
@@ -1169,7 +1169,7 @@ func (v *BotTabView) renderSubActionRows(
 					deleted = true
 				})
 				if deleted {
-					v.reportStatus("✓ Deleted step.")
+					v.reportStatus("Deleted step.")
 				}
 			})
 		})
@@ -1184,9 +1184,9 @@ func (v *BotTabView) renderSubActionRows(
 		if step.Kind == "if_else" && depth < maxSubActionNestingDepth {
 			expandKey := v.ifStepExpandKey(actionID, curPath, step, stepIdx)
 			ifExpanded := v.expandedIfSteps != nil && v.expandedIfSteps[expandKey]
-			toggleText := "▸"
+			toggleText := ">"
 			if ifExpanded {
-				toggleText = "▾"
+				toggleText = "v"
 			}
 			toggleBtn := widget.NewButton(toggleText, func() {
 				if v.expandedIfSteps == nil {
@@ -1420,7 +1420,7 @@ func (v *BotTabView) openCSharpStepViewerDialog(b config.BotAutomationConfig, sa
 					v.reportStatus(msg)
 					return
 				}
-				msg := fmt.Sprintf("✓ Compiled %q cleanly (%d lines).", scriptName, lines)
+				msg := fmt.Sprintf("Compiled %q cleanly (%d lines).", scriptName, lines)
 				resultLbl.SetText(msg)
 				v.reportStatus(msg)
 			})

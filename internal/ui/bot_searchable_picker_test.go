@@ -307,7 +307,6 @@ func TestOpenSearchablePickerDialogMultiGroupEmptyInitialAndSearch(t *testing.T)
 	catSelect.SetSelected("Audio & Media")
 	audioBtns := collectPickerButtons(topOverlay)
 	require.Contains(t, audioBtns, "Mute / Unmute / Toggle Input")
-	require.NotContains(t, audioBtns, "✓ Switch Scene")
 	require.NotContains(t, audioBtns, "Switch Scene")
 
 	// Clear overlay and verify searching across all groups without picking a category.

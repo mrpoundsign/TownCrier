@@ -135,14 +135,14 @@ func TriggerManualUpdateCheck(parent fyne.Window, session *app.Session, onStatus
 		rel, isNewer, err := checker.CheckLatest(ctx, AppVersion)
 		fyne.Do(func() {
 			if err != nil {
-				msg := "⚠️ Update check failed: " + err.Error()
+				msg := "Warning: Update check failed: " + err.Error()
 				if onStatus != nil {
 					onStatus(msg)
 				}
 				return
 			}
 			if !isNewer || rel == nil {
-				msg := "✓ TownCrier " + AppVersion + " is up to date."
+				msg := "TownCrier " + AppVersion + " is up to date."
 				if onStatus != nil {
 					onStatus(msg)
 				} else if parent != nil {
@@ -152,7 +152,7 @@ func TriggerManualUpdateCheck(parent fyne.Window, session *app.Session, onStatus
 			}
 
 			if onStatus != nil {
-				onStatus("⬆ Update available: TownCrier v" + rel.Version)
+				onStatus("↑ Update available: TownCrier v" + rel.Version)
 			}
 			ShowTownCrierUpdateDialog(parent, session, rel)
 		})

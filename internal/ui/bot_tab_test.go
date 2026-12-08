@@ -403,7 +403,7 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 	btv.selectedActionID = "act-999"
 	btv.runSelectedActionTest()
 	btv.waitTestRun()
-	require.Equal(t, "✓ Executed Test Run: Hype Wave", statusMsg)
+	require.Equal(t, "Executed Test Run: Hype Wave", statusMsg)
 }
 
 func TestBotTriggerEditorOBSMutePresetAndFilters(t *testing.T) {
@@ -2807,7 +2807,7 @@ func TestBotTabView_ExpandableVariableEditingAndRenameRefactor(t *testing.T) {
 		}
 	})
 	for _, b := range btns {
-		if b.Text == "✕" {
+		if b.Text == "×" {
 			test.Tap(b)
 			break
 		}

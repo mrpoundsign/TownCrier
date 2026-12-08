@@ -801,7 +801,7 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 			onAssignVoice(platform, username)
 		}
 		if onStatus != nil {
-			onStatus("✓ Assigned voice for " + username)
+			onStatus("Assigned voice for " + username)
 		}
 	}, win)
 }

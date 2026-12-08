@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +40,10 @@ const (
 var (
 	defaultAvatarCacheOnce sync.Once
 	defaultAvatarCacheInst *AvatarCache
+
+	decodedAvatarMu  sync.Mutex
+	decodedAvatarImg = make(map[fyne.Resource]decodedAvatarEntry)
+	decodedAvatarSeq uint64
 
 	avatarFallbackPalette = []color.NRGBA{
 		{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF},
@@ -91,6 +96,65 @@ var (
 		'?': {0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04},
 	}
 )
+
+type decodedAvatarEntry struct {
+	img image.Image
+	seq uint64
+}
+
+// decodedAvatarImage decodes raster bytes from res at most once and caches the resulting
+// image.Image (bounded by avatarMaxMemoryItems) so repeated UI refreshes and duplicate chat
+// rows share one decoded pixel buffer instead of re-decoding PNG bytes on every Refresh.
+func decodedAvatarImage(res fyne.Resource) image.Image {
+	if res == nil {
+		return nil
+	}
+	rt := reflect.TypeOf(res)
+	comparable := rt != nil && rt.Comparable()
+	if comparable {
+		decodedAvatarMu.Lock()
+		if entry, ok := decodedAvatarImg[res]; ok {
+			decodedAvatarSeq++
+			entry.seq = decodedAvatarSeq
+			decodedAvatarImg[res] = entry
+			decodedAvatarMu.Unlock()
+			return entry.img
+		}
+		decodedAvatarMu.Unlock()
+	}
+	data := res.Content()
+	if len(data) == 0 {
+		return nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil || img == nil {
+		return nil
+	}
+	if comparable {
+		decodedAvatarMu.Lock()
+		decodedAvatarSeq++
+		decodedAvatarImg[res] = decodedAvatarEntry{img: img, seq: decodedAvatarSeq}
+		for len(decodedAvatarImg) > avatarMaxMemoryItems {
+			var oldestKey fyne.Resource
+			var oldestSeq uint64
+			for k, v := range decodedAvatarImg {
+				if k == res {
+					continue
+				}
+				if oldestKey == nil || v.seq < oldestSeq {
+					oldestKey = k
+					oldestSeq = v.seq
+				}
+			}
+			if oldestKey == nil {
+				break
+			}
+			delete(decodedAvatarImg, oldestKey)
+		}
+		decodedAvatarMu.Unlock()
+	}
+	return img
+}
 
 // DefaultAvatarCache returns the process-wide shared circular avatar cache.
 func DefaultAvatarCache() *AvatarCache {
@@ -559,10 +623,15 @@ func (w *avatarIconWidget) CreateRenderer() fyne.WidgetRenderer {
 	w.mu.Lock()
 	res := w.res
 	w.mu.Unlock()
-	img := canvas.NewImageFromResource(res)
+	var img *canvas.Image
+	if dec := decodedAvatarImage(res); dec != nil {
+		img = canvas.NewImageFromImage(dec)
+	} else {
+		img = canvas.NewImageFromResource(res)
+	}
 	img.FillMode = canvas.ImageFillContain
 	img.SetMinSize(w.minSize)
-	return &avatarIconRenderer{w: w, img: img}
+	return &avatarIconRenderer{w: w, img: img, lastRes: res}
 }
 
 func (w *avatarIconWidget) MouseIn(*desktop.MouseEvent) {
@@ -580,8 +649,9 @@ func (w *avatarIconWidget) MouseOut() {
 }
 
 type avatarIconRenderer struct {
-	w   *avatarIconWidget
-	img *canvas.Image
+	w       *avatarIconWidget
+	img     *canvas.Image
+	lastRes fyne.Resource
 }
 
 func (r *avatarIconRenderer) Destroy() {}
@@ -606,6 +676,16 @@ func (r *avatarIconRenderer) Refresh() {
 	r.w.mu.Lock()
 	res := r.w.res
 	r.w.mu.Unlock()
-	r.img.Resource = res
+	if res == r.lastRes {
+		return
+	}
+	r.lastRes = res
+	if dec := decodedAvatarImage(res); dec != nil {
+		r.img.Resource = nil
+		r.img.Image = dec
+	} else {
+		r.img.Image = nil
+		r.img.Resource = res
+	}
 	r.img.Refresh()
 }

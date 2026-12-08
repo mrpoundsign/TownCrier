@@ -515,7 +515,7 @@ func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.Vie
 		})
 
 		v.refreshTable()
-		v.setStatus("✓ Saved override for " + formatViewerAccountsTitle(vc))
+		v.setStatus("Saved override for " + formatViewerAccountsTitle(vc))
 	}, v.window)
 	dlg.Resize(fyne.NewSize(580, 480))
 	dlg.Show()
@@ -527,5 +527,5 @@ func (v *ViewersTabView) deleteViewer(key string) {
 		delete(cfg.Viewers, strings.ToLower(key))
 	})
 	v.refreshTable()
-	v.setStatus("✓ Override removed.")
+	v.setStatus("Override removed.")
 }

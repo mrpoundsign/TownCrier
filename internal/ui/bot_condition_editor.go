@@ -357,7 +357,7 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 		if e.obsClient == nil {
 			e.rhsRefreshBtn.Disable()
 			e.setRHSOptions(nil)
-			e.rhsHintLbl.SetText("⚪ Connect OBS in Bot → OBS Studio to populate scene dropdowns (or type a scene name / %value%).")
+			e.rhsHintLbl.SetText("Connect OBS in Bot → OBS Studio to populate scene dropdowns (or type a scene name / %value%).")
 			return
 		}
 		snap := e.obsClient.DiscoverySnapshot()
@@ -372,14 +372,14 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 			if len(snap.Scenes) == 0 {
 				e.setRHSOptions(nil)
 			}
-			e.rhsHintLbl.SetText("⚪ OBS disconnected — connect in Bot → OBS Studio to list scenes, or type a scene name.")
+			e.rhsHintLbl.SetText("OBS disconnected — connect in Bot → OBS Studio to list scenes, or type a scene name.")
 			return
 		}
 		e.rhsRefreshBtn.Enable()
 		if len(snap.Scenes) > 0 {
-			e.rhsHintLbl.SetText(fmt.Sprintf("🟢 Pick from %d OBS scenes or type a scene name / %%value%%.", len(snap.Scenes)))
+			e.rhsHintLbl.SetText(fmt.Sprintf("Pick from %d OBS scenes or type a scene name / %%value%%.", len(snap.Scenes)))
 		} else {
-			e.rhsHintLbl.SetText("🟡 Loading OBS scenes...")
+			e.rhsHintLbl.SetText("Loading OBS scenes...")
 		}
 		gen := e.scenesGen.Add(1)
 		go func() {
@@ -399,7 +399,7 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 					return
 				}
 				e.setRHSOptions(scenes)
-				e.rhsHintLbl.SetText(fmt.Sprintf("🟢 Pick from %d OBS scenes or type a scene name / %%value%%.", len(scenes)))
+				e.rhsHintLbl.SetText(fmt.Sprintf("Pick from %d OBS scenes or type a scene name / %%value%%.", len(scenes)))
 			})
 		}()
 

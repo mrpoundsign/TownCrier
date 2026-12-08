@@ -65,7 +65,7 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 		if ed.syncing {
 			return
 		}
-		ed.scheduleSave("✓ Saved desktop log appearance settings.")
+		ed.scheduleSave("Saved desktop log appearance settings.")
 	}
 
 	makeCheck := func(label string, checked bool) *widget.Check {
@@ -179,7 +179,7 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 			if ed.syncedInfoLabel != nil {
 				ed.syncedInfoLabel.Show()
 			}
-			ed.persistSyncMode(true, "", "✓ Desktop logs synced to Live Chat Overlay style.")
+			ed.persistSyncMode(true, "", "Desktop logs synced to Live Chat Overlay style.")
 		} else {
 			var seedJSON string
 			if ed.view != nil && ed.view.session != nil && ed.view.session.Config() != nil {
@@ -200,7 +200,7 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 				ed.syncedInfoLabel.Hide()
 			}
 			ed.customBox.Show()
-			ed.persistSyncMode(false, seedJSON, "✓ Customized desktop log appearance independently.")
+			ed.persistSyncMode(false, seedJSON, "Customized desktop log appearance independently.")
 		}
 		relayout()
 	})
@@ -325,7 +325,7 @@ func (e *logStyleEditor) resetToDefault() {
 			c.Logging.LogStyleJSON = ""
 		})
 	}
-	e.notifyUpdated("✓ Reset desktop log appearance to Obsidian Slate defaults.", false)
+	e.notifyUpdated("Reset desktop log appearance to Obsidian Slate defaults.", false)
 }
 
 func (e *logStyleEditor) Close() {

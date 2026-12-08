@@ -180,9 +180,11 @@ func VoiceDisplayName(voiceID string) string {
 	if b, ok := CustomVoiceBlendByID(id); ok {
 		return FormatCustomBlendLabel(b)
 	}
-	for _, v := range AllVoiceOptions() {
-		if v.ID == id {
-			return v.Label
+	for _, spec := range AllModelFamilies {
+		for _, v := range spec.Voices {
+			if v.ID == id {
+				return v.Label
+			}
 		}
 	}
 	if id == "" {
@@ -201,9 +203,16 @@ func VoiceIDFromLabel(labelOrID string) string {
 		return b.ID
 	}
 	lower := strings.ToLower(s)
-	for _, v := range AllVoiceOptions() {
-		if strings.EqualFold(v.Label, s) || v.ID == lower {
-			return v.ID
+	for _, spec := range AllModelFamilies {
+		for _, v := range spec.Voices {
+			if strings.EqualFold(v.Label, s) || v.ID == lower {
+				return v.ID
+			}
+		}
+	}
+	for _, b := range CustomVoiceBlends() {
+		if b.ID == lower || strings.EqualFold(FormatCustomBlendLabel(b), s) {
+			return b.ID
 		}
 	}
 	// Check if label ends with "(id)"

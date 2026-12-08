@@ -421,7 +421,7 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 			if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
 				a.Clipboard().SetContent(shaFull)
 			}
-			v.reportStatus("✓ Copied SHA-256 fingerprint for " + p.Name)
+			v.reportStatus("Copied SHA-256 fingerprint for " + p.Name)
 		})
 		copyBtn.Importance = widget.MediumImportance
 		metaBoxContent.Add(NewFormRow(80, "SHA-256:", container.NewBorder(nil, nil, nil, container.NewCenter(copyBtn), shaLbl)))

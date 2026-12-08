@@ -57,8 +57,8 @@ func TestYouTubeTabViewBuild(t *testing.T) {
 	if ytView.hintLabel.Visible() || ytView.channelRow.Visible() {
 		t.Error("expected Zero-Config hintLabel and channelRow to be hidden when YouTube OAuth is connected")
 	}
-	if ytView.oauthStatusLabel.Text != "🟢 YouTube OAuth: Connected (@mrpoundsign)" {
-		t.Errorf("oauthStatusLabel.Text = %q, want %q", ytView.oauthStatusLabel.Text, "🟢 YouTube OAuth: Connected (@mrpoundsign)")
+	if ytView.oauthStatusLabel.Text != "YouTube OAuth: Connected (@mrpoundsign)" {
+		t.Errorf("oauthStatusLabel.Text = %q, want %q", ytView.oauthStatusLabel.Text, "YouTube OAuth: Connected (@mrpoundsign)")
 	}
 	if ytView.channelEntry.Text != "mrpoundsign" {
 		t.Errorf("expected empty channelEntry to auto-fill 'mrpoundsign', got %q", ytView.channelEntry.Text)

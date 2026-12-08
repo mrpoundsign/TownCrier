@@ -249,7 +249,7 @@ func (v *LogsView) saveLiveLogPreset(p config.LiveLogPreset) {
 	if v.onLiveLogsChanged != nil {
 		v.onLiveLogsChanged()
 	}
-	v.setStatus(fmt.Sprintf("✓ Saved Live Log '%s'.", p.Name))
+	v.setStatus(fmt.Sprintf("Saved Live Log '%s'.", p.Name))
 }
 
 func (v *LogsView) deleteLiveLogPreset(id string) {
@@ -277,7 +277,7 @@ func (v *LogsView) deleteLiveLogPreset(id string) {
 	if v.onLiveLogsChanged != nil {
 		v.onLiveLogsChanged()
 	}
-	v.setStatus("✓ Removed Live Log card.")
+	v.setStatus("Removed Live Log card.")
 }
 
 // OpenLiveLogWindow opens or focuses a zero-chrome pop-out window for the given LiveLogPreset.
@@ -605,13 +605,13 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	nameEntry.SetPlaceHolder("Live Log Name (e.g. Latest Session, Twitch Alerts)...")
 	nameEntry.SetText(preset.Name)
 
-	hideBotsCheck := widget.NewCheck("🤖 Hide Bots", nil)
+	hideBotsCheck := widget.NewCheck("Hide Bots", nil)
 	hideBotsCheck.SetChecked(preset.HideBots)
 
-	showSummaryCheck := widget.NewCheck("📊 Show Alerts Summary", nil)
+	showSummaryCheck := widget.NewCheck("Show Alerts Summary", nil)
 	showSummaryCheck.SetChecked(preset.ShowSummary)
 
-	showChatInputCheck := widget.NewCheck("💬 Send Chat Bar", nil)
+	showChatInputCheck := widget.NewCheck("Send Chat Bar", nil)
 	showChatInputCheck.SetChecked(preset.ShowChatInput)
 
 	sessionOpts := []string{sessionOptionLatest, sessionOptionAll}

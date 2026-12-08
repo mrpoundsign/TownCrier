@@ -225,13 +225,13 @@ func TestMainWindowPlatformStatusResolution(t *testing.T) {
 		mw.Window.Close()
 	}()
 
-	// 1. Disabled platform returns ⚪ Inactive
+	// 1. Disabled platform returns gray Inactive
 	dot, tip := mw.resolvePlatformStatus("twitch", "disconnected", "")
-	if dot != "⚪" || tip != "Twitch: Inactive" {
-		t.Errorf("expected ⚪ Twitch: Inactive, got %s %s", dot, tip)
+	if dot != "gray" || tip != "Twitch: Inactive" {
+		t.Errorf("expected gray Twitch: Inactive, got %s %s", dot, tip)
 	}
 
-	// 2. Enabled but no channel returns 🟡 Enabled (No Channel Configured)
+	// 2. Enabled but no channel returns yellow Enabled (No Channel Configured)
 	c := session.Config()
 	pCfg := c.Platforms["twitch"]
 	pCfg.Enabled = true
@@ -240,8 +240,8 @@ func TestMainWindowPlatformStatusResolution(t *testing.T) {
 	_ = session.ReloadConfig(c)
 
 	dot, tip = mw.resolvePlatformStatus("twitch", "disconnected", "")
-	if dot != "🟡" || tip != "Twitch: Enabled (No Channel Configured)" {
-		t.Errorf("expected 🟡 Twitch: Enabled (No Channel Configured), got %s %s", dot, tip)
+	if dot != "yellow" || tip != "Twitch: Enabled (No Channel Configured)" {
+		t.Errorf("expected yellow Twitch: Enabled (No Channel Configured), got %s %s", dot, tip)
 	}
 
 	// 3. Enabled with channel configured
@@ -250,29 +250,29 @@ func TestMainWindowPlatformStatusResolution(t *testing.T) {
 	_ = session.ReloadConfig(c)
 
 	dot, tip = mw.resolvePlatformStatus("twitch", "connected", "#streamer")
-	if dot != "🟢" || tip != "Twitch: Live (#streamer)" {
-		t.Errorf("expected 🟢 Twitch: Live (#streamer), got %s %s", dot, tip)
+	if dot != "green" || tip != "Twitch: Live (#streamer)" {
+		t.Errorf("expected green Twitch: Live (#streamer), got %s %s", dot, tip)
 	}
 
 	dot, tip = mw.resolvePlatformStatus("twitch", "waiting", "")
-	if dot != "🟡" || tip != "Twitch: Waiting for stream..." {
-		t.Errorf("expected 🟡 Twitch: Waiting for stream..., got %s %s", dot, tip)
+	if dot != "yellow" || tip != "Twitch: Waiting for stream..." {
+		t.Errorf("expected yellow Twitch: Waiting for stream..., got %s %s", dot, tip)
 	}
 
 	dot, tip = mw.resolvePlatformStatus("twitch", "connecting", "")
-	if dot != "🟡" || tip != "Twitch: Connecting..." {
-		t.Errorf("expected 🟡 Twitch: Connecting..., got %s %s", dot, tip)
+	if dot != "yellow" || tip != "Twitch: Connecting..." {
+		t.Errorf("expected yellow Twitch: Connecting..., got %s %s", dot, tip)
 	}
 
 	dot, tip = mw.resolvePlatformStatus("twitch", "disconnected", "network down")
-	if dot != "🔴" || tip != "Twitch: Disconnected (network down)" {
-		t.Errorf("expected 🔴 Twitch: Disconnected (network down), got %s %s", dot, tip)
+	if dot != "red" || tip != "Twitch: Disconnected (network down)" {
+		t.Errorf("expected red Twitch: Disconnected (network down), got %s %s", dot, tip)
 	}
 
 	// 4. Test updatePlatformBadge propagates to status badge widget
 	mw.updatePlatformBadge("twitch", "connected", "live")
-	if mw.twitchStatusDot.StatusDot() != "🟢" {
-		t.Errorf("expected badge status dot 🟢, got %s", mw.twitchStatusDot.StatusDot())
+	if mw.twitchStatusDot.StatusDot() != "green" {
+		t.Errorf("expected badge status dot green, got %s", mw.twitchStatusDot.StatusDot())
 	}
 	if mw.twitchStatusDot.Tooltip() != "Twitch: Live (live)" {
 		t.Errorf("expected badge tooltip 'Twitch: Live (live)', got %s", mw.twitchStatusDot.Tooltip())
@@ -783,5 +783,33 @@ func TestMainWindowRemoteStatusPill(t *testing.T) {
 	}, "")
 	if mw.remotePillDot.Resource != resStatusDotGreen || !strings.Contains(mw.remotePillBtn.Text, "RTX 2070 SUPER") {
 		t.Fatalf("expected Green RTX 2070 SUPER pill, got %q", mw.remotePillBtn.Text)
+	}
+}
+
+func TestMainWindowLazyBuildsBotTab(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	mw := NewMainWindow(appObj, sess)
+	defer mw.Window.Close()
+
+	if mw.botTab == nil {
+		t.Fatal("expected botTab controller to be initialized")
+	}
+	if mw.botObj != nil {
+		t.Fatal("expected botObj to remain nil until TabIndexBot is selected")
+	}
+
+	mw.SelectTab(TabIndexBot)
+	if mw.botObj == nil {
+		t.Fatal("expected SelectTab(TabIndexBot) to lazily build botObj")
+	}
+	if !mw.botObj.Visible() {
+		t.Fatal("expected lazily built botObj to be visible after SelectTab(TabIndexBot)")
 	}
 }

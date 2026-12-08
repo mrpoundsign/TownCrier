@@ -156,3 +156,36 @@ func TestSessionRemoteSTTOnlyRequiresLocalVad(t *testing.T) {
 		t.Fatalf("expected *stt.FailoverEngine, got %T", eng)
 	}
 }
+
+func TestSessionConfigSnapshotImmutability(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.WindowWidth = 1024
+	cfg.Audio.Volume = 0.8
+	s := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = s.Close() }()
+
+	snap1 := s.ConfigSnapshot()
+	if snap1 == nil || snap1.WindowWidth != 1024 {
+		t.Fatalf("unexpected initial snapshot: %+v", snap1)
+	}
+
+	if err := s.SaveWindowGeometry(1280, 720, true); err != nil {
+		t.Fatalf("SaveWindowGeometry: %v", err)
+	}
+	snap2 := s.ConfigSnapshot()
+	if snap1.WindowWidth != 1024 || snap1.WindowMaximized {
+		t.Fatal("SaveWindowGeometry mutated prior ConfigSnapshot in place")
+	}
+	if snap2.WindowWidth != 1280 || snap2.WindowHeight != 720 || !snap2.WindowMaximized {
+		t.Fatalf("expected updated window geometry in new snapshot, got %dx%d max=%v", snap2.WindowWidth, snap2.WindowHeight, snap2.WindowMaximized)
+	}
+
+	s.SetAudioVolume(0.45)
+	snap3 := s.ConfigSnapshot()
+	if snap2.Audio.Volume != 0.8 {
+		t.Fatalf("SetAudioVolume mutated prior ConfigSnapshot in place: got %v", snap2.Audio.Volume)
+	}
+	if snap3.Audio.Volume != 0.45 {
+		t.Fatalf("expected updated volume 0.45, got %v", snap3.Audio.Volume)
+	}
+}

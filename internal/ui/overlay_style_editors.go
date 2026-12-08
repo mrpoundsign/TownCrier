@@ -352,7 +352,7 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 		if e.syncing {
 			return
 		}
-		e.scheduleSave("✓ Auto-saved & Live-Updated Chat & Now-Speaking Style.")
+		e.scheduleSave("Auto-saved & Live-Updated Chat & Now-Speaking Style.")
 	}
 
 	makeSliderRow := func(minV, maxV, initV float64, unit string, onChange func()) (*widget.Slider, *widget.Label) {
@@ -428,8 +428,8 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 	e.platformNameColors = makeCheck("Color Usernames by Platform", false)
 	e.platformRowColors = makeCheck("Color Message Background by Platform", false)
 	e.eventTypeColors = makeCheck("Colorize by Event Type", true)
-	e.showStatusIcon = makeCheck("Show TTS Status Icons (🗣️ / ⏳)", true)
-	e.showOriginalTrans = makeCheck("Show Original Foreign Text Line (🌐)", true)
+	e.showStatusIcon = makeCheck("Show TTS Status Icons (Speaking / Queued)", true)
+	e.showOriginalTrans = makeCheck("Show Original Foreign Text Line", true)
 
 	e.platBgTwitch = newOverlayColorField(win, "Twitch Background", "#1c1433", false, 100, onChanged)
 	e.platBgYouTube = newOverlayColorField(win, "YouTube Background", "#2a1219", false, 100, onChanged)
@@ -449,7 +449,7 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 		func() bool { return e.syncing },
 		func() *config.Config {
 			if e.settings != nil {
-				return e.settings.currentConfig()
+				return e.settings.readConfig()
 			}
 			return nil
 		},
@@ -462,7 +462,7 @@ func newChatTTSStyleEditor(settings *SettingsView) *chatTTSStyleEditor {
 	e.chatBorderColor = newOverlayColorField(win, "Card Border Color", "#38bdf8", false, 100, onChanged)
 	e.chatNameColor = newOverlayColorField(win, "Username Color", "#38bdf8", false, 100, onChanged)
 	e.chatTextColor = newOverlayColorField(win, "Message Text Color", "#f8fafc", false, 100, onChanged)
-	e.chatTransColor = newOverlayColorField(win, "Original Foreign Text (🌐) Color", "#bae6fd", false, 100, onChanged)
+	e.chatTransColor = newOverlayColorField(win, "Original Foreign Text Color", "#bae6fd", false, 100, onChanged)
 	e.chatShowBorders = makeCheck("Show Card Borders & Drop Shadow", true)
 	e.chatFontScaleSld, e.chatFontScaleLbl = makeSliderRow(70, 200, 100, "%", onChanged)
 	e.chatCardRadiusSld, e.chatCardRadiusLbl = makeSliderRow(0, 24, 10, "px", onChanged)
@@ -855,7 +855,7 @@ func (e *chatTTSStyleEditor) resetToDefault() {
 	e.mu.Unlock()
 
 	e.applyState(ws.DefaultChatTTSOverlayStyle())
-	e.persist("", "", "✓ Reset Chat & Now-Speaking Style to Default Obsidian Slate.", false)
+	e.persist("", "", "Reset Chat & Now-Speaking Style to Default Obsidian Slate.", false)
 }
 
 func (e *chatTTSStyleEditor) Close() {
@@ -1027,7 +1027,7 @@ func newSubtitlesStyleEditor(settings *SettingsView) *subtitlesStyleEditor {
 		if e.syncing {
 			return
 		}
-		e.scheduleSave("✓ Auto-saved & Live-Updated Voice Subtitles Style.")
+		e.scheduleSave("Auto-saved & Live-Updated Voice Subtitles Style.")
 	}
 
 	e.bgColor = newOverlayColorField(win, "Card Background", "#0f172a", true, 90, onChanged)
@@ -1413,16 +1413,16 @@ func (e *subtitlesStyleEditor) resetToDefault() {
 		}
 		e.settings.syncVoiceSubtitlesMaxLinesSelect()
 	}
-	e.persist("", "", "✓ Reset Voice Subtitles Style to Default Obsidian Slate.", false)
+	e.persist("", "", "Reset Voice Subtitles Style to Default Obsidian Slate.", false)
 }
 
 func (e *subtitlesStyleEditor) persistMaxLines(lines int) {
 	if e.settings == nil {
 		return
 	}
-	msg := fmt.Sprintf("✓ Solo CC overlay max lines set to %d.", lines)
+	msg := fmt.Sprintf("Solo CC overlay max lines set to %d.", lines)
 	if lines < 0 {
-		msg = "✓ Solo CC overlay line limit set to Unlimited."
+		msg = "Solo CC overlay line limit set to Unlimited."
 	}
 	if e.settings.session != nil {
 		_ = e.settings.session.UpdateConfig(func(c *config.Config) {
@@ -1731,12 +1731,15 @@ func (e *pluginOverlayStyleEditor) rebuildSelectedForm() {
 	st := normalizedPluginStyle(w)
 	e.activeState = st
 	title := widgetDisplayTitle(w)
+	prevSync := e.syncing
+	e.syncing = true
 	objs := e.buildWidgetFormObjects(w, &e.activeState, true, func() {
 		if e.syncing {
 			return
 		}
 		e.scheduleSave(w.PluginUUID, w.WidgetID, title)
 	})
+	e.syncing = prevSync
 	e.formBox.Objects = objs
 	e.formBox.Refresh()
 }
@@ -1748,13 +1751,14 @@ func (e *pluginOverlayStyleEditor) BuildWidgetContent(w ws.PluginOverlayWidget) 
 	populate = func(st config.PluginOverlayStyle) {
 		state := clonePluginOverlayStyle(st)
 		title := widgetDisplayTitle(w)
-		localSyncing := false
+		localSyncing := true
 		objs := e.buildWidgetFormObjects(w, &state, false, func() {
 			if localSyncing || e.syncing {
 				return
 			}
 			e.scheduleSaveWidget(w.PluginUUID, w.WidgetID, title, state)
 		})
+		localSyncing = false
 		resetBtn := widget.NewButtonWithIcon("Reset to Default", theme.ViewRefreshIcon(), func() {
 			def := config.PluginOverlayStyle{
 				Values:          pluginSchemaDefaults(w),
@@ -1765,7 +1769,7 @@ func (e *pluginOverlayStyleEditor) BuildWidgetContent(w ws.PluginOverlayWidget) 
 			localSyncing = true
 			populate(def)
 			localSyncing = false
-			e.persist(w.PluginUUID, w.WidgetID, def, "✓ Reset "+title+" to Default.", false)
+			e.persist(w.PluginUUID, w.WidgetID, def, "Reset "+title+" to Default.", false)
 		})
 		resetBtn.Importance = widget.LowImportance
 		objs = append(objs, container.NewBorder(nil, nil, nil, resetBtn))
@@ -2076,7 +2080,7 @@ func (e *pluginOverlayStyleEditor) resetSelectedToDefault() {
 	if title == "" {
 		title = w.WidgetID
 	}
-	e.persist(w.PluginUUID, w.WidgetID, def, "✓ Reset "+title+" to Default.", false)
+	e.persist(w.PluginUUID, w.WidgetID, def, "Reset "+title+" to Default.", false)
 }
 
 func (e *pluginOverlayStyleEditor) Close() {
@@ -2127,7 +2131,7 @@ func (e *pluginOverlayStyleEditor) scheduleSaveWidget(pluginUUID, widgetID, titl
 		if closed {
 			return
 		}
-		e.persist(pluginUUID, widgetID, snapshot, "✓ Auto-saved & Live-Updated "+title+".", true)
+		e.persist(pluginUUID, widgetID, snapshot, "Auto-saved & Live-Updated "+title+".", true)
 	})
 	e.mu.Unlock()
 }
@@ -2140,7 +2144,7 @@ func (e *pluginOverlayStyleEditor) persist(pluginUUID, widgetID string, st confi
 		_ = e.settings.session.SavePluginOverlayStyle(pluginUUID, widgetID, st)
 		if srv := e.settings.session.WSServer(); srv != nil {
 			var styleJSON string
-			if cfg := e.settings.currentConfig(); cfg != nil {
+			if cfg := e.settings.readConfig(); cfg != nil {
 				styleJSON = cfg.WebSocket.OverlayStyleJSON
 			}
 			srv.BroadcastPluginStyle(pluginUUID, widgetID, st, ws.ResolveHostThemeVars(styleJSON))

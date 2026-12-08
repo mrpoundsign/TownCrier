@@ -61,7 +61,7 @@ const (
 )
 
 // PluginVersion is overridden at build time via -ldflags "-X main.PluginVersion=...".
-var PluginVersion = "0.5.0-beta1"
+var PluginVersion = "0.5.0-beta2"
 
 type slotInstance struct {
 	Context    string

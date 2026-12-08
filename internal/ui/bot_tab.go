@@ -801,9 +801,9 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			v.onConfigChanged()
 		}
 		if clean == "" {
-			v.reportStatus("✓ Global wake phrase cleared (voice commands listen directly).")
+			v.reportStatus("Global wake phrase cleared (voice commands listen directly).")
 		} else {
-			v.reportStatus(fmt.Sprintf("✓ Global wake phrase set to %q.", clean))
+			v.reportStatus(fmt.Sprintf("Global wake phrase set to %q.", clean))
 		}
 	}
 	v.voiceWakeWordEntry.OnSubmitted = func(text string) {
@@ -824,7 +824,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		if v.onConfigChanged != nil {
 			v.onConfigChanged()
 		}
-		v.reportStatus(fmt.Sprintf("✓ Wake phrase armed window set to %ds.", sec))
+		v.reportStatus(fmt.Sprintf("Wake phrase armed window set to %ds.", sec))
 	})
 	prevInit := v.initializing
 	v.initializing = true
@@ -852,7 +852,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			v.onConfigChanged()
 		}
 		if checked {
-			v.reportStatus("✓ Wake-phrase activation beep enabled.")
+			v.reportStatus("Wake-phrase activation beep enabled.")
 		} else {
 			v.reportStatus("Wake-phrase activation beep disabled.")
 		}
@@ -892,7 +892,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			if v.onConfigChanged != nil {
 				v.onConfigChanged()
 			}
-			v.reportStatus("✓ Keyword response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
+			v.reportStatus("Keyword response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
 		}, v.onStatus)
 	})
 	clearRespVoiceBtn := widget.NewButton("Use Default", func() {
@@ -906,7 +906,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		if v.onConfigChanged != nil {
 			v.onConfigChanged()
 		}
-		v.reportStatus("✓ Keyword response voice reset to Global Default.")
+		v.reportStatus("Keyword response voice reset to Global Default.")
 	})
 
 	v.voiceMonitorStatusLbl = widget.NewLabel("Waiting for speech")
@@ -1179,7 +1179,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 						}
 					})
 					if deleted {
-						v.reportStatus(fmt.Sprintf("✓ Deleted command %q.", c.Name))
+						v.reportStatus(fmt.Sprintf("Deleted command %q.", c.Name))
 					}
 				})
 			})
@@ -1295,7 +1295,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 					v.reportStatus("Trigger test failed: " + err.Error())
 					return
 				}
-				v.reportStatus(fmt.Sprintf("✓ Tested trigger %q → %s.", t.Name, v.actionName(b, t.ActionID)))
+				v.reportStatus(fmt.Sprintf("Tested trigger %q → %s.", t.Name, v.actionName(b, t.ActionID)))
 			})
 			editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 				v.openTriggerDialog(idx)
@@ -1312,7 +1312,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 						}
 					})
 					if deleted {
-						v.reportStatus(fmt.Sprintf("✓ Deleted trigger %q.", t.Name))
+						v.reportStatus(fmt.Sprintf("Deleted trigger %q.", t.Name))
 					}
 				})
 			})
@@ -1646,7 +1646,7 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 				}
 			})
 			if deleted {
-				v.reportStatus(fmt.Sprintf("✓ Deleted action %q.", actionDisplayLabel(curAct)))
+				v.reportStatus(fmt.Sprintf("Deleted action %q.", actionDisplayLabel(curAct)))
 			}
 		})
 	})
@@ -2722,7 +2722,7 @@ func (v *BotTabView) openActionDialog(idx int) {
 			}
 		})
 		if refactoredRefs > 0 {
-			v.reportStatus(fmt.Sprintf("✓ Saved action %q (updated %d per-action variable reference(s)).", cur.Name, refactoredRefs))
+			v.reportStatus(fmt.Sprintf("Saved action %q (updated %d per-action variable reference(s)).", cur.Name, refactoredRefs))
 		}
 	}, v.window, 620, 540)
 }
@@ -2862,9 +2862,9 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		}
 		go func() {
 			if _, err := v.session.PlaySoundWithOptions(context.Background(), outID, presetID, pathStr, vol, false); err != nil {
-				v.reportStatus("⚠️ Sound test failed: " + err.Error())
+				v.reportStatus("Warning: Sound test failed: " + err.Error())
 			} else {
-				v.reportStatus("🔊 Played test sound on " + soundOutputSelect.Selected)
+				v.reportStatus("Played test sound on " + soundOutputSelect.Selected)
 			}
 		}()
 	})
@@ -4000,7 +4000,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 						}
 					})
 					if deleted {
-						v.reportStatus(fmt.Sprintf("✓ Deleted timer %q.", t.Name))
+						v.reportStatus(fmt.Sprintf("Deleted timer %q.", t.Name))
 					}
 				})
 			})
@@ -4065,7 +4065,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				if v.onConfigChanged != nil {
 					v.onConfigChanged()
 				}
-				v.reportStatus("✓ Voice Detection enabled for Bot Voice Commands.")
+				v.reportStatus("Voice Detection enabled for Bot Voice Commands.")
 			})
 			enableVDBtn.Importance = widget.HighImportance
 			banner := container.NewBorder(
@@ -4122,7 +4122,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 						}
 					})
 					if deleted {
-						v.reportStatus(fmt.Sprintf("✓ Deleted voice command %q.", item.Name))
+						v.reportStatus(fmt.Sprintf("Deleted voice command %q.", item.Name))
 					}
 				})
 			})
@@ -4395,7 +4395,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 	clearQBtn := widget.NewButtonWithIcon("Clear All Queues", theme.ContentClearIcon(), func() {
 		if v.session != nil && v.session.BotEngine() != nil {
 			v.session.BotEngine().ClearQueues()
-			v.reportStatus("✓ Cleared all bot execution queues.")
+			v.reportStatus("Cleared all bot execution queues.")
 			v.Refresh()
 		}
 	})
@@ -4504,7 +4504,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 			declareDrawer.Hide()
 		}
 		v.Refresh()
-		v.reportStatus(fmt.Sprintf("✓ Declared %s variable %q.", scope, name))
+		v.reportStatus(fmt.Sprintf("Declared %s variable %q.", scope, name))
 	})
 	setVarBtn.Importance = widget.HighImportance
 	resetSessVarsBtn := widget.NewButtonWithIcon("Reset Session Vars", theme.ViewRefreshIcon(), func() {
@@ -4516,7 +4516,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 				if v.session != nil && v.session.BotEngine() != nil {
 					v.session.BotEngine().ResetSessionVars()
 					v.Refresh()
-					v.reportStatus("✓ Session variables reset to declared defaults.")
+					v.reportStatus("Session variables reset to declared defaults.")
 				}
 			},
 		)
@@ -4684,7 +4684,7 @@ func (v *BotTabView) refreshQueuesAndVarsLocked(b config.BotAutomationConfig) {
 							}
 						})
 						if deleted {
-							v.reportStatus(fmt.Sprintf("✓ Deleted queue %q.", q.Name))
+							v.reportStatus(fmt.Sprintf("Deleted queue %q.", q.Name))
 						}
 					})
 				})
@@ -4898,7 +4898,7 @@ func (v *BotTabView) buildOBSTab() fyne.CanvasObject {
 			_, _ = client.ListTransitions(ctx, true)
 			fyne.Do(func() {
 				v.refreshOBSInventorySummary()
-				v.reportStatus("✓ Refreshed OBS scenes, inputs, and transitions.")
+				v.reportStatus("Refreshed OBS scenes, inputs, and transitions.")
 			})
 		}()
 	})
@@ -5062,7 +5062,7 @@ func (v *BotTabView) saveAndConnectOBS() {
 			if err != nil {
 				v.reportStatus("OBS connection failed: " + err.Error())
 			} else {
-				v.reportStatus("✓ Connected to OBS WebSocket.")
+				v.reportStatus("Connected to OBS WebSocket.")
 			}
 			v.Refresh()
 		})
@@ -5094,7 +5094,7 @@ func (v *BotTabView) testOBSConnection() {
 				v.reportStatus("OBS GetVersion failed: " + err.Error())
 			} else {
 				st := client.Status()
-				v.reportStatus(fmt.Sprintf("✓ OBS Studio %s responding at %s", st.OBSVersion, st.Address))
+				v.reportStatus(fmt.Sprintf("OBS Studio %s responding at %s", st.OBSVersion, st.Address))
 			}
 			v.Refresh()
 		})

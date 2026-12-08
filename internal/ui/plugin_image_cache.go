@@ -18,6 +18,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/theme"
+	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
@@ -28,6 +29,7 @@ const (
 	pluginImageCacheMaxBytes   = 32 * 1024 * 1024
 	pluginImageMaxDownloadSize = 4 * 1024 * 1024
 	pluginImageFetchTimeout    = 8 * time.Second
+	pluginImageMaxDim          = 256
 )
 
 type cachedPluginImage struct {
@@ -170,9 +172,35 @@ func (c *PluginImageCache) downloadAndDecode(rawURL string) (image.Image, int, e
 	if err != nil {
 		return nil, 0, err
 	}
+	img = downscalePluginImage(img, pluginImageMaxDim)
 	bounds := img.Bounds()
-	approxBytes := max(bounds.Dx()*bounds.Dy()*4, len(data))
+	approxBytes := max(bounds.Dx()*bounds.Dy()*4, 1)
 	return img, approxBytes, nil
+}
+
+// downscalePluginImage scales src down proportionally using bilinear filtering whenever either
+// dimension exceeds maxDim so large WebP/PNG remote thumbnails do not pin megabytes of uncompressed
+// pixel buffers in memory.
+func downscalePluginImage(src image.Image, maxDim int) image.Image {
+	if src == nil || maxDim <= 0 {
+		return src
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 || (w <= maxDim && h <= maxDim) {
+		return src
+	}
+	var dstW, dstH int
+	if w >= h {
+		dstW = maxDim
+		dstH = max(1, h*maxDim/w)
+	} else {
+		dstH = maxDim
+		dstW = max(1, w*maxDim/h)
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, b, xdraw.Over, nil)
+	return dst
 }
 
 func (c *PluginImageCache) insertLocked(key string, img image.Image, size int) {

@@ -448,7 +448,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 		log.Printf("[Session] Warning: failed to open bot state store (%s): %v", botDBPath, bErr)
 	} else {
 		s.botEngine = bot.NewEngine(botStore, bot.HostBridge{
-			GetConfig:    s.Config,
+			GetConfig:    s.ConfigSnapshot,
 			IsStreamLive: s.IsStreamLive,
 			SpeakTTS: func(text, voiceID string, speed float32, priority int, username string) error {
 				return s.SpeakCustom(ws.SpeakRequest{
@@ -1012,11 +1012,19 @@ func (s *Session) IsRunning() bool {
 	return s.running
 }
 
-// Config returns a thread-safe clone of the active configuration.
+// Config returns a thread-safe deep clone of the active configuration.
 func (s *Session) Config() *config.Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.cfg.Clone()
+}
+
+// ConfigSnapshot returns the current immutable configuration snapshot without cloning.
+// Callers MUST NOT mutate the returned Config or any of its nested slices or maps.
+func (s *Session) ConfigSnapshot() *config.Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
 }
 
 // ChatScale returns the configured default chat panel scale percentage without cloning the full Config.
@@ -1055,8 +1063,8 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	}
 
 	s.mu.Lock()
-	s.cfg = newCfg.Clone()
-	cfgSnap := s.cfg.Clone()
+	cfgSnap := newCfg.Clone()
+	s.cfg = cfgSnap
 	tts.SetCustomVoiceBlends(cfgSnap.TTS.CustomBlends)
 	tts.SetAutoVoiceBlends(tts.EffectiveAutoBlends(
 		cfgSnap.TTS.EffectiveEnabledModels(),
@@ -1143,10 +1151,11 @@ func (s *Session) SaveWindowGeometry(width, height int, maximized bool) error {
 		s.mu.Unlock()
 		return nil
 	}
-	s.cfg.WindowWidth = normW
-	s.cfg.WindowHeight = normH
-	s.cfg.WindowMaximized = maximized
 	cfgCopy := s.cfg.Clone()
+	cfgCopy.WindowWidth = normW
+	cfgCopy.WindowHeight = normH
+	cfgCopy.WindowMaximized = maximized
+	s.cfg = cfgCopy
 	cStore := s.configStore
 	s.mu.Unlock()
 	if cStore != nil {
@@ -2665,7 +2674,7 @@ func (s *Session) LocalOverlayURL(path string, query map[string]string) string {
 }
 
 func (s *Session) resolveOverlayPresetAndFilter(_ context.Context, presetID string, limit int) (config.LiveLogPreset, bool, eventlog.QueryFilter) {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
@@ -2702,7 +2711,7 @@ func (s *Session) resolveOverlayPresetAndFilter(_ context.Context, presetID stri
 
 // QueryOverlayChat implements ws.OverlayProvider, returning the initial filtered entries and summary for an OBS Chat Overlay.
 func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit int) (*ws.ChatOverlaySnapshot, error) {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
@@ -2748,7 +2757,7 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 
 // GetOverlayStyle implements ws.OverlayStyleProvider, returning the saved OBS overlay style & custom CSS.
 func (s *Session) GetOverlayStyle() ws.OverlayStyleConfig {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		return ws.OverlayStyleConfig{
 			TTSPosition:         "bottom",
@@ -2937,7 +2946,7 @@ func (s *Session) ListPluginOverlayWidgets() []ws.PluginOverlayWidget {
 
 // GetPluginOverlayStyle implements ws.PluginOverlayWidgetProvider, reading saved OBS Designer style for one widget.
 func (s *Session) GetPluginOverlayStyle(pluginUUID, widgetID string) config.PluginOverlayStyle {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil || cfg.WebSocket.PluginOverlayStyles == nil {
 		return config.PluginOverlayStyle{}
 	}
@@ -2993,7 +3002,7 @@ func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStream
 		if entry == nil {
 			return
 		}
-		cfg := s.Config()
+		cfg := s.ConfigSnapshot()
 		if cfg == nil || !cfg.WebSocket.ChatOverlayShowTikTokLikesFeed {
 			return
 		}
@@ -3300,8 +3309,10 @@ func (s *Session) SetAudioVolume(gain float32) {
 		gain = 1.0
 	}
 	s.mu.Lock()
-	if s.cfg != nil {
-		s.cfg.Audio.Volume = gain
+	if s.cfg != nil && s.cfg.Audio.Volume != gain {
+		cfgCopy := s.cfg.Clone()
+		cfgCopy.Audio.Volume = gain
+		s.cfg = cfgCopy
 	}
 	p := s.player
 	s.mu.Unlock()
@@ -3337,7 +3348,7 @@ func (s *Session) AdjustVolume(volume *float32, delta *float32) error {
 	if volume == nil && delta == nil {
 		return errors.New("either volume or delta must be specified")
 	}
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	curVol := float32(1.0)
 	if cfg != nil && cfg.Audio.Volume > 0 {
 		curVol = cfg.Audio.Volume
@@ -3608,7 +3619,7 @@ func (s *Session) syncAndEnrichFollowerRole(event *chat.Event) {
 	if slices.ContainsFunc(event.Roles, func(r string) bool { return strings.EqualFold(r, "follower") }) {
 		return
 	}
-	if s.shouldIgnoreForBotsOrViewers(event, s.Config()) {
+	if s.shouldIgnoreForBotsOrViewers(event, s.ConfigSnapshot()) {
 		return
 	}
 
@@ -4126,8 +4137,18 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 				},
 			)
 			if shouldTrans {
-				tCtx, tCancel := context.WithTimeout(context.Background(), translate.DefaultTimeout)
 				chain := s.buildTranslationChain(cfg)
+				chatTimeout := translate.DefaultTimeout
+				for _, opt := range chain {
+					switch config.NormalizeTranslationProvider(opt.Provider) {
+					case config.TranslationProviderRemote, config.TranslationProviderOllama, config.TranslationProviderLibreTranslate:
+						chatTimeout = 15 * time.Second
+					}
+					if chatTimeout > translate.DefaultTimeout {
+						break
+					}
+				}
+				tCtx, tCancel := context.WithTimeout(context.Background(), chatTimeout)
 				res, tErr := tr.TranslateChain(tCtx, probeText, cfg.Translation.TargetLang, detectedLang, cfg.Translation.RoutingMode, chain)
 				tCancel()
 				if tErr != nil {

@@ -202,7 +202,7 @@ func buildBotVarValueEditorWithOpts(kind, initialVal string, sensitive bool, onC
 					numLbl.TextSize = 12.5
 					itemLbl := widget.NewLabel(elem)
 					itemLbl.Wrapping = fyne.TextWrapWord
-					rmBtn := widget.NewButton("✕", func() {
+					rmBtn := widget.NewButton("×", func() {
 						if idx < len(items) {
 							items = slices.Delete(items, idx, idx+1)
 							if onChange != nil {
@@ -326,9 +326,9 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 	expanded := v.isVarExpanded(cardKey)
 	revealed := v.isVarRevealed(cardKey)
 
-	toggleText := "▸"
+	toggleText := ">"
 	if expanded {
-		toggleText = "▾"
+		toggleText = "v"
 	}
 	toggleBtn := widget.NewButton(toggleText, func() {
 		if expanded {
@@ -377,7 +377,7 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 				if v.session != nil && v.session.BotEngine() != nil {
 					_ = v.session.BotEngine().ResetDeclaredVar(varScope, varName)
 					v.Refresh()
-					v.reportStatus(fmt.Sprintf("✓ Reset %s to default.", token))
+					v.reportStatus(fmt.Sprintf("Reset %s to default.", token))
 				}
 			},
 		)
@@ -404,7 +404,7 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 					_ = st.DeleteGlobalVar(varName, isSession)
 				}
 				v.Refresh()
-				v.reportStatus(fmt.Sprintf("✓ Deleted %s variable %q.", strings.ToLower(scopeLabel), varName))
+				v.reportStatus(fmt.Sprintf("Deleted %s variable %q.", strings.ToLower(scopeLabel), varName))
 			},
 		)
 	})
@@ -636,10 +636,10 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 			newTokenPrefix = "%session."
 		}
 		if stats.ReferencesUpdated > 0 {
-			v.reportStatus(fmt.Sprintf("✓ Saved %s%s%% (updated %d reference(s) across %d action(s)).",
+			v.reportStatus(fmt.Sprintf("Saved %s%s%% (updated %d reference(s) across %d action(s)).",
 				newTokenPrefix, newName, stats.ReferencesUpdated, stats.ActionsUpdated))
 		} else {
-			v.reportStatus(fmt.Sprintf("✓ Saved %s%s%%.", newTokenPrefix, newName))
+			v.reportStatus(fmt.Sprintf("Saved %s%s%%.", newTokenPrefix, newName))
 		}
 	})
 	saveBtn.Importance = widget.HighImportance
@@ -685,9 +685,9 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 	cardKey := runtimeVarCardKey(isSession, ve.Key)
 	expanded := v.isVarExpanded(cardKey)
 
-	toggleText := "▸"
+	toggleText := ">"
 	if expanded {
-		toggleText = "▾"
+		toggleText = "v"
 	}
 	toggleBtn := widget.NewButton(toggleText, func() {
 		if expanded {
@@ -734,7 +734,7 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 					_ = st.DeleteGlobalVar(key, isE)
 				}
 				v.Refresh()
-				v.reportStatus(fmt.Sprintf("✓ Deleted runtime variable %q.", key))
+				v.reportStatus(fmt.Sprintf("Deleted runtime variable %q.", key))
 			},
 		)
 	})
@@ -900,12 +900,12 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 			}
 			switch {
 			case promoteSensitive:
-				v.reportStatus(fmt.Sprintf("✓ Marked %s%s%% as Sensitive.", newPrefix, newName))
+				v.reportStatus(fmt.Sprintf("Marked %s%s%% as Sensitive.", newPrefix, newName))
 			case stats.ReferencesUpdated > 0:
-				v.reportStatus(fmt.Sprintf("✓ Saved %s%s%% (updated %d reference(s) across %d action(s)).",
+				v.reportStatus(fmt.Sprintf("Saved %s%s%% (updated %d reference(s) across %d action(s)).",
 					newPrefix, newName, stats.ReferencesUpdated, stats.ActionsUpdated))
 			default:
-				v.reportStatus(fmt.Sprintf("✓ Saved %s%s%%.", newPrefix, newName))
+				v.reportStatus(fmt.Sprintf("Saved %s%s%%.", newPrefix, newName))
 			}
 		})
 		saveBtn.Importance = widget.HighImportance
@@ -940,9 +940,9 @@ func (v *BotTabView) buildUserVarCard(uv bot.UserVarEntry, st *bot.Store) fyne.C
 	cardKey := userVarCardKey(plat, uid, key)
 	expanded := v.isVarExpanded(cardKey)
 
-	toggleText := "▸"
+	toggleText := ">"
 	if expanded {
-		toggleText = "▾"
+		toggleText = "v"
 	}
 	toggleBtn := widget.NewButton(toggleText, func() {
 		if expanded {
@@ -982,7 +982,7 @@ func (v *BotTabView) buildUserVarCard(uv bot.UserVarEntry, st *bot.Store) fyne.C
 					_ = st.DeleteUserVar(plat, uid, key)
 				}
 				v.Refresh()
-				v.reportStatus(fmt.Sprintf("✓ Deleted user variable %q.", key))
+				v.reportStatus(fmt.Sprintf("Deleted user variable %q.", key))
 			},
 		)
 	})
@@ -1072,7 +1072,7 @@ func (v *BotTabView) buildUserVarCard(uv bot.UserVarEntry, st *bot.Store) fyne.C
 				_ = st.SetUserVar(plat, uid, newName, newKind, newVal)
 			}
 			v.Refresh()
-			v.reportStatus(fmt.Sprintf("✓ Saved user variable %%user.%s%% for %s/%s.", newName, plat, uid))
+			v.reportStatus(fmt.Sprintf("Saved user variable %%user.%s%% for %s/%s.", newName, plat, uid))
 		})
 		saveBtn.Importance = widget.HighImportance
 

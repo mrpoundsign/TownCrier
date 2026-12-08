@@ -1228,7 +1228,7 @@ func (v *LogsView) Build() fyne.CanvasObject {
 
 	bannerBg := canvas.NewRectangle(color.NRGBA{R: 69, G: 26, B: 3, A: 240})
 	bannerBg.CornerRadius = 4
-	bannerText := widget.NewLabelWithStyle("⚠️ Live Event Logging is disabled in Settings. Inbound stream events and chat messages are not being recorded to disk.", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	bannerText := widget.NewLabelWithStyle("Warning: Live Event Logging is disabled in Settings. Inbound stream events and chat messages are not being recorded to disk.", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 	v.disabledBanner = container.NewStack(
 		bannerBg,
 		container.NewPadded(bannerText),
@@ -1468,7 +1468,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 			v.session.EventLogger().SetEnabled(checked)
 		}
 		v.SyncLoggingState(checked)
-		v.setStatus("✓ Event logging setting saved.")
+		v.setStatus("Event logging setting saved.")
 	})
 	v.enableLogCheck.SetChecked(cfg.Logging.Enabled)
 
@@ -1484,7 +1484,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		if v.subTabs != nil {
 			v.RefreshQuery()
 		}
-		v.setStatus("✓ Chat log retention updated.")
+		v.setStatus("Chat log retention updated.")
 	})
 	v.chatRetSel.SetSelected(formatRetentionDays(cfg.Logging.ChatRetentionDays))
 
@@ -1500,7 +1500,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		if v.subTabs != nil {
 			v.RefreshQuery()
 		}
-		v.setStatus("✓ Alert/Paid log retention updated.")
+		v.setStatus("Alert/Paid log retention updated.")
 	})
 	v.eventRetSel.SetSelected(formatRetentionDays(cfg.Logging.EventRetentionDays))
 
@@ -1517,7 +1517,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 			v.RefreshQuery()
 		}
 		v.refreshStorageStats()
-		v.setStatus(fmt.Sprintf("✓ Pruned %d expired log entries.", deleted))
+		v.setStatus(fmt.Sprintf("Pruned %d expired log entries.", deleted))
 	})
 	v.pruneBtn.Importance = widget.MediumImportance
 
@@ -1557,7 +1557,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		if v.onChatScaleChanged != nil {
 			v.onChatScaleChanged(pct)
 		}
-		v.setStatus(fmt.Sprintf("✓ Default chat panel scale updated to %d%%.", pct))
+		v.setStatus(fmt.Sprintf("Default chat panel scale updated to %d%%.", pct))
 	}
 
 	v.chatScaleCustomEntry.OnChanged = func(s string) {
@@ -1602,7 +1602,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		if v.onChatScaleChanged != nil {
 			v.onChatScaleChanged(pct)
 		}
-		v.setStatus(fmt.Sprintf("✓ Default chat panel scale updated to %d%%.", pct))
+		v.setStatus(fmt.Sprintf("Default chat panel scale updated to %d%%.", pct))
 	})
 	initScaleLabel := FormatChatScaleLabel(defaultScalePct)
 	v.chatScaleSel.SetSelected(initScaleLabel)
@@ -1634,9 +1634,9 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 			v.onAnimateEmotesChanged(checked)
 		}
 		if checked {
-			v.setStatus("✓ Animated emotes enabled.")
+			v.setStatus("Animated emotes enabled.")
 		} else {
-			v.setStatus("✓ Animated emotes disabled.")
+			v.setStatus("Animated emotes disabled.")
 		}
 	})
 	v.animateEmotesCheck.SetChecked(cfg.Logging.AnimateEmotes)
@@ -1655,7 +1655,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		if v.onLogLayoutChanged != nil {
 			v.onLogLayoutChanged()
 		}
-		v.setStatus("✓ Default log window scroll direction set to: " + selected)
+		v.setStatus("Default log window scroll direction set to: " + selected)
 	})
 	v.chatScrollDirSel.SetSelected(formatLogScrollDirOption(cfg.Logging.ChatScrollDirection))
 
@@ -1673,7 +1673,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		if v.onLogLayoutChanged != nil {
 			v.onLogLayoutChanged()
 		}
-		v.setStatus("✓ Default alerts summary position set to: " + selected)
+		v.setStatus("Default alerts summary position set to: " + selected)
 	})
 	v.summaryPosSel.SetSelected(formatLogSummaryPosOption(cfg.Logging.SummaryPosition))
 
@@ -1691,9 +1691,9 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 			v.onLogLayoutChanged()
 		}
 		if checked {
-			v.setStatus("✓ Send Chat Bar enabled across chat log windows.")
+			v.setStatus("Send Chat Bar enabled across chat log windows.")
 		} else {
-			v.setStatus("✓ Send Chat Bar disabled (per-window presets still honored).")
+			v.setStatus("Send Chat Bar disabled (per-window presets still honored).")
 		}
 	})
 	v.showChatInputCheck.SetChecked(cfg.Logging.ShowChatInput)
@@ -1712,9 +1712,9 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 			v.onLogLayoutChanged()
 		}
 		if checked {
-			v.setStatus("✓ Consecutive messages from the same user are now grouped in log views.")
+			v.setStatus("Consecutive messages from the same user are now grouped in log views.")
 		} else {
-			v.setStatus("✓ Consecutive message grouping disabled in log views.")
+			v.setStatus("Consecutive message grouping disabled in log views.")
 		}
 	})
 	v.groupMessagesCheck.SetChecked(cfg.Logging.GroupConsecutiveMessages)
@@ -2182,7 +2182,7 @@ func (v *LogsView) refreshSessionDropdown() {
 		}
 		label := fmt.Sprintf("#%d: %s %s–%s%s", s.ID, platStr, s.StartedAt.Local().Format("01/02 15:04"), endStr, durStr)
 		if s.ID == activeSID {
-			label = "🟢 " + label
+			label = "• " + label
 		}
 		options = append(options, label)
 		newMap[label] = s.ID
@@ -2280,7 +2280,7 @@ func (v *LogsView) showMultiSessionDialog() {
 		}
 		label := fmt.Sprintf("#%d: %s %s–%s%s", s.ID, platStr, s.StartedAt.Local().Format("01/02 15:04"), endStr, durStr)
 		if s.ID == activeSID {
-			label = "🟢 " + label
+			label = "• " + label
 		}
 		optLabels = append(optLabels, label)
 		labelToID[label] = s.ID
@@ -2352,15 +2352,15 @@ func (v *LogsView) resolveSessionID(selectedID int64) int64 {
 }
 
 func (v *LogsView) buildPaginationBar() *fyne.Container {
-	v.filterToggleBtn = widget.NewButton("▸ Filters", func() {
+	v.filterToggleBtn = widget.NewButton("> Filters", func() {
 		v.filtersExpanded = !v.filtersExpanded
 		if v.filtersExpanded {
-			v.filterToggleBtn.SetText("▾ Filters")
+			v.filterToggleBtn.SetText("v Filters")
 			if v.filterDrawer != nil {
 				v.filterDrawer.Show()
 			}
 		} else {
-			v.filterToggleBtn.SetText("▸ Filters")
+			v.filterToggleBtn.SetText("> Filters")
 			if v.filterDrawer != nil {
 				v.filterDrawer.Hide()
 			}
@@ -3978,9 +3978,9 @@ func (v *LogsView) buildMessageCellWithStyle(e eventlog.Entry, s float32, st ws.
 			}
 		} else {
 			tip := fmt.Sprintf("Translated from %s (%s → %s) • Click to show original: %s", langName, srcLang, targetLang, e.RawText)
-			transTag := "⇄ Translated"
+			transTag := "Translated"
 			if srcLang != "" && !strings.EqualFold(srcLang, "auto") {
-				transTag = fmt.Sprintf("⇄ %s→%s", strings.ToUpper(srcLang), strings.ToUpper(targetLang))
+				transTag = fmt.Sprintf("%s→%s", strings.ToUpper(srcLang), strings.ToUpper(targetLang))
 			}
 			leadingPills = append(leadingPills, v.newHoverStatusPill(transTag, badgeSlate, tip, toggleTap))
 			transLine := strings.ReplaceAll(strings.TrimSpace(e.TranslatedText), "\n", " ")
@@ -4195,7 +4195,7 @@ func (v *LogsView) showDatePickerDialog(title string, initial *time.Time, endOfD
 			if err != nil {
 				parsed, err = time.ParseInLocation("2006-01-02", dTxt, now.Location())
 				if err != nil {
-					v.setStatus("⚠️ Invalid date/time format. Use YYYY-MM-DD and HH:MM:SS.")
+					v.setStatus("Warning: Invalid date/time format. Use YYYY-MM-DD and HH:MM:SS.")
 					return
 				}
 				if endOfDay {

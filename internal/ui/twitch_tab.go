@@ -375,7 +375,7 @@ func (v *TwitchTabView) syncOAuthState() {
 			v.followCheck.SetText("Follow")
 			v.followCheck.Enable()
 		} else {
-			v.followCheck.SetText("Follow (🔒 Requires OAuth)")
+			v.followCheck.SetText("Follow (Requires OAuth)")
 			v.followCheck.Disable()
 		}
 	}
@@ -391,7 +391,7 @@ func (v *TwitchTabView) syncOAuthState() {
 			v.redemptionCheck.SetText("Channel Point Redemption")
 			v.redemptionCheck.Enable()
 		} else {
-			v.redemptionCheck.SetText("Channel Point Redemption (🔒 Requires OAuth)")
+			v.redemptionCheck.SetText("Channel Point Redemption (Requires OAuth)")
 			v.redemptionCheck.Disable()
 		}
 	}
@@ -619,7 +619,7 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 			}
 
 			codeLabel := widget.NewLabelWithStyle(dResp.UserCode, fyne.TextAlignCenter, fyne.TextStyle{Bold: true, Monospace: true})
-			waitLabel := widget.NewLabelWithStyle("⏳ Waiting for authorization in browser...", fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
+			waitLabel := widget.NewLabelWithStyle("Waiting for authorization in browser...", fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
 
 			verifyURL := dResp.VerificationURI
 			if verifyURL == "" {
@@ -633,7 +633,7 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 				if parsed, parseErr := url.Parse(verifyURL); parseErr == nil {
 					_ = openExternalURL(parsed)
 				}
-				waitLabel.SetText("✓ Code copied! Paste it on twitch.tv/activate and click Authorize.")
+				waitLabel.SetText("Code copied! Paste it on twitch.tv/activate and click Authorize.")
 			})
 			openBtn.Importance = widget.HighImportance
 
@@ -641,7 +641,7 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 				if app := fyne.CurrentApp(); app != nil && app.Clipboard() != nil {
 					app.Clipboard().SetContent(verifyURL)
 				}
-				waitLabel.SetText("✓ Activation link copied! Open it in a browser signed into your Bot account and enter code " + dResp.UserCode + ".")
+				waitLabel.SetText("Activation link copied! Open it in a browser signed into your Bot account and enter code " + dResp.UserCode + ".")
 			})
 
 			content := container.NewVBox(
@@ -699,9 +699,9 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 					log.Printf("[Twitch UI] OAuth completed cleanly for %s", modalSuffix)
 					if v.onStatus != nil {
 						if isBot {
-							v.onStatus("✓ Secondary Twitch Bot Account authorized and saved!")
+							v.onStatus("Secondary Twitch Bot Account authorized and saved!")
 						} else {
-							v.onStatus("✓ Twitch OAuth authorized and saved!")
+							v.onStatus("Twitch OAuth authorized and saved!")
 						}
 					}
 				})
@@ -1159,6 +1159,6 @@ func (v *TwitchTabView) updateConfig(fn func(c *config.Config)) {
 		_ = v.session.UpdateConfig(fn)
 	}
 	if v.onStatus != nil {
-		v.onStatus("✓ Settings saved.")
+		v.onStatus("Settings saved.")
 	}
 }

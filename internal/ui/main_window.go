@@ -94,6 +94,7 @@ type MainWindow struct {
 
 	dashboardTab *DashboardView
 	botTab       *BotTabView
+	botBuildMu   sync.Mutex
 	twitchTab    *TwitchTabView
 	youtubeTab   *YouTubeTabView
 	tiktokTab    *TikTokTabView
@@ -805,7 +806,7 @@ func (mw *MainWindow) initViews() {
 		mw.syncBotState(enabled)
 	})
 	mw.settingsTab.SetVoiceDetectionChangedHandler(func(_ bool) {
-		if mw.botTab != nil {
+		if mw.isBotTabBuilt() {
 			mw.botTab.Refresh()
 		}
 	})
@@ -927,14 +928,14 @@ func (mw *MainWindow) initViews() {
 	})
 
 	mw.dashboardObj = mw.dashboardTab.Build()
-	mw.botObj = mw.botTab.Build()
+	// BotTabView is lazy-built on first TabIndexBot selection so startup avoids measuring
+	// user-configured Bot rewards/scripts (and any emoji fallback fonts in them).
 	mw.viewersObj = newWidthClampContainer(mw.viewersTab.Build())
 	mw.chatLogsObj = newWidthClampContainer(mw.chatLogsTab.Build())
 	mw.settingsObj = mw.settingsTab.Build()
 
 	mw.contentContainer = container.NewStack(
 		mw.dashboardObj,
-		mw.botObj,
 		mw.viewersObj,
 		mw.chatLogsObj,
 		mw.settingsObj,
@@ -950,6 +951,41 @@ func (mw *MainWindow) initViews() {
 	mw.initPluginTabs()
 }
 
+func (mw *MainWindow) isBotTabBuilt() bool {
+	if mw == nil || mw.botTab == nil {
+		return false
+	}
+	uiRenderMu.Lock()
+	built := mw.botObj != nil
+	uiRenderMu.Unlock()
+	return built
+}
+
+func (mw *MainWindow) ensureBotTabBuilt() bool {
+	if mw == nil || mw.botTab == nil {
+		return false
+	}
+	mw.botBuildMu.Lock()
+	defer mw.botBuildMu.Unlock()
+	uiRenderMu.Lock()
+	needBuild := mw.botObj == nil
+	uiRenderMu.Unlock()
+	if !needBuild {
+		return false
+	}
+	built := mw.botTab.Build()
+	uiRenderMu.Lock()
+	defer uiRenderMu.Unlock()
+	if mw.botObj != nil {
+		return false
+	}
+	mw.botObj = built
+	if mw.contentContainer != nil && built != nil {
+		mw.contentContainer.Objects = append(mw.contentContainer.Objects, built)
+	}
+	return true
+}
+
 // SelectTab activates the specified main view (Dashboard, Bot, Viewers, Logs, or Settings).
 func (mw *MainWindow) SelectTab(index int) {
 	if index != TabIndexSettings && mw.settingsTab != nil {
@@ -960,6 +996,10 @@ func (mw *MainWindow) SelectTab(index int) {
 	}
 	if mw.chatLogsTab != nil {
 		mw.chatLogsTab.SetTabActive(index == TabIndexLogs)
+	}
+	justBuiltBot := false
+	if index == TabIndexBot {
+		justBuiltBot = mw.ensureBotTabBuilt()
 	}
 
 	uiRenderMu.Lock()
@@ -1059,7 +1099,7 @@ func (mw *MainWindow) SelectTab(index int) {
 
 	switch index {
 	case TabIndexBot:
-		if mw.botTab != nil {
+		if !justBuiltBot && mw.isBotTabBuilt() {
 			mw.botTab.Refresh()
 		}
 	case TabIndexViewers:
@@ -1341,11 +1381,11 @@ func (mw *MainWindow) initHeader() {
 		mw.refreshMicMuteButton()
 		switch {
 		case muted:
-			mw.SetStatus("🔇 Microphone muted across TownCrier.")
+			mw.SetStatus("Microphone muted across TownCrier.")
 		case mw.Session.IsMicManualOverride():
-			mw.SetStatus("🎙️ Microphone unmuted in TownCrier (manual override while OBS source is muted).")
+			mw.SetStatus("Microphone unmuted in TownCrier (manual override while OBS source is muted).")
 		default:
-			mw.SetStatus("🎙️ Microphone unmuted across TownCrier.")
+			mw.SetStatus("Microphone unmuted across TownCrier.")
 		}
 	})
 	mw.micMuteBtn.Importance = widget.LowImportance
@@ -1717,7 +1757,7 @@ func (mw *MainWindow) syncPluginMainTabs() {
 			overflowItems = append(overflowItems, item)
 		}
 		var overflowBtn *widget.Button
-		overflowBtn = widget.NewButton("Plugins ▾", func() {
+		overflowBtn = widget.NewButton("Plugins v", func() {
 			if mw.Window == nil || mw.Window.Canvas() == nil {
 				return
 			}
@@ -1758,9 +1798,9 @@ func (mw *MainWindow) triggerTogglePanic() {
 	}
 	hk := mw.currentHotkeyLabel()
 	if panicked {
-		mw.SetStatus(fmt.Sprintf("🚨 PANIC MUTE ACTIVE — Speech halted and queue cleared. Click Unmute or press Esc / %s to resume.", hk))
+		mw.SetStatus(fmt.Sprintf("PANIC MUTE ACTIVE — Speech halted and queue cleared. Click Unmute or press Esc / %s to resume.", hk))
 	} else {
-		mw.SetStatus("✓ Panic Mute cleared. Speech queue resumed.")
+		mw.SetStatus("Panic Mute cleared. Speech queue resumed.")
 	}
 }
 
@@ -1884,7 +1924,7 @@ func (mw *MainWindow) triggerCycleTTSMode() {
 	}
 	nextMode := mw.Session.CycleTTSOutputMode()
 	mw.syncTTSModeUI(nextMode, mw.Session.IsTTSSpeakingActive(), mw.Session.IsUserIdle())
-	mw.SetStatus(fmt.Sprintf("🔊 TTS Output Mode switched to %s (%s)", FormatTTSOutputModeLabel(nextMode), mw.currentModeToggleHotkeyLabel()))
+	mw.SetStatus(fmt.Sprintf("TTS Output Mode switched to %s (%s)", FormatTTSOutputModeLabel(nextMode), mw.currentModeToggleHotkeyLabel()))
 }
 
 func (mw *MainWindow) syncTTSModeUI(mode string, speakingActive bool, userIdle bool) {
@@ -2041,12 +2081,12 @@ func (mw *MainWindow) resolvePlatformStatus(platform, rawStatus, detail string) 
 		name = platform
 	}
 
-	if !pCfg.Enabled {
-		return "⚪", name + ": Inactive"
+		if !pCfg.Enabled {
+		return "gray", name + ": Inactive"
 	}
 
 	if pCfg.AccountName == "" {
-		return "🟡", name + ": Enabled (No Channel Configured)"
+		return "yellow", name + ": Enabled (No Channel Configured)"
 	}
 
 	switch rawStatus {
@@ -2055,33 +2095,33 @@ func (mw *MainWindow) resolvePlatformStatus(platform, rawStatus, detail string) 
 		if detail != "" {
 			tip += " (" + detail + ")"
 		}
-		return "🟢", tip
+		return "green", tip
 	case "connecting":
 		tip := name + ": Connecting..."
 		if detail != "" {
 			tip += " (" + detail + ")"
 		}
-		return "🟡", tip
+		return "yellow", tip
 	case "waiting":
 		tip := name + ": Waiting for stream..."
 		if detail != "" {
 			tip += " (" + detail + ")"
 		}
-		return "🟡", tip
+		return "yellow", tip
 	case "disconnected":
 		tip := name + ": Disconnected"
 		if detail != "" {
 			tip += " (" + detail + ")"
 		}
-		return "🔴", tip
+		return "red", tip
 	default:
 		switch platform {
 		case "twitch":
-			return "🟡", fmt.Sprintf("Twitch: Waiting for stream... (#%s)", pCfg.AccountName)
+			return "yellow", fmt.Sprintf("Twitch: Waiting for stream... (#%s)", pCfg.AccountName)
 		case "kick":
-			return "🟡", fmt.Sprintf("Kick: Waiting for stream... (%s)", pCfg.AccountName)
+			return "yellow", fmt.Sprintf("Kick: Waiting for stream... (%s)", pCfg.AccountName)
 		default:
-			return "🟡", fmt.Sprintf("%s: Waiting for stream... (%s)", name, pCfg.AccountName)
+			return "yellow", fmt.Sprintf("%s: Waiting for stream... (%s)", name, pCfg.AccountName)
 		}
 	}
 }
@@ -2134,7 +2174,7 @@ func (mw *MainWindow) updatePlatformBadgeInternal(platform, status, detail strin
 
 	dot, tip := mw.resolvePlatformStatus(platform, current.status, current.detail)
 	streamCount := 0
-	if platform == "youtube" && dot == "🟢" && mw.Session != nil && mw.Session.YouTubeConnector() != nil {
+	if platform == "youtube" && dot == "green" && mw.Session != nil && mw.Session.YouTubeConnector() != nil {
 		streams := mw.Session.YouTubeConnector().ActiveStreams()
 		streamCount = len(streams)
 		tip = formatYouTubeStreamsTooltip(tip, streams)

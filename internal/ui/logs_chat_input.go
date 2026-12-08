@@ -82,7 +82,7 @@ func newChatTargetPicker(win fyne.Window, optionsFn func() []chatTargetOption, o
 		window:    win,
 		onChange:  onChange,
 	}
-	p.btn = widget.NewButtonWithIcon("All ▾", resPlatformAll, p.showMenu)
+	p.btn = widget.NewButtonWithIcon("All v", resPlatformAll, p.showMenu)
 	p.btn.Importance = widget.MediumImportance
 	p.SyncSelection()
 	p.root = newBorderedControl(p.btn)
@@ -116,7 +116,7 @@ func (p *chatTargetPicker) Selected() string {
 func (p *chatTargetPicker) applyOption(opt chatTargetOption) {
 	p.selected = opt.Key
 	if p.btn != nil {
-		p.btn.SetText(opt.Label + " ▾")
+		p.btn.SetText(opt.Label + " v")
 		p.btn.SetIcon(opt.Icon)
 	}
 }
@@ -542,7 +542,7 @@ func (v *LogsView) sendChatMessage() {
 					v.chatInputEntry.SetText("")
 					uiRenderMu.Unlock()
 					v.hideErrorToast()
-					v.setStatus("✓ Sent chat message to " + strings.Join(sentNames, ", ") + ".")
+					v.setStatus("Sent chat message to " + strings.Join(sentNames, ", ") + ".")
 					return
 				}
 				v.showErrorToast(strings.Join(errParts, "; "))
@@ -553,7 +553,7 @@ func (v *LogsView) sendChatMessage() {
 				v.chatInputEntry.SetText("")
 				uiRenderMu.Unlock()
 				v.hideErrorToast()
-				v.setStatus("✓ Sent chat message to " + strings.Join(sentNames, ", ") + ".")
+				v.setStatus("Sent chat message to " + strings.Join(sentNames, ", ") + ".")
 				return
 			}
 			v.showErrorToast(strings.Join(errParts, "; "))

@@ -129,7 +129,7 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 		op = "set_scene"
 	}
 
-	e.statusLbl = widget.NewLabel("⚪ OBS Disconnected — enter names manually or connect in Bot → OBS Studio")
+	e.statusLbl = widget.NewLabel("OBS Disconnected — enter names manually or connect in Bot → OBS Studio")
 	e.statusLbl.Wrapping = fyne.TextWrapWord
 	e.refreshBtn = widget.NewButtonWithIcon("Refresh OBS Lists", theme.ViewRefreshIcon(), func() {
 		e.hydrateInitial(true)
@@ -553,10 +553,10 @@ func labelledEntry(lbl string, ent *widget.Entry) fyne.CanvasObject {
 
 func (e *obsSubActionEditor) hydrateInitial(forceRefresh bool) {
 	if e.obsClient == nil || !e.obsClient.IsConnected() {
-		e.updateStatusText("⚪ OBS Disconnected — enter names manually or connect in Bot → OBS Studio")
+		e.updateStatusText("OBS Disconnected — enter names manually or connect in Bot → OBS Studio")
 		return
 	}
-	e.updateStatusText("🟡 Loading OBS scenes, sources, inputs, and transitions...")
+	e.updateStatusText("Loading OBS scenes, sources, inputs, and transitions...")
 
 	go func() {
 		ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
@@ -589,13 +589,13 @@ func (e *obsSubActionEditor) hydrateInitial(forceRefresh bool) {
 			e.syncing = false
 
 			if sErr != nil {
-				e.updateStatusText("⚠️ OBS connected, discovery partial: " + sErr.Error())
+				e.updateStatusText("Warning: OBS connected, discovery partial: " + sErr.Error())
 			} else {
 				cur := snap.CurrentScene
 				if cur == "" {
 					cur = "(unknown)"
 				}
-				e.updateStatusText(fmt.Sprintf("🟢 OBS Connected — %d scenes, %d inputs, %d transitions (Active: %s)", len(scenes), len(inputs), len(transitions), cur))
+				e.updateStatusText(fmt.Sprintf("OBS Connected — %d scenes, %d inputs, %d transitions (Active: %s)", len(scenes), len(inputs), len(transitions), cur))
 			}
 
 			nextScene := e.normalizeSceneText()
@@ -697,16 +697,16 @@ func (e *obsSubActionEditor) triggerFilterRefreshForTarget(target string) {
 
 func (e *obsSubActionEditor) snapshotTransformFromOBS() {
 	if e.obsClient == nil || !e.obsClient.IsConnected() {
-		e.snapshotStatLbl.SetText("⚠️ Connect to OBS Studio first to snapshot a transform.")
+		e.snapshotStatLbl.SetText("Warning: Connect to OBS Studio first to snapshot a transform.")
 		return
 	}
 	scene := e.normalizeSceneText()
 	source := strings.TrimSpace(e.sourceEntry.Text)
 	if source == "" {
-		e.snapshotStatLbl.SetText("⚠️ Select or enter a Source name first.")
+		e.snapshotStatLbl.SetText("Warning: Select or enter a Source name first.")
 		return
 	}
-	e.snapshotStatLbl.SetText("⏳ Reading current transform from OBS...")
+	e.snapshotStatLbl.SetText("Reading current transform from OBS...")
 
 	go func() {
 		ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
@@ -720,7 +720,7 @@ func (e *obsSubActionEditor) snapshotTransformFromOBS() {
 				return
 			}
 			if err != nil {
-				e.snapshotStatLbl.SetText("⚠️ Snapshot failed: " + err.Error())
+				e.snapshotStatLbl.SetText("Warning: Snapshot failed: " + err.Error())
 				return
 			}
 			e.posXEntry.SetText(formatTransformNum(tr.PositionX))
@@ -732,7 +732,7 @@ func (e *obsSubActionEditor) snapshotTransformFromOBS() {
 			e.cropREntry.SetText(formatTransformNum(tr.CropRight))
 			e.cropTEntry.SetText(formatTransformNum(tr.CropTop))
 			e.cropBEntry.SetText(formatTransformNum(tr.CropBottom))
-			e.snapshotStatLbl.SetText(fmt.Sprintf("✓ Captured %q transform (%.0f×%.0f px).", source, tr.Width, tr.Height))
+			e.snapshotStatLbl.SetText(fmt.Sprintf("Captured %q transform (%.0f×%.0f px).", source, tr.Width, tr.Height))
 		})
 	}()
 }

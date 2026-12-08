@@ -744,11 +744,12 @@ func encodeWAV16(samples []float32, sampleRate int) []byte {
 // --- Translate Backend (Ollama) ---
 
 type workerTranslateBackend struct {
-	mu        sync.Mutex
-	ollamaURL string
-	svc       *translate.Service
-	httpCli   *http.Client
-	models    map[string]remote.ModelState
+	mu               sync.Mutex
+	ollamaURL        string
+	svc              *translate.Service
+	httpCli          *http.Client
+	models           map[string]remote.ModelState
+	waitPollInterval time.Duration
 }
 
 func newWorkerTranslateBackend(ollamaURL string) *workerTranslateBackend {
@@ -757,10 +758,11 @@ func newWorkerTranslateBackend(ollamaURL string) *workerTranslateBackend {
 		url = translate.DefaultOllamaURL
 	}
 	b := &workerTranslateBackend{
-		ollamaURL: url,
-		svc:       translate.NewService(),
-		httpCli:   &http.Client{Timeout: 10 * time.Second},
-		models:    make(map[string]remote.ModelState),
+		ollamaURL:        url,
+		svc:              translate.NewService(),
+		httpCli:          &http.Client{Timeout: 10 * time.Second},
+		models:           make(map[string]remote.ModelState),
+		waitPollInterval: time.Second,
 	}
 	b.svc.SetHTTPClient(&http.Client{Timeout: 15 * time.Second})
 	b.refreshTags()
@@ -866,15 +868,92 @@ func (b *workerTranslateBackend) pullModel(ctx context.Context, model string, on
 	return scanner.Err()
 }
 
+func (b *workerTranslateBackend) waitForOllama(ctx context.Context, maxWait time.Duration) error {
+	deadline := time.Now().Add(maxWait)
+	pollInterval := b.waitPollInterval
+	if pollInterval <= 0 {
+		pollInterval = time.Second
+	}
+	for {
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, b.ollamaURL+"/api/tags", nil)
+		var ready bool
+		var lastErr error
+		if err != nil {
+			lastErr = err
+		} else {
+			resp, doErr := b.httpCli.Do(req)
+			if doErr != nil {
+				lastErr = doErr
+			} else {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					ready = true
+				} else {
+					lastErr = fmt.Errorf("ollama /api/tags HTTP %d", resp.StatusCode)
+				}
+			}
+		}
+		cancel()
+		if ready {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("ollama unavailable at %s after %s: %w", b.ollamaURL, maxWait, lastErr)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+func (b *workerTranslateBackend) warmModel(ctx context.Context, model string) error {
+	warmCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	payload, _ := json.Marshal(map[string]any{
+		"model":      model,
+		"prompt":     "",
+		"stream":     false,
+		"keep_alive": "30m",
+	})
+	req, err := http.NewRequestWithContext(warmCtx, http.MethodPost, b.ollamaURL+"/api/generate", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	warmCli := &http.Client{Timeout: 0}
+	resp, err := warmCli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("ollama warm HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
 func (b *workerTranslateBackend) EnsureModel(ctx context.Context, model string, onProgress remote.ProgressCallback) (remote.ModelState, error) {
 	m := strings.TrimSpace(model)
 	if m == "" {
 		m = translate.DefaultOllamaModel
 	}
+	if err := b.waitForOllama(ctx, 20*time.Second); err != nil {
+		return remote.ModelState{}, err
+	}
 	if !b.hasModel(ctx, m) {
 		if err := b.pullModel(ctx, m, onProgress); err != nil {
 			return remote.ModelState{}, err
 		}
+	}
+	if err := b.warmModel(ctx, m); err != nil {
+		log.Printf("[Worker-Translate] Warning: failed to warm Ollama model %q into VRAM: %v", m, err)
 	}
 	if onProgress != nil {
 		onProgress(100, "Ready")

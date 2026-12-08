@@ -98,8 +98,8 @@ func TestTwitchTabStatusHandler(t *testing.T) {
 	}
 
 	tab.overrides.NamesSelect.SetSelected(boolOffSpeakNames)
-	if lastStatus != "✓ Settings saved." {
-		t.Errorf("expected '✓ Settings saved.', got %q", lastStatus)
+	if lastStatus != "Settings saved." {
+		t.Errorf("expected 'Settings saved.', got %q", lastStatus)
 	}
 	if session.Config().Platforms["twitch"].Overrides.SpeakNamesMode != config.OverrideModeOff {
 		t.Errorf("expected SpeakNamesMode to be 'off', got %q", session.Config().Platforms["twitch"].Overrides.SpeakNamesMode)

@@ -696,15 +696,15 @@ func EstimateHardwareImpact(enabledModels []string, useGPU bool, numThreads int)
 	var notice string
 	switch {
 	case len(enabledModels) > 1:
-		notice = fmt.Sprintf("💡 Multi-Model Mode: %d voice packs are loaded simultaneously in RAM (~%d MB total). Each model's additive RAM, CPU, GPU, and startup delay is shown in its matching color above.", len(enabledModels), activeMB)
+		notice = fmt.Sprintf("Multi-Model Mode: %d voice packs are loaded simultaneously in RAM (~%d MB total). Each model's additive RAM, CPU, GPU, and startup delay is shown in its matching color above.", len(enabledModels), activeMB)
 	case !useGPU && hasKokoro && !hasFastCPUModel:
-		notice = "💡 Tradeoff Note: Running Kokoro-82M on CPU (Use GPU unchecked) cuts RAM from ~1.3 GB down to ~710 MB, but its 82M-parameter INT8 network takes ~2.5s–3.5s to crunch a sentence before speaking. Enable Supertonic INT8 alongside or instead of Kokoro for instant (~0.2s) CPU voices."
+		notice = "Tradeoff Note: Running Kokoro-82M on CPU (Use GPU unchecked) cuts RAM from ~1.3 GB down to ~710 MB, but its 82M-parameter INT8 network takes ~2.5s–3.5s to crunch a sentence before speaking. Enable Supertonic INT8 alongside or instead of Kokoro for instant (~0.2s) CPU voices."
 	case useGPU && hasKokoro:
-		notice = "💡 Tradeoff Note: DirectML GPU acceleration makes Kokoro-82M start speaking almost instantly (~0.3s), at the cost of ~1.3 GB process RAM for FP32 GPU staging buffers."
+		notice = "Tradeoff Note: DirectML GPU acceleration makes Kokoro-82M start speaking almost instantly (~0.3s), at the cost of ~1.3 GB process RAM for FP32 GPU staging buffers."
 	case hasFastCPUModel && !hasKokoro:
-		notice = "💡 Tradeoff Note: Supertonic INT8 uses ~6% CPU (~0.06x RTF, ~600 MB total RAM) via 6x temporal compression, while Kitten Nano INT8 uses ~18%–25% CPU (~3x more CPU math in its iSTFTNet conv vocoder) in exchange for the smallest 24 MB model weights (~545 MB total RAM)."
+		notice = "Tradeoff Note: Supertonic INT8 uses ~6% CPU (~0.06x RTF, ~600 MB total RAM) via 6x temporal compression, while Kitten Nano INT8 uses ~18%–25% CPU (~3x more CPU math in its iSTFTNet conv vocoder) in exchange for the smallest 24 MB model weights (~545 MB total RAM)."
 	default:
-		notice = fmt.Sprintf("💡 Active Packs: %d model family(s) loaded in RAM (~%d MB active).", len(enabledModels), activeMB)
+		notice = fmt.Sprintf("Active Packs: %d model family(s) loaded in RAM (~%d MB active).", len(enabledModels), activeMB)
 	}
 
 	return HardwareImpact{

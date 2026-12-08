@@ -154,7 +154,7 @@ func (d *SBImportDialog) Apply() (streamerbot.ApplySummary, error) {
 		d.onImported(summary)
 	}
 	if d.onStatus != nil {
-		msg := fmt.Sprintf("✓ Imported %d Streamer.bot action(s), %d command(s), %d trigger(s), %d timer(s)",
+		msg := fmt.Sprintf("Imported %d Streamer.bot action(s), %d command(s), %d trigger(s), %d timer(s)",
 			summary.ActionsAdded, summary.CommandsAdded, summary.TriggersAdded, summary.TimersAdded)
 		if summary.ScriptsAdded > 0 {
 			msg += fmt.Sprintf(", %d C# script(s)", summary.ScriptsAdded)

@@ -255,7 +255,7 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCa
 	v.hintLabel.Wrapping = fyne.TextWrapWord
 
 	lookupURL, _ := url.Parse(kickChannelInfoLookupURL)
-	v.infoLink = widget.NewHyperlink("🔍 Look up Kick Channel & Chatroom ID (b3ck.com/kick/info)", lookupURL)
+	v.infoLink = widget.NewHyperlink("Look up Kick Channel & Chatroom ID (b3ck.com/kick/info)", lookupURL)
 
 	v.modHintLabel = widget.NewLabel("Optional OAuth: Sign in with Kick (OAuth 2.1 PKCE) to enable official Public API v1 channel/live detection and Chat Log moderation (Delete, Timeout, Ban).")
 	v.modHintLabel.Wrapping = fyne.TextWrapWord
@@ -276,7 +276,7 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCa
 		}
 		v.refreshOAuthState()
 		if v.onStatus != nil {
-			v.onStatus("✓ Disconnected Kick OAuth.")
+			v.onStatus("Disconnected Kick OAuth.")
 		}
 	})
 
@@ -359,20 +359,20 @@ func (v *KickTabView) refreshOAuthState() {
 	}
 	if v.modHintLabel != nil {
 		if hasTok {
-			v.modHintLabel.SetText("✓ Authenticated Mode: Official Kick Public API v1 channel & live stream detection and Chat Log moderation (Delete, Timeout, Ban) are active.")
+			v.modHintLabel.SetText("Authenticated Mode: Official Kick Public API v1 channel & live stream detection and Chat Log moderation (Delete, Timeout, Ban) are active.")
 		} else {
-			v.modHintLabel.SetText("🛡️ Optional OAuth: Sign in with Kick (OAuth 2.1 PKCE) to enable official Public API v1 channel/live detection and Chat Log moderation (Delete, Timeout, Ban).")
+			v.modHintLabel.SetText("Optional OAuth: Sign in with Kick (OAuth 2.1 PKCE) to enable official Public API v1 channel/live detection and Chat Log moderation (Delete, Timeout, Ban).")
 		}
 	}
 	if v.oauthStatusLabel != nil {
 		if hasTok {
 			if slug != "" {
-				v.oauthStatusLabel.SetText("🟢 Kick OAuth: Connected (@" + slug + ")")
+				v.oauthStatusLabel.SetText("Kick OAuth: Connected (@" + slug + ")")
 			} else {
-				v.oauthStatusLabel.SetText("🟢 Kick OAuth: Connected")
+				v.oauthStatusLabel.SetText("Kick OAuth: Connected")
 			}
 		} else {
-			v.oauthStatusLabel.SetText("⚪ Kick OAuth: Not Connected")
+			v.oauthStatusLabel.SetText("Kick OAuth: Not Connected")
 		}
 	}
 	if v.oauthConnectBtn != nil {
@@ -424,7 +424,7 @@ func (v *KickTabView) startOAuthFlow() {
 		v.oauthConnectBtn.Disable()
 	}
 	if v.oauthStatusLabel != nil {
-		v.oauthStatusLabel.SetText("🟡 Authorize TownCrier on Kick in browser...")
+		v.oauthStatusLabel.SetText("Authorize TownCrier on Kick in browser...")
 	}
 
 	go func() {
@@ -446,15 +446,15 @@ func (v *KickTabView) startOAuthFlow() {
 			v.refreshOAuthState()
 			if err != nil {
 				if v.onStatus != nil {
-					v.onStatus("⚠️ Kick OAuth error: " + err.Error())
+					v.onStatus("Warning: Kick OAuth error: " + err.Error())
 				}
 				return
 			}
 			if v.onStatus != nil {
 				if tok != nil && tok.Slug != "" {
-					v.onStatus("✓ Kick OAuth connected (@" + tok.Slug + ").")
+					v.onStatus("Kick OAuth connected (@" + tok.Slug + ").")
 				} else {
-					v.onStatus("✓ Kick OAuth connected.")
+					v.onStatus("Kick OAuth connected.")
 				}
 			}
 		})
@@ -795,6 +795,6 @@ func (v *KickTabView) updateConfig(fn func(c *config.Config)) {
 		_ = v.session.UpdateConfig(fn)
 	}
 	if v.onStatus != nil {
-		v.onStatus("✓ Settings saved.")
+		v.onStatus("Settings saved.")
 	}
 }

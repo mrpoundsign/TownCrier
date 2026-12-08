@@ -74,7 +74,7 @@ func TestKickTabViewBuild(t *testing.T) {
 	if kickView.hintLabel.Visible() {
 		t.Error("expected hintLabel to be hidden when Kick OAuth is connected")
 	}
-	if kickView.oauthStatusLabel.Text != "🟢 Kick OAuth: Connected (@nanaseriously)" {
+	if kickView.oauthStatusLabel.Text != "Kick OAuth: Connected (@nanaseriously)" {
 		t.Errorf("oauthStatusLabel.Text = %q, want Connected (@nanaseriously)", kickView.oauthStatusLabel.Text)
 	}
 

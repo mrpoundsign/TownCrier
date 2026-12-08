@@ -145,3 +145,27 @@ func TestAvatarCacheFetchDiskAndCooldown(t *testing.T) {
 	cache.mu.Unlock()
 	require.True(t, failed, "invalid image should enter cooldown")
 }
+
+func TestAvatarIconWidgetSharedDecodedImageAndNoOpRefresh(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	res1 := fyne.NewStaticResource("avatar1.png", makeSolidTestPNG(t, 32, 32, color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}))
+	res2 := fyne.NewStaticResource("avatar2.png", makeSolidTestPNG(t, 32, 32, color.NRGBA{R: 0xF4, G: 0x3F, B: 0x5E, A: 0xFF}))
+
+	w1 := newAvatarIconWidget(res1, fyne.NewSize(32, 32), "alice", nil)
+	w2 := newAvatarIconWidget(res1, fyne.NewSize(32, 32), "alice", nil)
+
+	r1 := test.WidgetRenderer(w1).(*avatarIconRenderer)
+	r2 := test.WidgetRenderer(w2).(*avatarIconRenderer)
+	require.NotNil(t, r1.img.Image, "CreateRenderer should bind pre-decoded image.Image")
+	require.Same(t, r1.img.Image, r2.img.Image, "identical cached resource should share decoded pixel buffer")
+
+	initialImg := r1.img.Image
+	r1.Refresh()
+	require.Same(t, initialImg, r1.img.Image, "no-op Refresh with unchanged resource must keep shared image")
+
+	w1.SetResource(res2)
+	require.NotNil(t, r1.img.Image)
+	require.NotSame(t, initialImg, r1.img.Image, "SetResource with new resource must update decoded image")
+}

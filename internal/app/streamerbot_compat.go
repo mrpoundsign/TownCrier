@@ -32,7 +32,7 @@ type sessionSBBackend struct {
 }
 
 func (b sessionSBBackend) AppVersion() string {
-	return "0.5.0-beta1"
+	return "0.5.0-beta2"
 }
 
 func (b sessionSBBackend) InstanceID() string {

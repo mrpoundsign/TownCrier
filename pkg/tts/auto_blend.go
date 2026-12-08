@@ -204,10 +204,12 @@ func baseVoiceGender(voiceID string) string {
 
 func shortVoiceDisplayName(voiceID string) string {
 	id := strings.ToLower(strings.TrimSpace(voiceID))
-	for _, opt := range AllVoiceOptions() {
-		if strings.EqualFold(opt.ID, id) {
-			if head, _, ok := strings.Cut(opt.Label, " — "); ok {
-				return strings.TrimSpace(head)
+	for _, spec := range AllModelFamilies {
+		for _, opt := range spec.Voices {
+			if strings.EqualFold(opt.ID, id) {
+				if head, _, ok := strings.Cut(opt.Label, " — "); ok {
+					return strings.TrimSpace(head)
+				}
 			}
 		}
 	}

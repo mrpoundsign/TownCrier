@@ -220,3 +220,15 @@ func TestPluginUIReconcilerApplySnapshotPreservesCanvasFocusAndCursor(t *testing
 		return len(events) == 1 && events[0].GetStringValue() == "hello"
 	}, 2*time.Second, 15*time.Millisecond)
 }
+
+func TestPluginImageCacheDownscalesOversizedThumbnails(t *testing.T) {
+	large := image.NewRGBA(image.Rect(0, 0, 1024, 512))
+	scaled := downscalePluginImage(large, pluginImageMaxDim)
+	require.Equal(t, 256, scaled.Bounds().Dx())
+	require.Equal(t, 128, scaled.Bounds().Dy())
+
+	small := image.NewRGBA(image.Rect(0, 0, 128, 128))
+	kept := downscalePluginImage(small, pluginImageMaxDim)
+	require.Equal(t, 128, kept.Bounds().Dx())
+	require.Equal(t, 128, kept.Bounds().Dy())
+}

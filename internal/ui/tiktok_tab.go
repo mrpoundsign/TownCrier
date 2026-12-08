@@ -305,9 +305,9 @@ func (v *TikTokTabView) buildOutboundChatCard(pCfg config.PlatformConfig) *Secti
 				v.refreshTikFinityStatus()
 				if v.onStatus != nil {
 					if err != nil {
-						v.onStatus("✗ TikFinity send failed: " + err.Error())
+						v.onStatus("TikFinity send failed: " + err.Error())
 					} else {
-						v.onStatus("✓ Sent test message to TikFinity.")
+						v.onStatus("Sent test message to TikFinity.")
 					}
 				}
 			})
@@ -826,6 +826,6 @@ func (v *TikTokTabView) updateConfig(fn func(c *config.Config)) {
 		_ = v.session.UpdateConfig(fn)
 	}
 	if v.onStatus != nil {
-		v.onStatus("✓ Settings saved.")
+		v.onStatus("Settings saved.")
 	}
 }

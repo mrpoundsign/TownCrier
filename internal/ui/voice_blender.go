@@ -152,7 +152,7 @@ func (vb *VoiceBlenderView) build() {
 		}
 		vb.updateRatioLabel()
 	})
-	vb.swapBtn = widget.NewButtonWithIcon("Swap A ⇄ B", theme.ViewRefreshIcon(), func() {
+	vb.swapBtn = widget.NewButtonWithIcon("Swap A <-> B", theme.ViewRefreshIcon(), func() {
 		a := vb.voiceASelect.Selected
 		b := vb.voiceBSelect.Selected
 		if a == "" || b == "" {
@@ -166,7 +166,7 @@ func (vb *VoiceBlenderView) build() {
 		vb.updateRatioLabel()
 	})
 
-	vb.ratioLabel = widget.NewLabelWithStyle("50% Voice A  ⇄  50% Voice B", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	vb.ratioLabel = widget.NewLabelWithStyle("50% Voice A  <->  50% Voice B", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	vb.ratioSlider = widget.NewSlider(0.0, 1.0)
 	vb.ratioSlider.Step = 0.05
 	vb.ratioSlider.SetValue(0.5)
@@ -422,7 +422,7 @@ func (vb *VoiceBlenderView) updateRatioLabel() {
 	}
 	pctA := int(math.Round(vb.ratioSlider.Value * 100))
 	pctB := 100 - pctA
-	vb.ratioLabel.SetText(fmt.Sprintf("%d%% %s  ⇄  %d%% %s", pctA, nameA, pctB, nameB))
+	vb.ratioLabel.SetText(fmt.Sprintf("%d%% %s  <->  %d%% %s", pctA, nameA, pctB, nameB))
 }
 
 func (vb *VoiceBlenderView) currentDraftBlend() (config.CustomVoiceBlend, error) {
@@ -480,11 +480,11 @@ func genderSelectionFromCode(code string) string {
 func (vb *VoiceBlenderView) onPreviewTapped() {
 	draft, err := vb.currentDraftBlend()
 	if err != nil {
-		vb.setStatus("⚠️ " + err.Error())
+		vb.setStatus("Warning: " + err.Error())
 		return
 	}
 	if draft.VoiceA == draft.VoiceB {
-		vb.setStatus("⚠️ Choose two different voices to preview a blend.")
+		vb.setStatus("Warning: Choose two different voices to preview a blend.")
 		return
 	}
 	if vb.session == nil {
@@ -535,7 +535,7 @@ func (vb *VoiceBlenderView) onPreviewTapped() {
 		fyne.Do(func() {
 			vb.previewBtn.Enable()
 			if synthErr != nil {
-				vb.setStatus(fmt.Sprintf("⚠️ Blend preview failed: %v", synthErr))
+				vb.setStatus(fmt.Sprintf("Warning: Blend preview failed: %v", synthErr))
 				return
 			}
 			vb.setStatus(fmt.Sprintf("Synthesized blend preview in %v. Playing...", dur.Round(time.Millisecond)))
@@ -550,15 +550,15 @@ func (vb *VoiceBlenderView) onPreviewTapped() {
 func (vb *VoiceBlenderView) onSaveTapped() {
 	draft, err := vb.currentDraftBlend()
 	if err != nil {
-		vb.setStatus("⚠️ " + err.Error())
+		vb.setStatus("Warning: " + err.Error())
 		return
 	}
 	if draft.Name == "" {
-		vb.setStatus("⚠️ Enter a name for your custom blended voice.")
+		vb.setStatus("Warning: Enter a name for your custom blended voice.")
 		return
 	}
 	if draft.VoiceA == draft.VoiceB {
-		vb.setStatus("⚠️ Voice A and Voice B must be different voices.")
+		vb.setStatus("Warning: Voice A and Voice B must be different voices.")
 		return
 	}
 	if vb.session == nil {
@@ -569,7 +569,7 @@ func (vb *VoiceBlenderView) onSaveTapped() {
 	var allBlends []config.CustomVoiceBlend
 	editingID := vb.editingID
 	if editingID == "" && len(config.NormalizeCustomVoiceBlends(vb.currentConfig().TTS.CustomBlends)) >= config.MaxCustomVoiceBlends {
-		vb.setStatus(fmt.Sprintf("⚠️ Maximum of %d custom voices reached. Delete or edit an existing custom voice first.", config.MaxCustomVoiceBlends))
+		vb.setStatus(fmt.Sprintf("Warning: Maximum of %d custom voices reached. Delete or edit an existing custom voice first.", config.MaxCustomVoiceBlends))
 		return
 	}
 
@@ -608,7 +608,7 @@ func (vb *VoiceBlenderView) onSaveTapped() {
 		}
 	})
 	if err != nil {
-		vb.setStatus(fmt.Sprintf("⚠️ Failed to save custom voice: %v", err))
+		vb.setStatus(fmt.Sprintf("Warning: Failed to save custom voice: %v", err))
 		return
 	}
 
@@ -619,7 +619,7 @@ func (vb *VoiceBlenderView) onSaveTapped() {
 		vb.onBlendsChanged()
 	}
 
-	vb.syncEngineBlendsAsync(allBlends, fmt.Sprintf("✓ Saved custom voice %q", savedBlend.Name))
+	vb.syncEngineBlendsAsync(allBlends, fmt.Sprintf("Saved custom voice %q", savedBlend.Name))
 }
 
 func (vb *VoiceBlenderView) clearEditState() {
@@ -823,7 +823,7 @@ func (vb *VoiceBlenderView) deleteBlendByID(blendID string) {
 		allBlends = slices.Clone(c.TTS.CustomBlends)
 	})
 	if err != nil {
-		vb.setStatus(fmt.Sprintf("⚠️ Failed to delete custom voice: %v", err))
+		vb.setStatus(fmt.Sprintf("Warning: Failed to delete custom voice: %v", err))
 		return
 	}
 
@@ -836,7 +836,7 @@ func (vb *VoiceBlenderView) deleteBlendByID(blendID string) {
 		vb.onBlendsChanged()
 	}
 
-	vb.syncEngineBlendsAsync(allBlends, "✓ Deleted custom voice.")
+	vb.syncEngineBlendsAsync(allBlends, "Deleted custom voice.")
 }
 
 func (vb *VoiceBlenderView) syncEngineBlendsAsync(blends []config.CustomVoiceBlend, doneStatus string) {
@@ -858,7 +858,7 @@ func (vb *VoiceBlenderView) syncEngineBlendsAsync(blends []config.CustomVoiceBle
 		syncErr := syncer.SyncCustomBlends(blends)
 		fyne.Do(func() {
 			if syncErr != nil {
-				vb.setStatus(fmt.Sprintf("⚠️ Custom voice saved, but engine reload failed: %v", syncErr))
+				vb.setStatus(fmt.Sprintf("Warning: Custom voice saved, but engine reload failed: %v", syncErr))
 				return
 			}
 			vb.setStatus(doneStatus)
