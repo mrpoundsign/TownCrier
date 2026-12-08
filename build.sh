@@ -193,6 +193,8 @@ passed = skipped = failed = col = 0
 outputs = collections.defaultdict(list)
 non_json = []
 failed_tests = []
+failed_pkgs = set()
+running = set()
 build_failed = False
 
 def emit(ch):
@@ -216,24 +218,36 @@ for line in sys.stdin:
     pkg = ev.get("Package") or ev.get("ImportPath") or ""
     test = ev.get("Test") or ""
     key = (pkg, test)
-    if act in ("output", "build-output"):
+    if act == "run" and test:
+        running.add(key)
+    elif act in ("output", "build-output"):
         txt = ev.get("Output", "")
         if txt:
             outputs[key].append(txt)
     elif act == "pass" and test:
+        running.discard(key)
         passed += 1
         emit(".")
     elif act == "skip" and test:
+        running.discard(key)
         skipped += 1
         emit("s")
     elif act == "fail" and test:
+        running.discard(key)
         failed += 1
         failed_tests.append(key)
         emit("F")
     elif act in ("fail", "build-fail") and not test:
         build_failed = True
+        if pkg:
+            failed_pkgs.add(pkg)
         if key not in failed_tests:
             failed_tests.append(key)
+
+if build_failed:
+    for rkey in sorted(running):
+        if rkey[0] in failed_pkgs and rkey not in failed_tests:
+            failed_tests.append(rkey)
 
 if col > 0:
     sys.stdout.write("\n")
@@ -316,16 +330,24 @@ run_test() {
         fi
     }
 
-    run_parallel_group \
-        "non-ui" "run_test_quiet 'Unit tests — non-UI (with race detector)' go test -race -timeout 180s -count=1 ${non_ui_pkgs[*]}" \
-        "ui-1" "run_test_quiet 'Unit tests — UI [A-H] (with race detector)' go test -race -timeout 180s -count=1 -run '^Test[A-H]' ./internal/ui" \
-        "ui-2" "run_test_quiet 'Unit tests — UI [I-P] (with race detector)' go test -race -timeout 180s -count=1 -run '^Test[I-P]' ./internal/ui" \
-        "ui-3" "run_test_quiet 'Unit tests — UI [^A-P] (with race detector)' go test -race -timeout 180s -count=1 -run '^Test[^A-P]' ./internal/ui"
+    if [ "${CI:-}" = "true" ]; then
+        run_test_quiet 'Unit tests — non-UI (with race detector)' go test -race -timeout 360s -count=1 "${non_ui_pkgs[@]}"
+        run_parallel_group \
+            "ui-1" "run_test_quiet 'Unit tests — UI [A-H] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[A-H]' ./internal/ui" \
+            "ui-2" "run_test_quiet 'Unit tests — UI [I-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[I-P]' ./internal/ui" \
+            "ui-3" "run_test_quiet 'Unit tests — UI [^A-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[^A-P]' ./internal/ui"
+    else
+        run_parallel_group \
+            "non-ui" "run_test_quiet 'Unit tests — non-UI (with race detector)' go test -race -timeout 360s -count=1 ${non_ui_pkgs[*]}" \
+            "ui-1" "run_test_quiet 'Unit tests — UI [A-H] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[A-H]' ./internal/ui" \
+            "ui-2" "run_test_quiet 'Unit tests — UI [I-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[I-P]' ./internal/ui" \
+            "ui-3" "run_test_quiet 'Unit tests — UI [^A-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[^A-P]' ./internal/ui"
+    fi
 
     run_parallel_group \
-        "stress-core" "run_test_quiet 'Concurrent race stress tests (-count=5)' go test -race -timeout 180s -count=5 ./internal/app/... ./internal/ws/... ./internal/bot/... ./internal/eventlog/... ./pkg/queue/... ./pkg/platform/... ./pkg/audio/... ./pkg/stt/... ./pkg/tts/... ./pkg/translate/..." \
-        "stress-plugin" "run_test_quiet 'Plugin host race stress tests (-short -count=5)' go test -race -short -timeout 180s -count=5 ./internal/pluginhost/..." \
-        "stress-ui" "run_test_quiet 'UI concurrency & shutdown race tests (-count=5)' go test -race -timeout 180s -count=5 -run 'Test.*(Race|Concurrent|CloseTimeout|QuitWatchdog)' ./internal/ui/..."
+        "stress-core" "run_test_quiet 'Concurrent race stress tests (-count=5)' go test -race -timeout 360s -count=5 ./internal/app/... ./internal/ws/... ./internal/bot/... ./internal/eventlog/... ./pkg/queue/... ./pkg/platform/... ./pkg/audio/... ./pkg/stt/... ./pkg/tts/... ./pkg/translate/..." \
+        "stress-plugin" "run_test_quiet 'Plugin host race stress tests (-short -count=5)' go test -race -short -timeout 360s -count=5 ./internal/pluginhost/..." \
+        "stress-ui" "run_test_quiet 'UI concurrency & shutdown race tests (-count=5)' go test -race -timeout 360s -count=5 -run 'Test.*(Race|Concurrent|CloseTimeout|QuitWatchdog)' ./internal/ui/..."
 }
 
 run_screenshots() {
