@@ -64,11 +64,22 @@ func (s *Service) translateOllama(ctx context.Context, text string, opts Options
 	}
 
 	targetName := LanguageName(opts.TargetLang)
-	sysPrompt := fmt.Sprintf(
-		"You are a livestream chat translator. Translate the user's message into natural %s (%s) for text-to-speech, converting internet slang and laugh expressions (like 'jaja', 'kkkk', '草', '8888') into natural equivalents. Output ONLY the translated text with no quotes or explanations.",
-		targetName,
-		opts.TargetLang,
-	)
+	var sysPrompt string
+	if opts.ForceTranslate {
+		sysPrompt = fmt.Sprintf(
+			"You are a livestream chat translator. Translate the user's message into natural %s (%s) for text-to-speech, converting internet slang and laugh expressions (like 'jaja', 'kkkk', '草', '8888') into natural equivalents. Output ONLY the translated text with no quotes or explanations.",
+			targetName,
+			opts.TargetLang,
+		)
+	} else {
+		sysPrompt = fmt.Sprintf(
+			"You are a livestream chat translator. If the user's message is already in %s (%s) or is just slang/names/gibberish that needs no translation, output ONLY: SKIP\nOtherwise, translate the user's message into natural %s (%s) for text-to-speech, converting internet slang and laugh expressions (like 'jaja', 'kkkk', '草', '8888') into natural equivalents. Output ONLY the translated text (or SKIP) with no quotes or explanations.",
+			targetName,
+			opts.TargetLang,
+			targetName,
+			opts.TargetLang,
+		)
+	}
 
 	reqBody := openAIChatRequest{
 		Model: model,
@@ -117,6 +128,12 @@ func (s *Service) translateOllama(ctx context.Context, text string, opts Options
 
 	out := strings.TrimSpace(parsed.Choices[0].Message.Content)
 	out = strings.Trim(out, "\"“”'")
+	if !opts.ForceTranslate && strings.EqualFold(strings.TrimRight(out, ".!"), "SKIP") {
+		return Result{
+			TranslatedText: "",
+			SourceLang:     opts.TargetLang,
+		}, nil
+	}
 	if out == "" {
 		return Result{}, errors.New("ollama returned empty translation")
 	}

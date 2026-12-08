@@ -30,6 +30,9 @@
 - **Version (`v0.5.0-beta2`)**: Bumped application, installer, launcher, and plugin version constants to `0.5.0-beta2`.
 
 ### Fixed
+- **Translation Language Detection & Ollama `SKIP` Safety Net (`pkg/translate`)**:
+  - Replaced `whatlanggo` with `lingua-go` (`v1.4.0`), stripped universal chat slang before the short-message length gate, expanded `isUnambiguousEnglishToken` with common chat words and contractions, and removed the 2-language whitelist confidence boost on short Latin probes to eliminate English-as-foreign false positives.
+  - Updated `translateOllama` (when `ForceTranslate` is unset) to instruct the LLM to reply `SKIP` when a message is already in the target language or needs no translation, treating `SKIP` as a no-op.
 - **Twitch Outgoing Raid Speech Formatting (`pkg/chat`, `pkg/config`, `internal/app`, `internal/ui`)**: Added `EventKindOutgoingRaid` formatting (`"Raiding {user} with {count} viewers!"`) in `Router.formatEventText`, a configurable **Outgoing Raid** (`outgoing_raid`) notification entry in `DefaultConfig()` and **Settings → Twitch**, and outgoing raid log/threshold handling so outgoing raids no longer fall back to `"{user}: {message}"` (e.g. `"Peeper 49: raided Peeper49 with 4 viewers!"`).
 
 ---

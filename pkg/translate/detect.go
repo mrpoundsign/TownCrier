@@ -3,9 +3,10 @@ package translate
 import (
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
-	"github.com/abadojack/whatlanggo"
+	"github.com/pemistahl/lingua-go"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 )
@@ -144,40 +145,57 @@ func NormalizeLangCode(code string) string {
 	return clean
 }
 
-// defaultDetectionWhitelist restricts Latin-script trigram matching to major languages
-// so short noisy chat messages are not misclassified as obscure languages (e.g. Esperanto).
-var defaultDetectionOptions = whatlanggo.Options{
-	Whitelist: map[whatlanggo.Lang]bool{
-		whatlanggo.Eng: true,
-		whatlanggo.Spa: true,
-		whatlanggo.Fra: true,
-		whatlanggo.Deu: true,
-		whatlanggo.Ita: true,
-		whatlanggo.Por: true,
-		whatlanggo.Nld: true,
-		whatlanggo.Pol: true,
-		whatlanggo.Tur: true,
-		whatlanggo.Vie: true,
-		whatlanggo.Ind: true,
-		whatlanggo.Swe: true,
-		whatlanggo.Dan: true,
-		whatlanggo.Nob: true,
-		whatlanggo.Fin: true,
-		whatlanggo.Ces: true,
-		whatlanggo.Ron: true,
-		whatlanggo.Hun: true,
-		whatlanggo.Tgl: true,
-		whatlanggo.Rus: true,
-		whatlanggo.Ukr: true,
-		whatlanggo.Jpn: true,
-		whatlanggo.Cmn: true,
-		whatlanggo.Kor: true,
-		whatlanggo.Hin: true,
-		whatlanggo.Arb: true,
-		whatlanggo.Tha: true,
-		whatlanggo.Ell: true,
-		whatlanggo.Heb: true,
-	},
+var (
+	linguaOnce     sync.Once
+	linguaDetector lingua.LanguageDetector
+)
+
+// getLinguaDetector returns a lazy-initialized Lingua detector restricted to TownCrier's
+// supported languages so short noisy chat messages are not misclassified as obscure languages.
+func getLinguaDetector() lingua.LanguageDetector {
+	linguaOnce.Do(func() {
+		linguaDetector = lingua.NewLanguageDetectorBuilder().FromLanguages(
+			lingua.English,
+			lingua.Spanish,
+			lingua.French,
+			lingua.German,
+			lingua.Italian,
+			lingua.Portuguese,
+			lingua.Dutch,
+			lingua.Polish,
+			lingua.Turkish,
+			lingua.Vietnamese,
+			lingua.Indonesian,
+			lingua.Swedish,
+			lingua.Danish,
+			lingua.Bokmal,
+			lingua.Finnish,
+			lingua.Czech,
+			lingua.Romanian,
+			lingua.Hungarian,
+			lingua.Tagalog,
+			lingua.Russian,
+			lingua.Ukrainian,
+			lingua.Japanese,
+			lingua.Chinese,
+			lingua.Korean,
+			lingua.Hindi,
+			lingua.Arabic,
+			lingua.Thai,
+			lingua.Greek,
+			lingua.Hebrew,
+		).Build()
+	})
+	return linguaDetector
+}
+
+func detectLinguaTop(probe string) (iso string, conf float64) {
+	values := getLinguaDetector().ComputeLanguageConfidenceValues(probe)
+	if len(values) == 0 {
+		return "", 0
+	}
+	top := values[0]
+	return NormalizeLangCode(top.Language().IsoCode639_1().String()), top.Value()
 }
 
 // universalChatSlang lists common English/global livestream chat tokens that should not
@@ -195,6 +213,8 @@ var universalChatSlang = map[string]bool{
 	"nice": true, "yeah": true, "yea": true, "yep": true, "yup": true,
 	"no": true, "nope": true, "nah": true, "bruh": true, "bro": true,
 	"haha": true, "hahaha": true, "hahahaha": true, "hehe": true, "wow": true,
+	"oh": true, "ohh": true, "ohhh": true, "ah": true, "ahh": true, "ahhh": true,
+	"uh": true, "uhh": true, "hmm": true, "dang": true,
 }
 
 var universalChatSlangRuns = buildUniversalChatSlangRuns()
@@ -344,8 +364,7 @@ func detectNonLatinISO(probe string) (string, bool) {
 		// the downstream translator with sl=auto will refine zh vs ja if needed.
 		return "zh", true
 	case cyrillicCount > 0:
-		info := whatlanggo.DetectWithOptions(probe, defaultDetectionOptions)
-		if iso := info.Lang.Iso6391(); iso != "" {
+		if iso, _ := detectLinguaTop(probe); iso != "" {
 			return iso, true
 		}
 		return "ru", true
@@ -362,31 +381,6 @@ func detectNonLatinISO(probe string) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-var isoToWhatlang = map[string]whatlanggo.Lang{
-	"en": whatlanggo.Eng,
-	"es": whatlanggo.Spa,
-	"fr": whatlanggo.Fra,
-	"de": whatlanggo.Deu,
-	"it": whatlanggo.Ita,
-	"pt": whatlanggo.Por,
-	"ja": whatlanggo.Jpn,
-	"ko": whatlanggo.Kor,
-	"zh": whatlanggo.Cmn,
-	"ru": whatlanggo.Rus,
-	"hi": whatlanggo.Hin,
-	"ar": whatlanggo.Arb,
-	"nl": whatlanggo.Nld,
-	"pl": whatlanggo.Pol,
-	"tr": whatlanggo.Tur,
-	"vi": whatlanggo.Vie,
-	"id": whatlanggo.Ind,
-	"uk": whatlanggo.Ukr,
-	"th": whatlanggo.Tha,
-	"el": whatlanggo.Ell,
-	"he": whatlanggo.Heb,
-	"tl": whatlanggo.Tgl,
 }
 
 func isUnambiguousTagalogToken(w string) bool {
@@ -424,10 +418,40 @@ func isUnambiguousEnglishToken(w string) bool {
 		"could", "should", "about", "there", "their", "before", "after", "wait",
 		"testing", "english", "everyone", "guys", "playing", "watching", "awesome",
 		"thanks", "thank", "please", "hello", "world", "today", "tonight", "really",
-		"stream", "game", "first", "boss", "fight", "ready", "welcome", "back":
+		"stream", "game", "first", "boss", "fight", "ready", "welcome", "back",
+		"been", "being", "see", "look", "just", "good", "your", "our", "still",
+		"here", "now", "out", "more", "much", "very", "dammit", "screen",
+		"actually", "pretty", "something", "anything", "nothing", "everything",
+		"someone", "anyone", "because", "though", "through", "thought", "think",
+		"know", "need", "want", "going", "getting", "making", "trying", "working",
+		"looking", "i'm", "i've", "i'll", "i'd", "don't", "doesn't", "didn't",
+		"can't", "won't", "it's", "that's", "what's", "you're", "we're", "they're":
 		return true
 	}
 	return false
+}
+
+// nonSlangProbe strips universal chat slang tokens so short-message gating and
+// statistical detection evaluate only the remaining meaningful words.
+func nonSlangProbe(probe string) (string, int, int) {
+	fields := strings.Fields(probe)
+	kept := make([]string, 0, len(fields))
+	letters := 0
+	for _, f := range fields {
+		clean := strings.TrimFunc(strings.ToLower(f), func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		})
+		if clean == "" || isUniversalChatSlangWord(clean) {
+			continue
+		}
+		kept = append(kept, f)
+		for _, r := range f {
+			if unicode.IsLetter(r) {
+				letters++
+			}
+		}
+	}
+	return strings.Join(kept, " "), len(kept), letters
 }
 
 // DetectCodeSwitching checks whether text mixes unambiguous English words with another language
@@ -488,7 +512,7 @@ func refineLatinISO(probe, iso string) string {
 			return "tl"
 		}
 	}
-	words := strings.FieldsFunc(lower, func(r rune) bool { return !unicode.IsLetter(r) })
+	words := strings.FieldsFunc(lower, func(r rune) bool { return !unicode.IsLetter(r) && r != '\'' })
 	if slices.ContainsFunc(words, isUnambiguousEnglishToken) {
 		return "en"
 	}
@@ -630,8 +654,7 @@ func ShouldTranslateWithOptions(text string, emoteSpans []chat.EmoteSpan, opts D
 		}
 		// Special case: Japanese often uses pure Kanji (Han) without Kana
 		if target == "ja" && nonLatinISO == "zh" {
-			info := whatlanggo.DetectWithOptions(probe, defaultDetectionOptions)
-			if info.Lang == whatlanggo.Jpn {
+			if lang, ok := getLinguaDetector().DetectLanguageOf(probe); ok && lang == lingua.Japanese {
 				return false, "ja", ""
 			}
 		}
@@ -641,8 +664,8 @@ func ShouldTranslateWithOptions(text string, emoteSpans []chat.EmoteSpan, opts D
 	// 2. Probe is Latin script. If target language is non-Latin (e.g. target="ja" and viewer wrote English/Spanish),
 	// translate as long as there are at least 2 letters.
 	if !isTargetLatinScript(target) && latinCount >= 2 {
-		info := whatlanggo.DetectWithOptions(probe, defaultDetectionOptions)
-		iso := refineLatinISO(probe, NormalizeLangCode(info.Lang.Iso6391()))
+		rawISO, _ := detectLinguaTop(probe)
+		iso := refineLatinISO(probe, rawISO)
 		if iso == "" || iso == target {
 			iso = "en"
 		}
@@ -654,38 +677,23 @@ func ShouldTranslateWithOptions(text string, emoteSpans []chat.EmoteSpan, opts D
 		return false, target, ""
 	}
 
-	words := strings.Fields(probe)
-	if len(words) < 2 && letterCount < 8 {
+	meaningfulProbe, meaningfulWords, meaningfulLetters := nonSlangProbe(probe)
+	if meaningfulWords < 2 && meaningfulLetters < 8 {
 		return false, "", ""
 	}
 
-	info := whatlanggo.DetectWithOptions(probe, defaultDetectionOptions)
-	rawISO := NormalizeLangCode(info.Lang.Iso6391())
-	iso := refineLatinISO(probe, rawISO)
+	rawISO, conf := detectLinguaTop(meaningfulProbe)
+	explicitHint := refineLatinISO(probe, "")
+	iso := explicitHint
+	if iso == "" {
+		iso = rawISO
+	}
 	if iso == "" || iso == target {
 		return false, iso, ""
 	}
 
-	// Compute pairwise confidence against the target language so closely related foreign
-	// languages (e.g. Spanish vs Portuguese, Tagalog vs Indonesian) do not artificially depress confidence against English.
-	conf := info.Confidence
-	if iso != rawISO && conf < 0.85 {
+	if explicitHint != "" && conf < 0.85 {
 		conf = 0.85
-	}
-	if targetWL, ok := isoToWhatlang[target]; ok && info.Lang != targetWL {
-		wl := map[whatlanggo.Lang]bool{
-			targetWL:  true,
-			info.Lang: true,
-		}
-		if candWL, okCand := isoToWhatlang[iso]; okCand {
-			wl[candWL] = true
-		}
-		pair := whatlanggo.DetectWithOptions(probe, whatlanggo.Options{
-			Whitelist: wl,
-		})
-		if pair.Lang != targetWL && pair.Confidence > conf {
-			conf = pair.Confidence
-		}
 	}
 
 	if conf < minConf {
