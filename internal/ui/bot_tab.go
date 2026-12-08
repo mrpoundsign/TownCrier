@@ -81,10 +81,11 @@ type BotTabView struct {
 	voiceTranscriptHistory []bot.VoiceTranscriptEvent
 	showTooltip            func(obj fyne.CanvasObject, tip string, hovered bool)
 
-	selectedActionID     string
-	expandedActions      map[string]bool
-	expandedIfSteps      map[string]bool
-	expandedActionGroups map[string]bool
+	selectedActionID      string
+	expandedActions       map[string]bool
+	expandedIfSteps       map[string]bool
+	expandedCommentBlocks map[string]bool
+	expandedActionGroups  map[string]bool
 	varEditMu            sync.Mutex
 	expandedVars         map[string]bool
 	dirtyVarKeys         map[string]bool
@@ -154,9 +155,10 @@ func NewBotTabView(w fyne.Window, sess *app.Session, onStatus func(string)) *Bot
 		window:               w,
 		session:              sess,
 		onStatus:             onStatus,
-		expandedActions:      make(map[string]bool),
-		expandedIfSteps:      make(map[string]bool),
-		expandedActionGroups: make(map[string]bool),
+		expandedActions:       make(map[string]bool),
+		expandedIfSteps:       make(map[string]bool),
+		expandedCommentBlocks: make(map[string]bool),
+		expandedActionGroups:  make(map[string]bool),
 		expandedVars:         make(map[string]bool),
 		dirtyVarKeys:         make(map[string]bool),
 	}
@@ -2748,7 +2750,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	if editing {
 		cur = (*targetSlice)[stepIdx]
 		if isCSharpSidecarStep(cur) {
-			v.openCSharpStepViewerDialog(cfg, cur)
+			v.openCSharpStepEditorDialog(actIdx, cfg.Actions[actIdx].ID, path, stepIdx)
 			return
 		}
 	} else {

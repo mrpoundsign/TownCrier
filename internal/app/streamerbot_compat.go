@@ -586,12 +586,8 @@ func (s *Session) CSharpSidecarStatus() (pluginhost.PluginStatus, bool) {
 
 // CompileCSharpScript asks the running Streamer.bot C# sidecar plugin to compile scriptID and verify Roslyn diagnostics.
 func (s *Session) CompileCSharpScript(ctx context.Context, scriptID string) error {
-	if s == nil || s.pluginMgr == nil {
+	if s == nil {
 		return errors.New("plugin manager unavailable")
-	}
-	uuid := s.CSharpSidecarPluginUUID()
-	if uuid == "" {
-		return errors.New("c# sidecar plugin is not running")
 	}
 	cfg := s.Config()
 	if cfg == nil {
@@ -608,19 +604,31 @@ func (s *Session) CompileCSharpScript(ctx context.Context, scriptID string) erro
 	if found == nil {
 		return fmt.Errorf("c# script %q not found in bot config", cleanID)
 	}
+	return s.CompileCSharpSource(ctx, *found)
+}
+
+// CompileCSharpSource asks the running Streamer.bot C# sidecar plugin to compile an unsaved or saved C# script definition.
+func (s *Session) CompileCSharpSource(ctx context.Context, script config.BotCSharpScriptDef) error {
+	if s == nil || s.pluginMgr == nil {
+		return errors.New("plugin manager unavailable")
+	}
+	uuid := s.CSharpSidecarPluginUUID()
+	if uuid == "" {
+		return errors.New("c# sidecar plugin is not running")
+	}
 	refsJSON := "[]"
-	if len(found.References) > 0 {
-		if b, err := json.Marshal(found.References); err == nil {
+	if len(script.References) > 0 {
+		if b, err := json.Marshal(script.References); err == nil {
 			refsJSON = string(b)
 		}
 	}
 	pbArgs := &pluginv1.ActionArgs{
 		Args: map[string]*pluginv1.ActionValue{
-			"script_id":       {Kind: &pluginv1.ActionValue_StringVal{StringVal: found.ID}},
-			"script_name":     {Kind: &pluginv1.ActionValue_StringVal{StringVal: found.Name}},
-			"__tc_script_id":  {Kind: &pluginv1.ActionValue_StringVal{StringVal: found.ID}},
-			"__tc_script_name": {Kind: &pluginv1.ActionValue_StringVal{StringVal: found.Name}},
-			"__tc_script_code": {Kind: &pluginv1.ActionValue_StringVal{StringVal: found.Code}},
+			"script_id":        {Kind: &pluginv1.ActionValue_StringVal{StringVal: script.ID}},
+			"script_name":      {Kind: &pluginv1.ActionValue_StringVal{StringVal: script.Name}},
+			"__tc_script_id":   {Kind: &pluginv1.ActionValue_StringVal{StringVal: script.ID}},
+			"__tc_script_name": {Kind: &pluginv1.ActionValue_StringVal{StringVal: script.Name}},
+			"__tc_script_code": {Kind: &pluginv1.ActionValue_StringVal{StringVal: script.Code}},
 			"__tc_script_refs": {Kind: &pluginv1.ActionValue_StringVal{StringVal: refsJSON}},
 		},
 	}

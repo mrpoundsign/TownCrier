@@ -1004,6 +1004,137 @@ func isCSharpSidecarStep(sa config.BotSubActionDef) bool {
 	return id == "run_csharp_script" || id == "run_csharp_method"
 }
 
+const commentColorKeepExisting = "__keep__"
+
+func plainCommentRunEnd(steps []config.BotSubActionDef, start int) int {
+	i := start
+	for i < len(steps) && isPlainCommentStep(steps[i]) {
+		i++
+	}
+	return i
+}
+
+func (v *BotTabView) commentBlockExpandKey(actionID string, path []subActionBranchRef, firstStep config.BotSubActionDef, startIdx int) string {
+	if id := strings.TrimSpace(firstStep.ID); id != "" {
+		return actionID + "|cb|" + id
+	}
+	return "cb|" + subActionPathKey(actionID, path, startIdx)
+}
+
+func uniformCommentBlockColor(steps []config.BotSubActionDef) (string, bool) {
+	if len(steps) == 0 {
+		return "", true
+	}
+	first := config.NormalizeCommentColor(steps[0].CommentColor)
+	for _, st := range steps[1:] {
+		if config.NormalizeCommentColor(st.CommentColor) != first {
+			return "", false
+		}
+	}
+	return first, true
+}
+
+func commentStepColors(hexColor string) (accent, fill, border color.NRGBA) {
+	accent = color.NRGBA{R: 0x64, G: 0x74, B: 0x8B, A: 0xFF}
+	fill = color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0x70}
+	border = color.NRGBA{R: 0x47, G: 0x55, B: 0x69, A: 0x90}
+	if col, ok := parseHexColor(config.NormalizeCommentColor(hexColor)); ok {
+		accent = color.NRGBA{R: col.R, G: col.G, B: col.B, A: 0xFF}
+		fill = color.NRGBA{R: col.R, G: col.G, B: col.B, A: 0x24}
+		border = color.NRGBA{R: col.R, G: col.G, B: col.B, A: 0x88}
+	}
+	return accent, fill, border
+}
+
+func commentBlockLines(steps []config.BotSubActionDef) []string {
+	lines := make([]string, 0, len(steps))
+	for _, st := range steps {
+		norm := strings.ReplaceAll(st.Text, "\r\n", "\n")
+		lines = append(lines, strings.Split(norm, "\n")...)
+	}
+	return lines
+}
+
+func formatCollapsedCommentText(lines []string) string {
+	firstLine := ""
+	for _, l := range lines {
+		if t := strings.TrimSpace(l); t != "" {
+			firstLine = t
+			break
+		}
+	}
+	if firstLine == "" {
+		return "// (empty comment)"
+	}
+	if runes := []rune(firstLine); len(runes) > 90 {
+		firstLine = string(runes[:90]) + "…"
+	}
+	more := len(lines) - 1
+	if more == 1 {
+		return fmt.Sprintf("// %s  (+1 more line)", firstLine)
+	}
+	if more > 1 {
+		return fmt.Sprintf("// %s  (+%d more lines)", firstLine, more)
+	}
+	return "// " + firstLine
+}
+
+func formatExpandedCommentText(lines []string) string {
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	if end == 0 {
+		return "// (empty comment)"
+	}
+	return "// " + strings.Join(lines[:end], "\n")
+}
+
+func moveCommentRun(sl *[]config.BotSubActionDef, startIdx, endIdx, dir int) bool {
+	if sl == nil || startIdx < 0 || endIdx <= startIdx || endIdx > len(*sl) {
+		return false
+	}
+	if dir < 0 {
+		if startIdx == 0 {
+			return false
+		}
+		prev := (*sl)[startIdx-1]
+		copy((*sl)[startIdx-1:endIdx-1], (*sl)[startIdx:endIdx])
+		(*sl)[endIdx-1] = prev
+		return true
+	}
+	if dir > 0 {
+		if endIdx >= len(*sl) {
+			return false
+		}
+		next := (*sl)[endIdx]
+		copy((*sl)[startIdx+1:endIdx+1], (*sl)[startIdx:endIdx])
+		(*sl)[startIdx] = next
+		return true
+	}
+	return false
+}
+
+func applyCommentBlockEdit(sl *[]config.BotSubActionDef, startIdx, endIdx int, multilineText, commentColor string) int {
+	if sl == nil || startIdx < 0 || endIdx <= startIdx || endIdx > len(*sl) {
+		return 0
+	}
+	norm := strings.TrimRight(strings.ReplaceAll(multilineText, "\r\n", "\n"), "\n")
+	var resolvedCol string
+	if commentColor == commentColorKeepExisting {
+		resolvedCol = config.NormalizeCommentColor((*sl)[startIdx].CommentColor)
+	} else {
+		resolvedCol = config.NormalizeCommentColor(commentColor)
+	}
+	merged := (*sl)[startIdx]
+	merged.Kind = "comment"
+	merged.Operation = ""
+	merged.Text = norm
+	merged.CommentColor = resolvedCol
+	*sl = slices.Replace(*sl, startIdx, endIdx, merged)
+	return 1
+}
+
 func (v *BotTabView) renderSubActionRows(
 	b config.BotAutomationConfig,
 	actIdx int,
@@ -1020,259 +1151,557 @@ func (v *BotTabView) renderSubActionRows(
 		return v.expandedIfSteps != nil && v.expandedIfSteps[v.ifStepExpandKey(actionID, p, s, i)]
 	}
 	hasBranching := actionHasIfElse(act.SubActions)
+	execStepNum := 0
 
-	for sIdx, sa := range steps {
+	for sIdx := 0; sIdx < len(steps); sIdx++ {
 		if sIdx > 0 {
 			stepSep := canvas.NewRectangle(colorCardHeaderSep)
 			stepSep.SetMinSize(fyne.NewSize(1, 1))
 			rows = append(rows, stepSep)
 		}
 
-		stepIdx := sIdx
-		step := sa
-		curPath := slices.Clone(path)
-		curLoc := subActionLoc{path: curPath, stepIdx: stepIdx}
-		actSnap := act
-
-		_, _, canUp := computeStepUpTarget(&actSnap, curLoc, isExpandedFn)
-		_, _, canDown := computeStepDownTarget(&actSnap, curLoc, isExpandedFn)
-
-		upBtn := widget.NewButton("↑", func() {
-			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-				aIdx := findActionIndexByID(cfg, actionID, actIdx)
-				if aIdx < 0 {
-					return
-				}
-				dstPath, dstIdx, ok := computeStepUpTarget(&cfg.Actions[aIdx], subActionLoc{path: curPath, stepIdx: stepIdx}, func(p []subActionBranchRef, s config.BotSubActionDef, i int) bool {
-					return v.expandedIfSteps != nil && v.expandedIfSteps[v.ifStepExpandKey(cfg.Actions[aIdx].ID, p, s, i)]
-				})
-				if !ok {
-					return
-				}
-				src := subActionLoc{path: curPath, stepIdx: stepIdx}
-				adjPath, _ := adjustMoveDstPath(src, dstPath, dstIdx)
-				if moveSubAction(&cfg.Actions[aIdx], src, dstPath, dstIdx) {
-					v.expandAncestorsForPath(cfg.Actions[aIdx].ID, &cfg.Actions[aIdx], adjPath)
-				}
-			})
-		})
-		downBtn := widget.NewButton("↓", func() {
-			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-				aIdx := findActionIndexByID(cfg, actionID, actIdx)
-				if aIdx < 0 {
-					return
-				}
-				dstPath, dstIdx, ok := computeStepDownTarget(&cfg.Actions[aIdx], subActionLoc{path: curPath, stepIdx: stepIdx}, func(p []subActionBranchRef, s config.BotSubActionDef, i int) bool {
-					return v.expandedIfSteps != nil && v.expandedIfSteps[v.ifStepExpandKey(cfg.Actions[aIdx].ID, p, s, i)]
-				})
-				if !ok {
-					return
-				}
-				src := subActionLoc{path: curPath, stepIdx: stepIdx}
-				adjPath, _ := adjustMoveDstPath(src, dstPath, dstIdx)
-				if moveSubAction(&cfg.Actions[aIdx], src, dstPath, dstIdx) {
-					v.expandAncestorsForPath(cfg.Actions[aIdx].ID, &cfg.Actions[aIdx], adjPath)
-				}
-			})
-		})
-		if !canUp {
-			upBtn.Disable()
-		}
-		if !canDown {
-			downBtn.Disable()
-		}
-
-		var moveBtn *widget.Button
-		if hasBranching && v.window != nil {
-			moveTargets := collectSubActionMoveTargets(&actSnap, curLoc)
-			moveBtn = widget.NewButton("<->", func() {
-				targets := moveTargets
-				if len(targets) == 0 {
-					return
-				}
-				items := make([]botPickerItem, len(targets))
-				for tIdx, tgt := range targets {
-					items[tIdx] = botPickerItem{
-						Key:      encodeSubActionTargetKey(tIdx),
-						Label:    tgt.label,
-						Group:    tgt.group,
-						Keywords: tgt.label + " " + tgt.group,
-					}
-				}
-				openSearchablePickerDialog(
-					v.window,
-					"Move Step To...",
-					"Search branch destination (Root, If → Then, If → Else)...",
-					items,
-					"",
-					func(it botPickerItem) {
-						chosenIdx, err := strconv.Atoi(it.Key)
-						if err != nil || chosenIdx < 0 || chosenIdx >= len(targets) {
-							return
-						}
-						chosen := targets[chosenIdx]
-						_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-							aIdx := findActionIndexByID(cfg, actionID, actIdx)
-							if aIdx < 0 {
-								return
-							}
-							src := subActionLoc{path: curPath, stepIdx: stepIdx}
-							adjPath, _ := adjustMoveDstPath(src, chosen.path, chosen.insertIdx)
-							if moveSubAction(&cfg.Actions[aIdx], src, chosen.path, chosen.insertIdx) {
-								v.expandAncestorsForPath(cfg.Actions[aIdx].ID, &cfg.Actions[aIdx], adjPath)
-							}
-						})
-						v.reportStatus("Moved step to " + chosen.label)
-					},
-				)
-			})
-			if len(moveTargets) == 0 {
-				moveBtn.Disable()
-			}
-			moveBtn.Importance = widget.LowImportance
-		}
-
-		var editStepBtn *widget.Button
-		if isCSharpSidecarStep(step) {
-			editStepBtn = widget.NewButtonWithIcon("", theme.VisibilityIcon(), func() {
-				v.openCSharpStepViewerDialog(v.currentConfig().Bot, step)
-			})
-		} else {
-			editStepBtn = widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
-				v.openSubActionDialogAt(actIdx, curPath, stepIdx)
-			})
-		}
-		editStepBtn.Importance = widget.MediumImportance
-
-		delStepBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-			summary := truncateConfirmPreview(v.summarizeSubAction(v.currentConfig().Bot, step), 120)
-			msg := fmt.Sprintf("Delete step %d (%s)?", stepIdx+1, summary)
-			if childCount := countNestedChildSteps(step); childCount > 0 {
-				msg += fmt.Sprintf("\n\nWarning: This will also delete %d nested child step(s).", childCount)
-			}
-			v.confirmDestructiveAction("Delete Step", msg, "Delete", func() {
-				deleted := false
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					aIdx := findActionIndexByID(cfg, actionID, actIdx)
-					if aIdx < 0 {
-						return
-					}
-					sl, ok := resolveSubActionSlice(&cfg.Actions[aIdx], curPath)
-					if !ok {
-						return
-					}
-					delIdx := findItemIndexByID(*sl, step.ID, stepIdx, func(s config.BotSubActionDef) string { return s.ID })
-					if delIdx < 0 {
-						return
-					}
-					*sl = slices.Delete(*sl, delIdx, delIdx+1)
-					deleted = true
-				})
-				if deleted {
-					v.reportStatus("Deleted step.")
-				}
-			})
-		})
-		delStepBtn.Importance = widget.LowImportance
-
-		lbl := widget.NewLabel(fmt.Sprintf("%d. %s", stepIdx+1, v.summarizeSubAction(b, step)))
-		lbl.Wrapping = fyne.TextWrapWord
-		dragHandle := newSubActionDragHandle(dragCtrl, curPath, stepIdx)
-
-		var leftLead fyne.CanvasObject = container.NewVBox(container.NewCenter(dragHandle))
-		var expandedChildren fyne.CanvasObject
-		if step.Kind == "if_else" && depth < maxSubActionNestingDepth {
-			expandKey := v.ifStepExpandKey(actionID, curPath, step, stepIdx)
-			ifExpanded := v.expandedIfSteps != nil && v.expandedIfSteps[expandKey]
-			toggleText := ">"
-			if ifExpanded {
-				toggleText = "v"
-			}
-			toggleBtn := widget.NewButton(toggleText, func() {
-				if v.expandedIfSteps == nil {
-					v.expandedIfSteps = make(map[string]bool)
-				}
-				v.expandedIfSteps[expandKey] = !ifExpanded
-				v.refreshActions(v.currentConfig().Bot)
-			})
-			toggleBtn.Importance = widget.LowImportance
-			leftLead = container.NewVBox(container.NewHBox(container.NewCenter(dragHandle), toggleBtn))
-
-			if ifExpanded {
-				thenPath := append(slices.Clone(curPath), subActionBranchRef{stepIdx: stepIdx, branch: "then"})
-				elsePath := append(slices.Clone(curPath), subActionBranchRef{stepIdx: stepIdx, branch: "else"})
-				thenLabel := branchDisplayLabel(thenPath)
-				elseLabel := branchDisplayLabel(elsePath)
-
-				addThenBtn := widget.NewButtonWithIcon("Step", theme.ContentAddIcon(), func() {
-					v.openSubActionDialogAt(actIdx, thenPath, -1)
-				})
-				addElseBtn := widget.NewButtonWithIcon("Step", theme.ContentAddIcon(), func() {
-					v.openSubActionDialogAt(actIdx, elsePath, -1)
-				})
-
-				thenHdr := container.NewHBox(
-					NewBadgePill("Then", badgeEmerald),
-					container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ThenSubActions))), sharedSubtleTextTheme),
-					layout.NewSpacer(),
-					addThenBtn,
-				)
-				branchObjs := []fyne.CanvasObject{thenHdr}
-				if len(step.ThenSubActions) == 0 {
-					thenEmpty := container.NewThemeOverride(widget.NewLabel("  (no Then steps)"), sharedSubtleTextTheme)
-					branchObjs = append(branchObjs, thenEmpty)
-					dragCtrl.registerEmptyBranch(thenPath, thenLabel, thenEmpty)
-				} else {
-					dragCtrl.registerHeader(thenPath, thenLabel, thenHdr)
-					branchObjs = append(branchObjs, v.renderSubActionRows(b, actIdx, actionID, act, thenPath, step.ThenSubActions, depth+1, dragCtrl)...)
-				}
-
-				branchSep := canvas.NewRectangle(colorCardHeaderSep)
-				branchSep.SetMinSize(fyne.NewSize(1, 1))
-				elseHdr := container.NewHBox(
-					NewBadgePill("Else", badgeAmber),
-					container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ElseSubActions))), sharedSubtleTextTheme),
-					layout.NewSpacer(),
-					addElseBtn,
-				)
-				branchObjs = append(branchObjs,
-					newPaddingBox(0, 4, 0, 4, branchSep),
-					elseHdr,
-				)
-				if len(step.ElseSubActions) == 0 {
-					elseEmpty := container.NewThemeOverride(widget.NewLabel("  (no Else steps)"), sharedSubtleTextTheme)
-					branchObjs = append(branchObjs, elseEmpty)
-					dragCtrl.registerEmptyBranch(elsePath, elseLabel, elseEmpty)
-				} else {
-					dragCtrl.registerHeader(elsePath, elseLabel, elseHdr)
-					branchObjs = append(branchObjs, v.renderSubActionRows(b, actIdx, actionID, act, elsePath, step.ElseSubActions, depth+1, dragCtrl)...)
-				}
-
-				expandedChildren = newPaddingBox(20, 4, 0, 2, NewSubgroupBox(container.NewVBox(branchObjs...)))
+		if isPlainCommentStep(steps[sIdx]) {
+			runEnd := plainCommentRunEnd(steps, sIdx)
+			runLen := runEnd - sIdx
+			lines := commentBlockLines(steps[sIdx:runEnd])
+			if runLen >= 2 || len(lines) >= 2 {
+				curPath := slices.Clone(path)
+				blockKey := v.commentBlockExpandKey(actionID, curPath, steps[sIdx], sIdx)
+				blockExpanded := v.expandedCommentBlocks != nil && v.expandedCommentBlocks[blockKey]
+				blockCard := v.buildCommentBlockCard(actIdx, actionID, curPath, steps, sIdx, runEnd, blockKey, blockExpanded)
+				dragCtrl.registerRow(curPath, sIdx, branchLabel, blockCard, nil)
+				rows = append(rows, blockCard)
+				sIdx = runEnd - 1
+				continue
 			}
 		}
 
-		btnItems := make([]fyne.CanvasObject, 0, 5)
-		btnItems = append(btnItems, upBtn, downBtn)
-		if moveBtn != nil {
-			btnItems = append(btnItems, moveBtn)
+		if !isPlainCommentStep(steps[sIdx]) {
+			execStepNum++
 		}
-		btnItems = append(btnItems, editStepBtn, newPaddingBox(8, 0, 0, 0, delStepBtn))
-		stepBtns := container.NewVBox(container.NewHBox(btnItems...))
-		var stepRow fyne.CanvasObject
-		if isPlainCommentStep(step) {
-			stepRow = buildCommentStepRow(step, leftLead, stepBtns)
-		} else {
-			stepRow = container.NewBorder(nil, nil, leftLead, newPaddingBox(8, 0, 0, 0, stepBtns), lbl)
-		}
-		dragCtrl.registerRow(curPath, stepIdx, branchLabel, stepRow, expandedChildren)
-
+		stepRow, expandedChildren := v.renderSingleSubActionRow(
+			b, actIdx, actionID, act, path, steps[sIdx], sIdx, execStepNum, depth, hasBranching, dragCtrl, isExpandedFn,
+		)
 		rows = append(rows, stepRow)
 		if expandedChildren != nil {
 			rows = append(rows, expandedChildren)
 		}
 	}
 	return rows
+}
+
+func (v *BotTabView) buildCommentBlockCard(
+	actIdx int,
+	actionID string,
+	curPath []subActionBranchRef,
+	allSteps []config.BotSubActionDef,
+	startIdx, endIdx int,
+	blockKey string,
+	expanded bool,
+) fyne.CanvasObject {
+	blockSteps := allSteps[startIdx:endIdx]
+	toggleText := ">"
+	if expanded {
+		toggleText = "v"
+	}
+	toggleBtn := widget.NewButton(toggleText, func() {
+		if v.expandedCommentBlocks == nil {
+			v.expandedCommentBlocks = make(map[string]bool)
+		}
+		v.expandedCommentBlocks[blockKey] = !expanded
+		v.refreshActions(v.currentConfig().Bot)
+	})
+	toggleBtn.Importance = widget.LowImportance
+
+	lines := commentBlockLines(blockSteps)
+	displayText := formatCollapsedCommentText(lines)
+	if expanded {
+		displayText = formatExpandedCommentText(lines)
+	}
+	lbl := widget.NewLabel(displayText)
+	lbl.Wrapping = fyne.TextWrapWord
+	lbl.TextStyle = fyne.TextStyle{Italic: true}
+
+	uniformHex, _ := uniformCommentBlockColor(blockSteps)
+	accentCol, fillCol, borderCol := commentStepColors(uniformHex)
+
+	bg := canvas.NewRectangle(fillCol)
+	bg.CornerRadius = 6
+	bg.StrokeColor = borderCol
+	bg.StrokeWidth = 1
+
+	bar := canvas.NewRectangle(accentCol)
+	bar.SetMinSize(fyne.NewSize(3, 14))
+	bar.CornerRadius = 2
+
+	firstID := blockSteps[0].ID
+	blockCount := len(blockSteps)
+
+	moveRun := func(dir int) {
+		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+			aIdx := findActionIndexByID(cfg, actionID, actIdx)
+			if aIdx < 0 {
+				return
+			}
+			sl, ok := resolveSubActionSlice(&cfg.Actions[aIdx], curPath)
+			if !ok {
+				return
+			}
+			curStart := findItemIndexByID(*sl, firstID, startIdx, func(s config.BotSubActionDef) string { return s.ID })
+			if curStart < 0 || curStart >= len(*sl) {
+				return
+			}
+			curEnd := min(plainCommentRunEnd(*sl, curStart), curStart+blockCount)
+			moveCommentRun(sl, curStart, curEnd, dir)
+		})
+	}
+
+	upBtn := widget.NewButton("↑", func() { moveRun(-1) })
+	downBtn := widget.NewButton("↓", func() { moveRun(1) })
+	if startIdx == 0 {
+		upBtn.Disable()
+	}
+	if endIdx >= len(allSteps) {
+		downBtn.Disable()
+	}
+
+	editBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+		v.openCommentBlockEditorDialog(actIdx, actionID, curPath, startIdx, endIdx)
+	})
+	editBtn.Importance = widget.MediumImportance
+
+	delBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
+		v.confirmDestructiveAction("Delete Comment", "Delete this comment?", "Delete", func() {
+			deleted := false
+			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+				aIdx := findActionIndexByID(cfg, actionID, actIdx)
+				if aIdx < 0 {
+					return
+				}
+				sl, ok := resolveSubActionSlice(&cfg.Actions[aIdx], curPath)
+				if !ok {
+					return
+				}
+				delStart := findItemIndexByID(*sl, firstID, startIdx, func(s config.BotSubActionDef) string { return s.ID })
+				if delStart < 0 || delStart >= len(*sl) {
+					return
+				}
+				delEnd := min(plainCommentRunEnd(*sl, delStart), delStart+blockCount)
+				if delEnd <= delStart {
+					return
+				}
+				*sl = slices.Delete(*sl, delStart, delEnd)
+				deleted = true
+			})
+			if deleted {
+				v.reportStatus("Deleted comment.")
+			}
+		})
+	})
+	delBtn.Importance = widget.LowImportance
+
+	leadWithBar := container.NewHBox(container.NewVBox(toggleBtn), newPaddingBox(2, 2, 4, 2, bar))
+	rightBtns := container.NewVBox(container.NewHBox(upBtn, downBtn, editBtn, newPaddingBox(8, 0, 0, 0, delBtn)))
+	styledLbl := container.NewThemeOverride(lbl, sharedCompactSubtleTextTheme)
+	inner := container.NewBorder(nil, nil, leadWithBar, newPaddingBox(8, 0, 0, 0, rightBtns), styledLbl)
+	return container.NewStack(bg, newPaddingBox(4, 2, 6, 2, inner))
+}
+
+func (v *BotTabView) openCommentBlockEditorDialog(
+	actIdx int,
+	actionID string,
+	path []subActionBranchRef,
+	startIdx, endIdx int,
+) {
+	if v.window == nil {
+		return
+	}
+	b := v.currentConfig().Bot
+	aIdx := findActionIndexByID(&b, actionID, actIdx)
+	if aIdx < 0 {
+		return
+	}
+	sl, ok := resolveSubActionSlice(&b.Actions[aIdx], path)
+	if !ok || startIdx < 0 || endIdx <= startIdx || endIdx > len(*sl) {
+		return
+	}
+	block := (*sl)[startIdx:endIdx]
+	firstID := block[0].ID
+	blockCount := len(block)
+
+	lines := commentBlockLines(block)
+	commentLbl := widget.NewLabelWithStyle("Comment", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
+	textEntry := widget.NewMultiLineEntry()
+	textEntry.Wrapping = fyne.TextWrapWord
+	textEntry.SetMinRowsVisible(10)
+	textEntry.SetPlaceHolder("Write a comment or note…")
+	textEntry.SetText(strings.Join(lines, "\n"))
+
+	defaultSwatchCol := color.NRGBA{R: 0x64, G: 0x74, B: 0x8B, A: 0xFF}
+	uniformHex, isUniform := uniformCommentBlockColor(block)
+	initCol := defaultSwatchCol
+	if isUniform {
+		if parsedCol, ok := parseHexColor(uniformHex); ok {
+			initCol = parsedCol
+		}
+	}
+	colorEdited := false
+	colorEntry := widget.NewEntry()
+	if isUniform {
+		colorEntry.SetPlaceHolder("#0080ff (optional — blank for default)")
+		colorEntry.SetText(uniformHex)
+	} else {
+		colorEntry.SetPlaceHolder("mixed colors (pick to set one)")
+	}
+	var colorSwatch *colorSwatchButton
+	colorSwatch = newColorSwatchButton(initCol, func() {
+		if v.window == nil {
+			return
+		}
+		curCol := defaultSwatchCol
+		if parsedCol, ok := parseHexColor(config.NormalizeCommentColor(colorEntry.Text)); ok {
+			curCol = parsedCol
+		}
+		picker := dialog.NewColorPicker("Comment Highlight Color", "Select highlight color", func(picked color.Color) {
+			if picked == nil {
+				return
+			}
+			n := color.NRGBAModel.Convert(picked).(color.NRGBA)
+			n.A = 0xFF
+			colorEdited = true
+			colorEntry.SetText(formatHexColor(n))
+			colorSwatch.SetFill(n)
+		}, v.window)
+		picker.Advanced = true
+		picker.SetColor(curCol)
+		picker.Show()
+	})
+	colorEntry.OnChanged = func(txt string) {
+		colorEdited = true
+		if parsedCol, ok := parseHexColor(config.NormalizeCommentColor(txt)); ok {
+			colorSwatch.SetFill(parsedCol)
+		} else {
+			colorSwatch.SetFill(defaultSwatchCol)
+		}
+	}
+	clearColorBtn := widget.NewButton("Clear", func() {
+		colorEdited = true
+		colorEntry.SetText("")
+		colorSwatch.SetFill(defaultSwatchCol)
+	})
+	clearColorBtn.Importance = widget.LowImportance
+	colorRow := container.NewBorder(nil, nil, colorSwatch, clearColorBtn, colorEntry)
+
+	var dlg dialog.Dialog
+	cancelBtn := widget.NewButton("Cancel", func() {
+		if dlg != nil {
+			dlg.Hide()
+		}
+	})
+	saveBtn := widget.NewButton("Save", func() {
+		colorArg := commentColorKeepExisting
+		if isUniform || colorEdited {
+			colorArg = colorEntry.Text
+		}
+		saved := 0
+		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+			curActIdx := findActionIndexByID(cfg, actionID, actIdx)
+			if curActIdx < 0 {
+				return
+			}
+			curSl, ok := resolveSubActionSlice(&cfg.Actions[curActIdx], path)
+			if !ok {
+				return
+			}
+			curStart := findItemIndexByID(*curSl, firstID, startIdx, func(s config.BotSubActionDef) string { return s.ID })
+			if curStart < 0 || curStart >= len(*curSl) {
+				return
+			}
+			curEnd := min(plainCommentRunEnd(*curSl, curStart), curStart+blockCount)
+			if curEnd <= curStart {
+				return
+			}
+			saved = applyCommentBlockEdit(curSl, curStart, curEnd, textEntry.Text, colorArg)
+		})
+		if dlg != nil {
+			dlg.Hide()
+		}
+		if saved > 0 {
+			v.reportStatus("Saved comment.")
+		}
+	})
+	saveBtn.Importance = widget.HighImportance
+
+	top := container.NewVBox(
+		widget.NewForm(widget.NewFormItem("Highlight Color", colorRow)),
+		newPaddingBox(0, 6, 0, 2, commentLbl),
+	)
+	bottom := newPaddingBox(0, 6, 0, 0, container.NewHBox(layout.NewSpacer(), cancelBtn, saveBtn))
+	body := container.NewThemeOverride(newPaddingBox(6, 4, 6, 4, container.NewBorder(top, bottom, nil, nil, textEntry)), sharedCompactActionsTheme)
+	dlg = dialog.NewCustomWithoutButtons("Edit Comment", body, v.window)
+	dlg.Resize(fitBotDialogSize(v.window, 620, 460))
+	dlg.Show()
+}
+
+func (v *BotTabView) renderSingleSubActionRow(
+	b config.BotAutomationConfig,
+	actIdx int,
+	actionID string,
+	act config.BotActionDef,
+	path []subActionBranchRef,
+	sa config.BotSubActionDef,
+	sIdx int,
+	displayNum int,
+	depth int,
+	hasBranching bool,
+	dragCtrl *subActionDragController,
+	isExpandedFn func([]subActionBranchRef, config.BotSubActionDef, int) bool,
+) (fyne.CanvasObject, fyne.CanvasObject) {
+	branchLabel := branchDisplayLabel(path)
+	stepIdx := sIdx
+	step := sa
+	curPath := slices.Clone(path)
+	curLoc := subActionLoc{path: curPath, stepIdx: stepIdx}
+	actSnap := act
+
+	_, _, canUp := computeStepUpTarget(&actSnap, curLoc, isExpandedFn)
+	_, _, canDown := computeStepDownTarget(&actSnap, curLoc, isExpandedFn)
+
+	upBtn := widget.NewButton("↑", func() {
+		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+			aIdx := findActionIndexByID(cfg, actionID, actIdx)
+			if aIdx < 0 {
+				return
+			}
+			dstPath, dstIdx, ok := computeStepUpTarget(&cfg.Actions[aIdx], subActionLoc{path: curPath, stepIdx: stepIdx}, func(p []subActionBranchRef, s config.BotSubActionDef, i int) bool {
+				return v.expandedIfSteps != nil && v.expandedIfSteps[v.ifStepExpandKey(cfg.Actions[aIdx].ID, p, s, i)]
+			})
+			if !ok {
+				return
+			}
+			src := subActionLoc{path: curPath, stepIdx: stepIdx}
+			adjPath, _ := adjustMoveDstPath(src, dstPath, dstIdx)
+			if moveSubAction(&cfg.Actions[aIdx], src, dstPath, dstIdx) {
+				v.expandAncestorsForPath(cfg.Actions[aIdx].ID, &cfg.Actions[aIdx], adjPath)
+			}
+		})
+	})
+	downBtn := widget.NewButton("↓", func() {
+		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+			aIdx := findActionIndexByID(cfg, actionID, actIdx)
+			if aIdx < 0 {
+				return
+			}
+			dstPath, dstIdx, ok := computeStepDownTarget(&cfg.Actions[aIdx], subActionLoc{path: curPath, stepIdx: stepIdx}, func(p []subActionBranchRef, s config.BotSubActionDef, i int) bool {
+				return v.expandedIfSteps != nil && v.expandedIfSteps[v.ifStepExpandKey(cfg.Actions[aIdx].ID, p, s, i)]
+			})
+			if !ok {
+				return
+			}
+			src := subActionLoc{path: curPath, stepIdx: stepIdx}
+			adjPath, _ := adjustMoveDstPath(src, dstPath, dstIdx)
+			if moveSubAction(&cfg.Actions[aIdx], src, dstPath, dstIdx) {
+				v.expandAncestorsForPath(cfg.Actions[aIdx].ID, &cfg.Actions[aIdx], adjPath)
+			}
+		})
+	})
+	if !canUp {
+		upBtn.Disable()
+	}
+	if !canDown {
+		downBtn.Disable()
+	}
+
+	var moveBtn *widget.Button
+	if hasBranching && v.window != nil {
+		moveTargets := collectSubActionMoveTargets(&actSnap, curLoc)
+		moveBtn = widget.NewButton("<->", func() {
+			targets := moveTargets
+			if len(targets) == 0 {
+				return
+			}
+			items := make([]botPickerItem, len(targets))
+			for tIdx, tgt := range targets {
+				items[tIdx] = botPickerItem{
+					Key:      encodeSubActionTargetKey(tIdx),
+					Label:    tgt.label,
+					Group:    tgt.group,
+					Keywords: tgt.label + " " + tgt.group,
+				}
+			}
+			openSearchablePickerDialog(
+				v.window,
+				"Move Step To...",
+				"Search branch destination (Root, If → Then, If → Else)...",
+				items,
+				"",
+				func(it botPickerItem) {
+					chosenIdx, err := strconv.Atoi(it.Key)
+					if err != nil || chosenIdx < 0 || chosenIdx >= len(targets) {
+						return
+					}
+					chosen := targets[chosenIdx]
+					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+						aIdx := findActionIndexByID(cfg, actionID, actIdx)
+						if aIdx < 0 {
+							return
+						}
+						src := subActionLoc{path: curPath, stepIdx: stepIdx}
+						adjPath, _ := adjustMoveDstPath(src, chosen.path, chosen.insertIdx)
+						if moveSubAction(&cfg.Actions[aIdx], src, chosen.path, chosen.insertIdx) {
+							v.expandAncestorsForPath(cfg.Actions[aIdx].ID, &cfg.Actions[aIdx], adjPath)
+						}
+					})
+					v.reportStatus("Moved step to " + chosen.label)
+				},
+			)
+		})
+		if len(moveTargets) == 0 {
+			moveBtn.Disable()
+		}
+		moveBtn.Importance = widget.LowImportance
+	}
+
+	var editStepBtn *widget.Button
+	if isCSharpSidecarStep(step) {
+		editStepBtn = widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+			v.openCSharpStepEditorDialog(actIdx, actionID, curPath, stepIdx)
+		})
+	} else {
+		editStepBtn = widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+			v.openSubActionDialogAt(actIdx, curPath, stepIdx)
+		})
+	}
+	editStepBtn.Importance = widget.MediumImportance
+
+	delStepBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
+		summary := truncateConfirmPreview(v.summarizeSubAction(v.currentConfig().Bot, step), 120)
+		msg := fmt.Sprintf("Delete step %d (%s)?", stepIdx+1, summary)
+		if childCount := countNestedChildSteps(step); childCount > 0 {
+			msg += fmt.Sprintf("\n\nWarning: This will also delete %d nested child step(s).", childCount)
+		}
+		v.confirmDestructiveAction("Delete Step", msg, "Delete", func() {
+			deleted := false
+			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+				aIdx := findActionIndexByID(cfg, actionID, actIdx)
+				if aIdx < 0 {
+					return
+				}
+				sl, ok := resolveSubActionSlice(&cfg.Actions[aIdx], curPath)
+				if !ok {
+					return
+				}
+				delIdx := findItemIndexByID(*sl, step.ID, stepIdx, func(s config.BotSubActionDef) string { return s.ID })
+				if delIdx < 0 {
+					return
+				}
+				*sl = slices.Delete(*sl, delIdx, delIdx+1)
+				deleted = true
+			})
+			if deleted {
+				v.reportStatus("Deleted step.")
+			}
+		})
+	})
+	delStepBtn.Importance = widget.LowImportance
+
+	numLabel := stepIdx + 1
+	if displayNum > 0 {
+		numLabel = displayNum
+	}
+	lbl := widget.NewLabel(fmt.Sprintf("%d. %s", numLabel, v.summarizeSubAction(b, step)))
+	lbl.Wrapping = fyne.TextWrapWord
+	dragHandle := newSubActionDragHandle(dragCtrl, curPath, stepIdx)
+
+	var leftLead fyne.CanvasObject = container.NewVBox(container.NewCenter(dragHandle))
+	var expandedChildren fyne.CanvasObject
+	if step.Kind == "if_else" && depth < maxSubActionNestingDepth {
+		expandKey := v.ifStepExpandKey(actionID, curPath, step, stepIdx)
+		ifExpanded := v.expandedIfSteps != nil && v.expandedIfSteps[expandKey]
+		toggleText := ">"
+		if ifExpanded {
+			toggleText = "v"
+		}
+		toggleBtn := widget.NewButton(toggleText, func() {
+			if v.expandedIfSteps == nil {
+				v.expandedIfSteps = make(map[string]bool)
+			}
+			v.expandedIfSteps[expandKey] = !ifExpanded
+			v.refreshActions(v.currentConfig().Bot)
+		})
+		toggleBtn.Importance = widget.LowImportance
+		leftLead = container.NewVBox(container.NewHBox(container.NewCenter(dragHandle), toggleBtn))
+
+		if ifExpanded {
+			thenPath := append(slices.Clone(curPath), subActionBranchRef{stepIdx: stepIdx, branch: "then"})
+			elsePath := append(slices.Clone(curPath), subActionBranchRef{stepIdx: stepIdx, branch: "else"})
+			thenLabel := branchDisplayLabel(thenPath)
+			elseLabel := branchDisplayLabel(elsePath)
+
+			addThenBtn := widget.NewButtonWithIcon("Step", theme.ContentAddIcon(), func() {
+				v.openSubActionDialogAt(actIdx, thenPath, -1)
+			})
+			addElseBtn := widget.NewButtonWithIcon("Step", theme.ContentAddIcon(), func() {
+				v.openSubActionDialogAt(actIdx, elsePath, -1)
+			})
+
+			thenHdr := container.NewHBox(
+				NewBadgePill("Then", badgeEmerald),
+				container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ThenSubActions))), sharedSubtleTextTheme),
+				layout.NewSpacer(),
+				addThenBtn,
+			)
+			branchObjs := []fyne.CanvasObject{thenHdr}
+			if len(step.ThenSubActions) == 0 {
+				thenEmpty := container.NewThemeOverride(widget.NewLabel("  (no Then steps)"), sharedSubtleTextTheme)
+				branchObjs = append(branchObjs, thenEmpty)
+				dragCtrl.registerEmptyBranch(thenPath, thenLabel, thenEmpty)
+			} else {
+				dragCtrl.registerHeader(thenPath, thenLabel, thenHdr)
+				branchObjs = append(branchObjs, v.renderSubActionRows(b, actIdx, actionID, act, thenPath, step.ThenSubActions, depth+1, dragCtrl)...)
+			}
+
+			branchSep := canvas.NewRectangle(colorCardHeaderSep)
+			branchSep.SetMinSize(fyne.NewSize(1, 1))
+			elseHdr := container.NewHBox(
+				NewBadgePill("Else", badgeAmber),
+				container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ElseSubActions))), sharedSubtleTextTheme),
+				layout.NewSpacer(),
+				addElseBtn,
+			)
+			branchObjs = append(branchObjs,
+				newPaddingBox(0, 4, 0, 4, branchSep),
+				elseHdr,
+			)
+			if len(step.ElseSubActions) == 0 {
+				elseEmpty := container.NewThemeOverride(widget.NewLabel("  (no Else steps)"), sharedSubtleTextTheme)
+				branchObjs = append(branchObjs, elseEmpty)
+				dragCtrl.registerEmptyBranch(elsePath, elseLabel, elseEmpty)
+			} else {
+				dragCtrl.registerHeader(elsePath, elseLabel, elseHdr)
+				branchObjs = append(branchObjs, v.renderSubActionRows(b, actIdx, actionID, act, elsePath, step.ElseSubActions, depth+1, dragCtrl)...)
+			}
+
+			expandedChildren = newPaddingBox(20, 4, 0, 2, NewSubgroupBox(container.NewVBox(branchObjs...)))
+		}
+	}
+
+	btnItems := make([]fyne.CanvasObject, 0, 5)
+	btnItems = append(btnItems, upBtn, downBtn)
+	if moveBtn != nil {
+		btnItems = append(btnItems, moveBtn)
+	}
+	btnItems = append(btnItems, editStepBtn, newPaddingBox(8, 0, 0, 0, delStepBtn))
+	stepBtns := container.NewVBox(container.NewHBox(btnItems...))
+	var stepRow fyne.CanvasObject
+	if isPlainCommentStep(step) {
+		stepRow = buildCommentStepRow(step, leftLead, stepBtns)
+	} else {
+		stepRow = container.NewBorder(nil, nil, leftLead, newPaddingBox(8, 0, 0, 0, stepBtns), lbl)
+	}
+	dragCtrl.registerRow(curPath, stepIdx, branchLabel, stepRow, expandedChildren)
+	return stepRow, expandedChildren
 }
 
 func isPlainCommentStep(step config.BotSubActionDef) bool {
@@ -1290,14 +1719,7 @@ func buildCommentStepRow(step config.BotSubActionDef, leftLead, stepBtns fyne.Ca
 	lbl.Wrapping = fyne.TextWrapWord
 	lbl.TextStyle = fyne.TextStyle{Italic: true}
 
-	accentCol := color.NRGBA{R: 0x64, G: 0x74, B: 0x8B, A: 0xFF}
-	fillCol := color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0x70}
-	borderCol := color.NRGBA{R: 0x47, G: 0x55, B: 0x69, A: 0x90}
-	if col, ok := parseHexColor(config.NormalizeCommentColor(step.CommentColor)); ok {
-		accentCol = color.NRGBA{R: col.R, G: col.G, B: col.B, A: 0xFF}
-		fillCol = color.NRGBA{R: col.R, G: col.G, B: col.B, A: 0x24}
-		borderCol = color.NRGBA{R: col.R, G: col.G, B: col.B, A: 0x88}
-	}
+	accentCol, fillCol, borderCol := commentStepColors(step.CommentColor)
 
 	bg := canvas.NewRectangle(fillCol)
 	bg.CornerRadius = 6
@@ -1329,24 +1751,172 @@ func branchDisplayLabel(path []subActionBranchRef) string {
 	return strings.Join(parts, " > ")
 }
 
-func (v *BotTabView) openCSharpStepViewerDialog(b config.BotAutomationConfig, sa config.BotSubActionDef) {
+type csharpStepEditTarget struct {
+	actIdx   int
+	actionID string
+	path     []subActionBranchRef
+	stepIdx  int
+	stepID   string
+	step     config.BotSubActionDef
+}
+
+func parseCSharpReferences(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	})
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func countCSharpLines(code string) int {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(code, "\r\n", "\n"))
+	if trimmed == "" {
+		return 0
+	}
+	return strings.Count(trimmed, "\n") + 1
+}
+
+func saveCSharpScriptEdit(
+	cfg *config.BotAutomationConfig,
+	scriptID, name, code string,
+	refs []string,
+	stepTarget *csharpStepEditTarget,
+	method, saveVar string,
+) string {
+	if cfg == nil {
+		return ""
+	}
+	cleanID := strings.TrimSpace(scriptID)
+	if cleanID == "" {
+		cleanID = fmt.Sprintf("cs-%d", time.Now().UnixNano())
+	}
+	cleanName := strings.TrimSpace(name)
+	normCode := strings.ReplaceAll(code, "\r\n", "\n")
+	cleanRefs := slices.Clone(refs)
+
+	actionID := ""
+	actionName := ""
+	if stepTarget != nil {
+		aIdx := findActionIndexByID(cfg, stepTarget.actionID, stepTarget.actIdx)
+		if aIdx >= 0 {
+			actionID = cfg.Actions[aIdx].ID
+			actionName = cfg.Actions[aIdx].Name
+			if sl, ok := resolveSubActionSlice(&cfg.Actions[aIdx], stepTarget.path); ok {
+				sIdx := findItemIndexByID(*sl, stepTarget.stepID, stepTarget.stepIdx, func(s config.BotSubActionDef) string { return s.ID })
+				if sIdx >= 0 {
+					st := &(*sl)[sIdx]
+					if st.Params == nil {
+						st.Params = make(map[string]string)
+					}
+					st.Params["script_id"] = cleanID
+					if cleanName != "" {
+						st.Params["script_name"] = cleanName
+					} else {
+						delete(st.Params, "script_name")
+					}
+					if strings.TrimSpace(st.PluginActionID) == "run_csharp_method" {
+						if cleanMethod := strings.TrimSpace(method); cleanMethod != "" {
+							st.Params["method"] = cleanMethod
+						} else {
+							delete(st.Params, "method")
+						}
+					}
+					if cleanSaveVar := strings.TrimSpace(saveVar); cleanSaveVar != "" {
+						st.Params["save_result_var"] = cleanSaveVar
+					} else {
+						delete(st.Params, "save_result_var")
+					}
+				}
+			}
+		}
+	}
+
+	foundIdx := -1
+	for i := range cfg.CSharpScripts {
+		if cfg.CSharpScripts[i].ID == cleanID {
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx >= 0 {
+		cfg.CSharpScripts[foundIdx].Name = cleanName
+		cfg.CSharpScripts[foundIdx].Code = normCode
+		cfg.CSharpScripts[foundIdx].References = cleanRefs
+		if cfg.CSharpScripts[foundIdx].ActionID == "" && actionID != "" {
+			cfg.CSharpScripts[foundIdx].ActionID = actionID
+		}
+		if cfg.CSharpScripts[foundIdx].ActionName == "" && actionName != "" {
+			cfg.CSharpScripts[foundIdx].ActionName = actionName
+		}
+	} else {
+		cfg.CSharpScripts = append(cfg.CSharpScripts, config.BotCSharpScriptDef{
+			ID:         cleanID,
+			Name:       cleanName,
+			ActionID:   actionID,
+			ActionName: actionName,
+			Code:       normCode,
+			References: cleanRefs,
+		})
+	}
+	return cleanID
+}
+
+func (v *BotTabView) openCSharpStepEditorDialog(actIdx int, actionID string, path []subActionBranchRef, stepIdx int) {
 	if v.window == nil {
 		return
 	}
-	scriptID := strings.TrimSpace(sa.Params["script_id"])
-	scriptName := strings.TrimSpace(sa.Params["script_name"])
-	method := strings.TrimSpace(sa.Params["method"])
-	if method == "" && strings.TrimSpace(sa.PluginActionID) == "run_csharp_script" {
-		method = "Execute"
+	b := v.currentConfig().Bot
+	aIdx := findActionIndexByID(&b, actionID, actIdx)
+	if aIdx < 0 {
+		return
+	}
+	sl, ok := resolveSubActionSlice(&b.Actions[aIdx], path)
+	if !ok || stepIdx < 0 || stepIdx >= len(*sl) {
+		return
+	}
+	step := (*sl)[stepIdx]
+	target := &csharpStepEditTarget{
+		actIdx:   aIdx,
+		actionID: b.Actions[aIdx].ID,
+		path:     slices.Clone(path),
+		stepIdx:  stepIdx,
+		stepID:   step.ID,
+		step:     step,
+	}
+	v.openCSharpScriptEditorDialog(strings.TrimSpace(step.Params["script_id"]), target)
+}
+
+func (v *BotTabView) openCSharpScriptEditorDialog(scriptID string, stepTarget *csharpStepEditTarget) {
+	if v.window == nil {
+		return
+	}
+	b := v.currentConfig().Bot
+	cleanScriptID := strings.TrimSpace(scriptID)
+	if cleanScriptID == "" && stepTarget != nil {
+		cleanScriptID = strings.TrimSpace(stepTarget.step.Params["script_id"])
 	}
 
 	var scriptDef *config.BotCSharpScriptDef
 	for i := range b.CSharpScripts {
-		if b.CSharpScripts[i].ID == scriptID {
+		if b.CSharpScripts[i].ID == cleanScriptID {
 			cp := b.CSharpScripts[i]
 			scriptDef = &cp
 			break
 		}
+	}
+
+	scriptName := ""
+	if stepTarget != nil {
+		scriptName = strings.TrimSpace(stepTarget.step.Params["script_name"])
 	}
 	if scriptName == "" && scriptDef != nil {
 		scriptName = strings.TrimSpace(scriptDef.Name)
@@ -1355,100 +1925,187 @@ func (v *BotTabView) openCSharpStepViewerDialog(b config.BotAutomationConfig, sa
 		scriptName = "Imported C# Script"
 	}
 
-	stepType := "Execute C# Script (99999)"
-	if strings.TrimSpace(sa.PluginActionID) == "run_csharp_method" {
-		stepType = "Execute C# Method (99998)"
-	}
-
 	code := ""
+	var refs []string
 	if scriptDef != nil {
-		code = scriptDef.Code
-	}
-	lines := 0
-	if trimmed := strings.TrimSpace(code); trimmed != "" {
-		lines = strings.Count(trimmed, "\n") + 1
+		code = strings.ReplaceAll(scriptDef.Code, "\r\n", "\n")
+		refs = scriptDef.References
+	} else if stepTarget != nil && strings.TrimSpace(stepTarget.step.Params["code"]) != "" {
+		code = strings.ReplaceAll(stepTarget.step.Params["code"], "\r\n", "\n")
 	}
 
-	metaBox := NewSubgroupBox(widget.NewForm(
-		widget.NewFormItem("Step Type", widget.NewLabel(stepType)),
-		widget.NewFormItem("Entry Method", widget.NewLabel(method+"()")),
-		widget.NewFormItem("Script Name", widget.NewLabel(scriptName)),
-		widget.NewFormItem("Script ID", widget.NewLabel(scriptID)),
-		widget.NewFormItem("Plugin UUID", widget.NewLabel(strings.TrimSpace(sa.PluginUUID))),
-	))
+	nameEntry := widget.NewEntry()
+	nameEntry.SetPlaceHolder("Script display name")
+	nameEntry.SetText(scriptName)
+
+	refsEntry := widget.NewEntry()
+	refsEntry.SetPlaceHolder("System.Net.Http.dll, Newtonsoft.Json.dll (comma-separated, optional)")
+	refsEntry.SetText(strings.Join(refs, ", "))
+
+	isMethodStep := stepTarget != nil && strings.TrimSpace(stepTarget.step.PluginActionID) == "run_csharp_method"
+	var methodEntry *widget.Entry
+	var saveVarEntry *widget.Entry
+	formItems := []*widget.FormItem{
+		widget.NewFormItem("Script Name", nameEntry),
+	}
+	if isMethodStep {
+		methodEntry = widget.NewEntry()
+		methodEntry.SetPlaceHolder("Method name (e.g. SendMessageToPlatform)")
+		methodEntry.SetText(strings.TrimSpace(stepTarget.step.Params["method"]))
+		formItems = append(formItems, widget.NewFormItem("Entry Method", methodEntry))
+	}
+	if stepTarget != nil {
+		saveVarEntry = widget.NewEntry()
+		saveVarEntry.SetPlaceHolder("optional variable name")
+		saveVarEntry.SetText(strings.TrimSpace(stepTarget.step.Params["save_result_var"]))
+		formItems = append(formItems, widget.NewFormItem("Save Result Var", saveVarEntry))
+	}
+	formItems = append(formItems, widget.NewFormItem("Assembly Refs", refsEntry))
+
+	metaParts := make([]string, 0, 3)
+	if cleanScriptID != "" {
+		metaParts = append(metaParts, "ID: "+cleanScriptID)
+	} else {
+		metaParts = append(metaParts, "ID: (auto-generated on save)")
+	}
+	if stepTarget != nil {
+		stepType := "Execute C# Script (99999)"
+		if isMethodStep {
+			stepType = "Execute C# Method (99998)"
+		}
+		metaParts = append(metaParts, "Step: "+stepType)
+		if pu := strings.TrimSpace(stepTarget.step.PluginUUID); pu != "" {
+			metaParts = append(metaParts, "Plugin: "+pu)
+		}
+	} else if scriptDef != nil && strings.TrimSpace(scriptDef.ActionName) != "" {
+		metaParts = append(metaParts, "Action: "+strings.TrimSpace(scriptDef.ActionName))
+	}
+	metaLbl := widget.NewLabel(strings.Join(metaParts, "  •  "))
+	metaLbl.Wrapping = fyne.TextWrapWord
+
+	codeHeaderLbl := widget.NewLabelWithStyle(
+		fmt.Sprintf("C# Source (%d line(s))", countCSharpLines(code)),
+		fyne.TextAlignLeading,
+		fyne.TextStyle{Bold: true},
+	)
+
+	codeEntry := widget.NewMultiLineEntry()
+	codeEntry.TextStyle = fyne.TextStyle{Monospace: true}
+	codeEntry.Wrapping = fyne.TextWrapOff
+	codeEntry.SetMinRowsVisible(14)
+	codeEntry.SetPlaceHolder("public class CPHInline\n{\n\tpublic bool Execute()\n\t{\n\t\treturn true;\n\t}\n}")
+	codeEntry.SetText(code)
+	codeEntry.OnChanged = func(txt string) {
+		codeHeaderLbl.SetText(fmt.Sprintf("C# Source (%d line(s))", countCSharpLines(txt)))
+	}
 
 	resultLbl := widget.NewLabel("")
 	resultLbl.Wrapping = fyne.TextWrapWord
 
-	var codeArea fyne.CanvasObject
-	if strings.TrimSpace(code) == "" {
-		codeArea = NewCalloutBanner(
-			fmt.Sprintf("Source code for script ID %q is not stored in C# Scripts.", scriptID),
-			badgeAmber,
-		)
-	} else {
-		codeLbl := widget.NewLabelWithStyle(code, fyne.TextAlignLeading, fyne.TextStyle{Monospace: true})
-		codeScroll := container.NewScroll(codeLbl)
-		codeScroll.SetMinSize(fyne.NewSize(680, 260))
-		codeArea = NewSubgroupBox(codeScroll)
-	}
-
 	copyBtn := widget.NewButtonWithIcon("Copy C# Code", theme.ContentCopyIcon(), func() {
-		if a := fyne.CurrentApp(); a != nil && code != "" {
-			a.Clipboard().SetContent(code)
+		if a := fyne.CurrentApp(); a != nil && strings.TrimSpace(codeEntry.Text) != "" {
+			a.Clipboard().SetContent(codeEntry.Text)
 			resultLbl.SetText("Copied C# source code to clipboard.")
 			v.reportStatus("Copied C# source code to clipboard.")
 		}
 	})
-	if strings.TrimSpace(code) == "" {
-		copyBtn.Disable()
-	}
 
-	compileBtn := widget.NewButtonWithIcon("Verify Compile", theme.ConfirmIcon(), func() {
-		if v.session == nil || scriptDef == nil {
+	var compileBtn *widget.Button
+	compileBtn = widget.NewButtonWithIcon("Verify Compile", theme.ConfirmIcon(), func() {
+		if v.session == nil {
 			return
 		}
-		resultLbl.SetText(fmt.Sprintf("Compiling %q…", scriptName))
+		curName := strings.TrimSpace(nameEntry.Text)
+		if curName == "" {
+			curName = scriptName
+		}
+		draft := config.BotCSharpScriptDef{
+			ID:         cleanScriptID,
+			Name:       curName,
+			Code:       strings.ReplaceAll(codeEntry.Text, "\r\n", "\n"),
+			References: parseCSharpReferences(refsEntry.Text),
+		}
+		lines := countCSharpLines(draft.Code)
+		resultLbl.SetText(fmt.Sprintf("Compiling %q…", curName))
+		compileBtn.Disable()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
-			err := v.session.CompileCSharpScript(ctx, scriptDef.ID)
+			err := v.session.CompileCSharpSource(ctx, draft)
 			fyne.Do(func() {
+				compileBtn.Enable()
 				if err != nil {
 					msg := fmt.Sprintf("Compile failed: %v", err)
 					resultLbl.SetText(msg)
 					v.reportStatus(msg)
 					return
 				}
-				msg := fmt.Sprintf("Compiled %q cleanly (%d lines).", scriptName, lines)
+				msg := fmt.Sprintf("Compiled %q cleanly (%d line(s)).", curName, lines)
 				resultLbl.SetText(msg)
 				v.reportStatus(msg)
 			})
 		}()
 	})
-	if v.session == nil || scriptDef == nil || v.session.CSharpSidecarPluginUUID() == "" {
+	if v.session == nil || v.session.CSharpSidecarPluginUUID() == "" {
 		compileBtn.Disable()
 	}
 
-	var codeLabelHeader string
-	if lines > 0 {
-		codeLabelHeader = fmt.Sprintf("C# Source (%d line(s) — Read-Only)", lines)
-	} else {
-		codeLabelHeader = "C# Source (Read-Only)"
-	}
+	var dlg dialog.Dialog
+	cancelBtn := widget.NewButton("Cancel", func() {
+		if dlg != nil {
+			dlg.Hide()
+		}
+	})
+	saveBtn := widget.NewButton("Save", func() {
+		methodVal := ""
+		if methodEntry != nil {
+			methodVal = methodEntry.Text
+		}
+		saveVarVal := ""
+		if saveVarEntry != nil {
+			saveVarVal = saveVarEntry.Text
+		}
+		refsVal := parseCSharpReferences(refsEntry.Text)
+		var savedID string
+		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+			savedID = saveCSharpScriptEdit(
+				cfg,
+				cleanScriptID,
+				nameEntry.Text,
+				codeEntry.Text,
+				refsVal,
+				stepTarget,
+				methodVal,
+				saveVarVal,
+			)
+		})
+		if dlg != nil {
+			dlg.Hide()
+		}
+		displayName := strings.TrimSpace(nameEntry.Text)
+		if displayName == "" {
+			displayName = savedID
+		}
+		v.reportStatus(fmt.Sprintf("Saved C# script %q.", displayName))
+	})
+	saveBtn.Importance = widget.HighImportance
 
 	top := container.NewVBox(
-		NewCalloutBanner("Read-Only • Imported Streamer.bot C# Sidecar Step. Use ↑ / ↓ or Delete in the action list to reorder or remove it.", badgeSky),
-		metaBox,
-		newPaddingBox(0, 6, 0, 2, widget.NewLabelWithStyle(codeLabelHeader, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})),
+		NewSubgroupBox(widget.NewForm(formItems...)),
+		newPaddingBox(2, 2, 2, 0, container.NewThemeOverride(metaLbl, sharedSubtleTextTheme)),
+		newPaddingBox(0, 6, 0, 2, codeHeaderLbl),
 	)
 	bottom := container.NewVBox(
 		container.NewThemeOverride(resultLbl, sharedSubtleTextTheme),
-		container.NewHBox(copyBtn, compileBtn, layout.NewSpacer()),
+		newPaddingBox(0, 4, 0, 0, container.NewHBox(copyBtn, compileBtn, layout.NewSpacer(), cancelBtn, saveBtn)),
 	)
 
-	body := container.NewThemeOverride(newPaddingBox(6, 4, 6, 4, container.NewBorder(top, bottom, nil, nil, codeArea)), sharedCompactActionsTheme)
-	dlg := dialog.NewCustom("Inspect C# Step (Read-Only)", "Close", body, v.window)
-	dlg.Resize(fitBotDialogSize(v.window, 720, 540))
+	title := "Edit C# Script"
+	if stepTarget != nil {
+		title = "Edit C# Step"
+	}
+	body := container.NewThemeOverride(newPaddingBox(6, 4, 6, 4, container.NewBorder(top, bottom, nil, nil, codeEntry)), sharedCompactActionsTheme)
+	dlg = dialog.NewCustomWithoutButtons(title, body, v.window)
+	dlg.Resize(fitBotDialogSize(v.window, 760, 580))
 	dlg.Show()
 }

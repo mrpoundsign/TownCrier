@@ -372,6 +372,9 @@ func (v *BotTabView) refreshSBCSharpCard(b config.BotAutomationConfig) {
 			meta = fmt.Sprintf("Action: %s • %s", script.ActionName, meta)
 		}
 
+		editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
+			v.openCSharpScriptEditorDialog(script.ID, nil)
+		})
 		compileBtn := widget.NewButtonWithIcon("Verify Compile", theme.ConfirmIcon(), func() {
 			v.verifySBCSharpScript(script)
 		})
@@ -386,7 +389,7 @@ func (v *BotTabView) refreshSBCSharpCard(b config.BotAutomationConfig) {
 			widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 			container.NewThemeOverride(widget.NewLabel(meta), sharedSubtleTextTheme),
 		)
-		rows = append(rows, NewCompactRowCard(container.NewBorder(nil, nil, nil, container.NewHBox(compileBtn, removeBtn), info)))
+		rows = append(rows, NewCompactRowCard(container.NewBorder(nil, nil, nil, container.NewHBox(editBtn, compileBtn, removeBtn), info)))
 	}
 	v.sbCSharpScriptsBox.Objects = rows
 	v.sbCSharpScriptsBox.Refresh()

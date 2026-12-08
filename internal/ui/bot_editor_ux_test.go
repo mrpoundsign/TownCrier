@@ -3,6 +3,7 @@ package ui
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -738,4 +739,271 @@ func TestBotTabOpenBotDataFolderButton(t *testing.T) {
 	st, statErr := os.Stat(wantDir)
 	require.NoError(t, statErr)
 	require.True(t, st.IsDir())
+}
+
+func TestCSharpScriptEditorSaveAndCompatEditButton(t *testing.T) {
+	require.Equal(t,
+		[]string{"System.Net.Http.dll", "Newtonsoft.Json.dll"},
+		parseCSharpReferences("System.Net.Http.dll, Newtonsoft.Json.dll\nSystem.Net.Http.dll , "),
+	)
+
+	b := config.BotAutomationConfig{
+		Enabled: true,
+		CSharpScripts: []config.BotCSharpScriptDef{
+			{
+				ID:         "cs-1",
+				Name:       "Calc Script",
+				ActionID:   "act-1",
+				ActionName: "Calculator",
+				Code:       "public class CPHInline { public bool Execute() { return true; } }",
+			},
+		},
+		Actions: []config.BotActionDef{
+			{
+				ID:      "act-1",
+				Name:    "Calculator",
+				Enabled: true,
+				SubActions: []config.BotSubActionDef{
+					{
+						ID:             "sa-cs",
+						Kind:           "plugin_action",
+						Enabled:        true,
+						PluginUUID:     "com.mrpoundsign.towncrier.sbcompat",
+						PluginActionID: "run_csharp_script",
+						Params: map[string]string{
+							"script_id":       "cs-1",
+							"script_name":     "Calc Script",
+							"save_result_var": "oldVar",
+						},
+					},
+					{
+						ID:             "sa-method",
+						Kind:           "plugin_action",
+						Enabled:        true,
+						PluginUUID:     "com.mrpoundsign.towncrier.sbcompat",
+						PluginActionID: "run_csharp_method",
+						Params: map[string]string{
+							"script_id": "cs-missing",
+							"method":    "OldMethod",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// 1. Editing existing script updates code (CRLF -> LF), refs, name, and clears empty save_result_var.
+	target1 := &csharpStepEditTarget{
+		actIdx:   0,
+		actionID: "act-1",
+		stepIdx:  0,
+		stepID:   "sa-cs",
+		step:     b.Actions[0].SubActions[0],
+	}
+	savedID := saveCSharpScriptEdit(
+		&b,
+		"cs-1",
+		"Calculator v2",
+		"public class CPHInline {\r\n\tpublic bool Execute() { return false; }\r\n}",
+		[]string{"System.Net.Http.dll"},
+		target1,
+		"",
+		"",
+	)
+	require.Equal(t, "cs-1", savedID)
+	require.Len(t, b.CSharpScripts, 1)
+	require.Equal(t, "Calculator v2", b.CSharpScripts[0].Name)
+	require.Equal(t, "public class CPHInline {\n\tpublic bool Execute() { return false; }\n}", b.CSharpScripts[0].Code)
+	require.Equal(t, []string{"System.Net.Http.dll"}, b.CSharpScripts[0].References)
+	require.Equal(t, "Calculator v2", b.Actions[0].SubActions[0].Params["script_name"])
+	_, hasSaveVar := b.Actions[0].SubActions[0].Params["save_result_var"]
+	require.False(t, hasSaveVar)
+
+	// 2. Editing a method step whose script definition didn't exist creates it and updates method + save_result_var.
+	target2 := &csharpStepEditTarget{
+		actIdx:   0,
+		actionID: "act-1",
+		stepIdx:  1,
+		stepID:   "sa-method",
+		step:     b.Actions[0].SubActions[1],
+	}
+	savedID2 := saveCSharpScriptEdit(
+		&b,
+		"cs-missing",
+		"Helper Methods",
+		"public class CPHInline { public bool RunHelper() { return true; } }",
+		nil,
+		target2,
+		"RunHelper",
+		"helperOut",
+	)
+	require.Equal(t, "cs-missing", savedID2)
+	require.Len(t, b.CSharpScripts, 2)
+	require.Equal(t, "act-1", b.CSharpScripts[1].ActionID)
+	require.Equal(t, "Calculator", b.CSharpScripts[1].ActionName)
+	require.Equal(t, "RunHelper", b.Actions[0].SubActions[1].Params["method"])
+	require.Equal(t, "helperOut", b.Actions[0].SubActions[1].Params["save_result_var"])
+
+	// 3. UI: Compat card shows Edit button, and action step uses pencil icon (not eye icon).
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+	win := fyneApp.NewWindow("C# Script Editor UI Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot = b
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+	view.selectedActionID = "act-1"
+	view.Refresh()
+
+	var compatEditBtn *widget.Button
+	findWidgetsInTree(view.sbCSharpScriptsBox, func(o fyne.CanvasObject) {
+		if btn, ok := o.(*widget.Button); ok && btn.Text == "Edit" && btn.Icon == theme.DocumentCreateIcon() {
+			compatEditBtn = btn
+		}
+	})
+	require.NotNil(t, compatEditBtn, "Streamer.bot Compat C# script row should render an Edit button")
+
+	var stepEyeBtns, stepPencilBtns int
+	findWidgetsInTree(view.actionsBox, func(o fyne.CanvasObject) {
+		if btn, ok := o.(*widget.Button); ok && btn.Text == "" && btn.Importance == widget.MediumImportance {
+			if btn.Icon == theme.VisibilityIcon() {
+				stepEyeBtns++
+			}
+			if btn.Icon == theme.DocumentCreateIcon() {
+				stepPencilBtns++
+			}
+		}
+	})
+	require.Zero(t, stepEyeBtns)
+	require.Equal(t, 2, stepPencilBtns)
+}
+
+func TestCommentBlockGroupingCollapseExpandAndEdit(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+	win := fyneApp.NewWindow("Comment Block Grouping Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-notes",
+			Name:    "Documented Action",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "c1", Kind: "comment", Text: "First note", CommentColor: "#38BDF8", Enabled: true},
+				{ID: "c2", Kind: "comment", Text: "Second note", CommentColor: "#38BDF8", Enabled: true},
+				{ID: "c3", Kind: "comment", Text: "Third note", CommentColor: "#38BDF8", Enabled: true},
+				{ID: "c4", Kind: "comment", Text: "Fourth note", CommentColor: "#38BDF8", Enabled: true},
+				{ID: "s1", Kind: "send_chat", Platform: "twitch", Text: "hello!", Enabled: true},
+				{ID: "cLog", Kind: "comment", Operation: "log", Text: "trace log", Enabled: true},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+	view.selectedActionID = "act-notes"
+	view.Refresh()
+
+	collectLabels := func(root fyne.CanvasObject) []string {
+		var out []string
+		findWidgetsInTree(root, func(o fyne.CanvasObject) {
+			if l, ok := o.(*widget.Label); ok && l.Text != "" {
+				out = append(out, l.Text)
+			}
+		})
+		return out
+	}
+
+	// 1. Collapsed by default: looks like a single comment with (+3 more lines) + sequential numbering on executable steps.
+	collapsedLabels := collectLabels(view.actionsBox)
+	joinedCollapsed := strings.Join(collapsedLabels, "\n")
+	require.Contains(t, joinedCollapsed, "// First note  (+3 more lines)")
+	require.NotContains(t, joinedCollapsed, "Notes (4 comments)")
+	require.NotContains(t, joinedCollapsed, "Second note")
+	require.Contains(t, joinedCollapsed, "1. Send Chat (Twitch):")
+	require.Contains(t, joinedCollapsed, "2. Log:")
+
+	// 2. Expanding renders all 4 lines inside one single comment card (no "Edit Block" header or per-line buttons).
+	var expandBtn *widget.Button
+	findWidgetsInTree(view.actionsBox, func(o fyne.CanvasObject) {
+		if btn, ok := o.(*widget.Button); ok && btn.Text == ">" {
+			expandBtn = btn
+		}
+	})
+	require.NotNil(t, expandBtn)
+	test.Tap(expandBtn)
+
+	expandedLabels := collectLabels(view.actionsBox)
+	joinedExpanded := strings.Join(expandedLabels, "\n")
+	require.Contains(t, joinedExpanded, "// First note\nSecond note\nThird note\nFourth note")
+	require.NotContains(t, joinedExpanded, "Notes (4 comments)")
+
+	var editBlockBtnFound bool
+	var medEditBtns int
+	findWidgetsInTree(view.actionsBox, func(o fyne.CanvasObject) {
+		if btn, ok := o.(*widget.Button); ok {
+			if btn.Text == "Edit Block" {
+				editBlockBtnFound = true
+			}
+			if btn.Text == "" && btn.Importance == widget.MediumImportance && btn.Icon == theme.DocumentCreateIcon() {
+				medEditBtns++
+			}
+		}
+	})
+	require.False(t, editBlockBtnFound)
+	require.Equal(t, 3, medEditBtns, "expected 1 edit button for the unified comment + 1 each for s1 and cLog")
+
+	var collapseBtn *widget.Button
+	findWidgetsInTree(view.actionsBox, func(o fyne.CanvasObject) {
+		if btn, ok := o.(*widget.Button); ok && btn.Text == "v" {
+			collapseBtn = btn
+		}
+	})
+	require.NotNil(t, collapseBtn)
+	test.Tap(collapseBtn)
+	require.NotContains(t, strings.Join(collectLabels(view.actionsBox), "\n"), "Second note")
+
+	// 3. moveCommentRun shifts the entire multi-step comment run as a single unit.
+	movedSl := slices.Clone(cfg.Bot.Actions[0].SubActions)
+	require.True(t, moveCommentRun(&movedSl, 0, 4, 1))
+	require.Equal(t, []string{"s1", "c1", "c2", "c3", "c4", "cLog"}, []string{
+		movedSl[0].ID, movedSl[1].ID, movedSl[2].ID, movedSl[3].ID, movedSl[4].ID, movedSl[5].ID,
+	})
+	require.True(t, moveCommentRun(&movedSl, 1, 5, -1))
+	require.Equal(t, []string{"c1", "c2", "c3", "c4", "s1", "cLog"}, []string{
+		movedSl[0].ID, movedSl[1].ID, movedSl[2].ID, movedSl[3].ID, movedSl[4].ID, movedSl[5].ID,
+	})
+
+	// 4. applyCommentBlockEdit consolidates consecutive comments into 1 multi-line comment step without touching adjacent steps.
+	sl := slices.Clone(cfg.Bot.Actions[0].SubActions)
+	n := applyCommentBlockEdit(&sl, 0, 4, "Line A\r\nLine B\n", "#0080ff")
+	require.Equal(t, 1, n)
+	require.Len(t, sl, 3)
+	require.Equal(t, "c1", sl[0].ID)
+	require.Equal(t, "Line A\nLine B", sl[0].Text)
+	require.Equal(t, "#0080ff", sl[0].CommentColor)
+	require.Equal(t, "s1", sl[1].ID)
+	require.Equal(t, "cLog", sl[2].ID)
+
+	// 5. A single consolidated multi-line comment still renders as a collapsible single-comment card.
+	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
+		c.Bot.Actions[0].SubActions = sl
+	}))
+	view.Refresh()
+	require.Contains(t, strings.Join(collectLabels(view.actionsBox), "\n"), "// Line A  (+1 more line)")
 }
