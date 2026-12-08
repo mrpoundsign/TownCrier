@@ -675,6 +675,132 @@ func (v *SettingsView) applyRemoteConfig() {
 	}
 }
 
+func normalizedRemoteEndpoint(raw string) string {
+	norm, err := remote.NormalizeEndpoint(raw)
+	if err != nil {
+		return ""
+	}
+	return norm
+}
+
+func formatDiscoveredWorkerLabel(b remote.DiscoveryBeacon, currentEndpoint string) string {
+	urlStr := strings.TrimSpace(b.URL)
+	base := urlStr
+	if name := strings.TrimSpace(b.Name); name != "" {
+		if urlStr != "" {
+			base = fmt.Sprintf("%s — %s", name, urlStr)
+		} else {
+			base = name
+		}
+	}
+
+	var details []string
+	if b.GPU != nil && strings.TrimSpace(b.GPU.Name) != "" {
+		details = append(details, strings.TrimSpace(b.GPU.Name))
+	}
+	var caps []string
+	if b.Capabilities.TTS {
+		caps = append(caps, "TTS")
+	}
+	if b.Capabilities.STT {
+		caps = append(caps, "STT")
+	}
+	if b.Capabilities.Translate {
+		caps = append(caps, "Translate")
+	}
+	if len(caps) > 0 {
+		details = append(details, strings.Join(caps, "/"))
+	}
+
+	label := base
+	if len(details) > 0 {
+		label += " • " + strings.Join(details, " • ")
+	}
+	if b.RequiresAuth {
+		label += " [Auth required]"
+	} else {
+		label += " [No auth]"
+	}
+	curNorm := normalizedRemoteEndpoint(currentEndpoint)
+	if curNorm != "" && curNorm == normalizedRemoteEndpoint(urlStr) {
+		label += " (Current)"
+	}
+	return label
+}
+
+func (v *SettingsView) applyDiscoveredWorkerSelection(b remote.DiscoveryBeacon) {
+	if v.remoteEndpointEntry == nil || v.remoteEnableCheck == nil {
+		return
+	}
+	prevRaw := strings.TrimSpace(v.remoteEndpointEntry.Text)
+	if prevRaw == "" {
+		prevRaw = strings.TrimSpace(v.readConfig().Remote.EndpointURL)
+	}
+	prevNorm := normalizedRemoteEndpoint(prevRaw)
+	nextNorm := normalizedRemoteEndpoint(b.URL)
+
+	tokenCleared := false
+	if prevNorm != "" && nextNorm != "" && prevNorm != nextNorm && v.remoteTokenEntry != nil && strings.TrimSpace(v.remoteTokenEntry.Text) != "" {
+		v.remoteTokenEntry.SetText("")
+		tokenCleared = true
+	}
+
+	v.remoteEndpointEntry.SetText(b.URL)
+	v.remoteEnableCheck.SetChecked(true)
+	v.applyRemoteConfig()
+
+	if tokenCleared {
+		v.setStatus(fmt.Sprintf("Selected worker %q (%s) — cleared previous auth token for safety", b.Name, b.URL))
+		return
+	}
+	v.setStatus(fmt.Sprintf("Selected discovered worker %q (%s)", b.Name, b.URL))
+}
+
+func (v *SettingsView) presentDiscoveredWorkers(beacons []remote.DiscoveryBeacon) {
+	if len(beacons) == 0 {
+		v.setStatus("No TownCrier remote workers responded on UDP port 8771.")
+		if v.window != nil {
+			dialog.ShowInformation("Scan LAN", "No TownCrier remote workers found on your local network (UDP :8771).", v.window)
+		}
+		return
+	}
+	if v.window == nil {
+		v.setStatus(fmt.Sprintf("Found %d worker(s) on LAN — confirm selection in the UI to connect.", len(beacons)))
+		return
+	}
+
+	currentEndpoint := firstNonEmpty(v.remoteEndpointEntry.Text, v.readConfig().Remote.EndpointURL)
+	curNorm := normalizedRemoteEndpoint(currentEndpoint)
+
+	labels := make([]string, len(beacons))
+	defaultIdx := 0
+	for i, b := range beacons {
+		labels[i] = formatDiscoveredWorkerLabel(b, currentEndpoint)
+		if curNorm != "" && curNorm == normalizedRemoteEndpoint(b.URL) {
+			defaultIdx = i
+		}
+	}
+
+	prompt := widget.NewLabel(fmt.Sprintf("Found %d worker(s) on your LAN. Confirm which worker to connect to:", len(beacons)))
+	prompt.Wrapping = fyne.TextWrapWord
+
+	sel := widget.NewRadioGroup(labels, nil)
+	sel.SetSelected(labels[defaultIdx])
+
+	content := container.NewVBox(prompt, sel)
+	dialog.ShowCustomConfirm("Select Remote Worker", "Use Worker", "Cancel", content, func(ok bool) {
+		if !ok {
+			return
+		}
+		for i, lbl := range labels {
+			if lbl == sel.Selected {
+				v.applyDiscoveredWorkerSelection(beacons[i])
+				return
+			}
+		}
+	}, v.window)
+}
+
 func (v *SettingsView) scanLANRemoteWorkers() {
 	v.setStatus("Scanning LAN for TownCrier remote workers...")
 	go func() {
@@ -686,45 +812,7 @@ func (v *SettingsView) scanLANRemoteWorkers() {
 				v.setStatus("LAN discovery error: " + err.Error())
 				return
 			}
-			if len(beacons) == 0 {
-				v.setStatus("No TownCrier remote workers responded on UDP port 8771.")
-				if v.window != nil {
-					dialog.ShowInformation("Scan LAN", "No TownCrier remote workers found on your local network (UDP :8771).", v.window)
-				}
-				return
-			}
-			if len(beacons) == 1 || v.window == nil {
-				v.remoteEndpointEntry.SetText(beacons[0].URL)
-				v.remoteEnableCheck.SetChecked(true)
-				v.applyRemoteConfig()
-				v.setStatus(fmt.Sprintf("Selected discovered worker %q (%s)", beacons[0].Name, beacons[0].URL))
-				return
-			}
-
-			labels := make([]string, len(beacons))
-			for i, b := range beacons {
-				gpuTag := ""
-				if b.GPU != nil && b.GPU.Name != "" {
-					gpuTag = " — " + b.GPU.Name
-				}
-				labels[i] = fmt.Sprintf("%s (%s%s)", b.Name, b.URL, gpuTag)
-			}
-			sel := widget.NewRadioGroup(labels, nil)
-			sel.SetSelected(labels[0])
-			dialog.ShowCustomConfirm("Select Remote Worker", "Use Worker", "Cancel", sel, func(ok bool) {
-				if !ok {
-					return
-				}
-				for i, lbl := range labels {
-					if lbl == sel.Selected {
-						v.remoteEndpointEntry.SetText(beacons[i].URL)
-						v.remoteEnableCheck.SetChecked(true)
-						v.applyRemoteConfig()
-						v.setStatus(fmt.Sprintf("Selected discovered worker %q (%s)", beacons[i].Name, beacons[i].URL))
-						return
-					}
-				}
-			}, v.window)
+			v.presentDiscoveredWorkers(beacons)
 		})
 	}()
 }

@@ -7,9 +7,7 @@ import (
 	"log"
 	"maps"
 	"math"
-	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -257,27 +255,15 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 		tokensFile := filepath.Join(e.modelDir, "tokens.txt")
 		dataDir := filepath.Join(e.modelDir, "espeak-ng-data")
 
-		var modelFile string
-		if e.useGPU {
-			if _, err := os.Stat(fpModel); err == nil {
-				modelFile = fpModel
-			} else {
-				modelFile = int8Model
-			}
-			switch runtime.GOOS {
-			case "linux":
-				provider = "cuda"
-			case "darwin":
-				provider = "coreml"
-			default:
-				provider = "directml"
-			}
-		} else {
-			if _, err := os.Stat(int8Model); err == nil {
-				modelFile = int8Model
-			} else {
-				modelFile = fpModel
-			}
+		gpuProv := DetectRuntimeGPUProvider()
+		useFP32, selProvider := selectKokoroModelAndProvider(e.useGPU, gpuProv, fileExists(fpModel), fileExists(int8Model))
+		modelFile := int8Model
+		if useFP32 {
+			modelFile = fpModel
+		}
+		provider = selProvider
+		if e.useGPU && provider == "cpu" {
+			log.Printf("[TTS] ONNX Runtime DLLs are CPU-only (no CUDA or DirectML support detected); using FP32 CPU mode for %s.", e.family)
 		}
 
 		var lexicons []string
@@ -308,10 +294,10 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 	}
 
 	tts := sherpa.NewOfflineTts(config)
-	if tts == nil && e.useGPU && (e.family == "" || e.family == ModelKokoro || e.family == ModelKokoroIntl) {
-		// Fallback to CPU with INT8 model if DirectML fails on host system
+	if tts == nil && provider != "cpu" && (e.family == "" || e.family == ModelKokoro || e.family == ModelKokoroIntl) {
+		// Fallback to CPU if DirectML/CUDA fails at runtime on host system
 		config.Model.Provider = "cpu"
-		if kokoroINT8Fallback != "" && fileExists(kokoroINT8Fallback) {
+		if !e.useGPU && kokoroINT8Fallback != "" && fileExists(kokoroINT8Fallback) {
 			config.Model.Kokoro.Model = kokoroINT8Fallback
 			kokoroModelFile = kokoroINT8Fallback
 		}
@@ -351,6 +337,19 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 
 	ReclaimOSMemory()
 	return nil
+}
+
+func selectKokoroModelAndProvider(useGPU bool, gpuProv string, hasFP32, hasINT8 bool) (useFP32 bool, provider string) {
+	norm := strings.ToLower(strings.TrimSpace(gpuProv))
+	if norm != "" && norm != "cpu" && (useGPU || hasFP32) {
+		return hasFP32 || !hasINT8, norm
+	}
+	// On x86 CPU without AVX-512 VNNI, FP32 model.onnx is faster than dynamic-quantized int8;
+	// keep INT8 only when GPU is explicitly disabled for lower memory footprint.
+	if useGPU {
+		return hasFP32 || !hasINT8, "cpu"
+	}
+	return !hasINT8 && hasFP32, "cpu"
 }
 
 // Family returns the model family ID ("kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper").

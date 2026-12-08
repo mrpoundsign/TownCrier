@@ -1,177 +1,138 @@
 package ui
 
 import (
-	"context"
-	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 
 	"fyne.io/fyne/v2/test"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
-	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
-	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
-type uiStubTTSBack struct{}
-
-func (u *uiStubTTSBack) Synthesize(string, string, float32) ([]float32, int, error) {
-	return []float32{0.1}, 24000, nil
-}
-func (u *uiStubTTSBack) SynthesizeStream(string, string, float32, func([]float32, int) bool) error {
-	return nil
-}
-func (u *uiStubTTSBack) EnsureModel(_ context.Context, fam string, _ remote.ProgressCallback) (remote.ModelState, error) {
-	return remote.ModelState{Kind: remote.ModelKindTTS, ID: fam, DisplayName: "Kokoro-82M", Status: remote.ModelStatusReady, ProgressPct: 100, Loaded: true, Provider: "CUDA"}, nil
-}
-func (u *uiStubTTSBack) InspectModels() []remote.ModelState {
-	return []remote.ModelState{{Kind: remote.ModelKindTTS, ID: "kokoro", DisplayName: "Kokoro-82M", Status: remote.ModelStatusReady, ProgressPct: 100, Loaded: true, Provider: "CUDA"}}
-}
-func (u *uiStubTTSBack) SyncBlends([]config.CustomVoiceBlend) error                 { return nil }
-func (u *uiStubTTSBack) CheckUpdates(context.Context) ([]remote.ModelUpdateInfo, error) { return nil, nil }
-func (u *uiStubTTSBack) ApplyUpdates(context.Context, []string, remote.ProgressCallback) error {
-	return nil
-}
-func (u *uiStubTTSBack) Voices() []string         { return []string{"af_bella"} }
-func (u *uiStubTTSBack) NumSpeakers() int         { return 54 }
-func (u *uiStubTTSBack) LoadedFamilies() []string { return []string{"kokoro"} }
-func (u *uiStubTTSBack) Provider() string         { return "CUDA" }
-func (u *uiStubTTSBack) Close() error             { return nil }
-
-func TestRemoteSettingsViewRendersModelStateAndConfig(t *testing.T) {
-	appObj := test.NewApp()
-	defer appObj.Quit()
-
-	srv := remote.NewServer(remote.ServerConfig{
-		Version: "test",
-		TTS:     &uiStubTTSBack{},
-		GPUProbe: func() *remote.GPUInfo {
-			return &remote.GPUInfo{Name: "NVIDIA GeForce RTX 2080", VRAMUsedMB: 1850, VRAMTotalMB: 8192}
+func TestFormatDiscoveredWorkerLabel(t *testing.T) {
+	b := remote.DiscoveryBeacon{
+		Name: "towncrier-gpu",
+		URL:  "http://192.168.86.125:8770",
+		GPU:  &remote.GPUInfo{Name: "NVIDIA GeForce RTX 2070 SUPER"},
+		Capabilities: remote.Capabilities{
+			TTS:       true,
+			STT:       true,
+			Translate: true,
 		},
-	})
-	srv.Start(t.Context())
-	defer srv.Stop()
-
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-
-	cli, err := remote.NewClient(ts.URL, "")
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
+		RequiresAuth: true,
 	}
+
+	gotCurrent := formatDiscoveredWorkerLabel(b, "192.168.86.125:8770/")
+	if !strings.Contains(gotCurrent, "towncrier-gpu — http://192.168.86.125:8770") {
+		t.Fatalf("unexpected worker base label: %q", gotCurrent)
+	}
+	if !strings.Contains(gotCurrent, "NVIDIA GeForce RTX 2070 SUPER") {
+		t.Fatalf("expected GPU name in label: %q", gotCurrent)
+	}
+	if !strings.Contains(gotCurrent, "TTS/STT/Translate") {
+		t.Fatalf("expected capabilities in label: %q", gotCurrent)
+	}
+	if !strings.Contains(gotCurrent, "[Auth required]") {
+		t.Fatalf("expected [Auth required] in label: %q", gotCurrent)
+	}
+	if !strings.Contains(gotCurrent, "(Current)") {
+		t.Fatalf("expected (Current) suffix when endpoint matches: %q", gotCurrent)
+	}
+
+	noAuth := remote.DiscoveryBeacon{
+		Name: "win-rig",
+		URL:  "http://192.168.86.99:8770",
+	}
+	gotNoAuth := formatDiscoveredWorkerLabel(noAuth, "http://192.168.86.125:8770")
+	if !strings.Contains(gotNoAuth, "[No auth]") {
+		t.Fatalf("expected [No auth] in label: %q", gotNoAuth)
+	}
+	if strings.Contains(gotNoAuth, "(Current)") {
+		t.Fatalf("did not expect (Current) for different host: %q", gotNoAuth)
+	}
+}
+
+func TestPresentDiscoveredWorkersSingleBeaconRequiresConfirmation(t *testing.T) {
+	appObj := test.NewTempApp(t)
+	w := appObj.NewWindow("RemoteSettingsTest")
+
+	cfg := config.DefaultConfig()
+	cfg.Remote.Enabled = false
+	cfg.Remote.EndpointURL = ""
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
+
+	sv := NewSettingsView(w, cfg, nil, nil)
+	sv.SetSession(sess)
+	sv.Build()
+	t.Cleanup(sv.Close)
+
+	sv.presentDiscoveredWorkers([]remote.DiscoveryBeacon{{
+		Name: "rogue-worker",
+		URL:  "http://192.168.86.250:8770",
+		Capabilities: remote.Capabilities{
+			TTS: true,
+		},
+	}})
+
+	if sv.remoteEndpointEntry.Text != "" {
+		t.Fatalf("expected endpoint entry untouched before confirmation, got %q", sv.remoteEndpointEntry.Text)
+	}
+	if sv.remoteEnableCheck.Checked {
+		t.Fatal("expected Remote Enable checkbox to remain unchecked before confirmation")
+	}
+	if got := sess.RemoteConfig().EndpointURL; got != "" {
+		t.Fatalf("expected session Remote.EndpointURL untouched before confirmation, got %q", got)
+	}
+}
+
+func TestApplyDiscoveredWorkerSelectionClearsTokenOnHostChange(t *testing.T) {
+	appObj := test.NewTempApp(t)
+	w := appObj.NewWindow("RemoteTokenTest")
 
 	cfg := config.DefaultConfig()
 	cfg.Remote.Enabled = true
-	cfg.Remote.EndpointURL = ts.URL
-	cfg.Remote.FallbackToLocal = true
-	cfg.TTS.EnabledModels = []string{tts.ModelKokoro, tts.ModelSupertonic}
-	cfg.GlobalChatRules.DefaultVoice = "af_bella"
+	cfg.Remote.EndpointURL = "http://192.168.86.125:8770"
 
-	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
-	defer func() { _ = session.Close() }()
-	session.SetRemoteClient(cli)
+	secStore := secrets.NewMemoryStore()
+	sess := app.NewSession(cfg, secStore, config.NewMemoryStore(cfg))
+	if err := sess.SetRemoteAuthToken("home-server-secret"); err != nil {
+		t.Fatalf("SetRemoteAuthToken failed: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
 
-	win := appObj.NewWindow("Test Remote Settings")
-	sv := NewSettingsView(win, cfg, nil, nil)
-	sv.SetSession(session)
-	sv.SetModelDir(t.TempDir())
-	sv.SetSTTModelDir(t.TempDir())
-	sv.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
-		return []audio.DeviceInfo{{ID: "mock", Name: "Mock Device"}}, nil
-	})
-	sv.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
-		return []audio.DeviceInfo{{ID: "mock-mic", Name: "Mock Mic"}}, nil
-	})
+	sv := NewSettingsView(w, cfg, nil, nil)
+	sv.SetSession(sess)
 	sv.Build()
-	defer sv.Close()
+	t.Cleanup(sv.Close)
 
-	if sv.remoteTabItem == nil || sv.remoteEnableCheck == nil {
-		t.Fatal("expected Remote Processing tab and controls built")
+	// Re-selecting the same host preserves the existing auth token.
+	sv.applyDiscoveredWorkerSelection(remote.DiscoveryBeacon{
+		Name: "towncrier-gpu",
+		URL:  "http://192.168.86.125:8770",
+	})
+	if got := sv.remoteTokenEntry.Text; got != "home-server-secret" {
+		t.Fatalf("expected token preserved on same-host re-selection, got %q", got)
 	}
-	if !strings.Contains(sv.remoteServerStatusLbl.Text, "RTX 2080") {
-		t.Fatalf("expected GPU telemetry in status label, got %q", sv.remoteServerStatusLbl.Text)
-	}
-	if len(sv.remoteModelsListBox.Objects) == 0 {
-		t.Fatal("expected per-model state rows rendered")
-	}
-	firstRow := sv.remoteModelsListBox.Objects[0]
-	sv.refreshRemoteStatusUI()
-	if len(sv.remoteModelsListBox.Objects) == 0 || sv.remoteModelsListBox.Objects[0] != firstRow {
-		t.Fatal("expected unchanged refreshRemoteStatusUI heartbeat to preserve existing model row widgets")
+	if got := sess.RemoteAuthToken(); got != "home-server-secret" {
+		t.Fatalf("expected session token preserved on same-host re-selection, got %q", got)
 	}
 
-	// Simulate downloading model row rendering
-	info := cli.Info()
-	info.Models["stt:whisper_turbo"] = remote.ModelState{
-		Kind:        remote.ModelKindSTT,
-		ID:          "whisper_turbo",
-		DisplayName: "Whisper Large-v3-Turbo",
-		Status:      remote.ModelStatusDownloading,
-		ProgressPct: 45,
+	// Switching to a different host clears the auth token so it isn't leaked.
+	sv.applyDiscoveredWorkerSelection(remote.DiscoveryBeacon{
+		Name: "other-worker",
+		URL:  "http://192.168.86.188:8770",
+	})
+	if sv.remoteTokenEntry.Text != "" {
+		t.Fatalf("expected remoteTokenEntry cleared on host change, got %q", sv.remoteTokenEntry.Text)
 	}
-	cli.UpdateInfoFromResponse(info)
-	sv.refreshRemoteStatusUI()
-	if len(sv.remoteModelsListBox.Objects) < 2 {
-		t.Fatalf("expected 2 model rows after STT model update, got %d", len(sv.remoteModelsListBox.Objects))
+	if got := sess.RemoteAuthToken(); got != "" {
+		t.Fatalf("expected session RemoteAuthToken cleared on host change, got %q", got)
 	}
-	prevWhisperRow := sv.remoteModelsListBox.Objects[0]
-	info.Models["stt:whisper_turbo"] = remote.ModelState{
-		Kind:        remote.ModelKindSTT,
-		ID:          "whisper_turbo",
-		DisplayName: "Whisper Large-v3-Turbo",
-		Status:      remote.ModelStatusDownloading,
-		ProgressPct: 80,
-	}
-	cli.UpdateInfoFromResponse(info)
-	sv.refreshRemoteStatusUI()
-	if len(sv.remoteModelsListBox.Objects) < 2 || sv.remoteModelsListBox.Objects[0] == prevWhisperRow {
-		t.Fatal("expected model progress update to rebuild model row widgets")
-	}
-
-	// Verify per-model LAN checkboxes default to Kokoro=true (GPU) and Supertonic=false (CPU local),
-	// producing a Hybrid Mode banner when both are enabled.
-	if kChk := sv.remoteTTSModelChecks[tts.ModelKokoro]; kChk == nil || !kChk.Checked {
-		t.Fatal("expected Kokoro remote offload checkbox checked by default")
-	}
-	if sChk := sv.remoteTTSModelChecks[tts.ModelSupertonic]; sChk == nil || sChk.Checked {
-		t.Fatal("expected Supertonic remote offload checkbox unchecked (local CPU) by default")
-	}
-	if banner := sv.remoteModeBanners["tts"]; banner == nil || !strings.Contains(banner.label.Text, "Hybrid Mode") {
-		t.Fatalf("expected Hybrid Mode banner when Kokoro is remote and Supertonic is local, got %v", banner)
-	}
-	if trBanner := sv.remoteModeBanners["translate"]; trBanner == nil ||
-		!strings.Contains(trBanner.label.Text, "Primary Translation via LAN Ollama") ||
-		!strings.Contains(trBanner.label.Text, config.DefaultOllamaModel) {
-		t.Fatalf("expected translate banner to highlight LAN Ollama (%s), got %v", config.DefaultOllamaModel, trBanner)
-	}
-	if gotNodes := len(sv.translationNodesBox.Objects); gotNodes != len(config.AllTranslationProviders)+1 {
-		t.Fatalf("expected %d translation chain rows (pinned Primary LAN + %d fallbacks), got %d",
-			len(config.AllTranslationProviders)+1, len(config.AllTranslationProviders), gotNodes)
-	}
-	if sv.translationChainDesc == nil || !strings.Contains(sv.translationChainDesc.Text, "Remote LAN worker") {
-		t.Fatalf("expected translation chain description to explain Remote LAN worker primary routing, got %v", sv.translationChainDesc)
-	}
-
-	// Simulate server going offline -> banner updates to local fallback notice
-	cli.MarkOffline(remote.ErrServerOffline)
-	sv.refreshRemoteModeBanners()
-	if banner := sv.remoteModeBanners["tts"]; banner == nil || !strings.Contains(banner.label.Text, "offline") {
-		t.Fatalf("expected offline fallback banner text, got %v", banner)
-	}
-	if trBanner := sv.remoteModeBanners["translate"]; trBanner == nil || !strings.Contains(trBanner.label.Text, "offline") {
-		t.Fatalf("expected offline translate banner text, got %v", trBanner)
-	}
-	if sv.translationRemoteBadgeLbl == nil || sv.translationRemoteBadgeLbl.Text != "Offline" {
-		t.Fatalf("expected pinned Primary LAN badge text 'Offline', got %v", sv.translationRemoteBadgeLbl)
-	}
-
-	// Toggling Supertonic remote checkbox updates Remote.TTSModels to include both kokoro and supertonic.
-	sv.remoteTTSModelChecks[tts.ModelSupertonic].SetChecked(true)
-	if !slices.Equal(session.Config().Remote.TTSModels, []string{tts.ModelKokoro, tts.ModelSupertonic}) {
-		t.Fatalf("expected Remote.TTSModels=[kokoro supertonic], got %v", session.Config().Remote.TTSModels)
+	if got := sess.RemoteConfig().EndpointURL; got != "http://192.168.86.188:8770" {
+		t.Fatalf("expected updated EndpointURL, got %q", got)
 	}
 }

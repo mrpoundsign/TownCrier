@@ -114,6 +114,31 @@ func (m *MultiEngine) LoadedFamilies() []string {
 	return out
 }
 
+var runtimeGPUProviderOverride func() string
+
+// DetectRuntimeGPUProvider reports the best GPU execution provider supported by the loaded
+// ONNX Runtime native libraries on this host ("cuda", "directml", "coreml", or "cpu").
+func DetectRuntimeGPUProvider() string {
+	if runtimeGPUProviderOverride != nil {
+		return runtimeGPUProviderOverride()
+	}
+	return detectOSGPUProvider()
+}
+
+// FamilyProvider returns the active execution provider for a specific loaded model family.
+func (m *MultiEngine) FamilyProvider(family string) string {
+	fam := strings.ToLower(strings.TrimSpace(family))
+	if fam == ModelKokoroIntl {
+		fam = ModelKokoro
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if eng, ok := m.engines[fam]; ok && eng != nil {
+		return eng.Provider()
+	}
+	return ""
+}
+
 // Provider returns a summary of active execution providers across loaded engines.
 func (m *MultiEngine) Provider() string {
 	m.mu.RLock()

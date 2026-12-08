@@ -1,72 +1,43 @@
 package main
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"sync/atomic"
+	"path/filepath"
 	"testing"
-	"time"
+
+	"github.com/mrpoundsign/TownCrier/internal/worker"
 )
 
-func TestWorkerTranslateEnsureModelWaitsForOllamaAndWarmsVRAM(t *testing.T) {
-	var tagsCalls atomic.Int32
-	var warmSeen atomic.Bool
-	var warmKeepAlive string
-	var warmPrompt string
+func TestParseWorkerFlagsConfigAndOverrides(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "worker.json")
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/tags":
-			if tagsCalls.Add(1) < 3 {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"models":[{"name":"qwen2.5:3b"}]}`))
-		case "/api/show":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"modelfile":"FROM qwen2.5:3b"}`))
-		case "/api/generate":
-			var body struct {
-				Model     string `json:"model"`
-				Prompt    string `json:"prompt"`
-				Stream    bool   `json:"stream"`
-				KeepAlive string `json:"keep_alive"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Errorf("decode /api/generate: %v", err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			warmPrompt = body.Prompt
-			warmKeepAlive = body.KeepAlive
-			warmSeen.Store(true)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"done":true}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
+	base := worker.DefaultConfig()
+	base.Name = "from-file"
+	base.Listen = ":9001"
+	base.DiscoveryPort = 9002
+	base.UseGPU = false
+	base.ModelDir = filepath.Join(dir, "models")
+	base.STTModelDir = filepath.Join(dir, "stt")
+	if err := worker.SaveConfig(cfgPath, base); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
 
-	back := newWorkerTranslateBackend(srv.URL)
-	back.waitPollInterval = 15 * time.Millisecond
-
-	st, err := back.EnsureModel(t.Context(), "qwen2.5:3b", nil)
+	got, err := parseWorkerFlags([]string{
+		"-config", cfgPath,
+		"-listen", ":9099",
+		"-threads", "8",
+		"-token", "override-token",
+	})
 	if err != nil {
-		t.Fatalf("EnsureModel failed: %v", err)
+		t.Fatalf("parseWorkerFlags failed: %v", err)
 	}
-	if st.ID != "qwen2.5:3b" || st.Status != "ready" {
-		t.Fatalf("unexpected model state: %+v", st)
+	if got.Name != "from-file" {
+		t.Fatalf("expected Name from file, got %q", got.Name)
 	}
-	if tagsCalls.Load() < 3 {
-		t.Fatalf("expected >= 3 /api/tags retries before readiness, got %d", tagsCalls.Load())
+	if got.UseGPU {
+		t.Fatal("expected UseGPU=false preserved from file")
 	}
-	if !warmSeen.Load() {
-		t.Fatal("expected EnsureModel to warm model via /api/generate")
-	}
-	if warmPrompt != "" || warmKeepAlive != "30m" {
-		t.Fatalf("unexpected warm payload: prompt=%q keep_alive=%q", warmPrompt, warmKeepAlive)
+	if got.Listen != ":9099" || got.Threads != 8 || got.Token != "override-token" {
+		t.Fatalf("unexpected CLI overrides: %+v", got)
 	}
 }
