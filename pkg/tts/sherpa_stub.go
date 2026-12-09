@@ -18,6 +18,10 @@ func NewFamilySherpaEngine(family string, _ string, _ int, _ bool) (*SherpaEngin
 	return &SherpaEngine{family: family}, ErrEngineClosed
 }
 
+func NewFamilySherpaEngineWithComputeMode(family string, _ string, _ int, _ string) (*SherpaEngine, error) {
+	return &SherpaEngine{family: family}, ErrEngineClosed
+}
+
 func (e *SherpaEngine) Family() string                                                { return e.family }
 func (e *SherpaEngine) Provider() string                                              { return "none" }
 func (e *SherpaEngine) SetMaxClauseWords(_ int)                                       {}

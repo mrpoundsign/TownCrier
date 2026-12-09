@@ -278,7 +278,7 @@ func TestSettingsView_RollbackTTSConfig(t *testing.T) {
 	})
 
 	// Rollback to kokoro
-	view.rollbackTTSConfig([]string{tts.ModelKokoro}, tts.PresetFastLean, false, 4, 12, 0)
+	view.rollbackTTSConfig([]string{tts.ModelKokoro}, tts.PresetFastLean, false, tts.ComputeModeCPULowRAM, 4, 12, 0)
 
 	curCfg := sess.Config()
 	if len(curCfg.TTS.EnabledModels) != 1 || curCfg.TTS.EnabledModels[0] != tts.ModelKokoro {

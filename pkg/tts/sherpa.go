@@ -25,6 +25,7 @@ type SherpaEngine struct {
 	modelDir        string
 	numThreads      int
 	useGPU          bool
+	computeMode     string
 	maxClauseWords  int
 	idleTimeout     time.Duration
 	idleTimer       *time.Timer
@@ -40,18 +41,26 @@ type SherpaEngine struct {
 
 // NewFamilySherpaEngine creates a SherpaEngine for the specified model family ("kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper").
 func NewFamilySherpaEngine(family string, modelDir string, numThreads int, useGPU bool) (*SherpaEngine, error) {
+	return NewFamilySherpaEngineWithComputeMode(family, modelDir, numThreads, NormalizeComputeMode("", useGPU))
+}
+
+// NewFamilySherpaEngineWithComputeMode creates a SherpaEngine using an explicit compute mode
+// ("gpu", "cpu_fast", or "cpu_low_ram").
+func NewFamilySherpaEngineWithComputeMode(family string, modelDir string, numThreads int, computeMode string) (*SherpaEngine, error) {
 	if numThreads <= 0 {
 		numThreads = 4
 	}
 	if family == "" {
 		family = ModelKokoro
 	}
+	normMode := NormalizeComputeMode(computeMode, false)
 
 	e := &SherpaEngine{
 		family:         family,
 		modelDir:       modelDir,
 		numThreads:     numThreads,
-		useGPU:         useGPU,
+		useGPU:         normMode == ComputeModeGPU,
+		computeMode:    normMode,
 		maxClauseWords: DefaultMaxClauseWords,
 		customBlends:   filterBlendsForFamily(family, AllEngineBlends()),
 	}
@@ -256,13 +265,17 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 		dataDir := filepath.Join(e.modelDir, "espeak-ng-data")
 
 		gpuProv := DetectRuntimeGPUProvider()
-		useFP32, selProvider := selectKokoroModelAndProvider(e.useGPU, gpuProv, fileExists(fpModel), fileExists(int8Model))
+		effMode := e.computeMode
+		if effMode == "" {
+			effMode = NormalizeComputeMode("", e.useGPU)
+		}
+		useFP32, selProvider := selectKokoroModelAndProviderForMode(effMode, gpuProv, fileExists(fpModel), fileExists(int8Model))
 		modelFile := int8Model
 		if useFP32 {
 			modelFile = fpModel
 		}
 		provider = selProvider
-		if e.useGPU && provider == "cpu" {
+		if effMode == ComputeModeGPU && provider == "cpu" {
 			log.Printf("[TTS] ONNX Runtime DLLs are CPU-only (no CUDA or DirectML support detected); using FP32 CPU mode for %s.", e.family)
 		}
 
@@ -340,16 +353,23 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 }
 
 func selectKokoroModelAndProvider(useGPU bool, gpuProv string, hasFP32, hasINT8 bool) (useFP32 bool, provider string) {
-	norm := strings.ToLower(strings.TrimSpace(gpuProv))
-	if norm != "" && norm != "cpu" && (useGPU || hasFP32) {
-		return hasFP32 || !hasINT8, norm
-	}
-	// On x86 CPU without AVX-512 VNNI, FP32 model.onnx is faster than dynamic-quantized int8;
-	// keep INT8 only when GPU is explicitly disabled for lower memory footprint.
-	if useGPU {
+	return selectKokoroModelAndProviderForMode(NormalizeComputeMode("", useGPU), gpuProv, hasFP32, hasINT8)
+}
+
+func selectKokoroModelAndProviderForMode(mode string, gpuProv string, hasFP32, hasINT8 bool) (useFP32 bool, provider string) {
+	normProv := strings.ToLower(strings.TrimSpace(gpuProv))
+	hasGPUProv := normProv != "" && normProv != "cpu"
+	switch NormalizeComputeMode(mode, false) {
+	case ComputeModeGPU:
+		if hasGPUProv {
+			return hasFP32 || !hasINT8, normProv
+		}
 		return hasFP32 || !hasINT8, "cpu"
+	case ComputeModeCPUFast:
+		return hasFP32 || !hasINT8, "cpu"
+	default: // ComputeModeCPULowRAM
+		return !hasINT8 && hasFP32, "cpu"
 	}
-	return !hasINT8 && hasFP32, "cpu"
 }
 
 // Family returns the model family ID ("kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper").

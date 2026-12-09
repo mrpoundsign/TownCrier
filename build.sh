@@ -24,6 +24,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
 BIN_DIR="$BUILD_DIR/bin"
 DIST_DIR="$ROOT_DIR/dist"
+SHARED_CACHE_DIR="${TOWNCRIER_BUILD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/towncrier-build}"
 DEFAULT_VER=$(grep -E '^[[:space:]]*Version[[:space:]]*=' "$ROOT_DIR/FyneApp.toml" 2>/dev/null | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
 VERSION="${VERSION:-${DEFAULT_VER:-0.1.0-dev}}"
 
@@ -49,7 +50,7 @@ fi
 
 fetch_dlls() {
     echo "==> Verifying Windows runtime DLLs in $BIN_DIR..."
-    local dml_cache="$BUILD_DIR/cache/sherpa-directml-v1.13.8"
+    local dml_cache="$SHARED_CACHE_DIR/sherpa-directml-v1.13.8"
     local dml_url="${SHERPA_DIRECTML_URL:-https://github.com/mrpoundsign/TownCrier/releases/download/sherpa-directml-v1.13.8/sherpa-onnx-v1.13.8-win-x64-directml.zip}"
 
     if [ "${SHERPA_DIRECTML_SKIP:-0}" != "1" ]; then
@@ -826,7 +827,7 @@ build_worker_win_cuda() {
     bash "$ROOT_DIR/scripts/build-whisper-vulkan.sh" win
 
     local norm_ver="${VERSION#v}"
-    local cuda_cache="$BUILD_DIR/cache/win-cuda"
+    local cuda_cache="$SHARED_CACHE_DIR/win-cuda"
     local out_dir="$BIN_DIR/worker-cuda"
     local dll_stage="$cuda_cache/dlls"
     mkdir -p "$cuda_cache" "$dll_stage" "$out_dir"

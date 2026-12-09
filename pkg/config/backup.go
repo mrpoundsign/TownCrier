@@ -431,6 +431,7 @@ func restoreMachineSpecificSettings(cur, out *Config) {
 	out.Audio.MicDeviceName = cur.Audio.MicDeviceName
 	out.TTS.ModelPath = cur.TTS.ModelPath
 	out.TTS.UseGPU = cur.TTS.UseGPU
+	out.TTS.KokoroComputeMode = cur.TTS.KokoroComputeMode
 	out.TTS.NumThreads = cur.TTS.NumThreads
 	out.TTS.Preset = cur.TTS.Preset
 	out.TTS.AlertSoundPath = cur.TTS.AlertSoundPath

@@ -1146,7 +1146,8 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 	}
 
 	modelDir := v.modelDir
-	useGPU := cfg.TTS.UseGPU
+	computeMode := cfg.TTS.EffectiveKokoroComputeMode()
+	needsFP32 := cfg.TTS.NeedsKokoroFP32()
 	threads := max(cfg.TTS.NumThreads, 4)
 	maxClause := cfg.TTS.MaxClauseWords
 	if maxClause <= 0 {
@@ -1160,22 +1161,22 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 		}
 		var primaryLocal tts.Engine
 		if len(localModels) > 0 && (!testing.Testing() || tts.IsAnyModelFamilyInstalled(modelDir)) {
-			missingLocal := v.missingModelFamilies(localModels, useGPU)
+			missingLocal := v.missingModelFamilies(localModels, needsFP32)
 			for _, fam := range missingLocal {
 				spec, _ := tts.ModelSpecByID(fam)
 				v.setStatus(fmt.Sprintf("Downloading local CPU model %s...", spec.ShortName))
 				var dlErr error
 				if fam == tts.ModelKokoro || fam == tts.ModelKokoroIntl {
-					dlErr = tts.DownloadKokoroModelForMode(modelDir, useGPU, nil)
+					dlErr = tts.DownloadKokoroModelForMode(modelDir, needsFP32, nil)
 				} else {
-					dlErr = tts.DownloadModelFamily(modelDir, fam, useGPU, nil)
+					dlErr = tts.DownloadModelFamily(modelDir, fam, needsFP32, nil)
 				}
 				if dlErr != nil {
 					v.setStatus(fmt.Sprintf("Warning: Failed to download local model %s: %v", spec.ShortName, dlErr))
 					return
 				}
 			}
-			localEng, lErr := tts.NewMultiEngine(modelDir, localModels, threads, useGPU, maxClause, idleMin)
+			localEng, lErr := tts.NewMultiEngineWithComputeMode(modelDir, localModels, threads, computeMode, maxClause, idleMin)
 			if lErr != nil {
 				v.setStatus("Failed to initialize local CPU TTS engine: " + lErr.Error())
 				return
@@ -1203,7 +1204,7 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 			LocalFactory: func() (tts.Engine, error) {
 				var installed []string
 				for _, fam := range remoteModels {
-					if tts.IsModelFamilyInstalled(modelDir, fam, useGPU) {
+					if tts.IsModelFamilyInstalled(modelDir, fam, needsFP32) {
 						installed = append(installed, fam)
 					}
 				}
@@ -1212,13 +1213,13 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 						if spec.ID == tts.ModelKokoroIntl {
 							continue
 						}
-						if tts.IsModelFamilyInstalled(modelDir, spec.ID, useGPU) {
+						if tts.IsModelFamilyInstalled(modelDir, spec.ID, needsFP32) {
 							installed = append(installed, spec.ID)
 							break
 						}
 					}
 				}
-				return tts.NewMultiEngine(modelDir, installed, threads, useGPU, maxClause, idleMin)
+				return tts.NewMultiEngineWithComputeMode(modelDir, installed, threads, computeMode, maxClause, idleMin)
 			},
 		})
 		if err != nil {
@@ -1257,6 +1258,7 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 			v.prevModels = append([]string(nil), allRequired...)
 			v.prevPreset = cfg.TTS.Preset
 			v.prevUseGPU = cfg.TTS.UseGPU
+			v.prevComputeMode = computeMode
 			v.mu.Unlock()
 
 			v.session.SetEngine(failover)

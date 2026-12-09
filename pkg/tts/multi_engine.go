@@ -30,6 +30,27 @@ func NewMultiEngine(
 	maxClauseWords int,
 	idleUnloadMinutes int,
 ) (*MultiEngine, error) {
+	return NewMultiEngineWithComputeMode(
+		baseKokoroDir,
+		enabledModels,
+		numThreads,
+		NormalizeComputeMode("", useGPU),
+		maxClauseWords,
+		idleUnloadMinutes,
+	)
+}
+
+// NewMultiEngineWithComputeMode loads all enabled and installed model families using
+// an explicit local Kokoro compute mode ("gpu", "cpu_fast", or "cpu_low_ram").
+func NewMultiEngineWithComputeMode(
+	baseKokoroDir string,
+	enabledModels []string,
+	numThreads int,
+	computeMode string,
+	maxClauseWords int,
+	idleUnloadMinutes int,
+) (*MultiEngine, error) {
+	normMode := NormalizeComputeMode(computeMode, false)
 	if len(enabledModels) == 0 {
 		enabledModels = []string{ModelKokoro}
 	}
@@ -65,7 +86,7 @@ func NewMultiEngine(
 			}
 		}
 		dir := ModelFamilyDir(baseKokoroDir, fam)
-		eng, err := NewFamilySherpaEngine(fam, dir, numThreads, useGPU)
+		eng, err := NewFamilySherpaEngineWithComputeMode(fam, dir, numThreads, normMode)
 		if err != nil {
 			log.Printf("[TTS] Could not load model family %q from %s: %v", fam, dir, err)
 			if firstErr == nil {
@@ -86,7 +107,7 @@ func NewMultiEngine(
 
 	// Fallback: if none of the requested families could be loaded, try loading Kokoro from baseKokoroDir
 	if len(m.engines) == 0 {
-		eng, err := NewFamilySherpaEngine(ModelKokoro, baseKokoroDir, numThreads, useGPU)
+		eng, err := NewFamilySherpaEngineWithComputeMode(ModelKokoro, baseKokoroDir, numThreads, normMode)
 		if err != nil {
 			if firstErr != nil {
 				return nil, firstErr

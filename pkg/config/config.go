@@ -1535,6 +1535,7 @@ type TTSConfig struct {
 	ModelPath             string             `json:"model_path"`
 	NumThreads            int                `json:"num_threads"`
 	UseGPU                bool               `json:"use_gpu"`
+	KokoroComputeMode     string             `json:"kokoro_compute_mode,omitempty"` // "gpu", "cpu_fast", "cpu_low_ram"
 	MaxClauseWords        int                `json:"max_clause_words,omitempty"`
 	IdleUnloadMinutes     int                `json:"idle_unload_minutes,omitempty"`
 	CustomBlends          []CustomVoiceBlend `json:"custom_blends,omitempty"`
@@ -1564,6 +1565,30 @@ func (t TTSConfig) EffectiveEnabledModels() []string {
 		fam = "kokoro"
 	}
 	return []string{fam}
+}
+
+// EffectiveKokoroComputeMode returns the normalized local Kokoro execution mode
+// ("gpu", "cpu_fast", or "cpu_low_ram"), falling back to legacy UseGPU when unset.
+func (t TTSConfig) EffectiveKokoroComputeMode() string {
+	switch strings.ToLower(strings.TrimSpace(t.KokoroComputeMode)) {
+	case "gpu":
+		return "gpu"
+	case "cpu_fast":
+		return "cpu_fast"
+	case "cpu_low_ram":
+		return "cpu_low_ram"
+	default:
+		if t.UseGPU {
+			return "gpu"
+		}
+		return "cpu_low_ram"
+	}
+}
+
+// NeedsKokoroFP32 reports whether the configured Kokoro compute mode requires the FP32 model.onnx weights.
+func (t TTSConfig) NeedsKokoroFP32() bool {
+	mode := t.EffectiveKokoroComputeMode()
+	return mode == "gpu" || mode == "cpu_fast"
 }
 
 type SafetyConfig struct {

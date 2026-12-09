@@ -198,6 +198,7 @@ type SettingsView struct {
 	prevModels                []string
 	prevPreset                string
 	prevUseGPU                bool
+	prevComputeMode           string
 	initializing              bool
 
 	onTTSChanged                         func(enabled bool)
@@ -384,7 +385,7 @@ type SettingsView struct {
 	translationChimeSummaryLbl           *widget.Label
 	rulesMentionSoundSummaryLbl          *widget.Label
 	presetSelect                         *widget.Select
-	gpuCheck                             *widget.Check
+	kokoroModeSelect                     *widget.Select
 	threadsSlider                        *widget.Slider
 	idleSelect                           *widget.Select
 	modelChecks                          map[string]*widget.Check
@@ -574,6 +575,7 @@ func NewSettingsView(w fyne.Window, cfg *config.Config, player audio.Player, eng
 		prevModels:            slices.Clone(cfg.TTS.EffectiveEnabledModels()),
 		prevPreset:            cfg.TTS.Preset,
 		prevUseGPU:            cfg.TTS.UseGPU,
+		prevComputeMode:       cfg.TTS.EffectiveKokoroComputeMode(),
 		ttsEnabled:            ttsOn,
 		loggingEnabled:        loggingOn,
 		translationEnabled:    translationOn,
@@ -5663,6 +5665,8 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 
 	legendRow := container.NewHBox()
 
+	var syncKokoroRuntimeUI func()
+
 	updateImpactUI := func() {
 		cfg := v.currentConfig()
 		enabled := cfg.TTS.EffectiveEnabledModels()
@@ -5670,7 +5674,8 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		if threads <= 0 {
 			threads = 4
 		}
-		impact := tts.EstimateHardwareImpact(enabled, cfg.TTS.UseGPU, threads)
+		hw := tts.DetectLocalHardware()
+		impact := tts.EstimateHardwareImpactForMode(enabled, cfg.TTS.EffectiveKokoroComputeMode(), threads, hw)
 
 		legendObjs := []fyne.CanvasObject{NewModelColorBadge("base", "Base App", false)}
 		for _, id := range enabled {
@@ -5688,9 +5693,13 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		ramDetail.SetText(impact.RAMText)
 		ramBreak.SetText(ramBreakText)
 		ramBar.SetData(impact.RAMSegments, ramBreakText)
-		ramScale.Text = fmt.Sprintf("%d / 1600 MB", impact.ActiveRAMMB)
+		if hw.TotalRAMMB > 0 {
+			ramScale.Text = fmt.Sprintf("~%.1f / %.0f GB RAM", float64(impact.ActiveRAMMB)/1024.0, float64(hw.TotalRAMMB)/1024.0)
+		} else {
+			ramScale.Text = fmt.Sprintf("%d / 1600 MB", impact.ActiveRAMMB)
+		}
 		ramScale.Refresh()
-		if strings.Contains(impact.RAMText, "(High)") {
+		if strings.Contains(impact.RAMText, "High)") {
 			fill, border, fg := badgeToneColors(badgeAmber)
 			pillBg := canvas.NewRectangle(fill)
 			pillBg.CornerRadius = 7
@@ -5708,17 +5717,26 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		cpuDetail.SetText(impact.CPUText)
 		cpuBreak.SetText(impact.CPUBarText)
 		cpuBar.SetData(impact.CPUSegments, impact.CPUBarText)
-		cpuScale.Text = fmt.Sprintf("%.0f%% CPU", impact.CPUMeter*100)
+		if hw.CPUThreads > 0 {
+			cpuScale.Text = fmt.Sprintf("%.0f%% (%d threads)", impact.CPUMeter*100, hw.CPUThreads)
+		} else {
+			cpuScale.Text = fmt.Sprintf("%.0f%% CPU", impact.CPUMeter*100)
+		}
 		cpuScale.Refresh()
 
-		gpuDetailText := impact.GPUText
-		if strings.HasPrefix(gpuDetailText, "Active (DirectML FP32") {
-			gpuDetailText = "Active — DirectML FP32 (~0.3s start, +590 MB RAM)"
-		}
-		gpuDetail.SetText(gpuDetailText)
+		gpuDetail.SetText(impact.GPUText)
 		gpuBreak.SetText(impact.GPUBarText)
 		gpuBar.SetData(impact.GPUSegments, impact.GPUBarText)
-		gpuScale.Text = fmt.Sprintf("%.0f%% GPU", impact.GPUMeter*100)
+		switch {
+		case impact.VRAMMB > 0 && hw.VRAMTotalMB > 0:
+			gpuScale.Text = fmt.Sprintf("~%.1f / %.0f GB VRAM", float64(impact.VRAMMB)/1024.0, float64(hw.VRAMTotalMB)/1024.0)
+		case impact.VRAMMB > 0:
+			gpuScale.Text = fmt.Sprintf("~%.1f GB VRAM", float64(impact.VRAMMB)/1024.0)
+		case hw.VRAMTotalMB > 0:
+			gpuScale.Text = fmt.Sprintf("0 / %.0f GB VRAM", float64(hw.VRAMTotalMB)/1024.0)
+		default:
+			gpuScale.Text = "0 MB VRAM"
+		}
 		gpuScale.Refresh()
 
 		maxLeadSec := 0.2
@@ -5740,9 +5758,10 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		latencyScale.Text = fmt.Sprintf("%.1fs typical · 3.5s cold max", maxLeadSec)
 		latencyScale.Refresh()
 
-		notice := strings.TrimSpace(impact.TradeoffNotice)
-		notice = strings.ReplaceAll(notice, "additive RAM, CPU, GPU, and startup delay", "additive RAM, CPU, and GPU load plus peak startup delay")
-		tradeoffLabel.SetText(notice)
+		tradeoffLabel.SetText(strings.TrimSpace(impact.TradeoffNotice))
+		if syncKokoroRuntimeUI != nil {
+			syncKokoroRuntimeUI()
+		}
 	}
 
 	makeMeterRow := func(title string, rightHeader fyne.CanvasObject, detail, breakdown *widget.Label, bar *StackedImpactBar) fyne.CanvasObject {
@@ -5768,8 +5787,89 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 	presetDescLabel := widget.NewLabel("")
 	presetDescLabel.Wrapping = fyne.TextWrapWord
 
-	gpuCheck := widget.NewCheck("Use DirectML GPU for Kokoro-82M (fast ~0.3s start, +590 MB RAM)", nil)
-	v.gpuCheck = gpuCheck
+	const (
+		kokoroModeLabelGPU       = "Graphics Card (GPU) — Instant (~0.3s), ~1.3 GB VRAM + ~1.3 GB RAM"
+		kokoroModeLabelGPUCUDA   = "Graphics Card (GPU) — Instant (~0.3s), ~1.3 GB VRAM + ~1.6 GB RAM"
+		kokoroModeLabelCPUFast   = "CPU (Faster) — 0 VRAM, ~1.3 GB RAM"
+		kokoroModeLabelCPULowRAM = "CPU (Low RAM) — 0 VRAM, ~710 MB RAM, slower"
+	)
+	kokoroModeFromLabel := func(lbl string) string {
+		switch {
+		case strings.HasPrefix(lbl, "Graphics Card (GPU)"):
+			return tts.ComputeModeGPU
+		case lbl == kokoroModeLabelCPUFast:
+			return tts.ComputeModeCPUFast
+		default:
+			return tts.ComputeModeCPULowRAM
+		}
+	}
+	kokoroModeLabel := func(mode string, gpuProv string) string {
+		hasGPUProv := gpuProv == "directml" || gpuProv == "cuda" || gpuProv == "coreml"
+		switch tts.NormalizeComputeMode(mode, false) {
+		case tts.ComputeModeGPU:
+			if gpuProv == "cuda" {
+				return kokoroModeLabelGPUCUDA
+			}
+			if hasGPUProv {
+				return kokoroModeLabelGPU
+			}
+			return kokoroModeLabelCPUFast
+		case tts.ComputeModeCPUFast:
+			return kokoroModeLabelCPUFast
+		default:
+			return kokoroModeLabelCPULowRAM
+		}
+	}
+
+	kokoroModeSelect := widget.NewSelect([]string{kokoroModeLabelGPU, kokoroModeLabelCPUFast, kokoroModeLabelCPULowRAM}, nil)
+	v.kokoroModeSelect = kokoroModeSelect
+	gpuHintLbl := widget.NewLabel("")
+	gpuHintLbl.Wrapping = fyne.TextWrapWord
+	kokoroModeBadgeSlot := container.NewHBox()
+
+	syncKokoroRuntimeUI = func() {
+		cfg := v.currentConfig()
+		hw := tts.DetectLocalHardware()
+		hasGPUProv := hw.GPUProvider == "directml" || hw.GPUProvider == "cuda" || hw.GPUProvider == "coreml"
+		effMode := cfg.TTS.EffectiveKokoroComputeMode()
+
+		opts := []string{kokoroModeLabelCPUFast, kokoroModeLabelCPULowRAM}
+		if hw.GPUProvider == "cuda" {
+			opts = []string{kokoroModeLabelGPUCUDA, kokoroModeLabelCPUFast, kokoroModeLabelCPULowRAM}
+		} else if hasGPUProv {
+			opts = []string{kokoroModeLabelGPU, kokoroModeLabelCPUFast, kokoroModeLabelCPULowRAM}
+		}
+		wasSyncing := syncingControls
+		syncingControls = true
+		kokoroModeSelect.SetOptions(opts)
+		kokoroModeSelect.SetSelected(kokoroModeLabel(effMode, hw.GPUProvider))
+		syncingControls = wasSyncing
+
+		if hasGPUProv {
+			gpuHintLbl.SetText("GPU mode uses both GPU VRAM and system RAM. Choose CPU (Faster) or CPU (Low RAM) to keep 0 MB VRAM used (restart TownCrier after switching off GPU to fully release driver memory).")
+		} else {
+			gpuHintLbl.SetText("This build runs Kokoro on your CPU (0 GPU memory used). Choose CPU (Faster) if your PC has 16+ GB RAM, CPU (Low RAM) to save ~600 MB RAM, or use Supertonic for instant CPU voices.")
+		}
+
+		var modeText string
+		var modeTone badgeTone
+		switch {
+		case cfg != nil && cfg.IsTTSModelOffloaded(tts.ModelKokoro):
+			modeText = "Offloaded to LAN"
+			modeTone = badgeSky
+		case hasGPUProv && effMode == tts.ComputeModeGPU:
+			modeText = "Running on GPU"
+			modeTone = badgeEmerald
+		case effMode == tts.ComputeModeCPUFast || (effMode == tts.ComputeModeGPU && !hasGPUProv):
+			modeText = "Running on CPU (Faster)"
+			modeTone = badgeSky
+		default:
+			modeText = "Running on CPU (Low RAM)"
+			modeTone = badgeSlate
+		}
+		kokoroModeBadgeSlot.Objects = []fyne.CanvasObject{NewBadgePill(modeText, modeTone)}
+		kokoroModeBadgeSlot.Refresh()
+	}
 
 	initThreads := v.cfg.TTS.NumThreads
 	if initThreads <= 0 {
@@ -5825,17 +5925,18 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 	v.modelChecks = modelChecks
 	modelPackRows := container.NewVBox()
 
-	v.modelUpdateStatuses = tts.InspectAllLocalModelStatuses(v.modelDir, v.currentConfig().TTS.UseGPU)
+	v.modelUpdateStatuses = tts.InspectAllLocalModelStatuses(v.modelDir, v.currentConfig().TTS.NeedsKokoroFP32())
 	v.modelUpdatesStatusLbl = widget.NewLabel("")
 	v.modelUpdatesStatusLbl.Wrapping = fyne.TextWrapWord
 
 	formatPackBadge := func(spec tts.ModelFamilySpec) (string, badgeTone, bool) {
 		cfg := v.currentConfig()
+		needsFP32 := cfg.TTS.NeedsKokoroFP32()
 		v.mu.Lock()
 		st, hasSt := v.modelUpdateStatuses[spec.ID]
 		v.mu.Unlock()
 		if !hasSt {
-			st = tts.InspectLocalModelStatus(v.modelDir, spec.ID, cfg.TTS.UseGPU)
+			st = tts.InspectLocalModelStatus(v.modelDir, spec.ID, needsFP32)
 		}
 
 		switch {
@@ -5843,9 +5944,9 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 			return "Update Available (Shares Kokoro)", badgeAmber, true
 		case st.UpdateAvailable:
 			return fmt.Sprintf("Update Available (~%d MB)", spec.DownloadSizeMB), badgeAmber, true
-		case spec.ID == tts.ModelKokoroIntl && tts.IsModelFamilyInstalled(v.modelDir, tts.ModelKokoro, cfg.TTS.UseGPU):
+		case spec.ID == tts.ModelKokoroIntl && tts.IsModelFamilyInstalled(v.modelDir, tts.ModelKokoro, needsFP32):
 			return "Installed (Shares Kokoro)", badgeEmerald, false
-		case tts.IsModelFamilyInstalled(v.modelDir, spec.ID, cfg.TTS.UseGPU):
+		case tts.IsModelFamilyInstalled(v.modelDir, spec.ID, needsFP32):
 			return "Installed", badgeEmerald, false
 		default:
 			return fmt.Sprintf("~%d MB On Demand", spec.DownloadSizeMB), badgeSlate, false
@@ -5888,7 +5989,7 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 
 	refreshPackLabels := func() {
 		cfg := v.currentConfig()
-		localSt := tts.InspectAllLocalModelStatuses(v.modelDir, cfg.TTS.UseGPU)
+		localSt := tts.InspectAllLocalModelStatuses(v.modelDir, cfg.TTS.NeedsKokoroFP32())
 		v.mu.Lock()
 		if v.modelUpdateStatuses == nil {
 			v.modelUpdateStatuses = localSt
@@ -5919,6 +6020,9 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 			v.modelStatus.SetText(v.formatModelStatusText())
 		}
 		syncModelUpdateControls()
+		if syncKokoroRuntimeUI != nil {
+			syncKokoroRuntimeUI()
+		}
 	}
 	v.refreshPackLabels = refreshPackLabels
 
@@ -5931,7 +6035,7 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		runCheck := func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			statuses, err := tts.CheckModelUpdates(ctx, v.modelDir, cfg.TTS.UseGPU)
+			statuses, err := tts.CheckModelUpdates(ctx, v.modelDir, cfg.TTS.NeedsKokoroFP32())
 			applyResult := func() {
 				v.checkModelUpdatesBtn.Enable()
 				v.mu.Lock()
@@ -6022,11 +6126,13 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 			}
 		}
 
-		gpuCheck.SetChecked(cfg.TTS.UseGPU)
 		if enabledSet[tts.ModelKokoro] || enabledSet[tts.ModelKokoroIntl] {
-			gpuCheck.Enable()
+			kokoroModeSelect.Enable()
 		} else {
-			gpuCheck.Disable()
+			kokoroModeSelect.Disable()
+		}
+		if syncKokoroRuntimeUI != nil {
+			syncKokoroRuntimeUI()
 		}
 
 		th := cfg.TTS.NumThreads
@@ -6048,6 +6154,7 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 			v.prevModels = slices.Clone(cfg.TTS.EffectiveEnabledModels())
 			v.prevPreset = cfg.TTS.Preset
 			v.prevUseGPU = cfg.TTS.UseGPU
+			v.prevComputeMode = cfg.TTS.EffectiveKokoroComputeMode()
 		}
 		v.mu.Unlock()
 	}
@@ -6115,9 +6222,9 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 							syncingControls = false
 
 							if slices.Contains(selectedModels, tts.ModelKokoro) || slices.Contains(selectedModels, tts.ModelKokoroIntl) {
-								gpuCheck.Enable()
+								kokoroModeSelect.Enable()
 							} else {
-								gpuCheck.Disable()
+								kokoroModeSelect.Disable()
 							}
 
 							v.updateConfig(func(c *config.Config) {
@@ -6144,9 +6251,9 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 			}
 
 			if slices.Contains(selectedModels, tts.ModelKokoro) || slices.Contains(selectedModels, tts.ModelKokoroIntl) {
-				gpuCheck.Enable()
+				kokoroModeSelect.Enable()
 			} else {
-				gpuCheck.Disable()
+				kokoroModeSelect.Disable()
 			}
 
 			v.updateConfig(func(c *config.Config) {
@@ -6162,13 +6269,22 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		}
 
 		colorDot := NewModelColorBadge(famSpec.ID, "", false)
-		checkHeader := container.NewBorder(nil, nil, colorDot, badgeSlot, chk)
+		rightBadges := fyne.CanvasObject(badgeSlot)
+		if famSpec.ID == tts.ModelKokoro {
+			rightBadges = container.NewHBox(kokoroModeBadgeSlot, badgeSlot)
+		}
+		checkHeader := container.NewBorder(nil, nil, colorDot, rightBadges, chk)
 		bodyItems := []fyne.CanvasObject{
 			checkHeader,
 			indentLeft(22, container.NewThemeOverride(summaryLbl, sharedMutedTextTheme)),
 		}
 		if famSpec.ID == tts.ModelKokoro {
-			bodyItems = append(bodyItems, indentLeft(22, gpuCheck))
+			modeLbl := widget.NewLabel("Kokoro Speed & Memory:")
+			modeRow := container.NewBorder(nil, nil, modeLbl, nil, kokoroModeSelect)
+			bodyItems = append(bodyItems,
+				indentLeft(22, modeRow),
+				indentLeft(22, container.NewThemeOverride(gpuHintLbl, sharedSubtleTextTheme)),
+			)
 		}
 		modelPackRows.Add(NewRowCard(container.NewVBox(bodyItems...)))
 	}
@@ -6208,6 +6324,7 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 						c.TTS.Preset = pSpec.ID
 						c.TTS.EnabledModels = slices.Clone(pSpec.EnabledModels)
 						c.TTS.UseGPU = pSpec.UseGPU
+						c.TTS.KokoroComputeMode = tts.NormalizeComputeMode("", pSpec.UseGPU)
 						c.TTS.NumThreads = pSpec.NumThreads
 						c.TTS.MaxClauseWords = pSpec.MaxClauseWords
 						c.TTS.IdleUnloadMinutes = pSpec.IdleUnloadMinutes
@@ -6234,6 +6351,7 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 			c.TTS.Preset = pSpec.ID
 			c.TTS.EnabledModels = slices.Clone(pSpec.EnabledModels)
 			c.TTS.UseGPU = pSpec.UseGPU
+			c.TTS.KokoroComputeMode = tts.NormalizeComputeMode("", pSpec.UseGPU)
 			c.TTS.NumThreads = pSpec.NumThreads
 			c.TTS.MaxClauseWords = pSpec.MaxClauseWords
 			c.TTS.IdleUnloadMinutes = pSpec.IdleUnloadMinutes
@@ -6246,18 +6364,26 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		v.reloadTTSEngine(refreshPackLabels)
 	}
 
-	gpuCheck.OnChanged = func(checked bool) {
+	kokoroModeSelect.OnChanged = func(selected string) {
 		cfg := v.currentConfig()
-		if v.initializing || syncingControls || cfg.TTS.UseGPU == checked {
+		prevMode := cfg.TTS.EffectiveKokoroComputeMode()
+		mode := kokoroModeFromLabel(selected)
+		if v.initializing || syncingControls || prevMode == mode {
 			return
 		}
 		v.updateConfig(func(c *config.Config) {
 			c.TTS.Preset = tts.PresetCustom
-			c.TTS.UseGPU = checked
+			c.TTS.KokoroComputeMode = mode
+			c.TTS.UseGPU = mode == tts.ComputeModeGPU
 		})
 		markCustomPreset()
 		updateImpactUI()
-		v.reloadTTSEngine(refreshPackLabels)
+		v.reloadTTSEngine(func() {
+			refreshPackLabels()
+			if prevMode == tts.ComputeModeGPU && mode != tts.ComputeModeGPU {
+				v.setStatus("Switched Kokoro to CPU mode (restart TownCrier to fully release GPU driver memory).")
+			}
+		})
 	}
 
 	threadsSlider.OnChanged = func(val float64) {
@@ -6393,16 +6519,18 @@ func (v *SettingsView) missingModelFamilies(enabledModels []string, useGPU bool)
 	return missing
 }
 
-func (v *SettingsView) rollbackTTSConfig(prevModels []string, prevPreset string, prevUseGPU bool, threads, maxClause, idleMin int) {
+func (v *SettingsView) rollbackTTSConfig(prevModels []string, prevPreset string, prevUseGPU bool, prevComputeMode string, threads, maxClause, idleMin int) {
 	if len(prevModels) == 0 {
 		prevModels = []string{tts.ModelKokoro}
 	}
+	normPrevMode := tts.NormalizeComputeMode(prevComputeMode, prevUseGPU)
 	v.updateConfig(func(c *config.Config) {
 		c.TTS.EnabledModels = slices.Clone(prevModels)
 		if prevPreset != "" {
 			c.TTS.Preset = prevPreset
 		}
 		c.TTS.UseGPU = prevUseGPU
+		c.TTS.KokoroComputeMode = normPrevMode
 	})
 
 	fyne.Do(func() {
@@ -6417,7 +6545,7 @@ func (v *SettingsView) rollbackTTSConfig(prevModels []string, prevPreset string,
 		}
 	})
 
-	eng, err := tts.NewMultiEngine(v.modelDir, prevModels, threads, prevUseGPU, maxClause, idleMin)
+	eng, err := tts.NewMultiEngineWithComputeMode(v.modelDir, prevModels, threads, normPrevMode, maxClause, idleMin)
 	fyne.Do(func() {
 		v.mu.Lock()
 		if err == nil && eng != nil {
@@ -6425,6 +6553,7 @@ func (v *SettingsView) rollbackTTSConfig(prevModels []string, prevPreset string,
 			v.prevModels = slices.Clone(prevModels)
 			v.prevPreset = prevPreset
 			v.prevUseGPU = prevUseGPU
+			v.prevComputeMode = normPrevMode
 		}
 		v.mu.Unlock()
 		if v.session != nil && eng != nil {
@@ -6451,6 +6580,8 @@ func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
 	mySeq := v.reloadSeq
 	enabledModels := v.cfg.TTS.EffectiveEnabledModels()
 	useGPU := v.cfg.TTS.UseGPU
+	computeMode := v.cfg.TTS.EffectiveKokoroComputeMode()
+	needsFP32 := v.cfg.TTS.NeedsKokoroFP32()
 	threads := v.cfg.TTS.NumThreads
 	if threads <= 0 {
 		threads = 4
@@ -6464,9 +6595,10 @@ func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
 	prevModels := slices.Clone(v.prevModels)
 	prevPreset := v.prevPreset
 	prevUseGPU := v.prevUseGPU
+	prevComputeMode := v.prevComputeMode
 	v.mu.Unlock()
 
-	missing := v.missingModelFamilies(enabledModels, useGPU)
+	missing := v.missingModelFamilies(enabledModels, needsFP32)
 
 	cancelCtx, cancelFn := context.WithCancel(context.Background())
 
@@ -6512,7 +6644,7 @@ func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
 					if modal != nil {
 						modal.Dismiss()
 					}
-					v.rollbackTTSConfig(prevModels, prevPreset, prevUseGPU, threads, maxClause, idleMin)
+					v.rollbackTTSConfig(prevModels, prevPreset, prevUseGPU, prevComputeMode, threads, maxClause, idleMin)
 					return
 				}
 
@@ -6532,10 +6664,10 @@ func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
 				var dlErr error
 				if fam == tts.ModelKokoro || fam == tts.ModelKokoroIntl {
 					v.setStatus("Downloading Kokoro-82M model files...")
-					dlErr = tts.DownloadKokoroModelForModeWithContext(cancelCtx, v.modelDir, useGPU, onProg)
+					dlErr = tts.DownloadKokoroModelForModeWithContext(cancelCtx, v.modelDir, needsFP32, onProg)
 				} else {
 					v.setStatus(fmt.Sprintf("Downloading %s (~%d MB)...", spec.ShortName, spec.DownloadSizeMB))
-					dlErr = tts.DownloadModelFamilyWithContext(cancelCtx, v.modelDir, fam, useGPU, onProg)
+					dlErr = tts.DownloadModelFamilyWithContext(cancelCtx, v.modelDir, fam, needsFP32, onProg)
 				}
 
 				if dlErr != nil {
@@ -6552,7 +6684,7 @@ func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
 							}
 						})
 					}
-					v.rollbackTTSConfig(prevModels, prevPreset, prevUseGPU, threads, maxClause, idleMin)
+					v.rollbackTTSConfig(prevModels, prevPreset, prevUseGPU, prevComputeMode, threads, maxClause, idleMin)
 					return
 				}
 			}
@@ -6577,7 +6709,7 @@ func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
 			curCfg.GlobalChatRules.HashChatterVoices,
 			curCfg.GlobalChatRules.AutoBlendCount,
 		))
-		eng, err := tts.NewMultiEngine(v.modelDir, enabledModels, threads, useGPU, maxClause, idleMin)
+		eng, err := tts.NewMultiEngineWithComputeMode(v.modelDir, enabledModels, threads, computeMode, maxClause, idleMin)
 
 		fyne.Do(func() {
 			v.mu.Lock()
@@ -6593,6 +6725,7 @@ func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
 				v.prevModels = slices.Clone(enabledModels)
 				v.prevPreset = v.cfg.TTS.Preset
 				v.prevUseGPU = useGPU
+				v.prevComputeMode = computeMode
 			}
 			v.mu.Unlock()
 
@@ -6627,7 +6760,8 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 	v.reloadSeq++
 	mySeq := v.reloadSeq
 	enabledModels := v.cfg.TTS.EffectiveEnabledModels()
-	useGPU := v.cfg.TTS.UseGPU
+	computeMode := v.cfg.TTS.EffectiveKokoroComputeMode()
+	needsFP32 := v.cfg.TTS.NeedsKokoroFP32()
 	threads := v.cfg.TTS.NumThreads
 	if threads <= 0 {
 		threads = 4
@@ -6699,7 +6833,7 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 			}
 
 			v.setStatus(fmt.Sprintf("Updating %s (~%d MB)...", spec.ShortName, spec.DownloadSizeMB))
-			if dlErr := tts.ForceUpdateModelFamilyWithContext(cancelCtx, v.modelDir, fam, useGPU, onProg); dlErr != nil {
+			if dlErr := tts.ForceUpdateModelFamilyWithContext(cancelCtx, v.modelDir, fam, needsFP32, onProg); dlErr != nil {
 				if modal != nil {
 					modal.Dismiss()
 				}
@@ -6727,7 +6861,7 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 		}
 
 		v.mu.Lock()
-		v.modelUpdateStatuses = tts.InspectAllLocalModelStatuses(v.modelDir, useGPU)
+		v.modelUpdateStatuses = tts.InspectAllLocalModelStatuses(v.modelDir, needsFP32)
 		v.mu.Unlock()
 
 		var eng tts.Engine
@@ -6741,7 +6875,7 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 				curCfg.GlobalChatRules.HashChatterVoices,
 				curCfg.GlobalChatRules.AutoBlendCount,
 			))
-			eng, engErr = tts.NewMultiEngine(v.modelDir, enabledModels, threads, useGPU, maxClause, idleMin)
+			eng, engErr = tts.NewMultiEngineWithComputeMode(v.modelDir, enabledModels, threads, computeMode, maxClause, idleMin)
 		}
 
 		finishUI := func() {

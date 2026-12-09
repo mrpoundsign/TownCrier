@@ -365,13 +365,14 @@ func run() error {
 			defer logging.RecoverAndExit("tts-init")
 
 			ensureLocalModelDownloads := func(modelDir string, families []string) bool {
+				needsFP32 := cfg.TTS.NeedsKokoroFP32()
 				for _, fam := range families {
 					if fam == tts.ModelKokoro || fam == tts.ModelKokoroIntl {
-						if !tts.IsKokoroInstalledForMode(modelDir, cfg.TTS.UseGPU) {
+						if !tts.IsKokoroInstalledForMode(modelDir, needsFP32) {
 							log.Printf("Kokoro models missing in %s; starting download...", modelDir)
 							tracker.SetDownloadModel("Kokoro-82M")
 							tracker.SetStatus("Downloading Kokoro-82M neural TTS models...")
-							dlErr := tts.DownloadKokoroModelForMode(modelDir, cfg.TTS.UseGPU, tracker.SetDownloadProgress)
+							dlErr := tts.DownloadKokoroModelForMode(modelDir, needsFP32, tracker.SetDownloadProgress)
 							if dlErr != nil {
 								log.Printf("Error: failed to download Kokoro TTS models: %v", dlErr)
 								tracker.ShowFatalError(
@@ -388,12 +389,12 @@ func run() error {
 						continue
 					}
 
-					if !tts.IsModelFamilyInstalled(modelDir, fam, cfg.TTS.UseGPU) {
+					if !tts.IsModelFamilyInstalled(modelDir, fam, needsFP32) {
 						spec, _ := tts.ModelSpecByID(fam)
 						log.Printf("Model pack %q missing in %s; starting download...", fam, modelDir)
 						tracker.SetDownloadModel(spec.ShortName)
 						tracker.SetStatus("Downloading " + spec.ShortName + " neural TTS models...")
-						dlErr := tts.DownloadModelFamily(modelDir, fam, cfg.TTS.UseGPU, tracker.SetDownloadProgress)
+						dlErr := tts.DownloadModelFamily(modelDir, fam, needsFP32, tracker.SetDownloadProgress)
 						if dlErr != nil {
 							log.Printf("Error: failed to download %s TTS models: %v", fam, dlErr)
 							tracker.ShowFatalError(
@@ -428,7 +429,8 @@ func run() error {
 				if maxClause <= 0 {
 					maxClause = tts.DefaultMaxClauseWords
 				}
-				useGPU := cfg.TTS.UseGPU
+				computeMode := cfg.TTS.EffectiveKokoroComputeMode()
+				needsFP32 := cfg.TTS.NeedsKokoroFP32()
 				idleMin := cfg.TTS.IdleUnloadMinutes
 
 				var primaryLocal tts.Engine
@@ -437,7 +439,7 @@ func run() error {
 						return
 					}
 					tracker.SetStatus(fmt.Sprintf("Initializing local CPU TTS model(s) (%v)...", localTTSModels))
-					localEng, lErr := tts.NewMultiEngine(modelDir, localTTSModels, threads, useGPU, maxClause, idleMin)
+					localEng, lErr := tts.NewMultiEngineWithComputeMode(modelDir, localTTSModels, threads, computeMode, maxClause, idleMin)
 					if lErr != nil {
 						log.Printf("Error: failed to initialize primary local TTS engine (%v): %v", localTTSModels, lErr)
 						tracker.ShowFatalError(
@@ -486,7 +488,7 @@ func run() error {
 					LocalFactory: func() (tts.Engine, error) {
 						var installed []string
 						for _, fam := range remoteTTSModels {
-							if tts.IsModelFamilyInstalled(modelDir, fam, useGPU) {
+							if tts.IsModelFamilyInstalled(modelDir, fam, needsFP32) {
 								installed = append(installed, fam)
 							}
 						}
@@ -495,13 +497,13 @@ func run() error {
 								if spec.ID == tts.ModelKokoroIntl {
 									continue
 								}
-								if tts.IsModelFamilyInstalled(modelDir, spec.ID, useGPU) {
+								if tts.IsModelFamilyInstalled(modelDir, spec.ID, needsFP32) {
 									installed = append(installed, spec.ID)
 									break
 								}
 							}
 						}
-						return tts.NewMultiEngine(modelDir, installed, threads, useGPU, maxClause, idleMin)
+						return tts.NewMultiEngineWithComputeMode(modelDir, installed, threads, computeMode, maxClause, idleMin)
 					},
 				})
 				if fErr != nil {
@@ -555,8 +557,9 @@ func run() error {
 					cfg.GlobalChatRules.HashChatterVoices,
 					cfg.GlobalChatRules.AutoBlendCount,
 				))
-				log.Printf("Initializing MultiEngine (models=%v, threads=%d, gpu=%v)...", enabledModels, threads, cfg.TTS.UseGPU)
-				eng, engErr := tts.NewMultiEngine(modelDir, enabledModels, threads, cfg.TTS.UseGPU, maxClause, cfg.TTS.IdleUnloadMinutes)
+				computeMode := cfg.TTS.EffectiveKokoroComputeMode()
+				log.Printf("Initializing MultiEngine (models=%v, threads=%d, compute=%s)...", enabledModels, threads, computeMode)
+				eng, engErr := tts.NewMultiEngineWithComputeMode(modelDir, enabledModels, threads, computeMode, maxClause, cfg.TTS.IdleUnloadMinutes)
 				if engErr != nil {
 					log.Printf("Error: failed to initialize TTS engine: %v", engErr)
 					tracker.ShowFatalError(
