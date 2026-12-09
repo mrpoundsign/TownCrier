@@ -636,3 +636,133 @@ func TestBlendCap100EnforcedAndDisplacementOnRegeneration(t *testing.T) {
 		t.Fatalf("expected ActiveBlends to stay capped at 100 after displacement, got %d", info.ActiveBlends)
 	}
 }
+
+type trackingTranslateBackend struct {
+	mu         sync.Mutex
+	models     map[string]ModelState
+	ensured    []string
+	translated []string
+}
+
+func (m *trackingTranslateBackend) Translate(_ context.Context, req TranslateRequest) (TranslateResponse, error) {
+	m.mu.Lock()
+	m.translated = append(m.translated, req.Model)
+	m.mu.Unlock()
+	return TranslateResponse{
+		TranslatedText: "translated:" + req.Text,
+		SourceLang:     "es",
+		Provider:       "Ollama (" + req.Model + ")",
+	}, nil
+}
+
+func (m *trackingTranslateBackend) EnsureModel(_ context.Context, model string, _ ProgressCallback) (ModelState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ensured = append(m.ensured, model)
+	st := ModelState{Kind: ModelKindTranslate, ID: model, DisplayName: model, Status: ModelStatusReady, Loaded: true, Provider: "Ollama"}
+	m.models[model] = st
+	return st, nil
+}
+
+func (m *trackingTranslateBackend) InspectModels() []ModelState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]ModelState, 0, len(m.models))
+	for _, st := range m.models {
+		out = append(out, st)
+	}
+	return out
+}
+
+func (m *trackingTranslateBackend) CheckUpdates(_ context.Context) ([]ModelUpdateInfo, error) {
+	return nil, nil
+}
+
+func (m *trackingTranslateBackend) ApplyUpdates(_ context.Context, _ []string, _ ProgressCallback) error {
+	return nil
+}
+
+func (m *trackingTranslateBackend) Provider() string { return "Ollama" }
+func (m *trackingTranslateBackend) Close() error     { return nil }
+
+func TestServerTranslateModelOwnedByServer(t *testing.T) {
+	tr := &trackingTranslateBackend{
+		models: make(map[string]ModelState),
+	}
+
+	srv := NewServer(ServerConfig{
+		TranslateModel: "translategemma:4b",
+		Translate:      tr,
+	})
+	srv.Start(t.Context())
+	defer srv.Stop()
+
+	if got := srv.Info().TranslateModel; got != "translategemma:4b" {
+		t.Fatalf("expected Info.TranslateModel=translategemma:4b, got %q", got)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// EnsureModels with untrusted TranslateModels and EnsureTranslate=true only ensures server's model.
+	ensureBody, _ := json.Marshal(EnsureModelsRequest{
+		EnsureTranslate: true,
+		TranslateModels: []string{"untrusted-client-model:99b"},
+	})
+	resp, err := http.Post(ts.URL+"/v1/models/ensure", "application/json", bytes.NewReader(ensureBody))
+	if err != nil {
+		t.Fatalf("POST /v1/models/ensure: %v", err)
+	}
+	var ensureInfo InfoResponse
+	_ = json.NewDecoder(resp.Body).Decode(&ensureInfo)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 on ensure, got %d", resp.StatusCode)
+	}
+	if ensureInfo.TranslateModel != "translategemma:4b" {
+		t.Fatalf("expected ensure Info.TranslateModel=translategemma:4b, got %q", ensureInfo.TranslateModel)
+	}
+
+	// Wait briefly for async ensure job, then verify untrusted model was never queued/ensured.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.isModelReady(ModelKindTranslate, "translategemma:4b") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tr.mu.Lock()
+	ensuredCopy := append([]string(nil), tr.ensured...)
+	tr.mu.Unlock()
+	if len(ensuredCopy) != 1 || ensuredCopy[0] != "translategemma:4b" {
+		t.Fatalf("expected only server model translategemma:4b ensured, got %v", ensuredCopy)
+	}
+
+	// Translate with a client-supplied Model override must be ignored in favor of server's configured model.
+	trBody, _ := json.Marshal(TranslateRequest{
+		Text:       "Hola",
+		TargetLang: "en",
+		Model:      "untrusted-client-model:99b",
+	})
+	tResp, err := http.Post(ts.URL+"/v1/translate", "application/json", bytes.NewReader(trBody))
+	if err != nil {
+		t.Fatalf("POST /v1/translate: %v", err)
+	}
+	_ = tResp.Body.Close()
+	if tResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 on translate, got %d", tResp.StatusCode)
+	}
+
+	tr.mu.Lock()
+	translatedCopy := append([]string(nil), tr.translated...)
+	tr.mu.Unlock()
+	if len(translatedCopy) != 1 || translatedCopy[0] != "translategemma:4b" {
+		t.Fatalf("expected backend Translate invoked with translategemma:4b, got %v", translatedCopy)
+	}
+
+	// Default TranslateModel when ServerConfig.TranslateModel is omitted falls back to config.DefaultOllamaModel.
+	defSrv := NewServer(ServerConfig{Translate: tr})
+	if got := defSrv.Info().TranslateModel; got != config.DefaultOllamaModel {
+		t.Fatalf("expected default Info.TranslateModel=%q, got %q", config.DefaultOllamaModel, got)
+	}
+}

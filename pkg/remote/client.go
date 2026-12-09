@@ -589,6 +589,7 @@ func cloneEnsureRequest(in EnsureModelsRequest) EnsureModelsRequest {
 	return EnsureModelsRequest{
 		TTSModels:       slices.Clone(in.TTSModels),
 		STTModels:       slices.Clone(in.STTModels),
+		EnsureTranslate: in.EnsureTranslate,
 		TranslateModels: slices.Clone(in.TranslateModels),
 		CustomBlends:    slices.Clone(in.CustomBlends),
 	}

@@ -1380,15 +1380,10 @@ func (s *Session) buildTranslationChain(cfg *config.Config) []translate.Options 
 
 	var chain []translate.Options
 	if cfg.EffectiveRemoteTranslateEnabled() {
-		model := strings.TrimSpace(cfg.Remote.TranslateModel)
-		if model == "" {
-			model = config.DefaultOllamaModel
-		}
 		remoteOpt := translate.Options{
 			Provider:      translate.ProviderRemote,
 			TargetLang:    tCfg.TargetLang,
 			EndpointURL:   cfg.Remote.EndpointURL,
-			Model:         model,
 			APIKey:        s.RemoteAuthToken(),
 			IgnorePhrases: slices.Clone(tCfg.IgnorePhrases),
 		}
@@ -1548,11 +1543,7 @@ func (s *Session) BuildEnsureRemoteModelsRequest(cfg *config.Config) remote.Ensu
 		}
 	}
 	if cfg.EffectiveRemoteTranslateEnabled() {
-		m := strings.TrimSpace(cfg.Remote.TranslateModel)
-		if m == "" {
-			m = config.DefaultOllamaModel
-		}
-		req.TranslateModels = []string{m}
+		req.EnsureTranslate = true
 	}
 	return req
 }

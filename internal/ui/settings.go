@@ -462,7 +462,7 @@ type SettingsView struct {
 	remoteTTSPresetAllBtn                *widget.Button
 	remoteOffloadSTTCheck                *widget.Check
 	remoteOffloadTranslateCheck          *widget.Check
-	remoteTranslateModelEntry            *widget.Entry
+	remoteTranslateModelLbl              *widget.Label
 	remoteFallbackCheck                  *widget.Check
 	remoteServerStatusDot                *canvas.Image
 	remoteServerStatusLbl                *widget.Label
@@ -9006,7 +9006,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 			if host == "" {
 				host = "unconfigured"
 			}
-			model := firstNonEmpty(cur.Remote.TranslateModel, config.DefaultOllamaModel)
+			serverModel := ""
 			remSt := statuses[translate.ProviderRemote]
 			iconRes, badgeText, tipText := FormatTranslationNodeStatus(config.TranslationProviderEntry{
 				Provider: config.TranslationProviderRemote,
@@ -9017,16 +9017,19 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 			case remSt.InBackoff(now):
 				statusTone = badgeAmber
 			case v.session != nil && v.session.RemoteClient() != nil:
-				if conn, _, lastErr := v.session.RemoteClient().Status(); !conn {
+				if conn, info, lastErr := v.session.RemoteClient().Status(); !conn {
 					iconRes = resNodeBackoff
 					badgeText = "Offline"
 					statusTone = badgeAmber
 					tipText = fmt.Sprintf("Node: Remote Processing (%s) — Offline (%s)", host, firstNonEmpty(lastErr, "disconnected"))
+				} else {
+					serverModel = strings.TrimSpace(info.TranslateModel)
 				}
 			default:
 				badgeText = "Connecting..."
 				statusTone = badgeSky
 			}
+			model := firstNonEmpty(serverModel, "server-configured model")
 
 			remHoverIcon := &hoverIconWidget{
 				res:     iconRes,

@@ -725,6 +725,7 @@ func encodeWAV16(samples []float32, sampleRate int) []byte {
 type TranslateBackend struct {
 	mu               sync.Mutex
 	ollamaURL        string
+	defaultModel     string
 	logf             LogFunc
 	svc              *translate.Service
 	httpCli          *http.Client
@@ -743,6 +744,7 @@ func NewTranslateBackend(ollamaURL string, logf LogFunc) *TranslateBackend {
 	}
 	b := &TranslateBackend{
 		ollamaURL:        target,
+		defaultModel:     translate.DefaultOllamaModel,
 		logf:             logf,
 		svc:              translate.NewService(),
 		httpCli:          &http.Client{Timeout: 10 * time.Second},
@@ -897,12 +899,34 @@ func (b *TranslateBackend) waitForOllama(ctx context.Context, maxWait time.Durat
 	}
 }
 
+// SetDefaultModel sets the worker-configured fallback Ollama translation model.
+func (b *TranslateBackend) SetDefaultModel(model string) {
+	trimmed := strings.TrimSpace(model)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if trimmed == "" {
+		b.defaultModel = translate.DefaultOllamaModel
+		return
+	}
+	b.defaultModel = trimmed
+}
+
+func (b *TranslateBackend) effectiveModel(model string) string {
+	if trimmed := strings.TrimSpace(model); trimmed != "" {
+		return trimmed
+	}
+	b.mu.Lock()
+	def := strings.TrimSpace(b.defaultModel)
+	b.mu.Unlock()
+	if def != "" {
+		return def
+	}
+	return translate.DefaultOllamaModel
+}
+
 // WarmModel issues a zero-prompt generate call so Ollama preloads model weights into VRAM.
 func (b *TranslateBackend) WarmModel(ctx context.Context, model string) error {
-	m := strings.TrimSpace(model)
-	if m == "" {
-		m = translate.DefaultOllamaModel
-	}
+	m := b.effectiveModel(model)
 	warmCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	payload, _ := json.Marshal(map[string]any{
@@ -931,10 +955,7 @@ func (b *TranslateBackend) WarmModel(ctx context.Context, model string) error {
 
 // EnsureModel waits for Ollama readiness, pulls the model if absent, and warms VRAM.
 func (b *TranslateBackend) EnsureModel(ctx context.Context, model string, onProgress remote.ProgressCallback) (remote.ModelState, error) {
-	m := strings.TrimSpace(model)
-	if m == "" {
-		m = translate.DefaultOllamaModel
-	}
+	m := b.effectiveModel(model)
 	if err := b.waitForOllama(ctx, 20*time.Second); err != nil {
 		return remote.ModelState{}, err
 	}
@@ -1006,10 +1027,7 @@ func (b *TranslateBackend) ApplyUpdates(ctx context.Context, models []string, on
 
 // Translate translates text (to one or more target languages) via Ollama.
 func (b *TranslateBackend) Translate(ctx context.Context, req remote.TranslateRequest) (remote.TranslateResponse, error) {
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = translate.DefaultOllamaModel
-	}
+	model := b.effectiveModel(req.Model)
 	opts := translate.Options{
 		Provider:       translate.ProviderOllama,
 		EndpointURL:    b.ollamaURL,

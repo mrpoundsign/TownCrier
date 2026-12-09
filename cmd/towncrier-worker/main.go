@@ -31,6 +31,7 @@ func parseWorkerFlags(args []string) (worker.Config, error) {
 	maxClause := fs.Int("max-clause", cfg.MaxClauseWords, "Max clause words per streaming TTS chunk")
 	idleUnload := fs.Int("idle-unload", cfg.IdleUnloadMin, "Idle minutes before unloading local model sessions (0 = keep loaded)")
 	ollamaURL := fs.String("ollama-url", cfg.OllamaURL, "Ollama endpoint URL for remote translation")
+	translateModel := fs.String("translate-model", cfg.TranslateModel, "Ollama translation model served to clients (e.g. translategemma:4b)")
 	whisperURL := fs.String("whisper-url", cfg.WhisperURL, "Optional external whisper.cpp HTTP server URL")
 	updateCheckStr := fs.String("update-check-interval", cfg.UpdateCheckInterval, "Interval to check upstream model digests (e.g. 30m)")
 	updateIdleStr := fs.String("update-idle", cfg.UpdateIdleDuration, "Zero-client idle duration before applying automatic model updates (e.g. 1h)")
@@ -72,6 +73,8 @@ func parseWorkerFlags(args []string) (worker.Config, error) {
 			cfg.IdleUnloadMin = *idleUnload
 		case "ollama-url":
 			cfg.OllamaURL = *ollamaURL
+		case "translate-model":
+			cfg.TranslateModel = *translateModel
 		case "whisper-url":
 			cfg.WhisperURL = *whisperURL
 		case "update-check-interval":

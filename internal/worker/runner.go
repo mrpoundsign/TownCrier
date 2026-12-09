@@ -153,7 +153,9 @@ func (r *Runner) startLocked(ctx context.Context) error {
 	} else {
 		ttsBack = NewTTSBackend(cfg.ModelDir, cfg.Threads, cfg.UseGPU, cfg.MaxClauseWords, cfg.IdleUnloadMin, r.logf)
 		sttBack = NewSTTBackend(cfg.STTModelDir, cfg.Threads, cfg.UseGPU, cfg.WhisperURL)
-		trBack = NewTranslateBackend(cfg.OllamaURL, r.logf)
+		tb := NewTranslateBackend(cfg.OllamaURL, r.logf)
+		tb.SetDefaultModel(cfg.TranslateModel)
+		trBack = tb
 		ownsBackends = true
 	}
 
@@ -216,6 +218,7 @@ func (r *Runner) startLocked(ctx context.Context) error {
 		UpdateIdleDuration:  updateIdleDuration,
 		MaxCustomBlends:     maxCustomBlends,
 		BlendIdleDuration:   blendIdleDuration,
+		TranslateModel:      cfg.TranslateModel,
 		TTS:                 ttsBack,
 		STT:                 sttBack,
 		Translate:           trBack,
@@ -434,6 +437,9 @@ func (r *Runner) WarmOllama(ctx context.Context, model string) (string, error) {
 	}
 
 	target := strings.TrimSpace(model)
+	if target == "" {
+		target = strings.TrimSpace(cfg.TranslateModel)
+	}
 	if target == "" {
 		target = translate.DefaultOllamaModel
 	}

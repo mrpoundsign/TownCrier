@@ -212,6 +212,7 @@ func TestWorkerAppSaveConfigPersistsToTempPath(t *testing.T) {
 	wa.httpPortEntry.SetText("9770")
 	wa.discPortEntry.SetText("0")
 	wa.tokenEntry.SetText("tok-12345")
+	wa.translateModelEntry.SetText("translategemma:4b")
 	wa.loginChk.SetChecked(true)
 	wa.autoOllamaChk.SetChecked(true)
 
@@ -222,7 +223,7 @@ func TestWorkerAppSaveConfigPersistsToTempPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig failed: %v", err)
 	}
-	if loaded.Name != "lan-rig-01" || loaded.Listen != ":9770" || loaded.Token != "tok-12345" || !loaded.AutoStartOllama {
+	if loaded.Name != "lan-rig-01" || loaded.Listen != ":9770" || loaded.Token != "tok-12345" || loaded.TranslateModel != "translategemma:4b" || !loaded.AutoStartOllama {
 		t.Fatalf("saved config mismatch: %+v", loaded)
 	}
 	if !autostartCalled.Load() || !autostartWant.Load() {

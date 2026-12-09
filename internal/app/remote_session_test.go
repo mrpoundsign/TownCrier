@@ -75,8 +75,11 @@ func TestBuildEnsureRemoteModelsRequestAndTranslationChain(t *testing.T) {
 	if len(req.STTModels) != 1 || req.STTModels[0] != stt.ModelWhisperSmall {
 		t.Fatalf("unexpected STTModels: %v", req.STTModels)
 	}
-	if len(req.TranslateModels) != 1 || req.TranslateModels[0] != "gemma3:4b" {
-		t.Fatalf("unexpected TranslateModels: %v", req.TranslateModels)
+	if !req.EnsureTranslate {
+		t.Fatal("expected EnsureTranslate=true when remote translation is enabled")
+	}
+	if len(req.TranslateModels) != 0 {
+		t.Fatalf("expected client not to send client-chosen TranslateModels, got %v", req.TranslateModels)
 	}
 	if len(req.CustomBlends) != 1 || req.CustomBlends[0].ID != "kokoro_blend:host" {
 		t.Fatalf("expected only kokoro blend offloaded by default, got %v", req.CustomBlends)
@@ -92,10 +95,10 @@ func TestBuildEnsureRemoteModelsRequestAndTranslationChain(t *testing.T) {
 		t.Fatalf("expected [kokoro piper] offloaded, got %v", req2.TTSModels)
 	}
 
-	// With FallbackToLocal=true: remote is prepended before configured providers
+	// With FallbackToLocal=true: remote is prepended before configured providers, leaving Model empty for server ownership.
 	chain := s.buildTranslationChain(cfg)
-	if len(chain) < 2 || chain[0].Provider != translate.ProviderRemote || chain[0].Model != "gemma3:4b" || chain[0].APIKey != "my-secret-token" {
-		t.Fatalf("expected remote first with fallback chain, got %+v", chain)
+	if len(chain) < 2 || chain[0].Provider != translate.ProviderRemote || chain[0].Model != "" || chain[0].APIKey != "my-secret-token" {
+		t.Fatalf("expected remote first with fallback chain and empty Model, got %+v", chain)
 	}
 
 	// With FallbackToLocal=false: only remote provider is in chain

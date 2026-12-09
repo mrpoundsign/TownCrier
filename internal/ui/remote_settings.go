@@ -161,6 +161,7 @@ func (v *SettingsView) refreshSingleRemoteModeBannerLocked(subsystem string) {
 
 	var statusMsg string
 	isConnectedReady := false
+	serverTranslateModel := ""
 	if v.session != nil && v.session.RemoteClient() != nil {
 		cli := v.session.RemoteClient()
 		conn, info, _ := cli.Status()
@@ -170,11 +171,14 @@ func (v *SettingsView) refreshSingleRemoteModeBannerLocked(subsystem string) {
 		case !conn:
 			statusMsg = fmt.Sprintf("Remote server (%s) is offline (local fallback disabled).", host)
 		case info.State == remote.StateUpdating:
+			serverTranslateModel = strings.TrimSpace(info.TranslateModel)
 			statusMsg = fmt.Sprintf("Remote (%s): updating models — requests will wait until ready.", host)
 		case info.State == remote.StateLoading:
+			serverTranslateModel = strings.TrimSpace(info.TranslateModel)
 			statusMsg = fmt.Sprintf("Remote (%s): installing/loading requested models...", host)
 		default:
 			isConnectedReady = true
+			serverTranslateModel = strings.TrimSpace(info.TranslateModel)
 			statusMsg = fmt.Sprintf("Active: Remote (%s) — %s", host, firstNonEmpty(info.Provider, "Ready"))
 		}
 	} else {
@@ -188,7 +192,7 @@ func (v *SettingsView) refreshSingleRemoteModeBannerLocked(subsystem string) {
 		locNames := strings.Join(remoteTTSShortNames(localTTS), ", ")
 		bannerText = fmt.Sprintf("Hybrid Mode • %s | Remote: [%s] | Local: [%s]", statusMsg, remNames, locNames)
 	case subsystem == "translate":
-		model := firstNonEmpty(rc.TranslateModel, config.DefaultOllamaModel)
+		model := firstNonEmpty(serverTranslateModel, "server-configured model")
 		fallbackNote := "enabled providers below act as fallback"
 		if !rc.FallbackToLocal {
 			fallbackNote = "local fallback disabled"
@@ -416,14 +420,8 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 	})
 	v.remoteOffloadTranslateCheck.SetChecked(cfg.Remote.OffloadTranslate)
 
-	v.remoteTranslateModelEntry = widget.NewEntry()
-	v.remoteTranslateModelEntry.SetPlaceHolder(config.DefaultOllamaModel)
-	v.remoteTranslateModelEntry.SetText(firstNonEmpty(cfg.Remote.TranslateModel, config.DefaultOllamaModel))
-	v.remoteTranslateModelEntry.OnSubmitted = func(string) {
-		if !v.initializing {
-			v.applyRemoteConfig()
-		}
-	}
+	v.remoteTranslateModelLbl = widget.NewLabel("Managed by server (not connected)")
+	v.remoteTranslateModelLbl.Wrapping = fyne.TextWrapWord
 
 	v.remoteFallbackCheck = widget.NewCheck("Fallback to installed local models if server is offline", func(bool) {
 		if !v.initializing {
@@ -443,7 +441,7 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 			v.remoteTTSModelsBox,
 			v.remoteOffloadSTTCheck,
 			v.remoteOffloadTranslateCheck,
-			remoteFieldRow("Remote Translate Model:", v.remoteTranslateModelEntry),
+			remoteFieldRow("Remote Translate Model:", container.NewThemeOverride(v.remoteTranslateModelLbl, sharedMutedTextTheme)),
 			v.remoteFallbackCheck,
 			container.NewThemeOverride(offloadHint, sharedMutedTextTheme),
 		),
@@ -573,7 +571,6 @@ func (v *SettingsView) syncRemoteControlsFromConfig() {
 	v.refreshRemoteTTSCheckStates()
 	v.remoteOffloadSTTCheck.SetChecked(cfg.Remote.OffloadSTT)
 	v.remoteOffloadTranslateCheck.SetChecked(cfg.Remote.OffloadTranslate)
-	v.remoteTranslateModelEntry.SetText(firstNonEmpty(cfg.Remote.TranslateModel, config.DefaultOllamaModel))
 	v.remoteFallbackCheck.SetChecked(cfg.Remote.FallbackToLocal)
 	v.refreshRemoteStatusUI()
 	v.refreshRemoteModeBanners()
@@ -603,10 +600,6 @@ func (v *SettingsView) applyRemoteConfig() {
 	}
 	offloadSTT := v.remoteOffloadSTTCheck.Checked
 	offloadTranslate := v.remoteOffloadTranslateCheck.Checked
-	trModel := strings.TrimSpace(v.remoteTranslateModelEntry.Text)
-	if trModel == "" {
-		trModel = config.DefaultOllamaModel
-	}
 	fallback := v.remoteFallbackCheck.Checked
 
 	if v.session != nil {
@@ -626,7 +619,6 @@ func (v *SettingsView) applyRemoteConfig() {
 		c.Remote.TTSModels = selectedRemoteModels
 		c.Remote.OffloadSTT = offloadSTT
 		c.Remote.OffloadTranslate = offloadTranslate
-		c.Remote.TranslateModel = trModel
 		c.Remote.FallbackToLocal = fallback
 	})
 
@@ -948,6 +940,12 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 	}
 	if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
 		setStatusIndicator(v.remoteServerStatusDot, v.remoteServerStatusLbl, resStatusDotSlate, "Remote processing is disabled.")
+		if v.remoteTranslateModelLbl != nil {
+			const disabledModelTxt = "Managed by server (remote processing disabled)"
+			if v.remoteTranslateModelLbl.Text != disabledModelTxt {
+				v.remoteTranslateModelLbl.SetText(disabledModelTxt)
+			}
+		}
 		const idleMsg = "Automatic model updates run only after 1 hour with 0 connected clients."
 		if v.remoteIdleInfoLbl.Text != idleMsg {
 			v.remoteIdleInfoLbl.SetText(idleMsg)
@@ -968,6 +966,12 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 
 	if v.session == nil || v.session.RemoteClient() == nil {
 		setStatusIndicator(v.remoteServerStatusDot, v.remoteServerStatusLbl, resStatusDotAmber, "Connecting to "+rc.EndpointURL+"...")
+		if v.remoteTranslateModelLbl != nil {
+			const notConnTxt = "Managed by server (not connected)"
+			if v.remoteTranslateModelLbl.Text != notConnTxt {
+				v.remoteTranslateModelLbl.SetText(notConnTxt)
+			}
+		}
 		const connectingSig = "state:connecting"
 		if v.remoteModelsSig != connectingSig {
 			v.remoteModelsSig = connectingSig
@@ -979,6 +983,12 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 
 	conn, info, lastErr := v.session.RemoteClient().Status()
 	if !conn {
+		if v.remoteTranslateModelLbl != nil {
+			const notConnTxt = "Managed by server (not connected)"
+			if v.remoteTranslateModelLbl.Text != notConnTxt {
+				v.remoteTranslateModelLbl.SetText(notConnTxt)
+			}
+		}
 		fbText := "local fallback disabled"
 		dotRes := resStatusDotRed
 		if rc.FallbackToLocal {
@@ -1022,6 +1032,15 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 		"Connected • State: %s • Hardware: %s • Active Clients: %d",
 		info.State, gpuDesc, info.ActiveClients,
 	))
+	if v.remoteTranslateModelLbl != nil {
+		trTxt := "Managed by server (translation unavailable on worker)"
+		if m := strings.TrimSpace(info.TranslateModel); m != "" {
+			trTxt = m + " (managed by server)"
+		}
+		if v.remoteTranslateModelLbl.Text != trTxt {
+			v.remoteTranslateModelLbl.SetText(trTxt)
+		}
+	}
 
 	idleWindow := "1h"
 	if info.UpdateIdleSeconds > 0 {

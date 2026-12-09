@@ -114,6 +114,7 @@ type InfoResponse struct {
 	LoadedFamilies    []string              `json:"loaded_families,omitempty"`
 	Voices            []string              `json:"voices,omitempty"`
 	NumSpeakers       int                   `json:"num_speakers,omitempty"`
+	TranslateModel    string                `json:"translate_model,omitempty"`
 	Models            map[string]ModelState `json:"models,omitempty"`
 	ActiveClients     int                   `json:"active_clients"`
 	IdleSeconds       int64                 `json:"idle_seconds,omitempty"`
@@ -126,8 +127,11 @@ type InfoResponse struct {
 
 // EnsureModelsRequest lists the models and custom voice blends a connected client wants ready on the server.
 type EnsureModelsRequest struct {
-	TTSModels       []string                  `json:"tts_models,omitempty"`
-	STTModels       []string                  `json:"stt_models,omitempty"`
+	TTSModels []string `json:"tts_models,omitempty"`
+	STTModels []string `json:"stt_models,omitempty"`
+	// EnsureTranslate requests that the server ensure/warm its configured translation model.
+	EnsureTranslate bool `json:"ensure_translate,omitempty"`
+	// Legacy field ignored by server in favor of its configured TranslateModel; kept for wire backward-compatibility.
 	TranslateModels []string                  `json:"translate_models,omitempty"`
 	CustomBlends    []config.CustomVoiceBlend `json:"custom_blends,omitempty"`
 }
@@ -157,6 +161,7 @@ type TranslateRequest struct {
 	SourceLang     string   `json:"source_lang,omitempty"`
 	TargetLang     string   `json:"target_lang"`
 	TargetLangs    []string `json:"target_langs,omitempty"`
+	// Legacy field ignored by server in favor of its configured TranslateModel; kept for wire backward-compatibility.
 	Model          string   `json:"model,omitempty"`
 	ForceTranslate bool     `json:"force_translate,omitempty"`
 }

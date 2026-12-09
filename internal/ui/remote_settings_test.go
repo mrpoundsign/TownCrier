@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -134,5 +136,72 @@ func TestApplyDiscoveredWorkerSelectionClearsTokenOnHostChange(t *testing.T) {
 	}
 	if got := sess.RemoteConfig().EndpointURL; got != "http://192.168.86.188:8770" {
 		t.Fatalf("expected updated EndpointURL, got %q", got)
+	}
+}
+
+type stubUITranslateBackend struct{}
+
+func (s *stubUITranslateBackend) Translate(_ context.Context, req remote.TranslateRequest) (remote.TranslateResponse, error) {
+	return remote.TranslateResponse{TranslatedText: req.Text, Provider: "Ollama"}, nil
+}
+func (s *stubUITranslateBackend) EnsureModel(_ context.Context, model string, _ remote.ProgressCallback) (remote.ModelState, error) {
+	return remote.ModelState{Kind: remote.ModelKindTranslate, ID: model, Status: remote.ModelStatusReady, Loaded: true}, nil
+}
+func (s *stubUITranslateBackend) InspectModels() []remote.ModelState                       { return nil }
+func (s *stubUITranslateBackend) CheckUpdates(context.Context) ([]remote.ModelUpdateInfo, error) {
+	return nil, nil
+}
+func (s *stubUITranslateBackend) ApplyUpdates(context.Context, []string, remote.ProgressCallback) error {
+	return nil
+}
+func (s *stubUITranslateBackend) Provider() string { return "Ollama" }
+func (s *stubUITranslateBackend) Close() error     { return nil }
+
+func TestRemoteTranslateModelManagedByServerLabel(t *testing.T) {
+	srv := remote.NewServer(remote.ServerConfig{
+		TranslateModel: "translategemma:4b",
+		Translate:      &stubUITranslateBackend{},
+	})
+	srv.Start(t.Context())
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	cli, err := remote.NewClient(ts.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	appObj := test.NewTempApp(t)
+	w := appObj.NewWindow("RemoteTranslateModelTest")
+
+	cfg := config.DefaultConfig()
+	cfg.Remote.Enabled = false
+	cfg.Remote.EndpointURL = ts.URL
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
+
+	sv := NewSettingsView(w, cfg, nil, nil)
+	sv.SetSession(sess)
+	sv.Build()
+	t.Cleanup(sv.Close)
+
+	if sv.remoteTranslateModelLbl == nil || !strings.Contains(sv.remoteTranslateModelLbl.Text, "disabled") {
+		t.Fatalf("expected disabled label initially, got %v", sv.remoteTranslateModelLbl)
+	}
+
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.Remote.Enabled = true
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	sess.SetRemoteClient(cli)
+	sv.syncRemoteControlsFromConfig()
+
+	if !strings.Contains(sv.remoteTranslateModelLbl.Text, "translategemma:4b (managed by server)") {
+		t.Fatalf("expected server-managed translation model label, got %q", sv.remoteTranslateModelLbl.Text)
 	}
 }

@@ -34,6 +34,7 @@ type Config struct {
 	MaxClauseWords        int    `json:"max_clause_words"`
 	IdleUnloadMin         int    `json:"idle_unload_minutes"`
 	OllamaURL             string `json:"ollama_url"`
+	TranslateModel        string `json:"translate_model"`
 	WhisperURL            string `json:"whisper_url"`
 	UpdateCheckInterval   string `json:"update_check_interval"`
 	UpdateIdleDuration    string `json:"update_idle_duration"`
@@ -72,6 +73,7 @@ func DefaultConfig() Config {
 		MaxClauseWords:        tts.DefaultMaxClauseWords,
 		IdleUnloadMin:         0,
 		OllamaURL:             translate.DefaultOllamaURL,
+		TranslateModel:        translate.DefaultOllamaModel,
 		WhisperURL:            os.Getenv("TOWNCRIER_WHISPER_URL"),
 		UpdateCheckInterval:   "30m",
 		UpdateIdleDuration:    "1h",
@@ -113,6 +115,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return cfg, err
+	}
+	if strings.TrimSpace(cfg.TranslateModel) == "" {
+		cfg.TranslateModel = translate.DefaultOllamaModel
 	}
 	return cfg, nil
 }

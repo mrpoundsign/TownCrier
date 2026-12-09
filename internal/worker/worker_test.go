@@ -165,6 +165,7 @@ func TestConfigLoadSaveRoundTrip(t *testing.T) {
 	want.DiscoveryPort = 0
 	want.UseGPU = false
 	want.AutoStartOllama = true
+	want.TranslateModel = "translategemma:4b"
 	want.Token = "secret-token"
 	want.ModelDir = filepath.Join(dir, "models")
 	want.STTModelDir = filepath.Join(dir, "stt")
@@ -176,7 +177,7 @@ func TestConfigLoadSaveRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig failed: %v", err)
 	}
-	if got.Name != want.Name || got.Listen != want.Listen || got.UseGPU != want.UseGPU || !got.AutoStartOllama || got.Token != want.Token {
+	if got.Name != want.Name || got.Listen != want.Listen || got.UseGPU != want.UseGPU || !got.AutoStartOllama || got.TranslateModel != want.TranslateModel || got.Token != want.Token {
 		t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", got, want)
 	}
 }
@@ -199,6 +200,7 @@ func TestRunnerStartStopAndSnapshot(t *testing.T) {
 	cfg.ModelDir = filepath.Join(dir, "tts")
 	cfg.STTModelDir = filepath.Join(dir, "stt")
 	cfg.OllamaURL = ollamaSrv.URL
+	cfg.TranslateModel = "translategemma:4b"
 
 	ring := NewLogRing(50)
 	r := NewRunner(
@@ -231,6 +233,9 @@ func TestRunnerStartStopAndSnapshot(t *testing.T) {
 	}
 	if !snap.Ollama.Reachable || len(snap.Ollama.Models) != 1 || snap.Ollama.Models[0] != "qwen2.5:3b" {
 		t.Fatalf("unexpected Ollama telemetry in snapshot: %+v", snap.Ollama)
+	}
+	if snap.Info.TranslateModel != "translategemma:4b" {
+		t.Fatalf("expected Snapshot.Info.TranslateModel=translategemma:4b, got %q", snap.Info.TranslateModel)
 	}
 
 	// Verify live HTTP /v1/health endpoint responds.

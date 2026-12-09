@@ -90,6 +90,7 @@ type ServerConfig struct {
 	BlendIdleDuration   time.Duration // defaults to DefaultBlendIdleDuration (24h)
 	AutoInstallMissing  *bool         // defaults to true when nil
 	NowFunc             func() time.Time
+	TranslateModel      string // server-owned Ollama translation model (defaults to config.DefaultOllamaModel)
 	TTS                 TTSBackend
 	STT                 STTBackend
 	Translate           TranslateBackend
@@ -124,6 +125,7 @@ type Server struct {
 	blendIdleDuration   time.Duration
 	autoInstallMissing  bool
 	nowFunc             func() time.Time
+	translateModel      string
 
 	tts       TTSBackend
 	stt       STTBackend
@@ -179,6 +181,10 @@ func NewServer(cfg ServerConfig) *Server {
 	if cfg.AutoInstallMissing != nil {
 		autoInstall = *cfg.AutoInstallMissing
 	}
+	trModel := strings.TrimSpace(cfg.TranslateModel)
+	if trModel == "" {
+		trModel = config.DefaultOllamaModel
+	}
 
 	s := &Server{
 		version:             strings.TrimSpace(cfg.Version),
@@ -190,6 +196,7 @@ func NewServer(cfg ServerConfig) *Server {
 		blendIdleDuration:   blendIdle,
 		autoInstallMissing:  autoInstall,
 		nowFunc:             nowFn,
+		translateModel:      trModel,
 		tts:                 cfg.TTS,
 		stt:                 cfg.STT,
 		translate:           cfg.Translate,
@@ -263,7 +270,7 @@ func (s *Server) Start(ctx context.Context) {
 	s.mu.RLock()
 	reqCopy := cloneEnsureRequest(s.requested)
 	s.mu.RUnlock()
-	if len(reqCopy.TTSModels) > 0 || len(reqCopy.STTModels) > 0 || len(reqCopy.TranslateModels) > 0 || len(reqCopy.CustomBlends) > 0 {
+	if len(reqCopy.TTSModels) > 0 || len(reqCopy.STTModels) > 0 || reqCopy.EnsureTranslate || len(reqCopy.TranslateModels) > 0 || len(reqCopy.CustomBlends) > 0 {
 		s.enqueueEnsureModels(reqCopy)
 	}
 
@@ -303,6 +310,13 @@ func (s *Server) now() time.Time {
 		return s.nowFunc()
 	}
 	return time.Now()
+}
+
+func (s *Server) effectiveTranslateModel() string {
+	if m := strings.TrimSpace(s.translateModel); m != "" {
+		return m
+	}
+	return config.DefaultOllamaModel
 }
 
 func (s *Server) pruneClientsLocked(now time.Time) {
@@ -433,6 +447,7 @@ func (s *Server) Info() InfoResponse {
 		}
 	}
 	if s.translate != nil {
+		info.TranslateModel = s.effectiveTranslateModel()
 		if p := strings.TrimSpace(s.translate.Provider()); p != "" {
 			providers = append(providers, "Translate: "+p)
 		}
@@ -788,10 +803,7 @@ func (s *Server) handleTranslate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "text is required"})
 		return
 	}
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = config.DefaultOllamaModel
-	}
+	model := s.effectiveTranslateModel()
 	req.Model = model
 
 	if !s.isModelReady(ModelKindTranslate, model) {
@@ -1132,13 +1144,8 @@ func (s *Server) enqueueEnsureModels(req EnsureModelsRequest) {
 			}
 		}
 	}
-	if s.translate != nil {
-		for _, m := range req.TranslateModels {
-			norm := strings.TrimSpace(m)
-			if norm != "" {
-				jobs = append(jobs, modelInstallJob{kind: ModelKindTranslate, id: norm})
-			}
-		}
+	if s.translate != nil && (req.EnsureTranslate || len(req.TranslateModels) > 0) {
+		jobs = append(jobs, modelInstallJob{kind: ModelKindTranslate, id: s.effectiveTranslateModel()})
 	}
 
 	s.recordPersistedRequests(jobs)
@@ -1167,8 +1174,9 @@ func (s *Server) recordPersistedRequests(jobs []modelInstallJob) {
 				changed = true
 			}
 		case ModelKindTranslate:
-			if !slices.Contains(s.requested.TranslateModels, j.id) {
-				s.requested.TranslateModels = append(s.requested.TranslateModels, j.id)
+			if !s.requested.EnsureTranslate || len(s.requested.TranslateModels) > 0 {
+				s.requested.EnsureTranslate = true
+				s.requested.TranslateModels = nil
 				changed = true
 			}
 		}
@@ -1572,6 +1580,10 @@ func (s *Server) loadPersistedRequestedModels() {
 
 	s.mu.Lock()
 	s.requested = persisted.EnsureModelsRequest
+	if len(s.requested.TranslateModels) > 0 {
+		s.requested.EnsureTranslate = true
+		s.requested.TranslateModels = nil
+	}
 	for _, tb := range loaded {
 		s.blendsByID[tb.Blend.ID] = tb
 	}

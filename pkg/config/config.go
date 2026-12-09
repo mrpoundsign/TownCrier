@@ -90,9 +90,10 @@ type RemoteConfig struct {
 	OffloadTTS       bool     `json:"offload_tts"`
 	TTSModels        []string `json:"tts_models,omitempty"`
 	OffloadSTT       bool     `json:"offload_stt"`
-	OffloadTranslate bool     `json:"offload_translate"`
-	FallbackToLocal  bool     `json:"fallback_to_local"`
-	TranslateModel   string   `json:"translate_model,omitempty"`
+	OffloadTranslate bool   `json:"offload_translate"`
+	FallbackToLocal  bool   `json:"fallback_to_local"`
+	// Legacy field ignored by remote workers; kept for config JSON backward-compatibility.
+	TranslateModel   string `json:"translate_model,omitempty"`
 }
 
 // DefaultRemoteTTSModels lists the TTS model families offloaded to remote workers by default (GPU-accelerated Kokoro).

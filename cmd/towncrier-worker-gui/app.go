@@ -106,10 +106,11 @@ type WorkerApp struct {
 	useGPUChk       *widget.Check
 	threadsEntry    *widget.Entry
 	idleUnloadEntry *widget.Entry
-	ollamaDot       *canvas.Image
-	ollamaStatusLbl *widget.Label
-	ollamaURLEntry  *widget.Entry
-	autoOllamaChk   *widget.Check
+	ollamaDot           *canvas.Image
+	ollamaStatusLbl     *widget.Label
+	ollamaURLEntry      *widget.Entry
+	translateModelEntry *widget.Entry
+	autoOllamaChk       *widget.Check
 	warmOllamaBtn   *widget.Button
 
 	// Models & updates controls
@@ -440,6 +441,14 @@ func (wa *WorkerApp) buildUI(cfg worker.Config) fyne.CanvasObject {
 	wa.ollamaURLEntry.SetText(cfg.OllamaURL)
 	wa.ollamaURLEntry.SetPlaceHolder(translate.DefaultOllamaURL)
 
+	wa.translateModelEntry = widget.NewEntry()
+	trModelText := strings.TrimSpace(cfg.TranslateModel)
+	if trModelText == "" {
+		trModelText = translate.DefaultOllamaModel
+	}
+	wa.translateModelEntry.SetText(trModelText)
+	wa.translateModelEntry.SetPlaceHolder(translate.DefaultOllamaModel)
+
 	wa.autoOllamaChk = widget.NewCheck("Auto-start local Ollama if installed", nil)
 	wa.autoOllamaChk.SetChecked(cfg.AutoStartOllama)
 
@@ -463,6 +472,7 @@ func (wa *WorkerApp) buildUI(cfg worker.Config) fyne.CanvasObject {
 		widget.NewSeparator(),
 		container.NewHBox(fieldLabel("Ollama Translation"), layout.NewSpacer(), container.NewCenter(wa.ollamaDot), wa.ollamaStatusLbl),
 		formRow("Ollama URL", wa.ollamaURLEntry),
+		formRow("Translate Model", wa.translateModelEntry),
 		container.NewBorder(nil, nil, wa.autoOllamaChk, container.NewHBox(wa.warmOllamaBtn, ollamaDownloadLink), layout.NewSpacer()),
 	)
 	hwCard := sectionCard(
@@ -571,6 +581,11 @@ func (wa *WorkerApp) readFormConfig() worker.Config {
 		ollamaURL = translate.DefaultOllamaURL
 	}
 	cfg.OllamaURL = ollamaURL
+	trModel := strings.TrimSpace(wa.translateModelEntry.Text)
+	if trModel == "" {
+		trModel = translate.DefaultOllamaModel
+	}
+	cfg.TranslateModel = trModel
 	cfg.AutoStartOllama = wa.autoOllamaChk.Checked
 	return cfg
 }
@@ -712,7 +727,7 @@ func (wa *WorkerApp) warmOllamaAsync() {
 		defer wa.setBusy(false)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		msg, err := wa.runner.WarmOllama(ctx, translate.DefaultOllamaModel)
+		msg, err := wa.runner.WarmOllama(ctx, cfg.TranslateModel)
 		cancel()
 
 		if err != nil {

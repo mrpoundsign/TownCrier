@@ -21,9 +21,6 @@ func (s *Service) translateRemote(ctx context.Context, text string, opts Options
 	}
 
 	model := strings.TrimSpace(opts.Model)
-	if model == "" {
-		model = DefaultOllamaModel
-	}
 
 	reqBody, err := json.Marshal(remote.TranslateRequest{
 		Text:           text,
@@ -74,7 +71,14 @@ func (s *Service) translateRemote(ctx context.Context, text string, opts Options
 			// Model is downloading or loading on the server: wait until ctx deadline or ready.
 			select {
 			case <-ctx.Done():
-				return Result{}, fmt.Errorf("remote translate model %q busy (%s): %w", model, info.State, ctx.Err())
+				busyModel := strings.TrimSpace(info.TranslateModel)
+				if busyModel == "" {
+					busyModel = model
+				}
+				if busyModel == "" {
+					busyModel = "server-configured"
+				}
+				return Result{}, fmt.Errorf("remote translate model %q busy (%s): %w", busyModel, info.State, ctx.Err())
 			case <-time.After(750 * time.Millisecond):
 				continue
 			}
