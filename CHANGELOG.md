@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Sub-Action Duplicate, Copy & Paste (`pkg/config`, `internal/ui`)**:
+  - Added **Duplicate**, **Copy Step** / **Copy Comment**, and **Paste Step After** actions alongside **Edit…** and **Delete** in a compact `⋯` overflow menu and right-click context menu on every sub-action row and grouped comment card (removing the redundant inline Edit icon to keep rows slim), plus **Paste Step** in action headers and **Paste** on `If / Else` `Then` and `Else` branch headers.
+  - Serializes copied steps as deep-cloned `towncrier.subactions.v1` JSON to the OS clipboard (with an in-memory fallback) for cross-action and external sharing, assigns monotonic unique IDs to all cloned nodes, enforces the maximum `If / Else` nesting depth guard on paste, clones `run_csharp_script` definitions with new `script_id`s while preserving shared `run_csharp_method` script references (and bundling C# scripts in clipboard JSON for cross-config paste).
 - **Plugin API `v1.4.0`, `min_towncrier_version`, `eventlog.v1` Query RPCs, `exports.v1`, Native `SaveFileOp`, `stream_offline` Dispatch & Chat Word Cloud WASM Plugin (`proto/plugin/v1`, `pkg/pluginsdk`, `internal/pluginhost`, `internal/ui`, `examples/plugins/wordcloud`)**:
   - Bumped Plugin Host API to `v1.4.0` (`HostAPIMinor = 4`) and added backward-compatible `min_towncrier_version` / `min_version` SemVer enforcement in `Manifest` (`proto/plugin/v1/manifest.proto`) and native `plugin.json` (`internal/pluginhost/version.go`, `native_provider.go`, `manager.go`).
   - Added read-only `QueryEventLogs` (with `emote_spans` + `has_more`/`next_offset` pagination), `ListSessions`, and `GetChatFilterConfig` (exposing TownCrier's configured bot command prefixes, triggers, custom bots, and broadcaster accounts) host RPCs gated by `read_events` permission (`proto/plugin/v1/eventlog.proto`, `pkg/pluginsdk`, `internal/pluginhost`, `internal/app`).

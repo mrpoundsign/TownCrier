@@ -139,6 +139,7 @@ type BotTabView struct {
 	pluginStatusUnsub func()
 	initializing      bool
 	confirmActionFn   func(title, message, confirmLabel string, onConfirm func())
+	copiedSubActions  *subActionClipboardPayload
 
 	actionsDragLayer    *fyne.Container
 	actionsDragLine     *canvas.Rectangle
@@ -218,8 +219,10 @@ func (v *BotTabView) updateBotConfig(fn func(b *config.BotAutomationConfig)) err
 	return err
 }
 
+var botItemIDSeq atomic.Uint64
+
 func newBotItemID(prefix string) string {
-	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+	return fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixNano(), botItemIDSeq.Add(1))
 }
 
 // Build constructs the complete Bot Automation workspace.
@@ -1551,7 +1554,7 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 	split := container.NewHSplit(v.actionsSidebarScroll, container.NewStack(v.actionsDetailScroll, v.actionsDragLayer))
 	split.SetOffset(0.30)
 
-	actionsTip := NewCalloutBanner("Tip: Pick a category & action on the left to view, reorder, or test-run its sub-action steps.", badgeSky)
+	actionsTip := NewCalloutBanner("Tip: Pick a category & action on the left to view, reorder, duplicate/copy/paste (row menu or right-click), or test-run its sub-action steps.", badgeSky)
 	v.actionsBody = container.NewBorder(
 		newPaddingBox(0, 0, 0, 4, v.actionsSummaryBox),
 		newPaddingBox(0, 4, 0, 0, actionsTip),
@@ -1618,6 +1621,9 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	addSubBtn := widget.NewButtonWithIcon("Add Step", theme.ContentAddIcon(), func() {
 		v.openSubActionDialog(actIdx, -1)
 	})
+	pasteSubBtn := widget.NewButtonWithIcon("Paste Step", theme.ContentPasteIcon(), func() {
+		v.pasteSubActionsAt(actIdx, a.ID, nil, -1)
+	})
 	editActBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 		v.openActionDialog(actIdx)
 	})
@@ -1656,7 +1662,7 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 
 	subRows := make([]fyne.CanvasObject, 0, len(a.SubActions)*2+1)
 	if len(a.SubActions) == 0 {
-		subRows = append(subRows, widget.NewLabel("  (no sub-actions — click Add Step)"))
+		subRows = append(subRows, widget.NewLabel("  (no sub-actions — click Add Step or Paste Step)"))
 	} else {
 		dragCtrl := newSubActionDragController(v, actIdx, a.ID, a)
 		subRows = append(subRows, v.renderSubActionRows(b, actIdx, a.ID, a, nil, a.SubActions, 0, dragCtrl)...)
@@ -1683,6 +1689,7 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 		enabledChk,
 		newPaddingBox(4, 0, 0, 0, container.NewThemeOverride(testBtn, sharedSkyButtonTheme)),
 		addSubBtn,
+		pasteSubBtn,
 		editActBtn,
 		newPaddingBox(4, 0, 0, 0, delActBtn),
 	)

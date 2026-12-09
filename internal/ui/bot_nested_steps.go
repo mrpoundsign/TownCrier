@@ -1265,12 +1265,11 @@ func (v *BotTabView) buildCommentBlockCard(
 		downBtn.Disable()
 	}
 
-	editBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+	editBlock := func() {
 		v.openCommentBlockEditorDialog(actIdx, actionID, curPath, startIdx, endIdx)
-	})
-	editBtn.Importance = widget.MediumImportance
+	}
 
-	delBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
+	delBlock := func() {
 		v.confirmDestructiveAction("Delete Comment", "Delete this comment?", "Delete", func() {
 			deleted := false
 			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
@@ -1297,14 +1296,45 @@ func (v *BotTabView) buildCommentBlockCard(
 				v.reportStatus("Deleted comment.")
 			}
 		})
-	})
+	}
+	delBtn := widget.NewButtonWithIcon("", resIconTrashMuted, delBlock)
 	delBtn.Importance = widget.LowImportance
 
+	blockCopy := config.CloneSubActions(blockSteps)
+	menuOpts := subActionRowMenuOpts{
+		isCommentBlock: true,
+		onDuplicate: func() {
+			v.duplicateSubActionRange(actIdx, actionID, curPath, firstID, startIdx, blockCount, true)
+		},
+		onCopy: func() {
+			v.copySubActionsToClipboard(blockCopy)
+		},
+		onPasteAfter: func() {
+			v.pasteSubActionsAfter(actIdx, actionID, curPath, firstID, startIdx, blockCount, true)
+		},
+		onEdit:   editBlock,
+		onDelete: delBlock,
+	}
+	var moreBtn *widget.Button
+	moreBtn = widget.NewButtonWithIcon("", theme.MoreHorizontalIcon(), func() {
+		if appInst := fyne.CurrentApp(); appInst != nil && appInst.Driver() != nil {
+			pos := appInst.Driver().AbsolutePositionForObject(moreBtn).Add(fyne.NewPos(0, moreBtn.Size().Height))
+			v.showSubActionRowMenuAt(pos, menuOpts)
+		}
+	})
+	moreBtn.Importance = widget.LowImportance
+
 	leadWithBar := container.NewHBox(container.NewVBox(toggleBtn), newPaddingBox(2, 2, 4, 2, bar))
-	rightBtns := container.NewVBox(container.NewHBox(upBtn, downBtn, editBtn, newPaddingBox(8, 0, 0, 0, delBtn)))
+	rightBtns := container.NewVBox(container.NewHBox(upBtn, downBtn, moreBtn, newPaddingBox(8, 0, 0, 0, delBtn)))
 	styledLbl := container.NewThemeOverride(lbl, sharedCompactSubtleTextTheme)
 	inner := container.NewBorder(nil, nil, leadWithBar, newPaddingBox(8, 0, 0, 0, rightBtns), styledLbl)
-	return container.NewStack(bg, newPaddingBox(4, 2, 6, 2, inner))
+	card := container.NewStack(bg, newPaddingBox(4, 2, 6, 2, inner))
+	return container.NewStack(
+		newSubActionContextWrapper(nil, func(pos fyne.Position) {
+			v.showSubActionRowMenuAt(pos, menuOpts)
+		}),
+		card,
+	)
 }
 
 func (v *BotTabView) openCommentBlockEditorDialog(
@@ -1563,19 +1593,15 @@ func (v *BotTabView) renderSingleSubActionRow(
 		moveBtn.Importance = widget.LowImportance
 	}
 
-	var editStepBtn *widget.Button
-	if isCSharpSidecarStep(step) {
-		editStepBtn = widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+	editStep := func() {
+		if isCSharpSidecarStep(step) {
 			v.openCSharpStepEditorDialog(actIdx, actionID, curPath, stepIdx)
-		})
-	} else {
-		editStepBtn = widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+		} else {
 			v.openSubActionDialogAt(actIdx, curPath, stepIdx)
-		})
+		}
 	}
-	editStepBtn.Importance = widget.MediumImportance
 
-	delStepBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
+	delStep := func() {
 		summary := truncateConfirmPreview(v.summarizeSubAction(v.currentConfig().Bot, step), 120)
 		msg := fmt.Sprintf("Delete step %d (%s)?", stepIdx+1, summary)
 		if childCount := countNestedChildSteps(step); childCount > 0 {
@@ -1603,8 +1629,33 @@ func (v *BotTabView) renderSingleSubActionRow(
 				v.reportStatus("Deleted step.")
 			}
 		})
-	})
+	}
+	delStepBtn := widget.NewButtonWithIcon("", resIconTrashMuted, delStep)
 	delStepBtn.Importance = widget.LowImportance
+
+	stepSnap := config.CloneSubAction(step)
+	menuOpts := subActionRowMenuOpts{
+		isCommentBlock: isPlainCommentStep(step),
+		onDuplicate: func() {
+			v.duplicateSubActionRange(actIdx, actionID, curPath, step.ID, stepIdx, 1, false)
+		},
+		onCopy: func() {
+			v.copySubActionsToClipboard([]config.BotSubActionDef{stepSnap})
+		},
+		onPasteAfter: func() {
+			v.pasteSubActionsAfter(actIdx, actionID, curPath, step.ID, stepIdx, 1, false)
+		},
+		onEdit:   editStep,
+		onDelete: delStep,
+	}
+	var moreStepBtn *widget.Button
+	moreStepBtn = widget.NewButtonWithIcon("", theme.MoreHorizontalIcon(), func() {
+		if appInst := fyne.CurrentApp(); appInst != nil && appInst.Driver() != nil {
+			pos := appInst.Driver().AbsolutePositionForObject(moreStepBtn).Add(fyne.NewPos(0, moreStepBtn.Size().Height))
+			v.showSubActionRowMenuAt(pos, menuOpts)
+		}
+	})
+	moreStepBtn.Importance = widget.LowImportance
 
 	numLabel := stepIdx + 1
 	if displayNum > 0 {
@@ -1642,14 +1693,23 @@ func (v *BotTabView) renderSingleSubActionRow(
 			addThenBtn := widget.NewButtonWithIcon("Step", theme.ContentAddIcon(), func() {
 				v.openSubActionDialogAt(actIdx, thenPath, -1)
 			})
+			pasteThenBtn := widget.NewButtonWithIcon("Paste", theme.ContentPasteIcon(), func() {
+				v.pasteSubActionsAt(actIdx, actionID, thenPath, -1)
+			})
+			pasteThenBtn.Importance = widget.LowImportance
 			addElseBtn := widget.NewButtonWithIcon("Step", theme.ContentAddIcon(), func() {
 				v.openSubActionDialogAt(actIdx, elsePath, -1)
 			})
+			pasteElseBtn := widget.NewButtonWithIcon("Paste", theme.ContentPasteIcon(), func() {
+				v.pasteSubActionsAt(actIdx, actionID, elsePath, -1)
+			})
+			pasteElseBtn.Importance = widget.LowImportance
 
 			thenHdr := container.NewHBox(
 				NewBadgePill("Then", badgeEmerald),
 				container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ThenSubActions))), sharedSubtleTextTheme),
 				layout.NewSpacer(),
+				pasteThenBtn,
 				addThenBtn,
 			)
 			branchObjs := []fyne.CanvasObject{thenHdr}
@@ -1668,6 +1728,7 @@ func (v *BotTabView) renderSingleSubActionRow(
 				NewBadgePill("Else", badgeAmber),
 				container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ElseSubActions))), sharedSubtleTextTheme),
 				layout.NewSpacer(),
+				pasteElseBtn,
 				addElseBtn,
 			)
 			branchObjs = append(branchObjs,
@@ -1692,7 +1753,7 @@ func (v *BotTabView) renderSingleSubActionRow(
 	if moveBtn != nil {
 		btnItems = append(btnItems, moveBtn)
 	}
-	btnItems = append(btnItems, editStepBtn, newPaddingBox(8, 0, 0, 0, delStepBtn))
+	btnItems = append(btnItems, moreStepBtn, newPaddingBox(8, 0, 0, 0, delStepBtn))
 	stepBtns := container.NewVBox(container.NewHBox(btnItems...))
 	var stepRow fyne.CanvasObject
 	if isPlainCommentStep(step) {
@@ -1700,8 +1761,14 @@ func (v *BotTabView) renderSingleSubActionRow(
 	} else {
 		stepRow = container.NewBorder(nil, nil, leftLead, newPaddingBox(8, 0, 0, 0, stepBtns), lbl)
 	}
-	dragCtrl.registerRow(curPath, stepIdx, branchLabel, stepRow, expandedChildren)
-	return stepRow, expandedChildren
+	wrappedRow := container.NewStack(
+		newSubActionContextWrapper(nil, func(pos fyne.Position) {
+			v.showSubActionRowMenuAt(pos, menuOpts)
+		}),
+		stepRow,
+	)
+	dragCtrl.registerRow(curPath, stepIdx, branchLabel, wrappedRow, expandedChildren)
+	return wrappedRow, expandedChildren
 }
 
 func isPlainCommentStep(step config.BotSubActionDef) bool {
