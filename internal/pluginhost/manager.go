@@ -336,6 +336,11 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
 		ent.setError(apiErr)
 		return ent
 	}
+	if apiErr := CheckMinTownCrierVersion(manifest.GetMinTowncrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
+		_ = be.Close()
+		ent.setError(apiErr)
+		return ent
+	}
 
 	if isPluginDisabled(cfg, ent.uuid) {
 		_ = be.Close()
@@ -391,6 +396,10 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) *pluginEn
 		})
 		return ent
 	}
+	if apiErr := CheckMinTownCrierVersion(desc.EffectiveMinTownCrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
+		ent.setError(apiErr)
+		return ent
+	}
 
 	if isPluginDisabled(cfg, ent.uuid) {
 		ent.state = StatusDisabled
@@ -439,6 +448,11 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) *pluginEn
 				Message: err.Error(),
 			}
 		}
+		ent.setError(apiErr)
+		return ent
+	}
+	if apiErr := CheckMinTownCrierVersion(manifest.GetMinTowncrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
+		_ = be.Close()
 		ent.setError(apiErr)
 		return ent
 	}
@@ -1526,9 +1540,128 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		}
 		return &pluginv1.HostCallResponse{Ok: true}
 
+	case *pluginv1.PluginEnvelope_QueryEventLogs:
+		if !perms.GetReadEvents() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare read_events permission")
+		}
+		if pay.QueryEventLogs == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing query_event_logs payload")
+		}
+		if m.opts.Callbacks.OnQueryEventLogs == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "query_event_logs callback unavailable")
+		}
+		req := proto.Clone(pay.QueryEventLogs).(*pluginv1.QueryEventLogsRequest)
+		if req.Limit == 0 {
+			req.Limit = 1000
+		} else if req.Limit > 10000 {
+			req.Limit = 10000
+		}
+		resp, err := m.opts.Callbacks.OnQueryEventLogs(ctx, uuid, req)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_QueryEventLogs{QueryEventLogs: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_ListSessions:
+		if !perms.GetReadEvents() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare read_events permission")
+		}
+		if pay.ListSessions == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing list_sessions payload")
+		}
+		if m.opts.Callbacks.OnListSessions == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "list_sessions callback unavailable")
+		}
+		req := proto.Clone(pay.ListSessions).(*pluginv1.ListSessionsRequest)
+		if req.Limit == 0 {
+			req.Limit = 50
+		} else if req.Limit > 500 {
+			req.Limit = 500
+		}
+		resp, err := m.opts.Callbacks.OnListSessions(ctx, uuid, req)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_ListSessions{ListSessions: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_SaveExportFile:
+		if !slices.Contains(manifest.GetRequiredCapabilities(), "exports.v1") {
+			return &pluginv1.HostCallResponse{
+				Ok: false,
+				Error: &pluginv1.APIError{
+					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+					Message:           "plugin does not declare exports.v1 required capability",
+					MissingCapability: "exports.v1",
+				},
+			}
+		}
+		if pay.SaveExportFile == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing save_export_file payload")
+		}
+		const maxExportBytes = 16 * 1024 * 1024
+		data := pay.SaveExportFile.GetData()
+		if len(data) == 0 || len(data) > maxExportBytes {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "export file data must be 1 byte to 16 MiB")
+		}
+		baseDir := strings.TrimSpace(m.opts.BaseDir)
+		if baseDir == "" {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "plugin exports directory unavailable")
+		}
+		safeUUID := sanitizeExportSegment(uuid, "plugin")
+		safeName := sanitizeExportSegment(filepath.Base(strings.ReplaceAll(pay.SaveExportFile.GetFilename(), "\\", "/")), "export.bin")
+		exportDir := filepath.Join(baseDir, "exports", safeUUID)
+		if err := os.MkdirAll(exportDir, 0o755); err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		fullPath := filepath.Join(exportDir, safeName)
+		if err := os.WriteFile(fullPath, data, 0o600); err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok: true,
+			Result: &pluginv1.HostCallResponse_SaveExportFile{
+				SaveExportFile: &pluginv1.SaveExportFileResponse{SavedPath: fullPath},
+			},
+		}
+
+	case *pluginv1.PluginEnvelope_GetChatFilterConfig:
+		if !perms.GetReadEvents() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare read_events permission")
+		}
+		if m.opts.Callbacks.OnGetChatFilterConfig == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "get_chat_filter_config callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnGetChatFilterConfig(ctx, uuid)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_ChatFilterConfig{ChatFilterConfig: resp},
+		}
+
 	default:
 		return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_UNSUPPORTED_CAPABILITY, fmt.Sprintf("unsupported host call %T in API v%s", pEnv.Payload, HostVersionString()))
 	}
+}
+
+func sanitizeExportSegment(s, fallback string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(s))
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return fallback
+	}
+	return cleaned
 }
 
 func hostErrResp(code pluginv1.ErrorCode, msg string) *pluginv1.HostCallResponse {

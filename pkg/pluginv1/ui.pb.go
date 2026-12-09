@@ -2966,6 +2966,66 @@ func (x *ShowDialogOp) GetCancelLabel() string {
 	return ""
 }
 
+type SaveFileOp struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	DefaultFilename string                 `protobuf:"bytes,1,opt,name=default_filename,json=defaultFilename,proto3" json:"default_filename,omitempty"`
+	Data            []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	MimeType        string                 `protobuf:"bytes,3,opt,name=mime_type,json=mimeType,proto3" json:"mime_type,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *SaveFileOp) Reset() {
+	*x = SaveFileOp{}
+	mi := &file_plugin_v1_ui_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SaveFileOp) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SaveFileOp) ProtoMessage() {}
+
+func (x *SaveFileOp) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_ui_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SaveFileOp.ProtoReflect.Descriptor instead.
+func (*SaveFileOp) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_ui_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *SaveFileOp) GetDefaultFilename() string {
+	if x != nil {
+		return x.DefaultFilename
+	}
+	return ""
+}
+
+func (x *SaveFileOp) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *SaveFileOp) GetMimeType() string {
+	if x != nil {
+		return x.MimeType
+	}
+	return ""
+}
+
 type UIPatchOp struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Op:
@@ -2976,6 +3036,7 @@ type UIPatchOp struct {
 	//	*UIPatchOp_RemoveChild
 	//	*UIPatchOp_ShowToast
 	//	*UIPatchOp_ShowDialog
+	//	*UIPatchOp_SaveFile
 	Op            isUIPatchOp_Op `protobuf_oneof:"op"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2983,7 +3044,7 @@ type UIPatchOp struct {
 
 func (x *UIPatchOp) Reset() {
 	*x = UIPatchOp{}
-	mi := &file_plugin_v1_ui_proto_msgTypes[35]
+	mi := &file_plugin_v1_ui_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2995,7 +3056,7 @@ func (x *UIPatchOp) String() string {
 func (*UIPatchOp) ProtoMessage() {}
 
 func (x *UIPatchOp) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_ui_proto_msgTypes[35]
+	mi := &file_plugin_v1_ui_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3008,7 +3069,7 @@ func (x *UIPatchOp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UIPatchOp.ProtoReflect.Descriptor instead.
 func (*UIPatchOp) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_ui_proto_rawDescGZIP(), []int{35}
+	return file_plugin_v1_ui_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *UIPatchOp) GetOp() isUIPatchOp_Op {
@@ -3072,6 +3133,15 @@ func (x *UIPatchOp) GetShowDialog() *ShowDialogOp {
 	return nil
 }
 
+func (x *UIPatchOp) GetSaveFile() *SaveFileOp {
+	if x != nil {
+		if x, ok := x.Op.(*UIPatchOp_SaveFile); ok {
+			return x.SaveFile
+		}
+	}
+	return nil
+}
+
 type isUIPatchOp_Op interface {
 	isUIPatchOp_Op()
 }
@@ -3100,6 +3170,10 @@ type UIPatchOp_ShowDialog struct {
 	ShowDialog *ShowDialogOp `protobuf:"bytes,6,opt,name=show_dialog,json=showDialog,proto3,oneof"`
 }
 
+type UIPatchOp_SaveFile struct {
+	SaveFile *SaveFileOp `protobuf:"bytes,7,opt,name=save_file,json=saveFile,proto3,oneof"`
+}
+
 func (*UIPatchOp_SetProps) isUIPatchOp_Op() {}
 
 func (*UIPatchOp_ReplaceSubtree) isUIPatchOp_Op() {}
@@ -3111,6 +3185,8 @@ func (*UIPatchOp_RemoveChild) isUIPatchOp_Op() {}
 func (*UIPatchOp_ShowToast) isUIPatchOp_Op() {}
 
 func (*UIPatchOp_ShowDialog) isUIPatchOp_Op() {}
+
+func (*UIPatchOp_SaveFile) isUIPatchOp_Op() {}
 
 type UIPatchBatch struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -3124,7 +3200,7 @@ type UIPatchBatch struct {
 
 func (x *UIPatchBatch) Reset() {
 	*x = UIPatchBatch{}
-	mi := &file_plugin_v1_ui_proto_msgTypes[36]
+	mi := &file_plugin_v1_ui_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3136,7 +3212,7 @@ func (x *UIPatchBatch) String() string {
 func (*UIPatchBatch) ProtoMessage() {}
 
 func (x *UIPatchBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_ui_proto_msgTypes[36]
+	mi := &file_plugin_v1_ui_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3149,7 +3225,7 @@ func (x *UIPatchBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UIPatchBatch.ProtoReflect.Descriptor instead.
 func (*UIPatchBatch) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_ui_proto_rawDescGZIP(), []int{36}
+	return file_plugin_v1_ui_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *UIPatchBatch) GetViewId() string {
@@ -3194,7 +3270,7 @@ type UIEvent struct {
 
 func (x *UIEvent) Reset() {
 	*x = UIEvent{}
-	mi := &file_plugin_v1_ui_proto_msgTypes[37]
+	mi := &file_plugin_v1_ui_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3206,7 +3282,7 @@ func (x *UIEvent) String() string {
 func (*UIEvent) ProtoMessage() {}
 
 func (x *UIEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_ui_proto_msgTypes[37]
+	mi := &file_plugin_v1_ui_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3219,7 +3295,7 @@ func (x *UIEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UIEvent.ProtoReflect.Descriptor instead.
 func (*UIEvent) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_ui_proto_rawDescGZIP(), []int{37}
+	return file_plugin_v1_ui_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *UIEvent) GetViewId() string {
@@ -3491,7 +3567,12 @@ const file_plugin_v1_ui_proto_rawDesc = "" +
 	"\x05title\x18\x02 \x01(\tR\x05title\x12\x12\n" +
 	"\x04body\x18\x03 \x01(\tR\x04body\x12#\n" +
 	"\rconfirm_label\x18\x04 \x01(\tR\fconfirmLabel\x12!\n" +
-	"\fcancel_label\x18\x05 \x01(\tR\vcancelLabel\"\xbe\x03\n" +
+	"\fcancel_label\x18\x05 \x01(\tR\vcancelLabel\"h\n" +
+	"\n" +
+	"SaveFileOp\x12)\n" +
+	"\x10default_filename\x18\x01 \x01(\tR\x0fdefaultFilename\x12\x12\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\x12\x1b\n" +
+	"\tmime_type\x18\x03 \x01(\tR\bmimeType\"\xfe\x03\n" +
 	"\tUIPatchOp\x12>\n" +
 	"\tset_props\x18\x01 \x01(\v2\x1f.towncrier.plugin.v1.SetPropsOpH\x00R\bsetProps\x12P\n" +
 	"\x0freplace_subtree\x18\x02 \x01(\v2%.towncrier.plugin.v1.ReplaceSubtreeOpH\x00R\x0ereplaceSubtree\x12G\n" +
@@ -3500,7 +3581,8 @@ const file_plugin_v1_ui_proto_rawDesc = "" +
 	"\n" +
 	"show_toast\x18\x05 \x01(\v2 .towncrier.plugin.v1.ShowToastOpH\x00R\tshowToast\x12D\n" +
 	"\vshow_dialog\x18\x06 \x01(\v2!.towncrier.plugin.v1.ShowDialogOpH\x00R\n" +
-	"showDialogB\x04\n" +
+	"showDialog\x12>\n" +
+	"\tsave_file\x18\a \x01(\v2\x1f.towncrier.plugin.v1.SaveFileOpH\x00R\bsaveFileB\x04\n" +
 	"\x02op\"\x9a\x01\n" +
 	"\fUIPatchBatch\x12\x17\n" +
 	"\aview_id\x18\x01 \x01(\tR\x06viewId\x12#\n" +
@@ -3563,7 +3645,7 @@ func file_plugin_v1_ui_proto_rawDescGZIP() []byte {
 }
 
 var file_plugin_v1_ui_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_plugin_v1_ui_proto_msgTypes = make([]protoimpl.MessageInfo, 38)
+var file_plugin_v1_ui_proto_msgTypes = make([]protoimpl.MessageInfo, 39)
 var file_plugin_v1_ui_proto_goTypes = []any{
 	(SemanticTone)(0),         // 0: towncrier.plugin.v1.SemanticTone
 	(TextAlign)(0),            // 1: towncrier.plugin.v1.TextAlign
@@ -3606,9 +3688,10 @@ var file_plugin_v1_ui_proto_goTypes = []any{
 	(*RemoveChildOp)(nil),     // 38: towncrier.plugin.v1.RemoveChildOp
 	(*ShowToastOp)(nil),       // 39: towncrier.plugin.v1.ShowToastOp
 	(*ShowDialogOp)(nil),      // 40: towncrier.plugin.v1.ShowDialogOp
-	(*UIPatchOp)(nil),         // 41: towncrier.plugin.v1.UIPatchOp
-	(*UIPatchBatch)(nil),      // 42: towncrier.plugin.v1.UIPatchBatch
-	(*UIEvent)(nil),           // 43: towncrier.plugin.v1.UIEvent
+	(*SaveFileOp)(nil),        // 41: towncrier.plugin.v1.SaveFileOp
+	(*UIPatchOp)(nil),         // 42: towncrier.plugin.v1.UIPatchOp
+	(*UIPatchBatch)(nil),      // 43: towncrier.plugin.v1.UIPatchBatch
+	(*UIEvent)(nil),           // 44: towncrier.plugin.v1.UIEvent
 }
 var file_plugin_v1_ui_proto_depIdxs = []int32{
 	32, // 0: towncrier.plugin.v1.VBoxNode.children:type_name -> towncrier.plugin.v1.UINode
@@ -3671,13 +3754,14 @@ var file_plugin_v1_ui_proto_depIdxs = []int32{
 	38, // 57: towncrier.plugin.v1.UIPatchOp.remove_child:type_name -> towncrier.plugin.v1.RemoveChildOp
 	39, // 58: towncrier.plugin.v1.UIPatchOp.show_toast:type_name -> towncrier.plugin.v1.ShowToastOp
 	40, // 59: towncrier.plugin.v1.UIPatchOp.show_dialog:type_name -> towncrier.plugin.v1.ShowDialogOp
-	41, // 60: towncrier.plugin.v1.UIPatchBatch.ops:type_name -> towncrier.plugin.v1.UIPatchOp
-	5,  // 61: towncrier.plugin.v1.UIEvent.kind:type_name -> towncrier.plugin.v1.UIEventKind
-	62, // [62:62] is the sub-list for method output_type
-	62, // [62:62] is the sub-list for method input_type
-	62, // [62:62] is the sub-list for extension type_name
-	62, // [62:62] is the sub-list for extension extendee
-	0,  // [0:62] is the sub-list for field type_name
+	41, // 60: towncrier.plugin.v1.UIPatchOp.save_file:type_name -> towncrier.plugin.v1.SaveFileOp
+	42, // 61: towncrier.plugin.v1.UIPatchBatch.ops:type_name -> towncrier.plugin.v1.UIPatchOp
+	5,  // 62: towncrier.plugin.v1.UIEvent.kind:type_name -> towncrier.plugin.v1.UIEventKind
+	63, // [63:63] is the sub-list for method output_type
+	63, // [63:63] is the sub-list for method input_type
+	63, // [63:63] is the sub-list for extension type_name
+	63, // [63:63] is the sub-list for extension extendee
+	0,  // [0:63] is the sub-list for field type_name
 }
 
 func init() { file_plugin_v1_ui_proto_init() }
@@ -3712,13 +3796,14 @@ func file_plugin_v1_ui_proto_init() {
 		(*UINode_VirtualList)(nil),
 	}
 	file_plugin_v1_ui_proto_msgTypes[29].OneofWrappers = []any{}
-	file_plugin_v1_ui_proto_msgTypes[35].OneofWrappers = []any{
+	file_plugin_v1_ui_proto_msgTypes[36].OneofWrappers = []any{
 		(*UIPatchOp_SetProps)(nil),
 		(*UIPatchOp_ReplaceSubtree)(nil),
 		(*UIPatchOp_InsertChild)(nil),
 		(*UIPatchOp_RemoveChild)(nil),
 		(*UIPatchOp_ShowToast)(nil),
 		(*UIPatchOp_ShowDialog)(nil),
+		(*UIPatchOp_SaveFile)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -3726,7 +3811,7 @@ func file_plugin_v1_ui_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plugin_v1_ui_proto_rawDesc), len(file_plugin_v1_ui_proto_rawDesc)),
 			NumEnums:      6,
-			NumMessages:   38,
+			NumMessages:   39,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

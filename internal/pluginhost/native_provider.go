@@ -35,13 +35,23 @@ const (
 
 // NativeDescriptor describes an external native subprocess plugin via plugin.json.
 type NativeDescriptor struct {
-	UUID        string            `json:"uuid"`
-	Name        string            `json:"name"`
-	Version     string            `json:"version"`
-	Author      string            `json:"author,omitempty"`
-	Description string            `json:"description,omitempty"`
-	Binaries    map[string]string `json:"binaries"` // e.g. "windows/amd64": "myplugin.exe"
-	Args        []string          `json:"args,omitempty"`
+	UUID                string            `json:"uuid"`
+	Name                string            `json:"name"`
+	Version             string            `json:"version"`
+	MinTownCrierVersion string            `json:"min_towncrier_version,omitempty"`
+	MinVersion          string            `json:"min_version,omitempty"`
+	Author              string            `json:"author,omitempty"`
+	Description         string            `json:"description,omitempty"`
+	Binaries            map[string]string `json:"binaries"` // e.g. "windows/amd64": "myplugin.exe"
+	Args                []string          `json:"args,omitempty"`
+}
+
+// EffectiveMinTownCrierVersion returns the declared minimum TownCrier app version, preferring min_towncrier_version over min_version.
+func (d NativeDescriptor) EffectiveMinTownCrierVersion() string {
+	if v := strings.TrimSpace(d.MinTownCrierVersion); v != "" {
+		return v
+	}
+	return strings.TrimSpace(d.MinVersion)
 }
 
 func parseNativeDescriptor(jsonPath string) (NativeDescriptor, string, string, error) {

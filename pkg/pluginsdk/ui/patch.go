@@ -266,3 +266,16 @@ func Confirm(dialogID, title, body, confirmLabel, cancelLabel string) *pluginv1.
 		},
 	}
 }
+
+// SaveFile opens a native OS "Save As..." dialog to save data with the given default filename.
+func SaveFile(defaultFilename string, data []byte, mimeType string) *pluginv1.UIPatchOp {
+	return &pluginv1.UIPatchOp{
+		Op: &pluginv1.UIPatchOp_SaveFile{
+			SaveFile: &pluginv1.SaveFileOp{
+				DefaultFilename: defaultFilename,
+				Data:            data,
+				MimeType:        mimeType,
+			},
+		},
+	}
+}

@@ -304,6 +304,12 @@ message ShowDialogOp {
   string cancel_label = 5;
 }
 
+message SaveFileOp {
+  string default_filename = 1;
+  bytes data = 2;
+  string mime_type = 3;
+}
+
 message UIPatchOp {
   oneof op {
     SetPropsOp set_props = 1;
@@ -312,6 +318,7 @@ message UIPatchOp {
     RemoveChildOp remove_child = 4;
     ShowToastOp show_toast = 5;
     ShowDialogOp show_dialog = 6;
+    SaveFileOp save_file = 7;
   }
 }
 

@@ -1358,6 +1358,7 @@ type Manifest struct {
 	Commands             []*CommandDescriptor       `protobuf:"bytes,16,rep,name=commands,proto3" json:"commands,omitempty"`
 	Views                []*ViewDescriptor          `protobuf:"bytes,17,rep,name=views,proto3" json:"views,omitempty"`
 	OverlayWidgets       []*OverlayWidgetDescriptor `protobuf:"bytes,18,rep,name=overlay_widgets,json=overlayWidgets,proto3" json:"overlay_widgets,omitempty"`
+	MinTowncrierVersion  string                     `protobuf:"bytes,19,opt,name=min_towncrier_version,json=minTowncrierVersion,proto3" json:"min_towncrier_version,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -1518,6 +1519,13 @@ func (x *Manifest) GetOverlayWidgets() []*OverlayWidgetDescriptor {
 	return nil
 }
 
+func (x *Manifest) GetMinTowncrierVersion() string {
+	if x != nil {
+		return x.MinTowncrierVersion
+	}
+	return ""
+}
+
 var File_plugin_v1_manifest_proto protoreflect.FileDescriptor
 
 const file_plugin_v1_manifest_proto_rawDesc = "" +
@@ -1625,7 +1633,7 @@ const file_plugin_v1_manifest_proto_rawDesc = "" +
 	"\x0edefault_hidden\x18\f \x01(\bR\rdefaultHidden\x12.\n" +
 	"\x13supports_host_theme\x18\r \x01(\bR\x11supportsHostTheme\x12D\n" +
 	"\fstyle_schema\x18\x0e \x03(\v2!.towncrier.plugin.v1.SettingFieldR\vstyleSchema\x12,\n" +
-	"\x12disable_custom_css\x18\x0f \x01(\bR\x10disableCustomCss\"\x81\a\n" +
+	"\x12disable_custom_css\x18\x0f \x01(\bR\x10disableCustomCss\"\xb5\a\n" +
 	"\bManifest\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
@@ -1646,7 +1654,8 @@ const file_plugin_v1_manifest_proto_rawDesc = "" +
 	"\btriggers\x18\x0f \x03(\v2&.towncrier.plugin.v1.TriggerDescriptorR\btriggers\x12B\n" +
 	"\bcommands\x18\x10 \x03(\v2&.towncrier.plugin.v1.CommandDescriptorR\bcommands\x129\n" +
 	"\x05views\x18\x11 \x03(\v2#.towncrier.plugin.v1.ViewDescriptorR\x05views\x12U\n" +
-	"\x0foverlay_widgets\x18\x12 \x03(\v2,.towncrier.plugin.v1.OverlayWidgetDescriptorR\x0eoverlayWidgets*[\n" +
+	"\x0foverlay_widgets\x18\x12 \x03(\v2,.towncrier.plugin.v1.OverlayWidgetDescriptorR\x0eoverlayWidgets\x122\n" +
+	"\x15min_towncrier_version\x18\x13 \x01(\tR\x13minTowncrierVersion*[\n" +
 	"\vRuntimeKind\x12\x1c\n" +
 	"\x18RUNTIME_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11RUNTIME_KIND_WASM\x10\x01\x12\x17\n" +

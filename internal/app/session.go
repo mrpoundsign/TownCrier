@@ -581,6 +581,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 		PluginWorkDirs: pluginWorkDirs,
 		Secrets:        store,
 		Callbacks: pluginhost.HostCallbacks{
+			AppVersion: "v0.5.0-beta2",
 			OnSpeak: func(req pluginhost.SpeakRequest) error {
 				return s.SpeakCustom(ws.SpeakRequest{
 					Text:     req.Text,
@@ -647,6 +648,15 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			},
 			OnBotControl: func(_ context.Context, _ string, req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error) {
 				return s.handlePluginBotControl(req)
+			},
+			OnQueryEventLogs: func(ctx context.Context, _ string, req *pluginv1.QueryEventLogsRequest) (*pluginv1.QueryEventLogsResponse, error) {
+				return s.handlePluginQueryEventLogs(ctx, req)
+			},
+			OnListSessions: func(ctx context.Context, _ string, req *pluginv1.ListSessionsRequest) (*pluginv1.ListSessionsResponse, error) {
+				return s.handlePluginListSessions(ctx, req)
+			},
+			OnGetChatFilterConfig: func(_ context.Context, _ string) (*pluginv1.GetChatFilterConfigResponse, error) {
+				return s.handlePluginGetChatFilterConfig()
 			},
 		},
 	})
@@ -2045,7 +2055,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 
 	elog := s.EventLogger()
 
-	var prevSessionID, newSessionID int64
+	var prevSessionID, newSessionID, endedSessionID int64
 	startedNewStreamSession := func() bool {
 		s.streamMu.Lock()
 		defer s.streamMu.Unlock()
@@ -2124,6 +2134,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 			if s.activeSessionID > 0 {
 				sid := s.activeSessionID
 				s.activeSessionID = 0
+				endedSessionID = sid
 				if elog != nil {
 					_ = elog.EndSession(context.Background(), sid, time.Now().UTC())
 					log.Printf("[Session] Ended stream session #%d (all platforms offline)", sid)
@@ -2132,6 +2143,14 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 		}
 		return false
 	}()
+
+	if endedSessionID > 0 && s.pluginMgr != nil {
+		s.pluginMgr.DispatchStreamEventWithState(&chat.Event{
+			Kind:     "stream_offline",
+			Platform: platform,
+			Channel:  channel,
+		}, endedSessionID, false)
+	}
 
 	if startedNewStreamSession {
 		if s.router != nil {
@@ -6495,4 +6514,155 @@ func (s *Session) promptInput(ctx context.Context, title, prompt, defaultVal str
 // BotDataDir returns the persistent directory used for relative bot File I/O and C# sidecar script configs.
 func (s *Session) BotDataDir() string {
 	return s.botDataDir
+}
+
+func (s *Session) handlePluginQueryEventLogs(ctx context.Context, req *pluginv1.QueryEventLogsRequest) (*pluginv1.QueryEventLogsResponse, error) {
+	elog := s.EventLogger()
+	if elog == nil {
+		return nil, errors.New("event log unavailable")
+	}
+	filter := eventlog.QueryFilter{
+		SessionID:   req.GetSessionId(),
+		Platform:    strings.TrimSpace(req.GetPlatform()),
+		Channel:     strings.TrimSpace(req.GetChannel()),
+		KindFilter:  strings.TrimSpace(req.GetKindFilter()),
+		UserQuery:   strings.TrimSpace(req.GetUserQuery()),
+		TextQuery:   strings.TrimSpace(req.GetTextQuery()),
+		HideBots:    req.GetHideBots(),
+		Limit:       int(req.GetLimit()),
+		Offset:      int(req.GetOffset()),
+		SkipSummary: true,
+	}
+	if req.GetFromUnixMs() > 0 {
+		t := time.UnixMilli(req.GetFromUnixMs()).UTC()
+		filter.From = &t
+	}
+	if req.GetToUnixMs() > 0 {
+		t := time.UnixMilli(req.GetToUnixMs()).UTC()
+		filter.To = &t
+	}
+	res, err := elog.Query(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	nextOffset := uint32(filter.Offset + len(res.Entries))
+	hasMore := len(res.Entries) > 0 && int(nextOffset) < res.TotalCount
+	out := &pluginv1.QueryEventLogsResponse{
+		TotalCount: int32(res.TotalCount),
+		HasMore:    hasMore,
+		NextOffset: nextOffset,
+		Entries:    make([]*pluginv1.EventLogEntry, 0, len(res.Entries)),
+	}
+	for _, e := range res.Entries {
+		var spans []*pluginv1.EmoteSpan
+		if len(e.Emotes) > 0 {
+			spans = make([]*pluginv1.EmoteSpan, 0, len(e.Emotes))
+			for _, sp := range e.Emotes {
+				spans = append(spans, &pluginv1.EmoteSpan{
+					Start: int32(sp.Start),
+					End:   int32(sp.End),
+					Id:    sp.ID,
+					Name:  sp.Name,
+					Url:   sp.URL,
+				})
+			}
+		}
+		out.Entries = append(out.Entries, &pluginv1.EventLogEntry{
+			Id:              e.ID,
+			SessionId:       e.SessionID,
+			CreatedAtUnixMs: e.CreatedAt.UnixMilli(),
+			Platform:        e.Platform,
+			Channel:         e.Channel,
+			Kind:            e.Kind,
+			UserId:          e.UserID,
+			UserName:        e.UserName,
+			DisplayName:     e.DisplayName,
+			RawText:         e.RawText,
+			SpokenText:      e.SpokenText,
+			Outcome:         string(e.Outcome),
+			Spoken:          e.Spoken,
+			IsPaidOrEvent:   e.IsPaidOrEvent,
+			EmoteSpans:      spans,
+		})
+	}
+	return out, nil
+}
+
+func (s *Session) handlePluginGetChatFilterConfig() (*pluginv1.GetChatFilterConfigResponse, error) {
+	cfg := s.Config()
+	if cfg == nil {
+		return &pluginv1.GetChatFilterConfigResponse{}, nil
+	}
+	addUnique := func(seen map[string]struct{}, dst *[]string, raw string) {
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			return
+		}
+		key := strings.ToLower(val)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		*dst = append(*dst, val)
+	}
+
+	var prefixes, triggers, bots, broadcasters []string
+	seenPrefixes := make(map[string]struct{})
+	seenTriggers := make(map[string]struct{})
+	seenBots := make(map[string]struct{})
+	seenBroadcasters := make(map[string]struct{})
+
+	for _, p := range cfg.Platforms {
+		if p.ReadRules.IgnorePrefixes {
+			for _, pref := range p.ReadRules.IgnoredPrefixes {
+				addUnique(seenPrefixes, &prefixes, pref)
+			}
+		}
+		addUnique(seenPrefixes, &prefixes, p.ReadRules.Prefix)
+		addUnique(seenBroadcasters, &broadcasters, p.AccountName)
+	}
+	for _, cmd := range cfg.Bot.Commands {
+		addUnique(seenTriggers, &triggers, cmd.Trigger)
+		for _, al := range cmd.Aliases {
+			addUnique(seenTriggers, &triggers, al)
+		}
+	}
+	for _, b := range cfg.Bots.CustomBots {
+		addUnique(seenBots, &bots, b)
+	}
+
+	return &pluginv1.GetChatFilterConfigResponse{
+		IgnoredPrefixes:     prefixes,
+		BotCommandTriggers:  triggers,
+		CustomBots:          bots,
+		BroadcasterAccounts: broadcasters,
+	}, nil
+}
+
+func (s *Session) handlePluginListSessions(ctx context.Context, req *pluginv1.ListSessionsRequest) (*pluginv1.ListSessionsResponse, error) {
+	elog := s.EventLogger()
+	if elog == nil {
+		return nil, errors.New("event log unavailable")
+	}
+	sessions, err := elog.ListSessions(ctx, int(req.GetLimit()))
+	if err != nil {
+		return nil, err
+	}
+	out := &pluginv1.ListSessionsResponse{
+		Sessions: make([]*pluginv1.StreamSessionInfo, 0, len(sessions)),
+	}
+	for _, sess := range sessions {
+		var endedMs int64
+		if !sess.EndedAt.IsZero() {
+			endedMs = sess.EndedAt.UnixMilli()
+		}
+		out.Sessions = append(out.Sessions, &pluginv1.StreamSessionInfo{
+			Id:               sess.ID,
+			StartedAtUnixMs:  sess.StartedAt.UnixMilli(),
+			EndedAtUnixMs:    endedMs,
+			Platforms:        sess.Platforms,
+			Channels:         sess.Channels,
+		})
+	}
+	return out, nil
 }

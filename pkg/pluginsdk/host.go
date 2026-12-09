@@ -582,6 +582,64 @@ func (h *Host) WSClose(connID string, code int32, reason string) error {
 	return err
 }
 
+// QueryEventLogs queries TownCrier's historical event log store (requires read_events permission).
+func (h *Host) QueryEventLogs(req *pluginv1.QueryEventLogsRequest) (*pluginv1.QueryEventLogsResponse, error) {
+	if req == nil {
+		req = &pluginv1.QueryEventLogsRequest{}
+	}
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_QueryEventLogs{
+			QueryEventLogs: req,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetQueryEventLogs(), nil
+}
+
+// ListSessions returns recent livestream sessions from TownCrier's event log store (requires read_events permission).
+func (h *Host) ListSessions(limit uint32) (*pluginv1.ListSessionsResponse, error) {
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_ListSessions{
+			ListSessions: &pluginv1.ListSessionsRequest{Limit: limit},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetListSessions(), nil
+}
+
+// SaveExportFile writes a file into TownCrier's plugin-scoped exports directory and returns the saved path.
+func (h *Host) SaveExportFile(filename string, data []byte) (string, error) {
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+			SaveExportFile: &pluginv1.SaveExportFileRequest{
+				Filename: filename,
+				Data:     data,
+			},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return resp.GetSaveExportFile().GetSavedPath(), nil
+}
+
+// GetChatFilterConfig returns TownCrier's configured chat prefixes, bot command triggers, custom bots, and broadcaster accounts.
+func (h *Host) GetChatFilterConfig() (*pluginv1.GetChatFilterConfigResponse, error) {
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_GetChatFilterConfig{
+			GetChatFilterConfig: &pluginv1.GetChatFilterConfigRequest{},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetChatFilterConfig(), nil
+}
+
 // ActionValueString constructs a string ActionValue.
 func ActionValueString(v string) *pluginv1.ActionValue {
 	return &pluginv1.ActionValue{Kind: &pluginv1.ActionValue_StringVal{StringVal: v}}

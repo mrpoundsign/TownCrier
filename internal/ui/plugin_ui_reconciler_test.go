@@ -232,3 +232,59 @@ func TestPluginImageCacheDownscalesOversizedThumbnails(t *testing.T) {
 	require.Equal(t, 128, kept.Bounds().Dx())
 	require.Equal(t, 128, kept.Bounds().Dy())
 }
+
+func TestPluginUIReconciler_ImageNodeSVG(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	w := a.NewWindow("test")
+	defer w.Close()
+
+	rec := NewPluginUIReconciler(w, "main", NewPluginImageCache(nil), ReconcilerCallbacks{})
+	svgData := []byte(`  <svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#0F172A"/></svg>`)
+	snap := ui.Snapshot("main", 1, ui.VBox("root",
+		&pluginv1.UINode{
+			Id: "svg_img",
+			Kind: &pluginv1.UINode_Image{
+				Image: &pluginv1.ImageNode{
+					Data:     svgData,
+					Width:    120,
+					Height:   60,
+					FillMode: pluginv1.ImageFillMode_IMAGE_FILL_CONTAIN,
+				},
+			},
+		},
+	))
+	rec.ApplySnapshot(snap)
+	w.SetContent(rec.Root())
+
+	node := rec.nodes["svg_img"]
+	require.NotNil(t, node)
+	require.NotNil(t, node.imgCanvas)
+	require.NotNil(t, node.imgCanvas.Resource)
+	require.Equal(t, svgData, node.imgCanvas.Resource.Content())
+}
+
+func TestSanitizePluginExportFilename(t *testing.T) {
+	require.Equal(t, "export.bin", sanitizePluginExportFilename(""))
+	require.Equal(t, "export.bin", sanitizePluginExportFilename(".."))
+	require.Equal(t, "export.bin", sanitizePluginExportFilename("."))
+	require.Equal(t, "cloud.svg", sanitizePluginExportFilename("../../evil/cloud.svg"))
+	require.Equal(t, "cloud.svg", sanitizePluginExportFilename(`..\..\evil\cloud.svg`))
+	require.Equal(t, "my_cloud.svg", sanitizePluginExportFilename("my_cloud.svg"))
+}
+
+func TestPluginUIReconciler_SaveFileOp(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	w := a.NewWindow("test")
+	defer w.Close()
+
+	rec := NewPluginUIReconciler(w, "main", NewPluginImageCache(nil), ReconcilerCallbacks{})
+	rec.ApplySnapshot(ui.Snapshot("main", 1, ui.VBox("root", ui.Text("lbl", "hi"))))
+
+	ok := rec.ApplyPatch(ui.PatchBatch("main", 1, 2,
+		ui.SaveFile("wordcloud.svg", []byte("<svg/>"), "image/svg+xml"),
+	))
+	require.True(t, ok)
+	require.Equal(t, uint64(2), rec.revision)
+}
