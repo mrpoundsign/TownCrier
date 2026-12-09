@@ -794,7 +794,7 @@ func TestBackupImportDialogFlow(t *testing.T) {
 	var modelsChangedFlag bool
 	var statusMsg string
 
-	dlg := NewBackupImportDialog(win, sess, bundle, "test-backup.json", func(newCfg *config.Config, modelsChanged bool) {
+	dlg := NewBackupArchiveImportDialog(win, sess, &BackupArchive{Bundle: bundle}, "test-backup.json", func(newCfg *config.Config, modelsChanged bool) {
 		appliedCfg = newCfg
 		modelsChangedFlag = modelsChanged
 	}, func(msg string) {
@@ -1034,6 +1034,27 @@ func TestSupportBackupIncludesRotatedLogs(t *testing.T) {
 	}
 	if !arch.HasLogFile {
 		t.Error("expected arch.HasLogFile=true")
+	}
+}
+
+func TestParseBackupArchiveBytes_RejectsOversizedZipEntry(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("config-backup.json")
+	if err != nil {
+		t.Fatalf("zip.Create failed: %v", err)
+	}
+	// Write slightly over maxBackupConfigBytes of zeros (compresses to ~17 KB in memory).
+	oversized := make([]byte, maxBackupConfigBytes+1024)
+	if _, err := w.Write(oversized); err != nil {
+		t.Fatalf("zip entry write failed: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip.Close failed: %v", err)
+	}
+
+	if _, err := ParseBackupArchiveBytes(buf.Bytes()); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+		t.Fatalf("expected oversized zip entry error, got %v", err)
 	}
 }
 

@@ -372,34 +372,7 @@ func (t *subtleTextTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVari
 	return t.ObsidianTheme.Color(name, variant)
 }
 
-// linkUserTheme renders clickable chatter handles with a configurable foreground color
-// (defaulting to soft Electric Sky #BAE6FD) without neon glare against Obsidian Slate rows.
-type linkUserTheme struct {
-	ScaledChatTheme
-	fg color.Color
-}
-
-func newLinkUserTheme(scale float32) *linkUserTheme {
-	return newColoredUserTheme(scale, color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF})
-}
-
-func newColoredUserTheme(scale float32, fg color.Color) *linkUserTheme {
-	if fg == nil {
-		fg = color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF}
-	}
-	return &linkUserTheme{
-		ScaledChatTheme: *NewScaledChatTheme(scale),
-		fg:              fg,
-	}
-}
-
-func (t *linkUserTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
-	if name == theme.ColorNameForeground && t.fg != nil {
-		return t.fg
-	}
-	return t.ScaledChatTheme.Color(name, variant)
-}
-
+// srgbChannelLinear linearizes an 8-bit sRGB channel value.
 func srgbChannelLinear(v uint8) float64 {
 	c := float64(v) / 255.0
 	if c <= 0.04045 {
@@ -451,37 +424,6 @@ func ensureReadableOnDark(c color.NRGBA) color.NRGBA {
 	out := colorChromeWhite
 	out.A = alpha
 	return out
-}
-
-// timeMutedTheme renders secondary metadata timestamps quietly behind usernames and messages.
-type timeMutedTheme struct {
-	ScaledChatTheme
-}
-
-func newTimeMutedTheme(scale float32) *timeMutedTheme {
-	return &timeMutedTheme{ScaledChatTheme: *NewScaledChatTheme(scale)}
-}
-
-func (t *timeMutedTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
-	if name == theme.ColorNameForeground {
-		return color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}
-	}
-	return t.ScaledChatTheme.Color(name, variant)
-}
-
-func (t *timeMutedTheme) Size(name fyne.ThemeSizeName) float32 {
-	s := t.scale
-	if s <= 0 {
-		s = 1.0
-	}
-	switch name {
-	case theme.SizeNameText:
-		return 13 * s
-	case theme.SizeNameInnerPadding:
-		return 4 * chatPaddingScale(s)
-	default:
-		return t.ScaledChatTheme.Size(name)
-	}
 }
 
 // sectionRailTheme softens active right-hand rail buttons to a subtle tinted Slate-Blue fill.

@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -91,12 +92,32 @@ func verifyCatalog(raw []byte) ([]CuratedRelease, error) {
 	return entries, nil
 }
 
+var curatedHTTPClient = newCuratedHTTPClient()
+
+func newCuratedHTTPClient() *http.Client {
+	tr, ok := http.DefaultTransport.(*http.Transport)
+	if ok {
+		cloned := tr.Clone()
+		cloned.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		cloned.TLSHandshakeTimeout = 15 * time.Second
+		cloned.ResponseHeaderTimeout = 30 * time.Second
+		return &http.Client{Transport: cloned}
+	}
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+		},
+	}
+}
+
 func fetchCurated(ctx context.Context, url string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	return http.DefaultClient.Do(req)
+	return curatedHTTPClient.Do(req)
 }
 
 func CuratedCatalog(ctx context.Context) ([]CuratedRelease, error) {

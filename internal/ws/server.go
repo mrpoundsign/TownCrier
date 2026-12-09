@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"net/url"
 	"runtime"
 	"slices"
 	"strings"
@@ -532,7 +533,15 @@ func (s *Server) Start(host string, port int, authToken string) error {
 	mux := http.NewServeMux()
 	wsServer := websocket.Server{
 		Handshake: func(cfg *websocket.Config, req *http.Request) error {
-			// Allow connections from local apps, browsers, and Elgato Stream Deck plugins
+			s.mu.RLock()
+			expected := s.authToken
+			host := s.host
+			s.mu.RUnlock()
+			if expected == "" && req != nil {
+				if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" && !isAllowedLocalOrigin(origin, host) {
+					return errors.New("cross-origin websocket connection rejected without auth token")
+				}
+			}
 			return nil
 		},
 		Handler: s.handleWebSocket,
@@ -585,7 +594,7 @@ func (s *Server) Start(host string, port int, authToken string) error {
 	mux.Handle("/plugins/", s.withCORSAndAuth(http.HandlerFunc(s.handlePluginRoutes)))
 
 	// Local pprof diagnostic endpoints (http://127.0.0.1:8765/debug/pprof/)
-	mux.Handle("/debug/pprof/", s.withLoopbackOnly(s.withCORSAndAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/debug/pprof/", s.withLoopbackOnly(s.withAuthNoCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/mutex") {
 			runtime.SetMutexProfileFraction(1)
 		} else if strings.HasSuffix(r.URL.Path, "/block") {
@@ -593,10 +602,10 @@ func (s *Server) Start(host string, port int, authToken string) error {
 		}
 		pprof.Index(w, r)
 	}))))
-	mux.Handle("/debug/pprof/cmdline", s.withLoopbackOnly(s.withCORSAndAuth(http.HandlerFunc(pprof.Cmdline))))
-	mux.Handle("/debug/pprof/profile", s.withLoopbackOnly(s.withCORSAndAuth(http.HandlerFunc(pprof.Profile))))
-	mux.Handle("/debug/pprof/symbol", s.withLoopbackOnly(s.withCORSAndAuth(http.HandlerFunc(pprof.Symbol))))
-	mux.Handle("/debug/pprof/trace", s.withLoopbackOnly(s.withCORSAndAuth(http.HandlerFunc(pprof.Trace))))
+	mux.Handle("/debug/pprof/cmdline", s.withLoopbackOnly(s.withAuthNoCORS(http.HandlerFunc(pprof.Cmdline))))
+	mux.Handle("/debug/pprof/profile", s.withLoopbackOnly(s.withAuthNoCORS(http.HandlerFunc(pprof.Profile))))
+	mux.Handle("/debug/pprof/symbol", s.withLoopbackOnly(s.withAuthNoCORS(http.HandlerFunc(pprof.Symbol))))
+	mux.Handle("/debug/pprof/trace", s.withLoopbackOnly(s.withAuthNoCORS(http.HandlerFunc(pprof.Trace))))
 
 	srv := &http.Server{
 		Handler:           mux,
@@ -815,9 +824,76 @@ func (s *Server) checkAuth(r *http.Request) bool {
 	return false
 }
 
+func isAllowedLocalOrigin(origin, serverHost string) bool {
+	trimmed := strings.TrimSpace(origin)
+	if trimmed == "" || strings.EqualFold(trimmed, "null") || strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		return true
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	h := NormalizeHost(parsed.Hostname())
+	if h == "" {
+		return false
+	}
+	if IsLoopbackHost(h) {
+		return true
+	}
+	cleanServerHost := NormalizeHost(serverHost)
+	if cleanServerHost != "" && !IsWildcardHost(cleanServerHost) && strings.EqualFold(h, cleanServerHost) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) withAuthNoCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		host := s.host
+		s.mu.RUnlock()
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !isAllowedLocalOrigin(origin, host) {
+			s.writeHTTPEnvelope(w, r, http.StatusForbidden, &controlv1.ServerEnvelope{
+				Ok:    false,
+				Error: "cross-origin request blocked on diagnostic endpoint",
+			})
+			return
+		}
+		if !s.checkAuth(r) {
+			s.writeHTTPEnvelope(w, r, http.StatusUnauthorized, &controlv1.ServerEnvelope{
+				Ok:    false,
+				Error: "unauthorized: invalid or missing auth token",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) withCORSAndAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		s.mu.RLock()
+		expected := s.authToken
+		host := s.host
+		s.mu.RUnlock()
+
+		if expected != "" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !isAllowedLocalOrigin(origin, host) {
+				s.writeHTTPEnvelope(w, r, http.StatusForbidden, &controlv1.ServerEnvelope{
+					Ok:    false,
+					Error: "cross-origin request blocked: configure an auth token for cross-origin access",
+				})
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		if r.Method == http.MethodOptions {
@@ -861,8 +937,11 @@ func (s *Server) withLoopbackOnly(next http.Handler) http.Handler {
 	})
 }
 
+const maxWSPayloadBytes = 1 << 20 // 1 MiB per WebSocket frame
+
 func (s *Server) handleWebSocket(conn *websocket.Conn) {
 	defer func() { _ = conn.Close() }()
+	conn.MaxPayloadBytes = maxWSPayloadBytes
 
 	req := conn.Request()
 	defaultBinary := false

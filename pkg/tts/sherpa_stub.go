@@ -14,10 +14,6 @@ type SherpaEngine struct {
 	family string
 }
 
-func NewFamilySherpaEngine(family string, _ string, _ int, _ bool) (*SherpaEngine, error) {
-	return &SherpaEngine{family: family}, ErrEngineClosed
-}
-
 func NewFamilySherpaEngineWithComputeMode(family string, _ string, _ int, _ string) (*SherpaEngine, error) {
 	return &SherpaEngine{family: family}, ErrEngineClosed
 }

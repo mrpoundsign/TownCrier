@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,8 @@ const (
 	minHTTPTimeout       = 100 * time.Millisecond
 	maxHTTPResponseBytes = 512 * 1024
 )
+
+var errHTTPRedirectBlocked = errors.New("HTTP redirect blocked by plugin permissions.allowed_hosts sandbox")
 
 // IsHostAllowed verifies rawURL uses http/https and matches at least one explicit entry in allowedHosts.
 // Patterns accept exact hostnames ("api.example.com"), host:port ("127.0.0.1:8080"), wildcard ports ("127.0.0.1:*"),
@@ -107,8 +110,27 @@ func ExecuteHTTP(
 			}
 	}
 
-	if client == nil {
-		client = &http.Client{Timeout: maxHTTPTimeout}
+	var execClient http.Client
+	if client != nil {
+		execClient = *client
+	} else {
+		execClient = http.Client{Timeout: maxHTTPTimeout}
+	}
+	if enforceAllowlist {
+		origCheckRedirect := execClient.CheckRedirect
+		execClient.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
+			if origCheckRedirect != nil {
+				if err := origCheckRedirect(nextReq, via); err != nil {
+					return err
+				}
+			} else if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if !IsHostAllowed(nextReq.URL.String(), allowedHosts) {
+				return errHTTPRedirectBlocked
+			}
+			return nil
+		}
 	}
 	method := strings.ToUpper(strings.TrimSpace(req.GetMethod()))
 	if method == "" {
@@ -138,8 +160,19 @@ func ExecuteHTTP(
 		httpReq.Header.Set(k, v)
 	}
 
-	resp, err := client.Do(httpReq)
+	resp, err := execClient.Do(httpReq)
 	if err != nil {
+		if errors.Is(err, errHTTPRedirectBlocked) {
+			return &pluginv1.HTTPResponse{
+					Status:  http.StatusForbidden,
+					Error:   "URL redirect blocked by plugin permissions.allowed_hosts sandbox",
+					AsyncId: req.GetAsyncId(),
+				}, &pluginv1.APIError{
+					Code:    pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+					Message: "HTTP redirect target blocked by plugin allowed_hosts sandbox",
+					Detail:  "Declare redirect target hosts in manifest.permissions.allowed_hosts",
+				}
+		}
 		return &pluginv1.HTTPResponse{
 			Status:  0,
 			Error:   err.Error(),

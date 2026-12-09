@@ -81,15 +81,6 @@ var VoiceSubtitlePartialModeOptions = []string{
 	"Off (Final Only)",
 }
 
-// FormatSpokenLangOption formats an stt.SpokenLanguage into a UI dropdown option string.
-func FormatSpokenLangOption(code string) string {
-	norm := stt.NormalizeSpokenLang(code)
-	if norm == "" {
-		norm = "en"
-	}
-	return fmt.Sprintf("%s (%s)", stt.SpokenLanguageName(norm), norm)
-}
-
 // SpokenLangSelectOptions returns all selectable spoken language options for the Add Spoken Language pulldown.
 func SpokenLangSelectOptions() []string {
 	opts := make([]string, len(stt.SupportedSpokenLanguages))

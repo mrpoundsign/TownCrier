@@ -78,7 +78,6 @@ type byteSpan struct {
 // IgnoreMatcher matches expanded ignore phrases against chat messages using
 // case-insensitive word-boundary matching with stretched-letter (elongation) tolerance.
 type IgnoreMatcher struct {
-	expanded    []string
 	wordSeqs    []ignoreTokenPattern
 	cjkLiterals [][]rune
 }
@@ -89,9 +88,7 @@ func NewIgnoreMatcher(patterns []string) *IgnoreMatcher {
 	if len(expanded) == 0 {
 		return &IgnoreMatcher{}
 	}
-	m := &IgnoreMatcher{
-		expanded: expanded,
-	}
+	m := &IgnoreMatcher{}
 	for _, phrase := range expanded {
 		if containsCJKScript(phrase) && !strings.ContainsAny(phrase, " \t\n\r") {
 			m.cjkLiterals = append(m.cjkLiterals, []rune(strings.ToLower(phrase)))
@@ -124,14 +121,6 @@ func NewIgnoreMatcher(patterns []string) *IgnoreMatcher {
 // Empty reports whether the matcher has no active ignore patterns.
 func (m *IgnoreMatcher) Empty() bool {
 	return m == nil || (len(m.wordSeqs) == 0 && len(m.cjkLiterals) == 0)
-}
-
-// ExpandedPhrases returns the expanded, deduplicated phrases compiled into this matcher.
-func (m *IgnoreMatcher) ExpandedPhrases() []string {
-	if m == nil {
-		return nil
-	}
-	return slices.Clone(m.expanded)
 }
 
 // StripFromProbe removes matched ignore phrases from probe while preserving unmatched

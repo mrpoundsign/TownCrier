@@ -260,7 +260,7 @@ func TestSessionVoiceTranscriptFeedRecordsWithSubtitlesDisabled(t *testing.T) {
 		t.Fatal("expected EffectiveVoiceCommandsEnabled()=true")
 	}
 
-	sess.processUtteranceSamples([]float32{0.1, 0.2, 0.3})
+	sess.processUtteranceSamplesWithID([]float32{0.1, 0.2, 0.3}, "")
 
 	receivedMu.Lock()
 	gotCount := len(received)
@@ -314,7 +314,7 @@ func TestSessionPlayWakeWordChimeOnActivation(t *testing.T) {
 	defer func() { _ = sess.Close() }()
 
 	// 1. Standalone wake word arms and triggers beep.
-	sess.processUtteranceSamples([]float32{0.1, 0.2, 0.3})
+	sess.processUtteranceSamplesWithID([]float32{0.1, 0.2, 0.3}, "")
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && player.playCount.Load() < 1 {
 		time.Sleep(10 * time.Millisecond)
@@ -325,7 +325,7 @@ func TestSessionPlayWakeWordChimeOnActivation(t *testing.T) {
 
 	// 2. Follow-up command in armed window does not play a second wake beep.
 	eng.text = "Say hello."
-	sess.processUtteranceSamples([]float32{0.1, 0.2, 0.3})
+	sess.processUtteranceSamplesWithID([]float32{0.1, 0.2, 0.3}, "")
 	time.Sleep(30 * time.Millisecond)
 	if got := player.playCount.Load(); got != 1 {
 		t.Fatalf("expected no extra wake beep on follow-up phrase, got %d", got)
@@ -333,7 +333,7 @@ func TestSessionPlayWakeWordChimeOnActivation(t *testing.T) {
 
 	// 3. Same-utterance wake alias triggering a command plays wake beep.
 	eng.text = "Octothorpe, say hello."
-	sess.processUtteranceSamples([]float32{0.1, 0.2, 0.3})
+	sess.processUtteranceSamplesWithID([]float32{0.1, 0.2, 0.3}, "")
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && player.playCount.Load() < 2 {
 		time.Sleep(10 * time.Millisecond)
@@ -349,7 +349,7 @@ func TestSessionPlayWakeWordChimeOnActivation(t *testing.T) {
 		t.Fatalf("UpdateConfig failed: %v", err)
 	}
 	eng.text = "Hey, Octo."
-	sess.processUtteranceSamples([]float32{0.1, 0.2, 0.3})
+	sess.processUtteranceSamplesWithID([]float32{0.1, 0.2, 0.3}, "")
 	time.Sleep(40 * time.Millisecond)
 	if got := player.playCount.Load(); got != 2 {
 		t.Fatalf("expected wake beep suppressed when disabled, got %d", got)
@@ -1223,9 +1223,9 @@ func TestSTTEventLoggingAndOverlayFiltering(t *testing.T) {
 	}
 	defer func() { _ = sess.Close() }()
 
-	sess.mu.Lock()
+	sess.streamMu.Lock()
 	sess.activeSessionID = 42
-	sess.mu.Unlock()
+	sess.streamMu.Unlock()
 
 	// 1. Utterance logged with translation, decode latency, session ID, and fired command detail
 	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")

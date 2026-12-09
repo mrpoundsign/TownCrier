@@ -33,12 +33,6 @@ func NormalizeComputeMode(mode string, legacyUseGPU bool) string {
 	}
 }
 
-// ComputeModeNeedsFP32 reports whether the given compute mode requires the FP32 model.onnx weights.
-func ComputeModeNeedsFP32(mode string) bool {
-	norm := NormalizeComputeMode(mode, false)
-	return norm == ComputeModeGPU || norm == ComputeModeCPUFast
-}
-
 // LocalHardware describes the host machine's memory, CPU threads, GPU adapter,
 // and active ONNX Runtime execution provider.
 type LocalHardware struct {

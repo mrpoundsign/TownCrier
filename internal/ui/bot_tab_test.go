@@ -825,7 +825,7 @@ func TestBotConditionEditorOBSScenesAndBranches(t *testing.T) {
 	require.Equal(t, 250, roundTripped.ThenSubActions[0].DelayMs)
 
 	// Declared variable presets normalize cleanly to %global.*%, %session.*%, %action.*%.
-	presets := declaredConditionPresets(
+	presets := declaredConditionPresetsWithStore(
 		config.BotAutomationConfig{
 			Variables: []config.BotVariableDef{
 				{Name: "wins", Scope: "global", Kind: "int"},
@@ -837,6 +837,7 @@ func TestBotConditionEditorOBSScenesAndBranches(t *testing.T) {
 				{Name: "tmp", Scope: "action", Kind: "string"},
 			},
 		},
+		nil,
 	)
 	require.Len(t, presets, 3)
 	ed4 := newBotConditionEditor(win, nil, config.BotSubActionDef{Kind: "if_else"}, actLabels, actToID, idToAct, nil, presets, nil)
@@ -1535,7 +1536,7 @@ func TestBotListVariablesEditorConditionAndWorkflow(t *testing.T) {
 			{ID: "brk-1", Kind: "break", Enabled: true},
 		},
 	}
-	condEd := newBotConditionEditor(win, nil, saCond, nil, nil, nil, BotTemplateVarsWithDeclared(cfg.Bot, nil, nil), declaredConditionPresets(cfg.Bot, nil), nil)
+	condEd := newBotConditionEditor(win, nil, saCond, nil, nil, nil, BotTemplateVarsWithDeclared(cfg.Bot, nil, nil), declaredConditionPresetsWithStore(cfg.Bot, nil, nil), nil)
 	defer condEd.Close()
 	require.False(t, condEd.caseInsensitiveChk.Disabled())
 	win.SetContent(container.NewPadded(condEd.CanvasObject()))
@@ -1941,11 +1942,11 @@ func TestBotTypedVariableSelectorsFilterInvalidTypes(t *testing.T) {
 	require.Equal(t, "deaths", optToKeySess[incSel.Selected])
 
 	// 4. If / Else Condition filters Left Value presets & ? helper by operator without clearing typed LHS text.
-	condEd := newBotConditionEditor(win, nil, config.BotSubActionDef{Kind: "if_else", LHS: "%session.shoutouts%", Operator: "eq"}, nil, nil, nil, BotTemplateVarsWithDeclared(cfg.Bot, act, nil), declaredConditionPresets(cfg.Bot, act), nil)
+	condEd := newBotConditionEditor(win, nil, config.BotSubActionDef{Kind: "if_else", LHS: "%session.shoutouts%", Operator: "eq"}, nil, nil, nil, BotTemplateVarsWithDeclared(cfg.Bot, act, nil), declaredConditionPresetsWithStore(cfg.Bot, act, nil), nil)
 	defer condEd.Close()
 	condEd.SetTypedChoices(
-		declaredListConditionPresets(cfg.Bot, act),
-		declaredNumericConditionPresets(cfg.Bot, act),
+		declaredListConditionPresetsWithStore(cfg.Bot, act, nil),
+		declaredNumericConditionPresetsWithStore(cfg.Bot, act, nil),
 		BotListTemplateVars(cfg.Bot, act, nil),
 		BotNumericTemplateVars(cfg.Bot, act, nil),
 	)
