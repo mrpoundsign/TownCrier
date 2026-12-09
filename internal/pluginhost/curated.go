@@ -14,7 +14,6 @@ import (
 	"io"
 	"io/fs"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
@@ -92,25 +92,7 @@ func verifyCatalog(raw []byte) ([]CuratedRelease, error) {
 	return entries, nil
 }
 
-var curatedHTTPClient = newCuratedHTTPClient()
-
-func newCuratedHTTPClient() *http.Client {
-	tr, ok := http.DefaultTransport.(*http.Transport)
-	if ok {
-		cloned := tr.Clone()
-		cloned.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-		cloned.TLSHandshakeTimeout = 15 * time.Second
-		cloned.ResponseHeaderTimeout = 30 * time.Second
-		return &http.Client{Transport: cloned}
-	}
-	return &http.Client{
-		Transport: &http.Transport{
-			DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-		},
-	}
-}
+var curatedHTTPClient = netguard.NewDownloadHTTPClient()
 
 func fetchCurated(ctx context.Context, url string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -421,7 +403,7 @@ func (m *Manager) manualCuratedInstall(uuid string) (string, error) {
 		if m.wasmUUIDByPath(cleanWP) != uuid {
 			continue
 		}
-		if !isSubpath(wasmDir, cleanWP) {
+		if !netguard.IsSubpath(wasmDir, cleanWP) {
 			return "", fmt.Errorf("plugin is registered from %s; remove that external registration before installing", cleanWP)
 		}
 		if manual != "" && manual != cleanWP {

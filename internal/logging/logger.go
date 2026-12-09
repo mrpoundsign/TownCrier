@@ -7,6 +7,12 @@ import (
 // DefaultTailMaxBytes is the maximum number of trailing bytes read by ReadTail when maxBytes <= 0.
 const DefaultTailMaxBytes = pkglogging.DefaultTailMaxBytes
 
+// ParseLogCWDFlag inspects CLI arguments before flag parsing to determine whether
+// rotating logs should also be mirrored to towncrier.log in the current working directory.
+func ParseLogCWDFlag(args []string) bool {
+	return pkglogging.ParseLogCWDFlag(args)
+}
+
 var appLogger = pkglogging.NewAppLogger("com.github.mrpoundsign.towncrier", "towncrier.log")
 
 // Init initializes application logging to a persistent rotating log file and stderr

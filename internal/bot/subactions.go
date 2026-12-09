@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
@@ -2514,16 +2515,6 @@ func (e *Engine) resolveSendChatTargets(sa config.BotSubActionDef, st *execState
 
 const maxBotFileReadBytes = 2 << 20 // 2 MiB guard for bot File I/O reads
 
-func isWithinBaseDir(baseDir, target string) bool {
-	cleanBase := filepath.Clean(baseDir)
-	cleanTarget := filepath.Clean(target)
-	rel, err := filepath.Rel(cleanBase, cleanTarget)
-	if err != nil || rel == "." || rel == ".." {
-		return false
-	}
-	return !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
-}
-
 func resolveBotFilePath(templatePath, baseDir string, interpolate func(string) string) (string, error) {
 	tpl := strings.TrimSpace(templatePath)
 	if tpl == "" {
@@ -2548,7 +2539,7 @@ func resolveBotFilePath(templatePath, baseDir string, interpolate func(string) s
 		}
 		if cleanBase := strings.TrimSpace(baseDir); cleanBase != "" {
 			joined := filepath.Clean(filepath.Join(cleanBase, resolved))
-			if !isWithinBaseDir(cleanBase, joined) {
+			if !netguard.IsSubpath(cleanBase, joined) {
 				return "", fmt.Errorf("file path %q escapes bot data directory", resolved)
 			}
 			return joined, nil
@@ -2568,7 +2559,7 @@ func resolveBotFilePath(templatePath, baseDir string, interpolate func(string) s
 		} else {
 			staticBase = filepath.Dir(prefix)
 		}
-		if !isWithinBaseDir(staticBase, clean) {
+		if !netguard.IsSubpath(staticBase, clean) {
 			return "", fmt.Errorf("file path %q escapes base directory %q", clean, staticBase)
 		}
 	}

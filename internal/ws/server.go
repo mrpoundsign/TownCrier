@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
-	"net/url"
 	"runtime"
 	"slices"
 	"strings"
@@ -23,6 +22,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/internal/ws/controlv1"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
@@ -538,7 +538,7 @@ func (s *Server) Start(host string, port int, authToken string) error {
 			host := s.host
 			s.mu.RUnlock()
 			if expected == "" && req != nil {
-				if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" && !isAllowedLocalOrigin(origin, host) {
+				if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" && !netguard.IsAllowedLocalOrigin(origin, host) {
 					return errors.New("cross-origin websocket connection rejected without auth token")
 				}
 			}
@@ -824,39 +824,12 @@ func (s *Server) checkAuth(r *http.Request) bool {
 	return false
 }
 
-func isAllowedLocalOrigin(origin, serverHost string) bool {
-	trimmed := strings.TrimSpace(origin)
-	if trimmed == "" || strings.EqualFold(trimmed, "null") || strings.HasPrefix(strings.ToLower(trimmed), "file://") {
-		return true
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil {
-		return false
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return false
-	}
-	h := NormalizeHost(parsed.Hostname())
-	if h == "" {
-		return false
-	}
-	if IsLoopbackHost(h) {
-		return true
-	}
-	cleanServerHost := NormalizeHost(serverHost)
-	if cleanServerHost != "" && !IsWildcardHost(cleanServerHost) && strings.EqualFold(h, cleanServerHost) {
-		return true
-	}
-	return false
-}
-
 func (s *Server) withAuthNoCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.RLock()
 		host := s.host
 		s.mu.RUnlock()
-		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !isAllowedLocalOrigin(origin, host) {
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !netguard.IsAllowedLocalOrigin(origin, host) {
 			s.writeHTTPEnvelope(w, r, http.StatusForbidden, &controlv1.ServerEnvelope{
 				Ok:    false,
 				Error: "cross-origin request blocked on diagnostic endpoint",
@@ -884,7 +857,7 @@ func (s *Server) withCORSAndAuth(next http.Handler) http.Handler {
 		if expected != "" {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		} else if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			if !isAllowedLocalOrigin(origin, host) {
+			if !netguard.IsAllowedLocalOrigin(origin, host) {
 				s.writeHTTPEnvelope(w, r, http.StatusForbidden, &controlv1.ServerEnvelope{
 					Ok:    false,
 					Error: "cross-origin request blocked: configure an auth token for cross-origin access",

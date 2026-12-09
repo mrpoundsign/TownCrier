@@ -60,10 +60,12 @@ var (
 	TTSModelsReleaseAPIURL = "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/tts-models"
 
 	manifestMu            sync.Mutex
-	ttsDownloadHTTPClient = newTTSDownloadHTTPClient()
+	ttsDownloadHTTPClient = NewDownloadHTTPClient()
 )
 
-func newTTSDownloadHTTPClient() *http.Client {
+// NewDownloadHTTPClient returns an HTTP client configured with dial, TLS handshake,
+// and response-header timeouts for model archive downloads.
+func NewDownloadHTTPClient() *http.Client {
 	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
 		cloned := tr.Clone()
 		cloned.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext

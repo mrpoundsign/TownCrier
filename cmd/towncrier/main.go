@@ -30,7 +30,6 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/ui"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
-	pkglogging "github.com/mrpoundsign/TownCrier/pkg/logging"
 	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
@@ -123,7 +122,7 @@ func run() error {
 	if earlyLogPath == "" && isolatedConfigDir != "" {
 		earlyLogPath = filepath.Join(isolatedConfigDir, "logs", "towncrier.log")
 	}
-	earlyLogCWD := pkglogging.ParseLogCWDFlag(os.Args)
+	earlyLogCWD := logging.ParseLogCWDFlag(os.Args)
 	logPath, err := logging.InitWithMirror(earlyLogPath, earlyLogCWD)
 	if err != nil {
 		log.Printf("Warning: failed to initialize persistent log file: %v", err)
@@ -133,16 +132,17 @@ func run() error {
 	defer logging.Close()
 	defer logging.RecoverAndExit("main")
 
-	// Direct flag errors to logger
-	flag.CommandLine.SetOutput(log.Writer())
+	// Direct flag errors to logger using an isolated FlagSet so -test.* flags never leak into --help.
+	fs := flag.NewFlagSet("towncrier", flag.ExitOnError)
+	fs.SetOutput(log.Writer())
 
-	logFlag := flag.String("log", "", "Path to custom log file")
-	logCWDFlag := flag.Bool("log-cwd", false, "Also mirror logs to towncrier.log in the current working directory (for testing)")
-	configDirFlag := flag.String("config-dir", "", "Use an isolated configuration and data directory (in-memory secrets, separate instance lock)")
-	twitchChannelFlag := flag.String("twitch-channel", "", "Twitch channel name to configure")
-	pprofFlag := flag.String("pprof", "", "Start pprof HTTP server on address (e.g. 127.0.0.1:6060)")
-	cpuProfileFlag := flag.String("cpuprofile", "", "Write CPU profile to file")
-	flag.Parse()
+	logFlag := fs.String("log", "", "Path to custom log file")
+	logCWDFlag := fs.Bool("log-cwd", false, "Also mirror logs to towncrier.log in the current working directory (for testing)")
+	configDirFlag := fs.String("config-dir", "", "Use an isolated configuration and data directory (in-memory secrets, separate instance lock)")
+	twitchChannelFlag := fs.String("twitch-channel", "", "Twitch channel name to configure")
+	pprofFlag := fs.String("pprof", "", "Start pprof HTTP server on address (e.g. 127.0.0.1:6060)")
+	cpuProfileFlag := fs.String("cpuprofile", "", "Write CPU profile to file")
+	_ = fs.Parse(os.Args[1:])
 	_ = logFlag
 	_ = logCWDFlag
 	_ = configDirFlag

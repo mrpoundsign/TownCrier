@@ -3,9 +3,10 @@ package stt
 import (
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
-	"github.com/abadojack/whatlanggo"
+	"github.com/pemistahl/lingua-go"
 )
 
 // exactHallucinations lists normalized lowercase punctuation-stripped phrases that Whisper
@@ -288,27 +289,43 @@ func hasTagalogLexicalSignal(text string) bool {
 	return hits >= 2
 }
 
-var sttWhatlangByISO = map[string]whatlanggo.Lang{
-	"en": whatlanggo.Eng,
-	"tl": whatlanggo.Tgl,
-	"ja": whatlanggo.Jpn,
-	"es": whatlanggo.Spa,
-	"fr": whatlanggo.Fra,
-	"de": whatlanggo.Deu,
-	"it": whatlanggo.Ita,
-	"pt": whatlanggo.Por,
-	"ko": whatlanggo.Kor,
-	"zh": whatlanggo.Cmn,
-	"ru": whatlanggo.Rus,
-	"hi": whatlanggo.Hin,
-	"id": whatlanggo.Ind,
-	"vi": whatlanggo.Vie,
-	"th": whatlanggo.Tha,
-	"ar": whatlanggo.Arb,
-	"nl": whatlanggo.Nld,
-	"pl": whatlanggo.Pol,
-	"tr": whatlanggo.Tur,
-	"uk": whatlanggo.Ukr,
+var sttLinguaByISO = map[string]lingua.Language{
+	"en": lingua.English,
+	"tl": lingua.Tagalog,
+	"ja": lingua.Japanese,
+	"es": lingua.Spanish,
+	"fr": lingua.French,
+	"de": lingua.German,
+	"it": lingua.Italian,
+	"pt": lingua.Portuguese,
+	"ko": lingua.Korean,
+	"zh": lingua.Chinese,
+	"ru": lingua.Russian,
+	"hi": lingua.Hindi,
+	"id": lingua.Indonesian,
+	"vi": lingua.Vietnamese,
+	"th": lingua.Thai,
+	"ar": lingua.Arabic,
+	"nl": lingua.Dutch,
+	"pl": lingua.Polish,
+	"tr": lingua.Turkish,
+	"uk": lingua.Ukrainian,
+}
+
+var (
+	sttLinguaOnce     sync.Once
+	sttLinguaDetector lingua.LanguageDetector
+)
+
+func getSTTLinguaDetector() lingua.LanguageDetector {
+	sttLinguaOnce.Do(func() {
+		langs := make([]lingua.Language, 0, len(sttLinguaByISO))
+		for _, lang := range sttLinguaByISO {
+			langs = append(langs, lang)
+		}
+		sttLinguaDetector = lingua.NewLanguageDetectorBuilder().FromLanguages(langs...).Build()
+	})
+	return sttLinguaDetector
 }
 
 func hasSpanishLexicalSignal(text string) bool {
@@ -334,25 +351,15 @@ func detectTextLangInAllowed(text string, allowed []string) string {
 	if (len(allowed) == 0 || slices.Contains(allowed, "es")) && hasSpanishLexicalSignal(text) {
 		return "es"
 	}
-	wl := make(map[whatlanggo.Lang]bool, len(allowed))
-	if len(allowed) > 0 {
-		for _, iso := range allowed {
-			if l, ok := sttWhatlangByISO[iso]; ok {
-				wl[l] = true
-			}
+	values := getSTTLinguaDetector().ComputeLanguageConfidenceValues(text)
+	for _, v := range values {
+		if v.Value() < 0.35 {
+			break
 		}
-	} else {
-		for _, l := range sttWhatlangByISO {
-			wl[l] = true
+		iso := NormalizeSpokenLang(strings.ToLower(v.Language().IsoCode639_1().String()))
+		if iso != "" && (len(allowed) == 0 || slices.Contains(allowed, iso)) {
+			return iso
 		}
-	}
-	if len(wl) == 0 {
-		return ""
-	}
-	info := whatlanggo.DetectWithOptions(text, whatlanggo.Options{Whitelist: wl})
-	iso := NormalizeSpokenLang(info.Lang.Iso6391())
-	if iso != "" && info.Confidence >= 0.35 && (len(allowed) == 0 || slices.Contains(allowed, iso)) {
-		return iso
 	}
 	return ""
 }

@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 )
 
 // NetworkInterface describes an active local IPv4 network adapter suitable for LAN binding.
@@ -29,38 +31,17 @@ type OverlayHostOption struct {
 
 // NormalizeHost trims whitespace and strips surrounding brackets on IPv6 literals.
 func NormalizeHost(host string) string {
-	h := strings.TrimSpace(host)
-	if len(h) >= 2 && strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		inner := strings.TrimSpace(h[1 : len(h)-1])
-		if ip := net.ParseIP(inner); ip != nil {
-			return inner
-		}
-	}
-	return h
+	return netguard.NormalizeHost(host)
 }
 
 // IsLoopbackHost reports whether host refers to the local loopback interface.
 func IsLoopbackHost(host string) bool {
-	h := NormalizeHost(host)
-	if h == "" || strings.EqualFold(h, "localhost") {
-		return true
-	}
-	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
+	return netguard.IsLoopbackHost(host)
 }
 
 // IsWildcardHost reports whether host is an unspecified/all-interfaces bind address.
 func IsWildcardHost(host string) bool {
-	h := NormalizeHost(host)
-	if h == "0.0.0.0" || h == "::" || h == "*" {
-		return true
-	}
-	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsUnspecified()
-	}
-	return false
+	return netguard.IsWildcardHost(host)
 }
 
 // JoinHostPort formats host and port using net.JoinHostPort after normalizing brackets.
@@ -69,14 +50,7 @@ func JoinHostPort(host string, port int) string {
 }
 
 func isLoopbackRemoteAddr(remoteAddr string) bool {
-	raw := strings.TrimSpace(remoteAddr)
-	if raw == "" {
-		return false
-	}
-	if host, _, err := net.SplitHostPort(raw); err == nil {
-		return IsLoopbackHost(host)
-	}
-	return IsLoopbackHost(raw)
+	return netguard.IsLoopbackAddr(remoteAddr)
 }
 
 var virtualAdapterKeywords = []string{
