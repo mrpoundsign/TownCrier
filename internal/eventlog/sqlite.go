@@ -335,7 +335,31 @@ func getUserVersion(db *sql.DB) int {
 	return ver
 }
 
+func validateSQLIdentifier(ident string) error {
+	if ident == "" {
+		return errors.New("sql identifier cannot be empty")
+	}
+	for i := 0; i < len(ident); i++ {
+		c := ident[i]
+		isAlpha := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha && c != '_' {
+				return fmt.Errorf("invalid sql identifier %q", ident)
+			}
+			continue
+		}
+		if !isAlpha && !isDigit && c != '_' {
+			return fmt.Errorf("invalid sql identifier %q", ident)
+		}
+	}
+	return nil
+}
+
 func tableColumns(db *sql.DB, tableName string) (map[string]bool, error) {
+	if err := validateSQLIdentifier(tableName); err != nil {
+		return nil, err
+	}
 	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s);", tableName))
 	if err != nil {
 		return nil, err
@@ -389,11 +413,17 @@ func needsMigration(db *sql.DB, userVersion int) bool {
 }
 
 func ensureColumns(db *sql.DB, tableName string, specs []columnSpec) error {
+	if err := validateSQLIdentifier(tableName); err != nil {
+		return fmt.Errorf("invalid table name %q: %w", tableName, err)
+	}
 	existing, err := tableColumns(db, tableName)
 	if err != nil {
 		return fmt.Errorf("inspect columns of %s: %w", tableName, err)
 	}
 	for _, spec := range specs {
+		if err := validateSQLIdentifier(spec.name); err != nil {
+			return fmt.Errorf("invalid column name %q: %w", spec.name, err)
+		}
 		if existing[spec.name] {
 			continue
 		}
@@ -1538,8 +1568,14 @@ func buildWhereClause(filter QueryFilter) (string, []any) {
 	}
 
 	// 4. Platform & Channel filters
+	kfLower := strings.ToLower(strings.TrimSpace(filter.KindFilter))
+	allowSTT := filter.ShowSTT || kfLower == "stt"
 	if plat := strings.ToLower(strings.TrimSpace(filter.Platform)); plat != "" && plat != "all" && plat != "all platforms" {
-		whereClauses = append(whereClauses, "LOWER(TRIM(platform)) = ?")
+		if allowSTT {
+			whereClauses = append(whereClauses, "(LOWER(TRIM(platform)) = ? OR kind = 'stt')")
+		} else {
+			whereClauses = append(whereClauses, "LOWER(TRIM(platform)) = ?")
+		}
 		args = append(args, plat)
 	}
 	if ch := strings.TrimSpace(filter.Channel); ch != "" && !strings.EqualFold(ch, "all") {
@@ -1548,13 +1584,19 @@ func buildWhereClause(filter QueryFilter) (string, []any) {
 	}
 
 	// 5. Event Kind filter
-	switch strings.ToLower(strings.TrimSpace(filter.KindFilter)) {
+	switch kfLower {
 	case "", "all":
-		// no filter
+		if !filter.ShowSTT {
+			whereClauses = append(whereClauses, "kind != 'stt'")
+		}
 	case "chat", "message":
-		whereClauses = append(whereClauses, "kind = 'message'")
+		if filter.ShowSTT {
+			whereClauses = append(whereClauses, "kind IN ('message', 'stt')")
+		} else {
+			whereClauses = append(whereClauses, "kind = 'message'")
+		}
 	case "alerts":
-		whereClauses = append(whereClauses, "kind NOT IN ('message', 'moderation')")
+		whereClauses = append(whereClauses, "kind NOT IN ('message', 'moderation', 'stt')")
 	case "follow":
 		whereClauses = append(whereClauses, "kind = 'follow'")
 	case "sub":
@@ -1567,6 +1609,8 @@ func buildWhereClause(filter QueryFilter) (string, []any) {
 		whereClauses = append(whereClauses, "kind = 'redemption'")
 	case "moderation":
 		whereClauses = append(whereClauses, "kind = 'moderation'")
+	case "stt":
+		whereClauses = append(whereClauses, "kind = 'stt'")
 	default:
 		whereClauses = append(whereClauses, "LOWER(kind) = LOWER(?)")
 		args = append(args, strings.TrimSpace(filter.KindFilter))
@@ -1590,14 +1634,14 @@ func buildWhereClause(filter QueryFilter) (string, []any) {
 	}
 
 	if uq != "" && !hasUserFTS {
-		likePat := "%" + strings.ToLower(uq) + "%"
-		whereClauses = append(whereClauses, "(LOWER(user_id) LIKE ? OR LOWER(user_name) LIKE ? OR LOWER(display_name) LIKE ?)")
+		likePat := "%" + escapeSQLLike(strings.ToLower(uq)) + "%"
+		whereClauses = append(whereClauses, `(LOWER(user_id) LIKE ? ESCAPE '\' OR LOWER(user_name) LIKE ? ESCAPE '\' OR LOWER(display_name) LIKE ? ESCAPE '\')`)
 		args = append(args, likePat, likePat, likePat)
 	}
 
 	if tq != "" && !hasTextFTS {
-		likePat := "%" + strings.ToLower(tq) + "%"
-		whereClauses = append(whereClauses, "(LOWER(raw_text) LIKE ? OR LOWER(translated_text) LIKE ? OR LOWER(spoken_text) LIKE ? OR LOWER(item_name) LIKE ? OR LOWER(reward_title) LIKE ? OR LOWER(recipient) LIKE ?)")
+		likePat := "%" + escapeSQLLike(strings.ToLower(tq)) + "%"
+		whereClauses = append(whereClauses, `(LOWER(raw_text) LIKE ? ESCAPE '\' OR LOWER(translated_text) LIKE ? ESCAPE '\' OR LOWER(spoken_text) LIKE ? ESCAPE '\' OR LOWER(item_name) LIKE ? ESCAPE '\' OR LOWER(reward_title) LIKE ? ESCAPE '\' OR LOWER(recipient) LIKE ? ESCAPE '\')`)
 		args = append(args, likePat, likePat, likePat, likePat, likePat, likePat)
 	}
 
@@ -1615,8 +1659,8 @@ func buildWhereClause(filter QueryFilter) (string, []any) {
 			whereClauses = append(whereClauses, "(passed_filters = 1 AND spoken = 0 AND outcome != ?)")
 			args = append(args, string(OutcomeQueued))
 		case FilterOutcomeFilteredOut:
-			whereClauses = append(whereClauses, "(passed_filters = 0 AND outcome != ?)")
-			args = append(args, string(OutcomeModerationEvent))
+			whereClauses = append(whereClauses, "(passed_filters = 0 AND outcome != ? AND outcome != ?)")
+			args = append(args, string(OutcomeModerationEvent), string(OutcomeSTT))
 		case FilterOutcomeModeration:
 			whereClauses = append(whereClauses, "(outcome = ? OR outcome = ?)")
 			args = append(args, string(OutcomeModerationEvent), string(OutcomeDroppedModeration))
@@ -1654,6 +1698,13 @@ func buildWhereClause(filter QueryFilter) (string, []any) {
 	return whereSQL, args
 }
 
+func escapeSQLLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
 // ftsTrigramColumnExpr formats an FTS5 column-filter phrase query for the trigram tokenizer
 // when rawQuery contains at least 3 runes.
 func ftsTrigramColumnExpr(cols, rawQuery string) (string, bool) {
@@ -1666,7 +1717,7 @@ func ftsTrigramColumnExpr(cols, rawQuery string) (string, bool) {
 
 func isSummaryEmptyForKindFilter(kindFilter string) bool {
 	switch strings.ToLower(strings.TrimSpace(kindFilter)) {
-	case "chat", "message", "moderation":
+	case "chat", "message", "moderation", "stt":
 		return true
 	default:
 		return false
@@ -1697,7 +1748,7 @@ func (s *SQLiteBackend) Summarize(ctx context.Context, filter QueryFilter) (*Que
 func (s *SQLiteBackend) computeSummaryLocked(ctx context.Context, whereSQL string, args []any) (QuerySummary, error) {
 	var summary QuerySummary
 
-	extraCond := "kind NOT IN ('message', 'moderation') AND kind != ''"
+	extraCond := "kind NOT IN ('message', 'moderation', 'stt') AND kind != ''"
 	fullWhere := " WHERE " + extraCond
 	if whereSQL != "" {
 		fullWhere = whereSQL + " AND " + extraCond

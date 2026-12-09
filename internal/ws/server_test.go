@@ -1539,3 +1539,112 @@ func TestOverlayChatGroupMessages(t *testing.T) {
 	}
 }
 
+func TestCORSAndOriginHardening(t *testing.T) {
+	ctrl := &mockController{mode: "always", volume: 1.0}
+	srv := NewServer(ctrl)
+	if err := srv.Start("127.0.0.1", 0, ""); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	baseURL := "http://" + srv.Addr()
+	wsURL := "ws://" + srv.Addr() + "/ws"
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	// 1. Cross-origin HTTP request without auth token must be rejected with 403 and no ACAO header.
+	reqEvil, _ := http.NewRequest(http.MethodGet, baseURL+"/api/status", nil)
+	reqEvil.Header.Set("Origin", "https://evil.example.com")
+	resEvil, err := client.Do(reqEvil)
+	if err != nil {
+		t.Fatalf("GET /api/status evil origin failed: %v", err)
+	}
+	_ = resEvil.Body.Close()
+	if resEvil.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin /api/status without auth token, got %d", resEvil.StatusCode)
+	}
+	if acao := resEvil.Header.Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("expected empty Access-Control-Allow-Origin on 403, got %q", acao)
+	}
+
+	// 2. Local loopback Origin is allowed and echoed instead of wildcard when unauthenticated.
+	reqLocal, _ := http.NewRequest(http.MethodGet, baseURL+"/api/status", nil)
+	reqLocal.Header.Set("Origin", "http://localhost:3000")
+	resLocal, err := client.Do(reqLocal)
+	if err != nil {
+		t.Fatalf("GET /api/status local origin failed: %v", err)
+	}
+	_ = resLocal.Body.Close()
+	if resLocal.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for loopback Origin /api/status, got %d", resLocal.StatusCode)
+	}
+	if acao := resLocal.Header.Get("Access-Control-Allow-Origin"); acao != "http://localhost:3000" {
+		t.Fatalf("expected echoed Access-Control-Allow-Origin, got %q", acao)
+	}
+
+	// 3. Cross-origin WebSocket handshake without auth token must be rejected.
+	wsCfgEvil, err := websocket.NewConfig(wsURL, "https://evil.example.com")
+	if err != nil {
+		t.Fatalf("NewConfig failed: %v", err)
+	}
+	if conn, dialErr := websocket.DialConfig(wsCfgEvil); dialErr == nil {
+		_ = conn.Close()
+		t.Fatal("expected cross-origin /ws handshake without auth token to fail")
+	}
+
+	// 4. Loopback WebSocket handshake without auth token succeeds.
+	wsCfgLocal, err := websocket.NewConfig(wsURL, "http://127.0.0.1:8765")
+	if err != nil {
+		t.Fatalf("NewConfig local failed: %v", err)
+	}
+	connLocal, dialErr := websocket.DialConfig(wsCfgLocal)
+	if dialErr != nil {
+		t.Fatalf("expected loopback /ws handshake to succeed, got %v", dialErr)
+	}
+	_ = connLocal.Close()
+
+	// 5. /debug/pprof/ must never emit Access-Control-Allow-Origin and must reject non-local Origins.
+	reqPprofEvil, _ := http.NewRequest(http.MethodGet, baseURL+"/debug/pprof/", nil)
+	reqPprofEvil.Header.Set("Origin", "https://evil.example.com")
+	resPprofEvil, err := client.Do(reqPprofEvil)
+	if err != nil {
+		t.Fatalf("GET /debug/pprof/ evil origin failed: %v", err)
+	}
+	_ = resPprofEvil.Body.Close()
+	if resPprofEvil.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin /debug/pprof/, got %d", resPprofEvil.StatusCode)
+	}
+	if acao := resPprofEvil.Header.Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("expected no Access-Control-Allow-Origin on /debug/pprof/, got %q", acao)
+	}
+
+	reqPprofLocal, _ := http.NewRequest(http.MethodGet, baseURL+"/debug/pprof/", nil)
+	resPprofLocal, err := client.Do(reqPprofLocal)
+	if err != nil {
+		t.Fatalf("GET /debug/pprof/ local failed: %v", err)
+	}
+	_ = resPprofLocal.Body.Close()
+	if resPprofLocal.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for local /debug/pprof/, got %d", resPprofLocal.StatusCode)
+	}
+	if acao := resPprofLocal.Header.Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("expected no Access-Control-Allow-Origin on /debug/pprof/ 200, got %q", acao)
+	}
+
+	// 6. With an auth token configured, cross-origin requests with valid Bearer token are allowed.
+	srv.SetAuthToken("secret-token-123")
+	reqAuthed, _ := http.NewRequest(http.MethodGet, baseURL+"/api/status", nil)
+	reqAuthed.Header.Set("Origin", "https://remote.example.com")
+	reqAuthed.Header.Set("Authorization", "Bearer secret-token-123")
+	resAuthed, err := client.Do(reqAuthed)
+	if err != nil {
+		t.Fatalf("GET /api/status authed failed: %v", err)
+	}
+	_ = resAuthed.Body.Close()
+	if resAuthed.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for authed cross-origin /api/status, got %d", resAuthed.StatusCode)
+	}
+	if acao := resAuthed.Header.Get("Access-Control-Allow-Origin"); acao != "*" {
+		t.Fatalf("expected Access-Control-Allow-Origin=* when token configured, got %q", acao)
+	}
+}
+

@@ -213,9 +213,9 @@ func TestSherpaEngineSynthesis(t *testing.T) {
 		t.Skip("local Kokoro model not installed, skipping live synthesis test")
 	}
 
-	engine, err := NewFamilySherpaEngine(ModelKokoro, modelDir, 2, false)
+	engine, err := NewFamilySherpaEngineWithComputeMode(ModelKokoro, modelDir, 2, ComputeModeCPULowRAM)
 	if err != nil {
-		t.Fatalf("NewFamilySherpaEngine failed: %v", err)
+		t.Fatalf("NewFamilySherpaEngineWithComputeMode failed: %v", err)
 	}
 	defer func() { _ = engine.Close() }()
 
@@ -409,9 +409,9 @@ func TestSherpaEnginePausePunctuation(t *testing.T) {
 		t.Skip("local Kokoro model not installed, skipping live pause punctuation test")
 	}
 
-	kokoro, err := NewFamilySherpaEngine(ModelKokoro, modelDir, 2, false)
+	kokoro, err := NewFamilySherpaEngineWithComputeMode(ModelKokoro, modelDir, 2, ComputeModeCPULowRAM)
 	if err != nil {
-		t.Fatalf("NewFamilySherpaEngine(kokoro) failed: %v", err)
+		t.Fatalf("NewFamilySherpaEngineWithComputeMode(kokoro) failed: %v", err)
 	}
 	defer func() { _ = kokoro.Close() }()
 
@@ -447,9 +447,9 @@ func TestSherpaEnginePausePunctuation(t *testing.T) {
 
 	if IsModelFamilyInstalled(modelDir, ModelSupertonic, false) {
 		superDir := ModelFamilyDir(modelDir, ModelSupertonic)
-		superEng, sErr := NewFamilySherpaEngine(ModelSupertonic, superDir, 2, false)
+		superEng, sErr := NewFamilySherpaEngineWithComputeMode(ModelSupertonic, superDir, 2, ComputeModeCPULowRAM)
 		if sErr != nil {
-			t.Fatalf("NewFamilySherpaEngine(supertonic) failed: %v", sErr)
+			t.Fatalf("NewFamilySherpaEngineWithComputeMode(supertonic) failed: %v", sErr)
 		}
 		defer func() { _ = superEng.Close() }()
 

@@ -315,7 +315,7 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 	// Verify that a very long message wraps vertically and never expands the table's MinSize width
 	baseMinW := lv.listBox.MinSize().Width
 	longMsg := strings.Repeat("supercalifragilisticexpialidocious ", 30)
-	row, _ := lv.buildLogRowWithRef(0, eventlog.Entry{
+	row, _ := lv.buildLogRowWithRefAndStyle(0, eventlog.Entry{
 		CreatedAt:     time.Now(),
 		Platform:      "twitch",
 		Channel:       "testchannel",
@@ -326,7 +326,7 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 		PassedFilters: true,
 		Spoken:        true,
 		Outcome:       eventlog.OutcomeSpoken,
-	})
+	}, lv.effectiveLogStyle(), false)
 	if row.MinSize().Width > 900 {
 		t.Errorf("expected long message row MinSize().Width <= 900 (clamped), got %v", row.MinSize().Width)
 	}
@@ -346,7 +346,7 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 		t.Fatalf("unexpected emote tokens: %+v", tokens)
 	}
 
-	emoteRow, _ := lv.buildLogRowWithRef(1, eventlog.Entry{
+	emoteRow, _ := lv.buildLogRowWithRefAndStyle(1, eventlog.Entry{
 		CreatedAt:     time.Now(),
 		Platform:      "twitch",
 		Channel:       "testchannel",
@@ -358,7 +358,7 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 		PassedFilters: true,
 		Spoken:        true,
 		Outcome:       eventlog.OutcomeSpoken,
-	})
+	}, lv.effectiveLogStyle(), false)
 	if emoteRow.MinSize().Width > 900 {
 		t.Errorf("expected emote message row MinSize().Width <= 900, got %v", emoteRow.MinSize().Width)
 	}
@@ -540,7 +540,7 @@ func TestLogsViewStreamSessionAndTotalsSummary(t *testing.T) {
 		ItemName:   "Sub Gift",
 		UnitAmount: 1,
 	}
-	row, _ := lv.buildLogRowWithRef(0, rolesEntry)
+	row, _ := lv.buildLogRowWithRefAndStyle(0, rolesEntry, lv.effectiveLogStyle(), false)
 	if row == nil {
 		t.Fatal("expected non-nil row")
 	}
@@ -1795,7 +1795,7 @@ func TestLogsViewScaledRowWidgets(t *testing.T) {
 		Outcome:        eventlog.OutcomeQueued,
 	}
 
-	_, cached := lv.buildLogRowWithRef(0, entry)
+	_, cached := lv.buildLogRowWithRefAndStyle(0, entry, lv.effectiveLogStyle(), false)
 	if cached == nil || cached.rowCols == nil || len(cached.rowCols.Objects) < 5 {
 		t.Fatal("expected 5 columns in cached row")
 	}
@@ -2989,5 +2989,185 @@ func TestLiveLogPresetDirectFilterAndLegacyLabels(t *testing.T) {
 	popView.mu.Unlock()
 	if afterCloseLen != 1 {
 		t.Fatalf("entries len after Close()+RefreshQuery() = %d, want unchanged 1", afterCloseLen)
+	}
+}
+
+func TestLogsViewSTTControlsRowRenderingAndRetention(t *testing.T) {
+	if got := canonicalEventTypeOption("stt"); got != eventTypeSTT {
+		t.Fatalf("canonicalEventTypeOption(stt) = %q, want %q", got, eventTypeSTT)
+	}
+
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("TestSTTLogs")
+	defer w.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "events.db")
+	backend, err := eventlog.NewSQLiteBackend(dbPath)
+	if err != nil {
+		t.Fatalf("failed to open sqlite backend: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	mgr := eventlog.NewManager(eventlog.RetentionPolicy{
+		ChatRetentionDays:  30,
+		EventRetentionDays: 90,
+	}, backend)
+	defer func() { _ = mgr.Close() }()
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	sess.SetEventLogger(mgr)
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, entry := range []*eventlog.Entry{
+		{
+			ID:            "tw-msg-1",
+			CreatedAt:     now.Add(-3 * time.Minute),
+			Platform:      "twitch",
+			Channel:       "streamer",
+			Kind:          "message",
+			UserID:        "u1",
+			UserName:      "alice",
+			DisplayName:   "Alice",
+			RawText:       "hello twitch",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "stt-1",
+			CreatedAt:     now.Add(-2 * time.Minute),
+			Platform:      "stt",
+			Kind:          "stt",
+			RawText:       "mic check one two",
+			SourceLang:    "en",
+			Outcome:       eventlog.OutcomeSTT,
+			OutcomeDetail: "en • 75ms",
+		},
+		{
+			ID:             "stt-cmd",
+			CreatedAt:      now.Add(-1 * time.Minute),
+			Platform:       "stt",
+			Kind:           "stt",
+			RawText:        "clip that",
+			TranslatedText: "それをクリップして",
+			SourceLang:     "en",
+			Outcome:        eventlog.OutcomeSTT,
+			OutcomeDetail:  "en • 90ms • Fired: Clip That",
+		},
+	} {
+		if err := mgr.Append(ctx, entry); err != nil {
+			t.Fatalf("Append %s failed: %v", entry.ID, err)
+		}
+	}
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	if lv.Build() == nil {
+		t.Fatal("expected non-nil LogsView.Build()")
+	}
+
+	entryIDs := func(view *LogsView) []string {
+		view.mu.Lock()
+		defer view.mu.Unlock()
+		ids := make([]string, len(view.entries))
+		for i, e := range view.entries {
+			ids[i] = e.ID
+		}
+		return ids
+	}
+
+	// 1. Default Search History excludes STT
+	if lv.showSTTCheck == nil || lv.showSTTCheck.Checked {
+		t.Fatal("expected showSTTCheck to exist and default to unchecked")
+	}
+	if got := entryIDs(lv); !slices.Equal(got, []string{"tw-msg-1"}) {
+		t.Fatalf("default entries = %v, want [tw-msg-1]", got)
+	}
+
+	// 2. Enabling Show STT reveals STT alongside chat (even with Platform=Twitch)
+	lv.platformSel.SetSelected("Twitch")
+	lv.showSTTCheck.SetChecked(true)
+	if got := entryIDs(lv); !slices.Equal(got, []string{"stt-cmd", "stt-1", "tw-msg-1"}) {
+		t.Fatalf("ShowSTT+Twitch entries = %v, want [stt-cmd stt-1 tw-msg-1]", got)
+	}
+
+	// 3. Selecting Voice (STT) Event Type shows only STT rows even when Show STT is unchecked
+	lv.showSTTCheck.SetChecked(false)
+	lv.eventTypeSel.SetSelected(eventTypeSTT)
+	if got := entryIDs(lv); !slices.Equal(got, []string{"stt-cmd", "stt-1"}) {
+		t.Fatalf("Voice (STT) EventType entries = %v, want [stt-cmd stt-1]", got)
+	}
+
+	// 4. STT row rendering: empty user cell (no clickable label), non-clickable status cell, STT badge, Voice Cmd pill
+	_, cachedPlain := lv.buildLogRowWithRefAndStyle(0, eventlog.Entry{
+		ID:            "stt-1",
+		CreatedAt:     now,
+		Platform:      "stt",
+		Kind:          "stt",
+		RawText:       "mic check one two",
+		Outcome:       eventlog.OutcomeSTT,
+		OutcomeDetail: "en • 75ms",
+	}, lv.effectiveLogStyle(), false)
+	if userLbl := unwrapHoverCellLabel(cachedPlain.rowCols.Objects[2]); userLbl != nil {
+		t.Fatalf("expected STT user cell to be empty with no label, got %q", userLbl.Text)
+	}
+	if got := logAlertBadgeLabel(cachedPlain.entry); got != "STT" {
+		t.Fatalf("logAlertBadgeLabel = %q, want STT", got)
+	}
+
+	_, cachedCmd := lv.buildLogRowWithRefAndStyle(1, eventlog.Entry{
+		ID:            "stt-cmd",
+		CreatedAt:     now,
+		Platform:      "stt",
+		Kind:          "stt",
+		RawText:       "clip that",
+		Outcome:       eventlog.OutcomeSTT,
+		OutcomeDetail: "en • 90ms • Fired: Clip That",
+	}, lv.effectiveLogStyle(), false)
+	if cachedCmd.ttsStatusCell == nil {
+		t.Fatal("expected non-nil ttsStatusCell on STT command row")
+	}
+
+	// 5. Live Log preset ShowSTT filtering
+	popView := NewLogsView(w, sess)
+	defer popView.Close()
+	if popView.buildZeroChrome(config.LiveLogPreset{
+		ID:          "stt-live",
+		Name:        "With Mic",
+		SessionMode: "all",
+		Platform:    "Twitch",
+		EventType:   eventTypeAll,
+		ShowSTT:     true,
+	}) == nil {
+		t.Fatal("expected non-nil zeroChrome view")
+	}
+	if got := entryIDs(popView); !slices.Equal(got, []string{"stt-cmd", "stt-1", "tw-msg-1"}) {
+		t.Fatalf("zeroChrome ShowSTT entries = %v, want [stt-cmd stt-1 tw-msg-1]", got)
+	}
+	popView.applyLivePreset(config.LiveLogPreset{
+		ID:          "stt-live",
+		Name:        "No Mic",
+		SessionMode: "all",
+		Platform:    "Twitch",
+		EventType:   eventTypeAll,
+		ShowSTT:     false,
+	})
+	if got := entryIDs(popView); !slices.Equal(got, []string{"tw-msg-1"}) {
+		t.Fatalf("zeroChrome ShowSTT=false entries = %v, want [tw-msg-1]", got)
+	}
+
+	// 6. Retention Log STT Transcripts toggle updates config and disables when event logging is off
+	if lv.logSTTCheck == nil || !lv.logSTTCheck.Checked {
+		t.Fatal("expected logSTTCheck to exist and default to checked")
+	}
+	lv.logSTTCheck.SetChecked(false)
+	if sess.Config().Logging.EffectiveLogSTT() {
+		t.Fatal("expected LogSTT=false after unchecking logSTTCheck")
+	}
+	lv.enableLogCheck.SetChecked(false)
+	if !lv.logSTTCheck.Disabled() {
+		t.Fatal("expected logSTTCheck to be disabled when Enable Event Logging is unchecked")
 	}
 }

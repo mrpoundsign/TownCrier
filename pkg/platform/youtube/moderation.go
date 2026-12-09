@@ -556,18 +556,6 @@ func (c *Connector) handleUnauthorizedToken(ctx context.Context, failedToken str
 	return "", errors.New("youtube OAuth not configured")
 }
 
-// discoverAuthenticatedBroadcast returns the first active broadcast from discoverAuthenticatedBroadcasts.
-func (c *Connector) discoverAuthenticatedBroadcast(ctx context.Context) (videoID, liveChatID string, err error) {
-	streams, err := c.discoverAuthenticatedBroadcasts(ctx)
-	if err != nil {
-		return "", "", err
-	}
-	if len(streams) == 0 {
-		return "", "", errors.New("no active YouTube liveChatId found for stream")
-	}
-	return streams[0].VideoID, streams[0].LiveChatID, nil
-}
-
 // discoverAuthenticatedBroadcasts checks the authenticated user's active YouTube broadcasts via
 // GET /liveBroadcasts?part=id,snippet,status&mine=true&broadcastType=all (1 quota unit), with fallback
 // to broadcastStatus=active. This enables discovering multiple concurrent broadcasts (e.g. horizontal + vertical)

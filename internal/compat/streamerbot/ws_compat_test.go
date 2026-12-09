@@ -710,3 +710,48 @@ func TestWSServerChatRDPayloadsAndDebugToggle(t *testing.T) {
 	require.Equal(t, true, yu["isSponsor"])
 	require.Contains(t, yu["url"], "UCuser")
 }
+
+func TestWSServerOriginHardening(t *testing.T) {
+	t.Parallel()
+	srv := NewWSServer(&mockWSBackend{})
+	srv.SetSharedEnabled(true)
+	defer func() { _ = srv.Close() }()
+
+	ts := httptest.NewServer(srv.HTTPHandler())
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	// 1. Non-local Origin HTTP request without password must be rejected with 403.
+	reqEvil, _ := http.NewRequest(http.MethodGet, ts.URL, nil)
+	reqEvil.Header.Set("Origin", "https://evil.example.com")
+	resEvil, err := client.Do(reqEvil)
+	require.NoError(t, err)
+	_ = resEvil.Body.Close()
+	require.Equal(t, http.StatusForbidden, resEvil.StatusCode)
+	require.Empty(t, resEvil.Header.Get("Access-Control-Allow-Origin"))
+
+	// 2. Non-local Origin WebSocket handshake without password must fail.
+	evilCfg, err := websocket.NewConfig(wsURL, "https://evil.example.com")
+	require.NoError(t, err)
+	if conn, dialErr := websocket.DialConfig(evilCfg); dialErr == nil {
+		_ = conn.Close()
+		t.Fatal("expected cross-origin /sb-ws handshake without password to fail")
+	}
+
+	// 3. Loopback Origin WebSocket handshake without password succeeds.
+	localCfg, err := websocket.NewConfig(wsURL, "http://127.0.0.1:8080")
+	require.NoError(t, err)
+	connLocal, err := websocket.DialConfig(localCfg)
+	require.NoError(t, err)
+	_ = connLocal.Close()
+
+	// 4. With password set, cross-origin handshake is allowed (protected by SB challenge auth).
+	srv.SetPassword("sb-secret")
+	passCfg, err := websocket.NewConfig(wsURL, "https://remote.example.com")
+	require.NoError(t, err)
+	connPass, err := websocket.DialConfig(passCfg)
+	require.NoError(t, err)
+	_ = connPass.Close()
+}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
+	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -1449,10 +1450,6 @@ func (s *Session) finalizeOrClearOrphanedPartial(uttID string) {
 	}
 }
 
-func (s *Session) processUtteranceSamples(samples []float32) {
-	s.processUtteranceSamplesWithID(samples, "")
-}
-
 func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string) {
 	cfg := s.Config()
 	if cfg == nil || !cfg.EffectiveVoiceDetectionEnabled() {
@@ -1526,18 +1523,119 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 	}
 
 	if !cfg.EffectiveVoiceSubtitlesEnabled() || s.IsVoiceSubtitlesPaused() {
+		s.recordSTTEventLog(cfg, eval, ws.SubtitleEvent{})
 		s.sttTranscribing.Store(false)
 		s.notifySTTStatus("")
 		return
 	}
 
-	_, trErr := s.processVoiceSubtitleTextWithID(context.Background(), tr.Text, tr.DetectedLang, uttID)
+	subEv, trErr := s.processVoiceSubtitleTextWithID(context.Background(), tr.Text, tr.DetectedLang, uttID)
+	s.recordSTTEventLog(cfg, eval, subEv)
 	s.sttTranscribing.Store(false)
 	if trErr != nil {
 		s.notifySTTStatus("Subtitle translation warning: " + trErr.Error())
 	} else {
 		s.notifySTTStatus("")
 	}
+}
+
+func (s *Session) recordSTTEventLog(cfg *config.Config, eval bot.VoiceTranscriptEvent, subEv ws.SubtitleEvent) {
+	rawText := strings.TrimSpace(eval.RawText)
+	if cfg == nil || !cfg.Logging.Enabled || !cfg.Logging.EffectiveLogSTT() || rawText == "" {
+		return
+	}
+	elog := s.EventLogger()
+	if elog == nil || !elog.IsEnabled() {
+		return
+	}
+
+	ts := eval.Timestamp.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+
+	sourceLang := translate.NormalizeLangCode(eval.DetectedLang)
+	if sourceLang == "" {
+		sourceLang = translate.NormalizeLangCode(subEv.SourceLang)
+	}
+
+	type transLine struct {
+		lang string
+		text string
+	}
+	var transLines []transLine
+	for _, line := range subEv.Lines {
+		if line.IsOriginal {
+			continue
+		}
+		txt := strings.TrimSpace(line.Text)
+		if txt == "" || strings.EqualFold(txt, rawText) {
+			continue
+		}
+		transLines = append(transLines, transLine{
+			lang: strings.ToUpper(translate.NormalizeLangCode(line.Lang)),
+			text: txt,
+		})
+	}
+	var translatedText string
+	switch len(transLines) {
+	case 0:
+	case 1:
+		translatedText = transLines[0].text
+	default:
+		parts := make([]string, 0, len(transLines))
+		for _, tl := range transLines {
+			if tl.lang != "" {
+				parts = append(parts, fmt.Sprintf("[%s] %s", tl.lang, tl.text))
+			} else {
+				parts = append(parts, tl.text)
+			}
+		}
+		translatedText = strings.Join(parts, " • ")
+	}
+
+	var detailParts []string
+	if sourceLang != "" {
+		detailParts = append(detailParts, sourceLang)
+	}
+	if eval.DecodeMs > 0 {
+		detailParts = append(detailParts, fmt.Sprintf("%dms", eval.DecodeMs))
+	}
+	var firedNames []string
+	for _, m := range eval.Matches {
+		if !m.Fired {
+			continue
+		}
+		name := strings.TrimSpace(m.CommandName)
+		if name == "" {
+			name = strings.TrimSpace(m.Phrase)
+		}
+		if name != "" {
+			firedNames = append(firedNames, name)
+		}
+	}
+	if len(firedNames) > 0 {
+		detailParts = append(detailParts, "Fired: "+strings.Join(firedNames, ", "))
+	} else if eval.WakeState == "armed" {
+		detailParts = append(detailParts, "Wake word armed")
+	}
+
+	s.recordEventLog(&eventlog.Entry{
+		ID:             fmt.Sprintf("stt-%d-%d", ts.UnixNano(), s.sttSeq.Add(1)),
+		SessionID:      s.ActiveSessionID(),
+		CreatedAt:      ts,
+		UpdatedAt:      ts,
+		Platform:       "stt",
+		Kind:           "stt",
+		IsPaidOrEvent:  false,
+		RawText:        rawText,
+		TranslatedText: translatedText,
+		SourceLang:     sourceLang,
+		PassedFilters:  false,
+		Spoken:         false,
+		Outcome:        eventlog.OutcomeSTT,
+		OutcomeDetail:  strings.Join(detailParts, " • "),
+	})
 }
 
 // ProcessVoiceSubtitleText translates a recognized (or test) phrase across all configured VoiceSubtitles.TargetLanguages,

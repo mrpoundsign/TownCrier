@@ -179,6 +179,7 @@
   .plat.youtube { background: #FF0033; }
   .plat.kick { background: #53FC18; color: #090D16; }
   .plat.tiktok { background: #00F2FE; color: #090D16; }
+  .plat.stt { background: #0284C7; color: #F8FAFC; }
   .user {
     font-weight: 700;
     color: var(--accent);
@@ -397,6 +398,7 @@
   function outcomeIcon(outcome, spoken) {
     if (spoken || outcome === 'spoken') return '🗣️';
     if (outcome === 'queued') return '⏳';
+    if (outcome === 'stt') return '🎙️';
     return '';
   }
 

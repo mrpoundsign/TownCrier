@@ -14,6 +14,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"slices"
 	"sort"
@@ -315,9 +316,55 @@ func (s *WSServer) dedicatedHandler() http.Handler {
 	return s.endpointHandler(true)
 }
 
+func isAllowedSBLocalOrigin(origin, serverHost string) bool {
+	trimmed := strings.TrimSpace(origin)
+	if trimmed == "" || strings.EqualFold(trimmed, "null") || strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		return true
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	h := strings.Trim(strings.TrimSpace(parsed.Hostname()), "[]")
+	if h == "" {
+		return false
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	cleanServerHost := strings.Trim(strings.TrimSpace(serverHost), "[]")
+	if cleanServerHost != "" && cleanServerHost != "0.0.0.0" && cleanServerHost != "::" && cleanServerHost != "*" {
+		if ip := net.ParseIP(cleanServerHost); ip == nil || !ip.IsUnspecified() {
+			if strings.EqualFold(h, cleanServerHost) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *WSServer) endpointHandler(dedicated bool) http.Handler {
 	wsSrv := websocket.Server{
-		Handshake: func(_ *websocket.Config, _ *http.Request) error {
+		Handshake: func(_ *websocket.Config, req *http.Request) error {
+			s.mu.RLock()
+			hasPass := s.password != ""
+			host := ""
+			if dedicated {
+				host = s.dedicatedHost
+			}
+			s.mu.RUnlock()
+			if !hasPass && req != nil {
+				if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" && !isAllowedSBLocalOrigin(origin, host) {
+					return errors.New("cross-origin websocket connection rejected without Streamer.bot password")
+				}
+			}
 			return nil
 		},
 		Handler: func(conn *websocket.Conn) {
@@ -325,7 +372,26 @@ func (s *WSServer) endpointHandler(dedicated bool) http.Handler {
 		},
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		s.mu.RLock()
+		hasPass := s.password != ""
+		host := ""
+		if dedicated {
+			host = s.dedicatedHost
+		}
+		s.mu.RUnlock()
+
+		if hasPass {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !isAllowedSBLocalOrigin(origin, host) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"status":"error","error":"cross-origin request blocked: configure a Streamer.bot WS password for cross-origin access"}`))
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
@@ -501,8 +567,11 @@ func (s *WSServer) isEndpointOpen(dedicated bool) bool {
 	return s.sharedEnabled
 }
 
+const maxSBWSPayloadBytes = 4 << 20 // 4 MiB per Streamer.bot WebSocket frame
+
 func (s *WSServer) handleConn(conn *websocket.Conn, dedicated bool) {
 	defer func() { _ = conn.Close() }()
+	conn.MaxPayloadBytes = maxSBWSPayloadBytes
 
 	if !s.isEndpointOpen(dedicated) {
 		return

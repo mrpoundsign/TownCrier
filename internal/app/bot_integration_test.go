@@ -119,7 +119,7 @@ func TestSessionBotRawEventBusConsumeAndVoiceTrigger(t *testing.T) {
 		},
 	)
 	s.syncVoiceSubtitlesSync(s.Config())
-	s.processUtteranceSamples([]float32{0.1, 0.2, 0.3})
+	s.processUtteranceSamplesWithID([]float32{0.1, 0.2, 0.3}, "")
 
 	require.Eventually(t, func() bool {
 		v, ok := s.BotEngine().Store().GetGlobalVar("voice_hit", true)
@@ -136,7 +136,7 @@ func TestSessionBotRawEventBusConsumeAndVoiceTrigger(t *testing.T) {
 		c.SetVoiceDetectionEnabled(false)
 	}))
 	require.NoError(t, s.BotEngine().Store().DeleteGlobalVar("voice_hit", true))
-	s.processUtteranceSamples([]float32{0.1, 0.2, 0.3})
+	s.processUtteranceSamplesWithID([]float32{0.1, 0.2, 0.3}, "")
 	s.BotEngine().OnVoiceTranscript("please switch scene now")
 	time.Sleep(50 * time.Millisecond)
 	_, ok := s.BotEngine().Store().GetGlobalVar("voice_hit", true)

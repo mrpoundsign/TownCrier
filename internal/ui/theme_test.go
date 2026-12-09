@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"image/color"
 	"testing"
 
 	"fyne.io/fyne/v2/theme"
@@ -119,34 +118,7 @@ func TestScaledChatTheme(t *testing.T) {
 	}
 }
 
-func TestScaledUserAndTimeThemes(t *testing.T) {
-	link2x := newLinkUserTheme(2.0)
-	wantLink := color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF}
-	if got := link2x.Color(theme.ColorNameForeground, theme.VariantDark); got != wantLink {
-		t.Errorf("unexpected linkUserTheme foreground color: %v", got)
-	}
-	baseText := NewObsidianTheme().Size(theme.SizeNameText)
-	if got := link2x.Size(theme.SizeNameText); got != baseText*2.0 {
-		t.Errorf("expected linkUserTheme(2.0) text size %f, got %f", baseText*2.0, got)
-	}
-
-	time2x := newTimeMutedTheme(2.0)
-	wantTime := color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}
-	if got := time2x.Color(theme.ColorNameForeground, theme.VariantDark); got != wantTime {
-		t.Errorf("unexpected timeMutedTheme foreground color: %v", got)
-	}
-	if got := time2x.Size(theme.SizeNameText); got != 26 {
-		t.Errorf("expected timeMutedTheme(2.0) text size 26, got %f", got)
-	}
-
-	// Zero/negative scale falls back to 1.0
-	if got := newTimeMutedTheme(0).Size(theme.SizeNameText); got != 13 {
-		t.Errorf("expected timeMutedTheme(0) text size 13, got %f", got)
-	}
-	if got := newLinkUserTheme(0).Size(theme.SizeNameText); got != baseText {
-		t.Errorf("expected linkUserTheme(0) text size %f, got %f", baseText, got)
-	}
-
+func TestScaledBadgePillScaling(t *testing.T) {
 	pill1x := NewBadgePill("LIVE", badgeEmerald)
 	pill2x := NewScaledBadgePill("LIVE", badgeEmerald, 2.0)
 	if pill2x.MinSize().Height <= pill1x.MinSize().Height {

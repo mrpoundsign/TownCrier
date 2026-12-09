@@ -48,13 +48,14 @@ type BotTabView struct {
 	commandsBox          *fyne.Container
 	triggersBox          *fyne.Container
 	commandsPanel        *sectionedPanel
-	actionsSummaryBox    *fyne.Container
-	actionsSidebarBox    *fyne.Container
-	actionsSidebarScroll *container.Scroll
-	actionsBox           *fyne.Container
-	actionsDetailScroll  *container.Scroll
-	actionsBody          *fyne.Container
-	actionsCard          *SectionCard
+	actionsSummaryBox           *fyne.Container
+	actionsSearchEntry          *actionSearchEntry
+	actionsSidebarBox           *fyne.Container
+	actionsSidebarScroll        *container.Scroll
+	actionsBox                  *fyne.Container
+	actionsDetailScroll         *container.Scroll
+	actionsBody                 *fyne.Container
+	actionsCard                 *SectionCard
 	triggersTimersScroll *container.Scroll
 	timerMinGapEntry     *ScrollPassEntry
 	timersBox            *fyne.Container
@@ -81,11 +82,13 @@ type BotTabView struct {
 	voiceTranscriptHistory []bot.VoiceTranscriptEvent
 	showTooltip            func(obj fyne.CanvasObject, tip string, hovered bool)
 
-	selectedActionID      string
-	expandedActions       map[string]bool
-	expandedIfSteps       map[string]bool
-	expandedCommentBlocks map[string]bool
-	expandedActionGroups  map[string]bool
+	selectedActionID            string
+	firstVisibleActionID        string
+	expandedActions             map[string]bool
+	expandedIfSteps             map[string]bool
+	expandedCommentBlocks       map[string]bool
+	expandedActionGroups        map[string]bool
+	searchCollapsedActionGroups map[string]bool
 	varEditMu            sync.Mutex
 	expandedVars         map[string]bool
 	dirtyVarKeys         map[string]bool
@@ -139,6 +142,7 @@ type BotTabView struct {
 	pluginStatusUnsub func()
 	initializing      bool
 	confirmActionFn   func(title, message, confirmLabel string, onConfirm func())
+	copiedSubActions  *subActionClipboardPayload
 
 	actionsDragLayer    *fyne.Container
 	actionsDragLine     *canvas.Rectangle
@@ -155,10 +159,11 @@ func NewBotTabView(w fyne.Window, sess *app.Session, onStatus func(string)) *Bot
 		window:               w,
 		session:              sess,
 		onStatus:             onStatus,
-		expandedActions:       make(map[string]bool),
-		expandedIfSteps:       make(map[string]bool),
-		expandedCommentBlocks: make(map[string]bool),
-		expandedActionGroups:  make(map[string]bool),
+		expandedActions:             make(map[string]bool),
+		expandedIfSteps:             make(map[string]bool),
+		expandedCommentBlocks:       make(map[string]bool),
+		expandedActionGroups:        make(map[string]bool),
+		searchCollapsedActionGroups: make(map[string]bool),
 		expandedVars:         make(map[string]bool),
 		dirtyVarKeys:         make(map[string]bool),
 	}
@@ -218,8 +223,10 @@ func (v *BotTabView) updateBotConfig(fn func(b *config.BotAutomationConfig)) err
 	return err
 }
 
+var botItemIDSeq atomic.Uint64
+
 func newBotItemID(prefix string) string {
-	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+	return fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixNano(), botItemIDSeq.Add(1))
 }
 
 // Build constructs the complete Bot Automation workspace.
@@ -1518,11 +1525,50 @@ func (v *BotTabView) openTriggerDialog(idx int) {
 
 func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 	v.actionsSummaryBox = container.NewHBox()
+	v.actionsSearchEntry = newActionSearchEntry()
 	v.actionsSidebarBox = container.NewVBox()
 	v.actionsSidebarScroll = newPanelVScroll(v.actionsSidebarBox)
 	v.actionsBox = container.NewVBox()
 	v.actionsDetailScroll = newPanelVScroll(v.actionsBox)
 	v.initActionsDragLayer()
+
+	clearBtn := widget.NewButtonWithIcon("", theme.CancelIcon(), func() {
+		v.actionsSearchEntry.SetText("")
+		if v.window != nil && v.window.Canvas() != nil {
+			v.window.Canvas().Focus(v.actionsSearchEntry)
+		}
+	})
+	clearBtn.Importance = widget.LowImportance
+	clearBtn.Hide()
+	v.actionsSearchEntry.Icon = theme.SearchIcon()
+	v.actionsSearchEntry.ActionItem = clearBtn
+
+	v.actionsSearchEntry.OnChanged = func(text string) {
+		if text == "" {
+			clearBtn.Hide()
+		} else {
+			clearBtn.Show()
+		}
+		clear(v.searchCollapsedActionGroups)
+		v.refreshActions(v.currentConfig().Bot)
+		if v.actionsSidebarScroll != nil {
+			v.actionsSidebarScroll.ScrollToTop()
+		}
+	}
+	v.actionsSearchEntry.OnSubmitted = func(_ string) {
+		if strings.TrimSpace(v.actionsSearchEntry.Text) != "" && v.firstVisibleActionID != "" {
+			v.selectedActionID = v.firstVisibleActionID
+			v.refreshActions(v.currentConfig().Bot)
+			if v.actionsDetailScroll != nil {
+				v.actionsDetailScroll.ScrollToTop()
+			}
+		}
+	}
+	v.actionsSearchEntry.onKeyEscape = func() {
+		if v.actionsSearchEntry.Text != "" {
+			v.actionsSearchEntry.SetText("")
+		}
+	}
 
 	addActBtn := widget.NewButtonWithIcon("New Action", theme.ContentAddIcon(), func() {
 		v.openActionDialog(-1)
@@ -1538,20 +1584,40 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 		if v.expandedActionGroups == nil {
 			v.expandedActionGroups = make(map[string]bool)
 		}
+		clear(v.searchCollapsedActionGroups)
 		for _, a := range b.Actions {
 			v.expandedActionGroups[strings.ToLower(strings.TrimSpace(a.Group))] = true
 		}
 		v.refreshActions(b)
 	})
 	collapseAllBtn := widget.NewButton("Collapse All", func() {
+		b := v.currentConfig().Bot
+		if v.actionsSearchEntry != nil && strings.TrimSpace(v.actionsSearchEntry.Text) != "" {
+			if v.searchCollapsedActionGroups == nil {
+				v.searchCollapsedActionGroups = make(map[string]bool)
+			}
+			v.searchCollapsedActionGroups[""] = true
+			for _, a := range b.Actions {
+				v.searchCollapsedActionGroups[strings.ToLower(strings.TrimSpace(a.Group))] = true
+			}
+			v.refreshActions(b)
+			return
+		}
 		clear(v.expandedActionGroups)
-		v.refreshActions(v.currentConfig().Bot)
+		v.refreshActions(b)
 	})
 
-	split := container.NewHSplit(v.actionsSidebarScroll, container.NewStack(v.actionsDetailScroll, v.actionsDragLayer))
+	sidebarPane := container.NewBorder(
+		newPaddingBox(0, 0, 4, 6, v.actionsSearchEntry),
+		nil,
+		nil,
+		nil,
+		v.actionsSidebarScroll,
+	)
+	split := container.NewHSplit(sidebarPane, container.NewStack(v.actionsDetailScroll, v.actionsDragLayer))
 	split.SetOffset(0.30)
 
-	actionsTip := NewCalloutBanner("Tip: Pick a category & action on the left to view, reorder, or test-run its sub-action steps.", badgeSky)
+	actionsTip := NewCalloutBanner("Tip: Pick a category & action on the left to view, reorder, duplicate/copy/paste (row menu or right-click), or test-run its sub-action steps.", badgeSky)
 	v.actionsBody = container.NewBorder(
 		newPaddingBox(0, 0, 0, 4, v.actionsSummaryBox),
 		newPaddingBox(0, 4, 0, 0, actionsTip),
@@ -1618,6 +1684,9 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	addSubBtn := widget.NewButtonWithIcon("Add Step", theme.ContentAddIcon(), func() {
 		v.openSubActionDialog(actIdx, -1)
 	})
+	pasteSubBtn := widget.NewButtonWithIcon("Paste Step", theme.ContentPasteIcon(), func() {
+		v.pasteSubActionsAt(actIdx, a.ID, nil, -1)
+	})
 	editActBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 		v.openActionDialog(actIdx)
 	})
@@ -1656,7 +1725,7 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 
 	subRows := make([]fyne.CanvasObject, 0, len(a.SubActions)*2+1)
 	if len(a.SubActions) == 0 {
-		subRows = append(subRows, widget.NewLabel("  (no sub-actions — click Add Step)"))
+		subRows = append(subRows, widget.NewLabel("  (no sub-actions — click Add Step or Paste Step)"))
 	} else {
 		dragCtrl := newSubActionDragController(v, actIdx, a.ID, a)
 		subRows = append(subRows, v.renderSubActionRows(b, actIdx, a.ID, a, nil, a.SubActions, 0, dragCtrl)...)
@@ -1683,6 +1752,7 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 		enabledChk,
 		newPaddingBox(4, 0, 0, 0, container.NewThemeOverride(testBtn, sharedSkyButtonTheme)),
 		addSubBtn,
+		pasteSubBtn,
 		editActBtn,
 		newPaddingBox(4, 0, 0, 0, delActBtn),
 	)
@@ -1712,34 +1782,24 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 	if v.actionsBox == nil {
 		return
 	}
-	namedGroups := actionGroupNames(b.Actions)
-	if v.actionsSummaryBox != nil {
-		enabledCount := 0
-		totalSteps := 0
-		for _, a := range b.Actions {
-			if a.Enabled {
-				enabledCount++
-			}
-			totalSteps += len(a.SubActions)
-		}
-		summaryPills := []fyne.CanvasObject{
-			NewBadgePill(fmt.Sprintf("%d Actions", len(b.Actions)), badgeSlate),
-			NewBadgePill(fmt.Sprintf("%d Enabled", enabledCount), badgeEmerald),
-			NewBadgePill(fmt.Sprintf("%d Total Steps", totalSteps), badgeSky),
-		}
-		if len(namedGroups) > 0 {
-			groupUnit := "Groups"
-			if len(namedGroups) == 1 {
-				groupUnit = "Group"
-			}
-			summaryPills = append(summaryPills, NewBadgePill(fmt.Sprintf("%d %s", len(namedGroups), groupUnit), badgeAmber))
-		}
-		summaryPills = append(summaryPills, layout.NewSpacer())
-		v.actionsSummaryBox.Objects = summaryPills
-		v.actionsSummaryBox.Refresh()
+	searchQuery := ""
+	if v.actionsSearchEntry != nil {
+		searchQuery = v.actionsSearchEntry.Text
 	}
+	searching := strings.TrimSpace(searchQuery) != ""
+	v.firstVisibleActionID = ""
 
+	namedGroups := actionGroupNames(b.Actions)
 	if len(b.Actions) == 0 {
+		if v.actionsSummaryBox != nil {
+			v.actionsSummaryBox.Objects = []fyne.CanvasObject{
+				NewBadgePill("0 Actions", badgeSlate),
+				NewBadgePill("0 Enabled", badgeEmerald),
+				NewBadgePill("0 Total Steps", badgeSky),
+				layout.NewSpacer(),
+			}
+			v.actionsSummaryBox.Refresh()
+		}
 		if v.actionsSidebarBox != nil {
 			v.actionsSidebarBox.Objects = []fyne.CanvasObject{
 				widget.NewLabel("No actions yet."),
@@ -1768,10 +1828,16 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 		enabledCount int
 	}
 	var buckets []*groupBucket
-	if len(namedGroups) == 0 {
+	matchedCount := 0
+	hasNamedGroups := len(namedGroups) > 0
+	if !hasNamedGroups {
 		all := &groupBucket{key: "", title: "All Actions"}
 		for _, idx := range sortedActionIndices(b.Actions) {
+			if !actionMatchesSearch(b.Actions[idx], hasNamedGroups, searchQuery) {
+				continue
+			}
 			all.indices = append(all.indices, idx)
+			matchedCount++
 			if b.Actions[idx].Enabled {
 				all.enabledCount++
 			}
@@ -1789,6 +1855,9 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 		ungrouped := &groupBucket{key: "", title: "Ungrouped"}
 		for _, idx := range sortedActionIndices(b.Actions) {
 			a := b.Actions[idx]
+			if !actionMatchesSearch(a, hasNamedGroups, searchQuery) {
+				continue
+			}
 			k := strings.ToLower(strings.TrimSpace(a.Group))
 			target := ungrouped
 			if k != "" {
@@ -1797,6 +1866,7 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 				}
 			}
 			target.indices = append(target.indices, idx)
+			matchedCount++
 			if a.Enabled {
 				target.enabledCount++
 			}
@@ -1804,6 +1874,39 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 		if len(ungrouped.indices) > 0 {
 			buckets = append(buckets, ungrouped)
 		}
+	}
+
+	if v.actionsSummaryBox != nil {
+		enabledCount := 0
+		totalSteps := 0
+		for _, a := range b.Actions {
+			if a.Enabled {
+				enabledCount++
+			}
+			totalSteps += len(a.SubActions)
+		}
+		summaryPills := []fyne.CanvasObject{
+			NewBadgePill(fmt.Sprintf("%d Actions", len(b.Actions)), badgeSlate),
+			NewBadgePill(fmt.Sprintf("%d Enabled", enabledCount), badgeEmerald),
+			NewBadgePill(fmt.Sprintf("%d Total Steps", totalSteps), badgeSky),
+		}
+		if len(namedGroups) > 0 {
+			groupUnit := "Groups"
+			if len(namedGroups) == 1 {
+				groupUnit = "Group"
+			}
+			summaryPills = append(summaryPills, NewBadgePill(fmt.Sprintf("%d %s", len(namedGroups), groupUnit), badgeAmber))
+		}
+		if searching {
+			matchTone := badgeSky
+			if matchedCount == 0 {
+				matchTone = badgeAmber
+			}
+			summaryPills = append(summaryPills, NewBadgePill(fmt.Sprintf("%d of %d Matching", matchedCount, len(b.Actions)), matchTone))
+		}
+		summaryPills = append(summaryPills, layout.NewSpacer())
+		v.actionsSummaryBox.Objects = summaryPills
+		v.actionsSummaryBox.Refresh()
 	}
 
 	// Resolve currently selected action for the right-hand detail pane.
@@ -1828,45 +1931,87 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 		v.selectedActionID = ""
 	}
 
-	sidebarRows := make([]fyne.CanvasObject, 0, len(buckets)*2)
 	for _, gb := range buckets {
-		if len(gb.indices) == 0 {
-			continue
-		}
-		groupKey := gb.key
-		isExpanded := v.expandedActionGroups != nil && v.expandedActionGroups[groupKey]
-
-		catRow := newActionCategoryRow(gb.title, strconv.Itoa(len(gb.indices)), isExpanded, func() {
-			if v.expandedActionGroups == nil {
-				v.expandedActionGroups = make(map[string]bool)
-			}
-			if isExpanded {
-				delete(v.expandedActionGroups, groupKey)
-			} else {
-				v.expandedActionGroups[groupKey] = true
-			}
-			v.refreshActions(v.currentConfig().Bot)
-		})
-		sidebarRows = append(sidebarRows, catRow)
-
-		if isExpanded {
-			for _, actIdx := range gb.indices {
-				a := b.Actions[actIdx]
-				actID := a.ID
-				itemRow := newActionItemRow(a.Name, strconv.Itoa(len(a.SubActions)), a.Enabled, actID == v.selectedActionID, func() {
-					v.selectedActionID = actID
-					v.refreshActions(v.currentConfig().Bot)
-					if v.actionsDetailScroll != nil {
-						v.actionsDetailScroll.ScrollToTop()
-					}
-				})
-				sidebarRows = append(sidebarRows, itemRow)
-			}
+		if len(gb.indices) > 0 {
+			v.firstVisibleActionID = b.Actions[gb.indices[0]].ID
+			break
 		}
 	}
+
 	if v.actionsSidebarBox != nil {
-		v.actionsSidebarBox.Objects = sidebarRows
-		v.actionsSidebarBox.Refresh()
+		if searching && matchedCount == 0 {
+			noMatchLbl := widget.NewLabel(fmt.Sprintf("No actions match %q.", strings.TrimSpace(searchQuery)))
+			noMatchLbl.Wrapping = fyne.TextWrapWord
+			clearSearchBtn := widget.NewButtonWithIcon("Clear Search", theme.CancelIcon(), func() {
+				if v.actionsSearchEntry != nil {
+					v.actionsSearchEntry.SetText("")
+					if v.window != nil && v.window.Canvas() != nil {
+						v.window.Canvas().Focus(v.actionsSearchEntry)
+					}
+				}
+			})
+			clearSearchBtn.Importance = widget.LowImportance
+			v.actionsSidebarBox.Objects = []fyne.CanvasObject{
+				newPaddingBox(8, 8, 8, 4, container.NewThemeOverride(noMatchLbl, sharedMutedTextTheme)),
+				newPaddingBox(8, 0, 8, 4, clearSearchBtn),
+			}
+			v.actionsSidebarBox.Refresh()
+		} else {
+			sidebarRows := make([]fyne.CanvasObject, 0, len(buckets)*2)
+			for _, gb := range buckets {
+				if len(gb.indices) == 0 {
+					continue
+				}
+				groupKey := gb.key
+				var isExpanded bool
+				if searching {
+					isExpanded = v.searchCollapsedActionGroups == nil || !v.searchCollapsedActionGroups[groupKey]
+				} else {
+					isExpanded = v.expandedActionGroups != nil && v.expandedActionGroups[groupKey]
+				}
+
+				catRow := newActionCategoryRow(gb.title, strconv.Itoa(len(gb.indices)), isExpanded, func() {
+					if searching {
+						if v.searchCollapsedActionGroups == nil {
+							v.searchCollapsedActionGroups = make(map[string]bool)
+						}
+						if isExpanded {
+							v.searchCollapsedActionGroups[groupKey] = true
+						} else {
+							delete(v.searchCollapsedActionGroups, groupKey)
+						}
+					} else {
+						if v.expandedActionGroups == nil {
+							v.expandedActionGroups = make(map[string]bool)
+						}
+						if isExpanded {
+							delete(v.expandedActionGroups, groupKey)
+						} else {
+							v.expandedActionGroups[groupKey] = true
+						}
+					}
+					v.refreshActions(v.currentConfig().Bot)
+				})
+				sidebarRows = append(sidebarRows, catRow)
+
+				if isExpanded {
+					for _, actIdx := range gb.indices {
+						a := b.Actions[actIdx]
+						actID := a.ID
+						itemRow := newActionItemRow(a.Name, strconv.Itoa(len(a.SubActions)), a.Enabled, actID == v.selectedActionID, func() {
+							v.selectedActionID = actID
+							v.refreshActions(v.currentConfig().Bot)
+							if v.actionsDetailScroll != nil {
+								v.actionsDetailScroll.ScrollToTop()
+							}
+						})
+						sidebarRows = append(sidebarRows, itemRow)
+					}
+				}
+			}
+			v.actionsSidebarBox.Objects = sidebarRows
+			v.actionsSidebarBox.Refresh()
+		}
 	}
 
 	if selectedIdx >= 0 && selectedIdx < len(b.Actions) {

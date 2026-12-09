@@ -143,7 +143,7 @@ func TestLogsViewUserCellClickableProfile(t *testing.T) {
 		RawText:   "Hello world!",
 	}
 
-	root, cached := v.buildLogRowWithRef(0, e)
+	root, cached := v.buildLogRowWithRefAndStyle(0, e, v.effectiveLogStyle(), false)
 	if root == nil || cached == nil {
 		t.Fatalf("buildLogRowWithRef returned nil")
 	}
@@ -246,7 +246,7 @@ func TestLogTableLayoutSwappedChildAndScaleChange(t *testing.T) {
 	rowCols.Resize(fyne.NewSize(rowWidth, rowHeight))
 
 	expectedTTSPos := func(s float32) (float32, float32) {
-		cols := computeLogTableColumns(rowWidth, s)
+		cols := computeLogTableColumnsWithOpts(rowWidth, s, logTableColumnOpts{serviceMode: "icon"})
 		return cols.timeW + cols.serviceW + cols.userW + cols.msgW + 4*cols.gap, cols.ttsW
 	}
 
@@ -287,7 +287,7 @@ func TestLogTableLayoutSwappedChildAndScaleChange(t *testing.T) {
 func TestLogTableColumnsFitViewportAtAllScales(t *testing.T) {
 	for _, totalW := range []float32{860, 1280} {
 		for _, scale := range []float32{1.0, 2.0, 3.0} {
-			cols := computeLogTableColumns(totalW, scale)
+			cols := computeLogTableColumnsWithOpts(totalW, scale, logTableColumnOpts{serviceMode: "icon"})
 			ttsEnd := cols.timeW + cols.serviceW + cols.userW + cols.msgW + cols.ttsW + 4*cols.gap
 			if ttsEnd+cols.rightPad > totalW+0.05 {
 				t.Errorf("totalW=%v scale=%v: horizontal overflow ttsEnd+pad=%v > %v (cols=%+v)", totalW, scale, ttsEnd+cols.rightPad, totalW, cols)
@@ -318,7 +318,7 @@ func TestUserBadgeCellLayoutScaling(t *testing.T) {
 
 		badge := canvasNewTestBadge(16 * scale)
 		cellLayout := &userBadgeCellLayout{scale: scale}
-		box := container.New(cellLayout, container.NewThemeOverride(lbl, newLinkUserTheme(scale)), badge)
+		box := container.New(cellLayout, container.NewThemeOverride(lbl, NewScaledChatTheme(scale)), badge)
 
 		minSz := box.MinSize()
 		if minSz.Width > 120*scale+0.5 {

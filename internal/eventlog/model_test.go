@@ -9,9 +9,10 @@ import (
 func TestQuerySummaryAddEntryAndClone(t *testing.T) {
 	var s QuerySummary
 
-	// 1. Regular chat message and moderation event should be ignored
+	// 1. Regular chat message, moderation event, and STT entry should be ignored
 	s.AddEntry(Entry{Kind: "message", Amount: 50})
 	s.AddEntry(Entry{Kind: "moderation", Amount: 10})
+	s.AddEntry(Entry{Kind: "stt", Amount: 25})
 	if s.TotalSubs != 0 || s.TotalBits != 0 || s.TotalRaids != 0 {
 		t.Fatalf("expected non-alert entries to be ignored, got %+v", s)
 	}
@@ -115,6 +116,7 @@ func TestFilterFromPresetMatchesCurrentUILabels(t *testing.T) {
 		"Raids / Hosts":  "raid",
 		"Redemptions":    "redemption",
 		"Moderation":     "moderation",
+		"Voice (STT)":    "stt",
 		// Legacy labels from older app versions.
 		"Chat Messages Only":           "chat",
 		"Stream Alerts & Paid Only":    "alerts",
@@ -164,5 +166,28 @@ func TestFilterFromPresetMatchesCurrentUILabels(t *testing.T) {
 	}
 	if EntryMatchesFilter(Entry{Kind: "message"}, alerts) {
 		t.Error("expected Alerts Only preset to reject plain chat messages")
+	}
+	if EntryMatchesFilter(Entry{Kind: "stt", Outcome: OutcomeSTT}, alerts) {
+		t.Error("expected Alerts Only preset to reject STT entries")
+	}
+
+	// ShowSTT preset mapping & filtering
+	sttOpt := FilterFromPreset(config.LiveLogPreset{EventType: "All Types", Platform: "Twitch", ShowSTT: true}, 0, nil, 50)
+	if !sttOpt.ShowSTT {
+		t.Error("expected FilterFromPreset to propagate ShowSTT=true")
+	}
+	sttEntry := Entry{Kind: "stt", Platform: "stt", Outcome: OutcomeSTT, RawText: "testing mic"}
+	if !EntryMatchesFilter(sttEntry, sttOpt) {
+		t.Error("expected ShowSTT=true with Platform=Twitch to include STT entry")
+	}
+	if EntryMatchesFilter(sttEntry, FilterFromPreset(config.LiveLogPreset{EventType: "All Types"}, 0, nil, 50)) {
+		t.Error("expected ShowSTT=false to exclude STT entry")
+	}
+	sttOnly := FilterFromPreset(config.LiveLogPreset{EventType: "Voice (STT)", Platform: "Twitch", ShowSTT: false}, 0, nil, 50)
+	if !EntryMatchesFilter(sttEntry, sttOnly) {
+		t.Error("expected EventType=Voice (STT) to match STT entry even when ShowSTT=false and Platform=Twitch")
+	}
+	if EntryMatchesFilter(Entry{Kind: "message", Platform: "twitch"}, sttOnly) {
+		t.Error("expected EventType=Voice (STT) to exclude chat messages")
 	}
 }

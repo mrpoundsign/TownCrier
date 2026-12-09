@@ -39,11 +39,6 @@ type SherpaEngine struct {
 	closed          bool
 }
 
-// NewFamilySherpaEngine creates a SherpaEngine for the specified model family ("kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper").
-func NewFamilySherpaEngine(family string, modelDir string, numThreads int, useGPU bool) (*SherpaEngine, error) {
-	return NewFamilySherpaEngineWithComputeMode(family, modelDir, numThreads, NormalizeComputeMode("", useGPU))
-}
-
 // NewFamilySherpaEngineWithComputeMode creates a SherpaEngine using an explicit compute mode
 // ("gpu", "cpu_fast", or "cpu_low_ram").
 func NewFamilySherpaEngineWithComputeMode(family string, modelDir string, numThreads int, computeMode string) (*SherpaEngine, error) {
@@ -350,10 +345,6 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 
 	ReclaimOSMemory()
 	return nil
-}
-
-func selectKokoroModelAndProvider(useGPU bool, gpuProv string, hasFP32, hasINT8 bool) (useFP32 bool, provider string) {
-	return selectKokoroModelAndProviderForMode(NormalizeComputeMode("", useGPU), gpuProv, hasFP32, hasINT8)
 }
 
 func selectKokoroModelAndProviderForMode(mode string, gpuProv string, hasFP32, hasINT8 bool) (useFP32 bool, provider string) {
