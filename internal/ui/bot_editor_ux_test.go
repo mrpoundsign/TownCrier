@@ -844,7 +844,7 @@ func TestCSharpScriptEditorSaveAndCompatEditButton(t *testing.T) {
 	require.Equal(t, "RunHelper", b.Actions[0].SubActions[1].Params["method"])
 	require.Equal(t, "helperOut", b.Actions[0].SubActions[1].Params["save_result_var"])
 
-	// 3. UI: Compat card shows Edit button, and action step uses pencil icon (not eye icon).
+	// 3. UI: Compat card shows Edit button, and action steps consolidate Edit… into the row '⋯' menu (no inline eye/pencil buttons).
 	fyneApp := test.NewApp()
 	defer fyneApp.Quit()
 	fyneApp.Settings().SetTheme(NewObsidianTheme())
@@ -870,19 +870,26 @@ func TestCSharpScriptEditorSaveAndCompatEditButton(t *testing.T) {
 	})
 	require.NotNil(t, compatEditBtn, "Streamer.bot Compat C# script row should render an Edit button")
 
-	var stepEyeBtns, stepPencilBtns int
+	var stepEyeBtns, stepPencilBtns, stepMoreBtns int
 	findWidgetsInTree(view.actionsBox, func(o fyne.CanvasObject) {
-		if btn, ok := o.(*widget.Button); ok && btn.Text == "" && btn.Importance == widget.MediumImportance {
+		if btn, ok := o.(*widget.Button); ok && btn.Text == "" {
 			if btn.Icon == theme.VisibilityIcon() {
 				stepEyeBtns++
 			}
 			if btn.Icon == theme.DocumentCreateIcon() {
 				stepPencilBtns++
 			}
+			if btn.Icon == theme.MoreHorizontalIcon() {
+				stepMoreBtns++
+			}
 		}
 	})
 	require.Zero(t, stepEyeBtns)
-	require.Equal(t, 2, stepPencilBtns)
+	require.Zero(t, stepPencilBtns)
+	require.Equal(t, 2, stepMoreBtns)
+	csRowMenu := view.buildSubActionRowMenu(subActionRowMenuOpts{})
+	require.Equal(t, "Edit…", csRowMenu.Items[0].Label)
+	require.Equal(t, theme.DocumentCreateIcon(), csRowMenu.Items[0].Icon)
 }
 
 func TestCommentBlockGroupingCollapseExpandAndEdit(t *testing.T) {
@@ -954,19 +961,23 @@ func TestCommentBlockGroupingCollapseExpandAndEdit(t *testing.T) {
 	require.NotContains(t, joinedExpanded, "Notes (4 comments)")
 
 	var editBlockBtnFound bool
-	var medEditBtns int
+	var inlineEditBtns, rowMoreBtns int
 	findWidgetsInTree(view.actionsBox, func(o fyne.CanvasObject) {
 		if btn, ok := o.(*widget.Button); ok {
 			if btn.Text == "Edit Block" {
 				editBlockBtnFound = true
 			}
-			if btn.Text == "" && btn.Importance == widget.MediumImportance && btn.Icon == theme.DocumentCreateIcon() {
-				medEditBtns++
+			if btn.Text == "" && btn.Icon == theme.DocumentCreateIcon() {
+				inlineEditBtns++
+			}
+			if btn.Text == "" && btn.Icon == theme.MoreHorizontalIcon() {
+				rowMoreBtns++
 			}
 		}
 	})
 	require.False(t, editBlockBtnFound)
-	require.Equal(t, 3, medEditBtns, "expected 1 edit button for the unified comment + 1 each for s1 and cLog")
+	require.Zero(t, inlineEditBtns)
+	require.Equal(t, 3, rowMoreBtns, "expected 1 row menu button for the unified comment + 1 each for s1 and cLog")
 
 	var collapseBtn *widget.Button
 	findWidgetsInTree(view.actionsBox, func(o fyne.CanvasObject) {
@@ -1006,4 +1017,556 @@ func TestCommentBlockGroupingCollapseExpandAndEdit(t *testing.T) {
 	}))
 	view.Refresh()
 	require.Contains(t, strings.Join(collectLabels(view.actionsBox), "\n"), "// Line A  (+1 more line)")
+}
+
+func TestSubActionCloneIndependenceAndUniqueIDs(t *testing.T) {
+	ci := true
+	posX := 120.5
+	orig := config.BotSubActionDef{
+		ID:              "step-orig",
+		Kind:            "if_else",
+		Enabled:         true,
+		LHS:             "%user%",
+		Operator:        "eq",
+		RHS:             "alice",
+		CaseInsensitive: &ci,
+		Platforms:       []string{"twitch", "kick"},
+		ChannelTags:     []string{"chill"},
+		Headers:         map[string]string{"Authorization": "Bearer abc"},
+		Params:          map[string]string{"key": "val"},
+		DeckVisual:      &config.BotDeckVisualDef{Title: "Original"},
+		OBSTransform:    &config.BotOBSTransform{PositionX: &posX},
+		ThenSubActions: []config.BotSubActionDef{
+			{
+				ID:   "step-t1",
+				Kind: "http_request",
+				Headers: map[string]string{
+					"X-Test": "1",
+				},
+			},
+		},
+		ElseSubActions: []config.BotSubActionDef{
+			{ID: "step-e1", Kind: "comment", Text: "else note"},
+		},
+		SubActions: []config.BotSubActionDef{
+			{ID: "step-c1", Kind: "delay", DelayMs: 50},
+		},
+	}
+
+	cloned := config.CloneSubAction(orig)
+	// Mutate every reference field on clone and verify original is untouched.
+	*cloned.CaseInsensitive = false
+	cloned.Platforms[0] = "youtube"
+	cloned.ChannelTags[0] = "chaos"
+	cloned.Headers["Authorization"] = "Bearer xyz"
+	cloned.Params["key"] = "changed"
+	cloned.DeckVisual.Title = "Mutated"
+	*cloned.OBSTransform.PositionX = 999
+	cloned.ThenSubActions[0].Headers["X-Test"] = "2"
+	cloned.ElseSubActions[0].Text = "changed"
+	cloned.SubActions[0].DelayMs = 999
+
+	require.True(t, *orig.CaseInsensitive)
+	require.Equal(t, []string{"twitch", "kick"}, orig.Platforms)
+	require.Equal(t, []string{"chill"}, orig.ChannelTags)
+	require.Equal(t, "Bearer abc", orig.Headers["Authorization"])
+	require.Equal(t, "val", orig.Params["key"])
+	require.Equal(t, "Original", orig.DeckVisual.Title)
+	require.InDelta(t, 120.5, *orig.OBSTransform.PositionX, 0.001)
+	require.Equal(t, "1", orig.ThenSubActions[0].Headers["X-Test"])
+	require.Equal(t, "else note", orig.ElseSubActions[0].Text)
+	require.Equal(t, 50, orig.SubActions[0].DelayMs)
+
+	// Tight-loop prepareClonedSubActionsForInsert must assign unique IDs across all nested nodes.
+	cfg := config.DefaultBotAutomationConfig()
+	payload := buildSubActionClipboardPayload(cfg, []config.BotSubActionDef{orig})
+	seenIDs := make(map[string]bool)
+	for range 25 {
+		prepared := prepareClonedSubActionsForInsert(&cfg, "act-1", "Action 1", payload)
+		require.Len(t, prepared, 1)
+		for _, id := range []string{
+			prepared[0].ID,
+			prepared[0].ThenSubActions[0].ID,
+			prepared[0].ElseSubActions[0].ID,
+			prepared[0].SubActions[0].ID,
+		} {
+			require.NotEmpty(t, id)
+			require.False(t, seenIDs[id], "duplicate generated step ID: %s", id)
+			seenIDs[id] = true
+		}
+	}
+}
+
+func TestSubActionDuplicateCopyPasteAndBranches(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+	win := fyneApp.NewWindow("Duplicate Copy Paste Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-src",
+			Name:    "Source Action",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-1", Kind: "send_chat", Platform: "twitch", Text: "first", Enabled: true},
+				{
+					ID:       "s-if",
+					Kind:     "if_else",
+					LHS:      "%user%",
+					Operator: "not_empty",
+					Enabled:  true,
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "t-1", Kind: "comment", Text: "inside then", Enabled: true},
+					},
+				},
+				{ID: "s-2", Kind: "delay", DelayMs: 250, Enabled: true},
+			},
+		},
+		{
+			ID:      "act-dst",
+			Name:    "Target Action",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "d-1", Kind: "comment", Text: "existing", Enabled: true},
+				{
+					ID:       "d-if",
+					Kind:     "if_else",
+					LHS:      "%msg%",
+					Operator: "not_empty",
+					Enabled:  true,
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) { lastStatus = msg })
+	_ = view.Build()
+	view.selectedActionID = "act-src"
+	view.Refresh()
+
+	// 1. Duplicate root step s-1 inserts right after s-1 with a new ID.
+	view.duplicateSubActionRange(0, "act-src", nil, "s-1", 0, 1, false)
+	srcSteps := sess.Config().Bot.Actions[0].SubActions
+	require.Len(t, srcSteps, 4)
+	require.Equal(t, "s-1", srcSteps[0].ID)
+	require.NotEqual(t, "s-1", srcSteps[1].ID)
+	require.Equal(t, "first", srcSteps[1].Text)
+	require.Equal(t, "s-if", srcSteps[2].ID)
+	require.Contains(t, lastStatus, "Duplicated step")
+
+	// 2. Duplicate nested step inside If/Else Then branch.
+	thenPath := []subActionBranchRef{{stepIdx: 2, branch: "then"}}
+	view.duplicateSubActionRange(0, "act-src", thenPath, "t-1", 0, 1, false)
+	thenSteps := sess.Config().Bot.Actions[0].SubActions[2].ThenSubActions
+	require.Len(t, thenSteps, 2)
+	require.Equal(t, "t-1", thenSteps[0].ID)
+	require.NotEqual(t, "t-1", thenSteps[1].ID)
+	require.Equal(t, "inside then", thenSteps[1].Text)
+
+	// 3. Copy step from act-src and Paste Step into act-dst via header Paste Step button.
+	require.True(t, view.copySubActionsToClipboard([]config.BotSubActionDef{sess.Config().Bot.Actions[0].SubActions[3]}))
+	view.selectedActionID = "act-dst"
+	view.Refresh()
+
+	var pasteHeaderBtn *widget.Button
+	findWidgetsInTree(view.actionsBox, func(o fyne.CanvasObject) {
+		if b, ok := o.(*widget.Button); ok && b.Text == "Paste Step" {
+			pasteHeaderBtn = b
+		}
+	})
+	require.NotNil(t, pasteHeaderBtn)
+	test.Tap(pasteHeaderBtn)
+
+	dstSteps := sess.Config().Bot.Actions[1].SubActions
+	require.Len(t, dstSteps, 3)
+	require.Equal(t, "delay", dstSteps[2].Kind)
+	require.Equal(t, 250, dstSteps[2].DelayMs)
+	require.NotEqual(t, "s-2", dstSteps[2].ID)
+
+	// 4. Paste Step After a specific middle step (d-1 at index 0) inserts at index 1.
+	view.pasteSubActionsAfter(1, "act-dst", nil, "d-1", 0, 1, false)
+	dstSteps = sess.Config().Bot.Actions[1].SubActions
+	require.Len(t, dstSteps, 4)
+	require.Equal(t, "d-1", dstSteps[0].ID)
+	require.Equal(t, "delay", dstSteps[1].Kind)
+	require.Equal(t, "d-if", dstSteps[2].ID)
+
+	// 5. Expand d-if and paste via Then & Else header Paste buttons.
+	dIfKey := view.ifStepExpandKey("act-dst", nil, dstSteps[2], 2)
+	view.expandedIfSteps[dIfKey] = true
+	view.Refresh()
+
+	var branchPasteBtns []*widget.Button
+	findWidgetsInTree(view.actionsBox, func(o fyne.CanvasObject) {
+		if b, ok := o.(*widget.Button); ok && b.Text == "Paste" && b.Icon == theme.ContentPasteIcon() {
+			branchPasteBtns = append(branchPasteBtns, b)
+		}
+	})
+	require.Len(t, branchPasteBtns, 2, "expected Paste button on both Then and Else branch headers")
+	test.Tap(branchPasteBtns[0])
+	test.Tap(branchPasteBtns[1])
+
+	dIfUpdated := sess.Config().Bot.Actions[1].SubActions[2]
+	require.Len(t, dIfUpdated.ThenSubActions, 1)
+	require.Equal(t, 250, dIfUpdated.ThenSubActions[0].DelayMs)
+	require.Len(t, dIfUpdated.ElseSubActions, 1)
+	require.Equal(t, 250, dIfUpdated.ElseSubActions[0].DelayMs)
+	require.NotEqual(t, dIfUpdated.ThenSubActions[0].ID, dIfUpdated.ElseSubActions[0].ID)
+}
+
+func TestSubActionClipboardOSRoundTripAndDepthGuard(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+	win := fyneApp.NewWindow("Clipboard Roundtrip Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-rt",
+			Name:    "Roundtrip",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "d0", Kind: "if_else", Enabled: true,
+					ThenSubActions: []config.BotSubActionDef{{
+						ID: "d1", Kind: "if_else", Enabled: true,
+						ThenSubActions: []config.BotSubActionDef{{
+							ID: "d2", Kind: "if_else", Enabled: true,
+							ThenSubActions: []config.BotSubActionDef{{
+								ID: "d3", Kind: "if_else", Enabled: true,
+								ThenSubActions: []config.BotSubActionDef{{
+									ID: "d4", Kind: "if_else", Enabled: true,
+									ThenSubActions: []config.BotSubActionDef{{
+										ID: "d5", Kind: "if_else", Enabled: true,
+									}},
+								}},
+							}},
+						}},
+					}},
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) { lastStatus = msg })
+	_ = view.Build()
+	view.selectedActionID = "act-rt"
+	view.Refresh()
+
+	// 1. Empty OS clipboard + nil in-memory fallback reports clean status without error.
+	fyneApp.Clipboard().SetContent("")
+	require.False(t, view.hasPasteableSubActions())
+	view.pasteSubActionsAt(0, "act-rt", nil, -1)
+	require.Contains(t, lastStatus, "Clipboard does not contain")
+
+	// 2. Raw JSON pasted directly into OS clipboard (simulating cross-session / external copy) pastes cleanly.
+	extPayload := subActionClipboardPayload{
+		Format:  subActionClipboardFormat,
+		Version: 1,
+		Steps: []config.BotSubActionDef{
+			{ID: "ext-1", Kind: "speak_tts", Text: "from external json", Enabled: true},
+		},
+	}
+	rawJSON, err := encodeSubActionClipboardPayload(extPayload)
+	require.NoError(t, err)
+	fyneApp.Clipboard().SetContent(rawJSON)
+	view.copiedSubActions = nil
+	require.True(t, view.hasPasteableSubActions())
+	view.pasteSubActionsAt(0, "act-rt", nil, -1)
+	require.Len(t, sess.Config().Bot.Actions[0].SubActions, 2)
+	require.Equal(t, "from external json", sess.Config().Bot.Actions[0].SubActions[1].Text)
+	require.NotEqual(t, "ext-1", sess.Config().Bot.Actions[0].SubActions[1].ID)
+
+	// 3. Fallback to in-memory copy when OS clipboard is overwritten by unrelated plain text.
+	require.True(t, view.copySubActionsToClipboard([]config.BotSubActionDef{
+		{ID: "mem-1", Kind: "comment", Text: "in-memory note", Enabled: true},
+	}))
+	fyneApp.Clipboard().SetContent("just some plain text")
+	require.True(t, view.hasPasteableSubActions())
+	view.pasteSubActionsAt(0, "act-rt", nil, -1)
+	require.Len(t, sess.Config().Bot.Actions[0].SubActions, 3)
+	require.Equal(t, "in-memory note", sess.Config().Bot.Actions[0].SubActions[2].Text)
+
+	// 4. Max nesting depth guard rejects pasting an if_else with a child at depth maxSubActionNestingDepth (6).
+	nestedIf := config.BotSubActionDef{
+		ID: "if-parent", Kind: "if_else", Enabled: true,
+		ThenSubActions: []config.BotSubActionDef{{ID: "leaf", Kind: "comment", Text: "deep", Enabled: true}},
+	}
+	require.True(t, view.copySubActionsToClipboard([]config.BotSubActionDef{nestedIf}))
+	path6 := []subActionBranchRef{
+		{stepIdx: 0, branch: "then"},
+		{stepIdx: 0, branch: "then"},
+		{stepIdx: 0, branch: "then"},
+		{stepIdx: 0, branch: "then"},
+		{stepIdx: 0, branch: "then"},
+		{stepIdx: 0, branch: "then"},
+	}
+	view.pasteSubActionsAt(0, "act-rt", path6, -1)
+	require.Contains(t, lastStatus, "maximum If/Else nesting depth")
+	d5 := sess.Config().Bot.Actions[0].SubActions[0].ThenSubActions[0].ThenSubActions[0].ThenSubActions[0].ThenSubActions[0].ThenSubActions[0]
+	require.Empty(t, d5.ThenSubActions)
+
+	// Depth 5 (5 + 1 = 6 <= 6) succeeds!
+	view.pasteSubActionsAt(0, "act-rt", path6[:5], -1)
+	d4 := sess.Config().Bot.Actions[0].SubActions[0].ThenSubActions[0].ThenSubActions[0].ThenSubActions[0].ThenSubActions[0]
+	require.Len(t, d4.ThenSubActions, 2)
+}
+
+func TestSubActionDuplicateCopyPasteCSharpScripts(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+	win := fyneApp.NewWindow("C# Copy Paste Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.CSharpScripts = []config.BotCSharpScriptDef{
+		{
+			ID:         "cs-exec",
+			Name:       "Execute Script",
+			ActionID:   "act-1",
+			ActionName: "Action One",
+			Code:       "public class CPHInline { public bool Execute() { return true; } }",
+			References: []string{"System.Net.Http.dll"},
+		},
+		{
+			ID:         "cs-shared",
+			Name:       "Shared Methods",
+			ActionID:   "act-1",
+			ActionName: "Action One",
+			Code:       "public class CPHInline { public bool Helper() { return true; } }",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-1",
+			Name:    "Action One",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "sa-exec",
+					Kind:           "plugin_action",
+					Enabled:        true,
+					PluginUUID:     "com.mrpoundsign.towncrier.sbcompat",
+					PluginActionID: "run_csharp_script",
+					Params: map[string]string{
+						"script_id":   "cs-exec",
+						"script_name": "Execute Script",
+					},
+				},
+				{
+					ID:             "sa-meth",
+					Kind:           "plugin_action",
+					Enabled:        true,
+					PluginUUID:     "com.mrpoundsign.towncrier.sbcompat",
+					PluginActionID: "run_csharp_method",
+					Params: map[string]string{
+						"script_id": "cs-shared",
+						"method":    "Helper",
+					},
+				},
+			},
+		},
+		{
+			ID:      "act-2",
+			Name:    "Action Two",
+			Enabled: true,
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+	view.selectedActionID = "act-1"
+	view.Refresh()
+
+	// 1. Duplicating run_csharp_script clones the BotCSharpScriptDef with a new script_id + ActionID/Name.
+	view.duplicateSubActionRange(0, "act-1", nil, "sa-exec", 0, 1, false)
+	botCfg := sess.Config().Bot
+	require.Len(t, botCfg.Actions[0].SubActions, 3)
+	clonedExecStep := botCfg.Actions[0].SubActions[1]
+	clonedScriptID := clonedExecStep.Params["script_id"]
+	require.NotEmpty(t, clonedScriptID)
+	require.NotEqual(t, "cs-exec", clonedScriptID)
+	require.Len(t, botCfg.CSharpScripts, 3)
+
+	var foundCloned *config.BotCSharpScriptDef
+	for i := range botCfg.CSharpScripts {
+		if botCfg.CSharpScripts[i].ID == clonedScriptID {
+			foundCloned = &botCfg.CSharpScripts[i]
+			break
+		}
+	}
+	require.NotNil(t, foundCloned)
+	require.Equal(t, "act-1", foundCloned.ActionID)
+	require.Equal(t, "Action One", foundCloned.ActionName)
+	require.Equal(t, []string{"System.Net.Http.dll"}, foundCloned.References)
+
+	// 2. Duplicating run_csharp_method keeps the shared script_id without creating a duplicate script entry.
+	view.duplicateSubActionRange(0, "act-1", nil, "sa-meth", 2, 1, false)
+	botCfg = sess.Config().Bot
+	require.Len(t, botCfg.Actions[0].SubActions, 4)
+	require.Equal(t, "cs-shared", botCfg.Actions[0].SubActions[3].Params["script_id"])
+	require.Len(t, botCfg.CSharpScripts, 3)
+
+	// 3. Cross-config paste of run_csharp_method restores bundled script when target config lacks cs-shared,
+	//    and cross-action paste of run_csharp_script updates ActionID/ActionName to the target action.
+	require.True(t, view.copySubActionsToClipboard([]config.BotSubActionDef{
+		botCfg.Actions[0].SubActions[0], // run_csharp_script
+		botCfg.Actions[0].SubActions[2], // run_csharp_method
+	}))
+	payload, ok := view.readSubActionsClipboard()
+	require.True(t, ok)
+	require.Len(t, payload.CSharpScripts, 2)
+
+	targetBot := config.DefaultBotAutomationConfig()
+	targetBot.Actions = []config.BotActionDef{{ID: "act-foreign", Name: "Foreign Action", Enabled: true}}
+	n, did := insertSubActionsAt(&targetBot, 0, nil, -1, payload)
+	require.True(t, did)
+	require.Equal(t, 2, n)
+	require.Len(t, targetBot.CSharpScripts, 2)
+	newExecID := targetBot.Actions[0].SubActions[0].Params["script_id"]
+	require.NotEqual(t, "cs-exec", newExecID)
+	require.Equal(t, "cs-shared", targetBot.Actions[0].SubActions[1].Params["script_id"])
+
+	var foreignExec, foreignShared *config.BotCSharpScriptDef
+	for i := range targetBot.CSharpScripts {
+		switch targetBot.CSharpScripts[i].ID {
+		case newExecID:
+			foreignExec = &targetBot.CSharpScripts[i]
+		case "cs-shared":
+			foreignShared = &targetBot.CSharpScripts[i]
+		}
+	}
+	require.NotNil(t, foreignExec)
+	require.Equal(t, "act-foreign", foreignExec.ActionID)
+	require.Equal(t, "Foreign Action", foreignExec.ActionName)
+	require.NotNil(t, foreignShared)
+}
+
+func TestSubActionRowOverflowMenuContextTapAndCommentBlockCopyDuplicate(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+	win := fyneApp.NewWindow("Row Menu & Comment Block Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-menu",
+			Name:    "Menu Test",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "c1", Kind: "comment", Text: "Note 1", CommentColor: "#38BDF8", Enabled: true},
+				{ID: "c2", Kind: "comment", Text: "Note 2", CommentColor: "#38BDF8", Enabled: true},
+				{ID: "s1", Kind: "delay", DelayMs: 100, Enabled: true},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	view := NewBotTabView(win, sess, nil)
+	tabs := view.Build().(*container.AppTabs)
+	tabs.SelectIndex(1)
+	view.selectedActionID = "act-menu"
+	view.Refresh()
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(960, 640))
+
+	// 1. buildSubActionRowMenu places Edit… first, disables Paste Step After when clipboard is empty, and enables it after copy.
+	fyneApp.Clipboard().SetContent("")
+	emptyMenu := view.buildSubActionRowMenu(subActionRowMenuOpts{})
+	require.Len(t, emptyMenu.Items, 7)
+	require.Equal(t, "Edit…", emptyMenu.Items[0].Label)
+	require.Equal(t, theme.DocumentCreateIcon(), emptyMenu.Items[0].Icon)
+	require.True(t, emptyMenu.Items[1].IsSeparator)
+	require.Equal(t, "Duplicate", emptyMenu.Items[2].Label)
+	require.Equal(t, "Copy Step", emptyMenu.Items[3].Label)
+	require.Equal(t, "Paste Step After", emptyMenu.Items[4].Label)
+	require.True(t, emptyMenu.Items[4].Disabled)
+	require.True(t, emptyMenu.Items[5].IsSeparator)
+	require.Equal(t, "Delete", emptyMenu.Items[6].Label)
+
+	commentMenu := view.buildSubActionRowMenu(subActionRowMenuOpts{isCommentBlock: true})
+	require.Equal(t, "Copy Comment", commentMenu.Items[3].Label)
+
+	// 2. Locate row overflow buttons (MoreHorizontalIcon) and right-click targets.
+	var moreBtns []*widget.Button
+	var ctxTargets []*subActionContextWrapper
+	findWidgetsInTree(view.actionsBox, func(o fyne.CanvasObject) {
+		if b, ok := o.(*widget.Button); ok && b.Icon == theme.MoreHorizontalIcon() {
+			moreBtns = append(moreBtns, b)
+		}
+		if cw, ok := o.(*subActionContextWrapper); ok {
+			ctxTargets = append(ctxTargets, cw)
+		}
+	})
+	require.Len(t, moreBtns, 2, "expected 1 overflow menu button on comment block + 1 on delay step")
+	require.Len(t, ctxTargets, 2)
+
+	// 3. Tapping overflow button and right-clicking both open a popup menu overlay on the canvas.
+	test.Tap(moreBtns[1])
+	require.NotNil(t, win.Canvas().Overlays().Top(), "tapping row overflow button should open popup menu")
+	win.Canvas().Overlays().Remove(win.Canvas().Overlays().Top())
+
+	test.TapSecondary(ctxTargets[1])
+	require.NotNil(t, win.Canvas().Overlays().Top(), "right-clicking step row should open context popup menu")
+	win.Canvas().Overlays().Remove(win.Canvas().Overlays().Top())
+
+	// 4. Copying and duplicating a grouped multi-step comment block handles the full run cleanly.
+	blockCopyMenu := view.buildSubActionRowMenu(subActionRowMenuOpts{
+		isCommentBlock: true,
+		onCopy: func() {
+			view.copySubActionsToClipboard(sess.Config().Bot.Actions[0].SubActions[:2])
+		},
+		onDuplicate: func() {
+			view.duplicateSubActionRange(0, "act-menu", nil, "c1", 0, 2, true)
+		},
+	})
+	blockCopyMenu.Items[3].Action() // Copy Comment
+	require.True(t, view.hasPasteableSubActions())
+	enabledMenu := view.buildSubActionRowMenu(subActionRowMenuOpts{})
+	require.False(t, enabledMenu.Items[4].Disabled)
+
+	blockCopyMenu.Items[2].Action() // Duplicate comment block
+	steps := sess.Config().Bot.Actions[0].SubActions
+	require.Len(t, steps, 5)
+	require.Equal(t, "Note 1", steps[2].Text)
+	require.Equal(t, "Note 2", steps[3].Text)
+	require.NotEqual(t, "c1", steps[2].ID)
+	require.NotEqual(t, "c2", steps[3].ID)
+	require.Equal(t, "s1", steps[4].ID)
+
+	// 5. Paste Step After s1 (now at index 4) appends the copied 2-step comment block at the end.
+	view.pasteSubActionsAfter(0, "act-menu", nil, "s1", 4, 1, false)
+	steps = sess.Config().Bot.Actions[0].SubActions
+	require.Len(t, steps, 7)
+	require.Equal(t, "Note 1", steps[5].Text)
+	require.Equal(t, "Note 2", steps[6].Text)
 }

@@ -2,12 +2,47 @@ package ui
 
 import (
 	"image/color"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/widget"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
+
+type actionSearchEntry struct {
+	widget.Entry
+	onKeyEscape func()
+}
+
+func newActionSearchEntry() *actionSearchEntry {
+	e := &actionSearchEntry{}
+	e.ExtendBaseWidget(e)
+	e.SetPlaceHolder("Search actions...")
+	return e
+}
+
+func (e *actionSearchEntry) TypedKey(ev *fyne.KeyEvent) {
+	if ev != nil && ev.Name == fyne.KeyEscape && e.onKeyEscape != nil {
+		e.onKeyEscape()
+		return
+	}
+	e.Entry.TypedKey(ev)
+}
+
+func actionMatchesSearch(a config.BotActionDef, hasNamedGroups bool, query string) bool {
+	if strings.TrimSpace(query) == "" {
+		return true
+	}
+	group := strings.TrimSpace(a.Group)
+	if group == "" && hasNamedGroups {
+		group = "Ungrouped"
+	}
+	haystack := strings.Join([]string{a.Name, group, a.ID}, " ")
+	return matchesAllSearchWords(haystack, query)
+}
 
 // actionSidebarRow renders either a flush-left collapsible category header or an indented
 // selectable action item inside the Bot -> Actions & Sub-Actions left sidebar.

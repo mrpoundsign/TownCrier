@@ -170,6 +170,13 @@ var (
 			`<line x1="5.5" y1="12" x2="18.5" y2="12" stroke="#38BDF8" stroke-width="1.4"/>`+
 			`</svg>`))
 
+	resPlatformSTT = fyne.NewStaticResource("plat_stt.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<rect x="2" y="2" width="20" height="20" rx="4" fill="#0284C7"/>`+
+			`<rect x="9.5" y="4.5" width="5" height="8.5" rx="2.5" fill="#FFFFFF"/>`+
+			`<path d="M7 11a5 5 0 0 0 10 0h1.8a6.8 6.8 0 0 1-5.9 6.7V19.5h2.6V21H8.5v-1.5h2.6v-1.8A6.8 6.8 0 0 1 5.2 11H7z" fill="#FFFFFF"/>`+
+			`</svg>`))
+
 	// User Role / Tag Icons
 	resRoleBroadcaster = fyne.NewStaticResource("role_broadcaster.svg", []byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
@@ -390,6 +397,9 @@ func platformIconAndTip(platform string) (fyne.Resource, string) {
 	case "kick":
 		name = "Kick"
 		res = resPlatformKick
+	case "stt":
+		name = "Voice (STT)"
+		res = resPlatformSTT
 	default:
 		if platform == "" {
 			name = "Unknown Platform"
@@ -476,7 +486,7 @@ func (v *LogsView) userRoleIconsAtScale(e eventlog.Entry, scale float32) []fyne.
 	}
 
 	kindLower := strings.ToLower(strings.TrimSpace(e.Kind))
-	if e.IsPaidOrEvent || (kindLower != "" && kindLower != "message" && kindLower != "chat" && kindLower != "moderation") {
+	if e.IsPaidOrEvent || (kindLower != "" && kindLower != "message" && kindLower != "chat" && kindLower != "moderation" && kindLower != "stt") {
 		evIcon := resRolePaidEvent
 		switch kindLower {
 		case "follow", "share":
@@ -526,6 +536,13 @@ func (v *LogsView) userRoleIconsAtScale(e eventlog.Entry, scale float32) []fyne.
 
 // filterStatusIconAndTip returns the icon and mouse-over tooltip for the Passed Filters column.
 func filterStatusIconAndTip(e eventlog.Entry) (fyne.Resource, string) {
+	if e.Kind == "stt" || e.Outcome == eventlog.OutcomeSTT {
+		tip := "Speech-to-Text (Microphone)"
+		if e.OutcomeDetail != "" {
+			tip += ": " + e.OutcomeDetail
+		}
+		return resFilterMod, tip
+	}
 	if e.Kind == "moderation" || e.Outcome == eventlog.OutcomeModerationEvent {
 		tip := "Moderation Sync Event"
 		if e.OutcomeDetail != "" {
@@ -589,6 +606,12 @@ func spokenStatusIconAndTip(e eventlog.Entry) (fyne.Resource, string) {
 			tip += ": " + e.OutcomeDetail
 		}
 		return resSpokenNo, tip
+	case eventlog.OutcomeSTT:
+		tip := "Microphone Speech-to-Text (Not queued for TTS)"
+		if e.OutcomeDetail != "" {
+			tip += " — " + e.OutcomeDetail
+		}
+		return resSpokenNo, tip
 	default:
 		return resSpokenNo, "Spoken: No (Filtered before reaching queue)"
 	}
@@ -596,7 +619,10 @@ func spokenStatusIconAndTip(e eventlog.Entry) (fyne.Resource, string) {
 
 // voiceStatusIconAndTip returns the icon and mouse-over tooltip for the Voice column.
 func voiceStatusIconAndTip(e eventlog.Entry) (fyne.Resource, string) {
-	canAssign := e.UserName != "" && e.Kind != "moderation"
+	if e.Kind == "stt" || e.Outcome == eventlog.OutcomeSTT {
+		return resVoiceActive, "Speech-to-Text (Microphone)"
+	}
+	canAssign := e.UserName != "" && e.Kind != "moderation" && e.Kind != "stt"
 	if e.VoiceID != "" {
 		voiceName := tts.VoiceDisplayName(e.VoiceID)
 		tip := "Voice: " + voiceName
@@ -2139,6 +2165,7 @@ func (v *LogsView) ttsStatusIcons(e eventlog.Entry) *fyne.Container {
 	_, voiceTip := voiceStatusIconAndTip(e)
 
 	tip := filterTip + "  •  " + spokenTip + "  •  " + voiceTip
+
 	var onVoiceTap func()
 	if e.UserName != "" && e.Kind != "moderation" {
 		plat := e.Platform
@@ -2160,6 +2187,17 @@ func (v *LogsView) ttsStatusIcons(e eventlog.Entry) *fyne.Container {
 	}
 	mutedSpoken := color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF}
 	mutedFiltered := color.NRGBA{R: 0xD4, G: 0xA3, B: 0x59, A: 0xFF}
+
+	if e.Kind == "stt" || e.Outcome == eventlog.OutcomeSTT {
+		sttTip := "Microphone Speech-to-Text"
+		if e.OutcomeDetail != "" {
+			sttTip += "  •  " + e.OutcomeDetail
+		}
+		if strings.Contains(e.OutcomeDetail, "Fired:") {
+			return topAlign(v.newHoverStatusPill("Voice Cmd", badgeSky, sttTip, nil))
+		}
+		return topAlign(v.newHoverMutedStatus("STT", mutedSpoken, sttTip, nil))
+	}
 
 	if e.ID != "" && activeID != "" && e.ID == activeID {
 		return topAlign(v.newHoverStatusPill("Speaking", badgeEmerald, tip, onVoiceTap))

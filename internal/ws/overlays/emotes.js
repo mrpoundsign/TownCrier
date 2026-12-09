@@ -150,7 +150,8 @@
     twitch: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#9146FF"/><path d="M7 5L5 8v10h4v3l3-3h3l4-4V5H7zm10 8l-2 2h-3l-2 2v-2H7V7h10v6z" fill="#FFFFFF"/><rect x="11" y="9" width="1.8" height="4" fill="#FFFFFF"/><rect x="14" y="9" width="1.8" height="4" fill="#FFFFFF"/></svg>',
     youtube: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="4" fill="#EF4444"/><polygon points="10,8 16.5,12 10,16" fill="#FFFFFF"/></svg>',
     kick: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#0B0E0F" stroke="#53FC18" stroke-width="1.2"/><path d="M7.2 5.5h3.2v4.6h1.3v-1.7h1.4V6.8h3.7v3.4h-1.6v1.6h-1.6v1.8h1.6v1.6h1.6v3.3h-3.7v-1.6h-1.4v-1.7h-1.3v3.3H7.2V5.5z" fill="#53FC18"/></svg>',
-    tiktok: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#1E293B" stroke="#475569" stroke-width="1"/><path d="M16 8.2c-1.3-.3-2.3-1.3-2.6-2.6V5h-2.5v9.2c0 1.2-1 2.2-2.2 2.2s-2.2-1-2.2-2.2 1-2.2 2.2-2.2c.3 0 .5 0 .8.1V9.5c-.3 0-.5-.1-.8-.1-2.6 0-4.7 2.1-4.7 4.7S6.1 18.8 8.7 18.8s4.7-2.1 4.7-4.7V9.8c.8.6 1.8.9 2.9.9V8.2H16z" fill="#38BDF8"/></svg>'
+    tiktok: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#1E293B" stroke="#475569" stroke-width="1"/><path d="M16 8.2c-1.3-.3-2.3-1.3-2.6-2.6V5h-2.5v9.2c0 1.2-1 2.2-2.2 2.2s-2.2-1-2.2-2.2 1-2.2 2.2-2.2c.3 0 .5 0 .8.1V9.5c-.3 0-.5-.1-.8-.1-2.6 0-4.7 2.1-4.7 4.7S6.1 18.8 8.7 18.8s4.7-2.1 4.7-4.7V9.8c.8.6 1.8.9 2.9.9V8.2H16z" fill="#38BDF8"/></svg>',
+    stt: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="4" fill="#0284C7"/><rect x="9.5" y="4.5" width="5" height="8.5" rx="2.5" fill="#FFFFFF"/><path d="M7 11a5 5 0 0 0 10 0h1.8a6.8 6.8 0 0 1-5.9 6.7V19.5h2.6V21H8.5v-1.5h2.6v-1.8A6.8 6.8 0 0 1 5.2 11H7z" fill="#FFFFFF"/></svg>'
   };
 
   function platformSVG(platform) {
@@ -328,6 +329,8 @@
     st.className = 'status';
     if (isLike) {
       st.textContent = '❤️';
+    } else if (entry.outcome === 'stt' || String(entry.kind || '').toLowerCase() === 'stt') {
+      st.textContent = '🎙️';
     } else if (typeof outcomeIconFn === 'function') {
       st.textContent = outcomeIconFn(entry.outcome, entry.spoken);
     } else if (entry.spoken || entry.outcome === 'spoken') {
@@ -344,10 +347,15 @@
     const badges = createPlatformBadge(plat, false);
     head.appendChild(badges.iconEl);
     head.appendChild(badges.tagEl);
+    const isSTT = String(entry.kind || '').toLowerCase() === 'stt' || String(entry.outcome || '').toLowerCase() === 'stt';
+    const rawName = String(entry.display_name || entry.user_name || entry.username || '').trim();
+    if (isSTT && !rawName) {
+      return head;
+    }
     head.appendChild(createAvatar(entry, showUserAvatars, token));
     const user = document.createElement('span');
     user.className = 'user ' + plat;
-    user.textContent = (entry.display_name || entry.user_name || entry.username || 'Chat') + (isLike ? '' : ':');
+    user.textContent = (rawName || 'Chat') + (isLike ? '' : ':');
     applyUserColor(user, entry.user_color);
     head.appendChild(user);
     return head;

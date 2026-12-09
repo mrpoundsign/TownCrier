@@ -769,6 +769,10 @@ func NewScaledPlatformTagPill(platform string, scale float32) fyne.CanvasObject 
 		label = "TIKTOK"
 		bgCol = color.NRGBA{R: 0x00, G: 0xF2, B: 0xFE, A: 0xFF}
 		fgCol = color.NRGBA{R: 0x09, G: 0x0D, B: 0x16, A: 0xFF}
+	case "stt":
+		label = "STT"
+		bgCol = color.NRGBA{R: 0x02, G: 0x84, B: 0xC7, A: 0xFF}
+		fgCol = colorChromeWhite
 	}
 
 	bg := canvas.NewRectangle(bgCol)

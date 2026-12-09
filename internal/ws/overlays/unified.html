@@ -282,6 +282,7 @@
   #widgetChat .plat.youtube { background: #FF0033; }
   #widgetChat .plat.kick { background: #53FC18; color: #090D16; }
   #widgetChat .plat.tiktok { background: #00F2FE; color: #090D16; }
+  #widgetChat .plat.stt { background: #0284C7; color: #F8FAFC; }
   #widgetChat .user {
     font-weight: 700;
     color: var(--accent);
@@ -1081,6 +1082,7 @@
   function outcomeIcon(outcome, spoken) {
     if (spoken || outcome === 'spoken') return '🗣️';
     if (outcome === 'queued') return '⏳';
+    if (outcome === 'stt') return '🎙️';
     return '';
   }
   function appendChatEntry(entry, isSnapshot) {

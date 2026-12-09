@@ -108,6 +108,7 @@ const (
 	eventTypeRaids       = "Raids / Hosts"
 	eventTypeRedemptions = "Redemptions"
 	eventTypeModeration  = "Moderation"
+	eventTypeSTT         = "Voice (STT)"
 )
 
 // LogsView provides the Event Logs search UI, interactive date range pickers, live tail, and retention settings.
@@ -131,6 +132,7 @@ type LogsView struct {
 	activeSpeakingID    string
 	hideBots          bool
 	showSummary       bool
+	showSTT           bool
 	fromDate          *time.Time
 	toDate            *time.Time
 	unsubLive         func()
@@ -150,6 +152,7 @@ type LogsView struct {
 	liveTailCheck    *widget.Check
 	hideBotsCheck    *widget.Check
 	showSummaryCheck *widget.Check
+	showSTTCheck     *widget.Check
 	datePresetSel    *widget.Select
 	fromDateBtn      *widget.Button
 	toDateBtn        *widget.Button
@@ -160,6 +163,7 @@ type LogsView struct {
 	textSearchEntry  *ScrollPassEntry
 
 	enableLogCheck       *widget.Check
+	logSTTCheck          *widget.Check
 	chatRetSel           *widget.Select
 	eventRetSel          *widget.Select
 	chatScaleSel         *widget.Select
@@ -945,6 +949,12 @@ func (v *LogsView) SyncFromConfig() {
 	v.initializing = true
 	defer func() { v.initializing = false }()
 
+	if v.enableLogCheck != nil && v.enableLogCheck.Checked != cfg.Logging.Enabled {
+		v.enableLogCheck.SetChecked(cfg.Logging.Enabled)
+	}
+	if v.logSTTCheck != nil && v.logSTTCheck.Checked != cfg.Logging.EffectiveLogSTT() {
+		v.logSTTCheck.SetChecked(cfg.Logging.EffectiveLogSTT())
+	}
 	pct := NormalizeChatScale(cfg.Logging.ChatScale)
 	lbl := FormatChatScaleLabel(pct)
 	if v.chatScaleSel != nil {
@@ -1472,6 +1482,21 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 	})
 	v.enableLogCheck.SetChecked(cfg.Logging.Enabled)
 
+	v.logSTTCheck = widget.NewCheck("Log STT Transcripts", func(checked bool) {
+		if v.initializing || v.session == nil {
+			return
+		}
+		_ = v.session.UpdateConfig(func(c *config.Config) {
+			c.Logging.SetLogSTT(checked)
+		})
+		if checked {
+			v.setStatus("STT transcript logging enabled.")
+		} else {
+			v.setStatus("STT transcript logging disabled.")
+		}
+	})
+	v.logSTTCheck.SetChecked(cfg.Logging.EffectiveLogSTT())
+
 	chatRetOptions := []string{"7 Days", "14 Days", "30 Days", "90 Days", "Keep Forever"}
 	v.chatRetSel = widget.NewSelect(chatRetOptions, func(selected string) {
 		if v.initializing || v.session == nil {
@@ -1613,6 +1638,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 	}
 
 	if !cfg.Logging.Enabled {
+		v.logSTTCheck.Disable()
 		v.chatRetSel.Disable()
 		v.eventRetSel.Disable()
 		v.chatScaleSel.Disable()
@@ -1721,6 +1747,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 
 	retentionGroup := NewSubgroupBox(container.NewVBox(
 		v.enableLogCheck,
+		v.logSTTCheck,
 		NewFormRow(210, "Chat Message TTL:", wrapSelectMinWidth(v.chatRetSel, chatRetOptions...)),
 		NewFormRow(210, "Alert & Paid Event TTL:", wrapSelectMinWidth(v.eventRetSel, eventRetOptions...)),
 	))
@@ -1817,6 +1844,13 @@ func (v *LogsView) SyncLoggingState(enabled bool) {
 			v.initializing = true
 			v.enableLogCheck.SetChecked(enabled)
 			v.initializing = false
+		}
+		if v.logSTTCheck != nil {
+			if enabled {
+				v.logSTTCheck.Enable()
+			} else {
+				v.logSTTCheck.Disable()
+			}
 		}
 		if v.chatRetSel != nil {
 			if enabled {
@@ -1917,6 +1951,18 @@ func (v *LogsView) buildFilterDrawer() (fyne.CanvasObject, *fyne.Container) {
 		v.renderEntries()
 	})
 	v.showSummaryCheck.SetChecked(v.showSummary)
+
+	v.showSTTCheck = widget.NewCheck("Show STT", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		v.mu.Lock()
+		v.showSTT = checked
+		v.currentPage = 0
+		v.mu.Unlock()
+		v.RefreshQuery()
+	})
+	v.showSTTCheck.SetChecked(v.showSTT)
 
 	presets := []string{
 		datePresetAllTime,
@@ -2028,6 +2074,7 @@ func (v *LogsView) buildFilterDrawer() (fyne.CanvasObject, *fyne.Container) {
 		eventTypeRaids,
 		eventTypeRedemptions,
 		eventTypeModeration,
+		eventTypeSTT,
 	}, func(_ string) {
 		if v.initializing {
 			return
@@ -2123,7 +2170,7 @@ func (v *LogsView) buildFilterDrawer() (fyne.CanvasObject, *fyne.Container) {
 	row3 := container.NewBorder(
 		nil,
 		nil,
-		container.NewHBox(v.hideBotsCheck, v.showSummaryCheck, v.liveTailCheck, newPaddingBox(18, 0, 0, 0, dateControls)),
+		container.NewHBox(v.hideBotsCheck, v.showSummaryCheck, v.showSTTCheck, v.liveTailCheck, newPaddingBox(18, 0, 0, 0, dateControls)),
 		nil,
 	)
 
@@ -2504,12 +2551,16 @@ func (v *LogsView) ResetFilters() {
 	if v.showSummaryCheck != nil {
 		v.showSummaryCheck.SetChecked(true)
 	}
+	if v.showSTTCheck != nil {
+		v.showSTTCheck.SetChecked(false)
+	}
 	v.mu.Lock()
 	v.activePreset = nil
 	v.selectedPlatform = ""
 	v.liveTail = true
 	v.hideBots = true
 	v.showSummary = true
+	v.showSTT = false
 	v.currentPage = 0
 	v.mu.Unlock()
 	v.initializing = false
@@ -2555,6 +2606,7 @@ func (v *LogsView) currentFilter() eventlog.QueryFilter {
 	to := v.toDate
 	page := v.currentPage
 	hideBots := v.hideBots
+	showSTT := v.showSTT
 	selectedSession := v.selectedSessionID
 	multiSessions := slices.Clone(v.selectedSessionIDs)
 	plat := v.selectedPlatform
@@ -2616,6 +2668,8 @@ func (v *LogsView) currentFilter() eventlog.QueryFilter {
 			kindFilter = "redemption"
 		case eventTypeModeration:
 			kindFilter = "moderation"
+		case eventTypeSTT:
+			kindFilter = "stt"
 		}
 	}
 
@@ -2664,6 +2718,7 @@ func (v *LogsView) currentFilter() eventlog.QueryFilter {
 		TextQuery:     textQ,
 		OutcomeMode:   mode,
 		HideBots:      hideBots,
+		ShowSTT:       showSTT,
 		ExcludedUsers: excludedUsers,
 		Limit:         limit,
 		Offset:        page * limit,
@@ -3544,6 +3599,9 @@ func logAlertBadgeLabel(e eventlog.Entry) string {
 	if e.Outcome == eventlog.OutcomeModerationEvent {
 		return "MOD"
 	}
+	if e.Outcome == eventlog.OutcomeSTT {
+		return "STT"
+	}
 	switch strings.ToLower(strings.TrimSpace(e.Kind)) {
 	case "gift":
 		return "GIFT"
@@ -3571,6 +3629,8 @@ func logAlertBadgeLabel(e eventlog.Entry) string {
 		return "LIKE"
 	case "moderation":
 		return "MOD"
+	case "stt":
+		return "STT"
 	default:
 		return ""
 	}
@@ -3603,6 +3663,8 @@ func logAlertBadge(kind string) (string, badgeTone) {
 		return "LIKE", badgeRose
 	case "moderation":
 		return "MOD", badgeRose
+	case "stt":
+		return "STT", badgeSky
 	default:
 		return "", badgeSlate
 	}
@@ -3702,93 +3764,99 @@ func (v *LogsView) buildLogRowWithRefAndStyle(rowIdx int, e eventlog.Entry, st w
 		svcCell = svcBox
 
 		// [2] User & Role/Tag icons (plus optional circular user avatar) column
-		displayName := e.DisplayName
-		if displayName == "" {
-			displayName = e.UserName
-		}
-		if displayName == "" {
-			displayName = "—"
-		}
-
-		userTip := "User: " + displayName
-		if e.UserName != "" && !strings.EqualFold(e.UserName, displayName) {
-			userTip += " (@" + e.UserName + ")"
-		}
-		if e.UserID != "" {
-			userTip += " • ID: " + e.UserID
-		}
-		if len(e.Roles) > 0 {
-			userTip += " • Tags: " + strings.Join(e.Roles, ", ")
-		}
-		if e.Recipient != "" {
-			userTip += " • Recipient: @" + e.Recipient
-		}
-		if e.ItemName != "" {
-			userTip += " • Item: " + e.ItemName
-			if e.UnitAmount > 0 {
-				userTip += fmt.Sprintf(" (%.0f each)", e.UnitAmount)
+		isEmptySTTUser := (strings.EqualFold(e.Kind, "stt") || e.Outcome == eventlog.OutcomeSTT) &&
+			strings.TrimSpace(e.DisplayName) == "" && strings.TrimSpace(e.UserName) == ""
+		if isEmptySTTUser {
+			userCell = container.NewStack()
+		} else {
+			displayName := e.DisplayName
+			if displayName == "" {
+				displayName = e.UserName
 			}
-		}
-		if e.SubTier != "" {
-			userTip += " • Tier: " + e.SubTier
-		}
-
-		uName := e.UserName
-		if uName == "" {
-			uName = e.DisplayName
-		}
-		var onUserTap func()
-		if uName != "" && e.Kind != "moderation" {
-			userTip += " • Click for recent chat, profile & moderation"
-			entryCopy := e
-			onUserTap = func() {
-				v.showUserModerationModal(entryCopy)
+			if displayName == "" {
+				displayName = "—"
 			}
-		}
 
-		roleIcons := v.userRoleIcons(e)
-
-		userNameLabel := v.newClickableWrappedUserLabel(displayName, userTip, fyne.TextStyle{Bold: true}, onUserTap)
-		userNameLabel.SetTextColor(resolveLogUserColor(e, st))
-		userTextObj := fyne.CanvasObject(userNameLabel)
-
-		var avWidget *avatarIconWidget
-		if st.ShowUserAvatars {
-			avKey := strings.ToLower(strings.TrimSpace(e.Platform)) + ":" + strings.ToLower(strings.TrimSpace(uName))
-			if uName == "" {
-				avKey = strings.ToLower(strings.TrimSpace(e.Platform)) + ":" + strings.ToLower(strings.TrimSpace(displayName))
+			userTip := "User: " + displayName
+			if e.UserName != "" && !strings.EqualFold(e.UserName, displayName) {
+				userTip += " (@" + e.UserName + ")"
 			}
-			var resolveFn func(context.Context) string
-			if strings.TrimSpace(e.AvatarURL) == "" && v.session != nil && uName != "" &&
-				(strings.EqualFold(e.Platform, "twitch") || strings.EqualFold(e.Platform, "kick")) {
-				sess := v.session
-				plat := e.Platform
-				ch := e.Channel
-				usr := uName
-				resolveFn = func(ctx context.Context) string {
-					return sess.ResolveUserAvatarURL(ctx, plat, ch, usr)
+			if e.UserID != "" {
+				userTip += " • ID: " + e.UserID
+			}
+			if len(e.Roles) > 0 {
+				userTip += " • Tags: " + strings.Join(e.Roles, ", ")
+			}
+			if e.Recipient != "" {
+				userTip += " • Recipient: @" + e.Recipient
+			}
+			if e.ItemName != "" {
+				userTip += " • Item: " + e.ItemName
+				if e.UnitAmount > 0 {
+					userTip += fmt.Sprintf(" (%.0f each)", e.UnitAmount)
 				}
 			}
-			avWidget = newAvatarIconWidget(nil, iconSz, userTip, v.showTooltipForObject)
-			initRes := v.effectiveAvatarCache().Load(avKey, e.AvatarURL, resolveFn, displayName, e.Platform, func(loaded fyne.Resource) {
-				avWidget.SetResource(loaded)
-			})
-			avWidget.mu.Lock()
-			avWidget.res = initRes
-			avWidget.mu.Unlock()
-		}
+			if e.SubTier != "" {
+				userTip += " • Tier: " + e.SubTier
+			}
 
-		switch {
-		case len(roleIcons) > 0 && avWidget != nil:
-			iconBox := container.NewHBox(roleIcons...)
-			userCell = container.New(&userBadgeCellLayout{scale: s, avatarObj: avWidget}, userTextObj, iconBox, avWidget)
-		case len(roleIcons) > 0:
-			iconBox := container.NewHBox(roleIcons...)
-			userCell = container.New(&userBadgeCellLayout{scale: s}, userTextObj, iconBox)
-		case avWidget != nil:
-			userCell = container.New(&userBadgeCellLayout{scale: s, avatarObj: avWidget}, userTextObj, avWidget)
-		default:
-			userCell = userTextObj
+			uName := e.UserName
+			if uName == "" {
+				uName = e.DisplayName
+			}
+			var onUserTap func()
+			if uName != "" && e.Kind != "moderation" && e.Kind != "stt" {
+				userTip += " • Click for recent chat, profile & moderation"
+				entryCopy := e
+				onUserTap = func() {
+					v.showUserModerationModal(entryCopy)
+				}
+			}
+
+			roleIcons := v.userRoleIcons(e)
+
+			userNameLabel := v.newClickableWrappedUserLabel(displayName, userTip, fyne.TextStyle{Bold: true}, onUserTap)
+			userNameLabel.SetTextColor(resolveLogUserColor(e, st))
+			userTextObj := fyne.CanvasObject(userNameLabel)
+
+			var avWidget *avatarIconWidget
+			if st.ShowUserAvatars {
+				avKey := strings.ToLower(strings.TrimSpace(e.Platform)) + ":" + strings.ToLower(strings.TrimSpace(uName))
+				if uName == "" {
+					avKey = strings.ToLower(strings.TrimSpace(e.Platform)) + ":" + strings.ToLower(strings.TrimSpace(displayName))
+				}
+				var resolveFn func(context.Context) string
+				if strings.TrimSpace(e.AvatarURL) == "" && v.session != nil && uName != "" &&
+					(strings.EqualFold(e.Platform, "twitch") || strings.EqualFold(e.Platform, "kick")) {
+					sess := v.session
+					plat := e.Platform
+					ch := e.Channel
+					usr := uName
+					resolveFn = func(ctx context.Context) string {
+						return sess.ResolveUserAvatarURL(ctx, plat, ch, usr)
+					}
+				}
+				avWidget = newAvatarIconWidget(nil, iconSz, userTip, v.showTooltipForObject)
+				initRes := v.effectiveAvatarCache().Load(avKey, e.AvatarURL, resolveFn, displayName, e.Platform, func(loaded fyne.Resource) {
+					avWidget.SetResource(loaded)
+				})
+				avWidget.mu.Lock()
+				avWidget.res = initRes
+				avWidget.mu.Unlock()
+			}
+
+			switch {
+			case len(roleIcons) > 0 && avWidget != nil:
+				iconBox := container.NewHBox(roleIcons...)
+				userCell = container.New(&userBadgeCellLayout{scale: s, avatarObj: avWidget}, userTextObj, iconBox, avWidget)
+			case len(roleIcons) > 0:
+				iconBox := container.NewHBox(roleIcons...)
+				userCell = container.New(&userBadgeCellLayout{scale: s}, userTextObj, iconBox)
+			case avWidget != nil:
+				userCell = container.New(&userBadgeCellLayout{scale: s, avatarObj: avWidget}, userTextObj, avWidget)
+			default:
+				userCell = userTextObj
+			}
 		}
 	}
 
@@ -3960,6 +4028,9 @@ func (v *LogsView) buildMessageCellWithStyle(e eventlog.Entry, s float32, st ws.
 
 		if showOrig {
 			tip := fmt.Sprintf("Showing original %s (%s) • Click to show translation: %s", langName, srcLang, e.TranslatedText)
+			if strings.EqualFold(e.Kind, "stt") {
+				tip = fmt.Sprintf("Showing original voice transcript (%s) • Click to show translation: %s", langName, e.TranslatedText)
+			}
 			leadingPills = append(leadingPills, v.newHoverStatusPill("Original", badgeSlate, tip, toggleTap))
 			if len(e.Emotes) > 0 {
 				ec := newScaledEmoteMessageCell(v.emoteCache, s, v.showTooltipForObject)
@@ -3975,7 +4046,9 @@ func (v *LogsView) buildMessageCellWithStyle(e eventlog.Entry, s float32, st ws.
 		} else {
 			tip := fmt.Sprintf("Translated from %s (%s → %s) • Click to show original: %s", langName, srcLang, targetLang, e.RawText)
 			transTag := "Translated"
-			if srcLang != "" && !strings.EqualFold(srcLang, "auto") {
+			if strings.EqualFold(e.Kind, "stt") {
+				tip = fmt.Sprintf("Voice subtitle translation (%s) • Click to show original: %s", langName, e.RawText)
+			} else if srcLang != "" && !strings.EqualFold(srcLang, "auto") {
 				transTag = fmt.Sprintf("%s→%s", strings.ToUpper(srcLang), strings.ToUpper(targetLang))
 			}
 			leadingPills = append(leadingPills, v.newHoverStatusPill(transTag, badgeSlate, tip, toggleTap))

@@ -3526,3 +3526,147 @@ func TestBotDeckVisualAndPluginParamsEditors(t *testing.T) {
 	require.True(t, condEd.isBooleanLHS("%global.goxlr.mic_muted%"))
 	require.Equal(t, "Choose true/false or enter a %value%.", condEd.rhsHintLbl.Text)
 }
+
+func TestBotTabView_ActionsSearchFilter(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := test.NewWindow(nil)
+	defer win.Close()
+	win.Resize(fyne.NewSize(1100, 720))
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "a-obs", Name: "Zoom Cam", Group: "OBS", Enabled: true, SubActions: []config.BotSubActionDef{{Kind: "delay", DelayMs: 100}}},
+		{ID: "a-so1", Name: "Send Shoutout", Group: "Shoutouts", Enabled: true},
+		{ID: "a-so2", Name: "Add Streamer", Group: "Shoutouts", Enabled: false},
+		{ID: "a-ungrp", Name: "Quick Ping", Enabled: true},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	view := NewBotTabView(win, sess, nil)
+	win.SetContent(view.Build())
+
+	collectText := func(obj fyne.CanvasObject) string {
+		var parts []string
+		var walk func(o fyne.CanvasObject)
+		walk = func(o fyne.CanvasObject) {
+			switch x := o.(type) {
+			case *widget.Label:
+				parts = append(parts, x.Text)
+			case *canvas.Text:
+				parts = append(parts, x.Text)
+			case *widget.Button:
+				if x.Text != "" {
+					parts = append(parts, x.Text)
+				}
+			case *container.ThemeOverride:
+				walk(x.Content)
+			case *fyne.Container:
+				for _, ch := range x.Objects {
+					walk(ch)
+				}
+			}
+		}
+		walk(obj)
+		return strings.Join(parts, " ")
+	}
+
+	// 1. Search bar starts empty with leading SearchIcon, hidden clear button ActionItem in renderer, and categories collapsed.
+	require.NotNil(t, view.actionsSearchEntry)
+	require.Empty(t, view.actionsSearchEntry.Text)
+	require.NotNil(t, view.actionsSearchEntry.Icon)
+	clearBtn, isClearBtn := view.actionsSearchEntry.ActionItem.(*widget.Button)
+	require.True(t, isClearBtn, "search bar should configure clear button ActionItem upfront")
+	require.False(t, clearBtn.Visible(), "clear button should be hidden when search bar is empty")
+	require.Contains(t, test.WidgetRenderer(view.actionsSearchEntry).Objects(), fyne.CanvasObject(clearBtn),
+		"clear button ActionItem must be part of the Entry renderer's object list")
+	require.Len(t, view.actionsSidebarBox.Objects, 3) // OBS, Shoutouts, Ungrouped
+	require.False(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
+	require.False(t, view.actionsSidebarBox.Objects[1].(*actionSidebarRow).expanded)
+	require.False(t, view.actionsSidebarBox.Objects[2].(*actionSidebarRow).expanded)
+
+	// 2. Single-word query filters sidebar, shows clear button, auto-expands matching category without mutating expandedActionGroups, and updates summary pill.
+	view.actionsSearchEntry.SetText("zoom")
+	require.True(t, clearBtn.Visible(), "clear button should become visible when search bar has text")
+	require.Empty(t, view.expandedActionGroups, "searching must not mutate expandedActionGroups")
+	require.Len(t, view.actionsSidebarBox.Objects, 2) // OBS (expanded) + Zoom Cam
+	obsCat := view.actionsSidebarBox.Objects[0].(*actionSidebarRow)
+	require.True(t, obsCat.isCategory)
+	require.True(t, obsCat.expanded)
+	require.Equal(t, "OBS", obsCat.title)
+	require.Equal(t, "1", obsCat.badge)
+	zoomRow := view.actionsSidebarBox.Objects[1].(*actionSidebarRow)
+	require.False(t, zoomRow.isCategory)
+	require.Equal(t, "Zoom Cam", zoomRow.title)
+	require.Contains(t, collectText(view.actionsSummaryBox), "1 of 4 Matching")
+
+	// Multi-word query matches across category + action name.
+	view.actionsSearchEntry.SetText("shoutouts send")
+	require.Len(t, view.actionsSidebarBox.Objects, 2) // Shoutouts (expanded) + Send Shoutout
+	soCat := view.actionsSidebarBox.Objects[0].(*actionSidebarRow)
+	require.True(t, soCat.isCategory)
+	require.True(t, soCat.expanded)
+	require.Equal(t, "Shoutouts", soCat.title)
+	require.Equal(t, "1", soCat.badge)
+	soRow := view.actionsSidebarBox.Objects[1].(*actionSidebarRow)
+	require.Equal(t, "Send Shoutout", soRow.title)
+
+	// 3. Pressing Enter (OnSubmitted) selects the top matching action into actionsBox.
+	view.actionsSearchEntry.OnSubmitted(view.actionsSearchEntry.Text)
+	require.Equal(t, "a-so1", view.selectedActionID)
+	require.Len(t, view.actionsBox.Objects, 1)
+	require.Contains(t, collectText(view.actionsBox.Objects[0]), "Send Shoutout")
+
+	// 4. Pressing Escape clears the search query, hides clear button, restores prior collapsed state, and preserves selection.
+	view.actionsSearchEntry.TypedKey(&fyne.KeyEvent{Name: fyne.KeyEscape})
+	require.Empty(t, view.actionsSearchEntry.Text)
+	require.False(t, clearBtn.Visible())
+	require.Len(t, view.actionsSidebarBox.Objects, 3)
+	require.False(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
+	require.False(t, view.actionsSidebarBox.Objects[1].(*actionSidebarRow).expanded)
+	require.False(t, view.actionsSidebarBox.Objects[2].(*actionSidebarRow).expanded)
+	require.Equal(t, "a-so1", view.selectedActionID)
+	require.Contains(t, collectText(view.actionsBox.Objects[0]), "Send Shoutout")
+	require.NotContains(t, collectText(view.actionsSummaryBox), "Matching")
+
+	// 5. Non-matching query shows empty-state label + Clear Search button, and tapping Clear Search restores sidebar.
+	view.actionsSearchEntry.SetText("doesnotexist")
+	require.Contains(t, collectText(view.actionsSummaryBox), "0 of 4 Matching")
+	require.Contains(t, collectText(view.actionsSidebarBox), `No actions match "doesnotexist".`)
+	var emptyClearBtn *widget.Button
+	var findBtn func(o fyne.CanvasObject)
+	findBtn = func(o fyne.CanvasObject) {
+		if emptyClearBtn != nil || o == nil {
+			return
+		}
+		switch x := o.(type) {
+		case *widget.Button:
+			if x.Text == "Clear Search" {
+				emptyClearBtn = x
+			}
+		case *fyne.Container:
+			for _, ch := range x.Objects {
+				findBtn(ch)
+			}
+		}
+	}
+	findBtn(view.actionsSidebarBox)
+	require.NotNil(t, emptyClearBtn)
+	test.Tap(emptyClearBtn)
+	require.Empty(t, view.actionsSearchEntry.Text)
+	require.Len(t, view.actionsSidebarBox.Objects, 3)
+
+	// 6. Clicking the ActionItem clear button clears the query, hides the button, and restores the sidebar.
+	view.actionsSearchEntry.SetText("ping")
+	require.Len(t, view.actionsSidebarBox.Objects, 2) // Ungrouped + Quick Ping
+	require.True(t, clearBtn.Visible())
+	test.Tap(clearBtn)
+	require.Empty(t, view.actionsSearchEntry.Text)
+	require.False(t, clearBtn.Visible())
+	require.Len(t, view.actionsSidebarBox.Objects, 3)
+}
