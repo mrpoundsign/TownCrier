@@ -74,6 +74,53 @@ func TestAnimateEmotesPersistenceAndLegacyDefault(t *testing.T) {
 	}
 }
 
+func TestLoggingConfigLogSTTAndLiveLogPresetShowSTT(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.json")
+
+	cfg := DefaultConfig()
+	if !cfg.Logging.EffectiveLogSTT() {
+		t.Fatal("expected EffectiveLogSTT() to default to true")
+	}
+	cfg.Logging.SetLogSTT(false)
+	cfg.Logging.LiveLogs = []LiveLogPreset{
+		{
+			ID:        "stt-on",
+			Name:      "With STT",
+			ShowSTT:   true,
+			EventType: "All Types",
+		},
+		{
+			ID:        "stt-off",
+			Name:      "Without STT",
+			ShowSTT:   false,
+			EventType: "Chat Only",
+		},
+	}
+
+	if err := Save(configPath, cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	loaded, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	if loaded.Logging.EffectiveLogSTT() {
+		t.Error("expected LogSTT=false to persist across Save/Load")
+	}
+	if len(loaded.Logging.LiveLogs) != 2 {
+		t.Fatalf("expected 2 presets, got %d", len(loaded.Logging.LiveLogs))
+	}
+	if !loaded.Logging.LiveLogs[0].ShowSTT {
+		t.Error("expected preset 0 ShowSTT=true to persist")
+	}
+	if loaded.Logging.LiveLogs[1].ShowSTT {
+		t.Error("expected preset 1 ShowSTT=false to persist")
+	}
+}
+
 func TestChatScalePersistenceAndClamping(t *testing.T) {
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.json")

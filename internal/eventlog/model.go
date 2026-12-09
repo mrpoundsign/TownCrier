@@ -35,6 +35,9 @@ const (
 	// Inbound platform moderation sync action
 	OutcomeModerationEvent EventOutcome = "moderation_event"
 	OutcomeHeldForReview   EventOutcome = "held_for_review"
+
+	// Local microphone speech-to-text transcript
+	OutcomeSTT EventOutcome = "stt"
 )
 
 // OutcomeDisplayLabel returns a concise human-readable badge label for an EventOutcome.
@@ -72,6 +75,8 @@ func OutcomeDisplayLabel(outcome EventOutcome) string {
 		return "🛡️ Moderation Action"
 	case OutcomeHeldForReview:
 		return "🛡️ Held for Review"
+	case OutcomeSTT:
+		return "🎙️ Voice (STT)"
 	default:
 		if outcome == "" {
 			return "Unknown"
@@ -210,6 +215,7 @@ type QueryFilter struct {
 	OutcomeMode   OutcomeFilterMode `json:"outcome_mode,omitempty"`
 	Outcome       EventOutcome      `json:"outcome,omitempty"`
 	HideBots      bool              `json:"hide_bots,omitempty"`
+	ShowSTT       bool              `json:"show_stt,omitempty"`
 	ExcludedUsers []string          `json:"excluded_users,omitempty"`
 	Limit         int               `json:"limit,omitempty"`
 	Offset        int               `json:"offset,omitempty"`
@@ -245,7 +251,7 @@ func (s QuerySummary) Clone() QuerySummary {
 // AddEntry accumulates a single Entry into QuerySummary if it is an alert or monetization event.
 func (s *QuerySummary) AddEntry(e Entry) {
 	kind := strings.ToLower(strings.TrimSpace(e.Kind))
-	if kind == "" || kind == "message" || kind == "moderation" {
+	if kind == "" || kind == "message" || kind == "moderation" || kind == "stt" {
 		return
 	}
 	plat := strings.ToLower(strings.TrimSpace(e.Platform))
@@ -337,6 +343,8 @@ func FilterFromPreset(preset config.LiveLogPreset, sessionID int64, excludedUser
 		kindFilter = "redemption"
 	case "moderation", "moderation actions":
 		kindFilter = "moderation"
+	case "voice (stt)", "stt", "voice":
+		kindFilter = "stt"
 	}
 
 	mode := FilterOutcomeAll
@@ -374,6 +382,7 @@ func FilterFromPreset(preset config.LiveLogPreset, sessionID int64, excludedUser
 		TextQuery:     strings.TrimSpace(preset.TextQuery),
 		OutcomeMode:   mode,
 		HideBots:      preset.HideBots,
+		ShowSTT:       preset.ShowSTT,
 		ExcludedUsers: ex,
 		Limit:         limit,
 	}
@@ -394,21 +403,28 @@ func EntryMatchesFilter(e Entry, f QueryFilter) bool {
 	if f.To != nil && !f.To.IsZero() && e.CreatedAt.After(*f.To) {
 		return false
 	}
+	kindLower := strings.ToLower(strings.TrimSpace(e.Kind))
+	kfLower := strings.ToLower(strings.TrimSpace(f.KindFilter))
+	allowSTT := f.ShowSTT || kfLower == "stt"
 	if f.Platform != "" && f.Platform != "all" && !strings.EqualFold(e.Platform, f.Platform) {
-		return false
+		if kindLower != "stt" || !allowSTT {
+			return false
+		}
 	}
 	if f.Channel != "" && !strings.EqualFold(f.Channel, "all") && !strings.EqualFold(e.Channel, f.Channel) {
 		return false
 	}
-	kindLower := strings.ToLower(strings.TrimSpace(e.Kind))
-	switch strings.ToLower(strings.TrimSpace(f.KindFilter)) {
+	switch kfLower {
 	case "", "all":
+		if kindLower == "stt" && !f.ShowSTT {
+			return false
+		}
 	case "chat", "message":
-		if kindLower != "message" {
+		if kindLower != "message" && (!f.ShowSTT || kindLower != "stt") {
 			return false
 		}
 	case "alerts":
-		if kindLower == "message" || kindLower == "moderation" || kindLower == "" {
+		if kindLower == "message" || kindLower == "moderation" || kindLower == "stt" || kindLower == "" {
 			return false
 		}
 	case "follow":
@@ -437,6 +453,10 @@ func EntryMatchesFilter(e Entry, f QueryFilter) bool {
 		}
 	case "moderation":
 		if kindLower != "moderation" {
+			return false
+		}
+	case "stt":
+		if kindLower != "stt" {
 			return false
 		}
 	default:
@@ -489,7 +509,7 @@ func EntryMatchesFilter(e Entry, f QueryFilter) bool {
 	case FilterOutcomeDroppedQueue:
 		return e.PassedFilters && !e.Spoken && e.Outcome != OutcomeQueued
 	case FilterOutcomeFilteredOut:
-		return !e.PassedFilters && e.Outcome != OutcomeModerationEvent
+		return !e.PassedFilters && e.Outcome != OutcomeModerationEvent && e.Outcome != OutcomeSTT
 	case FilterOutcomeModeration:
 		return e.Outcome == OutcomeModerationEvent || e.Outcome == OutcomeDroppedModeration
 	}

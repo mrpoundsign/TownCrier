@@ -702,6 +702,23 @@ func cloneOBSTransform(t *BotOBSTransform) *BotOBSTransform {
 	}
 }
 
+// CloneSubActions returns a deep copy of src, cloning all nested sub-action trees, maps, slices, and pointers.
+func CloneSubActions(src []BotSubActionDef) []BotSubActionDef {
+	return cloneSubActions(src)
+}
+
+// CloneSubAction returns a deep copy of a single BotSubActionDef.
+func CloneSubAction(src BotSubActionDef) BotSubActionDef {
+	return cloneSubActions([]BotSubActionDef{src})[0]
+}
+
+// CloneCSharpScript returns a copy of src with its References slice cloned.
+func CloneCSharpScript(src BotCSharpScriptDef) BotCSharpScriptDef {
+	cp := src
+	cp.References = slices.Clone(src.References)
+	return cp
+}
+
 func cloneSubActions(src []BotSubActionDef) []BotSubActionDef {
 	if len(src) == 0 {
 		return nil
