@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
@@ -205,7 +206,7 @@ func (r *Runner) startLocked(ctx context.Context) error {
 
 	actualListen := ln.Addr().String()
 	httpPort := ParsePort(actualListen)
-	if strings.TrimSpace(cfg.Token) == "" && !isLoopbackWorkerAddr(actualListen) {
+	if strings.TrimSpace(cfg.Token) == "" && !netguard.IsLoopbackAddr(actualListen) {
 		r.logf("[Worker] WARNING: listening on non-loopback address %s without an auth token; configure a bearer token to protect LAN offload endpoints", actualListen)
 	}
 	reqPath := ""
@@ -521,17 +522,4 @@ func (r *Runner) Snapshot() StatusSnapshot {
 		snap.Ollama.ManagedRunning = ollamaMgr.Running()
 	}
 	return snap
-}
-
-func isLoopbackWorkerAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
-	if err != nil {
-		host = strings.TrimSpace(addr)
-	}
-	host = strings.Trim(host, "[]")
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }

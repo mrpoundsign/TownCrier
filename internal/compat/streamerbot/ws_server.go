@@ -14,7 +14,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/url"
 	"runtime"
 	"slices"
 	"sort"
@@ -26,6 +25,7 @@ import (
 
 	"golang.org/x/net/websocket"
 
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 )
 
@@ -316,40 +316,6 @@ func (s *WSServer) dedicatedHandler() http.Handler {
 	return s.endpointHandler(true)
 }
 
-func isAllowedSBLocalOrigin(origin, serverHost string) bool {
-	trimmed := strings.TrimSpace(origin)
-	if trimmed == "" || strings.EqualFold(trimmed, "null") || strings.HasPrefix(strings.ToLower(trimmed), "file://") {
-		return true
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil {
-		return false
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return false
-	}
-	h := strings.Trim(strings.TrimSpace(parsed.Hostname()), "[]")
-	if h == "" {
-		return false
-	}
-	if strings.EqualFold(h, "localhost") {
-		return true
-	}
-	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
-		return true
-	}
-	cleanServerHost := strings.Trim(strings.TrimSpace(serverHost), "[]")
-	if cleanServerHost != "" && cleanServerHost != "0.0.0.0" && cleanServerHost != "::" && cleanServerHost != "*" {
-		if ip := net.ParseIP(cleanServerHost); ip == nil || !ip.IsUnspecified() {
-			if strings.EqualFold(h, cleanServerHost) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func (s *WSServer) endpointHandler(dedicated bool) http.Handler {
 	wsSrv := websocket.Server{
 		Handshake: func(_ *websocket.Config, req *http.Request) error {
@@ -361,7 +327,7 @@ func (s *WSServer) endpointHandler(dedicated bool) http.Handler {
 			}
 			s.mu.RUnlock()
 			if !hasPass && req != nil {
-				if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" && !isAllowedSBLocalOrigin(origin, host) {
+				if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" && !netguard.IsAllowedLocalOrigin(origin, host) {
 					return errors.New("cross-origin websocket connection rejected without Streamer.bot password")
 				}
 			}
@@ -383,7 +349,7 @@ func (s *WSServer) endpointHandler(dedicated bool) http.Handler {
 		if hasPass {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		} else if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			if !isAllowedSBLocalOrigin(origin, host) {
+			if !netguard.IsAllowedLocalOrigin(origin, host) {
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte(`{"status":"error","error":"cross-origin request blocked: configure a Streamer.bot WS password for cross-origin access"}`))

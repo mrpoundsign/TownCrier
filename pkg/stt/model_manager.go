@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path"
@@ -39,26 +38,9 @@ var (
 	// ASRModelsReleaseAPIURL is the GitHub Releases API endpoint for upstream sherpa-onnx ASR/VAD assets.
 	ASRModelsReleaseAPIURL = defaultASRModelsReleaseAPIURL
 
-	sttHTTPClient = newSTTDownloadHTTPClient()
+	sttHTTPClient = tts.NewDownloadHTTPClient()
 	manifestMu    sync.Mutex
 )
-
-func newSTTDownloadHTTPClient() *http.Client {
-	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
-		cloned := tr.Clone()
-		cloned.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-		cloned.TLSHandshakeTimeout = 15 * time.Second
-		cloned.ResponseHeaderTimeout = 30 * time.Second
-		return &http.Client{Transport: cloned}
-	}
-	return &http.Client{
-		Transport: &http.Transport{
-			DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-		},
-	}
-}
 
 // DefaultSTTModelDir resolves the local cache directory for offline STT & VAD models
 // (%LOCALAPPDATA%\com.github.mrpoundsign.towncrier\models\stt on Windows, ~/.cache/... on Linux).

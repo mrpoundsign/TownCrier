@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
@@ -83,7 +84,7 @@ func parseNativeDescriptor(jsonPath string) (NativeDescriptor, string, string, e
 		return desc, "", "", fmt.Errorf("plugin.json binary path %q must be relative to plugin directory", relBin)
 	}
 	binAbs := filepath.Clean(filepath.Join(dirAbs, filepath.FromSlash(relBin)))
-	if !isSubpath(dirAbs, binAbs) {
+	if !netguard.IsSubpath(dirAbs, binAbs) {
 		return desc, "", "", fmt.Errorf("plugin.json binary path %q escapes plugin directory", relBin)
 	}
 
@@ -105,14 +106,6 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func isSubpath(baseDir, target string) bool {
-	rel, err := filepath.Rel(baseDir, target)
-	if err != nil || rel == "." || rel == ".." {
-		return false
-	}
-	return !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 type nativeTimerHandle struct {

@@ -11,7 +11,6 @@ ignore (
 
 require (
 	fyne.io/fyne/v2 v2.8.3
-	github.com/abadojack/whatlanggo v1.0.1
 	github.com/gempir/go-twitch-irc/v4 v4.4.1
 	github.com/gen2brain/malgo v0.11.26
 	github.com/k2-fsa/sherpa-onnx-go v1.13.8
@@ -24,6 +23,7 @@ require (
 	github.com/zalando/go-keyring v0.2.8
 	golang.org/x/image v0.24.0
 	golang.org/x/net v0.35.0
+	golang.org/x/sys v0.48.0
 	google.golang.org/protobuf v1.33.0
 	modernc.org/sqlite v1.60.1
 )
@@ -82,7 +82,6 @@ require (
 	github.com/yuin/goldmark v1.8.2 // indirect
 	go.uber.org/ratelimit v0.3.1 // indirect
 	golang.org/x/exp v0.0.0-20221106115401-f9659909a136 // indirect
-	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.22.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	modernc.org/libc v1.77.1 // indirect

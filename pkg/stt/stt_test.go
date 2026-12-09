@@ -163,6 +163,14 @@ func TestResolveSpokenLang(t *testing.T) {
 	if got := ResolveSpokenLang("", "Estoy hablando en espanol con mis amigos", []string{"en", "tl", "es"}); got != "es" {
 		t.Fatalf("expected es for unaccented Spanish text, got %q", got)
 	}
+
+	// 7. Lingua-based detection for French and German
+	if got := ResolveSpokenLang("", "Bonjour tout le monde, comment allez-vous aujourd'hui?", []string{"en", "fr", "de"}); got != "fr" {
+		t.Fatalf("expected fr for French text, got %q", got)
+	}
+	if got := ResolveSpokenLang("", "Guten Morgen zusammen, wie geht es euch heute?", []string{"en", "fr", "de"}); got != "de" {
+		t.Fatalf("expected de for German text, got %q", got)
+	}
 }
 
 func TestStripTopLevelArchiveDirSafety(t *testing.T) {

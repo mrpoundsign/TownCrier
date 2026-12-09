@@ -28,10 +28,11 @@ func main() {
 		_ = os.Setenv("FYNE_CACHE", "15s")
 	}
 
-	minimizedFlag := flag.Bool("minimized", false, "Start minimized in the system tray")
-	configFlag := flag.String("config", worker.DefaultConfigPath(), "Path to JSON worker configuration file")
-	noAutostartFlag := flag.Bool("no-autostart", false, "Do not automatically start the worker server on launch")
-	flag.Parse()
+	fs := flag.NewFlagSet("towncrier-worker-gui", flag.ExitOnError)
+	minimizedFlag := fs.Bool("minimized", false, "Start minimized in the system tray")
+	configFlag := fs.String("config", worker.DefaultConfigPath(), "Path to JSON worker configuration file")
+	noAutostartFlag := fs.Bool("no-autostart", false, "Do not automatically start the worker server on launch")
+	_ = fs.Parse(os.Args[1:])
 
 	logRing := worker.NewLogRing(250)
 	log.SetOutput(io.MultiWriter(os.Stderr, logRing))
