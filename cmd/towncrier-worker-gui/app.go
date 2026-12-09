@@ -176,7 +176,7 @@ func NewWorkerApp(opts WorkerAppOptions) *WorkerApp {
 	}
 
 	wa.win = appObj.NewWindow("TownCrier Worker")
-	wa.win.SetIcon(assets.AppIcon)
+	wa.win.SetIcon(assets.WorkerIcon)
 	wa.win.Resize(fyne.NewSize(780, 860))
 	wa.win.SetContent(wa.buildUI(cfg))
 	wa.setupSystemTray()
@@ -265,7 +265,7 @@ func (wa *WorkerApp) setupSystemTray() {
 	if !ok {
 		return
 	}
-	deskApp.SetSystemTrayIcon(assets.AppIcon)
+	deskApp.SetSystemTrayIcon(assets.WorkerIcon)
 
 	showItem := fyne.NewMenuItem("Show Window", func() {
 		fyne.Do(func() {
@@ -293,7 +293,7 @@ func (wa *WorkerApp) setupSystemTray() {
 
 func (wa *WorkerApp) buildUI(cfg worker.Config) fyne.CanvasObject {
 	// --- Header Bar ---
-	iconImg := canvas.NewImageFromResource(assets.AppIcon)
+	iconImg := canvas.NewImageFromResource(assets.WorkerIcon)
 	iconImg.FillMode = canvas.ImageFillContain
 	iconImg.SetMinSize(fyne.NewSize(28, 28))
 
