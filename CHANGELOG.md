@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **Live-Only Curated Plugin Catalog (`internal/pluginhost`, `internal/ui`)**: Removed the embedded fallback `catalog.json` so **Browse Plugins** always fetches and Ed25519-verifies the live `TownCrier-Plugins` catalog and surfaces fetch errors cleanly instead of serving stale bundled plugin versions.
+
 ### Added
 - **Plugin API `v1.4.0`, `min_towncrier_version`, `eventlog.v1` Query RPCs, `exports.v1`, Native `SaveFileOp`, `stream_offline` Dispatch & Chat Word Cloud WASM Plugin (`proto/plugin/v1`, `pkg/pluginsdk`, `internal/pluginhost`, `internal/ui`, `examples/plugins/wordcloud`)**:
   - Bumped Plugin Host API to `v1.4.0` (`HostAPIMinor = 4`) and added backward-compatible `min_towncrier_version` / `min_version` SemVer enforcement in `Manifest` (`proto/plugin/v1/manifest.proto`) and native `plugin.json` (`internal/pluginhost/version.go`, `native_provider.go`, `manager.go`).

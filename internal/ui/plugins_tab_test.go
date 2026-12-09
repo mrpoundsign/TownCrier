@@ -245,13 +245,13 @@ func TestBrowseCuratedDialogRefreshesAndResizesAfterAsyncLoad(t *testing.T) {
 		var initialTexts []string
 		var initialPopupWidth float32
 		fyne.DoAndWait(func() {
-			done = tab.browseCuratedWithFetcher(func(ctx context.Context) ([]pluginhost.CuratedRelease, bool, error) {
+			done = tab.browseCuratedWithFetcher(func(ctx context.Context) ([]pluginhost.CuratedRelease, error) {
 				call := fetchCalls.Add(1)
 				if call == 1 {
 					select {
 					case <-release:
 					case <-ctx.Done():
-						return nil, false, ctx.Err()
+						return nil, ctx.Err()
 					}
 				}
 				return []pluginhost.CuratedRelease{
@@ -273,7 +273,7 @@ func TestBrowseCuratedDialogRefreshesAndResizesAfterAsyncLoad(t *testing.T) {
 						Author:      "mrpoundsign",
 						Description: "Runs local desktop helper runtime.",
 					},
-				}, false, nil
+				}, nil
 			})
 			top := w.Canvas().Overlays().Top()
 			require.NotNil(t, top)
@@ -339,13 +339,13 @@ func TestBrowseCuratedDialogRefreshesAndResizesAfterAsyncLoad(t *testing.T) {
 
 		var done <-chan struct{}
 		fyne.DoAndWait(func() {
-			done = tab.browseCuratedWithFetcher(func(ctx context.Context) ([]pluginhost.CuratedRelease, bool, error) {
+			done = tab.browseCuratedWithFetcher(func(ctx context.Context) ([]pluginhost.CuratedRelease, error) {
 				select {
 				case <-release:
 				case <-ctx.Done():
-					return nil, false, ctx.Err()
+					return nil, ctx.Err()
 				}
-				return nil, false, errors.New("catalog unavailable")
+				return nil, errors.New("catalog unavailable")
 			})
 		})
 		closeRelease()

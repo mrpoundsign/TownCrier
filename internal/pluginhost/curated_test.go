@@ -24,16 +24,44 @@ import (
 )
 
 func TestCuratedCatalogSignature(t *testing.T) {
-	entries, err := verifyCatalog(fallbackCatalog)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
-	require.NotEmpty(t, entries)
+	origKey := catalogKey
+	catalogKey = base64.RawURLEncoding.EncodeToString(pub)
+	t.Cleanup(func() { catalogKey = origKey })
+
+	payload, err := json.Marshal([]CuratedRelease{
+		{
+			UUID:     "com.example.demo",
+			Name:     "Demo",
+			Version:  "1.0.0",
+			Platform: CuratedPlatformWASM,
+			URL:      "https://github.com/mrpoundsign/Demo/releases/download/v1.0.0/demo.wasm",
+			SHA256:   strings.Repeat("ab", 32),
+		},
+	})
+	require.NoError(t, err)
+	sig := ed25519.Sign(priv, payload)
+	signed, err := json.Marshal(struct {
+		Payload   []byte `json:"payload"`
+		Signature []byte `json:"signature"`
+	}{Payload: payload, Signature: sig})
+	require.NoError(t, err)
+
+	entries, err := verifyCatalog(signed)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
 	var env struct{ Payload, Signature []byte }
-	require.NoError(t, json.Unmarshal(fallbackCatalog, &env))
+	require.NoError(t, json.Unmarshal(signed, &env))
 	env.Payload = append(env.Payload, ' ')
 	modified, err := json.Marshal(env)
 	require.NoError(t, err)
 	_, err = verifyCatalog(modified)
 	require.ErrorContains(t, err, "signature")
+
+	_, err = verifyCatalog([]byte(`{`))
+	require.Error(t, err)
 }
 
 func TestCuratedCatalogOptionalMetadataValidation(t *testing.T) {
