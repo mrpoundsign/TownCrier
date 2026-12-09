@@ -335,7 +335,7 @@ func (v *PluginsTabView) browseCurated() {
 	v.browseCuratedWithFetcher(pluginhost.CuratedCatalog)
 }
 
-func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Context) ([]pluginhost.CuratedRelease, bool, error)) <-chan struct{} {
+func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Context) ([]pluginhost.CuratedRelease, error)) <-chan struct{} {
 	if v.window == nil || v.session == nil || v.session.PluginManager() == nil {
 		done := make(chan struct{})
 		close(done)
@@ -532,7 +532,7 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 			fetchCancel = cancel
 			fetchMu.Unlock()
 
-			entries, offline, err := fetchCatalog(ctx)
+			entries, err := fetchCatalog(ctx)
 
 			fetchMu.Lock()
 			if fetchCancel != nil {
@@ -584,11 +584,7 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 					listBox.Add(buildCard(e, installed, cfg))
 				}
 
-				if offline {
-					statusPillBox.Add(NewBadgePill("Bundled Catalog", badgeAmber))
-				} else {
-					statusPillBox.Add(NewBadgePill(fmt.Sprintf("%d Available", count), badgeSky))
-				}
+				statusPillBox.Add(NewBadgePill(fmt.Sprintf("%d Available", count), badgeSky))
 
 				if count == 0 {
 					emptyLbl := widget.NewLabel("No curated releases are currently published for " + runtime.GOOS + "/" + runtime.GOARCH + ".")

@@ -2,10 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+- **Live-Only Curated Plugin Catalog (`internal/pluginhost`, `internal/ui`)**: Removed the embedded fallback `catalog.json` so **Browse Plugins** always fetches and Ed25519-verifies the live `TownCrier-Plugins` catalog and surfaces fetch errors cleanly instead of serving stale bundled plugin versions.
+
 ### Added
 - **Sub-Action Duplicate, Copy & Paste (`pkg/config`, `internal/ui`)**:
   - Added **Duplicate**, **Copy Step** / **Copy Comment**, and **Paste Step After** actions alongside **Edit…** and **Delete** in a compact `⋯` overflow menu and right-click context menu on every sub-action row and grouped comment card (removing the redundant inline Edit icon to keep rows slim), plus **Paste Step** in action headers and **Paste** on `If / Else` `Then` and `Else` branch headers.
   - Serializes copied steps as deep-cloned `towncrier.subactions.v1` JSON to the OS clipboard (with an in-memory fallback) for cross-action and external sharing, assigns monotonic unique IDs to all cloned nodes, enforces the maximum `If / Else` nesting depth guard on paste, clones `run_csharp_script` definitions with new `script_id`s while preserving shared `run_csharp_method` script references (and bundling C# scripts in clipboard JSON for cross-config paste).
+- **Persistent Speech-to-Text (STT) Event Logging & Log View Controls (`pkg/config`, `internal/eventlog`, `internal/app`, `internal/ui`, `internal/ws`)**:
+  - Recorded finalized microphone Whisper utterances (`kind = "stt"`, `platform = "stt"`, `outcome = "stt"`) to the SQLite event log with detected source language, decode latency, fired voice-command metadata, active stream session ID, and Voice Subtitles translations (when enabled), controlled by a new **Log STT Transcripts** setting in **Settings → Log Retention Policy** (`LoggingConfig.LogSTT`, enabled by default).
+  - Kept STT entries hidden from default chat/alert feeds, Alerts Summary totals, and OBS `/overlay/chat` by default, while adding opt-in **Show STT** checkboxes and **Voice (STT)** event-type filters to **Logs → Search History** and **Logs → Live Logs** cards/pop-out windows (including alongside single-platform filters).
+  - Added dedicated STT microphone SVG icons, `STT` platform/message badges, `Voice Cmd` status pills when voice commands fire, click-to-toggle subtitle translations, and `🎙️` indicators in the OBS Chat & Unified overlays.
 - **Plugin API `v1.4.0`, `min_towncrier_version`, `eventlog.v1` Query RPCs, `exports.v1`, Native `SaveFileOp`, `stream_offline` Dispatch & Chat Word Cloud WASM Plugin (`proto/plugin/v1`, `pkg/pluginsdk`, `internal/pluginhost`, `internal/ui`, `examples/plugins/wordcloud`)**:
   - Bumped Plugin Host API to `v1.4.0` (`HostAPIMinor = 4`) and added backward-compatible `min_towncrier_version` / `min_version` SemVer enforcement in `Manifest` (`proto/plugin/v1/manifest.proto`) and native `plugin.json` (`internal/pluginhost/version.go`, `native_provider.go`, `manager.go`).
   - Added read-only `QueryEventLogs` (with `emote_spans` + `has_more`/`next_offset` pagination), `ListSessions`, and `GetChatFilterConfig` (exposing TownCrier's configured bot command prefixes, triggers, custom bots, and broadcaster accounts) host RPCs gated by `read_events` permission (`proto/plugin/v1/eventlog.proto`, `pkg/pluginsdk`, `internal/pluginhost`, `internal/app`).

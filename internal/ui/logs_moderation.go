@@ -543,7 +543,7 @@ func entryMatchesChatter(cand, target eventlog.Entry) bool {
 	if !strings.EqualFold(strings.TrimSpace(cand.Platform), strings.TrimSpace(target.Platform)) {
 		return false
 	}
-	if cand.Kind == "moderation" {
+	if cand.Kind == "moderation" || cand.Kind == "stt" {
 		return false
 	}
 	if target.UserID != "" && cand.UserID != "" {
