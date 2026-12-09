@@ -30,7 +30,7 @@ var (
 
 func main() {
 	spec := buildAppSpec()
-	os.Exit(installerui.RunMain(spec, assets.AppIcon))
+	os.Exit(installerui.RunMain(spec, assets.WorkerIcon))
 }
 
 func hasNvidiaGPU() bool {

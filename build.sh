@@ -376,7 +376,7 @@ generate_winres_syso() {
     local product_name="$2"
     local description="$3"
     local orig_filename="$4"
-    local icon_path="$ROOT_DIR/assets/icon.png"
+    local icon_path="${5:-$ROOT_DIR/assets/icon.png}"
     if [ ! -f "$icon_path" ]; then
         return 0
     fi
@@ -767,9 +767,9 @@ build_worker_win() {
     trap 'rm -rf "$BUILD_DIR/worker_launcher_payload_stage_win" "$BUILD_DIR/worker_installer_payload_stage_win"; clean_payload_dir "$ROOT_DIR/cmd/worker-launcher/payload"; clean_payload_dir "$ROOT_DIR/cmd/worker-installer/payload"; rm -f "$ROOT_DIR/cmd/towncrier-worker-gui/rsrc_windows_amd64.syso" "$ROOT_DIR/cmd/worker-launcher/rsrc_windows_amd64.syso" "$ROOT_DIR/cmd/worker-installer/rsrc_windows_amd64.syso"' RETURN
 
     echo "==> Generating Windows icon, DPI manifest, and version resources (.syso) for TownCrier Worker..."
-    generate_winres_syso "$ROOT_DIR/cmd/towncrier-worker-gui/rsrc" "TownCrier Worker" "TownCrier LAN Processing Worker" "TownCrier-Worker.exe"
-    generate_winres_syso "$ROOT_DIR/cmd/worker-launcher/rsrc" "TownCrier Worker" "TownCrier Worker Portable Single-File Launcher" "TownCrier-Worker.exe"
-    generate_winres_syso "$ROOT_DIR/cmd/worker-installer/rsrc" "TownCrier Worker Setup" "TownCrier Worker Guided Setup Installer" "TownCrier-Worker-Setup.exe"
+    generate_winres_syso "$ROOT_DIR/cmd/towncrier-worker-gui/rsrc" "TownCrier Worker" "TownCrier LAN Processing Worker" "TownCrier-Worker.exe" "$ROOT_DIR/assets/worker-icon.png"
+    generate_winres_syso "$ROOT_DIR/cmd/worker-launcher/rsrc" "TownCrier Worker" "TownCrier Worker Portable Single-File Launcher" "TownCrier-Worker.exe" "$ROOT_DIR/assets/worker-icon.png"
+    generate_winres_syso "$ROOT_DIR/cmd/worker-installer/rsrc" "TownCrier Worker Setup" "TownCrier Worker Guided Setup Installer" "TownCrier-Worker-Setup.exe" "$ROOT_DIR/assets/worker-icon.png"
 
     echo "==> Building towncrier-worker-core.exe v${norm_ver} (CGO + MinGW)..."
     CC=x86_64-w64-mingw32-gcc CGO_ENABLED=1 GOOS=windows GOARCH=amd64 \
@@ -929,7 +929,7 @@ PYEOF
 
     local core_syso="$ROOT_DIR/cmd/towncrier-worker-gui/rsrc_windows_amd64.syso"
     trap 'rm -f "$ROOT_DIR/cmd/towncrier-worker-gui/rsrc_windows_amd64.syso"' RETURN
-    generate_winres_syso "$ROOT_DIR/cmd/towncrier-worker-gui/rsrc" "TownCrier Worker (CUDA)" "TownCrier LAN Processing Worker (NVIDIA CUDA 12)" "TownCrier-Worker.exe"
+    generate_winres_syso "$ROOT_DIR/cmd/towncrier-worker-gui/rsrc" "TownCrier Worker (CUDA)" "TownCrier LAN Processing Worker (NVIDIA CUDA 12)" "TownCrier-Worker.exe" "$ROOT_DIR/assets/worker-icon.png"
 
     echo "==> Building CUDA-enabled Windows worker into $out_dir/TownCrier-Worker.exe..."
     CC=x86_64-w64-mingw32-gcc CGO_ENABLED=1 GOOS=windows GOARCH=amd64 \
