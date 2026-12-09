@@ -471,7 +471,7 @@ func (v *DashboardView) buildControlsCard() *SectionCard {
 	)
 
 	card := NewSectionCard("Queue & Playback Controls", "Manage live TTS output mode and speech queue", cardContent)
-	card.SetHeaderRight(container.NewThemeOverride(v.queueDepthLabel, &subtleTextTheme{}))
+	card.SetHeaderRight(container.NewThemeOverride(v.queueDepthLabel, sharedSubtleTextTheme))
 	return card
 }
 
@@ -570,6 +570,22 @@ func (v *DashboardView) ApplyChatScale() {
 		return
 	}
 	v.logView.ApplyChatScale()
+}
+
+// ApplyLogLayout updates the embedded live log's scroll direction and summary banner position.
+func (v *DashboardView) ApplyLogLayout() {
+	if v == nil || v.logView == nil {
+		return
+	}
+	v.logView.ApplyLogLayout()
+}
+
+// ApplyLogStyle invalidates cached rows in the embedded live log so updated colors, badges, and avatars render immediately.
+func (v *DashboardView) ApplyLogStyle() {
+	if v == nil || v.logView == nil {
+		return
+	}
+	v.logView.ApplyLogStyle()
 }
 
 // SyncLiveLogPreset reapplies the active default Live Log preset settings to the embedded dashboard log view.
@@ -785,7 +801,7 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 			onAssignVoice(platform, username)
 		}
 		if onStatus != nil {
-			onStatus("✓ Assigned voice for " + username)
+			onStatus("Assigned voice for " + username)
 		}
 	}, win)
 }

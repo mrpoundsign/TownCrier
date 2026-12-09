@@ -70,7 +70,7 @@ func botTemplateVarCategory(tv TemplateVar) string {
 	case strings.HasPrefix(v, "%lookup") || strings.HasPrefix(v, "%shoutout") ||
 		v == "%clipurl%" || v == "%platformactionerror%":
 		return "Platform Actions"
-	case v == "%loopindex%" || v == "%loopcount%" || v == "%httpstatus%" || v == "%httpresponse%":
+	case v == "%loopindex%" || v == "%loopiteration%" || v == "%loopcount%" || v == "%httpstatus%" || v == "%httpresponse%":
 		return "Loops & HTTP"
 	case strings.HasPrefix(v, "%random(") || strings.HasPrefix(v, "%pick("):
 		return "Helpers"
@@ -103,13 +103,13 @@ func botTemplateVarCategories(vars []TemplateVar) []string {
 
 func filterBotTemplateVars(vars []TemplateVar, category, query string) []TemplateVar {
 	cat := strings.TrimSpace(category)
-	q := strings.ToLower(strings.TrimSpace(query))
+	q := strings.TrimSpace(query)
 	out := make([]TemplateVar, 0, len(vars))
 	for _, tv := range vars {
 		if cat != "" && cat != botVarCategoryAll && botTemplateVarCategory(tv) != cat {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(tv.Var), q) && !strings.Contains(strings.ToLower(tv.Desc), q) {
+		if q != "" && !matchesAllSearchWords(tv.Var+" "+tv.Desc, q) {
 			continue
 		}
 		out = append(out, tv)
@@ -301,6 +301,8 @@ func templateVarSampleValue(v string) string {
 		return "BRB"
 	case "obs.connected", "obsconnected":
 		return "true"
+	case "obs.streaming", "obsstreaming", "obs.recording", "obsrecording":
+		return "false"
 	case "obsresponse":
 		return `{"ok":true}`
 	case "cc.paused", "ccpaused", "subtitles.paused", "subtitlespaused":
@@ -313,6 +315,8 @@ func templateVarSampleValue(v string) string {
 		return "muted"
 	case "loopindex":
 		return "0"
+	case "loopiteration":
+		return "1"
 	case "loopcount":
 		return "5"
 	case "httpstatus":
@@ -332,6 +336,8 @@ func templateVarSampleValue(v string) string {
 	}
 
 	switch {
+	case strings.HasPrefix(clean, "obs.muted("):
+		return "false"
 	case strings.HasPrefix(clean, "random("):
 		return "42"
 	case strings.HasPrefix(clean, "pick("):
@@ -428,17 +434,69 @@ func (m *templateHelpMarker) showDialog() {
 
 	chipWidth := float32(136)
 	if isBotVars {
-		chipWidth = 248
+		chipWidth = 210
 	}
 
+	var categories []string
+	var hasCatGroups bool
 	selectedCategory := botVarCategoryAll
+	if isBotVars {
+		categories = botTemplateVarCategories(m.vars)
+		hasCatGroups = len(categories) > 2
+		if hasCatGroups {
+			selectedCategory = ""
+		}
+	}
 	searchQuery := ""
 
+	var dlg dialog.Dialog
+	applyVar := func(variable string, hideAfter bool) {
+		if m.target != nil {
+			insertVariable(m.target, variable)
+			currentTpl = m.target.Text
+		} else {
+			currentTpl = strings.TrimSpace(currentTpl + " " + variable)
+		}
+		if templatePreviewVal != nil && spokenPreviewVal != nil {
+			templatePreviewVal.SetText(currentTpl)
+			spokenPreviewVal.SetText(renderSampleTemplate(currentTpl, m.vars))
+		}
+		if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
+			a.Clipboard().SetContent(variable)
+		}
+		if m.onStatus != nil {
+			m.onStatus("Copied " + variable + " to clipboard")
+		}
+		if m.target != nil {
+			statusLabel.Text = "Inserted " + variable + " (copied to clipboard)"
+		} else {
+			statusLabel.Text = "Copied " + variable + " to clipboard"
+		}
+		statusLabel.Show()
+		statusLabel.Refresh()
+		if hideAfter && dlg != nil {
+			dlg.Hide()
+		}
+	}
+
+	var currentFiltered []TemplateVar
 	varRows := container.NewVBox()
 	buildRows := func() {
+		if hasCatGroups && strings.TrimSpace(selectedCategory) == "" && strings.TrimSpace(searchQuery) == "" {
+			currentFiltered = nil
+			prompt := widget.NewLabelWithStyle("Select a group above, or type to search all variables.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
+			varRows.Objects = []fyne.CanvasObject{newPaddingBox(0, 16, 0, 16, prompt)}
+			varRows.Refresh()
+			return
+		}
 		filtered := filterBotTemplateVars(m.vars, selectedCategory, searchQuery)
-		rows := make([]fyne.CanvasObject, 0, len(filtered))
-		for _, v := range filtered {
+		currentFiltered = filtered
+		capRows := len(filtered)
+		if isBotVars {
+			capRows = len(filtered) * 2
+		}
+		rows := make([]fyne.CanvasObject, 0, capRows)
+		for i, v := range filtered {
 			variable := v.Var
 			sampleVal := strings.TrimSpace(v.Sample)
 			if sampleVal == "" {
@@ -446,43 +504,40 @@ func (m *templateHelpMarker) showDialog() {
 			}
 
 			btn := widget.NewButtonWithIcon(variable, theme.ContentAddIcon(), func() {
-				if m.target != nil {
-					insertVariable(m.target, variable)
-					currentTpl = m.target.Text
-				} else {
-					currentTpl = strings.TrimSpace(currentTpl + " " + variable)
-				}
-				if templatePreviewVal != nil && spokenPreviewVal != nil {
-					templatePreviewVal.SetText(currentTpl)
-					spokenPreviewVal.SetText(renderSampleTemplate(currentTpl, m.vars))
-				}
-				if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
-					a.Clipboard().SetContent(variable)
-				}
-				if m.onStatus != nil {
-					m.onStatus("✓ Copied " + variable + " to clipboard")
-				}
-				if m.target != nil {
-					statusLabel.Text = "✓ Inserted " + variable + " (copied to clipboard)"
-				} else {
-					statusLabel.Text = "✓ Copied " + variable + " to clipboard"
-				}
-				statusLabel.Show()
-				statusLabel.Refresh()
+				applyVar(variable, false)
 			})
 			btn.Importance = widget.MediumImportance
 
 			descLabel := widget.NewLabel(v.Desc)
 			descLabel.Wrapping = fyne.TextWrapWord
-			samplePill := NewBadgePill("e.g. "+sampleVal, badgeSlate)
-			chipSlot := container.New(&fixedWidthLayout{width: chipWidth}, container.NewHBox(container.NewThemeOverride(btn, &skyButtonTheme{})))
-			row := NewRowCard(container.NewBorder(
-				nil, nil,
-				newPaddingBox(0, 0, 12, 0, chipSlot),
-				newPaddingBox(10, 0, 0, 0, container.NewCenter(samplePill)),
-				descLabel,
-			))
-			rows = append(rows, row)
+			if isBotVars {
+				btn.Alignment = widget.ButtonAlignLeading
+				chipSlot := container.New(&fixedWidthLayout{width: chipWidth}, container.NewHBox(container.NewThemeOverride(btn, sharedCompactSkyButtonTheme)))
+				sampleLbl := widget.NewLabel("e.g. " + sampleVal)
+				sampleRight := newPaddingBox(8, 0, 4, 0, container.NewCenter(container.NewThemeOverride(sampleLbl, sharedCompactSubtleTextTheme)))
+				rowObj := container.NewBorder(
+					nil, nil,
+					newPaddingBox(0, 2, 8, 2, chipSlot),
+					sampleRight,
+					newPaddingBox(0, 2, 0, 2, descLabel),
+				)
+				rows = append(rows, rowObj)
+				if i < len(filtered)-1 {
+					sep := canvas.NewRectangle(colorCardHeaderSep)
+					sep.SetMinSize(fyne.NewSize(1, 1))
+					rows = append(rows, sep)
+				}
+			} else {
+				chipSlot := container.New(&fixedWidthLayout{width: chipWidth}, container.NewHBox(container.NewThemeOverride(btn, sharedSkyButtonTheme)))
+				samplePill := NewBadgePill("e.g. "+sampleVal, badgeSlate)
+				row := NewRowCard(container.NewBorder(
+					nil, nil,
+					newPaddingBox(0, 0, 12, 0, chipSlot),
+					newPaddingBox(10, 0, 0, 0, container.NewCenter(samplePill)),
+					descLabel,
+				))
+				rows = append(rows, row)
+			}
 		}
 		if len(rows) == 0 {
 			noMatch := widget.NewLabelWithStyle("No matching variables found.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
@@ -493,7 +548,6 @@ func (m *templateHelpMarker) showDialog() {
 	}
 	buildRows()
 
-	var dlg dialog.Dialog
 	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), func() {
 		if dlg != nil {
 			dlg.Hide()
@@ -513,36 +567,48 @@ func (m *templateHelpMarker) showDialog() {
 	}
 	footerBar := newPaddingBox(0, 6, 0, 0, container.NewBorder(nil, nil, container.NewCenter(statusLabel), footerRight))
 
-	headerBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, &subtleTextTheme{}))
 	if isBotVars {
-		categories := botTemplateVarCategories(m.vars)
+		headerLabel.SetText("Select a group or type multi-word filters and press Enter for the top match.")
+		compactHeaderBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, sharedCompactSubtleTextTheme))
 		searchEntry := widget.NewEntry()
-		searchEntry.SetPlaceHolder("Filter tokens (e.g. arg0, target, obs, list, loop)...")
+		searchEntry.SetPlaceHolder("Filter tokens (e.g. obs stream, goxlr mic, arg0)...")
 		searchEntry.OnChanged = func(q string) {
 			searchQuery = q
 			buildRows()
 		}
+		searchEntry.OnSubmitted = func(_ string) {
+			if len(currentFiltered) > 0 {
+				applyVar(currentFiltered[0].Var, true)
+			}
+		}
 		var filterRow fyne.CanvasObject = searchEntry
-		if len(categories) > 2 {
-			catSelect := widget.NewSelect(categories, func(sel string) {
+		if hasCatGroups {
+			catOpts := make([]string, 0, len(categories))
+			catOpts = append(catOpts, categories[1:]...)
+			catOpts = append(catOpts, botVarCategoryAll)
+			catSelect := widget.NewSelect(catOpts, func(sel string) {
 				selectedCategory = sel
 				buildRows()
 			})
-			catSelect.SetSelected(botVarCategoryAll)
-			catSlot := container.New(&fixedWidthLayout{width: 185}, catSelect)
-			filterRow = container.NewBorder(nil, nil, newPaddingBox(0, 0, 8, 0, catSlot), nil, searchEntry)
+			catSelect.PlaceHolder = "Select a group..."
+			catSlot := container.New(&fixedWidthLayout{width: 175}, catSelect)
+			filterRow = container.NewBorder(nil, nil, newPaddingBox(0, 0, 6, 0, catSlot), nil, searchEntry)
 		}
-		topArea := container.NewVBox(headerBox, newPaddingBox(0, 0, 0, 6, filterRow))
+		topArea := container.NewVBox(compactHeaderBox, newPaddingBox(0, 0, 0, 6, filterRow))
 		scroll := container.NewVScroll(varRows)
 		bottomArea := container.NewVBox(newPaddingBox(0, 4, 0, 2, footerSep), footerBar)
 		innerBody := container.NewBorder(topArea, bottomArea, nil, nil, scroll)
-		body := newPaddingBox(12, 10, 12, 10, innerBody)
+		body := container.NewThemeOverride(newPaddingBox(8, 6, 8, 6, innerBody), sharedCompactActionsTheme)
 
 		dlg = dialog.NewCustomWithoutButtons(m.title+" Template Variables", body, m.win)
-		dlg.Resize(fyne.NewSize(810, 560))
+		dlg.Resize(fitBotDialogSize(m.win, 780, 560))
 		dlg.Show()
+		if m.win.Canvas() != nil {
+			m.win.Canvas().Focus(searchEntry)
+		}
 		return
 	}
+	headerBox := newPaddingBox(0, 0, 0, 6, container.NewThemeOverride(headerLabel, sharedSubtleTextTheme))
 
 	previewCard := NewSubgroupBox(container.NewVBox(
 		NewSubsectionHeader("Sample Rendered Output"),
@@ -823,6 +889,9 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%obs.previousScene%", Desc: "Previously active OBS program scene"},
 		{Var: "%obs.previewScene%", Desc: "Current OBS Studio Mode preview scene"},
 		{Var: "%obs.connected%", Desc: "Whether OBS WebSocket is connected (true / false)"},
+		{Var: "%obs.streaming%", Desc: "Whether OBS Studio is currently streaming (true / false)"},
+		{Var: "%obs.recording%", Desc: "Whether OBS Studio is currently recording (true / false)"},
+		{Var: "%obs.muted(Mic/Aux)%", Desc: "Whether the named OBS audio input is muted (true / false)"},
 		{Var: "%obsResponse%", Desc: "JSON response from the last Custom OBS Request"},
 		{Var: "%cc.paused%", Desc: "Whether Voice Subtitles (CC) are currently paused (true / false)"},
 		{Var: "%inputName%", Desc: "OBS audio input name (from InputMuteStateChanged trigger)"},
@@ -862,8 +931,9 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%action.<key>%", Desc: "Per-action variable lookup (current run of this action)"},
 		{Var: "%user.<key>%", Desc: "Per-user variable lookup (replace <key> with variable name)"},
 		{Var: "%global.<list>.count%", Desc: "List item count (also .join, [0], .random on global/session/action/user lists)"},
-		{Var: "%loopIndex%", Desc: "Current 0-based iteration index inside a For Each loop"},
-		{Var: "%loopCount%", Desc: "Total item count inside a For Each loop"},
+		{Var: "%loopIndex%", Desc: "Current 0-based iteration index inside a For Each / Repeat loop"},
+		{Var: "%loopIteration%", Desc: "Current 1-based iteration number inside a For Each / Repeat loop"},
+		{Var: "%loopCount%", Desc: "Total item/run count inside a For Each / Repeat loop"},
 		{Var: "%httpStatus%", Desc: "Status code from the last HTTP Request step"},
 		{Var: "%httpResponse%", Desc: "Response body from the last HTTP Request step"},
 		{Var: "%lookupExists%", Desc: "Whether Lookup User found the account (true / false)"},
@@ -917,11 +987,12 @@ func listSamplePreview(items []string) string {
 	return compactSamplePreview(strings.Join(items, ", "), "Alice, Bob")
 }
 
-// BotTemplateVarsWithDeclared returns declared Global, Session, and Per-Action variables followed by standard bot tokens.
+// BotTemplateVarsWithDeclared returns declared Global, Session, and Per-Action variables,
+// followed by undeclared runtime Global/Session store variables and standard bot tokens.
 // List variables expand into their readable accessors (.join, .count, .random) instead of raw JSON array strings.
 func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *config.BotActionDef, store *bot.Store) []TemplateVar {
 	var out []TemplateVar
-	appendDeclared := func(scopeLabel, prefix, name, kind, val, defVal string, includeDefault bool) {
+	appendDeclared := func(scopeLabel, prefix, name, kind, val, defVal string, declared, isPerAction bool) {
 		if kind == "list" {
 			items := config.ParseBotList(val)
 			firstItem := "Alice"
@@ -947,9 +1018,14 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 			)
 			return
 		}
-		desc := fmt.Sprintf("%s (%s) • current=%q (default=%q)", scopeLabel, kind, val, defVal)
-		if !includeDefault {
+		var desc string
+		switch {
+		case isPerAction:
 			desc = fmt.Sprintf("%s (%s) • default=%q", scopeLabel, kind, defVal)
+		case declared:
+			desc = fmt.Sprintf("%s (%s) • current=%q (default=%q)", scopeLabel, kind, val, defVal)
+		default:
+			desc = fmt.Sprintf("%s (%s) • current=%q", scopeLabel, kind, val)
 		}
 		out = append(out, TemplateVar{
 			Var:    fmt.Sprintf("%s%s%%", prefix, name),
@@ -958,6 +1034,8 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 		})
 	}
 
+	seenGlobal := make(map[string]struct{})
+	seenSession := make(map[string]struct{})
 	for _, dv := range botCfg.Variables {
 		name := strings.TrimSpace(dv.Name)
 		if name == "" {
@@ -965,9 +1043,11 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 		}
 		kind, val := effectiveDeclaredVarKind(dv, store)
 		if strings.EqualFold(dv.Scope, "session") {
-			appendDeclared("Session", "%session.", name, kind, val, dv.DefaultValue, true)
+			seenSession[strings.ToLower(name)] = struct{}{}
+			appendDeclared("Session", "%session.", name, kind, val, dv.DefaultValue, true, false)
 		} else {
-			appendDeclared("Global", "%global.", name, kind, val, dv.DefaultValue, true)
+			seenGlobal[strings.ToLower(name)] = struct{}{}
+			appendDeclared("Global", "%global.", name, kind, val, dv.DefaultValue, true, false)
 		}
 	}
 	if action != nil {
@@ -979,7 +1059,38 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 			avCopy := av
 			avCopy.Scope = "action"
 			kind, val := effectiveDeclaredVarKind(avCopy, nil)
-			appendDeclared("Per-Action", "%action.", name, kind, val, av.DefaultValue, false)
+			appendDeclared("Per-Action", "%action.", name, kind, val, av.DefaultValue, true, true)
+		}
+	}
+	if store != nil {
+		runtimeKind := func(rawKind, rawVal string) string {
+			if config.IsJSONStringArray(rawVal) {
+				return "list"
+			}
+			if k := strings.ToLower(strings.TrimSpace(rawKind)); k != "" {
+				return k
+			}
+			return "string"
+		}
+		for _, ve := range store.ListGlobalVars(false) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, dup := seenGlobal[strings.ToLower(name)]; dup {
+				continue
+			}
+			appendDeclared("Global", "%global.", name, runtimeKind(ve.Kind, ve.Value), ve.Value, "", false, false)
+		}
+		for _, ve := range store.ListGlobalVars(true) {
+			name := strings.TrimSpace(ve.Key)
+			if name == "" {
+				continue
+			}
+			if _, dup := seenSession[strings.ToLower(name)]; dup {
+				continue
+			}
+			appendDeclared("Session", "%session.", name, runtimeKind(ve.Kind, ve.Value), ve.Value, "", false, false)
 		}
 	}
 	return append(out, BotTemplateVars()...)
@@ -1172,8 +1283,9 @@ func BotNumericTemplateVars(botCfg config.BotAutomationConfig, action *config.Bo
 		TemplateVar{Var: "%unitAmount%", Desc: "Per-unit value (or total stream likes for TikTok Likes)"},
 		TemplateVar{Var: "%months%", Desc: "Cumulative subscription months"},
 		TemplateVar{Var: "%chatLines%", Desc: "Session chat line counter"},
-		TemplateVar{Var: "%loopIndex%", Desc: "Current 0-based iteration index inside a For Each loop"},
-		TemplateVar{Var: "%loopCount%", Desc: "Total item count inside a For Each loop"},
+		TemplateVar{Var: "%loopIndex%", Desc: "Current 0-based iteration index inside a For Each / Repeat loop"},
+		TemplateVar{Var: "%loopIteration%", Desc: "Current 1-based iteration number inside a For Each / Repeat loop"},
+		TemplateVar{Var: "%loopCount%", Desc: "Total item/run count inside a For Each / Repeat loop"},
 		TemplateVar{Var: "%httpStatus%", Desc: "Status code from the last HTTP Request step"},
 		TemplateVar{Var: "%random(1,100)%", Desc: "Random integer between min and max inclusive"},
 	)

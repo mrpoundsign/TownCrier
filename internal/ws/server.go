@@ -33,6 +33,7 @@ type SpeakRequest struct {
 	Speed    float32
 	Priority int
 	Username string
+	OutputID string
 }
 
 // Controller defines the operations exposed by the application session to the control server.
@@ -146,6 +147,7 @@ type Server struct {
 	controlEnabled          bool
 	ttsOverlayEnabled       bool
 	chatOverlayEnabled      bool
+	overlayMode             string
 	subtitlesOverlayEnabled bool
 	overlayDesignerEnabled  bool
 	listeners               []net.Listener
@@ -154,6 +156,7 @@ type Server struct {
 	httpSrv                 *http.Server
 	stopCh                  chan struct{}
 	clients                 map[*wsClient]struct{}
+	sbHandler               http.Handler
 
 	overlaySubsMu    sync.Mutex
 	overlaySubs      map[uint64]chan OverlayStreamEvent
@@ -172,6 +175,7 @@ func NewServer(ctrl Controller) *Server {
 		controlEnabled:          true,
 		ttsOverlayEnabled:       true,
 		chatOverlayEnabled:      true,
+		overlayMode:             "unified",
 		subtitlesOverlayEnabled: true,
 		clients:                 make(map[*wsClient]struct{}),
 		overlaySubs:             make(map[uint64]chan OverlayStreamEvent),
@@ -225,6 +229,25 @@ func (s *Server) BroadcastOverlayReload() {
 func (s *Server) BroadcastOverlayChatReload(sessionID int64) {
 	s.overlaySubsMu.Lock()
 	ev := OverlayStreamEvent{Kind: "chat_reload", SessionID: sessionID}
+	for _, ch := range s.overlaySubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	s.overlaySubsMu.Unlock()
+}
+
+// BroadcastOverlayTikTokLikes pushes an updated live TikTok stream like count to connected /api/overlay/stream SSE clients.
+func (s *Server) BroadcastOverlayTikTokLikes(channel string, total int) {
+	s.overlaySubsMu.Lock()
+	ev := OverlayStreamEvent{
+		Kind: "tiktok_likes",
+		TikTokLikes: &TikTokLikesUpdate{
+			Channel: strings.TrimSpace(channel),
+			Total:   max(0, total),
+		},
+	}
 	for _, ch := range s.overlaySubs {
 		select {
 		case ch <- ev:
@@ -356,6 +379,20 @@ func (s *Server) hasAnyOverlayEnabled() bool {
 	return s.isTTSOverlayEnabled() || s.isChatOverlayEnabled() || s.IsSubtitlesOverlayEnabled() || s.hasActivePluginWidgets()
 }
 
+// SetOverlayMode dynamically switches between "unified" and "individual" overlay modes.
+func (s *Server) SetOverlayMode(mode string) {
+	s.mu.Lock()
+	s.overlayMode = config.NormalizeOverlayMode(mode)
+	s.mu.Unlock()
+}
+
+// OverlayMode returns the active overlay mode ("unified" or "individual").
+func (s *Server) OverlayMode() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return config.NormalizeOverlayMode(s.overlayMode)
+}
+
 // SetSubtitlesOverlayEnabled dynamically enables or disables the /overlay/subtitles endpoints without restarting the listener.
 func (s *Server) SetSubtitlesOverlayEnabled(enabled bool) {
 	s.mu.Lock()
@@ -407,6 +444,13 @@ func (s *Server) SetAuthToken(token string) {
 	s.mu.Unlock()
 }
 
+// SetStreamerBotHandler registers the HTTP/WebSocket handler mounted at `/sb-ws`.
+func (s *Server) SetStreamerBotHandler(h http.Handler) {
+	s.mu.Lock()
+	s.sbHandler = h
+	s.mu.Unlock()
+}
+
 func (s *Server) isControlEnabled() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -425,9 +469,18 @@ func (s *Server) isChatOverlayEnabled() bool {
 	return s.chatOverlayEnabled
 }
 
+var closedStopCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 func (s *Server) stopChan() <-chan struct{} {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.stopCh == nil {
+		return closedStopCh
+	}
 	return s.stopCh
 }
 
@@ -494,6 +547,16 @@ func (s *Server) Start(host string, port int, authToken string) error {
 		}
 		wsServer.ServeHTTP(w, r)
 	})))
+	mux.Handle("/sb-ws", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		h := s.sbHandler
+		s.mu.RUnlock()
+		if h == nil {
+			http.Error(w, "Streamer.bot compatibility server unavailable", http.StatusNotFound)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
 	mux.Handle("/api/status", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPStatus))))
 	mux.Handle("/api/speak", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPSpeak))))
 	mux.Handle("/api/mode", s.withCORSAndAuth(s.withControlRequired(http.HandlerFunc(s.handleHTTPMode))))
@@ -518,6 +581,7 @@ func (s *Server) Start(host string, port int, authToken string) error {
 	mux.Handle("/api/overlay/subtitles/stream", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlaySubtitlesStream)))
 	mux.Handle("/api/overlay/events", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayEvents)))
 	mux.Handle("/api/overlay/style", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayStyle)))
+	mux.Handle("/api/overlay/avatar", s.withCORSAndAuth(http.HandlerFunc(s.handleAPIOverlayAvatar)))
 	mux.Handle("/plugins/", s.withCORSAndAuth(http.HandlerFunc(s.handlePluginRoutes)))
 
 	// Local pprof diagnostic endpoints (http://127.0.0.1:8765/debug/pprof/)
@@ -583,9 +647,14 @@ func (s *Server) Stop() error {
 	}
 
 	if srv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
+		// SSE handlers exit on stopCh, but a graceful Shutdown still waits for
+		// every long-lived stream to drain, so cap the grace period and then
+		// force-close any connection that has not finished.
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
+		cancel()
 	} else {
 		for _, ln := range listeners {
 			if ln != nil {

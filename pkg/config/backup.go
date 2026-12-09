@@ -83,6 +83,7 @@ func ScrubSecrets(cfg *Config) *Config {
 	}
 	clean := cfg.Clone()
 	clean.WebSocket.AuthToken = ""
+	clean.Remote.AuthToken = ""
 	clean.Translation.APIKey = ""
 	for i := range clean.Translation.Providers {
 		clean.Translation.Providers[i].APIKey = ""
@@ -352,6 +353,9 @@ func ApplyBackup(current *Config, bundle *BackupBundle, opts ImportOptions) (*Co
 		out.Translation.IgnorePhrases = slices.Clone(inc.Translation.IgnorePhrases)
 		out.VoiceSubtitles = inc.VoiceSubtitles
 		out.WebSocket.SubtitlesOverlayEnabled = inc.WebSocket.SubtitlesOverlayEnabled
+		if inc.WebSocket.OverlayMode != "" {
+			out.WebSocket.OverlayMode = NormalizeOverlayMode(inc.WebSocket.OverlayMode)
+		}
 		if opts.PreserveMachinePaths {
 			out.Translation.ChimeSoundPath = cur.Translation.ChimeSoundPath
 			out.VoiceSubtitles.ComputeDevice = cur.VoiceSubtitles.ComputeDevice
@@ -407,10 +411,27 @@ func restoreMachineSpecificSettings(cur, out *Config) {
 	}
 	out.Audio.DeviceID = cur.Audio.DeviceID
 	out.Audio.DeviceName = cur.Audio.DeviceName
+	curOutputsByID := make(map[string]AudioOutputDef, len(cur.Audio.Outputs))
+	for _, co := range cur.Audio.Outputs {
+		if id := strings.ToLower(strings.TrimSpace(co.ID)); id != "" {
+			curOutputsByID[id] = co
+		}
+	}
+	if len(out.Audio.Outputs) == 0 && len(cur.Audio.Outputs) > 0 {
+		out.Audio.Outputs = slices.Clone(cur.Audio.Outputs)
+	} else {
+		for i := range out.Audio.Outputs {
+			if co, ok := curOutputsByID[strings.ToLower(strings.TrimSpace(out.Audio.Outputs[i].ID))]; ok {
+				out.Audio.Outputs[i].DeviceID = co.DeviceID
+				out.Audio.Outputs[i].DeviceName = co.DeviceName
+			}
+		}
+	}
 	out.Audio.MicDeviceID = cur.Audio.MicDeviceID
 	out.Audio.MicDeviceName = cur.Audio.MicDeviceName
 	out.TTS.ModelPath = cur.TTS.ModelPath
 	out.TTS.UseGPU = cur.TTS.UseGPU
+	out.TTS.KokoroComputeMode = cur.TTS.KokoroComputeMode
 	out.TTS.NumThreads = cur.TTS.NumThreads
 	out.TTS.Preset = cur.TTS.Preset
 	out.TTS.AlertSoundPath = cur.TTS.AlertSoundPath

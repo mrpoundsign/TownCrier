@@ -27,7 +27,8 @@ type Item struct {
 	VoiceID    string
 	Speed      float32
 	EnqueuedAt time.Time
-	Priority   int // 0 = High (Paid/Events), 1 = Normal (Chat)
+	Priority   int    // 0 = High (Paid/Events), 1 = Normal (Chat)
+	OutputID   string // Optional named AudioConfig.Outputs ID (empty = primary device)
 }
 
 // Queue coordinates the two-tier priority speech queue, staleness check, and audio dispatch.
@@ -39,6 +40,8 @@ type Queue struct {
 	chatQueue   []*Item
 
 	player                audio.Player
+	activePlayer          audio.Player
+	playerResolver        func(outputID string) (audio.Player, error)
 	engine                tts.Engine
 	cfgFn                 func() *config.Config
 	micGateFn             func() bool
@@ -214,6 +217,7 @@ func (q *Queue) Pause() {
 	q.mu.Lock()
 	q.paused = true
 	p := q.player
+	ap := q.activePlayer
 	fn := q.onStateChanged
 	extras := slices.Clone(q.extraState)
 	panicked := q.panicked
@@ -221,6 +225,9 @@ func (q *Queue) Pause() {
 
 	if p != nil {
 		p.Pause()
+	}
+	if ap != nil && ap != p {
+		ap.Pause()
 	}
 
 	if fn != nil {
@@ -239,8 +246,14 @@ func (q *Queue) Resume() {
 	wasPanicked := q.panicked
 	q.panicked = false
 	p := q.player
-	if wasPanicked && p != nil {
-		p.ResetPanic()
+	ap := q.activePlayer
+	if wasPanicked {
+		if p != nil {
+			p.ResetPanic()
+		}
+		if ap != nil && ap != p {
+			ap.ResetPanic()
+		}
 	}
 	fn := q.onStateChanged
 	extras := slices.Clone(q.extraState)
@@ -249,8 +262,13 @@ func (q *Queue) Resume() {
 	}
 	q.mu.Unlock()
 
-	if p != nil && !micPaused {
-		p.ResumeFromSentenceStart()
+	if !micPaused {
+		if p != nil {
+			p.ResumeFromSentenceStart()
+		}
+		if ap != nil && ap != p {
+			ap.ResumeFromSentenceStart()
+		}
 	}
 
 	if fn != nil {
@@ -269,8 +287,14 @@ func (q *Queue) ResumeExact() {
 	wasPanicked := q.panicked
 	q.panicked = false
 	p := q.player
-	if wasPanicked && p != nil {
-		p.ResetPanic()
+	ap := q.activePlayer
+	if wasPanicked {
+		if p != nil {
+			p.ResetPanic()
+		}
+		if ap != nil && ap != p {
+			ap.ResetPanic()
+		}
 	}
 	fn := q.onStateChanged
 	extras := slices.Clone(q.extraState)
@@ -279,8 +303,13 @@ func (q *Queue) ResumeExact() {
 	}
 	q.mu.Unlock()
 
-	if p != nil && !micPaused {
-		p.Resume()
+	if !micPaused {
+		if p != nil {
+			p.Resume()
+		}
+		if ap != nil && ap != p {
+			ap.Resume()
+		}
 	}
 
 	if fn != nil {
@@ -295,7 +324,12 @@ func (q *Queue) ResumeExact() {
 func (q *Queue) RewindSentence() {
 	q.mu.Lock()
 	p := q.player
+	ap := q.activePlayer
 	q.mu.Unlock()
+	if ap != nil {
+		ap.RewindSentence()
+		return
+	}
 	if p != nil {
 		p.RewindSentence()
 	}
@@ -523,6 +557,14 @@ func (q *Queue) SetPlayer(player audio.Player) {
 	}
 }
 
+// SetPlayerResolver registers an optional resolver used when an enqueued Item
+// targets a named secondary audio output via Item.OutputID.
+func (q *Queue) SetPlayerResolver(fn func(outputID string) (audio.Player, error)) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.playerResolver = fn
+}
+
 // SetEngine dynamically updates the speech synthesis engine.
 func (q *Queue) SetEngine(engine tts.Engine) {
 	q.mu.Lock()
@@ -649,6 +691,9 @@ func (q *Queue) abortWithReasonLocked(outcome, detail string) {
 	}
 	if q.player != nil {
 		q.player.Stop()
+	}
+	if q.activePlayer != nil && q.activePlayer != q.player {
+		q.activePlayer.Stop()
 	}
 	q.cond.Broadcast()
 	select {
@@ -780,7 +825,8 @@ func (q *Queue) processItem(item *Item, depth int) {
 	extraFinished := slices.Clone(q.extraFinished)
 	onOutcome := q.onItemOutcome
 	engine := q.engine
-	player := q.player
+	defaultPlayer := q.player
+	resolver := q.playerResolver
 	cfgFn := q.cfgFn
 	q.mu.Unlock()
 
@@ -795,6 +841,7 @@ func (q *Queue) processItem(item *Item, depth int) {
 		abortDetail := q.currentAbortDetail
 		panicked := q.panicked
 		q.currentItem = nil
+		q.activePlayer = nil
 		q.currentAborted = false
 		q.currentAbortOutcome = ""
 		q.currentAbortDetail = ""
@@ -865,6 +912,27 @@ func (q *Queue) processItem(item *Item, depth int) {
 	if item.Text == "" {
 		return
 	}
+
+	player := defaultPlayer
+	if targetOut := strings.TrimSpace(item.OutputID); targetOut != "" {
+		if resolver == nil {
+			synthOrPlayErr = fmt.Sprintf("audio output %q unavailable", targetOut)
+			return
+		}
+		resolved, resErr := resolver(targetOut)
+		if resErr != nil || resolved == nil {
+			if resErr != nil {
+				synthOrPlayErr = fmt.Sprintf("audio output %q error: %v", targetOut, resErr)
+			} else {
+				synthOrPlayErr = fmt.Sprintf("audio output %q unavailable", targetOut)
+			}
+			return
+		}
+		player = resolved
+	}
+	q.mu.Lock()
+	q.activePlayer = player
+	q.mu.Unlock()
 
 	// Synthesize speech via TTS engine
 	if engine == nil {

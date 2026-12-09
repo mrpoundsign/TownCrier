@@ -168,6 +168,11 @@ func (s *Server) servePluginOverlayAsset(w http.ResponseWriter, r *http.Request,
 		http.Error(w, "invalid overlay asset path", http.StatusBadRequest)
 		return
 	}
+	isHTMLAsset := cleanAsset == "index.html" || strings.HasSuffix(strings.ToLower(cleanAsset), ".html")
+	if s.OverlayMode() == "unified" && isHTMLAsset && r.URL.Query().Get("embedded") != "1" {
+		http.Error(w, "Individual plugin overlays are disabled in Unified mode", http.StatusNotFound)
+		return
+	}
 
 	prov, hasProv := s.ctrl.(PluginOverlayProvider)
 	if !hasProv || prov == nil {
@@ -268,6 +273,17 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 
 	widgetFilter := strings.TrimSpace(r.URL.Query().Get("widget"))
 
+	evCh := make(chan OverlayStreamEvent, 64)
+	subID := s.addOverlayStreamChan(evCh)
+	defer s.removeOverlayStreamChan(subID)
+
+	stopCh := s.stopChan()
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -276,10 +292,6 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	flusher.Flush()
-
-	evCh := make(chan OverlayStreamEvent, 64)
-	subID := s.addOverlayStreamChan(evCh)
-	defer s.removeOverlayStreamChan(subID)
 
 	// Replay the latest cached payload per event name immediately so OBS browser refreshes stay populated.
 	for _, cachedEv := range s.snapshotPluginEvents(pluginUUID) {
@@ -311,7 +323,6 @@ func (s *Server) handlePluginOverlayEvents(w http.ResponseWriter, r *http.Reques
 	defer keepAlive.Stop()
 
 	ctx := r.Context()
-	stopCh := s.stopChan()
 	for {
 		select {
 		case <-ctx.Done():

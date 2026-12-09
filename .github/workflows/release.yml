@@ -93,9 +93,15 @@ jobs:
           chmod +x ./build.sh
           ./build.sh test
 
+  sherpa-directml:
+    name: Build Windows DirectML Runtime
+    uses: ./.github/workflows/sherpa-directml-win.yml
+    with:
+      publish_release: false
+
   build-linux-windows:
     name: Build & Package Desktop GUI (Windows, Linux & WASM)
-    needs: meta
+    needs: [meta, test, sherpa-directml]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.meta.outputs.version }}
@@ -119,6 +125,12 @@ jobs:
             libxinerama-dev libxi-dev libxxf86vm-dev libasound2-dev \
             libwayland-dev libxkbcommon-dev
 
+      - name: Download DirectML Runtime DLLs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.sherpa-directml.outputs.artifact_name }}
+          path: build/cache/sherpa-directml-v1.13.8
+
       - name: Download Go Modules
         run: |
           go mod download
@@ -129,6 +141,7 @@ jobs:
         run: |
           chmod +x ./build.sh ./scripts/build-whisper-vulkan.sh
           ./build.sh win
+          ./build.sh worker-win
           ./build.sh linux
           ./build.sh wasm
           ./build.sh package
@@ -141,7 +154,7 @@ jobs:
 
   build-macos:
     name: Build & Package Desktop GUI (macOS)
-    needs: meta
+    needs: [meta, test]
     runs-on: macos-latest
     env:
       VERSION: ${{ needs.meta.outputs.version }}

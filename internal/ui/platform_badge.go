@@ -35,11 +35,11 @@ var (
 
 func statusDotResource(dot string) fyne.Resource {
 	switch dot {
-	case "🟢", "green", "connected":
+	case "green", "connected":
 		return resStatusDotGreen
-	case "🟡", "yellow", "connecting", "waiting", "needs_config":
+	case "yellow", "connecting", "waiting", "needs_config":
 		return resStatusDotYellow
-	case "🔴", "red", "disconnected", "error":
+	case "red", "disconnected", "error":
 		return resStatusDotRed
 	default:
 		return resStatusDotGray
@@ -48,14 +48,14 @@ func statusDotResource(dot string) fyne.Resource {
 
 func canonicalDotString(dot string) string {
 	switch dot {
-	case "🟢", "green", "connected":
-		return "🟢"
-	case "🟡", "yellow", "connecting", "waiting", "needs_config":
-		return "🟡"
-	case "🔴", "red", "disconnected", "error":
-		return "🔴"
+	case "green", "connected":
+		return "green"
+	case "yellow", "connecting", "waiting", "needs_config":
+		return "yellow"
+	case "red", "disconnected", "error":
+		return "red"
 	default:
-		return "⚪"
+		return "gray"
 	}
 }
 
@@ -133,18 +133,18 @@ func (b *platformConnectionBadge) SetStatus(dot, tip string) {
 }
 
 // SetStatusWithCount updates the indicator dot, hover tooltip, and optional active stream count.
-// When the status is green ("🟢") and streamCount > 1, a green circle with the count overlaid is shown.
+// When the status is green ("green") and streamCount > 1, a green circle with the count overlaid is shown.
 func (b *platformConnectionBadge) SetStatusWithCount(dot, tip string, streamCount int) {
 	b.tooltip = tip
 	b.dotString = canonicalDotString(dot)
-	if b.dotString == "🟢" && streamCount > 1 {
+	if b.dotString == "green" && streamCount > 1 {
 		b.streamCount = streamCount
 		b.countText.Text = strconv.Itoa(streamCount)
 		b.countText.Refresh()
 		b.dotImage.Hide()
 		b.countBadge.Show()
 	} else {
-		if b.dotString == "🟢" && streamCount == 1 {
+		if b.dotString == "green" && streamCount == 1 {
 			b.streamCount = 1
 		} else {
 			b.streamCount = 0

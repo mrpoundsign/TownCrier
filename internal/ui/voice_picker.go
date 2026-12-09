@@ -670,7 +670,7 @@ func showVoiceSpeedDialogInternal(
 		voiceGroups = append(voiceGroups, grpRec)
 	}
 	emptyFilterLbl := widget.NewLabelWithStyle("No voices match the current filter.", fyne.TextAlignCenter, fyne.TextStyle{})
-	emptyFilterRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyFilterLbl, &mutedTextTheme{}))
+	emptyFilterRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyFilterLbl, sharedMutedTextTheme))
 	emptyFilterRow.Hide()
 	voiceListBox.Add(emptyFilterRow)
 
@@ -1061,7 +1061,7 @@ func ShowPermittedVoicesDialog(
 		checkGroups = append(checkGroups, grpRec)
 	}
 	emptyFilterLbl := widget.NewLabelWithStyle("No voices match the current filter.", fyne.TextAlignCenter, fyne.TextStyle{})
-	emptyFilterRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyFilterLbl, &mutedTextTheme{}))
+	emptyFilterRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyFilterLbl, sharedMutedTextTheme))
 	emptyFilterRow.Hide()
 	listBox.Add(emptyFilterRow)
 
@@ -1174,5 +1174,214 @@ func ShowPermittedVoicesDialog(
 		}
 	}, w)
 	dlg.Resize(fyne.NewSize(740, 620))
+	dlg.Show()
+}
+
+// ShowAutoBlendsDialog opens a modal dialog listing all generated pre-compiled auto-blended voices
+// for the active models and exclusion rules, with search, gender filtering, and audio preview.
+func ShowAutoBlendsDialog(
+	w fyne.Window,
+	session *app.Session,
+	enabledModels []string,
+	disabledVoices []string,
+	count int,
+	onStatus func(msg string),
+) {
+	if w == nil {
+		return
+	}
+
+	blends := tts.GenerateAutoBlends(enabledModels, disabledVoices, count)
+	actualCount, ramMB, diskMB := tts.EstimateAutoBlendFootprint(enabledModels, disabledVoices, count)
+
+	type blendItem struct {
+		genderLabel string
+		searchIdx   voiceSearchIndex
+		row         fyne.CanvasObject
+	}
+	type blendGroup struct {
+		sep   fyne.CanvasObject
+		hdr   fyne.CanvasObject
+		items []*blendItem
+	}
+
+	var femCount, mascCount, neutCount int
+	var kokoroBlends, supertonicBlends []int
+	for idx, b := range blends {
+		switch strings.ToLower(strings.TrimSpace(b.Gender)) {
+		case "m":
+			mascCount++
+		case "n":
+			neutCount++
+		default:
+			femCount++
+		}
+		switch tts.CanonicalBlendFamily(b.Family) {
+		case tts.ModelSupertonic:
+			supertonicBlends = append(supertonicBlends, idx)
+		default:
+			kokoroBlends = append(kokoroBlends, idx)
+		}
+	}
+
+	summaryText := "No pre-compiled blended voices active."
+	if actualCount > 0 {
+		if neutCount > 0 {
+			summaryText = fmt.Sprintf(
+				"%d Pre-Compiled Blended Voices (%d Feminine, %d Masculine, %d Neutral) · ~%.1f MB RAM, ~%.1f MB disk",
+				actualCount, femCount, mascCount, neutCount, ramMB, diskMB,
+			)
+		} else {
+			summaryText = fmt.Sprintf(
+				"%d Pre-Compiled Blended Voices (%d Feminine, %d Masculine) · ~%.1f MB RAM, ~%.1f MB disk",
+				actualCount, femCount, mascCount, ramMB, diskMB,
+			)
+		}
+	}
+	summaryLbl := widget.NewLabelWithStyle(summaryText, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
+	listBox := container.NewVBox()
+	var groups []*blendGroup
+
+	addGroup := func(familyID, shortName string, indices []int) {
+		if len(indices) == 0 {
+			return
+		}
+		var sep fyne.CanvasObject
+		if len(groups) > 0 {
+			sep = widget.NewSeparator()
+			listBox.Add(sep)
+		}
+		hdr := newPaddingBox(0, 4, 0, 2, NewModelColorBadge(familyID, shortName, true))
+		listBox.Add(hdr)
+		grpRec := &blendGroup{sep: sep, hdr: hdr}
+
+		for _, idx := range indices {
+			b := blends[idx]
+			vid := b.ID
+			gender := chat.ClassifyVoiceGender(vid)
+			if gender == chat.GenderUnknown {
+				switch strings.ToLower(strings.TrimSpace(b.Gender)) {
+				case "m":
+					gender = chat.GenderMasculine
+				case "n":
+					gender = chat.GenderNeutral
+				default:
+					gender = chat.GenderFeminine
+				}
+			}
+			genderLbl := voiceGenderLabel(gender)
+
+			weightBPct := int(math.Round(float64(b.WeightB) * 100))
+			weightAPct := 100 - weightBPct
+			title := strings.TrimPrefix(b.Name, "Auto Blend — ")
+			rowText := fmt.Sprintf("%s  (%d%% / %d%%)  [%s]", title, weightAPct, weightBPct, vid)
+			lbl := widget.NewLabel(rowText)
+			lbl.Truncation = fyne.TextTruncateEllipsis
+
+			genderPill := newVoiceGenderPill(gender)
+			var prevBtn *widget.Button
+			prevBtn = widget.NewButtonWithIcon("Preview", theme.MediaPlayIcon(), func() {
+				previewSpeed := float32(1.0)
+				if session != nil && session.Config() != nil && session.Config().GlobalChatRules.DefaultSpeed > 0 {
+					previewSpeed = session.Config().GlobalChatRules.DefaultSpeed
+				}
+				SynthesizeAndPlayPreview(session, defaultPreviewSampleText, vid, previewSpeed, prevBtn, onStatus)
+			})
+			prevBtn.Importance = widget.LowImportance
+			rightControls := container.NewHBox(container.NewCenter(genderPill), prevBtn)
+			row := newPaddingBox(0, 2, 10, 2, container.NewBorder(nil, nil, nil, rightControls, lbl))
+			listBox.Add(row)
+
+			searchText := fmt.Sprintf("%s %s %s %s", title, b.VoiceA, b.VoiceB, vid)
+			grpRec.items = append(grpRec.items, &blendItem{
+				genderLabel: genderLbl,
+				searchIdx:   buildVoiceSearchIndex(vid, searchText, shortName, gender),
+				row:         row,
+			})
+		}
+		groups = append(groups, grpRec)
+	}
+
+	addGroup(tts.ModelKokoro, "Kokoro-82M", kokoroBlends)
+	addGroup(tts.ModelSupertonic, "Supertonic INT8", supertonicBlends)
+
+	emptyStateLbl := widget.NewLabelWithStyle("No pre-compiled blended voices match the current filter.", fyne.TextAlignCenter, fyne.TextStyle{})
+	emptyStateRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyStateLbl, sharedMutedTextTheme))
+	if actualCount > 0 {
+		emptyStateRow.Hide()
+	} else {
+		emptyStateLbl.SetText("Move the Pre-Compiled Blended Pool slider above 0 to generate blended chatter voices.")
+	}
+	listBox.Add(emptyStateRow)
+
+	searchEntry := widget.NewEntry()
+	searchEntry.SetPlaceHolder("Filter blends by voice name, model, or ID...")
+	genderSel := widget.NewSelect(voiceGenderFilterOptions, nil)
+	genderSel.SetSelected(voiceGenderFilterAll)
+
+	applyFilters := func() {
+		if actualCount == 0 {
+			return
+		}
+		q := searchEntry.Text
+		gFilter := genderSel.Selected
+		visibleCount := 0
+		prevGroupVisible := false
+		for _, grp := range groups {
+			anyVisible := false
+			for _, it := range grp.items {
+				if matchesVoiceFilter(it.searchIdx, it.genderLabel, q, gFilter) {
+					it.row.Show()
+					anyVisible = true
+					visibleCount++
+				} else {
+					it.row.Hide()
+				}
+			}
+			if anyVisible {
+				grp.hdr.Show()
+				if grp.sep != nil {
+					if prevGroupVisible {
+						grp.sep.Show()
+					} else {
+						grp.sep.Hide()
+					}
+				}
+				prevGroupVisible = true
+			} else {
+				grp.hdr.Hide()
+				if grp.sep != nil {
+					grp.sep.Hide()
+				}
+			}
+		}
+		if visibleCount == 0 {
+			emptyStateRow.Show()
+		} else {
+			emptyStateRow.Hide()
+		}
+		listBox.Refresh()
+	}
+	searchEntry.OnChanged = func(_ string) { applyFilters() }
+	genderSel.OnChanged = func(_ string) { applyFilters() }
+
+	filterBar := container.NewBorder(nil, nil, nil, genderSel, searchEntry)
+	scroll := newPanelVScroll(newPaddingBox(2, 2, 6, 4, listBox))
+	scroll.SetMinSize(fyne.NewSize(660, 380))
+
+	desc := widget.NewLabel("These deterministic same-gender voice blends expand the automatic chatter voice pool without cluttering manual voice pickers:")
+	desc.Wrapping = fyne.TextWrapWord
+
+	content := container.NewBorder(
+		container.NewVBox(desc, summaryLbl, filterBar, widget.NewSeparator()),
+		widget.NewSeparator(),
+		nil,
+		nil,
+		scroll,
+	)
+
+	dlg := dialog.NewCustom("Pre-Compiled Blended Voices", "Close", content, w)
+	dlg.Resize(fyne.NewSize(740, 600))
 	dlg.Show()
 }

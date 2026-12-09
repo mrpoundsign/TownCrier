@@ -186,4 +186,5 @@ message Manifest {
   repeated CommandDescriptor commands = 16;
   repeated ViewDescriptor views = 17;
   repeated OverlayWidgetDescriptor overlay_widgets = 18;
+  string min_towncrier_version = 19;
 }

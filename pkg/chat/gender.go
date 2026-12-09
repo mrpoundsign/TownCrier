@@ -24,6 +24,7 @@ const (
 	UnknownGenderBalanced        = "balanced"
 	UnknownGenderPreferFeminine  = "prefer_feminine"
 	UnknownGenderPreferMasculine = "prefer_masculine"
+	UnknownGenderPreferNeutral   = "prefer_neutral"
 	UnknownGenderDefaultVoice    = "default_voice"
 )
 
@@ -34,6 +35,8 @@ func NormalizeUnknownGenderPolicy(policy string) string {
 		return UnknownGenderPreferFeminine
 	case UnknownGenderPreferMasculine, "masculine", "male", "m":
 		return UnknownGenderPreferMasculine
+	case UnknownGenderPreferNeutral, "neutral", "n", "blended":
+		return UnknownGenderPreferNeutral
 	case UnknownGenderDefaultVoice, "default":
 		return UnknownGenderDefaultVoice
 	default:
@@ -140,6 +143,42 @@ func CanonicalVoicePoolKey(voiceID string) string {
 	return id
 }
 
+// DeduplicateChatterVoicePool removes duplicate voice IDs (by CanonicalVoicePoolKey) while preserving order,
+// and drops the legacy Kokoro alias "af" whenever "af_heart" is also in the pool (both resolve to speaker ID 3).
+func DeduplicateChatterVoicePool(voices []string) []string {
+	if len(voices) == 0 {
+		return nil
+	}
+	hasHeart := false
+	for _, v := range voices {
+		if CanonicalVoicePoolKey(v) == "af_heart" {
+			hasHeart = true
+			break
+		}
+	}
+	out := make([]string, 0, len(voices))
+	seen := make(map[string]struct{}, len(voices))
+	for _, v := range voices {
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			continue
+		}
+		k := CanonicalVoicePoolKey(trimmed)
+		if k == "" {
+			continue
+		}
+		if k == "af" && hasHeart {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
 // FilterPermittedVoices returns the subset of availableVoices not present in disabledVoices.
 func FilterPermittedVoices(availableVoices, disabledVoices []string) []string {
 	if len(disabledVoices) == 0 || len(availableVoices) == 0 {
@@ -166,6 +205,12 @@ func FilterPermittedVoices(availableVoices, disabledVoices []string) []string {
 
 // SplitVoicePoolByGender partitions a slice of voice IDs into feminine, masculine, and all non-empty voices.
 func SplitVoicePoolByGender(voices []string) (feminine, masculine, all []string) {
+	feminine, masculine, _, all = SplitVoicePoolByGenderWithNeutral(voices)
+	return feminine, masculine, all
+}
+
+// SplitVoicePoolByGenderWithNeutral partitions a slice of voice IDs into feminine, masculine, neutral, and all non-empty voices.
+func SplitVoicePoolByGenderWithNeutral(voices []string) (feminine, masculine, neutral, all []string) {
 	for _, v := range voices {
 		trimmed := strings.TrimSpace(v)
 		if trimmed == "" {
@@ -177,9 +222,11 @@ func SplitVoicePoolByGender(voices []string) (feminine, masculine, all []string)
 			feminine = append(feminine, trimmed)
 		case GenderMasculine:
 			masculine = append(masculine, trimmed)
+		case GenderNeutral:
+			neutral = append(neutral, trimmed)
 		}
 	}
-	return feminine, masculine, all
+	return feminine, masculine, neutral, all
 }
 
 // TokenizeUsername splits a handle or display name on camelCase boundaries, underscores,
@@ -302,28 +349,66 @@ func SelectSmartChatterVoice(
 	unknownPolicy string,
 	pronouns *PronounCache,
 ) string {
-	femPool, mascPool, allPool := SplitVoicePoolByGender(availableVoices)
-	if len(allPool) == 0 {
-		if strings.TrimSpace(defaultVoice) != "" {
-			return defaultVoice
-		}
-		return "supertonic:f1"
+	_, pool, startIdx, fallbackVoice := resolveTargetChatterPool(
+		platform,
+		userName,
+		displayName,
+		availableVoices,
+		defaultVoice,
+		smartGender,
+		unknownPolicy,
+		pronouns,
+	)
+	if len(pool) == 0 {
+		return fallbackVoice
 	}
+	return pool[startIdx]
+}
 
+func normalizeChatterHandle(userName, displayName string) string {
 	handle := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(userName), "@"))
 	if handle == "" {
 		handle = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(displayName), "@"))
 	}
+	return handle
+}
+
+func makeChatterKey(platform, handle string) string {
 	if handle == "" {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(platform)) + ":" + handle
+}
+
+func resolveTargetChatterPool(
+	platform, userName, displayName string,
+	availableVoices []string,
+	defaultVoice string,
+	smartGender bool,
+	unknownPolicy string,
+	pronouns *PronounCache,
+) (chatterKey string, pool []string, startIdx int, fallbackVoice string) {
+	deduped := DeduplicateChatterVoicePool(availableVoices)
+	femPool, mascPool, neutPool, allPool := SplitVoicePoolByGenderWithNeutral(deduped)
+	if len(allPool) == 0 {
 		if strings.TrimSpace(defaultVoice) != "" {
-			return defaultVoice
+			return "", nil, 0, defaultVoice
 		}
-		return allPool[0]
+		return "", nil, 0, "supertonic:f1"
 	}
 
+	handle := normalizeChatterHandle(userName, displayName)
+	if handle == "" {
+		if strings.TrimSpace(defaultVoice) != "" {
+			return "", nil, 0, defaultVoice
+		}
+		return "", nil, 0, allPool[0]
+	}
+
+	chatterKey = makeChatterKey(platform, handle)
 	h := hashChatterKey(platform, handle)
 	if !smartGender {
-		return allPool[h%uint32(len(allPool))]
+		return chatterKey, allPool, int(h % uint32(len(allPool))), defaultVoice
 	}
 
 	gender := GenderUnknown
@@ -339,41 +424,66 @@ func SelectSmartChatterVoice(
 	switch gender {
 	case GenderFeminine:
 		if len(femPool) > 0 {
-			return femPool[h%uint32(len(femPool))]
+			return chatterKey, femPool, int(h % uint32(len(femPool))), defaultVoice
 		}
-		return allPool[h%uint32(len(allPool))]
+		return chatterKey, allPool, int(h % uint32(len(allPool))), defaultVoice
 	case GenderMasculine:
 		if len(mascPool) > 0 {
-			return mascPool[h%uint32(len(mascPool))]
+			return chatterKey, mascPool, int(h % uint32(len(mascPool))), defaultVoice
 		}
-		return allPool[h%uint32(len(allPool))]
+		return chatterKey, allPool, int(h % uint32(len(allPool))), defaultVoice
 	case GenderNeutral:
-		return allPool[h%uint32(len(allPool))]
+		if len(neutPool) > 0 {
+			return chatterKey, neutPool, int(h % uint32(len(neutPool))), defaultVoice
+		}
+		return chatterKey, allPool, int(h % uint32(len(allPool))), defaultVoice
 	default:
 		switch NormalizeUnknownGenderPolicy(unknownPolicy) {
 		case UnknownGenderPreferFeminine:
 			if len(femPool) > 0 {
-				return femPool[h%uint32(len(femPool))]
+				return chatterKey, femPool, int(h % uint32(len(femPool))), defaultVoice
 			}
 		case UnknownGenderPreferMasculine:
 			if len(mascPool) > 0 {
-				return mascPool[h%uint32(len(mascPool))]
+				return chatterKey, mascPool, int(h % uint32(len(mascPool))), defaultVoice
 			}
-		case UnknownGenderDefaultVoice:
-			if strings.TrimSpace(defaultVoice) != "" {
-				return defaultVoice
+		case UnknownGenderPreferNeutral:
+			if len(neutPool) > 0 {
+				return chatterKey, neutPool, int(h % uint32(len(neutPool))), defaultVoice
 			}
-		default:
-			// UnknownGenderBalanced: exact 50/50 split between feminine and masculine voice pools
 			if len(femPool) > 0 && len(mascPool) > 0 {
 				idx := h >> 1
 				if h&1 == 0 {
-					return femPool[idx%uint32(len(femPool))]
+					return chatterKey, femPool, int(idx % uint32(len(femPool))), defaultVoice
 				}
-				return mascPool[idx%uint32(len(mascPool))]
+				return chatterKey, mascPool, int(idx % uint32(len(mascPool))), defaultVoice
+			}
+		case UnknownGenderDefaultVoice:
+			if strings.TrimSpace(defaultVoice) != "" {
+				return chatterKey, nil, 0, defaultVoice
+			}
+		default:
+			// UnknownGenderBalanced: even split across available feminine, masculine, and neutral pools
+			if len(femPool) > 0 && len(mascPool) > 0 && len(neutPool) > 0 {
+				idx := h / 3
+				switch h % 3 {
+				case 0:
+					return chatterKey, femPool, int(idx % uint32(len(femPool))), defaultVoice
+				case 1:
+					return chatterKey, mascPool, int(idx % uint32(len(mascPool))), defaultVoice
+				default:
+					return chatterKey, neutPool, int(idx % uint32(len(neutPool))), defaultVoice
+				}
+			}
+			if len(femPool) > 0 && len(mascPool) > 0 {
+				idx := h >> 1
+				if h&1 == 0 {
+					return chatterKey, femPool, int(idx % uint32(len(femPool))), defaultVoice
+				}
+				return chatterKey, mascPool, int(idx % uint32(len(mascPool))), defaultVoice
 			}
 		}
-		return allPool[h%uint32(len(allPool))]
+		return chatterKey, allPool, int(h % uint32(len(allPool))), defaultVoice
 	}
 }
 

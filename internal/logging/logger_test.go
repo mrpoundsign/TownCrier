@@ -116,3 +116,36 @@ func TestReadTail(t *testing.T) {
 		t.Errorf("expected tail to include newest entry, got %q", tail)
 	}
 }
+
+func TestLoggingDefaultNoCWDAndMirrorFlag(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+
+	logDir := t.TempDir()
+	logPath := filepath.Join(logDir, "towncrier.log")
+
+	if _, err := Init(logPath); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	log.Println("no-cwd-mirror-message")
+	Close()
+
+	cwdLogPath := filepath.Join(cwd, "towncrier.log")
+	if _, err := os.Stat(cwdLogPath); !os.IsNotExist(err) {
+		t.Fatalf("expected Init not to create CWD towncrier.log, stat err=%v", err)
+	}
+
+	if _, err := InitWithMirror(logPath, true); err != nil {
+		t.Fatalf("InitWithMirror failed: %v", err)
+	}
+	log.Println("with-cwd-mirror-message")
+	Close()
+
+	data, err := os.ReadFile(cwdLogPath)
+	if err != nil {
+		t.Fatalf("expected CWD towncrier.log when mirrorCWD=true: %v", err)
+	}
+	if !strings.Contains(string(data), "with-cwd-mirror-message") {
+		t.Errorf("expected CWD log to contain message, got %q", string(data))
+	}
+}

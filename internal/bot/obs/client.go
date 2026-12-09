@@ -127,6 +127,8 @@ type Client struct {
 	reqCounter  atomic.Uint64
 	onEvent     func(Event)
 	onStatus    func(ClientStatus)
+	statusWG    sync.WaitGroup
+	closing     bool
 	manualClose bool
 
 	stateMu sync.RWMutex
@@ -262,6 +264,7 @@ func (c *Client) connectOnce(ctx context.Context, host string, port int, passwor
 	gen := c.connGen
 	c.conn = conn
 	c.manualClose = false
+	c.closing = false
 	dropCh := make(chan struct{})
 	c.dropNotify = dropCh
 	c.mu.Unlock()
@@ -301,6 +304,7 @@ func (c *Client) StartAutoReconnect(host string, port int, password string) {
 	c.supCancel = cancel
 	c.supDone = done
 	c.manualClose = false
+	c.closing = false
 	c.mu.Unlock()
 
 	go func() {
@@ -344,7 +348,18 @@ func (c *Client) StartAutoReconnect(host string, port int, password string) {
 func (c *Client) Disconnect() {
 	c.stopSupervisor()
 	c.closeActiveConn(true, errors.New("disconnected"))
-	c.setStatus(ClientStatus{State: StateDisconnected})
+
+	c.mu.Lock()
+	c.closing = true
+	st := ClientStatus{State: StateDisconnected}
+	c.status = st
+	cb := c.onStatus
+	c.mu.Unlock()
+
+	c.statusWG.Wait()
+	if cb != nil {
+		cb(st)
+	}
 }
 
 // Call issues an OBS WebSocket v5 request and waits for its correlated RequestResponse.
@@ -475,6 +490,9 @@ func (c *Client) closeActiveConn(manual bool, waitErr error) {
 	conn := c.conn
 	c.conn = nil
 	c.manualClose = manual
+	wasConnected := c.status.State == StateConnected
+	onEv := c.onEvent
+	closing := c.closing
 	if waitErr == nil {
 		waitErr = errors.New("OBS connection closed")
 	}
@@ -495,17 +513,26 @@ func (c *Client) closeActiveConn(manual bool, waitErr error) {
 	for _, ch := range waiters {
 		ch <- pendingResult{err: waitErr}
 	}
+	if wasConnected && onEv != nil && !closing {
+		go onEv(Event{Type: "ObsDisconnected"})
+	}
 }
 
 func (c *Client) setStatus(st ClientStatus) {
 	c.mu.Lock()
 	c.status = st
 	cb := c.onStatus
+	if cb == nil || c.closing {
+		c.mu.Unlock()
+		return
+	}
+	c.statusWG.Add(1)
 	c.mu.Unlock()
 
-	if cb != nil {
-		go cb(st)
-	}
+	go func() {
+		defer c.statusWG.Done()
+		cb(st)
+	}()
 }
 
 func sendEnvelope(conn *websocket.Conn, op int, data any) error {

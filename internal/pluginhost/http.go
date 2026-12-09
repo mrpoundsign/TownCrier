@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,7 +25,17 @@ const (
 // Patterns accept exact hostnames ("api.example.com"), host:port ("127.0.0.1:8080"), wildcard ports ("127.0.0.1:*"),
 // or wildcard subdomains ("*.example.com").
 func IsHostAllowed(rawURL string, allowedHosts []string) bool {
-	if len(allowedHosts) == 0 {
+	return isHostAllowedForSchemes(rawURL, allowedHosts, "http", "https")
+}
+
+// IsWSAllowed verifies rawURL uses ws/wss and matches at least one explicit entry in allowedHosts.
+// Patterns accept the same formats as IsHostAllowed.
+func IsWSAllowed(rawURL string, allowedHosts []string) bool {
+	return isHostAllowedForSchemes(rawURL, allowedHosts, "ws", "wss")
+}
+
+func isHostAllowedForSchemes(rawURL string, allowedHosts []string, schemes ...string) bool {
+	if len(allowedHosts) == 0 || len(schemes) == 0 {
 		return false
 	}
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
@@ -32,7 +43,7 @@ func IsHostAllowed(rawURL string, allowedHosts []string) bool {
 		return false
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
+	if !slices.Contains(schemes, scheme) {
 		return false
 	}
 	hostname := strings.ToLower(parsed.Hostname())

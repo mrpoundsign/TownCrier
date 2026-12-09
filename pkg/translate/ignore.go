@@ -5,11 +5,14 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/mrpoundsign/TownCrier/pkg/phrase"
 )
 
+// Expansion caps alias the shared phrase limits (referenced by translate tests).
 const (
-	maxExpandedPhrasesPerPattern = 256
-	maxTotalExpandedPhrases      = 2048
+	maxExpandedPhrasesPerPattern = phrase.MaxExpandedPerPattern
+	maxTotalExpandedPhrases      = phrase.MaxExpandedTotal
 )
 
 type runeRun struct {
@@ -19,135 +22,15 @@ type runeRun struct {
 
 // ExpandIgnorePhrase expands a single ignore-translation pattern containing optional
 // parenthesized comma-separated choice groups, e.g. "(hi, hello) nana" -> ["hi nana", "hello nana"].
-// Nested groups and empty choices like "(, hi, hey) nana" are supported; unbalanced parentheses
-// safely degrade to literal characters. Expansion is capped at 256 phrases per pattern.
+// It delegates to the shared phrase.Expand helper; see that package for full semantics.
 func ExpandIgnorePhrase(pattern string) []string {
-	trimmed := strings.TrimSpace(pattern)
-	if trimmed == "" {
-		return nil
-	}
-	raw, _ := parseIgnoreSeq(trimmed, 0, false)
-	if len(raw) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(raw))
-	seen := make(map[string]struct{}, len(raw))
-	for _, candidate := range raw {
-		norm := normalizeIgnoreWhitespace(candidate)
-		if norm == "" {
-			continue
-		}
-		key := strings.ToLower(norm)
-		if _, exists := seen[key]; exists {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, norm)
-		if len(out) >= maxExpandedPhrasesPerPattern {
-			break
-		}
-	}
-	return out
+	return phrase.Expand(pattern)
 }
 
 // ExpandIgnorePhrases expands and deduplicates a slice of ignore-translation patterns in order,
 // capping total expanded phrases at 2048.
 func ExpandIgnorePhrases(patterns []string) []string {
-	if len(patterns) == 0 {
-		return nil
-	}
-	var out []string
-	seen := make(map[string]struct{})
-	for _, pat := range patterns {
-		for _, exp := range ExpandIgnorePhrase(pat) {
-			key := strings.ToLower(exp)
-			if _, exists := seen[key]; exists {
-				continue
-			}
-			seen[key] = struct{}{}
-			out = append(out, exp)
-			if len(out) >= maxTotalExpandedPhrases {
-				return out
-			}
-		}
-	}
-	return out
-}
-
-func normalizeIgnoreWhitespace(s string) string {
-	fields := strings.Fields(s)
-	if len(fields) == 0 {
-		return ""
-	}
-	return strings.Join(fields, " ")
-}
-
-func parseIgnoreSeq(s string, pos int, inGroup bool) ([]string, int) {
-	cur := []string{""}
-	for pos < len(s) {
-		ch := s[pos]
-		if inGroup && (ch == ',' || ch == ')') {
-			return cur, pos
-		}
-		if ch == '(' {
-			if choices, endPos, ok := parseIgnoreGroup(s, pos+1); ok {
-				cur = cartesianAppend(cur, choices, maxExpandedPhrasesPerPattern)
-				pos = endPos + 1
-				continue
-			}
-		}
-		r, width := utf8.DecodeRuneInString(s[pos:])
-		if width <= 0 {
-			break
-		}
-		rs := string(r)
-		for i := range cur {
-			cur[i] += rs
-		}
-		pos += width
-	}
-	return cur, pos
-}
-
-func parseIgnoreGroup(s string, pos int) ([]string, int, bool) {
-	var choices []string
-	for {
-		branch, nextPos := parseIgnoreSeq(s, pos, true)
-		for _, item := range branch {
-			if len(choices) >= maxExpandedPhrasesPerPattern {
-				break
-			}
-			choices = append(choices, item)
-		}
-		if nextPos >= len(s) {
-			// Unbalanced '(' — caller falls back to treating '(' literally.
-			return nil, pos, false
-		}
-		if s[nextPos] == ')' {
-			return choices, nextPos, true
-		}
-		if s[nextPos] == ',' {
-			pos = nextPos + 1
-			continue
-		}
-		return nil, pos, false
-	}
-}
-
-func cartesianAppend(prefixes, suffixes []string, capLimit int) []string {
-	if len(prefixes) == 0 || len(suffixes) == 0 {
-		return nil
-	}
-	out := make([]string, 0, min(len(prefixes)*len(suffixes), capLimit))
-	for _, p := range prefixes {
-		for _, sf := range suffixes {
-			out = append(out, p+sf)
-			if len(out) >= capLimit {
-				return out
-			}
-		}
-	}
-	return out
+	return phrase.ExpandList(patterns)
 }
 
 func encodeRuneRuns(lowerWord string) []runeRun {

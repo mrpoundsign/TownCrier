@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"image/color"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -13,12 +14,18 @@ import (
 
 // UI scale mode constants and display labels.
 const (
+	UIScale075  = "0.75"
+	UIScale085  = "0.85"
+	UIScale090  = "0.9"
 	UIScale100  = "1.0"
 	UIScale115  = "1.15"
 	UIScale125  = "1.25"
 	UIScale150  = "1.5"
 	UIScaleAuto = "auto"
 
+	uiScaleLabel075  = "75%"
+	uiScaleLabel085  = "85%"
+	uiScaleLabel090  = "90%"
 	uiScaleLabel100  = "100% (Default — Lock DPI)"
 	uiScaleLabel115  = "115%"
 	uiScaleLabel125  = "125%"
@@ -29,6 +36,9 @@ const (
 // UIScaleOptions returns the human-readable labels for the UI Scale selector.
 func UIScaleOptions() []string {
 	return []string{
+		uiScaleLabel075,
+		uiScaleLabel085,
+		uiScaleLabel090,
 		uiScaleLabel100,
 		uiScaleLabel115,
 		uiScaleLabel125,
@@ -37,9 +47,15 @@ func UIScaleOptions() []string {
 	}
 }
 
-// NormalizeUIScale Mode returns a canonical UI scale mode string ("1.0", "1.15", "1.25", "1.5", or "auto").
+// NormalizeUIScale Mode returns a canonical UI scale mode string ("0.75", "0.85", "0.9", "1.0", "1.15", "1.25", "1.5", or "auto").
 func NormalizeUIScale(mode string) string {
 	switch strings.TrimSpace(strings.ToLower(mode)) {
+	case UIScale075, "75%":
+		return UIScale075
+	case UIScale085, "85%":
+		return UIScale085
+	case UIScale090, "0.90", "90%":
+		return UIScale090
 	case UIScale100, "1", "100%":
 		return UIScale100
 	case UIScale115, "115%":
@@ -58,6 +74,12 @@ func NormalizeUIScale(mode string) string {
 // FormatUIScaleLabel maps a persisted config UIScale mode to its dropdown label.
 func FormatUIScaleLabel(mode string) string {
 	switch NormalizeUIScale(mode) {
+	case UIScale075:
+		return uiScaleLabel075
+	case UIScale085:
+		return uiScaleLabel085
+	case UIScale090:
+		return uiScaleLabel090
 	case UIScale115:
 		return uiScaleLabel115
 	case UIScale125:
@@ -74,6 +96,12 @@ func FormatUIScaleLabel(mode string) string {
 // ParseUIScaleLabel maps a dropdown label back to its persisted config UIScale mode.
 func ParseUIScaleLabel(label string) string {
 	switch strings.TrimSpace(label) {
+	case uiScaleLabel075:
+		return UIScale075
+	case uiScaleLabel085:
+		return UIScale085
+	case uiScaleLabel090:
+		return UIScale090
 	case uiScaleLabel115:
 		return UIScale115
 	case uiScaleLabel125:
@@ -344,21 +372,85 @@ func (t *subtleTextTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVari
 	return t.ObsidianTheme.Color(name, variant)
 }
 
-// linkUserTheme renders clickable chatter handles in soft Electric Sky (#BAE6FD) so interactive
-// moderation targets read as links without neon glare against Obsidian Slate rows.
+// linkUserTheme renders clickable chatter handles with a configurable foreground color
+// (defaulting to soft Electric Sky #BAE6FD) without neon glare against Obsidian Slate rows.
 type linkUserTheme struct {
 	ScaledChatTheme
+	fg color.Color
 }
 
 func newLinkUserTheme(scale float32) *linkUserTheme {
-	return &linkUserTheme{ScaledChatTheme: *NewScaledChatTheme(scale)}
+	return newColoredUserTheme(scale, color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF})
+}
+
+func newColoredUserTheme(scale float32, fg color.Color) *linkUserTheme {
+	if fg == nil {
+		fg = color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF}
+	}
+	return &linkUserTheme{
+		ScaledChatTheme: *NewScaledChatTheme(scale),
+		fg:              fg,
+	}
 }
 
 func (t *linkUserTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
-	if name == theme.ColorNameForeground {
-		return color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF}
+	if name == theme.ColorNameForeground && t.fg != nil {
+		return t.fg
 	}
 	return t.ScaledChatTheme.Color(name, variant)
+}
+
+func srgbChannelLinear(v uint8) float64 {
+	c := float64(v) / 255.0
+	if c <= 0.04045 {
+		return c / 12.92
+	}
+	return math.Pow((c+0.055)/1.055, 2.4)
+}
+
+func relativeLuminance(c color.NRGBA) float64 {
+	return 0.2126*srgbChannelLinear(c.R) + 0.7152*srgbChannelLinear(c.G) + 0.0722*srgbChannelLinear(c.B)
+}
+
+// blendNRGBA linearly blends alpha (0..1) of accent over base across all RGBA channels.
+// Opaque inputs always produce an opaque result.
+func blendNRGBA(base, accent color.NRGBA, alpha float64) color.NRGBA {
+	if alpha <= 0 {
+		return base
+	}
+	if alpha >= 1 {
+		return accent
+	}
+	lerp := func(x, y uint8) uint8 {
+		return uint8(max(0, min(255, int(math.Round(float64(x)*(1-alpha)+float64(y)*alpha)))))
+	}
+	return color.NRGBA{
+		R: lerp(base.R, accent.R),
+		G: lerp(base.G, accent.G),
+		B: lerp(base.B, accent.B),
+		A: lerp(base.A, accent.A),
+	}
+}
+
+// ensureReadableOnDark lifts overly dark colors toward Chrome White so usernames and pill text stay legible on Obsidian Slate.
+// The input's alpha channel is preserved.
+func ensureReadableOnDark(c color.NRGBA) color.NRGBA {
+	alpha := c.A
+	c.A = 0xFF
+	if relativeLuminance(c) >= 0.22 {
+		c.A = alpha
+		return c
+	}
+	for step := 1; step <= 12; step++ {
+		lifted := blendNRGBA(c, colorChromeWhite, float64(step)/12.0)
+		if relativeLuminance(lifted) >= 0.22 {
+			lifted.A = alpha
+			return lifted
+		}
+	}
+	out := colorChromeWhite
+	out.A = alpha
+	return out
 }
 
 // timeMutedTheme renders secondary metadata timestamps quietly behind usernames and messages.
@@ -627,3 +719,82 @@ func (t *ScaledChatTheme) Size(name fyne.ThemeSizeName) float32 {
 		return base
 	}
 }
+
+// compactActionsTheme renders denser, smaller typography and tighter padding for the
+// Bot Actions & Sub-Actions master-detail workspace so large workflows fit comfortably.
+type compactActionsTheme struct {
+	ObsidianTheme
+}
+
+var _ fyne.Theme = (*compactActionsTheme)(nil)
+
+func (t *compactActionsTheme) Size(name fyne.ThemeSizeName) float32 {
+	base := t.ObsidianTheme.Size(name)
+	switch name {
+	case theme.SizeNameText,
+		theme.SizeNameSubHeadingText,
+		theme.SizeNameCaptionText,
+		theme.SizeNameHeadingText,
+		theme.SizeNameInlineIcon:
+		return base * 0.84
+	case theme.SizeNameLineSpacing:
+		return base * 0.82
+	case theme.SizeNamePadding,
+		theme.SizeNameInnerPadding:
+		return base * 0.72
+	default:
+		return base
+	}
+}
+
+// compactSubtleTextTheme preserves compactActionsTheme's tighter scale while tinting
+// secondary labels inside Bot pickers and help popups.
+type compactSubtleTextTheme struct {
+	compactActionsTheme
+}
+
+var _ fyne.Theme = (*compactSubtleTextTheme)(nil)
+
+func (t *compactSubtleTextTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNameForeground {
+		return color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF}
+	}
+	return t.compactActionsTheme.Color(name, variant)
+}
+
+// compactSkyButtonTheme preserves compactActionsTheme's tighter scale while rendering
+// subtle deep-sky pill buttons for Bot variable chips.
+type compactSkyButtonTheme struct {
+	compactActionsTheme
+}
+
+var _ fyne.Theme = (*compactSkyButtonTheme)(nil)
+
+func (t *compactSkyButtonTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	switch name {
+	case theme.ColorNameButton:
+		return color.NRGBA{R: 0x0C, G: 0x4A, B: 0x6E, A: 0xFF}
+	case theme.ColorNameHover:
+		return color.NRGBA{R: 0x03, G: 0x69, B: 0xA1, A: 0xFF}
+	case theme.ColorNameForeground:
+		return color.NRGBA{R: 0xE0, G: 0xF2, B: 0xFE, A: 0xFF}
+	case theme.ColorNamePrimary:
+		return color.NRGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}
+	default:
+		return t.compactActionsTheme.Color(name, variant)
+	}
+}
+
+// Shared immutable theme singletons reused across container.NewThemeOverride sites
+// so Fyne font/style caches share stable theme instances without per-widget allocations.
+var (
+	sharedMutedTextTheme         fyne.Theme = &mutedTextTheme{}
+	sharedDangerButtonTheme      fyne.Theme = &dangerButtonTheme{}
+	sharedSkyButtonTheme         fyne.Theme = &skyButtonTheme{}
+	sharedSubtleTextTheme        fyne.Theme = &subtleTextTheme{}
+	sharedSectionRailTheme       fyne.Theme = &sectionRailTheme{}
+	sharedPagedSectionRailTheme  fyne.Theme = &pagedSectionRailTheme{}
+	sharedCompactActionsTheme    fyne.Theme = &compactActionsTheme{}
+	sharedCompactSubtleTextTheme fyne.Theme = &compactSubtleTextTheme{}
+	sharedCompactSkyButtonTheme  fyne.Theme = &compactSkyButtonTheme{}
+)

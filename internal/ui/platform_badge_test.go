@@ -16,13 +16,13 @@ func TestPlatformConnectionBadgeInit(t *testing.T) {
 	appObj := test.NewApp()
 	defer appObj.Quit()
 
-	badge := newPlatformConnectionBadge("Twitch", resPlatformTwitch, "⚪", "Twitch: Inactive", nil, nil)
+	badge := newPlatformConnectionBadge("Twitch", resPlatformTwitch, "gray", "Twitch: Inactive", nil, nil)
 	if badge == nil {
 		t.Fatal("expected non-nil platformConnectionBadge")
 	}
 
-	if badge.StatusDot() != "⚪" {
-		t.Errorf("expected initial status dot '⚪', got %q", badge.StatusDot())
+	if badge.StatusDot() != "gray" {
+		t.Errorf("expected initial status dot 'gray', got %q", badge.StatusDot())
 	}
 	if badge.Tooltip() != "Twitch: Inactive" {
 		t.Errorf("expected initial tooltip 'Twitch: Inactive', got %q", badge.Tooltip())
@@ -36,11 +36,11 @@ func TestPlatformConnectionBadgeSetStatus(t *testing.T) {
 	appObj := test.NewApp()
 	defer appObj.Quit()
 
-	badge := newPlatformConnectionBadge("YouTube", resPlatformYouTube, "⚪", "YouTube: Inactive", nil, nil)
-	badge.SetStatus("🟢", "YouTube: Connected (#stream)")
+	badge := newPlatformConnectionBadge("YouTube", resPlatformYouTube, "gray", "YouTube: Inactive", nil, nil)
+	badge.SetStatus("green", "YouTube: Connected (#stream)")
 
-	if badge.StatusDot() != "🟢" {
-		t.Errorf("expected status dot '🟢', got %q", badge.StatusDot())
+	if badge.StatusDot() != "green" {
+		t.Errorf("expected status dot 'green', got %q", badge.StatusDot())
 	}
 	if badge.Tooltip() != "YouTube: Connected (#stream)" {
 		t.Errorf("expected tooltip 'YouTube: Connected (#stream)', got %q", badge.Tooltip())
@@ -58,7 +58,7 @@ func TestPlatformConnectionBadgeHover(t *testing.T) {
 		isHovered = h
 	}
 
-	badge := newPlatformConnectionBadge("TikTok", resPlatformTikTok, "🟡", "TikTok: Waiting...", onHover, nil)
+	badge := newPlatformConnectionBadge("TikTok", resPlatformTikTok, "yellow", "TikTok: Waiting...", onHover, nil)
 
 	// Simulate MouseIn
 	badge.MouseIn(&desktop.MouseEvent{})
@@ -81,7 +81,7 @@ func TestPlatformConnectionBadgeTap(t *testing.T) {
 	defer appObj.Quit()
 
 	tapped := false
-	badge := newPlatformConnectionBadge("Kick", resPlatformKick, "🟢", "Kick: Connected", nil, func() {
+	badge := newPlatformConnectionBadge("Kick", resPlatformKick, "green", "Kick: Connected", nil, func() {
 		tapped = true
 	})
 
@@ -99,9 +99,9 @@ func TestPlatformConnectionBadgeStreamCount(t *testing.T) {
 	appObj := test.NewApp()
 	defer appObj.Quit()
 
-	badge := newPlatformConnectionBadge("YouTube", resPlatformYouTube, "⚪", "YouTube: Inactive", nil, nil)
+	badge := newPlatformConnectionBadge("YouTube", resPlatformYouTube, "gray", "YouTube: Inactive", nil, nil)
 
-	badge.SetStatusWithCount("🟢", "YouTube: Live (@dual)", 2)
+	badge.SetStatusWithCount("green", "YouTube: Live (@dual)", 2)
 	if badge.StreamCount() != 2 {
 		t.Errorf("expected stream count 2, got %d", badge.StreamCount())
 	}
@@ -112,7 +112,7 @@ func TestPlatformConnectionBadgeStreamCount(t *testing.T) {
 		t.Errorf("expected count text '2', got %q", badge.countText.Text)
 	}
 
-	badge.SetStatusWithCount("🟢", "YouTube: Live (@dual)", 1)
+	badge.SetStatusWithCount("green", "YouTube: Live (@dual)", 1)
 	if badge.StreamCount() != 1 {
 		t.Errorf("expected stream count 1, got %d", badge.StreamCount())
 	}

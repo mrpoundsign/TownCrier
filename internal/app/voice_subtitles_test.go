@@ -648,7 +648,9 @@ func TestSessionOBSMuteSyncAndBotVoiceSubtitlesControl(t *testing.T) {
 		t.Fatal("timed out waiting for unmuted finalized subtitle")
 	}
 
-	// 4. Enable Bot + Voice Commands -> muting OBS mic keeps Voice Commands running, preserves finalized caption, suppresses CC output.
+	// 4. Enable Bot + Voice Commands -> muting OBS mic suppresses mic gate/ducking and Live Subtitles,
+	// preserves finalized caption, clears partial caption, still allows Voice Commands (keyword interaction),
+	// and allows manual unmute override for testing while OBS stays muted.
 	if err := sess.UpdateConfig(func(c *config.Config) {
 		c.Bot.Enabled = true
 		c.Bot.Actions = []config.BotActionDef{{ID: "act-unmute", Name: "Unmute", Enabled: true}}
@@ -657,6 +659,16 @@ func TestSessionOBSMuteSyncAndBotVoiceSubtitlesControl(t *testing.T) {
 		}}
 	}); err != nil {
 		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+
+	// Activate CaptureMonitor first (draining any mock finalized subtitle it emits) so we can verify OBS mute immediately resets & suppresses it too.
+	if _, act := sess.MicMonitor().ProcessSamples([]float32{0.5, -0.5, 0.5, -0.5}, time.Now()); !act {
+		t.Fatal("expected MicMonitor active before OBS mute")
+	}
+	select {
+	case <-subCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out draining subtitle emitted by CaptureMonitor ProcessSamples")
 	}
 
 	// Simulate an in-flight partial first -> mute must clear the partial!
@@ -684,30 +696,69 @@ func TestSessionOBSMuteSyncAndBotVoiceSubtitlesControl(t *testing.T) {
 		t.Fatal("timed out waiting for partial clear on mute")
 	}
 
-	// While muted with voice commands active, captured mic samples STILL run Whisper & voice commands,
-	// while CC output remains suppressed.
+	if !sess.IsMicMuted() || !sess.IsOBSMicMuted() || sess.IsMicManualOverride() || !sess.MicMonitor().IsMuted() || sess.MicMonitor().IsActive() {
+		t.Fatalf("expected app-wide mic mute synced with OBS (micMuted=%v obsMuted=%v override=%v monMuted=%v monActive=%v)",
+			sess.IsMicMuted(), sess.IsOBSMicMuted(), sess.IsMicManualOverride(), sess.MicMonitor().IsMuted(), sess.MicMonitor().IsActive())
+	}
+
+	// While muted, MicMonitor RMS gate/ducking is suppressed, but samples still flow to Voice Commands (keyword interaction) without emitting subtitles.
 	beforeTx := transcriptCount.Load()
 	eng.text = "please unmute mic"
-	sess.handleCapturedMicSamples([]float32{0.4, -0.4})
+	if _, act := sess.MicMonitor().ProcessSamples([]float32{0.5, -0.5}, time.Now()); act {
+		t.Fatal("expected MicMonitor RMS gate/ducking to stay inactive while mic is muted")
+	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && transcriptCount.Load() == beforeTx {
 		time.Sleep(15 * time.Millisecond)
 	}
 	if transcriptCount.Load() == beforeTx {
-		t.Fatal("expected Voice Commands to keep working while OBS mic is muted")
+		t.Fatal("expected Voice Commands (keyword interaction) to remain active while OBS mic is muted")
 	}
 	select {
 	case extra := <-subCh:
 		t.Fatalf("expected no subtitle emission while muted, got %+v", extra)
-	case <-time.After(60 * time.Millisecond):
+	case <-time.After(40 * time.Millisecond):
 	}
 
-	// Unmute -> emit finalized caption -> then mute again: finalized caption must NOT be cleared on mute!
+	// User manually unmutes in TownCrier for testing while OBS stays muted -> override active, mic works again!
+	if muted := sess.ToggleMicMuted(); muted {
+		t.Fatal("expected ToggleMicMuted to unmute TownCrier")
+	}
+	if sess.IsMicMuted() || !sess.IsOBSMicMuted() || !sess.IsMicManualOverride() || sess.MicMonitor().IsMuted() {
+		t.Fatalf("expected manual unmute override while OBS remains muted")
+	}
+	// Unrelated config changes must NOT clobber the manual override.
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.Audio.MicThresholdDB = -32
+	}); err != nil {
+		t.Fatalf("UpdateConfig MicThresholdDB failed: %v", err)
+	}
+	if sess.IsMicMuted() || !sess.IsMicManualOverride() {
+		t.Fatal("expected unrelated config reload to preserve manual unmute override")
+	}
+	if _, act := sess.MicMonitor().ProcessSamples([]float32{0.5, -0.5}, time.Now()); !act {
+		t.Fatal("expected MicMonitor to process samples again during manual unmute override")
+	}
+	select {
+	case ev := <-subCh:
+		if ev.IsPartial || ev.OriginalText != "please unmute mic" {
+			t.Fatalf("expected subtitle during manual unmute override, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subtitle during manual unmute override")
+	}
+
+	// Subsequent OBS mute/unmute transition clears override and follows OBS again.
 	pushOBSEvent("InputMuteStateChanged", map[string]any{"inputName": "Mic/Aux", "inputMuted": false})
 	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && sess.IsVoiceSubtitlesPaused() {
+	for time.Now().Before(deadline) && (sess.IsOBSMicMuted() || sess.IsMicManualOverride()) {
 		time.Sleep(15 * time.Millisecond)
 	}
+	if sess.IsMicMuted() || sess.IsOBSMicMuted() || sess.IsMicManualOverride() {
+		t.Fatal("expected OBS unmute transition to clear manual override")
+	}
+
+	// Emit finalized caption -> then mute again: finalized caption must NOT be cleared on mute!
 	eng.text = "Finished sentence before mute"
 	sess.handleCapturedMicSamples([]float32{0.3, -0.2})
 	select {
@@ -733,25 +784,32 @@ func TestSessionOBSMuteSyncAndBotVoiceSubtitlesControl(t *testing.T) {
 		t.Fatalf("expected finalized Latest subtitle to remain intact on mute, got %+v", snap.Latest)
 	}
 
-	// 5. InputNameChanged updates OBSMuteSyncInput automatically.
+	// 5. InputNameChanged updates Audio.OBSMicMuteSyncInput automatically.
 	pushOBSEvent("InputNameChanged", map[string]any{"oldInputName": "Mic/Aux", "inputName": "Shure MV7"})
 	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && sess.Config().VoiceSubtitles.OBSMuteSyncInput != "Shure MV7" {
+	for time.Now().Before(deadline) && sess.Config().EffectiveOBSMicMuteSyncInput() != "Shure MV7" {
 		time.Sleep(15 * time.Millisecond)
 	}
-	if got := sess.Config().VoiceSubtitles.OBSMuteSyncInput; got != "Shure MV7" {
-		t.Fatalf("expected InputNameChanged to update OBSMuteSyncInput to 'Shure MV7', got %q", got)
+	if got := sess.Config().Audio.OBSMicMuteSyncInput; got != "Shure MV7" {
+		t.Fatalf("expected InputNameChanged to update Audio.OBSMicMuteSyncInput to 'Shure MV7', got %q", got)
 	}
 
-	// 6. Disconnecting OBS fails open (resumes CC).
+	// 6. Disconnecting OBS fails open (unmutes TownCrier mic & resumes CC).
 	sess.OBSClient().Disconnect()
 	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && sess.IsOBSSubtitlesMuted() {
+	for time.Now().Before(deadline) && (sess.IsOBSSubtitlesMuted() || sess.IsMicMuted()) {
 		time.Sleep(15 * time.Millisecond)
 	}
-	if sess.IsOBSSubtitlesMuted() || sess.IsVoiceSubtitlesPaused() {
+	if sess.IsOBSSubtitlesMuted() || sess.IsVoiceSubtitlesPaused() || sess.IsMicMuted() {
 		t.Fatal("expected fail-open (unmuted) when OBS disconnects")
 	}
+
+	// Manual mute remains muted even when OBS is disconnected.
+	sess.SetMicMuted(true)
+	if !sess.IsMicMuted() || !sess.IsMicManualOverride() {
+		t.Fatal("expected manual mute to stay active while OBS disconnected")
+	}
+	sess.SetMicMuted(false)
 
 	// 7. ControlVoiceSubtitles runtime pause/resume/toggle/clear leaves VoiceSubtitles.Enabled preserved.
 	if err := sess.ControlVoiceSubtitles("pause"); err != nil {

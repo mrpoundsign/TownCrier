@@ -63,3 +63,39 @@ func TestTikTokTabViewBuild(t *testing.T) {
 		t.Errorf("expected SpeakEmotesMode = 'on', got %q", session.Config().Platforms["tiktok"].Overrides.SpeakEmotesMode)
 	}
 }
+
+func TestTikTokTabViewTikFinityOutboundCard(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	w := fyneApp.NewWindow("Test TikFinity Outbound")
+	cfg := config.DefaultConfig()
+	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = session.Close() }()
+
+	ttView := NewTikTokTabView(w, session)
+	if ttView.Build() == nil {
+		t.Fatal("expected non-nil TikTok tab content")
+	}
+
+	if ttView.tikfinityEnableCheck == nil || ttView.tikfinityStartSBBtn == nil || ttView.tikfinityTestBtn == nil {
+		t.Fatal("expected TikFinity outbound controls to be initialized")
+	}
+	if ttView.tikfinityEnableCheck.Checked {
+		t.Fatal("expected TikFinity outbound chat to be disabled by default")
+	}
+	if !ttView.tikfinityTestBtn.Disabled() {
+		t.Fatal("expected Send Test button to be disabled when TikFinity outbound is off")
+	}
+
+	ttView.tikfinityEnableCheck.SetChecked(true)
+	if !session.Config().Platforms["tiktok"].TikFinityOutboundEnabled {
+		t.Fatal("expected TikFinityOutboundEnabled to be persisted in config")
+	}
+
+	ttView.tikfinityStartSBBtn.OnTapped()
+	gotSB := session.Config().Bot.StreamerBot
+	if !gotSB.DedicatedListener || !gotSB.ServerEnabled {
+		t.Fatalf("expected Start SB WebSocket to enable DedicatedListener and ServerEnabled, got %+v", gotSB)
+	}
+}

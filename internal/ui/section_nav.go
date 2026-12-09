@@ -99,7 +99,7 @@ func buildSectionedPanel(content fyne.CanvasObject, sections []panelSection, pag
 	}
 
 	if paged {
-		railContent := container.NewThemeOverride(railBox, &pagedSectionRailTheme{})
+		railContent := container.NewThemeOverride(railBox, sharedPagedSectionRailTheme)
 		saveDot := canvas.NewRectangle(colorSuccessGreen)
 		saveDot.CornerRadius = 3
 		saveDot.SetMinSize(fyne.NewSize(6, 6))
@@ -119,7 +119,7 @@ func buildSectionedPanel(content fyne.CanvasObject, sections []panelSection, pag
 		hdr.TextSize = 11.5
 		railContent := container.NewHBox(
 			container.NewCenter(hdr),
-			container.NewThemeOverride(railBox, &sectionRailTheme{}),
+			container.NewThemeOverride(railBox, sharedSectionRailTheme),
 		)
 		railInner := newPaddingBox(12, 6, 12, 6, railContent)
 		bg := canvas.NewRectangle(color.NRGBA{R: 0x11, G: 0x19, B: 0x2A, A: 0xFF})
@@ -474,4 +474,20 @@ func walkTargetYOffset(node, target fyne.CanvasObject, accumY float32) (float32,
 		}
 	}
 	return 0, false
+}
+
+// RefreshLayout forces the sectioned panel's page holder, scroll container, and root to re-compute layout.
+func (sp *sectionedPanel) RefreshLayout() {
+	if sp == nil {
+		return
+	}
+	if sp.pageHolder != nil {
+		sp.pageHolder.Refresh()
+	}
+	if sp.scroll != nil {
+		sp.scroll.Refresh()
+	}
+	if sp.root != nil {
+		sp.root.Refresh()
+	}
 }

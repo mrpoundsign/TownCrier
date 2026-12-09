@@ -371,3 +371,50 @@ func TestBotTemplateVarCategoriesAndFilter(t *testing.T) {
 		}
 	}
 }
+
+func TestBotTemplateVarsIncludesRuntimeStoreVarsWithoutDupes(t *testing.T) {
+	st, err := bot.OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.SetGlobalVar("total", "int", "99", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetGlobalVar("goxlr.mic_muted", "bool", "true", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetGlobalVar("plugin_sess", "string", "live", true); err != nil {
+		t.Fatal(err)
+	}
+
+	botCfg := config.BotAutomationConfig{
+		Variables: []config.BotVariableDef{
+			{Name: "total", Scope: "global", Kind: "int", DefaultValue: "0"},
+		},
+	}
+
+	vars := BotTemplateVarsWithDeclared(botCfg, nil, st)
+	countTotal := 0
+	var sawMicMuted, sawSess bool
+	for _, tv := range vars {
+		switch tv.Var {
+		case "%global.total%":
+			countTotal++
+		case "%global.goxlr.mic_muted%":
+			sawMicMuted = true
+			if !strings.Contains(tv.Desc, "(bool)") || !strings.Contains(tv.Desc, `current="true"`) {
+				t.Fatalf("unexpected runtime var desc: %+v", tv)
+			}
+		case "%session.plugin_sess%":
+			sawSess = true
+		}
+	}
+	if countTotal != 1 {
+		t.Fatalf("expected declared var %%global.total%% once, got %d", countTotal)
+	}
+	if !sawMicMuted || !sawSess {
+		t.Fatalf("expected runtime store vars to appear (mic_muted=%t, sess=%t)", sawMicMuted, sawSess)
+	}
+}

@@ -126,3 +126,148 @@ func TestDispatchOnOverlayStyleChanged(t *testing.T) {
 	require.Equal(t, "bad css", respErr.GetAck().GetError().GetMessage())
 }
 
+type stubMicActivityPlugin struct {
+	BasePlugin
+	events []*pluginv1.MicActivityEvent
+	err    error
+}
+
+func (s *stubMicActivityPlugin) Manifest() *pluginv1.Manifest {
+	return &pluginv1.Manifest{Uuid: "com.example.mic", Name: "MicPlugin"}
+}
+
+func (s *stubMicActivityPlugin) OnMicActivity(ev *pluginv1.MicActivityEvent) error {
+	s.events = append(s.events, ev)
+	return s.err
+}
+
+func TestDispatchOnMicActivity(t *testing.T) {
+	// Plugin without MicActivityPlugin returns ackOK safely.
+	respPlain := dispatchEnvelope(stubPlainPlugin{}, nil, &pluginv1.HostEnvelope{
+		RequestId: 10,
+		Payload: &pluginv1.HostEnvelope_OnEvent{
+			OnEvent: &pluginv1.OnEventRequest{
+				Event: &pluginv1.OnEventRequest_MicActivity{
+					MicActivity: &pluginv1.MicActivityEvent{Active: true, LevelDb: -22.5, TimestampUnixMs: 12345},
+				},
+			},
+		},
+	})
+	require.True(t, respPlain.GetAck().GetOk())
+
+	// Plugin implementing MicActivityPlugin receives MicActivityEvent and propagates errors.
+	micPlug := &stubMicActivityPlugin{}
+	respMic := dispatchEnvelope(micPlug, nil, &pluginv1.HostEnvelope{
+		RequestId: 11,
+		Payload: &pluginv1.HostEnvelope_OnEvent{
+			OnEvent: &pluginv1.OnEventRequest{
+				Event: &pluginv1.OnEventRequest_MicActivity{
+					MicActivity: &pluginv1.MicActivityEvent{Active: true, LevelDb: -18.0, TimestampUnixMs: 999},
+				},
+			},
+		},
+	})
+	require.True(t, respMic.GetAck().GetOk())
+	require.Len(t, micPlug.events, 1)
+	require.True(t, micPlug.events[0].GetActive())
+	require.InDelta(t, -18.0, float64(micPlug.events[0].GetLevelDb()), 0.01)
+	require.Equal(t, int64(999), micPlug.events[0].GetTimestampUnixMs())
+
+	micPlug.err = &APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INTERNAL, Message: "mic fail"}
+	respErr := dispatchEnvelope(micPlug, nil, &pluginv1.HostEnvelope{
+		RequestId: 12,
+		Payload: &pluginv1.HostEnvelope_OnEvent{
+			OnEvent: &pluginv1.OnEventRequest{
+				Event: &pluginv1.OnEventRequest_MicActivity{
+					MicActivity: &pluginv1.MicActivityEvent{Active: false},
+				},
+			},
+		},
+	})
+	require.False(t, respErr.GetAck().GetOk())
+	require.Equal(t, "mic fail", respErr.GetAck().GetError().GetMessage())
+}
+
+type stubWSPlugin struct {
+	BasePlugin
+	events []*pluginv1.WSEvent
+	err    error
+}
+
+func (s *stubWSPlugin) Manifest() *pluginv1.Manifest {
+	return &pluginv1.Manifest{Uuid: "com.example.ws", Name: "WSPlugin"}
+}
+
+func (s *stubWSPlugin) OnWSEvent(ev *pluginv1.WSEvent) error {
+	s.events = append(s.events, ev)
+	return s.err
+}
+
+type stubHostTransport struct {
+	sent []*pluginv1.PluginEnvelope
+}
+
+func (t *stubHostTransport) Call(req *pluginv1.PluginEnvelope) (*pluginv1.HostCallResponse, error) {
+	t.sent = append(t.sent, req)
+	return &pluginv1.HostCallResponse{Ok: true}, nil
+}
+
+func TestDispatchOnWSEventAndHostWSHelpers(t *testing.T) {
+	respPlain := dispatchEnvelope(stubPlainPlugin{}, nil, &pluginv1.HostEnvelope{
+		RequestId: 20,
+		Payload: &pluginv1.HostEnvelope_OnWsEvent{
+			OnWsEvent: &pluginv1.OnWSEventRequest{
+				Event: &pluginv1.WSEvent{ConnId: "main", Kind: pluginv1.WSEventKind_WS_EVENT_KIND_OPEN},
+			},
+		},
+	})
+	require.False(t, respPlain.GetAck().GetOk())
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_UNSUPPORTED_CAPABILITY, respPlain.GetAck().GetError().GetCode())
+
+	wsPlug := &stubWSPlugin{}
+	respOpen := dispatchEnvelope(wsPlug, nil, &pluginv1.HostEnvelope{
+		RequestId: 21,
+		Payload: &pluginv1.HostEnvelope_OnWsEvent{
+			OnWsEvent: &pluginv1.OnWSEventRequest{
+				Event: &pluginv1.WSEvent{
+					ConnId: "goxlr",
+					Kind:   pluginv1.WSEventKind_WS_EVENT_KIND_MESSAGE,
+					Text:   `{"Ok":true}`,
+				},
+			},
+		},
+	})
+	require.True(t, respOpen.GetAck().GetOk())
+	require.Len(t, wsPlug.events, 1)
+	require.Equal(t, "goxlr", wsPlug.events[0].GetConnId())
+	require.Equal(t, `{"Ok":true}`, wsPlug.events[0].GetText())
+
+	wsPlug.err = &APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INTERNAL, Message: "ws fail"}
+	respErr := dispatchEnvelope(wsPlug, nil, &pluginv1.HostEnvelope{
+		RequestId: 22,
+		Payload: &pluginv1.HostEnvelope_OnWsEvent{
+			OnWsEvent: &pluginv1.OnWSEventRequest{
+				Event: &pluginv1.WSEvent{ConnId: "goxlr", Kind: pluginv1.WSEventKind_WS_EVENT_KIND_ERROR, Error: "boom"},
+			},
+		},
+	})
+	require.False(t, respErr.GetAck().GetOk())
+	require.Equal(t, "ws fail", respErr.GetAck().GetError().GetMessage())
+
+	tr := &stubHostTransport{}
+	h := newHost(tr)
+	require.NoError(t, h.WSConnect("goxlr", "ws://127.0.0.1:14564/api/websocket", map[string]string{"X-Test": "1"}, "json"))
+	require.NoError(t, h.WSSendText("goxlr", "GetStatus"))
+	require.NoError(t, h.WSSendBinary("goxlr", []byte{1, 2, 3}))
+	require.NoError(t, h.WSClose("goxlr", 1000, "done"))
+
+	require.Len(t, tr.sent, 4)
+	require.Equal(t, "ws://127.0.0.1:14564/api/websocket", tr.sent[0].GetWsConnect().GetUrl())
+	require.Equal(t, []string{"json"}, tr.sent[0].GetWsConnect().GetSubprotocols())
+	require.Equal(t, "GetStatus", tr.sent[1].GetWsSend().GetText())
+	require.False(t, tr.sent[1].GetWsSend().GetIsBinary())
+	require.Equal(t, []byte{1, 2, 3}, tr.sent[2].GetWsSend().GetBinary())
+	require.True(t, tr.sent[2].GetWsSend().GetIsBinary())
+	require.Equal(t, int32(1000), tr.sent[3].GetWsClose().GetCode())
+}
+

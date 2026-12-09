@@ -85,6 +85,10 @@ func ParseBackupArchiveBytes(data []byte) (*BackupArchive, error) {
 				}
 			case "towncrier.log":
 				arch.HasLogFile = true
+			default:
+				if strings.HasPrefix(strings.ToLower(filepath.ToSlash(zf.Name)), "logs/") {
+					arch.HasLogFile = true
+				}
 			}
 		}
 
@@ -321,7 +325,7 @@ func (d *BackupImportDialog) buildUI() {
 		_, err := d.TriggerImport()
 		if err != nil {
 			if d.onStatus != nil {
-				d.onStatus("⚠️ Backup import failed: " + err.Error())
+				d.onStatus("Warning: Backup import failed: " + err.Error())
 			}
 			if d.window != nil {
 				dialog.ShowError(err, d.window)
@@ -462,12 +466,12 @@ func (d *BackupImportDialog) TriggerImport() (*config.Config, error) {
 	if d.onStatus != nil {
 		switch {
 		case importCfg && restoreDB:
-			d.onStatus(fmt.Sprintf("✓ Backup imported (%d chatter profiles, %d blocked words, %d custom bots + Event Log database restored).",
+			d.onStatus(fmt.Sprintf("Backup imported (%d chatter profiles, %d blocked words, %d custom bots + Event Log database restored).",
 				len(newCfg.Viewers), len(newCfg.Safety.BlockedWords), len(newCfg.Bots.CustomBots)))
 		case restoreDB:
-			d.onStatus("✓ Event Log database restored from backup.")
+			d.onStatus("Event Log database restored from backup.")
 		default:
-			d.onStatus(fmt.Sprintf("✓ Configuration backup imported (%d chatter profiles, %d blocked words, %d custom bots).",
+			d.onStatus(fmt.Sprintf("Configuration backup imported (%d chatter profiles, %d blocked words, %d custom bots).",
 				len(newCfg.Viewers), len(newCfg.Safety.BlockedWords), len(newCfg.Bots.CustomBots)))
 		}
 	}
@@ -497,7 +501,7 @@ func ShowBackupImportFilePicker(
 	openDlg := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
 		if err != nil {
 			if onStatus != nil {
-				onStatus("⚠️ Failed to open backup file: " + err.Error())
+				onStatus("Warning: Failed to open backup file: " + err.Error())
 			}
 			return
 		}
@@ -510,7 +514,7 @@ func ShowBackupImportFilePicker(
 		arch, parseErr := ReadBackupArchiveFile(srcPath)
 		if parseErr != nil {
 			if onStatus != nil {
-				onStatus("⚠️ Invalid backup file: " + parseErr.Error())
+				onStatus("Warning: Invalid backup file: " + parseErr.Error())
 			}
 			dialog.ShowError(parseErr, win)
 			return
@@ -562,7 +566,7 @@ func ShowSchemaSnapshotsDialog(
 				restoredCfg, err := config.RestoreConfigBackup(bInfo.Path, configPath)
 				if err != nil {
 					if onStatus != nil {
-						onStatus("⚠️ Failed to restore config snapshot: " + err.Error())
+						onStatus("Warning: Failed to restore config snapshot: " + err.Error())
 					}
 					dialog.ShowError(err, win)
 					return
@@ -572,7 +576,7 @@ func ShowSchemaSnapshotsDialog(
 					onApply(restoredCfg, false)
 				}
 				if onStatus != nil {
-					onStatus(fmt.Sprintf("✓ Restored configuration snapshot from Schema v%d (%s).", bInfo.SchemaVersion, filepath.Base(bInfo.Path)))
+					onStatus(fmt.Sprintf("Restored configuration snapshot from Schema v%d (%s).", bInfo.SchemaVersion, filepath.Base(bInfo.Path)))
 				}
 				if modal != nil {
 					modal.Hide()
@@ -598,7 +602,7 @@ func ShowSchemaSnapshotsDialog(
 				}
 				if err := elog.RestoreBackup(bInfo.Path); err != nil {
 					if onStatus != nil {
-						onStatus("⚠️ Failed to restore database snapshot: " + err.Error())
+						onStatus("Warning: Failed to restore database snapshot: " + err.Error())
 					}
 					dialog.ShowError(err, win)
 					return
@@ -607,7 +611,7 @@ func ShowSchemaSnapshotsDialog(
 					onApply(session.Config(), true)
 				}
 				if onStatus != nil {
-					onStatus(fmt.Sprintf("✓ Restored Event Log database snapshot from Schema v%d (%s).", bInfo.SchemaVersion, filepath.Base(bInfo.Path)))
+					onStatus(fmt.Sprintf("Restored Event Log database snapshot from Schema v%d (%s).", bInfo.SchemaVersion, filepath.Base(bInfo.Path)))
 				}
 				if modal != nil {
 					modal.Hide()
@@ -769,7 +773,7 @@ func CheckAndOfferSchemaDowngradeRestore(
 				c, err := config.RestoreConfigBackup(cfgCandidate.Path, configPath)
 				if err != nil {
 					if onStatus != nil {
-						onStatus("⚠️ Failed to restore config backup: " + err.Error())
+						onStatus("Warning: Failed to restore config backup: " + err.Error())
 					}
 					dialog.ShowError(err, win)
 					return
@@ -782,7 +786,7 @@ func CheckAndOfferSchemaDowngradeRestore(
 				if elog := session.EventLogger(); elog != nil {
 					if err := elog.RestoreBackup(dbCandidate.Path); err != nil {
 						if onStatus != nil {
-							onStatus("⚠️ Failed to restore database backup: " + err.Error())
+							onStatus("Warning: Failed to restore database backup: " + err.Error())
 						}
 						dialog.ShowError(err, win)
 						return
@@ -798,7 +802,7 @@ func CheckAndOfferSchemaDowngradeRestore(
 				onApply(restoredCfg, dbRestored)
 			}
 			if onStatus != nil {
-				onStatus("✓ Restored compatible pre-upgrade schema backup(s).")
+				onStatus("Restored compatible pre-upgrade schema backup(s).")
 			}
 			if modal != nil {
 				modal.Hide()
@@ -854,10 +858,10 @@ func WriteSupportBackupZip(w io.Writer, session *app.Session, opts SupportBackup
 	var included []string
 	var warnings []string
 
-	addBytesToZip := func(name string, data []byte) error {
+	addBytesWithMethodToZip := func(name string, data []byte, method uint16) error {
 		hdr := &zip.FileHeader{
 			Name:     name,
-			Method:   zip.Deflate,
+			Method:   method,
 			Modified: time.Now().UTC(),
 		}
 		fw, err := zw.CreateHeader(hdr)
@@ -866,6 +870,9 @@ func WriteSupportBackupZip(w io.Writer, session *app.Session, opts SupportBackup
 		}
 		_, err = fw.Write(data)
 		return err
+	}
+	addBytesToZip := func(name string, data []byte) error {
+		return addBytesWithMethodToZip(name, data, zip.Deflate)
 	}
 
 	// 1. Optional Notes
@@ -897,9 +904,10 @@ func WriteSupportBackupZip(w io.Writer, session *app.Session, opts SupportBackup
 		included = append(included, "config-backup.json")
 	}
 
-	// 3. Application Log (towncrier.log — optional)
+	// 3. Application Log (towncrier.log + rotated archives — optional)
 	if opts.IncludeLogs {
 		logging.Sync()
+		logging.Wait()
 		logPath := strings.TrimSpace(opts.LogFilePath)
 		if logPath == "" {
 			logPath = logging.LogPath()
@@ -913,6 +921,23 @@ func WriteSupportBackupZip(w io.Writer, session *app.Session, opts SupportBackup
 				return nil, fmt.Errorf("archive towncrier.log: %w", err)
 			}
 			included = append(included, "towncrier.log")
+		}
+		for _, backupPath := range logging.BackupLogFiles(logPath) {
+			bBytes, bErr := os.ReadFile(backupPath)
+			if bErr != nil {
+				warnings = append(warnings, fmt.Sprintf("Archived log file unreadable (%s): %v", filepath.Base(backupPath), bErr))
+				continue
+			}
+			method := zip.Deflate
+			if strings.EqualFold(filepath.Ext(backupPath), ".zip") {
+				method = zip.Store
+			}
+			entryName := "logs/" + filepath.Base(backupPath)
+			if err := addBytesWithMethodToZip(entryName, bBytes, method); err != nil {
+				_ = zw.Close()
+				return nil, fmt.Errorf("archive %s: %w", entryName, err)
+			}
+			included = append(included, entryName)
 		}
 	}
 
@@ -1025,11 +1050,25 @@ func (d *SupportBackupDialog) buildUI() {
 	d.IncludeDBCheck.SetChecked(true)
 
 	logPath := logging.LogPath()
-	logSizeText := ""
+	var totalLogBytes int64
 	if fi, err := os.Stat(logPath); err == nil && fi.Size() > 0 {
-		logSizeText = fmt.Sprintf(" (~%d KB)", max(fi.Size()/1024, 1))
+		totalLogBytes += fi.Size()
 	}
-	d.IncludeLogsCheck = widget.NewCheck(fmt.Sprintf("Application Log (towncrier.log%s — optional, for troubleshooting)", logSizeText), nil)
+	backupLogs := logging.BackupLogFiles(logPath)
+	for _, bp := range backupLogs {
+		if fi, err := os.Stat(bp); err == nil && fi.Size() > 0 {
+			totalLogBytes += fi.Size()
+		}
+	}
+	logSizeText := ""
+	if totalLogBytes > 0 {
+		logSizeText = fmt.Sprintf(" (~%d KB)", max(totalLogBytes/1024, 1))
+	}
+	logLabel := fmt.Sprintf("Application Log (towncrier.log%s — optional, for troubleshooting)", logSizeText)
+	if len(backupLogs) > 0 {
+		logLabel = fmt.Sprintf("Application Log (towncrier.log + %d archived%s — optional, for troubleshooting)", len(backupLogs), logSizeText)
+	}
+	d.IncludeLogsCheck = widget.NewCheck(logLabel, nil)
 	d.IncludeLogsCheck.SetChecked(false)
 
 	d.NotesEntry = widget.NewMultiLineEntry()
@@ -1046,7 +1085,7 @@ func (d *SupportBackupDialog) buildUI() {
 		opts := d.Options()
 		if !opts.IncludeConfig && !opts.IncludeLogs && !opts.IncludeDatabase && strings.TrimSpace(opts.UserNotes) == "" {
 			if d.onStatus != nil {
-				d.onStatus("⚠️ Please select at least one item to include in the backup.")
+				d.onStatus("Warning: Please select at least one item to include in the backup.")
 			}
 			return
 		}
@@ -1060,7 +1099,7 @@ func (d *SupportBackupDialog) buildUI() {
 		saveDlg := dialog.NewFileSave(func(writer fyne.URIWriteCloser, err error) {
 			if err != nil {
 				if d.onStatus != nil {
-					d.onStatus("⚠️ Backup export failed: " + err.Error())
+					d.onStatus("Warning: Backup export failed: " + err.Error())
 				}
 				return
 			}
@@ -1072,14 +1111,14 @@ func (d *SupportBackupDialog) buildUI() {
 			files, zipErr := WriteSupportBackupZip(writer, d.session, opts)
 			if zipErr != nil {
 				if d.onStatus != nil {
-					d.onStatus("⚠️ Failed to create backup archive: " + zipErr.Error())
+					d.onStatus("Warning: Failed to create backup archive: " + zipErr.Error())
 				}
 				dialog.ShowError(zipErr, d.window)
 				return
 			}
 			savedPath := writer.URI().Path()
 			if d.onStatus != nil {
-				d.onStatus(fmt.Sprintf("✓ Backup exported to %s (%d files archived).", savedPath, len(files)))
+				d.onStatus(fmt.Sprintf("Backup exported to %s (%d files archived).", savedPath, len(files)))
 			}
 		}, d.window)
 

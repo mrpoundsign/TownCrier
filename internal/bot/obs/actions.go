@@ -76,12 +76,18 @@ type clientState struct {
 	transitions          []string
 	sceneItems           map[string][]SceneItemInfo
 	zoomBaselines        map[string]SceneItemTransform
+	inputMuted           map[string]bool
+	streamActive         bool
+	streamKnown          bool
+	recordActive         bool
+	recordKnown          bool
 }
 
 func newClientState() clientState {
 	return clientState{
 		sceneItems:    make(map[string][]SceneItemInfo),
 		zoomBaselines: make(map[string]SceneItemTransform),
+		inputMuted:    make(map[string]bool),
 	}
 }
 
@@ -92,8 +98,60 @@ func (c *Client) hydrateDiscovery() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, _ = c.ListScenes(ctx, true)
-	_, _ = c.ListInputs(ctx, true)
+	inputs, err := c.ListInputs(ctx, true)
+	if err == nil {
+		for _, inp := range inputs {
+			if ctx.Err() != nil || !c.IsConnected() {
+				break
+			}
+			_, _ = c.GetInputMute(ctx, inp.Name)
+		}
+	}
 	_, _ = c.ListTransitions(ctx, true)
+	if active, sErr := c.Call(ctx, "GetStreamStatus", nil); sErr == nil {
+		c.setCachedStreamActiveIfUnknown(boolMapVal(active, "outputActive", false))
+	}
+	if active, rErr := c.Call(ctx, "GetRecordStatus", nil); rErr == nil {
+		c.setCachedRecordActiveIfUnknown(boolMapVal(active, "outputActive", false))
+	}
+	if c.IsConnected() && c.onEvent != nil {
+		cb := c.onEvent
+		cb(Event{
+			Type: "Connected",
+			Data: map[string]any{"address": c.Status().Address},
+		})
+	}
+}
+
+func (c *Client) setCachedInputMute(inputName string, muted bool) {
+	input := strings.TrimSpace(inputName)
+	if input == "" {
+		return
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.state.inputMuted == nil {
+		c.state.inputMuted = make(map[string]bool)
+	}
+	for k := range c.state.inputMuted {
+		if strings.EqualFold(k, input) {
+			c.state.inputMuted[k] = muted
+			return
+		}
+	}
+	c.state.inputMuted[input] = muted
+}
+
+func (c *Client) deleteCachedInputMuteLocked(inputName string) {
+	input := strings.TrimSpace(inputName)
+	if input == "" || len(c.state.inputMuted) == 0 {
+		return
+	}
+	for k := range c.state.inputMuted {
+		if strings.EqualFold(k, input) {
+			delete(c.state.inputMuted, k)
+		}
+	}
 }
 
 func (c *Client) applyEventState(ev Event) {
@@ -121,8 +179,48 @@ func (c *Client) applyEventState(ev Event) {
 		if scene := strings.TrimSpace(stringMapVal(ev.Data, "sceneName")); scene != "" {
 			delete(c.state.sceneItems, scene)
 		}
-	case "InputCreated", "InputRemoved", "InputNameChanged":
+	case "InputMuteStateChanged":
+		if input := strings.TrimSpace(stringMapVal(ev.Data, "inputName")); input != "" {
+			if c.state.inputMuted == nil {
+				c.state.inputMuted = make(map[string]bool)
+			}
+			muted := boolMapVal(ev.Data, "inputMuted", false)
+			updated := false
+			for k := range c.state.inputMuted {
+				if strings.EqualFold(k, input) {
+					c.state.inputMuted[k] = muted
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				c.state.inputMuted[input] = muted
+			}
+		}
+	case "InputCreated":
 		c.state.inputs = nil
+	case "InputRemoved":
+		c.state.inputs = nil
+		c.deleteCachedInputMuteLocked(stringMapVal(ev.Data, "inputName"))
+	case "InputNameChanged":
+		c.state.inputs = nil
+		oldName := strings.TrimSpace(stringMapVal(ev.Data, "oldInputName"))
+		newName := strings.TrimSpace(stringMapVal(ev.Data, "inputName"))
+		if oldName != "" && newName != "" {
+			for k, muted := range c.state.inputMuted {
+				if strings.EqualFold(k, oldName) {
+					delete(c.state.inputMuted, k)
+					c.state.inputMuted[newName] = muted
+					break
+				}
+			}
+		}
+	case "StreamStateChanged":
+		c.state.streamActive = boolMapVal(ev.Data, "outputActive", false)
+		c.state.streamKnown = true
+	case "RecordStateChanged":
+		c.state.recordActive = boolMapVal(ev.Data, "outputActive", false)
+		c.state.recordKnown = true
 	}
 }
 
@@ -721,6 +819,35 @@ func (c *Client) ResetSceneItemTransform(ctx context.Context, sceneName, sourceN
 	return err
 }
 
+// ResolveInputMute returns the cached mute state for inputName, or queries OBS if connected and uncached.
+func (c *Client) ResolveInputMute(ctx context.Context, inputName string) (muted bool, ok bool) {
+	input := strings.TrimSpace(inputName)
+	if input == "" {
+		return false, false
+	}
+	c.stateMu.RLock()
+	if val, exists := c.state.inputMuted[input]; exists {
+		c.stateMu.RUnlock()
+		return val, true
+	}
+	for k, val := range c.state.inputMuted {
+		if strings.EqualFold(k, input) {
+			c.stateMu.RUnlock()
+			return val, true
+		}
+	}
+	c.stateMu.RUnlock()
+
+	if !c.IsConnected() {
+		return false, false
+	}
+	val, err := c.GetInputMute(ctx, input)
+	if err != nil {
+		return false, false
+	}
+	return val, true
+}
+
 // GetInputMute queries the current mute state of an OBS audio input source.
 func (c *Client) GetInputMute(ctx context.Context, inputName string) (bool, error) {
 	input := strings.TrimSpace(inputName)
@@ -731,15 +858,24 @@ func (c *Client) GetInputMute(ctx context.Context, inputName string) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	return boolMapVal(resp, "inputMuted", false), nil
+	muted := boolMapVal(resp, "inputMuted", false)
+	c.setCachedInputMute(input, muted)
+	return muted, nil
 }
 
 // SetInputMute sets mute state on an OBS audio input source.
 func (c *Client) SetInputMute(ctx context.Context, inputName string, muted bool) error {
+	input := strings.TrimSpace(inputName)
+	if input == "" {
+		return errors.New("inputName is required")
+	}
 	_, err := c.Call(ctx, "SetInputMute", map[string]any{
-		"inputName":  inputName,
+		"inputName":  input,
 		"inputMuted": muted,
 	})
+	if err == nil {
+		c.setCachedInputMute(input, muted)
+	}
 	return err
 }
 
@@ -755,7 +891,12 @@ func (c *Client) SetInputMuteMode(ctx context.Context, inputName, mode string) e
 	case "unmute", "false":
 		return c.SetInputMute(ctx, input, false)
 	default:
-		_, err := c.Call(ctx, "ToggleInputMute", map[string]any{"inputName": input})
+		resp, err := c.Call(ctx, "ToggleInputMute", map[string]any{"inputName": input})
+		if err == nil {
+			if m, hasMuted := resp["inputMuted"].(bool); hasMuted {
+				c.setCachedInputMute(input, m)
+			}
+		}
 		return err
 	}
 }
@@ -882,16 +1023,140 @@ func (c *Client) CustomRequest(ctx context.Context, requestType, requestDataJSON
 	return c.Call(ctx, reqType, reqData)
 }
 
+func (c *Client) setCachedStreamActive(active bool) {
+	c.stateMu.Lock()
+	c.state.streamActive = active
+	c.state.streamKnown = true
+	c.stateMu.Unlock()
+}
+
+func (c *Client) setCachedStreamActiveIfUnknown(active bool) {
+	c.stateMu.Lock()
+	if !c.state.streamKnown {
+		c.state.streamActive = active
+		c.state.streamKnown = true
+	}
+	c.stateMu.Unlock()
+}
+
+func (c *Client) setCachedRecordActive(active bool) {
+	c.stateMu.Lock()
+	c.state.recordActive = active
+	c.state.recordKnown = true
+	c.stateMu.Unlock()
+}
+
+func (c *Client) setCachedRecordActiveIfUnknown(active bool) {
+	c.stateMu.Lock()
+	if !c.state.recordKnown {
+		c.state.recordActive = active
+		c.state.recordKnown = true
+	}
+	c.stateMu.Unlock()
+}
+
+// GetStreamStatus queries whether OBS Studio is currently streaming and updates the cache.
+func (c *Client) GetStreamStatus(ctx context.Context) (bool, error) {
+	resp, err := c.Call(ctx, "GetStreamStatus", nil)
+	if err != nil {
+		return false, err
+	}
+	active := boolMapVal(resp, "outputActive", false)
+	c.setCachedStreamActive(active)
+	return active, nil
+}
+
+// GetRecordStatus queries whether OBS Studio is currently recording and updates the cache.
+func (c *Client) GetRecordStatus(ctx context.Context) (bool, error) {
+	resp, err := c.Call(ctx, "GetRecordStatus", nil)
+	if err != nil {
+		return false, err
+	}
+	active := boolMapVal(resp, "outputActive", false)
+	c.setCachedRecordActive(active)
+	return active, nil
+}
+
+// ResolveStreamActive returns the cached OBS streaming state, or queries OBS if connected and uncached.
+func (c *Client) ResolveStreamActive(ctx context.Context) bool {
+	if !c.IsConnected() {
+		return false
+	}
+	c.stateMu.RLock()
+	if c.state.streamKnown {
+		active := c.state.streamActive
+		c.stateMu.RUnlock()
+		return active
+	}
+	c.stateMu.RUnlock()
+
+	active, err := c.GetStreamStatus(ctx)
+	if err != nil {
+		return false
+	}
+	return active
+}
+
+// ResolveRecordActive returns the cached OBS recording state, or queries OBS if connected and uncached.
+func (c *Client) ResolveRecordActive(ctx context.Context) bool {
+	if !c.IsConnected() {
+		return false
+	}
+	c.stateMu.RLock()
+	if c.state.recordKnown {
+		active := c.state.recordActive
+		c.stateMu.RUnlock()
+		return active
+	}
+	c.stateMu.RUnlock()
+
+	active, err := c.GetRecordStatus(ctx)
+	if err != nil {
+		return false
+	}
+	return active
+}
+
 // ToggleRecord toggles OBS recording output.
 func (c *Client) ToggleRecord(ctx context.Context) error {
-	_, err := c.Call(ctx, "ToggleRecord", nil)
-	return err
+	resp, err := c.Call(ctx, "ToggleRecord", nil)
+	if err != nil {
+		return err
+	}
+	if active, ok := resp["outputActive"].(bool); ok {
+		c.setCachedRecordActive(active)
+	}
+	return nil
 }
 
 // ToggleStream toggles OBS streaming output.
 func (c *Client) ToggleStream(ctx context.Context) error {
-	_, err := c.Call(ctx, "ToggleStream", nil)
-	return err
+	resp, err := c.Call(ctx, "ToggleStream", nil)
+	if err != nil {
+		return err
+	}
+	if active, ok := resp["outputActive"].(bool); ok {
+		c.setCachedStreamActive(active)
+	}
+	return nil
+}
+
+// StartStream starts OBS streaming output.
+func (c *Client) StartStream(ctx context.Context) error {
+	if _, err := c.Call(ctx, "StartStream", nil); err != nil {
+		return err
+	}
+	c.setCachedStreamActive(true)
+	return nil
+}
+
+// StopStream stops OBS streaming output.
+func (c *Client) StopStream(ctx context.Context) error {
+	if _, err := c.Call(ctx, "StopStream", nil); err != nil {
+		return err
+	}
+	c.setCachedStreamActive(false)
+	return nil
 }
 
 // SaveReplayBuffer saves the active OBS replay buffer.

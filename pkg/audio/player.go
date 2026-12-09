@@ -60,6 +60,7 @@ type DevicePlayer struct {
 	device       *malgo.Device
 	sampleRate   uint32
 	targetDevHex string
+	strictDevice bool
 
 	mu                 sync.Mutex
 	buffer             []float32
@@ -110,6 +111,16 @@ func (p *DevicePlayer) handleUnexpectedStop() {
 
 // NewDevicePlayer creates an audio player targeting the specified device ID (empty for system default).
 func NewDevicePlayer(targetDeviceIDHex string, defaultSampleRate int) (*DevicePlayer, error) {
+	return newDevicePlayer(targetDeviceIDHex, defaultSampleRate, false)
+}
+
+// NewStrictDevicePlayer creates an audio player targeting the specified device ID without
+// falling back to the system default device if the requested target device is unavailable.
+func NewStrictDevicePlayer(targetDeviceIDHex string, defaultSampleRate int) (*DevicePlayer, error) {
+	return newDevicePlayer(targetDeviceIDHex, defaultSampleRate, true)
+}
+
+func newDevicePlayer(targetDeviceIDHex string, defaultSampleRate int, strictDevice bool) (*DevicePlayer, error) {
 	if testing.Testing() {
 		return nil, errors.New("hardware audio playback is disabled during unit tests")
 	}
@@ -126,6 +137,7 @@ func NewDevicePlayer(targetDeviceIDHex string, defaultSampleRate int) (*DevicePl
 		ctx:          ctx,
 		sampleRate:   uint32(defaultSampleRate),
 		targetDevHex: targetDeviceIDHex,
+		strictDevice: strictDevice,
 	}
 	p.SetVolume(1.0)
 
@@ -159,6 +171,9 @@ func (p *DevicePlayer) initDevice(deviceIDHex string, isFallback bool) error {
 			}
 		}
 		if !matched {
+			if p.strictDevice {
+				return fmt.Errorf("audio playback device %q not found", deviceIDHex)
+			}
 			p.notifyFallback("Requested audio device not found; fell back to default device")
 		}
 	}
@@ -170,7 +185,7 @@ func (p *DevicePlayer) initDevice(deviceIDHex string, isFallback bool) error {
 
 	device, err := malgo.InitDevice(p.ctx.Context, deviceConfig, callbacks)
 	if err != nil {
-		if !isFallback {
+		if !isFallback && !p.strictDevice {
 			// Fallback to default device (D31)
 			if fbErr := p.initDevice("", true); fbErr == nil {
 				p.notifyFallback("Failed to open requested audio device; fell back to default device")
@@ -182,7 +197,7 @@ func (p *DevicePlayer) initDevice(deviceIDHex string, isFallback bool) error {
 
 	if err := device.Start(); err != nil {
 		device.Uninit()
-		if !isFallback {
+		if !isFallback && !p.strictDevice {
 			if fbErr := p.initDevice("", true); fbErr == nil {
 				p.notifyFallback("Failed to start requested audio device; fell back to default device")
 				return nil
@@ -619,6 +634,12 @@ func (p *DevicePlayer) IsPlaying() bool {
 // NewPlayer creates an audio player targeting the specified device ID with default 24000Hz Kokoro sample rate.
 func NewPlayer(targetDeviceIDHex string) (*DevicePlayer, error) {
 	return NewDevicePlayer(targetDeviceIDHex, 24000)
+}
+
+// NewStrictPlayer creates a secondary-output audio player targeting the specified device ID
+// at 24000 Hz without falling back to the Windows default playback device on failure.
+func NewStrictPlayer(targetDeviceIDHex string) (*DevicePlayer, error) {
+	return NewStrictDevicePlayer(targetDeviceIDHex, 24000)
 }
 
 // SwitchDevice re-initializes playback on a new device ID.

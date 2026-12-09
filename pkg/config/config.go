@@ -43,6 +43,7 @@ type Config struct {
 	Bots                BotConfig                 `json:"bots"`
 	Logging             LoggingConfig             `json:"logging"`
 	WebSocket           WebSocketConfig           `json:"websocket"`
+	Remote              RemoteConfig              `json:"remote"`
 	Translation         TranslationConfig         `json:"translation"`
 	VoiceDetection      VoiceDetectionConfig      `json:"voice_detection,omitzero"`
 	VoiceSubtitles      VoiceSubtitlesConfig      `json:"voice_subtitles"`
@@ -59,6 +60,7 @@ const (
 	TranslationProviderDeepL          = "deepl"
 	TranslationProviderLibreTranslate = "libretranslate"
 	TranslationProviderOllama         = "ollama"
+	TranslationProviderRemote         = "remote"
 
 	TranslationRoutingPriority   = "priority"
 	TranslationRoutingRoundRobin = "round_robin"
@@ -77,6 +79,188 @@ var AllTranslationProviders = []string{
 	TranslationProviderDeepL,
 	TranslationProviderLibreTranslate,
 	TranslationProviderOllama,
+}
+
+// RemoteConfig configures optional offloading of TTS, STT, and Translation to a remote
+// TownCrier worker (LAN GPU server or cloud endpoint) with optional local fallback when offline.
+type RemoteConfig struct {
+	Enabled          bool     `json:"enabled"`
+	EndpointURL      string   `json:"endpoint_url,omitempty"`
+	AuthToken        string   `json:"auth_token,omitempty"`
+	OffloadTTS       bool     `json:"offload_tts"`
+	TTSModels        []string `json:"tts_models,omitempty"`
+	OffloadSTT       bool     `json:"offload_stt"`
+	OffloadTranslate bool   `json:"offload_translate"`
+	FallbackToLocal  bool   `json:"fallback_to_local"`
+	// Legacy field ignored by remote workers; kept for config JSON backward-compatibility.
+	TranslateModel   string `json:"translate_model,omitempty"`
+}
+
+// DefaultRemoteTTSModels lists the TTS model families offloaded to remote workers by default (GPU-accelerated Kokoro).
+var DefaultRemoteTTSModels = []string{"kokoro"}
+
+// AllRemoteTTSModels is the ordered list of canonical TTS model families configurable for remote offload.
+var AllRemoteTTSModels = []string{"kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper"}
+
+// NormalizeRemoteTTSModels lowercases, canonicalizes (kokoro_intl -> kokoro), validates, and deduplicates
+// a slice of TTS model family IDs configured for remote offload.
+func NormalizeRemoteTTSModels(models []string) []string {
+	if len(models) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(models))
+	seen := make(map[string]struct{}, len(models))
+	for _, raw := range models {
+		fam := strings.ToLower(strings.TrimSpace(raw))
+		if fam == "kokoro_intl" {
+			fam = "kokoro"
+		}
+		if !slices.Contains(AllRemoteTTSModels, fam) {
+			continue
+		}
+		if _, dup := seen[fam]; dup {
+			continue
+		}
+		seen[fam] = struct{}{}
+		out = append(out, fam)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// DefaultRemoteConfig returns the default RemoteConfig with GPU Kokoro TTS, STT, Translate offload, and offline local fallback ready.
+func DefaultRemoteConfig() RemoteConfig {
+	return RemoteConfig{
+		Enabled:          false,
+		OffloadTTS:       true,
+		TTSModels:        slices.Clone(DefaultRemoteTTSModels),
+		OffloadSTT:       true,
+		OffloadTranslate: true,
+		FallbackToLocal:  true,
+		TranslateModel:   DefaultOllamaModel,
+	}
+}
+
+// NormalizeRemoteConfig normalizes RemoteConfig fields and applies defaults for legacy zero-value configs.
+func NormalizeRemoteConfig(r *RemoteConfig) {
+	if r == nil {
+		return
+	}
+	r.EndpointURL = strings.TrimSpace(r.EndpointURL)
+	r.AuthToken = strings.TrimSpace(r.AuthToken)
+	r.TranslateModel = strings.TrimSpace(r.TranslateModel)
+	if !r.Enabled && r.EndpointURL == "" && r.AuthToken == "" &&
+		!r.OffloadTTS && len(r.TTSModels) == 0 && !r.OffloadSTT && !r.OffloadTranslate && !r.FallbackToLocal &&
+		r.TranslateModel == "" {
+		*r = DefaultRemoteConfig()
+		return
+	}
+	r.TTSModels = NormalizeRemoteTTSModels(r.TTSModels)
+	if r.OffloadTTS && len(r.TTSModels) == 0 {
+		r.TTSModels = slices.Clone(DefaultRemoteTTSModels)
+	}
+	if r.TranslateModel == "" {
+		r.TranslateModel = DefaultOllamaModel
+	}
+}
+
+// EffectiveTTSModels returns the normalized list of TTS model families selected for remote offload.
+func (r RemoteConfig) EffectiveTTSModels() []string {
+	norm := NormalizeRemoteTTSModels(r.TTSModels)
+	if len(norm) == 0 && r.OffloadTTS {
+		return slices.Clone(DefaultRemoteTTSModels)
+	}
+	return norm
+}
+
+// EffectiveRemoteEnabled reports whether remote processing is enabled with a non-empty endpoint URL.
+func (c *Config) EffectiveRemoteEnabled() bool {
+	return c != nil && c.Remote.Enabled && strings.TrimSpace(c.Remote.EndpointURL) != ""
+}
+
+// EffectiveRemoteTTSEnabled reports whether TTS requests should route to the remote server.
+func (c *Config) EffectiveRemoteTTSEnabled() bool {
+	return c.EffectiveRemoteEnabled() && c.Remote.OffloadTTS
+}
+
+// IsTTSModelOffloaded reports whether the given TTS model family should run on the remote worker.
+func (c *Config) IsTTSModelOffloaded(family string) bool {
+	if !c.EffectiveRemoteTTSEnabled() {
+		return false
+	}
+	fam := strings.ToLower(strings.TrimSpace(family))
+	if fam == "kokoro_intl" {
+		fam = "kokoro"
+	}
+	return slices.Contains(c.Remote.EffectiveTTSModels(), fam)
+}
+
+// EffectiveRemoteTTSModels returns the deduplicated canonical families from required that are offloaded to LAN.
+func (c *Config) EffectiveRemoteTTSModels(required []string) []string {
+	if !c.EffectiveRemoteTTSEnabled() {
+		return nil
+	}
+	allowed := c.Remote.EffectiveTTSModels()
+	if len(allowed) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(required))
+	seen := make(map[string]struct{}, len(required))
+	for _, raw := range required {
+		fam := strings.ToLower(strings.TrimSpace(raw))
+		if fam == "kokoro_intl" {
+			fam = "kokoro"
+		}
+		if fam == "" || !slices.Contains(allowed, fam) {
+			continue
+		}
+		if _, dup := seen[fam]; dup {
+			continue
+		}
+		seen[fam] = struct{}{}
+		out = append(out, fam)
+	}
+	return out
+}
+
+// EffectiveLocalTTSModels returns the deduplicated canonical families from required that should run locally.
+func (c *Config) EffectiveLocalTTSModels(required []string) []string {
+	remoteSet := make(map[string]struct{})
+	for _, fam := range c.EffectiveRemoteTTSModels(required) {
+		remoteSet[fam] = struct{}{}
+	}
+	out := make([]string, 0, len(required))
+	seen := make(map[string]struct{}, len(required))
+	for _, raw := range required {
+		fam := strings.ToLower(strings.TrimSpace(raw))
+		if fam == "kokoro_intl" {
+			fam = "kokoro"
+		}
+		if fam == "" {
+			continue
+		}
+		if _, isRemote := remoteSet[fam]; isRemote {
+			continue
+		}
+		if _, dup := seen[fam]; dup {
+			continue
+		}
+		seen[fam] = struct{}{}
+		out = append(out, fam)
+	}
+	return out
+}
+
+// EffectiveRemoteSTTEnabled reports whether Speech-to-Text requests should route to the remote server.
+func (c *Config) EffectiveRemoteSTTEnabled() bool {
+	return c.EffectiveRemoteEnabled() && c.Remote.OffloadSTT
+}
+
+// EffectiveRemoteTranslateEnabled reports whether Translation requests should route to the remote server.
+func (c *Config) EffectiveRemoteTranslateEnabled() bool {
+	return c.EffectiveRemoteEnabled() && c.Remote.OffloadTranslate
 }
 
 // TranslationProviderEntry configures a single translation provider node in the fallback/load-balancing chain.
@@ -286,6 +470,8 @@ func NormalizeTranslationProvider(p string) string {
 		return TranslationProviderLibreTranslate
 	case TranslationProviderOllama, "llm", "openai":
 		return TranslationProviderOllama
+	case TranslationProviderRemote:
+		return TranslationProviderRemote
 	default:
 		return TranslationProviderMyMemory
 	}
@@ -340,12 +526,18 @@ type PluginOverlayStyle struct {
 // and OBS Browser Source overlay endpoints.
 type WebSocketConfig struct {
 	Enabled                 bool                          `json:"enabled"`                             // External Control API & Elgato Stream Deck (/ws, /api/*)
+	OverlayMode             string                        `json:"overlay_mode,omitempty"`            // "unified" (default) or "individual"
 	TTSOverlayEnabled       bool                          `json:"tts_overlay_enabled,omitempty"`       // OBS "Now Speaking" Caption Overlay (/overlay/tts)
 	TTSOverlayPosition      string                        `json:"tts_overlay_position,omitempty"`      // "bottom" (default) or "top"
-	ChatOverlayEnabled      bool                          `json:"chat_overlay_enabled,omitempty"`      // OBS Live Chat & Alerts Overlay (/overlay/chat)
-	ChatOverlayPresetID     string                        `json:"chat_overlay_preset_id,omitempty"`    // Selected LiveLogPreset ID for /overlay/chat
-	ChatOverlayShowSummary  bool                          `json:"chat_overlay_show_summary,omitempty"` // Whether /overlay/chat displays the Events Summary banner
-	ChatOverlayFadeSeconds  int                           `json:"chat_overlay_fade_seconds,omitempty"` // Auto-fade chat overlay rows after N seconds (0 = never fade)
+	ChatOverlayEnabled                bool   `json:"chat_overlay_enabled,omitempty"`                  // OBS Live Chat & Alerts Overlay (/overlay/chat)
+	ChatOverlayPresetID               string `json:"chat_overlay_preset_id,omitempty"`              // Selected LiveLogPreset ID for /overlay/chat
+	ChatOverlayShowSummary            bool   `json:"chat_overlay_show_summary,omitempty"`             // Whether /overlay/chat displays the Events Summary banner
+	ChatOverlaySummaryPosition        string `json:"chat_overlay_summary_position,omitempty"`         // "bottom" (default) or "top"
+	ChatOverlayScrollDirection        string `json:"chat_overlay_scroll_direction,omitempty"`         // "up" (default, newest at bottom) or "down" (newest at top)
+	ChatOverlayShowTikTokLikesCounter bool   `json:"chat_overlay_show_tiktok_likes_counter,omitempty"` // Whether /overlay/chat displays the live TikTok total likes counter
+	ChatOverlayShowTikTokLikesFeed    bool   `json:"chat_overlay_show_tiktok_likes_feed,omitempty"`    // Whether /overlay/chat displays debounced TikTok like feed rows
+	ChatOverlayFadeSeconds            int    `json:"chat_overlay_fade_seconds,omitempty"`             // Auto-fade chat overlay rows after N seconds (0 = never fade)
+	ChatOverlayGroupMessages          bool   `json:"chat_overlay_group_messages,omitempty"`           // Whether /overlay/chat groups consecutive messages from the same user
 	SubtitlesOverlayEnabled bool                          `json:"subtitles_overlay_enabled,omitempty"` // OBS Multi-Language Voice Subtitles Overlay (/overlay/subtitles)
 	UnifiedOverlayWidth     int                           `json:"unified_overlay_width,omitempty"`     // Unified OBS Canvas Overlay width (default 1920)
 	UnifiedOverlayHeight    int                           `json:"unified_overlay_height,omitempty"`    // Unified OBS Canvas Overlay height (default 1080)
@@ -358,6 +550,14 @@ type WebSocketConfig struct {
 	OverlayHost             string                        `json:"overlay_host,omitempty"` // Preferred host/IP for generated OBS overlay URLs (empty = auto)
 	Port                    int                           `json:"port"`
 	AuthToken               string                        `json:"auth_token,omitempty"` // Legacy config fallback; persisted encrypted in OS Keyring under SecretWebSocketAuthToken
+}
+
+// NormalizeOverlayMode returns "individual" if explicitly set, otherwise "unified".
+func NormalizeOverlayMode(mode string) string {
+	if mode == "individual" {
+		return "individual"
+	}
+	return "unified"
 }
 
 // NormalizeUnifiedOverlaySize clamps custom unified canvas dimensions to sensible bounds, defaulting to 1920x1080.
@@ -381,6 +581,17 @@ func NormalizeUnifiedOverlaySize(w, h int) (int, int) {
 	return w, h
 }
 
+const (
+	SummaryPositionTop    = "top"
+	SummaryPositionBottom = "bottom"
+
+	ScrollDirectionUp   = "up"
+	ScrollDirectionDown = "down"
+
+	PresetToggleOn  = "on"
+	PresetToggleOff = "off"
+)
+
 // NormalizeChatOverlayFadeSeconds clamps the OBS chat overlay auto-fade duration to 0..3600 seconds (0 = never fade).
 func NormalizeChatOverlayFadeSeconds(sec int) int {
 	if sec <= 0 {
@@ -390,6 +601,74 @@ func NormalizeChatOverlayFadeSeconds(sec int) int {
 		return 3600
 	}
 	return sec
+}
+
+// NormalizeChatOverlaySummaryPosition returns "top" or "bottom" (default) for the OBS Chat Overlay summary/likes bar.
+func NormalizeChatOverlaySummaryPosition(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), SummaryPositionTop) {
+		return SummaryPositionTop
+	}
+	return SummaryPositionBottom
+}
+
+// NormalizeChatOverlayScrollDirection returns "down" or "up" (default) for the OBS Chat Overlay message scroll direction.
+func NormalizeChatOverlayScrollDirection(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), ScrollDirectionDown) {
+		return ScrollDirectionDown
+	}
+	return ScrollDirectionUp
+}
+
+// NormalizeLogScrollDirection returns "up" or "down" (default, newest at top) for Log Windows.
+func NormalizeLogScrollDirection(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), ScrollDirectionUp) {
+		return ScrollDirectionUp
+	}
+	return ScrollDirectionDown
+}
+
+// NormalizeLogSummaryPosition returns "bottom" or "top" (default) for Log Windows' Alerts Summary bar.
+func NormalizeLogSummaryPosition(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), SummaryPositionBottom) {
+		return SummaryPositionBottom
+	}
+	return SummaryPositionTop
+}
+
+// NormalizePresetScrollDirection returns "up", "down", or "" (inherit global default) for a LiveLogPreset.
+func NormalizePresetScrollDirection(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ScrollDirectionUp:
+		return ScrollDirectionUp
+	case ScrollDirectionDown:
+		return ScrollDirectionDown
+	default:
+		return ""
+	}
+}
+
+// NormalizePresetSummaryPosition returns "top", "bottom", or "" (inherit global default) for a LiveLogPreset.
+func NormalizePresetSummaryPosition(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case SummaryPositionTop:
+		return SummaryPositionTop
+	case SummaryPositionBottom:
+		return SummaryPositionBottom
+	default:
+		return ""
+	}
+}
+
+// NormalizePresetGroupMessages returns "on", "off", or "" (inherit global default) for a LiveLogPreset.
+func NormalizePresetGroupMessages(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case PresetToggleOn, "true", "1", "yes":
+		return PresetToggleOn
+	case PresetToggleOff, "false", "0", "no":
+		return PresetToggleOff
+	default:
+		return ""
+	}
 }
 
 // AnyEnabled reports whether any local HTTP/WebSocket feature (Control API, TTS Overlay, Chat Overlay, or Subtitles Overlay) is enabled.
@@ -532,13 +811,15 @@ const (
 	DefaultVoiceSubtitlePartialMs   = 750
 	DefaultVoiceSubtitleFadeSeconds = 10
 	DefaultVoiceSubtitleScale       = 100
+	DefaultVoiceSubtitleMaxLines    = 2
 )
 
 // TrustedNativePlugin records explicit user approval for an unsandboxed native plugin binary.
 type TrustedNativePlugin struct {
-	SHA256     string `json:"sha256"`
-	ApprovedAt string `json:"approved_at,omitempty"`
-	BinaryPath string `json:"binary_path,omitempty"`
+	PackageSHA256 string `json:"package_sha256,omitempty"`
+	SHA256        string `json:"sha256"`
+	ApprovedAt    string `json:"approved_at,omitempty"`
+	BinaryPath    string `json:"binary_path,omitempty"`
 }
 
 // PluginsConfig configures WASM and Native Subprocess plugins and persisted plugin settings.
@@ -579,6 +860,7 @@ type VoiceSubtitlesConfig struct {
 	OverlayAlign       string   `json:"overlay_align,omitempty"`        // "center" (default) or "left"
 	OverlayFadeSeconds int      `json:"overlay_fade_seconds,omitempty"` // default 10, -1 = never fade
 	OverlayScale       int      `json:"overlay_scale,omitempty"`        // default 100 (50..300)
+	OverlayMaxLines    int      `json:"overlay_max_lines,omitempty"`    // default 2 (1..12 lines per language on solo /overlay/subtitles), -1 = unlimited
 	OverlayCustomCSS   string   `json:"overlay_custom_css,omitempty"`
 	OverlayStyleJSON   string   `json:"overlay_style_json,omitempty"`
 	OBSMuteSyncEnabled bool     `json:"obs_mute_sync_enabled,omitempty"` // pause live CC when OBSMuteSyncInput is muted in OBS
@@ -825,6 +1107,15 @@ func NormalizeVoiceSubtitlesConfig(vs *VoiceSubtitlesConfig) {
 	case vs.OverlayScale > 300:
 		vs.OverlayScale = 300
 	}
+
+	switch {
+	case vs.OverlayMaxLines == 0:
+		vs.OverlayMaxLines = DefaultVoiceSubtitleMaxLines
+	case vs.OverlayMaxLines < 0:
+		vs.OverlayMaxLines = -1
+	case vs.OverlayMaxLines > 12:
+		vs.OverlayMaxLines = 12
+	}
 	vs.OBSMuteSyncInput = strings.TrimSpace(vs.OBSMuteSyncInput)
 }
 
@@ -858,24 +1149,51 @@ type LoggingConfig struct {
 	ChatRetentionDays          int             `json:"chat_retention_days"`
 	EventRetentionDays         int             `json:"event_retention_days"`
 	ChatScale                  int             `json:"chat_scale,omitempty"`
+	ChatScrollDirection        string          `json:"chat_scroll_direction,omitempty"` // "down" (default, newest at top) or "up" (newest at bottom)
+	SummaryPosition            string          `json:"summary_position,omitempty"`      // "top" (default) or "bottom"
 	AnimateEmotes              bool            `json:"animate_emotes"`
+	ShowChatInput              bool            `json:"show_chat_input,omitempty"`
+	GroupConsecutiveMessages   bool            `json:"group_consecutive_messages,omitempty"`
 	SessionResumeWindowMinutes int             `json:"session_resume_window_minutes,omitempty"`
+	UseChatOverlayStyle        *bool           `json:"use_chat_overlay_style,omitempty"` // nil/true = sync with Live Chat overlay style
+	LogStyleJSON               string          `json:"log_style_json,omitempty"`         // Independent desktop log style JSON when UseChatOverlayStyle == false
 	LiveLogs                   []LiveLogPreset `json:"live_logs,omitempty"`
+}
+
+// EffectiveUseChatOverlayStyle reports whether desktop logs mirror the Live Chat overlay style (defaults to true).
+func (l LoggingConfig) EffectiveUseChatOverlayStyle() bool {
+	if l.UseChatOverlayStyle == nil {
+		return true
+	}
+	return *l.UseChatOverlayStyle
+}
+
+// SetUseChatOverlayStyle explicitly sets whether desktop logs mirror the Live Chat overlay style.
+func (l *LoggingConfig) SetUseChatOverlayStyle(enabled bool) {
+	if l == nil {
+		return
+	}
+	v := enabled
+	l.UseChatOverlayStyle = &v
 }
 
 // LiveLogPreset represents a saved Live Log filter card that can be opened as a zero-chrome pop-out window.
 type LiveLogPreset struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	SessionMode string `json:"session_mode"` // "latest" or "all"
-	HideBots    bool   `json:"hide_bots"`
-	ShowSummary bool   `json:"show_summary"`
-	Platform    string `json:"platform,omitempty"`
-	EventType   string `json:"event_type,omitempty"`
-	Outcome     string `json:"outcome,omitempty"`
-	UserQuery   string `json:"user_query,omitempty"`
-	TextQuery   string `json:"text_query,omitempty"`
-	ChatScale   int    `json:"chat_scale,omitempty"` // 0 = inherit LoggingConfig.ChatScale, or 50..300
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	SessionMode     string `json:"session_mode"` // "latest" or "all"
+	HideBots        bool   `json:"hide_bots"`
+	ShowSummary     bool   `json:"show_summary"`
+	ShowChatInput   bool   `json:"show_chat_input,omitempty"`
+	Platform        string `json:"platform,omitempty"`
+	EventType       string `json:"event_type,omitempty"`
+	Outcome         string `json:"outcome,omitempty"`
+	UserQuery       string `json:"user_query,omitempty"`
+	TextQuery       string `json:"text_query,omitempty"`
+	ChatScale       int    `json:"chat_scale,omitempty"`        // 0 = inherit LoggingConfig.ChatScale, or 50..300
+	ScrollDirection string `json:"scroll_direction,omitempty"` // "" = inherit LoggingConfig.ChatScrollDirection, "up", or "down"
+	SummaryPosition string `json:"summary_position,omitempty"` // "" = inherit LoggingConfig.SummaryPosition, "top", or "bottom"
+	GroupMessages   string `json:"group_messages,omitempty"`   // "" = inherit LoggingConfig.GroupConsecutiveMessages, "on", or "off"
 }
 
 // DefaultLiveLogPresets returns the two default saved Live Log cards: "Latest Session" and "All Events".
@@ -889,7 +1207,7 @@ func DefaultLiveLogPresets() []LiveLogPreset {
 			ShowSummary: true,
 			Platform:    "All Platforms",
 			EventType:   "All Types",
-			Outcome:     "All Events",
+			Outcome:     "All Statuses",
 		},
 		{
 			ID:          "default-all-events",
@@ -899,7 +1217,7 @@ func DefaultLiveLogPresets() []LiveLogPreset {
 			ShowSummary: true,
 			Platform:    "All Platforms",
 			EventType:   "All Types",
-			Outcome:     "All Events",
+			Outcome:     "All Statuses",
 		},
 	}
 }
@@ -926,16 +1244,122 @@ func NormalizeMicGateMode(mode string) string {
 	}
 }
 
+// AudioOutputDef defines an optional named WASAPI playback output (e.g. private headphones)
+// alongside the primary AudioConfig playback device.
+type AudioOutputDef struct {
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+	DeviceID   string  `json:"device_id"`
+	DeviceName string  `json:"device_name"`
+	Volume     float32 `json:"volume"` // 0.0 to 1.0
+}
+
 type AudioConfig struct {
-	DeviceID       string  `json:"device_id"`
-	DeviceName     string  `json:"device_name"`
-	Volume         float32 `json:"volume"`                     // 0.0 to 1.0
-	MicGateMode    string  `json:"mic_gate_mode,omitempty"`    // "off", "duck", "pause"
-	MicDeviceID    string  `json:"mic_device_id,omitempty"`    // capture device ID hex (empty = system default)
-	MicDeviceName  string  `json:"mic_device_name,omitempty"`  // capture device display name
-	MicThresholdDB float32 `json:"mic_threshold_db,omitempty"` // RMS activation threshold in dBFS (default -35.0)
-	MicDuckLevel   float32 `json:"mic_duck_level,omitempty"`   // ducked volume multiplier 0.05..0.80 (default 0.20)
-	MicReleaseMs   int     `json:"mic_release_ms,omitempty"`   // release hold delay in ms (default 600)
+	DeviceID              string           `json:"device_id"`
+	DeviceName            string           `json:"device_name"`
+	Volume                float32          `json:"volume"`                             // 0.0 to 1.0
+	Outputs               []AudioOutputDef `json:"outputs,omitempty"`                  // optional named secondary playback outputs
+	MicGateMode           string           `json:"mic_gate_mode,omitempty"`            // "off", "duck", "pause"
+	MicDeviceID           string           `json:"mic_device_id,omitempty"`            // capture device ID hex (empty = system default)
+	MicDeviceName         string           `json:"mic_device_name,omitempty"`          // capture device display name
+	MicThresholdDB        float32          `json:"mic_threshold_db,omitempty"`         // RMS activation threshold in dBFS (default -35.0)
+	MicDuckLevel          float32          `json:"mic_duck_level,omitempty"`           // ducked volume multiplier 0.05..0.80 (default 0.20)
+	MicReleaseMs          int              `json:"mic_release_ms,omitempty"`           // release hold delay in ms (default 600)
+	OBSMicMuteSyncEnabled bool             `json:"obs_mic_mute_sync_enabled,omitempty"` // mute TownCrier mic across app when OBS input is muted
+	OBSMicMuteSyncInput   string           `json:"obs_mic_mute_sync_input,omitempty"`   // OBS audio input name to mirror mute state from
+}
+
+// NormalizeAudioOutputs validates, deduplicates, and clamps volumes across named AudioConfig.Outputs.
+func NormalizeAudioOutputs(outputs []AudioOutputDef) []AudioOutputDef {
+	if len(outputs) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(outputs))
+	out := make([]AudioOutputDef, 0, len(outputs))
+	for i, o := range outputs {
+		o.ID = strings.TrimSpace(o.ID)
+		o.Name = strings.TrimSpace(o.Name)
+		o.DeviceID = strings.TrimSpace(o.DeviceID)
+		o.DeviceName = strings.TrimSpace(o.DeviceName)
+		if o.ID == "" && o.Name == "" {
+			continue
+		}
+		if o.ID == "" {
+			candidate := fmt.Sprintf("out-%d", i+1)
+			for n := 1; seen[strings.ToLower(candidate)]; n++ {
+				candidate = fmt.Sprintf("out-%d-%d", i+1, n)
+			}
+			o.ID = candidate
+		}
+		lowID := strings.ToLower(o.ID)
+		if seen[lowID] {
+			continue
+		}
+		seen[lowID] = true
+		if o.Name == "" {
+			if o.DeviceName != "" {
+				o.Name = o.DeviceName
+			} else {
+				o.Name = o.ID
+			}
+		}
+		switch {
+		case math.IsNaN(float64(o.Volume)):
+			o.Volume = 1.0
+		case o.Volume < 0:
+			o.Volume = 0
+		case o.Volume > 1.0:
+			o.Volume = 1.0
+		}
+		out = append(out, o)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// FindAudioOutput resolves a named secondary output by ID (case-insensitive) or Name.
+func (a *AudioConfig) FindAudioOutput(idOrName string) (AudioOutputDef, bool) {
+	if a == nil {
+		return AudioOutputDef{}, false
+	}
+	clean := strings.TrimSpace(idOrName)
+	if clean == "" {
+		return AudioOutputDef{}, false
+	}
+	for _, o := range a.Outputs {
+		if strings.EqualFold(strings.TrimSpace(o.ID), clean) {
+			return o, true
+		}
+	}
+	for _, o := range a.Outputs {
+		if strings.EqualFold(strings.TrimSpace(o.Name), clean) {
+			return o, true
+		}
+	}
+	return AudioOutputDef{}, false
+}
+
+// EffectiveOBSMicMuteSyncEnabled reports whether app-wide OBS mic mute sync is enabled,
+// checking Audio.OBSMicMuteSyncEnabled with fallback to legacy VoiceSubtitles.OBSMuteSyncEnabled.
+func (c *Config) EffectiveOBSMicMuteSyncEnabled() bool {
+	if c == nil {
+		return false
+	}
+	return c.Audio.OBSMicMuteSyncEnabled || c.VoiceSubtitles.OBSMuteSyncEnabled
+}
+
+// EffectiveOBSMicMuteSyncInput returns the configured OBS audio input name for app-wide mic mute sync,
+// falling back to legacy VoiceSubtitles.OBSMuteSyncInput when unset.
+func (c *Config) EffectiveOBSMicMuteSyncInput() string {
+	if c == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(c.Audio.OBSMicMuteSyncInput); v != "" {
+		return v
+	}
+	return strings.TrimSpace(c.VoiceSubtitles.OBSMuteSyncInput)
 }
 
 // TTS operational output modes while the TTS engine remains warm in memory.
@@ -973,6 +1397,9 @@ func NextTTSOutputMode(current string) string {
 	}
 }
 
+// MaxCustomVoiceBlends is the hard upper limit on saved or active custom voice blends.
+const MaxCustomVoiceBlends = 100
+
 // CustomVoiceBlend defines a user-created linear interpolation between two base voices of the same model family.
 type CustomVoiceBlend struct {
 	ID      string  `json:"id"`               // Canonical voice ID, e.g. "kokoro_blend:warm_narrator" or "supertonic_blend:calm_host"
@@ -989,9 +1416,12 @@ func NormalizeCustomVoiceBlends(blends []CustomVoiceBlend) []CustomVoiceBlend {
 	if len(blends) == 0 {
 		return nil
 	}
-	out := make([]CustomVoiceBlend, 0, len(blends))
-	seen := make(map[string]struct{}, len(blends))
+	out := make([]CustomVoiceBlend, 0, min(len(blends), MaxCustomVoiceBlends))
+	seen := make(map[string]struct{}, min(len(blends), MaxCustomVoiceBlends))
 	for _, raw := range blends {
+		if len(out) >= MaxCustomVoiceBlends {
+			break
+		}
 		fam := strings.ToLower(strings.TrimSpace(raw.Family))
 		switch fam {
 		case "kokoro", "kokoro_intl":
@@ -1106,6 +1536,7 @@ type TTSConfig struct {
 	ModelPath             string             `json:"model_path"`
 	NumThreads            int                `json:"num_threads"`
 	UseGPU                bool               `json:"use_gpu"`
+	KokoroComputeMode     string             `json:"kokoro_compute_mode,omitempty"` // "gpu", "cpu_fast", "cpu_low_ram"
 	MaxClauseWords        int                `json:"max_clause_words,omitempty"`
 	IdleUnloadMinutes     int                `json:"idle_unload_minutes,omitempty"`
 	CustomBlends          []CustomVoiceBlend `json:"custom_blends,omitempty"`
@@ -1137,6 +1568,30 @@ func (t TTSConfig) EffectiveEnabledModels() []string {
 	return []string{fam}
 }
 
+// EffectiveKokoroComputeMode returns the normalized local Kokoro execution mode
+// ("gpu", "cpu_fast", or "cpu_low_ram"), falling back to legacy UseGPU when unset.
+func (t TTSConfig) EffectiveKokoroComputeMode() string {
+	switch strings.ToLower(strings.TrimSpace(t.KokoroComputeMode)) {
+	case "gpu":
+		return "gpu"
+	case "cpu_fast":
+		return "cpu_fast"
+	case "cpu_low_ram":
+		return "cpu_low_ram"
+	default:
+		if t.UseGPU {
+			return "gpu"
+		}
+		return "cpu_low_ram"
+	}
+}
+
+// NeedsKokoroFP32 reports whether the configured Kokoro compute mode requires the FP32 model.onnx weights.
+func (t TTSConfig) NeedsKokoroFP32() bool {
+	mode := t.EffectiveKokoroComputeMode()
+	return mode == "gpu" || mode == "cpu_fast"
+}
+
 type SafetyConfig struct {
 	PanicHotkey          string   `json:"panic_hotkey"`
 	ModeToggleHotkey     string   `json:"mode_toggle_hotkey,omitempty"`
@@ -1165,19 +1620,36 @@ const (
 	UnknownGenderBalanced        = "balanced"
 	UnknownGenderPreferFeminine  = "prefer_feminine"
 	UnknownGenderPreferMasculine = "prefer_masculine"
+	UnknownGenderPreferNeutral   = "prefer_neutral"
 	UnknownGenderDefaultVoice    = "default_voice"
 
 	DefaultCoalesceConsecutiveSeconds = 20
 	DefaultCopypastaWindowSeconds     = 30
+
+	MaxAutoBlendCount = 100
+	AutoBlendStep     = 10
 )
 
-// NormalizeUnknownGenderPolicy returns a canonical UnknownGenderPolicy ("balanced", "prefer_feminine", "prefer_masculine", or "default_voice").
+// NormalizeAutoBlendCount clamps the requested pre-compiled auto-blend pool size to [0, MaxAutoBlendCount].
+func NormalizeAutoBlendCount(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if n >= MaxAutoBlendCount {
+		return MaxAutoBlendCount
+	}
+	return n
+}
+
+// NormalizeUnknownGenderPolicy returns a canonical UnknownGenderPolicy ("balanced", "prefer_feminine", "prefer_masculine", "prefer_neutral", or "default_voice").
 func NormalizeUnknownGenderPolicy(policy string) string {
 	switch strings.ToLower(strings.TrimSpace(policy)) {
 	case UnknownGenderPreferFeminine, "feminine", "female", "f":
 		return UnknownGenderPreferFeminine
 	case UnknownGenderPreferMasculine, "masculine", "male", "m":
 		return UnknownGenderPreferMasculine
+	case UnknownGenderPreferNeutral, "neutral", "n", "blended":
+		return UnknownGenderPreferNeutral
 	case UnknownGenderDefaultVoice, "default":
 		return UnknownGenderDefaultVoice
 	default:
@@ -1215,6 +1687,8 @@ type GlobalChatRules struct {
 	SmartGenderVoices                 bool     `json:"smart_gender_voices,omitempty"`
 	UnknownGenderPolicy               string   `json:"unknown_gender_policy,omitempty"`
 	DisabledChatterVoices             []string `json:"disabled_chatter_voices,omitempty"`
+	AutoBlendCount                    int      `json:"auto_blend_count,omitempty"`
+	AvoidReservedChatterVoices        bool     `json:"avoid_reserved_chatter_voices,omitempty"`
 	DefaultVoice                      string   `json:"default_voice"`
 	DefaultSpeed                      float32  `json:"default_speed"`
 }
@@ -1377,14 +1851,15 @@ type NotificationEventConfig struct {
 }
 
 type PlatformConfig struct {
-	Enabled            bool                               `json:"enabled"`
-	EverEnabled        bool                               `json:"ever_enabled"`
-	AccountName        string                             `json:"account_name"`
-	ReadRules          ReadRules                          `json:"read_rules"`
-	CustomRewardID     string                             `json:"custom_reward_id"`
-	ModCommandsEnabled bool                               `json:"mod_commands_enabled"`
-	Notifications      map[string]NotificationEventConfig `json:"notifications"`
-	Overrides          PlatformOverrides                  `json:"overrides"`
+	Enabled                  bool                               `json:"enabled"`
+	EverEnabled              bool                               `json:"ever_enabled"`
+	AccountName              string                             `json:"account_name"`
+	TikFinityOutboundEnabled bool                               `json:"tikfinity_outbound_enabled,omitempty"`
+	ReadRules                ReadRules                          `json:"read_rules"`
+	CustomRewardID           string                             `json:"custom_reward_id"`
+	ModCommandsEnabled       bool                               `json:"mod_commands_enabled"`
+	Notifications            map[string]NotificationEventConfig `json:"notifications"`
+	Overrides                PlatformOverrides                  `json:"overrides"`
 }
 
 type ViewerAccount struct {
@@ -1615,6 +2090,7 @@ func DefaultConfig() *Config {
 			AuthToken:           "",
 			PluginOverlayStyles: make(map[string]PluginOverlayStyle),
 		},
+		Remote: DefaultRemoteConfig(),
 		Translation: TranslationConfig{
 			Enabled:              false,
 			RoutingMode:          TranslationRoutingPriority,
@@ -1642,6 +2118,7 @@ func DefaultConfig() *Config {
 			OverlayAlign:       "center",
 			OverlayFadeSeconds: DefaultVoiceSubtitleFadeSeconds,
 			OverlayScale:       DefaultVoiceSubtitleScale,
+			OverlayMaxLines:    DefaultVoiceSubtitleMaxLines,
 		},
 		Plugins: PluginsConfig{
 			Enabled:        true,
@@ -1738,6 +2215,12 @@ func DefaultConfig() *Config {
 						Template:  "{user} raided with {viewers} viewers!",
 						Voice:     "",
 						Threshold: 5,
+					},
+					"outgoing_raid": {
+						Enabled:   true,
+						Template:  "Raiding {user} with {viewers} viewers!",
+						Voice:     "",
+						Threshold: 0,
 					},
 					"redemption": {
 						Enabled:   true,
@@ -2306,12 +2789,18 @@ func (c *Config) Clone() *Config {
 		return DefaultConfig()
 	}
 	clone := *c
+	clone.Audio.Outputs = slices.Clone(c.Audio.Outputs)
 	clone.TTS.EnabledModels = slices.Clone(c.TTS.EnabledModels)
 	clone.TTS.CustomBlends = slices.Clone(c.TTS.CustomBlends)
+	clone.Remote.TTSModels = slices.Clone(c.Remote.TTSModels)
 	clone.GlobalChatRules.DisabledChatterVoices = slices.Clone(c.GlobalChatRules.DisabledChatterVoices)
 	clone.Safety.BlockedWords = slices.Clone(c.Safety.BlockedWords)
 	clone.Bots.CustomBots = slices.Clone(c.Bots.CustomBots)
 	clone.Logging.LiveLogs = slices.Clone(c.Logging.LiveLogs)
+	if c.Logging.UseChatOverlayStyle != nil {
+		uc := *c.Logging.UseChatOverlayStyle
+		clone.Logging.UseChatOverlayStyle = &uc
+	}
 	clone.Translation.Providers = slices.Clone(c.Translation.Providers)
 	clone.Translation.IgnorePhrases = slices.Clone(c.Translation.IgnorePhrases)
 	if c.VoiceDetection.Enabled != nil {
@@ -2536,6 +3025,7 @@ func migrate(cfg *Config) error {
 		cfg.TTS.EnabledModels = cfg.TTS.EffectiveEnabledModels()
 	}
 	cfg.TTS.CustomBlends = NormalizeCustomVoiceBlends(cfg.TTS.CustomBlends)
+	cfg.GlobalChatRules.AutoBlendCount = NormalizeAutoBlendCount(cfg.GlobalChatRules.AutoBlendCount)
 
 	// Ensure any model family referenced by assigned voices (global, viewers, platforms) is enabled
 	enabledSet := make(map[string]bool, len(cfg.TTS.EnabledModels))
@@ -2583,6 +3073,7 @@ func migrate(cfg *Config) error {
 	if cfg.TTS.IdleTimeoutSeconds <= 0 {
 		cfg.TTS.IdleTimeoutSeconds = DefaultIdleTimeoutSeconds
 	}
+	cfg.Audio.Outputs = NormalizeAudioOutputs(cfg.Audio.Outputs)
 	cfg.Audio.MicGateMode = NormalizeMicGateMode(cfg.Audio.MicGateMode)
 	if cfg.Audio.MicThresholdDB == 0 || cfg.Audio.MicThresholdDB < -58.0 || cfg.Audio.MicThresholdDB > -5.0 {
 		cfg.Audio.MicThresholdDB = DefaultMicThresholdDB
@@ -2593,6 +3084,15 @@ func migrate(cfg *Config) error {
 	if cfg.Audio.MicReleaseMs <= 0 {
 		cfg.Audio.MicReleaseMs = DefaultMicReleaseMs
 	}
+	if !cfg.Audio.OBSMicMuteSyncEnabled && cfg.VoiceSubtitles.OBSMuteSyncEnabled {
+		cfg.Audio.OBSMicMuteSyncEnabled = true
+	}
+	if strings.TrimSpace(cfg.Audio.OBSMicMuteSyncInput) == "" && strings.TrimSpace(cfg.VoiceSubtitles.OBSMuteSyncInput) != "" {
+		cfg.Audio.OBSMicMuteSyncInput = strings.TrimSpace(cfg.VoiceSubtitles.OBSMuteSyncInput)
+	}
+	cfg.Audio.OBSMicMuteSyncInput = strings.TrimSpace(cfg.Audio.OBSMicMuteSyncInput)
+	cfg.VoiceSubtitles.OBSMuteSyncEnabled = false
+	cfg.VoiceSubtitles.OBSMuteSyncInput = ""
 	if cfg.TTS.AlertCooldownMs <= 0 {
 		cfg.TTS.AlertCooldownMs = DefaultAlertCooldownMs
 		cfg.TTS.PlayAlertWhenDisabled = true
@@ -2610,6 +3110,12 @@ func migrate(cfg *Config) error {
 		cfg.WebSocket.Port = DefaultWebSocketPort
 	}
 	cfg.WebSocket.ChatOverlayFadeSeconds = NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds)
+	if strings.TrimSpace(cfg.WebSocket.ChatOverlaySummaryPosition) != "" {
+		cfg.WebSocket.ChatOverlaySummaryPosition = NormalizeChatOverlaySummaryPosition(cfg.WebSocket.ChatOverlaySummaryPosition)
+	}
+	if strings.TrimSpace(cfg.WebSocket.ChatOverlayScrollDirection) != "" {
+		cfg.WebSocket.ChatOverlayScrollDirection = NormalizeChatOverlayScrollDirection(cfg.WebSocket.ChatOverlayScrollDirection)
+	}
 
 	if strings.TrimSpace(cfg.UIScale) == "" {
 		cfg.UIScale = "1.0"
@@ -2632,6 +3138,12 @@ func migrate(cfg *Config) error {
 	case cfg.Logging.ChatScale > 300:
 		cfg.Logging.ChatScale = 300
 	}
+	if strings.TrimSpace(cfg.Logging.ChatScrollDirection) != "" {
+		cfg.Logging.ChatScrollDirection = NormalizeLogScrollDirection(cfg.Logging.ChatScrollDirection)
+	}
+	if strings.TrimSpace(cfg.Logging.SummaryPosition) != "" {
+		cfg.Logging.SummaryPosition = NormalizeLogSummaryPosition(cfg.Logging.SummaryPosition)
+	}
 	if len(cfg.Logging.LiveLogs) == 0 {
 		cfg.Logging.LiveLogs = DefaultLiveLogPresets()
 	}
@@ -2645,6 +3157,9 @@ func migrate(cfg *Config) error {
 		case sc > 300:
 			cfg.Logging.LiveLogs[i].ChatScale = 300
 		}
+		cfg.Logging.LiveLogs[i].ScrollDirection = NormalizePresetScrollDirection(cfg.Logging.LiveLogs[i].ScrollDirection)
+		cfg.Logging.LiveLogs[i].SummaryPosition = NormalizePresetSummaryPosition(cfg.Logging.LiveLogs[i].SummaryPosition)
+		cfg.Logging.LiveLogs[i].GroupMessages = NormalizePresetGroupMessages(cfg.Logging.LiveLogs[i].GroupMessages)
 	}
 
 	// Normalize viewer keys and populate multi-platform Accounts slice
@@ -2753,6 +3268,7 @@ func migrate(cfg *Config) error {
 	}
 	cfg.GlobalChatRules.IgnoreMentionsMode = NormalizeIgnoreMentionsMode(cfg.GlobalChatRules.IgnoreMentionsMode)
 	NormalizeTranslationProviders(&cfg.Translation)
+	NormalizeRemoteConfig(&cfg.Remote)
 	NormalizeVoiceDetectionConfig(&cfg.VoiceDetection)
 	NormalizeVoiceSubtitlesConfig(&cfg.VoiceSubtitles)
 	if cfg.Plugins.TrustedNative == nil {

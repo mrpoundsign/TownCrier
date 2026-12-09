@@ -230,6 +230,7 @@ func parseChatMessage(m map[string]any) *chat.Event {
 	}
 
 	roles, isBotSignal := extractKickRolesAndBot(sender)
+	userColor, avatarURL := extractKickUserColorAndAvatar(sender)
 	cleanText, spans := ParseKickEmotes(content)
 
 	msgType := strings.ToLower(strings.TrimSpace(asString(msgObj["type"])))
@@ -278,6 +279,8 @@ func parseChatMessage(m map[string]any) *chat.Event {
 		UserID:      userID,
 		UserName:    strings.ToLower(username),
 		DisplayName: username,
+		AvatarURL:   avatarURL,
+		UserColor:   userColor,
 		Roles:       roles,
 		IsBotSignal: isBotSignal,
 		IsReply:     isReply,
@@ -338,6 +341,38 @@ func extractKickRolesAndBot(sender map[string]any) ([]string, bool) {
 	}
 
 	return roles, isBotSignal
+}
+
+func extractKickUserColorAndAvatar(sender map[string]any) (userColor, avatarURL string) {
+	if len(sender) == 0 {
+		return "", ""
+	}
+	identity := asMap(sender["identity"])
+	userColor = chat.NormalizeHexColor(asString(identity["color"]))
+	if userColor == "" {
+		userColor = chat.NormalizeHexColor(asString(sender["color"]))
+	}
+
+	candidates := []string{
+		asString(sender["profile_pic"]),
+		asString(sender["profile_picture"]),
+		asString(sender["avatar"]),
+	}
+	if u := asMap(sender["user"]); len(u) > 0 {
+		candidates = append(candidates,
+			asString(u["profile_pic"]),
+			asString(u["profile_picture"]),
+			asString(u["avatar"]),
+		)
+	}
+	for _, c := range candidates {
+		trimmed := strings.TrimSpace(c)
+		if strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "http://") {
+			avatarURL = trimmed
+			break
+		}
+	}
+	return userColor, avatarURL
 }
 
 func parseSubscription(m map[string]any) *chat.Event {
@@ -531,6 +566,8 @@ func parseKickGift(m map[string]any) *chat.Event {
 	msgText := strings.TrimSpace(asString(m["message"]))
 	cleanText, spans := ParseKickEmotes(msgText)
 
+	userColor, avatarURL := extractKickUserColorAndAvatar(sender)
+
 	return &chat.Event{
 		ID:          fmt.Sprintf("kick-gift-%s-%d", strings.ToLower(username), time.Now().UnixNano()),
 		Platform:    "kick",
@@ -539,6 +576,8 @@ func parseKickGift(m map[string]any) *chat.Event {
 		UserID:      strings.ToLower(username),
 		UserName:    strings.ToLower(username),
 		DisplayName: username,
+		AvatarURL:   avatarURL,
+		UserColor:   userColor,
 		Count:       amount,
 		UnitAmount:  1,
 		Amount:      float64(amount),

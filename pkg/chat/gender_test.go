@@ -317,3 +317,69 @@ func TestClassifyVoiceGenderCustomBlends(t *testing.T) {
 		t.Errorf("auto masc blend = %q, want %q", got, GenderMasculine)
 	}
 }
+
+func TestNeutralVoiceRoutingAndPreferNeutralPolicy(t *testing.T) {
+	t.Cleanup(func() {
+		tts.SetAutoVoiceBlends(nil)
+		tts.SetCustomVoiceBlends(nil)
+	})
+
+	tts.SetAutoVoiceBlends([]config.CustomVoiceBlend{
+		{
+			ID:      "supertonic_blend:auto_n_01",
+			Name:    "Auto Blend — M1 × F1",
+			Family:  tts.ModelSupertonic,
+			VoiceA:  "supertonic:m1",
+			VoiceB:  "supertonic:f1",
+			WeightB: 0.50,
+			Gender:  "n",
+		},
+		{
+			ID:      "supertonic_blend:auto_n_02",
+			Name:    "Auto Blend — M2 × F2",
+			Family:  tts.ModelSupertonic,
+			VoiceA:  "supertonic:m2",
+			VoiceB:  "supertonic:f2",
+			WeightB: 0.50,
+			Gender:  "n",
+		},
+	})
+
+	pool := append(
+		tts.VoiceIDsForModels([]string{tts.ModelSupertonic}),
+		tts.AutoVoiceIDsForModels([]string{tts.ModelSupertonic})...,
+	)
+
+	pc := NewPronounCache()
+	pc.Set("they_user", "theythem")
+
+	// they/them prefers neutral pool when neutral voices exist.
+	vThey := SelectSmartChatterVoice("twitch", "they_user", "TheyUser", pool, "supertonic:f1", true, UnknownGenderBalanced, pc)
+	if ClassifyVoiceGender(vThey) != GenderNeutral {
+		t.Fatalf("expected neutral voice for they/them chatter, got %q", vThey)
+	}
+
+	// UnknownGenderPreferNeutral routes unknown-gender chatters exclusively to neutral voices when available.
+	vPref := SelectSmartChatterVoice("twitch", "mystery_user_1", "MysteryUser1", pool, "supertonic:f1", true, UnknownGenderPreferNeutral, pc)
+	if ClassifyVoiceGender(vPref) != GenderNeutral {
+		t.Fatalf("expected UnknownGenderPreferNeutral to pick neutral voice, got %q", vPref)
+	}
+
+	// Fallback when no neutral voices are in the pool.
+	stockOnly := tts.VoiceIDsForModels([]string{tts.ModelSupertonic})
+	vFallback := SelectSmartChatterVoice("twitch", "mystery_user_1", "MysteryUser1", stockOnly, "supertonic:f1", true, UnknownGenderPreferNeutral, pc)
+	if vFallback == "" || ClassifyVoiceGender(vFallback) == GenderNeutral {
+		t.Fatalf("expected UnknownGenderPreferNeutral fallback to stock M/F voice, got %q", vFallback)
+	}
+
+	// UnknownGenderBalanced spreads across F, M, and N when neutral voices exist.
+	seen := map[VoiceGender]int{}
+	for i := range 30 {
+		u := "neutral_bal_" + string(rune('a'+i))
+		g := ClassifyVoiceGender(SelectSmartChatterVoice("twitch", u, u, pool, "supertonic:f1", true, UnknownGenderBalanced, nil))
+		seen[g]++
+	}
+	if seen[GenderFeminine] == 0 || seen[GenderMasculine] == 0 || seen[GenderNeutral] == 0 {
+		t.Fatalf("expected balanced 3-way routing across F/M/N, got %v", seen)
+	}
+}

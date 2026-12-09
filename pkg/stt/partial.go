@@ -29,7 +29,7 @@ func newPartialAccumulator(sampleRate, minSpeechMs, partialIntervalMs, maxSpeech
 	minMs := max(minSpeechMs, 500)
 	return &partialAccumulator{
 		sampleRate:        sampleRate,
-		preRollCap:        max(1, sampleRate*3/10), // 300 ms pre-roll
+		preRollCap:        max(1, sampleRate*DefaultPreRollMs/1000),
 		minPartialSamples: sampleRate * minMs / 1000,
 		stepSamples:       max(1, sampleRate*partialIntervalMs/1000),
 		maxBufSamples:     max(sampleRate, sampleRate*maxSpeechSeconds),
@@ -89,4 +89,91 @@ func (a *partialAccumulator) reset(clearPreRoll bool) {
 	if clearPreRoll {
 		a.preRoll = a.preRoll[:0]
 	}
+}
+
+// vadPreRollRing retains recent PCM frames with absolute stream offsets so finalized
+// Silero VAD segments include leading pre-roll context right before speech detection.
+type vadPreRollRing struct {
+	buf            []float32
+	capSamples     int
+	preRollSamples int
+	writePos       int
+	totalSamples   int64
+	lastEmittedEnd int64
+}
+
+func newVadPreRollRing(sampleRate, preRollMs, maxSpeechSeconds int) *vadPreRollRing {
+	if sampleRate <= 0 {
+		sampleRate = DefaultSampleRate
+	}
+	if preRollMs <= 0 {
+		preRollMs = DefaultPreRollMs
+	}
+	if maxSpeechSeconds <= 0 {
+		maxSpeechSeconds = DefaultMaxSpeechSec
+	}
+	preRoll := max(1, sampleRate*preRollMs/1000)
+	capSec := max(maxSpeechSeconds+4, 20)
+	capSamples := max(capSec*sampleRate, preRoll*2)
+	return &vadPreRollRing{
+		buf:            make([]float32, capSamples),
+		capSamples:     capSamples,
+		preRollSamples: preRoll,
+	}
+}
+
+func (r *vadPreRollRing) appendSamples(samples []float32) {
+	n := len(samples)
+	if n == 0 || r.capSamples <= 0 {
+		return
+	}
+	if n >= r.capSamples {
+		copy(r.buf, samples[n-r.capSamples:])
+		r.writePos = 0
+		r.totalSamples += int64(n)
+		return
+	}
+	first := min(n, r.capSamples-r.writePos)
+	copy(r.buf[r.writePos:], samples[:first])
+	if first < n {
+		copy(r.buf, samples[first:])
+	}
+	r.writePos = (r.writePos + n) % r.capSamples
+	r.totalSamples += int64(n)
+}
+
+func (r *vadPreRollRing) reset() {
+	r.writePos = 0
+	r.totalSamples = 0
+	r.lastEmittedEnd = 0
+}
+
+func (r *vadPreRollRing) prependPreRoll(segStart int, segSamples []float32) []float32 {
+	if len(segSamples) == 0 {
+		return nil
+	}
+	start := int64(segStart)
+	segEnd := start + int64(len(segSamples))
+	oldest := max(int64(0), r.totalSamples-int64(r.capSamples))
+	if start <= oldest || start > r.totalSamples {
+		r.lastEmittedEnd = max(r.lastEmittedEnd, segEnd)
+		return slices.Clone(segSamples)
+	}
+	wantStart := max(start-int64(r.preRollSamples), oldest, r.lastEmittedEnd)
+	r.lastEmittedEnd = max(r.lastEmittedEnd, segEnd)
+	if wantStart >= start {
+		return slices.Clone(segSamples)
+	}
+
+	preLen := int(start - wantStart)
+	out := make([]float32, preLen+len(segSamples))
+	dist := int(r.totalSamples - wantStart)
+	ringIdx := (r.writePos - dist%r.capSamples + r.capSamples) % r.capSamples
+	first := min(preLen, r.capSamples-ringIdx)
+	copy(out[:first], r.buf[ringIdx:ringIdx+first])
+	if first < preLen {
+		copy(out[first:preLen], r.buf[:preLen-first])
+	}
+	copy(out[preLen:], segSamples)
+	return out
 }

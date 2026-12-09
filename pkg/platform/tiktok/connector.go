@@ -89,6 +89,8 @@ type Connector struct {
 	checkLiveFn       func(ctx context.Context, username string) (bool, error)
 	onEvent           func(event *chat.Event)
 	onStatusChange    func(status ConnectionStatus, detail string)
+	onRoomLikes       func(channel string, totalLikes int)
+	sendChatFn        func(ctx context.Context, text string) error
 }
 
 // NewConnector creates a new TikTok Live connector.
@@ -116,6 +118,42 @@ func (c *Connector) Catalog() *GiftCatalog {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.catalog
+}
+
+// SetOnRoomLikes registers a callback invoked with the initial room like count upon WebCast handshake.
+func (c *Connector) SetOnRoomLikes(fn func(channel string, totalLikes int)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onRoomLikes = fn
+}
+
+// SetOutboundChatSender registers the outbound chat bridge (e.g. TikFinity via Streamer.bot WS).
+func (c *Connector) SetOutboundChatSender(fn func(ctx context.Context, text string) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sendChatFn = fn
+}
+
+// CanSendChat reports whether an outbound chat sender is currently configured.
+func (c *Connector) CanSendChat() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sendChatFn != nil
+}
+
+// SendChatMessage dispatches an outbound chat message through the configured TikFinity/bridge sender.
+func (c *Connector) SendChatMessage(ctx context.Context, text string) error {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return errors.New("chat message cannot be empty")
+	}
+	c.mu.Lock()
+	fn := c.sendChatFn
+	c.mu.Unlock()
+	if fn == nil {
+		return errors.New("tiktok outbound chat bridge is not configured")
+	}
+	return fn(ctx, trimmed)
 }
 
 func (c *Connector) ensureClient() (*gotiktoklive.TikTok, error) {
@@ -278,7 +316,13 @@ func (c *Connector) defaultTrackUser(username string) (<-chan gotiktoklive.Event
 		c.catalog.PopulateFromGiftInfo(live.GiftInfo)
 	}
 	if live.Info != nil {
-		log.Printf("[TikTok] WebCast room %s handshake complete for @%s (status=%.0f, viewers=%d, title=%q)", roomID, username, live.Info.Status, live.Info.UserCount, live.Info.Title)
+		log.Printf("[TikTok] WebCast room %s handshake complete for @%s (status=%.0f, viewers=%d, likes=%.0f, title=%q)", roomID, username, live.Info.Status, live.Info.UserCount, live.Info.LikeCount, live.Info.Title)
+		c.mu.Lock()
+		onRoomLikes := c.onRoomLikes
+		c.mu.Unlock()
+		if onRoomLikes != nil {
+			onRoomLikes(username, max(0, int(live.Info.LikeCount)))
+		}
 	}
 	return live.Events, live.Close, nil
 }
@@ -735,6 +779,7 @@ func mapChatEvent(e gotiktoklive.ChatEvent) *chat.Event {
 		UserID:       userID,
 		UserName:     userName,
 		DisplayName:  displayName,
+		AvatarURL:    extractAvatarURL(e.User),
 		Roles:        roles,
 		FanClubLevel: fanClubLevel,
 		Mentions:     chat.ExtractMentions(text),
@@ -776,6 +821,7 @@ func (c *Connector) mapGiftEvent(e gotiktoklive.GiftEvent) GiftInput {
 		UserID:       userID,
 		UserName:     userName,
 		DisplayName:  displayName,
+		AvatarURL:    extractAvatarURL(e.User),
 		Roles:        roles,
 		FanClubLevel: fanClubLevel,
 		GiftID:       e.ID,
@@ -836,6 +882,7 @@ func (c *Connector) handleBarrageEvent(e gotiktoklive.BarrageEvent) {
 			UserID:       userID,
 			UserName:     userName,
 			DisplayName:  displayName,
+			AvatarURL:    extractAvatarURL(e.User),
 			Roles:        roles,
 			FanClubLevel: fanLvl,
 			GiftID:       DefaultHeartMeGiftID,
@@ -871,6 +918,7 @@ func (c *Connector) handleBarrageEvent(e gotiktoklive.BarrageEvent) {
 			UserID:       userID,
 			UserName:     userName,
 			DisplayName:  displayName,
+			AvatarURL:    extractAvatarURL(e.User),
 			Roles:        roles,
 			FanClubLevel: fanLvl,
 			Months:       1,
@@ -895,6 +943,7 @@ func (c *Connector) handleBarrageEvent(e gotiktoklive.BarrageEvent) {
 			UserID:       userID,
 			UserName:     userName,
 			DisplayName:  displayName,
+			AvatarURL:    extractAvatarURL(e.User),
 			Roles:        roles,
 			FanClubLevel: fanLvl,
 			Count:        count,
@@ -959,6 +1008,7 @@ func mapEmoteChatEvent(e gotiktoklive.EmoteChatEvent) *chat.Event {
 		UserID:       userID,
 		UserName:     userName,
 		DisplayName:  displayName,
+		AvatarURL:    extractAvatarURL(e.User),
 		Roles:        roles,
 		FanClubLevel: fanLvl,
 		Text:         sb.String(),
@@ -997,6 +1047,7 @@ func mapSubNotifyEvent(e gotiktoklive.SubNotifyEvent) *chat.Event {
 		UserID:       userID,
 		UserName:     userName,
 		DisplayName:  displayName,
+		AvatarURL:    extractAvatarURL(e.User),
 		Roles:        roles,
 		FanClubLevel: fanLvl,
 		Months:       months,
@@ -1037,6 +1088,7 @@ func mapUserEvent(e gotiktoklive.UserEvent) *chat.Event {
 		UserID:       userID,
 		UserName:     userName,
 		DisplayName:  displayName,
+		AvatarURL:    extractAvatarURL(e.User),
 		Roles:        roles,
 		FanClubLevel: fanClubLevel,
 	}
@@ -1067,6 +1119,7 @@ func mapLikeEvent(e gotiktoklive.LikeEvent) *chat.Event {
 		UserID:       userID,
 		UserName:     userName,
 		DisplayName:  displayName,
+		AvatarURL:    extractAvatarURL(e.User),
 		Roles:        roles,
 		FanClubLevel: fanClubLevel,
 		Count:        e.Likes,
@@ -1074,6 +1127,13 @@ func mapLikeEvent(e gotiktoklive.LikeEvent) *chat.Event {
 		UnitAmount:   float64(e.TotalLikes),
 		Currency:     "likes",
 	}
+}
+
+func extractAvatarURL(u *gotiktoklive.User) string {
+	if u == nil || u.ProfilePicture == nil {
+		return ""
+	}
+	return firstNonEmptyURL(u.ProfilePicture.Urls)
 }
 
 func extractUserFields(u *gotiktoklive.User) (userID, userName, displayName string) {

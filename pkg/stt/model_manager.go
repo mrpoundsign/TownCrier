@@ -78,6 +78,25 @@ func IsVadInstalled(baseSTTDir string) bool {
 	return fileExistsNonEmpty(VadModelPath(baseSTTDir))
 }
 
+// EnsureVadModel downloads and SHA-256-verifies silero_vad.onnx into baseSTTDir if not already installed.
+func EnsureVadModel(ctx context.Context, baseSTTDir string) error {
+	if strings.TrimSpace(baseSTTDir) == "" {
+		baseSTTDir = DefaultSTTModelDir()
+	}
+	if IsVadInstalled(baseSTTDir) {
+		return nil
+	}
+	if err := os.MkdirAll(baseSTTDir, 0o755); err != nil {
+		return fmt.Errorf("create stt directory %s: %w", baseSTTDir, err)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var total atomic.Int64
+	total.Store(SileroVadSize)
+	return downloadSingleAsset(ctx, "silero_vad", SileroVadURL, SileroVadSHA256, SileroVadSize, VadModelPath(baseSTTDir), &total, nil)
+}
+
 // ResolveWhisperFiles locates the encoder, decoder, and tokens files for family inside baseSTTDir.
 // When preferFP is true and unquantized .onnx files exist, they are returned with usingFP=true (suitable for DirectML);
 // otherwise INT8 .int8.onnx files are selected with usingFP=false (optimal for multi-threaded CPU SIMD).

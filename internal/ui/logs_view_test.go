@@ -3,7 +3,9 @@ package ui
 import (
 	"context"
 	"fmt"
+	"image/color"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,8 +16,10 @@ import (
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
+	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
@@ -43,10 +47,12 @@ func TestLogsViewLiveTailAndSearch(t *testing.T) {
 	defer func() { _ = mgr.Close() }()
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	sess.SetEventLogger(mgr)
 
 	var lastStatus string
 	lv := NewLogsView(w, sess)
+	defer lv.Close()
 	lv.SetStatusHandler(func(msg string) {
 		lastStatus = msg
 	})
@@ -252,7 +258,9 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	lv := NewLogsView(w, sess)
+	defer lv.Close()
 	w.SetContent(lv.Build())
 
 	// Verify platform icons & tooltips
@@ -468,6 +476,7 @@ func TestLogsViewStreamSessionAndTotalsSummary(t *testing.T) {
 	})
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	sess.SetEventLogger(mgr)
 
 	lv := NewLogsView(w, sess)
@@ -606,6 +615,7 @@ func TestLogsViewLiveTailSummaryTotalsUpdate(t *testing.T) {
 	defer func() { _ = mgr.Close() }()
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	sess.SetEventLogger(mgr)
 
 	lv := NewLogsView(w, sess)
@@ -786,6 +796,7 @@ func TestLogsViewLatestSessionAutoSwitchAndThemeContrast(t *testing.T) {
 	})
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	sess.SetEventLogger(mgr)
 
 	lv := NewLogsView(w, sess)
@@ -902,6 +913,7 @@ func TestLiveLogPresetsAndZeroChromePopOutWindow(t *testing.T) {
 	})
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
 	sess.SetEventLogger(mgr)
 
 	lv := NewLogsView(w, sess)
@@ -1031,6 +1043,7 @@ func TestLogsViewChatPanelScaling(t *testing.T) {
 	defer cache.Close()
 	cache.Put("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0", resPlatformTwitch)
 	lv := NewLogsView(w, sess)
+	lv.liveRenderCoalesce = 200 * time.Millisecond
 	lv.SetEmoteCache(cache)
 	defer lv.Close()
 	w.SetContent(lv.Build())
@@ -1337,6 +1350,7 @@ func TestLogsViewCoalescedLiveRenderAndTabDeferral(t *testing.T) {
 	defer cache.Close()
 	cache.Put("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0", resPlatformTwitch)
 	lv := NewLogsView(w, sess)
+	lv.liveRenderCoalesce = 200 * time.Millisecond
 	lv.SetEmoteCache(cache)
 	defer lv.Close()
 	w.SetContent(lv.Build())
@@ -1404,7 +1418,16 @@ func TestLogsViewCoalescedLiveRenderAndTabDeferral(t *testing.T) {
 			Outcome:       eventlog.OutcomeSpoken,
 		})
 	}
-	time.Sleep(100 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		lv.mu.Lock()
+		done := lv.renderCount > rendersAfterActivate && !lv.renderDirty && lv.renderTimer == nil
+		lv.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 
 	lv.mu.Lock()
 	rendersAfterActiveBurst := lv.renderCount
@@ -1777,29 +1800,29 @@ func TestLogsViewScaledRowWidgets(t *testing.T) {
 		t.Fatal("expected 5 columns in cached row")
 	}
 
-	// [0] Time cell should wrap timeMutedTheme at 2.0x -> TextSize 26
-	var timeOverride *container.ThemeOverride
+	// [0] Time cell should render directly via hoverCellLabel at 2.0x -> TextSize 26 (no ThemeOverride wrapper)
+	var timeLbl *hoverCellLabel
 	if padBox, ok := cached.rowCols.Objects[0].(*fyne.Container); ok && len(padBox.Objects) > 0 {
-		timeOverride, _ = padBox.Objects[0].(*container.ThemeOverride)
+		timeLbl, _ = padBox.Objects[0].(*hoverCellLabel)
 	}
-	if timeOverride == nil {
-		t.Fatalf("expected time cell to contain *container.ThemeOverride, got %T", cached.rowCols.Objects[0])
+	if timeLbl == nil {
+		t.Fatalf("expected time cell to contain *hoverCellLabel directly without ThemeOverride, got %T", cached.rowCols.Objects[0])
 	}
-	if got := timeOverride.Theme.Size(theme.SizeNameText); got != 26 {
-		t.Errorf("expected 200%% timestamp theme text size 26, got %v", got)
+	if got := timeLbl.effectiveTextSize(); got != 26 {
+		t.Errorf("expected 200%% timestamp text size 26, got %v", got)
 	}
 
-	// [2] User cell should wrap linkUserTheme at 2.0x
-	var userOverride *container.ThemeOverride
+	// [2] User cell should render directly via hoverCellLabel at 2.0x (no ThemeOverride wrapper)
+	var userLbl *hoverCellLabel
 	if userBox, ok := cached.rowCols.Objects[2].(*fyne.Container); ok && len(userBox.Objects) > 0 {
-		userOverride, _ = userBox.Objects[0].(*container.ThemeOverride)
+		userLbl, _ = userBox.Objects[0].(*hoverCellLabel)
 	}
-	if userOverride == nil {
-		t.Fatalf("expected user cell to contain *container.ThemeOverride, got %T", cached.rowCols.Objects[2])
+	if userLbl == nil {
+		t.Fatalf("expected user cell to contain *hoverCellLabel directly without ThemeOverride, got %T", cached.rowCols.Objects[2])
 	}
 	wantUserSz := NewObsidianTheme().Size(theme.SizeNameText) * 2.0
-	if got := userOverride.Theme.Size(theme.SizeNameText); got != wantUserSz {
-		t.Errorf("expected 200%% linkUserTheme text size %v, got %v", wantUserSz, got)
+	if got := userLbl.effectiveTextSize(); got != wantUserSz {
+		t.Errorf("expected 200%% user cell text size %v, got %v", wantUserSz, got)
 	}
 
 	// [3] Message cell should use msgPillBodyLayout with scaled alert & translation pills (TextSize 25)
@@ -2109,4 +2132,862 @@ func TestLogsViewZeroChromeLiveAppendAndLoadMoreRace(t *testing.T) {
 	lv.loadMoreOlderEntriesAsync()
 	time.Sleep(75 * time.Millisecond)
 	lv.ApplyChatScale()
+}
+
+func TestLogsViewScrollUpOrderSummaryPositionAndInfiniteScroll(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("ScrollUp & Summary Position Test")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Logging.ChatScrollDirection = config.ScrollDirectionUp
+	cfg.Logging.SummaryPosition = config.SummaryPositionBottom
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	backend, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := eventlog.NewManager(eventlog.RetentionPolicy{}, backend)
+	sess.SetEventLogger(mgr)
+
+	ctx := context.Background()
+	day1 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.Local)
+	day2 := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
+	for i := range 150 {
+		ts := day1.Add(time.Duration(i) * time.Second)
+		if i >= 75 {
+			ts = day2.Add(time.Duration(i) * time.Second)
+		}
+		kind := "message"
+		if i == 149 {
+			kind = "sub"
+		}
+		if err := mgr.Append(ctx, &eventlog.Entry{
+			ID:            fmt.Sprintf("up-ev-%03d", i),
+			CreatedAt:     ts,
+			Platform:      "twitch",
+			Kind:          kind,
+			UserName:      "chatter",
+			DisplayName:   "Chatter",
+			RawText:       fmt.Sprintf("Msg %03d", i),
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		}); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	preset := config.LiveLogPreset{
+		ID:          "up-preset",
+		Name:        "Scroll Up Preset",
+		SessionMode: "all",
+		HideBots:    true,
+		ShowSummary: true,
+	}
+	w.SetContent(lv.buildZeroChrome(preset))
+	w.Resize(fyne.NewSize(860, 514))
+
+	// 1. Summary banner should start in summaryBottomSlot when Logging.SummaryPosition = "bottom".
+	if len(lv.summaryTopSlot.Objects) != 0 {
+		t.Fatalf("expected summaryTopSlot empty when SummaryPosition=bottom, got %d objects", len(lv.summaryTopSlot.Objects))
+	}
+	if len(lv.summaryBottomSlot.Objects) != 1 || lv.summaryBottomSlot.Objects[0] != lv.summaryTotalsContainer {
+		t.Fatalf("expected summaryTotalsContainer in summaryBottomSlot")
+	}
+
+	// Toggle global SummaryPosition -> "top" and verify ApplyLogLayout moves it.
+	_ = sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.SummaryPosition = config.SummaryPositionTop
+	})
+	lv.ApplyLogLayout()
+	if len(lv.summaryTopSlot.Objects) != 1 || lv.summaryTopSlot.Objects[0] != lv.summaryTotalsContainer {
+		t.Fatalf("expected summaryTotalsContainer in summaryTopSlot after ApplyLogLayout")
+	}
+	if len(lv.summaryBottomSlot.Objects) != 0 {
+		t.Fatalf("expected summaryBottomSlot empty after moving summary to top")
+	}
+
+	// 2. Scroll-up rendering order: "Load Older Events" at top (index 0), oldest loaded entry before newest.
+	if len(lv.listBox.Objects) == 0 {
+		t.Fatal("expected listBox.Objects to be populated")
+	}
+	foundLoadBtnAtTop := false
+	var walkObj func(obj fyne.CanvasObject)
+	walkObj = func(obj fyne.CanvasObject) {
+		if obj == nil {
+			return
+		}
+		if btn, ok := obj.(*widget.Button); ok && strings.Contains(btn.Text, "Load Older Events") {
+			foundLoadBtnAtTop = true
+		}
+		if c, ok := obj.(*fyne.Container); ok {
+			for _, child := range c.Objects {
+				walkObj(child)
+			}
+		}
+	}
+	walkObj(lv.listBox.Objects[0])
+	if !foundLoadBtnAtTop {
+		t.Fatalf("expected Load Older Events button at index 0 in scroll-up mode")
+	}
+
+	// Verify oldest-to-newest display order across cached rows using Y positions (up-ev-050 above up-ev-149).
+	lv.mu.Lock()
+	oldestRow := lv.rowCache["up-ev-050"]
+	newestRow := lv.rowCache["up-ev-149"]
+	lv.mu.Unlock()
+	if oldestRow == nil || newestRow == nil {
+		t.Fatalf("expected up-ev-050 and up-ev-149 in rowCache, got oldest=%v newest=%v", oldestRow != nil, newestRow != nil)
+	}
+	if oldestRow.root.Position().Y >= newestRow.root.Position().Y {
+		t.Fatalf("expected oldest row Y (%.1f) < newest row Y (%.1f) in scroll-up mode",
+			oldestRow.root.Position().Y, newestRow.root.Position().Y)
+	}
+
+	// 3. Scroll-up infinite scroll: scrolling near top (pos.Y = 20) loads the remaining 50 entries and preserves Offset.Y > 20.
+	lv.listScroll.Offset.Y = 20
+	lv.listScroll.OnScrolled(fyne.NewPos(0, 20))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		lv.mu.Lock()
+		cur := len(lv.entries)
+		loading := lv.loadingMore
+		lv.mu.Unlock()
+		if cur == 150 && !loading {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	lv.renderWG.Wait()
+
+	lv.mu.Lock()
+	afterLen := len(lv.entries)
+	lv.mu.Unlock()
+	if afterLen != 150 {
+		t.Fatalf("expected 150 entries after top-edge infinite scroll, got %d", afterLen)
+	}
+	uiRenderMu.Lock()
+	gotOffsetY := lv.listScroll.Offset.Y
+	uiRenderMu.Unlock()
+	if gotOffsetY <= 20 {
+		t.Fatalf("expected listScroll.Offset.Y to advance beyond 20 to preserve viewport after prepending older rows, got %.1f", gotOffsetY)
+	}
+}
+
+func TestLogsViewPresetInheritanceAndOverridesForLayout(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	parentWin := testApp.NewWindow("Parent Logs")
+	defer parentWin.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Logging.ChatScrollDirection = config.ScrollDirectionDown
+	cfg.Logging.SummaryPosition = config.SummaryPositionTop
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	parentLV := NewLogsView(parentWin, sess)
+	defer parentLV.Close()
+	parentWin.SetContent(parentLV.Build())
+
+	inheritPreset := config.LiveLogPreset{
+		ID:          "inherit-layout",
+		Name:        "Inherit Layout",
+		SessionMode: "all",
+		ShowSummary: true,
+	}
+	overridePreset := config.LiveLogPreset{
+		ID:              "override-layout",
+		Name:            "Override Layout",
+		SessionMode:     "all",
+		ShowSummary:     true,
+		ScrollDirection: config.ScrollDirectionDown,
+		SummaryPosition: config.SummaryPositionTop,
+	}
+
+	wInherit := parentLV.OpenLiveLogWindow(inheritPreset)
+	if wInherit == nil {
+		t.Fatal("expected inherited live log window to open")
+	}
+	wOverride := parentLV.OpenLiveLogWindow(overridePreset)
+	if wOverride == nil {
+		t.Fatal("expected override live log window to open")
+	}
+
+	parentLV.mu.Lock()
+	lwInherit := parentLV.openLiveWindows[inheritPreset.ID]
+	lwOverride := parentLV.openLiveWindows[overridePreset.ID]
+	parentLV.mu.Unlock()
+
+	if lwInherit.view.effectiveScrollDirection() != config.ScrollDirectionDown || lwInherit.view.effectiveSummaryPosition() != config.SummaryPositionTop {
+		t.Fatalf("unexpected initial inherited layout: dir=%q sum=%q", lwInherit.view.effectiveScrollDirection(), lwInherit.view.effectiveSummaryPosition())
+	}
+
+	// Update global defaults -> inherited window updates, override window stays on explicit overrides.
+	_ = sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.ChatScrollDirection = config.ScrollDirectionUp
+		c.Logging.SummaryPosition = config.SummaryPositionBottom
+	})
+	parentLV.ApplyLogLayout()
+
+	if lwInherit.view.effectiveScrollDirection() != config.ScrollDirectionUp || lwInherit.view.effectiveSummaryPosition() != config.SummaryPositionBottom {
+		t.Fatalf("expected inherited window to follow global update (up/bottom), got dir=%q sum=%q",
+			lwInherit.view.effectiveScrollDirection(), lwInherit.view.effectiveSummaryPosition())
+	}
+	if lwOverride.view.effectiveScrollDirection() != config.ScrollDirectionDown || lwOverride.view.effectiveSummaryPosition() != config.SummaryPositionTop {
+		t.Fatalf("expected override window to retain down/top, got dir=%q sum=%q",
+			lwOverride.view.effectiveScrollDirection(), lwOverride.view.effectiveSummaryPosition())
+	}
+
+	// Applying a new preset directly updates overrides cleanly.
+	lwOverride.view.applyLivePreset(config.LiveLogPreset{
+		ID:              "override-layout",
+		Name:            "Override Layout",
+		SessionMode:     "all",
+		ShowSummary:     true,
+		ScrollDirection: config.ScrollDirectionUp,
+		SummaryPosition: config.SummaryPositionBottom,
+	})
+	if lwOverride.view.effectiveScrollDirection() != config.ScrollDirectionUp || lwOverride.view.effectiveSummaryPosition() != config.SummaryPositionBottom {
+		t.Fatalf("expected applyLivePreset to apply up/bottom, got dir=%q sum=%q",
+			lwOverride.view.effectiveScrollDirection(), lwOverride.view.effectiveSummaryPosition())
+	}
+}
+
+func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("Test Log Colorization")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	style := ws.DefaultChatTTSOverlayStyle()
+	style.PlatformRowColors = true
+	style.PlatformBgTwitch = "#221144"
+	style.PlatformNameColors = true
+	style.UseUserNameColors = true
+	style.EventTypeColors = true
+	style.EventColorPositive = "#ff2266"
+	style.EventColorActionable = "#ffaa00"
+	style.EventColorMod = "#ee1122"
+	style.ShowUserAvatars = true
+	style.PlatformBadgeMode = "both"
+	cfg.WebSocket.OverlayStyleJSON = style.MarshalJSONString()
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	lv.SetAvatarCache(NewAvatarCache(t.TempDir(), nil))
+	w.SetContent(lv.listBox)
+	w.Resize(fyne.NewSize(1000, 600))
+
+	// Default synced mode inherits Chat Overlay style
+	if !cfg.Logging.EffectiveUseChatOverlayStyle() {
+		t.Fatal("expected EffectiveUseChatOverlayStyle() to default to true")
+	}
+
+	// Build Log Appearance card and verify initial synced state
+	card := lv.BuildLogAppearanceCard()
+	if card == nil || lv.logStyleEd == nil {
+		t.Fatal("expected BuildLogAppearanceCard to initialize logStyleEd")
+	}
+	lv.logStyleEd.syncSave = true
+	if !lv.logStyleEd.useChatOverlayCheck.Checked {
+		t.Fatal("expected useChatOverlayCheck to be checked by default")
+	}
+	if lv.logStyleEd.customBox.Visible() {
+		t.Fatal("expected customBox to be hidden while synced")
+	}
+
+	// Test row rendering across chat + all event categories, dark color lift, badges, and avatars
+	lv.mu.Lock()
+	lv.entries = []eventlog.Entry{
+		{ID: "chat-tw", CreatedAt: time.Now(), Platform: "twitch", Kind: "message", UserName: "darkuser", UserColor: "#000080", RawText: "Hello"},
+		{ID: "ev-follow", CreatedAt: time.Now(), Platform: "youtube", Kind: "follow", UserName: "follower1", RawText: "followed"},
+		{ID: "ev-gsub", CreatedAt: time.Now(), Platform: "twitch", Kind: "gift_sub", UserName: "gifter", RawText: "gifted sub"},
+		{ID: "ev-cheer", CreatedAt: time.Now(), Platform: "twitch", Kind: "cheer", UserName: "cheerer", RawText: "Cheer100"},
+		{ID: "ev-sc", CreatedAt: time.Now(), Platform: "youtube", Kind: "super_chat", UserName: "superfan", RawText: "$10"},
+		{ID: "ev-raid", CreatedAt: time.Now(), Platform: "kick", Kind: "raid", UserName: "raider", RawText: "raid"},
+		{ID: "ev-redeem", CreatedAt: time.Now(), Platform: "twitch", Kind: "redemption", UserName: "redeemer", RawText: "hydrate"},
+		{ID: "ev-streak", CreatedAt: time.Now(), Platform: "twitch", Kind: "watch_streak", UserName: "streaker", RawText: "5 streams"},
+		{ID: "ev-like", CreatedAt: time.Now(), Platform: "tiktok", Kind: "like", UserName: "liker", RawText: "liked"},
+		{ID: "ev-held", CreatedAt: time.Now(), Platform: "twitch", Kind: "message", Outcome: eventlog.OutcomeHeldForReview, UserName: "held", RawText: "held msg"},
+		{ID: "ev-mod", CreatedAt: time.Now(), Platform: "twitch", Kind: "moderation", Outcome: eventlog.OutcomeModerationEvent, UserName: "mod", RawText: "deleted msg"},
+		{ID: "ev-announce", CreatedAt: time.Now(), Platform: "twitch", Kind: "announcement", UserName: "broadcaster", RawText: "stream update"},
+	}
+	lv.totalCount = len(lv.entries)
+	lv.mu.Unlock()
+
+	lv.renderEntries()
+
+	lv.mu.Lock()
+	chatCached := lv.rowCache["chat-tw"]
+	followCached := lv.rowCache["ev-follow"]
+	gsubCached := lv.rowCache["ev-gsub"]
+	redeemCached := lv.rowCache["ev-redeem"]
+	heldCached := lv.rowCache["ev-held"]
+	modCached := lv.rowCache["ev-mod"]
+	announceCached := lv.rowCache["ev-announce"]
+	lv.mu.Unlock()
+
+	if chatCached == nil || followCached == nil || gsubCached == nil || redeemCached == nil || heldCached == nil || modCached == nil || announceCached == nil {
+		t.Fatal("expected all test rows in rowCache")
+	}
+
+	// Platform background applied to chat-tw and announcement (announcements stay uncolored like normal chat)
+	wantTwitchBg, _ := parseHexColor("#221144")
+	wantTwitchOddBg := color.NRGBA{R: wantTwitchBg.R + 6, G: wantTwitchBg.G + 9, B: wantTwitchBg.B + 12, A: wantTwitchBg.A}
+	if chatCached.rowBg.FillColor != wantTwitchBg {
+		t.Fatalf("expected twitch chat row bg %v, got %v", wantTwitchBg, chatCached.rowBg.FillColor)
+	}
+	if announceCached.rowBg.FillColor != wantTwitchOddBg {
+		t.Fatalf("expected announcement row bg %v (same as normal odd chat row), got %v", wantTwitchOddBg, announceCached.rowBg.FillColor)
+	}
+	wantActionable, _ := parseHexColor("#ffaa00")
+	if redeemCached.rowBg.FillColor != wantActionable {
+		t.Fatalf("expected redemption row bg %v, got %v", wantActionable, redeemCached.rowBg.FillColor)
+	}
+	if heldCached.rowBg.FillColor != wantActionable {
+		t.Fatalf("expected held_for_review row bg %v (solid, unaffected by zebra striping), got %v", wantActionable, heldCached.rowBg.FillColor)
+	}
+	wantMod, _ := parseHexColor("#ee1122")
+	if modCached.rowBg.FillColor != wantMod {
+		t.Fatalf("expected moderation row bg %v, got %v", wantMod, modCached.rowBg.FillColor)
+	}
+
+	// Per-platform event colors override global event colors when EventColorsByPlatform is enabled
+	byPlatStyle := style
+	byPlatStyle.PlatformRowColors = false
+	byPlatStyle.EventColorPositive = "#34d399"
+	byPlatStyle.PlatformEventColors = map[string]ws.PlatformEventColors{
+		"twitch":  {Positive: "#9146ff"},
+		"youtube": {Positive: "#ff0000"},
+	}
+	byPlatStyle.EventColorsByPlatform = true
+	twBg := resolveLogRowColors(0, eventlog.Entry{Platform: "twitch", Kind: "follow"}, byPlatStyle)
+	ytBg := resolveLogRowColors(0, eventlog.Entry{Platform: "youtube", Kind: "follow"}, byPlatStyle)
+	wantTwBg, _ := parseHexColor("#9146ff")
+	wantYtBg, _ := parseHexColor("#ff0000")
+	if twBg != wantTwBg || ytBg != wantYtBg {
+		t.Fatalf("expected per-platform solid bgs twitch=%v youtube=%v, got %v / %v", wantTwBg, wantYtBg, twBg, ytBg)
+	}
+	byPlatStyle.EventColorsByPlatform = false
+	globalBg := resolveLogRowColors(0, eventlog.Entry{Platform: "twitch", Kind: "follow"}, byPlatStyle)
+	wantGlobalBg, _ := parseHexColor("#34d399")
+	if globalBg != wantGlobalBg {
+		t.Fatalf("expected global solid bg %v when EventColorsByPlatform=false, got %v", wantGlobalBg, globalBg)
+	}
+
+	// Dark user color lifted to readable luminance on dark background, rendered without per-row ThemeOverride
+	userLbl := unwrapHoverCellLabel(chatCached.rowCols.Objects[2])
+	if userLbl == nil {
+		t.Fatal("expected Objects[2] to unwrap to hoverCellLabel even with avatar enabled")
+	}
+	if _, hasOv := chatCached.rowCols.Objects[2].(*fyne.Container).Objects[0].(*container.ThemeOverride); hasOv {
+		t.Fatal("expected userCell Objects[0] NOT to wrap in *container.ThemeOverride")
+	}
+	if padBox, ok := chatCached.rowCols.Objects[0].(*fyne.Container); ok && len(padBox.Objects) > 0 {
+		if _, hasOv := padBox.Objects[0].(*container.ThemeOverride); hasOv {
+			t.Fatal("expected timeCell NOT to wrap in *container.ThemeOverride")
+		}
+	}
+	if _, hasOv := chatCached.rowCols.Objects[3].(*container.ThemeOverride); hasOv {
+		t.Fatal("expected msgCell NOT to wrap in *container.ThemeOverride")
+	}
+	liftedFg := color.NRGBAModel.Convert(userLbl.effectiveColor()).(color.NRGBA)
+	if relativeLuminance(liftedFg) < 0.21 {
+		t.Fatalf("expected dark UserColor #000080 to be lifted for readability, got %v (lum=%v)", liftedFg, relativeLuminance(liftedFg))
+	}
+
+	// Cached-row background tint regression: re-running renderEntries() must NOT overwrite follow/gsub/mod tint back to slate!
+	followBgBefore := followCached.rowBg.FillColor
+	gsubBgBefore := gsubCached.rowBg.FillColor
+	modBgBefore := modCached.rowBg.FillColor
+	if followBgBefore == colorObsidianSlate || gsubBgBefore == colorObsidianSlate || modBgBefore == colorObsidianSlate {
+		t.Fatalf("expected event rows to have tinted backgrounds, got follow=%v gsub=%v mod=%v", followBgBefore, gsubBgBefore, modBgBefore)
+	}
+	lv.renderEntries()
+	if followCached.rowBg.FillColor != followBgBefore {
+		t.Fatalf("cached follow row lost tint on re-render: got %v, want %v", followCached.rowBg.FillColor, followBgBefore)
+	}
+	if gsubCached.rowBg.FillColor != gsubBgBefore {
+		t.Fatalf("cached gift_sub row lost tint on re-render: got %v, want %v", gsubCached.rowBg.FillColor, gsubBgBefore)
+	}
+
+	// Column collapsing when Service is off and ShowStatusIcon is false
+	colsOff := computeLogTableColumnsWithOpts(1000, 1.0, logTableColumnOpts{serviceMode: "off", hideTTS: true})
+	if colsOff.serviceW != 0 || colsOff.ttsW != 0 {
+		t.Fatalf("expected serviceW=0 and ttsW=0 when off/hidden, got svc=%v tts=%v", colsOff.serviceW, colsOff.ttsW)
+	}
+
+	// Uncheck sync toggle -> seeds from active chat overlay style and lets desktop logs customize independently
+	lv.logStyleEd.useChatOverlayCheck.SetChecked(false)
+	if sess.Config().Logging.EffectiveUseChatOverlayStyle() {
+		t.Fatal("expected EffectiveUseChatOverlayStyle() to become false")
+	}
+	if !lv.logStyleEd.customBox.Visible() {
+		t.Fatal("expected customBox to be visible when un-synced")
+	}
+	if lv.logStyleEd.platBgTwitch.ColorHex() != "#221144" {
+		t.Fatalf("expected seeded platBgTwitch '#221144', got %q", lv.logStyleEd.platBgTwitch.ColorHex())
+	}
+
+	lv.logStyleEd.platformBadgeMode.SetSelected("Hidden")
+	lv.logStyleEd.showStatusIcon.SetChecked(false)
+	lv.ApplyLogStyle()
+
+	lv.mu.Lock()
+	chatAfterOff := lv.rowCache["chat-tw"]
+	lv.mu.Unlock()
+	if chatAfterOff == nil {
+		t.Fatal("expected chat-tw rebuilt after ApplyLogStyle")
+	}
+	if chatAfterOff.rowCols.Objects[1].Visible() {
+		t.Fatal("expected Service cell hidden when platformBadgeMode='off'")
+	}
+	if chatAfterOff.rowCols.Objects[4].Visible() {
+		t.Fatal("expected TTS Status cell hidden when showStatusIcon=false")
+	}
+
+	// Verify effectiveLogStyle / effectiveColumnOpts caching across repeated layout passes and ApplyLogStyle refresh
+	lv.mu.Lock()
+	if !lv.styleCached {
+		lv.mu.Unlock()
+		t.Fatal("expected styleCached=true after render")
+	}
+	lv.mu.Unlock()
+	chatAfterOff.rowLayout.Layout(chatAfterOff.rowCols.Objects, fyne.NewSize(960, 48))
+	_ = chatAfterOff.rowLayout.MinSize(chatAfterOff.rowCols.Objects)
+	if got := lv.effectiveColumnOpts(); got.serviceMode != "off" || !got.hideTTS {
+		t.Fatalf("expected cached column opts serviceMode='off' hideTTS=true, got %+v", got)
+	}
+
+	// Hidden tab defers rebuild via renderDirty until activated again
+	lv.SetTabActive(false)
+	lv.logStyleEd.platformBadgeMode.SetSelected(platformBadgeModeToLabel("tag"))
+	lv.ApplyLogStyle()
+	lv.mu.Lock()
+	dirtyWhenHidden := lv.renderDirty
+	cacheCleared := len(lv.rowCache) == 0
+	lv.mu.Unlock()
+	if !dirtyWhenHidden || !cacheCleared {
+		t.Fatalf("expected deferred renderDirty=true and cleared rowCache when inactive, got dirty=%v cleared=%v", dirtyWhenHidden, cacheCleared)
+	}
+	lv.SetTabActive(true)
+	lv.mu.Lock()
+	rebuilt := lv.rowCache["chat-tw"]
+	lv.mu.Unlock()
+	if rebuilt == nil || !rebuilt.rowCols.Objects[1].Visible() {
+		t.Fatal("expected rowCache rebuilt and Service cell visible after SetTabActive(true)")
+	}
+}
+
+func TestLogsViewWhiteBackgroundAndUserGrouping(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("Test Grouping")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Logging.ChatScrollDirection = config.ScrollDirectionDown
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	_ = lv.BuildRetentionCard()
+	_ = lv.BuildChatDisplayCard()
+	w.SetContent(lv.Build())
+	w.Resize(fyne.NewSize(1000, 700))
+
+	if lv.listBg == nil || lv.listBg.FillColor != colorLogViewportBg {
+		t.Fatalf("expected white log viewport background %v, got %v", colorLogViewportBg, lv.listBg)
+	}
+
+	// Empty state renders dark readable text against the white background.
+	lv.mu.Lock()
+	lv.entries = nil
+	lv.totalCount = 0
+	lv.mu.Unlock()
+	lv.renderEntries()
+	if len(lv.listBox.Objects) != 1 {
+		t.Fatalf("expected 1 empty-state object, got %d", len(lv.listBox.Objects))
+	}
+	foundDarkEmpty := false
+	var walkEmpty func(obj fyne.CanvasObject)
+	walkEmpty = func(obj fyne.CanvasObject) {
+		if obj == nil {
+			return
+		}
+		if txt, ok := obj.(*canvas.Text); ok && txt.Text == "No matching log entries found." {
+			if txt.Color == colorLogViewportMutedText {
+				foundDarkEmpty = true
+			}
+		}
+		if c, ok := obj.(*fyne.Container); ok {
+			for _, child := range c.Objects {
+				walkEmpty(child)
+			}
+		}
+	}
+	walkEmpty(lv.listBox.Objects[0])
+	if !foundDarkEmpty {
+		t.Fatal("expected empty-state label to use dark contrast text on white background")
+	}
+
+	day2 := time.Date(2026, 12, 5, 18, 0, 0, 0, time.Local)
+	day1 := time.Date(2026, 12, 4, 23, 50, 0, 0, time.Local)
+	// Stored newest-first matching EventLogger.Query DESC order.
+	baseEntries := []eventlog.Entry{
+		{ID: "msg-a3", CreatedAt: day2.Add(30 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "third"},
+		{ID: "msg-a2", CreatedAt: day2.Add(20 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "second"},
+		{ID: "ev-sub", CreatedAt: day2.Add(15 * time.Second), Platform: "twitch", Kind: "sub", IsPaidOrEvent: true, UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "subscribed"},
+		{ID: "msg-a1", CreatedAt: day2.Add(10 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "first"},
+		{ID: "msg-b1", CreatedAt: day2.Add(5 * time.Second), Platform: "youtube", Kind: "chat", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "yt hello"},
+		{ID: "msg-c1", CreatedAt: day1.Add(20 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "day1 later"},
+		{ID: "msg-c0", CreatedAt: day1.Add(10 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "day1 earlier"},
+	}
+
+	lv.mu.Lock()
+	lv.entries = slices.Clone(baseEntries)
+	lv.totalCount = len(baseEntries)
+	lv.mu.Unlock()
+	lv.renderEntries()
+
+	// Grouping disabled by default: every row shows user & divider.
+	for _, id := range []string{"msg-a3", "msg-a2", "ev-sub", "msg-a1", "msg-b1", "msg-c1", "msg-c0"} {
+		r := lv.rowCache[id]
+		if r == nil || r.grouped {
+			t.Fatalf("expected %s ungrouped when disabled, got %+v", id, r)
+		}
+		if unwrapHoverCellLabel(r.rowCols.Objects[2]) == nil {
+			t.Fatalf("expected %s to render username label when ungrouped", id)
+		}
+		if r.divider == nil || !r.divider.Visible() {
+			t.Fatalf("expected %s divider visible when ungrouped", id)
+		}
+	}
+
+	// Enable grouping via UI check -> Scroll Down (newest at top): topmost message of each run keeps header.
+	if lv.groupMessagesCheck == nil {
+		t.Fatal("expected groupMessagesCheck initialized")
+	}
+	lv.groupMessagesCheck.SetChecked(true)
+	if !sess.Config().Logging.GroupConsecutiveMessages {
+		t.Fatal("expected Logging.GroupConsecutiveMessages=true after checking groupMessagesCheck")
+	}
+
+	assertRowState := func(id string, wantGrouped, wantDividerVis, wantFlush bool) {
+		t.Helper()
+		r := lv.rowCache[id]
+		if r == nil {
+			t.Fatalf("missing rowCache entry %q", id)
+		}
+		if r.grouped != wantGrouped {
+			t.Fatalf("%s grouped=%v, want %v", id, r.grouped, wantGrouped)
+		}
+		hasUser := unwrapHoverCellLabel(r.rowCols.Objects[2]) != nil
+		if hasUser == wantGrouped {
+			t.Fatalf("%s user label presence=%v, want %v", id, hasUser, !wantGrouped)
+		}
+		hasSvcChildren := len(r.rowCols.Objects[1].(*fyne.Container).Objects) > 0
+		if hasSvcChildren == wantGrouped {
+			t.Fatalf("%s service cell children=%v, want %v", id, hasSvcChildren, !wantGrouped)
+		}
+		if r.divider == nil || r.divider.Visible() != wantDividerVis {
+			t.Fatalf("%s divider visible=%v, want %v", id, r.divider != nil && r.divider.Visible(), wantDividerVis)
+		}
+		if gotFlush := lv.listLayout.flushMap()[r.root]; gotFlush != wantFlush {
+			t.Fatalf("%s flushWithPrev=%v, want %v", id, gotFlush, wantFlush)
+		}
+	}
+
+	assertRowState("msg-a3", false, false, false)
+	assertRowState("msg-a2", true, true, true)
+	assertRowState("ev-sub", false, true, false)
+	assertRowState("msg-a1", false, true, false)
+	assertRowState("msg-b1", false, true, false)
+	assertRowState("msg-c1", false, false, false)
+	assertRowState("msg-c0", true, true, true)
+
+	if lv.rowCache["msg-a3"].rowBg.FillColor != lv.rowCache["msg-a2"].rowBg.FillColor {
+		t.Fatalf("expected grouped rows msg-a3 and msg-a2 to share zebra bg (%v vs %v)",
+			lv.rowCache["msg-a3"].rowBg.FillColor, lv.rowCache["msg-a2"].rowBg.FillColor)
+	}
+
+	// Live append in Scroll Down from the same user promotes new top header and collapses previous top row.
+	lv.mu.Lock()
+	lv.entries = append([]eventlog.Entry{
+		{ID: "msg-a4", CreatedAt: day2.Add(40 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "fourth"},
+	}, lv.entries...)
+	lv.totalCount = len(lv.entries)
+	lv.mu.Unlock()
+	lv.renderEntries()
+
+	assertRowState("msg-a4", false, false, false)
+	assertRowState("msg-a3", true, false, true)
+	assertRowState("msg-a2", true, true, true)
+
+	// Switch to Scroll Up (newest at bottom): oldest message of each run gets header, newer rows collapse.
+	_ = sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.ChatScrollDirection = config.ScrollDirectionUp
+	})
+	lv.ApplyLogLayout()
+
+	assertRowState("msg-c0", false, false, false)
+	assertRowState("msg-c1", true, true, true)
+	assertRowState("msg-b1", false, true, false)
+	assertRowState("msg-a1", false, true, false)
+	assertRowState("ev-sub", false, true, false)
+	assertRowState("msg-a2", false, false, false)
+	assertRowState("msg-a3", true, false, true)
+	assertRowState("msg-a4", true, true, true)
+
+	if lv.rowCache["msg-a2"].rowBg.FillColor != lv.rowCache["msg-a3"].rowBg.FillColor ||
+		lv.rowCache["msg-a3"].rowBg.FillColor != lv.rowCache["msg-a4"].rowBg.FillColor {
+		t.Fatalf("expected scroll-up group msg-a2..a4 to share zebra color")
+	}
+
+	// Zero-chrome pop-out window has white background and respects preset inheritance + explicit override.
+	inheritPreset := config.LiveLogPreset{ID: "pop-inherit", Name: "Pop Inherit", SessionMode: "all"}
+	overridePreset := config.LiveLogPreset{ID: "pop-off", Name: "Pop Off", SessionMode: "all", GroupMessages: config.PresetToggleOff}
+	if lv.OpenLiveLogWindow(inheritPreset) == nil || lv.OpenLiveLogWindow(overridePreset) == nil {
+		t.Fatal("expected live log pop-out windows to open")
+	}
+	lv.mu.Lock()
+	lwInherit := lv.openLiveWindows[inheritPreset.ID]
+	lwOverride := lv.openLiveWindows[overridePreset.ID]
+	lv.mu.Unlock()
+
+	if lwInherit.view.listBg == nil || lwInherit.view.listBg.FillColor != colorLogViewportBg {
+		t.Fatal("expected pop-out zero-chrome view to have white background")
+	}
+	if !lwInherit.view.effectiveGroupMessages() {
+		t.Fatal("expected inherited preset to inherit GroupConsecutiveMessages=true")
+	}
+	if lwOverride.view.effectiveGroupMessages() {
+		t.Fatal("expected explicit 'off' preset override to keep grouping disabled")
+	}
+	_ = sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.GroupConsecutiveMessages = false
+	})
+	lv.ApplyLogLayout()
+	if lwInherit.view.effectiveGroupMessages() {
+		t.Fatal("expected inherited preset to follow global GroupConsecutiveMessages=false update")
+	}
+	lwOverride.view.applyLivePreset(config.LiveLogPreset{
+		ID:            "pop-off",
+		Name:          "Pop Off",
+		SessionMode:   "all",
+		GroupMessages: config.PresetToggleOn,
+	})
+	if !lwOverride.view.effectiveGroupMessages() {
+		t.Fatal("expected applyLivePreset with GroupMessages='on' to enable grouping")
+	}
+}
+
+func TestLiveLogPresetDirectFilterAndLegacyLabels(t *testing.T) {
+	if got := canonicalPlatformOption("twitch"); got != "Twitch" {
+		t.Fatalf("canonicalPlatformOption(twitch) = %q, want Twitch", got)
+	}
+	if got := canonicalPlatformOption("all platforms"); got != platformOptionAll {
+		t.Fatalf("canonicalPlatformOption(all platforms) = %q, want %q", got, platformOptionAll)
+	}
+	if got := canonicalEventTypeOption("chat"); got != eventTypeChatOnly {
+		t.Fatalf("canonicalEventTypeOption(chat) = %q, want %q", got, eventTypeChatOnly)
+	}
+	if got := canonicalEventTypeOption("Stream Alerts & Paid Only"); got != eventTypeAlertsOnly {
+		t.Fatalf("canonicalEventTypeOption(legacy alerts) = %q, want %q", got, eventTypeAlertsOnly)
+	}
+	if got := canonicalEventTypeOption("Subs & GiftSubs"); got != eventTypeSubs {
+		t.Fatalf("canonicalEventTypeOption(legacy subs) = %q, want %q", got, eventTypeSubs)
+	}
+	if got := canonicalOutcomeOption("All Events"); got != outcomeLabelAll {
+		t.Fatalf("canonicalOutcomeOption(All Events) = %q, want %q", got, outcomeLabelAll)
+	}
+	if got := canonicalOutcomeOption("spoken_only"); got != outcomeLabelSpoken {
+		t.Fatalf("canonicalOutcomeOption(spoken_only) = %q, want %q", got, outcomeLabelSpoken)
+	}
+	if got := canonicalOutcomeOption("Passed Filters (Spoken + Queued)"); got != outcomeLabelPassed {
+		t.Fatalf("canonicalOutcomeOption(legacy passed) = %q, want %q", got, outcomeLabelPassed)
+	}
+
+	for _, dp := range config.DefaultLiveLogPresets() {
+		if dp.Outcome != outcomeLabelAll {
+			t.Fatalf("default preset %q Outcome = %q, want %q", dp.ID, dp.Outcome, outcomeLabelAll)
+		}
+	}
+
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	w := appObj.NewWindow("TestPresetDirect")
+	defer w.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "events.db")
+	backend, err := eventlog.NewSQLiteBackend(dbPath)
+	if err != nil {
+		t.Fatalf("failed to open sqlite backend: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	mgr := eventlog.NewManager(eventlog.RetentionPolicy{
+		ChatRetentionDays:  30,
+		EventRetentionDays: 90,
+	}, backend)
+	defer func() { _ = mgr.Close() }()
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	sess.SetEventLogger(mgr)
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, entry := range []*eventlog.Entry{
+		{
+			ID:            "tw-chat-spoken",
+			CreatedAt:     now.Add(-4 * time.Minute),
+			Platform:      "twitch",
+			Channel:       "streamer",
+			Kind:          "message",
+			UserID:        "u1",
+			UserName:      "alice",
+			RawText:       "hello twitch",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "tw-follow-spoken",
+			CreatedAt:     now.Add(-3 * time.Minute),
+			Platform:      "twitch",
+			Channel:       "streamer",
+			Kind:          "follow",
+			UserID:        "u2",
+			UserName:      "bob",
+			RawText:       "bob followed",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "yt-chat-spoken",
+			CreatedAt:     now.Add(-2 * time.Minute),
+			Platform:      "youtube",
+			Channel:       "streamer",
+			Kind:          "message",
+			UserID:        "u3",
+			UserName:      "carol",
+			RawText:       "hello youtube",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       eventlog.OutcomeSpoken,
+		},
+		{
+			ID:            "tw-chat-filtered",
+			CreatedAt:     now.Add(-1 * time.Minute),
+			Platform:      "twitch",
+			Channel:       "streamer",
+			Kind:          "message",
+			UserID:        "u4",
+			UserName:      "dave",
+			RawText:       "blocked message",
+			PassedFilters: false,
+			Spoken:        false,
+			Outcome:       eventlog.OutcomeDroppedReadRules,
+		},
+	} {
+		if err := mgr.Append(ctx, entry); err != nil {
+			t.Fatalf("Append %s failed: %v", entry.ID, err)
+		}
+	}
+
+	popView := NewLogsView(w, sess)
+	defer popView.Close()
+	obj := popView.buildZeroChrome(config.LiveLogPreset{
+		ID:          "p-legacy",
+		Name:        "Legacy Alerts",
+		SessionMode: "all",
+		Platform:    "twitch",
+		EventType:   "alerts",
+		Outcome:     "spoken_only",
+		HideBots:    true,
+	})
+	if obj == nil {
+		t.Fatal("expected non-nil zero-chrome content")
+	}
+	if popView.platformSel != nil || popView.eventTypeSel != nil || popView.outcomeSel != nil || popView.sessionSel != nil {
+		t.Fatal("expected zero-chrome view not to allocate filter drawer Select widgets")
+	}
+
+	f := popView.currentFilter()
+	if f.Platform != "twitch" || f.KindFilter != "alerts" || f.OutcomeMode != eventlog.FilterOutcomeSpokenOnly {
+		t.Fatalf("unexpected direct preset filter: %+v", f)
+	}
+
+	popView.mu.Lock()
+	gotIDs := make([]string, len(popView.entries))
+	for i, e := range popView.entries {
+		gotIDs[i] = e.ID
+	}
+	popView.mu.Unlock()
+	if !slices.Equal(gotIDs, []string{"tw-follow-spoken"}) {
+		t.Fatalf("zero-chrome filtered entries = %v, want [tw-follow-spoken]", gotIDs)
+	}
+
+	// Re-applying with legacy label strings updates activePreset and query results directly.
+	popView.applyLivePreset(config.LiveLogPreset{
+		ID:          "p-legacy",
+		Name:        "YT Chat",
+		SessionMode: "all",
+		Platform:    "youtube",
+		EventType:   "chat messages only",
+		Outcome:     "All Events",
+		HideBots:    true,
+	})
+	popView.mu.Lock()
+	ytIDs := make([]string, len(popView.entries))
+	for i, e := range popView.entries {
+		ytIDs[i] = e.ID
+	}
+	popView.mu.Unlock()
+	if !slices.Equal(ytIDs, []string{"yt-chat-spoken"}) {
+		t.Fatalf("updated preset entries = %v, want [yt-chat-spoken]", ytIDs)
+	}
+
+	// Closing the view must prevent subsequent RefreshQuery calls from mutating state.
+	popView.Close()
+	if err := mgr.Append(ctx, &eventlog.Entry{
+		ID:            "yt-after-close",
+		CreatedAt:     now,
+		Platform:      "youtube",
+		Channel:       "streamer",
+		Kind:          "message",
+		UserID:        "u5",
+		UserName:      "eve",
+		RawText:       "late event",
+		PassedFilters: true,
+		Spoken:        true,
+		Outcome:       eventlog.OutcomeSpoken,
+	}); err != nil {
+		t.Fatalf("Append yt-after-close failed: %v", err)
+	}
+	popView.RefreshQuery()
+	popView.mu.Lock()
+	afterCloseLen := len(popView.entries)
+	popView.mu.Unlock()
+	if afterCloseLen != 1 {
+		t.Fatalf("entries len after Close()+RefreshQuery() = %d, want unchanged 1", afterCloseLen)
+	}
 }

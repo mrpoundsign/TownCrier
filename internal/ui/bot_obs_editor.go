@@ -31,12 +31,17 @@ type obsSubActionEditor struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 
-	mu          sync.RWMutex
-	scenes      []string
-	sceneItems  []obs.SceneItemInfo
-	inputs      []obs.InputInfo
-	transitions []string
-	filters     []obs.FilterInfo
+	mu                sync.RWMutex
+	scenes            []string
+	sceneItems        []obs.SceneItemInfo
+	inputs            []obs.InputInfo
+	transitions       []string
+	filters           []obs.FilterInfo
+	allSceneOpts      []string
+	allSourceOpts     []string
+	allFilterOpts     []string
+	allInputOpts      []string
+	allTransitionOpts []string
 
 	syncing    bool
 	itemsGen   atomic.Uint64
@@ -59,6 +64,7 @@ type obsSubActionEditor struct {
 	volModeSelect     *widget.Select
 	mediaActionSelect *widget.Select
 	studioModeSelect  *widget.Select
+	streamModeSelect  *widget.Select
 
 	zoomFactorEntry *widget.Entry
 	volPctEntry     *widget.Entry
@@ -123,7 +129,7 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 		op = "set_scene"
 	}
 
-	e.statusLbl = widget.NewLabel("⚪ OBS Disconnected — enter names manually or connect in Bot → OBS Studio")
+	e.statusLbl = widget.NewLabel("OBS Disconnected — enter names manually or connect in Bot → OBS Studio")
 	e.statusLbl.Wrapping = fyne.TextWrapWord
 	e.refreshBtn = widget.NewButtonWithIcon("Refresh OBS Lists", theme.ViewRefreshIcon(), func() {
 		e.hydrateInitial(true)
@@ -150,6 +156,9 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 		if e.syncing {
 			return
 		}
+		e.syncing = true
+		e.sceneEntry.SetOptions(filterSelectOptions(e.allSceneOpts, val))
+		e.syncing = false
 		clean := strings.TrimSpace(val)
 		if clean == "" || clean == obsCurrentSceneOption || e.isKnownScene(clean) {
 			e.triggerSceneItemsRefresh(clean, false)
@@ -166,6 +175,9 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 		if e.syncing {
 			return
 		}
+		e.syncing = true
+		e.sourceEntry.SetOptions(filterSelectOptions(e.allSourceOpts, val))
+		e.syncing = false
 		if e.currentOp() == "set_filter_enabled" {
 			clean := strings.TrimSpace(val)
 			if clean == "" || e.isKnownFilterTarget(clean) {
@@ -177,14 +189,38 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 	e.filterEntry = widget.NewSelectEntry(nil)
 	e.filterEntry.SetPlaceHolder("Select or type filter name")
 	e.filterEntry.SetText(cur.OBSFilter)
+	e.filterEntry.OnChanged = func(val string) {
+		if e.syncing {
+			return
+		}
+		e.syncing = true
+		e.filterEntry.SetOptions(filterSelectOptions(e.allFilterOpts, val))
+		e.syncing = false
+	}
 
 	e.inputEntry = widget.NewSelectEntry(nil)
 	e.inputEntry.SetPlaceHolder("Select or type input name")
 	e.inputEntry.SetText(cur.OBSInput)
+	e.inputEntry.OnChanged = func(val string) {
+		if e.syncing {
+			return
+		}
+		e.syncing = true
+		e.inputEntry.SetOptions(filterSelectOptions(e.allInputOpts, val))
+		e.syncing = false
+	}
 
 	e.transitionEntry = widget.NewSelectEntry(nil)
 	e.transitionEntry.SetPlaceHolder("Select or type transition name")
 	e.transitionEntry.SetText(cur.OBSTransition)
+	e.transitionEntry.OnChanged = func(val string) {
+		if e.syncing {
+			return
+		}
+		e.syncing = true
+		e.transitionEntry.SetOptions(filterSelectOptions(e.allTransitionOpts, val))
+		e.syncing = false
+	}
 
 	e.sceneTargetSelect = widget.NewSelect(botOptionLabels(botOBSSceneTargetOptions), nil)
 	sceneMode := cur.OBSMode
@@ -248,6 +284,13 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 		studioMode = "transition"
 	}
 	e.studioModeSelect.SetSelected(botOptionLabel(botOBSStudioModeOptions, studioMode))
+
+	e.streamModeSelect = widget.NewSelect(botOptionLabels(botOBSStreamModeOptions), nil)
+	streamMode := cur.OBSMode
+	if streamMode == "" {
+		streamMode = "toggle"
+	}
+	e.streamModeSelect.SetSelected(botOptionLabel(botOBSStreamModeOptions, streamMode))
 
 	e.zoomFactorEntry = widget.NewEntry()
 	e.zoomFactorEntry.SetPlaceHolder("1.25")
@@ -324,11 +367,34 @@ func (e *obsSubActionEditor) initWidgets(cur config.BotSubActionDef) {
 
 	e.fieldsBox = container.NewVBox()
 	topBar := container.NewBorder(nil, nil, nil, e.refreshBtn, e.statusLbl)
+	opPickerRow := newSearchableSelectTrigger(e.opSelect, "Select OBS operation...", func() {
+		openSearchablePickerDialog(
+			e.win,
+			"Pick OBS Operation",
+			"Search OBS operations (e.g. scene, mute, zoom, filter)...",
+			botOBSOperationPickerItems(),
+			e.currentOp(),
+			func(it botPickerItem) {
+				e.opSelect.SetSelected(it.Label)
+			},
+		)
+	})
 	e.root = container.NewVBox(
 		topBar,
-		widget.NewForm(widget.NewFormItem("OBS Operation", e.opSelect)),
+		widget.NewForm(widget.NewFormItem("OBS Operation", opPickerRow)),
 		e.fieldsBox,
 	)
+}
+
+func (e *obsSubActionEditor) applySelectEntryOptions(entry *widget.SelectEntry, store *[]string, opts []string) {
+	*store = slices.Clone(opts)
+	if entry == nil {
+		return
+	}
+	prevSync := e.syncing
+	e.syncing = true
+	entry.SetOptions(filterSelectOptions(*store, entry.Text))
+	e.syncing = prevSync
 }
 
 func (e *obsSubActionEditor) currentOp() string {
@@ -459,7 +525,10 @@ func (e *obsSubActionEditor) rebuildFields() {
 	case "studio_mode":
 		items = append(items, widget.NewFormItem("Studio Action", e.studioModeSelect))
 
-	case "toggle_record", "toggle_stream", "save_replay":
+	case "toggle_stream":
+		items = append(items, widget.NewFormItem("Streaming Action", e.streamModeSelect))
+
+	case "toggle_record", "save_replay":
 		extras = append(extras, widget.NewLabel("No extra parameters required."))
 
 	case "custom_request":
@@ -484,10 +553,10 @@ func labelledEntry(lbl string, ent *widget.Entry) fyne.CanvasObject {
 
 func (e *obsSubActionEditor) hydrateInitial(forceRefresh bool) {
 	if e.obsClient == nil || !e.obsClient.IsConnected() {
-		e.updateStatusText("⚪ OBS Disconnected — enter names manually or connect in Bot → OBS Studio")
+		e.updateStatusText("OBS Disconnected — enter names manually or connect in Bot → OBS Studio")
 		return
 	}
-	e.updateStatusText("🟡 Loading OBS scenes, sources, inputs, and transitions...")
+	e.updateStatusText("Loading OBS scenes, sources, inputs, and transitions...")
 
 	go func() {
 		ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
@@ -514,19 +583,19 @@ func (e *obsSubActionEditor) hydrateInitial(forceRefresh bool) {
 			sceneOpts := make([]string, 0, len(scenes)+1)
 			sceneOpts = append(sceneOpts, obsCurrentSceneOption)
 			sceneOpts = append(sceneOpts, scenes...)
-			e.sceneEntry.SetOptions(sceneOpts)
-			e.transitionEntry.SetOptions(transitions)
+			e.applySelectEntryOptions(e.sceneEntry, &e.allSceneOpts, sceneOpts)
+			e.applySelectEntryOptions(e.transitionEntry, &e.allTransitionOpts, transitions)
 			e.refreshInputOptionsForCurrentOp()
 			e.syncing = false
 
 			if sErr != nil {
-				e.updateStatusText("⚠️ OBS connected, discovery partial: " + sErr.Error())
+				e.updateStatusText("Warning: OBS connected, discovery partial: " + sErr.Error())
 			} else {
 				cur := snap.CurrentScene
 				if cur == "" {
 					cur = "(unknown)"
 				}
-				e.updateStatusText(fmt.Sprintf("🟢 OBS Connected — %d scenes, %d inputs, %d transitions (Active: %s)", len(scenes), len(inputs), len(transitions), cur))
+				e.updateStatusText(fmt.Sprintf("OBS Connected — %d scenes, %d inputs, %d transitions (Active: %s)", len(scenes), len(inputs), len(transitions), cur))
 			}
 
 			nextScene := e.normalizeSceneText()
@@ -570,7 +639,7 @@ func (e *obsSubActionEditor) triggerSceneItemsRefresh(scene string, forceRefresh
 			if e.ctx.Err() != nil || e.itemsGen.Load() != gen {
 				return
 			}
-			e.sourceEntry.SetOptions(opts)
+			e.applySelectEntryOptions(e.sourceEntry, &e.allSourceOpts, opts)
 		})
 	}()
 }
@@ -621,23 +690,23 @@ func (e *obsSubActionEditor) triggerFilterRefreshForTarget(target string) {
 			if e.ctx.Err() != nil || e.filtersGen.Load() != gen {
 				return
 			}
-			e.filterEntry.SetOptions(opts)
+			e.applySelectEntryOptions(e.filterEntry, &e.allFilterOpts, opts)
 		})
 	}()
 }
 
 func (e *obsSubActionEditor) snapshotTransformFromOBS() {
 	if e.obsClient == nil || !e.obsClient.IsConnected() {
-		e.snapshotStatLbl.SetText("⚠️ Connect to OBS Studio first to snapshot a transform.")
+		e.snapshotStatLbl.SetText("Warning: Connect to OBS Studio first to snapshot a transform.")
 		return
 	}
 	scene := e.normalizeSceneText()
 	source := strings.TrimSpace(e.sourceEntry.Text)
 	if source == "" {
-		e.snapshotStatLbl.SetText("⚠️ Select or enter a Source name first.")
+		e.snapshotStatLbl.SetText("Warning: Select or enter a Source name first.")
 		return
 	}
-	e.snapshotStatLbl.SetText("⏳ Reading current transform from OBS...")
+	e.snapshotStatLbl.SetText("Reading current transform from OBS...")
 
 	go func() {
 		ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
@@ -651,7 +720,7 @@ func (e *obsSubActionEditor) snapshotTransformFromOBS() {
 				return
 			}
 			if err != nil {
-				e.snapshotStatLbl.SetText("⚠️ Snapshot failed: " + err.Error())
+				e.snapshotStatLbl.SetText("Warning: Snapshot failed: " + err.Error())
 				return
 			}
 			e.posXEntry.SetText(formatTransformNum(tr.PositionX))
@@ -663,7 +732,7 @@ func (e *obsSubActionEditor) snapshotTransformFromOBS() {
 			e.cropREntry.SetText(formatTransformNum(tr.CropRight))
 			e.cropTEntry.SetText(formatTransformNum(tr.CropTop))
 			e.cropBEntry.SetText(formatTransformNum(tr.CropBottom))
-			e.snapshotStatLbl.SetText(fmt.Sprintf("✓ Captured %q transform (%.0f×%.0f px).", source, tr.Width, tr.Height))
+			e.snapshotStatLbl.SetText(fmt.Sprintf("Captured %q transform (%.0f×%.0f px).", source, tr.Width, tr.Height))
 		})
 	}()
 }
@@ -688,7 +757,7 @@ func (e *obsSubActionEditor) refreshInputOptionsForCurrentOp() {
 	ordered := make([]string, 0, len(inputs))
 	ordered = append(ordered, preferred...)
 	ordered = append(ordered, others...)
-	e.inputEntry.SetOptions(ordered)
+	e.applySelectEntryOptions(e.inputEntry, &e.allInputOpts, ordered)
 }
 
 func inputMatchesOp(op, kind string) bool {
@@ -790,6 +859,8 @@ func (e *obsSubActionEditor) ApplyTo(dst *config.BotSubActionDef) {
 		dst.OBSMode = botOptionKey(botOBSMediaActionOptions, e.mediaActionSelect.Selected)
 	case "studio_mode":
 		dst.OBSMode = botOptionKey(botOBSStudioModeOptions, e.studioModeSelect.Selected)
+	case "toggle_stream":
+		dst.OBSMode = botOptionKey(botOBSStreamModeOptions, e.streamModeSelect.Selected)
 	default:
 		dst.OBSMode = ""
 	}

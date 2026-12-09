@@ -25,16 +25,26 @@ done
 mkdir -p "$BUILD_DIR" "$BIN_DIR"
 
 ensure_whisper_source() {
-    if [ -d "$WHISPER_SRC_DIR/.git" ]; then
+    if [ -e "$WHISPER_SRC_DIR/.git" ]; then
         local cur_sha
         cur_sha="$(git -C "$WHISPER_SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
+        if [ -z "$cur_sha" ] && [ -f "$WHISPER_SRC_DIR/.git" ] && command -v wslpath >/dev/null 2>&1; then
+            local raw_gitdir wsl_gitdir
+            raw_gitdir="$(sed -n 's/^gitdir:[[:space:]]*//p' "$WHISPER_SRC_DIR/.git" | tr -d '\r')"
+            if [ -n "$raw_gitdir" ]; then
+                wsl_gitdir="$(wslpath -u "$raw_gitdir" 2>/dev/null || true)"
+                if [ -n "$wsl_gitdir" ]; then
+                    cur_sha="$(git --git-dir="$wsl_gitdir" rev-parse HEAD 2>/dev/null || true)"
+                fi
+            fi
+        fi
         if [ "$cur_sha" = "$WHISPER_COMMIT" ]; then
             return 0
         fi
     fi
     echo "==> Fetching pinned ggml-org/whisper.cpp ($WHISPER_COMMIT)..."
     mkdir -p "$WHISPER_SRC_DIR"
-    if [ ! -d "$WHISPER_SRC_DIR/.git" ]; then
+    if [ ! -e "$WHISPER_SRC_DIR/.git" ]; then
         git -C "$WHISPER_SRC_DIR" init -q
         git -C "$WHISPER_SRC_DIR" remote add origin https://github.com/ggml-org/whisper.cpp.git
     fi

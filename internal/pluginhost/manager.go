@@ -1,6 +1,7 @@
 package pluginhost
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -52,10 +53,17 @@ type pluginEntry struct {
 	apiErr       *pluginv1.APIError
 	logs         *logBuffer
 	backend      pluginBackend
+	ws           *wsHub
 
 	eventMu sync.Mutex
 	eventCh chan *pluginv1.OnEventRequest
 	stopEv  chan struct{}
+}
+
+func (e *pluginEntry) stopWS() {
+	if e != nil && e.ws != nil {
+		e.ws.Stop()
+	}
 }
 
 func (e *pluginEntry) setError(apiErr *pluginv1.APIError) {
@@ -183,7 +191,10 @@ func (m *Manager) Start() error {
 func (m *Manager) Reload() error {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
+	return m.reloadLocked()
+}
 
+func (m *Manager) reloadLocked() error {
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
@@ -275,11 +286,15 @@ func (m *Manager) stopAllEntries() {
 
 	for _, ent := range old {
 		ent.stopEventWorker()
+		ent.stopWS()
 		ent.mu.RLock()
 		be := ent.backend
 		ent.mu.RUnlock()
 		if be != nil {
 			_ = be.Close()
+		}
+		if ent.ws != nil {
+			ent.ws.Wait()
 		}
 	}
 }
@@ -291,6 +306,7 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
 		path:    path,
 		state:   StatusError,
 		logs:    &logBuffer{},
+		ws:      newWSHub(),
 	}
 
 	wasmBytes, err := os.ReadFile(path)
@@ -320,6 +336,11 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
 		ent.setError(apiErr)
 		return ent
 	}
+	if apiErr := CheckMinTownCrierVersion(manifest.GetMinTowncrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
+		_ = be.Close()
+		ent.setError(apiErr)
+		return ent
+	}
 
 	if isPluginDisabled(cfg, ent.uuid) {
 		_ = be.Close()
@@ -328,8 +349,11 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
 	}
 
 	ent.backend = be
+	ent.ws.Start(ent)
 	if err := m.initBackend(ent, be); err != nil {
+		ent.ws.Stop()
 		_ = be.Close()
+		ent.ws.Wait()
 		ent.backend = nil
 		ent.setError(&pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
@@ -350,6 +374,7 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) *pluginEn
 		path:    jsonPath,
 		state:   StatusError,
 		logs:    &logBuffer{},
+		ws:      newWSHub(),
 	}
 
 	desc, binPath, shaHex, err := parseNativeDescriptor(jsonPath)
@@ -371,12 +396,33 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) *pluginEn
 		})
 		return ent
 	}
+	if apiErr := CheckMinTownCrierVersion(desc.EffectiveMinTownCrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
+		ent.setError(apiErr)
+		return ent
+	}
 
 	if isPluginDisabled(cfg, ent.uuid) {
 		ent.state = StatusDisabled
 		return ent
 	}
 
+	if cfg != nil {
+		dir := filepath.Dir(jsonPath)
+		id := filepath.Base(dir)
+		if filepath.Dir(dir) == filepath.Join(m.BaseDir(), "native") && cfg.Plugins.TrustedNative[id].PackageSHA256 != "" && ent.uuid != id {
+			ent.setError(&pluginv1.APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, Message: "Curated plugin identity changed. Reinstall the verified release."})
+			return ent
+		}
+		pin := cfg.Plugins.TrustedNative[ent.uuid]
+		if pin.PackageSHA256 != "" {
+			expected := filepath.Join(m.BaseDir(), "native", ent.uuid)
+			sum, err := packageDigest(dir)
+			if err != nil || dir != expected || binPath != pin.BinaryPath || sum != pin.PackageSHA256 || shaHex != pin.SHA256 {
+				ent.setError(&pluginv1.APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, Message: "Curated package verification failed. Open Browse Plugins and reinstall the verified release."})
+				return ent
+			}
+		}
+	}
 	if !isNativeTrusted(cfg, ent.uuid, shaHex) {
 		ent.state = StatusAwaitingTrust
 		return ent
@@ -405,10 +451,18 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) *pluginEn
 		ent.setError(apiErr)
 		return ent
 	}
+	if apiErr := CheckMinTownCrierVersion(manifest.GetMinTowncrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
+		_ = be.Close()
+		ent.setError(apiErr)
+		return ent
+	}
 
 	ent.backend = be
+	ent.ws.Start(ent)
 	if err := m.initBackend(ent, be); err != nil {
+		ent.ws.Stop()
 		_ = be.Close()
+		ent.ws.Wait()
 		ent.backend = nil
 		ent.setError(&pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
@@ -461,6 +515,7 @@ func (m *Manager) Plugins() []PluginStatus {
 	out := make([]PluginStatus, 0, len(m.entries))
 	for _, ent := range m.entries {
 		ent.mu.RLock()
+		var caps []string
 		var perms *pluginv1.Permissions
 		var allowed []string
 		var schema []*pluginv1.SettingField
@@ -470,6 +525,7 @@ func (m *Manager) Plugins() []PluginStatus {
 		var overlayWidgets []*pluginv1.OverlayWidgetDescriptor
 		apiVer := ""
 		if ent.manifest != nil {
+			caps = slices.Clone(ent.manifest.GetRequiredCapabilities())
 			perms = ent.manifest.GetPermissions()
 			if perms != nil {
 				allowed = slices.Clone(perms.GetAllowedHosts())
@@ -501,9 +557,10 @@ func (m *Manager) Plugins() []PluginStatus {
 			Runtime:           ent.runtime,
 			Path:              ent.path,
 			BinaryPath:        ent.binaryPath,
-			BinarySHA256:      ent.binarySHA256,
-			APIVersion:        apiVer,
-			Permissions:       perms,
+			BinarySHA256:         ent.binarySHA256,
+			APIVersion:           apiVer,
+			RequiredCapabilities: caps,
+			Permissions:          perms,
 			AllowedHosts:      allowed,
 			HasGlobalSettings: len(schema) > 0,
 			GlobalSchema:      schema,
@@ -528,6 +585,56 @@ func (m *Manager) Plugins() []PluginStatus {
 		return cmp.Compare(a.Path, b.Path)
 	})
 	return out
+}
+
+// FindRunningPluginByCapability returns the UUID of the first running plugin declaring capability,
+// sorted deterministically by UUID.
+func (m *Manager) FindRunningPluginByCapability(capability string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	want := strings.TrimSpace(capability)
+	if want == "" {
+		return "", false
+	}
+	var matches []string
+	for _, st := range m.Plugins() {
+		if st.State == StatusRunning && slices.Contains(st.RequiredCapabilities, want) && strings.TrimSpace(st.UUID) != "" {
+			matches = append(matches, st.UUID)
+		}
+	}
+	if len(matches) == 0 {
+		return "", false
+	}
+	slices.Sort(matches)
+	return matches[0], true
+}
+
+// FindPluginByCapability returns the status of any discovered plugin declaring capability (or matching
+// the well-known Streamer.bot C# sidecar UUID when awaiting trust before manifest discovery),
+// sorted deterministically by UUID.
+func (m *Manager) FindPluginByCapability(capability string) (PluginStatus, bool) {
+	if m == nil {
+		return PluginStatus{}, false
+	}
+	want := strings.TrimSpace(capability)
+	if want == "" {
+		return PluginStatus{}, false
+	}
+	var matches []PluginStatus
+	for _, st := range m.Plugins() {
+		if slices.Contains(st.RequiredCapabilities, want) ||
+			(want == "compat.streamerbot.v1" && strings.EqualFold(strings.TrimSpace(st.UUID), "com.mrpoundsign.towncrier.sbcompat")) {
+			matches = append(matches, st)
+		}
+	}
+	if len(matches) == 0 {
+		return PluginStatus{}, false
+	}
+	slices.SortFunc(matches, func(a, b PluginStatus) int {
+		return cmp.Compare(strings.ToLower(a.UUID), strings.ToLower(b.UUID))
+	})
+	return matches[0], true
 }
 
 // PluginLogs returns the latest buffered log lines for pluginUUID.
@@ -609,7 +716,13 @@ func (m *Manager) RevokeNativeTrust(pluginUUID string) error {
 	uuid := strings.TrimSpace(pluginUUID)
 	if m.opts.Callbacks.UpdateConfig != nil {
 		if err := m.opts.Callbacks.UpdateConfig(func(c *config.Config) {
-			delete(c.Plugins.TrustedNative, uuid)
+			pin := c.Plugins.TrustedNative[uuid]
+			if pin.PackageSHA256 != "" {
+				pin.SHA256 = ""
+				c.Plugins.TrustedNative[uuid] = pin
+			} else {
+				delete(c.Plugins.TrustedNative, uuid)
+			}
 		}); err != nil {
 			return err
 		}
@@ -754,6 +867,27 @@ func (m *Manager) DispatchTTSLifecycle(ev *pluginv1.TTSSpeechLifecycleEvent) {
 		ent.mu.RLock()
 		ok := ent.state == StatusRunning && ent.manifest != nil && ent.manifest.GetPermissions().GetReadEvents() &&
 			eventSubscribed(ent.manifest.GetSubscribedEvents(), "tts_lifecycle")
+		ent.mu.RUnlock()
+		if ok {
+			ent.enqueueEvent(req)
+		}
+	}
+	m.mu.RUnlock()
+}
+
+// DispatchMicActivity fans out microphone activity transitions to subscribed plugins (for music ducking, etc.).
+func (m *Manager) DispatchMicActivity(ev *pluginv1.MicActivityEvent) {
+	if ev == nil {
+		return
+	}
+	req := &pluginv1.OnEventRequest{
+		Event: &pluginv1.OnEventRequest_MicActivity{MicActivity: ev},
+	}
+	m.mu.RLock()
+	for _, ent := range m.entries {
+		ent.mu.RLock()
+		ok := ent.state == StatusRunning && ent.manifest != nil && ent.manifest.GetPermissions().GetReadEvents() &&
+			eventSubscribed(ent.manifest.GetSubscribedEvents(), "mic_activity")
 		ent.mu.RUnlock()
 		if ok {
 			ent.enqueueEvent(req)
@@ -1239,9 +1373,295 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		ent.mu.Unlock()
 		return &pluginv1.HostCallResponse{Ok: true}
 
+	case *pluginv1.PluginEnvelope_ObsRequest:
+		if !perms.GetRunActions() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare run_actions permission")
+		}
+		if pay.ObsRequest == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing obs_request payload")
+		}
+		if m.opts.Callbacks.OnOBS == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "obs callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnOBS(ctx, uuid, pay.ObsRequest)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_ObsResponse{ObsResponse: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_PlaySound:
+		if !perms.GetSpeakTts() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare speak_tts permission")
+		}
+		if pay.PlaySound == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing play_sound payload")
+		}
+		if m.opts.Callbacks.OnPlaySound == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "play_sound callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnPlaySound(ctx, uuid, pay.PlaySound)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_PlaySound{PlaySound: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_GroupRequest:
+		if !perms.GetKvStorage() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare kv_storage permission")
+		}
+		if pay.GroupRequest == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing group_request payload")
+		}
+		if m.opts.Callbacks.OnGroup == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "group callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnGroup(ctx, uuid, pay.GroupRequest)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_GroupResponse{GroupResponse: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_ListVars:
+		if !perms.GetKvStorage() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare kv_storage permission")
+		}
+		if pay.ListVars == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing list_vars payload")
+		}
+		if m.opts.Callbacks.OnListVars == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "list_vars callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnListVars(ctx, uuid, pay.ListVars)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_ListVars{ListVars: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_PlatformAction:
+		if !perms.GetRunActions() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare run_actions permission")
+		}
+		if pay.PlatformAction == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing platform_action payload")
+		}
+		if m.opts.Callbacks.OnPlatformAction == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "platform_action callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnPlatformAction(ctx, uuid, pay.PlatformAction)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_PlatformAction{PlatformAction: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_BotControl:
+		if !perms.GetRunActions() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare run_actions permission")
+		}
+		if pay.BotControl == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing bot_control payload")
+		}
+		if m.opts.Callbacks.OnBotControl == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "bot_control callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnBotControl(ctx, uuid, pay.BotControl)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_BotControl{BotControl: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_WsConnect:
+		if !slices.Contains(manifest.GetRequiredCapabilities(), "ws.v1") {
+			return &pluginv1.HostCallResponse{
+				Ok: false,
+				Error: &pluginv1.APIError{
+					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+					Message:           "plugin does not declare ws.v1 required capability",
+					MissingCapability: "ws.v1",
+				},
+			}
+		}
+		enforce := rt == pluginv1.RuntimeKind_RUNTIME_KIND_WASM || len(perms.GetAllowedHosts()) > 0
+		var allowed []string
+		if perms != nil {
+			allowed = perms.GetAllowedHosts()
+		}
+		if apiErr := ent.ws.Connect(allowed, enforce, pay.WsConnect); apiErr != nil {
+			return &pluginv1.HostCallResponse{Ok: false, Error: apiErr}
+		}
+		return &pluginv1.HostCallResponse{Ok: true}
+
+	case *pluginv1.PluginEnvelope_WsSend:
+		if !slices.Contains(manifest.GetRequiredCapabilities(), "ws.v1") {
+			return &pluginv1.HostCallResponse{
+				Ok: false,
+				Error: &pluginv1.APIError{
+					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+					Message:           "plugin does not declare ws.v1 required capability",
+					MissingCapability: "ws.v1",
+				},
+			}
+		}
+		if apiErr := ent.ws.Send(pay.WsSend); apiErr != nil {
+			return &pluginv1.HostCallResponse{Ok: false, Error: apiErr}
+		}
+		return &pluginv1.HostCallResponse{Ok: true}
+
+	case *pluginv1.PluginEnvelope_WsClose:
+		if !slices.Contains(manifest.GetRequiredCapabilities(), "ws.v1") {
+			return &pluginv1.HostCallResponse{
+				Ok: false,
+				Error: &pluginv1.APIError{
+					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+					Message:           "plugin does not declare ws.v1 required capability",
+					MissingCapability: "ws.v1",
+				},
+			}
+		}
+		if apiErr := ent.ws.CloseConn(pay.WsClose); apiErr != nil {
+			return &pluginv1.HostCallResponse{Ok: false, Error: apiErr}
+		}
+		return &pluginv1.HostCallResponse{Ok: true}
+
+	case *pluginv1.PluginEnvelope_QueryEventLogs:
+		if !perms.GetReadEvents() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare read_events permission")
+		}
+		if pay.QueryEventLogs == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing query_event_logs payload")
+		}
+		if m.opts.Callbacks.OnQueryEventLogs == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "query_event_logs callback unavailable")
+		}
+		req := proto.Clone(pay.QueryEventLogs).(*pluginv1.QueryEventLogsRequest)
+		if req.Limit == 0 {
+			req.Limit = 1000
+		} else if req.Limit > 10000 {
+			req.Limit = 10000
+		}
+		resp, err := m.opts.Callbacks.OnQueryEventLogs(ctx, uuid, req)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_QueryEventLogs{QueryEventLogs: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_ListSessions:
+		if !perms.GetReadEvents() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare read_events permission")
+		}
+		if pay.ListSessions == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing list_sessions payload")
+		}
+		if m.opts.Callbacks.OnListSessions == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "list_sessions callback unavailable")
+		}
+		req := proto.Clone(pay.ListSessions).(*pluginv1.ListSessionsRequest)
+		if req.Limit == 0 {
+			req.Limit = 50
+		} else if req.Limit > 500 {
+			req.Limit = 500
+		}
+		resp, err := m.opts.Callbacks.OnListSessions(ctx, uuid, req)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_ListSessions{ListSessions: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_SaveExportFile:
+		if !slices.Contains(manifest.GetRequiredCapabilities(), "exports.v1") {
+			return &pluginv1.HostCallResponse{
+				Ok: false,
+				Error: &pluginv1.APIError{
+					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+					Message:           "plugin does not declare exports.v1 required capability",
+					MissingCapability: "exports.v1",
+				},
+			}
+		}
+		if pay.SaveExportFile == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing save_export_file payload")
+		}
+		const maxExportBytes = 16 * 1024 * 1024
+		data := pay.SaveExportFile.GetData()
+		if len(data) == 0 || len(data) > maxExportBytes {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "export file data must be 1 byte to 16 MiB")
+		}
+		baseDir := strings.TrimSpace(m.opts.BaseDir)
+		if baseDir == "" {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "plugin exports directory unavailable")
+		}
+		safeUUID := sanitizeExportSegment(uuid, "plugin")
+		safeName := sanitizeExportSegment(filepath.Base(strings.ReplaceAll(pay.SaveExportFile.GetFilename(), "\\", "/")), "export.bin")
+		exportDir := filepath.Join(baseDir, "exports", safeUUID)
+		if err := os.MkdirAll(exportDir, 0o755); err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		fullPath := filepath.Join(exportDir, safeName)
+		if err := os.WriteFile(fullPath, data, 0o600); err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok: true,
+			Result: &pluginv1.HostCallResponse_SaveExportFile{
+				SaveExportFile: &pluginv1.SaveExportFileResponse{SavedPath: fullPath},
+			},
+		}
+
+	case *pluginv1.PluginEnvelope_GetChatFilterConfig:
+		if !perms.GetReadEvents() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare read_events permission")
+		}
+		if m.opts.Callbacks.OnGetChatFilterConfig == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "get_chat_filter_config callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnGetChatFilterConfig(ctx, uuid)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_ChatFilterConfig{ChatFilterConfig: resp},
+		}
+
 	default:
 		return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_UNSUPPORTED_CAPABILITY, fmt.Sprintf("unsupported host call %T in API v%s", pEnv.Payload, HostVersionString()))
 	}
+}
+
+func sanitizeExportSegment(s, fallback string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(s))
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return fallback
+	}
+	return cleaned
 }
 
 func hostErrResp(code pluginv1.ErrorCode, msg string) *pluginv1.HostCallResponse {
@@ -1426,6 +1846,35 @@ func (m *Manager) HasRunningOverlayWidgets() bool {
 		}
 		ent.mu.RLock()
 		has := ent.state == StatusRunning && ent.manifest != nil && len(ent.manifest.GetOverlayWidgets()) > 0
+		ent.mu.RUnlock()
+		if has {
+			return true
+		}
+	}
+	return false
+}
+
+// HasRunningMicActivitySubscribers reports whether any currently running plugin explicitly subscribes to "mic_activity".
+func (m *Manager) HasRunningMicActivitySubscribers() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, ent := range m.entries {
+		if ent == nil {
+			continue
+		}
+		ent.mu.RLock()
+		has := false
+		if ent.state == StatusRunning && ent.manifest != nil && ent.manifest.GetPermissions().GetReadEvents() {
+			for _, sub := range ent.manifest.GetSubscribedEvents() {
+				if strings.EqualFold(strings.TrimSpace(sub), "mic_activity") {
+					has = true
+					break
+				}
+			}
+		}
 		ent.mu.RUnlock()
 		if has {
 			return true
@@ -1676,6 +2125,7 @@ func resolveNativeLink(linkPath string, addNative func(string)) {
 	if err != nil {
 		return
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	var desc nativeLinkDescriptor
 	if err := json.Unmarshal(raw, &desc); err != nil {
 		return

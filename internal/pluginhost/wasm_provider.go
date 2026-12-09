@@ -81,6 +81,7 @@ func newWasmBackend(mgr *Manager, entry *pluginEntry, path string, wasmBytes []b
 		}
 	}
 
+	b.wasmData = nil
 	return b, manifest, nil, nil
 }
 
@@ -323,6 +324,7 @@ func (b *wasmBackend) freeGuestPtr(ptr uint32) {
 func (b *wasmBackend) handleCallFailure(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		b.stopAllTimers()
+		b.entry.stopWS()
 		b.entry.setError(&pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_TIMEOUT,
 			Message: "WASM plugin call timed out",
@@ -420,6 +422,7 @@ func (b *wasmBackend) Close() error {
 		return nil
 	}
 	b.closed = true
+	b.wasmData = nil
 	b.callMu.Unlock()
 
 	return b.closeRuntimeOnly()

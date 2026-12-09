@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -232,11 +233,17 @@ func TestTimerMinChatLinesAndLiveOnly(t *testing.T) {
 	require.Equal(t, 0, fired)
 	mu.Unlock()
 
-	// Go live + 2 chat lines -> fires!
+	// Going live anchors LiveOnly timer instead of firing immediately
 	live = true
+	eng.evaluateTimers(base.Add(3 * time.Second))
+	mu.Lock()
+	require.Equal(t, 0, fired)
+	mu.Unlock()
+
+	// 2 chat lines while live + IntervalSeconds (1s) elapsed -> fires!
 	eng.OnEvent(&chat.Event{Kind: chat.EventKindMessage, Text: "line 1"})
 	eng.OnEvent(&chat.Event{Kind: chat.EventKindMessage, Text: "line 2"})
-	eng.evaluateTimers(base.Add(3 * time.Second))
+	eng.evaluateTimers(base.Add(4 * time.Second))
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -2118,4 +2125,681 @@ func TestRaidEventTargetUserAndLazyChannelInfo(t *testing.T) {
 	require.Equal(t, []string{"INFO:Tester (25): Just Chatting - Test Stream Title [tcat=Just Chatting]"}, chats)
 	require.Empty(t, lookupCalls)
 	mu.Unlock()
+}
+
+func TestEngineTestActionByID_TraceAndStatuses(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+	require.NoError(t, st.SetGlobalVar("vip_list", "list", `["Alice"]`, true))
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("pong"))
+	}))
+	defer httpSrv.Close()
+
+	var (
+		mu       sync.Mutex
+		chats    []string
+		speeches []string
+		chatErr  error
+	)
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_list", Scope: "session", Kind: "list", DefaultValue: "[]"},
+		{Name: "runs", Scope: "global", Kind: "int", DefaultValue: "0"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-main",
+			Name:    "Traced Main",
+			Enabled: true,
+			Variables: []config.BotVariableDef{
+				{Name: "local_note", Scope: "action", Kind: "string", DefaultValue: "init"},
+			},
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "s1", Kind: "set_var", Enabled: true,
+					Scope: "session", Key: "vip_list", VarKind: "list",
+					ValueMode: "list_add_unique", Value: "%arg0%",
+				},
+				{
+					ID: "s2", Kind: "inc_var", Enabled: true,
+					Scope: "global_persistent", Key: "runs", Delta: 2,
+				},
+				{
+					ID: "s3", Kind: "set_var", Enabled: true,
+					Scope: "action", Key: "local_note", VarKind: "string",
+					Value: "cat=%user.category%",
+				},
+				{
+					ID: "s4", Kind: "if_else", Enabled: true,
+					LHS: "%session.vip_list%", Operator: "list_contains", RHS: "Bob",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "s4a", Kind: "send_chat", Enabled: true, Text: "Added Bob (%action.local_note%)"},
+						{ID: "s4b", Kind: "speak_tts", Enabled: false, Text: "Disabled step"},
+					},
+				},
+				{
+					ID: "s5", Kind: "http_request", Enabled: true,
+					Method: "GET", URL: httpSrv.URL, SaveVar: "last_http",
+				},
+			},
+		},
+		{
+			ID:      "act-disabled",
+			Name:    "Disabled Action",
+			Enabled: false,
+		},
+		{
+			ID:      "act-break",
+			Name:    "Break Action",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "b1", Kind: "break", Enabled: true},
+				{ID: "b2", Kind: "send_chat", Enabled: true, Text: "never"},
+			},
+		},
+		{
+			ID:      "act-delay",
+			Name:    "Delay Action",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "d1", Kind: "delay", Enabled: true, DelayMs: 500},
+			},
+		},
+	}
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		SendChat: func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if chatErr != nil {
+				return chatErr
+			}
+			chats = append(chats, text)
+			return nil
+		},
+		SpeakTTS: func(text, voiceID string, speed float32, priority int, username string) error {
+			mu.Lock()
+			speeches = append(speeches, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	// 1. Normal multi-step trace with isTest mock channel info + VarChanges.
+	res, err := eng.TestActionByID(context.Background(), "act-main", map[string]string{
+		"platform": "twitch",
+		"user":     "tester",
+		"userId":   "test-user-1",
+		"arg0":     "Bob",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "completed", res.Status)
+	require.Equal(t, "Traced Main", res.ActionName)
+	require.Len(t, res.Steps, 7) // s1, s2, s3, s4, s4a(depth=1), s4b(depth=1, skipped), s5
+	require.Equal(t, 0, res.Steps[3].Depth)
+	require.Equal(t, 1, res.Steps[4].Depth)
+	require.Equal(t, StepStatusOK, res.Steps[4].Status)
+	require.Contains(t, res.Steps[4].Detail, "Added Bob (cat=Just Chatting)")
+	require.Equal(t, 1, res.Steps[5].Depth)
+	require.Equal(t, StepStatusSkipped, res.Steps[5].Status)
+	require.Equal(t, StepStatusOK, res.Steps[6].Status)
+	require.Contains(t, res.Steps[6].Detail, "HTTP 200")
+
+	require.Len(t, res.VarChanges, 4) // vip_list, runs, local_note, last_http
+	require.Equal(t, "session", res.VarChanges[0].Scope)
+	require.Equal(t, `["Alice"]`, res.VarChanges[0].Before)
+	require.Equal(t, `["Alice","Bob"]`, res.VarChanges[0].After)
+	require.Equal(t, "global", res.VarChanges[1].Scope)
+	require.Equal(t, "2", res.VarChanges[1].After)
+	require.Equal(t, "action", res.VarChanges[2].Scope)
+	require.Equal(t, "cat=Just Chatting", res.VarChanges[2].After)
+	require.Equal(t, "last_http", res.VarChanges[3].Key)
+	require.Equal(t, "pong", res.VarChanges[3].After)
+	require.Empty(t, speeches)
+
+	// 2. Disabled action returns status="disabled".
+	disRes, err := eng.TestActionByID(context.Background(), "act-disabled", nil)
+	require.NoError(t, err)
+	require.Equal(t, "disabled", disRes.Status)
+	require.Empty(t, disRes.Steps)
+
+	// 3. Break action returns status="stopped" and halts before b2.
+	brkRes, err := eng.TestActionByID(context.Background(), "act-break", map[string]string{"platform": "twitch"})
+	require.NoError(t, err)
+	require.Equal(t, "stopped", brkRes.Status)
+	require.Len(t, brkRes.Steps, 1)
+	require.Equal(t, StepStatusBreak, brkRes.Steps[0].Status)
+
+	// 4. Bridge error surfaces as status="error".
+	mu.Lock()
+	chatErr = errors.New("chat rate limited")
+	mu.Unlock()
+	errRes, err := eng.TestActionByID(context.Background(), "act-main", map[string]string{"platform": "twitch", "arg0": "Bob"})
+	require.NoError(t, err)
+	require.Equal(t, "error", errRes.Status)
+	require.Contains(t, errRes.Error, "chat rate limited")
+
+	// 5. Context cancellation during delay returns status="canceled".
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	canRes, err := eng.TestActionByID(cancelCtx, "act-delay", nil)
+	require.NoError(t, err)
+	require.Equal(t, "canceled", canRes.Status)
+}
+
+func TestBuildEventArgsAndMetadataInjection(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cheerArgs := buildEventArgs(&chat.Event{
+		ID:          "m-1",
+		Platform:    "twitch",
+		Channel:     "streamer",
+		Kind:        chat.EventKindCheer,
+		UserID:      "u1",
+		UserName:    "Alice",
+		DisplayName: "AliceDisplay",
+		UserColor:   "#FF00AA",
+		Roles:       []string{"moderator", "subscriber"},
+		IsReply:     true,
+		ReplyToUser: "bob",
+		Text:        "Cheer100 \"hi\"\nworld",
+		Amount:      100,
+	}, "\"hi\"\nworld", []string{"hello world", "two"})
+
+	require.Equal(t, "alice", cheerArgs["userName"])
+	require.Equal(t, "twitch", cheerArgs["userType"])
+	require.Equal(t, "m-1", cheerArgs["msgId"])
+	require.Equal(t, "#FF00AA", cheerArgs["color"])
+	require.Equal(t, "true", cheerArgs["isModerator"])
+	require.Equal(t, "true", cheerArgs["isSubscribed"])
+	require.Equal(t, "false", cheerArgs["isVip"])
+	require.Equal(t, "false", cheerArgs["isBroadcaster"])
+	require.Equal(t, "3", cheerArgs["role"])
+	require.Equal(t, "true", cheerArgs["isReply"])
+	require.Equal(t, "bob", cheerArgs["replyUser"])
+	require.Equal(t, `\"hi\"\nworld`, cheerArgs["rawInputEscaped"])
+	require.Equal(t, "%22hi%22%0Aworld", cheerArgs["rawInputUrlEncoded"])
+	require.Equal(t, "hello world", cheerArgs["input0"])
+	require.Equal(t, "hello+world", cheerArgs["inputUrlEncoded0"])
+	require.Equal(t, "100", cheerArgs["bits"])
+
+	raidArgs := buildEventArgs(&chat.Event{Kind: chat.EventKindRaid, Count: 42, UserName: "raider"}, "", nil)
+	require.Equal(t, "42", raidArgs["viewers"])
+
+	subArgs := buildEventArgs(&chat.Event{Kind: chat.EventKindGiftSub, SubTier: "Tier 1", Months: 6, Count: 5, Recipient: "Lucky"}, "", nil)
+	require.Equal(t, "Tier 1", subArgs["tier"])
+	require.Equal(t, "6", subArgs["cumulativeMonths"])
+	require.Equal(t, "6", subArgs["monthsSubscribed"])
+	require.Equal(t, "Lucky", subArgs["recipientUser"])
+	require.Equal(t, "lucky", subArgs["recipientUserName"])
+	require.Equal(t, "5", subArgs["gifts"])
+
+	redArgs := buildEventArgs(&chat.Event{Kind: chat.EventKindRedemption, RewardTitle: "Hydrate", Amount: 500, Text: "drink water"}, "", nil)
+	require.Equal(t, "Hydrate", redArgs["rewardName"])
+	require.Equal(t, "500", redArgs["rewardCost"])
+	require.Equal(t, "drink water", redArgs["input"])
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{ID: "cmd-1", Name: "Echo Name", Enabled: true, Trigger: "!echo", ActionID: "act-1"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-1",
+			Name:    "Action One",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "sa-1", Kind: "send_chat", Enabled: true, Text: "%actionId%|%actionName%|%commandId%|%commandName%|%broadcastUser%|%broadcastUserName%|%broadcastUserId%"},
+			},
+		},
+	}
+
+	var sentCh = make(chan string, 1)
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		LookupBroadcasterInfo: func(platform string) (string, string, string) {
+			return "999", "mychan", "MyChan"
+		},
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			sentCh <- text
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "alice", Text: "!echo hi"})
+	select {
+	case got := <-sentCh:
+		require.Equal(t, "act-1|Action One|cmd-1|Echo Name|MyChan|mychan|999", got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for command send_chat")
+	}
+}
+
+func TestEngineQueuePauseResumeAndCommandCooldownControls(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Queues = []config.BotQueueDef{
+		{ID: "q1", Name: "WorkQueue", Blocking: true, MaxPending: 16},
+	}
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{
+			ID:                "cmd-cd",
+			Name:              "CooldownCmd",
+			Enabled:           true,
+			Trigger:           "!cd",
+			GlobalCooldownSec: 60,
+			UserCooldownSec:   60,
+			ActionID:          "act-cd",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-cd",
+			Name:    "Cooldown Action",
+			Enabled: true,
+			QueueID: "q1",
+			SubActions: []config.BotSubActionDef{
+				{ID: "sa-cd", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "ran:%rawInput%"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var chats []string
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		SendChat: func(_ context.Context, _, _, text, _ string, _ bool, _ string) error {
+			mu.Lock()
+			chats = append(chats, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// Pause queue -> action queued but does not run until resumed
+	require.True(t, eng.PauseQueue("WorkQueue"))
+	require.NoError(t, eng.RunActionByID("act-cd", map[string]string{"rawInput": "one"}, false))
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	require.Empty(t, chats)
+	mu.Unlock()
+
+	// Resume without clear -> executes pending job
+	require.True(t, eng.ResumeQueue("q1", false))
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 1
+	}, 2*time.Second, 15*time.Millisecond)
+	require.Equal(t, "ran:one", chats[0])
+
+	// Pause all -> enqueue -> resume with clear discards pending job
+	eng.PauseAllQueues()
+	require.NoError(t, eng.RunActionByID("act-cd", map[string]string{"rawInput": "dropped"}, false))
+	time.Sleep(40 * time.Millisecond)
+	eng.ResumeAllQueues(true)
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	require.Len(t, chats, 1)
+	mu.Unlock()
+
+	// Command cooldown programmatic controls
+	fixedNow := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	eng.nowFunc = func() time.Time { return fixedNow }
+
+	// Add user cooldown for alice -> blocked on OnEvent until reset
+	require.True(t, eng.AddCommandUserCooldown("cmd-cd", "twitch", "u1", 120))
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "alice", Text: "!cd blocked"})
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	require.Len(t, chats, 1)
+	mu.Unlock()
+
+	require.True(t, eng.ResetCommandUserCooldown("cmd-cd", "twitch", "u1"))
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "alice", Text: "!cd ok1"})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 2
+	}, 2*time.Second, 15*time.Millisecond)
+	require.Equal(t, "ran:ok1", chats[1])
+
+	// Global cooldown blocks bob until ResetCommandGlobalCooldown, then alice still blocked until ResetCommandAllUserCooldowns
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u2", UserName: "bob", Text: "!cd blocked2"})
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	require.Len(t, chats, 2)
+	mu.Unlock()
+
+	require.True(t, eng.ResetCommandGlobalCooldown("cmd-cd"))
+	require.True(t, eng.AddCommandGlobalCooldown("cmd-cd", 0))
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u2", UserName: "bob", Text: "!cd bobok"})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 3
+	}, 2*time.Second, 15*time.Millisecond)
+	require.Equal(t, "ran:bobok", chats[2])
+
+	require.True(t, eng.ResetCommandGlobalCooldown("cmd-cd"))
+	require.True(t, eng.ResetCommandAllUserCooldowns("cmd-cd"))
+	eng.OnEvent(&chat.Event{Platform: "twitch", Kind: chat.EventKindMessage, UserID: "u1", UserName: "alice", Text: "!cd aliceok"})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(chats) == 4
+	}, 2*time.Second, 15*time.Millisecond)
+	require.Equal(t, "ran:aliceok", chats[3])
+}
+
+func TestBotAudioOutputRoutingForPlaySoundAndSpeakTTS(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	var mu sync.Mutex
+	var soundCalls []string
+	var soundVol float32
+	var ttsOutputID string
+	var ttsText string
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-audio-route",
+			Name:    "Mic Muted Beep + Private Cue",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:            "s1",
+					Kind:          "play_sound",
+					Enabled:       true,
+					SoundPreset:   "double_beep",
+					SoundVolume:   0.65,
+					AudioOutputID: "hp",
+				},
+				{
+					ID:            "s2",
+					Kind:          "speak_tts",
+					Enabled:       true,
+					Text:          "Mic is still muted",
+					AudioOutputID: "hp",
+				},
+			},
+		},
+	}
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		PlaySoundWithOptions: func(_ context.Context, outputID, presetID, path string, volume float32) error {
+			mu.Lock()
+			soundCalls = append(soundCalls, outputID+":"+presetID+":"+path)
+			soundVol = volume
+			mu.Unlock()
+			return nil
+		},
+		SpeakTTSOnOutput: func(text, _ string, _ float32, _ int, _ string, outputID string) error {
+			mu.Lock()
+			ttsText = text
+			ttsOutputID = outputID
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	res, runErr := eng.TestActionByID(context.Background(), "act-audio-route", nil)
+	require.NoError(t, runErr)
+	require.NotNil(t, res)
+	require.Len(t, res.Steps, 2)
+	require.Equal(t, StepStatusOK, res.Steps[0].Status)
+	require.Equal(t, StepStatusOK, res.Steps[1].Status)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"hp:double_beep:"}, soundCalls)
+	require.InDelta(t, 0.65, float64(soundVol), 0.001)
+	require.Equal(t, "Mic is still muted", ttsText)
+	require.Equal(t, "hp", ttsOutputID)
+}
+
+func TestBotRepeatSubAction(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	require.NoError(t, st.SetGlobalVar("dyn_count", "int", "2", false))
+
+	var mu sync.Mutex
+	var chats []string
+	var logs []string
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-step",
+			Name:    "Beep Step",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "s1", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "step idx=%loopIndex% iter=%loopIteration% count=%loopCount%"},
+				{
+					ID: "s2", Kind: "if_else", Enabled: true,
+					LHS: "%breakOnSecond%", Operator: "eq", RHS: "true",
+					ThenSubActions: []config.BotSubActionDef{
+						{
+							ID: "s2b", Kind: "if_else", Enabled: true,
+							LHS: "%loopIteration%", Operator: "eq", RHS: "2",
+							ThenSubActions: []config.BotSubActionDef{{ID: "sb", Kind: "break", Enabled: true}},
+						},
+					},
+				},
+			},
+		},
+		{
+			ID:      "act-disabled",
+			Name:    "Disabled Action",
+			Enabled: false,
+			SubActions: []config.BotSubActionDef{
+				{ID: "sd1", Kind: "send_chat", Enabled: true, Text: "should not run"},
+			},
+		},
+		{
+			ID:      "act-count-hit",
+			Name:    "Cap Hit",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "ch1", Kind: "inc_var", Enabled: true, Scope: "session", Key: "cap_hits", Delta: 1},
+			},
+		},
+		{
+			ID:      "act-lit",
+			Name:    "Literal Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "r1", Kind: "repeat", Enabled: true, RepeatCount: "3", TargetActionID: "act-step"},
+				{ID: "r2", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "after-repeat"},
+			},
+		},
+		{
+			ID:      "act-var",
+			Name:    "Variable Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rv1", Kind: "repeat", Enabled: true, RepeatCount: "%global.dyn_count%", TargetActionID: "Beep Step"},
+			},
+		},
+		{
+			ID:      "act-stop-break",
+			Name:    "Stop On Break Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rsb1", Kind: "repeat", Enabled: true, RepeatCount: "4", TargetActionID: "act-step", StopOnBreak: true},
+				{ID: "rsb2", Kind: "send_chat", Enabled: true, Platform: "twitch", Text: "still-runs-parent"},
+			},
+		},
+		{
+			ID:      "act-ignore-break",
+			Name:    "Continue On Child Break Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rib1", Kind: "repeat", Enabled: true, RepeatCount: "3", TargetActionID: "act-step", StopOnBreak: false},
+			},
+		},
+		{
+			ID:      "act-zero-invalid",
+			Name:    "Zero and Invalid Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rz1", Kind: "repeat", Enabled: true, RepeatCount: "0", TargetActionID: "act-step"},
+				{ID: "rz2", Kind: "repeat", Enabled: true, RepeatCount: "-5", TargetActionID: "act-step"},
+				{ID: "rz3", Kind: "repeat", Enabled: true, RepeatCount: "not-a-number", TargetActionID: "act-step"},
+				{ID: "rz4", Kind: "repeat", Enabled: true, RepeatCount: "2", TargetActionID: "act-disabled"},
+			},
+		},
+		{
+			ID:      "act-cap",
+			Name:    "Capped Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rc1", Kind: "repeat", Enabled: true, RepeatCount: "400", TargetActionID: "act-count-hit"},
+			},
+		},
+		{
+			ID:      "act-self-repeat",
+			Name:    "Self Recursion Repeat",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "rself", Kind: "repeat", Enabled: true, RepeatCount: "1", TargetActionID: "act-self-repeat"},
+			},
+		},
+	}
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+		SendChat: func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error {
+			mu.Lock()
+			chats = append(chats, text)
+			mu.Unlock()
+			return nil
+		},
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. Literal count = 3 with loop tokens + following step.
+	require.NoError(t, eng.RunActionByID("act-lit", nil, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"step idx=0 iter=1 count=3",
+		"step idx=1 iter=2 count=3",
+		"step idx=2 iter=3 count=3",
+		"after-repeat",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// 2. Interpolated %global.dyn_count% (= 2) and target by Name.
+	require.NoError(t, eng.RunActionByID("act-var", nil, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"step idx=0 iter=1 count=2",
+		"step idx=1 iter=2 count=2",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// 3. StopOnBreak stops remaining iterations once child hits break, while parent continues.
+	require.NoError(t, eng.RunActionByID("act-stop-break", map[string]string{"breakOnSecond": "true"}, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"step idx=0 iter=1 count=4",
+		"step idx=1 iter=2 count=4",
+		"still-runs-parent",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// 4. StopOnBreak=false breaks only the broken child iteration and keeps running remaining iterations.
+	require.NoError(t, eng.RunActionByID("act-ignore-break", map[string]string{"breakOnSecond": "true"}, true))
+	mu.Lock()
+	require.Equal(t, []string{
+		"step idx=0 iter=1 count=3",
+		"step idx=1 iter=2 count=3",
+		"step idx=2 iter=3 count=3",
+	}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// 5. 0, negative, invalid string, and disabled target skip safely and record trace warnings/OK as expected.
+	resZero, runErr := eng.TestActionByID(context.Background(), "act-zero-invalid", nil)
+	require.NoError(t, runErr)
+	require.Len(t, resZero.Steps, 4)
+	require.Equal(t, StepStatusOK, resZero.Steps[0].Status)
+	require.Equal(t, StepStatusOK, resZero.Steps[1].Status)
+	require.Equal(t, StepStatusWarning, resZero.Steps[2].Status)
+	require.Equal(t, StepStatusWarning, resZero.Steps[3].Status)
+	mu.Lock()
+	require.Empty(t, chats)
+	mu.Unlock()
+
+	// 6. DelayMs respects context cancellation promptly.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	eng.executeAction(ctx, cfg.Bot, config.BotActionDef{
+		ID:      "act-delay-repeat",
+		Enabled: true,
+		SubActions: []config.BotSubActionDef{
+			{
+				ID:             "rep-delay",
+				Kind:           "repeat",
+				Enabled:        true,
+				RepeatCount:    "3",
+				TargetActionID: "act-step",
+				DelayMs:        250,
+			},
+		},
+	}, &execState{})
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+	mu.Lock()
+	require.Equal(t, []string{"step idx=0 iter=1 count=3"}, chats)
+	chats = nil
+	mu.Unlock()
+
+	// 7. Cap at maxRepeatIterations (250) and log cap warning.
+	require.NoError(t, eng.RunActionByID("act-cap", nil, true))
+	capVar, ok := st.GetGlobalVar("cap_hits", true)
+	require.True(t, ok)
+	require.Equal(t, strconv.Itoa(maxRepeatIterations), capVar.Value)
+	mu.Lock()
+	require.Contains(t, logs, fmt.Sprintf("Repeat capped at %d runs (requested 400)", maxRepeatIterations))
+	mu.Unlock()
+
+	// 8. Self-recursion terminates safely at maxActionDepth.
+	require.NoError(t, eng.RunActionByID("act-self-repeat", nil, true))
 }

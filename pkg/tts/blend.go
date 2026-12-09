@@ -223,7 +223,7 @@ func CustomVoiceBlends() []config.CustomVoiceBlend {
 	return out
 }
 
-// CustomVoiceBlendByID resolves a custom voice blend by its canonical ID or formatted display label.
+// CustomVoiceBlendByID resolves a custom or auto-generated voice blend by its canonical ID or formatted display label.
 func CustomVoiceBlendByID(voiceIDOrLabel string) (config.CustomVoiceBlend, bool) {
 	s := strings.TrimSpace(voiceIDOrLabel)
 	if s == "" {
@@ -232,19 +232,23 @@ func CustomVoiceBlendByID(voiceIDOrLabel string) (config.CustomVoiceBlend, bool)
 	lower := strings.ToLower(s)
 
 	customBlendsMu.RLock()
-	defer customBlendsMu.RUnlock()
 	if b, ok := customBlendsByID[lower]; ok {
+		customBlendsMu.RUnlock()
 		return b, true
 	}
 	if b, ok := customBlendsByLbl[lower]; ok {
+		customBlendsMu.RUnlock()
 		return b, true
 	}
 	if extracted := extractCleanVoiceToken(s); extracted != "" {
 		if b, ok := customBlendsByID[extracted]; ok {
+			customBlendsMu.RUnlock()
 			return b, true
 		}
 	}
-	return config.CustomVoiceBlend{}, false
+	customBlendsMu.RUnlock()
+
+	return AutoVoiceBlendByID(voiceIDOrLabel)
 }
 
 // CustomVoiceOptionsForFamily returns VoiceOptions for registered blends belonging to the given family.

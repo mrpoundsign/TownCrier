@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -260,4 +261,156 @@ func TestSessionDispatchEventFiltersBotsForWasmGreeter(t *testing.T) {
 		require.NotContains(t, txt, "MutedHuman")
 		require.NotContains(t, txt, "BadgedBot")
 	}
+}
+
+func TestSessionMicActivityPluginDispatch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler e2e plugin build in -short mode")
+	}
+
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
+
+	buildDir := t.TempDir()
+	goSumSrc, err := os.ReadFile(filepath.Join(repoRoot, "go.sum"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "go.sum"), goSumSrc, 0o644))
+
+	// Build a minimal native plugin subscribing to "mic_activity" using the local TownCrier module.
+	modText := fmt.Sprintf("module example.com/testmicplugin\n\ngo 1.27\n\nrequire github.com/mrpoundsign/TownCrier v0.0.0\n\nreplace github.com/mrpoundsign/TownCrier => %s\n", filepath.ToSlash(repoRoot))
+	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "go.mod"), []byte(modText), 0o644))
+
+	const pluginSrc = `package main
+
+import (
+	"sync"
+
+	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+)
+
+type micTestPlugin struct {
+	pluginsdk.BasePlugin
+	mu   sync.Mutex
+	host *pluginsdk.Host
+}
+
+func (p *micTestPlugin) Manifest() *pluginv1.Manifest {
+	return &pluginv1.Manifest{
+		Uuid:                 "com.example.testmic",
+		Name:                 "TestMic",
+		Version:              "1.0.0",
+		Author:               "Test",
+		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 1, Patch: 0, MinHostMinor: 1},
+		RequiredCapabilities: []string{"core.v1", "events.v1"},
+		SubscribedEvents:     []string{"mic_activity"},
+		Permissions:          &pluginv1.Permissions{ReadEvents: true},
+	}
+}
+
+func (p *micTestPlugin) Init(h *pluginsdk.Host) error {
+	p.mu.Lock()
+	p.host = h
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *micTestPlugin) OnMicActivity(ev *pluginv1.MicActivityEvent) error {
+	p.mu.Lock()
+	h := p.host
+	p.mu.Unlock()
+	if h != nil && ev != nil {
+		h.Logf("mic_active=%v", ev.GetActive())
+	}
+	return nil
+}
+
+func main() {
+	pluginsdk.Register(&micTestPlugin{})
+	pluginsdk.Run()
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "main.go"), []byte(pluginSrc), 0o644))
+
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	pluginDir := filepath.Join(tmpDir, "plugins", "native", "testmic")
+	require.NoError(t, os.MkdirAll(pluginDir, 0o755))
+
+	binName := "testmic"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binOut := filepath.Join(pluginDir, binName)
+	cmd := exec.Command("go", "build", "-mod=mod", "-o", binOut, ".")
+	cmd.Dir = buildDir
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "build testmic plugin failed: %s", string(out))
+
+	pluginManifest := `{
+  "uuid": "com.example.testmic",
+  "name": "TestMic",
+  "version": "1.0.0",
+  "author": "Test",
+  "description": "Test mic_activity subscriber.",
+  "binaries": {
+    "windows/amd64": "testmic.exe",
+    "linux/amd64": "testmic",
+    "darwin/amd64": "testmic",
+    "darwin/arm64": "testmic"
+  }
+}`
+	require.NoError(t, os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(pluginManifest), 0o644))
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Audio.MicGateMode = config.MicGateModeOff
+	cfg.Audio.MicThresholdDB = -30
+	cfg.Audio.MicReleaseMs = 200
+	cfg.VoiceDetection.Enabled = new(false)
+
+	fileStore, err := config.NewFileStore(loc)
+	require.NoError(t, err)
+	require.NoError(t, fileStore.Save(cfg))
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	defer func() { _ = sess.Close() }()
+
+	require.NoError(t, sess.Start())
+	require.False(t, sess.MicMonitor().IsRunning())
+
+	require.NoError(t, sess.PluginManager().TrustNativePlugin("com.example.testmic"))
+	require.Eventually(t, func() bool {
+		return sess.PluginManager().HasRunningMicActivitySubscribers() && sess.MicMonitor().IsRunning()
+	}, 5*time.Second, 25*time.Millisecond)
+
+	t0 := time.Now()
+	loud := []float32{0.5, -0.5, 0.5, -0.5}
+	quiet := []float32{0.0, 0.0, 0.0, 0.0}
+
+	sess.MicMonitor().ProcessSamples(loud, t0)
+	require.Eventually(t, func() bool {
+		return strings.Contains(strings.Join(sess.PluginManager().PluginLogs("com.example.testmic"), "\n"), "mic_active=true")
+	}, 5*time.Second, 25*time.Millisecond)
+
+	// Releasing below threshold after MicReleaseMs emits mic_active=false.
+	sess.MicMonitor().ProcessSamples(quiet, t0.Add(300*time.Millisecond))
+	require.Eventually(t, func() bool {
+		return strings.Contains(strings.Join(sess.PluginManager().PluginLogs("com.example.testmic"), "\n"), "mic_active=false")
+	}, 5*time.Second, 25*time.Millisecond)
+
+	// Re-trigger active, then Stop() must reset and emit mic_active=false.
+	sess.MicMonitor().ProcessSamples(loud, t0.Add(400*time.Millisecond))
+	require.Eventually(t, func() bool {
+		logs := strings.Join(sess.PluginManager().PluginLogs("com.example.testmic"), "\n")
+		return strings.Count(logs, "mic_active=true") >= 2
+	}, 5*time.Second, 25*time.Millisecond)
+
+	require.NoError(t, sess.Stop())
+	require.False(t, sess.MicMonitor().IsRunning())
+	require.Eventually(t, func() bool {
+		logs := strings.Join(sess.PluginManager().PluginLogs("com.example.testmic"), "\n")
+		return strings.Count(logs, "mic_active=false") >= 2
+	}, 5*time.Second, 25*time.Millisecond)
 }

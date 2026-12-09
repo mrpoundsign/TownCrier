@@ -724,3 +724,101 @@ func TestPartialAccumulatorPreRollCadenceAndReset(t *testing.T) {
 		t.Fatal("expected reset(true) to clear both preRoll and activeBuf")
 	}
 }
+
+func TestVadPreRollRingPrependWrapClampAndReset(t *testing.T) {
+	// Use a small ring for deterministic unit verification:
+	// sampleRate=100, preRollMs=300 -> preRollSamples=30.
+	// Let's also verify production defaults first.
+	defRing := newVadPreRollRing(0, 0, 0)
+	if defRing.preRollSamples != DefaultSampleRate*DefaultPreRollMs/1000 {
+		t.Fatalf("expected default preRollSamples=%d, got %d", DefaultSampleRate*DefaultPreRollMs/1000, defRing.preRollSamples)
+	}
+	if defRing.capSamples < (DefaultMaxSpeechSec+4)*DefaultSampleRate {
+		t.Fatalf("expected default capSamples >= %d, got %d", (DefaultMaxSpeechSec+4)*DefaultSampleRate, defRing.capSamples)
+	}
+
+	ring := &vadPreRollRing{
+		buf:            make([]float32, 10),
+		capSamples:     10,
+		preRollSamples: 3,
+	}
+
+	// 1. Prepend exact pre-roll after silence.
+	seq := func(start, count int) []float32 {
+		out := make([]float32, count)
+		for i := range count {
+			out[i] = float32(start + i)
+		}
+		return out
+	}
+	ring.appendSamples(seq(0, 7)) // total=7, [0..6]
+	seg1 := ring.prependPreRoll(4, seq(4, 3))
+	if len(seg1) != 6 {
+		t.Fatalf("expected 6 samples (3 pre-roll + 3 speech), got %d (%v)", len(seg1), seg1)
+	}
+	for i := range 6 {
+		if seg1[i] != float32(1+i) {
+			t.Fatalf("seg1[%d]=%v, want %v (full=%v)", i, seg1[i], float32(1+i), seg1)
+		}
+	}
+
+	// 2. Wrap around the ring and clamp against lastEmittedEnd (7) so prior utterance audio is never duplicated.
+	ring.appendSamples(seq(7, 6)) // total=13 (wraps twice across cap=10), oldest=3, writePos=3
+	// Segment starts at 9 (only 2 samples after lastEmittedEnd=7, less than preRollSamples=3).
+	seg2 := ring.prependPreRoll(9, seq(9, 4))
+	if len(seg2) != 6 {
+		t.Fatalf("expected 6 samples (2 clamped pre-roll [7,8] + 4 speech [9..12]), got %d (%v)", len(seg2), seg2)
+	}
+	for i := range 6 {
+		if seg2[i] != float32(7+i) {
+			t.Fatalf("seg2[%d]=%v, want %v (full=%v)", i, seg2[i], float32(7+i), seg2)
+		}
+	}
+
+	// 3. Multiple full buffer cycles wrapping cleanly across writePos boundary.
+	ring.appendSamples(seq(13, 16)) // total=29, oldest=19, writePos=9, lastEmittedEnd=13
+	seg3 := ring.prependPreRoll(27, seq(27, 2))
+	if len(seg3) != 5 {
+		t.Fatalf("expected 5 wrapped pre-roll + speech samples [24..28], got %d (%v)", len(seg3), seg3)
+	}
+	for i := range 5 {
+		if seg3[i] != float32(24+i) {
+			t.Fatalf("seg3[%d]=%v, want %v (full=%v)", i, seg3[i], float32(24+i), seg3)
+		}
+	}
+
+	// 4. Single oversized chunk >= capSamples preserves trailing window accurately.
+	ring.appendSamples(seq(100, 15)) // total=44, tail in ring=[105..114], oldest=34, writePos=0, lastEmittedEnd=29
+	seg4 := ring.prependPreRoll(42, seq(113, 2))
+	if len(seg4) != 5 {
+		t.Fatalf("expected 5 samples [110..114] after oversized append, got %d (%v)", len(seg4), seg4)
+	}
+	for i := range 5 {
+		if seg4[i] != float32(110+i) {
+			t.Fatalf("seg4[%d]=%v, want %v (full=%v)", i, seg4[i], float32(110+i), seg4)
+		}
+	}
+
+	// 5. Out-of-range segStart (<= oldest or > totalSamples) safely returns segSamples unchanged.
+	segOld := ring.prependPreRoll(34, []float32{99, 100})
+	if len(segOld) != 2 || segOld[0] != 99 || segOld[1] != 100 {
+		t.Fatalf("expected out-of-window segStart<=oldest to return segSamples unchanged, got %v", segOld)
+	}
+	segFuture := ring.prependPreRoll(999, []float32{77, 88})
+	if len(segFuture) != 2 || segFuture[0] != 77 || segFuture[1] != 88 {
+		t.Fatalf("expected out-of-window segStart>total to return segSamples unchanged, got %v", segFuture)
+	}
+
+	// 6. reset() resets stream offsets cleanly for subsequent segments.
+	ring.reset()
+	ring.appendSamples(seq(500, 6))
+	segReset := ring.prependPreRoll(4, seq(504, 2))
+	if len(segReset) != 5 {
+		t.Fatalf("expected 5 samples after reset [501..505], got %d (%v)", len(segReset), segReset)
+	}
+	for i := range 5 {
+		if segReset[i] != float32(501+i) {
+			t.Fatalf("segReset[%d]=%v, want %v (full=%v)", i, segReset[i], float32(501+i), segReset)
+		}
+	}
+}

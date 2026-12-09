@@ -108,6 +108,55 @@ func TestShouldTranslate(t *testing.T) {
 			wantTrans:  true,
 			wantISO:    "en",
 		},
+		{
+			name:       "false positive regression: ohhh lol I see",
+			text:       "ohhh lol I see",
+			targetLang: "en",
+			minConf:    0.65,
+			wantTrans:  false,
+		},
+		{
+			name:       "false positive regression: ahh I see",
+			text:       "ahh I see",
+			targetLang: "en",
+			minConf:    0.65,
+			wantTrans:  false,
+		},
+		{
+			name:       "false positive regression: I've been defaced!",
+			text:       "I've been defaced!",
+			targetLang: "en",
+			minConf:    0.65,
+			wantTrans:  false,
+		},
+		{
+			name:       "false positive regression: look at screen",
+			text:       "look at screen",
+			targetLang: "en",
+			minConf:    0.65,
+			wantTrans:  false,
+		},
+		{
+			name:       "false positive regression: lol dark",
+			text:       "lol dark",
+			targetLang: "en",
+			minConf:    0.65,
+			wantTrans:  false,
+		},
+		{
+			name:       "false positive regression: dang not a bambu",
+			text:       "dang not a bambu...",
+			targetLang: "en",
+			minConf:    0.65,
+			wantTrans:  false,
+		},
+		{
+			name:       "false positive regression: dammit lol",
+			text:       "dammit lol",
+			targetLang: "en",
+			minConf:    0.65,
+			wantTrans:  false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -285,6 +334,26 @@ func TestLibreTranslateAndOllamaProviders(t *testing.T) {
 	}
 	if resLLM.TranslatedText != "LOL that was hilarious" || resLLM.SourceLang != "ja" {
 		t.Fatalf("unexpected Ollama result: %+v", resLLM)
+	}
+
+	skipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"SKIP"}}]}`))
+	}))
+	defer skipSrv.Close()
+
+	resSkip, err := svc.Translate(context.Background(), "Bom jogo pessoal", Options{
+		Provider:    ProviderOllama,
+		TargetLang:  "en",
+		SourceLang:  "pt",
+		EndpointURL: skipSrv.URL,
+		Model:       "translategemma:4b",
+	})
+	if err != nil {
+		t.Fatalf("Ollama SKIP error: %v", err)
+	}
+	if resSkip.TranslatedText != "" || resSkip.SourceLang != "en" {
+		t.Fatalf("expected empty TranslatedText on SKIP, got %+v", resSkip)
 	}
 }
 

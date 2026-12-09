@@ -30,8 +30,8 @@ func TestLaunchWindowCompactStatusNoHorizontalStretch(t *testing.T) {
 
 	tracker.SetTTSStatus(true, "Ready")
 	fyne.DoAndWait(func() {})
-	if tracker.stepTTS.Text != "✓ Neural TTS: Ready" {
-		t.Fatalf("expected %q, got %q", "✓ Neural TTS: Ready", tracker.stepTTS.Text)
+	if tracker.stepTTS.Text != "Neural TTS: Ready" {
+		t.Fatalf("expected %q, got %q", "Neural TTS: Ready", tracker.stepTTS.Text)
 	}
 
 	tracker.SetTTSStatus(false, strings.Repeat("Kokoro-82M:directml, ", 12))

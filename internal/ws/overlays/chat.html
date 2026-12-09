@@ -30,13 +30,16 @@
   .wrapper {
     display: flex;
     flex-direction: column;
+    width: 100%;
     height: 100%;
-    padding: 12px;
+    padding: 8px;
     gap: 8px;
   }
   .summary-bar {
     display: none;
+    flex: 0 0 auto;
     flex-wrap: wrap;
+    align-items: center;
     gap: 10px;
     background: rgba(15, 23, 42, 0.92);
     border: 1px solid rgba(56, 189, 248, 0.45);
@@ -50,13 +53,40 @@
   .summary-bar.visible {
     display: flex;
   }
+  .likes-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background: rgba(254, 44, 85, 0.16);
+    border: 1px solid rgba(254, 44, 85, 0.50);
+    color: #FDA4AF;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    transition: transform 180ms ease, box-shadow 180ms ease;
+  }
+  .likes-chip.pulse {
+    transform: scale(1.07);
+    box-shadow: 0 0 12px rgba(254, 44, 85, 0.45);
+  }
   .feed {
     flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     justify-content: flex-end;
     gap: 6px;
     overflow: hidden;
+  }
+  .wrapper.summary-bottom .feed {
+    order: 1;
+  }
+  .wrapper.summary-bottom .summary-bar {
+    order: 2;
+  }
+  .feed.scroll-down {
+    justify-content: flex-start;
   }
   .msg {
     background: var(--bg-row);
@@ -73,7 +103,64 @@
     background: var(--bg-paid);
     border-color: var(--border-paid);
   }
+  .msg.like {
+    border-color: rgba(254, 44, 85, 0.55);
+    padding: 6px 12px;
+  }
   .msg.fading {
+    opacity: 0;
+  }
+  .msg-line {
+    display: flow-root;
+    transition: opacity 300ms ease;
+  }
+  .msg-line.cont {
+    margin-top: 4px;
+  }
+  .msg-line.fading {
+    opacity: 0;
+  }
+  .plat-icon {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    width: 1.15em;
+    height: 1.15em;
+    vertical-align: middle;
+    margin-right: 5px;
+    margin-top: -0.12em;
+  }
+  .plat-icon svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .avatar {
+    display: none;
+    position: relative;
+    align-items: center;
+    justify-content: center;
+    width: 1.45em;
+    height: 1.45em;
+    border-radius: 50%;
+    overflow: hidden;
+    vertical-align: middle;
+    margin-right: 6px;
+    margin-top: -0.15em;
+    flex-shrink: 0;
+    font-size: 0.78em;
+    font-weight: 800;
+    color: #0F172A;
+    border: 1px solid rgba(248, 250, 252, 0.25);
+  }
+  .avatar-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .avatar.has-img .avatar-initial {
     opacity: 0;
   }
   .plat {
@@ -137,6 +224,7 @@
     line-height: 1;
   }
 </style>
+<style id="baseOverlayScale"></style>
 <style id="customOverlayCSS"></style>
 </head>
 <body>
@@ -148,23 +236,65 @@
 <script>
 (function() {
   const params = new URLSearchParams(window.location.search);
-  const preset = params.get('preset') || '';
+  const isPreview = params.get('preview') === '1' || params.get('preview') === 'true';
   const summaryParam = (params.get('summary') || '').toLowerCase();
+  const summaryPosParam = (params.get('summary_pos') || '').trim().toLowerCase();
+  const scrollParam = (params.get('scroll') || '').trim().toLowerCase();
+  const groupParam = (params.get('group') || '').trim().toLowerCase();
+  const likesParam = (params.get('likes') || '').toLowerCase();
+  const likesFeedParam = (params.get('likes_feed') || '').toLowerCase();
   const token = params.get('token') || '';
   const maxRows = Math.min(100, Math.max(5, parseInt(params.get('limit') || '25', 10) || 25));
   const fadeParamRaw = params.get('fade');
   const hasFadeOverride = fadeParamRaw !== null && fadeParamRaw.trim() !== '';
   const fadeOverrideSec = hasFadeOverride ? Math.max(0, parseInt(fadeParamRaw, 10) || 0) : 0;
 
+  const wrapperEl = document.querySelector('.wrapper');
   const summaryBar = document.getElementById('summaryBar');
   const feed = document.getElementById('feed');
+  const baseScaleStyleEl = document.getElementById('baseOverlayScale');
   const customStyleEl = document.getElementById('customOverlayCSS');
   let showSummary = false;
+  let summaryPosition = 'bottom';
+  let scrollDirection = 'up';
+  let groupMessages = false;
+  let showTikTokLikesCounter = false;
+  let showTikTokLikesFeed = false;
+  let showUserAvatars = false;
+  let tiktokLikesTotal = 0;
+  let likesPulseTimer = null;
   let summaryState = {};
   let fadeSec = hasFadeOverride ? fadeOverrideSec : 0;
   let activeSessionID = 0;
   let sessionMode = 'latest';
+  let snapshotReady = false;
+  let pendingEvents = [];
+  let presetOutcome = '';
+  let outcomeReloadTimer = null;
   const fadeTimers = new Set();
+
+  function presetHasOutcomeFilter() {
+    const v = String(presetOutcome || '').trim().toLowerCase();
+    return v !== '' && v !== 'all' && v !== 'all events';
+  }
+
+  function scheduleOutcomeReload() {
+    if (outcomeReloadTimer || pageUnloading) return;
+    outcomeReloadTimer = setTimeout(function() {
+      outcomeReloadTimer = null;
+      if (!pageUnloading) loadSnapshot();
+    }, 1500);
+  }
+
+  function markSnapshotReady() {
+    snapshotReady = true;
+    const buffered = pendingEvents;
+    pendingEvents = [];
+    buffered.forEach(function(ev) {
+      if (!ev || ev.kind === 'reload' || ev.kind === 'chat_reload') return;
+      handleStreamEvent(ev);
+    });
+  }
 
   function clearFadeTimers() {
     fadeTimers.forEach(function(id) {
@@ -200,36 +330,67 @@
     return totalMs;
   }
 
-  function applyScale(pct) {
-    const clean = (!isNaN(pct) && pct >= 50 && pct <= 300) ? pct : 100;
-    document.documentElement.style.setProperty('--font-scale', (clean / 100).toFixed(2));
+  function applyScale(snapScale) {
+    const scaleParamRaw = params.get('scale');
+    const scaleOverride = scaleParamRaw !== null && scaleParamRaw.trim() !== '' ? parseInt(scaleParamRaw, 10) : NaN;
+    if (!isNaN(scaleOverride) && scaleOverride >= 50 && scaleOverride <= 300) {
+      document.documentElement.style.setProperty('--font-scale', (scaleOverride / 100).toFixed(2));
+      if (baseScaleStyleEl) {
+        baseScaleStyleEl.textContent = '';
+      }
+      return;
+    }
+    document.documentElement.style.removeProperty('--font-scale');
+    const parsedSnap = parseInt(snapScale, 10);
+    const clean = (!isNaN(parsedSnap) && parsedSnap >= 50 && parsedSnap <= 300) ? parsedSnap : 100;
+    if (baseScaleStyleEl) {
+      baseScaleStyleEl.textContent = ':root { --font-scale: ' + (clean / 100).toFixed(2) + '; }';
+    }
   }
 
-  function renderSummary(s) {
-    if (!showSummary || !s) {
-      summaryBar.classList.remove('visible');
-      return;
-    }
+  function renderSummary(s, pulseLikes) {
     const parts = [];
-    if (s.total_subs > 0) parts.push('⭐ ' + s.total_subs + ' Subs');
-    if (s.total_gift_subs > 0) parts.push('🎁 ' + s.total_gift_subs + ' Gift Subs');
-    if (s.total_bits > 0) parts.push('🪙 ' + Math.round(s.total_bits) + ' Bits');
-    if (s.total_kicks > 0) parts.push('🟢 ' + Math.round(s.total_kicks) + ' Kicks');
-    if (s.total_diamonds > 0) parts.push('💎 ' + Math.round(s.total_diamonds) + ' Diamonds');
-    if (s.total_jewels > 0) parts.push('💠 ' + Math.round(s.total_jewels) + ' Jewels');
-    if (s.super_chat_by_curr) {
-      Object.keys(s.super_chat_by_curr).sort().forEach(function(c) {
-        const v = s.super_chat_by_curr[c];
-        if (v > 0) parts.push('💵 ' + c + ' ' + v.toFixed(2));
-      });
+    if (showSummary && s) {
+      if (s.total_subs > 0) parts.push('⭐ ' + s.total_subs + ' Subs');
+      if (s.total_gift_subs > 0) parts.push('🎁 ' + s.total_gift_subs + ' Gift Subs');
+      if (s.total_bits > 0) parts.push('🪙 ' + Math.round(s.total_bits) + ' Bits');
+      if (s.total_kicks > 0) parts.push('🟢 ' + Math.round(s.total_kicks) + ' Kicks');
+      if (s.total_diamonds > 0) parts.push('💎 ' + Math.round(s.total_diamonds) + ' Diamonds');
+      if (s.total_jewels > 0) parts.push('💠 ' + Math.round(s.total_jewels) + ' Jewels');
+      if (s.super_chat_by_curr) {
+        Object.keys(s.super_chat_by_curr).sort().forEach(function(c) {
+          const v = s.super_chat_by_curr[c];
+          if (v > 0) parts.push('💵 ' + c + ' ' + v.toFixed(2));
+        });
+      }
+      if (s.total_raids > 0) parts.push('🚀 ' + s.total_raids + ' Raids (' + (s.total_raid_viewers || 0) + ')');
+      if (s.total_follows > 0) parts.push('❤️ ' + s.total_follows + ' Follows');
     }
-    if (s.total_raids > 0) parts.push('🚀 ' + s.total_raids + ' Raids (' + (s.total_raid_viewers || 0) + ')');
-    if (s.total_follows > 0) parts.push('❤️ ' + s.total_follows + ' Follows');
-    if (parts.length === 0) {
+    const hasLikesChip = showTikTokLikesCounter && tiktokLikesTotal > 0;
+    if (!hasLikesChip && parts.length === 0) {
       summaryBar.classList.remove('visible');
+      summaryBar.textContent = '';
       return;
     }
-    summaryBar.textContent = parts.join('   •   ');
+    summaryBar.textContent = '';
+    if (hasLikesChip) {
+      const chip = document.createElement('span');
+      chip.className = 'likes-chip';
+      chip.textContent = '❤️ ' + window.TownCrierOverlay.formatLikesCount(tiktokLikesTotal) + ' Likes';
+      summaryBar.appendChild(chip);
+      if (pulseLikes) {
+        chip.classList.add('pulse');
+        if (likesPulseTimer) clearTimeout(likesPulseTimer);
+        likesPulseTimer = setTimeout(function() {
+          chip.classList.remove('pulse');
+        }, 260);
+      }
+    }
+    if (parts.length > 0) {
+      const span = document.createElement('span');
+      span.textContent = (hasLikesChip ? '•   ' : '') + parts.join('   •   ');
+      summaryBar.appendChild(span);
+    }
     summaryBar.classList.add('visible');
   }
 
@@ -239,76 +400,61 @@
     return '';
   }
 
-  function createRow(entry, fadeDelayMs) {
-    const div = document.createElement('div');
-    div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '');
-    div.dataset.id = entry.id || '';
-
-    const st = document.createElement('span');
-    st.className = 'status';
-    st.textContent = outcomeIcon(entry.outcome, entry.spoken);
-    div.appendChild(st);
-
-    const plat = (entry.platform || 'chat').toLowerCase();
-    const badge = document.createElement('span');
-    badge.className = 'plat ' + plat;
-    badge.textContent = plat;
-    div.appendChild(badge);
-
-    const user = document.createElement('span');
-    user.className = 'user ' + plat;
-    user.textContent = (entry.display_name || entry.user_name || 'Chat') + ':';
-    div.appendChild(user);
-
-    const hasTrans = !!(entry.translated_text && entry.translated_text !== entry.raw_text);
-    const txt = document.createElement('span');
-    txt.className = 'text';
-    if (hasTrans) {
-      window.TownCrierEmotes.renderTranslatedWithEmotes(txt, entry.translated_text, entry.emotes, plat);
-    } else {
-      window.TownCrierEmotes.renderTextWithEmotes(txt, entry.raw_text || entry.spoken_text || '', entry.emotes, plat);
+  function resolveGroupMessages(snapVal) {
+    if (groupParam === '1' || groupParam === 'true' || groupParam === 'on' || groupParam === 'yes') {
+      return true;
     }
-    div.appendChild(txt);
-
-    if (hasTrans && entry.raw_text) {
-      const tr = document.createElement('span');
-      tr.className = 'trans';
-      const trBody = document.createElement('span');
-      window.TownCrierEmotes.renderTextWithEmotes(trBody, entry.raw_text, entry.emotes, plat);
-      tr.appendChild(document.createTextNode('🌐 '));
-      tr.appendChild(trBody);
-      div.appendChild(tr);
+    if (groupParam === '0' || groupParam === 'false' || groupParam === 'off' || groupParam === 'no') {
+      return false;
     }
+    return !!snapVal;
+  }
 
-    if (fadeDelayMs > 0) {
-      scheduleFadeTimer(function() {
-        div.classList.add('fading');
-        scheduleFadeTimer(function() {
-          if (div.parentNode) div.parentNode.removeChild(div);
-        }, 350);
-      }, fadeDelayMs);
+  function applyChatLayout(pos, dir) {
+    let resolvedPos = String(pos || '').trim().toLowerCase() === 'top' ? 'top' : 'bottom';
+    if (summaryPosParam === 'top' || summaryPosParam === 'bottom') {
+      resolvedPos = summaryPosParam;
     }
-    return div;
+    let resolvedDir = String(dir || '').trim().toLowerCase() === 'down' ? 'down' : 'up';
+    if (scrollParam === 'up' || scrollParam === 'down') {
+      resolvedDir = scrollParam;
+    }
+    summaryPosition = resolvedPos;
+    scrollDirection = resolvedDir;
+    if (wrapperEl) {
+      wrapperEl.classList.toggle('summary-bottom', summaryPosition === 'bottom');
+    }
+    if (feed) {
+      feed.classList.toggle('scroll-down', scrollDirection === 'down');
+    }
   }
 
   function appendEntry(entry, isSnapshot) {
     if (!entry) return;
-    if (entry.id && feed.querySelector('[data-id="' + CSS.escape(entry.id) + '"]')) {
-      return;
-    }
     const remMs = computeRemainingFadeMs(entry, !!isSnapshot);
     if (remMs === 0) return;
-    const row = createRow(entry, remMs);
-    feed.appendChild(row);
-    while (feed.children.length > maxRows) {
-      feed.removeChild(feed.firstChild);
-    }
+    window.TownCrierOverlay.appendChatMessage({
+      feed: feed,
+      entry: entry,
+      remMs: remMs,
+      maxRows: maxRows,
+      scrollDirection: scrollDirection,
+      groupMessages: groupMessages,
+      showUserAvatars: showUserAvatars,
+      token: token,
+      scheduleFade: scheduleFadeTimer,
+      outcomeIcon: outcomeIcon
+    });
   }
 
   function buildQuery() {
     const q = new URLSearchParams();
-    if (preset) q.set('preset', preset);
     if (summaryParam) q.set('summary', summaryParam);
+    if (summaryPosParam) q.set('summary_pos', summaryPosParam);
+    if (scrollParam) q.set('scroll', scrollParam);
+    if (groupParam) q.set('group', groupParam);
+    if (likesParam) q.set('likes', likesParam);
+    if (likesFeedParam) q.set('likes_feed', likesFeedParam);
     q.set('limit', String(maxRows));
     if (token) q.set('token', token);
     return q.toString();
@@ -328,25 +474,46 @@
   }
 
   function loadSnapshot() {
+    snapshotReady = false;
     return fetch('/api/overlay/chat?' + buildQuery() + '&_ts=' + Date.now(), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
-        const scaleOverride = parseInt(params.get('scale') || '0', 10);
-        applyScale(scaleOverride > 0 ? scaleOverride : (snap.scale || 100));
+        applyScale(snap.scale);
         if (customStyleEl) {
           customStyleEl.textContent = snap.custom_css || '';
         }
         sessionMode = ((snap.preset && snap.preset.session_mode) || 'latest').toLowerCase();
+        presetOutcome = (snap.preset && snap.preset.outcome) || '';
         activeSessionID = Number(snap.session_id || 0);
         fadeSec = hasFadeOverride ? fadeOverrideSec : Math.max(0, parseInt(snap.fade_seconds || '0', 10) || 0);
         showSummary = resolveShowSummary(snap);
+        groupMessages = resolveGroupMessages(snap.group_messages);
+        applyChatLayout(snap.summary_position, snap.scroll_direction);
+        showTikTokLikesCounter = !!snap.show_tiktok_likes_counter;
+        showTikTokLikesFeed = !!snap.show_tiktok_likes_feed;
+        showUserAvatars = !!snap.show_user_avatars;
+        tiktokLikesTotal = Math.max(0, Number(snap.tiktok_likes_total || 0));
         summaryState = snap.summary || {};
-        renderSummary(summaryState);
+        renderSummary(summaryState, false);
         clearFeed();
-        const list = (snap.entries || []).slice().reverse();
-        list.forEach(function(e) { appendEntry(e, true); });
+        if (isPreview) {
+          if (showSummary) {
+            renderSummary({ total_subs: 3, total_bits: 500, total_follows: 12 }, false);
+          }
+          const nowISO = new Date().toISOString();
+          [
+            { id: 'prev-1', platform: 'twitch', user_name: 'NightOwl', display_name: 'NightOwl', raw_text: 'This overlay theme looks clean!', outcome: 'spoken', spoken: true, created_at: nowISO },
+            { id: 'prev-1b', platform: 'twitch', user_name: 'NightOwl', display_name: 'NightOwl', raw_text: 'And consecutive messages stack nicely too!', outcome: 'spoken', spoken: true, created_at: nowISO },
+            { id: 'prev-2', platform: 'youtube', user_name: 'SuperFan', display_name: 'SuperFan', kind: 'super_chat', raw_text: 'Super Chat $5.00: Keep up the awesome stream!', is_paid_or_event: true, outcome: 'spoken', spoken: true, created_at: nowISO },
+            { id: 'prev-3', platform: 'kick', user_name: 'Carlos_MX', display_name: 'Carlos_MX', raw_text: '¡Hola a todos!', translated_text: 'Hello everyone!', outcome: 'spoken', spoken: true, created_at: nowISO }
+          ].forEach(function(e) { appendEntry(e, true); });
+        } else {
+          const list = (snap.entries || []).slice().reverse();
+          list.forEach(function(e) { appendEntry(e, true); });
+        }
+        markSnapshotReady();
       })
-      .catch(function() {});
+      .catch(function() { markSnapshotReady(); });
   }
 
   function refreshSummaryOnly() {
@@ -372,6 +539,10 @@
       clearTimeout(chatReconnectTimer);
       chatReconnectTimer = null;
     }
+    if (outcomeReloadTimer) {
+      clearTimeout(outcomeReloadTimer);
+      outcomeReloadTimer = null;
+    }
     if (chatES) {
       try { chatES.close(); } catch (_) {}
       chatES = null;
@@ -379,6 +550,47 @@
   }
   window.addEventListener('beforeunload', closeStream);
   window.addEventListener('pagehide', closeStream);
+  window.addEventListener('message', function(ev) {
+    if (ev.origin === window.location.origin && ev.data && ev.data.type === 'tc:overlay:close') {
+      closeStream();
+    }
+  });
+
+  function handleStreamEvent(ev) {
+    if (!ev) return;
+    if (ev.kind === 'reload') {
+      loadSnapshot();
+    } else if (ev.kind === 'chat_reload') {
+      if (sessionMode !== 'all') {
+        loadSnapshot();
+      }
+    } else if (ev.kind === 'tiktok_likes' && ev.tiktok_likes) {
+      const nextTotal = Math.max(0, Number(ev.tiktok_likes.total || 0));
+      const increased = nextTotal > tiktokLikesTotal;
+      tiktokLikesTotal = nextTotal;
+      renderSummary(summaryState, increased);
+    } else if (ev.kind === 'append' && ev.entry) {
+      const entrySID = Number(ev.entry.session_id || 0);
+      if (sessionMode !== 'all' && entrySID > 0 && entrySID !== activeSessionID) {
+        activeSessionID = entrySID;
+        clearFeed();
+        summaryState = {};
+        renderSummary(summaryState);
+      }
+      appendEntry(ev.entry, false);
+      if (showSummary && ev.entry.is_paid_or_event) {
+        refreshSummaryOnly();
+      }
+    } else if (ev.kind === 'outcome' && ev.event_id && ev.update) {
+      const row = feed.querySelector('[data-id="' + CSS.escape(ev.event_id) + '"]');
+      if (row) {
+        const st = row.querySelector('.status');
+        if (st) st.textContent = outcomeIcon(ev.update.outcome, ev.update.spoken);
+      } else if (presetHasOutcomeFilter()) {
+        scheduleOutcomeReload();
+      }
+    }
+  }
 
   function connectStream() {
     if (pageUnloading) return;
@@ -401,31 +613,12 @@
     es.onmessage = function(e) {
       try {
         const ev = JSON.parse(e.data);
-        if (ev.kind === 'reload') {
-          loadSnapshot();
-        } else if (ev.kind === 'chat_reload') {
-          if (sessionMode !== 'all') {
-            loadSnapshot();
-          }
-        } else if (ev.kind === 'append' && ev.entry) {
-          const entrySID = Number(ev.entry.session_id || 0);
-          if (sessionMode !== 'all' && entrySID > 0 && entrySID !== activeSessionID) {
-            activeSessionID = entrySID;
-            clearFeed();
-            summaryState = {};
-            renderSummary(summaryState);
-          }
-          appendEntry(ev.entry, false);
-          if (showSummary && ev.entry.is_paid_or_event) {
-            refreshSummaryOnly();
-          }
-        } else if (ev.kind === 'outcome' && ev.event_id && ev.update) {
-          const row = feed.querySelector('[data-id="' + CSS.escape(ev.event_id) + '"]');
-          if (row) {
-            const st = row.querySelector('.status');
-            if (st) st.textContent = outcomeIcon(ev.update.outcome, ev.update.spoken);
-          }
+        if (!snapshotReady) {
+          pendingEvents.push(ev);
+          if (pendingEvents.length > 200) pendingEvents.shift();
+          return;
         }
+        handleStreamEvent(ev);
       } catch (_) {}
     };
     es.onerror = function() {
@@ -440,7 +633,8 @@
     };
   }
 
-  loadSnapshot().then(connectStream, connectStream);
+  connectStream();
+  loadSnapshot();
 })();
 </script>
 </body>

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"image/color"
 	"maps"
 	"slices"
 	"strconv"
@@ -23,8 +24,11 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
+	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
+	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/phrase"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
@@ -45,11 +49,14 @@ type BotTabView struct {
 	triggersBox          *fyne.Container
 	commandsPanel        *sectionedPanel
 	actionsSummaryBox    *fyne.Container
+	actionsSidebarBox    *fyne.Container
+	actionsSidebarScroll *container.Scroll
 	actionsBox           *fyne.Container
+	actionsDetailScroll  *container.Scroll
 	actionsBody          *fyne.Container
 	actionsCard          *SectionCard
-	actionsScroll        *container.Scroll
 	triggersTimersScroll *container.Scroll
+	timerMinGapEntry     *ScrollPassEntry
 	timersBox            *fyne.Container
 	voiceCmdsBox         *fyne.Container
 	queuesBox            *fyne.Container
@@ -57,10 +64,11 @@ type BotTabView struct {
 	groupsBox            *fyne.Container
 	queuesVarsPanel      *sectionedPanel
 	queuesTabItem        *container.TabItem
-	queuesTabActive    atomic.Bool
-	varsRefreshPending atomic.Bool
+	queuesTabActive      atomic.Bool
+	varsRefreshPending   atomic.Bool
 
 	voiceWakeWordEntry     *ScrollPassEntry
+	voiceWakeInfoIcon      *hoverIconWidget
 	voiceWakeWindowSelect  *widget.Select
 	voiceWakeSoundCheck    *widget.Check
 	voiceResponseLbl       *widget.Label
@@ -71,10 +79,18 @@ type BotTabView struct {
 	voiceTestResultLbl     *widget.Label
 	voiceTranscriptMu      sync.Mutex
 	voiceTranscriptHistory []bot.VoiceTranscriptEvent
+	showTooltip            func(obj fyne.CanvasObject, tip string, hovered bool)
 
 	selectedActionID      string
 	expandedActions       map[string]bool
-	collapsedActionGroups map[string]bool
+	expandedIfSteps       map[string]bool
+	expandedCommentBlocks map[string]bool
+	expandedActionGroups  map[string]bool
+	varEditMu            sync.Mutex
+	expandedVars         map[string]bool
+	dirtyVarKeys         map[string]bool
+	revealedVarKeys      map[string]bool
+	testRunWg            sync.WaitGroup
 
 	// OBS tab controls exposed for tests and programmatic updates.
 	obsEnabledCheck  *widget.Check
@@ -88,18 +104,63 @@ type BotTabView struct {
 	obsInventoryLbl  *widget.Label
 	obsRefreshBtn    *widget.Button
 
-	initializing    bool
-	confirmActionFn func(title, message, confirmLabel string, onConfirm func())
+	// Streamer.bot compatibility tab controls exposed for tests and programmatic updates.
+	sbServerStatusDot     *canvas.Image
+	sbServerStatusLbl     *widget.Label
+	sbServerEnabledChk    *widget.Check
+	sbDedicatedChk        *widget.Check
+	sbDebugLoggingChk     *widget.Check
+	sbServerHostEntry     *ScrollPassEntry
+	sbServerPortEntry     *ScrollPassEntry
+	sbServerPasswordEntry *widget.Entry
+	sbServerURLEntry      *ScrollPassEntry
+	sbDedicatedURLEntry   *ScrollPassEntry
+
+	sbBridgeStatusDot     *canvas.Image
+	sbBridgeStatusLbl     *widget.Label
+	sbBridgeActionsLbl    *widget.Label
+	sbBridgeEnabledChk    *widget.Check
+	sbBridgeAutoReconnChk *widget.Check
+	sbBridgeForwardChk    *widget.Check
+	sbBridgeHostEntry     *ScrollPassEntry
+	sbBridgePortEntry     *ScrollPassEntry
+	sbBridgeEndpointEntry *ScrollPassEntry
+	sbBridgePasswordEntry *widget.Entry
+	sbBridgeConnectBtn    *widget.Button
+	sbBridgeDisconnBtn    *widget.Button
+	sbBridgeTestBtn       *widget.Button
+
+	sbCSharpStatusDot  *canvas.Image
+	sbCSharpStatusLbl  *widget.Label
+	sbCSharpScriptsBox *fyne.Container
+	sbCSharpResultLbl  *widget.Label
+	sbOpenBotDataBtn   *widget.Button
+
+	pluginStatusUnsub func()
+	initializing      bool
+	confirmActionFn   func(title, message, confirmLabel string, onConfirm func())
+
+	actionsDragLayer    *fyne.Container
+	actionsDragLine     *canvas.Rectangle
+	actionsDragDot      *canvas.Rectangle
+	actionsDragBadgeBg  *canvas.Rectangle
+	actionsDragBadgeTxt *canvas.Text
+	actionsDragBadge    *fyne.Container
+	dragPosFn           func(obj fyne.CanvasObject) fyne.Position
 }
 
 // NewBotTabView creates a BotTabView bound to session.
 func NewBotTabView(w fyne.Window, sess *app.Session, onStatus func(string)) *BotTabView {
 	return &BotTabView{
-		window:                w,
-		session:               sess,
-		onStatus:              onStatus,
+		window:               w,
+		session:              sess,
+		onStatus:             onStatus,
 		expandedActions:       make(map[string]bool),
-		collapsedActionGroups: make(map[string]bool),
+		expandedIfSteps:       make(map[string]bool),
+		expandedCommentBlocks: make(map[string]bool),
+		expandedActionGroups:  make(map[string]bool),
+		expandedVars:         make(map[string]bool),
+		dirtyVarKeys:         make(map[string]bool),
 	}
 }
 
@@ -122,6 +183,11 @@ func (v *BotTabView) SetStatusHandler(fn func(string)) {
 // SetOnConfigChanged registers a callback invoked when BotTabView mutates config (e.g. auto-enabling Voice Detection).
 func (v *BotTabView) SetOnConfigChanged(fn func()) {
 	v.onConfigChanged = fn
+}
+
+// SetTooltipShower registers the hover-tooltip presenter (MainWindow reuses its window-level tooltip layer).
+func (v *BotTabView) SetTooltipShower(fn func(obj fyne.CanvasObject, tip string, hovered bool)) {
+	v.showTooltip = fn
 }
 
 func (v *BotTabView) reportStatus(msg string) {
@@ -162,13 +228,14 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 	v.obsStatusDot = newStatusDotIcon(resStatusDotSlate)
 	v.obsStatusLbl = widget.NewLabelWithStyle("OBS Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
-	v.queuesTabItem = container.NewTabItemWithIcon("Queues & Variables", theme.StorageIcon(), v.buildQueuesAndVarsTab())
+	v.queuesTabItem = container.NewTabItemWithIcon("Queues & Variables", theme.StorageIcon(), container.NewThemeOverride(v.buildQueuesAndVarsTab(), sharedCompactActionsTheme))
 	subTabs := container.NewAppTabs(
-		container.NewTabItemWithIcon("Commands & Voice", theme.MailReplyAllIcon(), v.buildCommandsAndVoiceTab()),
-		container.NewTabItemWithIcon("Actions & Sub-Actions", theme.MediaPlayIcon(), v.buildActionsTab()),
-		container.NewTabItemWithIcon("Triggers & Timers", theme.HistoryIcon(), v.buildTriggersAndTimersTab()),
+		container.NewTabItemWithIcon("Commands & Voice", theme.MailReplyAllIcon(), container.NewThemeOverride(v.buildCommandsAndVoiceTab(), sharedCompactActionsTheme)),
+		container.NewTabItemWithIcon("Actions & Sub-Actions", theme.MediaPlayIcon(), container.NewThemeOverride(v.buildActionsTab(), sharedCompactActionsTheme)),
+		container.NewTabItemWithIcon("Triggers & Timers", theme.HistoryIcon(), container.NewThemeOverride(v.buildTriggersAndTimersTab(), sharedCompactActionsTheme)),
 		v.queuesTabItem,
-		container.NewTabItemWithIcon("OBS Studio", theme.ComputerIcon(), v.buildOBSTab()),
+		container.NewTabItemWithIcon("OBS Studio", theme.ComputerIcon(), container.NewThemeOverride(v.buildOBSTab(), sharedCompactActionsTheme)),
+		container.NewTabItemWithIcon("Streamer.bot", theme.SettingsIcon(), container.NewThemeOverride(v.buildStreamerBotTab(), sharedCompactActionsTheme)),
 	)
 	subTabs.OnSelected = func(item *container.TabItem) {
 		active := item == v.queuesTabItem
@@ -181,9 +248,27 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 	if v.session != nil {
 		v.session.SetOnOBSStatus(func(st obs.ClientStatus) {
 			fyne.Do(func() {
+				uiRenderMu.Lock()
+				defer uiRenderMu.Unlock()
 				v.updateOBSStatusBadge(st)
 			})
 		})
+		v.session.SetOnStreamerBotBridgeStatus(func(st streamerbot.BridgeStatus) {
+			fyne.Do(func() {
+				uiRenderMu.Lock()
+				defer uiRenderMu.Unlock()
+				v.updateSBBridgeStatusBadge(st)
+			})
+		})
+		if mgr := v.session.PluginManager(); mgr != nil && v.pluginStatusUnsub == nil {
+			v.pluginStatusUnsub = mgr.SubscribeStatusChange(func() {
+				fyne.Do(func() {
+					uiRenderMu.Lock()
+					defer uiRenderMu.Unlock()
+					v.refreshSBCSharpCard(v.currentConfig().Bot)
+				})
+			})
+		}
 		v.session.AddOnVoiceTranscript(v.SyncVoiceTranscript)
 		v.session.AddOnSTTStatus(v.SyncSTTStatus)
 		if recent := v.session.RecentVoiceTranscripts(); len(recent) > 0 {
@@ -210,7 +295,7 @@ func (v *BotTabView) scheduleQueuesAndVarsRefresh() {
 	}
 	fyne.Do(func() {
 		v.varsRefreshPending.Store(false)
-		if v.varsBox == nil || !v.queuesTabActive.Load() {
+		if v.varsBox == nil || !v.queuesTabActive.Load() || v.hasDirtyVars() {
 			return
 		}
 		v.refreshQueuesAndVars(v.currentConfig().Bot)
@@ -219,6 +304,9 @@ func (v *BotTabView) scheduleQueuesAndVarsRefresh() {
 
 // Refresh reloads all Bot Automation lists and status labels from Session.
 func (v *BotTabView) Refresh() {
+	uiRenderMu.Lock()
+	defer uiRenderMu.Unlock()
+
 	cfg := v.currentConfig()
 	if v.engineStatusLbl != nil {
 		if cfg.Bot.Enabled {
@@ -237,8 +325,9 @@ func (v *BotTabView) Refresh() {
 	v.refreshCommandsAndTriggers(cfg.Bot)
 	v.refreshActions(cfg.Bot)
 	v.refreshTimersAndVoice(cfg.Bot)
-	v.refreshQueuesAndVars(cfg.Bot)
+	v.refreshQueuesAndVarsLocked(cfg.Bot)
 	v.syncOBSFieldsFromConfig(cfg.Bot)
+	v.syncStreamerBotFieldsFromConfig(cfg.Bot)
 }
 
 func (v *BotTabView) updateOBSStatusBadge(st obs.ClientStatus) {
@@ -689,8 +778,14 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 
 	cfg := v.currentConfig()
 	v.voiceWakeWordEntry = NewScrollPassEntry()
-	v.voiceWakeWordEntry.SetPlaceHolder("Optional, comma-separated (e.g. octothorpe, hey octo) — 2–3+ syllables work best")
+	v.voiceWakeWordEntry.SetPlaceHolder("Optional, comma-separated (e.g. octothorpe, hey octo, (hey, ok) buddy) — 2–3+ syllables work best")
 	v.voiceWakeWordEntry.SetText(cfg.VoiceDetection.WakeWord)
+	v.voiceWakeInfoIcon = newHoverIconWithShower(theme.InfoIcon(), fyne.NewSize(16, 16), wakePhraseHoverTip(cfg.VoiceDetection.WakeWord), v.showTooltip, nil)
+	v.voiceWakeWordEntry.OnChanged = func(text string) {
+		if v.voiceWakeInfoIcon != nil {
+			v.voiceWakeInfoIcon.tooltip = wakePhraseHoverTip(text)
+		}
+	}
 
 	saveWakeSettings := func(word string, windowSec int) {
 		clean := strings.TrimSpace(word)
@@ -708,9 +803,9 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			v.onConfigChanged()
 		}
 		if clean == "" {
-			v.reportStatus("✓ Global wake word cleared (voice commands listen directly).")
+			v.reportStatus("Global wake phrase cleared (voice commands listen directly).")
 		} else {
-			v.reportStatus(fmt.Sprintf("✓ Global wake word set to %q.", clean))
+			v.reportStatus(fmt.Sprintf("Global wake phrase set to %q.", clean))
 		}
 	}
 	v.voiceWakeWordEntry.OnSubmitted = func(text string) {
@@ -731,14 +826,14 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		if v.onConfigChanged != nil {
 			v.onConfigChanged()
 		}
-		v.reportStatus(fmt.Sprintf("✓ Wake word armed window set to %ds.", sec))
+		v.reportStatus(fmt.Sprintf("Wake phrase armed window set to %ds.", sec))
 	})
 	prevInit := v.initializing
 	v.initializing = true
 	v.voiceWakeWindowSelect.SetSelected(formatWakeWindowOption(cfg.VoiceDetection.EffectiveWakeWindowSec()))
 	v.initializing = prevInit
 
-	saveWakeBtn := widget.NewButton("Save Wake Word", func() {
+	saveWakeBtn := widget.NewButton("Save Wake Phrase", func() {
 		saveWakeSettings(v.voiceWakeWordEntry.Text, 0)
 	})
 	clearWakeBtn := widget.NewButton("Clear", func() {
@@ -746,7 +841,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		saveWakeSettings("", 0)
 	})
 
-	v.voiceWakeSoundCheck = widget.NewCheck("Play beep when wake word activates", func(checked bool) {
+	v.voiceWakeSoundCheck = widget.NewCheck("Play beep when wake phrase activates", func(checked bool) {
 		if v.initializing {
 			return
 		}
@@ -759,9 +854,9 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			v.onConfigChanged()
 		}
 		if checked {
-			v.reportStatus("✓ Wake-word activation beep enabled.")
+			v.reportStatus("Wake-phrase activation beep enabled.")
 		} else {
-			v.reportStatus("Wake-word activation beep disabled.")
+			v.reportStatus("Wake-phrase activation beep disabled.")
 		}
 	})
 	prevInitSound := v.initializing
@@ -799,7 +894,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			if v.onConfigChanged != nil {
 				v.onConfigChanged()
 			}
-			v.reportStatus("✓ Keyword response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
+			v.reportStatus("Keyword response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
 		}, v.onStatus)
 	})
 	clearRespVoiceBtn := widget.NewButton("Use Default", func() {
@@ -813,7 +908,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		if v.onConfigChanged != nil {
 			v.onConfigChanged()
 		}
-		v.reportStatus("✓ Keyword response voice reset to Global Default.")
+		v.reportStatus("Keyword response voice reset to Global Default.")
 	})
 
 	v.voiceMonitorStatusLbl = widget.NewLabel("Waiting for speech")
@@ -864,7 +959,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 	testRunBtn.Importance = widget.HighImportance
 
 	wakeForm := NewSubgroupBox(container.NewVBox(
-		NewFormRow(170, "Wake Word (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(saveWakeBtn, clearWakeBtn), v.voiceWakeWordEntry)),
+		NewFormRow(170, "Wake Phrase (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(v.voiceWakeInfoIcon, saveWakeBtn, clearWakeBtn), v.voiceWakeWordEntry)),
 		NewFormRow(170, "Armed Window:", container.NewHBox(wrapSelectMinWidth(v.voiceWakeWindowSelect, voiceWakeWindowOptions...))),
 		NewFormRow(170, "Response Voice:", container.NewBorder(nil, nil, nil, container.NewHBox(chooseRespVoiceBtn, clearRespVoiceBtn), v.voiceResponseLbl)),
 		container.NewHBox(v.voiceWakeSoundCheck, testBeepBtn),
@@ -874,16 +969,16 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 
 	monitorCard := NewSectionCard(
 		"Live Whisper Monitor & Voice Command Tester",
-		"See what Whisper hears from your mic, set a wake word, and test command matching without waiting on audio",
+		"See what Whisper hears from your mic, set a wake phrase, and test command matching without waiting on audio",
 		container.NewVBox(
-			NewSubsectionHeader("Wake Word & Response"),
+			NewSubsectionHeader("Wake Phrase & Response"),
 			wakeForm,
 			NewSubsectionHeader("Live Transcript Feed"),
 			feedHeader,
 			NewSubgroupBox(v.voiceTranscriptScroll),
 			NewSubsectionHeader("Interactive Phrase Tester"),
 			testerRow,
-			container.NewThemeOverride(v.voiceTestResultLbl, &subtleTextTheme{}),
+			container.NewThemeOverride(v.voiceTestResultLbl, sharedSubtleTextTheme),
 		),
 	)
 
@@ -1075,9 +1170,18 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 				v.openCommandDialog(idx)
 			})
 			delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.Commands) {
-						cfg.Commands = slices.Delete(cfg.Commands, idx, idx+1)
+				msg := fmt.Sprintf("Delete chat command %q (%s)?", c.Name, c.Trigger)
+				v.confirmDestructiveAction("Delete Command", msg, "Delete", func() {
+					deleted := false
+					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+						delIdx := findItemIndexByID(cfg.Commands, c.ID, idx, func(it config.BotCommandDef) string { return it.ID })
+						if delIdx >= 0 {
+							cfg.Commands = slices.Delete(cfg.Commands, delIdx, delIdx+1)
+							deleted = true
+						}
+					})
+					if deleted {
+						v.reportStatus(fmt.Sprintf("Deleted command %q.", c.Name))
 					}
 				})
 			})
@@ -1092,7 +1196,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			if c.ConsumeTTS {
 				leftMeta = append(leftMeta, NewBadgePill("Suppresses TTS", badgeAmber))
 			}
-			top := container.NewHBox(append(leftMeta, layout.NewSpacer(), enabledChk, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
+			top := container.NewHBox(append(leftMeta, layout.NewSpacer(), enabledChk, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
 			subTxt := canvas.NewText(strings.Join(details, " • "), colorSlateMuted)
 			subTxt.TextSize = 13
 			rows = append(rows, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, subTxt))))
@@ -1193,15 +1297,24 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 					v.reportStatus("Trigger test failed: " + err.Error())
 					return
 				}
-				v.reportStatus(fmt.Sprintf("✓ Tested trigger %q → %s.", t.Name, v.actionName(b, t.ActionID)))
+				v.reportStatus(fmt.Sprintf("Tested trigger %q → %s.", t.Name, v.actionName(b, t.ActionID)))
 			})
 			editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 				v.openTriggerDialog(idx)
 			})
 			delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.Triggers) {
-						cfg.Triggers = slices.Delete(cfg.Triggers, idx, idx+1)
+				msg := fmt.Sprintf("Delete event trigger %q?", t.Name)
+				v.confirmDestructiveAction("Delete Trigger", msg, "Delete", func() {
+					deleted := false
+					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+						delIdx := findItemIndexByID(cfg.Triggers, t.ID, idx, func(it config.BotTriggerDef) string { return it.ID })
+						if delIdx >= 0 {
+							cfg.Triggers = slices.Delete(cfg.Triggers, delIdx, delIdx+1)
+							deleted = true
+						}
+					})
+					if deleted {
+						v.reportStatus(fmt.Sprintf("Deleted trigger %q.", t.Name))
 					}
 				})
 			})
@@ -1211,10 +1324,10 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			if t.ConsumeTTS {
 				left = append(left, NewBadgePill("Suppresses TTS", badgeAmber))
 			}
-			top := container.NewHBox(append(left, layout.NewSpacer(), enabledChk, testBtn, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
+			top := container.NewHBox(append(left, layout.NewSpacer(), enabledChk, testBtn, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
 			sub := widget.NewLabel(subText)
 			sub.Wrapping = fyne.TextWrapWord
-			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, &subtleTextTheme{}))))
+			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, sharedSubtleTextTheme))))
 		}
 		v.triggersBox.Objects = rows
 		v.triggersBox.Refresh()
@@ -1271,13 +1384,28 @@ func (v *BotTabView) openCommandDialog(idx int) {
 		actSelect.SetSelected(actLabels[0])
 	}
 
+	actPickerRow := newSearchableSelectTrigger(actSelect, "Select Bot action...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Bot Action",
+			"Search Bot actions...",
+			botActionPickerItems(cfg, ""),
+			labelToID[actSelect.Selected],
+			func(it botPickerItem) {
+				if lbl, ok := idToLabel[it.Key]; ok {
+					actSelect.SetSelected(lbl)
+				}
+			},
+		)
+	})
+
 	form := container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Name", nameEntry),
 			widget.NewFormItem("Trigger", trigEntry),
 			widget.NewFormItem("Match Mode", modeSelect),
 			widget.NewFormItem("Aliases", aliasesEntry),
-			widget.NewFormItem("Action", actSelect),
+			widget.NewFormItem("Action", actPickerRow),
 			widget.NewFormItem("Global CD (s)", globalCDEntry),
 			widget.NewFormItem("User CD (s)", userCDEntry),
 			widget.NewFormItem("Allowed Roles", rolesEntry),
@@ -1293,8 +1421,8 @@ func (v *BotTabView) openCommandDialog(idx int) {
 		title = "Edit Chat Command"
 	}
 	scrollForm := container.NewVScroll(form)
-	scrollForm.SetMinSize(fyne.NewSize(460, 440))
-	dialog.ShowCustomConfirm(title, "Save", "Cancel", scrollForm, func(ok bool) {
+	scrollForm.SetMinSize(fyne.NewSize(360, 260))
+	showCompactBotConfirm(title, "Save", "Cancel", scrollForm, func(ok bool) {
 		if !ok {
 			return
 		}
@@ -1322,7 +1450,7 @@ func (v *BotTabView) openCommandDialog(idx int) {
 				b.Commands = append(b.Commands, cur)
 			}
 		})
-	}, v.window)
+	}, v.window, 560, 500)
 }
 
 func (v *BotTabView) pluginTriggerOptions() pluginTriggerChoices {
@@ -1364,13 +1492,13 @@ func (v *BotTabView) openTriggerDialog(idx int) {
 	ed := newBotTriggerEditor(v.window, v.session, cur, v.pluginTriggerOptions(), actLabels, labelToID, idToLabel, v.onStatus)
 
 	scroll := container.NewVScroll(ed.CanvasObject())
-	scroll.SetMinSize(fyne.NewSize(520, 480))
+	scroll.SetMinSize(fyne.NewSize(380, 280))
 
 	title := "Add Event Trigger"
 	if editing {
 		title = "Edit Event Trigger"
 	}
-	dialog.ShowCustomConfirm(title, "Save", "Cancel", scroll, func(ok bool) {
+	showCompactBotConfirm(title, "Save", "Cancel", scroll, func(ok bool) {
 		defer ed.Close()
 		if !ok {
 			return
@@ -1383,58 +1511,83 @@ func (v *BotTabView) openTriggerDialog(idx int) {
 				b.Triggers = append(b.Triggers, cur)
 			}
 		})
-	}, v.window)
+	}, v.window, 600, 520)
 }
 
 // --- Sub-tab 2: Actions & Sub-Actions ---
 
 func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 	v.actionsSummaryBox = container.NewHBox()
+	v.actionsSidebarBox = container.NewVBox()
+	v.actionsSidebarScroll = newPanelVScroll(v.actionsSidebarBox)
 	v.actionsBox = container.NewVBox()
+	v.actionsDetailScroll = newPanelVScroll(v.actionsBox)
+	v.initActionsDragLayer()
+
 	addActBtn := widget.NewButtonWithIcon("New Action", theme.ContentAddIcon(), func() {
 		v.openActionDialog(-1)
 	})
 	addActBtn.Importance = widget.HighImportance
 
+	importSBBtn := widget.NewButtonWithIcon("Import .sb…", theme.FolderOpenIcon(), func() {
+		v.openSBImportDialog()
+	})
+
 	expandAllBtn := widget.NewButton("Expand All", func() {
-		if v.expandedActions == nil {
-			v.expandedActions = make(map[string]bool)
-		}
 		b := v.currentConfig().Bot
-		clear(v.collapsedActionGroups)
+		if v.expandedActionGroups == nil {
+			v.expandedActionGroups = make(map[string]bool)
+		}
 		for _, a := range b.Actions {
-			v.expandedActions[a.ID] = true
+			v.expandedActionGroups[strings.ToLower(strings.TrimSpace(a.Group))] = true
 		}
 		v.refreshActions(b)
 	})
 	collapseAllBtn := widget.NewButton("Collapse All", func() {
-		clear(v.expandedActions)
-		b := v.currentConfig().Bot
-		if len(actionGroupNames(b.Actions)) > 0 {
-			if v.collapsedActionGroups == nil {
-				v.collapsedActionGroups = make(map[string]bool)
-			}
-			for _, a := range b.Actions {
-				v.collapsedActionGroups[strings.ToLower(strings.TrimSpace(a.Group))] = true
-			}
-		}
-		v.refreshActions(b)
+		clear(v.expandedActionGroups)
+		v.refreshActions(v.currentConfig().Bot)
 	})
 
-	actionsTip := NewCalloutBanner("Tip: Click any action chevron to inspect or reorder its sub-action steps. Use Test Run to execute an action immediately with sample variables.", badgeSky)
-	v.actionsBody = container.NewVBox(
+	split := container.NewHSplit(v.actionsSidebarScroll, container.NewStack(v.actionsDetailScroll, v.actionsDragLayer))
+	split.SetOffset(0.30)
+
+	actionsTip := NewCalloutBanner("Tip: Pick a category & action on the left to view, reorder, or test-run its sub-action steps.", badgeSky)
+	v.actionsBody = container.NewBorder(
 		newPaddingBox(0, 0, 0, 4, v.actionsSummaryBox),
-		v.actionsBox,
-		newPaddingBox(0, 6, 0, 0, actionsTip),
+		newPaddingBox(0, 4, 0, 0, actionsTip),
+		nil,
+		nil,
+		split,
 	)
 	v.actionsCard = NewSectionCard(
 		"Actions & Sub-Action Chains",
-		"Ordered workflows of TTS, chat messages, moderation, variables, HTTP, OBS, and WASM/Native plugin actions",
+		"Ordered workflows of TTS, chat messages, moderation, variables, HTTP, OBS, and plugin actions",
 		v.actionsBody,
 	)
-	v.actionsCard.SetHeaderRight(container.NewHBox(expandAllBtn, collapseAllBtn, newPaddingBox(6, 0, 0, 0, addActBtn)))
-	v.actionsScroll = newPanelVScroll(v.actionsCard)
-	return v.actionsScroll
+	v.actionsCard.SetHeaderRight(container.NewHBox(importSBBtn, expandAllBtn, collapseAllBtn, newPaddingBox(6, 0, 0, 0, addActBtn)))
+	return v.actionsCard
+}
+
+func (v *BotTabView) openSBImportDialog() {
+	dlg := NewSBImportDialog(v.window, v.session, func(summary streamerbot.ApplySummary) {
+		if len(summary.ImportedActionIDs) > 0 {
+			v.selectedActionID = summary.ImportedActionIDs[0]
+			if v.expandedActionGroups == nil {
+				v.expandedActionGroups = make(map[string]bool)
+			}
+			for _, a := range v.currentConfig().Bot.Actions {
+				if a.ID == v.selectedActionID {
+					v.expandedActionGroups[strings.ToLower(strings.TrimSpace(a.Group))] = true
+					break
+				}
+			}
+		}
+		v.Refresh()
+		if v.onConfigChanged != nil {
+			v.onConfigChanged()
+		}
+	}, v.onStatus)
+	dlg.Show()
 }
 
 func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int) fyne.CanvasObject {
@@ -1443,20 +1596,6 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	if qName == "" {
 		qName = "default"
 	}
-	expanded := v.expandedActions != nil && v.expandedActions[a.ID]
-
-	toggleText := "▸"
-	if expanded {
-		toggleText = "▾"
-	}
-	toggleBtn := widget.NewButton(toggleText, func() {
-		if v.expandedActions == nil {
-			v.expandedActions = make(map[string]bool)
-		}
-		v.expandedActions[a.ID] = !expanded
-		v.refreshActions(v.currentConfig().Bot)
-	})
-	toggleBtn.Importance = widget.LowImportance
 
 	enabledChk := widget.NewCheck("Enabled", func(checked bool) {
 		if v.initializing {
@@ -1477,19 +1616,39 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 		v.runSelectedActionTest()
 	})
 	addSubBtn := widget.NewButtonWithIcon("Add Step", theme.ContentAddIcon(), func() {
-		if v.expandedActions == nil {
-			v.expandedActions = make(map[string]bool)
-		}
-		v.expandedActions[a.ID] = true
 		v.openSubActionDialog(actIdx, -1)
 	})
 	editActBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 		v.openActionDialog(actIdx)
 	})
 	delActBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-			if actIdx < len(cfg.Actions) {
-				cfg.Actions = slices.Delete(cfg.Actions, actIdx, actIdx+1)
+		curBot := v.currentConfig().Bot
+		curAct := a
+		if curIdx := findActionIndexByID(&curBot, a.ID, actIdx); curIdx >= 0 {
+			curAct = curBot.Actions[curIdx]
+		}
+		stepTotal := countTotalSubActions(curAct.SubActions)
+		msg := fmt.Sprintf("Delete action %q (%d sub-action step(s))?", actionDisplayLabel(curAct), stepTotal)
+		if refs := describeActionReferences(curBot, curAct.ID); len(refs) > 0 {
+			shown := refs
+			extra := ""
+			if len(shown) > 6 {
+				extra = fmt.Sprintf("\n• (+%d more)", len(shown)-6)
+				shown = shown[:6]
+			}
+			msg += "\n\nWarning — Still referenced by:\n• " + strings.Join(shown, "\n• ") + extra
+		}
+		v.confirmDestructiveAction("Delete Action", msg, "Delete", func() {
+			deleted := false
+			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+				delIdx := findActionIndexByID(cfg, curAct.ID, actIdx)
+				if delIdx >= 0 {
+					cfg.Actions = slices.Delete(cfg.Actions, delIdx, delIdx+1)
+					deleted = true
+				}
+			})
+			if deleted {
+				v.reportStatus(fmt.Sprintf("Deleted action %q.", actionDisplayLabel(curAct)))
 			}
 		})
 	})
@@ -1498,54 +1657,9 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	subRows := make([]fyne.CanvasObject, 0, len(a.SubActions)*2+1)
 	if len(a.SubActions) == 0 {
 		subRows = append(subRows, widget.NewLabel("  (no sub-actions — click Add Step)"))
-	}
-	for sIdx, sa := range a.SubActions {
-		if sIdx > 0 {
-			stepSep := canvas.NewRectangle(colorCardHeaderSep)
-			stepSep.SetMinSize(fyne.NewSize(1, 1))
-			subRows = append(subRows, stepSep)
-		}
-		stepIdx := sIdx
-		step := sa
-		upBtn := widget.NewButton("↑", func() {
-			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-				if actIdx < len(cfg.Actions) && stepIdx > 0 && stepIdx < len(cfg.Actions[actIdx].SubActions) {
-					sas := cfg.Actions[actIdx].SubActions
-					sas[stepIdx-1], sas[stepIdx] = sas[stepIdx], sas[stepIdx-1]
-				}
-			})
-		})
-		downBtn := widget.NewButton("↓", func() {
-			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-				if actIdx < len(cfg.Actions) && stepIdx+1 < len(cfg.Actions[actIdx].SubActions) {
-					sas := cfg.Actions[actIdx].SubActions
-					sas[stepIdx+1], sas[stepIdx] = sas[stepIdx], sas[stepIdx+1]
-				}
-			})
-		})
-		if stepIdx == 0 {
-			upBtn.Disable()
-		}
-		if stepIdx+1 >= len(a.SubActions) {
-			downBtn.Disable()
-		}
-		editStepBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
-			v.openSubActionDialog(actIdx, stepIdx)
-		})
-		editStepBtn.Importance = widget.MediumImportance
-		delStepBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-			_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-				if actIdx < len(cfg.Actions) && stepIdx < len(cfg.Actions[actIdx].SubActions) {
-					cfg.Actions[actIdx].SubActions = slices.Delete(cfg.Actions[actIdx].SubActions, stepIdx, stepIdx+1)
-				}
-			})
-		})
-		delStepBtn.Importance = widget.LowImportance
-
-		lbl := widget.NewLabel(fmt.Sprintf("%d. %s", stepIdx+1, v.summarizeSubAction(b, step)))
-		lbl.Wrapping = fyne.TextWrapWord
-		stepBtns := container.NewVBox(container.NewHBox(upBtn, downBtn, editStepBtn, newPaddingBox(8, 0, 0, 0, delStepBtn)))
-		subRows = append(subRows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, stepBtns), lbl))
+	} else {
+		dragCtrl := newSubActionDragController(v, actIdx, a.ID, a)
+		subRows = append(subRows, v.renderSubActionRows(b, actIdx, a.ID, a, nil, a.SubActions, 0, dragCtrl)...)
 	}
 
 	stepUnit := "steps"
@@ -1556,38 +1670,45 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	if strings.Contains(strings.ToLower(v.queueName(b, qName)), "concurrent") {
 		qTone = badgeSky
 	}
-	hdr := container.NewHBox(
-		toggleBtn,
+	hdrItems := []fyne.CanvasObject{
 		widget.NewLabelWithStyle(a.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+	}
+	if grp := strings.TrimSpace(a.Group); grp != "" {
+		hdrItems = append(hdrItems, NewBadgePill(grp, badgeAmber))
+	}
+	hdrItems = append(hdrItems,
 		NewBadgePill(v.queueName(b, qName), qTone),
 		NewBadgePill(fmt.Sprintf("%d %s", len(a.SubActions), stepUnit), badgeSlate),
 		layout.NewSpacer(),
 		enabledChk,
-		newPaddingBox(6, 0, 0, 0, container.NewThemeOverride(testBtn, &skyButtonTheme{})),
+		newPaddingBox(4, 0, 0, 0, container.NewThemeOverride(testBtn, sharedSkyButtonTheme)),
 		addSubBtn,
 		editActBtn,
-		newPaddingBox(6, 0, 0, 0, delActBtn),
+		newPaddingBox(4, 0, 0, 0, delActBtn),
 	)
+	hdr := container.NewHBox(hdrItems...)
 	var detailItems []fyne.CanvasObject
 	if len(a.Variables) > 0 {
 		varBadges := make([]string, 0, len(a.Variables))
 		for _, av := range a.Variables {
-			varBadges = append(varBadges, fmt.Sprintf("%%action.%s%% (%s=%q)", av.Name, av.Kind, av.DefaultValue))
+			avCopy := av
+			avCopy.Scope = "action"
+			effKind, _ := effectiveDeclaredVarKind(avCopy, nil)
+			valDisp := formatBotVarDisplayValue(effKind, av.DefaultValue, av.Sensitive, false)
+			varBadges = append(varBadges, fmt.Sprintf("%%action.%s%% (%s=%s)", av.Name, effKind, valDisp))
 		}
 		varLbl := widget.NewLabel("Action Vars: " + strings.Join(varBadges, ", "))
 		varLbl.Wrapping = fyne.TextWrapWord
-		detailItems = append(detailItems, container.NewThemeOverride(varLbl, &subtleTextTheme{}))
+		detailItems = append(detailItems, container.NewThemeOverride(varLbl, sharedSubtleTextTheme))
 	}
 	detailItems = append(detailItems, subRows...)
-	detailsBox := newPaddingBox(16, 4, 0, 2, NewSubgroupBox(container.NewVBox(detailItems...)))
-	if !expanded {
-		detailsBox.Hide()
-	}
+	detailsBox := newPaddingBox(6, 4, 0, 2, NewSubgroupBox(container.NewVBox(detailItems...)))
 
 	return NewRowCard(container.NewVBox(hdr, detailsBox))
 }
 
 func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
+	v.hideSubActionDragOverlay()
 	if v.actionsBox == nil {
 		return
 	}
@@ -1618,23 +1739,46 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 		v.actionsSummaryBox.Refresh()
 	}
 
-	var rows []fyne.CanvasObject
-	switch {
-	case len(b.Actions) == 0:
-		rows = []fyne.CanvasObject{widget.NewLabel("No actions configured yet. Click 'New Action' to build a workflow.")}
-	case len(namedGroups) == 0:
-		rows = make([]fyne.CanvasObject, 0, len(b.Actions))
-		for _, i := range sortedActionIndices(b.Actions) {
-			rows = append(rows, v.buildActionRowCard(b, i))
+	if len(b.Actions) == 0 {
+		if v.actionsSidebarBox != nil {
+			v.actionsSidebarBox.Objects = []fyne.CanvasObject{
+				widget.NewLabel("No actions yet."),
+			}
+			v.actionsSidebarBox.Refresh()
 		}
-	default:
-		type groupBucket struct {
-			key          string
-			title        string
-			indices      []int
-			enabledCount int
+		v.actionsBox.Objects = []fyne.CanvasObject{
+			widget.NewLabel("No actions configured yet. Click 'New Action' or 'Import .sb…' to build a workflow."),
 		}
-		buckets := make([]*groupBucket, 0, len(namedGroups)+1)
+		v.actionsBox.Refresh()
+		if v.actionsBody != nil {
+			v.actionsBody.Refresh()
+		}
+		if v.actionsCard != nil {
+			v.actionsCard.Refresh()
+		}
+		refreshPanelVScroll(v.actionsSidebarScroll)
+		refreshPanelVScroll(v.actionsDetailScroll)
+		return
+	}
+
+	type groupBucket struct {
+		key          string
+		title        string
+		indices      []int
+		enabledCount int
+	}
+	var buckets []*groupBucket
+	if len(namedGroups) == 0 {
+		all := &groupBucket{key: "", title: "All Actions"}
+		for _, idx := range sortedActionIndices(b.Actions) {
+			all.indices = append(all.indices, idx)
+			if b.Actions[idx].Enabled {
+				all.enabledCount++
+			}
+		}
+		buckets = []*groupBucket{all}
+	} else {
+		buckets = make([]*groupBucket, 0, len(namedGroups)+1)
 		byKey := make(map[string]*groupBucket, len(namedGroups)+1)
 		for _, gName := range namedGroups {
 			k := strings.ToLower(gName)
@@ -1660,53 +1804,80 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 		if len(ungrouped.indices) > 0 {
 			buckets = append(buckets, ungrouped)
 		}
-
-		rows = make([]fyne.CanvasObject, 0, len(buckets))
-		for _, gb := range buckets {
-			if len(gb.indices) == 0 {
-				continue
-			}
-			groupKey := gb.key
-			collapsed := v.collapsedActionGroups != nil && v.collapsedActionGroups[groupKey]
-
-			toggleText := "▾"
-			if collapsed {
-				toggleText = "▸"
-			}
-			toggleBtn := widget.NewButton(toggleText, func() {
-				if v.collapsedActionGroups == nil {
-					v.collapsedActionGroups = make(map[string]bool)
-				}
-				v.collapsedActionGroups[groupKey] = !collapsed
-				v.refreshActions(v.currentConfig().Bot)
-			})
-			toggleBtn.Importance = widget.LowImportance
-
-			actionUnit := "actions"
-			if len(gb.indices) == 1 {
-				actionUnit = "action"
-			}
-			hdr := NewCompactRowCard(container.NewHBox(
-				toggleBtn,
-				widget.NewLabelWithStyle(gb.title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-				NewBadgePill(fmt.Sprintf("%d %s", len(gb.indices), actionUnit), badgeSlate),
-				NewBadgePill(fmt.Sprintf("%d enabled", gb.enabledCount), badgeEmerald),
-				layout.NewSpacer(),
-			))
-
-			groupCards := make([]fyne.CanvasObject, 0, len(gb.indices))
-			for _, actIdx := range gb.indices {
-				groupCards = append(groupCards, v.buildActionRowCard(b, actIdx))
-			}
-			cardsWrap := newPaddingBox(14, 2, 0, 4, container.NewVBox(groupCards...))
-			if collapsed {
-				cardsWrap.Hide()
-			}
-			rows = append(rows, container.NewVBox(hdr, cardsWrap))
-		}
 	}
 
-	v.actionsBox.Objects = rows
+	// Resolve currently selected action for the right-hand detail pane.
+	// By default everything starts collapsed with no action selected until the user clicks one.
+	selectedIdx := -1
+	for i, a := range b.Actions {
+		if a.ID == v.selectedActionID {
+			selectedIdx = i
+			break
+		}
+	}
+	if selectedIdx < 0 && v.selectedActionID == "" && len(v.expandedActions) > 0 {
+		for i, a := range b.Actions {
+			if v.expandedActions[a.ID] {
+				selectedIdx = i
+				v.selectedActionID = a.ID
+				break
+			}
+		}
+	}
+	if selectedIdx < 0 {
+		v.selectedActionID = ""
+	}
+
+	sidebarRows := make([]fyne.CanvasObject, 0, len(buckets)*2)
+	for _, gb := range buckets {
+		if len(gb.indices) == 0 {
+			continue
+		}
+		groupKey := gb.key
+		isExpanded := v.expandedActionGroups != nil && v.expandedActionGroups[groupKey]
+
+		catRow := newActionCategoryRow(gb.title, strconv.Itoa(len(gb.indices)), isExpanded, func() {
+			if v.expandedActionGroups == nil {
+				v.expandedActionGroups = make(map[string]bool)
+			}
+			if isExpanded {
+				delete(v.expandedActionGroups, groupKey)
+			} else {
+				v.expandedActionGroups[groupKey] = true
+			}
+			v.refreshActions(v.currentConfig().Bot)
+		})
+		sidebarRows = append(sidebarRows, catRow)
+
+		if isExpanded {
+			for _, actIdx := range gb.indices {
+				a := b.Actions[actIdx]
+				actID := a.ID
+				itemRow := newActionItemRow(a.Name, strconv.Itoa(len(a.SubActions)), a.Enabled, actID == v.selectedActionID, func() {
+					v.selectedActionID = actID
+					v.refreshActions(v.currentConfig().Bot)
+					if v.actionsDetailScroll != nil {
+						v.actionsDetailScroll.ScrollToTop()
+					}
+				})
+				sidebarRows = append(sidebarRows, itemRow)
+			}
+		}
+	}
+	if v.actionsSidebarBox != nil {
+		v.actionsSidebarBox.Objects = sidebarRows
+		v.actionsSidebarBox.Refresh()
+	}
+
+	if selectedIdx >= 0 && selectedIdx < len(b.Actions) {
+		v.actionsBox.Objects = []fyne.CanvasObject{v.buildActionRowCard(b, selectedIdx)}
+	} else {
+		emptyLbl := widget.NewLabel("Expand a category on the left and select an action to inspect or edit its sub-action steps.")
+		emptyLbl.Wrapping = fyne.TextWrapWord
+		v.actionsBox.Objects = []fyne.CanvasObject{
+			newPaddingBox(12, 16, 12, 16, container.NewThemeOverride(emptyLbl, sharedMutedTextTheme)),
+		}
+	}
 	v.actionsBox.Refresh()
 	if v.actionsBody != nil {
 		v.actionsBody.Refresh()
@@ -1714,7 +1885,8 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 	if v.actionsCard != nil {
 		v.actionsCard.Refresh()
 	}
-	refreshPanelVScroll(v.actionsScroll)
+	refreshPanelVScroll(v.actionsSidebarScroll)
+	refreshPanelVScroll(v.actionsDetailScroll)
 }
 
 func cleanBotScopeLabel(scope string) string {
@@ -1732,17 +1904,111 @@ func cleanBotScopeLabel(scope string) string {
 	}
 }
 
+func summarizeSendChatPlatforms(sa config.BotSubActionDef) string {
+	targets := sa.TargetChatPlatforms()
+	if len(targets) == 0 {
+		return "Triggering / Connected"
+	}
+	if len(targets) == 1 && targets[0] == "all" {
+		return "All Connected"
+	}
+	labels := make([]string, 0, len(targets))
+	for _, t := range targets {
+		labels = append(labels, modPlatformDisplayName(t))
+	}
+	return strings.Join(labels, ", ")
+}
+
+func (v *BotTabView) audioOutputDisplayMap(fullCfg config.Config, savedID string) (labels []string, labelToID map[string]string, idToLabel map[string]string) {
+	const defaultOutputLabel = "Default (Primary Output)"
+	labels = []string{defaultOutputLabel}
+	labelToID = map[string]string{defaultOutputLabel: ""}
+	idToLabel = map[string]string{"": defaultOutputLabel}
+
+	nameCounts := make(map[string]int, len(fullCfg.Audio.Outputs))
+	for _, out := range fullCfg.Audio.Outputs {
+		name := strings.TrimSpace(out.Name)
+		if name == "" {
+			name = out.ID
+		}
+		nameCounts[name]++
+	}
+	seenCounts := make(map[string]int, len(fullCfg.Audio.Outputs))
+	for _, out := range fullCfg.Audio.Outputs {
+		base := strings.TrimSpace(out.Name)
+		if base == "" {
+			base = out.ID
+		}
+		lbl := base
+		if nameCounts[base] > 1 {
+			seenCounts[base]++
+			lbl = fmt.Sprintf("%s (#%d)", base, seenCounts[base])
+		}
+		labels = append(labels, lbl)
+		labelToID[lbl] = out.ID
+		idToLabel[out.ID] = lbl
+	}
+	cleanSaved := strings.TrimSpace(savedID)
+	if cleanSaved != "" {
+		if _, ok := idToLabel[cleanSaved]; !ok {
+			if out, found := fullCfg.Audio.FindAudioOutput(cleanSaved); found {
+				if lbl, exists := idToLabel[out.ID]; exists {
+					idToLabel[cleanSaved] = lbl
+					return labels, labelToID, idToLabel
+				}
+			}
+			missingLbl := fmt.Sprintf("Missing Output (%s)", cleanSaved)
+			labels = append(labels, missingLbl)
+			labelToID[missingLbl] = cleanSaved
+			idToLabel[cleanSaved] = missingLbl
+		}
+	}
+	return labels, labelToID, idToLabel
+}
+
+func (v *BotTabView) audioOutputName(id string) string {
+	clean := strings.TrimSpace(id)
+	if clean == "" {
+		return ""
+	}
+	cfg := v.currentConfig()
+	if out, ok := cfg.Audio.FindAudioOutput(clean); ok && strings.TrimSpace(out.Name) != "" {
+		return out.Name
+	}
+	return clean
+}
+
 func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.BotSubActionDef) string {
 	switch sa.Kind {
 	case "speak_tts":
+		base := fmt.Sprintf("Speak TTS: %q", sa.Text)
 		if strings.TrimSpace(sa.VoiceID) != "" {
-			return fmt.Sprintf("Speak TTS (%s): %q", cleanVoiceDisplayName(sa.VoiceID), sa.Text)
+			base = fmt.Sprintf("Speak TTS (%s): %q", cleanVoiceDisplayName(sa.VoiceID), sa.Text)
 		}
-		return fmt.Sprintf("Speak TTS: %q", sa.Text)
+		if outName := v.audioOutputName(sa.AudioOutputID); outName != "" {
+			return base + " -> " + outName
+		}
+		return base
 	case "send_chat":
-		return fmt.Sprintf("Send Chat (%s): %q", modPlatformDisplayName(sa.Platform), sa.Text)
+		return fmt.Sprintf("Send Chat (%s): %q", summarizeSendChatPlatforms(sa), sa.Text)
 	case "play_sound":
-		return "Play Sound: " + sa.SoundPath
+		src := strings.TrimSpace(sa.SoundPath)
+		if strings.TrimSpace(sa.SoundPreset) != "" {
+			src = audio.SoundPresetLabel(sa.SoundPreset)
+		}
+		if src == "" {
+			src = "(none)"
+		}
+		summary := "Play Sound: " + src
+		if sa.SoundVolume > 0 {
+			if pct := int(sa.SoundVolume*100 + 0.5); pct != 100 {
+				summary += fmt.Sprintf(" (%d%%)", pct)
+			}
+		}
+		if outName := v.audioOutputName(sa.AudioOutputID); outName != "" {
+			summary += " -> " + outName
+		}
+		return summary
 	case "platform_action":
 		platName := modPlatformDisplayName(sa.Platform)
 		if strings.TrimSpace(sa.Platform) == "" {
@@ -1756,12 +2022,67 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 				target = "%targetUser%"
 			}
 			return fmt.Sprintf("Platform (%s): Lookup User %s", platName, target)
+		case "broadcaster_info":
+			return fmt.Sprintf("Platform (%s): Get Broadcaster Info", platName)
+		case "follow_age":
+			target := strings.TrimSpace(sa.Target)
+			if target == "" {
+				target = "%targetUser%"
+			}
+			return fmt.Sprintf("Platform (%s): Follow Age %s", platName, target)
 		case "shoutout":
 			target := strings.TrimSpace(sa.Target)
 			if target == "" {
 				target = "%targetUser%"
 			}
 			return fmt.Sprintf("Platform (%s): Shoutout %s", platName, target)
+		case "announcement":
+			if c := strings.TrimSpace(sa.AnnouncementColor); c != "" {
+				return fmt.Sprintf("Platform (%s): Announcement [%s] %q", platName, c, sa.Text)
+			}
+			return fmt.Sprintf("Platform (%s): Announcement %q", platName, sa.Text)
+		case "toggle_reward":
+			rw := strings.TrimSpace(sa.RewardID)
+			if rw == "" {
+				rw = strings.TrimSpace(sa.Target)
+			}
+			return fmt.Sprintf("Platform (%s): Reward (%s) %q", platName, botOptionLabel(botRewardToggleModeOptions, sa.Mode), rw)
+		case "clear_chat":
+			return fmt.Sprintf("Platform (%s): Clear Chat", platName)
+		case "chat_mode":
+			return fmt.Sprintf("Platform (%s): Chat Mode → %s", platName, botOptionLabel(botTwitchChatModeOptions, sa.Mode))
+		case "shield_mode":
+			return fmt.Sprintf("Platform (%s): Shield Mode → %s", platName, botOptionLabel(botShieldModeOptions, sa.Mode))
+		case "commercial":
+			dur := sa.DurationSeconds
+			if dur <= 0 {
+				dur = 30
+			}
+			return fmt.Sprintf("Platform (%s): Commercial (%ds)", platName, dur)
+		case "raid":
+			if strings.EqualFold(strings.TrimSpace(sa.Mode), "cancel") {
+				return fmt.Sprintf("Platform (%s): Cancel Raid", platName)
+			}
+			target := strings.TrimSpace(sa.Target)
+			if target == "" {
+				target = "%targetUser%"
+			}
+			return fmt.Sprintf("Platform (%s): Raid %s", platName, target)
+		case "update_broadcast":
+			return fmt.Sprintf("Platform (%s): Update Broadcast %q", platName, sa.Text)
+		case "ad_break":
+			dur := sa.DurationSeconds
+			if dur <= 0 {
+				if strings.EqualFold(sa.Platform, "kick") {
+					dur = 60
+				} else {
+					dur = 30
+				}
+			}
+			if strings.EqualFold(sa.Platform, "kick") {
+				return fmt.Sprintf("Platform (%s): Run Ad Break (%ds)", platName, dur)
+			}
+			return fmt.Sprintf("Platform (%s): Ad Break Cuepoint (%ds)", platName, dur)
 		case "create_clip":
 			if sv := strings.TrimSpace(sa.SaveVar); sv != "" {
 				return fmt.Sprintf("Platform (%s): Create Clip → %%%s%%", platName, sv)
@@ -1788,7 +2109,8 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 			}
 			return fmt.Sprintf("Platform (%s): Update Channel Info", platName)
 		default:
-			return fmt.Sprintf("Platform (%s): %s", platName, botOptionLabel(botTwitchActionOpOptions, sa.Operation))
+			opts := botPlatformOpOptionsFor(sa.Platform)
+			return fmt.Sprintf("Platform (%s): %s", platName, botOptionLabel(opts, sa.Operation))
 		}
 	case "moderate":
 		return fmt.Sprintf("Moderate %s: %s %s", modPlatformDisplayName(sa.Platform), botOptionLabel(botModerationOpOptions, sa.Operation), sa.Target)
@@ -1809,21 +2131,25 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		}
 		return "Redemption: " + stLbl
 	case "set_var":
+		valDisp := fmt.Sprintf("%q", sa.Value)
+		if isBotSubActionVarSensitive(b, v.selectedActionID, sa) && strings.TrimSpace(sa.Value) != "" {
+			valDisp = maskedSecretDisplay
+		}
 		switch strings.ToLower(strings.TrimSpace(sa.ValueMode)) {
 		case "list_add_unique":
-			return fmt.Sprintf("Set Var (%s): %s += unique %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s += unique %s", cleanBotScopeLabel(sa.Scope), sa.Key, valDisp)
 		case "list_append":
-			return fmt.Sprintf("Set Var (%s): %s += %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s += %s", cleanBotScopeLabel(sa.Scope), sa.Key, valDisp)
 		case "list_remove":
-			return fmt.Sprintf("Set Var (%s): %s -= %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s -= %s", cleanBotScopeLabel(sa.Scope), sa.Key, valDisp)
 		case "list_clear":
 			return fmt.Sprintf("Set Var (%s): %s = [] (Clear List)", cleanBotScopeLabel(sa.Scope), sa.Key)
 		case "regex_extract":
-			return fmt.Sprintf("Set Var (%s): %s = regex extract /%s/ -> %q on %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.RegexPattern, sa.RegexOutput, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s = regex extract /%s/ -> %q on %s", cleanBotScopeLabel(sa.Scope), sa.Key, sa.RegexPattern, sa.RegexOutput, valDisp)
 		case "regex_replace":
-			return fmt.Sprintf("Set Var (%s): %s = regex replace /%s/ -> %q on %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.RegexPattern, sa.RegexOutput, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s = regex replace /%s/ -> %q on %s", cleanBotScopeLabel(sa.Scope), sa.Key, sa.RegexPattern, sa.RegexOutput, valDisp)
 		default:
-			return fmt.Sprintf("Set Var (%s): %s = %q", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Value)
+			return fmt.Sprintf("Set Var (%s): %s = %s", cleanBotScopeLabel(sa.Scope), sa.Key, valDisp)
 		}
 	case "inc_var":
 		return fmt.Sprintf("Inc Var (%s): %s += %g", cleanBotScopeLabel(sa.Scope), sa.Key, sa.Delta)
@@ -1845,6 +2171,9 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		}
 		return base + " (" + strings.Join(parts, "; ") + ")"
 	case "delay":
+		if expr := strings.TrimSpace(sa.DelayExpr); expr != "" {
+			return fmt.Sprintf("Wait %s ms", expr)
+		}
 		return fmt.Sprintf("Wait %d ms", sa.DelayMs)
 	case "http_request":
 		return fmt.Sprintf("HTTP %s %s", sa.Method, sa.URL)
@@ -1867,6 +2196,23 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 			return base + " (" + strings.Join(extras, ", ") + ")"
 		}
 		return base
+	case "repeat":
+		cnt := strings.TrimSpace(sa.RepeatCount)
+		if cnt == "" {
+			cnt = "0"
+		}
+		base := fmt.Sprintf("Repeat %s time(s) -> %s", cnt, v.actionName(b, sa.TargetActionID))
+		var extras []string
+		if sa.DelayMs > 0 {
+			extras = append(extras, fmt.Sprintf("%dms delay", sa.DelayMs))
+		}
+		if sa.StopOnBreak {
+			extras = append(extras, "stop on break")
+		}
+		if len(extras) > 0 {
+			return base + " (" + strings.Join(extras, ", ") + ")"
+		}
+		return base
 	case "overlay_broadcast":
 		return fmt.Sprintf("Overlay Event (%s): %s", v.pluginName(sa.PluginUUID), sa.EventName)
 	case "obs":
@@ -1875,6 +2221,16 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 				return fmt.Sprintf("OBS: Switch Scene (%s) • %s", botOptionLabel(botOBSSceneTargetOptions, m), strings.TrimSpace(sa.OBSScene))
 			}
 			return "OBS: Switch Scene • " + strings.TrimSpace(sa.OBSScene)
+		}
+		if strings.EqualFold(sa.OBSOperation, "toggle_stream") {
+			switch strings.ToLower(strings.TrimSpace(sa.OBSMode)) {
+			case "start":
+				return "OBS: Start Streaming"
+			case "stop":
+				return "OBS: Stop Streaming"
+			default:
+				return "OBS: Toggle Streaming"
+			}
 		}
 		if strings.EqualFold(sa.OBSOperation, "set_mute") {
 			verb := "Toggle Mute"
@@ -1933,7 +2289,108 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		}
 		return "Voice Subtitles (CC): " + botOptionLabel(botVoiceSubtitlesOpOptions, op)
 	case "plugin_action":
-		return fmt.Sprintf("Plugin Action: %s — %s", v.pluginName(sa.PluginUUID), v.pluginActionName(sa.PluginUUID, sa.PluginActionID))
+		if summary, ok := formatCSharpPluginSubActionSummary(sa); ok {
+			return summary
+		}
+		summary := fmt.Sprintf("Plugin Action: %s — %s", v.pluginName(sa.PluginUUID), v.pluginActionName(sa.PluginUUID, sa.PluginActionID))
+		var parts []string
+		for _, k := range slices.Sorted(maps.Keys(sa.Params)) {
+			if strings.HasPrefix(k, "__tc_") {
+				continue
+			}
+			if val := strings.TrimSpace(sa.Params[k]); val != "" {
+				parts = append(parts, k+"="+val)
+			}
+		}
+		if len(parts) > 0 {
+			summary += " (" + strings.Join(parts, ", ") + ")"
+		}
+		return summary
+	case "deck_visual":
+		target := "This Action"
+		if cleanID := strings.TrimSpace(sa.TargetActionID); cleanID != "" {
+			target = v.actionName(b, cleanID)
+		}
+		dv := sa.DeckVisual
+		if dv != nil && dv.Reset {
+			return fmt.Sprintf("Set Deck Visual: %s (Reset to Default)", target)
+		}
+		var detail []string
+		if dv != nil {
+			if c := strings.TrimSpace(dv.Color); c != "" {
+				detail = append(detail, c)
+			}
+			if t := strings.TrimSpace(dv.Title); t != "" {
+				detail = append(detail, fmt.Sprintf("%q", t))
+			}
+			if s := strings.TrimSpace(dv.Subtitle); s != "" {
+				detail = append(detail, "("+s+")")
+			}
+			if len(detail) == 0 && strings.TrimSpace(dv.Icon) != "" {
+				detail = append(detail, "icon="+dv.Icon)
+			}
+		}
+		if len(detail) == 0 {
+			return "Set Deck Visual: " + target
+		}
+		return fmt.Sprintf("Set Deck Visual: %s → %s", target, strings.Join(detail, " "))
+	case "streamerbot_action":
+		return "Streamer.bot Action: " + strings.TrimSpace(sa.TargetActionID)
+	case "file_io":
+		return fmt.Sprintf("File I/O (%s): %s", botOptionLabel(botFileIOOpOptions, sa.Operation), strings.TrimSpace(sa.FilePath))
+	case "bot_control":
+		opLbl := botOptionLabel(botBotControlOpOptions, sa.Operation)
+		if t := strings.TrimSpace(sa.Target); t != "" {
+			return fmt.Sprintf("Bot Control: %s • %s", opLbl, t)
+		}
+		return "Bot Control: " + opLbl
+	case "quote":
+		op := strings.TrimSpace(sa.Operation)
+		if op == "" {
+			op = "get"
+		}
+		return fmt.Sprintf("Quote (%s)", op)
+	case "input_dialog":
+		if t := strings.TrimSpace(sa.Title); t != "" {
+			return "Input Dialog: " + t
+		}
+		return "Input Dialog"
+	case "run_program":
+		state := "Blocked (Needs Approval)"
+		if sa.Approved {
+			state = "Approved"
+		}
+		if p := strings.TrimSpace(sa.FilePath); p != "" {
+			return fmt.Sprintf("Run Program (%s): %s", state, p)
+		}
+		return "Run Program (" + state + ")"
+	case "while":
+		opLbl := botOptionLabel(botConditionOperatorOptions, sa.Operator)
+		return fmt.Sprintf("While %q %s %q (%d step(s))", sa.LHS, opLbl, sa.RHS, len(sa.SubActions))
+	case "notification":
+		title := strings.TrimSpace(sa.Title)
+		msg := strings.TrimSpace(sa.Text)
+		if title != "" && msg != "" {
+			return fmt.Sprintf("Notification: %s — %s", title, msg)
+		}
+		if title != "" {
+			return "Notification: " + title
+		}
+		if msg != "" {
+			return "Notification: " + msg
+		}
+		return "OS Desktop Notification"
+	case "random_group":
+		return fmt.Sprintf("Random Group (%d step(s))", len(sa.SubActions))
+	case "comment":
+		prefix := "Comment"
+		if strings.EqualFold(strings.TrimSpace(sa.Operation), "log") {
+			prefix = "Log"
+		}
+		if txt := strings.TrimSpace(sa.Text); txt != "" {
+			return fmt.Sprintf("%s: %s", prefix, txt)
+		}
+		return prefix
 	case "break":
 		return "Stop Action (Break)"
 	default:
@@ -2009,7 +2466,37 @@ func (v *BotTabView) openActionDialog(idx int) {
 	varKindSel.SetSelected(botOptionLabel(botVarKindOptions, "string"))
 	varDefEntry := widget.NewEntry()
 	varDefEntry.SetPlaceHolder("default value")
+	var varDefToggleBtn *widget.Button
+	varDefToggleBtn = widget.NewButtonWithIcon("", theme.VisibilityIcon(), func() {
+		varDefEntry.Password = !varDefEntry.Password
+		if varDefEntry.Password {
+			varDefToggleBtn.SetIcon(theme.VisibilityIcon())
+		} else {
+			varDefToggleBtn.SetIcon(theme.VisibilityOffIcon())
+		}
+		varDefEntry.Refresh()
+	})
+	varDefToggleBtn.Importance = widget.LowImportance
+	varDefToggleBtn.Hide()
+	varDefSensChk := widget.NewCheck("Sensitive (mask value)", func(checked bool) {
+		varDefEntry.Password = checked
+		if checked {
+			varDefToggleBtn.SetIcon(theme.VisibilityIcon())
+			varDefToggleBtn.Show()
+		} else {
+			varDefToggleBtn.Hide()
+		}
+		varDefEntry.Refresh()
+	})
+	varDefBox := container.NewBorder(nil, nil, nil, varDefToggleBtn, varDefEntry)
+	revealedActionVars := make(map[string]bool)
 	actionVarsBox := container.NewVBox()
+	type actionVarRename struct {
+		oldName string
+		newName string
+		newKind string
+	}
+	var pendingActionVarRenames []actionVarRename
 
 	var refreshActionVars func()
 	refreshActionVars = func() {
@@ -2023,15 +2510,61 @@ func (v *BotTabView) openActionDialog(idx int) {
 		rows := make([]fyne.CanvasObject, 0, len(curVars))
 		for i, av := range curVars {
 			vIdx := i
+			avCopy := av
+			avCopy.Scope = "action"
+			effKind, _ := effectiveDeclaredVarKind(avCopy, nil)
+			varKeyLower := strings.ToLower(strings.TrimSpace(av.Name))
+			revealed := revealedActionVars[varKeyLower]
+			editVarBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+				if vIdx >= len(curVars) {
+					return
+				}
+				oldName := strings.TrimSpace(curVars[vIdx].Name)
+				oldKind := curVars[vIdx].Kind
+				openEditActionVarDialog(v.window, curVars, vIdx, func(updated config.BotVariableDef) {
+					curVars[vIdx] = updated
+					if oldName != updated.Name || !strings.EqualFold(oldKind, updated.Kind) {
+						pendingActionVarRenames = append(pendingActionVarRenames, actionVarRename{
+							oldName: oldName,
+							newName: updated.Name,
+							newKind: updated.Kind,
+						})
+					}
+					delete(revealedActionVars, strings.ToLower(strings.TrimSpace(oldName)))
+					refreshActionVars()
+				})
+			})
+			editVarBtn.Importance = widget.LowImportance
 			rmBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
 				if vIdx < len(curVars) {
+					delete(revealedActionVars, strings.ToLower(strings.TrimSpace(curVars[vIdx].Name)))
 					curVars = slices.Delete(curVars, vIdx, vIdx+1)
 					refreshActionVars()
 				}
 			})
-			lbl := widget.NewLabel(fmt.Sprintf("%%action.%s%% (%s) • default = %q", av.Name, botOptionLabel(botVarKindOptions, av.Kind), av.DefaultValue))
+			rmBtn.Importance = widget.LowImportance
+			valDisp := formatBotVarDisplayValue(effKind, av.DefaultValue, av.Sensitive, revealed)
+			sensTag := ""
+			if av.Sensitive {
+				sensTag = " [Sensitive]"
+			}
+			lbl := widget.NewLabel(fmt.Sprintf("%%action.%s%% (%s%s) • default = %s", av.Name, botOptionLabel(botVarKindOptions, effKind), sensTag, valDisp))
 			lbl.Wrapping = fyne.TextWrapWord
-			rows = append(rows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, container.NewVBox(rmBtn)), lbl))
+			btnItems := make([]fyne.CanvasObject, 0, 3)
+			if av.Sensitive {
+				revIcon := theme.VisibilityIcon()
+				if revealed {
+					revIcon = theme.VisibilityOffIcon()
+				}
+				revBtn := widget.NewButtonWithIcon("", revIcon, func() {
+					revealedActionVars[varKeyLower] = !revealed
+					refreshActionVars()
+				})
+				revBtn.Importance = widget.LowImportance
+				btnItems = append(btnItems, revBtn)
+			}
+			btnItems = append(btnItems, editVarBtn, rmBtn)
+			rows = append(rows, container.NewBorder(nil, nil, nil, newPaddingBox(8, 0, 0, 0, container.NewHBox(btnItems...)), lbl))
 		}
 		actionVarsBox.Objects = rows
 		actionVarsBox.Refresh()
@@ -2044,11 +2577,16 @@ func (v *BotTabView) openActionDialog(idx int) {
 			return
 		}
 		kind := botOptionKey(botVarKindOptions, varKindSel.Selected)
+		defVal := varDefEntry.Text
+		if kind == "list" {
+			defVal = config.FormatBotList(config.ParseBotList(defVal))
+		}
 		nv := config.BotVariableDef{
 			Name:         name,
 			Scope:        "action",
 			Kind:         kind,
-			DefaultValue: varDefEntry.Text,
+			DefaultValue: defVal,
+			Sensitive:    varDefSensChk.Checked,
 		}
 		replaced := false
 		for i := range curVars {
@@ -2063,6 +2601,8 @@ func (v *BotTabView) openActionDialog(idx int) {
 		}
 		varNameEntry.SetText("")
 		varDefEntry.SetText("")
+		varDefSensChk.SetChecked(false)
+		delete(revealedActionVars, strings.ToLower(strings.TrimSpace(name)))
 		refreshActionVars()
 	})
 
@@ -2112,6 +2652,14 @@ func (v *BotTabView) openActionDialog(idx int) {
 		refreshTestArgs()
 	})
 
+	deckEditor := newBotActionDefaultDeckEditor(v.window, cur.DeckVisual, BotTemplateVarsWithDeclared(cfg, &cur, v.botStore()), v.onStatus)
+	deckAcc := widget.NewAccordion(
+		widget.NewAccordionItem("Deck Button Appearance (Optional)", deckEditor.CanvasObject()),
+	)
+	if deckEditor.HasCustom() {
+		deckAcc.Open(0)
+	}
+
 	form := container.NewVScroll(container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Action Name", nameEntry),
@@ -2119,21 +2667,26 @@ func (v *BotTabView) openActionDialog(idx int) {
 			widget.NewFormItem("Execution Queue", qSelect),
 		),
 		widget.NewSeparator(),
+		deckAcc,
+		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Per-Action Variables (reset to default on each run of this action)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		container.NewGridWithColumns(4, varNameEntry, varKindSel, varDefEntry, addActionVarBtn),
+		container.NewVBox(
+			container.NewGridWithColumns(4, varNameEntry, varKindSel, varDefBox, addActionVarBtn),
+			varDefSensChk,
+		),
 		actionVarsBox,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Test Run Variables (applied only when pressing Test Run)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		container.NewGridWithColumns(3, testArgKeyEntry, testArgValEntry, addTestArgBtn),
 		testArgsBox,
 	))
-	form.SetMinSize(fyne.NewSize(520, 460))
+	form.SetMinSize(fyne.NewSize(380, 280))
 
 	title := "New Bot Action"
 	if editing {
 		title = "Edit Bot Action"
 	}
-	dialog.ShowCustomConfirm(title, "Save", "Cancel", form, func(ok bool) {
+	showCompactBotConfirm(title, "Save", "Cancel", form, func(ok bool) {
 		if !ok {
 			return
 		}
@@ -2142,23 +2695,26 @@ func (v *BotTabView) openActionDialog(idx int) {
 			cur.Name = "Untitled Action"
 		}
 		cur.Group = strings.TrimSpace(groupEntry.Text)
-		if v.collapsedActionGroups != nil {
-			delete(v.collapsedActionGroups, strings.ToLower(cur.Group))
+		if v.expandedActionGroups == nil {
+			v.expandedActionGroups = make(map[string]bool)
 		}
+		v.expandedActionGroups[strings.ToLower(cur.Group)] = true
 		if qID, ok := qLabelToID[qSelect.Selected]; ok {
 			cur.QueueID = qID
 		}
+		deckEditor.ApplyTo(&cur)
 		cur.Variables = curVars
+		refactoredRefs := 0
+		for _, rn := range pendingActionVarRenames {
+			refactoredRefs += config.RefactorActionVariableUsages(&cur, rn.oldName, rn.newName, rn.newKind)
+		}
 		if len(curTestArgs) == 0 {
 			cur.TestArgs = nil
 		} else {
 			cur.TestArgs = maps.Clone(curTestArgs)
 		}
 		if !editing {
-			if v.expandedActions == nil {
-				v.expandedActions = make(map[string]bool)
-			}
-			v.expandedActions[cur.ID] = true
+			v.selectedActionID = cur.ID
 		}
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			if editing && idx < len(b.Actions) {
@@ -2167,10 +2723,17 @@ func (v *BotTabView) openActionDialog(idx int) {
 				b.Actions = append(b.Actions, cur)
 			}
 		})
-	}, v.window)
+		if refactoredRefs > 0 {
+			v.reportStatus(fmt.Sprintf("Saved action %q (updated %d per-action variable reference(s)).", cur.Name, refactoredRefs))
+		}
+	}, v.window, 620, 540)
 }
 
 func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
+	v.openSubActionDialogAt(actIdx, nil, stepIdx)
+}
+
+func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef, stepIdx int) {
 	if v.window == nil {
 		return
 	}
@@ -2178,13 +2741,22 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	if actIdx < 0 || actIdx >= len(cfg.Actions) {
 		return
 	}
-	editing := stepIdx >= 0 && stepIdx < len(cfg.Actions[actIdx].SubActions)
+	targetSlice, ok := resolveSubActionSlice(&cfg.Actions[actIdx], path)
+	if !ok {
+		return
+	}
+	editing := stepIdx >= 0 && stepIdx < len(*targetSlice)
 	var cur config.BotSubActionDef
 	if editing {
-		cur = cfg.Actions[actIdx].SubActions[stepIdx]
+		cur = (*targetSlice)[stepIdx]
+		if isCSharpSidecarStep(cur) {
+			v.openCSharpStepEditorDialog(actIdx, cfg.Actions[actIdx].ID, path, stepIdx)
+			return
+		}
 	} else {
 		cur = config.BotSubActionDef{ID: newBotItemID("step"), Kind: "send_chat", Enabled: true}
 	}
+	targetPath := slices.Clone(path)
 
 	kindSelect := widget.NewSelect(botOptionLabels(botSubActionKindOptions), nil)
 	kindSelect.SetSelected(botOptionLabel(botSubActionKindOptions, cur.Kind))
@@ -2196,9 +2768,108 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	textEntry.SetMinRowsVisible(2)
 	textEntry.SetText(cur.Text)
 
+	notifTitleEntry := widget.NewEntry()
+	notifTitleEntry.SetPlaceHolder("TownCrier")
+	notifTitleEntry.SetText(cur.Title)
+
+	fullCfg := v.currentConfig()
+	var cfgVal config.Config
+	if fullCfg != nil {
+		cfgVal = *fullCfg
+	}
+	outLabels, outLabelToID, outIDToLabel := v.audioOutputDisplayMap(cfgVal, cur.AudioOutputID)
+	selectedOutLabel := outIDToLabel[""]
+	if lbl, ok := outIDToLabel[strings.TrimSpace(cur.AudioOutputID)]; ok {
+		selectedOutLabel = lbl
+	}
+
+	ttsOutputSelect := widget.NewSelect(outLabels, nil)
+	ttsOutputSelect.SetSelected(selectedOutLabel)
+
+	const (
+		soundSrcPreset = "Built-in Alert / Beep"
+		soundSrcFile   = "Custom Audio File (.wav / .mp3)"
+	)
+	presets := audio.BuiltinSoundPresets()
+	presetLabels := make([]string, 0, len(presets))
+	presetLabelToID := make(map[string]string, len(presets))
+	presetIDToLabel := make(map[string]string, len(presets))
+	for _, p := range presets {
+		presetLabels = append(presetLabels, p.Name)
+		presetLabelToID[p.Name] = p.ID
+		presetIDToLabel[p.ID] = p.Name
+	}
+	soundPresetSelect := widget.NewSelect(presetLabels, nil)
+	if lbl, ok := presetIDToLabel[strings.ToLower(strings.TrimSpace(cur.SoundPreset))]; ok {
+		soundPresetSelect.SetSelected(lbl)
+	} else if len(presetLabels) > 0 {
+		soundPresetSelect.SetSelected(presetLabels[0])
+	}
+
 	soundPathEntry := widget.NewEntry()
-	soundPathEntry.SetPlaceHolder("Path to .wav or .mp3 audio file")
+	soundPathEntry.SetPlaceHolder("Path to .wav or .mp3 audio file (supports %variables%)")
 	soundPathEntry.SetText(cur.SoundPath)
+
+	soundOutputSelect := widget.NewSelect(outLabels, nil)
+	soundOutputSelect.SetSelected(selectedOutLabel)
+
+	initSoundVol := cur.SoundVolume
+	if initSoundVol <= 0 {
+		initSoundVol = 1.0
+	}
+	initSoundVolPct := min(200, max(10, int(initSoundVol*100+0.5)))
+	soundVolLbl := widget.NewLabel(fmt.Sprintf("%d%%", initSoundVolPct))
+	soundVolSlider := widget.NewSlider(10, 200)
+	soundVolSlider.Step = 5
+	soundVolSlider.SetValue(float64(initSoundVolPct))
+	soundVolSlider.OnChanged = func(val float64) {
+		soundVolLbl.SetText(fmt.Sprintf("%d%%", int(val+0.5)))
+	}
+	soundVolRow := container.NewBorder(nil, nil, nil, soundVolLbl, soundVolSlider)
+
+	soundSourceBox := container.NewVBox()
+	var soundSourceSelect *widget.Select
+	syncSoundSourceFields := func(src string) {
+		if src == soundSrcFile {
+			soundSourceBox.Objects = []fyne.CanvasObject{
+				widget.NewForm(widget.NewFormItem("Audio File Path", soundPathEntry)),
+			}
+		} else {
+			soundSourceBox.Objects = []fyne.CanvasObject{
+				widget.NewForm(widget.NewFormItem("Built-in Sound", soundPresetSelect)),
+			}
+		}
+		soundSourceBox.Refresh()
+	}
+	soundSourceSelect = widget.NewSelect([]string{soundSrcPreset, soundSrcFile}, syncSoundSourceFields)
+	if strings.TrimSpace(cur.SoundPreset) != "" || strings.TrimSpace(cur.SoundPath) == "" {
+		soundSourceSelect.SetSelected(soundSrcPreset)
+	} else {
+		soundSourceSelect.SetSelected(soundSrcFile)
+	}
+	syncSoundSourceFields(soundSourceSelect.Selected)
+
+	testSoundBtn := widget.NewButtonWithIcon("Test Sound", theme.MediaPlayIcon(), func() {
+		if v.session == nil {
+			v.reportStatus("Audio test requires an active session.")
+			return
+		}
+		outID := outLabelToID[soundOutputSelect.Selected]
+		vol := float32(soundVolSlider.Value) / 100.0
+		var presetID, pathStr string
+		if soundSourceSelect.Selected == soundSrcPreset {
+			presetID = presetLabelToID[soundPresetSelect.Selected]
+		} else {
+			pathStr = strings.TrimSpace(soundPathEntry.Text)
+		}
+		go func() {
+			if _, err := v.session.PlaySoundWithOptions(context.Background(), outID, presetID, pathStr, vol, false); err != nil {
+				v.reportStatus("Warning: Sound test failed: " + err.Error())
+			} else {
+				v.reportStatus("Played test sound on " + soundOutputSelect.Selected)
+			}
+		}()
+	})
 
 	eventNameEntry := widget.NewEntry()
 	eventNameEntry.SetPlaceHolder("e.g. alert_triggered")
@@ -2249,18 +2920,6 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	platEntry := widget.NewEntry()
 	platEntry.SetPlaceHolder("blank = triggering platform")
 	platEntry.SetText(cur.Platform)
-	announceChk := widget.NewCheck("Send as Twitch Announcement", nil)
-	announceChk.SetChecked(cur.AsAnnouncement)
-	sendAsOptions := []string{"Auto (Bot if connected)", "Bot Account", "Broadcaster Account"}
-	sendAsSel := widget.NewSelect(sendAsOptions, nil)
-	switch strings.ToLower(strings.TrimSpace(cur.SendAs)) {
-	case "bot":
-		sendAsSel.SetSelected("Bot Account")
-	case "broadcaster", "main", "primary":
-		sendAsSel.SetSelected("Broadcaster Account")
-	default:
-		sendAsSel.SetSelected("Auto (Bot if connected)")
-	}
 
 	opSelect := widget.NewSelect(botOptionLabels(botModerationOpOptions), nil)
 	if cur.Operation != "" {
@@ -2281,6 +2940,99 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	durEntry := widget.NewEntry()
 	durEntry.SetText(strconv.Itoa(cur.DurationSeconds))
 
+	fileOpSelect := widget.NewSelect(botOptionLabels(botFileIOOpOptions), nil)
+	if strings.EqualFold(cur.Kind, "file_io") && strings.TrimSpace(cur.Operation) != "" {
+		fileOpSelect.SetSelected(botOptionLabel(botFileIOOpOptions, cur.Operation))
+	} else {
+		fileOpSelect.SetSelected(botOptionLabel(botFileIOOpOptions, "read_random_line"))
+	}
+	filePathEntry := widget.NewEntry()
+	filePathEntry.SetPlaceHolder("Path to .txt file (supports %variables%)")
+	filePathEntry.SetText(cur.FilePath)
+	fileLineIdxEntry := widget.NewEntry()
+	fileLineIdxEntry.SetPlaceHolder("0-based line index (for Read Specific Line)")
+	fileLineIdxEntry.SetText(cur.Value)
+	fileSaveVarEntry := widget.NewEntry()
+	fileSaveVarEntry.SetPlaceHolder("rawLine (default)")
+	fileSaveVarEntry.SetText(cur.SaveVar)
+
+	bcOpSelect := widget.NewSelect(botOptionLabels(botBotControlOpOptions), nil)
+	if strings.EqualFold(cur.Kind, "bot_control") && strings.TrimSpace(cur.Operation) != "" {
+		bcOpSelect.SetSelected(botOptionLabel(botBotControlOpOptions, cur.Operation))
+	} else {
+		bcOpSelect.SetSelected(botOptionLabel(botBotControlOpOptions, "set_action_enabled"))
+	}
+	bcOpTrigger := newSearchableSelectTrigger(bcOpSelect, "Select bot control operation...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Bot Control Operation",
+			"Search bot control operations...",
+			botBotControlOpPickerItems(),
+			botOptionKey(botBotControlOpOptions, bcOpSelect.Selected),
+			func(it botPickerItem) {
+				bcOpSelect.SetSelected(it.Label)
+			},
+		)
+	})
+	bcModeEntry := widget.NewEntry()
+	bcModeEntry.SetPlaceHolder("enable / disable / toggle / clear")
+	bcModeEntry.SetText(cur.Mode)
+	bcUserKeyEntry := widget.NewEntry()
+	bcUserKeyEntry.SetPlaceHolder("blank = triggering %user%")
+	bcUserKeyEntry.SetText(cur.Key)
+
+	commentLogSelect := widget.NewSelect([]string{"Comment (trace note only)", "Log Message (write to bot log)"}, nil)
+	if strings.EqualFold(cur.Kind, "comment") && strings.EqualFold(strings.TrimSpace(cur.Operation), "log") {
+		commentLogSelect.SetSelected("Log Message (write to bot log)")
+	} else {
+		commentLogSelect.SetSelected("Comment (trace note only)")
+	}
+
+	defaultCommentSwatchCol := color.NRGBA{R: 0x64, G: 0x74, B: 0x8B, A: 0xFF}
+	initCommentHex := config.NormalizeCommentColor(cur.CommentColor)
+	initCommentCol := defaultCommentSwatchCol
+	if parsedCol, ok := parseHexColor(initCommentHex); ok {
+		initCommentCol = parsedCol
+	}
+	commentColorEntry := widget.NewEntry()
+	commentColorEntry.SetPlaceHolder("#0080ff (optional — blank for default)")
+	commentColorEntry.SetText(initCommentHex)
+	var commentColorSwatch *colorSwatchButton
+	commentColorSwatch = newColorSwatchButton(initCommentCol, func() {
+		if v.window == nil {
+			return
+		}
+		curCol := defaultCommentSwatchCol
+		if parsedCol, ok := parseHexColor(config.NormalizeCommentColor(commentColorEntry.Text)); ok {
+			curCol = parsedCol
+		}
+		picker := dialog.NewColorPicker("Comment Highlight Color", "Select highlight color", func(picked color.Color) {
+			if picked == nil {
+				return
+			}
+			n := color.NRGBAModel.Convert(picked).(color.NRGBA)
+			n.A = 0xFF
+			hex := formatHexColor(n)
+			commentColorEntry.SetText(hex)
+			commentColorSwatch.SetFill(n)
+		}, v.window)
+		picker.Advanced = true
+		picker.SetColor(curCol)
+		picker.Show()
+	})
+	commentColorEntry.OnChanged = func(txt string) {
+		if parsedCol, ok := parseHexColor(config.NormalizeCommentColor(txt)); ok {
+			commentColorSwatch.SetFill(parsedCol)
+		} else {
+			commentColorSwatch.SetFill(defaultCommentSwatchCol)
+		}
+	}
+	clearCommentColorBtn := widget.NewButton("Clear", func() {
+		commentColorEntry.SetText("")
+	})
+	clearCommentColorBtn.Importance = widget.LowImportance
+	commentColorRow := container.NewBorder(nil, nil, commentColorSwatch, clearCommentColorBtn, commentColorEntry)
+
 	redemptionStatusSelect := widget.NewSelect(botOptionLabels(botRedemptionStatusOptions), nil)
 	if strings.TrimSpace(cur.RedemptionStatus) != "" {
 		redemptionStatusSelect.SetSelected(botOptionLabel(botRedemptionStatusOptions, cur.RedemptionStatus))
@@ -2296,7 +3048,7 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 
 	curAction := &cfg.Actions[actIdx]
 	botVars := BotTemplateVarsWithDeclared(cfg, curAction, v.botStore())
-	condPresets := declaredConditionPresets(cfg, curAction)
+	condPresets := declaredConditionPresetsWithStore(cfg, curAction, v.botStore())
 
 	incScopeOpts := botVarScopeOptions[:4]
 	initScope := canonicalBotVarScope(cur.Scope)
@@ -2354,7 +3106,11 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	}
 
 	setVarEditor := newBotSetVarEditor(v.window, cfg, curAction, cur, botVars, v.onStatus)
-	platformEditor := newBotPlatformActionEditor(v.window, cur, botVars, v.onStatus)
+	var missingScopesFn func(platform, operation string) []string
+	if v.session != nil {
+		missingScopesFn = v.session.MissingPlatformActionScopes
+	}
+	platformEditor := newBotPlatformActionEditor(v.window, cur, botVars, v.onStatus, missingScopesFn)
 
 	deltaEntry := widget.NewEntry()
 	if cur.Delta != 0 {
@@ -2364,7 +3120,12 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	}
 
 	delayEntry := widget.NewEntry()
-	delayEntry.SetText(strconv.Itoa(cur.DelayMs))
+	delayEntry.SetPlaceHolder("Milliseconds (e.g. 500) or %var% / $math(...)$")
+	if strings.TrimSpace(cur.DelayExpr) != "" {
+		delayEntry.SetText(cur.DelayExpr)
+	} else {
+		delayEntry.SetText(strconv.Itoa(cur.DelayMs))
+	}
 
 	httpMethodSelect := widget.NewSelect([]string{"GET", "POST", "PUT", "PATCH"}, nil)
 	if cur.Method != "" {
@@ -2386,6 +3147,15 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	selectedPluginUUID := strings.TrimSpace(cur.PluginUUID)
 	selectedPluginActionID := strings.TrimSpace(cur.PluginActionID)
 
+	pluginParamsEditor := newBotPluginParamsEditor(v.window, cur.Params, botVars, v.onStatus)
+	syncPluginActionParams := func() {
+		var pPtr *pluginhost.PluginStatus
+		if st, ok := pluginByUUID[selectedPluginUUID]; ok {
+			pPtr = &st
+		}
+		pluginParamsEditor.SetAction(findPluginActionDescriptor(pPtr, selectedPluginActionID))
+	}
+
 	var actLabelToID map[string]string
 	var actDescByID map[string]string
 	pluginActDescLbl := widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
@@ -2399,9 +3169,34 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			selectedPluginActionID = ""
 			pluginActDescLbl.SetText("")
 		}
+		syncPluginActionParams()
 	})
 	pluginActSelect.PlaceHolder = "Select an action..."
 
+	allPluginActionItems := func() []botPickerItem {
+		var items []botPickerItem
+		for _, pLbl := range pluginLabels {
+			uuid := pluginLabelToUUID[pLbl]
+			st, ok := pluginByUUID[uuid]
+			if !ok {
+				continue
+			}
+			actLbls, actToID, _, actDescs := pluginActionDisplayMap(&st, "")
+			for _, aLbl := range actLbls {
+				actID := actToID[aLbl]
+				items = append(items, botPickerItem{
+					Key:      uuid + "\x00" + actID,
+					Label:    aLbl,
+					Group:    st.Name,
+					Detail:   st.Name,
+					Keywords: strings.TrimSpace(actDescs[actID] + " " + actID + " " + st.Name + " " + uuid),
+				})
+			}
+		}
+		return items
+	}
+
+	var pluginActTrigger *searchableSelectTrigger
 	syncPluginActions := func(pluginUUID, preferredActionID string) {
 		var pPtr *pluginhost.PluginStatus
 		if st, ok := pluginByUUID[pluginUUID]; ok {
@@ -2417,6 +3212,10 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			selectedPluginActionID = ""
 			pluginActDescLbl.SetText("Selected plugin exports no actions.")
 			pluginActSelect.Refresh()
+			if pluginActTrigger != nil {
+				pluginActTrigger.Refresh()
+			}
+			syncPluginActionParams()
 			return
 		}
 		pluginActSelect.Enable()
@@ -2426,6 +3225,10 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			pluginActSelect.SetSelected(actLabels[0])
 		}
 		pluginActSelect.Refresh()
+		if pluginActTrigger != nil {
+			pluginActTrigger.Refresh()
+		}
+		syncPluginActionParams()
 	}
 
 	pluginSelect := widget.NewSelect(pluginLabels, func(sel string) {
@@ -2440,9 +3243,36 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		}
 	})
 	pluginSelect.PlaceHolder = "No plugins installed"
+	pluginActTrigger = newSearchableSelectTrigger(pluginActSelect, "Select plugin action...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Plugin Action",
+			"Search across all plugins (e.g. goxlr mute, spotify, obs)...",
+			allPluginActionItems(),
+			selectedPluginUUID+"\x00"+selectedPluginActionID,
+			func(it botPickerItem) {
+				parts := strings.SplitN(it.Key, "\x00", 2)
+				if len(parts) != 2 {
+					return
+				}
+				uuid, actID := parts[0], parts[1]
+				selectedPluginActionID = actID
+				if selectedPluginUUID != uuid {
+					selectedPluginUUID = uuid
+					if pLbl, ok := pluginUUIDToLabel[uuid]; ok {
+						pluginSelect.SetSelected(pLbl)
+						return
+					}
+				}
+				syncPluginActions(uuid, actID)
+			},
+		)
+	}).SetAllowWhenEmpty(len(allPluginActionItems()) > 0)
 	if len(pluginLabels) == 0 {
 		pluginSelect.Disable()
 		pluginActSelect.Disable()
+		pluginActTrigger.Refresh()
+		pluginParamsEditor.SetAction(nil)
 	} else {
 		if lbl, ok := pluginUUIDToLabel[selectedPluginUUID]; ok {
 			pluginSelect.SetSelected(lbl)
@@ -2474,15 +3304,99 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	} else if len(targetActLabels) > 0 {
 		targetActSelect.SetSelected(targetActLabels[0])
 	}
+	targetActPickerRow := newSearchableSelectTrigger(targetActSelect, "Select target action...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Target Action",
+			"Search Bot actions...",
+			botActionPickerItems(cfg, ""),
+			targetMap[targetActSelect.Selected],
+			func(it botPickerItem) {
+				if lbl, ok := targetRevMap[it.Key]; ok {
+					targetActSelect.SetSelected(lbl)
+				}
+			},
+		)
+	})
+
+	sbTargetEntry := widget.NewEntry()
+	sbTargetEntry.SetPlaceHolder("Remote Streamer.bot Action Name or GUID")
+	if cur.Kind == "streamerbot_action" {
+		sbTargetEntry.SetText(cur.TargetActionID)
+	}
+	sbParamsEntry := widget.NewMultiLineEntry()
+	sbParamsEntry.SetPlaceHolder("Optional key=value args (one per line), e.g. target=%targetUser%")
+	sbParamsEntry.SetMinRowsVisible(3)
+	if len(cur.Params) > 0 {
+		var pLines []string
+		for k, val := range cur.Params {
+			pLines = append(pLines, k+"="+val)
+		}
+		slices.Sort(pLines)
+		sbParamsEntry.SetText(strings.Join(pLines, "\n"))
+	}
+	var sbRemoteTrigger fyne.CanvasObject
+	if v.session != nil && v.session.StreamerBotBridge() != nil {
+		if remoteActs := v.session.StreamerBotBridge().CachedActions(); len(remoteActs) > 0 {
+			opts := make([]string, 0, len(remoteActs))
+			sbItems := make([]botPickerItem, 0, len(remoteActs))
+			for _, ra := range remoteActs {
+				lbl := ra.Name
+				if lbl == "" {
+					lbl = ra.ID
+				}
+				if lbl == "" {
+					continue
+				}
+				opts = append(opts, lbl)
+				grp := strings.TrimSpace(ra.Group)
+				if grp == "" {
+					grp = "Streamer.bot"
+				}
+				detail := ""
+				if !ra.Enabled {
+					detail = "disabled"
+				}
+				sbItems = append(sbItems, botPickerItem{
+					Key:      lbl,
+					Label:    lbl,
+					Group:    grp,
+					Detail:   detail,
+					Keywords: strings.TrimSpace(ra.Name + " " + ra.Group + " " + ra.ID),
+				})
+			}
+			sbRemoteSelect := widget.NewSelect(opts, func(sel string) {
+				if sel != "" {
+					sbTargetEntry.SetText(sel)
+				}
+			})
+			sbRemoteSelect.PlaceHolder = "Pick from connected Streamer.bot..."
+			sbRemoteTrigger = newSearchableSelectTrigger(sbRemoteSelect, "Pick from connected Streamer.bot...", func() {
+				openSearchablePickerDialog(
+					v.window,
+					"Pick Remote Streamer.bot Action",
+					"Search remote Streamer.bot actions...",
+					sbItems,
+					sbRemoteSelect.Selected,
+					func(it botPickerItem) {
+						sbRemoteSelect.SetSelected(it.Label)
+					},
+				)
+			})
+		}
+	}
 
 	listBotVars := BotListTemplateVars(cfg, curAction, v.botStore())
 	numericBotVars := BotNumericTemplateVars(cfg, curAction, v.botStore())
 	listCondPresets := declaredListConditionPresetsWithStore(cfg, curAction, v.botStore())
 	numericCondPresets := declaredNumericConditionPresetsWithStore(cfg, curAction, v.botStore())
 
+	sendChatEditor := newBotSendChatEditor(v.window, cur, botVars, v.onStatus)
 	condEditor := newBotConditionEditor(v.window, v.obsClient(), cur, targetActLabels, targetMap, targetRevMap, botVars, condPresets, v.onStatus)
 	condEditor.SetTypedChoices(listCondPresets, numericCondPresets, listBotVars, numericBotVars)
 	forEachEditor := newBotForEachEditor(v.window, cfg, curAction, cur, targetActLabels, targetMap, targetRevMap, listBotVars, v.onStatus)
+	repeatEditor := newBotRepeatEditor(v.window, cur, targetActLabels, targetMap, targetRevMap, numericBotVars, v.onStatus)
+	deckVisualEditor := newBotDeckVisualEditor(v.window, cur, targetActLabels, targetMap, targetRevMap, botVars, v.onStatus)
 
 	detailsBox := container.NewVBox()
 	rebuildDetails := func(selectedLabel string) {
@@ -2490,19 +3404,29 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		var items []*widget.FormItem
 		switch k {
 		case "send_chat":
-			items = append(items,
-				widget.NewFormItem("Platform", platEntry),
-				widget.NewFormItem("Message Text", withBotVarHelpVars(v.window, "Chat Message", textEntry, botVars, v.onStatus)),
-				widget.NewFormItem("Send As (Twitch)", sendAsSel),
-				widget.NewFormItem("Options", announceChk),
-			)
+			detailsBox.Objects = []fyne.CanvasObject{sendChatEditor.CanvasObject()}
+			detailsBox.Refresh()
+			return
 		case "speak_tts":
 			items = append(items,
 				widget.NewFormItem("Speech Text", withBotVarHelpVars(v.window, "TTS Speech", textEntry, botVars, v.onStatus)),
 				widget.NewFormItem("Voice & Speed", voicePickerRow),
+				widget.NewFormItem("Audio Output", ttsOutputSelect),
 			)
 		case "play_sound":
-			items = append(items, widget.NewFormItem("Audio File Path", soundPathEntry))
+			detailsBox.Objects = []fyne.CanvasObject{
+				container.NewVBox(
+					widget.NewForm(widget.NewFormItem("Sound Source", soundSourceSelect)),
+					soundSourceBox,
+					widget.NewForm(
+						widget.NewFormItem("Audio Output", soundOutputSelect),
+						widget.NewFormItem("Volume", soundVolRow),
+					),
+					container.NewHBox(testSoundBtn, layout.NewSpacer()),
+				),
+			}
+			detailsBox.Refresh()
+			return
 		case "platform_action":
 			detailsBox.Objects = []fyne.CanvasObject{platformEditor.CanvasObject()}
 			detailsBox.Refresh()
@@ -2532,7 +3456,7 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 				widget.NewFormItem("Delta", deltaEntry),
 			)
 		case "delay":
-			items = append(items, widget.NewFormItem("Delay (ms)", delayEntry))
+			items = append(items, widget.NewFormItem("Delay (ms)", withBotVarHelpVars(v.window, "Delay (ms)", delayEntry, botVars, v.onStatus)))
 		case "http_request":
 			items = append(items,
 				widget.NewFormItem("Method", httpMethodSelect),
@@ -2550,10 +3474,29 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 				widget.NewFormItem("", vsHintLbl),
 			)
 		case "plugin_action":
+			detailsBox.Objects = []fyne.CanvasObject{
+				container.NewVBox(
+					widget.NewForm(
+						widget.NewFormItem("Plugin", pluginSelect),
+						widget.NewFormItem("Action", pluginActTrigger),
+						widget.NewFormItem("", pluginActDescLbl),
+					),
+					pluginParamsEditor.CanvasObject(),
+				),
+			}
+			detailsBox.Refresh()
+			return
+		case "deck_visual":
+			detailsBox.Objects = []fyne.CanvasObject{deckVisualEditor.CanvasObject()}
+			detailsBox.Refresh()
+			return
+		case "streamerbot_action":
+			if sbRemoteTrigger != nil {
+				items = append(items, widget.NewFormItem("Connected Actions", sbRemoteTrigger))
+			}
 			items = append(items,
-				widget.NewFormItem("Plugin", pluginSelect),
-				widget.NewFormItem("Action", pluginActSelect),
-				widget.NewFormItem("", pluginActDescLbl),
+				widget.NewFormItem("Remote Action", sbTargetEntry),
+				widget.NewFormItem("Arguments", sbParamsEntry),
 			)
 		case "overlay_broadcast":
 			items = append(items,
@@ -2562,15 +3505,66 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 				widget.NewFormItem("JSON Payload", payloadEntry),
 			)
 		case "run_action":
-			items = append(items, widget.NewFormItem("Target Action", targetActSelect))
+			items = append(items, widget.NewFormItem("Target Action", targetActPickerRow))
 		case "foreach":
 			detailsBox.Objects = []fyne.CanvasObject{forEachEditor.CanvasObject()}
+			detailsBox.Refresh()
+			return
+		case "repeat":
+			detailsBox.Objects = []fyne.CanvasObject{repeatEditor.CanvasObject()}
 			detailsBox.Refresh()
 			return
 		case "if_else":
 			detailsBox.Objects = []fyne.CanvasObject{condEditor.CanvasObject()}
 			detailsBox.Refresh()
 			return
+		case "while":
+			whileHint := widget.NewLabel(fmt.Sprintf("Repeats %d nested step(s) while condition is true (capped at 1000 iterations).", len(cur.SubActions)))
+			whileHint.TextStyle = fyne.TextStyle{Italic: true}
+			whileHint.Wrapping = fyne.TextWrapWord
+			detailsBox.Objects = []fyne.CanvasObject{container.NewVBox(condEditor.CanvasObject(), whileHint)}
+			detailsBox.Refresh()
+			return
+		case "notification":
+			items = append(items,
+				widget.NewFormItem("Title", withBotVarHelpVars(v.window, "Notification Title", notifTitleEntry, botVars, v.onStatus)),
+				widget.NewFormItem("Message", withBotVarHelpVars(v.window, "Notification Message", textEntry, botVars, v.onStatus)),
+			)
+		case "file_io":
+			items = append(items,
+				widget.NewFormItem("File Operation", fileOpSelect),
+				widget.NewFormItem("File Path", filePathEntry),
+				widget.NewFormItem("Write Text", withBotVarHelpVars(v.window, "File Write Text", textEntry, botVars, v.onStatus)),
+				widget.NewFormItem("Line Index", fileLineIdxEntry),
+				widget.NewFormItem("Save Var", fileSaveVarEntry),
+			)
+		case "bot_control":
+			items = append(items,
+				widget.NewFormItem("Operation", bcOpTrigger),
+				widget.NewFormItem("Target (ID/Name/Group/Queue)", targetEntry),
+				widget.NewFormItem("Mode", bcModeEntry),
+				widget.NewFormItem("User (Group ops)", bcUserKeyEntry),
+				widget.NewFormItem("Platform (Group ops)", platEntry),
+			)
+		case "random_group":
+			rgInfo := widget.NewLabel(fmt.Sprintf("Picks one enabled branch at random (%d branch(es) configured).", len(cur.SubActions)))
+			rgInfo.Wrapping = fyne.TextWrapWord
+			detailsBox.Objects = []fyne.CanvasObject{rgInfo}
+			detailsBox.Refresh()
+			return
+		case "comment":
+			if strings.HasPrefix(commentLogSelect.Selected, "Log") {
+				items = append(items,
+					widget.NewFormItem("Mode", commentLogSelect),
+					widget.NewFormItem("Log Text", withBotVarHelpVars(v.window, "Log Text", textEntry, botVars, v.onStatus)),
+				)
+			} else {
+				items = append(items,
+					widget.NewFormItem("Mode", commentLogSelect),
+					widget.NewFormItem("Highlight Color", commentColorRow),
+					widget.NewFormItem("Comment", textEntry),
+				)
+			}
 		}
 		if len(items) == 0 {
 			detailsBox.Objects = []fyne.CanvasObject{widget.NewLabel("No extra parameters required — halts any remaining steps in this action.")}
@@ -2579,20 +3573,37 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		}
 		detailsBox.Refresh()
 	}
+	commentLogSelect.OnChanged = func(_ string) {
+		if botOptionKey(botSubActionKindOptions, kindSelect.Selected) == "comment" {
+			rebuildDetails(kindSelect.Selected)
+		}
+	}
 	kindSelect.OnChanged = rebuildDetails
 	rebuildDetails(kindSelect.Selected)
+	kindPickerRow := newSearchableSelectTrigger(kindSelect, "Select step kind...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Sub-Action Kind",
+			"Search step kinds (e.g. obs, plugin, chat, var)...",
+			botSubActionKindPickerItems(),
+			botOptionKey(botSubActionKindOptions, kindSelect.Selected),
+			func(it botPickerItem) {
+				kindSelect.SetSelected(it.Label)
+			},
+		)
+	})
 
 	body := container.NewVScroll(container.NewVBox(
-		widget.NewForm(widget.NewFormItem("Step Kind", kindSelect)),
+		widget.NewForm(widget.NewFormItem("Step Kind", kindPickerRow)),
 		detailsBox,
 	))
-	body.SetMinSize(fyne.NewSize(540, 460))
+	body.SetMinSize(fyne.NewSize(400, 300))
 
 	title := "Add Sub-Action"
 	if editing {
 		title = "Edit Sub-Action"
 	}
-	dialog.ShowCustomConfirm(title, "Save", "Cancel", body, func(ok bool) {
+	showCompactBotConfirm(title, "Save", "Cancel", body, func(ok bool) {
 		defer obsEditor.Close()
 		defer condEditor.Close()
 		if !ok {
@@ -2600,41 +3611,104 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 		}
 		cur.Kind = botOptionKey(botSubActionKindOptions, kindSelect.Selected)
 		cur.Platform = strings.TrimSpace(platEntry.Text)
+		cur.Platforms = nil
+		cur.AsAnnouncement = false
+		cur.AnnouncementColor = ""
+		cur.SendAs = ""
 		switch cur.Kind {
+		case "send_chat":
+			sendChatEditor.ApplyTo(&cur)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
+		case "speak_tts":
+			cur.Text = textEntry.Text
+			cur.AudioOutputID = outLabelToID[ttsOutputSelect.Selected]
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		case "play_sound":
-			cur.SoundPath = strings.TrimSpace(soundPathEntry.Text)
+			cur.AudioOutputID = outLabelToID[soundOutputSelect.Selected]
+			cur.SoundVolume = float32(soundVolSlider.Value) / 100.0
+			if soundSourceSelect.Selected == soundSrcPreset {
+				cur.SoundPreset = presetLabelToID[soundPresetSelect.Selected]
+				cur.SoundPath = ""
+			} else {
+				cur.SoundPreset = ""
+				cur.SoundPath = strings.TrimSpace(soundPathEntry.Text)
+			}
 		case "overlay_broadcast":
 			cur.Payload = payloadEntry.Text
 			cur.EventName = strings.TrimSpace(eventNameEntry.Text)
 			cur.PluginUUID = selectedOverlayPluginUUID
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		case "plugin_action":
 			cur.PluginUUID = selectedPluginUUID
 			cur.PluginActionID = selectedPluginActionID
+			cur.Params = pluginParamsEditor.Params()
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
+		case "deck_visual":
+			deckVisualEditor.ApplyTo(&cur)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
+		case "streamerbot_action":
+			cur.Params = parseKeyValueLines(sbParamsEntry.Text)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		case "obs":
 			obsEditor.ApplyTo(&cur)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		case "if_else":
 			condEditor.ApplyTo(&cur)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
+		case "while":
+			condEditor.ApplyTo(&cur)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		default:
 			cur.Text = textEntry.Text
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		}
 		cur.VoiceID = selectedVoiceID
 		cur.Speed = selectedSpeed
-		cur.AsAnnouncement = announceChk.Checked
-		switch sendAsSel.Selected {
-		case "Bot Account":
-			cur.SendAs = "bot"
-		case "Broadcaster Account":
-			cur.SendAs = "broadcaster"
-		default:
-			cur.SendAs = ""
-		}
 		switch cur.Kind {
 		case "moderate":
 			cur.Operation = botOptionKey(botModerationOpOptions, opSelect.Selected)
 		case "voice_subtitles":
 			cur.Operation = botOptionKey(botVoiceSubtitlesOpOptions, vsOpSelect.Selected)
+		case "file_io":
+			cur.Operation = botOptionKey(botFileIOOpOptions, fileOpSelect.Selected)
+		case "bot_control":
+			cur.Operation = botOptionKey(botBotControlOpOptions, bcOpSelect.Selected)
+		case "comment":
+			if strings.HasPrefix(commentLogSelect.Selected, "Log") {
+				cur.Operation = "log"
+				cur.CommentColor = ""
+			} else {
+				cur.Operation = ""
+				cur.CommentColor = config.NormalizeCommentColor(commentColorEntry.Text)
+			}
 		default:
 			cur.Operation = ""
+			cur.CommentColor = ""
+		}
+		cur.FilePath = strings.TrimSpace(filePathEntry.Text)
+		if cur.Kind == "bot_control" {
+			cur.Mode = strings.TrimSpace(bcModeEntry.Text)
+		} else if cur.Kind != "platform_action" && cur.Kind != "obs" {
+			cur.Mode = ""
 		}
 		cur.Target = strings.TrimSpace(targetEntry.Text)
 		cur.DurationSeconds, _ = strconv.Atoi(strings.TrimSpace(durEntry.Text))
@@ -2648,28 +3722,76 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			cur.RedemptionID = ""
 		}
 		cur.Scope = botOptionKey(incScopeOpts, scopeSelect.Selected)
-		if cur.Scope == "user_persistent" {
+		switch {
+		case cur.Kind == "bot_control":
+			cur.Key = strings.TrimSpace(bcUserKeyEntry.Text)
+		case cur.Scope == "user_persistent":
 			cur.Key = strings.TrimSpace(userKeyEntry.Text)
-		} else {
+		default:
 			cur.Key = strings.TrimSpace(varOptionToKey[varKeySelect.Selected])
 		}
 		cur.VarKind = botOptionKey(botVarKindOptions, varKindSelect.Selected)
-		cur.Value = ""
+		if cur.Kind == "file_io" {
+			cur.Value = strings.TrimSpace(fileLineIdxEntry.Text)
+		} else {
+			cur.Value = ""
+		}
 		cur.ValueMode = ""
 		cur.RegexPattern = ""
 		cur.RegexOutput = ""
 		cur.Delta, _ = strconv.ParseFloat(strings.TrimSpace(deltaEntry.Text), 64)
-		cur.DelayMs, _ = strconv.Atoi(strings.TrimSpace(delayEntry.Text))
+		if cur.Kind == "delay" {
+			rawDelay := strings.TrimSpace(delayEntry.Text)
+			if n, err := strconv.Atoi(rawDelay); err == nil {
+				cur.DelayMs = max(0, n)
+				cur.DelayExpr = ""
+			} else {
+				cur.DelayMs = 0
+				cur.DelayExpr = rawDelay
+			}
+		} else {
+			cur.DelayMs, _ = strconv.Atoi(strings.TrimSpace(delayEntry.Text))
+			cur.DelayExpr = ""
+		}
+		if cur.Kind == "notification" {
+			cur.Title = strings.TrimSpace(notifTitleEntry.Text)
+		} else {
+			cur.Title = ""
+		}
 		cur.Method = httpMethodSelect.Selected
 		cur.URL = strings.TrimSpace(httpURLEntry.Text)
 		cur.Body = httpBodyEntry.Text
-		cur.SaveVar = strings.TrimSpace(httpSaveVarEntry.Text)
-		cur.TargetActionID = targetMap[targetActSelect.Selected]
-		if cur.Kind == "foreach" {
-			forEachEditor.ApplyTo(&cur)
+		if cur.Kind == "file_io" {
+			cur.SaveVar = strings.TrimSpace(fileSaveVarEntry.Text)
 		} else {
+			cur.SaveVar = strings.TrimSpace(httpSaveVarEntry.Text)
+		}
+		switch cur.Kind {
+		case "streamerbot_action":
+			cur.TargetActionID = strings.TrimSpace(sbTargetEntry.Text)
+		case "deck_visual":
+			cur.Params = nil
+		default:
+			cur.TargetActionID = targetMap[targetActSelect.Selected]
+			if cur.Kind != "plugin_action" {
+				cur.Params = nil
+			}
+		}
+		if cur.Kind != "deck_visual" {
+			cur.DeckVisual = nil
+		}
+		switch cur.Kind {
+		case "foreach":
+			forEachEditor.ApplyTo(&cur)
+			cur.RepeatCount = ""
+		case "repeat":
+			repeatEditor.ApplyTo(&cur)
 			cur.ListSource = ""
 			cur.ItemVar = ""
+		default:
+			cur.ListSource = ""
+			cur.ItemVar = ""
+			cur.RepeatCount = ""
 			cur.StopOnBreak = false
 		}
 		if cur.Kind == "set_var" {
@@ -2681,26 +3803,30 @@ func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 			cur.ChannelCategory = ""
 			cur.ChannelTags = nil
 		}
-		if cur.Kind != "if_else" && cur.Kind != "set_var" {
+		if cur.Kind != "if_else" && cur.Kind != "while" && cur.Kind != "set_var" {
 			cur.CaseInsensitive = nil
 		}
-		if cur.Kind != "if_else" {
+		if cur.Kind != "if_else" && cur.Kind != "while" {
 			cur.LHS = ""
 			cur.Operator = ""
 			cur.RHS = ""
 		}
 
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
-			if actIdx >= len(b.Actions) {
+			if actIdx < 0 || actIdx >= len(b.Actions) {
 				return
 			}
-			if editing && stepIdx < len(b.Actions[actIdx].SubActions) {
-				b.Actions[actIdx].SubActions[stepIdx] = cur
+			sl, ok := resolveSubActionSlice(&b.Actions[actIdx], targetPath)
+			if !ok {
+				return
+			}
+			if editing && stepIdx >= 0 && stepIdx < len(*sl) {
+				(*sl)[stepIdx] = cur
 			} else {
-				b.Actions[actIdx].SubActions = append(b.Actions[actIdx].SubActions, cur)
+				*sl = append(*sl, cur)
 			}
 		})
-	}, v.window)
+	}, v.window, 660, 560)
 }
 
 // --- Sub-tab 3: Triggers & Timers ---
@@ -2726,10 +3852,41 @@ func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
 	)
 	trigsCard.SetHeaderRight(addTrigBtn)
 
+	v.timerMinGapEntry = NewScrollPassEntry()
+	v.timerMinGapEntry.SetPlaceHolder("0")
+	v.timerMinGapEntry.SetText(strconv.Itoa(v.currentConfig().Bot.TimerMinGapSeconds))
+	v.timerMinGapEntry.OnChanged = func(s string) {
+		if v.initializing || v.session == nil {
+			return
+		}
+		trimmed := strings.TrimSpace(s)
+		val := 0
+		if trimmed != "" {
+			n, err := strconv.Atoi(trimmed)
+			if err != nil || n < 0 {
+				return
+			}
+			val = n
+		}
+		_ = v.session.UpdateConfig(func(c *config.Config) {
+			c.Bot.TimerMinGapSeconds = val
+			config.NormalizeBotAutomationConfig(&c.Bot)
+		})
+		if v.onConfigChanged != nil {
+			v.onConfigChanged()
+		}
+	}
+	gapSize := v.timerMinGapEntry.MinSize()
+	pacingBar := container.NewHBox(
+		widget.NewLabel("Min Gap Between Timers (sec):"),
+		container.NewGridWrap(fyne.NewSize(80, gapSize.Height), v.timerMinGapEntry),
+		container.NewThemeOverride(widget.NewLabel("Spaces eligible timers fairly (0 = off; never delays !commands)"), sharedSubtleTextTheme),
+	)
+
 	timersCard := NewSectionCard(
 		"Interval Timers",
 		"Fire actions on a fixed interval (optionally requiring live stream & minimum chat lines)",
-		v.timersBox,
+		container.NewVBox(pacingBar, widget.NewSeparator(), v.timersBox),
 	)
 	timersCard.SetHeaderRight(addTimerBtn)
 
@@ -2737,7 +3894,54 @@ func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
 	return v.triggersTimersScroll
 }
 
+func formatTimerDuration(sec int) string {
+	if sec >= 60 && sec%60 == 0 {
+		return fmt.Sprintf("%d min", sec/60)
+	}
+	return fmt.Sprintf("%ds", sec)
+}
+
+// voicePhraseMatchTip renders the single-line hover text listing the phrases a voice command matches.
+// The MainWindow tooltip renders through canvas.Text, which cannot display newlines or bullets,
+// so this stays plain ASCII on one line.
+func voicePhraseMatchTip(expanded []string) string {
+	if len(expanded) == 0 {
+		return ""
+	}
+	const maxTipPhrases = 6
+	limit := min(len(expanded), maxTipPhrases)
+	quoted := make([]string, limit)
+	for i := range limit {
+		quoted[i] = fmt.Sprintf("%q", expanded[i])
+	}
+	suffix := ""
+	if len(expanded) > limit {
+		suffix = fmt.Sprintf(", ...plus %d more", len(expanded)-limit)
+	}
+	name := "phrases"
+	if len(expanded) == 1 {
+		name = "phrase"
+	}
+	return fmt.Sprintf("Matches %d %s: %s%s", len(expanded), name, strings.Join(quoted, ", "), suffix)
+}
+
+func (v *BotTabView) hideTooltip() {
+	if v.showTooltip != nil {
+		v.showTooltip(nil, "", false)
+	}
+}
+
 func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
+	v.hideTooltip()
+	if v.timerMinGapEntry != nil {
+		wantText := strconv.Itoa(b.TimerMinGapSeconds)
+		curTrimmed := strings.TrimSpace(v.timerMinGapEntry.Text)
+		if curTrimmed != wantText && (curTrimmed != "" || b.TimerMinGapSeconds != 0) {
+			v.initializing = true
+			v.timerMinGapEntry.SetText(wantText)
+			v.initializing = false
+		}
+	}
 	if v.timersBox != nil {
 		rows := make([]fyne.CanvasObject, 0, max(1, len(b.Timers)))
 		if len(b.Timers) == 0 {
@@ -2746,18 +3950,23 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 		for i, tm := range b.Timers {
 			idx := i
 			t := tm
-			intervalLabel := fmt.Sprintf("Every %ds", t.IntervalSeconds)
-			if t.IntervalSeconds >= 60 && t.IntervalSeconds%60 == 0 {
-				mins := t.IntervalSeconds / 60
-				intervalLabel = fmt.Sprintf("Every %d min", mins)
-			}
+			intervalLabel := "Every " + formatTimerDuration(t.IntervalSeconds)
 			var timerMeta []string
 			timerMeta = append(timerMeta, intervalLabel)
+			if t.InitialDelaySeconds > 0 {
+				timerMeta = append(timerMeta, "Start after "+formatTimerDuration(t.InitialDelaySeconds))
+			}
 			if t.MinChatLines > 0 {
 				timerMeta = append(timerMeta, fmt.Sprintf("Min %d chat lines", t.MinChatLines))
 			}
 			if t.LiveOnly {
 				timerMeta = append(timerMeta, "Live stream only")
+			}
+			if t.ResetOnManualRun {
+				timerMeta = append(timerMeta, "Resets on manual run")
+			}
+			if t.IgnoreMinGap {
+				timerMeta = append(timerMeta, "Ignores min gap")
 			}
 			timerSub := strings.Join(timerMeta, " • ")
 			if actName := v.actionName(b, t.ActionID); actName != "" {
@@ -2782,9 +3991,18 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				v.openTimerDialog(idx)
 			})
 			delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.Timers) {
-						cfg.Timers = slices.Delete(cfg.Timers, idx, idx+1)
+				msg := fmt.Sprintf("Delete timer %q?", t.Name)
+				v.confirmDestructiveAction("Delete Timer", msg, "Delete", func() {
+					deleted := false
+					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+						delIdx := findItemIndexByID(cfg.Timers, t.ID, idx, func(it config.BotTimerDef) string { return it.ID })
+						if delIdx >= 0 {
+							cfg.Timers = slices.Delete(cfg.Timers, delIdx, delIdx+1)
+							deleted = true
+						}
+					})
+					if deleted {
+						v.reportStatus(fmt.Sprintf("Deleted timer %q.", t.Name))
 					}
 				})
 			})
@@ -2793,10 +4011,10 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 			if t.LiveOnly {
 				tLeft = append(tLeft, NewBadgePill("Live Only", badgeEmerald))
 			}
-			top := container.NewHBox(append(tLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
+			top := container.NewHBox(append(tLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
 			sub := widget.NewLabel(timerSub)
 			sub.Wrapping = fyne.TextWrapWord
-			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, &subtleTextTheme{}))))
+			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, sharedSubtleTextTheme))))
 		}
 		v.timersBox.Objects = rows
 		v.timersBox.Refresh()
@@ -2849,7 +4067,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				if v.onConfigChanged != nil {
 					v.onConfigChanged()
 				}
-				v.reportStatus("✓ Voice Detection enabled for Bot Voice Commands.")
+				v.reportStatus("Voice Detection enabled for Bot Voice Commands.")
 			})
 			enableVDBtn.Importance = widget.HighImportance
 			banner := container.NewBorder(
@@ -2895,26 +4113,38 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				v.openVoiceCmdDialog(idx)
 			})
 			delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.VoiceCommands) {
-						cfg.VoiceCommands = slices.Delete(cfg.VoiceCommands, idx, idx+1)
+				msg := fmt.Sprintf("Delete voice command %q (%q)?", item.Name, truncateConfirmPreview(item.Phrase, 60))
+				v.confirmDestructiveAction("Delete Voice Command", msg, "Delete", func() {
+					deleted := false
+					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+						delIdx := findItemIndexByID(cfg.VoiceCommands, item.ID, idx, func(it config.BotVoiceCommandDef) string { return it.ID })
+						if delIdx >= 0 {
+							cfg.VoiceCommands = slices.Delete(cfg.VoiceCommands, delIdx, delIdx+1)
+							deleted = true
+						}
+					})
+					if deleted {
+						v.reportStatus(fmt.Sprintf("Deleted voice command %q.", item.Name))
 					}
 				})
 			})
 			delBtn.Importance = widget.MediumImportance
 
-			phraseLbl := canvas.NewText(fmt.Sprintf("%q", item.Phrase), colorSkySoft)
-			phraseLbl.TextSize = 13
+			expanded := phrase.Expand(item.Phrase)
+			phraseLbl := newHoverText(fmt.Sprintf("%q", item.Phrase), colorSkySoft, 13, voicePhraseMatchTip(expanded), v.showTooltip)
 			matchLbl := botOptionLabel(botVoiceMatchModeOptions, item.MatchMode)
 			topLeft := []fyne.CanvasObject{
 				widget.NewLabelWithStyle(item.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 				container.NewCenter(phraseLbl),
 				NewBadgePill(matchLbl, badgeSlate),
 			}
+			if len(expanded) > 1 {
+				topLeft = append(topLeft, NewBadgePill(fmt.Sprintf("(%d phrases)", len(expanded)), badgeSlate))
+			}
 			if item.Enabled && !vdOn {
 				topLeft = append(topLeft, NewBadgePill("Paused", badgeAmber))
 			}
-			top := container.NewHBox(append(topLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, &dangerButtonTheme{}))...)
+			top := container.NewHBox(append(topLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
 
 			metaText := fmt.Sprintf("Action: %s  •  Cooldown: %ds", v.actionName(b, item.ActionID), item.CooldownSec)
 			subTxt := canvas.NewText(metaText, colorSlateMuted)
@@ -2924,7 +4154,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				if item.IgnoreWakeWord {
 					subItems = append(subItems, NewBadgePill("Always Listens", badgeEmerald))
 				} else {
-					subItems = append(subItems, NewBadgePill("Requires Wake Word", badgeSky))
+					subItems = append(subItems, NewBadgePill("Requires Wake Phrase", badgeSky))
 				}
 			}
 			rows = append(rows, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, container.NewHBox(subItems...)))))
@@ -2952,10 +4182,17 @@ func (v *BotTabView) openTimerDialog(idx int) {
 	nameEntry.SetText(cur.Name)
 	intEntry := widget.NewEntry()
 	intEntry.SetText(strconv.Itoa(cur.IntervalSeconds))
+	initDelayEntry := widget.NewEntry()
+	initDelayEntry.SetPlaceHolder("0 = full interval")
+	initDelayEntry.SetText(strconv.Itoa(cur.InitialDelaySeconds))
 	linesEntry := widget.NewEntry()
 	linesEntry.SetText(strconv.Itoa(cur.MinChatLines))
 	liveChk := widget.NewCheck("Only run while stream is live", nil)
 	liveChk.SetChecked(cur.LiveOnly)
+	resetManualChk := widget.NewCheck("Reset cooldown when action runs manually", nil)
+	resetManualChk.SetChecked(cur.ResetOnManualRun)
+	ignoreGapChk := widget.NewCheck("Ignore global min gap between timers", nil)
+	ignoreGapChk.SetChecked(cur.IgnoreMinGap)
 
 	actLabels, labelToID, idToLabel := v.actionDisplayMap(cfg)
 	actSelect := widget.NewSelect(actLabels, nil)
@@ -2965,28 +4202,50 @@ func (v *BotTabView) openTimerDialog(idx int) {
 		actSelect.SetSelected(actLabels[0])
 	}
 
+	actPickerRow := newSearchableSelectTrigger(actSelect, "Select Bot action...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Bot Action",
+			"Search Bot actions...",
+			botActionPickerItems(cfg, ""),
+			labelToID[actSelect.Selected],
+			func(it botPickerItem) {
+				if lbl, ok := idToLabel[it.Key]; ok {
+					actSelect.SetSelected(lbl)
+				}
+			},
+		)
+	})
+
 	form := container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Name", nameEntry),
 			widget.NewFormItem("Interval (sec)", intEntry),
+			widget.NewFormItem("Initial Delay (sec)", initDelayEntry),
 			widget.NewFormItem("Min Chat Lines", linesEntry),
-			widget.NewFormItem("Action", actSelect),
+			widget.NewFormItem("Action", actPickerRow),
 		),
 		liveChk,
+		resetManualChk,
+		ignoreGapChk,
 	)
-	dialog.ShowCustomConfirm("Timer", "Save", "Cancel", form, func(ok bool) {
+	showCompactBotConfirm("Timer", "Save", "Cancel", form, func(ok bool) {
 		if !ok {
 			return
 		}
 		sec, _ := strconv.Atoi(strings.TrimSpace(intEntry.Text))
+		initDelay, _ := strconv.Atoi(strings.TrimSpace(initDelayEntry.Text))
 		lines, _ := strconv.Atoi(strings.TrimSpace(linesEntry.Text))
 		cur.Name = strings.TrimSpace(nameEntry.Text)
 		if cur.Name == "" {
 			cur.Name = "Timer"
 		}
 		cur.IntervalSeconds = max(1, sec)
+		cur.InitialDelaySeconds = max(0, initDelay)
 		cur.MinChatLines = max(0, lines)
 		cur.LiveOnly = liveChk.Checked
+		cur.ResetOnManualRun = resetManualChk.Checked
+		cur.IgnoreMinGap = ignoreGapChk.Checked
 		cur.ActionID = labelToID[actSelect.Selected]
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			if editing && idx < len(b.Timers) {
@@ -2995,7 +4254,7 @@ func (v *BotTabView) openTimerDialog(idx int) {
 				b.Timers = append(b.Timers, cur)
 			}
 		})
-	}, v.window)
+	}, v.window, 500, 400)
 }
 
 func (v *BotTabView) openVoiceCmdDialog(idx int) {
@@ -3014,7 +4273,32 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 	nameEntry := widget.NewEntry()
 	nameEntry.SetText(cur.Name)
 	phraseEntry := widget.NewEntry()
+	phraseEntry.SetPlaceHolder("e.g. (activate, switch to) desktop")
 	phraseEntry.SetText(cur.Phrase)
+	phrasePreviewLbl := widget.NewLabel("")
+	phrasePreviewLbl.Wrapping = fyne.TextWrapWord
+	phrasePreviewLbl.Hide()
+	updatePhrasePreview := func(text string) {
+		expanded := phrase.Expand(text)
+		if len(expanded) <= 1 {
+			phrasePreviewLbl.SetText("")
+			phrasePreviewLbl.Hide()
+			return
+		}
+		limit := min(len(expanded), 6)
+		quoted := make([]string, limit)
+		for i := range limit {
+			quoted[i] = fmt.Sprintf("%q", expanded[i])
+		}
+		suffix := ""
+		if len(expanded) > limit {
+			suffix = ", …"
+		}
+		phrasePreviewLbl.SetText(fmt.Sprintf("Expands to %d phrases: %s%s", len(expanded), strings.Join(quoted, ", "), suffix))
+		phrasePreviewLbl.Show()
+	}
+	phraseEntry.OnChanged = updatePhrasePreview
+	updatePhrasePreview(cur.Phrase)
 	modeSelect := widget.NewSelect(botOptionLabels(botVoiceMatchModeOptions), nil)
 	modeSelect.SetSelected(botOptionLabel(botVoiceMatchModeOptions, cur.MatchMode))
 	cdEntry := widget.NewEntry()
@@ -3028,15 +4312,30 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 		actSelect.SetSelected(actLabels[0])
 	}
 
-	ignoreWakeChk := widget.NewCheck("Always listen (bypass global wake word)", nil)
+	ignoreWakeChk := widget.NewCheck("Always listen (bypass global wake phrase)", nil)
 	ignoreWakeChk.SetChecked(cur.IgnoreWakeWord)
 	globalWake := strings.TrimSpace(v.currentConfig().VoiceDetection.WakeWord)
-	wakeHintText := "No global wake word configured (all enabled phrases match directly)."
+	wakeHintText := "No global wake phrase configured (all enabled phrases match directly)."
 	if globalWake != "" {
-		wakeHintText = fmt.Sprintf("Global wake word is %q — this command waits for it unless bypassed.", globalWake)
+		wakeHintText = fmt.Sprintf("Global wake phrase is %q — this command waits for it unless bypassed.", globalWake)
 	}
 	wakeHint := widget.NewLabel(wakeHintText)
 	wakeHint.Wrapping = fyne.TextWrapWord
+
+	actPickerRow := newSearchableSelectTrigger(actSelect, "Select Bot action...", func() {
+		openSearchablePickerDialog(
+			v.window,
+			"Pick Bot Action",
+			"Search Bot actions...",
+			botActionPickerItems(cfg, ""),
+			labelToID[actSelect.Selected],
+			func(it botPickerItem) {
+				if lbl, ok := idToLabel[it.Key]; ok {
+					actSelect.SetSelected(lbl)
+				}
+			},
+		)
+	})
 
 	form := container.NewVBox(
 		widget.NewForm(
@@ -3044,12 +4343,13 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 			widget.NewFormItem("Phrase", phraseEntry),
 			widget.NewFormItem("Match Mode", modeSelect),
 			widget.NewFormItem("Cooldown (s)", cdEntry),
-			widget.NewFormItem("Action", actSelect),
+			widget.NewFormItem("Action", actPickerRow),
 		),
+		phrasePreviewLbl,
 		ignoreWakeChk,
 		wakeHint,
 	)
-	dialog.ShowCustomConfirm("Whisper Voice Command", "Save", "Cancel", form, func(ok bool) {
+	showCompactBotConfirm("Whisper Voice Command", "Save", "Cancel", form, func(ok bool) {
 		if !ok {
 			return
 		}
@@ -3080,7 +4380,7 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 				v.onConfigChanged()
 			}
 		}
-	}, v.window)
+	}, v.window, 520, 430)
 }
 
 // --- Sub-tab 4: Queues & Variables ---
@@ -3097,7 +4397,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 	clearQBtn := widget.NewButtonWithIcon("Clear All Queues", theme.ContentClearIcon(), func() {
 		if v.session != nil && v.session.BotEngine() != nil {
 			v.session.BotEngine().ClearQueues()
-			v.reportStatus("✓ Cleared all bot execution queues.")
+			v.reportStatus("Cleared all bot execution queues.")
 			v.Refresh()
 		}
 	})
@@ -3126,6 +4426,29 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 	varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, "string"))
 	varValEntry := NewScrollPassEntry()
 	varValEntry.SetPlaceHolder("default value")
+	var varValToggleBtn *widget.Button
+	varValToggleBtn = widget.NewButtonWithIcon("", theme.VisibilityIcon(), func() {
+		varValEntry.Password = !varValEntry.Password
+		if varValEntry.Password {
+			varValToggleBtn.SetIcon(theme.VisibilityIcon())
+		} else {
+			varValToggleBtn.SetIcon(theme.VisibilityOffIcon())
+		}
+		varValEntry.Refresh()
+	})
+	varValToggleBtn.Importance = widget.LowImportance
+	varValToggleBtn.Hide()
+	varSensitiveChk := widget.NewCheck("Sensitive (mask value in UI & test traces)", func(checked bool) {
+		varValEntry.Password = checked
+		if checked {
+			varValToggleBtn.SetIcon(theme.VisibilityIcon())
+			varValToggleBtn.Show()
+		} else {
+			varValToggleBtn.Hide()
+		}
+		varValEntry.Refresh()
+	})
+	varValField := container.NewBorder(nil, nil, nil, varValToggleBtn, varValEntry)
 	varKindSelect.OnChanged = func(sel string) {
 		if botOptionKey(botVarKindOptions, sel) == "list" {
 			varValEntry.SetPlaceHolder("comma-separated items (e.g. GZClayground, FriendTwo) or blank")
@@ -3155,6 +4478,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 				Scope:        scope,
 				Kind:         kindKey,
 				DefaultValue: defVal,
+				Sensitive:    varSensitiveChk.Checked,
 			}
 			replaced := false
 			for i := range b.Variables {
@@ -3177,11 +4501,12 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		}
 		varKeyEntry.SetText("")
 		varValEntry.SetText("")
+		varSensitiveChk.SetChecked(false)
 		if declareDrawer != nil {
 			declareDrawer.Hide()
 		}
 		v.Refresh()
-		v.reportStatus(fmt.Sprintf("✓ Declared %s variable %q.", scope, name))
+		v.reportStatus(fmt.Sprintf("Declared %s variable %q.", scope, name))
 	})
 	setVarBtn.Importance = widget.HighImportance
 	resetSessVarsBtn := widget.NewButtonWithIcon("Reset Session Vars", theme.ViewRefreshIcon(), func() {
@@ -3193,7 +4518,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 				if v.session != nil && v.session.BotEngine() != nil {
 					v.session.BotEngine().ResetSessionVars()
 					v.Refresh()
-					v.reportStatus("✓ Session variables reset to declared defaults.")
+					v.reportStatus("Session variables reset to declared defaults.")
 				}
 			},
 		)
@@ -3202,16 +4527,19 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 
 	declareDrawer = container.NewVBox(
 		NewSubsectionHeader("Declare New Variable"),
-		NewSubgroupBox(container.NewBorder(
-			nil, nil, nil,
-			newPaddingBox(10, 0, 0, 0, newBotFieldColumn("", setVarBtn)),
-			container.NewGridWithColumns(
-				4,
-				newBotFieldColumn("SCOPE", varScopeSelect),
-				newBotFieldColumn("VARIABLE NAME", varKeyEntry),
-				newBotFieldColumn("TYPE", varKindSelect),
-				newBotFieldColumn("DEFAULT VALUE", varValEntry),
+		NewSubgroupBox(container.NewVBox(
+			container.NewBorder(
+				nil, nil, nil,
+				newPaddingBox(10, 0, 0, 0, newBotFieldColumn("", setVarBtn)),
+				container.NewGridWithColumns(
+					4,
+					newBotFieldColumn("SCOPE", varScopeSelect),
+					newBotFieldColumn("VARIABLE NAME", varKeyEntry),
+					newBotFieldColumn("TYPE", varKindSelect),
+					newBotFieldColumn("DEFAULT VALUE", varValField),
+				),
 			),
+			varSensitiveChk,
 		)),
 	)
 	declareDrawer.Hide()
@@ -3298,6 +4626,10 @@ func (v *BotTabView) botStore() *bot.Store {
 func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 	uiRenderMu.Lock()
 	defer uiRenderMu.Unlock()
+	v.refreshQueuesAndVarsLocked(b)
+}
+
+func (v *BotTabView) refreshQueuesAndVarsLocked(b config.BotAutomationConfig) {
 
 	if v.queuesBox != nil {
 		statsByID := make(map[string]bot.QueueStat)
@@ -3343,9 +4675,18 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 			var trailing fyne.CanvasObject
 			if !isBuiltIn {
 				delBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-					_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-						if idx < len(cfg.Queues) {
-							cfg.Queues = slices.Delete(cfg.Queues, idx, idx+1)
+					msg := fmt.Sprintf("Delete execution queue %q?\n\nActions assigned to this queue will fall back to the default queue.", q.Name)
+					v.confirmDestructiveAction("Delete Queue", msg, "Delete", func() {
+						deleted := false
+						_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+							delIdx := findItemIndexByID(cfg.Queues, q.ID, idx, func(it config.BotQueueDef) string { return it.ID })
+							if delIdx >= 0 {
+								cfg.Queues = slices.Delete(cfg.Queues, delIdx, delIdx+1)
+								deleted = true
+							}
+						})
+						if deleted {
+							v.reportStatus(fmt.Sprintf("Deleted queue %q.", q.Name))
 						}
 					})
 				})
@@ -3372,7 +4713,6 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 
 	st := v.botStore()
 	if v.varsBox != nil {
-		var declaredCards []fyne.CanvasObject
 		var rows []fyne.CanvasObject
 		declaredGlobal := make(map[string]struct{})
 		declaredSession := make(map[string]struct{})
@@ -3394,142 +4734,29 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 			if name == "" {
 				continue
 			}
-			isSession := strings.EqualFold(dv.Scope, "session")
-			tokenPrefix := "%global."
-			if isSession {
-				tokenPrefix = "%session."
+			if strings.EqualFold(dv.Scope, "session") {
 				declaredSession[strings.ToLower(name)] = struct{}{}
 			} else {
 				declaredGlobal[strings.ToLower(name)] = struct{}{}
 			}
-			effKind, liveVal := effectiveDeclaredVarKind(dv, st)
-			kindLbl := botOptionLabel(botVarKindOptions, effKind)
-			scopeText, scopeTone := "Global", badgeSky
-			if isSession {
-				scopeText, scopeTone = "Session", badgeAmber
-			}
-			varToken := canvas.NewText(fmt.Sprintf("%s%s%%", tokenPrefix, name), colorChromeWhite)
-			varToken.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
-			varToken.TextSize = 13
-			tokenPillBg := canvas.NewRectangle(colorInputWell)
-			tokenPillBg.CornerRadius = 6
-			tokenPillBg.StrokeColor = colorRowBorder
-			tokenPillBg.StrokeWidth = 1
-			tokenPill := container.NewStack(tokenPillBg, newPaddingBox(6, 2, 6, 2, varToken))
-
-			currDisplay := formatBotVarCardValue(effKind, liveVal)
-			defDisplay := formatBotVarCardValue(effKind, dv.DefaultValue)
-			varInfoLbl := widget.NewLabel(fmt.Sprintf("%s  •  Current: %s  •  Default: %s", kindLbl, currDisplay, defDisplay))
-			varInfoLbl.Wrapping = fyne.TextWrapWord
-			varInfoRow := container.NewThemeOverride(varInfoLbl, &subtleTextTheme{})
-
-			varName := name
-			varScope := dv.Scope
-			token := fmt.Sprintf("%s%s%%", tokenPrefix, name)
-			scopeLabel := scopeText
-			currPreview := truncateConfirmPreview(currDisplay, 120)
-			defPreview := truncateConfirmPreview(defDisplay, 120)
-			resetBtn := widget.NewButton("Reset", func() {
-				v.confirmDestructiveAction(
-					fmt.Sprintf("Reset %s Variable", scopeLabel),
-					fmt.Sprintf("Reset %s back to its default value?\n\nCurrent: %s\nDefault: %s", token, currPreview, defPreview),
-					"Reset",
-					func() {
-						if v.session != nil && v.session.BotEngine() != nil {
-							_ = v.session.BotEngine().ResetDeclaredVar(varScope, varName)
-							v.Refresh()
-							v.reportStatus(fmt.Sprintf("✓ Reset %s to default.", token))
-						}
-					},
-				)
-			})
-			if liveVal == dv.DefaultValue {
-				resetBtn.Disable()
-			}
-			rmBtn := widget.NewButtonWithIcon("", resIconTrashMuted, func() {
-				v.confirmDestructiveAction(
-					fmt.Sprintf("Delete %s Variable", scopeLabel),
-					fmt.Sprintf("Permanently delete %s and its stored value?\n\nCurrent: %s\n\nActions referencing this token will evaluate to empty.", token, currPreview),
-					"Delete",
-					func() {
-						_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-							cfg.Variables = slices.DeleteFunc(cfg.Variables, func(item config.BotVariableDef) bool {
-								return strings.EqualFold(item.Scope, varScope) && strings.EqualFold(item.Name, varName)
-							})
-						})
-						if st != nil {
-							_ = st.DeleteGlobalVar(varName, isSession)
-						}
-						v.Refresh()
-						v.reportStatus(fmt.Sprintf("✓ Deleted %s variable %q.", strings.ToLower(scopeLabel), varName))
-					},
-				)
-			})
-			rmBtn.Importance = widget.LowImportance
-			top := container.NewHBox(NewBadgePill(scopeText, scopeTone), container.NewCenter(tokenPill), layout.NewSpacer(), resetBtn, newPaddingBox(8, 0, 0, 0, rmBtn))
-			declaredCards = append(declaredCards, newPaddingBox(3, 2, 3, 2, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, varInfoRow)))))
-		}
-		if len(declaredCards) > 0 {
-			rows = append(rows, container.NewGridWithColumns(2, declaredCards...))
+			rows = append(rows, v.buildDeclaredVarCard(b, dv, st))
 		}
 
 		if st != nil {
 			for _, ephem := range []bool{false, true} {
-				scopeLbl := botOptionLabel(botVarScopeOptions, "global_persistent")
 				seenMap := declaredGlobal
 				if ephem {
-					scopeLbl = botOptionLabel(botVarScopeOptions, "session")
 					seenMap = declaredSession
 				}
 				for _, ve := range st.ListGlobalVars(ephem) {
 					if _, declared := seenMap[strings.ToLower(ve.Key)]; declared {
 						continue
 					}
-					key := ve.Key
-					isE := ephem
-					runtimeScopeLabel := scopeLbl
-					runtimePreview := truncateConfirmPreview(formatBotVarCardValue(ve.Kind, ve.Value), 120)
-					rm := widget.NewButton("", func() {
-						v.confirmDestructiveAction(
-							"Delete Runtime Variable",
-							fmt.Sprintf("Permanently delete runtime %s variable %q?\n\nCurrent: %s", runtimeScopeLabel, key, runtimePreview),
-							"Delete",
-							func() {
-								_ = st.DeleteGlobalVar(key, isE)
-								v.Refresh()
-								v.reportStatus(fmt.Sprintf("✓ Deleted runtime variable %q.", key))
-							},
-						)
-					})
-					rm.SetIcon(theme.DeleteIcon())
-					rows = append(rows, container.NewHBox(
-						widget.NewLabel(fmt.Sprintf("[%s • Runtime] %s (%s) = %q", scopeLbl, ve.Key, botOptionLabel(botVarKindOptions, ve.Kind), ve.Value)),
-						layout.NewSpacer(),
-						rm,
-					))
+					rows = append(rows, v.buildRuntimeVarCard(ve, ephem, st))
 				}
 			}
 			for _, uv := range st.ListUserVars("", "") {
-				plat, uid, key := uv.Platform, uv.UserID, uv.Key
-				userValPreview := truncateConfirmPreview(formatBotVarCardValue(uv.Kind, uv.Value), 120)
-				rm := widget.NewButton("", func() {
-					v.confirmDestructiveAction(
-						"Delete User Variable",
-						fmt.Sprintf("Permanently delete user variable %q for %s/%s?\n\nCurrent: %s", key, plat, uid, userValPreview),
-						"Delete",
-						func() {
-							_ = st.DeleteUserVar(plat, uid, key)
-							v.Refresh()
-							v.reportStatus(fmt.Sprintf("✓ Deleted user variable %q.", key))
-						},
-					)
-				})
-				rm.SetIcon(theme.DeleteIcon())
-				rows = append(rows, container.NewHBox(
-					widget.NewLabel(fmt.Sprintf("[user:%s/%s] %s (%s) = %q", uv.Platform, uv.UserID, uv.Key, uv.Kind, uv.Value)),
-					layout.NewSpacer(),
-					rm,
-				))
+				rows = append(rows, v.buildUserVarCard(uv, st))
 			}
 		}
 
@@ -3562,7 +4789,7 @@ func (v *BotTabView) refreshQueuesAndVars(b config.BotAutomationConfig) {
 				}
 			}
 			if len(rows) == 0 {
-				rows = append(rows, NewRowCard(container.NewThemeOverride(widget.NewLabel("No group members stored yet."), &mutedTextTheme{})))
+				rows = append(rows, NewRowCard(container.NewThemeOverride(widget.NewLabel("No group members stored yet."), sharedMutedTextTheme)))
 			}
 			v.groupsBox.Objects = rows
 		}
@@ -3598,7 +4825,7 @@ func (v *BotTabView) openQueueDialog(idx int) {
 		),
 		blockChk,
 	)
-	dialog.ShowCustomConfirm("Execution Queue", "Save", "Cancel", form, func(ok bool) {
+	showCompactBotConfirm("Execution Queue", "Save", "Cancel", form, func(ok bool) {
 		if !ok {
 			return
 		}
@@ -3616,7 +4843,7 @@ func (v *BotTabView) openQueueDialog(idx int) {
 				b.Queues = append(b.Queues, cur)
 			}
 		})
-	}, v.window)
+	}, v.window, 480, 340)
 }
 
 // --- Sub-tab 5: OBS Studio WebSocket v5 ---
@@ -3673,7 +4900,7 @@ func (v *BotTabView) buildOBSTab() fyne.CanvasObject {
 			_, _ = client.ListTransitions(ctx, true)
 			fyne.Do(func() {
 				v.refreshOBSInventorySummary()
-				v.reportStatus("✓ Refreshed OBS scenes, inputs, and transitions.")
+				v.reportStatus("Refreshed OBS scenes, inputs, and transitions.")
 			})
 		}()
 	})
@@ -3693,7 +4920,7 @@ func (v *BotTabView) buildOBSTab() fyne.CanvasObject {
 		container.NewVBox(
 			NewAccentRowCard(container.NewVBox(
 				newStatusIndicatorRow(v.obsStatusDot, v.obsStatusLbl),
-				container.NewThemeOverride(v.obsInventoryLbl, &subtleTextTheme{}),
+				container.NewThemeOverride(v.obsInventoryLbl, sharedSubtleTextTheme),
 			), badgeEmerald),
 			container.NewGridWithColumns(2, v.obsEnabledCheck, v.obsAutoReconnChk),
 			NewSubsectionHeader("Connection Credentials"),
@@ -3706,11 +4933,11 @@ func (v *BotTabView) buildOBSTab() fyne.CanvasObject {
 		"Sub-actions and state queries exposed via obs-websocket v5",
 		NewSubgroupBox(container.NewVBox(
 			NewCompactRowCard(container.NewBorder(nil, nil, NewBadgePill("Scenes & Transitions", badgeSky), nil,
-				container.NewThemeOverride(widget.NewLabel("Switch program scenes, trigger Studio Mode transitions, and read active scene state."), &subtleTextTheme{}))),
+				container.NewThemeOverride(widget.NewLabel("Switch program scenes, trigger Studio Mode transitions, and read active scene state."), sharedSubtleTextTheme))),
 			NewCompactRowCard(container.NewBorder(nil, nil, NewBadgePill("Sources & Filters", badgeEmerald), nil,
-				container.NewThemeOverride(widget.NewLabel("Show/hide sources, toggle filters, and zoom or reset scene item transforms smoothly."), &subtleTextTheme{}))),
+				container.NewThemeOverride(widget.NewLabel("Show/hide sources, toggle filters, and zoom or reset scene item transforms smoothly."), sharedSubtleTextTheme))),
 			NewCompactRowCard(container.NewBorder(nil, nil, NewBadgePill("Audio & Recording", badgeSlate), nil,
-				container.NewThemeOverride(widget.NewLabel("Mute/unmute OBS audio inputs, save replay buffers, and manage stream/record state."), &subtleTextTheme{}))),
+				container.NewThemeOverride(widget.NewLabel("Mute/unmute OBS audio inputs, save replay buffers, and manage stream/record state."), sharedSubtleTextTheme))),
 		)),
 	)
 
@@ -3723,6 +4950,7 @@ func buildActionTestRunArgs(act *config.BotActionDef) map[string]string {
 		"platform":    "twitch",
 		"user":        "tester",
 		"displayName": "tester",
+		"userId":      "test-user-1",
 		"message":     "test run",
 		"arg0":        "test",
 		"targetUser":  "test",
@@ -3750,31 +4978,6 @@ func buildActionTestRunArgs(act *config.BotActionDef) map[string]string {
 		args["displayName"] = args["user"]
 	}
 	return args
-}
-
-func (v *BotTabView) runSelectedActionTest() {
-	if v.selectedActionID == "" {
-		v.reportStatus("Select an action first.")
-		return
-	}
-	if v.session == nil || v.session.BotEngine() == nil {
-		v.reportStatus("Bot engine unavailable")
-		return
-	}
-	cfg := v.currentConfig().Bot
-	var selectedAction *config.BotActionDef
-	for i := range cfg.Actions {
-		if cfg.Actions[i].ID == v.selectedActionID {
-			selectedAction = &cfg.Actions[i]
-			break
-		}
-	}
-	args := buildActionTestRunArgs(selectedAction)
-	if err := v.session.BotEngine().RunActionByID(v.selectedActionID, args, false); err != nil {
-		v.reportStatus("Test Run failed: " + err.Error())
-		return
-	}
-	v.reportStatus("✓ Executed Test Run: " + v.actionName(cfg, v.selectedActionID))
 }
 
 func (v *BotTabView) syncOBSFieldsFromConfig(b config.BotAutomationConfig) {
@@ -3861,7 +5064,7 @@ func (v *BotTabView) saveAndConnectOBS() {
 			if err != nil {
 				v.reportStatus("OBS connection failed: " + err.Error())
 			} else {
-				v.reportStatus("✓ Connected to OBS WebSocket.")
+				v.reportStatus("Connected to OBS WebSocket.")
 			}
 			v.Refresh()
 		})
@@ -3893,7 +5096,7 @@ func (v *BotTabView) testOBSConnection() {
 				v.reportStatus("OBS GetVersion failed: " + err.Error())
 			} else {
 				st := client.Status()
-				v.reportStatus(fmt.Sprintf("✓ OBS Studio %s responding at %s", st.OBSVersion, st.Address))
+				v.reportStatus(fmt.Sprintf("OBS Studio %s responding at %s", st.OBSVersion, st.Address))
 			}
 			v.Refresh()
 		})
@@ -4055,6 +5258,11 @@ type botSetVarEditor struct {
 	varKindSelect      *widget.Select
 	modeSelect         *widget.Select
 	valEntry           *widget.Entry
+	defaultValEntry    *widget.Entry
+	valRevealed        bool
+	defRevealed        bool
+	valToggleBtn       *widget.Button
+	defToggleBtn       *widget.Button
 	regexPatternEntry  *widget.Entry
 	regexOutputEntry   *widget.Entry
 	caseInsensitiveChk *widget.Check
@@ -4119,6 +5327,8 @@ func newBotSetVarEditor(
 		}
 		curScope := botOptionKey(botVarScopeOptions, ed.scopeSelect.Selected)
 		curMode := botOptionKey(botSetVarModeOptions, ed.modeSelect.Selected)
+		ed.valRevealed = false
+		ed.defRevealed = false
 		ed.syncModesForKind(ed.selectedVarKind(curScope), curMode)
 		ed.rebuild()
 	})
@@ -4136,6 +5346,32 @@ func newBotSetVarEditor(
 	ed.valEntry = widget.NewEntry()
 	ed.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
 	ed.valEntry.SetText(cur.Value)
+	ed.valToggleBtn = widget.NewButtonWithIcon("", theme.VisibilityIcon(), func() {
+		ed.valRevealed = !ed.valRevealed
+		if ed.valRevealed {
+			ed.valToggleBtn.SetIcon(theme.VisibilityOffIcon())
+		} else {
+			ed.valToggleBtn.SetIcon(theme.VisibilityIcon())
+		}
+		ed.valEntry.Password = !ed.valRevealed
+		ed.valEntry.Refresh()
+	})
+	ed.valToggleBtn.Importance = widget.LowImportance
+
+	ed.defaultValEntry = widget.NewEntry()
+	ed.defaultValEntry.SetPlaceHolder("Optional fallback when value is empty")
+	ed.defaultValEntry.SetText(cur.DefaultValue)
+	ed.defToggleBtn = widget.NewButtonWithIcon("", theme.VisibilityIcon(), func() {
+		ed.defRevealed = !ed.defRevealed
+		if ed.defRevealed {
+			ed.defToggleBtn.SetIcon(theme.VisibilityOffIcon())
+		} else {
+			ed.defToggleBtn.SetIcon(theme.VisibilityIcon())
+		}
+		ed.defaultValEntry.Password = !ed.defRevealed
+		ed.defaultValEntry.Refresh()
+	})
+	ed.defToggleBtn.Importance = widget.LowImportance
 
 	ed.regexPatternEntry = widget.NewEntry()
 	ed.regexPatternEntry.SetPlaceHolder("e.g. ^@?([A-Za-z0-9_]+)$")
@@ -4173,6 +5409,8 @@ func newBotSetVarEditor(
 			}
 		}
 		curMode := botOptionKey(botSetVarModeOptions, ed.modeSelect.Selected)
+		ed.valRevealed = false
+		ed.defRevealed = false
 		ed.syncScopeKey(nextScope, pref, curMode)
 		ed.rebuild()
 	}
@@ -4300,11 +5538,104 @@ func (e *botSetVarEditor) syncScopeKey(scopeKey, preferredKey, preferredMode str
 	}
 }
 
+func isBotSubActionVarSensitive(b config.BotAutomationConfig, selectedActionID string, sa config.BotSubActionDef) bool {
+	if !strings.EqualFold(strings.TrimSpace(sa.Kind), "set_var") && !strings.EqualFold(strings.TrimSpace(sa.Kind), "inc_var") {
+		return false
+	}
+	scope := canonicalBotVarScope(sa.Scope)
+	key := strings.TrimSpace(sa.Key)
+	if key == "" {
+		return false
+	}
+	switch scope {
+	case "action":
+		for _, a := range b.Actions {
+			if selectedActionID != "" && a.ID == selectedActionID {
+				return a.IsActionVariableSensitive(key)
+			}
+		}
+		if sa.ID != "" {
+			for _, a := range b.Actions {
+				if subActionsContainID(a.SubActions, sa.ID) && a.IsActionVariableSensitive(key) {
+					return true
+				}
+			}
+		}
+		return false
+	case "global_persistent", "session":
+		return b.IsVariableSensitive(scope, key)
+	default:
+		return false
+	}
+}
+
+func subActionsContainID(steps []config.BotSubActionDef, id string) bool {
+	for _, s := range steps {
+		if s.ID == id {
+			return true
+		}
+		if subActionsContainID(s.ThenSubActions, id) ||
+			subActionsContainID(s.ElseSubActions, id) ||
+			subActionsContainID(s.SubActions, id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *botSetVarEditor) isSelectedVarSensitive(scope string) bool {
+	switch scope {
+	case "arg", "user_persistent":
+		return false
+	case "action":
+		if e.curAction == nil {
+			return false
+		}
+		selKey := strings.TrimSpace(e.varOptionToKey[e.varKeySelect.Selected])
+		return e.curAction.IsActionVariableSensitive(selKey)
+	default:
+		selKey := strings.TrimSpace(e.varOptionToKey[e.varKeySelect.Selected])
+		return e.cfg.IsVariableSensitive(scope, selKey)
+	}
+}
+
+func (e *botSetVarEditor) syncSensitiveMasking(sensitive bool) {
+	if !sensitive {
+		e.valEntry.Password = false
+		e.defaultValEntry.Password = false
+		e.valEntry.Refresh()
+		e.defaultValEntry.Refresh()
+		return
+	}
+	e.valEntry.Password = !e.valRevealed
+	if e.valRevealed {
+		e.valToggleBtn.SetIcon(theme.VisibilityOffIcon())
+	} else {
+		e.valToggleBtn.SetIcon(theme.VisibilityIcon())
+	}
+	e.defaultValEntry.Password = !e.defRevealed
+	if e.defRevealed {
+		e.defToggleBtn.SetIcon(theme.VisibilityOffIcon())
+	} else {
+		e.defToggleBtn.SetIcon(theme.VisibilityIcon())
+	}
+	e.valEntry.Refresh()
+	e.defaultValEntry.Refresh()
+}
+
 func (e *botSetVarEditor) rebuild() {
 	scope := botOptionKey(botVarScopeOptions, e.scopeSelect.Selected)
 	kind := e.selectedVarKind(scope)
 	allowedModes := setVarModesForKind(kind)
 	mode := botOptionKey(allowedModes, e.modeSelect.Selected)
+	sensitive := e.isSelectedVarSensitive(scope)
+	e.syncSensitiveMasking(sensitive)
+	wrapSensitive := func(field fyne.CanvasObject, btn *widget.Button) fyne.CanvasObject {
+		if !sensitive {
+			return field
+		}
+		return container.NewBorder(nil, nil, nil, newPaddingBox(4, 0, 0, 0, btn), field)
+	}
 	keyLabel := "Variable"
 	if scope == "arg" {
 		keyLabel = "Argument"
@@ -4361,7 +5692,8 @@ func (e *botSetVarEditor) rebuild() {
 			e.valEntry.SetPlaceHolder("Value or %token% (e.g. %arg0%)")
 		}
 		items = append(items,
-			widget.NewFormItem("Value", withBotVarHelpVars(e.win, "Variable Value", e.valEntry, e.botVars, e.onStatus)),
+			widget.NewFormItem("Value", wrapSensitive(withBotVarHelpVars(e.win, "Variable Value", e.valEntry, e.botVars, e.onStatus), e.valToggleBtn)),
+			widget.NewFormItem("Default Value", wrapSensitive(withBotVarHelpVars(e.win, "Default Value", e.defaultValEntry, e.botVars, e.onStatus), e.defToggleBtn)),
 		)
 	}
 
@@ -4387,6 +5719,7 @@ func (e *botSetVarEditor) ApplyTo(dst *config.BotSubActionDef) {
 	switch mode {
 	case "regex_extract", "regex_replace":
 		dst.Value = e.valEntry.Text
+		dst.DefaultValue = ""
 		dst.ValueMode = mode
 		dst.RegexPattern = strings.TrimSpace(e.regexPatternEntry.Text)
 		dst.RegexOutput = e.regexOutputEntry.Text
@@ -4394,6 +5727,7 @@ func (e *botSetVarEditor) ApplyTo(dst *config.BotSubActionDef) {
 		dst.CaseInsensitive = &ci
 	case "list_add_unique", "list_remove":
 		dst.Value = e.valEntry.Text
+		dst.DefaultValue = ""
 		dst.ValueMode = mode
 		dst.RegexPattern = ""
 		dst.RegexOutput = ""
@@ -4401,18 +5735,21 @@ func (e *botSetVarEditor) ApplyTo(dst *config.BotSubActionDef) {
 		dst.CaseInsensitive = &ci
 	case "list_append":
 		dst.Value = e.valEntry.Text
+		dst.DefaultValue = ""
 		dst.ValueMode = mode
 		dst.RegexPattern = ""
 		dst.RegexOutput = ""
 		dst.CaseInsensitive = nil
 	case "list_clear":
 		dst.Value = ""
+		dst.DefaultValue = ""
 		dst.ValueMode = mode
 		dst.RegexPattern = ""
 		dst.RegexOutput = ""
 		dst.CaseInsensitive = nil
 	default:
 		dst.Value = e.valEntry.Text
+		dst.DefaultValue = e.defaultValEntry.Text
 		dst.ValueMode = ""
 		dst.RegexPattern = ""
 		dst.RegexOutput = ""
@@ -4592,6 +5929,18 @@ func newBotForEachEditor(
 	} else if len(targetActLabels) > 0 {
 		ed.targetActSelect.SetSelected(targetActLabels[0])
 	}
+	targetActTrigger := newSearchableSelectTrigger(ed.targetActSelect, "Select target action...", func() {
+		openSearchablePickerDialog(
+			win,
+			"Pick Target Action",
+			"Search Bot actions...",
+			botActionLabelsToPickerItems(targetActLabels, targetMap),
+			targetMap[ed.targetActSelect.Selected],
+			func(it botPickerItem) {
+				ed.targetActSelect.SetSelected(it.Label)
+			},
+		)
+	})
 
 	ed.itemVarEntry = widget.NewSelectEntry([]string{"item", "arg0", "targetUser"})
 	ed.itemVarEntry.SetPlaceHolder("item")
@@ -4615,7 +5964,7 @@ func newBotForEachEditor(
 	form := widget.NewForm(
 		widget.NewFormItem("List Source", listSourceRow),
 		widget.NewFormItem("", ed.listHintLbl),
-		widget.NewFormItem("Target Action", ed.targetActSelect),
+		widget.NewFormItem("Target Action", targetActTrigger),
 		widget.NewFormItem("Item Argument", ed.itemVarEntry),
 		widget.NewFormItem("Delay Between Items (ms)", ed.delayEntry),
 		widget.NewFormItem("On Break / Error", ed.stopOnBreakChk),
@@ -4639,6 +5988,90 @@ func (e *botForEachEditor) ApplyTo(dst *config.BotSubActionDef) {
 		itemVar = "item"
 	}
 	dst.ItemVar = itemVar
+	delayMs, _ := strconv.Atoi(strings.TrimSpace(e.delayEntry.Text))
+	dst.DelayMs = max(0, delayMs)
+	dst.StopOnBreak = e.stopOnBreakChk.Checked
+}
+
+type botRepeatEditor struct {
+	targetMap       map[string]string
+	countEntry      *widget.Entry
+	targetActSelect *widget.Select
+	delayEntry      *widget.Entry
+	stopOnBreakChk  *widget.Check
+	root            *fyne.Container
+}
+
+func newBotRepeatEditor(
+	win fyne.Window,
+	cur config.BotSubActionDef,
+	targetActLabels []string,
+	targetMap, targetRevMap map[string]string,
+	numericVars []TemplateVar,
+	onStatus func(string),
+) *botRepeatEditor {
+	ed := &botRepeatEditor{
+		targetMap: targetMap,
+	}
+	ed.countEntry = widget.NewEntry()
+	ed.countEntry.SetPlaceHolder("3 or %var%")
+	countText := strings.TrimSpace(cur.RepeatCount)
+	if countText == "" && strings.TrimSpace(cur.ID) == "" {
+		countText = "3"
+	}
+	ed.countEntry.SetText(countText)
+	countRow := withBotVarHelpVars(win, "Repeat Count", ed.countEntry, numericVars, onStatus)
+
+	ed.targetActSelect = widget.NewSelect(targetActLabels, nil)
+	if lbl, ok := targetRevMap[cur.TargetActionID]; ok {
+		ed.targetActSelect.SetSelected(lbl)
+	} else if len(targetActLabels) > 0 {
+		ed.targetActSelect.SetSelected(targetActLabels[0])
+	}
+	targetActTrigger := newSearchableSelectTrigger(ed.targetActSelect, "Select target action...", func() {
+		openSearchablePickerDialog(
+			win,
+			"Pick Target Action",
+			"Search Bot actions...",
+			botActionLabelsToPickerItems(targetActLabels, targetMap),
+			targetMap[ed.targetActSelect.Selected],
+			func(it botPickerItem) {
+				ed.targetActSelect.SetSelected(it.Label)
+			},
+		)
+	})
+
+	ed.delayEntry = widget.NewEntry()
+	ed.delayEntry.SetPlaceHolder("0")
+	ed.delayEntry.SetText(strconv.Itoa(max(0, cur.DelayMs)))
+
+	ed.stopOnBreakChk = widget.NewCheck("Stop loop if target action stops (Break / Error)", nil)
+	ed.stopOnBreakChk.SetChecked(cur.StopOnBreak)
+
+	hintLbl := widget.NewLabel("Runs the target action N times in order (literal number or %variable%). Each iteration sets %loopIndex% (0-based), %loopIteration% (1-based), and %loopCount%. Unchecked Break/Error skips only the current iteration; capped at 250 runs.")
+	hintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	hintLbl.Wrapping = fyne.TextWrapWord
+
+	form := widget.NewForm(
+		widget.NewFormItem("Repeat Count", countRow),
+		widget.NewFormItem("Target Action", targetActTrigger),
+		widget.NewFormItem("Delay Between Runs (ms)", ed.delayEntry),
+		widget.NewFormItem("On Break / Error", ed.stopOnBreakChk),
+	)
+	ed.root = container.NewVBox(form, hintLbl)
+	return ed
+}
+
+func (e *botRepeatEditor) CanvasObject() fyne.CanvasObject {
+	return e.root
+}
+
+func (e *botRepeatEditor) ApplyTo(dst *config.BotSubActionDef) {
+	if dst == nil {
+		return
+	}
+	dst.RepeatCount = strings.TrimSpace(e.countEntry.Text)
+	dst.TargetActionID = e.targetMap[e.targetActSelect.Selected]
 	delayMs, _ := strconv.Atoi(strings.TrimSpace(e.delayEntry.Text))
 	dst.DelayMs = max(0, delayMs)
 	dst.StopOnBreak = e.stopOnBreakChk.Checked

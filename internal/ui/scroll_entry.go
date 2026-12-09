@@ -7,7 +7,6 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
@@ -414,27 +413,4 @@ func (l *resizeNotifyLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 // newResizeNotifyContainer wraps child so viewport resize/layout invokes onLayout after child sizing.
 func newResizeNotifyContainer(child fyne.CanvasObject, onLayout func()) *fyne.Container {
 	return container.New(&resizeNotifyLayout{onLayout: onLayout}, child)
-}
-
-type notifyVBoxLayout struct {
-	inner    fyne.Layout
-	onLayout func()
-}
-
-func (l *notifyVBoxLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
-	l.inner.Layout(objects, size)
-	if l.onLayout != nil {
-		l.onLayout()
-	}
-}
-
-func (l *notifyVBoxLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
-	return l.inner.MinSize(objects)
-}
-
-func newNotifyVBoxContainer(onLayout func()) *fyne.Container {
-	return container.New(&notifyVBoxLayout{
-		inner:    layout.NewVBoxLayout(),
-		onLayout: onLayout,
-	})
 }

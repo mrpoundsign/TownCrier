@@ -16,38 +16,53 @@ import (
 // ChatOverlaySnapshot holds the resolved LiveLogPreset metadata, initial matching entries,
 // and aggregated summary metrics for the OBS Chat Overlay Browser Source.
 type ChatOverlaySnapshot struct {
-	SessionID   int64                 `json:"session_id"`
-	FadeSeconds int                   `json:"fade_seconds"`
-	Preset      config.LiveLogPreset  `json:"preset"`
-	ShowSummary bool                  `json:"show_summary"`
-	Scale       int                   `json:"scale"`
-	CustomCSS   string                `json:"custom_css,omitempty"`
-	Entries     []eventlog.Entry      `json:"entries"`
-	Summary     eventlog.QuerySummary `json:"summary"`
+	SessionID              int64                 `json:"session_id"`
+	FadeSeconds            int                   `json:"fade_seconds"`
+	Preset                 config.LiveLogPreset  `json:"preset"`
+	ShowSummary            bool                  `json:"show_summary"`
+	SummaryPosition        string                `json:"summary_position"`
+	ScrollDirection        string                `json:"scroll_direction"`
+	GroupMessages          bool                  `json:"group_messages"`
+	ShowTikTokLikesCounter bool                  `json:"show_tiktok_likes_counter"`
+	ShowTikTokLikesFeed    bool                  `json:"show_tiktok_likes_feed"`
+	TikTokLikesTotal       int                   `json:"tiktok_likes_total"`
+	TikTokLikesChannel     string                `json:"tiktok_likes_channel,omitempty"`
+	ShowUserAvatars        bool                  `json:"show_user_avatars"`
+	Scale                  int                   `json:"scale"`
+	CustomCSS              string                `json:"custom_css,omitempty"`
+	Entries                []eventlog.Entry      `json:"entries"`
+	Summary                eventlog.QuerySummary `json:"summary"`
 }
 
 // OverlayStyleConfig holds the persisted visual style and custom CSS for OBS Browser Source overlays.
 type OverlayStyleConfig struct {
-	TTSEnabled         bool                       `json:"tts_enabled"`
-	ChatEnabled        bool                       `json:"chat_enabled"`
-	SubtitlesEnabled   bool                       `json:"subtitles_enabled"`
-	TargetLanguages    []string                   `json:"target_languages,omitempty"`
-	TTSPosition        string                     `json:"tts_position"`
-	CustomCSS          string                     `json:"custom_css"`
-	StyleJSON          string                     `json:"style_json,omitempty"`
+	OverlayMode          string                     `json:"overlay_mode,omitempty"`
+	TTSEnabled           bool                       `json:"tts_enabled"`
+	ChatEnabled          bool                       `json:"chat_enabled"`
+	SubtitlesEnabled     bool                       `json:"subtitles_enabled"`
+	TargetLanguages      []string                   `json:"target_languages,omitempty"`
+	TTSPosition          string                     `json:"tts_position"`
+	ChatSummaryPosition  string                     `json:"chat_summary_position,omitempty"`
+	ChatScrollDirection  string                     `json:"chat_scroll_direction,omitempty"`
+	ChatGroupMessages    bool                       `json:"chat_group_messages,omitempty"`
+	CustomCSS            string                     `json:"custom_css"`
+	TTSCustomCSS         string                     `json:"tts_custom_css,omitempty"`
+	ChatCustomCSS        string                     `json:"chat_custom_css,omitempty"`
+	StyleJSON            string                     `json:"style_json,omitempty"`
 	SubtitlesCustomCSS   string                     `json:"subtitles_custom_css,omitempty"`
 	SubtitlesStyleJSON   string                     `json:"subtitles_style_json,omitempty"`
 	SubtitlesPartialMode string                     `json:"subtitles_partial_mode,omitempty"`
+	SubtitlesMaxLines    int                        `json:"subtitles_max_lines,omitempty"`
 	OverlayRev           string                     `json:"overlay_rev,omitempty"`
 	UnifiedWidth         int                        `json:"unified_width,omitempty"`
-	UnifiedHeight      int                        `json:"unified_height,omitempty"`
-	UnifiedLayoutJSON  string                     `json:"unified_layout_json,omitempty"`
-	PluginWidgets      []PluginOverlayWidget      `json:"plugin_widgets,omitempty"`
-	HostTheme          map[string]string          `json:"host_theme,omitempty"`
-	Target             string                     `json:"target,omitempty"`
-	PluginUUID         string                     `json:"plugin_uuid,omitempty"`
-	WidgetID           string                     `json:"widget_id,omitempty"`
-	PluginStyle        *config.PluginOverlayStyle `json:"plugin_style,omitempty"`
+	UnifiedHeight        int                        `json:"unified_height,omitempty"`
+	UnifiedLayoutJSON    string                     `json:"unified_layout_json,omitempty"`
+	PluginWidgets        []PluginOverlayWidget      `json:"plugin_widgets,omitempty"`
+	HostTheme            map[string]string          `json:"host_theme,omitempty"`
+	Target               string                     `json:"target,omitempty"`
+	PluginUUID           string                     `json:"plugin_uuid,omitempty"`
+	WidgetID             string                     `json:"widget_id,omitempty"`
+	PluginStyle          *config.PluginOverlayStyle `json:"plugin_style,omitempty"`
 }
 
 // OverlayStyleProvider is an optional interface implemented by Controller (such as app.Session)
@@ -70,13 +85,20 @@ type PluginOverlayEvent struct {
 	Payload    json.RawMessage `json:"payload,omitempty"`
 }
 
+// TikTokLikesUpdate carries the live TikTok stream total like count for /api/overlay/stream subscribers.
+type TikTokLikesUpdate struct {
+	Channel string `json:"channel,omitempty"`
+	Total   int    `json:"total"`
+}
+
 // OverlayStreamEvent represents a real-time Server-Sent Event pushed to /api/overlay/stream subscribers.
 type OverlayStreamEvent struct {
-	Kind        string                   `json:"kind"` // "append", "outcome", "reload", "chat_reload", "plugin", or "plugin_style"
+	Kind        string                   `json:"kind"` // "append", "outcome", "reload", "chat_reload", "tiktok_likes", "plugin", or "plugin_style"
 	SessionID   int64                    `json:"session_id,omitempty"`
 	Entry       *eventlog.Entry          `json:"entry,omitempty"`
 	EventID     string                   `json:"event_id,omitempty"`
 	Update      *eventlog.OutcomeUpdate  `json:"update,omitempty"`
+	TikTokLikes *TikTokLikesUpdate       `json:"tiktok_likes,omitempty"`
 	Plugin      *PluginOverlayEvent      `json:"plugin,omitempty"`
 	PluginStyle *PluginOverlayStyleEvent `json:"plugin_style,omitempty"`
 }
@@ -88,9 +110,19 @@ type OverlayProvider interface {
 	SubscribeOverlayChat(presetID string, fn func(OverlayStreamEvent)) func()
 }
 
+// AvatarProvider is an optional interface implemented by Controller (such as app.Session)
+// to lazily resolve and cache user profile image URLs for platforms like Twitch and Kick.
+type AvatarProvider interface {
+	ResolveUserAvatarURL(ctx context.Context, platform, channel, username string) string
+}
+
 func (s *Server) handleOverlayTTS(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.OverlayMode() != "individual" {
+		http.Error(w, "Individual OBS Overlays are disabled in Unified mode", http.StatusNotFound)
 		return
 	}
 	if !s.isTTSOverlayEnabled() {
@@ -103,6 +135,10 @@ func (s *Server) handleOverlayTTS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleOverlayChat(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.OverlayMode() != "individual" {
+		http.Error(w, "Individual OBS Overlays are disabled in Unified mode", http.StatusNotFound)
 		return
 	}
 	if !s.isChatOverlayEnabled() {
@@ -136,6 +172,18 @@ func (s *Server) handleOverlayPreview(w http.ResponseWriter, r *http.Request) {
 	if !s.hasAnyOverlayEnabled() {
 		http.Error(w, "OBS Overlays are disabled in TownCrier Settings", http.StatusNotFound)
 		return
+	}
+	target := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("target")))
+	if target == "" || target == "unified" {
+		if s.OverlayMode() != "unified" {
+			http.Error(w, "Unified OBS Overlay Preview is disabled in Individual mode", http.StatusNotFound)
+			return
+		}
+	} else {
+		if s.OverlayMode() != "individual" {
+			http.Error(w, "Individual OBS Overlay Previews are disabled in Unified mode", http.StatusNotFound)
+			return
+		}
 	}
 	s.serveEmbeddedOverlayHTML(w, "preview.html")
 }
@@ -179,15 +227,25 @@ func (s *Server) populateOverlayStyleMeta(cfg *OverlayStyleConfig) {
 	if cfg == nil {
 		return
 	}
+	cfg.OverlayMode = s.OverlayMode()
 	cfg.TTSEnabled = s.isTTSOverlayEnabled()
 	cfg.ChatEnabled = s.isChatOverlayEnabled()
 	cfg.SubtitlesEnabled = s.IsSubtitlesOverlayEnabled()
 	if cfg.TTSPosition == "" {
 		cfg.TTSPosition = "bottom"
 	}
+	cfg.ChatSummaryPosition = config.NormalizeChatOverlaySummaryPosition(cfg.ChatSummaryPosition)
+	cfg.ChatScrollDirection = config.NormalizeChatOverlayScrollDirection(cfg.ChatScrollDirection)
 	cfg.UnifiedWidth, cfg.UnifiedHeight = config.NormalizeUnifiedOverlaySize(cfg.UnifiedWidth, cfg.UnifiedHeight)
+	globalStyle := ParseChatTTSOverlayStyle(cfg.StyleJSON)
+	cfg.TTSCustomCSS = globalStyle.GenerateTTSCSS()
+	cfg.ChatCustomCSS = globalStyle.GenerateChatCSS()
 	if subStyleProv, ok := s.ctrl.(SubtitlesStyleProvider); ok && subStyleProv != nil {
 		cfg.SubtitlesCustomCSS, cfg.SubtitlesStyleJSON = subStyleProv.GetSubtitlesOverlayStyle()
+	}
+	subStyle := ParseSubtitlesOverlayStyle(cfg.SubtitlesStyleJSON)
+	if subStyle.UseGlobalTheme || strings.TrimSpace(cfg.SubtitlesCustomCSS) == "" {
+		cfg.SubtitlesCustomCSS = subStyle.GenerateCSSWithTheme(globalStyle)
 	}
 	if subProv, ok := s.ctrl.(SubtitlesOverlayProvider); ok && subProv != nil {
 		snap := subProv.SnapshotOverlaySubtitles()
@@ -196,6 +254,9 @@ func (s *Server) populateOverlayStyleMeta(cfg *OverlayStyleConfig) {
 		}
 		if snap.PartialMode != "" {
 			cfg.SubtitlesPartialMode = snap.PartialMode
+		}
+		if snap.MaxLines != 0 {
+			cfg.SubtitlesMaxLines = snap.MaxLines
 		}
 	}
 	cfg.HostTheme = ResolveHostThemeVars(cfg.StyleJSON)
@@ -309,8 +370,16 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	presetID := strings.TrimSpace(r.URL.Query().Get("preset"))
+	// There is exactly one /overlay/chat stream: it always follows the Live Log
+	// preset assigned in Settings (ChatOverlayPresetID). URL preset overrides
+	// are intentionally unsupported so the overlay can never silently diverge
+	// from the configured view.
 	summaryParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("summary")))
+	summaryPosParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("summary_pos")))
+	scrollParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scroll")))
+	groupParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("group")))
+	likesParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("likes")))
+	likesFeedParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("likes_feed")))
 	limit := 25
 	if lStr := strings.TrimSpace(r.URL.Query().Get("limit")); lStr != "" {
 		if parsed, err := strconv.Atoi(lStr); err == nil && parsed > 0 && parsed <= 100 {
@@ -318,21 +387,47 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	applyLayoutOverrides := func(snap *ChatOverlaySnapshot) {
+		if snap == nil {
+			return
+		}
+		snap.SummaryPosition = config.NormalizeChatOverlaySummaryPosition(snap.SummaryPosition)
+		snap.ScrollDirection = config.NormalizeChatOverlayScrollDirection(snap.ScrollDirection)
+		switch summaryPosParam {
+		case config.SummaryPositionTop, config.SummaryPositionBottom:
+			snap.SummaryPosition = summaryPosParam
+		}
+		switch scrollParam {
+		case config.ScrollDirectionUp, config.ScrollDirectionDown:
+			snap.ScrollDirection = scrollParam
+		}
+		switch groupParam {
+		case "1", "true", "on", "yes":
+			snap.GroupMessages = true
+		case "0", "false", "off", "no":
+			snap.GroupMessages = false
+		}
+	}
+
 	prov, ok := s.ctrl.(OverlayProvider)
 	if !ok || prov == nil {
 		defPreset := config.DefaultLiveLogPresets()[0]
 		defPreset.ShowSummary = false
+		snap := &ChatOverlaySnapshot{
+			Preset:          defPreset,
+			ShowSummary:     false,
+			SummaryPosition: config.SummaryPositionBottom,
+			ScrollDirection: config.ScrollDirectionUp,
+			Scale:           100,
+			Entries:         []eventlog.Entry{},
+		}
+		applyLayoutOverrides(snap)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(&ChatOverlaySnapshot{
-			Preset:      defPreset,
-			ShowSummary: false,
-			Scale:       100,
-			Entries:     []eventlog.Entry{},
-		})
+		_ = json.NewEncoder(w).Encode(snap)
 		return
 	}
 
-	snap, err := prov.QueryOverlayChat(r.Context(), presetID, limit)
+	snap, err := prov.QueryOverlayChat(r.Context(), "", limit)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -345,6 +440,25 @@ func (s *Server) handleAPIOverlayChat(w http.ResponseWriter, r *http.Request) {
 		case "0", "false", "off", "no":
 			snap.ShowSummary = false
 			snap.Preset.ShowSummary = false
+		}
+		switch likesParam {
+		case "1", "true", "on", "yes":
+			snap.ShowTikTokLikesCounter = true
+		case "0", "false", "off", "no":
+			snap.ShowTikTokLikesCounter = false
+		}
+		switch likesFeedParam {
+		case "1", "true", "on", "yes":
+			snap.ShowTikTokLikesFeed = true
+		case "0", "false", "off", "no":
+			snap.ShowTikTokLikesFeed = false
+		}
+		applyLayoutOverrides(snap)
+		if styleProv, ok := s.ctrl.(OverlayStyleProvider); ok && styleProv != nil {
+			st := styleProv.GetOverlayStyle()
+			if strings.TrimSpace(st.StyleJSON) != "" {
+				snap.CustomCSS = ParseChatTTSOverlayStyle(st.StyleJSON).GenerateChatCSS()
+			}
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -373,7 +487,25 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	presetID := strings.TrimSpace(r.URL.Query().Get("preset"))
+	// Single-stream overlay: always the Settings-assigned preset (see handleAPIOverlayChat).
+	evCh := make(chan OverlayStreamEvent, 64)
+	subID := s.addOverlayStreamChan(evCh)
+	defer s.removeOverlayStreamChan(subID)
+
+	unsub := prov.SubscribeOverlayChat("", func(ev OverlayStreamEvent) {
+		select {
+		case evCh <- ev:
+		default:
+		}
+	})
+	defer unsub()
+
+	stopCh := s.stopChan()
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -384,23 +516,10 @@ func (s *Server) handleAPIOverlayStream(w http.ResponseWriter, r *http.Request) 
 	}
 	flusher.Flush()
 
-	evCh := make(chan OverlayStreamEvent, 64)
-	subID := s.addOverlayStreamChan(evCh)
-	defer s.removeOverlayStreamChan(subID)
-
-	unsub := prov.SubscribeOverlayChat(presetID, func(ev OverlayStreamEvent) {
-		select {
-		case evCh <- ev:
-		default:
-		}
-	})
-	defer unsub()
-
 	keepAlive := time.NewTicker(15 * time.Second)
 	defer keepAlive.Stop()
 
 	ctx := r.Context()
-	stopCh := s.stopChan()
 	for {
 		select {
 		case <-ctx.Done():
@@ -446,6 +565,17 @@ func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	evCh := make(chan OverlayStreamEvent, 64)
+	subID := s.addOverlayStreamChan(evCh)
+	defer s.removeOverlayStreamChan(subID)
+
+	stopCh := s.stopChan()
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -455,15 +585,10 @@ func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) 
 	}
 	flusher.Flush()
 
-	evCh := make(chan OverlayStreamEvent, 64)
-	subID := s.addOverlayStreamChan(evCh)
-	defer s.removeOverlayStreamChan(subID)
-
 	keepAlive := time.NewTicker(15 * time.Second)
 	defer keepAlive.Stop()
 
 	ctx := r.Context()
-	stopCh := s.stopChan()
 	for {
 		select {
 		case <-ctx.Done():
@@ -500,4 +625,43 @@ func (s *Server) handleAPIOverlayEvents(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
+}
+
+func (s *Server) handleAPIOverlayAvatar(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.hasAnyOverlayEnabled() {
+		http.Error(w, "OBS Overlays are disabled in TownCrier Settings", http.StatusNotFound)
+		return
+	}
+
+	platform := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("platform")))
+	username := strings.TrimSpace(r.URL.Query().Get("user"))
+	channel := strings.TrimSpace(r.URL.Query().Get("channel"))
+	if (platform != "twitch" && platform != "kick") || username == "" {
+		http.NotFound(w, r)
+		return
+	}
+
+	prov, ok := s.ctrl.(AvatarProvider)
+	if !ok || prov == nil {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		http.NotFound(w, r)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+
+	avatarURL := strings.TrimSpace(prov.ResolveUserAvatarURL(ctx, platform, channel, username))
+	if !strings.HasPrefix(avatarURL, "https://") && !strings.HasPrefix(avatarURL, "http://") {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		http.NotFound(w, r)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	http.Redirect(w, r, avatarURL, http.StatusFound)
 }

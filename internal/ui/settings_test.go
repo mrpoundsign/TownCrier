@@ -16,6 +16,7 @@ import (
 	"fyne.io/fyne/v2/test"
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
+	"github.com/mrpoundsign/TownCrier/internal/logging"
 	"github.com/mrpoundsign/TownCrier/internal/streamdeck"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
@@ -58,8 +59,8 @@ func TestSettingsViewBuild(t *testing.T) {
 	if view.subTabs == nil {
 		t.Fatal("expected subTabs to be initialized")
 	}
-	if len(view.subTabs.Items) != 7 {
-		t.Errorf("expected 7 default settings sub-tabs (General, Audio & Devices, Text-to-Speech, Rules & Safety, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 8 {
+		t.Errorf("expected 8 default settings sub-tabs (General, Audio & Devices, Text-to-Speech, Remote Processing, Rules & Safety, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
 	}
 	if view.logsView == nil {
 		t.Error("expected logsView to be initialized")
@@ -82,11 +83,21 @@ func TestUIScaleSettingAndEnv(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
 	_ = view.Build()
+
+	view.uiScaleSelect.SetSelected("85%")
+	if sess.Config().UIScale != "0.85" {
+		t.Errorf("expected UIScale '0.85', got %q", sess.Config().UIScale)
+	}
+	if got := os.Getenv("FYNE_SCALE"); got != "0.85" {
+		t.Errorf("expected FYNE_SCALE='0.85', got %q", got)
+	}
 
 	view.uiScaleSelect.SetSelected("125%")
 	if sess.Config().UIScale != "1.25" {
@@ -121,8 +132,10 @@ func TestSettingsViewAutoSave(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	var lastStatus string
 	view.SetStatusHandler(func(msg string) {
@@ -138,8 +151,8 @@ func TestSettingsViewAutoSave(t *testing.T) {
 	if sess.Config().GlobalChatRules.SpeakNames {
 		t.Error("expected SpeakNames to be updated to false in session")
 	}
-	if lastStatus != "✓ Settings saved." {
-		t.Errorf("expected '✓ Settings saved.', got %q", lastStatus)
+	if lastStatus != "Settings saved." {
+		t.Errorf("expected 'Settings saved.', got %q", lastStatus)
 	}
 }
 
@@ -251,7 +264,9 @@ func TestSettingsView_RollbackTTSConfig(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.modelDir = t.TempDir()
 	_ = view.Build()
@@ -263,7 +278,7 @@ func TestSettingsView_RollbackTTSConfig(t *testing.T) {
 	})
 
 	// Rollback to kokoro
-	view.rollbackTTSConfig([]string{tts.ModelKokoro}, tts.PresetFastLean, false, 4, 12, 0)
+	view.rollbackTTSConfig([]string{tts.ModelKokoro}, tts.PresetFastLean, false, tts.ComputeModeCPULowRAM, 4, 12, 0)
 
 	curCfg := sess.Config()
 	if len(curCfg.TTS.EnabledModels) != 1 || curCfg.TTS.EnabledModels[0] != tts.ModelKokoro {
@@ -281,7 +296,9 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
 		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil
@@ -300,8 +317,8 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 	if !view.enableTTSCheck.Checked {
 		t.Fatal("expected enableTTSCheck to be checked by default")
 	}
-	if len(view.subTabs.Items) != 7 {
-		t.Fatalf("expected 7 subtabs initially, got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 8 {
+		t.Fatalf("expected 8 subtabs initially, got %d", len(view.subTabs.Items))
 	}
 
 	// 1. SyncTTSState(false) removes Text-to-Speech and Rules & Safety subtabs, hides TTS cards,
@@ -313,14 +330,14 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 	if !view.audioCard.Visible() {
 		t.Error("expected shared audioCard (Audio & Devices -> Output) to stay visible when TTS is disabled")
 	}
-	if len(view.subTabs.Items) != 5 {
-		t.Fatalf("expected 5 subtabs when TTS is disabled (General, Audio & Devices, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 6 {
+		t.Fatalf("expected 6 subtabs when TTS is disabled (General, Audio & Devices, Remote Processing, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
 	}
 
 	// 2. SyncLoggingState(false) keeps Logs & Backups visible (for Backups & Recovery) while hiding Event Logs
 	view.SyncLoggingState(false)
-	if len(view.subTabs.Items) != 5 {
-		t.Fatalf("expected 5 subtabs when TTS is disabled and Logging is disabled (General, Audio & Devices, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 6 {
+		t.Fatalf("expected 6 subtabs when TTS is disabled and Logging is disabled (General, Audio & Devices, Remote Processing, OBS & Overlays, Logs & Backups, Plugins), got %d", len(view.subTabs.Items))
 	}
 	if view.logsEventPage.Visible() {
 		t.Error("expected logsEventPage to be hidden when Logging is disabled")
@@ -338,8 +355,8 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 	if !view.logsEventPage.Visible() {
 		t.Error("expected logsEventPage to be visible when Logging is re-enabled")
 	}
-	if len(view.subTabs.Items) != 7 {
-		t.Fatalf("expected 7 subtabs when both are re-enabled, got %d", len(view.subTabs.Items))
+	if len(view.subTabs.Items) != 8 {
+		t.Fatalf("expected 8 subtabs when both are re-enabled, got %d", len(view.subTabs.Items))
 	}
 
 	// 4. User unchecks enableTTSCheck directly from the Application Features card
@@ -365,7 +382,9 @@ func TestSettingsView_StreamDeckOneClickInstall(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.streamDeckPluginsDir = t.TempDir()
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
@@ -417,8 +436,10 @@ func TestSettingsAndPlatformTab_IgnoreMentionsControls(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
 		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil
@@ -483,8 +504,10 @@ func TestSettingsView_TranslationTabAndOverrides(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
 		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil
@@ -615,7 +638,9 @@ func TestSettingsView_VoiceReplacementWizard(t *testing.T) {
 	cfg.Platforms["twitch"] = twitchCfg
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.modelDir = t.TempDir()
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
@@ -921,6 +946,97 @@ func TestWriteSupportBackupZipAndDialog(t *testing.T) {
 	}
 }
 
+func TestSupportBackupIncludesRotatedLogs(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+	win := appObj.NewWindow("TestSupportBackupRotatedLogs")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	tmpDir := t.TempDir()
+	logFile := filepath.Join(tmpDir, "towncrier.log")
+	if err := os.WriteFile(logFile, []byte("2026/12/04 06:00:00 active log\n"), 0o600); err != nil {
+		t.Fatalf("write active log: %v", err)
+	}
+	rotatedName := "towncrier-2026-12-03T12-00-00.000.zip"
+	rotatedPath := filepath.Join(tmpDir, rotatedName)
+	var rotatedBuf bytes.Buffer
+	rzw := zip.NewWriter(&rotatedBuf)
+	rfw, err := rzw.Create("towncrier-2026-12-03T12-00-00.000.log")
+	if err != nil {
+		t.Fatalf("create inner zip entry: %v", err)
+	}
+	if _, err := rfw.Write([]byte("2026/12/03 12:00:00 older rotated log\n")); err != nil {
+		t.Fatalf("write inner zip entry: %v", err)
+	}
+	if err := rzw.Close(); err != nil {
+		t.Fatalf("close inner zip: %v", err)
+	}
+	if err := os.WriteFile(rotatedPath, rotatedBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write rotated zip: %v", err)
+	}
+
+	if _, err := logging.Init(logFile); err != nil {
+		t.Fatalf("logging.Init: %v", err)
+	}
+	defer logging.Close()
+
+	dlg := NewSupportBackupDialog(win, sess, nil)
+	if !strings.Contains(dlg.IncludeLogsCheck.Text, "towncrier.log + 1 archived") {
+		t.Errorf("expected checkbox label to mention 1 archived log, got %q", dlg.IncludeLogsCheck.Text)
+	}
+
+	var buf bytes.Buffer
+	files, err := WriteSupportBackupZip(&buf, sess, SupportBackupOptions{
+		IncludeConfig: true,
+		IncludeLogs:   true,
+		LogFilePath:   logFile,
+	})
+	if err != nil {
+		t.Fatalf("WriteSupportBackupZip failed: %v", err)
+	}
+
+	expectedRotatedEntry := "logs/" + rotatedName
+	if !slices.Contains(files, "towncrier.log") || !slices.Contains(files, expectedRotatedEntry) {
+		t.Fatalf("expected active and rotated logs in %v", files)
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("zip.NewReader: %v", err)
+	}
+	var foundRotatedMethod uint16
+	var foundRotatedBytes []byte
+	for _, zf := range zr.File {
+		if zf.Name == expectedRotatedEntry {
+			foundRotatedMethod = zf.Method
+			rc, openErr := zf.Open()
+			if openErr != nil {
+				t.Fatalf("open rotated entry: %v", openErr)
+			}
+			foundRotatedBytes, _ = io.ReadAll(rc)
+			_ = rc.Close()
+		}
+	}
+	if foundRotatedMethod != zip.Store {
+		t.Errorf("expected zip.Store for nested .zip archive, got method %d", foundRotatedMethod)
+	}
+	if !bytes.Equal(foundRotatedBytes, rotatedBuf.Bytes()) {
+		t.Errorf("archived rotated zip bytes mismatch")
+	}
+
+	arch, err := ParseBackupArchiveBytes(buf.Bytes())
+	if err != nil {
+		t.Fatalf("ParseBackupArchiveBytes: %v", err)
+	}
+	if !arch.HasLogFile {
+		t.Error("expected arch.HasLogFile=true")
+	}
+}
+
 func TestSettingsView_CoalesceConsecutiveSpeakerControls(t *testing.T) {
 	appObj := test.NewApp()
 	defer appObj.Quit()
@@ -1169,6 +1285,52 @@ func TestSettingsView_GranularWebServerAndOverlayToggles(t *testing.T) {
 	if !sess.Config().WebSocket.ChatOverlayShowSummary {
 		t.Fatal("expected ChatOverlayShowSummary to be true after checking wsChatOverlaySummaryCheck")
 	}
+	if view.wsChatOverlaySummaryPosSelect == nil || view.wsChatOverlaySummaryPosSelect.Selected != "Bottom (Default)" {
+		t.Fatalf("expected wsChatOverlaySummaryPosSelect to default to 'Bottom (Default)', got %v", view.wsChatOverlaySummaryPosSelect)
+	}
+	view.wsChatOverlaySummaryPosSelect.SetSelected("Top")
+	if sess.Config().WebSocket.ChatOverlaySummaryPosition != config.SummaryPositionTop {
+		t.Fatalf("expected ChatOverlaySummaryPosition=%q, got %q", config.SummaryPositionTop, sess.Config().WebSocket.ChatOverlaySummaryPosition)
+	}
+	view.wsChatOverlaySummaryPosSelect.SetSelected("Bottom (Default)")
+	if sess.Config().WebSocket.ChatOverlaySummaryPosition != config.SummaryPositionBottom {
+		t.Fatalf("expected ChatOverlaySummaryPosition=%q, got %q", config.SummaryPositionBottom, sess.Config().WebSocket.ChatOverlaySummaryPosition)
+	}
+	if view.wsChatOverlayScrollDirSelect == nil || view.wsChatOverlayScrollDirSelect.Selected != "Scroll Up (Newest at Bottom)" {
+		t.Fatalf("expected wsChatOverlayScrollDirSelect to default to 'Scroll Up (Newest at Bottom)', got %v", view.wsChatOverlayScrollDirSelect)
+	}
+	view.wsChatOverlayScrollDirSelect.SetSelected("Scroll Down (Newest at Top)")
+	if sess.Config().WebSocket.ChatOverlayScrollDirection != config.ScrollDirectionDown {
+		t.Fatalf("expected ChatOverlayScrollDirection=%q, got %q", config.ScrollDirectionDown, sess.Config().WebSocket.ChatOverlayScrollDirection)
+	}
+	view.wsChatOverlayScrollDirSelect.SetSelected("Scroll Up (Newest at Bottom)")
+	if sess.Config().WebSocket.ChatOverlayScrollDirection != config.ScrollDirectionUp {
+		t.Fatalf("expected ChatOverlayScrollDirection=%q, got %q", config.ScrollDirectionUp, sess.Config().WebSocket.ChatOverlayScrollDirection)
+	}
+	if view.wsChatOverlayTikTokLikesCounterCheck == nil || view.wsChatOverlayTikTokLikesCounterCheck.Checked {
+		t.Fatal("expected wsChatOverlayTikTokLikesCounterCheck to default to unchecked (false)")
+	}
+	if view.wsChatOverlayTikTokLikesFeedCheck == nil || view.wsChatOverlayTikTokLikesFeedCheck.Checked {
+		t.Fatal("expected wsChatOverlayTikTokLikesFeedCheck to default to unchecked (false)")
+	}
+	view.wsChatOverlayTikTokLikesCounterCheck.SetChecked(true)
+	if !sess.Config().WebSocket.ChatOverlayShowTikTokLikesCounter {
+		t.Fatal("expected ChatOverlayShowTikTokLikesCounter to be true after checking wsChatOverlayTikTokLikesCounterCheck")
+	}
+	view.wsChatOverlayTikTokLikesFeedCheck.SetChecked(true)
+	if !sess.Config().WebSocket.ChatOverlayShowTikTokLikesFeed {
+		t.Fatal("expected ChatOverlayShowTikTokLikesFeed to be true after checking wsChatOverlayTikTokLikesFeedCheck")
+	}
+	if view.wsChatOverlayGroupCheck == nil || view.wsChatOverlayGroupCheck.Checked {
+		t.Fatal("expected wsChatOverlayGroupCheck to default to unchecked (false)")
+	}
+	view.wsChatOverlayGroupCheck.SetChecked(true)
+	if !sess.Config().WebSocket.ChatOverlayGroupMessages {
+		t.Fatal("expected ChatOverlayGroupMessages to be true after checking wsChatOverlayGroupCheck")
+	}
+	if sess.Config().Logging.GroupConsecutiveMessages {
+		t.Fatal("expected Logging.GroupConsecutiveMessages to remain independent (false) when toggling overlay grouping")
+	}
 
 	// 4. Enable Control API -> wsControlSection becomes visible too
 	view.wsEnabledCheck.SetChecked(true)
@@ -1202,7 +1364,9 @@ func TestSettingsView_SystemOverviewLiveUpdates(t *testing.T) {
 	cfg.VoiceSubtitles.Enabled = true
 
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
 	view := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(view.Close)
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
 		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil
@@ -1528,5 +1692,63 @@ func TestSettingsTranslationIgnorePhrasesUI(t *testing.T) {
 	})
 	if !strings.Contains(mixedOut, "Skipped — Ignored phrase") {
 		t.Fatalf("expected mixed FormatTestTranslationOutput to mark ignored sentence, got %q", mixedOut)
+	}
+
+	if got := TranslationProviderShortName(config.TranslationProviderRemote); got != "Remote Processing (LAN / Cloud)" {
+		t.Fatalf("expected Remote short name %q, got %q", "Remote Processing (LAN / Cloud)", got)
+	}
+	if got := FormatTranslationProviderOption(config.TranslationProviderRemote); got != "Remote Processing (LAN / Cloud)" {
+		t.Fatalf("expected Remote option label %q, got %q", "Remote Processing (LAN / Cloud)", got)
+	}
+	remoteOut := FormatTestTranslationOutput("Hola!", "Spanish", "es", "English", "en", "111ms", translate.Result{
+		TranslatedText: "Hello!",
+		SourceLang:     "es",
+		Provider:       translate.ProviderRemote,
+		Sentences: []translate.SentenceTrace{
+			{Index: 1, Original: "Hola!", Translated: "Hello!", Provider: translate.ProviderRemote},
+		},
+	})
+	if !strings.Contains(remoteOut, "Remote Processing (LAN / Cloud)") {
+		t.Fatalf("expected FormatTestTranslationOutput to show Remote Processing (LAN / Cloud), got %q", remoteOut)
+	}
+	if strings.Contains(remoteOut, "MyMemory") {
+		t.Fatalf("expected FormatTestTranslationOutput not to mislabel remote provider as MyMemory, got %q", remoteOut)
+	}
+}
+
+func TestPluginOverlayStyleEditorNoStartupSave(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	w := a.NewWindow("OverlayStyleNoSave")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	sv := NewSettingsView(w, cfg, nil, nil)
+	sv.SetSession(sess)
+
+	ed := newPluginOverlayStyleEditor(sv)
+	defer ed.Close()
+
+	pw := ws.PluginOverlayWidget{
+		Key:        "plug-1:wid-1",
+		PluginUUID: "plug-1",
+		PluginName: "TestPlugin",
+		WidgetID:   "wid-1",
+		Name:       "Widget",
+		StyleSchema: []ws.PluginOverlayWidgetField{
+			{Key: "theme", Label: "Theme", Type: "select", Default: "dark", Options: []ws.PluginOverlaySelectOption{{Label: "Dark", Value: "dark"}, {Label: "Light", Value: "light"}}},
+			{Key: "compact", Label: "Compact", Type: "checkbox", Default: false},
+		},
+	}
+	_ = ed.BuildWidgetContent(pw)
+
+	ed.mu.Lock()
+	timers := len(ed.widgetTimers)
+	ed.mu.Unlock()
+	if timers != 0 {
+		t.Fatalf("expected BuildWidgetContent not to schedule any initial save timer, got %d", timers)
 	}
 }

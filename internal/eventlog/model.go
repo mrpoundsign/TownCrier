@@ -105,6 +105,8 @@ type Entry struct {
 	UserID        string           `json:"user_id"`
 	UserName      string           `json:"user_name"`
 	DisplayName   string           `json:"display_name"`
+	AvatarURL     string           `json:"avatar_url,omitempty"`
+	UserColor     string           `json:"user_color,omitempty"`
 	Roles         []string         `json:"roles,omitempty"`
 	RawText        string           `json:"raw_text"`
 	Emotes         []chat.EmoteSpan `json:"emotes,omitempty"`
@@ -313,23 +315,27 @@ func FilterFromPreset(preset config.LiveLogPreset, sessionID int64, excludedUser
 		platClean = ""
 	}
 
+	// NOTE: the primary labels below must match the canonical Live Log preset
+	// labels in internal/ui (eventType* and outcomeLabel* consts in logs_view.go),
+	// which eventlog cannot import without a dependency cycle. Legacy label
+	// spellings are kept so presets saved by older versions keep working.
 	kindFilter := ""
 	switch strings.ToLower(strings.TrimSpace(preset.EventType)) {
-	case "chat messages only", "chat":
+	case "chat only", "chat messages only", "chat", "message":
 		kindFilter = "chat"
-	case "stream alerts & paid only", "alerts":
+	case "alerts only", "stream alerts & paid only", "alerts":
 		kindFilter = "alerts"
 	case "follows", "follow":
 		kindFilter = "follow"
-	case "subs & giftsubs", "sub":
+	case "subscriptions", "subs & giftsubs", "sub":
 		kindFilter = "sub"
-	case "cheers / super chats / gifts", "cheer":
+	case "cheers / gifts", "cheers / super chats / gifts", "cheer":
 		kindFilter = "cheer"
-	case "raids", "raid":
+	case "raids / hosts", "raids", "raid":
 		kindFilter = "raid"
-	case "channel point redemptions", "redemption":
+	case "redemptions", "channel point redemptions", "redemption":
 		kindFilter = "redemption"
-	case "moderation actions", "moderation":
+	case "moderation", "moderation actions":
 		kindFilter = "moderation"
 	}
 
@@ -337,11 +343,11 @@ func FilterFromPreset(preset config.LiveLogPreset, sessionID int64, excludedUser
 	switch strings.ToLower(strings.TrimSpace(preset.Outcome)) {
 	case "spoken only", "spoken_only":
 		mode = FilterOutcomeSpokenOnly
-	case "passed filters (spoken + queued)", "passed_filters":
+	case "passed filters (spoken + queue-dropped)", "passed filters (spoken + queued)", "passed_filters":
 		mode = FilterOutcomePassedFilters
-	case "dropped in queue (stale / panic / skipped)", "dropped_queue":
+	case "dropped in queue (stale / panic / mod / skip)", "dropped in queue (stale / panic / skipped)", "dropped_queue":
 		mode = FilterOutcomeDroppedQueue
-	case "filtered out (bots / rules / thresholds)", "filtered_out":
+	case "filtered out (bot / read rules / blocked)", "filtered out (bots / rules / thresholds)", "filtered_out":
 		mode = FilterOutcomeFilteredOut
 	case "moderation actions", "moderation":
 		mode = FilterOutcomeModeration

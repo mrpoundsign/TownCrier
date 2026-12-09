@@ -82,7 +82,7 @@ func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
 		lbl.Wrapping = fyne.TextWrapWord
 		return newPaddingBox(4, 2, 4, 2, container.NewVBox(
 			container.NewHBox(bar, t),
-			container.NewThemeOverride(lbl, &mutedTextTheme{}),
+			container.NewThemeOverride(lbl, sharedMutedTextTheme),
 		))
 	}
 
@@ -157,10 +157,33 @@ func (v *LogsView) refreshLiveLogCards() {
 		if p.HideBots {
 			pills = append(pills, NewBadgePill("Hide Bots", badgeEmerald))
 		}
+		if p.ShowChatInput {
+			pills = append(pills, NewBadgePill("Send Chat", badgeSky))
+		}
 		if p.ChatScale > 0 {
 			pills = append(pills, NewBadgePill(fmt.Sprintf("%d%% Scale", NormalizeChatScale(p.ChatScale)), badgeSlate))
 		} else {
 			pills = append(pills, NewBadgePill("Default Scale", badgeSlate))
+		}
+		if normDir := config.NormalizePresetScrollDirection(p.ScrollDirection); normDir != "" {
+			if normDir == config.ScrollDirectionUp {
+				pills = append(pills, NewBadgePill("Scroll Up", badgeSlate))
+			} else {
+				pills = append(pills, NewBadgePill("Scroll Down", badgeSlate))
+			}
+		}
+		if normPos := config.NormalizePresetSummaryPosition(p.SummaryPosition); normPos != "" {
+			if normPos == config.SummaryPositionBottom {
+				pills = append(pills, NewBadgePill("Summary: Bottom", badgeSlate))
+			} else {
+				pills = append(pills, NewBadgePill("Summary: Top", badgeSlate))
+			}
+		}
+		switch config.NormalizePresetGroupMessages(p.GroupMessages) {
+		case config.PresetToggleOn:
+			pills = append(pills, NewBadgePill("Grouped", badgeSlate))
+		case config.PresetToggleOff:
+			pills = append(pills, NewBadgePill("Ungrouped", badgeSlate))
 		}
 		pillsRow := container.NewHBox(pills...)
 
@@ -173,7 +196,7 @@ func (v *LogsView) refreshLiveLogCards() {
 			btnGap1,
 			editBtn,
 			btnGap2,
-			container.NewThemeOverride(delBtn, &dangerButtonTheme{}),
+			container.NewThemeOverride(delBtn, sharedDangerButtonTheme),
 		)
 		cardBody := newPaddingBox(0, 2, 0, 2, container.NewBorder(nil, nil, container.NewCenter(pillsRow), container.NewCenter(actions), nil))
 		card := NewSectionCard(p.Name, "", cardBody)
@@ -226,7 +249,7 @@ func (v *LogsView) saveLiveLogPreset(p config.LiveLogPreset) {
 	if v.onLiveLogsChanged != nil {
 		v.onLiveLogsChanged()
 	}
-	v.setStatus(fmt.Sprintf("✓ Saved Live Log '%s'.", p.Name))
+	v.setStatus(fmt.Sprintf("Saved Live Log '%s'.", p.Name))
 }
 
 func (v *LogsView) deleteLiveLogPreset(id string) {
@@ -254,7 +277,7 @@ func (v *LogsView) deleteLiveLogPreset(id string) {
 	if v.onLiveLogsChanged != nil {
 		v.onLiveLogsChanged()
 	}
-	v.setStatus("✓ Removed Live Log card.")
+	v.setStatus("Removed Live Log card.")
 }
 
 // OpenLiveLogWindow opens or focuses a zero-chrome pop-out window for the given LiveLogPreset.
@@ -265,8 +288,8 @@ func (v *LogsView) OpenLiveLogWindow(preset config.LiveLogPreset) fyne.Window {
 	}
 	if existing, ok := v.openLiveWindows[preset.ID]; ok && existing != nil && existing.win != nil {
 		v.mu.Unlock()
-		existing.win.RequestFocus()
 		existing.win.Show()
+		bringWindowToForegroundFunc(existing.win)
 		return existing.win
 	}
 	v.mu.Unlock()
@@ -281,8 +304,10 @@ func (v *LogsView) OpenLiveLogWindow(preset config.LiveLogPreset) fyne.Window {
 
 	popView := NewLogsView(win, v.session)
 	popView.SetEmoteCache(v.emoteCache)
+	popView.SetAvatarCache(v.avatarCache)
 	popView.SetStatusHandler(v.onStatus)
 	popView.SetOnAssignVoice(v.onAssignVoice)
+	popView.SetOnLogStyleChanged(v.onLogStyleChanged)
 	popView.zeroChrome = true
 
 	content := popView.buildZeroChrome(preset)
@@ -297,6 +322,17 @@ func (v *LogsView) OpenLiveLogWindow(preset config.LiveLogPreset) fyne.Window {
 	}
 
 	v.mu.Lock()
+	if v.openLiveWindows == nil {
+		v.openLiveWindows = make(map[string]*liveLogWindow)
+	}
+	if existing, ok := v.openLiveWindows[preset.ID]; ok && existing != nil && existing.win != nil {
+		v.mu.Unlock()
+		popView.Close()
+		win.Close()
+		existing.win.Show()
+		bringWindowToForegroundFunc(existing.win)
+		return existing.win
+	}
 	v.openLiveWindows[preset.ID] = lw
 	v.mu.Unlock()
 
@@ -327,65 +363,130 @@ func (v *LogsView) buildZeroChrome(preset config.LiveLogPreset) fyne.CanvasObjec
 
 	v.heldQueueContainer = v.buildHeldQueueBanner()
 
-	// Initialize hidden filter controls so currentFilter() and applyLivePreset() work identically.
-	_, _ = v.buildFilterDrawer()
-	v.refreshSessionDropdown()
-
-	v.listBox = newNotifyVBoxContainer(v.updateVisibleEmotes)
+	v.initListBox()
 	listScroll := newPanelVScroll(v.listBox)
 	v.listScroll = listScroll
 	listScroll.OnScrolled = func(pos fyne.Position) {
+		if v.tooltipBubble != nil && v.tooltipBubble.Visible() {
+			v.tooltipBubble.Hide()
+		}
+		away := v.isScrolledAwayFromLive(pos)
 		v.mu.Lock()
-		v.scrolledFromTop = pos.Y > 40
+		v.scrolledFromTop = away
 		v.mu.Unlock()
 		v.updateVisibleEmotes()
 		v.maybeLoadMoreOnScroll(pos)
 	}
 
+	v.summaryTopSlot = container.NewStack()
+	v.summaryBottomSlot = container.NewStack()
+	v.placeSummaryBanner()
+
 	topItems := []fyne.CanvasObject{
-		v.summaryTotalsContainer,
+		v.summaryTopSlot,
 		v.heldQueueContainer,
 		v.buildTableHeader(),
 	}
 	topSection := container.NewVBox(topItems...)
 
+	v.listBg = canvas.NewRectangle(colorLogViewportBg)
 	mainLayout := container.NewBorder(
 		topSection,
+		v.summaryBottomSlot,
 		nil,
 		nil,
-		nil,
-		newResizeNotifyContainer(listScroll, v.updateVisibleEmotes),
+		container.NewStack(v.listBg, newResizeNotifyContainer(listScroll, v.updateVisibleEmotes)),
 	)
 	uiRenderMu.Lock()
 	v.chatPanelThemeOverride = container.NewThemeOverride(mainLayout, NewScaledChatTheme(v.chatScaleFactor()))
 	uiRenderMu.Unlock()
 
-	v.subscribeLiveTail()
-	v.applyLivePreset(preset)
+	v.chatInputBar = v.buildChatInputBar()
+	v.toastLayer = v.buildToastLayer()
 
-	return container.NewStack(v.chatPanelThemeOverride, v.tooltipLayer)
+	v.setLivePresetState(preset)
+	v.subscribeLiveTail()
+	v.RefreshQuery()
+
+	outerLayout := container.NewBorder(nil, v.chatInputBar, nil, nil, v.chatPanelThemeOverride)
+	return container.NewStack(outerLayout, v.toastLayer, v.tooltipLayer)
 }
 
-func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
+func canonicalPlatformOption(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "all", "all platforms":
+		return platformOptionAll
+	case "twitch":
+		return "Twitch"
+	case "youtube":
+		return "YouTube"
+	case "tiktok":
+		return "TikTok"
+	case "kick":
+		return "Kick"
+	default:
+		return platformOptionAll
+	}
+}
+
+func canonicalEventTypeOption(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "all", "all types":
+		return eventTypeAll
+	case "chat only", "chat messages only", "chat", "message":
+		return eventTypeChatOnly
+	case "alerts only", "stream alerts & paid only", "alerts":
+		return eventTypeAlertsOnly
+	case "follows", "follow":
+		return eventTypeFollows
+	case "subscriptions", "subs & giftsubs", "sub":
+		return eventTypeSubs
+	case "cheers / gifts", "cheers / super chats / gifts", "cheer":
+		return eventTypeCheers
+	case "raids / hosts", "raids", "raid":
+		return eventTypeRaids
+	case "redemptions", "channel point redemptions", "redemption":
+		return eventTypeRedemptions
+	case "moderation", "moderation actions":
+		return eventTypeModeration
+	default:
+		return eventTypeAll
+	}
+}
+
+func canonicalOutcomeOption(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "all", "all statuses", "all events":
+		return outcomeLabelAll
+	case "spoken only", "spoken_only":
+		return outcomeLabelSpoken
+	case "passed filters (spoken + queue-dropped)", "passed filters (spoken + queued)", "passed_filters":
+		return outcomeLabelPassed
+	case "dropped in queue (stale / panic / mod / skip)", "dropped in queue (stale / panic / skipped)", "dropped_queue":
+		return outcomeLabelDroppedQ
+	case "filtered out (bot / read rules / blocked)", "filtered out (bots / rules / thresholds)", "filtered_out":
+		return outcomeLabelFiltered
+	case "moderation actions", "moderation":
+		return outcomeLabelMod
+	default:
+		return outcomeLabelAll
+	}
+}
+
+func (v *LogsView) setLivePresetState(preset config.LiveLogPreset) {
+	v.invalidateCachedLogConfig()
+	prevInit := v.initializing
 	v.initializing = true
+	defer func() { v.initializing = prevInit }()
 
 	sid := sessionIDLatest
 	if strings.EqualFold(strings.TrimSpace(preset.SessionMode), "all") {
 		sid = sessionIDAll
 	}
 
-	platOpt := strings.TrimSpace(preset.Platform)
-	if platOpt == "" {
-		platOpt = platformOptionAll
-	}
-	evTypeOpt := strings.TrimSpace(preset.EventType)
-	if evTypeOpt == "" {
-		evTypeOpt = eventTypeAll
-	}
-	outcomeOpt := strings.TrimSpace(preset.Outcome)
-	if outcomeOpt == "" {
-		outcomeOpt = outcomeLabelAll
-	}
+	platOpt := canonicalPlatformOption(preset.Platform)
+	evTypeOpt := canonicalEventTypeOption(preset.EventType)
+	outcomeOpt := canonicalOutcomeOption(preset.Outcome)
 
 	if v.platformSel != nil {
 		v.platformSel.SetSelected(platOpt)
@@ -403,20 +504,29 @@ func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
 		v.textSearchEntry.SetText(preset.TextQuery)
 	}
 
+	presetCopy := preset
 	v.mu.Lock()
+	v.activePreset = &presetCopy
 	v.selectedSessionID = sid
 	v.selectedSessionIDs = nil
 	v.selectedPlatform = normalizePlatformOption(platOpt)
 	v.hideBots = preset.HideBots
 	v.showSummary = preset.ShowSummary
 	v.presetChatScale = preset.ChatScale
+	v.presetScrollDir = config.NormalizePresetScrollDirection(preset.ScrollDirection)
+	v.presetSummaryPos = config.NormalizePresetSummaryPosition(preset.SummaryPosition)
+	v.presetShowChatInput = preset.ShowChatInput
+	v.presetGroupMessages = config.NormalizePresetGroupMessages(preset.GroupMessages)
 	v.liveTail = true
+	v.scrolledFromTop = false
+	v.pendingScrollToLive = true
 	v.currentPage = 0
 	clearedRows := make([]*cachedLogRow, 0, len(v.rowCache))
 	for _, r := range v.rowCache {
 		clearedRows = append(clearedRows, r)
 	}
 	clear(v.rowCache)
+	v.emoteRows = nil
 	v.mu.Unlock()
 	for _, r := range clearedRows {
 		r.setEmotesOnScreen(false)
@@ -435,7 +545,20 @@ func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
 		uiRenderMu.Unlock()
 	}
 
-	v.initializing = false
+	v.placeSummaryBanner()
+	if v.chatTargetPicker != nil {
+		if normPlat := normalizePlatformOption(platOpt); normPlat != "" {
+			v.chatTargetPicker.SetSelected(normPlat)
+		} else {
+			v.chatTargetPicker.SetSelected("all")
+		}
+		v.syncChatTargetPicker()
+	}
+	v.syncChatInputVisibility()
+}
+
+func (v *LogsView) applyLivePreset(preset config.LiveLogPreset) {
+	v.setLivePresetState(preset)
 	v.RefreshQuery()
 }
 
@@ -482,11 +605,14 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	nameEntry.SetPlaceHolder("Live Log Name (e.g. Latest Session, Twitch Alerts)...")
 	nameEntry.SetText(preset.Name)
 
-	hideBotsCheck := widget.NewCheck("🤖 Hide Bots", nil)
+	hideBotsCheck := widget.NewCheck("Hide Bots", nil)
 	hideBotsCheck.SetChecked(preset.HideBots)
 
-	showSummaryCheck := widget.NewCheck("📊 Show Alerts Summary", nil)
+	showSummaryCheck := widget.NewCheck("Show Alerts Summary", nil)
 	showSummaryCheck.SetChecked(preset.ShowSummary)
+
+	showChatInputCheck := widget.NewCheck("Send Chat Bar", nil)
+	showChatInputCheck.SetChecked(preset.ShowChatInput)
 
 	sessionOpts := []string{sessionOptionLatest, sessionOptionAll}
 	sessionSel := widget.NewSelect(sessionOpts, nil)
@@ -497,11 +623,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	}
 
 	platSel := widget.NewSelect([]string{platformOptionAll, "Twitch", "YouTube", "TikTok", "Kick"}, nil)
-	if preset.Platform != "" {
-		platSel.SetSelected(preset.Platform)
-	} else {
-		platSel.SetSelected(platformOptionAll)
-	}
+	platSel.SetSelected(canonicalPlatformOption(preset.Platform))
 
 	typeSel := widget.NewSelect([]string{
 		eventTypeAll,
@@ -514,11 +636,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		eventTypeRedemptions,
 		eventTypeModeration,
 	}, nil)
-	if preset.EventType != "" {
-		typeSel.SetSelected(preset.EventType)
-	} else {
-		typeSel.SetSelected(eventTypeAll)
-	}
+	typeSel.SetSelected(canonicalEventTypeOption(preset.EventType))
 
 	statusSel := widget.NewSelect([]string{
 		outcomeLabelAll,
@@ -528,11 +646,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		outcomeLabelFiltered,
 		outcomeLabelMod,
 	}, nil)
-	if preset.Outcome != "" {
-		statusSel.SetSelected(preset.Outcome)
-	} else {
-		statusSel.SetSelected(outcomeLabelAll)
-	}
+	statusSel.SetSelected(canonicalOutcomeOption(preset.Outcome))
 
 	userEntry := widget.NewEntry()
 	userEntry.SetPlaceHolder("Username, display name, or unique user ID...")
@@ -553,6 +667,30 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	customScaleBox := container.NewBorder(nil, nil, nil, widget.NewLabel("%"), customScaleEntry)
 
 	var scaleSel *widget.Select
+	var scrollDirSel *widget.Select
+	var summaryPosSel *widget.Select
+	var groupSel *widget.Select
+
+	defaultScrollDir := v.defaultLogScrollDirection()
+	scrollDefaultOpt := "Default (Scroll Down)"
+	if defaultScrollDir == config.ScrollDirectionUp {
+		scrollDefaultOpt = "Default (Scroll Up)"
+	}
+	scrollDirOpts := []string{scrollDefaultOpt, "Scroll Down (Newest at Top)", "Scroll Up (Newest at Bottom)"}
+
+	defaultSummaryPos := v.defaultLogSummaryPosition()
+	summaryDefaultOpt := "Default (Top)"
+	if defaultSummaryPos == config.SummaryPositionBottom {
+		summaryDefaultOpt = "Default (Bottom)"
+	}
+	summaryPosOpts := []string{summaryDefaultOpt, "Top", "Bottom"}
+
+	groupDefaultOpt := "Default (Off)"
+	if v.defaultLogGroupMessages() {
+		groupDefaultOpt = "Default (On)"
+	}
+	groupOpts := []string{groupDefaultOpt, "On", "Off"}
+
 	buildDraft := func(clampCustom bool) (config.LiveLogPreset, bool) {
 		draft := preset
 		draft.Name = strings.TrimSpace(nameEntry.Text)
@@ -566,11 +704,37 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		}
 		draft.HideBots = hideBotsCheck.Checked
 		draft.ShowSummary = showSummaryCheck.Checked
+		draft.ShowChatInput = showChatInputCheck.Checked
 		draft.Platform = platSel.Selected
 		draft.EventType = typeSel.Selected
 		draft.Outcome = statusSel.Selected
 		draft.UserQuery = strings.TrimSpace(userEntry.Text)
 		draft.TextQuery = strings.TrimSpace(msgEntry.Text)
+
+		switch scrollDirSel.Selected {
+		case "Scroll Up (Newest at Bottom)":
+			draft.ScrollDirection = config.ScrollDirectionUp
+		case "Scroll Down (Newest at Top)":
+			draft.ScrollDirection = config.ScrollDirectionDown
+		default:
+			draft.ScrollDirection = ""
+		}
+		switch summaryPosSel.Selected {
+		case "Top":
+			draft.SummaryPosition = config.SummaryPositionTop
+		case "Bottom":
+			draft.SummaryPosition = config.SummaryPositionBottom
+		default:
+			draft.SummaryPosition = ""
+		}
+		switch groupSel.Selected {
+		case "On":
+			draft.GroupMessages = config.PresetToggleOn
+		case "Off":
+			draft.GroupMessages = config.PresetToggleOff
+		default:
+			draft.GroupMessages = ""
+		}
 
 		pct, isCustom, isInherit := ParseChatScaleLabel(scaleSel.Selected)
 		switch {
@@ -619,6 +783,42 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		customScaleBox.Hide()
 	}
 
+	scrollDirSel = widget.NewSelect(scrollDirOpts, func(_ string) {
+		triggerLivePreview(false)
+	})
+	switch config.NormalizePresetScrollDirection(preset.ScrollDirection) {
+	case config.ScrollDirectionUp:
+		scrollDirSel.SetSelected("Scroll Up (Newest at Bottom)")
+	case config.ScrollDirectionDown:
+		scrollDirSel.SetSelected("Scroll Down (Newest at Top)")
+	default:
+		scrollDirSel.SetSelected(scrollDefaultOpt)
+	}
+
+	summaryPosSel = widget.NewSelect(summaryPosOpts, func(_ string) {
+		triggerLivePreview(false)
+	})
+	switch config.NormalizePresetSummaryPosition(preset.SummaryPosition) {
+	case config.SummaryPositionTop:
+		summaryPosSel.SetSelected("Top")
+	case config.SummaryPositionBottom:
+		summaryPosSel.SetSelected("Bottom")
+	default:
+		summaryPosSel.SetSelected(summaryDefaultOpt)
+	}
+
+	groupSel = widget.NewSelect(groupOpts, func(_ string) {
+		triggerLivePreview(false)
+	})
+	switch config.NormalizePresetGroupMessages(preset.GroupMessages) {
+	case config.PresetToggleOn:
+		groupSel.SetSelected("On")
+	case config.PresetToggleOff:
+		groupSel.SetSelected("Off")
+	default:
+		groupSel.SetSelected(groupDefaultOpt)
+	}
+
 	customScaleEntry.OnChanged = func(_ string) {
 		triggerLivePreview(false)
 	}
@@ -633,6 +833,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	nameEntry.OnChanged = func(_ string) { triggerLivePreview(false) }
 	hideBotsCheck.OnChanged = func(_ bool) { triggerLivePreview(false) }
 	showSummaryCheck.OnChanged = func(_ bool) { triggerLivePreview(false) }
+	showChatInputCheck.OnChanged = func(_ bool) { triggerLivePreview(false) }
 	sessionSel.OnChanged = func(_ string) { triggerLivePreview(false) }
 	platSel.OnChanged = func(_ string) { triggerLivePreview(false) }
 	typeSel.OnChanged = func(_ string) { triggerLivePreview(false) }
@@ -644,6 +845,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	togglesRow := container.NewHBox(
 		hideBotsCheck,
 		showSummaryCheck,
+		showChatInputCheck,
 		widget.NewSeparator(),
 		newFilterFieldLabel("Chat Scale:"),
 		newBorderedControl(scaleSel),
@@ -657,6 +859,12 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		container.NewBorder(nil, nil, newFilterFieldLabel("Status:"), nil, newBorderedControl(statusSel)),
 	)
 
+	layoutRow := container.NewGridWithColumns(3,
+		container.NewBorder(nil, nil, newFilterFieldLabel("Scroll:"), nil, newBorderedControl(scrollDirSel)),
+		container.NewBorder(nil, nil, newFilterFieldLabel("Summary:"), nil, newBorderedControl(summaryPosSel)),
+		container.NewBorder(nil, nil, newFilterFieldLabel("Group User:"), nil, newBorderedControl(groupSel)),
+	)
+
 	searchRow := container.NewGridWithColumns(2,
 		container.NewBorder(nil, nil, newFilterFieldLabel("User / ID:"), nil, userEntry),
 		container.NewBorder(nil, nil, newFilterFieldLabel("Message:"), nil, msgEntry),
@@ -667,6 +875,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		togglesRow,
 		widget.NewSeparator(),
 		midRow,
+		layoutRow,
 		searchRow,
 	)
 	formWrap := container.NewPadded(formBox)
@@ -681,6 +890,6 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		finalDraft, _ := buildDraft(true)
 		v.saveLiveLogPreset(finalDraft)
 	}, v.window)
-	d.Resize(fyne.NewSize(680, 320))
+	d.Resize(fyne.NewSize(680, 360))
 	d.Show()
 }

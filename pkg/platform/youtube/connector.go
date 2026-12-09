@@ -245,7 +245,7 @@ func (c *Connector) CheckLiveTarget(ctx context.Context, target string) (bool, e
 	if target == "" {
 		return false, nil
 	}
-	if c.Status() == StatusConnected && (c.Target() == "" || strings.EqualFold(c.Target(), target)) {
+	if (c.Status() == StatusConnected || c.ActiveStreamCount() > 0) && (c.Target() == "" || strings.EqualFold(c.Target(), target)) {
 		return true, nil
 	}
 
@@ -333,6 +333,11 @@ func (c *Connector) runLoop(ctx context.Context, target string) {
 			return
 		}
 
+		type pendingWorker struct {
+			key string
+			ds  discoveredStream
+		}
+		var toStart []pendingWorker
 		for _, ds := range streams {
 			key := ds.info.VideoID
 			if key == "" {
@@ -380,7 +385,7 @@ func (c *Connector) runLoop(ctx context.Context, target string) {
 			c.mu.Unlock()
 
 			log.Printf("[YouTube] Discovered active live chat for %s (video=%s, orientation=%s)", display, ds.info.VideoID, ds.info.Orientation)
-			go c.runWorker(ctx, display, key, ds, workerDoneCh)
+			toStart = append(toStart, pendingWorker{key: key, ds: ds})
 		}
 
 		activeCount := c.ActiveStreamCount()
@@ -388,6 +393,9 @@ func (c *Connector) runLoop(ctx context.Context, target string) {
 			if lastNotifiedCount != activeCount {
 				lastNotifiedCount = activeCount
 				c.updateStatus(StatusConnected, display)
+			}
+			for _, pw := range toStart {
+				go c.runWorker(ctx, display, pw.key, pw.ds, workerDoneCh)
 			}
 			select {
 			case <-ctx.Done():

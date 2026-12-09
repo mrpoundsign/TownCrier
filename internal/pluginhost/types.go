@@ -48,14 +48,24 @@ type HostCallbacks struct {
 	OnSetVar           func(ctx context.Context, pluginUUID string, req *pluginv1.SetVarRequest) error
 	OnEmitTrigger      func(ctx context.Context, pluginUUID string, req *pluginv1.EmitTriggerRequest) error
 	OnRunBotAction     func(ctx context.Context, pluginUUID string, req *pluginv1.RunBotActionRequest) error
+	OnOBS              func(ctx context.Context, pluginUUID string, req *pluginv1.OBSRequest) (*pluginv1.OBSResponse, error)
+	OnPlaySound        func(ctx context.Context, pluginUUID string, req *pluginv1.PlaySoundRequest) (*pluginv1.PlaySoundResponse, error)
+	OnGroup            func(ctx context.Context, pluginUUID string, req *pluginv1.GroupRequest) (*pluginv1.GroupResponse, error)
+	OnListVars         func(ctx context.Context, pluginUUID string, req *pluginv1.ListVarsRequest) (*pluginv1.ListVarsResponse, error)
+	OnPlatformAction   func(ctx context.Context, pluginUUID string, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error)
+	OnBotControl       func(ctx context.Context, pluginUUID string, req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error)
+	OnQueryEventLogs     func(ctx context.Context, pluginUUID string, req *pluginv1.QueryEventLogsRequest) (*pluginv1.QueryEventLogsResponse, error)
+	OnListSessions       func(ctx context.Context, pluginUUID string, req *pluginv1.ListSessionsRequest) (*pluginv1.ListSessionsResponse, error)
+	OnGetChatFilterConfig func(ctx context.Context, pluginUUID string) (*pluginv1.GetChatFilterConfigResponse, error)
 }
 
 // Options configures a pluginhost.Manager.
 type Options struct {
-	BaseDir    string // Directory containing wasm/ and native/ plugin subfolders; empty disables default disk scan unless ExtraPaths is set.
-	KVDBPath   string // Path to plugins_kv.db (":memory:" in tests; empty disables lazy disk open until BaseDir is set).
-	Secrets    secrets.Store
-	Callbacks  HostCallbacks
+	BaseDir        string            // Directory containing wasm/ and native/ plugin subfolders; empty disables default disk scan unless ExtraPaths is set.
+	KVDBPath       string            // Path to plugins_kv.db (":memory:" in tests; empty disables lazy disk open until BaseDir is set).
+	PluginWorkDirs map[string]string // Optional working directory overrides keyed by plugin UUID (case-insensitive) for native plugins.
+	Secrets        secrets.Store
+	Callbacks      HostCallbacks
 }
 
 // PluginStatus summarizes one discovered plugin for UI rendering and diagnostics.
@@ -69,8 +79,9 @@ type PluginStatus struct {
 	Path              string
 	BinaryPath        string
 	BinarySHA256      string
-	APIVersion        string
-	Permissions       *pluginv1.Permissions
+	APIVersion           string
+	RequiredCapabilities []string
+	Permissions          *pluginv1.Permissions
 	AllowedHosts      []string
 	HasGlobalSettings bool
 	GlobalSchema      []*pluginv1.SettingField

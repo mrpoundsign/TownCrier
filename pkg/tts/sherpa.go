@@ -7,7 +7,6 @@ import (
 	"log"
 	"maps"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,6 +25,7 @@ type SherpaEngine struct {
 	modelDir        string
 	numThreads      int
 	useGPU          bool
+	computeMode     string
 	maxClauseWords  int
 	idleTimeout     time.Duration
 	idleTimer       *time.Timer
@@ -41,20 +41,28 @@ type SherpaEngine struct {
 
 // NewFamilySherpaEngine creates a SherpaEngine for the specified model family ("kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper").
 func NewFamilySherpaEngine(family string, modelDir string, numThreads int, useGPU bool) (*SherpaEngine, error) {
+	return NewFamilySherpaEngineWithComputeMode(family, modelDir, numThreads, NormalizeComputeMode("", useGPU))
+}
+
+// NewFamilySherpaEngineWithComputeMode creates a SherpaEngine using an explicit compute mode
+// ("gpu", "cpu_fast", or "cpu_low_ram").
+func NewFamilySherpaEngineWithComputeMode(family string, modelDir string, numThreads int, computeMode string) (*SherpaEngine, error) {
 	if numThreads <= 0 {
 		numThreads = 4
 	}
 	if family == "" {
 		family = ModelKokoro
 	}
+	normMode := NormalizeComputeMode(computeMode, false)
 
 	e := &SherpaEngine{
 		family:         family,
 		modelDir:       modelDir,
 		numThreads:     numThreads,
-		useGPU:         useGPU,
+		useGPU:         normMode == ComputeModeGPU,
+		computeMode:    normMode,
 		maxClauseWords: DefaultMaxClauseWords,
-		customBlends:   filterBlendsForFamily(family, CustomVoiceBlends()),
+		customBlends:   filterBlendsForFamily(family, AllEngineBlends()),
 	}
 
 	if err := e.ensureLoadedLocked(); err != nil {
@@ -256,20 +264,19 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 		tokensFile := filepath.Join(e.modelDir, "tokens.txt")
 		dataDir := filepath.Join(e.modelDir, "espeak-ng-data")
 
-		var modelFile string
-		if e.useGPU {
-			if _, err := os.Stat(fpModel); err == nil {
-				modelFile = fpModel
-			} else {
-				modelFile = int8Model
-			}
-			provider = "directml"
-		} else {
-			if _, err := os.Stat(int8Model); err == nil {
-				modelFile = int8Model
-			} else {
-				modelFile = fpModel
-			}
+		gpuProv := DetectRuntimeGPUProvider()
+		effMode := e.computeMode
+		if effMode == "" {
+			effMode = NormalizeComputeMode("", e.useGPU)
+		}
+		useFP32, selProvider := selectKokoroModelAndProviderForMode(effMode, gpuProv, fileExists(fpModel), fileExists(int8Model))
+		modelFile := int8Model
+		if useFP32 {
+			modelFile = fpModel
+		}
+		provider = selProvider
+		if effMode == ComputeModeGPU && provider == "cpu" {
+			log.Printf("[TTS] ONNX Runtime DLLs are CPU-only (no CUDA or DirectML support detected); using FP32 CPU mode for %s.", e.family)
 		}
 
 		var lexicons []string
@@ -300,10 +307,10 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 	}
 
 	tts := sherpa.NewOfflineTts(config)
-	if tts == nil && e.useGPU && (e.family == "" || e.family == ModelKokoro || e.family == ModelKokoroIntl) {
-		// Fallback to CPU with INT8 model if DirectML fails on host system
+	if tts == nil && provider != "cpu" && (e.family == "" || e.family == ModelKokoro || e.family == ModelKokoroIntl) {
+		// Fallback to CPU if DirectML/CUDA fails at runtime on host system
 		config.Model.Provider = "cpu"
-		if kokoroINT8Fallback != "" && fileExists(kokoroINT8Fallback) {
+		if !e.useGPU && kokoroINT8Fallback != "" && fileExists(kokoroINT8Fallback) {
 			config.Model.Kokoro.Model = kokoroINT8Fallback
 			kokoroModelFile = kokoroINT8Fallback
 		}
@@ -345,12 +352,32 @@ func (e *SherpaEngine) ensureLoadedLocked() error {
 	return nil
 }
 
+func selectKokoroModelAndProvider(useGPU bool, gpuProv string, hasFP32, hasINT8 bool) (useFP32 bool, provider string) {
+	return selectKokoroModelAndProviderForMode(NormalizeComputeMode("", useGPU), gpuProv, hasFP32, hasINT8)
+}
+
+func selectKokoroModelAndProviderForMode(mode string, gpuProv string, hasFP32, hasINT8 bool) (useFP32 bool, provider string) {
+	normProv := strings.ToLower(strings.TrimSpace(gpuProv))
+	hasGPUProv := normProv != "" && normProv != "cpu"
+	switch NormalizeComputeMode(mode, false) {
+	case ComputeModeGPU:
+		if hasGPUProv {
+			return hasFP32 || !hasINT8, normProv
+		}
+		return hasFP32 || !hasINT8, "cpu"
+	case ComputeModeCPUFast:
+		return hasFP32 || !hasINT8, "cpu"
+	default: // ComputeModeCPULowRAM
+		return !hasINT8 && hasFP32, "cpu"
+	}
+}
+
 // Family returns the model family ID ("kokoro", "supertonic", "kitten_mini", "kitten_nano", "piper").
 func (e *SherpaEngine) Family() string {
 	return e.family
 }
 
-// Provider returns the active execution provider ("directml" or "cpu").
+// Provider returns the active execution provider ("directml", "cuda", "coreml", or "cpu").
 func (e *SherpaEngine) Provider() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()

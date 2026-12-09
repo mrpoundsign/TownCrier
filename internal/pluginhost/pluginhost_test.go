@@ -245,9 +245,10 @@ func TestNativeLinkDiscoveryAndSecurityBoundaries(t *testing.T) {
 		}
 	}`
 	require.NoError(t, os.WriteFile(filepath.Join(externalDir, "plugin.json"), []byte(manifestJSON), 0o644))
+	// Include a UTF-8 BOM to verify resolveNativeLink handles PowerShell-written .link.json files cleanly.
 	require.NoError(t, os.WriteFile(
 		filepath.Join(nativeDir, "crowddj.link.json"),
-		[]byte(`{"plugin_dir":"`+filepath.ToSlash(externalDir)+`"}`),
+		append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"plugin_dir":"`+filepath.ToSlash(externalDir)+`"}`)...),
 		0o644,
 	))
 
@@ -884,4 +885,258 @@ func TestOverlayWidgetsCapabilityValidationAndStyleNotify(t *testing.T) {
 	require.True(t, gotStyleReq.GetUseHostTheme())
 	require.Equal(t, "#38BDF8", pluginsdk.GetSettingString(gotStyleReq.GetValues(), "accent", ""))
 	require.Equal(t, 85.0, pluginsdk.GetSettingNumber(gotStyleReq.GetValues(), "opacity", 0))
+}
+
+func TestDispatchMicActivityAndSubscribers(t *testing.T) {
+	t.Parallel()
+
+	mgr := NewManager(Options{})
+	defer func() { _ = mgr.Close() }()
+	require.False(t, mgr.HasRunningMicActivitySubscribers())
+
+	// Wildcard or empty subscribed_events must NOT trigger hardware mic monitoring.
+	wildcardEnt := &pluginEntry{
+		uuid:  "com.example.wildcard",
+		name:  "Wildcard",
+		state: StatusRunning,
+		manifest: &pluginv1.Manifest{
+			Uuid:             "com.example.wildcard",
+			Name:             "Wildcard",
+			SubscribedEvents: []string{"*"},
+			Permissions:      &pluginv1.Permissions{ReadEvents: true},
+		},
+	}
+	emptyEnt := &pluginEntry{
+		uuid:  "com.example.empty",
+		name:  "Empty",
+		state: StatusRunning,
+		manifest: &pluginv1.Manifest{
+			Uuid:        "com.example.empty",
+			Name:        "Empty",
+			Permissions: &pluginv1.Permissions{ReadEvents: true},
+		},
+	}
+	mgr.entries[wildcardEnt.uuid] = wildcardEnt
+	mgr.entries[emptyEnt.uuid] = emptyEnt
+	require.False(t, mgr.HasRunningMicActivitySubscribers())
+
+	// Explicit "mic_activity" subscriber triggers HasRunningMicActivitySubscribers and receives DispatchMicActivity.
+	gotCh := make(chan *pluginv1.MicActivityEvent, 4)
+	micEnt := &pluginEntry{
+		uuid:  "com.example.micduck",
+		name:  "MicDuck",
+		state: StatusRunning,
+		manifest: &pluginv1.Manifest{
+			Uuid:             "com.example.micduck",
+			Name:             "MicDuck",
+			SubscribedEvents: []string{"message", "mic_activity"},
+			Permissions:      &pluginv1.Permissions{ReadEvents: true},
+		},
+		backend: &stubBackend{
+			dispatchFn: func(_ context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
+				if onEv := env.GetOnEvent(); onEv != nil {
+					if ma := onEv.GetMicActivity(); ma != nil {
+						gotCh <- ma
+					}
+				}
+				return &pluginv1.PluginEnvelope{
+					RequestId: env.GetRequestId(),
+					Payload:   &pluginv1.PluginEnvelope_Ack{Ack: &pluginv1.AckResponse{Ok: true}},
+				}, nil
+			},
+		},
+	}
+	micEnt.startEventWorker()
+	defer micEnt.stopEventWorker()
+	mgr.entries[micEnt.uuid] = micEnt
+
+	require.True(t, mgr.HasRunningMicActivitySubscribers())
+
+	mgr.DispatchMicActivity(&pluginv1.MicActivityEvent{
+		Active:          true,
+		LevelDb:         -21.5,
+		TimestampUnixMs: 4242,
+	})
+
+	select {
+	case got := <-gotCh:
+		require.True(t, got.GetActive())
+		require.InDelta(t, -21.5, float64(got.GetLevelDb()), 0.01)
+		require.Equal(t, int64(4242), got.GetTimestampUnixMs())
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for MicActivityEvent dispatch")
+	}
+
+	// Non-running subscriber no longer reports active.
+	micEnt.mu.Lock()
+	micEnt.state = StatusStopped
+	micEnt.mu.Unlock()
+	require.False(t, mgr.HasRunningMicActivitySubscribers())
+}
+
+func TestFindRunningPluginByCapabilityAndCompatStreamerBotV1(t *testing.T) {
+	t.Parallel()
+	require.Nil(t, CheckCapabilities([]string{"compat.streamerbot.v1"}))
+
+	mgr := NewManager(Options{KVDBPath: ":memory:", Secrets: secrets.NewMemoryStore()})
+	defer func() { _ = mgr.Close() }()
+
+	_, ok := mgr.FindRunningPluginByCapability("compat.streamerbot.v1")
+	require.False(t, ok)
+
+	mgr.entries["com.mrpoundsign.towncrier.sbcompat"] = &pluginEntry{
+		uuid:  "com.mrpoundsign.towncrier.sbcompat",
+		name:  "SB C# Sidecar",
+		state: StatusAwaitingTrust,
+	}
+	st, ok := mgr.FindPluginByCapability("compat.streamerbot.v1")
+	require.True(t, ok)
+	require.Equal(t, StatusAwaitingTrust, st.State)
+	_, ok = mgr.FindRunningPluginByCapability("compat.streamerbot.v1")
+	require.False(t, ok)
+
+	mgr.entries["com.mrpoundsign.towncrier.sbcompat"] = &pluginEntry{
+		uuid:  "com.mrpoundsign.towncrier.sbcompat",
+		name:  "SB C# Sidecar",
+		state: StatusRunning,
+		manifest: &pluginv1.Manifest{
+			Uuid:                 "com.mrpoundsign.towncrier.sbcompat",
+			Name:                 "SB C# Sidecar",
+			RequiredCapabilities: []string{"bot.actions.v1", "compat.streamerbot.v1"},
+		},
+	}
+	uuid, ok := mgr.FindRunningPluginByCapability("compat.streamerbot.v1")
+	require.True(t, ok)
+	require.Equal(t, "com.mrpoundsign.towncrier.sbcompat", uuid)
+}
+
+func TestV120HostCapabilitiesAndDispatch(t *testing.T) {
+	t.Parallel()
+	require.Nil(t, CheckVersion(1, 2))
+	require.Nil(t, CheckCapabilities([]string{
+		"bot.obs.v1",
+		"bot.groups.v1",
+		"bot.sound.v1",
+		"bot.platform.v1",
+		"bot.control.v1",
+	}))
+
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			OnOBS: func(_ context.Context, _ string, req *pluginv1.OBSRequest) (*pluginv1.OBSResponse, error) {
+				return &pluginv1.OBSResponse{
+					Connected:        true,
+					CurrentScene:     "Main",
+					ResponseDataJson: `{"req":"` + req.GetRequestType() + `"}`,
+				}, nil
+			},
+			OnPlaySound: func(_ context.Context, _ string, req *pluginv1.PlaySoundRequest) (*pluginv1.PlaySoundResponse, error) {
+				return &pluginv1.PlaySoundResponse{DurationSeconds: 1.5}, nil
+			},
+			OnGroup: func(_ context.Context, _ string, req *pluginv1.GroupRequest) (*pluginv1.GroupResponse, error) {
+				return &pluginv1.GroupResponse{Result: true, Groups: []string{req.GetGroupName()}}, nil
+			},
+			OnListVars: func(_ context.Context, _ string, req *pluginv1.ListVarsRequest) (*pluginv1.ListVarsResponse, error) {
+				return &pluginv1.ListVarsResponse{
+					Items: []*pluginv1.VarItem{{Key: "score", Value: pluginsdk.ActionValueInt(42)}},
+				}, nil
+			},
+			OnPlatformAction: func(_ context.Context, _ string, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
+				return &pluginv1.PlatformActionResponse{ResolvedUser: req.GetTarget(), UserExists: true}, nil
+			},
+			OnBotControl: func(_ context.Context, _ string, req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error) {
+				return &pluginv1.BotControlResponse{Result: true}, nil
+			},
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	deniedEnt := &pluginEntry{
+		uuid: "com.example.restricted",
+		manifest: &pluginv1.Manifest{
+			Permissions: &pluginv1.Permissions{},
+		},
+	}
+	rDenied := mgr.handleHostCall(context.Background(), deniedEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_ObsRequest{ObsRequest: &pluginv1.OBSRequest{Operation: "status"}},
+	})
+	require.False(t, rDenied.GetOk())
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, rDenied.GetError().GetCode())
+
+	fullEnt := &pluginEntry{
+		uuid: "com.example.full",
+		manifest: &pluginv1.Manifest{
+			Permissions: &pluginv1.Permissions{
+				RunActions: true,
+				SpeakTts:   true,
+				KvStorage:  true,
+			},
+		},
+	}
+	obsResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_ObsRequest{ObsRequest: &pluginv1.OBSRequest{RequestType: "GetVersion"}},
+	})
+	require.True(t, obsResp.GetOk())
+	require.True(t, obsResp.GetObsResponse().GetConnected())
+	require.Equal(t, "Main", obsResp.GetObsResponse().GetCurrentScene())
+
+	sndResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_PlaySound{PlaySound: &pluginv1.PlaySoundRequest{FilePath: "ding.wav", Volume: 0.8}},
+	})
+	require.True(t, sndResp.GetOk())
+	require.InDelta(t, 1.5, sndResp.GetPlaySound().GetDurationSeconds(), 0.001)
+
+	grpResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_GroupRequest{GroupRequest: &pluginv1.GroupRequest{Operation: "list_groups", GroupName: "VIPs"}},
+	})
+	require.True(t, grpResp.GetOk())
+	require.Equal(t, []string{"VIPs"}, grpResp.GetGroupResponse().GetGroups())
+
+	lvResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_ListVars{ListVars: &pluginv1.ListVarsRequest{Scope: pluginv1.VarScope_VAR_SCOPE_GLOBAL_PERSISTENT}},
+	})
+	require.True(t, lvResp.GetOk())
+	require.Len(t, lvResp.GetListVars().GetItems(), 1)
+	require.Equal(t, int64(42), lvResp.GetListVars().GetItems()[0].GetValue().GetIntVal())
+
+	platResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_PlatformAction{PlatformAction: &pluginv1.PlatformActionRequest{Platform: "twitch", Operation: "lookup_user", Target: "alice"}},
+	})
+	require.True(t, platResp.GetOk())
+	require.True(t, platResp.GetPlatformAction().GetUserExists())
+	require.Equal(t, "alice", platResp.GetPlatformAction().GetResolvedUser())
+
+	botResp := mgr.handleHostCall(context.Background(), fullEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_BotControl{BotControl: &pluginv1.BotControlRequest{Operation: "action_exists", Target: "Test"}},
+	})
+	require.True(t, botResp.GetOk())
+	require.True(t, botResp.GetBotControl().GetResult())
+}
+
+func TestResolveNativeWorkDir(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "plugins", "native", "sbcompat")
+	binPath := filepath.Join(binDir, "plugin.exe")
+	botDataDir := filepath.Join(tmp, "bot-data")
+
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		PluginWorkDirs: map[string]string{
+			"COM.MRPOUNDSIGN.TOWNCRIER.SBCOMPAT": botDataDir,
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	gotMatched := resolveNativeWorkDir(mgr, &pluginEntry{uuid: "com.mrpoundsign.towncrier.sbcompat"}, NativeDescriptor{UUID: "com.mrpoundsign.towncrier.sbcompat"}, binPath)
+	require.Equal(t, botDataDir, gotMatched)
+	st, err := os.Stat(botDataDir)
+	require.NoError(t, err)
+	require.True(t, st.IsDir())
+
+	gotOther := resolveNativeWorkDir(mgr, &pluginEntry{uuid: "com.other.plugin"}, NativeDescriptor{UUID: "com.other.plugin"}, binPath)
+	require.Equal(t, binDir, gotOther)
 }

@@ -12,7 +12,7 @@ import (
 var payloadFS embed.FS
 
 var (
-	AppVersion = "0.4.2"
+	AppVersion = "0.5.0-beta2"
 )
 
 const (
@@ -31,6 +31,9 @@ func main() {
 }
 
 func run() (int, error) {
+	if os.Getenv("FYNE_CACHE") == "" {
+		_ = os.Setenv("FYNE_CACHE", "15s")
+	}
 	return launcher.Run(launcher.Config{
 		AppID:          AppID,
 		AppVersion:     AppVersion,

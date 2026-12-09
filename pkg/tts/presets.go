@@ -136,7 +136,7 @@ var AllModelFamilies = []ModelFamilySpec{
 		CPURTF:         0.74,
 		GPURTF:         0.09,
 		SupportsGPU:    true,
-		Summary:        "Best overall prosody (4.45 UTMOS). Fast on DirectML GPU (~0.3s start, ~1.3 GB total RAM); slower on CPU INT8 (~2.7s start, ~710 MB total RAM).",
+		Summary:        "Most natural-sounding voices (28 voices). Fastest on a graphics card; on CPU, uses more time or memory than Supertonic.",
 		Voices:         KokoroVoiceCatalog,
 	},
 	{
@@ -421,7 +421,7 @@ var HardwarePresets = []PresetSpec{
 		MaxClauseWords:    12,
 		IdleUnloadMinutes: 0,
 		DefaultVoice:      DefaultVoiceID,
-		Description:       "Highest voice naturalness (Kokoro 4.45 UTMOS) in ~710 MB RAM on CPU, with ~2.5–3.5s synthesis lead time per sentence.",
+		Description:       "Most natural-sounding voices in ~710 MB RAM on CPU, with ~2.5–3.5s delay before speaking.",
 	},
 	{
 		ID:                PresetBeefy,
@@ -432,7 +432,7 @@ var HardwarePresets = []PresetSpec{
 		MaxClauseWords:    16,
 		IdleUnloadMinutes: 0,
 		DefaultVoice:      DefaultVoiceID,
-		Description:       "DirectML GPU acceleration for instant Kokoro speech (~0.3s start) plus Supertonic, Kitten Mini, and Piper voices (~1.7 GB total RAM).",
+		Description:       "Uses your graphics card (when available) for instant Kokoro speech (~0.3s start) plus Supertonic, Kitten Mini, and Piper voices (~1.7 GB total RAM).",
 	},
 	{
 		ID:          PresetCustom,
@@ -482,7 +482,9 @@ type HardwareImpact struct {
 	CPUText         string
 	CPUBarText      string
 	CPUSegments     []ImpactSegment
-	GPUMeter        float64 // 0.0 (none) to 1.0 (DirectML FP32 active)
+	GPUMeter        float64 // 0.0 (none) to 1.0 (DirectML/CUDA FP32 active)
+	VRAMMB          int     // Estimated GPU VRAM in MB when GPU execution is active (0 for CPU)
+	GPUProvider     string  // Active runtime provider ("directml", "cuda", "coreml", or "cpu")
 	GPUText         string
 	GPUBarText      string
 	GPUSegments     []ImpactSegment
@@ -491,6 +493,38 @@ type HardwareImpact struct {
 	LatencyBarText  string
 	LatencySegments []ImpactSegment
 	TradeoffNotice  string
+	Recommendation  string
+	HostHardware    LocalHardware
+}
+
+func shortGPUDisplayName(name string) string {
+	s := strings.TrimSpace(name)
+	s = strings.TrimPrefix(s, "NVIDIA GeForce ")
+	s = strings.TrimPrefix(s, "NVIDIA ")
+	return strings.TrimSpace(s)
+}
+
+func formatLocalHardwareSummary(hw LocalHardware) string {
+	var parts []string
+	if hw.TotalRAMMB > 0 {
+		parts = append(parts, fmt.Sprintf("%.0f GB RAM", float64(hw.TotalRAMMB)/1024.0))
+	}
+	if hw.GPUName != "" {
+		gpuPart := shortGPUDisplayName(hw.GPUName)
+		if hw.VRAMTotalMB > 0 {
+			gpuPart = fmt.Sprintf("%s (%.0f GB VRAM)", gpuPart, float64(hw.VRAMTotalMB)/1024.0)
+		}
+		parts = append(parts, gpuPart)
+	} else if hw.VRAMTotalMB > 0 {
+		parts = append(parts, fmt.Sprintf("%.0f GB VRAM GPU", float64(hw.VRAMTotalMB)/1024.0))
+	}
+	if hw.CPUThreads > 0 {
+		parts = append(parts, fmt.Sprintf("%d CPU threads", hw.CPUThreads))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Your PC: " + strings.Join(parts, ", ") + "."
 }
 
 func normalizeSegments(segs []ImpactSegment, fullScale float64) ([]ImpactSegment, float64) {
@@ -518,10 +552,51 @@ func normalizeSegments(segs []ImpactSegment, fullScale float64) ([]ImpactSegment
 	return out, min(sum/fullScale, 1.0)
 }
 
-// EstimateHardwareImpact computes the additive RAM, CPU, GPU, and Startup Latency stacked segments for the given configuration.
+// EstimateHardwareImpact computes the additive RAM, CPU, GPU, and Startup Latency stacked segments
+// assuming DirectML GPU availability when useGPU is true.
 func EstimateHardwareImpact(enabledModels []string, useGPU bool, numThreads int) HardwareImpact {
+	return EstimateHardwareImpactForProvider(enabledModels, useGPU, numThreads, "directml")
+}
+
+// EstimateHardwareImpactForProvider computes the additive RAM, CPU, GPU/VRAM, and Startup Latency
+// stacked segments for the given configuration and detected ONNX Runtime GPU provider ("directml", "cuda", "coreml", or "cpu").
+func EstimateHardwareImpactForProvider(enabledModels []string, useGPU bool, numThreads int, gpuProvider string) HardwareImpact {
+	return EstimateHardwareImpactForHardware(enabledModels, useGPU, numThreads, LocalHardware{
+		GPUProvider: gpuProvider,
+	})
+}
+
+// EstimateHardwareImpactForHardware computes hardware impact relative to the detected local PC specs
+// and active ONNX Runtime execution provider.
+func EstimateHardwareImpactForHardware(enabledModels []string, useGPU bool, numThreads int, hw LocalHardware) HardwareImpact {
+	return EstimateHardwareImpactForMode(enabledModels, NormalizeComputeMode("", useGPU), numThreads, hw)
+}
+
+// EstimateHardwareImpactForMode computes hardware impact for an explicit local Kokoro compute mode
+// ("gpu", "cpu_fast", or "cpu_low_ram") relative to the detected local PC specs.
+func EstimateHardwareImpactForMode(enabledModels []string, computeMode string, numThreads int, hw LocalHardware) HardwareImpact {
 	if len(enabledModels) == 0 {
 		enabledModels = []string{ModelSupertonic}
+	}
+	mode := NormalizeComputeMode(computeMode, false)
+	normProv := strings.ToLower(strings.TrimSpace(hw.GPUProvider))
+	if normProv == "" {
+		normProv = "cpu"
+	}
+	hw.GPUProvider = normProv
+	hasGPUProvider := normProv == "directml" || normProv == "cuda" || normProv == "coreml"
+	gpuActive := mode == ComputeModeGPU && hasGPUProvider
+	cpuFast := mode == ComputeModeCPUFast || (mode == ComputeModeGPU && !hasGPUProvider)
+	provLabel := "Graphics Card"
+	switch normProv {
+	case "cuda":
+		provLabel = "NVIDIA CUDA"
+	case "directml":
+		provLabel = "Windows GPU"
+	case "coreml":
+		provLabel = "Apple GPU"
+	case "cpu":
+		provLabel = "CPU"
 	}
 	if numThreads <= 0 {
 		numThreads = 4
@@ -548,6 +623,7 @@ func EstimateHardwareImpact(enabledModels []string, useGPU bool, numThreads int)
 	var gpuSegs []ImpactSegment
 	var latSegs []ImpactSegment
 
+	var vramMB int
 	var ramParts, cpuParts, gpuParts, latParts []string
 	ramParts = append(ramParts, fmt.Sprintf("Base %d MB", baseRAMMB))
 
@@ -576,12 +652,24 @@ func EstimateHardwareImpact(enabledModels []string, useGPU bool, numThreads int)
 		var modelIdle, modelActive int
 		var rtf, gpuLoad float64
 
-		if useGPU && spec.SupportsGPU {
+		switch {
+		case gpuActive && spec.SupportsGPU:
 			modelIdle = spec.GPUIdleRAMMB
 			modelActive = spec.GPUActiveRAMMB
+			if normProv == "cuda" {
+				modelIdle += 250
+				modelActive += 300
+			}
 			rtf = spec.GPURTF
 			gpuLoad = 0.65
-		} else {
+			vramMB += 1300
+		case cpuFast && spec.SupportsGPU:
+			// Faster CPU mode runs full-speed weights on CPU (0 MB VRAM).
+			modelIdle = spec.GPUIdleRAMMB
+			modelActive = spec.GPUActiveRAMMB
+			rtf = spec.CPURTF * 0.85
+			gpuLoad = 0.0
+		default:
 			modelIdle = spec.IdleRAMMB
 			modelActive = spec.ActiveRAMMB
 			if numThreads > 4 && (spec.ID == ModelKokoro || spec.ID == ModelKokoroIntl) {
@@ -621,10 +709,10 @@ func EstimateHardwareImpact(enabledModels []string, useGPU bool, numThreads int)
 		if gpuLoad > 0 {
 			gpuSegs = append(gpuSegs, ImpactSegment{
 				FamilyID: spec.ID,
-				Label:    fmt.Sprintf("%s: %.0f%% DirectML", spec.ShortName, gpuLoad*100),
+				Label:    fmt.Sprintf("%s: ~%.1f GB VRAM", spec.ShortName, float64(vramMB)/1024.0),
 				Value:    gpuLoad,
 			})
-			gpuParts = append(gpuParts, fmt.Sprintf("%s %.0f%% GPU", spec.ShortName, gpuLoad*100))
+			gpuParts = append(gpuParts, fmt.Sprintf("%s ~%.1f GB VRAM", spec.ShortName, float64(vramMB)/1024.0))
 		}
 
 		latSegs = append(latSegs, ImpactSegment{
@@ -646,40 +734,75 @@ func EstimateHardwareImpact(enabledModels []string, useGPU bool, numThreads int)
 	} else if activeMB >= 650 {
 		ramTier = "Moderate"
 	}
-	ramText := fmt.Sprintf("~%d MB Idle / ~%d MB Active (%s)", idleMB, activeMB, ramTier)
+	var ramText string
+	if hw.TotalRAMMB > 0 {
+		pct := float64(activeMB) * 100.0 / float64(hw.TotalRAMMB)
+		switch {
+		case pct >= 12.0:
+			ramTier = "High"
+		case pct >= 5.5:
+			ramTier = "Moderate"
+		default:
+			ramTier = "Low"
+		}
+		ramText = fmt.Sprintf("~%.1f GB of your %.0f GB RAM (%.0f%% — %s)", float64(activeMB)/1024.0, float64(hw.TotalRAMMB)/1024.0, pct, ramTier)
+	} else {
+		ramText = fmt.Sprintf("~%d MB Idle / ~%d MB Active (%s)", idleMB, activeMB, ramTier)
+	}
 	ramBarText := fmt.Sprintf("~%d MB Total (%s)", activeMB, strings.Join(ramParts, " + "))
 
+	shortGPU := shortGPUDisplayName(hw.GPUName)
 	var gpuText, gpuBarText string
 	switch {
 	case len(normGPUSegs) > 0:
-		gpuText = "Active (DirectML FP32 — fast ~0.3s speech start, uses ~590 MB extra RAM)"
+		if hw.VRAMTotalMB > 0 && shortGPU != "" {
+			gpuText = fmt.Sprintf("Using Graphics Card — ~%.1f GB of your %.0f GB VRAM + ~%.1f GB RAM (%s, ~0.3s start)", float64(vramMB)/1024.0, float64(hw.VRAMTotalMB)/1024.0, float64(activeMB)/1024.0, shortGPU)
+		} else {
+			gpuText = fmt.Sprintf("Using Graphics Card (%s) — ~%.1f GB VRAM + ~%.1f GB RAM (~0.3s start)", provLabel, float64(vramMB)/1024.0, float64(activeMB)/1024.0)
+		}
 		gpuBarText = strings.Join(gpuParts, " + ")
-	case useGPU:
-		gpuText = "0% GPU (Enabled models use CPU SIMD; only Kokoro-82M uses DirectML)"
-		gpuBarText = "0% GPU (Selected models run on CPU)"
+	case cpuFast && hasKokoro:
+		if hw.VRAMTotalMB > 0 && shortGPU != "" {
+			gpuText = fmt.Sprintf("Not using GPU — 0 MB of your %.0f GB VRAM (%s free for gaming)", float64(hw.VRAMTotalMB)/1024.0, shortGPU)
+		} else {
+			gpuText = "Not using GPU — 0 MB VRAM used (running Kokoro on CPU — Faster)"
+		}
+		gpuBarText = "Running on CPU — Faster Mode (0 MB VRAM)"
+	case mode == ComputeModeGPU:
+		gpuText = "Not using GPU — selected voice packs run on CPU (0 MB VRAM)"
+		gpuBarText = "0 MB VRAM (CPU-only voice packs)"
 	default:
-		gpuText = "0% GPU (CPU-only mode — saves ~590 MB RAM)"
-		gpuBarText = "CPU Only (0% GPU)"
+		if hw.VRAMTotalMB > 0 && shortGPU != "" {
+			gpuText = fmt.Sprintf("Not using GPU — 0 MB of your %.0f GB VRAM (%s free for gaming)", float64(hw.VRAMTotalMB)/1024.0, shortGPU)
+		} else {
+			gpuText = "Not using GPU — 0 MB VRAM used (CPU Low-RAM mode)"
+		}
+		gpuBarText = "Running on CPU — Low RAM Mode (0 MB VRAM)"
 	}
 
 	speedFactor := 1.0
 	if worstCPURTF > 0 {
 		speedFactor = 1.0 / worstCPURTF
 	}
+	threadTarget := numThreads
+	threadSuffix := fmt.Sprintf("%d worker threads", threadTarget)
+	if hw.CPUThreads > 0 {
+		threadSuffix = fmt.Sprintf("%d of your %d CPU threads", min(threadTarget, hw.CPUThreads), hw.CPUThreads)
+	}
 	var cpuText string
 	switch {
-	case useGPU && hasKokoro && len(enabledModels) == 1:
-		cpuText = "Low (~9% — Kokoro inference offloaded to DirectML GPU)"
+	case gpuActive && hasKokoro && len(enabledModels) == 1:
+		cpuText = "Light (~9% — your graphics card handles Kokoro speech)"
 	case worstCPURTF <= 0.10:
-		cpuText = fmt.Sprintf("Ultra-Low (~%.2fx RTF — ~%.0fx faster than real-time on %d CPU threads)", worstCPURTF, speedFactor, numThreads)
+		cpuText = fmt.Sprintf("Ultra-Light (~%.0fx faster than real-time across %s)", speedFactor, threadSuffix)
 	case worstCPURTF <= 0.30:
-		cpuText = fmt.Sprintf("Low-Moderate (~%.2fx peak RTF — ~%.1fx faster than real-time on %d threads; ~3x Supertonic CPU)", worstCPURTF, speedFactor, numThreads)
+		cpuText = fmt.Sprintf("Light-Moderate (~%.1fx faster than real-time across %s)", speedFactor, threadSuffix)
 	case worstCPURTF <= 0.50:
-		cpuText = fmt.Sprintf("Moderate (~%.2fx peak RTF — ~%.1fx faster than real-time on %d CPU threads)", worstCPURTF, speedFactor, numThreads)
+		cpuText = fmt.Sprintf("Moderate (~%.1fx faster than real-time across %s)", speedFactor, threadSuffix)
 	default:
-		cpuText = fmt.Sprintf("High during synthesis (~%.2fx peak RTF — ~%.1fx real-time on %d CPU threads)", worstCPURTF, speedFactor, numThreads)
+		cpuText = fmt.Sprintf("Heavy while speaking (~%.1fx real-time across %s)", speedFactor, threadSuffix)
 	}
-	cpuBarText := fmt.Sprintf("%.0f%% Combined CPU Scale (%s)", sumCPURTF*100, strings.Join(cpuParts, " + "))
+	cpuBarText := fmt.Sprintf("%.0f%% Combined CPU Load (%s)", sumCPURTF*100, strings.Join(cpuParts, " + "))
 
 	estLeadSec := max(worstCPURTF*3.5, 0.18)
 	var latencyText string
@@ -689,22 +812,47 @@ func EstimateHardwareImpact(enabledModels []string, useGPU bool, numThreads int)
 	case estLeadSec <= 1.4:
 		latencyText = fmt.Sprintf("Fast (~%.1fs max delay before speaking)", estLeadSec)
 	default:
-		latencyText = fmt.Sprintf("Noticeable Delay (up to ~%.1fs CPU crunch on slowest loaded model)", estLeadSec)
+		latencyText = fmt.Sprintf("Noticeable Delay (up to ~%.1fs CPU work before speaking)", estLeadSec)
 	}
 	latencyBarText := strings.Join(latParts, "  |  ")
+
+	gpuHostRAMGB := 1.3
+	if normProv == "cuda" {
+		gpuHostRAMGB = 1.6
+	}
+	var recommendation string
+	switch {
+	case hasGPUProvider && hasKokoro && hw.VRAMTotalMB > 0 && hw.VRAMTotalMB < 6000:
+		recommendation = "Recommended: Choose CPU (Faster) or CPU (Low RAM) to keep VRAM free for games (or use Supertonic for instant CPU voices)."
+	case hasGPUProvider && hasKokoro:
+		recommendation = fmt.Sprintf("Recommended: Graphics Card (GPU) gives instant (~0.3s) Kokoro speech (~1.3 GB VRAM + ~%.1f GB RAM), or choose CPU (Faster) to keep 0 MB GPU VRAM used.", gpuHostRAMGB)
+	case !hasGPUProvider && hasKokoro && hw.TotalRAMMB >= 14000:
+		recommendation = "This build runs Kokoro on your CPU (0 GPU memory used). Recommended: Choose CPU (Faster) for quicker speech, or switch to Supertonic for instant CPU voices."
+	case !hasGPUProvider && hasKokoro:
+		recommendation = "This build runs Kokoro on your CPU (0 GPU memory used). Recommended: Choose CPU (Low RAM) to save ~600 MB RAM, or switch to Supertonic for instant CPU voices."
+	default:
+		recommendation = "Recommended: Current voice packs run lightly on your CPU with 0 GPU VRAM used."
+	}
 
 	var notice string
 	switch {
 	case len(enabledModels) > 1:
-		notice = fmt.Sprintf("💡 Multi-Model Mode: %d voice packs are loaded simultaneously in RAM (~%d MB total). Each model's additive RAM, CPU, GPU, and startup delay is shown in its matching color above.", len(enabledModels), activeMB)
-	case !useGPU && hasKokoro && !hasFastCPUModel:
-		notice = "💡 Tradeoff Note: Running Kokoro-82M on CPU (Use GPU unchecked) cuts RAM from ~1.3 GB down to ~710 MB, but its 82M-parameter INT8 network takes ~2.5s–3.5s to crunch a sentence before speaking. Enable Supertonic INT8 alongside or instead of Kokoro for instant (~0.2s) CPU voices."
-	case useGPU && hasKokoro:
-		notice = "💡 Tradeoff Note: DirectML GPU acceleration makes Kokoro-82M start speaking almost instantly (~0.3s), at the cost of ~1.3 GB process RAM for FP32 GPU staging buffers."
+		notice = fmt.Sprintf("Multi-Pack Mode: %d voice packs are loaded in RAM (~%d MB total). Each pack's RAM, CPU, GPU, and startup delay is shown above.", len(enabledModels), activeMB)
+	case mode == ComputeModeCPULowRAM && hasKokoro && !hasFastCPUModel:
+		notice = "CPU (Low RAM) keeps Kokoro around ~710 MB RAM (0 MB VRAM), with ~2.5–3.5s delay before speaking. Switch to CPU (Faster) for quicker CPU speed or Supertonic for instant (~0.2s) CPU voices."
+	case cpuFast && hasKokoro:
+		notice = "CPU (Faster) keeps Kokoro on your CPU (0 MB VRAM) and uses ~1.3 GB RAM for faster speech than Low RAM mode. Use Graphics Card (GPU) when available for instant (~0.3s) speech, or Supertonic for instant (~0.2s) CPU voices."
+	case gpuActive && hasKokoro:
+		notice = fmt.Sprintf("Graphics Card (GPU) gives Kokoro instant (~0.3s) speech start using both ~%.1f GB GPU VRAM and ~%.1f GB system RAM (restart TownCrier after switching off GPU to fully release driver memory).", float64(vramMB)/1024.0, float64(activeMB)/1024.0)
 	case hasFastCPUModel && !hasKokoro:
-		notice = "💡 Tradeoff Note: Supertonic INT8 uses ~6% CPU (~0.06x RTF, ~600 MB total RAM) via 6x temporal compression, while Kitten Nano INT8 uses ~18%–25% CPU (~3x more CPU math in its iSTFTNet conv vocoder) in exchange for the smallest 24 MB model weights (~545 MB total RAM)."
+		notice = "Fast CPU Mode: Supertonic uses very little CPU (~6%) and ~600 MB total RAM with instant (~0.2s) speech; Kitten Nano trims weight size further (~545 MB RAM) with slightly more CPU work."
 	default:
-		notice = fmt.Sprintf("💡 Active Packs: %d model family(s) loaded in RAM (~%d MB active).", len(enabledModels), activeMB)
+		notice = fmt.Sprintf("Active Packs: %d voice pack(s) loaded in RAM (~%d MB active).", len(enabledModels), activeMB)
+	}
+	if hwSummary := formatLocalHardwareSummary(hw); hwSummary != "" {
+		notice = hwSummary + " " + recommendation + "\n" + notice
+	} else {
+		notice = recommendation + "\n" + notice
 	}
 
 	return HardwareImpact{
@@ -719,6 +867,8 @@ func EstimateHardwareImpact(enabledModels []string, useGPU bool, numThreads int)
 		CPUBarText:      cpuBarText,
 		CPUSegments:     normCPUSegs,
 		GPUMeter:        gpuMeter,
+		VRAMMB:          vramMB,
+		GPUProvider:     normProv,
 		GPUText:         gpuText,
 		GPUBarText:      gpuBarText,
 		GPUSegments:     normGPUSegs,
@@ -727,5 +877,7 @@ func EstimateHardwareImpact(enabledModels []string, useGPU bool, numThreads int)
 		LatencyBarText:  latencyBarText,
 		LatencySegments: normLatSegs,
 		TradeoffNotice:  notice,
+		Recommendation:  recommendation,
+		HostHardware:    hw,
 	}
 }

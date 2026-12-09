@@ -26,6 +26,7 @@ type Router struct {
 	mu             sync.Mutex
 	nowFn          func() time.Time
 	pronouns       *PronounCache
+	voiceTracker   *ChatterVoiceTracker
 	voicePoolFn    func(cfg *config.Config) []string
 	lastSpeakerKey string
 	lastSpokenName string
@@ -35,9 +36,42 @@ type Router struct {
 // NewRouter creates a new speech router.
 func NewRouter() *Router {
 	return &Router{
-		nowFn:    time.Now,
-		pronouns: NewPronounCache(),
+		nowFn:        time.Now,
+		pronouns:     NewPronounCache(),
+		voiceTracker: NewChatterVoiceTracker(),
 	}
+}
+
+func (r *Router) chatterVoiceTracker() *ChatterVoiceTracker {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.voiceTracker == nil {
+		r.voiceTracker = NewChatterVoiceTracker()
+	}
+	return r.voiceTracker
+}
+
+// ResetChatterVoices clears active session chatter-to-voice collision-avoidance assignments.
+func (r *Router) ResetChatterVoices() {
+	r.chatterVoiceTracker().Reset()
+}
+
+// RecordChatterVoice commits the chosen voice for a message chatter into the session collision tracker.
+func (r *Router) RecordChatterVoice(event *Event, voiceID string) {
+	if event == nil || event.Kind != EventKindMessage || strings.TrimSpace(voiceID) == "" {
+		return
+	}
+	handle := strings.TrimSpace(event.UserName)
+	if handle == "" {
+		handle = strings.TrimSpace(event.DisplayName)
+	}
+	if handle == "" {
+		handle = strings.TrimSpace(event.UserID)
+	}
+	if handle == "" {
+		return
+	}
+	r.chatterVoiceTracker().Commit(event.Platform, handle, voiceID)
 }
 
 // PronounCache returns the router's two-tier pronoun cache.
@@ -67,7 +101,12 @@ func (r *Router) availableVoices(cfg *config.Config) []string {
 		}
 	}
 	if cfg != nil {
-		return tts.VoiceIDsForModels(cfg.TTS.EffectiveEnabledModels())
+		models := cfg.TTS.EffectiveEnabledModels()
+		pool := tts.VoiceIDsForModels(models)
+		if cfg.GlobalChatRules.AutoBlendCount > 0 {
+			pool = append(pool, tts.AutoVoiceIDsForModels(models)...)
+		}
+		return pool
 	}
 	return tts.VoiceIDsForModels([]string{"supertonic"})
 }
@@ -259,16 +298,22 @@ func (r *Router) ResolveWithOptions(event *Event, cfg *config.Config, commitStat
 			handle = strings.TrimSpace(event.UserID)
 		}
 		permittedPool := FilterPermittedVoices(r.availableVoices(cfg), cfg.GlobalChatRules.DisabledChatterVoices)
-		voiceID = SelectSmartChatterVoice(
-			event.Platform,
-			handle,
-			event.DisplayName,
-			permittedPool,
-			effectiveDefaultVoice,
-			smartGender,
-			cfg.GlobalChatRules.UnknownGenderPolicy,
-			r.PronounCache(),
-		)
+		var reserved []string
+		if cfg.GlobalChatRules.AvoidReservedChatterVoices {
+			reserved = collectReservedChatterVoices(cfg, effectiveDefaultVoice)
+		}
+		voiceID = r.chatterVoiceTracker().Select(ChatterVoiceSelectOptions{
+			Platform:        event.Platform,
+			UserName:        handle,
+			DisplayName:     event.DisplayName,
+			AvailableVoices: permittedPool,
+			DefaultVoice:    effectiveDefaultVoice,
+			SmartGender:     smartGender,
+			UnknownPolicy:   cfg.GlobalChatRules.UnknownGenderPolicy,
+			Pronouns:        r.PronounCache(),
+			ReservedVoices:  reserved,
+			Commit:          commitState,
+		})
 	}
 	if voiceID == "" {
 		voiceID = effectiveDefaultVoice
@@ -370,6 +415,8 @@ func (r *Router) formatEventText(event *Event, spokenName string, pCfg config.Pl
 			}
 		case EventKindRaid:
 			template = "{user} is raiding with {count} viewers!"
+		case EventKindOutgoingRaid:
+			template = "Raiding {user} with {count} viewers!"
 		case EventKindFollow:
 			template = "{user} is now following!"
 		case EventKindWatchStreak:
@@ -467,6 +514,28 @@ func (r *Router) formatEventText(event *Event, spokenName string, pCfg config.Pl
 	out := strings.TrimSpace(replacer.Replace(template))
 	out = strings.TrimRight(out, ":- ")
 	return strings.TrimSpace(out)
+}
+
+func collectReservedChatterVoices(cfg *config.Config, effectiveDefaultVoice string) []string {
+	var reserved []string
+	if v := strings.TrimSpace(effectiveDefaultVoice); v != "" {
+		reserved = append(reserved, v)
+	}
+	if cfg == nil {
+		return reserved
+	}
+	if v := strings.TrimSpace(cfg.GlobalChatRules.DefaultVoice); v != "" {
+		reserved = append(reserved, v)
+	}
+	for _, viewer := range cfg.Viewers {
+		if viewer.Ignored {
+			continue
+		}
+		if v := strings.TrimSpace(viewer.Voice); v != "" {
+			reserved = append(reserved, v)
+		}
+	}
+	return reserved
 }
 
 func formatAmount(amount float64) string {

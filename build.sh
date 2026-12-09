@@ -6,6 +6,9 @@ set -euo pipefail
 #   ./build.sh          # Run lint, test, build Windows & Linux binaries, and package into dist/
 #   ./build.sh win      # Build Windows GUI executable into build/bin/TownCrier.exe
 #   ./build.sh linux    # Build Linux GUI executable into build/bin/towncrier
+#   ./build.sh worker   # Build headless Linux remote processing worker into build/bin/towncrier-worker
+#   ./build.sh worker-win # Build Windows GUI remote processing worker + setup installer into build/bin/
+#   ./build.sh worker-win-cuda # Stage local Windows CUDA 12 + cuDNN 9 worker in build/bin/worker-cuda/
 #   ./build.sh mac      # Build macOS GUI executable into build/bin/towncrier
 #   ./build.sh wasm     # Build PoundControl WASM plugin into build/bin/poundcontrol-towncrier.wasm
 #   ./build.sh lint     # Run go fix --diff and golangci-lint-v2
@@ -21,11 +24,12 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
 BIN_DIR="$BUILD_DIR/bin"
 DIST_DIR="$ROOT_DIR/dist"
+SHARED_CACHE_DIR="${TOWNCRIER_BUILD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/towncrier-build}"
 DEFAULT_VER=$(grep -E '^[[:space:]]*Version[[:space:]]*=' "$ROOT_DIR/FyneApp.toml" 2>/dev/null | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
 VERSION="${VERSION:-${DEFAULT_VER:-0.1.0-dev}}"
 
-mkdir -p "$BUILD_DIR" "$BIN_DIR" "$DIST_DIR" "$ROOT_DIR/cmd/launcher/payload" "$ROOT_DIR/cmd/installer/payload"
-touch "$ROOT_DIR/cmd/launcher/payload/placeholder.txt" "$ROOT_DIR/cmd/installer/payload/placeholder.txt"
+mkdir -p "$BUILD_DIR" "$BIN_DIR" "$DIST_DIR" "$ROOT_DIR/cmd/launcher/payload" "$ROOT_DIR/cmd/installer/payload" "$ROOT_DIR/cmd/worker-launcher/payload" "$ROOT_DIR/cmd/worker-installer/payload"
+touch "$ROOT_DIR/cmd/launcher/payload/placeholder.txt" "$ROOT_DIR/cmd/installer/payload/placeholder.txt" "$ROOT_DIR/cmd/worker-launcher/payload/placeholder.txt" "$ROOT_DIR/cmd/worker-installer/payload/placeholder.txt"
 
 if command -v git &>/dev/null && [ -d "$ROOT_DIR/.git" ] && [ -d "$ROOT_DIR/.githooks" ]; then
     git -C "$ROOT_DIR" config core.hooksPath .githooks 2>/dev/null || true
@@ -46,8 +50,38 @@ fi
 
 fetch_dlls() {
     echo "==> Verifying Windows runtime DLLs in $BIN_DIR..."
+    local dml_cache="$SHARED_CACHE_DIR/sherpa-directml-v1.13.8"
+    local dml_url="${SHERPA_DIRECTML_URL:-https://github.com/mrpoundsign/TownCrier/releases/download/sherpa-directml-v1.13.8/sherpa-onnx-v1.13.8-win-x64-directml.zip}"
+
+    if [ "${SHERPA_DIRECTML_SKIP:-0}" != "1" ]; then
+        if [ ! -f "$dml_cache/DirectML.dll" ] || [ ! -f "$dml_cache/onnxruntime.dll" ] || [ ! -f "$dml_cache/sherpa-onnx-c-api.dll" ]; then
+            if command -v curl &>/dev/null; then
+                local tmp_zip="$BUILD_DIR/sherpa-directml.zip"
+                if curl -fsSL --retry 2 --connect-timeout 5 -o "$tmp_zip" "$dml_url" 2>/dev/null; then
+                    mkdir -p "$dml_cache"
+                    if command -v unzip &>/dev/null; then
+                        unzip -oq "$tmp_zip" -d "$dml_cache"
+                    else
+                        python3 -c "import zipfile; zipfile.ZipFile('$tmp_zip').extractall('$dml_cache')"
+                    fi
+                    rm -f "$tmp_zip"
+                    echo "✓ Downloaded Windows DirectML runtime bundle into $dml_cache"
+                else
+                    rm -f "$tmp_zip"
+                fi
+            fi
+        fi
+
+        if [ -f "$dml_cache/DirectML.dll" ] && [ -f "$dml_cache/onnxruntime.dll" ] && [ -f "$dml_cache/sherpa-onnx-c-api.dll" ]; then
+            cp -f "$dml_cache/"*.dll "$BIN_DIR/"
+            echo "✓ Copied Windows DirectML runtime DLLs from $dml_cache to $BIN_DIR"
+            return 0
+        fi
+    fi
+
+    rm -f "$BIN_DIR/DirectML.dll"
     if [ ! -f "$BIN_DIR/onnxruntime.dll" ] || [ ! -f "$BIN_DIR/sherpa-onnx-c-api.dll" ]; then
-        echo "--> Fetching sherpa-onnx Windows x64 DLLs from Go module cache..."
+        echo "--> Fetching sherpa-onnx Windows x64 DLLs from Go module cache (CPU runtime)..."
         go mod download github.com/k2-fsa/sherpa-onnx-go-windows 2>/dev/null || true
         local win_mod_dir
         win_mod_dir=$(go list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-windows 2>/dev/null || true)
@@ -160,6 +194,8 @@ passed = skipped = failed = col = 0
 outputs = collections.defaultdict(list)
 non_json = []
 failed_tests = []
+failed_pkgs = set()
+running = set()
 build_failed = False
 
 def emit(ch):
@@ -183,24 +219,36 @@ for line in sys.stdin:
     pkg = ev.get("Package") or ev.get("ImportPath") or ""
     test = ev.get("Test") or ""
     key = (pkg, test)
-    if act in ("output", "build-output"):
+    if act == "run" and test:
+        running.add(key)
+    elif act in ("output", "build-output"):
         txt = ev.get("Output", "")
         if txt:
             outputs[key].append(txt)
     elif act == "pass" and test:
+        running.discard(key)
         passed += 1
         emit(".")
     elif act == "skip" and test:
+        running.discard(key)
         skipped += 1
         emit("s")
     elif act == "fail" and test:
+        running.discard(key)
         failed += 1
         failed_tests.append(key)
         emit("F")
     elif act in ("fail", "build-fail") and not test:
         build_failed = True
+        if pkg:
+            failed_pkgs.add(pkg)
         if key not in failed_tests:
             failed_tests.append(key)
+
+if build_failed:
+    for rkey in sorted(running):
+        if rkey[0] in failed_pkgs and rkey not in failed_tests:
+            failed_tests.append(rkey)
 
 if col > 0:
     sys.stdout.write("\n")
@@ -247,8 +295,60 @@ print(f"Summary: {passed} passed, {skipped} skipped")
 }
 
 run_test() {
-    run_test_quiet "Unit tests (with race detector)" go test -race -timeout 180s -count=1 ./...
-    run_test_quiet "Concurrent race stress tests (-count=5)" go test -race -timeout 180s -count=5 ./internal/app/... ./pkg/queue/... ./pkg/platform/... ./internal/eventlog/...
+    local -a non_ui_pkgs
+    mapfile -t non_ui_pkgs < <(go list ./... | grep -v '/internal/ui$' || true)
+
+    run_parallel_group() {
+        local -a pids=()
+        local -a logs=()
+        local idx=0
+        while [ "$#" -gt 0 ]; do
+            local label="$1"
+            shift
+            local cmd="$1"
+            shift
+            local log_file="$BUILD_DIR/test_job_${idx}.log"
+            logs+=("$log_file")
+            (
+                set -euo pipefail
+                eval "$cmd"
+            ) >"$log_file" 2>&1 &
+            pids+=("$!")
+            idx=$((idx + 1))
+        done
+
+        local failed=0
+        local i
+        for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+                failed=1
+            fi
+            cat "${logs[$i]}"
+            rm -f "${logs[$i]}"
+        done
+        if [ "$failed" -ne 0 ]; then
+            exit 1
+        fi
+    }
+
+    if [ "${CI:-}" = "true" ]; then
+        run_test_quiet 'Unit tests — non-UI (with race detector)' go test -race -timeout 360s -count=1 "${non_ui_pkgs[@]}"
+        run_parallel_group \
+            "ui-1" "run_test_quiet 'Unit tests — UI [A-H] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[A-H]' ./internal/ui" \
+            "ui-2" "run_test_quiet 'Unit tests — UI [I-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[I-P]' ./internal/ui" \
+            "ui-3" "run_test_quiet 'Unit tests — UI [^A-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[^A-P]' ./internal/ui"
+    else
+        run_parallel_group \
+            "non-ui" "run_test_quiet 'Unit tests — non-UI (with race detector)' go test -race -timeout 360s -count=1 ${non_ui_pkgs[*]}" \
+            "ui-1" "run_test_quiet 'Unit tests — UI [A-H] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[A-H]' ./internal/ui" \
+            "ui-2" "run_test_quiet 'Unit tests — UI [I-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[I-P]' ./internal/ui" \
+            "ui-3" "run_test_quiet 'Unit tests — UI [^A-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[^A-P]' ./internal/ui"
+    fi
+
+    run_parallel_group \
+        "stress-core" "run_test_quiet 'Concurrent race stress tests (-count=5)' go test -race -timeout 360s -count=5 ./internal/app/... ./internal/ws/... ./internal/bot/... ./internal/eventlog/... ./pkg/queue/... ./pkg/platform/... ./pkg/audio/... ./pkg/stt/... ./pkg/tts/... ./pkg/translate/..." \
+        "stress-plugin" "run_test_quiet 'Plugin host race stress tests (-short -count=5)' go test -race -short -timeout 360s -count=5 ./internal/pluginhost/..." \
+        "stress-ui" "run_test_quiet 'UI concurrency & shutdown race tests (-count=5)' go test -race -timeout 360s -count=5 -run 'Test.*(Race|Concurrent|CloseTimeout|QuitWatchdog)' ./internal/ui/..."
 }
 
 run_screenshots() {
@@ -344,6 +444,7 @@ build_win() {
     cp -f "$BIN_DIR/onnxruntime.dll" "$launcher_stage/"
     cp -f "$BIN_DIR/sherpa-onnx-c-api.dll" "$launcher_stage/"
     cp -f "$BIN_DIR/sherpa-onnx-cxx-api.dll" "$launcher_stage/"
+    [ -f "$BIN_DIR/DirectML.dll" ] && cp -f "$BIN_DIR/DirectML.dll" "$launcher_stage/"
     pack_payload "$launcher_stage" "$payload_dir"
     rm -rf "$launcher_stage"
 
@@ -352,6 +453,7 @@ build_win() {
     cp -f "$BIN_DIR/onnxruntime.dll" "$inst_stage/"
     cp -f "$BIN_DIR/sherpa-onnx-c-api.dll" "$inst_stage/"
     cp -f "$BIN_DIR/sherpa-onnx-cxx-api.dll" "$inst_stage/"
+    [ -f "$BIN_DIR/DirectML.dll" ] && cp -f "$BIN_DIR/DirectML.dll" "$inst_stage/"
     cp -f "$BIN_DIR/poundcontrol-towncrier.wasm" "$inst_stage/"
     [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$inst_stage/"
     [ -f "$ROOT_DIR/THIRDPARTY_NOTICES.md" ] && cp -f "$ROOT_DIR/THIRDPARTY_NOTICES.md" "$inst_stage/"
@@ -607,6 +709,240 @@ with zipfile.ZipFile('$zip_file', 'w', zipfile.ZIP_DEFLATED) as zf:
         cp -f "$BIN_DIR/poundcontrol-towncrier.wasm" "$DIST_DIR/poundcontrol-towncrier.wasm"
         echo "✓ Successfully packaged $DIST_DIR/poundcontrol-towncrier.wasm"
     fi
+
+    if [ -f "$BIN_DIR/TownCrier-Worker.exe" ]; then
+        local worker_zip="$DIST_DIR/TownCrier-Worker-v${VERSION}-windows-amd64.zip"
+        echo "==> Packaging TownCrier Worker Windows portable distribution into $worker_zip..."
+        rm -f "$worker_zip"
+        mkdir -p "$staging"
+        cp "$BIN_DIR/TownCrier-Worker.exe" "$staging/"
+        [ -f "$ROOT_DIR/THIRDPARTY_NOTICES.md" ] && cp -f "$ROOT_DIR/THIRDPARTY_NOTICES.md" "$staging/"
+        [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$staging/"
+        if command -v zip &>/dev/null; then
+            (cd "$staging" && zip -q -r "$worker_zip" .)
+        else
+            python3 -c "
+import os, zipfile
+with zipfile.ZipFile('$worker_zip', 'w', zipfile.ZIP_DEFLATED) as zf:
+    for root, _, files in os.walk('$staging'):
+        for file in files:
+            p = os.path.join(root, file)
+            zf.write(p, os.path.relpath(p, '$staging'))
+"
+        fi
+        rm -rf "$staging"
+        echo "✓ Successfully packaged $worker_zip"
+    fi
+
+    if [ -f "$BIN_DIR/TownCrier-Worker-Setup.exe" ]; then
+        local worker_setup="$DIST_DIR/TownCrier-Worker-v${VERSION}-windows-amd64-setup.exe"
+        cp -f "$BIN_DIR/TownCrier-Worker-Setup.exe" "$worker_setup"
+        echo "✓ Successfully packaged $worker_setup"
+    fi
+}
+
+build_worker() {
+    fetch_linux_libs
+    echo "==> Building towncrier-worker (Linux headless remote processing server v${VERSION})..."
+    local norm_ver="${VERSION#v}"
+    CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+        go build -trimpath \
+        -ldflags="-s -w -X main.AppVersion=${norm_ver} -extldflags '-Wl,-rpath,\$ORIGIN'" \
+        -o "$BIN_DIR/towncrier-worker" ./cmd/towncrier-worker
+    echo "✓ Built $BIN_DIR/towncrier-worker"
+}
+
+build_worker_win() {
+    fetch_dlls
+    bash "$ROOT_DIR/scripts/build-whisper-vulkan.sh" win
+
+    local norm_ver="${VERSION#v}"
+    local payload_dir="$ROOT_DIR/cmd/worker-launcher/payload"
+    local inst_payload_dir="$ROOT_DIR/cmd/worker-installer/payload"
+    local launcher_stage="$BUILD_DIR/worker_launcher_payload_stage_win"
+    local inst_stage="$BUILD_DIR/worker_installer_payload_stage_win"
+    local core_syso="$ROOT_DIR/cmd/towncrier-worker-gui/rsrc_windows_amd64.syso"
+    local launcher_syso="$ROOT_DIR/cmd/worker-launcher/rsrc_windows_amd64.syso"
+    local installer_syso="$ROOT_DIR/cmd/worker-installer/rsrc_windows_amd64.syso"
+    trap 'rm -rf "$BUILD_DIR/worker_launcher_payload_stage_win" "$BUILD_DIR/worker_installer_payload_stage_win"; clean_payload_dir "$ROOT_DIR/cmd/worker-launcher/payload"; clean_payload_dir "$ROOT_DIR/cmd/worker-installer/payload"; rm -f "$ROOT_DIR/cmd/towncrier-worker-gui/rsrc_windows_amd64.syso" "$ROOT_DIR/cmd/worker-launcher/rsrc_windows_amd64.syso" "$ROOT_DIR/cmd/worker-installer/rsrc_windows_amd64.syso"' RETURN
+
+    echo "==> Generating Windows icon, DPI manifest, and version resources (.syso) for TownCrier Worker..."
+    generate_winres_syso "$ROOT_DIR/cmd/towncrier-worker-gui/rsrc" "TownCrier Worker" "TownCrier LAN Processing Worker" "TownCrier-Worker.exe"
+    generate_winres_syso "$ROOT_DIR/cmd/worker-launcher/rsrc" "TownCrier Worker" "TownCrier Worker Portable Single-File Launcher" "TownCrier-Worker.exe"
+    generate_winres_syso "$ROOT_DIR/cmd/worker-installer/rsrc" "TownCrier Worker Setup" "TownCrier Worker Guided Setup Installer" "TownCrier-Worker-Setup.exe"
+
+    echo "==> Building towncrier-worker-core.exe v${norm_ver} (CGO + MinGW)..."
+    CC=x86_64-w64-mingw32-gcc CGO_ENABLED=1 GOOS=windows GOARCH=amd64 \
+        go build -trimpath -ldflags="-H windowsgui -s -w -X main.AppVersion=v${norm_ver} -extldflags '-static-libgcc'" \
+        -o "$BIN_DIR/towncrier-worker-core.exe" ./cmd/towncrier-worker-gui
+    echo "✓ Built $BIN_DIR/towncrier-worker-core.exe"
+
+    echo "==> Packing compressed Windows payload for TownCrier-Worker launcher & setup installer..."
+    rm -rf "$launcher_stage" "$inst_stage"
+    mkdir -p "$launcher_stage" "$inst_stage"
+    cp -f "$BIN_DIR/towncrier-worker-core.exe" "$launcher_stage/"
+    cp -f "$BIN_DIR/towncrier-whisper.exe" "$launcher_stage/"
+    cp -f "$BIN_DIR/onnxruntime.dll" "$launcher_stage/"
+    cp -f "$BIN_DIR/sherpa-onnx-c-api.dll" "$launcher_stage/"
+    cp -f "$BIN_DIR/sherpa-onnx-cxx-api.dll" "$launcher_stage/"
+    [ -f "$BIN_DIR/DirectML.dll" ] && cp -f "$BIN_DIR/DirectML.dll" "$launcher_stage/"
+    pack_payload "$launcher_stage" "$payload_dir"
+    rm -rf "$launcher_stage"
+
+    cp -f "$BIN_DIR/towncrier-worker-core.exe" "$inst_stage/"
+    cp -f "$BIN_DIR/towncrier-whisper.exe" "$inst_stage/"
+    cp -f "$BIN_DIR/onnxruntime.dll" "$inst_stage/"
+    cp -f "$BIN_DIR/sherpa-onnx-c-api.dll" "$inst_stage/"
+    cp -f "$BIN_DIR/sherpa-onnx-cxx-api.dll" "$inst_stage/"
+    [ -f "$BIN_DIR/DirectML.dll" ] && cp -f "$BIN_DIR/DirectML.dll" "$inst_stage/"
+    [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$inst_stage/"
+    [ -f "$ROOT_DIR/THIRDPARTY_NOTICES.md" ] && cp -f "$ROOT_DIR/THIRDPARTY_NOTICES.md" "$inst_stage/"
+    pack_payload "$inst_stage" "$inst_payload_dir"
+    rm -rf "$inst_stage"
+
+    echo "==> Building standalone TownCrier-Worker.exe v${norm_ver}..."
+    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+        go build -trimpath -ldflags="-H windowsgui -s -w -X main.AppVersion=${norm_ver}" \
+        -o "$BIN_DIR/TownCrier-Worker.exe" ./cmd/worker-launcher
+
+    echo "==> Building Fyne GUI installer TownCrier-Worker-Setup.exe v${norm_ver} (-tags nosherpa)..."
+    CC=x86_64-w64-mingw32-gcc CGO_ENABLED=1 GOOS=windows GOARCH=amd64 \
+        go build -tags nosherpa -trimpath -ldflags="-H windowsgui -s -w -X main.AppVersion=${norm_ver} -extldflags '-static-libgcc'" \
+        -o "$BIN_DIR/TownCrier-Worker-Setup.exe" ./cmd/worker-installer
+
+    if command -v x86_64-w64-mingw32-objdump &>/dev/null; then
+        echo "==> Verifying TownCrier-Worker-Setup.exe DLL Dependencies..."
+        x86_64-w64-mingw32-objdump -p "$BIN_DIR/TownCrier-Worker-Setup.exe" | grep "DLL Name"
+    fi
+
+    clean_payload_dir "$payload_dir"
+    clean_payload_dir "$inst_payload_dir"
+    rm -f "$core_syso" "$launcher_syso" "$installer_syso"
+    trap - RETURN
+
+    echo "✓ Successfully built standalone single-file $BIN_DIR/TownCrier-Worker.exe and $BIN_DIR/TownCrier-Worker-Setup.exe"
+}
+
+build_worker_win_cuda() {
+    bash "$ROOT_DIR/scripts/build-whisper-vulkan.sh" win
+
+    local norm_ver="${VERSION#v}"
+    local cuda_cache="$SHARED_CACHE_DIR/win-cuda"
+    local out_dir="$BIN_DIR/worker-cuda"
+    local dll_stage="$cuda_cache/dlls"
+    mkdir -p "$cuda_cache" "$dll_stage" "$out_dir"
+
+    fetch_verified_cuda_asset() {
+        local url="$1"
+        local sha="$2"
+        local fname="$3"
+        local dst="$cuda_cache/$fname"
+        if [ -f "$dst" ]; then
+            local got
+            got="$(sha256sum "$dst" | awk '{print $1}')"
+            if [ "$got" = "$sha" ]; then
+                echo "✓ Cached $fname (SHA-256 verified)"
+                return 0
+            fi
+            rm -f "$dst"
+        fi
+        echo "--> Downloading $fname..."
+        curl -fL --retry 3 -o "$dst.tmp" "$url"
+        local got
+        got="$(sha256sum "$dst.tmp" | awk '{print $1}')"
+        if [ "$got" != "$sha" ]; then
+            rm -f "$dst.tmp"
+            echo "Error: SHA-256 mismatch for $fname (got $got, want $sha)"
+            exit 1
+        fi
+        mv -f "$dst.tmp" "$dst"
+    }
+
+    fetch_verified_cuda_asset \
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-win-x64-cuda.tar.bz2" \
+        "066c5b54dbafaa1388001a9c9837ac1374dbba6d6678f193ca06aa0d8e94d8c3" \
+        "sherpa-onnx-v1.13.8-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-win-x64-cuda.tar.bz2"
+
+    fetch_verified_cuda_asset \
+        "https://files.pythonhosted.org/packages/59/df/e7c3a360be4f7b93cee39271b792669baeb3846c58a4df6dfcf187a7ffab/nvidia_cuda_runtime_cu12-12.9.79-py3-none-win_amd64.whl" \
+        "8e018af8fa02363876860388bd10ccb89eb9ab8fb0aa749aaf58430a9f7c4891" \
+        "nvidia_cuda_runtime_cu12-12.9.79-py3-none-win_amd64.whl"
+
+    fetch_verified_cuda_asset \
+        "https://files.pythonhosted.org/packages/20/e2/fc9a0e985249d873150276d5afb02e39a66817fedbf1a385724393e505ed/nvidia_cublas_cu12-12.9.2.10-py3-none-win_amd64.whl" \
+        "623f43027d40d44ceadf0043f002bd25cf353e8f13ce90b9a87057019f560661" \
+        "nvidia_cublas_cu12-12.9.2.10-py3-none-win_amd64.whl"
+
+    fetch_verified_cuda_asset \
+        "https://files.pythonhosted.org/packages/20/ee/29955203338515b940bd4f60ffdbc073428f25ef9bfbce44c9a066aedc5c/nvidia_cufft_cu12-11.4.1.4-py3-none-win_amd64.whl" \
+        "8e5bfaac795e93f80611f807d42844e8e27e340e0cde270dcb6c65386d795b80" \
+        "nvidia_cufft_cu12-11.4.1.4-py3-none-win_amd64.whl"
+
+    fetch_verified_cuda_asset \
+        "https://files.pythonhosted.org/packages/3e/fe/ed733d2337cdde5af83f6520778c90d5fe6bd5e5cbca16e368e8392ae5f8/nvidia_cudnn_cu12-9.29.0.40-py3-none-win_amd64.whl" \
+        "69e3b98a4307d9981cdb9503e252a9c7d1d760ded838b5728db98b714ba97088" \
+        "nvidia_cudnn_cu12-9.29.0.40-py3-none-win_amd64.whl"
+
+    fetch_verified_cuda_asset \
+        "https://files.pythonhosted.org/packages/52/de/823919be3b9d0ccbf1f784035423c5f18f4267fb0123558d58b813c6ec86/nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-win_amd64.whl" \
+        "72972ebdcf504d69462d3bcd67e7b81edd25d0fb85a2c46d3ea3517666636349" \
+        "nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-win_amd64.whl"
+
+    if [ ! -f "$dll_stage/onnxruntime_providers_cuda.dll" ] || [ ! -f "$dll_stage/cudnn64_9.dll" ]; then
+        echo "==> Extracting sherpa-onnx CUDA + NVIDIA CUDA 12/cuDNN 9 DLLs..."
+        python3 - "$cuda_cache" "$dll_stage" <<'PYEOF'
+import os, sys, tarfile, zipfile, shutil
+
+cache_dir, out_dir = sys.argv[1], sys.argv[2]
+prefixes = ("sherpa-onnx-", "onnxruntime", "cudart", "cublas", "cufft", "cudnn", "nvrtc", "zlibwapi")
+
+def allowed(name):
+    base = os.path.basename(name.replace("\\", "/"))
+    low = base.lower()
+    return base and low.endswith(".dll") and low.startswith(prefixes), base
+
+tbz = os.path.join(cache_dir, "sherpa-onnx-v1.13.8-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-win-x64-cuda.tar.bz2")
+with tarfile.open(tbz, "r:bz2") as tf:
+    for m in tf.getmembers():
+        if not m.isfile():
+            continue
+        ok, base = allowed(m.name)
+        if not ok:
+            continue
+        with tf.extractfile(m) as src, open(os.path.join(out_dir, base), "wb") as dst:
+            shutil.copyfileobj(src, dst)
+
+for fn in os.listdir(cache_dir):
+    if not fn.endswith(".whl"):
+        continue
+    with zipfile.ZipFile(os.path.join(cache_dir, fn)) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            ok, base = allowed(info.filename)
+            if not ok:
+                continue
+            with zf.open(info) as src, open(os.path.join(out_dir, base), "wb") as dst:
+                shutil.copyfileobj(src, dst)
+PYEOF
+    fi
+
+    local core_syso="$ROOT_DIR/cmd/towncrier-worker-gui/rsrc_windows_amd64.syso"
+    trap 'rm -f "$ROOT_DIR/cmd/towncrier-worker-gui/rsrc_windows_amd64.syso"' RETURN
+    generate_winres_syso "$ROOT_DIR/cmd/towncrier-worker-gui/rsrc" "TownCrier Worker (CUDA)" "TownCrier LAN Processing Worker (NVIDIA CUDA 12)" "TownCrier-Worker.exe"
+
+    echo "==> Building CUDA-enabled Windows worker into $out_dir/TownCrier-Worker.exe..."
+    CC=x86_64-w64-mingw32-gcc CGO_ENABLED=1 GOOS=windows GOARCH=amd64 \
+        go build -trimpath -ldflags="-H windowsgui -s -w -X main.AppVersion=v${norm_ver} -extldflags '-static-libgcc'" \
+        -o "$out_dir/TownCrier-Worker.exe" ./cmd/towncrier-worker-gui
+
+    cp -f "$BIN_DIR/towncrier-whisper.exe" "$out_dir/"
+    cp -f "$dll_stage/"*.dll "$out_dir/"
+    chmod +x "$out_dir/TownCrier-Worker.exe" "$out_dir/towncrier-whisper.exe" 2>/dev/null || true
+
+    rm -f "$core_syso"
+    trap - RETURN
+    echo "✓ Ready to run Windows CUDA worker at $out_dir/TownCrier-Worker.exe"
 }
 
 run_proto() {
@@ -648,6 +984,15 @@ case "$TARGET" in
     linux)
         build_linux
         ;;
+    worker)
+        build_worker
+        ;;
+    worker-win)
+        build_worker_win
+        ;;
+    worker-win-cuda)
+        build_worker_win_cuda
+        ;;
     mac|osx)
         build_mac
         ;;
@@ -680,7 +1025,7 @@ case "$TARGET" in
         ;;
     *)
         echo "Unknown target: $TARGET"
-        echo "Valid targets: all, win, linux, mac, wasm, lint, test, screenshots, proto, package, package-mac, fetch-dlls, clean"
+        echo "Valid targets: all, win, linux, worker, worker-win, worker-win-cuda, mac, wasm, lint, test, screenshots, proto, package, package-mac, fetch-dlls, clean"
         exit 1
         ;;
 esac

@@ -1,0 +1,1354 @@
+package worker
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/remote"
+	"github.com/mrpoundsign/TownCrier/pkg/stt"
+	"github.com/mrpoundsign/TownCrier/pkg/translate"
+	"github.com/mrpoundsign/TownCrier/pkg/tts"
+)
+
+// LogFunc receives formatted diagnostic log lines from worker backends and runner.
+type LogFunc func(format string, args ...any)
+
+func defaultLogf(format string, args ...any) {
+	log.Printf(format, args...)
+}
+
+// --- TTS Backend ---
+
+// TTSBackend implements remote.TTSBackend using local sherpa-onnx TTS models.
+type TTSBackend struct {
+	mu            sync.Mutex
+	modelDir      string
+	threads       int
+	useGPU        bool
+	maxClause     int
+	idleUnloadMin int
+	logf          LogFunc
+	eng           *tts.MultiEngine
+	loadedSet     map[string]bool
+	blends        []config.CustomVoiceBlend
+}
+
+// NewTTSBackend initializes a local multi-family TTS backend for the worker.
+func NewTTSBackend(modelDir string, threads int, useGPU bool, maxClause, idleUnloadMin int, logf LogFunc) *TTSBackend {
+	if logf == nil {
+		logf = defaultLogf
+	}
+	b := &TTSBackend{
+		modelDir:      modelDir,
+		threads:       max(threads, 1),
+		useGPU:        useGPU,
+		maxClause:     max(maxClause, 4),
+		idleUnloadMin: idleUnloadMin,
+		logf:          logf,
+		loadedSet:     make(map[string]bool),
+	}
+	b.reloadInstalledLocked()
+	return b
+}
+
+func (b *TTSBackend) effectiveUseGPU() bool {
+	return b.useGPU || tts.DetectRuntimeGPUProvider() != "cpu"
+}
+
+func (b *TTSBackend) installedFamiliesLocked() []string {
+	var out []string
+	useGPU := b.effectiveUseGPU()
+	for _, spec := range tts.AllModelFamilies {
+		if spec.ID == tts.ModelKokoroIntl {
+			continue
+		}
+		if tts.IsModelFamilyInstalled(b.modelDir, spec.ID, useGPU) {
+			out = append(out, spec.ID)
+		}
+	}
+	return out
+}
+
+func (b *TTSBackend) reloadInstalledLocked() {
+	installed := b.installedFamiliesLocked()
+	if len(installed) == 0 {
+		return
+	}
+	if b.eng != nil {
+		_ = b.eng.Close()
+		b.eng = nil
+		tts.ReclaimOSMemory()
+	}
+	tts.SetCustomVoiceBlends(b.blends)
+	eng, err := tts.NewMultiEngine(b.modelDir, installed, b.threads, b.effectiveUseGPU(), b.maxClause, b.idleUnloadMin)
+	if err != nil {
+		b.logf("[Worker-TTS] Warning: could not load installed families %v: %v", installed, err)
+		return
+	}
+	b.eng = eng
+	b.loadedSet = make(map[string]bool, len(installed))
+	for _, fam := range eng.LoadedFamilies() {
+		b.loadedSet[fam] = true
+	}
+}
+
+// EnsureModel downloads (if needed) and loads a TTS model family.
+func (b *TTSBackend) EnsureModel(ctx context.Context, family string, onProgress remote.ProgressCallback) (remote.ModelState, error) {
+	fam := strings.ToLower(strings.TrimSpace(family))
+	if fam == tts.ModelKokoroIntl {
+		fam = tts.ModelKokoro
+	}
+	spec, ok := tts.ModelSpecByID(fam)
+	display := fam
+	if ok && spec.ShortName != "" {
+		display = spec.ShortName
+	}
+
+	useGPU := b.effectiveUseGPU()
+	if !tts.IsModelFamilyInstalled(b.modelDir, fam, useGPU) {
+		lastPct := -1
+		prog := func(cur, tot int64) {
+			if tot <= 0 || onProgress == nil {
+				return
+			}
+			pct := min(max(int(cur*100/tot), 0), 99)
+			if pct != lastPct {
+				lastPct = pct
+				onProgress(pct, "Downloading "+display)
+			}
+		}
+		if fam == tts.ModelKokoro {
+			if err := tts.DownloadKokoroModelForModeWithContext(ctx, b.modelDir, useGPU, prog); err != nil {
+				return remote.ModelState{}, err
+			}
+		} else {
+			if err := tts.DownloadModelFamilyWithContext(ctx, b.modelDir, fam, useGPU, prog); err != nil {
+				return remote.ModelState{}, err
+			}
+		}
+	}
+
+	if onProgress != nil {
+		onProgress(100, "Loading "+display)
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.loadedSet[fam] || b.eng == nil {
+		b.reloadInstalledLocked()
+	}
+	loaded := b.loadedSet[fam]
+	prov := "CPU"
+	if b.eng != nil {
+		prov = b.eng.Provider()
+	}
+	if !loaded {
+		return remote.ModelState{}, fmt.Errorf("downloaded %s but engine failed to load", fam)
+	}
+	return remote.ModelState{
+		Kind:        remote.ModelKindTTS,
+		ID:          fam,
+		DisplayName: display,
+		Status:      remote.ModelStatusReady,
+		ProgressPct: 100,
+		Loaded:      loaded,
+		Provider:    prov,
+		InstalledAt: time.Now().UTC().Format(time.RFC3339),
+	}, nil
+}
+
+// InspectModels reports installed and loaded TTS model families.
+func (b *TTSBackend) InspectModels() []remote.ModelState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	statuses := tts.InspectAllLocalModelStatuses(b.modelDir, b.effectiveUseGPU())
+	var out []remote.ModelState
+	for _, spec := range tts.AllModelFamilies {
+		if spec.ID == tts.ModelKokoroIntl {
+			continue
+		}
+		st := statuses[spec.ID]
+		if !st.Installed && !b.loadedSet[spec.ID] {
+			continue
+		}
+		stateStr := remote.ModelStatusNotInstalled
+		if b.loadedSet[spec.ID] {
+			stateStr = remote.ModelStatusReady
+		} else if st.Installed {
+			stateStr = remote.ModelStatusLoading
+		}
+		prov := ""
+		if b.eng != nil {
+			prov = b.eng.FamilyProvider(spec.ID)
+			if prov == "" {
+				prov = b.eng.Provider()
+			}
+		}
+		out = append(out, remote.ModelState{
+			Kind:            remote.ModelKindTTS,
+			ID:              spec.ID,
+			DisplayName:     spec.ShortName,
+			Status:          stateStr,
+			ProgressPct:     100,
+			Loaded:          b.loadedSet[spec.ID],
+			Provider:        prov,
+			UpdateAvailable: st.UpdateAvailable,
+			UpdateReason:    st.Reason,
+			InstalledAt:     st.InstalledAt,
+		})
+	}
+	return out
+}
+
+// SyncBlends propagates custom voice blend definitions into the active TTS engine.
+func (b *TTSBackend) SyncBlends(blends []config.CustomVoiceBlend) error {
+	b.mu.Lock()
+	b.blends = slices.Clone(blends)
+	eng := b.eng
+	b.mu.Unlock()
+
+	if eng != nil {
+		return eng.SyncCustomBlends(blends)
+	}
+	tts.SetCustomVoiceBlends(blends)
+	return nil
+}
+
+// CheckUpdates checks upstream manifests for installed TTS model updates.
+func (b *TTSBackend) CheckUpdates(ctx context.Context) ([]remote.ModelUpdateInfo, error) {
+	statuses, err := tts.CheckModelUpdates(ctx, b.modelDir, b.useGPU)
+	if err != nil {
+		return nil, err
+	}
+	outdated := tts.OutdatedModelFamilies(statuses)
+	outdatedSet := make(map[string]bool, len(outdated))
+	for _, f := range outdated {
+		outdatedSet[f] = true
+	}
+
+	var res []remote.ModelUpdateInfo
+	for _, spec := range tts.AllModelFamilies {
+		if spec.ID == tts.ModelKokoroIntl {
+			continue
+		}
+		st, ok := statuses[spec.ID]
+		if !ok || !st.Installed {
+			continue
+		}
+		res = append(res, remote.ModelUpdateInfo{
+			ID:              spec.ID,
+			DisplayName:     spec.ShortName,
+			UpdateAvailable: outdatedSet[spec.ID] || st.UpdateAvailable,
+			Reason:          st.Reason,
+		})
+	}
+	return res, nil
+}
+
+// ApplyUpdates downloads updated TTS weights and reloads the engine.
+func (b *TTSBackend) ApplyUpdates(ctx context.Context, families []string, onProgress remote.ProgressCallback) error {
+	b.mu.Lock()
+	if b.eng != nil {
+		_ = b.eng.Close()
+		b.eng = nil
+		b.loadedSet = make(map[string]bool)
+		tts.ReclaimOSMemory()
+	}
+	b.mu.Unlock()
+
+	var firstErr error
+	for _, fam := range families {
+		if ctx.Err() != nil {
+			firstErr = ctx.Err()
+			break
+		}
+		err := tts.ForceUpdateModelFamilyWithContext(ctx, b.modelDir, fam, b.useGPU, func(cur, tot int64) {
+			if tot > 0 && onProgress != nil {
+				onProgress(min(int(cur*100/tot), 99), "Updating "+fam)
+			}
+		})
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	b.mu.Lock()
+	b.reloadInstalledLocked()
+	b.mu.Unlock()
+	return firstErr
+}
+
+// Synthesize generates PCM audio for text using the given voice and speed.
+func (b *TTSBackend) Synthesize(text, voiceID string, speed float32) ([]float32, int, error) {
+	b.mu.Lock()
+	eng := b.eng
+	b.mu.Unlock()
+	if eng == nil {
+		return nil, 0, tts.ErrModelNotFound
+	}
+	return eng.Synthesize(text, voiceID, speed)
+}
+
+// SynthesizeStream streams synthesized PCM clauses via onChunk.
+func (b *TTSBackend) SynthesizeStream(text, voiceID string, speed float32, onChunk func([]float32, int) bool) error {
+	b.mu.Lock()
+	eng := b.eng
+	b.mu.Unlock()
+	if eng == nil {
+		return tts.ErrModelNotFound
+	}
+	return eng.SynthesizeStream(text, voiceID, speed, onChunk)
+}
+
+// Voices returns available voices across loaded TTS engines.
+func (b *TTSBackend) Voices() []string {
+	b.mu.Lock()
+	eng := b.eng
+	b.mu.Unlock()
+	if eng == nil {
+		return nil
+	}
+	return eng.Voices()
+}
+
+// NumSpeakers returns total speaker count across loaded TTS engines.
+func (b *TTSBackend) NumSpeakers() int {
+	b.mu.Lock()
+	eng := b.eng
+	b.mu.Unlock()
+	if eng == nil {
+		return 0
+	}
+	return eng.NumSpeakers()
+}
+
+// LoadedFamilies returns loaded TTS model family IDs.
+func (b *TTSBackend) LoadedFamilies() []string {
+	b.mu.Lock()
+	eng := b.eng
+	b.mu.Unlock()
+	if eng == nil {
+		return nil
+	}
+	return eng.LoadedFamilies()
+}
+
+// Provider reports the active TTS execution provider.
+func (b *TTSBackend) Provider() string {
+	b.mu.Lock()
+	eng := b.eng
+	b.mu.Unlock()
+	if eng == nil {
+		return "none"
+	}
+	return eng.Provider()
+}
+
+// Close releases active TTS engine resources.
+func (b *TTSBackend) Close() error {
+	b.mu.Lock()
+	eng := b.eng
+	b.eng = nil
+	b.loadedSet = make(map[string]bool)
+	b.mu.Unlock()
+	if eng != nil {
+		return eng.Close()
+	}
+	return nil
+}
+
+// --- STT Backend ---
+
+// STTBackend implements remote.STTBackend using local Whisper engines or a whisper.cpp sidecar URL.
+type STTBackend struct {
+	mu         sync.Mutex
+	modelDir   string
+	threads    int
+	useGPU     bool
+	whisperURL string
+	engines    map[string]stt.Engine
+	httpCli    *http.Client
+}
+
+// NewSTTBackend constructs a speech-to-text backend for the worker.
+func NewSTTBackend(modelDir string, threads int, useGPU bool, whisperURL string) *STTBackend {
+	return &STTBackend{
+		modelDir:   modelDir,
+		threads:    max(threads, 1),
+		useGPU:     useGPU,
+		whisperURL: strings.TrimRight(strings.TrimSpace(whisperURL), "/"),
+		engines:    make(map[string]stt.Engine),
+		httpCli:    &http.Client{Timeout: 45 * time.Second},
+	}
+}
+
+func (b *STTBackend) computeDevice() string {
+	if b.useGPU {
+		return "auto"
+	}
+	return "cpu"
+}
+
+// EnsureModel downloads (if needed) and loads the requested Whisper model family.
+func (b *STTBackend) EnsureModel(ctx context.Context, family string, onProgress remote.ProgressCallback) (remote.ModelState, error) {
+	norm := stt.NormalizeModelFamily(family)
+	spec, _ := stt.ModelSpecByID(norm)
+	display := spec.DisplayName
+	if display == "" {
+		display = norm
+	}
+
+	if b.whisperURL != "" {
+		return remote.ModelState{
+			Kind:        remote.ModelKindSTT,
+			ID:          norm,
+			DisplayName: display,
+			Status:      remote.ModelStatusReady,
+			ProgressPct: 100,
+			Loaded:      true,
+			Provider:    "Whisper Server",
+			InstalledAt: time.Now().UTC().Format(time.RFC3339),
+		}, nil
+	}
+
+	if !stt.IsModelInstalled(b.modelDir, norm) {
+		lastPct := -1
+		err := stt.DownloadModelWithContext(ctx, b.modelDir, norm, func(cur, tot int64) {
+			if tot <= 0 || onProgress == nil {
+				return
+			}
+			pct := min(max(int(cur*100/tot), 0), 99)
+			if pct != lastPct {
+				lastPct = pct
+				onProgress(pct, "Downloading "+display)
+			}
+		})
+		if err != nil {
+			return remote.ModelState{}, err
+		}
+	}
+
+	if onProgress != nil {
+		onProgress(100, "Loading "+display)
+	}
+
+	b.mu.Lock()
+	eng, ok := b.engines[norm]
+	b.mu.Unlock()
+	if !ok {
+		newEng, err := stt.NewBestEngine(norm, b.modelDir, b.threads, b.computeDevice())
+		if err != nil {
+			return remote.ModelState{}, err
+		}
+		b.mu.Lock()
+		if existing, exists := b.engines[norm]; exists {
+			_ = newEng.Close()
+			eng = existing
+		} else {
+			b.engines[norm] = newEng
+			eng = newEng
+		}
+		b.mu.Unlock()
+	}
+
+	return remote.ModelState{
+		Kind:        remote.ModelKindSTT,
+		ID:          norm,
+		DisplayName: display,
+		Status:      remote.ModelStatusReady,
+		ProgressPct: 100,
+		Loaded:      true,
+		Provider:    eng.Provider(),
+		InstalledAt: time.Now().UTC().Format(time.RFC3339),
+	}, nil
+}
+
+// InspectModels reports installed and loaded Whisper models.
+func (b *STTBackend) InspectModels() []remote.ModelState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []remote.ModelState
+	for _, spec := range stt.AllModelSpecs {
+		installed := stt.IsModelInstalled(b.modelDir, spec.ID)
+		eng, loaded := b.engines[spec.ID]
+		if !installed && !loaded && b.whisperURL == "" {
+			continue
+		}
+		if !installed && b.whisperURL != "" && spec.ID != stt.DefaultModelFamily {
+			continue
+		}
+		prov := "On disk (loads on demand)"
+		if b.whisperURL != "" && eng == nil {
+			prov = "Whisper Server"
+		}
+		if eng != nil {
+			prov = eng.Provider()
+		}
+		status := remote.ModelStatusReady
+		if !loaded && b.whisperURL == "" && installed {
+			status = remote.ModelStatusReady
+		}
+		out = append(out, remote.ModelState{
+			Kind:        remote.ModelKindSTT,
+			ID:          spec.ID,
+			DisplayName: spec.DisplayName,
+			Status:      status,
+			ProgressPct: 100,
+			Loaded:      loaded || b.whisperURL != "",
+			Provider:    prov,
+		})
+	}
+	return out
+}
+
+// CheckUpdates checks upstream manifests for installed Whisper GGML weights.
+func (b *STTBackend) CheckUpdates(ctx context.Context) ([]remote.ModelUpdateInfo, error) {
+	if b.whisperURL != "" {
+		return nil, nil
+	}
+	var out []remote.ModelUpdateInfo
+	for _, spec := range stt.AllModelSpecs {
+		if !stt.IsGGMLModelInstalled(b.modelDir, spec.ID) {
+			continue
+		}
+		avail, _, _ := stt.CheckSTTModelUpdate(ctx, b.modelDir, spec.ID)
+		reason := ""
+		if avail {
+			reason = "Updated Whisper GGML weights available"
+		}
+		out = append(out, remote.ModelUpdateInfo{
+			ID:              spec.ID,
+			DisplayName:     spec.DisplayName,
+			UpdateAvailable: avail,
+			Reason:          reason,
+		})
+	}
+	return out, nil
+}
+
+// ApplyUpdates downloads updated Whisper weights and reloads affected engines.
+func (b *STTBackend) ApplyUpdates(ctx context.Context, families []string, onProgress remote.ProgressCallback) error {
+	if b.whisperURL != "" {
+		return nil
+	}
+	var firstErr error
+	for _, fam := range families {
+		norm := stt.NormalizeModelFamily(fam)
+		b.mu.Lock()
+		if eng, ok := b.engines[norm]; ok {
+			delete(b.engines, norm)
+			_ = eng.Close()
+		}
+		b.mu.Unlock()
+
+		err := stt.ForceDownloadModelWithContext(ctx, b.modelDir, norm, func(cur, tot int64) {
+			if tot > 0 && onProgress != nil {
+				onProgress(min(int(cur*100/tot), 99), "Updating "+norm)
+			}
+		})
+		if err != nil && firstErr == nil {
+			firstErr = err
+			continue
+		}
+		if eng, eErr := stt.NewBestEngine(norm, b.modelDir, b.threads, b.computeDevice()); eErr == nil {
+			b.mu.Lock()
+			b.engines[norm] = eng
+			b.mu.Unlock()
+		}
+	}
+	return firstErr
+}
+
+// Transcribe runs speech recognition over normalized PCM samples.
+func (b *STTBackend) Transcribe(ctx context.Context, family string, samples []float32, sampleRate int, spokenLangs []string) (remote.STTTranscribeResponse, error) {
+	if b.whisperURL != "" {
+		return b.transcribeViaSidecar(ctx, samples, sampleRate, spokenLangs)
+	}
+	norm := stt.NormalizeModelFamily(family)
+	b.mu.Lock()
+	eng, ok := b.engines[norm]
+	b.mu.Unlock()
+	if !ok {
+		if _, err := b.EnsureModel(ctx, norm, nil); err != nil {
+			return remote.STTTranscribeResponse{}, err
+		}
+		b.mu.Lock()
+		eng = b.engines[norm]
+		b.mu.Unlock()
+	}
+	if eng == nil {
+		return remote.STTTranscribeResponse{}, stt.ErrModelNotFound
+	}
+	tr, err := eng.Transcribe(samples, sampleRate, spokenLangs)
+	if err != nil {
+		return remote.STTTranscribeResponse{}, err
+	}
+	return remote.STTTranscribeResponse{
+		Text:            tr.Text,
+		RawText:         tr.RawText,
+		DetectedLang:    tr.DetectedLang,
+		Provider:        eng.Provider(),
+		AudioDurationMs: tr.AudioDuration.Milliseconds(),
+		LatencyMs:       tr.Latency.Milliseconds(),
+	}, nil
+}
+
+func (b *STTBackend) transcribeViaSidecar(ctx context.Context, samples []float32, sampleRate int, spokenLangs []string) (remote.STTTranscribeResponse, error) {
+	start := time.Now()
+	wavBytes := encodeWAV16(samples, sampleRate)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, err := mw.CreateFormFile("file", "audio.wav")
+	if err != nil {
+		return remote.STTTranscribeResponse{}, err
+	}
+	if _, err := fw.Write(wavBytes); err != nil {
+		return remote.STTTranscribeResponse{}, err
+	}
+	_ = mw.WriteField("response_format", "verbose_json")
+	if len(spokenLangs) == 1 {
+		_ = mw.WriteField("language", spokenLangs[0])
+	}
+	_ = mw.Close()
+
+	targetURL := b.whisperURL
+	if !strings.HasSuffix(targetURL, "/inference") && !strings.HasSuffix(targetURL, "/transcriptions") {
+		targetURL += "/inference"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, &body)
+	if err != nil {
+		return remote.STTTranscribeResponse{}, err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+
+	resp, err := b.httpCli.Do(req)
+	if err != nil {
+		return remote.STTTranscribeResponse{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return remote.STTTranscribeResponse{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return remote.STTTranscribeResponse{}, fmt.Errorf("whisper sidecar HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		Text     string `json:"text"`
+		Language string `json:"language"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return remote.STTTranscribeResponse{}, err
+	}
+	return remote.STTTranscribeResponse{
+		Text:            strings.TrimSpace(parsed.Text),
+		RawText:         strings.TrimSpace(parsed.Text),
+		DetectedLang:    stt.NormalizeSpokenLang(parsed.Language),
+		Provider:        "Whisper Server",
+		AudioDurationMs: int64(len(samples)) * 1000 / int64(max(sampleRate, 16000)),
+		LatencyMs:       time.Since(start).Milliseconds(),
+	}, nil
+}
+
+// Provider reports the active STT provider name.
+func (b *STTBackend) Provider() string {
+	if b.whisperURL != "" {
+		return "Whisper Server"
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, eng := range b.engines {
+		return eng.Provider()
+	}
+	return "local"
+}
+
+// Close releases loaded Whisper engines.
+func (b *STTBackend) Close() error {
+	b.mu.Lock()
+	engines := b.engines
+	b.engines = make(map[string]stt.Engine)
+	b.mu.Unlock()
+	for _, eng := range engines {
+		_ = eng.Close()
+	}
+	return nil
+}
+
+func encodeWAV16(samples []float32, sampleRate int) []byte {
+	if sampleRate <= 0 {
+		sampleRate = 16000
+	}
+	pcm := remote.EncodePCM16LE(samples)
+	dataLen := uint32(len(pcm))
+	var buf bytes.Buffer
+	buf.Grow(44 + len(pcm))
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, 36+dataLen)
+	buf.WriteString("WAVEfmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate*2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, dataLen)
+	buf.Write(pcm)
+	return buf.Bytes()
+}
+
+// --- Translate Backend (Ollama) ---
+
+// TranslateBackend implements remote.TranslateBackend backed by an Ollama endpoint.
+type TranslateBackend struct {
+	mu               sync.Mutex
+	ollamaURL        string
+	defaultModel     string
+	logf             LogFunc
+	svc              *translate.Service
+	httpCli          *http.Client
+	models           map[string]remote.ModelState
+	waitPollInterval time.Duration
+}
+
+// NewTranslateBackend constructs a translation backend targeting ollamaURL.
+func NewTranslateBackend(ollamaURL string, logf LogFunc) *TranslateBackend {
+	if logf == nil {
+		logf = defaultLogf
+	}
+	target := strings.TrimRight(strings.TrimSpace(ollamaURL), "/")
+	if target == "" {
+		target = translate.DefaultOllamaURL
+	}
+	b := &TranslateBackend{
+		ollamaURL:        target,
+		defaultModel:     translate.DefaultOllamaModel,
+		logf:             logf,
+		svc:              translate.NewService(),
+		httpCli:          &http.Client{Timeout: 10 * time.Second},
+		models:           make(map[string]remote.ModelState),
+		waitPollInterval: time.Second,
+	}
+	b.svc.SetHTTPClient(&http.Client{Timeout: 15 * time.Second})
+	b.refreshTags()
+	return b
+}
+
+func (b *TranslateBackend) refreshTags() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.ollamaURL+"/api/tags", nil)
+	if err != nil {
+		return
+	}
+	resp, err := b.httpCli.Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var parsed struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&parsed); err != nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, m := range parsed.Models {
+		b.models[m.Name] = remote.ModelState{
+			Kind:        remote.ModelKindTranslate,
+			ID:          m.Name,
+			DisplayName: m.Name,
+			Status:      remote.ModelStatusReady,
+			ProgressPct: 100,
+			Loaded:      true,
+			Provider:    "Ollama",
+		}
+	}
+}
+
+func (b *TranslateBackend) hasModel(ctx context.Context, model string) bool {
+	payload, _ := json.Marshal(map[string]string{"model": model})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.ollamaURL+"/api/show", bytes.NewReader(payload))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.httpCli.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+func (b *TranslateBackend) pullModel(ctx context.Context, model string, onProgress remote.ProgressCallback) error {
+	payload, _ := json.Marshal(map[string]any{"model": model, "stream": true})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.ollamaURL+"/api/pull", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	pullCli := &http.Client{Timeout: 0}
+	resp, err := pullCli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("ollama pull HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	lastPct := -1
+	for scanner.Scan() {
+		var chunk struct {
+			Status    string `json:"status"`
+			Error     string `json:"error"`
+			Total     int64  `json:"total"`
+			Completed int64  `json:"completed"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &chunk); err != nil {
+			continue
+		}
+		if chunk.Error != "" {
+			return errors.New(chunk.Error)
+		}
+		if chunk.Total > 0 && onProgress != nil {
+			pct := min(max(int(chunk.Completed*100/chunk.Total), 0), 99)
+			if pct != lastPct {
+				lastPct = pct
+				onProgress(pct, chunk.Status)
+			}
+		}
+	}
+	return scanner.Err()
+}
+
+func (b *TranslateBackend) waitForOllama(ctx context.Context, maxWait time.Duration) error {
+	deadline := time.Now().Add(maxWait)
+	pollInterval := b.waitPollInterval
+	if pollInterval <= 0 {
+		pollInterval = time.Second
+	}
+	for {
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, b.ollamaURL+"/api/tags", nil)
+		var ready bool
+		var lastErr error
+		if err != nil {
+			lastErr = err
+		} else {
+			resp, doErr := b.httpCli.Do(req)
+			if doErr != nil {
+				lastErr = doErr
+			} else {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					ready = true
+				} else {
+					lastErr = fmt.Errorf("ollama /api/tags HTTP %d", resp.StatusCode)
+				}
+			}
+		}
+		cancel()
+		if ready {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("ollama unavailable at %s after %s: %w", b.ollamaURL, maxWait, lastErr)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+// SetDefaultModel sets the worker-configured fallback Ollama translation model.
+func (b *TranslateBackend) SetDefaultModel(model string) {
+	trimmed := strings.TrimSpace(model)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if trimmed == "" {
+		b.defaultModel = translate.DefaultOllamaModel
+		return
+	}
+	b.defaultModel = trimmed
+}
+
+func (b *TranslateBackend) effectiveModel(model string) string {
+	if trimmed := strings.TrimSpace(model); trimmed != "" {
+		return trimmed
+	}
+	b.mu.Lock()
+	def := strings.TrimSpace(b.defaultModel)
+	b.mu.Unlock()
+	if def != "" {
+		return def
+	}
+	return translate.DefaultOllamaModel
+}
+
+// WarmModel issues a zero-prompt generate call so Ollama preloads model weights into VRAM.
+func (b *TranslateBackend) WarmModel(ctx context.Context, model string) error {
+	m := b.effectiveModel(model)
+	warmCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	payload, _ := json.Marshal(map[string]any{
+		"model":      m,
+		"prompt":     "",
+		"stream":     false,
+		"keep_alive": "30m",
+	})
+	req, err := http.NewRequestWithContext(warmCtx, http.MethodPost, b.ollamaURL+"/api/generate", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	warmCli := &http.Client{Timeout: 0}
+	resp, err := warmCli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("ollama warm HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
+// EnsureModel waits for Ollama readiness, pulls the model if absent, and warms VRAM.
+func (b *TranslateBackend) EnsureModel(ctx context.Context, model string, onProgress remote.ProgressCallback) (remote.ModelState, error) {
+	m := b.effectiveModel(model)
+	if err := b.waitForOllama(ctx, 20*time.Second); err != nil {
+		return remote.ModelState{}, err
+	}
+	if !b.hasModel(ctx, m) {
+		if err := b.pullModel(ctx, m, onProgress); err != nil {
+			return remote.ModelState{}, err
+		}
+	}
+	if err := b.WarmModel(ctx, m); err != nil {
+		b.logf("[Worker-Translate] Warning: failed to warm Ollama model %q into VRAM: %v", m, err)
+	}
+	if onProgress != nil {
+		onProgress(100, "Ready")
+	}
+	st := remote.ModelState{
+		Kind:        remote.ModelKindTranslate,
+		ID:          m,
+		DisplayName: m,
+		Status:      remote.ModelStatusReady,
+		ProgressPct: 100,
+		Loaded:      true,
+		Provider:    "Ollama",
+		InstalledAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	b.mu.Lock()
+	b.models[m] = st
+	b.mu.Unlock()
+	return st, nil
+}
+
+// InspectModels refreshes Ollama tags and returns known translation models.
+func (b *TranslateBackend) InspectModels() []remote.ModelState {
+	b.refreshTags()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]remote.ModelState, 0, len(b.models))
+	for _, m := range b.models {
+		out = append(out, m)
+	}
+	return out
+}
+
+// CheckUpdates reports known Ollama models.
+func (b *TranslateBackend) CheckUpdates(_ context.Context) ([]remote.ModelUpdateInfo, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]remote.ModelUpdateInfo, 0, len(b.models))
+	for _, m := range b.models {
+		out = append(out, remote.ModelUpdateInfo{
+			ID:              m.ID,
+			DisplayName:     m.DisplayName,
+			UpdateAvailable: false,
+		})
+	}
+	return out, nil
+}
+
+// ApplyUpdates pulls updates for the requested Ollama model tags.
+func (b *TranslateBackend) ApplyUpdates(ctx context.Context, models []string, onProgress remote.ProgressCallback) error {
+	var firstErr error
+	for _, m := range models {
+		if err := b.pullModel(ctx, m, onProgress); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	b.refreshTags()
+	return firstErr
+}
+
+// Translate translates text (to one or more target languages) via Ollama.
+func (b *TranslateBackend) Translate(ctx context.Context, req remote.TranslateRequest) (remote.TranslateResponse, error) {
+	model := b.effectiveModel(req.Model)
+	opts := translate.Options{
+		Provider:       translate.ProviderOllama,
+		EndpointURL:    b.ollamaURL,
+		Model:          model,
+		SourceLang:     req.SourceLang,
+		TargetLang:     req.TargetLang,
+		BypassCache:    true,
+		ForceTranslate: req.ForceTranslate,
+	}
+	if len(req.TargetLangs) > 0 {
+		items, err := b.svc.TranslateMulti(ctx, req.Text, req.SourceLang, req.TargetLangs, translate.RoutingPriority, []translate.Options{opts})
+		if err != nil {
+			return remote.TranslateResponse{}, err
+		}
+		outMap := make(map[string]string, len(items))
+		for _, item := range items {
+			outMap[item.Lang] = item.Text
+		}
+		return remote.TranslateResponse{
+			TranslatedText: outMap[req.TargetLang],
+			SourceLang:     req.SourceLang,
+			Provider:       "Ollama (" + model + ")",
+			Translations:   outMap,
+		}, nil
+	}
+
+	res, err := b.svc.Translate(ctx, req.Text, opts)
+	if err != nil {
+		return remote.TranslateResponse{}, err
+	}
+	return remote.TranslateResponse{
+		TranslatedText: res.TranslatedText,
+		SourceLang:     res.SourceLang,
+		Provider:       "Ollama (" + model + ")",
+	}, nil
+}
+
+// Provider reports the translation backend provider label.
+func (b *TranslateBackend) Provider() string { return "Ollama" }
+
+// Close implements remote.TranslateBackend.
+func (b *TranslateBackend) Close() error { return nil }
+
+// --- GPU Telemetry Probe ---
+
+// NewNvidiaSMIProbe returns a cached GPU telemetry probe invoking nvidia-smi cleanly without visible console windows.
+func NewNvidiaSMIProbe() remote.GPUProbe {
+	var (
+		mu       sync.Mutex
+		cached   *remote.GPUInfo
+		cachedAt time.Time
+	)
+	return func() *remote.GPUInfo {
+		mu.Lock()
+		if time.Since(cachedAt) < 15*time.Second {
+			out := cached
+			mu.Unlock()
+			return out
+		}
+		mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		cmd := exec.CommandContext(ctx, "nvidia-smi",
+			"--query-gpu=name,memory.used,memory.total",
+			"--format=csv,noheader,nounits")
+		configureSubprocess(cmd)
+		out, err := cmd.Output()
+		cancel()
+
+		var info *remote.GPUInfo
+		if err == nil {
+			line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
+			parts := strings.Split(line, ",")
+			if len(parts) == 3 {
+				used, _ := strconv.Atoi(strings.TrimSpace(parts[1]))
+				total, _ := strconv.Atoi(strings.TrimSpace(parts[2]))
+				info = &remote.GPUInfo{
+					Name:        strings.TrimSpace(parts[0]),
+					VRAMUsedMB:  used,
+					VRAMTotalMB: total,
+				}
+			}
+		}
+
+		mu.Lock()
+		cached = info
+		cachedAt = time.Now()
+		mu.Unlock()
+		return info
+	}
+}
+
+// --- Ollama Discovery & Optional Auto-Start ---
+
+// OllamaStatus summarizes live reachability, available models, and local installation state of Ollama.
+type OllamaStatus struct {
+	Reachable      bool     `json:"reachable"`
+	Models         []string `json:"models,omitempty"`
+	Error          string   `json:"error,omitempty"`
+	BinaryPath     string   `json:"binary_path,omitempty"`
+	ManagedRunning bool     `json:"managed_running,omitempty"`
+}
+
+// FindOllamaBinary locates the local ollama executable if installed in PATH or standard Windows install paths.
+func FindOllamaBinary() string {
+	if p, err := exec.LookPath("ollama"); err == nil && strings.TrimSpace(p) != "" {
+		return p
+	}
+	var candidates []string
+	if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
+		candidates = append(candidates, filepath.Join(localApp, "Programs", "Ollama", "ollama.exe"))
+	}
+	if progFiles := os.Getenv("ProgramFiles"); progFiles != "" {
+		candidates = append(candidates, filepath.Join(progFiles, "Ollama", "ollama.exe"))
+	}
+	for _, cand := range candidates {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+// CheckOllama probes ollamaURL/api/tags and returns its live reachability and model tags.
+func CheckOllama(ctx context.Context, ollamaURL string) OllamaStatus {
+	target := strings.TrimRight(strings.TrimSpace(ollamaURL), "/")
+	if target == "" {
+		target = translate.DefaultOllamaURL
+	}
+	status := OllamaStatus{
+		BinaryPath: FindOllamaBinary(),
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target+"/api/tags", nil)
+	if err != nil {
+		status.Error = err.Error()
+		return status
+	}
+	cli := &http.Client{Timeout: 2 * time.Second}
+	resp, err := cli.Do(req)
+	if err != nil {
+		status.Error = err.Error()
+		return status
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		status.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return status
+	}
+	var parsed struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&parsed); err != nil {
+		status.Error = err.Error()
+		return status
+	}
+
+	models := make([]string, 0, len(parsed.Models))
+	for _, m := range parsed.Models {
+		if name := strings.TrimSpace(m.Name); name != "" {
+			models = append(models, name)
+		}
+	}
+	slices.Sort(models)
+	status.Reachable = true
+	status.Models = models
+	return status
+}
+
+// IsLoopbackURL reports whether rawURL points to localhost, 127.0.0.1, or ::1.
+func IsLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// OllamaManager optionally spawns and tracks a managed local `ollama serve` subprocess.
+// It stops ONLY the subprocess it spawned.
+type OllamaManager struct {
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	cancel  context.CancelFunc
+	done    chan struct{}
+	running bool
+	logf    LogFunc
+}
+
+// NewOllamaManager creates an OllamaManager with optional diagnostic logging.
+func NewOllamaManager(logf LogFunc) *OllamaManager {
+	if logf == nil {
+		logf = defaultLogf
+	}
+	return &OllamaManager{logf: logf}
+}
+
+// Running reports whether a managed `ollama serve` child spawned by this manager is still alive.
+func (m *OllamaManager) Running() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.running
+}
+
+// EnsureStarted starts local `ollama serve` if ollamaURL is loopback, Ollama is unreachable,
+// and an ollama binary is installed. It never errors fatally if Ollama is simply missing.
+func (m *OllamaManager) EnsureStarted(ctx context.Context, ollamaURL string) error {
+	target := strings.TrimRight(strings.TrimSpace(ollamaURL), "/")
+	if target == "" {
+		target = translate.DefaultOllamaURL
+	}
+	if !IsLoopbackURL(target) {
+		return nil
+	}
+	if st := CheckOllama(ctx, target); st.Reachable {
+		return nil
+	}
+
+	bin := FindOllamaBinary()
+	if bin == "" {
+		return errors.New("ollama binary not found in PATH or standard install locations")
+	}
+
+	m.mu.Lock()
+	if m.running {
+		m.mu.Unlock()
+		return nil
+	}
+	childCtx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(childCtx, bin, "serve")
+	configureSubprocess(cmd)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if parsed, err := url.Parse(target); err == nil && parsed.Host != "" {
+		cmd.Env = append(os.Environ(), "OLLAMA_HOST="+parsed.Host)
+	}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		m.mu.Unlock()
+		return fmt.Errorf("start ollama serve: %w", err)
+	}
+	done := make(chan struct{})
+	m.cmd = cmd
+	m.cancel = cancel
+	m.done = done
+	m.running = true
+	m.mu.Unlock()
+
+	m.logf("[Worker-Ollama] Started local Ollama daemon (%s)", bin)
+	go func() {
+		err := cmd.Wait()
+		m.mu.Lock()
+		if m.cmd == cmd {
+			m.running = false
+			m.cmd = nil
+			m.cancel = nil
+		}
+		m.mu.Unlock()
+		close(done)
+		if err != nil && childCtx.Err() == nil {
+			m.logf("[Worker-Ollama] Local Ollama daemon exited: %v", err)
+		}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if CheckOllama(ctx, target).Reachable {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+			return errors.New("ollama serve exited immediately after startup")
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+// Stop terminates the managed `ollama serve` child if one was spawned by this manager.
+func (m *OllamaManager) Stop() error {
+	m.mu.Lock()
+	cancel := m.cancel
+	cmd := m.cmd
+	done := m.done
+	running := m.running
+	m.mu.Unlock()
+
+	if !running && cmd == nil {
+		return nil
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			if cmd != nil && cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				<-done
+			}
+		}
+	}
+	m.mu.Lock()
+	if m.cmd == cmd {
+		m.running = false
+		m.cmd = nil
+		m.cancel = nil
+		m.done = nil
+	}
+	m.mu.Unlock()
+	return nil
+}

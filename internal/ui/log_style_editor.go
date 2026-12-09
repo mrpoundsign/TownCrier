@@ -1,0 +1,412 @@
+package ui
+
+import (
+	"strings"
+	"sync"
+	"time"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+
+	"github.com/mrpoundsign/TownCrier/internal/ws"
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+)
+
+type logStyleEditor struct {
+	view *LogsView
+	card *SectionCard
+
+	useChatOverlayCheck *widget.Check
+	syncedInfoLabel     fyne.CanvasObject
+	customBox           *fyne.Container
+
+	platformBadgeMode  *widget.Select
+	showUserAvatars    *widget.Check
+	useUserNameColors  *widget.Check
+	platformNameColors *widget.Check
+	showStatusIcon     *widget.Check
+	platformRowColors  *widget.Check
+	eventTypeColors    *widget.Check
+
+	bgColor    *overlayColorField
+	nameColor  *overlayColorField
+	textColor  *overlayColorField
+	transColor *overlayColorField
+
+	platBgTwitch  *overlayColorField
+	platBgYouTube *overlayColorField
+	platBgKick    *overlayColorField
+	platBgTikTok  *overlayColorField
+
+	*eventColorPickerGroup
+
+	mu        sync.Mutex
+	saveTimer *time.Timer
+	closed    bool
+	syncing   bool
+	syncSave  bool
+}
+
+// BuildLogAppearanceCard constructs the Log Appearance & Colors card for General -> Display & Appearance.
+func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
+	if v.logStyleEd != nil && v.logStyleEd.card != nil {
+		return v.logStyleEd.card
+	}
+
+	ed := &logStyleEditor{view: v, syncing: true}
+	var win fyne.Window
+	if v != nil {
+		win = v.window
+	}
+
+	onChanged := func() {
+		if ed.syncing {
+			return
+		}
+		ed.scheduleSave("Saved desktop log appearance settings.")
+	}
+
+	makeCheck := func(label string, checked bool) *widget.Check {
+		cb := widget.NewCheck(label, func(bool) { onChanged() })
+		cb.SetChecked(checked)
+		return cb
+	}
+
+	infoTxt := widget.NewLabel("Desktop Event Logs, Dashboard Activity Feed, and Live Log windows automatically mirror your Live Chat Overlay colors, platform badges, and avatars.")
+	infoTxt.Wrapping = fyne.TextWrapWord
+	ed.syncedInfoLabel = container.NewThemeOverride(infoTxt, sharedMutedTextTheme)
+
+	ed.platformBadgeMode = widget.NewSelect(platformBadgeModeLabels, func(string) {
+		onChanged()
+	})
+	ed.platformBadgeMode.SetSelected(platformBadgeModeToLabel("tag"))
+
+	ed.showUserAvatars = makeCheck("Show User Avatars (Profile Icons)", false)
+	ed.useUserNameColors = makeCheck("Use Chatter's Platform Name Color (Twitch / Kick)", false)
+	ed.platformNameColors = makeCheck("Color Usernames by Platform", false)
+	ed.showStatusIcon = makeCheck("Show TTS Status Column", true)
+	ed.platformRowColors = makeCheck("Color Message Background by Platform", false)
+	ed.eventTypeColors = makeCheck("Colorize by Event Type", true)
+
+	ed.bgColor = newOverlayColorField(win, "Message Row Background", "#0f172a", false, 100, onChanged)
+	ed.nameColor = newOverlayColorField(win, "Default Username Color", "#38bdf8", false, 100, onChanged)
+	ed.textColor = newOverlayColorField(win, "Message Text Color", "#f8fafc", false, 100, onChanged)
+	ed.transColor = newOverlayColorField(win, "Translated Text Color", "#bae6fd", false, 100, onChanged)
+
+	ed.platBgTwitch = newOverlayColorField(win, "Twitch Background", "#1c1433", false, 100, onChanged)
+	ed.platBgYouTube = newOverlayColorField(win, "YouTube Background", "#2a1219", false, 100, onChanged)
+	ed.platBgKick = newOverlayColorField(win, "Kick Background", "#102418", false, 100, onChanged)
+	ed.platBgTikTok = newOverlayColorField(win, "TikTok Background", "#11222d", false, 100, onChanged)
+
+	relayout := func() {
+		if ed.customBox != nil {
+			ed.customBox.Refresh()
+		}
+		if ed.card != nil {
+			ed.card.Refresh()
+		}
+	}
+
+	ed.eventColorPickerGroup = newEventColorPickerGroup(
+		win,
+		func() bool { return ed.syncing },
+		func() *config.Config {
+			if ed.view != nil && ed.view.session != nil {
+				return ed.view.session.Config()
+			}
+			return nil
+		},
+		relayout,
+		onChanged,
+	)
+
+	resetBtn := widget.NewButtonWithIcon("Reset Log Colors to Default", theme.ViewRefreshIcon(), func() {
+		ed.resetToDefault()
+	})
+	resetBtn.Importance = widget.LowImportance
+
+	elementsBox := NewSubgroupBox(container.NewVBox(
+		NewFormRow(150, "Platform Badge:", wrapSelectMinWidth(ed.platformBadgeMode, platformBadgeModeLabels...)),
+		container.NewGridWithColumns(2,
+			ed.showUserAvatars,
+			ed.useUserNameColors,
+			ed.platformNameColors,
+			ed.showStatusIcon,
+			ed.platformRowColors,
+			ed.eventTypeColors,
+		),
+	))
+
+	baseColorsBox := NewSubgroupBox(container.NewVBox(
+		ed.bgColor.Row(),
+		ed.nameColor.Row(),
+		ed.textColor.Row(),
+		ed.transColor.Row(),
+	))
+
+	platBgSection := newOverlayFoldingSection("Platform Row Backgrounds", NewSubgroupBox(container.NewVBox(
+		ed.platBgTwitch.Row(),
+		ed.platBgYouTube.Row(),
+		ed.platBgKick.Row(),
+		ed.platBgTikTok.Row(),
+	)), relayout)
+
+	eventColorsSection := newOverlayFoldingSection(
+		"Event Type Colors",
+		ed.buildSectionContent(),
+		relayout,
+	)
+
+	ed.customBox = container.NewVBox(
+		NewSubsectionHeader("Elements & Badges"),
+		elementsBox,
+		NewSubsectionHeader("Base Colors"),
+		baseColorsBox,
+		platBgSection,
+		eventColorsSection,
+		container.NewHBox(resetBtn),
+	)
+	ed.customBox.Hide()
+
+	ed.useChatOverlayCheck = widget.NewCheck("Use Live Chat Overlay Style (Sync Colors, Badges & Avatars)", func(checked bool) {
+		if ed.syncing {
+			return
+		}
+		if checked {
+			ed.customBox.Hide()
+			if ed.syncedInfoLabel != nil {
+				ed.syncedInfoLabel.Show()
+			}
+			ed.persistSyncMode(true, "", "Desktop logs synced to Live Chat Overlay style.")
+		} else {
+			var seedJSON string
+			if ed.view != nil && ed.view.session != nil && ed.view.session.Config() != nil {
+				cfg := ed.view.session.Config()
+				if strings.TrimSpace(cfg.Logging.LogStyleJSON) == "" {
+					seed := ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON).EffectiveChatStyle()
+					ed.applyState(seed)
+					seedJSON = seed.MarshalJSONString()
+				} else {
+					seed := ws.ParseChatTTSOverlayStyle(cfg.Logging.LogStyleJSON)
+					ed.applyState(seed)
+					seedJSON = seed.MarshalJSONString()
+				}
+			} else {
+				seedJSON = ed.readState().MarshalJSONString()
+			}
+			if ed.syncedInfoLabel != nil {
+				ed.syncedInfoLabel.Hide()
+			}
+			ed.customBox.Show()
+			ed.persistSyncMode(false, seedJSON, "Customized desktop log appearance independently.")
+		}
+		relayout()
+	})
+
+	body := container.NewVBox(
+		ed.useChatOverlayCheck,
+		ed.syncedInfoLabel,
+		ed.customBox,
+	)
+
+	ed.card = NewSectionCard(
+		"Log Appearance & Colors",
+		"Colorize desktop Event Logs, Dashboard Activity Feed, and Live Log pop-outs (synced to Live Chat Overlay by default)",
+		body,
+	)
+	ed.syncing = false
+	ed.RefreshFromConfig()
+	v.logStyleEd = ed
+	return ed.card
+}
+
+func (e *logStyleEditor) RefreshFromConfig() {
+	if e == nil || e.view == nil || e.view.session == nil || e.view.session.Config() == nil {
+		return
+	}
+	cfg := e.view.session.Config()
+	synced := cfg.Logging.EffectiveUseChatOverlayStyle()
+
+	e.syncing = true
+	e.useChatOverlayCheck.SetChecked(synced)
+	if synced {
+		e.customBox.Hide()
+		if e.syncedInfoLabel != nil {
+			e.syncedInfoLabel.Show()
+		}
+		e.syncing = false
+		e.applyState(ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON).EffectiveChatStyle())
+		return
+	}
+	if e.syncedInfoLabel != nil {
+		e.syncedInfoLabel.Hide()
+	}
+	e.customBox.Show()
+	e.syncing = false
+	e.applyState(ws.ParseChatTTSOverlayStyle(cfg.Logging.LogStyleJSON))
+}
+
+func (e *logStyleEditor) applyState(st ws.ChatTTSOverlayStyle) {
+	if e == nil {
+		return
+	}
+	e.syncing = true
+	defer func() { e.syncing = false }()
+
+	e.platformBadgeMode.SetSelected(platformBadgeModeToLabel(st.PlatformBadgeMode))
+	e.showUserAvatars.SetChecked(st.ShowUserAvatars)
+	e.useUserNameColors.SetChecked(st.UseUserNameColors)
+	e.platformNameColors.SetChecked(st.PlatformNameColors)
+	e.showStatusIcon.SetChecked(st.ShowStatusIcon)
+	e.platformRowColors.SetChecked(st.PlatformRowColors)
+	e.eventTypeColors.SetChecked(st.EventTypeColors)
+
+	e.bgColor.SetColorHex(st.BgColor)
+	e.nameColor.SetColorHex(st.NameColor)
+	e.textColor.SetColorHex(st.TextColor)
+	e.transColor.SetColorHex(st.TransColor)
+
+	e.platBgTwitch.SetColorHex(st.PlatformBgTwitch)
+	e.platBgYouTube.SetColorHex(st.PlatformBgYouTube)
+	e.platBgKick.SetColorHex(st.PlatformBgKick)
+	e.platBgTikTok.SetColorHex(st.PlatformBgTikTok)
+
+	var cfg *config.Config
+	if e.view != nil && e.view.session != nil {
+		cfg = e.view.session.Config()
+	}
+	e.eventColorPickerGroup.applyState(st, cfg)
+}
+
+func (e *logStyleEditor) readState() ws.ChatTTSOverlayStyle {
+	st := ws.DefaultChatTTSOverlayStyle()
+	if e.view != nil && e.view.session != nil && e.view.session.Config() != nil && strings.TrimSpace(e.view.session.Config().Logging.LogStyleJSON) != "" {
+		st = ws.ParseChatTTSOverlayStyle(e.view.session.Config().Logging.LogStyleJSON)
+	}
+	badgeMode := platformBadgeLabelToMode(e.platformBadgeMode.Selected)
+	st.ShowPlatformTag = badgeMode != "off"
+	st.PlatformBadgeMode = badgeMode
+	st.ShowUserAvatars = e.showUserAvatars.Checked
+	st.UseUserNameColors = e.useUserNameColors.Checked
+	st.PlatformNameColors = e.platformNameColors.Checked
+	st.ShowStatusIcon = e.showStatusIcon.Checked
+	st.PlatformRowColors = e.platformRowColors.Checked
+	st.EventTypeColors = e.eventTypeColors.Checked
+
+	st.BgColor = e.bgColor.ColorHex()
+	st.NameColor = e.nameColor.ColorHex()
+	st.TextColor = e.textColor.ColorHex()
+	st.TransColor = e.transColor.ColorHex()
+
+	st.PlatformBgTwitch = e.platBgTwitch.ColorHex()
+	st.PlatformBgYouTube = e.platBgYouTube.ColorHex()
+	st.PlatformBgKick = e.platBgKick.ColorHex()
+	st.PlatformBgTikTok = e.platBgTikTok.ColorHex()
+
+	e.writeState(&st)
+	return st
+}
+
+func (e *logStyleEditor) resetToDefault() {
+	e.mu.Lock()
+	if e.saveTimer != nil {
+		e.saveTimer.Stop()
+		e.saveTimer = nil
+	}
+	e.mu.Unlock()
+
+	def := ws.DefaultChatTTSOverlayStyle()
+	e.applyState(def)
+	if e.view != nil && e.view.session != nil {
+		_ = e.view.session.UpdateConfig(func(c *config.Config) {
+			c.Logging.SetUseChatOverlayStyle(false)
+			c.Logging.LogStyleJSON = ""
+		})
+	}
+	e.notifyUpdated("Reset desktop log appearance to Obsidian Slate defaults.", false)
+}
+
+func (e *logStyleEditor) Close() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.closed = true
+	if e.saveTimer != nil {
+		e.saveTimer.Stop()
+		e.saveTimer = nil
+	}
+	e.mu.Unlock()
+}
+
+func (e *logStyleEditor) persistSyncMode(synced bool, styleJSON, statusMsg string) {
+	if e.view != nil && e.view.session != nil {
+		_ = e.view.session.UpdateConfig(func(c *config.Config) {
+			c.Logging.SetUseChatOverlayStyle(synced)
+			if !synced && styleJSON != "" {
+				c.Logging.LogStyleJSON = styleJSON
+			}
+		})
+	}
+	e.notifyUpdated(statusMsg, false)
+}
+
+func (e *logStyleEditor) scheduleSave(statusMsg string) {
+	styleJSON := e.readState().MarshalJSONString()
+
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	if e.syncSave {
+		e.mu.Unlock()
+		e.persistStyle(styleJSON, statusMsg, false)
+		return
+	}
+	if e.saveTimer != nil {
+		e.saveTimer.Stop()
+	}
+	e.saveTimer = time.AfterFunc(150*time.Millisecond, func() {
+		e.mu.Lock()
+		closed := e.closed
+		e.mu.Unlock()
+		if closed {
+			return
+		}
+		e.persistStyle(styleJSON, statusMsg, true)
+	})
+	e.mu.Unlock()
+}
+
+func (e *logStyleEditor) persistStyle(styleJSON, statusMsg string, asyncUI bool) {
+	if e.view != nil && e.view.session != nil {
+		_ = e.view.session.UpdateConfig(func(c *config.Config) {
+			c.Logging.SetUseChatOverlayStyle(false)
+			c.Logging.LogStyleJSON = styleJSON
+		})
+	}
+	e.notifyUpdated(statusMsg, asyncUI)
+}
+
+func (e *logStyleEditor) notifyUpdated(statusMsg string, asyncUI bool) {
+	if e.view == nil {
+		return
+	}
+	fire := func() {
+		e.view.ApplyLogStyle()
+		if e.view.onLogStyleChanged != nil {
+			e.view.onLogStyleChanged()
+		}
+		if statusMsg != "" {
+			e.view.setStatus(statusMsg)
+		}
+	}
+	if asyncUI && fyne.CurrentApp() != nil {
+		fyne.Do(fire)
+	} else {
+		fire()
+	}
+}

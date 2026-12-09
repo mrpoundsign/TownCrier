@@ -42,10 +42,7 @@ func newSidebarTestSettingsView(t *testing.T, cfg *config.Config) (*SettingsView
 	})
 
 	cleanup := func() {
-		view.closePluginSubTabs()
-		if view.pluginsTab != nil {
-			view.pluginsTab.Close()
-		}
+		view.Close()
 		w.Close()
 		_ = sess.Close()
 		appObj.Quit()

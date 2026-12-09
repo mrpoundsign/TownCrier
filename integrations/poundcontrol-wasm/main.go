@@ -14,6 +14,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"html"
 	"math"
 	"net/url"
@@ -60,7 +61,7 @@ const (
 )
 
 // PluginVersion is overridden at build time via -ldflags "-X main.PluginVersion=...".
-var PluginVersion = "0.4.2"
+var PluginVersion = "0.5.0-beta2"
 
 type slotInstance struct {
 	Context    string
@@ -123,23 +124,29 @@ type externalActionVisual struct {
 }
 
 type externalPluginAction struct {
-	PluginUUID   string                `json:"plugin_uuid"`
-	PluginName   string                `json:"plugin_name"`
-	ActionID     string                `json:"action_id"`
-	ActionName   string                `json:"action_name"`
-	Description  string                `json:"description,omitempty"`
-	Controllers  []string              `json:"controllers,omitempty"`
+	PluginUUID     string                `json:"plugin_uuid"`
+	PluginName     string                `json:"plugin_name"`
+	ActionID       string                `json:"action_id"`
+	ActionName     string                `json:"action_name"`
+	Description    string                `json:"description,omitempty"`
+	Controllers    []string              `json:"controllers,omitempty"`
+	DefaultTitle   string                `json:"default_title,omitempty"`
+	DefaultColor   string                `json:"default_color,omitempty"`
+	DefaultImage   string                `json:"default_image,omitempty"`
+	HideTitle      bool                  `json:"hide_title,omitempty"`
+	SettingsSchema []map[string]any      `json:"settings_schema,omitempty"`
+	Visual         *externalActionVisual `json:"visual,omitempty"`
+}
+
+type externalBotAction struct {
+	ID           string                `json:"id"`
+	Name         string                `json:"name"`
+	Enabled      bool                  `json:"enabled"`
 	DefaultTitle string                `json:"default_title,omitempty"`
 	DefaultColor string                `json:"default_color,omitempty"`
 	DefaultImage string                `json:"default_image,omitempty"`
 	HideTitle    bool                  `json:"hide_title,omitempty"`
 	Visual       *externalActionVisual `json:"visual,omitempty"`
-}
-
-type externalBotAction struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Enabled bool   `json:"enabled"`
 }
 
 type actionCatalog struct {
@@ -148,17 +155,18 @@ type actionCatalog struct {
 }
 
 type dynTarget struct {
-	UUID         string
-	Kind         string // "plugin" | "bot"
-	PluginUUID   string
-	ActionID     string
-	DisplayName  string
-	DefaultTitle string
-	DefaultColor string
-	DefaultImage string
-	HideTitle    bool
-	Controllers  []string
-	Visual       *externalActionVisual
+	UUID           string
+	Kind           string // "plugin" | "bot"
+	PluginUUID     string
+	ActionID       string
+	DisplayName    string
+	DefaultTitle   string
+	DefaultColor   string
+	DefaultImage   string
+	HideTitle      bool
+	Controllers    []string
+	SettingsSchema []map[string]any
+	Visual         *externalActionVisual
 }
 
 var (
@@ -169,6 +177,7 @@ var (
 
 	mu            sync.Mutex
 	slots         = make(map[string]*slotInstance)
+	lastSlotPatch = make(map[string]string)
 	dynTargets    = make(map[string]dynTarget)
 	lastActionSig string
 	gSettings     globalSettings
@@ -349,7 +358,7 @@ func armPollTimerLocked() {
 	timerArmed = true
 	id := []byte("poll-state")
 	ip, il := bytesPtrLen(id)
-	pcSetTimer(ip, il, 0, 0, 2000)
+	pcSetTimer(ip, il, 0, 0, 500)
 }
 
 func svgDataURI(svg string) string {
@@ -381,7 +390,7 @@ func renderTileSVG(bg, _, accent, iconSVG, title, subtitle string) string {
 		subElem = fmt.Sprintf(`<text x="72" y="128" text-anchor="middle" font-family="Segoe UI,system-ui,sans-serif" font-size="13" font-weight="600" fill="#94A3B8">%s</text>`, safeSub)
 	}
 	svg := fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
-  <rect width="144" height="144" rx="14" fill="%s"/>
+  <rect width="144" height="144" rx="14" ry="14" fill="%s"/>
   %s
   <text x="72" y="108" text-anchor="middle" font-family="Segoe UI,system-ui,sans-serif" font-size="15" font-weight="700" fill="%s">%s</text>
   %s
@@ -434,8 +443,13 @@ func renderBotActionSVG(name string, online bool) string {
 	if !online {
 		return renderOfflineSVG(name)
 	}
-	icon := `<polygon points="78,22 50,56 70,56 64,82 94,46 74,46" fill="#A855F7"/>`
-	return renderTileSVG("#0F172A", "#A855F7", "#F8FAFC", icon, "BOT", truncateTileLabel(name, 14))
+	icon := `<path d="M62,67 L67,66 L70,76 C71.5,79 76.5,77.5 76,74 L73,64 L78,63 L81,75 C83,82 68,85 65,77 Z" fill="#CBD5E1"/>` +
+		`<polygon points="45,56 87,22 101,58 52,70" fill="#F8FAFC"/>` +
+		`<polygon points="50,66 97,48 101,58 52,70" fill="#CBD5E1"/>` +
+		`<polygon points="45,56 51,51 58,68 52,70" fill="#38BDF8"/>` +
+		`<path d="M39,59 C37,60 36,62.5 38,65 L41,71.5 C42,74 45,74.5 47,73.5 L50,72 L43,57 Z" fill="#38BDF8"/>` +
+		`<path d="M86,19 C82.5,19 83.3,28.4 87.6,39.6 C92.0,50.8 98.3,60 101.8,60 C105.2,60 104.4,50.8 100.1,39.6 C95.7,28.4 89.4,19 86,19 Z" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/>`
+	return renderTileSVG("#0F172A", "#38BDF8", "#F8FAFC", icon, truncateTileLabel(name, 14), "")
 }
 
 func renderGenericDynamicSVG(title, sub, color string) string {
@@ -448,6 +462,17 @@ func renderGenericDynamicSVG(title, sub, color string) string {
 
 func updateVisualPatch(ctxID string, patch map[string]any) {
 	pBytes, _ := json.Marshal(patch)
+	_, hasFlash := patch["flash"]
+	if !hasFlash {
+		sig := string(pBytes)
+		mu.Lock()
+		if lastSlotPatch[ctxID] == sig {
+			mu.Unlock()
+			return
+		}
+		lastSlotPatch[ctxID] = sig
+		mu.Unlock()
+	}
 	cBytes := []byte(ctxID)
 	cp, cl := bytesPtrLen(cBytes)
 	pp, pl := bytesPtrLen(pBytes)
@@ -639,22 +664,6 @@ func renderDynamicTargetSlot(s *slotInstance, online bool, target *dynTarget) {
 		return
 	}
 
-	if target.Kind == "bot" {
-		patch := map[string]any{
-			"color":           "#A855F7",
-			"backgroundColor": "#0F172A",
-			"image":           renderBotActionSVG(target.DefaultTitle, true),
-		}
-		if isEncoder {
-			patch["title"] = target.DefaultTitle
-			patch["subtitle"] = "BOT ACTION"
-		} else {
-			attachWatchFeedback(patch, target.DefaultTitle, "BOT")
-		}
-		updateVisualPatch(ctxID, patch)
-		return
-	}
-
 	v := target.Visual
 	title := target.DefaultTitle
 	color := target.DefaultColor
@@ -681,7 +690,11 @@ func renderDynamicTargetSlot(s *slotInstance, online bool, target *dynTarget) {
 			img = v.Image
 		}
 		if img == "" {
-			img = renderGenericDynamicSVG(target.ActionID, target.DefaultTitle, color)
+			if target.Kind == "bot" {
+				img = renderBotActionSVG(title, true)
+			} else {
+				img = renderGenericDynamicSVG(target.ActionID, target.DefaultTitle, color)
+			}
 		}
 		patch["image"] = img
 		omitText := !isEncoder && (target.HideTitle || strings.HasPrefix(img, "data:image/"))
@@ -715,17 +728,29 @@ func renderDynamicTargetSlot(s *slotInstance, online bool, target *dynTarget) {
 	}
 
 	if img == "" {
-		img = renderGenericDynamicSVG(target.ActionID, title, color)
+		if target.Kind == "bot" {
+			img = renderBotActionSVG(title, true)
+		} else {
+			img = renderGenericDynamicSVG(target.ActionID, title, color)
+		}
 	}
 	patch := map[string]any{
 		"color":           color,
 		"backgroundColor": "#0F172A",
 		"image":           img,
+		"state":           0,
+	}
+	sub := ""
+	if target.Kind == "bot" {
+		sub = "BOT"
 	}
 	if isEncoder || !(target.HideTitle || strings.HasPrefix(img, "data:image/")) {
 		patch["title"] = title
+		if sub != "" {
+			patch["subtitle"] = sub
+		}
 	} else {
-		attachWatchFeedback(patch, title, "")
+		attachWatchFeedback(patch, title, sub)
 	}
 	updateVisualPatch(ctxID, patch)
 }
@@ -949,6 +974,7 @@ func pcHandleEvent(ptr, length uint32) int32 {
 			Settings:   ev.Settings,
 		}
 		slots[ev.Context] = inst
+		delete(lastSlotPatch, ev.Context)
 		armPollTimerLocked()
 		online := lastOnline
 		st := lastStateRef
@@ -964,6 +990,7 @@ func pcHandleEvent(ptr, length uint32) int32 {
 	case "willDisappear":
 		mu.Lock()
 		delete(slots, ev.Context)
+		delete(lastSlotPatch, ev.Context)
 		mu.Unlock()
 		return 0
 
@@ -974,6 +1001,33 @@ func pcHandleEvent(ptr, length uint32) int32 {
 		return handleDialRotate(ev, gs)
 	}
 	return 0
+}
+
+func pluginArgsFromSlotSettings(settings map[string]any) map[string]string {
+	if len(settings) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(settings))
+	for k, v := range settings {
+		cleanKey := strings.TrimSpace(k)
+		if cleanKey == "" || v == nil {
+			continue
+		}
+		switch tv := v.(type) {
+		case string:
+			out[cleanKey] = tv
+		case bool:
+			out[cleanKey] = strconv.FormatBool(tv)
+		case float64:
+			out[cleanKey] = strconv.FormatFloat(tv, 'f', -1, 64)
+		default:
+			out[cleanKey] = fmt.Sprint(tv)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func handleDialRotate(ev actionEvent, gs globalSettings) int32 {
@@ -999,10 +1053,15 @@ func handleDialRotate(ev actionEvent, gs globalSettings) int32 {
 	}
 
 	delta := float64(ev.Ticks) * 0.05
+	args := pluginArgsFromSlotSettings(ev.Settings)
+	if args == nil {
+		args = make(map[string]string, 1)
+	}
+	args["delta"] = fmt.Sprintf("%.2f", delta)
 	resp, err := doHTTP("POST", "/api/plugins/run", map[string]any{
 		"plugin_uuid": target.PluginUUID,
 		"action_id":   target.ActionID,
-		"args":        map[string]string{"delta": fmt.Sprintf("%.2f", delta)},
+		"args":        args,
 	}, gs)
 	if err != nil || resp.Status < 200 || resp.Status >= 300 {
 		hostLog(fmt.Sprintf("Dial rotate %s failed: err=%v status=%d", ev.Action, err, resp.Status))
@@ -1025,9 +1084,12 @@ func handlePress(ev actionEvent, gs globalSettings) int32 {
 			path = "/api/bot/run"
 			body = map[string]any{"action_id": target.ActionID}
 		} else {
-			var args map[string]string
+			args := pluginArgsFromSlotSettings(ev.Settings)
 			if ev.Event == "dialPress" {
-				args = map[string]string{"mute_toggle": "true"}
+				if args == nil {
+					args = make(map[string]string, 1)
+				}
+				args["mute_toggle"] = "true"
 			}
 			path = "/api/plugins/run"
 			body = map[string]any{
@@ -1174,6 +1236,15 @@ func cloneTargetsLocked() map[string]dynTarget {
 	return out
 }
 
+func hashString64(s string) string {
+	if s == "" {
+		return "0"
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return strconv.FormatUint(h.Sum64(), 16)
+}
+
 func buildDynamicCatalogEntries(cat actionCatalog) ([]map[string]any, map[string]dynTarget, string) {
 	allActions := builtinGuestActions()
 	targets := make(map[string]dynTarget, len(cat.PluginActions)+len(cat.BotActions))
@@ -1224,7 +1295,7 @@ func buildDynamicCatalogEntries(cat actionCatalog) ([]map[string]any, map[string
 			tooltip = fullName
 		}
 
-		allActions = append(allActions, map[string]any{
+		entry := map[string]any{
 			"uuid":         uuid,
 			"name":         fullName,
 			"category":     "TownCrier",
@@ -1234,21 +1305,30 @@ func buildDynamicCatalogEntries(cat actionCatalog) ([]map[string]any, map[string
 			"defaultImage": defImg,
 			"hideTitle":    hideTitle,
 			"controllers":  ctrls,
-		})
-		targets[uuid] = dynTarget{
-			UUID:         uuid,
-			Kind:         "plugin",
-			PluginUUID:   pa.PluginUUID,
-			ActionID:     pa.ActionID,
-			DisplayName:  fullName,
-			DefaultTitle: defTitle,
-			DefaultColor: defColor,
-			DefaultImage: defImg,
-			HideTitle:    hideTitle,
-			Controllers:  ctrls,
-			Visual:       pa.Visual,
 		}
-		sigParts = append(sigParts, fmt.Sprintf("%s|%s|%s|%v", uuid, fullName, strings.Join(ctrls, ","), hideTitle))
+		schemaHash := "0"
+		if len(pa.SettingsSchema) > 0 {
+			entry["settingsSchema"] = pa.SettingsSchema
+			if rawSchema, mErr := json.Marshal(pa.SettingsSchema); mErr == nil {
+				schemaHash = hashString64(string(rawSchema))
+			}
+		}
+		allActions = append(allActions, entry)
+		targets[uuid] = dynTarget{
+			UUID:           uuid,
+			Kind:           "plugin",
+			PluginUUID:     pa.PluginUUID,
+			ActionID:       pa.ActionID,
+			DisplayName:    fullName,
+			DefaultTitle:   defTitle,
+			DefaultColor:   defColor,
+			DefaultImage:   defImg,
+			HideTitle:      hideTitle,
+			Controllers:    ctrls,
+			SettingsSchema: pa.SettingsSchema,
+			Visual:         pa.Visual,
+		}
+		sigParts = append(sigParts, fmt.Sprintf("%s|%s|%s|%v|%s", uuid, fullName, strings.Join(ctrls, ","), hideTitle, schemaHash))
 	}
 
 	bots := slices.Clone(cat.BotActions)
@@ -1269,16 +1349,29 @@ func buildDynamicCatalogEntries(cat actionCatalog) ([]map[string]any, map[string
 			bName = ba.ID
 		}
 		fullName := "Bot: " + bName
-		defImg := renderBotActionSVG(bName, true)
+		defTitle := strings.TrimSpace(ba.DefaultTitle)
+		if defTitle == "" {
+			defTitle = bName
+		}
+		defColor := strings.TrimSpace(ba.DefaultColor)
+		if defColor == "" {
+			defColor = "#38BDF8"
+		}
+		defImg := strings.TrimSpace(ba.DefaultImage)
+		if defImg == "" {
+			defImg = renderBotActionSVG(defTitle, true)
+		}
+		hideTitle := ba.HideTitle || strings.HasPrefix(defImg, "data:image/")
+
 		allActions = append(allActions, map[string]any{
 			"uuid":         uuid,
 			"name":         fullName,
 			"category":     "TownCrier",
 			"tooltip":      "Trigger TownCrier Bot Action: " + bName,
-			"defaultTitle": bName,
-			"defaultColor": "#A855F7",
+			"defaultTitle": defTitle,
+			"defaultColor": defColor,
 			"defaultImage": defImg,
-			"hideTitle":    true,
+			"hideTitle":    hideTitle,
 			"controllers":  []string{"Keypad"},
 		})
 		targets[uuid] = dynTarget{
@@ -1286,13 +1379,14 @@ func buildDynamicCatalogEntries(cat actionCatalog) ([]map[string]any, map[string
 			Kind:         "bot",
 			ActionID:     ba.ID,
 			DisplayName:  fullName,
-			DefaultTitle: bName,
-			DefaultColor: "#A855F7",
+			DefaultTitle: defTitle,
+			DefaultColor: defColor,
 			DefaultImage: defImg,
-			HideTitle:    true,
+			HideTitle:    hideTitle,
 			Controllers:  []string{"Keypad"},
+			Visual:       ba.Visual,
 		}
-		sigParts = append(sigParts, fmt.Sprintf("%s|%s", uuid, fullName))
+		sigParts = append(sigParts, fmt.Sprintf("%s|%s|%s|%s|%v|%s", uuid, fullName, defTitle, defColor, hideTitle, hashString64(defImg)))
 	}
 
 	return allActions, targets, strings.Join(sigParts, ";")

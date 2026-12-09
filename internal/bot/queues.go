@@ -28,14 +28,16 @@ type execQueue struct {
 	blocking   bool
 	maxPending int
 
-	mu       sync.Mutex
-	gen      uint64
-	runCtx   context.Context
-	cancel   context.CancelFunc
-	jobs     chan queueJob
-	stopOnce sync.Once
-	stopCh   chan struct{}
-	running  atomic.Int32
+	mu        sync.Mutex
+	gen       uint64
+	paused    bool
+	unpauseCh chan struct{}
+	runCtx    context.Context
+	cancel    context.CancelFunc
+	jobs      chan queueJob
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+	running   atomic.Int32
 }
 
 type queueManager struct {
@@ -125,6 +127,20 @@ func startExecQueue(def config.BotQueueDef) *execQueue {
 
 func (q *execQueue) loop() {
 	for {
+		for {
+			q.mu.Lock()
+			pch := q.unpauseCh
+			q.mu.Unlock()
+			if pch == nil {
+				break
+			}
+			select {
+			case <-q.stopCh:
+				return
+			case <-pch:
+			}
+		}
+
 		select {
 		case <-q.stopCh:
 			return
@@ -133,9 +149,39 @@ func (q *execQueue) loop() {
 				continue
 			}
 			q.mu.Lock()
-			ctx := q.runCtx
+			dequeuedGen := q.gen
 			q.mu.Unlock()
-			if ctx == nil || ctx.Err() != nil {
+
+			aborted := false
+			for {
+				q.mu.Lock()
+				pch := q.unpauseCh
+				curGen := q.gen
+				q.mu.Unlock()
+				if curGen != dequeuedGen {
+					aborted = true
+					break
+				}
+				if pch == nil {
+					break
+				}
+				select {
+				case <-q.stopCh:
+					return
+				case <-pch:
+				}
+			}
+			if aborted {
+				continue
+			}
+
+			q.mu.Lock()
+			ctx := q.runCtx
+			if q.gen != dequeuedGen {
+				aborted = true
+			}
+			q.mu.Unlock()
+			if aborted || ctx == nil || ctx.Err() != nil {
 				continue
 			}
 			if q.blocking {
@@ -189,11 +235,40 @@ drainLoop:
 	q.mu.Unlock()
 }
 
+func (q *execQueue) pause() {
+	q.mu.Lock()
+	if !q.paused {
+		q.paused = true
+		q.unpauseCh = make(chan struct{})
+	}
+	q.mu.Unlock()
+}
+
+func (q *execQueue) resume(clear bool) {
+	if clear {
+		q.clear()
+	}
+	q.mu.Lock()
+	if q.paused {
+		q.paused = false
+		if q.unpauseCh != nil {
+			close(q.unpauseCh)
+			q.unpauseCh = nil
+		}
+	}
+	q.mu.Unlock()
+}
+
 func (q *execQueue) closeQueue() {
 	q.stopOnce.Do(func() {
 		close(q.stopCh)
 	})
 	q.mu.Lock()
+	q.paused = false
+	if q.unpauseCh != nil {
+		close(q.unpauseCh)
+		q.unpauseCh = nil
+	}
 	if q.cancel != nil {
 		q.cancel()
 	}
@@ -228,6 +303,73 @@ func (qm *queueManager) ClearQueues() {
 	qm.mu.RLock()
 	for _, q := range qm.queues {
 		q.clear()
+	}
+	qm.mu.RUnlock()
+}
+
+func (qm *queueManager) findQueueLocked(nameOrID string) *execQueue {
+	target := strings.ToLower(strings.TrimSpace(nameOrID))
+	if target == "" {
+		target = "default"
+	}
+	if q, ok := qm.queues[target]; ok {
+		return q
+	}
+	for _, q := range qm.queues {
+		q.mu.Lock()
+		match := strings.EqualFold(strings.TrimSpace(q.name), target)
+		q.mu.Unlock()
+		if match {
+			return q
+		}
+	}
+	return nil
+}
+
+// PauseQueue pauses execution of a named queue until resumed.
+func (qm *queueManager) PauseQueue(nameOrID string) bool {
+	qm.mu.RLock()
+	defer qm.mu.RUnlock()
+	if qm.closed {
+		return false
+	}
+	q := qm.findQueueLocked(nameOrID)
+	if q == nil {
+		return false
+	}
+	q.pause()
+	return true
+}
+
+// ResumeQueue resumes a paused queue, optionally clearing pending/in-flight jobs first.
+func (qm *queueManager) ResumeQueue(nameOrID string, clear bool) bool {
+	qm.mu.RLock()
+	defer qm.mu.RUnlock()
+	if qm.closed {
+		return false
+	}
+	q := qm.findQueueLocked(nameOrID)
+	if q == nil {
+		return false
+	}
+	q.resume(clear)
+	return true
+}
+
+// PauseAllQueues pauses execution across all configured bot queues.
+func (qm *queueManager) PauseAllQueues() {
+	qm.mu.RLock()
+	for _, q := range qm.queues {
+		q.pause()
+	}
+	qm.mu.RUnlock()
+}
+
+// ResumeAllQueues resumes all paused bot queues, optionally clearing pending/in-flight jobs first.
+func (qm *queueManager) ResumeAllQueues(clear bool) {
+	qm.mu.RLock()
+	for _, q := range qm.queues {
+		q.resume(clear)
 	}
 	qm.mu.RUnlock()
 }

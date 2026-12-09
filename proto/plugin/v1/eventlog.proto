@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package towncrier.plugin.v1;
+
+option go_package = "github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1";
+
+import "plugin/v1/bot.proto";
+
+// EventLogEntry is a read-only projection of a logged chat, stream, or moderation event.
+message EventLogEntry {
+  string id = 1;
+  int64 session_id = 2;
+  int64 created_at_unix_ms = 3;
+  string platform = 4;
+  string channel = 5;
+  string kind = 6;
+  string user_id = 7;
+  string user_name = 8;
+  string display_name = 9;
+  string raw_text = 10;
+  string spoken_text = 11;
+  string outcome = 12;
+  bool spoken = 13;
+  bool is_paid_or_event = 14;
+  repeated EmoteSpan emote_spans = 15;
+}
+
+// StreamSessionInfo describes an active or historical livestreaming session.
+message StreamSessionInfo {
+  int64 id = 1;
+  int64 started_at_unix_ms = 2;
+  int64 ended_at_unix_ms = 3;
+  repeated string platforms = 4;
+  repeated string channels = 5;
+}
+
+// QueryEventLogsRequest queries TownCrier's historical event log store.
+message QueryEventLogsRequest {
+  int64 session_id = 1;
+  int64 from_unix_ms = 2;
+  int64 to_unix_ms = 3;
+  string platform = 4;
+  string channel = 5;
+  string kind_filter = 6;
+  string user_query = 7;
+  string text_query = 8;
+  bool hide_bots = 9;
+  uint32 limit = 10;
+  uint32 offset = 11;
+}
+
+// QueryEventLogsResponse returns matching event log entries and total match count.
+message QueryEventLogsResponse {
+  repeated EventLogEntry entries = 1;
+  int32 total_count = 2;
+  bool has_more = 3;
+  uint32 next_offset = 4;
+}
+
+// ListSessionsRequest lists recent stream sessions.
+message ListSessionsRequest {
+  uint32 limit = 1;
+}
+
+// ListSessionsResponse returns matching stream sessions ordered newest-first.
+message ListSessionsResponse {
+  repeated StreamSessionInfo sessions = 1;
+}
+
+// GetChatFilterConfigRequest queries TownCrier's configured chat command prefixes, triggers, bots, and broadcaster accounts.
+message GetChatFilterConfigRequest {}
+
+// GetChatFilterConfigResponse returns deduplicated filter lists from TownCrier's config.
+message GetChatFilterConfigResponse {
+  repeated string ignored_prefixes = 1;
+  repeated string bot_command_triggers = 2;
+  repeated string custom_bots = 3;
+  repeated string broadcaster_accounts = 4;
+}

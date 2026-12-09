@@ -78,7 +78,7 @@
     gap: 10px;
     margin-bottom: 6px;
   }
-  #widgetTTS .badge {
+  #widgetTTS .badge, #widgetTTS .badge-icon {
     display: inline-block;
     font-size: 0.72em;
     font-weight: 800;
@@ -87,6 +87,20 @@
     border-radius: 5px;
     background: #334155;
     color: #F8FAFC;
+  }
+  #widgetTTS .badge-icon {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    background: transparent;
+    width: 1.25em;
+    height: 1.25em;
+  }
+  #widgetTTS .badge-icon svg {
+    width: 100%;
+    height: 100%;
+    display: block;
   }
   #widgetTTS .badge.twitch { background: #9146FF; }
   #widgetTTS .badge.youtube { background: #FF0033; }
@@ -125,14 +139,60 @@
     color: var(--text);
     font-size: calc(15px * var(--font-scale));
     justify-content: flex-end;
+    gap: 8px;
+  }
+  #widgetChat .summary-bar {
+    display: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    flex: 0 0 auto;
+    background: rgba(15, 23, 42, 0.92);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    border-radius: var(--card-radius);
+    padding: 6px 12px;
+    font-size: 0.85em;
+    font-weight: 700;
+    color: var(--text);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  }
+  #widgetChat .summary-bar.visible {
+    display: flex;
+  }
+  #widgetChat .likes-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background: rgba(254, 44, 85, 0.16);
+    border: 1px solid rgba(254, 44, 85, 0.50);
+    color: #FDA4AF;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    transition: transform 180ms ease, box-shadow 180ms ease;
+  }
+  #widgetChat .likes-chip.pulse {
+    transform: scale(1.07);
+    box-shadow: 0 0 12px rgba(254, 44, 85, 0.45);
   }
   #widgetChat .feed {
+    flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     justify-content: flex-end;
     gap: 6px;
-    height: 100%;
     overflow: hidden;
+  }
+  #widgetChat.summary-bottom .feed {
+    order: 1;
+  }
+  #widgetChat.summary-bottom .summary-bar {
+    order: 2;
+  }
+  #widgetChat .feed.scroll-down {
+    justify-content: flex-start;
   }
   #widgetChat .msg {
     background: var(--bg-row);
@@ -146,9 +206,66 @@
   #widgetChat .msg.fading {
     opacity: 0;
   }
+  #widgetChat .msg-line {
+    display: flow-root;
+    transition: opacity 300ms ease;
+  }
+  #widgetChat .msg-line.cont {
+    margin-top: 4px;
+  }
+  #widgetChat .msg-line.fading {
+    opacity: 0;
+  }
   #widgetChat .msg.paid {
     background: var(--bg-paid);
     border-color: var(--border-paid);
+  }
+  #widgetChat .msg.like {
+    border-color: rgba(254, 44, 85, 0.55);
+    padding: 6px 12px;
+  }
+  #widgetChat .plat-icon {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    width: 1.15em;
+    height: 1.15em;
+    vertical-align: middle;
+    margin-right: 5px;
+    margin-top: -0.12em;
+  }
+  #widgetChat .plat-icon svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #widgetChat .avatar {
+    display: none;
+    position: relative;
+    align-items: center;
+    justify-content: center;
+    width: 1.45em;
+    height: 1.45em;
+    border-radius: 50%;
+    overflow: hidden;
+    vertical-align: middle;
+    margin-right: 6px;
+    margin-top: -0.15em;
+    flex-shrink: 0;
+    font-size: 0.78em;
+    font-weight: 800;
+    color: #0F172A;
+    border: 1px solid rgba(248, 250, 252, 0.25);
+  }
+  #widgetChat .avatar-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  #widgetChat .avatar.has-img .avatar-initial {
+    opacity: 0;
   }
   #widgetChat .plat {
     display: inline-block;
@@ -225,6 +342,7 @@
     --pill-text: #38BDF8;
     --card-radius: 14px;
     --scale: 1;
+    --sub-max-lines: 2;
     --sub-text-align: left;
     --sub-text-align-last: auto;
     --sub-row-justify: flex-start;
@@ -373,6 +491,38 @@
   #widgetSubtitles .lang-row.original .lang-text {
     color: var(--orig-text);
   }
+  #widgetSubtitles .card.line-clamped .lang-row {
+    align-items: flex-start;
+  }
+  #widgetSubtitles .card.line-clamped .lang-badge {
+    margin-top: calc(0.22rem * var(--scale));
+  }
+  #widgetSubtitles .card.line-clamped .lang-text {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    max-height: calc(var(--sub-max-lines) * 1.42em + 6px);
+    padding: 3px 5px;
+    margin: -3px -5px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  #widgetSubtitles .card.line-clamped .lang-text::-webkit-scrollbar {
+    display: none;
+  }
+  #widgetSubtitles .lang-text.fade-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 100%);
+  }
+  #widgetSubtitles .lang-text.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 14px), transparent 100%);
+  }
+  #widgetSubtitles .lang-text.fade-top.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 14px, #000 calc(100% - 14px), transparent 100%);
+  }
   #widgetSubtitles .card.partial .provisional-tail {
     opacity: 0.82;
     font-style: italic;
@@ -417,7 +567,8 @@
     50% { opacity: 1; }
   }
 </style>
-<style id="chatTTSScopedCSS"></style>
+<style id="ttsScopedCSS"></style>
+<style id="chatScopedCSS"></style>
 <style id="subtitlesScopedCSS"></style>
 </head>
 <body>
@@ -426,6 +577,7 @@
     <div id="widgetTTS" class="widget-inner">
       <div id="ttsCard" class="card">
         <div class="header">
+          <span id="ttsPlatIcon" class="badge-icon"></span>
           <span id="ttsPlat" class="badge"></span>
           <span id="ttsSpeaker" class="speaker"></span>
           <span id="ttsVoice" class="voice-pill"></span>
@@ -437,6 +589,7 @@
 
   <div id="slotChat" class="widget-slot hidden">
     <div id="widgetChat" class="widget-inner">
+      <div id="chatSummaryBar" class="summary-bar"></div>
       <div id="chatFeed" class="feed"></div>
     </div>
   </div>
@@ -464,9 +617,24 @@
   const hOverride = parseInt(params.get('h') || '0', 10);
   const partialOverride = (params.get('partial') || '').trim().toLowerCase();
   const edgeFadeOverride = params.has('edgefade') ? (params.get('edgefade') !== '0' && params.get('edgefade') !== 'false') : null;
+  let maxLinesOverride = null;
+  if (params.has('lines')) {
+    const rawLines = (params.get('lines') || '').trim().toLowerCase();
+    if (rawLines === '0' || rawLines === '-1' || rawLines === 'none' || rawLines === 'unlimited' || rawLines === 'off' || rawLines === 'all') {
+      maxLinesOverride = -1;
+    } else {
+      const parsedLines = parseInt(rawLines, 10);
+      if (!isNaN(parsedLines) && parsedLines >= 1) {
+        maxLinesOverride = Math.min(12, parsedLines);
+      }
+    }
+  }
   const chatFadeRaw = params.get('fade');
   const hasChatFadeOverride = chatFadeRaw !== null && chatFadeRaw.trim() !== '';
   const chatFadeOverrideSec = hasChatFadeOverride ? Math.max(0, parseInt(chatFadeRaw, 10) || 0) : 0;
+  const chatSummaryPosParam = (params.get('summary_pos') || '').trim().toLowerCase();
+  const chatScrollParam = (params.get('scroll') || '').trim().toLowerCase();
+  const chatGroupParam = (params.get('group') || '').trim().toLowerCase();
   const qSuffix = token ? ('?token=' + encodeURIComponent(token)) : '';
 
   const defaultLayout = {
@@ -489,7 +657,8 @@
   const widgetChat = document.getElementById('widgetChat');
   const widgetSubtitles = document.getElementById('widgetSubtitles');
 
-  const chatTTSScopedCSS = document.getElementById('chatTTSScopedCSS');
+  const ttsScopedCSS = document.getElementById('ttsScopedCSS');
+  const chatScopedCSS = document.getElementById('chatScopedCSS');
   const subtitlesScopedCSS = document.getElementById('subtitlesScopedCSS');
 
   let canvasW = 1920;
@@ -516,11 +685,13 @@
   let subPartialMode = 'italic';
   let subOverflowMode = 'overflow';
   let subEdgeFade = (edgeFadeOverride !== null) ? edgeFadeOverride : true;
+  let subMaxLines = 2;
   let subGarbleTimer = null;
   let subGarbleEntries = [];
   const MAX_ROLLING_UTTS = 50;
   let subScrollTimer = null;
   let subScrollRaf = 0;
+  let subLangScrollRafs = [];
   let stalePartialTimer = null;
   let rollingUtts = [];
   let loadedOverlayRev = '';
@@ -597,6 +768,10 @@
     if (chatReconnectTimer) {
       clearTimeout(chatReconnectTimer);
       chatReconnectTimer = null;
+    }
+    if (chatOutcomeReloadTimer) {
+      clearTimeout(chatOutcomeReloadTimer);
+      chatOutcomeReloadTimer = null;
     }
     if (subReconnectTimer) {
       clearTimeout(subReconnectTimer);
@@ -740,11 +915,134 @@
   }
 
   // --- Chat Helpers ---
+  const chatSummaryBar = document.getElementById('chatSummaryBar');
   const chatFeed = document.getElementById('chatFeed');
   let chatFadeSec = hasChatFadeOverride ? chatFadeOverrideSec : 0;
   let chatSessionID = 0;
   let chatSessionMode = 'latest';
+  let showChatSummary = false;
+  let chatSummaryPosition = 'bottom';
+  let chatScrollDirection = 'up';
+  let chatGroupMessages = false;
+  let showTikTokLikesCounter = false;
+  let showUserAvatars = false;
+  let tiktokLikesTotal = 0;
+  let chatLikesPulseTimer = null;
+  let chatSummaryState = {};
+  let chatSnapshotReady = false;
+  let chatPendingEvents = [];
+  let chatPresetOutcome = '';
+  let chatOutcomeReloadTimer = null;
   const chatFadeTimers = new Set();
+
+  function chatPresetHasOutcomeFilter() {
+    const v = String(chatPresetOutcome || '').trim().toLowerCase();
+    return v !== '' && v !== 'all' && v !== 'all events';
+  }
+
+  function scheduleChatOutcomeReload() {
+    if (chatOutcomeReloadTimer || pageUnloading) return;
+    chatOutcomeReloadTimer = setTimeout(function() {
+      chatOutcomeReloadTimer = null;
+      if (!pageUnloading) loadChatSnapshot();
+    }, 1500);
+  }
+
+  function markChatSnapshotReady() {
+    chatSnapshotReady = true;
+    const buffered = chatPendingEvents;
+    chatPendingEvents = [];
+    buffered.forEach(function(ev) {
+      if (!ev || ev.kind === 'reload' || ev.kind === 'chat_reload') return;
+      handleChatStreamEvent(ev);
+    });
+  }
+
+  function resolveChatGroupMessages(val) {
+    if (chatGroupParam === '1' || chatGroupParam === 'true' || chatGroupParam === 'on' || chatGroupParam === 'yes') {
+      return true;
+    }
+    if (chatGroupParam === '0' || chatGroupParam === 'false' || chatGroupParam === 'off' || chatGroupParam === 'no') {
+      return false;
+    }
+    return !!val;
+  }
+
+  function applyChatWidgetLayout(pos, dir) {
+    let resolvedPos = String(pos || '').trim().toLowerCase() === 'top' ? 'top' : 'bottom';
+    if (chatSummaryPosParam === 'top' || chatSummaryPosParam === 'bottom') {
+      resolvedPos = chatSummaryPosParam;
+    }
+    let resolvedDir = String(dir || '').trim().toLowerCase() === 'down' ? 'down' : 'up';
+    if (chatScrollParam === 'up' || chatScrollParam === 'down') {
+      resolvedDir = chatScrollParam;
+    }
+    chatSummaryPosition = resolvedPos;
+    chatScrollDirection = resolvedDir;
+    if (widgetChat) {
+      widgetChat.classList.toggle('summary-bottom', chatSummaryPosition === 'bottom');
+    }
+    if (chatFeed) {
+      chatFeed.classList.toggle('scroll-down', chatScrollDirection === 'down');
+    }
+  }
+
+  function buildChatQuery() {
+    const q = new URLSearchParams();
+    q.set('limit', '25');
+    if (chatSummaryPosParam) q.set('summary_pos', chatSummaryPosParam);
+    if (chatScrollParam) q.set('scroll', chatScrollParam);
+    if (chatGroupParam) q.set('group', chatGroupParam);
+    if (token) q.set('token', token);
+    return q.toString();
+  }
+
+  function renderChatSummary(s, pulseLikes) {
+    if (!chatSummaryBar) return;
+    const parts = [];
+    if (showChatSummary && s) {
+      if (s.total_subs > 0) parts.push('⭐ ' + s.total_subs + ' Subs');
+      if (s.total_gift_subs > 0) parts.push('🎁 ' + s.total_gift_subs + ' Gift Subs');
+      if (s.total_bits > 0) parts.push('🪙 ' + Math.round(s.total_bits) + ' Bits');
+      if (s.total_kicks > 0) parts.push('🟢 ' + Math.round(s.total_kicks) + ' Kicks');
+      if (s.total_diamonds > 0) parts.push('💎 ' + Math.round(s.total_diamonds) + ' Diamonds');
+      if (s.total_jewels > 0) parts.push('💠 ' + Math.round(s.total_jewels) + ' Jewels');
+      if (s.super_chat_by_curr) {
+        Object.keys(s.super_chat_by_curr).sort().forEach(function(c) {
+          const v = s.super_chat_by_curr[c];
+          if (v > 0) parts.push('💵 ' + c + ' ' + v.toFixed(2));
+        });
+      }
+      if (s.total_raids > 0) parts.push('🚀 ' + s.total_raids + ' Raids (' + (s.total_raid_viewers || 0) + ')');
+      if (s.total_follows > 0) parts.push('❤️ ' + s.total_follows + ' Follows');
+    }
+    const hasLikesChip = showTikTokLikesCounter && tiktokLikesTotal > 0;
+    if (!hasLikesChip && parts.length === 0) {
+      chatSummaryBar.classList.remove('visible');
+      chatSummaryBar.textContent = '';
+      return;
+    }
+    chatSummaryBar.textContent = '';
+    if (hasLikesChip) {
+      const chip = document.createElement('span');
+      chip.className = 'likes-chip';
+      chip.textContent = '❤️ ' + window.TownCrierOverlay.formatLikesCount(tiktokLikesTotal) + ' Likes';
+      chatSummaryBar.appendChild(chip);
+      if (pulseLikes) {
+        chip.classList.add('pulse');
+        if (chatLikesPulseTimer) clearTimeout(chatLikesPulseTimer);
+        chatLikesPulseTimer = setTimeout(function() {
+          chip.classList.remove('pulse');
+        }, 260);
+      }
+    }
+    if (parts.length > 0) {
+      const span = document.createElement('span');
+      span.textContent = (hasLikesChip ? '•   ' : '') + parts.join('   •   ');
+      chatSummaryBar.appendChild(span);
+    }
+    chatSummaryBar.classList.add('visible');
+  }
 
   function clearChatFadeTimers() {
     chatFadeTimers.forEach(function(id) {
@@ -787,67 +1085,91 @@
   }
   function appendChatEntry(entry, isSnapshot) {
     if (!entry) return;
-    if (entry.id && chatFeed.querySelector('[data-id="' + CSS.escape(entry.id) + '"]')) return;
     const remMs = computeChatRemainingFadeMs(entry, !!isSnapshot);
     if (remMs === 0) return;
-    const div = document.createElement('div');
-    div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '');
-    div.dataset.id = entry.id || '';
-    const st = document.createElement('span');
-    st.className = 'status';
-    st.textContent = outcomeIcon(entry.outcome, entry.spoken);
-    div.appendChild(st);
-    const plat = (entry.platform || 'chat').toLowerCase();
-    const badge = document.createElement('span');
-    badge.className = 'plat ' + plat;
-    badge.textContent = plat;
-    div.appendChild(badge);
-    const user = document.createElement('span');
-    user.className = 'user ' + plat;
-    user.textContent = (entry.display_name || entry.user_name || 'Chat') + ':';
-    div.appendChild(user);
-    const hasTrans = !!(entry.translated_text && entry.translated_text !== entry.raw_text);
-    const txt = document.createElement('span');
-    txt.className = 'text';
-    if (hasTrans) {
-      window.TownCrierEmotes.renderTranslatedWithEmotes(txt, entry.translated_text, entry.emotes, plat);
-    } else {
-      window.TownCrierEmotes.renderTextWithEmotes(txt, entry.raw_text || entry.spoken_text || '', entry.emotes, plat);
-    }
-    div.appendChild(txt);
-    if (hasTrans && entry.raw_text) {
-      const tr = document.createElement('span');
-      tr.className = 'trans';
-      const trBody = document.createElement('span');
-      window.TownCrierEmotes.renderTextWithEmotes(trBody, entry.raw_text, entry.emotes, plat);
-      tr.appendChild(document.createTextNode('🌐 '));
-      tr.appendChild(trBody);
-      div.appendChild(tr);
-    }
-    if (remMs > 0) {
-      scheduleChatFadeTimer(function() {
-        div.classList.add('fading');
-        scheduleChatFadeTimer(function() {
-          if (div.parentNode) div.parentNode.removeChild(div);
-        }, 350);
-      }, remMs);
-    }
-    chatFeed.appendChild(div);
-    while (chatFeed.children.length > 25) {
-      chatFeed.removeChild(chatFeed.firstChild);
-    }
+    window.TownCrierOverlay.appendChatMessage({
+      feed: chatFeed,
+      entry: entry,
+      remMs: remMs,
+      maxRows: 25,
+      scrollDirection: chatScrollDirection,
+      groupMessages: chatGroupMessages,
+      showUserAvatars: showUserAvatars,
+      token: token,
+      scheduleFade: scheduleChatFadeTimer,
+      outcomeIcon: outcomeIcon
+    });
   }
   function loadChatSnapshot() {
-    fetch(cacheBust('/api/overlay/chat?limit=25' + (token ? '&token=' + encodeURIComponent(token) : '')), { cache: 'no-store' })
+    chatSnapshotReady = false;
+    fetch(cacheBust('/api/overlay/chat?' + buildChatQuery()), { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(snap) {
         chatSessionMode = ((snap.preset && snap.preset.session_mode) || 'latest').toLowerCase();
+        chatPresetOutcome = (snap.preset && snap.preset.outcome) || '';
         chatSessionID = Number(snap.session_id || 0);
         chatFadeSec = hasChatFadeOverride ? chatFadeOverrideSec : Math.max(0, parseInt(snap.fade_seconds || '0', 10) || 0);
+        showChatSummary = !!(snap.show_summary || (snap.preset && snap.preset.show_summary));
+        chatGroupMessages = resolveChatGroupMessages(snap.group_messages);
+        applyChatWidgetLayout(snap.summary_position, snap.scroll_direction);
+        showTikTokLikesCounter = !!snap.show_tiktok_likes_counter;
+        showUserAvatars = !!snap.show_user_avatars;
+        tiktokLikesTotal = Math.max(0, Number(snap.tiktok_likes_total || 0));
+        chatSummaryState = snap.summary || {};
+        renderChatSummary(chatSummaryState, false);
         clearChatFeed();
         (snap.entries || []).slice().reverse().forEach(function(e) { appendChatEntry(e, true); });
+        markChatSnapshotReady();
+      })
+      .catch(function() { markChatSnapshotReady(); });
+  }
+  function refreshChatSummaryOnly() {
+    if (!showChatSummary) return;
+    fetch(cacheBust('/api/overlay/chat?' + buildChatQuery()), { cache: 'no-store' })
+      .then(function(r) { return r.json(); })
+      .then(function(snap) {
+        showChatSummary = !!(snap.show_summary || (snap.preset && snap.preset.show_summary));
+        chatSummaryState = snap.summary || {};
+        renderChatSummary(chatSummaryState, false);
       })
       .catch(function() {});
+  }
+  function handleChatStreamEvent(ev) {
+    if (!ev) return;
+    if (ev.kind === 'reload') {
+      loadAllMeta();
+    } else if (ev.kind === 'plugin_style' && ev.plugin_style) {
+      applyPluginStyleMsg(ev.plugin_style);
+    } else if (ev.kind === 'chat_reload') {
+      if (chatSessionMode !== 'all') {
+        loadChatSnapshot();
+      }
+    } else if (ev.kind === 'tiktok_likes' && ev.tiktok_likes) {
+      const nextTotal = Math.max(0, Number(ev.tiktok_likes.total || 0));
+      const increased = nextTotal > tiktokLikesTotal;
+      tiktokLikesTotal = nextTotal;
+      renderChatSummary(chatSummaryState, increased);
+    } else if (ev.kind === 'append' && ev.entry) {
+      const entrySID = Number(ev.entry.session_id || 0);
+      if (chatSessionMode !== 'all' && entrySID > 0 && entrySID !== chatSessionID) {
+        chatSessionID = entrySID;
+        clearChatFeed();
+        chatSummaryState = {};
+        renderChatSummary(chatSummaryState, false);
+      }
+      appendChatEntry(ev.entry, false);
+      if (showChatSummary && ev.entry.is_paid_or_event) {
+        refreshChatSummaryOnly();
+      }
+    } else if (ev.kind === 'outcome' && ev.event_id && ev.update) {
+      const row = chatFeed.querySelector('[data-id="' + CSS.escape(ev.event_id) + '"]');
+      if (row) {
+        const st = row.querySelector('.status');
+        if (st) st.textContent = outcomeIcon(ev.update.outcome, ev.update.spoken);
+      } else if (chatPresetHasOutcomeFilter()) {
+        scheduleChatOutcomeReload();
+      }
+    }
   }
   function ensureChatStream() {
     if (pageUnloading) return;
@@ -858,7 +1180,7 @@
       chatReconnectTimer = null;
     }
     chatConnected = true;
-    const es = new EventSource('/api/overlay/stream?limit=25' + (token ? '&token=' + encodeURIComponent(token) : ''));
+    const es = new EventSource('/api/overlay/stream?' + buildChatQuery());
     chatES = es;
     es.onopen = function() {
       if (chatDisconnected) {
@@ -869,28 +1191,12 @@
     es.onmessage = function(e) {
       try {
         const ev = JSON.parse(e.data);
-        if (ev.kind === 'reload') {
-          loadAllMeta();
-        } else if (ev.kind === 'plugin_style' && ev.plugin_style) {
-          applyPluginStyleMsg(ev.plugin_style);
-        } else if (ev.kind === 'chat_reload') {
-          if (chatSessionMode !== 'all') {
-            loadChatSnapshot();
-          }
-        } else if (ev.kind === 'append' && ev.entry) {
-          const entrySID = Number(ev.entry.session_id || 0);
-          if (chatSessionMode !== 'all' && entrySID > 0 && entrySID !== chatSessionID) {
-            chatSessionID = entrySID;
-            clearChatFeed();
-          }
-          appendChatEntry(ev.entry, false);
-        } else if (ev.kind === 'outcome' && ev.event_id && ev.update) {
-          const row = chatFeed.querySelector('[data-id="' + CSS.escape(ev.event_id) + '"]');
-          if (row) {
-            const st = row.querySelector('.status');
-            if (st) st.textContent = outcomeIcon(ev.update.outcome, ev.update.spoken);
-          }
+        if (!chatSnapshotReady) {
+          chatPendingEvents.push(ev);
+          if (chatPendingEvents.length > 200) chatPendingEvents.shift();
+          return;
         }
+        handleChatStreamEvent(ev);
       } catch (_) {}
     };
     es.onerror = function() {
@@ -1004,6 +1310,45 @@
     subRows.classList.toggle('fade-bottom', subRows.scrollTop < maxScroll - 2);
   }
 
+  function updateSubLangEdgeFade(el) {
+    if (!el) return;
+    if (!subEdgeFade || subMaxLines < 2) {
+      el.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (maxScroll <= 2) {
+      el.classList.remove('fade-top', 'fade-bottom');
+      return;
+    }
+    el.classList.toggle('fade-top', el.scrollTop > 2);
+    el.classList.toggle('fade-bottom', el.scrollTop < maxScroll - 2);
+  }
+
+  function applySubMaxLines(rawMaxLines) {
+    if (maxLinesOverride !== null) {
+      subMaxLines = maxLinesOverride;
+    } else if (typeof rawMaxLines === 'number') {
+      if (rawMaxLines < 0) {
+        subMaxLines = -1;
+      } else if (rawMaxLines === 0) {
+        subMaxLines = 2;
+      } else {
+        subMaxLines = Math.min(12, Math.max(1, Math.round(rawMaxLines)));
+      }
+    } else {
+      subMaxLines = 2;
+    }
+    subCard.classList.toggle('line-clamped', subMaxLines > 0);
+    if (widgetSubtitles) {
+      if (subMaxLines > 0) {
+        widgetSubtitles.style.setProperty('--sub-max-lines', String(subMaxLines));
+      } else {
+        widgetSubtitles.style.removeProperty('--sub-max-lines');
+      }
+    }
+  }
+
   function stopSubScroll() {
     if (subScrollTimer) {
       clearTimeout(subScrollTimer);
@@ -1012,6 +1357,12 @@
     if (subScrollRaf) {
       cancelAnimationFrame(subScrollRaf);
       subScrollRaf = 0;
+    }
+    if (subLangScrollRafs.length > 0) {
+      subLangScrollRafs.forEach(function(id) {
+        cancelAnimationFrame(id);
+      });
+      subLangScrollRafs = [];
     }
   }
 
@@ -1030,6 +1381,9 @@
     rollingUtts = [];
     subCard.classList.remove('visible', 'partial', 'partial-blocks', 'partial-garbled');
     subRows.classList.remove('fade-top', 'fade-bottom');
+    subRows.querySelectorAll('.lang-text').forEach(function(el) {
+      el.classList.remove('fade-top', 'fade-bottom');
+    });
   }
 
   function scheduleSubFade() {
@@ -1065,11 +1419,70 @@
     subScrollRaf = requestAnimationFrame(step);
   }
 
-  function applySubtitleScroll(prevScrollTop, wasVisible, preserveFadeTimer) {
+  function animateSubLangScrollTo(el, target, durationMs) {
+    if (!el) return;
+    const start = el.scrollTop;
+    const delta = target - start;
+    if (Math.abs(delta) <= 1 || durationMs <= 0) {
+      el.scrollTop = target;
+      updateSubLangEdgeFade(el);
+      return;
+    }
+    const startTime = performance.now();
+    let rafId = 0;
+    function step(now) {
+      if (!el.isConnected) {
+        rafId = 0;
+        return;
+      }
+      const t = Math.min(1, (now - startTime) / durationMs);
+      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      el.scrollTop = start + delta * eased;
+      updateSubLangEdgeFade(el);
+      if (t < 1) {
+        rafId = requestAnimationFrame(step);
+        subLangScrollRafs.push(rafId);
+      } else {
+        rafId = 0;
+      }
+    }
+    rafId = requestAnimationFrame(step);
+    subLangScrollRafs.push(rafId);
+  }
+
+  function applySubtitleScroll(prevScrollTop, prevLangScrollTop, wasVisible, preserveFadeTimer) {
     stopSubScroll();
     if (!preserveFadeTimer) {
       scheduleSubFade();
     }
+    subRows.querySelectorAll('.lang-row').forEach(function(row) {
+      const txtEl = row.querySelector('.lang-text');
+      if (!txtEl) return;
+      const code = row.dataset.lang || '';
+      if (subMaxLines > 0) {
+        const maxLangScroll = Math.max(0, txtEl.scrollHeight - txtEl.clientHeight);
+        if (maxLangScroll <= 2) {
+          txtEl.scrollTop = 0;
+          updateSubLangEdgeFade(txtEl);
+        } else {
+          const prev = (prevLangScrollTop && typeof prevLangScrollTop[code] === 'number') ? prevLangScrollTop[code] : null;
+          const startPos = (wasVisible && prev !== null) ? Math.min(prev, maxLangScroll) : Math.max(0, maxLangScroll - 28);
+          txtEl.scrollTop = startPos;
+          updateSubLangEdgeFade(txtEl);
+          const delta = maxLangScroll - startPos;
+          if (delta > 1) {
+            const dur = Math.max(140, Math.min(320, delta * 4));
+            animateSubLangScrollTo(txtEl, maxLangScroll, dur);
+          } else {
+            txtEl.scrollTop = maxLangScroll;
+            updateSubLangEdgeFade(txtEl);
+          }
+        }
+      } else {
+        txtEl.scrollTop = 0;
+        txtEl.classList.remove('fade-top', 'fade-bottom');
+      }
+    });
     if (subOverflowMode !== 'strict') {
       subRows.scrollTop = 0;
       updateSubEdgeFade();
@@ -1132,6 +1545,14 @@
     if (rollingUtts.length === 0) return;
     const visibleUtts = rollingUtts;
     const prevScrollTop = subRows.scrollTop;
+    const prevLangScrollTop = Object.create(null);
+    subRows.querySelectorAll('.lang-row').forEach(function(row) {
+      const code = row.dataset.lang;
+      const txtEl = row.querySelector('.lang-text');
+      if (code && txtEl) {
+        prevLangScrollTop[code] = txtEl.scrollTop;
+      }
+    });
     const wasVisible = subCard.classList.contains('visible');
     const mode = normalizePartialMode(subPartialMode) || 'italic';
     const latestPartial = !!visibleUtts[visibleUtts.length - 1].isPartial;
@@ -1234,6 +1655,7 @@
       if (t.childNodes.length === 0) return;
       const row = document.createElement('div');
       row.className = 'lang-row' + (isOrig ? ' original' : '');
+      row.dataset.lang = code;
       const b = document.createElement('span');
       b.className = 'lang-badge';
       b.textContent = badgeLabel;
@@ -1260,7 +1682,7 @@
         }
       }, 4000);
     }
-    applySubtitleScroll(prevScrollTop, wasVisible, preserveFadeTimer);
+    applySubtitleScroll(prevScrollTop, prevLangScrollTop, wasVisible, preserveFadeTimer);
   }
 
   function renderSubtitle(ev) {
@@ -1284,12 +1706,19 @@
       .then(function(r) { return r.json(); })
       .then(function(snap) {
         if (snap && typeof snap.fade_seconds === 'number') subFadeSeconds = snap.fade_seconds;
+        if (snap && typeof snap.max_lines === 'number') {
+          applySubMaxLines(snap.max_lines);
+        }
         subMicPill.classList.toggle('visible', !!(snap && snap.speaking));
         if (snap && snap.latest && Array.isArray(snap.latest.lines) && snap.latest.lines.length > 0) {
           const last = rollingUtts.length > 0 ? rollingUtts[rollingUtts.length - 1] : null;
           if (!last || last.id !== snap.latest.id || last.isPartial !== !!snap.latest.is_partial) {
             renderSubtitle(snap.latest);
+            return;
           }
+        }
+        if (subCard.classList.contains('visible') && rollingUtts.length > 0) {
+          renderRollingDOM(true);
         }
       })
       .catch(function() {});
@@ -1356,6 +1785,7 @@
 
   // --- Now Speaking WS Helpers ---
   const ttsCard = document.getElementById('ttsCard');
+  const ttsPlatIcon = document.getElementById('ttsPlatIcon');
   const ttsPlat = document.getElementById('ttsPlat');
   const ttsSpeaker = document.getElementById('ttsSpeaker');
   const ttsVoice = document.getElementById('ttsVoice');
@@ -1370,6 +1800,10 @@
     }
     ttsActiveID = se.id || '';
     const p = (se.platform || 'tts').toLowerCase();
+    if (ttsPlatIcon) {
+      ttsPlatIcon.className = 'badge-icon ' + p;
+      ttsPlatIcon.innerHTML = window.TownCrierOverlay.platformSVG(p);
+    }
     ttsPlat.className = 'badge ' + p;
     ttsPlat.textContent = p.toUpperCase();
     ttsSpeaker.className = 'speaker ' + p;
@@ -1468,10 +1902,15 @@
 
   function renderPreviewDummyData(data) {
     if (data && data.tts_enabled) {
+      if (ttsPlatIcon) {
+        ttsPlatIcon.className = 'badge-icon twitch';
+        ttsPlatIcon.innerHTML = window.TownCrierOverlay.platformSVG('twitch');
+      }
       ttsPlat.className = 'badge twitch';
       ttsPlat.textContent = 'TWITCH';
       ttsSpeaker.className = 'speaker twitch';
       ttsSpeaker.textContent = 'StreamerFan42';
+      window.TownCrierOverlay.applyUserColor(ttsSpeaker, '#9146FF');
       ttsVoice.textContent = 'kokoro:af_heart';
       ttsVoice.style.display = 'inline-block';
       ttsCaption.textContent = 'StreamerFan42 says: This stream overlay looks awesome!';
@@ -1481,14 +1920,100 @@
     }
 
     if (data && data.chat_enabled) {
+      chatGroupMessages = resolveChatGroupMessages(data.chat_group_messages);
+      applyChatWidgetLayout(data.chat_summary_position, data.chat_scroll_direction);
+      showChatSummary = true;
+      showTikTokLikesCounter = true;
+      tiktokLikesTotal = 12450;
+      renderChatSummary({ total_subs: 3, total_bits: 500, total_follows: 12 }, false);
       clearChatFeed();
-      const rows = [
-        '<div class="msg"><span class="status">🗣️</span><span class="plat twitch">twitch</span><span class="user twitch">NightOwl:</span><span class="text">Let\'s gooo! <img class="emote" alt=":)" title=":)" src="data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 28 28\'%3E%3Ccircle cx=\'14\' cy=\'14\' r=\'12\' fill=\'%23FACC15\'/%3E%3Ccircle cx=\'10\' cy=\'11\' r=\'2\' fill=\'%230F172A\'/%3E%3Ccircle cx=\'18\' cy=\'11\' r=\'2\' fill=\'%230F172A\'/%3E%3Cpath d=\'M9 16c1.4 2.8 8.6 2.8 10 0\' stroke=\'%230F172A\' stroke-width=\'2.2\' stroke-linecap=\'round\' fill=\'none\'/%3E%3C/svg%3E"> <span class="cheermote"><img class="emote" alt="Cheer100" title="Cheer100" src="data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 28 28\'%3E%3Cpolygon points=\'14,2 25,11 14,26 3,11\' fill=\'%239C3EE8\'/%3E%3Cpolygon points=\'14,2 20,11 14,26\' fill=\'%23C084FC\' opacity=\'0.65\'/%3E%3C/svg%3E"><span class="cheermote-bits" style="color:#9c3ee8">100</span></span> Great raid earlier!</span></div>',
-        '<div class="msg"><span class="status">🗣️</span><span class="plat youtube">youtube</span><span class="user youtube">Carlos_MX:</span><span class="text">Hello friends, this stream is amazing today! <img class="emote" alt=":star:" title=":star:" src="data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 28 28\'%3E%3Cpolygon points=\'14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6\' fill=\'%2338BDF8\'/%3E%3C/svg%3E"></span><span class="trans">🌐 ¡Hola amigos, este directo está increíble hoy! <img class="emote" alt=":star:" title=":star:" src="data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 28 28\'%3E%3Cpolygon points=\'14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6\' fill=\'%2338BDF8\'/%3E%3C/svg%3E"></span></div>',
-        '<div class="msg paid"><span class="status">⏳</span><span class="plat kick">kick</span><span class="user kick">PixelHero:</span><span class="text">Raided with 45 viewers</span></div>'
-      ];
-      chatFeed.innerHTML = rows.join('');
+      const smileEmoteURL = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Ccircle cx='14' cy='14' r='12' fill='%23FACC15'/%3E%3Ccircle cx='10' cy='11' r='2' fill='%230F172A'/%3E%3Ccircle cx='18' cy='11' r='2' fill='%230F172A'/%3E%3Cpath d='M9 16c1.4 2.8 8.6 2.8 10 0' stroke='%230F172A' stroke-width='2.2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E";
+      const cheerEmoteURL = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 25,11 14,26 3,11' fill='%239C3EE8'/%3E%3Cpolygon points='14,2 20,11 14,26' fill='%23C084FC' opacity='0.65'/%3E%3C/svg%3E";
+      const starEmoteURL = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 17.5,9.6 26,10.7 19.7,16.5 21.4,25 14,20.8 6.6,25 8.3,16.5 2,10.7 10.5,9.6' fill='%2338BDF8'/%3E%3C/svg%3E";
+      const prevFade = chatFadeSec;
+      chatFadeSec = 0;
+      const nowISO = new Date().toISOString();
+      [
+        {
+          id: 'prev-chat-1',
+          platform: 'twitch',
+          user_name: 'NightOwl',
+          display_name: 'NightOwl',
+          user_color: '#B983FF',
+          raw_text: "Let's gooo! :) Cheer100 Great raid earlier!",
+          emotes: [
+            { start: 12, end: 14, name: ':)', url: smileEmoteURL },
+            { start: 15, end: 23, name: 'Cheer100', url: cheerEmoteURL, bits: 100, color: '#9c3ee8' }
+          ],
+          outcome: 'spoken',
+          spoken: true,
+          created_at: nowISO
+        },
+        {
+          id: 'prev-chat-1b',
+          platform: 'twitch',
+          user_name: 'NightOwl',
+          display_name: 'NightOwl',
+          user_color: '#B983FF',
+          raw_text: 'Those drops were wild too!',
+          outcome: 'spoken',
+          spoken: true,
+          created_at: nowISO
+        },
+        {
+          id: 'prev-chat-2',
+          platform: 'youtube',
+          user_name: 'Carlos_MX',
+          display_name: 'Carlos_MX',
+          raw_text: '¡Hola amigos, este directo está increíble hoy! :star:',
+          translated_text: 'Hello friends, this stream is amazing today! :star:',
+          emotes: [
+            { start: 47, end: 53, name: ':star:', url: starEmoteURL }
+          ],
+          outcome: 'spoken',
+          spoken: true,
+          created_at: nowISO
+        },
+        {
+          id: 'prev-chat-3',
+          platform: 'kick',
+          user_name: 'PixelHero',
+          display_name: 'PixelHero',
+          user_color: '#53FC18',
+          kind: 'raid',
+          is_paid_or_event: true,
+          raw_text: 'Raided with 45 viewers',
+          outcome: 'queued',
+          created_at: nowISO
+        },
+        {
+          id: 'prev-chat-4',
+          platform: 'tiktok',
+          user_name: 'SoraLive',
+          display_name: 'SoraLive',
+          raw_text: 'Dropping by from TikTok Live — loving the vibe!',
+          outcome: 'spoken',
+          spoken: true,
+          created_at: nowISO
+        },
+        {
+          id: 'prev-chat-5',
+          platform: 'tiktok',
+          user_name: 'MinaChan',
+          display_name: 'MinaChan',
+          kind: 'like',
+          is_paid_or_event: true,
+          raw_text: 'Liked the stream (×15)',
+          outcome: 'spoken',
+          spoken: true,
+          created_at: nowISO
+        }
+      ].forEach(function(e) { appendChatEntry(e, true); });
+      chatFadeSec = prevFade;
     } else {
+      showChatSummary = false;
+      showTikTokLikesCounter = false;
+      renderChatSummary({}, false);
       clearChatFeed();
     }
 
@@ -1540,7 +2065,8 @@
         fitCanvas();
         notifyParent({ type: 'tc:unified:meta', width: canvasW, height: canvasH });
 
-        chatTTSScopedCSS.textContent = scopeCSS(data.custom_css || '', '#widgetTTS, #widgetChat');
+        ttsScopedCSS.textContent = scopeCSS(data.tts_custom_css || data.custom_css || '', '#widgetTTS');
+        chatScopedCSS.textContent = scopeCSS(data.chat_custom_css || data.custom_css || '', '#widgetChat');
         subtitlesScopedCSS.textContent = scopeCSS(data.subtitles_custom_css || '', '#widgetSubtitles');
         let parsedSubStyle = {};
         if (data.subtitles_style_json) {
@@ -1559,6 +2085,11 @@
           subEdgeFade = edgeFadeOverride;
         } else {
           subEdgeFade = parsedSubStyle.subEdgeFade !== false;
+        }
+        if (typeof data.subtitles_max_lines === 'number') {
+          applySubMaxLines(data.subtitles_max_lines);
+        } else {
+          applySubMaxLines(subMaxLines);
         }
         if (subCard.classList.contains('visible') && rollingUtts.length > 0) {
           if (subPartialMode === 'off' && rollingUtts[rollingUtts.length - 1].isPartial) {
@@ -1590,6 +2121,8 @@
         const showTTS = applySlot(slotTTS, widgetTTS, layout.tts, !!data.tts_enabled, 1);
         const showChat = applySlot(slotChat, widgetChat, layout.chat, !!data.chat_enabled, 2);
         const showSub = applySlot(slotSubtitles, widgetSubtitles, layout.subtitles, !!data.subtitles_enabled, 3);
+        chatGroupMessages = resolveChatGroupMessages(data.chat_group_messages);
+        applyChatWidgetLayout(data.chat_summary_position, data.chat_scroll_direction);
         if (isPreview) {
           renderPreviewDummyData(data);
         } else {

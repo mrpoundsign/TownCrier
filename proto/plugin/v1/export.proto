@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package towncrier.plugin.v1;
+
+option go_package = "github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1";
+
+// SaveExportFileRequest writes a file inside TownCrier's plugin-scoped exports directory.
+message SaveExportFileRequest {
+  string filename = 1;
+  bytes data = 2;
+}
+
+// SaveExportFileResponse returns the absolute path written on disk.
+message SaveExportFileResponse {
+  string saved_path = 1;
+}

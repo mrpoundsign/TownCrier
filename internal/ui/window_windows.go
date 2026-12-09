@@ -10,14 +10,25 @@ import (
 )
 
 var (
-	procIsZoomed      = user32.NewProc("IsZoomed")
-	procShowWindow    = user32.NewProc("ShowWindow")
-	procGetClientRect = user32.NewProc("GetClientRect")
+	procIsZoomed            = user32.NewProc("IsZoomed")
+	procIsIconic            = user32.NewProc("IsIconic")
+	procShowWindow          = user32.NewProc("ShowWindow")
+	procGetClientRect       = user32.NewProc("GetClientRect")
+	procBringWindowToTop    = user32.NewProc("BringWindowToTop")
+	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	procSetWindowPos        = user32.NewProc("SetWindowPos")
 )
 
 const (
-	swNormal   uintptr = 1
-	swMaximize uintptr = 3
+	swNormal      uintptr = 1
+	swMaximize    uintptr = 3
+	swShow        uintptr = 5
+	swRestore     uintptr = 9
+	hwndTopMost           = ^uintptr(0)
+	hwndNoTopMost         = ^uintptr(1)
+	swpNoSize     uintptr = 0x0001
+	swpNoMove     uintptr = 0x0002
+	swpShowWindow uintptr = 0x0040
 )
 
 type winRect struct {
@@ -91,4 +102,47 @@ func maximizeWindow(w fyne.Window) {
 			}
 		}
 	}
+}
+
+func bringHWNDToForeground(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+		_, _, _ = procShowWindow.Call(hwnd, swRestore)
+	} else if zoomed, _, _ := procIsZoomed.Call(hwnd); zoomed != 0 {
+		_, _, _ = procShowWindow.Call(hwnd, swMaximize)
+	} else {
+		_, _, _ = procShowWindow.Call(hwnd, swShow)
+	}
+
+	_, _, _ = procBringWindowToTop.Call(hwnd)
+	if fg, _, _ := procSetForegroundWindow.Call(hwnd); fg != 0 {
+		return
+	}
+
+	// Fallback when Windows' foreground lock rejects SetForegroundWindow:
+	// temporarily lift the window in Z-order without AttachThreadInput hang risk.
+	flags := swpNoMove | swpNoSize | swpShowWindow
+	_, _, _ = procSetWindowPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, flags)
+	_, _, _ = procSetWindowPos.Call(hwnd, hwndNoTopMost, 0, 0, 0, 0, flags)
+	_, _, _ = procBringWindowToTop.Call(hwnd)
+	_, _, _ = procSetForegroundWindow.Call(hwnd)
+}
+
+func bringWindowToForeground(w fyne.Window) {
+	if w == nil {
+		return
+	}
+	hwnd := getWin32Handle(w)
+	if hwnd == 0 {
+		w.RequestFocus()
+		return
+	}
+	bringHWNDToForeground(hwnd)
+}
+
+// BringWindowToForeground promotes the given Fyne window to the front on Windows.
+func BringWindowToForeground(w fyne.Window) {
+	bringWindowToForeground(w)
 }

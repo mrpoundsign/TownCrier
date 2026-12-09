@@ -1,0 +1,62 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: towncrier-ollama
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - OLLAMA_LLM_LIBRARY=cuda_v12
+      - OLLAMA_KEEP_ALIVE=30m
+    volumes:
+      - ./ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  towncrier-worker:
+    build:
+      context: ../..
+      dockerfile: cmd/towncrier-worker/Dockerfile
+    container_name: towncrier-worker
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      - TOWNCRIER_REMOTE_TOKEN=${TOWNCRIER_REMOTE_TOKEN:-}
+    volumes:
+      - ${TOWNCRIER_MODELS_DIR:-./models}:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    command:
+      - --listen
+      - :8770
+      - --discovery-port
+      - "8771"
+      - --model-dir
+      - /models/tts
+      - --stt-model-dir
+      - /models/stt
+      - --ollama-url
+      - http://127.0.0.1:11434
+      - --update-idle
+      - 1h
+      - --blend-idle
+      - 24h
+      - --gpu

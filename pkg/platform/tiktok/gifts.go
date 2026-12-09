@@ -171,6 +171,7 @@ type GiftInput struct {
 	UserID       string
 	UserName     string
 	DisplayName  string
+	AvatarURL    string
 	Roles        []string
 	FanClubLevel int
 	GiftID       int64
@@ -337,6 +338,7 @@ func buildGiftChatEvent(in GiftInput) *chat.Event {
 		UserID:       in.UserID,
 		UserName:     in.UserName,
 		DisplayName:  in.DisplayName,
+		AvatarURL:    in.AvatarURL,
 		Roles:        in.Roles,
 		FanClubLevel: in.FanClubLevel,
 		Text:         in.GiftName,

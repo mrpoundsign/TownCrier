@@ -10,10 +10,35 @@ import (
 
 // ExternalBotAction describes a configured TownCrier bot action selectable from hardware decks.
 type ExternalBotAction struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Enabled bool   `json:"enabled"`
-	QueueID string `json:"queue_id,omitempty"`
+	ID           string                `json:"id"`
+	Name         string                `json:"name"`
+	Enabled      bool                  `json:"enabled"`
+	QueueID      string                `json:"queue_id,omitempty"`
+	DefaultTitle string                `json:"default_title,omitempty"`
+	DefaultColor string                `json:"default_color,omitempty"`
+	DefaultImage string                `json:"default_image,omitempty"`
+	HideTitle    bool                  `json:"hide_title,omitempty"`
+	Visual       *ExternalActionVisual `json:"visual,omitempty"`
+}
+
+// ExternalActionSettingOption describes a selectable option on an exported action parameter.
+type ExternalActionSettingOption struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
+// ExternalActionSettingField describes an exported plugin action parameter field for deck inspectors.
+type ExternalActionSettingField struct {
+	Key            string                        `json:"key"`
+	Label          string                        `json:"label"`
+	Type           string                        `json:"type"`
+	Section        string                        `json:"section,omitempty"`
+	Default        any                           `json:"default,omitempty"`
+	Placeholder    string                        `json:"placeholder,omitempty"`
+	Help           string                        `json:"help,omitempty"`
+	Options        []ExternalActionSettingOption `json:"options,omitempty"`
+	FileExtensions []string                      `json:"fileExtensions,omitempty"`
+	Required       bool                          `json:"required,omitempty"`
 }
 
 // ExternalActionVisual carries live dynamic visual state for a plugin action tile or dial.
@@ -31,17 +56,18 @@ type ExternalActionVisual struct {
 
 // ExternalPluginAction describes an exported v1.0.0 action registered by an active TownCrier plugin.
 type ExternalPluginAction struct {
-	PluginUUID   string                `json:"plugin_uuid"`
-	PluginName   string                `json:"plugin_name"`
-	ActionID     string                `json:"action_id"`
-	ActionName   string                `json:"action_name"`
-	Description  string                `json:"description,omitempty"`
-	Controllers  []string              `json:"controllers,omitempty"`
-	DefaultTitle string                `json:"default_title,omitempty"`
-	DefaultColor string                `json:"default_color,omitempty"`
-	DefaultImage string                `json:"default_image,omitempty"`
-	HideTitle    bool                  `json:"hide_title,omitempty"`
-	Visual       *ExternalActionVisual `json:"visual,omitempty"`
+	PluginUUID     string                       `json:"plugin_uuid"`
+	PluginName     string                       `json:"plugin_name"`
+	ActionID       string                       `json:"action_id"`
+	ActionName     string                       `json:"action_name"`
+	Description    string                       `json:"description,omitempty"`
+	Controllers    []string                     `json:"controllers,omitempty"`
+	DefaultTitle   string                       `json:"default_title,omitempty"`
+	DefaultColor   string                       `json:"default_color,omitempty"`
+	DefaultImage   string                       `json:"default_image,omitempty"`
+	HideTitle      bool                         `json:"hide_title,omitempty"`
+	SettingsSchema []ExternalActionSettingField `json:"settings_schema,omitempty"`
+	Visual         *ExternalActionVisual        `json:"visual,omitempty"`
 }
 
 // ExternalActionCatalog lists all Bot Automation actions and Plugin actions currently runnable.

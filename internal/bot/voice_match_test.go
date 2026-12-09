@@ -128,7 +128,7 @@ func TestVoiceCommandWakeWordSameUtteranceWindowAndIgnoreFlag(t *testing.T) {
 	require.Equal(t, "waiting", ev.WakeState)
 	require.Len(t, ev.Matches, 1)
 	require.False(t, ev.Matches[0].Fired)
-	require.Contains(t, ev.Matches[0].SkipReason, "wake word")
+	require.Contains(t, ev.Matches[0].SkipReason, "wake phrase")
 
 	evAlways := eng.OnVoiceTranscript("red alert!")
 	require.Len(t, evAlways.Matches, 1)
@@ -270,4 +270,132 @@ func TestVoiceCommandResponseVoicePrecedence(t *testing.T) {
 	mu.Lock()
 	require.Equal(t, spokenCall{text: "Hello from bot", voiceID: "", speed: 0}, calls[2])
 	mu.Unlock()
+}
+
+func TestVoiceCommandPhraseChoiceGroupExpansion(t *testing.T) {
+	t.Run("contains matches either expansion", func(t *testing.T) {
+		vc := config.BotVoiceCommandDef{Phrase: "(activate, switch to) desktop", MatchMode: "contains"}
+		ok, _ := matchVoicePhrase(vc, "please activate desktop now")
+		require.True(t, ok)
+		ok, _ = matchVoicePhrase(vc, "could you switch to desktop")
+		require.True(t, ok)
+		ok, _ = matchVoicePhrase(vc, "activate laptop")
+		require.False(t, ok)
+	})
+
+	t.Run("exact requires full transcript", func(t *testing.T) {
+		vc := config.BotVoiceCommandDef{Phrase: "(activate, switch to) desktop", MatchMode: "exact"}
+		ok, _ := matchVoicePhrase(vc, "Switch to desktop!")
+		require.True(t, ok)
+		ok, _ = matchVoicePhrase(vc, "please switch to desktop")
+		require.False(t, ok)
+	})
+
+	t.Run("phonetic tolerates split tokens per expansion", func(t *testing.T) {
+		vc := config.BotVoiceCommandDef{Phrase: "(activate, switch to) desktop", MatchMode: "phonetic"}
+		ok, _ := matchVoicePhrase(vc, "switch to desk top")
+		require.True(t, ok)
+		ok, _ = matchVoicePhrase(vc, "switch to laptop")
+		require.False(t, ok)
+	})
+
+	t.Run("nested groups expand", func(t *testing.T) {
+		vc := config.BotVoiceCommandDef{Phrase: "(turn, switch) (on, off) the lights", MatchMode: "contains"}
+		for _, sample := range []string{"turn on the lights", "switch off the lights please"} {
+			ok, _ := matchVoicePhrase(vc, sample)
+			require.True(t, ok, "expected match for %q", sample)
+		}
+	})
+
+	t.Run("regex keeps raw phrase", func(t *testing.T) {
+		vc := config.BotVoiceCommandDef{Phrase: "(activate, switch to) desktop", MatchMode: "regex"}
+		ok, _ := matchVoicePhrase(vc, "activate desktop")
+		require.False(t, ok, "choice-group syntax must not expand in regex mode")
+		vc.Phrase = "(activate|switch) desktop"
+		ok, _ = matchVoicePhrase(vc, "switch desktop")
+		require.True(t, ok)
+	})
+
+	t.Run("unbalanced parens stay literal", func(t *testing.T) {
+		vc := config.BotVoiceCommandDef{Phrase: "(activate desktop", MatchMode: "contains"}
+		ok, _ := matchVoicePhrase(vc, "activate desktop")
+		require.True(t, ok)
+	})
+
+	t.Run("engine fires expanded phrase end to end", func(t *testing.T) {
+		cfg := config.DefaultConfig()
+		cfg.Bot.Enabled = true
+		cfg.Bot.Actions = []config.BotActionDef{
+			{
+				ID: "act-hello", Name: "Say Hello", Enabled: true, QueueID: "concurrent",
+				SubActions: []config.BotSubActionDef{
+					{ID: "s1", Kind: "speak_tts", Enabled: true, Text: "Hello there"},
+				},
+			},
+		}
+		cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+			{ID: "vc-1", Name: "Greet", Enabled: true, Phrase: "(say, shout) hello", MatchMode: "contains", ActionID: "act-hello"},
+		}
+		var hits atomic.Int32
+		eng := newVoiceMatchTestEngine(t, cfg, &hits)
+		ev := eng.OnVoiceTranscript("shout hello")
+		require.Len(t, ev.Matches, 1)
+		require.True(t, ev.Matches[0].Fired)
+		require.Eventually(t, func() bool { return hits.Load() == 1 }, 2*time.Second, 20*time.Millisecond)
+	})
+}
+
+func TestWakeWordChoiceGroupExpansion(t *testing.T) {
+	t.Run("groups expand within aliases", func(t *testing.T) {
+		matched, rest := stripWakeWord("hey buddy say hello", "octo, (hey, ok) buddy")
+		require.True(t, matched)
+		require.Equal(t, "say hello", rest)
+
+		matched, rest = stripWakeWord("ok buddy say hello", "octo, (hey, ok) buddy")
+		require.True(t, matched)
+		require.Equal(t, "say hello", rest)
+
+		matched, _ = stripWakeWord("hey pal say hello", "octo, (hey, ok) buddy")
+		require.False(t, matched)
+	})
+
+	t.Run("nested groups and top-level commas", func(t *testing.T) {
+		matched, rest := stripWakeWord("ok thingy say hello", "(hey,ok (thing,thingy)), computer")
+		require.True(t, matched)
+		require.Equal(t, "say hello", rest)
+
+		matched, rest = stripWakeWord("computer say hello", "(hey,ok (thing,thingy)), computer")
+		require.True(t, matched)
+		require.Equal(t, "say hello", rest)
+	})
+
+	t.Run("plain aliases unchanged", func(t *testing.T) {
+		matched, rest := stripWakeWord("Dr. Thorpe, say hello.", "octothorpe, hey octo, dr thorpe")
+		require.True(t, matched)
+		require.Equal(t, "say hello", rest)
+	})
+
+	t.Run("engine arms on expanded wake phrase", func(t *testing.T) {
+		cfg := config.DefaultConfig()
+		cfg.Bot.Enabled = true
+		cfg.VoiceDetection.WakeWord = "(hey, ok) computer"
+		cfg.VoiceDetection.WakeWindowSec = 6
+		cfg.Bot.Actions = []config.BotActionDef{
+			{
+				ID: "act-hello", Name: "Say Hello", Enabled: true, QueueID: "concurrent",
+				SubActions: []config.BotSubActionDef{
+					{ID: "s1", Kind: "speak_tts", Enabled: true, Text: "Hello"},
+				},
+			},
+		}
+		cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+			{ID: "vc-hello", Name: "Hello", Enabled: true, Phrase: "say hello", MatchMode: "contains", ActionID: "act-hello"},
+		}
+		var hits atomic.Int32
+		eng := newVoiceMatchTestEngine(t, cfg, &hits)
+		ev := eng.OnVoiceTranscript("Ok, computer, say hello!")
+		require.Equal(t, "same_utterance", ev.WakeState)
+		require.Len(t, ev.Matches, 1)
+		require.True(t, ev.Matches[0].Fired)
+	})
 }

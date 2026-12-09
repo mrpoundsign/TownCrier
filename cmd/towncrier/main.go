@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	_ "net/http/pprof" // #nosec G108 -- only bound on loopback when -pprof flag is explicitly provided
@@ -13,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"strings"
 	"syscall"
@@ -28,6 +30,8 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/ui"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	pkglogging "github.com/mrpoundsign/TownCrier/pkg/logging"
+	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
@@ -75,6 +79,9 @@ func instanceMutexName(configDir string) string {
 }
 
 func main() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
 	if err := run(); err != nil {
 		os.Exit(1)
 	}
@@ -100,7 +107,11 @@ func run() error {
 	releaseInstance, lockErr := app.AcquireInstanceLock(instanceMutexName(isolatedConfigDir))
 	if lockErr != nil {
 		if errors.Is(lockErr, app.ErrInstanceAlreadyRunning) {
-			log.Println("TownCrier is already running; exiting duplicate instance.")
+			if app.FocusExistingInstance() {
+				log.Println("TownCrier is already running; focused existing window and exiting duplicate instance.")
+			} else {
+				log.Println("TownCrier is already running; exiting duplicate instance.")
+			}
 			return nil
 		}
 		log.Printf("Warning: could not acquire single-instance lock: %v", lockErr)
@@ -112,7 +123,8 @@ func run() error {
 	if earlyLogPath == "" && isolatedConfigDir != "" {
 		earlyLogPath = filepath.Join(isolatedConfigDir, "logs", "towncrier.log")
 	}
-	logPath, err := logging.Init(earlyLogPath)
+	earlyLogCWD := pkglogging.ParseLogCWDFlag(os.Args)
+	logPath, err := logging.InitWithMirror(earlyLogPath, earlyLogCWD)
 	if err != nil {
 		log.Printf("Warning: failed to initialize persistent log file: %v", err)
 	} else {
@@ -125,12 +137,14 @@ func run() error {
 	flag.CommandLine.SetOutput(log.Writer())
 
 	logFlag := flag.String("log", "", "Path to custom log file")
+	logCWDFlag := flag.Bool("log-cwd", false, "Also mirror logs to towncrier.log in the current working directory (for testing)")
 	configDirFlag := flag.String("config-dir", "", "Use an isolated configuration and data directory (in-memory secrets, separate instance lock)")
 	twitchChannelFlag := flag.String("twitch-channel", "", "Twitch channel name to configure")
 	pprofFlag := flag.String("pprof", "", "Start pprof HTTP server on address (e.g. 127.0.0.1:6060)")
 	cpuProfileFlag := flag.String("cpuprofile", "", "Write CPU profile to file")
 	flag.Parse()
 	_ = logFlag
+	_ = logCWDFlag
 	_ = configDirFlag
 
 	if *cpuProfileFlag != "" {
@@ -184,6 +198,7 @@ func run() error {
 	var activeSession *app.Session
 	var activePlayer audio.Player
 	var activeEngine tts.Engine
+	var activeRemoteClient *remote.Client
 
 	// Register OS signal handler for graceful shutdown on SIGINT/SIGTERM (e.g. ^C)
 	sigChan := make(chan os.Signal, 2)
@@ -216,6 +231,7 @@ func run() error {
 		myApp.Quit()
 	})
 	launchWin.Show()
+	ui.BringWindowToForeground(launchWin)
 
 	// 2. Perform initialization in background goroutine so window renders instantly
 	go func() {
@@ -260,6 +276,31 @@ func run() error {
 			cfg.Platforms["twitch"] = p
 			_ = configStore.Save(cfg)
 			log.Printf("Configured Twitch channel from CLI flag: %s", *twitchChannelFlag)
+		}
+
+		var secretStore secrets.Store
+		if isolatedConfigDir != "" {
+			log.Printf("Isolated --config-dir mode (%s): using in-memory secrets store (OS keyring untouched)", isolatedConfigDir)
+			secretStore = secrets.NewMemoryStore()
+		} else {
+			secretStore = secrets.NewKeyringStore("")
+		}
+
+		var remoteClient *remote.Client
+		if cfg.EffectiveRemoteEnabled() {
+			tok := strings.TrimSpace(cfg.Remote.AuthToken)
+			if secretStore != nil {
+				if secTok, sErr := secretStore.Get("remote_auth_token"); sErr == nil && strings.TrimSpace(secTok) != "" {
+					tok = strings.TrimSpace(secTok)
+				}
+			}
+			rCli, rErr := remote.NewClient(cfg.Remote.EndpointURL, tok)
+			if rErr != nil {
+				log.Printf("Warning: invalid remote processing endpoint %q: %v", cfg.Remote.EndpointURL, rErr)
+			} else {
+				remoteClient = rCli
+				activeRemoteClient = rCli
+			}
 		}
 
 		// Step 2: Audio subsystem
@@ -323,21 +364,15 @@ func run() error {
 		initTTSAndLaunch = func() {
 			defer logging.RecoverAndExit("tts-init")
 
-			var engine tts.Engine
-			if !cfg.TTS.Enabled {
-				log.Println("TTS is disabled in configuration. Skipping model download checks and initialization.")
-				tracker.SetTTSStatus(true, "Disabled")
-			} else {
-				modelDir := tts.DefaultModelDir()
-				enabledModels := cfg.TTS.EffectiveEnabledModels()
-
-				for _, fam := range enabledModels {
+			ensureLocalModelDownloads := func(modelDir string, families []string) bool {
+				needsFP32 := cfg.TTS.NeedsKokoroFP32()
+				for _, fam := range families {
 					if fam == tts.ModelKokoro || fam == tts.ModelKokoroIntl {
-						if !tts.IsKokoroInstalledForMode(modelDir, cfg.TTS.UseGPU) {
+						if !tts.IsKokoroInstalledForMode(modelDir, needsFP32) {
 							log.Printf("Kokoro models missing in %s; starting download...", modelDir)
 							tracker.SetDownloadModel("Kokoro-82M")
 							tracker.SetStatus("Downloading Kokoro-82M neural TTS models...")
-							dlErr := tts.DownloadKokoroModelForMode(modelDir, cfg.TTS.UseGPU, tracker.SetDownloadProgress)
+							dlErr := tts.DownloadKokoroModelForMode(modelDir, needsFP32, tracker.SetDownloadProgress)
 							if dlErr != nil {
 								log.Printf("Error: failed to download Kokoro TTS models: %v", dlErr)
 								tracker.ShowFatalError(
@@ -347,19 +382,19 @@ func run() error {
 									skipModelAndRetry(fam),
 									quitApp,
 								)
-								return
+								return false
 							}
 							log.Printf("Kokoro models downloaded and extracted to %s", modelDir)
 						}
 						continue
 					}
 
-					if !tts.IsModelFamilyInstalled(modelDir, fam, cfg.TTS.UseGPU) {
+					if !tts.IsModelFamilyInstalled(modelDir, fam, needsFP32) {
 						spec, _ := tts.ModelSpecByID(fam)
 						log.Printf("Model pack %q missing in %s; starting download...", fam, modelDir)
 						tracker.SetDownloadModel(spec.ShortName)
 						tracker.SetStatus("Downloading " + spec.ShortName + " neural TTS models...")
-						dlErr := tts.DownloadModelFamily(modelDir, fam, cfg.TTS.UseGPU, tracker.SetDownloadProgress)
+						dlErr := tts.DownloadModelFamily(modelDir, fam, needsFP32, tracker.SetDownloadProgress)
 						if dlErr != nil {
 							log.Printf("Error: failed to download %s TTS models: %v", fam, dlErr)
 							tracker.ShowFatalError(
@@ -369,10 +404,141 @@ func run() error {
 								skipModelAndRetry(fam),
 								quitApp,
 							)
-							return
+							return false
 						}
 						log.Printf("Model pack %q downloaded and extracted", fam)
 					}
+				}
+				return true
+			}
+
+			allRequiredTTS := tts.CollectRequiredTTSModels(cfg)
+			remoteTTSModels := cfg.EffectiveRemoteTTSModels(allRequiredTTS)
+			localTTSModels := cfg.EffectiveLocalTTSModels(allRequiredTTS)
+
+			var engine tts.Engine
+			switch {
+			case !cfg.TTS.Enabled:
+				log.Println("TTS is disabled in configuration. Skipping model download checks and initialization.")
+				tracker.SetTTSStatus(true, "Disabled")
+			case cfg.EffectiveRemoteTTSEnabled() && remoteClient != nil && len(remoteTTSModels) > 0:
+				modelDir := tts.DefaultModelDir()
+				tts.SetCustomVoiceBlends(cfg.TTS.CustomBlends)
+				threads := max(cfg.TTS.NumThreads, 4)
+				maxClause := cfg.TTS.MaxClauseWords
+				if maxClause <= 0 {
+					maxClause = tts.DefaultMaxClauseWords
+				}
+				computeMode := cfg.TTS.EffectiveKokoroComputeMode()
+				needsFP32 := cfg.TTS.NeedsKokoroFP32()
+				idleMin := cfg.TTS.IdleUnloadMinutes
+
+				var primaryLocal tts.Engine
+				if len(localTTSModels) > 0 {
+					if !ensureLocalModelDownloads(modelDir, localTTSModels) {
+						return
+					}
+					tracker.SetStatus(fmt.Sprintf("Initializing local CPU TTS model(s) (%v)...", localTTSModels))
+					localEng, lErr := tts.NewMultiEngineWithComputeMode(modelDir, localTTSModels, threads, computeMode, maxClause, idleMin)
+					if lErr != nil {
+						log.Printf("Error: failed to initialize primary local TTS engine (%v): %v", localTTSModels, lErr)
+						tracker.ShowFatalError(
+							"Failed to initialize local TTS models for hybrid mode. You can retry, skip to launch, or quit.",
+							"Init error: "+lErr.Error(),
+							initTTSAndLaunch,
+							func() {
+								cfg.TTS.Enabled = false
+								initTTSAndLaunch()
+							},
+							quitApp,
+						)
+						return
+					}
+					primaryLocal = localEng
+				}
+
+				tracker.SetStatus("Connecting to remote TTS worker...")
+				remTTS, rErr := tts.NewRemoteEngine(remoteClient, remoteTTSModels)
+				if rErr != nil {
+					if primaryLocal != nil {
+						_ = primaryLocal.Close()
+					}
+					log.Printf("Error: failed to initialize remote TTS engine: %v", rErr)
+					tracker.ShowFatalError(
+						"Failed to initialize remote TTS engine. You can retry, skip to launch, or quit.",
+						"Init error: "+rErr.Error(),
+						initTTSAndLaunch,
+						func() {
+							cfg.TTS.Enabled = false
+							initTTSAndLaunch()
+						},
+						quitApp,
+					)
+					return
+				}
+
+				failoverEng, fErr := tts.NewFailoverEngine(tts.FailoverConfig{
+					Remote:          remTTS,
+					RemoteFamilies:  remoteTTSModels,
+					PrimaryLocal:    primaryLocal,
+					FallbackToLocal: cfg.Remote.FallbackToLocal,
+					LocalReadyCheck: func() bool {
+						return tts.IsAnyModelFamilyInstalled(modelDir)
+					},
+					LocalFactory: func() (tts.Engine, error) {
+						var installed []string
+						for _, fam := range remoteTTSModels {
+							if tts.IsModelFamilyInstalled(modelDir, fam, needsFP32) {
+								installed = append(installed, fam)
+							}
+						}
+						if len(installed) == 0 {
+							for _, spec := range tts.AllModelFamilies {
+								if spec.ID == tts.ModelKokoroIntl {
+									continue
+								}
+								if tts.IsModelFamilyInstalled(modelDir, spec.ID, needsFP32) {
+									installed = append(installed, spec.ID)
+									break
+								}
+							}
+						}
+						return tts.NewMultiEngineWithComputeMode(modelDir, installed, threads, computeMode, maxClause, idleMin)
+					},
+				})
+				if fErr != nil {
+					log.Printf("Error: failed to initialize TTS failover engine: %v", fErr)
+					_ = remTTS.Close()
+					if primaryLocal != nil {
+						_ = primaryLocal.Close()
+					}
+					tracker.ShowFatalError(
+						"Failed to initialize remote TTS failover. You can retry, skip to launch, or quit.",
+						"Init error: "+fErr.Error(),
+						initTTSAndLaunch,
+						func() {
+							cfg.TTS.Enabled = false
+							initTTSAndLaunch()
+						},
+						quitApp,
+					)
+					return
+				}
+
+				engine = failoverEng
+				activeEngine = failoverEng
+				if primaryLocal != nil {
+					log.Printf("Hybrid TTS engine ready (endpoint=%s, remote=%v, local=%v)", remoteClient.Endpoint(), remoteTTSModels, localTTSModels)
+					tracker.SetTTSStatus(true, "Hybrid Ready")
+				} else {
+					log.Printf("Remote TTS engine ready (endpoint=%s, models=%v)", remoteClient.Endpoint(), remoteTTSModels)
+					tracker.SetTTSStatus(true, "Remote Ready")
+				}
+			default:
+				modelDir := tts.DefaultModelDir()
+				enabledModels := cfg.TTS.EffectiveEnabledModels()
+				if !ensureLocalModelDownloads(modelDir, enabledModels) {
+					return
 				}
 
 				tracker.SetStatus("Initializing neural TTS model(s)...")
@@ -385,8 +551,15 @@ func run() error {
 					maxClause = tts.DefaultMaxClauseWords
 				}
 				tts.SetCustomVoiceBlends(cfg.TTS.CustomBlends)
-				log.Printf("Initializing MultiEngine (models=%v, threads=%d, gpu=%v)...", enabledModels, threads, cfg.TTS.UseGPU)
-				eng, engErr := tts.NewMultiEngine(modelDir, enabledModels, threads, cfg.TTS.UseGPU, maxClause, cfg.TTS.IdleUnloadMinutes)
+				tts.SetAutoVoiceBlends(tts.EffectiveAutoBlends(
+					enabledModels,
+					cfg.GlobalChatRules.DisabledChatterVoices,
+					cfg.GlobalChatRules.HashChatterVoices,
+					cfg.GlobalChatRules.AutoBlendCount,
+				))
+				computeMode := cfg.TTS.EffectiveKokoroComputeMode()
+				log.Printf("Initializing MultiEngine (models=%v, threads=%d, compute=%s)...", enabledModels, threads, computeMode)
+				eng, engErr := tts.NewMultiEngineWithComputeMode(modelDir, enabledModels, threads, computeMode, maxClause, cfg.TTS.IdleUnloadMinutes)
 				if engErr != nil {
 					log.Printf("Error: failed to initialize TTS engine: %v", engErr)
 					tracker.ShowFatalError(
@@ -418,15 +591,18 @@ func run() error {
 
 			// Step 4: Initialize application session and open full MainWindow
 			log.Println("Starting application session...")
-			var secretStore secrets.Store
-			if isolatedConfigDir != "" {
-				log.Printf("Isolated --config-dir mode (%s): using in-memory secrets store (OS keyring untouched)", isolatedConfigDir)
-				secretStore = secrets.NewMemoryStore()
-			} else {
-				secretStore = secrets.NewKeyringStore("")
-			}
 			session := app.NewSession(cfg, secretStore, configStore)
 			activeSession = session
+			if remoteClient != nil {
+				session.SetRemoteClient(remoteClient)
+				go func() {
+					ensureCtx, ensureCancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer ensureCancel()
+					if _, eErr := session.EnsureRemoteModels(ensureCtx); eErr != nil {
+						log.Printf("Remote model ensure deferred (server may still be booting/offline): %v", eErr)
+					}
+				}()
+			}
 
 			dbPath := strings.TrimSpace(cfg.Logging.DBPath)
 			if dbPath == "" {
@@ -478,6 +654,10 @@ func run() error {
 				log.Println("MainWindow rendered and shown. Closing launch window...")
 				launchWin.Close()
 				log.Println("Launch window closed.")
+				go func() {
+					time.Sleep(2 * time.Second)
+					tts.ReclaimOSMemory()
+				}()
 			})
 		}
 
@@ -486,6 +666,7 @@ func run() error {
 
 	log.Println("Entering Fyne event loop...")
 	myApp.Run()
+	ui.NotifyAppLoopExited()
 	log.Println("Fyne event loop terminated. Shutting down subsystems...")
 
 	shutdownDone := make(chan struct{})
@@ -505,6 +686,9 @@ func run() error {
 			}
 			if activeEngine != nil {
 				_ = activeEngine.Close()
+			}
+			if activeRemoteClient != nil {
+				_ = activeRemoteClient.Close()
 			}
 		}
 	}()

@@ -1,0 +1,162 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/mrpoundsign/TownCrier/internal/ws"
+	"github.com/mrpoundsign/TownCrier/pkg/audio"
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+)
+
+type fakeOutputPlayer struct {
+	mu           sync.Mutex
+	volumeBits   atomic.Uint32
+	playCalls    int
+	lastGain     float32
+	lastSamples  int
+	panicStopped atomic.Int32
+	resetPanics  atomic.Int32
+	closed       atomic.Bool
+}
+
+func newFakeOutputPlayer() *fakeOutputPlayer {
+	p := &fakeOutputPlayer{}
+	p.SetVolume(1.0)
+	return p
+}
+
+func (f *fakeOutputPlayer) Play(samples []float32, sampleRate int) error {
+	return f.PlayWithOptions(samples, sampleRate, audio.PlayOptions{Gain: 1.0})
+}
+
+func (f *fakeOutputPlayer) PlayWithOptions(samples []float32, _ int, opts audio.PlayOptions) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.playCalls++
+	f.lastGain = opts.Gain
+	f.lastSamples = len(samples)
+	return nil
+}
+
+func (f *fakeOutputPlayer) Pause()                                    {}
+func (f *fakeOutputPlayer) Resume()                                   {}
+func (f *fakeOutputPlayer) ResumeFromSentenceStart()                  {}
+func (f *fakeOutputPlayer) RewindSentence()                           {}
+func (f *fakeOutputPlayer) IsPaused() bool                            { return false }
+func (f *fakeOutputPlayer) MarkSentenceBoundary()                     {}
+func (f *fakeOutputPlayer) Stop()                                     {}
+func (f *fakeOutputPlayer) PanicStop()                                { f.panicStopped.Add(1) }
+func (f *fakeOutputPlayer) ResetPanic()                               { f.resetPanics.Add(1) }
+func (f *fakeOutputPlayer) SwitchDevice(string) error                 { return nil }
+func (f *fakeOutputPlayer) SetVolume(v float32)                       { f.volumeBits.Store(uint32(v * 1000)) }
+func (f *fakeOutputPlayer) Volume() float32                           { return float32(f.volumeBits.Load()) / 1000 }
+func (f *fakeOutputPlayer) IsPlaying() bool                           { return false }
+func (f *fakeOutputPlayer) Close() error                              { f.closed.Store(true); return nil }
+func (f *fakeOutputPlayer) SetFallbackListener(func(reason string))   {}
+
+type fakeTTSEngine struct{}
+
+func (f *fakeTTSEngine) Synthesize(string, string, float32) ([]float32, int, error) {
+	return []float32{0.1, -0.1, 0.2}, 24000, nil
+}
+func (f *fakeTTSEngine) Voices() []string { return []string{"af_bella"} }
+func (f *fakeTTSEngine) NumSpeakers() int { return 1 }
+func (f *fakeTTSEngine) Close() error     { return nil }
+
+func TestSessionExtraAudioOutputsLifecycleFailClosedAndTTS(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Audio.Outputs = []config.AudioOutputDef{
+		{ID: "hp", Name: "Headphones (Private)", DeviceID: "dev-hp-1", DeviceName: "GoXLR Headphones", Volume: 0.7},
+	}
+
+	sess := NewSession(cfg, nil, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	primary := newFakeOutputPlayer()
+	sess.SetPlayer(primary)
+	sess.SetEngine(&fakeTTSEngine{})
+
+	var mu sync.Mutex
+	opened := make(map[string][]*fakeOutputPlayer)
+	var failDevice atomic.Bool
+	sess.SetExtraPlayerFactory(func(deviceID string) (audio.Player, error) {
+		if failDevice.Load() {
+			return nil, errors.New("hardware disconnected")
+		}
+		p := newFakeOutputPlayer()
+		mu.Lock()
+		opened[deviceID] = append(opened[deviceID], p)
+		mu.Unlock()
+		return p, nil
+	})
+
+	// 1. Built-in beep routed to named output "hp" plays ONLY on headphones, never primary.
+	dur, err := sess.PlaySoundWithOptions(context.Background(), "hp", "double_beep", "", 0.8, false)
+	require.NoError(t, err)
+	require.Greater(t, dur, 0.0)
+
+	mu.Lock()
+	hpPlayers := opened["dev-hp-1"]
+	mu.Unlock()
+	require.Len(t, hpPlayers, 1)
+	require.Equal(t, 1, hpPlayers[0].playCalls)
+	require.InDelta(t, 0.8, float64(hpPlayers[0].lastGain), 0.01)
+	require.InDelta(t, 0.7, float64(hpPlayers[0].Volume()), 0.01)
+	require.Equal(t, 0, primary.playCalls, "secondary output sound must not touch primary player")
+
+	// 2. SpeakCustom with OutputID routes serialized TTS to secondary output via Queue.
+	require.NoError(t, sess.SpeakCustom(ws.SpeakRequest{
+		Text:     "Microphone is muted",
+		OutputID: "hp",
+	}))
+	require.Eventually(t, func() bool {
+		hpPlayers[0].mu.Lock()
+		defer hpPlayers[0].mu.Unlock()
+		return hpPlayers[0].playCalls == 2
+	}, 2*time.Second, 15*time.Millisecond)
+	require.Equal(t, 0, primary.playCalls, "secondary TTS must not leak onto primary player")
+
+	// 3. Unknown output fails closed without leaking to primary.
+	_, err = sess.PlaySoundWithOptions(context.Background(), "missing-out", "soft_beep", "", 1.0, false)
+	require.Error(t, err)
+	require.Equal(t, 0, primary.playCalls)
+
+	// 4. Panic stops active extra outputs and ResetPanic restores them.
+	sess.Panic()
+	require.GreaterOrEqual(t, hpPlayers[0].panicStopped.Load(), int32(1))
+	sess.ClearPanic()
+	require.GreaterOrEqual(t, hpPlayers[0].resetPanics.Load(), int32(1))
+
+	// 5. Updating target device closes stale extra player and fails closed if new device is unplugged.
+	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
+		c.Audio.Outputs[0].DeviceID = "dev-hp-2"
+	}))
+	require.True(t, hpPlayers[0].closed.Load())
+
+	failDevice.Store(true)
+	_, err = sess.PlaySoundWithOptions(context.Background(), "hp", "soft_beep", "", 1.0, false)
+	require.Error(t, err)
+	require.Equal(t, 0, primary.playCalls)
+
+	// 6. When device comes back, TestAudioOutput plays gentle chime cleanly; deleting closes player.
+	failDevice.Store(false)
+	require.NoError(t, sess.TestAudioOutput("hp"))
+	mu.Lock()
+	hpPlayers2 := opened["dev-hp-2"]
+	mu.Unlock()
+	require.Len(t, hpPlayers2, 1)
+	require.Equal(t, 1, hpPlayers2[0].playCalls)
+
+	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
+		c.Audio.Outputs = nil
+	}))
+	require.True(t, hpPlayers2[0].closed.Load())
+}

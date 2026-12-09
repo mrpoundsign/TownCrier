@@ -46,6 +46,17 @@ type followerCacheEntry struct {
 	checkedAt   time.Time
 }
 
+type avatarCacheEntry struct {
+	url       string
+	expiresAt time.Time
+}
+
+const (
+	defaultKickAvatarFoundTTL   = 30 * time.Minute
+	defaultKickAvatarMissingTTL = 10 * time.Minute
+	maxKickAvatarCacheEntries   = 512
+)
+
 // ChannelInfo holds the resolved Kick Pusher identifiers and live status for a channel.
 type ChannelInfo struct {
 	ChannelID  int64
@@ -239,6 +250,7 @@ type Connector struct {
 	checkLiveFn         func(ctx context.Context, slug string) (bool, error)
 	checkFollowerFn     func(ctx context.Context, slug, username string) (bool, time.Time, error)
 	followerCache       map[string]followerCacheEntry
+	avatarCache         map[string]avatarCacheEntry
 }
 
 // NewConnector creates a new Kick Pusher WebSocket connector.
@@ -261,6 +273,7 @@ func NewConnector(
 		onModeration:     onModeration,
 		onStatusChange:   onStatusChange,
 		followerCache:    make(map[string]followerCacheEntry),
+		avatarCache:      make(map[string]avatarCacheEntry),
 	}
 }
 
@@ -876,4 +889,229 @@ func parseKickFollowTime(m map[string]any) time.Time {
 		}
 	}
 	return time.Now().UTC()
+}
+
+// LookupAvatarURL queries Kick's channel-user endpoint (with TTL caching for both hits and misses)
+// and returns the user's profile picture URL if available, or "" on miss/error.
+func (c *Connector) LookupAvatarURL(ctx context.Context, channelSlug, username string) string {
+	cleanUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	if cleanUser == "" || c == nil {
+		return ""
+	}
+	cleanSlug, _ := NormalizeChannelInfo(channelSlug)
+	if cleanSlug == "" {
+		cleanSlug = c.Channel()
+	}
+	if cleanSlug == "" {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	key := cleanSlug + ":" + cleanUser
+	now := time.Now()
+	c.mu.Lock()
+	client := c.httpClient
+	base := strings.TrimRight(c.apiBaseURL, "/")
+	if entry, ok := c.avatarCache[key]; ok && now.Before(entry.expiresAt) {
+		c.mu.Unlock()
+		return entry.url
+	}
+	c.mu.Unlock()
+
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	if base == "" {
+		base = DefaultKickAPIBase
+	}
+
+	ep := fmt.Sprintf("%s/api/v2/channels/%s/users/%s", base, url.PathEscape(cleanSlug), url.PathEscape(cleanUser))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("Referer", "https://kick.com/")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		c.storeAvatarCache(key, "", time.Now().Add(defaultKickAvatarMissingTTL))
+		return ""
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		c.storeAvatarCache(key, "", time.Now().Add(defaultKickAvatarMissingTTL))
+		return ""
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	if err != nil {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		c.storeAvatarCache(key, "", time.Now().Add(defaultKickAvatarMissingTTL))
+		return ""
+	}
+
+	avatarURL := extractAvatarURLFromMap(m)
+	if avatarURL == "" {
+		if uMap := asMap(m["user"]); len(uMap) > 0 {
+			avatarURL = extractAvatarURLFromMap(uMap)
+		}
+	}
+
+	ttl := defaultKickAvatarMissingTTL
+	if avatarURL != "" {
+		ttl = defaultKickAvatarFoundTTL
+	}
+	c.storeAvatarCache(key, avatarURL, time.Now().Add(ttl))
+	return avatarURL
+}
+
+// LookupAvatarByUserID resolves a Kick chatter's profile picture via Kick Public API v1 (GET /public/v1/users?id=...)
+// when OAuth is connected, falling back to LookupAvatarURL when OAuth is unavailable or returns no picture.
+func (c *Connector) LookupAvatarByUserID(ctx context.Context, userID, channelSlug, username string) string {
+	if c == nil {
+		return ""
+	}
+	cleanID := strings.TrimSpace(userID)
+	cleanUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	cleanSlug, _ := NormalizeChannelInfo(channelSlug)
+	if cleanSlug == "" {
+		cleanSlug = c.Channel()
+	}
+	if cleanID == "" {
+		return c.LookupAvatarURL(ctx, cleanSlug, cleanUser)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	idKey := "id:" + cleanID
+	slugKey := ""
+	if cleanSlug != "" && cleanUser != "" {
+		slugKey = cleanSlug + ":" + cleanUser
+	}
+
+	now := time.Now()
+	c.mu.Lock()
+	if entry, ok := c.avatarCache[idKey]; ok && now.Before(entry.expiresAt) {
+		c.mu.Unlock()
+		return entry.url
+	}
+	if slugKey != "" {
+		if entry, ok := c.avatarCache[slugKey]; ok && now.Before(entry.expiresAt) && entry.url != "" {
+			c.mu.Unlock()
+			c.storeAvatarCache(idKey, entry.url, entry.expiresAt)
+			return entry.url
+		}
+	}
+	c.mu.Unlock()
+
+	if avatarURL, ok := c.fetchPublicAPIAvatar(ctx, cleanID); ok {
+		ttl := defaultKickAvatarMissingTTL
+		if avatarURL != "" {
+			ttl = defaultKickAvatarFoundTTL
+		}
+		exp := time.Now().Add(ttl)
+		c.storeAvatarCache(idKey, avatarURL, exp)
+		if avatarURL != "" && slugKey != "" {
+			c.storeAvatarCache(slugKey, avatarURL, exp)
+		}
+		if avatarURL != "" {
+			return avatarURL
+		}
+	}
+
+	if slugKey != "" {
+		if av := c.LookupAvatarURL(ctx, cleanSlug, cleanUser); av != "" {
+			c.storeAvatarCache(idKey, av, time.Now().Add(defaultKickAvatarFoundTTL))
+			return av
+		}
+	}
+	return ""
+}
+
+func (c *Connector) fetchPublicAPIAvatar(ctx context.Context, userID string) (string, bool) {
+	httpClient, apiBase, token, oauth, err := c.resolveModContext(ctx)
+	if err != nil {
+		return "", false
+	}
+	endpoint := apiBase + "/users?id=" + url.QueryEscape(userID)
+	resp, err := doKickRequestWithRetry(ctx, httpClient, oauth, token, func(tok string) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	})
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return "", false
+	}
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", false
+	}
+	for _, item := range payload.Data {
+		if u := extractAvatarURLFromMap(item); u != "" {
+			return u, true
+		}
+	}
+	return "", true
+}
+
+func extractAvatarURLFromMap(m map[string]any) string {
+	for _, k := range []string{"profile_picture", "profile_pic", "avatar"} {
+		if u := strings.TrimSpace(asString(m[k])); strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
+			return u
+		}
+	}
+	return ""
+}
+
+func (c *Connector) storeAvatarCache(key, avatarURL string, expiresAt time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.avatarCache == nil {
+		c.avatarCache = make(map[string]avatarCacheEntry)
+	}
+	now := time.Now()
+	if len(c.avatarCache) >= maxKickAvatarCacheEntries {
+		for k, v := range c.avatarCache {
+			if !now.Before(v.expiresAt) {
+				delete(c.avatarCache, k)
+			}
+		}
+		if len(c.avatarCache) >= maxKickAvatarCacheEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range c.avatarCache {
+				if oldestKey == "" || v.expiresAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.avatarCache, oldestKey)
+			}
+		}
+	}
+	c.avatarCache[key] = avatarCacheEntry{url: avatarURL, expiresAt: expiresAt}
 }

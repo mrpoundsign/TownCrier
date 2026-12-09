@@ -26,14 +26,14 @@ import (
 
 func (v *LogsView) buildHeldQueueBanner() *fyne.Container {
 	v.heldQueueHeaderLbl = widget.NewLabelWithStyle(
-		"🛡️ HELD FOR REVIEW (0) — Oldest at Top (FIFO)",
+		"HELD FOR REVIEW (0) — Oldest at Top (FIFO)",
 		fyne.TextAlignLeading,
 		fyne.TextStyle{Bold: true},
 	)
 
 	v.heldQueueItemsBox = container.NewVBox()
 
-	v.heldQueueToggleBtn = widget.NewButton("▾ Collapse", func() {
+	v.heldQueueToggleBtn = widget.NewButton("v Collapse", func() {
 		uiRenderMu.Lock()
 		defer uiRenderMu.Unlock()
 		v.mu.Lock()
@@ -42,12 +42,12 @@ func (v *LogsView) buildHeldQueueBanner() *fyne.Container {
 		v.mu.Unlock()
 
 		if expanded {
-			v.heldQueueToggleBtn.SetText("▾ Collapse")
+			v.heldQueueToggleBtn.SetText("v Collapse")
 			if v.heldQueueItemsBox != nil {
 				v.heldQueueItemsBox.Show()
 			}
 		} else {
-			v.heldQueueToggleBtn.SetText("▸ Expand")
+			v.heldQueueToggleBtn.SetText("> Expand")
 			if v.heldQueueItemsBox != nil {
 				v.heldQueueItemsBox.Hide()
 			}
@@ -117,7 +117,7 @@ func (v *LogsView) renderHeldQueueLocked() {
 		return
 	}
 
-	v.heldQueueHeaderLbl.SetText(fmt.Sprintf("🛡️ HELD FOR REVIEW (%d) — Oldest at Top (FIFO)", len(held)))
+	v.heldQueueHeaderLbl.SetText(fmt.Sprintf("HELD FOR REVIEW (%d) — Oldest at Top (FIFO)", len(held)))
 	v.heldQueueItemsBox.Objects = nil
 
 	for i, ev := range held {
@@ -228,13 +228,13 @@ func (v *LogsView) resolveHeldMessage(ev twitch.AutoModHoldEvent, action string)
 	go func() {
 		err := v.session.ResolveHeldMessage(context.Background(), ev.MessageID, action)
 		if err != nil {
-			v.setStatus(fmt.Sprintf("⚠️ AutoMod %s failed for @%s: %v", action, uName, err))
+			v.setStatus(fmt.Sprintf("Warning: AutoMod %s failed for @%s: %v", action, uName, err))
 			return
 		}
 		if strings.EqualFold(action, "ALLOW") {
-			v.setStatus(fmt.Sprintf("✓ Approved held message from @%s.", uName))
+			v.setStatus(fmt.Sprintf("Approved held message from @%s.", uName))
 		} else {
-			v.setStatus(fmt.Sprintf("✕ Denied held message from @%s.", uName))
+			v.setStatus(fmt.Sprintf("Denied held message from @%s.", uName))
 		}
 		fyne.Do(func() {
 			v.renderHeldQueue()
@@ -253,13 +253,13 @@ func (v *LogsView) toggleMuteUserTTS(e eventlog.Entry) {
 	}
 	muted, err := v.session.ToggleLocalMuteUserTTS(e.Platform, e.UserID, uName)
 	if err != nil {
-		v.setStatus("⚠️ Failed to update local TTS mute: " + err.Error())
+		v.setStatus("Warning: Failed to update local TTS mute: " + err.Error())
 		return
 	}
 	if muted {
-		v.setStatus(fmt.Sprintf("🔇 Muted @%s in local TTS only (queued speech purged).", uName))
+		v.setStatus(fmt.Sprintf("Muted @%s in local TTS only (queued speech purged).", uName))
 	} else {
-		v.setStatus(fmt.Sprintf("🔊 Unmuted @%s in local TTS.", uName))
+		v.setStatus(fmt.Sprintf("Unmuted @%s in local TTS.", uName))
 	}
 	fyne.Do(func() {
 		v.renderEntries()
@@ -306,10 +306,10 @@ func (v *LogsView) confirmDeleteMessage(e eventlog.Entry) {
 		}
 		go func() {
 			if err := v.session.ModerateDeleteMessage(context.Background(), e); err != nil {
-				v.setStatus(fmt.Sprintf("⚠️ Failed to delete message from @%s: %v", uName, err))
+				v.setStatus(fmt.Sprintf("Warning: Failed to delete message from @%s: %v", uName, err))
 				return
 			}
-			v.setStatus(fmt.Sprintf("🗑️ Deleted message from @%s and purged from TTS.", uName))
+			v.setStatus(fmt.Sprintf("Deleted message from @%s and purged from TTS.", uName))
 			fyne.Do(func() {
 				v.RefreshQuery()
 			})
@@ -422,10 +422,10 @@ func (v *LogsView) showTimeoutDialog(e eventlog.Entry, heldEv *twitch.AutoModHol
 				_ = v.session.ResolveHeldMessage(context.Background(), heldEv.MessageID, "DENY")
 			}
 			if err := v.session.ModerateTimeoutUser(context.Background(), e, dur, reason); err != nil {
-				v.setStatus(fmt.Sprintf("⚠️ Failed to timeout @%s: %v", uName, err))
+				v.setStatus(fmt.Sprintf("Warning: Failed to timeout @%s: %v", uName, err))
 				return
 			}
-			v.setStatus(fmt.Sprintf("⏱ Timed out @%s for %ds and purged queued TTS.", uName, dur))
+			v.setStatus(fmt.Sprintf("Timed out @%s for %ds and purged queued TTS.", uName, dur))
 			fyne.Do(func() {
 				v.renderHeldQueue()
 				v.RefreshQuery()
@@ -499,10 +499,10 @@ func (v *LogsView) showBanDialog(e eventlog.Entry, heldEv *twitch.AutoModHoldEve
 				_ = v.session.ResolveHeldMessage(context.Background(), heldEv.MessageID, "DENY")
 			}
 			if err := v.session.ModerateBanUser(context.Background(), e, reason); err != nil {
-				v.setStatus(fmt.Sprintf("⚠️ Failed to ban @%s: %v", uName, err))
+				v.setStatus(fmt.Sprintf("Warning: Failed to ban @%s: %v", uName, err))
 				return
 			}
-			v.setStatus(fmt.Sprintf("🔨 Permanently banned @%s and muted in TTS.", uName))
+			v.setStatus(fmt.Sprintf("Permanently banned @%s and muted in TTS.", uName))
 			fyne.Do(func() {
 				v.renderHeldQueue()
 				v.RefreshQuery()
@@ -655,7 +655,7 @@ func (v *LogsView) userHistoryStatusBadge(rowEntry eventlog.Entry, activeID stri
 			lbl.TextSize = 12
 			return container.NewCenter(lbl)
 		}
-		lbl := canvas.NewText("✓ Spoken", colorDisabledSlate)
+		lbl := canvas.NewText("Spoken", colorDisabledSlate)
 		lbl.TextSize = 12
 		return container.NewCenter(lbl)
 	}
@@ -845,7 +845,7 @@ func (v *LogsView) openUserModerationModal(e eventlog.Entry) dialog.Dialog {
 	}
 	var banCtrl fyne.CanvasObject = banBtn
 	if canMod {
-		banCtrl = container.NewThemeOverride(banBtn, &dangerButtonTheme{})
+		banCtrl = container.NewThemeOverride(banBtn, sharedDangerButtonTheme)
 	}
 
 	refreshTTSFooter()

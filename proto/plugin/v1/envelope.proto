@@ -5,6 +5,8 @@ package towncrier.plugin.v1;
 option go_package = "github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1";
 
 import "plugin/v1/bot.proto";
+import "plugin/v1/eventlog.proto";
+import "plugin/v1/export.proto";
 import "plugin/v1/manifest.proto";
 import "plugin/v1/ui.proto";
 import "plugin/v1/version.proto";
@@ -35,6 +37,7 @@ message OnEventRequest {
     StreamEvent stream_event = 1;
     ModerationEvent moderation_event = 2;
     TTSSpeechLifecycleEvent tts_lifecycle = 3;
+    MicActivityEvent mic_activity = 4;
   }
 }
 
@@ -57,6 +60,10 @@ message OnHTTPResultRequest {
   HTTPResponse response = 2;
 }
 
+message OnWSEventRequest {
+  WSEvent event = 1;
+}
+
 message HostCallResponse {
   bool ok = 1;
   APIError error = 2;
@@ -66,6 +73,16 @@ message HostCallResponse {
     KVGetResponse kv_get = 5;
     KVListResponse kv_list = 6;
     GetVarResponse get_var = 7;
+    OBSResponse obs_response = 8;
+    PlaySoundResponse play_sound = 9;
+    GroupResponse group_response = 10;
+    ListVarsResponse list_vars = 11;
+    PlatformActionResponse platform_action = 12;
+    BotControlResponse bot_control = 13;
+    QueryEventLogsResponse query_event_logs = 14;
+    ListSessionsResponse list_sessions = 15;
+    SaveExportFileResponse save_export_file = 16;
+    GetChatFilterConfigResponse chat_filter_config = 17;
   }
 }
 
@@ -88,6 +105,7 @@ message HostEnvelope {
     BeforeTTSRequest before_tts = 14;
     GetOverlayAssetRequest get_overlay_asset = 15;
     OnOverlayStyleChangedRequest on_overlay_style_changed = 16;
+    OnWSEventRequest on_ws_event = 17;
   }
 }
 
@@ -122,5 +140,18 @@ message PluginEnvelope {
     EmitTriggerRequest emit_trigger = 26;
     RunBotActionRequest run_bot_action = 27;
     ActionVisualState update_action_visual = 28;
+    OBSRequest obs_request = 29;
+    PlaySoundRequest play_sound = 30;
+    GroupRequest group_request = 31;
+    ListVarsRequest list_vars = 32;
+    PlatformActionRequest platform_action = 33;
+    BotControlRequest bot_control = 34;
+    WSConnectRequest ws_connect = 35;
+    WSSendRequest ws_send = 36;
+    WSCloseRequest ws_close = 37;
+    QueryEventLogsRequest query_event_logs = 38;
+    ListSessionsRequest list_sessions = 39;
+    SaveExportFileRequest save_export_file = 40;
+    GetChatFilterConfigRequest get_chat_filter_config = 41;
   }
 }

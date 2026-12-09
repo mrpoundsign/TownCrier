@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"image"
 	"image/color"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -254,6 +255,8 @@ func (r *PluginUIReconciler) ApplyPatch(batch *pluginv1.UIPatchBatch) bool {
 			}
 		case *pluginv1.UIPatchOp_ShowDialog:
 			r.showConfirmDialog(kind.ShowDialog)
+		case *pluginv1.UIPatchOp_SaveFile:
+			r.showSaveFileDialog(kind.SaveFile)
 		}
 	}
 
@@ -640,6 +643,53 @@ func (r *PluginUIReconciler) showConfirmDialog(op *pluginv1.ShowDialogOp) {
 	dlg.Show()
 }
 
+func sanitizePluginExportFilename(name string) string {
+	cleaned := strings.TrimSpace(strings.ReplaceAll(name, "\\", "/"))
+	cleaned = filepath.Base(cleaned)
+	cleaned = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 || r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|' {
+			return -1
+		}
+		return r
+	}, cleaned)
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return "export.bin"
+	}
+	return cleaned
+}
+
+func (r *PluginUIReconciler) showSaveFileDialog(op *pluginv1.SaveFileOp) {
+	if r.window == nil || op == nil || len(op.GetData()) == 0 {
+		return
+	}
+	data := op.GetData()
+	defaultName := sanitizePluginExportFilename(op.GetDefaultFilename())
+	fd := dialog.NewFileSave(func(uc fyne.URIWriteCloser, err error) {
+		if err != nil {
+			if r.cb.OnToast != nil {
+				r.cb.OnToast("Save failed: "+err.Error(), pluginv1.SemanticTone_TONE_DANGER)
+			}
+			return
+		}
+		if uc == nil {
+			return
+		}
+		defer func() { _ = uc.Close() }()
+		if _, writeErr := uc.Write(data); writeErr != nil {
+			if r.cb.OnToast != nil {
+				r.cb.OnToast("Save failed: "+writeErr.Error(), pluginv1.SemanticTone_TONE_DANGER)
+			}
+			return
+		}
+		if r.cb.OnToast != nil {
+			r.cb.OnToast("Saved "+uc.URI().Name(), pluginv1.SemanticTone_TONE_SUCCESS)
+		}
+	}, r.window)
+	fd.SetFileName(defaultName)
+	fd.Show()
+}
+
 func (r *PluginUIReconciler) nextAutoID(prefix string) string {
 	r.seq++
 	return prefix + "-" + itoa(r.seq)
@@ -936,9 +986,7 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 		if res := resolvePluginIcon(in.GetIconName()); res != nil {
 			img.Resource = res
 		} else if len(in.GetData()) > 0 {
-			if decoded, _, err := image.Decode(bytes.NewReader(in.GetData())); err == nil {
-				img.Image = decoded
-			}
+			applyPluginImageData(img, in.GetData())
 		} else if rawURL := strings.TrimSpace(in.GetUrl()); rawURL != "" {
 			r.loadRemoteImage(img, rawURL)
 		}
@@ -1362,9 +1410,7 @@ func (r *PluginUIReconciler) buildEphemeralNode(node *pluginv1.UINode) fyne.Canv
 		if res := resolvePluginIcon(in.GetIconName()); res != nil {
 			img.Resource = res
 		} else if len(in.GetData()) > 0 {
-			if decoded, _, err := image.Decode(bytes.NewReader(in.GetData())); err == nil {
-				img.Image = decoded
-			}
+			applyPluginImageData(img, in.GetData())
 		} else if rawURL := strings.TrimSpace(in.GetUrl()); rawURL != "" {
 			r.loadRemoteImage(img, rawURL)
 		}
@@ -1516,6 +1562,26 @@ func mapImageFillMode(m pluginv1.ImageFillMode) canvas.ImageFill {
 		return canvas.ImageFillOriginal
 	default:
 		return canvas.ImageFillContain
+	}
+}
+
+func applyPluginImageData(img *canvas.Image, data []byte) {
+	if img == nil || len(data) == 0 {
+		return
+	}
+	head := data
+	if len(head) > 256 {
+		head = head[:256]
+	}
+	trimmed := bytes.TrimSpace(head)
+	if bytes.Contains(bytes.ToLower(trimmed), []byte("<svg")) {
+		img.Resource = fyne.NewStaticResource("plugin-image.svg", data)
+		img.Image = nil
+		return
+	}
+	if decoded, _, err := image.Decode(bytes.NewReader(data)); err == nil {
+		img.Image = decoded
+		img.Resource = nil
 	}
 }
 

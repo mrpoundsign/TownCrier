@@ -1422,6 +1422,109 @@ func TestDBSchemaDowngradeRegressionAndRestore(t *testing.T) {
 	}
 }
 
+func TestSQLiteAvatarURLAndUserColorRoundTripAndMigration(t *testing.T) {
+	ctx := context.Background()
+	dbFile := filepath.Join(t.TempDir(), "legacy-no-avatar.db")
+
+	// Create a legacy event_logs table lacking avatar_url and user_color columns.
+	rawDB, err := sql.Open("sqlite", dbFile)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.Exec(`
+		CREATE TABLE event_logs (
+			id TEXT PRIMARY KEY,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			platform TEXT NOT NULL,
+			channel TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			user_name TEXT NOT NULL,
+			display_name TEXT NOT NULL,
+			roles_json TEXT NOT NULL DEFAULT '[]',
+			raw_text TEXT NOT NULL DEFAULT '',
+			spoken_text TEXT NOT NULL DEFAULT '',
+			voice_id TEXT NOT NULL DEFAULT '',
+			speed REAL NOT NULL DEFAULT 1.0,
+			passed_filters INTEGER NOT NULL DEFAULT 0,
+			spoken INTEGER NOT NULL DEFAULT 0,
+			outcome TEXT NOT NULL,
+			outcome_detail TEXT NOT NULL DEFAULT ''
+		);
+		INSERT INTO event_logs (id, created_at, updated_at, platform, channel, kind, user_id, user_name, display_name, raw_text, outcome)
+		VALUES ('legacy-1', 1700000000000, 1700000000000, 'twitch', 'chan', 'message', 'u1', 'olduser', 'OldUser', 'hello', 'spoken');
+	`); err != nil {
+		t.Fatalf("create legacy table: %v", err)
+	}
+	_ = rawDB.Close()
+
+	backend, err := NewSQLiteBackend(dbFile)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend migration failed: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	if err := backend.Append(ctx, &Entry{
+		ID:          "new-1",
+		SessionID:   1,
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+		Platform:    "kick",
+		Channel:     "streamer",
+		Kind:        "message",
+		UserID:      "987654",
+		UserName:    "KickViewer_01",
+		DisplayName: "KickViewer_01",
+		AvatarURL:   "https://example.com/avatar.png",
+		UserColor:   "#53fc18",
+		RawText:     "hi there",
+		Outcome:     OutcomeQueued,
+	}); err != nil {
+		t.Fatalf("Append failed: %v", err)
+	}
+
+	// Upsert with empty AvatarURL/UserColor should preserve existing non-empty values.
+	if err := backend.Append(ctx, &Entry{
+		ID:          "new-1",
+		SessionID:   1,
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+		Platform:    "kick",
+		Channel:     "streamer",
+		Kind:        "message",
+		UserID:      "987654",
+		UserName:    "KickViewer_01",
+		DisplayName: "KickViewer_01",
+		RawText:     "hi there",
+		Spoken:      true,
+		Outcome:     OutcomeSpoken,
+	}); err != nil {
+		t.Fatalf("Upsert failed: %v", err)
+	}
+
+	res, err := backend.Query(ctx, QueryFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("Query failed: %v", err)
+	}
+	if len(res.Entries) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(res.Entries))
+	}
+	var gotNew *Entry
+	for i := range res.Entries {
+		if res.Entries[i].ID == "new-1" {
+			gotNew = &res.Entries[i]
+			break
+		}
+	}
+	if gotNew == nil {
+		t.Fatal("missing entry new-1")
+	}
+	if gotNew.AvatarURL != "https://example.com/avatar.png" || gotNew.UserColor != "#53fc18" {
+		t.Fatalf("unexpected AvatarURL/UserColor: %+v", gotNew)
+	}
+}
+
 
 
 

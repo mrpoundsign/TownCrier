@@ -29,18 +29,29 @@ const (
 	nativeHandshakeTimeout = 5 * time.Second
 	nativeCallTimeout      = 10 * time.Second
 	nativeConfigTimeout    = 20 * time.Second
+	nativeActionTimeout    = 30 * time.Second
 	nativeShutdownTimeout  = 2 * time.Second
 )
 
 // NativeDescriptor describes an external native subprocess plugin via plugin.json.
 type NativeDescriptor struct {
-	UUID        string            `json:"uuid"`
-	Name        string            `json:"name"`
-	Version     string            `json:"version"`
-	Author      string            `json:"author,omitempty"`
-	Description string            `json:"description,omitempty"`
-	Binaries    map[string]string `json:"binaries"` // e.g. "windows/amd64": "myplugin.exe"
-	Args        []string          `json:"args,omitempty"`
+	UUID                string            `json:"uuid"`
+	Name                string            `json:"name"`
+	Version             string            `json:"version"`
+	MinTownCrierVersion string            `json:"min_towncrier_version,omitempty"`
+	MinVersion          string            `json:"min_version,omitempty"`
+	Author              string            `json:"author,omitempty"`
+	Description         string            `json:"description,omitempty"`
+	Binaries            map[string]string `json:"binaries"` // e.g. "windows/amd64": "myplugin.exe"
+	Args                []string          `json:"args,omitempty"`
+}
+
+// EffectiveMinTownCrierVersion returns the declared minimum TownCrier app version, preferring min_towncrier_version over min_version.
+func (d NativeDescriptor) EffectiveMinTownCrierVersion() string {
+	if v := strings.TrimSpace(d.MinTownCrierVersion); v != "" {
+		return v
+	}
+	return strings.TrimSpace(d.MinVersion)
 }
 
 func parseNativeDescriptor(jsonPath string) (NativeDescriptor, string, string, error) {
@@ -130,6 +141,33 @@ type nativeBackend struct {
 	lifeCancel context.CancelFunc
 }
 
+func resolveNativeWorkDir(mgr *Manager, entry *pluginEntry, desc NativeDescriptor, binPath string) string {
+	fallback := filepath.Dir(binPath)
+	if mgr == nil || len(mgr.opts.PluginWorkDirs) == 0 {
+		return fallback
+	}
+	uuid := strings.TrimSpace(desc.UUID)
+	if uuid == "" && entry != nil {
+		uuid = strings.TrimSpace(entry.uuid)
+	}
+	if uuid == "" {
+		return fallback
+	}
+	for k, dir := range mgr.opts.PluginWorkDirs {
+		if strings.EqualFold(strings.TrimSpace(k), uuid) {
+			trimmed := strings.TrimSpace(dir)
+			if trimmed == "" {
+				return fallback
+			}
+			if err := os.MkdirAll(trimmed, 0o755); err != nil {
+				return fallback
+			}
+			return trimmed
+		}
+	}
+	return fallback
+}
+
 func startNativeBackend(mgr *Manager, entry *pluginEntry, desc NativeDescriptor, binPath string) (*nativeBackend, *pluginv1.Manifest, *pluginv1.APIError, error) {
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
@@ -149,7 +187,7 @@ func startNativeBackend(mgr *Manager, entry *pluginEntry, desc NativeDescriptor,
 
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(lifeCtx, binPath, args...)
-	cmd.Dir = filepath.Dir(binPath)
+	cmd.Dir = resolveNativeWorkDir(mgr, entry, desc, binPath)
 	cmd.Env = append(os.Environ(),
 		pluginsdk.EnvIPCAddr+"="+ln.Addr().String(),
 		pluginsdk.EnvIPCToken+"="+token,
@@ -371,8 +409,11 @@ func (b *nativeBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope
 	env.RequestId = reqID
 
 	timeout := nativeCallTimeout
-	if _, isConfigAct := env.Payload.(*pluginv1.HostEnvelope_OnConfigAction); isConfigAct {
+	switch env.Payload.(type) {
+	case *pluginv1.HostEnvelope_OnConfigAction:
 		timeout = nativeConfigTimeout
+	case *pluginv1.HostEnvelope_RunAction:
+		timeout = nativeActionTimeout
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

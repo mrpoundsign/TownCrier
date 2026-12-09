@@ -214,7 +214,7 @@ func TestEventSubEndToEndWebSocket(t *testing.T) {
 	subs := append([]string(nil), createdSubs...)
 	subMu.Unlock()
 
-	if len(subs) != 13 ||
+	if len(subs) != 14 ||
 		subs[0] != "channel.chat.message:1" ||
 		subs[1] != "channel.chat.message_delete:1" ||
 		subs[2] != "channel.chat.clear_user_messages:1" ||
@@ -227,8 +227,9 @@ func TestEventSubEndToEndWebSocket(t *testing.T) {
 		subs[9] != "automod.message.hold:2" ||
 		subs[10] != "automod.message.update:2" ||
 		subs[11] != "stream.online:1" ||
-		subs[12] != "stream.offline:1" {
-		t.Fatalf("expected 13 subscriptions, got %v", subs)
+		subs[12] != "stream.offline:1" ||
+		subs[13] != "channel.raid:1" {
+		t.Fatalf("expected 14 subscriptions, got %v", subs)
 	}
 
 	evMu.Lock()
@@ -795,7 +796,7 @@ func TestEventSub401RefreshesAndRetriesSubscriptions(t *testing.T) {
 		subMu.Lock()
 		n := authedSubs
 		subMu.Unlock()
-		if n >= 13 {
+		if n >= 14 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -807,8 +808,8 @@ func TestEventSub401RefreshesAndRetriesSubscriptions(t *testing.T) {
 	}
 	subMu.Lock()
 	defer subMu.Unlock()
-	if authedSubs != 13 {
-		t.Fatalf("expected all 13 subscriptions to succeed after token refresh, got %d", authedSubs)
+	if authedSubs != 14 {
+		t.Fatalf("expected all 14 subscriptions to succeed after token refresh, got %d", authedSubs)
 	}
 }
 
@@ -991,6 +992,128 @@ func TestParseEventSubBotBadgeSignal(t *testing.T) {
 	if humanEv == nil || humanEv.IsBotSignal {
 		t.Fatalf("expected IsBotSignal=false for non-bot chatter, got %+v", humanEv)
 	}
+}
+
+func TestParseEventSubUserColorAndLookupAvatarURL(t *testing.T) {
+	msgJSON := json.RawMessage(`{
+		"broadcaster_user_id": "9999",
+		"broadcaster_user_login": "mrpoundsign",
+		"broadcaster_user_name": "MrPoundSign",
+		"chatter_user_id": "user-99",
+		"chatter_user_login": "neonchatter",
+		"chatter_user_name": "NeonChatter",
+		"color": "#9146FF",
+		"message_id": "msg-es-color-1",
+		"message_type": "text",
+		"message": {"text": "Hello!", "fragments": []},
+		"badges": []
+	}`)
+	ev, err := ParseEventSubNotification("channel.chat.message", "msg-es-color-1", msgJSON, "mrpoundsign")
+	if err != nil {
+		t.Fatalf("ParseEventSubNotification: %v", err)
+	}
+	if ev.UserColor != "#9146ff" {
+		t.Fatalf("ev.UserColor = %q, want #9146ff", ev.UserColor)
+	}
+
+	var gqlHits int
+	var helixHits int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/gql", func(w http.ResponseWriter, r *http.Request) {
+		gqlHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"user":{"id":"u1","login":"anonuser","displayName":"AnonUser","profileImageURL":"https://cdn.test/gql-avatar.png"}}}`))
+	})
+	mux.HandleFunc("/helix/users", func(w http.ResponseWriter, r *http.Request) {
+		helixHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"u2","login":"helixuser","display_name":"HelixUser","profile_image_url":"https://cdn.test/helix-avatar.png"}]}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. Anonymous GQL fallback + caching
+	conn := NewConnector(nil, nil, nil)
+	conn.SetEventSubEndpoints("", srv.URL+"/helix", srv.URL+"/validate", srv.Client())
+	conn.mu.Lock()
+	conn.gqlURL = srv.URL + "/gql"
+	conn.mu.Unlock()
+
+	got := conn.LookupAvatarURL(context.Background(), "@AnonUser")
+	if got != "https://cdn.test/gql-avatar.png" {
+		t.Fatalf("GQL LookupAvatarURL = %q", got)
+	}
+	gotCached := conn.LookupAvatarURL(context.Background(), "anonuser")
+	if gotCached != got || gqlHits != 1 {
+		t.Fatalf("expected cached GQL hit=1, gotHits=%d url=%q", gqlHits, gotCached)
+	}
+
+	// 2. Authenticated Helix lookup + caching
+	memStore := secrets.NewMemoryStore()
+	oauthMgr := NewOAuthManager("test-client-id", memStore)
+	_ = oauthMgr.SaveTokens(&TokenResponse{AccessToken: "tok", RefreshToken: "ref", ExpiresIn: 3600})
+	conn.SetOAuthManager(oauthMgr)
+
+	gotHelix := conn.LookupAvatarURL(context.Background(), "helixuser")
+	if gotHelix != "https://cdn.test/helix-avatar.png" || helixHits != 1 {
+		t.Fatalf("Helix LookupAvatarURL = %q (hits=%d)", gotHelix, helixHits)
+	}
+}
+
+func TestParseEventSubOutgoingRaidAndReplyText(t *testing.T) {
+	t.Run("outgoing_raid", func(t *testing.T) {
+		raidJSON := json.RawMessage(`{
+			"from_broadcaster_user_id": "9999",
+			"from_broadcaster_user_login": "mrpoundsign",
+			"from_broadcaster_user_name": "MrPoundSign",
+			"to_broadcaster_user_id": "4242",
+			"to_broadcaster_user_login": "targetstreamer",
+			"to_broadcaster_user_name": "TargetStreamer",
+			"viewers": 77
+		}`)
+		ev, err := ParseEventSubNotification("channel.raid", "raid-1", raidJSON, "mrpoundsign")
+		if err != nil {
+			t.Fatalf("ParseEventSubNotification(channel.raid): %v", err)
+		}
+		if ev == nil || ev.Kind != chat.EventKindOutgoingRaid {
+			t.Fatalf("expected EventKindOutgoingRaid, got %+v", ev)
+		}
+		if ev.UserName != "targetstreamer" || ev.DisplayName != "TargetStreamer" || ev.UserID != "4242" {
+			t.Errorf("unexpected target fields: %+v", ev)
+		}
+		if ev.Amount != 0 || ev.Count != 77 {
+			t.Errorf("unexpected raid viewer count: Count=%d Amount=%v", ev.Count, ev.Amount)
+		}
+	})
+
+	t.Run("reply_message_body", func(t *testing.T) {
+		msgJSON := json.RawMessage(`{
+			"broadcaster_user_id": "9999",
+			"broadcaster_user_login": "mrpoundsign",
+			"broadcaster_user_name": "MrPoundSign",
+			"chatter_user_id": "user-2",
+			"chatter_user_login": "replier",
+			"chatter_user_name": "Replier",
+			"message_id": "msg-reply-1",
+			"message_type": "text",
+			"message": {"text": "Right back at you!", "fragments": []},
+			"reply": {
+				"parent_message_id": "parent-1",
+				"parent_message_body": "How is the stream?",
+				"parent_user_id": "user-1",
+				"parent_user_login": "origuser",
+				"parent_user_name": "OrigUser"
+			},
+			"badges": []
+		}`)
+		ev, err := ParseEventSubNotification("channel.chat.message", "msg-reply-1", msgJSON, "mrpoundsign")
+		if err != nil {
+			t.Fatalf("ParseEventSubNotification(channel.chat.message): %v", err)
+		}
+		if !ev.IsReply || ev.ReplyToUser != "origuser" || ev.ReplyToText != "How is the stream?" {
+			t.Fatalf("unexpected reply metadata: %+v", ev)
+		}
+	})
 }
 
 

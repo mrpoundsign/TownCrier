@@ -33,3 +33,8 @@ func acquirePlatformInstanceLock(name string) (func(), error) {
 		_ = f.Close()
 	}, nil
 }
+
+// FocusExistingInstance is a no-op outside Windows and reports false.
+func FocusExistingInstance() bool {
+	return false
+}

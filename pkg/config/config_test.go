@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -735,6 +736,9 @@ func TestVoiceSubtitlesConfigAndOverlayFeatureGating(t *testing.T) {
 	if !slices.Equal(cfg.VoiceSubtitles.TargetLanguages, []string{"en", "tl", "ja"}) {
 		t.Fatalf("expected default target languages [en tl ja], got %v", cfg.VoiceSubtitles.TargetLanguages)
 	}
+	if cfg.VoiceSubtitles.OverlayMaxLines != DefaultVoiceSubtitleMaxLines {
+		t.Fatalf("expected default OverlayMaxLines=%d, got %d", DefaultVoiceSubtitleMaxLines, cfg.VoiceSubtitles.OverlayMaxLines)
+	}
 
 	// Verify EffectiveWebSocketFeatures runs server when ONLY VoiceSubtitles + SubtitlesOverlayEnabled are on
 	cfg.TTS.Enabled = false
@@ -764,6 +768,7 @@ func TestVoiceSubtitlesConfigAndOverlayFeatureGating(t *testing.T) {
 	cfg.VoiceSubtitles.SpokenLanguages = []string{"FIL", "en", "tl"}
 	cfg.VoiceSubtitles.TargetLanguages = []string{"tl", "ja"}
 	cfg.VoiceSubtitles.OverlayFadeSeconds = -1 // never fade
+	cfg.VoiceSubtitles.OverlayMaxLines = -1    // unlimited
 	cfg.VoiceSubtitles.OverlayPosition = "TOP"
 	cfg.VoiceSubtitles.OverlayAlign = "left"
 	if err := Save(cfgPath, cfg); err != nil {
@@ -780,8 +785,30 @@ func TestVoiceSubtitlesConfigAndOverlayFeatureGating(t *testing.T) {
 	if !slices.Equal(loaded.VoiceSubtitles.TargetLanguages, []string{"tl", "ja"}) {
 		t.Fatalf("expected target languages [tl ja] (without re-adding default en), got %v", loaded.VoiceSubtitles.TargetLanguages)
 	}
-	if loaded.VoiceSubtitles.OverlayFadeSeconds != -1 || loaded.VoiceSubtitles.OverlayPosition != "top" || loaded.VoiceSubtitles.OverlayAlign != "left" {
+	if loaded.VoiceSubtitles.OverlayFadeSeconds != -1 || loaded.VoiceSubtitles.OverlayMaxLines != -1 || loaded.VoiceSubtitles.OverlayPosition != "top" || loaded.VoiceSubtitles.OverlayAlign != "left" {
 		t.Fatalf("unexpected overlay properties after round-trip: %+v", loaded.VoiceSubtitles)
+	}
+
+	vsNorm := VoiceSubtitlesConfig{OverlayMaxLines: 0}
+	NormalizeVoiceSubtitlesConfig(&vsNorm)
+	if vsNorm.OverlayMaxLines != DefaultVoiceSubtitleMaxLines {
+		t.Fatalf("expected OverlayMaxLines=0 to normalize to %d, got %d", DefaultVoiceSubtitleMaxLines, vsNorm.OverlayMaxLines)
+	}
+	vsNorm.OverlayMaxLines = 99
+	NormalizeVoiceSubtitlesConfig(&vsNorm)
+	if vsNorm.OverlayMaxLines != 12 {
+		t.Fatalf("expected OverlayMaxLines=99 to clamp to 12, got %d", vsNorm.OverlayMaxLines)
+	}
+	cfg.VoiceSubtitles.OverlayMaxLines = 4
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save() with OverlayMaxLines=4 failed: %v", err)
+	}
+	loaded4, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() with OverlayMaxLines=4 failed: %v", err)
+	}
+	if loaded4.VoiceSubtitles.OverlayMaxLines != 4 {
+		t.Fatalf("expected OverlayMaxLines=4 after round-trip, got %d", loaded4.VoiceSubtitles.OverlayMaxLines)
 	}
 
 	// Verify LivePartials defaults to true, persists false, and Clone isolates pointer
@@ -1093,8 +1120,14 @@ func TestVoiceDetectionMasterToggleAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load with OBS mute sync: %v", err)
 	}
-	if !loadedSync.VoiceSubtitles.OBSMuteSyncEnabled || loadedSync.VoiceSubtitles.OBSMuteSyncInput != "Shure MV7" {
-		t.Fatalf("expected OBS mute sync fields to round-trip and trim, got %+v", loadedSync.VoiceSubtitles)
+	if !loadedSync.Audio.OBSMicMuteSyncEnabled || loadedSync.Audio.OBSMicMuteSyncInput != "Shure MV7" {
+		t.Fatalf("expected legacy VoiceSubtitles OBS mute sync to migrate into AudioConfig, got %+v", loadedSync.Audio)
+	}
+	if loadedSync.VoiceSubtitles.OBSMuteSyncEnabled || loadedSync.VoiceSubtitles.OBSMuteSyncInput != "" {
+		t.Fatalf("expected legacy VoiceSubtitles OBS mute sync fields cleared after migration, got %+v", loadedSync.VoiceSubtitles)
+	}
+	if !loadedSync.EffectiveOBSMicMuteSyncEnabled() || loadedSync.EffectiveOBSMicMuteSyncInput() != "Shure MV7" {
+		t.Fatalf("expected EffectiveOBSMicMuteSync helpers to return migrated values")
 	}
 	if len(loadedSync.Bot.Triggers) == 0 || loadedSync.Bot.Triggers[0].OBSInputFilter != "Mic/Aux" || loadedSync.Bot.Triggers[0].OBSMuteState != "muted" {
 		t.Fatalf("expected OBS trigger filter fields to round-trip, got %+v", loadedSync.Bot.Triggers)
@@ -1474,6 +1507,161 @@ func TestChatOverlayFadeSecondsNormalizationAndPersistence(t *testing.T) {
 	if loadedClamped.WebSocket.ChatOverlayFadeSeconds != 3600 {
 		t.Fatalf("expected clamped ChatOverlayFadeSeconds=3600 after Load, got %d", loadedClamped.WebSocket.ChatOverlayFadeSeconds)
 	}
+
+	cfg.WebSocket.ChatOverlayShowTikTokLikesCounter = true
+	cfg.WebSocket.ChatOverlayShowTikTokLikesFeed = true
+	cfg.WebSocket.ChatOverlaySummaryPosition = "TOP"
+	cfg.WebSocket.ChatOverlayScrollDirection = "DOWN"
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save likes flags: %v", err)
+	}
+	loadedLikes, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load likes flags: %v", err)
+	}
+	if !loadedLikes.WebSocket.ChatOverlayShowTikTokLikesCounter || !loadedLikes.WebSocket.ChatOverlayShowTikTokLikesFeed {
+		t.Fatalf("expected TikTok likes overlay flags to round-trip as true, got counter=%v feed=%v",
+			loadedLikes.WebSocket.ChatOverlayShowTikTokLikesCounter,
+			loadedLikes.WebSocket.ChatOverlayShowTikTokLikesFeed)
+	}
+	if loadedLikes.WebSocket.ChatOverlaySummaryPosition != SummaryPositionTop {
+		t.Fatalf("expected normalized ChatOverlaySummaryPosition=%q, got %q", SummaryPositionTop, loadedLikes.WebSocket.ChatOverlaySummaryPosition)
+	}
+	if loadedLikes.WebSocket.ChatOverlayScrollDirection != ScrollDirectionDown {
+		t.Fatalf("expected normalized ChatOverlayScrollDirection=%q, got %q", ScrollDirectionDown, loadedLikes.WebSocket.ChatOverlayScrollDirection)
+	}
+}
+
+func TestOverlayAndLogLayoutNormalizersAndRoundTrip(t *testing.T) {
+	if got := NormalizeChatOverlaySummaryPosition(""); got != SummaryPositionBottom {
+		t.Fatalf("NormalizeChatOverlaySummaryPosition(\"\") = %q, want %q", got, SummaryPositionBottom)
+	}
+	if got := NormalizeChatOverlaySummaryPosition("TOP"); got != SummaryPositionTop {
+		t.Fatalf("NormalizeChatOverlaySummaryPosition(\"TOP\") = %q, want %q", got, SummaryPositionTop)
+	}
+	if got := NormalizeChatOverlayScrollDirection(""); got != ScrollDirectionUp {
+		t.Fatalf("NormalizeChatOverlayScrollDirection(\"\") = %q, want %q", got, ScrollDirectionUp)
+	}
+	if got := NormalizeChatOverlayScrollDirection("DOWN"); got != ScrollDirectionDown {
+		t.Fatalf("NormalizeChatOverlayScrollDirection(\"DOWN\") = %q, want %q", got, ScrollDirectionDown)
+	}
+
+	if got := NormalizeLogScrollDirection(""); got != ScrollDirectionDown {
+		t.Fatalf("NormalizeLogScrollDirection(\"\") = %q, want %q", got, ScrollDirectionDown)
+	}
+	if got := NormalizeLogScrollDirection("UP"); got != ScrollDirectionUp {
+		t.Fatalf("NormalizeLogScrollDirection(\"UP\") = %q, want %q", got, ScrollDirectionUp)
+	}
+	if got := NormalizeLogSummaryPosition(""); got != SummaryPositionTop {
+		t.Fatalf("NormalizeLogSummaryPosition(\"\") = %q, want %q", got, SummaryPositionTop)
+	}
+	if got := NormalizeLogSummaryPosition("BOTTOM"); got != SummaryPositionBottom {
+		t.Fatalf("NormalizeLogSummaryPosition(\"BOTTOM\") = %q, want %q", got, SummaryPositionBottom)
+	}
+
+	if got := NormalizePresetScrollDirection("invalid"); got != "" {
+		t.Fatalf("NormalizePresetScrollDirection(\"invalid\") = %q, want \"\"", got)
+	}
+	if got := NormalizePresetScrollDirection("UP"); got != ScrollDirectionUp {
+		t.Fatalf("NormalizePresetScrollDirection(\"UP\") = %q, want %q", got, ScrollDirectionUp)
+	}
+	if got := NormalizePresetSummaryPosition("invalid"); got != "" {
+		t.Fatalf("NormalizePresetSummaryPosition(\"invalid\") = %q, want \"\"", got)
+	}
+	if got := NormalizePresetSummaryPosition("BOTTOM"); got != SummaryPositionBottom {
+		t.Fatalf("NormalizePresetSummaryPosition(\"BOTTOM\") = %q, want %q", got, SummaryPositionBottom)
+	}
+	if got := NormalizePresetGroupMessages("invalid"); got != "" {
+		t.Fatalf("NormalizePresetGroupMessages(\"invalid\") = %q, want \"\"", got)
+	}
+	for _, raw := range []string{"on", "ON", "true", "1", "yes"} {
+		if got := NormalizePresetGroupMessages(raw); got != PresetToggleOn {
+			t.Fatalf("NormalizePresetGroupMessages(%q) = %q, want %q", raw, got, PresetToggleOn)
+		}
+	}
+	for _, raw := range []string{"off", "OFF", "false", "0", "no"} {
+		if got := NormalizePresetGroupMessages(raw); got != PresetToggleOff {
+			t.Fatalf("NormalizePresetGroupMessages(%q) = %q, want %q", raw, got, PresetToggleOff)
+		}
+	}
+
+	cfg := DefaultConfig()
+	if cfg.WebSocket.ChatOverlayGroupMessages {
+		t.Fatal("expected default WebSocket.ChatOverlayGroupMessages to be false")
+	}
+	if cfg.Logging.GroupConsecutiveMessages {
+		t.Fatal("expected default Logging.GroupConsecutiveMessages to be false")
+	}
+	cfg.WebSocket.ChatOverlaySummaryPosition = "bogus"
+	cfg.WebSocket.ChatOverlayScrollDirection = "bogus"
+	cfg.WebSocket.ChatOverlayGroupMessages = true
+	cfg.Logging.ChatScrollDirection = "UP"
+	cfg.Logging.SummaryPosition = "BOTTOM"
+	cfg.Logging.GroupConsecutiveMessages = true
+	cfg.Logging.LiveLogs = []LiveLogPreset{
+		{
+			ID:              "p1",
+			Name:            "Preset 1",
+			SessionMode:     "latest",
+			ScrollDirection: "DOWN",
+			SummaryPosition: "TOP",
+			GroupMessages:   "TRUE",
+		},
+		{
+			ID:              "p2",
+			Name:            "Preset 2",
+			SessionMode:     "all",
+			ScrollDirection: "weird",
+			SummaryPosition: "weird",
+			GroupMessages:   "weird",
+		},
+		{
+			ID:            "p3",
+			Name:          "Preset 3",
+			SessionMode:   "all",
+			GroupMessages: "OFF",
+		},
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if loaded.WebSocket.ChatOverlaySummaryPosition != SummaryPositionBottom {
+		t.Fatalf("loaded ChatOverlaySummaryPosition = %q, want %q", loaded.WebSocket.ChatOverlaySummaryPosition, SummaryPositionBottom)
+	}
+	if loaded.WebSocket.ChatOverlayScrollDirection != ScrollDirectionUp {
+		t.Fatalf("loaded ChatOverlayScrollDirection = %q, want %q", loaded.WebSocket.ChatOverlayScrollDirection, ScrollDirectionUp)
+	}
+	if !loaded.WebSocket.ChatOverlayGroupMessages {
+		t.Fatal("expected loaded WebSocket.ChatOverlayGroupMessages to round-trip as true")
+	}
+	if loaded.Logging.ChatScrollDirection != ScrollDirectionUp {
+		t.Fatalf("loaded Logging.ChatScrollDirection = %q, want %q", loaded.Logging.ChatScrollDirection, ScrollDirectionUp)
+	}
+	if loaded.Logging.SummaryPosition != SummaryPositionBottom {
+		t.Fatalf("loaded Logging.SummaryPosition = %q, want %q", loaded.Logging.SummaryPosition, SummaryPositionBottom)
+	}
+	if !loaded.Logging.GroupConsecutiveMessages {
+		t.Fatal("expected loaded Logging.GroupConsecutiveMessages to round-trip as true")
+	}
+	if len(loaded.Logging.LiveLogs) != 3 {
+		t.Fatalf("expected 3 live logs, got %d", len(loaded.Logging.LiveLogs))
+	}
+	if loaded.Logging.LiveLogs[0].ScrollDirection != ScrollDirectionDown || loaded.Logging.LiveLogs[0].SummaryPosition != SummaryPositionTop || loaded.Logging.LiveLogs[0].GroupMessages != PresetToggleOn {
+		t.Fatalf("unexpected p1 layout fields: %+v", loaded.Logging.LiveLogs[0])
+	}
+	if loaded.Logging.LiveLogs[1].ScrollDirection != "" || loaded.Logging.LiveLogs[1].SummaryPosition != "" || loaded.Logging.LiveLogs[1].GroupMessages != "" {
+		t.Fatalf("expected p2 invalid layout fields to normalize to inherit (empty), got %+v", loaded.Logging.LiveLogs[1])
+	}
+	if loaded.Logging.LiveLogs[2].GroupMessages != PresetToggleOff {
+		t.Fatalf("expected p3 GroupMessages=%q, got %q", PresetToggleOff, loaded.Logging.LiveLogs[2].GroupMessages)
+	}
 }
 
 func TestTranslationIgnorePhrasesConfig(t *testing.T) {
@@ -1621,6 +1809,136 @@ func TestCustomVoiceBlendsNormalizeCloneAndMigrate(t *testing.T) {
 	}
 	if !slices.Contains(loaded.TTS.EnabledModels, "supertonic") {
 		t.Fatalf("expected migrate() to keep supertonic enabled, got %v", loaded.TTS.EnabledModels)
+	}
+}
+
+func TestAutoBlendAndReservedVoiceConfigNormalization(t *testing.T) {
+	if got := NormalizeAutoBlendCount(-5); got != 0 {
+		t.Fatalf("NormalizeAutoBlendCount(-5) = %d, want 0", got)
+	}
+	if got := NormalizeAutoBlendCount(40); got != 40 {
+		t.Fatalf("NormalizeAutoBlendCount(40) = %d, want 40", got)
+	}
+	if got := NormalizeAutoBlendCount(250); got != MaxAutoBlendCount {
+		t.Fatalf("NormalizeAutoBlendCount(250) = %d, want %d", got, MaxAutoBlendCount)
+	}
+
+	cfg := DefaultConfig()
+	cfg.GlobalChatRules.AutoBlendCount = 150
+	cfg.GlobalChatRules.AvoidReservedChatterVoices = true
+
+	cloned := cfg.Clone()
+	if cloned.GlobalChatRules.AutoBlendCount != 150 || !cloned.GlobalChatRules.AvoidReservedChatterVoices {
+		t.Fatalf("expected Clone() to preserve auto-blend/reserved fields, got %+v", cloned.GlobalChatRules)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.GlobalChatRules.AutoBlendCount != MaxAutoBlendCount {
+		t.Fatalf("expected Load() to clamp AutoBlendCount to %d, got %d", MaxAutoBlendCount, loaded.GlobalChatRules.AutoBlendCount)
+	}
+	if !loaded.GlobalChatRules.AvoidReservedChatterVoices {
+		t.Fatalf("expected Load() to round-trip AvoidReservedChatterVoices=true")
+	}
+}
+
+func TestAudioOutputsNormalizationLookupCloneAndBackup(t *testing.T) {
+	norm := NormalizeAudioOutputs([]AudioOutputDef{
+		{ID: "", Name: ""},
+		{ID: " ", Name: "Headphones", DeviceID: " dev-hp ", DeviceName: " GoXLR Headphones ", Volume: 1.5},
+		{ID: "hp", Name: "Stream Alerts", Volume: 0.5},
+		{ID: "HP", Name: "Duplicate Ignored", Volume: 0.9},
+		{ID: "", Name: "", DeviceName: "Empty Dropped"},
+	})
+	if len(norm) != 2 {
+		t.Fatalf("expected 2 normalized outputs, got %d (%+v)", len(norm), norm)
+	}
+	if norm[0].ID != "out-2" || norm[0].Name != "Headphones" || norm[0].DeviceID != "dev-hp" || norm[0].Volume != 1.0 {
+		t.Fatalf("unexpected first normalized output: %+v", norm[0])
+	}
+	if norm[1].ID != "hp" || norm[1].Name != "Stream Alerts" || norm[1].Volume != 0.5 {
+		t.Fatalf("unexpected second normalized output: %+v", norm[1])
+	}
+
+	cfg := DefaultConfig()
+	cfg.Audio.Outputs = []AudioOutputDef{
+		{ID: "hp", Name: "Private Headphones", DeviceID: "wasapi-hp", DeviceName: "Headphones (GoXLR)", Volume: 0.75},
+	}
+	cfg.Bot.Actions = []BotActionDef{
+		{
+			ID:      "a1",
+			Name:    "Mute Reminder",
+			Enabled: true,
+			SubActions: []BotSubActionDef{
+				{ID: "s1", Kind: "play_sound", Enabled: true, SoundPreset: "double_beep", SoundVolume: 0.85, AudioOutputID: "hp"},
+			},
+		},
+	}
+
+	cloned := cfg.Clone()
+	cloned.Audio.Outputs[0].Name = "Mutated"
+	if cfg.Audio.Outputs[0].Name != "Private Headphones" {
+		t.Fatalf("expected Clone() to isolate Audio.Outputs slice")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	foundByID, ok := loaded.Audio.FindAudioOutput("HP")
+	if !ok || foundByID.DeviceID != "wasapi-hp" || foundByID.Volume != 0.75 {
+		t.Fatalf("FindAudioOutput by ID failed: ok=%v def=%+v", ok, foundByID)
+	}
+	foundByName, ok := loaded.Audio.FindAudioOutput("private headphones")
+	if !ok || foundByName.ID != "hp" {
+		t.Fatalf("FindAudioOutput by Name failed: ok=%v def=%+v", ok, foundByName)
+	}
+	sa := loaded.Bot.Actions[0].SubActions[0]
+	if sa.SoundPreset != "double_beep" || sa.SoundVolume != 0.85 || sa.AudioOutputID != "hp" {
+		t.Fatalf("unexpected round-tripped BotSubActionDef audio fields: %+v", sa)
+	}
+
+	cur := DefaultConfig()
+	cur.Audio.Outputs = []AudioOutputDef{
+		{ID: "hp", Name: "Headphones", DeviceID: "local-dev-id", DeviceName: "Local GoXLR", Volume: 0.6},
+	}
+	incoming := DefaultConfig()
+	incoming.Audio.Outputs = []AudioOutputDef{
+		{ID: "hp", Name: "Private Phones", DeviceID: "remote-dev-id", DeviceName: "Remote Audio", Volume: 0.9},
+	}
+	restoreMachineSpecificSettings(cur, incoming)
+	if incoming.Audio.Outputs[0].DeviceID != "local-dev-id" || incoming.Audio.Outputs[0].DeviceName != "Local GoXLR" || incoming.Audio.Outputs[0].Volume != 0.9 {
+		t.Fatalf("expected restoreMachineSpecificSettings to preserve local device mapping while keeping incoming name/volume: %+v", incoming.Audio.Outputs[0])
+	}
+}
+
+func TestNormalizeCustomVoiceBlendsCapsAt100(t *testing.T) {
+	many := make([]CustomVoiceBlend, MaxCustomVoiceBlends+15)
+	for i := range many {
+		many[i] = CustomVoiceBlend{
+			Name:    fmt.Sprintf("Blend %03d", i),
+			Family:  "kokoro",
+			VoiceA:  "af_bella",
+			VoiceB:  "am_adam",
+			WeightB: 0.5,
+		}
+	}
+	norm := NormalizeCustomVoiceBlends(many)
+	if len(norm) != MaxCustomVoiceBlends {
+		t.Fatalf("expected %d normalized blends, got %d", MaxCustomVoiceBlends, len(norm))
+	}
+	if norm[0].Name != "Blend 000" || norm[MaxCustomVoiceBlends-1].Name != "Blend 099" {
+		t.Fatalf("unexpected first/last normalized blend: %q / %q", norm[0].Name, norm[MaxCustomVoiceBlends-1].Name)
 	}
 }
 

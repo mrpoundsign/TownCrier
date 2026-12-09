@@ -2,6 +2,8 @@ package eventlog
 
 import (
 	"testing"
+
+	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
 func TestQuerySummaryAddEntryAndClone(t *testing.T) {
@@ -96,5 +98,71 @@ func TestQuerySummaryGiftCurrencyGuard(t *testing.T) {
 	}
 	if s.TotalJewels != 42 {
 		t.Errorf("expected 42 jewels, got %v", s.TotalJewels)
+	}
+}
+
+func TestFilterFromPresetMatchesCurrentUILabels(t *testing.T) {
+	// Every EventType/Outcome label the Live Log preset dialog can store
+	// (internal/ui eventType* / outcomeLabel* consts) must translate to the
+	// same filter the desktop log windows use. Legacy spellings keep working.
+	eventCases := map[string]string{
+		"All Types":      "",
+		"Chat Only":      "chat",
+		"Alerts Only":    "alerts",
+		"Follows":        "follow",
+		"Subscriptions":  "sub",
+		"Cheers / Gifts": "cheer",
+		"Raids / Hosts":  "raid",
+		"Redemptions":    "redemption",
+		"Moderation":     "moderation",
+		// Legacy labels from older app versions.
+		"Chat Messages Only":           "chat",
+		"Stream Alerts & Paid Only":    "alerts",
+		"Subs & Giftsubs":              "sub",
+		"Cheers / Super Chats / Gifts": "cheer",
+		"Raids":                        "raid",
+		"Channel Point Redemptions":    "redemption",
+		"Moderation Actions":           "moderation",
+		"chat":                         "chat",
+		"alerts":                       "alerts",
+	}
+	for label, want := range eventCases {
+		f := FilterFromPreset(config.LiveLogPreset{EventType: label}, 0, nil, 50)
+		if f.KindFilter != want {
+			t.Errorf("EventType %q: expected kindFilter %q, got %q", label, want, f.KindFilter)
+		}
+	}
+
+	outcomeCases := map[string]OutcomeFilterMode{
+		"All Statuses": FilterOutcomeAll,
+		"Spoken Only":  FilterOutcomeSpokenOnly,
+		"Passed Filters (Spoken + Queue-Dropped)":       FilterOutcomePassedFilters,
+		"Dropped in Queue (Stale / Panic / Mod / Skip)": FilterOutcomeDroppedQueue,
+		"Filtered Out (Bot / Read Rules / Blocked)":     FilterOutcomeFilteredOut,
+		"Moderation Actions":                            FilterOutcomeModeration,
+		// Legacy labels from older app versions.
+		"Passed Filters (Spoken + Queued)":           FilterOutcomePassedFilters,
+		"Dropped in Queue (Stale / Panic / Skipped)": FilterOutcomeDroppedQueue,
+		"Filtered Out (Bots / Rules / Thresholds)":   FilterOutcomeFilteredOut,
+		"All Events":  FilterOutcomeAll,
+		"spoken_only": FilterOutcomeSpokenOnly,
+	}
+	for label, want := range outcomeCases {
+		f := FilterFromPreset(config.LiveLogPreset{Outcome: label}, 0, nil, 50)
+		if f.OutcomeMode != want {
+			t.Errorf("Outcome %q: expected mode %q, got %q", label, want, f.OutcomeMode)
+		}
+	}
+
+	// End-to-end: an "Alerts Only" preset must match alerts and reject plain chat.
+	alerts := FilterFromPreset(config.LiveLogPreset{EventType: "Alerts Only"}, 0, nil, 50)
+	if !EntryMatchesFilter(Entry{Kind: "redemption"}, alerts) {
+		t.Error("expected Alerts Only preset to match redemption entries")
+	}
+	if !EntryMatchesFilter(Entry{Kind: "raid"}, alerts) {
+		t.Error("expected Alerts Only preset to match raid entries")
+	}
+	if EntryMatchesFilter(Entry{Kind: "message"}, alerts) {
+		t.Error("expected Alerts Only preset to reject plain chat messages")
 	}
 }

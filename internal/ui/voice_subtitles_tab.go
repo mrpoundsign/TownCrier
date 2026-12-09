@@ -13,7 +13,6 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -59,6 +58,18 @@ var VoiceSubtitleScaleOptions = []string{
 	"125%",
 	"150%",
 	"200%",
+}
+
+// VoiceSubtitleMaxLinesOptions lists selectable per-language visible line limits for the solo /overlay/subtitles card.
+var VoiceSubtitleMaxLinesOptions = []string{
+	"1 line",
+	"2 lines (Default)",
+	"3 lines",
+	"4 lines",
+	"5 lines",
+	"6 lines",
+	"8 lines",
+	"Unlimited",
 }
 
 // VoiceSubtitlePartialModeOptions lists selectable provisional caption display modes.
@@ -170,6 +181,37 @@ func parseSubtitleScaleOption(label string) int {
 		}
 	}
 	return config.DefaultVoiceSubtitleScale
+}
+
+func formatSubtitleMaxLinesOption(lines int) string {
+	if lines < 0 {
+		return "Unlimited"
+	}
+	switch lines {
+	case 1:
+		return "1 line"
+	case 3, 4, 5, 6, 8:
+		return fmt.Sprintf("%d lines", lines)
+	case 0, 2:
+		return "2 lines (Default)"
+	default:
+		if lines > 0 && lines <= 12 {
+			return fmt.Sprintf("%d lines", lines)
+		}
+		return "2 lines (Default)"
+	}
+}
+
+func parseSubtitleMaxLinesOption(label string) int {
+	clean := strings.TrimSpace(label)
+	if strings.EqualFold(clean, "Unlimited") {
+		return -1
+	}
+	var n int
+	if _, err := fmt.Sscanf(clean, "%d", &n); err == nil && n >= 1 && n <= 12 {
+		return n
+	}
+	return config.DefaultVoiceSubtitleMaxLines
 }
 
 func formatSubtitlePartialModeOption(mode string) string {
@@ -542,8 +584,8 @@ func (v *SettingsView) refreshVoiceSubtitleModelStatus() {
 	switch {
 	case ggmlInstalled:
 		v.vsModelStatusLabel.TextStyle = fyne.TextStyle{}
-		v.vsModelStatusLabel.SetText(fmt.Sprintf("✓ %s + Silero VAD installed (Vulkan GPU / iGPU / CPU ready, SHA-256 verified).", spec.DisplayName))
-		v.vsDownloadModelBtn.SetText("✓ GPU Model Installed")
+		v.vsModelStatusLabel.SetText(spec.DisplayName + " + Silero VAD installed (Vulkan GPU / iGPU / CPU ready, SHA-256 verified).")
+		v.vsDownloadModelBtn.SetText("GPU Model Installed")
 		v.vsDownloadModelBtn.Importance = widget.LowImportance
 		v.vsDownloadModelBtn.Disable()
 		if !testing.Testing() {
@@ -563,8 +605,8 @@ func (v *SettingsView) refreshVoiceSubtitleModelStatus() {
 						return
 					}
 					v.vsModelStatusLabel.TextStyle = fyne.TextStyle{Bold: true}
-					v.vsModelStatusLabel.SetText(fmt.Sprintf("🔄 MODEL UPDATE AVAILABLE: A newer SHA-256 verified version of %s is available.\n👉 Click '🔄 Update GPU / iGPU Model (~%d MB)' on the right to update.", checkSpec.DisplayName, checkSpec.ApproxSizeMB))
-					v.vsDownloadModelBtn.SetText(fmt.Sprintf("🔄 Update GPU / iGPU Model (~%d MB)", checkSpec.ApproxSizeMB))
+					v.vsModelStatusLabel.SetText(fmt.Sprintf("MODEL UPDATE AVAILABLE: A newer SHA-256 verified version of %s is available.\nClick 'Update GPU / iGPU Model (~%d MB)' on the right to update.", checkSpec.DisplayName, checkSpec.ApproxSizeMB))
+					v.vsDownloadModelBtn.SetText(fmt.Sprintf("Update GPU / iGPU Model (~%d MB)", checkSpec.ApproxSizeMB))
 					v.vsDownloadModelBtn.Importance = widget.HighImportance
 					v.vsDownloadModelBtn.Enable()
 					v.vsModelStatusLabel.Refresh()
@@ -574,14 +616,14 @@ func (v *SettingsView) refreshVoiceSubtitleModelStatus() {
 		}
 	case legacyInstalled:
 		v.vsModelStatusLabel.TextStyle = fyne.TextStyle{Bold: true}
-		v.vsModelStatusLabel.SetText(fmt.Sprintf("⚠️ GPU / iGPU LOCKED: Only legacy CPU-only weights are installed for %s.\n👉 Click '⬇ Upgrade to GPU / iGPU Model (~%d MB)' on the right to unlock GPU & iGPU selection!", spec.DisplayName, spec.ApproxSizeMB))
-		v.vsDownloadModelBtn.SetText(fmt.Sprintf("⬇ Upgrade to GPU / iGPU Model (~%d MB)", spec.ApproxSizeMB))
+		v.vsModelStatusLabel.SetText(fmt.Sprintf("Warning: GPU / iGPU LOCKED: Only legacy CPU-only weights are installed for %s.\nClick '↓ Upgrade to GPU / iGPU Model (~%d MB)' on the right to unlock GPU & iGPU selection!", spec.DisplayName, spec.ApproxSizeMB))
+		v.vsDownloadModelBtn.SetText(fmt.Sprintf("↓ Upgrade to GPU / iGPU Model (~%d MB)", spec.ApproxSizeMB))
 		v.vsDownloadModelBtn.Importance = widget.HighImportance
 		v.vsDownloadModelBtn.Enable()
 	default:
 		v.vsModelStatusLabel.TextStyle = fyne.TextStyle{Bold: true}
-		v.vsModelStatusLabel.SetText(fmt.Sprintf("⚠️ MODEL NOT INSTALLED: GPU / iGPU selection is locked until %s is downloaded.\n👉 Click '⬇ Download GPU / iGPU Model (~%d MB)' on the right to install!", spec.DisplayName, spec.ApproxSizeMB))
-		v.vsDownloadModelBtn.SetText(fmt.Sprintf("⬇ Download GPU / iGPU Model (~%d MB)", spec.ApproxSizeMB))
+		v.vsModelStatusLabel.SetText(fmt.Sprintf("Warning: MODEL NOT INSTALLED: GPU / iGPU selection is locked until %s is downloaded.\nClick '↓ Download GPU / iGPU Model (~%d MB)' on the right to install!", spec.DisplayName, spec.ApproxSizeMB))
+		v.vsDownloadModelBtn.SetText(fmt.Sprintf("↓ Download GPU / iGPU Model (~%d MB)", spec.ApproxSizeMB))
 		v.vsDownloadModelBtn.Importance = widget.HighImportance
 		v.vsDownloadModelBtn.Enable()
 	}
@@ -636,9 +678,9 @@ func (v *SettingsView) syncComputeDeviceLockState(ggmlInstalled, legacyInstalled
 		return
 	}
 
-	lockedMsg := fmt.Sprintf("🔒 CPU Only — Click '⬇ Download GPU / iGPU Model (~%d MB)' Above to Unlock GPU / iGPU", spec.ApproxSizeMB)
+	lockedMsg := fmt.Sprintf("CPU Only — Click '↓ Download GPU / iGPU Model (~%d MB)' Above to Unlock GPU / iGPU", spec.ApproxSizeMB)
 	if legacyInstalled {
-		lockedMsg = fmt.Sprintf("🔒 CPU Only — Click '⬇ Upgrade to GPU / iGPU Model (~%d MB)' Above to Unlock GPU / iGPU", spec.ApproxSizeMB)
+		lockedMsg = fmt.Sprintf("CPU Only — Click '↓ Upgrade to GPU / iGPU Model (~%d MB)' Above to Unlock GPU / iGPU", spec.ApproxSizeMB)
 	}
 
 	prevInit := v.initializing
@@ -709,6 +751,12 @@ func (v *SettingsView) syncVoiceSubtitlesControlsFromConfig() {
 	if v.vsOverlayScaleSelect != nil {
 		v.vsOverlayScaleSelect.SetSelected(formatSubtitleScaleOption(vs.OverlayScale))
 	}
+	if v.vsOverlayMaxLinesSelect != nil {
+		prevInit := v.initializing
+		v.initializing = true
+		v.vsOverlayMaxLinesSelect.SetSelected(formatSubtitleMaxLinesOption(vs.OverlayMaxLines))
+		v.initializing = prevInit
+	}
 	if v.vsPartialModeSelect != nil {
 		prevInit := v.initializing
 		v.initializing = true
@@ -718,15 +766,17 @@ func (v *SettingsView) syncVoiceSubtitlesControlsFromConfig() {
 	if v.vsOBSMuteSyncCheck != nil {
 		prevInit := v.initializing
 		v.initializing = true
-		v.vsOBSMuteSyncCheck.SetChecked(vs.OBSMuteSyncEnabled)
+		v.vsOBSMuteSyncCheck.SetChecked(cfg.EffectiveOBSMicMuteSyncEnabled())
 		v.initializing = prevInit
 	}
-	if v.vsOBSMuteSourceEntry != nil && v.vsOBSMuteSourceEntry.Text != vs.OBSMuteSyncInput {
+	obsInput := cfg.EffectiveOBSMicMuteSyncInput()
+	if v.vsOBSMuteSourceEntry != nil && v.vsOBSMuteSourceEntry.Text != obsInput {
 		prevInit := v.initializing
 		v.initializing = true
-		v.vsOBSMuteSourceEntry.SetText(vs.OBSMuteSyncInput)
+		v.vsOBSMuteSourceEntry.SetText(obsInput)
 		v.initializing = prevInit
 	}
+	v.refreshMicMuteControls()
 	v.refreshOBSMuteSourceOptions(false)
 	v.refreshOBSMuteSyncStatus()
 	if v.vsRefreshSpokenList != nil {
@@ -775,7 +825,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 			c.VoiceSubtitles.ModelFamily = fam
 		})
 		v.refreshVoiceSubtitleModelStatus()
-		v.setStatus("✓ Offline STT model set to " + stt.ModelLabelForID(fam))
+		v.setStatus("Offline STT model set to " + stt.ModelLabelForID(fam))
 	})
 	v.vsModelSelect.SetSelected(stt.ModelLabelForID(vs.ModelFamily))
 
@@ -808,7 +858,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 					return
 				}
 				if err != nil {
-					v.setStatus("⚠️ STT model download failed: " + err.Error())
+					v.setStatus("Warning: STT model download failed: " + err.Error())
 					if v.window != nil {
 						dialog.ShowError(err, v.window)
 					}
@@ -818,7 +868,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 					v.session.ReloadSTTEngine()
 				}
 				v.SyncSTTStatus(false, false, "")
-				v.setStatus("✓ Downloaded and initialized " + spec.DisplayName + ".")
+				v.setStatus("Downloaded and initialized " + spec.DisplayName + ".")
 			})
 		}()
 	})
@@ -838,7 +888,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 			c.VoiceSubtitles.UseGPU = devVal != stt.ComputeDeviceCPU
 		})
 		v.SyncSTTStatus(false, false, "")
-		v.setStatus("✓ Whisper compute device set to " + selected)
+		v.setStatus("Whisper compute device set to " + selected)
 	})
 
 	v.vsComputeRefreshBtn = widget.NewButtonWithIcon("Refresh", theme.ViewRefreshIcon(), func() {
@@ -849,11 +899,11 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		}
 		if !stt.IsGGMLModelInstalled(v.effectiveSTTModelDir(), fam) {
 			v.refreshVoiceSubtitleModelStatus()
-			v.setStatus("⚠️ Click '⬇ Upgrade / Download GPU Model' right above Compute Device first to unlock GPU & iGPU selection.")
+			v.setStatus("Warning: Click '↓ Upgrade / Download GPU Model' right above Compute Device first to unlock GPU & iGPU selection.")
 			return
 		}
 		v.refreshSTTComputeDeviceList(true)
-		v.setStatus("✓ Refreshed Vulkan GPU / iGPU adapter list.")
+		v.setStatus("Refreshed Vulkan GPU / iGPU adapter list.")
 	})
 	v.refreshSTTComputeDeviceList(false)
 
@@ -866,7 +916,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 			c.VoiceSubtitles.NumThreads = th
 		})
 		v.SyncSTTStatus(false, false, "")
-		v.setStatus("✓ Whisper CPU helper threads set to " + selected)
+		v.setStatus("Whisper CPU helper threads set to " + selected)
 	})
 	v.vsThreadsSelect.SetSelected(formatSTTThreadsOption(vs.NumThreads))
 
@@ -878,12 +928,12 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		v.updateConfig(func(c *config.Config) {
 			c.VoiceSubtitles.MinSilenceMs = ms
 		})
-		v.setStatus(fmt.Sprintf("✓ VAD phrase pause set to %d ms.", ms))
+		v.setStatus(fmt.Sprintf("VAD phrase pause set to %d ms.", ms))
 	})
 	v.vsSilenceSelect.SetSelected(formatSilenceOption(vs.MinSilenceMs))
 
 	v.vdWakeWordEntry = NewScrollPassEntry()
-	v.vdWakeWordEntry.SetPlaceHolder("Optional (comma-separated, e.g. octothorpe, hey octo)")
+	v.vdWakeWordEntry.SetPlaceHolder("Optional (comma-separated, e.g. octothorpe, hey octo, (hey, ok) buddy)")
 	v.vdWakeWordEntry.SetText(cfg.VoiceDetection.WakeWord)
 	applyWakeWord := func(word string) {
 		clean := strings.TrimSpace(word)
@@ -898,9 +948,9 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 			v.initializing = prevInit
 		}
 		if clean == "" {
-			v.setStatus("✓ Voice command wake word cleared (listening directly).")
+			v.setStatus("Voice command wake phrase cleared (listening directly).")
 		} else {
-			v.setStatus(fmt.Sprintf("✓ Voice command wake word set to %q.", clean))
+			v.setStatus(fmt.Sprintf("Voice command wake phrase set to %q.", clean))
 		}
 	}
 	v.vdWakeWordEntry.OnSubmitted = applyWakeWord
@@ -910,6 +960,12 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	vdWakeClearBtn := widget.NewButton("Clear", func() {
 		applyWakeWord("")
 	})
+	v.vdWakeInfoIcon = newHoverIconWithShower(theme.InfoIcon(), fyne.NewSize(16, 16), wakePhraseHoverTip(cfg.VoiceDetection.WakeWord), v.showTooltip, nil)
+	v.vdWakeWordEntry.OnChanged = func(text string) {
+		if v.vdWakeInfoIcon != nil {
+			v.vdWakeInfoIcon.tooltip = wakePhraseHoverTip(text)
+		}
+	}
 
 	v.vdWakeWindowSelect = widget.NewSelect(voiceWakeWindowOptions, func(selected string) {
 		if v.initializing {
@@ -920,7 +976,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 			c.VoiceDetection.WakeWindowSec = sec
 			config.NormalizeVoiceDetectionConfig(&c.VoiceDetection)
 		})
-		v.setStatus(fmt.Sprintf("✓ Wake word armed window set to %ds.", sec))
+		v.setStatus(fmt.Sprintf("Wake phrase armed window set to %ds.", sec))
 	})
 	prevInit := v.initializing
 	v.initializing = true
@@ -936,9 +992,9 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		})
 		v.refreshAudioSourceStrips()
 		if checked {
-			v.setStatus("✓ Wake-word activation beep enabled.")
+			v.setStatus("Wake-phrase activation beep enabled.")
 		} else {
-			v.setStatus("Wake-word activation beep disabled.")
+			v.setStatus("Wake-phrase activation beep disabled.")
 		}
 	})
 	prevInitSound := v.initializing
@@ -975,7 +1031,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 				cur := v.currentConfig().VoiceDetection
 				v.vdResponseVoiceLabel.SetText(formatVoiceResponseSummary(cur.ResponseVoiceID, cur.ResponseSpeed))
 			}
-			v.setStatus("✓ Keyword response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
+			v.setStatus("Keyword response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
 		}, v.setStatus)
 	})
 	vdRespClearBtn := widget.NewButton("Default", func() {
@@ -986,7 +1042,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		if v.vdResponseVoiceLabel != nil {
 			v.vdResponseVoiceLabel.SetText(formatVoiceResponseSummary("", 0))
 		}
-		v.setStatus("✓ Keyword response voice reset to Global Default.")
+		v.setStatus("Keyword response voice reset to Global Default.")
 	})
 
 	v.vdLastHeardLabel = widget.NewLabel("Waiting for speech...")
@@ -1035,7 +1091,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 				if v.vsRefreshSpokenList != nil {
 					v.vsRefreshSpokenList()
 				}
-				v.setStatus("✓ Removed spoken language: " + stt.SpokenLanguageName(langCode))
+				v.setStatus("Removed spoken language: " + stt.SpokenLanguageName(langCode))
 			})
 			if len(cur.SpokenLanguages) <= 1 {
 				rmBtn.Disable()
@@ -1067,7 +1123,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		if v.vsRefreshSpokenList != nil {
 			v.vsRefreshSpokenList()
 		}
-		v.setStatus("✓ Added spoken language: " + stt.SpokenLanguageName(code))
+		v.setStatus("Added spoken language: " + stt.SpokenLanguageName(code))
 	})
 	v.vsAddSpokenBtn.Importance = widget.HighImportance
 	v.vsRefreshSpokenList()
@@ -1083,7 +1139,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		"100% local speech-to-text shared by Subtitles and Bot Voice Commands (Vulkan GPU / iGPU / CPU)",
 		container.NewVBox(
 			NewSubsectionHeader("Microphone Signal & Engine"),
-			makeRow("Shared Microphone:", container.NewBorder(nil, nil, nil, sttChangeMicBtn, container.NewThemeOverride(v.sttMicSourceLbl, &mutedTextTheme{}))),
+			makeRow("Shared Microphone:", container.NewBorder(nil, nil, nil, sttChangeMicBtn, container.NewThemeOverride(v.sttMicSourceLbl, sharedMutedTextTheme))),
 			makeRow("Live Signal & Engine:", container.NewBorder(nil, nil, nil, newStatusIndicatorRow(v.vsSTTStatusDot, v.vsSTTStatusLabel), v.vsMicLevelBar)),
 			NewSubsectionHeader("Offline Whisper Model & Performance"),
 			makeRow("Offline Whisper Model:", v.vsModelSelect),
@@ -1104,13 +1160,13 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	editWakeBeepBtn.Importance = widget.LowImportance
 
 	v.speechWakeCard = NewSectionCard(
-		"Wake Word & Bot Voice Commands",
+		"Wake Phrase & Bot Voice Commands",
 		"Hands-free activation phrase, response voice, and confirmation beep (active even when Subtitles overlay is off)",
 		container.NewVBox(
-			makeRow("Wake Word (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(vdWakeApplyBtn, vdWakeClearBtn), v.vdWakeWordEntry)),
+			makeRow("Wake Phrase (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(v.vdWakeInfoIcon, vdWakeApplyBtn, vdWakeClearBtn), v.vdWakeWordEntry)),
 			makeRow("Wake Armed Window:", v.vdWakeWindowSelect),
 			makeRow("Response Voice:", container.NewBorder(nil, nil, nil, container.NewHBox(vdRespChooseBtn, vdRespClearBtn), v.vdResponseVoiceLabel)),
-			makeRow("Wake Beep:", container.NewBorder(nil, nil, nil, editWakeBeepBtn, container.NewThemeOverride(v.wakeBeepSummaryLbl, &mutedTextTheme{}))),
+			makeRow("Wake Beep:", container.NewBorder(nil, nil, nil, editWakeBeepBtn, container.NewThemeOverride(v.wakeBeepSummaryLbl, sharedMutedTextTheme))),
 		),
 	)
 
@@ -1137,8 +1193,8 @@ func (v *SettingsView) buildSpeechRecognitionTab() fyne.CanvasObject {
 		v.voiceDetectionCard = v.buildVoiceDetectionCard()
 	}
 	v.speechRecPanel = newPagedSectionPanel([]panelSection{
-		{Label: "Whisper Engine", Target: v.voiceDetectionCard},
-		{Label: "Wake Word & Commands", Target: v.speechWakeCard},
+		{Label: "Whisper Engine", Target: container.NewVBox(v.buildRemoteModeBanner("stt"), v.voiceDetectionCard)},
+		{Label: "Wake Phrase & Commands", Target: v.speechWakeCard},
 		{Label: "Languages & Last Heard", Target: v.speechLangCard},
 	})
 	v.syncVoiceSubtitlesPageVisibility()
@@ -1216,7 +1272,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 				if v.vsRefreshTargetList != nil {
 					v.vsRefreshTargetList()
 				}
-				v.setStatus("✓ Removed display language: " + translate.LanguageName(langCode))
+				v.setStatus("Removed display language: " + translate.LanguageName(langCode))
 			})
 			rmBtn.Importance = widget.LowImportance
 			if len(cur.TargetLanguages) <= 1 {
@@ -1274,7 +1330,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		if v.vsRefreshTargetList != nil {
 			v.vsRefreshTargetList()
 		}
-		v.setStatus("✓ Added OBS display language: " + translate.LanguageName(code))
+		v.setStatus("Added OBS display language: " + translate.LanguageName(code))
 	})
 	v.vsAddTargetBtn.Importance = widget.HighImportance
 	v.vsRefreshTargetList()
@@ -1292,6 +1348,11 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	})
 	v.vsOpenVoiceDetectionBtn.Importance = widget.LowImportance
 
+	openMicSyncBtn := widget.NewButtonWithIcon("Mic Mute & OBS Sync →", theme.SettingsIcon(), func() {
+		v.openAudioDevicesTab(0)
+	})
+	openMicSyncBtn.Importance = widget.LowImportance
+
 	targetsCard := NewSectionCard(
 		"OBS Display Languages (Configured Target List)",
 		"Add, remove, and reorder the languages displayed simultaneously on stream",
@@ -1299,6 +1360,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 			makeRow("Select Language:", container.NewBorder(nil, nil, nil, v.vsAddTargetBtn, v.vsTargetAddSelect)),
 			v.vsTargetListBox,
 			container.NewHBox(v.vsOpenTranslationTabBtn, v.vsOpenVoiceDetectionBtn),
+			makeRow("Mic Mute & OBS Sync:", openMicSyncBtn),
 		),
 	)
 
@@ -1371,6 +1433,29 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	})
 	v.vsOverlayScaleSelect.SetSelected(formatSubtitleScaleOption(vs.OverlayScale))
 
+	v.vsOverlayMaxLinesSelect = widget.NewSelect(VoiceSubtitleMaxLinesOptions, func(selected string) {
+		if v.initializing {
+			return
+		}
+		lines := parseSubtitleMaxLinesOption(selected)
+		v.updateConfig(func(c *config.Config) {
+			c.VoiceSubtitles.OverlayMaxLines = lines
+		})
+		if v.overlaySubtitlesEd != nil {
+			v.overlaySubtitlesEd.RefreshFromConfig()
+		}
+		broadcastSubtitleReload()
+		if lines < 0 {
+			v.setStatus("Solo CC overlay line limit set to Unlimited.")
+		} else {
+			v.setStatus(fmt.Sprintf("Solo CC overlay max lines set to %d.", lines))
+		}
+	})
+	prevInitMaxLines := v.initializing
+	v.initializing = true
+	v.vsOverlayMaxLinesSelect.SetSelected(formatSubtitleMaxLinesOption(vs.OverlayMaxLines))
+	v.initializing = prevInitMaxLines
+
 	v.vsPartialModeSelect = widget.NewSelect(VoiceSubtitlePartialModeOptions, func(selected string) {
 		if v.initializing {
 			return
@@ -1386,7 +1471,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		if mode == config.SubtitlePartialModeOff {
 			v.setStatus("Provisional captions off (wait for full phrase).")
 		} else {
-			v.setStatus("✓ Provisional captions: " + selected + ".")
+			v.setStatus("Provisional captions: " + selected + ".")
 		}
 	})
 	prevInitPartial := v.initializing
@@ -1397,7 +1482,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	openOBSOverlaysBtn := widget.NewButton("OBS Overlay URLs & Style →", func() {
 		if v.subTabs != nil && v.obsTabItem != nil {
 			v.SyncPlatformTabVisibility()
-			v.selectOBSSection("Subtitles & Plugins")
+			v.selectOBSSection("Core Overlays")
 		}
 	})
 	openOBSOverlaysBtn.Importance = widget.LowImportance
@@ -1406,7 +1491,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		if v.session != nil {
 			v.session.ClearVoiceSubtitles()
 		}
-		v.setStatus("✓ Cleared active OBS voice subtitle.")
+		v.setStatus("Cleared active OBS voice subtitle.")
 	})
 	v.vsClearSubtitleBtn.Importance = widget.LowImportance
 
@@ -1425,7 +1510,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 			phrase = "Hello everyone, welcome back to the stream!"
 		}
 		v.vsTestSubtitleBtn.Disable()
-		v.vsLivePreviewLabel.SetText("⏳ Translating across configured target languages...")
+		v.vsLivePreviewLabel.SetText("Translating across configured target languages...")
 
 		go func(input string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -1462,12 +1547,12 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 				v.vsTestSubtitleBtn.Enable()
 				if len(ev.Lines) > 0 {
 					v.SyncVoiceSubtitlePreview(ev)
-					v.setStatus("✓ Sent multi-language test subtitle to preview & OBS overlay.")
+					v.setStatus("Sent multi-language test subtitle to preview & OBS overlay.")
 					return
 				}
 				if err != nil {
-					v.vsLivePreviewLabel.SetText("⚠️ Subtitle test error: " + err.Error())
-					v.setStatus("⚠️ Subtitle test failed: " + err.Error())
+					v.vsLivePreviewLabel.SetText("Warning: Subtitle test error: " + err.Error())
+					v.setStatus("Warning: Subtitle test failed: " + err.Error())
 				}
 			})
 		}(phrase)
@@ -1481,7 +1566,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		NewFormRow(84, "Auto-Fade:", v.vsOverlayFadeSelect),
 		newPaddingBox(20, 0, 0, 0, NewFormRow(54, "Scale:", v.vsOverlayScaleSelect)),
 		NewFormRow(84, "Provisional:", v.vsPartialModeSelect),
-		layout.NewSpacer(),
+		newPaddingBox(20, 0, 0, 0, NewFormRow(54, "Lines:", v.vsOverlayMaxLinesSelect)),
 	)
 
 	stageBg := canvas.NewRectangle(colorInputWell)
@@ -1506,12 +1591,29 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 	)
 	overlayCard.SetHeaderRight(openOBSOverlaysBtn)
 
-	// --- Card 4: OBS Mic Mute Sync ---
+	v.vsDisplayPage = container.NewVBox(targetsCard, overlayCard)
+	if v.voiceDetectionCard == nil {
+		v.voiceDetectionCard = v.buildVoiceDetectionCard()
+	}
+	v.syncVoiceSubtitlesPageVisibility()
+
+	v.voiceSubtitlesPanel = newPagedSectionPanel([]panelSection{
+		{Label: "Display & Preview", Target: v.vsDisplayPage},
+	})
+	return v.voiceSubtitlesPanel.Root()
+}
+
+func (v *SettingsView) buildOBSMicMuteCard() *SectionCard {
+	cfg := v.currentConfig()
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+
 	applyOBSMuteSource := func(raw string) {
 		clean := strings.TrimSpace(raw)
 		v.updateConfig(func(c *config.Config) {
-			c.VoiceSubtitles.OBSMuteSyncInput = clean
-			config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
+			c.Audio.OBSMicMuteSyncInput = clean
+			c.VoiceSubtitles.OBSMuteSyncInput = ""
 		})
 		if v.vsOBSMuteSourceEntry != nil && v.vsOBSMuteSourceEntry.Text != clean {
 			prevInit := v.initializing
@@ -1523,11 +1625,11 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		if clean == "" {
 			v.setStatus("OBS mute sync source cleared.")
 		} else {
-			v.setStatus(fmt.Sprintf("✓ OBS mute sync source set to %q.", clean))
+			v.setStatus(fmt.Sprintf("OBS mute sync source set to %q.", clean))
 		}
 	}
 
-	v.vsOBSMuteSyncCheck = widget.NewCheck("Pause subtitles when OBS audio source is muted", func(checked bool) {
+	v.vsOBSMuteSyncCheck = widget.NewCheck("Mute TownCrier microphone when OBS audio source is muted", func(checked bool) {
 		if v.initializing {
 			return
 		}
@@ -1536,30 +1638,32 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 			srcText = strings.TrimSpace(v.vsOBSMuteSourceEntry.Text)
 		}
 		v.updateConfig(func(c *config.Config) {
-			c.VoiceSubtitles.OBSMuteSyncEnabled = checked
+			c.Audio.OBSMicMuteSyncEnabled = checked
 			if srcText != "" {
-				c.VoiceSubtitles.OBSMuteSyncInput = srcText
+				c.Audio.OBSMicMuteSyncInput = srcText
 			}
-			config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
+			c.VoiceSubtitles.OBSMuteSyncEnabled = false
+			c.VoiceSubtitles.OBSMuteSyncInput = ""
 		})
+		v.refreshMicMuteControls()
 		v.refreshOBSMuteSyncStatus()
 		v.SyncSTTStatus(false, false, "")
 		if checked {
-			v.setStatus("✓ OBS Mic Mute Sync enabled (CC pauses while OBS source is muted).")
+			v.setStatus("OBS Mic Mute Sync enabled (TownCrier mic mutes while OBS source is muted).")
 		} else {
 			v.setStatus("OBS Mic Mute Sync disabled.")
 		}
 	})
 	prevInitOBSSync := v.initializing
 	v.initializing = true
-	v.vsOBSMuteSyncCheck.SetChecked(vs.OBSMuteSyncEnabled)
+	v.vsOBSMuteSyncCheck.SetChecked(cfg.EffectiveOBSMicMuteSyncEnabled())
 	v.initializing = prevInitOBSSync
 
 	v.vsOBSMuteSourceEntry = widget.NewSelectEntry(nil)
 	v.vsOBSMuteSourceEntry.SetPlaceHolder("e.g. Mic/Aux (OBS Audio Input name)")
 	prevInitSrc := v.initializing
 	v.initializing = true
-	v.vsOBSMuteSourceEntry.SetText(vs.OBSMuteSyncInput)
+	v.vsOBSMuteSourceEntry.SetText(cfg.EffectiveOBSMicMuteSyncInput())
 	v.initializing = prevInitSrc
 	v.vsOBSMuteSourceEntry.OnSubmitted = applyOBSMuteSource
 	v.vsOBSMuteSourceEntry.OnChanged = func(val string) {
@@ -1589,14 +1693,14 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 		v.showOBSConnectionDialog()
 	})
 
-	obsSyncDesc := widget.NewLabel("Automatically pause live captions when you mute your mic in OBS. Bot Voice Commands keep listening so voice commands still work; if OBS disconnects, captions stay active.")
+	obsSyncDesc := widget.NewLabel("Automatically suppresses Mic Gate, Plugin Ducking (e.g. CrowdDJ), and Live Subtitles when the selected OBS source is muted, while still allowing Bot Voice Commands (keyword interaction). You can still manually unmute/mute TownCrier above for testing while keeping OBS muted.")
 	obsSyncDesc.Wrapping = fyne.TextWrapWord
 
 	obsMuteCard := NewSectionCard(
-		"OBS Mic Mute Sync (CC Only)",
-		"Mirror an OBS Studio audio input's mute state to pause/resume live captions automatically",
+		"OBS Mic Mute Sync",
+		"Mirror an OBS Studio audio input's mute state to suppress ducking and Live Subtitles while keeping keyword commands active",
 		container.NewVBox(
-			container.NewThemeOverride(obsSyncDesc, &mutedTextTheme{}),
+			container.NewThemeOverride(obsSyncDesc, sharedMutedTextTheme),
 			v.vsOBSMuteSyncCheck,
 			NewFormRow(130, "OBS Audio Source:", container.NewBorder(nil, nil, nil, container.NewHBox(v.vsOBSMuteApplyBtn, v.vsOBSMuteRefreshBtn), v.vsOBSMuteSourceEntry)),
 			NewFormRow(130, "OBS Sync Status:", container.NewBorder(nil, nil, nil, v.vsOBSConfigBtn, v.vsOBSMuteStatusLabel)),
@@ -1605,19 +1709,7 @@ func (v *SettingsView) buildVoiceSubtitlesTab() fyne.CanvasObject {
 
 	v.refreshOBSMuteSourceOptions(false)
 	v.refreshOBSMuteSyncStatus()
-
-	v.vsDisplayPage = container.NewVBox(targetsCard, overlayCard)
-	v.vsOBSMuteCard = obsMuteCard
-	if v.voiceDetectionCard == nil {
-		v.voiceDetectionCard = v.buildVoiceDetectionCard()
-	}
-	v.syncVoiceSubtitlesPageVisibility()
-
-	v.voiceSubtitlesPanel = newPagedSectionPanel([]panelSection{
-		{Label: "Display & Preview", Target: v.vsDisplayPage},
-		{Label: "OBS Mute Sync", Target: v.vsOBSMuteCard},
-	})
-	return v.voiceSubtitlesPanel.Root()
+	return obsMuteCard
 }
 
 func (v *SettingsView) syncVoiceSubtitlesPageVisibility() {
@@ -1626,13 +1718,6 @@ func (v *SettingsView) syncVoiceSubtitlesPageVisibility() {
 			v.vsDisplayPage.Show()
 		} else {
 			v.vsDisplayPage.Hide()
-		}
-	}
-	if v.vsOBSMuteCard != nil {
-		if v.voiceSubtitlesEnabled {
-			v.vsOBSMuteCard.Show()
-		} else {
-			v.vsOBSMuteCard.Hide()
 		}
 	}
 	for _, card := range []*SectionCard{v.voiceDetectionCard, v.speechWakeCard, v.speechLangCard} {
@@ -1707,7 +1792,7 @@ func (v *SettingsView) refreshOBSMuteSourceOptions(forceRefresh bool) {
 		inputs, err := client.ListInputs(ctx, true)
 		fyne.Do(func() {
 			if err != nil {
-				v.setStatus("⚠️ Failed to list OBS inputs: " + err.Error())
+				v.setStatus("Warning: Failed to list OBS inputs: " + err.Error())
 				return
 			}
 			if v.vsOBSMuteSourceEntry != nil {
@@ -1717,7 +1802,7 @@ func (v *SettingsView) refreshOBSMuteSourceOptions(forceRefresh bool) {
 				v.mu.Unlock()
 				v.vsOBSMuteSourceEntry.SetOptions(opts)
 			}
-			v.setStatus(fmt.Sprintf("✓ Loaded %d OBS input(s).", len(inputs)))
+			v.setStatus(fmt.Sprintf("Loaded %d OBS input(s).", len(inputs)))
 		})
 	}()
 }
@@ -1730,20 +1815,24 @@ func (v *SettingsView) refreshOBSMuteSyncStatus() {
 	if cfg == nil {
 		return
 	}
-	vs := cfg.VoiceSubtitles
-	config.NormalizeVoiceSubtitlesConfig(&vs)
+	enabled := cfg.EffectiveOBSMicMuteSyncEnabled()
+	input := cfg.EffectiveOBSMicMuteSyncInput()
 
 	switch {
-	case !vs.OBSMuteSyncEnabled:
-		v.vsOBSMuteStatusLabel.SetText("⚪ Disabled — captions stay active regardless of OBS mute.")
-	case vs.OBSMuteSyncInput == "":
-		v.vsOBSMuteStatusLabel.SetText("⚠️ Enabled — enter or select an OBS Audio Source above.")
+	case !enabled:
+		v.vsOBSMuteStatusLabel.SetText("Disabled — TownCrier microphone follows manual mute only.")
+	case input == "":
+		v.vsOBSMuteStatusLabel.SetText("Warning: Enabled — enter or select an OBS Audio Source above.")
 	case v.session == nil || v.session.OBSClient() == nil || !v.session.OBSClient().IsConnected():
-		v.vsOBSMuteStatusLabel.SetText("⚪ OBS disconnected — defaulting to open mic (captions active).")
-	case v.session.IsOBSSubtitlesMuted():
-		v.vsOBSMuteStatusLabel.SetText(fmt.Sprintf("🔇 Subtitles paused — OBS %q is muted", vs.OBSMuteSyncInput))
+		v.vsOBSMuteStatusLabel.SetText("OBS disconnected — defaulting to open mic (unless manually muted).")
+	case v.session.IsMicMuted() && v.session.IsOBSMicMuted():
+		v.vsOBSMuteStatusLabel.SetText(fmt.Sprintf("TownCrier mic muted — following OBS %q", input))
+	case !v.session.IsMicMuted() && v.session.IsOBSMicMuted():
+		v.vsOBSMuteStatusLabel.SetText(fmt.Sprintf("Manual unmute override active (OBS %q is muted)", input))
+	case v.session.IsMicMuted() && !v.session.IsOBSMicMuted():
+		v.vsOBSMuteStatusLabel.SetText(fmt.Sprintf("Manual mute active (OBS %q is unmuted)", input))
 	default:
-		v.vsOBSMuteStatusLabel.SetText(fmt.Sprintf("🟢 Following OBS %q (unmuted)", vs.OBSMuteSyncInput))
+		v.vsOBSMuteStatusLabel.SetText(fmt.Sprintf("Following OBS %q (unmuted)", input))
 	}
 }
 
@@ -1786,17 +1875,17 @@ func (v *SettingsView) showOBSConnectionDialog() {
 		}
 	}
 
-	statusLbl := widget.NewLabel("⚪ OBS Disconnected")
+	statusLbl := widget.NewLabel("OBS Disconnected")
 	statusLbl.Wrapping = fyne.TextWrapWord
 	if v.session != nil && v.session.OBSClient() != nil {
 		st := v.session.OBSClient().Status()
 		switch st.State {
 		case obs.StateConnected:
-			statusLbl.SetText(fmt.Sprintf("🟢 OBS Connected (%s)", st.Address))
+			statusLbl.SetText(fmt.Sprintf("OBS Connected (%s)", st.Address))
 		case obs.StateConnecting:
-			statusLbl.SetText(fmt.Sprintf("🟡 OBS Connecting (%s)...", st.Address))
+			statusLbl.SetText(fmt.Sprintf("OBS Connecting (%s)...", st.Address))
 		case obs.StateError:
-			statusLbl.SetText("🔴 OBS Error: " + st.LastError)
+			statusLbl.SetText("OBS Error: " + st.LastError)
 		}
 	}
 
@@ -1857,7 +1946,7 @@ func (v *SettingsView) showOBSConnectionDialog() {
 						if err != nil {
 							v.setStatus("OBS connection failed: " + err.Error())
 						} else {
-							v.setStatus("✓ Connected to OBS WebSocket.")
+							v.setStatus("Connected to OBS WebSocket.")
 						}
 						v.refreshOBSMuteSourceOptions(false)
 						v.refreshOBSMuteSyncStatus()

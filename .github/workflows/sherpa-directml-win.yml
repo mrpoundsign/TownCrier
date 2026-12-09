@@ -1,0 +1,120 @@
+name: Build Windows DirectML Runtime (sherpa-onnx)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish sherpa-onnx-v1.13.8-win-x64-directml.zip to release tag sherpa-directml-v1.13.8
+        required: false
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      publish_release:
+        description: Publish sherpa-onnx-v1.13.8-win-x64-directml.zip to release tag sherpa-directml-v1.13.8
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      artifact_name:
+        description: Name of the uploaded DirectML DLL artifact
+        value: ${{ jobs.build-directml.outputs.artifact_name }}
+
+permissions:
+  contents: write
+
+jobs:
+  build-directml:
+    name: Build sherpa-onnx v1.13.8 Windows x64 DirectML DLLs
+    runs-on: windows-latest
+    outputs:
+      artifact_name: sherpa-directml-win-x64
+    steps:
+      - name: Checkout sherpa-onnx v1.13.8
+        uses: actions/checkout@v4
+        with:
+          repository: k2-fsa/sherpa-onnx
+          ref: v1.13.8
+          path: sherpa-onnx
+
+      - name: Configure sherpa-onnx with DirectML (MSVC x64)
+        shell: pwsh
+        run: |
+          cmake -S sherpa-onnx -B build `
+            -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INSTALL_PREFIX="$PWD/install" `
+            -DBUILD_SHARED_LIBS=ON `
+            -DSHERPA_ONNX_ENABLE_DIRECTML=ON `
+            -DSHERPA_ONNX_ENABLE_TTS=ON `
+            -DSHERPA_ONNX_ENABLE_C_API=ON `
+            -DSHERPA_ONNX_ENABLE_BINARY=OFF `
+            -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF `
+            -DSHERPA_ONNX_ENABLE_WEBSOCKET=OFF `
+            -DSHERPA_ONNX_ENABLE_PYTHON=OFF `
+            -DSHERPA_ONNX_ENABLE_TESTS=OFF `
+            -DSHERPA_ONNX_ENABLE_CHECK=OFF
+
+      - name: Build & Install DirectML Shared Libraries
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target install -- -m
+
+      - name: Verify DirectML Exports & Package Archive
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD "dist-directml"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          foreach ($name in @("sherpa-onnx-c-api.dll", "sherpa-onnx-cxx-api.dll", "onnxruntime.dll", "DirectML.dll")) {
+            $found = Get-ChildItem -Path (Join-Path $PWD "install") -Recurse -Filter $name | Select-Object -First 1
+            if (-not $found) {
+              $found = Get-ChildItem -Path (Join-Path $PWD "build") -Recurse -Filter $name | Select-Object -First 1
+            }
+            if (-not $found) {
+              throw "Required DirectML DLL missing: $name"
+            }
+            Copy-Item -Force $found.FullName (Join-Path $stage $name)
+          }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "dumpbin.exe" | Where-Object { $_.FullName -like "*\Hostx64\x64\*" } | Select-Object -First 1
+          if ($dumpbin) {
+            $exports = & $dumpbin.FullName /EXPORTS (Join-Path $stage "onnxruntime.dll") | Out-String
+            if ($exports -notmatch "OrtSessionOptionsAppendExecutionProvider_DML") {
+              throw "onnxruntime.dll does not export OrtSessionOptionsAppendExecutionProvider_DML"
+            }
+            Write-Host "Verified OrtSessionOptionsAppendExecutionProvider_DML export in onnxruntime.dll"
+          }
+
+          $sums = @()
+          foreach ($f in (Get-ChildItem $stage -Filter "*.dll" | Sort-Object Name)) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sums += "$h  $($f.Name)"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path $stage "SHA256SUMS.txt"), $sums, [System.Text.UTF8Encoding]::new($false))
+
+          Compress-Archive -Path "$stage\*" -DestinationPath "sherpa-onnx-v1.13.8-win-x64-directml.zip" -Force
+          Get-ChildItem $stage
+
+      - name: Upload DirectML Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sherpa-directml-win-x64
+          path: |
+            dist-directml/*.dll
+            dist-directml/SHA256SUMS.txt
+            sherpa-onnx-v1.13.8-win-x64-directml.zip
+
+      - name: Publish DirectML Runtime Release Asset
+        if: ${{ inputs.publish_release }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="sherpa-directml-v1.13.8"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "sherpa-onnx v1.13.8 Windows x64 DirectML DLLs" --notes "Automated Windows x64 DirectML runtime DLLs (onnxruntime + DirectML + sherpa-onnx v1.13.8) built on windows-latest." --prerelease
+          fi
+          gh release upload "$TAG" sherpa-onnx-v1.13.8-win-x64-directml.zip --clobber

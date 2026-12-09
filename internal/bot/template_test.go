@@ -2,6 +2,7 @@ package bot
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -141,4 +142,44 @@ func TestInterpolateChannelInfoTokens(t *testing.T) {
 		"targetUser:streamTitle",
 		"targetUser:category",
 	}, lookupCalls)
+}
+
+func TestInterpolateTildeGlobalsDateTimeAndCurrentScene(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	require.NoError(t, st.SetGlobalVar("deaths", "int", "7", false))
+	require.NoError(t, st.SetGlobalVar("streak", "string", "boss~raw~%user%", true))
+	require.NoError(t, st.SetGlobalVar("vips", "list", `["Alice","Bob"]`, false))
+
+	fixed := time.Date(2026, 4, 24, 15, 4, 5, 0, time.FixedZone("UTC-7", -7*3600))
+	tc := TemplateContext{
+		Args: map[string]string{
+			"user":     "alice",
+			"rawInput": "~deaths~ should stay literal",
+		},
+		Store:   st,
+		NowFunc: func() time.Time { return fixed },
+		LookupOBS: func(key string) (string, bool) {
+			switch key {
+			case "scene":
+				return "Gameplay", true
+			case "previous_scene":
+				return "Starting", true
+			default:
+				return "", false
+			}
+		},
+	}
+
+	got := Interpolate(
+		"d=~deaths~ s=~streak~ vip0=~vips[0]~ lit=~unknown~ sp=~not a global~ | %rawInput% | dt=%date% fmt=%date:yyyy-MM-dd% t=%time% tf=%time:HH:mm:ss% lt=%longtime% ut=%unixtime% fdt=%filedatetime% ud=%utcdate% udf=%utcdate:yyyy-MM-dd% utm=%utctime% utf=%utctime:HH:mm% | sc=%currentScene% prev=%previousScene%",
+		tc,
+	)
+	want := "d=7 s=boss~raw~%user% vip0=Alice lit=~unknown~ sp=~not a global~ | ~deaths~ should stay literal | dt=2026/04/24 fmt=2026-04-24 t=15:04 tf=15:04:05 lt=15:04:05 ut=1777068245 fdt=2026-04-24_15-04-05 ud=2026/04/24 udf=2026-04-24 utm=22:04 utf=22:04 | sc=Gameplay prev=Starting"
+	require.Equal(t, want, got)
+
+	// Unpaired '%' or '~' must not abort scanning subsequent tokens.
+	require.Equal(t, "50% 7 and ~alice", Interpolate("50% ~deaths~ and ~%user%", tc))
 }

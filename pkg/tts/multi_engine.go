@@ -30,6 +30,27 @@ func NewMultiEngine(
 	maxClauseWords int,
 	idleUnloadMinutes int,
 ) (*MultiEngine, error) {
+	return NewMultiEngineWithComputeMode(
+		baseKokoroDir,
+		enabledModels,
+		numThreads,
+		NormalizeComputeMode("", useGPU),
+		maxClauseWords,
+		idleUnloadMinutes,
+	)
+}
+
+// NewMultiEngineWithComputeMode loads all enabled and installed model families using
+// an explicit local Kokoro compute mode ("gpu", "cpu_fast", or "cpu_low_ram").
+func NewMultiEngineWithComputeMode(
+	baseKokoroDir string,
+	enabledModels []string,
+	numThreads int,
+	computeMode string,
+	maxClauseWords int,
+	idleUnloadMinutes int,
+) (*MultiEngine, error) {
+	normMode := NormalizeComputeMode(computeMode, false)
 	if len(enabledModels) == 0 {
 		enabledModels = []string{ModelKokoro}
 	}
@@ -65,7 +86,7 @@ func NewMultiEngine(
 			}
 		}
 		dir := ModelFamilyDir(baseKokoroDir, fam)
-		eng, err := NewFamilySherpaEngine(fam, dir, numThreads, useGPU)
+		eng, err := NewFamilySherpaEngineWithComputeMode(fam, dir, numThreads, normMode)
 		if err != nil {
 			log.Printf("[TTS] Could not load model family %q from %s: %v", fam, dir, err)
 			if firstErr == nil {
@@ -86,7 +107,7 @@ func NewMultiEngine(
 
 	// Fallback: if none of the requested families could be loaded, try loading Kokoro from baseKokoroDir
 	if len(m.engines) == 0 {
-		eng, err := NewFamilySherpaEngine(ModelKokoro, baseKokoroDir, numThreads, useGPU)
+		eng, err := NewFamilySherpaEngineWithComputeMode(ModelKokoro, baseKokoroDir, numThreads, normMode)
 		if err != nil {
 			if firstErr != nil {
 				return nil, firstErr
@@ -112,6 +133,31 @@ func (m *MultiEngine) LoadedFamilies() []string {
 	out := make([]string, len(m.order))
 	copy(out, m.order)
 	return out
+}
+
+var runtimeGPUProviderOverride func() string
+
+// DetectRuntimeGPUProvider reports the best GPU execution provider supported by the loaded
+// ONNX Runtime native libraries on this host ("cuda", "directml", "coreml", or "cpu").
+func DetectRuntimeGPUProvider() string {
+	if runtimeGPUProviderOverride != nil {
+		return runtimeGPUProviderOverride()
+	}
+	return detectOSGPUProvider()
+}
+
+// FamilyProvider returns the active execution provider for a specific loaded model family.
+func (m *MultiEngine) FamilyProvider(family string) string {
+	fam := strings.ToLower(strings.TrimSpace(family))
+	if fam == ModelKokoroIntl {
+		fam = ModelKokoro
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if eng, ok := m.engines[fam]; ok && eng != nil {
+		return eng.Provider()
+	}
+	return ""
 }
 
 // Provider returns a summary of active execution providers across loaded engines.
@@ -226,11 +272,29 @@ func (m *MultiEngine) Voices() []string {
 	return all
 }
 
-// SyncCustomBlends updates the global blend registry and reloads any loaded blend-capable
-// family engines whose effective blend list changed.
+// SyncCustomBlends updates the global custom blend registry and reloads any loaded blend-capable
+// family engines whose effective blend list (custom + auto) changed.
 func (m *MultiEngine) SyncCustomBlends(blends []config.CustomVoiceBlend) error {
 	SetCustomVoiceBlends(blends)
+	return m.reloadEngineBlends()
+}
 
+// SyncAutoBlends updates the global auto-blend registry and reloads any loaded blend-capable
+// family engines whose effective blend list (custom + auto) changed.
+func (m *MultiEngine) SyncAutoBlends(autoBlends []config.CustomVoiceBlend) error {
+	SetAutoVoiceBlends(autoBlends)
+	return m.reloadEngineBlends()
+}
+
+// SyncAllBlends updates both custom and auto-blend registries and reloads any loaded blend-capable
+// family engines whose effective blend list changed.
+func (m *MultiEngine) SyncAllBlends(customBlends, autoBlends []config.CustomVoiceBlend) error {
+	SetCustomVoiceBlends(customBlends)
+	SetAutoVoiceBlends(autoBlends)
+	return m.reloadEngineBlends()
+}
+
+func (m *MultiEngine) reloadEngineBlends() error {
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
@@ -254,7 +318,7 @@ func (m *MultiEngine) SyncCustomBlends(blends []config.CustomVoiceBlend) error {
 	}
 	m.mu.RUnlock()
 
-	norm := CustomVoiceBlends()
+	norm := AllEngineBlends()
 	for _, eng := range targets {
 		if err := eng.ReloadWithBlends(norm, nil); err != nil {
 			return err
@@ -291,7 +355,7 @@ func (m *MultiEngine) SynthesizeBlendPreview(blend config.CustomVoiceBlend, text
 		return nil, 0, fmt.Errorf("%s model pack is not currently enabled", name)
 	}
 
-	if err := eng.ReloadWithBlends(CustomVoiceBlends(), &pb); err != nil {
+	if err := eng.ReloadWithBlends(AllEngineBlends(), &pb); err != nil {
 		return nil, 0, err
 	}
 	return eng.Synthesize(text, pb.ID, speed)

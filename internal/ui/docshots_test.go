@@ -14,8 +14,11 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
@@ -1413,6 +1416,93 @@ func TestGenerateDocShots(t *testing.T) {
 							ov.Hide()
 							fix.mw.Window.Canvas().Overlays().Remove(ov)
 						}
+
+						sampleRunRes := &bot.ActionRunResult{
+							ActionID:   addAct.ID,
+							ActionName: addAct.Name,
+							Status:     "completed",
+							StartedAt:  docShotsRefTime,
+							Duration:   18 * time.Millisecond,
+							InputArgs: map[string]string{
+								"platform":    "twitch",
+								"user":        "Mod_Alex",
+								"displayName": "Mod_Alex",
+								"arg0":        "@SorenDev",
+								"targetUser":  "SorenDev",
+								"rawInput":    "@SorenDev",
+							},
+							Steps: []bot.StepTrace{
+								{
+									Index:    1,
+									Depth:    0,
+									Kind:     "platform_action",
+									Summary:  "Platform Action (Lookup User)",
+									Detail:   `[twitch] "SorenDev" → exists=true (SorenDev)`,
+									Status:   bot.StepStatusOK,
+									Duration: 11 * time.Millisecond,
+								},
+								{
+									Index:    2,
+									Depth:    0,
+									Kind:     "if_else",
+									Summary:  "If / Else Condition",
+									Detail:   `"true" eq "false" → false (Else: 0 step(s))`,
+									Status:   bot.StepStatusOK,
+									Duration: 200 * time.Microsecond,
+								},
+								{
+									Index:    3,
+									Depth:    0,
+									Kind:     "set_var",
+									Summary:  "Set Variable",
+									Detail:   `global.vip_streamers (list_add_unique "sorendev") → ["PixelKnight","MiraK","sorendev"]`,
+									Status:   bot.StepStatusOK,
+									Duration: 2 * time.Millisecond,
+								},
+								{
+									Index:    4,
+									Depth:    0,
+									Kind:     "send_chat",
+									Summary:  "Send Chat",
+									Detail:   `[twitch] "Added @SorenDev to VIP shoutouts!"`,
+									Status:   bot.StepStatusOK,
+									Duration: 4 * time.Millisecond,
+								},
+							},
+							VarChanges: []bot.VarChange{
+								{
+									Scope:  "global",
+									Key:    "vip_streamers",
+									Kind:   "list",
+									Before: `["PixelKnight","MiraK"]`,
+									After:  `["PixelKnight","MiraK","sorendev"]`,
+								},
+							},
+						}
+						if resDlg := showStaticActionTestResultsDialog(fix.mw.Window, sampleRunRes); resDlg != nil {
+							shot("bot-test-results.png")
+							resDlg.Hide()
+						}
+						for _, ov := range fix.mw.Window.Canvas().Overlays().List() {
+							ov.Hide()
+							fix.mw.Window.Canvas().Overlays().Remove(ov)
+						}
+					}
+				}
+				if idx == 3 && fix.mw.botTab != nil {
+					vipKey := varCardKey("global", "vip_streamers")
+					fix.mw.botTab.setVarExpanded(vipKey, true)
+					fix.mw.botTab.refreshQueuesAndVars(fix.session.Config().Bot)
+					if fix.mw.botTab.queuesVarsPanel != nil && fix.mw.botTab.queuesVarsPanel.Scroll() != nil {
+						fix.mw.botTab.queuesVarsPanel.Scroll().Offset = fyne.NewPos(0, 380)
+						fix.mw.botTab.queuesVarsPanel.Scroll().Refresh()
+					}
+					shot("bot-var-edit.png")
+					fix.mw.botTab.setVarExpanded(vipKey, false)
+					fix.mw.botTab.refreshQueuesAndVars(fix.session.Config().Bot)
+					if fix.mw.botTab.queuesVarsPanel != nil && fix.mw.botTab.queuesVarsPanel.Scroll() != nil {
+						fix.mw.botTab.queuesVarsPanel.Scroll().Offset = fyne.NewPos(0, 0)
+						fix.mw.botTab.queuesVarsPanel.Scroll().Refresh()
 					}
 				}
 			}
@@ -1515,4 +1605,35 @@ func TestGenerateDocShots(t *testing.T) {
 	}
 	selectSettingsItem(st.pluginsTabItem, nil, -1)
 	shot("settings-plugins.png")
+}
+
+func showStaticActionTestResultsDialog(win fyne.Window, res *bot.ActionRunResult) dialog.Dialog {
+	if win == nil || res == nil {
+		return nil
+	}
+	contentBox := container.NewVBox(buildActionTestResultWidgets(res, nil)...)
+	runAgainBtn := widget.NewButtonWithIcon("Run Again", theme.MediaPlayIcon(), func() {})
+	footerLeft := container.NewHBox(container.NewThemeOverride(runAgainBtn, sharedSkyButtonTheme))
+
+	var dlg dialog.Dialog
+	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), func() {
+		if dlg != nil {
+			dlg.Hide()
+		}
+	})
+	closeBtn.Importance = widget.MediumImportance
+
+	scroll := container.NewVScroll(contentBox)
+	footerSep := canvas.NewRectangle(colorCardHeaderSep)
+	footerSep.SetMinSize(fyne.NewSize(1, 1))
+	footer := container.NewVBox(
+		newPaddingBox(0, 6, 0, 4, footerSep),
+		container.NewBorder(nil, nil, footerLeft, closeBtn),
+	)
+	body := newPaddingBox(10, 8, 10, 8, container.NewBorder(nil, footer, nil, nil, scroll))
+
+	dlg = dialog.NewCustomWithoutButtons("Test Run Results — "+res.ActionName, body, win)
+	dlg.Resize(fyne.NewSize(760, 560))
+	dlg.Show()
+	return dlg
 }

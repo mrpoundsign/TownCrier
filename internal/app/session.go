@@ -1,11 +1,16 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"maps"
+	"math"
+	"math/rand/v2"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -19,6 +24,7 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
+	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
@@ -33,13 +39,17 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/platform/youtube"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/queue"
+	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
-const translationAPIKeySecretKey = "translation_api_key"
+const (
+	translationAPIKeySecretKey = "translation_api_key"
+	remoteAuthTokenSecretKey   = "remote_auth_token"
+)
 
 var (
 	ErrAlreadyStarted = errors.New("session already started")
@@ -75,6 +85,7 @@ type Session struct {
 	onYouTubeStatus   func(status string, detail string)
 	tiktokConnector   *tiktok.Connector
 	onTikTokStatus    func(status string, detail string)
+	tiktokLikes       *tiktokLikeTracker
 	kickConnector     *kick.Connector
 	kickOAuth         *kick.OAuthManager
 	onKickStatus      func(status string, detail string)
@@ -84,8 +95,15 @@ type Session struct {
 	wsServer          *ws.Server
 	pluginMgr         *pluginhost.Manager
 	botEngine         *bot.Engine
+	sbServer          *streamerbot.WSServer
+	sbBridge          *streamerbot.WSBridge
+	sbInstanceID      string
+	sbBridgeStatusMu  sync.Mutex
+	onSBBridgeStatus  func(streamerbot.BridgeStatus)
+	lastSBBridgeKey   string
 	onOBSStatus       func(st obs.ClientStatus)
 	extraOBSStatus    []func(st obs.ClientStatus)
+	obsConnected      atomic.Bool
 
 	idleProvider    func() time.Duration
 	userIdle        bool
@@ -98,17 +116,26 @@ type Session struct {
 	micMonitor      *audio.CaptureMonitor
 	onMicLevel      func(levelDB float32, active bool)
 
+	extraOutputsMu     sync.Mutex
+	extraPlayers       map[string]*managedAudioOutput
+	extraPlayerFactory func(deviceID string) (audio.Player, error)
+
 	streamMu        sync.Mutex
 	livePlatforms   map[string]string
 	activeSessionID int64
 	liveRunID       int64
 	startedAt       time.Time
 	configStore     config.Store
+	configUpdateMu  sync.Mutex
 
 	heldMu        sync.Mutex
 	heldMessages  []twitch.AutoModHoldEvent
 	heldListeners map[uint64]func()
 	heldSubSeq    atomic.Uint64
+
+	ephemeralOverlayMu   sync.Mutex
+	ephemeralOverlaySubs map[uint64]func(*eventlog.Entry)
+	ephemeralOverlaySeq  atomic.Uint64
 
 	sttMu            sync.Mutex
 	sttSyncMu        sync.Mutex
@@ -130,15 +157,32 @@ type Session struct {
 	sttSeq                 atomic.Uint64
 	sttUttGen              atomic.Uint64
 	obsMuteSyncGen         atomic.Uint64
-	obsSubtitlesMuted      atomic.Bool
+	obsMuteSyncMu          sync.Mutex
+	lastOBSMuteSyncKey     string
+	micMuted               atomic.Bool
+	obsMicMuted            atomic.Bool
+	micManualOverride      atomic.Bool
 	botSubtitlesPaused     atomic.Bool
 	latestSubtitle         *ws.SubtitleEvent
 	onVoiceSubtitle        func(ev ws.SubtitleEvent)
 	onSTTStatus            func(speaking bool, transcribing bool, errText string)
 	extraSTTStatus         []func(speaking bool, transcribing bool, errText string)
 	onSubtitlesPauseState  []func()
+	onMicMuteState         []func()
 	recentVoiceTranscripts []bot.VoiceTranscriptEvent
 	onVoiceTranscripts     []func(bot.VoiceTranscriptEvent)
+
+	notifyMu      sync.RWMutex
+	notifyHandler func(title, body string)
+	promptMu      sync.RWMutex
+	promptHandler func(ctx context.Context, title, prompt, defaultVal string) (string, bool)
+	botDataDir    string
+
+	remoteMu       sync.RWMutex
+	remoteClient   *remote.Client
+	remoteUnsub    func()
+	onRemoteStatus map[uint64]func(connected bool, info remote.InfoResponse, lastErr string)
+	remoteSubSeq   atomic.Uint64
 }
 
 // NewSession creates an application session initialized with configuration, secret store, and config store.
@@ -159,6 +203,12 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 
 	cfgClone := cfg.Clone()
 	tts.SetCustomVoiceBlends(cfgClone.TTS.CustomBlends)
+	tts.SetAutoVoiceBlends(tts.EffectiveAutoBlends(
+		cfgClone.TTS.EffectiveEnabledModels(),
+		cfgClone.GlobalChatRules.DisabledChatterVoices,
+		cfgClone.GlobalChatRules.HashChatterVoices,
+		cfgClone.GlobalChatRules.AutoBlendCount,
+	))
 	initMode := config.NormalizeTTSOutputMode(cfgClone.TTS.OutputMode)
 	trSvc := translate.NewService()
 	if loc := strings.TrimSpace(configStore.Location()); loc != "" {
@@ -199,15 +249,24 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	s.micMonitor.SetOnLevelUpdate(s.handleMicGateLevelUpdate)
 	s.micMonitor.SetOnSamples(s.handleCapturedMicSamples)
 	router.SetVoicePoolProvider(func(c *config.Config) []string {
+		var voices []string
+		var models []string
 		if eng := s.Engine(); eng != nil {
-			if voices := eng.Voices(); len(voices) > 0 {
-				return voices
+			voices = slices.Clone(eng.Voices())
+			if me, ok := eng.(*tts.MultiEngine); ok {
+				models = me.LoadedFamilies()
 			}
 		}
-		if c != nil {
-			return tts.VoiceIDsForModels(c.TTS.EffectiveEnabledModels())
+		if len(models) == 0 && c != nil {
+			models = c.TTS.EffectiveEnabledModels()
 		}
-		return nil
+		if len(voices) == 0 && len(models) > 0 {
+			voices = tts.VoiceIDsForModels(models)
+		}
+		if c != nil && c.GlobalChatRules.AutoBlendCount > 0 && len(models) > 0 {
+			voices = append(voices, tts.AutoVoiceIDsForModels(models)...)
+		}
+		return voices
 	})
 
 	s.twitchConnector = twitch.NewConnector(
@@ -275,6 +334,9 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			}
 			log.Printf("[Session] TikTok status update: status=%s detail=%q user=%q", status, detail, user)
 			s.UpdatePlatformStreamState("tiktok", user, status == tiktok.StatusConnected)
+			if (status == tiktok.StatusDisconnected || status == tiktok.StatusWaitingForStream) && s.tiktokLikes != nil {
+				s.tiktokLikes.Reset()
+			}
 
 			s.mu.RLock()
 			fn := s.onTikTokStatus
@@ -311,6 +373,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	})
 
 	s.queue = queue.NewQueue(nil, nil, s.Config)
+	s.queue.SetPlayerResolver(s.resolveOutputPlayer)
 	s.queue.SetMicGateFunc(s.IsMicGatePausing)
 	s.queue.SetOnItemOutcome(func(item *queue.Item, spoken bool, outcome string, detail string) {
 		if item == nil {
@@ -341,26 +404,51 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	s.wsServer = ws.NewServer(s)
 	initCtrlOn, initTTSOverlayOn, initChatOverlayOn, _ := cfgClone.EffectiveWebSocketFeatures()
 	s.wsServer.SetFeatures(initCtrlOn, initTTSOverlayOn, initChatOverlayOn)
+	s.wsServer.SetOverlayMode(cfgClone.WebSocket.OverlayMode)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfgClone.EffectiveSubtitlesOverlayEnabled())
 	s.wsServer.SetOverlayDesignerEnabled(cfgClone.WebSocket.OverlayDesignerEnabled)
+	s.initStreamerBotCompat()
+	s.wsServer.SetStreamerBotHandler(s.sbServer.HTTPHandler())
+
+	s.tiktokLikes = newTikTokLikeTracker(
+		defaultTikTokLikeDebounce,
+		defaultTikTokLikeMaxHold,
+		func(channel string, total int) {
+			if s.wsServer != nil {
+				s.wsServer.BroadcastOverlayTikTokLikes(channel, total)
+			}
+		},
+		func(entry *eventlog.Entry) {
+			s.broadcastEphemeralOverlayEntry(entry)
+		},
+	)
+	s.tiktokConnector.SetOnRoomLikes(func(channel string, totalLikes int) {
+		if s.tiktokLikes != nil {
+			s.tiktokLikes.SeedRoomLikes(channel, totalLikes)
+		}
+	})
+	s.tiktokConnector.SetOutboundChatSender(s.sendTikTokChatViaTikFinity)
 
 	pluginBaseDir := ""
 	pluginKVPath := ":memory:"
 	botDBPath := ":memory:"
+	botDataDir := ""
 	if loc := strings.TrimSpace(configStore.Location()); loc != "" && loc != "memory" {
 		baseDir := filepath.Dir(loc)
 		pluginBaseDir = filepath.Join(baseDir, "plugins")
 		pluginKVPath = filepath.Join(pluginBaseDir, "plugins_kv.db")
+		botDataDir = filepath.Join(baseDir, "bot-data")
 		if !testing.Testing() {
 			botDBPath = filepath.Join(baseDir, "bot_state.db")
 		}
 	}
+	s.botDataDir = botDataDir
 
 	if botStore, bErr := bot.OpenStore(botDBPath); bErr != nil {
 		log.Printf("[Session] Warning: failed to open bot state store (%s): %v", botDBPath, bErr)
 	} else {
 		s.botEngine = bot.NewEngine(botStore, bot.HostBridge{
-			GetConfig:    s.Config,
+			GetConfig:    s.ConfigSnapshot,
 			IsStreamLive: s.IsStreamLive,
 			SpeakTTS: func(text, voiceID string, speed float32, priority int, username string) error {
 				return s.SpeakCustom(ws.SpeakRequest{
@@ -371,22 +459,45 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 					Username: username,
 				})
 			},
-			PlaySound:              s.PlaySoundFile,
+			SpeakTTSOnOutput: func(text, voiceID string, speed float32, priority int, username, outputID string) error {
+				return s.SpeakCustom(ws.SpeakRequest{
+					Text:     text,
+					VoiceID:  voiceID,
+					Speed:    speed,
+					Priority: priority,
+					Username: username,
+					OutputID: outputID,
+				})
+			},
+			PlaySound: s.PlaySoundFile,
+			PlaySoundWithOptions: func(ctx context.Context, outputID, presetID, path string, volume float32) error {
+				_, err := s.PlaySoundWithOptions(ctx, outputID, presetID, path, volume, false)
+				return err
+			},
 			SendChat:               s.SendPlatformChat,
+			ConnectedChatPlatforms: s.ConnectedOutboundChatPlatforms,
 			Moderate:               s.ModeratePlatformUser,
 			UpdateRedemptionStatus: s.UpdatePlatformRedemptionStatus,
 			PlatformAction:         s.ExecutePlatformAction,
 			LookupChannelInfo:      s.LookupBotChannelInfo,
+			LookupBroadcasterInfo:  s.LookupBotBroadcasterInfo,
 			OverlayBroadcast: func(pluginUUID, eventName, jsonPayload string) {
 				if s.wsServer != nil {
 					s.wsServer.BroadcastPluginEvent(pluginUUID, eventName, jsonPayload)
 				}
+				s.broadcastStreamerBotCustomEvent(eventName, jsonPayload)
 			},
 			RunPluginAction: func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error) {
 				if s.pluginMgr == nil {
 					return false, args, errors.New("plugin manager unavailable")
 				}
 				return s.pluginMgr.RunPluginAction(ctx, pluginUUID, actionID, args)
+			},
+			RunStreamerBotAction: func(ctx context.Context, actionIDOrName string, args map[string]string) error {
+				if s.sbBridge == nil {
+					return errors.New("streamer.bot bridge unavailable")
+				}
+				return s.sbBridge.DoAction(ctx, actionIDOrName, args)
 			},
 			GetOBSPassword: func() string {
 				if s.secrets == nil {
@@ -397,6 +508,10 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			},
 			OnOBSStatus: func(st obs.ClientStatus) {
 				s.handleOBSStatusForVoiceSubtitles(st)
+				connected := st.State == obs.StateConnected
+				if prev := s.obsConnected.Swap(connected); prev != connected && s.sbServer != nil {
+					s.sbServer.BroadcastOBSConnectionState(connected, st.Address)
+				}
 				s.mu.RLock()
 				fn := s.onOBSStatus
 				extras := slices.Clone(s.extraOBSStatus)
@@ -410,18 +525,63 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 					}
 				}
 			},
-			OnOBSEvent:             s.handleOBSEventForVoiceSubtitles,
+			OnOBSEvent: func(ev obs.Event) {
+				s.handleOBSEventForVoiceSubtitles(ev)
+				if s.sbServer != nil {
+					s.sbServer.BroadcastOBSEvent(ev.Type, ev.Data)
+				}
+			},
 			ControlVoiceSubtitles:  s.ControlVoiceSubtitles,
 			IsVoiceSubtitlesPaused: s.IsVoiceSubtitlesPaused,
-			Logf:                   log.Printf,
+			OnCommandTriggered: func(cmd config.BotCommandDef, ev *chat.Event, rawInput string) {
+				if s.sbServer == nil || ev == nil {
+					return
+				}
+				cmdName := strings.TrimSpace(cmd.Name)
+				if cmdName == "" {
+					cmdName = cmd.Trigger
+				}
+				s.sbServer.BroadcastCommandTriggered(cmd.ID, cmdName, cmd.Trigger, ev.Platform, ev.UserID, ev.UserName, ev.DisplayName, rawInput)
+			},
+			OnActionLifecycle: func(actionID, actionName string, completed bool) {
+				if s.sbServer != nil {
+					s.sbServer.BroadcastActionLifecycle(actionID, actionName, completed)
+				}
+			},
+			BotControl:       s.handleBotControlSubAction,
+			SendNotification: s.sendOSNotification,
+			PromptInput:      s.promptInput,
+			BotDataDir:       botDataDir,
+			Logf:             log.Printf,
+		})
+		botStore.SetOnGlobalVarChange(func(ch bot.GlobalVarChange) {
+			if s.sbServer == nil || !s.sbServer.IsActive() {
+				return
+			}
+			var oldVal, newVal any
+			if ch.HasOld {
+				oldVal = parseTypedBotVarValue(ch.OldKind, ch.OldValue)
+			}
+			if !ch.Deleted {
+				newVal = parseTypedBotVarValue(ch.NewKind, ch.NewValue)
+			}
+			s.sbServer.BroadcastGlobalVariableUpdated(ch.Key, oldVal, newVal, !ch.Ephemeral)
 		})
 	}
 
+	var pluginWorkDirs map[string]string
+	if botDataDir != "" {
+		pluginWorkDirs = map[string]string{
+			"com.mrpoundsign.towncrier.sbcompat": botDataDir,
+		}
+	}
 	s.pluginMgr = pluginhost.NewManager(pluginhost.Options{
-		BaseDir:  pluginBaseDir,
-		KVDBPath: pluginKVPath,
-		Secrets:  store,
+		BaseDir:        pluginBaseDir,
+		KVDBPath:       pluginKVPath,
+		PluginWorkDirs: pluginWorkDirs,
+		Secrets:        store,
 		Callbacks: pluginhost.HostCallbacks{
+			AppVersion: "v0.5.0-beta2",
 			OnSpeak: func(req pluginhost.SpeakRequest) error {
 				return s.SpeakCustom(ws.SpeakRequest{
 					Text:     req.Text,
@@ -470,6 +630,33 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 					args[k] = botActionValueToString(v)
 				}
 				return s.botEngine.RunActionAsync(req.GetActionIdOrName(), args, req.GetRunImmediately())
+			},
+			OnOBS: func(ctx context.Context, _ string, req *pluginv1.OBSRequest) (*pluginv1.OBSResponse, error) {
+				return s.handlePluginOBS(ctx, req)
+			},
+			OnPlaySound: func(ctx context.Context, _ string, req *pluginv1.PlaySoundRequest) (*pluginv1.PlaySoundResponse, error) {
+				return s.handlePluginPlaySound(ctx, req)
+			},
+			OnGroup: func(_ context.Context, _ string, req *pluginv1.GroupRequest) (*pluginv1.GroupResponse, error) {
+				return s.handlePluginGroup(req)
+			},
+			OnListVars: func(_ context.Context, _ string, req *pluginv1.ListVarsRequest) (*pluginv1.ListVarsResponse, error) {
+				return s.handlePluginListVars(req)
+			},
+			OnPlatformAction: func(ctx context.Context, _ string, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
+				return s.handlePluginPlatformAction(ctx, req)
+			},
+			OnBotControl: func(_ context.Context, _ string, req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error) {
+				return s.handlePluginBotControl(req)
+			},
+			OnQueryEventLogs: func(ctx context.Context, _ string, req *pluginv1.QueryEventLogsRequest) (*pluginv1.QueryEventLogsResponse, error) {
+				return s.handlePluginQueryEventLogs(ctx, req)
+			},
+			OnListSessions: func(ctx context.Context, _ string, req *pluginv1.ListSessionsRequest) (*pluginv1.ListSessionsResponse, error) {
+				return s.handlePluginListSessions(ctx, req)
+			},
+			OnGetChatFilterConfig: func(_ context.Context, _ string) (*pluginv1.GetChatFilterConfigResponse, error) {
+				return s.handlePluginGetChatFilterConfig()
 			},
 		},
 	})
@@ -540,6 +727,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	})
 	if s.pluginMgr != nil {
 		s.pluginMgr.SubscribeStatusChange(func() {
+			s.syncMicMonitor(s.Config())
 			s.syncWSServer(s.Config())
 			if s.wsServer != nil && s.wsServer.IsRunning() {
 				s.wsServer.BroadcastOverlayReload()
@@ -581,7 +769,8 @@ func (s *Session) Start() error {
 	if s.botEngine != nil {
 		s.botEngine.Start()
 	}
-	s.syncOBSMuteSync(cfg)
+	s.syncStreamerBotCompat(cfg)
+	s.syncOBSMuteSyncForce(cfg, true)
 	s.startOAuthBackgroundRefresh()
 	syncConnectors(cfg, tw, yt, tt, kk)
 	return nil
@@ -658,6 +847,7 @@ func (s *Session) Stop() error {
 	if s.wsServer != nil {
 		_ = s.wsServer.Stop()
 	}
+	s.stopStreamerBotCompat()
 
 	if q != nil {
 		q.Pause()
@@ -670,6 +860,9 @@ func (s *Session) Stop() error {
 	}
 	if tt != nil {
 		_ = tt.Stop()
+	}
+	if s.tiktokLikes != nil {
+		s.tiktokLikes.Reset()
 	}
 	if kk != nil {
 		_ = kk.Stop()
@@ -703,6 +896,15 @@ func (s *Session) Close() error {
 	wsSrv := s.wsServer
 	s.mu.Unlock()
 
+	s.sttMu.Lock()
+	s.onVoiceSubtitle = nil
+	s.onSTTStatus = nil
+	s.extraSTTStatus = nil
+	s.onSubtitlesPauseState = nil
+	s.onMicMuteState = nil
+	s.onVoiceTranscripts = nil
+	s.sttMu.Unlock()
+
 	s.stopIdleMonitor()
 	s.stopOAuthBackgroundRefresh()
 	if micMon != nil {
@@ -723,12 +925,16 @@ func (s *Session) Close() error {
 	if tt != nil {
 		_ = tt.Stop()
 	}
+	if s.tiktokLikes != nil {
+		s.tiktokLikes.Close()
+	}
 	if kk != nil {
 		_ = kk.Stop()
 	}
 	if q != nil {
 		q.Close()
 	}
+	s.closeExtraAudioOutputs()
 
 	s.endActiveStreamSession()
 
@@ -743,9 +949,11 @@ func (s *Session) Close() error {
 	if s.botEngine != nil {
 		_ = s.botEngine.Close()
 	}
+	s.closeStreamerBotCompat()
 	if s.pluginMgr != nil {
 		_ = s.pluginMgr.Close()
 	}
+	s.SetRemoteClient(nil)
 	return nil
 }
 
@@ -814,11 +1022,19 @@ func (s *Session) IsRunning() bool {
 	return s.running
 }
 
-// Config returns a thread-safe clone of the active configuration.
+// Config returns a thread-safe deep clone of the active configuration.
 func (s *Session) Config() *config.Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.cfg.Clone()
+}
+
+// ConfigSnapshot returns the current immutable configuration snapshot without cloning.
+// Callers MUST NOT mutate the returned Config or any of its nested slices or maps.
+func (s *Session) ConfigSnapshot() *config.Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
 }
 
 // ChatScale returns the configured default chat panel scale percentage without cloning the full Config.
@@ -829,6 +1045,18 @@ func (s *Session) ChatScale() int {
 		return 100
 	}
 	return s.cfg.Logging.ChatScale
+}
+
+// RemoteConfig returns a shallow copy of the active RemoteConfig without cloning the full Config.
+func (s *Session) RemoteConfig() config.RemoteConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cfg == nil {
+		return config.DefaultConfig().Remote
+	}
+	rc := s.cfg.Remote
+	rc.TTSModels = slices.Clone(rc.TTSModels)
+	return rc
 }
 
 // Secrets returns the secret store.
@@ -845,9 +1073,15 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	}
 
 	s.mu.Lock()
-	s.cfg = newCfg.Clone()
-	cfgSnap := s.cfg.Clone()
+	cfgSnap := newCfg.Clone()
+	s.cfg = cfgSnap
 	tts.SetCustomVoiceBlends(cfgSnap.TTS.CustomBlends)
+	tts.SetAutoVoiceBlends(tts.EffectiveAutoBlends(
+		cfgSnap.TTS.EffectiveEnabledModels(),
+		cfgSnap.GlobalChatRules.DisabledChatterVoices,
+		cfgSnap.GlobalChatRules.HashChatterVoices,
+		cfgSnap.GlobalChatRules.AutoBlendCount,
+	))
 	elog := s.eventLog
 	running := s.running
 	tw := s.twitchConnector
@@ -858,6 +1092,7 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 
 	if running {
 		s.syncWSServer(cfgSnap)
+		s.syncStreamerBotCompat(cfgSnap)
 		syncConnectors(cfgSnap, tw, yt, tt, kk)
 	}
 
@@ -873,11 +1108,13 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	}
 	s.syncVoiceSubtitles(cfgSnap)
 	s.syncMicMonitor(cfgSnap)
+	s.SyncAudioOutputs(cfgSnap)
 	s.EvaluateIdleState()
 	if s.botEngine != nil {
 		s.botEngine.SyncConfig()
 	}
 	s.syncOBSMuteSync(cfgSnap)
+	s.SyncRemoteState(cfgSnap)
 	return nil
 }
 
@@ -893,6 +1130,9 @@ func (s *Session) UpdateConfig(fn func(c *config.Config)) error {
 	if fn == nil {
 		return errors.New("mutator function cannot be nil")
 	}
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
 	cfg := s.Config()
 	fn(cfg)
 	if err := s.ReloadConfig(cfg); err != nil {
@@ -921,10 +1161,11 @@ func (s *Session) SaveWindowGeometry(width, height int, maximized bool) error {
 		s.mu.Unlock()
 		return nil
 	}
-	s.cfg.WindowWidth = normW
-	s.cfg.WindowHeight = normH
-	s.cfg.WindowMaximized = maximized
 	cfgCopy := s.cfg.Clone()
+	cfgCopy.WindowWidth = normW
+	cfgCopy.WindowHeight = normH
+	cfgCopy.WindowMaximized = maximized
+	s.cfg = cfgCopy
 	cStore := s.configStore
 	s.mu.Unlock()
 	if cStore != nil {
@@ -1146,7 +1387,22 @@ func (s *Session) buildTranslationChain(cfg *config.Config) []translate.Options 
 	}
 	tCfg := cfg.Translation
 	config.NormalizeTranslationProviders(&tCfg)
-	chain := make([]translate.Options, 0, len(tCfg.Providers))
+
+	var chain []translate.Options
+	if cfg.EffectiveRemoteTranslateEnabled() {
+		remoteOpt := translate.Options{
+			Provider:      translate.ProviderRemote,
+			TargetLang:    tCfg.TargetLang,
+			EndpointURL:   cfg.Remote.EndpointURL,
+			APIKey:        s.RemoteAuthToken(),
+			IgnorePhrases: slices.Clone(tCfg.IgnorePhrases),
+		}
+		if !cfg.Remote.FallbackToLocal {
+			return []translate.Options{remoteOpt}
+		}
+		chain = append(chain, remoteOpt)
+	}
+
 	for _, entry := range tCfg.Providers {
 		if !entry.Enabled {
 			continue
@@ -1163,6 +1419,181 @@ func (s *Session) buildTranslationChain(cfg *config.Config) []translate.Options 
 		})
 	}
 	return chain
+}
+
+// RemoteAuthToken returns the stored remote processing Bearer token from OS Keyring,
+// falling back to Config.Remote.AuthToken if not stored in the keyring.
+func (s *Session) RemoteAuthToken() string {
+	s.mu.RLock()
+	sec := s.secrets
+	var fallback string
+	if s.cfg != nil {
+		fallback = strings.TrimSpace(s.cfg.Remote.AuthToken)
+	}
+	s.mu.RUnlock()
+
+	if sec != nil {
+		if val, err := sec.Get(remoteAuthTokenSecretKey); err == nil && strings.TrimSpace(val) != "" {
+			return strings.TrimSpace(val)
+		}
+	}
+	return fallback
+}
+
+// SetRemoteAuthToken persists the remote processing Bearer token in the OS Keyring (or deletes it when empty).
+func (s *Session) SetRemoteAuthToken(token string) error {
+	trimmed := strings.TrimSpace(token)
+	s.mu.RLock()
+	sec := s.secrets
+	s.mu.RUnlock()
+
+	if sec != nil {
+		if trimmed == "" {
+			_ = sec.Delete(remoteAuthTokenSecretKey)
+		} else if err := sec.Set(remoteAuthTokenSecretKey, trimmed); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetRemoteClient attaches (or replaces/clears) the active *remote.Client for this session,
+// closing the previous client if replaced.
+func (s *Session) SetRemoteClient(cli *remote.Client) {
+	s.remoteMu.Lock()
+	prevCli := s.remoteClient
+	prevUnsub := s.remoteUnsub
+	s.remoteClient = cli
+	s.remoteUnsub = nil
+	if cli != nil {
+		s.remoteUnsub = cli.SubscribeStatus(func(connected bool, info remote.InfoResponse, lastErr string) {
+			if connected && s.translator != nil {
+				s.translator.ResetProviderBackoff(translate.ProviderRemote)
+			}
+			s.notifyRemoteStatus(connected, info, lastErr)
+		})
+	}
+	s.remoteMu.Unlock()
+
+	if prevUnsub != nil {
+		prevUnsub()
+	}
+	if prevCli != nil && prevCli != cli {
+		_ = prevCli.Close()
+	}
+	if cli != nil {
+		conn, info, lastErr := cli.Status()
+		s.notifyRemoteStatus(conn, info, lastErr)
+	}
+}
+
+// RemoteClient returns the active *remote.Client attached to this session, if any.
+func (s *Session) RemoteClient() *remote.Client {
+	s.remoteMu.RLock()
+	defer s.remoteMu.RUnlock()
+	return s.remoteClient
+}
+
+// AddOnRemoteStatus subscribes to remote server connectivity and model-state updates.
+func (s *Session) AddOnRemoteStatus(fn func(connected bool, info remote.InfoResponse, lastErr string)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	id := s.remoteSubSeq.Add(1)
+	s.remoteMu.Lock()
+	if s.onRemoteStatus == nil {
+		s.onRemoteStatus = make(map[uint64]func(connected bool, info remote.InfoResponse, lastErr string))
+	}
+	s.onRemoteStatus[id] = fn
+	s.remoteMu.Unlock()
+
+	return func() {
+		s.remoteMu.Lock()
+		delete(s.onRemoteStatus, id)
+		s.remoteMu.Unlock()
+	}
+}
+
+func (s *Session) notifyRemoteStatus(connected bool, info remote.InfoResponse, lastErr string) {
+	s.remoteMu.RLock()
+	subs := make([]func(bool, remote.InfoResponse, string), 0, len(s.onRemoteStatus))
+	for _, fn := range s.onRemoteStatus {
+		subs = append(subs, fn)
+	}
+	s.remoteMu.RUnlock()
+	for _, fn := range subs {
+		fn(connected, info, lastErr)
+	}
+}
+
+// BuildEnsureRemoteModelsRequest constructs the full list of TTS, STT, Translate models, and
+// custom voice blends required by cfg so the remote server installs and keeps them ready.
+func (s *Session) BuildEnsureRemoteModelsRequest(cfg *config.Config) remote.EnsureModelsRequest {
+	if cfg == nil {
+		return remote.EnsureModelsRequest{}
+	}
+	var req remote.EnsureModelsRequest
+	if cfg.EffectiveRemoteTTSEnabled() {
+		allRequired := tts.CollectRequiredTTSModels(cfg)
+		remoteModels := cfg.EffectiveRemoteTTSModels(allRequired)
+		req.TTSModels = remoteModels
+		if len(remoteModels) > 0 {
+			for _, b := range cfg.TTS.CustomBlends {
+				fam := tts.CanonicalBlendFamily(b.Family)
+				if slices.Contains(remoteModels, fam) {
+					req.CustomBlends = append(req.CustomBlends, b)
+				}
+			}
+		}
+	}
+	if cfg.EffectiveRemoteSTTEnabled() {
+		fam := stt.NormalizeModelFamily(cfg.VoiceSubtitles.ModelFamily)
+		if fam != "" {
+			req.STTModels = []string{fam}
+		}
+	}
+	if cfg.EffectiveRemoteTranslateEnabled() {
+		req.EnsureTranslate = true
+	}
+	return req
+}
+
+// EnsureRemoteModels pushes the client's currently required models & custom blends to the remote worker.
+func (s *Session) EnsureRemoteModels(ctx context.Context) (remote.InfoResponse, error) {
+	cli := s.RemoteClient()
+	if cli == nil {
+		return remote.InfoResponse{}, errors.New("remote client is not configured")
+	}
+	req := s.BuildEnsureRemoteModelsRequest(s.Config())
+	return cli.EnsureModels(ctx, req)
+}
+
+// SyncRemoteState propagates updated fallback flags and desired models to active remote engines.
+func (s *Session) SyncRemoteState(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	if eng := s.Engine(); eng != nil {
+		if fe, ok := eng.(*tts.FailoverEngine); ok {
+			fe.SetFallbackToLocal(cfg.Remote.FallbackToLocal)
+			remoteModels := cfg.EffectiveRemoteTTSModels(tts.CollectRequiredTTSModels(cfg))
+			fe.SetRemoteFamilies(remoteModels)
+			fe.RemoteEngine().SetDesiredModels(remoteModels)
+		}
+	}
+	s.sttMu.Lock()
+	sttEng := s.sttEngine
+	s.sttMu.Unlock()
+	if fe, ok := sttEng.(*stt.FailoverEngine); ok {
+		fe.SetFallbackToLocal(cfg.Remote.FallbackToLocal)
+	}
+	if cli := s.RemoteClient(); cli != nil && cfg.EffectiveRemoteEnabled() && !testing.Testing() {
+		go func(r remote.EnsureModelsRequest) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _ = cli.EnsureModels(ctx, r)
+		}(s.BuildEnsureRemoteModelsRequest(cfg))
+	}
 }
 
 func (s *Session) buildSingleProviderOptions(cfg *config.Config, provider string) translate.Options {
@@ -1218,7 +1649,13 @@ func (s *Session) TestTranslationForProvider(ctx context.Context, provider strin
 		IgnorePhrases: cfg.Translation.IgnorePhrases,
 	})
 	start := time.Now()
-	tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	testTimeout := 5 * time.Second
+	if (strings.TrimSpace(provider) == "" && cfg.EffectiveRemoteTranslateEnabled()) ||
+		config.NormalizeTranslationProvider(provider) == config.TranslationProviderOllama ||
+		config.NormalizeTranslationProvider(provider) == config.TranslationProviderRemote {
+		testTimeout = 20 * time.Second
+	}
+	tCtx, cancel := context.WithTimeout(ctx, testTimeout)
 	defer cancel()
 
 	var chain []translate.Options
@@ -1408,7 +1845,8 @@ func (s *Session) syncMicMonitor(cfg *config.Config) {
 	mode := config.NormalizeMicGateMode(cfg.Audio.MicGateMode)
 	needMicGate := cfg.TTS.Enabled && (mode == config.MicGateModeDuck || mode == config.MicGateModePause)
 	needVoiceDetection := cfg.EffectiveVoiceDetectionEnabled()
-	if running && (needMicGate || needVoiceDetection) {
+	needPluginMic := s.pluginMgr != nil && s.pluginMgr.HasRunningMicActivitySubscribers()
+	if running && (needMicGate || needVoiceDetection || needPluginMic) {
 		if err := mon.Start(cfg.Audio.MicDeviceID); err != nil {
 			log.Printf("[Session] Failed to start microphone capture monitor: %v", err)
 		}
@@ -1447,13 +1885,26 @@ func (s *Session) applyMicDucking() {
 	}
 }
 
-func (s *Session) handleMicGateActiveChange(_ bool) {
+func (s *Session) handleMicGateActiveChange(active bool) {
 	s.applyMicDucking()
 	s.mu.RLock()
 	q := s.queue
+	mon := s.micMonitor
+	pm := s.pluginMgr
 	s.mu.RUnlock()
 	if q != nil {
 		q.NotifyMicGateChanged()
+	}
+	if pm != nil {
+		levelDB := audio.MinCaptureDBFS
+		if mon != nil {
+			levelDB = mon.CurrentLevelDB()
+		}
+		pm.DispatchMicActivity(&pluginv1.MicActivityEvent{
+			Active:          active,
+			LevelDb:         levelDB,
+			TimestampUnixMs: time.Now().UnixMilli(),
+		})
 	}
 }
 
@@ -1542,8 +1993,13 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 			}
 		}
 		s.streamMu.Unlock()
-		if startedSID > 0 && s.wsServer != nil && s.wsServer.IsRunning() {
-			s.wsServer.BroadcastOverlayChatReload(startedSID)
+		if startedSID > 0 {
+			if s.router != nil {
+				s.router.ResetChatterVoices()
+			}
+			if s.wsServer != nil && s.wsServer.IsRunning() {
+				s.wsServer.BroadcastOverlayChatReload(startedSID)
+			}
 		}
 	}
 }
@@ -1599,7 +2055,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 
 	elog := s.EventLogger()
 
-	var prevSessionID, newSessionID int64
+	var prevSessionID, newSessionID, endedSessionID int64
 	startedNewStreamSession := func() bool {
 		s.streamMu.Lock()
 		defer s.streamMu.Unlock()
@@ -1678,6 +2134,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 			if s.activeSessionID > 0 {
 				sid := s.activeSessionID
 				s.activeSessionID = 0
+				endedSessionID = sid
 				if elog != nil {
 					_ = elog.EndSession(context.Background(), sid, time.Now().UTC())
 					log.Printf("[Session] Ended stream session #%d (all platforms offline)", sid)
@@ -1687,8 +2144,21 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 		return false
 	}()
 
-	if startedNewStreamSession && s.botEngine != nil {
-		s.botEngine.OnStreamSessionStart()
+	if endedSessionID > 0 && s.pluginMgr != nil {
+		s.pluginMgr.DispatchStreamEventWithState(&chat.Event{
+			Kind:     "stream_offline",
+			Platform: platform,
+			Channel:  channel,
+		}, endedSessionID, false)
+	}
+
+	if startedNewStreamSession {
+		if s.router != nil {
+			s.router.ResetChatterVoices()
+		}
+		if s.botEngine != nil {
+			s.botEngine.OnStreamSessionStart()
+		}
 	}
 	if (startedNewStreamSession || (newSessionID > 0 && newSessionID != prevSessionID)) && s.wsServer != nil && s.wsServer.IsRunning() {
 		s.wsServer.BroadcastOverlayChatReload(newSessionID)
@@ -1793,6 +2263,7 @@ func (s *Session) Panic() {
 	if s.queue != nil {
 		s.queue.Panic()
 	}
+	s.panicExtraAudioOutputs()
 	s.ClearVoiceSubtitles()
 }
 
@@ -1804,6 +2275,7 @@ func (s *Session) ClearPanic() {
 	if s.queue != nil {
 		s.queue.ClearPanic()
 	}
+	s.resetPanicExtraAudioOutputs()
 }
 
 // TogglePanic toggles Emergency Panic Mute mode on or off, returning the new panicked state.
@@ -1814,10 +2286,13 @@ func (s *Session) TogglePanic() bool {
 	if s.queue != nil {
 		panicked := s.queue.TogglePanic()
 		if panicked {
+			s.panicExtraAudioOutputs()
 			s.ClearVoiceSubtitles()
 			if s.botEngine != nil {
 				s.botEngine.ClearQueues()
 			}
+		} else {
+			s.resetPanicExtraAudioOutputs()
 		}
 		return panicked
 	}
@@ -2080,11 +2555,15 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 		return
 	}
 	controlOn, ttsOverlayOn, chatOverlayOn, anyOn := cfg.EffectiveWebSocketFeatures()
+	if cfg.Bot.StreamerBot.ServerEnabled {
+		anyOn = true
+	}
 	if s.pluginMgr != nil && s.pluginMgr.HasRunningOverlayWidgets() {
 		anyOn = true
 	}
 	authToken := s.WebSocketAuthToken()
 	s.wsServer.SetFeatures(controlOn, ttsOverlayOn, chatOverlayOn)
+	s.wsServer.SetOverlayMode(cfg.WebSocket.OverlayMode)
 	s.wsServer.SetSubtitlesOverlayEnabled(cfg.EffectiveSubtitlesOverlayEnabled())
 	s.wsServer.SetOverlayDesignerEnabled(cfg.WebSocket.OverlayDesignerEnabled)
 	s.wsServer.SetAuthToken(authToken)
@@ -2205,7 +2684,7 @@ func (s *Session) LocalOverlayURL(path string, query map[string]string) string {
 }
 
 func (s *Session) resolveOverlayPresetAndFilter(_ context.Context, presetID string, limit int) (config.LiveLogPreset, bool, eventlog.QueryFilter) {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
@@ -2242,30 +2721,32 @@ func (s *Session) resolveOverlayPresetAndFilter(_ context.Context, presetID stri
 
 // QueryOverlayChat implements ws.OverlayProvider, returning the initial filtered entries and summary for an OBS Chat Overlay.
 func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit int) (*ws.ChatOverlaySnapshot, error) {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
 	preset, showSummary, filter := s.resolveOverlayPresetAndFilter(ctx, presetID, limit)
 	preset.ShowSummary = showSummary
-	scale := cfg.Logging.ChatScale
-	if preset.ChatScale > 0 {
-		scale = preset.ChatScale
-	}
-	if scale < 50 {
-		scale = 100
-	} else if scale > 300 {
-		scale = 300
-	}
+	overlayStyle := ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON)
+	scale := int(math.Round(overlayStyle.FontScale))
 
 	snap := &ws.ChatOverlaySnapshot{
-		SessionID:   filter.SessionID,
-		FadeSeconds: config.NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds),
-		Preset:      preset,
-		ShowSummary: showSummary,
-		Scale:       scale,
-		CustomCSS:   cfg.WebSocket.OverlayCustomCSS,
-		Entries:     []eventlog.Entry{},
+		SessionID:              filter.SessionID,
+		FadeSeconds:            config.NormalizeChatOverlayFadeSeconds(cfg.WebSocket.ChatOverlayFadeSeconds),
+		Preset:                 preset,
+		ShowSummary:            showSummary,
+		SummaryPosition:        config.NormalizeChatOverlaySummaryPosition(cfg.WebSocket.ChatOverlaySummaryPosition),
+		ScrollDirection:        config.NormalizeChatOverlayScrollDirection(cfg.WebSocket.ChatOverlayScrollDirection),
+		GroupMessages:          cfg.WebSocket.ChatOverlayGroupMessages,
+		ShowTikTokLikesCounter: cfg.WebSocket.ChatOverlayShowTikTokLikesCounter,
+		ShowTikTokLikesFeed:    cfg.WebSocket.ChatOverlayShowTikTokLikesFeed,
+		ShowUserAvatars:        overlayStyle.ShowUserAvatars,
+		Scale:                  scale,
+		CustomCSS:              cfg.WebSocket.OverlayCustomCSS,
+		Entries:                []eventlog.Entry{},
+	}
+	if s.tiktokLikes != nil {
+		snap.TikTokLikesChannel, snap.TikTokLikesTotal = s.tiktokLikes.Snapshot()
 	}
 	elog := s.EventLogger()
 	if elog == nil {
@@ -2286,12 +2767,14 @@ func (s *Session) QueryOverlayChat(ctx context.Context, presetID string, limit i
 
 // GetOverlayStyle implements ws.OverlayStyleProvider, returning the saved OBS overlay style & custom CSS.
 func (s *Session) GetOverlayStyle() ws.OverlayStyleConfig {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		return ws.OverlayStyleConfig{
-			TTSPosition:   "bottom",
-			UnifiedWidth:  1920,
-			UnifiedHeight: 1080,
+			TTSPosition:         "bottom",
+			ChatSummaryPosition: config.SummaryPositionBottom,
+			ChatScrollDirection: config.ScrollDirectionUp,
+			UnifiedWidth:        1920,
+			UnifiedHeight:       1080,
 		}
 	}
 	pos := strings.ToLower(strings.TrimSpace(cfg.WebSocket.TTSOverlayPosition))
@@ -2300,12 +2783,15 @@ func (s *Session) GetOverlayStyle() ws.OverlayStyleConfig {
 	}
 	uw, uh := config.NormalizeUnifiedOverlaySize(cfg.WebSocket.UnifiedOverlayWidth, cfg.WebSocket.UnifiedOverlayHeight)
 	return ws.OverlayStyleConfig{
-		CustomCSS:         cfg.WebSocket.OverlayCustomCSS,
-		StyleJSON:         cfg.WebSocket.OverlayStyleJSON,
-		TTSPosition:       pos,
-		UnifiedWidth:      uw,
-		UnifiedHeight:     uh,
-		UnifiedLayoutJSON: cfg.WebSocket.UnifiedLayoutJSON,
+		CustomCSS:           cfg.WebSocket.OverlayCustomCSS,
+		StyleJSON:           cfg.WebSocket.OverlayStyleJSON,
+		TTSPosition:         pos,
+		ChatSummaryPosition: config.NormalizeChatOverlaySummaryPosition(cfg.WebSocket.ChatOverlaySummaryPosition),
+		ChatScrollDirection: config.NormalizeChatOverlayScrollDirection(cfg.WebSocket.ChatOverlayScrollDirection),
+		ChatGroupMessages:   cfg.WebSocket.ChatOverlayGroupMessages,
+		UnifiedWidth:        uw,
+		UnifiedHeight:       uh,
+		UnifiedLayoutJSON:   cfg.WebSocket.UnifiedLayoutJSON,
 	}
 }
 
@@ -2470,7 +2956,7 @@ func (s *Session) ListPluginOverlayWidgets() []ws.PluginOverlayWidget {
 
 // GetPluginOverlayStyle implements ws.PluginOverlayWidgetProvider, reading saved OBS Designer style for one widget.
 func (s *Session) GetPluginOverlayStyle(pluginUUID, widgetID string) config.PluginOverlayStyle {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil || cfg.WebSocket.PluginOverlayStyles == nil {
 		return config.PluginOverlayStyle{}
 	}
@@ -2519,11 +3005,43 @@ func (s *Session) SavePluginOverlayStyle(pluginUUID, widgetID string, style conf
 
 // SubscribeOverlayChat implements ws.OverlayProvider, streaming real-time filtered chat and outcome updates to an OBS Chat Overlay.
 func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStreamEvent)) func() {
-	elog := s.EventLogger()
-	if elog == nil || fn == nil {
+	if fn == nil {
 		return func() {}
 	}
-	return elog.Subscribe(func(ev eventlog.LiveUpdate) {
+	unsubEphemeral := s.subscribeEphemeralOverlay(func(entry *eventlog.Entry) {
+		if entry == nil {
+			return
+		}
+		cfg := s.ConfigSnapshot()
+		if cfg == nil || !cfg.WebSocket.ChatOverlayShowTikTokLikesFeed {
+			return
+		}
+		_, _, filter := s.resolveOverlayPresetAndFilter(context.Background(), presetID, 100)
+		if filter.Platform != "" && !strings.EqualFold(filter.Platform, "all") && !strings.EqualFold(filter.Platform, entry.Platform) {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(filter.KindFilter)) {
+		case "", "all", "alerts":
+		default:
+			return
+		}
+		if filter.OutcomeMode != "" && filter.OutcomeMode != eventlog.FilterOutcomeAll {
+			return
+		}
+		if !eventlog.EntryMatchesFilter(*entry, filter) {
+			return
+		}
+		fn(ws.OverlayStreamEvent{
+			Kind:  string(eventlog.LiveUpdateAppend),
+			Entry: entry.Clone(),
+		})
+	})
+
+	elog := s.EventLogger()
+	if elog == nil {
+		return unsubEphemeral
+	}
+	unsubLog := elog.Subscribe(func(ev eventlog.LiveUpdate) {
 		_, _, filter := s.resolveOverlayPresetAndFilter(context.Background(), presetID, 100)
 		switch ev.Kind {
 		case eventlog.LiveUpdateAppend:
@@ -2550,14 +3068,96 @@ func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStream
 			})
 		}
 	})
+	return func() {
+		unsubEphemeral()
+		unsubLog()
+	}
+}
+
+func (s *Session) subscribeEphemeralOverlay(fn func(*eventlog.Entry)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	id := s.ephemeralOverlaySeq.Add(1)
+	s.ephemeralOverlayMu.Lock()
+	if s.ephemeralOverlaySubs == nil {
+		s.ephemeralOverlaySubs = make(map[uint64]func(*eventlog.Entry))
+	}
+	s.ephemeralOverlaySubs[id] = fn
+	s.ephemeralOverlayMu.Unlock()
+	return func() {
+		s.ephemeralOverlayMu.Lock()
+		delete(s.ephemeralOverlaySubs, id)
+		s.ephemeralOverlayMu.Unlock()
+	}
+}
+
+func (s *Session) broadcastEphemeralOverlayEntry(entry *eventlog.Entry) {
+	if entry == nil {
+		return
+	}
+	cp := entry.Clone()
+	if cp.SessionID <= 0 {
+		cp.SessionID = s.ActiveSessionID()
+	}
+	s.ephemeralOverlayMu.Lock()
+	if len(s.ephemeralOverlaySubs) == 0 {
+		s.ephemeralOverlayMu.Unlock()
+		return
+	}
+	subs := make([]func(*eventlog.Entry), 0, len(s.ephemeralOverlaySubs))
+	for _, fn := range s.ephemeralOverlaySubs {
+		if fn != nil {
+			subs = append(subs, fn)
+		}
+	}
+	s.ephemeralOverlayMu.Unlock()
+	for _, fn := range subs {
+		fn(cp)
+	}
+}
+
+// ResolveUserAvatarURL implements ws.AvatarProvider, lazily resolving and caching Twitch/Kick user avatars.
+func (s *Session) ResolveUserAvatarURL(ctx context.Context, platform, channel, username string) string {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "twitch":
+		if s.twitchConnector != nil {
+			return s.twitchConnector.LookupAvatarURL(ctx, username)
+		}
+	case "kick":
+		if s.kickConnector != nil {
+			return s.kickConnector.LookupAvatarURL(ctx, channel, username)
+		}
+	}
+	return ""
 }
 
 // SnapshotState implements ws.Controller, returning the current StateSnapshot for WebSocket/HTTP clients.
 func (s *Session) SnapshotState() *controlv1.StateSnapshot {
-	cfg := s.Config()
-	if cfg == nil {
-		cfg = config.DefaultConfig()
+	s.mu.RLock()
+	var (
+		ttsEnabled     bool
+		outputMode     string
+		idleTimeoutSec int
+		cfgVol         float32
+		defaultVoice   string
+	)
+	if s.cfg != nil {
+		ttsEnabled = s.cfg.TTS.Enabled
+		outputMode = s.cfg.TTS.OutputMode
+		idleTimeoutSec = s.cfg.TTS.IdleTimeoutSeconds
+		cfgVol = s.cfg.Audio.Volume
+		defaultVoice = s.cfg.GlobalChatRules.DefaultVoice
+	} else {
+		def := config.DefaultConfig()
+		ttsEnabled = def.TTS.Enabled
+		outputMode = def.TTS.OutputMode
+		idleTimeoutSec = def.TTS.IdleTimeoutSeconds
+		cfgVol = def.Audio.Volume
+		defaultVoice = def.GlobalChatRules.DefaultVoice
 	}
+	s.mu.RUnlock()
+
 	idleDur := s.CurrentIdleDuration()
 	q := s.Queue()
 	var (
@@ -2574,17 +3174,17 @@ func (s *Session) SnapshotState() *controlv1.StateSnapshot {
 			curText = cur.Text
 		}
 	}
-	vol := cfg.Audio.Volume
+	vol := cfgVol
 	if p := s.Player(); p != nil {
 		vol = p.Volume()
 	}
-	timeoutSec := cfg.TTS.IdleTimeoutSeconds
+	timeoutSec := idleTimeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = config.DefaultIdleTimeoutSeconds
 	}
 	return &controlv1.StateSnapshot{
-		TtsEnabled:         cfg.TTS.Enabled,
-		OutputMode:         ws.ModeToProto(cfg.TTS.OutputMode),
+		TtsEnabled:         ttsEnabled,
+		OutputMode:         ws.ModeToProto(outputMode),
 		UserIdle:           s.IsUserIdle(),
 		IdleSeconds:        int64(idleDur.Seconds()),
 		IdleTimeoutSeconds: int32(timeoutSec),
@@ -2593,7 +3193,7 @@ func (s *Session) SnapshotState() *controlv1.StateSnapshot {
 		Panicked:           panicked,
 		QueueDepth:         int32(queueDepth),
 		Volume:             vol,
-		CurrentVoice:       cfg.GlobalChatRules.DefaultVoice,
+		CurrentVoice:       defaultVoice,
 		CurrentlySpeaking:  curText,
 	}
 }
@@ -2666,6 +3266,7 @@ func (s *Session) SpeakCustom(req ws.SpeakRequest) error {
 		Speed:      speed,
 		EnqueuedAt: time.Now(),
 		Priority:   req.Priority,
+		OutputID:   strings.TrimSpace(req.OutputID),
 	})
 }
 
@@ -2718,8 +3319,10 @@ func (s *Session) SetAudioVolume(gain float32) {
 		gain = 1.0
 	}
 	s.mu.Lock()
-	if s.cfg != nil {
-		s.cfg.Audio.Volume = gain
+	if s.cfg != nil && s.cfg.Audio.Volume != gain {
+		cfgCopy := s.cfg.Clone()
+		cfgCopy.Audio.Volume = gain
+		s.cfg = cfgCopy
 	}
 	p := s.player
 	s.mu.Unlock()
@@ -2755,7 +3358,7 @@ func (s *Session) AdjustVolume(volume *float32, delta *float32) error {
 	if volume == nil && delta == nil {
 		return errors.New("either volume or delta must be specified")
 	}
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	curVol := float32(1.0)
 	if cfg != nil && cfg.Audio.Volume > 0 {
 		curVol = cfg.Audio.Volume
@@ -2950,6 +3553,8 @@ func (s *Session) buildLogEntry(event *chat.Event, rawText string, rawEmotes []c
 		UserID:         event.UserID,
 		UserName:       event.UserName,
 		DisplayName:    displayName,
+		AvatarURL:      strings.TrimSpace(event.AvatarURL),
+		UserColor:      chat.NormalizeHexColor(event.UserColor),
 		Roles:          event.Roles,
 		RawText:        rawText,
 		Emotes:         emotesCopy,
@@ -3024,7 +3629,7 @@ func (s *Session) syncAndEnrichFollowerRole(event *chat.Event) {
 	if slices.ContainsFunc(event.Roles, func(r string) bool { return strings.EqualFold(r, "follower") }) {
 		return
 	}
-	if s.shouldIgnoreForBotsOrViewers(event, s.Config()) {
+	if s.shouldIgnoreForBotsOrViewers(event, s.ConfigSnapshot()) {
 		return
 	}
 
@@ -3181,13 +3786,23 @@ func formatEventLogRawTextAndEmotes(event *chat.Event) (string, []chat.EmoteSpan
 			return prefix + msg, shiftEmoteSpans(rawEmotes, utf8.RuneCountInString(prefix))
 		}
 		return base, nil
-	case chat.EventKindRaid:
+	case chat.EventKindRaid, chat.EventKindOutgoingRaid:
 		if msg != "" {
 			return msg, rawEmotes
 		}
 		count := event.Count
 		if count <= 0 {
 			count = 1
+		}
+		if event.Kind == chat.EventKindOutgoingRaid {
+			target := strings.TrimSpace(event.DisplayName)
+			if target == "" {
+				target = strings.TrimSpace(event.UserName)
+			}
+			if target != "" {
+				return fmt.Sprintf("Raided %s with %d viewers", target, count), nil
+			}
+			return fmt.Sprintf("Outgoing raid with %d viewers", count), nil
 		}
 		return fmt.Sprintf("Raided with %d viewers", count), nil
 	case chat.EventKindRedemption:
@@ -3308,6 +3923,11 @@ func formatEventLogRawTextAndEmotes(event *chat.Event) (string, []chat.EmoteSpan
 			return msg, rawEmotes
 		}
 		return "Shared the stream", nil
+	case chat.EventKindLike:
+		if msg != "" {
+			return msg, rawEmotes
+		}
+		return formatTikTokLikeText(event.Count), nil
 	default:
 		return event.Text, rawEmotes
 	}
@@ -3389,6 +4009,13 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		}
 	}
 	s.syncAndEnrichFollowerRole(event)
+	if !testing.Testing() && strings.TrimSpace(event.AvatarURL) == "" && strings.EqualFold(event.Platform, "kick") && s.kickConnector != nil {
+		avCtx, avCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		if av := s.kickConnector.LookupAvatarByUserID(avCtx, event.UserID, event.Channel, event.UserName); av != "" {
+			event.AvatarURL = av
+		}
+		avCancel()
+	}
 	ignoredOrBot := s.shouldIgnoreForBotsOrViewers(event, cfg)
 	rawText, rawEmotes := formatEventLogRawTextAndEmotes(event)
 	consumedByBot := false
@@ -3396,6 +4023,11 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		evCopy := *event
 		evCopy.IsBotSignal = ignoredOrBot
 		consumedByBot = s.botEngine.OnEvent(&evCopy)
+	}
+	if s.sbServer != nil && s.sbServer.IsActive() {
+		evCopy := *event
+		evCopy.IsBotSignal = ignoredOrBot
+		s.sbServer.BroadcastChatEvent(&evCopy)
 	}
 	if s.pluginMgr != nil {
 		evCopy := *event
@@ -3408,6 +4040,10 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 			if notif, hasNotif := pCfg.Notifications[string(chat.EventKindLike)]; hasNotif && notif.Enabled {
 				likeEnabled = true
 			}
+		}
+		if s.tiktokLikes != nil && strings.EqualFold(event.Platform, "tiktok") {
+			emitFeed := !ignoredOrBot && !likeEnabled && cfg.WebSocket.ChatOverlayShowTikTokLikesFeed
+			s.tiktokLikes.RecordLike(event, emitFeed)
 		}
 		if !likeEnabled {
 			return nil
@@ -3456,7 +4092,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 				}
 				if notif.Threshold > 0 {
 					val := event.Amount
-					if event.Kind == chat.EventKindRaid || event.Kind == chat.EventKindGiftSub || event.Kind == chat.EventKindWatchStreak || (event.Kind == chat.EventKindGift && val == 0) || (event.Kind == chat.EventKindBitsBadgeTier && val == 0) {
+					if event.Kind == chat.EventKindRaid || event.Kind == chat.EventKindOutgoingRaid || event.Kind == chat.EventKindGiftSub || event.Kind == chat.EventKindWatchStreak || (event.Kind == chat.EventKindGift && val == 0) || (event.Kind == chat.EventKindBitsBadgeTier && val == 0) {
 						val = float64(event.Count)
 					}
 					if val < notif.Threshold {
@@ -3521,8 +4157,18 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 				},
 			)
 			if shouldTrans {
-				tCtx, tCancel := context.WithTimeout(context.Background(), translate.DefaultTimeout)
 				chain := s.buildTranslationChain(cfg)
+				chatTimeout := translate.DefaultTimeout
+				for _, opt := range chain {
+					switch config.NormalizeTranslationProvider(opt.Provider) {
+					case config.TranslationProviderRemote, config.TranslationProviderOllama, config.TranslationProviderLibreTranslate:
+						chatTimeout = 15 * time.Second
+					}
+					if chatTimeout > translate.DefaultTimeout {
+						break
+					}
+				}
+				tCtx, tCancel := context.WithTimeout(context.Background(), chatTimeout)
 				res, tErr := tr.TranslateChain(tCtx, probeText, cfg.Translation.TargetLang, detectedLang, cfg.Translation.RoutingMode, chain)
 				tCancel()
 				if tErr != nil {
@@ -3689,6 +4335,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	}
 	if !s.IsPanicked() && s.router != nil {
 		s.router.RecordSpoken(event, cfg)
+		s.router.RecordChatterVoice(event, resolved.VoiceID)
 	}
 
 	s.mu.RLock()
@@ -3710,6 +4357,10 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
 	if modEvent == nil || s.queue == nil {
 		return
+	}
+	if s.sbServer != nil && s.sbServer.IsActive() {
+		modCopy := *modEvent
+		s.sbServer.BroadcastModerationEvent(&modCopy)
 	}
 	if s.pluginMgr != nil {
 		modCopy := *modEvent
@@ -3770,24 +4421,37 @@ func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
 
 // PlaySoundFile decodes and plays an audio file (.wav or .mp3) through the active Session audio player.
 func (s *Session) PlaySoundFile(path string) error {
-	if s.IsPanicked() {
-		return nil
-	}
-	clean := strings.TrimSpace(path)
-	if clean == "" {
-		return errors.New("sound file path cannot be empty")
-	}
-	samples, rate, err := audio.LoadAlertSoundFile(clean)
-	if err != nil {
-		return err
-	}
+	_, err := s.PlaySoundFileWithOptions(context.Background(), path, 1.0, false)
+	return err
+}
+
+// PlaySoundFileWithOptions decodes and plays a .wav or .mp3 file with gain scaling and optional blocking until completion.
+func (s *Session) PlaySoundFileWithOptions(ctx context.Context, path string, volume float32, finishBeforeContinuing bool) (float64, error) {
+	return s.PlaySoundWithOptions(ctx, "", "", path, volume, finishBeforeContinuing)
+}
+
+// ConnectedOutboundChatPlatforms returns currently connected outbound chat platform IDs in canonical order.
+func (s *Session) ConnectedOutboundChatPlatforms() []string {
 	s.mu.RLock()
-	player := s.player
+	tw := s.twitchConnector
+	yt := s.youtubeConnector
+	kk := s.kickConnector
 	s.mu.RUnlock()
-	if player == nil {
-		return nil
+
+	var out []string
+	if tw != nil && (tw.Status() == twitch.StatusConnected || tw.Status() == twitch.StatusWaitingForStream) {
+		out = append(out, "twitch")
 	}
-	return player.Play(samples, rate)
+	if yt != nil && yt.Status() == youtube.StatusConnected {
+		out = append(out, "youtube")
+	}
+	if kk != nil && (kk.Status() == kick.StatusConnected || kk.Status() == kick.StatusWaitingForStream) {
+		out = append(out, "kick")
+	}
+	if s.isTikTokOutboundChatReady() {
+		out = append(out, "tiktok")
+	}
+	return out
 }
 
 // SendPlatformChat dispatches an outbound chat message, reply, or announcement to the specified platform connector.
@@ -3811,6 +4475,11 @@ func (s *Session) SendPlatformChat(ctx context.Context, platform, _ string, text
 			return errors.New("kick connector unavailable")
 		}
 		return s.kickConnector.SendChatMessage(ctx, text, replyToMsgID)
+	case "tiktok":
+		if s.tiktokConnector == nil {
+			return errors.New("tiktok connector unavailable")
+		}
+		return s.tiktokConnector.SendChatMessage(ctx, text)
 	default:
 		return fmt.Errorf("unsupported outbound chat platform %q", platform)
 	}
@@ -3818,21 +4487,53 @@ func (s *Session) SendPlatformChat(ctx context.Context, platform, _ string, text
 
 // ListExternalActions implements ws.ActionProvider, enumerating enabled/configured Bot Actions and loaded Plugin Actions.
 func (s *Session) ListExternalActions() ws.ExternalActionCatalog {
-	cfg := s.Config()
+	s.mu.RLock()
+	var botActions []ws.ExternalBotAction
+	if s.cfg != nil && len(s.cfg.Bot.Actions) > 0 {
+		botActions = make([]ws.ExternalBotAction, 0, len(s.cfg.Bot.Actions))
+		for _, a := range s.cfg.Bot.Actions {
+			defVis := bot.DefaultBotActionVisual(a)
+			botActions = append(botActions, ws.ExternalBotAction{
+				ID:           a.ID,
+				Name:         a.Name,
+				Enabled:      a.Enabled,
+				QueueID:      a.QueueID,
+				DefaultTitle: defVis.Title,
+				DefaultColor: defVis.Color,
+				DefaultImage: defVis.Image,
+				HideTitle:    true,
+			})
+		}
+	} else {
+		botActions = make([]ws.ExternalBotAction, 0)
+	}
+	botEng := s.botEngine
+	plugMgr := s.pluginMgr
+	s.mu.RUnlock()
+
 	cat := ws.ExternalActionCatalog{
-		BotActions:    make([]ws.ExternalBotAction, 0, len(cfg.Bot.Actions)),
+		BotActions:    botActions,
 		PluginActions: make([]ws.ExternalPluginAction, 0),
 	}
-	for _, a := range cfg.Bot.Actions {
-		cat.BotActions = append(cat.BotActions, ws.ExternalBotAction{
-			ID:      a.ID,
-			Name:    a.Name,
-			Enabled: a.Enabled,
-			QueueID: a.QueueID,
-		})
+	if botEng != nil {
+		for i := range cat.BotActions {
+			if live, ok := botEng.ActionVisual(cat.BotActions[i].ID); ok {
+				cat.BotActions[i].Visual = &ws.ExternalActionVisual{
+					Title:           live.Title,
+					Subtitle:        live.Subtitle,
+					Color:           live.Color,
+					BackgroundColor: live.BackgroundColor,
+					Image:           live.Image,
+					State:           live.State,
+					HasProgress:     live.HasProgress,
+					ProgressPercent: live.ProgressPercent,
+					FeedbackValue:   live.FeedbackValue,
+				}
+			}
+		}
 	}
-	if s.pluginMgr != nil {
-		for _, p := range s.pluginMgr.Plugins() {
+	if plugMgr != nil {
+		for _, p := range plugMgr.Plugins() {
 			if p.State != pluginhost.StatusRunning {
 				continue
 			}
@@ -3841,16 +4542,17 @@ func (s *Session) ListExternalActions() ws.ExternalActionCatalog {
 					continue
 				}
 				ext := ws.ExternalPluginAction{
-					PluginUUID:   p.UUID,
-					PluginName:   p.Name,
-					ActionID:     ad.GetId(),
-					ActionName:   ad.GetName(),
-					Description:  ad.GetDescription(),
-					Controllers:  slices.Clone(ad.GetControllers()),
-					DefaultTitle: ad.GetDefaultTitle(),
-					DefaultColor: ad.GetDefaultColor(),
-					DefaultImage: ad.GetDefaultImage(),
-					HideTitle:    ad.GetHideTitle(),
+					PluginUUID:     p.UUID,
+					PluginName:     p.Name,
+					ActionID:       ad.GetId(),
+					ActionName:     ad.GetName(),
+					Description:    ad.GetDescription(),
+					Controllers:    slices.Clone(ad.GetControllers()),
+					DefaultTitle:   ad.GetDefaultTitle(),
+					DefaultColor:   ad.GetDefaultColor(),
+					DefaultImage:   ad.GetDefaultImage(),
+					HideTitle:      ad.GetHideTitle(),
+					SettingsSchema: convertPluginParamsSchema(ad.GetParamsSchema()),
 				}
 				if av := p.ActionVisuals[ad.GetId()]; av != nil {
 					ext.Visual = &ws.ExternalActionVisual{
@@ -3870,6 +4572,81 @@ func (s *Session) ListExternalActions() ws.ExternalActionCatalog {
 		}
 	}
 	return cat
+}
+
+func convertPluginParamsSchema(fields []*pluginv1.SettingField) []ws.ExternalActionSettingField {
+	if len(fields) == 0 {
+		return nil
+	}
+	out := make([]ws.ExternalActionSettingField, 0, len(fields))
+	for _, sf := range fields {
+		if sf == nil || strings.TrimSpace(sf.GetKey()) == "" {
+			continue
+		}
+		var fieldType string
+		switch sf.GetType() {
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_SELECT:
+			fieldType = "select"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER:
+			fieldType = "number"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL:
+			fieldType = "bool"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_MULTILINE:
+			fieldType = "multiline"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_COLOR:
+			fieldType = "color"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE:
+			fieldType = "file"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_PASSWORD:
+			fieldType = "password"
+		case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_INFO,
+			pluginv1.SettingFieldType_SETTING_FIELD_TYPE_LINK,
+			pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BUTTON:
+			continue
+		default:
+			fieldType = "text"
+		}
+		var defVal any
+		if dv := sf.GetDefaultValue(); dv != nil {
+			switch k := dv.Kind.(type) {
+			case *pluginv1.SettingValue_StringVal:
+				defVal = k.StringVal
+			case *pluginv1.SettingValue_NumberVal:
+				defVal = k.NumberVal
+			case *pluginv1.SettingValue_BoolVal:
+				defVal = k.BoolVal
+			}
+		}
+		var opts []ws.ExternalActionSettingOption
+		if rawOpts := sf.GetOptions(); len(rawOpts) > 0 {
+			opts = make([]ws.ExternalActionSettingOption, 0, len(rawOpts))
+			for _, o := range rawOpts {
+				if o == nil {
+					continue
+				}
+				opts = append(opts, ws.ExternalActionSettingOption{
+					Label: o.GetLabel(),
+					Value: o.GetValue(),
+				})
+			}
+		}
+		out = append(out, ws.ExternalActionSettingField{
+			Key:            sf.GetKey(),
+			Label:          sf.GetLabel(),
+			Type:           fieldType,
+			Section:        sf.GetSection(),
+			Default:        defVal,
+			Placeholder:    sf.GetPlaceholder(),
+			Help:           sf.GetHelp(),
+			Options:        opts,
+			FileExtensions: slices.Clone(sf.GetFileExtensions()),
+			Required:       sf.GetRequired(),
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // RunExternalBotAction implements ws.ActionProvider, dispatching a configured Bot Automation action.
@@ -3941,6 +4718,12 @@ func (s *Session) ModeratePlatformUser(ctx context.Context, platform, action, us
 		if s.kickConnector == nil {
 			return errors.New("kick connector unavailable")
 		}
+		targetID := strings.TrimSpace(userID)
+		if targetID == "" && strings.TrimSpace(userName) != "" && (act == "timeout" || act == "ban" || act == "unban" || act == "untimeout") {
+			if chInfo, exists, lErr := s.kickConnector.LookupChannel(ctx, userName); lErr == nil && exists && chInfo.BroadcasterUserID > 0 {
+				targetID = strconv.FormatInt(chInfo.BroadcasterUserID, 10)
+			}
+		}
 		switch act {
 		case "delete", "delete_message":
 			return s.kickConnector.DeleteChatMessage(ctx, messageID)
@@ -3948,9 +4731,11 @@ func (s *Session) ModeratePlatformUser(ctx context.Context, platform, action, us
 			if durationSec <= 0 {
 				durationSec = 600
 			}
-			return s.kickConnector.BanOrTimeoutUser(ctx, userID, durationSec, reason)
+			return s.kickConnector.BanOrTimeoutUser(ctx, targetID, durationSec, reason)
 		case "ban":
-			return s.kickConnector.BanOrTimeoutUser(ctx, userID, 0, reason)
+			return s.kickConnector.BanOrTimeoutUser(ctx, targetID, 0, reason)
+		case "unban", "untimeout":
+			return s.kickConnector.UnbanUser(ctx, targetID)
 		default:
 			return fmt.Errorf("unsupported kick moderation action %q", action)
 		}
@@ -3976,24 +4761,149 @@ func (s *Session) UpdatePlatformRedemptionStatus(ctx context.Context, platform, 
 	}
 }
 
-// ExecutePlatformAction executes a validated platform-native bot sub-action (e.g., Twitch shoutout, clip, marker, channel info).
+// PlatformPermissionNotice describes a connected platform account whose stored OAuth token lacks newly added Bot Action scopes.
+type PlatformPermissionNotice struct {
+	Platform      string
+	DisplayName   string
+	MissingScopes []string
+	Summary       string
+}
+
+// MissingPlatformActionScopes returns any missing OAuth scopes on a connected broadcaster account for the specified platform action.
+func (s *Session) MissingPlatformActionScopes(platform, operation string) []string {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		plat = "twitch"
+	}
+	switch plat {
+	case "twitch":
+		if s.twitchOAuth == nil || !s.twitchOAuth.HasToken() {
+			return nil
+		}
+		return s.twitchOAuth.MissingScopes(twitch.RequiredScopesForAction(operation))
+	case "kick":
+		if s.kickOAuth == nil || !s.kickOAuth.HasToken() {
+			return nil
+		}
+		return s.kickOAuth.MissingScopes(kick.RequiredScopesForAction(operation))
+	default:
+		return nil
+	}
+}
+
+// PendingPlatformPermissionUpdates returns connected platform accounts that are missing newly required Bot Action scopes.
+func (s *Session) PendingPlatformPermissionUpdates() []PlatformPermissionNotice {
+	var out []PlatformPermissionNotice
+	if s.twitchOAuth != nil && s.twitchOAuth.HasToken() {
+		if missing := s.twitchOAuth.MissingScopes(twitch.BotWriteTwitchScopes); len(missing) > 0 {
+			out = append(out, PlatformPermissionNotice{
+				Platform:      "twitch",
+				DisplayName:   "Twitch",
+				MissingScopes: missing,
+				Summary:       "New Twitch bot permissions available (Chat Modes, Shield Mode, Commercials, Raids, Announcements, Rewards).",
+			})
+		}
+	}
+	if s.twitchBotOAuth != nil && s.twitchBotOAuth.HasToken() {
+		if missing := s.twitchBotOAuth.MissingScopes(twitch.BotAccountTwitchScopes); len(missing) > 0 {
+			out = append(out, PlatformPermissionNotice{
+				Platform:      "twitch",
+				DisplayName:   "Twitch Bot",
+				MissingScopes: missing,
+				Summary:       "Secondary Twitch bot account is missing chat/moderation permissions (Chat Modes, Shield Mode, Clear Chat, Announcements, Shoutouts).",
+			})
+		}
+	}
+	if s.kickOAuth != nil && s.kickOAuth.HasToken() {
+		if missing := s.kickOAuth.MissingScopes(kick.BotWriteKickScopes); len(missing) > 0 {
+			out = append(out, PlatformPermissionNotice{
+				Platform:      "kick",
+				DisplayName:   "Kick",
+				MissingScopes: missing,
+				Summary:       "New Kick bot permissions available (Update Stream Title/Category, Toggle Channel Rewards, Run Ad Break).",
+			})
+		}
+	}
+	return out
+}
+
+// ExecutePlatformAction executes a validated platform-native bot sub-action across Twitch, YouTube, and Kick.
 func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformActionRequest) (bot.PlatformActionResult, error) {
 	plat := strings.ToLower(strings.TrimSpace(req.Platform))
 	if plat == "" {
 		plat = "twitch"
 	}
-	if plat != "twitch" {
+	op := strings.ToLower(strings.TrimSpace(req.Operation))
+
+	if missing := s.MissingPlatformActionScopes(plat, op); len(missing) > 0 {
+		disp := "Twitch"
+		switch plat {
+		case "kick":
+			disp = "Kick"
+		case "youtube":
+			disp = "YouTube"
+		}
+		return bot.PlatformActionResult{}, fmt.Errorf(
+			"missing %s OAuth permission (%s) — reconnect in Settings → Platforms → %s",
+			disp, strings.Join(missing, ", "), disp,
+		)
+	}
+
+	switch plat {
+	case "twitch":
+		return s.executeTwitchPlatformAction(ctx, op, req)
+	case "youtube":
+		return s.executeYouTubePlatformAction(ctx, op, req)
+	case "kick":
+		return s.executeKickPlatformAction(ctx, op, req)
+	default:
 		return bot.PlatformActionResult{}, fmt.Errorf("platform actions are not supported on %q", plat)
 	}
+}
+
+func (s *Session) executeTwitchPlatformAction(ctx context.Context, op string, req bot.PlatformActionRequest) (bot.PlatformActionResult, error) {
 	if s.twitchConnector == nil {
 		return bot.PlatformActionResult{}, errors.New("twitch connector unavailable")
 	}
 
-	op := strings.ToLower(strings.TrimSpace(req.Operation))
 	switch op {
-	case "lookup_user":
+	case "lookup_user", "lookup_user_by_id":
 		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
-		info, exists, err := s.twitchConnector.LookupUser(ctx, target)
+		var (
+			info   twitch.UserInfo
+			exists bool
+			err    error
+		)
+		if op == "lookup_user_by_id" || strings.EqualFold(strings.TrimSpace(req.Mode), "by_id") {
+			info, exists, err = s.twitchConnector.LookupUserByID(ctx, target)
+		} else {
+			info, exists, err = s.twitchConnector.LookupUser(ctx, target)
+		}
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		res := bot.PlatformActionResult{
+			ResolvedUser:    info.Login,
+			ResolvedDisplay: info.DisplayName,
+			ResolvedID:      info.ID,
+			ProfileImageURL: info.ProfileImageURL,
+			Description:     info.Description,
+			BroadcasterType: info.BroadcasterType,
+			CreatedAt:       info.CreatedAt,
+			UserExists:      &exists,
+		}
+		if exists && info.ID != "" {
+			if chInfo, found, chErr := s.twitchConnector.GetChannelInfo(ctx, info.ID, info.Login); chErr == nil && found {
+				res.StreamTitle = chInfo.Title
+				res.Category = chInfo.Category
+				res.CategoryID = chInfo.CategoryID
+				res.Tags = chInfo.Tags
+			}
+		}
+		return res, nil
+
+	case "broadcaster_info":
+		info, err := s.twitchConnector.GetBroadcasterInfo(ctx)
 		if err != nil {
 			return bot.PlatformActionResult{}, err
 		}
@@ -4001,15 +4911,101 @@ func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformAct
 			ResolvedUser:    info.Login,
 			ResolvedDisplay: info.DisplayName,
 			ResolvedID:      info.ID,
-			UserExists:      &exists,
+			StreamTitle:     info.Title,
+			Category:        info.Game,
+		}, nil
+
+	case "follow_age":
+		info, err := s.twitchConnector.GetFollowAge(ctx, req.Target)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		following := info.Following
+		return bot.PlatformActionResult{
+			ResolvedUser:    info.UserLogin,
+			ResolvedDisplay: info.UserName,
+			ResolvedID:      info.UserID,
+			IsFollowing:     &following,
+			FollowedAt:      info.FollowedAt,
 		}, nil
 
 	case "shoutout":
 		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
 		if target == "" {
-			return bot.PlatformActionResult{}, errors.New("shoutout target username is required")
+			return bot.PlatformActionResult{}, errors.New("shoutout target username or id is required")
 		}
-		resolvedUser, resolvedID, err := s.twitchConnector.SendShoutoutAs(ctx, "", target, req.SendAs)
+		targetID, targetLogin := "", target
+		if strings.EqualFold(strings.TrimSpace(req.Mode), "by_id") {
+			targetID, targetLogin = target, ""
+		}
+		resolvedUser, resolvedID, err := s.twitchConnector.SendShoutoutAs(ctx, targetID, targetLogin, req.SendAs)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{
+			ResolvedUser: resolvedUser,
+			ResolvedID:   resolvedID,
+		}, nil
+
+	case "announcement":
+		msg := strings.TrimSpace(req.Text)
+		if msg == "" {
+			return bot.PlatformActionResult{}, errors.New("announcement message text is required")
+		}
+		if err := s.twitchConnector.SendAnnouncementAs(ctx, msg, req.Color, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "toggle_reward":
+		rewardKey := strings.TrimSpace(req.RewardID)
+		if rewardKey == "" {
+			rewardKey = strings.TrimSpace(req.Target)
+		}
+		resolvedTitle, err := s.twitchConnector.UpdateCustomRewardState(ctx, rewardKey, req.Mode)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{ResolvedTitle: resolvedTitle}, nil
+
+	case "clear_chat":
+		if err := s.twitchConnector.ClearChatAs(ctx, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "chat_mode":
+		if err := s.twitchConnector.UpdateChatSettingsAs(ctx, req.Mode, req.Duration, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "shield_mode":
+		active := !strings.EqualFold(strings.TrimSpace(req.Mode), "off")
+		if err := s.twitchConnector.SetShieldModeAs(ctx, active, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "commercial":
+		if err := s.twitchConnector.StartCommercial(ctx, req.Duration); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "raid":
+		if strings.EqualFold(strings.TrimSpace(req.Mode), "cancel") {
+			if err := s.twitchConnector.CancelRaid(ctx); err != nil {
+				return bot.PlatformActionResult{}, err
+			}
+			return bot.PlatformActionResult{}, nil
+		}
+		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
+		targetID, targetLogin := "", target
+		if strings.EqualFold(strings.TrimSpace(req.Mode), "by_id") {
+			targetID, targetLogin = target, ""
+		}
+		resolvedUser, resolvedID, err := s.twitchConnector.StartRaid(ctx, targetID, targetLogin)
 		if err != nil {
 			return bot.PlatformActionResult{}, err
 		}
@@ -4049,10 +5045,14 @@ func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformAct
 		}
 		catID := ""
 		if catInput != "" {
-			var err error
-			catID, err = s.twitchConnector.ResolveGameID(ctx, catInput)
-			if err != nil {
-				return bot.PlatformActionResult{}, err
+			if strings.EqualFold(strings.TrimSpace(req.Mode), "game_id") {
+				catID = catInput
+			} else {
+				var err error
+				catID, err = s.twitchConnector.ResolveGameID(ctx, catInput)
+				if err != nil {
+					return bot.PlatformActionResult{}, err
+				}
 			}
 		}
 		if err := s.twitchConnector.ModifyChannelInfo(ctx, title, catID, tags); err != nil {
@@ -4060,9 +5060,449 @@ func (s *Session) ExecutePlatformAction(ctx context.Context, req bot.PlatformAct
 		}
 		return bot.PlatformActionResult{}, nil
 
+	case "create_poll":
+		pollID, err := s.twitchConnector.CreatePoll(ctx, req.Text, req.Choices, req.Duration, req.Cost)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{ResolvedID: pollID}, nil
+
+	case "end_poll":
+		pollID := strings.TrimSpace(req.ExtraID)
+		if pollID == "" {
+			pollID = strings.TrimSpace(req.Target)
+		}
+		if err := s.twitchConnector.EndPoll(ctx, pollID, req.Mode); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "create_prediction":
+		predID, err := s.twitchConnector.CreatePrediction(ctx, req.Text, req.Choices, req.Duration)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{ResolvedID: predID}, nil
+
+	case "end_prediction":
+		predID := strings.TrimSpace(req.ExtraID)
+		if predID == "" {
+			predID = strings.TrimSpace(req.Target)
+		}
+		if err := s.twitchConnector.EndPrediction(ctx, predID, req.Mode, req.Prompt); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "whisper":
+		if err := s.twitchConnector.SendWhisperAs(ctx, "", req.Target, req.Text, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "warn_user":
+		reason := strings.TrimSpace(req.Description)
+		if reason == "" {
+			reason = strings.TrimSpace(req.Text)
+		}
+		if err := s.twitchConnector.WarnUserAs(ctx, "", req.Target, reason, req.SendAs); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "add_moderator":
+		if err := s.twitchConnector.AddModerator(ctx, "", req.Target); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "remove_moderator":
+		if err := s.twitchConnector.RemoveModerator(ctx, "", req.Target); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "add_vip":
+		if err := s.twitchConnector.AddVIP(ctx, "", req.Target); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "remove_vip":
+		if err := s.twitchConnector.RemoveVIP(ctx, "", req.Target); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "list_vips":
+		vips, err := s.twitchConnector.ListVIPs(ctx)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		raw, err := json.Marshal(vips)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{JSONResult: string(raw)}, nil
+
+	case "get_clips":
+		clipOpts := twitch.ClipQueryOptions{
+			StartedAt: strings.TrimSpace(req.Description),
+			EndedAt:   strings.TrimSpace(req.Color),
+			First:     req.Cost,
+		}
+		if clipOpts.First <= 0 {
+			clipOpts.First = req.Duration
+		}
+		switch strings.ToLower(strings.TrimSpace(req.Mode)) {
+		case "game":
+			gID := strings.TrimSpace(req.ExtraID)
+			if gID == "" {
+				gID = strings.TrimSpace(req.Target)
+			}
+			clipOpts.GameID = gID
+		case "user":
+			clipOpts.BroadcasterLogin = strings.TrimSpace(req.Target)
+		case "user_id":
+			clipOpts.BroadcasterID = strings.TrimSpace(req.Target)
+		}
+		switch strings.ToLower(strings.TrimSpace(req.ExtraID)) {
+		case "featured_true":
+			v := true
+			clipOpts.IsFeatured = &v
+		case "featured_false":
+			v := false
+			clipOpts.IsFeatured = &v
+		}
+		clips, err := s.twitchConnector.GetClips(ctx, clipOpts)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		raw, err := json.Marshal(clips)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{JSONResult: string(raw)}, nil
+
+	case "update_reward":
+		rewardKey := strings.TrimSpace(req.RewardID)
+		if rewardKey == "" {
+			rewardKey = strings.TrimSpace(req.Target)
+		}
+		valInt := req.Cost
+		if valInt == 0 {
+			valInt = req.Duration
+		}
+		promptVal := req.Prompt
+		if promptVal == "" {
+			promptVal = req.Description
+		}
+		var upd twitch.CustomRewardUpdate
+		switch strings.ToLower(strings.TrimSpace(req.Mode)) {
+		case "title":
+			t := req.Text
+			upd.Title = &t
+		case "prompt":
+			p := promptVal
+			upd.Prompt = &p
+		case "color":
+			clr := strings.TrimSpace(req.Color)
+			upd.BackgroundColor = &clr
+		case "cost":
+			cVal := valInt
+			upd.Cost = &cVal
+			upd.CostAdditive = req.Additive
+		case "cooldown":
+			cdVal := valInt
+			upd.GlobalCooldownSec = &cdVal
+			upd.CooldownAdditive = req.Additive
+		case "max_per_stream":
+			mps := valInt
+			upd.MaxPerStream = &mps
+			upd.MaxPerStreamAdditive = req.Additive
+		case "max_per_user_per_stream":
+			mpups := valInt
+			upd.MaxPerUserPerStream = &mpups
+			upd.MaxPerUserAdditive = req.Additive
+		default: // "all"
+			if req.Text != "" {
+				t := req.Text
+				upd.Title = &t
+			}
+			if promptVal != "" {
+				p := promptVal
+				upd.Prompt = &p
+			}
+			if strings.TrimSpace(req.Color) != "" {
+				clr := strings.TrimSpace(req.Color)
+				upd.BackgroundColor = &clr
+			}
+			if valInt > 0 {
+				cVal := valInt
+				upd.Cost = &cVal
+			}
+		}
+		if err := s.twitchConnector.UpdateCustomReward(ctx, rewardKey, upd); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "automod_resolve":
+		msgID := strings.TrimSpace(req.Target)
+		if msgID == "" {
+			return bot.PlatformActionResult{}, errors.New("held message id is required")
+		}
+		action := strings.ToUpper(strings.TrimSpace(req.Mode))
+		if action == "" {
+			action = "ALLOW"
+		}
+		if err := s.twitchConnector.ResolveAutoModMessage(ctx, msgID, action); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "viewer_count":
+		cnt, live, err := s.twitchConnector.GetStreamViewerCount(ctx)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{IntResult: cnt, BoolResult: &live}, nil
+
+	case "follower_count":
+		cnt, err := s.twitchConnector.GetFollowerCount(ctx)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{IntResult: cnt}, nil
+
+	case "team_info":
+		teams, err := s.twitchConnector.GetChannelTeams(ctx, req.Target)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		raw, err := json.Marshal(teams)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{JSONResult: string(raw)}, nil
+
+	case "random_users":
+		chatters, err := s.twitchConnector.GetChatters(ctx, 100)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		want := max(1, req.Count)
+		picked := make([]twitch.UserInfo, 0, min(want, len(chatters)))
+		if len(chatters) > 0 {
+			perm := rand.Perm(len(chatters))
+			for i := range min(want, len(chatters)) {
+				picked = append(picked, chatters[perm[i]])
+			}
+		}
+		raw, err := json.Marshal(picked)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{JSONResult: string(raw)}, nil
+
+	case "present_user":
+		chatters, err := s.twitchConnector.GetChatters(ctx, 100)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		payload := struct {
+			Total int              `json:"total"`
+			User  *twitch.UserInfo `json:"user,omitempty"`
+		}{Total: len(chatters)}
+		if len(chatters) > 0 {
+			idx := req.Count
+			if idx < 0 || idx >= len(chatters) {
+				idx = 0
+			}
+			u := chatters[idx]
+			payload.User = &u
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{JSONResult: string(raw)}, nil
+
+	case "toggle_reward_group":
+		groupName := strings.TrimSpace(req.Target)
+		if groupName == "" {
+			return bot.PlatformActionResult{}, errors.New("reward group name is required")
+		}
+		rewards, err := s.twitchConnector.ListCustomRewards(ctx)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		var matched []twitch.CustomReward
+		prefix := "[" + strings.ToLower(groupName) + "]"
+		for _, r := range rewards {
+			t := strings.TrimSpace(r.Title)
+			if strings.EqualFold(t, groupName) || strings.HasPrefix(strings.ToLower(t), prefix) {
+				matched = append(matched, r)
+			}
+		}
+		if len(matched) == 0 {
+			lowGroup := strings.ToLower(groupName)
+			for _, r := range rewards {
+				if strings.Contains(strings.ToLower(r.Title), lowGroup) {
+					matched = append(matched, r)
+				}
+			}
+		}
+		for _, r := range matched {
+			if _, updErr := s.twitchConnector.UpdateCustomRewardState(ctx, r.ID, req.Mode); updErr != nil {
+				return bot.PlatformActionResult{}, updErr
+			}
+		}
+		return bot.PlatformActionResult{IntResult: len(matched)}, nil
+
+	case "add_channel_tag":
+		if err := s.twitchConnector.AddChannelTag(ctx, req.Text); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "remove_channel_tag":
+		if err := s.twitchConnector.RemoveChannelTag(ctx, req.Text); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
+	case "add_blocked_term":
+		if err := s.twitchConnector.AddBlockedTerm(ctx, req.Text); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+
 	default:
 		return bot.PlatformActionResult{}, fmt.Errorf("unsupported twitch platform action %q", req.Operation)
 	}
+}
+
+func (s *Session) executeYouTubePlatformAction(ctx context.Context, op string, req bot.PlatformActionRequest) (bot.PlatformActionResult, error) {
+	if s.youtubeConnector == nil {
+		return bot.PlatformActionResult{}, errors.New("youtube connector unavailable")
+	}
+	switch op {
+	case "update_broadcast":
+		if err := s.youtubeConnector.UpdateBroadcastMetadata(ctx, req.Text, req.Description); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+	case "ad_break":
+		if err := s.youtubeConnector.InsertCuepoint(ctx, req.Duration); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+	default:
+		return bot.PlatformActionResult{}, fmt.Errorf("unsupported youtube platform action %q", req.Operation)
+	}
+}
+
+func (s *Session) executeKickPlatformAction(ctx context.Context, op string, req bot.PlatformActionRequest) (bot.PlatformActionResult, error) {
+	if s.kickConnector == nil {
+		return bot.PlatformActionResult{}, errors.New("kick connector unavailable")
+	}
+	switch op {
+	case "lookup_user":
+		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Target), "@"))
+		info, exists, err := s.kickConnector.LookupChannel(ctx, target)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		var idStr string
+		if info.BroadcasterUserID > 0 {
+			idStr = strconv.FormatInt(info.BroadcasterUserID, 10)
+		}
+		return bot.PlatformActionResult{
+			ResolvedUser:    info.Slug,
+			ResolvedDisplay: info.Username,
+			ResolvedID:      idStr,
+			StreamTitle:     info.StreamTitle,
+			Category:        info.Category,
+			UserExists:      &exists,
+		}, nil
+	case "update_channel_info":
+		if err := s.kickConnector.UpdateChannelInfo(ctx, req.Text, req.Category, req.Tags); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+	case "toggle_reward":
+		rewardKey := strings.TrimSpace(req.RewardID)
+		if rewardKey == "" {
+			rewardKey = strings.TrimSpace(req.Target)
+		}
+		resolvedTitle, err := s.kickConnector.UpdateCustomRewardState(ctx, rewardKey, req.Mode)
+		if err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{ResolvedTitle: resolvedTitle}, nil
+	case "ad_break":
+		if err := s.kickConnector.StartAdBreak(ctx, req.Duration); err != nil {
+			return bot.PlatformActionResult{}, err
+		}
+		return bot.PlatformActionResult{}, nil
+	default:
+		return bot.PlatformActionResult{}, fmt.Errorf("unsupported kick platform action %q", req.Operation)
+	}
+}
+
+// LookupBotBroadcasterInfo returns cached broadcaster identity (without blocking network I/O)
+// so Bot Automation events and commands expose broadcastUser, broadcastUserName, and broadcastUserId.
+func (s *Session) LookupBotBroadcasterInfo(platform string) (id, login, displayName string) {
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if plat == "" {
+		plat = "twitch"
+	}
+	switch plat {
+	case "twitch":
+		if s.twitchOAuth != nil && s.twitchOAuth.HasToken() {
+			uid, ulogin, udisp := s.twitchOAuth.StoredUser()
+			if uid != "" || ulogin != "" || udisp != "" {
+				return uid, ulogin, udisp
+			}
+		}
+		if s.twitchConnector != nil {
+			if ch := strings.TrimSpace(s.twitchConnector.Channel()); ch != "" {
+				return "", strings.ToLower(ch), ch
+			}
+		}
+	case "kick":
+		if s.kickOAuth != nil && s.kickOAuth.HasToken() {
+			if tok, err := s.kickOAuth.LoadToken(); err == nil && tok != nil {
+				var idStr string
+				if tok.BroadcasterUserID > 0 {
+					idStr = strconv.FormatInt(tok.BroadcasterUserID, 10)
+				}
+				disp := strings.TrimSpace(tok.Username)
+				slug := strings.TrimSpace(tok.Slug)
+				if disp == "" {
+					disp = slug
+				}
+				if idStr != "" || slug != "" || disp != "" {
+					return idStr, slug, disp
+				}
+			}
+		}
+		if s.kickConnector != nil {
+			if ch := strings.TrimSpace(s.kickConnector.Channel()); ch != "" {
+				return "", strings.ToLower(ch), ch
+			}
+		}
+	case "youtube":
+		if cfg := s.Config(); cfg != nil {
+			if platCfg, ok := cfg.Platforms["youtube"]; ok {
+				if ch := strings.TrimSpace(platCfg.AccountName); ch != "" {
+					return "", ch, ch
+				}
+			}
+		}
+	}
+	return "", "", ""
 }
 
 // LookupBotChannelInfo lazily fetches a broadcaster's current or most recent stream title and category
@@ -4205,4 +5645,1024 @@ func botVarToActionValue(kind, val string) *pluginv1.ActionValue {
 		}
 	}
 	return &pluginv1.ActionValue{Kind: &pluginv1.ActionValue_StringVal{StringVal: val}}
+}
+
+func (s *Session) handlePluginOBS(ctx context.Context, req *pluginv1.OBSRequest) (*pluginv1.OBSResponse, error) {
+	if s.botEngine == nil || s.botEngine.OBSClient() == nil {
+		return nil, errors.New("obs client unavailable")
+	}
+	client := s.botEngine.OBSClient()
+	op := strings.ToLower(strings.TrimSpace(req.GetOperation()))
+	if op == "" {
+		op = "raw"
+	}
+	switch op {
+	case "status":
+		return &pluginv1.OBSResponse{
+			Connected:        client.IsConnected(),
+			CurrentScene:     client.CurrentProgramScene(),
+			ResponseDataJson: "{}",
+		}, nil
+	case "connect":
+		if err := s.botEngine.ConnectOBS(ctx); err != nil {
+			return nil, err
+		}
+		return &pluginv1.OBSResponse{
+			Connected:        client.IsConnected(),
+			CurrentScene:     client.CurrentProgramScene(),
+			ResponseDataJson: "{}",
+		}, nil
+	case "disconnect":
+		s.botEngine.DisconnectOBS()
+		return &pluginv1.OBSResponse{
+			Connected:        client.IsConnected(),
+			CurrentScene:     client.CurrentProgramScene(),
+			ResponseDataJson: "{}",
+		}, nil
+	case "raw":
+		respData, err := client.CustomRequest(ctx, req.GetRequestType(), req.GetRequestDataJson())
+		if err != nil {
+			return nil, err
+		}
+		jsonStr := "{}"
+		if len(respData) > 0 {
+			if raw, mErr := json.Marshal(respData); mErr == nil {
+				jsonStr = string(raw)
+			}
+		}
+		return &pluginv1.OBSResponse{
+			Connected:        client.IsConnected(),
+			CurrentScene:     client.CurrentProgramScene(),
+			ResponseDataJson: jsonStr,
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported obs operation %q", req.GetOperation())
+	}
+}
+
+func (s *Session) handlePluginPlaySound(ctx context.Context, req *pluginv1.PlaySoundRequest) (*pluginv1.PlaySoundResponse, error) {
+	dur, err := s.PlaySoundFileWithOptions(ctx, req.GetFilePath(), req.GetVolume(), req.GetFinishBeforeContinuing())
+	if err != nil {
+		return nil, err
+	}
+	return &pluginv1.PlaySoundResponse{DurationSeconds: dur}, nil
+}
+
+func (s *Session) handlePluginGroup(req *pluginv1.GroupRequest) (*pluginv1.GroupResponse, error) {
+	if s.botEngine == nil || s.botEngine.Store() == nil {
+		return nil, errors.New("bot store unavailable")
+	}
+	st := s.botEngine.Store()
+	op := strings.ToLower(strings.TrimSpace(req.GetOperation()))
+	grp := strings.TrimSpace(req.GetGroupName())
+	plat := strings.ToLower(strings.TrimSpace(req.GetPlatform()))
+	if plat == "" {
+		plat = "twitch"
+	}
+	uid := strings.TrimSpace(req.GetUserId())
+	uname := strings.TrimSpace(req.GetUserName())
+
+	switch op {
+	case "exists":
+		return &pluginv1.GroupResponse{Result: st.GroupExists(grp)}, nil
+	case "add_group":
+		if err := st.AddGroup(grp); err != nil {
+			return nil, err
+		}
+		return &pluginv1.GroupResponse{Result: true}, nil
+	case "delete_group":
+		if err := st.DeleteGroup(grp); err != nil {
+			return nil, err
+		}
+		return &pluginv1.GroupResponse{Result: true}, nil
+	case "clear_group":
+		if err := st.ClearGroup(grp); err != nil {
+			return nil, err
+		}
+		return &pluginv1.GroupResponse{Result: true}, nil
+	case "list_groups":
+		return &pluginv1.GroupResponse{Result: true, Groups: st.ListGroups()}, nil
+	case "add_user":
+		if uid == "" {
+			uid = strings.ToLower(strings.TrimPrefix(uname, "@"))
+		}
+		if err := st.AddUserToGroup(grp, plat, uid, uname); err != nil {
+			return nil, err
+		}
+		return &pluginv1.GroupResponse{Result: true}, nil
+	case "remove_user":
+		var err error
+		if uid != "" {
+			err = st.RemoveUserFromGroup(grp, plat, uid)
+		} else {
+			err = st.RemoveUserFromGroupByName(grp, plat, uname)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &pluginv1.GroupResponse{Result: true}, nil
+	case "in_group":
+		var ok bool
+		if uid != "" {
+			ok = st.IsUserInGroup(grp, plat, uid)
+			if !ok && uname != "" {
+				ok = st.IsUserInGroupByName(grp, plat, uname)
+			}
+		} else {
+			ok = st.IsUserInGroupByName(grp, plat, uname)
+		}
+		return &pluginv1.GroupResponse{Result: ok}, nil
+	case "list_members":
+		members := st.ListGroupMembers(grp)
+		out := make([]*pluginv1.GroupMemberInfo, 0, len(members))
+		for _, m := range members {
+			out = append(out, &pluginv1.GroupMemberInfo{
+				GroupName: m.GroupName,
+				Platform:  m.Platform,
+				UserId:    m.UserID,
+				UserName:  m.UserName,
+			})
+		}
+		return &pluginv1.GroupResponse{Result: true, Members: out}, nil
+	default:
+		return nil, fmt.Errorf("unsupported group operation %q", req.GetOperation())
+	}
+}
+
+func (s *Session) handlePluginListVars(req *pluginv1.ListVarsRequest) (*pluginv1.ListVarsResponse, error) {
+	if s.botEngine == nil || s.botEngine.Store() == nil {
+		return nil, errors.New("bot store unavailable")
+	}
+	st := s.botEngine.Store()
+	if req.GetDeleteAll() && req.GetScope() == pluginv1.VarScope_VAR_SCOPE_USER_PERSISTENT {
+		if err := st.DeleteAllUserVarsByKey(req.GetPlatform(), req.GetKey()); err != nil {
+			return nil, err
+		}
+		return &pluginv1.ListVarsResponse{}, nil
+	}
+
+	var items []*pluginv1.VarItem
+	switch req.GetScope() {
+	case pluginv1.VarScope_VAR_SCOPE_USER_PERSISTENT:
+		entries := st.ListUserVarsByKey(req.GetPlatform(), req.GetKey())
+		items = make([]*pluginv1.VarItem, 0, len(entries))
+		for _, e := range entries {
+			items = append(items, &pluginv1.VarItem{
+				Platform:      e.Platform,
+				UserId:        e.UserID,
+				Key:           e.Key,
+				Value:         botVarToActionValue(e.Kind, e.Value),
+				UpdatedAtUnix: e.UpdatedAt,
+			})
+		}
+	case pluginv1.VarScope_VAR_SCOPE_GLOBAL_EPHEMERAL:
+		entries := st.ListGlobalVars(true)
+		items = make([]*pluginv1.VarItem, 0, len(entries))
+		for _, e := range entries {
+			items = append(items, &pluginv1.VarItem{
+				Key:           e.Key,
+				Value:         botVarToActionValue(e.Kind, e.Value),
+				UpdatedAtUnix: e.UpdatedAt,
+			})
+		}
+	default:
+		entries := st.ListGlobalVars(false)
+		items = make([]*pluginv1.VarItem, 0, len(entries))
+		for _, e := range entries {
+			items = append(items, &pluginv1.VarItem{
+				Key:           e.Key,
+				Value:         botVarToActionValue(e.Kind, e.Value),
+				UpdatedAtUnix: e.UpdatedAt,
+			})
+		}
+	}
+	return &pluginv1.ListVarsResponse{Items: items}, nil
+}
+
+func (s *Session) handlePluginPlatformAction(ctx context.Context, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error) {
+	plat := strings.ToLower(strings.TrimSpace(req.GetPlatform()))
+	if plat == "" {
+		plat = "twitch"
+	}
+	op := strings.ToLower(strings.TrimSpace(req.GetOperation()))
+	switch op {
+	case "broadcaster_cached":
+		id, login, disp := s.LookupBotBroadcasterInfo(plat)
+		return &pluginv1.PlatformActionResponse{
+			ResolvedId:      id,
+			ResolvedUser:    login,
+			ResolvedDisplay: disp,
+			UserExists:      id != "" || login != "" || disp != "",
+		}, nil
+	case "bot_info":
+		if plat == "twitch" && s.twitchBotOAuth != nil && s.twitchBotOAuth.HasToken() {
+			id, login, disp := s.twitchBotOAuth.StoredUser()
+			if id != "" || login != "" || disp != "" {
+				return &pluginv1.PlatformActionResponse{
+					ResolvedId:      id,
+					ResolvedUser:    login,
+					ResolvedDisplay: disp,
+					UserExists:      true,
+				}, nil
+			}
+		}
+		id, login, disp := s.LookupBotBroadcasterInfo(plat)
+		return &pluginv1.PlatformActionResponse{
+			ResolvedId:      id,
+			ResolvedUser:    login,
+			ResolvedDisplay: disp,
+			UserExists:      id != "" || login != "" || disp != "",
+		}, nil
+	case "list_rewards":
+		var out []*pluginv1.PlatformRewardInfo
+		switch plat {
+		case "twitch":
+			rewards, err := s.ListTwitchCustomRewards(ctx)
+			if err != nil {
+				return nil, err
+			}
+			out = make([]*pluginv1.PlatformRewardInfo, 0, len(rewards))
+			for _, r := range rewards {
+				out = append(out, &pluginv1.PlatformRewardInfo{
+					Id:            r.ID,
+					Title:         r.Title,
+					Prompt:        r.Prompt,
+					Cost:          int32(r.Cost),
+					InputRequired: r.IsUserInputRequired,
+					Paused:        r.IsPaused,
+					Enabled:       r.IsEnabled,
+				})
+			}
+		case "kick":
+			rewards, err := s.ListKickCustomRewards(ctx)
+			if err != nil {
+				return nil, err
+			}
+			out = make([]*pluginv1.PlatformRewardInfo, 0, len(rewards))
+			for _, r := range rewards {
+				out = append(out, &pluginv1.PlatformRewardInfo{
+					Id:            r.ID,
+					Title:         r.Title,
+					Prompt:        r.Prompt,
+					Cost:          int32(r.Cost),
+					InputRequired: r.IsUserInputRequired,
+					Paused:        r.IsPaused,
+					Enabled:       r.IsEnabled,
+				})
+			}
+		default:
+			return nil, fmt.Errorf("list_rewards not supported on platform %q", plat)
+		}
+		return &pluginv1.PlatformActionResponse{Rewards: out}, nil
+	case "redemption_status":
+		if err := s.UpdatePlatformRedemptionStatus(ctx, plat, req.GetRewardId(), req.GetRedemptionId(), req.GetMode()); err != nil {
+			return nil, err
+		}
+		return &pluginv1.PlatformActionResponse{UserExists: true}, nil
+	case "oauth_credentials":
+		if plat != "twitch" {
+			return nil, fmt.Errorf("oauth_credentials not supported on platform %q", plat)
+		}
+		clientID := twitch.DefaultTwitchClientID
+		var token string
+		if s.twitchOAuth != nil {
+			if cid := strings.TrimSpace(s.twitchOAuth.ClientID()); cid != "" {
+				clientID = cid
+			}
+			if s.twitchOAuth.HasToken() {
+				if tok, tokErr := s.twitchOAuth.GetValidAccessToken(ctx); tokErr == nil {
+					token = tok
+				}
+			}
+		}
+		raw, mErr := json.Marshal(map[string]string{
+			"token":    token,
+			"clientId": clientID,
+		})
+		if mErr != nil {
+			return nil, mErr
+		}
+		return &pluginv1.PlatformActionResponse{
+			JsonResult: string(raw),
+			UserExists: token != "",
+		}, nil
+	case "monitored_broadcasts":
+		if plat != "youtube" {
+			return nil, fmt.Errorf("monitored_broadcasts not supported on platform %q", plat)
+		}
+		var streams []youtube.StreamInfo
+		if s.youtubeConnector != nil {
+			streams = s.youtubeConnector.ActiveStreams()
+		}
+		channelID, _, _ := s.LookupBotBroadcasterInfo("youtube")
+		if s.youtubeOAuth != nil && s.youtubeOAuth.HasToken() {
+			if tok, tokErr := s.youtubeOAuth.LoadToken(); tokErr == nil && tok != nil && strings.TrimSpace(tok.ChannelID) != "" {
+				channelID = strings.TrimSpace(tok.ChannelID)
+			}
+		}
+		raw, mErr := marshalYouTubeMonitoredBroadcasts(streams, channelID)
+		if mErr != nil {
+			return nil, mErr
+		}
+		return &pluginv1.PlatformActionResponse{
+			JsonResult: raw,
+			UserExists: len(streams) > 0,
+		}, nil
+	case "send_notification":
+		s.sendOSNotification(req.GetText(), req.GetDescription())
+		return &pluginv1.PlatformActionResponse{UserExists: true}, nil
+	case "discord_webhook":
+		webhookURL := strings.TrimSpace(req.GetTarget())
+		lowURL := strings.ToLower(webhookURL)
+		if !strings.HasPrefix(lowURL, "https://") && !strings.HasPrefix(lowURL, "http://") {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		payload := map[string]string{"content": req.GetText()}
+		if uname := strings.TrimSpace(req.GetDescription()); uname != "" {
+			payload["username"] = uname
+		}
+		if avatar := strings.TrimSpace(req.GetPrompt()); avatar != "" {
+			payload["avatar_url"] = avatar
+		}
+		rawBody, mErr := json.Marshal(payload)
+		if mErr != nil {
+			return nil, mErr
+		}
+		httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(rawBody))
+		if reqErr != nil {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, doErr := client.Do(httpReq)
+		if doErr != nil {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		_ = resp.Body.Close()
+		return &pluginv1.PlatformActionResponse{
+			UserExists: resp.StatusCode >= 200 && resp.StatusCode < 300,
+		}, nil
+	case "reward_user_counters":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return &pluginv1.PlatformActionResponse{JsonResult: "[]"}, nil
+		}
+		counters := s.botEngine.Store().GetRewardUserCounters(req.GetRewardId())
+		raw, mErr := json.Marshal(counters)
+		if mErr != nil {
+			return nil, mErr
+		}
+		return &pluginv1.PlatformActionResponse{JsonResult: string(raw)}, nil
+	case "increment_users_var":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return nil, errors.New("bot store unavailable")
+		}
+		delta, err := strconv.ParseFloat(strings.TrimSpace(req.GetText()), 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid increment delta %q: %w", req.GetText(), err)
+		}
+		if err := s.botEngine.Store().IncrementUsersVar(plat, req.GetChoices(), req.GetTarget(), delta); err != nil {
+			return nil, err
+		}
+		return &pluginv1.PlatformActionResponse{UserExists: true}, nil
+	case "increment_all_users_var":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return nil, errors.New("bot store unavailable")
+		}
+		delta, err := strconv.ParseFloat(strings.TrimSpace(req.GetText()), 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid increment delta %q: %w", req.GetText(), err)
+		}
+		if err := s.botEngine.Store().IncrementAllUsersVar(plat, req.GetTarget(), delta); err != nil {
+			return nil, err
+		}
+		return &pluginv1.PlatformActionResponse{UserExists: true}, nil
+	case "quote_add":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return nil, errors.New("bot store unavailable")
+		}
+		var userID, userName string
+		if strings.EqualFold(strings.TrimSpace(req.GetMode()), "by_id") {
+			userID = strings.TrimSpace(req.GetTarget())
+		} else {
+			userName = strings.TrimSpace(req.GetTarget())
+		}
+		id, err := s.botEngine.Store().AddQuote(plat, userID, userName, req.GetCategory(), req.GetText())
+		if err != nil {
+			return nil, err
+		}
+		return &pluginv1.PlatformActionResponse{
+			ResolvedId: strconv.Itoa(id),
+			UserExists: true,
+		}, nil
+	case "quote_get":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		entry, ok := s.botEngine.Store().GetQuote(int(req.GetCost()))
+		if !ok {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		raw, mErr := json.Marshal(entry)
+		if mErr != nil {
+			return nil, mErr
+		}
+		return &pluginv1.PlatformActionResponse{
+			JsonResult: string(raw),
+			UserExists: true,
+		}, nil
+	case "quote_count":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return &pluginv1.PlatformActionResponse{ResolvedId: "0", UserExists: true}, nil
+		}
+		return &pluginv1.PlatformActionResponse{
+			ResolvedId: strconv.Itoa(s.botEngine.Store().QuoteCount()),
+			UserExists: true,
+		}, nil
+	case "quote_delete":
+		if s.botEngine == nil || s.botEngine.Store() == nil {
+			return &pluginv1.PlatformActionResponse{UserExists: false}, nil
+		}
+		deleted, err := s.botEngine.Store().DeleteQuote(int(req.GetCost()))
+		if err != nil {
+			return nil, err
+		}
+		return &pluginv1.PlatformActionResponse{UserExists: deleted}, nil
+	case "deck_visual_set":
+		if s.botEngine == nil {
+			return nil, errors.New("bot engine unavailable")
+		}
+		buttonID := strings.TrimSpace(req.GetTarget())
+		if buttonID == "" {
+			return nil, errors.New("buttonId is required")
+		}
+		var vis bot.ActionVisual
+		if existing, ok := s.botEngine.ActionVisual(buttonID); ok {
+			vis = existing
+		} else {
+			var foundAct *config.BotActionDef
+			if cfg := s.Config(); cfg != nil {
+				for i := range cfg.Bot.Actions {
+					if cfg.Bot.Actions[i].ID == buttonID || strings.EqualFold(cfg.Bot.Actions[i].Name, buttonID) {
+						cp := cfg.Bot.Actions[i]
+						foundAct = &cp
+						buttonID = cp.ID
+						break
+					}
+				}
+			}
+			if foundAct != nil {
+				vis = bot.DefaultBotActionVisual(*foundAct)
+			} else {
+				vis = bot.ActionVisual{
+					Title:           buttonID,
+					Color:           bot.DefaultBotDeckColor,
+					BackgroundColor: bot.DefaultBotDeckBg,
+					Icon:            bot.DefaultBotDeckIcon,
+				}
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(req.GetMode())) {
+		case "title":
+			vis.Title = req.GetText()
+		case "background_color":
+			if clr := strings.TrimSpace(req.GetColor()); clr != "" {
+				vis.BackgroundColor = clr
+			}
+		case "value":
+			vis.Subtitle = req.GetText()
+		}
+		fb := vis.Subtitle
+		if fb == "" {
+			fb = vis.Title
+		}
+		vis.FeedbackValue = fb
+		vis.Image = bot.RenderBotDeckTileSVG(vis.Icon, vis.Color, vis.BackgroundColor, vis.Title, vis.Subtitle, vis.State)
+		s.botEngine.SetActionVisual(buttonID, vis)
+		return &pluginv1.PlatformActionResponse{UserExists: true}, nil
+	}
+
+	res, err := s.ExecutePlatformAction(ctx, bot.PlatformActionRequest{
+		Platform:    plat,
+		Operation:   op,
+		Mode:        req.GetMode(),
+		Target:      req.GetTarget(),
+		RewardID:    req.GetRewardId(),
+		Text:        req.GetText(),
+		Description: req.GetDescription(),
+		Color:       req.GetColor(),
+		SendAs:      req.GetSendAs(),
+		Category:    req.GetCategory(),
+		Tags:        req.GetTags(),
+		Duration:    int(req.GetDuration()),
+		Choices:     req.GetChoices(),
+		Cost:        int(req.GetCost()),
+		Prompt:      req.GetPrompt(),
+		Additive:    req.GetAdditive(),
+		ExtraID:     req.GetExtraId(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := &pluginv1.PlatformActionResponse{
+		ClipUrl:         res.ClipURL,
+		ResolvedUser:    res.ResolvedUser,
+		ResolvedDisplay: res.ResolvedDisplay,
+		ResolvedId:      res.ResolvedID,
+		ResolvedTitle:   res.ResolvedTitle,
+		StreamTitle:     res.StreamTitle,
+		Category:        res.Category,
+		CategoryId:      res.CategoryID,
+		Tags:            res.Tags,
+		ProfileImageUrl: res.ProfileImageURL,
+		Description:     res.Description,
+		BroadcasterType: res.BroadcasterType,
+		CreatedAt:       res.CreatedAt,
+		JsonResult:      res.JSONResult,
+	}
+	if res.UserExists != nil {
+		out.UserExists = *res.UserExists
+	}
+	if res.IsFollowing != nil {
+		out.IsFollowing = *res.IsFollowing
+	}
+	if !res.FollowedAt.IsZero() {
+		out.FollowedAtUnix = res.FollowedAt.Unix()
+	}
+	return out, nil
+}
+
+type sbYouTubeBroadcast struct {
+	ID         string `json:"id"`
+	ChannelID  string `json:"channelId"`
+	LiveChatID string `json:"liveChatId"`
+	Title      string `json:"title"`
+	Status     string `json:"status"`
+}
+
+func marshalYouTubeMonitoredBroadcasts(streams []youtube.StreamInfo, channelID string) (string, error) {
+	items := make([]sbYouTubeBroadcast, 0, len(streams))
+	for _, st := range streams {
+		items = append(items, sbYouTubeBroadcast{
+			ID:         st.VideoID,
+			ChannelID:  channelID,
+			LiveChatID: st.LiveChatID,
+			Title:      st.Title,
+			Status:     "live",
+		})
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func resolveBotControlEnabled(mode string, current bool) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "enable", "enabled", "true", "on", "1":
+		return true
+	case "disable", "disabled", "false", "off", "0":
+		return false
+	case "toggle":
+		return !current
+	default:
+		return current
+	}
+}
+
+func (s *Session) handleBotControlSubAction(req bot.BotControlRequest) (bool, error) {
+	if s.botEngine == nil {
+		return false, errors.New("bot engine unavailable")
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	return s.setBotTargetEnabled(req.Operation, req.Target, func(cur bool) bool {
+		return resolveBotControlEnabled(mode, cur)
+	})
+}
+
+func (s *Session) setBotTargetEnabled(op, target string, nextFn func(bool) bool) (bool, error) {
+	if s.botEngine == nil {
+		return false, errors.New("bot engine unavailable")
+	}
+	normOp := strings.ToLower(strings.TrimSpace(op))
+	needle := strings.TrimSpace(target)
+	if needle == "" {
+		return false, nil
+	}
+	matched := false
+	err := s.UpdateConfig(func(c *config.Config) {
+		switch normOp {
+		case "set_action_enabled":
+			for i := range c.Bot.Actions {
+				if c.Bot.Actions[i].ID == needle || strings.EqualFold(c.Bot.Actions[i].Name, needle) {
+					c.Bot.Actions[i].Enabled = nextFn(c.Bot.Actions[i].Enabled)
+					matched = true
+				}
+			}
+		case "set_action_group_enabled":
+			for i := range c.Bot.Actions {
+				if strings.EqualFold(strings.TrimSpace(c.Bot.Actions[i].Group), needle) {
+					c.Bot.Actions[i].Enabled = nextFn(c.Bot.Actions[i].Enabled)
+					matched = true
+				}
+			}
+		case "set_command_enabled":
+			for i := range c.Bot.Commands {
+				cmd := &c.Bot.Commands[i]
+				if cmd.ID == needle || strings.EqualFold(cmd.Name, needle) || strings.EqualFold(cmd.Trigger, needle) {
+					cmd.Enabled = nextFn(cmd.Enabled)
+					matched = true
+				}
+			}
+		case "set_timer_enabled":
+			for i := range c.Bot.Timers {
+				if c.Bot.Timers[i].ID == needle || strings.EqualFold(c.Bot.Timers[i].Name, needle) {
+					c.Bot.Timers[i].Enabled = nextFn(c.Bot.Timers[i].Enabled)
+					matched = true
+				}
+			}
+		}
+	})
+	if err != nil {
+		return false, err
+	}
+	if matched {
+		s.botEngine.SyncConfig()
+	}
+	return matched, nil
+}
+
+func (s *Session) handlePluginBotControl(req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error) {
+	if s.botEngine == nil {
+		return nil, errors.New("bot engine unavailable")
+	}
+	op := strings.ToLower(strings.TrimSpace(req.GetOperation()))
+	target := strings.TrimSpace(req.GetTarget())
+
+	matchAction := func(a config.BotActionDef, needle string) bool {
+		return a.ID == needle || strings.EqualFold(a.Name, needle)
+	}
+	matchCommand := func(c config.BotCommandDef, needle string) bool {
+		return c.ID == needle || strings.EqualFold(c.Name, needle) || strings.EqualFold(c.Trigger, needle)
+	}
+	matchTimer := func(tm config.BotTimerDef, needle string) bool {
+		return tm.ID == needle || strings.EqualFold(tm.Name, needle)
+	}
+
+	switch op {
+	case "action_exists":
+		cfg := s.Config()
+		if cfg == nil {
+			return &pluginv1.BotControlResponse{}, nil
+		}
+		for _, a := range cfg.Bot.Actions {
+			if matchAction(a, target) {
+				return &pluginv1.BotControlResponse{Result: true}, nil
+			}
+		}
+		return &pluginv1.BotControlResponse{Result: false}, nil
+
+	case "list_actions":
+		cfg := s.Config()
+		if cfg == nil {
+			return &pluginv1.BotControlResponse{}, nil
+		}
+		out := make([]*pluginv1.BotActionInfo, 0, len(cfg.Bot.Actions))
+		for _, a := range cfg.Bot.Actions {
+			out = append(out, &pluginv1.BotActionInfo{
+				Id:      a.ID,
+				Name:    a.Name,
+				Enabled: a.Enabled,
+				Group:   a.Group,
+				QueueId: a.QueueID,
+			})
+		}
+		return &pluginv1.BotControlResponse{Result: true, Actions: out}, nil
+
+	case "set_action_enabled", "set_action_group_enabled", "set_command_enabled", "set_timer_enabled":
+		matched, err := s.setBotTargetEnabled(op, target, func(bool) bool { return req.GetEnabled() })
+		if err != nil {
+			return nil, err
+		}
+		return &pluginv1.BotControlResponse{Result: matched}, nil
+
+	case "list_commands":
+		cfg := s.Config()
+		if cfg == nil {
+			return &pluginv1.BotControlResponse{}, nil
+		}
+		out := make([]*pluginv1.BotCommandInfo, 0, len(cfg.Bot.Commands))
+		for _, cmd := range cfg.Bot.Commands {
+			triggers := make([]string, 0, 1+len(cmd.Aliases))
+			if strings.TrimSpace(cmd.Trigger) != "" {
+				triggers = append(triggers, cmd.Trigger)
+			}
+			for _, al := range cmd.Aliases {
+				if strings.TrimSpace(al) != "" {
+					triggers = append(triggers, al)
+				}
+			}
+			name := cmd.Name
+			if strings.TrimSpace(name) == "" {
+				name = cmd.Trigger
+			}
+			out = append(out, &pluginv1.BotCommandInfo{
+				Id:            cmd.ID,
+				Name:          name,
+				Enabled:       cmd.Enabled,
+				Group:         cmd.Group,
+				MatchMode:     cmd.MatchMode,
+				Triggers:      triggers,
+				CaseSensitive: cmd.CaseSensitive,
+			})
+		}
+		return &pluginv1.BotControlResponse{Result: true, Commands: out}, nil
+
+	case "command_reset_global_cooldown":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.ResetCommandGlobalCooldown(target)}, nil
+
+	case "command_add_global_cooldown":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.AddCommandGlobalCooldown(target, int(req.GetValue()))}, nil
+
+	case "command_reset_user_cooldown":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.ResetCommandUserCooldown(target, req.GetPlatform(), req.GetUserId())}, nil
+
+	case "command_add_user_cooldown":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.AddCommandUserCooldown(target, req.GetPlatform(), req.GetUserId(), int(req.GetValue()))}, nil
+
+	case "command_reset_all_user_cooldowns":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.ResetCommandAllUserCooldowns(target)}, nil
+
+	case "command_set_global_cooldown_duration":
+		matched := false
+		val := max(0, int(req.GetValue()))
+		if err := s.UpdateConfig(func(c *config.Config) {
+			for i := range c.Bot.Commands {
+				if matchCommand(c.Bot.Commands[i], target) {
+					c.Bot.Commands[i].GlobalCooldownSec = val
+					matched = true
+				}
+			}
+		}); err != nil {
+			return nil, err
+		}
+		if matched {
+			s.botEngine.SyncConfig()
+		}
+		return &pluginv1.BotControlResponse{Result: matched}, nil
+
+	case "command_set_user_cooldown_duration":
+		matched := false
+		val := max(0, int(req.GetValue()))
+		if err := s.UpdateConfig(func(c *config.Config) {
+			for i := range c.Bot.Commands {
+				if matchCommand(c.Bot.Commands[i], target) {
+					c.Bot.Commands[i].UserCooldownSec = val
+					matched = true
+				}
+			}
+		}); err != nil {
+			return nil, err
+		}
+		if matched {
+			s.botEngine.SyncConfig()
+		}
+		return &pluginv1.BotControlResponse{Result: matched}, nil
+
+	case "get_timer_state":
+		cfg := s.Config()
+		if cfg == nil {
+			return &pluginv1.BotControlResponse{}, nil
+		}
+		for _, tm := range cfg.Bot.Timers {
+			if matchTimer(tm, target) {
+				return &pluginv1.BotControlResponse{Result: tm.Enabled}, nil
+			}
+		}
+		return &pluginv1.BotControlResponse{Result: false}, nil
+
+	case "set_timer_interval":
+		matched := false
+		val := max(1, int(req.GetValue()))
+		if err := s.UpdateConfig(func(c *config.Config) {
+			for i := range c.Bot.Timers {
+				if matchTimer(c.Bot.Timers[i], target) {
+					c.Bot.Timers[i].IntervalSeconds = val
+					matched = true
+				}
+			}
+		}); err != nil {
+			return nil, err
+		}
+		if matched {
+			s.botEngine.SyncConfig()
+		}
+		return &pluginv1.BotControlResponse{Result: matched}, nil
+
+	case "pause_queue":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.PauseQueue(target)}, nil
+
+	case "resume_queue":
+		return &pluginv1.BotControlResponse{Result: s.botEngine.ResumeQueue(target, req.GetClear())}, nil
+
+	case "pause_all_queues":
+		s.botEngine.PauseAllQueues()
+		return &pluginv1.BotControlResponse{Result: true}, nil
+
+	case "resume_all_queues":
+		s.botEngine.ResumeAllQueues(req.GetClear())
+		return &pluginv1.BotControlResponse{Result: true}, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported bot_control operation %q", req.GetOperation())
+	}
+}
+
+// SetNotificationHandler registers the desktop UI handler used by bot OS notification sub-actions.
+func (s *Session) SetNotificationHandler(fn func(title, body string)) {
+	s.notifyMu.Lock()
+	s.notifyHandler = fn
+	s.notifyMu.Unlock()
+}
+
+func (s *Session) sendOSNotification(title, body string) {
+	s.notifyMu.RLock()
+	fn := s.notifyHandler
+	s.notifyMu.RUnlock()
+	if fn != nil {
+		fn(title, body)
+	}
+}
+
+// SetPromptInputHandler registers the desktop UI handler used by interactive bot Input Dialog sub-actions.
+func (s *Session) SetPromptInputHandler(fn func(ctx context.Context, title, prompt, defaultVal string) (string, bool)) {
+	s.promptMu.Lock()
+	s.promptHandler = fn
+	s.promptMu.Unlock()
+}
+
+func (s *Session) promptInput(ctx context.Context, title, prompt, defaultVal string) (string, bool) {
+	s.promptMu.RLock()
+	fn := s.promptHandler
+	s.promptMu.RUnlock()
+	if fn == nil {
+		return defaultVal, true
+	}
+	return fn(ctx, title, prompt, defaultVal)
+}
+
+// BotDataDir returns the persistent directory used for relative bot File I/O and C# sidecar script configs.
+func (s *Session) BotDataDir() string {
+	return s.botDataDir
+}
+
+func (s *Session) handlePluginQueryEventLogs(ctx context.Context, req *pluginv1.QueryEventLogsRequest) (*pluginv1.QueryEventLogsResponse, error) {
+	elog := s.EventLogger()
+	if elog == nil {
+		return nil, errors.New("event log unavailable")
+	}
+	filter := eventlog.QueryFilter{
+		SessionID:   req.GetSessionId(),
+		Platform:    strings.TrimSpace(req.GetPlatform()),
+		Channel:     strings.TrimSpace(req.GetChannel()),
+		KindFilter:  strings.TrimSpace(req.GetKindFilter()),
+		UserQuery:   strings.TrimSpace(req.GetUserQuery()),
+		TextQuery:   strings.TrimSpace(req.GetTextQuery()),
+		HideBots:    req.GetHideBots(),
+		Limit:       int(req.GetLimit()),
+		Offset:      int(req.GetOffset()),
+		SkipSummary: true,
+	}
+	if req.GetFromUnixMs() > 0 {
+		t := time.UnixMilli(req.GetFromUnixMs()).UTC()
+		filter.From = &t
+	}
+	if req.GetToUnixMs() > 0 {
+		t := time.UnixMilli(req.GetToUnixMs()).UTC()
+		filter.To = &t
+	}
+	res, err := elog.Query(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	nextOffset := uint32(filter.Offset + len(res.Entries))
+	hasMore := len(res.Entries) > 0 && int(nextOffset) < res.TotalCount
+	out := &pluginv1.QueryEventLogsResponse{
+		TotalCount: int32(res.TotalCount),
+		HasMore:    hasMore,
+		NextOffset: nextOffset,
+		Entries:    make([]*pluginv1.EventLogEntry, 0, len(res.Entries)),
+	}
+	for _, e := range res.Entries {
+		var spans []*pluginv1.EmoteSpan
+		if len(e.Emotes) > 0 {
+			spans = make([]*pluginv1.EmoteSpan, 0, len(e.Emotes))
+			for _, sp := range e.Emotes {
+				spans = append(spans, &pluginv1.EmoteSpan{
+					Start: int32(sp.Start),
+					End:   int32(sp.End),
+					Id:    sp.ID,
+					Name:  sp.Name,
+					Url:   sp.URL,
+				})
+			}
+		}
+		out.Entries = append(out.Entries, &pluginv1.EventLogEntry{
+			Id:              e.ID,
+			SessionId:       e.SessionID,
+			CreatedAtUnixMs: e.CreatedAt.UnixMilli(),
+			Platform:        e.Platform,
+			Channel:         e.Channel,
+			Kind:            e.Kind,
+			UserId:          e.UserID,
+			UserName:        e.UserName,
+			DisplayName:     e.DisplayName,
+			RawText:         e.RawText,
+			SpokenText:      e.SpokenText,
+			Outcome:         string(e.Outcome),
+			Spoken:          e.Spoken,
+			IsPaidOrEvent:   e.IsPaidOrEvent,
+			EmoteSpans:      spans,
+		})
+	}
+	return out, nil
+}
+
+func (s *Session) handlePluginGetChatFilterConfig() (*pluginv1.GetChatFilterConfigResponse, error) {
+	cfg := s.Config()
+	if cfg == nil {
+		return &pluginv1.GetChatFilterConfigResponse{}, nil
+	}
+	addUnique := func(seen map[string]struct{}, dst *[]string, raw string) {
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			return
+		}
+		key := strings.ToLower(val)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		*dst = append(*dst, val)
+	}
+
+	var prefixes, triggers, bots, broadcasters []string
+	seenPrefixes := make(map[string]struct{})
+	seenTriggers := make(map[string]struct{})
+	seenBots := make(map[string]struct{})
+	seenBroadcasters := make(map[string]struct{})
+
+	for _, p := range cfg.Platforms {
+		if p.ReadRules.IgnorePrefixes {
+			for _, pref := range p.ReadRules.IgnoredPrefixes {
+				addUnique(seenPrefixes, &prefixes, pref)
+			}
+		}
+		addUnique(seenPrefixes, &prefixes, p.ReadRules.Prefix)
+		addUnique(seenBroadcasters, &broadcasters, p.AccountName)
+	}
+	for _, cmd := range cfg.Bot.Commands {
+		addUnique(seenTriggers, &triggers, cmd.Trigger)
+		for _, al := range cmd.Aliases {
+			addUnique(seenTriggers, &triggers, al)
+		}
+	}
+	for _, b := range cfg.Bots.CustomBots {
+		addUnique(seenBots, &bots, b)
+	}
+
+	return &pluginv1.GetChatFilterConfigResponse{
+		IgnoredPrefixes:     prefixes,
+		BotCommandTriggers:  triggers,
+		CustomBots:          bots,
+		BroadcasterAccounts: broadcasters,
+	}, nil
+}
+
+func (s *Session) handlePluginListSessions(ctx context.Context, req *pluginv1.ListSessionsRequest) (*pluginv1.ListSessionsResponse, error) {
+	elog := s.EventLogger()
+	if elog == nil {
+		return nil, errors.New("event log unavailable")
+	}
+	sessions, err := elog.ListSessions(ctx, int(req.GetLimit()))
+	if err != nil {
+		return nil, err
+	}
+	out := &pluginv1.ListSessionsResponse{
+		Sessions: make([]*pluginv1.StreamSessionInfo, 0, len(sessions)),
+	}
+	for _, sess := range sessions {
+		var endedMs int64
+		if !sess.EndedAt.IsZero() {
+			endedMs = sess.EndedAt.UnixMilli()
+		}
+		out.Sessions = append(out.Sessions, &pluginv1.StreamSessionInfo{
+			Id:               sess.ID,
+			StartedAtUnixMs:  sess.StartedAt.UnixMilli(),
+			EndedAtUnixMs:    endedMs,
+			Platforms:        sess.Platforms,
+			Channels:         sess.Channels,
+		})
+	}
+	return out, nil
 }

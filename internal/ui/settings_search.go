@@ -869,6 +869,8 @@ func (v *SettingsView) panelForSettingsTab(item *container.TabItem) *sectionedPa
 		return v.generalPanel
 	case v.logsTabItem:
 		return v.logsPanel
+	case v.remoteTabItem:
+		return v.remotePanel
 	case v.audioDevicesTabItem:
 		return v.audioDevicesPanel
 	case v.ttsTabItem:
@@ -1092,6 +1094,15 @@ func (v *SettingsView) walkSettingsSearchTree(node fyne.CanvasObject, ctx search
 		v.walkSettingsSearchTree(co.Content, nextCtx)
 		return
 
+	case *widget.Accordion:
+		for _, item := range co.Items {
+			if item == nil {
+				continue
+			}
+			v.walkSettingsSearchTree(item.Detail, ctx)
+		}
+		return
+
 	case *widget.Check:
 		txt := strings.TrimSpace(co.Text)
 		if txt != "" {
@@ -1251,6 +1262,18 @@ func settingsSearchAliases(section, subsection, setting string) string {
 	addIf("tts mode", "hotkey shortcut cycle auto idle mute")
 	addIf("websocket", "obs overlay api token port host lan dual pc")
 	addIf("overlay host", "lan dual pc network ip browser source")
+	addIf("tiktok live likes", "tiktok likes counter feed heart tap obs chat overlay")
+	addIf("events & likes bar", "summary banner position top bottom likes counter obs chat overlay")
+	addIf("chat scroll direction", "scroll up down newest top bottom order obs chat overlay")
+	addIf("default chat scroll direction", "log window live log scroll up down newest top bottom order")
+	addIf("default alerts summary position", "log window live log alerts summary banner top bottom")
+	addIf("group consecutive messages", "combine stack repeat same user name icons chat overlay logs")
+	addIf("platform badge", "platform icon logo svg badge tag chat overlay")
+	addIf("user avatars", "user icons profile picture avatar pfp chat overlay logs")
+	addIf("chatter's platform name color", "user chat color username color twitch kick")
+	addIf("color message background by platform", "platform row background color twitch youtube kick tiktok chat overlay logs")
+	addIf("colorize by event type", "event colors per-platform positive actionable follow sub cheer super chat raid redemption streak like moderation logs")
+	addIf("log appearance", "colorize logs log colors avatars badges platform background event type")
 	addIf("stream deck", "elgato poundcontrol plugin integration")
 	addIf("poundcontrol", "watch wear os stream deck integration")
 	addIf("microphone gate", "mic ducking threshold release auto duck")
@@ -1258,11 +1281,11 @@ func settingsSearchAliases(section, subsection, setting string) string {
 	addIf("audio output device", "speaker playback wasapi virtual cable headset output")
 	addIf("sounds & alert", "chime alert beep notification wake offline sound wav mp3")
 	addIf("offline / auto-afk fallback", "alert sound chime fallback")
-	addIf("wake word activation beep", "wake beep chirp voice command chime")
+	addIf("wake phrase activation beep", "wake word wake beep chirp voice command chime")
 	addIf("chat translation notification chime", "translation chime sound cue")
 	addIf("ignored-mention alert", "mention alert chime")
 	addIf("whisper", "stt speech to text speech recognition cc subtitles")
-	addIf("wake word", "voice command trigger stt speech recognition")
+	addIf("wake phrase", "wake word voice command trigger stt speech recognition")
 	addIf("subtitles", "cc captions closed captions obs overlay")
 	addIf("bad words", "profanity swear filter safety")
 	addIf("zalgo", "unicode glitches spam")

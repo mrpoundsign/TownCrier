@@ -39,7 +39,9 @@ type PluginsTabView struct {
 	extraBox      *fyne.Container
 	cardsBox      *fyne.Container
 	unsub         func()
-	initializing  bool
+	initializing    bool
+	curatedIcons    *curatedIconCache
+	onCuratedLoaded func()
 }
 
 // NewPluginsTabView constructs the Plugins management tab view.
@@ -77,7 +79,9 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 		}
 		v.Refresh()
 	})
+	v.initializing = true
 	v.enabledCheck.SetChecked(cfg.Plugins.Enabled)
+	v.initializing = false
 
 	v.reloadBtn = widget.NewButtonWithIcon("Reload All", theme.ViewRefreshIcon(), func() {
 		if v.session == nil || v.session.PluginManager() == nil {
@@ -136,7 +140,7 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 
 	toolbar := container.NewVBox(
 		container.NewBorder(nil, nil, nil, v.summaryBadge, v.enabledCheck),
-		container.NewHBox(v.openDirBtn, v.addPathBtn, v.reloadBtn, layout.NewSpacer()),
+		container.NewHBox(widget.NewButton("Browse Plugins", v.browseCurated), v.openDirBtn, v.addPathBtn, v.reloadBtn, layout.NewSpacer()),
 	)
 	header := container.NewVBox(
 		NewSectionCard("Plugin System", "Host sandboxed WebAssembly (.wasm) and trusted Native Subprocess plugins via Protobuf v1.0.0.", container.NewVBox(toolbar, v.extraBox)),
@@ -154,14 +158,14 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 				l := widget.NewLabel("Runs inside an isolated wazero sandbox with explicit host capability grants (plugins/wasm/).")
 				l.Wrapping = fyne.TextWrapWord
 				return l
-			}(), &subtleTextTheme{}),
+			}(), sharedSubtleTextTheme),
 		)),
 		NewRowCard(container.NewBorder(nil, nil, NewBadgePill("Native Subprocess", badgeAmber), nil,
 			container.NewThemeOverride(func() *widget.Label {
-				l := widget.NewLabel("Requires explicit manual approval per SHA-256 binary fingerprint before auto-launch (plugins/native/).")
+				l := widget.NewLabel("Requires manual fingerprint approval or a verified curated installation before auto-launch (plugins/native/).")
 				l.Wrapping = fyne.TextWrapWord
 				return l
-			}(), &subtleTextTheme{}),
+			}(), sharedSubtleTextTheme),
 		)),
 	))
 	v.runtimeToggle = widget.NewButtonWithIcon("Show Security Details", theme.MenuExpandIcon(), func() {
@@ -417,7 +421,7 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 			if a := fyne.CurrentApp(); a != nil && a.Clipboard() != nil {
 				a.Clipboard().SetContent(shaFull)
 			}
-			v.reportStatus("✓ Copied SHA-256 fingerprint for " + p.Name)
+			v.reportStatus("Copied SHA-256 fingerprint for " + p.Name)
 		})
 		copyBtn.Importance = widget.MediumImportance
 		metaBoxContent.Add(NewFormRow(80, "SHA-256:", container.NewBorder(nil, nil, nil, container.NewCenter(copyBtn), shaLbl)))

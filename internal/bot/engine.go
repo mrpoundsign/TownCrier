@@ -18,15 +18,26 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
-// PlatformActionRequest describes a platform-native bot sub-action request (e.g., Twitch shoutout, clip, marker, channel info).
+// PlatformActionRequest describes a platform-native bot sub-action request (e.g., Twitch shoutout/clip/chat modes, YouTube broadcast/cuepoint, Kick channel/reward).
 type PlatformActionRequest struct {
-	Platform  string
-	Operation string
-	Target    string
-	Text      string
-	SendAs    string
-	Category  string
-	Tags      []string
+	Platform    string
+	Operation   string
+	Mode        string
+	Target      string
+	RewardID    string
+	Text        string
+	Description string
+	Color       string
+	SendAs      string
+	Category    string
+	Tags        []string
+	Duration    int
+	Choices     []string
+	Cost        int
+	Count       int
+	Prompt      string
+	Additive    bool
+	ExtraID     string
 }
 
 // PlatformActionResult returns metadata produced by a platform-native bot sub-action.
@@ -35,7 +46,21 @@ type PlatformActionResult struct {
 	ResolvedUser    string
 	ResolvedDisplay string
 	ResolvedID      string
+	ResolvedTitle   string
+	StreamTitle     string
+	Category        string
+	CategoryID      string
+	Tags            []string
+	ProfileImageURL string
+	Description     string
+	BroadcasterType string
+	CreatedAt       string
 	UserExists      *bool
+	IsFollowing     *bool
+	FollowedAt      time.Time
+	IntResult       int
+	BoolResult      *bool
+	JSONResult      string
 }
 
 // ChannelInfo holds a broadcaster's current or most recent stream metadata for lazy template interpolation.
@@ -44,30 +69,49 @@ type ChannelInfo struct {
 	Category string
 }
 
+// BotControlRequest toggles bot actions, commands, timers, or action groups from a bot sub-action.
+type BotControlRequest struct {
+	Operation string // "set_action_enabled", "set_command_enabled", "set_timer_enabled", "set_action_group_enabled"
+	Target    string
+	Mode      string // "enable", "disable", "toggle"
+}
+
 // HostBridge connects the bot automation engine to TownCrier subsystems without import cycles.
 type HostBridge struct {
-	GetConfig        func() *config.Config
-	IsStreamLive     func() bool
-	SpeakTTS         func(text, voiceID string, speed float32, priority int, username string) error
-	PlaySound        func(path string) error
+	GetConfig              func() *config.Config
+	IsStreamLive           func() bool
+	SpeakTTS               func(text, voiceID string, speed float32, priority int, username string) error
+	SpeakTTSOnOutput       func(text, voiceID string, speed float32, priority int, username, outputID string) error
+	PlaySound              func(path string) error
+	PlaySoundWithOptions   func(ctx context.Context, outputID, presetID, path string, volume float32) error
 	SendChat               func(ctx context.Context, platform, channel, text, replyToMsgID string, asAnnouncement bool, sendAs string) error
+	ConnectedChatPlatforms func() []string
 	Moderate               func(ctx context.Context, platform, action, userID, userName, messageID string, durationSec int, reason string) error
 	UpdateRedemptionStatus func(ctx context.Context, platform, rewardID, redemptionID, status string) error
 	PlatformAction         func(ctx context.Context, req PlatformActionRequest) (PlatformActionResult, error)
 	LookupChannelInfo      func(ctx context.Context, platform, userID, userLogin string) (ChannelInfo, error)
+	LookupBroadcasterInfo  func(platform string) (id, login, displayName string)
 	OverlayBroadcast       func(pluginUUID, eventName, jsonPayload string)
-	RunPluginAction  func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error)
+	RunPluginAction        func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error)
+	RunStreamerBotAction   func(ctx context.Context, actionIDOrName string, args map[string]string) error
 	GetOBSPassword         func() string
 	OnOBSStatus            func(st obs.ClientStatus)
 	OnOBSEvent             func(ev obs.Event)
 	ControlVoiceSubtitles  func(operation string) error
 	IsVoiceSubtitlesPaused func() bool
+	OnCommandTriggered     func(cmd config.BotCommandDef, ev *chat.Event, rawInput string)
+	OnActionLifecycle      func(actionID, actionName string, completed bool)
+	BotControl             func(req BotControlRequest) (bool, error)
+	SendNotification       func(title, body string)
+	PromptInput            func(ctx context.Context, title, prompt, defaultVal string) (string, bool)
+	BotDataDir             string // Base directory for relative File I/O sub-action paths (optional)
 	Logf                   func(format string, args ...any)
 }
 
 type timerState struct {
 	lastFired time.Time
 	lastLines uint64
+	firedOnce bool
 }
 
 // Engine executes TownCrier's Streamer.bot-style triggers, queues, timers, Whisper voice triggers, and OBS v5 integration.
@@ -79,25 +123,34 @@ type Engine struct {
 	obs        *obs.Client
 	httpClient *http.Client
 
-	mu             sync.Mutex
-	closed         bool
-	stopCh         chan struct{}
-	chatLines      atomic.Uint64
-	timerStates    map[string]timerState
-	lastOBSCfg     config.BotOBSConfig
-	wakeArmedUntil time.Time
-	nowFunc        func() time.Time
+	mu                sync.Mutex
+	closed            bool
+	stopCh            chan struct{}
+	chatLines         atomic.Uint64
+	timerStates       map[string]timerState
+	timerCursor       int
+	lastAnyTimerFired time.Time
+	timerWasLive      bool
+	lastOBSCfg        config.BotOBSConfig
+	wakeArmedUntil    time.Time
+	nowFunc           func() time.Time
+	firstWordsSeen    map[string]bool
+
+	visualsMu     sync.RWMutex
+	actionVisuals map[string]ActionVisual
 }
 
 // NewEngine constructs a Bot Automation Engine backed by store and bridge.
 func NewEngine(store *Store, bridge HostBridge) *Engine {
 	eng := &Engine{
-		store:       store,
-		bridge:      bridge,
-		cooldowns:   newCooldownTracker(),
-		httpClient:  &http.Client{Timeout: 10 * time.Second},
-		stopCh:      make(chan struct{}),
-		timerStates: make(map[string]timerState),
+		store:         store,
+		bridge:        bridge,
+		cooldowns:     newCooldownTracker(),
+		httpClient:    &http.Client{Timeout: 10 * time.Second},
+		stopCh:         make(chan struct{}),
+		timerStates:    make(map[string]timerState),
+		firstWordsSeen: make(map[string]bool),
+		actionVisuals:  make(map[string]ActionVisual),
 	}
 	var qDefs []config.BotQueueDef
 	if bridge.GetConfig != nil {
@@ -122,6 +175,55 @@ func (e *Engine) Store() *Store {
 // OBSClient returns the embedded OBS WebSocket v5 client.
 func (e *Engine) OBSClient() *obs.Client {
 	return e.obs
+}
+
+// SetActionVisual updates the live external deck tile visual for actionID.
+func (e *Engine) SetActionVisual(actionID string, vis ActionVisual) {
+	id := strings.TrimSpace(actionID)
+	if id == "" {
+		return
+	}
+	e.visualsMu.Lock()
+	if e.actionVisuals == nil {
+		e.actionVisuals = make(map[string]ActionVisual)
+	}
+	e.actionVisuals[id] = vis
+	e.visualsMu.Unlock()
+}
+
+// ClearActionVisual removes any live deck visual override for actionID, restoring its default appearance.
+func (e *Engine) ClearActionVisual(actionID string) {
+	id := strings.TrimSpace(actionID)
+	if id == "" {
+		return
+	}
+	e.visualsMu.Lock()
+	delete(e.actionVisuals, id)
+	e.visualsMu.Unlock()
+}
+
+// ActionVisual returns the current live deck visual override for actionID, if set.
+func (e *Engine) ActionVisual(actionID string) (ActionVisual, bool) {
+	id := strings.TrimSpace(actionID)
+	if id == "" {
+		return ActionVisual{}, false
+	}
+	e.visualsMu.RLock()
+	vis, ok := e.actionVisuals[id]
+	e.visualsMu.RUnlock()
+	return vis, ok
+}
+
+// AllActionVisuals returns a copy of all currently set live Bot Action deck visuals keyed by action ID.
+func (e *Engine) AllActionVisuals() map[string]ActionVisual {
+	e.visualsMu.RLock()
+	defer e.visualsMu.RUnlock()
+	if len(e.actionVisuals) == 0 {
+		return nil
+	}
+	out := make(map[string]ActionVisual, len(e.actionVisuals))
+	maps.Copy(out, e.actionVisuals)
+	return out
 }
 
 // SetHTTPClient overrides the outbound HTTP client for sub-action testing.
@@ -254,6 +356,129 @@ func (e *Engine) QueueStats() []QueueStat {
 	return e.queues.Stats()
 }
 
+// PauseQueue pauses execution of the named bot queue (or "default" if empty).
+func (e *Engine) PauseQueue(nameOrID string) bool {
+	if e.queues == nil {
+		return false
+	}
+	return e.queues.PauseQueue(nameOrID)
+}
+
+// ResumeQueue resumes the named paused bot queue, optionally clearing pending jobs.
+func (e *Engine) ResumeQueue(nameOrID string, clear bool) bool {
+	if e.queues == nil {
+		return false
+	}
+	return e.queues.ResumeQueue(nameOrID, clear)
+}
+
+// PauseAllQueues pauses all bot execution queues.
+func (e *Engine) PauseAllQueues() {
+	if e.queues != nil {
+		e.queues.PauseAllQueues()
+	}
+}
+
+// ResumeAllQueues resumes all paused bot execution queues, optionally clearing pending jobs.
+func (e *Engine) ResumeAllQueues(clear bool) {
+	if e.queues != nil {
+		e.queues.ResumeAllQueues(clear)
+	}
+}
+
+// ResolveCommandCooldownKey resolves a command ID, name, or trigger to its cooldown tracker key.
+func (e *Engine) ResolveCommandCooldownKey(cmdIDOrName string) (string, bool) {
+	needle := strings.TrimSpace(cmdIDOrName)
+	if needle == "" {
+		return "", false
+	}
+	cfg := e.currentBotConfig()
+	for _, cmd := range cfg.Commands {
+		if cmd.ID == needle || strings.EqualFold(cmd.Name, needle) || strings.EqualFold(cmd.Trigger, needle) {
+			return "cmd:" + cmd.ID + ":" + cmd.Trigger, true
+		}
+	}
+	return "", false
+}
+
+// ResetCommandGlobalCooldown clears any active global cooldown for the specified command.
+func (e *Engine) ResetCommandGlobalCooldown(cmdIDOrName string) bool {
+	key, ok := e.ResolveCommandCooldownKey(cmdIDOrName)
+	if !ok || e.cooldowns == nil {
+		return false
+	}
+	e.cooldowns.resetGlobal(key)
+	return true
+}
+
+// AddCommandGlobalCooldown extends (or starts) the global cooldown for the specified command by seconds.
+func (e *Engine) AddCommandGlobalCooldown(cmdIDOrName string, seconds int) bool {
+	key, ok := e.ResolveCommandCooldownKey(cmdIDOrName)
+	if !ok || e.cooldowns == nil {
+		return false
+	}
+	e.cooldowns.addGlobal(key, seconds, e.now())
+	return true
+}
+
+// ResetCommandUserCooldown clears any active per-user cooldown for the specified command and user.
+func (e *Engine) ResetCommandUserCooldown(cmdIDOrName, platform, userID string) bool {
+	key, ok := e.ResolveCommandCooldownKey(cmdIDOrName)
+	if !ok || e.cooldowns == nil {
+		return false
+	}
+	e.cooldowns.resetUser(key, platform, userID)
+	return true
+}
+
+// AddCommandUserCooldown extends (or starts) a per-user cooldown for the specified command and user by seconds.
+func (e *Engine) AddCommandUserCooldown(cmdIDOrName, platform, userID string, seconds int) bool {
+	key, ok := e.ResolveCommandCooldownKey(cmdIDOrName)
+	if !ok || e.cooldowns == nil {
+		return false
+	}
+	e.cooldowns.addUser(key, platform, userID, seconds, e.now())
+	return true
+}
+
+// ResetCommandAllUserCooldowns clears all per-user cooldowns for the specified command.
+func (e *Engine) ResetCommandAllUserCooldowns(cmdIDOrName string) bool {
+	key, ok := e.ResolveCommandCooldownKey(cmdIDOrName)
+	if !ok || e.cooldowns == nil {
+		return false
+	}
+	e.cooldowns.resetAllUsers(key)
+	return true
+}
+
+// ConnectOBS connects to OBS WebSocket v5 using configured host, port, and password.
+func (e *Engine) ConnectOBS(ctx context.Context) error {
+	if e.obs == nil {
+		return errors.New("obs client unavailable")
+	}
+	cfg := e.currentBotConfig()
+	host := strings.TrimSpace(cfg.OBS.Host)
+	if host == "" {
+		host = config.DefaultOBSHost
+	}
+	port := cfg.OBS.Port
+	if port <= 0 {
+		port = config.DefaultOBSPort
+	}
+	var pw string
+	if e.bridge.GetOBSPassword != nil {
+		pw = e.bridge.GetOBSPassword()
+	}
+	return e.obs.Connect(ctx, host, port, pw)
+}
+
+// DisconnectOBS closes any active OBS WebSocket connection.
+func (e *Engine) DisconnectOBS() {
+	if e.obs != nil {
+		e.obs.Disconnect()
+	}
+}
+
 // Close stops timers, queues, OBS connection, and the SQLite variable store.
 func (e *Engine) Close() error {
 	e.mu.Lock()
@@ -301,16 +526,21 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 		e.chatLines.Add(1)
 	}
 
-	now := time.Now()
+	if ev.Kind == chat.EventKindRedemption && e.store != nil && strings.TrimSpace(ev.RewardID) != "" && strings.TrimSpace(ev.UserID) != "" {
+		_ = e.store.IncrementRewardUserCounter(ev.RewardID, ev.UserID, ev.UserName, ev.DisplayName)
+	}
+
+	now := e.now()
 	userKey := strings.ToLower(strings.TrimSpace(ev.Platform + ":" + ev.UserID + ":" + ev.UserName))
 
 	// 1. Evaluate chat commands
 	if ev.Kind == chat.EventKindMessage {
+		cmdText := stripReplyMentionForCommand(ev)
 		for _, cmd := range cfg.Commands {
 			if !cmd.Enabled || strings.TrimSpace(cmd.ActionID) == "" {
 				continue
 			}
-			matched, rawInput, positional := matchCommandPattern(cmd, ev.Text)
+			matched, rawInput, positional, captures := matchCommandPattern(cmd, cmdText)
 			if !matched {
 				continue
 			}
@@ -318,13 +548,73 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 				continue
 			}
 			if !e.cooldowns.allowAndStamp("cmd:"+cmd.ID+":"+cmd.Trigger, userKey, cmd.GlobalCooldownSec, cmd.UserCooldownSec, now) {
+				e.OnPluginTrigger("command_cooldown", map[string]string{
+					"command":   cmd.Trigger,
+					"commandId": cmd.ID,
+					"user":      ev.UserName,
+					"userId":    ev.UserID,
+					"platform":  ev.Platform,
+					"channel":   ev.Channel,
+				})
 				continue
 			}
 			args := buildEventArgs(ev, rawInput, positional)
+			if len(captures) > 0 {
+				maps.Copy(args, captures)
+			}
+			args["triggerName"] = "Command"
 			args["command"] = cmd.Trigger
+			args["commandId"] = cmd.ID
+			cmdName := strings.TrimSpace(cmd.Name)
+			if cmdName == "" {
+				cmdName = cmd.Trigger
+			}
+			args["commandName"] = cmdName
+			args["eventType"] = "CommandTriggered"
+			if ev.Platform != "" {
+				args["commandSource"] = ev.Platform
+			}
+			e.injectUserGroupsArg(args, ev)
+			e.injectCachedBroadcasterArgs(args, ev.Platform)
+			if e.bridge.OnCommandTriggered != nil {
+				e.bridge.OnCommandTriggered(cmd, ev, rawInput)
+			}
 			e.dispatchActionByID(cfg, cmd.ActionID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
 			if cmd.ConsumeTTS {
 				consumeTTS = true
+			}
+		}
+
+		// 1b. Evaluate First Words triggers (first chat message from user in this session).
+		if userKey != "" {
+			e.mu.Lock()
+			isFirst := !e.firstWordsSeen[userKey]
+			if isFirst {
+				e.firstWordsSeen[userKey] = true
+			}
+			e.mu.Unlock()
+			if isFirst {
+				for _, tr := range cfg.Triggers {
+					if !tr.Enabled || !strings.EqualFold(strings.TrimSpace(tr.Source), "platform_event") ||
+						!strings.EqualFold(strings.TrimSpace(tr.EventKind), "first_words") || strings.TrimSpace(tr.ActionID) == "" {
+						continue
+					}
+					if p := strings.TrimSpace(tr.Platform); p != "" && !strings.EqualFold(p, ev.Platform) {
+						continue
+					}
+					if (tr.CooldownSec > 0 || tr.UserCooldownSec > 0) && !e.cooldowns.allowAndStamp("trig:"+tr.ID, userKey, tr.CooldownSec, tr.UserCooldownSec, now) {
+						continue
+					}
+					args := buildEventArgs(ev, ev.Text, strings.Fields(ev.Text))
+					args["triggerId"] = tr.ID
+					args["triggerName"] = "First Words"
+					e.injectUserGroupsArg(args, ev)
+					e.injectCachedBroadcasterArgs(args, ev.Platform)
+					e.dispatchActionByID(cfg, tr.ActionID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
+					if tr.ConsumeTTS {
+						consumeTTS = true
+					}
+				}
 			}
 		}
 	}
@@ -339,6 +629,9 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 		}
 		args := buildEventArgs(ev, ev.Text, platformTriggerPositionalArgs(ev))
 		args["triggerId"] = tr.ID
+		args["triggerName"] = string(ev.Kind)
+		e.injectUserGroupsArg(args, ev)
+		e.injectCachedBroadcasterArgs(args, ev.Platform)
 		e.dispatchActionByID(cfg, tr.ActionID, args, ev.Platform, ev.UserID, ev.Channel, ev.ID, false)
 		if tr.ConsumeTTS {
 			consumeTTS = true
@@ -346,6 +639,55 @@ func (e *Engine) OnEvent(ev *chat.Event) (consumeTTS bool) {
 	}
 
 	return consumeTTS
+}
+
+func (e *Engine) injectUserGroupsArg(args map[string]string, ev *chat.Event) {
+	if args == nil || ev == nil || e.store == nil {
+		return
+	}
+	uid := strings.TrimSpace(ev.UserID)
+	if uid == "" {
+		uid = strings.TrimSpace(ev.UserName)
+	}
+	if uid == "" {
+		return
+	}
+	groups := e.store.UserGroups(ev.Platform, uid)
+	if len(groups) > 0 {
+		args["userGroups"] = strings.Join(groups, ",")
+	}
+}
+
+func (e *Engine) injectCachedBroadcasterArgs(args map[string]string, platform string) {
+	if args == nil || e.bridge.LookupBroadcasterInfo == nil {
+		return
+	}
+	id, login, disp := e.bridge.LookupBroadcasterInfo(platform)
+	if id == "" && login == "" && disp == "" {
+		return
+	}
+	if disp == "" {
+		disp = login
+	}
+	if args["broadcastUser"] == "" && disp != "" {
+		args["broadcastUser"] = disp
+	}
+	if args["broadcastUserName"] == "" && login != "" {
+		args["broadcastUserName"] = login
+	}
+	if args["broadcastUserId"] == "" && id != "" {
+		args["broadcastUserId"] = id
+	}
+	broadcaster := login
+	if broadcaster == "" {
+		broadcaster = disp
+	}
+	if args["broadcaster"] == "" && broadcaster != "" {
+		args["broadcaster"] = broadcaster
+	}
+	if args["broadcasterId"] == "" && id != "" {
+		args["broadcasterId"] = id
+	}
 }
 
 func (e *Engine) now() time.Time {
@@ -483,7 +825,7 @@ func (e *Engine) evaluateVoiceTranscript(transcript string, dryRun bool) VoiceTr
 					ActionName:  actionNames[vc.ActionID],
 					MatchedText: text,
 					Fired:       false,
-					SkipReason:  fmt.Sprintf("waiting for wake word %q", wakeWord),
+					SkipReason:  fmt.Sprintf("waiting for wake phrase %q", wakeWord),
 				})
 			}
 			continue
@@ -551,10 +893,13 @@ func (e *Engine) evaluateVoiceTranscript(transcript string, dryRun bool) VoiceTr
 		}
 		for _, d := range dispatches {
 			args := map[string]string{
+				"user":        "",
+				"displayName": "",
 				"transcript":  d.text,
 				"rawInput":    d.text,
 				"voicePhrase": d.vc.Phrase,
 			}
+			e.injectCachedBroadcasterArgs(args, "twitch")
 			e.dispatchActionByID(cfg, d.vc.ActionID, args, "", "", "", "", false)
 		}
 	}
@@ -566,14 +911,14 @@ func (e *Engine) evaluateVoiceTranscript(transcript string, dryRun bool) VoiceTr
 		ev.Note = "Would trigger: " + strings.Join(matchedNames, ", ")
 	case standaloneWake:
 		if dryRun {
-			ev.Note = fmt.Sprintf("Would arm wake word %q for %ds", wakeWord, wakeWindowSec)
+			ev.Note = fmt.Sprintf("Would arm wake phrase %q for %ds", wakeWord, wakeWindowSec)
 		} else {
-			ev.Note = fmt.Sprintf("Wake word %q armed for %ds", wakeWord, wakeWindowSec)
+			ev.Note = fmt.Sprintf("Wake phrase %q armed for %ds", wakeWord, wakeWindowSec)
 		}
 	case len(ev.Matches) > 0:
 		ev.Note = "Skipped: " + ev.Matches[0].SkipReason
 	case ev.WakeState == "waiting":
-		ev.Note = fmt.Sprintf("Waiting for wake word %q", wakeWord)
+		ev.Note = fmt.Sprintf("Waiting for wake phrase %q", wakeWord)
 	default:
 		ev.Note = "No voice command matched"
 	}
@@ -626,7 +971,7 @@ func (e *Engine) onOBSEvent(ev obs.Event) {
 		if !tr.Enabled || !strings.EqualFold(strings.TrimSpace(tr.Source), "obs_event") {
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(tr.EventKind), strings.TrimSpace(ev.Type)) {
+		if !matchOBSEventKind(tr.EventKind, ev.Type) {
 			continue
 		}
 		if filter := strings.TrimSpace(tr.OBSInputFilter); filter != "" {
@@ -666,6 +1011,98 @@ func (e *Engine) onOBSEvent(ev obs.Event) {
 // RunActionByID invokes an action by ID or name (used by UI "Test Run", plugins, and sub-actions).
 func (e *Engine) RunActionByID(actionIDOrName string, args map[string]string, runImmediately bool) error {
 	return e.runAction(actionIDOrName, args, runImmediately, "")
+}
+
+// TestActionByID synchronously executes an action with isTest=true and captures a full step-by-step
+// execution trace and variable mutation summary for the UI "Test Run" results dialog.
+func (e *Engine) TestActionByID(ctx context.Context, actionIDOrName string, args map[string]string) (*ActionRunResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := e.currentBotConfig()
+	target := strings.TrimSpace(actionIDOrName)
+	if target == "" {
+		return nil, errors.New("action ID or name cannot be empty")
+	}
+	var found *config.BotActionDef
+	for i := range cfg.Actions {
+		if cfg.Actions[i].ID == target || strings.EqualFold(cfg.Actions[i].Name, target) {
+			cp := cfg.Actions[i]
+			found = &cp
+			break
+		}
+	}
+	if found == nil {
+		return nil, fmt.Errorf("bot action %q not found", actionIDOrName)
+	}
+
+	started := time.Now()
+	inputCopy := maps.Clone(args)
+	if inputCopy == nil {
+		inputCopy = make(map[string]string)
+	}
+	plat := strings.TrimSpace(inputCopy["platform"])
+	if plat == "" {
+		plat = "twitch"
+	}
+	e.injectCachedBroadcasterArgs(inputCopy, plat)
+	res := &ActionRunResult{
+		ActionID:   found.ID,
+		ActionName: traceActionLabel(found.Name, found.ID),
+		StartedAt:  started,
+		InputArgs:  maps.Clone(inputCopy),
+	}
+
+	if !found.Enabled {
+		res.Status = "disabled"
+		res.Duration = time.Since(started)
+		return res, nil
+	}
+
+	st := &execState{
+		ctx:      ctx,
+		args:     inputCopy,
+		platform: inputCopy["platform"],
+		userID:   inputCopy["userId"],
+		channel:  inputCopy["channel"],
+		replyID:  inputCopy["messageId"],
+		isTest:   true,
+		trace:    res,
+	}
+
+	e.executeAction(ctx, cfg, *found, st)
+	res.Duration = time.Since(started)
+	if len(st.actionVars) > 0 {
+		finalVars := make(map[string]string, len(st.actionVars))
+		for k, v := range st.actionVars {
+			finalVars[k] = maskSensitiveValue(v, st.actionVarSensitive[k])
+		}
+		res.FinalActionVars = finalVars
+	}
+	if len(st.args) > 0 {
+		res.FinalArgs = maps.Clone(st.args)
+	}
+
+	var firstErr string
+	for _, step := range res.Steps {
+		if step.Status == StepStatusError {
+			firstErr = step.Detail
+			break
+		}
+	}
+	switch {
+	case ctx.Err() != nil:
+		res.Status = "canceled"
+		res.Error = ctx.Err().Error()
+	case firstErr != "":
+		res.Status = "error"
+		res.Error = firstErr
+	case st.broken:
+		res.Status = "stopped"
+	default:
+		res.Status = "completed"
+	}
+	return res, nil
 }
 
 // RunActionAsync invokes an action asynchronously via the bot execution queues so callers (such as HTTP
@@ -737,7 +1174,8 @@ func (e *Engine) TestTrigger(tr config.BotTriggerDef) error {
 			"obsEvent":  tr.EventKind,
 			"triggerId": tr.ID,
 		}
-		if strings.EqualFold(strings.TrimSpace(tr.EventKind), "InputMuteStateChanged") {
+		switch strings.ToLower(strings.TrimSpace(tr.EventKind)) {
+		case "inputmutestatechanged":
 			inputName := strings.TrimSpace(tr.OBSInputFilter)
 			if inputName == "" {
 				inputName = "Mic/Aux"
@@ -750,7 +1188,9 @@ func (e *Engine) TestTrigger(tr config.BotTriggerDef) error {
 			args["inputName"] = inputName
 			args["inputMuted"] = strconv.FormatBool(muted)
 			args["muteState"] = muteState
-		} else {
+		case "connected":
+			args["address"] = "127.0.0.1:4455"
+		default:
 			sceneName := "Main Scene"
 			if strings.TrimSpace(tr.OBSInputFilter) != "" {
 				sceneName = strings.TrimSpace(tr.OBSInputFilter)
@@ -860,7 +1300,7 @@ func synthesizeTestTriggerEvent(tr config.BotTriggerDef) *chat.Event {
 	case chat.EventKindRedemption:
 		ev.Currency = "points"
 		ev.RewardID = "test-reward-id"
-	case chat.EventKindSuperChat, chat.EventKindSuperSticker, chat.EventKindCharityDonation:
+	case chat.EventKindSuperChat, chat.EventKindSuperSticker, chat.EventKindCharityDonation, chat.EventKind("donation"):
 		ev.Currency = "USD"
 		ev.UnitAmount = amt
 		ev.Count = 1
@@ -942,6 +1382,9 @@ func (e *Engine) dispatchAction(
 	if found == nil || !found.Enabled {
 		return
 	}
+	if !isTest && strings.TrimSpace(args["timerName"]) == "" {
+		e.resetTimersForManualAction(cfg, found.ID, found.Name, e.now())
+	}
 
 	st := &execState{
 		args:     maps.Clone(args),
@@ -985,11 +1428,29 @@ func (e *Engine) timerLoop() {
 	}
 }
 
-func (e *Engine) evaluateTimers(now time.Time) {
-	cfg := e.currentBotConfig()
-	if !cfg.Enabled || len(cfg.Timers) == 0 {
+func (e *Engine) resetTimersForManualAction(cfg config.BotAutomationConfig, actionID, actionName string, now time.Time) {
+	if len(cfg.Timers) == 0 {
 		return
 	}
+	lines := e.chatLines.Load()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, tm := range cfg.Timers {
+		if !tm.Enabled || !tm.ResetOnManualRun || tm.IntervalSeconds <= 0 {
+			continue
+		}
+		target := strings.TrimSpace(tm.ActionID)
+		if target == "" {
+			continue
+		}
+		if target == actionID || (actionName != "" && strings.EqualFold(target, actionName)) {
+			e.timerStates[tm.ID] = timerState{lastFired: now, lastLines: lines, firedOnce: true}
+		}
+	}
+}
+
+func (e *Engine) evaluateTimers(now time.Time) {
+	cfg := e.currentBotConfig()
 	live := false
 	if e.bridge.IsStreamLive != nil {
 		live = e.bridge.IsStreamLive()
@@ -999,29 +1460,97 @@ func (e *Engine) evaluateTimers(now time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	wentLive := live && !e.timerWasLive
+	e.timerWasLive = live
+
+	if !cfg.Enabled || len(cfg.Timers) == 0 {
+		return
+	}
+
+	activeIDs := make(map[string]struct{}, len(cfg.Timers))
 	for _, tm := range cfg.Timers {
 		if !tm.Enabled || tm.IntervalSeconds <= 0 || strings.TrimSpace(tm.ActionID) == "" {
 			continue
 		}
-		st, ok := e.timerStates[tm.ID]
-		if !ok {
-			e.timerStates[tm.ID] = timerState{lastFired: now, lastLines: lines}
+		activeIDs[tm.ID] = struct{}{}
+		if _, ok := e.timerStates[tm.ID]; !ok || (wentLive && tm.LiveOnly) {
+			e.timerStates[tm.ID] = timerState{lastFired: now, lastLines: lines, firedOnce: false}
+		}
+	}
+	for id := range e.timerStates {
+		if _, ok := activeIDs[id]; !ok {
+			delete(e.timerStates, id)
+		}
+	}
+
+	minGap := time.Duration(max(0, cfg.TimerMinGapSeconds)) * time.Second
+	inGap := minGap > 0 && !e.lastAnyTimerFired.IsZero() && now.Sub(e.lastAnyTimerFired) < minGap
+	pacedFired := false
+
+	n := len(cfg.Timers)
+	start := e.timerCursor % n
+	for offset := range n {
+		idx := (start + offset) % n
+		tm := cfg.Timers[idx]
+		if !tm.Enabled || tm.IntervalSeconds <= 0 || strings.TrimSpace(tm.ActionID) == "" {
+			continue
+		}
+		if !tm.IgnoreMinGap && (inGap || pacedFired) {
 			continue
 		}
 		if tm.LiveOnly && !live {
 			continue
 		}
-		if now.Sub(st.lastFired) < time.Duration(tm.IntervalSeconds)*time.Second {
+		st := e.timerStates[tm.ID]
+		requiredWait := time.Duration(tm.IntervalSeconds) * time.Second
+		if !st.firedOnce && tm.InitialDelaySeconds > 0 {
+			requiredWait = time.Duration(tm.InitialDelaySeconds) * time.Second
+		}
+		if now.Sub(st.lastFired) < requiredWait {
 			continue
 		}
 		if tm.MinChatLines > 0 && int(lines-st.lastLines) < tm.MinChatLines {
 			continue
 		}
-		e.timerStates[tm.ID] = timerState{lastFired: now, lastLines: lines}
-		args := map[string]string{
-			"timerName": tm.Name,
-			"chatLines": strconv.FormatUint(lines, 10),
+		e.timerStates[tm.ID] = timerState{lastFired: now, lastLines: lines, firedOnce: true}
+		if !tm.IgnoreMinGap {
+			e.lastAnyTimerFired = now
+			e.timerCursor = (idx + 1) % n
+			if minGap > 0 {
+				pacedFired = true
+			}
 		}
+		args := map[string]string{
+			"user":        "",
+			"displayName": "",
+			"timerId":     tm.ID,
+			"timerName":   tm.Name,
+			"triggerName": "Timed Actions",
+			"chatLines":   strconv.FormatUint(lines, 10),
+		}
+		e.injectCachedBroadcasterArgs(args, "twitch")
+		e.logf("[Bot] Timer %q fired -> action %q", tm.Name, tm.ActionID)
 		e.dispatchActionByID(cfg, tm.ActionID, args, "", "", "", "", false)
+	}
+}
+
+func matchOBSEventKind(triggerKind, eventType string) bool {
+	tk := strings.ToLower(strings.TrimSpace(triggerKind))
+	et := strings.ToLower(strings.TrimSpace(eventType))
+	if tk == et {
+		return true
+	}
+	if (tk == "obsconnected" || tk == "connected") && (et == "obsconnected" || et == "connected") {
+		return true
+	}
+	if (tk == "obsdisconnected" || tk == "disconnected") && (et == "obsdisconnected" || et == "disconnected") {
+		return true
+	}
+	return false
+}
+
+func (e *Engine) logf(format string, args ...any) {
+	if e.bridge.Logf != nil {
+		e.bridge.Logf(format, args...)
 	}
 }

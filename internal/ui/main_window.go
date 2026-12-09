@@ -6,6 +6,9 @@ import (
 	"image/color"
 	"log"
 	"math"
+	"os"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +18,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
@@ -23,10 +27,12 @@ import (
 	"github.com/mrpoundsign/appinstaller/pkg/updater"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/internal/logging"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/platform/youtube"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+	"github.com/mrpoundsign/TownCrier/pkg/remote"
 )
 
 // Tab index constants for the top-level main window views.
@@ -38,7 +44,20 @@ const (
 	TabIndexBot       = 4
 )
 
-var mainWindowCloseTimeout = 3 * time.Second
+var (
+	mainWindowCloseTimeout        = 3 * time.Second
+	mainWindowQuitWatchdogTimeout = 4 * time.Second
+	mainWindowForceExit           = func(code int) { os.Exit(code) }
+	enableForceExitWatchdogInTest bool
+	appLoopExited                 atomic.Bool
+	maximizeWindowFunc            = maximizeWindow
+	bringWindowToForegroundFunc   = bringWindowToForeground
+)
+
+// NotifyAppLoopExited records that the main GUI event loop (fyne.App.Run) has terminated.
+func NotifyAppLoopExited() {
+	appLoopExited.Store(true)
+}
 
 // MainWindow coordinates the primary Fyne desktop window, tabs, header bar, and global panic hotkeys.
 type MainWindow struct {
@@ -65,6 +84,7 @@ type MainWindow struct {
 	pluginTabsOrder    []string
 	activePluginViewID string
 	pluginStatusUnsub  func()
+	remoteStatusUnsub  func()
 
 	dashboardObj fyne.CanvasObject
 	botObj       fyne.CanvasObject
@@ -74,6 +94,7 @@ type MainWindow struct {
 
 	dashboardTab *DashboardView
 	botTab       *BotTabView
+	botBuildMu   sync.Mutex
 	twitchTab    *TwitchTabView
 	youtubeTab   *YouTubeTabView
 	tiktokTab    *TikTokTabView
@@ -89,6 +110,7 @@ type MainWindow struct {
 	statusMu         sync.RWMutex
 	platformStatuses map[string]platformStatusState
 	closeIntercept   func()
+	closeDone        chan struct{}
 
 	tooltipLayer       *fyne.Container
 	tooltipBubble      *fyne.Container
@@ -97,9 +119,15 @@ type MainWindow struct {
 	volContainer       *fyne.Container
 	volumeMu           sync.Mutex
 	volumeSaveTimer    *time.Timer
+	micMuteBtn         *widget.Button
 	updateBtn          *widget.Button
 	pluginTrustBtn     *widget.Button
+	reauthBtn          *widget.Button
+	reauthDismissed    bool
 	pendingRelease     *updater.ReleaseInfo
+	remotePillBox      *fyne.Container
+	remotePillDot      *canvas.Image
+	remotePillBtn      *widget.Button
 	panicBtn           *widget.Button
 	hotkeyMgr          *GlobalHotkeyManager
 	activeShortcut     *desktop.CustomShortcut
@@ -123,13 +151,55 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 	cfg := session.Config()
 	winW, winH := config.NormalizeWindowSize(cfg.WindowWidth, cfg.WindowHeight)
 
+	appLoopExited.Store(false)
+
 	mw := &MainWindow{
 		Window:           w,
 		Session:          session,
 		platformStatuses: make(map[string]platformStatusState),
+		closeDone:        make(chan struct{}),
 		lastNormalW:      winW,
 		lastNormalH:      winH,
 		initialMaximized: cfg.WindowMaximized,
+	}
+	if session != nil && fyneApp != nil {
+		session.SetNotificationHandler(func(title, body string) {
+			fyneApp.SendNotification(fyne.NewNotification(title, body))
+		})
+		session.SetPromptInputHandler(func(ctx context.Context, title, prompt, defaultVal string) (string, bool) {
+			type promptResp struct {
+				val string
+				ok  bool
+			}
+			ch := make(chan promptResp, 1)
+			fyne.Do(func() {
+				entry := widget.NewEntry()
+				entry.SetText(defaultVal)
+				var items []fyne.CanvasObject
+				if strings.TrimSpace(prompt) != "" {
+					lbl := widget.NewLabel(prompt)
+					lbl.Wrapping = fyne.TextWrapWord
+					items = append(items, lbl)
+				}
+				items = append(items, entry)
+				content := container.NewVBox(items...)
+				dlg := dialog.NewCustomConfirm(title, "OK", "Cancel", content, func(confirmed bool) {
+					if confirmed {
+						ch <- promptResp{val: entry.Text, ok: true}
+					} else {
+						ch <- promptResp{val: defaultVal, ok: false}
+					}
+				}, w)
+				dlg.Resize(fyne.NewSize(380, 160))
+				dlg.Show()
+			})
+			select {
+			case <-ctx.Done():
+				return defaultVal, false
+			case res := <-ch:
+				return res.val, res.ok
+			}
+		})
 	}
 
 	mw.initStatusBar()
@@ -143,6 +213,26 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 	mw.syncTTSState(session.Config().TTS.Enabled)
 	mw.syncLoggingState(session.Config().Logging.Enabled)
 	mw.syncBotState(session.Config().Bot.Enabled)
+	mw.remoteStatusUnsub = session.AddOnRemoteStatus(func(connected bool, info remote.InfoResponse, lastErr string) {
+		rc := session.RemoteConfig()
+		if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
+			return
+		}
+		fyne.Do(func() {
+			mw.syncRemoteStatusPill(connected, info, lastErr)
+			switch {
+			case !connected && rc.FallbackToLocal:
+				mw.SetStatus("Remote worker offline — using installed local fallback.")
+			case !connected:
+				mw.SetStatus("Remote worker offline.")
+			case info.State == remote.StateUpdating:
+				mw.SetStatus("Remote worker is updating models...")
+			case info.State == remote.StateReady:
+				mw.SetStatus("Remote worker ready (" + rc.EndpointURL + ").")
+			}
+		})
+	})
+	mw.refreshRemoteStatusPill()
 	log.Println("[MainWindow] Setting window content...")
 
 	uiRenderMu.Lock()
@@ -204,11 +294,26 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		}
 	}
 
+	var closeRequested atomic.Bool
+	var closeDoneOnce sync.Once
+	markCloseDone := func() {
+		closeDoneOnce.Do(func() {
+			close(mw.closeDone)
+		})
+	}
+
 	mw.closeIntercept = func() {
+		if !closeRequested.CompareAndSwap(false, true) {
+			return
+		}
 		mw.persistWindowGeometry()
 		if mw.pluginStatusUnsub != nil {
 			mw.pluginStatusUnsub()
 			mw.pluginStatusUnsub = nil
+		}
+		if mw.remoteStatusUnsub != nil {
+			mw.remoteStatusUnsub()
+			mw.remoteStatusUnsub = nil
 		}
 		mw.closeAllPluginTabs()
 		if mw.dashboardTab != nil {
@@ -218,25 +323,60 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 			mw.chatLogsTab.Close()
 		}
 		if mw.settingsTab != nil {
-			mw.settingsTab.closePluginSubTabs()
-			if mw.settingsTab.pluginsTab != nil {
-				mw.settingsTab.pluginsTab.Close()
-			}
+			mw.settingsTab.Close()
 		}
 		w.Hide()
-		done := make(chan struct{})
-		go func() {
-			cleanup()
-			close(done)
-		}()
+
 		timeout := mainWindowCloseTimeout
-		select {
-		case <-done:
-		case <-time.After(timeout):
-			log.Printf("[MainWindow] Warning: subsystem shutdown timed out after %v; forcing window close", timeout)
-		}
-		w.Close()
-		fyneApp.Quit()
+		watchdogTimeout := mainWindowQuitWatchdogTimeout
+		forceExitFn := mainWindowForceExit
+		runWatchdog := !testing.Testing() || enableForceExitWatchdogInTest
+
+		go func() {
+			start := time.Now()
+			done := make(chan struct{})
+			go func() {
+				cleanup()
+				close(done)
+			}()
+			select {
+			case <-done:
+				log.Printf("[MainWindow] Subsystems shut down in %v; closing window and quitting Fyne...", time.Since(start).Round(time.Millisecond))
+			case <-time.After(timeout):
+				log.Printf("[MainWindow] Warning: subsystem shutdown timed out after %v; forcing window close", timeout)
+			}
+
+			quitUI := func() {
+				defer markCloseDone()
+				w.Close()
+				fyneApp.Quit()
+			}
+			if fyne.CurrentApp() != nil {
+				fyne.Do(quitUI)
+			} else {
+				quitUI()
+			}
+
+			if runWatchdog {
+				if watchdogTimeout <= 0 {
+					watchdogTimeout = 4 * time.Second
+				}
+				go func() {
+					time.Sleep(watchdogTimeout)
+					markCloseDone()
+					if appLoopExited.Load() {
+						return
+					}
+					buf := make([]byte, 256*1024)
+					n := runtime.Stack(buf, true)
+					log.Printf("[MainWindow] FATAL: Fyne event loop did not exit within %v after Quit(); forcing process exit.\nGoroutine dump:\n%s", watchdogTimeout, string(buf[:n]))
+					logging.Close()
+					if forceExitFn != nil {
+						forceExitFn(0)
+					}
+				}()
+			}
+		}()
 	}
 	w.SetCloseIntercept(mw.closeIntercept)
 
@@ -246,6 +386,9 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		}
 		if mw.chatLogsTab != nil {
 			mw.chatLogsTab.Close()
+		}
+		if mw.settingsTab != nil {
+			mw.settingsTab.Close()
 		}
 		cleanup()
 	})
@@ -272,12 +415,16 @@ func (mw *MainWindow) startStartupSchemaRegressionCheck() {
 		}
 		if mw.chatLogsTab != nil {
 			mw.chatLogsTab.SyncFromConfig()
+			mw.chatLogsTab.ApplyLogLayout()
+			mw.chatLogsTab.ApplyLogStyle()
 			if dbRestored {
 				mw.chatLogsTab.RefreshQuery()
 			}
 		}
 		if mw.dashboardTab != nil {
 			mw.dashboardTab.ApplyChatScale()
+			mw.dashboardTab.ApplyLogLayout()
+			mw.dashboardTab.ApplyLogStyle()
 			mw.dashboardTab.SyncLiveLogPreset()
 			if dbRestored {
 				mw.dashboardTab.RefreshLogs()
@@ -357,9 +504,19 @@ func (mw *MainWindow) initStatusBar() {
 		})
 	}
 
+	mw.remotePillDot = newStatusDotIcon(resStatusDotSlate)
+	mw.remotePillBtn = widget.NewButton("LAN: Connecting...", mw.openRemoteProcessingSettings)
+	mw.remotePillBtn.Importance = widget.LowImportance
+	mw.remotePillBox = container.NewHBox(
+		newPaddingBox(2, 0, 2, 0, container.NewCenter(mw.remotePillDot)),
+		mw.remotePillBtn,
+	)
+	mw.remotePillBox.Hide()
+
 	statusDot := newStatusDotIcon(resStatusDotGreen)
 	statusLeft := container.NewBorder(nil, nil, newPaddingBox(2, 0, 4, 0, container.NewCenter(statusDot)), nil, mw.statusLabel)
-	statusRow := container.NewBorder(nil, nil, nil, mw.panicBtn, statusLeft)
+	rightControls := container.NewHBox(mw.remotePillBox, mw.panicBtn)
+	statusRow := container.NewBorder(nil, nil, nil, rightControls, statusLeft)
 	mw.statusBar = container.NewStack(
 		canvas.NewRectangle(colorFooterSurface),
 		container.NewVBox(
@@ -376,6 +533,130 @@ func (mw *MainWindow) SetStatus(msg string) {
 			mw.statusLabel.SetText(msg)
 		}
 	})
+}
+
+func (mw *MainWindow) openRemoteProcessingSettings() {
+	mw.SelectTab(TabIndexSettings)
+	if mw.settingsTab != nil {
+		mw.settingsTab.OpenRemoteProcessingTab()
+	}
+}
+
+func (mw *MainWindow) refreshRemoteStatusPill() {
+	if mw.remotePillBox == nil || mw.Session == nil {
+		return
+	}
+	rc := mw.Session.RemoteConfig()
+	if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
+		if !mw.remotePillBox.Hidden {
+			mw.remotePillBox.Hide()
+		}
+		return
+	}
+	cli := mw.Session.RemoteClient()
+	if cli == nil {
+		mw.syncRemoteStatusPill(false, remote.InfoResponse{}, "connecting")
+		return
+	}
+	conn, info, lastErr := cli.Status()
+	mw.syncRemoteStatusPill(conn, info, lastErr)
+}
+
+func (mw *MainWindow) syncRemoteStatusPill(connected bool, info remote.InfoResponse, lastErr string) {
+	if mw.remotePillBox == nil || mw.remotePillBtn == nil || mw.Session == nil {
+		return
+	}
+	rc := mw.Session.RemoteConfig()
+	if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
+		if !mw.remotePillBox.Hidden {
+			mw.remotePillBox.Hide()
+		}
+		return
+	}
+
+	var (
+		dotRes fyne.Resource
+		label  string
+	)
+
+	if !connected {
+		switch {
+		case strings.Contains(strings.ToLower(lastErr), "unauthorized"):
+			dotRes = resStatusDotRed
+			label = "LAN: Auth Failed"
+		case strings.EqualFold(strings.TrimSpace(lastErr), "connecting"):
+			dotRes = resStatusDotAmber
+			label = "LAN: Connecting..."
+		case rc.FallbackToLocal:
+			dotRes = resStatusDotAmber
+			label = "LAN: Offline (Local Fallback)"
+		default:
+			dotRes = resStatusDotRed
+			label = "LAN: Offline"
+		}
+	} else {
+		dotRes, label = formatConnectedRemotePill(info)
+	}
+
+	if mw.remotePillDot != nil && dotRes != nil && mw.remotePillDot.Resource != dotRes {
+		mw.remotePillDot.Resource = dotRes
+		mw.remotePillDot.Refresh()
+	}
+	if mw.remotePillBtn.Text != label {
+		mw.remotePillBtn.SetText(label)
+	}
+	if mw.remotePillBox.Hidden {
+		mw.remotePillBox.Show()
+	}
+}
+
+func formatConnectedRemotePill(info remote.InfoResponse) (fyne.Resource, string) {
+	keys := make([]string, 0, len(info.Models))
+	for k := range info.Models {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var firstErr *remote.ModelState
+	for _, k := range keys {
+		m := info.Models[k]
+		name := firstNonEmpty(m.DisplayName, m.ID)
+		switch m.Status {
+		case remote.ModelStatusDownloading:
+			return resStatusDotAmber, fmt.Sprintf("LAN: Downloading %s (%d%%)", name, m.ProgressPct)
+		case remote.ModelStatusUpdating:
+			return resStatusDotAmber, fmt.Sprintf("LAN: Updating %s (%d%%)", name, m.ProgressPct)
+		case remote.ModelStatusLoading, remote.ModelStatusQueued:
+			return resStatusDotAmber, fmt.Sprintf("LAN: Loading %s...", name)
+		case remote.ModelStatusError:
+			if firstErr == nil {
+				cp := m
+				firstErr = &cp
+			}
+		}
+	}
+	if firstErr != nil {
+		return resStatusDotRed, fmt.Sprintf("LAN: %s Error", firstNonEmpty(firstErr.DisplayName, firstErr.ID))
+	}
+	if info.State == remote.StateUpdating {
+		return resStatusDotAmber, "LAN: Updating models..."
+	}
+	if info.State == remote.StateLoading {
+		return resStatusDotAmber, "LAN: Loading models..."
+	}
+	if info.GPU != nil && strings.TrimSpace(info.GPU.Name) != "" {
+		shortGPU := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(info.GPU.Name), "NVIDIA GeForce "))
+		if info.GPU.VRAMTotalMB > 0 {
+			return resStatusDotGreen, fmt.Sprintf(
+				"LAN: %s (%.1f/%.1f GB)",
+				shortGPU,
+				float64(info.GPU.VRAMUsedMB)/1024.0,
+				float64(info.GPU.VRAMTotalMB)/1024.0,
+			)
+		}
+		return resStatusDotGreen, "LAN: " + shortGPU
+	}
+	return resStatusDotGreen, "LAN: Ready"
 }
 
 func (mw *MainWindow) showTooltipForObject(obj fyne.CanvasObject, tip string, hovered bool) {
@@ -493,6 +774,7 @@ func (mw *MainWindow) initViews() {
 	mw.settingsTab = NewSettingsView(mw.Window, cfg, player, engine)
 	mw.settingsTab.SetSession(mw.Session)
 	mw.settingsTab.SetStatusHandler(mw.SetStatus)
+	mw.settingsTab.SetTooltipShower(mw.showTooltipForObject)
 	mw.settingsTab.SetOnAssignVoice(func(platform, username string) {
 		mw.viewersTab.Refresh()
 	})
@@ -524,7 +806,7 @@ func (mw *MainWindow) initViews() {
 		mw.syncBotState(enabled)
 	})
 	mw.settingsTab.SetVoiceDetectionChangedHandler(func(_ bool) {
-		if mw.botTab != nil {
+		if mw.isBotTabBuilt() {
 			mw.botTab.Refresh()
 		}
 	})
@@ -544,6 +826,32 @@ func (mw *MainWindow) initViews() {
 			mw.dashboardTab.ApplyChatScale()
 		}
 	})
+	mw.settingsTab.SetLogLayoutChangedHandler(func() {
+		if mw.chatLogsTab != nil {
+			mw.chatLogsTab.ApplyLogLayout()
+		}
+		if mw.dashboardTab != nil {
+			mw.dashboardTab.ApplyLogLayout()
+		}
+	})
+	mw.chatLogsTab.SetOnLogLayoutChanged(func() {
+		if mw.dashboardTab != nil {
+			mw.dashboardTab.ApplyLogLayout()
+		}
+	})
+	mw.settingsTab.SetLogStyleChangedHandler(func() {
+		if mw.chatLogsTab != nil {
+			mw.chatLogsTab.ApplyLogStyle()
+		}
+		if mw.dashboardTab != nil {
+			mw.dashboardTab.ApplyLogStyle()
+		}
+	})
+	mw.chatLogsTab.SetOnLogStyleChanged(func() {
+		if mw.dashboardTab != nil {
+			mw.dashboardTab.ApplyLogStyle()
+		}
+	})
 	DefaultEmoteCache().SetAnimationEnabled(cfg.Logging.AnimateEmotes)
 	mw.settingsTab.SetAnimateEmotesChangedHandler(func(enabled bool) {
 		DefaultEmoteCache().SetAnimationEnabled(enabled)
@@ -560,6 +868,9 @@ func (mw *MainWindow) initViews() {
 		if mw.dashboardTab != nil {
 			mw.dashboardTab.SyncLiveLogPreset()
 		}
+	})
+	mw.settingsTab.SetRemoteChangedHandler(func() {
+		fyne.Do(mw.refreshRemoteStatusPill)
 	})
 	mw.settingsTab.SetModelsChangedHandler(func() {
 		if mw.settingsTab != nil {
@@ -590,12 +901,16 @@ func (mw *MainWindow) initViews() {
 		}
 		if mw.chatLogsTab != nil {
 			mw.chatLogsTab.SyncFromConfig()
+			mw.chatLogsTab.ApplyLogLayout()
+			mw.chatLogsTab.ApplyLogStyle()
 			if dbRestored {
 				mw.chatLogsTab.RefreshQuery()
 			}
 		}
 		if mw.dashboardTab != nil {
 			mw.dashboardTab.ApplyChatScale()
+			mw.dashboardTab.ApplyLogLayout()
+			mw.dashboardTab.ApplyLogStyle()
 			mw.dashboardTab.SyncLiveLogPreset()
 			if dbRestored {
 				mw.dashboardTab.RefreshLogs()
@@ -605,6 +920,7 @@ func (mw *MainWindow) initViews() {
 
 	mw.settingsTab.SetPlatformTabs(mw.twitchTab, mw.youtubeTab, mw.tiktokTab, mw.kickTab)
 	mw.botTab = NewBotTabView(mw.Window, mw.Session, mw.SetStatus)
+	mw.botTab.SetTooltipShower(mw.showTooltipForObject)
 	mw.botTab.SetOnConfigChanged(func() {
 		if mw.settingsTab != nil {
 			mw.settingsTab.SyncFromConfig()
@@ -612,14 +928,14 @@ func (mw *MainWindow) initViews() {
 	})
 
 	mw.dashboardObj = mw.dashboardTab.Build()
-	mw.botObj = mw.botTab.Build()
+	// BotTabView is lazy-built on first TabIndexBot selection so startup avoids measuring
+	// user-configured Bot rewards/scripts (and any emoji fallback fonts in them).
 	mw.viewersObj = newWidthClampContainer(mw.viewersTab.Build())
 	mw.chatLogsObj = newWidthClampContainer(mw.chatLogsTab.Build())
 	mw.settingsObj = mw.settingsTab.Build()
 
 	mw.contentContainer = container.NewStack(
 		mw.dashboardObj,
-		mw.botObj,
 		mw.viewersObj,
 		mw.chatLogsObj,
 		mw.settingsObj,
@@ -635,6 +951,41 @@ func (mw *MainWindow) initViews() {
 	mw.initPluginTabs()
 }
 
+func (mw *MainWindow) isBotTabBuilt() bool {
+	if mw == nil || mw.botTab == nil {
+		return false
+	}
+	uiRenderMu.Lock()
+	built := mw.botObj != nil
+	uiRenderMu.Unlock()
+	return built
+}
+
+func (mw *MainWindow) ensureBotTabBuilt() bool {
+	if mw == nil || mw.botTab == nil {
+		return false
+	}
+	mw.botBuildMu.Lock()
+	defer mw.botBuildMu.Unlock()
+	uiRenderMu.Lock()
+	needBuild := mw.botObj == nil
+	uiRenderMu.Unlock()
+	if !needBuild {
+		return false
+	}
+	built := mw.botTab.Build()
+	uiRenderMu.Lock()
+	defer uiRenderMu.Unlock()
+	if mw.botObj != nil {
+		return false
+	}
+	mw.botObj = built
+	if mw.contentContainer != nil && built != nil {
+		mw.contentContainer.Objects = append(mw.contentContainer.Objects, built)
+	}
+	return true
+}
+
 // SelectTab activates the specified main view (Dashboard, Bot, Viewers, Logs, or Settings).
 func (mw *MainWindow) SelectTab(index int) {
 	if index != TabIndexSettings && mw.settingsTab != nil {
@@ -645,6 +996,10 @@ func (mw *MainWindow) SelectTab(index int) {
 	}
 	if mw.chatLogsTab != nil {
 		mw.chatLogsTab.SetTabActive(index == TabIndexLogs)
+	}
+	justBuiltBot := false
+	if index == TabIndexBot {
+		justBuiltBot = mw.ensureBotTabBuilt()
 	}
 
 	uiRenderMu.Lock()
@@ -744,7 +1099,7 @@ func (mw *MainWindow) SelectTab(index int) {
 
 	switch index {
 	case TabIndexBot:
-		if mw.botTab != nil {
+		if !justBuiltBot && mw.isBotTabBuilt() {
 			mw.botTab.Refresh()
 		}
 	case TabIndexViewers:
@@ -979,6 +1334,12 @@ func (mw *MainWindow) initHeader() {
 	mw.pluginTrustBtn.Importance = widget.WarningImportance
 	mw.pluginTrustBtn.Hide()
 
+	mw.reauthBtn = widget.NewButtonWithIcon("Update Permissions", theme.WarningIcon(), func() {
+		mw.openPlatformPermissionsDialog()
+	})
+	mw.reauthBtn.Importance = widget.WarningImportance
+	mw.reauthBtn.Hide()
+
 	mw.updateBtn = widget.NewButtonWithIcon("Update", theme.DownloadIcon(), func() {
 		if mw.pendingRelease != nil {
 			ShowTownCrierUpdateDialog(mw.Window, mw.Session, mw.pendingRelease)
@@ -1012,7 +1373,30 @@ func (mw *MainWindow) initHeader() {
 		widget.NewSeparator(),
 		mw.navButtons,
 	)
-	rightSide := container.NewHBox(volContainer, mw.pluginTrustBtn, mw.updateBtn, aboutBtn)
+	mw.micMuteBtn = widget.NewButtonWithIcon("Mic", theme.VolumeUpIcon(), func() {
+		if mw.Session == nil {
+			return
+		}
+		muted := mw.Session.ToggleMicMuted()
+		mw.refreshMicMuteButton()
+		switch {
+		case muted:
+			mw.SetStatus("Microphone muted across TownCrier.")
+		case mw.Session.IsMicManualOverride():
+			mw.SetStatus("Microphone unmuted in TownCrier (manual override while OBS source is muted).")
+		default:
+			mw.SetStatus("Microphone unmuted across TownCrier.")
+		}
+	})
+	mw.micMuteBtn.Importance = widget.LowImportance
+	mw.refreshMicMuteButton()
+	if mw.Session != nil {
+		mw.Session.AddOnMicMuteState(func() {
+			fyne.Do(mw.refreshMicMuteButton)
+		})
+	}
+
+	rightSide := container.NewHBox(mw.micMuteBtn, volContainer, mw.reauthBtn, mw.pluginTrustBtn, mw.updateBtn, aboutBtn)
 
 	mw.headerBar = container.NewStack(
 		canvas.NewRectangle(colorFooterSurface),
@@ -1023,6 +1407,131 @@ func (mw *MainWindow) initHeader() {
 	)
 	mw.applyBotTabVisibility(cfg.Bot.Enabled)
 	mw.syncPluginMainTabs()
+	mw.initPermissionNotifications()
+}
+
+func (mw *MainWindow) initPermissionNotifications() {
+	mw.refreshPermissionBadge()
+	if mw.Session == nil {
+		return
+	}
+	onAuth := func() {
+		mw.reauthDismissed = false
+		if fyne.CurrentApp() != nil {
+			fyne.Do(mw.refreshPermissionBadge)
+		}
+	}
+	if twOAuth := mw.Session.TwitchOAuth(); twOAuth != nil {
+		twOAuth.AddOnAuthChange(onAuth)
+	}
+	if twBotOAuth := mw.Session.TwitchBotOAuth(); twBotOAuth != nil {
+		twBotOAuth.AddOnAuthChange(onAuth)
+	}
+	if kkOAuth := mw.Session.KickOAuth(); kkOAuth != nil {
+		kkOAuth.AddOnAuthChange(onAuth)
+	}
+}
+
+func (mw *MainWindow) refreshPermissionBadge() {
+	if mw.reauthBtn == nil {
+		return
+	}
+	var notices []app.PlatformPermissionNotice
+	if mw.Session != nil {
+		notices = mw.Session.PendingPlatformPermissionUpdates()
+	}
+	switch {
+	case len(notices) == 0:
+		mw.reauthDismissed = false
+		mw.reauthBtn.Hide()
+	case !mw.reauthDismissed:
+		if len(notices) == 1 {
+			mw.reauthBtn.SetText("Update Permissions (" + notices[0].DisplayName + ")")
+		} else {
+			mw.reauthBtn.SetText(fmt.Sprintf("Update Permissions (%d)", len(notices)))
+		}
+		mw.reauthBtn.Show()
+	default:
+		mw.reauthBtn.Hide()
+	}
+	if mw.headerBar != nil {
+		mw.headerBar.Refresh()
+	}
+}
+
+func (mw *MainWindow) openPlatformPermissionsDialog() {
+	if mw.Window == nil || mw.Session == nil {
+		return
+	}
+	notices := mw.Session.PendingPlatformPermissionUpdates()
+	if len(notices) == 0 {
+		mw.refreshPermissionBadge()
+		return
+	}
+
+	var dlg dialog.Dialog
+	rows := make([]fyne.CanvasObject, 0, len(notices)+1)
+	intro := widget.NewLabel("Your connected account token(s) were authorized before new Bot Action permissions were added. Re-authorize the platform(s) below when convenient to grant the new scopes:")
+	intro.Wrapping = fyne.TextWrapWord
+	rows = append(rows, intro)
+
+	for _, n := range notices {
+		notice := n
+		title := widget.NewLabelWithStyle(notice.DisplayName, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		desc := widget.NewLabel(notice.Summary + "\nMissing scopes: " + strings.Join(notice.MissingScopes, ", "))
+		desc.Wrapping = fyne.TextWrapWord
+		openBtn := widget.NewButton("Open "+notice.DisplayName+" Settings", func() {
+			if dlg != nil {
+				dlg.Hide()
+			}
+			mw.SelectTab(TabIndexSettings)
+			if mw.settingsTab != nil {
+				mw.settingsTab.SelectPlatformTab(notice.Platform)
+			}
+		})
+		openBtn.Importance = widget.HighImportance
+		card := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(openBtn), container.NewVBox(title, desc)))
+		rows = append(rows, card)
+	}
+
+	remindBtn := widget.NewButton("Remind Me Later", func() {
+		mw.reauthDismissed = true
+		mw.refreshPermissionBadge()
+		if dlg != nil {
+			dlg.Hide()
+		}
+	})
+	footer := container.NewHBox(layout.NewSpacer(), remindBtn)
+	scroll := container.NewVScroll(container.NewVBox(rows...))
+	scroll.SetMinSize(fyne.NewSize(560, 260))
+	content := container.NewBorder(nil, footer, nil, nil, scroll)
+
+	dlg = dialog.NewCustomWithoutButtons("Update Platform Permissions", content, mw.Window)
+	dlg.Resize(fyne.NewSize(580, 340))
+	dlg.Show()
+}
+
+func (mw *MainWindow) refreshMicMuteButton() {
+	if mw.micMuteBtn == nil {
+		return
+	}
+	muted := mw.Session != nil && mw.Session.IsMicMuted()
+	override := mw.Session != nil && mw.Session.IsMicManualOverride()
+	switch {
+	case muted:
+		mw.micMuteBtn.SetText("Mic Muted")
+		mw.micMuteBtn.SetIcon(theme.VolumeMuteIcon())
+		mw.micMuteBtn.Importance = widget.WarningImportance
+	case override:
+		mw.micMuteBtn.SetText("Mic (Override)")
+		mw.micMuteBtn.SetIcon(theme.VolumeUpIcon())
+		mw.micMuteBtn.Importance = widget.HighImportance
+	default:
+		mw.micMuteBtn.SetText("Mic")
+		mw.micMuteBtn.SetIcon(theme.VolumeUpIcon())
+		mw.micMuteBtn.Importance = widget.LowImportance
+	}
+	mw.micMuteBtn.Refresh()
 }
 
 type mountedPluginMainTab struct {
@@ -1248,7 +1757,7 @@ func (mw *MainWindow) syncPluginMainTabs() {
 			overflowItems = append(overflowItems, item)
 		}
 		var overflowBtn *widget.Button
-		overflowBtn = widget.NewButton("Plugins ▾", func() {
+		overflowBtn = widget.NewButton("Plugins v", func() {
 			if mw.Window == nil || mw.Window.Canvas() == nil {
 				return
 			}
@@ -1289,9 +1798,9 @@ func (mw *MainWindow) triggerTogglePanic() {
 	}
 	hk := mw.currentHotkeyLabel()
 	if panicked {
-		mw.SetStatus(fmt.Sprintf("🚨 PANIC MUTE ACTIVE — Speech halted and queue cleared. Click Unmute or press Esc / %s to resume.", hk))
+		mw.SetStatus(fmt.Sprintf("PANIC MUTE ACTIVE — Speech halted and queue cleared. Click Unmute or press Esc / %s to resume.", hk))
 	} else {
-		mw.SetStatus("✓ Panic Mute cleared. Speech queue resumed.")
+		mw.SetStatus("Panic Mute cleared. Speech queue resumed.")
 	}
 }
 
@@ -1415,7 +1924,7 @@ func (mw *MainWindow) triggerCycleTTSMode() {
 	}
 	nextMode := mw.Session.CycleTTSOutputMode()
 	mw.syncTTSModeUI(nextMode, mw.Session.IsTTSSpeakingActive(), mw.Session.IsUserIdle())
-	mw.SetStatus(fmt.Sprintf("🔊 TTS Output Mode switched to %s (%s)", FormatTTSOutputModeLabel(nextMode), mw.currentModeToggleHotkeyLabel()))
+	mw.SetStatus(fmt.Sprintf("TTS Output Mode switched to %s (%s)", FormatTTSOutputModeLabel(nextMode), mw.currentModeToggleHotkeyLabel()))
 }
 
 func (mw *MainWindow) syncTTSModeUI(mode string, speakingActive bool, userIdle bool) {
@@ -1572,12 +2081,12 @@ func (mw *MainWindow) resolvePlatformStatus(platform, rawStatus, detail string) 
 		name = platform
 	}
 
-	if !pCfg.Enabled {
-		return "⚪", name + ": Inactive"
+		if !pCfg.Enabled {
+		return "gray", name + ": Inactive"
 	}
 
 	if pCfg.AccountName == "" {
-		return "🟡", name + ": Enabled (No Channel Configured)"
+		return "yellow", name + ": Enabled (No Channel Configured)"
 	}
 
 	switch rawStatus {
@@ -1586,33 +2095,33 @@ func (mw *MainWindow) resolvePlatformStatus(platform, rawStatus, detail string) 
 		if detail != "" {
 			tip += " (" + detail + ")"
 		}
-		return "🟢", tip
+		return "green", tip
 	case "connecting":
 		tip := name + ": Connecting..."
 		if detail != "" {
 			tip += " (" + detail + ")"
 		}
-		return "🟡", tip
+		return "yellow", tip
 	case "waiting":
 		tip := name + ": Waiting for stream..."
 		if detail != "" {
 			tip += " (" + detail + ")"
 		}
-		return "🟡", tip
+		return "yellow", tip
 	case "disconnected":
 		tip := name + ": Disconnected"
 		if detail != "" {
 			tip += " (" + detail + ")"
 		}
-		return "🔴", tip
+		return "red", tip
 	default:
 		switch platform {
 		case "twitch":
-			return "🟡", fmt.Sprintf("Twitch: Waiting for stream... (#%s)", pCfg.AccountName)
+			return "yellow", fmt.Sprintf("Twitch: Waiting for stream... (#%s)", pCfg.AccountName)
 		case "kick":
-			return "🟡", fmt.Sprintf("Kick: Waiting for stream... (%s)", pCfg.AccountName)
+			return "yellow", fmt.Sprintf("Kick: Waiting for stream... (%s)", pCfg.AccountName)
 		default:
-			return "🟡", fmt.Sprintf("%s: Waiting for stream... (%s)", name, pCfg.AccountName)
+			return "yellow", fmt.Sprintf("%s: Waiting for stream... (%s)", name, pCfg.AccountName)
 		}
 	}
 }
@@ -1665,7 +2174,7 @@ func (mw *MainWindow) updatePlatformBadgeInternal(platform, status, detail strin
 
 	dot, tip := mw.resolvePlatformStatus(platform, current.status, current.detail)
 	streamCount := 0
-	if platform == "youtube" && dot == "🟢" && mw.Session != nil && mw.Session.YouTubeConnector() != nil {
+	if platform == "youtube" && dot == "green" && mw.Session != nil && mw.Session.YouTubeConnector() != nil {
 		streams := mw.Session.YouTubeConnector().ActiveStreams()
 		streamCount = len(streams)
 		tip = formatYouTubeStreamsTooltip(tip, streams)
@@ -1704,12 +2213,15 @@ func (mw *MainWindow) updatePlatformBadgeInternal(platform, status, detail strin
 	})
 }
 
-// ApplyPostShowWindowState restores OS-level maximized window state after the window has been shown.
+// ApplyPostShowWindowState restores OS-level maximized window state and brings the window to the foreground.
 func (mw *MainWindow) ApplyPostShowWindowState() {
-	if mw == nil || mw.Window == nil || !mw.initialMaximized {
+	if mw == nil || mw.Window == nil {
 		return
 	}
-	maximizeWindow(mw.Window)
+	if mw.initialMaximized {
+		maximizeWindowFunc(mw.Window)
+	}
+	bringWindowToForegroundFunc(mw.Window)
 }
 
 func (mw *MainWindow) onMainWindowResized() {

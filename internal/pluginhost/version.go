@@ -1,8 +1,10 @@
 package pluginhost
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
@@ -12,17 +14,20 @@ const (
 	// HostAPIMajor is the plugin protocol major version supported by this TownCrier build.
 	HostAPIMajor uint32 = 1
 	// HostAPIMinor is the plugin protocol minor version supported by this TownCrier build.
-	HostAPIMinor uint32 = 1
+	HostAPIMinor uint32 = 4
 	// HostAPIPatch is the plugin protocol patch version supported by this TownCrier build.
 	HostAPIPatch uint32 = 0
 )
 
-// SupportedCapabilities lists the capability identifiers provided by this TownCrier build (v1.1.0).
+// SupportedCapabilities lists the capability identifiers provided by this TownCrier build (v1.4.0).
 var SupportedCapabilities = []string{
 	"core.v1",
 	"events.v1",
+	"eventlog.v1",
+	"exports.v1",
 	"kv.v1",
 	"http.v1",
+	"ws.v1",
 	"tts.v1",
 	"overlay.v1",
 	"ui.v1",
@@ -34,6 +39,12 @@ var SupportedCapabilities = []string{
 	"bot.moderate.v1",
 	"bot.variables.v1",
 	"bot.actions.v1",
+	"compat.streamerbot.v1",
+	"bot.obs.v1",
+	"bot.groups.v1",
+	"bot.sound.v1",
+	"bot.platform.v1",
+	"bot.control.v1",
 }
 
 // HostVersionString returns the formatted host plugin API version (e.g. "1.0.0").
@@ -81,6 +92,144 @@ func CheckVersion(pluginMajor, minHostMinor uint32) *pluginv1.APIError {
 			Message:       fmt.Sprintf("Plugin requires TownCrier API v%d.%d+ (current host is v%s) — please update TownCrier", pluginMajor, minHostMinor, HostVersionString()),
 			RequiredMajor: pluginMajor,
 			RequiredMinor: minHostMinor,
+		}
+	}
+	return nil
+}
+
+type parsedSemVer struct {
+	major int
+	minor int
+	patch int
+	pre   []string
+}
+
+func parseSemVer(raw string) (parsedSemVer, bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	if s == "" {
+		return parsedSemVer{}, false
+	}
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	var prePart string
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		prePart = s[idx+1:]
+		s = s[:idx]
+		if prePart == "" {
+			return parsedSemVer{}, false
+		}
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return parsedSemVer{}, false
+	}
+	maj, err := strconv.Atoi(parts[0])
+	if err != nil || maj < 0 {
+		return parsedSemVer{}, false
+	}
+	minV, err := strconv.Atoi(parts[1])
+	if err != nil || minV < 0 {
+		return parsedSemVer{}, false
+	}
+	pat := 0
+	if len(parts) == 3 {
+		pat, err = strconv.Atoi(parts[2])
+		if err != nil || pat < 0 {
+			return parsedSemVer{}, false
+		}
+	}
+	var pre []string
+	if prePart != "" {
+		pre = strings.Split(prePart, ".")
+		if slices.Contains(pre, "") {
+			return parsedSemVer{}, false
+		}
+	}
+	return parsedSemVer{major: maj, minor: minV, patch: pat, pre: pre}, true
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareSemVer(a, b parsedSemVer) int {
+	if c := cmp.Compare(a.major, b.major); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.minor, b.minor); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.patch, b.patch); c != 0 {
+		return c
+	}
+	if len(a.pre) == 0 && len(b.pre) == 0 {
+		return 0
+	}
+	if len(a.pre) == 0 {
+		return 1
+	}
+	if len(b.pre) == 0 {
+		return -1
+	}
+	for i := range min(len(a.pre), len(b.pre)) {
+		ai, bi := a.pre[i], b.pre[i]
+		aNum, bNum := isAllDigits(ai), isAllDigits(bi)
+		switch {
+		case aNum && bNum:
+			av, _ := strconv.Atoi(ai)
+			bv, _ := strconv.Atoi(bi)
+			if c := cmp.Compare(av, bv); c != 0 {
+				return c
+			}
+		case aNum != bNum:
+			if aNum {
+				return -1
+			}
+			return 1
+		default:
+			if c := cmp.Compare(ai, bi); c != 0 {
+				return c
+			}
+		}
+	}
+	return cmp.Compare(len(a.pre), len(b.pre))
+}
+
+// CheckMinTownCrierVersion validates an optional minimum TownCrier app version (SemVer) against the running host version.
+func CheckMinTownCrierVersion(minRequired, hostAppVersion string) *pluginv1.APIError {
+	reqTrimmed := strings.TrimSpace(minRequired)
+	if reqTrimmed == "" {
+		return nil
+	}
+	reqVer, ok := parseSemVer(reqTrimmed)
+	if !ok {
+		return &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+			Message: fmt.Sprintf("Plugin declared invalid min_towncrier_version %q", reqTrimmed),
+		}
+	}
+	hostTrimmed := strings.TrimSpace(hostAppVersion)
+	if hostTrimmed == "" || strings.EqualFold(hostTrimmed, "dev") {
+		return nil
+	}
+	hostVer, ok := parseSemVer(hostTrimmed)
+	if !ok {
+		return nil
+	}
+	if compareSemVer(hostVer, reqVer) < 0 {
+		return &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_UNSUPPORTED_API_VERSION,
+			Message: fmt.Sprintf("Plugin requires TownCrier %s or newer (installed: %s) — please update TownCrier", reqTrimmed, hostTrimmed),
 		}
 	}
 	return nil

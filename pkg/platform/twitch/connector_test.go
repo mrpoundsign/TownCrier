@@ -451,3 +451,64 @@ func TestConnectorBotBadgeSignal(t *testing.T) {
 		t.Errorf("expected IsBotSignal=false for human moderator without bot-badge")
 	}
 }
+
+func TestConnectorIRCUserColorAndCachedAvatar(t *testing.T) {
+	var events []*chat.Event
+	conn := NewConnector(
+		func(event *chat.Event) {
+			events = append(events, event)
+		},
+		nil,
+		nil,
+	)
+
+	conn.storeUserLookupCache("coloruser", userLookupCacheEntry{
+		info: UserInfo{
+			ID:              "42",
+			Login:           "coloruser",
+			DisplayName:     "ColorUser",
+			ProfileImageURL: "https://static-cdn.jtvnw.net/jtv_user_pictures/coloruser-70x70.png",
+		},
+		exists:    true,
+		expiresAt: time.Now().Add(time.Minute),
+	}, time.Now())
+
+	conn.handlePrivateMessage(twitch.PrivateMessage{
+		ID:      "msg-color-1",
+		Channel: "mrpoundsign",
+		User: twitch.User{
+			ID:          "42",
+			Name:        "coloruser",
+			DisplayName: "ColorUser",
+			Color:       "#1E90FF",
+		},
+		Message: "Colorful hello",
+		Time:    time.Now(),
+	})
+
+	conn.handlePrivateMessage(twitch.PrivateMessage{
+		ID:      "msg-color-2",
+		Channel: "mrpoundsign",
+		User: twitch.User{
+			ID:          "43",
+			Name:        "tagcoloruser",
+			DisplayName: "TagColorUser",
+		},
+		Tags:    map[string]string{"color": "#FF69B4"},
+		Message: "Tag color hello",
+		Time:    time.Now(),
+	})
+
+	if len(events) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(events))
+	}
+	if events[0].UserColor != "#1e90ff" {
+		t.Errorf("events[0].UserColor = %q, want #1e90ff", events[0].UserColor)
+	}
+	if events[0].AvatarURL != "https://static-cdn.jtvnw.net/jtv_user_pictures/coloruser-70x70.png" {
+		t.Errorf("events[0].AvatarURL = %q", events[0].AvatarURL)
+	}
+	if events[1].UserColor != "#ff69b4" {
+		t.Errorf("events[1].UserColor = %q, want #ff69b4", events[1].UserColor)
+	}
+}

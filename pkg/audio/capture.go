@@ -60,6 +60,7 @@ type CaptureMonitor struct {
 	levelDBBits   atomic.Uint32
 	lastAboveNano atomic.Int64
 	active        atomic.Bool
+	muted         atomic.Bool
 
 	onActiveChange func(active bool)
 	onLevelUpdate  func(levelDB float32, active bool)
@@ -111,6 +112,22 @@ func (m *CaptureMonitor) IsActive() bool {
 	return m.active.Load()
 }
 
+// SetMuted enables or disables microphone gate muting on the monitor.
+// Muting immediately resets any active gate state and suppresses RMS gate/level
+// callbacks (used for ducking and meters) while still forwarding raw samples to
+// onSamples so downstream keyword/voice-command listeners can remain active.
+func (m *CaptureMonitor) SetMuted(muted bool) {
+	prev := m.muted.Swap(muted)
+	if muted && (!prev || m.active.Load()) {
+		m.ForceReset()
+	}
+}
+
+// IsMuted reports whether the microphone capture monitor is currently muted.
+func (m *CaptureMonitor) IsMuted() bool {
+	return m.muted.Load()
+}
+
 // IsRunning returns true if the capture monitor is currently started.
 func (m *CaptureMonitor) IsRunning() bool {
 	m.mu.Lock()
@@ -150,6 +167,15 @@ func (m *CaptureMonitor) SetOnSamples(fn func(samples []float32)) {
 // ProcessSamples evaluates a buffer of mono float32 PCM samples at timestamp now,
 // updating the current dBFS level and gate state with release hysteresis.
 func (m *CaptureMonitor) ProcessSamples(samples []float32, now time.Time) (levelDB float32, isActive bool) {
+	if m.muted.Load() {
+		m.mu.Lock()
+		samplesFn := m.onSamples
+		m.mu.Unlock()
+		if samplesFn != nil && len(samples) > 0 {
+			samplesFn(slices.Clone(samples))
+		}
+		return MinCaptureDBFS, false
+	}
 	db := ComputeRMSdBFS(samples)
 	m.levelDBBits.Store(math.Float32bits(db))
 

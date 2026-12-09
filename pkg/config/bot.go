@@ -12,20 +12,41 @@ const (
 	DefaultOBSPort = 4455
 
 	SecretOBSPassword = "bot_obs_password"
+
+	DefaultStreamerBotHost     = "127.0.0.1"
+	DefaultStreamerBotPort     = 8080
+	DefaultStreamerBotEndpoint = "/"
+
+	SecretStreamerBotServerPassword = "bot_sb_server_password"
+	SecretStreamerBotBridgePassword = "bot_sb_bridge_password"
 )
 
 // BotAutomationConfig configures TownCrier's Streamer.bot-class automation engine:
 // triggers, commands, timed actions, Whisper voice commands, execution queues, variables, and OBS WebSocket v5.
 type BotAutomationConfig struct {
-	Enabled       bool                 `json:"enabled"`
-	Commands      []BotCommandDef      `json:"commands,omitempty"`
-	Actions       []BotActionDef       `json:"actions,omitempty"`
-	Triggers      []BotTriggerDef      `json:"triggers,omitempty"`
-	Timers        []BotTimerDef        `json:"timers,omitempty"`
-	VoiceCommands []BotVoiceCommandDef `json:"voice_commands,omitempty"`
-	Queues        []BotQueueDef        `json:"queues,omitempty"`
-	Variables     []BotVariableDef     `json:"variables,omitempty"`
-	OBS           BotOBSConfig         `json:"obs"`
+	Enabled            bool                 `json:"enabled"`
+	AllowRunProgram    bool                 `json:"allow_run_program,omitempty"`
+	TimerMinGapSeconds int                  `json:"timer_min_gap_seconds,omitempty"`
+	Commands           []BotCommandDef      `json:"commands,omitempty"`
+	Actions            []BotActionDef       `json:"actions,omitempty"`
+	Triggers           []BotTriggerDef      `json:"triggers,omitempty"`
+	Timers             []BotTimerDef        `json:"timers,omitempty"`
+	VoiceCommands      []BotVoiceCommandDef `json:"voice_commands,omitempty"`
+	Queues             []BotQueueDef        `json:"queues,omitempty"`
+	Variables          []BotVariableDef     `json:"variables,omitempty"`
+	CSharpScripts      []BotCSharpScriptDef `json:"csharp_scripts,omitempty"`
+	OBS                BotOBSConfig         `json:"obs"`
+	StreamerBot        BotStreamerBotConfig `json:"streamerbot"`
+}
+
+// BotCSharpScriptDef persists an imported Streamer.bot C# script referenced by C# sidecar plugin actions.
+type BotCSharpScriptDef struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name,omitempty"`
+	ActionID   string   `json:"action_id,omitempty"`
+	ActionName string   `json:"action_name,omitempty"`
+	Code       string   `json:"code"`
+	References []string `json:"references,omitempty"`
 }
 
 // BotVariableDef explicitly declares a Global, Session, or Per-Action bot variable with its type and default value.
@@ -34,12 +55,14 @@ type BotVariableDef struct {
 	Scope        string `json:"scope,omitempty"` // "global" (persists across restarts), "session" (resets on stream session start), "action" (per-run local)
 	Kind         string `json:"kind,omitempty"`  // "string", "int", "float", "bool"
 	DefaultValue string `json:"default_value,omitempty"`
+	Sensitive    bool   `json:"sensitive,omitempty"`
 }
 
 // BotCommandDef defines a chat command trigger (e.g., !so, !lurk, !hug) and its permissions/cooldowns.
 type BotCommandDef struct {
 	ID                string   `json:"id"`
 	Name              string   `json:"name"`
+	Group             string   `json:"group,omitempty"`
 	Enabled           bool     `json:"enabled"`
 	Trigger           string   `json:"trigger"`
 	Aliases           []string `json:"aliases,omitempty"`
@@ -76,13 +99,16 @@ type BotTriggerDef struct {
 
 // BotTimerDef runs an action periodically when interval/stream/chat-line thresholds are met.
 type BotTimerDef struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Enabled         bool   `json:"enabled"`
-	IntervalSeconds int    `json:"interval_seconds"`
-	LiveOnly        bool   `json:"live_only,omitempty"`
-	MinChatLines    int    `json:"min_chat_lines,omitempty"`
-	ActionID        string `json:"action_id"`
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Enabled             bool   `json:"enabled"`
+	IntervalSeconds     int    `json:"interval_seconds"`
+	InitialDelaySeconds int    `json:"initial_delay_seconds,omitempty"`
+	LiveOnly            bool   `json:"live_only,omitempty"`
+	MinChatLines        int    `json:"min_chat_lines,omitempty"`
+	ResetOnManualRun    bool   `json:"reset_on_manual_run,omitempty"`
+	IgnoreMinGap        bool   `json:"ignore_min_gap,omitempty"`
+	ActionID            string `json:"action_id"`
 }
 
 // BotVoiceCommandDef binds a local Whisper STT transcript match to a BotActionDef.
@@ -105,6 +131,18 @@ type BotQueueDef struct {
 	MaxPending int    `json:"max_pending,omitempty"`
 }
 
+// BotDeckVisualDef configures default or dynamically updated external deck tile appearance
+// (PoundControl, Elgato Stream Deck, and companion surfaces) for a Bot Action.
+type BotDeckVisualDef struct {
+	Title           string `json:"title,omitempty"`
+	Subtitle        string `json:"subtitle,omitempty"`
+	Color           string `json:"color,omitempty"`            // Accent hex color (e.g. "#22C55E", "#EF4444", "#38BDF8")
+	BackgroundColor string `json:"background_color,omitempty"` // Tile background hex (default "#0F172A")
+	Icon            string `json:"icon,omitempty"`             // Preset key: "towncrier", "bolt", "mic", "mic_off", "volume", "volume_off", "eye", "eye_off", "broadcast", "record", "alert", "check", "play", "pause"
+	State           int    `json:"state,omitempty"`            // 0 = normal, 1 = active/alert
+	Reset           bool   `json:"reset,omitempty"`            // For deck_visual sub-action: clear dynamic override back to default
+}
+
 // BotActionDef defines a named ordered workflow of sub-actions executed in a queue.
 type BotActionDef struct {
 	ID         string            `json:"id"`
@@ -112,6 +150,7 @@ type BotActionDef struct {
 	Group      string            `json:"group,omitempty"`
 	Enabled    bool              `json:"enabled"`
 	QueueID    string            `json:"queue_id,omitempty"` // empty -> "default"
+	DeckVisual *BotDeckVisualDef `json:"deck_visual,omitempty"`
 	Variables  []BotVariableDef  `json:"variables,omitempty"`
 	TestArgs   map[string]string `json:"test_args,omitempty"`
 	SubActions []BotSubActionDef `json:"sub_actions,omitempty"`
@@ -119,41 +158,61 @@ type BotActionDef struct {
 
 // BotSubActionDef configures a single atomic step inside a BotActionDef.
 // Built-in kinds:
-//   - "speak_tts": text, voice_id, speed, priority
-//   - "play_sound": sound_path
+//   - "speak_tts": text, voice_id, speed, priority, audio_output_id
+//   - "play_sound": sound_preset, sound_path, sound_volume, audio_output_id
 //   - "send_chat": platform, channel, text, as_announcement
 //   - "moderate": platform, operation ("delete"|"timeout"|"ban"|"unban"), target, duration_seconds, reason
 //   - "set_var": scope ("global_persistent"|"global_ephemeral"|"user_persistent"), key, var_kind, value, delete
 //   - "inc_var": scope, key, delta
-//   - "if_else": lhs, operator ("eq"|"neq"|"contains"|"gt"|"gte"|"lt"|"lte"|"empty"|"not_empty"), rhs, then_sub_actions, else_sub_actions
+//   - "if_else": lhs, operator ("eq"|"neq"|"contains"|"regex"|"not_regex"|"list_contains"|"list_not_contains"|"gt"|"gte"|"lt"|"lte"|"empty"|"not_empty"), rhs, then_sub_actions, else_sub_actions
+//   - "while": lhs, operator, rhs, case_insensitive, sub_actions
 //   - "break": (halts current action chain)
-//   - "delay": delay_ms
+//   - "delay": delay_ms, delay_expr
 //   - "http_request": method, url, body, headers, save_var
 //   - "run_action": target_action_id
 //   - "foreach": list_source, target_action_id, item_var, delay_ms, stop_on_break
+//   - "repeat": repeat_count, target_action_id, delay_ms, stop_on_break
 //   - "overlay_broadcast": plugin_uuid, event_name, payload
 //   - "obs": obs_operation, scene, source, item_enabled, input, muted, text
 //   - "voice_subtitles": operation ("pause"|"resume"|"toggle"|"clear")
 //   - "plugin_action": plugin_uuid, plugin_action_id, params
 //   - "redemption_status": platform, redemption_status ("FULFILLED"|"CANCELED"), reward_id, redemption_id
+//   - "file_io": operation ("read_random_line"|"read_line"|"read_lines"|"write_line"|"append_line"|"file_exists"|"folder_exists"), file_path, value, text, save_var
+//   - "bot_control": operation ("set_action_enabled"|"set_command_enabled"|"set_timer_enabled"|"set_action_group_enabled"|"add_user_to_group"|"remove_user_from_group"|"clear_group"|"pause_queue"|"resume_queue"|"pause_all_queues"|"resume_all_queues"), target, mode, platform, key
+//   - "random_group": sub_actions (child sub-actions with optional weight)
+//   - "deck_visual": target_action_id, deck_visual (title, subtitle, color, background_color, icon, state, reset)
+//   - "quote": mode ("random"|"by_id"), operation ("get"|"add"|"delete"), value, text, key
+//   - "input_dialog": title, text, default_value, save_var
+//   - "run_program": file_path, program_args, working_dir, wait_for_exit, save_var, approved
+//   - "comment": operation (""|"log"), text, comment_color
+//   - "notification": title, text
 type BotSubActionDef struct {
 	ID      string `json:"id"`
 	Kind    string `json:"kind"`
 	Enabled bool   `json:"enabled"`
 
 	// Shared / Speech / Chat
-	Text           string  `json:"text,omitempty"`
-	VoiceID        string  `json:"voice_id,omitempty"`
-	Speed          float32 `json:"speed,omitempty"`
-	Priority       int     `json:"priority,omitempty"`
-	SoundPath      string  `json:"sound_path,omitempty"`
-	Platform       string  `json:"platform,omitempty"`
-	Channel        string  `json:"channel,omitempty"`
-	AsAnnouncement bool    `json:"as_announcement,omitempty"`
-	SendAs         string  `json:"send_as,omitempty"` // "", "auto", "bot", "broadcaster"
+	Title             string   `json:"title,omitempty"`
+	Text              string   `json:"text,omitempty"`
+	CommentColor      string   `json:"comment_color,omitempty"`
+	VoiceID           string   `json:"voice_id,omitempty"`
+	Speed             float32  `json:"speed,omitempty"`
+	Priority          int      `json:"priority,omitempty"`
+	SoundPath         string   `json:"sound_path,omitempty"`
+	SoundPreset       string   `json:"sound_preset,omitempty"`
+	SoundVolume       float32  `json:"sound_volume,omitempty"`
+	AudioOutputID     string   `json:"audio_output_id,omitempty"`
+	Platform          string   `json:"platform,omitempty"`
+	Platforms         []string `json:"platforms,omitempty"`
+	Channel           string   `json:"channel,omitempty"`
+	ReplyToMessageID  string   `json:"reply_to_message_id,omitempty"`
+	AsAnnouncement    bool     `json:"as_announcement,omitempty"`
+	AnnouncementColor string   `json:"announcement_color,omitempty"`
+	SendAs            string   `json:"send_as,omitempty"` // "", "auto", "bot", "broadcaster"
 
 	// Moderation & Platform Actions
 	Operation        string   `json:"operation,omitempty"`
+	Mode             string   `json:"mode,omitempty"`
 	Target           string   `json:"target,omitempty"`
 	DurationSeconds  int      `json:"duration_seconds,omitempty"`
 	Reason           string   `json:"reason,omitempty"`
@@ -168,6 +227,7 @@ type BotSubActionDef struct {
 	Key          string  `json:"key,omitempty"`
 	VarKind      string  `json:"var_kind,omitempty"`
 	Value        string  `json:"value,omitempty"`
+	DefaultValue string  `json:"default_value,omitempty"`
 	ValueMode    string  `json:"value_mode,omitempty"`    // "", "direct", "regex_extract", "regex_replace"
 	RegexPattern string  `json:"regex_pattern,omitempty"` // Go RE2 pattern for regex_extract / regex_replace
 	RegexOutput  string  `json:"regex_output,omitempty"`  // output/replacement template ($1, ${name}, or literal)
@@ -181,25 +241,38 @@ type BotSubActionDef struct {
 	CaseInsensitive *bool             `json:"case_insensitive,omitempty"`
 	ThenSubActions  []BotSubActionDef `json:"then_sub_actions,omitempty"`
 	ElseSubActions  []BotSubActionDef `json:"else_sub_actions,omitempty"`
+	SubActions      []BotSubActionDef `json:"sub_actions,omitempty"`
+	Weight          float64           `json:"weight,omitempty"`
 	DelayMs         int               `json:"delay_ms,omitempty"`
+	DelayExpr       string            `json:"delay_expr,omitempty"`
 	TargetActionID  string            `json:"target_action_id,omitempty"`
 	ListSource      string            `json:"list_source,omitempty"`
 	ItemVar         string            `json:"item_var,omitempty"`
+	RepeatCount     string            `json:"repeat_count,omitempty"`
 	StopOnBreak     bool              `json:"stop_on_break,omitempty"`
+	FilePath        string            `json:"file_path,omitempty"`
+	Count           int               `json:"count,omitempty"`
+	ProgramArgs     string            `json:"program_args,omitempty"`
+	WorkingDir      string            `json:"working_dir,omitempty"`
+	WaitForExit     bool              `json:"wait_for_exit,omitempty"`
+	Approved        bool              `json:"approved,omitempty"`
 
 	// HTTP request
-	Method  string            `json:"method,omitempty"`
-	URL     string            `json:"url,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Body    string            `json:"body,omitempty"`
-	SaveVar string            `json:"save_var,omitempty"`
+	Method    string            `json:"method,omitempty"`
+	URL       string            `json:"url,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Body      string            `json:"body,omitempty"`
+	SaveVar   string            `json:"save_var,omitempty"`
+	ParseJSON bool              `json:"parse_json,omitempty"`
+	Prefix    string            `json:"prefix,omitempty"`
 
-	// Overlay & Plugins
+	// Overlay & Plugins & Deck Visuals
 	PluginUUID     string            `json:"plugin_uuid,omitempty"`
 	PluginActionID string            `json:"plugin_action_id,omitempty"`
 	EventName      string            `json:"event_name,omitempty"`
 	Payload        string            `json:"payload,omitempty"`
 	Params         map[string]string `json:"params,omitempty"`
+	DeckVisual     *BotDeckVisualDef `json:"deck_visual,omitempty"`
 
 	// OBS Studio WebSocket v5
 	OBSOperation   string           `json:"obs_operation,omitempty"` // "set_scene", "previous_scene", "set_source_visible", "set_filter_enabled", "zoom_source", "set_transform", "reset_transform", "set_mute", "set_volume", "set_text", "media_action", "refresh_browser", "set_transition", "studio_mode", "toggle_record", "toggle_stream", "save_replay", "custom_request"
@@ -241,6 +314,23 @@ type BotOBSConfig struct {
 	Port          int    `json:"port"`
 }
 
+// BotStreamerBotConfig configures TownCrier's inbound Streamer.bot WebSocket compatibility server
+// and optional outbound WebSocket bridge to an external Streamer.bot instance.
+// Optional passwords live in the OS keyring via secrets.Store.
+type BotStreamerBotConfig struct {
+	ServerEnabled       bool   `json:"server_enabled"`
+	DedicatedListener   bool   `json:"dedicated_listener,omitempty"`
+	ServerHost          string `json:"server_host,omitempty"`
+	ServerPort          int    `json:"server_port,omitempty"`
+	BridgeEnabled       bool   `json:"bridge_enabled"`
+	BridgeAutoReconnect bool   `json:"bridge_auto_reconnect"`
+	BridgeHost          string `json:"bridge_host,omitempty"`
+	BridgePort          int    `json:"bridge_port,omitempty"`
+	BridgeEndpoint      string `json:"bridge_endpoint,omitempty"`
+	BridgeForwardEvents bool   `json:"bridge_forward_events,omitempty"`
+	DebugLogging        bool   `json:"debug_logging,omitempty"`
+}
+
 // DefaultBotAutomationConfig returns sensible default bot automation settings with Disabled state.
 func DefaultBotAutomationConfig() BotAutomationConfig {
 	return BotAutomationConfig{
@@ -255,10 +345,21 @@ func DefaultBotAutomationConfig() BotAutomationConfig {
 			Host:          DefaultOBSHost,
 			Port:          DefaultOBSPort,
 		},
+		StreamerBot: BotStreamerBotConfig{
+			ServerEnabled:       false,
+			DedicatedListener:   false,
+			ServerHost:          DefaultStreamerBotHost,
+			ServerPort:          DefaultStreamerBotPort,
+			BridgeEnabled:       false,
+			BridgeAutoReconnect: true,
+			BridgeHost:          DefaultStreamerBotHost,
+			BridgePort:          DefaultStreamerBotPort,
+			BridgeEndpoint:      DefaultStreamerBotEndpoint,
+		},
 	}
 }
 
-// NormalizeBotAutomationConfig ensures required queues and OBS defaults are populated.
+// NormalizeBotAutomationConfig ensures required queues and OBS/Streamer.bot defaults are populated.
 func NormalizeBotAutomationConfig(b *BotAutomationConfig) {
 	if b == nil {
 		return
@@ -269,6 +370,25 @@ func NormalizeBotAutomationConfig(b *BotAutomationConfig) {
 	if b.OBS.Port <= 0 || b.OBS.Port > 65535 {
 		b.OBS.Port = DefaultOBSPort
 	}
+	if strings.TrimSpace(b.StreamerBot.ServerHost) == "" {
+		b.StreamerBot.ServerHost = DefaultStreamerBotHost
+	}
+	if b.StreamerBot.ServerPort <= 0 || b.StreamerBot.ServerPort > 65535 {
+		b.StreamerBot.ServerPort = DefaultStreamerBotPort
+	}
+	if strings.TrimSpace(b.StreamerBot.BridgeHost) == "" {
+		b.StreamerBot.BridgeHost = DefaultStreamerBotHost
+	}
+	if b.StreamerBot.BridgePort <= 0 || b.StreamerBot.BridgePort > 65535 {
+		b.StreamerBot.BridgePort = DefaultStreamerBotPort
+	}
+	ep := strings.TrimSpace(b.StreamerBot.BridgeEndpoint)
+	if ep == "" {
+		ep = DefaultStreamerBotEndpoint
+	} else if !strings.HasPrefix(ep, "/") {
+		ep = "/" + ep
+	}
+	b.StreamerBot.BridgeEndpoint = ep
 	hasDefault := false
 	hasConcurrent := false
 	for i := range b.Queues {
@@ -285,11 +405,113 @@ func NormalizeBotAutomationConfig(b *BotAutomationConfig) {
 	if !hasConcurrent {
 		b.Queues = append(b.Queues, BotQueueDef{ID: "concurrent", Name: "Concurrent (Instant)", Blocking: false, MaxPending: 128})
 	}
+	b.TimerMinGapSeconds = max(0, b.TimerMinGapSeconds)
+	for i := range b.Timers {
+		b.Timers[i].InitialDelaySeconds = max(0, b.Timers[i].InitialDelaySeconds)
+		b.Timers[i].MinChatLines = max(0, b.Timers[i].MinChatLines)
+	}
 	b.Variables = normalizeBotVariables(b.Variables, false)
 	for i := range b.Actions {
 		b.Actions[i].Group = strings.TrimSpace(b.Actions[i].Group)
 		b.Actions[i].Variables = normalizeBotVariables(b.Actions[i].Variables, true)
 		b.Actions[i].TestArgs = normalizeBotTestArgs(b.Actions[i].TestArgs)
+		normalizeBotSubActions(b.Actions[i].SubActions)
+	}
+	if len(b.CSharpScripts) > 0 {
+		cleanScripts := make([]BotCSharpScriptDef, 0, len(b.CSharpScripts))
+		seenScripts := make(map[string]bool, len(b.CSharpScripts))
+		for _, sc := range b.CSharpScripts {
+			sc.ID = strings.TrimSpace(sc.ID)
+			if sc.ID == "" || seenScripts[sc.ID] {
+				continue
+			}
+			seenScripts[sc.ID] = true
+			cleanScripts = append(cleanScripts, sc)
+		}
+		b.CSharpScripts = cleanScripts
+	}
+}
+
+var canonicalOutboundChatPlatforms = []string{"twitch", "youtube", "kick"}
+
+// NormalizeChatPlatforms normalizes multi-select outbound chat platform targets (returning nil for auto/triggering).
+func NormalizeChatPlatforms(platforms []string, legacyPlatform string) []string {
+	var raw []string
+	if len(platforms) > 0 {
+		raw = platforms
+	} else if trimmed := strings.TrimSpace(legacyPlatform); trimmed != "" {
+		raw = strings.Split(trimmed, ",")
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		p := strings.ToLower(strings.TrimSpace(item))
+		if p == "" {
+			continue
+		}
+		if p == "all" || p == "connected" {
+			return []string{"all"}
+		}
+		seen[p] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, canon := range canonicalOutboundChatPlatforms {
+		if _, ok := seen[canon]; ok {
+			out = append(out, canon)
+			delete(seen, canon)
+		}
+	}
+	if len(seen) > 0 {
+		for _, item := range raw {
+			p := strings.ToLower(strings.TrimSpace(item))
+			if _, ok := seen[p]; ok {
+				out = append(out, p)
+				delete(seen, p)
+			}
+		}
+	}
+	return out
+}
+
+// TargetChatPlatforms resolves configured outbound chat platforms (nil for auto/triggering).
+func (s BotSubActionDef) TargetChatPlatforms() []string {
+	return NormalizeChatPlatforms(s.Platforms, s.Platform)
+}
+
+func normalizeAnnouncementColor(color string) string {
+	switch strings.ToLower(strings.TrimSpace(color)) {
+	case "primary", "blue", "green", "orange", "purple":
+		return strings.ToLower(strings.TrimSpace(color))
+	default:
+		return ""
+	}
+}
+
+func normalizeBotSubActions(subs []BotSubActionDef) {
+	for i := range subs {
+		subs[i].AnnouncementColor = normalizeAnnouncementColor(subs[i].AnnouncementColor)
+		if strings.EqualFold(strings.TrimSpace(subs[i].Kind), "send_chat") {
+			subs[i].Platforms = NormalizeChatPlatforms(subs[i].Platforms, subs[i].Platform)
+			if len(subs[i].Platforms) == 1 && subs[i].Platforms[0] != "all" {
+				subs[i].Platform = subs[i].Platforms[0]
+			} else {
+				subs[i].Platform = ""
+			}
+		}
+		if len(subs[i].ThenSubActions) > 0 {
+			normalizeBotSubActions(subs[i].ThenSubActions)
+		}
+		if len(subs[i].ElseSubActions) > 0 {
+			normalizeBotSubActions(subs[i].ElseSubActions)
+		}
+		if len(subs[i].SubActions) > 0 {
+			normalizeBotSubActions(subs[i].SubActions)
+		}
 	}
 }
 
@@ -415,6 +637,7 @@ func normalizeBotVariables(vars []BotVariableDef, actionOnly bool) []BotVariable
 			Scope:        normalizeBotVarScope(v.Scope, actionOnly),
 			Kind:         normKind,
 			DefaultValue: defVal,
+			Sensitive:    v.Sensitive,
 		}
 		dedupeKey := norm.Scope + "\x00" + strings.ToLower(norm.Name)
 		if idx, dup := seen[dedupeKey]; dup {
@@ -454,6 +677,14 @@ func cloneFloat64Ptr(p *float64) *float64 {
 	return &v
 }
 
+func cloneDeckVisual(v *BotDeckVisualDef) *BotDeckVisualDef {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
 func cloneOBSTransform(t *BotOBSTransform) *BotOBSTransform {
 	if t == nil {
 		return nil
@@ -489,10 +720,13 @@ func cloneSubActions(src []BotSubActionDef) []BotSubActionDef {
 			out[i].Params = p
 		}
 		out[i].CaseInsensitive = cloneBoolPtr(s.CaseInsensitive)
+		out[i].Platforms = slices.Clone(s.Platforms)
 		out[i].ChannelTags = slices.Clone(s.ChannelTags)
+		out[i].DeckVisual = cloneDeckVisual(s.DeckVisual)
 		out[i].OBSTransform = cloneOBSTransform(s.OBSTransform)
 		out[i].ThenSubActions = cloneSubActions(s.ThenSubActions)
 		out[i].ElseSubActions = cloneSubActions(s.ElseSubActions)
+		out[i].SubActions = cloneSubActions(s.SubActions)
 	}
 	return out
 }
@@ -511,16 +745,65 @@ func cloneBotAutomationConfig(b BotAutomationConfig) BotAutomationConfig {
 	out.VoiceCommands = slices.Clone(b.VoiceCommands)
 	out.Queues = slices.Clone(b.Queues)
 	out.Variables = slices.Clone(b.Variables)
+	if len(b.CSharpScripts) > 0 {
+		out.CSharpScripts = make([]BotCSharpScriptDef, len(b.CSharpScripts))
+		for i, sc := range b.CSharpScripts {
+			out.CSharpScripts[i] = sc
+			out.CSharpScripts[i].References = slices.Clone(sc.References)
+		}
+	}
 	if len(b.Actions) > 0 {
 		out.Actions = make([]BotActionDef, len(b.Actions))
 		for i, a := range b.Actions {
 			out.Actions[i] = a
+			out.Actions[i].DeckVisual = cloneDeckVisual(a.DeckVisual)
 			out.Actions[i].Variables = slices.Clone(a.Variables)
 			out.Actions[i].TestArgs = maps.Clone(a.TestArgs)
 			out.Actions[i].SubActions = cloneSubActions(a.SubActions)
 		}
 	}
 	return out
+}
+
+// IsActionVariableSensitive reports whether a declared per-action variable is marked sensitive.
+func (a BotActionDef) IsActionVariableSensitive(key string) bool {
+	target := strings.TrimSpace(key)
+	if target == "" {
+		return false
+	}
+	for _, v := range a.Variables {
+		if strings.EqualFold(strings.TrimSpace(v.Name), target) {
+			return v.Sensitive
+		}
+	}
+	return false
+}
+
+// IsVariableSensitive reports whether a declared Global or Session variable is marked sensitive.
+func (b BotAutomationConfig) IsVariableSensitive(scope, key string) bool {
+	targetKey := strings.TrimSpace(key)
+	if targetKey == "" {
+		return false
+	}
+	var targetScope string
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "global_ephemeral", "session":
+		targetScope = "session"
+	case "", "global", "global_persistent":
+		targetScope = "global"
+	default:
+		return false
+	}
+	for _, v := range b.Variables {
+		vScope := "global"
+		if strings.EqualFold(strings.TrimSpace(v.Scope), "session") {
+			vScope = "session"
+		}
+		if vScope == targetScope && strings.EqualFold(strings.TrimSpace(v.Name), targetKey) {
+			return v.Sensitive
+		}
+	}
+	return false
 }
 
 // HasEnabledVoiceCommands reports whether Bot Automation and at least one Whisper voice command are enabled.
@@ -534,4 +817,29 @@ func (b BotAutomationConfig) HasEnabledVoiceCommands() bool {
 		}
 	}
 	return false
+}
+
+// NormalizeCommentColor canonicalizes #RGB, #RRGGBB, or #AARRGGBB hex strings into lowercase #rrggbb.
+// Returns "" if raw is empty or not a valid hex color.
+func NormalizeCommentColor(raw string) string {
+	clean := strings.TrimPrefix(strings.TrimSpace(raw), "#")
+	if clean == "" {
+		return ""
+	}
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return ""
+		}
+	}
+	switch len(clean) {
+	case 3:
+		return "#" + strings.ToLower(string([]byte{clean[0], clean[0], clean[1], clean[1], clean[2], clean[2]}))
+	case 6:
+		return "#" + strings.ToLower(clean)
+	case 8:
+		return "#" + strings.ToLower(clean[2:])
+	default:
+		return ""
+	}
 }

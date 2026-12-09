@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"golang.org/x/net/websocket"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -80,17 +82,19 @@ func TestBotTabViewBuildTestRunAndOBSSecret(t *testing.T) {
 	obj := view.Build()
 	tabs, ok := obj.(*container.AppTabs)
 	require.True(t, ok, "expected *container.AppTabs from BotTabView.Build()")
-	require.Len(t, tabs.Items, 5)
+	require.Len(t, tabs.Items, 6)
 	require.Equal(t, "Commands & Voice", tabs.Items[0].Text)
 	require.Equal(t, "Actions & Sub-Actions", tabs.Items[1].Text)
 	require.Equal(t, "Triggers & Timers", tabs.Items[2].Text)
 	require.Equal(t, "Queues & Variables", tabs.Items[3].Text)
 	require.Equal(t, "OBS Studio", tabs.Items[4].Text)
+	require.Equal(t, "Streamer.bot", tabs.Items[5].Text)
 
 	// Verify Test Run executes the selected action via BotEngine and writes to Store
 	view.selectedActionID = "act-1"
 	view.runSelectedActionTest()
 	require.Contains(t, lastStatus, "Executed Test Run")
+	view.waitTestRun()
 	require.Eventually(t, func() bool {
 		v, found := sess.BotEngine().Store().GetGlobalVar("welcome_test", false)
 		return found && v.Value == "ok-tester"
@@ -111,6 +115,91 @@ func TestBotTabViewBuildTestRunAndOBSSecret(t *testing.T) {
 	pw, err := secStore.Get(config.SecretOBSPassword)
 	require.NoError(t, err)
 	require.Equal(t, "supersecret", pw)
+}
+
+func TestVoicePhraseMatchTip(t *testing.T) {
+	require.Equal(t, "", voicePhraseMatchTip(nil))
+	require.Equal(t, `Matches 1 phrase: "say hello"`, voicePhraseMatchTip([]string{"say hello"}))
+	require.Equal(t,
+		`Matches 2 phrases: "activate desktop", "switch to desktop"`,
+		voicePhraseMatchTip([]string{"activate desktop", "switch to desktop"}))
+
+	many := []string{"p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"}
+	tip := voicePhraseMatchTip(many)
+	require.Equal(t, `Matches 9 phrases: "p0", "p1", "p2", "p3", "p4", "p5", ...plus 3 more`, tip)
+	require.NotContains(t, tip, "\n")
+}
+
+func TestBotTabVoiceRowShowsExpansionBadgeAndHoverTip(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-1", Name: "Wave", Enabled: true},
+	}
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-1", Name: "Wave Cmd", Enabled: true, Phrase: "(activate, switch to) desktop", MatchMode: "contains", ActionID: "act-1"},
+		{ID: "vc-2", Name: "Plain Cmd", Enabled: true, Phrase: "say hello", MatchMode: "contains", ActionID: "act-1"},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("Bot Voice Expansion Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+
+	var badgeTexts []string
+	var hoverTips []string
+	var walk func(obj fyne.CanvasObject)
+	walk = func(obj fyne.CanvasObject) {
+		if obj == nil {
+			return
+		}
+		switch x := obj.(type) {
+		case *canvas.Text:
+			badgeTexts = append(badgeTexts, x.Text)
+		case *hoverStatusPillWidget:
+			hoverTips = append(hoverTips, x.tooltip)
+			walk(x.pill)
+		case *fyne.Container:
+			for _, child := range x.Objects {
+				walk(child)
+			}
+		}
+	}
+	walk(view.voiceCmdsBox)
+
+	require.Contains(t, badgeTexts, "(2 phrases)")
+	require.NotContains(t, badgeTexts, "(1 phrases)")
+	require.Contains(t, hoverTips, `Matches 2 phrases: "activate desktop", "switch to desktop"`)
+	require.Contains(t, hoverTips, `Matches 1 phrase: "say hello"`)
+}
+
+func TestBotTabWakeInfoIconTipUpdatesLive(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("Bot Wake Icon Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+
+	require.NotNil(t, view.voiceWakeInfoIcon)
+	view.voiceWakeWordEntry.OnChanged("octo, (hey, ok) buddy")
+	require.Equal(t, `Listens for 3 wake phrases: "octo", "hey buddy", "ok buddy"`, view.voiceWakeInfoIcon.tooltip)
+	view.voiceWakeWordEntry.OnChanged("")
+	require.Equal(t, "No wake phrase set - voice commands listen directly.", view.voiceWakeInfoIcon.tooltip)
 }
 
 func TestBotTabViewVoiceCommandAutoEnablesAndRespectsMasterToggle(t *testing.T) {
@@ -313,7 +402,8 @@ func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
 	btv := NewBotTabView(fyneApp.NewWindow("Test"), sess, func(msg string) { statusMsg = msg })
 	btv.selectedActionID = "act-999"
 	btv.runSelectedActionTest()
-	require.Equal(t, "✓ Executed Test Run: Hype Wave", statusMsg)
+	btv.waitTestRun()
+	require.Equal(t, "Executed Test Run: Hype Wave", statusMsg)
 }
 
 func TestBotTriggerEditorOBSMutePresetAndFilters(t *testing.T) {
@@ -924,37 +1014,37 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 	tabs := obj.(*container.AppTabs)
 	actionsTabContent := tabs.Items[1].Content
 
-	// 1. Verify actionsBox rows are alphabetically sorted (alpha Greeting, Beta Wave, Zebra Alert)
-	require.Len(t, view.actionsBox.Objects, 3)
-	var findFirstContainer func(obj fyne.CanvasObject, pred func(*fyne.Container) bool) *fyne.Container
-	findFirstContainer = func(obj fyne.CanvasObject, pred func(*fyne.Container) bool) *fyne.Container {
-		c, ok := obj.(*fyne.Container)
-		if !ok {
-			return nil
-		}
-		if pred(c) {
-			return c
-		}
-		for _, child := range c.Objects {
-			if hit := findFirstContainer(child, pred); hit != nil {
-				return hit
-			}
-		}
-		return nil
-	}
-	actionPair := func(rowObj fyne.CanvasObject) *fyne.Container {
-		return findFirstContainer(rowObj, func(c *fyne.Container) bool {
-			if len(c.Objects) != 2 {
-				return false
-			}
-			hdr, ok := c.Objects[0].(*fyne.Container)
-			if !ok || len(hdr.Objects) == 0 {
-				return false
-			}
-			btn, okB := hdr.Objects[0].(*widget.Button)
-			return okB && (btn.Text == "▸" || btn.Text == "▾")
-		})
-	}
+	// 1. Default view starts with all categories collapsed and no action selected until clicked.
+	require.Len(t, view.actionsSidebarBox.Objects, 1)
+	catRow := view.actionsSidebarBox.Objects[0].(*actionSidebarRow)
+	require.True(t, catRow.isCategory)
+	require.False(t, catRow.expanded)
+	require.Equal(t, "All Actions", catRow.title)
+	require.Equal(t, "3", catRow.badge)
+
+	// Clicking the category expands it and shows indented, smaller-font action rows in alphabetical order.
+	test.Tap(catRow)
+	require.Len(t, view.actionsSidebarBox.Objects, 4) // 1 category + 3 actions
+	catRowExpanded := view.actionsSidebarBox.Objects[0].(*actionSidebarRow)
+	require.True(t, catRowExpanded.expanded)
+	actRow0 := view.actionsSidebarBox.Objects[1].(*actionSidebarRow)
+	actRow1 := view.actionsSidebarBox.Objects[2].(*actionSidebarRow)
+	actRow2 := view.actionsSidebarBox.Objects[3].(*actionSidebarRow)
+	require.False(t, actRow0.isCategory)
+	require.Equal(t, "alpha Greeting", actRow0.title)
+	require.Equal(t, "2", actRow0.badge)
+	require.Equal(t, "Beta Wave", actRow1.title)
+	require.Equal(t, "Zebra Alert", actRow2.title)
+	require.Equal(t, "1", actRow2.badge)
+
+	// Verify visual hierarchy: category title is flush left & larger font; action item is indented & smaller font.
+	catRend := catRowExpanded.CreateRenderer().(*actionSidebarRowRenderer)
+	catRend.Layout(fyne.NewSize(240, 26))
+	actRend := actRow0.CreateRenderer().(*actionSidebarRowRenderer)
+	actRend.Layout(fyne.NewSize(240, 22))
+	require.Greater(t, catRend.title.TextSize, actRend.title.TextSize, "category font should be larger than action font")
+	require.Greater(t, actRend.title.Position().X, catRend.title.Position().X, "action row should be indented further right than category row")
+
 	actionHeaderText := func(rowObj fyne.CanvasObject) string {
 		var texts []string
 		var walkTxt func(o fyne.CanvasObject)
@@ -970,43 +1060,26 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 				}
 			}
 		}
-		hdr := actionPair(rowObj).Objects[0]
-		walkTxt(hdr)
+		walkTxt(rowObj)
 		return strings.Join(texts, " ")
 	}
-	actionToggleBtn := func(rowObj fyne.CanvasObject) *widget.Button {
-		hdr := actionPair(rowObj).Objects[0].(*fyne.Container)
-		return hdr.Objects[0].(*widget.Button)
-	}
-	actionDetailsBox := func(rowObj fyne.CanvasObject) *fyne.Container {
-		return actionPair(rowObj).Objects[1].(*fyne.Container)
-	}
-
-	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[0]), "alpha Greeting"))
-	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "2 steps")
-	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[1]), "Beta Wave"))
-	require.True(t, strings.HasPrefix(actionHeaderText(view.actionsBox.Objects[2]), "Zebra Alert"))
-	require.Contains(t, actionHeaderText(view.actionsBox.Objects[2]), "1 step")
 
 	// 2. Verify actionDisplayMap returns alphabetical order too
 	labels, _, _ := view.actionDisplayMap(cfg.Bot)
 	require.Equal(t, []string{"alpha Greeting", "Beta Wave", "Zebra Alert"}, labels)
 
-	// 3. Actions start collapsed by default; per-action toggle expands alpha Greeting only, leaving Zebra Alert collapsed
-	for _, row := range view.actionsBox.Objects {
-		require.False(t, actionDetailsBox(row).Visible())
-		require.Equal(t, "▸", actionToggleBtn(row).Text)
-	}
-	test.Tap(actionToggleBtn(view.actionsBox.Objects[0]))
-	require.True(t, actionDetailsBox(view.actionsBox.Objects[0]).Visible())
-	require.Equal(t, "▾", actionToggleBtn(view.actionsBox.Objects[0]).Text)
-	require.False(t, actionDetailsBox(view.actionsBox.Objects[2]).Visible())
+	// 3. Clicking alpha Greeting then Zebra Alert switches the right detail pane
+	test.Tap(actRow0)
+	require.Len(t, view.actionsBox.Objects, 1)
+	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "alpha Greeting")
+	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "2 steps")
 
-	// Toggle back to collapsed
-	test.Tap(actionToggleBtn(view.actionsBox.Objects[0]))
-	require.False(t, actionDetailsBox(view.actionsBox.Objects[0]).Visible())
+	test.Tap(view.actionsSidebarBox.Objects[3].(*actionSidebarRow))
+	require.Len(t, view.actionsBox.Objects, 1)
+	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "Zebra Alert")
+	require.Contains(t, actionHeaderText(view.actionsBox.Objects[0]), "1 step")
 
-	// 4. Bulk Expand All & Collapse All buttons
+	// 4. Bulk Expand All & Collapse All buttons toggle the left sidebar categories
 	var collapseBtn, expandBtn *widget.Button
 	var findBtns func(o fyne.CanvasObject)
 	findBtns = func(o fyne.CanvasObject) {
@@ -1025,6 +1098,11 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 			findBtns(x.Content)
 		case *container.Scroll:
 			findBtns(x.Content)
+		case *container.ThemeOverride:
+			findBtns(x.Content)
+		case *container.Split:
+			findBtns(x.Leading)
+			findBtns(x.Trailing)
 		case *fyne.Container:
 			for _, c := range x.Objects {
 				findBtns(c)
@@ -1035,15 +1113,13 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 	require.NotNil(t, collapseBtn)
 	require.NotNil(t, expandBtn)
 
-	test.Tap(expandBtn)
-	for _, row := range view.actionsBox.Objects {
-		require.True(t, actionDetailsBox(row).Visible())
-	}
-
 	test.Tap(collapseBtn)
-	for _, row := range view.actionsBox.Objects {
-		require.False(t, actionDetailsBox(row).Visible())
-	}
+	require.Len(t, view.actionsSidebarBox.Objects, 1)
+	require.False(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
+
+	test.Tap(expandBtn)
+	require.Len(t, view.actionsSidebarBox.Objects, 4)
+	require.True(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
 
 	// 5. Verify Whisper Voice Commands are alphabetically sorted
 	require.Len(t, view.voiceCmdsBox.Objects, 3)
@@ -1142,10 +1218,10 @@ func TestBotTabLongSubActionWrapsWithoutOverlap(t *testing.T) {
 		if !ok {
 			return false
 		}
-		if len(c.Objects) == 2 {
+		if len(c.Objects) >= 2 {
 			if lbl, okL := c.Objects[0].(*widget.Label); okL && strings.HasPrefix(lbl.Text, "1. Send Chat (Twitch):") {
 				stepLbl = lbl
-				rightControls = c.Objects[1]
+				rightControls = c.Objects[len(c.Objects)-1]
 				return true
 			}
 		}
@@ -1293,7 +1369,7 @@ func TestBotPlatformActionEditorAndSummary(t *testing.T) {
 		Target:    "%arg0%",
 		SendAs:    "auto",
 	}
-	ed := newBotPlatformActionEditor(win, sa, BotTemplateVars(), nil)
+	ed := newBotPlatformActionEditor(win, sa, BotTemplateVars(), nil, nil)
 	win.SetContent(container.NewPadded(ed.CanvasObject()))
 	win.Resize(fyne.NewSize(580, 320))
 	win.Show()
@@ -1964,7 +2040,7 @@ func TestBuildActionTestRunArgsAndLookupUserEditor(t *testing.T) {
 		Platform:  "twitch",
 		Operation: "lookup_user",
 		Target:    "%targetUser%",
-	}, nil, nil)
+	}, nil, nil, nil)
 	require.Equal(t, "Lookup User (Check If Exists)", ed.opSelect.Selected)
 	require.Equal(t, "%targetUser%", ed.targetEntry.Text)
 
@@ -2023,22 +2099,27 @@ func TestBotActionGroupsFoldingAndSelectors(t *testing.T) {
 	require.Equal(t, "Shoutouts / Send Shoutout", view.actionName(cfg.Bot, "a-so"))
 	require.Equal(t, "Quick Ping", view.actionName(cfg.Bot, "a-ungrp"))
 
-	// 3. refreshActions renders foldable groups when groups exist, and honors collapsed state.
+	// 3. refreshActions renders collapsible category rows collapsed by default on the left.
 	view.actionsSummaryBox = container.NewHBox()
+	view.actionsSidebarBox = container.NewVBox()
 	view.actionsBox = container.NewVBox()
 	view.refreshActions(cfg.Bot)
-	require.Len(t, view.actionsBox.Objects, 3) // OBS, Shoutouts, Ungrouped sections
+	require.Len(t, view.actionsSidebarBox.Objects, 3) // OBS, Shoutouts, Ungrouped (all collapsed)
+	require.Equal(t, "OBS", view.actionsSidebarBox.Objects[0].(*actionSidebarRow).title)
+	require.Equal(t, "1", view.actionsSidebarBox.Objects[0].(*actionSidebarRow).badge)
+	require.False(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
+	require.Equal(t, "Shoutouts", view.actionsSidebarBox.Objects[1].(*actionSidebarRow).title)
+	require.Equal(t, "2", view.actionsSidebarBox.Objects[1].(*actionSidebarRow).badge)
+	require.Equal(t, "Ungrouped", view.actionsSidebarBox.Objects[2].(*actionSidebarRow).title)
 
-	obsSection := view.actionsBox.Objects[0].(*fyne.Container)
-	obsCardsWrap := obsSection.Objects[1]
-	require.True(t, obsCardsWrap.Visible())
-
-	view.collapsedActionGroups["obs"] = true
+	view.expandedActionGroups["obs"] = true
 	view.refreshActions(cfg.Bot)
-	obsSectionCollapsed := view.actionsBox.Objects[0].(*fyne.Container)
-	require.False(t, obsSectionCollapsed.Objects[1].Visible())
+	require.Len(t, view.actionsSidebarBox.Objects, 4) // OBS + 1 child + Shoutouts + Ungrouped
+	require.True(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
+	require.False(t, view.actionsSidebarBox.Objects[1].(*actionSidebarRow).isCategory)
 
-	// 4. Ungrouped-only configs keep flat rendering.
+	// 4. Ungrouped-only configs render a single All Actions category row (collapsed by default).
+	clear(view.expandedActionGroups)
 	flatBot := config.BotAutomationConfig{
 		Actions: []config.BotActionDef{
 			{ID: "f1", Name: "Beta", Enabled: true},
@@ -2046,7 +2127,10 @@ func TestBotActionGroupsFoldingAndSelectors(t *testing.T) {
 		},
 	}
 	view.refreshActions(flatBot)
-	require.Len(t, view.actionsBox.Objects, 2)
+	require.Len(t, view.actionsSidebarBox.Objects, 1)
+	require.Equal(t, "All Actions", view.actionsSidebarBox.Objects[0].(*actionSidebarRow).title)
+	require.Equal(t, "2", view.actionsSidebarBox.Objects[0].(*actionSidebarRow).badge)
+	require.False(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
 }
 
 func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
@@ -2185,11 +2269,11 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	require.Equal(t, `["Alice"]`, gv.Value)
 
 	// 4. Declared variable Delete: Cancel keeps declaration & store value, Confirm deletes both.
-	declaredDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
+	allDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
 		return b.Text == "" && b.Icon == resIconTrashMuted
 	})
-	require.Len(t, declaredDeletes, 2)
-	test.Tap(declaredDeletes[0])
+	require.Len(t, allDeletes, 4) // vip_streamers, stream_note, temp_runtime, twitch/u-123 points
+	test.Tap(allDeletes[0])
 	p = popLastPrompt()
 	require.Equal(t, "Delete Global Variable", p.title)
 	require.Equal(t, "Delete", p.label)
@@ -2202,12 +2286,13 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	require.False(t, ok)
 
 	// 5. Runtime and User variable Delete: Cancel keeps entries, Confirm removes them.
-	extraDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
-		return b.Text == "" && b.Icon != resIconTrashMuted && b.Icon != nil
+	// Remaining delete buttons: [0]=stream_note (declared), [1]=temp_runtime (runtime), [2]=points (user).
+	allDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "" && b.Icon == resIconTrashMuted
 	})
-	require.Len(t, extraDeletes, 2) // temp_runtime + twitch/u-123 points
+	require.Len(t, allDeletes, 3)
 
-	test.Tap(extraDeletes[0])
+	test.Tap(allDeletes[1])
 	p = popLastPrompt()
 	require.Equal(t, "Delete Runtime Variable", p.title)
 	require.Contains(t, p.message, "temp_runtime")
@@ -2217,12 +2302,12 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	_, ok = st.GetGlobalVar("temp_runtime", false)
 	require.False(t, ok)
 
-	// Remaining extra row is the user variable.
-	extraDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
-		return b.Text == "" && b.Icon != resIconTrashMuted && b.Icon != nil
+	// Remaining delete buttons: [0]=stream_note (declared), [1]=points (user).
+	allDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
+		return b.Text == "" && b.Icon == resIconTrashMuted
 	})
-	require.Len(t, extraDeletes, 1)
-	test.Tap(extraDeletes[0])
+	require.Len(t, allDeletes, 2)
+	test.Tap(allDeletes[1])
 	p = popLastPrompt()
 	require.Equal(t, "Delete User Variable", p.title)
 	require.Contains(t, p.message, "points")
@@ -2392,13 +2477,13 @@ func TestBotTabVoiceCommandWakeBadgeCompact(t *testing.T) {
 	}
 
 	row0 := strings.Join(collectRowTexts(view.voiceCmdsBox.Objects[0]), " | ")
-	require.Contains(t, row0, "Requires Wake Word")
+	require.Contains(t, row0, "Requires Wake Phrase")
 	require.NotContains(t, row0, "octothorpe")
 	require.NotContains(t, row0, "hey octo")
 
 	row1 := strings.Join(collectRowTexts(view.voiceCmdsBox.Objects[1]), " | ")
 	require.Contains(t, row1, "Always Listens")
-	require.NotContains(t, row1, "Requires Wake Word")
+	require.NotContains(t, row1, "Requires Wake Phrase")
 }
 
 func findStackedSectionCards(root fyne.CanvasObject, upperTitle string) (upper *SectionCard, lowerWrap fyne.CanvasObject) {
@@ -2585,4 +2670,858 @@ func TestBotTabViewStackedCardLayoutRefreshesWithoutWindowResize(t *testing.T) {
 	require.GreaterOrEqual(t, expandedQueuesH, queuesCard.MinSize().Height)
 	require.GreaterOrEqual(t, expandedVarsY, queuesCard.Position().Y+expandedQueuesH)
 	require.Greater(t, expandedVarsY, initialVarsY)
+}
+
+func findWidgetsInTree(root fyne.CanvasObject, visit func(fyne.CanvasObject)) {
+	var walk func(fyne.CanvasObject)
+	walk = func(obj fyne.CanvasObject) {
+		if obj == nil {
+			return
+		}
+		visit(obj)
+		switch x := obj.(type) {
+		case *fyne.Container:
+			for _, ch := range x.Objects {
+				walk(ch)
+			}
+		case *container.Scroll:
+			walk(x.Content)
+		case *container.ThemeOverride:
+			walk(x.Content)
+		case fyne.Widget:
+			for _, ch := range test.WidgetRenderer(x).Objects() {
+				walk(ch)
+			}
+		}
+	}
+	walk(root)
+}
+
+func TestBotTabView_ExpandableVariableEditingAndRenameRefactor(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "vip_list", Scope: "global", Kind: "list", DefaultValue: `["Alice"]`},
+		{Name: "stream_note", Scope: "session", Kind: "string", DefaultValue: "offline"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-1",
+			Name:    "Greet VIP",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "sa-1", Kind: "set_var", Enabled: true,
+					Scope: "global_persistent", Key: "vip_list", VarKind: "list",
+					ValueMode: "list_add_unique", Value: "%user%",
+				},
+				{
+					ID: "sa-2", Kind: "if_else", Enabled: true,
+					LHS: "%global.vip_list%", Operator: "list_contains", RHS: "%user%",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "sa-2a", Kind: "send_chat", Enabled: true, Text: "VIPs (%global.vip_list.count%): %global.vip_list.join%"},
+					},
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	st := sess.BotEngine().Store()
+	require.NoError(t, st.SetGlobalVar("vip_list", "list", `["Alice","Bob"]`, false))
+
+	win := fyneApp.NewWindow("Var Edit Test")
+	defer win.Close()
+
+	var statusMu sync.Mutex
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) {
+		statusMu.Lock()
+		lastStatus = msg
+		statusMu.Unlock()
+	})
+	tabs := view.Build().(*container.AppTabs)
+	tabs.SelectIndex(3)
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(960, 700))
+
+	// 1. Expand vip_list card and verify list items render individually, add/remove items, rename + move to session.
+	var editBtns []*widget.Button
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if b, ok := o.(*widget.Button); ok && b.Text == "Edit" {
+			editBtns = append(editBtns, b)
+		}
+	})
+	require.Len(t, editBtns, 2)
+	test.Tap(editBtns[0])
+
+	var labels []string
+	var entries []*widget.Entry
+	var selects []*widget.Select
+	var btns []*widget.Button
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		switch x := o.(type) {
+		case *widget.Label:
+			labels = append(labels, x.Text)
+		case *ScrollPassEntry:
+			entries = append(entries, &x.Entry)
+		case *widget.Entry:
+			entries = append(entries, x)
+		case *widget.Select:
+			selects = append(selects, x)
+		case *widget.Button:
+			btns = append(btns, x)
+		}
+	})
+	require.Contains(t, labels, "Alice")
+	require.Contains(t, labels, "Bob")
+
+	var addItemEntry *widget.Entry
+	for _, e := range entries {
+		if e.PlaceHolder == "Add list item…" {
+			addItemEntry = e
+			break
+		}
+	}
+	require.NotNil(t, addItemEntry)
+	addItemEntry.SetText("Charlie")
+	for _, b := range btns {
+		if b.Text == "Add" {
+			test.Tap(b)
+			break
+		}
+	}
+
+	// Re-scan buttons after Add rebuilt the list, then remove first item ("✕").
+	btns = nil
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if b, ok := o.(*widget.Button); ok {
+			btns = append(btns, b)
+		}
+	})
+	for _, b := range btns {
+		if b.Text == "×" {
+			test.Tap(b)
+			break
+		}
+	}
+
+	// Duplicate-name check: try renaming vip_list -> stream_note in Session scope and verify it's rejected.
+	var nameEntry *widget.Entry
+	for _, e := range entries {
+		if e.PlaceHolder == "variable name" {
+			nameEntry = e
+			break
+		}
+	}
+	require.NotNil(t, nameEntry)
+	require.GreaterOrEqual(t, len(selects), 2)
+	scopeSel := selects[0]
+
+	nameEntry.SetText("stream_note")
+	scopeSel.SetSelected(botOptionLabel(botGlobalVarScopeOptions, "session"))
+	for _, b := range btns {
+		if b.Text == "Save Changes" {
+			test.Tap(b)
+			break
+		}
+	}
+	_, stillExists := st.GetGlobalVar("vip_list", false)
+	require.True(t, stillExists)
+
+	// Now rename to "shoutouts" in Session scope and Save Changes.
+	nameEntry.SetText("shoutouts")
+	for _, b := range btns {
+		if b.Text == "Save Changes" {
+			test.Tap(b)
+			break
+		}
+	}
+
+	_, oldStillThere := st.GetGlobalVar("vip_list", false)
+	require.False(t, oldStillThere)
+	newVar, newOk := st.GetGlobalVar("shoutouts", true)
+	require.True(t, newOk)
+	require.Equal(t, "list", newVar.Kind)
+	require.Equal(t, `["Bob","Charlie"]`, newVar.Value)
+
+	gotBot := sess.Config().Bot
+	require.Equal(t, "session", gotBot.Actions[0].SubActions[0].Scope)
+	require.Equal(t, "shoutouts", gotBot.Actions[0].SubActions[0].Key)
+	require.Equal(t, "%session.shoutouts%", gotBot.Actions[0].SubActions[1].LHS)
+	require.Equal(t, "VIPs (%session.shoutouts.count%): %session.shoutouts.join%", gotBot.Actions[0].SubActions[1].ThenSubActions[0].Text)
+
+	statusMu.Lock()
+	require.Contains(t, lastStatus, "updated 4 reference(s) across 1 action(s)")
+	statusMu.Unlock()
+
+	// 2. Expand stream_note (string) and verify multi-line word-wrapped entry edits & saves.
+	editBtns = nil
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if b, ok := o.(*widget.Button); ok && b.Text == "Edit" {
+			editBtns = append(editBtns, b)
+		}
+	})
+	require.Len(t, editBtns, 2)
+	test.Tap(editBtns[1])
+
+	var multiEntries []*widget.Entry
+	var saveBtns []*widget.Button
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if e, ok := o.(*widget.Entry); ok && e.MultiLine {
+			multiEntries = append(multiEntries, e)
+		}
+		if b, ok := o.(*widget.Button); ok && b.Text == "Save Changes" {
+			saveBtns = append(saveBtns, b)
+		}
+	})
+	if len(multiEntries) == 0 {
+		test.Tap(editBtns[1])
+		test.Tap(editBtns[0])
+		findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+			if e, ok := o.(*widget.Entry); ok && e.MultiLine {
+				multiEntries = append(multiEntries, e)
+			}
+			if b, ok := o.(*widget.Button); ok && b.Text == "Save Changes" {
+				saveBtns = append(saveBtns, b)
+			}
+		})
+	}
+	require.NotEmpty(t, multiEntries)
+	require.Equal(t, fyne.TextWrapWord, multiEntries[0].Wrapping)
+	multiEntries[0].SetText("Welcome to the cozy stream!\nHave fun.")
+	require.NotEmpty(t, saveBtns)
+	test.Tap(saveBtns[len(saveBtns)-1])
+
+	noteVar, ok := st.GetGlobalVar("stream_note", true)
+	require.True(t, ok)
+	require.Equal(t, "Welcome to the cozy stream!\nHave fun.", noteVar.Value)
+
+	// 3. Per-action variable edit dialog saves edited name, type, and value.
+	existingActionVars := []config.BotVariableDef{
+		{Name: "tmp", Scope: "action", Kind: "string", DefaultValue: "hello"},
+	}
+	var updatedActionVar config.BotVariableDef
+	openEditActionVarDialog(win, existingActionVars, 0, func(uv config.BotVariableDef) {
+		updatedActionVar = uv
+	})
+	overlays := win.Canvas().Overlays().List()
+	require.NotEmpty(t, overlays)
+	var dlgEntries []*widget.Entry
+	var dlgSave *widget.Button
+	findWidgetsInTree(overlays[len(overlays)-1], func(o fyne.CanvasObject) {
+		if e, ok := o.(*widget.Entry); ok {
+			dlgEntries = append(dlgEntries, e)
+		}
+		if b, ok := o.(*widget.Button); ok && b.Text == "Save" {
+			dlgSave = b
+		}
+	})
+	require.GreaterOrEqual(t, len(dlgEntries), 2)
+	require.NotNil(t, dlgSave)
+	dlgEntries[0].SetText("greeting_msg")
+	dlgEntries[1].SetText("Hi there!")
+	test.Tap(dlgSave)
+	require.Equal(t, "greeting_msg", updatedActionVar.Name)
+	require.Equal(t, "Hi there!", updatedActionVar.DefaultValue)
+}
+
+func TestBotTabView_TestRunResultsDialog(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "shoutouts", Scope: "session", Kind: "list", DefaultValue: "[]"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-traced",
+			Name:    "Test Trace Action",
+			Enabled: true,
+			TestArgs: map[string]string{
+				"arg0": "@KarenChauDesigns",
+			},
+			SubActions: []config.BotSubActionDef{
+				{
+					ID: "sa-1", Kind: "set_var", Enabled: true,
+					Scope: "session", Key: "shoutouts", VarKind: "list",
+					ValueMode: "list_add_unique", Value: "%targetUser%",
+				},
+				{
+					ID: "sa-2", Kind: "if_else", Enabled: true,
+					LHS: "%session.shoutouts%", Operator: "list_contains", RHS: "KarenChauDesigns",
+					ThenSubActions: []config.BotSubActionDef{
+						{ID: "sa-2a", Kind: "speak_tts", Enabled: true, Text: "Hello %targetUser%"},
+					},
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("Test Results Dialog")
+	defer win.Close()
+
+	var statusMu sync.Mutex
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) {
+		statusMu.Lock()
+		lastStatus = msg
+		statusMu.Unlock()
+	})
+	_ = view.Build()
+	view.selectedActionID = "act-traced"
+	view.runSelectedActionTest()
+	view.waitTestRun()
+
+	statusMu.Lock()
+	require.Contains(t, lastStatus, "Executed Test Run")
+	statusMu.Unlock()
+
+	require.Eventually(t, func() bool {
+		overlays := win.Canvas().Overlays().List()
+		if len(overlays) == 0 {
+			return false
+		}
+		var texts []string
+		uiRenderMu.Lock()
+		for _, ov := range overlays {
+			findWidgetsInTree(ov, func(o fyne.CanvasObject) {
+				switch x := o.(type) {
+				case *widget.Label:
+					texts = append(texts, x.Text)
+				case *canvas.Text:
+					texts = append(texts, x.Text)
+				}
+			})
+		}
+		uiRenderMu.Unlock()
+		joined := strings.Join(texts, " | ")
+		upper := strings.ToUpper(joined)
+		return strings.Contains(joined, "Completed") &&
+			strings.Contains(upper, "EXECUTION STEPS") &&
+			strings.Contains(upper, "VARIABLE CHANGES") &&
+			strings.Contains(joined, "KarenChauDesigns")
+	}, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestBotTimerPacingAndResetSettings(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.TimerMinGapSeconds = 45
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-1", Name: "Promo", Enabled: true},
+	}
+	cfg.Bot.Timers = []config.BotTimerDef{
+		{
+			ID:                  "tm-1",
+			Name:                "Discord",
+			Enabled:             true,
+			IntervalSeconds:     300,
+			InitialDelaySeconds: 90,
+			LiveOnly:            true,
+			MinChatLines:        5,
+			ResetOnManualRun:    true,
+			IgnoreMinGap:        true,
+			ActionID:            "act-1",
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("Bot Timer Pacing Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	obj := view.Build()
+	tabs, ok := obj.(*container.AppTabs)
+	require.True(t, ok)
+
+	fyne.DoAndWait(func() {
+		tabs.SelectIndex(2)
+	})
+
+	require.NotNil(t, view.timerMinGapEntry)
+	require.Equal(t, "45", view.timerMinGapEntry.Text)
+
+	var texts []string
+	findWidgetsInTree(view.timersBox, func(o fyne.CanvasObject) {
+		if lbl, ok := o.(*widget.Label); ok {
+			texts = append(texts, lbl.Text)
+		}
+	})
+	joined := strings.Join(texts, " | ")
+	require.Contains(t, joined, "Start after 90s")
+	require.Contains(t, joined, "Resets on manual run")
+	require.Contains(t, joined, "Ignores min gap")
+
+	fyne.DoAndWait(func() {
+		view.timerMinGapEntry.SetText("100")
+	})
+	require.Equal(t, 100, sess.Config().Bot.TimerMinGapSeconds)
+
+	fyne.DoAndWait(func() {
+		view.timerMinGapEntry.SetText("")
+	})
+	require.Equal(t, 0, sess.Config().Bot.TimerMinGapSeconds)
+}
+
+func TestBotSendChatEditorMultiSelectAndPlatformOptions(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Send Chat Editor Test")
+	defer win.Close()
+
+	var ed *botSendChatEditor
+	fyne.DoAndWait(func() {
+		ed = newBotSendChatEditor(win, config.BotSubActionDef{
+			ID:   "sa-1",
+			Kind: "send_chat",
+			Text: "Draw on my stream!",
+		}, nil, nil)
+		win.SetContent(ed.CanvasObject())
+		win.Show()
+	})
+
+	// Initial empty platform: Triggering Platform (Auto) checked, Twitch Send As visible.
+	require.True(t, ed.autoChk.Checked)
+	require.False(t, ed.twitchChk.Checked)
+	require.False(t, ed.youtubeChk.Checked)
+	require.False(t, ed.kickChk.Checked)
+	require.True(t, ed.twitchApplicable())
+	require.Len(t, ed.optionsBox.Objects, 1)
+
+	// Selecting YouTube alone unchecks Auto and hides Twitch Send As options.
+	fyne.DoAndWait(func() {
+		ed.youtubeChk.SetChecked(true)
+	})
+	require.False(t, ed.autoChk.Checked)
+	require.False(t, ed.twitchApplicable())
+	require.Len(t, ed.optionsBox.Objects, 1) // YouTube & Kick note only
+
+	// Adding Twitch alongside YouTube brings back Twitch Send As options.
+	fyne.DoAndWait(func() {
+		ed.twitchChk.SetChecked(true)
+		ed.sendAsSel.SetSelected("Broadcaster Account")
+		ed.textEntry.SetText("Promo!")
+	})
+	require.True(t, ed.twitchApplicable())
+	require.Len(t, ed.optionsBox.Objects, 2) // Twitch Form + YouTube & Kick note
+
+	var out config.BotSubActionDef
+	ed.ApplyTo(&out)
+	require.Equal(t, []string{"twitch", "youtube"}, out.Platforms)
+	require.Empty(t, out.Platform)
+	require.Equal(t, "Promo!", out.Text)
+	require.False(t, out.AsAnnouncement)
+	require.Empty(t, out.AnnouncementColor)
+	require.Equal(t, "broadcaster", out.SendAs)
+
+	// Single explicit non-Twitch platform mirrors Platform and clears Twitch-only options.
+	fyne.DoAndWait(func() {
+		ed.twitchChk.SetChecked(false)
+		ed.youtubeChk.SetChecked(false)
+		ed.kickChk.SetChecked(true)
+	})
+	ed.ApplyTo(&out)
+	require.Equal(t, []string{"kick"}, out.Platforms)
+	require.Equal(t, "kick", out.Platform)
+	require.False(t, out.AsAnnouncement)
+	require.Empty(t, out.AnnouncementColor)
+	require.Empty(t, out.SendAs)
+
+	// Unchecking last explicit platform restores Triggering Platform (Auto).
+	fyne.DoAndWait(func() {
+		ed.kickChk.SetChecked(false)
+	})
+	require.True(t, ed.autoChk.Checked)
+	ed.ApplyTo(&out)
+	require.Nil(t, out.Platforms)
+	require.Empty(t, out.Platform)
+}
+
+func TestBotPlatformActionEditorAnnouncement(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Platform Action Announcement Test")
+	defer win.Close()
+
+	var ed *botPlatformActionEditor
+	fyne.DoAndWait(func() {
+		ed = newBotPlatformActionEditor(win, config.BotSubActionDef{
+			ID:                "sa-pa",
+			Kind:              "platform_action",
+			Platform:          "twitch",
+			Operation:         "announcement",
+			Text:              "Old banner",
+			AnnouncementColor: "blue",
+			SendAs:            "bot",
+		}, nil, nil, nil)
+		win.SetContent(ed.CanvasObject())
+		win.Show()
+	})
+
+	require.Equal(t, "Old banner", ed.announceEntry.Text)
+	require.Equal(t, "Blue", ed.colorSelect.Selected)
+	require.Equal(t, "Bot Account", ed.sendAsSelect.Selected)
+
+	fyne.DoAndWait(func() {
+		ed.announceEntry.SetText("New announcement banner!")
+		ed.colorSelect.SetSelected("Purple")
+		ed.sendAsSelect.SetSelected("Broadcaster Account")
+	})
+
+	var out config.BotSubActionDef
+	ed.ApplyTo(&out)
+	require.Equal(t, "twitch", out.Platform)
+	require.Equal(t, "announcement", out.Operation)
+	require.Equal(t, "New announcement banner!", out.Text)
+	require.Equal(t, "purple", out.AnnouncementColor)
+	require.Equal(t, "broadcaster", out.SendAs)
+}
+
+func TestBotPlatformActionEditorMultiPlatformAndScopeWarning(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Multi-Platform Action Editor Test")
+	defer win.Close()
+
+	var collectTexts func(obj fyne.CanvasObject, selects *[]*widget.Select, labels *[]string)
+	collectTexts = func(obj fyne.CanvasObject, selects *[]*widget.Select, labels *[]string) {
+		switch o := obj.(type) {
+		case *widget.Select:
+			*selects = append(*selects, o)
+		case *widget.Label:
+			if o.Visible() && strings.TrimSpace(o.Text) != "" {
+				*labels = append(*labels, o.Text)
+			}
+		case *widget.RichText:
+			if o.Visible() {
+				if s := strings.TrimSpace(o.String()); s != "" {
+					*labels = append(*labels, s)
+				}
+			}
+		case *fyne.Container:
+			if !o.Visible() {
+				return
+			}
+			for _, child := range o.Objects {
+				collectTexts(child, selects, labels)
+			}
+		case fyne.Widget:
+			if !o.Visible() {
+				return
+			}
+			if r := test.WidgetRenderer(o); r != nil {
+				for _, child := range r.Objects() {
+					collectTexts(child, selects, labels)
+				}
+			}
+		}
+	}
+
+	missingFn := func(platform, operation string) []string {
+		if platform == "twitch" && operation == "raid" {
+			return []string{"channel:manage:raids"}
+		}
+		return nil
+	}
+
+	// 1. Twitch Raid shows inline missing-scope banner when scope is missing.
+	var ed *botPlatformActionEditor
+	var selects []*widget.Select
+	var labels []string
+	fyne.DoAndWait(func() {
+		ed = newBotPlatformActionEditor(win, config.BotSubActionDef{
+			ID:        "sa-raid",
+			Kind:      "platform_action",
+			Platform:  "twitch",
+			Operation: "raid",
+			Mode:      "start",
+			Target:    "partnerstream",
+		}, nil, nil, missingFn)
+		win.SetContent(ed.CanvasObject())
+		win.Show()
+		collectTexts(ed.CanvasObject(), &selects, &labels)
+	})
+
+	require.NotEmpty(t, selects)
+	require.Contains(t, selects[0].Options, "Twitch")
+	require.Contains(t, selects[0].Options, "YouTube")
+	require.Contains(t, selects[0].Options, "Kick")
+	require.True(t, slices.ContainsFunc(labels, func(s string) bool {
+		return strings.Contains(s, "channel:manage:raids")
+	}), "expected visible missing-scope warning mentioning channel:manage:raids, got labels=%v", labels)
+
+	var raidOut config.BotSubActionDef
+	ed.ApplyTo(&raidOut)
+	require.Equal(t, "twitch", raidOut.Platform)
+	require.Equal(t, "raid", raidOut.Operation)
+	require.Equal(t, "start", raidOut.Mode)
+	require.Equal(t, "partnerstream", raidOut.Target)
+
+	// 2. Switching to YouTube updates operation options and hides Twitch scope warning.
+	fyne.DoAndWait(func() {
+		selects[0].SetSelected("YouTube")
+		selects = nil
+		labels = nil
+		collectTexts(ed.CanvasObject(), &selects, &labels)
+	})
+	require.Contains(t, ed.opSelect.Options, "Update Broadcast Title / Description")
+	require.Contains(t, ed.opSelect.Options, "Insert Ad Break Cuepoint")
+	opTxt, _ := ed.opTrigger.displayText()
+	require.Equal(t, "Update Broadcast Title / Description", opTxt)
+	require.False(t, slices.ContainsFunc(labels, func(s string) bool {
+		return strings.Contains(s, "channel:manage:raids")
+	}))
+
+	// 3. YouTube update_broadcast and Kick toggle_reward round-trip cleanly.
+	var ytEd *botPlatformActionEditor
+	fyne.DoAndWait(func() {
+		ytEd = newBotPlatformActionEditor(win, config.BotSubActionDef{
+			ID:        "sa-yt",
+			Kind:      "platform_action",
+			Platform:  "youtube",
+			Operation: "update_broadcast",
+			Text:      "Afternoon Coding",
+			Reason:    "Building bot tools",
+		}, nil, nil, missingFn)
+	})
+	var ytOut config.BotSubActionDef
+	ytEd.ApplyTo(&ytOut)
+	require.Equal(t, "youtube", ytOut.Platform)
+	require.Equal(t, "update_broadcast", ytOut.Operation)
+	require.Equal(t, "Afternoon Coding", ytOut.Text)
+	require.Equal(t, "Building bot tools", ytOut.Reason)
+
+	var kickEd *botPlatformActionEditor
+	fyne.DoAndWait(func() {
+		kickEd = newBotPlatformActionEditor(win, config.BotSubActionDef{
+			ID:        "sa-kick",
+			Kind:      "platform_action",
+			Platform:  "kick",
+			Operation: "toggle_reward",
+			RewardID:  "Hydrate",
+			Mode:      "enable",
+		}, nil, nil, missingFn)
+	})
+	var kickOut config.BotSubActionDef
+	kickEd.ApplyTo(&kickOut)
+	require.Equal(t, "kick", kickOut.Platform)
+	require.Equal(t, "toggle_reward", kickOut.Operation)
+	require.Equal(t, "Hydrate", kickOut.RewardID)
+	require.Equal(t, "enable", kickOut.Mode)
+
+	var kickAdEd *botPlatformActionEditor
+	fyne.DoAndWait(func() {
+		kickAdEd = newBotPlatformActionEditor(win, config.BotSubActionDef{
+			ID:              "sa-kick-ad",
+			Kind:            "platform_action",
+			Platform:        "kick",
+			Operation:       "ad_break",
+			DurationSeconds: 90,
+		}, nil, nil, missingFn)
+	})
+	var kickAdOut config.BotSubActionDef
+	kickAdEd.ApplyTo(&kickAdOut)
+	require.Equal(t, "kick", kickAdOut.Platform)
+	require.Equal(t, "ad_break", kickAdOut.Operation)
+	require.Equal(t, 90, kickAdOut.DurationSeconds)
+}
+
+func TestBotDeckVisualAndPluginParamsEditors(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	win := fyneApp.NewWindow("Deck Visual & Plugin Params Test")
+	defer win.Close()
+
+	require.True(t, isBooleanConditionToken("%obs.muted(Mic/Aux)%"))
+	require.True(t, isBooleanConditionToken("%OBS.MUTED(Audio)%"))
+	require.True(t, isBooleanConditionToken("%obs.streaming%"))
+	require.True(t, isBooleanConditionToken("%obs.recording%"))
+
+	// 1. botActionDefaultDeckEditor leaves DeckVisual nil at default and saves overrides when customized.
+	var defEd *botActionDefaultDeckEditor
+	fyne.DoAndWait(func() {
+		defEd = newBotActionDefaultDeckEditor(win, nil, nil, nil)
+	})
+	require.False(t, defEd.HasCustom())
+	act := config.BotActionDef{ID: "act-mic", Name: "Unified Mic"}
+	defEd.ApplyTo(&act)
+	require.Nil(t, act.DeckVisual)
+
+	fyne.DoAndWait(func() {
+		defEd.titleEntry.SetText("MIC")
+		defEd.subtitleEntry.SetText("LIVE")
+		defEd.iconSelect.SetSelected(botOptionLabel(botDeckIconOptions, "mic"))
+		defEd.colorEntry.SetText("#22C55E")
+		defEd.bgEntry.SetText("#111827")
+	})
+	defEd.ApplyTo(&act)
+	require.NotNil(t, act.DeckVisual)
+	require.Equal(t, "MIC", act.DeckVisual.Title)
+	require.Equal(t, "LIVE", act.DeckVisual.Subtitle)
+	require.Equal(t, "mic", act.DeckVisual.Icon)
+	require.Equal(t, "#22C55E", act.DeckVisual.Color)
+	require.Equal(t, "#111827", act.DeckVisual.BackgroundColor)
+
+	// 2. botDeckVisualEditor persists custom visual fields and reset mode.
+	var dvEd *botDeckVisualEditor
+	fyne.DoAndWait(func() {
+		dvEd = newBotDeckVisualEditor(
+			win,
+			config.BotSubActionDef{Kind: "deck_visual"},
+			[]string{"Unified Mic"},
+			map[string]string{"Unified Mic": "act-mic"},
+			map[string]string{"act-mic": "Unified Mic"},
+			nil,
+			nil,
+		)
+		dvEd.targetSelect.SetSelected("Unified Mic")
+		dvEd.titleEntry.SetText("MIC")
+		dvEd.subtitleEntry.SetText("MUTED")
+		dvEd.colorEntry.SetText("#EF4444")
+		dvEd.iconSelect.SetSelected(botOptionLabel(dvEd.iconOpts, "mic_off"))
+		dvEd.stateSelect.SetSelected(deckVisualStateActiveLabel)
+	})
+	var dvOut config.BotSubActionDef
+	dvOut.Kind = "deck_visual"
+	dvEd.ApplyTo(&dvOut)
+	require.Equal(t, "act-mic", dvOut.TargetActionID)
+	require.NotNil(t, dvOut.DeckVisual)
+	require.Equal(t, "#EF4444", dvOut.DeckVisual.Color)
+	require.Equal(t, "mic_off", dvOut.DeckVisual.Icon)
+	require.Equal(t, 1, dvOut.DeckVisual.State)
+
+	fyne.DoAndWait(func() {
+		dvEd.resetChk.SetChecked(true)
+	})
+	dvEd.ApplyTo(&dvOut)
+	require.True(t, dvOut.DeckVisual.Reset)
+
+	// 3. botPluginParamsEditor renders ParamsSchema, supports fallback when nil, and preserves __tc_*.
+	schema := &pluginv1.ActionDescriptor{
+		Id:   "set_mic_mute",
+		Name: "Set Mic Mute",
+		ParamsSchema: []*pluginv1.SettingField{
+			{
+				Key:          "mode",
+				Label:        "Mode",
+				Type:         pluginv1.SettingFieldType_SETTING_FIELD_TYPE_SELECT,
+				DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_StringVal{StringVal: "toggle"}},
+				Options: []*pluginv1.SelectOption{
+					{Label: "Toggle", Value: "toggle"},
+					{Label: "Unmute", Value: "unmute"},
+				},
+			},
+			{
+				Key:   "persist",
+				Label: "Persist",
+				Type:  pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL,
+			},
+			{
+				Key:   "note",
+				Label: "Note",
+				Type:  pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT,
+			},
+			{
+				Key:   "ignored_info",
+				Label: "Info",
+				Type:  pluginv1.SettingFieldType_SETTING_FIELD_TYPE_INFO,
+			},
+		},
+	}
+
+	var pEd *botPluginParamsEditor
+	fyne.DoAndWait(func() {
+		pEd = newBotPluginParamsEditor(win, map[string]string{
+			"__tc_csharp_inline": "1",
+			"mode":               "unmute",
+			"note":               "%user%",
+		}, nil, nil)
+		pEd.SetAction(schema)
+	})
+	params := pEd.Params()
+	require.Equal(t, "1", params["__tc_csharp_inline"])
+	require.Equal(t, "unmute", params["mode"])
+	require.Equal(t, "false", params["persist"])
+	require.Equal(t, "%user%", params["note"])
+	require.NotContains(t, params, "ignored_info")
+
+	// Switching to nil (offline plugin) retains fallback key=value lines and __tc_* keys.
+	fyne.DoAndWait(func() {
+		pEd.SetAction(nil)
+	})
+	require.NotNil(t, pEd.fallbackEntry)
+	offParams := pEd.Params()
+	require.Equal(t, "1", offParams["__tc_csharp_inline"])
+	require.Equal(t, "unmute", offParams["mode"])
+
+	// 4. summarizeSubAction formats deck_visual and plugin_action params concisely.
+	view := NewBotTabView(win, nil, nil)
+	bCfg := config.BotAutomationConfig{Actions: []config.BotActionDef{act}}
+	require.Equal(t, "Set Deck Visual: Unified Mic (Reset to Default)", view.summarizeSubAction(bCfg, dvOut))
+	sumPA := view.summarizeSubAction(bCfg, config.BotSubActionDef{
+		Kind:           "plugin_action",
+		PluginUUID:     "goxlr",
+		PluginActionID: "set_mic_mute",
+		Params:         map[string]string{"__tc_internal": "x", "mode": "unmute"},
+	})
+	require.Contains(t, sumPA, "(mode=unmute)")
+	require.NotContains(t, sumPA, "__tc_internal")
+
+	// 5. Runtime store bool vars appear in condition presets and auto-suggest true/false RHS options.
+	store, err := bot.OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+	require.NoError(t, store.SetGlobalVar("goxlr.mic_muted", "bool", "true", false))
+	require.NoError(t, store.SetGlobalVar("runtime_flag", "bool", "false", true))
+
+	rtBotCfg := config.BotAutomationConfig{}
+	rtBotVars := BotTemplateVarsWithDeclared(rtBotCfg, nil, store)
+	rtPresets := declaredConditionPresetsWithStore(rtBotCfg, nil, store)
+	require.True(t, slices.ContainsFunc(rtPresets, func(o botOption) bool {
+		return o.Key == "%global.goxlr.mic_muted%"
+	}))
+	require.True(t, slices.ContainsFunc(rtPresets, func(o botOption) bool {
+		return o.Key == "%session.runtime_flag%"
+	}))
+
+	var condEd *botConditionEditor
+	fyne.DoAndWait(func() {
+		condEd = newBotConditionEditor(win, nil, config.BotSubActionDef{
+			Kind:     "if_else",
+			LHS:      "%global.goxlr.mic_muted%",
+			Operator: "eq",
+		}, nil, nil, nil, rtBotVars, rtPresets, nil)
+	})
+	defer condEd.Close()
+	require.True(t, condEd.isBooleanLHS("%global.goxlr.mic_muted%"))
+	require.Equal(t, "Choose true/false or enter a %value%.", condEd.rhsHintLbl.Text)
 }

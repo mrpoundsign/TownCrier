@@ -15,6 +15,10 @@ cmd/launcher/payload/*
 !cmd/launcher/payload/placeholder.txt
 cmd/installer/payload/*
 !cmd/installer/payload/placeholder.txt
+cmd/worker-launcher/payload/*
+!cmd/worker-launcher/payload/placeholder.txt
+cmd/worker-installer/payload/*
+!cmd/worker-installer/payload/placeholder.txt
 **/payload/payload.tar.*
 **/payload/payload.zip
 fyne-cross/

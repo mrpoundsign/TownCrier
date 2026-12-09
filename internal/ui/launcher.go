@@ -49,9 +49,9 @@ func NewLaunchWindow(a fyne.App) (*LaunchStateTracker, fyne.Window) {
 	tracker := &LaunchStateTracker{
 		window:       w,
 		statusLabel:  widget.NewLabelWithStyle("Starting up subsystems...", fyne.TextAlignCenter, fyne.TextStyle{}),
-		stepConfig:   widget.NewLabel("⏳ Reading configuration..."),
-		stepAudio:    widget.NewLabel("⏳ Enumerating WASAPI playback devices..."),
-		stepTTS:      widget.NewLabel("⏳ Loading neural TTS engine..."),
+		stepConfig:   widget.NewLabel("Reading configuration..."),
+		stepAudio:    widget.NewLabel("Enumerating WASAPI playback devices..."),
+		stepTTS:      widget.NewLabel("Loading neural TTS engine..."),
 		progress:     widget.NewProgressBarInfinite(),
 		downloadProg: dlProg,
 	}
@@ -70,7 +70,7 @@ func NewLaunchWindow(a fyne.App) (*LaunchStateTracker, fyne.Window) {
 				tracker.downloadProg.Hide()
 				tracker.progress.Show()
 				tracker.progress.Start()
-				tracker.stepTTS.SetText("⏳ Loading neural TTS engine...")
+				tracker.stepTTS.SetText("Loading neural TTS engine...")
 			})
 			go retry()
 		}
@@ -87,7 +87,7 @@ func NewLaunchWindow(a fyne.App) (*LaunchStateTracker, fyne.Window) {
 				tracker.downloadProg.Hide()
 				tracker.progress.Show()
 				tracker.progress.Start()
-				tracker.stepTTS.SetText("⏳ Skipping failed model & launching app...")
+				tracker.stepTTS.SetText("Skipping failed model & launching app...")
 			})
 			go skip()
 		}
@@ -126,9 +126,9 @@ func NewLaunchWindow(a fyne.App) (*LaunchStateTracker, fyne.Window) {
 func (t *LaunchStateTracker) SetConfigStatus(done bool, detail string) {
 	fyne.Do(func() {
 		if done {
-			t.stepConfig.SetText("✓ Configuration: " + detail)
+			t.stepConfig.SetText("Configuration: " + detail)
 		} else {
-			t.stepConfig.SetText("⚠️ Configuration: " + detail)
+			t.stepConfig.SetText("Warning: Configuration: " + detail)
 		}
 	})
 }
@@ -137,9 +137,9 @@ func (t *LaunchStateTracker) SetConfigStatus(done bool, detail string) {
 func (t *LaunchStateTracker) SetAudioStatus(done bool, detail string) {
 	fyne.Do(func() {
 		if done {
-			t.stepAudio.SetText("✓ Audio Playback: " + detail)
+			t.stepAudio.SetText("Audio Playback: " + detail)
 		} else {
-			t.stepAudio.SetText("⚠️ Audio Playback: " + detail)
+			t.stepAudio.SetText("Warning: Audio Playback: " + detail)
 		}
 	})
 }
@@ -159,9 +159,9 @@ func (t *LaunchStateTracker) SetTTSStatus(done bool, detail string) {
 			t.progress.Show()
 		}
 		if done {
-			t.stepTTS.SetText("✓ Neural TTS: " + detail)
+			t.stepTTS.SetText("Neural TTS: " + detail)
 		} else {
-			t.stepTTS.SetText("❌ Neural TTS: " + detail)
+			t.stepTTS.SetText("Error: Neural TTS: " + detail)
 		}
 	})
 }
@@ -199,7 +199,7 @@ func (t *LaunchStateTracker) SetDownloadProgress(current, total int64) {
 		t.downloadProg.SetValue(ratio)
 		msg := fmt.Sprintf("Downloading & extracting %s models... %.1f / %.1f MB", modelName, curMB, totMB)
 		t.statusLabel.SetText(msg)
-		t.stepTTS.SetText(fmt.Sprintf("⏳ TTS (%s): Downloading (%.0f%%)...", modelName, ratio*100))
+		t.stepTTS.SetText(fmt.Sprintf("TTS (%s): Downloading (%.0f%%)...", modelName, ratio*100))
 	})
 }
 
@@ -221,7 +221,7 @@ func (t *LaunchStateTracker) ShowFatalError(statusMsg string, ttsDetail string, 
 			t.skipBtn.Hide()
 		}
 		t.statusLabel.SetText(statusMsg)
-		t.stepTTS.SetText("❌ Neural TTS: " + ttsDetail)
+		t.stepTTS.SetText("Error: Neural TTS: " + ttsDetail)
 		t.actionBox.Show()
 	})
 }
