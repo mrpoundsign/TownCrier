@@ -503,10 +503,6 @@ func matchLHSPresetLabel(presets []botOption, val string) (string, bool) {
 	return "", false
 }
 
-func declaredConditionPresets(botCfg config.BotAutomationConfig, action *config.BotActionDef) []botOption {
-	return declaredConditionPresetsWithStore(botCfg, action, nil)
-}
-
 func declaredConditionPresetsWithStore(botCfg config.BotAutomationConfig, action *config.BotActionDef, store *bot.Store) []botOption {
 	var out []botOption
 	seenGlobal := make(map[string]struct{})
@@ -568,10 +564,6 @@ func defaultListConditionPresets() []botOption {
 		{Key: "%rawInput%", Label: "Full Message Input (%rawInput%)"},
 		{Key: "%httpResponse%", Label: "HTTP Response Body (%httpResponse%)"},
 	}
-}
-
-func declaredListConditionPresets(botCfg config.BotAutomationConfig, action *config.BotActionDef) []botOption {
-	return declaredListConditionPresetsWithStore(botCfg, action, nil)
 }
 
 func declaredListConditionPresetsWithStore(botCfg config.BotAutomationConfig, action *config.BotActionDef, store *bot.Store) []botOption {
@@ -661,10 +653,6 @@ func defaultNumericConditionPresets() []botOption {
 		{Key: "%loopCount%", Label: "Loop Total (%loopCount%)"},
 		{Key: "%httpStatus%", Label: "HTTP Status Code (%httpStatus%)"},
 	}
-}
-
-func declaredNumericConditionPresets(botCfg config.BotAutomationConfig, action *config.BotActionDef) []botOption {
-	return declaredNumericConditionPresetsWithStore(botCfg, action, nil)
 }
 
 func declaredNumericConditionPresetsWithStore(botCfg config.BotAutomationConfig, action *config.BotActionDef, store *bot.Store) []botOption {

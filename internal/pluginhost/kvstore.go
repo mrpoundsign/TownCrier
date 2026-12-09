@@ -66,9 +66,8 @@ func (s *KVStore) ensureOpen() (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open plugin kv db: %w", err)
 	}
-	if dsn == ":memory:" {
-		db.SetMaxOpenConns(1)
-	} else {
+	db.SetMaxOpenConns(1)
+	if dsn != ":memory:" {
 		_, _ = db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
 	}
 	if _, err := db.Exec(kvSchemaSQL); err != nil {
@@ -139,22 +138,44 @@ func (s *KVStore) Set(ctx context.Context, pluginUUID, key string, value []byte)
 		}
 	}
 
+	if value == nil {
+		value = []byte{}
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
+			Message: "failed starting plugin KV transaction",
+			Detail:  err.Error(),
+		}
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var exists int
-	err := db.QueryRowContext(ctx, `SELECT 1 FROM plugin_kv WHERE plugin_uuid = ? AND key = ?`, pluginUUID, key).Scan(&exists)
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM plugin_kv WHERE plugin_uuid = ? AND key = ?`, pluginUUID, key).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		var count int
-		if cntErr := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plugin_kv WHERE plugin_uuid = ?`, pluginUUID).Scan(&count); cntErr == nil && count >= maxKVKeysPerPlugin {
+		if cntErr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM plugin_kv WHERE plugin_uuid = ?`, pluginUUID).Scan(&count); cntErr != nil {
+			return &pluginv1.APIError{
+				Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
+				Message: "failed checking plugin KV key count",
+				Detail:  cntErr.Error(),
+			}
+		} else if count >= maxKVKeysPerPlugin {
 			return &pluginv1.APIError{
 				Code:    pluginv1.ErrorCode_ERROR_CODE_RATE_LIMITED,
 				Message: fmt.Sprintf("plugin KV key limit (%d) reached", maxKVKeysPerPlugin),
 			}
 		}
+	} else if err != nil {
+		return &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
+			Message: "failed checking existing plugin KV key",
+			Detail:  err.Error(),
+		}
 	}
 
-	if value == nil {
-		value = []byte{}
-	}
-	if _, err := db.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO plugin_kv (plugin_uuid, key, value, updated_at)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(plugin_uuid, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
@@ -162,6 +183,13 @@ func (s *KVStore) Set(ctx context.Context, pluginUUID, key string, value []byte)
 		return &pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
 			Message: "failed writing plugin KV key",
+			Detail:  err.Error(),
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
+			Message: "failed committing plugin KV key",
 			Detail:  err.Error(),
 		}
 	}

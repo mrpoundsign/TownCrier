@@ -335,7 +335,31 @@ func getUserVersion(db *sql.DB) int {
 	return ver
 }
 
+func validateSQLIdentifier(ident string) error {
+	if ident == "" {
+		return errors.New("sql identifier cannot be empty")
+	}
+	for i := 0; i < len(ident); i++ {
+		c := ident[i]
+		isAlpha := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha && c != '_' {
+				return fmt.Errorf("invalid sql identifier %q", ident)
+			}
+			continue
+		}
+		if !isAlpha && !isDigit && c != '_' {
+			return fmt.Errorf("invalid sql identifier %q", ident)
+		}
+	}
+	return nil
+}
+
 func tableColumns(db *sql.DB, tableName string) (map[string]bool, error) {
+	if err := validateSQLIdentifier(tableName); err != nil {
+		return nil, err
+	}
 	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s);", tableName))
 	if err != nil {
 		return nil, err
@@ -389,11 +413,17 @@ func needsMigration(db *sql.DB, userVersion int) bool {
 }
 
 func ensureColumns(db *sql.DB, tableName string, specs []columnSpec) error {
+	if err := validateSQLIdentifier(tableName); err != nil {
+		return fmt.Errorf("invalid table name %q: %w", tableName, err)
+	}
 	existing, err := tableColumns(db, tableName)
 	if err != nil {
 		return fmt.Errorf("inspect columns of %s: %w", tableName, err)
 	}
 	for _, spec := range specs {
+		if err := validateSQLIdentifier(spec.name); err != nil {
+			return fmt.Errorf("invalid column name %q: %w", spec.name, err)
+		}
 		if existing[spec.name] {
 			continue
 		}
@@ -1590,14 +1620,14 @@ func buildWhereClause(filter QueryFilter) (string, []any) {
 	}
 
 	if uq != "" && !hasUserFTS {
-		likePat := "%" + strings.ToLower(uq) + "%"
-		whereClauses = append(whereClauses, "(LOWER(user_id) LIKE ? OR LOWER(user_name) LIKE ? OR LOWER(display_name) LIKE ?)")
+		likePat := "%" + escapeSQLLike(strings.ToLower(uq)) + "%"
+		whereClauses = append(whereClauses, `(LOWER(user_id) LIKE ? ESCAPE '\' OR LOWER(user_name) LIKE ? ESCAPE '\' OR LOWER(display_name) LIKE ? ESCAPE '\')`)
 		args = append(args, likePat, likePat, likePat)
 	}
 
 	if tq != "" && !hasTextFTS {
-		likePat := "%" + strings.ToLower(tq) + "%"
-		whereClauses = append(whereClauses, "(LOWER(raw_text) LIKE ? OR LOWER(translated_text) LIKE ? OR LOWER(spoken_text) LIKE ? OR LOWER(item_name) LIKE ? OR LOWER(reward_title) LIKE ? OR LOWER(recipient) LIKE ?)")
+		likePat := "%" + escapeSQLLike(strings.ToLower(tq)) + "%"
+		whereClauses = append(whereClauses, `(LOWER(raw_text) LIKE ? ESCAPE '\' OR LOWER(translated_text) LIKE ? ESCAPE '\' OR LOWER(spoken_text) LIKE ? ESCAPE '\' OR LOWER(item_name) LIKE ? ESCAPE '\' OR LOWER(reward_title) LIKE ? ESCAPE '\' OR LOWER(recipient) LIKE ? ESCAPE '\')`)
 		args = append(args, likePat, likePat, likePat, likePat, likePat, likePat)
 	}
 
@@ -1652,6 +1682,13 @@ func buildWhereClause(filter QueryFilter) (string, []any) {
 		whereSQL = " WHERE " + strings.Join(whereClauses, " AND ")
 	}
 	return whereSQL, args
+}
+
+func escapeSQLLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
 }
 
 // ftsTrigramColumnExpr formats an FTS5 column-filter phrase query for the trigram tokenizer

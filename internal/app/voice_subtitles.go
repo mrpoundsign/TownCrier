@@ -1449,10 +1449,6 @@ func (s *Session) finalizeOrClearOrphanedPartial(uttID string) {
 	}
 }
 
-func (s *Session) processUtteranceSamples(samples []float32) {
-	s.processUtteranceSamplesWithID(samples, "")
-}
-
 func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string) {
 	cfg := s.Config()
 	if cfg == nil || !cfg.EffectiveVoiceDetectionEnabled() {

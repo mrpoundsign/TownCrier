@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path"
@@ -58,8 +59,26 @@ var (
 	// TTSModelsReleaseAPIURL is the GitHub Releases API endpoint for upstream sherpa-onnx TTS model assets.
 	TTSModelsReleaseAPIURL = "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/tts-models"
 
-	manifestMu sync.Mutex
+	manifestMu            sync.Mutex
+	ttsDownloadHTTPClient = newTTSDownloadHTTPClient()
 )
+
+func newTTSDownloadHTTPClient() *http.Client {
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := tr.Clone()
+		cloned.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		cloned.TLSHandshakeTimeout = 15 * time.Second
+		cloned.ResponseHeaderTimeout = 30 * time.Second
+		return &http.Client{Transport: cloned}
+	}
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+		},
+	}
+}
 
 // DefaultModelDir resolves the target directory for Kokoro model files.
 // It places models in the user's local cache/app data directory (%LOCALAPPDATA% on Windows,
@@ -407,7 +426,7 @@ func downloadAndExtractTarBz2(
 		return fmt.Errorf("create request for %s: %w", task.name, err)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ttsDownloadHTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("download %s archive: %w", task.name, err)
 	}
@@ -573,7 +592,7 @@ func fetchGitHubReleaseAssets(ctx context.Context) ([]githubReleaseAsset, error)
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ttsDownloadHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

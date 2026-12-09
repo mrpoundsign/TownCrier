@@ -2,10 +2,14 @@ package pluginhost
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,6 +82,36 @@ func TestKVStoreLifecycle(t *testing.T) {
 	require.Equal(t, []byte("99"), valOther)
 }
 
+func TestKVStoreFileBackedConcurrentSets(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "plugin_kv.db")
+	kv := NewKVStore(dbPath)
+	defer func() { _ = kv.Close() }()
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	errs := make(chan *pluginv1.APIError, 20)
+	for i := range 20 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			key := fmt.Sprintf("k-%d", idx)
+			if apiErr := kv.Set(ctx, "com.example.concurrent", key, []byte("val")); apiErr != nil {
+				errs <- apiErr
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for apiErr := range errs {
+		t.Fatalf("unexpected concurrent KV Set error: %+v", apiErr)
+	}
+
+	keys, apiErr := kv.List(ctx, "com.example.concurrent", "", 100)
+	require.Nil(t, apiErr)
+	require.Len(t, keys, 20)
+}
+
 func TestIsHostAllowedAndExecuteHTTP(t *testing.T) {
 	t.Parallel()
 	require.True(t, IsHostAllowed("https://api.twitch.tv/helix/users", []string{"api.twitch.tv"}))
@@ -107,6 +141,43 @@ func TestIsHostAllowedAndExecuteHTTP(t *testing.T) {
 	require.Equal(t, int32(200), resp.GetStatus())
 	require.Equal(t, []byte("pong"), resp.GetBody())
 	require.Equal(t, "ok", resp.GetHeaders()["X-Test"])
+
+	// Redirect to a disallowed host must be blocked without hitting the target server.
+	var disallowedHits atomic.Int32
+	disallowedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		disallowedHits.Add(1)
+		_, _ = w.Write([]byte("secret"))
+	}))
+	defer disallowedSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, disallowedSrv.URL+"/internal", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	redirURL, err := url.Parse(redirSrv.URL)
+	require.NoError(t, err)
+	disallowedURL, err := url.Parse(disallowedSrv.URL)
+	require.NoError(t, err)
+
+	redirResp, redirErr := ExecuteHTTP(context.Background(), redirSrv.Client(), []string{redirURL.Host}, true, &pluginv1.HTTPRequest{
+		Method: "GET",
+		Url:    redirSrv.URL + "/start",
+	})
+	require.NotNil(t, redirErr)
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, redirErr.GetCode())
+	require.Equal(t, int32(http.StatusForbidden), redirResp.GetStatus())
+	require.Equal(t, int32(0), disallowedHits.Load())
+
+	// Redirect to an explicitly allowed host succeeds.
+	okRedirResp, okRedirErr := ExecuteHTTP(context.Background(), redirSrv.Client(), []string{redirURL.Host, disallowedURL.Host}, true, &pluginv1.HTTPRequest{
+		Method: "GET",
+		Url:    redirSrv.URL + "/start",
+	})
+	require.Nil(t, okRedirErr)
+	require.Equal(t, int32(200), okRedirResp.GetStatus())
+	require.Equal(t, []byte("secret"), okRedirResp.GetBody())
+	require.Equal(t, int32(1), disallowedHits.Load())
 }
 
 func TestSettingsKeyringRouting(t *testing.T) {

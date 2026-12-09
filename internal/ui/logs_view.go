@@ -3658,10 +3658,6 @@ func (v *LogsView) newHoverPillContainer(pill fyne.CanvasObject, tooltip string,
 	return w
 }
 
-func (v *LogsView) buildLogRowWithRef(rowIdx int, e eventlog.Entry) (fyne.CanvasObject, *cachedLogRow) {
-	return v.buildLogRowWithRefAndStyle(rowIdx, e, v.effectiveLogStyle(), false)
-}
-
 func (v *LogsView) buildLogRowWithRefAndStyle(rowIdx int, e eventlog.Entry, st ws.ChatTTSOverlayStyle, grouped bool) (fyne.CanvasObject, *cachedLogRow) {
 	s := v.chatScaleFactor()
 	icS := chatIconScale(s)

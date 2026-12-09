@@ -248,12 +248,12 @@ func TestYouTubeModerationEndpoints(t *testing.T) {
 	}
 
 	// 4. Authenticated Broadcast Discovery (Unlisted stream detection)
-	vidID, chatID, err := conn.discoverAuthenticatedBroadcast(ctx)
+	streams, err := conn.discoverAuthenticatedBroadcasts(ctx)
 	if err != nil {
-		t.Fatalf("discoverAuthenticatedBroadcast failed: %v", err)
+		t.Fatalf("discoverAuthenticatedBroadcasts failed: %v", err)
 	}
-	if vidID != "unlisted-video-999" || chatID != "CG0KC3VubGlzdGVkLWNoYXQ" {
-		t.Errorf("unexpected broadcast discovery result: vid=%q chat=%q", vidID, chatID)
+	if len(streams) == 0 || streams[0].VideoID != "unlisted-video-999" || streams[0].LiveChatID != "CG0KC3VubGlzdGVkLWNoYXQ" {
+		t.Errorf("unexpected broadcast discovery result: %+v", streams)
 	}
 }
 

@@ -315,7 +315,7 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 	// Verify that a very long message wraps vertically and never expands the table's MinSize width
 	baseMinW := lv.listBox.MinSize().Width
 	longMsg := strings.Repeat("supercalifragilisticexpialidocious ", 30)
-	row, _ := lv.buildLogRowWithRef(0, eventlog.Entry{
+	row, _ := lv.buildLogRowWithRefAndStyle(0, eventlog.Entry{
 		CreatedAt:     time.Now(),
 		Platform:      "twitch",
 		Channel:       "testchannel",
@@ -326,7 +326,7 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 		PassedFilters: true,
 		Spoken:        true,
 		Outcome:       eventlog.OutcomeSpoken,
-	})
+	}, lv.effectiveLogStyle(), false)
 	if row.MinSize().Width > 900 {
 		t.Errorf("expected long message row MinSize().Width <= 900 (clamped), got %v", row.MinSize().Width)
 	}
@@ -346,7 +346,7 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 		t.Fatalf("unexpected emote tokens: %+v", tokens)
 	}
 
-	emoteRow, _ := lv.buildLogRowWithRef(1, eventlog.Entry{
+	emoteRow, _ := lv.buildLogRowWithRefAndStyle(1, eventlog.Entry{
 		CreatedAt:     time.Now(),
 		Platform:      "twitch",
 		Channel:       "testchannel",
@@ -358,7 +358,7 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 		PassedFilters: true,
 		Spoken:        true,
 		Outcome:       eventlog.OutcomeSpoken,
-	})
+	}, lv.effectiveLogStyle(), false)
 	if emoteRow.MinSize().Width > 900 {
 		t.Errorf("expected emote message row MinSize().Width <= 900, got %v", emoteRow.MinSize().Width)
 	}
@@ -540,7 +540,7 @@ func TestLogsViewStreamSessionAndTotalsSummary(t *testing.T) {
 		ItemName:   "Sub Gift",
 		UnitAmount: 1,
 	}
-	row, _ := lv.buildLogRowWithRef(0, rolesEntry)
+	row, _ := lv.buildLogRowWithRefAndStyle(0, rolesEntry, lv.effectiveLogStyle(), false)
 	if row == nil {
 		t.Fatal("expected non-nil row")
 	}
@@ -1795,7 +1795,7 @@ func TestLogsViewScaledRowWidgets(t *testing.T) {
 		Outcome:        eventlog.OutcomeQueued,
 	}
 
-	_, cached := lv.buildLogRowWithRef(0, entry)
+	_, cached := lv.buildLogRowWithRefAndStyle(0, entry, lv.effectiveLogStyle(), false)
 	if cached == nil || cached.rowCols == nil || len(cached.rowCols.Objects) < 5 {
 		t.Fatal("expected 5 columns in cached row")
 	}

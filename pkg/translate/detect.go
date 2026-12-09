@@ -540,16 +540,6 @@ type DetectOptions struct {
 	IgnorePhrases []string
 }
 
-// DetectSentenceLang detects the ISO-639-1 language of an individual sentence within a message.
-// Short 1-word continuations (like "Hoy!") that are not universal chat slang or target-language words
-// inherit fallbackSourceLang when present.
-func DetectSentenceLang(sentence, targetLang, fallbackSourceLang string) string {
-	return DetectSentenceLangWithOptions(sentence, fallbackSourceLang, DetectOptions{
-		TargetLang:    targetLang,
-		MinConfidence: DefaultMinConfidence,
-	})
-}
-
 // DetectSentenceLangWithOptions detects the ISO-639-1 language of an individual sentence
 // while respecting custom ignore-translation phrases.
 func DetectSentenceLangWithOptions(sentence, fallbackSourceLang string, opts DetectOptions) string {

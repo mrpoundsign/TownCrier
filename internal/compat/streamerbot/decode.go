@@ -425,11 +425,6 @@ func EncodeSBE1(pkg *ExportPackage) (string, error) {
 	return encodeWithMagic(pkg, sbe1Magic)
 }
 
-// EncodeSBAE serializes pkg as a Streamer.bot 1.0.x Base64-encoded SBAE+Gzip export string (`U0JBR...`).
-func EncodeSBAE(pkg *ExportPackage) (string, error) {
-	return encodeWithMagic(pkg, sbaeMagic)
-}
-
 // EncodeNS4E serializes pkg as a legacy Base64-encoded NS4E+Gzip export string (`TlM0...`).
 func EncodeNS4E(pkg *ExportPackage) (string, error) {
 	return encodeWithMagic(pkg, ns4eMagic)

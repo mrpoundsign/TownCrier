@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"math"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1959,11 +1961,51 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 	st.recordStep("platform_action", "Platform Action", detail, StepStatusOK, time.Since(stepStart))
 }
 
+func validateBotHTTPURL(templateURL, resolvedURL string) error {
+	if strings.ContainsAny(resolvedURL, "\r\n\x00") {
+		return errors.New("URL contains invalid control characters")
+	}
+	parsed, err := url.Parse(resolvedURL)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
+		return errors.New("URL must use http:// or https:// with a valid host")
+	}
+
+	tpl := strings.TrimSpace(templateURL)
+	if schemeEnd := strings.Index(tpl, "://"); schemeEnd > 0 {
+		afterScheme := tpl[schemeEnd+3:]
+		delimIdx := strings.IndexAny(afterScheme, "/?#")
+		if delimIdx < 0 {
+			delimIdx = len(afterScheme)
+		}
+		authorityEnd := schemeEnd + 3 + delimIdx
+		tplAuthority := tpl[schemeEnd+3 : authorityEnd]
+		if parsed.User != nil && !strings.Contains(tplAuthority, "@") {
+			return errors.New("interpolated URL injected unexpected userinfo authority")
+		}
+		if firstVar := strings.IndexByte(tpl, '%'); firstVar < 0 || firstVar >= authorityEnd {
+			if staticParsed, staticErr := url.Parse(tpl[:authorityEnd]); staticErr == nil && staticParsed.Host != "" {
+				if !strings.EqualFold(parsed.Scheme, staticParsed.Scheme) || !strings.EqualFold(parsed.Host, staticParsed.Host) {
+					return fmt.Errorf("interpolated URL changed scheme or host from %q to %q", staticParsed.Host, parsed.Host)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDef, st *execState) {
 	stepStart := time.Now()
 	rawURL := strings.TrimSpace(e.interpolate(sa.URL, st))
 	if !strings.HasPrefix(strings.ToLower(rawURL), "http://") && !strings.HasPrefix(strings.ToLower(rawURL), "https://") {
 		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("Skipped: invalid or empty URL %q", rawURL), StepStatusWarning, time.Since(stepStart))
+		return
+	}
+	if err := validateBotHTTPURL(sa.URL, rawURL); err != nil {
+		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("Blocked: %v", err), StepStatusWarning, time.Since(stepStart))
 		return
 	}
 	method := strings.ToUpper(strings.TrimSpace(sa.Method))
@@ -2472,17 +2514,79 @@ func (e *Engine) resolveSendChatTargets(sa config.BotSubActionDef, st *execState
 
 const maxBotFileReadBytes = 2 << 20 // 2 MiB guard for bot File I/O reads
 
+func isWithinBaseDir(baseDir, target string) bool {
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(target)
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil || rel == "." || rel == ".." {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func resolveBotFilePath(templatePath, baseDir string, interpolate func(string) string) (string, error) {
+	tpl := strings.TrimSpace(templatePath)
+	if tpl == "" {
+		return "", errors.New("empty file path")
+	}
+	if strings.ContainsRune(tpl, '\x00') {
+		return "", errors.New("file path contains null byte")
+	}
+	isTemplateAbs := filepath.IsAbs(tpl)
+
+	resolved := strings.TrimSpace(interpolate(tpl))
+	if resolved == "" {
+		return "", errors.New("empty file path")
+	}
+	if strings.ContainsRune(resolved, '\x00') {
+		return "", errors.New("file path contains null byte")
+	}
+
+	if !isTemplateAbs {
+		if filepath.IsAbs(resolved) {
+			return "", fmt.Errorf("relative file path %q resolved to absolute path %q", tpl, resolved)
+		}
+		if cleanBase := strings.TrimSpace(baseDir); cleanBase != "" {
+			joined := filepath.Clean(filepath.Join(cleanBase, resolved))
+			if !isWithinBaseDir(cleanBase, joined) {
+				return "", fmt.Errorf("file path %q escapes bot data directory", resolved)
+			}
+			return joined, nil
+		}
+		clean := filepath.Clean(resolved)
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("file path %q escapes working directory", resolved)
+		}
+		return clean, nil
+	}
+
+	clean := filepath.Clean(resolved)
+	if prefix, _, ok := strings.Cut(tpl, "%"); ok {
+		var staticBase string
+		if strings.HasSuffix(prefix, "/") || strings.HasSuffix(prefix, "\\") {
+			staticBase = filepath.Clean(prefix)
+		} else {
+			staticBase = filepath.Dir(prefix)
+		}
+		if !isWithinBaseDir(staticBase, clean) {
+			return "", fmt.Errorf("file path %q escapes base directory %q", clean, staticBase)
+		}
+	}
+	return clean, nil
+}
+
 func (e *Engine) execFileIOSubAction(sa config.BotSubActionDef, st *execState) {
 	stepStart := time.Now()
-	path := strings.TrimSpace(e.interpolate(sa.FilePath, st))
-	if path == "" {
+	if strings.TrimSpace(sa.FilePath) == "" {
 		st.recordStep("file_io", "File I/O", "Skipped: empty file path", StepStatusWarning, time.Since(stepStart))
 		return
 	}
-	if !filepath.IsAbs(path) {
-		if baseDir := strings.TrimSpace(e.bridge.BotDataDir); baseDir != "" {
-			path = filepath.Join(baseDir, path)
-		}
+	path, pathErr := resolveBotFilePath(sa.FilePath, e.bridge.BotDataDir, func(raw string) string {
+		return e.interpolate(raw, st)
+	})
+	if pathErr != nil {
+		st.recordStep("file_io", "File I/O", fmt.Sprintf("Blocked: %v", pathErr), StepStatusError, time.Since(stepStart))
+		return
 	}
 	op := strings.ToLower(strings.TrimSpace(sa.Operation))
 	if op == "" {
@@ -3218,6 +3322,20 @@ func (e *Engine) execInputDialogSubAction(ctx context.Context, sa config.BotSubA
 	st.recordStep("input_dialog", "Input Dialog", fmt.Sprintf("%s -> %%%s%% = %q (headless default)", title, saveVar, truncateTraceDetail(defVal, 120)), StepStatusOK, time.Since(stepStart))
 }
 
+var botVarPlaceholderRe = regexp.MustCompile(`%[^%\s]+%`)
+
+func splitAndInterpolateProgramArgs(rawArgs string, interpolate func(string) string) []string {
+	rawTokens := splitShellArgs(rawArgs)
+	if len(rawTokens) == 0 {
+		return nil
+	}
+	args := make([]string, 0, len(rawTokens))
+	for _, tok := range rawTokens {
+		args = append(args, interpolate(tok))
+	}
+	return args
+}
+
 func (e *Engine) execRunProgramSubAction(ctx context.Context, cfg config.BotAutomationConfig, sa config.BotSubActionDef, st *execState) {
 	stepStart := time.Now()
 	if st.args == nil {
@@ -3231,14 +3349,19 @@ func (e *Engine) execRunProgramSubAction(ctx context.Context, cfg config.BotAuto
 		st.recordStep("run_program", "Run Program", msg, StepStatusWarning, time.Since(stepStart))
 		return
 	}
-	prog := strings.TrimSpace(e.interpolate(sa.FilePath, st))
+	prog := strings.TrimSpace(sa.FilePath)
 	if prog == "" {
 		st.recordStep("run_program", "Run Program", "Skipped: program path is empty", StepStatusWarning, time.Since(stepStart))
 		return
 	}
-	argStr := e.interpolate(sa.ProgramArgs, st)
-	args := splitShellArgs(argStr)
-	workDir := strings.TrimSpace(e.interpolate(sa.WorkingDir, st))
+	if botVarPlaceholderRe.MatchString(prog) {
+		st.recordStep("run_program", "Run Program", "Blocked: Run Program executable path cannot contain variable placeholders", StepStatusWarning, time.Since(stepStart))
+		return
+	}
+	args := splitAndInterpolateProgramArgs(sa.ProgramArgs, func(raw string) string {
+		return e.interpolate(raw, st)
+	})
+	workDir := strings.TrimSpace(sa.WorkingDir)
 
 	if sa.WaitForExit {
 		runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)

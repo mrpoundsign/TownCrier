@@ -75,9 +75,9 @@ func TestSelectKokoroModelAndProvider(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			gotFP32, gotProv := selectKokoroModelAndProvider(tc.useGPU, tc.gpuProv, tc.hasFP32, tc.hasINT8)
+			gotFP32, gotProv := selectKokoroModelAndProviderForMode(NormalizeComputeMode("", tc.useGPU), tc.gpuProv, tc.hasFP32, tc.hasINT8)
 			if gotFP32 != tc.wantFP32 || gotProv != tc.wantProv {
-				t.Fatalf("selectKokoroModelAndProvider(%v, %q, %v, %v) = (%v, %q), want (%v, %q)",
+				t.Fatalf("selectKokoroModelAndProviderForMode(NormalizeComputeMode(\"\", %v), %q, %v, %v) = (%v, %q), want (%v, %q)",
 					tc.useGPU, tc.gpuProv, tc.hasFP32, tc.hasINT8, gotFP32, gotProv, tc.wantFP32, tc.wantProv)
 			}
 		})

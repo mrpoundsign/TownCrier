@@ -1666,10 +1666,6 @@ const (
 	rowMinHeight        float32 = 30
 )
 
-func computeLogTableColumns(totalWidth, scale float32) logTableColumns {
-	return computeLogTableColumnsWithOpts(totalWidth, scale, logTableColumnOpts{serviceMode: "icon"})
-}
-
 func computeLogTableColumnsWithOpts(totalWidth, scale float32, opts logTableColumnOpts) logTableColumns {
 	if scale <= 0 {
 		scale = 1.0

@@ -1525,6 +1525,80 @@ func TestSQLiteAvatarURLAndUserColorRoundTripAndMigration(t *testing.T) {
 	}
 }
 
+func TestSQLiteShortLikeEscapingAndIdentifierValidation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	backend, err := NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend(:memory:) failed: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	entries := []*Entry{
+		{
+			ID:          "like-1",
+			CreatedAt:   base,
+			Platform:    "twitch",
+			Channel:     "chan",
+			Kind:        "message",
+			UserID:      "u1",
+			UserName:    "user_a",
+			DisplayName: "User A",
+			RawText:     "100% legit",
+			Outcome:     OutcomeQueued,
+		},
+		{
+			ID:          "like-2",
+			CreatedAt:   base.Add(time.Second),
+			Platform:    "twitch",
+			Channel:     "chan",
+			Kind:        "message",
+			UserID:      "u2",
+			UserName:    "plainname",
+			DisplayName: "Plain Name",
+			RawText:     "hello world",
+			Outcome:     OutcomeQueued,
+		},
+	}
+	for _, e := range entries {
+		if err := backend.Append(ctx, e); err != nil {
+			t.Fatalf("Append(%s) failed: %v", e.ID, err)
+		}
+	}
+
+	// Short (<3 rune) TextQuery "%" must match only literal "%" rows, not wildcard-match all rows.
+	resPct, err := backend.Query(ctx, QueryFilter{TextQuery: "%", Limit: 10})
+	if err != nil {
+		t.Fatalf("Query TextQuery=%% failed: %v", err)
+	}
+	if len(resPct.Entries) != 1 || resPct.Entries[0].ID != "like-1" {
+		t.Fatalf("expected only like-1 for literal '%%', got %+v", resPct.Entries)
+	}
+
+	// Short (<3 rune) UserQuery "_" must match only literal "_" rows, not single-char wildcard.
+	resUnder, err := backend.Query(ctx, QueryFilter{UserQuery: "_", Limit: 10})
+	if err != nil {
+		t.Fatalf("Query UserQuery=_ failed: %v", err)
+	}
+	if len(resUnder.Entries) != 1 || resUnder.Entries[0].ID != "like-1" {
+		t.Fatalf("expected only like-1 for literal '_', got %+v", resUnder.Entries)
+	}
+
+	// validateSQLIdentifier rejects unsafe identifiers and accepts valid ones.
+	for _, valid := range []string{"event_logs", "stream_sessions", "a", "_col1"} {
+		if err := validateSQLIdentifier(valid); err != nil {
+			t.Errorf("validateSQLIdentifier(%q) unexpected error: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"", "1bad", "bad;DROP TABLE event_logs", "bad name", "Upper", "col-name"} {
+		if err := validateSQLIdentifier(invalid); err == nil {
+			t.Errorf("validateSQLIdentifier(%q) expected error, got nil", invalid)
+		}
+	}
+}
+
+
 
 
 

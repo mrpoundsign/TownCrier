@@ -292,11 +292,11 @@ func TestFollowAgeBroadcasterInfoLookupAndCSharpUserArgs(t *testing.T) {
 	require.Equal(t, "Go,CSharp", resTarget.FinalArgs["tagsDelimited"])
 
 	// Verify calendar duration formatting.
-	longStr, shortStr := formatFollowAgeDuration(time.Date(2024, 1, 10, 12, 0, 0, 0, time.UTC), time.Date(2026, 4, 24, 12, 0, 0, 0, time.UTC))
+	longStr, shortStr, _, _, _, _, _, _ := formatFollowAgeComponents(time.Date(2024, 1, 10, 12, 0, 0, 0, time.UTC), time.Date(2026, 4, 24, 12, 0, 0, 0, time.UTC))
 	require.Equal(t, "2 years, 3 months, 14 days", longStr)
 	require.Equal(t, "2y 3mo 14d", shortStr)
 
-	longSubDay, shortSubDay := formatFollowAgeDuration(time.Date(2026, 4, 24, 9, 15, 0, 0, time.UTC), time.Date(2026, 4, 24, 12, 20, 0, 0, time.UTC))
+	longSubDay, shortSubDay, _, _, _, _, _, _ := formatFollowAgeComponents(time.Date(2026, 4, 24, 9, 15, 0, 0, time.UTC), time.Date(2026, 4, 24, 12, 20, 0, 0, time.UTC))
 	require.Equal(t, "3 hours, 5 minutes", longSubDay)
 	require.Equal(t, "3h 5m", shortSubDay)
 }

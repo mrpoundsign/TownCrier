@@ -230,11 +230,6 @@ func mapCSharpEventType(platform string, st *execState) string {
 	return "Custom"
 }
 
-func formatFollowAgeDuration(from, now time.Time) (longStr, shortStr string) {
-	longStr, shortStr, _, _, _, _, _, _ = formatFollowAgeComponents(from, now)
-	return longStr, shortStr
-}
-
 func formatFollowAgeComponents(from, now time.Time) (longStr, shortStr string, years, months, days, hours, mins, secs int) {
 	f := from.UTC()
 	n := now.UTC()

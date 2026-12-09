@@ -58,11 +58,6 @@ func CanonicalBlendFamily(family string) string {
 	}
 }
 
-// IsBlendFamilySupported reports whether the model family supports custom voice style blending.
-func IsBlendFamilySupported(family string) bool {
-	return CanonicalBlendFamily(family) != ""
-}
-
 // BlendPrefixForFamily returns the canonical voice ID prefix for a blend-capable model family.
 func BlendPrefixForFamily(family string) string {
 	if CanonicalBlendFamily(family) == ModelSupertonic {

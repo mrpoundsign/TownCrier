@@ -41,6 +41,28 @@ type BackupArchive struct {
 	HasLogFile    bool
 }
 
+const (
+	maxBackupConfigBytes int64 = 16 << 20  // 16 MiB cap for backup JSON/manifest entries
+	maxBackupDBBytes     int64 = 512 << 20 // 512 MiB cap for backup SQLite database entries
+)
+
+func readBoundedZipEntry(zf *zip.File, maxBytes int64) ([]byte, error) {
+	rc, err := zf.Open()
+	if err != nil {
+		return nil, fmt.Errorf("read zip entry %q: %w", zf.Name, err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	entryBytes, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read zip entry %q: %w", zf.Name, err)
+	}
+	if int64(len(entryBytes)) > maxBytes {
+		return nil, fmt.Errorf("zip entry %q exceeds maximum allowed size (%d bytes)", zf.Name, maxBytes)
+	}
+	return entryBytes, nil
+}
+
 // ParseBackupArchiveBytes parses either a .zip backup archive or a standalone .json backup file.
 func ParseBackupArchiveBytes(data []byte) (*BackupArchive, error) {
 	if len(data) == 0 {
@@ -57,28 +79,30 @@ func ParseBackupArchiveBytes(data []byte) (*BackupArchive, error) {
 		arch := &BackupArchive{}
 		for _, zf := range zr.File {
 			base := strings.ToLower(filepath.Base(zf.Name))
-			rc, openErr := zf.Open()
-			if openErr != nil {
-				return nil, fmt.Errorf("read zip entry %q: %w", zf.Name, openErr)
-			}
-			entryBytes, readErr := io.ReadAll(rc)
-			_ = rc.Close()
-			if readErr != nil {
-				return nil, fmt.Errorf("read zip entry %q: %w", zf.Name, readErr)
-			}
-
 			switch base {
 			case "config-backup.json", "config.json":
+				entryBytes, readErr := readBoundedZipEntry(zf, maxBackupConfigBytes)
+				if readErr != nil {
+					return nil, readErr
+				}
 				bundle, parseErr := config.ParseBackup(entryBytes)
 				if parseErr != nil {
 					return nil, fmt.Errorf("parse %s in backup zip: %w", zf.Name, parseErr)
 				}
 				arch.Bundle = bundle
 			case "events.db":
+				entryBytes, readErr := readBoundedZipEntry(zf, maxBackupDBBytes)
+				if readErr != nil {
+					return nil, readErr
+				}
 				if len(entryBytes) > 0 {
 					arch.DatabaseBytes = entryBytes
 				}
 			case "support-manifest.json", "manifest.json":
+				entryBytes, readErr := readBoundedZipEntry(zf, maxBackupConfigBytes)
+				if readErr != nil {
+					return nil, readErr
+				}
 				var m SupportManifest
 				if json.Unmarshal(entryBytes, &m) == nil {
 					arch.Manifest = &m
@@ -144,18 +168,6 @@ type BackupImportDialog struct {
 	CancelBtn                 *widget.Button
 	Content                   fyne.CanvasObject
 	modal                     dialog.Dialog
-}
-
-// NewBackupImportDialog constructs a BackupImportDialog for a config.BackupBundle.
-func NewBackupImportDialog(
-	win fyne.Window,
-	session *app.Session,
-	bundle *config.BackupBundle,
-	sourcePath string,
-	onApply func(newCfg *config.Config, modelsChanged bool),
-	onStatus func(string),
-) *BackupImportDialog {
-	return NewBackupArchiveImportDialog(win, session, &BackupArchive{Bundle: bundle}, sourcePath, onApply, onStatus)
 }
 
 // NewBackupArchiveImportDialog constructs a BackupImportDialog for a parsed BackupArchive (.zip or .json).
