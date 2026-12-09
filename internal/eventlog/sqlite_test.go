@@ -445,6 +445,143 @@ func TestSQLiteKindFilter(t *testing.T) {
 	}
 }
 
+func TestSQLiteSTTFilteringAndSummaryParity(t *testing.T) {
+	ctx := context.Background()
+	sqlBackend, err := NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend failed: %v", err)
+	}
+	defer func() { _ = sqlBackend.Close() }()
+
+	now := time.Now().UTC()
+	entries := []Entry{
+		{
+			ID:            "msg-twitch",
+			CreatedAt:     now.Add(1 * time.Second),
+			Platform:      "twitch",
+			Channel:       "streamer",
+			Kind:          "message",
+			UserID:        "u1",
+			UserName:      "alice",
+			DisplayName:   "Alice",
+			RawText:       "hello stream",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       OutcomeSpoken,
+		},
+		{
+			ID:            "msg-youtube",
+			CreatedAt:     now.Add(2 * time.Second),
+			Platform:      "youtube",
+			Channel:       "streamer",
+			Kind:          "message",
+			UserID:        "u2",
+			UserName:      "bob",
+			DisplayName:   "Bob",
+			RawText:       "hey from yt",
+			PassedFilters: false,
+			Spoken:        false,
+			Outcome:       OutcomeDroppedReadRules,
+		},
+		{
+			ID:            "sub-twitch",
+			CreatedAt:     now.Add(3 * time.Second),
+			Platform:      "twitch",
+			Channel:       "streamer",
+			Kind:          "sub",
+			IsPaidOrEvent: true,
+			UserID:        "u3",
+			UserName:      "carol",
+			DisplayName:   "Carol",
+			RawText:       "subscribed",
+			PassedFilters: true,
+			Spoken:        true,
+			Outcome:       OutcomeSpoken,
+		},
+		{
+			ID:            "stt-1",
+			CreatedAt:     now.Add(4 * time.Second),
+			Platform:      "stt",
+			Kind:          "stt",
+			IsPaidOrEvent: false,
+			RawText:       "testing voice subtitles",
+			SourceLang:    "en",
+			PassedFilters: false,
+			Spoken:        false,
+			Outcome:       OutcomeSTT,
+			OutcomeDetail: "en • 120ms",
+		},
+	}
+	for i := range entries {
+		if err := sqlBackend.Append(ctx, &entries[i]); err != nil {
+			t.Fatalf("Append(%s): %v", entries[i].ID, err)
+		}
+	}
+
+	assertParity := func(name string, f QueryFilter, wantIDs ...string) {
+		t.Helper()
+		res, err := sqlBackend.Query(ctx, f)
+		if err != nil {
+			t.Fatalf("%s: SQLite Query failed: %v", name, err)
+		}
+		gotSQL := make([]string, len(res.Entries))
+		for i, e := range res.Entries {
+			gotSQL[i] = e.ID
+		}
+		var gotMem []string
+		for _, entry := range slices.Backward(entries) {
+			if EntryMatchesFilter(entry, f) {
+				gotMem = append(gotMem, entry.ID)
+			}
+		}
+		if len(gotSQL) != len(wantIDs) {
+			t.Fatalf("%s: SQL got %v, want %v", name, gotSQL, wantIDs)
+		}
+		for i := range wantIDs {
+			if gotSQL[i] != wantIDs[i] {
+				t.Fatalf("%s: SQL got %v, want %v", name, gotSQL, wantIDs)
+			}
+		}
+		if len(gotMem) != len(gotSQL) {
+			t.Fatalf("%s: parity mismatch SQL=%v vs Mem=%v", name, gotSQL, gotMem)
+		}
+		for i := range gotSQL {
+			if gotMem[i] != gotSQL[i] {
+				t.Fatalf("%s: parity mismatch at %d SQL=%v vs Mem=%v", name, i, gotSQL, gotMem)
+			}
+		}
+	}
+
+	assertParity("default excludes stt", QueryFilter{}, "sub-twitch", "msg-youtube", "msg-twitch")
+	assertParity("show_stt all types", QueryFilter{ShowSTT: true}, "stt-1", "sub-twitch", "msg-youtube", "msg-twitch")
+	assertParity("show_stt chat only", QueryFilter{ShowSTT: true, KindFilter: "chat"}, "stt-1", "msg-youtube", "msg-twitch")
+	assertParity("show_stt with twitch platform", QueryFilter{ShowSTT: true, Platform: "twitch"}, "stt-1", "sub-twitch", "msg-twitch")
+	assertParity("show_stt=false with twitch platform", QueryFilter{ShowSTT: false, Platform: "twitch"}, "sub-twitch", "msg-twitch")
+	assertParity("kind=stt ignores show_stt=false and platform", QueryFilter{ShowSTT: false, Platform: "twitch", KindFilter: "stt"}, "stt-1")
+	assertParity("alerts excludes stt even with show_stt", QueryFilter{ShowSTT: true, KindFilter: "alerts"}, "sub-twitch")
+	assertParity("filtered_out excludes stt even with show_stt", QueryFilter{ShowSTT: true, OutcomeMode: FilterOutcomeFilteredOut}, "msg-youtube")
+	assertParity("spoken_only excludes stt even with show_stt", QueryFilter{ShowSTT: true, OutcomeMode: FilterOutcomeSpokenOnly}, "sub-twitch", "msg-twitch")
+	assertParity("passed_filters excludes stt even with show_stt", QueryFilter{ShowSTT: true, OutcomeMode: FilterOutcomePassedFilters}, "sub-twitch", "msg-twitch")
+	assertParity("dropped_queue excludes stt even with show_stt", QueryFilter{ShowSTT: true, OutcomeMode: FilterOutcomeDroppedQueue})
+	assertParity("moderation excludes stt even with show_stt", QueryFilter{ShowSTT: true, OutcomeMode: FilterOutcomeModeration})
+	assertParity("text search matches stt when show_stt=true", QueryFilter{ShowSTT: true, TextQuery: "subtitles"}, "stt-1")
+
+	sum, err := sqlBackend.Summarize(ctx, QueryFilter{ShowSTT: true})
+	if err != nil {
+		t.Fatalf("Summarize failed: %v", err)
+	}
+	if sum.TotalSubs != 1 {
+		t.Fatalf("expected TotalSubs=1, got %+v", sum)
+	}
+	sumSTT, err := sqlBackend.Summarize(ctx, QueryFilter{KindFilter: "stt"})
+	if err != nil {
+		t.Fatalf("Summarize(stt) failed: %v", err)
+	}
+	if sumSTT.TotalSubs != 0 {
+		t.Fatalf("expected empty summary for kind=stt, got %+v", sumSTT)
+	}
+}
+
 func TestPreMigrationBackupAndRotation(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -1524,8 +1661,3 @@ func TestSQLiteAvatarURLAndUserColorRoundTripAndMigration(t *testing.T) {
 		t.Fatalf("unexpected AvatarURL/UserColor: %+v", gotNew)
 	}
 }
-
-
-
-
-

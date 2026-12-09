@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -16,10 +17,12 @@ import (
 	"golang.org/x/net/websocket"
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
+	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
+	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
 
 type mockSTTEngine struct {
@@ -1118,5 +1121,183 @@ func TestSessionCloseUnblocksInFlightSTTTranscribe(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Session.Close() hung instead of closing STT engine before waiting on sttWg")
+	}
+}
+
+type mockSTTTranscriptWithLatency struct {
+	text    string
+	lang    string
+	latency time.Duration
+}
+
+func (m *mockSTTTranscriptWithLatency) Transcribe(samples []float32, _ int, _ []string) (stt.Transcript, error) {
+	if len(samples) == 0 {
+		return stt.Transcript{}, nil
+	}
+	return stt.Transcript{
+		Text:         m.text,
+		RawText:      m.text,
+		DetectedLang: m.lang,
+		Latency:      m.latency,
+	}, nil
+}
+
+func (m *mockSTTTranscriptWithLatency) ModelFamily() string            { return stt.ModelWhisperTurbo }
+func (m *mockSTTTranscriptWithLatency) Provider() string               { return "cpu" }
+func (m *mockSTTTranscriptWithLatency) SetIdleTimeout(_ time.Duration) {}
+func (m *mockSTTTranscriptWithLatency) Close() error                   { return nil }
+
+func TestSTTEventLoggingAndOverlayFiltering(t *testing.T) {
+	ctx := context.Background()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"translatedText": "translated [ja]: clip that right now",
+		})
+	}))
+	defer ts.Close()
+
+	sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend failed: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+
+	cfg := config.DefaultConfig()
+	cfg.Logging.Enabled = true
+	cfg.Translation.Enabled = true
+	cfg.Translation.Provider = config.TranslationProviderLibreTranslate
+	cfg.Translation.EndpointURL = ts.URL
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.VoiceSubtitles.SpokenLanguages = []string{"en"}
+	cfg.VoiceSubtitles.TargetLanguages = []string{"en", "ja"}
+	cfg.SetVoiceDetectionEnabled(true)
+	cfg.Bot.Enabled = true
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{
+			ID:        "vc-1",
+			Name:      "Clip That",
+			Enabled:   true,
+			Phrase:    "clip that",
+			MatchMode: "contains",
+			ActionID:  "act-1",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-1", Name: "Clip Action", Enabled: true},
+	}
+	cfg.Logging.LiveLogs = []config.LiveLogPreset{
+		{
+			ID:          "preset-no-stt",
+			Name:        "No STT",
+			SessionMode: "all",
+			ShowSTT:     false,
+		},
+		{
+			ID:          "preset-with-stt",
+			Name:        "With STT",
+			SessionMode: "all",
+			ShowSTT:     true,
+		},
+	}
+
+	eng := &mockSTTTranscriptWithLatency{
+		text:    "clip that right now",
+		lang:    "en",
+		latency: 85 * time.Millisecond,
+	}
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	sess.SetEventLogger(logMgr)
+	sess.SetSTTModelDir(t.TempDir())
+	sess.SetSTTFactories(
+		func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+		func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
+	)
+	trSvc := translate.NewService()
+	trSvc.SetHTTPClient(ts.Client())
+	sess.SetTranslator(trSvc)
+
+	if err := sess.Start(); err != nil {
+		t.Fatalf("Session.Start() failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	sess.mu.Lock()
+	sess.activeSessionID = 42
+	sess.mu.Unlock()
+
+	// 1. Utterance logged with translation, decode latency, session ID, and fired command detail
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+
+	resDefault, err := logMgr.Query(ctx, eventlog.QueryFilter{})
+	if err != nil {
+		t.Fatalf("Query default failed: %v", err)
+	}
+	if resDefault.TotalCount != 0 {
+		t.Fatalf("expected default query (ShowSTT=false) to hide STT entries, got %d", resDefault.TotalCount)
+	}
+
+	resSTT, err := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+	if err != nil {
+		t.Fatalf("Query ShowSTT=true failed: %v", err)
+	}
+	if resSTT.TotalCount != 1 {
+		t.Fatalf("expected 1 STT entry, got %d", resSTT.TotalCount)
+	}
+	got := resSTT.Entries[0]
+	if got.Kind != "stt" || got.Platform != "stt" || got.Outcome != eventlog.OutcomeSTT {
+		t.Errorf("unexpected STT entry identity: %+v", got)
+	}
+	if got.UserID != "" || got.UserName != "" || got.DisplayName != "" || len(got.Roles) != 0 {
+		t.Errorf("expected STT entry user fields to be empty, got userID=%q userName=%q displayName=%q roles=%v", got.UserID, got.UserName, got.DisplayName, got.Roles)
+	}
+	if got.SessionID != 42 {
+		t.Errorf("expected SessionID=42, got %d", got.SessionID)
+	}
+	if got.RawText != "clip that right now" {
+		t.Errorf("unexpected RawText %q", got.RawText)
+	}
+	if !strings.Contains(got.TranslatedText, "translated [ja]") {
+		t.Errorf("expected TranslatedText to contain Japanese translation, got %q", got.TranslatedText)
+	}
+	if got.SourceLang != "en" {
+		t.Errorf("expected SourceLang=en, got %q", got.SourceLang)
+	}
+	if !strings.Contains(got.OutcomeDetail, "85ms") || !strings.Contains(got.OutcomeDetail, "Fired: Clip That") {
+		t.Errorf("expected OutcomeDetail to include latency and fired command, got %q", got.OutcomeDetail)
+	}
+
+	// 2. QueryOverlayChat respects preset.ShowSTT
+	snapHidden, err := sess.QueryOverlayChat(ctx, "preset-no-stt", 20)
+	if err != nil {
+		t.Fatalf("QueryOverlayChat(no-stt) failed: %v", err)
+	}
+	if len(snapHidden.Entries) != 0 {
+		t.Errorf("expected 0 entries in preset-no-stt overlay snapshot, got %d", len(snapHidden.Entries))
+	}
+	snapVisible, err := sess.QueryOverlayChat(ctx, "preset-with-stt", 20)
+	if err != nil {
+		t.Fatalf("QueryOverlayChat(with-stt) failed: %v", err)
+	}
+	if len(snapVisible.Entries) != 1 || snapVisible.Entries[0].Kind != "stt" {
+		t.Errorf("expected 1 STT entry in preset-with-stt overlay snapshot, got %+v", snapVisible.Entries)
+	}
+
+	// 3. Disabling LogSTT suppresses further STT logging even while Logging.Enabled stays true
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.SetLogSTT(false)
+	}); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+	eng.text = "should not be logged"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+
+	resAfterDisable, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil {
+		t.Fatalf("Query after LogSTT=false failed: %v", err)
+	}
+	if resAfterDisable.TotalCount != 1 {
+		t.Fatalf("expected still 1 STT entry after disabling LogSTT, got %d", resAfterDisable.TotalCount)
 	}
 }

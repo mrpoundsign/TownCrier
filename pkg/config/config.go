@@ -1144,6 +1144,7 @@ func (c *Config) ResolveLiveLogPreset(presetID string) LiveLogPreset {
 
 type LoggingConfig struct {
 	Enabled                    bool            `json:"enabled"`
+	LogSTT                     *bool           `json:"log_stt,omitempty"` // nil/true = record finalized STT utterances to event log
 	Backend                    string          `json:"backend"`
 	DBPath                     string          `json:"db_path,omitempty"`
 	ChatRetentionDays          int             `json:"chat_retention_days"`
@@ -1158,6 +1159,23 @@ type LoggingConfig struct {
 	UseChatOverlayStyle        *bool           `json:"use_chat_overlay_style,omitempty"` // nil/true = sync with Live Chat overlay style
 	LogStyleJSON               string          `json:"log_style_json,omitempty"`         // Independent desktop log style JSON when UseChatOverlayStyle == false
 	LiveLogs                   []LiveLogPreset `json:"live_logs,omitempty"`
+}
+
+// EffectiveLogSTT reports whether finalized STT transcripts are recorded to the event log (defaults to true).
+func (l LoggingConfig) EffectiveLogSTT() bool {
+	if l.LogSTT == nil {
+		return true
+	}
+	return *l.LogSTT
+}
+
+// SetLogSTT explicitly sets whether finalized STT transcripts are recorded to the event log.
+func (l *LoggingConfig) SetLogSTT(enabled bool) {
+	if l == nil {
+		return
+	}
+	v := enabled
+	l.LogSTT = &v
 }
 
 // EffectiveUseChatOverlayStyle reports whether desktop logs mirror the Live Chat overlay style (defaults to true).
@@ -1185,6 +1203,7 @@ type LiveLogPreset struct {
 	HideBots        bool   `json:"hide_bots"`
 	ShowSummary     bool   `json:"show_summary"`
 	ShowChatInput   bool   `json:"show_chat_input,omitempty"`
+	ShowSTT         bool   `json:"show_stt,omitempty"`
 	Platform        string `json:"platform,omitempty"`
 	EventType       string `json:"event_type,omitempty"`
 	Outcome         string `json:"outcome,omitempty"`

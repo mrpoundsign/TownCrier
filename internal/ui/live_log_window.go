@@ -160,6 +160,9 @@ func (v *LogsView) refreshLiveLogCards() {
 		if p.ShowChatInput {
 			pills = append(pills, NewBadgePill("Send Chat", badgeSky))
 		}
+		if p.ShowSTT {
+			pills = append(pills, NewBadgePill("STT", badgeSky))
+		}
 		if p.ChatScale > 0 {
 			pills = append(pills, NewBadgePill(fmt.Sprintf("%d%% Scale", NormalizeChatScale(p.ChatScale)), badgeSlate))
 		} else {
@@ -449,6 +452,8 @@ func canonicalEventTypeOption(raw string) string {
 		return eventTypeRedemptions
 	case "moderation", "moderation actions":
 		return eventTypeModeration
+	case "voice (stt)", "stt", "voice":
+		return eventTypeSTT
 	default:
 		return eventTypeAll
 	}
@@ -503,6 +508,9 @@ func (v *LogsView) setLivePresetState(preset config.LiveLogPreset) {
 	if v.textSearchEntry != nil {
 		v.textSearchEntry.SetText(preset.TextQuery)
 	}
+	if v.showSTTCheck != nil {
+		v.showSTTCheck.SetChecked(preset.ShowSTT)
+	}
 
 	presetCopy := preset
 	v.mu.Lock()
@@ -512,6 +520,7 @@ func (v *LogsView) setLivePresetState(preset config.LiveLogPreset) {
 	v.selectedPlatform = normalizePlatformOption(platOpt)
 	v.hideBots = preset.HideBots
 	v.showSummary = preset.ShowSummary
+	v.showSTT = preset.ShowSTT
 	v.presetChatScale = preset.ChatScale
 	v.presetScrollDir = config.NormalizePresetScrollDirection(preset.ScrollDirection)
 	v.presetSummaryPos = config.NormalizePresetSummaryPosition(preset.SummaryPosition)
@@ -614,6 +623,9 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	showChatInputCheck := widget.NewCheck("Send Chat Bar", nil)
 	showChatInputCheck.SetChecked(preset.ShowChatInput)
 
+	showSTTCheck := widget.NewCheck("Show STT", nil)
+	showSTTCheck.SetChecked(preset.ShowSTT)
+
 	sessionOpts := []string{sessionOptionLatest, sessionOptionAll}
 	sessionSel := widget.NewSelect(sessionOpts, nil)
 	if strings.EqualFold(strings.TrimSpace(preset.SessionMode), "all") {
@@ -635,6 +647,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		eventTypeRaids,
 		eventTypeRedemptions,
 		eventTypeModeration,
+		eventTypeSTT,
 	}, nil)
 	typeSel.SetSelected(canonicalEventTypeOption(preset.EventType))
 
@@ -705,6 +718,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		draft.HideBots = hideBotsCheck.Checked
 		draft.ShowSummary = showSummaryCheck.Checked
 		draft.ShowChatInput = showChatInputCheck.Checked
+		draft.ShowSTT = showSTTCheck.Checked
 		draft.Platform = platSel.Selected
 		draft.EventType = typeSel.Selected
 		draft.Outcome = statusSel.Selected
@@ -834,6 +848,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 	hideBotsCheck.OnChanged = func(_ bool) { triggerLivePreview(false) }
 	showSummaryCheck.OnChanged = func(_ bool) { triggerLivePreview(false) }
 	showChatInputCheck.OnChanged = func(_ bool) { triggerLivePreview(false) }
+	showSTTCheck.OnChanged = func(_ bool) { triggerLivePreview(false) }
 	sessionSel.OnChanged = func(_ string) { triggerLivePreview(false) }
 	platSel.OnChanged = func(_ string) { triggerLivePreview(false) }
 	typeSel.OnChanged = func(_ string) { triggerLivePreview(false) }
@@ -846,6 +861,7 @@ func (v *LogsView) showLiveLogPresetDialog(existing *config.LiveLogPreset) {
 		hideBotsCheck,
 		showSummaryCheck,
 		showChatInputCheck,
+		showSTTCheck,
 		widget.NewSeparator(),
 		newFilterFieldLabel("Chat Scale:"),
 		newBorderedControl(scaleSel),
