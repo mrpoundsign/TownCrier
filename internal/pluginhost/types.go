@@ -70,7 +70,8 @@ type Options struct {
 
 // PluginStatus summarizes one discovered plugin for UI rendering and diagnostics.
 type PluginStatus struct {
-	UUID              string
+	InstanceID           uint64
+	UUID                 string
 	Name              string
 	Version           string
 	Author            string

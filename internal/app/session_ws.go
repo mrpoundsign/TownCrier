@@ -454,10 +454,12 @@ func (s *Session) ListPluginOverlayWidgets() []ws.PluginOverlayWidget {
 			if minW <= 0 {
 				minW = 10
 			}
+			minW = min(100.0, minW)
 			minH := wd.GetMinH()
 			if minH <= 0 {
 				minH = 8
 			}
+			minH = min(100.0, minH)
 			defW = min(100.0, max(defW, minW))
 			defH = min(100.0, max(defH, minH))
 			schema := make([]ws.PluginOverlayWidgetField, 0, len(wd.GetStyleSchema()))

@@ -37,6 +37,7 @@ type pluginBackend interface {
 
 type pluginEntry struct {
 	mu           sync.RWMutex
+	instanceID   uint64
 	uuid         string
 	name         string
 	version      string
@@ -149,7 +150,8 @@ type Manager struct {
 	kvStore    *KVStore
 	closed     bool
 
-	entries map[string]*pluginEntry // keyed by UUID (or path on pre-manifest load errors)
+	entries     map[string]*pluginEntry // keyed by UUID (or path on pre-manifest load errors)
+	instanceSeq atomic.Uint64
 
 	subMu     sync.Mutex
 	subSeq    atomic.Uint64
@@ -330,6 +332,7 @@ func (m *Manager) reloadPlugin(pluginUUID string) error {
 	old.mu.RLock()
 	rt := old.runtime
 	path := old.path
+	oldName := old.name
 	old.mu.RUnlock()
 	if path == "" {
 		return m.reloadLocked()
@@ -375,8 +378,39 @@ func (m *Manager) reloadPlugin(pluginUUID string) error {
 	}
 
 	m.mu.Lock()
-	if m.entries[uuid] == old {
-		delete(m.entries, uuid)
+	if newKey != uuid {
+		if existing, exists := m.entries[newKey]; exists && existing != old {
+			existing.mu.RLock()
+			existingPath := existing.path
+			existing.mu.RUnlock()
+			m.mu.Unlock()
+
+			stopEntry(newEnt)
+			msg := fmt.Sprintf("plugin UUID collision: %q is already loaded from %s", newKey, existingPath)
+			errEnt := &pluginEntry{
+				instanceID: m.instanceSeq.Add(1),
+				uuid:       uuid,
+				name:       oldName,
+				runtime:    rt,
+				path:       path,
+				logs:       &logBuffer{},
+				ws:         newWSHub(),
+			}
+			errEnt.setError(&pluginv1.APIError{
+				Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+				Message: msg,
+			})
+			m.mu.Lock()
+			if m.entries[uuid] == nil || m.entries[uuid] == old {
+				m.entries[uuid] = errEnt
+			}
+			m.mu.Unlock()
+			m.notifyStatusChange()
+			return errors.New(msg)
+		}
+		if m.entries[uuid] == old {
+			delete(m.entries, uuid)
+		}
 	}
 	m.entries[newKey] = newEnt
 	m.mu.Unlock()
@@ -387,7 +421,8 @@ func (m *Manager) reloadPlugin(pluginUUID string) error {
 
 func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
 	ent := &pluginEntry{
-		name:    filepath.Base(path),
+		instanceID: m.instanceSeq.Add(1),
+		name:       filepath.Base(path),
 		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
 		path:    path,
 		state:   StatusError,
@@ -455,7 +490,8 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
 
 func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) *pluginEntry {
 	ent := &pluginEntry{
-		name:    filepath.Base(filepath.Dir(jsonPath)),
+		instanceID: m.instanceSeq.Add(1),
+		name:       filepath.Base(filepath.Dir(jsonPath)),
 		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE,
 		path:    jsonPath,
 		state:   StatusError,
@@ -635,6 +671,7 @@ func (m *Manager) Plugins() []PluginStatus {
 			}
 		}
 		out = append(out, PluginStatus{
+			InstanceID:        ent.instanceID,
 			UUID:              ent.uuid,
 			Name:              ent.name,
 			Version:           ent.version,

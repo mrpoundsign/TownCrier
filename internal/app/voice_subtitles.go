@@ -1512,6 +1512,7 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 		sttTS = time.Now().UTC()
 	}
 	sttEventID := fmt.Sprintf("stt-%d-%d", sttTS.UnixNano(), s.sttSeq.Add(1))
+	sessionID := s.ActiveSessionID()
 	firedNames := collectFiredVoiceCommands(eval)
 	if !micMuted && s.pluginMgr != nil {
 		if rawText := strings.TrimSpace(eval.RawText); rawText != "" && (eval.WakeState != "armed" || len(firedNames) > 0) {
@@ -1522,7 +1523,7 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 				DetectedLang:    translate.NormalizeLangCode(eval.DetectedLang),
 				DecodeMs:        eval.DecodeMs,
 				TimestampUnixMs: sttTS.UnixMilli(),
-				StreamSessionId: s.ActiveSessionID(),
+				StreamSessionId: sessionID,
 				WakeState:       eval.WakeState,
 				FiredCommands:   firedNames,
 			})
@@ -1547,14 +1548,14 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 	}
 
 	if !cfg.EffectiveVoiceSubtitlesEnabled() || s.IsVoiceSubtitlesPaused() {
-		s.recordSTTEventLog(cfg, eval, ws.SubtitleEvent{}, micMuted, sttEventID)
+		s.recordSTTEventLog(cfg, eval, ws.SubtitleEvent{}, micMuted, sttEventID, sessionID)
 		s.sttTranscribing.Store(false)
 		s.notifySTTStatus("")
 		return
 	}
 
 	subEv, trErr := s.processVoiceSubtitleTextWithID(context.Background(), tr.Text, tr.DetectedLang, uttID)
-	s.recordSTTEventLog(cfg, eval, subEv, micMuted, sttEventID)
+	s.recordSTTEventLog(cfg, eval, subEv, micMuted, sttEventID, sessionID)
 	s.sttTranscribing.Store(false)
 	if trErr != nil {
 		s.notifySTTStatus("Subtitle translation warning: " + trErr.Error())
@@ -1580,7 +1581,7 @@ func collectFiredVoiceCommands(eval bot.VoiceTranscriptEvent) []string {
 	return firedNames
 }
 
-func (s *Session) recordSTTEventLog(cfg *config.Config, eval bot.VoiceTranscriptEvent, subEv ws.SubtitleEvent, micMuted bool, eventID string) {
+func (s *Session) recordSTTEventLog(cfg *config.Config, eval bot.VoiceTranscriptEvent, subEv ws.SubtitleEvent, micMuted bool, eventID string, sessionID int64) {
 	rawText := strings.TrimSpace(eval.RawText)
 	if cfg == nil || !cfg.Logging.Enabled || !cfg.Logging.EffectiveLogSTT() || rawText == "" {
 		return
@@ -1658,7 +1659,7 @@ func (s *Session) recordSTTEventLog(cfg *config.Config, eval bot.VoiceTranscript
 
 	s.recordEventLog(&eventlog.Entry{
 		ID:             eventID,
-		SessionID:      s.ActiveSessionID(),
+		SessionID:      sessionID,
 		CreatedAt:      ts,
 		UpdatedAt:      ts,
 		Platform:       "stt",

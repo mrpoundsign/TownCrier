@@ -31,9 +31,10 @@ type PluginTabHost struct {
 	unsubUI    func()
 	unsubState func()
 
-	root       *fyne.Container
-	reconciler *PluginUIReconciler
-	lastState  pluginhost.RunState
+	root           *fyne.Container
+	reconciler     *PluginUIReconciler
+	lastState      pluginhost.RunState
+	lastInstanceID uint64
 }
 
 // NewPluginTabHost creates a mounted declarative view host for (pluginUUID, viewID).
@@ -155,12 +156,14 @@ func (h *PluginTabHost) syncPluginState() {
 		}
 	}
 	if found == nil {
+		h.lastInstanceID = 0
 		h.showStatusPanel(pluginhost.StatusStopped, "Plugin is no longer loaded.")
 		return
 	}
 
 	if found.State != pluginhost.StatusRunning {
 		h.lastState = found.State
+		h.lastInstanceID = 0
 		msg := found.Error
 		if msg == "" {
 			msg = "Plugin state: " + string(found.State)
@@ -169,8 +172,9 @@ func (h *PluginTabHost) syncPluginState() {
 		return
 	}
 
-	needRender := h.lastState != pluginhost.StatusRunning || h.reconciler.Revision() == 0
+	needRender := h.lastState != pluginhost.StatusRunning || h.lastInstanceID != found.InstanceID || h.reconciler.Revision() == 0
 	h.lastState = pluginhost.StatusRunning
+	h.lastInstanceID = found.InstanceID
 	if needRender {
 		h.requestRender()
 	}

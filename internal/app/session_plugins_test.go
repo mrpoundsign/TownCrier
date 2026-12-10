@@ -207,6 +207,7 @@ func (clampPlugin) Manifest() *pluginv1.Manifest {
 		Permissions:          &pluginv1.Permissions{OverlayBroadcast: true},
 		OverlayWidgets: []*pluginv1.OverlayWidgetDescriptor{
 			{Id: "tiny", Name: "Tiny", EntryAsset: "index.html", DefaultW: 0.4, DefaultH: 0.4, MinW: 12, MinH: 14},
+			{Id: "huge", Name: "Huge", EntryAsset: "index.html", DefaultW: 120, DefaultH: 120, MinW: 120, MinH: 120},
 		},
 	}
 }
@@ -233,9 +234,23 @@ func main() {}
 	require.NoError(t, sess2.PluginManager().Start())
 
 	widgets := sess2.ListPluginOverlayWidgets()
-	require.Len(t, widgets, 1)
-	require.Equal(t, 12.0, widgets[0].DefaultW)
-	require.Equal(t, 14.0, widgets[0].DefaultH)
+	require.Len(t, widgets, 2)
+	byID := make(map[string]float64)
+	for _, w := range widgets {
+		switch w.WidgetID {
+		case "tiny":
+			require.Equal(t, 12.0, w.DefaultW)
+			require.Equal(t, 14.0, w.DefaultH)
+		case "huge":
+			require.Equal(t, 100.0, w.MinW)
+			require.Equal(t, 100.0, w.MinH)
+			require.Equal(t, 100.0, w.DefaultW)
+			require.Equal(t, 100.0, w.DefaultH)
+		}
+		byID[w.WidgetID] = w.DefaultW
+	}
+	require.Contains(t, byID, "tiny")
+	require.Contains(t, byID, "huge")
 }
 
 func TestSessionShouldIgnoreForBotsOrViewers(t *testing.T) {

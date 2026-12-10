@@ -492,3 +492,118 @@ func TestEndToEndNativeUIAndOverlayAssetPlugin(t *testing.T) {
 	require.Contains(t, ct, "text/html")
 	require.Equal(t, "<h1>Demo</h1>", string(body))
 }
+
+func TestReloadPlugin_RejectsUUIDCollision(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler e2e plugin build in -short mode")
+	}
+	t.Parallel()
+
+	root := repoRootFromPluginHost(t)
+	baseDir := t.TempDir()
+	wasmDir := filepath.Join(baseDir, "wasm")
+	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
+
+	greeterWasm := filepath.Join(wasmDir, "wasm-greeter.wasm")
+	pluginAWasm := filepath.Join(wasmDir, "plugin-a.wasm")
+
+	buildDir := t.TempDir()
+	modText := "module example.com/testcollision\n\ngo 1.27\n\nrequire github.com/mrpoundsign/TownCrier v0.0.0\n\nreplace github.com/mrpoundsign/TownCrier => " + filepath.ToSlash(root) + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "go.mod"), []byte(modText), 0o644))
+	const pluginASrc = `package main
+
+import (
+	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+)
+
+type pluginA struct{ pluginsdk.BasePlugin }
+
+func (pluginA) Manifest() *pluginv1.Manifest {
+	return &pluginv1.Manifest{
+		Uuid:                 "com.example.plugina",
+		Name:                 "PluginA",
+		Version:              "1.0.0",
+		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 0, Patch: 0},
+		RequiredCapabilities: []string{"core.v1"},
+		Permissions:          &pluginv1.Permissions{},
+	}
+}
+
+func init() {
+	pluginsdk.Register(pluginA{})
+}
+
+func main() {}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "main.go"), []byte(pluginASrc), 0o644))
+
+	var (
+		errA, errB error
+		logA, logB []byte
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		cmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", greeterWasm, "./examples/plugins/wasm-greeter")
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
+		logA, errA = cmd.CombinedOutput()
+	}()
+	go func() {
+		defer wg.Done()
+		cmd := exec.Command("go", "build", "-mod=mod", "-buildmode=c-shared", "-o", pluginAWasm, ".")
+		cmd.Dir = buildDir
+		cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
+		logB, errB = cmd.CombinedOutput()
+	}()
+	wg.Wait()
+	require.NoError(t, errA, "build wasm-greeter failed: %s", string(logA))
+	require.NoError(t, errB, "build plugin-a failed: %s", string(logB))
+
+	cfg := config.DefaultConfig()
+	mgr := NewManager(Options{
+		BaseDir:  baseDir,
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			GetConfig: func() *config.Config { return cfg.Clone() },
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	require.NoError(t, mgr.Start())
+
+	const greeterUUID = "com.github.mrpoundsign.towncrier.examples.wasm-greeter"
+	const pluginAUUID = "com.example.plugina"
+
+	mgr.mu.RLock()
+	greeterEntBefore := mgr.entries[greeterUUID]
+	pluginAEntBefore := mgr.entries[pluginAUUID]
+	mgr.mu.RUnlock()
+	require.NotNil(t, greeterEntBefore)
+	require.NotNil(t, pluginAEntBefore)
+	require.Equal(t, StatusRunning, greeterEntBefore.state)
+	require.Equal(t, StatusRunning, pluginAEntBefore.state)
+
+	// Overwrite plugin-a.wasm with wasm-greeter.wasm so reloading plugin-a collides with greeterUUID.
+	greeterBytes, err := os.ReadFile(greeterWasm)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(pluginAWasm, greeterBytes, 0o644))
+
+	reloadErr := mgr.RestartPlugin(pluginAUUID)
+	require.Error(t, reloadErr)
+	require.Contains(t, reloadErr.Error(), "UUID collision")
+
+	// Existing greeter entry must remain completely untouched and running.
+	mgr.mu.RLock()
+	greeterEntAfter := mgr.entries[greeterUUID]
+	pluginAEntAfter := mgr.entries[pluginAUUID]
+	mgr.mu.RUnlock()
+	require.Same(t, greeterEntBefore, greeterEntAfter)
+	require.Equal(t, StatusRunning, greeterEntAfter.state)
+	require.NotNil(t, pluginAEntAfter)
+	require.Equal(t, StatusError, pluginAEntAfter.state)
+	require.Contains(t, pluginAEntAfter.errMsg, "UUID collision")
+}

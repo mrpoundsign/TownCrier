@@ -1223,8 +1223,10 @@ func TestDispatchVoiceTranscriptFiltering(t *testing.T) {
 	gotSub := make(chan *pluginv1.VoiceTranscriptEvent, 2)
 	gotUnsub := make(chan *pluginv1.VoiceTranscriptEvent, 2)
 	gotNoPerm := make(chan *pluginv1.VoiceTranscriptEvent, 2)
+	sentinelUnsub := make(chan struct{}, 1)
+	sentinelNoPerm := make(chan struct{}, 1)
 
-	makeEnt := func(uuid string, readEvents bool, subs []string, out chan<- *pluginv1.VoiceTranscriptEvent) *pluginEntry {
+	makeEnt := func(uuid string, readEvents bool, subs []string, out chan<- *pluginv1.VoiceTranscriptEvent, sentinel chan<- struct{}) *pluginEntry {
 		ent := &pluginEntry{
 			uuid:  uuid,
 			name:  uuid,
@@ -1241,6 +1243,9 @@ func TestDispatchVoiceTranscriptFiltering(t *testing.T) {
 						if vt := onEv.GetVoiceTranscript(); vt != nil {
 							out <- vt
 						}
+						if se := onEv.GetStreamEvent(); se != nil && se.GetId() == "sentinel" && sentinel != nil {
+							sentinel <- struct{}{}
+						}
 					}
 					return &pluginv1.PluginEnvelope{
 						RequestId: env.GetRequestId(),
@@ -1253,9 +1258,9 @@ func TestDispatchVoiceTranscriptFiltering(t *testing.T) {
 		return ent
 	}
 
-	subEnt := makeEnt("com.example.stt.sub", true, []string{"message", "stt_transcript"}, gotSub)
-	unsubEnt := makeEnt("com.example.stt.unsub", true, []string{"message"}, gotUnsub)
-	noPermEnt := makeEnt("com.example.stt.noperm", false, []string{"stt_transcript"}, gotNoPerm)
+	subEnt := makeEnt("com.example.stt.sub", true, []string{"message", "stt_transcript"}, gotSub, nil)
+	unsubEnt := makeEnt("com.example.stt.unsub", true, []string{"message"}, gotUnsub, sentinelUnsub)
+	noPermEnt := makeEnt("com.example.stt.noperm", false, []string{"stt_transcript"}, gotNoPerm, sentinelNoPerm)
 	defer subEnt.stopEventWorker()
 	defer unsubEnt.stopEventWorker()
 	defer noPermEnt.stopEventWorker()
@@ -1281,6 +1286,24 @@ func TestDispatchVoiceTranscriptFiltering(t *testing.T) {
 		require.Equal(t, int64(3), got.GetStreamSessionId())
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for VoiceTranscriptEvent dispatch")
+	}
+
+	// Enqueue FIFO sentinels to unsubscribed and no-permission workers so we prove
+	// their workers drained any prior queued events before asserting empty delivery.
+	sentinelReq := &pluginv1.OnEventRequest{
+		Event: &pluginv1.OnEventRequest_StreamEvent{StreamEvent: &pluginv1.StreamEvent{Id: "sentinel"}},
+	}
+	unsubEnt.enqueueEvent(sentinelReq)
+	noPermEnt.enqueueEvent(sentinelReq)
+	select {
+	case <-sentinelUnsub:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unsubscribed worker sentinel")
+	}
+	select {
+	case <-sentinelNoPerm:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for no-permission worker sentinel")
 	}
 
 	require.Empty(t, gotUnsub)
