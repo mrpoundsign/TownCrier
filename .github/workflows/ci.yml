@@ -10,6 +10,7 @@ on:
       - 'go.mod'
       - 'go.sum'
       - '.golangci.yml'
+      - '.github/actions/**'
       - '.github/workflows/ci.yml'
       - 'build.sh'
       - 'proto/**'
@@ -30,9 +31,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  quality-gate:
-    name: Lint & Pre-Commit Quality Gate
+  changes:
+    name: Detect Code Changes
     runs-on: ubuntu-latest
+    outputs:
+      run_tests: ${{ steps.changes.outputs.run_tests }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -49,37 +52,26 @@ jobs:
           CHANGED="$(git diff --name-only "${BASE_SHA}" HEAD)"
           echo "=== Changed files ==="
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -Eq '(^|/)(go\.mod|go\.sum|\.golangci\.yml|build\.sh)$|\.go$|^proto/|^assets/|^scripts/|^testdata/|^\.github/workflows/ci\.yml$'; then
+          if echo "$CHANGED" | grep -Eq '(^|/)(go\.mod|go\.sum|\.golangci\.yml|build\.sh)$|\.go$|^proto/|^assets/|^scripts/|^testdata/|^\.github/actions/|^\.github/workflows/ci\.yml$'; then
             echo "run_tests=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_tests=false" >> "$GITHUB_OUTPUT"
             echo "No code/build changes detected; skipping Go lint and test suite."
           fi
 
-      - name: Set up Go
-        if: steps.changes.outputs.run_tests == 'true'
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.27'
-          cache: true
+  lint:
+    name: Lint & Static Analysis
+    needs: changes
+    if: needs.changes.outputs.run_tests == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
 
-      - name: Install Test Dependencies
-        if: steps.changes.outputs.run_tests == 'true'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq \
-            libgl1-mesa-dev xorg-dev libxcursor-dev libxrandr-dev \
-            libxinerama-dev libxi-dev libxxf86vm-dev libasound2-dev \
-            libwayland-dev libxkbcommon-dev
-
-      - name: Download Go Modules
-        if: steps.changes.outputs.run_tests == 'true'
-        run: |
-          go mod download
-          go mod download github.com/k2-fsa/sherpa-onnx-go-linux
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
 
       - name: Check Go Modernization
-        if: steps.changes.outputs.run_tests == 'true'
         run: |
           DIFF="$(go fix -diff ./...)"
           if [ -n "$DIFF" ]; then
@@ -88,17 +80,127 @@ jobs:
           fi
 
       - name: Run go vet
-        if: steps.changes.outputs.run_tests == 'true'
         run: go vet ./...
 
       - name: Run golangci-lint (v2)
-        if: steps.changes.outputs.run_tests == 'true'
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.14.0
 
-      - name: Run Full Test Suite
-        if: steps.changes.outputs.run_tests == 'true'
+  test-pkg:
+    name: Test — pkg, cmd & examples
+    needs: changes
+    if: needs.changes.outputs.run_tests == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Run pkg/cmd/examples Tests
         run: |
           chmod +x ./build.sh
-          ./build.sh test
+          ./build.sh test-pkg
+
+  test-internal:
+    name: Test — internal (non-UI)
+    needs: changes
+    if: needs.changes.outputs.run_tests == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Run internal non-UI Tests
+        run: |
+          chmod +x ./build.sh
+          ./build.sh test-internal
+
+  test-pluginhost:
+    name: Test — pluginhost & stress
+    needs: changes
+    if: needs.changes.outputs.run_tests == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Run pluginhost & Stress Tests
+        run: |
+          chmod +x ./build.sh
+          ./build.sh test-pluginhost
+
+  test-ui:
+    name: Test — UI shards
+    needs: changes
+    if: needs.changes.outputs.run_tests == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Run UI Tests
+        run: |
+          chmod +x ./build.sh
+          ./build.sh test-ui
+
+  test-stress:
+    name: Test — race stress (core & UI)
+    needs: changes
+    if: needs.changes.outputs.run_tests == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go & Test Environment
+        uses: ./.github/actions/setup-go-env
+
+      - name: Run Race Stress Tests
+        run: |
+          chmod +x ./build.sh
+          ./build.sh test-stress
+
+  quality-gate:
+    name: Lint & Pre-Commit Quality Gate
+    needs: [changes, lint, test-pkg, test-internal, test-pluginhost, test-ui, test-stress]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify All Quality Gate Jobs Passed
+        run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "Code-change detection failed (${{ needs.changes.result }})."
+            exit 1
+          fi
+          if [ "${{ needs.changes.outputs.run_tests }}" != "true" ]; then
+            echo "No code/build changes detected; quality gate passed."
+            exit 0
+          fi
+          for pair in \
+            "lint:${{ needs.lint.result }}" \
+            "test-pkg:${{ needs.test-pkg.result }}" \
+            "test-internal:${{ needs.test-internal.result }}" \
+            "test-pluginhost:${{ needs.test-pluginhost.result }}" \
+            "test-ui:${{ needs.test-ui.result }}" \
+            "test-stress:${{ needs.test-stress.result }}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "Job ${job}: ${res}"
+            if [ "$res" != "success" ]; then
+              echo "Quality gate failed: job ${job} ended with '${res}'."
+              exit 1
+            fi
+          done
+          echo "All lint and test shards succeeded."

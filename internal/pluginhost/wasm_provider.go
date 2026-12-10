@@ -56,6 +56,18 @@ type wasmBackend struct {
 	timers   map[string]wasmTimerHandle
 }
 
+// wazeroVersionPrimeOnce works around an upstream data race in wazero@v1.12.0's
+// internal/version.GetWazeroVersion, which lazily caches a package-level
+// version string without synchronization on the first NewEngine call.
+var wazeroVersionPrimeOnce sync.Once
+
+func primeWazeroOnce() {
+	wazeroVersionPrimeOnce.Do(func() {
+		ctx := context.Background()
+		_ = wazero.NewRuntime(ctx).Close(ctx)
+	})
+}
+
 func newWasmBackend(mgr *Manager, entry *pluginEntry, path string, wasmBytes []byte) (*wasmBackend, *pluginv1.Manifest, *pluginv1.APIError, error) {
 	b := &wasmBackend{
 		mgr:      mgr,
@@ -94,6 +106,7 @@ func (b *wasmBackend) instantiateWithMemory(memoryMB uint32) (*pluginv1.Manifest
 	rtCfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(pages).
 		WithCloseOnContextDone(true)
+	primeWazeroOnce()
 	rt := wazero.NewRuntimeWithConfig(lifeCtx, rtCfg)
 	b.rt = rt
 
