@@ -12,6 +12,11 @@ set -euo pipefail
 #   ./build.sh mac      # Build macOS GUI executable into build/bin/towncrier
 #   ./build.sh lint     # Run go fix --diff and golangci-lint-v2
 #   ./build.sh test     # Run unit tests
+#   ./build.sh test-pkg # Run pkg/cmd/examples unit tests (CI shard)
+#   ./build.sh test-internal   # Run internal non-UI unit tests (CI shard)
+#   ./build.sh test-pluginhost # Run pluginhost unit & race stress tests (CI shard)
+#   ./build.sh test-ui  # Run UI unit test shards (CI shard)
+#   ./build.sh test-stress     # Run core & UI concurrency race stress tests (CI shard)
 #   ./build.sh screenshots # Regenerate isolated documentation screenshots into docs/screenshots/
 #   ./build.sh proto    # Regenerate Protobuf Go bindings from proto/
 #   ./build.sh package  # Package zip/tar.gz distributions into dist/
@@ -259,6 +264,16 @@ if failed > 0 or build_failed or non_json:
         print(f"\n--- FAIL: {hdr} ---")
         for out in outputs.get(key, []):
             sys.stdout.write(out)
+    race_keys = [
+        k for k, lines in outputs.items()
+        if k not in failed_tests and any("DATA RACE" in line for line in lines)
+    ]
+    for key in race_keys:
+        pkg, test = key
+        hdr = f"{pkg} :: {test}" if test else (pkg or "build")
+        print(f"\n--- RACE OUTPUT: {hdr} ---")
+        for out in outputs.get(key, []):
+            sys.stdout.write(out)
     if non_json:
         print("\n--- STDERR / OUTPUT ---")
         for l in non_json:
@@ -293,49 +308,76 @@ print(f"Summary: {passed} passed, {skipped} skipped")
     echo "✓ ${label} passed (${elapsed}s)"
 }
 
+run_parallel_group() {
+    local -a pids=()
+    local -a logs=()
+    local idx=0
+    while [ "$#" -gt 0 ]; do
+        local label="$1"
+        shift
+        local cmd="$1"
+        shift
+        local log_file="$BUILD_DIR/test_job_${idx}.log"
+        logs+=("$log_file")
+        (
+            set -euo pipefail
+            eval "$cmd"
+        ) >"$log_file" 2>&1 &
+        pids+=("$!")
+        idx=$((idx + 1))
+    done
+
+    local failed=0
+    local i
+    for i in "${!pids[@]}"; do
+        if ! wait "${pids[$i]}"; then
+            failed=1
+        fi
+        cat "${logs[$i]}"
+        rm -f "${logs[$i]}"
+    done
+    if [ "$failed" -ne 0 ]; then
+        exit 1
+    fi
+}
+
+run_test_pkg() {
+    local -a pkgs
+    mapfile -t pkgs < <(go list ./... | grep -v '/internal/' || true)
+    run_test_quiet 'Unit tests — pkg/cmd/examples (with race detector)' go test -race -timeout 360s -count=1 "${pkgs[@]}"
+}
+
+run_test_internal() {
+    local -a pkgs
+    mapfile -t pkgs < <(go list ./internal/... | grep -v '/internal/ui$' | grep -vE '/internal/pluginhost(/|$)' || true)
+    run_test_quiet 'Unit tests — internal non-UI (with race detector)' go test -race -timeout 360s -count=1 "${pkgs[@]}"
+}
+
+run_test_pluginhost() {
+    run_test_quiet 'Unit tests — pluginhost (with race detector)' go test -race -timeout 360s -count=1 ./internal/pluginhost/...
+    run_test_quiet 'Plugin host race stress tests (-short -count=5)' go test -race -short -timeout 360s -count=5 ./internal/pluginhost/...
+}
+
+run_test_ui() {
+    run_parallel_group \
+        "ui-1" "run_test_quiet 'Unit tests — UI [A-H] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[A-H]' ./internal/ui" \
+        "ui-2" "run_test_quiet 'Unit tests — UI [I-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[I-P]' ./internal/ui" \
+        "ui-3" "run_test_quiet 'Unit tests — UI [^A-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[^A-P]' ./internal/ui"
+}
+
+run_test_stress() {
+    run_parallel_group \
+        "stress-core" "run_test_quiet 'Concurrent race stress tests (-short -count=5)' go test -race -short -timeout 360s -count=5 ./internal/app/... ./internal/ws/... ./internal/bot/... ./internal/eventlog/... ./pkg/queue/... ./pkg/platform/... ./pkg/audio/... ./pkg/stt/... ./pkg/tts/... ./pkg/translate/..." \
+        "stress-ui" "run_test_quiet 'UI concurrency & shutdown race tests (-count=5)' go test -race -timeout 360s -count=5 -run 'Test.*(Race|Concurrent|CloseTimeout|QuitWatchdog)' ./internal/ui/..."
+}
+
 run_test() {
     local -a non_ui_pkgs
     mapfile -t non_ui_pkgs < <(go list ./... | grep -v '/internal/ui$' || true)
 
-    run_parallel_group() {
-        local -a pids=()
-        local -a logs=()
-        local idx=0
-        while [ "$#" -gt 0 ]; do
-            local label="$1"
-            shift
-            local cmd="$1"
-            shift
-            local log_file="$BUILD_DIR/test_job_${idx}.log"
-            logs+=("$log_file")
-            (
-                set -euo pipefail
-                eval "$cmd"
-            ) >"$log_file" 2>&1 &
-            pids+=("$!")
-            idx=$((idx + 1))
-        done
-
-        local failed=0
-        local i
-        for i in "${!pids[@]}"; do
-            if ! wait "${pids[$i]}"; then
-                failed=1
-            fi
-            cat "${logs[$i]}"
-            rm -f "${logs[$i]}"
-        done
-        if [ "$failed" -ne 0 ]; then
-            exit 1
-        fi
-    }
-
     if [ "${CI:-}" = "true" ]; then
         run_test_quiet 'Unit tests — non-UI (with race detector)' go test -race -timeout 360s -count=1 "${non_ui_pkgs[@]}"
-        run_parallel_group \
-            "ui-1" "run_test_quiet 'Unit tests — UI [A-H] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[A-H]' ./internal/ui" \
-            "ui-2" "run_test_quiet 'Unit tests — UI [I-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[I-P]' ./internal/ui" \
-            "ui-3" "run_test_quiet 'Unit tests — UI [^A-P] (with race detector)' go test -race -timeout 360s -count=1 -run '^Test[^A-P]' ./internal/ui"
+        run_test_ui
     else
         run_parallel_group \
             "non-ui" "run_test_quiet 'Unit tests — non-UI (with race detector)' go test -race -timeout 360s -count=1 ${non_ui_pkgs[*]}" \
@@ -979,6 +1021,21 @@ case "$TARGET" in
     test)
         run_test
         ;;
+    test-pkg)
+        run_test_pkg
+        ;;
+    test-internal)
+        run_test_internal
+        ;;
+    test-pluginhost)
+        run_test_pluginhost
+        ;;
+    test-ui)
+        run_test_ui
+        ;;
+    test-stress)
+        run_test_stress
+        ;;
     screenshots)
         run_screenshots
         ;;
@@ -999,7 +1056,7 @@ case "$TARGET" in
         ;;
     *)
         echo "Unknown target: $TARGET"
-        echo "Valid targets: all, win, linux, worker, worker-win, worker-win-cuda, mac, lint, test, screenshots, proto, package, package-mac, fetch-dlls, clean"
+        echo "Valid targets: all, win, linux, worker, worker-win, worker-win-cuda, mac, lint, test, test-pkg, test-internal, test-pluginhost, test-ui, test-stress, screenshots, proto, package, package-mac, fetch-dlls, clean"
         exit 1
         ;;
 esac
