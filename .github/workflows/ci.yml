@@ -97,12 +97,6 @@ jobs:
         with:
           version: v2.14.0
 
-      - name: Build PoundControl WASM Plugin
-        if: steps.changes.outputs.run_tests == 'true'
-        run: |
-          chmod +x ./build.sh
-          ./build.sh wasm
-
       - name: Run Full Test Suite
         if: steps.changes.outputs.run_tests == 'true'
         run: |
