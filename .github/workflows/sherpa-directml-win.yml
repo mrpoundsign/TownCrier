@@ -40,8 +40,23 @@ jobs:
       - name: Configure sherpa-onnx with DirectML (MSVC x64)
         shell: pwsh
         run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsVer = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion | Select-Object -First 1).Trim()
+          if (-not $vsVer) {
+            throw "No Visual Studio installation with MSVC x64 tools found via vswhere."
+          }
+          $major = ($vsVer -split '\.')[0]
+          $genLine = (cmake --help | Select-String -Pattern "Visual Studio $major \d{4}" | Select-Object -First 1).Line
+          if ($genLine -match '(Visual Studio \d+ \d{4})') {
+            $gen = $Matches[1]
+          } else {
+            throw "No CMake generator found for Visual Studio major $major ($vsVer)."
+          }
+          Write-Host "Using CMake generator: $gen (VS $vsVer)"
+
           cmake -S sherpa-onnx -B build `
-            -G "Visual Studio 17 2022" -A x64 `
+            -G "$gen" -A x64 `
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_INSTALL_PREFIX="$PWD/install" `
             -DBUILD_SHARED_LIBS=ON `
