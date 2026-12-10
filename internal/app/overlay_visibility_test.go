@@ -13,6 +13,7 @@ import (
 )
 
 func TestSessionOverlayObjectVisibilityAndBotIntegration(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.TTS.Enabled = true
 	cfg.Logging.Enabled = true

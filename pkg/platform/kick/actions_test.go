@@ -14,6 +14,7 @@ import (
 )
 
 func TestKickSendChatMessage(t *testing.T) {
+	t.Parallel()
 	var gotReq kickSendChatRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, http.MethodPost, r.Method)
@@ -47,6 +48,7 @@ func TestKickSendChatMessage(t *testing.T) {
 }
 
 func TestKickListCustomRewards(t *testing.T) {
+	t.Parallel()
 	statusCode := http.StatusOK
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, http.MethodGet, r.Method)
@@ -89,6 +91,7 @@ func TestKickListCustomRewards(t *testing.T) {
 }
 
 func TestKickChannelActionsLookupAndScopes(t *testing.T) {
+	t.Parallel()
 	store := secrets.NewMemoryStore()
 	oauth := NewOAuthManager("kick-cid", "kick-sec", store)
 	require.NoError(t, oauth.SaveToken(&TokenData{

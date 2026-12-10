@@ -12,6 +12,7 @@ import (
 )
 
 func TestParseAutoModEvent(t *testing.T) {
+	t.Parallel()
 	holdRaw := json.RawMessage(`{
 		"broadcaster_user_id": "1001",
 		"broadcaster_user_login": "mrpoundsign",
@@ -86,6 +87,7 @@ func TestParseAutoModEvent(t *testing.T) {
 }
 
 func TestHelixModerationEndpoints(t *testing.T) {
+	t.Parallel()
 	var (
 		deletedMsgID string
 		banUserID    string
@@ -193,6 +195,7 @@ func TestHelixModerationEndpoints(t *testing.T) {
 }
 
 func TestResolveAutoModMessageNotFound(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/validate":

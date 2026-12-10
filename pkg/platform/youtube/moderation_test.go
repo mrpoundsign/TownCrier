@@ -15,6 +15,7 @@ import (
 )
 
 func TestYouTubeOAuthPKCEAndRefresh(t *testing.T) {
+	t.Parallel()
 	store := secrets.NewMemoryStore()
 	mgr := NewOAuthManager("", "", store)
 
@@ -134,6 +135,7 @@ func TestYouTubeOAuthPKCEAndRefresh(t *testing.T) {
 }
 
 func TestYouTubeModerationEndpoints(t *testing.T) {
+	t.Parallel()
 	store := secrets.NewMemoryStore()
 	oauth := NewOAuthManager("", "", store)
 	_ = oauth.SaveToken(&TokenData{
@@ -258,6 +260,7 @@ func TestYouTubeModerationEndpoints(t *testing.T) {
 }
 
 func TestConnectorPrivateStreamDataAPIFallback(t *testing.T) {
+	t.Parallel()
 	store := secrets.NewMemoryStore()
 	oauth := NewOAuthManager("", "", store)
 	_ = oauth.SaveToken(&TokenData{
@@ -438,6 +441,7 @@ func TestConnectorPrivateStreamDataAPIFallback(t *testing.T) {
 }
 
 func TestNormalizeDataAPIMessageID(t *testing.T) {
+	t.Parallel()
 	liveChatID := "Cg0KC3dVcGFCM2E3ZFVvKicKGFVDRFhMT1YzUzBHVHdtRDhWOEdQNnc5URILd1VwYUIzYTdkVW8"
 	innerTubeLCC := "LCC.EhwKGkNPT1ZxS3pPOTVjREZkTVNyUVlkbTRNd0pn"
 	innerTubeRaw := "ChwKGkNPT1ZxS3pPOTVjREZkTVNyUVlkbTRNd0pn"
@@ -458,6 +462,7 @@ func TestNormalizeDataAPIMessageID(t *testing.T) {
 }
 
 func TestYouTubeTransientRefreshErrorPreservesTokens(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"error":"internal_error"}`))

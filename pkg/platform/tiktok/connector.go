@@ -70,6 +70,12 @@ type streamSessionStats struct {
 	latestViewers  int
 }
 
+// LiveTracker is the minimal TikTok WebCast stream-tracking surface used by Connector.
+type LiveTracker interface {
+	TrackUser(username string) (<-chan gotiktoklive.Event, func(), error)
+	CheckLiveUser(ctx context.Context, username string) (bool, error)
+}
+
 // Connector manages zero-config TikTok Live WebCast tracking and gift streak debouncing.
 type Connector struct {
 	mu                sync.Mutex
@@ -108,9 +114,20 @@ func NewConnector(
 		onEvent:           onEvent,
 		onStatusChange:    onStatusChange,
 	}
-	c.trackUserFn = c.defaultTrackUser
-	c.checkLiveFn = c.defaultCheckLiveUser
 	return c
+}
+
+// SetLiveTracker overrides the TikTok WebCast tracker used for live checks and event streams (used in tests).
+func (c *Connector) SetLiveTracker(tracker LiveTracker) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if tracker == nil {
+		c.trackUserFn = nil
+		c.checkLiveFn = nil
+		return
+	}
+	c.trackUserFn = tracker.TrackUser
+	c.checkLiveFn = tracker.CheckLiveUser
 }
 
 // Catalog returns the TikTok gift metadata and icon catalog.
@@ -465,7 +482,13 @@ func (c *Connector) runLoop(ctx context.Context, username string) {
 
 		pollCount++
 		c.updateStatus(StatusWaitingForStream, display)
-		eventsCh, closeFn, err := c.trackUserFn(username)
+		c.mu.Lock()
+		trackFn := c.trackUserFn
+		c.mu.Unlock()
+		if trackFn == nil {
+			trackFn = c.defaultTrackUser
+		}
+		eventsCh, closeFn, err := trackFn(username)
 		if err != nil || eventsCh == nil {
 			if ctx.Err() != nil {
 				return

@@ -17,6 +17,7 @@ import (
 )
 
 func TestSessionOverlayLikesConfigAndCloseRace(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.TTS.Enabled = false
 	cfg.Logging.Enabled = true

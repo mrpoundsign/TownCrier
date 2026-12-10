@@ -9,6 +9,7 @@ import (
 )
 
 func TestCleanChannelName(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		input    string
 		expected string
@@ -29,6 +30,7 @@ func TestCleanChannelName(t *testing.T) {
 }
 
 func TestExtractRoles(t *testing.T) {
+	t.Parallel()
 	badges := map[string]int{
 		"broadcaster": 1,
 		"moderator":   1,
@@ -57,6 +59,7 @@ func TestExtractRoles(t *testing.T) {
 }
 
 func TestMapEmotes(t *testing.T) {
+	t.Parallel()
 	twitchEmotes := []*twitch.Emote{
 		{
 			Name: "Kappa",
@@ -88,6 +91,7 @@ func TestMapEmotes(t *testing.T) {
 }
 
 func TestConnectorPrivateMessageHandling(t *testing.T) {
+	t.Parallel()
 	var dispatched *chat.Event
 	conn := NewConnector(
 		func(event *chat.Event) {
@@ -173,6 +177,7 @@ func TestConnectorPrivateMessageHandling(t *testing.T) {
 }
 
 func TestConnectorModerationHandling(t *testing.T) {
+	t.Parallel()
 	var modEvents []*chat.ModerationEvent
 	conn := NewConnector(
 		nil,
@@ -220,6 +225,7 @@ func TestConnectorModerationHandling(t *testing.T) {
 }
 
 func TestConnectorUserNoticeHandling(t *testing.T) {
+	t.Parallel()
 	var dispatched *chat.Event
 	conn := NewConnector(
 		func(event *chat.Event) {
@@ -259,6 +265,7 @@ func TestConnectorUserNoticeHandling(t *testing.T) {
 }
 
 func TestConnectorWatchStreakAndExtendedUserNotices(t *testing.T) {
+	t.Parallel()
 	var events []*chat.Event
 	conn := NewConnector(
 		func(event *chat.Event) {
@@ -406,6 +413,7 @@ func TestConnectorWatchStreakAndExtendedUserNotices(t *testing.T) {
 }
 
 func TestConnectorBotBadgeSignal(t *testing.T) {
+	t.Parallel()
 	var events []*chat.Event
 	conn := NewConnector(
 		func(event *chat.Event) {
@@ -453,6 +461,7 @@ func TestConnectorBotBadgeSignal(t *testing.T) {
 }
 
 func TestConnectorIRCUserColorAndCachedAvatar(t *testing.T) {
+	t.Parallel()
 	var events []*chat.Event
 	conn := NewConnector(
 		func(event *chat.Event) {
@@ -514,6 +523,7 @@ func TestConnectorIRCUserColorAndCachedAvatar(t *testing.T) {
 }
 
 func TestConnectorIRCActionMessages(t *testing.T) {
+	t.Parallel()
 	var events []*chat.Event
 	conn := NewConnector(
 		func(event *chat.Event) {

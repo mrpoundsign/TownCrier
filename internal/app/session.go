@@ -179,8 +179,11 @@ type Session struct {
 	remoteSubSeq   atomic.Uint64
 }
 
+// SessionOption configures optional overrides on a newly constructed Session.
+type SessionOption func(*Session)
+
 // NewSession creates an application session initialized with configuration, secret store, and config store.
-func NewSession(cfg *config.Config, store secrets.Store, configStore config.Store) *Session {
+func NewSession(cfg *config.Config, store secrets.Store, configStore config.Store, opts ...SessionOption) *Session {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
@@ -730,6 +733,11 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			}
 		})
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	return s
 }
 
@@ -768,11 +776,22 @@ func (s *Session) Start() error {
 	s.syncStreamerBotCompat(cfg)
 	s.syncOBSMuteSyncForce(cfg, true)
 	s.startOAuthBackgroundRefresh()
-	syncConnectors(cfg, tw, yt, tt, kk)
+	syncConnectors(
+		cfg,
+		starterIfNonNil(tw),
+		starterIfNonNil(yt),
+		starterIfNonNil(tt),
+		starterIfNonNil(kk),
+	)
 	return nil
 }
 
-func (s *Session) startOAuthBackgroundRefresh() {
+type backgroundRefresher interface {
+	StartBackgroundRefresh()
+	StopBackgroundRefresh()
+}
+
+func (s *Session) oauthRefreshers() []backgroundRefresher {
 	s.mu.RLock()
 	tw := s.twitchOAuth
 	twBot := s.twitchBotOAuth
@@ -780,39 +799,31 @@ func (s *Session) startOAuthBackgroundRefresh() {
 	yt := s.youtubeOAuth
 	s.mu.RUnlock()
 
+	var out []backgroundRefresher
 	if tw != nil {
-		tw.StartBackgroundRefresh()
+		out = append(out, tw)
 	}
 	if twBot != nil {
-		twBot.StartBackgroundRefresh()
+		out = append(out, twBot)
 	}
 	if kk != nil {
-		kk.StartBackgroundRefresh()
+		out = append(out, kk)
 	}
 	if yt != nil {
-		yt.StartBackgroundRefresh()
+		out = append(out, yt)
+	}
+	return out
+}
+
+func (s *Session) startOAuthBackgroundRefresh() {
+	for _, r := range s.oauthRefreshers() {
+		r.StartBackgroundRefresh()
 	}
 }
 
 func (s *Session) stopOAuthBackgroundRefresh() {
-	s.mu.RLock()
-	tw := s.twitchOAuth
-	twBot := s.twitchBotOAuth
-	kk := s.kickOAuth
-	yt := s.youtubeOAuth
-	s.mu.RUnlock()
-
-	if tw != nil {
-		tw.StopBackgroundRefresh()
-	}
-	if twBot != nil {
-		twBot.StopBackgroundRefresh()
-	}
-	if kk != nil {
-		kk.StopBackgroundRefresh()
-	}
-	if yt != nil {
-		yt.StopBackgroundRefresh()
+	for _, r := range s.oauthRefreshers() {
+		r.StopBackgroundRefresh()
 	}
 }
 
@@ -1089,7 +1100,13 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	if running {
 		s.syncWSServer(cfgSnap)
 		s.syncStreamerBotCompat(cfgSnap)
-		syncConnectors(cfgSnap, tw, yt, tt, kk)
+		syncConnectors(
+			cfgSnap,
+			starterIfNonNil(tw),
+			starterIfNonNil(yt),
+			starterIfNonNil(tt),
+			starterIfNonNil(kk),
+		)
 	}
 
 	if elog != nil {
@@ -1172,47 +1189,49 @@ func (s *Session) SaveWindowGeometry(width, height int, maximized bool) error {
 	return nil
 }
 
-func syncConnectors(cfg *config.Config, tw *twitch.Connector, ytConn *youtube.Connector, ttConn *tiktok.Connector, kkConn *kick.Connector) {
+type platformStarter interface {
+	Start(target string) error
+	Stop() error
+}
+
+func starterIfNonNil[T interface {
+	~*twitch.Connector | ~*youtube.Connector | ~*tiktok.Connector | ~*kick.Connector
+	platformStarter
+}](v T) platformStarter {
+	if v == nil {
+		return nil
+	}
+	return v
+}
+
+func syncPlatformConnector(conn platformStarter, enabled bool, target string, allowEmpty, stopOnStartErr bool) {
+	if conn == nil {
+		return
+	}
+	if enabled && (allowEmpty || target != "") {
+		if err := conn.Start(target); err != nil && stopOnStartErr {
+			_ = conn.Stop()
+		}
+		return
+	}
+	_ = conn.Stop()
+}
+
+func syncConnectors(cfg *config.Config, tw, ytConn, ttConn, kkConn platformStarter) {
 	if cfg == nil {
 		return
 	}
-	if tw != nil {
-		p, ok := cfg.Platforms["twitch"]
-		if ok && p.Enabled && p.AccountName != "" {
-			_ = tw.Start(p.AccountName)
-		} else {
-			_ = tw.Stop()
-		}
-	}
+	twCfg, twOK := cfg.Platforms["twitch"]
+	syncPlatformConnector(tw, twOK && twCfg.Enabled, twCfg.AccountName, false, false)
 
-	if ytConn != nil {
-		yt, ok := cfg.Platforms["youtube"]
-		if ok && yt.Enabled {
-			if err := ytConn.Start(yt.AccountName); err != nil {
-				_ = ytConn.Stop()
-			}
-		} else {
-			_ = ytConn.Stop()
-		}
-	}
+	ytCfg, ytOK := cfg.Platforms["youtube"]
+	syncPlatformConnector(ytConn, ytOK && ytCfg.Enabled, ytCfg.AccountName, true, true)
 
-	if ttConn != nil {
-		tt, ok := cfg.Platforms["tiktok"]
-		if ok && tt.Enabled && tt.AccountName != "" {
-			_ = ttConn.Start(tt.AccountName)
-		} else {
-			_ = ttConn.Stop()
-		}
-	}
+	ttCfg, ttOK := cfg.Platforms["tiktok"]
+	syncPlatformConnector(ttConn, ttOK && ttCfg.Enabled, ttCfg.AccountName, false, false)
 
-	if kkConn != nil {
-		kc, ok := cfg.Platforms["kick"]
-		if ok && kc.Enabled && kc.AccountName != "" {
-			_ = kkConn.Start(kc.AccountName)
-		} else {
-			_ = kkConn.Stop()
-		}
-	}
+	kkCfg, kkOK := cfg.Platforms["kick"]
+	syncPlatformConnector(kkConn, kkOK && kkCfg.Enabled, kkCfg.AccountName, false, false)
 }
 
 // TwitchConnector returns the underlying Twitch connector.

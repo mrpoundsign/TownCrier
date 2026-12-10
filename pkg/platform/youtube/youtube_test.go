@@ -15,6 +15,7 @@ import (
 )
 
 func TestNormalizeTarget(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		input       string
 		wantLiveURL string
@@ -59,6 +60,7 @@ func TestNormalizeTarget(t *testing.T) {
 }
 
 func TestExtractBootstrapTokens(t *testing.T) {
+	t.Parallel()
 	// 1. Valid active live stream with nested structures in videoDetails
 	liveHTML := `<html><script>var ytcfg = {"INNERTUBE_API_KEY":"AIzaSyTestKey123"}; var ytInitialPlayerResponse = {"videoDetails":{"videoId":"abc123xyz","title":"My Live Stream","thumbnail":{"thumbnails":[{"url":"https://example.com/thumb.jpg"}]},"isLive":true,"isLiveContent":true}}; var ytInitialData = {"contents":{"liveChatRenderer":{"continuations":[{"timedContinuationData":{"continuation":"0ofMyAModTestContToken","timeoutMs":2000}}]}}};</script></html>`
 	key, cont, ok := ExtractBootstrapTokens(liveHTML)
@@ -102,6 +104,7 @@ func TestExtractBootstrapTokens(t *testing.T) {
 }
 
 func TestParseLiveChatResponse(t *testing.T) {
+	t.Parallel()
 	nowUsec := strconv.FormatInt(time.Now().UnixMicro(), 10)
 	sampleJSON := fmt.Sprintf(`{
 		"continuationContents": {
@@ -299,6 +302,7 @@ func TestParseLiveChatResponse(t *testing.T) {
 }
 
 func TestConnectorLifecycleAndStream(t *testing.T) {
+	t.Parallel()
 	nowUsec := strconv.FormatInt(time.Now().UnixMicro(), 10)
 
 	mux := http.NewServeMux()
@@ -370,6 +374,7 @@ func TestConnectorLifecycleAndStream(t *testing.T) {
 }
 
 func TestParseYouTubeGiftRedemptionDonationAndRaid(t *testing.T) {
+	t.Parallel()
 	payload := []byte(`{
 		"continuationContents": {
 			"liveChatContinuation": {
@@ -438,6 +443,7 @@ func TestParseYouTubeGiftRedemptionDonationAndRaid(t *testing.T) {
 }
 
 func TestParseYouTubeGiftMessageViewModel(t *testing.T) {
+	t.Parallel()
 	payload := []byte(`{
 		"continuationContents": {
 			"liveChatContinuation": {
@@ -540,6 +546,7 @@ func TestParseYouTubeGiftMessageViewModel(t *testing.T) {
 }
 
 func TestExtractTextAndEmotesHighResAndEmojiIDFallback(t *testing.T) {
+	t.Parallel()
 	tr := textRuns{
 		Runs: []textRun{
 			{Text: "Nice "},

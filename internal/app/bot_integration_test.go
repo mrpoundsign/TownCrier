@@ -23,6 +23,9 @@ import (
 )
 
 func TestSessionBotRawEventBusConsumeAndVoiceTrigger(t *testing.T) {
+	t.Parallel()
+	_, withPlatforms := withTestPlatforms(t)
+
 	cfg := config.DefaultConfig()
 	cfg.TTS.Enabled = true
 	cfg.TTS.OutputMode = config.TTSModeAlwaysOn
@@ -76,8 +79,8 @@ func TestSessionBotRawEventBusConsumeAndVoiceTrigger(t *testing.T) {
 		},
 	}
 
-	s := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
-	defer func() { _ = s.Close() }()
+	s := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg), withPlatforms)
+	t.Cleanup(func() { _ = s.Close() })
 
 	memLog, err := eventlog.NewSQLiteBackend(":memory:")
 	require.NoError(t, err)
@@ -145,6 +148,7 @@ func TestSessionBotRawEventBusConsumeAndVoiceTrigger(t *testing.T) {
 }
 
 func TestSessionDeclaredSessionVarsResetOnStreamStart(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.Bot.Enabled = true
 	cfg.Bot.Variables = []config.BotVariableDef{
@@ -153,7 +157,7 @@ func TestSessionDeclaredSessionVarsResetOnStreamStart(t *testing.T) {
 	}
 
 	s := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
-	defer func() { _ = s.Close() }()
+	t.Cleanup(func() { _ = s.Close() })
 
 	memLog, err := eventlog.NewSQLiteBackend(":memory:")
 	require.NoError(t, err)
@@ -184,6 +188,9 @@ func TestSessionDeclaredSessionVarsResetOnStreamStart(t *testing.T) {
 }
 
 func TestSessionTriggerConsumeTTSLikeGuardAndRedemptionStatusBridge(t *testing.T) {
+	t.Parallel()
+	_, withPlatforms := withTestPlatforms(t)
+
 	var mu sync.Mutex
 	var patchCalls []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -257,8 +264,8 @@ func TestSessionTriggerConsumeTTSLikeGuardAndRedemptionStatusBridge(t *testing.T
 	}
 
 	secStore := secrets.NewMemoryStore()
-	s := NewSession(cfg, secStore, config.NewMemoryStore(cfg))
-	defer func() { _ = s.Close() }()
+	s := NewSession(cfg, secStore, config.NewMemoryStore(cfg), withPlatforms)
+	t.Cleanup(func() { _ = s.Close() })
 
 	require.NoError(t, s.twitchOAuth.SaveTokens(&twitch.TokenResponse{AccessToken: "tok", ExpiresIn: 3600}))
 	require.NoError(t, secStore.Set(twitch.SecretTwitchUserID, "111"))
@@ -325,6 +332,7 @@ func TestSessionTriggerConsumeTTSLikeGuardAndRedemptionStatusBridge(t *testing.T
 }
 
 func TestSessionPluginChatRDPlatformActions(t *testing.T) {
+	t.Parallel()
 	var (
 		mu          sync.Mutex
 		automodReqs []map[string]string
@@ -358,9 +366,10 @@ func TestSessionPluginChatRDPlatformActions(t *testing.T) {
 	ytCfg.AccountName = "@ytcreator"
 	cfg.Platforms["youtube"] = ytCfg
 
+	_, withPlatforms := withTestPlatforms(t)
 	secStore := secrets.NewMemoryStore()
-	s := NewSession(cfg, secStore, config.NewMemoryStore(cfg))
-	defer func() { _ = s.Close() }()
+	s := NewSession(cfg, secStore, config.NewMemoryStore(cfg), withPlatforms)
+	t.Cleanup(func() { _ = s.Close() })
 
 	require.NoError(t, s.twitchOAuth.SaveTokens(&twitch.TokenResponse{
 		AccessToken: "tok-chatrd",
@@ -437,7 +446,7 @@ func TestSessionPluginCommunityParityRPCs(t *testing.T) {
 	cfg.Bot.Enabled = true
 	cfg.Bot.Actions = []config.BotActionDef{{ID: "btn-1", Name: "Deck Button", Enabled: true}}
 	s := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
-	defer func() { _ = s.Close() }()
+	t.Cleanup(func() { _ = s.Close() })
 
 	var gotTitle, gotBody string
 	s.SetNotificationHandler(func(title, body string) {

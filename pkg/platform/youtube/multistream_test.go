@@ -19,6 +19,7 @@ import (
 )
 
 func TestExtractActiveLiveVideoIDs(t *testing.T) {
+	t.Parallel()
 	html := `<html><script>var ytInitialData = {
 		"contents": {
 			"items": [
@@ -57,6 +58,7 @@ func TestExtractActiveLiveVideoIDs(t *testing.T) {
 }
 
 func TestExtractWatchPageMetadata_Orientation(t *testing.T) {
+	t.Parallel()
 	t.Run("horizontal via streamingData", func(t *testing.T) {
 		html := `{"videoDetails":{"videoId":"HORIZ123456","title":"Main 16:9 Stream","isLive":true},"streamingData":{"adaptiveFormats":[{"width":1920,"height":1080}]}}`
 		info, live, found := ExtractWatchPageMetadata(html)
@@ -92,6 +94,7 @@ func TestExtractWatchPageMetadata_Orientation(t *testing.T) {
 }
 
 func TestSelectActiveBroadcasts_MultiAndDualFormatDedup(t *testing.T) {
+	t.Parallel()
 	items := []liveBroadcastItem{
 		{
 			ID: "VID_HORIZ",
@@ -151,6 +154,7 @@ func TestSelectActiveBroadcasts_MultiAndDualFormatDedup(t *testing.T) {
 }
 
 func TestConnector_MultiStreamDiscoveryAndMidStreamPickup(t *testing.T) {
+	t.Parallel()
 	var verticalLive atomic.Bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -256,6 +260,7 @@ func TestConnector_MultiStreamDiscoveryAndMidStreamPickup(t *testing.T) {
 }
 
 func TestModeration_MultiStreamDeleteAndBanAll(t *testing.T) {
+	t.Parallel()
 	chatIDH := base64.RawURLEncoding.EncodeToString([]byte("chat-horizontal"))
 	chatIDV := base64.RawURLEncoding.EncodeToString([]byte("chat-vertical"))
 

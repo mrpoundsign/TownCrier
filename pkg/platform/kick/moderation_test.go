@@ -14,6 +14,7 @@ import (
 )
 
 func TestKickOAuthPKCEAndModeration(t *testing.T) {
+	t.Parallel()
 	var deletedMsgID string
 	var banBody map[string]any
 	var liveQueriedSlug string
@@ -144,6 +145,7 @@ func TestKickOAuthPKCEAndModeration(t *testing.T) {
 }
 
 func TestKickTransientRefreshErrorPreservesTokens(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"error":"server_error"}`))

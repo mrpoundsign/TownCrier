@@ -17,6 +17,7 @@ import (
 )
 
 func TestParseEventSubNotification(t *testing.T) {
+	t.Parallel()
 	// 1. channel.follow
 	followJSON := json.RawMessage(`{
 		"user_id": "1234",
@@ -69,6 +70,7 @@ func TestParseEventSubNotification(t *testing.T) {
 }
 
 func TestEventSubEndToEndWebSocket(t *testing.T) {
+	t.Parallel()
 	var subMu sync.Mutex
 	var createdSubs []string
 
@@ -249,6 +251,7 @@ func TestEventSubEndToEndWebSocket(t *testing.T) {
 }
 
 func TestTwitchCheckChannelLiveHelixAndGQL(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	mux := http.NewServeMux()
@@ -320,6 +323,7 @@ func TestTwitchCheckChannelLiveHelixAndGQL(t *testing.T) {
 }
 
 func TestCheckUserFollowingAndTTLCache(t *testing.T) {
+	t.Parallel()
 	var apiHits int
 	var aliceFollowing = true
 	var mu sync.Mutex
@@ -395,6 +399,7 @@ func TestCheckUserFollowingAndTTLCache(t *testing.T) {
 }
 
 func TestParseEventSubChatNotifications(t *testing.T) {
+	t.Parallel()
 	// 1. Watch Streak via channel.chat.notification
 	streakRaw := json.RawMessage(`{
 		"broadcaster_user_id": "1001",
@@ -524,6 +529,7 @@ func TestParseEventSubChatNotifications(t *testing.T) {
 }
 
 func TestParseEventSubBitsUseAndAutomaticRedemptions(t *testing.T) {
+	t.Parallel()
 	// 1. channel.bits.use regular cheer is skipped (handled by channel.chat.message)
 	cheerSkipRaw := json.RawMessage(`{
 		"broadcaster_user_login": "mrpoundsign",
@@ -598,6 +604,7 @@ func TestParseEventSubBitsUseAndAutomaticRedemptions(t *testing.T) {
 }
 
 func TestEventSubDeduplicatesAutomaticRewardsAndPowerUps(t *testing.T) {
+	t.Parallel()
 	runDedupScenario := func(t *testing.T, rejectNewSubs bool) []*chat.Event {
 		t.Helper()
 		var subMu sync.Mutex
@@ -726,6 +733,7 @@ func TestEventSubDeduplicatesAutomaticRewardsAndPowerUps(t *testing.T) {
 }
 
 func TestEventSub401RefreshesAndRetriesSubscriptions(t *testing.T) {
+	t.Parallel()
 	var refreshCount atomic.Int32
 	var subMu sync.Mutex
 	var authedSubs int
@@ -814,6 +822,7 @@ func TestEventSub401RefreshesAndRetriesSubscriptions(t *testing.T) {
 }
 
 func TestEventSubKeepaliveReadDeadlineTriggersDisconnect(t *testing.T) {
+	t.Parallel()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/helix/eventsub/subscriptions", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
@@ -862,6 +871,7 @@ func TestEventSubKeepaliveReadDeadlineTriggersDisconnect(t *testing.T) {
 }
 
 func TestEventSubRevocationAuthorizationRevoked(t *testing.T) {
+	t.Parallel()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
@@ -910,6 +920,7 @@ func TestEventSubRevocationAuthorizationRevoked(t *testing.T) {
 }
 
 func TestCheckChannelLive401RefreshesAndRetries(t *testing.T) {
+	t.Parallel()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -951,6 +962,7 @@ func TestCheckChannelLive401RefreshesAndRetries(t *testing.T) {
 }
 
 func TestParseEventSubBotBadgeSignal(t *testing.T) {
+	t.Parallel()
 	botMsgJSON := json.RawMessage(`{
 		"broadcaster_user_id": "9999",
 		"broadcaster_user_login": "mrpoundsign",
@@ -995,6 +1007,7 @@ func TestParseEventSubBotBadgeSignal(t *testing.T) {
 }
 
 func TestParseEventSubUserColorAndLookupAvatarURL(t *testing.T) {
+	t.Parallel()
 	msgJSON := json.RawMessage(`{
 		"broadcaster_user_id": "9999",
 		"broadcaster_user_login": "mrpoundsign",
@@ -1061,6 +1074,7 @@ func TestParseEventSubUserColorAndLookupAvatarURL(t *testing.T) {
 }
 
 func TestParseEventSubOutgoingRaidAndReplyText(t *testing.T) {
+	t.Parallel()
 	t.Run("outgoing_raid", func(t *testing.T) {
 		raidJSON := json.RawMessage(`{
 			"from_broadcaster_user_id": "9999",

@@ -14,6 +14,7 @@ import (
 )
 
 func TestParseHelixCheermotesAndResolve(t *testing.T) {
+	t.Parallel()
 	payload := `{
 		"data": [
 			{
@@ -86,6 +87,7 @@ func TestParseHelixCheermotesAndResolve(t *testing.T) {
 }
 
 func TestExtractIRCCheermoteSpansAndConnector(t *testing.T) {
+	t.Parallel()
 	// Leading emoji tests UTF-8 rune offsets; Kappa is already an emote span so Kappa500 is only matched if non-overlapping.
 	text := "🔥 Kappa Cheer100! 4Head500"
 	existing := []chat.EmoteSpan{
@@ -129,6 +131,7 @@ func TestExtractIRCCheermoteSpansAndConnector(t *testing.T) {
 }
 
 func TestEventSubCheermoteAndNotificationFragments(t *testing.T) {
+	t.Parallel()
 	// 1. EventSub channel.chat.message with type == "cheermote"
 	cheerRaw := json.RawMessage(`{
 		"broadcaster_user_id": "1001",
@@ -194,6 +197,7 @@ func TestEventSubCheermoteAndNotificationFragments(t *testing.T) {
 }
 
 func TestFetchCheermotesFromHelix(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/helix/bits/cheermotes" {
 			http.NotFound(w, r)
