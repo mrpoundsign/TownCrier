@@ -380,8 +380,16 @@ func (v *LogsView) buildToastLayer() *fyne.Container {
 }
 
 func (v *LogsView) showErrorToast(reason string) {
+	v.showErrorToastWithTitle("Couldn't send message", reason)
+}
+
+func (v *LogsView) showErrorToastWithTitle(title, reason string) {
 	if v == nil || v.toastBox == nil || v.isClosed() {
 		return
+	}
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		cleanTitle = "Couldn't send message"
 	}
 	clean := strings.TrimSpace(reason)
 	if clean == "" {
@@ -390,7 +398,7 @@ func (v *LogsView) showErrorToast(reason string) {
 
 	uiRenderMu.Lock()
 	if v.toastTitleLbl != nil {
-		v.toastTitleLbl.SetText("Couldn't send message")
+		v.toastTitleLbl.SetText(cleanTitle)
 	}
 	if v.toastReasonLbl != nil {
 		v.toastReasonLbl.SetText(clean)

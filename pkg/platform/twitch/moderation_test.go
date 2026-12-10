@@ -3,6 +3,7 @@ package twitch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -188,5 +189,45 @@ func TestHelixModerationEndpoints(t *testing.T) {
 	}
 	if autoModID != "msg-hold-1" || autoModAct != "ALLOW" {
 		t.Errorf("unexpected automod resolve payload: id=%q action=%q", autoModID, autoModAct)
+	}
+}
+
+func TestResolveAutoModMessageNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/validate":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"user_id": "1001",
+				"login":   "mrpoundsign",
+			})
+		case "/helix/moderation/automod/message":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"Not Found","status":404,"message":"msg_id was not found"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	store := secrets.NewMemoryStore()
+	oauth := NewOAuthManager("test-client", store)
+	_ = oauth.SaveTokens(&TokenResponse{
+		AccessToken: "tok-123",
+		ExpiresIn:   3600,
+	})
+
+	conn := NewConnector(nil, nil, nil)
+	conn.SetOAuthManager(oauth)
+	conn.mu.Lock()
+	conn.channel = "mrpoundsign"
+	conn.helixBaseURL = srv.URL + "/helix"
+	conn.oauthValidateURL = srv.URL + "/validate"
+	conn.httpClient = srv.Client()
+	conn.mu.Unlock()
+
+	err := conn.ResolveAutoModMessage(context.Background(), "expired-msg-1", "ALLOW")
+	if !errors.Is(err, ErrAutoModMessageNotFound) {
+		t.Fatalf("expected ErrAutoModMessageNotFound, got %v", err)
 	}
 }
