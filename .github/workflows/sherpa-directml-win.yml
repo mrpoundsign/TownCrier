@@ -70,6 +70,16 @@ jobs:
             -DSHERPA_ONNX_ENABLE_TESTS=OFF `
             -DSHERPA_ONNX_ENABLE_CHECK=OFF
 
+          # VS 2026 MSVC rejects single-line `#if defined(__has_include_next) && __has_include_next(...)` (C7780/C1017).
+          Get-ChildItem -Path "build\_deps\espeak_ng-src\src\include\compat" -Filter "*.h" -ErrorAction SilentlyContinue | ForEach-Object {
+            $txt = Get-Content -Raw $_.FullName
+            if ($txt -match '__has_include_next') {
+              $fixed = $txt -replace '#\s*if[^\r\n]*__has_include_next[^\r\n]*', '#if 0'
+              Set-Content -NoNewline -Path $_.FullName -Value $fixed
+              Write-Host "Patched __has_include_next guard in $($_.Name)"
+            }
+          }
+
       - name: Build & Install DirectML Shared Libraries
         shell: pwsh
         run: |

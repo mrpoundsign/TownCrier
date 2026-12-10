@@ -37,11 +37,6 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Checkout Code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
-
       - name: Detect Code Changes
         id: changes
         run: |
@@ -50,7 +45,8 @@ jobs:
             exit 0
           fi
           BASE_SHA="${{ github.event.pull_request.base.sha }}"
-          CHANGED="$(git diff --name-only "${BASE_SHA}...HEAD")"
+          git fetch --no-tags --depth=1 origin "${BASE_SHA}"
+          CHANGED="$(git diff --name-only "${BASE_SHA}" HEAD)"
           echo "=== Changed files ==="
           echo "$CHANGED"
           if echo "$CHANGED" | grep -Eq '(^|/)(go\.mod|go\.sum|\.golangci\.yml|build\.sh)$|\.go$|^proto/|^assets/|^scripts/|^testdata/|^\.github/workflows/ci\.yml$'; then
