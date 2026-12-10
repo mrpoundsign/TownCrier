@@ -971,20 +971,9 @@ func (s *Session) SetOverlayObjectVisible(target, mode string) (bool, error) {
 	if err := s.UpdateConfig(func(c *config.Config) {
 		layout := ws.ParseUnifiedLayout(c.WebSocket.UnifiedLayoutJSON, pluginWidgets)
 		slot, ok := layout[key]
-		if !ok && !isCore && !strings.HasPrefix(key, "plugin:") {
+		if !ok {
 			opErr = fmt.Errorf("unknown unified overlay object %q", target)
 			return
-		}
-		if !ok {
-			slot = ws.UnifiedWidgetLayout{
-				X:       0,
-				Y:       0,
-				W:       30,
-				H:       20,
-				Z:       len(layout) + 1,
-				Scale:   100,
-				Visible: true,
-			}
 		}
 
 		curVisible := slot.Visible
@@ -1031,8 +1020,8 @@ func (s *Session) SetOverlayObjectVisible(target, mode string) (bool, error) {
 					changed = true
 				}
 			case "subtitles":
-				if !c.VoiceSubtitles.Enabled {
-					opErr = errors.New("cannot show Voice Subtitles overlay object while Voice Subtitles are disabled")
+				if !c.VoiceSubtitles.Enabled || !c.EffectiveVoiceDetectionEnabled() {
+					opErr = errors.New("cannot show Voice Subtitles overlay object while Voice Subtitles or Voice Detection are disabled")
 					return
 				}
 				if !c.WebSocket.SubtitlesOverlayEnabled {

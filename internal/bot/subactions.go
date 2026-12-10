@@ -207,7 +207,7 @@ func (e *Engine) templateCtx(st *execState) TemplateContext {
 			if vis, ok := e.bridge.IsOverlayObjectVisible(key); ok {
 				return strconv.FormatBool(vis), true
 			}
-			return "", true
+			return "", false
 		},
 		LookupChannelInfo: func(subject, field string) (string, bool) {
 			return e.resolveChannelInfoToken(st, subject, field)

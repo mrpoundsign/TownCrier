@@ -78,13 +78,25 @@ func TestSessionOverlayObjectVisibilityAndBotIntegration(t *testing.T) {
 	layout = ws.ParseUnifiedLayout(snap.WebSocket.UnifiedLayoutJSON, nil)
 	require.True(t, layout["chat"].Visible)
 
-	// Showing subtitles fails cleanly when VoiceSubtitles.Enabled is false.
+	// Showing subtitles fails cleanly when VoiceSubtitles.Enabled is false,
+	// or when VoiceSubtitles.Enabled is true but VoiceDetection is disabled.
 	_, err = sess.SetOverlayObjectVisible("subtitles", "show")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Voice Subtitles")
 
-	// Plugin widget keys can be hidden, toggled, and persisted even when plugin is offline.
+	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
+		c.VoiceSubtitles.Enabled = true
+		c.VoiceDetection.Enabled = new(false)
+	}))
+	_, err = sess.SetOverlayObjectVisible("subtitles", "show")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "Voice Detection")
+
+	// Offline plugin widget keys that already exist in UnifiedLayoutJSON can be hidden, toggled, and persisted.
 	const pluginKey = "plugin:com.example.dj:now_playing"
+	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
+		c.WebSocket.UnifiedLayoutJSON = `{"plugin:com.example.dj:now_playing":{"x":10,"y":10,"w":30,"h":20,"z":4,"scale":100,"visible":true}}`
+	}))
 	nextVis, err = sess.SetOverlayObjectVisible(pluginKey, "hide")
 	require.NoError(t, err)
 	require.False(t, nextVis)
@@ -96,9 +108,12 @@ func TestSessionOverlayObjectVisibilityAndBotIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, nextVis)
 
-	// Invalid target or mode fails cleanly.
+	// Invalid target (including bogus plugin: key) or mode fails cleanly without polluting UnifiedLayoutJSON.
 	_, err = sess.SetOverlayObjectVisible("does_not_exist", "toggle")
 	require.Error(t, err)
+	_, err = sess.SetOverlayObjectVisible("plugin:garbage", "show")
+	require.Error(t, err)
+	require.NotContains(t, sess.ConfigSnapshot().WebSocket.UnifiedLayoutJSON, "plugin:garbage")
 	_, err = sess.SetOverlayObjectVisible("tts", "invalid_mode")
 	require.Error(t, err)
 
