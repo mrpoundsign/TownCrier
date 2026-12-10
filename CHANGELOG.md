@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **STT Event Logging Mute & Wake Word Filtering (`internal/app`)**: Suppressed persistent `eventlog` STT recording (`recordSTTEventLog`) whenever the microphone is muted (`IsMicMuted()`) or when a standalone wake word arming event occurs (`WakeState == "armed"`), while continuing to pass the full transcript to wake-word / voice-command evaluation.
+
 ### Changed
 - **Live-Only Curated Plugin Catalog (`internal/pluginhost`, `internal/ui`)**: Removed the embedded fallback `catalog.json` so **Browse Plugins** always fetches and Ed25519-verifies the live `TownCrier-Plugins` catalog and surfaces fetch errors cleanly instead of serving stale bundled plugin versions.
 - **Dead Code Cleanup (`internal/app`, `internal/bot`, `internal/compat/streamerbot`, `internal/ui`, `pkg/platform/youtube`, `pkg/translate`, `pkg/tts`)**: Removed verified unused helpers (`linkUserTheme`, `timeMutedTheme`, `FormatSpokenLangOption`, `EncodeSBAE`, `DetectSentenceLang`, `IgnoreMatcher.ExpandedPhrases`, `IsBlendFamilySupported`, `ComputeModeNeedsFP32`) and superseded one-line legacy wrappers (`processUtteranceSamples`, `formatFollowAgeDuration`, `NewBackupImportDialog`, `declared*ConditionPresets`, `computeLogTableColumns`, `buildLogRowWithRef`, `discoverAuthenticatedBroadcast`, `NewFamilySherpaEngine`, `selectKokoroModelAndProvider`).
