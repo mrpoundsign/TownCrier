@@ -28,7 +28,176 @@ var (
 	nativeGreeterOnce  sync.Once
 	nativeGreeterBytes []byte
 	nativeGreeterErr   error
+
+	clampWasmOnce  sync.Once
+	clampWasmBytes []byte
+	clampWasmErr   error
+
+	micPluginOnce  sync.Once
+	micPluginBytes []byte
+	micPluginErr   error
 )
+
+func buildTempGoPluginBytes(moduleName, mainSrc, outName string, buildArgs []string, extraEnv ...string) ([]byte, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return nil, fmt.Errorf("getwd: %w", err)
+	}
+	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
+	buildDir, err := os.MkdirTemp("", "tc-test-plugin-*")
+	if err != nil {
+		return nil, fmt.Errorf("mkdirtemp: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(buildDir) }()
+
+	goSumSrc, err := os.ReadFile(filepath.Join(repoRoot, "go.sum"))
+	if err != nil {
+		return nil, fmt.Errorf("read go.sum: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(buildDir, "go.sum"), goSumSrc, 0o644); err != nil {
+		return nil, fmt.Errorf("write go.sum: %w", err)
+	}
+
+	modText := fmt.Sprintf("module %s\n\ngo 1.27\n\nrequire github.com/mrpoundsign/TownCrier v0.0.0\n\nreplace github.com/mrpoundsign/TownCrier => %s\n", moduleName, filepath.ToSlash(repoRoot))
+	if err := os.WriteFile(filepath.Join(buildDir, "go.mod"), []byte(modText), 0o644); err != nil {
+		return nil, fmt.Errorf("write go.mod: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(buildDir, "main.go"), []byte(mainSrc), 0o644); err != nil {
+		return nil, fmt.Errorf("write main.go: %w", err)
+	}
+
+	outPath := filepath.Join(buildDir, outName)
+	args := append(slices.Clone(buildArgs), "-o", outPath, ".")
+	cmd := exec.Command("go", args...)
+	cmd.Dir = buildDir
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("go build failed: %w: %s", err, string(out))
+	}
+	data, err := os.ReadFile(outPath)
+	if err != nil {
+		return nil, fmt.Errorf("read built plugin: %w", err)
+	}
+	return data, nil
+}
+
+func compiledClampWasmBytes(t *testing.T) []byte {
+	t.Helper()
+	clampWasmOnce.Do(func() {
+		const clampSrc = `package main
+
+import (
+	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+)
+
+type clampPlugin struct{ pluginsdk.BasePlugin }
+
+func (clampPlugin) Manifest() *pluginv1.Manifest {
+	return &pluginv1.Manifest{
+		Uuid:                 "com.example.clamp",
+		Name:                 "ClampWidget",
+		Version:              "1.0.0",
+		Author:               "Test",
+		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 4, Patch: 0, MinHostMinor: 4},
+		RequiredCapabilities: []string{"core.v1", "overlay.v1", "overlay.routes.v1", "overlay.widgets.v1"},
+		Permissions:          &pluginv1.Permissions{OverlayBroadcast: true},
+		OverlayWidgets: []*pluginv1.OverlayWidgetDescriptor{
+			{Id: "tiny", Name: "Tiny", EntryAsset: "index.html", DefaultW: 0.4, DefaultH: 0.4, MinW: 12, MinH: 14},
+			{Id: "huge", Name: "Huge", EntryAsset: "index.html", DefaultW: 120, DefaultH: 120, MinW: 120, MinH: 120},
+		},
+	}
+}
+
+func init() {
+	pluginsdk.Register(clampPlugin{})
+}
+
+func main() {}
+`
+		clampWasmBytes, clampWasmErr = buildTempGoPluginBytes(
+			"example.com/testclamp",
+			clampSrc,
+			"clamp.wasm",
+			[]string{"build", "-mod=mod", "-buildmode=c-shared"},
+			"GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0",
+		)
+	})
+	require.NoError(t, clampWasmErr)
+	require.NotEmpty(t, clampWasmBytes)
+	return clampWasmBytes
+}
+
+func compiledMicActivityPluginBytes(t *testing.T) []byte {
+	t.Helper()
+	micPluginOnce.Do(func() {
+		const pluginSrc = `package main
+
+import (
+	"sync"
+
+	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+)
+
+type micTestPlugin struct {
+	pluginsdk.BasePlugin
+	mu   sync.Mutex
+	host *pluginsdk.Host
+}
+
+func (p *micTestPlugin) Manifest() *pluginv1.Manifest {
+	return &pluginv1.Manifest{
+		Uuid:                 "com.example.testmic",
+		Name:                 "TestMic",
+		Version:              "1.0.0",
+		Author:               "Test",
+		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 1, Patch: 0, MinHostMinor: 1},
+		RequiredCapabilities: []string{"core.v1", "events.v1"},
+		SubscribedEvents:     []string{"mic_activity"},
+		Permissions:          &pluginv1.Permissions{ReadEvents: true},
+	}
+}
+
+func (p *micTestPlugin) Init(h *pluginsdk.Host) error {
+	p.mu.Lock()
+	p.host = h
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *micTestPlugin) OnMicActivity(ev *pluginv1.MicActivityEvent) error {
+	p.mu.Lock()
+	h := p.host
+	p.mu.Unlock()
+	if h != nil && ev != nil {
+		h.Logf("mic_active=%v", ev.GetActive())
+	}
+	return nil
+}
+
+func main() {
+	pluginsdk.Register(&micTestPlugin{})
+	pluginsdk.Run()
+}
+`
+		binName := "testmic"
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		micPluginBytes, micPluginErr = buildTempGoPluginBytes(
+			"example.com/testmicplugin",
+			pluginSrc,
+			binName,
+			[]string{"build", "-mod=mod"},
+		)
+	})
+	require.NoError(t, micPluginErr)
+	require.NotEmpty(t, micPluginBytes)
+	return micPluginBytes
+}
 
 func compiledNativeGreeterBytes(t *testing.T) []byte {
 	t.Helper()
@@ -175,82 +344,45 @@ func TestHandlePluginQueryEventLogs_ShowSTTAndOverlayWidgetClamp(t *testing.T) {
 	require.Len(t, resWithSTT.GetEntries(), 2)
 
 	// Verify ListPluginOverlayWidgets clamps sub-minimum DefaultW/DefaultH up to MinW/MinH.
-	tmpDir := t.TempDir()
-	loc := config.TestLocations(tmpDir)
-	pluginDir := filepath.Join(tmpDir, "plugins", "wasm")
-	require.NoError(t, os.MkdirAll(pluginDir, 0o755))
-
-	// Build a minimal WASM plugin declaring DefaultW=0.4, DefaultH=0.4 to test clamping.
-	buildDir := t.TempDir()
-	wd, err := os.Getwd()
-	require.NoError(t, err)
-	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
-	modText := fmt.Sprintf("module example.com/testclamp\n\ngo 1.27\n\nrequire github.com/mrpoundsign/TownCrier v0.0.0\n\nreplace github.com/mrpoundsign/TownCrier => %s\n", filepath.ToSlash(repoRoot))
-	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "go.mod"), []byte(modText), 0o644))
-	const clampSrc = `package main
-
-import (
-	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
-	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
-)
-
-type clampPlugin struct{ pluginsdk.BasePlugin }
-
-func (clampPlugin) Manifest() *pluginv1.Manifest {
-	return &pluginv1.Manifest{
-		Uuid:                 "com.example.clamp",
-		Name:                 "ClampWidget",
-		Version:              "1.0.0",
-		Author:               "Test",
-		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 4, Patch: 0, MinHostMinor: 4},
-		RequiredCapabilities: []string{"core.v1", "overlay.v1", "overlay.routes.v1", "overlay.widgets.v1"},
-		Permissions:          &pluginv1.Permissions{OverlayBroadcast: true},
-		OverlayWidgets: []*pluginv1.OverlayWidgetDescriptor{
-			{Id: "tiny", Name: "Tiny", EntryAsset: "index.html", DefaultW: 0.4, DefaultH: 0.4, MinW: 12, MinH: 14},
-			{Id: "huge", Name: "Huge", EntryAsset: "index.html", DefaultW: 120, DefaultH: 120, MinW: 120, MinH: 120},
-		},
-	}
-}
-
-func init() {
-	pluginsdk.Register(clampPlugin{})
-}
-
-func main() {}
-`
-	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "main.go"), []byte(clampSrc), 0o644))
-	wasmOut := filepath.Join(pluginDir, "clamp.wasm")
-	cmd := exec.Command("go", "build", "-mod=mod", "-buildmode=c-shared", "-o", wasmOut, ".")
-	cmd.Dir = buildDir
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
-	out, buildErr := cmd.CombinedOutput()
-	require.NoError(t, buildErr, "build clamp wasm failed: %s", string(out))
-
-	fileStore, err := config.NewFileStore(loc)
-	require.NoError(t, err)
-	require.NoError(t, fileStore.Save(cfg))
-	sess2 := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
-	defer func() { _ = sess2.Close() }()
-	require.NoError(t, sess2.PluginManager().Start())
-
-	widgets := sess2.ListPluginOverlayWidgets()
-	require.Len(t, widgets, 2)
-	byID := make(map[string]float64)
-	for _, w := range widgets {
-		switch w.WidgetID {
-		case "tiny":
-			require.Equal(t, 12.0, w.DefaultW)
-			require.Equal(t, 14.0, w.DefaultH)
-		case "huge":
-			require.Equal(t, 100.0, w.MinW)
-			require.Equal(t, 100.0, w.MinH)
-			require.Equal(t, 100.0, w.DefaultW)
-			require.Equal(t, 100.0, w.DefaultH)
+	t.Run("OverlayWidgetClamp", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("skipping Go compiler/WASM e2e plugin test in -short mode")
 		}
-		byID[w.WidgetID] = w.DefaultW
-	}
-	require.Contains(t, byID, "tiny")
-	require.Contains(t, byID, "huge")
+		tmpDir := t.TempDir()
+		loc := config.TestLocations(tmpDir)
+		pluginDir := filepath.Join(tmpDir, "plugins", "wasm")
+		require.NoError(t, os.MkdirAll(pluginDir, 0o755))
+
+		// Write cached WASM plugin declaring DefaultW=0.4, DefaultH=0.4 to test clamping.
+		wasmOut := filepath.Join(pluginDir, "clamp.wasm")
+		require.NoError(t, os.WriteFile(wasmOut, compiledClampWasmBytes(t), 0o644))
+
+		fileStore, err := config.NewFileStore(loc)
+		require.NoError(t, err)
+		require.NoError(t, fileStore.Save(cfg))
+		sess2 := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+		defer func() { _ = sess2.Close() }()
+		require.NoError(t, sess2.PluginManager().Start())
+
+		widgets := sess2.ListPluginOverlayWidgets()
+		require.Len(t, widgets, 2)
+		byID := make(map[string]float64)
+		for _, w := range widgets {
+			switch w.WidgetID {
+			case "tiny":
+				require.Equal(t, 12.0, w.DefaultW)
+				require.Equal(t, 14.0, w.DefaultH)
+			case "huge":
+				require.Equal(t, 100.0, w.MinW)
+				require.Equal(t, 100.0, w.MinH)
+				require.Equal(t, 100.0, w.DefaultW)
+				require.Equal(t, 100.0, w.DefaultH)
+			}
+			byID[w.WidgetID] = w.DefaultW
+		}
+		require.Contains(t, byID, "tiny")
+		require.Contains(t, byID, "huge")
+	})
 }
 
 func TestSessionShouldIgnoreForBotsOrViewers(t *testing.T) {
@@ -405,71 +537,6 @@ func TestSessionMicActivityPluginDispatch(t *testing.T) {
 		t.Skip("skipping Go compiler e2e plugin build in -short mode")
 	}
 
-	wd, err := os.Getwd()
-	require.NoError(t, err)
-	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
-
-	buildDir := t.TempDir()
-	goSumSrc, err := os.ReadFile(filepath.Join(repoRoot, "go.sum"))
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "go.sum"), goSumSrc, 0o644))
-
-	// Build a minimal native plugin subscribing to "mic_activity" using the local TownCrier module.
-	modText := fmt.Sprintf("module example.com/testmicplugin\n\ngo 1.27\n\nrequire github.com/mrpoundsign/TownCrier v0.0.0\n\nreplace github.com/mrpoundsign/TownCrier => %s\n", filepath.ToSlash(repoRoot))
-	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "go.mod"), []byte(modText), 0o644))
-
-	const pluginSrc = `package main
-
-import (
-	"sync"
-
-	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
-	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
-)
-
-type micTestPlugin struct {
-	pluginsdk.BasePlugin
-	mu   sync.Mutex
-	host *pluginsdk.Host
-}
-
-func (p *micTestPlugin) Manifest() *pluginv1.Manifest {
-	return &pluginv1.Manifest{
-		Uuid:                 "com.example.testmic",
-		Name:                 "TestMic",
-		Version:              "1.0.0",
-		Author:               "Test",
-		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 1, Patch: 0, MinHostMinor: 1},
-		RequiredCapabilities: []string{"core.v1", "events.v1"},
-		SubscribedEvents:     []string{"mic_activity"},
-		Permissions:          &pluginv1.Permissions{ReadEvents: true},
-	}
-}
-
-func (p *micTestPlugin) Init(h *pluginsdk.Host) error {
-	p.mu.Lock()
-	p.host = h
-	p.mu.Unlock()
-	return nil
-}
-
-func (p *micTestPlugin) OnMicActivity(ev *pluginv1.MicActivityEvent) error {
-	p.mu.Lock()
-	h := p.host
-	p.mu.Unlock()
-	if h != nil && ev != nil {
-		h.Logf("mic_active=%v", ev.GetActive())
-	}
-	return nil
-}
-
-func main() {
-	pluginsdk.Register(&micTestPlugin{})
-	pluginsdk.Run()
-}
-`
-	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "main.go"), []byte(pluginSrc), 0o644))
-
 	tmpDir := t.TempDir()
 	loc := config.TestLocations(tmpDir)
 	pluginDir := filepath.Join(tmpDir, "plugins", "native", "testmic")
@@ -480,10 +547,7 @@ func main() {
 		binName += ".exe"
 	}
 	binOut := filepath.Join(pluginDir, binName)
-	cmd := exec.Command("go", "build", "-mod=mod", "-o", binOut, ".")
-	cmd.Dir = buildDir
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build testmic plugin failed: %s", string(out))
+	require.NoError(t, os.WriteFile(binOut, compiledMicActivityPluginBytes(t), 0o755))
 
 	pluginManifest := `{
   "uuid": "com.example.testmic",

@@ -326,6 +326,9 @@ func (v *LogsView) resolveHeldMessage(ev twitch.AutoModHoldEvent, action string,
 				msg := fmt.Sprintf("Held message from @%s already expired or was resolved on Twitch.", uName)
 				v.setStatus(msg)
 				fyne.Do(func() {
+					if v.isClosed() {
+						return
+					}
 					v.renderHeldQueue()
 					v.RefreshQuery()
 					v.showErrorToastWithTitle("Held message expired", msg)
@@ -335,6 +338,9 @@ func (v *LogsView) resolveHeldMessage(ev twitch.AutoModHoldEvent, action string,
 			msg := fmt.Sprintf("AutoMod %s failed for @%s: %v", action, uName, err)
 			v.setStatus("Warning: " + msg)
 			fyne.Do(func() {
+				if v.isClosed() {
+					return
+				}
 				uiRenderMu.Lock()
 				for _, b := range btns {
 					if b != nil {
@@ -353,6 +359,9 @@ func (v *LogsView) resolveHeldMessage(ev twitch.AutoModHoldEvent, action string,
 			v.setStatus(fmt.Sprintf("Denied held message from @%s.", uName))
 		}
 		fyne.Do(func() {
+			if v.isClosed() {
+				return
+			}
 			v.hideErrorToast()
 			v.renderHeldQueue()
 			v.RefreshQuery()

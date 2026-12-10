@@ -3304,6 +3304,7 @@ func TestLogsViewHeldQueueButtonsTapAndDeduplication(t *testing.T) {
 
 	// Verify buttons sit inside the 480x514 canvas with positive size and tap Deny on the canvas.
 	drv := testApp.Driver()
+	uiRenderMu.Lock()
 	denyPos := drv.AbsolutePositionForObject(denyBtn)
 	denySz := denyBtn.Size()
 	require.Greater(t, denySz.Width, float32(10))
@@ -3311,6 +3312,7 @@ func TestLogsViewHeldQueueButtonsTapAndDeduplication(t *testing.T) {
 	require.LessOrEqual(t, denyPos.X+denySz.Width, float32(480)+1, "Deny button must fit within narrow pop-out width")
 
 	test.TapCanvas(popWin.Canvas(), fyne.NewPos(denyPos.X+denySz.Width/2, denyPos.Y+denySz.Height/2))
+	uiRenderMu.Unlock()
 
 	require.Eventually(t, func() bool {
 		mu.Lock()
@@ -3395,7 +3397,9 @@ func TestLogsViewHeldQueueButtonsTapAndDeduplication(t *testing.T) {
 
 	// Simulate transient Helix 500 -> shows error toast and re-enables Allow button.
 	statusCode.Store(http.StatusInternalServerError)
+	uiRenderMu.Lock()
 	test.Tap(mainBtns[0])
+	uiRenderMu.Unlock()
 	require.Eventually(t, func() bool {
 		uiRenderMu.Lock()
 		defer uiRenderMu.Unlock()
@@ -3412,7 +3416,9 @@ func TestLogsViewHeldQueueButtonsTapAndDeduplication(t *testing.T) {
 
 	// Successful retry clears the prior error toast and resolves held-main-1.
 	statusCode.Store(http.StatusNoContent)
+	uiRenderMu.Lock()
 	test.Tap(mainBtns[0])
+	uiRenderMu.Unlock()
 	require.Eventually(t, func() bool {
 		uiRenderMu.Lock()
 		defer uiRenderMu.Unlock()
@@ -3427,7 +3433,9 @@ func TestLogsViewHeldQueueButtonsTapAndDeduplication(t *testing.T) {
 	require.Len(t, mainBtns, 4)
 
 	statusCode.Store(http.StatusNotFound)
+	uiRenderMu.Lock()
 	test.Tap(mainBtns[0])
+	uiRenderMu.Unlock()
 	require.Eventually(t, func() bool {
 		uiRenderMu.Lock()
 		defer uiRenderMu.Unlock()

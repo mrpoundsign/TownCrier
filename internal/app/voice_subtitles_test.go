@@ -3,13 +3,11 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1460,31 +1458,16 @@ func TestSessionSTTEventLogSkipsMutedAndWakeWordEvents(t *testing.T) {
 	}
 }
 
-func TestSessionSTTDispatchesVoiceTranscriptToSubscribedPlugin(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping Go compiler e2e plugin build in -short mode")
-	}
+var (
+	sttPluginWasmOnce  sync.Once
+	sttPluginWasmBytes []byte
+	sttPluginWasmErr   error
+)
 
-	ctx := context.Background()
-	memLog, err := eventlog.NewSQLiteBackend(":memory:")
-	if err != nil {
-		t.Fatalf("NewSQLiteBackend failed: %v", err)
-	}
-	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, memLog)
-	defer func() { _ = logMgr.Close() }()
-
-	buildDir := t.TempDir()
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd failed: %v", err)
-	}
-	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
-	modText := fmt.Sprintf("module example.com/teststtplugin\n\ngo 1.27\n\nrequire github.com/mrpoundsign/TownCrier v0.0.0\n\nreplace github.com/mrpoundsign/TownCrier => %s\n", filepath.ToSlash(repoRoot))
-	if err := os.WriteFile(filepath.Join(buildDir, "go.mod"), []byte(modText), 0o644); err != nil {
-		t.Fatalf("write go.mod: %v", err)
-	}
-
-	const sttPluginSrc = `package main
+func compiledSTTPluginWasmBytes(t *testing.T) []byte {
+	t.Helper()
+	sttPluginWasmOnce.Do(func() {
+		const sttPluginSrc = `package main
 
 import (
 	"sync"
@@ -1535,9 +1518,35 @@ func init() {
 
 func main() {}
 `
-	if err := os.WriteFile(filepath.Join(buildDir, "main.go"), []byte(sttPluginSrc), 0o644); err != nil {
-		t.Fatalf("write main.go: %v", err)
+		sttPluginWasmBytes, sttPluginWasmErr = buildTempGoPluginBytes(
+			"example.com/teststtplugin",
+			sttPluginSrc,
+			"teststt.wasm",
+			[]string{"build", "-mod=mod", "-buildmode=c-shared"},
+			"GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0",
+		)
+	})
+	if sttPluginWasmErr != nil {
+		t.Fatalf("build teststt wasm failed: %v", sttPluginWasmErr)
 	}
+	if len(sttPluginWasmBytes) == 0 {
+		t.Fatalf("build teststt wasm produced empty binary")
+	}
+	return sttPluginWasmBytes
+}
+
+func TestSessionSTTDispatchesVoiceTranscriptToSubscribedPlugin(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler e2e plugin build in -short mode")
+	}
+
+	ctx := context.Background()
+	memLog, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend failed: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, memLog)
+	defer func() { _ = logMgr.Close() }()
 
 	tmpDir := t.TempDir()
 	loc := config.TestLocations(tmpDir)
@@ -1546,11 +1555,8 @@ func main() {}
 		t.Fatalf("MkdirAll: %v", err)
 	}
 	wasmOut := filepath.Join(pluginDir, "teststt.wasm")
-	cmd := exec.Command("go", "build", "-mod=mod", "-buildmode=c-shared", "-o", wasmOut, ".")
-	cmd.Dir = buildDir
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
-	if out, buildErr := cmd.CombinedOutput(); buildErr != nil {
-		t.Fatalf("build teststt wasm failed: %v\n%s", buildErr, string(out))
+	if err := os.WriteFile(wasmOut, compiledSTTPluginWasmBytes(t), 0o644); err != nil {
+		t.Fatalf("write teststt.wasm: %v", err)
 	}
 
 	cfg := config.DefaultConfig()
