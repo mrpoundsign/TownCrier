@@ -965,78 +965,20 @@ func (s *Session) SetOverlayObjectVisible(target, mode string) (bool, error) {
 		return false, fmt.Errorf("unknown unified overlay object %q", target)
 	}
 
+	// Fast-path check on current snapshot so no-ops and validation errors avoid ReloadConfig and config.json writes.
+	if snap := s.ConfigSnapshot(); snap != nil {
+		if preNext, preChanged, preErr := evalOverlayVisibilityChange(snap, key, isCore, target, normMode, pluginWidgets); preErr != nil {
+			return false, preErr
+		} else if !preChanged {
+			return preNext, nil
+		}
+	}
+
 	var opErr error
 	var nextVisible bool
 	var changed bool
 	if err := s.UpdateConfig(func(c *config.Config) {
-		layout := ws.ParseUnifiedLayout(c.WebSocket.UnifiedLayoutJSON, pluginWidgets)
-		slot, ok := layout[key]
-		if !ok {
-			opErr = fmt.Errorf("unknown unified overlay object %q", target)
-			return
-		}
-
-		curVisible := slot.Visible
-		if isCore {
-			_, ttsOn, chatOn, _ := c.EffectiveWebSocketFeatures()
-			subOn := c.EffectiveSubtitlesOverlayEnabled()
-			switch key {
-			case "tts":
-				curVisible = ttsOn && slot.Visible
-			case "chat":
-				curVisible = chatOn && slot.Visible
-			case "subtitles":
-				curVisible = subOn && slot.Visible
-			}
-		}
-
-		switch normMode {
-		case "show":
-			nextVisible = true
-		case "hide":
-			nextVisible = false
-		default:
-			nextVisible = !curVisible
-		}
-
-		if isCore && nextVisible {
-			switch key {
-			case "tts":
-				if !c.TTS.Enabled {
-					opErr = errors.New("cannot show Now Speaking overlay object while Text-to-Speech is disabled")
-					return
-				}
-				if !c.WebSocket.TTSOverlayEnabled {
-					c.WebSocket.TTSOverlayEnabled = true
-					changed = true
-				}
-			case "chat":
-				if !c.Logging.Enabled {
-					opErr = errors.New("cannot show Live Chat overlay object while Chat Logging is disabled")
-					return
-				}
-				if !c.WebSocket.ChatOverlayEnabled {
-					c.WebSocket.ChatOverlayEnabled = true
-					changed = true
-				}
-			case "subtitles":
-				if !c.VoiceSubtitles.Enabled || !c.EffectiveVoiceDetectionEnabled() {
-					opErr = errors.New("cannot show Voice Subtitles overlay object while Voice Subtitles or Voice Detection are disabled")
-					return
-				}
-				if !c.WebSocket.SubtitlesOverlayEnabled {
-					c.WebSocket.SubtitlesOverlayEnabled = true
-					changed = true
-				}
-			}
-		}
-
-		if slot.Visible != nextVisible || !ok {
-			slot.Visible = nextVisible
-			layout[key] = slot
-			c.WebSocket.UnifiedLayoutJSON = ws.MarshalUnifiedLayout(layout)
-			changed = true
-		}
+		nextVisible, changed, opErr = applyOverlayVisibilityChange(c, key, isCore, target, normMode, pluginWidgets)
 	}); err != nil {
 		return false, err
 	}
@@ -1060,4 +1002,79 @@ func (s *Session) SetOverlayObjectVisible(target, mode string) (bool, error) {
 		}
 	}
 	return nextVisible, nil
+}
+
+func evalOverlayVisibilityChange(cfg *config.Config, key string, isCore bool, target, normMode string, pluginWidgets []ws.PluginOverlayWidget) (bool, bool, error) {
+	if cfg == nil {
+		return false, false, errors.New("configuration unavailable")
+	}
+	return applyOverlayVisibilityChange(cfg.Clone(), key, isCore, target, normMode, pluginWidgets)
+}
+
+func applyOverlayVisibilityChange(c *config.Config, key string, isCore bool, target, normMode string, pluginWidgets []ws.PluginOverlayWidget) (nextVisible bool, changed bool, opErr error) {
+	layout := ws.ParseUnifiedLayout(c.WebSocket.UnifiedLayoutJSON, pluginWidgets)
+	slot, ok := layout[key]
+	if !ok {
+		return false, false, fmt.Errorf("unknown unified overlay object %q", target)
+	}
+
+	curVisible := slot.Visible
+	if isCore {
+		_, ttsOn, chatOn, _ := c.EffectiveWebSocketFeatures()
+		subOn := c.EffectiveSubtitlesOverlayEnabled()
+		switch key {
+		case "tts":
+			curVisible = ttsOn && slot.Visible
+		case "chat":
+			curVisible = chatOn && slot.Visible
+		case "subtitles":
+			curVisible = subOn && slot.Visible
+		}
+	}
+
+	switch normMode {
+	case "show":
+		nextVisible = true
+	case "hide":
+		nextVisible = false
+	default:
+		nextVisible = !curVisible
+	}
+
+	if isCore && nextVisible {
+		switch key {
+		case "tts":
+			if !c.TTS.Enabled {
+				return false, false, errors.New("cannot show Now Speaking overlay object while Text-to-Speech is disabled")
+			}
+			if !c.WebSocket.TTSOverlayEnabled {
+				c.WebSocket.TTSOverlayEnabled = true
+				changed = true
+			}
+		case "chat":
+			if !c.Logging.Enabled {
+				return false, false, errors.New("cannot show Live Chat overlay object while Chat Logging is disabled")
+			}
+			if !c.WebSocket.ChatOverlayEnabled {
+				c.WebSocket.ChatOverlayEnabled = true
+				changed = true
+			}
+		case "subtitles":
+			if !c.VoiceSubtitles.Enabled || !c.EffectiveVoiceDetectionEnabled() {
+				return false, false, errors.New("cannot show Voice Subtitles overlay object while Voice Subtitles or Voice Detection are disabled")
+			}
+			if !c.WebSocket.SubtitlesOverlayEnabled {
+				c.WebSocket.SubtitlesOverlayEnabled = true
+				changed = true
+			}
+		}
+	}
+
+	if slot.Visible != nextVisible {
+		slot.Visible = nextVisible
+		layout[key] = slot
+		c.WebSocket.UnifiedLayoutJSON = ws.MarshalUnifiedLayout(layout)
+		changed = true
+	}
+	return nextVisible, changed, nil
 }

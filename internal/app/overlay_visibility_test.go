@@ -117,6 +117,13 @@ func TestSessionOverlayObjectVisibilityAndBotIntegration(t *testing.T) {
 	_, err = sess.SetOverlayObjectVisible("tts", "invalid_mode")
 	require.Error(t, err)
 
+	// No-op show on an already-visible widget does not fire onOverlayLayoutChanged.
+	prevChanges := layoutChanged.Load()
+	nextVis, err = sess.SetOverlayObjectVisible("tts", "show")
+	require.NoError(t, err)
+	require.True(t, nextVis)
+	require.Equal(t, prevChanges, layoutChanged.Load())
+
 	// Executing through BotEngine persists visibility via HostBridge.
 	res, err := sess.BotEngine().TestActionByID(context.Background(), "act-hide-tts", nil)
 	require.NoError(t, err)
