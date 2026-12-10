@@ -384,10 +384,22 @@
     head.appendChild(createAvatar(entry, showUserAvatars, token));
     const user = document.createElement('span');
     user.className = 'user ' + plat;
-    user.textContent = (rawName || 'Chat') + (isLike || isAction ? '' : ':');
+    const baseName = rawName || 'Chat';
+    user.dataset.baseName = baseName;
+    user.dataset.isLike = isLike ? '1' : '0';
+    user.textContent = baseName + (isLike || isAction ? '' : ':');
     applyUserColor(user, entry.user_color);
     head.appendChild(user);
     return head;
+  }
+
+  function syncChatHeadPunctuation(head, isAction) {
+    if (!head) return;
+    const user = head.querySelector('.user');
+    if (!user) return;
+    const baseName = user.dataset.baseName || 'Chat';
+    const isLike = user.dataset.isLike === '1';
+    user.textContent = baseName + (isLike || isAction ? '' : ':');
   }
 
   function buildChatBody(entry, parsedAction, plat, parentEl) {
@@ -406,6 +418,9 @@
       const tr = document.createElement('span');
       tr.className = 'trans';
       const trBody = document.createElement('span');
+      if (parsedAction.isAction) {
+        trBody.className = 'msg-action';
+      }
       window.TownCrierEmotes.renderTextWithEmotes(trBody, rawText, emotes, plat);
       tr.appendChild(document.createTextNode('🌐 '));
       tr.appendChild(trBody);
@@ -422,6 +437,7 @@
       const candidate = lines[i];
       if (candidate === removedLine) continue;
       candidate.classList.remove('cont');
+      syncChatHeadPunctuation(head, candidate.dataset.isAction === '1');
       const st = candidate.querySelector('.status');
       if (st && st.nextSibling) {
         candidate.insertBefore(head, st.nextSibling);
@@ -516,6 +532,7 @@
     const line = document.createElement('div');
     line.className = 'msg-line';
     line.dataset.id = entry.id || '';
+    line.dataset.isAction = isAction ? '1' : '0';
     const st = buildChatStatus(entry, isLike, opts.outcomeIcon);
     line.appendChild(st);
 
@@ -525,6 +542,7 @@
         const prevTop = edge.querySelector('.msg-line');
         const prevHead = prevTop ? prevTop.querySelector('.msg-head') : null;
         if (prevHead) {
+          syncChatHeadPunctuation(prevHead, isAction);
           line.appendChild(prevHead);
           prevTop.classList.add('cont');
         } else {
