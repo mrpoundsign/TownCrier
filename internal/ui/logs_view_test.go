@@ -2,11 +2,16 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"image/color"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +22,8 @@ import (
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	"github.com/stretchr/testify/require"
+
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
@@ -3170,6 +3177,262 @@ func TestLogsViewSTTControlsRowRenderingAndRetention(t *testing.T) {
 	if !lv.logSTTCheck.Disabled() {
 		t.Fatal("expected logSTTCheck to be disabled when Enable Event Logging is unchecked")
 	}
+}
+
+func TestLogsViewHeldQueueButtonsTapAndDeduplication(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	var (
+		mu          sync.Mutex
+		statusCode  atomic.Int32
+		automodReqs []map[string]string
+	)
+	statusCode.Store(http.StatusNoContent)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/validate":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"user_id": "111", "login": "streamerchan"})
+		case "/moderation/automod/message":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			automodReqs = append(automodReqs, body)
+			mu.Unlock()
+			code := int(statusCode.Load())
+			w.WriteHeader(code)
+			if code >= 400 {
+				_, _ = fmt.Fprintf(w, `{"error":"err","status":%d,"message":"mock helix error"}`, code)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = false
+	secStore := secrets.NewMemoryStore()
+	sess := app.NewSession(cfg, secStore, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	require.NoError(t, sess.TwitchOAuth().SaveTokens(&twitch.TokenResponse{
+		AccessToken: "tok-ui-test",
+		ExpiresIn:   3600,
+		Scope:       []string{"moderator:manage:automod"},
+	}))
+	require.NoError(t, secStore.Set(twitch.SecretTwitchUserID, "111"))
+	require.NoError(t, secStore.Set(twitch.SecretTwitchUserLogin, "streamerchan"))
+	sess.TwitchConnector().SetEventSubEndpoints("", srv.URL, srv.URL+"/validate", srv.Client())
+	require.NoError(t, sess.TwitchConnector().SetChannel("streamerchan"))
+
+	var collectButtons func(obj fyne.CanvasObject, out *[]*widget.Button)
+	collectButtons = func(obj fyne.CanvasObject, out *[]*widget.Button) {
+		switch x := obj.(type) {
+		case *widget.Button:
+			*out = append(*out, x)
+		case *fyne.Container:
+			for _, child := range x.Objects {
+				collectButtons(child, out)
+			}
+		case *container.ThemeOverride:
+			collectButtons(x.Content, out)
+		}
+	}
+
+	// 1. Pop-out zero-chrome window at narrow width (480x514) with 125% chat scale:
+	//    verify all 4 buttons are laid out within canvas bounds, survive live chat renders,
+	//    and respond to real canvas taps.
+	popWin := testApp.NewWindow("Held Queue Popout")
+	popLV := NewLogsView(popWin, sess)
+	defer popLV.Close()
+	popWin.SetContent(popLV.buildZeroChrome(config.LiveLogPreset{
+		ID:        "held-pop-test",
+		Name:      "Current Live",
+		ChatScale: 125,
+	}))
+	popWin.Resize(fyne.NewSize(480, 514))
+	popWin.Show()
+
+	sess.HandleAutoModHold(&twitch.AutoModHoldEvent{
+		MessageID: "held-pop-1",
+		UserID:    "u1",
+		UserLogin: "pokoactual",
+		UserName:  "pokoactual",
+		Channel:   "streamerchan",
+		Text:      "one of shturman's guards landed a nade in my crotch",
+		Reason:    "AutoMod: sexwords (Lvl 1)",
+		Status:    "PENDING",
+		HeldAt:    time.Now().UTC(),
+	})
+
+	require.Eventually(t, func() bool {
+		uiRenderMu.Lock()
+		defer uiRenderMu.Unlock()
+		return popLV.heldQueueContainer.Visible() && len(popLV.heldQueueItemsBox.Objects) == 1
+	}, 2*time.Second, 20*time.Millisecond)
+
+	var btns []*widget.Button
+	uiRenderMu.Lock()
+	collectButtons(popLV.heldQueueItemsBox.Objects[0], &btns)
+	uiRenderMu.Unlock()
+	require.Len(t, btns, 4, "expected Allow, Deny, Timeout, Ban buttons")
+	allowBtn := btns[0]
+	denyBtn := btns[1]
+	require.Equal(t, "Allow", allowBtn.Text)
+	require.Equal(t, "Deny", denyBtn.Text)
+
+	// Verify signature deduplication keeps the exact same button widgets across live chat updates.
+	popLV.PushInMemoryEntry(eventlog.Entry{
+		ID:        "chat-while-held-1",
+		CreatedAt: time.Now(),
+		Platform:  "twitch",
+		UserName:  "chatter",
+		Kind:      "message",
+		RawText:   "hello chat",
+	})
+	popLV.renderEntries()
+
+	var btnsAfter []*widget.Button
+	uiRenderMu.Lock()
+	collectButtons(popLV.heldQueueItemsBox.Objects[0], &btnsAfter)
+	uiRenderMu.Unlock()
+	require.Len(t, btnsAfter, 4)
+	require.Same(t, allowBtn, btnsAfter[0], "live chat updates must not destroy/rebuild held action buttons")
+
+	// Verify buttons sit inside the 480x514 canvas with positive size and tap Deny on the canvas.
+	drv := testApp.Driver()
+	denyPos := drv.AbsolutePositionForObject(denyBtn)
+	denySz := denyBtn.Size()
+	require.Greater(t, denySz.Width, float32(10))
+	require.Greater(t, denySz.Height, float32(10))
+	require.LessOrEqual(t, denyPos.X+denySz.Width, float32(480)+1, "Deny button must fit within narrow pop-out width")
+
+	test.TapCanvas(popWin.Canvas(), fyne.NewPos(denyPos.X+denySz.Width/2, denyPos.Y+denySz.Height/2))
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		reqCount := len(automodReqs)
+		mu.Unlock()
+		uiRenderMu.Lock()
+		vis := popLV.heldQueueContainer.Visible()
+		uiRenderMu.Unlock()
+		return reqCount == 1 && !vis
+	}, 2*time.Second, 20*time.Millisecond)
+	mu.Lock()
+	require.Equal(t, map[string]string{"user_id": "111", "msg_id": "held-pop-1", "action": "DENY"}, automodReqs[0])
+	mu.Unlock()
+
+	popLV.Close()
+	popWin.Close()
+
+	// 2. Main LogsView.Build() window: verify Allow tap, 500 error toast + button re-enable, and 404 stale cleanup.
+	mainWin := testApp.NewWindow("Held Queue Main")
+	defer mainWin.Close()
+	mainLV := NewLogsView(mainWin, sess)
+	defer mainLV.Close()
+	mainWin.SetContent(mainLV.Build())
+	mainWin.Resize(fyne.NewSize(960, 640))
+	mainWin.Show()
+
+	sess.HandleAutoModHold(&twitch.AutoModHoldEvent{
+		MessageID: "held-main-1",
+		UserID:    "u2",
+		UserLogin: "viewer2",
+		UserName:  "Viewer2",
+		Channel:   "streamerchan",
+		Text:      "test held message",
+		Reason:    "AutoMod: aggression (Lvl 1)",
+		Status:    "PENDING",
+		HeldAt:    time.Now().UTC(),
+	})
+	require.Eventually(t, func() bool {
+		uiRenderMu.Lock()
+		defer uiRenderMu.Unlock()
+		return mainLV.heldQueueContainer.Visible() && len(mainLV.heldQueueItemsBox.Objects) == 1
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// Verify pending button disabled state survives row rebuilds when another held message arrives.
+	mainLV.setHeldMessagePending("held-main-1", true)
+	sess.HandleAutoModHold(&twitch.AutoModHoldEvent{
+		MessageID: "held-main-2",
+		UserID:    "u3",
+		UserLogin: "viewer3",
+		UserName:  "Viewer3",
+		Channel:   "streamerchan",
+		Text:      "second held message",
+		Reason:    "Blocked Term",
+		Status:    "PENDING",
+		HeldAt:    time.Now().UTC(),
+	})
+	require.Eventually(t, func() bool {
+		uiRenderMu.Lock()
+		defer uiRenderMu.Unlock()
+		return len(mainLV.heldQueueItemsBox.Objects) == 2
+	}, 2*time.Second, 20*time.Millisecond)
+
+	var row1Btns, row2Btns []*widget.Button
+	uiRenderMu.Lock()
+	collectButtons(mainLV.heldQueueItemsBox.Objects[0], &row1Btns)
+	collectButtons(mainLV.heldQueueItemsBox.Objects[1], &row2Btns)
+	require.Len(t, row1Btns, 4)
+	require.Len(t, row2Btns, 4)
+	require.True(t, row1Btns[0].Disabled(), "in-flight held row buttons must stay disabled across rebuilds")
+	require.False(t, row2Btns[0].Disabled(), "other held rows must remain enabled")
+	uiRenderMu.Unlock()
+
+	mainLV.setHeldMessagePending("held-main-1", false)
+	mainLV.renderHeldQueue()
+
+	var mainBtns []*widget.Button
+	uiRenderMu.Lock()
+	collectButtons(mainLV.heldQueueItemsBox.Objects[0], &mainBtns)
+	require.Len(t, mainBtns, 4)
+	require.False(t, mainBtns[0].Disabled())
+	uiRenderMu.Unlock()
+
+	// Simulate transient Helix 500 -> shows error toast and re-enables Allow button.
+	statusCode.Store(http.StatusInternalServerError)
+	test.Tap(mainBtns[0])
+	require.Eventually(t, func() bool {
+		uiRenderMu.Lock()
+		defer uiRenderMu.Unlock()
+		var curBtns []*widget.Button
+		collectButtons(mainLV.heldQueueItemsBox.Objects[0], &curBtns)
+		return mainLV.toastBox.Visible() && len(curBtns) == 4 && !curBtns[0].Disabled()
+	}, 2*time.Second, 20*time.Millisecond)
+	uiRenderMu.Lock()
+	require.Equal(t, "AutoMod action failed", mainLV.toastTitleLbl.Text)
+	require.True(t, mainLV.heldQueueContainer.Visible())
+	mainBtns = nil
+	collectButtons(mainLV.heldQueueItemsBox.Objects[0], &mainBtns)
+	uiRenderMu.Unlock()
+
+	// Successful retry clears the prior error toast and resolves held-main-1.
+	statusCode.Store(http.StatusNoContent)
+	test.Tap(mainBtns[0])
+	require.Eventually(t, func() bool {
+		uiRenderMu.Lock()
+		defer uiRenderMu.Unlock()
+		return len(mainLV.heldQueueItemsBox.Objects) == 1 && !mainLV.toastBox.Visible()
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// Simulate Helix 404 on remaining held-main-2 (already expired on Twitch) -> shows expired toast and removes stale row.
+	uiRenderMu.Lock()
+	mainBtns = nil
+	collectButtons(mainLV.heldQueueItemsBox.Objects[0], &mainBtns)
+	uiRenderMu.Unlock()
+	require.Len(t, mainBtns, 4)
+
+	statusCode.Store(http.StatusNotFound)
+	test.Tap(mainBtns[0])
+	require.Eventually(t, func() bool {
+		uiRenderMu.Lock()
+		defer uiRenderMu.Unlock()
+		return !mainLV.heldQueueContainer.Visible() && mainLV.toastBox.Visible() && mainLV.toastTitleLbl.Text == "Held message expired"
+	}, 2*time.Second, 20*time.Millisecond)
 }
 
 func TestLogsViewActionMessageItalicAndLegacyCTCPStripping(t *testing.T) {

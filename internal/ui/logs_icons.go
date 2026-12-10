@@ -325,34 +325,6 @@ var (
 			`</svg>`))
 
 	// Moderation & AutoMod Held-for-Review Icons
-	resBtnHeldAllow = fyne.NewStaticResource("btn_held_allow.svg", []byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 24" width="64" height="24">`+
-			`<rect x="1" y="1" width="62" height="22" rx="4" fill="#16A34A"/>`+
-			`<path d="M12.5 16.2L8.8 12.5l1.4-1.4 2.3 2.3 5.3-5.3 1.4 1.4-6.7 6.7z" fill="#FFFFFF"/>`+
-			`<text x="23" y="16" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="bold" fill="#FFFFFF">Allow</text>`+
-			`</svg>`))
-
-	resBtnHeldDeny = fyne.NewStaticResource("btn_held_deny.svg", []byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 62 24" width="62" height="24">`+
-			`<rect x="1" y="1" width="60" height="22" rx="4" fill="#E11D48"/>`+
-			`<path d="M17.2 9.2L14.4 12l2.8 2.8-1.4 1.4L13 13.4l-2.8 2.8-1.4-1.4L11.6 12 8.8 9.2l1.4-1.4L13 10.6l2.8-2.8 1.4 1.4z" fill="#FFFFFF"/>`+
-			`<text x="22" y="16" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="bold" fill="#FFFFFF">Deny</text>`+
-			`</svg>`))
-
-	resModTimeout = fyne.NewStaticResource("mod_timeout.svg", []byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
-			`<rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>`+
-			`<rect x="9.5" y="4.2" width="5" height="1.6" rx="0.8" fill="#E2E8F0"/>`+
-			`<path d="M12 7a6.5 6.5 0 1 0 6.5 6.5A6.5 6.5 0 0 0 12 7zm0 11.2a4.7 4.7 0 1 1 4.7-4.7 4.7 4.7 0 0 1-4.7 4.7zm-.8-7.7h1.6v3.4l2.4 1.4-.8 1.3-3.2-1.9V10.5z" fill="#E2E8F0"/>`+
-			`</svg>`))
-
-	resModBan = fyne.NewStaticResource("mod_ban.svg", []byte(
-		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
-			`<rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="#2A1620" stroke="#7F293B" stroke-width="1.2"/>`+
-			`<circle cx="12" cy="12" r="6.2" fill="none" stroke="#F87171" stroke-width="2.1"/>`+
-			`<line x1="7.7" y1="16.3" x2="16.3" y2="7.7" stroke="#F87171" stroke-width="2.1" stroke-linecap="round"/>`+
-			`</svg>`))
-
 	resFilterHeld = fyne.NewStaticResource("filter_held.svg", []byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
 			`<path d="M12 2L4 5v6.1c0 5 3.4 9.7 8 10.9 4.6-1.2 8-5.9 8-10.9V5l-8-3z" fill="#F59E0B"/>`+

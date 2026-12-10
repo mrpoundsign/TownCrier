@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+// ErrAutoModMessageNotFound indicates Twitch Helix returned 404 for an AutoMod held message
+// because it already expired (5-minute window) or was resolved by another moderator.
+var ErrAutoModMessageNotFound = errors.New("automod held message not found or already resolved")
+
 // AutoModHoldEvent represents an inbound Twitch EventSub automod.message.hold or automod.message.update (v2) event.
 type AutoModHoldEvent struct {
 	MessageID            string    `json:"message_id"`
@@ -358,7 +362,11 @@ func (c *Connector) ResolveAutoModMessage(ctx context.Context, msgID string, act
 
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("twitch automod resolve status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		msg := strings.TrimSpace(string(body))
+		if resp.StatusCode == http.StatusNotFound {
+			return fmt.Errorf("%w (status %d): %s", ErrAutoModMessageNotFound, resp.StatusCode, msg)
+		}
+		return fmt.Errorf("twitch automod resolve status %d: %s", resp.StatusCode, msg)
 	}
 	return nil
 }

@@ -118,38 +118,38 @@ type LogsView struct {
 	window  fyne.Window
 	session *app.Session
 
-	mu                sync.Mutex
-	closed            bool
-	entries           []eventlog.Entry
-	totalCount        int
-	currentPage       int
-	pageSize          int
-	liveTail          bool
-	zeroChrome        bool
-	dashboardMode     bool
-	loadingMore       bool
+	mu                  sync.Mutex
+	closed              bool
+	entries             []eventlog.Entry
+	totalCount          int
+	currentPage         int
+	pageSize            int
+	liveTail            bool
+	zeroChrome          bool
+	dashboardMode       bool
+	loadingMore         bool
 	loadedOlderChunks   bool
 	scrolledFromTop     bool
 	pendingScrollToLive bool
 	activeSpeakingID    string
-	hideBots          bool
-	showSummary       bool
-	showSTT           bool
-	fromDate          *time.Time
-	toDate            *time.Time
-	unsubLive         func()
-	unsubHeld         func()
-	searchTimer        *time.Timer
-	renderTimer        *time.Timer
-	liveRenderCoalesce time.Duration
-	renderWG           sync.WaitGroup
-	tabActive         bool
-	renderDirty       bool
-	renderCount       uint64
-	queryCancel       context.CancelFunc
-	loadMoreCancel    context.CancelFunc
-	querySeq          uint64
-	initializing      bool
+	hideBots            bool
+	showSummary         bool
+	showSTT             bool
+	fromDate            *time.Time
+	toDate              *time.Time
+	unsubLive           func()
+	unsubHeld           func()
+	searchTimer         *time.Timer
+	renderTimer         *time.Timer
+	liveRenderCoalesce  time.Duration
+	renderWG            sync.WaitGroup
+	tabActive           bool
+	renderDirty         bool
+	renderCount         uint64
+	queryCancel         context.CancelFunc
+	loadMoreCancel      context.CancelFunc
+	querySeq            uint64
+	initializing        bool
 
 	liveTailCheck    *widget.Check
 	hideBotsCheck    *widget.Check
@@ -222,6 +222,8 @@ type LogsView struct {
 	heldQueueToggleBtn *widget.Button
 	heldQueueItemsBox  *fyne.Container
 	heldQueueExpanded  bool
+	heldQueueSig       string
+	heldPending        map[string]struct{}
 
 	summaryLabel     *widget.Label
 	hoverInfoLabel   *hoverCellLabel
@@ -533,7 +535,7 @@ func (v *LogsView) chatScaleFactor() float32 {
 }
 
 var (
-	logScrollDirOptions = []string{"Scroll Down (Newest at Top)", "Scroll Up (Newest at Bottom)"}
+	logScrollDirOptions  = []string{"Scroll Down (Newest at Top)", "Scroll Up (Newest at Bottom)"}
 	logSummaryPosOptions = []string{"Top (Default)", "Bottom"}
 )
 
@@ -2890,116 +2892,116 @@ func (v *LogsView) subscribeLiveTail() {
 	v.mu.Lock()
 	v.closed = false
 	v.mu.Unlock()
-	if v.session == nil || v.session.EventLogger() == nil {
+	if v.session == nil {
 		return
 	}
 
-	unsub := v.session.EventLogger().Subscribe(func(ev eventlog.LiveUpdate) {
-		if ev.Kind == eventlog.LiveUpdateAppend && ev.Entry != nil && ev.Entry.SessionID > 0 {
-			v.mu.Lock()
-			prevLatest := v.latestSessionID
-			selectedMode := v.selectedSessionID
-			if ev.Entry.SessionID > v.latestSessionID {
-				v.latestSessionID = ev.Entry.SessionID
-			}
-			newLatest := v.latestSessionID
-			v.mu.Unlock()
-
-			if newLatest != prevLatest {
-				fyne.Do(func() {
-					v.refreshSessionDropdown()
-				})
-				if selectedMode == sessionIDLatest {
-					v.RefreshQuery()
-					return
-				}
-			}
-		}
-
-		v.mu.Lock()
-		isLive := v.liveTail && v.currentPage == 0
-		v.mu.Unlock()
-		if !isLive {
-			return
-		}
-
-		filter := v.currentFilter()
-
-		switch ev.Kind {
-		case eventlog.LiveUpdateAppend:
-			if ev.Entry == nil || !entryMatchesFilter(*ev.Entry, filter) {
-				return
-			}
-			v.mu.Lock()
-			v.entries = append([]eventlog.Entry{*ev.Entry}, v.entries...)
-			trimLimit := max(maxLiveTailRows, filter.Limit)
-			if !v.loadedOlderChunks && !v.scrolledFromTop && len(v.entries) > trimLimit {
-				v.entries = v.entries[:trimLimit]
-			}
-			if !v.scrolledFromTop {
-				v.pendingScrollToLive = true
-			}
-			v.totalCount++
-			if !filter.SkipSummary {
-				v.summary.AddEntry(*ev.Entry)
-			}
-			v.mu.Unlock()
-
-			v.scheduleLiveRender()
-
-		case eventlog.LiveUpdateOutcome:
-			v.mu.Lock()
-			tabActive := v.tabActive && !v.closed
-			updated := false
-			for i := range v.entries {
-				if v.entries[i].ID == ev.EventID {
-					v.entries[i].Spoken = ev.Update.Spoken
-					v.entries[i].Outcome = ev.Update.Outcome
-					v.entries[i].OutcomeDetail = ev.Update.OutcomeDetail
-					if ev.Update.Speed > 0 {
-						v.entries[i].Speed = ev.Update.Speed
-					}
-					v.entries[i].UpdatedAt = ev.Update.UpdatedAt
-					updated = true
-					break
-				}
-			}
-			v.mu.Unlock()
-
-			if !tabActive {
+	if v.session.EventLogger() != nil {
+		unsub := v.session.EventLogger().Subscribe(func(ev eventlog.LiveUpdate) {
+			if ev.Kind == eventlog.LiveUpdateAppend && ev.Entry != nil && ev.Entry.SessionID > 0 {
 				v.mu.Lock()
-				v.renderDirty = true
+				prevLatest := v.latestSessionID
+				selectedMode := v.selectedSessionID
+				if ev.Entry.SessionID > v.latestSessionID {
+					v.latestSessionID = ev.Entry.SessionID
+				}
+				newLatest := v.latestSessionID
 				v.mu.Unlock()
+
+				if newLatest != prevLatest {
+					fyne.Do(func() {
+						v.refreshSessionDropdown()
+					})
+					if selectedMode == sessionIDLatest {
+						v.RefreshQuery()
+						return
+					}
+				}
+			}
+
+			v.mu.Lock()
+			isLive := v.liveTail && v.currentPage == 0
+			v.mu.Unlock()
+			if !isLive {
 				return
 			}
 
-			if updated {
-				// If an outcome filter is active (e.g. Spoken Only), re-run query so newly spoken items appear
-				if filter.OutcomeMode != "" && filter.OutcomeMode != eventlog.FilterOutcomeAll {
-					v.RefreshQuery()
+			filter := v.currentFilter()
+
+			switch ev.Kind {
+			case eventlog.LiveUpdateAppend:
+				if ev.Entry == nil || !entryMatchesFilter(*ev.Entry, filter) {
 					return
 				}
+				v.mu.Lock()
+				v.entries = append([]eventlog.Entry{*ev.Entry}, v.entries...)
+				trimLimit := max(maxLiveTailRows, filter.Limit)
+				if !v.loadedOlderChunks && !v.scrolledFromTop && len(v.entries) > trimLimit {
+					v.entries = v.entries[:trimLimit]
+				}
+				if !v.scrolledFromTop {
+					v.pendingScrollToLive = true
+				}
+				v.totalCount++
+				if !filter.SkipSummary {
+					v.summary.AddEntry(*ev.Entry)
+				}
+				v.mu.Unlock()
+
 				v.scheduleLiveRender()
-			} else if filter.OutcomeMode == eventlog.FilterOutcomeSpokenOnly || filter.OutcomeMode == eventlog.FilterOutcomeDroppedQueue {
-				v.RefreshQuery()
+
+			case eventlog.LiveUpdateOutcome:
+				v.mu.Lock()
+				tabActive := v.tabActive && !v.closed
+				updated := false
+				for i := range v.entries {
+					if v.entries[i].ID == ev.EventID {
+						v.entries[i].Spoken = ev.Update.Spoken
+						v.entries[i].Outcome = ev.Update.Outcome
+						v.entries[i].OutcomeDetail = ev.Update.OutcomeDetail
+						if ev.Update.Speed > 0 {
+							v.entries[i].Speed = ev.Update.Speed
+						}
+						v.entries[i].UpdatedAt = ev.Update.UpdatedAt
+						updated = true
+						break
+					}
+				}
+				v.mu.Unlock()
+
+				if !tabActive {
+					v.mu.Lock()
+					v.renderDirty = true
+					v.mu.Unlock()
+					return
+				}
+
+				if updated {
+					// If an outcome filter is active (e.g. Spoken Only), re-run query so newly spoken items appear
+					if filter.OutcomeMode != "" && filter.OutcomeMode != eventlog.FilterOutcomeAll {
+						v.RefreshQuery()
+						return
+					}
+					v.scheduleLiveRender()
+				} else if filter.OutcomeMode == eventlog.FilterOutcomeSpokenOnly || filter.OutcomeMode == eventlog.FilterOutcomeDroppedQueue {
+					v.RefreshQuery()
+				}
 			}
-		}
-	})
-
-	v.mu.Lock()
-	v.unsubLive = unsub
-	v.mu.Unlock()
-
-	if v.session != nil {
-		unsubHeld := v.session.SubscribeHeldMessages(func() {
-			fyne.Do(func() {
-				v.renderHeldQueue()
-			})
 		})
+
 		v.mu.Lock()
-		v.unsubHeld = unsubHeld
+		v.unsubLive = unsub
 		v.mu.Unlock()
 	}
+
+	unsubHeld := v.session.SubscribeHeldMessages(func() {
+		fyne.Do(func() {
+			v.renderHeldQueue()
+		})
+	})
+	v.mu.Lock()
+	v.unsubHeld = unsubHeld
+	v.mu.Unlock()
 }
 
 func entryMatchesFilter(e eventlog.Entry, f eventlog.QueryFilter) bool {
