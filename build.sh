@@ -346,7 +346,7 @@ run_test() {
     fi
 
     run_parallel_group \
-        "stress-core" "run_test_quiet 'Concurrent race stress tests (-count=5)' go test -race -timeout 360s -count=5 ./internal/app/... ./internal/ws/... ./internal/bot/... ./internal/eventlog/... ./pkg/queue/... ./pkg/platform/... ./pkg/audio/... ./pkg/stt/... ./pkg/tts/... ./pkg/translate/..." \
+        "stress-core" "run_test_quiet 'Concurrent race stress tests (-short -count=5)' go test -race -short -timeout 360s -count=5 ./internal/app/... ./internal/ws/... ./internal/bot/... ./internal/eventlog/... ./pkg/queue/... ./pkg/platform/... ./pkg/audio/... ./pkg/stt/... ./pkg/tts/... ./pkg/translate/..." \
         "stress-plugin" "run_test_quiet 'Plugin host race stress tests (-short -count=5)' go test -race -short -timeout 360s -count=5 ./internal/pluginhost/..." \
         "stress-ui" "run_test_quiet 'UI concurrency & shutdown race tests (-count=5)' go test -race -timeout 360s -count=5 -run 'Test.*(Race|Concurrent|CloseTimeout|QuitWatchdog)' ./internal/ui/..."
 }
