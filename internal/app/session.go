@@ -123,6 +123,7 @@ type Session struct {
 
 	heldMu        sync.Mutex
 	heldMessages  []twitch.AutoModHoldEvent
+	heldResolving map[string]struct{}
 	heldListeners map[uint64]func()
 	heldSubSeq    atomic.Uint64
 

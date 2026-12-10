@@ -69,6 +69,11 @@ func (s *Session) HandleAutoModHold(ev *twitch.AutoModHoldEvent) {
 	}
 
 	status := strings.ToUpper(strings.TrimSpace(ev.Status))
+	logStatus := status
+	if logStatus == "" {
+		logStatus = "PENDING"
+	}
+	log.Printf("[Moderation] Twitch AutoMod event (status=%s, id=%s, user=%s, reason=%q)", logStatus, ev.MessageID, ev.UserLogin, ev.Reason)
 	if status == "" || status == "PENDING" {
 		s.heldMu.Lock()
 		exists := false
@@ -169,23 +174,58 @@ func (s *Session) removeHeldMessageByID(msgID string) *twitch.AutoModHoldEvent {
 // ResolveHeldMessage calls Twitch Helix POST /moderation/automod/message ("ALLOW" or "DENY")
 // and updates the local Held-for-Review queue and TTS pipeline.
 func (s *Session) ResolveHeldMessage(ctx context.Context, msgID string, action string) error {
+	cleanMsgID := strings.TrimSpace(msgID)
+	if cleanMsgID == "" {
+		return errors.New("empty held message ID")
+	}
 	cleanAction := strings.ToUpper(strings.TrimSpace(action))
 	if cleanAction != "ALLOW" && cleanAction != "DENY" {
 		return fmt.Errorf("invalid action %q", action)
 	}
+
+	s.heldMu.Lock()
+	if s.heldResolving == nil {
+		s.heldResolving = make(map[string]struct{})
+	}
+	if _, busy := s.heldResolving[cleanMsgID]; busy {
+		s.heldMu.Unlock()
+		return fmt.Errorf("held message %s resolution already in progress", cleanMsgID)
+	}
+	s.heldResolving[cleanMsgID] = struct{}{}
+	s.heldMu.Unlock()
+	defer func() {
+		s.heldMu.Lock()
+		delete(s.heldResolving, cleanMsgID)
+		s.heldMu.Unlock()
+	}()
+
 	if s.twitchConnector != nil && s.twitchOAuth != nil && s.twitchOAuth.HasToken() {
-		if err := s.twitchConnector.ResolveAutoModMessage(ctx, msgID, cleanAction); err != nil {
+		if err := s.twitchConnector.ResolveAutoModMessage(ctx, cleanMsgID, cleanAction); err != nil {
+			log.Printf("[Moderation] Twitch AutoMod %s failed (id=%s): %v", cleanAction, cleanMsgID, err)
+			if errors.Is(err, twitch.ErrAutoModMessageNotFound) {
+				if removed := s.removeHeldMessageByID(cleanMsgID); removed != nil {
+					if elog := s.EventLogger(); elog != nil {
+						_ = elog.UpdateOutcome(ctx, "held-"+cleanMsgID, eventlog.OutcomeUpdate{
+							Spoken:        false,
+							Outcome:       eventlog.OutcomeDroppedModeration,
+							OutcomeDetail: "AutoMod Expired / Already Resolved",
+							UpdatedAt:     time.Now().UTC(),
+						})
+					}
+				}
+			}
 			return err
 		}
 	}
+	log.Printf("[Moderation] Twitch AutoMod %s succeeded (id=%s)", cleanAction, cleanMsgID)
 
-	removed := s.removeHeldMessageByID(msgID)
+	removed := s.removeHeldMessageByID(cleanMsgID)
 	if elog := s.EventLogger(); elog != nil {
 		detail := "AutoMod Denied by moderator"
 		if cleanAction == "ALLOW" {
 			detail = "AutoMod Approved by moderator"
 		}
-		_ = elog.UpdateOutcome(ctx, "held-"+msgID, eventlog.OutcomeUpdate{
+		_ = elog.UpdateOutcome(ctx, "held-"+cleanMsgID, eventlog.OutcomeUpdate{
 			Spoken:        false,
 			Outcome:       eventlog.OutcomeDroppedModeration,
 			OutcomeDetail: detail,
