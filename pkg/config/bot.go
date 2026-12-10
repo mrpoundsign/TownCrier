@@ -173,6 +173,7 @@ type BotActionDef struct {
 //   - "foreach": list_source, target_action_id, item_var, delay_ms, stop_on_break
 //   - "repeat": repeat_count, target_action_id, delay_ms, stop_on_break
 //   - "overlay_broadcast": plugin_uuid, event_name, payload
+//   - "overlay_visibility": target (unified overlay widget key), mode ("toggle"|"show"|"hide")
 //   - "obs": obs_operation, scene, source, item_enabled, input, muted, text
 //   - "voice_subtitles": operation ("pause"|"resume"|"toggle"|"clear")
 //   - "plugin_action": plugin_uuid, plugin_action_id, params

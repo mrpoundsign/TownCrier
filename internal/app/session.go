@@ -83,8 +83,9 @@ type Session struct {
 	onKickStatus      func(status string, detail string)
 	onEventDispatched func(event *chat.Event, voiceID string)
 	onTTSModeState    func(mode string, speakingActive bool, userIdle bool)
-	onVolumeChanged   func(vol float32)
-	wsServer          *ws.Server
+	onVolumeChanged      func(vol float32)
+	onOverlayLayoutChanged func()
+	wsServer             *ws.Server
 	pluginMgr         *pluginhost.Manager
 	botEngine         *bot.Engine
 	sbServer          *streamerbot.WSServer
@@ -479,6 +480,8 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 				}
 				s.broadcastStreamerBotCustomEvent(eventName, jsonPayload)
 			},
+			SetOverlayObjectVisible: s.SetOverlayObjectVisible,
+			IsOverlayObjectVisible:  s.IsOverlayObjectVisible,
 			RunPluginAction: func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error) {
 				if s.pluginMgr == nil {
 					return false, args, errors.New("plugin manager unavailable")

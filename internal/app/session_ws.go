@@ -36,6 +36,13 @@ func (s *Session) SetOnVolumeChanged(fn func(vol float32)) {
 	s.onVolumeChanged = fn
 }
 
+// SetOnOverlayLayoutChanged registers a callback invoked when an action updates Unified Overlay visibility.
+func (s *Session) SetOnOverlayLayoutChanged(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onOverlayLayoutChanged = fn
+}
+
 // WebSocketAuthToken returns the shared WebSocket/HTTP auth token from OS Keyring,
 // falling back to any legacy plaintext config.WebSocket.AuthToken value.
 func (s *Session) WebSocketAuthToken() string {
@@ -868,4 +875,189 @@ func (s *Session) ExecuteQueueAction(action controlv1.QueueAction) error {
 		return errors.New("unsupported queue action")
 	}
 	return nil
+}
+
+func resolveUnifiedOverlayTarget(raw string, pluginWidgets []ws.PluginOverlayWidget) (key string, isCore bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "tts", "now_speaking", "now speaking":
+		return "tts", true
+	case "chat", "live_chat", "live chat":
+		return "chat", true
+	case "subtitles", "voice_subtitles", "voice subtitles", "cc":
+		return "subtitles", true
+	}
+	for _, pw := range pluginWidgets {
+		if strings.EqualFold(pw.Key, trimmed) {
+			return pw.Key, false
+		}
+	}
+	var matchedKey string
+	matchCount := 0
+	for _, pw := range pluginWidgets {
+		if strings.EqualFold(pw.WidgetID, trimmed) || strings.EqualFold(pw.Name, trimmed) {
+			matchedKey = pw.Key
+			matchCount++
+		}
+	}
+	if matchCount == 1 {
+		return matchedKey, false
+	}
+	if strings.HasPrefix(lower, "plugin:") {
+		return "plugin:" + trimmed[len("plugin:"):], false
+	}
+	return "", false
+}
+
+// IsOverlayObjectVisible reports whether a Unified OBS Overlay widget is currently visible.
+func (s *Session) IsOverlayObjectVisible(target string) (bool, bool) {
+	cfg := s.ConfigSnapshot()
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	pluginWidgets := s.ListPluginOverlayWidgets()
+	key, isCore := resolveUnifiedOverlayTarget(target, pluginWidgets)
+	if key == "" {
+		return false, false
+	}
+	layout := ws.ParseUnifiedLayout(cfg.WebSocket.UnifiedLayoutJSON, pluginWidgets)
+	slot, ok := layout[key]
+	if !ok {
+		return false, false
+	}
+	if isCore {
+		_, ttsOn, chatOn, _ := cfg.EffectiveWebSocketFeatures()
+		subOn := cfg.EffectiveSubtitlesOverlayEnabled()
+		switch key {
+		case "tts":
+			return ttsOn && slot.Visible, true
+		case "chat":
+			return chatOn && slot.Visible, true
+		case "subtitles":
+			return subOn && slot.Visible, true
+		}
+	}
+	return slot.Visible, true
+}
+
+// SetOverlayObjectVisible shows, hides, or toggles a built-in or plugin widget on the Unified OBS Overlay,
+// persisting the updated layout to config.json and broadcasting a live reload to connected overlays.
+func (s *Session) SetOverlayObjectVisible(target, mode string) (bool, error) {
+	normMode := strings.ToLower(strings.TrimSpace(mode))
+	switch normMode {
+	case "", "toggle":
+		normMode = "toggle"
+	case "show", "enable":
+		normMode = "show"
+	case "hide", "disable":
+		normMode = "hide"
+	default:
+		return false, fmt.Errorf("unsupported overlay visibility mode %q", mode)
+	}
+
+	pluginWidgets := s.ListPluginOverlayWidgets()
+	key, isCore := resolveUnifiedOverlayTarget(target, pluginWidgets)
+	if key == "" {
+		return false, fmt.Errorf("unknown unified overlay object %q", target)
+	}
+
+	var opErr error
+	var nextVisible bool
+	var changed bool
+	if err := s.UpdateConfig(func(c *config.Config) {
+		layout := ws.ParseUnifiedLayout(c.WebSocket.UnifiedLayoutJSON, pluginWidgets)
+		slot, ok := layout[key]
+		if !ok {
+			opErr = fmt.Errorf("unknown unified overlay object %q", target)
+			return
+		}
+
+		curVisible := slot.Visible
+		if isCore {
+			_, ttsOn, chatOn, _ := c.EffectiveWebSocketFeatures()
+			subOn := c.EffectiveSubtitlesOverlayEnabled()
+			switch key {
+			case "tts":
+				curVisible = ttsOn && slot.Visible
+			case "chat":
+				curVisible = chatOn && slot.Visible
+			case "subtitles":
+				curVisible = subOn && slot.Visible
+			}
+		}
+
+		switch normMode {
+		case "show":
+			nextVisible = true
+		case "hide":
+			nextVisible = false
+		default:
+			nextVisible = !curVisible
+		}
+
+		if isCore && nextVisible {
+			switch key {
+			case "tts":
+				if !c.TTS.Enabled {
+					opErr = errors.New("cannot show Now Speaking overlay object while Text-to-Speech is disabled")
+					return
+				}
+				if !c.WebSocket.TTSOverlayEnabled {
+					c.WebSocket.TTSOverlayEnabled = true
+					changed = true
+				}
+			case "chat":
+				if !c.Logging.Enabled {
+					opErr = errors.New("cannot show Live Chat overlay object while Chat Logging is disabled")
+					return
+				}
+				if !c.WebSocket.ChatOverlayEnabled {
+					c.WebSocket.ChatOverlayEnabled = true
+					changed = true
+				}
+			case "subtitles":
+				if !c.VoiceSubtitles.Enabled || !c.EffectiveVoiceDetectionEnabled() {
+					opErr = errors.New("cannot show Voice Subtitles overlay object while Voice Subtitles or Voice Detection are disabled")
+					return
+				}
+				if !c.WebSocket.SubtitlesOverlayEnabled {
+					c.WebSocket.SubtitlesOverlayEnabled = true
+					changed = true
+				}
+			}
+		}
+
+		if slot.Visible != nextVisible || !ok {
+			slot.Visible = nextVisible
+			layout[key] = slot
+			c.WebSocket.UnifiedLayoutJSON = ws.MarshalUnifiedLayout(layout)
+			changed = true
+		}
+	}); err != nil {
+		return false, err
+	}
+	if opErr != nil {
+		return false, opErr
+	}
+	if !s.IsRunning() {
+		s.mu.RLock()
+		srv := s.wsServer
+		s.mu.RUnlock()
+		if srv != nil && srv.IsRunning() {
+			srv.BroadcastOverlayReload()
+		}
+	}
+	if changed {
+		s.mu.RLock()
+		fn := s.onOverlayLayoutChanged
+		s.mu.RUnlock()
+		if fn != nil {
+			fn()
+		}
+	}
+	return nextVisible, nil
 }

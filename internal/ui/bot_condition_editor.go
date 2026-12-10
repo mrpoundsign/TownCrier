@@ -799,11 +799,16 @@ func isBooleanConditionToken(lhs string) bool {
 	if strings.HasPrefix(trimmed, "%obs.muted(") && strings.HasSuffix(trimmed, ")%") {
 		return true
 	}
+	if (strings.HasPrefix(trimmed, "%overlay.visible(") && strings.HasSuffix(trimmed, ")%")) ||
+		(strings.HasPrefix(trimmed, "%overlay.visible:") && strings.HasSuffix(trimmed, "%")) {
+		return true
+	}
 	switch trimmed {
 	case "%obs.connected%", "%obsconnected%",
 		"%obs.streaming%", "%obsstreaming%",
 		"%obs.recording%", "%obsrecording%",
 		"%cc.paused%", "%ccpaused%", "%subtitles.paused%", "%subtitlespaused%",
+		"%overlayobjectvisible%",
 		"%inputmuted%", "%lookupexists%":
 		return true
 	default:

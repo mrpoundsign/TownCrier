@@ -200,6 +200,15 @@ func (e *Engine) templateCtx(st *execState) TemplateContext {
 			}
 			return "", false
 		},
+		LookupOverlay: func(key string) (string, bool) {
+			if e.bridge.IsOverlayObjectVisible == nil {
+				return "", false
+			}
+			if vis, ok := e.bridge.IsOverlayObjectVisible(key); ok {
+				return strconv.FormatBool(vis), true
+			}
+			return "", false
+		},
 		LookupChannelInfo: func(subject, field string) (string, bool) {
 			return e.resolveChannelInfoToken(st, subject, field)
 		},
@@ -767,6 +776,40 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		payload := e.interpolateJSONAware(sa.Payload, st)
 		e.bridge.OverlayBroadcast(sa.PluginUUID, sa.EventName, payload)
 		st.recordStep(kind, "Overlay Event", fmt.Sprintf("Event %q payload=%s", sa.EventName, truncateTraceDetail(payload, 180)), StepStatusOK, time.Since(stepStart))
+
+	case "overlay_visibility":
+		if e.bridge.SetOverlayObjectVisible == nil {
+			st.recordStep(kind, "Unified Overlay Object", "Warning: overlay visibility bridge unavailable", StepStatusWarning, time.Since(stepStart))
+			return
+		}
+		target := strings.TrimSpace(e.interpolate(sa.Target, st))
+		if target == "" {
+			st.recordStep(kind, "Unified Overlay Object", "Overlay object target is required", StepStatusError, time.Since(stepStart))
+			return
+		}
+		mode := strings.ToLower(strings.TrimSpace(e.interpolate(sa.Mode, st)))
+		if mode == "" {
+			mode = "toggle"
+		}
+		switch mode {
+		case "toggle", "show", "enable", "hide", "disable":
+		default:
+			st.recordStep(kind, "Unified Overlay Object", fmt.Sprintf("Unsupported overlay visibility mode %q", mode), StepStatusError, time.Since(stepStart))
+			return
+		}
+		visible, err := e.bridge.SetOverlayObjectVisible(target, mode)
+		if err != nil {
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("Overlay visibility sub-action (%s %s) failed: %v", mode, target, err)
+			}
+			st.recordStep(kind, "Unified Overlay Object", fmt.Sprintf("%s (%s) — error: %v", target, mode, err), StepStatusError, time.Since(stepStart))
+			return
+		}
+		if st.args == nil {
+			st.args = make(map[string]string)
+		}
+		st.args["overlayObjectVisible"] = strconv.FormatBool(visible)
+		st.recordStep(kind, "Unified Overlay Object", fmt.Sprintf("%s (%s) -> visible=%t", target, mode, visible), StepStatusOK, time.Since(stepStart))
 
 	case "obs":
 		e.execOBSSubAction(ctx, sa, st)

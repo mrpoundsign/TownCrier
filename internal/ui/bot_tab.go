@@ -730,6 +730,42 @@ func (v *BotTabView) pluginActionName(uuid, actionID string) string {
 	return cleanAct
 }
 
+func (v *BotTabView) overlayObjectOptions() []botOption {
+	opts := []botOption{
+		{Key: "tts", Label: "Now Speaking (tts)"},
+		{Key: "chat", Label: "Live Chat (chat)"},
+		{Key: "subtitles", Label: "Voice Subtitles (subtitles)"},
+	}
+	if v.session != nil {
+		for _, pw := range v.session.ListPluginOverlayWidgets() {
+			name := strings.TrimSpace(pw.Name)
+			if name == "" {
+				name = pw.WidgetID
+			}
+			pName := strings.TrimSpace(pw.PluginName)
+			lbl := name
+			if pName != "" {
+				lbl = pName + " — " + name
+			}
+			opts = append(opts, botOption{Key: pw.Key, Label: lbl})
+		}
+	}
+	return opts
+}
+
+func (v *BotTabView) overlayObjectLabel(target string) string {
+	clean := strings.TrimSpace(target)
+	if clean == "" {
+		return "(none)"
+	}
+	for _, opt := range v.overlayObjectOptions() {
+		if strings.EqualFold(opt.Key, clean) {
+			return opt.Label
+		}
+	}
+	return clean
+}
+
 func (v *BotTabView) pluginTriggerName(triggerID string) string {
 	clean := strings.TrimSpace(triggerID)
 	if clean == "" {
@@ -2360,6 +2396,12 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		return base
 	case "overlay_broadcast":
 		return fmt.Sprintf("Overlay Event (%s): %s", v.pluginName(sa.PluginUUID), sa.EventName)
+	case "overlay_visibility":
+		mode := strings.TrimSpace(sa.Mode)
+		if mode == "" {
+			mode = "toggle"
+		}
+		return fmt.Sprintf("Unified Overlay: %s • %s", botOptionLabel(botOverlayVisibilityModeOptions, mode), v.overlayObjectLabel(sa.Target))
 	case "obs":
 		if strings.EqualFold(sa.OBSOperation, "set_scene") && strings.TrimSpace(sa.OBSScene) != "" {
 			if m := strings.TrimSpace(sa.OBSMode); m != "" && !strings.EqualFold(m, "program") {
@@ -3442,6 +3484,53 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		overlayPluginSelect.SetSelected(overlayPluginLabels[0])
 	}
 
+	overlayObjOpts := v.overlayObjectOptions()
+	const customOverlayObjLabel = "Custom / Template..."
+	overlayObjLabels := append(botOptionLabels(overlayObjOpts), customOverlayObjLabel)
+	overlayObjTargetEntry := widget.NewEntry()
+	overlayObjTargetEntry.SetPlaceHolder("e.g. tts, chat, subtitles, plugin:uuid:widget, or %var%")
+	if strings.EqualFold(cur.Kind, "overlay_visibility") && strings.TrimSpace(cur.Target) != "" {
+		overlayObjTargetEntry.SetText(cur.Target)
+	} else {
+		overlayObjTargetEntry.SetText("tts")
+	}
+	var syncingOverlayObj bool
+	var overlayObjSelect *widget.Select
+	syncOverlayObjSelectFromEntry := func(txt string) {
+		if overlayObjSelect == nil || syncingOverlayObj {
+			return
+		}
+		syncingOverlayObj = true
+		defer func() { syncingOverlayObj = false }()
+		clean := strings.TrimSpace(txt)
+		for _, opt := range overlayObjOpts {
+			if strings.EqualFold(opt.Key, clean) {
+				overlayObjSelect.SetSelected(opt.Label)
+				return
+			}
+		}
+		overlayObjSelect.SetSelected(customOverlayObjLabel)
+	}
+	overlayObjSelect = widget.NewSelect(overlayObjLabels, func(sel string) {
+		if syncingOverlayObj || sel == "" || sel == customOverlayObjLabel {
+			return
+		}
+		syncingOverlayObj = true
+		overlayObjTargetEntry.SetText(botOptionKey(overlayObjOpts, sel))
+		syncingOverlayObj = false
+	})
+	overlayObjTargetEntry.OnChanged = syncOverlayObjSelectFromEntry
+	syncOverlayObjSelectFromEntry(overlayObjTargetEntry.Text)
+
+	overlayObjModeSelect := widget.NewSelect(botOptionLabels(botOverlayVisibilityModeOptions), nil)
+	if strings.EqualFold(cur.Kind, "overlay_visibility") && strings.TrimSpace(cur.Mode) != "" {
+		overlayObjModeSelect.SetSelected(botOptionLabel(botOverlayVisibilityModeOptions, cur.Mode))
+	} else {
+		overlayObjModeSelect.SetSelected(botOptionLabel(botOverlayVisibilityModeOptions, "toggle"))
+	}
+	overlayObjHintLbl := widget.NewLabelWithStyle("Shows, hides, or toggles a widget on the Unified OBS Overlay (/overlay). Check state with %overlay.visible(tts)% or %overlayObjectVisible%.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
+	overlayObjHintLbl.Wrapping = fyne.TextWrapWord
+
 	targetActLabels, targetMap, targetRevMap := v.actionDisplayMap(cfg)
 	targetActSelect := widget.NewSelect(targetActLabels, nil)
 	if lbl, ok := targetRevMap[cur.TargetActionID]; ok {
@@ -3649,6 +3738,13 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 				widget.NewFormItem("Event Name", eventNameEntry),
 				widget.NewFormItem("JSON Payload", payloadEntry),
 			)
+		case "overlay_visibility":
+			items = append(items,
+				widget.NewFormItem("Overlay Object", overlayObjSelect),
+				widget.NewFormItem("Target Key / Token", withBotVarHelpVars(v.window, "Overlay Object Key", overlayObjTargetEntry, botVars, v.onStatus)),
+				widget.NewFormItem("Action", overlayObjModeSelect),
+				widget.NewFormItem("", overlayObjHintLbl),
+			)
 		case "run_action":
 			items = append(items, widget.NewFormItem("Target Action", targetActPickerRow))
 		case "foreach":
@@ -3788,6 +3884,12 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			cur.AudioOutputID = ""
 			cur.SoundPreset = ""
 			cur.SoundVolume = 0
+		case "overlay_visibility":
+			cur.Mode = botOptionKey(botOverlayVisibilityModeOptions, overlayObjModeSelect.Selected)
+			cur.Target = strings.TrimSpace(overlayObjTargetEntry.Text)
+			cur.AudioOutputID = ""
+			cur.SoundPreset = ""
+			cur.SoundVolume = 0
 		case "plugin_action":
 			cur.PluginUUID = selectedPluginUUID
 			cur.PluginActionID = selectedPluginActionID
@@ -3852,10 +3954,12 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		cur.FilePath = strings.TrimSpace(filePathEntry.Text)
 		if cur.Kind == "bot_control" {
 			cur.Mode = strings.TrimSpace(bcModeEntry.Text)
-		} else if cur.Kind != "platform_action" && cur.Kind != "obs" {
+		} else if cur.Kind != "platform_action" && cur.Kind != "obs" && cur.Kind != "overlay_visibility" {
 			cur.Mode = ""
 		}
-		cur.Target = strings.TrimSpace(targetEntry.Text)
+		if cur.Kind != "overlay_visibility" {
+			cur.Target = strings.TrimSpace(targetEntry.Text)
+		}
 		cur.DurationSeconds, _ = strconv.Atoi(strings.TrimSpace(durEntry.Text))
 		if cur.Kind == "redemption_status" {
 			cur.RedemptionStatus = botOptionKey(botRedemptionStatusOptions, redemptionStatusSelect.Selected)

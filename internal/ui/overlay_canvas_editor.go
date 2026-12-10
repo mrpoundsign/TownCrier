@@ -1124,11 +1124,7 @@ func (e *overlayCanvasEditor) rebuildLayerRowsIfNeeded() {
 		}
 
 		visCheck := widget.NewCheck(it.title, nil)
-		if isPlugin {
-			visCheck.SetChecked(it.rect.Visible)
-		} else {
-			visCheck.SetChecked(true)
-		}
+		visCheck.SetChecked(it.rect.Visible)
 		visCheck.OnChanged = func(checked bool) {
 			if e.syncing {
 				return

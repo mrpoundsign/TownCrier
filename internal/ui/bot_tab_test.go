@@ -3670,3 +3670,36 @@ func TestBotTabView_ActionsSearchFilter(t *testing.T) {
 	require.False(t, clearBtn.Visible())
 	require.Len(t, view.actionsSidebarBox.Objects, 3)
 }
+
+func TestOverlayVisibilitySubActionSummaryAndTokens(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("Overlay Visibility UI Test")
+	defer win.Close()
+
+	view := NewBotTabView(win, sess, nil)
+	require.Equal(t, "Unified Overlay: Toggle • Now Speaking (tts)", view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{
+		Kind:   "overlay_visibility",
+		Target: "tts",
+		Mode:   "toggle",
+	}))
+	require.Equal(t, "Unified Overlay: Hide (Disable) • Live Chat (chat)", view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{
+		Kind:   "overlay_visibility",
+		Target: "chat",
+		Mode:   "hide",
+	}))
+	require.Equal(t, "Unified Overlay: Show (Enable) • plugin:com.ex.dj:card", view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{
+		Kind:   "overlay_visibility",
+		Target: "plugin:com.ex.dj:card",
+		Mode:   "show",
+	}))
+
+	require.True(t, isBooleanConditionToken("%overlay.visible(tts)%"))
+	require.True(t, isBooleanConditionToken("%overlay.visible:chat%"))
+	require.True(t, isBooleanConditionToken("%overlayObjectVisible%"))
+}

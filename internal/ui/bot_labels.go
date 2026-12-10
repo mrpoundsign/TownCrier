@@ -63,6 +63,7 @@ var botSubActionKindOptions = []botOption{
 	{Key: "plugin_action", Label: "Run Plugin Action"},
 	{Key: "streamerbot_action", Label: "Streamer.bot Remote Action"},
 	{Key: "overlay_broadcast", Label: "Send Overlay Event"},
+	{Key: "overlay_visibility", Label: "Unified Overlay Object (Show / Hide)"},
 	{Key: "run_action", Label: "Run Another Action"},
 	{Key: "foreach", Label: "For Each (Loop Over List)"},
 	{Key: "repeat", Label: "Repeat Action (Loop N Times)"},
@@ -182,6 +183,12 @@ var botVoiceSubtitlesOpOptions = []botOption{
 	{Key: "clear", Label: "Clear Active Subtitle"},
 }
 
+var botOverlayVisibilityModeOptions = []botOption{
+	{Key: "toggle", Label: "Toggle"},
+	{Key: "show", Label: "Show (Enable)"},
+	{Key: "hide", Label: "Hide (Disable)"},
+}
+
 var botOBSEventPresetOptions = []botOption{
 	{Key: "InputMuteStateChanged", Label: "Audio Source Mute Changed (InputMuteStateChanged)"},
 	{Key: "CurrentProgramSceneChanged", Label: "Program Scene Changed (CurrentProgramSceneChanged)"},
@@ -273,6 +280,7 @@ var botConditionLHSPresetOptions = []botOption{
 	{Key: "%obs.recording%", Label: "OBS Recording (%obs.recording%)"},
 	{Key: "%obs.muted(Mic/Aux)%", Label: "OBS Input Muted (%obs.muted(Input)%)"},
 	{Key: "%cc.paused%", Label: "Voice Subtitles Paused (%cc.paused%)"},
+	{Key: "%overlay.visible(tts)%", Label: "Unified Overlay Object Visible (%overlay.visible(Key)%)"},
 	{Key: "%lookupExists%", Label: "Lookup User Exists (%lookupExists%)"},
 	{Key: "%user%", Label: "Triggering User (%user%)"},
 	{Key: "%user.category%", Label: "Triggering User Category (%user.category%)"},
@@ -577,7 +585,7 @@ func botSubActionKindGroup(key string) string {
 		return "Platform & Moderation"
 	case "set_var", "inc_var", "delay", "run_action", "foreach", "repeat", "while", "if_else", "random_group", "comment", "break":
 		return "Variables & Logic"
-	case "obs", "plugin_action", "streamerbot_action", "overlay_broadcast", "deck_visual":
+	case "obs", "plugin_action", "streamerbot_action", "overlay_broadcast", "overlay_visibility", "deck_visual":
 		return "OBS, Plugins & Deck"
 	case "http_request", "file_io", "bot_control", "quote", "input_dialog", "run_program", "notification":
 		return "System & Bot Control"
