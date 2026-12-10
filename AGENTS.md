@@ -54,8 +54,6 @@ TownCrier/
 │   ├── spike/            # Technical spike & audio engine validation CLI
 │   └── towncrier/        # Main desktop application GUI entry point (main.go)
 ├── examples/plugins/     # Reference WASM, native, and declarative UI plugins (wasm-greeter, native-echo, ui-demo)
-├── integrations/
-│   └── poundcontrol-wasm/ # Dynamic PoundControl WASM plugin (builds towncrier.wasm)
 ├── internal/
 │   ├── app/              # Application lifecycle, session coordination, and wiring
 │   ├── bot/              # Streamer.bot-class bot automation core (triggers, queues, sub-actions, vars, OBS v5)
@@ -125,6 +123,5 @@ TownCrier/
 11. **Declarative Native Fyne UI, Overlays & Bot Automation Core (M2–M3)**:
    - Plugins render native Obsidian Slate UI tabs via `ui.proto` keyed reconciler (`UIPatchBatch`) and plugin-scoped OBS browser overlays (`overlay.routes.v1`).
    - `internal/bot` implements `Triggers → Execution Queues → Sub-Actions`, outbound chat/channel actions, persistent SQLite variables, Whisper voice triggers (`pkg/stt`), OBS v5 control, and `/api/actions` for external Stream Deck / PoundControl integrations.
-12. **PoundControl WASM Integration (`integrations/poundcontrol-wasm`)**:
-   - Vet and build with `GOOS=wasip1 GOARCH=wasm go vet ./integrations/poundcontrol-wasm` and `GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o build/bin/towncrier.wasm ./integrations/poundcontrol-wasm` (stage output to `%APPDATA%\PoundControl\wasm\towncrier.wasm`).
-   - Uses `pc_on_start` + `pc_register_actions` to dynamically register TownCrier plugin and bot actions under category `"TownCrier"`, emitting borderless 144×144 SVG tiles and `feedback.label`/`feedback.sublabel` for Watch clients.
+12. **PoundControl WASM Integration (`mrpoundsign/PoundControl-TownCrier`)**:
+   - The standalone `wasip1/wasm` plugin (`com.github.mrpoundsign.towncrier.wasm`) lives in its own repository (`github.com/mrpoundsign/PoundControl-TownCrier`) and is distributed exclusively through `PoundControl-Plugins` (Curated Plugins), no longer bundled in `TownCrier` builds or `TownCrier-Setup.exe`.

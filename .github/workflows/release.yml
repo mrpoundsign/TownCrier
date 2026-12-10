@@ -83,11 +83,6 @@ jobs:
         with:
           version: v2.14.0
 
-      - name: Build PoundControl WASM Plugin
-        run: |
-          chmod +x ./build.sh
-          VERSION="${{ needs.meta.outputs.version }}" ./build.sh wasm
-
       - name: Run Full Test Suite
         run: |
           chmod +x ./build.sh
@@ -140,16 +135,15 @@ jobs:
           go mod download github.com/k2-fsa/sherpa-onnx-go-windows
           go mod download github.com/k2-fsa/sherpa-onnx-go-linux
 
-      - name: Build & Package Windows, Linux & WASM Distributions
+      - name: Build & Package Windows & Linux Distributions
         run: |
           chmod +x ./build.sh ./scripts/build-whisper-vulkan.sh
           ./build.sh win
           ./build.sh worker-win
           ./build.sh linux
-          ./build.sh wasm
           ./build.sh package
 
-      - name: Upload Windows, Linux & WASM Artifacts
+      - name: Upload Windows & Linux Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist-linux-windows

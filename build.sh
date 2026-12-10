@@ -10,7 +10,6 @@ set -euo pipefail
 #   ./build.sh worker-win # Build Windows GUI remote processing worker + setup installer into build/bin/
 #   ./build.sh worker-win-cuda # Stage local Windows CUDA 12 + cuDNN 9 worker in build/bin/worker-cuda/
 #   ./build.sh mac      # Build macOS GUI executable into build/bin/towncrier
-#   ./build.sh wasm     # Build PoundControl WASM plugin into build/bin/poundcontrol-towncrier.wasm
 #   ./build.sh lint     # Run go fix --diff and golangci-lint-v2
 #   ./build.sh test     # Run unit tests
 #   ./build.sh screenshots # Regenerate isolated documentation screenshots into docs/screenshots/
@@ -360,17 +359,6 @@ run_screenshots() {
     echo "✓ Generated $count documentation screenshot(s) in $ROOT_DIR/docs/screenshots/"
 }
 
-build_wasm() {
-    echo "==> Vetting & building PoundControl WASM plugin (poundcontrol-towncrier.wasm v${VERSION})..."
-    local norm_ver="${VERSION#v}"
-    GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go vet ./integrations/poundcontrol-wasm
-    GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 \
-        go build -buildmode=c-shared -trimpath \
-        -ldflags="-s -w -X main.PluginVersion=${norm_ver}" \
-        -o "$BIN_DIR/poundcontrol-towncrier.wasm" ./integrations/poundcontrol-wasm
-    echo "✓ Built $BIN_DIR/poundcontrol-towncrier.wasm"
-}
-
 generate_winres_syso() {
     local out_prefix="$1"
     local product_name="$2"
@@ -414,7 +402,6 @@ pack_payload() {
 build_win() {
     fetch_dlls
     bash "$ROOT_DIR/scripts/build-whisper-vulkan.sh" win
-    build_wasm
 
     local payload_dir="$ROOT_DIR/cmd/launcher/payload"
     local inst_payload_dir="$ROOT_DIR/cmd/installer/payload"
@@ -454,7 +441,6 @@ build_win() {
     cp -f "$BIN_DIR/sherpa-onnx-c-api.dll" "$inst_stage/"
     cp -f "$BIN_DIR/sherpa-onnx-cxx-api.dll" "$inst_stage/"
     [ -f "$BIN_DIR/DirectML.dll" ] && cp -f "$BIN_DIR/DirectML.dll" "$inst_stage/"
-    cp -f "$BIN_DIR/poundcontrol-towncrier.wasm" "$inst_stage/"
     [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$inst_stage/"
     [ -f "$ROOT_DIR/THIRDPARTY_NOTICES.md" ] && cp -f "$ROOT_DIR/THIRDPARTY_NOTICES.md" "$inst_stage/"
     pack_payload "$inst_stage" "$inst_payload_dir"
@@ -654,9 +640,6 @@ package_dist() {
     if [ ! -f "$BIN_DIR/towncrier" ]; then
         build_linux
     fi
-    if [ ! -f "$BIN_DIR/poundcontrol-towncrier.wasm" ]; then
-        build_wasm
-    fi
 
     local zip_file="$DIST_DIR/TownCrier-v${VERSION}-windows-amd64.zip"
     echo "==> Packaging Windows distribution into $zip_file..."
@@ -704,11 +687,6 @@ with zipfile.ZipFile('$zip_file', 'w', zipfile.ZIP_DEFLATED) as zf:
     (cd "$staging" && tar -czf "$tar_file" .)
     rm -rf "$staging"
     echo "✓ Successfully packaged $tar_file"
-
-    if [ -f "$BIN_DIR/poundcontrol-towncrier.wasm" ]; then
-        cp -f "$BIN_DIR/poundcontrol-towncrier.wasm" "$DIST_DIR/poundcontrol-towncrier.wasm"
-        echo "✓ Successfully packaged $DIST_DIR/poundcontrol-towncrier.wasm"
-    fi
 
     if [ -f "$BIN_DIR/TownCrier-Worker.exe" ]; then
         local worker_zip="$DIST_DIR/TownCrier-Worker-v${VERSION}-windows-amd64.zip"
@@ -973,7 +951,6 @@ case "$TARGET" in
     all)
         run_lint
         run_test
-        build_wasm
         build_win
         build_linux
         package_dist
@@ -995,9 +972,6 @@ case "$TARGET" in
         ;;
     mac|osx)
         build_mac
-        ;;
-    wasm)
-        build_wasm
         ;;
     lint)
         run_lint
@@ -1025,7 +999,7 @@ case "$TARGET" in
         ;;
     *)
         echo "Unknown target: $TARGET"
-        echo "Valid targets: all, win, linux, worker, worker-win, worker-win-cuda, mac, wasm, lint, test, screenshots, proto, package, package-mac, fetch-dlls, clean"
+        echo "Valid targets: all, win, linux, worker, worker-win, worker-win-cuda, mac, lint, test, screenshots, proto, package, package-mac, fetch-dlls, clean"
         exit 1
         ;;
 esac
