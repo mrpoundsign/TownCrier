@@ -1211,3 +1211,101 @@ func TestResolveNativeWorkDir(t *testing.T) {
 	gotOther := resolveNativeWorkDir(mgr, &pluginEntry{uuid: "com.other.plugin"}, NativeDescriptor{UUID: "com.other.plugin"}, binPath)
 	require.Equal(t, binDir, gotOther)
 }
+
+func TestDispatchVoiceTranscriptFiltering(t *testing.T) {
+	t.Parallel()
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+	})
+	defer func() { _ = mgr.Close() }()
+
+	gotSub := make(chan *pluginv1.VoiceTranscriptEvent, 2)
+	gotUnsub := make(chan *pluginv1.VoiceTranscriptEvent, 2)
+	gotNoPerm := make(chan *pluginv1.VoiceTranscriptEvent, 2)
+	sentinelUnsub := make(chan struct{}, 1)
+	sentinelNoPerm := make(chan struct{}, 1)
+
+	makeEnt := func(uuid string, readEvents bool, subs []string, out chan<- *pluginv1.VoiceTranscriptEvent, sentinel chan<- struct{}) *pluginEntry {
+		ent := &pluginEntry{
+			uuid:  uuid,
+			name:  uuid,
+			state: StatusRunning,
+			manifest: &pluginv1.Manifest{
+				Uuid:             uuid,
+				Name:             uuid,
+				SubscribedEvents: subs,
+				Permissions:      &pluginv1.Permissions{ReadEvents: readEvents},
+			},
+			backend: &stubBackend{
+				dispatchFn: func(_ context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
+					if onEv := env.GetOnEvent(); onEv != nil {
+						if vt := onEv.GetVoiceTranscript(); vt != nil {
+							out <- vt
+						}
+						if se := onEv.GetStreamEvent(); se != nil && se.GetId() == "sentinel" && sentinel != nil {
+							sentinel <- struct{}{}
+						}
+					}
+					return &pluginv1.PluginEnvelope{
+						RequestId: env.GetRequestId(),
+						Payload:   &pluginv1.PluginEnvelope_Ack{Ack: &pluginv1.AckResponse{Ok: true}},
+					}, nil
+				},
+			},
+		}
+		ent.startEventWorker()
+		return ent
+	}
+
+	subEnt := makeEnt("com.example.stt.sub", true, []string{"message", "stt_transcript"}, gotSub, nil)
+	unsubEnt := makeEnt("com.example.stt.unsub", true, []string{"message"}, gotUnsub, sentinelUnsub)
+	noPermEnt := makeEnt("com.example.stt.noperm", false, []string{"stt_transcript"}, gotNoPerm, sentinelNoPerm)
+	defer subEnt.stopEventWorker()
+	defer unsubEnt.stopEventWorker()
+	defer noPermEnt.stopEventWorker()
+
+	mgr.mu.Lock()
+	mgr.entries[subEnt.uuid] = subEnt
+	mgr.entries[unsubEnt.uuid] = unsubEnt
+	mgr.entries[noPermEnt.uuid] = noPermEnt
+	mgr.mu.Unlock()
+
+	mgr.DispatchVoiceTranscript(&pluginv1.VoiceTranscriptEvent{
+		Id:              "stt-42",
+		Text:            "testing voice cloud",
+		DetectedLang:    "en",
+		TimestampUnixMs: 9999,
+		StreamSessionId: 3,
+	})
+
+	select {
+	case got := <-gotSub:
+		require.Equal(t, "stt-42", got.GetId())
+		require.Equal(t, "testing voice cloud", got.GetText())
+		require.Equal(t, int64(3), got.GetStreamSessionId())
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for VoiceTranscriptEvent dispatch")
+	}
+
+	// Enqueue FIFO sentinels to unsubscribed and no-permission workers so we prove
+	// their workers drained any prior queued events before asserting empty delivery.
+	sentinelReq := &pluginv1.OnEventRequest{
+		Event: &pluginv1.OnEventRequest_StreamEvent{StreamEvent: &pluginv1.StreamEvent{Id: "sentinel"}},
+	}
+	unsubEnt.enqueueEvent(sentinelReq)
+	noPermEnt.enqueueEvent(sentinelReq)
+	select {
+	case <-sentinelUnsub:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unsubscribed worker sentinel")
+	}
+	select {
+	case <-sentinelNoPerm:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for no-permission worker sentinel")
+	}
+
+	require.Empty(t, gotUnsub)
+	require.Empty(t, gotNoPerm)
+}

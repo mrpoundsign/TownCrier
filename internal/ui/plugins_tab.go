@@ -523,6 +523,15 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 		}
 	}
 
+	if p.State == pluginhost.StatusRunning && p.UUID != "" {
+		reloadPluginBtn := widget.NewButtonWithIcon("Reload", theme.ViewRefreshIcon(), func() {
+			_ = mgr.RestartPlugin(p.UUID)
+			v.Refresh()
+			v.reportStatus("Reloaded " + title)
+		})
+		actions = append(actions, reloadPluginBtn)
+	}
+
 	if p.State == pluginhost.StatusError && p.UUID != "" {
 		restartBtn := widget.NewButtonWithIcon("Restart", theme.ViewRefreshIcon(), func() {
 			_ = mgr.RestartPlugin(p.UUID)

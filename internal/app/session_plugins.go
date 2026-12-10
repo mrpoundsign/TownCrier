@@ -995,6 +995,7 @@ func (s *Session) handlePluginQueryEventLogs(ctx context.Context, req *pluginv1.
 		UserQuery:   strings.TrimSpace(req.GetUserQuery()),
 		TextQuery:   strings.TrimSpace(req.GetTextQuery()),
 		HideBots:    req.GetHideBots(),
+		ShowSTT:     req.GetShowStt(),
 		Limit:       int(req.GetLimit()),
 		Offset:      int(req.GetOffset()),
 		SkipSummary: true,

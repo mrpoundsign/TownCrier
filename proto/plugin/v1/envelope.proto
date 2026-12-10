@@ -38,6 +38,7 @@ message OnEventRequest {
     ModerationEvent moderation_event = 2;
     TTSSpeechLifecycleEvent tts_lifecycle = 3;
     MicActivityEvent mic_activity = 4;
+    VoiceTranscriptEvent voice_transcript = 5;
   }
 }
 

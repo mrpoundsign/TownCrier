@@ -269,6 +269,7 @@ type QueryEventLogsRequest struct {
 	HideBots      bool                   `protobuf:"varint,9,opt,name=hide_bots,json=hideBots,proto3" json:"hide_bots,omitempty"`
 	Limit         uint32                 `protobuf:"varint,10,opt,name=limit,proto3" json:"limit,omitempty"`
 	Offset        uint32                 `protobuf:"varint,11,opt,name=offset,proto3" json:"offset,omitempty"`
+	ShowStt       bool                   `protobuf:"varint,12,opt,name=show_stt,json=showStt,proto3" json:"show_stt,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -378,6 +379,13 @@ func (x *QueryEventLogsRequest) GetOffset() uint32 {
 		return x.Offset
 	}
 	return 0
+}
+
+func (x *QueryEventLogsRequest) GetShowStt() bool {
+	if x != nil {
+		return x.ShowStt
+	}
+	return false
 }
 
 // QueryEventLogsResponse returns matching event log entries and total match count.
@@ -675,7 +683,7 @@ const file_plugin_v1_eventlog_proto_rawDesc = "" +
 	"\x12started_at_unix_ms\x18\x02 \x01(\x03R\x0fstartedAtUnixMs\x12'\n" +
 	"\x10ended_at_unix_ms\x18\x03 \x01(\x03R\rendedAtUnixMs\x12\x1c\n" +
 	"\tplatforms\x18\x04 \x03(\tR\tplatforms\x12\x1a\n" +
-	"\bchannels\x18\x05 \x03(\tR\bchannels\"\xd6\x02\n" +
+	"\bchannels\x18\x05 \x03(\tR\bchannels\"\xf1\x02\n" +
 	"\x15QueryEventLogsRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\x03R\tsessionId\x12 \n" +
@@ -694,7 +702,8 @@ const file_plugin_v1_eventlog_proto_rawDesc = "" +
 	"\thide_bots\x18\t \x01(\bR\bhideBots\x12\x14\n" +
 	"\x05limit\x18\n" +
 	" \x01(\rR\x05limit\x12\x16\n" +
-	"\x06offset\x18\v \x01(\rR\x06offset\"\xb3\x01\n" +
+	"\x06offset\x18\v \x01(\rR\x06offset\x12\x19\n" +
+	"\bshow_stt\x18\f \x01(\bR\ashowStt\"\xb3\x01\n" +
 	"\x16QueryEventLogsResponse\x12<\n" +
 	"\aentries\x18\x01 \x03(\v2\".towncrier.plugin.v1.EventLogEntryR\aentries\x12\x1f\n" +
 	"\vtotal_count\x18\x02 \x01(\x05R\n" +

@@ -19,6 +19,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
@@ -1506,6 +1507,29 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 	log.Printf("[STT] Heard (%s, %dms): %q — %s", tr.DetectedLang, eval.DecodeMs, eval.RawText, eval.Note)
 	s.recordAndNotifyVoiceTranscript(eval)
 
+	sttTS := eval.Timestamp.UTC()
+	if sttTS.IsZero() {
+		sttTS = time.Now().UTC()
+	}
+	sttEventID := fmt.Sprintf("stt-%d-%d", sttTS.UnixNano(), s.sttSeq.Add(1))
+	sessionID := s.ActiveSessionID()
+	firedNames := collectFiredVoiceCommands(eval)
+	if !micMuted && s.pluginMgr != nil {
+		if rawText := strings.TrimSpace(eval.RawText); rawText != "" && (eval.WakeState != "armed" || len(firedNames) > 0) {
+			s.pluginMgr.DispatchVoiceTranscript(&pluginv1.VoiceTranscriptEvent{
+				Id:              sttEventID,
+				Text:            rawText,
+				NormalizedText:  eval.Normalized,
+				DetectedLang:    translate.NormalizeLangCode(eval.DetectedLang),
+				DecodeMs:        eval.DecodeMs,
+				TimestampUnixMs: sttTS.UnixMilli(),
+				StreamSessionId: sessionID,
+				WakeState:       eval.WakeState,
+				FiredCommands:   firedNames,
+			})
+		}
+	}
+
 	if cfg.VoiceDetection.EffectiveWakeSoundEnabled() {
 		wakeFired := false
 		if eval.WakeState == "same_utterance" {
@@ -1524,14 +1548,14 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 	}
 
 	if !cfg.EffectiveVoiceSubtitlesEnabled() || s.IsVoiceSubtitlesPaused() {
-		s.recordSTTEventLog(cfg, eval, ws.SubtitleEvent{}, micMuted)
+		s.recordSTTEventLog(cfg, eval, ws.SubtitleEvent{}, micMuted, sttEventID, sessionID)
 		s.sttTranscribing.Store(false)
 		s.notifySTTStatus("")
 		return
 	}
 
 	subEv, trErr := s.processVoiceSubtitleTextWithID(context.Background(), tr.Text, tr.DetectedLang, uttID)
-	s.recordSTTEventLog(cfg, eval, subEv, micMuted)
+	s.recordSTTEventLog(cfg, eval, subEv, micMuted, sttEventID, sessionID)
 	s.sttTranscribing.Store(false)
 	if trErr != nil {
 		s.notifySTTStatus("Subtitle translation warning: " + trErr.Error())
@@ -1540,7 +1564,24 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 	}
 }
 
-func (s *Session) recordSTTEventLog(cfg *config.Config, eval bot.VoiceTranscriptEvent, subEv ws.SubtitleEvent, micMuted bool) {
+func collectFiredVoiceCommands(eval bot.VoiceTranscriptEvent) []string {
+	var firedNames []string
+	for _, m := range eval.Matches {
+		if !m.Fired {
+			continue
+		}
+		name := strings.TrimSpace(m.CommandName)
+		if name == "" {
+			name = strings.TrimSpace(m.Phrase)
+		}
+		if name != "" {
+			firedNames = append(firedNames, name)
+		}
+	}
+	return firedNames
+}
+
+func (s *Session) recordSTTEventLog(cfg *config.Config, eval bot.VoiceTranscriptEvent, subEv ws.SubtitleEvent, micMuted bool, eventID string, sessionID int64) {
 	rawText := strings.TrimSpace(eval.RawText)
 	if cfg == nil || !cfg.Logging.Enabled || !cfg.Logging.EffectiveLogSTT() || rawText == "" {
 		return
@@ -1605,28 +1646,20 @@ func (s *Session) recordSTTEventLog(cfg *config.Config, eval bot.VoiceTranscript
 	if eval.DecodeMs > 0 {
 		detailParts = append(detailParts, fmt.Sprintf("%dms", eval.DecodeMs))
 	}
-	var firedNames []string
-	for _, m := range eval.Matches {
-		if !m.Fired {
-			continue
-		}
-		name := strings.TrimSpace(m.CommandName)
-		if name == "" {
-			name = strings.TrimSpace(m.Phrase)
-		}
-		if name != "" {
-			firedNames = append(firedNames, name)
-		}
-	}
+	firedNames := collectFiredVoiceCommands(eval)
 	if len(firedNames) > 0 {
 		detailParts = append(detailParts, "Fired: "+strings.Join(firedNames, ", "))
 	} else if eval.WakeState == "armed" {
 		return
 	}
 
+	if strings.TrimSpace(eventID) == "" {
+		eventID = fmt.Sprintf("stt-%d-%d", ts.UnixNano(), s.sttSeq.Add(1))
+	}
+
 	s.recordEventLog(&eventlog.Entry{
-		ID:             fmt.Sprintf("stt-%d-%d", ts.UnixNano(), s.sttSeq.Add(1)),
-		SessionID:      s.ActiveSessionID(),
+		ID:             eventID,
+		SessionID:      sessionID,
 		CreatedAt:      ts,
 		UpdatedAt:      ts,
 		Platform:       "stt",

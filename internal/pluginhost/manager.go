@@ -37,6 +37,7 @@ type pluginBackend interface {
 
 type pluginEntry struct {
 	mu           sync.RWMutex
+	instanceID   uint64
 	uuid         string
 	name         string
 	version      string
@@ -149,7 +150,8 @@ type Manager struct {
 	kvStore    *KVStore
 	closed     bool
 
-	entries map[string]*pluginEntry // keyed by UUID (or path on pre-manifest load errors)
+	entries     map[string]*pluginEntry // keyed by UUID (or path on pre-manifest load errors)
+	instanceSeq atomic.Uint64
 
 	subMu     sync.Mutex
 	subSeq    atomic.Uint64
@@ -278,6 +280,23 @@ func (m *Manager) Close() error {
 	return m.kvStore.Close()
 }
 
+func stopEntry(ent *pluginEntry) {
+	if ent == nil {
+		return
+	}
+	ent.stopEventWorker()
+	ent.stopWS()
+	ent.mu.RLock()
+	be := ent.backend
+	ent.mu.RUnlock()
+	if be != nil {
+		_ = be.Close()
+	}
+	if ent.ws != nil {
+		ent.ws.Wait()
+	}
+}
+
 func (m *Manager) stopAllEntries() {
 	m.mu.Lock()
 	old := m.entries
@@ -285,23 +304,125 @@ func (m *Manager) stopAllEntries() {
 	m.mu.Unlock()
 
 	for _, ent := range old {
-		ent.stopEventWorker()
-		ent.stopWS()
-		ent.mu.RLock()
-		be := ent.backend
-		ent.mu.RUnlock()
-		if be != nil {
-			_ = be.Close()
+		stopEntry(ent)
+	}
+}
+
+func (m *Manager) reloadPlugin(pluginUUID string) error {
+	uuid := strings.TrimSpace(pluginUUID)
+	if uuid == "" {
+		return m.Reload()
+	}
+
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return errors.New("plugin manager is closed")
+	}
+	old := m.entries[uuid]
+	m.mu.RUnlock()
+
+	if old == nil {
+		return m.reloadLocked()
+	}
+
+	old.mu.RLock()
+	rt := old.runtime
+	path := old.path
+	oldName := old.name
+	old.mu.RUnlock()
+	if path == "" {
+		return m.reloadLocked()
+	}
+
+	cfg := m.currentConfig()
+	if cfg != nil && !cfg.Plugins.Enabled {
+		m.mu.Lock()
+		if m.entries[uuid] == old {
+			delete(m.entries, uuid)
 		}
-		if ent.ws != nil {
-			ent.ws.Wait()
+		m.mu.Unlock()
+		stopEntry(old)
+		m.notifyStatusChange()
+		return nil
+	}
+
+	stopEntry(old)
+
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		m.mu.Lock()
+		if m.entries[uuid] == old {
+			delete(m.entries, uuid)
+		}
+		m.mu.Unlock()
+		m.notifyStatusChange()
+		return nil
+	}
+
+	var newEnt *pluginEntry
+	switch rt {
+	case pluginv1.RuntimeKind_RUNTIME_KIND_WASM:
+		newEnt = m.loadWasmEntry(path, cfg)
+	case pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE:
+		newEnt = m.loadNativeEntry(path, cfg)
+	default:
+		return m.reloadLocked()
+	}
+
+	newKey := newEnt.uuid
+	if newKey == "" {
+		newKey = "err:" + path
+	}
+
+	m.mu.Lock()
+	if newKey != uuid {
+		if existing, exists := m.entries[newKey]; exists && existing != old {
+			existing.mu.RLock()
+			existingPath := existing.path
+			existing.mu.RUnlock()
+			m.mu.Unlock()
+
+			stopEntry(newEnt)
+			msg := fmt.Sprintf("plugin UUID collision: %q is already loaded from %s", newKey, existingPath)
+			errEnt := &pluginEntry{
+				instanceID: m.instanceSeq.Add(1),
+				uuid:       uuid,
+				name:       oldName,
+				runtime:    rt,
+				path:       path,
+				logs:       &logBuffer{},
+				ws:         newWSHub(),
+			}
+			errEnt.setError(&pluginv1.APIError{
+				Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+				Message: msg,
+			})
+			m.mu.Lock()
+			if m.entries[uuid] == nil || m.entries[uuid] == old {
+				m.entries[uuid] = errEnt
+			}
+			m.mu.Unlock()
+			m.notifyStatusChange()
+			return errors.New(msg)
+		}
+		if m.entries[uuid] == old {
+			delete(m.entries, uuid)
 		}
 	}
+	m.entries[newKey] = newEnt
+	m.mu.Unlock()
+
+	m.notifyStatusChange()
+	return nil
 }
 
 func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
 	ent := &pluginEntry{
-		name:    filepath.Base(path),
+		instanceID: m.instanceSeq.Add(1),
+		name:       filepath.Base(path),
 		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
 		path:    path,
 		state:   StatusError,
@@ -369,7 +490,8 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
 
 func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) *pluginEntry {
 	ent := &pluginEntry{
-		name:    filepath.Base(filepath.Dir(jsonPath)),
+		instanceID: m.instanceSeq.Add(1),
+		name:       filepath.Base(filepath.Dir(jsonPath)),
 		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE,
 		path:    jsonPath,
 		state:   StatusError,
@@ -549,6 +671,7 @@ func (m *Manager) Plugins() []PluginStatus {
 			}
 		}
 		out = append(out, PluginStatus{
+			InstanceID:        ent.instanceID,
 			UUID:              ent.uuid,
 			Name:              ent.name,
 			Version:           ent.version,
@@ -670,10 +793,10 @@ func (m *Manager) SetPluginEnabled(pluginUUID string, enabled bool) error {
 			return err
 		}
 	}
-	return m.Reload()
+	return m.reloadPlugin(uuid)
 }
 
-// TrustNativePlugin records user approval for a native plugin's current binary SHA-256 and reloads.
+// TrustNativePlugin records user approval for a native plugin's current binary SHA-256 and reloads that plugin.
 func (m *Manager) TrustNativePlugin(pluginUUID string) error {
 	uuid := strings.TrimSpace(pluginUUID)
 	m.mu.RLock()
@@ -708,10 +831,10 @@ func (m *Manager) TrustNativePlugin(pluginUUID string) error {
 			return err
 		}
 	}
-	return m.Reload()
+	return m.reloadPlugin(uuid)
 }
 
-// RevokeNativeTrust removes trust approval for a native plugin and reloads.
+// RevokeNativeTrust removes trust approval for a native plugin and reloads that plugin.
 func (m *Manager) RevokeNativeTrust(pluginUUID string) error {
 	uuid := strings.TrimSpace(pluginUUID)
 	if m.opts.Callbacks.UpdateConfig != nil {
@@ -727,7 +850,7 @@ func (m *Manager) RevokeNativeTrust(pluginUUID string) error {
 			return err
 		}
 	}
-	return m.Reload()
+	return m.reloadPlugin(uuid)
 }
 
 // InvokeConfigAction dispatches an interactive button action from Settings -> Plugins -> Configure.
@@ -888,6 +1011,27 @@ func (m *Manager) DispatchMicActivity(ev *pluginv1.MicActivityEvent) {
 		ent.mu.RLock()
 		ok := ent.state == StatusRunning && ent.manifest != nil && ent.manifest.GetPermissions().GetReadEvents() &&
 			eventSubscribed(ent.manifest.GetSubscribedEvents(), "mic_activity")
+		ent.mu.RUnlock()
+		if ok {
+			ent.enqueueEvent(req)
+		}
+	}
+	m.mu.RUnlock()
+}
+
+// DispatchVoiceTranscript fans out finalized STT transcripts to subscribed plugins.
+func (m *Manager) DispatchVoiceTranscript(ev *pluginv1.VoiceTranscriptEvent) {
+	if ev == nil {
+		return
+	}
+	req := &pluginv1.OnEventRequest{
+		Event: &pluginv1.OnEventRequest_VoiceTranscript{VoiceTranscript: ev},
+	}
+	m.mu.RLock()
+	for _, ent := range m.entries {
+		ent.mu.RLock()
+		ok := ent.state == StatusRunning && ent.manifest != nil && ent.manifest.GetPermissions().GetReadEvents() &&
+			eventSubscribed(ent.manifest.GetSubscribedEvents(), "stt_transcript")
 		ent.mu.RUnlock()
 		if ok {
 			ent.enqueueEvent(req)
@@ -1681,9 +1825,9 @@ func (m *Manager) currentConfig() *config.Config {
 	return nil
 }
 
-// RestartPlugin restarts plugins cleanly (currently delegates to Reload).
-func (m *Manager) RestartPlugin(_ string) error {
-	return m.Reload()
+// RestartPlugin reloads and restarts a single plugin without disrupting other running plugins.
+func (m *Manager) RestartPlugin(pluginUUID string) error {
+	return m.reloadPlugin(pluginUUID)
 }
 
 // AllowedHostsForPlugin returns the configured allowed_hosts list and whether host allowlist enforcement applies.
