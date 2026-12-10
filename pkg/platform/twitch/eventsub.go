@@ -828,7 +828,8 @@ func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fa
 
 	msgText, isAction, actionPrefixRunes := chat.StripCTCPAction(me.Message.Text)
 	emotes, fragMentions := parseEventSubFragments(me.Message.Fragments, catalog)
-	if actionPrefixRunes > 0 {
+	fragmentsFramed := len(me.Message.Fragments) > 0 && strings.HasPrefix(me.Message.Fragments[0].Text, "\x01ACTION ")
+	if actionPrefixRunes > 0 && fragmentsFramed {
 		emotes = chat.ShiftEmoteSpans(emotes, -actionPrefixRunes, utf8.RuneCountInString(msgText))
 	}
 	var mentions []string
