@@ -1125,14 +1125,18 @@ func TestSessionCloseUnblocksInFlightSTTTranscribe(t *testing.T) {
 }
 
 type mockSTTTranscriptWithLatency struct {
-	text    string
-	lang    string
-	latency time.Duration
+	text         string
+	lang         string
+	latency      time.Duration
+	onTranscribe func()
 }
 
 func (m *mockSTTTranscriptWithLatency) Transcribe(samples []float32, _ int, _ []string) (stt.Transcript, error) {
 	if len(samples) == 0 {
 		return stt.Transcript{}, nil
+	}
+	if m.onTranscribe != nil {
+		m.onTranscribe()
 	}
 	return stt.Transcript{
 		Text:         m.text,
@@ -1299,5 +1303,155 @@ func TestSTTEventLoggingAndOverlayFiltering(t *testing.T) {
 	}
 	if resAfterDisable.TotalCount != 1 {
 		t.Fatalf("expected still 1 STT entry after disabling LogSTT, got %d", resAfterDisable.TotalCount)
+	}
+}
+
+func TestSessionSTTEventLogSkipsMutedAndWakeWordEvents(t *testing.T) {
+	ctx := context.Background()
+	memLog, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend failed: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, memLog)
+	defer func() { _ = logMgr.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.SetVoiceDetectionEnabled(true)
+	cfg.VoiceDetection.WakeWord = "octo"
+	cfg.VoiceSubtitles.Enabled = false
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{ID: "act-clip", Name: "Clip That", Enabled: true},
+	}
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-clip", Name: "Clip Command", Enabled: true, Phrase: "clip that", MatchMode: "contains", ActionID: "act-clip"},
+	}
+	cfg.Logging = config.LoggingConfig{
+		Enabled: true,
+	}
+	cfg.Logging.SetLogSTT(true)
+
+	eng := &mockSTTTranscriptWithLatency{
+		text:    "hello everyone",
+		lang:    "en",
+		latency: 50 * time.Millisecond,
+	}
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	sess.SetEventLogger(logMgr)
+	sess.SetSTTModelDir(t.TempDir())
+	sess.SetSTTFactories(
+		func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+		func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
+	)
+
+	var seen []bot.VoiceTranscriptEvent
+	sess.AddOnVoiceTranscript(func(ev bot.VoiceTranscriptEvent) {
+		seen = append(seen, ev)
+	})
+
+	if err := sess.Start(); err != nil {
+		t.Fatalf("Session.Start() failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// 1. When mic is muted, regular speech does NOT log to eventlog.
+	sess.SetMicMuted(true)
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+
+	// 2. When mic is muted, full transcript is still passed to wake word evaluation, and wake word does NOT log.
+	eng.text = "octo"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+	if len(seen) != 2 || seen[1].WakeState != "armed" || seen[1].RawText != "octo" {
+		t.Fatalf("expected full transcript passed to wake word while muted, got %+v", seen)
+	}
+
+	// 3. When mic is muted, a wake-word-armed command still executes (intentional) and does NOT log to eventlog.
+	eng.text = "clip that"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+	if len(seen) != 3 || len(seen[2].Matches) == 0 || !seen[2].Matches[0].Fired {
+		t.Fatalf("expected muted armed command to fire via voice evaluation, got %+v", seen)
+	}
+
+	// 4. Mid-utterance unmute during decode still suppresses eventlog (captured while muted).
+	eng.text = "muted before unmute"
+	eng.onTranscribe = func() {
+		sess.SetMicMuted(false)
+	}
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+	eng.onTranscribe = nil
+
+	resMuted, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil {
+		t.Fatalf("Query while muted failed: %v", err)
+	}
+	if resMuted.TotalCount != 0 {
+		t.Fatalf("expected 0 STT entries for muted utterances, got %d (%+v)", resMuted.TotalCount, resMuted.Entries)
+	}
+
+	// 5. When unmuted, standalone wake word ("armed" with no fired command) still does NOT log to eventlog.
+	eng.text = "octo"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+
+	resWakeUnmuted, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil {
+		t.Fatalf("Query after unmuted wake word failed: %v", err)
+	}
+	if resWakeUnmuted.TotalCount != 0 {
+		t.Fatalf("expected 0 STT entries for standalone wake word, got %d (%+v)", resWakeUnmuted.TotalCount, resWakeUnmuted.Entries)
+	}
+
+	// 6. When unmuted, same-utterance wake+command DOES log with Fired detail.
+	eng.text = "octo clip that"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+
+	resSameUtt, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil {
+		t.Fatalf("Query after same_utterance command failed: %v", err)
+	}
+	if resSameUtt.TotalCount != 1 || resSameUtt.Entries[0].RawText != "octo clip that" || !strings.Contains(resSameUtt.Entries[0].OutcomeDetail, "Fired: Clip Command") {
+		t.Fatalf("expected 1 STT entry with Fired detail for same_utterance, got %+v", resSameUtt.Entries)
+	}
+
+	// 7. When unmuted, mid-utterance mute during decode still logs (captured while unmuted).
+	eng.text = "back on air"
+	eng.onTranscribe = func() {
+		sess.SetMicMuted(true)
+	}
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+	eng.onTranscribe = nil
+	sess.SetMicMuted(false)
+
+	resUnmuted, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil {
+		t.Fatalf("Query after unmuted speech failed: %v", err)
+	}
+	if resUnmuted.TotalCount != 2 {
+		t.Fatalf("expected 2 STT entries, got %+v", resUnmuted.Entries)
+	}
+
+	// 8. IgnoreWakeWord command matching the standalone wake phrase when unmuted still logs its Fired detail.
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.Bot.VoiceCommands = append(c.Bot.VoiceCommands, config.BotVoiceCommandDef{
+			ID:             "vc-always-octo",
+			Name:           "Always Octo",
+			Enabled:        true,
+			Phrase:         "octo",
+			MatchMode:      "exact",
+			IgnoreWakeWord: true,
+			ActionID:       "act-clip",
+		})
+	}); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+	eng.text = "octo"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+
+	resIgnoreWake, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil {
+		t.Fatalf("Query after IgnoreWakeWord wake match failed: %v", err)
+	}
+	if resIgnoreWake.TotalCount != 3 || !strings.Contains(resIgnoreWake.Entries[0].OutcomeDetail, "Fired: Always Octo") {
+		t.Fatalf("expected 3 STT entries with latest Fired: Always Octo, got %+v", resIgnoreWake.Entries)
 	}
 }

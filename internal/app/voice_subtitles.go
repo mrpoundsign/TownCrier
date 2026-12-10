@@ -1467,6 +1467,7 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 
 	s.sttTranscribing.Store(true)
 	s.notifySTTStatus("")
+	micMuted := s.IsMicMuted()
 
 	tr, err := eng.Transcribe(samples, stt.DefaultSampleRate, vs.SpokenLanguages)
 	if err != nil {
@@ -1523,14 +1524,14 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 	}
 
 	if !cfg.EffectiveVoiceSubtitlesEnabled() || s.IsVoiceSubtitlesPaused() {
-		s.recordSTTEventLog(cfg, eval, ws.SubtitleEvent{})
+		s.recordSTTEventLog(cfg, eval, ws.SubtitleEvent{}, micMuted)
 		s.sttTranscribing.Store(false)
 		s.notifySTTStatus("")
 		return
 	}
 
 	subEv, trErr := s.processVoiceSubtitleTextWithID(context.Background(), tr.Text, tr.DetectedLang, uttID)
-	s.recordSTTEventLog(cfg, eval, subEv)
+	s.recordSTTEventLog(cfg, eval, subEv, micMuted)
 	s.sttTranscribing.Store(false)
 	if trErr != nil {
 		s.notifySTTStatus("Subtitle translation warning: " + trErr.Error())
@@ -1539,9 +1540,12 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 	}
 }
 
-func (s *Session) recordSTTEventLog(cfg *config.Config, eval bot.VoiceTranscriptEvent, subEv ws.SubtitleEvent) {
+func (s *Session) recordSTTEventLog(cfg *config.Config, eval bot.VoiceTranscriptEvent, subEv ws.SubtitleEvent, micMuted bool) {
 	rawText := strings.TrimSpace(eval.RawText)
 	if cfg == nil || !cfg.Logging.Enabled || !cfg.Logging.EffectiveLogSTT() || rawText == "" {
+		return
+	}
+	if micMuted {
 		return
 	}
 	elog := s.EventLogger()
@@ -1617,7 +1621,7 @@ func (s *Session) recordSTTEventLog(cfg *config.Config, eval bot.VoiceTranscript
 	if len(firedNames) > 0 {
 		detailParts = append(detailParts, "Fired: "+strings.Join(firedNames, ", "))
 	} else if eval.WakeState == "armed" {
-		detailParts = append(detailParts, "Wake word armed")
+		return
 	}
 
 	s.recordEventLog(&eventlog.Entry{
