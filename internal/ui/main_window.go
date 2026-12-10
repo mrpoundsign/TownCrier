@@ -793,6 +793,13 @@ func (mw *MainWindow) initViews() {
 	mw.Session.SetOnTTSModeStateChanged(func(mode string, speakingActive bool, userIdle bool) {
 		mw.syncTTSModeUI(mode, speakingActive, userIdle)
 	})
+	mw.Session.SetOnOverlayLayoutChanged(func() {
+		fyne.Do(func() {
+			if mw.settingsTab != nil {
+				mw.settingsTab.SyncFromConfig()
+			}
+		})
+	})
 	mw.settingsTab.SetServicesChangedHandler(func() {
 		mw.syncServiceVisibility()
 	})

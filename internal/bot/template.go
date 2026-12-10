@@ -20,6 +20,7 @@ type TemplateContext struct {
 	NowFunc           func() time.Time
 	LookupOBS         func(key string) (string, bool)
 	LookupCC          func(key string) (string, bool)
+	LookupOverlay     func(key string) (string, bool)
 	LookupChannelInfo func(subject, field string) (string, bool)
 }
 
@@ -293,6 +294,23 @@ func evalToken(token string, ctx TemplateContext) (string, bool) {
 		switch lower {
 		case "cc.paused", "ccpaused", "subtitles.paused", "subtitlespaused":
 			if val, ok := ctx.LookupCC("paused"); ok {
+				return val, true
+			}
+		}
+	}
+
+	if ctx.LookupOverlay != nil {
+		var overlayKey string
+		switch {
+		case strings.HasPrefix(lower, "overlay.visible(") && strings.HasSuffix(trimmed, ")"):
+			inner := strings.TrimSpace(trimmed[len("overlay.visible(") : len(trimmed)-1])
+			overlayKey = strings.Trim(inner, `"'`)
+		case strings.HasPrefix(lower, "overlay.visible:"):
+			inner := strings.TrimSpace(trimmed[len("overlay.visible:"):])
+			overlayKey = strings.Trim(inner, `"'`)
+		}
+		if overlayKey != "" {
+			if val, ok := ctx.LookupOverlay(overlayKey); ok {
 				return val, true
 			}
 		}

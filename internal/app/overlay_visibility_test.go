@@ -1,0 +1,113 @@
+package app
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/mrpoundsign/TownCrier/internal/ws"
+	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/secrets"
+)
+
+func TestSessionOverlayObjectVisibilityAndBotIntegration(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	cfg.VoiceSubtitles.Enabled = false
+	cfg.WebSocket.OverlayMode = "unified"
+	cfg.WebSocket.TTSOverlayEnabled = true
+	cfg.WebSocket.ChatOverlayEnabled = false
+	cfg.WebSocket.SubtitlesOverlayEnabled = false
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-hide-tts",
+			Name:    "Hide Now Speaking",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "sa-1", Kind: "overlay_visibility", Enabled: true, Target: "tts", Mode: "hide"},
+			},
+		},
+	}
+
+	memStore := config.NewMemoryStore(cfg)
+	sess := NewSession(cfg, secrets.NewMemoryStore(), memStore)
+	defer func() { _ = sess.Close() }()
+
+	var layoutChanged atomic.Int32
+	sess.SetOnOverlayLayoutChanged(func() {
+		layoutChanged.Add(1)
+	})
+
+	// Initial state: tts visible, chat hidden (disabled), subtitles hidden (service disabled).
+	vis, ok := sess.IsOverlayObjectVisible("tts")
+	require.True(t, ok)
+	require.True(t, vis)
+
+	vis, ok = sess.IsOverlayObjectVisible("chat")
+	require.True(t, ok)
+	require.False(t, vis)
+
+	// Hiding tts sets UnifiedLayoutJSON visible=false while keeping TTSOverlayEnabled=true so WS stays alive.
+	nextVis, err := sess.SetOverlayObjectVisible("tts", "hide")
+	require.NoError(t, err)
+	require.False(t, nextVis)
+	require.Equal(t, int32(1), layoutChanged.Load())
+
+	snap := sess.ConfigSnapshot()
+	require.True(t, snap.WebSocket.TTSOverlayEnabled)
+	layout := ws.ParseUnifiedLayout(snap.WebSocket.UnifiedLayoutJSON, nil)
+	require.False(t, layout["tts"].Visible)
+	vis, ok = sess.IsOverlayObjectVisible("tts")
+	require.True(t, ok)
+	require.False(t, vis)
+
+	// Showing chat auto-enables ChatOverlayEnabled because Logging.Enabled is true.
+	nextVis, err = sess.SetOverlayObjectVisible("Now Speaking", "show")
+	require.NoError(t, err)
+	require.True(t, nextVis)
+	nextVis, err = sess.SetOverlayObjectVisible("chat", "show")
+	require.NoError(t, err)
+	require.True(t, nextVis)
+	snap = sess.ConfigSnapshot()
+	require.True(t, snap.WebSocket.ChatOverlayEnabled)
+	layout = ws.ParseUnifiedLayout(snap.WebSocket.UnifiedLayoutJSON, nil)
+	require.True(t, layout["chat"].Visible)
+
+	// Showing subtitles fails cleanly when VoiceSubtitles.Enabled is false.
+	_, err = sess.SetOverlayObjectVisible("subtitles", "show")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "Voice Subtitles")
+
+	// Plugin widget keys can be hidden, toggled, and persisted even when plugin is offline.
+	const pluginKey = "plugin:com.example.dj:now_playing"
+	nextVis, err = sess.SetOverlayObjectVisible(pluginKey, "hide")
+	require.NoError(t, err)
+	require.False(t, nextVis)
+	vis, ok = sess.IsOverlayObjectVisible(pluginKey)
+	require.True(t, ok)
+	require.False(t, vis)
+
+	nextVis, err = sess.SetOverlayObjectVisible(pluginKey, "toggle")
+	require.NoError(t, err)
+	require.True(t, nextVis)
+
+	// Invalid target or mode fails cleanly.
+	_, err = sess.SetOverlayObjectVisible("does_not_exist", "toggle")
+	require.Error(t, err)
+	_, err = sess.SetOverlayObjectVisible("tts", "invalid_mode")
+	require.Error(t, err)
+
+	// Executing through BotEngine persists visibility via HostBridge.
+	res, err := sess.BotEngine().TestActionByID(context.Background(), "act-hide-tts", nil)
+	require.NoError(t, err)
+	require.Len(t, res.Steps, 1)
+	require.Contains(t, res.Steps[0].Detail, "visible=false")
+	vis, ok = sess.IsOverlayObjectVisible("tts")
+	require.True(t, ok)
+	require.False(t, vis)
+}

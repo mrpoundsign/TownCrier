@@ -564,3 +564,27 @@ func TestOverlayModeSwitchingAndModeSpecificControls(t *testing.T) {
 	require.True(t, view.overlaySubtitlesEd.soloMaxLinesRow.Visible())
 	require.True(t, view.overlaySubtitlesEd.overflowModeRow.Visible())
 }
+
+func TestUnifiedCanvasEditorReflectsActionHiddenCoreModule(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = true
+	cfg.Logging.Enabled = true
+	cfg.WebSocket.TTSOverlayEnabled = true
+	cfg.WebSocket.ChatOverlayEnabled = true
+	cfg.WebSocket.UnifiedLayoutJSON = `{"tts":{"x":24,"y":4,"w":52,"h":16,"z":1,"scale":100,"visible":false},"chat":{"x":2,"y":36,"w":28,"h":60,"z":2,"scale":100,"visible":true}}`
+
+	view, sess := newIsolatedOverlaySettingsView(t, cfg)
+	require.NotNil(t, view.overlayCanvasEd)
+
+	ttsRef := view.overlayCanvasEd.rowRefs["tts"]
+	chatRef := view.overlayCanvasEd.rowRefs["chat"]
+	require.NotNil(t, ttsRef)
+	require.NotNil(t, chatRef)
+	require.False(t, ttsRef.visCheck.Checked, "hidden core module should show unchecked in Unified Canvas Editor")
+	require.True(t, chatRef.visCheck.Checked)
+
+	_, err := sess.SetOverlayObjectVisible("tts", "show")
+	require.NoError(t, err)
+	view.SyncFromConfig()
+	require.True(t, view.overlayCanvasEd.rowRefs["tts"].visCheck.Checked)
+}

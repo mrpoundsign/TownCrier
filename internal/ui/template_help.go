@@ -307,6 +307,8 @@ func templateVarSampleValue(v string) string {
 		return `{"ok":true}`
 	case "cc.paused", "ccpaused", "subtitles.paused", "subtitlespaused":
 		return "false"
+	case "overlayobjectvisible":
+		return "true"
 	case "inputname":
 		return "Mic/Aux"
 	case "inputmuted":
@@ -338,6 +340,8 @@ func templateVarSampleValue(v string) string {
 	switch {
 	case strings.HasPrefix(clean, "obs.muted("):
 		return "false"
+	case strings.HasPrefix(clean, "overlay.visible("), strings.HasPrefix(clean, "overlay.visible:"):
+		return "true"
 	case strings.HasPrefix(clean, "random("):
 		return "42"
 	case strings.HasPrefix(clean, "pick("):
@@ -894,6 +898,8 @@ func BotTemplateVars() []TemplateVar {
 		{Var: "%obs.muted(Mic/Aux)%", Desc: "Whether the named OBS audio input is muted (true / false)"},
 		{Var: "%obsResponse%", Desc: "JSON response from the last Custom OBS Request"},
 		{Var: "%cc.paused%", Desc: "Whether Voice Subtitles (CC) are currently paused (true / false)"},
+		{Var: "%overlay.visible(tts)%", Desc: "Whether a Unified Overlay object (tts, chat, subtitles, or plugin key) is visible (true / false)"},
+		{Var: "%overlayObjectVisible%", Desc: "Resulting visibility (true / false) from the last Unified Overlay Object step"},
 		{Var: "%inputName%", Desc: "OBS audio input name (from InputMuteStateChanged trigger)"},
 		{Var: "%inputMuted%", Desc: "OBS audio input muted state (true / false)"},
 		{Var: "%muteState%", Desc: "OBS mute transition state (muted / unmuted)"},
