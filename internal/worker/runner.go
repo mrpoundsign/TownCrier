@@ -152,10 +152,24 @@ func (r *Runner) startLocked(ctx context.Context) error {
 		sttBack = r.injectedSTT
 		trBack = r.injectedTr
 	} else {
+		var promptCfg *translate.OllamaPromptConfig
+		if p := strings.TrimSpace(cfg.TranslatePromptFile); p != "" {
+			var pErr error
+			promptCfg, pErr = translate.LoadOllamaPromptConfig(p)
+			if pErr != nil {
+				_ = r.ollamaMgr.Stop()
+				r.setError(pErr)
+				return fmt.Errorf("load translate prompt file %s: %w", p, pErr)
+			}
+		}
 		ttsBack = NewTTSBackend(cfg.ModelDir, cfg.Threads, cfg.UseGPU, cfg.MaxClauseWords, cfg.IdleUnloadMin, r.logf)
 		sttBack = NewSTTBackend(cfg.STTModelDir, cfg.Threads, cfg.UseGPU, cfg.WhisperURL)
 		tb := NewTranslateBackend(cfg.OllamaURL, r.logf)
 		tb.SetDefaultModel(cfg.TranslateModel)
+		if promptCfg != nil {
+			tb.SetPromptConfig(promptCfg)
+			r.logf("[Worker-Translate] Loaded custom prompt config from %s", strings.TrimSpace(cfg.TranslatePromptFile))
+		}
 		trBack = tb
 		ownsBackends = true
 	}

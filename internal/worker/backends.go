@@ -726,6 +726,7 @@ type TranslateBackend struct {
 	mu               sync.Mutex
 	ollamaURL        string
 	defaultModel     string
+	promptCfg        *translate.OllamaPromptConfig
 	logf             LogFunc
 	svc              *translate.Service
 	httpCli          *http.Client
@@ -911,6 +912,13 @@ func (b *TranslateBackend) SetDefaultModel(model string) {
 	b.defaultModel = trimmed
 }
 
+// SetPromptConfig sets an optional custom Ollama prompt configuration for worker translation calls.
+func (b *TranslateBackend) SetPromptConfig(cfg *translate.OllamaPromptConfig) {
+	b.mu.Lock()
+	b.promptCfg = cfg.Clone()
+	b.mu.Unlock()
+}
+
 func (b *TranslateBackend) effectiveModel(model string) string {
 	if trimmed := strings.TrimSpace(model); trimmed != "" {
 		return trimmed
@@ -1028,6 +1036,9 @@ func (b *TranslateBackend) ApplyUpdates(ctx context.Context, models []string, on
 // Translate translates text (to one or more target languages) via Ollama.
 func (b *TranslateBackend) Translate(ctx context.Context, req remote.TranslateRequest) (remote.TranslateResponse, error) {
 	model := b.effectiveModel(req.Model)
+	b.mu.Lock()
+	promptCfg := b.promptCfg.Clone()
+	b.mu.Unlock()
 	opts := translate.Options{
 		Provider:       translate.ProviderOllama,
 		EndpointURL:    b.ollamaURL,
@@ -1036,6 +1047,7 @@ func (b *TranslateBackend) Translate(ctx context.Context, req remote.TranslateRe
 		TargetLang:     req.TargetLang,
 		BypassCache:    true,
 		ForceTranslate: req.ForceTranslate,
+		OllamaPrompt:   promptCfg,
 	}
 	if len(req.TargetLangs) > 0 {
 		items, err := b.svc.TranslateMulti(ctx, req.Text, req.SourceLang, req.TargetLangs, translate.RoutingPriority, []translate.Options{opts})

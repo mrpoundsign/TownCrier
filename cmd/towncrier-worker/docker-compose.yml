@@ -6,7 +6,10 @@ services:
     restart: unless-stopped
     environment:
       - OLLAMA_LLM_LIBRARY=cuda_v12
-      - OLLAMA_KEEP_ALIVE=30m
+      - OLLAMA_KEEP_ALIVE=-1
+      - OLLAMA_FLASH_ATTENTION=1
+      - OLLAMA_KV_CACHE_TYPE=q8_0
+      - OLLAMA_CONTEXT_LENGTH=4096
     volumes:
       - ./ollama:/root/.ollama
     healthcheck:
@@ -55,6 +58,11 @@ services:
       - /models/stt
       - --ollama-url
       - http://127.0.0.1:11434
+      # Optional: pin server-owned translation model and external prompt override file:
+      # - --translate-model
+      # - qwen3:8b
+      # - --translate-prompt-file
+      # - /models/translate-prompt.json
       - --update-idle
       - 1h
       - --blend-idle
