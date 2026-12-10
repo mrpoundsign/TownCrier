@@ -1114,6 +1114,72 @@ func TestParseEventSubOutgoingRaidAndReplyText(t *testing.T) {
 			t.Fatalf("unexpected reply metadata: %+v", ev)
 		}
 	})
+
+	t.Run("ctcp action /me message strips framing and shifts emotes", func(t *testing.T) {
+		msgJSON := json.RawMessage(`{
+			"broadcaster_user_id": "100",
+			"broadcaster_user_login": "mrpoundsign",
+			"chatter_user_id": "200",
+			"chatter_user_login": "octothorpebot",
+			"chatter_user_name": "OctothorpeBot",
+			"message_id": "msg-action-1",
+			"message": {
+				"text": "\u0001ACTION says \"Hello everyone!\" Kappa\u0001",
+				"fragments": [
+					{"type": "text", "text": "\u0001ACTION says \"Hello everyone!\" "},
+					{"type": "emote", "text": "Kappa", "emote": {"id": "25"}},
+					{"type": "text", "text": "\u0001"}
+				]
+			},
+			"badges": [{"set_id": "moderator", "id": "1"}]
+		}`)
+		ev, err := ParseEventSubNotification("channel.chat.message", "msg-action-1", msgJSON, "mrpoundsign")
+		if err != nil {
+			t.Fatalf("ParseEventSubNotification(channel.chat.message): %v", err)
+		}
+		if !ev.IsAction {
+			t.Fatalf("expected IsAction=true, got false")
+		}
+		if ev.Kind != chat.EventKindMessage {
+			t.Fatalf("expected Kind=message, got %q", ev.Kind)
+		}
+		wantText := `says "Hello everyone!" Kappa`
+		if ev.Text != wantText {
+			t.Fatalf("ev.Text = %q, want %q", ev.Text, wantText)
+		}
+		if len(ev.EmoteSpans) != 1 || ev.EmoteSpans[0].Start != 23 || ev.EmoteSpans[0].End != 28 || ev.EmoteSpans[0].ID != "25" {
+			t.Fatalf("unexpected shifted EmoteSpans: %+v", ev.EmoteSpans)
+		}
+	})
+
+	t.Run("ctcp action /me with unframed fragments preserves body-relative emotes", func(t *testing.T) {
+		msgJSON := json.RawMessage(`{
+			"broadcaster_user_id": "100",
+			"broadcaster_user_login": "mrpoundsign",
+			"chatter_user_id": "201",
+			"chatter_user_login": "viewer",
+			"chatter_user_name": "Viewer",
+			"message_id": "msg-action-unframed-1",
+			"message": {
+				"text": "\u0001ACTION waves Kappa\u0001",
+				"fragments": [
+					{"type": "text", "text": "waves "},
+					{"type": "emote", "text": "Kappa", "emote": {"id": "25"}}
+				]
+			},
+			"badges": []
+		}`)
+		ev, err := ParseEventSubNotification("channel.chat.message", "msg-action-unframed-1", msgJSON, "mrpoundsign")
+		if err != nil {
+			t.Fatalf("ParseEventSubNotification(channel.chat.message): %v", err)
+		}
+		if !ev.IsAction || ev.Text != "waves Kappa" {
+			t.Fatalf("unexpected action event: isAction=%v text=%q", ev.IsAction, ev.Text)
+		}
+		if len(ev.EmoteSpans) != 1 || ev.EmoteSpans[0].Start != 6 || ev.EmoteSpans[0].End != 11 || ev.EmoteSpans[0].ID != "25" {
+			t.Fatalf("unexpected unshifted EmoteSpans: %+v", ev.EmoteSpans)
+		}
+	})
 }
 
 

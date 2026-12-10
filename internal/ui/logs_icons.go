@@ -1504,6 +1504,21 @@ func (l *wrappedCellLabel) SetTextColor(col color.Color) {
 	l.Refresh()
 }
 
+func (l *wrappedCellLabel) SetTextStyle(style fyne.TextStyle) {
+	if l == nil {
+		return
+	}
+	if l.TextStyle == style && l.cachedLines != nil {
+		return
+	}
+	l.TextStyle = style
+	l.cachedLines = nil
+	if l.lastWrapW > 0 {
+		l.applyWrappedText(l.lastWrapW)
+	}
+	l.Refresh()
+}
+
 func (l *wrappedCellLabel) ensureLines(availW float32) ([]string, float32, float32, float32) {
 	s := l.effectiveScale()
 	padS := chatPaddingScale(s)

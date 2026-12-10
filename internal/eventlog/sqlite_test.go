@@ -1734,3 +1734,60 @@ func TestSQLiteShortLikeEscapingAndIdentifierValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLiteIsActionRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	backend, err := NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend failed: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	now := time.Now().UTC()
+	entries := []*Entry{
+		{
+			ID:        "action-1",
+			CreatedAt: now,
+			UpdatedAt: now,
+			Platform:  "twitch",
+			Channel:   "mrpoundsign",
+			Kind:      "message",
+			IsAction:  true,
+			UserName:  "octothorpebot",
+			RawText:   `says "Hello everyone!"`,
+			Outcome:   OutcomeDroppedBot,
+		},
+		{
+			ID:        "normal-1",
+			CreatedAt: now.Add(time.Second),
+			UpdatedAt: now.Add(time.Second),
+			Platform:  "twitch",
+			Channel:   "mrpoundsign",
+			Kind:      "message",
+			IsAction:  false,
+			UserName:  "viewer",
+			RawText:   "hello",
+			Outcome:   OutcomeSpoken,
+		},
+	}
+	for _, e := range entries {
+		if err := backend.Append(ctx, e); err != nil {
+			t.Fatalf("Append(%s): %v", e.ID, err)
+		}
+	}
+
+	res, err := backend.Query(ctx, QueryFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("Query failed: %v", err)
+	}
+	if len(res.Entries) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(res.Entries))
+	}
+	// Ordered newest first
+	if res.Entries[0].ID != "normal-1" || res.Entries[0].IsAction {
+		t.Errorf("expected normal-1 with IsAction=false, got %+v", res.Entries[0])
+	}
+	if res.Entries[1].ID != "action-1" || !res.Entries[1].IsAction {
+		t.Errorf("expected action-1 with IsAction=true, got %+v", res.Entries[1])
+	}
+}

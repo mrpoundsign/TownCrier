@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS event_logs (
 	stream_orientation TEXT NOT NULL DEFAULT '',
 	kind               TEXT NOT NULL,
 	is_paid_event   INTEGER NOT NULL DEFAULT 0,
+	is_action       INTEGER NOT NULL DEFAULT 0,
 	user_id         TEXT NOT NULL,
 	user_name       TEXT NOT NULL,
 	display_name    TEXT NOT NULL,
@@ -149,6 +150,7 @@ var requiredEventLogColumns = []columnSpec{
 	{"translated_text", "TEXT NOT NULL DEFAULT ''"},
 	{"source_lang", "TEXT NOT NULL DEFAULT ''"},
 	{"is_paid_event", "INTEGER NOT NULL DEFAULT 0"},
+	{"is_action", "INTEGER NOT NULL DEFAULT 0"},
 	{"amount", "REAL NOT NULL DEFAULT 0"},
 	{"unit_amount", "REAL NOT NULL DEFAULT 0"},
 	{"currency", "TEXT NOT NULL DEFAULT ''"},
@@ -1392,14 +1394,14 @@ func (s *SQLiteBackend) Append(ctx context.Context, entry *Entry) error {
 
 	const q = `
 INSERT INTO event_logs (
-	id, session_id, created_at, updated_at, platform, channel, stream_id, stream_title, stream_orientation, kind, is_paid_event,
+	id, session_id, created_at, updated_at, platform, channel, stream_id, stream_title, stream_orientation, kind, is_paid_event, is_action,
 	user_id, user_name, display_name, avatar_url, user_color, roles_json,
 	raw_text, emotes_json, translated_text, source_lang, spoken_text, voice_id, speed,
 	amount, unit_amount, currency, item_name, sub_tier, recipient, reward_id, reward_title,
 	months, count,
 	passed_filters, spoken, outcome, outcome_detail
 ) VALUES (
-	?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+	?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?, ?,
@@ -1440,6 +1442,7 @@ ON CONFLICT(id) DO UPDATE SET
 		strings.TrimSpace(entry.StreamOrientation),
 		strings.TrimSpace(entry.Kind),
 		boolToInt(entry.IsPaidOrEvent),
+		boolToInt(entry.IsAction),
 		strings.TrimSpace(entry.UserID),
 		strings.TrimSpace(entry.UserName),
 		strings.TrimSpace(entry.DisplayName),
@@ -1840,7 +1843,7 @@ func (s *SQLiteBackend) Query(ctx context.Context, filter QueryFilter) (*QueryRe
 
 	querySQL := `
 SELECT
-	id, session_id, created_at, updated_at, platform, channel, stream_id, stream_title, stream_orientation, kind, is_paid_event,
+	id, session_id, created_at, updated_at, platform, channel, stream_id, stream_title, stream_orientation, kind, is_paid_event, is_action,
 	user_id, user_name, display_name, avatar_url, user_color, roles_json,
 	raw_text, emotes_json, translated_text, source_lang, spoken_text, voice_id, speed,
 	amount, unit_amount, currency, item_name, sub_tier, recipient, reward_id, reward_title,
@@ -1862,8 +1865,9 @@ LIMIT ? OFFSET ?;`
 			e          Entry
 			createdMs  int64
 			updatedMs  int64
-			isPaidInt  int
-			rolesJSON  string
+			isPaidInt   int
+			isActionInt int
+			rolesJSON   string
 			emotesJSON string
 			passedInt  int
 			spokenInt  int
@@ -1882,6 +1886,7 @@ LIMIT ? OFFSET ?;`
 			&e.StreamOrientation,
 			&e.Kind,
 			&isPaidInt,
+			&isActionInt,
 			&e.UserID,
 			&e.UserName,
 			&e.DisplayName,
@@ -1916,6 +1921,7 @@ LIMIT ? OFFSET ?;`
 		e.CreatedAt = time.UnixMilli(createdMs).UTC()
 		e.UpdatedAt = time.UnixMilli(updatedMs).UTC()
 		e.IsPaidOrEvent = isPaidInt != 0
+		e.IsAction = isActionInt != 0
 		e.PassedFilters = passedInt != 0
 		e.Spoken = spokenInt != 0
 		e.Speed = float32(speedFloat)

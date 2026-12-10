@@ -107,6 +107,7 @@ type Entry struct {
 	StreamOrientation string           `json:"stream_orientation,omitempty"`
 	Kind              string           `json:"kind"`
 	IsPaidOrEvent bool             `json:"is_paid_or_event"`
+	IsAction      bool             `json:"is_action,omitempty"`
 	UserID        string           `json:"user_id"`
 	UserName      string           `json:"user_name"`
 	DisplayName   string           `json:"display_name"`

@@ -3171,3 +3171,69 @@ func TestLogsViewSTTControlsRowRenderingAndRetention(t *testing.T) {
 		t.Fatal("expected logSTTCheck to be disabled when Enable Event Logging is unchecked")
 	}
 }
+
+func TestLogsViewActionMessageItalicAndLegacyCTCPStripping(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	w := a.NewWindow("Logs Action Test")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+
+	// 1. Flagged IsAction entry renders italicized without CTCP framing.
+	cellFlagged := lv.buildMessageCell(eventlog.Entry{
+		ID:       "act-flagged",
+		Platform: "twitch",
+		Kind:     "message",
+		IsAction: true,
+		RawText:  `says "Hello everyone!"`,
+	}, 1.0)
+	lblFlagged, ok := cellFlagged.(*wrappedCellLabel)
+	if !ok {
+		t.Fatalf("expected *wrappedCellLabel, got %T", cellFlagged)
+	}
+	if !lblFlagged.TextStyle.Italic || lblFlagged.rawText != `says "Hello everyone!"` {
+		t.Fatalf("unexpected flagged action label: style=%+v text=%q", lblFlagged.TextStyle, lblFlagged.rawText)
+	}
+
+	// 2. Legacy DB row with raw \x01ACTION ...\x01 strips wrapper and italicizes.
+	cellLegacy := lv.buildMessageCell(eventlog.Entry{
+		ID:       "act-legacy",
+		Platform: "twitch",
+		Kind:     "message",
+		RawText:  "\x01ACTION waves hello\x01",
+	}, 1.0)
+	lblLegacy, ok := cellLegacy.(*wrappedCellLabel)
+	if !ok {
+		t.Fatalf("expected *wrappedCellLabel for legacy action, got %T", cellLegacy)
+	}
+	if !lblLegacy.TextStyle.Italic || lblLegacy.rawText != "waves hello" {
+		t.Fatalf("unexpected legacy action label: style=%+v text=%q", lblLegacy.TextStyle, lblLegacy.rawText)
+	}
+
+	// 3. Action message with emotes aligns spans and sets italic text style.
+	cellEmote := lv.buildMessageCell(eventlog.Entry{
+		ID:       "act-emote",
+		Platform: "twitch",
+		Kind:     "message",
+		RawText:  "\x01ACTION waves Kappa\x01",
+		Emotes: []chat.EmoteSpan{
+			{Start: 14, End: 19, ID: "25", Name: "Kappa"},
+		},
+	}, 1.0)
+	ec, ok := cellEmote.(*emoteMessageCell)
+	if !ok {
+		t.Fatalf("expected *emoteMessageCell, got %T", cellEmote)
+	}
+	if !ec.effectiveTextStyle().Italic {
+		t.Fatalf("expected emoteMessageCell text style Italic=true")
+	}
+	if len(ec.tokens) != 2 || ec.tokens[0].text != "waves" || !ec.tokens[1].isEmote || ec.tokens[1].name != "Kappa" {
+		t.Fatalf("unexpected tokens after CTCP strip: %+v", ec.tokens)
+	}
+}
