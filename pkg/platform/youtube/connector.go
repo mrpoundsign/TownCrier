@@ -27,6 +27,8 @@ const (
 )
 
 const (
+	// DefaultYouTubeBaseURL is the default base URL for YouTube web/InnerTube requests.
+	DefaultYouTubeBaseURL = "https://www.youtube.com"
 	defaultUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	innerTubeClientName   = "WEB"
 	innerTubeClientVer    = "2.20250101.00.00"
@@ -80,7 +82,7 @@ func NewConnector(
 		httpClient: &http.Client{
 			Timeout: 15 * time.Second,
 		},
-		baseURL:            "https://www.youtube.com",
+		baseURL:            DefaultYouTubeBaseURL,
 		apiBaseURL:         DefaultYouTubeAPIBaseURL,
 		activeWorkers:      make(map[string]*broadcastWorker),
 		msgVideoID:         make(map[string]string),
@@ -107,6 +109,21 @@ func (c *Connector) SetAPIBaseURL(apiBaseURL string) {
 	defer c.mu.Unlock()
 	if apiBaseURL != "" {
 		c.apiBaseURL = strings.TrimRight(apiBaseURL, "/")
+	}
+}
+
+// SetEndpoints overrides the YouTube web/InnerTube base URL, Data API v3 base URL, and HTTP client (used in tests).
+func (c *Connector) SetEndpoints(baseURL, apiBaseURL string, httpClient *http.Client) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if baseURL != "" {
+		c.baseURL = strings.TrimRight(baseURL, "/")
+	}
+	if apiBaseURL != "" {
+		c.apiBaseURL = strings.TrimRight(apiBaseURL, "/")
+	}
+	if httpClient != nil {
+		c.httpClient = httpClient
 	}
 }
 
@@ -254,7 +271,7 @@ func (c *Connector) CheckLiveTarget(ctx context.Context, target string) (bool, e
 	c.mu.Unlock()
 
 	liveURL, display := NormalizeTarget(target)
-	if baseURL != "https://www.youtube.com" && !strings.HasPrefix(target, "http") {
+	if baseURL != DefaultYouTubeBaseURL && !strings.HasPrefix(target, "http") {
 		liveURL = strings.TrimRight(baseURL, "/") + "/" + strings.TrimPrefix(display, "@") + "/live"
 	}
 
@@ -316,7 +333,7 @@ func (c *Connector) runLoop(ctx context.Context, target string) {
 	c.mu.Lock()
 	baseURL := c.baseURL
 	c.mu.Unlock()
-	if baseURL != "https://www.youtube.com" && !strings.HasPrefix(target, "http") {
+	if baseURL != DefaultYouTubeBaseURL && !strings.HasPrefix(target, "http") {
 		liveURL = strings.TrimRight(baseURL, "/") + "/" + strings.TrimPrefix(display, "@") + "/live"
 	}
 
@@ -511,7 +528,7 @@ func (c *Connector) discoverStreams(ctx context.Context, target, liveURL string)
 	// Step 1: Channel /streams tab discovery (0 quota; finds simultaneous horizontal + vertical streams)
 	streamsURL, isChannel := NormalizeStreamsTabURL(target)
 	if isChannel && streamsURL != "" {
-		if baseURL != "https://www.youtube.com" && !strings.HasPrefix(target, "http") {
+		if baseURL != DefaultYouTubeBaseURL && !strings.HasPrefix(target, "http") {
 			_, disp := NormalizeTarget(target)
 			streamsURL = baseURL + "/" + strings.TrimPrefix(disp, "@") + "/streams"
 		}

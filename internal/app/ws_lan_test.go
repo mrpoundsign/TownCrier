@@ -16,6 +16,7 @@ import (
 )
 
 func TestSyncWSServerWildcardDoesNotRestartOnConfigUpdate(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.TTS.Enabled = false
 	cfg.Logging.Enabled = false
@@ -60,6 +61,7 @@ func TestSyncWSServerWildcardDoesNotRestartOnConfigUpdate(t *testing.T) {
 }
 
 func TestSessionOverlayURLAndLocalOverlayURL(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.TTS.Enabled = false
 	cfg.Logging.Enabled = false
@@ -118,6 +120,7 @@ func TestSessionOverlayURLAndLocalOverlayURL(t *testing.T) {
 }
 
 func TestSessionWebSocketAuthTokenKeyringAndMigration(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.TTS.Enabled = false
 	cfg.Logging.Enabled = false

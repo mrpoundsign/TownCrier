@@ -77,10 +77,23 @@ const (
 	maxChannelInfoCacheEntries   = 256
 )
 
+// IRCClient is the minimal anonymous Twitch IRC client surface used by Connector.
+type IRCClient interface {
+	OnConnect(func())
+	OnPrivateMessage(func(twitch.PrivateMessage))
+	OnClearMessage(func(twitch.ClearMessage))
+	OnClearChatMessage(func(twitch.ClearChatMessage))
+	OnUserNoticeMessage(func(twitch.UserNoticeMessage))
+	Join(channels ...string)
+	Connect() error
+	Disconnect() error
+}
+
 // Connector manages the Twitch IRC and EventSub WebSocket connections for stream chat reading, alerts, and moderation.
 type Connector struct {
 	mu                     sync.Mutex
-	client                 *twitch.Client
+	client                 IRCClient
+	ircClientFactory       func() IRCClient
 	channel                string
 	broadcasterID          string
 	status                 ConnectionStatus
@@ -289,6 +302,22 @@ func (c *Connector) SetOAuthManager(oauth *OAuthManager) {
 	c.oauth = oauth
 }
 
+// SetIRCClientFactory overrides the anonymous IRC client constructor (primarily for testing).
+func (c *Connector) SetIRCClientFactory(fn func() IRCClient) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ircClientFactory = fn
+}
+
+// SetGQLURL overrides the Twitch GQL endpoint URL (used in tests).
+func (c *Connector) SetGQLURL(gqlURL string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if gqlURL != "" {
+		c.gqlURL = gqlURL
+	}
+}
+
 // SetEventSubEndpoints overrides the EventSub WebSocket, Helix API, and OAuth validate URLs (used in tests).
 func (c *Connector) SetEventSubEndpoints(wsURL, helixBaseURL, validateURL string, httpClient *http.Client) {
 	c.mu.Lock()
@@ -422,7 +451,12 @@ func (c *Connector) connectLocked() {
 		return
 	}
 
-	client := twitch.NewAnonymousClient()
+	var client IRCClient
+	if c.ircClientFactory != nil {
+		client = c.ircClientFactory()
+	} else {
+		client = twitch.NewAnonymousClient()
+	}
 
 	client.OnConnect(func() {
 		c.mu.Lock()
@@ -456,7 +490,7 @@ func (c *Connector) connectLocked() {
 	client.Join(ch)
 	c.client = client
 
-	go func(cl *twitch.Client, targetChannel string) {
+	go func(cl IRCClient, targetChannel string) {
 		err := cl.Connect()
 		c.mu.Lock()
 		defer c.mu.Unlock()

@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/mrpoundsign/TownCrier/internal/app/apptest"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
@@ -24,7 +26,17 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
 
+func withTestPlatforms(t *testing.T) (*apptest.PlatformHarness, SessionOption) {
+	t.Helper()
+	h := apptest.NewPlatformHarness()
+	t.Cleanup(h.Close)
+	return h, func(s *Session) {
+		h.Bind(s)
+	}
+}
+
 func TestSessionLifecycle(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	store := secrets.NewMemoryStore()
 	session := NewSession(cfg, store, config.NewMemoryStore(cfg))
@@ -73,6 +85,7 @@ func TestSessionLifecycle(t *testing.T) {
 }
 
 func TestSessionReloadConfig(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.GlobalChatRules.DefaultVoice = "af_bella"
 	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
@@ -95,6 +108,7 @@ func TestSessionReloadConfig(t *testing.T) {
 }
 
 func TestSessionUpdateConfig(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.GlobalChatRules.DefaultVoice = "af_bella"
 	memStore := config.NewMemoryStore(cfg)
@@ -146,6 +160,7 @@ func TestSessionUpdateConfig(t *testing.T) {
 }
 
 func TestSessionConcurrency(t *testing.T) {
+	t.Parallel()
 	session := NewSession(config.DefaultConfig(), secrets.NewMemoryStore(), config.NewMemoryStore(nil))
 	_ = session.Start()
 
@@ -165,6 +180,7 @@ func TestSessionConcurrency(t *testing.T) {
 }
 
 func TestSessionDispatchEvent(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
 
@@ -250,27 +266,45 @@ func TestSessionDispatchEvent(t *testing.T) {
 }
 
 func TestSessionTwitchConnector(t *testing.T) {
+	t.Parallel()
+	platforms, withPlatforms := withTestPlatforms(t)
+
 	cfg := config.DefaultConfig()
 	p := cfg.Platforms["twitch"]
 	p.Enabled = true
 	p.AccountName = "mrpoundsign"
 	cfg.Platforms["twitch"] = p
 
-	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg), withPlatforms)
+	t.Cleanup(func() { _ = session.Close() })
 	conn := session.TwitchConnector()
 	if conn == nil {
 		t.Fatal("expected non-nil TwitchConnector")
 	}
 
-	_ = session.Start()
+	if err := session.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
 	if conn.Channel() != "mrpoundsign" {
 		t.Errorf("expected connector channel 'mrpoundsign', got %q", conn.Channel())
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if slices.Contains(platforms.Twitch.JoinedChannels(), "mrpoundsign") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !slices.Contains(platforms.Twitch.JoinedChannels(), "mrpoundsign") {
+		t.Errorf("expected twitchtest server to record join for 'mrpoundsign', got %v", platforms.Twitch.JoinedChannels())
 	}
 
 	_ = session.Stop()
 }
 
 func TestSessionDispatchEventEmotes(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.GlobalChatRules.SpeakNames = true
 	cfg.GlobalChatRules.SpeakEmotes = false
@@ -279,7 +313,7 @@ func TestSessionDispatchEventEmotes(t *testing.T) {
 	if err := session.Start(); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
-	defer func() { _ = session.Stop() }()
+	t.Cleanup(func() { _ = session.Close() })
 
 	var receivedItem *queue.Item
 	itemCh := make(chan *queue.Item, 10)
@@ -370,6 +404,7 @@ func TestSessionDispatchEventEmotes(t *testing.T) {
 }
 
 func TestSessionEventLogOutcomes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
 	p := cfg.Platforms["twitch"]
@@ -463,6 +498,7 @@ func TestSessionEventLogOutcomes(t *testing.T) {
 }
 
 func TestSessionStreamEventsAndRedemptionFilter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
 	p := cfg.Platforms["twitch"]
@@ -582,6 +618,7 @@ func TestSessionStreamEventsAndRedemptionFilter(t *testing.T) {
 }
 
 func TestUnifiedStreamSessionLifecycleAcrossPlatforms(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
 
@@ -677,6 +714,7 @@ func TestUnifiedStreamSessionLifecycleAcrossPlatforms(t *testing.T) {
 }
 
 func TestSessionResumeWindowAndCrashCleanup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
 	cfg.Logging.Enabled = true
@@ -754,6 +792,7 @@ func TestSessionResumeWindowAndCrashCleanup(t *testing.T) {
 }
 
 func TestSessionDetectLiveStatus(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.Logging.Enabled = true
 	cfg.Platforms["twitch"] = config.PlatformConfig{
@@ -803,6 +842,7 @@ func TestSessionDetectLiveStatus(t *testing.T) {
 }
 
 func TestSession_InlineGiftAndStickerLogFormatting(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
 	cfg.GlobalChatRules.SpeakEmotes = false // Ensure SpeakEmotes=false does NOT strip gift names from TTS!
@@ -923,6 +963,7 @@ func TestSession_InlineGiftAndStickerLogFormatting(t *testing.T) {
 }
 
 func TestSessionFollowerRoleGatingTwitchAndKick(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	sqlBackend, err := eventlog.NewSQLiteBackend(":memory:")
 	if err != nil {
@@ -1049,6 +1090,7 @@ func TestSessionFollowerRoleGatingTwitchAndKick(t *testing.T) {
 }
 
 func TestSessionWatchStreakAndExtendedEventFormatting(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	sqlBackend, err := eventlog.NewSQLiteBackend(":memory:")
 	if err != nil {
@@ -1173,6 +1215,7 @@ func TestSessionWatchStreakAndExtendedEventFormatting(t *testing.T) {
 }
 
 func TestSessionDispatchEventTTSDisabled(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
 	cfg.TTS.Enabled = false
@@ -1244,6 +1287,9 @@ func TestSessionDispatchEventTTSDisabled(t *testing.T) {
 }
 
 func TestSessionStopAndCloseDeadlockRegression(t *testing.T) {
+	t.Parallel()
+	_, withPlatforms := withTestPlatforms(t)
+
 	cfg := config.DefaultConfig()
 	sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
 	if err != nil {
@@ -1254,8 +1300,9 @@ func TestSessionStopAndCloseDeadlockRegression(t *testing.T) {
 		EventRetentionDays: 90,
 	}, sqlStore)
 
-	session := NewSession(cfg, nil, config.NewMemoryStore(cfg))
+	session := NewSession(cfg, nil, config.NewMemoryStore(cfg), withPlatforms)
 	session.SetEventLogger(logMgr)
+	t.Cleanup(func() { _ = session.Close() })
 
 	// Simulate Kick connector reporting live stream state, then verify Stop() and Close()
 	// never self-deadlock on Session.mu when connector callbacks invoke UpdatePlatformStreamState.
@@ -1284,6 +1331,7 @@ func TestSessionStopAndCloseDeadlockRegression(t *testing.T) {
 }
 
 func TestSessionConcurrentLifecycleAndDispatch(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
 	if err != nil {
@@ -1345,6 +1393,7 @@ func TestSessionConcurrentLifecycleAndDispatch(t *testing.T) {
 }
 
 func TestSingleInstanceLock(t *testing.T) {
+	t.Parallel()
 	lockName := fmt.Sprintf("TownCrier_TestLock_%d", time.Now().UnixNano())
 
 	release1, err := AcquireInstanceLock(lockName)
@@ -1368,6 +1417,7 @@ func TestSingleInstanceLock(t *testing.T) {
 }
 
 func TestSessionDispatchEventTranslation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Spin up local mock LibreTranslate endpoint
@@ -1500,6 +1550,7 @@ func TestSessionDispatchEventTranslation(t *testing.T) {
 }
 
 func TestSessionCoalesceConsecutiveViewerMessages(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.GlobalChatRules.SpeakNames = true
 	cfg.GlobalChatRules.SpeakPlatformName = true
@@ -1634,6 +1685,7 @@ func (m *mockDuckPlayer) DuckMultiplier() float32 {
 }
 
 func TestSessionMicGateDuckAndPauseCoordination(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.Audio.MicGateMode = config.MicGateModeDuck
 	cfg.Audio.MicThresholdDB = -30.0
@@ -1694,6 +1746,7 @@ func TestSessionMicGateDuckAndPauseCoordination(t *testing.T) {
 }
 
 func TestSessionCopypastaAndASCIIArtSuppression(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
 	cfg.Platforms["twitch"] = config.PlatformConfig{
@@ -1771,6 +1824,7 @@ func TestSessionCopypastaAndASCIIArtSuppression(t *testing.T) {
 }
 
 func TestSessionSaveWindowGeometry(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	memStore := config.NewMemoryStore(cfg)
 	session := NewSession(cfg, secrets.NewMemoryStore(), memStore)
@@ -1801,6 +1855,7 @@ func TestSessionSaveWindowGeometry(t *testing.T) {
 }
 
 func TestSessionOverlayChatReloadOnGoLive(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
 	cfg.TTS.Enabled = false
@@ -1980,6 +2035,7 @@ func TestSessionOverlayChatReloadOnGoLive(t *testing.T) {
 }
 
 func TestSessionDispatchEventIgnoreTranslationPhrases(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var apiHits atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2053,6 +2109,9 @@ func TestSessionDispatchEventIgnoreTranslationPhrases(t *testing.T) {
 }
 
 func TestDispatchEventIgnoreBroadcaster(t *testing.T) {
+	t.Parallel()
+	_, withPlatforms := withTestPlatforms(t)
+
 	cfg := config.DefaultConfig()
 	cfg.TTS.Enabled = true
 	cfg.TTS.OutputMode = config.TTSModeAlwaysOn
@@ -2085,11 +2144,11 @@ func TestDispatchEventIgnoreBroadcaster(t *testing.T) {
 		},
 	}
 
-	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg), withPlatforms)
 	if err := session.Start(); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
-	defer func() { _ = session.Stop() }()
+	t.Cleanup(func() { _ = session.Close() })
 
 	spokenCh := make(chan *queue.Item, 10)
 	session.Queue().SetOnItemStarted(func(item *queue.Item) {
@@ -2194,6 +2253,7 @@ func TestDispatchEventIgnoreBroadcaster(t *testing.T) {
 }
 
 func TestQueryOverlayChatFontScaleDecoupledFromLiveLog(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.Logging.ChatScale = 160
 	cfg.Logging.LiveLogs = append(cfg.Logging.LiveLogs, config.LiveLogPreset{
@@ -2241,6 +2301,108 @@ func TestQueryOverlayChatFontScaleDecoupledFromLiveLog(t *testing.T) {
 	}
 	if snap.Scale != 100 {
 		t.Fatalf("expected reset overlay Scale=100, got %d", snap.Scale)
+	}
+}
+
+func TestSessionTwitchLiveTransitionResetsSessionVars(t *testing.T) {
+	t.Parallel()
+	platforms, withPlatforms := withTestPlatforms(t)
+
+	cfg := config.DefaultConfig()
+	cfg.Logging.Enabled = true
+	cfg.Bots.IgnoreBroadcaster = true
+	tw := cfg.Platforms["twitch"]
+	tw.Enabled = true
+	tw.AccountName = "mrpoundsign"
+	cfg.Platforms["twitch"] = tw
+
+	cfg.Bot.Enabled = true
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{
+			ID:         "cmd-ping",
+			Name:       "Ping",
+			Enabled:    true,
+			Trigger:    "!ping",
+			MatchMode:  "prefix",
+			ConsumeTTS: true,
+			ActionID:   "act-ping",
+		},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-ping",
+			Name:    "Set Ping Var",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-ping", Kind: "set_var", Enabled: true, Scope: "global_ephemeral", Key: "broadcaster_ping", VarKind: "string", Value: "%user%"},
+			},
+		},
+	}
+
+	sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlStore.Close() })
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+	t.Cleanup(func() { _ = logMgr.Close() })
+
+	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg), withPlatforms)
+	session.SetEventLogger(logMgr)
+	session.TwitchConnector().SetLivePollInterval(20 * time.Millisecond)
+	if err := session.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	// 1. Offline: !ping sets global_ephemeral var and it stays set while channel remains offline.
+	if err := session.DispatchEvent(&chat.Event{
+		ID:          "msg-bc-offline",
+		Platform:    "twitch",
+		UserName:    "mrpoundsign",
+		DisplayName: "MrPoundSign",
+		Roles:       []string{"broadcaster"},
+		Kind:        chat.EventKindMessage,
+		Text:        "!ping",
+	}); err != nil {
+		t.Fatalf("DispatchEvent: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if val, ok := session.BotEngine().Store().GetGlobalVar("broadcaster_ping", true); ok && val.Value == "mrpoundsign" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if val, ok := session.BotEngine().Store().GetGlobalVar("broadcaster_ping", true); !ok || val.Value != "mrpoundsign" {
+		t.Fatalf("expected broadcaster_ping while offline, got (%+v, %v)", val, ok)
+	}
+
+	// Ensure offline polls do not clear ephemeral vars or start a stream session.
+	time.Sleep(70 * time.Millisecond)
+	if session.ActiveSessionID() != 0 {
+		t.Fatalf("expected no active stream session while offline, got %d", session.ActiveSessionID())
+	}
+	if val, ok := session.BotEngine().Store().GetGlobalVar("broadcaster_ping", true); !ok || val.Value != "mrpoundsign" {
+		t.Fatalf("expected broadcaster_ping preserved while offline, got (%+v, %v)", val, ok)
+	}
+
+	// 2. Going live on local twitchtest server triggers stream session start and resets ephemeral session vars.
+	platforms.Twitch.SetLive("mrpoundsign", true)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, stillSet := session.BotEngine().Store().GetGlobalVar("broadcaster_ping", true)
+		if session.ActiveSessionID() > 0 && !stillSet {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if session.ActiveSessionID() <= 0 {
+		t.Fatalf("expected active stream session after twitchtest SetLive(true), got %d", session.ActiveSessionID())
+	}
+	if val, ok := session.BotEngine().Store().GetGlobalVar("broadcaster_ping", true); ok {
+		t.Fatalf("expected session-scoped broadcaster_ping cleared on stream start, still got %+v", val)
 	}
 }
 

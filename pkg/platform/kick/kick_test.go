@@ -21,6 +21,7 @@ import (
 )
 
 func TestNormalizeChannelInfo(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		input    string
 		wantSlug string
@@ -43,6 +44,7 @@ func TestNormalizeChannelInfo(t *testing.T) {
 }
 
 func TestParseKickEmotes(t *testing.T) {
+	t.Parallel()
 	raw := "Hello [emote:37226:KEKW] world [emote:12345:PogU]!"
 	clean, spans := ParseKickEmotes(raw)
 
@@ -61,6 +63,7 @@ func TestParseKickEmotes(t *testing.T) {
 }
 
 func TestParseRecordedKickFixtures(t *testing.T) {
+	t.Parallel()
 	fixtureDir := filepath.Join("..", "..", "..", "testdata", "kick")
 
 	// 1. chat_message.json
@@ -151,6 +154,7 @@ func TestParseRecordedKickFixtures(t *testing.T) {
 }
 
 func TestConnectorEndToEndWithMockPusher(t *testing.T) {
+	t.Parallel()
 	fixtureDir := filepath.Join("..", "..", "..", "testdata", "kick")
 	chatFixture, err := os.ReadFile(filepath.Join(fixtureDir, "chat_message.json"))
 	if err != nil {
@@ -239,6 +243,7 @@ func TestConnectorEndToEndWithMockPusher(t *testing.T) {
 }
 
 func TestParseKickFollowAndGiftEvents(t *testing.T) {
+	t.Parallel()
 	// 1. FollowEvent
 	followRaw := []byte(`{"event":"App\\Events\\FollowEvent","data":"{\"username\":\"NewKickFollower\"}","channel":"channel.111222"}`)
 	fEv, _, _, err := ParsePusherFrame(followRaw)
@@ -294,6 +299,7 @@ func TestParseKickFollowAndGiftEvents(t *testing.T) {
 }
 
 func TestDualChannelPusherSubscription(t *testing.T) {
+	t.Parallel()
 	var subMu sync.Mutex
 	var subscribedChannels []string
 
@@ -375,6 +381,7 @@ func TestDualChannelPusherSubscription(t *testing.T) {
 }
 
 func TestKickLiveStreamStateTransitions(t *testing.T) {
+	t.Parallel()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v2/channels/livekick", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -449,6 +456,7 @@ func TestKickLiveStreamStateTransitions(t *testing.T) {
 }
 
 func TestParsePusherErrorFrame(t *testing.T) {
+	t.Parallel()
 	raw := []byte(`{"event":"pusher:error","data":{"code":4001,"message":"App key 32cbd69e4b950bf97679 not in this cluster. Did you forget to specify the cluster?"}}`)
 	ev, mod, evName, err := ParsePusherFrame(raw)
 	if ev != nil || mod != nil {
@@ -470,6 +478,7 @@ func TestParsePusherErrorFrame(t *testing.T) {
 }
 
 func TestConnectorPusherErrorBackoffAndStatusDedup(t *testing.T) {
+	t.Parallel()
 	var wsAttempts atomic.Int32
 
 	mux := http.NewServeMux()
@@ -541,6 +550,7 @@ func TestConnectorPusherErrorBackoffAndStatusDedup(t *testing.T) {
 }
 
 func TestParseKickBotBadgeSignal(t *testing.T) {
+	t.Parallel()
 	botFrame := []byte(`{"event":"App\\Events\\ChatMessageEvent","data":"{\"id\":\"kick-bot-1\",\"content\":\"!discord\",\"sender\":{\"id\":555,\"username\":\"KickBot\",\"identity\":{\"badges\":[{\"type\":\"bot\",\"text\":\"Bot\"}]}}}","channel":"chatrooms.27670567.v2"}`)
 	botEv, _, _, err := ParsePusherFrame(botFrame)
 	if err != nil || botEv == nil {
@@ -561,6 +571,7 @@ func TestParseKickBotBadgeSignal(t *testing.T) {
 }
 
 func TestKickInlineProfilePicAndLookupAvatarURL(t *testing.T) {
+	t.Parallel()
 	frame := []byte(`{"event":"App\\Events\\ChatMessageEvent","data":"{\"id\":\"kick-av-1\",\"content\":\"hi\",\"sender\":{\"id\":77,\"username\":\"AvUser\",\"profile_pic\":\"https://files.kick.com/avatars/77.jpg\",\"identity\":{\"color\":\"#FF00AA\"}}}","channel":"chatrooms.27670567.v2"}`)
 	ev, _, _, err := ParsePusherFrame(frame)
 	if err != nil || ev == nil {
@@ -604,6 +615,7 @@ func TestKickInlineProfilePicAndLookupAvatarURL(t *testing.T) {
 }
 
 func TestKickUnbanUser(t *testing.T) {
+	t.Parallel()
 	store := secrets.NewMemoryStore()
 	var gotMethod, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -645,6 +657,7 @@ func TestKickUnbanUser(t *testing.T) {
 }
 
 func TestKickLookupAvatarByUserIDPublicAPIAndFallback(t *testing.T) {
+	t.Parallel()
 	store := secrets.NewMemoryStore()
 	var publicHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

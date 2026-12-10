@@ -59,6 +59,7 @@ func (m *mockIdleProvider) IdleDuration() time.Duration {
 }
 
 func TestSessionTTSOutputModeCycle(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
 	defer func() { _ = session.Close() }()
@@ -91,6 +92,7 @@ func TestSessionTTSOutputModeCycle(t *testing.T) {
 }
 
 func TestSessionAutoIdleTransitionsAndFlush(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.TTS.OutputMode = config.TTSModeAutoIdle
 	cfg.TTS.IdleTimeoutSeconds = 15
@@ -195,6 +197,7 @@ func TestSessionAutoIdleTransitionsAndFlush(t *testing.T) {
 }
 
 func TestSessionAlertSoundAndCooldown(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.TTS.OutputMode = config.TTSModeAlwaysOff
 	cfg.TTS.PlayAlertWhenDisabled = true
@@ -252,6 +255,7 @@ func TestSessionAlertSoundAndCooldown(t *testing.T) {
 }
 
 func TestSessionIgnoredMentionAndAlertSound(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.TTS.OutputMode = config.TTSModeAlwaysOn
 	cfg.TTS.PlayAlertWhenDisabled = false

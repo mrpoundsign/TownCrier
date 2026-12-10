@@ -13,6 +13,7 @@ import (
 )
 
 func TestYouTubeSendChatMessage(t *testing.T) {
+	t.Parallel()
 	var gotChatID string
 	var gotText string
 
@@ -51,6 +52,7 @@ func TestYouTubeSendChatMessage(t *testing.T) {
 }
 
 func TestYouTubeUpdateBroadcastMetadataAndCuepoint(t *testing.T) {
+	t.Parallel()
 	var putBody map[string]any
 	var cueBody map[string]any
 	var cueBroadcastID string

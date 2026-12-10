@@ -277,6 +277,24 @@ func NewConnector(
 	}
 }
 
+// SetEndpoints overrides the Kick channel API, Public API v1, Pusher WebSocket URLs, and HTTP client (used in tests).
+func (c *Connector) SetEndpoints(apiBaseURL, publicAPIURL, wsURL string, httpClient *http.Client) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if apiBaseURL != "" {
+		c.apiBaseURL = strings.TrimRight(apiBaseURL, "/")
+	}
+	if publicAPIURL != "" {
+		c.publicAPIURL = strings.TrimRight(publicAPIURL, "/")
+	}
+	if wsURL != "" {
+		c.wsURL = wsURL
+	}
+	if httpClient != nil {
+		c.httpClient = httpClient
+	}
+}
+
 // SetCheckFollowerFn overrides the Kick user-following API lookup (used in tests).
 func (c *Connector) SetCheckFollowerFn(fn func(ctx context.Context, slug, username string) (bool, time.Time, error)) {
 	c.mu.Lock()

@@ -19,6 +19,7 @@ import (
 )
 
 func TestResolveHeldMessageNotFoundRemovesStaleAndUpdatesLog(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/validate":
@@ -81,6 +82,7 @@ func TestResolveHeldMessageNotFoundRemovesStaleAndUpdatesLog(t *testing.T) {
 }
 
 func TestResolveHeldMessageLate404DoesNotOverwriteApprovedOutcome(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/validate":

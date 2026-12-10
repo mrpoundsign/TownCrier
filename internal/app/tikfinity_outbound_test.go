@@ -16,6 +16,7 @@ import (
 )
 
 func TestSessionSendPlatformChatTikTokViaTikFinity(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	s := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
 	defer func() { _ = s.Close() }()

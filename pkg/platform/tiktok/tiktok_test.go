@@ -16,6 +16,7 @@ import (
 )
 
 func TestNormalizeUsername(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		input string
 		want  string
@@ -38,6 +39,7 @@ func TestNormalizeUsername(t *testing.T) {
 }
 
 func TestGiftDebouncer_StreakRepeatEnd(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var flushed []*chat.Event
 
@@ -87,6 +89,7 @@ func TestGiftDebouncer_StreakRepeatEnd(t *testing.T) {
 }
 
 func TestGiftDebouncer_SlidingWindowTimeout(t *testing.T) {
+	t.Parallel()
 	flushedCh := make(chan *chat.Event, 2)
 
 	d := NewGiftDebouncer(60*time.Millisecond, func(ev *chat.Event) {
@@ -132,6 +135,7 @@ func TestGiftDebouncer_SlidingWindowTimeout(t *testing.T) {
 }
 
 func TestGiftDebouncer_NonStreakableImmediate(t *testing.T) {
+	t.Parallel()
 	var flushed []*chat.Event
 	d := NewGiftDebouncer(5*time.Second, func(ev *chat.Event) {
 		flushed = append(flushed, ev)
@@ -159,6 +163,7 @@ func TestGiftDebouncer_NonStreakableImmediate(t *testing.T) {
 }
 
 func TestConnector_ChatFollowAndGiftEvents(t *testing.T) {
+	t.Parallel()
 	eventsCh := make(chan gotiktoklive.Event, 10)
 	var closed sync.Once
 
@@ -263,6 +268,7 @@ func TestConnector_ChatFollowAndGiftEvents(t *testing.T) {
 }
 
 func TestExtractRoles_FanClubAndSuperFan(t *testing.T) {
+	t.Parallel()
 	// 1. Fan Club member (Level 18 via CombineBadge str field)
 	fanUser := &gotiktoklive.User{
 		ID:       2001,
@@ -339,6 +345,7 @@ func TestExtractRoles_FanClubAndSuperFan(t *testing.T) {
 }
 
 func TestGiftCatalogAndHeartMeInlineImage(t *testing.T) {
+	t.Parallel()
 	cat := NewGiftCatalog()
 
 	// Default Heart Me lookup by ID or Name
@@ -378,6 +385,7 @@ func TestGiftCatalogAndHeartMeInlineImage(t *testing.T) {
 }
 
 func TestHandleTypedEvents_BarrageEmoteAndSubNotify(t *testing.T) {
+	t.Parallel()
 	var gotEvents []*chat.Event
 	c := NewConnector(func(ev *chat.Event) {
 		gotEvents = append(gotEvents, ev)
@@ -490,6 +498,7 @@ func TestHandleTypedEvents_BarrageEmoteAndSubNotify(t *testing.T) {
 }
 
 func TestMapUserEventShare(t *testing.T) {
+	t.Parallel()
 	ev := mapUserEvent(gotiktoklive.UserEvent{
 		Event: gotiktoklive.USER_SHARE,
 		User: &gotiktoklive.User{
@@ -507,6 +516,7 @@ func TestMapUserEventShare(t *testing.T) {
 }
 
 func TestIsOfflineErrorAndSummarizePollError(t *testing.T) {
+	t.Parallel()
 	offlineErrs := []error{
 		ErrStreamNotLive,
 		fmt.Errorf("wrap: %w", ErrStreamNotLive),
@@ -541,6 +551,7 @@ func TestIsOfflineErrorAndSummarizePollError(t *testing.T) {
 }
 
 func TestHandleRawEvent_PointerAndValueDisconnectEvent(t *testing.T) {
+	t.Parallel()
 	c := NewConnector(nil, nil)
 
 	if !c.handleRawEventWithStats(gotiktoklive.DisconnectEvent{}, nil) {
@@ -552,6 +563,7 @@ func TestHandleRawEvent_PointerAndValueDisconnectEvent(t *testing.T) {
 }
 
 func TestConnector_IdleWatchdogForcesReconnect(t *testing.T) {
+	t.Parallel()
 	var connectAttempts atomic.Int32
 	var closeCalls atomic.Int32
 
@@ -594,6 +606,7 @@ func TestConnector_IdleWatchdogForcesReconnect(t *testing.T) {
 }
 
 func TestConnector_SurfacesPollErrorAndRecovers(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var details []string
 	var statuses []ConnectionStatus
@@ -648,6 +661,7 @@ func TestConnector_SurfacesPollErrorAndRecovers(t *testing.T) {
 }
 
 func TestConnector_CheckLiveUser(t *testing.T) {
+	t.Parallel()
 	c := NewConnector(nil, nil)
 	c.checkLiveFn = func(_ context.Context, username string) (bool, error) {
 		return username == "livestreamer", nil
@@ -665,6 +679,7 @@ func TestConnector_CheckLiveUser(t *testing.T) {
 }
 
 func TestGiftCatalogListAndLikeEventEmission(t *testing.T) {
+	t.Parallel()
 	cat := NewGiftCatalog()
 	cat.Register(GiftCatalogEntry{ID: 500, Name: "Galaxy", Diamonds: 1000})
 	cat.Register(GiftCatalogEntry{ID: 600, Name: "Alpha Gift", Diamonds: 10})
@@ -717,6 +732,7 @@ func TestGiftCatalogListAndLikeEventEmission(t *testing.T) {
 }
 
 func TestMapChatEvent_PreservesSeparateUserFields(t *testing.T) {
+	t.Parallel()
 	ev := mapChatEvent(gotiktoklive.ChatEvent{
 		MessageID: 42,
 		Comment:   "hello chat",
@@ -741,6 +757,7 @@ func TestMapChatEvent_PreservesSeparateUserFields(t *testing.T) {
 }
 
 func TestMapChatEvent_InvisibleNicknameFallsBackToUsername(t *testing.T) {
+	t.Parallel()
 	ev := mapChatEvent(gotiktoklive.ChatEvent{
 		MessageID: 99,
 		Comment:   "Oh",
@@ -762,6 +779,7 @@ func TestMapChatEvent_InvisibleNicknameFallsBackToUsername(t *testing.T) {
 }
 
 func TestTikTokAvatarExtractionAndRoomLikesCallback(t *testing.T) {
+	t.Parallel()
 	ev := mapChatEvent(gotiktoklive.ChatEvent{
 		MessageID: 101,
 		Comment:   "nice!",
@@ -815,6 +833,7 @@ func TestTikTokAvatarExtractionAndRoomLikesCallback(t *testing.T) {
 }
 
 func TestConnectorOutboundChatSender(t *testing.T) {
+	t.Parallel()
 	c := NewConnector(nil, nil)
 	if c.CanSendChat() {
 		t.Fatal("expected CanSendChat() == false before SetOutboundChatSender")

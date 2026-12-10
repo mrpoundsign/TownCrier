@@ -16,6 +16,7 @@ import (
 )
 
 func TestBotOAuthScopesAndPrefixIsolation(t *testing.T) {
+	t.Parallel()
 	store := secrets.NewMemoryStore()
 	broadcaster := NewOAuthManager("cid-broadcaster", store)
 	bot := NewBotOAuthManager("cid-bot", store)
@@ -45,6 +46,7 @@ func TestBotOAuthScopesAndPrefixIsolation(t *testing.T) {
 }
 
 func TestTwitchOutboundActionsWithBotAccount(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var calls []string
 	var lastChatAuth string
@@ -296,6 +298,7 @@ func TestTwitchOutboundActionsWithBotAccount(t *testing.T) {
 }
 
 func TestLookupUserCachesFoundAndMissingAndSkipsErrors(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	requestCount := 0
 	returnError := false
@@ -399,6 +402,7 @@ func TestLookupUserCachesFoundAndMissingAndSkipsErrors(t *testing.T) {
 }
 
 func TestGetChannelInfoDirectByIDAndByLoginCaching(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var calls []string
 	returnError := false
@@ -524,6 +528,7 @@ func TestGetChannelInfoDirectByIDAndByLoginCaching(t *testing.T) {
 }
 
 func TestTwitchExtendedPlatformActionsAndScopes(t *testing.T) {
+	t.Parallel()
 	require.Contains(t, RequiredScopesForAction("toggle_reward"), "channel:manage:redemptions")
 	require.Contains(t, RequiredScopesForAction("clear_chat"), "moderator:manage:chat_messages")
 	require.Contains(t, RequiredScopesForAction("chat_mode"), "moderator:manage:chat_settings")
@@ -674,6 +679,7 @@ func TestTwitchExtendedPlatformActionsAndScopes(t *testing.T) {
 }
 
 func TestBotAccountScopesPollTokenStringAndNotify(t *testing.T) {
+	t.Parallel()
 	var requestedScopes string
 	pollCount := 0
 

@@ -16,6 +16,7 @@ import (
 )
 
 func TestTikTokLikeTrackerCoalescingMaxHoldAndReset(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var totalUpdates []int
 	var feedEntries []*eventlog.Entry
@@ -110,6 +111,7 @@ func TestTikTokLikeTrackerCoalescingMaxHoldAndReset(t *testing.T) {
 }
 
 func TestSessionTikTokLikesOverlayOnlyAndFiltering(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.Logging.Enabled = true
 	cfg.WebSocket.ChatOverlayEnabled = true

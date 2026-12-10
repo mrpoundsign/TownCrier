@@ -71,6 +71,7 @@ func (f *fakeTTSEngine) NumSpeakers() int { return 1 }
 func (f *fakeTTSEngine) Close() error     { return nil }
 
 func TestSessionExtraAudioOutputsLifecycleFailClosedAndTTS(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.TTS.Enabled = true
 	cfg.Audio.Outputs = []config.AudioOutputDef{
