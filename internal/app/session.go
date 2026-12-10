@@ -2524,6 +2524,7 @@ func (s *Session) buildLogEntry(event *chat.Event, rawText string, rawEmotes []c
 		StreamOrientation: event.StreamOrientation,
 		Kind:              string(event.Kind),
 		IsPaidOrEvent:  event.IsPaidOrEvent(),
+		IsAction:       event.IsAction,
 		UserID:         event.UserID,
 		UserName:       event.UserName,
 		DisplayName:    displayName,

@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **Twitch `/me` (`CTCP ACTION`) Parsing & Italic Formatting (`pkg/chat`, `pkg/platform/twitch`, `internal/eventlog`, `internal/app`, `internal/ui`, `internal/ws`)**: Added `IsAction` flag and `StripCTCPAction` / `ShiftEmoteSpans` helpers to strip `\x01ACTION ...\x01` framing across Twitch EventSub and IRC while preserving aligned emote spans, persisted `is_action` in SQLite `event_logs`, italicized action messages in the Log Window and OBS Chat/Unified overlays (omitting the trailing username colon in overlays), and cleaned up legacy raw `\x01ACTION ...\x01` rows at display time.
 - **STT Event Logging Mute & Wake Word Filtering (`internal/app`)**: Suppressed persistent `eventlog` STT recording (`recordSTTEventLog`) whenever the microphone is muted (`IsMicMuted()`) or when a standalone wake word arming event occurs (`WakeState == "armed"`), while continuing to pass the full transcript to wake-word / voice-command evaluation.
 
 ### Changed

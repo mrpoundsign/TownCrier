@@ -116,3 +116,37 @@ func TestNormalizeHexColor(t *testing.T) {
 		}
 	}
 }
+
+func TestStripCTCPActionAndShiftEmoteSpans(t *testing.T) {
+	tests := []struct {
+		name       string
+		in         string
+		wantText   string
+		wantAction bool
+		wantRunes  int
+	}{
+		{name: "plain message", in: "hello world", wantText: "hello world", wantAction: false, wantRunes: 0},
+		{name: "wrapped action", in: "\x01ACTION says \"Hello everyone!\"\x01", wantText: "says \"Hello everyone!\"", wantAction: true, wantRunes: 8},
+		{name: "unterminated action", in: "\x01ACTION waves", wantText: "waves", wantAction: true, wantRunes: 8},
+		{name: "empty action", in: "\x01ACTION \x01", wantText: "", wantAction: true, wantRunes: 8},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotText, gotAction, gotRunes := StripCTCPAction(tc.in)
+			if gotText != tc.wantText || gotAction != tc.wantAction || gotRunes != tc.wantRunes {
+				t.Fatalf("StripCTCPAction(%q) = (%q, %v, %d), want (%q, %v, %d)",
+					tc.in, gotText, gotAction, gotRunes, tc.wantText, tc.wantAction, tc.wantRunes)
+			}
+		})
+	}
+
+	spans := []EmoteSpan{
+		{Start: 0, End: 7, Name: "bad"},
+		{Start: 8, End: 13, ID: "25", Name: "Kappa"},
+		{Start: 14, End: 25, Name: "out-of-bounds"},
+	}
+	shifted := ShiftEmoteSpans(spans, -8, 10)
+	if len(shifted) != 1 || shifted[0].Start != 0 || shifted[0].End != 5 || shifted[0].ID != "25" {
+		t.Fatalf("ShiftEmoteSpans = %+v, want single span [0,5] ID=25", shifted)
+	}
+}

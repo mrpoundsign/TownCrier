@@ -341,7 +341,36 @@
     return st;
   }
 
-  function buildChatHead(entry, isLike, plat, showUserAvatars, token) {
+  function parseActionMessage(entry) {
+    let raw = String(entry.raw_text || entry.spoken_text || entry.text || '');
+    let isAction = !!entry.is_action;
+    let emotes = entry.emotes;
+    const prefix = '\x01ACTION ';
+    if (raw.startsWith(prefix)) {
+      isAction = true;
+      raw = raw.slice(prefix.length);
+      if (raw.endsWith('\x01')) {
+        raw = raw.slice(0, -1);
+      }
+      if (Array.isArray(emotes) && emotes.length > 0) {
+        const prefixRunes = Array.from(prefix).length;
+        const maxRunes = Array.from(raw).length;
+        const shifted = [];
+        for (let i = 0; i < emotes.length; i++) {
+          const sp = Object.assign({}, emotes[i]);
+          sp.start = (typeof sp.start === 'number' ? sp.start : 0) - prefixRunes;
+          sp.end = (typeof sp.end === 'number' ? sp.end : 0) - prefixRunes;
+          if (sp.start >= 0 && sp.end > sp.start && sp.end <= maxRunes) {
+            shifted.push(sp);
+          }
+        }
+        emotes = shifted;
+      }
+    }
+    return { text: raw, isAction: isAction, emotes: emotes };
+  }
+
+  function buildChatHead(entry, isLike, isAction, plat, showUserAvatars, token) {
     const head = document.createElement('span');
     head.className = 'msg-head';
     const badges = createPlatformBadge(plat, false);
@@ -355,28 +384,29 @@
     head.appendChild(createAvatar(entry, showUserAvatars, token));
     const user = document.createElement('span');
     user.className = 'user ' + plat;
-    user.textContent = (rawName || 'Chat') + (isLike ? '' : ':');
+    user.textContent = (rawName || 'Chat') + (isLike || isAction ? '' : ':');
     applyUserColor(user, entry.user_color);
     head.appendChild(user);
     return head;
   }
 
-  function buildChatBody(entry, plat, parentEl) {
-    const rawText = entry.raw_text || entry.spoken_text || entry.text || '';
+  function buildChatBody(entry, parsedAction, plat, parentEl) {
+    const rawText = parsedAction.text;
+    const emotes = parsedAction.emotes;
     const hasTrans = !!(entry.translated_text && entry.translated_text !== rawText);
     const txt = document.createElement('span');
-    txt.className = 'text';
+    txt.className = parsedAction.isAction ? 'text msg-action' : 'text';
     if (hasTrans) {
-      window.TownCrierEmotes.renderTranslatedWithEmotes(txt, entry.translated_text, entry.emotes, plat);
+      window.TownCrierEmotes.renderTranslatedWithEmotes(txt, entry.translated_text, emotes, plat);
     } else {
-      window.TownCrierEmotes.renderTextWithEmotes(txt, rawText, entry.emotes, plat);
+      window.TownCrierEmotes.renderTextWithEmotes(txt, rawText, emotes, plat);
     }
     parentEl.appendChild(txt);
     if (hasTrans && rawText) {
       const tr = document.createElement('span');
       tr.className = 'trans';
       const trBody = document.createElement('span');
-      window.TownCrierEmotes.renderTextWithEmotes(trBody, rawText, entry.emotes, plat);
+      window.TownCrierEmotes.renderTextWithEmotes(trBody, rawText, emotes, plat);
       tr.appendChild(document.createTextNode('🌐 '));
       tr.appendChild(trBody);
       parentEl.appendChild(tr);
@@ -447,6 +477,8 @@
     const maxRows = typeof opts.maxRows === 'number' && opts.maxRows > 0 ? opts.maxRows : 25;
     const scrollDirection = opts.scrollDirection === 'down' ? 'down' : 'up';
     const isLike = String(entry.kind || '').toLowerCase() === 'like';
+    const parsedAction = parseActionMessage(entry);
+    const isAction = parsedAction.isAction;
     const plat = (entry.platform || 'chat').toLowerCase();
     const groupKey = opts.groupMessages ? chatGroupKey(entry) : '';
     const scheduleFade = typeof opts.scheduleFade === 'function' ? opts.scheduleFade : null;
@@ -456,11 +488,11 @@
       div.className = 'msg' + (entry.is_paid_or_event ? ' paid' : '') + (isLike ? ' like' : '') + msgExtraClasses(entry);
       div.dataset.id = entry.id || '';
       div.appendChild(buildChatStatus(entry, isLike, opts.outcomeIcon));
-      const head = buildChatHead(entry, isLike, plat, !!opts.showUserAvatars, opts.token || '');
+      const head = buildChatHead(entry, isLike, isAction, plat, !!opts.showUserAvatars, opts.token || '');
       while (head.firstChild) {
         div.appendChild(head.firstChild);
       }
-      buildChatBody(entry, plat, div);
+      buildChatBody(entry, parsedAction, plat, div);
       if (remMs > 0 && scheduleFade) {
         scheduleFade(function() {
           div.classList.add('fading');
@@ -496,21 +528,21 @@
           line.appendChild(prevHead);
           prevTop.classList.add('cont');
         } else {
-          line.appendChild(buildChatHead(entry, isLike, plat, !!opts.showUserAvatars, opts.token || ''));
+          line.appendChild(buildChatHead(entry, isLike, isAction, plat, !!opts.showUserAvatars, opts.token || ''));
         }
-        buildChatBody(entry, plat, line);
+        buildChatBody(entry, parsedAction, plat, line);
         edge.insertBefore(line, edge.firstChild);
       } else {
         line.classList.add('cont');
-        buildChatBody(entry, plat, line);
+        buildChatBody(entry, parsedAction, plat, line);
         edge.appendChild(line);
       }
     } else {
       card = document.createElement('div');
       card.className = 'msg' + msgExtraClasses(entry) + ' msg-grouped';
       card.dataset.groupKey = groupKey;
-      line.appendChild(buildChatHead(entry, isLike, plat, !!opts.showUserAvatars, opts.token || ''));
-      buildChatBody(entry, plat, line);
+      line.appendChild(buildChatHead(entry, isLike, isAction, plat, !!opts.showUserAvatars, opts.token || ''));
+      buildChatBody(entry, parsedAction, plat, line);
       card.appendChild(line);
       if (scrollDirection === 'down') {
         feed.insertBefore(card, feed.firstChild);

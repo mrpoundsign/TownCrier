@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gempir/go-twitch-irc/v4"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
@@ -534,9 +535,14 @@ func (c *Connector) handlePrivateMessage(msg twitch.PrivateMessage) {
 		}
 	}
 	log.Printf("[Twitch] PRIVMSG received: author=%q roles=%v msg=%q", msg.User.Name, roles, msg.Message)
+	msgText, ctcpAction, actionPrefixRunes := chat.StripCTCPAction(msg.Message)
+	isAction := msg.Action || ctcpAction
 	emotes := mapEmotes(msg.Emotes)
+	if actionPrefixRunes > 0 {
+		emotes = chat.ShiftEmoteSpans(emotes, -actionPrefixRunes, utf8.RuneCountInString(msgText))
+	}
 	if msg.Bits > 0 {
-		if cheerSpans := ExtractIRCCheermoteSpans(msg.Message, emotes, c.cheermoteCatalog()); len(cheerSpans) > 0 {
+		if cheerSpans := ExtractIRCCheermoteSpans(msgText, emotes, c.cheermoteCatalog()); len(cheerSpans) > 0 {
 			emotes = append(emotes, cheerSpans...)
 			slices.SortFunc(emotes, func(a, b chat.EmoteSpan) int {
 				return a.Start - b.Start
@@ -618,11 +624,12 @@ func (c *Connector) handlePrivateMessage(msg twitch.PrivateMessage) {
 		UserColor:   extractTwitchIRCColor(msg.User.Color, msg.Tags),
 		Roles:       roles,
 		IsBotSignal: hasTwitchBotBadge(msg.User.Badges),
+		IsAction:    isAction,
 		IsReply:     isReply,
 		ReplyToUser: replyToUser,
 		ReplyToText: replyToText,
-		Mentions:    chat.ExtractMentions(msg.Message),
-		Text:        msg.Message,
+		Mentions:    chat.ExtractMentions(msgText),
+		Text:        msgText,
 		EmoteSpans:  emotes,
 		Amount:      amount,
 		UnitAmount:  unitAmount,

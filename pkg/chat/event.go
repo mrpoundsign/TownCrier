@@ -3,6 +3,7 @@ package chat
 import (
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // EventKind specifies the normalized classification of an inbound stream event.
@@ -96,6 +97,7 @@ type Event struct {
 	Roles         []string    `json:"roles,omitempty"`
 	FanClubLevel  int         `json:"fan_club_level,omitempty"`
 	IsBotSignal   bool        `json:"is_bot_signal"`
+	IsAction      bool        `json:"is_action,omitempty"`
 	IsReply       bool        `json:"is_reply,omitempty"`
 	ReplyToUser   string      `json:"reply_to_user,omitempty"`
 	ReplyToText   string      `json:"reply_to_text,omitempty"`
@@ -116,6 +118,39 @@ type Event struct {
 	RewardTitle   string      `json:"reward_title,omitempty"`
 	VoiceOverride string      `json:"voice_override,omitempty"`
 	Raw           any         `json:"raw,omitempty"`
+}
+
+// StripCTCPAction detects and strips IRC/Twitch CTCP /me framing ("\x01ACTION <text>\x01").
+// When detected, it returns the unwrapped body text, isAction=true, and the number of leading
+// runes removed so callers can shift rune-indexed EmoteSpans accordingly.
+func StripCTCPAction(text string) (cleaned string, isAction bool, prefixRunes int) {
+	const prefix = "\x01ACTION "
+	if !strings.HasPrefix(text, prefix) {
+		return text, false, 0
+	}
+	body := strings.TrimSuffix(text[len(prefix):], "\x01")
+	return body, true, utf8.RuneCountInString(prefix)
+}
+
+// ShiftEmoteSpans shifts rune-indexed emote spans by delta (e.g. -prefixRunes after stripping
+// a leading prefix) and drops any spans that fall outside [0, maxRunes].
+func ShiftEmoteSpans(spans []EmoteSpan, delta int, maxRunes int) []EmoteSpan {
+	if len(spans) == 0 || delta == 0 {
+		return spans
+	}
+	out := make([]EmoteSpan, 0, len(spans))
+	for _, sp := range spans {
+		sp.Start += delta
+		sp.End += delta
+		if sp.Start < 0 || sp.End <= sp.Start {
+			continue
+		}
+		if maxRunes >= 0 && sp.End > maxRunes {
+			continue
+		}
+		out = append(out, sp)
+	}
+	return out
 }
 
 // IsPaidOrEvent reports whether this event is a high-priority stream event or paid message.
