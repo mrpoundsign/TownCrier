@@ -826,7 +826,11 @@ func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fa
 		roles = append(roles, "broadcaster")
 	}
 
+	msgText, isAction, actionPrefixRunes := chat.StripCTCPAction(me.Message.Text)
 	emotes, fragMentions := parseEventSubFragments(me.Message.Fragments, catalog)
+	if actionPrefixRunes > 0 {
+		emotes = chat.ShiftEmoteSpans(emotes, -actionPrefixRunes, utf8.RuneCountInString(msgText))
+	}
 	var mentions []string
 	seenMentions := make(map[string]struct{})
 	addMention := func(u string) {
@@ -843,7 +847,7 @@ func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fa
 	for _, m := range fragMentions {
 		addMention(m)
 	}
-	for _, m := range chat.ExtractMentions(me.Message.Text) {
+	for _, m := range chat.ExtractMentions(msgText) {
 		addMention(m)
 	}
 
@@ -916,11 +920,12 @@ func parseChatMessageEventWithOptions(msgID string, eventRaw json.RawMessage, fa
 		UserColor:   chat.NormalizeHexColor(me.Color),
 		Roles:       roles,
 		IsBotSignal: isBotSignal,
+		IsAction:    isAction,
 		IsReply:     isReply,
 		ReplyToUser: replyToUser,
 		ReplyToText: replyToText,
 		Mentions:    mentions,
-		Text:        me.Message.Text,
+		Text:        msgText,
 		EmoteSpans:  emotes,
 		Amount:      amount,
 		UnitAmount:  unitAmount,

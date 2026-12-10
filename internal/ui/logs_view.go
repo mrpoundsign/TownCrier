@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -22,6 +23,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/bots"
+	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
@@ -3980,25 +3982,34 @@ func (v *LogsView) buildMessageCellWithStyle(e eventlog.Entry, s float32, st ws.
 		transCol = color.NRGBA{R: 0xBA, G: 0xE6, B: 0xFD, A: 0xFF}
 	}
 
+	rawText, ctcpAction, actionPrefixRunes := chat.StripCTCPAction(e.RawText)
+	isAction := e.IsAction || ctcpAction
+	emotes := e.Emotes
+	if actionPrefixRunes > 0 && len(emotes) > 0 {
+		emotes = chat.ShiftEmoteSpans(emotes, -actionPrefixRunes, utf8.RuneCountInString(rawText))
+	}
+	msgStyle := fyne.TextStyle{Italic: isAction}
+
 	hasTranslation := strings.TrimSpace(e.TranslatedText) != ""
 	var textBody fyne.CanvasObject
 
 	if !hasTranslation {
 		msgTip := ""
-		if e.SpokenText != "" && !strings.EqualFold(e.SpokenText, e.RawText) {
+		if e.SpokenText != "" && !strings.EqualFold(e.SpokenText, rawText) {
 			msgTip = "Spoken as: " + e.SpokenText
 		}
-		if len(e.Emotes) > 0 {
+		if len(emotes) > 0 {
 			ec := newScaledEmoteMessageCell(v.emoteCache, s, v.showTooltipForObject)
 			ec.SetTextColor(textCol)
-			ec.SetContent(e.Platform, e.RawText, e.Emotes, msgTip, "")
+			ec.SetTextStyle(msgStyle)
+			ec.SetContent(e.Platform, rawText, emotes, msgTip, "")
 			textBody = ec
 		} else {
-			msgLine := strings.ReplaceAll(strings.TrimSpace(e.RawText), "\n", " ")
+			msgLine := strings.ReplaceAll(strings.TrimSpace(rawText), "\n", " ")
 			if msgLine == "" {
 				msgLine = fmt.Sprintf("(%s event)", e.Kind)
 			}
-			msgLbl := v.newWrappedCellLabel(msgLine, msgTip, fyne.TextStyle{})
+			msgLbl := v.newWrappedCellLabel(msgLine, msgTip, msgStyle)
 			msgLbl.SetTextColor(textCol)
 			textBody = msgLbl
 		}
@@ -4032,22 +4043,23 @@ func (v *LogsView) buildMessageCellWithStyle(e eventlog.Entry, s float32, st ws.
 				tip = fmt.Sprintf("Showing original voice transcript (%s) • Click to show translation: %s", langName, e.TranslatedText)
 			}
 			leadingPills = append(leadingPills, v.newHoverStatusPill("Original", badgeSlate, tip, toggleTap))
-			if len(e.Emotes) > 0 {
+			if len(emotes) > 0 {
 				ec := newScaledEmoteMessageCell(v.emoteCache, s, v.showTooltipForObject)
 				ec.SetTextColor(textCol)
-				ec.SetContent(e.Platform, e.RawText, e.Emotes, tip, "")
+				ec.SetTextStyle(msgStyle)
+				ec.SetContent(e.Platform, rawText, emotes, tip, "")
 				textBody = ec
 			} else {
-				origLine := strings.ReplaceAll(strings.TrimSpace(e.RawText), "\n", " ")
-				origLbl := v.newWrappedCellLabel(origLine, tip, fyne.TextStyle{})
+				origLine := strings.ReplaceAll(strings.TrimSpace(rawText), "\n", " ")
+				origLbl := v.newWrappedCellLabel(origLine, tip, msgStyle)
 				origLbl.SetTextColor(textCol)
 				textBody = origLbl
 			}
 		} else {
-			tip := fmt.Sprintf("Translated from %s (%s → %s) • Click to show original: %s", langName, srcLang, targetLang, e.RawText)
+			tip := fmt.Sprintf("Translated from %s (%s → %s) • Click to show original: %s", langName, srcLang, targetLang, rawText)
 			transTag := "Translated"
 			if strings.EqualFold(e.Kind, "stt") {
-				tip = fmt.Sprintf("Voice subtitle translation (%s) • Click to show original: %s", langName, e.RawText)
+				tip = fmt.Sprintf("Voice subtitle translation (%s) • Click to show original: %s", langName, rawText)
 			} else if srcLang != "" && !strings.EqualFold(srcLang, "auto") {
 				transTag = fmt.Sprintf("%s→%s", strings.ToUpper(srcLang), strings.ToUpper(targetLang))
 			}

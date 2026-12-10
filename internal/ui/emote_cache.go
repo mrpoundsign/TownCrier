@@ -773,6 +773,27 @@ type emoteMessageCell struct {
 	lastFlowW   float32
 	hasLongWord bool
 	textColor   color.Color
+	textStyle   fyne.TextStyle
+}
+
+// SetTextStyle overrides the text style used for non-emote text spans in this cell.
+func (c *emoteMessageCell) SetTextStyle(style fyne.TextStyle) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.textStyle = style
+	c.mu.Unlock()
+	if c.plainLabel != nil {
+		c.plainLabel.SetTextStyle(style)
+	}
+}
+
+func (c *emoteMessageCell) effectiveTextStyle() fyne.TextStyle {
+	c.mu.Lock()
+	style := c.textStyle
+	c.mu.Unlock()
+	return style
 }
 
 // SetTextColor overrides the text color used for non-emote text spans in this cell.
@@ -881,6 +902,7 @@ func (c *emoteMessageCell) buildFlowObjects(tokens []inlineToken, maxW, s float3
 	textSz := baseText * s
 	bitsSz := (baseText - 1) * s
 	hasLong := false
+	style := c.effectiveTextStyle()
 	objs := make([]fyne.CanvasObject, 0, len(tokens))
 	for _, tok := range tokens {
 		if tok.isEmote {
@@ -895,25 +917,27 @@ func (c *emoteMessageCell) buildFlowObjects(tokens []inlineToken, maxW, s float3
 			}
 			continue
 		}
-		tokW := fyne.MeasureText(tok.text, textSz, fyne.TextStyle{}).Width
+		tokW := fyne.MeasureText(tok.text, textSz, style).Width
 		if tokW > 80*s {
 			hasLong = true
 		}
 		txtCol := c.effectiveTextColor()
 		if maxW > 20 && tokW > maxW {
-			wrapped := wrapLongTokensForWidth(tok.text, maxW, textSz, fyne.TextStyle{})
+			wrapped := wrapLongTokensForWidth(tok.text, maxW, textSz, style)
 			for chunk := range strings.SplitSeq(wrapped, " ") {
 				if chunk == "" {
 					continue
 				}
 				lbl := canvas.NewText(chunk, txtCol)
 				lbl.TextSize = textSz
+				lbl.TextStyle = style
 				objs = append(objs, lbl)
 			}
 			continue
 		}
 		lbl := canvas.NewText(tok.text, txtCol)
 		lbl.TextSize = textSz
+		lbl.TextStyle = style
 		objs = append(objs, lbl)
 	}
 	return objs, hasLong

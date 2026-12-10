@@ -512,3 +512,61 @@ func TestConnectorIRCUserColorAndCachedAvatar(t *testing.T) {
 		t.Errorf("events[1].UserColor = %q, want #ff69b4", events[1].UserColor)
 	}
 }
+
+func TestConnectorIRCActionMessages(t *testing.T) {
+	var events []*chat.Event
+	conn := NewConnector(
+		func(event *chat.Event) {
+			events = append(events, event)
+		},
+		nil,
+		nil,
+	)
+
+	conn.handlePrivateMessage(twitch.PrivateMessage{
+		ID:      "msg-action-irc-flag",
+		Channel: "mrpoundsign",
+		User: twitch.User{
+			ID:          "1",
+			Name:        "octothorpebot",
+			DisplayName: "OctothorpeBot",
+		},
+		Action:  true,
+		Message: `says "Hello everyone!"`,
+		Time:    time.Now(),
+	})
+
+	conn.handlePrivateMessage(twitch.PrivateMessage{
+		ID:      "msg-action-ctcp",
+		Channel: "mrpoundsign",
+		User: twitch.User{
+			ID:          "2",
+			Name:        "viewer",
+			DisplayName: "Viewer",
+		},
+		Message: "\x01ACTION waves Kappa\x01",
+		Emotes: []*twitch.Emote{
+			{
+				ID:   "25",
+				Name: "Kappa",
+				Positions: []twitch.EmotePosition{
+					{Start: 14, End: 18},
+				},
+			},
+		},
+		Time: time.Now(),
+	})
+
+	if len(events) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(events))
+	}
+	if !events[0].IsAction || events[0].Text != `says "Hello everyone!"` {
+		t.Errorf("events[0] unexpected: %+v", events[0])
+	}
+	if !events[1].IsAction || events[1].Text != "waves Kappa" {
+		t.Errorf("events[1] unexpected: %+v", events[1])
+	}
+	if len(events[1].EmoteSpans) != 1 || events[1].EmoteSpans[0].Start != 6 || events[1].EmoteSpans[0].End != 11 {
+		t.Errorf("events[1].EmoteSpans = %+v, want [6,11]", events[1].EmoteSpans)
+	}
+}
