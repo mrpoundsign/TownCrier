@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Fixed
+- **Single-Plugin Lifecycle Isolation & Per-Plugin Reload (`internal/pluginhost`, `internal/ui`)**: Updated `SetPluginEnabled`, `TrustNativePlugin`, `RevokeNativeTrust`, and `RestartPlugin` to reload only the targeted plugin via `reloadPlugin(uuid)` instead of calling `Reload()` (which previously stopped and restarted every other running plugin), and added a per-plugin **Reload** button on running plugin cards in **Settings → Plugins**.
+- **Plugin Overlay Default Size Clamping (`internal/app`)**: Clamped `ListPluginOverlayWidgets()` default width/height up to at least each widget's `MinW`/`MinH` so plugins declaring sub-minimum dimensions cannot collapse to tiny boxes on `/overlay`.
 - **STT Event Logging Mute & Wake Word Filtering (`internal/app`)**: Suppressed persistent `eventlog` STT recording (`recordSTTEventLog`) whenever the microphone is muted (`IsMicMuted()`) or when a standalone wake word arming event occurs (`WakeState == "armed"`), while continuing to pass the full transcript to wake-word / voice-command evaluation.
 
 ### Changed
@@ -18,6 +20,9 @@
 - **Windows DLL Search-Path, Backup ZIP Bounds, WS Frame Limits & HTTP Transport Timeouts (`pkg/tts`, `pkg/stt`, `internal/ui`, `internal/ws`, `internal/compat/streamerbot`, `internal/pluginhost`)**: Moved Windows `SetDllDirectoryW` CWD probing from production `pkg/tts` `init()` into test-only `dll_dir_windows_test.go`, bounded `.zip` backup entry reads in `ParseBackupArchiveBytes` (`16 MiB` config/manifest, `512 MiB` DB, skip reading log entries), capped incoming WebSocket frame sizes (`1 MiB` on `/ws`, `4 MiB` on `/sb-ws`), and replaced unbounded `http.DefaultClient` usage in curated plugin and TTS/STT model downloaders with timeout-hardened transports.
 
 ### Added
+- **Plugin API `v1.5.0` Speech-to-Text (`stt.v1`) & `QueryEventLogs.show_stt` (`proto/plugin/v1`, `pkg/pluginsdk`, `internal/pluginhost`, `internal/app`)**:
+  - Bumped Plugin Host API to `v1.5.0` (`HostAPIMinor = 5`), added `VoiceTranscriptEvent` (`OnEventRequest.voice_transcript`), `pluginsdk.VoiceTranscriptPlugin` (`OnVoiceTranscript`), and `Manager.DispatchVoiceTranscript` for plugins subscribing to `"stt_transcript"` with `read_events` permission, dispatching finalized unmuted STT transcripts (with matching `stt-...` event IDs, skipping standalone wake-word arming).
+  - Added `bool show_stt` to `QueryEventLogsRequest` (`eventlog.proto`) and forwarded it in `handlePluginQueryEventLogs` so plugins can query combined chat + STT event history.
 - **Unified Overlay Object Visibility Bot Sub-Action (`pkg/config`, `internal/bot`, `internal/app`, `internal/ui`)**: Added the `overlay_visibility` (**Unified Overlay Object (Show / Hide)**) bot sub-action so any action, command, hotkey, voice command, or deck trigger can show, hide, or toggle built-in (`tts`, `chat`, `subtitles`) or plugin (`plugin:<uuid>:<widget>`) widgets in the Unified OBS Overlay (`/overlay`), persisting to `UnifiedLayoutJSON` and syncing the live overlay and Settings Canvas Editor (plus `%overlay.visible(<key>)%` and `%overlayObjectVisible%` template tokens).
 - **Searchable Bot Actions Sidebar (`internal/ui`)**: Added a live multi-word search bar at the top of the **Bot → Actions & Sub-Actions** sidebar (`actionSearchEntry`) filtering by action name, group, and ID with auto-expanded matching categories, `"X of Y Matching"` summary badge, Enter-to-select top match, Escape/clear button reset, and preserved collapse/expand state.
 - **Sub-Action Duplicate, Copy & Paste (`pkg/config`, `internal/ui`)**:

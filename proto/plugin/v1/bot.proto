@@ -80,6 +80,19 @@ message MicActivityEvent {
   int64 timestamp_unix_ms = 3;
 }
 
+// VoiceTranscriptEvent notifies plugins when TownCrier's speech-to-text (STT) engine finalizes a spoken utterance.
+message VoiceTranscriptEvent {
+  string id = 1;
+  string text = 2;
+  string normalized_text = 3;
+  string detected_lang = 4;
+  int64 decode_ms = 5;
+  int64 timestamp_unix_ms = 6;
+  int64 stream_session_id = 7;
+  string wake_state = 8;
+  repeated string fired_commands = 9;
+}
+
 // ActionValue carries a typed argument value passed to/from actions and triggers.
 message ActionValue {
   oneof kind {

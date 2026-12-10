@@ -3,10 +3,14 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1453,5 +1457,169 @@ func TestSessionSTTEventLogSkipsMutedAndWakeWordEvents(t *testing.T) {
 	}
 	if resIgnoreWake.TotalCount != 3 || !strings.Contains(resIgnoreWake.Entries[0].OutcomeDetail, "Fired: Always Octo") {
 		t.Fatalf("expected 3 STT entries with latest Fired: Always Octo, got %+v", resIgnoreWake.Entries)
+	}
+}
+
+func TestSessionSTTDispatchesVoiceTranscriptToSubscribedPlugin(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler e2e plugin build in -short mode")
+	}
+
+	ctx := context.Background()
+	memLog, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend failed: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, memLog)
+	defer func() { _ = logMgr.Close() }()
+
+	buildDir := t.TempDir()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd failed: %v", err)
+	}
+	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
+	modText := fmt.Sprintf("module example.com/teststtplugin\n\ngo 1.27\n\nrequire github.com/mrpoundsign/TownCrier v0.0.0\n\nreplace github.com/mrpoundsign/TownCrier => %s\n", filepath.ToSlash(repoRoot))
+	if err := os.WriteFile(filepath.Join(buildDir, "go.mod"), []byte(modText), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+
+	const sttPluginSrc = `package main
+
+import (
+	"sync"
+
+	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+)
+
+type sttTestPlugin struct {
+	pluginsdk.BasePlugin
+	mu   sync.Mutex
+	host *pluginsdk.Host
+}
+
+func (p *sttTestPlugin) Manifest() *pluginv1.Manifest {
+	return &pluginv1.Manifest{
+		Uuid:                 "com.example.teststt",
+		Name:                 "TestSTT",
+		Version:              "1.0.0",
+		Author:               "Test",
+		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 5, Patch: 0, MinHostMinor: 5},
+		RequiredCapabilities: []string{"core.v1", "events.v1", "stt.v1"},
+		SubscribedEvents:     []string{"stt_transcript"},
+		Permissions:          &pluginv1.Permissions{ReadEvents: true},
+	}
+}
+
+func (p *sttTestPlugin) Init(h *pluginsdk.Host) error {
+	p.mu.Lock()
+	p.host = h
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *sttTestPlugin) OnVoiceTranscript(ev *pluginv1.VoiceTranscriptEvent) error {
+	p.mu.Lock()
+	h := p.host
+	p.mu.Unlock()
+	if h != nil && ev != nil {
+		h.Logf("stt=%s|%s", ev.GetId(), ev.GetText())
+	}
+	return nil
+}
+
+func init() {
+	pluginsdk.Register(&sttTestPlugin{})
+}
+
+func main() {}
+`
+	if err := os.WriteFile(filepath.Join(buildDir, "main.go"), []byte(sttPluginSrc), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	pluginDir := filepath.Join(tmpDir, "plugins", "wasm")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	wasmOut := filepath.Join(pluginDir, "teststt.wasm")
+	cmd := exec.Command("go", "build", "-mod=mod", "-buildmode=c-shared", "-o", wasmOut, ".")
+	cmd.Dir = buildDir
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
+	if out, buildErr := cmd.CombinedOutput(); buildErr != nil {
+		t.Fatalf("build teststt wasm failed: %v\n%s", buildErr, string(out))
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.VoiceSubtitles.Enabled = false
+	cfg.SetVoiceDetectionEnabled(true)
+	cfg.VoiceDetection.WakeWord = "octo"
+	cfg.Bot.Enabled = true
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-clip", Name: "Clip Command", Enabled: true, Phrase: "clip that", MatchMode: "exact", ActionID: "act-clip"},
+	}
+	cfg.Bot.Actions = []config.BotActionDef{{ID: "act-clip", Name: "Clip", Enabled: true}}
+	cfg.Logging = config.LoggingConfig{Enabled: true}
+	cfg.Logging.SetLogSTT(true)
+
+	fileStore, err := config.NewFileStore(loc)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := fileStore.Save(cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	eng := &mockSTTTranscriptWithLatency{text: "hello muted", lang: "en", latency: 25 * time.Millisecond}
+	sess := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	sess.SetEventLogger(logMgr)
+	sess.SetSTTModelDir(t.TempDir())
+	sess.SetSTTFactories(
+		func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+		func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
+	)
+	if err := sess.Start(); err != nil {
+		t.Fatalf("sess.Start: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// 1. Muted mic must NOT dispatch VoiceTranscriptEvent to plugins.
+	sess.SetMicMuted(true)
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+
+	// 2. Unmuted standalone wake word ("armed" with no fired command) must NOT dispatch.
+	sess.SetMicMuted(false)
+	eng.text = "octo"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+
+	// 3. Unmuted normal speech DOES dispatch with the same ID recorded in eventlog.
+	eng.text = "awesome stream today"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		logs := strings.Join(sess.PluginManager().PluginLogs("com.example.teststt"), "\n")
+		if strings.Contains(logs, "awesome stream today") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	logs := strings.Join(sess.PluginManager().PluginLogs("com.example.teststt"), "\n")
+	if strings.Contains(logs, "hello muted") || strings.Contains(logs, "|octo") {
+		t.Fatalf("unexpected muted or standalone wake-word dispatch in plugin logs:\n%s", logs)
+	}
+	if !strings.Contains(logs, "awesome stream today") {
+		t.Fatalf("expected awesome stream today in plugin logs, got:\n%s", logs)
+	}
+	res, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil || res.TotalCount != 1 {
+		t.Fatalf("expected 1 logged STT entry, got %+v (err=%v)", res, err)
+	}
+	if !strings.Contains(logs, "stt="+res.Entries[0].ID+"|awesome stream today") {
+		t.Fatalf("expected plugin event ID %q to match eventlog ID in logs:\n%s", res.Entries[0].ID, logs)
 	}
 }

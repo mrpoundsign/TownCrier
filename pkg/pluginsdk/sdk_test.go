@@ -271,3 +271,73 @@ func TestDispatchOnWSEventAndHostWSHelpers(t *testing.T) {
 	require.Equal(t, int32(1000), tr.sent[3].GetWsClose().GetCode())
 }
 
+type stubVoiceTranscriptPlugin struct {
+	BasePlugin
+	events []*pluginv1.VoiceTranscriptEvent
+	err    error
+}
+
+func (s *stubVoiceTranscriptPlugin) Manifest() *pluginv1.Manifest {
+	return &pluginv1.Manifest{Uuid: "com.example.stt", Name: "STTPlugin"}
+}
+
+func (s *stubVoiceTranscriptPlugin) OnVoiceTranscript(ev *pluginv1.VoiceTranscriptEvent) error {
+	s.events = append(s.events, ev)
+	return s.err
+}
+
+func TestDispatchOnVoiceTranscript(t *testing.T) {
+	// Plugin without VoiceTranscriptPlugin returns ackOK safely.
+	respPlain := dispatchEnvelope(stubPlainPlugin{}, nil, &pluginv1.HostEnvelope{
+		RequestId: 30,
+		Payload: &pluginv1.HostEnvelope_OnEvent{
+			OnEvent: &pluginv1.OnEventRequest{
+				Event: &pluginv1.OnEventRequest_VoiceTranscript{
+					VoiceTranscript: &pluginv1.VoiceTranscriptEvent{Id: "stt-1", Text: "hello world"},
+				},
+			},
+		},
+	})
+	require.True(t, respPlain.GetAck().GetOk())
+
+	// Plugin implementing VoiceTranscriptPlugin receives VoiceTranscriptEvent and propagates errors.
+	sttPlug := &stubVoiceTranscriptPlugin{}
+	respOK := dispatchEnvelope(sttPlug, nil, &pluginv1.HostEnvelope{
+		RequestId: 31,
+		Payload: &pluginv1.HostEnvelope_OnEvent{
+			OnEvent: &pluginv1.OnEventRequest{
+				Event: &pluginv1.OnEventRequest_VoiceTranscript{
+					VoiceTranscript: &pluginv1.VoiceTranscriptEvent{
+						Id:              "stt-2",
+						Text:            "Hello stream!",
+						NormalizedText:  "hello stream",
+						DetectedLang:    "en",
+						DecodeMs:        42,
+						TimestampUnixMs: 123456,
+						StreamSessionId: 7,
+					},
+				},
+			},
+		},
+	})
+	require.True(t, respOK.GetAck().GetOk())
+	require.Len(t, sttPlug.events, 1)
+	require.Equal(t, "stt-2", sttPlug.events[0].GetId())
+	require.Equal(t, "Hello stream!", sttPlug.events[0].GetText())
+	require.Equal(t, int64(7), sttPlug.events[0].GetStreamSessionId())
+
+	sttPlug.err = &APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INTERNAL, Message: "stt fail"}
+	respErr := dispatchEnvelope(sttPlug, nil, &pluginv1.HostEnvelope{
+		RequestId: 32,
+		Payload: &pluginv1.HostEnvelope_OnEvent{
+			OnEvent: &pluginv1.OnEventRequest{
+				Event: &pluginv1.OnEventRequest_VoiceTranscript{
+					VoiceTranscript: &pluginv1.VoiceTranscriptEvent{Id: "stt-3", Text: "boom"},
+				},
+			},
+		},
+	})
+	require.False(t, respErr.GetAck().GetOk())
+	require.Equal(t, "stt fail", respErr.GetAck().GetError().GetMessage())
+}
+

@@ -458,6 +458,8 @@ func (s *Session) ListPluginOverlayWidgets() []ws.PluginOverlayWidget {
 			if minH <= 0 {
 				minH = 8
 			}
+			defW = min(100.0, max(defW, minW))
+			defH = min(100.0, max(defH, minH))
 			schema := make([]ws.PluginOverlayWidgetField, 0, len(wd.GetStyleSchema()))
 			for _, f := range wd.GetStyleSchema() {
 				if f == nil || strings.TrimSpace(f.GetKey()) == "" {

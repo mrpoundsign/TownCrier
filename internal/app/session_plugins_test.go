@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,9 +15,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/queue"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
@@ -114,6 +117,125 @@ func TestSessionPluginOverlayStylePersistence(t *testing.T) {
 	require.Equal(t, ".card { opacity: 0.9; }", got.CustomCSS)
 	require.Equal(t, "#38BDF8", got.Values["accent_color"])
 	require.Equal(t, 85.0, got.Values["bg_opacity"])
+}
+
+func TestHandlePluginQueryEventLogs_ShowSTTAndOverlayWidgetClamp(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	memLog, err := eventlog.NewSQLiteBackend(":memory:")
+	require.NoError(t, err)
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, memLog)
+	defer func() { _ = logMgr.Close() }()
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	sess.SetEventLogger(logMgr)
+	defer func() { _ = sess.Close() }()
+
+	now := time.Now().UTC()
+	require.NoError(t, logMgr.Append(ctx, &eventlog.Entry{
+		ID:        "chat-1",
+		CreatedAt: now,
+		UpdatedAt: now,
+		Platform:  "twitch",
+		Channel:   "mrpoundsign",
+		Kind:      "message",
+		UserName:  "viewer1",
+		RawText:   "hello chat",
+		Outcome:   eventlog.OutcomeSpoken,
+	}))
+	require.NoError(t, logMgr.Append(ctx, &eventlog.Entry{
+		ID:        "stt-1",
+		CreatedAt: now.Add(time.Second),
+		UpdatedAt: now.Add(time.Second),
+		Platform:  "stt",
+		Kind:      "stt",
+		RawText:   "hello microphone",
+		Outcome:   eventlog.OutcomeSTT,
+	}))
+
+	// Without ShowStt, querying KindFilter="message" excludes STT entries.
+	resNoSTT, err := sess.handlePluginQueryEventLogs(ctx, &pluginv1.QueryEventLogsRequest{
+		KindFilter: "message",
+		ShowStt:    false,
+		Limit:      50,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(1), resNoSTT.GetTotalCount())
+	require.Len(t, resNoSTT.GetEntries(), 1)
+	require.Equal(t, "chat-1", resNoSTT.GetEntries()[0].GetId())
+
+	// With ShowStt=true, querying KindFilter="message" returns both chat and STT entries.
+	resWithSTT, err := sess.handlePluginQueryEventLogs(ctx, &pluginv1.QueryEventLogsRequest{
+		KindFilter: "message",
+		ShowStt:    true,
+		Limit:      50,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(2), resWithSTT.GetTotalCount())
+	require.Len(t, resWithSTT.GetEntries(), 2)
+
+	// Verify ListPluginOverlayWidgets clamps sub-minimum DefaultW/DefaultH up to MinW/MinH.
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	pluginDir := filepath.Join(tmpDir, "plugins", "wasm")
+	require.NoError(t, os.MkdirAll(pluginDir, 0o755))
+
+	// Build a minimal WASM plugin declaring DefaultW=0.4, DefaultH=0.4 to test clamping.
+	buildDir := t.TempDir()
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
+	modText := fmt.Sprintf("module example.com/testclamp\n\ngo 1.27\n\nrequire github.com/mrpoundsign/TownCrier v0.0.0\n\nreplace github.com/mrpoundsign/TownCrier => %s\n", filepath.ToSlash(repoRoot))
+	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "go.mod"), []byte(modText), 0o644))
+	const clampSrc = `package main
+
+import (
+	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+)
+
+type clampPlugin struct{ pluginsdk.BasePlugin }
+
+func (clampPlugin) Manifest() *pluginv1.Manifest {
+	return &pluginv1.Manifest{
+		Uuid:                 "com.example.clamp",
+		Name:                 "ClampWidget",
+		Version:              "1.0.0",
+		Author:               "Test",
+		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 4, Patch: 0, MinHostMinor: 4},
+		RequiredCapabilities: []string{"core.v1", "overlay.v1", "overlay.routes.v1", "overlay.widgets.v1"},
+		Permissions:          &pluginv1.Permissions{OverlayBroadcast: true},
+		OverlayWidgets: []*pluginv1.OverlayWidgetDescriptor{
+			{Id: "tiny", Name: "Tiny", EntryAsset: "index.html", DefaultW: 0.4, DefaultH: 0.4, MinW: 12, MinH: 14},
+		},
+	}
+}
+
+func init() {
+	pluginsdk.Register(clampPlugin{})
+}
+
+func main() {}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "main.go"), []byte(clampSrc), 0o644))
+	wasmOut := filepath.Join(pluginDir, "clamp.wasm")
+	cmd := exec.Command("go", "build", "-mod=mod", "-buildmode=c-shared", "-o", wasmOut, ".")
+	cmd.Dir = buildDir
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
+	out, buildErr := cmd.CombinedOutput()
+	require.NoError(t, buildErr, "build clamp wasm failed: %s", string(out))
+
+	fileStore, err := config.NewFileStore(loc)
+	require.NoError(t, err)
+	require.NoError(t, fileStore.Save(cfg))
+	sess2 := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	defer func() { _ = sess2.Close() }()
+	require.NoError(t, sess2.PluginManager().Start())
+
+	widgets := sess2.ListPluginOverlayWidgets()
+	require.Len(t, widgets, 1)
+	require.Equal(t, 12.0, widgets[0].DefaultW)
+	require.Equal(t, 14.0, widgets[0].DefaultH)
 }
 
 func TestSessionShouldIgnoreForBotsOrViewers(t *testing.T) {

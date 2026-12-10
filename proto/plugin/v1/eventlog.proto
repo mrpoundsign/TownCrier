@@ -47,6 +47,7 @@ message QueryEventLogsRequest {
   bool hide_bots = 9;
   uint32 limit = 10;
   uint32 offset = 11;
+  bool show_stt = 12;
 }
 
 // QueryEventLogsResponse returns matching event log entries and total match count.

@@ -55,6 +55,11 @@ type MicActivityPlugin interface {
 	OnMicActivity(ev *pluginv1.MicActivityEvent) error
 }
 
+// VoiceTranscriptPlugin is an optional interface implemented by plugins that react to speech-to-text transcripts ("stt_transcript").
+type VoiceTranscriptPlugin interface {
+	OnVoiceTranscript(ev *pluginv1.VoiceTranscriptEvent) error
+}
+
 // WSPlugin is an optional interface implemented by plugins using host-managed WebSockets ("ws.v1").
 type WSPlugin interface {
 	OnWSEvent(ev *pluginv1.WSEvent) error
@@ -158,6 +163,12 @@ func dispatchEnvelope(p Plugin, host *Host, env *pluginv1.HostEnvelope) *pluginv
 		case *pluginv1.OnEventRequest_MicActivity:
 			if mp, ok := p.(MicActivityPlugin); ok {
 				if err := mp.OnMicActivity(ev.MicActivity); err != nil {
+					return ackError(reqID, err)
+				}
+			}
+		case *pluginv1.OnEventRequest_VoiceTranscript:
+			if vp, ok := p.(VoiceTranscriptPlugin); ok {
+				if err := vp.OnVoiceTranscript(ev.VoiceTranscript); err != nil {
 					return ackError(reqID, err)
 				}
 			}

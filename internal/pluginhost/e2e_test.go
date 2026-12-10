@@ -330,10 +330,13 @@ func TestEndToEndWasmAndNativeReferencePlugins(t *testing.T) {
 	mu.Unlock()
 
 	// Simulate unexpected native plugin process crash -> StatusError -> RestartPlugin recovers to StatusRunning
+	// without stopping or reloading the sibling WASM plugin.
 	mgr.mu.RLock()
 	nativeEnt := mgr.entries[nativeSt.UUID]
+	wasmEntBeforeRestart := mgr.entries[wasmSt.UUID]
 	mgr.mu.RUnlock()
 	require.NotNil(t, nativeEnt)
+	require.NotNil(t, wasmEntBeforeRestart)
 	nativeEnt.mu.RLock()
 	nb, isNative := nativeEnt.backend.(*nativeBackend)
 	nativeEnt.mu.RUnlock()
@@ -352,9 +355,30 @@ func TestEndToEndWasmAndNativeReferencePlugins(t *testing.T) {
 	}, 5*time.Second, 25*time.Millisecond)
 
 	require.NoError(t, mgr.RestartPlugin(nativeSt.UUID))
+	mgr.mu.RLock()
+	wasmEntAfterRestart := mgr.entries[wasmSt.UUID]
+	mgr.mu.RUnlock()
+	require.Same(t, wasmEntBeforeRestart, wasmEntAfterRestart, "RestartPlugin must not bounce unrelated running plugins")
 	for _, s := range mgr.Plugins() {
 		require.Equal(t, StatusRunning, s.State, "after restart plugin %s err=%s", s.UUID, s.Error)
 	}
+
+	// Disabling and re-enabling one plugin must leave sibling running plugins untouched.
+	require.NoError(t, mgr.SetPluginEnabled(nativeSt.UUID, false))
+	mgr.mu.RLock()
+	wasmEntAfterDisable := mgr.entries[wasmSt.UUID]
+	nativeEntDisabled := mgr.entries[nativeSt.UUID]
+	mgr.mu.RUnlock()
+	require.Same(t, wasmEntBeforeRestart, wasmEntAfterDisable, "SetPluginEnabled(false) must not bounce unrelated plugins")
+	require.Equal(t, StatusDisabled, nativeEntDisabled.state)
+
+	require.NoError(t, mgr.SetPluginEnabled(nativeSt.UUID, true))
+	mgr.mu.RLock()
+	wasmEntAfterEnable := mgr.entries[wasmSt.UUID]
+	nativeEntReenabled := mgr.entries[nativeSt.UUID]
+	mgr.mu.RUnlock()
+	require.Same(t, wasmEntBeforeRestart, wasmEntAfterEnable, "SetPluginEnabled(true) must not bounce unrelated plugins")
+	require.Equal(t, StatusRunning, nativeEntReenabled.state)
 }
 
 func TestVersionMismatchHandshakeError(t *testing.T) {
