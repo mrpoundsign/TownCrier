@@ -16,6 +16,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
+	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
 
 type mockTTSBackend struct {
@@ -396,5 +397,72 @@ func TestSTTBackendInspectModelsOnDiskReportsReadyNotLoading(t *testing.T) {
 	}
 	if m.Provider != "On disk (loads on demand)" {
 		t.Fatalf("unexpected idle STT provider label: %q", m.Provider)
+	}
+}
+
+func TestTranslateBackendForwardsPromptConfig(t *testing.T) {
+	var seenBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"name":"qwen3:8b"}]}`))
+		case "/v1/chat/completions":
+			_ = json.NewDecoder(r.Body).Decode(&seenBody)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"OUT: Hello!"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	tb := NewTranslateBackend(srv.URL, nil)
+	tb.SetDefaultModel("qwen3:8b")
+	temp := 0.15
+	tb.SetPromptConfig(&translate.OllamaPromptConfig{
+		SystemPrompt:    "Worker custom prompt for {{target_lang}}",
+		Temperature:     &temp,
+		ReasoningEffort: "low",
+	})
+
+	resp, err := tb.Translate(t.Context(), remote.TranslateRequest{
+		Text:       "Hola amigos como estan",
+		SourceLang: "es",
+		TargetLang: "en",
+	})
+	if err != nil {
+		t.Fatalf("Translate failed: %v", err)
+	}
+	if resp.TranslatedText != "Hello!" {
+		t.Fatalf("unexpected TranslatedText: %+v", resp)
+	}
+	if seenBody["reasoning_effort"] != "low" || seenBody["temperature"] != 0.15 {
+		t.Fatalf("expected custom prompt params forwarded, got %#v", seenBody)
+	}
+	msgs, _ := seenBody["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	sysMsg, _ := msgs[0].(map[string]any)
+	if sysMsg["content"] != "Worker custom prompt for en" {
+		t.Fatalf("unexpected system prompt: %#v", sysMsg["content"])
+	}
+}
+
+func TestRunnerStartFailsCleanlyOnMissingTranslatePromptFile(t *testing.T) {
+	dir := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.Listen = "127.0.0.1:0"
+	cfg.DiscoveryPort = 0
+	cfg.ModelDir = filepath.Join(dir, "tts")
+	cfg.STTModelDir = filepath.Join(dir, "stt")
+	cfg.UseGPU = false
+	cfg.TranslatePromptFile = filepath.Join(dir, "missing-prompt.json")
+
+	runner := NewRunner(cfg, "test")
+	if err := runner.Start(t.Context()); err == nil {
+		_ = runner.Stop()
+		t.Fatal("expected Runner.Start to fail when TranslatePromptFile does not exist")
 	}
 }

@@ -32,6 +32,7 @@ func parseWorkerFlags(args []string) (worker.Config, error) {
 	idleUnload := fs.Int("idle-unload", cfg.IdleUnloadMin, "Idle minutes before unloading local model sessions (0 = keep loaded)")
 	ollamaURL := fs.String("ollama-url", cfg.OllamaURL, "Ollama endpoint URL for remote translation")
 	translateModel := fs.String("translate-model", cfg.TranslateModel, "Ollama translation model served to clients (e.g. translategemma:4b)")
+	translatePromptFile := fs.String("translate-prompt-file", cfg.TranslatePromptFile, "Optional path to JSON Ollama translation prompt config (or TOWNCRIER_TRANSLATE_PROMPT_FILE env)")
 	whisperURL := fs.String("whisper-url", cfg.WhisperURL, "Optional external whisper.cpp HTTP server URL")
 	updateCheckStr := fs.String("update-check-interval", cfg.UpdateCheckInterval, "Interval to check upstream model digests (e.g. 30m)")
 	updateIdleStr := fs.String("update-idle", cfg.UpdateIdleDuration, "Zero-client idle duration before applying automatic model updates (e.g. 1h)")
@@ -75,6 +76,8 @@ func parseWorkerFlags(args []string) (worker.Config, error) {
 			cfg.OllamaURL = *ollamaURL
 		case "translate-model":
 			cfg.TranslateModel = *translateModel
+		case "translate-prompt-file":
+			cfg.TranslatePromptFile = *translatePromptFile
 		case "whisper-url":
 			cfg.WhisperURL = *whisperURL
 		case "update-check-interval":

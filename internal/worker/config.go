@@ -35,6 +35,7 @@ type Config struct {
 	IdleUnloadMin         int    `json:"idle_unload_minutes"`
 	OllamaURL             string `json:"ollama_url"`
 	TranslateModel        string `json:"translate_model"`
+	TranslatePromptFile   string `json:"translate_prompt_file,omitempty"`
 	WhisperURL            string `json:"whisper_url"`
 	UpdateCheckInterval   string `json:"update_check_interval"`
 	UpdateIdleDuration    string `json:"update_idle_duration"`
@@ -74,6 +75,7 @@ func DefaultConfig() Config {
 		IdleUnloadMin:         0,
 		OllamaURL:             translate.DefaultOllamaURL,
 		TranslateModel:        translate.DefaultOllamaModel,
+		TranslatePromptFile:   os.Getenv("TOWNCRIER_TRANSLATE_PROMPT_FILE"),
 		WhisperURL:            os.Getenv("TOWNCRIER_WHISPER_URL"),
 		UpdateCheckInterval:   "30m",
 		UpdateIdleDuration:    "1h",

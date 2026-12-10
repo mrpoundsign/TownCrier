@@ -188,6 +188,7 @@ type Options struct {
 	BypassCache    bool
 	ForceTranslate bool     // Bypasses single-language target short-circuiting (e.g. for mixed Taglish speech)
 	IgnorePhrases  []string // Custom phrases/words (with optional array expansion) to never translate
+	OllamaPrompt   *OllamaPromptConfig
 }
 
 // MultiTargetItem holds the resolved text for a single target language in a multi-language fan-out.

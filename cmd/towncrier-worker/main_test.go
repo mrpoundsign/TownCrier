@@ -27,6 +27,7 @@ func TestParseWorkerFlagsConfigAndOverrides(t *testing.T) {
 		"-listen", ":9099",
 		"-threads", "8",
 		"-translate-model", "translategemma:4b",
+		"-translate-prompt-file", filepath.Join(dir, "prompt.json"),
 		"-token", "override-token",
 	})
 	if err != nil {
@@ -38,7 +39,8 @@ func TestParseWorkerFlagsConfigAndOverrides(t *testing.T) {
 	if got.UseGPU {
 		t.Fatal("expected UseGPU=false preserved from file")
 	}
-	if got.Listen != ":9099" || got.Threads != 8 || got.TranslateModel != "translategemma:4b" || got.Token != "override-token" {
+	wantPrompt := filepath.Join(dir, "prompt.json")
+	if got.Listen != ":9099" || got.Threads != 8 || got.TranslateModel != "translategemma:4b" || got.TranslatePromptFile != wantPrompt || got.Token != "override-token" {
 		t.Fatalf("unexpected CLI overrides: %+v", got)
 	}
 }

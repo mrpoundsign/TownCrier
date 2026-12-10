@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -1008,6 +1010,237 @@ func TestTranslateChainIgnoreOverridesCachedSentence(t *testing.T) {
 	}
 	if len(res2.Sentences) != 2 || !res2.Sentences[0].SkippedIgnored || res2.Sentences[1].SkippedIgnored {
 		t.Fatalf("unexpected mixed sentence traces: %+v", res2.Sentences)
+	}
+}
+
+func TestOllamaTwoLinePromptAndParser(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		lastBody map[string]any
+		reply    string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode ollama body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		lastBody = body
+		respText := reply
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": respText}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	svc := NewService()
+	svc.SetHTTPClient(srv.Client())
+
+	setReply := func(s string) {
+		mu.Lock()
+		reply = s
+		mu.Unlock()
+	}
+
+	// 1. Default auto-skip request sends reasoning_effort="none", temperature=0, and S3_08 few-shot messages.
+	setReply("LANG: en\nOUT: SKIP")
+	res, err := svc.Translate(context.Background(), "Bom jogo pessoal", Options{
+		Provider:    ProviderOllama,
+		TargetLang:  "en",
+		SourceLang:  "pt",
+		EndpointURL: srv.URL,
+		Model:       "qwen3:8b",
+		BypassCache: true,
+	})
+	if err != nil {
+		t.Fatalf("auto skip failed: %v", err)
+	}
+	if res.TranslatedText != "" || res.SourceLang != "en" {
+		t.Fatalf("expected skipped result, got %+v", res)
+	}
+	mu.Lock()
+	if got := lastBody["reasoning_effort"]; got != "none" {
+		mu.Unlock()
+		t.Fatalf("expected reasoning_effort=none, got %#v", got)
+	}
+	if got := lastBody["temperature"]; got != float64(0) {
+		mu.Unlock()
+		t.Fatalf("expected temperature=0, got %#v", got)
+	}
+	msgs, _ := lastBody["messages"].([]any)
+	mu.Unlock()
+	if len(msgs) != 20 { // 1 system + 9 few-shot pairs (18) + 1 user
+		t.Fatalf("expected 20 messages (system + 9 few-shot + user), got %d", len(msgs))
+	}
+	sysMsg, _ := msgs[0].(map[string]any)
+	sysContent, _ := sysMsg["content"].(string)
+	if !strings.Contains(sysContent, "'haha'/'hahaha'") || strings.Contains(sysContent, "{{target_") {
+		t.Fatalf("unexpected rendered en system prompt: %q", sysContent)
+	}
+
+	// 2. LANG: none -> SKIP even if OUT wasn't SKIP.
+	setReply("LANG: none\nOUT: NoobMaster99")
+	res, err = svc.Translate(context.Background(), "Bom jogo pessoal", Options{
+		Provider:    ProviderOllama,
+		TargetLang:  "en",
+		SourceLang:  "pt",
+		EndpointURL: srv.URL,
+		Model:       "qwen3:8b",
+		BypassCache: true,
+	})
+	if err != nil || res.TranslatedText != "" || res.SourceLang != "en" {
+		t.Fatalf("expected LANG: none to skip, got res=%+v err=%v", res, err)
+	}
+
+	// 3. Safety guard: LANG matching TargetLang skips even when OUT rewrote English slang.
+	setReply("LANG: en\nOUT: LOL, GG, bro")
+	res, err = svc.Translate(context.Background(), "Bom jogo pessoal", Options{
+		Provider:    ProviderOllama,
+		TargetLang:  "en",
+		SourceLang:  "pt",
+		EndpointURL: srv.URL,
+		Model:       "qwen3:8b",
+		BypassCache: true,
+	})
+	if err != nil || res.TranslatedText != "" || res.SourceLang != "en" {
+		t.Fatalf("expected LANG==target safety guard to skip, got res=%+v err=%v", res, err)
+	}
+
+	// 4. Foreign translation returns OUT text and detected SourceLang.
+	setReply("LANG: ja\nOUT: Haha, that's an insane play!")
+	res, err = svc.Translate(context.Background(), "草 88888 マジで神プレイすぎる", Options{
+		Provider:    ProviderOllama,
+		TargetLang:  "en",
+		EndpointURL: srv.URL,
+		Model:       "qwen3:8b",
+		BypassCache: true,
+	})
+	if err != nil {
+		t.Fatalf("foreign translate failed: %v", err)
+	}
+	if res.TranslatedText != "Haha, that's an insane play!" || res.SourceLang != "ja" {
+		t.Fatalf("unexpected translation result: %+v", res)
+	}
+
+	// 5. ForceTranslate uses direct prompt without few-shot examples.
+	setReply("Haha, that's an insane play!")
+	res, err = svc.Translate(context.Background(), "草 88888 マジで神プレイすぎる", Options{
+		Provider:       ProviderOllama,
+		TargetLang:     "en",
+		SourceLang:     "ja",
+		EndpointURL:    srv.URL,
+		Model:          "qwen3:8b",
+		ForceTranslate: true,
+		BypassCache:    true,
+	})
+	if err != nil || res.TranslatedText != "Haha, that's an insane play!" || res.SourceLang != "ja" {
+		t.Fatalf("unexpected ForceTranslate result: res=%+v err=%v", res, err)
+	}
+	mu.Lock()
+	forceMsgs, _ := lastBody["messages"].([]any)
+	mu.Unlock()
+	if len(forceMsgs) != 2 {
+		t.Fatalf("expected 2 messages (system + user) for ForceTranslate, got %d", len(forceMsgs))
+	}
+}
+
+func TestLoadOllamaPromptConfigAndCustomOverride(t *testing.T) {
+	dir := t.TempDir()
+
+	if _, err := LoadOllamaPromptConfig(filepath.Join(dir, "missing.json")); err == nil {
+		t.Fatal("expected error for missing prompt file")
+	}
+	badPath := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(badPath, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOllamaPromptConfig(badPath); err == nil {
+		t.Fatal("expected error for invalid JSON prompt file")
+	}
+
+	cfgPath := filepath.Join(dir, "prompt.json")
+	cfgJSON := `{
+		"system_prompt": "Custom prompt for {{target_name}} ({{target_lang}})",
+		"force_system_prompt": "Force prompt for {{target_name}}",
+		"few_shot": [{"user": "hola {{target_lang}}", "assistant": "OUT: hi"}],
+		"temperature": 0.25,
+		"reasoning_effort": "default"
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadOllamaPromptConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadOllamaPromptConfig: %v", err)
+	}
+
+	var seenBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&seenBody)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "OUT: Hello friends"}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	svc := NewService()
+	svc.SetHTTPClient(srv.Client())
+	res, err := svc.Translate(context.Background(), "hola amigos", Options{
+		Provider:     ProviderOllama,
+		TargetLang:   "en",
+		EndpointURL:  srv.URL,
+		Model:        "custom-model",
+		BypassCache:  true,
+		OllamaPrompt: loaded,
+	})
+	if err != nil {
+		t.Fatalf("custom prompt translate failed: %v", err)
+	}
+	if res.TranslatedText != "Hello friends" {
+		t.Fatalf("unexpected custom translation: %+v", res)
+	}
+	if _, hasRE := seenBody["reasoning_effort"]; hasRE {
+		t.Fatalf("expected reasoning_effort omitted when set to default, got %#v", seenBody["reasoning_effort"])
+	}
+	if got := seenBody["temperature"]; got != 0.25 {
+		t.Fatalf("expected temperature=0.25, got %#v", got)
+	}
+	msgs, _ := seenBody["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("expected 4 messages (system + 1 few-shot + user), got %d", len(msgs))
+	}
+	sysMsg, _ := msgs[0].(map[string]any)
+	if sysMsg["content"] != "Custom prompt for English (en)" {
+		t.Fatalf("unexpected rendered system prompt: %#v", sysMsg["content"])
+	}
+}
+
+func TestDefaultOllamaFewShotPerTarget(t *testing.T) {
+	if got := len(defaultOllamaFewShot("es")); got != 9 {
+		t.Fatalf("expected 9 default es few-shot examples, got %d", got)
+	}
+	if got := len(defaultOllamaFewShot("fr")); got != 6 {
+		t.Fatalf("expected 6 default fr few-shot examples, got %d", got)
+	}
+	if got := len(defaultOllamaFewShot("de")); got != 2 {
+		t.Fatalf("expected 2 fallback de few-shot examples, got %d", got)
+	}
+
+	esMsgs, _, _ := buildOllamaPromptMessages("hola", Options{TargetLang: "es"})
+	if len(esMsgs) != 20 {
+		t.Fatalf("expected 20 rendered es messages, got %d", len(esMsgs))
+	}
+	if !strings.Contains(esMsgs[0].Content, "'jaja'/'jajaja'") || strings.Contains(esMsgs[0].Content, "{{target_") {
+		t.Fatalf("unexpected rendered es system prompt: %q", esMsgs[0].Content)
 	}
 }
 
