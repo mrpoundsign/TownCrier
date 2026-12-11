@@ -32,8 +32,7 @@ type botAssocLink struct {
 }
 
 type botLinkIndex struct {
-	actionsByID      map[string]config.BotActionDef
-	actionsByName    map[string]config.BotActionDef
+	actions          []config.BotActionDef
 	incomingByAction map[string][]botAssocLink
 	outgoingByAction map[string][]botAssocLink
 	siblingsByAction map[string][]botAssocLink
@@ -275,11 +274,12 @@ func (idx botLinkIndex) resolveAction(target string) (config.BotActionDef, bool)
 	if clean == "" {
 		return config.BotActionDef{}, false
 	}
-	if a, ok := idx.actionsByID[clean]; ok {
-		return a, true
+	for _, a := range idx.actions {
+		if a.ID == clean || strings.EqualFold(strings.TrimSpace(a.Name), clean) {
+			return a, true
+		}
 	}
-	a, ok := idx.actionsByName[strings.ToLower(clean)]
-	return a, ok
+	return config.BotActionDef{}, false
 }
 
 func (idx botLinkIndex) canonicalActionID(target string) string {
@@ -291,21 +291,10 @@ func (idx botLinkIndex) canonicalActionID(target string) string {
 
 func buildBotLinkIndex(b config.BotAutomationConfig, v *BotTabView) botLinkIndex {
 	idx := botLinkIndex{
-		actionsByID:      make(map[string]config.BotActionDef, len(b.Actions)),
-		actionsByName:    make(map[string]config.BotActionDef, len(b.Actions)),
+		actions:          b.Actions,
 		incomingByAction: make(map[string][]botAssocLink, len(b.Actions)),
 		outgoingByAction: make(map[string][]botAssocLink, len(b.Actions)),
 		siblingsByAction: make(map[string][]botAssocLink, len(b.Actions)),
-	}
-	for _, a := range b.Actions {
-		if a.ID != "" {
-			idx.actionsByID[a.ID] = a
-		}
-		if name := strings.ToLower(strings.TrimSpace(a.Name)); name != "" {
-			if _, dup := idx.actionsByName[name]; !dup {
-				idx.actionsByName[name] = a
-			}
-		}
 	}
 	resolveAction := idx.resolveAction
 	resolveAllActions := func(target string) []config.BotActionDef {
@@ -435,69 +424,50 @@ func buildBotLinkIndex(b config.BotAutomationConfig, v *BotTabView) botLinkIndex
 			idx.outgoingByAction[a.ID] = append(idx.outgoingByAction[a.ID], link)
 		}
 
+		addActionRef := func(rawTarget, outPrefix, inPrefix string) {
+			tgt := strings.TrimSpace(rawTarget)
+			if tgt == "" {
+				return
+			}
+			if target, ok := resolveAction(tgt); ok {
+				addOut(botAssocLink{
+					Kind:    "callee_action",
+					ID:      target.ID,
+					Label:   formatPillLabel("-> "+actionDisplayLabel(target), target.Enabled, true),
+					Tooltip: formatActionLinkTooltip(target, b, v, outPrefix),
+					Enabled: target.Enabled,
+				})
+				if target.ID != a.ID {
+					idx.incomingByAction[target.ID] = append(idx.incomingByAction[target.ID], botAssocLink{
+						Kind:    "caller_action",
+						ID:      a.ID,
+						Label:   formatPillLabel("<- "+actionDisplayLabel(a), a.Enabled, true),
+						Tooltip: formatActionLinkTooltip(a, b, v, inPrefix),
+						Enabled: a.Enabled,
+					})
+				}
+			} else {
+				addOut(botAssocLink{
+					Kind:    "missing_action",
+					ID:      tgt,
+					Label:   "Missing Action",
+					Tooltip: sanitizeSingleLineASCII(fmt.Sprintf("Referenced action %q was not found", tgt), botLinkMaxTooltipRunes),
+					Enabled: false,
+				})
+			}
+		}
+
 		var walk func(steps []config.BotSubActionDef)
 		walk = func(steps []config.BotSubActionDef) {
 			for _, s := range steps {
 				switch strings.ToLower(strings.TrimSpace(s.Kind)) {
-				case "run_action", "deck_visual":
-					if tgt := strings.TrimSpace(s.TargetActionID); tgt != "" {
-						if target, ok := resolveAction(tgt); ok {
-							addOut(botAssocLink{
-								Kind:    "callee_action",
-								ID:      target.ID,
-								Label:   formatPillLabel("-> "+actionDisplayLabel(target), target.Enabled, true),
-								Tooltip: formatActionLinkTooltip(target, b, v, "Calls Action"),
-								Enabled: target.Enabled,
-							})
-							if target.ID != a.ID {
-								idx.incomingByAction[target.ID] = append(idx.incomingByAction[target.ID], botAssocLink{
-									Kind:    "caller_action",
-									ID:      a.ID,
-									Label:   formatPillLabel("<- "+actionDisplayLabel(a), a.Enabled, true),
-									Tooltip: formatActionLinkTooltip(a, b, v, "Called by Action"),
-									Enabled: a.Enabled,
-								})
-							}
-						} else {
-							addOut(botAssocLink{
-								Kind:    "missing_action",
-								ID:      tgt,
-								Label:   "Missing Action",
-								Tooltip: sanitizeSingleLineASCII(fmt.Sprintf("Referenced action %q was not found", tgt), botLinkMaxTooltipRunes),
-								Enabled: false,
-							})
-						}
-					}
+				case "run_action":
+					addActionRef(s.TargetActionID, "Calls Action", "Called by Action")
+				case "deck_visual":
+					addActionRef(s.TargetActionID, "Updates Deck Visual", "Deck Visual updated by")
 				case "foreach", "repeat":
 					if !s.IsInlineLoop() {
-						if tgt := strings.TrimSpace(s.TargetActionID); tgt != "" {
-							if target, ok := resolveAction(tgt); ok {
-								addOut(botAssocLink{
-									Kind:    "callee_action",
-									ID:      target.ID,
-									Label:   formatPillLabel("-> "+actionDisplayLabel(target), target.Enabled, true),
-									Tooltip: formatActionLinkTooltip(target, b, v, "Calls Action"),
-									Enabled: target.Enabled,
-								})
-								if target.ID != a.ID {
-									idx.incomingByAction[target.ID] = append(idx.incomingByAction[target.ID], botAssocLink{
-										Kind:    "caller_action",
-										ID:      a.ID,
-										Label:   formatPillLabel("<- "+actionDisplayLabel(a), a.Enabled, true),
-										Tooltip: formatActionLinkTooltip(a, b, v, "Called by Action"),
-										Enabled: a.Enabled,
-									})
-								}
-							} else {
-								addOut(botAssocLink{
-									Kind:    "missing_action",
-									ID:      tgt,
-									Label:   "Missing Action",
-									Tooltip: sanitizeSingleLineASCII(fmt.Sprintf("Referenced action %q was not found", tgt), botLinkMaxTooltipRunes),
-									Enabled: false,
-								})
-							}
-						}
+						addActionRef(s.TargetActionID, "Calls Action", "Called by Action")
 					}
 				case "bot_control":
 					tgt := strings.TrimSpace(s.Target)

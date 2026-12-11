@@ -3100,6 +3100,14 @@ func (e *Engine) execForEachSubAction(ctx context.Context, cfg config.BotAutomat
 	if itemKey == "" {
 		itemKey = "item"
 	}
+	if config.IsReservedBotLoopArgName(itemKey) {
+		msg := fmt.Sprintf("Skipped: item argument %q collides with reserved loop counter (loopIndex, loopIteration, loopCount)", itemKey)
+		if e.bridge.Logf != nil {
+			e.bridge.Logf("For Each skipped: %s", msg)
+		}
+		st.recordStep(kind, "For Each", msg, StepStatusWarning, time.Since(stepStart))
+		return
+	}
 	var loopDetail string
 	if inline {
 		loopDetail = fmt.Sprintf("%d item(s) (%%%s%%, %d step(s))", len(items), itemKey, len(sa.SubActions))

@@ -281,3 +281,63 @@ func TestBotLinkCodeRabbitEdgeCases(t *testing.T) {
 	}
 	require.Equal(t, 2, cmdOutCount)
 }
+
+func TestBotLinkDeckVisualTooltipsAndActionResolutionParity(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	win := fyneApp.NewWindow("Bot Link Parity")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-caller",
+			Name:    "Caller",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-vis", Kind: "deck_visual", TargetActionID: "act-visual", Enabled: true},
+				{ID: "s-run", Kind: "run_action", TargetActionID: "act-run", Enabled: true},
+				{ID: "s-greek", Kind: "run_action", TargetActionID: "ος", Enabled: true},
+			},
+		},
+		{ID: "act-visual", Name: "Visual Tile", Enabled: true},
+		{ID: "act-run", Name: "Run Target", Enabled: true},
+		{ID: "a", Name: "b", Enabled: true},
+		{ID: "b", Name: "Second", Enabled: true},
+		{ID: "act-greek", Name: "ΟΣ", Enabled: true},
+	}
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{ID: "cmd-ambig", Name: "Ambig", Trigger: "!ambig", Enabled: true, ActionID: "b"},
+	}
+
+	view := NewBotTabView(win, nil, nil)
+	idx := buildBotLinkIndex(cfg.Bot, view)
+
+	// 1. deck_visual tooltips use visual-update phrasing while run_action keeps call phrasing.
+	outTooltips := make(map[string]string)
+	for _, out := range idx.outgoingByAction["act-caller"] {
+		outTooltips[out.ID] = out.Tooltip
+		require.NotEqual(t, "missing_action", out.Kind)
+	}
+	require.Contains(t, outTooltips["act-visual"], "Updates Deck Visual")
+	require.NotContains(t, outTooltips["act-visual"], "Calls Action")
+	require.Contains(t, outTooltips["act-run"], "Calls Action")
+
+	require.Len(t, idx.incomingByAction["act-visual"], 1)
+	require.Contains(t, idx.incomingByAction["act-visual"][0].Tooltip, "Deck Visual updated by")
+	require.Len(t, idx.incomingByAction["act-run"], 1)
+	require.Contains(t, idx.incomingByAction["act-run"][0].Tooltip, "Called by Action")
+
+	// 2. First-match resolution parity with engine.go: targeting "b" picks {ID:"a", Name:"b"} before {ID:"b", Name:"Second"}.
+	ambigLink := idx.actionTargetLink(cfg.Bot, "b", view)
+	require.Equal(t, "action", ambigLink.Kind)
+	require.Equal(t, "a", ambigLink.ID)
+	require.Len(t, idx.incomingByAction["a"], 1)
+	require.Equal(t, "cmd-ambig", idx.incomingByAction["a"][0].ID)
+	require.Empty(t, idx.incomingByAction["b"])
+
+	// 3. Unicode EqualFold matching: "ΟΣ" matches "ος".
+	require.Contains(t, outTooltips["act-greek"], "Calls Action")
+	require.Len(t, idx.incomingByAction["act-greek"], 1)
+}
