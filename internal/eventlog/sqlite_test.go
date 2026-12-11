@@ -1791,3 +1791,44 @@ func TestSQLiteIsActionRoundTrip(t *testing.T) {
 		t.Errorf("expected action-1 with IsAction=true, got %+v", res.Entries[1])
 	}
 }
+
+func TestQueryExcludedUsersPlatformAware(t *testing.T) {
+	ctx := context.Background()
+	backend, err := NewSQLiteBackend(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	now := time.Now().UTC()
+	entries := []*Entry{
+		{ID: "tw-sery", CreatedAt: now, Platform: "twitch", Kind: "message", UserName: "sery_bot", Outcome: OutcomeSpoken},
+		{ID: "yt-sery", CreatedAt: now.Add(time.Second), Platform: "youtube", Kind: "message", UserName: "sery_bot", Outcome: OutcomeSpoken},
+		{ID: "kk-glob", CreatedAt: now.Add(2 * time.Second), Platform: "kick", Kind: "message", UserName: "globalbot", Outcome: OutcomeSpoken},
+		{ID: "tw-ok", CreatedAt: now.Add(3 * time.Second), Platform: "twitch", Kind: "message", UserName: "alice", Outcome: OutcomeSpoken},
+	}
+	for _, e := range entries {
+		if err := backend.Append(ctx, e); err != nil {
+			t.Fatalf("Append %s: %v", e.ID, err)
+		}
+	}
+
+	res, err := backend.Query(ctx, QueryFilter{
+		HideBots:      true,
+		ExcludedUsers: []string{"twitch:sery_bot", "globalbot"},
+		Limit:         10,
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(res.Entries) != 2 {
+		t.Fatalf("expected 2 entries (yt-sery, tw-ok), got %d: %+v", len(res.Entries), res.Entries)
+	}
+	ids := map[string]bool{}
+	for _, e := range res.Entries {
+		ids[e.ID] = true
+	}
+	if !ids["yt-sery"] || !ids["tw-ok"] {
+		t.Fatalf("unexpected entries returned: %+v", ids)
+	}
+}

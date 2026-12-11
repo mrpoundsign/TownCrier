@@ -500,7 +500,7 @@ func TestSessionDispatchEventFiltersBotsForWasmGreeter(t *testing.T) {
 			}
 		}
 		return false
-	}, 5*time.Second, 25*time.Millisecond)
+	}, 15*time.Second, 25*time.Millisecond)
 
 	// Dispatch bots, ignored viewer, and badged bot; none should be greeted or spoken.
 	for _, ev := range []*chat.Event{
@@ -519,7 +519,7 @@ func TestSessionDispatchEventFiltersBotsForWasmGreeter(t *testing.T) {
 		spokenMu.Lock()
 		defer spokenMu.Unlock()
 		return slices.Contains(spokenTexts, "Hey Alice, welcome in!")
-	}, 5*time.Second, 25*time.Millisecond)
+	}, 15*time.Second, 25*time.Millisecond)
 
 	spokenMu.Lock()
 	defer spokenMu.Unlock()

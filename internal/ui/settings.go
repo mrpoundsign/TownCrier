@@ -31,6 +31,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/streamdeck"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
+	"github.com/mrpoundsign/TownCrier/pkg/bots"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
@@ -432,6 +433,7 @@ type SettingsView struct {
 	wordDeleteBtns                       []*widget.Button
 	knownBotsCheck                       *widget.Check
 	ignoreBroadcasterCheck               *widget.Check
+	autoUpdateBotsCheck                  *widget.Check
 	refreshWords                         func()
 	refreshBots                          func()
 	exportBackupBtn                      *widget.Button
@@ -1567,6 +1569,9 @@ func (v *SettingsView) SyncFromConfig() {
 	}
 	if v.ignoreBroadcasterCheck != nil {
 		v.ignoreBroadcasterCheck.SetChecked(v.cfg.Bots.IgnoreBroadcaster)
+	}
+	if v.autoUpdateBotsCheck != nil {
+		v.autoUpdateBotsCheck.SetChecked(v.cfg.Bots.AutoUpdate)
 	}
 	if v.refreshWords != nil {
 		v.refreshWords()
@@ -7888,6 +7893,57 @@ func (v *SettingsView) buildBotsCard() *SectionCard {
 	ignoreBroadcasterCheck.SetChecked(v.cfg.Bots.IgnoreBroadcaster)
 	v.ignoreBroadcasterCheck = ignoreBroadcasterCheck
 
+	botListVersionText := func() string {
+		if v.session != nil && v.session.Bots() != nil {
+			return fmt.Sprintf("List v%d", v.session.Bots().Version())
+		}
+		return ""
+	}
+	botVersionLabel := widget.NewLabel(botListVersionText())
+
+	autoUpdateBotsCheck := widget.NewCheck("Auto-update bot list from GitHub", func(b bool) {
+		v.updateConfig(func(c *config.Config) {
+			c.Bots.AutoUpdate = b
+		})
+		if b && v.session != nil {
+			go func() {
+				updated, ver, err := v.session.CheckKnownBotsUpdate(context.Background())
+				fyne.Do(func() {
+					botVersionLabel.SetText(botListVersionText())
+					if err != nil {
+						v.setStatus("Failed to check bot list updates.")
+					} else if updated {
+						v.setStatus(fmt.Sprintf("Updated known bots list to v%d.", ver))
+					}
+				})
+			}()
+		}
+	})
+	autoUpdateBotsCheck.SetChecked(v.cfg.Bots.AutoUpdate)
+	v.autoUpdateBotsCheck = autoUpdateBotsCheck
+
+	checkBotsNowBtn := widget.NewButtonWithIcon("Check Now", theme.ViewRefreshIcon(), func() {
+		if v.session == nil {
+			return
+		}
+		v.setStatus("Checking GitHub for known bots list updates...")
+		go func() {
+			updated, ver, err := v.session.CheckKnownBotsUpdate(context.Background())
+			fyne.Do(func() {
+				botVersionLabel.SetText(botListVersionText())
+				switch {
+				case err != nil:
+					v.setStatus(fmt.Sprintf("Bot list update check failed: %v", err))
+				case updated:
+					v.setStatus(fmt.Sprintf("Updated known bots list to v%d.", ver))
+				default:
+					v.setStatus(fmt.Sprintf("Known bots list is up to date (v%d).", ver))
+				}
+			})
+		}()
+	})
+	autoUpdateRow := container.NewBorder(nil, nil, nil, container.NewHBox(botVersionLabel, checkBotsNowBtn), autoUpdateBotsCheck)
+
 	botListContainer := container.NewVBox()
 	var refreshBots func()
 	refreshBots = func() {
@@ -7896,9 +7952,15 @@ func (v *SettingsView) buildBotsCard() *SectionCard {
 		if len(v.cfg.Bots.CustomBots) == 0 {
 			botListContainer.Add(widget.NewLabelWithStyle("No custom bot accounts added.", fyne.TextAlignLeading, fyne.TextStyle{Italic: true}))
 		} else {
-			for i, botName := range v.cfg.Bots.CustomBots {
+			for i, botEntry := range v.cfg.Bots.CustomBots {
 				idx := i
-				bName := botName
+				plat, bName := bots.ParseCustomBotEntry(botEntry)
+				display := bName
+				if plat == "all" {
+					display = bName + " (All Platforms)"
+				} else {
+					display = fmt.Sprintf("[%s] %s", plat, bName)
+				}
 				delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
 					v.updateConfig(func(c *config.Config) {
 						if idx >= 0 && idx < len(c.Bots.CustomBots) {
@@ -7906,9 +7968,9 @@ func (v *SettingsView) buildBotsCard() *SectionCard {
 						}
 					})
 					refreshBots()
-					v.setStatus(fmt.Sprintf("Removed %q from custom bots.", bName))
+					v.setStatus(fmt.Sprintf("Removed %q from custom bots.", display))
 				})
-				row := container.NewBorder(nil, nil, nil, delBtn, widget.NewLabel(bName))
+				row := container.NewBorder(nil, nil, nil, delBtn, widget.NewLabel(display))
 				botListContainer.Add(row)
 			}
 		}
@@ -7917,27 +7979,32 @@ func (v *SettingsView) buildBotsCard() *SectionCard {
 	refreshBots()
 	v.refreshBots = refreshBots
 
+	botPlatformSelect := widget.NewSelect([]string{"All Platforms", "Twitch", "YouTube", "Kick", "TikTok"}, nil)
+	botPlatformSelect.SetSelected("All Platforms")
+
 	newBotEntry := NewScrollPassEntry()
 	newBotEntry.SetPlaceHolder("Enter custom bot username (e.g. mychannelbot)...")
 	addBotBtn := widget.NewButtonWithIcon("Add Bot", theme.ContentAddIcon(), func() {
-		text := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(newBotEntry.Text), "@"))
-		if text == "" {
+		plat := botPlatformSelect.Selected
+		entry := bots.FormatCustomBotEntry(plat, newBotEntry.Text)
+		if entry == "" {
 			return
 		}
 		v.updateConfig(func(c *config.Config) {
-			if !slices.Contains(c.Bots.CustomBots, text) {
-				c.Bots.CustomBots = append(c.Bots.CustomBots, text)
+			if !slices.Contains(c.Bots.CustomBots, entry) {
+				c.Bots.CustomBots = append(c.Bots.CustomBots, entry)
 			}
 		})
 		newBotEntry.SetText("")
 		refreshBots()
-		v.setStatus(fmt.Sprintf("Added %q to custom bots.", text))
+		v.setStatus(fmt.Sprintf("Added %q to custom bots.", entry))
 	})
 
-	addRow := container.NewBorder(nil, nil, nil, addBotBtn, newBotEntry)
+	addRow := container.NewBorder(nil, nil, botPlatformSelect, addBotBtn, newBotEntry)
 
 	cardContent := container.NewVBox(
 		knownBotsCheck,
+		autoUpdateRow,
 		ignoreBroadcasterCheck,
 		widget.NewSeparator(),
 		widget.NewLabel("Custom Bot Usernames (ignored by TTS and hidden when 'Hide Bots' is active):"),

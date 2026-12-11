@@ -63,7 +63,8 @@ type Session struct {
 	router     *chat.Router
 	sanitizer  *chat.Sanitizer
 	copypasta  *chat.CopypastaFilter
-	bots       *bots.Matcher
+	bots         *bots.Matcher
+	botCachePath string
 	translator *translate.Service
 	eventLog   *eventlog.Manager
 	eventSeq   atomic.Uint64
@@ -208,10 +209,17 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	))
 	initMode := config.NormalizeTTSOutputMode(cfgClone.TTS.OutputMode)
 	trSvc := translate.NewService()
+	var botCachePath string
 	if loc := strings.TrimSpace(configStore.Location()); loc != "" {
 		cacheDir := filepath.Join(filepath.Dir(loc), "cache")
 		trSvc.SetDiskCachePath(filepath.Join(cacheDir, "translations.json"))
 		router.PronounCache().SetDiskCachePath(filepath.Join(cacheDir, "pronouns.json"))
+		botCachePath = filepath.Join(cacheDir, "known_bots.json")
+		if matcher != nil {
+			if err := matcher.LoadCache(botCachePath); err != nil {
+				log.Printf("bots: failed to load cached known bots: %v", err)
+			}
+		}
 	}
 	s := &Session{
 		cfg:             cfgClone,
@@ -221,6 +229,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 		sanitizer:       sanitizer,
 		copypasta:       chat.NewCopypastaFilter(),
 		bots:            matcher,
+		botCachePath:    botCachePath,
 		translator:      trSvc,
 		twitchOAuth:     twitch.NewOAuthManager("", store),
 		twitchBotOAuth:  twitch.NewBotOAuthManager("", store),
@@ -737,6 +746,11 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 		if opt != nil {
 			opt(s)
 		}
+	}
+	if cfgClone.Bots.AutoUpdate && !testing.Testing() {
+		go func() {
+			_, _, _ = s.CheckKnownBotsUpdate(context.Background())
+		}()
 	}
 	return s
 }
@@ -1800,6 +1814,25 @@ func (s *Session) Sanitizer() *chat.Sanitizer {
 // Bots returns the known bot and broadcaster matcher.
 func (s *Session) Bots() *bots.Matcher {
 	return s.bots
+}
+
+// CheckKnownBotsUpdate fetches the latest known-bots list from GitHub and updates the matcher in-place.
+func (s *Session) CheckKnownBotsUpdate(ctx context.Context) (bool, int, error) {
+	if s.bots == nil {
+		return false, 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	updated, ver, err := s.bots.CheckAndUpdate(ctx, bots.DefaultKnownBotsURL, s.botCachePath, nil)
+	if err != nil {
+		log.Printf("bots: known bots auto-update failed: %v", err)
+		return updated, ver, err
+	}
+	if updated {
+		log.Printf("bots: updated known bots list to v%d", ver)
+	}
+	return updated, ver, nil
 }
 
 // SetEventLogger attaches or updates the structured event log manager.

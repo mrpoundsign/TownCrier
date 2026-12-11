@@ -277,7 +277,11 @@ func (s *Session) resolveOverlayPresetAndFilter(_ context.Context, presetID stri
 	}
 	var excluded []string
 	if preset.HideBots {
-		excluded = bots.ExcludedUserNames(cfg)
+		if s.bots != nil {
+			excluded = s.bots.ExcludedUserNames(cfg)
+		} else {
+			excluded = bots.ExcludedUserNames(cfg)
+		}
 	}
 	filter := eventlog.FilterFromPreset(preset, sessionID, excluded, limit)
 	if fromTime != nil {

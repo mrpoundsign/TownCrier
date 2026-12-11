@@ -474,10 +474,26 @@ func EntryMatchesFilter(e Entry, f QueryFilter) bool {
 				return false
 			}
 		}
+		ePlat := strings.ToLower(strings.TrimSpace(e.Platform))
 		uName := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(e.UserName), "@"))
 		uID := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(e.UserID), "@"))
 		for _, ex := range f.ExcludedUsers {
-			exClean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ex), "@"))
+			exRaw := strings.ToLower(strings.TrimSpace(ex))
+			if exPlat, exUser, hasColon := strings.Cut(exRaw, ":"); hasColon {
+				exPlat = strings.TrimSpace(exPlat)
+				exUser = strings.TrimPrefix(strings.TrimSpace(exUser), "@")
+				if exUser == "" {
+					continue
+				}
+				if exPlat != "" && exPlat != "all" && exPlat != "*" && exPlat != ePlat {
+					continue
+				}
+				if exUser == uName || (uID != "" && exUser == uID) {
+					return false
+				}
+				continue
+			}
+			exClean := strings.TrimPrefix(exRaw, "@")
 			if exClean != "" && (exClean == uName || (uID != "" && exClean == uID)) {
 				return false
 			}
