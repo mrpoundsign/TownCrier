@@ -6369,11 +6369,24 @@ func newBotForEachEditor(
 		if modeKey == "action" {
 			ed.targetActRow.Show()
 			ed.stopOnBreakRow.Show()
-			ed.hintLbl.SetText("Runs the target action once per list item in order. Each iteration sets the chosen argument (e.g. %item% or %arg0%) plus %loopIndex% (0-based) and %loopCount%. Unchecked Break/Error skips only the current item; capped at 250 items.")
 		} else {
 			ed.targetActRow.Hide()
 			ed.stopOnBreakRow.Hide()
+		}
+		if arg := strings.TrimSpace(ed.itemVarEntry.Text); config.IsReservedBotLoopArgName(arg) {
+			ed.hintLbl.SetText(fmt.Sprintf("Warning: %q collides with a reserved loop counter (loopIndex, loopIteration, loopCount) and cannot be used as the Item Argument.", arg))
+			return
+		}
+		if modeKey == "action" {
+			ed.hintLbl.SetText("Runs the target action once per list item in order. Each iteration sets the chosen argument (e.g. %item% or %arg0%) plus %loopIndex% (0-based) and %loopCount%. Unchecked Break/Error skips only the current item; capped at 250 items.")
+		} else {
 			ed.hintLbl.SetText("Executes nested inline steps once per list item in order (add steps inside the For Each block after saving). Each iteration sets the chosen argument (e.g. %item%) plus %loopIndex% (0-based), %loopIteration% (1-based), and %loopCount%. Use Break Loop or Continue Loop inside; capped at 250 items.")
+		}
+	}
+
+	ed.itemVarEntry.OnChanged = func(_ string) {
+		if ed.modeSelect != nil {
+			syncMode(ed.modeSelect.Selected)
 		}
 	}
 

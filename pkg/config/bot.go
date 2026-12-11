@@ -700,6 +700,16 @@ func (s BotSubActionDef) BreakMode() string {
 	}
 }
 
+// IsReservedBotLoopArgName reports whether name collides with built-in loop counter arguments.
+func IsReservedBotLoopArgName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "loopindex", "loopiteration", "loopcount":
+		return true
+	default:
+		return false
+	}
+}
+
 func cloneBoolPtr(p *bool) *bool {
 	if p == nil {
 		return nil

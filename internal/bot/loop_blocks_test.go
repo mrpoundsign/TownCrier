@@ -417,3 +417,107 @@ func TestWhileConditionUsesInitializedCountersAndAmbiguousLegacyTargetWins(t *te
 	require.Equal(t, []string{"target-1", "target-2"}, spoken)
 	mu.Unlock()
 }
+
+func TestForEachRejectsReservedLoopCounterItemVar(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	var mu sync.Mutex
+	var spoken []string
+
+	reserved := []string{"loopIndex", "loopIteration", "loopCount", "LOOPINDEX"}
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		SpeakTTS: func(text, _ string, _ float32, _ int, _ string) error {
+			mu.Lock()
+			spoken = append(spoken, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	for _, itemVar := range reserved {
+		for _, mode := range []string{"inline", "action"} {
+			cfg.Bot.Actions = []config.BotActionDef{
+				{
+					ID:      "act-target",
+					Name:    "Target",
+					Enabled: true,
+					SubActions: []config.BotSubActionDef{
+						{ID: "t-spk", Kind: "speak_tts", Enabled: true, Text: "%" + itemVar + "%"},
+					},
+				},
+				{
+					ID:      "act-loop",
+					Name:    "Loop",
+					Enabled: true,
+					SubActions: []config.BotSubActionDef{
+						{
+							ID:             "fe-1",
+							Kind:           "foreach",
+							Mode:           mode,
+							Enabled:        true,
+							ListSource:     "alpha,beta",
+							ItemVar:        itemVar,
+							TargetActionID: "act-target",
+							SubActions: []config.BotSubActionDef{
+								{ID: "i-spk", Kind: "speak_tts", Enabled: true, Text: "%" + itemVar + "%"},
+							},
+						},
+					},
+				},
+			}
+			mu.Lock()
+			spoken = nil
+			mu.Unlock()
+
+			res, runErr := eng.TestActionByID(context.Background(), "act-loop", nil)
+			require.NoError(t, runErr)
+			require.Equal(t, "completed", res.Status)
+
+			mu.Lock()
+			require.Empty(t, spoken, "reserved itemVar=%q mode=%q should skip loop body", itemVar, mode)
+			mu.Unlock()
+
+			var sawWarn bool
+			for _, step := range res.Steps {
+				if step.Status == StepStatusWarning && strings.Contains(strings.ToLower(step.Detail), "reserved loop counter") {
+					sawWarn = true
+				}
+			}
+			require.True(t, sawWarn, "expected warning trace for itemVar=%q mode=%q", itemVar, mode)
+		}
+	}
+
+	// Ordinary itemVar such as "item" continues to execute normally.
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-loop",
+			Name:    "Loop",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:         "fe-ok",
+					Kind:       "foreach",
+					Mode:       "inline",
+					Enabled:    true,
+					ListSource: "alpha,beta",
+					ItemVar:    "item",
+					SubActions: []config.BotSubActionDef{
+						{ID: "i-spk", Kind: "speak_tts", Enabled: true, Text: "%item%"},
+					},
+				},
+			},
+		},
+	}
+	resOK, err := eng.TestActionByID(context.Background(), "act-loop", nil)
+	require.NoError(t, err)
+	require.Equal(t, "completed", resOK.Status)
+	mu.Lock()
+	require.Equal(t, []string{"alpha", "beta"}, spoken)
+	mu.Unlock()
+}
