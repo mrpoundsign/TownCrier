@@ -191,3 +191,19 @@ func TestFilterFromPresetMatchesCurrentUILabels(t *testing.T) {
 		t.Error("expected EventType=Voice (STT) to exclude chat messages")
 	}
 }
+
+func TestEntryMatchesFilterExcludedUsersPlatformAware(t *testing.T) {
+	f := QueryFilter{
+		HideBots:      true,
+		ExcludedUsers: []string{"twitch:sery_bot", "globalbot"},
+	}
+	if EntryMatchesFilter(Entry{Platform: "twitch", UserName: "sery_bot", Outcome: OutcomeSpoken}, f) {
+		t.Error("expected twitch:sery_bot to be excluded")
+	}
+	if !EntryMatchesFilter(Entry{Platform: "youtube", UserName: "sery_bot", Outcome: OutcomeSpoken}, f) {
+		t.Error("expected sery_bot on youtube NOT to be excluded by twitch:sery_bot")
+	}
+	if EntryMatchesFilter(Entry{Platform: "kick", UserName: "GlobalBot", Outcome: OutcomeSpoken}, f) {
+		t.Error("expected globalbot to be excluded on kick")
+	}
+}

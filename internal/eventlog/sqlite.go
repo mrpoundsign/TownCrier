@@ -1676,20 +1676,60 @@ func buildWhereClause(filter QueryFilter) (string, []any) {
 		args = append(args, string(OutcomeDroppedBot), `%"bot"%`)
 
 		if len(filter.ExcludedUsers) > 0 {
-			var placeholders []string
-			var userArgs []any
+			var globalUsers []string
+			platUsers := make(map[string][]string)
 			for _, u := range filter.ExcludedUsers {
-				uClean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(u), "@"))
+				uRaw := strings.ToLower(strings.TrimSpace(u))
+				if plat, name, hasColon := strings.Cut(uRaw, ":"); hasColon {
+					plat = strings.TrimSpace(plat)
+					name = strings.TrimPrefix(strings.TrimSpace(name), "@")
+					if name == "" {
+						continue
+					}
+					if plat == "" || plat == "all" || plat == "*" {
+						globalUsers = append(globalUsers, name)
+					} else {
+						platUsers[plat] = append(platUsers[plat], name)
+					}
+					continue
+				}
+				uClean := strings.TrimPrefix(uRaw, "@")
 				if uClean != "" {
-					placeholders = append(placeholders, "?")
-					userArgs = append(userArgs, uClean)
+					globalUsers = append(globalUsers, uClean)
 				}
 			}
-			if len(placeholders) > 0 {
+			if len(globalUsers) > 0 {
+				placeholders := make([]string, len(globalUsers))
+				userArgs := make([]any, len(globalUsers))
+				for i, u := range globalUsers {
+					placeholders[i] = "?"
+					userArgs[i] = u
+				}
 				inList := strings.Join(placeholders, ",")
 				whereClauses = append(whereClauses, fmt.Sprintf("(LOWER(LTRIM(user_name, '@')) NOT IN (%s) AND LOWER(LTRIM(user_id, '@')) NOT IN (%s))", inList, inList))
 				args = append(args, userArgs...)
 				args = append(args, userArgs...)
+			}
+			if len(platUsers) > 0 {
+				plats := make([]string, 0, len(platUsers))
+				for p := range platUsers {
+					plats = append(plats, p)
+				}
+				slices.Sort(plats)
+				for _, p := range plats {
+					users := platUsers[p]
+					placeholders := make([]string, len(users))
+					userArgs := make([]any, len(users))
+					for i, u := range users {
+						placeholders[i] = "?"
+						userArgs[i] = u
+					}
+					inList := strings.Join(placeholders, ",")
+					whereClauses = append(whereClauses, fmt.Sprintf("(LOWER(platform) != ? OR (LOWER(LTRIM(user_name, '@')) NOT IN (%s) AND LOWER(LTRIM(user_id, '@')) NOT IN (%s)))", inList, inList))
+					args = append(args, p)
+					args = append(args, userArgs...)
+					args = append(args, userArgs...)
+				}
 			}
 		}
 	}

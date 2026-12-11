@@ -1,6 +1,12 @@
 package bots
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
@@ -195,5 +201,143 @@ func TestIsBroadcasterAndShouldIgnoreBroadcaster(t *testing.T) {
 	evViewer := &chat.Event{Platform: "twitch", UserName: "alice", Roles: []string{"subscriber"}, Kind: chat.EventKindMessage}
 	if ShouldIgnoreBroadcaster(evViewer, cfg) {
 		t.Fatal("expected normal viewer not to be treated as broadcaster")
+	}
+}
+
+func TestPerPlatformKnownBotsAndCustomBots(t *testing.T) {
+	m, err := NewMatcher()
+	if err != nil {
+		t.Fatalf("failed to create matcher: %v", err)
+	}
+	cfg := config.DefaultConfig()
+
+	// botrix is Kick-specific, not Twitch
+	if !m.ShouldIgnore(&chat.Event{Platform: "kick", UserName: "BotRix"}, cfg) {
+		t.Errorf("expected BotRix to be ignored on kick")
+	}
+	if m.ShouldIgnore(&chat.Event{Platform: "twitch", UserName: "BotRix"}, cfg) {
+		t.Errorf("expected BotRix NOT to be ignored on twitch")
+	}
+
+	// sery_bot is Twitch-specific, not YouTube
+	if !m.ShouldIgnore(&chat.Event{Platform: "twitch", UserName: "Sery_Bot"}, cfg) {
+		t.Errorf("expected sery_bot to be ignored on twitch")
+	}
+	if m.ShouldIgnore(&chat.Event{Platform: "youtube", UserName: "Sery_Bot"}, cfg) {
+		t.Errorf("expected sery_bot NOT to be ignored on youtube")
+	}
+
+	// CustomBots: plain username defaults to "all", "platform:username" is scoped
+	cfg.Bots.CustomBots = []string{"globalcustombot", "youtube:@ytcustombot"}
+	if !m.ShouldIgnore(&chat.Event{Platform: "twitch", UserName: "globalcustombot"}, cfg) {
+		t.Errorf("expected plain custom bot to match twitch")
+	}
+	if !m.ShouldIgnore(&chat.Event{Platform: "kick", UserName: "globalcustombot"}, cfg) {
+		t.Errorf("expected plain custom bot to match kick")
+	}
+	if !m.ShouldIgnore(&chat.Event{Platform: "youtube", UserName: "ytcustombot"}, cfg) {
+		t.Errorf("expected youtube:ytcustombot to match youtube")
+	}
+	if m.ShouldIgnore(&chat.Event{Platform: "twitch", UserName: "ytcustombot"}, cfg) {
+		t.Errorf("expected youtube:ytcustombot NOT to match twitch")
+	}
+
+	// ExcludedUserNames emits platform:username for scoped bots and plain username for global
+	excl := m.ExcludedUserNames(cfg)
+	if !slices.Contains(excl, "globalcustombot") {
+		t.Errorf("expected globalcustombot in ExcludedUserNames, got %v", excl)
+	}
+	if !slices.Contains(excl, "youtube:ytcustombot") {
+		t.Errorf("expected youtube:ytcustombot in ExcludedUserNames, got %v", excl)
+	}
+	if !slices.Contains(excl, "kick:botrix") {
+		t.Errorf("expected kick:botrix in ExcludedUserNames, got %v", excl)
+	}
+}
+
+func TestCheckAndUpdateAndCache(t *testing.T) {
+	m, err := NewMatcher()
+	if err != nil {
+		t.Fatalf("failed to create matcher: %v", err)
+	}
+	baseVer := m.Version()
+	if baseVer < 1 {
+		t.Fatalf("expected embedded version >= 1, got %d", baseVer)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"version": 999, "platforms": {"twitch": ["newremote_bot"], "kick": ["kickremote_bot"]}}`))
+	}))
+	defer srv.Close()
+
+	cachePath := filepath.Join(t.TempDir(), "cache", "known_bots.json")
+	updated, ver, err := m.CheckAndUpdate(context.Background(), srv.URL, cachePath, srv.Client())
+	if err != nil {
+		t.Fatalf("CheckAndUpdate failed: %v", err)
+	}
+	if !updated || ver != 999 {
+		t.Fatalf("expected updated=true version=999, got updated=%v ver=%d", updated, ver)
+	}
+	if !m.IsKnownBotForPlatform("twitch", "newremote_bot") {
+		t.Errorf("expected newremote_bot to be active on twitch after update")
+	}
+	if m.IsKnownBotForPlatform("twitch", "kickremote_bot") {
+		t.Errorf("expected kickremote_bot NOT to be active on twitch")
+	}
+	if _, err := os.Stat(cachePath); err != nil {
+		t.Fatalf("expected cache file to be written: %v", err)
+	}
+
+	// Second matcher loads from cache without hitting network
+	m2, err := NewMatcher()
+	if err != nil {
+		t.Fatalf("failed to create second matcher: %v", err)
+	}
+	if err := m2.LoadCache(cachePath); err != nil {
+		t.Fatalf("LoadCache failed: %v", err)
+	}
+	if m2.Version() != 999 || !m2.IsKnownBotForPlatform("kick", "kickremote_bot") {
+		t.Errorf("expected m2 to load cached version 999")
+	}
+
+	// Same version on server -> no update
+	updated, _, err = m2.CheckAndUpdate(context.Background(), srv.URL, cachePath, srv.Client())
+	if err != nil || updated {
+		t.Errorf("expected no update when version matches, got updated=%v err=%v", updated, err)
+	}
+
+	// Offline/server error -> keeps existing list
+	srv.Close()
+	updated, ver, err = m2.CheckAndUpdate(context.Background(), srv.URL, cachePath, srv.Client())
+	if err == nil || updated || ver != 999 {
+		t.Errorf("expected error and preserved version 999 when offline, got updated=%v ver=%d err=%v", updated, ver, err)
+	}
+}
+
+func TestParseCustomBotEntryAndEmptyVersionedJSON(t *testing.T) {
+	plat, name := ParseCustomBotEntry("foo:bar")
+	if plat != "all" || name != "foo:bar" {
+		t.Errorf("expected unrecognized prefix to stay literal global name, got plat=%q name=%q", plat, name)
+	}
+	plat, name = ParseCustomBotEntry("Twitch:@MyBot")
+	if plat != "twitch" || name != "mybot" {
+		t.Errorf("expected twitch:mybot, got plat=%q name=%q", plat, name)
+	}
+
+	m, err := NewMatcher()
+	if err != nil {
+		t.Fatalf("NewMatcher: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"version": 999}`))
+	}))
+	defer srv.Close()
+
+	updated, _, err := m.CheckAndUpdate(context.Background(), srv.URL, "", srv.Client())
+	if err == nil || updated {
+		t.Errorf("expected empty versioned JSON to be rejected, got updated=%v err=%v", updated, err)
+	}
+	if !m.IsKnownBotForPlatform("twitch", "nightbot") {
+		t.Errorf("expected existing known bots to remain intact after rejected update")
 	}
 }

@@ -401,13 +401,20 @@ func (v *LogsView) OnTabSelected() {
 	}
 	if hideBots && v.session != nil {
 		v.invalidateCachedLogConfig()
-		curExcl := bots.ExcludedUserNames(v.session.Config())
+		curExcl := v.excludedBotUsers(v.session.Config())
 		if !slices.Equal(curExcl, lastExcl) {
 			v.runAsyncQuery()
 		}
 	} else {
 		v.invalidateCachedLogConfig()
 	}
+}
+
+func (v *LogsView) excludedBotUsers(cfg *config.Config) []string {
+	if v.session != nil && v.session.Bots() != nil {
+		return v.session.Bots().ExcludedUserNames(cfg)
+	}
+	return bots.ExcludedUserNames(cfg)
 }
 
 func (v *LogsView) stopRenderTimerLocked() {
@@ -2635,7 +2642,7 @@ func (v *LogsView) currentFilter() eventlog.QueryFilter {
 			if v.session != nil {
 				cfg = v.session.Config()
 			}
-			excludedUsers = bots.ExcludedUserNames(cfg)
+			excludedUsers = v.excludedBotUsers(cfg)
 		}
 		f := eventlog.FilterFromPreset(*presetCopy, sessionID, excludedUsers, limit)
 		if len(multiSessions) > 0 {
@@ -2708,7 +2715,7 @@ func (v *LogsView) currentFilter() eventlog.QueryFilter {
 		if v.session != nil {
 			cfg = v.session.Config()
 		}
-		excludedUsers = bots.ExcludedUserNames(cfg)
+		excludedUsers = v.excludedBotUsers(cfg)
 	}
 
 	return eventlog.QueryFilter{
