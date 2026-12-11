@@ -339,7 +339,9 @@ func (e *botConditionEditor) normalizedLHS() string {
 }
 
 func (e *botConditionEditor) setRHSOptions(opts []string) {
-	e.allRHSOpts = slices.Clone(opts)
+	sorted := slices.Clone(opts)
+	sortStringsNaturalFold(sorted)
+	e.allRHSOpts = sorted
 	if e.rhsEntry == nil {
 		return
 	}
@@ -479,7 +481,7 @@ func decodeConditionBranch(steps []config.BotSubActionDef) (mode, targetActionID
 	case 0:
 		return "continue", "", nil
 	case 1:
-		if strings.EqualFold(steps[0].Kind, "break") {
+		if strings.EqualFold(steps[0].Kind, "break") && steps[0].BreakMode() == "action" {
 			return "break", "", nil
 		}
 		if strings.EqualFold(steps[0].Kind, "run_action") {

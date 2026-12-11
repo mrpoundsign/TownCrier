@@ -580,11 +580,15 @@ func (e *obsSubActionEditor) hydrateInitial(forceRefresh bool) {
 				return
 			}
 			e.syncing = true
-			sceneOpts := make([]string, 0, len(scenes)+1)
+			sortedScenes := slices.Clone(scenes)
+			sortStringsNaturalFold(sortedScenes)
+			sceneOpts := make([]string, 0, len(sortedScenes)+1)
 			sceneOpts = append(sceneOpts, obsCurrentSceneOption)
-			sceneOpts = append(sceneOpts, scenes...)
+			sceneOpts = append(sceneOpts, sortedScenes...)
+			sortedTransitions := slices.Clone(transitions)
+			sortStringsNaturalFold(sortedTransitions)
 			e.applySelectEntryOptions(e.sceneEntry, &e.allSceneOpts, sceneOpts)
-			e.applySelectEntryOptions(e.transitionEntry, &e.allTransitionOpts, transitions)
+			e.applySelectEntryOptions(e.transitionEntry, &e.allTransitionOpts, sortedTransitions)
 			e.refreshInputOptionsForCurrentOp()
 			e.syncing = false
 
@@ -633,6 +637,7 @@ func (e *obsSubActionEditor) triggerSceneItemsRefresh(scene string, forceRefresh
 			seen[it.SourceName] = struct{}{}
 			opts = append(opts, it.SourceName)
 		}
+		sortStringsNaturalFold(opts)
 		fyne.Do(func() {
 			uiRenderMu.Lock()
 			defer uiRenderMu.Unlock()
@@ -684,6 +689,7 @@ func (e *obsSubActionEditor) triggerFilterRefreshForTarget(target string) {
 		for _, f := range filters {
 			opts = append(opts, f.Name)
 		}
+		sortStringsNaturalFold(opts)
 		fyne.Do(func() {
 			uiRenderMu.Lock()
 			defer uiRenderMu.Unlock()
@@ -754,6 +760,8 @@ func (e *obsSubActionEditor) refreshInputOptionsForCurrentOp() {
 			others = append(others, in.Name)
 		}
 	}
+	sortStringsNaturalFold(preferred)
+	sortStringsNaturalFold(others)
 	ordered := make([]string, 0, len(inputs))
 	ordered = append(ordered, preferred...)
 	ordered = append(ordered, others...)

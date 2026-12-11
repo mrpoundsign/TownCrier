@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -105,10 +107,36 @@ func botPickerItemGroups(items []botPickerItem) []string {
 		seen[low] = struct{}{}
 		groups = append(groups, g)
 	}
+	sortStringsNaturalFold(groups)
 	return groups
 }
 
 func filterBotPickerItems(items []botPickerItem, category, query string) []botPickerItem {
+	cat := strings.TrimSpace(category)
+	out := make([]botPickerItem, 0, len(items))
+	for _, it := range items {
+		if cat != "" && cat != botPickerAllCategories && !strings.EqualFold(strings.TrimSpace(it.Group), cat) {
+			continue
+		}
+		haystack := strings.Join([]string{it.Label, it.Group, it.Detail, it.Keywords, it.Key}, " ")
+		if !matchesAllSearchWords(haystack, query) {
+			continue
+		}
+		out = append(out, it)
+	}
+	slices.SortFunc(out, func(a, b botPickerItem) int {
+		if c := compareNaturalFold(a.Label, b.Label); c != 0 {
+			return c
+		}
+		if c := compareNaturalFold(a.Group, b.Group); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Key, b.Key)
+	})
+	return out
+}
+
+func filterBotPickerItemsPreserveOrder(items []botPickerItem, category, query string) []botPickerItem {
 	cat := strings.TrimSpace(category)
 	out := make([]botPickerItem, 0, len(items))
 	for _, it := range items {
@@ -306,6 +334,29 @@ func openSearchablePickerDialog(
 	selectedKey string,
 	onSelect func(botPickerItem),
 ) {
+	openSearchablePickerDialogWithOrder(win, title, placeholder, items, selectedKey, false, onSelect)
+}
+
+func openOrderedSearchablePickerDialog(
+	win fyne.Window,
+	title string,
+	placeholder string,
+	items []botPickerItem,
+	selectedKey string,
+	onSelect func(botPickerItem),
+) {
+	openSearchablePickerDialogWithOrder(win, title, placeholder, items, selectedKey, true, onSelect)
+}
+
+func openSearchablePickerDialogWithOrder(
+	win fyne.Window,
+	title string,
+	placeholder string,
+	items []botPickerItem,
+	selectedKey string,
+	preserveOrder bool,
+	onSelect func(botPickerItem),
+) {
 	if win == nil {
 		return
 	}
@@ -346,7 +397,11 @@ func openSearchablePickerDialog(
 			countLabel.SetText(fmt.Sprintf("%d groups (%d items) — select a group or type to search", len(groups), len(items)))
 			return
 		}
-		currentMatches = filterBotPickerItems(items, selectedGroup, searchQuery)
+		if preserveOrder {
+			currentMatches = filterBotPickerItemsPreserveOrder(items, selectedGroup, searchQuery)
+		} else {
+			currentMatches = filterBotPickerItems(items, selectedGroup, searchQuery)
+		}
 		rows := make([]fyne.CanvasObject, 0, len(currentMatches)*2)
 		for i, it := range currentMatches {
 			item := it

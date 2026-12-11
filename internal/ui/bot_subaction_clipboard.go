@@ -201,18 +201,11 @@ func canInsertSubActionsAt(act *config.BotActionDef, dstPath []subActionBranchRe
 		if cur == nil || seg.stepIdx < 0 || seg.stepIdx >= len(*cur) {
 			return false
 		}
-		parent := &(*cur)[seg.stepIdx]
-		if parent.Kind != "if_else" {
+		next, ok := resolveBranchOnParent(&(*cur)[seg.stepIdx], seg.branch)
+		if !ok {
 			return false
 		}
-		switch strings.ToLower(strings.TrimSpace(seg.branch)) {
-		case "then":
-			cur = &parent.ThenSubActions
-		case "else":
-			cur = &parent.ElseSubActions
-		default:
-			return false
-		}
+		cur = next
 	}
 	for _, st := range steps {
 		if len(dstPath)+subActionSubtreeDepth(st) > maxSubActionNestingDepth {

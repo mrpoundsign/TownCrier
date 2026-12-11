@@ -165,13 +165,13 @@ type BotActionDef struct {
 //   - "set_var": scope ("global_persistent"|"global_ephemeral"|"user_persistent"), key, var_kind, value, delete
 //   - "inc_var": scope, key, delta
 //   - "if_else": lhs, operator ("eq"|"neq"|"contains"|"regex"|"not_regex"|"list_contains"|"list_not_contains"|"gt"|"gte"|"lt"|"lte"|"empty"|"not_empty"), rhs, then_sub_actions, else_sub_actions
-//   - "while": lhs, operator, rhs, case_insensitive, sub_actions
-//   - "break": (halts current action chain)
+//   - "while": lhs, operator, rhs, case_insensitive, delay_ms, sub_actions
+//   - "break": mode (""|"action" halts action chain; "loop" exits enclosing loop; "continue" skips to next loop iteration)
 //   - "delay": delay_ms, delay_expr
 //   - "http_request": method, url, body, headers, save_var
 //   - "run_action": target_action_id
-//   - "foreach": list_source, target_action_id, item_var, delay_ms, stop_on_break
-//   - "repeat": repeat_count, target_action_id, delay_ms, stop_on_break
+//   - "foreach": mode ("inline"|"action"), list_source, item_var, delay_ms, sub_actions (inline) or target_action_id + stop_on_break (action)
+//   - "repeat": mode ("inline"|"action"), repeat_count, delay_ms, sub_actions (inline) or target_action_id + stop_on_break (action)
 //   - "overlay_broadcast": plugin_uuid, event_name, payload
 //   - "overlay_visibility": target (unified overlay widget key), mode ("toggle"|"show"|"hide")
 //   - "obs": obs_operation, scene, source, item_enabled, input, muted, text
@@ -660,6 +660,46 @@ func (s BotSubActionDef) IsCaseInsensitive() bool {
 		return true
 	}
 	return *s.CaseInsensitive
+}
+
+// IsInlineLoop reports whether a repeat or foreach sub-action executes its inline SubActions
+// block rather than calling an external TargetActionID.
+// Legacy steps with Mode == "" and a TargetActionID (and no inline SubActions) resolve to false ("action").
+func (s BotSubActionDef) IsInlineLoop() bool {
+	kind := strings.ToLower(strings.TrimSpace(s.Kind))
+	if kind != "repeat" && kind != "foreach" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(s.Mode)) {
+	case "inline":
+		return true
+	case "action":
+		return false
+	default:
+		if len(s.SubActions) > 0 {
+			return true
+		}
+		return strings.TrimSpace(s.TargetActionID) == ""
+	}
+}
+
+// HasBodyBlock reports whether the sub-action owns an inline child SubActions block
+// (while, random_group, or inline repeat/foreach).
+func (s BotSubActionDef) HasBodyBlock() bool {
+	kind := strings.ToLower(strings.TrimSpace(s.Kind))
+	return kind == "while" || kind == "random_group" || s.IsInlineLoop()
+}
+
+// BreakMode returns the normalized break scope ("action", "loop", or "continue").
+func (s BotSubActionDef) BreakMode() string {
+	switch strings.ToLower(strings.TrimSpace(s.Mode)) {
+	case "loop":
+		return "loop"
+	case "continue":
+		return "continue"
+	default:
+		return "action"
+	}
 }
 
 func cloneBoolPtr(p *bool) *bool {

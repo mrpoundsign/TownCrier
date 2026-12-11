@@ -1,11 +1,65 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
+
+// compareNaturalFold compares two strings case-insensitively with natural numeric ordering
+// (so "30 seconds" < "60 seconds" < "120 seconds" and "Item 2" < "Item 10").
+func compareNaturalFold(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		ra, wa := utf8.DecodeRuneInString(a[ia:])
+		rb, wb := utf8.DecodeRuneInString(b[ib:])
+		if ra >= '0' && ra <= '9' && rb >= '0' && rb <= '9' {
+			ea := ia
+			for ea < len(a) && a[ea] >= '0' && a[ea] <= '9' {
+				ea++
+			}
+			eb := ib
+			for eb < len(b) && b[eb] >= '0' && b[eb] <= '9' {
+				eb++
+			}
+			na := strings.TrimLeft(a[ia:ea], "0")
+			nb := strings.TrimLeft(b[ib:eb], "0")
+			if c := cmp.Compare(len(na), len(nb)); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(na, nb); c != 0 {
+				return c
+			}
+			// Equal numeric value; prefer fewer leading zeros if different widths.
+			if c := cmp.Compare(ea-ia, eb-ib); c != 0 {
+				return c
+			}
+			ia = ea
+			ib = eb
+			continue
+		}
+		la := unicode.ToLower(ra)
+		lb := unicode.ToLower(rb)
+		if c := cmp.Compare(la, lb); c != 0 {
+			return c
+		}
+		ia += wa
+		ib += wb
+	}
+	if c := cmp.Compare(len(a)-ia, len(b)-ib); c != 0 {
+		return c
+	}
+	return cmp.Compare(a, b)
+}
+
+func sortStringsNaturalFold(items []string) {
+	slices.SortFunc(items, compareNaturalFold)
+}
 
 // botOption maps a canonical config.json key to a natural-English UI label.
 type botOption struct {
@@ -14,10 +68,23 @@ type botOption struct {
 }
 
 func botOptionLabels(opts []botOption) []string {
-	out := make([]string, len(opts))
-	for i, o := range opts {
-		out[i] = o.Label
+	var head, mid, tail []string
+	for _, o := range opts {
+		k := strings.ToLower(strings.TrimSpace(o.Key))
+		switch k {
+		case "":
+			head = append(head, o.Label)
+		case "custom":
+			tail = append(tail, o.Label)
+		default:
+			mid = append(mid, o.Label)
+		}
 	}
+	sortStringsNaturalFold(mid)
+	out := make([]string, 0, len(opts))
+	out = append(out, head...)
+	out = append(out, mid...)
+	out = append(out, tail...)
 	return out
 }
 
@@ -66,7 +133,7 @@ var botSubActionKindOptions = []botOption{
 	{Key: "overlay_visibility", Label: "Unified Overlay Object (Show / Hide)"},
 	{Key: "run_action", Label: "Run Another Action"},
 	{Key: "foreach", Label: "For Each (Loop Over List)"},
-	{Key: "repeat", Label: "Repeat Action (Loop N Times)"},
+	{Key: "repeat", Label: "Repeat (Loop N Times)"},
 	{Key: "while", Label: "While Loop"},
 	{Key: "if_else", Label: "If / Else Condition"},
 	{Key: "random_group", Label: "Random Sub-Action Group"},
@@ -78,7 +145,18 @@ var botSubActionKindOptions = []botOption{
 	{Key: "notification", Label: "OS Desktop Notification"},
 	{Key: "deck_visual", Label: "Set Deck Button Visual"},
 	{Key: "comment", Label: "Comment / Log"},
-	{Key: "break", Label: "Stop Action (Break)"},
+	{Key: "break", Label: "Break / Continue / Stop Action"},
+}
+
+var botLoopExecModeOptions = []botOption{
+	{Key: "inline", Label: "Inline Steps (Code Block)"},
+	{Key: "action", Label: "Run Target Action"},
+}
+
+var botBreakModeOptions = []botOption{
+	{Key: "action", Label: "Stop Action (Halt Remaining Steps)"},
+	{Key: "loop", Label: "Break Loop (Exit Enclosing Loop)"},
+	{Key: "continue", Label: "Continue Loop (Next Iteration)"},
 }
 
 var botFileIOOpOptions = []botOption{
