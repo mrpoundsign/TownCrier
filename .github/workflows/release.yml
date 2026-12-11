@@ -46,10 +46,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -105,10 +105,10 @@ jobs:
       TOWNCRIER_BUILD_CACHE: ${{ github.workspace }}/build/cache
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -124,7 +124,7 @@ jobs:
             libwayland-dev libxkbcommon-dev
 
       - name: Download DirectML Runtime DLLs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ needs.sherpa-directml.outputs.artifact_name }}
           path: build/cache/sherpa-directml-v1.13.8
@@ -144,7 +144,7 @@ jobs:
           ./build.sh package
 
       - name: Upload Windows & Linux Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-windows
           path: dist/
@@ -157,10 +157,10 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27'
           cache: true
@@ -177,7 +177,7 @@ jobs:
           ./build.sh package-mac
 
       - name: Upload macOS Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-macos
           path: dist/
@@ -192,7 +192,7 @@ jobs:
       attestations: write
     steps:
       - name: Download Build Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: dist
