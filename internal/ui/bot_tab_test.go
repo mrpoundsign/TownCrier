@@ -1881,7 +1881,7 @@ func TestBotTypedVariableSelectorsFilterInvalidTypes(t *testing.T) {
 
 	// 2. Set Variable keeps all declared scope variables selectable and filters Value Mode to match the chosen variable's type.
 	setEd := newBotSetVarEditor(win, cfg.Bot, act, config.BotSubActionDef{Kind: "set_var", Scope: "global_persistent"}, nil, nil)
-	allGlobalOpts := []string{"user_zoom (Decimal (Float))", "banner_text (Text)", "vip_list (List / Array)"}
+	allGlobalOpts := []string{"banner_text (Text)", "user_zoom (Decimal (Float))", "vip_list (List / Array)"}
 	require.Equal(t, allGlobalOpts, setEd.varKeySelect.Options)
 
 	// Selecting user_zoom (Float) restricts Value Mode to Direct Value and locks VarKind=float.
@@ -1895,11 +1895,11 @@ func TestBotTypedVariableSelectorsFilterInvalidTypes(t *testing.T) {
 	// Selecting vip_list (List) restricts Value Mode to List ops + Direct Value (no Regex) and locks VarKind=list.
 	setEd.varKeySelect.SetSelected("vip_list (List / Array)")
 	require.Equal(t, []string{
-		"List: Add Unique Item",
-		"List: Add Item (Append)",
-		"List: Remove Item",
-		"List: Clear All Items",
 		"Direct Value",
+		"List: Add Item (Append)",
+		"List: Add Unique Item",
+		"List: Clear All Items",
+		"List: Remove Item",
 	}, setEd.modeSelect.Options)
 	setEd.modeSelect.SetSelected("List: Add Item (Append)")
 	require.Equal(t, allGlobalOpts, setEd.varKeySelect.Options)
@@ -1921,11 +1921,11 @@ func TestBotTypedVariableSelectorsFilterInvalidTypes(t *testing.T) {
 	setEd.scopeSelect.SetSelected(botOptionLabel(botVarScopeOptions, "user_persistent"))
 	setEd.varKindSelect.SetSelected(botOptionLabel(botVarKindOptions, "list"))
 	require.Equal(t, []string{
-		"List: Add Unique Item",
-		"List: Add Item (Append)",
-		"List: Remove Item",
-		"List: Clear All Items",
 		"Direct Value",
+		"List: Add Item (Append)",
+		"List: Add Unique Item",
+		"List: Clear All Items",
+		"List: Remove Item",
 	}, setEd.modeSelect.Options)
 
 	// 3. Increment Variable selector (allowedKinds = int, float) excludes lists, strings, and bools.

@@ -230,7 +230,7 @@ func (h *subActionDragHandle) Cursor() desktop.Cursor {
 
 func (h *subActionDragHandle) MouseIn(*desktop.MouseEvent) {
 	if h.ctrl != nil && h.ctrl.view != nil && h.ctrl.view.showTooltip != nil {
-		h.ctrl.view.showTooltip(h, "Drag to reorder or move into/out of If/Else branches", true)
+		h.ctrl.view.showTooltip(h, "Drag to reorder or move into/out of nested blocks", true)
 	}
 }
 
@@ -486,8 +486,31 @@ func isBranchInsideStep(targetPath, srcPath []subActionBranchRef, srcIdx int) bo
 	return subActionPathEqual(targetPath[:len(srcPath)], srcPath) && targetPath[len(srcPath)].stepIdx == srcIdx
 }
 
+func resolveBranchOnParent(parent *config.BotSubActionDef, branch string) (*[]config.BotSubActionDef, bool) {
+	if parent == nil {
+		return nil, false
+	}
+	b := strings.ToLower(strings.TrimSpace(branch))
+	if parent.Kind == "if_else" {
+		switch b {
+		case "then":
+			return &parent.ThenSubActions, true
+		case "else":
+			return &parent.ElseSubActions, true
+		default:
+			return nil, false
+		}
+	}
+	if parent.HasBodyBlock() && b == "body" {
+		return &parent.SubActions, true
+	}
+	return nil, false
+}
+
 func subActionSubtreeDepth(step config.BotSubActionDef) int {
-	if step.Kind != "if_else" || (len(step.ThenSubActions) == 0 && len(step.ElseSubActions) == 0) {
+	hasChildren := (step.Kind == "if_else" && (len(step.ThenSubActions) > 0 || len(step.ElseSubActions) > 0)) ||
+		((step.HasBodyBlock() || len(step.SubActions) > 0) && len(step.SubActions) > 0)
+	if !hasChildren {
 		return 0
 	}
 	maxChild := 0
@@ -497,6 +520,11 @@ func subActionSubtreeDepth(step config.BotSubActionDef) int {
 		}
 	}
 	for _, c := range step.ElseSubActions {
+		if d := subActionSubtreeDepth(c); d > maxChild {
+			maxChild = d
+		}
+	}
+	for _, c := range step.SubActions {
 		if d := subActionSubtreeDepth(c); d > maxChild {
 			maxChild = d
 		}
@@ -520,18 +548,11 @@ func canMoveSubActionTo(act *config.BotActionDef, src subActionLoc, dstPath []su
 		if cur == nil || seg.stepIdx < 0 || seg.stepIdx >= len(*cur) {
 			return false
 		}
-		parent := &(*cur)[seg.stepIdx]
-		if parent.Kind != "if_else" {
+		next, ok := resolveBranchOnParent(&(*cur)[seg.stepIdx], seg.branch)
+		if !ok {
 			return false
 		}
-		switch strings.ToLower(strings.TrimSpace(seg.branch)) {
-		case "then":
-			cur = &parent.ThenSubActions
-		case "else":
-			cur = &parent.ElseSubActions
-		default:
-			return false
-		}
+		cur = next
 	}
 	moving := (*srcSlice)[src.stepIdx]
 	return len(dstPath)+subActionSubtreeDepth(moving) <= maxSubActionNestingDepth
@@ -593,10 +614,17 @@ func computeStepDownTarget(
 	}
 	if src.stepIdx+1 < len(*srcSlice) {
 		nextStep := (*srcSlice)[src.stepIdx+1]
-		if nextStep.Kind == "if_else" && isExpanded != nil && isExpanded(src.path, nextStep, src.stepIdx+1) {
-			thenPath := append(slices.Clone(src.path), subActionBranchRef{stepIdx: src.stepIdx + 1, branch: "then"})
-			if canMoveSubActionTo(act, src, thenPath) {
-				return thenPath, 0, true
+		if isExpanded != nil && isExpanded(src.path, nextStep, src.stepIdx+1) {
+			if nextStep.Kind == "if_else" {
+				thenPath := append(slices.Clone(src.path), subActionBranchRef{stepIdx: src.stepIdx + 1, branch: "then"})
+				if canMoveSubActionTo(act, src, thenPath) {
+					return thenPath, 0, true
+				}
+			} else if nextStep.HasBodyBlock() {
+				bodyPath := append(slices.Clone(src.path), subActionBranchRef{stepIdx: src.stepIdx + 1, branch: "body"})
+				if canMoveSubActionTo(act, src, bodyPath) {
+					return bodyPath, 0, true
+				}
 			}
 		}
 		return slices.Clone(src.path), src.stepIdx + 2, true
@@ -626,10 +654,17 @@ func computeStepUpTarget(
 	}
 	if src.stepIdx > 0 {
 		prevStep := (*srcSlice)[src.stepIdx-1]
-		if prevStep.Kind == "if_else" && isExpanded != nil && isExpanded(src.path, prevStep, src.stepIdx-1) {
-			elsePath := append(slices.Clone(src.path), subActionBranchRef{stepIdx: src.stepIdx - 1, branch: "else"})
-			if canMoveSubActionTo(act, src, elsePath) {
-				return elsePath, len(prevStep.ElseSubActions), true
+		if isExpanded != nil && isExpanded(src.path, prevStep, src.stepIdx-1) {
+			if prevStep.Kind == "if_else" {
+				elsePath := append(slices.Clone(src.path), subActionBranchRef{stepIdx: src.stepIdx - 1, branch: "else"})
+				if canMoveSubActionTo(act, src, elsePath) {
+					return elsePath, len(prevStep.ElseSubActions), true
+				}
+			} else if prevStep.HasBodyBlock() {
+				bodyPath := append(slices.Clone(src.path), subActionBranchRef{stepIdx: src.stepIdx - 1, branch: "body"})
+				if canMoveSubActionTo(act, src, bodyPath) {
+					return bodyPath, len(prevStep.SubActions), true
+				}
 			}
 		}
 		return slices.Clone(src.path), src.stepIdx - 1, true
@@ -651,13 +686,47 @@ func computeStepUpTarget(
 	return slices.Clone(parentPath), lastSeg.stepIdx, true
 }
 
-func actionHasIfElse(steps []config.BotSubActionDef) bool {
+func actionHasNestedBlocks(steps []config.BotSubActionDef) bool {
 	for _, s := range steps {
-		if s.Kind == "if_else" {
+		if s.Kind == "if_else" || s.HasBodyBlock() {
+			return true
+		}
+		if actionHasNestedBlocks(s.ThenSubActions) || actionHasNestedBlocks(s.ElseSubActions) || actionHasNestedBlocks(s.SubActions) {
 			return true
 		}
 	}
 	return false
+}
+
+func bodyBlockDisplayMeta(step config.BotSubActionDef) (stepPrefix, pillLabel string, pillTone badgeTone, targetSuffix string) {
+	switch strings.ToLower(strings.TrimSpace(step.Kind)) {
+	case "repeat":
+		cnt := strings.TrimSpace(step.RepeatCount)
+		if cnt != "" {
+			stepPrefix = "Repeat (" + truncateConfirmPreview(cnt, 16) + "x)"
+		} else {
+			stepPrefix = "Repeat"
+		}
+		return stepPrefix, "Repeat Body", badgeSky, "Body"
+	case "foreach":
+		itemVar := strings.TrimSpace(step.ItemVar)
+		if itemVar == "" {
+			itemVar = "item"
+		}
+		return "For Each (%" + truncateConfirmPreview(itemVar, 16) + "%)", "For Each Body", badgeSky, "Body"
+	case "while":
+		condTxt := strings.TrimSpace(step.LHS + " " + step.Operator + " " + step.RHS)
+		if condTxt != "" {
+			stepPrefix = "While (" + truncateConfirmPreview(condTxt, 24) + ")"
+		} else {
+			stepPrefix = "While"
+		}
+		return stepPrefix, "While Body", badgeSky, "Body"
+	case "random_group":
+		return "Random Group", "Random Choices", badgeAmber, "Choices"
+	default:
+		return "Block", "Body", badgeSlate, "Body"
+	}
 }
 
 func collectSubActionMoveTargets(act *config.BotActionDef, src subActionLoc) []subActionMoveTarget {
@@ -686,44 +755,63 @@ func collectSubActionMoveTargets(act *config.BotActionDef, src subActionLoc) []s
 	var walk func(steps []config.BotSubActionDef, path []subActionBranchRef, prefix string)
 	walk = func(steps []config.BotSubActionDef, path []subActionBranchRef, prefix string) {
 		for i, st := range steps {
-			if st.Kind != "if_else" {
-				continue
-			}
-			condTxt := strings.TrimSpace(st.LHS + " " + st.Operator + " " + st.RHS)
-			condPreview := truncateConfirmPreview(condTxt, 28)
-			ifBodyName := "If #" + strconv.Itoa(i+1)
-			if condPreview != "" {
-				ifBodyName += " (" + condPreview + ")"
-			}
-			fullName := ifBodyName
-			if prefix != "" {
-				fullName = prefix + " > " + ifBodyName
-			}
-
-			thenPath := append(slices.Clone(path), subActionBranchRef{stepIdx: i, branch: "then"})
-			if canMoveSubActionTo(act, src, thenPath) {
-				if !isNoOpSubActionMove(src, thenPath, len(st.ThenSubActions)) {
-					out = append(out, subActionMoveTarget{
-						path:      thenPath,
-						insertIdx: len(st.ThenSubActions),
-						label:     fullName + " → Then",
-						group:     "Conditional Branches",
-					})
+			switch {
+			case st.Kind == "if_else":
+				condTxt := strings.TrimSpace(st.LHS + " " + st.Operator + " " + st.RHS)
+				condPreview := truncateConfirmPreview(condTxt, 28)
+				ifBodyName := "If #" + strconv.Itoa(i+1)
+				if condPreview != "" {
+					ifBodyName += " (" + condPreview + ")"
 				}
-				walk(st.ThenSubActions, thenPath, fullName+" → Then")
-			}
-
-			elsePath := append(slices.Clone(path), subActionBranchRef{stepIdx: i, branch: "else"})
-			if canMoveSubActionTo(act, src, elsePath) {
-				if !isNoOpSubActionMove(src, elsePath, len(st.ElseSubActions)) {
-					out = append(out, subActionMoveTarget{
-						path:      elsePath,
-						insertIdx: len(st.ElseSubActions),
-						label:     fullName + " → Else",
-						group:     "Conditional Branches",
-					})
+				fullName := ifBodyName
+				if prefix != "" {
+					fullName = prefix + " > " + ifBodyName
 				}
-				walk(st.ElseSubActions, elsePath, fullName+" → Else")
+
+				thenPath := append(slices.Clone(path), subActionBranchRef{stepIdx: i, branch: "then"})
+				if canMoveSubActionTo(act, src, thenPath) {
+					if !isNoOpSubActionMove(src, thenPath, len(st.ThenSubActions)) {
+						out = append(out, subActionMoveTarget{
+							path:      thenPath,
+							insertIdx: len(st.ThenSubActions),
+							label:     fullName + " → Then",
+							group:     "Conditional Branches",
+						})
+					}
+					walk(st.ThenSubActions, thenPath, fullName+" → Then")
+				}
+
+				elsePath := append(slices.Clone(path), subActionBranchRef{stepIdx: i, branch: "else"})
+				if canMoveSubActionTo(act, src, elsePath) {
+					if !isNoOpSubActionMove(src, elsePath, len(st.ElseSubActions)) {
+						out = append(out, subActionMoveTarget{
+							path:      elsePath,
+							insertIdx: len(st.ElseSubActions),
+							label:     fullName + " → Else",
+							group:     "Conditional Branches",
+						})
+					}
+					walk(st.ElseSubActions, elsePath, fullName+" → Else")
+				}
+			case st.HasBodyBlock():
+				stepTitle, _, _, suffix := bodyBlockDisplayMeta(st)
+				bodyName := fmt.Sprintf("%s #%d", stepTitle, i+1)
+				fullName := bodyName
+				if prefix != "" {
+					fullName = prefix + " > " + bodyName
+				}
+				bodyPath := append(slices.Clone(path), subActionBranchRef{stepIdx: i, branch: "body"})
+				if canMoveSubActionTo(act, src, bodyPath) {
+					if !isNoOpSubActionMove(src, bodyPath, len(st.SubActions)) {
+						out = append(out, subActionMoveTarget{
+							path:      bodyPath,
+							insertIdx: len(st.SubActions),
+							label:     fullName + " → " + suffix,
+							group:     "Loops & Blocks",
+						})
+					}
+					walk(st.SubActions, bodyPath, fullName+" → "+suffix)
+				}
 			}
 		}
 	}
@@ -767,10 +855,17 @@ func countNestedChildSteps(sa config.BotSubActionDef) int {
 func stepReferencesAction(steps []config.BotSubActionDef, actionID, actionName string) bool {
 	for _, s := range steps {
 		switch strings.ToLower(strings.TrimSpace(s.Kind)) {
-		case "run_action", "foreach", "repeat", "deck_visual":
+		case "run_action", "deck_visual":
 			tgt := strings.TrimSpace(s.TargetActionID)
 			if tgt != "" && (tgt == actionID || (actionName != "" && strings.EqualFold(tgt, actionName))) {
 				return true
+			}
+		case "foreach", "repeat":
+			if !s.IsInlineLoop() {
+				tgt := strings.TrimSpace(s.TargetActionID)
+				if tgt != "" && (tgt == actionID || (actionName != "" && strings.EqualFold(tgt, actionName))) {
+					return true
+				}
 			}
 		}
 		if stepReferencesAction(s.ThenSubActions, actionID, actionName) ||
@@ -942,14 +1037,11 @@ func (v *BotTabView) expandAncestorsForPath(actionID string, act *config.BotActi
 		key := v.ifStepExpandKey(actionID, prefix, step, seg.stepIdx)
 		v.expandedIfSteps[key] = true
 		prefix = append(slices.Clone(prefix), seg)
-		switch strings.ToLower(strings.TrimSpace(seg.branch)) {
-		case "then":
-			cur = &(*cur)[seg.stepIdx].ThenSubActions
-		case "else":
-			cur = &(*cur)[seg.stepIdx].ElseSubActions
-		default:
+		next, ok := resolveBranchOnParent(&(*cur)[seg.stepIdx], seg.branch)
+		if !ok {
 			return
 		}
+		cur = next
 	}
 }
 
@@ -962,15 +1054,11 @@ func resolveSubActionSlice(act *config.BotActionDef, path []subActionBranchRef) 
 		if cur == nil || seg.stepIdx < 0 || seg.stepIdx >= len(*cur) {
 			return nil, false
 		}
-		parent := &(*cur)[seg.stepIdx]
-		switch strings.ToLower(strings.TrimSpace(seg.branch)) {
-		case "then":
-			cur = &parent.ThenSubActions
-		case "else":
-			cur = &parent.ElseSubActions
-		default:
+		next, ok := resolveBranchOnParent(&(*cur)[seg.stepIdx], seg.branch)
+		if !ok {
 			return nil, false
 		}
+		cur = next
 	}
 	return cur, true
 }
@@ -1150,7 +1238,7 @@ func (v *BotTabView) renderSubActionRows(
 	isExpandedFn := func(p []subActionBranchRef, s config.BotSubActionDef, i int) bool {
 		return v.expandedIfSteps != nil && v.expandedIfSteps[v.ifStepExpandKey(actionID, p, s, i)]
 	}
-	hasBranching := actionHasIfElse(act.SubActions)
+	hasBranching := actionHasNestedBlocks(act.SubActions)
 	execStepNum := 0
 
 	for sIdx := 0; sIdx < len(steps); sIdx++ {
@@ -1560,10 +1648,10 @@ func (v *BotTabView) renderSingleSubActionRow(
 					Keywords: tgt.label + " " + tgt.group,
 				}
 			}
-			openSearchablePickerDialog(
+			openOrderedSearchablePickerDialog(
 				v.window,
 				"Move Step To...",
-				"Search branch destination (Root, If → Then, If → Else)...",
+				"Search destination (Root, If → Then/Else, Loops & Blocks)...",
 				items,
 				"",
 				func(it botPickerItem) {
@@ -1667,7 +1755,7 @@ func (v *BotTabView) renderSingleSubActionRow(
 
 	var leftLead fyne.CanvasObject = container.NewVBox(container.NewCenter(dragHandle))
 	var expandedChildren fyne.CanvasObject
-	if step.Kind == "if_else" && depth < maxSubActionNestingDepth {
+	if (step.Kind == "if_else" || step.HasBodyBlock()) && depth < maxSubActionNestingDepth {
 		expandKey := v.ifStepExpandKey(actionID, curPath, step, stepIdx)
 		ifExpanded := v.expandedIfSteps != nil && v.expandedIfSteps[expandKey]
 		toggleText := ">"
@@ -1685,66 +1773,103 @@ func (v *BotTabView) renderSingleSubActionRow(
 		leftLead = container.NewVBox(container.NewHBox(container.NewCenter(dragHandle), toggleBtn))
 
 		if ifExpanded {
-			thenPath := append(slices.Clone(curPath), subActionBranchRef{stepIdx: stepIdx, branch: "then"})
-			elsePath := append(slices.Clone(curPath), subActionBranchRef{stepIdx: stepIdx, branch: "else"})
-			thenLabel := branchDisplayLabel(thenPath)
-			elseLabel := branchDisplayLabel(elsePath)
+			if step.Kind == "if_else" {
+				thenPath := append(slices.Clone(curPath), subActionBranchRef{stepIdx: stepIdx, branch: "then"})
+				elsePath := append(slices.Clone(curPath), subActionBranchRef{stepIdx: stepIdx, branch: "else"})
+				thenLabel := branchDisplayLabel(thenPath)
+				elseLabel := branchDisplayLabel(elsePath)
 
-			addThenBtn := widget.NewButtonWithIcon("Step", theme.ContentAddIcon(), func() {
-				v.openSubActionDialogAt(actIdx, thenPath, -1)
-			})
-			pasteThenBtn := widget.NewButtonWithIcon("Paste", theme.ContentPasteIcon(), func() {
-				v.pasteSubActionsAt(actIdx, actionID, thenPath, -1)
-			})
-			pasteThenBtn.Importance = widget.LowImportance
-			addElseBtn := widget.NewButtonWithIcon("Step", theme.ContentAddIcon(), func() {
-				v.openSubActionDialogAt(actIdx, elsePath, -1)
-			})
-			pasteElseBtn := widget.NewButtonWithIcon("Paste", theme.ContentPasteIcon(), func() {
-				v.pasteSubActionsAt(actIdx, actionID, elsePath, -1)
-			})
-			pasteElseBtn.Importance = widget.LowImportance
+				addThenBtn := widget.NewButtonWithIcon("Step", theme.ContentAddIcon(), func() {
+					v.openSubActionDialogAt(actIdx, thenPath, -1)
+				})
+				pasteThenBtn := widget.NewButtonWithIcon("Paste", theme.ContentPasteIcon(), func() {
+					v.pasteSubActionsAt(actIdx, actionID, thenPath, -1)
+				})
+				pasteThenBtn.Importance = widget.LowImportance
+				addElseBtn := widget.NewButtonWithIcon("Step", theme.ContentAddIcon(), func() {
+					v.openSubActionDialogAt(actIdx, elsePath, -1)
+				})
+				pasteElseBtn := widget.NewButtonWithIcon("Paste", theme.ContentPasteIcon(), func() {
+					v.pasteSubActionsAt(actIdx, actionID, elsePath, -1)
+				})
+				pasteElseBtn.Importance = widget.LowImportance
 
-			thenHdr := container.NewHBox(
-				NewBadgePill("Then", badgeEmerald),
-				container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ThenSubActions))), sharedSubtleTextTheme),
-				layout.NewSpacer(),
-				pasteThenBtn,
-				addThenBtn,
-			)
-			branchObjs := []fyne.CanvasObject{thenHdr}
-			if len(step.ThenSubActions) == 0 {
-				thenEmpty := container.NewThemeOverride(widget.NewLabel("  (no Then steps)"), sharedSubtleTextTheme)
-				branchObjs = append(branchObjs, thenEmpty)
-				dragCtrl.registerEmptyBranch(thenPath, thenLabel, thenEmpty)
+				thenHdr := container.NewHBox(
+					NewBadgePill("Then", badgeEmerald),
+					container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ThenSubActions))), sharedSubtleTextTheme),
+					layout.NewSpacer(),
+					pasteThenBtn,
+					addThenBtn,
+				)
+				branchObjs := []fyne.CanvasObject{thenHdr}
+				if len(step.ThenSubActions) == 0 {
+					thenEmpty := container.NewThemeOverride(widget.NewLabel("  (no Then steps)"), sharedSubtleTextTheme)
+					branchObjs = append(branchObjs, thenEmpty)
+					dragCtrl.registerEmptyBranch(thenPath, thenLabel, thenEmpty)
+				} else {
+					dragCtrl.registerHeader(thenPath, thenLabel, thenHdr)
+					branchObjs = append(branchObjs, v.renderSubActionRows(b, actIdx, actionID, act, thenPath, step.ThenSubActions, depth+1, dragCtrl)...)
+				}
+
+				branchSep := canvas.NewRectangle(colorCardHeaderSep)
+				branchSep.SetMinSize(fyne.NewSize(1, 1))
+				elseHdr := container.NewHBox(
+					NewBadgePill("Else", badgeAmber),
+					container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ElseSubActions))), sharedSubtleTextTheme),
+					layout.NewSpacer(),
+					pasteElseBtn,
+					addElseBtn,
+				)
+				branchObjs = append(branchObjs,
+					newPaddingBox(0, 4, 0, 4, branchSep),
+					elseHdr,
+				)
+				if len(step.ElseSubActions) == 0 {
+					elseEmpty := container.NewThemeOverride(widget.NewLabel("  (no Else steps)"), sharedSubtleTextTheme)
+					branchObjs = append(branchObjs, elseEmpty)
+					dragCtrl.registerEmptyBranch(elsePath, elseLabel, elseEmpty)
+				} else {
+					dragCtrl.registerHeader(elsePath, elseLabel, elseHdr)
+					branchObjs = append(branchObjs, v.renderSubActionRows(b, actIdx, actionID, act, elsePath, step.ElseSubActions, depth+1, dragCtrl)...)
+				}
+
+				expandedChildren = newPaddingBox(20, 4, 0, 2, NewSubgroupBox(container.NewVBox(branchObjs...)))
 			} else {
-				dragCtrl.registerHeader(thenPath, thenLabel, thenHdr)
-				branchObjs = append(branchObjs, v.renderSubActionRows(b, actIdx, actionID, act, thenPath, step.ThenSubActions, depth+1, dragCtrl)...)
-			}
+				bodyPath := append(slices.Clone(curPath), subActionBranchRef{stepIdx: stepIdx, branch: "body"})
+				bodyLabel := branchDisplayLabel(bodyPath)
+				_, pillLabel, pillTone, _ := bodyBlockDisplayMeta(step)
 
-			branchSep := canvas.NewRectangle(colorCardHeaderSep)
-			branchSep.SetMinSize(fyne.NewSize(1, 1))
-			elseHdr := container.NewHBox(
-				NewBadgePill("Else", badgeAmber),
-				container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.ElseSubActions))), sharedSubtleTextTheme),
-				layout.NewSpacer(),
-				pasteElseBtn,
-				addElseBtn,
-			)
-			branchObjs = append(branchObjs,
-				newPaddingBox(0, 4, 0, 4, branchSep),
-				elseHdr,
-			)
-			if len(step.ElseSubActions) == 0 {
-				elseEmpty := container.NewThemeOverride(widget.NewLabel("  (no Else steps)"), sharedSubtleTextTheme)
-				branchObjs = append(branchObjs, elseEmpty)
-				dragCtrl.registerEmptyBranch(elsePath, elseLabel, elseEmpty)
-			} else {
-				dragCtrl.registerHeader(elsePath, elseLabel, elseHdr)
-				branchObjs = append(branchObjs, v.renderSubActionRows(b, actIdx, actionID, act, elsePath, step.ElseSubActions, depth+1, dragCtrl)...)
-			}
+				addBodyBtn := widget.NewButtonWithIcon("Step", theme.ContentAddIcon(), func() {
+					v.openSubActionDialogAt(actIdx, bodyPath, -1)
+				})
+				pasteBodyBtn := widget.NewButtonWithIcon("Paste", theme.ContentPasteIcon(), func() {
+					v.pasteSubActionsAt(actIdx, actionID, bodyPath, -1)
+				})
+				pasteBodyBtn.Importance = widget.LowImportance
 
-			expandedChildren = newPaddingBox(20, 4, 0, 2, NewSubgroupBox(container.NewVBox(branchObjs...)))
+				bodyHdr := container.NewHBox(
+					NewBadgePill(pillLabel, pillTone),
+					container.NewThemeOverride(widget.NewLabel(fmt.Sprintf("%d step(s)", len(step.SubActions))), sharedSubtleTextTheme),
+					layout.NewSpacer(),
+					pasteBodyBtn,
+					addBodyBtn,
+				)
+				branchObjs := []fyne.CanvasObject{bodyHdr}
+				if len(step.SubActions) == 0 {
+					emptyMsg := "  (no steps — click + Step or drop steps here)"
+					if strings.EqualFold(step.Kind, "random_group") {
+						emptyMsg = "  (no choices — click + Step or drop steps here)"
+					}
+					bodyEmpty := container.NewThemeOverride(widget.NewLabel(emptyMsg), sharedSubtleTextTheme)
+					branchObjs = append(branchObjs, bodyEmpty)
+					dragCtrl.registerEmptyBranch(bodyPath, bodyLabel, bodyEmpty)
+				} else {
+					dragCtrl.registerHeader(bodyPath, bodyLabel, bodyHdr)
+					branchObjs = append(branchObjs, v.renderSubActionRows(b, actIdx, actionID, act, bodyPath, step.SubActions, depth+1, dragCtrl)...)
+				}
+
+				expandedChildren = newPaddingBox(20, 4, 0, 2, NewSubgroupBox(container.NewVBox(branchObjs...)))
+			}
 		}
 	}
 
@@ -1809,11 +1934,14 @@ func branchDisplayLabel(path []subActionBranchRef) string {
 	}
 	parts := make([]string, 0, len(path))
 	for _, seg := range path {
-		bName := "Then"
-		if strings.EqualFold(strings.TrimSpace(seg.branch), "else") {
-			bName = "Else"
+		switch strings.ToLower(strings.TrimSpace(seg.branch)) {
+		case "else":
+			parts = append(parts, "If #"+strconv.Itoa(seg.stepIdx+1)+" → Else")
+		case "body":
+			parts = append(parts, "Block #"+strconv.Itoa(seg.stepIdx+1)+" → Body")
+		default:
+			parts = append(parts, "If #"+strconv.Itoa(seg.stepIdx+1)+" → Then")
 		}
-		parts = append(parts, "If #"+strconv.Itoa(seg.stepIdx+1)+" → "+bName)
 	}
 	return strings.Join(parts, " > ")
 }

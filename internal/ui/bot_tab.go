@@ -45,9 +45,13 @@ type BotTabView struct {
 	obsStatusLbl    *widget.Label
 	obsBadgeMu      sync.Mutex
 
-	commandsBox          *fyne.Container
-	triggersBox          *fyne.Container
-	commandsPanel        *sectionedPanel
+	commandsBox           *fyne.Container
+	triggersBox           *fyne.Container
+	commandsPanel         *sectionedPanel
+	subTabs               *container.AppTabs
+	commandsVoiceTabItem  *container.TabItem
+	actionsTabItem        *container.TabItem
+	triggersTimersTabItem *container.TabItem
 	actionsSummaryBox           *fyne.Container
 	actionsSearchEntry          *actionSearchEntry
 	actionsSidebarBox           *fyne.Container
@@ -235,15 +239,19 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 	v.obsStatusDot = newStatusDotIcon(resStatusDotSlate)
 	v.obsStatusLbl = widget.NewLabelWithStyle("OBS Disconnected", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
+	v.commandsVoiceTabItem = container.NewTabItemWithIcon("Commands & Voice", theme.MailReplyAllIcon(), container.NewThemeOverride(v.buildCommandsAndVoiceTab(), sharedCompactActionsTheme))
+	v.actionsTabItem = container.NewTabItemWithIcon("Actions & Sub-Actions", theme.MediaPlayIcon(), container.NewThemeOverride(v.buildActionsTab(), sharedCompactActionsTheme))
+	v.triggersTimersTabItem = container.NewTabItemWithIcon("Triggers & Timers", theme.HistoryIcon(), container.NewThemeOverride(v.buildTriggersAndTimersTab(), sharedCompactActionsTheme))
 	v.queuesTabItem = container.NewTabItemWithIcon("Queues & Variables", theme.StorageIcon(), container.NewThemeOverride(v.buildQueuesAndVarsTab(), sharedCompactActionsTheme))
 	subTabs := container.NewAppTabs(
-		container.NewTabItemWithIcon("Commands & Voice", theme.MailReplyAllIcon(), container.NewThemeOverride(v.buildCommandsAndVoiceTab(), sharedCompactActionsTheme)),
-		container.NewTabItemWithIcon("Actions & Sub-Actions", theme.MediaPlayIcon(), container.NewThemeOverride(v.buildActionsTab(), sharedCompactActionsTheme)),
-		container.NewTabItemWithIcon("Triggers & Timers", theme.HistoryIcon(), container.NewThemeOverride(v.buildTriggersAndTimersTab(), sharedCompactActionsTheme)),
+		v.commandsVoiceTabItem,
+		v.actionsTabItem,
+		v.triggersTimersTabItem,
 		v.queuesTabItem,
 		container.NewTabItemWithIcon("OBS Studio", theme.ComputerIcon(), container.NewThemeOverride(v.buildOBSTab(), sharedCompactActionsTheme)),
 		container.NewTabItemWithIcon("Streamer.bot", theme.SettingsIcon(), container.NewThemeOverride(v.buildStreamerBotTab(), sharedCompactActionsTheme)),
 	)
+	v.subTabs = subTabs
 	subTabs.OnSelected = func(item *container.TabItem) {
 		active := item == v.queuesTabItem
 		v.queuesTabActive.Store(active)
@@ -404,12 +412,7 @@ func sortedDisplayIndices[T any](items []T, nameFn func(T) string) []int {
 		indices[i] = i
 	}
 	slices.SortFunc(indices, func(i, j int) int {
-		ni := nameFn(items[i])
-		nj := nameFn(items[j])
-		if c := cmp.Compare(strings.ToLower(ni), strings.ToLower(nj)); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(ni, nj); c != 0 {
+		if c := compareNaturalFold(nameFn(items[i]), nameFn(items[j])); c != 0 {
 			return c
 		}
 		return cmp.Compare(i, j)
@@ -455,12 +458,7 @@ func actionGroupNames(actions []config.BotActionDef) []string {
 	for _, g := range seen {
 		out = append(out, g)
 	}
-	slices.SortFunc(out, func(a, b string) int {
-		if c := cmp.Compare(strings.ToLower(a), strings.ToLower(b)); c != 0 {
-			return c
-		}
-		return cmp.Compare(a, b)
-	})
+	sortStringsNaturalFold(out)
 	return out
 }
 
@@ -489,7 +487,7 @@ func sortedActionIndicesByGroup(actions []config.BotActionDef) []int {
 			}
 			return -1
 		}
-		if c := cmp.Compare(strings.ToLower(gi), strings.ToLower(gj)); c != 0 {
+		if c := compareNaturalFold(gi, gj); c != 0 {
 			return c
 		}
 		ni := strings.TrimSpace(actions[i].Name)
@@ -500,10 +498,7 @@ func sortedActionIndicesByGroup(actions []config.BotActionDef) []int {
 		if nj == "" {
 			nj = "Untitled Action"
 		}
-		if c := cmp.Compare(strings.ToLower(ni), strings.ToLower(nj)); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(ni, nj); c != 0 {
+		if c := compareNaturalFold(ni, nj); c != 0 {
 			return c
 		}
 		return cmp.Compare(i, j)
@@ -578,6 +573,7 @@ func (v *BotTabView) queueDisplayMap(b config.BotAutomationConfig) (labels []str
 		labelToID[lbl] = q.ID
 		idToLabel[q.ID] = lbl
 	}
+	sortStringsNaturalFold(labels)
 	return labels, labelToID, idToLabel
 }
 
@@ -634,6 +630,7 @@ func (v *BotTabView) pluginDisplayMap(savedUUID string) (labels []string, labelT
 			uuidToLabel[p.UUID] = lbl
 		}
 	}
+	sortStringsNaturalFold(labels)
 
 	if clean := strings.TrimSpace(savedUUID); clean != "" {
 		if _, ok := uuidToLabel[clean]; !ok {
@@ -677,6 +674,7 @@ func pluginActionDisplayMap(p *pluginhost.PluginStatus, savedActionID string) (l
 			descByID[ad.GetId()] = strings.TrimSpace(ad.GetDescription())
 		}
 	}
+	sortStringsNaturalFold(labels)
 
 	if clean := strings.TrimSpace(savedActionID); clean != "" {
 		if _, ok := idToLabel[clean]; !ok {
@@ -1155,6 +1153,19 @@ func formatVoiceResponseSummary(voiceID string, speed float32) string {
 }
 
 func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
+	linkIdx := buildBotLinkIndex(b, v)
+	cmdWidthFn := func() float32 {
+		if v.commandsBox != nil && v.commandsBox.Size().Width > 80 {
+			return v.commandsBox.Size().Width - 24
+		}
+		return 640
+	}
+	trigWidthFn := func() float32 {
+		if v.triggersBox != nil && v.triggersBox.Size().Width > 80 {
+			return v.triggersBox.Size().Width - 24
+		}
+		return 640
+	}
 	if v.commandsBox != nil {
 		rows := make([]fyne.CanvasObject, 0, max(1, len(b.Commands)))
 		if len(b.Commands) == 0 {
@@ -1180,7 +1191,6 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			c := cmd
 			mode := botOptionLabel(botCommandMatchModeOptions, c.MatchMode)
 			var details []string
-			details = append(details, "Action: "+v.actionName(b, c.ActionID))
 			if len(c.Aliases) > 0 {
 				details = append(details, "Aliases: "+strings.Join(c.Aliases, ", "))
 			}
@@ -1240,9 +1250,20 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 				leftMeta = append(leftMeta, NewBadgePill("Suppresses TTS", badgeAmber))
 			}
 			top := container.NewHBox(append(leftMeta, layout.NewSpacer(), enabledChk, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
-			subTxt := canvas.NewText(strings.Join(details, " • "), colorSlateMuted)
-			subTxt.TextSize = 13
-			rows = append(rows, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, subTxt))))
+			actLink := linkIdx.actionTargetLink(b, c.ActionID, v)
+			var leadTap func()
+			if actLink.Kind == "missing_action" {
+				leadTap = func() { v.openCommandDialog(idx) }
+			}
+			siblings := linkIdx.siblingLinksFor(c.ActionID, "command", c.ID)
+			pillsRow := buildAssocPillsFlow(v, "", &actLink, leadTap, siblings, botLinkMaxRowSiblingPills, cmdWidthFn, "Shared Action Links")
+			cardBody := []fyne.CanvasObject{top, newPaddingBox(2, 2, 0, 1, pillsRow)}
+			if len(details) > 0 {
+				subTxt := canvas.NewText(strings.Join(details, " • "), colorSlateMuted)
+				subTxt.TextSize = 12.5
+				cardBody = append(cardBody, newPaddingBox(2, 1, 0, 1, subTxt))
+			}
+			rows = append(rows, NewCompactRowCard(container.NewVBox(cardBody...)))
 		}
 		v.commandsBox.Objects = rows
 		v.commandsBox.Refresh()
@@ -1311,11 +1332,7 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			if t.ConsumeTTS {
 				meta = append(meta, "Suppresses TTS")
 			}
-			actionTarget := v.actionName(b, t.ActionID)
 			subText := strings.Join(meta, " • ")
-			if actionTarget != "" {
-				subText += "  •  Action: " + actionTarget
-			}
 
 			enabledChk := widget.NewCheck("Enabled", func(checked bool) {
 				if v.initializing {
@@ -1368,9 +1385,16 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 				left = append(left, NewBadgePill("Suppresses TTS", badgeAmber))
 			}
 			top := container.NewHBox(append(left, layout.NewSpacer(), enabledChk, testBtn, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
+			actLink := linkIdx.actionTargetLink(b, t.ActionID, v)
+			var leadTap func()
+			if actLink.Kind == "missing_action" {
+				leadTap = func() { v.openTriggerDialog(idx) }
+			}
+			siblings := linkIdx.siblingLinksFor(t.ActionID, "trigger", t.ID)
+			pillsRow := buildAssocPillsFlow(v, "", &actLink, leadTap, siblings, botLinkMaxRowSiblingPills, trigWidthFn, "Shared Action Links")
 			sub := widget.NewLabel(subText)
 			sub.Wrapping = fyne.TextWrapWord
-			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, sharedSubtleTextTheme))))
+			rows = append(rows, NewRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, pillsRow), container.NewThemeOverride(sub, sharedSubtleTextTheme))))
 		}
 		v.triggersBox.Objects = rows
 		v.triggersBox.Refresh()
@@ -1515,6 +1539,7 @@ func (v *BotTabView) pluginTriggerOptions() pluginTriggerChoices {
 			}
 		}
 	}
+	sortStringsNaturalFold(res.Options)
 	return res
 }
 
@@ -1692,7 +1717,7 @@ func (v *BotTabView) openSBImportDialog() {
 	dlg.Show()
 }
 
-func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int) fyne.CanvasObject {
+func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int, linkIdx botLinkIndex) fyne.CanvasObject {
 	a := b.Actions[actIdx]
 	qName := a.QueueID
 	if qName == "" {
@@ -1793,6 +1818,25 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 		newPaddingBox(4, 0, 0, 0, delActBtn),
 	)
 	hdr := container.NewHBox(hdrItems...)
+	incomingLinks := linkIdx.incomingByAction[a.ID]
+	outgoingLinks := linkIdx.outgoingByAction[a.ID]
+	var linksStrip fyne.CanvasObject
+	if len(incomingLinks) > 0 || len(outgoingLinks) > 0 {
+		actWidthFn := func() float32 {
+			if v.actionsBox != nil && v.actionsBox.Size().Width > 80 {
+				return v.actionsBox.Size().Width - 28
+			}
+			return 640
+		}
+		var linkRows []fyne.CanvasObject
+		if len(incomingLinks) > 0 {
+			linkRows = append(linkRows, buildAssocPillsFlow(v, "Triggered by:", nil, nil, incomingLinks, botLinkMaxActionCardPills, actWidthFn, "Triggered / Called By"))
+		}
+		if len(outgoingLinks) > 0 {
+			linkRows = append(linkRows, buildAssocPillsFlow(v, "Calls:", nil, nil, outgoingLinks, botLinkMaxActionCardPills, actWidthFn, "Outgoing Action Links"))
+		}
+		linksStrip = newPaddingBox(2, 2, 0, 2, container.NewVBox(linkRows...))
+	}
 	var detailItems []fyne.CanvasObject
 	if len(a.Variables) > 0 {
 		varBadges := make([]string, 0, len(a.Variables))
@@ -1810,6 +1854,9 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	detailItems = append(detailItems, subRows...)
 	detailsBox := newPaddingBox(6, 4, 0, 2, NewSubgroupBox(container.NewVBox(detailItems...)))
 
+	if linksStrip != nil {
+		return NewRowCard(container.NewVBox(hdr, linksStrip, detailsBox))
+	}
 	return NewRowCard(container.NewVBox(hdr, detailsBox))
 }
 
@@ -2051,7 +2098,8 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 	}
 
 	if selectedIdx >= 0 && selectedIdx < len(b.Actions) {
-		v.actionsBox.Objects = []fyne.CanvasObject{v.buildActionRowCard(b, selectedIdx)}
+		linkIdx := buildBotLinkIndex(b, v)
+		v.actionsBox.Objects = []fyne.CanvasObject{v.buildActionRowCard(b, selectedIdx, linkIdx)}
 	} else {
 		emptyLbl := widget.NewLabel("Expand a category on the left and select an action to inspect or edit its sub-action steps.")
 		emptyLbl.Wrapping = fyne.TextWrapWord
@@ -2128,6 +2176,9 @@ func (v *BotTabView) audioOutputDisplayMap(fullCfg config.Config, savedID string
 		labels = append(labels, lbl)
 		labelToID[lbl] = out.ID
 		idToLabel[out.ID] = lbl
+	}
+	if len(labels) > 2 {
+		sortStringsNaturalFold(labels[1:])
 	}
 	cleanSaved := strings.TrimSpace(savedID)
 	if cleanSaved != "" {
@@ -2365,12 +2416,21 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		if itemVar == "" {
 			itemVar = "item"
 		}
-		base := fmt.Sprintf("For Each %%%s%% in %q -> %s", itemVar, strings.TrimSpace(sa.ListSource), v.actionName(b, sa.TargetActionID))
+		var base string
+		if sa.IsInlineLoop() {
+			stepWord := "steps"
+			if len(sa.SubActions) == 1 {
+				stepWord = "step"
+			}
+			base = fmt.Sprintf("For Each %%%s%% in %q (%d %s)", itemVar, strings.TrimSpace(sa.ListSource), len(sa.SubActions), stepWord)
+		} else {
+			base = fmt.Sprintf("For Each %%%s%% in %q -> %s", itemVar, strings.TrimSpace(sa.ListSource), v.actionName(b, sa.TargetActionID))
+		}
 		var extras []string
 		if sa.DelayMs > 0 {
 			extras = append(extras, fmt.Sprintf("%dms delay", sa.DelayMs))
 		}
-		if sa.StopOnBreak {
+		if !sa.IsInlineLoop() && sa.StopOnBreak {
 			extras = append(extras, "stop on break")
 		}
 		if len(extras) > 0 {
@@ -2382,12 +2442,21 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		if cnt == "" {
 			cnt = "0"
 		}
-		base := fmt.Sprintf("Repeat %s time(s) -> %s", cnt, v.actionName(b, sa.TargetActionID))
+		var base string
+		if sa.IsInlineLoop() {
+			stepWord := "steps"
+			if len(sa.SubActions) == 1 {
+				stepWord = "step"
+			}
+			base = fmt.Sprintf("Repeat %s time(s) (%d %s)", cnt, len(sa.SubActions), stepWord)
+		} else {
+			base = fmt.Sprintf("Repeat %s time(s) -> %s", cnt, v.actionName(b, sa.TargetActionID))
+		}
 		var extras []string
 		if sa.DelayMs > 0 {
 			extras = append(extras, fmt.Sprintf("%dms delay", sa.DelayMs))
 		}
-		if sa.StopOnBreak {
+		if !sa.IsInlineLoop() && sa.StopOnBreak {
 			extras = append(extras, "stop on break")
 		}
 		if len(extras) > 0 {
@@ -2579,7 +2648,14 @@ func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.
 		}
 		return prefix
 	case "break":
-		return "Stop Action (Break)"
+		switch sa.BreakMode() {
+		case "loop":
+			return "Break Loop (Exit Enclosing Loop)"
+		case "continue":
+			return "Continue Loop (Next Iteration)"
+		default:
+			return "Stop Action (Break)"
+		}
 	default:
 		return botOptionLabel(botSubActionKindOptions, sa.Kind)
 	}
@@ -2794,8 +2870,8 @@ func (v *BotTabView) openActionDialog(idx int) {
 	})
 
 	testArgKeyEntry := widget.NewSelectEntry([]string{
-		"arg0", "targetUser", "rawInput", "user", "displayName",
-		"platform", "message", "amount", "count", "reward", "item",
+		"amount", "arg0", "count", "displayName", "item",
+		"message", "platform", "rawInput", "reward", "targetUser", "user",
 	})
 	testArgKeyEntry.SetPlaceHolder("token (e.g. arg0)")
 	testArgValEntry := widget.NewEntry()
@@ -2986,6 +3062,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		presetLabelToID[p.Name] = p.ID
 		presetIDToLabel[p.ID] = p.Name
 	}
+	sortStringsNaturalFold(presetLabels)
 	soundPresetSelect := widget.NewSelect(presetLabels, nil)
 	if lbl, ok := presetIDToLabel[strings.ToLower(strings.TrimSpace(cur.SoundPreset))]; ok {
 		soundPresetSelect.SetSelected(lbl)
@@ -3168,6 +3245,12 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	bcUserKeyEntry.SetPlaceHolder("blank = triggering %user%")
 	bcUserKeyEntry.SetText(cur.Key)
 
+	breakModeSelect := widget.NewSelect(botOptionLabels(botBreakModeOptions), nil)
+	breakModeSelect.SetSelected(botOptionLabel(botBreakModeOptions, cur.BreakMode()))
+	breakHintLbl := widget.NewLabel("Stop Action halts the entire action. Break Loop exits only the enclosing Repeat/For Each/While loop. Continue Loop skips to the next iteration.")
+	breakHintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	breakHintLbl.Wrapping = fyne.TextWrapWord
+
 	commentLogSelect := widget.NewSelect([]string{"Comment (trace note only)", "Log Message (write to bot log)"}, nil)
 	if strings.EqualFold(cur.Kind, "comment") && strings.EqualFold(strings.TrimSpace(cur.Operation), "log") {
 		commentLogSelect.SetSelected("Log Message (write to bot log)")
@@ -3314,7 +3397,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		delayEntry.SetText(strconv.Itoa(cur.DelayMs))
 	}
 
-	httpMethodSelect := widget.NewSelect([]string{"GET", "POST", "PUT", "PATCH"}, nil)
+	httpMethodSelect := widget.NewSelect([]string{"GET", "PATCH", "POST", "PUT"}, nil)
 	if cur.Method != "" {
 		httpMethodSelect.SetSelected(cur.Method)
 	} else {
@@ -3599,7 +3682,10 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 					Keywords: strings.TrimSpace(ra.Name + " " + ra.Group + " " + ra.ID),
 				})
 			}
-			sbRemoteSelect := widget.NewSelect(opts, func(sel string) {
+			sbRemoteSelect := widget.NewSelect(func() []string {
+				sortStringsNaturalFold(opts)
+				return opts
+			}(), func(sel string) {
 				if sel != "" {
 					sbTargetEntry.SetText(sel)
 				}
@@ -3806,9 +3892,14 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 					widget.NewFormItem("Comment", textEntry),
 				)
 			}
+		case "break":
+			items = append(items,
+				widget.NewFormItem("Behavior", breakModeSelect),
+				widget.NewFormItem("", breakHintLbl),
+			)
 		}
 		if len(items) == 0 {
-			detailsBox.Objects = []fyne.CanvasObject{widget.NewLabel("No extra parameters required — halts any remaining steps in this action.")}
+			detailsBox.Objects = []fyne.CanvasObject{widget.NewLabel("No extra parameters required.")}
 		} else {
 			detailsBox.Objects = []fyne.CanvasObject{widget.NewForm(items...)}
 		}
@@ -3952,9 +4043,13 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			cur.CommentColor = ""
 		}
 		cur.FilePath = strings.TrimSpace(filePathEntry.Text)
-		if cur.Kind == "bot_control" {
+		switch cur.Kind {
+		case "bot_control":
 			cur.Mode = strings.TrimSpace(bcModeEntry.Text)
-		} else if cur.Kind != "platform_action" && cur.Kind != "obs" && cur.Kind != "overlay_visibility" {
+		case "break":
+			cur.Mode = botOptionKey(botBreakModeOptions, breakModeSelect.Selected)
+		case "platform_action", "obs", "overlay_visibility":
+		default:
 			cur.Mode = ""
 		}
 		if cur.Kind != "overlay_visibility" {
@@ -4072,7 +4167,14 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			if editing && stepIdx >= 0 && stepIdx < len(*sl) {
 				(*sl)[stepIdx] = cur
 			} else {
+				newIdx := len(*sl)
 				*sl = append(*sl, cur)
+				if cur.Kind == "if_else" || cur.HasBodyBlock() {
+					if v.expandedIfSteps == nil {
+						v.expandedIfSteps = make(map[string]bool)
+					}
+					v.expandedIfSteps[v.ifStepExpandKey(b.Actions[actIdx].ID, targetPath, cur, newIdx)] = true
+				}
 			}
 		})
 	}, v.window, 660, 560)
@@ -4182,6 +4284,19 @@ func (v *BotTabView) hideTooltip() {
 
 func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 	v.hideTooltip()
+	linkIdx := buildBotLinkIndex(b, v)
+	timerWidthFn := func() float32 {
+		if v.timersBox != nil && v.timersBox.Size().Width > 80 {
+			return v.timersBox.Size().Width - 24
+		}
+		return 640
+	}
+	voiceWidthFn := func() float32 {
+		if v.voiceCmdsBox != nil && v.voiceCmdsBox.Size().Width > 80 {
+			return v.voiceCmdsBox.Size().Width - 24
+		}
+		return 640
+	}
 	if v.timerMinGapEntry != nil {
 		wantText := strconv.Itoa(b.TimerMinGapSeconds)
 		curTrimmed := strings.TrimSpace(v.timerMinGapEntry.Text)
@@ -4218,9 +4333,6 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				timerMeta = append(timerMeta, "Ignores min gap")
 			}
 			timerSub := strings.Join(timerMeta, " • ")
-			if actName := v.actionName(b, t.ActionID); actName != "" {
-				timerSub += "  •  Action: " + actName
-			}
 
 			chk := widget.NewCheck("Enabled", func(checked bool) {
 				if v.initializing {
@@ -4261,9 +4373,16 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				tLeft = append(tLeft, NewBadgePill("Live Only", badgeEmerald))
 			}
 			top := container.NewHBox(append(tLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
+			actLink := linkIdx.actionTargetLink(b, t.ActionID, v)
+			var leadTap func()
+			if actLink.Kind == "missing_action" {
+				leadTap = func() { v.openTimerDialog(idx) }
+			}
+			siblings := linkIdx.siblingLinksFor(t.ActionID, "timer", t.ID)
+			pillsRow := buildAssocPillsFlow(v, "", &actLink, leadTap, siblings, botLinkMaxRowSiblingPills, timerWidthFn, "Shared Action Links")
 			sub := widget.NewLabel(timerSub)
 			sub.Wrapping = fyne.TextWrapWord
-			rows = append(rows, NewRowCard(container.NewVBox(top, container.NewThemeOverride(sub, sharedSubtleTextTheme))))
+			rows = append(rows, NewRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, pillsRow), container.NewThemeOverride(sub, sharedSubtleTextTheme))))
 		}
 		v.timersBox.Objects = rows
 		v.timersBox.Refresh()
@@ -4395,7 +4514,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 			}
 			top := container.NewHBox(append(topLeft, layout.NewSpacer(), chk, editBtn, container.NewThemeOverride(delBtn, sharedDangerButtonTheme))...)
 
-			metaText := fmt.Sprintf("Action: %s  •  Cooldown: %ds", v.actionName(b, item.ActionID), item.CooldownSec)
+			metaText := fmt.Sprintf("Cooldown: %ds", item.CooldownSec)
 			subTxt := canvas.NewText(metaText, colorSlateMuted)
 			subTxt.TextSize = 13
 			subItems := []fyne.CanvasObject{container.NewCenter(subTxt)}
@@ -4406,7 +4525,18 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 					subItems = append(subItems, NewBadgePill("Requires Wake Phrase", badgeSky))
 				}
 			}
-			rows = append(rows, NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, container.NewHBox(subItems...)))))
+			actLink := linkIdx.actionTargetLink(b, item.ActionID, v)
+			var leadTap func()
+			if actLink.Kind == "missing_action" {
+				leadTap = func() { v.openVoiceCmdDialog(idx) }
+			}
+			siblings := linkIdx.siblingLinksFor(item.ActionID, "voice", item.ID)
+			pillsRow := buildAssocPillsFlow(v, "", &actLink, leadTap, siblings, botLinkMaxRowSiblingPills, voiceWidthFn, "Shared Action Links")
+			rows = append(rows, NewCompactRowCard(container.NewVBox(
+				top,
+				newPaddingBox(2, 2, 0, 1, pillsRow),
+				newPaddingBox(2, 1, 0, 1, container.NewHBox(subItems...)),
+			)))
 		}
 		v.voiceCmdsBox.Objects = rows
 		v.voiceCmdsBox.Refresh()
@@ -5449,6 +5579,7 @@ func populateBotVarKeyChoices(
 		}
 	}
 
+	sortStringsNaturalFold(opts)
 	cleanPref := strings.TrimSpace(preferredKey)
 	if cleanPref != "" {
 		_, inScope := allDeclared[strings.ToLower(cleanPref)]
@@ -6106,13 +6237,17 @@ type botForEachEditor struct {
 	targetMap    map[string]string
 	listHelpVars []TemplateVar
 
+	modeSelect       *widget.Select
 	listSourceEntry  *widget.Entry
 	listSourceSelect *widget.SelectEntry
 	listHintLbl      *widget.Label
 	targetActSelect  *widget.Select
+	targetActRow     *fyne.Container
 	itemVarEntry     *widget.SelectEntry
 	delayEntry       *widget.Entry
 	stopOnBreakChk   *widget.Check
+	stopOnBreakRow   *fyne.Container
+	hintLbl          *widget.Label
 	root             *fyne.Container
 }
 
@@ -6152,6 +6287,7 @@ func newBotForEachEditor(
 		}
 	}
 
+	sortStringsNaturalFold(listTokens)
 	ed.listHintLbl = widget.NewLabel("")
 	ed.listHintLbl.TextStyle = fyne.TextStyle{Italic: true}
 	ed.listHintLbl.Wrapping = fyne.TextWrapWord
@@ -6191,7 +6327,7 @@ func newBotForEachEditor(
 		)
 	})
 
-	ed.itemVarEntry = widget.NewSelectEntry([]string{"item", "arg0", "targetUser"})
+	ed.itemVarEntry = widget.NewSelectEntry([]string{"arg0", "item", "targetUser"})
 	ed.itemVarEntry.SetPlaceHolder("item")
 	itemVar := strings.TrimSpace(cur.ItemVar)
 	if itemVar == "" {
@@ -6206,19 +6342,49 @@ func newBotForEachEditor(
 	ed.stopOnBreakChk = widget.NewCheck("Stop loop if target action stops (Break / Error)", nil)
 	ed.stopOnBreakChk.SetChecked(cur.StopOnBreak)
 
-	hintLbl := widget.NewLabel("Runs the target action once per list item in order. Each iteration sets the chosen argument (e.g. %item% or %arg0%) plus %loopIndex% (0-based) and %loopCount%. Unchecked Break/Error skips only the current item; capped at 250 items.")
-	hintLbl.TextStyle = fyne.TextStyle{Italic: true}
-	hintLbl.Wrapping = fyne.TextWrapWord
+	ed.hintLbl = widget.NewLabel("")
+	ed.hintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	ed.hintLbl.Wrapping = fyne.TextWrapWord
 
-	form := widget.NewForm(
+	initMode := "inline"
+	if strings.TrimSpace(cur.ID) != "" {
+		tmp := cur
+		tmp.Kind = "foreach"
+		if !tmp.IsInlineLoop() {
+			initMode = "action"
+		}
+	}
+
+	ed.targetActRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Target Action", targetActTrigger)))
+	ed.stopOnBreakRow = container.NewVBox(widget.NewForm(widget.NewFormItem("On Break / Error", ed.stopOnBreakChk)))
+
+	syncMode := func(selected string) {
+		modeKey := botOptionKey(botLoopExecModeOptions, selected)
+		if modeKey == "action" {
+			ed.targetActRow.Show()
+			ed.stopOnBreakRow.Show()
+			ed.hintLbl.SetText("Runs the target action once per list item in order. Each iteration sets the chosen argument (e.g. %item% or %arg0%) plus %loopIndex% (0-based) and %loopCount%. Unchecked Break/Error skips only the current item; capped at 250 items.")
+		} else {
+			ed.targetActRow.Hide()
+			ed.stopOnBreakRow.Hide()
+			ed.hintLbl.SetText("Executes nested inline steps once per list item in order (add steps inside the For Each block after saving). Each iteration sets the chosen argument (e.g. %item%) plus %loopIndex% (0-based), %loopIteration% (1-based), and %loopCount%. Use Break Loop or Continue Loop inside; capped at 250 items.")
+		}
+	}
+
+	ed.modeSelect = widget.NewSelect(botOptionLabels(botLoopExecModeOptions), syncMode)
+	ed.modeSelect.SetSelected(botOptionLabel(botLoopExecModeOptions, initMode))
+	syncMode(ed.modeSelect.Selected)
+
+	topForm := widget.NewForm(
+		widget.NewFormItem("Execution Mode", ed.modeSelect),
 		widget.NewFormItem("List Source", listSourceRow),
 		widget.NewFormItem("", ed.listHintLbl),
-		widget.NewFormItem("Target Action", targetActTrigger),
+	)
+	bottomForm := widget.NewForm(
 		widget.NewFormItem("Item Argument", ed.itemVarEntry),
 		widget.NewFormItem("Delay Between Items (ms)", ed.delayEntry),
-		widget.NewFormItem("On Break / Error", ed.stopOnBreakChk),
 	)
-	ed.root = container.NewVBox(form, hintLbl)
+	ed.root = container.NewVBox(topForm, ed.targetActRow, bottomForm, ed.stopOnBreakRow, ed.hintLbl)
 	return ed
 }
 
@@ -6230,8 +6396,19 @@ func (e *botForEachEditor) ApplyTo(dst *config.BotSubActionDef) {
 	if dst == nil {
 		return
 	}
+	modeKey := botOptionKey(botLoopExecModeOptions, e.modeSelect.Selected)
+	if modeKey != "action" {
+		modeKey = "inline"
+	}
+	dst.Mode = modeKey
 	dst.ListSource = strings.TrimSpace(e.listSourceEntry.Text)
-	dst.TargetActionID = e.targetMap[e.targetActSelect.Selected]
+	if modeKey == "action" {
+		dst.TargetActionID = e.targetMap[e.targetActSelect.Selected]
+		dst.StopOnBreak = e.stopOnBreakChk.Checked
+	} else {
+		dst.TargetActionID = ""
+		dst.StopOnBreak = false
+	}
 	itemVar := strings.TrimSpace(e.itemVarEntry.Text)
 	if itemVar == "" {
 		itemVar = "item"
@@ -6239,15 +6416,18 @@ func (e *botForEachEditor) ApplyTo(dst *config.BotSubActionDef) {
 	dst.ItemVar = itemVar
 	delayMs, _ := strconv.Atoi(strings.TrimSpace(e.delayEntry.Text))
 	dst.DelayMs = max(0, delayMs)
-	dst.StopOnBreak = e.stopOnBreakChk.Checked
 }
 
 type botRepeatEditor struct {
 	targetMap       map[string]string
+	modeSelect      *widget.Select
 	countEntry      *widget.Entry
 	targetActSelect *widget.Select
+	targetActRow    *fyne.Container
 	delayEntry      *widget.Entry
 	stopOnBreakChk  *widget.Check
+	stopOnBreakRow  *fyne.Container
+	hintLbl         *widget.Label
 	root            *fyne.Container
 }
 
@@ -6297,17 +6477,47 @@ func newBotRepeatEditor(
 	ed.stopOnBreakChk = widget.NewCheck("Stop loop if target action stops (Break / Error)", nil)
 	ed.stopOnBreakChk.SetChecked(cur.StopOnBreak)
 
-	hintLbl := widget.NewLabel("Runs the target action N times in order (literal number or %variable%). Each iteration sets %loopIndex% (0-based), %loopIteration% (1-based), and %loopCount%. Unchecked Break/Error skips only the current iteration; capped at 250 runs.")
-	hintLbl.TextStyle = fyne.TextStyle{Italic: true}
-	hintLbl.Wrapping = fyne.TextWrapWord
+	ed.hintLbl = widget.NewLabel("")
+	ed.hintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	ed.hintLbl.Wrapping = fyne.TextWrapWord
 
-	form := widget.NewForm(
+	initMode := "inline"
+	if strings.TrimSpace(cur.ID) != "" {
+		tmp := cur
+		tmp.Kind = "repeat"
+		if !tmp.IsInlineLoop() {
+			initMode = "action"
+		}
+	}
+
+	ed.targetActRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Target Action", targetActTrigger)))
+	ed.stopOnBreakRow = container.NewVBox(widget.NewForm(widget.NewFormItem("On Break / Error", ed.stopOnBreakChk)))
+
+	syncMode := func(selected string) {
+		modeKey := botOptionKey(botLoopExecModeOptions, selected)
+		if modeKey == "action" {
+			ed.targetActRow.Show()
+			ed.stopOnBreakRow.Show()
+			ed.hintLbl.SetText("Runs the target action N times in order (literal number or %variable%). Each iteration sets %loopIndex% (0-based), %loopIteration% (1-based), and %loopCount%. Unchecked Break/Error skips only the current iteration; capped at 250 runs.")
+		} else {
+			ed.targetActRow.Hide()
+			ed.stopOnBreakRow.Hide()
+			ed.hintLbl.SetText("Executes nested inline steps N times in order (add steps inside the Repeat block after saving). Each iteration sets %loopIndex% (0-based), %loopIteration% (1-based), and %loopCount%. Use Break Loop or Continue Loop inside; capped at 250 runs.")
+		}
+	}
+
+	ed.modeSelect = widget.NewSelect(botOptionLabels(botLoopExecModeOptions), syncMode)
+	ed.modeSelect.SetSelected(botOptionLabel(botLoopExecModeOptions, initMode))
+	syncMode(ed.modeSelect.Selected)
+
+	topForm := widget.NewForm(
+		widget.NewFormItem("Execution Mode", ed.modeSelect),
 		widget.NewFormItem("Repeat Count", countRow),
-		widget.NewFormItem("Target Action", targetActTrigger),
-		widget.NewFormItem("Delay Between Runs (ms)", ed.delayEntry),
-		widget.NewFormItem("On Break / Error", ed.stopOnBreakChk),
 	)
-	ed.root = container.NewVBox(form, hintLbl)
+	delayForm := widget.NewForm(
+		widget.NewFormItem("Delay Between Runs (ms)", ed.delayEntry),
+	)
+	ed.root = container.NewVBox(topForm, ed.targetActRow, delayForm, ed.stopOnBreakRow, ed.hintLbl)
 	return ed
 }
 
@@ -6319,11 +6529,21 @@ func (e *botRepeatEditor) ApplyTo(dst *config.BotSubActionDef) {
 	if dst == nil {
 		return
 	}
+	modeKey := botOptionKey(botLoopExecModeOptions, e.modeSelect.Selected)
+	if modeKey != "action" {
+		modeKey = "inline"
+	}
+	dst.Mode = modeKey
 	dst.RepeatCount = strings.TrimSpace(e.countEntry.Text)
-	dst.TargetActionID = e.targetMap[e.targetActSelect.Selected]
+	if modeKey == "action" {
+		dst.TargetActionID = e.targetMap[e.targetActSelect.Selected]
+		dst.StopOnBreak = e.stopOnBreakChk.Checked
+	} else {
+		dst.TargetActionID = ""
+		dst.StopOnBreak = false
+	}
 	delayMs, _ := strconv.Atoi(strings.TrimSpace(e.delayEntry.Text))
 	dst.DelayMs = max(0, delayMs)
-	dst.StopOnBreak = e.stopOnBreakChk.Checked
 }
 
 func (v *BotTabView) confirmDestructiveAction(title, message, confirmLabel string, onConfirm func()) {

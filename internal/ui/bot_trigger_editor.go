@@ -458,6 +458,7 @@ func (e *botTriggerEditor) syncEventOptions(preferredKey string) {
 		}
 	}
 
+	sortStringsNaturalFold(opts)
 	e.mu.Lock()
 	e.eventLabelToKey = l2k
 	e.eventKeyToLabel = k2l
@@ -545,13 +546,15 @@ func (e *botTriggerEditor) syncSectionVisibility(forceRefresh bool) {
 }
 
 func (e *botTriggerEditor) setRewardSuggestions(opts []string, displayToVal map[string]string, hint string) {
+	sortedOpts := slices.Clone(opts)
+	sortStringsNaturalFold(sortedOpts)
 	e.mu.Lock()
-	e.rewardOptions = append([]string(nil), opts...)
+	e.rewardOptions = sortedOpts
 	e.rewardDisplayToValue = displayToVal
 	e.mu.Unlock()
 	prevSync := e.syncing
 	e.syncing = true
-	e.rewardEntry.SetOptions(filterSelectOptions(opts, e.rewardEntry.Text))
+	e.rewardEntry.SetOptions(filterSelectOptions(sortedOpts, e.rewardEntry.Text))
 	e.syncing = prevSync
 	e.rewardHintLbl.SetText(hint)
 }
@@ -749,8 +752,10 @@ func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
 	applySnap := func() {
 		snap := client.DiscoverySnapshot()
 		if isScene {
-			e.setOBSInputOptions(snap.Scenes)
-			e.obsInputHintLbl.SetText(fmt.Sprintf("Loaded %d OBS scene(s). Leave blank to match any scene change.", len(snap.Scenes)))
+			scenes := slices.Clone(snap.Scenes)
+			sortStringsNaturalFold(scenes)
+			e.setOBSInputOptions(scenes)
+			e.obsInputHintLbl.SetText(fmt.Sprintf("Loaded %d OBS scene(s). Leave blank to match any scene change.", len(scenes)))
 		} else {
 			opts := sortedOBSInputNames(snap.Inputs, true)
 			e.setOBSInputOptions(opts)

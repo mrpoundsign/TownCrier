@@ -185,6 +185,7 @@ func (e *botPluginParamsEditor) buildSchemaItem(sf *pluginv1.SettingField) (*wid
 			labelToVal[lbl] = val
 			valToLabel[val] = lbl
 		}
+		sortStringsNaturalFold(optLabels)
 		if curVal != "" {
 			if _, ok := valToLabel[curVal]; !ok {
 				customLbl := "Custom: " + curVal

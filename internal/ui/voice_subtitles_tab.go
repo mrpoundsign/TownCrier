@@ -1745,6 +1745,7 @@ func sortedOBSInputNames(inputs []obs.InputInfo, audioFirst bool) []string {
 		for _, in := range inputs {
 			out = append(out, in.Name)
 		}
+		sortStringsNaturalFold(out)
 		return out
 	}
 	var audio, other []string
@@ -1755,6 +1756,8 @@ func sortedOBSInputNames(inputs []obs.InputInfo, audioFirst bool) []string {
 			other = append(other, in.Name)
 		}
 	}
+	sortStringsNaturalFold(audio)
+	sortStringsNaturalFold(other)
 	return append(audio, other...)
 }
 
