@@ -31,7 +31,7 @@ jobs:
       artifact_name: sherpa-directml-win-x64
     steps:
       - name: Checkout sherpa-onnx v1.13.8
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: k2-fsa/sherpa-onnx
           ref: v1.13.8
@@ -124,7 +124,7 @@ jobs:
           Get-ChildItem $stage
 
       - name: Upload DirectML Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sherpa-directml-win-x64
           path: |
