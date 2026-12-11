@@ -50,6 +50,15 @@ func TestSearchablePickerSortingAndOrderedMode(t *testing.T) {
 
 	ordered := filterBotPickerItemsPreserveOrder(items, botPickerAllCategories, "")
 	require.Equal(t, []string{"Zebra", "Item 10", "Item 2"}, []string{ordered[0].Label, ordered[1].Label, ordered[2].Label})
+
+	// Pinned sentinels stay before ordinary matches regardless of alphabetical order.
+	withPinned := []botPickerItem{
+		{Key: "act-a", Label: "Alpha", Group: "Actions"},
+		{Key: deckVisualCurrentActionLabel, Label: deckVisualCurrentActionLabel, Group: "General", Pinned: true},
+		{Key: "act-z", Label: "Zebra", Group: "Actions"},
+	}
+	pinnedSorted := filterBotPickerItems(withPinned, botPickerAllCategories, "")
+	require.Equal(t, []string{deckVisualCurrentActionLabel, "Alpha", "Zebra"}, []string{pinnedSorted[0].Label, pinnedSorted[1].Label, pinnedSorted[2].Label})
 }
 
 func TestDynamicBotPulldownsAreSorted(t *testing.T) {

@@ -187,9 +187,10 @@ func newBotDeckVisualEditor(win fyne.Window, cur config.BotSubActionDef, targetA
 	targetPickerRow := newSearchableSelectTrigger(targetSelect, "Select target action...", func() {
 		items := make([]botPickerItem, 0, len(targetActLabels)+1)
 		items = append(items, botPickerItem{
-			Key:   deckVisualCurrentActionLabel,
-			Label: deckVisualCurrentActionLabel,
-			Group: "General",
+			Key:    deckVisualCurrentActionLabel,
+			Label:  deckVisualCurrentActionLabel,
+			Group:  "General",
+			Pinned: true,
 		})
 		items = append(items, botActionLabelsToPickerItems(targetActLabels, targetMap)...)
 		selectedKey := strings.TrimSpace(localTargetMap[targetSelect.Selected])

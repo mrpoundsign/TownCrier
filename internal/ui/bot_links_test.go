@@ -194,3 +194,90 @@ func TestBotLinkOverflowCapping(t *testing.T) {
 	require.NotNil(t, win.Canvas().Overlays().Top())
 	win.Canvas().Overlays().Remove(win.Canvas().Overlays().Top())
 }
+
+func TestBotLinkCodeRabbitEdgeCases(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	win := fyneApp.NewWindow("Bot Link Edge Cases")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-overlay",
+			Name:    "Overlay & Regex Target",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "ov-1", Kind: "overlay_visibility", Target: "tts", Mode: "toggle", Enabled: true},
+				// Action-mode repeat with stale inline body referencing act-stale should NOT index act-stale.
+				{
+					ID:             "rep-act",
+					Kind:           "repeat",
+					Mode:           "action",
+					RepeatCount:    "2",
+					TargetActionID: "act-dup-1",
+					SubActions: []config.BotSubActionDef{
+						{ID: "stale-call", Kind: "run_action", TargetActionID: "act-stale", Enabled: true},
+					},
+				},
+				{ID: "bc-act", Kind: "bot_control", Operation: "set_action_enabled", Target: "Shared Name", Enabled: true},
+				{ID: "bc-cmd", Kind: "bot_control", Operation: "set_command_enabled", Target: "Shared Cmd", Enabled: true},
+			},
+		},
+		{ID: "act-dup-1", Name: "Shared Name", Enabled: true},
+		{ID: "act-dup-2", Name: "Shared Name", Enabled: true},
+		{ID: "act-stale", Name: "Stale Target", Enabled: true},
+	}
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{ID: "cmd-a", Name: "Shared Cmd", Trigger: "!shared1", Enabled: true, ActionID: "act-dup-1"},
+		{ID: "cmd-b", Name: "Shared Cmd", Trigger: "!shared2", Enabled: true, ActionID: "act-dup-2"},
+	}
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		// Name-based ActionID rather than raw ID.
+		{ID: "trig-by-name", Name: "Named Trigger", Source: "platform_event", EventKind: "follow", Enabled: true, ActionID: "Overlay & Regex Target"},
+	}
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-regex", Name: "Regex Voice", Phrase: "(hi, hello) there", MatchMode: "regex", Enabled: true, ActionID: "Overlay & Regex Target"},
+	}
+
+	view := NewBotTabView(win, nil, nil)
+	idx := buildBotLinkIndex(cfg.Bot, view)
+
+	// 1. Overlay step summary uses ASCII punctuation in tooltip (no '•').
+	actTooltip := formatActionLinkTooltip(cfg.Bot.Actions[0], cfg.Bot, view, "Action")
+	require.NotContains(t, actTooltip, "•")
+	require.NotContains(t, actTooltip, "→")
+	require.Contains(t, actTooltip, "Unified Overlay: Toggle -")
+
+	// 2. Regex voice command tooltip does not expand "(hi, hello)" as 2 variants.
+	vcTooltip := formatVoiceLinkTooltip(cfg.Bot.VoiceCommands[0], cfg.Bot, view)
+	require.NotContains(t, vcTooltip, "variants")
+	require.Contains(t, vcTooltip, "Regular Expression (Regex)")
+
+	// 3. Name-based ActionID resolves to canonical act-overlay for target, incoming, and sibling links.
+	trigLink := idx.actionTargetLink(cfg.Bot, "Overlay & Regex Target", view)
+	require.Equal(t, "action", trigLink.Kind)
+	require.Equal(t, "act-overlay", trigLink.ID)
+	require.Len(t, idx.incomingByAction["act-overlay"], 2)
+	sibs := idx.siblingLinksFor("Overlay & Regex Target", "trigger", "trig-by-name")
+	require.Len(t, sibs, 1)
+	require.Equal(t, "vc-regex", sibs[0].ID)
+
+	// 4. Stale SubActions on action-mode repeat are ignored.
+	require.Empty(t, idx.incomingByAction["act-stale"])
+	for _, out := range idx.outgoingByAction["act-overlay"] {
+		require.NotEqual(t, "act-stale", out.ID)
+	}
+
+	// 5. Bot Control targeting a shared name links ALL matching actions and commands.
+	require.Len(t, idx.incomingByAction["act-dup-1"], 2) // cmd-a + caller_action(act-overlay)
+	require.Len(t, idx.incomingByAction["act-dup-2"], 2) // cmd-b + caller_action(act-overlay)
+	var cmdOutCount int
+	for _, out := range idx.outgoingByAction["act-overlay"] {
+		if out.Kind == "command" {
+			cmdOutCount++
+		}
+	}
+	require.Equal(t, 2, cmdOutCount)
+}

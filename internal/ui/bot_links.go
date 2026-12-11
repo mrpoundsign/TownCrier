@@ -33,15 +33,28 @@ type botAssocLink struct {
 
 type botLinkIndex struct {
 	actionsByID      map[string]config.BotActionDef
+	actionsByName    map[string]config.BotActionDef
 	incomingByAction map[string][]botAssocLink
 	outgoingByAction map[string][]botAssocLink
 	siblingsByAction map[string][]botAssocLink
 }
 
+var asciiTooltipReplacer = strings.NewReplacer(
+	"\r\n", " ",
+	"\n", " ",
+	"\r", " ",
+	"•", "-",
+	"—", "-",
+	"–", "-",
+	"→", "->",
+	"←", "<-",
+	"…", "...",
+	"≤", "<=",
+	"≥", ">=",
+)
+
 func sanitizeSingleLineASCII(s string, maxRunes int) string {
-	clean := strings.ReplaceAll(s, "\r\n", " ")
-	clean = strings.ReplaceAll(clean, "\n", " ")
-	clean = strings.ReplaceAll(clean, "\r", " ")
+	clean := asciiTooltipReplacer.Replace(s)
 	clean = strings.Join(strings.Fields(clean), " ")
 	if maxRunes <= 0 {
 		return clean
@@ -194,9 +207,10 @@ func formatVoiceLinkTooltip(vc config.BotVoiceCommandDef, b config.BotAutomation
 	if !vc.Enabled {
 		parts = append(parts, "Disabled")
 	}
-	expanded := phrase.Expand(vc.Phrase)
 	modeLbl := botOptionLabel(botVoiceMatchModeOptions, vc.MatchMode)
-	if len(expanded) > 1 {
+	if strings.EqualFold(strings.TrimSpace(vc.MatchMode), "regex") {
+		parts = append(parts, fmt.Sprintf("Phrase: %q (%s)", vc.Phrase, modeLbl))
+	} else if expanded := phrase.Expand(vc.Phrase); len(expanded) > 1 {
 		parts = append(parts, fmt.Sprintf("Phrase: %q (%d variants, %s)", vc.Phrase, len(expanded), modeLbl))
 	} else {
 		parts = append(parts, fmt.Sprintf("Phrase: %q (%s)", vc.Phrase, modeLbl))
@@ -256,85 +270,87 @@ func formatActionLinkTooltip(a config.BotActionDef, b config.BotAutomationConfig
 	return sanitizeSingleLineASCII(strings.Join(parts, " | "), botLinkMaxTooltipRunes)
 }
 
+func (idx botLinkIndex) resolveAction(target string) (config.BotActionDef, bool) {
+	clean := strings.TrimSpace(target)
+	if clean == "" {
+		return config.BotActionDef{}, false
+	}
+	if a, ok := idx.actionsByID[clean]; ok {
+		return a, true
+	}
+	a, ok := idx.actionsByName[strings.ToLower(clean)]
+	return a, ok
+}
+
+func (idx botLinkIndex) canonicalActionID(target string) string {
+	if a, ok := idx.resolveAction(target); ok {
+		return a.ID
+	}
+	return strings.TrimSpace(target)
+}
+
 func buildBotLinkIndex(b config.BotAutomationConfig, v *BotTabView) botLinkIndex {
 	idx := botLinkIndex{
 		actionsByID:      make(map[string]config.BotActionDef, len(b.Actions)),
+		actionsByName:    make(map[string]config.BotActionDef, len(b.Actions)),
 		incomingByAction: make(map[string][]botAssocLink, len(b.Actions)),
 		outgoingByAction: make(map[string][]botAssocLink, len(b.Actions)),
 		siblingsByAction: make(map[string][]botAssocLink, len(b.Actions)),
 	}
-	actionsByName := make(map[string]config.BotActionDef, len(b.Actions))
 	for _, a := range b.Actions {
 		if a.ID != "" {
 			idx.actionsByID[a.ID] = a
 		}
 		if name := strings.ToLower(strings.TrimSpace(a.Name)); name != "" {
-			if _, dup := actionsByName[name]; !dup {
-				actionsByName[name] = a
+			if _, dup := idx.actionsByName[name]; !dup {
+				idx.actionsByName[name] = a
 			}
 		}
 	}
-	resolveAction := func(target string) (config.BotActionDef, bool) {
+	resolveAction := idx.resolveAction
+	resolveAllActions := func(target string) []config.BotActionDef {
 		clean := strings.TrimSpace(target)
 		if clean == "" {
-			return config.BotActionDef{}, false
+			return nil
 		}
-		if a, ok := idx.actionsByID[clean]; ok {
-			return a, true
+		var out []config.BotActionDef
+		for _, a := range b.Actions {
+			if a.ID == clean || strings.EqualFold(strings.TrimSpace(a.Name), clean) {
+				out = append(out, a)
+			}
 		}
-		a, ok := actionsByName[strings.ToLower(clean)]
-		return a, ok
+		return out
 	}
-
-	cmdsByID := make(map[string]config.BotCommandDef, len(b.Commands))
-	cmdsByKey := make(map[string]config.BotCommandDef, len(b.Commands)*2)
-	for _, c := range b.Commands {
-		if c.ID != "" {
-			cmdsByID[c.ID] = c
-		}
-		if name := strings.ToLower(strings.TrimSpace(c.Name)); name != "" {
-			cmdsByKey[name] = c
-		}
-		if trig := strings.ToLower(strings.TrimSpace(c.Trigger)); trig != "" {
-			cmdsByKey[trig] = c
-		}
-	}
-	resolveCmd := func(target string) (config.BotCommandDef, bool) {
+	resolveAllCmds := func(target string) []config.BotCommandDef {
 		clean := strings.TrimSpace(target)
 		if clean == "" {
-			return config.BotCommandDef{}, false
+			return nil
 		}
-		if c, ok := cmdsByID[clean]; ok {
-			return c, true
+		var out []config.BotCommandDef
+		for _, c := range b.Commands {
+			if c.ID == clean || strings.EqualFold(strings.TrimSpace(c.Name), clean) || strings.EqualFold(strings.TrimSpace(c.Trigger), clean) {
+				out = append(out, c)
+			}
 		}
-		c, ok := cmdsByKey[strings.ToLower(clean)]
-		return c, ok
+		return out
 	}
-
-	timersByID := make(map[string]config.BotTimerDef, len(b.Timers))
-	timersByName := make(map[string]config.BotTimerDef, len(b.Timers))
-	for _, tm := range b.Timers {
-		if tm.ID != "" {
-			timersByID[tm.ID] = tm
-		}
-		if name := strings.ToLower(strings.TrimSpace(tm.Name)); name != "" {
-			timersByName[name] = tm
-		}
-	}
-	resolveTimer := func(target string) (config.BotTimerDef, bool) {
+	resolveAllTimers := func(target string) []config.BotTimerDef {
 		clean := strings.TrimSpace(target)
 		if clean == "" {
-			return config.BotTimerDef{}, false
+			return nil
 		}
-		if tm, ok := timersByID[clean]; ok {
-			return tm, true
+		var out []config.BotTimerDef
+		for _, tm := range b.Timers {
+			if tm.ID == clean || strings.EqualFold(strings.TrimSpace(tm.Name), clean) {
+				out = append(out, tm)
+			}
 		}
-		tm, ok := timersByName[strings.ToLower(clean)]
-		return tm, ok
+		return out
 	}
 
 	for _, c := range b.Commands {
-		if strings.TrimSpace(c.ActionID) == "" {
+		actID := idx.canonicalActionID(c.ActionID)
+		if actID == "" {
 			continue
 		}
 		lbl := strings.TrimSpace(c.Trigger)
@@ -348,12 +364,13 @@ func buildBotLinkIndex(b config.BotAutomationConfig, v *BotTabView) botLinkIndex
 			Tooltip: formatCommandLinkTooltip(c, b, v),
 			Enabled: c.Enabled,
 		}
-		idx.incomingByAction[c.ActionID] = append(idx.incomingByAction[c.ActionID], link)
-		idx.siblingsByAction[c.ActionID] = append(idx.siblingsByAction[c.ActionID], link)
+		idx.incomingByAction[actID] = append(idx.incomingByAction[actID], link)
+		idx.siblingsByAction[actID] = append(idx.siblingsByAction[actID], link)
 	}
 
 	for _, t := range b.Triggers {
-		if strings.TrimSpace(t.ActionID) == "" {
+		actID := idx.canonicalActionID(t.ActionID)
+		if actID == "" {
 			continue
 		}
 		name := strings.TrimSpace(t.Name)
@@ -367,12 +384,13 @@ func buildBotLinkIndex(b config.BotAutomationConfig, v *BotTabView) botLinkIndex
 			Tooltip: formatTriggerLinkTooltip(t, b, v),
 			Enabled: t.Enabled,
 		}
-		idx.incomingByAction[t.ActionID] = append(idx.incomingByAction[t.ActionID], link)
-		idx.siblingsByAction[t.ActionID] = append(idx.siblingsByAction[t.ActionID], link)
+		idx.incomingByAction[actID] = append(idx.incomingByAction[actID], link)
+		idx.siblingsByAction[actID] = append(idx.siblingsByAction[actID], link)
 	}
 
 	for _, tm := range b.Timers {
-		if strings.TrimSpace(tm.ActionID) == "" {
+		actID := idx.canonicalActionID(tm.ActionID)
+		if actID == "" {
 			continue
 		}
 		link := botAssocLink{
@@ -382,12 +400,13 @@ func buildBotLinkIndex(b config.BotAutomationConfig, v *BotTabView) botLinkIndex
 			Tooltip: formatTimerLinkTooltip(tm, b, v),
 			Enabled: tm.Enabled,
 		}
-		idx.incomingByAction[tm.ActionID] = append(idx.incomingByAction[tm.ActionID], link)
-		idx.siblingsByAction[tm.ActionID] = append(idx.siblingsByAction[tm.ActionID], link)
+		idx.incomingByAction[actID] = append(idx.incomingByAction[actID], link)
+		idx.siblingsByAction[actID] = append(idx.siblingsByAction[actID], link)
 	}
 
 	for _, vc := range b.VoiceCommands {
-		if strings.TrimSpace(vc.ActionID) == "" {
+		actID := idx.canonicalActionID(vc.ActionID)
+		if actID == "" {
 			continue
 		}
 		name := strings.TrimSpace(vc.Name)
@@ -401,8 +420,8 @@ func buildBotLinkIndex(b config.BotAutomationConfig, v *BotTabView) botLinkIndex
 			Tooltip: formatVoiceLinkTooltip(vc, b, v),
 			Enabled: vc.Enabled,
 		}
-		idx.incomingByAction[vc.ActionID] = append(idx.incomingByAction[vc.ActionID], link)
-		idx.siblingsByAction[vc.ActionID] = append(idx.siblingsByAction[vc.ActionID], link)
+		idx.incomingByAction[actID] = append(idx.incomingByAction[actID], link)
+		idx.siblingsByAction[actID] = append(idx.siblingsByAction[actID], link)
 	}
 
 	for _, a := range b.Actions {
@@ -484,7 +503,7 @@ func buildBotLinkIndex(b config.BotAutomationConfig, v *BotTabView) botLinkIndex
 					tgt := strings.TrimSpace(s.Target)
 					switch strings.ToLower(strings.TrimSpace(s.Operation)) {
 					case "set_action_enabled":
-						if target, ok := resolveAction(tgt); ok {
+						for _, target := range resolveAllActions(tgt) {
 							addOut(botAssocLink{
 								Kind:    "callee_action",
 								ID:      target.ID,
@@ -503,7 +522,7 @@ func buildBotLinkIndex(b config.BotAutomationConfig, v *BotTabView) botLinkIndex
 							}
 						}
 					case "set_command_enabled":
-						if c, ok := resolveCmd(tgt); ok {
+						for _, c := range resolveAllCmds(tgt) {
 							lbl := strings.TrimSpace(c.Trigger)
 							if lbl == "" {
 								lbl = strings.TrimSpace(c.Name)
@@ -517,7 +536,7 @@ func buildBotLinkIndex(b config.BotAutomationConfig, v *BotTabView) botLinkIndex
 							})
 						}
 					case "set_timer_enabled":
-						if tm, ok := resolveTimer(tgt); ok {
+						for _, tm := range resolveAllTimers(tgt) {
 							addOut(botAssocLink{
 								Kind:    "timer",
 								ID:      tm.ID,
@@ -534,7 +553,7 @@ func buildBotLinkIndex(b config.BotAutomationConfig, v *BotTabView) botLinkIndex
 				if len(s.ElseSubActions) > 0 {
 					walk(s.ElseSubActions)
 				}
-				if len(s.SubActions) > 0 {
+				if s.HasBodyBlock() && len(s.SubActions) > 0 {
 					walk(s.SubActions)
 				}
 			}
@@ -568,7 +587,7 @@ func (idx botLinkIndex) actionTargetLink(b config.BotAutomationConfig, actionID 
 			Tooltip: "No action assigned | Click Edit to choose an action",
 		}
 	}
-	if a, ok := idx.actionsByID[clean]; ok {
+	if a, ok := idx.resolveAction(clean); ok {
 		return botAssocLink{
 			Kind:    "action",
 			ID:      a.ID,
@@ -586,7 +605,8 @@ func (idx botLinkIndex) actionTargetLink(b config.BotAutomationConfig, actionID 
 }
 
 func (idx botLinkIndex) siblingLinksFor(actionID, selfKind, selfID string) []botAssocLink {
-	all := idx.siblingsByAction[actionID]
+	canonID := idx.canonicalActionID(actionID)
+	all := idx.siblingsByAction[canonID]
 	if len(all) == 0 {
 		return nil
 	}

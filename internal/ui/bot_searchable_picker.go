@@ -23,6 +23,7 @@ type botPickerItem struct {
 	Group    string
 	Detail   string
 	Keywords string
+	Pinned   bool
 }
 
 // fitBotDialogSize clamps desired modal dimensions inside the host window
@@ -125,6 +126,12 @@ func filterBotPickerItems(items []botPickerItem, category, query string) []botPi
 		out = append(out, it)
 	}
 	slices.SortFunc(out, func(a, b botPickerItem) int {
+		if a.Pinned != b.Pinned {
+			if a.Pinned {
+				return -1
+			}
+			return 1
+		}
 		if c := compareNaturalFold(a.Label, b.Label); c != 0 {
 			return c
 		}
