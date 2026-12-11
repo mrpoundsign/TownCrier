@@ -4,11 +4,12 @@ Follow-on hardware, schema, and quality improvements identified during the `qwen
 
 ---
 
-## 1. 12 GB GPU Upgrade Benchmarking (`RTX 3080 Ti`)
-- Once a 12 GB card (`~7.8–8.0 GiB` free alongside Kokoro CUDA + Whisper Vulkan) is installed, benchmark:
-  - **`qwen3.5:9b`** (expected `100%` VRAM alongside Kokoro CUDA) vs. `qwen3:8b` on both the 74-case hard suite and 40-case holdout—checking whether `qwen3.5:9b` closes `qwen3.5:4b`'s Latin/code-switching gap (`12/17`) while keeping `6/6` katakana semantic accuracy.
-  - **`ministral-3:8b`** for European/Latin slang (`Tagalog`, `French`, `Indonesian`, `Spanish`).
-  - **Kokoro CPU INT8 + `gemma4:12b` / `gemma3:12b`** (`~603–877 ms` TTS TTFA trade-off vs. 12B translation fidelity).
+## 1. 12 GB GPU Upgrade Benchmarking (`RTX 3080 Ti`) — *Initial 5-Model Shootout Done; Follow-Ups*
+- **Completed ([`gpu-and-model-benchmarks.md`](gpu-and-model-benchmarks.md#32-rtx-3080-ti-12-gb-five-model-shootout-114-case-s3_08-suite)):** Benchmarked `gemma4:12b` (`146.5`, `788.8 ms` med, `410 MiB` free), `qwen3:8b` (`145.0`, `128.8 ms` med, `4,648 MiB` free), `gemma3:12b` (`144.5`, `77.5%` VRAM spill, `1,407.6 ms` med), `ministral-3:8b` (`143.5`, `148.6 ms` med, `1,808 MiB` free), and `qwen3.5:9b` (`140.0`, `292.3 ms` med, `1,566 MiB` free).
+- **Next multimodal / creative candidates to test on 12 GB:**
+  - **`gemma4:e4b`** (`6.13 GiB` manifest): Gemma 4 multimodal (Vision + Tools + Thinking) in a smaller footprint that should keep `~3+ GiB` VRAM free alongside `Kokoro-82M:cuda` + `Whisper` while retaining Gemma 4's strong idiom prose.
+  - **Prompt-tuned `ministral-3:8b`** (`148.6 ms` med, `1,808 MiB` free): Fastest tested Vision + Tools model; test adding explicit anti-Markdown / anti-refusal rules so it supports both fast live chat translation and screen/screenshot reactions cleanly.
+  - **Chat-triggered summaries, bot banter & tool calling:** Leverage existing `Tools` support on `qwen3:8b` (or Vision + Tools on `ministral-3:8b` / `gemma4:e4b`) for stream recaps, Q&A, and OBS/bot actions without dropping translation quality.
 
 ## 2. Per-Language Few-Shot Maps in `OllamaPromptConfig` (`few_shot_by_lang`)
 - Currently [`OllamaPromptConfig`](../../../pkg/translate/ollama.go) exposes a single `few_shot` array, which caused `es` targets (`ES03`, `ES04`) to drift into English output when paired with English-assistant examples.
