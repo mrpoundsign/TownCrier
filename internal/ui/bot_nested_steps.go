@@ -870,7 +870,7 @@ func stepReferencesAction(steps []config.BotSubActionDef, actionID, actionName s
 		}
 		if stepReferencesAction(s.ThenSubActions, actionID, actionName) ||
 			stepReferencesAction(s.ElseSubActions, actionID, actionName) ||
-			stepReferencesAction(s.SubActions, actionID, actionName) {
+			(s.HasBodyBlock() && stepReferencesAction(s.SubActions, actionID, actionName)) {
 			return true
 		}
 	}

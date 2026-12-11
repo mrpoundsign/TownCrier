@@ -488,7 +488,7 @@ func decodeConditionBranch(steps []config.BotSubActionDef) (mode, targetActionID
 			return "run_action", steps[0].TargetActionID, nil
 		}
 	case 2:
-		if strings.EqualFold(steps[0].Kind, "run_action") && strings.EqualFold(steps[1].Kind, "break") {
+		if strings.EqualFold(steps[0].Kind, "run_action") && strings.EqualFold(steps[1].Kind, "break") && steps[1].BreakMode() == "action" {
 			return "run_action_break", steps[0].TargetActionID, nil
 		}
 	}

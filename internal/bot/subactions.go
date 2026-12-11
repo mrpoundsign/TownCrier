@@ -3332,13 +3332,13 @@ func (e *Engine) execWhileSubAction(ctx context.Context, cfg config.BotAutomatio
 		if ctx.Err() != nil || st.broken {
 			break
 		}
+		st.args["loopIndex"] = strconv.Itoa(iterations)
+		st.args["loopIteration"] = strconv.Itoa(iterations + 1)
 		lhs := normalizeEmptyConditionLHS(sa.LHS, e.interpolate(sa.LHS, st), sa.Operator)
 		rhs := e.interpolate(sa.RHS, st)
 		if !evalConditionWithCaptures(lhs, sa.Operator, rhs, sa.IsCaseInsensitive(), st.args) {
 			break
 		}
-		st.args["loopIndex"] = strconv.Itoa(iterations)
-		st.args["loopIteration"] = strconv.Itoa(iterations + 1)
 		iterations++
 		if st.traceEnabled() {
 			st.traceDepth++

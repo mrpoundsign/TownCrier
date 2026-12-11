@@ -326,3 +326,94 @@ func TestLegacyTargetActionRepeatAndOutOfLoopWarnings(t *testing.T) {
 	require.True(t, sawContinueWarn)
 	require.True(t, sawBreakWarn)
 }
+
+func TestWhileConditionUsesInitializedCountersAndAmbiguousLegacyTargetWins(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	var mu sync.Mutex
+	var spoken []string
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-while-counter",
+			Name:    "While Counter Condition",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:       "wh-idx",
+					Kind:     "while",
+					Enabled:  true,
+					LHS:      "%loopIndex%",
+					Operator: "lt",
+					RHS:      "3",
+					SubActions: []config.BotSubActionDef{
+						{ID: "spk-idx", Kind: "speak_tts", Enabled: true, Text: "idx:%loopIndex%:%loopIteration%"},
+					},
+				},
+			},
+		},
+		{
+			ID:      "act-target",
+			Name:    "Target Action",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{ID: "t1", Kind: "speak_tts", Enabled: true, Text: "target-%loopIteration%"},
+			},
+		},
+		{
+			ID:      "act-legacy-with-stale-body",
+			Name:    "Legacy Target With Stale Body",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:             "rep-ambig",
+					Kind:           "repeat",
+					Enabled:        true,
+					RepeatCount:    "2",
+					TargetActionID: "act-target",
+					SubActions: []config.BotSubActionDef{
+						{ID: "stale", Kind: "speak_tts", Enabled: true, Text: "stale-body"},
+					},
+				},
+			},
+		},
+	}
+
+	require.False(t, cfg.Bot.Actions[2].SubActions[0].IsInlineLoop())
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		SpeakTTS: func(text, _ string, _ float32, _ int, _ string) error {
+			mu.Lock()
+			spoken = append(spoken, text)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	// Pre-populate caller loopIndex=99 to verify While uses its own 0-based counter for the first check
+	// and restores 99 afterward.
+	res, err := eng.TestActionByID(context.Background(), "act-while-counter", map[string]string{
+		"loopIndex":     "99",
+		"loopIteration": "100",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "completed", res.Status)
+	mu.Lock()
+	require.Equal(t, []string{"idx:0:1", "idx:1:2", "idx:2:3"}, spoken)
+	spoken = nil
+	mu.Unlock()
+	require.Equal(t, "99", res.FinalArgs["loopIndex"])
+	require.Equal(t, "100", res.FinalArgs["loopIteration"])
+
+	resLegacy, err := eng.TestActionByID(context.Background(), "act-legacy-with-stale-body", nil)
+	require.NoError(t, err)
+	require.Equal(t, "completed", resLegacy.Status)
+	mu.Lock()
+	require.Equal(t, []string{"target-1", "target-2"}, spoken)
+	mu.Unlock()
+}

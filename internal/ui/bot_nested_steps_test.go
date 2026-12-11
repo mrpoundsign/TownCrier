@@ -136,4 +136,39 @@ func TestRepeatForEachInlineEditorsAndBreakDecode(t *testing.T) {
 
 	mStop, _, _ := decodeConditionBranch([]config.BotSubActionDef{{ID: "b3", Kind: "break", Enabled: true}})
 	require.Equal(t, "break", mStop)
+
+	// Two-step [run_action, break] preserves Break Loop and Continue Loop as custom steps.
+	mRunLoop, _, customRunLoop := decodeConditionBranch([]config.BotSubActionDef{
+		{ID: "r1", Kind: "run_action", TargetActionID: "act-1", Enabled: true},
+		{ID: "b4", Kind: "break", Mode: "loop", Enabled: true},
+	})
+	require.Equal(t, "custom", mRunLoop)
+	require.Len(t, customRunLoop, 2)
+
+	mRunCont, _, customRunCont := decodeConditionBranch([]config.BotSubActionDef{
+		{ID: "r2", Kind: "run_action", TargetActionID: "act-1", Enabled: true},
+		{ID: "b5", Kind: "break", Mode: "continue", Enabled: true},
+	})
+	require.Equal(t, "custom", mRunCont)
+	require.Len(t, customRunCont, 2)
+
+	mRunStop, actStopID, _ := decodeConditionBranch([]config.BotSubActionDef{
+		{ID: "r3", Kind: "run_action", TargetActionID: "act-1", Enabled: true},
+		{ID: "b6", Kind: "break", Mode: "action", Enabled: true},
+	})
+	require.Equal(t, "run_action_break", mRunStop)
+	require.Equal(t, "act-1", actStopID)
+
+	// stepReferencesAction ignores inactive SubActions retained inside action-mode repeat/foreach.
+	require.False(t, stepReferencesAction([]config.BotSubActionDef{
+		{
+			ID:             "rep-action",
+			Kind:           "repeat",
+			Mode:           "action",
+			TargetActionID: "act-other",
+			SubActions: []config.BotSubActionDef{
+				{ID: "stale", Kind: "run_action", TargetActionID: "act-1"},
+			},
+		},
+	}, "act-1", "Helper"))
 }

@@ -664,7 +664,8 @@ func (s BotSubActionDef) IsCaseInsensitive() bool {
 
 // IsInlineLoop reports whether a repeat or foreach sub-action executes its inline SubActions
 // block rather than calling an external TargetActionID.
-// Legacy steps with Mode == "" and a TargetActionID (and no inline SubActions) resolve to false ("action").
+// Legacy steps with Mode == "" and a TargetActionID resolve to false ("action") even if they
+// contain leftover SubActions from a previous step kind.
 func (s BotSubActionDef) IsInlineLoop() bool {
 	kind := strings.ToLower(strings.TrimSpace(s.Kind))
 	if kind != "repeat" && kind != "foreach" {
@@ -676,9 +677,6 @@ func (s BotSubActionDef) IsInlineLoop() bool {
 	case "action":
 		return false
 	default:
-		if len(s.SubActions) > 0 {
-			return true
-		}
 		return strings.TrimSpace(s.TargetActionID) == ""
 	}
 }

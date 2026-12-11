@@ -535,12 +535,18 @@ func (v *BotTabView) actionDisplayMap(b config.BotAutomationConfig) (labels []st
 }
 
 func (v *BotTabView) actionName(b config.BotAutomationConfig, actionID string) string {
+	clean := strings.TrimSpace(actionID)
 	for _, a := range b.Actions {
-		if a.ID == actionID {
+		if a.ID == clean {
 			return actionDisplayLabel(a)
 		}
 	}
-	if actionID == "" {
+	for _, a := range b.Actions {
+		if strings.EqualFold(strings.TrimSpace(a.Name), clean) {
+			return actionDisplayLabel(a)
+		}
+	}
+	if clean == "" {
 		return "(none)"
 	}
 	return actionID
