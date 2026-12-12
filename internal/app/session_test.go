@@ -2920,5 +2920,76 @@ func TestSessionMatchesPlatformChannelPreUpgradeFallback(t *testing.T) {
 	}
 }
 
+func TestSessionLiveAttachReopenPreservesModifiedSessionVars(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	fileStore, err := config.NewFileStore(loc)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+
+	// Pre-populate events.db with a recent completed session eligible for reopening (10m ago < 60m resume window).
+	eventsDBPath := filepath.Join(tmpDir, "logs", "events.db")
+	sqlSeed, err := eventlog.NewSQLiteBackend(eventsDBPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	tRecent := time.Now().UTC().Add(-15 * time.Minute).Truncate(time.Millisecond)
+	prevSess, err := sqlSeed.StartSession(ctx, tRecent, "twitch", "channelA")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	if err := sqlSeed.EndSession(ctx, prevSess.ID, tRecent.Add(5*time.Minute)); err != nil {
+		t.Fatalf("EndSession: %v", err)
+	}
+	_ = sqlSeed.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = false
+	cfg.Logging.SessionResumeWindowMinutes = 60
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "deaths", Scope: "session", Kind: "int", DefaultValue: "0"},
+	}
+
+	s := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Live unlogged run initializes with SessionID=0 and modifies deaths=5.
+	s.UpdatePlatformStreamState("twitch", "channelA", true)
+	if _, err := s.BotEngine().Store().IncrementGlobalVar("deaths", 5, true); err != nil {
+		t.Fatalf("IncrementGlobalVar: %v", err)
+	}
+
+	// Enabling and attaching Event Log reopens prevSess while preserving live modified deaths=5.
+	if err := s.UpdateConfig(func(c *config.Config) {
+		c.Logging.Enabled = true
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	sqlStore, err := eventlog.NewSQLiteBackend(eventsDBPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend(reopen): %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+	s.SetEventLogger(logMgr)
+
+	if s.ActiveSessionID() != prevSess.ID {
+		t.Fatalf("expected reopened active session ID %d, got %d", prevSess.ID, s.ActiveSessionID())
+	}
+	if gotSID := s.BotEngine().Store().SessionID(); gotSID != prevSess.ID {
+		t.Fatalf("expected bound bot session ID %d, got %d", prevSess.ID, gotSID)
+	}
+	if v, ok := s.BotEngine().Store().GetGlobalVar("deaths", true); !ok || v.Value != "5" {
+		t.Fatalf("expected deaths=5 preserved when reopening Event Log row for already-live run, got (%+v, %v)", v, ok)
+	}
+}
+
 
 

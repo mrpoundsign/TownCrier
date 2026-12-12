@@ -437,6 +437,11 @@ func TestStoreStreamIdentityYouTubeCanonicalization(t *testing.T) {
 	wantUC := "youtube:channel/uc1234567890abcdefghij"
 	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", ucID))
 	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", "https://www.youtube.com/channel/"+ucID))
+	// Bare lowercase uc... is treated as a handle rather than an uppercase UC channel ID.
+	lowerHandle := "uc1234567890abcdefghij"
+	require.Equal(t, "youtube:@"+lowerHandle, NormalizeStreamIdentity("youtube", lowerHandle))
+	require.Equal(t, "youtube:@"+lowerHandle, NormalizeStreamIdentity("youtube", "@"+lowerHandle))
+	require.True(t, StreamIdentityMatches("youtube:@"+lowerHandle, "youtube", lowerHandle))
 
 	merged := MergeStreamIdentities("", "twitch:Alice", "youtube:https://www.youtube.com/@alice/live", "youtube:@alice")
 	require.Equal(t, `["twitch:alice","youtube:@alice"]`, merged)

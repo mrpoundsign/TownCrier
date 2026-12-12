@@ -373,8 +373,8 @@ func canonicalYouTubeChannel(raw string) string {
 	if strings.HasPrefix(trimmed, "channel/") {
 		return trimmed
 	}
-	if strings.HasPrefix(trimmed, "uc") && len(trimmed) >= 20 && !strings.Contains(trimmed, " ") {
-		return "channel/" + trimmed
+	if strings.HasPrefix(s, "UC") && len(trimmed) >= 20 && !strings.Contains(trimmed, " ") && !strings.Contains(trimmed, "/") {
+		return "channel/" + strings.ToLower(s)
 	}
 	trimmed = strings.TrimLeft(trimmed, "@")
 	if trimmed == "" {
@@ -389,19 +389,18 @@ func NormalizeStreamIdentity(platform, channel string) string {
 	if p == "" {
 		return ""
 	}
-	ch := strings.ToLower(strings.TrimSpace(channel))
 	if p == "youtube" {
-		ch = canonicalYouTubeChannel(ch)
+		return p + ":" + canonicalYouTubeChannel(channel)
 	}
-	return p + ":" + ch
+	return p + ":" + strings.ToLower(strings.TrimSpace(channel))
 }
 
 func canonicalizeStoredIdentityToken(tok string) string {
-	clean := strings.ToLower(strings.TrimSpace(tok))
-	if p, ch, ok := strings.Cut(clean, ":"); ok {
+	trimmed := strings.TrimSpace(tok)
+	if p, ch, ok := strings.Cut(trimmed, ":"); ok {
 		return NormalizeStreamIdentity(p, ch)
 	}
-	return clean
+	return strings.ToLower(trimmed)
 }
 
 func parseStreamIdentities(raw string) []string {
