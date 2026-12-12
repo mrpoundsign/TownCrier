@@ -7,6 +7,7 @@ option go_package = "github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1";
 import "plugin/v1/bot.proto";
 import "plugin/v1/eventlog.proto";
 import "plugin/v1/export.proto";
+import "plugin/v1/llm.proto";
 import "plugin/v1/manifest.proto";
 import "plugin/v1/ui.proto";
 import "plugin/v1/version.proto";
@@ -84,6 +85,7 @@ message HostCallResponse {
     ListSessionsResponse list_sessions = 15;
     SaveExportFileResponse save_export_file = 16;
     GetChatFilterConfigResponse chat_filter_config = 17;
+    LLMChatResponse llm_chat = 18;
   }
 }
 
@@ -154,5 +156,6 @@ message PluginEnvelope {
     ListSessionsRequest list_sessions = 39;
     SaveExportFileRequest save_export_file = 40;
     GetChatFilterConfigRequest get_chat_filter_config = 41;
+    LLMChatRequest llm_chat = 42;
   }
 }

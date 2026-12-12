@@ -1077,6 +1077,139 @@ func (b *TranslateBackend) Translate(ctx context.Context, req remote.TranslateRe
 	}, nil
 }
 
+// Chat executes a general-purpose chat completion against the worker's Ollama endpoint.
+// When Think is true and Ollama exhausts num_ctx before emitting content, it retries once with Think=false.
+func (b *TranslateBackend) Chat(ctx context.Context, req remote.LLMChatRequest) (remote.LLMChatResponse, error) {
+	model := b.effectiveModel(req.Model)
+	numCtx := req.NumCtx
+	if numCtx <= 0 {
+		numCtx = 4096
+	}
+	numCtx = min(max(numCtx, 512), 16384)
+
+	temp := 0.35
+	if req.Temperature != nil {
+		temp = *req.Temperature
+	}
+
+	var format any
+	if len(req.FormatSchema) > 0 {
+		format = req.FormatSchema
+	} else if req.FormatJSON {
+		format = "json"
+	}
+
+	res, err := b.chatOllamaOnce(ctx, model, req.Messages, temp, numCtx, req.Think, format)
+	if err != nil && req.Think && errors.Is(err, errWorkerEmptyThinkContent) {
+		b.logf("[WorkerLLM] model=%s exhausted num_ctx=%d while thinking; retrying with think=false", model, numCtx)
+		res, err = b.chatOllamaOnce(ctx, model, req.Messages, temp, numCtx, false, format)
+	}
+	return res, err
+}
+
+var errWorkerEmptyThinkContent = errors.New("ollama exhausted context while thinking")
+
+func (b *TranslateBackend) chatOllamaOnce(
+	ctx context.Context,
+	model string,
+	messages []remote.LLMChatMessage,
+	temp float64,
+	numCtx int,
+	think bool,
+	format any,
+) (remote.LLMChatResponse, error) {
+	type chatOptions struct {
+		NumCtx      int     `json:"num_ctx"`
+		Temperature float64 `json:"temperature"`
+	}
+	type chatReq struct {
+		Model     string                  `json:"model"`
+		Messages  []remote.LLMChatMessage `json:"messages"`
+		Stream    bool                    `json:"stream"`
+		Think     *bool                   `json:"think,omitempty"`
+		KeepAlive string                  `json:"keep_alive,omitempty"`
+		Format    any                     `json:"format,omitempty"`
+		Options   chatOptions             `json:"options"`
+	}
+	type chatResp struct {
+		Message struct {
+			Content  string `json:"content"`
+			Thinking string `json:"thinking,omitempty"`
+		} `json:"message"`
+		DoneReason      string `json:"done_reason,omitempty"`
+		PromptEvalCount int    `json:"prompt_eval_count"`
+		EvalCount       int    `json:"eval_count"`
+		Error           string `json:"error,omitempty"`
+	}
+
+	payload, err := json.Marshal(chatReq{
+		Model:     model,
+		Messages:  messages,
+		Stream:    false,
+		Think:     &think,
+		KeepAlive: "30m",
+		Format:    format,
+		Options: chatOptions{
+			NumCtx:      numCtx,
+			Temperature: temp,
+		},
+	})
+	if err != nil {
+		return remote.LLMChatResponse{}, fmt.Errorf("marshal ollama chat request: %w", err)
+	}
+
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+	}
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, b.ollamaURL+"/api/chat", bytes.NewReader(payload))
+	if err != nil {
+		return remote.LLMChatResponse{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	start := time.Now()
+	client := &http.Client{Timeout: 0}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return remote.LLMChatResponse{}, fmt.Errorf("ollama chat failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return remote.LLMChatResponse{}, fmt.Errorf("ollama chat HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var parsed chatResp
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return remote.LLMChatResponse{}, fmt.Errorf("decode ollama chat response: %w", err)
+	}
+	if parsed.Error != "" {
+		return remote.LLMChatResponse{}, fmt.Errorf("ollama chat error: %s", parsed.Error)
+	}
+
+	content := strings.TrimSpace(parsed.Message.Content)
+	if content == "" {
+		if think && (strings.TrimSpace(parsed.Message.Thinking) != "" || parsed.DoneReason == "length") {
+			return remote.LLMChatResponse{}, errWorkerEmptyThinkContent
+		}
+		return remote.LLMChatResponse{}, errors.New("ollama chat returned empty content")
+	}
+
+	return remote.LLMChatResponse{
+		Content:      content,
+		Model:        model,
+		Provider:     "Ollama (" + model + ")",
+		PromptTokens: parsed.PromptEvalCount,
+		EvalTokens:   parsed.EvalCount,
+		LatencyMs:    time.Since(start).Milliseconds(),
+	}, nil
+}
+
 // Provider reports the translation backend provider label.
 func (b *TranslateBackend) Provider() string { return "Ollama" }
 

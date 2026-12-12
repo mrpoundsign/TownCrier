@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+package towncrier.plugin.v1;
+
+option go_package = "github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1";
+
+// LLMPriority specifies scheduling priority for host-managed LLM requests.
+// Background plugin tasks should use LOW so live TTS, STT, and chat translation always take precedence.
+enum LLMPriority {
+  LLM_PRIORITY_UNSPECIFIED = 0;
+  LLM_PRIORITY_LOW = 1;
+  LLM_PRIORITY_NORMAL = 2;
+}
+
+// LLMChatMessage represents a single role/content turn in an LLM chat completion request.
+message LLMChatMessage {
+  string role = 1;
+  string content = 2;
+}
+
+// LLMChatRequest sends a chat completion prompt through TownCrier's configured LLM host (remote worker or Ollama).
+message LLMChatRequest {
+  string model = 1;
+  repeated LLMChatMessage messages = 2;
+  double temperature = 3;
+  bool has_temperature = 4;
+  int32 num_ctx = 5;
+  bool think = 6;
+  bool format_json = 7;
+  string format_schema_json = 8;
+  LLMPriority priority = 9;
+}
+
+// LLMChatResponse returns the generated completion text and token/latency telemetry.
+message LLMChatResponse {
+  string content = 1;
+  string model = 2;
+  string provider = 3;
+  int32 prompt_tokens = 4;
+  int32 eval_tokens = 5;
+  int64 latency_ms = 6;
+}

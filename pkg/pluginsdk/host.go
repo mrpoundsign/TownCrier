@@ -640,6 +640,26 @@ func (h *Host) GetChatFilterConfig() (*pluginv1.GetChatFilterConfigResponse, err
 	return resp.GetChatFilterConfig(), nil
 }
 
+// LLMChat executes a chat completion through TownCrier's configured LLM host (remote worker or Ollama).
+// Requires use_llm permission and llm.chat.v1 capability.
+func (h *Host) LLMChat(req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error) {
+	if req == nil || len(req.GetMessages()) == 0 {
+		return nil, &APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+			Message: "LLMChat requires at least one message",
+		}
+	}
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_LlmChat{
+			LlmChat: req,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetLlmChat(), nil
+}
+
 // ActionValueString constructs a string ActionValue.
 func ActionValueString(v string) *pluginv1.ActionValue {
 	return &pluginv1.ActionValue{Kind: &pluginv1.ActionValue_StringVal{StringVal: v}}

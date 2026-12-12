@@ -14,12 +14,12 @@ const (
 	// HostAPIMajor is the plugin protocol major version supported by this TownCrier build.
 	HostAPIMajor uint32 = 1
 	// HostAPIMinor is the plugin protocol minor version supported by this TownCrier build.
-	HostAPIMinor uint32 = 5
+	HostAPIMinor uint32 = 6
 	// HostAPIPatch is the plugin protocol patch version supported by this TownCrier build.
 	HostAPIPatch uint32 = 0
 )
 
-// SupportedCapabilities lists the capability identifiers provided by this TownCrier build (v1.5.0).
+// SupportedCapabilities lists the capability identifiers provided by this TownCrier build (v1.6.0).
 var SupportedCapabilities = []string{
 	"core.v1",
 	"events.v1",
@@ -46,6 +46,7 @@ var SupportedCapabilities = []string{
 	"bot.sound.v1",
 	"bot.platform.v1",
 	"bot.control.v1",
+	"llm.chat.v1",
 }
 
 // HostVersionString returns the formatted host plugin API version (e.g. "1.0.0").

@@ -76,6 +76,11 @@ type TranslateBackend interface {
 	Close() error
 }
 
+// LLMBackend executes general chat completions via the worker's LLM host (e.g. Ollama).
+type LLMBackend interface {
+	Chat(ctx context.Context, req LLMChatRequest) (LLMChatResponse, error)
+}
+
 // GPUProbe optionally returns current GPU utilization/VRAM telemetry.
 type GPUProbe func() *GPUInfo
 
@@ -94,6 +99,7 @@ type ServerConfig struct {
 	TTS                 TTSBackend
 	STT                 STTBackend
 	Translate           TranslateBackend
+	LLM                 LLMBackend
 	GPUProbe            GPUProbe
 }
 
@@ -130,6 +136,8 @@ type Server struct {
 	tts       TTSBackend
 	stt       STTBackend
 	translate TranslateBackend
+	llm       LLMBackend
+	gate      *priorityGate
 	gpuProbe  GPUProbe
 
 	state          string
@@ -186,6 +194,13 @@ func NewServer(cfg ServerConfig) *Server {
 		trModel = config.DefaultOllamaModel
 	}
 
+	llmBackend := cfg.LLM
+	if llmBackend == nil && cfg.Translate != nil {
+		if lb, ok := cfg.Translate.(LLMBackend); ok {
+			llmBackend = lb
+		}
+	}
+
 	s := &Server{
 		version:             strings.TrimSpace(cfg.Version),
 		authToken:           strings.TrimSpace(cfg.AuthToken),
@@ -200,6 +215,8 @@ func NewServer(cfg ServerConfig) *Server {
 		tts:                 cfg.TTS,
 		stt:                 cfg.STT,
 		translate:           cfg.Translate,
+		llm:                 llmBackend,
+		gate:                newPriorityGate(),
 		gpuProbe:            cfg.GPUProbe,
 		state:               StateReady,
 		message:             "Ready",
@@ -228,6 +245,7 @@ func NewServer(cfg ServerConfig) *Server {
 	mux.HandleFunc("POST /v1/synthesize", s.handleSynthesize)
 	mux.HandleFunc("POST /v1/stt/transcribe", s.handleSTTTranscribe)
 	mux.HandleFunc("POST /v1/translate", s.handleTranslate)
+	mux.HandleFunc("POST /v1/llm/chat", s.handleLLMChat)
 	s.mux = mux
 
 	return s
@@ -421,6 +439,7 @@ func (s *Server) Info() InfoResponse {
 			TTS:       s.tts != nil,
 			STT:       s.stt != nil,
 			Translate: s.translate != nil,
+			LLM:       s.llm != nil,
 		},
 		Models:            models,
 		ActiveClients:     active,
@@ -662,6 +681,9 @@ func (s *Server) handleSynthesize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	releaseHigh := s.gate.AcquireHigh()
+	defer releaseHigh()
+
 	if req.Stream {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -774,6 +796,9 @@ func (s *Server) handleSTTTranscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	releaseHigh := s.gate.AcquireHigh()
+	defer releaseHigh()
+
 	res, err := s.stt.Transcribe(r.Context(), family, samples, sampleRate, spokenLangs)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -815,7 +840,67 @@ func (s *Server) handleTranslate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	releaseHigh := s.gate.AcquireHigh()
+	defer releaseHigh()
+
 	res, err := s.translate.Translate(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleLLMChat(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAuth(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	s.touchClient(r.Header.Get("X-TownCrier-Client-ID"))
+
+	if s.llm == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "LLM chat subsystem not enabled on this worker"})
+		return
+	}
+
+	var req LLMChatRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request json"})
+		return
+	}
+	if len(req.Messages) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "messages are required"})
+		return
+	}
+	if strings.TrimSpace(req.Model) == "" {
+		req.Model = s.effectiveTranslateModel()
+	}
+
+	// Only enforce ready-state tracking for the worker's default translate model;
+	// if the model isn't ready yet, auto-enqueue it and return 503 with Retry-After.
+	if strings.EqualFold(req.Model, s.effectiveTranslateModel()) && !s.isModelReady(ModelKindTranslate, req.Model) {
+		if s.autoInstallMissing {
+			s.enqueueModel(ModelKindTranslate, req.Model)
+		}
+		w.Header().Set("Retry-After", "2")
+		writeJSON(w, http.StatusServiceUnavailable, s.Info())
+		return
+	}
+
+	var release func()
+	if strings.EqualFold(strings.TrimSpace(req.Priority), "normal") {
+		release = s.gate.AcquireHigh()
+	} else {
+		var err error
+		release, err = s.gate.AcquireLow(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	defer release()
+
+	res, err := s.llm.Chat(r.Context(), req)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

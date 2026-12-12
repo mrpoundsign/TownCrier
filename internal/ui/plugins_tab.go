@@ -622,6 +622,9 @@ func formatPermissionsSummary(p pluginhost.PluginStatus) string {
 		if perms.GetModerate() {
 			caps = append(caps, "moderate")
 		}
+		if perms.GetUseLlm() {
+			caps = append(caps, "llm")
+		}
 	}
 	var parts []string
 	if len(caps) > 0 {

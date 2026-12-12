@@ -508,6 +508,67 @@ func (c *Client) DoStreamRequest(
 	return resp, nil
 }
 
+// LLMChat sends a chat completion request to POST /v1/llm/chat on the remote worker.
+// Low-priority requests automatically yield to active TTS, STT, and translation traffic on the worker.
+func (c *Client) LLMChat(ctx context.Context, reqPayload LLMChatRequest) (LLMChatResponse, error) {
+	c.mu.RLock()
+	closed := c.closed
+	c.mu.RUnlock()
+	if closed {
+		return LLMChatResponse{}, ErrClientClosed
+	}
+
+	rawBody, err := json.Marshal(reqPayload)
+	if err != nil {
+		return LLMChatResponse{}, fmt.Errorf("marshal llm chat request: %w", err)
+	}
+
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+	}
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.endpoint+"/v1/llm/chat", bytes.NewReader(rawBody))
+	if err != nil {
+		return LLMChatResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.ApplyHeaders(req)
+
+	resp, doErr := c.streamCli.Do(req)
+	if doErr != nil {
+		if ctx.Err() != nil {
+			return LLMChatResponse{}, ctx.Err()
+		}
+		c.MarkOffline(doErr)
+		return LLMChatResponse{}, errors.Join(ErrServerOffline, doErr)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return LLMChatResponse{}, ErrUnauthorized
+	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		var info InfoResponse
+		if json.NewDecoder(resp.Body).Decode(&info) == nil && info.State != "" {
+			c.UpdateInfoFromResponse(info)
+		}
+		return LLMChatResponse{}, ErrModelNotReady
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return LLMChatResponse{}, fmt.Errorf("remote llm chat HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var out LLMChatResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return LLMChatResponse{}, fmt.Errorf("decode llm chat response: %w", err)
+	}
+	return out, nil
+}
+
 // Close notifies the remote server of client disconnection and stops background heartbeats.
 func (c *Client) Close() error {
 	c.mu.Lock()

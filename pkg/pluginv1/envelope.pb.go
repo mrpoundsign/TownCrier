@@ -660,6 +660,7 @@ type HostCallResponse struct {
 	//	*HostCallResponse_ListSessions
 	//	*HostCallResponse_SaveExportFile
 	//	*HostCallResponse_ChatFilterConfig
+	//	*HostCallResponse_LlmChat
 	Result        isHostCallResponse_Result `protobuf_oneof:"result"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -851,6 +852,15 @@ func (x *HostCallResponse) GetChatFilterConfig() *GetChatFilterConfigResponse {
 	return nil
 }
 
+func (x *HostCallResponse) GetLlmChat() *LLMChatResponse {
+	if x != nil {
+		if x, ok := x.Result.(*HostCallResponse_LlmChat); ok {
+			return x.LlmChat
+		}
+	}
+	return nil
+}
+
 type isHostCallResponse_Result interface {
 	isHostCallResponse_Result()
 }
@@ -915,6 +925,10 @@ type HostCallResponse_ChatFilterConfig struct {
 	ChatFilterConfig *GetChatFilterConfigResponse `protobuf:"bytes,17,opt,name=chat_filter_config,json=chatFilterConfig,proto3,oneof"`
 }
 
+type HostCallResponse_LlmChat struct {
+	LlmChat *LLMChatResponse `protobuf:"bytes,18,opt,name=llm_chat,json=llmChat,proto3,oneof"`
+}
+
 func (*HostCallResponse_GlobalSettings) isHostCallResponse_Result() {}
 
 func (*HostCallResponse_HttpResponse) isHostCallResponse_Result() {}
@@ -944,6 +958,8 @@ func (*HostCallResponse_ListSessions) isHostCallResponse_Result() {}
 func (*HostCallResponse_SaveExportFile) isHostCallResponse_Result() {}
 
 func (*HostCallResponse_ChatFilterConfig) isHostCallResponse_Result() {}
+
+func (*HostCallResponse_LlmChat) isHostCallResponse_Result() {}
 
 // HostEnvelope carries messages from TownCrier (host) to a plugin (WASM or Native).
 type HostEnvelope struct {
@@ -1306,6 +1322,7 @@ type PluginEnvelope struct {
 	//	*PluginEnvelope_ListSessions
 	//	*PluginEnvelope_SaveExportFile
 	//	*PluginEnvelope_GetChatFilterConfig
+	//	*PluginEnvelope_LlmChat
 	Payload       isPluginEnvelope_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1715,6 +1732,15 @@ func (x *PluginEnvelope) GetGetChatFilterConfig() *GetChatFilterConfigRequest {
 	return nil
 }
 
+func (x *PluginEnvelope) GetLlmChat() *LLMChatRequest {
+	if x != nil {
+		if x, ok := x.Payload.(*PluginEnvelope_LlmChat); ok {
+			return x.LlmChat
+		}
+	}
+	return nil
+}
+
 type isPluginEnvelope_Payload interface {
 	isPluginEnvelope_Payload()
 }
@@ -1879,6 +1905,10 @@ type PluginEnvelope_GetChatFilterConfig struct {
 	GetChatFilterConfig *GetChatFilterConfigRequest `protobuf:"bytes,41,opt,name=get_chat_filter_config,json=getChatFilterConfig,proto3,oneof"`
 }
 
+type PluginEnvelope_LlmChat struct {
+	LlmChat *LLMChatRequest `protobuf:"bytes,42,opt,name=llm_chat,json=llmChat,proto3,oneof"`
+}
+
 func (*PluginEnvelope_Ack) isPluginEnvelope_Payload() {}
 
 func (*PluginEnvelope_Manifest) isPluginEnvelope_Payload() {}
@@ -1959,11 +1989,13 @@ func (*PluginEnvelope_SaveExportFile) isPluginEnvelope_Payload() {}
 
 func (*PluginEnvelope_GetChatFilterConfig) isPluginEnvelope_Payload() {}
 
+func (*PluginEnvelope_LlmChat) isPluginEnvelope_Payload() {}
+
 var File_plugin_v1_envelope_proto protoreflect.FileDescriptor
 
 const file_plugin_v1_envelope_proto_rawDesc = "" +
 	"\n" +
-	"\x18plugin/v1/envelope.proto\x12\x13towncrier.plugin.v1\x1a\x13plugin/v1/bot.proto\x1a\x18plugin/v1/eventlog.proto\x1a\x16plugin/v1/export.proto\x1a\x18plugin/v1/manifest.proto\x1a\x12plugin/v1/ui.proto\x1a\x17plugin/v1/version.proto\"\x14\n" +
+	"\x18plugin/v1/envelope.proto\x12\x13towncrier.plugin.v1\x1a\x13plugin/v1/bot.proto\x1a\x18plugin/v1/eventlog.proto\x1a\x16plugin/v1/export.proto\x1a\x13plugin/v1/llm.proto\x1a\x18plugin/v1/manifest.proto\x1a\x12plugin/v1/ui.proto\x1a\x17plugin/v1/version.proto\"\x14\n" +
 	"\x12GetManifestRequest\"\x82\x01\n" +
 	"\x10ManifestResponse\x129\n" +
 	"\bmanifest\x18\x01 \x01(\v2\x1d.towncrier.plugin.v1.ManifestR\bmanifest\x123\n" +
@@ -1997,7 +2029,8 @@ const file_plugin_v1_envelope_proto_rawDesc = "" +
 	"\basync_id\x18\x01 \x01(\tR\aasyncId\x12=\n" +
 	"\bresponse\x18\x02 \x01(\v2!.towncrier.plugin.v1.HTTPResponseR\bresponse\"F\n" +
 	"\x10OnWSEventRequest\x122\n" +
-	"\x05event\x18\x01 \x01(\v2\x1c.towncrier.plugin.v1.WSEventR\x05event\"\xf0\t\n" +
+	"\x05event\x18\x01 \x01(\v2\x1c.towncrier.plugin.v1.WSEventR\x05event\"\xb3\n" +
+	"\n" +
 	"\x10HostCallResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x123\n" +
 	"\x05error\x18\x02 \x01(\v2\x1d.towncrier.plugin.v1.APIErrorR\x05error\x12Y\n" +
@@ -2018,7 +2051,8 @@ const file_plugin_v1_envelope_proto_rawDesc = "" +
 	"\x10query_event_logs\x18\x0e \x01(\v2+.towncrier.plugin.v1.QueryEventLogsResponseH\x00R\x0equeryEventLogs\x12P\n" +
 	"\rlist_sessions\x18\x0f \x01(\v2).towncrier.plugin.v1.ListSessionsResponseH\x00R\flistSessions\x12W\n" +
 	"\x10save_export_file\x18\x10 \x01(\v2+.towncrier.plugin.v1.SaveExportFileResponseH\x00R\x0esaveExportFile\x12`\n" +
-	"\x12chat_filter_config\x18\x11 \x01(\v20.towncrier.plugin.v1.GetChatFilterConfigResponseH\x00R\x10chatFilterConfigB\b\n" +
+	"\x12chat_filter_config\x18\x11 \x01(\v20.towncrier.plugin.v1.GetChatFilterConfigResponseH\x00R\x10chatFilterConfig\x12A\n" +
+	"\bllm_chat\x18\x12 \x01(\v2$.towncrier.plugin.v1.LLMChatResponseH\x00R\allmChatB\b\n" +
 	"\x06result\"\x92\n" +
 	"\n" +
 	"\fHostEnvelope\x12\x1d\n" +
@@ -2044,7 +2078,7 @@ const file_plugin_v1_envelope_proto_rawDesc = "" +
 	"\x11get_overlay_asset\x18\x0f \x01(\v2+.towncrier.plugin.v1.GetOverlayAssetRequestH\x00R\x0fgetOverlayAsset\x12l\n" +
 	"\x18on_overlay_style_changed\x18\x10 \x01(\v21.towncrier.plugin.v1.OnOverlayStyleChangedRequestH\x00R\x15onOverlayStyleChanged\x12G\n" +
 	"\von_ws_event\x18\x11 \x01(\v2%.towncrier.plugin.v1.OnWSEventRequestH\x00R\tonWsEventB\t\n" +
-	"\apayload\"\xfc\x17\n" +
+	"\apayload\"\xbe\x18\n" +
 	"\x0ePluginEnvelope\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\x04R\trequestId\x124\n" +
@@ -2093,7 +2127,8 @@ const file_plugin_v1_envelope_proto_rawDesc = "" +
 	"\x10query_event_logs\x18& \x01(\v2*.towncrier.plugin.v1.QueryEventLogsRequestH\x00R\x0equeryEventLogs\x12O\n" +
 	"\rlist_sessions\x18' \x01(\v2(.towncrier.plugin.v1.ListSessionsRequestH\x00R\flistSessions\x12V\n" +
 	"\x10save_export_file\x18( \x01(\v2*.towncrier.plugin.v1.SaveExportFileRequestH\x00R\x0esaveExportFile\x12f\n" +
-	"\x16get_chat_filter_config\x18) \x01(\v2/.towncrier.plugin.v1.GetChatFilterConfigRequestH\x00R\x13getChatFilterConfigB\t\n" +
+	"\x16get_chat_filter_config\x18) \x01(\v2/.towncrier.plugin.v1.GetChatFilterConfigRequestH\x00R\x13getChatFilterConfig\x12@\n" +
+	"\bllm_chat\x18* \x01(\v2#.towncrier.plugin.v1.LLMChatRequestH\x00R\allmChatB\t\n" +
 	"\apayloadB8Z6github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1b\x06proto3"
 
 var (
@@ -2149,48 +2184,50 @@ var file_plugin_v1_envelope_proto_goTypes = []any{
 	(*ListSessionsResponse)(nil),         // 36: towncrier.plugin.v1.ListSessionsResponse
 	(*SaveExportFileResponse)(nil),       // 37: towncrier.plugin.v1.SaveExportFileResponse
 	(*GetChatFilterConfigResponse)(nil),  // 38: towncrier.plugin.v1.GetChatFilterConfigResponse
-	(*RenderViewRequest)(nil),            // 39: towncrier.plugin.v1.RenderViewRequest
-	(*UIEvent)(nil),                      // 40: towncrier.plugin.v1.UIEvent
-	(*RunActionRequest)(nil),             // 41: towncrier.plugin.v1.RunActionRequest
-	(*BeforeTTSRequest)(nil),             // 42: towncrier.plugin.v1.BeforeTTSRequest
-	(*GetOverlayAssetRequest)(nil),       // 43: towncrier.plugin.v1.GetOverlayAssetRequest
-	(*OnOverlayStyleChangedRequest)(nil), // 44: towncrier.plugin.v1.OnOverlayStyleChangedRequest
-	(*LogRequest)(nil),                   // 45: towncrier.plugin.v1.LogRequest
-	(*GetGlobalSettingsRequest)(nil),     // 46: towncrier.plugin.v1.GetGlobalSettingsRequest
-	(*SaveGlobalSettingsRequest)(nil),    // 47: towncrier.plugin.v1.SaveGlobalSettingsRequest
-	(*SetTimerRequest)(nil),              // 48: towncrier.plugin.v1.SetTimerRequest
-	(*HTTPRequest)(nil),                  // 49: towncrier.plugin.v1.HTTPRequest
-	(*SpeakRequest)(nil),                 // 50: towncrier.plugin.v1.SpeakRequest
-	(*KVGetRequest)(nil),                 // 51: towncrier.plugin.v1.KVGetRequest
-	(*KVSetRequest)(nil),                 // 52: towncrier.plugin.v1.KVSetRequest
-	(*KVDeleteRequest)(nil),              // 53: towncrier.plugin.v1.KVDeleteRequest
-	(*KVListRequest)(nil),                // 54: towncrier.plugin.v1.KVListRequest
-	(*OverlayBroadcastRequest)(nil),      // 55: towncrier.plugin.v1.OverlayBroadcastRequest
-	(*UISnapshot)(nil),                   // 56: towncrier.plugin.v1.UISnapshot
-	(*UIPatchBatch)(nil),                 // 57: towncrier.plugin.v1.UIPatchBatch
-	(*RunActionResponse)(nil),            // 58: towncrier.plugin.v1.RunActionResponse
-	(*BeforeTTSResponse)(nil),            // 59: towncrier.plugin.v1.BeforeTTSResponse
-	(*GetOverlayAssetResponse)(nil),      // 60: towncrier.plugin.v1.GetOverlayAssetResponse
-	(*SendChatRequest)(nil),              // 61: towncrier.plugin.v1.SendChatRequest
-	(*ModerateRequest)(nil),              // 62: towncrier.plugin.v1.ModerateRequest
-	(*GetVarRequest)(nil),                // 63: towncrier.plugin.v1.GetVarRequest
-	(*SetVarRequest)(nil),                // 64: towncrier.plugin.v1.SetVarRequest
-	(*EmitTriggerRequest)(nil),           // 65: towncrier.plugin.v1.EmitTriggerRequest
-	(*RunBotActionRequest)(nil),          // 66: towncrier.plugin.v1.RunBotActionRequest
-	(*ActionVisualState)(nil),            // 67: towncrier.plugin.v1.ActionVisualState
-	(*OBSRequest)(nil),                   // 68: towncrier.plugin.v1.OBSRequest
-	(*PlaySoundRequest)(nil),             // 69: towncrier.plugin.v1.PlaySoundRequest
-	(*GroupRequest)(nil),                 // 70: towncrier.plugin.v1.GroupRequest
-	(*ListVarsRequest)(nil),              // 71: towncrier.plugin.v1.ListVarsRequest
-	(*PlatformActionRequest)(nil),        // 72: towncrier.plugin.v1.PlatformActionRequest
-	(*BotControlRequest)(nil),            // 73: towncrier.plugin.v1.BotControlRequest
-	(*WSConnectRequest)(nil),             // 74: towncrier.plugin.v1.WSConnectRequest
-	(*WSSendRequest)(nil),                // 75: towncrier.plugin.v1.WSSendRequest
-	(*WSCloseRequest)(nil),               // 76: towncrier.plugin.v1.WSCloseRequest
-	(*QueryEventLogsRequest)(nil),        // 77: towncrier.plugin.v1.QueryEventLogsRequest
-	(*ListSessionsRequest)(nil),          // 78: towncrier.plugin.v1.ListSessionsRequest
-	(*SaveExportFileRequest)(nil),        // 79: towncrier.plugin.v1.SaveExportFileRequest
-	(*GetChatFilterConfigRequest)(nil),   // 80: towncrier.plugin.v1.GetChatFilterConfigRequest
+	(*LLMChatResponse)(nil),              // 39: towncrier.plugin.v1.LLMChatResponse
+	(*RenderViewRequest)(nil),            // 40: towncrier.plugin.v1.RenderViewRequest
+	(*UIEvent)(nil),                      // 41: towncrier.plugin.v1.UIEvent
+	(*RunActionRequest)(nil),             // 42: towncrier.plugin.v1.RunActionRequest
+	(*BeforeTTSRequest)(nil),             // 43: towncrier.plugin.v1.BeforeTTSRequest
+	(*GetOverlayAssetRequest)(nil),       // 44: towncrier.plugin.v1.GetOverlayAssetRequest
+	(*OnOverlayStyleChangedRequest)(nil), // 45: towncrier.plugin.v1.OnOverlayStyleChangedRequest
+	(*LogRequest)(nil),                   // 46: towncrier.plugin.v1.LogRequest
+	(*GetGlobalSettingsRequest)(nil),     // 47: towncrier.plugin.v1.GetGlobalSettingsRequest
+	(*SaveGlobalSettingsRequest)(nil),    // 48: towncrier.plugin.v1.SaveGlobalSettingsRequest
+	(*SetTimerRequest)(nil),              // 49: towncrier.plugin.v1.SetTimerRequest
+	(*HTTPRequest)(nil),                  // 50: towncrier.plugin.v1.HTTPRequest
+	(*SpeakRequest)(nil),                 // 51: towncrier.plugin.v1.SpeakRequest
+	(*KVGetRequest)(nil),                 // 52: towncrier.plugin.v1.KVGetRequest
+	(*KVSetRequest)(nil),                 // 53: towncrier.plugin.v1.KVSetRequest
+	(*KVDeleteRequest)(nil),              // 54: towncrier.plugin.v1.KVDeleteRequest
+	(*KVListRequest)(nil),                // 55: towncrier.plugin.v1.KVListRequest
+	(*OverlayBroadcastRequest)(nil),      // 56: towncrier.plugin.v1.OverlayBroadcastRequest
+	(*UISnapshot)(nil),                   // 57: towncrier.plugin.v1.UISnapshot
+	(*UIPatchBatch)(nil),                 // 58: towncrier.plugin.v1.UIPatchBatch
+	(*RunActionResponse)(nil),            // 59: towncrier.plugin.v1.RunActionResponse
+	(*BeforeTTSResponse)(nil),            // 60: towncrier.plugin.v1.BeforeTTSResponse
+	(*GetOverlayAssetResponse)(nil),      // 61: towncrier.plugin.v1.GetOverlayAssetResponse
+	(*SendChatRequest)(nil),              // 62: towncrier.plugin.v1.SendChatRequest
+	(*ModerateRequest)(nil),              // 63: towncrier.plugin.v1.ModerateRequest
+	(*GetVarRequest)(nil),                // 64: towncrier.plugin.v1.GetVarRequest
+	(*SetVarRequest)(nil),                // 65: towncrier.plugin.v1.SetVarRequest
+	(*EmitTriggerRequest)(nil),           // 66: towncrier.plugin.v1.EmitTriggerRequest
+	(*RunBotActionRequest)(nil),          // 67: towncrier.plugin.v1.RunBotActionRequest
+	(*ActionVisualState)(nil),            // 68: towncrier.plugin.v1.ActionVisualState
+	(*OBSRequest)(nil),                   // 69: towncrier.plugin.v1.OBSRequest
+	(*PlaySoundRequest)(nil),             // 70: towncrier.plugin.v1.PlaySoundRequest
+	(*GroupRequest)(nil),                 // 71: towncrier.plugin.v1.GroupRequest
+	(*ListVarsRequest)(nil),              // 72: towncrier.plugin.v1.ListVarsRequest
+	(*PlatformActionRequest)(nil),        // 73: towncrier.plugin.v1.PlatformActionRequest
+	(*BotControlRequest)(nil),            // 74: towncrier.plugin.v1.BotControlRequest
+	(*WSConnectRequest)(nil),             // 75: towncrier.plugin.v1.WSConnectRequest
+	(*WSSendRequest)(nil),                // 76: towncrier.plugin.v1.WSSendRequest
+	(*WSCloseRequest)(nil),               // 77: towncrier.plugin.v1.WSCloseRequest
+	(*QueryEventLogsRequest)(nil),        // 78: towncrier.plugin.v1.QueryEventLogsRequest
+	(*ListSessionsRequest)(nil),          // 79: towncrier.plugin.v1.ListSessionsRequest
+	(*SaveExportFileRequest)(nil),        // 80: towncrier.plugin.v1.SaveExportFileRequest
+	(*GetChatFilterConfigRequest)(nil),   // 81: towncrier.plugin.v1.GetChatFilterConfigRequest
+	(*LLMChatRequest)(nil),               // 82: towncrier.plugin.v1.LLMChatRequest
 }
 var file_plugin_v1_envelope_proto_depIdxs = []int32{
 	14, // 0: towncrier.plugin.v1.ManifestResponse.manifest:type_name -> towncrier.plugin.v1.Manifest
@@ -2223,67 +2260,69 @@ var file_plugin_v1_envelope_proto_depIdxs = []int32{
 	36, // 27: towncrier.plugin.v1.HostCallResponse.list_sessions:type_name -> towncrier.plugin.v1.ListSessionsResponse
 	37, // 28: towncrier.plugin.v1.HostCallResponse.save_export_file:type_name -> towncrier.plugin.v1.SaveExportFileResponse
 	38, // 29: towncrier.plugin.v1.HostCallResponse.chat_filter_config:type_name -> towncrier.plugin.v1.GetChatFilterConfigResponse
-	0,  // 30: towncrier.plugin.v1.HostEnvelope.get_manifest:type_name -> towncrier.plugin.v1.GetManifestRequest
-	2,  // 31: towncrier.plugin.v1.HostEnvelope.init:type_name -> towncrier.plugin.v1.InitRequest
-	3,  // 32: towncrier.plugin.v1.HostEnvelope.shutdown:type_name -> towncrier.plugin.v1.ShutdownRequest
-	5,  // 33: towncrier.plugin.v1.HostEnvelope.on_event:type_name -> towncrier.plugin.v1.OnEventRequest
-	6,  // 34: towncrier.plugin.v1.HostEnvelope.on_timer:type_name -> towncrier.plugin.v1.OnTimerRequest
-	7,  // 35: towncrier.plugin.v1.HostEnvelope.on_global_settings:type_name -> towncrier.plugin.v1.OnGlobalSettingsRequest
-	8,  // 36: towncrier.plugin.v1.HostEnvelope.on_config_action:type_name -> towncrier.plugin.v1.OnConfigActionRequest
-	9,  // 37: towncrier.plugin.v1.HostEnvelope.on_http_result:type_name -> towncrier.plugin.v1.OnHTTPResultRequest
-	11, // 38: towncrier.plugin.v1.HostEnvelope.host_call_response:type_name -> towncrier.plugin.v1.HostCallResponse
-	39, // 39: towncrier.plugin.v1.HostEnvelope.render_view:type_name -> towncrier.plugin.v1.RenderViewRequest
-	40, // 40: towncrier.plugin.v1.HostEnvelope.on_ui_event:type_name -> towncrier.plugin.v1.UIEvent
-	41, // 41: towncrier.plugin.v1.HostEnvelope.run_action:type_name -> towncrier.plugin.v1.RunActionRequest
-	42, // 42: towncrier.plugin.v1.HostEnvelope.before_tts:type_name -> towncrier.plugin.v1.BeforeTTSRequest
-	43, // 43: towncrier.plugin.v1.HostEnvelope.get_overlay_asset:type_name -> towncrier.plugin.v1.GetOverlayAssetRequest
-	44, // 44: towncrier.plugin.v1.HostEnvelope.on_overlay_style_changed:type_name -> towncrier.plugin.v1.OnOverlayStyleChangedRequest
-	10, // 45: towncrier.plugin.v1.HostEnvelope.on_ws_event:type_name -> towncrier.plugin.v1.OnWSEventRequest
-	4,  // 46: towncrier.plugin.v1.PluginEnvelope.ack:type_name -> towncrier.plugin.v1.AckResponse
-	1,  // 47: towncrier.plugin.v1.PluginEnvelope.manifest:type_name -> towncrier.plugin.v1.ManifestResponse
-	45, // 48: towncrier.plugin.v1.PluginEnvelope.log:type_name -> towncrier.plugin.v1.LogRequest
-	46, // 49: towncrier.plugin.v1.PluginEnvelope.get_global_settings:type_name -> towncrier.plugin.v1.GetGlobalSettingsRequest
-	47, // 50: towncrier.plugin.v1.PluginEnvelope.save_global_settings:type_name -> towncrier.plugin.v1.SaveGlobalSettingsRequest
-	48, // 51: towncrier.plugin.v1.PluginEnvelope.set_timer:type_name -> towncrier.plugin.v1.SetTimerRequest
-	49, // 52: towncrier.plugin.v1.PluginEnvelope.http_request:type_name -> towncrier.plugin.v1.HTTPRequest
-	50, // 53: towncrier.plugin.v1.PluginEnvelope.speak:type_name -> towncrier.plugin.v1.SpeakRequest
-	51, // 54: towncrier.plugin.v1.PluginEnvelope.kv_get:type_name -> towncrier.plugin.v1.KVGetRequest
-	52, // 55: towncrier.plugin.v1.PluginEnvelope.kv_set:type_name -> towncrier.plugin.v1.KVSetRequest
-	53, // 56: towncrier.plugin.v1.PluginEnvelope.kv_delete:type_name -> towncrier.plugin.v1.KVDeleteRequest
-	54, // 57: towncrier.plugin.v1.PluginEnvelope.kv_list:type_name -> towncrier.plugin.v1.KVListRequest
-	55, // 58: towncrier.plugin.v1.PluginEnvelope.overlay_broadcast:type_name -> towncrier.plugin.v1.OverlayBroadcastRequest
-	56, // 59: towncrier.plugin.v1.PluginEnvelope.ui_snapshot:type_name -> towncrier.plugin.v1.UISnapshot
-	57, // 60: towncrier.plugin.v1.PluginEnvelope.ui_patch:type_name -> towncrier.plugin.v1.UIPatchBatch
-	58, // 61: towncrier.plugin.v1.PluginEnvelope.run_action_response:type_name -> towncrier.plugin.v1.RunActionResponse
-	59, // 62: towncrier.plugin.v1.PluginEnvelope.before_tts_response:type_name -> towncrier.plugin.v1.BeforeTTSResponse
-	60, // 63: towncrier.plugin.v1.PluginEnvelope.get_overlay_asset_response:type_name -> towncrier.plugin.v1.GetOverlayAssetResponse
-	56, // 64: towncrier.plugin.v1.PluginEnvelope.push_ui_snapshot:type_name -> towncrier.plugin.v1.UISnapshot
-	57, // 65: towncrier.plugin.v1.PluginEnvelope.push_ui_patch:type_name -> towncrier.plugin.v1.UIPatchBatch
-	61, // 66: towncrier.plugin.v1.PluginEnvelope.send_chat:type_name -> towncrier.plugin.v1.SendChatRequest
-	62, // 67: towncrier.plugin.v1.PluginEnvelope.moderate:type_name -> towncrier.plugin.v1.ModerateRequest
-	63, // 68: towncrier.plugin.v1.PluginEnvelope.get_var:type_name -> towncrier.plugin.v1.GetVarRequest
-	64, // 69: towncrier.plugin.v1.PluginEnvelope.set_var:type_name -> towncrier.plugin.v1.SetVarRequest
-	65, // 70: towncrier.plugin.v1.PluginEnvelope.emit_trigger:type_name -> towncrier.plugin.v1.EmitTriggerRequest
-	66, // 71: towncrier.plugin.v1.PluginEnvelope.run_bot_action:type_name -> towncrier.plugin.v1.RunBotActionRequest
-	67, // 72: towncrier.plugin.v1.PluginEnvelope.update_action_visual:type_name -> towncrier.plugin.v1.ActionVisualState
-	68, // 73: towncrier.plugin.v1.PluginEnvelope.obs_request:type_name -> towncrier.plugin.v1.OBSRequest
-	69, // 74: towncrier.plugin.v1.PluginEnvelope.play_sound:type_name -> towncrier.plugin.v1.PlaySoundRequest
-	70, // 75: towncrier.plugin.v1.PluginEnvelope.group_request:type_name -> towncrier.plugin.v1.GroupRequest
-	71, // 76: towncrier.plugin.v1.PluginEnvelope.list_vars:type_name -> towncrier.plugin.v1.ListVarsRequest
-	72, // 77: towncrier.plugin.v1.PluginEnvelope.platform_action:type_name -> towncrier.plugin.v1.PlatformActionRequest
-	73, // 78: towncrier.plugin.v1.PluginEnvelope.bot_control:type_name -> towncrier.plugin.v1.BotControlRequest
-	74, // 79: towncrier.plugin.v1.PluginEnvelope.ws_connect:type_name -> towncrier.plugin.v1.WSConnectRequest
-	75, // 80: towncrier.plugin.v1.PluginEnvelope.ws_send:type_name -> towncrier.plugin.v1.WSSendRequest
-	76, // 81: towncrier.plugin.v1.PluginEnvelope.ws_close:type_name -> towncrier.plugin.v1.WSCloseRequest
-	77, // 82: towncrier.plugin.v1.PluginEnvelope.query_event_logs:type_name -> towncrier.plugin.v1.QueryEventLogsRequest
-	78, // 83: towncrier.plugin.v1.PluginEnvelope.list_sessions:type_name -> towncrier.plugin.v1.ListSessionsRequest
-	79, // 84: towncrier.plugin.v1.PluginEnvelope.save_export_file:type_name -> towncrier.plugin.v1.SaveExportFileRequest
-	80, // 85: towncrier.plugin.v1.PluginEnvelope.get_chat_filter_config:type_name -> towncrier.plugin.v1.GetChatFilterConfigRequest
-	86, // [86:86] is the sub-list for method output_type
-	86, // [86:86] is the sub-list for method input_type
-	86, // [86:86] is the sub-list for extension type_name
-	86, // [86:86] is the sub-list for extension extendee
-	0,  // [0:86] is the sub-list for field type_name
+	39, // 30: towncrier.plugin.v1.HostCallResponse.llm_chat:type_name -> towncrier.plugin.v1.LLMChatResponse
+	0,  // 31: towncrier.plugin.v1.HostEnvelope.get_manifest:type_name -> towncrier.plugin.v1.GetManifestRequest
+	2,  // 32: towncrier.plugin.v1.HostEnvelope.init:type_name -> towncrier.plugin.v1.InitRequest
+	3,  // 33: towncrier.plugin.v1.HostEnvelope.shutdown:type_name -> towncrier.plugin.v1.ShutdownRequest
+	5,  // 34: towncrier.plugin.v1.HostEnvelope.on_event:type_name -> towncrier.plugin.v1.OnEventRequest
+	6,  // 35: towncrier.plugin.v1.HostEnvelope.on_timer:type_name -> towncrier.plugin.v1.OnTimerRequest
+	7,  // 36: towncrier.plugin.v1.HostEnvelope.on_global_settings:type_name -> towncrier.plugin.v1.OnGlobalSettingsRequest
+	8,  // 37: towncrier.plugin.v1.HostEnvelope.on_config_action:type_name -> towncrier.plugin.v1.OnConfigActionRequest
+	9,  // 38: towncrier.plugin.v1.HostEnvelope.on_http_result:type_name -> towncrier.plugin.v1.OnHTTPResultRequest
+	11, // 39: towncrier.plugin.v1.HostEnvelope.host_call_response:type_name -> towncrier.plugin.v1.HostCallResponse
+	40, // 40: towncrier.plugin.v1.HostEnvelope.render_view:type_name -> towncrier.plugin.v1.RenderViewRequest
+	41, // 41: towncrier.plugin.v1.HostEnvelope.on_ui_event:type_name -> towncrier.plugin.v1.UIEvent
+	42, // 42: towncrier.plugin.v1.HostEnvelope.run_action:type_name -> towncrier.plugin.v1.RunActionRequest
+	43, // 43: towncrier.plugin.v1.HostEnvelope.before_tts:type_name -> towncrier.plugin.v1.BeforeTTSRequest
+	44, // 44: towncrier.plugin.v1.HostEnvelope.get_overlay_asset:type_name -> towncrier.plugin.v1.GetOverlayAssetRequest
+	45, // 45: towncrier.plugin.v1.HostEnvelope.on_overlay_style_changed:type_name -> towncrier.plugin.v1.OnOverlayStyleChangedRequest
+	10, // 46: towncrier.plugin.v1.HostEnvelope.on_ws_event:type_name -> towncrier.plugin.v1.OnWSEventRequest
+	4,  // 47: towncrier.plugin.v1.PluginEnvelope.ack:type_name -> towncrier.plugin.v1.AckResponse
+	1,  // 48: towncrier.plugin.v1.PluginEnvelope.manifest:type_name -> towncrier.plugin.v1.ManifestResponse
+	46, // 49: towncrier.plugin.v1.PluginEnvelope.log:type_name -> towncrier.plugin.v1.LogRequest
+	47, // 50: towncrier.plugin.v1.PluginEnvelope.get_global_settings:type_name -> towncrier.plugin.v1.GetGlobalSettingsRequest
+	48, // 51: towncrier.plugin.v1.PluginEnvelope.save_global_settings:type_name -> towncrier.plugin.v1.SaveGlobalSettingsRequest
+	49, // 52: towncrier.plugin.v1.PluginEnvelope.set_timer:type_name -> towncrier.plugin.v1.SetTimerRequest
+	50, // 53: towncrier.plugin.v1.PluginEnvelope.http_request:type_name -> towncrier.plugin.v1.HTTPRequest
+	51, // 54: towncrier.plugin.v1.PluginEnvelope.speak:type_name -> towncrier.plugin.v1.SpeakRequest
+	52, // 55: towncrier.plugin.v1.PluginEnvelope.kv_get:type_name -> towncrier.plugin.v1.KVGetRequest
+	53, // 56: towncrier.plugin.v1.PluginEnvelope.kv_set:type_name -> towncrier.plugin.v1.KVSetRequest
+	54, // 57: towncrier.plugin.v1.PluginEnvelope.kv_delete:type_name -> towncrier.plugin.v1.KVDeleteRequest
+	55, // 58: towncrier.plugin.v1.PluginEnvelope.kv_list:type_name -> towncrier.plugin.v1.KVListRequest
+	56, // 59: towncrier.plugin.v1.PluginEnvelope.overlay_broadcast:type_name -> towncrier.plugin.v1.OverlayBroadcastRequest
+	57, // 60: towncrier.plugin.v1.PluginEnvelope.ui_snapshot:type_name -> towncrier.plugin.v1.UISnapshot
+	58, // 61: towncrier.plugin.v1.PluginEnvelope.ui_patch:type_name -> towncrier.plugin.v1.UIPatchBatch
+	59, // 62: towncrier.plugin.v1.PluginEnvelope.run_action_response:type_name -> towncrier.plugin.v1.RunActionResponse
+	60, // 63: towncrier.plugin.v1.PluginEnvelope.before_tts_response:type_name -> towncrier.plugin.v1.BeforeTTSResponse
+	61, // 64: towncrier.plugin.v1.PluginEnvelope.get_overlay_asset_response:type_name -> towncrier.plugin.v1.GetOverlayAssetResponse
+	57, // 65: towncrier.plugin.v1.PluginEnvelope.push_ui_snapshot:type_name -> towncrier.plugin.v1.UISnapshot
+	58, // 66: towncrier.plugin.v1.PluginEnvelope.push_ui_patch:type_name -> towncrier.plugin.v1.UIPatchBatch
+	62, // 67: towncrier.plugin.v1.PluginEnvelope.send_chat:type_name -> towncrier.plugin.v1.SendChatRequest
+	63, // 68: towncrier.plugin.v1.PluginEnvelope.moderate:type_name -> towncrier.plugin.v1.ModerateRequest
+	64, // 69: towncrier.plugin.v1.PluginEnvelope.get_var:type_name -> towncrier.plugin.v1.GetVarRequest
+	65, // 70: towncrier.plugin.v1.PluginEnvelope.set_var:type_name -> towncrier.plugin.v1.SetVarRequest
+	66, // 71: towncrier.plugin.v1.PluginEnvelope.emit_trigger:type_name -> towncrier.plugin.v1.EmitTriggerRequest
+	67, // 72: towncrier.plugin.v1.PluginEnvelope.run_bot_action:type_name -> towncrier.plugin.v1.RunBotActionRequest
+	68, // 73: towncrier.plugin.v1.PluginEnvelope.update_action_visual:type_name -> towncrier.plugin.v1.ActionVisualState
+	69, // 74: towncrier.plugin.v1.PluginEnvelope.obs_request:type_name -> towncrier.plugin.v1.OBSRequest
+	70, // 75: towncrier.plugin.v1.PluginEnvelope.play_sound:type_name -> towncrier.plugin.v1.PlaySoundRequest
+	71, // 76: towncrier.plugin.v1.PluginEnvelope.group_request:type_name -> towncrier.plugin.v1.GroupRequest
+	72, // 77: towncrier.plugin.v1.PluginEnvelope.list_vars:type_name -> towncrier.plugin.v1.ListVarsRequest
+	73, // 78: towncrier.plugin.v1.PluginEnvelope.platform_action:type_name -> towncrier.plugin.v1.PlatformActionRequest
+	74, // 79: towncrier.plugin.v1.PluginEnvelope.bot_control:type_name -> towncrier.plugin.v1.BotControlRequest
+	75, // 80: towncrier.plugin.v1.PluginEnvelope.ws_connect:type_name -> towncrier.plugin.v1.WSConnectRequest
+	76, // 81: towncrier.plugin.v1.PluginEnvelope.ws_send:type_name -> towncrier.plugin.v1.WSSendRequest
+	77, // 82: towncrier.plugin.v1.PluginEnvelope.ws_close:type_name -> towncrier.plugin.v1.WSCloseRequest
+	78, // 83: towncrier.plugin.v1.PluginEnvelope.query_event_logs:type_name -> towncrier.plugin.v1.QueryEventLogsRequest
+	79, // 84: towncrier.plugin.v1.PluginEnvelope.list_sessions:type_name -> towncrier.plugin.v1.ListSessionsRequest
+	80, // 85: towncrier.plugin.v1.PluginEnvelope.save_export_file:type_name -> towncrier.plugin.v1.SaveExportFileRequest
+	81, // 86: towncrier.plugin.v1.PluginEnvelope.get_chat_filter_config:type_name -> towncrier.plugin.v1.GetChatFilterConfigRequest
+	82, // 87: towncrier.plugin.v1.PluginEnvelope.llm_chat:type_name -> towncrier.plugin.v1.LLMChatRequest
+	88, // [88:88] is the sub-list for method output_type
+	88, // [88:88] is the sub-list for method input_type
+	88, // [88:88] is the sub-list for extension type_name
+	88, // [88:88] is the sub-list for extension extendee
+	0,  // [0:88] is the sub-list for field type_name
 }
 
 func init() { file_plugin_v1_envelope_proto_init() }
@@ -2294,6 +2333,7 @@ func file_plugin_v1_envelope_proto_init() {
 	file_plugin_v1_bot_proto_init()
 	file_plugin_v1_eventlog_proto_init()
 	file_plugin_v1_export_proto_init()
+	file_plugin_v1_llm_proto_init()
 	file_plugin_v1_manifest_proto_init()
 	file_plugin_v1_ui_proto_init()
 	file_plugin_v1_version_proto_init()
@@ -2320,6 +2360,7 @@ func file_plugin_v1_envelope_proto_init() {
 		(*HostCallResponse_ListSessions)(nil),
 		(*HostCallResponse_SaveExportFile)(nil),
 		(*HostCallResponse_ChatFilterConfig)(nil),
+		(*HostCallResponse_LlmChat)(nil),
 	}
 	file_plugin_v1_envelope_proto_msgTypes[12].OneofWrappers = []any{
 		(*HostEnvelope_GetManifest)(nil),
@@ -2380,6 +2421,7 @@ func file_plugin_v1_envelope_proto_init() {
 		(*PluginEnvelope_ListSessions)(nil),
 		(*PluginEnvelope_SaveExportFile)(nil),
 		(*PluginEnvelope_GetChatFilterConfig)(nil),
+		(*PluginEnvelope_LlmChat)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

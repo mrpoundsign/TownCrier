@@ -26,6 +26,8 @@ const (
 	pagesPerMB            = 16
 	defaultWasmTimeout    = 5 * time.Second
 	configActionTimeout   = 20 * time.Second
+	wasmActionTimeout     = 30 * time.Second
+	wasmShutdownTimeout   = 1 * time.Second
 	minTimerInterval      = 250 * time.Millisecond
 	maxTimersPerPlugin    = 16
 	maxWasmPayloadBytes   = 16 * 1024 * 1024
@@ -265,8 +267,11 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 	}
 
 	timeout := defaultWasmTimeout
-	if _, isConfigAct := env.Payload.(*pluginv1.HostEnvelope_OnConfigAction); isConfigAct {
+	switch env.Payload.(type) {
+	case *pluginv1.HostEnvelope_OnConfigAction:
 		timeout = configActionTimeout
+	case *pluginv1.HostEnvelope_RunAction:
+		timeout = wasmActionTimeout
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		if rem := time.Until(deadline); rem > 0 && rem < timeout {
@@ -277,6 +282,10 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 	b.callMu.Lock()
 	defer b.callMu.Unlock()
 
+	return b.dispatchLocked(ctx, reqBytes, timeout, true)
+}
+
+func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeout time.Duration, notifyOnFailure bool) (*pluginv1.PluginEnvelope, error) {
 	if b.closed || b.mod == nil || b.allocFn == nil || b.dispatchFn == nil {
 		return nil, errors.New("wasm plugin module is closed")
 	}
@@ -287,7 +296,11 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 	allocSize := max(uint64(len(reqBytes)), 1)
 	allocRes, err := b.allocFn.Call(callCtx, allocSize)
 	if err != nil || len(allocRes) == 0 || allocRes[0] == 0 {
-		return nil, b.handleCallFailure(fmt.Errorf("tc_alloc failed: %w", err))
+		err = fmt.Errorf("tc_alloc failed: %w", err)
+		if notifyOnFailure {
+			return nil, b.handleCallFailure(err)
+		}
+		return nil, err
 	}
 	reqPtr := uint32(allocRes[0])
 	defer b.freeGuestPtr(reqPtr)
@@ -298,7 +311,11 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 
 	dispRes, err := b.dispatchFn.Call(callCtx, uint64(reqPtr), uint64(len(reqBytes)))
 	if err != nil {
-		return nil, b.handleCallFailure(fmt.Errorf("tc_dispatch failed: %w", err))
+		err = fmt.Errorf("tc_dispatch failed: %w", err)
+		if notifyOnFailure {
+			return nil, b.handleCallFailure(err)
+		}
+		return nil, err
 	}
 	if len(dispRes) == 0 {
 		return nil, errors.New("tc_dispatch returned no result")
@@ -429,10 +446,21 @@ func (b *wasmBackend) closeRuntimeOnly() error {
 }
 
 func (b *wasmBackend) Close() error {
+	b.stopAllTimers()
+
 	b.callMu.Lock()
 	if b.closed {
 		b.callMu.Unlock()
 		return nil
+	}
+	if b.mod != nil && b.allocFn != nil && b.dispatchFn != nil && b.lifeCtx != nil && b.lifeCtx.Err() == nil {
+		if reqBytes, err := proto.Marshal(&pluginv1.HostEnvelope{
+			Payload: &pluginv1.HostEnvelope_Shutdown{Shutdown: &pluginv1.ShutdownRequest{}},
+		}); err == nil && len(reqBytes) <= maxWasmPayloadBytes {
+			shutCtx, cancel := context.WithTimeout(b.lifeCtx, wasmShutdownTimeout)
+			_, _ = b.dispatchLocked(shutCtx, reqBytes, wasmShutdownTimeout, false)
+			cancel()
+		}
 	}
 	b.closed = true
 	b.wasmData = nil
