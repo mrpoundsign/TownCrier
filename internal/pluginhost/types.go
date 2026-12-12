@@ -58,6 +58,7 @@ type HostCallbacks struct {
 	OnListSessions        func(ctx context.Context, pluginUUID string, req *pluginv1.ListSessionsRequest) (*pluginv1.ListSessionsResponse, error)
 	OnGetChatFilterConfig func(ctx context.Context, pluginUUID string) (*pluginv1.GetChatFilterConfigResponse, error)
 	OnLLMChat             func(ctx context.Context, pluginUUID string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error)
+	OnGetOverlayTheme     func(ctx context.Context, pluginUUID string) (*pluginv1.GetOverlayThemeResponse, error)
 }
 
 // Options configures a pluginhost.Manager.

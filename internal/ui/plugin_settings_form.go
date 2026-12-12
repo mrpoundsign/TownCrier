@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -62,7 +64,7 @@ func (f *pluginSettingsForm) Build() fyne.CanvasObject {
 
 	saveBtn := widget.NewButtonWithIcon("Save Settings", theme.DocumentSaveIcon(), func() {
 		vals, clears := f.collect()
-		if err := f.mgr.SaveGlobalSettingsFromUI(f.pluginUUID, vals, clears); err != nil {
+		if err := f.mgr.SaveGlobalSettingsWithSchemaFromUI(f.pluginUUID, f.schema, vals, clears); err != nil {
 			f.reportStatus("Save failed: " + err.Error())
 			return
 		}
@@ -81,6 +83,8 @@ func (f *pluginSettingsForm) Build() fyne.CanvasObject {
 			switch sf.GetType() {
 			case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_PASSWORD:
 				clears = append(clears, sf.GetKey())
+			case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE:
+				vals[sf.GetKey()] = ""
 			case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_INFO,
 				pluginv1.SettingFieldType_SETTING_FIELD_TYPE_LINK,
 				pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BUTTON:
@@ -91,7 +95,7 @@ func (f *pluginSettingsForm) Build() fyne.CanvasObject {
 				}
 			}
 		}
-		if err := f.mgr.SaveGlobalSettingsFromUI(f.pluginUUID, vals, clears); err != nil {
+		if err := f.mgr.SaveGlobalSettingsWithSchemaFromUI(f.pluginUUID, f.schema, vals, clears); err != nil {
 			f.reportStatus("Reset failed: " + err.Error())
 			return
 		}
@@ -401,6 +405,48 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 			},
 		}
 		rows = append(rows, btn)
+
+	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE:
+		ent := widget.NewEntry()
+		ent.SetPlaceHolder(sf.GetPlaceholder())
+		ent.SetText(settingStringValue(curVal))
+		browseBtn := widget.NewButtonWithIcon("Browse…", theme.FolderOpenIcon(), func() {
+			if f.win == nil {
+				return
+			}
+			exts := sf.GetFileExtensions()
+			if len(exts) == 0 {
+				dialog.ShowFolderOpen(func(uri fyne.ListableURI, err error) {
+					if err != nil || uri == nil {
+						return
+					}
+					ent.SetText(filepath.Clean(uri.Path()))
+				}, f.win)
+				return
+			}
+			openDlg := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
+				if err != nil || reader == nil {
+					return
+				}
+				p := reader.URI().Path()
+				_ = reader.Close()
+				ent.SetText(filepath.Clean(p))
+			}, f.win)
+			openDlg.SetFilter(storage.NewExtensionFileFilter(exts))
+			openDlg.Show()
+		})
+		if f.win == nil {
+			browseBtn.Disable()
+		}
+		f.bindings[key] = &pluginFormBinding{
+			field:      sf,
+			getValue:   func() any { return ent.Text },
+			applyValue: func(sv *pluginv1.SettingValue) { ent.SetText(settingStringValue(sv)) },
+		}
+		rows = append(rows,
+			widget.NewLabelWithStyle(label, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			container.NewBorder(nil, nil, nil, browseBtn, ent),
+		)
 
 	default:
 		ent := widget.NewEntry()

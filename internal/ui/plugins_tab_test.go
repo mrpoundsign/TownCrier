@@ -28,6 +28,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
 
@@ -366,4 +367,97 @@ func TestBrowseCuratedDialogRefreshesAndResizesAfterAsyncLoad(t *testing.T) {
 		require.Contains(t, finalTexts, "Catalog Error")
 		require.Contains(t, finalTexts, "catalog unavailable")
 	})
+}
+
+func TestPluginSettingsForm_FileFieldRendersEntryAndBrowseButton(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	w := fyneApp.NewWindow("TestFileSetting")
+
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	store, err := config.NewFileStore(loc)
+	require.NoError(t, err)
+
+	cfg := config.DefaultConfig()
+	uuid := "com.example.fileform"
+	cfg.Plugins.PluginSettings[uuid] = map[string]any{
+		"export_dir": filepath.Join(tmpDir, "exports"),
+	}
+	mgr := pluginhost.NewManager(pluginhost.Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: pluginhost.HostCallbacks{
+			GetConfig: func() *config.Config { return cfg },
+			UpdateConfig: func(fn func(c *config.Config)) error {
+				fn(cfg)
+				return store.Save(cfg)
+			},
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	schema := []*pluginv1.SettingField{
+		{
+			Key:         "export_dir",
+			Label:       "Output Location",
+			Type:        pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE,
+			Section:     "End-Stream Scene",
+			Placeholder: "Folder or file path",
+		},
+	}
+	form := newPluginSettingsForm(w, mgr, uuid, schema, nil)
+	obj := form.Build()
+	require.NotNil(t, obj)
+
+	var entries []*widget.Entry
+	var buttons map[string]*widget.Button
+	_, buttons, _, _ = inspectCuratedOverlay(obj)
+	var collectEntries func(fyne.CanvasObject)
+	collectEntries = func(o fyne.CanvasObject) {
+		if o == nil {
+			return
+		}
+		if e, ok := o.(*widget.Entry); ok {
+			entries = append(entries, e)
+			return
+		}
+		if c, ok := o.(*fyne.Container); ok {
+			for _, ch := range c.Objects {
+				collectEntries(ch)
+			}
+			return
+		}
+		if wd, ok := o.(fyne.Widget); ok {
+			for _, ch := range test.WidgetRenderer(wd).Objects() {
+				collectEntries(ch)
+			}
+		}
+	}
+	collectEntries(obj)
+
+	require.Len(t, entries, 1)
+	require.Equal(t, filepath.Join(tmpDir, "exports"), entries[0].Text)
+	require.Contains(t, buttons, "Browse…")
+
+	// Saving through the form approves the FILE destination; Reset Defaults must clear FILE destinations
+	// (never trusting a manifest-supplied DefaultValue).
+	schema[0].DefaultValue = &pluginv1.SettingValue{
+		Kind: &pluginv1.SettingValue_StringVal{StringVal: filepath.Join(tmpDir, "manifest_default")},
+	}
+	saveBtn, hasSave := buttons["Save Settings"]
+	require.True(t, hasSave)
+	fyne.DoAndWait(func() {
+		test.Tap(saveBtn)
+	})
+	require.Equal(t, filepath.Join(tmpDir, "exports"), cfg.Plugins.ApprovedExportPaths[uuid]["export_dir"])
+
+	resetBtn, hasReset := buttons["Reset Defaults"]
+	require.True(t, hasReset)
+	fyne.DoAndWait(func() {
+		test.Tap(resetBtn)
+	})
+	require.Empty(t, cfg.Plugins.PluginSettings[uuid]["export_dir"])
+	_, stillApproved := cfg.Plugins.ApprovedExportPaths[uuid]["export_dir"]
+	require.False(t, stillApproved, "Reset Defaults must clear ApprovedExportPaths for FILE settings")
 }

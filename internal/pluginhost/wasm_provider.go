@@ -29,6 +29,7 @@ const (
 	defaultWasmTimeout    = 5 * time.Second
 	configActionTimeout   = 20 * time.Second
 	wasmActionTimeout     = 60 * time.Second
+	wasmLLMActionTimeout  = 180 * time.Second
 	wasmShutdownTimeout   = 1 * time.Second
 	minTimerInterval      = 250 * time.Millisecond
 	maxTimersPerPlugin    = 16
@@ -48,7 +49,11 @@ type wasmBackend struct {
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
 
-	callMu          sync.Mutex
+	dispatchMu     sync.RWMutex
+	dispatchCtx    context.Context
+	dispatchCancel context.CancelFunc
+
+	callSem         chan struct{}
 	rt              wazero.Runtime
 	mod             api.Module
 	allocFn         api.Function
@@ -63,10 +68,29 @@ type wasmBackend struct {
 	timers   map[string]wasmTimerHandle
 }
 
+func (b *wasmBackend) acquireCallLock(ctx context.Context) error {
+	select {
+	case b.callSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (b *wasmBackend) releaseCallLock() {
+	<-b.callSem
+}
+
+func (b *wasmBackend) currentDispatchContext() (context.Context, context.CancelFunc) {
+	b.dispatchMu.RLock()
+	defer b.dispatchMu.RUnlock()
+	return b.dispatchCtx, b.dispatchCancel
+}
+
 func (b *wasmBackend) markInitialized() {
-	b.callMu.Lock()
+	b.callSem <- struct{}{}
 	b.initialized = true
-	b.callMu.Unlock()
+	<-b.callSem
 }
 
 // wazeroVersionPrimeOnce works around an upstream data race in wazero@v1.12.0's
@@ -87,6 +111,7 @@ func newWasmBackend(mgr *Manager, entry *pluginEntry, path string, wasmBytes []b
 		entry:    entry,
 		path:     path,
 		wasmData: wasmBytes,
+		callSem:  make(chan struct{}, 1),
 		timers:   make(map[string]wasmTimerHandle),
 	}
 
@@ -113,8 +138,13 @@ func newWasmBackend(mgr *Manager, entry *pluginEntry, path string, wasmBytes []b
 func (b *wasmBackend) instantiateWithMemory(memoryMB uint32) (*pluginv1.Manifest, *pluginv1.APIError, error) {
 	pages := min(max(memoryMB, defaultWasmMemoryMB), maxWasmMemoryMB) * pagesPerMB
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	dispCtx, dispCancel := context.WithCancel(lifeCtx)
 	b.lifeCtx = lifeCtx
 	b.lifeCancel = lifeCancel
+	b.dispatchMu.Lock()
+	b.dispatchCtx = dispCtx
+	b.dispatchCancel = dispCancel
+	b.dispatchMu.Unlock()
 
 	rtCfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(pages).
@@ -279,6 +309,37 @@ func (b *wasmBackend) instantiateHostModule(ctx context.Context, rt wazero.Runti
 	return err
 }
 
+func wasmEnvelopeTimeout(entry *pluginEntry, env *pluginv1.HostEnvelope) time.Duration {
+	useLLM := false
+	if entry != nil {
+		entry.mu.RLock()
+		if entry.manifest != nil && entry.manifest.GetPermissions().GetUseLlm() {
+			useLLM = true
+		}
+		entry.mu.RUnlock()
+	}
+	if env == nil {
+		return defaultWasmTimeout
+	}
+	switch env.Payload.(type) {
+	case *pluginv1.HostEnvelope_OnConfigAction:
+		if useLLM {
+			return wasmLLMActionTimeout
+		}
+		return configActionTimeout
+	case *pluginv1.HostEnvelope_RunAction:
+		if useLLM {
+			return wasmLLMActionTimeout
+		}
+		return wasmActionTimeout
+	case *pluginv1.HostEnvelope_OnTimer:
+		if useLLM {
+			return wasmActionTimeout
+		}
+	}
+	return defaultWasmTimeout
+}
+
 func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
 	if env == nil {
 		return nil, errors.New("nil HostEnvelope")
@@ -291,31 +352,30 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 		return nil, fmt.Errorf("request payload exceeds %d bytes", maxWasmPayloadBytes)
 	}
 
-	timeout := defaultWasmTimeout
-	switch env.Payload.(type) {
-	case *pluginv1.HostEnvelope_OnConfigAction:
-		timeout = configActionTimeout
-	case *pluginv1.HostEnvelope_RunAction:
-		timeout = wasmActionTimeout
-	case *pluginv1.HostEnvelope_OnTimer:
-		if b.entry != nil {
-			b.entry.mu.RLock()
-			if b.entry.manifest != nil && b.entry.manifest.GetPermissions().GetUseLlm() {
-				timeout = wasmActionTimeout
-			}
-			b.entry.mu.RUnlock()
-		}
-	}
+	timeout := wasmEnvelopeTimeout(b.entry, env)
 	if deadline, ok := ctx.Deadline(); ok {
 		if rem := time.Until(deadline); rem > 0 && rem < timeout {
 			timeout = rem
 		}
 	}
 
-	b.callMu.Lock()
-	defer b.callMu.Unlock()
+	waitCtx, waitCancel := context.WithTimeout(ctx, timeout)
+	defer waitCancel()
+	if dispCtx, _ := b.currentDispatchContext(); dispCtx != nil {
+		stopLink := context.AfterFunc(dispCtx, waitCancel)
+		defer stopLink()
+	}
 
-	return b.dispatchLocked(ctx, reqBytes, timeout, true)
+	if err := b.acquireCallLock(waitCtx); err != nil {
+		return nil, err
+	}
+	defer b.releaseCallLock()
+
+	remTimeout := timeout
+	if dl, ok := waitCtx.Deadline(); ok {
+		remTimeout = max(time.Until(dl), time.Millisecond)
+	}
+	return b.dispatchLocked(waitCtx, reqBytes, remTimeout, true)
 }
 
 func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeout time.Duration, notifyOnFailure bool) (*pluginv1.PluginEnvelope, error) {
@@ -470,21 +530,29 @@ func (b *wasmBackend) dispatchTimer(tCtx context.Context, cleanID, ctxStr string
 	if err != nil {
 		return nil, fmt.Errorf("marshal OnTimer HostEnvelope: %w", err)
 	}
-	timeout := defaultWasmTimeout
-	if b.entry != nil {
-		b.entry.mu.RLock()
-		if b.entry.manifest != nil && b.entry.manifest.GetPermissions().GetUseLlm() {
-			timeout = wasmActionTimeout
-		}
-		b.entry.mu.RUnlock()
-	}
+	timeout := wasmEnvelopeTimeout(b.entry, &pluginv1.HostEnvelope{
+		Payload: &pluginv1.HostEnvelope_OnTimer{
+			OnTimer: &pluginv1.OnTimerRequest{TimerId: cleanID, Context: ctxStr},
+		},
+	})
 
-	b.callMu.Lock()
-	defer b.callMu.Unlock()
+	baseCtx, _ := b.currentDispatchContext()
+	if baseCtx == nil {
+		baseCtx = b.lifeCtx
+	}
+	waitCtx, waitCancel := context.WithTimeout(baseCtx, timeout)
+	defer waitCancel()
+	stopLink := context.AfterFunc(tCtx, waitCancel)
+	defer stopLink()
+
+	if err := b.acquireCallLock(waitCtx); err != nil {
+		return nil, nil
+	}
+	defer b.releaseCallLock()
 	if tCtx.Err() != nil {
 		return nil, nil
 	}
-	return b.dispatchLocked(b.lifeCtx, reqBytes, timeout, true)
+	return b.dispatchLocked(baseCtx, reqBytes, timeout, true)
 }
 
 func (b *wasmBackend) stopAllTimers() {
@@ -498,6 +566,9 @@ func (b *wasmBackend) stopAllTimers() {
 
 func (b *wasmBackend) closeRuntimeOnly() error {
 	b.stopAllTimers()
+	if _, dispCancel := b.currentDispatchContext(); dispCancel != nil {
+		dispCancel()
+	}
 	if b.lifeCancel != nil {
 		b.lifeCancel()
 	}
@@ -512,10 +583,32 @@ func (b *wasmBackend) closeRuntimeOnly() error {
 
 func (b *wasmBackend) Close() error {
 	b.stopAllTimers()
+	if _, dispCancel := b.currentDispatchContext(); dispCancel != nil {
+		dispCancel()
+	}
 
-	b.callMu.Lock()
+	shutAcquireCtx, cancel := context.WithTimeout(context.Background(), wasmShutdownTimeout)
+	err := b.acquireCallLock(shutAcquireCtx)
+	cancel()
+	if err != nil {
+		// Force-cancel lifeCtx if an in-flight call did not unwind on dispatchCtx alone.
+		if b.lifeCancel != nil {
+			b.lifeCancel()
+		}
+		forceCtx, forceCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		fErr := b.acquireCallLock(forceCtx)
+		forceCancel()
+		if fErr != nil {
+			return context.DeadlineExceeded
+		}
+		b.closed = true
+		b.wasmData = nil
+		b.releaseCallLock()
+		return b.closeRuntimeOnly()
+	}
+
 	if b.closed {
-		b.callMu.Unlock()
+		b.releaseCallLock()
 		return nil
 	}
 	if b.initialized && b.mod != nil && b.allocFn != nil && b.dispatchFn != nil && b.lifeCtx != nil && b.lifeCtx.Err() == nil {
@@ -529,7 +622,7 @@ func (b *wasmBackend) Close() error {
 	}
 	b.closed = true
 	b.wasmData = nil
-	b.callMu.Unlock()
+	b.releaseCallLock()
 
 	return b.closeRuntimeOnly()
 }
