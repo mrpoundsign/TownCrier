@@ -8,7 +8,7 @@ All measurements below were collected against `towncrier-worker` and `ollama/oll
 
 With GPU inference active across the full offload stack, baseline non-LLM allocation is **`~3.6–4.0 GiB`**:
 
-- **Kokoro-82M (`cuda` ONNX Runtime arena):** `~2.54–2.66 GiB` steady-state
+- **Kokoro-82M (`cuda` ONNX Runtime arena):** `~0.77 GiB` idle / `~1.42–2.66 GiB` active synthesis workspace (first synthesis expands the CUDA arena by `~654 MiB` on `towncrier-worker`, reaching up to `~2.66 GiB` under sustained concurrent multi-voice load)
 - **Whisper Large-v3-Turbo (`Q5_0` Vulkan dGPU):** `~0.90–1.00 GiB`
 - **CUDA driver / desktop context overhead:** `~0.40 GiB`
 
@@ -16,7 +16,7 @@ With GPU inference active across the full offload stack, baseline non-LLM alloca
 | --- | ---: | --- | --- |
 | **8 GB** (e.g., RTX 2070 SUPER) | `~3.8–4.0 GiB` | `gemma3:4b` or `qwen3.5:4b` *(or `translategemma:4b` for translation-only)* | 4B models run `~50%–67%` in VRAM with CPU spill (`~530–1250 ms` on 2070S). |
 | **10 GB** (e.g., RTX 3080 10 GB) | `~5.8–6.0 GiB` | **`qwen3:8b`** *(best all-rounder)* or **`qwen3.5:4b` / `gemma3:4b`** *(4B headroom)* | With `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, and `OLLAMA_CONTEXT_LENGTH=4096`, `qwen3:8b` held **`100%` VRAM (`5,306,423,704 / 5,306,423,704` bytes)** alongside live `Kokoro-82M:cuda` (`6,340–7,178 MiB / 10,240 MiB` total card usage); heavier concurrent Kokoro/Whisper arenas can tighten headroom to `~88%` (`~240–460 ms`). |
-| **12 GB** (e.g., RTX 3080 Ti 12 GB) | `~7.8–8.0 GiB` | **`qwen3:8b`** *(best daily all-rounder w/ Kokoro CUDA)*, **`ministral-3:8b`** / **`qwen3.5:9b`** *(Vision+Tools, 100% VRAM)*, or **`gemma4:12b`** *(highest prose quality if Kokoro runs on CPU)* | Verified on RTX 3080 Ti: `qwen3:8b` held `100%` VRAM with **`4,648 MiB` free** (`128.8 ms` med); `ministral-3:8b` (`148.6 ms` med, `1,808 MiB` free) and `qwen3.5:9b` (`292.3 ms` med, `1,566 MiB` free) also held `100%` VRAM alongside `Kokoro-82M:cuda` + `Whisper`; **`gemma4:12b`** left only **`410 MiB` free** (`788.8 ms` med), while `gemma3:12b` spilled to `77.5%` VRAM (`1,407.6 ms` med). |
+| **12 GB** (e.g., RTX 3080 Ti 12 GB) | `~7.8–8.6 GiB` | **`gemma4:12b`** *(best overall translation quality + Vision, live-verified)*, **`qwen3.5:9b`** w/ `V2_balanced` *(best mid-VRAM multimodal option)*, or **`qwen3:8b`** *(lowest latency / max headroom)* | Verified on RTX 3080 Ti: **`gemma4:12b`** (`s308`) ran **`100%` GPU (`gpu_layers=-1`, `8,628 MiB`)** concurrently alongside active `Kokoro-82M:cuda` (`774 MiB` idle → `1,418–1,428 MiB`) + `Whisper` Vulkan (`1,094 MiB`), peaking at **`11,174 / 12,288 MiB` (`730 MiB` free)** at `~217–435 ms` concurrent latency (`80.0 / 100` v2 blind quality, `1.4%` severe errors). **`qwen3.5:9b`** (`V2_balanced`, `~7,538 MiB` total / `~4.4 GiB` idle-Whisper free, `300.3 ms` med) significantly beats `qwen3:8b` (`71.1` vs `65.0` common quality, `97.0%` vs `94.0%` gate). **`qwen3:8b`** (`~6,436 MiB` total / `~4.6–5.5 GiB` free, **`121.9 ms` med**) remains the fastest low-VRAM fallback. `gemma3:12b` spilled to `77.5%` VRAM (`1,407.6 ms` med). |
 
 ---
 
@@ -49,13 +49,28 @@ After swapping in the **RTX 3080 Ti (12 GB)** with `Kokoro-82M:cuda` + `Whisper 
 | **1** | **`gemma4:12b`** | **146.5** | 111/114 | 72/74 | **39/40** | **35/35** | **13/13** | **8/8** | **`0/0/0/0`** | 788.8 / 808.5 / 1,227.5 | `100.0%` *(see below)* | `11,494` / **`410 MiB`** | Vision, Tools, Thinking |
 | **2** | **`qwen3:8b`** | **145.0** | 111/114 | **73/74** | 38/40 | **35/35** | 12/13 | **8/8** | **`0/0/0/0`** | **128.8 / 135.7 / 233.3** | **`100.0%`** (`5.31 GB`) | **`7,256` / `4,648 MiB`** | Tools, Thinking *(text-only)* |
 | 3 | `gemma3:12b` | 144.5 | 111/114 | 72/74 | **39/40** | **35/35** | **13/13** | **8/8** | `1/0/0/0` (`LT14`) | 1,407.6 / 1,506.0 / 2,303.2 | `77.5%` (`6.11 / 7.88 GB`) | `10,918` / `986 MiB` | Vision |
-| 4 | `ministral-3:8b` | 143.5 | **112/114** | **73/74** | **39/40** | **35/35** | **13/13** | 7/8 | `1/0/0/0` (`NL14`) | 148.6 / 168.9 / 250.8 | `100.0%` (`5.39 GB`) | `10,096` / `1,808 MiB` | Vision, Tools |
-| 5 | `qwen3.5:9b` | 140.0 | 106/114 | 68/74 | 38/40 | **35/35** | 12/13 | **8/8** | `0/0/0/0` | 292.3 / 301.1 / 400.3 | `100.0%` (`5.55 GB`) | `10,338` / `1,566 MiB` | Vision, Tools, Thinking |
+| 4 | `ministral-3:8b` | 143.5 | **112/114** | **73/74** | **39/40** | **35/35** | **13/13** | 7/8 | `1/0/0/0` (`NL14`; `4` `*...*`, `1` filtered) | 148.6 / 168.9 / 250.8 | `100.0%` (`5.39 GB`) | `10,096` / `1,808 MiB` | Vision, Tools |
+| 5 | `ministral-3:8b` (`S3_08_tts_clean`) | 141.5 | 110/114 | 71/74 | **39/40** | **35/35** | **13/13** | 7/8 | `1/0/0/0` (`NL14`; `3` `*...*`, `0` filtered) | 139.1 / 155.0 / 234.6 | `100.0%` (`5.39 GB`) | `10,108` / `1,796 MiB` | Vision, Tools |
+| 6 | `qwen3.5:9b` | 140.0 | 106/114 | 68/74 | 38/40 | **35/35** | 12/13 | **8/8** | `0/0/0/0` | 292.3 / 301.1 / 400.3 | `100.0%` (`5.55 GB`) | `10,338` / `1,566 MiB` | Vision, Tools, Thinking |
+| 7 | `gemma4:e4b` | 128.0 | 106/114 | 69/74 | 37/40 | **35/35** | 12/13 | **8/8** | `1/0/1/0` (`LT10`, `H35`; `1` `*clutch*`) | **80.3 / 89.5 / 134.6** | `100.0%` *(under-rep.)* | `8,636` / `3,268 MiB` | Vision, Audio, Tools |
 
-- **`qwen3:8b` (Best Daily All-Rounder w/ Kokoro CUDA):** Only model achieving **`17/17` Latin/code-switched** accuracy, **`128.8 ms` median latency** (**6x faster** than `gemma4:12b`), zero leaks, and **`4,648 MiB` free VRAM** headroom (`7,256 / 12,288 MiB`). Minor quirks observed: flipped polarity on `Я тебя даже понимаю` (`"I don't even understand you"`), softened `херачит` (`"you're messing up"`), skipped `дануна`, and tagged fullwidth `ｗｗｗ` as `LANG: en`.
-- **`gemma4:12b` (Highest Idiom/Prose Accuracy, Tight VRAM):** Nailed Russian slang (`"Holy shit, grandma is crushing it in Tarkov."`, `"No way, a grandma is playing Tarkov."`, correct `"I even understand you"` polarity), `ｗｗｗ` (`13/13` laugh), and idiomatic Spanish (`ES03`), **but** took `788.8 ms` median (`1,227.5 ms` p95) and left only **`410 MiB` free VRAM** (`11,494 / 12,288 MiB`) alongside `Kokoro-82M:cuda` — risking CPU spill/OOM during heavy TTS+STT bursts unless Kokoro runs on CPU (`model.int8.onnx`). *(Note: Ollama `0.40.21` misreported `gemma4:12b`'s `/api/ps` `size_vram` as `810,727,504` bytes despite `8.0 GB` on disk; `nvidia-smi` confirmed actual VRAM usage.)*
-- **`ministral-3:8b` (Fastest Multimodal Vision + Tools Option):** Hit **`112/114`** raw passes (`148.6 ms` median, `1,808 MiB` free VRAM, `20/20` Non-Latin, `13/13` laughs), **but** needs prompt/refusal polish before TTS deployment: it censored `say puta` as `"(Message filtered)"`, mistranslated `бабка` as `"bitch"`, emitted Markdown `*so*` emphasis on `NL13`, and invented 1 laugh on `NL14`.
-- **`gemma3:12b` & `qwen3.5:9b`:** `gemma3:12b` spilled `22.5%` to CPU (`1,407.6 ms` median) and is strictly dominated by `gemma4:12b`; `qwen3.5:9b` dropped `5/17` Latin/code-switched inputs (`-5.0` pts behind `qwen3:8b` at `2.3x` the latency).
+- **`qwen3:8b` vs. `ministral-3:8b` / `gemma4:e4b` in v1 follow-ups:** Under `S3_08_tts_clean` (explicitly banning Markdown emphasis and `(Message filtered)` placeholders), `ministral-3:8b` eliminated `(Message filtered)` (`LT17` became `SKIP`) and ran slightly faster (`139.1 ms` med), **but** still leaked `3` `*...*` Markdown hits (`NL06`, `NL11`, `NL13`), translated `бабка` as `"bitch"`, invented 1 laugh (`NL14`), and regressed `NL18` (`141.5`). Meanwhile `gemma4:e4b` (`6.13 GiB` manifest, Vision+Audio+Tools) was the fastest model tested (`80.3 ms` med, `3,268 MiB` free VRAM), **but** dropped `-17.0` points (`106/114`) on short slang and code-switching.
+
+### 3.3 v2 `300`-Case Blind Benchmark & Concurrent `gemma4:12b` Stress Test
+
+Because the `114`-case suite above over-weighted binary `SKIP` gating and tested only `qwen3:8b`'s home-field `S3_08` prompt, we re-evaluated all four primary contenders (`qwen3:8b`, `qwen3.5:9b`, `ministral-3:8b`, `gemma4:12b`) on **`300` scrubbed real livestream chat messages across 13 languages** (`78` skip / `222` translate) across **both** `s308` and neutral `v2_balanced`, followed by **blind `A`/`B`/`C`/`D` semantic grading (`0–3`)** and `10,000`-resample paired bootstrap significance testing (full report & methodology in [`multilingual-v2-eval-and-methodology.md`](multilingual-v2-eval-and-methodology.md)):
+
+| Model (Primary Prompt) | Smart Gate Acc (`300`) | `EN_SKIP` FP (`70`) | Blind `Meaning All` (`222`) | Blind `Meaning Common` (`205`) | Severe Errors (`%` tr.) | Median / p95 ms *(idle Whisper)* |
+|---|---:|---:|---:|---:|---:|---:|
+| **`gemma4:12b`** (`s308` / `v2`) | **`98.00%`** *(99.00% `v2`)* | **`1/70`** | **`2.401` (`80.0`)** | **`2.468` (`82.3`)** | **`3/217` (`1.4%`)** | `332.9 / 454.3` |
+| **`qwen3.5:9b`** (`v2_balanced`) | **`97.00%`** *(vs. `88.00%` `s308`)* | `2/70` | **`2.045` (`68.2`)** | **`2.132` (`71.1`)** | `9/215` (`4.2%`) | `300.3 / 459.2` |
+| **`qwen3:8b`** (`s308`) | `94.00%` | `9/70` | `1.883` (`62.8`) | `1.951` (`65.0`) | `11/214` (`5.1%`) | **`121.9 / 246.1`** |
+| **`ministral-3:8b`** (`v2_balanced`) | `96.33%` | `2/70` | `1.856` (`61.9`) | `1.946` (`64.9`) | `13/213` (`6.1%`) | `160.0 / 285.9` |
+
+- **V2 Key Findings:**
+  - **`gemma4:12b` leads decisively on quality and gate:** Beat every 8B–9B model by `+11.2` to `+17.4` points (`p = 3.80e-05` vs. `qwen3.5:9b`, `p < 1e-8` vs. `qwen3:8b` / `ministral-3:8b`) with one-third the severe errors (`1.4%`). Under simultaneous triple-load stress (`Kokoro CUDA` + `Whisper Vulkan` + `gemma4:12b`), peak VRAM reached **`11,174 / 12,288 MiB` (`730 MiB` free)** with **`233–285 ms` Kokoro TTS**, **`108–172 ms` Whisper Vulkan STT**, and **`243–435 ms` concurrent translation**, surviving even a cold `towncrier-worker` restart while `gemma4:12b` remained pinned in VRAM.
+  - **`qwen3.5:9b` truly outperforms `qwen3:8b` once prompt-unbiased:** Switching from `qwen3:8b`'s `s308` prompt to neutral `v2_balanced` raised `qwen3.5:9b` `+9.0%` on gating (`88.00% → 97.00%`, `p = 0.0352` vs. `qwen3:8b`'s `94.00%`) and `+6.0` points on common translated quality (`p = 0.00099`, `68` wins vs. `34` losses), at `~2.5x` higher median latency (`300.3 ms` vs. `121.9 ms`).
+  - **`qwen3:8b` remains the speed/headroom champion**, though real Twitch English slang exposed `9/70` `EN_SKIP` false positives on `s308` and `11` (`5.1%`) severe errors.
 
 ---
 
@@ -75,4 +90,8 @@ After swapping in the **RTX 3080 Ti (12 GB)** with `Kokoro-82M:cuda` + `Whisper 
 ### 4.4 1 GbE iSCSI Cold-Load vs. `15 s` Client Timeout
 - When `/var/lib`/root storage is backed by an iSCSI disk (`towncrier_gpu_r`) over a `1000 Mb/s` link, reading `~4,978 MiB` of `qwen3:8b` tensors (`4,643.78 MiB` `CUDA0` + `333.84 MiB` `CUDA_Host`) cold from disk takes **`~42–45 s`** vs. **`~2.4 s`** once warm in Linux page cache.
 - If `OLLAMA_KEEP_ALIVE` expires while the blob is uncached, the first translation requests hit the worker's `15 s` HTTP client timeout (`499` in Ollama logs) until the chunks land in page cache.
-- **Fix:** Set `OLLAMA_KEEP_ALIVE=-1` in `docker-compose.yml` and pre-warm `qwen3:8b` after boot/recreate.
+- **Fix:** Set `OLLAMA_KEEP_ALIVE=-1` in `docker-compose.yml` and pre-warm the active model after boot/recreate.
+
+### 4.5 Gemma 4 `/api/ps` VRAM Reporting Quirk & Startup Allocation Order
+- Ollama `v0.40.21` under-reports `size` and `size_vram` in `GET /api/ps` for Gemma 4 weights (`810,727,504`–`910,625,339` bytes for `gemma4:12b` despite `8.0 GB` on disk; `396,162,496` bytes for `gemma4:e4b`). Always check `nvidia-smi` (total card memory + `nvidia-smi --query-compute-apps`) and `docker logs towncrier-ollama` (`gpu_layers=-1` / `CUDA0`) rather than trusting `/api/ps` alone.
+- When running large (`~8.6 GiB`) models alongside `Kokoro-82M:cuda` and `Whisper Large-v3-Turbo` Vulkan on a `12 GB` GPU, always test a **cold `towncrier-worker` restart with the LLM already resident** plus an active TTS synthesis call (`+654 MiB` CUDA workspace allocation) and confirm `WhisperCpp` logs `vulkan:...` rather than silently falling back to `cpu (4 threads)`.
