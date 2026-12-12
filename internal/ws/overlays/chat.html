@@ -594,6 +594,8 @@
       } else if (presetHasOutcomeFilter()) {
         scheduleOutcomeReload();
       }
+    } else if (ev.kind === 'update' && ev.event_id && ev.content) {
+      window.TownCrierOverlay.updateChatMessage(feed, ev.event_id, ev.content);
     }
   }
 

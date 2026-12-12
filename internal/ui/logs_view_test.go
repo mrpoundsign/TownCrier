@@ -3508,3 +3508,92 @@ func TestLogsViewActionMessageItalicAndLegacyCTCPStripping(t *testing.T) {
 		t.Fatalf("unexpected tokens after CTCP strip: %+v", ec.tokens)
 	}
 }
+
+func TestLogsViewLiveUpdateContentRebuildsSTTEntryInPlace(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+	w := testApp.NewWindow("logs-stt-live-update")
+	defer w.Close()
+
+	ctx := context.Background()
+	sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+	defer func() { _ = logMgr.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = true
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	sess.SetEventLogger(logMgr)
+	defer func() { _ = sess.Close() }()
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	if lv.Build() == nil {
+		t.Fatal("expected non-nil LogsView.Build()")
+	}
+	lv.SetTabActive(true)
+	lv.showSTTCheck.SetChecked(true)
+	if lv.liveTailCheck != nil && !lv.liveTailCheck.Checked {
+		lv.liveTailCheck.SetChecked(true)
+	}
+
+	now := time.Now().UTC()
+	if err := logMgr.Append(ctx, &eventlog.Entry{
+		ID:            "stt-live-1",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Platform:      "stt",
+		Kind:          "stt",
+		RawText:       "first thought",
+		SourceLang:    "en",
+		Outcome:       eventlog.OutcomeSTT,
+		OutcomeDetail: "en • 30ms",
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	// Render initial row into rowCache
+	lv.renderEntries()
+	lv.mu.Lock()
+	initialCount := lv.totalCount
+	initialEntriesLen := len(lv.entries)
+	initialCached := lv.rowCache["stt-live-1"]
+	lv.mu.Unlock()
+	if initialCount != 1 || initialEntriesLen != 1 || initialCached == nil {
+		t.Fatalf("expected 1 initial cached STT entry, got count=%d len=%d cached=%v", initialCount, initialEntriesLen, initialCached != nil)
+	}
+
+	// Push LiveUpdateUpdate via Manager.UpdateContent
+	if err := logMgr.UpdateContent(ctx, "stt-live-1", eventlog.ContentUpdate{
+		RawText:        "first thought and second part.",
+		TranslatedText: "primer pensamiento y segunda parte.",
+		SourceLang:     "en",
+		OutcomeDetail:  "en • 65ms • 2 parts • refined",
+		UpdatedAt:      now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatalf("UpdateContent: %v", err)
+	}
+
+	lv.renderEntries()
+	lv.mu.Lock()
+	afterCount := lv.totalCount
+	afterEntries := slices.Clone(lv.entries)
+	afterCached := lv.rowCache["stt-live-1"]
+	lv.mu.Unlock()
+
+	if afterCount != 1 || len(afterEntries) != 1 {
+		t.Fatalf("expected UpdateContent to update in place without adding rows, got count=%d len=%d", afterCount, len(afterEntries))
+	}
+	if afterEntries[0].RawText != "first thought and second part." ||
+		afterEntries[0].TranslatedText != "primer pensamiento y segunda parte." ||
+		afterEntries[0].OutcomeDetail != "en • 65ms • 2 parts • refined" {
+		t.Fatalf("unexpected updated entry in LogsView: %+v", afterEntries[0])
+	}
+	if afterCached == nil || afterCached == initialCached || afterCached.entry.RawText != "first thought and second part." {
+		t.Fatalf("expected rowCache to rebuild row for stt-live-1, got same=%v entry=%+v", afterCached == initialCached, afterCached)
+	}
+}

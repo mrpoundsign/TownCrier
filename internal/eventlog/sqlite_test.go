@@ -1832,3 +1832,85 @@ func TestQueryExcludedUsersPlatformAware(t *testing.T) {
 		t.Fatalf("unexpected entries returned: %+v", ids)
 	}
 }
+
+func TestManagerUpdateContentUpdatesFTSAndSubscribers(t *testing.T) {
+	ctx := context.Background()
+	backend, err := NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := NewManager(RetentionPolicy{}, backend)
+	defer func() { _ = mgr.Close() }()
+
+	var updates []LiveUpdate
+	unsub := mgr.Subscribe(func(ev LiveUpdate) {
+		updates = append(updates, ev)
+	})
+	defer unsub()
+
+	created := time.Now().UTC().Add(-5 * time.Second).Truncate(time.Millisecond)
+	if err := mgr.Append(ctx, &Entry{
+		ID:             "stt-update-1",
+		SessionID:      7,
+		CreatedAt:      created,
+		UpdatedAt:      created,
+		Platform:       "stt",
+		Kind:           "stt",
+		RawText:        "initial fragment alpha",
+		TranslatedText: "unang bahagi",
+		SourceLang:     "en",
+		Outcome:        OutcomeSTT,
+		OutcomeDetail:  "en • 40ms",
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	updAt := created.Add(2 * time.Second)
+	if err := mgr.UpdateContent(ctx, "stt-update-1", ContentUpdate{
+		RawText:        "combined sentence omega",
+		TranslatedText: "pinagsamang pangungusap",
+		SourceLang:     "tl",
+		OutcomeDetail:  "tl • 95ms • 2 parts • refined",
+		UpdatedAt:      updAt,
+	}); err != nil {
+		t.Fatalf("UpdateContent: %v", err)
+	}
+
+	resAll, err := mgr.Query(ctx, QueryFilter{ShowSTT: true, KindFilter: "stt"})
+	if err != nil {
+		t.Fatalf("Query all: %v", err)
+	}
+	if resAll.TotalCount != 1 || len(resAll.Entries) != 1 {
+		t.Fatalf("expected 1 STT row, got %+v", resAll)
+	}
+	got := resAll.Entries[0]
+	if got.RawText != "combined sentence omega" ||
+		got.TranslatedText != "pinagsamang pangungusap" ||
+		got.SourceLang != "tl" ||
+		got.OutcomeDetail != "tl • 95ms • 2 parts • refined" {
+		t.Fatalf("unexpected updated entry: %+v", got)
+	}
+	if !got.CreatedAt.Equal(created) || !got.UpdatedAt.Equal(updAt) {
+		t.Fatalf("expected CreatedAt=%v UpdatedAt=%v, got CreatedAt=%v UpdatedAt=%v", created, updAt, got.CreatedAt, got.UpdatedAt)
+	}
+
+	// FTS5 trigram index should match updated text and no longer match replaced text
+	resNew, err := mgr.Query(ctx, QueryFilter{ShowSTT: true, TextQuery: "omega"})
+	if err != nil {
+		t.Fatalf("Query omega: %v", err)
+	}
+	if resNew.TotalCount != 1 {
+		t.Fatalf("expected FTS query 'omega' to match 1 row, got %d", resNew.TotalCount)
+	}
+	resOld, err := mgr.Query(ctx, QueryFilter{ShowSTT: true, TextQuery: "alpha"})
+	if err != nil {
+		t.Fatalf("Query alpha: %v", err)
+	}
+	if resOld.TotalCount != 0 {
+		t.Fatalf("expected FTS query 'alpha' to match 0 rows after update, got %d", resOld.TotalCount)
+	}
+
+	if len(updates) != 2 || updates[1].Kind != LiveUpdateUpdate || updates[1].EventID != "stt-update-1" || updates[1].Content.RawText != "combined sentence omega" {
+		t.Fatalf("unexpected live updates: %+v", updates)
+	}
+}
