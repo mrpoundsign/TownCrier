@@ -144,11 +144,14 @@ type Session struct {
 	sttSegmenter     stt.Segmenter
 	sttSegKey        string
 	sttSegFactory    func(cfg stt.SegmenterConfig) (stt.Segmenter, error)
-	sttUttCh         chan []float32
+	sttUttCh         chan sttUtterance
+	sttRefineCh      chan sttRefineJob
 	sttPartialCh     chan []float32
 	sttStopCh        chan struct{}
 	sttWg            sync.WaitGroup
-	sttSpeaking            atomic.Bool
+	sttLogCoalescer  *sttLogCoalescer
+	sttNowFunc       func() time.Time
+	sttSpeaking      atomic.Bool
 	sttOverlaySpeaking     atomic.Bool
 	sttTranscribing        atomic.Bool
 	sttLastDecodeMs        atomic.Int64
@@ -1147,6 +1150,9 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	if !newCfg.TTS.Enabled && s.router != nil {
 		s.router.ResetSpeaker()
 	}
+	if !newCfg.Logging.Enabled || !newCfg.Logging.EffectiveLogSTT() {
+		s.sealSTTLogCoalescer(false)
+	}
 	s.syncVoiceSubtitles(cfgSnap)
 	s.syncMicMonitor(cfgSnap)
 	s.SyncAudioOutputs(cfgSnap)
@@ -1892,10 +1898,23 @@ func (s *Session) CheckKnownBotsUpdate(ctx context.Context) (bool, int, error) {
 // SetEventLogger attaches or updates the structured event log manager.
 func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 	s.mu.Lock()
+	prev := s.eventLog
 	s.eventLog = mgr
 	cfg := s.cfg.Clone()
+	coalescer := s.sttLogCoalescer
 	s.mu.Unlock()
 
+	if prev != nil && prev != mgr {
+		prev.SetReplaceGuard(nil)
+	}
+	if coalescer != nil && prev != mgr {
+		coalescer.Seal(false)
+		coalescer.dbEpoch.Add(1)
+	}
+
+	if mgr != nil {
+		mgr.SetReplaceGuard(s.ensureSTTLogCoalescer().SealAndRunErr)
+	}
 	if mgr != nil && cfg != nil {
 		mgr.SetEnabled(cfg.Logging.Enabled)
 		mgr.SetRetentionPolicy(eventlog.RetentionPolicy{

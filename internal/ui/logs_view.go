@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"image/color"
 	"log"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 	"unicode/utf8"
 
@@ -145,6 +147,8 @@ type LogsView struct {
 	renderWG            sync.WaitGroup
 	tabActive           bool
 	renderDirty         bool
+	queryDirty          bool
+	coalescingSTT       bool
 	renderCount         uint64
 	queryCancel         context.CancelFunc
 	loadMoreCancel      context.CancelFunc
@@ -178,6 +182,8 @@ type LogsView struct {
 	showChatInputCheck   *widget.Check
 	groupMessagesCheck   *widget.Check
 	pruneBtn             *widget.Button
+	coalesceSTTBtn       *widget.Button
+	coalesceSTTRow       fyne.CanvasObject
 	storageStatsRow      *fyne.Container
 	addLiveLogBtn        *widget.Button
 	disabledBanner       *fyne.Container
@@ -358,18 +364,26 @@ func (v *LogsView) SetTabActive(active bool) {
 	wasActive := v.tabActive
 	v.tabActive = active
 	dirty := v.renderDirty
+	queryDirty := v.queryDirty
 	if active {
 		v.renderDirty = false
+		v.queryDirty = false
 	} else {
 		v.stopRenderTimerLocked()
 	}
 	v.mu.Unlock()
 
-	if active && !wasActive && dirty {
-		fyne.Do(func() {
-			v.renderEntries()
-		})
-		return
+	if active && !wasActive {
+		if queryDirty {
+			v.RefreshQuery()
+			return
+		}
+		if dirty {
+			fyne.Do(func() {
+				v.renderEntries()
+			})
+			return
+		}
 	}
 	if wasActive != active {
 		fyne.Do(func() {
@@ -1575,10 +1589,15 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		if v.subTabs != nil {
 			v.RefreshQuery()
 		}
-		v.refreshStorageStats()
+		v.refreshMaintenanceWidgets(true)
 		v.setStatus(fmt.Sprintf("Pruned %d expired log entries.", deleted))
 	})
 	v.pruneBtn.Importance = widget.MediumImportance
+
+	v.coalesceSTTBtn = widget.NewButtonWithIcon("Coalesce STT Logs", theme.HistoryIcon(), func() {
+		v.triggerHistoricalSTTCoalesce()
+	})
+	v.coalesceSTTBtn.Importance = widget.MediumImportance
 
 	defaultScalePct := NormalizeChatScale(cfg.Logging.ChatScale)
 	v.chatScaleCustomEntry = widget.NewEntry()
@@ -1679,6 +1698,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		v.chatScaleSel.Disable()
 		v.chatScaleCustomEntry.Disable()
 		v.pruneBtn.Disable()
+		v.coalesceSTTBtn.Disable()
 	}
 
 	v.animateEmotesCheck = widget.NewCheck("Animate Emotes in Logs & Activity Feed", func(checked bool) {
@@ -1826,13 +1846,7 @@ func formatStorageBytes(n int64) string {
 	return fmt.Sprintf("%.1f MB", mb)
 }
 
-func (v *LogsView) refreshStorageStats() {
-	if v.storageStatsRow == nil {
-		return
-	}
-	eventCount := 0
-	sessCount := 0
-	var dbSize int64
+func (v *LogsView) fetchStorageStats() (eventCount, sessCount int, dbSize int64) {
 	if v.session != nil && v.session.EventLogger() != nil {
 		logger := v.session.EventLogger()
 		ctx := context.Background()
@@ -1844,31 +1858,93 @@ func (v *LogsView) refreshStorageStats() {
 		}
 		dbSize = logger.DBFileSize()
 	}
-	v.storageStatsRow.Objects = []fyne.CanvasObject{
-		NewStatTile("Stored Events", strconv.Itoa(eventCount), "Indexed SQLite records", colorSkyBlue),
-		NewStatTile("Stream Sessions", strconv.Itoa(sessCount), "Recorded broadcast runs", colorSuccessGreen),
-		NewStatTile("Database Size", formatStorageBytes(dbSize), "Local eventlog.db footprint", colorWarningAmber),
+	return eventCount, sessCount, dbSize
+}
+
+func (v *LogsView) shouldShowCoalesceSTTRow() bool {
+	if v.session == nil {
+		return false
 	}
-	v.storageStatsRow.Refresh()
+	ctx := context.Background()
+	if v.session.IsSTTLogsCompacted(ctx) {
+		return false
+	}
+	preview, err := v.session.CompactHistoricalSTTLogs(ctx, true)
+	return err == nil && preview.RowsRemoved > 0
+}
+
+func (v *LogsView) refreshMaintenanceWidgets(alreadyOnUIThread bool) {
+	v.mu.Lock()
+	closed := v.closed
+	statsRow := v.storageStatsRow
+	coalesceRow := v.coalesceSTTRow
+	v.mu.Unlock()
+	if closed || (statsRow == nil && coalesceRow == nil) {
+		return
+	}
+	apply := func(eventCount, sessCount int, dbSize int64, showCoalesce bool) {
+		v.mu.Lock()
+		isClosed := v.closed
+		v.mu.Unlock()
+		if isClosed {
+			return
+		}
+		if statsRow != nil {
+			statsRow.Objects = []fyne.CanvasObject{
+				NewStatTile("Stored Events", strconv.Itoa(eventCount), "Indexed SQLite records", colorSkyBlue),
+				NewStatTile("Stream Sessions", strconv.Itoa(sessCount), "Recorded broadcast runs", colorSuccessGreen),
+				NewStatTile("Database Size", formatStorageBytes(dbSize), "Local eventlog.db footprint", colorWarningAmber),
+			}
+			statsRow.Refresh()
+		}
+		if coalesceRow != nil {
+			if showCoalesce {
+				coalesceRow.Show()
+			} else {
+				coalesceRow.Hide()
+			}
+		}
+	}
+	v.runCoalesceTask(func() {
+		eventCount, sessCount, dbSize := v.fetchStorageStats()
+		showCoalesce := v.shouldShowCoalesceSTTRow()
+		if alreadyOnUIThread && testing.Testing() {
+			apply(eventCount, sessCount, dbSize, showCoalesce)
+			return
+		}
+		fyne.Do(func() {
+			apply(eventCount, sessCount, dbSize, showCoalesce)
+		})
+	})
 }
 
 // BuildStorageMaintenanceCard constructs the SQLite storage summary and manual cleanup card for Settings -> Event Logs.
 func (v *LogsView) BuildStorageMaintenanceCard() *SectionCard {
-	if v.pruneBtn == nil {
+	if v.pruneBtn == nil || v.coalesceSTTBtn == nil {
 		_ = v.BuildRetentionCard()
 	}
-	v.storageStatsRow = container.NewGridWithColumns(3)
-	v.refreshStorageStats()
+	v.storageStatsRow = container.NewGridWithColumns(3,
+		NewStatTile("Stored Events", "...", "Indexed SQLite records", colorSkyBlue),
+		NewStatTile("Stream Sessions", "...", "Recorded broadcast runs", colorSuccessGreen),
+		NewStatTile("Database Size", "...", "Local eventlog.db footprint", colorWarningAmber),
+	)
 
 	pruneDesc := widget.NewLabel("Delete chat and alert records older than your active retention windows and reclaim database space.")
 	pruneDesc.Wrapping = fyne.TextWrapWord
 	pruneRow := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(container.NewThemeOverride(v.pruneBtn, sharedDangerButtonTheme)), container.NewThemeOverride(pruneDesc, sharedSubtleTextTheme)))
+
+	coalesceDesc := widget.NewLabel("Merge fragmented historical voice (STT) rows across mid-sentence pauses (creates an automatic SQLite backup first).")
+	coalesceDesc.Wrapping = fyne.TextWrapWord
+	v.coalesceSTTRow = NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(v.coalesceSTTBtn), container.NewThemeOverride(coalesceDesc, sharedSubtleTextTheme)))
+	v.coalesceSTTRow.Hide()
+	v.refreshMaintenanceWidgets(true)
 
 	body := container.NewVBox(
 		NewSubsectionHeader("Database Footprint"),
 		v.storageStatsRow,
 		NewSubsectionHeader("Manual Cleanup"),
 		pruneRow,
+		v.coalesceSTTRow,
 	)
 	return NewSectionCard("Storage & Database Maintenance", "Monitor local event log storage and prune expired records on demand", body)
 }
@@ -1882,6 +1958,135 @@ func (v *LogsView) syncLogSTTWhenOfflineEnabled(loggingEnabled, logSTTEnabled bo
 	} else {
 		v.logSTTWhenOfflineCheck.Disable()
 	}
+}
+func (v *LogsView) setCoalescingSTTBusy(busy bool) bool {
+	v.mu.Lock()
+	if busy {
+		if v.coalescingSTT || v.closed {
+			v.mu.Unlock()
+			return false
+		}
+		v.coalescingSTT = true
+	} else {
+		v.coalescingSTT = false
+	}
+	btn := v.coalesceSTTBtn
+	v.mu.Unlock()
+
+	if btn != nil {
+		fyne.Do(func() {
+			if busy {
+				btn.Disable()
+			} else if v.session != nil && v.session.Config() != nil && v.session.Config().Logging.Enabled {
+				btn.Enable()
+			}
+		})
+	}
+	return true
+}
+
+func (v *LogsView) runCoalesceTask(work func()) {
+	if testing.Testing() {
+		work()
+		return
+	}
+	go work()
+}
+
+func (v *LogsView) triggerHistoricalSTTCoalesce() {
+	if v.session == nil || !v.setCoalescingSTTBusy(true) {
+		return
+	}
+	v.runCoalesceTask(func() {
+		preview, err := v.session.CompactHistoricalSTTLogs(context.Background(), true)
+		if err != nil {
+			v.setCoalescingSTTBusy(false)
+			fyne.Do(func() {
+				v.setStatus("STT log coalesce error: " + err.Error())
+				if v.window != nil {
+					dialog.ShowError(err, v.window)
+				}
+			})
+			return
+		}
+		if preview.RowsRemoved == 0 {
+			v.setCoalescingSTTBusy(false)
+			v.refreshMaintenanceWidgets(false)
+			fyne.Do(func() {
+				msg := "Historical STT logs are already clean — no fragmented rows found."
+				v.setStatus(msg)
+				if v.window != nil {
+					dialog.ShowInformation("Coalesce STT Logs", msg, v.window)
+				}
+			})
+			return
+		}
+		if v.window == nil {
+			v.applyHistoricalSTTCoalesceLocked(preview.MaxCreatedAtMs)
+			return
+		}
+		confirmMsg := fmt.Sprintf(
+			"Merge %d fragmented voice (STT) rows across %d thought groups?\n\nSTT rows: %d -> %d (-%d rows).\n\nA full SQLite backup will be created automatically alongside events.db before any rows are modified.",
+			preview.RowsRemoved+preview.MergedGroups,
+			preview.MergedGroups,
+			preview.ScannedRows,
+			preview.AfterRows,
+			preview.RowsRemoved,
+		)
+		maxCreatedAtMs := preview.MaxCreatedAtMs
+		fyne.Do(func() {
+			dialog.ShowConfirm("Coalesce Historical STT Logs", confirmMsg, func(ok bool) {
+				if !ok {
+					v.setCoalescingSTTBusy(false)
+					return
+				}
+				v.runCoalesceTask(func() {
+					v.applyHistoricalSTTCoalesceLocked(maxCreatedAtMs)
+				})
+			}, v.window)
+		})
+	})
+}
+
+func (v *LogsView) applyHistoricalSTTCoalesce() {
+	if v.session == nil || !v.setCoalescingSTTBusy(true) {
+		return
+	}
+	v.runCoalesceTask(func() {
+		v.applyHistoricalSTTCoalesceLocked(0)
+	})
+}
+
+func (v *LogsView) applyHistoricalSTTCoalesceLocked(maxCreatedAtMs int64) {
+	defer v.setCoalescingSTTBusy(false)
+	if v.session == nil {
+		return
+	}
+	res, err := v.session.CompactHistoricalSTTLogsUpTo(context.Background(), false, maxCreatedAtMs)
+	if err != nil {
+		fyne.Do(func() {
+			v.setStatus("STT log coalesce error: " + err.Error())
+			if v.window != nil {
+				dialog.ShowError(err, v.window)
+			}
+		})
+		return
+	}
+	v.refreshMaintenanceWidgets(false)
+	fyne.Do(func() {
+		if res.RowsRemoved == 0 {
+			v.setStatus("Historical STT logs are already clean — no fragmented rows found.")
+			return
+		}
+		msg := fmt.Sprintf("Coalesced %d fragmented STT rows into %d entries (%d -> %d).", res.RowsRemoved+res.MergedGroups, res.MergedGroups, res.ScannedRows, res.AfterRows)
+		if res.BackupPath != "" {
+			msg += " Backup saved: " + filepath.Base(res.BackupPath)
+		}
+		v.setStatus(msg)
+		if v.window != nil {
+			dialog.ShowInformation("Coalesce STT Logs Complete", msg, v.window)
+		}
+	})
 }
 
 // SyncLoggingState updates retention and live tail controls to reflect whether event logging is enabled.
@@ -1933,6 +2138,13 @@ func (v *LogsView) SyncLoggingState(enabled bool) {
 				v.pruneBtn.Enable()
 			} else {
 				v.pruneBtn.Disable()
+			}
+		}
+		if v.coalesceSTTBtn != nil {
+			if enabled {
+				v.coalesceSTTBtn.Enable()
+			} else {
+				v.coalesceSTTBtn.Disable()
 			}
 		}
 		if v.disabledBanner != nil {
@@ -2778,6 +2990,7 @@ func (v *LogsView) currentFilter() eventlog.QueryFilter {
 // before running an asynchronous database query off the UI thread.
 func (v *LogsView) scheduleSearch() {
 	v.mu.Lock()
+	v.querySeq++
 	if v.searchTimer != nil {
 		v.searchTimer.Stop()
 	}
@@ -2849,8 +3062,16 @@ func (v *LogsView) runAsyncQuery() {
 
 // RefreshQuery executes the current QueryFilter against the session's EventLogger and updates the UI.
 func (v *LogsView) RefreshQuery() {
+	v.refreshQueryWithFilter(v.currentFilter(), 0)
+}
+
+func (v *LogsView) refreshQueryWithFilter(filter eventlog.QueryFilter, reservedSeq uint64) {
 	v.mu.Lock()
 	if v.closed {
+		v.mu.Unlock()
+		return
+	}
+	if reservedSeq > 0 && v.querySeq != reservedSeq {
 		v.mu.Unlock()
 		return
 	}
@@ -2879,14 +3100,17 @@ func (v *LogsView) RefreshQuery() {
 	v.loadedOlderChunks = false
 	v.scrolledFromTop = false
 	v.pendingScrollToLive = true
-	v.querySeq++
-	seq := v.querySeq
+	var seq uint64
+	if reservedSeq > 0 {
+		seq = reservedSeq
+	} else {
+		v.querySeq++
+		seq = v.querySeq
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	v.queryCancel = cancel
 	v.mu.Unlock()
 	defer cancel()
-
-	filter := v.currentFilter()
 
 	var res *eventlog.QueryResult
 	if v.session != nil && v.session.EventLogger() != nil {
@@ -2942,6 +3166,43 @@ func (v *LogsView) subscribeLiveTail() {
 
 	if v.session.EventLogger() != nil {
 		unsub := v.session.EventLogger().Subscribe(func(ev eventlog.LiveUpdate) {
+			if ev.Kind == eventlog.LiveUpdateReset {
+				v.mu.Lock()
+				closed := v.closed
+				v.mu.Unlock()
+				if closed {
+					return
+				}
+				fyne.Do(func() {
+					v.mu.Lock()
+					closedNow := v.closed
+					builtNow := v.subTabs != nil || v.zeroChrome
+					v.mu.Unlock()
+					if closedNow {
+						return
+					}
+					var filter eventlog.QueryFilter
+					var resetSeq uint64
+					if builtNow {
+						filter = v.currentFilter()
+						v.mu.Lock()
+						if v.closed {
+							v.mu.Unlock()
+							return
+						}
+						v.querySeq++
+						resetSeq = v.querySeq
+						v.mu.Unlock()
+					}
+					v.runCoalesceTask(func() {
+						if builtNow {
+							v.refreshQueryWithFilter(filter, resetSeq)
+						}
+						v.refreshMaintenanceWidgets(false)
+					})
+				})
+				return
+			}
 			if ev.Kind == eventlog.LiveUpdateAppend && ev.Entry != nil && ev.Entry.SessionID > 0 {
 				v.mu.Lock()
 				prevLatest := v.latestSessionID
@@ -3011,14 +3272,15 @@ func (v *LogsView) subscribeLiveTail() {
 						break
 					}
 				}
-				v.mu.Unlock()
-
 				if !tabActive {
-					v.mu.Lock()
 					v.renderDirty = true
+					if filter.OutcomeMode != "" && filter.OutcomeMode != eventlog.FilterOutcomeAll {
+						v.queryDirty = true
+					}
 					v.mu.Unlock()
 					return
 				}
+				v.mu.Unlock()
 
 				if updated {
 					// If an outcome filter is active (e.g. Spoken Only), re-run query so newly spoken items appear
@@ -3028,6 +3290,41 @@ func (v *LogsView) subscribeLiveTail() {
 					}
 					v.scheduleLiveRender()
 				} else if filter.OutcomeMode == eventlog.FilterOutcomeSpokenOnly || filter.OutcomeMode == eventlog.FilterOutcomeDroppedQueue {
+					v.RefreshQuery()
+				}
+
+			case eventlog.LiveUpdateUpdate:
+				v.mu.Lock()
+				tabActive := v.tabActive && !v.closed
+				updated := false
+				for i := range v.entries {
+					if v.entries[i].ID == ev.EventID {
+						v.entries[i].RawText = ev.Content.RawText
+						v.entries[i].TranslatedText = ev.Content.TranslatedText
+						v.entries[i].SourceLang = ev.Content.SourceLang
+						v.entries[i].OutcomeDetail = ev.Content.OutcomeDetail
+						v.entries[i].UpdatedAt = ev.Content.UpdatedAt
+						updated = true
+						break
+					}
+				}
+				if !tabActive {
+					v.renderDirty = true
+					if filter.TextQuery != "" {
+						v.queryDirty = true
+					}
+					v.mu.Unlock()
+					return
+				}
+				v.mu.Unlock()
+
+				if updated {
+					if filter.TextQuery != "" {
+						v.RefreshQuery()
+						return
+					}
+					v.scheduleLiveRender()
+				} else if filter.TextQuery != "" {
 					v.RefreshQuery()
 				}
 			}
@@ -3464,7 +3761,10 @@ func (v *LogsView) renderEntries() {
 
 			var rowObj fyne.CanvasObject
 			var rowRef *cachedLogRow
-			if ok && cached != nil && cached.root != nil && cached.grouped == isGrouped {
+			if ok && cached != nil && cached.root != nil && cached.grouped == isGrouped &&
+				cached.entry.RawText == entry.RawText &&
+				cached.entry.TranslatedText == entry.TranslatedText &&
+				cached.entry.SourceLang == entry.SourceLang {
 				// In-place update of TTS status icon if outcome changed
 				if cached.entry.Spoken != entry.Spoken || cached.entry.Outcome != entry.Outcome || cached.entry.OutcomeDetail != entry.OutcomeDetail || cached.entry.Speed != entry.Speed {
 					cached.entry = entry
