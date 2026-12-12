@@ -79,6 +79,9 @@ func TestSecondaryWakesPrimaryWindow(t *testing.T) {
 	if secondary.IsPrimary() {
 		t.Fatal("expected secondary not to be primary")
 	}
+	if secondary.WakeupErr() != nil {
+		t.Fatalf("expected nil secondary.WakeupErr(), got %v", secondary.WakeupErr())
+	}
 
 	select {
 	case <-showCh:
@@ -134,6 +137,9 @@ func TestEarlyWakeupBufferedUntilSetOnShow(t *testing.T) {
 	}
 	if secondary.IsPrimary() {
 		t.Fatal("expected secondary not to be primary")
+	}
+	if secondary.WakeupErr() != nil {
+		t.Fatalf("expected nil secondary.WakeupErr(), got %v", secondary.WakeupErr())
 	}
 
 	var calls atomic.Int32
@@ -222,6 +228,9 @@ func TestStaleInfoFileOverwrittenByNewPrimary(t *testing.T) {
 	if secondary.IsPrimary() {
 		t.Fatal("expected secondary not to be primary")
 	}
+	if secondary.WakeupErr() != nil {
+		t.Fatalf("expected nil secondary.WakeupErr(), got %v", secondary.WakeupErr())
+	}
 
 	select {
 	case <-showCh:
@@ -261,5 +270,8 @@ func TestWakeupSetupFailureStillHoldsExclusiveLock(t *testing.T) {
 	}
 	if secondary.IsPrimary() {
 		t.Fatal("expected secondary not to become primary while primary holds OS lock")
+	}
+	if secondary.WakeupErr() == nil {
+		t.Fatal("expected secondary.WakeupErr() to report wakeup signaling failure when endpoint is unavailable")
 	}
 }

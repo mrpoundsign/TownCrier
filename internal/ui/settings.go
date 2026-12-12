@@ -4366,16 +4366,30 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 func (v *SettingsView) buildTrayCard() *SectionCard {
 	cfg := v.currentConfig()
 
-	saveTray := func(keepInTray, startMinimized bool) {
+	restoreTrayChecks := func() {
+		latest := v.currentConfig()
+		prevInit := v.initializing
+		v.initializing = true
+		if v.keepInTrayCheck != nil {
+			v.keepInTrayCheck.SetChecked(latest.Tray.EffectiveKeepInTrayOnClose())
+		}
+		if v.startMinimizedCheck != nil {
+			v.startMinimizedCheck.SetChecked(latest.Tray.StartMinimizedToTray)
+		}
+		v.initializing = prevInit
+	}
+
+	saveTray := func(keepInTray, startMinimized bool) error {
 		if v.session != nil {
-			_ = v.session.SaveTrayConfig(keepInTray, startMinimized)
+			err := v.session.SaveTrayConfig(keepInTray, startMinimized)
 			v.cfg = v.session.Config()
-			return
+			return err
 		}
 		if v.cfg != nil {
 			v.cfg.Tray.SetKeepInTrayOnClose(keepInTray)
 			v.cfg.Tray.StartMinimizedToTray = startMinimized
 		}
+		return nil
 	}
 
 	v.keepInTrayCheck = widget.NewCheck("Keep in system tray on close", func(checked bool) {
@@ -4383,7 +4397,11 @@ func (v *SettingsView) buildTrayCard() *SectionCard {
 			return
 		}
 		cur := v.currentConfig()
-		saveTray(checked, cur.Tray.StartMinimizedToTray)
+		if err := saveTray(checked, cur.Tray.StartMinimizedToTray); err != nil {
+			restoreTrayChecks()
+			v.setStatus("Failed to save tray settings: " + err.Error())
+			return
+		}
 		if checked {
 			v.setStatus("Closing the window will keep TownCrier running in the system tray.")
 		} else {
@@ -4397,7 +4415,11 @@ func (v *SettingsView) buildTrayCard() *SectionCard {
 			return
 		}
 		cur := v.currentConfig()
-		saveTray(cur.Tray.EffectiveKeepInTrayOnClose(), checked)
+		if err := saveTray(cur.Tray.EffectiveKeepInTrayOnClose(), checked); err != nil {
+			restoreTrayChecks()
+			v.setStatus("Failed to save tray settings: " + err.Error())
+			return
+		}
 		if checked {
 			v.setStatus("TownCrier will start minimized to the system tray on next launch.")
 		} else {

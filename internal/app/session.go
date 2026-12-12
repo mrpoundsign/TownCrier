@@ -1184,6 +1184,9 @@ func (s *Session) UpdateConfig(fn func(c *config.Config)) error {
 // SaveWindowGeometry persists the main window dimensions and maximized state without triggering a full ReloadConfig.
 func (s *Session) SaveWindowGeometry(width, height int, maximized bool) error {
 	normW, normH := config.NormalizeWindowSize(width, height)
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
 	s.mu.Lock()
 	if s.cfg == nil {
 		s.mu.Unlock()
@@ -2509,6 +2512,9 @@ func (s *Session) SetAudioVolume(gain float32) {
 // PersistVolume updates the active configuration's audio volume and saves it to the ConfigStore
 // without re-synchronizing platform connectors or restarting background services.
 func (s *Session) PersistVolume(gain float32) error {
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
 	s.SetAudioVolume(gain)
 
 	s.mu.RLock()

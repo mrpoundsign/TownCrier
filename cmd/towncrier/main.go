@@ -144,6 +144,12 @@ func run() error {
 	case !instGuard.IsPrimary():
 		if cli.minimized {
 			log.Println("TownCrier is already running; exiting duplicate minimized launch.")
+		} else if wakeupErr := instGuard.WakeupErr(); wakeupErr != nil {
+			if app.FocusExistingInstance() {
+				log.Printf("TownCrier is already running; wakeup socket failed (%v), focused existing window via OS fallback and exiting duplicate launch.", wakeupErr)
+			} else {
+				log.Printf("Warning: TownCrier is already running, but signaling the existing instance failed (%v); exiting duplicate launch.", wakeupErr)
+			}
 		} else {
 			log.Println("TownCrier is already running; signaled existing instance and exiting duplicate launch.")
 		}
@@ -158,8 +164,8 @@ func run() error {
 
 	releaseLegacyLock, legacyErr := app.AcquireInstanceLock(legacyInstanceMutexName(isolatedConfigDir))
 	if legacyErr != nil {
-		_ = instGuard.Close()
 		if errors.Is(legacyErr, app.ErrInstanceAlreadyRunning) {
+			_ = instGuard.Close()
 			if !cli.minimized && app.FocusExistingInstance() {
 				log.Println("TownCrier is already running; focused existing window and exiting duplicate instance.")
 			} else {
@@ -167,10 +173,10 @@ func run() error {
 			}
 			return nil
 		}
-		log.Printf("Error: could not acquire legacy single-instance lock: %v", legacyErr)
-		return fmt.Errorf("acquire legacy single-instance lock: %w", legacyErr)
+		log.Printf("Warning: could not acquire legacy compatibility lock (per-profile lock remains active): %v", legacyErr)
+	} else {
+		defer releaseLegacyLock()
 	}
-	defer releaseLegacyLock()
 
 	earlyLogPath := cli.logPath
 	if earlyLogPath == "" && isolatedConfigDir != "" {

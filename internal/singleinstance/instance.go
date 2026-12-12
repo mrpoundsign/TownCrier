@@ -79,10 +79,11 @@ func Acquire(dir string, startMinimized bool) (*Guard, error) {
 	infoPath := filepath.Join(dir, infoFileName)
 	if !acquired {
 		_ = f.Close()
+		var wakeupErr error
 		if !startMinimized {
-			_ = signalRunningInstance(infoPath)
+			wakeupErr = signalRunningInstance(infoPath)
 		}
-		return &Guard{isPrimary: false}, nil
+		return &Guard{isPrimary: false, wakeupErr: wakeupErr}, nil
 	}
 
 	g := &Guard{
@@ -132,7 +133,8 @@ func (g *Guard) IsPrimary() bool {
 	return g != nil && g.isPrimary
 }
 
-// WakeupErr reports any non-fatal error encountered while setting up the loopback wakeup endpoint.
+// WakeupErr reports any non-fatal error encountered while setting up the loopback wakeup endpoint
+// (when IsPrimary) or signaling the active primary instance (when !IsPrimary).
 // Even when non-nil, a primary Guard still holds the exclusive OS lock.
 func (g *Guard) WakeupErr() error {
 	if g == nil {

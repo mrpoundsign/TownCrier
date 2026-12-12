@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"errors"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -508,5 +510,61 @@ func TestLaunchTrackerSetDownloadModelRequestsAttentionBeforeProgress(t *testing
 	tracker.SetDownloadProgress(1024, 4096)
 	if got := attentionCalls.Load(); got != 1 {
 		t.Fatalf("expected subsequent SetDownloadProgress not to duplicate attention call, got %d", got)
+	}
+}
+
+type failingTrayStore struct {
+	inner *config.MemoryStore
+	err   error
+}
+
+func (s *failingTrayStore) Load() (*config.Config, error) { return s.inner.Load() }
+func (s *failingTrayStore) Save(*config.Config) error     { return s.err }
+func (s *failingTrayStore) Location() string              { return s.inner.Location() }
+
+func TestSettingsTrayCheckboxRevertsOnSaveError(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+
+	cfg := config.DefaultConfig()
+	store := &failingTrayStore{
+		inner: config.NewMemoryStore(cfg),
+		err:   errors.New("disk read-only"),
+	}
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), store)
+	defer func() { _ = sess.Close() }()
+
+	win := appObj.NewWindow("Settings Test")
+	defer win.Close()
+
+	var statusMsg string
+	sv := NewSettingsView(win, cfg, nil, nil)
+	sv.SetSession(sess)
+	sv.SetModelDir(t.TempDir())
+	sv.SetSTTModelDir(t.TempDir())
+	sv.SetStatusHandler(func(msg string) { statusMsg = msg })
+	_ = sv.buildTrayCard()
+
+	test.Tap(sv.keepInTrayCheck)
+	if !sv.keepInTrayCheck.Checked {
+		t.Fatal("expected Keep in system tray on close to revert to checked when save fails")
+	}
+	if !sess.Config().Tray.EffectiveKeepInTrayOnClose() {
+		t.Fatal("expected session tray config to remain true when save fails")
+	}
+	if !strings.Contains(statusMsg, "Failed to save tray settings") {
+		t.Fatalf("expected failure status message, got %q", statusMsg)
+	}
+
+	statusMsg = ""
+	test.Tap(sv.startMinimizedCheck)
+	if sv.startMinimizedCheck.Checked {
+		t.Fatal("expected Start minimized to system tray to revert to unchecked when save fails")
+	}
+	if sess.Config().Tray.StartMinimizedToTray {
+		t.Fatal("expected session start-minimized config to remain false when save fails")
+	}
+	if !strings.Contains(statusMsg, "Failed to save tray settings") {
+		t.Fatalf("expected failure status message on start-minimized failure, got %q", statusMsg)
 	}
 }
