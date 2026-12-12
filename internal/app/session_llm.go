@@ -214,7 +214,7 @@ func callLocalOllamaOnce(
 	reqCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		reqCtx, cancel = context.WithTimeout(ctx, 45*time.Second)
+		reqCtx, cancel = context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 	}
 

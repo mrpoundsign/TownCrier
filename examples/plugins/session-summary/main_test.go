@@ -258,9 +258,10 @@ func TestBuildCompressAndCatchupPrompts(t *testing.T) {
 	if !strings.Contains(userContent, "EARLIER IN THE STREAM") ||
 		!strings.Contains(userContent, running) ||
 		!strings.Contains(userContent, "RECENT WINDOWS:") ||
-		!strings.Contains(userContent, "JUST NOW (live unsummarized") ||
-		!strings.Contains(userContent, "Now let's test alerts!") {
-		t.Fatalf("catchup prompt missing compressed story or live peek: %s", userContent)
+		!strings.Contains(userContent, "JUST NOW (secondary") ||
+		!strings.Contains(userContent, "Now let's test alerts!") ||
+		!strings.Contains(catchupMsgs[0].GetContent(), "Do NOT focus only on the last 1 to 2 minutes") {
+		t.Fatalf("catchup prompt missing compressed story, arc guidance, or live peek: sys=%s user=%s", catchupMsgs[0].GetContent(), userContent)
 	}
 
 	winMsgs := buildWindowMessages("0:35:00-0:40:00", 1, 1, 0, liveJSONL, running, recent, "MrPoundsign", "")
@@ -271,5 +272,58 @@ func TestBuildCompressAndCatchupPrompts(t *testing.T) {
 	compMsgs := buildCompressMessages("MrPoundsign", running, recent)
 	if !strings.Contains(compMsgs[1].GetContent(), running) || !strings.Contains(compMsgs[1].GetContent(), "Audio Fixed") {
 		t.Fatalf("compress prompt missing prev story or new windows: %s", compMsgs[1].GetContent())
+	}
+}
+
+func TestSampleEventsForBootstrapAndPrompts(t *testing.T) {
+	events := make([]BufferedEvent, 0, 250)
+	for i := range 250 {
+		src := "untrusted_viewer_chat"
+		kind := "message"
+		speaker := "Viewer"
+		switch {
+		case i%50 == 0:
+			src = "platform_alert"
+			kind = "raid"
+			speaker = "Raider"
+		case i%3 == 0:
+			src = "streamer_mic"
+			kind = "stt"
+			speaker = ""
+		}
+		events = append(events, BufferedEvent{
+			EventID:     strings.Repeat("x", 1) + string(rune('a'+(i%26))),
+			TimestampMs: int64(1700000000000 + i*1000),
+			Kind:        kind,
+			Source:      src,
+			Speaker:     speaker,
+			Text:        "event payload",
+		})
+	}
+
+	sampled := sampleEventsForBootstrap(events, 60)
+	if len(sampled) != 60 {
+		t.Fatalf("expected 60 sampled events, got %d", len(sampled))
+	}
+	var micCount, alertCount int
+	for i, ev := range sampled {
+		if i > 0 && ev.TimestampMs < sampled[i-1].TimestampMs {
+			t.Fatalf("sampled events out of chronological order at %d", i)
+		}
+		switch ev.Source {
+		case "streamer_mic":
+			micCount++
+		case "platform_alert":
+			alertCount++
+		}
+	}
+	if alertCount != 5 || micCount < 35 {
+		t.Fatalf("expected all 5 alerts and strong mic priority, got alerts=%d mic=%d", alertCount, micCount)
+	}
+
+	jsonl, _, _, _ := formatTranscriptJSONL(sampled[:5], "MrPoundsign")
+	msgs := buildBootstrapStoryMessages(42, "MrPoundsign", "0:00:00-1:20:00", jsonl)
+	if len(msgs) != 2 || !strings.Contains(msgs[1].GetContent(), "Session #42") || !strings.Contains(msgs[0].GetContent(), "MrPoundsign") {
+		t.Fatalf("unexpected bootstrap prompt: %+v", msgs)
 	}
 }

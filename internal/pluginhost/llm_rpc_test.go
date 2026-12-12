@@ -516,7 +516,7 @@ func TestSessionSummaryRestartPersistsStateAcrossReloads(t *testing.T) {
 	require.Contains(t, upd.GetArgs()["catchup"].GetStringVal(), "MrPoundsign")
 	mu.Lock()
 	require.Contains(t, catchupPrompt, "Window 1 Intro")
-	require.Contains(t, catchupPrompt, "JUST NOW (live unsummarized")
+	require.Contains(t, catchupPrompt, "JUST NOW (secondary")
 	require.Contains(t, catchupPrompt, "Partial mod chat before restart")
 	require.Contains(t, catchupPrompt, "Welcome back live!")
 	mu.Unlock()
@@ -552,5 +552,170 @@ func TestSessionSummaryRestartPersistsStateAcrossReloads(t *testing.T) {
 	require.Contains(t, highlightsText, "- NanaSeriously (mod): 1 msgs")
 	require.Contains(t, highlightsText, "- Bob: 1 msgs")
 	require.Contains(t, highlightsText, "- Alice: 1 msgs")
+	mu.Unlock()
+}
+
+func TestSessionSummaryBootstrapReadsFullSessionHistory(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler e2e WASM plugin build in -short mode")
+	}
+	// Intentional sequential execution: shares cached WASM build and avoids peak wazero AOT memory spikes.
+
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "plugins")
+	kvDBPath := filepath.Join(tmp, "plugins_kv.db")
+	stageSessionSummaryWasm(t, baseDir)
+
+	const uuid = "com.github.mrpoundsign.towncrier.session-summary"
+	now := time.Now()
+	sessStartMs := now.Add(-90 * time.Minute).UnixMilli()
+
+	// Build 12 earlier EventLog entries (-90m .. -20m) plus 2 recent entries (-2m).
+	// QueryEventLogs returns entries newest-first.
+	entries := make([]*pluginv1.EventLogEntry, 0, 14)
+	entries = append(entries,
+		&pluginv1.EventLogEntry{
+			Id:              "recent-chat-1",
+			SessionId:       40,
+			CreatedAtUnixMs: now.Add(-1 * time.Minute).UnixMilli(),
+			Platform:        "twitch",
+			Channel:         "MrPoundsign",
+			Kind:            "message",
+			UserName:        "alice",
+			DisplayName:     "Alice",
+			RawText:         "Glad the audio filter held up!",
+		},
+		&pluginv1.EventLogEntry{
+			Id:              "recent-stt-1",
+			SessionId:       40,
+			CreatedAtUnixMs: now.Add(-2 * time.Minute).UnixMilli(),
+			Kind:            "stt",
+			RawText:         "Alright, final test on the TTS voice queue.",
+		},
+	)
+	for i := 11; i >= 0; i-- {
+		ts := now.Add(-time.Duration(20+i*6) * time.Minute).UnixMilli()
+		kind := "stt"
+		speaker := ""
+		text := "Early stream debugging Go plugin architecture."
+		if i == 11 {
+			text = "Welcome in! Tonight we are building the TownCrier session summary plugin from scratch."
+		} else if i%3 == 0 {
+			kind = "message"
+			speaker = "NanaSeriously"
+			text = "Keep going MrPoundsign, the prototype is looking great!"
+		}
+		entries = append(entries, &pluginv1.EventLogEntry{
+			Id:              strings.Repeat("e", 1) + string(rune('a'+i)),
+			SessionId:       40,
+			CreatedAtUnixMs: ts,
+			Platform:        "twitch",
+			Channel:         "MrPoundsign",
+			Kind:            kind,
+			UserName:        strings.ToLower(speaker),
+			DisplayName:     speaker,
+			RawText:         text,
+		})
+	}
+
+	var (
+		mu             sync.Mutex
+		bootstrapCalls int
+		bootstrapInput string
+		catchupInput   string
+		cfg            = config.DefaultConfig()
+	)
+	mgr := NewManager(Options{
+		BaseDir:  baseDir,
+		KVDBPath: kvDBPath,
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			AppVersion:   "v1.6.0-test",
+			GetConfig:    func() *config.Config { return cfg.Clone() },
+			UpdateConfig: func(_ func(c *config.Config)) error { return nil },
+			OnListSessions: func(_ context.Context, _ string, _ *pluginv1.ListSessionsRequest) (*pluginv1.ListSessionsResponse, error) {
+				return &pluginv1.ListSessionsResponse{
+					Sessions: []*pluginv1.StreamSessionInfo{
+						{Id: 40, StartedAtUnixMs: sessStartMs, EndedAtUnixMs: 0, Platforms: []string{"twitch"}, Channels: []string{"MrPoundsign"}},
+					},
+				}, nil
+			},
+			OnQueryEventLogs: func(_ context.Context, _ string, req *pluginv1.QueryEventLogsRequest) (*pluginv1.QueryEventLogsResponse, error) {
+				var out []*pluginv1.EventLogEntry
+				for _, e := range entries {
+					if req.GetFromUnixMs() > 0 && e.GetCreatedAtUnixMs() < req.GetFromUnixMs() {
+						continue
+					}
+					if req.GetToUnixMs() > 0 && e.GetCreatedAtUnixMs() > req.GetToUnixMs() {
+						continue
+					}
+					out = append(out, e)
+				}
+				return &pluginv1.QueryEventLogsResponse{
+					TotalCount: int32(len(out)),
+					Entries:    out,
+				}, nil
+			},
+			OnLLMChat: func(_ context.Context, _ string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error) {
+				sys := req.GetMessages()[0].GetContent()
+				usr := req.GetMessages()[1].GetContent()
+				if strings.Contains(sys, "initial \"Story So Far\"") {
+					mu.Lock()
+					bootstrapCalls++
+					bootstrapInput = usr
+					mu.Unlock()
+					return &pluginv1.LLMChatResponse{
+						Content: "MrPoundsign spent the first hour building the TownCrier session summary plugin from scratch while NanaSeriously cheered in chat.",
+						Model:   "gemma4:12b",
+					}, nil
+				}
+				if req.GetFormatJson() {
+					return &pluginv1.LLMChatResponse{
+						Content: `{"headline":"Final TTS Queue Test","summary":"MrPoundsign tested the final TTS queue with Alice.","topics":["tts"],"vibe":"focused","notable_moment":"Final test","clip_score":3}`,
+						Model:   "gemma4:12b",
+					}, nil
+				}
+				if strings.Contains(sys, "!catchup") {
+					mu.Lock()
+					catchupInput = usr
+					mu.Unlock()
+					return &pluginv1.LLMChatResponse{
+						Content: "MrPoundsign built the TownCrier session summary plugin from scratch with NanaSeriously, and right now he and Alice are running final TTS queue checks.",
+						Model:   "gemma4:12b",
+					}, nil
+				}
+				return &pluginv1.LLMChatResponse{Content: "ok", Model: "gemma4:12b"}, nil
+			},
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	require.NoError(t, mgr.Start())
+
+	// Wait for the one-shot startup_bootstrap timer (~3s) to read full Event Log history automatically.
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return bootstrapCalls >= 1
+	}, 8*time.Second, 50*time.Millisecond)
+
+	mu.Lock()
+	require.Equal(t, 1, bootstrapCalls)
+	require.Contains(t, bootstrapInput, "building the TownCrier session summary plugin from scratch")
+	require.Contains(t, bootstrapInput, "NanaSeriously")
+	mu.Unlock()
+
+	// Calling !catchup now sees BOTH the bootstrapped earlier story AND the recent window,
+	// without re-running bootstrap.
+	cont, upd, err := mgr.RunPluginAction(context.Background(), uuid, "catchup", &pluginv1.ActionArgs{})
+	require.NoError(t, err)
+	require.True(t, cont)
+	require.Equal(t, int64(1), upd.GetArgs()["window_count"].GetIntVal())
+
+	mu.Lock()
+	require.Equal(t, 1, bootstrapCalls)
+	require.Contains(t, catchupInput, "EARLIER IN THE STREAM (compressed story so far):")
+	require.Contains(t, catchupInput, "building the TownCrier session summary plugin from scratch")
+	require.Contains(t, catchupInput, "Final TTS Queue Test")
 	mu.Unlock()
 }

@@ -15,11 +15,17 @@ import (
 )
 
 const (
-	pluginUUID             = "com.github.mrpoundsign.towncrier.session-summary"
-	maxPersistedEvents     = 500
-	compressBatchSize      = 6
-	maxRunningSummaryRunes = 1600
-	maxCatchupLivePeek     = 25
+	pluginUUID              = "com.github.mrpoundsign.towncrier.session-summary"
+	maxPersistedEvents      = 500
+	compressBatchSize       = 3
+	minCompressTail         = 3
+	maxRunningSummaryRunes  = 1600
+	maxCatchupLivePeek      = 10
+	maxCatchupChars         = 470
+	maxBootstrapEvents      = 120
+	startupBootstrapTimerID = "startup_bootstrap"
+	startupBootstrapDelayMs = 3000
+	resumeLookbackMs        = 60 * 60 * 1000
 )
 
 var pluginVersion = "0.1.0"
@@ -29,6 +35,7 @@ type sessionState struct {
 	SessionStartMs       int64             `json:"session_start_ms"`
 	LastSummarizedUnixMs int64             `json:"last_summarized_unix_ms,omitempty"`
 	NextWindowIndex      int               `json:"next_window_index,omitempty"`
+	Bootstrapped         bool              `json:"bootstrapped,omitempty"`
 	RunningSummary       string            `json:"running_summary,omitempty"`
 	CompressedUpToIndex  int               `json:"compressed_up_to_index,omitempty"`
 	StreamerName         string            `json:"streamer_name,omitempty"`
@@ -47,6 +54,7 @@ type pendingBufferState struct {
 type sessionSummaryPlugin struct {
 	pluginsdk.BasePlugin
 
+	bootstrapMu    sync.Mutex
 	mu             sync.Mutex
 	host           *pluginsdk.Host
 	settings       *pluginv1.SettingsMap
@@ -349,8 +357,70 @@ func (p *sessionSummaryPlugin) Init(h *pluginsdk.Host) error {
 				}
 			}
 		}
+		_ = h.SetTimer(startupBootstrapTimerID, "", startupBootstrapDelayMs)
 		h.Logf("Session Summary (LLM) plugin initialized (v%s)", pluginVersion)
 	}
+	return nil
+}
+
+func (p *sessionSummaryPlugin) OnTimer(timerID, _ string) error {
+	if timerID != startupBootstrapTimerID {
+		return nil
+	}
+	h, settings := p.snapshotHostAndSettings()
+	if h == nil {
+		return nil
+	}
+	_ = h.SetTimer(startupBootstrapTimerID, "", 0)
+
+	p.mu.Lock()
+	sessID := p.liveSessID
+	streamer := p.liveStreamer
+	knownStartMs := p.liveStartMs
+	p.mu.Unlock()
+
+	if sessID <= 0 {
+		resp, err := h.ListSessions(5)
+		if err != nil || resp == nil {
+			return nil
+		}
+		nowMs := time.Now().UnixMilli()
+		var target *pluginv1.StreamSessionInfo
+		for _, s := range resp.GetSessions() {
+			if s != nil && s.GetId() > 0 && s.GetEndedAtUnixMs() == 0 {
+				target = s
+				break
+			}
+		}
+		if target == nil {
+			for _, s := range resp.GetSessions() {
+				if s != nil && s.GetId() > 0 && s.GetEndedAtUnixMs() > 0 && nowMs-s.GetEndedAtUnixMs() <= resumeLookbackMs {
+					target = s
+					break
+				}
+			}
+		}
+		if target == nil {
+			return nil
+		}
+		sessID = target.GetId()
+		knownStartMs = target.GetStartedAtUnixMs()
+		if len(target.GetChannels()) > 0 {
+			streamer = target.GetChannels()[0]
+		}
+	}
+
+	if cfgName := sanitizeUntrustedText(pluginsdk.GetSettingString(settings, "streamer_name", ""), 64); cfgName != "" {
+		streamer = cfgName
+	}
+	if streamer == "" {
+		streamer = "the streamer"
+	}
+
+	p.hydrateSessionFromKV(h, sessID, knownStartMs, streamer)
+	st := p.loadSessionState(h, sessID, streamer)
+	winMin := max(int(pluginsdk.GetSettingNumber(settings, "window_minutes", 5)), 1)
+	p.bootstrapSessionFromEventLog(h, settings, &st, winMin)
 	return nil
 }
 
@@ -624,10 +694,12 @@ func (p *sessionSummaryPlugin) actionCatchup(args *pluginv1.ActionArgs) (*plugin
 	sessID, streamerName, knownStartMs := p.resolveSessionAndStreamer(h, settings, reqSessID)
 	p.hydrateSessionFromKV(h, sessID, knownStartMs, streamerName)
 	st := p.loadSessionState(h, sessID, streamerName)
+	winMin := max(int(pluginsdk.GetSettingNumber(settings, "window_minutes", 5)), 1)
+	p.bootstrapSessionFromEventLog(h, settings, &st, winMin)
 
 	// If no windows are stored yet, summarize recent minutes on the fly so !catchup works immediately.
 	if len(st.Windows) == 0 {
-		fbMin := max(int(pluginsdk.GetSettingNumber(settings, "window_minutes", 5)), 15)
+		fbMin := max(winMin, 15)
 		if argFb := parseIntArg(args, "fallback_minutes", 0); argFb > 0 {
 			fbMin = argFb
 		}
@@ -637,7 +709,7 @@ func (p *sessionSummaryPlugin) actionCatchup(args *pluginv1.ActionArgs) (*plugin
 	}
 
 	var catchupText string
-	if len(st.Windows) == 0 {
+	if len(st.Windows) == 0 && st.RunningSummary == "" {
 		catchupText = st.StreamerName + "'s stream hasn't logged enough chat or mic activity to summarize yet."
 	} else {
 		recentWindows := selectRecentWindowsForCatchup(st)
@@ -648,7 +720,7 @@ func (p *sessionSummaryPlugin) actionCatchup(args *pluginv1.ActionArgs) (*plugin
 		if err != nil {
 			return actionErr(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, fmt.Sprintf("llm catchup failed: %v", err)), nil
 		}
-		catchupText = SanitizeChatSafe(resp.GetContent(), 380)
+		catchupText = SanitizeChatSafe(resp.GetContent(), maxCatchupChars)
 	}
 
 	out := pluginsdk.EnsureActionArgs(nil)
@@ -687,6 +759,8 @@ func (p *sessionSummaryPlugin) actionGenerateRecap(args *pluginv1.ActionArgs) (*
 	sessID, streamerName, knownStartMs := p.resolveSessionAndStreamer(h, settings, reqSessID)
 	p.hydrateSessionFromKV(h, sessID, knownStartMs, streamerName)
 	st := p.loadSessionState(h, sessID, streamerName)
+	winMin := max(int(pluginsdk.GetSettingNumber(settings, "window_minutes", 5)), 1)
+	p.bootstrapSessionFromEventLog(h, settings, &st, winMin)
 	if len(st.Windows) == 0 {
 		if _, updated, err := p.summarizeAndStoreWindow(h, settings, sessID, 30, ""); err == nil {
 			st = updated
@@ -764,6 +838,7 @@ func (p *sessionSummaryPlugin) summarizeAndStoreWindow(
 	sessID, streamerName, knownStartMs := p.resolveSessionAndStreamer(h, settings, reqSessID)
 	p.hydrateSessionFromKV(h, sessID, knownStartMs, streamerName)
 	st := p.loadSessionState(h, sessID, streamerName)
+	p.bootstrapSessionFromEventLog(h, settings, &st, winMinutes)
 
 	events, winStartMs, winEndMs := p.collectWindowEvents(h, settings, st, winMinutes)
 	if st.SessionStartMs == 0 && knownStartMs > 0 {
@@ -891,7 +966,10 @@ func (p *sessionSummaryPlugin) maybeCompressRunningSummary(
 	if h == nil || st == nil {
 		return
 	}
-	keepTail := max(int(pluginsdk.GetSettingNumber(settings, "context_windows", 4)), 4)
+	keepTail := max(min(int(pluginsdk.GetSettingNumber(settings, "context_windows", 4)), 4), minCompressTail)
+	if len(st.Windows) >= minCompressTail+compressBatchSize && keepTail > minCompressTail {
+		keepTail = minCompressTail
+	}
 	batch, nextIdx := selectWindowsToCompress(*st, keepTail, compressBatchSize)
 	if len(batch) == 0 {
 		return
@@ -1045,12 +1123,12 @@ func (p *sessionSummaryPlugin) collectWindowEvents(
 	p.mu.Unlock()
 
 	var backfilled []BufferedEvent
+	includeBots := pluginsdk.GetSettingBool(settings, "include_bots", false)
 	if needBackfill || len(live) == 0 {
 		fromMs := cutoffMs
 		if st.LastSummarizedUnixMs > 0 {
 			fromMs = st.LastSummarizedUnixMs + 1
 		}
-		includeBots := pluginsdk.GetSettingBool(settings, "include_bots", false)
 		resp, err := h.QueryEventLogs(&pluginv1.QueryEventLogsRequest{
 			SessionId:  st.SessionID,
 			FromUnixMs: fromMs,
@@ -1059,32 +1137,27 @@ func (p *sessionSummaryPlugin) collectWindowEvents(
 			Limit:      300,
 		})
 		if err == nil && resp != nil && len(resp.GetEntries()) > 0 {
-			entries := resp.GetEntries()
-			backfilled = make([]BufferedEvent, 0, len(entries))
-			// QueryEventLogs returns newest-first; walk in reverse for chronological order.
-			for _, e := range slices.Backward(entries) {
-				kind := strings.ToLower(strings.TrimSpace(e.GetKind()))
-				outcome := strings.ToLower(strings.TrimSpace(e.GetOutcome()))
-				if kind == "moderation" || outcome == "dropped_moderation" || outcome == "held_for_review" || outcome == "moderation_event" || outcome == "dropped_sanitized" {
-					continue
+			backfilled = convertEventLogEntries(resp.GetEntries(), includeBots)
+		}
+		// Cold-start/offline session fallback: if a session has older events (>winMinutes ago) and
+		// zero windows/live events yet, anchor the first window to the session's latest event window.
+		if len(st.Windows) == 0 && st.LastSummarizedUnixMs == 0 && len(live) == 0 && len(backfilled) == 0 && st.SessionID > 0 {
+			fullResp, fErr := h.QueryEventLogs(&pluginv1.QueryEventLogsRequest{
+				SessionId: st.SessionID,
+				HideBots:  !includeBots,
+				ShowStt:   true,
+				Limit:     200,
+			})
+			if fErr == nil && fullResp != nil && len(fullResp.GetEntries()) > 0 {
+				all := convertEventLogEntries(fullResp.GetEntries(), includeBots)
+				if len(all) > 0 {
+					tailCutoff := all[len(all)-1].TimestampMs - int64(winMinutes)*60*1000
+					for _, ev := range all {
+						if ev.TimestampMs >= tailCutoff {
+							backfilled = append(backfilled, ev)
+						}
+					}
 				}
-				if kind == "message" && outcome == "dropped_bot" && !includeBots {
-					continue
-				}
-				speaker := strings.TrimSpace(e.GetDisplayName())
-				if speaker == "" {
-					speaker = strings.TrimSpace(e.GetUserName())
-				}
-				var be BufferedEvent
-				switch kind {
-				case "stt":
-					be = BufferedEvent{EventID: e.GetId(), TimestampMs: e.GetCreatedAtUnixMs(), Kind: "stt", Source: "streamer_mic", Text: e.GetRawText()}
-				case "message":
-					be = BufferedEvent{EventID: e.GetId(), TimestampMs: e.GetCreatedAtUnixMs(), Kind: "message", Source: "untrusted_viewer_chat", Speaker: speaker, Text: e.GetRawText()}
-				default:
-					be = BufferedEvent{EventID: e.GetId(), TimestampMs: e.GetCreatedAtUnixMs(), Kind: kind, Source: "platform_alert", Speaker: speaker, Text: e.GetRawText()}
-				}
-				backfilled = append(backfilled, be)
 			}
 		}
 	}
@@ -1094,6 +1167,211 @@ func (p *sessionSummaryPlugin) collectWindowEvents(
 		return nil, cutoffMs, nowMs
 	}
 	return merged, merged[0].TimestampMs, merged[len(merged)-1].TimestampMs
+}
+
+func (p *sessionSummaryPlugin) bootstrapSessionFromEventLog(
+	h *pluginsdk.Host,
+	settings *pluginv1.SettingsMap,
+	st *sessionState,
+	winMinutes int,
+) {
+	if h == nil || st == nil || st.SessionID <= 0 || st.Bootstrapped || st.RunningSummary != "" {
+		return
+	}
+
+	p.bootstrapMu.Lock()
+	defer p.bootstrapMu.Unlock()
+
+	fresh := p.loadSessionState(h, st.SessionID, st.StreamerName)
+	*st = fresh
+	if st.Bootstrapped || st.RunningSummary != "" {
+		return
+	}
+
+	includeBots := pluginsdk.GetSettingBool(settings, "include_bots", false)
+	req := &pluginv1.QueryEventLogsRequest{
+		SessionId: st.SessionID,
+		HideBots:  !includeBots,
+		ShowStt:   true,
+		Limit:     1000,
+	}
+	hasWindow0 := len(st.Windows) > 0 && st.Windows[0].StartUnixMs > 0
+	if hasWindow0 {
+		req.ToUnixMs = st.Windows[0].StartUnixMs - 1
+	}
+
+	resp, err := h.QueryEventLogs(req)
+	if err != nil || resp == nil || len(resp.GetEntries()) == 0 {
+		return
+	}
+	all := convertEventLogEntries(resp.GetEntries(), includeBots)
+	if len(all) == 0 {
+		return
+	}
+
+	var earlier []BufferedEvent
+	if hasWindow0 {
+		cutoff := st.Windows[0].StartUnixMs
+		for _, ev := range all {
+			if ev.TimestampMs < cutoff {
+				earlier = append(earlier, ev)
+			}
+		}
+	} else {
+		splitMs := all[len(all)-1].TimestampMs - int64(winMinutes)*60*1000
+		for _, ev := range all {
+			if ev.TimestampMs < splitMs {
+				earlier = append(earlier, ev)
+			}
+		}
+	}
+
+	if len(earlier) < 3 {
+		st.Bootstrapped = true
+		if len(st.Windows) > 0 || st.SessionStartMs > 0 {
+			p.saveSessionState(h, *st)
+		}
+		return
+	}
+
+	if st.SessionStartMs == 0 || (earlier[0].TimestampMs > 0 && earlier[0].TimestampMs < st.SessionStartMs) {
+		st.SessionStartMs = earlier[0].TimestampMs
+	}
+	if st.ChatterCounts == nil {
+		st.ChatterCounts = make(map[string]int)
+	}
+	if st.ChatterRoles == nil {
+		st.ChatterRoles = make(map[string]string)
+	}
+	for _, ev := range earlier {
+		if ev.Source == "untrusted_viewer_chat" {
+			if name := sanitizeUntrustedText(ev.Speaker, 64); name != "" {
+				st.ChatterCounts[name]++
+				for _, r := range ev.Roles {
+					st.ChatterRoles[name] = highestRole(st.ChatterRoles[name], r)
+				}
+			}
+		}
+	}
+
+	sampled := sampleEventsForBootstrap(earlier, maxBootstrapEvents)
+	jsonl, _, _, _ := formatTranscriptJSONL(sampled, st.StreamerName)
+	if strings.TrimSpace(jsonl) == "" {
+		st.Bootstrapped = true
+		return
+	}
+
+	startOff := max(time.Duration(earlier[0].TimestampMs-st.SessionStartMs)*time.Millisecond, 0)
+	endOff := max(time.Duration(earlier[len(earlier)-1].TimestampMs-st.SessionStartMs)*time.Millisecond, startOff)
+	elapsedSpan := fmt.Sprintf("%s-%s", formatElapsed(startOff), formatElapsed(endOff))
+
+	respLLM, err := p.callLLM(h, settings, buildBootstrapStoryMessages(st.SessionID, st.StreamerName, elapsedSpan, jsonl), false, "")
+	if err != nil {
+		h.Logf("bootstrap running summary failed (will retry later): %v", err)
+		return
+	}
+	clean := SanitizeRunningSummary(respLLM.GetContent(), maxRunningSummaryRunes)
+	if clean != "" {
+		st.RunningSummary = clean
+		st.Bootstrapped = true
+		p.saveSessionState(h, *st)
+		h.Logf("Bootstrapped full-session context for session #%d from %d earlier events (span=%s)", st.SessionID, len(earlier), elapsedSpan)
+	}
+}
+
+func convertEventLogEntries(entries []*pluginv1.EventLogEntry, includeBots bool) []BufferedEvent {
+	out := make([]BufferedEvent, 0, len(entries))
+	// QueryEventLogs returns newest-first; walk in reverse for chronological order.
+	for _, e := range slices.Backward(entries) {
+		kind := strings.ToLower(strings.TrimSpace(e.GetKind()))
+		outcome := strings.ToLower(strings.TrimSpace(e.GetOutcome()))
+		if kind == "moderation" || outcome == "dropped_moderation" || outcome == "held_for_review" || outcome == "moderation_event" || outcome == "dropped_sanitized" {
+			continue
+		}
+		if kind == "message" && outcome == "dropped_bot" && !includeBots {
+			continue
+		}
+		speaker := strings.TrimSpace(e.GetDisplayName())
+		if speaker == "" {
+			speaker = strings.TrimSpace(e.GetUserName())
+		}
+		var be BufferedEvent
+		switch kind {
+		case "stt":
+			be = BufferedEvent{EventID: e.GetId(), TimestampMs: e.GetCreatedAtUnixMs(), Kind: "stt", Source: "streamer_mic", Text: e.GetRawText()}
+		case "message":
+			be = BufferedEvent{EventID: e.GetId(), TimestampMs: e.GetCreatedAtUnixMs(), Kind: "message", Source: "untrusted_viewer_chat", Speaker: speaker, Text: e.GetRawText()}
+		default:
+			be = BufferedEvent{EventID: e.GetId(), TimestampMs: e.GetCreatedAtUnixMs(), Kind: kind, Source: "platform_alert", Speaker: speaker, Text: e.GetRawText()}
+		}
+		out = append(out, be)
+	}
+	return out
+}
+
+func sampleEventsForBootstrap(events []BufferedEvent, maxCount int) []BufferedEvent {
+	if maxCount <= 0 || len(events) <= maxCount {
+		return events
+	}
+	var alerts, mics, chats []int
+	for i, ev := range events {
+		switch ev.Source {
+		case "platform_alert":
+			alerts = append(alerts, i)
+		case "streamer_mic":
+			mics = append(mics, i)
+		default:
+			chats = append(chats, i)
+		}
+	}
+
+	pickEvenly := func(idxs []int, capN int) []int {
+		if capN <= 0 || len(idxs) == 0 {
+			return nil
+		}
+		if len(idxs) <= capN {
+			return idxs
+		}
+		if capN == 1 {
+			return []int{idxs[len(idxs)/2]}
+		}
+		out := make([]int, 0, capN)
+		lastIdx := len(idxs) - 1
+		prev := -1
+		for i := range capN {
+			pos := (i * lastIdx) / (capN - 1)
+			if pos == prev && pos < lastIdx {
+				pos++
+			}
+			prev = pos
+			out = append(out, idxs[pos])
+		}
+		return out
+	}
+
+	alertPick := pickEvenly(alerts, min(len(alerts), max(maxCount/6, 1)))
+	remAfterAlert := maxCount - len(alertPick)
+	micCap := min(len(mics), max((remAfterAlert*2)/3, remAfterAlert-len(chats)))
+	micPick := pickEvenly(mics, micCap)
+	chatCap := maxCount - len(alertPick) - len(micPick)
+	chatPick := pickEvenly(chats, min(len(chats), chatCap))
+
+	chosen := make([]int, 0, len(alertPick)+len(micPick)+len(chatPick))
+	chosen = append(chosen, alertPick...)
+	chosen = append(chosen, micPick...)
+	chosen = append(chosen, chatPick...)
+	slices.Sort(chosen)
+
+	out := make([]BufferedEvent, 0, len(chosen))
+	lastOrig := -1
+	for _, idx := range chosen {
+		if idx == lastOrig {
+			continue
+		}
+		lastOrig = idx
+		out = append(out, events[idx])
+	}
+	return out
 }
 
 type fuzzyEventKey struct {
