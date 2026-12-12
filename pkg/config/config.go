@@ -824,11 +824,12 @@ type TrustedNativePlugin struct {
 
 // PluginsConfig configures WASM and Native Subprocess plugins and persisted plugin settings.
 type PluginsConfig struct {
-	Enabled         bool                           `json:"enabled"`
-	ExtraPaths      []string                       `json:"extra_paths,omitempty"`
-	DisabledPlugins []string                       `json:"disabled_plugins,omitempty"`
-	TrustedNative   map[string]TrustedNativePlugin `json:"trusted_native,omitempty"`
-	PluginSettings  map[string]map[string]any      `json:"plugin_settings,omitempty"`
+	Enabled             bool                           `json:"enabled"`
+	ExtraPaths          []string                       `json:"extra_paths,omitempty"`
+	DisabledPlugins     []string                       `json:"disabled_plugins,omitempty"`
+	TrustedNative       map[string]TrustedNativePlugin `json:"trusted_native,omitempty"`
+	PluginSettings      map[string]map[string]any      `json:"plugin_settings,omitempty"`
+	ApprovedExportPaths map[string]map[string]string   `json:"approved_export_paths,omitempty"`
 }
 
 const (
@@ -2140,9 +2141,10 @@ func DefaultConfig() *Config {
 			OverlayMaxLines:    DefaultVoiceSubtitleMaxLines,
 		},
 		Plugins: PluginsConfig{
-			Enabled:        true,
-			TrustedNative:  make(map[string]TrustedNativePlugin),
-			PluginSettings: make(map[string]map[string]any),
+			Enabled:             true,
+			TrustedNative:       make(map[string]TrustedNativePlugin),
+			PluginSettings:      make(map[string]map[string]any),
+			ApprovedExportPaths: make(map[string]map[string]string),
 		},
 		Bot: DefaultBotAutomationConfig(),
 		GlobalChatRules: GlobalChatRules{
@@ -2856,6 +2858,12 @@ func (c *Config) Clone() *Config {
 			clone.Plugins.PluginSettings[k] = maps.Clone(ps)
 		}
 	}
+	if c.Plugins.ApprovedExportPaths != nil {
+		clone.Plugins.ApprovedExportPaths = make(map[string]map[string]string, len(c.Plugins.ApprovedExportPaths))
+		for k, ap := range c.Plugins.ApprovedExportPaths {
+			clone.Plugins.ApprovedExportPaths[k] = maps.Clone(ap)
+		}
+	}
 	clone.Bot = cloneBotAutomationConfig(c.Bot)
 
 	if c.Viewers != nil {
@@ -3298,6 +3306,9 @@ func migrate(cfg *Config) error {
 	}
 	if cfg.Plugins.PluginSettings == nil {
 		cfg.Plugins.PluginSettings = make(map[string]map[string]any)
+	}
+	if cfg.Plugins.ApprovedExportPaths == nil {
+		cfg.Plugins.ApprovedExportPaths = make(map[string]map[string]string)
 	}
 	NormalizeBotAutomationConfig(&cfg.Bot)
 

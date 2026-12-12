@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -129,6 +130,10 @@ type nativeBackend struct {
 
 	timersMu sync.Mutex
 	timers   map[string]nativeTimerHandle
+
+	configActionMu      sync.Mutex
+	overridesMu         sync.RWMutex
+	activeFileOverrides map[string]string
 
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
@@ -345,8 +350,16 @@ func (b *nativeBackend) readLoop() {
 			}
 		default:
 			envCopy := &pEnv
+			callCtx := b.lifeCtx
+			if _, isExport := envCopy.Payload.(*pluginv1.PluginEnvelope_SaveExportFile); isExport {
+				b.overridesMu.RLock()
+				if len(b.activeFileOverrides) > 0 {
+					callCtx = context.WithValue(callCtx, configActionFileOverridesContextKey{}, maps.Clone(b.activeFileOverrides))
+				}
+				b.overridesMu.RUnlock()
+			}
 			go func() {
-				resp := b.mgr.handleHostCall(b.lifeCtx, b.entry, envCopy)
+				resp := b.mgr.handleHostCall(callCtx, b.entry, envCopy)
 				_ = b.writeEnvelope(&pluginv1.HostEnvelope{
 					RequestId: envCopy.GetRequestId(),
 					Payload:   &pluginv1.HostEnvelope_HostCallResponse{HostCallResponse: resp},
@@ -397,6 +410,20 @@ func (b *nativeBackend) writeEnvelope(env *pluginv1.HostEnvelope) error {
 func (b *nativeBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
 	if env == nil {
 		return nil, errors.New("nil HostEnvelope")
+	}
+	if _, isCfg := env.Payload.(*pluginv1.HostEnvelope_OnConfigAction); isCfg {
+		b.configActionMu.Lock()
+		defer b.configActionMu.Unlock()
+		if ov, ok := ctx.Value(configActionFileOverridesContextKey{}).(map[string]string); ok && len(ov) > 0 {
+			b.overridesMu.Lock()
+			b.activeFileOverrides = maps.Clone(ov)
+			b.overridesMu.Unlock()
+			defer func() {
+				b.overridesMu.Lock()
+				b.activeFileOverrides = nil
+				b.overridesMu.Unlock()
+			}()
+		}
 	}
 	reqID := b.nextID.Add(1)
 	env.RequestId = reqID

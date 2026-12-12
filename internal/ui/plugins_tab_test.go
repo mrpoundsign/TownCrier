@@ -439,4 +439,25 @@ func TestPluginSettingsForm_FileFieldRendersEntryAndBrowseButton(t *testing.T) {
 	require.Len(t, entries, 1)
 	require.Equal(t, filepath.Join(tmpDir, "exports"), entries[0].Text)
 	require.Contains(t, buttons, "Browse…")
+
+	// Saving through the form approves the FILE destination; Reset Defaults must clear FILE destinations
+	// (never trusting a manifest-supplied DefaultValue).
+	schema[0].DefaultValue = &pluginv1.SettingValue{
+		Kind: &pluginv1.SettingValue_StringVal{StringVal: filepath.Join(tmpDir, "manifest_default")},
+	}
+	saveBtn, hasSave := buttons["Save Settings"]
+	require.True(t, hasSave)
+	fyne.DoAndWait(func() {
+		test.Tap(saveBtn)
+	})
+	require.Equal(t, filepath.Join(tmpDir, "exports"), cfg.Plugins.ApprovedExportPaths[uuid]["export_dir"])
+
+	resetBtn, hasReset := buttons["Reset Defaults"]
+	require.True(t, hasReset)
+	fyne.DoAndWait(func() {
+		test.Tap(resetBtn)
+	})
+	require.Empty(t, cfg.Plugins.PluginSettings[uuid]["export_dir"])
+	_, stillApproved := cfg.Plugins.ApprovedExportPaths[uuid]["export_dir"]
+	require.False(t, stillApproved, "Reset Defaults must clear ApprovedExportPaths for FILE settings")
 }

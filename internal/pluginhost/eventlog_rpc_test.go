@@ -2,6 +2,7 @@ package pluginhost
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
@@ -203,9 +205,6 @@ func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.
 
 	cfg := config.DefaultConfig()
 	uuid := "com.example.endstream"
-	cfg.Plugins.PluginSettings[uuid] = map[string]any{
-		"output_path": customDir,
-	}
 
 	schema := []*pluginv1.SettingField{
 		{Key: "output_path", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE},
@@ -246,7 +245,49 @@ func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.
 	mgr.entries[uuid] = ent
 	mgr.mu.Unlock()
 
-	// 1. Directory setting target writes safely under customDir.
+	// 0. Legacy/guest-written value in PluginSettings WITHOUT ApprovedExportPaths is NOT trusted for custom writes.
+	legacyDir := t.TempDir()
+	cfg.Plugins.PluginSettings[uuid] = map[string]any{
+		"output_path": legacyDir,
+		"plain_text":  "hello",
+	}
+	respLegacy := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+			SaveExportFile: &pluginv1.SaveExportFileRequest{
+				Filename:         "end_stream_summary.html",
+				Data:             []byte("legacy-fallback"),
+				TargetSettingKey: "output_path",
+			},
+		},
+	})
+	require.True(t, respLegacy.GetOk())
+	require.Equal(t, filepath.Join(baseDir, "exports", uuid, "end_stream_summary.html"), respLegacy.GetSaveExportFile().GetSavedPath())
+	_, err := os.Stat(filepath.Join(legacyDir, "end_stream_summary.html"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	// Approve customDir via SaveGlobalSettingsFromUI.
+	require.NoError(t, mgr.SaveGlobalSettingsFromUI(uuid, map[string]any{
+		"output_path": customDir,
+	}, nil))
+
+	// Unadmitted competing entry claiming the same UUID is rejected for custom export paths.
+	unadmittedEnt := &pluginEntry{
+		uuid:     uuid,
+		manifest: ent.manifest,
+	}
+	unadmittedResp := mgr.handleHostCall(context.Background(), unadmittedEnt, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+			SaveExportFile: &pluginv1.SaveExportFileRequest{
+				Filename:         "end_stream_summary.html",
+				Data:             []byte("spoof"),
+				TargetSettingKey: "output_path",
+			},
+		},
+	})
+	require.False(t, unadmittedResp.GetOk())
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, unadmittedResp.GetError().GetCode())
+
+	// 1. User-approved directory setting target writes safely under customDir.
 	resp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
 		Payload: &pluginv1.PluginEnvelope_SaveExportFile{
 			SaveExportFile: &pluginv1.SaveExportFileRequest{
@@ -262,7 +303,7 @@ func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, []byte("<html>ok</html>"), gotBytes)
 
-	// 2. Guest SaveGlobalSettings must NOT overwrite a SETTING_FIELD_TYPE_FILE key.
+	// 2. Guest SaveGlobalSettings must NOT overwrite a SETTING_FIELD_TYPE_FILE key or ApprovedExportPaths.
 	evilDir := t.TempDir()
 	saveResp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
 		Payload: &pluginv1.PluginEnvelope_SaveGlobalSettings{
@@ -278,10 +319,13 @@ func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.
 	})
 	require.True(t, saveResp.GetOk())
 	require.Equal(t, customDir, cfg.Plugins.PluginSettings[uuid]["output_path"])
+	require.Equal(t, customDir, cfg.Plugins.ApprovedExportPaths[uuid]["output_path"])
 	require.Equal(t, "updated", cfg.Plugins.PluginSettings[uuid]["plain_text"])
 
 	// 3. Explicit file setting writes exact file and sibling extension for alternate formats.
-	cfg.Plugins.PluginSettings[uuid]["output_path"] = explicitFile
+	require.NoError(t, mgr.SaveGlobalSettingsFromUI(uuid, map[string]any{
+		"output_path": explicitFile,
+	}, nil))
 	respHTML := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
 		Payload: &pluginv1.PluginEnvelope_SaveExportFile{
 			SaveExportFile: &pluginv1.SaveExportFileRequest{
@@ -349,7 +393,7 @@ func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.
 	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, badKeyResp.GetError().GetCode())
 
 	for _, badPath := range []string{"relative/path.txt", baseDir + "/../escape.txt", filepath.Join(baseDir, "payload.exe")} {
-		cfg.Plugins.PluginSettings[uuid]["output_path"] = badPath
+		cfg.Plugins.ApprovedExportPaths[uuid]["output_path"] = badPath
 		badResp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
 			Payload: &pluginv1.PluginEnvelope_SaveExportFile{
 				SaveExportFile: &pluginv1.SaveExportFileRequest{
@@ -367,7 +411,7 @@ func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.
 	linkPath := filepath.Join(t.TempDir(), "link.txt")
 	if err := os.WriteFile(realTarget, []byte("orig"), 0o600); err == nil {
 		if symErr := os.Symlink(realTarget, linkPath); symErr == nil {
-			cfg.Plugins.PluginSettings[uuid]["output_path"] = linkPath
+			cfg.Plugins.ApprovedExportPaths[uuid]["output_path"] = linkPath
 			symResp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
 				Payload: &pluginv1.PluginEnvelope_SaveExportFile{
 					SaveExportFile: &pluginv1.SaveExportFileRequest{
@@ -381,6 +425,102 @@ func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.
 			require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, symResp.GetError().GetCode())
 		}
 	}
+
+	// Restore valid approved path and verify nativeBackend propagates unsaved InvokeConfigAction overrides cleanly.
+	require.NoError(t, mgr.SaveGlobalSettingsFromUI(uuid, map[string]any{
+		"output_path": customDir,
+	}, nil))
+	hostConn, pluginConn := net.Pipe()
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	nb := &nativeBackend{
+		mgr:        mgr,
+		entry:      ent,
+		conn:       hostConn,
+		doneCh:     make(chan struct{}),
+		pending:    make(map[uint64]chan *pluginv1.PluginEnvelope),
+		timers:     make(map[string]nativeTimerHandle),
+		lifeCtx:    lifeCtx,
+		lifeCancel: lifeCancel,
+	}
+	close(nb.doneCh)
+	ent.backend = nb
+	ent.state = StatusRunning
+	t.Cleanup(func() {
+		lifeCancel()
+		_ = pluginConn.Close()
+		_ = hostConn.Close()
+	})
+	go nb.readLoop()
+
+	nativeUnsavedDir := t.TempDir()
+	peerErrCh := make(chan error, 1)
+	go func() {
+		var hEnv pluginv1.HostEnvelope
+		if err := pluginsdk.ReadFrame(pluginConn, &hEnv); err != nil {
+			peerErrCh <- err
+			return
+		}
+		if err := pluginsdk.WriteFrame(pluginConn, &pluginv1.PluginEnvelope{
+			RequestId: 901,
+			Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+				SaveExportFile: &pluginv1.SaveExportFileRequest{
+					Filename:         "native_outro.txt",
+					Data:             []byte("during-config-action"),
+					TargetSettingKey: "output_path",
+				},
+			},
+		}); err != nil {
+			peerErrCh <- err
+			return
+		}
+		var hcResp pluginv1.HostEnvelope
+		if err := pluginsdk.ReadFrame(pluginConn, &hcResp); err != nil {
+			peerErrCh <- err
+			return
+		}
+		if got := hcResp.GetHostCallResponse().GetSaveExportFile().GetSavedPath(); got != filepath.Join(nativeUnsavedDir, "native_outro.txt") {
+			peerErrCh <- os.ErrInvalid
+			return
+		}
+		if err := pluginsdk.WriteFrame(pluginConn, &pluginv1.PluginEnvelope{
+			RequestId: hEnv.GetRequestId(),
+			Payload:   &pluginv1.PluginEnvelope_Ack{Ack: &pluginv1.AckResponse{Ok: true}},
+		}); err != nil {
+			peerErrCh <- err
+			return
+		}
+		// Subsequent call outside OnConfigAction must revert to customDir (no lingering override).
+		if err := pluginsdk.WriteFrame(pluginConn, &pluginv1.PluginEnvelope{
+			RequestId: 902,
+			Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+				SaveExportFile: &pluginv1.SaveExportFileRequest{
+					Filename:         "after_outro.txt",
+					Data:             []byte("after-config-action"),
+					TargetSettingKey: "output_path",
+				},
+			},
+		}); err != nil {
+			peerErrCh <- err
+			return
+		}
+		var hcAfter pluginv1.HostEnvelope
+		if err := pluginsdk.ReadFrame(pluginConn, &hcAfter); err != nil {
+			peerErrCh <- err
+			return
+		}
+		if got := hcAfter.GetHostCallResponse().GetSaveExportFile().GetSavedPath(); got != filepath.Join(customDir, "after_outro.txt") {
+			peerErrCh <- os.ErrInvalid
+			return
+		}
+		peerErrCh <- nil
+	}()
+
+	require.NoError(t, mgr.InvokeConfigAction(context.Background(), uuid, "test_native_btn", &pluginv1.SettingsMap{
+		Values: map[string]*pluginv1.SettingValue{
+			"output_path": {Kind: &pluginv1.SettingValue_StringVal{StringVal: nativeUnsavedDir}},
+		},
+	}))
+	require.NoError(t, <-peerErrCh)
 
 	// 6. GetOverlayTheme returns resolved CSS variables.
 	themeResp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{

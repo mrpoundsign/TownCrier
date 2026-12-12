@@ -1801,6 +1801,7 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		}
 		fullPath, apiErr := m.resolveExportWritePath(
 			ctx,
+			ent,
 			uuid,
 			manifest,
 			m.opts.BaseDir,
@@ -1915,8 +1916,19 @@ var allowedCustomExportExts = map[string]bool{
 	".svg":  true,
 }
 
+func (m *Manager) isAdmittedEntry(ent *pluginEntry) bool {
+	if ent == nil || strings.TrimSpace(ent.uuid) == "" {
+		return false
+	}
+	m.mu.RLock()
+	admitted := m.entries[ent.uuid] == ent
+	m.mu.RUnlock()
+	return admitted
+}
+
 func (m *Manager) resolveExportWritePath(
 	ctx context.Context,
+	ent *pluginEntry,
 	uuid string,
 	manifest *pluginv1.Manifest,
 	baseDirRaw string,
@@ -1949,6 +1961,13 @@ func (m *Manager) resolveExportWritePath(
 		return defaultExportPath()
 	}
 
+	if !m.isAdmittedEntry(ent) {
+		return "", &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+			Message: "plugin instance is not admitted for custom export destinations",
+		}
+	}
+
 	var schema []*pluginv1.SettingField
 	if manifest != nil {
 		schema = manifest.GetGlobalSettingsSchema()
@@ -1969,9 +1988,9 @@ func (m *Manager) resolveExportWritePath(
 		}
 	}
 	if !foundOverride {
-		if cfg := m.currentConfig(); cfg != nil && cfg.Plugins.PluginSettings != nil {
-			if rawVal, ok := cfg.Plugins.PluginSettings[uuid][key]; ok && rawVal != nil {
-				configuredPath = strings.TrimSpace(fmt.Sprint(rawVal))
+		if cfg := m.currentConfig(); cfg != nil && cfg.Plugins.ApprovedExportPaths != nil {
+			if ap := cfg.Plugins.ApprovedExportPaths[uuid]; ap != nil {
+				configuredPath = strings.TrimSpace(ap[key])
 			}
 		}
 	}

@@ -64,7 +64,7 @@ func (f *pluginSettingsForm) Build() fyne.CanvasObject {
 
 	saveBtn := widget.NewButtonWithIcon("Save Settings", theme.DocumentSaveIcon(), func() {
 		vals, clears := f.collect()
-		if err := f.mgr.SaveGlobalSettingsFromUI(f.pluginUUID, vals, clears); err != nil {
+		if err := f.mgr.SaveGlobalSettingsWithSchemaFromUI(f.pluginUUID, f.schema, vals, clears); err != nil {
 			f.reportStatus("Save failed: " + err.Error())
 			return
 		}
@@ -83,6 +83,8 @@ func (f *pluginSettingsForm) Build() fyne.CanvasObject {
 			switch sf.GetType() {
 			case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_PASSWORD:
 				clears = append(clears, sf.GetKey())
+			case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE:
+				vals[sf.GetKey()] = ""
 			case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_INFO,
 				pluginv1.SettingFieldType_SETTING_FIELD_TYPE_LINK,
 				pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BUTTON:
@@ -93,7 +95,7 @@ func (f *pluginSettingsForm) Build() fyne.CanvasObject {
 				}
 			}
 		}
-		if err := f.mgr.SaveGlobalSettingsFromUI(f.pluginUUID, vals, clears); err != nil {
+		if err := f.mgr.SaveGlobalSettingsWithSchemaFromUI(f.pluginUUID, f.schema, vals, clears); err != nil {
 			f.reportStatus("Reset failed: " + err.Error())
 			return
 		}
@@ -422,16 +424,16 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 				}, f.win)
 				return
 			}
-			saveDlg := dialog.NewFileSave(func(writer fyne.URIWriteCloser, err error) {
-				if err != nil || writer == nil {
+			openDlg := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
+				if err != nil || reader == nil {
 					return
 				}
-				p := writer.URI().Path()
-				_ = writer.Close()
+				p := reader.URI().Path()
+				_ = reader.Close()
 				ent.SetText(filepath.Clean(p))
 			}, f.win)
-			saveDlg.SetFilter(storage.NewExtensionFileFilter(exts))
-			saveDlg.Show()
+			openDlg.SetFilter(storage.NewExtensionFileFilter(exts))
+			openDlg.Show()
 		})
 		if f.win == nil {
 			browseBtn.Disable()

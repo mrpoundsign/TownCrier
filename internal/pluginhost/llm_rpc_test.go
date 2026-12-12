@@ -260,3 +260,94 @@ func TestWasmEnvelopeTimeout_LLMGrantsExtendedBudget(t *testing.T) {
 	require.Equal(t, wasmLLMActionTimeout, wasmEnvelopeTimeout(withLLM, cfgEnv))
 	require.Equal(t, wasmActionTimeout, wasmEnvelopeTimeout(withLLM, tmrEnv))
 }
+
+func TestWasmLLMCallLock_RespectsCallerDeadlineAndCancelsOnClose(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler e2e WASM plugin build in -short mode")
+	}
+	t.Parallel()
+
+	root := repoRootFromPluginHost(t)
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "plugins")
+	wasmDir := filepath.Join(baseDir, "wasm", "llmplugin")
+	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
+
+	wasmOut := filepath.Join(wasmDir, "llmplugin.wasm")
+	cmd := exec.Command("go", "build", "-trimpath", "-buildmode=c-shared", "-ldflags=-s -w", "-o", wasmOut, "./internal/pluginhost/testdata/llmplugin")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
+	outLog, err := cmd.CombinedOutput()
+	require.NoError(t, err, "build testdata/llmplugin failed: %s", string(outLog))
+
+	const uuid = "com.github.mrpoundsign.towncrier.test.llmplugin"
+	cfg := config.DefaultConfig()
+	hangEntered := make(chan struct{})
+	var hangOnce sync.Once
+
+	mgr := NewManager(Options{
+		BaseDir:  baseDir,
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			AppVersion: "v1.6.0-test",
+			GetConfig:  func() *config.Config { return cfg.Clone() },
+			OnLLMChat: func(ctx context.Context, _ string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error) {
+				if len(req.GetMessages()) > 0 && req.GetMessages()[0].GetContent() == "hang" {
+					hangOnce.Do(func() { close(hangEntered) })
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return &pluginv1.LLMChatResponse{Content: "ok", Model: "mock"}, nil
+			},
+		},
+	})
+
+	require.NoError(t, mgr.Start())
+
+	// Start a blocking LLM action holding the WASM call lock.
+	actionDone := make(chan error, 1)
+	go func() {
+		_, _, err := mgr.RunPluginAction(context.Background(), uuid, "ping_llm", &pluginv1.ActionArgs{
+			Args: map[string]*pluginv1.ActionValue{
+				"prompt": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "hang"}},
+			},
+		})
+		actionDone <- err
+	}()
+
+	select {
+	case <-hangEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for WASM LLM call to enter hang state")
+	}
+
+	// A concurrent short-budget Dispatch (e.g. BeforeTTS 100ms) must fail at its deadline, not wait 180s.
+	mgr.mu.RLock()
+	ent := mgr.entries[uuid]
+	mgr.mu.RUnlock()
+	require.NotNil(t, ent)
+
+	startWait := time.Now()
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	_, dispErr := ent.backend.Dispatch(shortCtx, &pluginv1.HostEnvelope{
+		Payload: &pluginv1.HostEnvelope_BeforeTts{
+			BeforeTts: &pluginv1.BeforeTTSRequest{ProposedText: "hello"},
+		},
+	})
+	shortCancel()
+	require.ErrorIs(t, dispErr, context.DeadlineExceeded)
+	require.Less(t, time.Since(startWait), 2*time.Second)
+
+	// Closing the manager must cancel the in-flight 180s LLM call and finish quickly.
+	closeStart := time.Now()
+	require.NoError(t, mgr.Close())
+	require.Less(t, time.Since(closeStart), 3*time.Second)
+
+	select {
+	case actErr := <-actionDone:
+		require.Error(t, actErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight RunAction did not unwind after Close")
+	}
+}

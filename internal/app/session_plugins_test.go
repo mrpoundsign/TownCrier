@@ -36,6 +36,10 @@ var (
 	micPluginOnce  sync.Once
 	micPluginBytes []byte
 	micPluginErr   error
+
+	streamOnlineWasmOnce  sync.Once
+	streamOnlineWasmBytes []byte
+	streamOnlineWasmErr   error
 )
 
 func buildTempGoPluginBytes(moduleName, mainSrc, outName string, buildArgs []string, extraEnv ...string) ([]byte, error) {
@@ -613,5 +617,116 @@ func TestSessionMicActivityPluginDispatch(t *testing.T) {
 	require.Eventually(t, func() bool {
 		logs := strings.Join(sess.PluginManager().PluginLogs("com.example.testmic"), "\n")
 		return strings.Count(logs, "mic_active=false") >= 2
+	}, 5*time.Second, 25*time.Millisecond)
+}
+
+func compiledStreamOnlineWasmBytes(t *testing.T) []byte {
+	t.Helper()
+	streamOnlineWasmOnce.Do(func() {
+		const pluginSrc = `package main
+
+import (
+	"sync"
+
+	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+)
+
+type streamOnlinePlugin struct {
+	pluginsdk.BasePlugin
+	mu   sync.Mutex
+	host *pluginsdk.Host
+}
+
+func (p *streamOnlinePlugin) Manifest() *pluginv1.Manifest {
+	return &pluginv1.Manifest{
+		Uuid:                 "com.example.streamonline",
+		Name:                 "StreamOnlineTest",
+		Version:              "1.0.0",
+		Author:               "Test",
+		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 6, Patch: 0, MinHostMinor: 6},
+		RequiredCapabilities: []string{"core.v1", "events.v1"},
+		SubscribedEvents:     []string{"stream_online", "stream_offline"},
+		Permissions:          &pluginv1.Permissions{ReadEvents: true},
+	}
+}
+
+func (p *streamOnlinePlugin) Init(h *pluginsdk.Host) error {
+	p.mu.Lock()
+	p.host = h
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *streamOnlinePlugin) OnEvent(ev *pluginv1.StreamEvent) error {
+	p.mu.Lock()
+	h := p.host
+	p.mu.Unlock()
+	if h != nil && ev != nil {
+		h.Logf("%s session=%d live=%v", ev.GetKind(), ev.GetStreamSessionId(), ev.GetStreamIsLive())
+	}
+	return nil
+}
+
+func init() {
+	pluginsdk.Register(&streamOnlinePlugin{})
+}
+
+func main() {}
+`
+		streamOnlineWasmBytes, streamOnlineWasmErr = buildTempGoPluginBytes(
+			"example.com/teststreamonline",
+			pluginSrc,
+			"streamonline.wasm",
+			[]string{"build", "-mod=mod", "-buildmode=c-shared"},
+			"GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0",
+		)
+	})
+	require.NoError(t, streamOnlineWasmErr)
+	require.NotEmpty(t, streamOnlineWasmBytes)
+	return streamOnlineWasmBytes
+}
+
+func TestSessionStreamOnlinePluginDispatchWithoutEventLogger(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler e2e plugin build in -short mode")
+	}
+
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	wasmDir := filepath.Join(tmpDir, "plugins", "wasm", "streamonline")
+	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(wasmDir, "streamonline.wasm"), compiledStreamOnlineWasmBytes(t), 0o644))
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Audio.MicGateMode = config.MicGateModeOff
+	cfg.VoiceDetection.Enabled = new(false)
+
+	fileStore, err := config.NewFileStore(loc)
+	require.NoError(t, err)
+	require.NoError(t, fileStore.Save(cfg))
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	require.Eventually(t, func() bool {
+		for _, st := range sess.PluginManager().Plugins() {
+			if st.UUID == "com.example.streamonline" && st.State == pluginhost.StatusRunning {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 25*time.Millisecond)
+
+	sess.UpdatePlatformStreamState("twitch", "mrpoundsign", true)
+	effID := sess.EffectiveStreamSessionID()
+	require.Greater(t, effID, int64(0))
+
+	wantLine := fmt.Sprintf("stream_online session=%d live=true", effID)
+	require.Eventually(t, func() bool {
+		logs := strings.Join(sess.PluginManager().PluginLogs("com.example.streamonline"), "\n")
+		return strings.Contains(logs, wantLine)
 	}, 5*time.Second, 25*time.Millisecond)
 }
