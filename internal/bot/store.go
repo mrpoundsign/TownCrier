@@ -346,6 +346,17 @@ func (s *Store) SetStreamLastLive(t time.Time) error {
 	return s.setMetaTime(metaKeyStreamLastLive, t)
 }
 
+func stripYouTubeTabSuffix(path string) string {
+	trimmed := strings.TrimRight(path, "/")
+	for _, suffix := range []string{"/live", "/streams"} {
+		if len(trimmed) > len(suffix) && strings.EqualFold(trimmed[len(trimmed)-len(suffix):], suffix) {
+			trimmed = strings.TrimRight(trimmed[:len(trimmed)-len(suffix)], "/")
+			break
+		}
+	}
+	return trimmed
+}
+
 func canonicalYouTubeChannel(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -358,20 +369,16 @@ func canonicalYouTubeChannel(raw string) string {
 		return ""
 	}
 	if len(s) > len("channel/") && strings.EqualFold(s[:len("channel/")], "channel/") {
-		chID := strings.TrimRight(s[len("channel/"):], "/")
-		for _, suffix := range []string{"/live", "/streams"} {
-			if len(chID) > len(suffix) && strings.EqualFold(chID[len(chID)-len(suffix):], suffix) {
-				chID = strings.TrimRight(chID[:len(chID)-len(suffix)], "/")
-				break
-			}
-		}
-		if chID != "" {
+		if chID := stripYouTubeTabSuffix(s[len("channel/"):]); chID != "" {
 			return "channel/" + chID
 		}
 		return ""
 	}
 
 	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "c/") || strings.HasPrefix(lower, "user/") {
+		return stripYouTubeTabSuffix(lower)
+	}
 	parseTarget := ""
 	switch {
 	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
@@ -403,16 +410,12 @@ func canonicalYouTubeChannel(raw string) string {
 				if len(parts) >= 1 && strings.HasPrefix(parts[0], "@") && len(parts[0]) > 1 {
 					return "@" + strings.ToLower(strings.TrimLeft(parts[0], "@"))
 				}
-				if pathTrimmed != "" {
-					for _, suffix := range []string{"/live", "/streams"} {
-						if len(pathTrimmed) > len(suffix) && strings.EqualFold(pathTrimmed[len(pathTrimmed)-len(suffix):], suffix) {
-							pathTrimmed = strings.TrimRight(pathTrimmed[:len(pathTrimmed)-len(suffix)], "/")
-							break
-						}
+				if pathTrimmed = stripYouTubeTabSuffix(pathTrimmed); pathTrimmed != "" {
+					pathLower := strings.ToLower(pathTrimmed)
+					if strings.HasPrefix(pathLower, "c/") || strings.HasPrefix(pathLower, "user/") {
+						return pathLower
 					}
-					if pathTrimmed != "" {
-						return strings.ToLower(pathTrimmed)
-					}
+					return "youtube.com/" + pathLower
 				}
 			}
 			return lower

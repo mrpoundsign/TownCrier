@@ -3,6 +3,7 @@ package bot
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -478,4 +479,22 @@ func TestStoreStreamIdentityYouTubeCanonicalization(t *testing.T) {
 
 	require.True(t, StreamIdentityMatchesAny("youtube:https://www.youtube.com/@alice", "youtube:@alice"))
 	require.False(t, StreamIdentityMatchesAny("youtube:@alice", "youtube:@bob"))
+
+	// Custom channel URLs (/c/, /user/, custom path) remain idempotent across MergeStreamIdentities and StreamIdentityMatches.
+	for _, tc := range []struct {
+		url  string
+		want string
+	}{
+		{url: "https://www.youtube.com/c/Alice", want: "youtube:c/alice"},
+		{url: "https://www.youtube.com/c/Alice/live", want: "youtube:c/alice"},
+		{url: "https://www.youtube.com/user/Alice", want: "youtube:user/alice"},
+		{url: "https://www.youtube.com/CustomPath/live", want: "youtube:youtube.com/custompath"},
+	} {
+		tok := NormalizeStreamIdentity("youtube", tc.url)
+		require.Equal(t, tc.want, tok, "url=%q", tc.url)
+		require.Equal(t, tc.want, NormalizeStreamIdentity("youtube", strings.TrimPrefix(tok, "youtube:")), "idempotent=%q", tok)
+		mergedCustom := MergeStreamIdentities("", tok)
+		require.Equal(t, `["`+tc.want+`"]`, mergedCustom)
+		require.True(t, StreamIdentityMatches(mergedCustom, "youtube", tc.url), "round-trip=%q", tc.url)
+	}
 }

@@ -2494,8 +2494,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 		s.clearPendingBotResetLocked()
 		if wasBotBound && !hadPendingBinding {
 			now := time.Now().UTC()
-			s.flushPendingIdentityLocked(now, true)
-			if s.botEngine != nil {
+			if s.flushPendingIdentityLocked(now, true) && s.botEngine != nil {
 				if err := s.botEngine.TouchStreamActivity(now); err == nil {
 					nowUnix := now.Unix()
 					s.lastBotStreamTouchUnix.Store(nowUnix)
@@ -2556,9 +2555,9 @@ func (s *Session) endActiveStreamSession() {
 	s.clearPendingBotResetLocked()
 	if wasLive && wasBotBound && !hadPendingBinding {
 		now := time.Now().UTC()
-		s.flushPendingIdentityLocked(now, true)
+		flushed := s.flushPendingIdentityLocked(now, true)
 		s.clearPendingIdentLocked()
-		if s.botEngine != nil {
+		if flushed && s.botEngine != nil {
 			if err := s.botEngine.TouchStreamActivity(now); err == nil {
 				nowUnix := now.Unix()
 				s.lastBotStreamTouchUnix.Store(nowUnix)
