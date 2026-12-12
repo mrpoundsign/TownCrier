@@ -164,8 +164,9 @@ type LogsView struct {
 	userSearchEntry  *ScrollPassEntry
 	textSearchEntry  *ScrollPassEntry
 
-	enableLogCheck       *widget.Check
-	logSTTCheck          *widget.Check
+	enableLogCheck         *widget.Check
+	logSTTCheck            *widget.Check
+	logSTTWhenOfflineCheck *widget.Check
 	chatRetSel           *widget.Select
 	eventRetSel          *widget.Select
 	chatScaleSel         *widget.Select
@@ -966,6 +967,10 @@ func (v *LogsView) SyncFromConfig() {
 	if v.logSTTCheck != nil && v.logSTTCheck.Checked != cfg.Logging.EffectiveLogSTT() {
 		v.logSTTCheck.SetChecked(cfg.Logging.EffectiveLogSTT())
 	}
+	if v.logSTTWhenOfflineCheck != nil && v.logSTTWhenOfflineCheck.Checked != cfg.Logging.LogSTTWhenOffline {
+		v.logSTTWhenOfflineCheck.SetChecked(cfg.Logging.LogSTTWhenOffline)
+	}
+	v.syncLogSTTWhenOfflineEnabled(cfg.Logging.Enabled, cfg.Logging.EffectiveLogSTT())
 	pct := NormalizeChatScale(cfg.Logging.ChatScale)
 	lbl := FormatChatScaleLabel(pct)
 	if v.chatScaleSel != nil {
@@ -1500,6 +1505,8 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		_ = v.session.UpdateConfig(func(c *config.Config) {
 			c.Logging.SetLogSTT(checked)
 		})
+		loggingEnabled := v.enableLogCheck == nil || v.enableLogCheck.Checked
+		v.syncLogSTTWhenOfflineEnabled(loggingEnabled, checked)
 		if checked {
 			v.setStatus("STT transcript logging enabled.")
 		} else {
@@ -1507,6 +1514,22 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		}
 	})
 	v.logSTTCheck.SetChecked(cfg.Logging.EffectiveLogSTT())
+
+	v.logSTTWhenOfflineCheck = widget.NewCheck("Also Log STT Transcripts When Offline (Event Log & Plugins)", func(checked bool) {
+		if v.initializing || v.session == nil {
+			return
+		}
+		_ = v.session.UpdateConfig(func(c *config.Config) {
+			c.Logging.LogSTTWhenOffline = checked
+		})
+		if checked {
+			v.setStatus("Offline STT logging and plugin transcript dispatch enabled.")
+		} else {
+			v.setStatus("Offline STT logging and plugin transcript dispatch disabled (live streams only).")
+		}
+	})
+	v.logSTTWhenOfflineCheck.SetChecked(cfg.Logging.LogSTTWhenOffline)
+	v.syncLogSTTWhenOfflineEnabled(cfg.Logging.Enabled, cfg.Logging.EffectiveLogSTT())
 
 	chatRetOptions := []string{"7 Days", "14 Days", "30 Days", "90 Days", "Keep Forever"}
 	v.chatRetSel = widget.NewSelect(chatRetOptions, func(selected string) {
@@ -1650,6 +1673,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 
 	if !cfg.Logging.Enabled {
 		v.logSTTCheck.Disable()
+		v.logSTTWhenOfflineCheck.Disable()
 		v.chatRetSel.Disable()
 		v.eventRetSel.Disable()
 		v.chatScaleSel.Disable()
@@ -1759,6 +1783,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 	retentionGroup := NewSubgroupBox(container.NewVBox(
 		v.enableLogCheck,
 		v.logSTTCheck,
+		v.logSTTWhenOfflineCheck,
 		NewFormRow(210, "Chat Message TTL:", wrapSelectMinWidth(v.chatRetSel, chatRetOptions...)),
 		NewFormRow(210, "Alert & Paid Event TTL:", wrapSelectMinWidth(v.eventRetSel, eventRetOptions...)),
 	))
@@ -1848,6 +1873,17 @@ func (v *LogsView) BuildStorageMaintenanceCard() *SectionCard {
 	return NewSectionCard("Storage & Database Maintenance", "Monitor local event log storage and prune expired records on demand", body)
 }
 
+func (v *LogsView) syncLogSTTWhenOfflineEnabled(loggingEnabled, logSTTEnabled bool) {
+	if v.logSTTWhenOfflineCheck == nil {
+		return
+	}
+	if loggingEnabled && logSTTEnabled {
+		v.logSTTWhenOfflineCheck.Enable()
+	} else {
+		v.logSTTWhenOfflineCheck.Disable()
+	}
+}
+
 // SyncLoggingState updates retention and live tail controls to reflect whether event logging is enabled.
 func (v *LogsView) SyncLoggingState(enabled bool) {
 	fyne.Do(func() {
@@ -1863,6 +1899,7 @@ func (v *LogsView) SyncLoggingState(enabled bool) {
 				v.logSTTCheck.Disable()
 			}
 		}
+		v.syncLogSTTWhenOfflineEnabled(enabled, v.logSTTCheck != nil && v.logSTTCheck.Checked)
 		if v.chatRetSel != nil {
 			if enabled {
 				v.chatRetSel.Enable()

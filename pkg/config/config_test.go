@@ -82,7 +82,11 @@ func TestLoggingConfigLogSTTAndLiveLogPresetShowSTT(t *testing.T) {
 	if !cfg.Logging.EffectiveLogSTT() {
 		t.Fatal("expected EffectiveLogSTT() to default to true")
 	}
+	if cfg.Logging.LogSTTWhenOffline {
+		t.Fatal("expected LogSTTWhenOffline to default to false")
+	}
 	cfg.Logging.SetLogSTT(false)
+	cfg.Logging.LogSTTWhenOffline = true
 	cfg.Logging.LiveLogs = []LiveLogPreset{
 		{
 			ID:        "stt-on",
@@ -109,6 +113,9 @@ func TestLoggingConfigLogSTTAndLiveLogPresetShowSTT(t *testing.T) {
 
 	if loaded.Logging.EffectiveLogSTT() {
 		t.Error("expected LogSTT=false to persist across Save/Load")
+	}
+	if !loaded.Logging.LogSTTWhenOffline {
+		t.Error("expected LogSTTWhenOffline=true to persist across Save/Load")
 	}
 	if len(loaded.Logging.LiveLogs) != 2 {
 		t.Fatalf("expected 2 presets, got %d", len(loaded.Logging.LiveLogs))

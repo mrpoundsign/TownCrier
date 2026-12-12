@@ -3165,17 +3165,34 @@ func TestLogsViewSTTControlsRowRenderingAndRetention(t *testing.T) {
 		t.Fatalf("zeroChrome ShowSTT=false entries = %v, want [tw-msg-1]", got)
 	}
 
-	// 6. Retention Log STT Transcripts toggle updates config and disables when event logging is off
+	// 6. Retention Log STT Transcripts & Offline toggles update config and disable cleanly
 	if lv.logSTTCheck == nil || !lv.logSTTCheck.Checked {
 		t.Fatal("expected logSTTCheck to exist and default to checked")
+	}
+	if lv.logSTTWhenOfflineCheck == nil || lv.logSTTWhenOfflineCheck.Checked {
+		t.Fatal("expected logSTTWhenOfflineCheck to exist and default to unchecked")
+	}
+	if lv.logSTTWhenOfflineCheck.Disabled() {
+		t.Fatal("expected logSTTWhenOfflineCheck to be enabled while Event Logging and Log STT are enabled")
+	}
+	lv.logSTTWhenOfflineCheck.SetChecked(true)
+	if !sess.Config().Logging.LogSTTWhenOffline {
+		t.Fatal("expected LogSTTWhenOffline=true after checking logSTTWhenOfflineCheck")
 	}
 	lv.logSTTCheck.SetChecked(false)
 	if sess.Config().Logging.EffectiveLogSTT() {
 		t.Fatal("expected LogSTT=false after unchecking logSTTCheck")
 	}
+	if !lv.logSTTWhenOfflineCheck.Disabled() {
+		t.Fatal("expected logSTTWhenOfflineCheck to be disabled when Log STT Transcripts is unchecked")
+	}
+	lv.logSTTCheck.SetChecked(true)
+	if lv.logSTTWhenOfflineCheck.Disabled() {
+		t.Fatal("expected logSTTWhenOfflineCheck to re-enable when Log STT Transcripts is re-checked")
+	}
 	lv.enableLogCheck.SetChecked(false)
-	if !lv.logSTTCheck.Disabled() {
-		t.Fatal("expected logSTTCheck to be disabled when Enable Event Logging is unchecked")
+	if !lv.logSTTCheck.Disabled() || !lv.logSTTWhenOfflineCheck.Disabled() {
+		t.Fatal("expected logSTTCheck and logSTTWhenOfflineCheck to be disabled when Enable Event Logging is unchecked")
 	}
 }
 

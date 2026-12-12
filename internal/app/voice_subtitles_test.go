@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1229,7 +1231,20 @@ func TestSTTEventLoggingAndOverlayFiltering(t *testing.T) {
 	}
 	defer func() { _ = sess.Close() }()
 
+	// 0. While offline with default LogSTTWhenOffline=false, speech is NOT persisted to eventlog.db
+	eng.text = "offline private whisper"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+	resOffline, err := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+	if err != nil {
+		t.Fatalf("Query offline failed: %v", err)
+	}
+	if resOffline.TotalCount != 0 {
+		t.Fatalf("expected 0 STT entries while offline by default, got %d", resOffline.TotalCount)
+	}
+
+	eng.text = "clip that right now"
 	sess.streamMu.Lock()
+	sess.livePlatforms["twitch"] = "streamer"
 	sess.activeSessionID = 42
 	sess.streamMu.Unlock()
 
@@ -1356,6 +1371,8 @@ func TestSessionSTTEventLogSkipsMutedAndWakeWordEvents(t *testing.T) {
 		t.Fatalf("Session.Start() failed: %v", err)
 	}
 	defer func() { _ = sess.Close() }()
+
+	sess.UpdatePlatformStreamState("twitch", "streamer", true)
 
 	// 1. When mic is muted, regular speech does NOT log to eventlog.
 	sess.SetMicMuted(true)
@@ -1593,7 +1610,22 @@ func TestSessionSTTDispatchesVoiceTranscriptToSubscribedPlugin(t *testing.T) {
 	}
 	defer func() { _ = sess.Close() }()
 
+	// 0. While offline with default LogSTTWhenOffline=false, unmuted speech must NOT dispatch to plugins or eventlog.
+	eng.text = "offline private secret"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+	time.Sleep(100 * time.Millisecond)
+	if logs := strings.Join(sess.PluginManager().PluginLogs("com.example.teststt"), "\n"); strings.Contains(logs, "offline private secret") {
+		t.Fatalf("unexpected offline plugin STT dispatch in plugin logs:\n%s", logs)
+	}
+	if resOffline, qErr := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"}); qErr != nil || resOffline.TotalCount != 0 {
+		t.Fatalf("expected 0 logged STT entries while offline, got %+v (err=%v)", resOffline, qErr)
+	}
+
+	// Go live on a streaming platform for live-stream dispatch tests.
+	sess.UpdatePlatformStreamState("twitch", "testchan", true)
+
 	// 1. Muted mic must NOT dispatch VoiceTranscriptEvent to plugins.
+	eng.text = "hello muted"
 	sess.SetMicMuted(true)
 	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
 
@@ -1627,5 +1659,128 @@ func TestSessionSTTDispatchesVoiceTranscriptToSubscribedPlugin(t *testing.T) {
 	}
 	if !strings.Contains(logs, "stt="+res.Entries[0].ID+"|awesome stream today") {
 		t.Fatalf("expected plugin event ID %q to match eventlog ID in logs:\n%s", res.Entries[0].ID, logs)
+	}
+
+	// 4. Going offline suppresses again unless LogSTTWhenOffline is enabled (e.g. for testing).
+	sess.UpdatePlatformStreamState("twitch", "testchan", false)
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.LogSTTWhenOffline = true
+	}); err != nil {
+		t.Fatalf("UpdateConfig(LogSTTWhenOffline=true) failed: %v", err)
+	}
+	eng.text = "offline test allowed"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+
+	deadlineOffline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadlineOffline) {
+		curLogs := strings.Join(sess.PluginManager().PluginLogs("com.example.teststt"), "\n")
+		if strings.Contains(curLogs, "offline test allowed") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	logsAfterOptIn := strings.Join(sess.PluginManager().PluginLogs("com.example.teststt"), "\n")
+	if !strings.Contains(logsAfterOptIn, "offline test allowed") {
+		t.Fatalf("expected offline test allowed in plugin logs when LogSTTWhenOffline=true, got:\n%s", logsAfterOptIn)
+	}
+	resAfterOptIn, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil || resAfterOptIn.TotalCount != 2 {
+		t.Fatalf("expected 2 logged STT entries after LogSTTWhenOffline=true, got %+v (err=%v)", resAfterOptIn, err)
+	}
+}
+
+func TestSessionSTTLoggingGatedByLiveStreamAndRedactsDebugLogs(t *testing.T) {
+	ctx := context.Background()
+	memLog, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend failed: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, memLog)
+	defer func() { _ = logMgr.Close() }()
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() {
+		log.SetOutput(origOut)
+	})
+
+	cfg := config.DefaultConfig()
+	cfg.SetVoiceDetectionEnabled(true)
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.VoiceSubtitles.SpokenLanguages = []string{"en"}
+	cfg.VoiceSubtitles.TargetLanguages = []string{"en"}
+	cfg.Logging = config.LoggingConfig{Enabled: true}
+	cfg.Logging.SetLogSTT(true)
+
+	const secretPhrase = "top secret offline passphrase alpha"
+	eng := &mockSTTTranscriptWithLatency{
+		text:    secretPhrase,
+		lang:    "en",
+		latency: 15 * time.Millisecond,
+	}
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	sess.SetEventLogger(logMgr)
+	sess.SetSTTModelDir(t.TempDir())
+	sess.SetSTTFactories(
+		func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+		func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
+	)
+
+	if err := sess.Start(); err != nil {
+		t.Fatalf("Session.Start() failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// 1. Offline + default config: NOT logged to eventlog.db, still visible in RAM RecentVoiceTranscripts, and redacted from debug logs.
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+	res1, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil || res1.TotalCount != 0 {
+		t.Fatalf("expected 0 STT entries while offline, got %+v (err=%v)", res1, err)
+	}
+	if recent := sess.RecentVoiceTranscripts(); len(recent) != 1 || recent[0].RawText != secretPhrase {
+		t.Fatalf("expected in-memory RecentVoiceTranscripts to retain transcript, got %+v", recent)
+	}
+
+	// 2. Go live on Twitch: utterance IS logged to eventlog.db, and debug logs remain redacted.
+	sess.UpdatePlatformStreamState("twitch", "streamer", true)
+	eng.text = "live stream phrase bravo"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+	res2, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil || res2.TotalCount != 1 || res2.Entries[0].RawText != "live stream phrase bravo" {
+		t.Fatalf("expected 1 live STT entry, got %+v (err=%v)", res2, err)
+	}
+
+	// 3. Go offline again: subsequent utterance is NOT logged to eventlog.db.
+	sess.UpdatePlatformStreamState("twitch", "streamer", false)
+	eng.text = "back offline secret charlie"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+	res3, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil || res3.TotalCount != 1 {
+		t.Fatalf("expected still 1 STT entry after going offline, got %+v (err=%v)", res3, err)
+	}
+
+	// 4. Enable LogSTTWhenOffline: offline utterance IS logged with SessionID == 0.
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.LogSTTWhenOffline = true
+	}); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+	eng.text = "offline opt in delta"
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "")
+	res4, err := logMgr.Query(ctx, eventlog.QueryFilter{KindFilter: "stt"})
+	if err != nil || res4.TotalCount != 2 {
+		t.Fatalf("expected 2 STT entries with LogSTTWhenOffline=true, got %+v (err=%v)", res4, err)
+	}
+	if res4.Entries[0].RawText != "offline opt in delta" || res4.Entries[0].SessionID != 0 {
+		t.Fatalf("expected latest offline opt-in entry with SessionID=0, got %+v", res4.Entries[0])
+	}
+
+	debugLog := logBuf.String()
+	for _, phrase := range []string{secretPhrase, "live stream phrase bravo", "back offline secret charlie", "offline opt in delta"} {
+		if strings.Contains(debugLog, phrase) {
+			t.Fatalf("expected debug log output to redact spoken text %q, got:\n%s", phrase, debugLog)
+		}
 	}
 }

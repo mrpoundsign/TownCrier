@@ -1144,7 +1144,8 @@ func (c *Config) ResolveLiveLogPreset(presetID string) LiveLogPreset {
 
 type LoggingConfig struct {
 	Enabled                    bool            `json:"enabled"`
-	LogSTT                     *bool           `json:"log_stt,omitempty"` // nil/true = record finalized STT utterances to event log
+	LogSTT                     *bool           `json:"log_stt,omitempty"`              // nil/true = record finalized STT utterances to event log
+	LogSTTWhenOffline          bool            `json:"log_stt_when_offline,omitempty"` // false (default) = suppress STT event logging and plugin transcript dispatch unless a service stream is live
 	Backend                    string          `json:"backend"`
 	DBPath                     string          `json:"db_path,omitempty"`
 	ChatRetentionDays          int             `json:"chat_retention_days"`
