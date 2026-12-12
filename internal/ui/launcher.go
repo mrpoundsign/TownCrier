@@ -25,12 +25,14 @@ type LaunchStateTracker struct {
 	skipBtn      *widget.Button
 	quitBtn      *widget.Button
 
-	mu            sync.Mutex
-	lastUpdate    time.Time
-	downloadModel string
-	onRetryFn     func()
-	onSkipFn      func()
-	onQuitFn      func()
+	mu                 sync.Mutex
+	lastUpdate         time.Time
+	downloadModel      string
+	onRetryFn          func()
+	onSkipFn           func()
+	onQuitFn           func()
+	onRequireAttention func()
+	attentionNotified  bool
 }
 
 // NewLaunchWindow creates a centered launch status window.
@@ -144,10 +146,40 @@ func (t *LaunchStateTracker) SetAudioStatus(done bool, detail string) {
 	})
 }
 
-// SetDownloadModel sets the display name of the model currently being downloaded.
+// SetDownloadModel sets the display name of the model currently being downloaded
+// and requests user attention before the download request begins.
 func (t *LaunchStateTracker) SetDownloadModel(name string) {
 	t.mu.Lock()
 	t.downloadModel = name
+	t.mu.Unlock()
+	t.RequireAttention()
+}
+
+// RequireAttention invokes the registered attention callback on the UI thread at most once per download cycle.
+func (t *LaunchStateTracker) RequireAttention() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	var onAttention func()
+	if t.onRequireAttention != nil && !t.attentionNotified {
+		t.attentionNotified = true
+		onAttention = t.onRequireAttention
+	}
+	t.mu.Unlock()
+	if onAttention != nil {
+		fyne.Do(onAttention)
+	}
+}
+
+// SetOnRequireAttention registers a callback invoked on the UI thread when startup
+// needs user attention (such as downloading a missing model or presenting a fatal error).
+func (t *LaunchStateTracker) SetOnRequireAttention(fn func()) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.onRequireAttention = fn
 	t.mu.Unlock()
 }
 
@@ -179,6 +211,11 @@ func (t *LaunchStateTracker) SetDownloadProgress(current, total int64) {
 	if modelName == "" {
 		modelName = "Voice"
 	}
+	var onAttention func()
+	if t.onRequireAttention != nil && !t.attentionNotified {
+		t.attentionNotified = true
+		onAttention = t.onRequireAttention
+	}
 	t.mu.Unlock()
 
 	curMB := float64(current) / (1024 * 1024)
@@ -200,6 +237,9 @@ func (t *LaunchStateTracker) SetDownloadProgress(current, total int64) {
 		msg := fmt.Sprintf("Downloading & extracting %s models... %.1f / %.1f MB", modelName, curMB, totMB)
 		t.statusLabel.SetText(msg)
 		t.stepTTS.SetText(fmt.Sprintf("TTS (%s): Downloading (%.0f%%)...", modelName, ratio*100))
+		if onAttention != nil {
+			onAttention()
+		}
 	})
 }
 
@@ -209,6 +249,7 @@ func (t *LaunchStateTracker) ShowFatalError(statusMsg string, ttsDetail string, 
 	t.onRetryFn = onRetry
 	t.onSkipFn = onSkip
 	t.onQuitFn = onQuit
+	onAttention := t.onRequireAttention
 	t.mu.Unlock()
 
 	fyne.Do(func() {
@@ -223,6 +264,9 @@ func (t *LaunchStateTracker) ShowFatalError(statusMsg string, ttsDetail string, 
 		t.statusLabel.SetText(statusMsg)
 		t.stepTTS.SetText("Error: Neural TTS: " + ttsDetail)
 		t.actionBox.Show()
+		if onAttention != nil {
+			onAttention()
+		}
 	})
 }
 

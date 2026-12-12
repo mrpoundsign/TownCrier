@@ -35,6 +35,7 @@ type Config struct {
 	WindowWidth         int                       `json:"window_width,omitempty"`
 	WindowHeight        int                       `json:"window_height,omitempty"`
 	WindowMaximized     bool                      `json:"window_maximized,omitempty"`
+	Tray                TrayConfig                `json:"tray,omitzero"`
 	Update              UpdateConfig              `json:"update"`
 	Audio               AudioConfig               `json:"audio"`
 	TTS                 TTSConfig                 `json:"tts"`
@@ -500,6 +501,29 @@ func NormalizeTranslationMinConfidence(c float64) float64 {
 		return 0.99
 	}
 	return c
+}
+
+// TrayConfig configures desktop system tray and startup visibility behavior.
+type TrayConfig struct {
+	KeepInTrayOnClose    *bool `json:"keep_in_tray_on_close,omitempty"`
+	StartMinimizedToTray bool  `json:"start_minimized_to_tray,omitempty"`
+}
+
+// EffectiveKeepInTrayOnClose reports whether closing the main window hides it to the system tray (defaults to true).
+func (t TrayConfig) EffectiveKeepInTrayOnClose() bool {
+	if t.KeepInTrayOnClose == nil {
+		return true
+	}
+	return *t.KeepInTrayOnClose
+}
+
+// SetKeepInTrayOnClose explicitly sets whether closing the main window hides it to the system tray.
+func (t *TrayConfig) SetKeepInTrayOnClose(enabled bool) {
+	if t == nil {
+		return
+	}
+	v := enabled
+	t.KeepInTrayOnClose = &v
 }
 
 // UpdateConfig configures application version checking and self-update preferences.
@@ -2040,6 +2064,7 @@ func NormalizeWindowSize(w, h int) (int, int) {
 
 // DefaultConfig returns a new Config initialized with production defaults.
 func DefaultConfig() *Config {
+	keepInTray := true
 	return &Config{
 		Version:             CurrentVersion,
 		LoadedSchemaVersion: CurrentVersion,
@@ -2047,6 +2072,10 @@ func DefaultConfig() *Config {
 		WindowWidth:         DefaultWindowWidth,
 		WindowHeight:        DefaultWindowHeight,
 		WindowMaximized:     false,
+		Tray: TrayConfig{
+			KeepInTrayOnClose:    &keepInTray,
+			StartMinimizedToTray: false,
+		},
 		Update: UpdateConfig{
 			CheckOnStartup: true,
 		},
@@ -2809,6 +2838,10 @@ func (c *Config) Clone() *Config {
 		return DefaultConfig()
 	}
 	clone := *c
+	if c.Tray.KeepInTrayOnClose != nil {
+		kit := *c.Tray.KeepInTrayOnClose
+		clone.Tray.KeepInTrayOnClose = &kit
+	}
 	clone.Audio.Outputs = slices.Clone(c.Audio.Outputs)
 	clone.TTS.EnabledModels = slices.Clone(c.TTS.EnabledModels)
 	clone.TTS.CustomBlends = slices.Clone(c.TTS.CustomBlends)

@@ -1184,6 +1184,9 @@ func (s *Session) UpdateConfig(fn func(c *config.Config)) error {
 // SaveWindowGeometry persists the main window dimensions and maximized state without triggering a full ReloadConfig.
 func (s *Session) SaveWindowGeometry(width, height int, maximized bool) error {
 	normW, normH := config.NormalizeWindowSize(width, height)
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
 	s.mu.Lock()
 	if s.cfg == nil {
 		s.mu.Unlock()
@@ -1205,6 +1208,43 @@ func (s *Session) SaveWindowGeometry(width, height int, maximized bool) error {
 			return fmt.Errorf("save window geometry: %w", err)
 		}
 	}
+	return nil
+}
+
+// SaveTrayConfig persists desktop system tray preferences without triggering a full ReloadConfig.
+func (s *Session) SaveTrayConfig(keepInTray, startMinimized bool) error {
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
+	s.mu.RLock()
+	if s.cfg == nil {
+		s.mu.RUnlock()
+		return nil
+	}
+	if s.cfg.Tray.EffectiveKeepInTrayOnClose() == keepInTray && s.cfg.Tray.StartMinimizedToTray == startMinimized {
+		s.mu.RUnlock()
+		return nil
+	}
+	cfgCopy := s.cfg.Clone()
+	cStore := s.configStore
+	s.mu.RUnlock()
+
+	cfgCopy.Tray.SetKeepInTrayOnClose(keepInTray)
+	cfgCopy.Tray.StartMinimizedToTray = startMinimized
+	if cStore != nil {
+		if err := cStore.Save(cfgCopy); err != nil {
+			return fmt.Errorf("save tray config: %w", err)
+		}
+	}
+
+	s.mu.Lock()
+	if s.cfg != nil {
+		updated := s.cfg.Clone()
+		updated.Tray.SetKeepInTrayOnClose(keepInTray)
+		updated.Tray.StartMinimizedToTray = startMinimized
+		s.cfg = updated
+	}
+	s.mu.Unlock()
 	return nil
 }
 
@@ -2472,6 +2512,9 @@ func (s *Session) SetAudioVolume(gain float32) {
 // PersistVolume updates the active configuration's audio volume and saves it to the ConfigStore
 // without re-synchronizing platform connectors or restarting background services.
 func (s *Session) PersistVolume(gain float32) error {
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
 	s.SetAudioVolume(gain)
 
 	s.mu.RLock()

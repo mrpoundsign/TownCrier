@@ -1009,6 +1009,50 @@ func TestWindowGeometryDefaultsNormalizeAndRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTrayConfigDefaultsCloneAndRoundTrip(t *testing.T) {
+	def := DefaultConfig()
+	if !def.Tray.EffectiveKeepInTrayOnClose() {
+		t.Fatal("expected EffectiveKeepInTrayOnClose to default to true")
+	}
+	if def.Tray.StartMinimizedToTray {
+		t.Fatal("expected StartMinimizedToTray to default to false")
+	}
+
+	var zero TrayConfig
+	if !zero.EffectiveKeepInTrayOnClose() {
+		t.Fatal("expected zero-value TrayConfig to default EffectiveKeepInTrayOnClose to true")
+	}
+
+	cloned := def.Clone()
+	cloned.Tray.SetKeepInTrayOnClose(false)
+	cloned.Tray.StartMinimizedToTray = true
+	if !def.Tray.EffectiveKeepInTrayOnClose() {
+		t.Fatal("expected Clone() to isolate Tray.KeepInTrayOnClose pointer")
+	}
+	if def.Tray.StartMinimizedToTray {
+		t.Fatal("expected Clone() to isolate Tray.StartMinimizedToTray")
+	}
+
+	loc := TestLocations(t.TempDir())
+	store, err := NewFileStore(loc)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.Save(cloned); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Tray.EffectiveKeepInTrayOnClose() {
+		t.Fatal("expected KeepInTrayOnClose=false after round-trip")
+	}
+	if !loaded.Tray.StartMinimizedToTray {
+		t.Fatal("expected StartMinimizedToTray=true after round-trip")
+	}
+}
+
 func TestVoiceDetectionMasterToggleAndGating(t *testing.T) {
 	cfg := DefaultConfig()
 	if cfg.VoiceDetection.Enabled != nil {
