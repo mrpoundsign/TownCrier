@@ -22,10 +22,11 @@ const (
 	infoFileName = "instance.json"
 	cmdShow      = "show"
 
-	connTimeout       = 500 * time.Millisecond
-	maxCmdBytes       = 256
-	startupRetryCount = 10
-	startupRetryDelay = 50 * time.Millisecond
+	connTimeout        = 500 * time.Millisecond
+	maxCmdBytes        = 256
+	maxConcurrentConns = 16
+	startupRetryCount  = 10
+	startupRetryDelay  = 50 * time.Millisecond
 )
 
 type endpointInfo struct {
@@ -190,16 +191,25 @@ func (g *Guard) Close() error {
 
 func (g *Guard) serve() {
 	defer g.wg.Done()
+	sem := make(chan struct{}, maxConcurrentConns)
 	for {
 		conn, err := g.listener.Accept()
 		if err != nil {
 			return
 		}
-		g.wg.Add(1)
-		go func(c net.Conn) {
-			defer g.wg.Done()
-			g.handleConn(c)
-		}(conn)
+		select {
+		case sem <- struct{}{}:
+			g.wg.Add(1)
+			go func(c net.Conn) {
+				defer func() {
+					<-sem
+					g.wg.Done()
+				}()
+				g.handleConn(c)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 

@@ -142,15 +142,12 @@ func run() error {
 		log.Printf("Error: could not acquire single-instance lock: %v", lockErr)
 		return fmt.Errorf("acquire single-instance lock: %w", lockErr)
 	case !instGuard.IsPrimary():
-		if cli.minimized {
+		switch {
+		case cli.minimized:
 			log.Println("TownCrier is already running; exiting duplicate minimized launch.")
-		} else if wakeupErr := instGuard.WakeupErr(); wakeupErr != nil {
-			if app.FocusExistingInstance() {
-				log.Printf("TownCrier is already running; wakeup socket failed (%v), focused existing window via OS fallback and exiting duplicate launch.", wakeupErr)
-			} else {
-				log.Printf("Warning: TownCrier is already running, but signaling the existing instance failed (%v); exiting duplicate launch.", wakeupErr)
-			}
-		} else {
+		case instGuard.WakeupErr() != nil:
+			log.Printf("Warning: TownCrier is already running for this profile, but signaling the existing instance failed (%v); exiting duplicate launch.", instGuard.WakeupErr())
+		default:
 			log.Println("TownCrier is already running; signaled existing instance and exiting duplicate launch.")
 		}
 		return nil
@@ -166,7 +163,7 @@ func run() error {
 	if legacyErr != nil {
 		if errors.Is(legacyErr, app.ErrInstanceAlreadyRunning) {
 			_ = instGuard.Close()
-			if !cli.minimized && app.FocusExistingInstance() {
+			if !cli.minimized && isolatedConfigDir == "" && app.FocusExistingInstance() {
 				log.Println("TownCrier is already running; focused existing window and exiting duplicate instance.")
 			} else {
 				log.Println("TownCrier is already running; exiting duplicate instance.")
