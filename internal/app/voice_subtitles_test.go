@@ -1882,6 +1882,7 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 
 		cfg := config.DefaultConfig()
 		cfg.Logging.Enabled = true
+		cfg.Logging.LogSTTWhenOffline = true
 		cfg.Translation.Enabled = true
 		cfg.Translation.Provider = config.TranslationProviderLibreTranslate
 		cfg.Translation.EndpointURL = ts.URL
@@ -2057,6 +2058,7 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 
 		cfg := config.DefaultConfig()
 		cfg.Logging.Enabled = true
+		cfg.Logging.LogSTTWhenOffline = true
 		cfg.VoiceSubtitles.Enabled = false
 		cfg.SetVoiceDetectionEnabled(true)
 
@@ -2113,6 +2115,7 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 
 		cfg := config.DefaultConfig()
 		cfg.Logging.Enabled = true
+		cfg.Logging.LogSTTWhenOffline = true
 		cfg.VoiceSubtitles.Enabled = false
 		cfg.SetVoiceDetectionEnabled(true)
 
@@ -2195,6 +2198,7 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 
 		cfg := config.DefaultConfig()
 		cfg.Logging.Enabled = true
+		cfg.Logging.LogSTTWhenOffline = true
 		cfg.VoiceSubtitles.Enabled = false
 		cfg.SetVoiceDetectionEnabled(true)
 		cfg.Bot.Enabled = true
@@ -2256,6 +2260,7 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 
 		cfg := config.DefaultConfig()
 		cfg.Logging.Enabled = true
+		cfg.Logging.LogSTTWhenOffline = true
 		cfg.VoiceSubtitles.Enabled = false
 		cfg.SetVoiceDetectionEnabled(true)
 
@@ -2331,6 +2336,7 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 
 		cfg := config.DefaultConfig()
 		cfg.Logging.Enabled = true
+		cfg.Logging.LogSTTWhenOffline = true
 		cfg.VoiceSubtitles.Enabled = false
 		cfg.SetVoiceDetectionEnabled(true)
 
@@ -2403,6 +2409,7 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 
 		cfg := config.DefaultConfig()
 		cfg.Logging.Enabled = true
+		cfg.Logging.LogSTTWhenOffline = true
 		cfg.VoiceSubtitles.Enabled = false
 		cfg.SetVoiceDetectionEnabled(true)
 
@@ -2503,6 +2510,7 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 
 		cfg := config.DefaultConfig()
 		cfg.Logging.Enabled = true
+		cfg.Logging.LogSTTWhenOffline = true
 		cfg.VoiceSubtitles.Enabled = false
 		cfg.SetVoiceDetectionEnabled(true)
 
@@ -2592,6 +2600,7 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 
 		cfg := config.DefaultConfig()
 		cfg.Logging.Enabled = true
+		cfg.Logging.LogSTTWhenOffline = true
 		cfg.VoiceSubtitles.Enabled = false
 		cfg.SetVoiceDetectionEnabled(true)
 
@@ -2680,6 +2689,7 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 
 		cfg := config.DefaultConfig()
 		cfg.Logging.Enabled = true
+		cfg.Logging.LogSTTWhenOffline = true
 		cfg.VoiceSubtitles.Enabled = false
 		cfg.SetVoiceDetectionEnabled(true)
 
@@ -2795,6 +2805,7 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 
 		cfg := config.DefaultConfig()
 		cfg.Logging.Enabled = true
+		cfg.Logging.LogSTTWhenOffline = true
 		cfg.VoiceSubtitles.Enabled = false
 		cfg.SetVoiceDetectionEnabled(true)
 
