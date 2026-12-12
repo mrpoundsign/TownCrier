@@ -8,10 +8,10 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
-func TestCheckVersion_Minor5(t *testing.T) {
-	require.Equal(t, uint32(5), HostAPIMinor)
-	require.Nil(t, CheckVersion(1, 5))
-	errNewer := CheckVersion(1, 6)
+func TestCheckVersion_Minor6(t *testing.T) {
+	require.Equal(t, uint32(6), HostAPIMinor)
+	require.Nil(t, CheckVersion(1, 6))
+	errNewer := CheckVersion(1, 7)
 	require.NotNil(t, errNewer)
 	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_UNSUPPORTED_API_VERSION, errNewer.GetCode())
 }

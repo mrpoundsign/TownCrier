@@ -24,6 +24,7 @@ message Permissions {
   bool overlay_broadcast = 7;
   bool run_actions = 8;
   bool ui_views = 9;
+  bool use_llm = 10;
 }
 
 // SettingFieldType identifies the UI widget type for a declarative setting field.

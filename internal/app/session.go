@@ -88,6 +88,7 @@ type Session struct {
 	onOverlayLayoutChanged func()
 	wsServer             *ws.Server
 	pluginMgr         *pluginhost.Manager
+	pluginLLMMu       sync.Mutex
 	botEngine         *bot.Engine
 	sbServer          *streamerbot.WSServer
 	sbBridge          *streamerbot.WSBridge
@@ -664,6 +665,9 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			},
 			OnGetChatFilterConfig: func(_ context.Context, _ string) (*pluginv1.GetChatFilterConfigResponse, error) {
 				return s.handlePluginGetChatFilterConfig()
+			},
+			OnLLMChat: func(ctx context.Context, _ string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error) {
+				return s.handlePluginLLMChat(ctx, req)
 			},
 		},
 	})

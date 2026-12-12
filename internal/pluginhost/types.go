@@ -55,8 +55,9 @@ type HostCallbacks struct {
 	OnPlatformAction   func(ctx context.Context, pluginUUID string, req *pluginv1.PlatformActionRequest) (*pluginv1.PlatformActionResponse, error)
 	OnBotControl       func(ctx context.Context, pluginUUID string, req *pluginv1.BotControlRequest) (*pluginv1.BotControlResponse, error)
 	OnQueryEventLogs     func(ctx context.Context, pluginUUID string, req *pluginv1.QueryEventLogsRequest) (*pluginv1.QueryEventLogsResponse, error)
-	OnListSessions       func(ctx context.Context, pluginUUID string, req *pluginv1.ListSessionsRequest) (*pluginv1.ListSessionsResponse, error)
+	OnListSessions        func(ctx context.Context, pluginUUID string, req *pluginv1.ListSessionsRequest) (*pluginv1.ListSessionsResponse, error)
 	OnGetChatFilterConfig func(ctx context.Context, pluginUUID string) (*pluginv1.GetChatFilterConfigResponse, error)
+	OnLLMChat             func(ctx context.Context, pluginUUID string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error)
 }
 
 // Options configures a pluginhost.Manager.

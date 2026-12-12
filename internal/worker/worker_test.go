@@ -466,3 +466,60 @@ func TestRunnerStartFailsCleanlyOnMissingTranslatePromptFile(t *testing.T) {
 		t.Fatal("expected Runner.Start to fail when TranslatePromptFile does not exist")
 	}
 }
+
+func TestTranslateBackendChatAndThinkFallback(t *testing.T) {
+	var seenThink []bool
+	var seenFormatType string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"name":"gemma4:12b"}]}`))
+		case "/api/chat":
+			var req struct {
+				Model  string         `json:"model"`
+				Think  bool           `json:"think"`
+				Format map[string]any `json:"format"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode /api/chat: %v", err)
+			}
+			seenThink = append(seenThink, req.Think)
+			if req.Format != nil {
+				if tp, ok := req.Format["type"].(string); ok {
+					seenFormatType = tp
+				}
+			}
+			if req.Think {
+				_, _ = w.Write([]byte(`{"message":{"content":"","thinking":"loop"},"done_reason":"length","prompt_eval_count":50,"eval_count":100}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"message":{"content":"{\"ok\":true}"},"done_reason":"stop","prompt_eval_count":50,"eval_count":8}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tb := NewTranslateBackend(srv.URL, t.Logf)
+	tb.SetDefaultModel("gemma4:12b")
+
+	res, err := tb.Chat(context.Background(), remote.LLMChatRequest{
+		Messages:     []remote.LLMChatMessage{{Role: "user", Content: "summarize"}},
+		NumCtx:       4096,
+		Think:        true,
+		FormatSchema: json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`),
+	})
+	if err != nil {
+		t.Fatalf("TranslateBackend.Chat: %v", err)
+	}
+	if res.Content != `{"ok":true}` || res.Model != "gemma4:12b" {
+		t.Fatalf("unexpected Chat response: %+v", res)
+	}
+	if len(seenThink) != 2 || !seenThink[0] || seenThink[1] {
+		t.Fatalf("expected [true, false] think fallback sequence, got %v", seenThink)
+	}
+	if seenFormatType != "object" {
+		t.Fatalf("expected JSON schema format object, got %q", seenFormatType)
+	}
+}

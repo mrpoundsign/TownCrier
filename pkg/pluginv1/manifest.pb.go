@@ -213,6 +213,7 @@ type Permissions struct {
 	OverlayBroadcast bool                   `protobuf:"varint,7,opt,name=overlay_broadcast,json=overlayBroadcast,proto3" json:"overlay_broadcast,omitempty"`
 	RunActions       bool                   `protobuf:"varint,8,opt,name=run_actions,json=runActions,proto3" json:"run_actions,omitempty"`
 	UiViews          bool                   `protobuf:"varint,9,opt,name=ui_views,json=uiViews,proto3" json:"ui_views,omitempty"`
+	UseLlm           bool                   `protobuf:"varint,10,opt,name=use_llm,json=useLlm,proto3" json:"use_llm,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -306,6 +307,13 @@ func (x *Permissions) GetRunActions() bool {
 func (x *Permissions) GetUiViews() bool {
 	if x != nil {
 		return x.UiViews
+	}
+	return false
+}
+
+func (x *Permissions) GetUseLlm() bool {
+	if x != nil {
+		return x.UseLlm
 	}
 	return false
 }
@@ -1530,7 +1538,7 @@ var File_plugin_v1_manifest_proto protoreflect.FileDescriptor
 
 const file_plugin_v1_manifest_proto_rawDesc = "" +
 	"\n" +
-	"\x18plugin/v1/manifest.proto\x12\x13towncrier.plugin.v1\x1a\x17plugin/v1/version.proto\"\xb1\x02\n" +
+	"\x18plugin/v1/manifest.proto\x12\x13towncrier.plugin.v1\x1a\x17plugin/v1/version.proto\"\xca\x02\n" +
 	"\vPermissions\x12#\n" +
 	"\rallowed_hosts\x18\x01 \x03(\tR\fallowedHosts\x12\x1b\n" +
 	"\tspeak_tts\x18\x02 \x01(\bR\bspeakTts\x12\x1f\n" +
@@ -1543,7 +1551,9 @@ const file_plugin_v1_manifest_proto_rawDesc = "" +
 	"\x11overlay_broadcast\x18\a \x01(\bR\x10overlayBroadcast\x12\x1f\n" +
 	"\vrun_actions\x18\b \x01(\bR\n" +
 	"runActions\x12\x19\n" +
-	"\bui_views\x18\t \x01(\bR\auiViews\":\n" +
+	"\bui_views\x18\t \x01(\bR\auiViews\x12\x17\n" +
+	"\ause_llm\x18\n" +
+	" \x01(\bR\x06useLlm\":\n" +
 	"\fSelectOption\x12\x14\n" +
 	"\x05label\x18\x01 \x01(\tR\x05label\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value\";\n" +

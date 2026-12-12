@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -74,6 +75,7 @@ type Capabilities struct {
 	TTS       bool `json:"tts"`
 	STT       bool `json:"stt"`
 	Translate bool `json:"translate"`
+	LLM       bool `json:"llm,omitempty"`
 }
 
 // GPUInfo reports optional GPU name and VRAM telemetry from the remote worker.
@@ -172,6 +174,35 @@ type TranslateResponse struct {
 	SourceLang     string            `json:"source_lang,omitempty"`
 	Provider       string            `json:"provider,omitempty"`
 	Translations   map[string]string `json:"translations,omitempty"`
+}
+
+// LLMChatMessage represents one role/content turn in POST /v1/llm/chat.
+type LLMChatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// LLMChatRequest is the JSON payload sent to POST /v1/llm/chat.
+// Requests default to low priority so real-time TTS, STT, and chat translation always preempt background LLM tasks.
+type LLMChatRequest struct {
+	Model        string           `json:"model,omitempty"`
+	Messages     []LLMChatMessage `json:"messages"`
+	Temperature  *float64         `json:"temperature,omitempty"`
+	NumCtx       int              `json:"num_ctx,omitempty"`
+	Think        bool             `json:"think,omitempty"`
+	FormatJSON   bool             `json:"format_json,omitempty"`
+	FormatSchema json.RawMessage  `json:"format_schema,omitempty"`
+	Priority     string           `json:"priority,omitempty"` // "low" (default) or "normal"
+}
+
+// LLMChatResponse is the JSON payload returned by POST /v1/llm/chat.
+type LLMChatResponse struct {
+	Content      string `json:"content"`
+	Model        string `json:"model,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	PromptTokens int    `json:"prompt_tokens,omitempty"`
+	EvalTokens   int    `json:"eval_tokens,omitempty"`
+	LatencyMs    int64  `json:"latency_ms,omitempty"`
 }
 
 // DiscoveryBeacon is the JSON payload returned by a remote worker in response to UDP discovery.

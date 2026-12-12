@@ -56,9 +56,10 @@ type pluginEntry struct {
 	backend      pluginBackend
 	ws           *wsHub
 
-	eventMu sync.Mutex
-	eventCh chan *pluginv1.OnEventRequest
-	stopEv  chan struct{}
+	eventMu       sync.Mutex
+	eventCh       chan *pluginv1.OnEventRequest
+	stopEv        chan struct{}
+	eventsHandled atomic.Uint64
 }
 
 func (e *pluginEntry) stopWS() {
@@ -110,6 +111,7 @@ func (e *pluginEntry) startEventWorker() {
 				if err != nil {
 					e.logs.Append("event dispatch error: " + err.Error())
 				}
+				e.eventsHandled.Add(1)
 			}
 		}
 	}()
@@ -1788,6 +1790,25 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		return &pluginv1.HostCallResponse{
 			Ok:     true,
 			Result: &pluginv1.HostCallResponse_ChatFilterConfig{ChatFilterConfig: resp},
+		}
+
+	case *pluginv1.PluginEnvelope_LlmChat:
+		if !perms.GetUseLlm() {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, "plugin does not declare use_llm permission")
+		}
+		if pay.LlmChat == nil || len(pay.LlmChat.GetMessages()) == 0 {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "llm_chat requires at least one message")
+		}
+		if m.opts.Callbacks.OnLLMChat == nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "llm_chat callback unavailable")
+		}
+		resp, err := m.opts.Callbacks.OnLLMChat(ctx, uuid, pay.LlmChat)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_LlmChat{LlmChat: resp},
 		}
 
 	default:
