@@ -356,9 +356,12 @@ func canonicalYouTubeChannel(raw string) string {
 	}
 	trimmed := strings.TrimPrefix(lower, "https://")
 	trimmed = strings.TrimPrefix(trimmed, "http://")
-	trimmed = strings.TrimPrefix(trimmed, "www.")
-	trimmed = strings.TrimPrefix(trimmed, "m.")
-	trimmed = strings.TrimPrefix(trimmed, "youtube.com/")
+	for _, host := range []string{"www.youtube.com/", "m.youtube.com/", "youtube.com/"} {
+		if after, ok := strings.CutPrefix(trimmed, host); ok {
+			trimmed = after
+			break
+		}
+	}
 	trimmed = strings.TrimRight(trimmed, "/")
 	for _, suffix := range []string{"/live", "/streams"} {
 		if before, ok := strings.CutSuffix(trimmed, suffix); ok {

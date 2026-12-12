@@ -427,9 +427,13 @@ func TestStoreStreamIdentityYouTubeCanonicalization(t *testing.T) {
 
 	const ucID = "UC1234567890abcdefghij"
 	wantHandle := "youtube:@alice"
-	for _, raw := range []string{"@alice", "alice", "https://www.youtube.com/@alice", "https://youtube.com/@alice/live", "https://youtube.com/@alice/streams"} {
+	for _, raw := range []string{"@alice", "alice", "https://www.youtube.com/@alice", "https://m.youtube.com/@alice", "youtube.com/@alice", "https://youtube.com/@alice/live", "https://youtube.com/@alice/streams"} {
 		require.Equal(t, wantHandle, NormalizeStreamIdentity("youtube", raw), "input=%q", raw)
 	}
+	require.Equal(t, "youtube:@m.alice", NormalizeStreamIdentity("youtube", "m.alice"))
+	require.Equal(t, "youtube:@www.alice", NormalizeStreamIdentity("youtube", "www.alice"))
+	require.False(t, StreamIdentityMatches("youtube:@alice", "youtube", "m.alice"))
+	require.False(t, StreamIdentityMatches("youtube:@alice", "youtube", "www.alice"))
 	wantUC := "youtube:channel/uc1234567890abcdefghij"
 	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", ucID))
 	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", "https://www.youtube.com/channel/"+ucID))

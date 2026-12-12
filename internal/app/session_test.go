@@ -2892,5 +2892,33 @@ func TestSessionChannelSwitchDoesNotExtendExpiredEventLogViaStreamLastLive(t *te
 	}
 }
 
+func TestSessionMatchesPlatformChannelPreUpgradeFallback(t *testing.T) {
+	t.Parallel()
+
+	multiPlat := &eventlog.StreamSession{
+		ID:        10,
+		Platforms: []string{"twitch", "youtube"},
+		Channels:  []string{"alice", "bob"},
+	}
+	if sessionMatchesPlatformChannel(multiPlat, "", "twitch", "bob") {
+		t.Fatal("expected pre-upgrade multi-platform session without stored identity not to match unpaired platform/channel")
+	}
+	if !sessionMatchesPlatformChannel(multiPlat, `["twitch:alice","youtube:@bob"]`, "youtube", "@bob") {
+		t.Fatal("expected paired stored identity to match youtube:@bob")
+	}
+
+	singlePlat := &eventlog.StreamSession{
+		ID:        11,
+		Platforms: []string{"twitch"},
+		Channels:  []string{"alice"},
+	}
+	if !sessionMatchesPlatformChannel(singlePlat, "", "twitch", "Alice") {
+		t.Fatal("expected single-platform pre-upgrade session to match matching platform/channel")
+	}
+	if sessionMatchesPlatformChannel(singlePlat, "", "twitch", "bob") {
+		t.Fatal("expected single-platform pre-upgrade session not to match different channel")
+	}
+}
+
 
 
