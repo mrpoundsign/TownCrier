@@ -29,6 +29,7 @@ const (
 	defaultWasmTimeout    = 5 * time.Second
 	configActionTimeout   = 20 * time.Second
 	wasmActionTimeout     = 60 * time.Second
+	wasmLLMActionTimeout  = 180 * time.Second
 	wasmShutdownTimeout   = 1 * time.Second
 	minTimerInterval      = 250 * time.Millisecond
 	maxTimersPerPlugin    = 16
@@ -279,6 +280,37 @@ func (b *wasmBackend) instantiateHostModule(ctx context.Context, rt wazero.Runti
 	return err
 }
 
+func wasmEnvelopeTimeout(entry *pluginEntry, env *pluginv1.HostEnvelope) time.Duration {
+	useLLM := false
+	if entry != nil {
+		entry.mu.RLock()
+		if entry.manifest != nil && entry.manifest.GetPermissions().GetUseLlm() {
+			useLLM = true
+		}
+		entry.mu.RUnlock()
+	}
+	if env == nil {
+		return defaultWasmTimeout
+	}
+	switch env.Payload.(type) {
+	case *pluginv1.HostEnvelope_OnConfigAction:
+		if useLLM {
+			return wasmLLMActionTimeout
+		}
+		return configActionTimeout
+	case *pluginv1.HostEnvelope_RunAction:
+		if useLLM {
+			return wasmLLMActionTimeout
+		}
+		return wasmActionTimeout
+	case *pluginv1.HostEnvelope_OnTimer:
+		if useLLM {
+			return wasmActionTimeout
+		}
+	}
+	return defaultWasmTimeout
+}
+
 func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
 	if env == nil {
 		return nil, errors.New("nil HostEnvelope")
@@ -291,21 +323,7 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 		return nil, fmt.Errorf("request payload exceeds %d bytes", maxWasmPayloadBytes)
 	}
 
-	timeout := defaultWasmTimeout
-	switch env.Payload.(type) {
-	case *pluginv1.HostEnvelope_OnConfigAction:
-		timeout = configActionTimeout
-	case *pluginv1.HostEnvelope_RunAction:
-		timeout = wasmActionTimeout
-	case *pluginv1.HostEnvelope_OnTimer:
-		if b.entry != nil {
-			b.entry.mu.RLock()
-			if b.entry.manifest != nil && b.entry.manifest.GetPermissions().GetUseLlm() {
-				timeout = wasmActionTimeout
-			}
-			b.entry.mu.RUnlock()
-		}
-	}
+	timeout := wasmEnvelopeTimeout(b.entry, env)
 	if deadline, ok := ctx.Deadline(); ok {
 		if rem := time.Until(deadline); rem > 0 && rem < timeout {
 			timeout = rem
@@ -470,14 +488,11 @@ func (b *wasmBackend) dispatchTimer(tCtx context.Context, cleanID, ctxStr string
 	if err != nil {
 		return nil, fmt.Errorf("marshal OnTimer HostEnvelope: %w", err)
 	}
-	timeout := defaultWasmTimeout
-	if b.entry != nil {
-		b.entry.mu.RLock()
-		if b.entry.manifest != nil && b.entry.manifest.GetPermissions().GetUseLlm() {
-			timeout = wasmActionTimeout
-		}
-		b.entry.mu.RUnlock()
-	}
+	timeout := wasmEnvelopeTimeout(b.entry, &pluginv1.HostEnvelope{
+		Payload: &pluginv1.HostEnvelope_OnTimer{
+			OnTimer: &pluginv1.OnTimerRequest{TimerId: cleanID, Context: ctxStr},
+		},
+	})
 
 	b.callMu.Lock()
 	defer b.callMu.Unlock()

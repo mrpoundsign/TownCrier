@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -401,6 +403,48 @@ func (f *pluginSettingsForm) buildField(sf *pluginv1.SettingField, settings *plu
 			},
 		}
 		rows = append(rows, btn)
+
+	case pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE:
+		ent := widget.NewEntry()
+		ent.SetPlaceHolder(sf.GetPlaceholder())
+		ent.SetText(settingStringValue(curVal))
+		browseBtn := widget.NewButtonWithIcon("Browse…", theme.FolderOpenIcon(), func() {
+			if f.win == nil {
+				return
+			}
+			exts := sf.GetFileExtensions()
+			if len(exts) == 0 {
+				dialog.ShowFolderOpen(func(uri fyne.ListableURI, err error) {
+					if err != nil || uri == nil {
+						return
+					}
+					ent.SetText(filepath.Clean(uri.Path()))
+				}, f.win)
+				return
+			}
+			saveDlg := dialog.NewFileSave(func(writer fyne.URIWriteCloser, err error) {
+				if err != nil || writer == nil {
+					return
+				}
+				p := writer.URI().Path()
+				_ = writer.Close()
+				ent.SetText(filepath.Clean(p))
+			}, f.win)
+			saveDlg.SetFilter(storage.NewExtensionFileFilter(exts))
+			saveDlg.Show()
+		})
+		if f.win == nil {
+			browseBtn.Disable()
+		}
+		f.bindings[key] = &pluginFormBinding{
+			field:      sf,
+			getValue:   func() any { return ent.Text },
+			applyValue: func(sv *pluginv1.SettingValue) { ent.SetText(settingStringValue(sv)) },
+		}
+		rows = append(rows,
+			widget.NewLabelWithStyle(label, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			container.NewBorder(nil, nil, nil, browseBtn, ent),
+		)
 
 	default:
 		ent := widget.NewEntry()

@@ -5,9 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
@@ -192,4 +194,221 @@ func TestGetChatFilterConfig_PermissionsAndPayload(t *testing.T) {
 	require.Equal(t, []string{"!so", "!lurk"}, cfg.GetBotCommandTriggers())
 	require.Equal(t, []string{"octothorpebot"}, cfg.GetCustomBots())
 	require.Equal(t, []string{"mrpoundsign"}, cfg.GetBroadcasterAccounts())
+}
+
+func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.T) {
+	baseDir := t.TempDir()
+	customDir := filepath.Join(t.TempDir(), "end-stream")
+	explicitFile := filepath.Join(t.TempDir(), "scene", "outro.html")
+
+	cfg := config.DefaultConfig()
+	uuid := "com.example.endstream"
+	cfg.Plugins.PluginSettings[uuid] = map[string]any{
+		"output_path": customDir,
+	}
+
+	schema := []*pluginv1.SettingField{
+		{Key: "output_path", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE},
+		{Key: "plain_text", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT},
+	}
+
+	mgr := NewManager(Options{
+		BaseDir:  baseDir,
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			GetConfig: func() *config.Config { return cfg },
+			UpdateConfig: func(fn func(c *config.Config)) error {
+				fn(cfg)
+				return nil
+			},
+			OnGetOverlayTheme: func(_ context.Context, _ string) (*pluginv1.GetOverlayThemeResponse, error) {
+				return &pluginv1.GetOverlayThemeResponse{
+					CssVars: map[string]string{
+						"--tc-bg":   "rgba(99, 3, 13, 1.00)",
+						"--tc-text": "#ffffff",
+					},
+				}, nil
+			},
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	ent := &pluginEntry{
+		uuid: uuid,
+		manifest: &pluginv1.Manifest{
+			Uuid:                 uuid,
+			RequiredCapabilities: []string{"core.v1", "exports.v1"},
+			GlobalSettingsSchema: schema,
+		},
+	}
+	mgr.mu.Lock()
+	mgr.entries[uuid] = ent
+	mgr.mu.Unlock()
+
+	// 1. Directory setting target writes safely under customDir.
+	resp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+			SaveExportFile: &pluginv1.SaveExportFileRequest{
+				Filename:         "end_stream_summary.html",
+				Data:             []byte("<html>ok</html>"),
+				TargetSettingKey: "output_path",
+			},
+		},
+	})
+	require.True(t, resp.GetOk())
+	require.Equal(t, filepath.Join(customDir, "end_stream_summary.html"), resp.GetSaveExportFile().GetSavedPath())
+	gotBytes, err := os.ReadFile(filepath.Join(customDir, "end_stream_summary.html"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("<html>ok</html>"), gotBytes)
+
+	// 2. Guest SaveGlobalSettings must NOT overwrite a SETTING_FIELD_TYPE_FILE key.
+	evilDir := t.TempDir()
+	saveResp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_SaveGlobalSettings{
+			SaveGlobalSettings: &pluginv1.SaveGlobalSettingsRequest{
+				Settings: &pluginv1.SettingsMap{
+					Values: map[string]*pluginv1.SettingValue{
+						"output_path": {Kind: &pluginv1.SettingValue_StringVal{StringVal: evilDir}},
+						"plain_text":  {Kind: &pluginv1.SettingValue_StringVal{StringVal: "updated"}},
+					},
+				},
+			},
+		},
+	})
+	require.True(t, saveResp.GetOk())
+	require.Equal(t, customDir, cfg.Plugins.PluginSettings[uuid]["output_path"])
+	require.Equal(t, "updated", cfg.Plugins.PluginSettings[uuid]["plain_text"])
+
+	// 3. Explicit file setting writes exact file and sibling extension for alternate formats.
+	cfg.Plugins.PluginSettings[uuid]["output_path"] = explicitFile
+	respHTML := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+			SaveExportFile: &pluginv1.SaveExportFileRequest{
+				Filename:         "end_stream_summary.html",
+				Data:             []byte("<p>hi</p>"),
+				TargetSettingKey: "output_path",
+			},
+		},
+	})
+	require.True(t, respHTML.GetOk())
+	require.Equal(t, explicitFile, respHTML.GetSaveExportFile().GetSavedPath())
+
+	respTXT := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+			SaveExportFile: &pluginv1.SaveExportFileRequest{
+				Filename:         "end_stream_summary.txt",
+				Data:             []byte("hi"),
+				TargetSettingKey: "output_path",
+			},
+		},
+	})
+	require.True(t, respTXT.GetOk())
+	require.Equal(t, filepath.Join(filepath.Dir(explicitFile), "outro.txt"), respTXT.GetSaveExportFile().GetSavedPath())
+
+	// 4. InvokeConfigAction trusted context override honors unsaved UI path immediately.
+	unsavedDir := filepath.Join(t.TempDir(), "unsaved")
+	var gotOverridePath string
+	ent.backend = &fakeBotBackend{
+		dispatchFn: func(ctx context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
+			r := mgr.handleHostCall(ctx, ent, &pluginv1.PluginEnvelope{
+				Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+					SaveExportFile: &pluginv1.SaveExportFileRequest{
+						Filename:         "end_stream_summary.txt",
+						Data:             []byte("from-ui-button"),
+						TargetSettingKey: "output_path",
+					},
+				},
+			})
+			gotOverridePath = r.GetSaveExportFile().GetSavedPath()
+			return &pluginv1.PluginEnvelope{
+				RequestId: env.GetRequestId(),
+				Payload:   &pluginv1.PluginEnvelope_Ack{Ack: &pluginv1.AckResponse{Ok: true}},
+			}, nil
+		},
+	}
+	ent.state = StatusRunning
+	require.NoError(t, mgr.InvokeConfigAction(context.Background(), uuid, "test_btn", &pluginv1.SettingsMap{
+		Values: map[string]*pluginv1.SettingValue{
+			"output_path": {Kind: &pluginv1.SettingValue_StringVal{StringVal: unsavedDir}},
+		},
+	}))
+	require.Equal(t, filepath.Join(unsavedDir, "end_stream_summary.txt"), gotOverridePath)
+
+	// 5. Security rejections: non-FILE setting key, relative path, traversal, disallowed extension, symlink.
+	badKeyResp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+			SaveExportFile: &pluginv1.SaveExportFileRequest{
+				Filename:         "end_stream_summary.txt",
+				Data:             []byte("x"),
+				TargetSettingKey: "plain_text",
+			},
+		},
+	})
+	require.False(t, badKeyResp.GetOk())
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, badKeyResp.GetError().GetCode())
+
+	for _, badPath := range []string{"relative/path.txt", baseDir + "/../escape.txt", filepath.Join(baseDir, "payload.exe")} {
+		cfg.Plugins.PluginSettings[uuid]["output_path"] = badPath
+		badResp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+			Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+				SaveExportFile: &pluginv1.SaveExportFileRequest{
+					Filename:         "end_stream_summary.txt",
+					Data:             []byte("x"),
+					TargetSettingKey: "output_path",
+				},
+			},
+		})
+		require.False(t, badResp.GetOk(), "expected rejection for %q", badPath)
+		require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, badResp.GetError().GetCode())
+	}
+
+	realTarget := filepath.Join(t.TempDir(), "real.txt")
+	linkPath := filepath.Join(t.TempDir(), "link.txt")
+	if err := os.WriteFile(realTarget, []byte("orig"), 0o600); err == nil {
+		if symErr := os.Symlink(realTarget, linkPath); symErr == nil {
+			cfg.Plugins.PluginSettings[uuid]["output_path"] = linkPath
+			symResp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+				Payload: &pluginv1.PluginEnvelope_SaveExportFile{
+					SaveExportFile: &pluginv1.SaveExportFileRequest{
+						Filename:         "end_stream_summary.txt",
+						Data:             []byte("overwrite"),
+						TargetSettingKey: "output_path",
+					},
+				},
+			})
+			require.False(t, symResp.GetOk())
+			require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED, symResp.GetError().GetCode())
+		}
+	}
+
+	// 6. GetOverlayTheme returns resolved CSS variables.
+	themeResp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_GetOverlayTheme{
+			GetOverlayTheme: &pluginv1.GetOverlayThemeRequest{},
+		},
+	})
+	require.True(t, themeResp.GetOk())
+	require.Equal(t, "rgba(99, 3, 13, 1.00)", themeResp.GetOverlayTheme().GetCssVars()["--tc-bg"])
+	require.Equal(t, "#ffffff", themeResp.GetOverlayTheme().GetCssVars()["--tc-text"])
+
+	// 7. initBackend sends host timezone name and offset.
+	var gotTZName string
+	var gotTZOff int32
+	ent.backend = &fakeBotBackend{
+		dispatchFn: func(_ context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
+			if initReq := env.GetInit(); initReq != nil {
+				gotTZName = initReq.GetHostTzName()
+				gotTZOff = initReq.GetHostUtcOffsetSeconds()
+			}
+			return &pluginv1.PluginEnvelope{
+				RequestId: env.GetRequestId(),
+				Payload:   &pluginv1.PluginEnvelope_Ack{Ack: &pluginv1.AckResponse{Ok: true}},
+			}, nil
+		},
+	}
+	require.NoError(t, mgr.initBackend(ent, ent.backend))
+	wantTZName, wantTZOff := time.Now().Zone()
+	require.Equal(t, wantTZName, gotTZName)
+	require.Equal(t, int32(wantTZOff), gotTZOff)
 }

@@ -129,6 +129,9 @@ func dispatchEnvelope(p Plugin, host *Host, env *pluginv1.HostEnvelope) *pluginv
 		}
 
 	case *pluginv1.HostEnvelope_Init:
+		if payload.Init != nil && host != nil {
+			host.setHostLocation(payload.Init.GetHostTzName(), int(payload.Init.GetHostUtcOffsetSeconds()))
+		}
 		if err := p.Init(host); err != nil {
 			return ackError(reqID, err)
 		}

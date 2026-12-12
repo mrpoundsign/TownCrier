@@ -21,13 +21,15 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// SaveExportFileRequest writes a file inside TownCrier's plugin-scoped exports directory.
+// SaveExportFileRequest writes a file inside TownCrier's plugin-scoped exports directory,
+// or to the user-configured SETTING_FIELD_TYPE_FILE path referenced by target_setting_key.
 type SaveExportFileRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Filename      string                 `protobuf:"bytes,1,opt,name=filename,proto3" json:"filename,omitempty"`
-	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Filename         string                 `protobuf:"bytes,1,opt,name=filename,proto3" json:"filename,omitempty"`
+	Data             []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	TargetSettingKey string                 `protobuf:"bytes,3,opt,name=target_setting_key,json=targetSettingKey,proto3" json:"target_setting_key,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SaveExportFileRequest) Reset() {
@@ -72,6 +74,13 @@ func (x *SaveExportFileRequest) GetData() []byte {
 		return x.Data
 	}
 	return nil
+}
+
+func (x *SaveExportFileRequest) GetTargetSettingKey() string {
+	if x != nil {
+		return x.TargetSettingKey
+	}
+	return ""
 }
 
 // SaveExportFileResponse returns the absolute path written on disk.
@@ -119,17 +128,106 @@ func (x *SaveExportFileResponse) GetSavedPath() string {
 	return ""
 }
 
+// GetOverlayThemeRequest retrieves TownCrier's resolved --tc-* global overlay theme CSS variables.
+type GetOverlayThemeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetOverlayThemeRequest) Reset() {
+	*x = GetOverlayThemeRequest{}
+	mi := &file_plugin_v1_export_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetOverlayThemeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetOverlayThemeRequest) ProtoMessage() {}
+
+func (x *GetOverlayThemeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_export_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetOverlayThemeRequest.ProtoReflect.Descriptor instead.
+func (*GetOverlayThemeRequest) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_export_proto_rawDescGZIP(), []int{2}
+}
+
+// GetOverlayThemeResponse returns resolved --tc-* CSS custom property name -> value pairs.
+type GetOverlayThemeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	CssVars       map[string]string      `protobuf:"bytes,1,rep,name=css_vars,json=cssVars,proto3" json:"css_vars,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetOverlayThemeResponse) Reset() {
+	*x = GetOverlayThemeResponse{}
+	mi := &file_plugin_v1_export_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetOverlayThemeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetOverlayThemeResponse) ProtoMessage() {}
+
+func (x *GetOverlayThemeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_export_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetOverlayThemeResponse.ProtoReflect.Descriptor instead.
+func (*GetOverlayThemeResponse) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_export_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *GetOverlayThemeResponse) GetCssVars() map[string]string {
+	if x != nil {
+		return x.CssVars
+	}
+	return nil
+}
+
 var File_plugin_v1_export_proto protoreflect.FileDescriptor
 
 const file_plugin_v1_export_proto_rawDesc = "" +
 	"\n" +
-	"\x16plugin/v1/export.proto\x12\x13towncrier.plugin.v1\"G\n" +
+	"\x16plugin/v1/export.proto\x12\x13towncrier.plugin.v1\"u\n" +
 	"\x15SaveExportFileRequest\x12\x1a\n" +
 	"\bfilename\x18\x01 \x01(\tR\bfilename\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"7\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\x12,\n" +
+	"\x12target_setting_key\x18\x03 \x01(\tR\x10targetSettingKey\"7\n" +
 	"\x16SaveExportFileResponse\x12\x1d\n" +
 	"\n" +
-	"saved_path\x18\x01 \x01(\tR\tsavedPathB8Z6github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1b\x06proto3"
+	"saved_path\x18\x01 \x01(\tR\tsavedPath\"\x18\n" +
+	"\x16GetOverlayThemeRequest\"\xab\x01\n" +
+	"\x17GetOverlayThemeResponse\x12T\n" +
+	"\bcss_vars\x18\x01 \x03(\v29.towncrier.plugin.v1.GetOverlayThemeResponse.CssVarsEntryR\acssVars\x1a:\n" +
+	"\fCssVarsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B8Z6github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1b\x06proto3"
 
 var (
 	file_plugin_v1_export_proto_rawDescOnce sync.Once
@@ -143,17 +241,21 @@ func file_plugin_v1_export_proto_rawDescGZIP() []byte {
 	return file_plugin_v1_export_proto_rawDescData
 }
 
-var file_plugin_v1_export_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_plugin_v1_export_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_plugin_v1_export_proto_goTypes = []any{
-	(*SaveExportFileRequest)(nil),  // 0: towncrier.plugin.v1.SaveExportFileRequest
-	(*SaveExportFileResponse)(nil), // 1: towncrier.plugin.v1.SaveExportFileResponse
+	(*SaveExportFileRequest)(nil),   // 0: towncrier.plugin.v1.SaveExportFileRequest
+	(*SaveExportFileResponse)(nil),  // 1: towncrier.plugin.v1.SaveExportFileResponse
+	(*GetOverlayThemeRequest)(nil),  // 2: towncrier.plugin.v1.GetOverlayThemeRequest
+	(*GetOverlayThemeResponse)(nil), // 3: towncrier.plugin.v1.GetOverlayThemeResponse
+	nil,                             // 4: towncrier.plugin.v1.GetOverlayThemeResponse.CssVarsEntry
 }
 var file_plugin_v1_export_proto_depIdxs = []int32{
-	0, // [0:0] is the sub-list for method output_type
-	0, // [0:0] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	4, // 0: towncrier.plugin.v1.GetOverlayThemeResponse.css_vars:type_name -> towncrier.plugin.v1.GetOverlayThemeResponse.CssVarsEntry
+	1, // [1:1] is the sub-list for method output_type
+	1, // [1:1] is the sub-list for method input_type
+	1, // [1:1] is the sub-list for extension type_name
+	1, // [1:1] is the sub-list for extension extendee
+	0, // [0:1] is the sub-list for field type_name
 }
 
 func init() { file_plugin_v1_export_proto_init() }
@@ -167,7 +269,7 @@ func file_plugin_v1_export_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plugin_v1_export_proto_rawDesc), len(file_plugin_v1_export_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

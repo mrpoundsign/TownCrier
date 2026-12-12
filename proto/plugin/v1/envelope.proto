@@ -24,6 +24,8 @@ message InitRequest {
   string host_app_version = 2;
   repeated string supported_capabilities = 3;
   SettingsMap global_settings = 4;
+  int32 host_utc_offset_seconds = 5;
+  string host_tz_name = 6;
 }
 
 message ShutdownRequest {}
@@ -86,6 +88,7 @@ message HostCallResponse {
     SaveExportFileResponse save_export_file = 16;
     GetChatFilterConfigResponse chat_filter_config = 17;
     LLMChatResponse llm_chat = 18;
+    GetOverlayThemeResponse overlay_theme = 19;
   }
 }
 
@@ -157,5 +160,6 @@ message PluginEnvelope {
     SaveExportFileRequest save_export_file = 40;
     GetChatFilterConfigRequest get_chat_filter_config = 41;
     LLMChatRequest llm_chat = 42;
+    GetOverlayThemeRequest get_overlay_theme = 43;
   }
 }

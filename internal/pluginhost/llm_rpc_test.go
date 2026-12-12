@@ -240,3 +240,23 @@ func TestWasmLLMChatOneShotTimerRetryAndShutdown(t *testing.T) {
 	_, leaked := savedMap["secret_key"]
 	require.False(t, leaked, "PASSWORD field saved during Shutdown leaked into plaintext PluginSettings")
 }
+
+func TestWasmEnvelopeTimeout_LLMGrantsExtendedBudget(t *testing.T) {
+	nonLLM := &pluginEntry{
+		manifest: &pluginv1.Manifest{Permissions: &pluginv1.Permissions{UseLlm: false}},
+	}
+	withLLM := &pluginEntry{
+		manifest: &pluginv1.Manifest{Permissions: &pluginv1.Permissions{UseLlm: true}},
+	}
+	runEnv := &pluginv1.HostEnvelope{Payload: &pluginv1.HostEnvelope_RunAction{RunAction: &pluginv1.RunActionRequest{ActionId: "a"}}}
+	cfgEnv := &pluginv1.HostEnvelope{Payload: &pluginv1.HostEnvelope_OnConfigAction{OnConfigAction: &pluginv1.OnConfigActionRequest{ActionKey: "k"}}}
+	tmrEnv := &pluginv1.HostEnvelope{Payload: &pluginv1.HostEnvelope_OnTimer{OnTimer: &pluginv1.OnTimerRequest{TimerId: "t"}}}
+
+	require.Equal(t, wasmActionTimeout, wasmEnvelopeTimeout(nonLLM, runEnv))
+	require.Equal(t, configActionTimeout, wasmEnvelopeTimeout(nonLLM, cfgEnv))
+	require.Equal(t, defaultWasmTimeout, wasmEnvelopeTimeout(nonLLM, tmrEnv))
+
+	require.Equal(t, wasmLLMActionTimeout, wasmEnvelopeTimeout(withLLM, runEnv))
+	require.Equal(t, wasmLLMActionTimeout, wasmEnvelopeTimeout(withLLM, cfgEnv))
+	require.Equal(t, wasmActionTimeout, wasmEnvelopeTimeout(withLLM, tmrEnv))
+}

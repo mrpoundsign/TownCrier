@@ -625,6 +625,7 @@ func (m *Manager) initBackend(ent *pluginEntry, be pluginBackend) error {
 		appVer = "dev"
 	}
 	gs := m.GetGlobalSettings(ent.uuid)
+	tzName, tzOff := time.Now().Zone()
 	resp, err := be.Dispatch(context.Background(), &pluginv1.HostEnvelope{
 		Payload: &pluginv1.HostEnvelope_Init{
 			Init: &pluginv1.InitRequest{
@@ -637,6 +638,8 @@ func (m *Manager) initBackend(ent *pluginEntry, be pluginBackend) error {
 				HostAppVersion:        appVer,
 				SupportedCapabilities: slices.Clone(SupportedCapabilities),
 				GlobalSettings:        gs,
+				HostUtcOffsetSeconds:  int32(tzOff),
+				HostTzName:            tzName,
 			},
 		},
 	})
@@ -874,6 +877,8 @@ func (m *Manager) RevokeNativeTrust(pluginUUID string) error {
 	return m.reloadPlugin(uuid)
 }
 
+type configActionFileOverridesContextKey struct{}
+
 // InvokeConfigAction dispatches an interactive button action from Settings -> Plugins -> Configure.
 func (m *Manager) InvokeConfigAction(ctx context.Context, pluginUUID, actionKey string, settings *pluginv1.SettingsMap) error {
 	uuid := strings.TrimSpace(pluginUUID)
@@ -886,9 +891,25 @@ func (m *Manager) InvokeConfigAction(ctx context.Context, pluginUUID, actionKey 
 	ent.mu.RLock()
 	be := ent.backend
 	st := ent.state
+	manifest := ent.manifest
 	ent.mu.RUnlock()
 	if be == nil || st != StatusRunning {
 		return fmt.Errorf("plugin %q is not running", ent.name)
+	}
+	if settings != nil && manifest != nil {
+		fileKeys := schemaFileKeys(manifest.GetGlobalSettingsSchema())
+		if len(fileKeys) > 0 {
+			overrides := make(map[string]string, len(fileKeys))
+			vals := settings.GetValues()
+			for fk := range fileKeys {
+				if sv, ok := vals[fk]; ok && sv != nil {
+					overrides[fk] = strings.TrimSpace(sv.GetStringVal())
+				}
+			}
+			if len(overrides) > 0 {
+				ctx = context.WithValue(ctx, configActionFileOverridesContextKey{}, overrides)
+			}
+		}
 	}
 	resp, err := be.Dispatch(ctx, &pluginv1.HostEnvelope{
 		Payload: &pluginv1.HostEnvelope_OnConfigAction{
@@ -1778,18 +1799,18 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		if len(data) == 0 || len(data) > maxExportBytes {
 			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "export file data must be 1 byte to 16 MiB")
 		}
-		baseDir := strings.TrimSpace(m.opts.BaseDir)
-		if baseDir == "" {
-			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY, "plugin exports directory unavailable")
+		fullPath, apiErr := m.resolveExportWritePath(
+			ctx,
+			uuid,
+			manifest,
+			m.opts.BaseDir,
+			pay.SaveExportFile.GetFilename(),
+			pay.SaveExportFile.GetTargetSettingKey(),
+		)
+		if apiErr != nil {
+			return &pluginv1.HostCallResponse{Ok: false, Error: apiErr}
 		}
-		safeUUID := sanitizeExportSegment(uuid, "plugin")
-		safeName := sanitizeExportSegment(filepath.Base(strings.ReplaceAll(pay.SaveExportFile.GetFilename(), "\\", "/")), "export.bin")
-		exportDir := filepath.Join(baseDir, "exports", safeUUID)
-		if err := os.MkdirAll(exportDir, 0o755); err != nil {
-			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
-		}
-		fullPath := filepath.Join(exportDir, safeName)
-		if err := os.WriteFile(fullPath, data, 0o600); err != nil {
+		if err := writeFileAtomic(fullPath, data, 0o600); err != nil {
 			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
 		}
 		return &pluginv1.HostCallResponse{
@@ -1797,6 +1818,38 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 			Result: &pluginv1.HostCallResponse_SaveExportFile{
 				SaveExportFile: &pluginv1.SaveExportFileResponse{SavedPath: fullPath},
 			},
+		}
+
+	case *pluginv1.PluginEnvelope_GetOverlayTheme:
+		caps := manifest.GetRequiredCapabilities()
+		if !slices.Contains(caps, "core.v1") &&
+			!slices.Contains(caps, "exports.v1") &&
+			!slices.Contains(caps, "overlay.routes.v1") &&
+			!slices.Contains(caps, "overlay.widgets.v1") {
+			return &pluginv1.HostCallResponse{
+				Ok: false,
+				Error: &pluginv1.APIError{
+					Code:              pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+					Message:           "plugin does not declare a capability permitting overlay theme access",
+					MissingCapability: "core.v1",
+				},
+			}
+		}
+		if m.opts.Callbacks.OnGetOverlayTheme == nil {
+			return &pluginv1.HostCallResponse{
+				Ok: true,
+				Result: &pluginv1.HostCallResponse_OverlayTheme{
+					OverlayTheme: &pluginv1.GetOverlayThemeResponse{CssVars: map[string]string{}},
+				},
+			}
+		}
+		resp, err := m.opts.Callbacks.OnGetOverlayTheme(ctx, uuid)
+		if err != nil {
+			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
+		}
+		return &pluginv1.HostCallResponse{
+			Ok:     true,
+			Result: &pluginv1.HostCallResponse_OverlayTheme{OverlayTheme: resp},
 		}
 
 	case *pluginv1.PluginEnvelope_GetChatFilterConfig:
@@ -1850,6 +1903,190 @@ func sanitizeExportSegment(s, fallback string) string {
 		return fallback
 	}
 	return cleaned
+}
+
+var allowedCustomExportExts = map[string]bool{
+	".txt":  true,
+	".html": true,
+	".htm":  true,
+	".md":   true,
+	".json": true,
+	".css":  true,
+	".svg":  true,
+}
+
+func (m *Manager) resolveExportWritePath(
+	ctx context.Context,
+	uuid string,
+	manifest *pluginv1.Manifest,
+	baseDirRaw string,
+	rawFilename string,
+	targetSettingKey string,
+) (string, *pluginv1.APIError) {
+	safeName := sanitizeExportSegment(filepath.Base(strings.ReplaceAll(rawFilename, "\\", "/")), "export.bin")
+
+	defaultExportPath := func() (string, *pluginv1.APIError) {
+		baseDir := strings.TrimSpace(baseDirRaw)
+		if baseDir == "" {
+			return "", &pluginv1.APIError{
+				Code:    pluginv1.ErrorCode_ERROR_CODE_HOST_NOT_READY,
+				Message: "plugin exports directory unavailable",
+			}
+		}
+		safeUUID := sanitizeExportSegment(uuid, "plugin")
+		exportDir := filepath.Join(baseDir, "exports", safeUUID)
+		if err := os.MkdirAll(exportDir, 0o755); err != nil {
+			return "", &pluginv1.APIError{
+				Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
+				Message: err.Error(),
+			}
+		}
+		return filepath.Join(exportDir, safeName), nil
+	}
+
+	key := strings.TrimSpace(targetSettingKey)
+	if key == "" {
+		return defaultExportPath()
+	}
+
+	var schema []*pluginv1.SettingField
+	if manifest != nil {
+		schema = manifest.GetGlobalSettingsSchema()
+	}
+	if !schemaFileKeys(schema)[key] {
+		return "", &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+			Message: fmt.Sprintf("setting key %q is not a declared SETTING_FIELD_TYPE_FILE field", key),
+		}
+	}
+
+	var configuredPath string
+	foundOverride := false
+	if overrides, ok := ctx.Value(configActionFileOverridesContextKey{}).(map[string]string); ok {
+		if ov, exists := overrides[key]; exists {
+			configuredPath = strings.TrimSpace(ov)
+			foundOverride = true
+		}
+	}
+	if !foundOverride {
+		if cfg := m.currentConfig(); cfg != nil && cfg.Plugins.PluginSettings != nil {
+			if rawVal, ok := cfg.Plugins.PluginSettings[uuid][key]; ok && rawVal != nil {
+				configuredPath = strings.TrimSpace(fmt.Sprint(rawVal))
+			}
+		}
+	}
+	if configuredPath == "" {
+		return defaultExportPath()
+	}
+
+	safeExt := strings.ToLower(filepath.Ext(safeName))
+	if !allowedCustomExportExts[safeExt] {
+		return "", &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+			Message: fmt.Sprintf("export filename extension %q is not permitted for custom paths", safeExt),
+		}
+	}
+	if strings.ContainsRune(configuredPath, 0) {
+		return "", &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+			Message: "configured export path contains invalid NUL byte",
+		}
+	}
+	slashNorm := strings.ReplaceAll(configuredPath, "\\", "/")
+	if strings.HasPrefix(slashNorm, "//./") || strings.HasPrefix(slashNorm, "//?/") {
+		return "", &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+			Message: "device namespace paths are not permitted for export",
+		}
+	}
+	for seg := range strings.SplitSeq(slashNorm, "/") {
+		if seg == ".." {
+			return "", &pluginv1.APIError{
+				Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+				Message: "configured export path cannot contain parent traversal segments",
+			}
+		}
+	}
+	cleaned := filepath.Clean(configuredPath)
+	if !filepath.IsAbs(cleaned) {
+		return "", &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+			Message: fmt.Sprintf("configured export path %q must be an absolute path", configuredPath),
+		}
+	}
+
+	if linfo, lerr := os.Lstat(cleaned); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return "", &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+			Message: "refusing to export through symlink path",
+		}
+	}
+
+	endsWithSep := strings.HasSuffix(configuredPath, "/") || strings.HasSuffix(configuredPath, "\\")
+	statInfo, statErr := os.Stat(cleaned)
+	isDirTarget := endsWithSep || (statErr == nil && statInfo.IsDir()) || (statErr != nil && filepath.Ext(cleaned) == "")
+
+	var fullPath string
+	if isDirTarget {
+		if err := os.MkdirAll(cleaned, 0o755); err != nil {
+			return "", &pluginv1.APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INTERNAL, Message: err.Error()}
+		}
+		fullPath = filepath.Join(cleaned, safeName)
+	} else {
+		cfgExt := strings.ToLower(filepath.Ext(cleaned))
+		if !allowedCustomExportExts[cfgExt] {
+			return "", &pluginv1.APIError{
+				Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+				Message: fmt.Sprintf("configured export file extension %q is not permitted", cfgExt),
+			}
+		}
+		if strings.EqualFold(cfgExt, safeExt) {
+			fullPath = cleaned
+		} else {
+			stem := strings.TrimSuffix(filepath.Base(cleaned), filepath.Ext(cleaned))
+			fullPath = filepath.Join(filepath.Dir(cleaned), stem+safeExt)
+		}
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			return "", &pluginv1.APIError{Code: pluginv1.ErrorCode_ERROR_CODE_INTERNAL, Message: err.Error()}
+		}
+	}
+
+	if linfo, lerr := os.Lstat(fullPath); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return "", &pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+			Message: "refusing to overwrite symlink export target",
+		}
+	}
+	return fullPath, nil
+}
+
+func writeFileAtomic(fullPath string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(fullPath)
+	tmp, err := os.CreateTemp(dir, ".tc-export-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpName, perm)
+	if err := os.Rename(tmpName, fullPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func hostErrResp(code pluginv1.ErrorCode, msg string) *pluginv1.HostCallResponse {

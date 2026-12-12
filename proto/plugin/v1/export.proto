@@ -4,13 +4,23 @@ package towncrier.plugin.v1;
 
 option go_package = "github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1";
 
-// SaveExportFileRequest writes a file inside TownCrier's plugin-scoped exports directory.
+// SaveExportFileRequest writes a file inside TownCrier's plugin-scoped exports directory,
+// or to the user-configured SETTING_FIELD_TYPE_FILE path referenced by target_setting_key.
 message SaveExportFileRequest {
   string filename = 1;
   bytes data = 2;
+  string target_setting_key = 3;
 }
 
 // SaveExportFileResponse returns the absolute path written on disk.
 message SaveExportFileResponse {
   string saved_path = 1;
+}
+
+// GetOverlayThemeRequest retrieves TownCrier's resolved --tc-* global overlay theme CSS variables.
+message GetOverlayThemeRequest {}
+
+// GetOverlayThemeResponse returns resolved --tc-* CSS custom property name -> value pairs.
+message GetOverlayThemeResponse {
+  map<string, string> css_vars = 1;
 }

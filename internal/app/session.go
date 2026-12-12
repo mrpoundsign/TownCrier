@@ -670,6 +670,15 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			OnLLMChat: func(ctx context.Context, _ string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error) {
 				return s.handlePluginLLMChat(ctx, req)
 			},
+			OnGetOverlayTheme: func(_ context.Context, _ string) (*pluginv1.GetOverlayThemeResponse, error) {
+				var styleJSON string
+				if cfg := s.Config(); cfg != nil {
+					styleJSON = cfg.WebSocket.OverlayStyleJSON
+				}
+				return &pluginv1.GetOverlayThemeResponse{
+					CssVars: ws.ResolveHostThemeVars(styleJSON),
+				}, nil
+			},
 		},
 	})
 
@@ -2136,6 +2145,14 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 	} else if resumedStreamSession && s.botEngine != nil {
 		s.botEngine.OnStreamSessionResumed(newSessionID, sessionStartedAt)
 		s.lastBotStreamTouchUnix.Store(time.Now().UTC().Unix())
+	}
+	if (startedNewStreamSession || resumedStreamSession) && newSessionID > 0 && s.pluginMgr != nil {
+		s.pluginMgr.DispatchStreamEventWithState(&chat.Event{
+			Kind:      "stream_online",
+			Platform:  platform,
+			Channel:   channel,
+			Timestamp: time.Now().UTC(),
+		}, newSessionID, true)
 	}
 	if (startedNewStreamSession || (newSessionID > 0 && newSessionID != prevSessionID)) && s.wsServer != nil && s.wsServer.IsRunning() {
 		s.wsServer.BroadcastOverlayChatReload(newSessionID)

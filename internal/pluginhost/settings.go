@@ -26,6 +26,16 @@ func schemaPasswordKeys(schema []*pluginv1.SettingField) map[string]bool {
 	return out
 }
 
+func schemaFileKeys(schema []*pluginv1.SettingField) map[string]bool {
+	out := make(map[string]bool)
+	for _, f := range schema {
+		if f != nil && f.GetType() == pluginv1.SettingFieldType_SETTING_FIELD_TYPE_FILE && f.GetKey() != "" {
+			out[f.GetKey()] = true
+		}
+	}
+	return out
+}
+
 func schemaFieldTypes(schema []*pluginv1.SettingField) map[string]pluginv1.SettingFieldType {
 	out := make(map[string]pluginv1.SettingFieldType, len(schema))
 	for _, f := range schema {
@@ -93,6 +103,7 @@ func (m *Manager) saveGlobalSettingsWithSchema(pluginUUID string, settings *plug
 	}
 
 	passKeys := schemaPasswordKeys(schema)
+	fileKeys := schemaFileKeys(schema)
 	incoming := settingsProtoToMap(settings)
 	persisted := make(map[string]any, len(incoming))
 
@@ -108,6 +119,10 @@ func (m *Manager) saveGlobalSettingsWithSchema(pluginUUID string, settings *plug
 			}
 			continue
 		}
+		if fileKeys[k] {
+			// File destination paths may only be modified by the user via SaveGlobalSettingsFromUI.
+			continue
+		}
 		persisted[k] = v
 	}
 
@@ -115,6 +130,12 @@ func (m *Manager) saveGlobalSettingsWithSchema(pluginUUID string, settings *plug
 		if err := m.opts.Callbacks.UpdateConfig(func(c *config.Config) {
 			if c.Plugins.PluginSettings == nil {
 				c.Plugins.PluginSettings = make(map[string]map[string]any)
+			}
+			existing := c.Plugins.PluginSettings[uuid]
+			for fk := range fileKeys {
+				if prev, ok := existing[fk]; ok {
+					persisted[fk] = prev
+				}
 			}
 			c.Plugins.PluginSettings[uuid] = persisted
 		}); err != nil {
