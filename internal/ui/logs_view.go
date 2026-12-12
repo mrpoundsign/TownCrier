@@ -180,6 +180,7 @@ type LogsView struct {
 	groupMessagesCheck   *widget.Check
 	pruneBtn             *widget.Button
 	coalesceSTTBtn       *widget.Button
+	coalesceSTTRow       fyne.CanvasObject
 	storageStatsRow      *fyne.Container
 	addLiveLogBtn        *widget.Button
 	disabledBanner       *fyne.Container
@@ -1874,14 +1875,15 @@ func (v *LogsView) BuildStorageMaintenanceCard() *SectionCard {
 
 	coalesceDesc := widget.NewLabel("Merge fragmented historical voice (STT) rows across mid-sentence pauses (creates an automatic SQLite backup first).")
 	coalesceDesc.Wrapping = fyne.TextWrapWord
-	coalesceRow := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(v.coalesceSTTBtn), container.NewThemeOverride(coalesceDesc, sharedSubtleTextTheme)))
+	v.coalesceSTTRow = NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(v.coalesceSTTBtn), container.NewThemeOverride(coalesceDesc, sharedSubtleTextTheme)))
+	v.refreshCoalesceSTTRowVisibility()
 
 	body := container.NewVBox(
 		NewSubsectionHeader("Database Footprint"),
 		v.storageStatsRow,
 		NewSubsectionHeader("Manual Cleanup"),
 		pruneRow,
-		coalesceRow,
+		v.coalesceSTTRow,
 	)
 	return NewSectionCard("Storage & Database Maintenance", "Monitor local event log storage and prune expired records on demand", body)
 }
@@ -1894,6 +1896,37 @@ func (v *LogsView) syncLogSTTWhenOfflineEnabled(loggingEnabled, logSTTEnabled bo
 		v.logSTTWhenOfflineCheck.Enable()
 	} else {
 		v.logSTTWhenOfflineCheck.Disable()
+	}
+}
+
+func (v *LogsView) refreshCoalesceSTTRowVisibility() {
+	if v.coalesceSTTRow == nil {
+		return
+	}
+	if v.session == nil {
+		v.coalesceSTTRow.Hide()
+		return
+	}
+	if cfg := v.session.Config(); cfg != nil && cfg.Logging.STTLogsCompacted {
+		v.coalesceSTTRow.Hide()
+		return
+	}
+	preview, err := v.session.CompactHistoricalSTTLogs(context.Background(), true)
+	if err == nil && preview.RowsRemoved > 0 {
+		v.coalesceSTTRow.Show()
+		return
+	}
+	v.coalesceSTTRow.Hide()
+}
+
+func (v *LogsView) markHistoricalSTTCompacted() {
+	if v.session != nil {
+		_ = v.session.UpdateConfig(func(c *config.Config) {
+			c.Logging.STTLogsCompacted = true
+		})
+	}
+	if v.coalesceSTTRow != nil {
+		v.coalesceSTTRow.Hide()
 	}
 }
 
@@ -1910,6 +1943,7 @@ func (v *LogsView) triggerHistoricalSTTCoalesce() {
 		return
 	}
 	if preview.RowsRemoved == 0 {
+		v.markHistoricalSTTCompacted()
 		msg := "Historical STT logs are already clean — no fragmented rows found."
 		v.setStatus(msg)
 		if v.window != nil {
@@ -1948,6 +1982,7 @@ func (v *LogsView) applyHistoricalSTTCoalesce() {
 		}
 		return
 	}
+	v.markHistoricalSTTCompacted()
 	if v.subTabs != nil {
 		v.RefreshQuery()
 	}

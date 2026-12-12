@@ -3680,6 +3680,9 @@ func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
 	if lv.coalesceSTTBtn == nil || lv.coalesceSTTBtn.Disabled() {
 		t.Fatal("expected coalesceSTTBtn to be initialized and enabled when logging is enabled")
 	}
+	if lv.coalesceSTTRow == nil || !lv.coalesceSTTRow.Visible() {
+		t.Fatal("expected coalesceSTTRow to be visible when fragmented historical STT rows exist")
+	}
 	lv.SyncLoggingState(false)
 	if !lv.coalesceSTTBtn.Disabled() {
 		t.Fatal("expected coalesceSTTBtn disabled when logging is disabled")
@@ -3708,5 +3711,24 @@ func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
 	}
 	if !strings.Contains(statusMsg, "Coalesced") || !strings.Contains(statusMsg, "Backup saved:") {
 		t.Fatalf("unexpected status message: %q", statusMsg)
+	}
+	if !sess.Config().Logging.STTLogsCompacted {
+		t.Fatal("expected Logging.STTLogsCompacted=true after compaction")
+	}
+	if lv.coalesceSTTRow.Visible() {
+		t.Fatal("expected coalesceSTTRow to hide once historical compaction ran")
+	}
+	if card := lv.BuildStorageMaintenanceCard(); card == nil || lv.coalesceSTTRow.Visible() {
+		t.Fatal("expected coalesceSTTRow to stay hidden when rebuilding Storage & Database Maintenance")
+	}
+
+	// Clean DB (no fragmented rows) with STTLogsCompacted=false also keeps coalesceSTTRow hidden
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.Logging.STTLogsCompacted = false
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if card := lv.BuildStorageMaintenanceCard(); card == nil || lv.coalesceSTTRow.Visible() {
+		t.Fatal("expected coalesceSTTRow hidden when DB has no fragmented historical STT rows")
 	}
 }
