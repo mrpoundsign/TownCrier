@@ -3,6 +3,7 @@ package bot
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -420,4 +421,80 @@ func TestStoreSessionVarsPersistAcrossReopen(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = reopened2.Close() }()
 	require.Empty(t, reopened2.ListGlobalVars(true))
+}
+
+func TestStoreStreamIdentityYouTubeCanonicalization(t *testing.T) {
+	t.Parallel()
+
+	const ucID = "UCAbCdEf1234567890abcd"
+	const ucIDOtherCase = "UCabcdef1234567890abcd"
+	wantHandle := "youtube:@alice"
+	for _, raw := range []string{"@alice", "alice", "https://www.youtube.com/@alice", "https://m.youtube.com/@alice", "youtube.com/@alice", "https://youtube.com/@alice/live", "https://youtube.com/@alice/streams"} {
+		require.Equal(t, wantHandle, NormalizeStreamIdentity("youtube", raw), "input=%q", raw)
+	}
+	require.Equal(t, "youtube:@m.alice", NormalizeStreamIdentity("youtube", "m.alice"))
+	require.Equal(t, "youtube:@www.alice", NormalizeStreamIdentity("youtube", "www.alice"))
+	require.False(t, StreamIdentityMatches("youtube:@alice", "youtube", "m.alice"))
+	require.False(t, StreamIdentityMatches("youtube:@alice", "youtube", "www.alice"))
+
+	// Exact case preservation for YouTube channel IDs (UC...) and video URLs.
+	wantUC := "youtube:channel/" + ucID
+	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", ucID))
+	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", "https://www.youtube.com/channel/"+ucID))
+	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", "https://www.youtube.com/channel/"+ucID+"/live"))
+	require.False(t, StreamIdentityMatches(wantUC, "youtube", ucIDOtherCase))
+
+	// Singleton identity token preserves UC channel ID case before canonicalization.
+	require.True(t, StreamIdentityMatches("youtube:"+ucID, "youtube", ucID))
+	require.False(t, StreamIdentityMatches("youtube:"+ucID, "youtube", ucIDOtherCase))
+
+	// Video URLs canonicalize by exact case-sensitive video ID and stay distinct from channels/handles.
+	const vid = "AbCdEf12345"
+	wantVid := "youtube:video:" + vid
+	for _, raw := range []string{
+		"https://www.youtube.com/watch?v=" + vid,
+		"https://www.youtube.com/live/" + vid,
+		"https://youtu.be/" + vid,
+		"https://www.youtube.com/shorts/" + vid,
+	} {
+		require.Equal(t, wantVid, NormalizeStreamIdentity("youtube", raw), "video input=%q", raw)
+	}
+	require.False(t, StreamIdentityMatches(wantVid, "youtube", "https://www.youtube.com/watch?v=abcdef12345"))
+	require.False(t, StreamIdentityMatches(wantVid, "youtube", "@"+vid))
+	require.False(t, StreamIdentityMatches(wantVid, "youtube", ucID))
+	// Bare lowercase uc... is treated as a handle rather than an uppercase UC channel ID.
+	lowerHandle := "uc1234567890abcdefghij"
+	require.Equal(t, "youtube:@"+lowerHandle, NormalizeStreamIdentity("youtube", lowerHandle))
+	require.Equal(t, "youtube:@"+lowerHandle, NormalizeStreamIdentity("youtube", "@"+lowerHandle))
+	require.True(t, StreamIdentityMatches("youtube:@"+lowerHandle, "youtube", lowerHandle))
+
+	merged := MergeStreamIdentities("", "twitch:Alice", "youtube:https://www.youtube.com/@alice/live", "youtube:@alice")
+	require.Equal(t, `["twitch:alice","youtube:@alice"]`, merged)
+
+	// Legacy raw stored tokens still match canonical inputs.
+	require.True(t, StreamIdentityMatches("youtube:https://www.youtube.com/@alice", "youtube", "@alice"))
+	require.True(t, StreamIdentityMatches("youtube:https://www.youtube.com/@alice", "youtube", "alice"))
+	require.True(t, StreamIdentityMatches("youtube:channel/"+ucID, "youtube", ucID))
+	require.False(t, StreamIdentityMatches("youtube:@alice", "youtube", "@bob"))
+
+	require.True(t, StreamIdentityMatchesAny("youtube:https://www.youtube.com/@alice", "youtube:@alice"))
+	require.False(t, StreamIdentityMatchesAny("youtube:@alice", "youtube:@bob"))
+
+	// Custom channel URLs (/c/, /user/, custom path) remain idempotent across MergeStreamIdentities and StreamIdentityMatches.
+	for _, tc := range []struct {
+		url  string
+		want string
+	}{
+		{url: "https://www.youtube.com/c/Alice", want: "youtube:c/alice"},
+		{url: "https://www.youtube.com/c/Alice/live", want: "youtube:c/alice"},
+		{url: "https://www.youtube.com/user/Alice", want: "youtube:user/alice"},
+		{url: "https://www.youtube.com/CustomPath/live", want: "youtube:youtube.com/custompath"},
+	} {
+		tok := NormalizeStreamIdentity("youtube", tc.url)
+		require.Equal(t, tc.want, tok, "url=%q", tc.url)
+		require.Equal(t, tc.want, NormalizeStreamIdentity("youtube", strings.TrimPrefix(tok, "youtube:")), "idempotent=%q", tok)
+		mergedCustom := MergeStreamIdentities("", tok)
+		require.Equal(t, `["`+tc.want+`"]`, mergedCustom)
+		require.True(t, StreamIdentityMatches(mergedCustom, "youtube", tc.url), "round-trip=%q", tc.url)
+	}
 }

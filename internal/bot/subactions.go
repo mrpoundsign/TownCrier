@@ -1878,15 +1878,18 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			st.args["presentUserFound"] = "False"
 		}
 	}
+	var clipSaveErr error
 	if res.ClipURL != "" {
 		st.args["clipUrl"] = res.ClipURL
 		if saveKey := strings.TrimSpace(sa.SaveVar); saveKey != "" {
 			beforeVal, _, _ := e.readVarBeforeTrace("session", saveKey, st)
 			st.args[saveKey] = res.ClipURL
 			if e.store != nil {
-				_ = e.store.SetGlobalVar(saveKey, "string", res.ClipURL, true)
+				clipSaveErr = e.store.SetGlobalVar(saveKey, "string", res.ClipURL, true)
 			}
-			e.recordVarChange(st, "session", saveKey, "string", beforeVal, res.ClipURL, false)
+			if clipSaveErr == nil {
+				e.recordVarChange(st, "session", saveKey, "string", beforeVal, res.ClipURL, false)
+			}
 		}
 	}
 	if res.ResolvedUser != "" {
@@ -1952,6 +1955,9 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 		} else {
 			detail = fmt.Sprintf("[%s] Clip created", plat)
 		}
+		if clipSaveErr != nil {
+			detail += fmt.Sprintf(" (save var error: %v)", clipSaveErr)
+		}
 	case "stream_marker":
 		detail = fmt.Sprintf("[%s] Stream marker %q", plat, text)
 	case "update_channel_info":
@@ -1973,7 +1979,11 @@ func (e *Engine) execPlatformSubAction(ctx context.Context, sa config.BotSubActi
 			detail = fmt.Sprintf("[%s] Inserted %ds ad break cuepoint", plat, dur)
 		}
 	}
-	st.recordStep("platform_action", "Platform Action", detail, StepStatusOK, time.Since(stepStart))
+	stepStatus := StepStatusOK
+	if clipSaveErr != nil {
+		stepStatus = StepStatusWarning
+	}
+	st.recordStep("platform_action", "Platform Action", detail, stepStatus, time.Since(stepStart))
 }
 
 func validateBotHTTPURL(templateURL, resolvedURL string) error {
@@ -2069,13 +2079,19 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	st.args["httpStatus"] = strconv.Itoa(resp.StatusCode)
 	st.args["httpResponse"] = respText
 	savedSensitive := false
+	var saveVarErr error
 	if key := strings.TrimSpace(sa.SaveVar); key != "" {
 		beforeVal, _, _ := e.readVarBeforeTrace("session", key, st)
 		st.args[key] = respText
 		if e.store != nil {
-			_ = e.store.SetGlobalVar(key, "string", respText, true)
+			saveVarErr = e.store.SetGlobalVar(key, "string", respText, true)
 		}
-		savedSensitive = e.recordVarChange(st, "session", key, "string", beforeVal, respText, false)
+		if saveVarErr == nil {
+			savedSensitive = e.recordVarChange(st, "session", key, "string", beforeVal, respText, false)
+		} else {
+			cfg := e.currentBotConfig()
+			savedSensitive = cfg.IsVariableSensitive("session", key)
+		}
 	}
 	if sa.ParseJSON && respText != "" {
 		var parsed any
@@ -2098,8 +2114,11 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 		}
 	}
 	status := StepStatusOK
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 400 || saveVarErr != nil {
 		status = StepStatusWarning
+	}
+	if saveVarErr != nil {
+		detail += fmt.Sprintf(" (save var error: %v)", saveVarErr)
 	}
 	st.recordStep("http_request", "HTTP Request", detail, status, time.Since(stepStart))
 }
