@@ -465,6 +465,9 @@ func (s *SQLiteBackend) CompactHistoricalSTTUpTo(ctx context.Context, dryRun boo
 		if backupErr != nil {
 			return res, fmt.Errorf("backup database before STT coalescing: %w", backupErr)
 		}
+		if strings.TrimSpace(backupPath) == "" {
+			return res, errors.New("backup database before STT coalescing: backup file was not created")
+		}
 		res.BackupPath = backupPath
 	}
 

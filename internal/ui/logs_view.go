@@ -2990,6 +2990,7 @@ func (v *LogsView) currentFilter() eventlog.QueryFilter {
 // before running an asynchronous database query off the UI thread.
 func (v *LogsView) scheduleSearch() {
 	v.mu.Lock()
+	v.querySeq++
 	if v.searchTimer != nil {
 		v.searchTimer.Stop()
 	}
@@ -3061,12 +3062,16 @@ func (v *LogsView) runAsyncQuery() {
 
 // RefreshQuery executes the current QueryFilter against the session's EventLogger and updates the UI.
 func (v *LogsView) RefreshQuery() {
-	v.refreshQueryWithFilter(v.currentFilter())
+	v.refreshQueryWithFilter(v.currentFilter(), 0)
 }
 
-func (v *LogsView) refreshQueryWithFilter(filter eventlog.QueryFilter) {
+func (v *LogsView) refreshQueryWithFilter(filter eventlog.QueryFilter, reservedSeq uint64) {
 	v.mu.Lock()
 	if v.closed {
+		v.mu.Unlock()
+		return
+	}
+	if reservedSeq > 0 && v.querySeq != reservedSeq {
 		v.mu.Unlock()
 		return
 	}
@@ -3095,8 +3100,13 @@ func (v *LogsView) refreshQueryWithFilter(filter eventlog.QueryFilter) {
 	v.loadedOlderChunks = false
 	v.scrolledFromTop = false
 	v.pendingScrollToLive = true
-	v.querySeq++
-	seq := v.querySeq
+	var seq uint64
+	if reservedSeq > 0 {
+		seq = reservedSeq
+	} else {
+		v.querySeq++
+		seq = v.querySeq
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	v.queryCancel = cancel
 	v.mu.Unlock()
@@ -3172,12 +3182,21 @@ func (v *LogsView) subscribeLiveTail() {
 						return
 					}
 					var filter eventlog.QueryFilter
+					var resetSeq uint64
 					if builtNow {
 						filter = v.currentFilter()
+						v.mu.Lock()
+						if v.closed {
+							v.mu.Unlock()
+							return
+						}
+						v.querySeq++
+						resetSeq = v.querySeq
+						v.mu.Unlock()
 					}
 					v.runCoalesceTask(func() {
 						if builtNow {
-							v.refreshQueryWithFilter(filter)
+							v.refreshQueryWithFilter(filter, resetSeq)
 						}
 						v.refreshMaintenanceWidgets(false)
 					})

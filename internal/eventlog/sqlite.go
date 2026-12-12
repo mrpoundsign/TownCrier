@@ -243,10 +243,16 @@ func isMemoryPath(p string) bool {
 }
 
 func cleanDBFilePath(p string) string {
-	if before, _, ok := strings.Cut(p, "?"); ok {
-		return before
+	clean := p
+	if before, _, ok := strings.Cut(clean, "?"); ok {
+		clean = before
 	}
-	return p
+	if !isMemoryPath(p) {
+		if after, ok := strings.CutPrefix(clean, "file:"); ok {
+			clean = after
+		}
+	}
+	return clean
 }
 
 func migrateAndRecover(db *sql.DB, cleanFile string) error {
@@ -453,7 +459,10 @@ func createPreMigrationBackup(db *sql.DB, cleanFile string, oldVersion int) erro
 // versioned backup file in the same directory, optionally rotates backups, and returns the created backup path.
 func createBackupFile(db *sql.DB, cleanFile string, oldVersion int, pruneAfter bool) (string, error) {
 	info, err := os.Stat(cleanFile)
-	if err != nil || info.Size() == 0 {
+	if err != nil {
+		return "", fmt.Errorf("stat database before backup %q: %w", cleanFile, err)
+	}
+	if info.Size() == 0 {
 		return "", nil
 	}
 
@@ -487,7 +496,13 @@ func createBackupFile(db *sql.DB, cleanFile string, oldVersion int, pruneAfter b
 		backupPath = filepath.Join(dir, backupName)
 	}
 
-	if err := copyFileContents(cleanFile, backupPath); err != nil {
+	tmpPath := backupPath + ".tmp"
+	if err := copyFileContents(cleanFile, tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, backupPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return "", err
 	}
 
@@ -1062,7 +1077,10 @@ func (s *SQLiteBackend) RestoreFromBytes(dbBytes []byte) error {
 		curVer = CurrentSchemaVersion
 	}
 	if s.db != nil {
-		_ = createPreMigrationBackup(s.db, cleanFile, curVer)
+		if err := createPreMigrationBackup(s.db, cleanFile, curVer); err != nil {
+			s.mu.Unlock()
+			return fmt.Errorf("backup database before restore: %w", err)
+		}
 	}
 	s.mu.Unlock()
 

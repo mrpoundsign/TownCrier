@@ -396,7 +396,11 @@ func (m *Manager) UpdateContent(ctx context.Context, id string, update ContentUp
 	var secondaryErr error
 	for _, b := range backends[1:] {
 		if err := b.UpdateContent(ctx, id, update); err != nil && secondaryErr == nil {
-			secondaryErr = err
+			if errors.Is(err, ErrEntryNotFound) {
+				secondaryErr = fmt.Errorf("secondary backend update failed: %v", err)
+			} else {
+				secondaryErr = err
+			}
 		}
 	}
 

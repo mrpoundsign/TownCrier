@@ -1866,6 +1866,8 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 		}
 		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
+		baseTime := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+		logMgr.SetRetentionPolicy(eventlog.RetentionPolicy{Now: baseTime})
 
 		var (
 			liveMu     sync.Mutex
@@ -1942,7 +1944,6 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 			}
 		})
 
-		baseTime := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 		var clockMu sync.Mutex
 		now := baseTime
 		sess.sttNowFunc = func() time.Time {
@@ -2018,18 +2019,28 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 			t.Fatalf("expected only 2 live subtitle broadcasts (no refinement broadcast), got %v", gotSubtitles)
 		}
 
-		// Verify Live Tail events: 1 append + at least 2 updates (merge + refinement)
-		liveMu.Lock()
+		// Verify Live Tail events: 1 append + at least 2 updates (merge + refinement).
+		// Poll briefly because logMgr.Query can observe the committed SQLite row microseconds
+		// before Manager.UpdateContent finishes fetching the updated entry and notifying subscribers.
+		liveDeadline := time.Now().Add(2 * time.Second)
 		var appendCount, updateCount int
-		for _, ev := range liveEvents {
-			switch ev.Kind {
-			case eventlog.LiveUpdateAppend:
-				appendCount++
-			case eventlog.LiveUpdateUpdate:
-				updateCount++
+		for {
+			appendCount, updateCount = 0, 0
+			liveMu.Lock()
+			for _, ev := range liveEvents {
+				switch ev.Kind {
+				case eventlog.LiveUpdateAppend:
+					appendCount++
+				case eventlog.LiveUpdateUpdate:
+					updateCount++
+				}
 			}
+			liveMu.Unlock()
+			if (appendCount == 1 && updateCount >= 2) || time.Now().After(liveDeadline) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		liveMu.Unlock()
 		if appendCount != 1 || updateCount < 2 {
 			t.Fatalf("expected 1 append and >=2 updates, got append=%d update=%d", appendCount, updateCount)
 		}
@@ -2040,7 +2051,8 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSQLiteBackend: %v", err)
 		}
-		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		baseTime := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: baseTime}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
 
 		cfg := config.DefaultConfig()
@@ -2065,7 +2077,6 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 			func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
 		)
 
-		baseTime := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
 		now := baseTime
 		sess.sttNowFunc = func() time.Time { return now }
 		coalescer := sess.ensureSTTLogCoalescer()
@@ -2096,7 +2107,8 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSQLiteBackend: %v", err)
 		}
-		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		baseTime := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: baseTime}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
 
 		cfg := config.DefaultConfig()
@@ -2131,7 +2143,6 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 			},
 		)
 
-		baseTime := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
 		var clockMu sync.Mutex
 		now := baseTime
 		sess.sttNowFunc = func() time.Time {
@@ -2178,7 +2189,8 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSQLiteBackend: %v", err)
 		}
-		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		baseTime := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: baseTime}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
 
 		cfg := config.DefaultConfig()
@@ -2210,7 +2222,6 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 			func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
 		)
 
-		baseTime := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
 		now := baseTime
 		sess.sttNowFunc = func() time.Time { return now }
 
@@ -2239,7 +2250,8 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSQLiteBackend: %v", err)
 		}
-		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		baseTime := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: baseTime}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
 
 		cfg := config.DefaultConfig()
@@ -2268,7 +2280,6 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 			},
 		)
 
-		baseTime := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
 		var clockMu sync.Mutex
 		now := baseTime
 		sess.sttNowFunc = func() time.Time {
@@ -2314,7 +2325,8 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSQLiteBackend: %v", err)
 		}
-		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		baseTime := time.Date(2026, 12, 11, 17, 0, 0, 0, time.UTC)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: baseTime}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
 
 		cfg := config.DefaultConfig()
@@ -2347,7 +2359,6 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 			},
 		)
 
-		baseTime := time.Date(2026, 12, 11, 17, 0, 0, 0, time.UTC)
 		var clockMu sync.Mutex
 		now := baseTime
 		sess.sttNowFunc = func() time.Time {
@@ -2486,7 +2497,8 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSQLiteBackend: %v", err)
 		}
-		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		base := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: base}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
 
 		cfg := config.DefaultConfig()
@@ -2502,7 +2514,6 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 		c.settleOverride = 25 * time.Millisecond
 		c.speakingRetryDelay = 25 * time.Millisecond
 
-		base := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
 		c.Record(sttLogRecordParams{
 			elog:       logMgr,
 			eventID:    "stt-busy-1",
@@ -2560,10 +2571,10 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSQLiteBackend: %v", err)
 		}
-		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		base := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: base}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
 
-		base := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 		for i, txt := range []string{"Old fragment", "continues cleanly."} {
 			_ = logMgr.Append(ctx, &eventlog.Entry{
 				ID:            "old-" + string(rune('1'+i)),
@@ -2631,15 +2642,15 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 			if e.ID == "old-2" {
 				hasOld2 = true
 			}
-			if strings.Contains(e.RawText, "live one") {
+			if e.ID == "live-det-1" && e.RawText == "live one" {
 				hasLive1 = true
 			}
-			if strings.Contains(e.RawText, "live two.") {
+			if e.ID == "live-det-2" && e.RawText == "live two." {
 				hasLive2 = true
 			}
 		}
 		if !hasOld1 || hasOld2 || !hasLive1 || !hasLive2 {
-			t.Fatalf("expected compacted historical row and both live fragments preserved, got %+v", res.Entries)
+			t.Fatalf("expected compacted historical row and both live fragments in separate rows, got %+v", res.Entries)
 		}
 	})
 
@@ -2648,10 +2659,10 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSQLiteBackend: %v", err)
 		}
-		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		base := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: base}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
 
-		base := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 		for i, txt := range []string{"Old fragment", "continues cleanly."} {
 			_ = logMgr.Append(ctx, &eventlog.Entry{
 				ID:            "old-" + string(rune('1'+i)),
@@ -2752,10 +2763,10 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSQLiteBackend: %v", err)
 		}
-		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		base := time.Date(2026, 12, 12, 13, 0, 0, 0, time.UTC)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: base}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
 
-		base := time.Date(2026, 12, 12, 13, 0, 0, 0, time.UTC)
 		if err := logMgr.Append(ctx, &eventlog.Entry{
 			ID:            "baseline-1",
 			SessionID:     5,
@@ -2842,7 +2853,8 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSQLiteBackend: %v", err)
 		}
-		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		base := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: base}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
 
 		cfg := config.DefaultConfig()
@@ -2874,7 +2886,6 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 		})
 		defer unsubSTT()
 
-		base := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
 		if err := logMgr.Append(ctx, &eventlog.Entry{
 			ID:        "overlay-stt-1",
 			SessionID: 1,
@@ -2911,10 +2922,10 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSQLiteBackend: %v", err)
 		}
-		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		base := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: base}, sqlStore)
 		defer func() { _ = logMgr.Close() }()
 
-		base := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
 		if err := logMgr.Append(ctx, &eventlog.Entry{
 			ID:             "refine-stop-1",
 			SessionID:      1,

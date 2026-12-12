@@ -3627,10 +3627,10 @@ func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSQLiteBackend: %v", err)
 	}
-	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+	base := time.Date(2026, 12, 11, 22, 0, 0, 0, time.UTC)
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{Now: base}, sqlStore)
 	defer func() { _ = logMgr.Close() }()
 
-	base := time.Date(2026, 12, 11, 22, 0, 0, 0, time.UTC)
 	for _, entry := range []*eventlog.Entry{
 		{
 			ID:            "hist-stt-1",

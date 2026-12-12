@@ -649,8 +649,12 @@ func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStream
 				if !eventlog.EntryMatchesFilter(*ev.Entry, filter) {
 					return
 				}
-			} else if !filter.ShowSTT && !strings.EqualFold(strings.TrimSpace(filter.KindFilter), "stt") {
-				return
+			} else {
+				kf := strings.ToLower(strings.TrimSpace(filter.KindFilter))
+				allowSnapshotlessSTT := kf == "stt" || (filter.ShowSTT && (kf == "" || kf == "all" || kf == "chat" || kf == "message"))
+				if !allowSnapshotlessSTT {
+					return
+				}
 			}
 			upd := ev.Content
 			fn(ws.OverlayStreamEvent{
