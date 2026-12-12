@@ -3,9 +3,17 @@ package ui
 import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/driver/desktop"
-
-	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"fyne.io/systray"
 )
+
+var setSystemTrayOnTappedFunc = systray.SetOnTapped
+
+// SetSystemTrayOnTapped registers the desktop tray icon left-click callback.
+func SetSystemTrayOnTapped(fn func()) {
+	if setSystemTrayOnTappedFunc != nil {
+		setSystemTrayOnTappedFunc(fn)
+	}
+}
 
 // KeepInTrayOnClose reports whether closing the main window hides it to the system tray instead of quitting.
 func (mw *MainWindow) KeepInTrayOnClose() bool {
@@ -20,9 +28,7 @@ func (mw *MainWindow) SetKeepInTrayOnClose(enabled bool) {
 	if mw == nil || mw.Session == nil {
 		return
 	}
-	_ = mw.Session.UpdateConfig(func(c *config.Config) {
-		c.Tray.SetKeepInTrayOnClose(enabled)
-	})
+	_ = mw.Session.SaveTrayConfig(enabled, mw.StartMinimizedToTray())
 }
 
 // StartMinimizedToTray reports whether TownCrier launches hidden in the system tray without showing the main window.
@@ -38,9 +44,7 @@ func (mw *MainWindow) SetStartMinimizedToTray(enabled bool) {
 	if mw == nil || mw.Session == nil {
 		return
 	}
-	_ = mw.Session.UpdateConfig(func(c *config.Config) {
-		c.Tray.StartMinimizedToTray = enabled
-	})
+	_ = mw.Session.SaveTrayConfig(mw.KeepInTrayOnClose(), enabled)
 }
 
 // SetInitiallyHiddenInTray marks whether the main window started hidden in the tray before ever being shown.
@@ -49,6 +53,14 @@ func (mw *MainWindow) SetInitiallyHiddenInTray(hidden bool) {
 		return
 	}
 	mw.hiddenInTray.Store(hidden)
+	if hidden {
+		mw.windowGeomMu.Lock()
+		if mw.windowSaveTimer != nil {
+			mw.windowSaveTimer.Stop()
+			mw.windowSaveTimer = nil
+		}
+		mw.windowGeomMu.Unlock()
+	}
 }
 
 // ShowAndFocus presents the main window, restores it if minimized, and requests OS focus.
@@ -69,7 +81,7 @@ func (mw *MainWindow) SetupSystemTray(icon fyne.Resource) bool {
 		return false
 	}
 	desk, ok := mw.fyneApp.(desktop.App)
-	if !ok {
+	if !ok || !mw.isTrayAvailable() {
 		return false
 	}
 
@@ -99,15 +111,18 @@ func (mw *MainWindow) SetupSystemTray(icon fyne.Resource) bool {
 	}
 	desk.SetSystemTrayWindow(mw.Window)
 	desk.SetSystemTrayMenu(menu)
+	SetSystemTrayOnTapped(func() {
+		fyne.Do(mw.ShowAndFocus)
+	})
 
 	// Re-bind close intercept after SetSystemTrayWindow, which overwrites it with win.Hide.
 	mw.Window.SetCloseIntercept(mw.closeIntercept)
 	mw.trayRegistered = true
-	return mw.canHideToTray()
+	return true
 }
 
-func (mw *MainWindow) canHideToTray() bool {
-	if mw == nil || !mw.trayRegistered {
+func (mw *MainWindow) isTrayAvailable() bool {
+	if mw == nil {
 		return false
 	}
 	check := mw.trayAvailable
@@ -115,6 +130,10 @@ func (mw *MainWindow) canHideToTray() bool {
 		check = IsSystemTrayAvailable
 	}
 	return check()
+}
+
+func (mw *MainWindow) canHideToTray() bool {
+	return mw != nil && mw.trayRegistered && mw.isTrayAvailable()
 }
 
 func (mw *MainWindow) handleCloseRequest() {

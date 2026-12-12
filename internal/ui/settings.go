@@ -4366,13 +4366,24 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 func (v *SettingsView) buildTrayCard() *SectionCard {
 	cfg := v.currentConfig()
 
+	saveTray := func(keepInTray, startMinimized bool) {
+		if v.session != nil {
+			_ = v.session.SaveTrayConfig(keepInTray, startMinimized)
+			v.cfg = v.session.Config()
+			return
+		}
+		if v.cfg != nil {
+			v.cfg.Tray.SetKeepInTrayOnClose(keepInTray)
+			v.cfg.Tray.StartMinimizedToTray = startMinimized
+		}
+	}
+
 	v.keepInTrayCheck = widget.NewCheck("Keep in system tray on close", func(checked bool) {
 		if v.initializing {
 			return
 		}
-		v.updateConfig(func(c *config.Config) {
-			c.Tray.SetKeepInTrayOnClose(checked)
-		})
+		cur := v.currentConfig()
+		saveTray(checked, cur.Tray.StartMinimizedToTray)
 		if checked {
 			v.setStatus("Closing the window will keep TownCrier running in the system tray.")
 		} else {
@@ -4385,9 +4396,8 @@ func (v *SettingsView) buildTrayCard() *SectionCard {
 		if v.initializing {
 			return
 		}
-		v.updateConfig(func(c *config.Config) {
-			c.Tray.StartMinimizedToTray = checked
-		})
+		cur := v.currentConfig()
+		saveTray(cur.Tray.EffectiveKeepInTrayOnClose(), checked)
 		if checked {
 			v.setStatus("TownCrier will start minimized to the system tray on next launch.")
 		} else {
@@ -4398,7 +4408,7 @@ func (v *SettingsView) buildTrayCard() *SectionCard {
 
 	return NewSectionCard(
 		"System Tray & Startup",
-		"Closing the window keeps TTS, chat connectors, bot automation, overlays, and plugins running in the background. Use the tray icon menu to quit (or pass --minimized on launch).",
+		"Closing the window keeps TTS, chat connectors, bot automation, overlays, and plugins running in the background. Use the tray icon menu to quit. You can also pass --minimized on launch to start hidden in the tray.",
 		container.NewVBox(v.keepInTrayCheck, v.startMinimizedCheck),
 	)
 }

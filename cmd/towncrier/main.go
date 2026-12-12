@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	_ "net/http/pprof" // #nosec G108 -- only bound on loopback when -pprof flag is explicitly provided
@@ -35,43 +36,41 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
-func parseLogFlagEarly() string {
-	for i, arg := range os.Args {
-		if (arg == "-log" || arg == "--log") && i+1 < len(os.Args) {
-			return os.Args[i+1]
-		}
-		if strings.HasPrefix(arg, "-log=") || strings.HasPrefix(arg, "--log=") {
-			parts := strings.SplitN(arg, "=", 2)
-			return parts[1]
-		}
-	}
-	return ""
+type cliFlags struct {
+	logPath       string
+	logCWD        bool
+	configDir     string
+	twitchChannel string
+	minimized     bool
+	pprofAddr     string
+	cpuProfile    string
 }
 
-func parseConfigDirFlagEarly(args []string) string {
-	for i, arg := range args {
-		if (arg == "-config-dir" || arg == "--config-dir") && i+1 < len(args) {
-			return strings.TrimSpace(args[i+1])
-		}
-		if strings.HasPrefix(arg, "-config-dir=") || strings.HasPrefix(arg, "--config-dir=") {
-			parts := strings.SplitN(arg, "=", 2)
-			return strings.TrimSpace(parts[1])
-		}
+func parseCLIFlags(args []string, errOut io.Writer) (cliFlags, error) {
+	fs := flag.NewFlagSet("towncrier", flag.ContinueOnError)
+	if errOut != nil {
+		fs.SetOutput(errOut)
+	} else {
+		fs.SetOutput(io.Discard)
 	}
-	return strings.TrimSpace(os.Getenv("TOWNCRIER_CONFIG_DIR"))
-}
 
-func parseMinimizedFlagEarly(args []string) bool {
-	minimized := false
-	for _, arg := range args {
-		switch arg {
-		case "-minimized", "--minimized", "-minimized=true", "--minimized=true":
-			minimized = true
-		case "-minimized=false", "--minimized=false":
-			minimized = false
-		}
+	var opts cliFlags
+	fs.StringVar(&opts.logPath, "log", "", "Path to custom log file")
+	fs.BoolVar(&opts.logCWD, "log-cwd", false, "Also mirror logs to towncrier.log in the current working directory (for testing)")
+	fs.StringVar(&opts.configDir, "config-dir", "", "Use an isolated configuration and data directory (in-memory secrets, separate instance lock)")
+	fs.StringVar(&opts.twitchChannel, "twitch-channel", "", "Twitch channel name to configure")
+	fs.BoolVar(&opts.minimized, "minimized", false, "Start TownCrier minimized to the system tray")
+	fs.StringVar(&opts.pprofAddr, "pprof", "", "Start pprof HTTP server on address (e.g. 127.0.0.1:6060)")
+	fs.StringVar(&opts.cpuProfile, "cpuprofile", "", "Write CPU profile to file")
+
+	if err := fs.Parse(args); err != nil {
+		return cliFlags{}, err
 	}
-	return minimized
+	opts.configDir = strings.TrimSpace(opts.configDir)
+	if opts.configDir == "" {
+		opts.configDir = strings.TrimSpace(os.Getenv("TOWNCRIER_CONFIG_DIR"))
+	}
+	return opts, nil
 }
 
 func resolveInstanceLockDir(isolatedConfigDir string) string {
@@ -95,7 +94,15 @@ func main() {
 }
 
 func run() error {
-	rawConfigDir := parseConfigDirFlagEarly(os.Args)
+	cli, parseErr := parseCLIFlags(os.Args[1:], os.Stderr)
+	if parseErr != nil {
+		if errors.Is(parseErr, flag.ErrHelp) {
+			return nil
+		}
+		return parseErr
+	}
+
+	rawConfigDir := cli.configDir
 	var isolatedConfigDir string
 	if rawConfigDir != "" {
 		absDir, absErr := filepath.Abs(rawConfigDir)
@@ -110,13 +117,13 @@ func run() error {
 		}
 	}
 
-	earlyMinimized := parseMinimizedFlagEarly(os.Args[1:])
-	instGuard, lockErr := singleinstance.Acquire(resolveInstanceLockDir(isolatedConfigDir), earlyMinimized)
+	instGuard, lockErr := singleinstance.Acquire(resolveInstanceLockDir(isolatedConfigDir), cli.minimized)
 	switch {
 	case lockErr != nil:
-		log.Printf("Warning: could not acquire single-instance lock: %v", lockErr)
+		log.Printf("Error: could not acquire single-instance lock: %v", lockErr)
+		return fmt.Errorf("acquire single-instance lock: %w", lockErr)
 	case !instGuard.IsPrimary():
-		if earlyMinimized {
+		if cli.minimized {
 			log.Println("TownCrier is already running; exiting duplicate minimized launch.")
 		} else {
 			log.Println("TownCrier is already running; signaled existing instance and exiting duplicate launch.")
@@ -130,12 +137,11 @@ func run() error {
 		}()
 	}
 
-	earlyLogPath := parseLogFlagEarly()
+	earlyLogPath := cli.logPath
 	if earlyLogPath == "" && isolatedConfigDir != "" {
 		earlyLogPath = filepath.Join(isolatedConfigDir, "logs", "towncrier.log")
 	}
-	earlyLogCWD := logging.ParseLogCWDFlag(os.Args)
-	logPath, err := logging.InitWithMirror(earlyLogPath, earlyLogCWD)
+	logPath, err := logging.InitWithMirror(earlyLogPath, cli.logCWD)
 	if err != nil {
 		log.Printf("Warning: failed to initialize persistent log file: %v", err)
 	} else {
@@ -144,43 +150,27 @@ func run() error {
 	defer logging.Close()
 	defer logging.RecoverAndExit("main")
 
-	// Direct flag errors to logger using an isolated FlagSet so -test.* flags never leak into --help.
-	fs := flag.NewFlagSet("towncrier", flag.ExitOnError)
-	fs.SetOutput(log.Writer())
-
-	logFlag := fs.String("log", "", "Path to custom log file")
-	logCWDFlag := fs.Bool("log-cwd", false, "Also mirror logs to towncrier.log in the current working directory (for testing)")
-	configDirFlag := fs.String("config-dir", "", "Use an isolated configuration and data directory (in-memory secrets, separate instance lock)")
-	twitchChannelFlag := fs.String("twitch-channel", "", "Twitch channel name to configure")
-	minimizedFlag := fs.Bool("minimized", false, "Start TownCrier minimized to the system tray")
-	pprofFlag := fs.String("pprof", "", "Start pprof HTTP server on address (e.g. 127.0.0.1:6060)")
-	cpuProfileFlag := fs.String("cpuprofile", "", "Write CPU profile to file")
-	_ = fs.Parse(os.Args[1:])
-	_ = logFlag
-	_ = logCWDFlag
-	_ = configDirFlag
-
-	if *cpuProfileFlag != "" {
-		f, profErr := os.Create(*cpuProfileFlag)
+	if cli.cpuProfile != "" {
+		f, profErr := os.Create(cli.cpuProfile)
 		if profErr != nil {
-			log.Printf("Warning: could not create CPU profile %s: %v", *cpuProfileFlag, profErr)
+			log.Printf("Warning: could not create CPU profile %s: %v", cli.cpuProfile, profErr)
 		} else {
 			if startErr := pprof.StartCPUProfile(f); startErr != nil {
 				log.Printf("Warning: could not start CPU profile: %v", startErr)
 				_ = f.Close()
 			} else {
-				log.Printf("CPU profiling enabled -> %s", *cpuProfileFlag)
+				log.Printf("CPU profiling enabled -> %s", cli.cpuProfile)
 				defer func() {
 					pprof.StopCPUProfile()
 					_ = f.Close()
-					log.Printf("CPU profile written to %s", *cpuProfileFlag)
+					log.Printf("CPU profile written to %s", cli.cpuProfile)
 				}()
 			}
 		}
 	}
 
-	if *pprofFlag != "" {
-		addr := *pprofFlag
+	if cli.pprofAddr != "" {
+		addr := cli.pprofAddr
 		go func() {
 			log.Printf("Starting pprof HTTP server on http://%s/debug/pprof/", addr)
 			srv := &http.Server{
@@ -252,7 +242,8 @@ func run() error {
 	}
 
 	desk, isDesktop := myApp.(desktop.App)
-	if isDesktop {
+	trayAvailable := isDesktop && ui.IsSystemTrayAvailable()
+	if trayAvailable {
 		bootstrapQuit := fyne.NewMenuItem("Quit", func() {
 			fyne.Do(quitActiveUI)
 		})
@@ -267,6 +258,9 @@ func run() error {
 		)
 		desk.SetSystemTrayIcon(assets.AppIcon)
 		desk.SetSystemTrayMenu(bootstrapMenu)
+		ui.SetSystemTrayOnTapped(func() {
+			fyne.Do(revealActiveUI)
+		})
 	}
 
 	if instGuard != nil {
@@ -310,8 +304,8 @@ func run() error {
 		}
 	})
 
-	wantMinimized := *minimizedFlag || (preCfg != nil && preCfg.Tray.StartMinimizedToTray)
-	launchHidden := wantMinimized && isDesktop && ui.IsSystemTrayAvailable()
+	wantMinimized := cli.minimized || (preCfg != nil && preCfg.Tray.StartMinimizedToTray)
+	launchHidden := wantMinimized && trayAvailable
 	if !launchHidden {
 		launchWin.Show()
 		ui.BringWindowToForeground(launchWin)
@@ -352,16 +346,16 @@ func run() error {
 			tracker.SetConfigStatus(true, "Loaded config.json")
 		}
 
-		if *twitchChannelFlag != "" {
+		if cli.twitchChannel != "" {
 			if cfg.Platforms == nil {
 				cfg.Platforms = make(map[string]config.PlatformConfig)
 			}
 			p := cfg.Platforms["twitch"]
-			p.AccountName = *twitchChannelFlag
+			p.AccountName = cli.twitchChannel
 			p.Enabled = true
 			cfg.Platforms["twitch"] = p
 			_ = configStore.Save(cfg)
-			log.Printf("Configured Twitch channel from CLI flag: %s", *twitchChannelFlag)
+			log.Printf("Configured Twitch channel from CLI flag: %s", cli.twitchChannel)
 		}
 
 		var secretStore secrets.Store
@@ -738,7 +732,7 @@ func run() error {
 				activeMainWin = mainWindow
 				trayReady := mainWindow.SetupSystemTray(assets.AppIcon)
 				mainWindow.Window.SetMaster()
-				shouldStartHidden := (*minimizedFlag || session.Config().Tray.StartMinimizedToTray) && trayReady && !revealRequested.Load()
+				shouldStartHidden := (cli.minimized || session.Config().Tray.StartMinimizedToTray) && trayReady && !revealRequested.Load()
 				if shouldStartHidden {
 					mainWindow.SetInitiallyHiddenInTray(true)
 					log.Println("MainWindow initialized minimized to system tray. Closing launch window...")

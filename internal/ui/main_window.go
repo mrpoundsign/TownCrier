@@ -115,9 +115,9 @@ type MainWindow struct {
 	closeDone        chan struct{}
 	trayRegistered   bool
 	trayAvailable    func() bool
-	trayMenu         *fyne.Menu
-	trayPanicItem    *fyne.MenuItem
-	hiddenInTray     atomic.Bool
+	trayMenu               *fyne.Menu
+	trayPanicItem          *fyne.MenuItem
+	hiddenInTray           atomic.Bool
 
 	tooltipLayer       *fyne.Container
 	tooltipBubble      *fyne.Container
@@ -2255,7 +2255,7 @@ func (mw *MainWindow) ApplyPostShowWindowState() {
 }
 
 func (mw *MainWindow) onMainWindowResized() {
-	if mw == nil || mw.Window == nil || mw.Window.Canvas() == nil {
+	if mw == nil || mw.Window == nil || mw.Window.Canvas() == nil || mw.hiddenInTray.Load() {
 		return
 	}
 	maximized := isWindowMaximized(mw.Window)
@@ -2282,7 +2282,7 @@ func (mw *MainWindow) onMainWindowResized() {
 }
 
 func (mw *MainWindow) persistWindowGeometry() {
-	if mw == nil || mw.Session == nil || mw.Window == nil {
+	if mw == nil || mw.Session == nil || mw.Window == nil || mw.hiddenInTray.Load() {
 		return
 	}
 	maximized := isWindowMaximized(mw.Window)

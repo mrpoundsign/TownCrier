@@ -146,11 +146,30 @@ func (t *LaunchStateTracker) SetAudioStatus(done bool, detail string) {
 	})
 }
 
-// SetDownloadModel sets the display name of the model currently being downloaded.
+// SetDownloadModel sets the display name of the model currently being downloaded
+// and requests user attention before the download request begins.
 func (t *LaunchStateTracker) SetDownloadModel(name string) {
 	t.mu.Lock()
 	t.downloadModel = name
 	t.mu.Unlock()
+	t.RequireAttention()
+}
+
+// RequireAttention invokes the registered attention callback on the UI thread at most once per download cycle.
+func (t *LaunchStateTracker) RequireAttention() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	var onAttention func()
+	if t.onRequireAttention != nil && !t.attentionNotified {
+		t.attentionNotified = true
+		onAttention = t.onRequireAttention
+	}
+	t.mu.Unlock()
+	if onAttention != nil {
+		fyne.Do(onAttention)
+	}
 }
 
 // SetOnRequireAttention registers a callback invoked on the UI thread when startup

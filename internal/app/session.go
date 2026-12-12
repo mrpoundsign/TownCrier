@@ -1208,6 +1208,34 @@ func (s *Session) SaveWindowGeometry(width, height int, maximized bool) error {
 	return nil
 }
 
+// SaveTrayConfig persists desktop system tray preferences without triggering a full ReloadConfig.
+func (s *Session) SaveTrayConfig(keepInTray, startMinimized bool) error {
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
+	s.mu.Lock()
+	if s.cfg == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.cfg.Tray.EffectiveKeepInTrayOnClose() == keepInTray && s.cfg.Tray.StartMinimizedToTray == startMinimized {
+		s.mu.Unlock()
+		return nil
+	}
+	cfgCopy := s.cfg.Clone()
+	cfgCopy.Tray.SetKeepInTrayOnClose(keepInTray)
+	cfgCopy.Tray.StartMinimizedToTray = startMinimized
+	s.cfg = cfgCopy
+	cStore := s.configStore
+	s.mu.Unlock()
+	if cStore != nil {
+		if err := cStore.Save(cfgCopy); err != nil {
+			return fmt.Errorf("save tray config: %w", err)
+		}
+	}
+	return nil
+}
+
 type platformStarter interface {
 	Start(target string) error
 	Stop() error

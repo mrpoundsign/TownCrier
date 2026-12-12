@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"path/filepath"
 	"testing"
 
@@ -22,43 +23,79 @@ func TestParseLogCWDFlagEarly(t *testing.T) {
 	}
 }
 
-func TestParseConfigDirFlagEarly(t *testing.T) {
+func TestParseCLIFlagsConfigDir(t *testing.T) {
 	t.Setenv("TOWNCRIER_CONFIG_DIR", "")
 
-	if got := parseConfigDirFlagEarly([]string{"towncrier"}); got != "" {
-		t.Errorf("expected empty config dir, got %q", got)
+	opts, err := parseCLIFlags(nil, io.Discard)
+	if err != nil {
+		t.Fatalf("parseCLIFlags(nil) error = %v", err)
 	}
-	if got := parseConfigDirFlagEarly([]string{"towncrier", "--config-dir", "/tmp/tc-iso"}); got != "/tmp/tc-iso" {
-		t.Errorf("expected '/tmp/tc-iso', got %q", got)
+	if opts.configDir != "" {
+		t.Errorf("expected empty config dir, got %q", opts.configDir)
 	}
-	if got := parseConfigDirFlagEarly([]string{"towncrier", "-config-dir=/tmp/tc-eq"}); got != "/tmp/tc-eq" {
-		t.Errorf("expected '/tmp/tc-eq', got %q", got)
+
+	opts, err = parseCLIFlags([]string{"--config-dir", "/tmp/tc-iso"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseCLIFlags(--config-dir) error = %v", err)
+	}
+	if opts.configDir != "/tmp/tc-iso" {
+		t.Errorf("expected '/tmp/tc-iso', got %q", opts.configDir)
+	}
+
+	opts, err = parseCLIFlags([]string{"-config-dir=/tmp/tc-eq"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseCLIFlags(-config-dir=) error = %v", err)
+	}
+	if opts.configDir != "/tmp/tc-eq" {
+		t.Errorf("expected '/tmp/tc-eq', got %q", opts.configDir)
 	}
 
 	t.Setenv("TOWNCRIER_CONFIG_DIR", "/tmp/tc-env")
-	if got := parseConfigDirFlagEarly([]string{"towncrier"}); got != "/tmp/tc-env" {
-		t.Errorf("expected env fallback '/tmp/tc-env', got %q", got)
+	opts, err = parseCLIFlags(nil, io.Discard)
+	if err != nil {
+		t.Fatalf("parseCLIFlags(env) error = %v", err)
 	}
-	if got := parseConfigDirFlagEarly([]string{"towncrier", "--config-dir=/tmp/tc-override"}); got != "/tmp/tc-override" {
-		t.Errorf("expected CLI flag to override env, got %q", got)
+	if opts.configDir != "/tmp/tc-env" {
+		t.Errorf("expected env fallback '/tmp/tc-env', got %q", opts.configDir)
+	}
+
+	opts, err = parseCLIFlags([]string{"--config-dir=/tmp/tc-override"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseCLIFlags(override) error = %v", err)
+	}
+	if opts.configDir != "/tmp/tc-override" {
+		t.Errorf("expected CLI flag to override env, got %q", opts.configDir)
 	}
 }
 
-func TestParseMinimizedFlagEarly(t *testing.T) {
-	if parseMinimizedFlagEarly([]string{"--twitch-channel", "foo"}) {
-		t.Error("expected false when -minimized is absent")
+func TestParseCLIFlagsMinimized(t *testing.T) {
+	t.Setenv("TOWNCRIER_CONFIG_DIR", "")
+
+	cases := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "absent", args: []string{"--twitch-channel", "foo"}, want: false},
+		{name: "single dash", args: []string{"-minimized"}, want: true},
+		{name: "double dash", args: []string{"--minimized"}, want: true},
+		{name: "equals 1", args: []string{"--minimized=1"}, want: true},
+		{name: "equals TRUE", args: []string{"--minimized=TRUE"}, want: true},
+		{name: "equals false", args: []string{"--minimized=false"}, want: false},
+		{name: "after terminator", args: []string{"--", "--minimized"}, want: false},
+		{name: "consumed as log value", args: []string{"-log", "--minimized"}, want: false},
 	}
-	if !parseMinimizedFlagEarly([]string{"-minimized"}) {
-		t.Error("expected true for -minimized")
-	}
-	if !parseMinimizedFlagEarly([]string{"--minimized"}) {
-		t.Error("expected true for --minimized")
-	}
-	if !parseMinimizedFlagEarly([]string{"--minimized=true"}) {
-		t.Error("expected true for --minimized=true")
-	}
-	if parseMinimizedFlagEarly([]string{"--minimized", "--minimized=false"}) {
-		t.Error("expected false when --minimized=false overrides earlier flag")
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, err := parseCLIFlags(tc.args, io.Discard)
+			if err != nil {
+				t.Fatalf("parseCLIFlags(%v) error = %v", tc.args, err)
+			}
+			if opts.minimized != tc.want {
+				t.Errorf("parseCLIFlags(%v).minimized = %v, want %v", tc.args, opts.minimized, tc.want)
+			}
+		})
 	}
 }
 

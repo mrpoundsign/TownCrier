@@ -55,6 +55,7 @@ type fakeDesktopApp struct {
 	trayIcon   fyne.Resource
 	trayWindow fyne.Window
 	trayMenu   *fyne.Menu
+	trayTapped func()
 	quitCount  atomic.Int32
 }
 
@@ -104,7 +105,12 @@ func newTestDesktopMainWindow(t *testing.T, cfg *config.Config) (*fakeDesktopApp
 
 	mw := NewMainWindow(deskApp, sess)
 	mw.trayAvailable = func() bool { return true }
+	prevSetOnTapped := setSystemTrayOnTappedFunc
+	setSystemTrayOnTappedFunc = func(fn func()) {
+		deskApp.trayTapped = fn
+	}
 	t.Cleanup(func() {
+		setSystemTrayOnTappedFunc = prevSetOnTapped
 		if mw.hotkeyMgr != nil {
 			mw.hotkeyMgr.Close()
 		}
@@ -349,10 +355,9 @@ func TestSettingsGeneralTrayCheckboxesPersistConfig(t *testing.T) {
 	}
 
 	// Verify SyncFromConfig reflects external config updates without clobbering.
-	_ = sess.UpdateConfig(func(c *config.Config) {
-		c.Tray.SetKeepInTrayOnClose(true)
-		c.Tray.StartMinimizedToTray = false
-	})
+	if err := sess.SaveTrayConfig(true, false); err != nil {
+		t.Fatalf("SaveTrayConfig error = %v", err)
+	}
 	mw.settingsTab.SyncFromConfig()
 	if !mw.settingsTab.keepInTrayCheck.Checked {
 		t.Fatal("expected SyncFromConfig to restore Keep in system tray on close")
@@ -387,30 +392,121 @@ func TestNonDesktopAppDoesNotHideToNonExistentTray(t *testing.T) {
 	}
 }
 
-func TestUnavailableSystemTrayFallsBackToNormalClose(t *testing.T) {
+func TestUnavailableSystemTraySkipsRegistrationAndFallsBackToNormalClose(t *testing.T) {
 	deskApp, win, sess, mw := newTestDesktopMainWindow(t, nil)
-	trayReady := false
-	mw.trayAvailable = func() bool { return trayReady }
+	mw.trayAvailable = func() bool { return false }
 
 	if mw.SetupSystemTray(assets.AppIcon) {
 		t.Fatal("expected SetupSystemTray to report false when tray watcher is unavailable")
 	}
-	if !mw.trayRegistered {
-		t.Fatal("expected trayRegistered to be true when desktop.App menu/window were initialized")
+	if mw.trayRegistered {
+		t.Fatal("expected trayRegistered to remain false when tray is unavailable")
+	}
+	if deskApp.trayMenu != nil || deskApp.trayWindow != nil || deskApp.trayTapped != nil {
+		t.Fatal("expected SetupSystemTray not to install Fyne tray hooks when tray is unavailable")
 	}
 
-	// If the tray becomes available later (e.g. panel finishes starting), close hides to tray.
-	trayReady = true
+	win.closeIntercept()
+	waitForCloseDone(t, mw)
+	if win.closeCount.Load() != 1 || deskApp.quitCount.Load() != 1 || sess.IsRunning() {
+		t.Fatalf("expected normal close + quit when tray is unavailable (close=%d quit=%d running=%v)", win.closeCount.Load(), deskApp.quitCount.Load(), sess.IsRunning())
+	}
+}
+
+func TestTrayDisappearingAfterSetupFallsBackToNormalClose(t *testing.T) {
+	deskApp, win, sess, mw := newTestDesktopMainWindow(t, nil)
+	trayReady := true
+	mw.trayAvailable = func() bool { return trayReady }
+
+	if !mw.SetupSystemTray(assets.AppIcon) {
+		t.Fatal("expected SetupSystemTray to succeed when tray watcher is available")
+	}
+
 	win.closeIntercept()
 	if win.hideCount.Load() != 1 || win.closeCount.Load() != 0 || deskApp.quitCount.Load() != 0 {
-		t.Fatalf("expected close to hide once tray is available (hide=%d close=%d quit=%d)", win.hideCount.Load(), win.closeCount.Load(), deskApp.quitCount.Load())
+		t.Fatalf("expected close to hide while tray is available (hide=%d close=%d quit=%d)", win.hideCount.Load(), win.closeCount.Load(), deskApp.quitCount.Load())
 	}
 
-	// If the tray is unavailable when closing, TownCrier performs a normal close + quit instead of stranding hidden.
+	// If the tray disappears later, TownCrier performs a normal close + quit instead of stranding hidden.
 	trayReady = false
 	win.closeIntercept()
 	waitForCloseDone(t, mw)
 	if win.hideCount.Load() != 2 || win.closeCount.Load() != 1 || deskApp.quitCount.Load() != 1 || sess.IsRunning() {
-		t.Fatalf("expected normal close + quit when tray is unavailable (hide=%d close=%d quit=%d running=%v)", win.hideCount.Load(), win.closeCount.Load(), deskApp.quitCount.Load(), sess.IsRunning())
+		t.Fatalf("expected normal close + quit once tray becomes unavailable (hide=%d close=%d quit=%d running=%v)", win.hideCount.Load(), win.closeCount.Load(), deskApp.quitCount.Load(), sess.IsRunning())
+	}
+}
+
+func TestTrayLeftClickRoutesThroughShowAndFocus(t *testing.T) {
+	prevMax := maximizeWindowFunc
+	prevFG := bringWindowToForegroundFunc
+	var calls []string
+	maximizeWindowFunc = func(fyne.Window) { calls = append(calls, "maximize") }
+	bringWindowToForegroundFunc = func(fyne.Window) { calls = append(calls, "foreground") }
+	t.Cleanup(func() {
+		maximizeWindowFunc = prevMax
+		bringWindowToForegroundFunc = prevFG
+	})
+
+	cfg := config.DefaultConfig()
+	cfg.WindowMaximized = true
+	deskApp, win, _, mw := newTestDesktopMainWindow(t, cfg)
+	if !mw.SetupSystemTray(assets.AppIcon) {
+		t.Fatal("expected SetupSystemTray to return true")
+	}
+	if deskApp.trayTapped == nil {
+		t.Fatal("expected SetupSystemTray to register tray left-click tap handler")
+	}
+	mw.SetInitiallyHiddenInTray(true)
+
+	deskApp.trayTapped()
+	if win.showCount.Load() != 1 || win.focusCount.Load() != 1 {
+		t.Fatalf("expected tray left-click to show and focus window, got show=%d focus=%d", win.showCount.Load(), win.focusCount.Load())
+	}
+	if mw.hiddenInTray.Load() {
+		t.Fatal("expected tray left-click to clear hiddenInTray")
+	}
+	if !slices.Equal(calls, []string{"maximize", "foreground"}) {
+		t.Fatalf("expected tray left-click to apply initial maximize and foreground, got %v", calls)
+	}
+}
+
+func TestResizedBeforeFirstShowDoesNotClobberSavedGeometry(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.WindowMaximized = true
+	_, _, sess, mw := newTestDesktopMainWindow(t, cfg)
+	mw.SetInitiallyHiddenInTray(true)
+
+	mw.onMainWindowResized()
+	mw.persistWindowGeometry()
+
+	loaded, err := sess.ConfigStore().Load()
+	if err != nil {
+		t.Fatalf("ConfigStore.Load() error = %v", err)
+	}
+	if !loaded.WindowMaximized {
+		t.Fatal("expected resize/persist before first presentation not to clobber WindowMaximized=true")
+	}
+}
+
+func TestLaunchTrackerSetDownloadModelRequestsAttentionBeforeProgress(t *testing.T) {
+	appObj := test.NewApp()
+	defer appObj.Quit()
+
+	tracker, win := NewLaunchWindow(appObj)
+	defer win.Close()
+
+	var attentionCalls atomic.Int32
+	tracker.SetOnRequireAttention(func() {
+		attentionCalls.Add(1)
+	})
+
+	tracker.SetDownloadModel("Kokoro-82M")
+	if got := attentionCalls.Load(); got != 1 {
+		t.Fatalf("expected SetDownloadModel to trigger attention immediately before progress bytes, got %d", got)
+	}
+
+	tracker.SetDownloadProgress(1024, 4096)
+	if got := attentionCalls.Load(); got != 1 {
+		t.Fatalf("expected subsequent SetDownloadProgress not to duplicate attention call, got %d", got)
 	}
 }

@@ -9,9 +9,12 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-const statusNotifierWatcherName = "org.kde.StatusNotifierWatcher"
+const (
+	statusNotifierWatcherName = "org.kde.StatusNotifierWatcher"
+	statusNotifierWatcherPath = "/StatusNotifierWatcher"
+)
 
-// IsSystemTrayAvailable reports whether a desktop StatusNotifierWatcher tray host is active on the session D-Bus.
+// IsSystemTrayAvailable reports whether a desktop StatusNotifierWatcher tray host is active and registered on the session D-Bus.
 func IsSystemTrayAvailable() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
@@ -33,11 +36,25 @@ func IsSystemTrayAvailable() bool {
 			"org.freedesktop.DBus.NameHasOwner",
 			0,
 			statusNotifierWatcherName,
-		).Store(&hasOwner); err != nil {
+		).Store(&hasOwner); err != nil || !hasOwner {
 			done <- false
 			return
 		}
-		done <- hasOwner
+
+		var prop dbus.Variant
+		watcherObj := conn.Object(statusNotifierWatcherName, dbus.ObjectPath(statusNotifierWatcherPath))
+		if err := watcherObj.CallWithContext(
+			ctx,
+			"org.freedesktop.DBus.Properties.Get",
+			0,
+			statusNotifierWatcherName,
+			"IsStatusNotifierHostRegistered",
+		).Store(&prop); err != nil {
+			done <- false
+			return
+		}
+		registered, ok := prop.Value().(bool)
+		done <- ok && registered
 	}()
 
 	select {
