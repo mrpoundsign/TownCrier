@@ -4901,7 +4901,10 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 			"Reset All",
 			func() {
 				if v.session != nil && v.session.BotEngine() != nil {
-					v.session.BotEngine().ResetSessionVars()
+					if err := v.session.BotEngine().ResetSessionVarsWithError(); err != nil {
+						v.reportStatus("Failed to reset session variables: " + err.Error())
+						return
+					}
 					v.Refresh()
 					v.reportStatus("Session variables reset to declared defaults.")
 				}

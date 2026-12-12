@@ -76,15 +76,32 @@ type GlobalVarChange struct {
 	Ephemeral bool
 }
 
-// Store persists bot global variables, user variables, and user permission groups in SQLite,
-// alongside in-memory ephemeral global variables.
+// Store persists bot global variables, session variables, user variables, and user permission groups in SQLite.
 type Store struct {
 	mu                sync.RWMutex
 	db                *sql.DB
-	ephem             map[string]VarEntry
 	closed            bool
 	onChange          func()
 	onGlobalVarChange func(GlobalVarChange)
+}
+
+const (
+	metaKeySessionID         = "session_id"
+	metaKeySessionStartedAt  = "session_started_at"
+	metaKeySessionLastActive = "session_last_active_at"
+	metaKeyStreamLastLive    = "stream_last_live_at"
+)
+
+// SessionMetaUpdate specifies metadata fields to update atomically alongside ResetSessionState.
+type SessionMetaUpdate struct {
+	UpdateSessionID         bool
+	SessionID               int64
+	UpdateSessionStartedAt  bool
+	SessionStartedAt        time.Time
+	UpdateSessionLastActive bool
+	SessionLastActive       time.Time
+	UpdateStreamLastLive    bool
+	StreamLastLive          time.Time
 }
 
 // OpenStore opens (or creates) bot_state.db (or ":memory:" for in-memory/test operation).
@@ -111,9 +128,7 @@ func OpenStore(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open bot sqlite db: %w", err)
 	}
-	if path == ":memory:" {
-		db.SetMaxOpenConns(1)
-	}
+	db.SetMaxOpenConns(1)
 
 	if _, err := db.Exec(`PRAGMA journal_mode=WAL;`); err != nil {
 		_ = db.Close()
@@ -130,6 +145,16 @@ CREATE TABLE IF NOT EXISTS global_vars (
 	kind TEXT NOT NULL DEFAULT 'string',
 	value TEXT NOT NULL DEFAULT '',
 	updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS session_vars (
+	key TEXT PRIMARY KEY,
+	kind TEXT NOT NULL DEFAULT 'string',
+	value TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS bot_meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS user_vars (
 	platform TEXT NOT NULL,
@@ -174,9 +199,137 @@ CREATE TABLE IF NOT EXISTS reward_user_counters (
 	}
 
 	return &Store{
-		db:    db,
-		ephem: make(map[string]VarEntry),
+		db: db,
 	}, nil
+}
+
+func (s *Store) getMeta(key string) string {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db == nil {
+		return ""
+	}
+	var val string
+	if err := db.QueryRow(`SELECT value FROM bot_meta WHERE key = ?`, key).Scan(&val); err != nil {
+		return ""
+	}
+	return val
+}
+
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func setMetaExec(ex sqlExecer, key, val string) error {
+	if val == "" {
+		_, err := ex.Exec(`DELETE FROM bot_meta WHERE key = ?`, key)
+		return err
+	}
+	_, err := ex.Exec(
+		`INSERT INTO bot_meta(key, value) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		key, val,
+	)
+	return err
+}
+
+func setMetaTimeExec(ex sqlExecer, key string, t time.Time) error {
+	if t.IsZero() {
+		return setMetaExec(ex, key, "")
+	}
+	return setMetaExec(ex, key, strconv.FormatInt(t.UTC().UnixMilli(), 10))
+}
+
+func (s *Store) setMetaLocked(key, val string) error {
+	if s.db == nil {
+		return errors.New("bot store is closed")
+	}
+	return setMetaExec(s.db, key, val)
+}
+
+func (s *Store) touchSessionLastActiveLocked(now time.Time) {
+	if s.db == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_ = s.setMetaLocked(metaKeySessionLastActive, strconv.FormatInt(now.UTC().UnixMilli(), 10))
+}
+
+// SessionID returns the currently bound stream session ID for persisted session variables, or 0 if unbound.
+func (s *Store) SessionID() int64 {
+	raw := strings.TrimSpace(s.getMeta(metaKeySessionID))
+	if raw == "" {
+		return 0
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
+// SetSessionID binds persisted session variables to id (or clears the binding when id <= 0).
+func (s *Store) SetSessionID(id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id <= 0 {
+		return s.setMetaLocked(metaKeySessionID, "")
+	}
+	return s.setMetaLocked(metaKeySessionID, strconv.FormatInt(id, 10))
+}
+
+func (s *Store) getMetaTime(key string) time.Time {
+	raw := strings.TrimSpace(s.getMeta(key))
+	if raw == "" {
+		return time.Time{}
+	}
+	ms, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms).UTC()
+}
+
+func (s *Store) setMetaTime(key string, t time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t.IsZero() {
+		return s.setMetaLocked(key, "")
+	}
+	return s.setMetaLocked(key, strconv.FormatInt(t.UTC().UnixMilli(), 10))
+}
+
+// SessionStartedAt returns the start timestamp of the stream session bound to persisted session variables, or zero if unset.
+func (s *Store) SessionStartedAt() time.Time {
+	return s.getMetaTime(metaKeySessionStartedAt)
+}
+
+// SetSessionStartedAt records the start timestamp of the bound stream session (or clears it when zero).
+func (s *Store) SetSessionStartedAt(t time.Time) error {
+	return s.setMetaTime(metaKeySessionStartedAt, t)
+}
+
+// SessionLastActive returns the timestamp of the most recent explicit session variable mutation, or zero if unset.
+func (s *Store) SessionLastActive() time.Time {
+	return s.getMetaTime(metaKeySessionLastActive)
+}
+
+// SetSessionLastActive records the timestamp of the latest session variable activity (or clears it when zero).
+func (s *Store) SetSessionLastActive(t time.Time) error {
+	return s.setMetaTime(metaKeySessionLastActive, t)
+}
+
+// StreamLastLive returns the timestamp of the latest recorded live stream activity, or zero if unset.
+func (s *Store) StreamLastLive() time.Time {
+	return s.getMetaTime(metaKeyStreamLastLive)
+}
+
+// SetStreamLastLive records the timestamp of the latest live stream activity (or clears it when zero).
+func (s *Store) SetStreamLastLive(t time.Time) error {
+	return s.setMetaTime(metaKeyStreamLastLive, t)
 }
 
 // SetOnChange registers a callback invoked (outside the store lock) whenever a variable changes.
@@ -247,17 +400,11 @@ func normalizeKind(kind string) string {
 	}
 }
 
-// GetGlobalVar retrieves a persistent or ephemeral global variable.
+// GetGlobalVar retrieves a persistent global or session-scoped variable.
 func (s *Store) GetGlobalVar(key string, ephemeral bool) (VarEntry, bool) {
 	clean := strings.TrimSpace(key)
 	if clean == "" {
 		return VarEntry{}, false
-	}
-	if ephemeral {
-		s.mu.RLock()
-		v, ok := s.ephem[clean]
-		s.mu.RUnlock()
-		return v, ok
 	}
 
 	s.mu.RLock()
@@ -267,16 +414,19 @@ func (s *Store) GetGlobalVar(key string, ephemeral bool) (VarEntry, bool) {
 		return VarEntry{}, false
 	}
 
+	query := `SELECT key, kind, value, updated_at FROM global_vars WHERE key = ?`
+	if ephemeral {
+		query = `SELECT key, kind, value, updated_at FROM session_vars WHERE key = ?`
+	}
 	var out VarEntry
-	err := db.QueryRow(`SELECT key, kind, value, updated_at FROM global_vars WHERE key = ?`, clean).
-		Scan(&out.Key, &out.Kind, &out.Value, &out.UpdatedAt)
+	err := db.QueryRow(query, clean).Scan(&out.Key, &out.Kind, &out.Value, &out.UpdatedAt)
 	if err != nil {
 		return VarEntry{}, false
 	}
 	return out, true
 }
 
-// SetGlobalVar stores a persistent or ephemeral global variable.
+// SetGlobalVar stores a persistent global or session-scoped variable.
 func (s *Store) SetGlobalVar(key, kind, val string, ephemeral bool) error {
 	clean := strings.TrimSpace(key)
 	if clean == "" {
@@ -286,24 +436,16 @@ func (s *Store) SetGlobalVar(key, kind, val string, ephemeral bool) error {
 	if k == "list" {
 		val = config.FormatBotList(config.ParseBotList(val))
 	}
-	now := time.Now().UTC().Unix()
+	nowTime := time.Now().UTC()
+	now := nowTime.Unix()
 
+	selectQuery := `SELECT kind, value FROM global_vars WHERE key = ?`
+	upsertQuery := `INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`
 	if ephemeral {
-		s.mu.Lock()
-		prev, hadOld := s.ephem[clean]
-		s.ephem[clean] = VarEntry{Key: clean, Kind: k, Value: val, UpdatedAt: now}
-		s.mu.Unlock()
-		s.notifyChange()
-		s.notifyGlobalVarChange(GlobalVarChange{
-			Key:       clean,
-			OldKind:   prev.Kind,
-			OldValue:  prev.Value,
-			HasOld:    hadOld,
-			NewKind:   k,
-			NewValue:  val,
-			Ephemeral: true,
-		})
-		return nil
+		selectQuery = `SELECT kind, value FROM session_vars WHERE key = ?`
+		upsertQuery = `INSERT INTO session_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`
 	}
 
 	var prev VarEntry
@@ -314,15 +456,16 @@ func (s *Store) SetGlobalVar(key, kind, val string, ephemeral bool) error {
 		if s.db == nil {
 			return errors.New("bot store is closed")
 		}
-		if err := s.db.QueryRow(`SELECT kind, value FROM global_vars WHERE key = ?`, clean).Scan(&prev.Kind, &prev.Value); err == nil {
+		if err := s.db.QueryRow(selectQuery, clean).Scan(&prev.Kind, &prev.Value); err == nil {
 			hadOld = true
 		}
-		_, err := s.db.Exec(
-			`INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)
-			 ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`,
-			clean, k, val, now,
-		)
-		return err
+		if _, err := s.db.Exec(upsertQuery, clean, k, val, now); err != nil {
+			return err
+		}
+		if ephemeral {
+			s.touchSessionLastActiveLocked(nowTime)
+		}
+		return nil
 	}()
 	if err == nil {
 		s.notifyChange()
@@ -333,13 +476,13 @@ func (s *Store) SetGlobalVar(key, kind, val string, ephemeral bool) error {
 			HasOld:    hadOld,
 			NewKind:   k,
 			NewValue:  val,
-			Ephemeral: false,
+			Ephemeral: ephemeral,
 		})
 	}
 	return err
 }
 
-// SetGlobalVarIfAbsent seeds a persistent or ephemeral global variable only if it is not already stored.
+// SetGlobalVarIfAbsent seeds a persistent global or session-scoped variable only if it is not already stored.
 func (s *Store) SetGlobalVarIfAbsent(key, kind, val string, ephemeral bool) error {
 	clean := strings.TrimSpace(key)
 	if clean == "" {
@@ -351,24 +494,9 @@ func (s *Store) SetGlobalVarIfAbsent(key, kind, val string, ephemeral bool) erro
 	}
 	now := time.Now().UTC().Unix()
 
+	insertQuery := `INSERT OR IGNORE INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)`
 	if ephemeral {
-		inserted := false
-		s.mu.Lock()
-		if _, exists := s.ephem[clean]; !exists {
-			s.ephem[clean] = VarEntry{Key: clean, Kind: k, Value: val, UpdatedAt: now}
-			inserted = true
-		}
-		s.mu.Unlock()
-		if inserted {
-			s.notifyChange()
-			s.notifyGlobalVarChange(GlobalVarChange{
-				Key:       clean,
-				NewKind:   k,
-				NewValue:  val,
-				Ephemeral: true,
-			})
-		}
-		return nil
+		insertQuery = `INSERT OR IGNORE INTO session_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)`
 	}
 
 	inserted, err := func() (bool, error) {
@@ -377,10 +505,7 @@ func (s *Store) SetGlobalVarIfAbsent(key, kind, val string, ephemeral bool) erro
 		if s.db == nil {
 			return false, errors.New("bot store is closed")
 		}
-		res, err := s.db.Exec(
-			`INSERT OR IGNORE INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)`,
-			clean, k, val, now,
-		)
+		res, err := s.db.Exec(insertQuery, clean, k, val, now)
 		if err != nil {
 			return false, err
 		}
@@ -393,47 +518,151 @@ func (s *Store) SetGlobalVarIfAbsent(key, kind, val string, ephemeral bool) erro
 			Key:       clean,
 			NewKind:   k,
 			NewValue:  val,
-			Ephemeral: false,
+			Ephemeral: ephemeral,
 		})
 	}
 	return err
 }
 
-// ClearEphemeralVars removes all in-memory session/ephemeral variables.
-func (s *Store) ClearEphemeralVars() {
-	s.mu.Lock()
-	had := len(s.ephem) > 0
-	clear(s.ephem)
-	s.mu.Unlock()
-	if had {
+func (s *Store) clearEphemeralVars() (bool, error) {
+	had, err := func() (bool, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return false, errors.New("bot store is closed")
+		}
+		res, err := s.db.Exec(`DELETE FROM session_vars`)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		return n > 0, nil
+	}()
+	if err == nil && had {
 		s.notifyChange()
 	}
+	return had, err
 }
 
-// DeleteGlobalVar removes a persistent or ephemeral global variable.
+// ClearEphemeralVars removes all persisted session-scoped variables.
+func (s *Store) ClearEphemeralVars() {
+	_, _ = s.clearEphemeralVars()
+}
+
+// ClearEphemeralVarsWithError removes all persisted session-scoped variables and returns any SQLite error.
+func (s *Store) ClearEphemeralVarsWithError() error {
+	_, err := s.clearEphemeralVars()
+	return err
+}
+
+// ResetSessionState atomically clears all persisted session variables, seeds defaults, and commits any requested
+// metadata updates inside a single SQLite transaction. Notifications are only delivered after commit succeeds.
+func (s *Store) ResetSessionState(defaults []VarEntry, meta *SessionMetaUpdate) error {
+	now := time.Now().UTC().Unix()
+	var hadDeleted bool
+	var changes []GlobalVarChange
+
+	err := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.db == nil {
+			return errors.New("bot store is closed")
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		res, err := tx.Exec(`DELETE FROM session_vars`)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			hadDeleted = true
+		}
+
+		for _, def := range defaults {
+			clean := strings.TrimSpace(def.Key)
+			if clean == "" {
+				continue
+			}
+			k := normalizeKind(def.Kind)
+			val := def.Value
+			if k == "list" {
+				val = config.FormatBotList(config.ParseBotList(val))
+			}
+			if _, err := tx.Exec(
+				`INSERT OR REPLACE INTO session_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)`,
+				clean, k, val, now,
+			); err != nil {
+				return err
+			}
+			changes = append(changes, GlobalVarChange{
+				Key:       clean,
+				NewKind:   k,
+				NewValue:  val,
+				Ephemeral: true,
+			})
+		}
+
+		if meta != nil {
+			if meta.UpdateSessionID {
+				sidVal := ""
+				if meta.SessionID > 0 {
+					sidVal = strconv.FormatInt(meta.SessionID, 10)
+				}
+				if err := setMetaExec(tx, metaKeySessionID, sidVal); err != nil {
+					return err
+				}
+			}
+			if meta.UpdateSessionStartedAt {
+				if err := setMetaTimeExec(tx, metaKeySessionStartedAt, meta.SessionStartedAt); err != nil {
+					return err
+				}
+			}
+			if meta.UpdateSessionLastActive {
+				if err := setMetaTimeExec(tx, metaKeySessionLastActive, meta.SessionLastActive); err != nil {
+					return err
+				}
+			}
+			if meta.UpdateStreamLastLive {
+				if err := setMetaTimeExec(tx, metaKeyStreamLastLive, meta.StreamLastLive); err != nil {
+					return err
+				}
+			}
+		}
+
+		return tx.Commit()
+	}()
+	if err != nil {
+		return err
+	}
+
+	if hadDeleted || len(changes) > 0 {
+		s.notifyChange()
+	}
+	for _, ch := range changes {
+		s.notifyGlobalVarChange(ch)
+	}
+	return nil
+}
+
+// DeleteGlobalVar removes a persistent global or session-scoped variable.
 func (s *Store) DeleteGlobalVar(key string, ephemeral bool) error {
 	clean := strings.TrimSpace(key)
 	if clean == "" {
 		return nil
 	}
+	nowTime := time.Now().UTC()
+
+	selectQuery := `SELECT kind, value FROM global_vars WHERE key = ?`
+	deleteQuery := `DELETE FROM global_vars WHERE key = ?`
 	if ephemeral {
-		s.mu.Lock()
-		prev, existed := s.ephem[clean]
-		delete(s.ephem, clean)
-		s.mu.Unlock()
-		if existed {
-			s.notifyChange()
-			s.notifyGlobalVarChange(GlobalVarChange{
-				Key:       clean,
-				OldKind:   prev.Kind,
-				OldValue:  prev.Value,
-				HasOld:    true,
-				Deleted:   true,
-				Ephemeral: true,
-			})
-		}
-		return nil
+		selectQuery = `SELECT kind, value FROM session_vars WHERE key = ?`
+		deleteQuery = `DELETE FROM session_vars WHERE key = ?`
 	}
+
 	var prev VarEntry
 	var hadOld bool
 	deleted, err := func() (bool, error) {
@@ -442,15 +671,21 @@ func (s *Store) DeleteGlobalVar(key string, ephemeral bool) error {
 		if s.db == nil {
 			return false, nil
 		}
-		if err := s.db.QueryRow(`SELECT kind, value FROM global_vars WHERE key = ?`, clean).Scan(&prev.Kind, &prev.Value); err == nil {
+		if err := s.db.QueryRow(selectQuery, clean).Scan(&prev.Kind, &prev.Value); err == nil {
 			hadOld = true
 		}
-		res, err := s.db.Exec(`DELETE FROM global_vars WHERE key = ?`, clean)
+		res, err := s.db.Exec(deleteQuery, clean)
 		if err != nil {
 			return false, err
 		}
 		n, _ := res.RowsAffected()
-		return n > 0, nil
+		if n > 0 {
+			if ephemeral {
+				s.touchSessionLastActiveLocked(nowTime)
+			}
+			return true, nil
+		}
+		return false, nil
 	}()
 	if err == nil && deleted {
 		s.notifyChange()
@@ -460,59 +695,51 @@ func (s *Store) DeleteGlobalVar(key string, ephemeral bool) error {
 			OldValue:  prev.Value,
 			HasOld:    hadOld,
 			Deleted:   true,
-			Ephemeral: false,
+			Ephemeral: ephemeral,
 		})
 	}
 	return err
 }
 
-// IncrementGlobalVar atomically adds delta to a persistent or ephemeral global variable and returns the new numeric value.
+// IncrementGlobalVar atomically adds delta to a persistent global or session-scoped variable and returns the new numeric value.
 func (s *Store) IncrementGlobalVar(key string, delta float64, ephemeral bool) (float64, error) {
 	clean := strings.TrimSpace(key)
 	if clean == "" {
 		return 0, errors.New("global variable key cannot be empty")
 	}
-	now := time.Now().UTC().Unix()
+	nowTime := time.Now().UTC()
+	now := nowTime.Unix()
+
+	selectQuery := `SELECT value, kind FROM global_vars WHERE key = ?`
+	upsertQuery := `INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`
+	if ephemeral {
+		selectQuery = `SELECT value, kind FROM session_vars WHERE key = ?`
+		upsertQuery = `INSERT INTO session_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`
+	}
 
 	var change GlobalVarChange
 	val, err := func() (float64, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-
-		if ephemeral {
-			cur, hadOld := s.ephem[clean]
-			v := parseNumOrZero(cur.Value) + delta
-			kind, formatted := formatIncNumber(v, cur.Kind, delta)
-			s.ephem[clean] = VarEntry{Key: clean, Kind: kind, Value: formatted, UpdatedAt: now}
-			change = GlobalVarChange{
-				Key:       clean,
-				OldKind:   cur.Kind,
-				OldValue:  cur.Value,
-				HasOld:    hadOld,
-				NewKind:   kind,
-				NewValue:  formatted,
-				Ephemeral: true,
-			}
-			return v, nil
-		}
 		if s.db == nil {
 			return 0, errors.New("bot store is closed")
 		}
 
 		var rawVal, rawKind string
-		err := s.db.QueryRow(`SELECT value, kind FROM global_vars WHERE key = ?`, clean).Scan(&rawVal, &rawKind)
+		err := s.db.QueryRow(selectQuery, clean).Scan(&rawVal, &rawKind)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, err
 		}
 		hadOld := err == nil
 		v := parseNumOrZero(rawVal) + delta
 		kind, formatted := formatIncNumber(v, rawKind, delta)
-		if _, err := s.db.Exec(
-			`INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, ?, ?, ?)
-			 ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, value=excluded.value, updated_at=excluded.updated_at`,
-			clean, kind, formatted, now,
-		); err != nil {
+		if _, err := s.db.Exec(upsertQuery, clean, kind, formatted, now); err != nil {
 			return 0, err
+		}
+		if ephemeral {
+			s.touchSessionLastActiveLocked(nowTime)
 		}
 		change = GlobalVarChange{
 			Key:       clean,
@@ -521,7 +748,7 @@ func (s *Store) IncrementGlobalVar(key string, delta float64, ephemeral bool) (f
 			HasOld:    hadOld,
 			NewKind:   kind,
 			NewValue:  formatted,
-			Ephemeral: false,
+			Ephemeral: ephemeral,
 		}
 		return v, nil
 	}()
@@ -575,58 +802,45 @@ func mutateListItems(current []string, op, item string, caseInsensitive bool) []
 }
 
 // MutateGlobalListVar atomically applies a list operation (list_add_unique, list_append, list_remove, list_clear)
-// to a persistent or ephemeral global variable under the store mutex.
+// to a persistent global or session-scoped variable under the store mutex.
 func (s *Store) MutateGlobalListVar(key, op, item string, caseInsensitive, ephemeral bool) ([]string, error) {
 	clean := strings.TrimSpace(key)
 	if clean == "" {
 		return nil, errors.New("global variable key cannot be empty")
 	}
-	now := time.Now().UTC().Unix()
+	nowTime := time.Now().UTC()
+	now := nowTime.Unix()
+
+	selectQuery := `SELECT value, kind FROM global_vars WHERE key = ?`
+	upsertQuery := `INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, 'list', ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET kind='list', value=excluded.value, updated_at=excluded.updated_at`
+	if ephemeral {
+		selectQuery = `SELECT value, kind FROM session_vars WHERE key = ?`
+		upsertQuery = `INSERT INTO session_vars(key, kind, value, updated_at) VALUES (?, 'list', ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET kind='list', value=excluded.value, updated_at=excluded.updated_at`
+	}
 
 	var change GlobalVarChange
 	next, err := func() ([]string, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-
-		if ephemeral {
-			cur, hadOld := s.ephem[clean]
-			items := mutateListItems(config.ParseBotList(cur.Value), op, item, caseInsensitive)
-			formatted := config.FormatBotList(items)
-			s.ephem[clean] = VarEntry{
-				Key:       clean,
-				Kind:      "list",
-				Value:     formatted,
-				UpdatedAt: now,
-			}
-			change = GlobalVarChange{
-				Key:       clean,
-				OldKind:   cur.Kind,
-				OldValue:  cur.Value,
-				HasOld:    hadOld,
-				NewKind:   "list",
-				NewValue:  formatted,
-				Ephemeral: true,
-			}
-			return items, nil
-		}
-
 		if s.db == nil {
 			return nil, errors.New("bot store is closed")
 		}
+
 		var rawVal, rawKind string
-		err := s.db.QueryRow(`SELECT value, kind FROM global_vars WHERE key = ?`, clean).Scan(&rawVal, &rawKind)
+		err := s.db.QueryRow(selectQuery, clean).Scan(&rawVal, &rawKind)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
 		hadOld := err == nil
 		items := mutateListItems(config.ParseBotList(rawVal), op, item, caseInsensitive)
 		formatted := config.FormatBotList(items)
-		if _, err := s.db.Exec(
-			`INSERT INTO global_vars(key, kind, value, updated_at) VALUES (?, 'list', ?, ?)
-			 ON CONFLICT(key) DO UPDATE SET kind='list', value=excluded.value, updated_at=excluded.updated_at`,
-			clean, formatted, now,
-		); err != nil {
+		if _, err := s.db.Exec(upsertQuery, clean, formatted, now); err != nil {
 			return nil, err
+		}
+		if ephemeral {
+			s.touchSessionLastActiveLocked(nowTime)
 		}
 		change = GlobalVarChange{
 			Key:       clean,
@@ -635,7 +849,7 @@ func (s *Store) MutateGlobalListVar(key, op, item string, caseInsensitive, ephem
 			HasOld:    hadOld,
 			NewKind:   "list",
 			NewValue:  formatted,
-			Ephemeral: false,
+			Ephemeral: ephemeral,
 		}
 		return items, nil
 	}()
@@ -686,28 +900,19 @@ func (s *Store) MutateUserListVar(platform, userID, key, op, item string, caseIn
 	return next, err
 }
 
-// ListGlobalVars returns all persistent or ephemeral global variables sorted by key.
+// ListGlobalVars returns all persistent global or session-scoped variables sorted by key.
 func (s *Store) ListGlobalVars(ephemeral bool) []VarEntry {
-	if ephemeral {
-		s.mu.RLock()
-		out := make([]VarEntry, 0, len(s.ephem))
-		for _, v := range s.ephem {
-			out = append(out, v)
-		}
-		s.mu.RUnlock()
-		slices.SortFunc(out, func(a, b VarEntry) int {
-			return strings.Compare(a.Key, b.Key)
-		})
-		return out
-	}
-
 	s.mu.RLock()
 	db := s.db
 	s.mu.RUnlock()
 	if db == nil {
 		return nil
 	}
-	rows, err := db.Query(`SELECT key, kind, value, updated_at FROM global_vars ORDER BY key ASC`)
+	query := `SELECT key, kind, value, updated_at FROM global_vars ORDER BY key ASC`
+	if ephemeral {
+		query = `SELECT key, kind, value, updated_at FROM session_vars ORDER BY key ASC`
+	}
+	rows, err := db.Query(query)
 	if err != nil {
 		return nil
 	}

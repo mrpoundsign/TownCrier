@@ -265,26 +265,206 @@ func (e *Engine) syncDeclaredVars(cfg config.BotAutomationConfig) {
 	}
 }
 
+func (e *Engine) declaredSessionDefaults() []VarEntry {
+	cfg := e.currentBotConfig()
+	out := make([]VarEntry, 0, len(cfg.Variables))
+	for _, v := range cfg.Variables {
+		if strings.EqualFold(strings.TrimSpace(v.Scope), "session") {
+			name := strings.TrimSpace(v.Name)
+			if name != "" {
+				out = append(out, VarEntry{
+					Key:   name,
+					Kind:  v.Kind,
+					Value: v.DefaultValue,
+				})
+			}
+		}
+	}
+	return out
+}
+
+func (e *Engine) syncDeclaredSessionVars() {
+	if e.store == nil {
+		return
+	}
+	for _, v := range e.declaredSessionDefaults() {
+		_ = e.store.SetGlobalVarIfAbsent(v.Key, v.Kind, v.Value, true)
+	}
+}
+
+func sessionBindingMismatched(storedID int64, storedStartedAt time.Time, targetID int64, targetStartedAt time.Time) bool {
+	if targetID <= 0 || storedID <= 0 {
+		return false
+	}
+	if storedID != targetID {
+		return true
+	}
+	if !targetStartedAt.IsZero() && !storedStartedAt.IsZero() {
+		return !storedStartedAt.Equal(targetStartedAt.UTC().Truncate(time.Millisecond))
+	}
+	return false
+}
+
 // OnStreamSessionStart resets session-scoped variables to their declared defaults when a fresh stream session begins.
 func (e *Engine) OnStreamSessionStart() {
 	e.ResetSessionVars()
 }
 
-// ResetSessionVars clears all session-scoped variables and re-seeds declared session defaults.
-func (e *Engine) ResetSessionVars() {
+// OnStreamSessionStarted atomically resets session-scoped variables for a fresh stream session and binds them to sessionID/startedAt.
+func (e *Engine) OnStreamSessionStarted(sessionID int64, startedAt time.Time) {
 	if e.store == nil {
 		return
 	}
-	e.store.ClearEphemeralVars()
-	cfg := e.currentBotConfig()
-	for _, v := range cfg.Variables {
-		if strings.EqualFold(strings.TrimSpace(v.Scope), "session") {
-			name := strings.TrimSpace(v.Name)
-			if name != "" {
-				_ = e.store.SetGlobalVar(name, v.Kind, v.DefaultValue, true)
-			}
+	meta := &SessionMetaUpdate{
+		UpdateSessionID:         true,
+		SessionID:               sessionID,
+		UpdateSessionStartedAt:  true,
+		SessionStartedAt:        startedAt,
+		UpdateSessionLastActive: true,
+		SessionLastActive:       time.Time{},
+		UpdateStreamLastLive:    true,
+		StreamLastLive:          e.now(),
+	}
+	if err := e.store.ResetSessionState(e.declaredSessionDefaults(), meta); err != nil && e.bridge.Logf != nil {
+		e.bridge.Logf("[Bot] Failed to reset session variables on stream start: %v", err)
+	}
+}
+
+// OnStreamSessionResumed preserves persisted session-scoped variables when resuming sessionID,
+// resetting atomically only if the stored session variables belonged to a different stream session or event log.
+func (e *Engine) OnStreamSessionResumed(sessionID int64, startedAt time.Time) {
+	if e.store == nil {
+		return
+	}
+	storedSID := e.store.SessionID()
+	storedStartedAt := e.store.SessionStartedAt()
+	if sessionBindingMismatched(storedSID, storedStartedAt, sessionID, startedAt) {
+		meta := &SessionMetaUpdate{
+			UpdateSessionID:         true,
+			SessionID:               sessionID,
+			UpdateSessionStartedAt:  true,
+			SessionStartedAt:        startedAt,
+			UpdateSessionLastActive: true,
+			SessionLastActive:       time.Time{},
+			UpdateStreamLastLive:    true,
+			StreamLastLive:          e.now(),
+		}
+		if err := e.store.ResetSessionState(e.declaredSessionDefaults(), meta); err != nil && e.bridge.Logf != nil {
+			e.bridge.Logf("[Bot] Failed to reset mismatched session variables on stream resume: %v", err)
+		}
+		return
+	}
+	e.syncDeclaredSessionVars()
+	if sessionID > 0 {
+		_ = e.store.SetSessionID(sessionID)
+		if !startedAt.IsZero() {
+			_ = e.store.SetSessionStartedAt(startedAt)
 		}
 	}
+	_ = e.store.SetStreamLastLive(e.now())
+}
+
+// TouchStreamActivity records live stream activity so session resume windows survive relaunches even without event logging.
+func (e *Engine) TouchStreamActivity(at time.Time) {
+	if e == nil || e.store == nil {
+		return
+	}
+	if at.IsZero() {
+		at = e.now()
+	}
+	_ = e.store.SetStreamLastLive(at)
+}
+
+// ReconcileSessionVars aligns persisted session-scoped variables with the current stream session
+// or resume window at startup before going live.
+func (e *Engine) ReconcileSessionVars(hasEventLog bool, latestSessionID int64, latestStartedAt, latestLastActive time.Time, resumeWindow time.Duration) {
+	if e == nil || e.store == nil {
+		return
+	}
+	if resumeWindow <= 0 {
+		resumeWindow = 60 * time.Minute
+	}
+	now := e.now()
+	storedSID := e.store.SessionID()
+	storedStartedAt := e.store.SessionStartedAt()
+	varLastActive := e.store.SessionLastActive()
+	streamLastLive := e.store.StreamLastLive()
+
+	if hasEventLog {
+		if latestSessionID > 0 && !latestLastActive.IsZero() && now.Sub(latestLastActive) <= resumeWindow {
+			if sessionBindingMismatched(storedSID, storedStartedAt, latestSessionID, latestStartedAt) {
+				meta := &SessionMetaUpdate{
+					UpdateSessionID:         true,
+					SessionID:               latestSessionID,
+					UpdateSessionStartedAt:  true,
+					SessionStartedAt:        latestStartedAt,
+					UpdateSessionLastActive: true,
+					SessionLastActive:       time.Time{},
+					UpdateStreamLastLive:    true,
+					StreamLastLive:          latestLastActive,
+				}
+				if err := e.store.ResetSessionState(e.declaredSessionDefaults(), meta); err != nil && e.bridge.Logf != nil {
+					e.bridge.Logf("[Bot] Failed to reset mismatched session variables at startup: %v", err)
+				}
+			}
+			return
+		}
+		expiredBound := storedSID > 0
+		expiredStream := !streamLastLive.IsZero() && now.Sub(streamLastLive) > resumeWindow
+		expiredVars := !varLastActive.IsZero() && now.Sub(varLastActive) > resumeWindow
+		if expiredBound || expiredStream || expiredVars {
+			meta := &SessionMetaUpdate{
+				UpdateSessionID:         true,
+				SessionID:               0,
+				UpdateSessionStartedAt:  true,
+				SessionStartedAt:        time.Time{},
+				UpdateSessionLastActive: true,
+				SessionLastActive:       time.Time{},
+				UpdateStreamLastLive:    true,
+				StreamLastLive:          time.Time{},
+			}
+			if err := e.store.ResetSessionState(e.declaredSessionDefaults(), meta); err != nil && e.bridge.Logf != nil {
+				e.bridge.Logf("[Bot] Failed to clear expired session variables at startup: %v", err)
+			}
+		}
+		return
+	}
+
+	lastActive := streamLastLive
+	if varLastActive.After(lastActive) {
+		lastActive = varLastActive
+	}
+	if !lastActive.IsZero() && now.Sub(lastActive) > resumeWindow {
+		meta := &SessionMetaUpdate{
+			UpdateSessionID:         true,
+			SessionID:               0,
+			UpdateSessionStartedAt:  true,
+			SessionStartedAt:        time.Time{},
+			UpdateSessionLastActive: true,
+			SessionLastActive:       time.Time{},
+			UpdateStreamLastLive:    true,
+			StreamLastLive:          time.Time{},
+		}
+		if err := e.store.ResetSessionState(e.declaredSessionDefaults(), meta); err != nil && e.bridge.Logf != nil {
+			e.bridge.Logf("[Bot] Failed to clear expired fallback session variables at startup: %v", err)
+		}
+	}
+}
+
+// ResetSessionVars clears all session-scoped variables and re-seeds declared session defaults.
+func (e *Engine) ResetSessionVars() {
+	if err := e.ResetSessionVarsWithError(); err != nil && e.bridge.Logf != nil {
+		e.bridge.Logf("[Bot] Failed to reset session variables: %v", err)
+	}
+}
+
+// ResetSessionVarsWithError atomically clears all session-scoped variables, re-seeds declared session defaults,
+// and returns any underlying store error.
+func (e *Engine) ResetSessionVarsWithError() error {
+	if e == nil || e.store == nil {
+		return errors.New("bot variable store unavailable")
+	}
+	return e.store.ResetSessionState(e.declaredSessionDefaults(), nil)
 }
 
 // ResetDeclaredVar resets a declared global or session variable in the store to its configured default value.

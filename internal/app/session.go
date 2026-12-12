@@ -113,11 +113,12 @@ type Session struct {
 	extraPlayers       map[string]*managedAudioOutput
 	extraPlayerFactory func(deviceID string) (audio.Player, error)
 
-	streamMu        sync.Mutex
-	livePlatforms   map[string]string
-	activeSessionID int64
-	liveRunID       int64
-	startedAt       time.Time
+	streamMu               sync.Mutex
+	livePlatforms          map[string]string
+	activeSessionID        int64
+	liveRunID              int64
+	lastBotStreamTouchUnix atomic.Int64
+	startedAt              time.Time
 	configStore     config.Store
 	configUpdateMu  sync.Mutex
 
@@ -435,9 +436,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 		pluginBaseDir = filepath.Join(baseDir, "plugins")
 		pluginKVPath = filepath.Join(pluginBaseDir, "plugins_kv.db")
 		botDataDir = filepath.Join(baseDir, "bot-data")
-		if !testing.Testing() {
-			botDBPath = filepath.Join(baseDir, "bot_state.db")
-		}
+		botDBPath = filepath.Join(baseDir, "bot_state.db")
 	}
 	s.botDataDir = botDataDir
 
@@ -771,6 +770,7 @@ func (s *Session) Start() error {
 		_ = s.pluginMgr.Start()
 	}
 	if s.botEngine != nil {
+		s.reconcileBotSessionVars()
 		s.botEngine.Start()
 	}
 	s.syncStreamerBotCompat(cfg)
@@ -1817,16 +1817,21 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 		})
 	}
 
-	if mgr != nil {
-		var startedSID int64
+	var startedNew bool
+	var activeSID int64
+	var activeStartedAt time.Time
+	if mgr != nil && mgr.IsEnabled() {
 		s.streamMu.Lock()
 		if len(s.livePlatforms) > 0 && s.activeSessionID == 0 {
 			now := time.Now().UTC()
 			for p, ch := range s.livePlatforms {
 				if s.activeSessionID == 0 {
-					if sess, err := mgr.StartSession(context.Background(), now, p, ch); err == nil && sess != nil && sess.ID > 0 {
-						s.activeSessionID = sess.ID
-						startedSID = sess.ID
+					sid, startedAt, isNew := s.resumeOrStartEventLogSessionLocked(mgr, now, p, ch)
+					if sid > 0 {
+						s.activeSessionID = sid
+						activeSID = sid
+						activeStartedAt = startedAt
+						startedNew = isNew
 					}
 				} else {
 					_ = mgr.AddSessionPlatform(context.Background(), s.activeSessionID, p, ch)
@@ -1834,15 +1839,103 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 			}
 		}
 		s.streamMu.Unlock()
-		if startedSID > 0 {
-			if s.router != nil {
-				s.router.ResetChatterVoices()
-			}
-			if s.wsServer != nil && s.wsServer.IsRunning() {
-				s.wsServer.BroadcastOverlayChatReload(startedSID)
-			}
-		}
 	}
+	switch {
+	case startedNew && activeSID > 0:
+		if s.router != nil {
+			s.router.ResetChatterVoices()
+		}
+		if s.botEngine != nil {
+			s.botEngine.OnStreamSessionStarted(activeSID, activeStartedAt)
+			s.lastBotStreamTouchUnix.Store(time.Now().UTC().Unix())
+		}
+		if s.wsServer != nil && s.wsServer.IsRunning() {
+			s.wsServer.BroadcastOverlayChatReload(activeSID)
+		}
+	case activeSID > 0:
+		if s.botEngine != nil {
+			s.botEngine.OnStreamSessionResumed(activeSID, activeStartedAt)
+			s.lastBotStreamTouchUnix.Store(time.Now().UTC().Unix())
+		}
+		if s.wsServer != nil && s.wsServer.IsRunning() {
+			s.wsServer.BroadcastOverlayChatReload(activeSID)
+		}
+	default:
+		s.reconcileBotSessionVars()
+	}
+}
+
+func (s *Session) sessionResumeWindow() time.Duration {
+	resumeMinutes := 60
+	if cfg := s.ConfigSnapshot(); cfg != nil && cfg.Logging.SessionResumeWindowMinutes > 0 {
+		resumeMinutes = cfg.Logging.SessionResumeWindowMinutes
+	}
+	return time.Duration(resumeMinutes) * time.Minute
+}
+
+func (s *Session) touchBotStreamActivityThrottled() {
+	if s.botEngine == nil || !s.IsStreamLive() {
+		return
+	}
+	now := time.Now().UTC()
+	nowUnix := now.Unix()
+	prev := s.lastBotStreamTouchUnix.Load()
+	if nowUnix-prev >= 60 && s.lastBotStreamTouchUnix.CompareAndSwap(prev, nowUnix) {
+		s.botEngine.TouchStreamActivity(now)
+	}
+}
+
+func (s *Session) reconcileBotSessionVars() {
+	if s.botEngine == nil || s.IsStreamLive() {
+		return
+	}
+	elog := s.EventLogger()
+	resumeWindow := s.sessionResumeWindow()
+	if elog != nil && elog.IsEnabled() {
+		latestSess, lastActive, err := elog.LatestSessionLastActive(context.Background())
+		if err != nil {
+			s.botEngine.ReconcileSessionVars(false, 0, time.Time{}, time.Time{}, resumeWindow)
+			return
+		}
+		var latestID int64
+		var latestStartedAt time.Time
+		if latestSess != nil {
+			latestID = latestSess.ID
+			latestStartedAt = latestSess.StartedAt
+		}
+		s.botEngine.ReconcileSessionVars(true, latestID, latestStartedAt, lastActive, resumeWindow)
+		return
+	}
+	s.botEngine.ReconcileSessionVars(false, 0, time.Time{}, time.Time{}, resumeWindow)
+}
+
+func (s *Session) resumeOrStartEventLogSessionLocked(elog *eventlog.Manager, now time.Time, platform, channel string) (sessionID int64, startedAt time.Time, startedNew bool) {
+	if elog == nil {
+		return 0, time.Time{}, false
+	}
+	resumeWindow := s.sessionResumeWindow()
+	latestSess, lastActive, err := elog.LatestSessionLastActive(context.Background())
+	if err == nil && latestSess != nil && !lastActive.IsZero() && now.Sub(lastActive) <= resumeWindow {
+		if resErr := elog.ResumeSession(context.Background(), latestSess.ID, platform, channel); resErr == nil {
+			log.Printf("[Session] Resumed stream session #%d (%s:%s, last message was %v ago)", latestSess.ID, platform, channel, now.Sub(lastActive).Round(time.Second))
+			return latestSess.ID, latestSess.StartedAt, false
+		}
+	} else if latestSess != nil && latestSess.EndedAt.IsZero() {
+		// Cleanly close dangling unclosed session from a previous crash older than resumeWindow
+		_ = elog.EndSession(context.Background(), latestSess.ID, lastActive)
+		log.Printf("[Session] Closed unclosed stream session #%d from previous crash", latestSess.ID)
+	}
+
+	sess, err := elog.StartSession(context.Background(), now, platform, channel)
+	if err == nil && sess != nil && sess.ID > 0 {
+		log.Printf("[Session] Started stream session #%d (%s:%s)", sess.ID, platform, channel)
+		started := sess.StartedAt
+		if started.IsZero() {
+			started = now
+		}
+		return sess.ID, started, true
+	}
+	return 0, time.Time{}, false
 }
 
 // EventLogger returns the active structured event log manager, if any.
@@ -1895,8 +1988,11 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 	}
 
 	elog := s.EventLogger()
+	elogActive := elog != nil && elog.IsEnabled()
 
 	var prevSessionID, newSessionID, endedSessionID int64
+	var sessionStartedAt time.Time
+	var resumedStreamSession, wentOffline, touchQuietLive bool
 	startedNewStreamSession := func() bool {
 		s.streamMu.Lock()
 		defer s.streamMu.Unlock()
@@ -1916,49 +2012,36 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 			if s.liveRunID == 0 {
 				s.liveRunID = time.Now().UTC().UnixNano()
 			}
-			if alreadyLive && prevChan == channel && s.activeSessionID > 0 {
+			if alreadyLive && prevChan == channel && (s.activeSessionID > 0 || !elogActive) {
+				touchQuietLive = true
 				return false
 			}
-			if elog == nil {
-				return wasOffline
-			}
 			now := time.Now().UTC()
+			if !elogActive {
+				if !wasOffline {
+					return false
+				}
+				if s.botEngine != nil && s.botEngine.Store() != nil {
+					lastLive := s.botEngine.Store().StreamLastLive()
+					if !lastLive.IsZero() && now.Sub(lastLive) <= s.sessionResumeWindow() {
+						resumedStreamSession = true
+						return false
+					}
+				}
+				return true
+			}
 			if s.activeSessionID == 0 {
-				resumeMinutes := 60
-				cfg := s.Config()
-				if cfg != nil && cfg.Logging.SessionResumeWindowMinutes > 0 {
-					resumeMinutes = cfg.Logging.SessionResumeWindowMinutes
-				}
-				resumeWindow := time.Duration(resumeMinutes) * time.Minute
-
-				var resumedID int64
-				latestSess, lastActive, err := elog.LatestSessionLastActive(context.Background())
-				if err == nil && latestSess != nil && !lastActive.IsZero() && time.Since(lastActive) <= resumeWindow {
-					if resErr := elog.ResumeSession(context.Background(), latestSess.ID, platform, channel); resErr == nil {
-						resumedID = latestSess.ID
-						s.activeSessionID = resumedID
-						log.Printf("[Session] Resumed stream session #%d (%s:%s, last message was %v ago)", latestSess.ID, platform, channel, time.Since(lastActive).Round(time.Second))
-					}
-				} else if latestSess != nil && latestSess.EndedAt.IsZero() {
-					// Cleanly close dangling unclosed session from a previous crash older than resumeWindow
-					_ = elog.EndSession(context.Background(), latestSess.ID, lastActive)
-					log.Printf("[Session] Closed unclosed stream session #%d from previous crash", latestSess.ID)
-				}
-
-				startedNew := false
-				if resumedID == 0 {
-					sess, err := elog.StartSession(context.Background(), now, platform, channel)
-					if err == nil && sess != nil && sess.ID > 0 {
-						s.activeSessionID = sess.ID
-						startedNew = true
-						log.Printf("[Session] Started stream session #%d (%s:%s)", sess.ID, platform, channel)
-					}
-				}
+				sid, startedAt, startedNew := s.resumeOrStartEventLogSessionLocked(elog, now, platform, channel)
+				s.activeSessionID = sid
+				sessionStartedAt = startedAt
 
 				for otherPlat, otherChan := range s.livePlatforms {
 					if otherPlat != platform && s.activeSessionID > 0 {
 						_ = elog.AddSessionPlatform(context.Background(), s.activeSessionID, otherPlat, otherChan)
 					}
+				}
+				if sid > 0 && !startedNew {
+					resumedStreamSession = true
 				}
 				return startedNew
 			}
@@ -1972,6 +2055,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 		delete(s.livePlatforms, platform)
 		if len(s.livePlatforms) == 0 {
 			s.liveRunID = 0
+			wentOffline = true
 			if s.activeSessionID > 0 {
 				sid := s.activeSessionID
 				s.activeSessionID = 0
@@ -1984,6 +2068,16 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 		}
 		return false
 	}()
+
+	if touchQuietLive {
+		s.touchBotStreamActivityThrottled()
+	}
+
+	if wentOffline && s.botEngine != nil {
+		now := time.Now().UTC()
+		s.botEngine.TouchStreamActivity(now)
+		s.lastBotStreamTouchUnix.Store(now.Unix())
+	}
 
 	if endedSessionID > 0 && s.pluginMgr != nil {
 		s.pluginMgr.DispatchStreamEventWithState(&chat.Event{
@@ -1998,8 +2092,12 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 			s.router.ResetChatterVoices()
 		}
 		if s.botEngine != nil {
-			s.botEngine.OnStreamSessionStart()
+			s.botEngine.OnStreamSessionStarted(newSessionID, sessionStartedAt)
+			s.lastBotStreamTouchUnix.Store(time.Now().UTC().Unix())
 		}
+	} else if resumedStreamSession && s.botEngine != nil {
+		s.botEngine.OnStreamSessionResumed(newSessionID, sessionStartedAt)
+		s.lastBotStreamTouchUnix.Store(time.Now().UTC().Unix())
 	}
 	if (startedNewStreamSession || (newSessionID > 0 && newSessionID != prevSessionID)) && s.wsServer != nil && s.wsServer.IsRunning() {
 		s.wsServer.BroadcastOverlayChatReload(newSessionID)
@@ -2013,10 +2111,17 @@ func (s *Session) endActiveStreamSession() {
 	elog := s.EventLogger()
 	s.streamMu.Lock()
 	sid := s.activeSessionID
+	wasLive := len(s.livePlatforms) > 0 || sid > 0
 	s.activeSessionID = 0
 	s.liveRunID = 0
 	clear(s.livePlatforms)
 	s.streamMu.Unlock()
+
+	if wasLive && s.botEngine != nil {
+		now := time.Now().UTC()
+		s.botEngine.TouchStreamActivity(now)
+		s.lastBotStreamTouchUnix.Store(now.Unix())
+	}
 
 	if sid > 0 && elog != nil {
 		_ = elog.EndSession(context.Background(), sid, time.Now().UTC())
@@ -2497,6 +2602,7 @@ func (s *Session) startIdleMonitor() {
 				return
 			case <-ticker.C:
 				s.EvaluateIdleState()
+				s.touchBotStreamActivityThrottled()
 			}
 		}
 	}()
@@ -3014,6 +3120,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	ignoredOrBot := s.shouldIgnoreForBotsOrViewers(event, cfg)
 	rawText, rawEmotes := formatEventLogRawTextAndEmotes(event)
 	consumedByBot := false
+	s.touchBotStreamActivityThrottled()
 	if s.botEngine != nil {
 		evCopy := *event
 		evCopy.IsBotSignal = ignoredOrBot
