@@ -3692,6 +3692,14 @@ func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
 		t.Fatal("expected coalesceSTTBtn re-enabled when logging is enabled")
 	}
 
+	// Second open LogsView subscribed to the same EventLogger must refresh via LiveUpdateReset.
+	lv2 := NewLogsView(w, sess)
+	defer lv2.Close()
+	if lv2.Build() == nil {
+		t.Fatal("expected non-nil second LogsView.Build()")
+	}
+	lv2.showSTTCheck.SetChecked(true)
+
 	lv.showSTTCheck.SetChecked(true)
 	// Avoid modal dialog blocking in headless unit test by testing applyHistoricalSTTCoalesce directly with window=nil
 	lv.window = nil
@@ -3706,14 +3714,15 @@ func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
 	if res.Entries[0].RawText != "Testing one two three four." {
 		t.Fatalf("unexpected coalesced RawText: %q", res.Entries[0].RawText)
 	}
-	if backups, err := logMgr.ListBackupInfos(); err != nil || len(backups) != 1 {
+	backups, err := logMgr.ListBackupInfos()
+	if err != nil || len(backups) != 1 {
 		t.Fatalf("expected 1 automatic backup file created, got %+v (err=%v)", backups, err)
 	}
 	if !strings.Contains(statusMsg, "Coalesced") || !strings.Contains(statusMsg, "Backup saved:") {
 		t.Fatalf("unexpected status message: %q", statusMsg)
 	}
-	if !sess.Config().Logging.STTLogsCompacted {
-		t.Fatal("expected Logging.STTLogsCompacted=true after compaction")
+	if !logMgr.IsSTTCompacted(ctx) {
+		t.Fatal("expected DB-backed IsSTTCompacted=true after compaction")
 	}
 	if lv.coalesceSTTRow.Visible() {
 		t.Fatal("expected coalesceSTTRow to hide once historical compaction ran")
@@ -3722,13 +3731,95 @@ func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
 		t.Fatal("expected coalesceSTTRow to stay hidden when rebuilding Storage & Database Maintenance")
 	}
 
-	// Clean DB (no fragmented rows) with STTLogsCompacted=false also keeps coalesceSTTRow hidden
-	if err := sess.UpdateConfig(func(c *config.Config) {
-		c.Logging.STTLogsCompacted = false
-	}); err != nil {
-		t.Fatalf("UpdateConfig: %v", err)
+	lv2.mu.Lock()
+	lv2Count := lv2.totalCount
+	lv2Entries := slices.Clone(lv2.entries)
+	lv2.mu.Unlock()
+	if lv2Count != 1 || len(lv2Entries) != 1 || lv2Entries[0].RawText != "Testing one two three four." {
+		t.Fatalf("expected second LogsView to refresh via LiveUpdateReset, got count=%d entries=%+v", lv2Count, lv2Entries)
 	}
-	if card := lv.BuildStorageMaintenanceCard(); card == nil || lv.coalesceSTTRow.Visible() {
-		t.Fatal("expected coalesceSTTRow hidden when DB has no fragmented historical STT rows")
+
+	// Restoring the pre-compaction backup clears IsSTTCompacted and restores coalesceSTTRow visibility.
+	if err := logMgr.RestoreBackup(backups[0].Path); err != nil {
+		t.Fatalf("RestoreBackup: %v", err)
+	}
+	if logMgr.IsSTTCompacted(ctx) {
+		t.Fatal("expected IsSTTCompacted=false after restoring pre-compaction backup")
+	}
+	if !lv.coalesceSTTRow.Visible() {
+		t.Fatal("expected coalesceSTTRow visible again after restoring fragmented backup")
+	}
+}
+
+func TestLogsViewInactiveTabTextQueryRefreshesOnLiveUpdate(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+	w := testApp.NewWindow("logs-inactive-query")
+	defer w.Close()
+
+	ctx := context.Background()
+	sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+	defer func() { _ = logMgr.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = true
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	sess.SetEventLogger(logMgr)
+	defer func() { _ = sess.Close() }()
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	if lv.Build() == nil {
+		t.Fatal("expected non-nil LogsView.Build()")
+	}
+	lv.SetTabActive(true)
+	lv.showSTTCheck.SetChecked(true)
+	lv.textSearchEntry.SetText("second")
+	lv.RefreshQuery()
+
+	now := time.Now().UTC()
+	if err := logMgr.Append(ctx, &eventlog.Entry{
+		ID:         "stt-inactive-1",
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		Platform:   "stt",
+		Kind:       "stt",
+		RawText:    "first",
+		SourceLang: "en",
+		Outcome:    eventlog.OutcomeSTT,
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	// Tab goes inactive; LiveUpdateUpdate adds matching keyword "second"
+	lv.SetTabActive(false)
+	if err := logMgr.UpdateContent(ctx, "stt-inactive-1", eventlog.ContentUpdate{
+		RawText:    "first second",
+		SourceLang: "en",
+		UpdatedAt:  now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("UpdateContent: %v", err)
+	}
+
+	lv.mu.Lock()
+	emptyWhileInactive := len(lv.entries) == 0 && lv.queryDirty
+	lv.mu.Unlock()
+	if !emptyWhileInactive {
+		t.Fatalf("expected queryDirty=true and empty filtered list while tab is inactive")
+	}
+
+	// Reactivating tab must re-query and show the updated matching entry
+	lv.SetTabActive(true)
+	lv.mu.Lock()
+	gotCount := lv.totalCount
+	gotEntries := slices.Clone(lv.entries)
+	lv.mu.Unlock()
+	if gotCount != 1 || len(gotEntries) != 1 || gotEntries[0].RawText != "first second" {
+		t.Fatalf("expected reactivated tab to re-query and show 'first second', got count=%d entries=%+v", gotCount, gotEntries)
 	}
 }

@@ -498,6 +498,8 @@
     const plat = (entry.platform || 'chat').toLowerCase();
     const groupKey = opts.groupMessages ? chatGroupKey(entry) : '';
     const scheduleFade = typeof opts.scheduleFade === 'function' ? opts.scheduleFade : null;
+    const cancelFade = typeof opts.cancelFade === 'function' ? opts.cancelFade : null;
+    const fullFadeMs = typeof opts.fullFadeMs === 'number' && opts.fullFadeMs > 0 ? opts.fullFadeMs : remMs;
 
     if (!groupKey) {
       const div = document.createElement('div');
@@ -510,12 +512,33 @@
       }
       buildChatBody(entry, parsedAction, plat, div);
       if (remMs > 0 && scheduleFade) {
-        scheduleFade(function() {
-          div.classList.add('fading');
-          scheduleFade(function() {
-            if (div.parentNode) div.parentNode.removeChild(div);
-          }, 350);
-        }, remMs);
+        let fadeOutId = null;
+        let removeId = null;
+        const armRowFade = function(delayMs) {
+          if (fadeOutId !== null && cancelFade) {
+            cancelFade(fadeOutId);
+            fadeOutId = null;
+          }
+          if (removeId !== null && cancelFade) {
+            cancelFade(removeId);
+            removeId = null;
+          }
+          div.classList.remove('fading');
+          fadeOutId = scheduleFade(function() {
+            fadeOutId = null;
+            div.classList.add('fading');
+            removeId = scheduleFade(function() {
+              removeId = null;
+              if (div.parentNode) div.parentNode.removeChild(div);
+            }, 350);
+          }, delayMs);
+        };
+        div._tcRescheduleFade = function() {
+          if (div.parentNode) {
+            armRowFade(fullFadeMs > 0 ? fullFadeMs : remMs);
+          }
+        };
+        armRowFade(remMs);
       }
       if (scrollDirection === 'down') {
         feed.insertBefore(div, feed.firstChild);
@@ -616,6 +639,9 @@
     };
     const parsedAction = parseActionMessage(syntheticEntry);
     buildChatBody(syntheticEntry, parsedAction, plat, row);
+    if (typeof row._tcRescheduleFade === 'function') {
+      row._tcRescheduleFade();
+    }
     return true;
   }
 

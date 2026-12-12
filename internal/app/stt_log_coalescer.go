@@ -333,6 +333,13 @@ func (c *sttLogCoalescer) Seal(enqueueRefine bool) {
 	}
 }
 
+func (c *sttLogCoalescer) SealAndRun(fn func() (eventlog.STTCompactResult, error)) (eventlog.STTCompactResult, error) {
+	c.dbMu.Lock()
+	defer c.dbMu.Unlock()
+	c.Seal(false)
+	return fn()
+}
+
 type sttLogRecordParams struct {
 	elog           *eventlog.Manager
 	eventID        string
@@ -518,13 +525,26 @@ func (c *sttLogCoalescer) Record(p sttLogRecordParams) {
 		c.enqueueRefine(sealJob)
 	}
 
+	var appendErr error
 	c.dbMu.Lock()
 	if isUpdate {
 		_ = p.elog.UpdateContent(context.Background(), targetID, contentUpd)
 	} else if appendEntry != nil {
-		_ = p.elog.Append(context.Background(), appendEntry)
+		appendErr = p.elog.Append(context.Background(), appendEntry)
 	}
 	c.dbMu.Unlock()
+
+	if appendErr != nil && appendEntry != nil {
+		c.mu.Lock()
+		if c.active != nil && c.active.entryID == appendEntry.ID && c.active.generation == 1 {
+			if c.active.settleTimer != nil {
+				c.active.settleTimer.Stop()
+				c.active.settleTimer = nil
+			}
+			c.active = nil
+		}
+		c.mu.Unlock()
+	}
 
 	if isUpdate {
 		c.mu.Lock()

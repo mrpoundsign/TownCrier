@@ -1024,11 +1024,22 @@ func (s *Session) nowSTT() time.Time {
 	return time.Now()
 }
 
+func (s *Session) hasPendingSTTUtterances() bool {
+	s.sttMu.Lock()
+	uttCh := s.sttUttCh
+	s.sttMu.Unlock()
+	return len(uttCh) > 0
+}
+
+func (s *Session) isSTTSpeechBusy() bool {
+	return s.sttSpeaking.Load() || s.sttTranscribing.Load() || s.hasPendingSTTUtterances()
+}
+
 func (s *Session) ensureSTTLogCoalescer() *sttLogCoalescer {
 	s.sttMu.Lock()
 	c := s.sttLogCoalescer
 	if c == nil {
-		c = newSTTLogCoalescer(s.sttSpeaking.Load, s.enqueueSTTRefineJob)
+		c = newSTTLogCoalescer(s.isSTTSpeechBusy, s.enqueueSTTRefineJob)
 		s.sttLogCoalescer = c
 	}
 	s.sttMu.Unlock()
@@ -1373,7 +1384,7 @@ func (s *Session) voiceSubtitleWorker(uttCh <-chan sttUtterance, refineCh <-chan
 			handleFinal(utt)
 			continue
 		case job := <-refineCh:
-			s.processSTTRefineJob(job)
+			s.processSTTRefineJob(job, uttCh, stopCh)
 			continue
 		default:
 		}
@@ -1385,7 +1396,7 @@ func (s *Session) voiceSubtitleWorker(uttCh <-chan sttUtterance, refineCh <-chan
 		case utt := <-uttCh:
 			handleFinal(utt)
 		case job := <-refineCh:
-			s.processSTTRefineJob(job)
+			s.processSTTRefineJob(job, uttCh, stopCh)
 		case samples := <-partialCh:
 			if len(samples) == 0 || s.IsPanicked() || s.IsVoiceSubtitlesPaused() {
 				continue
@@ -1624,11 +1635,11 @@ func (s *Session) processUtteranceSamplesAt(samples []float32, uttID string, cap
 	if s.botEngine != nil && cfg.EffectiveVoiceCommandsEnabled() {
 		eval = s.botEngine.OnVoiceTranscript(tr.Text)
 		if hasCustomClock {
-			eval.Timestamp = capturedAt
+			eval.Timestamp = s.nowSTT()
 		}
 	} else {
 		eval = bot.VoiceTranscriptEvent{
-			Timestamp:  capturedAt,
+			Timestamp:  s.nowSTT(),
 			RawText:    strings.TrimSpace(tr.Text),
 			Normalized: bot.NormalizeVoiceText(tr.Text),
 			Note:       "Voice commands off — transcript only",
@@ -1773,8 +1784,12 @@ func (s *Session) recordSTTEventLog(
 	})
 }
 
-func (s *Session) processSTTRefineJob(job sttRefineJob) {
+func (s *Session) processSTTRefineJob(job sttRefineJob, uttCh <-chan sttUtterance, stopCh <-chan struct{}) {
 	if len(job.samples) == 0 || job.entryID == "" || s.IsPanicked() || s.closed.Load() {
+		return
+	}
+	if len(uttCh) > 0 {
+		s.enqueueSTTRefineJob(job)
 		return
 	}
 	cfg := s.Config()
@@ -1821,29 +1836,62 @@ func (s *Session) processSTTRefineJob(job sttRefineJob) {
 		sourceLang = job.fallbackLang
 	}
 
-	translatedText := job.fallbackTranslatedText
-	if job.hasTranslation {
-		lines, trErr := s.translateSTTSubLines(context.Background(), cfg, refinedText, sourceLang)
+	decodeMs := job.totalDecodeMs
+	if tr.Latency > 0 {
+		decodeMs = tr.Latency.Milliseconds()
+	}
+	detail := formatSTTOutcomeDetail(sourceLang, decodeMs, nil, job.fragmentCount, true)
+	updatedAt := s.nowSTT().UTC()
+
+	commitRefine := func(translatedText string) {
+		if s.IsPanicked() || s.closed.Load() {
+			return
+		}
+		latestCfg := s.Config()
+		if latestCfg == nil || !latestCfg.Logging.Enabled || !latestCfg.Logging.EffectiveLogSTT() {
+			return
+		}
+		c := s.ensureSTTLogCoalescer()
+		c.dbMu.Lock()
+		_ = elog.UpdateContent(context.Background(), job.entryID, eventlog.ContentUpdate{
+			RawText:        refinedText,
+			TranslatedText: translatedText,
+			SourceLang:     sourceLang,
+			OutcomeDetail:  detail,
+			UpdatedAt:      updatedAt,
+		})
+		c.dbMu.Unlock()
+	}
+
+	if !job.hasTranslation {
+		commitRefine(job.fallbackTranslatedText)
+		return
+	}
+
+	// Offload potentially slow network/LLM re-translation so voiceSubtitleWorker immediately stays responsive to live speech.
+	cfgSnap := cfg.Clone()
+	s.sttWg.Go(func() {
+		trCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if stopCh != nil {
+			go func() {
+				select {
+				case <-stopCh:
+					cancel()
+				case <-trCtx.Done():
+				}
+			}()
+		}
+
+		translatedText := job.fallbackTranslatedText
+		lines, trErr := s.translateSTTSubLines(trCtx, cfgSnap, refinedText, sourceLang)
 		if len(lines) > 0 {
 			transLines := extractSTTTransLines(ws.SubtitleEvent{Lines: lines}, refinedText)
 			if len(transLines) > 0 || trErr == nil {
 				translatedText = formatSTTTransLines(transLines)
 			}
 		}
-	}
-
-	decodeMs := job.totalDecodeMs
-	if tr.Latency > 0 {
-		decodeMs = tr.Latency.Milliseconds()
-	}
-	detail := formatSTTOutcomeDetail(sourceLang, decodeMs, nil, job.fragmentCount, true)
-
-	_ = elog.UpdateContent(context.Background(), job.entryID, eventlog.ContentUpdate{
-		RawText:        refinedText,
-		TranslatedText: translatedText,
-		SourceLang:     sourceLang,
-		OutcomeDetail:  detail,
-		UpdatedAt:      s.nowSTT().UTC(),
+		commitRefine(translatedText)
 	})
 }
 
@@ -1854,14 +1902,34 @@ func (s *Session) CompactHistoricalSTTLogs(ctx context.Context, dryRun bool) (ev
 	if elog == nil {
 		return eventlog.STTCompactResult{}, errors.New("event log unavailable")
 	}
-	if !dryRun {
-		s.sealSTTLogCoalescer(false)
+	if dryRun {
+		return elog.CompactHistoricalSTT(ctx, true)
 	}
-	res, err := elog.CompactHistoricalSTT(ctx, dryRun)
-	if err == nil && !dryRun && res.RowsRemoved > 0 && s.wsServer != nil {
+	res, err := s.ensureSTTLogCoalescer().SealAndRun(func() (eventlog.STTCompactResult, error) {
+		return elog.CompactHistoricalSTT(ctx, false)
+	})
+	if err == nil && res.RowsRemoved > 0 && s.wsServer != nil {
 		s.wsServer.BroadcastOverlayReload()
 	}
 	return res, err
+}
+
+// IsSTTLogsCompacted reports whether historical STT compaction has completed on the active event log database.
+func (s *Session) IsSTTLogsCompacted(ctx context.Context) bool {
+	elog := s.EventLogger()
+	if elog == nil {
+		return false
+	}
+	return elog.IsSTTCompacted(ctx)
+}
+
+// MarkSTTLogsCompacted records in the active event log database that historical STT compaction has completed.
+func (s *Session) MarkSTTLogsCompacted(ctx context.Context) error {
+	elog := s.EventLogger()
+	if elog == nil {
+		return errors.New("event log unavailable")
+	}
+	return elog.MarkSTTCompacted(ctx)
 }
 
 func (s *Session) translateSTTSubLines(ctx context.Context, cfg *config.Config, text string, detectedLang string) ([]ws.SubtitleLine, error) {

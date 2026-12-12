@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 	"unicode/utf8"
 
@@ -146,6 +147,8 @@ type LogsView struct {
 	renderWG            sync.WaitGroup
 	tabActive           bool
 	renderDirty         bool
+	queryDirty          bool
+	coalescingSTT       bool
 	renderCount         uint64
 	queryCancel         context.CancelFunc
 	loadMoreCancel      context.CancelFunc
@@ -361,18 +364,26 @@ func (v *LogsView) SetTabActive(active bool) {
 	wasActive := v.tabActive
 	v.tabActive = active
 	dirty := v.renderDirty
+	queryDirty := v.queryDirty
 	if active {
 		v.renderDirty = false
+		v.queryDirty = false
 	} else {
 		v.stopRenderTimerLocked()
 	}
 	v.mu.Unlock()
 
-	if active && !wasActive && dirty {
-		fyne.Do(func() {
-			v.renderEntries()
-		})
-		return
+	if active && !wasActive {
+		if queryDirty {
+			v.RefreshQuery()
+			return
+		}
+		if dirty {
+			fyne.Do(func() {
+				v.renderEntries()
+			})
+			return
+		}
 	}
 	if wasActive != active {
 		fyne.Do(func() {
@@ -1907,11 +1918,12 @@ func (v *LogsView) refreshCoalesceSTTRowVisibility() {
 		v.coalesceSTTRow.Hide()
 		return
 	}
-	if cfg := v.session.Config(); cfg != nil && cfg.Logging.STTLogsCompacted {
+	ctx := context.Background()
+	if v.session.IsSTTLogsCompacted(ctx) {
 		v.coalesceSTTRow.Hide()
 		return
 	}
-	preview, err := v.session.CompactHistoricalSTTLogs(context.Background(), true)
+	preview, err := v.session.CompactHistoricalSTTLogs(ctx, true)
 	if err == nil && preview.RowsRemoved > 0 {
 		v.coalesceSTTRow.Show()
 		return
@@ -1921,84 +1933,140 @@ func (v *LogsView) refreshCoalesceSTTRowVisibility() {
 
 func (v *LogsView) markHistoricalSTTCompacted() {
 	if v.session != nil {
-		_ = v.session.UpdateConfig(func(c *config.Config) {
-			c.Logging.STTLogsCompacted = true
-		})
+		_ = v.session.MarkSTTLogsCompacted(context.Background())
 	}
 	if v.coalesceSTTRow != nil {
 		v.coalesceSTTRow.Hide()
 	}
 }
 
+func (v *LogsView) setCoalescingSTTBusy(busy bool) bool {
+	v.mu.Lock()
+	if busy {
+		if v.coalescingSTT || v.closed {
+			v.mu.Unlock()
+			return false
+		}
+		v.coalescingSTT = true
+	} else {
+		v.coalescingSTT = false
+	}
+	btn := v.coalesceSTTBtn
+	v.mu.Unlock()
+
+	if btn != nil {
+		fyne.Do(func() {
+			if busy {
+				btn.Disable()
+			} else if v.session != nil && v.session.Config() != nil && v.session.Config().Logging.Enabled {
+				btn.Enable()
+			}
+		})
+	}
+	return true
+}
+
+func (v *LogsView) runCoalesceTask(work func()) {
+	if testing.Testing() {
+		work()
+		return
+	}
+	go work()
+}
+
 func (v *LogsView) triggerHistoricalSTTCoalesce() {
-	if v.session == nil {
+	if v.session == nil || !v.setCoalescingSTTBusy(true) {
 		return
 	}
-	preview, err := v.session.CompactHistoricalSTTLogs(context.Background(), true)
-	if err != nil {
-		v.setStatus("STT log coalesce error: " + err.Error())
-		if v.window != nil {
-			dialog.ShowError(err, v.window)
+	v.runCoalesceTask(func() {
+		preview, err := v.session.CompactHistoricalSTTLogs(context.Background(), true)
+		if err != nil {
+			v.setCoalescingSTTBusy(false)
+			fyne.Do(func() {
+				v.setStatus("STT log coalesce error: " + err.Error())
+				if v.window != nil {
+					dialog.ShowError(err, v.window)
+				}
+			})
+			return
 		}
-		return
-	}
-	if preview.RowsRemoved == 0 {
-		v.markHistoricalSTTCompacted()
-		msg := "Historical STT logs are already clean — no fragmented rows found."
-		v.setStatus(msg)
-		if v.window != nil {
-			dialog.ShowInformation("Coalesce STT Logs", msg, v.window)
+		if preview.RowsRemoved == 0 {
+			v.setCoalescingSTTBusy(false)
+			fyne.Do(func() {
+				v.markHistoricalSTTCompacted()
+				msg := "Historical STT logs are already clean — no fragmented rows found."
+				v.setStatus(msg)
+				if v.window != nil {
+					dialog.ShowInformation("Coalesce STT Logs", msg, v.window)
+				}
+			})
+			return
 		}
-		return
-	}
-	if v.window == nil {
-		v.applyHistoricalSTTCoalesce()
-		return
-	}
-	confirmMsg := fmt.Sprintf(
-		"Merge %d fragmented voice (STT) rows across %d thought groups?\n\nSTT rows: %d -> %d (-%d rows).\n\nA full SQLite backup will be created automatically alongside events.db before any rows are modified.",
-		preview.RowsRemoved+preview.MergedGroups,
-		preview.MergedGroups,
-		preview.ScannedRows,
-		preview.AfterRows,
-		preview.RowsRemoved,
-	)
-	dialog.ShowConfirm("Coalesce Historical STT Logs", confirmMsg, func(ok bool) {
-		if ok {
-			v.applyHistoricalSTTCoalesce()
+		if v.window == nil {
+			v.applyHistoricalSTTCoalesceLocked()
+			return
 		}
-	}, v.window)
+		confirmMsg := fmt.Sprintf(
+			"Merge %d fragmented voice (STT) rows across %d thought groups?\n\nSTT rows: %d -> %d (-%d rows).\n\nA full SQLite backup will be created automatically alongside events.db before any rows are modified.",
+			preview.RowsRemoved+preview.MergedGroups,
+			preview.MergedGroups,
+			preview.ScannedRows,
+			preview.AfterRows,
+			preview.RowsRemoved,
+		)
+		fyne.Do(func() {
+			dialog.ShowConfirm("Coalesce Historical STT Logs", confirmMsg, func(ok bool) {
+				if !ok {
+					v.setCoalescingSTTBusy(false)
+					return
+				}
+				v.runCoalesceTask(v.applyHistoricalSTTCoalesceLocked)
+			}, v.window)
+		})
+	})
 }
 
 func (v *LogsView) applyHistoricalSTTCoalesce() {
+	if v.session == nil || !v.setCoalescingSTTBusy(true) {
+		return
+	}
+	v.runCoalesceTask(v.applyHistoricalSTTCoalesceLocked)
+}
+
+func (v *LogsView) applyHistoricalSTTCoalesceLocked() {
+	defer v.setCoalescingSTTBusy(false)
 	if v.session == nil {
 		return
 	}
 	res, err := v.session.CompactHistoricalSTTLogs(context.Background(), false)
 	if err != nil {
-		v.setStatus("STT log coalesce error: " + err.Error())
-		if v.window != nil {
-			dialog.ShowError(err, v.window)
+		fyne.Do(func() {
+			v.setStatus("STT log coalesce error: " + err.Error())
+			if v.window != nil {
+				dialog.ShowError(err, v.window)
+			}
+		})
+		return
+	}
+	fyne.Do(func() {
+		v.markHistoricalSTTCompacted()
+		if v.subTabs != nil {
+			v.RefreshQuery()
 		}
-		return
-	}
-	v.markHistoricalSTTCompacted()
-	if v.subTabs != nil {
-		v.RefreshQuery()
-	}
-	v.refreshStorageStats()
-	if res.RowsRemoved == 0 {
-		v.setStatus("Historical STT logs are already clean — no fragmented rows found.")
-		return
-	}
-	msg := fmt.Sprintf("Coalesced %d fragmented STT rows into %d entries (%d -> %d).", res.RowsRemoved+res.MergedGroups, res.MergedGroups, res.ScannedRows, res.AfterRows)
-	if res.BackupPath != "" {
-		msg += " Backup saved: " + filepath.Base(res.BackupPath)
-	}
-	v.setStatus(msg)
-	if v.window != nil {
-		dialog.ShowInformation("Coalesce STT Logs Complete", msg, v.window)
-	}
+		v.refreshStorageStats()
+		if res.RowsRemoved == 0 {
+			v.setStatus("Historical STT logs are already clean — no fragmented rows found.")
+			return
+		}
+		msg := fmt.Sprintf("Coalesced %d fragmented STT rows into %d entries (%d -> %d).", res.RowsRemoved+res.MergedGroups, res.MergedGroups, res.ScannedRows, res.AfterRows)
+		if res.BackupPath != "" {
+			msg += " Backup saved: " + filepath.Base(res.BackupPath)
+		}
+		v.setStatus(msg)
+		if v.window != nil {
+			dialog.ShowInformation("Coalesce STT Logs Complete", msg, v.window)
+		}
+	})
 }
 
 // SyncLoggingState updates retention and live tail controls to reflect whether event logging is enabled.
@@ -3066,6 +3134,23 @@ func (v *LogsView) subscribeLiveTail() {
 
 	if v.session.EventLogger() != nil {
 		unsub := v.session.EventLogger().Subscribe(func(ev eventlog.LiveUpdate) {
+			if ev.Kind == eventlog.LiveUpdateReset {
+				v.mu.Lock()
+				closed := v.closed
+				hasBuilt := v.subTabs != nil || v.zeroChrome
+				v.mu.Unlock()
+				if closed {
+					return
+				}
+				if hasBuilt {
+					v.RefreshQuery()
+				}
+				fyne.Do(func() {
+					v.refreshStorageStats()
+					v.refreshCoalesceSTTRowVisibility()
+				})
+				return
+			}
 			if ev.Kind == eventlog.LiveUpdateAppend && ev.Entry != nil && ev.Entry.SessionID > 0 {
 				v.mu.Lock()
 				prevLatest := v.latestSessionID
@@ -3140,6 +3225,9 @@ func (v *LogsView) subscribeLiveTail() {
 				if !tabActive {
 					v.mu.Lock()
 					v.renderDirty = true
+					if filter.OutcomeMode != "" && filter.OutcomeMode != eventlog.FilterOutcomeAll {
+						v.queryDirty = true
+					}
 					v.mu.Unlock()
 					return
 				}
@@ -3175,6 +3263,9 @@ func (v *LogsView) subscribeLiveTail() {
 				if !tabActive {
 					v.mu.Lock()
 					v.renderDirty = true
+					if filter.TextQuery != "" {
+						v.queryDirty = true
+					}
 					v.mu.Unlock()
 					return
 				}

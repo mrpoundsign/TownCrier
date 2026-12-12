@@ -1067,11 +1067,19 @@
     return id;
   }
 
+  function cancelChatFadeTimer(id) {
+    if (id !== null && id !== undefined) {
+      clearTimeout(id);
+      chatFadeTimers.delete(id);
+    }
+  }
+
   function computeChatRemainingFadeMs(entry, isSnapshot) {
     if (chatFadeSec <= 0) return -1;
     const totalMs = chatFadeSec * 1000;
     if (!isSnapshot) return totalMs;
-    const ts = entry && entry.created_at ? Date.parse(entry.created_at) : NaN;
+    const rawTs = (entry && (entry.updated_at || entry.created_at)) || '';
+    const ts = rawTs ? Date.parse(rawTs) : NaN;
     if (!isNaN(ts)) {
       const ageMs = Date.now() - ts;
       if (ageMs >= totalMs) return 0;
@@ -1094,12 +1102,14 @@
       feed: chatFeed,
       entry: entry,
       remMs: remMs,
+      fullFadeMs: chatFadeSec > 0 ? chatFadeSec * 1000 : -1,
       maxRows: 25,
       scrollDirection: chatScrollDirection,
       groupMessages: chatGroupMessages,
       showUserAvatars: showUserAvatars,
       token: token,
       scheduleFade: scheduleChatFadeTimer,
+      cancelFade: cancelChatFadeTimer,
       outcomeIcon: outcomeIcon
     });
   }

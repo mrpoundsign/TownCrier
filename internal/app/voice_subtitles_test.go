@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net"
 	"net/http"
@@ -2417,6 +2418,219 @@ func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
 		sess.ClearVoiceSubtitles()
 		if err := sess.Close(); err != nil {
 			t.Fatalf("sess.Close: %v", err)
+		}
+	})
+}
+
+type failingAppendBackend struct {
+	eventlog.Backend
+	failNextAppend atomic.Bool
+}
+
+func (b *failingAppendBackend) Append(ctx context.Context, entry *eventlog.Entry) error {
+	if b.failNextAppend.Swap(false) {
+		return errors.New("transient append error")
+	}
+	return b.Backend.Append(ctx, entry)
+}
+
+func TestSTTLogCoalescerReviewHardening(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("transient_append_failure_recovers_next_fragment_via_fresh_insert", func(t *testing.T) {
+		sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+		if err != nil {
+			t.Fatalf("NewSQLiteBackend: %v", err)
+		}
+		wrapBackend := &failingAppendBackend{Backend: sqlStore}
+		wrapBackend.failNextAppend.Store(true)
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, wrapBackend)
+		defer func() { _ = logMgr.Close() }()
+
+		c := newSTTLogCoalescer(nil, nil)
+		base := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+		// First Append fails transiently; active must be cleared instead of remaining as a dangling merge target.
+		c.Record(sttLogRecordParams{
+			elog:       logMgr,
+			eventID:    "stt-fail-1",
+			sessionID:  1,
+			eval:       bot.VoiceTranscriptEvent{Timestamp: base, RawText: "first failed", DetectedLang: "en", DecodeMs: 20},
+			samples:    makeTestPCM(16000, 0.1),
+			audioDur:   time.Second,
+			capturedAt: base,
+		})
+
+		// Second fragment arrives within merge window; must insert a fresh row rather than calling UpdateContent on stt-fail-1.
+		c.Record(sttLogRecordParams{
+			elog:       logMgr,
+			eventID:    "stt-ok-2",
+			sessionID:  1,
+			eval:       bot.VoiceTranscriptEvent{Timestamp: base.Add(1500 * time.Millisecond), RawText: "second recovered", DetectedLang: "en", DecodeMs: 20},
+			samples:    makeTestPCM(16000, 0.1),
+			audioDur:   time.Second,
+			capturedAt: base.Add(1500 * time.Millisecond),
+		})
+
+		res, err := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true, KindFilter: "stt"})
+		if err != nil || res.TotalCount != 1 {
+			t.Fatalf("expected 1 recovered STT row after initial Append failure, got %+v (err=%v)", res, err)
+		}
+		if res.Entries[0].ID != "stt-ok-2" || res.Entries[0].RawText != "second recovered" {
+			t.Fatalf("unexpected recovered row: %+v", res.Entries[0])
+		}
+	})
+
+	t.Run("settle_timer_defers_while_sttTranscribing_is_active", func(t *testing.T) {
+		sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+		if err != nil {
+			t.Fatalf("NewSQLiteBackend: %v", err)
+		}
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		defer func() { _ = logMgr.Close() }()
+
+		cfg := config.DefaultConfig()
+		cfg.Logging.Enabled = true
+		cfg.VoiceSubtitles.Enabled = false
+		cfg.SetVoiceDetectionEnabled(true)
+
+		sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+		sess.SetEventLogger(logMgr)
+		defer func() { _ = sess.Close() }()
+
+		c := sess.ensureSTTLogCoalescer()
+		c.settleOverride = 25 * time.Millisecond
+		c.speakingRetryDelay = 25 * time.Millisecond
+
+		base := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
+		c.Record(sttLogRecordParams{
+			elog:       logMgr,
+			eventID:    "stt-busy-1",
+			sessionID:  2,
+			eval:       bot.VoiceTranscriptEvent{Timestamp: base, RawText: "part one", DetectedLang: "en", DecodeMs: 20},
+			samples:    makeTestPCM(16000, 0.1),
+			audioDur:   time.Second,
+			capturedAt: base,
+		})
+
+		// Simulate fragment 3 decoding in flight while VAD speaking=false
+		sess.sttTranscribing.Store(true)
+		c.Record(sttLogRecordParams{
+			elog:       logMgr,
+			eventID:    "stt-busy-2",
+			sessionID:  2,
+			eval:       bot.VoiceTranscriptEvent{Timestamp: base.Add(1200 * time.Millisecond), RawText: "part two", DetectedLang: "en", DecodeMs: 20},
+			samples:    makeTestPCM(16000, 0.1),
+			audioDur:   time.Second,
+			capturedAt: base.Add(1200 * time.Millisecond),
+		})
+
+		// Wait past settleOverride while sttTranscribing stays true -> active must remain open
+		time.Sleep(80 * time.Millisecond)
+		c.mu.Lock()
+		stillOpen := c.active != nil && c.active.entryID == "stt-busy-1"
+		c.mu.Unlock()
+		if !stillOpen {
+			t.Fatal("expected settle timer to defer sealing while sttTranscribing=true")
+		}
+
+		// Record fragment 3 and clear sttTranscribing -> merges into same stt-busy-1 row
+		sess.sttTranscribing.Store(false)
+		c.Record(sttLogRecordParams{
+			elog:       logMgr,
+			eventID:    "stt-busy-3",
+			sessionID:  2,
+			eval:       bot.VoiceTranscriptEvent{Timestamp: base.Add(2400 * time.Millisecond), RawText: "part three.", DetectedLang: "en", DecodeMs: 20},
+			samples:    makeTestPCM(16000, 0.1),
+			audioDur:   time.Second,
+			capturedAt: base.Add(2400 * time.Millisecond),
+		})
+
+		res, err := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true, KindFilter: "stt"})
+		if err != nil || res.TotalCount != 1 {
+			t.Fatalf("expected 1 merged STT row after deferred settle, got %+v (err=%v)", res, err)
+		}
+		if res.Entries[0].RawText != "part one part two part three." {
+			t.Fatalf("unexpected merged RawText: %q", res.Entries[0].RawText)
+		}
+	})
+
+	t.Run("compact_historical_serializes_with_live_coalescer_under_race", func(t *testing.T) {
+		sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+		if err != nil {
+			t.Fatalf("NewSQLiteBackend: %v", err)
+		}
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		defer func() { _ = logMgr.Close() }()
+
+		base := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		for i, txt := range []string{"Old fragment", "continues cleanly."} {
+			_ = logMgr.Append(ctx, &eventlog.Entry{
+				ID:            "old-" + string(rune('1'+i)),
+				SessionID:     3,
+				CreatedAt:     base.Add(time.Duration(i*1500) * time.Millisecond),
+				UpdatedAt:     base.Add(time.Duration(i*1500) * time.Millisecond),
+				Platform:      "stt",
+				Kind:          "stt",
+				RawText:       txt,
+				SourceLang:    "en",
+				Outcome:       eventlog.OutcomeSTT,
+				OutcomeDetail: "en • 40ms",
+			})
+		}
+
+		cfg := config.DefaultConfig()
+		cfg.Logging.Enabled = true
+		cfg.VoiceSubtitles.Enabled = false
+		cfg.SetVoiceDetectionEnabled(true)
+
+		sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+		sess.SetEventLogger(logMgr)
+		defer func() { _ = sess.Close() }()
+
+		c := sess.ensureSTTLogCoalescer()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = sess.CompactHistoricalSTTLogs(ctx, false)
+		}()
+		go func() {
+			defer wg.Done()
+			tLive := base.Add(10 * time.Second)
+			c.Record(sttLogRecordParams{
+				elog:       logMgr,
+				eventID:    "live-1",
+				sessionID:  3,
+				eval:       bot.VoiceTranscriptEvent{Timestamp: tLive, RawText: "live one", DetectedLang: "en", DecodeMs: 20},
+				samples:    makeTestPCM(16000, 0.1),
+				audioDur:   time.Second,
+				capturedAt: tLive,
+			})
+			c.Record(sttLogRecordParams{
+				elog:       logMgr,
+				eventID:    "live-2",
+				sessionID:  3,
+				eval:       bot.VoiceTranscriptEvent{Timestamp: tLive.Add(1200 * time.Millisecond), RawText: "live two.", DetectedLang: "en", DecodeMs: 20},
+				samples:    makeTestPCM(16000, 0.1),
+				audioDur:   time.Second,
+				capturedAt: tLive.Add(1200 * time.Millisecond),
+			})
+		}()
+		wg.Wait()
+
+		res, err := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true, KindFilter: "stt"})
+		if err != nil {
+			t.Fatalf("Query failed: %v", err)
+		}
+		foundLive := false
+		for _, e := range res.Entries {
+			if strings.Contains(e.RawText, "live one") && strings.Contains(e.RawText, "live two.") {
+				foundLive = true
+			}
+		}
+		if !foundLive {
+			t.Fatalf("expected live thought to remain intact alongside historical compaction, got %+v", res.Entries)
 		}
 	})
 }

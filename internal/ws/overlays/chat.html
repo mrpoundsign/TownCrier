@@ -321,11 +321,19 @@
     return id;
   }
 
+  function cancelFadeTimer(id) {
+    if (id !== null && id !== undefined) {
+      clearTimeout(id);
+      fadeTimers.delete(id);
+    }
+  }
+
   function computeRemainingFadeMs(entry, isSnapshot) {
     if (fadeSec <= 0) return -1;
     const totalMs = fadeSec * 1000;
     if (!isSnapshot) return totalMs;
-    const ts = entry && entry.created_at ? Date.parse(entry.created_at) : NaN;
+    const rawTs = (entry && (entry.updated_at || entry.created_at)) || '';
+    const ts = rawTs ? Date.parse(rawTs) : NaN;
     if (!isNaN(ts)) {
       const ageMs = Date.now() - ts;
       if (ageMs >= totalMs) return 0;
@@ -442,12 +450,14 @@
       feed: feed,
       entry: entry,
       remMs: remMs,
+      fullFadeMs: fadeSec > 0 ? fadeSec * 1000 : -1,
       maxRows: maxRows,
       scrollDirection: scrollDirection,
       groupMessages: groupMessages,
       showUserAvatars: showUserAvatars,
       token: token,
       scheduleFade: scheduleFadeTimer,
+      cancelFade: cancelFadeTimer,
       outcomeIcon: outcomeIcon
     });
   }

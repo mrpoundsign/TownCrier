@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -19,6 +20,19 @@ func TestCompactHistoricalSTTDryRunApplyBackupAndRestore(t *testing.T) {
 	}
 	mgr := NewManager(RetentionPolicy{}, backend)
 	defer func() { _ = mgr.Close() }()
+
+	var (
+		resetMu    sync.Mutex
+		resetCount int
+	)
+	unsub := mgr.Subscribe(func(ev LiveUpdate) {
+		if ev.Kind == LiveUpdateReset {
+			resetMu.Lock()
+			resetCount++
+			resetMu.Unlock()
+		}
+	})
+	defer unsub()
 
 	base := time.Date(2026, 12, 11, 21, 40, 0, 0, time.UTC)
 	entries := []*Entry{
@@ -109,8 +123,11 @@ func TestCompactHistoricalSTTDryRunApplyBackupAndRestore(t *testing.T) {
 	if backups, _ := mgr.ListBackupInfos(); len(backups) != 0 {
 		t.Fatalf("expected 0 backups after dry-run, got %d", len(backups))
 	}
+	if mgr.IsSTTCompacted(ctx) {
+		t.Fatal("expected IsSTTCompacted=false after dry-run")
+	}
 
-	// 2. Apply compaction -> creates backup and merges stt-1 + stt-2
+	// 2. Apply compaction -> creates backup, marks DB compacted, emits LiveUpdateReset, and merges stt-1 + stt-2
 	applied, err := mgr.CompactHistoricalSTT(ctx, false)
 	if err != nil {
 		t.Fatalf("CompactHistoricalSTT(dryRun=false): %v", err)
@@ -126,6 +143,15 @@ func TestCompactHistoricalSTTDryRunApplyBackupAndRestore(t *testing.T) {
 	}
 	if backups, _ := mgr.ListBackupInfos(); len(backups) != 1 || backups[0].Path != applied.BackupPath {
 		t.Fatalf("expected backup %q registered in ListBackupInfos, got %+v", applied.BackupPath, backups)
+	}
+	if !mgr.IsSTTCompacted(ctx) {
+		t.Fatal("expected IsSTTCompacted=true after compaction apply")
+	}
+	resetMu.Lock()
+	afterCompactResets := resetCount
+	resetMu.Unlock()
+	if afterCompactResets != 1 {
+		t.Fatalf("expected 1 LiveUpdateReset after compaction, got %d", afterCompactResets)
 	}
 
 	// Verify merged row content, FTS5 search, and preserved boundary rows
@@ -174,12 +200,21 @@ func TestCompactHistoricalSTTDryRunApplyBackupAndRestore(t *testing.T) {
 		t.Fatalf("expected idempotent second pass with 0 changes and no backup, got %+v", second)
 	}
 
-	// 4. Backup restores cleanly back to original 5 rows
+	// 4. Backup restores cleanly back to original 5 rows, clears IsSTTCompacted, and emits LiveUpdateReset
 	if err := mgr.RestoreBackup(applied.BackupPath); err != nil {
 		t.Fatalf("RestoreBackup: %v", err)
 	}
 	restored, err := mgr.Query(ctx, QueryFilter{ShowSTT: true, KindFilter: "stt", Limit: 20})
 	if err != nil || restored.TotalCount != 5 {
 		t.Fatalf("expected 5 STT rows after RestoreBackup, got %+v (err=%v)", restored, err)
+	}
+	if mgr.IsSTTCompacted(ctx) {
+		t.Fatal("expected IsSTTCompacted=false after RestoreBackup to pre-compaction snapshot")
+	}
+	resetMu.Lock()
+	afterRestoreResets := resetCount
+	resetMu.Unlock()
+	if afterRestoreResets != 2 {
+		t.Fatalf("expected 2 LiveUpdateReset events after RestoreBackup, got %d", afterRestoreResets)
 	}
 }

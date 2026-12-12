@@ -81,6 +81,11 @@ CREATE TABLE IF NOT EXISTS event_logs (
 	outcome         TEXT NOT NULL,
 	outcome_detail  TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS eventlog_meta (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
 `
 
 const sqliteIndexesSchema = `

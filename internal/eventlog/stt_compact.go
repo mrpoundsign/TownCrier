@@ -16,6 +16,8 @@ const (
 	sttCompactIncompleteGapMs int64 = 4500
 	sttCompactMaxAudioMs      int64 = 28000
 	sttCompactMaxRunes              = 600
+	sttCompactMaxDecodeAdjMs  int64 = 1000
+	sttCompactMetaKey               = "stt_compacted"
 )
 
 // STTCompactResult summarizes a dry-run preview or completed historical STT coalescing pass.
@@ -220,6 +222,41 @@ func isAlreadyCoalescedOrCommandDetail(detail string) bool {
 		strings.Contains(detail, "coalesced")
 }
 
+// IsSTTCompacted reports whether historical STT compaction has already completed on this database.
+func (s *SQLiteBackend) IsSTTCompacted(ctx context.Context) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.db == nil {
+		return false, errors.New("sqlite backend is closed")
+	}
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM eventlog_meta WHERE key = ?;`, sttCompactMetaKey).Scan(&val)
+	if err != nil {
+		if strings.Contains(err.Error(), "no rows") || strings.Contains(err.Error(), "no such table") {
+			return false, nil
+		}
+		return false, err
+	}
+	return strings.TrimSpace(val) == "1", nil
+}
+
+// MarkSTTCompacted records in eventlog_meta that historical STT compaction has completed for this database.
+func (s *SQLiteBackend) MarkSTTCompacted(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.db == nil {
+		return errors.New("sqlite backend is closed")
+	}
+	return s.markSTTCompactedLocked(ctx)
+}
+
+func (s *SQLiteBackend) markSTTCompactedLocked(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO eventlog_meta (key, value) VALUES (?, '1');`, sttCompactMetaKey)
+	return err
+}
+
 // CompactHistoricalSTT scans historical STT rows in chronological order and merges adjacent
 // fragments that belong to the same thought (2.5s after terminal punctuation, 4.5s mid-thought,
 // capped at 28s estimated audio / 600 runes). When dryRun is false and rows will be removed,
@@ -282,6 +319,9 @@ func (s *SQLiteBackend) CompactHistoricalSTT(ctx context.Context, dryRun bool) (
 		AfterRows:   len(rows),
 	}
 	if len(rows) < 2 {
+		if !dryRun {
+			_ = s.markSTTCompactedLocked(ctx)
+		}
 		return res, nil
 	}
 
@@ -317,8 +357,9 @@ func (s *SQLiteBackend) CompactHistoricalSTT(ctx context.Context, dryRun bool) (
 		}
 
 		decodeMs := parseCompactDecodeMs(r.outcomeDetail)
+		adjDecodeMs := min(decodeMs, sttCompactMaxDecodeAdjMs)
 		estAudioMs := estimateCompactAudioMs(rawText)
-		capturedMs := r.createdAtMs - decodeMs
+		capturedMs := r.createdAtMs - adjDecodeMs
 		segStartMs := capturedMs - estAudioMs
 
 		canMerge := false
@@ -371,7 +412,11 @@ func (s *SQLiteBackend) CompactHistoricalSTT(ctx context.Context, dryRun bool) (
 	res.MergedGroups = len(groups)
 	res.AfterRows = res.ScannedRows - res.RowsRemoved
 
-	if dryRun || res.RowsRemoved == 0 {
+	if dryRun {
+		return res, nil
+	}
+	if res.RowsRemoved == 0 {
+		_ = s.markSTTCompactedLocked(ctx)
 		return res, nil
 	}
 
@@ -422,6 +467,9 @@ func (s *SQLiteBackend) CompactHistoricalSTT(ctx context.Context, dryRun bool) (
 				return res, fmt.Errorf("delete absorbed stt row %s: %w", delID, err)
 			}
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO eventlog_meta (key, value) VALUES (?, '1');`, sttCompactMetaKey); err != nil {
+		return res, fmt.Errorf("mark stt compaction metadata: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {

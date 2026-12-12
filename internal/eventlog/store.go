@@ -108,6 +108,7 @@ const (
 	LiveUpdateAppend  LiveUpdateKind = "append"
 	LiveUpdateOutcome LiveUpdateKind = "outcome"
 	LiveUpdateUpdate  LiveUpdateKind = "update"
+	LiveUpdateReset   LiveUpdateKind = "reset"
 )
 
 // LiveUpdate represents a real-time event pushed to Live Tail subscribers.
@@ -582,7 +583,11 @@ func (m *Manager) RestoreBackup(backupPath string) error {
 	m.mu.RUnlock()
 
 	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
-		return sqlBackend.RestoreBackup(backupPath)
+		if err := sqlBackend.RestoreBackup(backupPath); err != nil {
+			return err
+		}
+		m.notifyReset()
+		return nil
 	}
 	return errors.New("primary backend does not support file backup restore")
 }
@@ -601,7 +606,11 @@ func (m *Manager) RestoreFromBytes(dbBytes []byte) error {
 	m.mu.RUnlock()
 
 	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
-		return sqlBackend.RestoreFromBytes(dbBytes)
+		if err := sqlBackend.RestoreFromBytes(dbBytes); err != nil {
+			return err
+		}
+		m.notifyReset()
+		return nil
 	}
 	return errors.New("primary backend does not support database byte restore")
 }
@@ -659,9 +668,73 @@ func (m *Manager) CompactHistoricalSTT(ctx context.Context, dryRun bool) (STTCom
 	m.mu.RUnlock()
 
 	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
-		return sqlBackend.CompactHistoricalSTT(ctx, dryRun)
+		res, err := sqlBackend.CompactHistoricalSTT(ctx, dryRun)
+		if err == nil && !dryRun && res.RowsRemoved > 0 {
+			m.notifyReset()
+		}
+		return res, err
 	}
 	return STTCompactResult{}, errors.New("primary backend does not support historical STT compaction")
+}
+
+// IsSTTCompacted reports whether historical STT compaction has completed on the primary SQLite backend.
+func (m *Manager) IsSTTCompacted(ctx context.Context) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	if m.closed || len(m.backends) == 0 {
+		m.mu.RUnlock()
+		return false
+	}
+	primary := m.backends[0]
+	m.mu.RUnlock()
+
+	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
+		compacted, err := sqlBackend.IsSTTCompacted(ctx)
+		return err == nil && compacted
+	}
+	return false
+}
+
+// MarkSTTCompacted marks historical STT compaction as completed in the primary SQLite backend's metadata.
+func (m *Manager) MarkSTTCompacted(ctx context.Context) error {
+	if m == nil {
+		return errors.New("event log manager is nil")
+	}
+	m.mu.RLock()
+	if m.closed || len(m.backends) == 0 {
+		m.mu.RUnlock()
+		return errors.New("no active event log backend")
+	}
+	primary := m.backends[0]
+	m.mu.RUnlock()
+
+	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
+		return sqlBackend.MarkSTTCompacted(ctx)
+	}
+	return nil
+}
+
+func (m *Manager) notifyReset() {
+	m.mu.RLock()
+	if m.closed || !m.enabled {
+		m.mu.RUnlock()
+		return
+	}
+	subs := make([]func(LiveUpdate), 0, len(m.subs))
+	for _, fn := range m.subs {
+		subs = append(subs, fn)
+	}
+	m.mu.RUnlock()
+
+	if len(subs) == 0 {
+		return
+	}
+	ev := LiveUpdate{Kind: LiveUpdateReset}
+	for _, fn := range subs {
+		fn(ev)
+	}
 }
 
 // PruneNow executes retention pruning across all backends using the Manager's current RetentionPolicy.
