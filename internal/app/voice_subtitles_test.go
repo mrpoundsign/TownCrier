@@ -1629,3 +1629,639 @@ func TestSessionSTTDispatchesVoiceTranscriptToSubscribedPlugin(t *testing.T) {
 		t.Fatalf("expected plugin event ID %q to match eventlog ID in logs:\n%s", res.Entries[0].ID, logs)
 	}
 }
+
+type mockSTTCoalesceCall struct {
+	sampleLen int
+}
+
+type mockSTTCoalesceEngine struct {
+	mu           sync.Mutex
+	handler      func(samples []float32, callIdx int) stt.Transcript
+	calls        []mockSTTCoalesceCall
+	refinementCh chan struct{}
+}
+
+func (m *mockSTTCoalesceEngine) Transcribe(samples []float32, _ int, _ []string) (stt.Transcript, error) {
+	m.mu.Lock()
+	idx := len(m.calls)
+	m.calls = append(m.calls, mockSTTCoalesceCall{sampleLen: len(samples)})
+	fn := m.handler
+	ch := m.refinementCh
+	m.mu.Unlock()
+
+	tr := fn(samples, idx)
+	if ch != nil && tr.Text != "" && len(samples) > 0 {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	return tr, nil
+}
+
+func (m *mockSTTCoalesceEngine) CallCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.calls)
+}
+
+func (m *mockSTTCoalesceEngine) Calls() []mockSTTCoalesceCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]mockSTTCoalesceCall, len(m.calls))
+	copy(out, m.calls)
+	return out
+}
+
+func (m *mockSTTCoalesceEngine) ModelFamily() string            { return stt.ModelWhisperTurbo }
+func (m *mockSTTCoalesceEngine) Provider() string               { return "vulkan-test" }
+func (m *mockSTTCoalesceEngine) SetIdleTimeout(_ time.Duration) {}
+func (m *mockSTTCoalesceEngine) Close() error                   { return nil }
+
+func makeTestPCM(n int, val float32) []float32 {
+	out := make([]float32, n)
+	for i := range out {
+		out[i] = val
+	}
+	return out
+}
+
+func TestSTTLogCoalescerMergeRefineAndBoundaries(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("mid_sentence_thought_delay_merges_and_refines_with_translation", func(t *testing.T) {
+		var trCalls atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Q string `json:"q"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			trCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"translatedText": "ES: " + body.Q,
+			})
+		}))
+		defer ts.Close()
+
+		sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+		if err != nil {
+			t.Fatalf("NewSQLiteBackend: %v", err)
+		}
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		defer func() { _ = logMgr.Close() }()
+
+		var (
+			liveMu     sync.Mutex
+			liveEvents []eventlog.LiveUpdate
+		)
+		unsubLive := logMgr.Subscribe(func(ev eventlog.LiveUpdate) {
+			liveMu.Lock()
+			liveEvents = append(liveEvents, ev)
+			liveMu.Unlock()
+		})
+		defer unsubLive()
+
+		cfg := config.DefaultConfig()
+		cfg.Logging.Enabled = true
+		cfg.Translation.Enabled = true
+		cfg.Translation.Provider = config.TranslationProviderLibreTranslate
+		cfg.Translation.EndpointURL = ts.URL
+		cfg.VoiceSubtitles.Enabled = true
+		cfg.VoiceSubtitles.SpokenLanguages = []string{"en"}
+		cfg.VoiceSubtitles.TargetLanguages = []string{"en", "es"}
+		cfg.SetVoiceDetectionEnabled(true)
+
+		var segCfg stt.SegmenterConfig
+		eng := &mockSTTCoalesceEngine{
+			refinementCh: make(chan struct{}, 8),
+			handler: func(samples []float32, idx int) stt.Transcript {
+				switch idx {
+				case 0:
+					return stt.Transcript{
+						Text:          "So I was thinking",
+						DetectedLang:  "en",
+						AudioDuration: 1 * time.Second,
+						Latency:       30 * time.Millisecond,
+					}
+				case 1:
+					return stt.Transcript{
+						Text:          "we should refactor this",
+						DetectedLang:  "en",
+						AudioDuration: 1 * time.Second,
+						Latency:       35 * time.Millisecond,
+					}
+				default:
+					return stt.Transcript{
+						Text:          "So I was thinking we should refactor this.",
+						DetectedLang:  "en",
+						AudioDuration: 2 * time.Second,
+						Latency:       55 * time.Millisecond,
+					}
+				}
+			},
+		}
+
+		sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+		sess.SetEventLogger(logMgr)
+		sess.SetSTTModelDir(t.TempDir())
+		sess.SetSTTFactories(
+			func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+			func(scfg stt.SegmenterConfig) (stt.Segmenter, error) {
+				segCfg = scfg
+				return &mockSTTSegmenter{cfg: scfg}, nil
+			},
+		)
+		trSvc := translate.NewService()
+		trSvc.SetHTTPClient(ts.Client())
+		sess.SetTranslator(trSvc)
+
+		var subMu sync.Mutex
+		var subtitleTexts []string
+		sess.SetOnVoiceSubtitle(func(ev ws.SubtitleEvent) {
+			if ev.Kind == "subtitle" && !ev.IsPartial {
+				subMu.Lock()
+				subtitleTexts = append(subtitleTexts, ev.OriginalText)
+				subMu.Unlock()
+			}
+		})
+
+		baseTime := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		now := baseTime
+		sess.sttNowFunc = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		coalescer := sess.ensureSTTLogCoalescer()
+		coalescer.settleOverride = 40 * time.Millisecond
+
+		if err := sess.Start(); err != nil {
+			t.Fatalf("sess.Start: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		// Fragment 1 (1s audio ending at t=0)
+		frag1 := makeTestPCM(16000, 0.1)
+		segCfg.OnSegment(frag1)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if eng.CallCount() >= 1 {
+				res, _ := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+				if res.TotalCount == 1 {
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Fragment 2 after a 3.5s thought delay (audio ends at t+4.5s, segStart = t+3.5s -> silenceGap = 3.5s <= 4.5s)
+		clockMu.Lock()
+		now = baseTime.Add(4500 * time.Millisecond)
+		clockMu.Unlock()
+		frag2 := makeTestPCM(16000, 0.2)
+		segCfg.OnSegment(frag2)
+
+		// Wait for both immediate merge AND quiet refinement decode (3rd Transcribe call)
+		deadline = time.Now().Add(5 * time.Second)
+		var refinedRow *eventlog.Entry
+		for time.Now().Before(deadline) {
+			res, qErr := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+			if qErr == nil && res.TotalCount == 1 && strings.Contains(res.Entries[0].OutcomeDetail, "refined") {
+				cp := res.Entries[0]
+				refinedRow = &cp
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if refinedRow == nil {
+			res, _ := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+			t.Fatalf("expected 1 refined STT row, got %+v (calls=%+v)", res, eng.Calls())
+		}
+		if refinedRow.RawText != "So I was thinking we should refactor this." {
+			t.Fatalf("unexpected refined RawText: %q", refinedRow.RawText)
+		}
+		if refinedRow.TranslatedText != "ES: So I was thinking we should refactor this." {
+			t.Fatalf("unexpected refined TranslatedText: %q", refinedRow.TranslatedText)
+		}
+		if !strings.Contains(refinedRow.OutcomeDetail, "2 parts") || !strings.Contains(refinedRow.OutcomeDetail, "refined") {
+			t.Fatalf("unexpected OutcomeDetail: %q", refinedRow.OutcomeDetail)
+		}
+
+		calls := eng.Calls()
+		if len(calls) != 3 || calls[2].sampleLen != len(frag1)+len(frag2) {
+			t.Fatalf("expected 3 Transcribe calls with concatenated %d samples on refine, got %+v", len(frag1)+len(frag2), calls)
+		}
+
+		// Refinement must NOT broadcast a duplicate subtitle event to /overlay/subtitles
+		subMu.Lock()
+		gotSubtitles := append([]string(nil), subtitleTexts...)
+		subMu.Unlock()
+		if len(gotSubtitles) != 2 {
+			t.Fatalf("expected only 2 live subtitle broadcasts (no refinement broadcast), got %v", gotSubtitles)
+		}
+
+		// Verify Live Tail events: 1 append + at least 2 updates (merge + refinement)
+		liveMu.Lock()
+		var appendCount, updateCount int
+		for _, ev := range liveEvents {
+			switch ev.Kind {
+			case eventlog.LiveUpdateAppend:
+				appendCount++
+			case eventlog.LiveUpdateUpdate:
+				updateCount++
+			}
+		}
+		liveMu.Unlock()
+		if appendCount != 1 || updateCount < 2 {
+			t.Fatalf("expected 1 append and >=2 updates, got append=%d update=%d", appendCount, updateCount)
+		}
+	})
+
+	t.Run("long_silence_and_single_fragment_no_refine", func(t *testing.T) {
+		sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+		if err != nil {
+			t.Fatalf("NewSQLiteBackend: %v", err)
+		}
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		defer func() { _ = logMgr.Close() }()
+
+		cfg := config.DefaultConfig()
+		cfg.Logging.Enabled = true
+		cfg.VoiceSubtitles.Enabled = false
+		cfg.SetVoiceDetectionEnabled(true)
+
+		eng := &mockSTTCoalesceEngine{
+			handler: func(_ []float32, idx int) stt.Transcript {
+				if idx == 0 {
+					return stt.Transcript{Text: "First sentence.", DetectedLang: "en", AudioDuration: time.Second, Latency: 20 * time.Millisecond}
+				}
+				return stt.Transcript{Text: "Second sentence.", DetectedLang: "en", AudioDuration: time.Second, Latency: 20 * time.Millisecond}
+			},
+		}
+
+		sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+		sess.SetEventLogger(logMgr)
+		sess.SetSTTModelDir(t.TempDir())
+		sess.SetSTTFactories(
+			func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+			func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
+		)
+
+		baseTime := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
+		now := baseTime
+		sess.sttNowFunc = func() time.Time { return now }
+		coalescer := sess.ensureSTTLogCoalescer()
+		coalescer.settleOverride = 30 * time.Millisecond
+
+		if err := sess.Start(); err != nil {
+			t.Fatalf("sess.Start: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		sess.processUtteranceSamplesWithID(makeTestPCM(16000, 0.1), "")
+		// 3.0s silence gap after terminal period (> 2.5s complete gap) -> separate row, NO refinement for 1-fragment first row
+		now = baseTime.Add(4 * time.Second)
+		sess.processUtteranceSamplesWithID(makeTestPCM(16000, 0.1), "")
+		time.Sleep(80 * time.Millisecond)
+
+		res, err := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+		if err != nil || res.TotalCount != 2 {
+			t.Fatalf("expected 2 separate STT rows, got %+v (err=%v)", res, err)
+		}
+		if eng.CallCount() != 2 {
+			t.Fatalf("expected 0 refinement decodes for single-fragment utterances (2 total calls), got %d", eng.CallCount())
+		}
+	})
+
+	t.Run("audio_cap_splits_and_refines_sealed_row", func(t *testing.T) {
+		sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+		if err != nil {
+			t.Fatalf("NewSQLiteBackend: %v", err)
+		}
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		defer func() { _ = logMgr.Close() }()
+
+		cfg := config.DefaultConfig()
+		cfg.Logging.Enabled = true
+		cfg.VoiceSubtitles.Enabled = false
+		cfg.SetVoiceDetectionEnabled(true)
+
+		var segCfg stt.SegmenterConfig
+		eng := &mockSTTCoalesceEngine{
+			handler: func(samples []float32, idx int) stt.Transcript {
+				switch idx {
+				case 0:
+					return stt.Transcript{Text: "Part one", DetectedLang: "en", AudioDuration: 15 * time.Second, Latency: 20 * time.Millisecond}
+				case 1:
+					return stt.Transcript{Text: "part two", DetectedLang: "en", AudioDuration: 5 * time.Second, Latency: 20 * time.Millisecond}
+				case 2:
+					return stt.Transcript{Text: "part three", DetectedLang: "en", AudioDuration: 10 * time.Second, Latency: 20 * time.Millisecond}
+				default:
+					return stt.Transcript{Text: "Part one, part two.", DetectedLang: "en", AudioDuration: 20 * time.Second, Latency: 30 * time.Millisecond}
+				}
+			},
+		}
+
+		sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+		sess.SetEventLogger(logMgr)
+		sess.SetSTTModelDir(t.TempDir())
+		sess.SetSTTFactories(
+			func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+			func(scfg stt.SegmenterConfig) (stt.Segmenter, error) {
+				segCfg = scfg
+				return &mockSTTSegmenter{cfg: scfg}, nil
+			},
+		)
+
+		baseTime := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		now := baseTime
+		sess.sttNowFunc = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+
+		if err := sess.Start(); err != nil {
+			t.Fatalf("sess.Start: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		// 15s + 5s = 20s (merges); then +10s = 30s (> 28s cap -> splits & seals first row for refinement)
+		segCfg.OnSegment(makeTestPCM(15*stt.DefaultSampleRate, 0.1))
+		clockMu.Lock()
+		now = baseTime.Add(5500 * time.Millisecond)
+		clockMu.Unlock()
+		segCfg.OnSegment(makeTestPCM(5*stt.DefaultSampleRate, 0.1))
+		clockMu.Lock()
+		now = baseTime.Add(16000 * time.Millisecond)
+		clockMu.Unlock()
+		segCfg.OnSegment(makeTestPCM(10*stt.DefaultSampleRate, 0.1))
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			res, _ := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+			if res.TotalCount == 2 && strings.Contains(res.Entries[1].OutcomeDetail, "refined") {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		res, err := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+		if err != nil || res.TotalCount != 2 {
+			t.Fatalf("expected 2 rows after audio cap split, got %+v (err=%v)", res, err)
+		}
+		if res.Entries[0].RawText != "part three" || res.Entries[1].RawText != "Part one, part two." {
+			t.Fatalf("unexpected rows after cap split + refine: newest=%q older=%q", res.Entries[0].RawText, res.Entries[1].RawText)
+		}
+	})
+
+	t.Run("voice_command_seals_prior_thought_and_starts_fresh", func(t *testing.T) {
+		sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+		if err != nil {
+			t.Fatalf("NewSQLiteBackend: %v", err)
+		}
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		defer func() { _ = logMgr.Close() }()
+
+		cfg := config.DefaultConfig()
+		cfg.Logging.Enabled = true
+		cfg.VoiceSubtitles.Enabled = false
+		cfg.SetVoiceDetectionEnabled(true)
+		cfg.Bot.Enabled = true
+		cfg.Bot.Actions = []config.BotActionDef{{ID: "a1", Name: "Clip", Enabled: true}}
+		cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{{ID: "vc1", Name: "Clip Cmd", Enabled: true, Phrase: "clip that", MatchMode: "contains", ActionID: "a1"}}
+
+		eng := &mockSTTCoalesceEngine{
+			handler: func(_ []float32, idx int) stt.Transcript {
+				switch idx {
+				case 0:
+					return stt.Transcript{Text: "before command", DetectedLang: "en", AudioDuration: time.Second, Latency: 20 * time.Millisecond}
+				case 1:
+					return stt.Transcript{Text: "clip that", DetectedLang: "en", AudioDuration: time.Second, Latency: 20 * time.Millisecond}
+				default:
+					return stt.Transcript{Text: "after command", DetectedLang: "en", AudioDuration: time.Second, Latency: 20 * time.Millisecond}
+				}
+			},
+		}
+
+		sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+		sess.SetEventLogger(logMgr)
+		sess.SetSTTModelDir(t.TempDir())
+		sess.SetSTTFactories(
+			func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+			func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
+		)
+
+		baseTime := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+		now := baseTime
+		sess.sttNowFunc = func() time.Time { return now }
+
+		if err := sess.Start(); err != nil {
+			t.Fatalf("sess.Start: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		sess.processUtteranceSamplesWithID(makeTestPCM(16000, 0.1), "")
+		now = baseTime.Add(1200 * time.Millisecond)
+		sess.processUtteranceSamplesWithID(makeTestPCM(16000, 0.1), "")
+		now = baseTime.Add(2400 * time.Millisecond)
+		sess.processUtteranceSamplesWithID(makeTestPCM(16000, 0.1), "")
+
+		res, err := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+		if err != nil || res.TotalCount != 3 {
+			t.Fatalf("expected 3 distinct entries across voice command boundary, got %+v (err=%v)", res, err)
+		}
+		if res.Entries[0].RawText != "after command" || res.Entries[1].RawText != "clip that" || res.Entries[2].RawText != "before command" {
+			t.Fatalf("unexpected entry texts: %+v", res.Entries)
+		}
+	})
+
+	t.Run("slow_cpu_guard_skips_refinement", func(t *testing.T) {
+		sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+		if err != nil {
+			t.Fatalf("NewSQLiteBackend: %v", err)
+		}
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		defer func() { _ = logMgr.Close() }()
+
+		cfg := config.DefaultConfig()
+		cfg.Logging.Enabled = true
+		cfg.VoiceSubtitles.Enabled = false
+		cfg.SetVoiceDetectionEnabled(true)
+
+		var segCfg stt.SegmenterConfig
+		eng := &mockSTTCoalesceEngine{
+			handler: func(_ []float32, idx int) stt.Transcript {
+				if idx == 0 {
+					return stt.Transcript{Text: "Slow CPU part one", DetectedLang: "en", AudioDuration: time.Second, Latency: 1800 * time.Millisecond}
+				}
+				return stt.Transcript{Text: "part two", DetectedLang: "en", AudioDuration: time.Second, Latency: 1800 * time.Millisecond}
+			},
+		}
+
+		sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+		sess.SetEventLogger(logMgr)
+		sess.SetSTTModelDir(t.TempDir())
+		sess.SetSTTFactories(
+			func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+			func(scfg stt.SegmenterConfig) (stt.Segmenter, error) {
+				segCfg = scfg
+				return &mockSTTSegmenter{cfg: scfg}, nil
+			},
+		)
+
+		baseTime := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		now := baseTime
+		sess.sttNowFunc = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		coalescer := sess.ensureSTTLogCoalescer()
+		coalescer.settleOverride = 25 * time.Millisecond
+
+		if err := sess.Start(); err != nil {
+			t.Fatalf("sess.Start: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		segCfg.OnSegment(makeTestPCM(16000, 0.1))
+		clockMu.Lock()
+		now = baseTime.Add(1500 * time.Millisecond)
+		clockMu.Unlock()
+		segCfg.OnSegment(makeTestPCM(16000, 0.1))
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			res, _ := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+			if res.TotalCount == 1 && res.Entries[0].RawText == "Slow CPU part one part two" {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		time.Sleep(80 * time.Millisecond)
+
+		if eng.CallCount() != 2 {
+			t.Fatalf("expected slow-CPU guard to skip refinement (2 calls total), got %d", eng.CallCount())
+		}
+		res, _ := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+		if res.TotalCount != 1 || res.Entries[0].RawText != "Slow CPU part one part two" || strings.Contains(res.Entries[0].OutcomeDetail, "refined") {
+			t.Fatalf("expected unrefined merged row preserved, got %+v", res.Entries)
+		}
+	})
+
+	t.Run("truncation_hallucination_guard_preserves_merged_text", func(t *testing.T) {
+		sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+		if err != nil {
+			t.Fatalf("NewSQLiteBackend: %v", err)
+		}
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		defer func() { _ = logMgr.Close() }()
+
+		cfg := config.DefaultConfig()
+		cfg.Logging.Enabled = true
+		cfg.VoiceSubtitles.Enabled = false
+		cfg.SetVoiceDetectionEnabled(true)
+
+		var segCfg stt.SegmenterConfig
+		eng := &mockSTTCoalesceEngine{
+			handler: func(_ []float32, idx int) stt.Transcript {
+				switch idx {
+				case 0:
+					return stt.Transcript{Text: "This is a fairly long first fragment", DetectedLang: "en", AudioDuration: time.Second, Latency: 20 * time.Millisecond}
+				case 1:
+					return stt.Transcript{Text: "and this continues the exact same thought", DetectedLang: "en", AudioDuration: time.Second, Latency: 20 * time.Millisecond}
+				default:
+					return stt.Transcript{Text: "Yeah.", DetectedLang: "en", AudioDuration: 2 * time.Second, Latency: 25 * time.Millisecond}
+				}
+			},
+		}
+
+		sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+		sess.SetEventLogger(logMgr)
+		sess.SetSTTModelDir(t.TempDir())
+		sess.SetSTTFactories(
+			func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+			func(scfg stt.SegmenterConfig) (stt.Segmenter, error) {
+				segCfg = scfg
+				return &mockSTTSegmenter{cfg: scfg}, nil
+			},
+		)
+
+		baseTime := time.Date(2026, 12, 11, 17, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		now := baseTime
+		sess.sttNowFunc = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		coalescer := sess.ensureSTTLogCoalescer()
+		coalescer.settleOverride = 25 * time.Millisecond
+
+		if err := sess.Start(); err != nil {
+			t.Fatalf("sess.Start: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		segCfg.OnSegment(makeTestPCM(16000, 0.1))
+		clockMu.Lock()
+		now = baseTime.Add(1500 * time.Millisecond)
+		clockMu.Unlock()
+		segCfg.OnSegment(makeTestPCM(16000, 0.1))
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && eng.CallCount() < 3 {
+			time.Sleep(15 * time.Millisecond)
+		}
+		time.Sleep(40 * time.Millisecond)
+
+		res, _ := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true})
+		want := "This is a fairly long first fragment and this continues the exact same thought"
+		if res.TotalCount != 1 || res.Entries[0].RawText != want || strings.Contains(res.Entries[0].OutcomeDetail, "refined") {
+			t.Fatalf("expected hallucination truncation guard to keep %q, got %+v", want, res.Entries)
+		}
+	})
+
+	t.Run("clear_and_close_cancel_pending_timers_cleanly", func(t *testing.T) {
+		sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+		if err != nil {
+			t.Fatalf("NewSQLiteBackend: %v", err)
+		}
+		logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+		defer func() { _ = logMgr.Close() }()
+
+		cfg := config.DefaultConfig()
+		cfg.Logging.Enabled = true
+		cfg.VoiceSubtitles.Enabled = false
+		cfg.SetVoiceDetectionEnabled(true)
+
+		eng := &mockSTTCoalesceEngine{
+			handler: func(_ []float32, _ int) stt.Transcript {
+				return stt.Transcript{Text: "pending thought", DetectedLang: "en", AudioDuration: time.Second, Latency: 20 * time.Millisecond}
+			},
+		}
+
+		sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+		sess.SetEventLogger(logMgr)
+		sess.SetSTTModelDir(t.TempDir())
+		sess.SetSTTFactories(
+			func(_, _ string, _ int, _ bool) (stt.Engine, error) { return eng, nil },
+			func(scfg stt.SegmenterConfig) (stt.Segmenter, error) { return &mockSTTSegmenter{cfg: scfg}, nil },
+		)
+
+		if err := sess.Start(); err != nil {
+			t.Fatalf("sess.Start: %v", err)
+		}
+		sess.processUtteranceSamplesWithID(makeTestPCM(16000, 0.1), "")
+		sess.processUtteranceSamplesWithID(makeTestPCM(16000, 0.1), "")
+
+		sess.ClearVoiceSubtitles()
+		if err := sess.Close(); err != nil {
+			t.Fatalf("sess.Close: %v", err)
+		}
+	})
+}

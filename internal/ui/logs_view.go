@@ -2993,6 +2993,40 @@ func (v *LogsView) subscribeLiveTail() {
 				} else if filter.OutcomeMode == eventlog.FilterOutcomeSpokenOnly || filter.OutcomeMode == eventlog.FilterOutcomeDroppedQueue {
 					v.RefreshQuery()
 				}
+
+			case eventlog.LiveUpdateUpdate:
+				v.mu.Lock()
+				tabActive := v.tabActive && !v.closed
+				updated := false
+				for i := range v.entries {
+					if v.entries[i].ID == ev.EventID {
+						v.entries[i].RawText = ev.Content.RawText
+						v.entries[i].TranslatedText = ev.Content.TranslatedText
+						v.entries[i].SourceLang = ev.Content.SourceLang
+						v.entries[i].OutcomeDetail = ev.Content.OutcomeDetail
+						v.entries[i].UpdatedAt = ev.Content.UpdatedAt
+						updated = true
+						break
+					}
+				}
+				v.mu.Unlock()
+
+				if !tabActive {
+					v.mu.Lock()
+					v.renderDirty = true
+					v.mu.Unlock()
+					return
+				}
+
+				if updated {
+					if filter.TextQuery != "" {
+						v.RefreshQuery()
+						return
+					}
+					v.scheduleLiveRender()
+				} else if filter.TextQuery != "" {
+					v.RefreshQuery()
+				}
 			}
 		})
 
@@ -3427,7 +3461,10 @@ func (v *LogsView) renderEntries() {
 
 			var rowObj fyne.CanvasObject
 			var rowRef *cachedLogRow
-			if ok && cached != nil && cached.root != nil && cached.grouped == isGrouped {
+			if ok && cached != nil && cached.root != nil && cached.grouped == isGrouped &&
+				cached.entry.RawText == entry.RawText &&
+				cached.entry.TranslatedText == entry.TranslatedText &&
+				cached.entry.SourceLang == entry.SourceLang {
 				// In-place update of TTS status icon if outcome changed
 				if cached.entry.Spoken != entry.Spoken || cached.entry.Outcome != entry.Outcome || cached.entry.OutcomeDetail != entry.OutcomeDetail || cached.entry.Speed != entry.Speed {
 					cached.entry = entry

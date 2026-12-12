@@ -641,6 +641,13 @@ func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStream
 				EventID: ev.EventID,
 				Update:  &upd,
 			})
+		case eventlog.LiveUpdateUpdate:
+			upd := ev.Content
+			fn(ws.OverlayStreamEvent{
+				Kind:    string(eventlog.LiveUpdateUpdate),
+				EventID: ev.EventID,
+				Content: &upd,
+			})
 		}
 	})
 	return func() {
