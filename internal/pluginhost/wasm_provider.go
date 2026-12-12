@@ -26,7 +26,7 @@ const (
 	pagesPerMB            = 16
 	defaultWasmTimeout    = 5 * time.Second
 	configActionTimeout   = 20 * time.Second
-	wasmActionTimeout     = 30 * time.Second
+	wasmActionTimeout     = 60 * time.Second
 	wasmShutdownTimeout   = 1 * time.Second
 	minTimerInterval      = 250 * time.Millisecond
 	maxTimersPerPlugin    = 16
@@ -272,6 +272,14 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 		timeout = configActionTimeout
 	case *pluginv1.HostEnvelope_RunAction:
 		timeout = wasmActionTimeout
+	case *pluginv1.HostEnvelope_OnTimer:
+		if b.entry != nil {
+			b.entry.mu.RLock()
+			if b.entry.manifest != nil && b.entry.manifest.GetPermissions().GetUseLlm() {
+				timeout = wasmActionTimeout
+			}
+			b.entry.mu.RUnlock()
+		}
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		if rem := time.Until(deadline); rem > 0 && rem < timeout {
@@ -403,7 +411,7 @@ func (b *wasmBackend) SetTimer(timerID, ctxStr string, intervalMs uint32) *plugi
 			case <-tCtx.Done():
 				return
 			case <-ticker.C:
-				_, err := b.Dispatch(tCtx, &pluginv1.HostEnvelope{
+				_, err := b.Dispatch(b.lifeCtx, &pluginv1.HostEnvelope{
 					Payload: &pluginv1.HostEnvelope_OnTimer{
 						OnTimer: &pluginv1.OnTimerRequest{
 							TimerId: cleanID,
@@ -411,7 +419,10 @@ func (b *wasmBackend) SetTimer(timerID, ctxStr string, intervalMs uint32) *plugi
 						},
 					},
 				})
-				if err != nil && tCtx.Err() == nil {
+				if tCtx.Err() != nil {
+					return
+				}
+				if err != nil {
 					b.entry.logs.Append("timer error: " + err.Error())
 					b.stopAllTimers()
 					return
