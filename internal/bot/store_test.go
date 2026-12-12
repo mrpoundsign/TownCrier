@@ -421,3 +421,28 @@ func TestStoreSessionVarsPersistAcrossReopen(t *testing.T) {
 	defer func() { _ = reopened2.Close() }()
 	require.Empty(t, reopened2.ListGlobalVars(true))
 }
+
+func TestStoreStreamIdentityYouTubeCanonicalization(t *testing.T) {
+	t.Parallel()
+
+	const ucID = "UC1234567890abcdefghij"
+	wantHandle := "youtube:@alice"
+	for _, raw := range []string{"@alice", "alice", "https://www.youtube.com/@alice", "https://youtube.com/@alice/live", "https://youtube.com/@alice/streams"} {
+		require.Equal(t, wantHandle, NormalizeStreamIdentity("youtube", raw), "input=%q", raw)
+	}
+	wantUC := "youtube:channel/uc1234567890abcdefghij"
+	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", ucID))
+	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", "https://www.youtube.com/channel/"+ucID))
+
+	merged := MergeStreamIdentities("", "twitch:Alice", "youtube:https://www.youtube.com/@alice/live", "youtube:@alice")
+	require.Equal(t, `["twitch:alice","youtube:@alice"]`, merged)
+
+	// Legacy raw stored tokens still match canonical inputs.
+	require.True(t, StreamIdentityMatches("youtube:https://www.youtube.com/@alice", "youtube", "@alice"))
+	require.True(t, StreamIdentityMatches("youtube:https://www.youtube.com/@alice", "youtube", "alice"))
+	require.True(t, StreamIdentityMatches("youtube:channel/"+ucID, "youtube", ucID))
+	require.False(t, StreamIdentityMatches("youtube:@alice", "youtube", "@bob"))
+
+	require.True(t, StreamIdentityMatchesAny("youtube:https://www.youtube.com/@alice", "youtube:@alice"))
+	require.False(t, StreamIdentityMatchesAny("youtube:@alice", "youtube:@bob"))
+}

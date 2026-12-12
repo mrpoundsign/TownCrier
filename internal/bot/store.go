@@ -345,13 +345,60 @@ func (s *Store) SetStreamLastLive(t time.Time) error {
 	return s.setMetaTime(metaKeyStreamLastLive, t)
 }
 
+func canonicalYouTubeChannel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "watch?v=") || strings.Contains(lower, "/live/") || strings.Contains(lower, "youtu.be/") || strings.Contains(lower, "/shorts/") {
+		return lower
+	}
+	trimmed := strings.TrimPrefix(lower, "https://")
+	trimmed = strings.TrimPrefix(trimmed, "http://")
+	trimmed = strings.TrimPrefix(trimmed, "www.")
+	trimmed = strings.TrimPrefix(trimmed, "m.")
+	trimmed = strings.TrimPrefix(trimmed, "youtube.com/")
+	trimmed = strings.TrimRight(trimmed, "/")
+	for _, suffix := range []string{"/live", "/streams"} {
+		if before, ok := strings.CutSuffix(trimmed, suffix); ok {
+			trimmed = before
+			break
+		}
+	}
+	trimmed = strings.TrimRight(trimmed, "/")
+	if strings.HasPrefix(trimmed, "channel/") {
+		return trimmed
+	}
+	if strings.HasPrefix(trimmed, "uc") && len(trimmed) >= 20 && !strings.Contains(trimmed, " ") {
+		return "channel/" + trimmed
+	}
+	trimmed = strings.TrimLeft(trimmed, "@")
+	if trimmed == "" {
+		return ""
+	}
+	return "@" + trimmed
+}
+
 // NormalizeStreamIdentity builds a canonical "platform:channel" identity string.
 func NormalizeStreamIdentity(platform, channel string) string {
 	p := strings.ToLower(strings.TrimSpace(platform))
 	if p == "" {
 		return ""
 	}
-	return p + ":" + strings.ToLower(strings.TrimSpace(channel))
+	ch := strings.ToLower(strings.TrimSpace(channel))
+	if p == "youtube" {
+		ch = canonicalYouTubeChannel(ch)
+	}
+	return p + ":" + ch
+}
+
+func canonicalizeStoredIdentityToken(tok string) string {
+	clean := strings.ToLower(strings.TrimSpace(tok))
+	if p, ch, ok := strings.Cut(clean, ":"); ok {
+		return NormalizeStreamIdentity(p, ch)
+	}
+	return clean
 }
 
 func parseStreamIdentities(raw string) []string {
@@ -373,7 +420,7 @@ func MergeStreamIdentities(existing string, entries ...string) string {
 	seen := make(map[string]struct{})
 	var merged []string
 	add := func(tok string) {
-		clean := strings.ToLower(strings.TrimSpace(tok))
+		clean := canonicalizeStoredIdentityToken(tok)
 		if clean == "" {
 			return
 		}
@@ -407,7 +454,12 @@ func StreamIdentityMatches(stored, platform, channel string) bool {
 	if target == "" {
 		return false
 	}
-	return slices.Contains(parseStreamIdentities(stored), target)
+	for _, tok := range parseStreamIdentities(stored) {
+		if canonicalizeStoredIdentityToken(tok) == target {
+			return true
+		}
+	}
+	return false
 }
 
 // StreamIdentityMatchesAny reports whether stored shares at least one identity token with candidate.
@@ -416,9 +468,14 @@ func StreamIdentityMatchesAny(stored, candidate string) bool {
 	if len(candList) == 0 {
 		return false
 	}
-	storedList := parseStreamIdentities(stored)
+	storedSet := make(map[string]struct{})
+	for _, sTok := range parseStreamIdentities(stored) {
+		if canon := canonicalizeStoredIdentityToken(sTok); canon != "" {
+			storedSet[canon] = struct{}{}
+		}
+	}
 	for _, c := range candList {
-		if slices.Contains(storedList, c) {
+		if _, ok := storedSet[canonicalizeStoredIdentityToken(c)]; ok {
 			return true
 		}
 	}

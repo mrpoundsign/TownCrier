@@ -283,13 +283,16 @@ func (e *Engine) declaredSessionDefaults() []VarEntry {
 	return out
 }
 
-func (e *Engine) syncDeclaredSessionVars() {
+func (e *Engine) syncDeclaredSessionVars() error {
 	if e.store == nil {
-		return
+		return nil
 	}
 	for _, v := range e.declaredSessionDefaults() {
-		_ = e.store.SetGlobalVarIfAbsent(v.Key, v.Kind, v.Value, true)
+		if err := e.store.SetGlobalVarIfAbsent(v.Key, v.Kind, v.Value, true); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // SessionBindingMismatched reports whether a stored session binding conflicts with targetID/targetStartedAt.
@@ -348,7 +351,9 @@ func (e *Engine) BindStreamSession(sessionID int64, startedAt time.Time, streamI
 	if SessionBindingMismatched(storedSID, storedStartedAt, sessionID, startedAt) {
 		return e.OnStreamSessionStarted(sessionID, startedAt, streamIdentity)
 	}
-	e.syncDeclaredSessionVars()
+	if err := e.syncDeclaredSessionVars(); err != nil {
+		return err
+	}
 	if sessionID > 0 {
 		if err := e.store.SetSessionID(sessionID); err != nil {
 			return err
@@ -386,7 +391,9 @@ func (e *Engine) OnStreamSessionResumed(sessionID int64, startedAt time.Time, st
 		return e.OnStreamSessionStarted(sessionID, startedAt, streamIdentity)
 	}
 
-	e.syncDeclaredSessionVars()
+	if err := e.syncDeclaredSessionVars(); err != nil {
+		return err
+	}
 	if sessionID > 0 {
 		if err := e.store.SetSessionID(sessionID); err != nil {
 			return err
