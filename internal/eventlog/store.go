@@ -644,6 +644,26 @@ func (m *Manager) WriteSnapshot(w io.Writer) error {
 	return errors.New("primary backend does not support database snapshots")
 }
 
+// CompactHistoricalSTT coalesces fragmented historical STT rows on the primary SQLite backend,
+// creating a self-contained SQLite backup first when dryRun is false and rows will be modified.
+func (m *Manager) CompactHistoricalSTT(ctx context.Context, dryRun bool) (STTCompactResult, error) {
+	if m == nil {
+		return STTCompactResult{}, errors.New("event log manager is nil")
+	}
+	m.mu.RLock()
+	if m.closed || len(m.backends) == 0 {
+		m.mu.RUnlock()
+		return STTCompactResult{}, errors.New("no active event log backend")
+	}
+	primary := m.backends[0]
+	m.mu.RUnlock()
+
+	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
+		return sqlBackend.CompactHistoricalSTT(ctx, dryRun)
+	}
+	return STTCompactResult{}, errors.New("primary backend does not support historical STT compaction")
+}
+
 // PruneNow executes retention pruning across all backends using the Manager's current RetentionPolicy.
 func (m *Manager) PruneNow(ctx context.Context) (int64, error) {
 	m.mu.RLock()

@@ -440,9 +440,16 @@ func ensureColumns(db *sql.DB, tableName string, specs []columnSpec) error {
 // createPreMigrationBackup flushes any pending WAL frames into cleanFile, copies cleanFile to a
 // versioned backup file in the same directory, and rotates backups so at most maxDBBackups (5) remain.
 func createPreMigrationBackup(db *sql.DB, cleanFile string, oldVersion int) error {
+	_, err := createBackupFile(db, cleanFile, oldVersion)
+	return err
+}
+
+// createBackupFile flushes any pending WAL frames into cleanFile, copies cleanFile to a
+// versioned backup file in the same directory, rotates backups, and returns the created backup path.
+func createBackupFile(db *sql.DB, cleanFile string, oldVersion int) (string, error) {
 	info, err := os.Stat(cleanFile)
 	if err != nil || info.Size() == 0 {
-		return nil
+		return "", nil
 	}
 
 	// Flush WAL into the main DB file so the copied file is 100% self-contained.
@@ -470,10 +477,13 @@ func createPreMigrationBackup(db *sql.DB, cleanFile string, oldVersion int) erro
 	}
 
 	if err := copyFileContents(cleanFile, backupPath); err != nil {
-		return err
+		return "", err
 	}
 
-	return pruneOldBackups(dir, stem, maxDBBackups)
+	if err := pruneOldBackups(dir, stem, maxDBBackups); err != nil {
+		return backupPath, err
+	}
+	return backupPath, nil
 }
 
 func copyFileContents(src, dst string) error {

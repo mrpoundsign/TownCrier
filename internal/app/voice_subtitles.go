@@ -1847,6 +1847,23 @@ func (s *Session) processSTTRefineJob(job sttRefineJob) {
 	})
 }
 
+// CompactHistoricalSTTLogs coalesces fragmented historical STT rows in the event log
+// (creating an automatic self-contained SQLite backup first when dryRun is false and rows change).
+func (s *Session) CompactHistoricalSTTLogs(ctx context.Context, dryRun bool) (eventlog.STTCompactResult, error) {
+	elog := s.EventLogger()
+	if elog == nil {
+		return eventlog.STTCompactResult{}, errors.New("event log unavailable")
+	}
+	if !dryRun {
+		s.sealSTTLogCoalescer(false)
+	}
+	res, err := elog.CompactHistoricalSTT(ctx, dryRun)
+	if err == nil && !dryRun && res.RowsRemoved > 0 && s.wsServer != nil {
+		s.wsServer.BroadcastOverlayReload()
+	}
+	return res, err
+}
+
 func (s *Session) translateSTTSubLines(ctx context.Context, cfg *config.Config, text string, detectedLang string) ([]ws.SubtitleLine, error) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {

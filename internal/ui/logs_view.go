@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image/color"
 	"log"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -178,6 +179,7 @@ type LogsView struct {
 	showChatInputCheck   *widget.Check
 	groupMessagesCheck   *widget.Check
 	pruneBtn             *widget.Button
+	coalesceSTTBtn       *widget.Button
 	storageStatsRow      *fyne.Container
 	addLiveLogBtn        *widget.Button
 	disabledBanner       *fyne.Container
@@ -1580,6 +1582,11 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 	})
 	v.pruneBtn.Importance = widget.MediumImportance
 
+	v.coalesceSTTBtn = widget.NewButtonWithIcon("Coalesce STT Logs", theme.HistoryIcon(), func() {
+		v.triggerHistoricalSTTCoalesce()
+	})
+	v.coalesceSTTBtn.Importance = widget.MediumImportance
+
 	defaultScalePct := NormalizeChatScale(cfg.Logging.ChatScale)
 	v.chatScaleCustomEntry = widget.NewEntry()
 	v.chatScaleCustomEntry.SetPlaceHolder("50-300")
@@ -1679,6 +1686,7 @@ func (v *LogsView) BuildRetentionCard() *SectionCard {
 		v.chatScaleSel.Disable()
 		v.chatScaleCustomEntry.Disable()
 		v.pruneBtn.Disable()
+		v.coalesceSTTBtn.Disable()
 	}
 
 	v.animateEmotesCheck = widget.NewCheck("Animate Emotes in Logs & Activity Feed", func(checked bool) {
@@ -1854,7 +1862,7 @@ func (v *LogsView) refreshStorageStats() {
 
 // BuildStorageMaintenanceCard constructs the SQLite storage summary and manual cleanup card for Settings -> Event Logs.
 func (v *LogsView) BuildStorageMaintenanceCard() *SectionCard {
-	if v.pruneBtn == nil {
+	if v.pruneBtn == nil || v.coalesceSTTBtn == nil {
 		_ = v.BuildRetentionCard()
 	}
 	v.storageStatsRow = container.NewGridWithColumns(3)
@@ -1864,11 +1872,16 @@ func (v *LogsView) BuildStorageMaintenanceCard() *SectionCard {
 	pruneDesc.Wrapping = fyne.TextWrapWord
 	pruneRow := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(container.NewThemeOverride(v.pruneBtn, sharedDangerButtonTheme)), container.NewThemeOverride(pruneDesc, sharedSubtleTextTheme)))
 
+	coalesceDesc := widget.NewLabel("Merge fragmented historical voice (STT) rows across mid-sentence pauses (creates an automatic SQLite backup first).")
+	coalesceDesc.Wrapping = fyne.TextWrapWord
+	coalesceRow := NewRowCard(container.NewBorder(nil, nil, nil, container.NewCenter(v.coalesceSTTBtn), container.NewThemeOverride(coalesceDesc, sharedSubtleTextTheme)))
+
 	body := container.NewVBox(
 		NewSubsectionHeader("Database Footprint"),
 		v.storageStatsRow,
 		NewSubsectionHeader("Manual Cleanup"),
 		pruneRow,
+		coalesceRow,
 	)
 	return NewSectionCard("Storage & Database Maintenance", "Monitor local event log storage and prune expired records on demand", body)
 }
@@ -1881,6 +1894,75 @@ func (v *LogsView) syncLogSTTWhenOfflineEnabled(loggingEnabled, logSTTEnabled bo
 		v.logSTTWhenOfflineCheck.Enable()
 	} else {
 		v.logSTTWhenOfflineCheck.Disable()
+	}
+}
+
+func (v *LogsView) triggerHistoricalSTTCoalesce() {
+	if v.session == nil {
+		return
+	}
+	preview, err := v.session.CompactHistoricalSTTLogs(context.Background(), true)
+	if err != nil {
+		v.setStatus("STT log coalesce error: " + err.Error())
+		if v.window != nil {
+			dialog.ShowError(err, v.window)
+		}
+		return
+	}
+	if preview.RowsRemoved == 0 {
+		msg := "Historical STT logs are already clean — no fragmented rows found."
+		v.setStatus(msg)
+		if v.window != nil {
+			dialog.ShowInformation("Coalesce STT Logs", msg, v.window)
+		}
+		return
+	}
+	if v.window == nil {
+		v.applyHistoricalSTTCoalesce()
+		return
+	}
+	confirmMsg := fmt.Sprintf(
+		"Merge %d fragmented voice (STT) rows across %d thought groups?\n\nSTT rows: %d -> %d (-%d rows).\n\nA full SQLite backup will be created automatically alongside events.db before any rows are modified.",
+		preview.RowsRemoved+preview.MergedGroups,
+		preview.MergedGroups,
+		preview.ScannedRows,
+		preview.AfterRows,
+		preview.RowsRemoved,
+	)
+	dialog.ShowConfirm("Coalesce Historical STT Logs", confirmMsg, func(ok bool) {
+		if ok {
+			v.applyHistoricalSTTCoalesce()
+		}
+	}, v.window)
+}
+
+func (v *LogsView) applyHistoricalSTTCoalesce() {
+	if v.session == nil {
+		return
+	}
+	res, err := v.session.CompactHistoricalSTTLogs(context.Background(), false)
+	if err != nil {
+		v.setStatus("STT log coalesce error: " + err.Error())
+		if v.window != nil {
+			dialog.ShowError(err, v.window)
+		}
+		return
+	}
+	if v.subTabs != nil {
+		v.RefreshQuery()
+	}
+	v.refreshStorageStats()
+	if res.RowsRemoved == 0 {
+		v.setStatus("Historical STT logs are already clean — no fragmented rows found.")
+		return
+	}
+	msg := fmt.Sprintf("Coalesced %d fragmented STT rows into %d entries (%d -> %d).", res.RowsRemoved+res.MergedGroups, res.MergedGroups, res.ScannedRows, res.AfterRows)
+	if res.BackupPath != "" {
+		msg += " Backup saved: " + filepath.Base(res.BackupPath)
+	}
+	v.setStatus(msg)
+	if v.window != nil {
+		dialog.ShowInformation("Coalesce STT Logs Complete", msg, v.window)
 	}
 }
 
@@ -1933,6 +2015,13 @@ func (v *LogsView) SyncLoggingState(enabled bool) {
 				v.pruneBtn.Enable()
 			} else {
 				v.pruneBtn.Disable()
+			}
+		}
+		if v.coalesceSTTBtn != nil {
+			if enabled {
+				v.coalesceSTTBtn.Enable()
+			} else {
+				v.coalesceSTTBtn.Disable()
 			}
 		}
 		if v.disabledBanner != nil {

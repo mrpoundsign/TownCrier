@@ -3614,3 +3614,99 @@ func TestLogsViewLiveUpdateContentRebuildsSTTEntryInPlace(t *testing.T) {
 		t.Fatalf("expected rowCache to rebuild row for stt-live-1, got same=%v entry=%+v", afterCached == initialCached, afterCached)
 	}
 }
+
+func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+	w := testApp.NewWindow("logs-stt-coalesce")
+	defer w.Close()
+
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "events.db")
+	sqlStore, err := eventlog.NewSQLiteBackend(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+	defer func() { _ = logMgr.Close() }()
+
+	base := time.Date(2026, 12, 11, 22, 0, 0, 0, time.UTC)
+	for _, entry := range []*eventlog.Entry{
+		{
+			ID:            "hist-stt-1",
+			SessionID:     5,
+			CreatedAt:     base,
+			UpdatedAt:     base,
+			Platform:      "stt",
+			Kind:          "stt",
+			RawText:       "Testing one two",
+			SourceLang:    "en",
+			Outcome:       eventlog.OutcomeSTT,
+			OutcomeDetail: "en • 80ms",
+		},
+		{
+			ID:            "hist-stt-2",
+			SessionID:     5,
+			CreatedAt:     base.Add(2500 * time.Millisecond),
+			UpdatedAt:     base.Add(2500 * time.Millisecond),
+			Platform:      "stt",
+			Kind:          "stt",
+			RawText:       "three four.",
+			SourceLang:    "en",
+			Outcome:       eventlog.OutcomeSTT,
+			OutcomeDetail: "en • 90ms",
+		},
+	} {
+		if err := logMgr.Append(ctx, entry); err != nil {
+			t.Fatalf("Append %s: %v", entry.ID, err)
+		}
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = true
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	sess.SetEventLogger(logMgr)
+	defer func() { _ = sess.Close() }()
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	if lv.Build() == nil {
+		t.Fatal("expected non-nil LogsView.Build()")
+	}
+	if card := lv.BuildStorageMaintenanceCard(); card == nil {
+		t.Fatal("expected non-nil BuildStorageMaintenanceCard")
+	}
+	if lv.coalesceSTTBtn == nil || lv.coalesceSTTBtn.Disabled() {
+		t.Fatal("expected coalesceSTTBtn to be initialized and enabled when logging is enabled")
+	}
+	lv.SyncLoggingState(false)
+	if !lv.coalesceSTTBtn.Disabled() {
+		t.Fatal("expected coalesceSTTBtn disabled when logging is disabled")
+	}
+	lv.SyncLoggingState(true)
+	if lv.coalesceSTTBtn.Disabled() {
+		t.Fatal("expected coalesceSTTBtn re-enabled when logging is enabled")
+	}
+
+	lv.showSTTCheck.SetChecked(true)
+	// Avoid modal dialog blocking in headless unit test by testing applyHistoricalSTTCoalesce directly with window=nil
+	lv.window = nil
+	var statusMsg string
+	lv.onStatus = func(s string) { statusMsg = s }
+	lv.applyHistoricalSTTCoalesce()
+
+	res, err := logMgr.Query(ctx, eventlog.QueryFilter{ShowSTT: true, KindFilter: "stt"})
+	if err != nil || res.TotalCount != 1 {
+		t.Fatalf("expected 1 coalesced STT entry after apply, got %+v (err=%v)", res, err)
+	}
+	if res.Entries[0].RawText != "Testing one two three four." {
+		t.Fatalf("unexpected coalesced RawText: %q", res.Entries[0].RawText)
+	}
+	if backups, err := logMgr.ListBackupInfos(); err != nil || len(backups) != 1 {
+		t.Fatalf("expected 1 automatic backup file created, got %+v (err=%v)", backups, err)
+	}
+	if !strings.Contains(statusMsg, "Coalesced") || !strings.Contains(statusMsg, "Backup saved:") {
+		t.Fatalf("unexpected status message: %q", statusMsg)
+	}
+}
