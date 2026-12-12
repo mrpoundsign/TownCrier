@@ -163,6 +163,16 @@ type OutcomeUpdate struct {
 	UpdatedAt     time.Time    `json:"updated_at"`
 }
 
+// ContentUpdate describes an in-place content/translation update for an existing Entry
+// (e.g. coalescing or refining a multi-fragment STT utterance).
+type ContentUpdate struct {
+	RawText        string    `json:"raw_text"`
+	TranslatedText string    `json:"translated_text,omitempty"`
+	SourceLang     string    `json:"source_lang,omitempty"`
+	OutcomeDetail  string    `json:"outcome_detail,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
 // OutcomeFilterMode categorizes high-level status filters in the search UI.
 type OutcomeFilterMode string
 

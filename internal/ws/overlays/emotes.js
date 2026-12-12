@@ -590,6 +590,35 @@
     trimChatFeed(feed, maxRows, scrollDirection);
   }
 
+  function updateChatMessage(feed, eventId, content) {
+    if (!feed || !eventId || !content) return false;
+    const row = feed.querySelector('[data-id="' + CSS.escape(eventId) + '"]');
+    if (!row) return false;
+    const oldTexts = row.querySelectorAll(':scope > .text, :scope > .trans');
+    for (let i = 0; i < oldTexts.length; i++) {
+      row.removeChild(oldTexts[i]);
+    }
+    let plat = 'stt';
+    const platEl = row.querySelector('.plat');
+    if (platEl && platEl.classList) {
+      const classes = platEl.classList;
+      for (let i = 0; i < classes.length; i++) {
+        if (classes[i] !== 'plat') {
+          plat = classes[i];
+          break;
+        }
+      }
+    }
+    const syntheticEntry = {
+      raw_text: content.raw_text || '',
+      translated_text: content.translated_text || '',
+      emotes: []
+    };
+    const parsedAction = parseActionMessage(syntheticEntry);
+    buildChatBody(syntheticEntry, parsedAction, plat, row);
+    return true;
+  }
+
   window.TownCrierOverlay = {
     platformSVG: platformSVG,
     createPlatformBadge: createPlatformBadge,
@@ -599,6 +628,7 @@
     eventCategory: eventCategory,
     msgExtraClasses: msgExtraClasses,
     chatGroupKey: chatGroupKey,
-    appendChatMessage: appendChatMessage
+    appendChatMessage: appendChatMessage,
+    updateChatMessage: updateChatMessage
   };
 })();

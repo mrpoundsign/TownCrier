@@ -18,6 +18,7 @@ type Backend interface {
 	Name() string
 	Append(ctx context.Context, entry *Entry) error
 	UpdateOutcome(ctx context.Context, id string, update OutcomeUpdate) error
+	UpdateContent(ctx context.Context, id string, update ContentUpdate) error
 	Query(ctx context.Context, filter QueryFilter) (*QueryResult, error)
 	Summarize(ctx context.Context, filter QueryFilter) (*QuerySummary, error)
 	StartSession(ctx context.Context, startedAt time.Time, platform, channel string) (*StreamSession, error)
@@ -37,6 +38,11 @@ type BaseSink struct{}
 
 // UpdateOutcome is a no-op returning nil for stateless sinks that do not track outcome updates.
 func (BaseSink) UpdateOutcome(context.Context, string, OutcomeUpdate) error {
+	return nil
+}
+
+// UpdateContent is a no-op returning nil for stateless sinks that do not track content updates.
+func (BaseSink) UpdateContent(context.Context, string, ContentUpdate) error {
 	return nil
 }
 
@@ -101,6 +107,7 @@ type LiveUpdateKind string
 const (
 	LiveUpdateAppend  LiveUpdateKind = "append"
 	LiveUpdateOutcome LiveUpdateKind = "outcome"
+	LiveUpdateUpdate  LiveUpdateKind = "update"
 )
 
 // LiveUpdate represents a real-time event pushed to Live Tail subscribers.
@@ -109,6 +116,7 @@ type LiveUpdate struct {
 	Entry   *Entry
 	EventID string
 	Update  OutcomeUpdate
+	Content ContentUpdate
 }
 
 // DefaultDBPath returns the standard on-disk SQLite event log path in the user's config directory.
@@ -331,6 +339,51 @@ func (m *Manager) UpdateOutcome(ctx context.Context, id string, update OutcomeUp
 			Kind:    LiveUpdateOutcome,
 			EventID: id,
 			Update:  update,
+		}
+		for _, fn := range subs {
+			fn(ev)
+		}
+	}
+
+	return firstErr
+}
+
+// UpdateContent updates the raw text, translation, source language, and outcome detail of an existing Entry
+// across all backends and broadcasts the update to Live Tail subscribers.
+func (m *Manager) UpdateContent(ctx context.Context, id string, update ContentUpdate) error {
+	if id == "" {
+		return nil
+	}
+
+	m.mu.RLock()
+	if m.closed || !m.enabled {
+		m.mu.RUnlock()
+		return nil
+	}
+	backends := make([]Backend, len(m.backends))
+	copy(backends, m.backends)
+	subs := make([]func(LiveUpdate), 0, len(m.subs))
+	for _, fn := range m.subs {
+		subs = append(subs, fn)
+	}
+	m.mu.RUnlock()
+
+	if update.UpdatedAt.IsZero() {
+		update.UpdatedAt = time.Now().UTC()
+	}
+
+	var firstErr error
+	for _, b := range backends {
+		if err := b.UpdateContent(ctx, id, update); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	if len(subs) > 0 {
+		ev := LiveUpdate{
+			Kind:    LiveUpdateUpdate,
+			EventID: id,
+			Content: update,
 		}
 		for _, fn := range subs {
 			fn(ev)

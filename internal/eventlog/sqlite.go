@@ -1513,6 +1513,32 @@ WHERE id = ?;
 	return err
 }
 
+// UpdateContent updates raw_text, translated_text, source_lang, outcome_detail, and updated_at in place.
+func (s *SQLiteBackend) UpdateContent(ctx context.Context, id string, update ContentUpdate) error {
+	if strings.TrimSpace(id) == "" {
+		return nil
+	}
+	updatedAt := update.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.db == nil {
+		return errors.New("sqlite backend is closed")
+	}
+
+	const q = `
+UPDATE event_logs
+SET raw_text = ?, translated_text = ?, source_lang = ?, outcome_detail = ?, updated_at = ?
+WHERE id = ?;
+`
+	_, err := s.db.ExecContext(ctx, q, update.RawText, update.TranslatedText, update.SourceLang, update.OutcomeDetail, updatedAt.UTC().UnixMilli(), id)
+	return err
+}
+
 func buildWhereClause(filter QueryFilter) (string, []any) {
 	var whereClauses []string
 	var args []any
