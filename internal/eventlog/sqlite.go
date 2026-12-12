@@ -445,20 +445,26 @@ func ensureColumns(db *sql.DB, tableName string, specs []columnSpec) error {
 // createPreMigrationBackup flushes any pending WAL frames into cleanFile, copies cleanFile to a
 // versioned backup file in the same directory, and rotates backups so at most maxDBBackups (5) remain.
 func createPreMigrationBackup(db *sql.DB, cleanFile string, oldVersion int) error {
-	_, err := createBackupFile(db, cleanFile, oldVersion)
+	_, err := createBackupFile(db, cleanFile, oldVersion, true)
 	return err
 }
 
 // createBackupFile flushes any pending WAL frames into cleanFile, copies cleanFile to a
-// versioned backup file in the same directory, rotates backups, and returns the created backup path.
-func createBackupFile(db *sql.DB, cleanFile string, oldVersion int) (string, error) {
+// versioned backup file in the same directory, optionally rotates backups, and returns the created backup path.
+func createBackupFile(db *sql.DB, cleanFile string, oldVersion int, pruneAfter bool) (string, error) {
 	info, err := os.Stat(cleanFile)
 	if err != nil || info.Size() == 0 {
 		return "", nil
 	}
 
 	// Flush WAL into the main DB file so the copied file is 100% self-contained.
-	_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+	var busy, logFrames, checkpointed int
+	if err := db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE);`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return "", fmt.Errorf("checkpoint WAL before backup: %w", err)
+	}
+	if busy != 0 || (logFrames >= 0 && checkpointed < logFrames) {
+		return "", fmt.Errorf("WAL checkpoint busy (%d/%d frames checkpointed); close other database readers and retry", checkpointed, logFrames)
+	}
 
 	dir := filepath.Dir(cleanFile)
 	base := filepath.Base(cleanFile)
@@ -485,8 +491,10 @@ func createBackupFile(db *sql.DB, cleanFile string, oldVersion int) (string, err
 		return "", err
 	}
 
-	if err := pruneOldBackups(dir, stem, maxDBBackups); err != nil {
-		return backupPath, err
+	if pruneAfter {
+		if err := pruneOldBackups(dir, stem, maxDBBackups); err != nil {
+			return backupPath, err
+		}
 	}
 	return backupPath, nil
 }
@@ -1550,8 +1558,119 @@ UPDATE event_logs
 SET raw_text = ?, translated_text = ?, source_lang = ?, outcome_detail = ?, updated_at = ?
 WHERE id = ?;
 `
-	_, err := s.db.ExecContext(ctx, q, update.RawText, update.TranslatedText, update.SourceLang, update.OutcomeDetail, updatedAt.UTC().UnixMilli(), id)
-	return err
+	res, err := s.db.ExecContext(ctx, q, update.RawText, update.TranslatedText, update.SourceLang, update.OutcomeDetail, updatedAt.UTC().UnixMilli(), id)
+	if err != nil {
+		return err
+	}
+	if n, raErr := res.RowsAffected(); raErr == nil && n == 0 {
+		return ErrEntryNotFound
+	}
+	return nil
+}
+
+const eventLogSelectColumns = `
+	id, session_id, created_at, updated_at, platform, channel, stream_id, stream_title, stream_orientation, kind, is_paid_event, is_action,
+	user_id, user_name, display_name, avatar_url, user_color, roles_json,
+	raw_text, emotes_json, translated_text, source_lang, spoken_text, voice_id, speed,
+	amount, unit_amount, currency, item_name, sub_tier, recipient, reward_id, reward_title,
+	months, count,
+	passed_filters, spoken, outcome, outcome_detail`
+
+func scanEventLogRow(scanner interface{ Scan(...any) error }) (Entry, error) {
+	var (
+		e           Entry
+		createdMs   int64
+		updatedMs   int64
+		isPaidInt   int
+		isActionInt int
+		rolesJSON   string
+		emotesJSON  string
+		passedInt   int
+		spokenInt   int
+		outcomeStr  string
+		speedFloat  float64
+	)
+	if err := scanner.Scan(
+		&e.ID,
+		&e.SessionID,
+		&createdMs,
+		&updatedMs,
+		&e.Platform,
+		&e.Channel,
+		&e.StreamID,
+		&e.StreamTitle,
+		&e.StreamOrientation,
+		&e.Kind,
+		&isPaidInt,
+		&isActionInt,
+		&e.UserID,
+		&e.UserName,
+		&e.DisplayName,
+		&e.AvatarURL,
+		&e.UserColor,
+		&rolesJSON,
+		&e.RawText,
+		&emotesJSON,
+		&e.TranslatedText,
+		&e.SourceLang,
+		&e.SpokenText,
+		&e.VoiceID,
+		&speedFloat,
+		&e.Amount,
+		&e.UnitAmount,
+		&e.Currency,
+		&e.ItemName,
+		&e.SubTier,
+		&e.Recipient,
+		&e.RewardID,
+		&e.RewardTitle,
+		&e.Months,
+		&e.Count,
+		&passedInt,
+		&spokenInt,
+		&outcomeStr,
+		&e.OutcomeDetail,
+	); err != nil {
+		return Entry{}, err
+	}
+
+	e.CreatedAt = time.UnixMilli(createdMs).UTC()
+	e.UpdatedAt = time.UnixMilli(updatedMs).UTC()
+	e.IsPaidOrEvent = isPaidInt != 0
+	e.IsAction = isActionInt != 0
+	e.PassedFilters = passedInt != 0
+	e.Spoken = spokenInt != 0
+	e.Speed = float32(speedFloat)
+	e.Outcome = EventOutcome(outcomeStr)
+	if rolesJSON != "" && rolesJSON != "[]" {
+		_ = json.Unmarshal([]byte(rolesJSON), &e.Roles)
+	}
+	if emotesJSON != "" && emotesJSON != "[]" {
+		_ = json.Unmarshal([]byte(emotesJSON), &e.Emotes)
+	}
+	return e, nil
+}
+
+// GetEntry returns a single event log entry by ID, or ErrEntryNotFound if absent.
+func (s *SQLiteBackend) GetEntry(ctx context.Context, id string) (*Entry, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, ErrEntryNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.db == nil {
+		return nil, errors.New("sqlite backend is closed")
+	}
+	const q = `SELECT` + eventLogSelectColumns + ` FROM event_logs WHERE id = ? LIMIT 1;`
+	e, err := scanEventLogRow(s.db.QueryRowContext(ctx, q, id))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrEntryNotFound
+		}
+		return nil, fmt.Errorf("get event log entry %q: %w", id, err)
+	}
+	return &e, nil
 }
 
 func buildWhereClause(filter QueryFilter) (string, []any) {
@@ -1922,14 +2041,7 @@ func (s *SQLiteBackend) Query(ctx context.Context, filter QueryFilter) (*QueryRe
 		orderByClause = "ORDER BY +created_at DESC, id DESC"
 	}
 
-	querySQL := `
-SELECT
-	id, session_id, created_at, updated_at, platform, channel, stream_id, stream_title, stream_orientation, kind, is_paid_event, is_action,
-	user_id, user_name, display_name, avatar_url, user_color, roles_json,
-	raw_text, emotes_json, translated_text, source_lang, spoken_text, voice_id, speed,
-	amount, unit_amount, currency, item_name, sub_tier, recipient, reward_id, reward_title,
-	months, count,
-	passed_filters, spoken, outcome, outcome_detail
+	querySQL := `SELECT` + eventLogSelectColumns + `
 FROM event_logs` + whereSQL + "\n" + orderByClause + `
 LIMIT ? OFFSET ?;`
 
@@ -1942,76 +2054,9 @@ LIMIT ? OFFSET ?;`
 
 	entries := make([]Entry, 0)
 	for rows.Next() {
-		var (
-			e          Entry
-			createdMs  int64
-			updatedMs  int64
-			isPaidInt   int
-			isActionInt int
-			rolesJSON   string
-			emotesJSON string
-			passedInt  int
-			spokenInt  int
-			outcomeStr string
-			speedFloat float64
-		)
-		if err := rows.Scan(
-			&e.ID,
-			&e.SessionID,
-			&createdMs,
-			&updatedMs,
-			&e.Platform,
-			&e.Channel,
-			&e.StreamID,
-			&e.StreamTitle,
-			&e.StreamOrientation,
-			&e.Kind,
-			&isPaidInt,
-			&isActionInt,
-			&e.UserID,
-			&e.UserName,
-			&e.DisplayName,
-			&e.AvatarURL,
-			&e.UserColor,
-			&rolesJSON,
-			&e.RawText,
-			&emotesJSON,
-			&e.TranslatedText,
-			&e.SourceLang,
-			&e.SpokenText,
-			&e.VoiceID,
-			&speedFloat,
-			&e.Amount,
-			&e.UnitAmount,
-			&e.Currency,
-			&e.ItemName,
-			&e.SubTier,
-			&e.Recipient,
-			&e.RewardID,
-			&e.RewardTitle,
-			&e.Months,
-			&e.Count,
-			&passedInt,
-			&spokenInt,
-			&outcomeStr,
-			&e.OutcomeDetail,
-		); err != nil {
+		e, err := scanEventLogRow(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan event log row: %w", err)
-		}
-
-		e.CreatedAt = time.UnixMilli(createdMs).UTC()
-		e.UpdatedAt = time.UnixMilli(updatedMs).UTC()
-		e.IsPaidOrEvent = isPaidInt != 0
-		e.IsAction = isActionInt != 0
-		e.PassedFilters = passedInt != 0
-		e.Spoken = spokenInt != 0
-		e.Speed = float32(speedFloat)
-		e.Outcome = EventOutcome(outcomeStr)
-		if rolesJSON != "" && rolesJSON != "[]" {
-			_ = json.Unmarshal([]byte(rolesJSON), &e.Roles)
-		}
-		if emotesJSON != "" && emotesJSON != "[]" {
-			_ = json.Unmarshal([]byte(emotesJSON), &e.Emotes)
 		}
 		entries = append(entries, e)
 	}

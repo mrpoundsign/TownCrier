@@ -2,10 +2,12 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -35,6 +37,7 @@ type sttUtterance struct {
 type sttRefineJob struct {
 	entryID                string
 	sessionID              int64
+	dbEpoch                uint64
 	samples                []float32
 	spokenLangs            []string
 	hasTranslation         bool
@@ -71,6 +74,7 @@ type sttActiveLogEntry struct {
 type sttLogCoalescer struct {
 	mu                 sync.Mutex
 	dbMu               sync.Mutex
+	dbEpoch            atomic.Uint64
 	active             *sttActiveLogEntry
 	isSpeaking         func() bool
 	enqueueRefine      func(sttRefineJob)
@@ -256,13 +260,14 @@ func formatSTTOutcomeDetail(sourceLang string, decodeMs int64, firedNames []stri
 	return strings.Join(detailParts, " • ")
 }
 
-func buildSTTRefineJobLocked(act *sttActiveLogEntry) (sttRefineJob, bool) {
+func (c *sttLogCoalescer) buildSTTRefineJobLocked(act *sttActiveLogEntry) (sttRefineJob, bool) {
 	if act == nil || !act.refinePending || len(act.audioSamples) == 0 {
 		return sttRefineJob{}, false
 	}
 	return sttRefineJob{
 		entryID:                act.entryID,
 		sessionID:              act.sessionID,
+		dbEpoch:                c.dbEpoch.Load(),
 		samples:                slices.Clone(act.audioSamples),
 		spokenLangs:            slices.Clone(act.spokenLangs),
 		hasTranslation:         act.hasTranslation,
@@ -298,7 +303,7 @@ func (c *sttLogCoalescer) onSettleTimer(entryID string, gen uint64, retries int)
 		c.mu.Unlock()
 		return
 	}
-	job, hasJob := buildSTTRefineJobLocked(act)
+	job, hasJob := c.buildSTTRefineJobLocked(act)
 	act.settleTimer = nil
 	c.active = nil
 	c.mu.Unlock()
@@ -323,7 +328,7 @@ func (c *sttLogCoalescer) Seal(enqueueRefine bool) {
 	var job sttRefineJob
 	var hasJob bool
 	if enqueueRefine {
-		job, hasJob = buildSTTRefineJobLocked(act)
+		job, hasJob = c.buildSTTRefineJobLocked(act)
 	}
 	c.active = nil
 	c.mu.Unlock()
@@ -337,6 +342,15 @@ func (c *sttLogCoalescer) SealAndRun(fn func() (eventlog.STTCompactResult, error
 	c.dbMu.Lock()
 	defer c.dbMu.Unlock()
 	c.Seal(false)
+	c.dbEpoch.Add(1)
+	return fn()
+}
+
+func (c *sttLogCoalescer) SealAndRunErr(fn func() error) error {
+	c.dbMu.Lock()
+	defer c.dbMu.Unlock()
+	c.Seal(false)
+	c.dbEpoch.Add(1)
 	return fn()
 }
 
@@ -416,11 +430,58 @@ func (c *sttLogCoalescer) Record(p sttLogRecordParams) {
 		targetID    string
 		armGen      uint64
 		armDelay    time.Duration
+		opEpoch     uint64
 		appendEntry *eventlog.Entry
 		contentUpd  eventlog.ContentUpdate
 	)
 
+	var initialSamples []float32
+	if len(p.samples) > 0 {
+		if len(p.samples) > sttLogMaxSamples {
+			initialSamples = slices.Clone(p.samples[len(p.samples)-sttLogMaxSamples:])
+		} else {
+			initialSamples = slices.Clone(p.samples)
+		}
+	}
+	makeFreshActive := func() *sttActiveLogEntry {
+		return &sttActiveLogEntry{
+			entryID:        p.eventID,
+			sessionID:      p.sessionID,
+			createdAt:      ts,
+			lastSegmentEnd: capturedUTC,
+			rawText:        rawText,
+			transLines:     slices.Clone(transLines),
+			sourceLang:     sourceLang,
+			totalDecodeMs:  p.eval.DecodeMs,
+			fragmentCount:  1,
+			audioSamples:   slices.Clone(initialSamples),
+			spokenLangs:    slices.Clone(p.spokenLangs),
+			hasTranslation: p.hasTranslation,
+			refinePending:  false,
+			generation:     1,
+		}
+	}
+	makeFreshEntry := func() *eventlog.Entry {
+		return &eventlog.Entry{
+			ID:             p.eventID,
+			SessionID:      p.sessionID,
+			CreatedAt:      ts,
+			UpdatedAt:      ts,
+			Platform:       "stt",
+			Kind:           "stt",
+			IsPaidOrEvent:  false,
+			RawText:        rawText,
+			TranslatedText: formatSTTTransLines(transLines),
+			SourceLang:     sourceLang,
+			PassedFilters:  false,
+			Spoken:         false,
+			Outcome:        eventlog.OutcomeSTT,
+			OutcomeDetail:  formatSTTOutcomeDetail(sourceLang, p.eval.DecodeMs, nil, 1, false),
+		}
+	}
+
 	c.mu.Lock()
+	opEpoch = c.dbEpoch.Load()
 	act := c.active
 	canMerge := false
 	if act != nil && act.sessionID == p.sessionID {
@@ -448,6 +509,9 @@ func (c *sttLogCoalescer) Record(p sttLogRecordParams) {
 		}
 		act.fragmentCount++
 		act.lastSegmentEnd = capturedUTC
+		// vadPreRollRing already retains natural trailing+pre-roll silence (~750ms) around pauses;
+		// avoid injecting multi-second synthetic zero spans that degrade Whisper decoding, while
+		// keeping merged speech PCM bounded to sttLogMaxSamples (28s).
 		if len(p.samples) > 0 {
 			act.audioSamples = append(act.audioSamples, p.samples...)
 		}
@@ -473,51 +537,12 @@ func (c *sttLogCoalescer) Record(p sttLogRecordParams) {
 				act.settleTimer.Stop()
 				act.settleTimer = nil
 			}
-			sealJob, hasSealJob = buildSTTRefineJobLocked(act)
+			sealJob, hasSealJob = c.buildSTTRefineJobLocked(act)
 			c.active = nil
 		}
 
-		var initialSamples []float32
-		if len(p.samples) > 0 {
-			if len(p.samples) > sttLogMaxSamples {
-				initialSamples = slices.Clone(p.samples[len(p.samples)-sttLogMaxSamples:])
-			} else {
-				initialSamples = slices.Clone(p.samples)
-			}
-		}
-		newAct := &sttActiveLogEntry{
-			entryID:        p.eventID,
-			sessionID:      p.sessionID,
-			createdAt:      ts,
-			lastSegmentEnd: capturedUTC,
-			rawText:        rawText,
-			transLines:     slices.Clone(transLines),
-			sourceLang:     sourceLang,
-			totalDecodeMs:  p.eval.DecodeMs,
-			fragmentCount:  1,
-			audioSamples:   initialSamples,
-			spokenLangs:    slices.Clone(p.spokenLangs),
-			hasTranslation: p.hasTranslation,
-			refinePending:  false,
-			generation:     1,
-		}
-		c.active = newAct
-		appendEntry = &eventlog.Entry{
-			ID:             p.eventID,
-			SessionID:      p.sessionID,
-			CreatedAt:      ts,
-			UpdatedAt:      ts,
-			Platform:       "stt",
-			Kind:           "stt",
-			IsPaidOrEvent:  false,
-			RawText:        rawText,
-			TranslatedText: formatSTTTransLines(transLines),
-			SourceLang:     sourceLang,
-			PassedFilters:  false,
-			Spoken:         false,
-			Outcome:        eventlog.OutcomeSTT,
-			OutcomeDetail:  formatSTTOutcomeDetail(sourceLang, p.eval.DecodeMs, nil, 1, false),
-		}
+		c.active = makeFreshActive()
+		appendEntry = makeFreshEntry()
 	}
 	c.mu.Unlock()
 
@@ -528,7 +553,28 @@ func (c *sttLogCoalescer) Record(p sttLogRecordParams) {
 	var appendErr error
 	c.dbMu.Lock()
 	if isUpdate {
-		_ = p.elog.UpdateContent(context.Background(), targetID, contentUpd)
+		epochChanged := c.dbEpoch.Load() != opEpoch
+		var updErr error
+		if !epochChanged {
+			updErr = p.elog.UpdateContent(context.Background(), targetID, contentUpd)
+		}
+		if epochChanged || errors.Is(updErr, eventlog.ErrEntryNotFound) {
+			appendErr = p.elog.Append(context.Background(), makeFreshEntry())
+			c.mu.Lock()
+			if appendErr == nil {
+				if c.active == nil || c.active.entryID == targetID {
+					c.active = makeFreshActive()
+				}
+			} else if c.active != nil && c.active.entryID == targetID {
+				if c.active.settleTimer != nil {
+					c.active.settleTimer.Stop()
+					c.active.settleTimer = nil
+				}
+				c.active = nil
+			}
+			c.mu.Unlock()
+			isUpdate = false
+		}
 	} else if appendEntry != nil {
 		appendErr = p.elog.Append(context.Background(), appendEntry)
 	}

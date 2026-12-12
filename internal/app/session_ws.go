@@ -642,6 +642,16 @@ func (s *Session) SubscribeOverlayChat(presetID string, fn func(ws.OverlayStream
 				Update:  &upd,
 			})
 		case eventlog.LiveUpdateUpdate:
+			if ev.Entry != nil {
+				if filter.SessionID > 0 && ev.Entry.SessionID > filter.SessionID {
+					filter.SessionID = ev.Entry.SessionID
+				}
+				if !eventlog.EntryMatchesFilter(*ev.Entry, filter) {
+					return
+				}
+			} else if !filter.ShowSTT && !strings.EqualFold(strings.TrimSpace(filter.KindFilter), "stt") {
+				return
+			}
 			upd := ev.Content
 			fn(ws.OverlayStreamEvent{
 				Kind:    string(eventlog.LiveUpdateUpdate),

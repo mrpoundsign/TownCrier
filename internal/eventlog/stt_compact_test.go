@@ -2,6 +2,8 @@ package eventlog
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -216,5 +218,213 @@ func TestCompactHistoricalSTTDryRunApplyBackupAndRestore(t *testing.T) {
 	resetMu.Unlock()
 	if afterRestoreResets != 2 {
 		t.Fatalf("expected 2 LiveUpdateReset events after RestoreBackup, got %d", afterRestoreResets)
+	}
+}
+
+func TestUpdateContentMissingRowAndResetWhileDisabled(t *testing.T) {
+	ctx := context.Background()
+	sqlStore, err := NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := NewManager(RetentionPolicy{}, sqlStore)
+	defer func() { _ = mgr.Close() }()
+
+	var (
+		mu      sync.Mutex
+		updates []LiveUpdate
+	)
+	unsub := mgr.Subscribe(func(ev LiveUpdate) {
+		mu.Lock()
+		updates = append(updates, ev)
+		mu.Unlock()
+	})
+	defer unsub()
+
+	err = mgr.UpdateContent(ctx, "nonexistent-id", ContentUpdate{
+		RawText:   "should fail",
+		UpdatedAt: time.Now().UTC(),
+	})
+	if !errors.Is(err, ErrEntryNotFound) {
+		t.Fatalf("expected ErrEntryNotFound on missing row, got %v", err)
+	}
+
+	mu.Lock()
+	updateCount := len(updates)
+	mu.Unlock()
+	if updateCount != 0 {
+		t.Fatalf("expected 0 LiveUpdate events when primary UpdateContent fails, got %d", updateCount)
+	}
+
+	// notifyReset must still deliver LiveUpdateReset when capture is disabled (m.enabled == false).
+	mgr.SetEnabled(false)
+	mgr.notifyReset()
+	mu.Lock()
+	gotUpdates := len(updates)
+	var firstKind LiveUpdateKind
+	if gotUpdates > 0 {
+		firstKind = updates[0].Kind
+	}
+	mu.Unlock()
+	if gotUpdates != 1 || firstKind != LiveUpdateReset {
+		t.Fatalf("expected LiveUpdateReset even when manager capture is disabled, got count=%d kind=%q", gotUpdates, firstKind)
+	}
+}
+
+func TestCompactHistoricalSTTAbortsOnWALCheckpointBusy(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "events.db")
+
+	backend, err := NewSQLiteBackend(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := NewManager(RetentionPolicy{}, backend)
+	defer func() { _ = mgr.Close() }()
+
+	base := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
+	appendSTT := func(id, raw string, offset time.Duration) {
+		if err := mgr.Append(ctx, &Entry{
+			ID:            id,
+			SessionID:     1,
+			CreatedAt:     base.Add(offset),
+			UpdatedAt:     base.Add(offset),
+			Platform:      "stt",
+			Kind:          "stt",
+			RawText:       raw,
+			SourceLang:    "en",
+			Outcome:       OutcomeSTT,
+			OutcomeDetail: "en • 30ms",
+		}); err != nil {
+			t.Fatalf("Append(%s): %v", id, err)
+		}
+	}
+
+	appendSTT("wal-1", "First fragment", 0)
+	appendSTT("wal-2", "second fragment.", 1200*time.Millisecond)
+
+	// Hold an open read snapshot on a separate connection while writing a new WAL frame so
+	// PRAGMA wal_checkpoint(TRUNCATE) reports busy=1 / incomplete checkpoint.
+	readerDB, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(100)")
+	if err != nil {
+		t.Fatalf("open reader sqlite: %v", err)
+	}
+	defer func() { _ = readerDB.Close() }()
+
+	tx, err := readerDB.Begin()
+	if err != nil {
+		t.Fatalf("reader Begin: %v", err)
+	}
+	var cnt int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM event_logs;`).Scan(&cnt); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("reader SELECT: %v", err)
+	}
+
+	appendSTT("wal-3", "third fragment.", 2400*time.Millisecond)
+
+	if _, err := mgr.CompactHistoricalSTT(ctx, false); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("expected CompactHistoricalSTT to abort when WAL checkpoint is busy")
+	}
+
+	if mgr.IsSTTCompacted(ctx) {
+		_ = tx.Rollback()
+		t.Fatal("expected IsSTTCompacted=false after aborted busy compaction")
+	}
+	res, err := mgr.Query(ctx, QueryFilter{ShowSTT: true, KindFilter: "stt", Limit: 20})
+	if err != nil || res.TotalCount != 3 {
+		_ = tx.Rollback()
+		t.Fatalf("expected all 3 rows preserved on aborted compaction, got %+v (err=%v)", res, err)
+	}
+
+	_ = tx.Rollback()
+	_ = readerDB.Close()
+
+	// Once reader releases snapshot, compaction succeeds cleanly.
+	applied, err := mgr.CompactHistoricalSTT(ctx, false)
+	if err != nil {
+		t.Fatalf("retry CompactHistoricalSTT after closing reader: %v", err)
+	}
+	if applied.RowsRemoved != 2 || !mgr.IsSTTCompacted(ctx) {
+		t.Fatalf("expected clean retry compaction removing 2 rows, got %+v", applied)
+	}
+}
+
+func TestCompactHistoricalSTTUpToRespectsCutoff(t *testing.T) {
+	ctx := context.Background()
+	sqlStore, err := NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	mgr := NewManager(RetentionPolicy{}, sqlStore)
+	defer func() { _ = mgr.Close() }()
+
+	base := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	for _, row := range []struct {
+		id  string
+		raw string
+		off time.Duration
+	}{
+		{"old-1", "Old thought", 0},
+		{"old-2", "finishes here.", 1400 * time.Millisecond},
+	} {
+		if err := mgr.Append(ctx, &Entry{
+			ID:            row.id,
+			SessionID:     1,
+			CreatedAt:     base.Add(row.off),
+			UpdatedAt:     base.Add(row.off),
+			Platform:      "stt",
+			Kind:          "stt",
+			RawText:       row.raw,
+			SourceLang:    "en",
+			Outcome:       OutcomeSTT,
+			OutcomeDetail: "en • 30ms",
+		}); err != nil {
+			t.Fatalf("Append(%s): %v", row.id, err)
+		}
+	}
+
+	preview, err := mgr.CompactHistoricalSTTUpTo(ctx, true, 0)
+	if err != nil || preview.RowsRemoved != 1 || preview.MaxCreatedAtMs == 0 {
+		t.Fatalf("unexpected preview: %+v (err=%v)", preview, err)
+	}
+
+	// Simulate newer live fragments logged between preview and apply.
+	for _, row := range []struct {
+		id  string
+		raw string
+		off time.Duration
+	}{
+		{"new-1", "New live", 30 * time.Second},
+		{"new-2", "thought stays untouched.", 31400 * time.Millisecond},
+	} {
+		if err := mgr.Append(ctx, &Entry{
+			ID:            row.id,
+			SessionID:     1,
+			CreatedAt:     base.Add(row.off),
+			UpdatedAt:     base.Add(row.off),
+			Platform:      "stt",
+			Kind:          "stt",
+			RawText:       row.raw,
+			SourceLang:    "en",
+			Outcome:       OutcomeSTT,
+			OutcomeDetail: "en • 30ms",
+		}); err != nil {
+			t.Fatalf("Append(%s): %v", row.id, err)
+		}
+	}
+
+	applied, err := mgr.CompactHistoricalSTTUpTo(ctx, false, preview.MaxCreatedAtMs)
+	if err != nil {
+		t.Fatalf("CompactHistoricalSTTUpTo: %v", err)
+	}
+	if applied.RowsRemoved != 1 {
+		t.Fatalf("expected only 1 previewed row removed, got %+v", applied)
+	}
+
+	res, err := mgr.Query(ctx, QueryFilter{ShowSTT: true, KindFilter: "stt", Limit: 20})
+	if err != nil || res.TotalCount != 3 {
+		t.Fatalf("expected 3 total rows (1 compacted old + 2 untouched new), got %+v (err=%v)", res, err)
 	}
 }

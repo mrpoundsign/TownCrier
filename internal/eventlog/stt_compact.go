@@ -2,8 +2,10 @@ package eventlog
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,11 +24,12 @@ const (
 
 // STTCompactResult summarizes a dry-run preview or completed historical STT coalescing pass.
 type STTCompactResult struct {
-	ScannedRows  int    `json:"scanned_rows"`
-	MergedGroups int    `json:"merged_groups"`
-	RowsRemoved  int    `json:"rows_removed"`
-	AfterRows    int    `json:"after_rows"`
-	BackupPath   string `json:"backup_path,omitempty"`
+	ScannedRows    int    `json:"scanned_rows"`
+	MergedGroups   int    `json:"merged_groups"`
+	RowsRemoved    int    `json:"rows_removed"`
+	AfterRows      int    `json:"after_rows"`
+	MaxCreatedAtMs int64  `json:"max_created_at_ms,omitempty"`
+	BackupPath     string `json:"backup_path,omitempty"`
 }
 
 func isCompactCJKRune(r rune) bool {
@@ -262,6 +265,12 @@ func (s *SQLiteBackend) markSTTCompactedLocked(ctx context.Context) error {
 // capped at 28s estimated audio / 600 runes). When dryRun is false and rows will be removed,
 // it creates a self-contained SQLite backup first and executes the updates/deletes atomically.
 func (s *SQLiteBackend) CompactHistoricalSTT(ctx context.Context, dryRun bool) (STTCompactResult, error) {
+	return s.CompactHistoricalSTTUpTo(ctx, dryRun, 0)
+}
+
+// CompactHistoricalSTTUpTo behaves like CompactHistoricalSTT, optionally bounding inspected rows
+// to created_at <= maxCreatedAtMs (when maxCreatedAtMs > 0) so apply matches a prior preview snapshot.
+func (s *SQLiteBackend) CompactHistoricalSTTUpTo(ctx context.Context, dryRun bool, maxCreatedAtMs int64) (STTCompactResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -280,17 +289,32 @@ func (s *SQLiteBackend) CompactHistoricalSTT(ctx context.Context, dryRun bool) (
 		outcomeDetail  string
 	}
 
-	qRows, err := s.db.QueryContext(ctx, `
-		SELECT id, session_id, created_at, updated_at, raw_text, translated_text, source_lang, outcome_detail
-		FROM event_logs
-		WHERE LOWER(TRIM(kind)) = 'stt' OR LOWER(TRIM(outcome)) = 'stt'
-		ORDER BY created_at ASC, id ASC;
-	`)
+	var (
+		qRows *sql.Rows
+		err   error
+	)
+	if maxCreatedAtMs > 0 {
+		qRows, err = s.db.QueryContext(ctx, `
+			SELECT id, session_id, created_at, updated_at, raw_text, translated_text, source_lang, outcome_detail
+			FROM event_logs
+			WHERE (LOWER(TRIM(kind)) = 'stt' OR LOWER(TRIM(outcome)) = 'stt')
+			  AND created_at <= ?
+			ORDER BY created_at ASC, id ASC;
+		`, maxCreatedAtMs)
+	} else {
+		qRows, err = s.db.QueryContext(ctx, `
+			SELECT id, session_id, created_at, updated_at, raw_text, translated_text, source_lang, outcome_detail
+			FROM event_logs
+			WHERE LOWER(TRIM(kind)) = 'stt' OR LOWER(TRIM(outcome)) = 'stt'
+			ORDER BY created_at ASC, id ASC;
+		`)
+	}
 	if err != nil {
 		return STTCompactResult{}, fmt.Errorf("query stt rows for compaction: %w", err)
 	}
 
 	var rows []sttRow
+	var maxSeenCreatedMs int64
 	for qRows.Next() {
 		var r sttRow
 		if scanErr := qRows.Scan(
@@ -306,6 +330,9 @@ func (s *SQLiteBackend) CompactHistoricalSTT(ctx context.Context, dryRun bool) (
 			_ = qRows.Close()
 			return STTCompactResult{}, fmt.Errorf("scan stt row: %w", scanErr)
 		}
+		if r.createdAtMs > maxSeenCreatedMs {
+			maxSeenCreatedMs = r.createdAtMs
+		}
 		rows = append(rows, r)
 	}
 	if err := qRows.Err(); err != nil {
@@ -315,12 +342,15 @@ func (s *SQLiteBackend) CompactHistoricalSTT(ctx context.Context, dryRun bool) (
 	_ = qRows.Close()
 
 	res := STTCompactResult{
-		ScannedRows: len(rows),
-		AfterRows:   len(rows),
+		ScannedRows:    len(rows),
+		AfterRows:      len(rows),
+		MaxCreatedAtMs: maxSeenCreatedMs,
 	}
 	if len(rows) < 2 {
 		if !dryRun {
-			_ = s.markSTTCompactedLocked(ctx)
+			if err := s.markSTTCompactedLocked(ctx); err != nil {
+				return res, fmt.Errorf("mark stt compaction metadata: %w", err)
+			}
 		}
 		return res, nil
 	}
@@ -416,10 +446,13 @@ func (s *SQLiteBackend) CompactHistoricalSTT(ctx context.Context, dryRun bool) (
 		return res, nil
 	}
 	if res.RowsRemoved == 0 {
-		_ = s.markSTTCompactedLocked(ctx)
+		if err := s.markSTTCompactedLocked(ctx); err != nil {
+			return res, fmt.Errorf("mark stt compaction metadata: %w", err)
+		}
 		return res, nil
 	}
 
+	cleanFile := cleanDBFilePath(s.dbPath)
 	if !isMemoryPath(s.dbPath) && strings.TrimSpace(s.dbPath) != "" {
 		curVer := s.loadedSchemaVersion
 		if curVer <= 0 {
@@ -428,7 +461,7 @@ func (s *SQLiteBackend) CompactHistoricalSTT(ctx context.Context, dryRun bool) (
 		if curVer <= 0 {
 			curVer = CurrentSchemaVersion
 		}
-		backupPath, backupErr := createBackupFile(s.db, cleanDBFilePath(s.dbPath), curVer)
+		backupPath, backupErr := createBackupFile(s.db, cleanFile, curVer, false)
 		if backupErr != nil {
 			return res, fmt.Errorf("backup database before STT coalescing: %w", backupErr)
 		}
@@ -474,6 +507,15 @@ func (s *SQLiteBackend) CompactHistoricalSTT(ctx context.Context, dryRun bool) (
 
 	if err := tx.Commit(); err != nil {
 		return res, fmt.Errorf("commit stt compaction: %w", err)
+	}
+
+	if res.BackupPath != "" {
+		base := filepath.Base(cleanFile)
+		stem := strings.TrimSuffix(base, filepath.Ext(base))
+		if stem == "" {
+			stem = base
+		}
+		_ = pruneOldBackups(filepath.Dir(cleanFile), stem, maxDBBackups)
 	}
 
 	_, _ = s.db.ExecContext(ctx, `PRAGMA incremental_vacuum;`)

@@ -1785,7 +1785,21 @@ func (s *Session) recordSTTEventLog(
 }
 
 func (s *Session) processSTTRefineJob(job sttRefineJob, uttCh <-chan sttUtterance, stopCh <-chan struct{}) {
-	if len(job.samples) == 0 || job.entryID == "" || s.IsPanicked() || s.closed.Load() {
+	isStopped := func() bool {
+		if s.IsPanicked() || s.closed.Load() {
+			return true
+		}
+		if stopCh != nil {
+			select {
+			case <-stopCh:
+				return true
+			default:
+			}
+		}
+		return false
+	}
+
+	if len(job.samples) == 0 || job.entryID == "" || isStopped() {
 		return
 	}
 	if len(uttCh) > 0 {
@@ -1803,6 +1817,10 @@ func (s *Session) processSTTRefineJob(job sttRefineJob, uttCh <-chan sttUtteranc
 	if elog == nil || !elog.IsEnabled() {
 		return
 	}
+	c := s.ensureSTTLogCoalescer()
+	if c.dbEpoch.Load() != job.dbEpoch {
+		return
+	}
 	s.sttMu.Lock()
 	eng := s.sttEngine
 	s.sttMu.Unlock()
@@ -1812,7 +1830,7 @@ func (s *Session) processSTTRefineJob(job sttRefineJob, uttCh <-chan sttUtteranc
 
 	// Do NOT toggle sttTranscribing or overwrite sttLastDecodeMs so live partials and UI status stay unaffected.
 	tr, err := eng.Transcribe(job.samples, stt.DefaultSampleRate, job.spokenLangs)
-	if err != nil || s.IsPanicked() || s.closed.Load() {
+	if err != nil || isStopped() {
 		return
 	}
 	refinedText := strings.TrimSpace(tr.Text)
@@ -1844,7 +1862,7 @@ func (s *Session) processSTTRefineJob(job sttRefineJob, uttCh <-chan sttUtteranc
 	updatedAt := s.nowSTT().UTC()
 
 	commitRefine := func(translatedText string) {
-		if s.IsPanicked() || s.closed.Load() {
+		if isStopped() {
 			return
 		}
 		latestCfg := s.Config()
@@ -1853,6 +1871,14 @@ func (s *Session) processSTTRefineJob(job sttRefineJob, uttCh <-chan sttUtteranc
 		}
 		c := s.ensureSTTLogCoalescer()
 		c.dbMu.Lock()
+		defer c.dbMu.Unlock()
+		if isStopped() || s.EventLogger() != elog || c.dbEpoch.Load() != job.dbEpoch {
+			return
+		}
+		latestCfg = s.Config()
+		if latestCfg == nil || !latestCfg.Logging.Enabled || !latestCfg.Logging.EffectiveLogSTT() {
+			return
+		}
 		_ = elog.UpdateContent(context.Background(), job.entryID, eventlog.ContentUpdate{
 			RawText:        refinedText,
 			TranslatedText: translatedText,
@@ -1860,7 +1886,6 @@ func (s *Session) processSTTRefineJob(job sttRefineJob, uttCh <-chan sttUtteranc
 			OutcomeDetail:  detail,
 			UpdatedAt:      updatedAt,
 		})
-		c.dbMu.Unlock()
 	}
 
 	if !job.hasTranslation {
@@ -1885,6 +1910,9 @@ func (s *Session) processSTTRefineJob(job sttRefineJob, uttCh <-chan sttUtteranc
 
 		translatedText := job.fallbackTranslatedText
 		lines, trErr := s.translateSTTSubLines(trCtx, cfgSnap, refinedText, sourceLang)
+		if isStopped() {
+			return
+		}
 		if len(lines) > 0 {
 			transLines := extractSTTTransLines(ws.SubtitleEvent{Lines: lines}, refinedText)
 			if len(transLines) > 0 || trErr == nil {
@@ -1898,15 +1926,21 @@ func (s *Session) processSTTRefineJob(job sttRefineJob, uttCh <-chan sttUtteranc
 // CompactHistoricalSTTLogs coalesces fragmented historical STT rows in the event log
 // (creating an automatic self-contained SQLite backup first when dryRun is false and rows change).
 func (s *Session) CompactHistoricalSTTLogs(ctx context.Context, dryRun bool) (eventlog.STTCompactResult, error) {
+	return s.CompactHistoricalSTTLogsUpTo(ctx, dryRun, 0)
+}
+
+// CompactHistoricalSTTLogsUpTo coalesces fragmented historical STT rows created at or before
+// maxCreatedAtMs (> 0), sealing the live coalescer before mutating the database.
+func (s *Session) CompactHistoricalSTTLogsUpTo(ctx context.Context, dryRun bool, maxCreatedAtMs int64) (eventlog.STTCompactResult, error) {
 	elog := s.EventLogger()
 	if elog == nil {
 		return eventlog.STTCompactResult{}, errors.New("event log unavailable")
 	}
 	if dryRun {
-		return elog.CompactHistoricalSTT(ctx, true)
+		return elog.CompactHistoricalSTTUpTo(ctx, true, maxCreatedAtMs)
 	}
 	res, err := s.ensureSTTLogCoalescer().SealAndRun(func() (eventlog.STTCompactResult, error) {
-		return elog.CompactHistoricalSTT(ctx, false)
+		return elog.CompactHistoricalSTTUpTo(ctx, false, maxCreatedAtMs)
 	})
 	if err == nil && res.RowsRemoved > 0 && s.wsServer != nil {
 		s.wsServer.BroadcastOverlayReload()

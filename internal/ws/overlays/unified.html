@@ -1078,7 +1078,8 @@
     if (chatFadeSec <= 0) return -1;
     const totalMs = chatFadeSec * 1000;
     if (!isSnapshot) return totalMs;
-    const rawTs = (entry && (entry.updated_at || entry.created_at)) || '';
+    const isSTT = !!(entry && (String(entry.kind || '').toLowerCase() === 'stt' || String(entry.platform || '').toLowerCase() === 'stt'));
+    const rawTs = (entry && ((isSTT && entry.updated_at) || entry.created_at)) || '';
     const ts = rawTs ? Date.parse(rawTs) : NaN;
     if (!isNaN(ts)) {
       const ageMs = Date.now() - ts;

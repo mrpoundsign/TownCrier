@@ -1889,10 +1889,23 @@ func (s *Session) CheckKnownBotsUpdate(ctx context.Context) (bool, int, error) {
 // SetEventLogger attaches or updates the structured event log manager.
 func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 	s.mu.Lock()
+	prev := s.eventLog
 	s.eventLog = mgr
 	cfg := s.cfg.Clone()
+	coalescer := s.sttLogCoalescer
 	s.mu.Unlock()
 
+	if prev != nil && prev != mgr {
+		prev.SetReplaceGuard(nil)
+	}
+	if coalescer != nil && prev != mgr {
+		coalescer.Seal(false)
+		coalescer.dbEpoch.Add(1)
+	}
+
+	if mgr != nil {
+		mgr.SetReplaceGuard(s.ensureSTTLogCoalescer().SealAndRunErr)
+	}
 	if mgr != nil && cfg != nil {
 		mgr.SetEnabled(cfg.Logging.Enabled)
 		mgr.SetRetentionPolicy(eventlog.RetentionPolicy{

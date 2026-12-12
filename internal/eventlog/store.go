@@ -137,11 +137,23 @@ type Manager struct {
 	enabled   bool
 	policy    RetentionPolicy
 	closed    bool
-	subNextID uint64
-	subs      map[uint64]func(LiveUpdate)
+	subNextID    uint64
+	subs         map[uint64]func(LiveUpdate)
+	replaceGuard func(func() error) error
 
 	pruneStopCh chan struct{}
 	pruneWg     sync.WaitGroup
+}
+
+// SetReplaceGuard registers an optional wrapper (such as the STT coalescer's SealAndRunErr)
+// invoked around RestoreBackup and RestoreFromBytes database replacement operations.
+func (m *Manager) SetReplaceGuard(fn func(func() error) error) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.replaceGuard = fn
+	m.mu.Unlock()
 }
 
 // NewManager creates a Manager wrapping the provided backends.
@@ -373,17 +385,32 @@ func (m *Manager) UpdateContent(ctx context.Context, id string, update ContentUp
 		update.UpdatedAt = time.Now().UTC()
 	}
 
-	var firstErr error
-	for _, b := range backends {
-		if err := b.UpdateContent(ctx, id, update); err != nil && firstErr == nil {
-			firstErr = err
+	if len(backends) == 0 {
+		return nil
+	}
+
+	if err := backends[0].UpdateContent(ctx, id, update); err != nil {
+		return err
+	}
+
+	var secondaryErr error
+	for _, b := range backends[1:] {
+		if err := b.UpdateContent(ctx, id, update); err != nil && secondaryErr == nil {
+			secondaryErr = err
 		}
 	}
 
 	if len(subs) > 0 {
+		var entrySnap *Entry
+		if sqlBackend, ok := backends[0].(*SQLiteBackend); ok {
+			if fetched, getErr := sqlBackend.GetEntry(ctx, id); getErr == nil {
+				entrySnap = fetched
+			}
+		}
 		ev := LiveUpdate{
 			Kind:    LiveUpdateUpdate,
 			EventID: id,
+			Entry:   entrySnap,
 			Content: update,
 		}
 		for _, fn := range subs {
@@ -391,7 +418,7 @@ func (m *Manager) UpdateContent(ctx context.Context, id string, update ContentUp
 		}
 	}
 
-	return firstErr
+	return secondaryErr
 }
 
 // Query executes a filtered search against the primary queryable backend, applying the active retention policy.
@@ -580,10 +607,20 @@ func (m *Manager) RestoreBackup(backupPath string) error {
 		return errors.New("no active event log backend")
 	}
 	primary := m.backends[0]
+	guard := m.replaceGuard
 	m.mu.RUnlock()
 
 	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
-		if err := sqlBackend.RestoreBackup(backupPath); err != nil {
+		run := func() error {
+			return sqlBackend.RestoreBackup(backupPath)
+		}
+		var err error
+		if guard != nil {
+			err = guard(run)
+		} else {
+			err = run()
+		}
+		if err != nil {
 			return err
 		}
 		m.notifyReset()
@@ -603,10 +640,20 @@ func (m *Manager) RestoreFromBytes(dbBytes []byte) error {
 		return errors.New("no active event log backend")
 	}
 	primary := m.backends[0]
+	guard := m.replaceGuard
 	m.mu.RUnlock()
 
 	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
-		if err := sqlBackend.RestoreFromBytes(dbBytes); err != nil {
+		run := func() error {
+			return sqlBackend.RestoreFromBytes(dbBytes)
+		}
+		var err error
+		if guard != nil {
+			err = guard(run)
+		} else {
+			err = run()
+		}
+		if err != nil {
 			return err
 		}
 		m.notifyReset()
@@ -656,6 +703,12 @@ func (m *Manager) WriteSnapshot(w io.Writer) error {
 // CompactHistoricalSTT coalesces fragmented historical STT rows on the primary SQLite backend,
 // creating a self-contained SQLite backup first when dryRun is false and rows will be modified.
 func (m *Manager) CompactHistoricalSTT(ctx context.Context, dryRun bool) (STTCompactResult, error) {
+	return m.CompactHistoricalSTTUpTo(ctx, dryRun, 0)
+}
+
+// CompactHistoricalSTTUpTo coalesces fragmented historical STT rows up to maxCreatedAtMs (> 0)
+// on the primary SQLite backend, creating a self-contained backup first when dryRun is false.
+func (m *Manager) CompactHistoricalSTTUpTo(ctx context.Context, dryRun bool, maxCreatedAtMs int64) (STTCompactResult, error) {
 	if m == nil {
 		return STTCompactResult{}, errors.New("event log manager is nil")
 	}
@@ -668,7 +721,7 @@ func (m *Manager) CompactHistoricalSTT(ctx context.Context, dryRun bool) (STTCom
 	m.mu.RUnlock()
 
 	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
-		res, err := sqlBackend.CompactHistoricalSTT(ctx, dryRun)
+		res, err := sqlBackend.CompactHistoricalSTTUpTo(ctx, dryRun, maxCreatedAtMs)
 		if err == nil && !dryRun && res.RowsRemoved > 0 {
 			m.notifyReset()
 		}
@@ -718,7 +771,7 @@ func (m *Manager) MarkSTTCompacted(ctx context.Context) error {
 
 func (m *Manager) notifyReset() {
 	m.mu.RLock()
-	if m.closed || !m.enabled {
+	if m.closed {
 		m.mu.RUnlock()
 		return
 	}

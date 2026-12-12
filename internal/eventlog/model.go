@@ -1,6 +1,7 @@
 package eventlog
 
 import (
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -9,6 +10,9 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
+
+// ErrEntryNotFound is returned when an in-place update or lookup targets an event ID absent from the store.
+var ErrEntryNotFound = errors.New("event log entry not found")
 
 // EventOutcome represents the pipeline or speech queue fate of an inbound stream event.
 type EventOutcome string
