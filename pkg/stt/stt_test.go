@@ -1,6 +1,7 @@
 package stt
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -579,12 +581,22 @@ func TestWhisperCppEngineProtocolAndIGPUIsolation(t *testing.T) {
 		t.Fatalf("expected GGML_VK_VISIBLE_DEVICES=1 isolation on Intel HD 630 iGPU, got provider=%q", eng.Provider())
 	}
 
+	var logBuf bytes.Buffer
+	origLogOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() {
+		log.SetOutput(origLogOut)
+	})
+
 	tr, err := eng.Transcribe([]float32{0.1, -0.2, 0.3, -0.1}, 16000, []string{"en", "tl"})
 	if err != nil {
 		t.Fatalf("Transcribe failed: %v", err)
 	}
 	if tr.Text != "Kamusta kayo guys!" || tr.DetectedLang != "tl" || tr.Latency.Milliseconds() != 185 {
 		t.Fatalf("unexpected transcript: %+v", tr)
+	}
+	if strings.Contains(logBuf.String(), "Kamusta kayo guys!") {
+		t.Fatalf("expected WhisperCpp debug log to redact spoken transcript, got:\n%s", logBuf.String())
 	}
 }
 

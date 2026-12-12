@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
 
@@ -232,8 +233,8 @@ func (e *SherpaWhisperEngine) Transcribe(samples []float32, sampleRate int, spok
 	cleaned, ok := CleanTranscript(rawText)
 	if !ok {
 		if rawText != "" {
-			log.Printf("[STT] Filtered Whisper (%s/%s, %dms audio, %dms decode): raw=%q",
-				e.family, e.provider, audioDur.Milliseconds(), latency.Milliseconds(), rawText)
+			log.Printf("[STT] Filtered Whisper (%s/%s, %dms audio, %dms decode, %d chars)",
+				e.family, e.provider, audioDur.Milliseconds(), latency.Milliseconds(), utf8.RuneCountInString(rawText))
 		}
 		return Transcript{
 			RawText:       rawText,
@@ -256,8 +257,8 @@ func (e *SherpaWhisperEngine) Transcribe(samples []float32, sampleRate int, spok
 	}
 
 	resolvedLang := ResolveSpokenLang(rawLang, cleaned, normSpoken)
-	log.Printf("[STT] Whisper (%s/%s, %dms audio, %dms decode): raw_lang=%q resolved=%q text=%q",
-		e.family, e.provider, audioDur.Milliseconds(), latency.Milliseconds(), rawRes.Lang, resolvedLang, cleaned)
+	log.Printf("[STT] Whisper (%s/%s, %dms audio, %dms decode): raw_lang=%q resolved=%q chars=%d",
+		e.family, e.provider, audioDur.Milliseconds(), latency.Milliseconds(), rawRes.Lang, resolvedLang, utf8.RuneCountInString(cleaned))
 	return Transcript{
 		Text:          cleaned,
 		RawText:       rawText,

@@ -18,6 +18,7 @@ type Backend interface {
 	Name() string
 	Append(ctx context.Context, entry *Entry) error
 	UpdateOutcome(ctx context.Context, id string, update OutcomeUpdate) error
+	UpdateContent(ctx context.Context, id string, update ContentUpdate) error
 	Query(ctx context.Context, filter QueryFilter) (*QueryResult, error)
 	Summarize(ctx context.Context, filter QueryFilter) (*QuerySummary, error)
 	StartSession(ctx context.Context, startedAt time.Time, platform, channel string) (*StreamSession, error)
@@ -37,6 +38,11 @@ type BaseSink struct{}
 
 // UpdateOutcome is a no-op returning nil for stateless sinks that do not track outcome updates.
 func (BaseSink) UpdateOutcome(context.Context, string, OutcomeUpdate) error {
+	return nil
+}
+
+// UpdateContent is a no-op returning nil for stateless sinks that do not track content updates.
+func (BaseSink) UpdateContent(context.Context, string, ContentUpdate) error {
 	return nil
 }
 
@@ -101,6 +107,8 @@ type LiveUpdateKind string
 const (
 	LiveUpdateAppend  LiveUpdateKind = "append"
 	LiveUpdateOutcome LiveUpdateKind = "outcome"
+	LiveUpdateUpdate  LiveUpdateKind = "update"
+	LiveUpdateReset   LiveUpdateKind = "reset"
 )
 
 // LiveUpdate represents a real-time event pushed to Live Tail subscribers.
@@ -109,6 +117,7 @@ type LiveUpdate struct {
 	Entry   *Entry
 	EventID string
 	Update  OutcomeUpdate
+	Content ContentUpdate
 }
 
 // DefaultDBPath returns the standard on-disk SQLite event log path in the user's config directory.
@@ -128,11 +137,23 @@ type Manager struct {
 	enabled   bool
 	policy    RetentionPolicy
 	closed    bool
-	subNextID uint64
-	subs      map[uint64]func(LiveUpdate)
+	subNextID    uint64
+	subs         map[uint64]func(LiveUpdate)
+	replaceGuard func(func() error) error
 
 	pruneStopCh chan struct{}
 	pruneWg     sync.WaitGroup
+}
+
+// SetReplaceGuard registers an optional wrapper (such as the STT coalescer's SealAndRunErr)
+// invoked around RestoreBackup and RestoreFromBytes database replacement operations.
+func (m *Manager) SetReplaceGuard(fn func(func() error) error) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.replaceGuard = fn
+	m.mu.Unlock()
 }
 
 // NewManager creates a Manager wrapping the provided backends.
@@ -340,6 +361,70 @@ func (m *Manager) UpdateOutcome(ctx context.Context, id string, update OutcomeUp
 	return firstErr
 }
 
+// UpdateContent updates the raw text, translation, source language, and outcome detail of an existing Entry
+// across all backends and broadcasts the update to Live Tail subscribers.
+func (m *Manager) UpdateContent(ctx context.Context, id string, update ContentUpdate) error {
+	if id == "" {
+		return nil
+	}
+
+	m.mu.RLock()
+	if m.closed || !m.enabled {
+		m.mu.RUnlock()
+		return nil
+	}
+	backends := make([]Backend, len(m.backends))
+	copy(backends, m.backends)
+	subs := make([]func(LiveUpdate), 0, len(m.subs))
+	for _, fn := range m.subs {
+		subs = append(subs, fn)
+	}
+	m.mu.RUnlock()
+
+	if update.UpdatedAt.IsZero() {
+		update.UpdatedAt = time.Now().UTC()
+	}
+
+	if len(backends) == 0 {
+		return nil
+	}
+
+	if err := backends[0].UpdateContent(ctx, id, update); err != nil {
+		return err
+	}
+
+	var secondaryErr error
+	for _, b := range backends[1:] {
+		if err := b.UpdateContent(ctx, id, update); err != nil && secondaryErr == nil {
+			if errors.Is(err, ErrEntryNotFound) {
+				secondaryErr = fmt.Errorf("secondary backend update failed: %v", err)
+			} else {
+				secondaryErr = err
+			}
+		}
+	}
+
+	if len(subs) > 0 {
+		var entrySnap *Entry
+		if sqlBackend, ok := backends[0].(*SQLiteBackend); ok {
+			if fetched, getErr := sqlBackend.GetEntry(ctx, id); getErr == nil {
+				entrySnap = fetched
+			}
+		}
+		ev := LiveUpdate{
+			Kind:    LiveUpdateUpdate,
+			EventID: id,
+			Entry:   entrySnap,
+			Content: update,
+		}
+		for _, fn := range subs {
+			fn(ev)
+		}
+	}
+
+	return secondaryErr
+}
+
 // Query executes a filtered search against the primary queryable backend, applying the active retention policy.
 func (m *Manager) Query(ctx context.Context, filter QueryFilter) (*QueryResult, error) {
 	m.mu.RLock()
@@ -526,10 +611,24 @@ func (m *Manager) RestoreBackup(backupPath string) error {
 		return errors.New("no active event log backend")
 	}
 	primary := m.backends[0]
+	guard := m.replaceGuard
 	m.mu.RUnlock()
 
 	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
-		return sqlBackend.RestoreBackup(backupPath)
+		run := func() error {
+			return sqlBackend.RestoreBackup(backupPath)
+		}
+		var err error
+		if guard != nil {
+			err = guard(run)
+		} else {
+			err = run()
+		}
+		if err != nil {
+			return err
+		}
+		m.notifyReset()
+		return nil
 	}
 	return errors.New("primary backend does not support file backup restore")
 }
@@ -545,10 +644,24 @@ func (m *Manager) RestoreFromBytes(dbBytes []byte) error {
 		return errors.New("no active event log backend")
 	}
 	primary := m.backends[0]
+	guard := m.replaceGuard
 	m.mu.RUnlock()
 
 	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
-		return sqlBackend.RestoreFromBytes(dbBytes)
+		run := func() error {
+			return sqlBackend.RestoreFromBytes(dbBytes)
+		}
+		var err error
+		if guard != nil {
+			err = guard(run)
+		} else {
+			err = run()
+		}
+		if err != nil {
+			return err
+		}
+		m.notifyReset()
+		return nil
 	}
 	return errors.New("primary backend does not support database byte restore")
 }
@@ -589,6 +702,96 @@ func (m *Manager) WriteSnapshot(w io.Writer) error {
 		return sqlBackend.WriteSnapshot(w)
 	}
 	return errors.New("primary backend does not support database snapshots")
+}
+
+// CompactHistoricalSTT coalesces fragmented historical STT rows on the primary SQLite backend,
+// creating a self-contained SQLite backup first when dryRun is false and rows will be modified.
+func (m *Manager) CompactHistoricalSTT(ctx context.Context, dryRun bool) (STTCompactResult, error) {
+	return m.CompactHistoricalSTTUpTo(ctx, dryRun, 0)
+}
+
+// CompactHistoricalSTTUpTo coalesces fragmented historical STT rows up to maxCreatedAtMs (> 0)
+// on the primary SQLite backend, creating a self-contained backup first when dryRun is false.
+func (m *Manager) CompactHistoricalSTTUpTo(ctx context.Context, dryRun bool, maxCreatedAtMs int64) (STTCompactResult, error) {
+	if m == nil {
+		return STTCompactResult{}, errors.New("event log manager is nil")
+	}
+	m.mu.RLock()
+	if m.closed || len(m.backends) == 0 {
+		m.mu.RUnlock()
+		return STTCompactResult{}, errors.New("no active event log backend")
+	}
+	primary := m.backends[0]
+	m.mu.RUnlock()
+
+	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
+		res, err := sqlBackend.CompactHistoricalSTTUpTo(ctx, dryRun, maxCreatedAtMs)
+		if err == nil && !dryRun && res.RowsRemoved > 0 {
+			m.notifyReset()
+		}
+		return res, err
+	}
+	return STTCompactResult{}, errors.New("primary backend does not support historical STT compaction")
+}
+
+// IsSTTCompacted reports whether historical STT compaction has completed on the primary SQLite backend.
+func (m *Manager) IsSTTCompacted(ctx context.Context) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	if m.closed || len(m.backends) == 0 {
+		m.mu.RUnlock()
+		return false
+	}
+	primary := m.backends[0]
+	m.mu.RUnlock()
+
+	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
+		compacted, err := sqlBackend.IsSTTCompacted(ctx)
+		return err == nil && compacted
+	}
+	return false
+}
+
+// MarkSTTCompacted marks historical STT compaction as completed in the primary SQLite backend's metadata.
+func (m *Manager) MarkSTTCompacted(ctx context.Context) error {
+	if m == nil {
+		return errors.New("event log manager is nil")
+	}
+	m.mu.RLock()
+	if m.closed || len(m.backends) == 0 {
+		m.mu.RUnlock()
+		return errors.New("no active event log backend")
+	}
+	primary := m.backends[0]
+	m.mu.RUnlock()
+
+	if sqlBackend, ok := primary.(*SQLiteBackend); ok {
+		return sqlBackend.MarkSTTCompacted(ctx)
+	}
+	return nil
+}
+
+func (m *Manager) notifyReset() {
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return
+	}
+	subs := make([]func(LiveUpdate), 0, len(m.subs))
+	for _, fn := range m.subs {
+		subs = append(subs, fn)
+	}
+	m.mu.RUnlock()
+
+	if len(subs) == 0 {
+		return
+	}
+	ev := LiveUpdate{Kind: LiveUpdateReset}
+	for _, fn := range subs {
+		fn(ev)
+	}
 }
 
 // PruneNow executes retention pruning across all backends using the Manager's current RetentionPolicy.

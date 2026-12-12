@@ -55,6 +55,12 @@ func TestSettingsSearchIndexDiscoveryAndRanking(t *testing.T) {
 	if !hasMatch("General", "Display & Appearance", "UI Scale") {
 		t.Fatal("expected UI Scale in General › Display & Appearance")
 	}
+	if !hasMatch("General", "Features & Services", "Keep in system tray on close") {
+		t.Fatal("expected Keep in system tray on close in General › Features & Services")
+	}
+	if !hasMatch("General", "Features & Services", "Start minimized to system tray") {
+		t.Fatal("expected Start minimized to system tray in General › Features & Services")
+	}
 	if !hasMatch("Twitch", "Connection & Read Rules", "Role Gated") {
 		t.Fatal("expected Twitch Role Gated in Twitch › Connection & Read Rules")
 	}

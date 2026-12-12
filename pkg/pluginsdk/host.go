@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
@@ -14,11 +17,42 @@ type hostTransport interface {
 
 // Host exposes TownCrier's versioned Protobuf capabilities to a running plugin.
 type Host struct {
-	tr hostTransport
+	tr      hostTransport
+	locMu   sync.RWMutex
+	hostLoc *time.Location
 }
 
 func newHost(tr hostTransport) *Host {
 	return &Host{tr: tr}
+}
+
+func (h *Host) setHostLocation(tzName string, utcOffsetSeconds int) {
+	if h == nil {
+		return
+	}
+	tzName = strings.TrimSpace(tzName)
+	if tzName == "" && utcOffsetSeconds == 0 {
+		return
+	}
+	if tzName == "" {
+		tzName = "Local"
+	}
+	h.locMu.Lock()
+	h.hostLoc = time.FixedZone(tzName, utcOffsetSeconds)
+	h.locMu.Unlock()
+}
+
+// HostLocation returns the host's local time zone supplied at Init, falling back to time.Local.
+func (h *Host) HostLocation() *time.Location {
+	if h != nil {
+		h.locMu.RLock()
+		loc := h.hostLoc
+		h.locMu.RUnlock()
+		if loc != nil {
+			return loc
+		}
+	}
+	return time.Local
 }
 
 func (h *Host) call(req *pluginv1.PluginEnvelope) (*pluginv1.HostCallResponse, error) {
@@ -613,11 +647,18 @@ func (h *Host) ListSessions(limit uint32) (*pluginv1.ListSessionsResponse, error
 
 // SaveExportFile writes a file into TownCrier's plugin-scoped exports directory and returns the saved path.
 func (h *Host) SaveExportFile(filename string, data []byte) (string, error) {
+	return h.SaveExportFileToSetting(filename, data, "")
+}
+
+// SaveExportFileToSetting writes a file either to the user-configured SETTING_FIELD_TYPE_FILE path
+// identified by targetSettingKey (fallback to exports directory when blank) and returns the saved path.
+func (h *Host) SaveExportFileToSetting(filename string, data []byte, targetSettingKey string) (string, error) {
 	resp, err := h.call(&pluginv1.PluginEnvelope{
 		Payload: &pluginv1.PluginEnvelope_SaveExportFile{
 			SaveExportFile: &pluginv1.SaveExportFileRequest{
-				Filename: filename,
-				Data:     data,
+				Filename:         filename,
+				Data:             data,
+				TargetSettingKey: targetSettingKey,
 			},
 		},
 	})
@@ -625,6 +666,19 @@ func (h *Host) SaveExportFile(filename string, data []byte) (string, error) {
 		return "", err
 	}
 	return resp.GetSaveExportFile().GetSavedPath(), nil
+}
+
+// GetOverlayTheme fetches TownCrier's resolved --tc-* global overlay theme CSS variables.
+func (h *Host) GetOverlayTheme() (map[string]string, error) {
+	resp, err := h.call(&pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_GetOverlayTheme{
+			GetOverlayTheme: &pluginv1.GetOverlayThemeRequest{},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetOverlayTheme().GetCssVars(), nil
 }
 
 // GetChatFilterConfig returns TownCrier's configured chat prefixes, bot command triggers, custom bots, and broadcaster accounts.

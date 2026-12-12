@@ -1855,6 +1855,110 @@ func TestSessionSaveWindowGeometry(t *testing.T) {
 	}
 }
 
+func TestSessionSaveTrayConfig(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	memStore := config.NewMemoryStore(cfg)
+	session := NewSession(cfg, secrets.NewMemoryStore(), memStore)
+	defer func() { _ = session.Close() }()
+
+	snapBefore := session.ConfigSnapshot()
+
+	// No-op when identical to defaults
+	if err := session.SaveTrayConfig(true, false); err != nil {
+		t.Fatalf("SaveTrayConfig no-op failed: %v", err)
+	}
+
+	if err := session.SaveTrayConfig(false, true); err != nil {
+		t.Fatalf("SaveTrayConfig failed: %v", err)
+	}
+
+	if !snapBefore.Tray.EffectiveKeepInTrayOnClose() || snapBefore.Tray.StartMinimizedToTray {
+		t.Fatal("SaveTrayConfig mutated prior ConfigSnapshot in place")
+	}
+
+	got := session.Config()
+	if got.Tray.EffectiveKeepInTrayOnClose() || !got.Tray.StartMinimizedToTray {
+		t.Fatalf("unexpected session tray config: keep=%v startMin=%v", got.Tray.EffectiveKeepInTrayOnClose(), got.Tray.StartMinimizedToTray)
+	}
+
+	stored, err := memStore.Load()
+	if err != nil {
+		t.Fatalf("memStore.Load: %v", err)
+	}
+	if stored.Tray.EffectiveKeepInTrayOnClose() || !stored.Tray.StartMinimizedToTray {
+		t.Fatalf("unexpected persisted tray config: keep=%v startMin=%v", stored.Tray.EffectiveKeepInTrayOnClose(), stored.Tray.StartMinimizedToTray)
+	}
+}
+
+type failingOnceConfigStore struct {
+	mu       sync.Mutex
+	inner    *config.MemoryStore
+	failNext bool
+	saveErr  error
+	saves    int
+}
+
+func (f *failingOnceConfigStore) Load() (*config.Config, error) {
+	return f.inner.Load()
+}
+
+func (f *failingOnceConfigStore) Save(cfg *config.Config) error {
+	f.mu.Lock()
+	f.saves++
+	shouldFail := f.failNext
+	if shouldFail {
+		f.failNext = false
+	}
+	err := f.saveErr
+	f.mu.Unlock()
+	if shouldFail {
+		return err
+	}
+	return f.inner.Save(cfg)
+}
+
+func (f *failingOnceConfigStore) Location() string {
+	return f.inner.Location()
+}
+
+func TestSessionSaveTrayConfigRetryAfterSaveError(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	store := &failingOnceConfigStore{
+		inner:    config.NewMemoryStore(cfg),
+		failNext: true,
+		saveErr:  errors.New("disk full"),
+	}
+	session := NewSession(cfg, secrets.NewMemoryStore(), store)
+	defer func() { _ = session.Close() }()
+
+	if err := session.SaveTrayConfig(false, true); err == nil {
+		t.Fatal("expected SaveTrayConfig to fail when store.Save fails")
+	}
+	if !session.Config().Tray.EffectiveKeepInTrayOnClose() || session.Config().Tray.StartMinimizedToTray {
+		t.Fatal("expected failed SaveTrayConfig not to mutate in-memory tray config")
+	}
+
+	// Identical retry after storage recovers must re-attempt Save and succeed.
+	if err := session.SaveTrayConfig(false, true); err != nil {
+		t.Fatalf("expected retry SaveTrayConfig to succeed, got %v", err)
+	}
+	if store.saves != 2 {
+		t.Fatalf("expected 2 store.Save calls across failure + retry, got %d", store.saves)
+	}
+	if session.Config().Tray.EffectiveKeepInTrayOnClose() || !session.Config().Tray.StartMinimizedToTray {
+		t.Fatal("expected retry SaveTrayConfig to update in-memory tray config")
+	}
+	stored, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load: %v", err)
+	}
+	if stored.Tray.EffectiveKeepInTrayOnClose() || !stored.Tray.StartMinimizedToTray {
+		t.Fatal("expected retry SaveTrayConfig to persist tray config")
+	}
+}
+
 func TestSessionOverlayChatReloadOnGoLive(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

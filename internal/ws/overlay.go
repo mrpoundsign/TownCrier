@@ -93,11 +93,12 @@ type TikTokLikesUpdate struct {
 
 // OverlayStreamEvent represents a real-time Server-Sent Event pushed to /api/overlay/stream subscribers.
 type OverlayStreamEvent struct {
-	Kind        string                   `json:"kind"` // "append", "outcome", "reload", "chat_reload", "tiktok_likes", "plugin", or "plugin_style"
+	Kind        string                   `json:"kind"` // "append", "outcome", "update", "reload", "chat_reload", "tiktok_likes", "plugin", or "plugin_style"
 	SessionID   int64                    `json:"session_id,omitempty"`
 	Entry       *eventlog.Entry          `json:"entry,omitempty"`
 	EventID     string                   `json:"event_id,omitempty"`
 	Update      *eventlog.OutcomeUpdate  `json:"update,omitempty"`
+	Content     *eventlog.ContentUpdate  `json:"content,omitempty"`
 	TikTokLikes *TikTokLikesUpdate       `json:"tiktok_likes,omitempty"`
 	Plugin      *PluginOverlayEvent      `json:"plugin,omitempty"`
 	PluginStyle *PluginOverlayStyleEvent `json:"plugin_style,omitempty"`

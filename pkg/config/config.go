@@ -35,6 +35,7 @@ type Config struct {
 	WindowWidth         int                       `json:"window_width,omitempty"`
 	WindowHeight        int                       `json:"window_height,omitempty"`
 	WindowMaximized     bool                      `json:"window_maximized,omitempty"`
+	Tray                TrayConfig                `json:"tray,omitzero"`
 	Update              UpdateConfig              `json:"update"`
 	Audio               AudioConfig               `json:"audio"`
 	TTS                 TTSConfig                 `json:"tts"`
@@ -502,6 +503,29 @@ func NormalizeTranslationMinConfidence(c float64) float64 {
 	return c
 }
 
+// TrayConfig configures desktop system tray and startup visibility behavior.
+type TrayConfig struct {
+	KeepInTrayOnClose    *bool `json:"keep_in_tray_on_close,omitempty"`
+	StartMinimizedToTray bool  `json:"start_minimized_to_tray,omitempty"`
+}
+
+// EffectiveKeepInTrayOnClose reports whether closing the main window hides it to the system tray (defaults to true).
+func (t TrayConfig) EffectiveKeepInTrayOnClose() bool {
+	if t.KeepInTrayOnClose == nil {
+		return true
+	}
+	return *t.KeepInTrayOnClose
+}
+
+// SetKeepInTrayOnClose explicitly sets whether closing the main window hides it to the system tray.
+func (t *TrayConfig) SetKeepInTrayOnClose(enabled bool) {
+	if t == nil {
+		return
+	}
+	v := enabled
+	t.KeepInTrayOnClose = &v
+}
+
 // UpdateConfig configures application version checking and self-update preferences.
 type UpdateConfig struct {
 	CheckOnStartup bool   `json:"check_on_startup"`
@@ -824,11 +848,12 @@ type TrustedNativePlugin struct {
 
 // PluginsConfig configures WASM and Native Subprocess plugins and persisted plugin settings.
 type PluginsConfig struct {
-	Enabled         bool                           `json:"enabled"`
-	ExtraPaths      []string                       `json:"extra_paths,omitempty"`
-	DisabledPlugins []string                       `json:"disabled_plugins,omitempty"`
-	TrustedNative   map[string]TrustedNativePlugin `json:"trusted_native,omitempty"`
-	PluginSettings  map[string]map[string]any      `json:"plugin_settings,omitempty"`
+	Enabled             bool                           `json:"enabled"`
+	ExtraPaths          []string                       `json:"extra_paths,omitempty"`
+	DisabledPlugins     []string                       `json:"disabled_plugins,omitempty"`
+	TrustedNative       map[string]TrustedNativePlugin `json:"trusted_native,omitempty"`
+	PluginSettings      map[string]map[string]any      `json:"plugin_settings,omitempty"`
+	ApprovedExportPaths map[string]map[string]string   `json:"approved_export_paths,omitempty"`
 }
 
 const (
@@ -1144,7 +1169,8 @@ func (c *Config) ResolveLiveLogPreset(presetID string) LiveLogPreset {
 
 type LoggingConfig struct {
 	Enabled                    bool            `json:"enabled"`
-	LogSTT                     *bool           `json:"log_stt,omitempty"` // nil/true = record finalized STT utterances to event log
+	LogSTT                     *bool           `json:"log_stt,omitempty"`              // nil/true = record finalized STT utterances to event log
+	LogSTTWhenOffline          bool            `json:"log_stt_when_offline,omitempty"` // false (default) = suppress STT event logging and plugin transcript dispatch unless a service stream is live
 	Backend                    string          `json:"backend"`
 	DBPath                     string          `json:"db_path,omitempty"`
 	ChatRetentionDays          int             `json:"chat_retention_days"`
@@ -2039,6 +2065,7 @@ func NormalizeWindowSize(w, h int) (int, int) {
 
 // DefaultConfig returns a new Config initialized with production defaults.
 func DefaultConfig() *Config {
+	keepInTray := true
 	return &Config{
 		Version:             CurrentVersion,
 		LoadedSchemaVersion: CurrentVersion,
@@ -2046,6 +2073,10 @@ func DefaultConfig() *Config {
 		WindowWidth:         DefaultWindowWidth,
 		WindowHeight:        DefaultWindowHeight,
 		WindowMaximized:     false,
+		Tray: TrayConfig{
+			KeepInTrayOnClose:    &keepInTray,
+			StartMinimizedToTray: false,
+		},
 		Update: UpdateConfig{
 			CheckOnStartup: true,
 		},
@@ -2140,9 +2171,10 @@ func DefaultConfig() *Config {
 			OverlayMaxLines:    DefaultVoiceSubtitleMaxLines,
 		},
 		Plugins: PluginsConfig{
-			Enabled:        true,
-			TrustedNative:  make(map[string]TrustedNativePlugin),
-			PluginSettings: make(map[string]map[string]any),
+			Enabled:             true,
+			TrustedNative:       make(map[string]TrustedNativePlugin),
+			PluginSettings:      make(map[string]map[string]any),
+			ApprovedExportPaths: make(map[string]map[string]string),
 		},
 		Bot: DefaultBotAutomationConfig(),
 		GlobalChatRules: GlobalChatRules{
@@ -2808,6 +2840,10 @@ func (c *Config) Clone() *Config {
 		return DefaultConfig()
 	}
 	clone := *c
+	if c.Tray.KeepInTrayOnClose != nil {
+		kit := *c.Tray.KeepInTrayOnClose
+		clone.Tray.KeepInTrayOnClose = &kit
+	}
 	clone.Audio.Outputs = slices.Clone(c.Audio.Outputs)
 	clone.TTS.EnabledModels = slices.Clone(c.TTS.EnabledModels)
 	clone.TTS.CustomBlends = slices.Clone(c.TTS.CustomBlends)
@@ -2854,6 +2890,12 @@ func (c *Config) Clone() *Config {
 		clone.Plugins.PluginSettings = make(map[string]map[string]any, len(c.Plugins.PluginSettings))
 		for k, ps := range c.Plugins.PluginSettings {
 			clone.Plugins.PluginSettings[k] = maps.Clone(ps)
+		}
+	}
+	if c.Plugins.ApprovedExportPaths != nil {
+		clone.Plugins.ApprovedExportPaths = make(map[string]map[string]string, len(c.Plugins.ApprovedExportPaths))
+		for k, ap := range c.Plugins.ApprovedExportPaths {
+			clone.Plugins.ApprovedExportPaths[k] = maps.Clone(ap)
 		}
 	}
 	clone.Bot = cloneBotAutomationConfig(c.Bot)
@@ -3298,6 +3340,9 @@ func migrate(cfg *Config) error {
 	}
 	if cfg.Plugins.PluginSettings == nil {
 		cfg.Plugins.PluginSettings = make(map[string]map[string]any)
+	}
+	if cfg.Plugins.ApprovedExportPaths == nil {
+		cfg.Plugins.ApprovedExportPaths = make(map[string]map[string]string)
 	}
 	NormalizeBotAutomationConfig(&cfg.Bot)
 

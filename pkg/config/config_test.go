@@ -82,7 +82,11 @@ func TestLoggingConfigLogSTTAndLiveLogPresetShowSTT(t *testing.T) {
 	if !cfg.Logging.EffectiveLogSTT() {
 		t.Fatal("expected EffectiveLogSTT() to default to true")
 	}
+	if cfg.Logging.LogSTTWhenOffline {
+		t.Fatal("expected LogSTTWhenOffline to default to false")
+	}
 	cfg.Logging.SetLogSTT(false)
+	cfg.Logging.LogSTTWhenOffline = true
 	cfg.Logging.LiveLogs = []LiveLogPreset{
 		{
 			ID:        "stt-on",
@@ -109,6 +113,9 @@ func TestLoggingConfigLogSTTAndLiveLogPresetShowSTT(t *testing.T) {
 
 	if loaded.Logging.EffectiveLogSTT() {
 		t.Error("expected LogSTT=false to persist across Save/Load")
+	}
+	if !loaded.Logging.LogSTTWhenOffline {
+		t.Error("expected LogSTTWhenOffline=true to persist across Save/Load")
 	}
 	if len(loaded.Logging.LiveLogs) != 2 {
 		t.Fatalf("expected 2 presets, got %d", len(loaded.Logging.LiveLogs))
@@ -999,6 +1006,50 @@ func TestWindowGeometryDefaultsNormalizeAndRoundTrip(t *testing.T) {
 	}
 	if loaded.WindowWidth != 1440 || loaded.WindowHeight != 900 || !loaded.WindowMaximized {
 		t.Fatalf("unexpected window geometry after round-trip: %dx%d max=%v", loaded.WindowWidth, loaded.WindowHeight, loaded.WindowMaximized)
+	}
+}
+
+func TestTrayConfigDefaultsCloneAndRoundTrip(t *testing.T) {
+	def := DefaultConfig()
+	if !def.Tray.EffectiveKeepInTrayOnClose() {
+		t.Fatal("expected EffectiveKeepInTrayOnClose to default to true")
+	}
+	if def.Tray.StartMinimizedToTray {
+		t.Fatal("expected StartMinimizedToTray to default to false")
+	}
+
+	var zero TrayConfig
+	if !zero.EffectiveKeepInTrayOnClose() {
+		t.Fatal("expected zero-value TrayConfig to default EffectiveKeepInTrayOnClose to true")
+	}
+
+	cloned := def.Clone()
+	cloned.Tray.SetKeepInTrayOnClose(false)
+	cloned.Tray.StartMinimizedToTray = true
+	if !def.Tray.EffectiveKeepInTrayOnClose() {
+		t.Fatal("expected Clone() to isolate Tray.KeepInTrayOnClose pointer")
+	}
+	if def.Tray.StartMinimizedToTray {
+		t.Fatal("expected Clone() to isolate Tray.StartMinimizedToTray")
+	}
+
+	loc := TestLocations(t.TempDir())
+	store, err := NewFileStore(loc)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := store.Save(cloned); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Tray.EffectiveKeepInTrayOnClose() {
+		t.Fatal("expected KeepInTrayOnClose=false after round-trip")
+	}
+	if !loaded.Tray.StartMinimizedToTray {
+		t.Fatal("expected StartMinimizedToTray=true after round-trip")
 	}
 }
 

@@ -172,6 +172,8 @@ type SettingsView struct {
 	youtubeCheck              *widget.Check
 	tiktokCheck               *widget.Check
 	kickCheck                 *widget.Check
+	keepInTrayCheck           *widget.Check
+	startMinimizedCheck       *widget.Check
 	modelStatus               *widget.Label
 	deviceSelect              *widget.Select
 	deviceOptions             []string
@@ -1418,7 +1420,7 @@ func (v *SettingsView) SyncFromConfig() {
 		}
 	}()
 
-	v.currentConfig()
+	v.cfg = v.currentConfig()
 	v.initializing = true
 	defer func() { v.initializing = false }()
 
@@ -1440,6 +1442,12 @@ func (v *SettingsView) SyncFromConfig() {
 	}
 	if v.uiScaleSelect != nil {
 		v.uiScaleSelect.SetSelected(FormatUIScaleLabel(v.cfg.UIScale))
+	}
+	if v.keepInTrayCheck != nil {
+		v.keepInTrayCheck.SetChecked(v.cfg.Tray.EffectiveKeepInTrayOnClose())
+	}
+	if v.startMinimizedCheck != nil {
+		v.startMinimizedCheck.SetChecked(v.cfg.Tray.StartMinimizedToTray)
 	}
 	v.syncMicGateControlsFromConfig()
 	v.refreshExtraOutputs()
@@ -1784,6 +1792,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	v.overlayPluginEd = newPluginOverlayStyleEditor(v)
 	v.wsControlCard, v.wsPluginOverlaysCard, v.wsAPICard = v.buildWSControlCards()
 	servicesCard := v.buildServicesCard()
+	trayCard := v.buildTrayCard()
 	v.globalVoiceCard = v.buildGlobalVoiceCard()
 	v.audioCard, v.micGateCard = v.buildAudioCards()
 	botsCard := v.buildBotsCard()
@@ -1826,7 +1835,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 
 	summaryCard := v.buildGeneralSummaryCard()
 	v.generalPanel = newPagedSectionPanel([]panelSection{
-		{Label: "Features & Services", Target: container.NewVBox(v.featuresCard, servicesCard, newPaddingBox(0, 0, 0, 8, summaryCard))},
+		{Label: "Features & Services", Target: container.NewVBox(v.featuresCard, servicesCard, trayCard, newPaddingBox(0, 0, 0, 8, summaryCard))},
 		{Label: "Display & Appearance", Target: container.NewVBox(displayCard, v.logsView.BuildChatDisplayCard(), v.logsView.BuildLogAppearanceCard())},
 	})
 
@@ -4352,6 +4361,78 @@ func (v *SettingsView) buildWSControlCards() (*SectionCard, *SectionCard, *Secti
 	pluginOverlaysCard.Hide()
 	apiCard := NewSectionCard("Stream Deck & Control API", "Elgato Stream Deck, PoundControl WASM, and local WebSocket/HTTP control server", apiContent)
 	return overlaysCard, pluginOverlaysCard, apiCard
+}
+
+func (v *SettingsView) buildTrayCard() *SectionCard {
+	cfg := v.currentConfig()
+
+	restoreTrayChecks := func() {
+		latest := v.currentConfig()
+		prevInit := v.initializing
+		v.initializing = true
+		if v.keepInTrayCheck != nil {
+			v.keepInTrayCheck.SetChecked(latest.Tray.EffectiveKeepInTrayOnClose())
+		}
+		if v.startMinimizedCheck != nil {
+			v.startMinimizedCheck.SetChecked(latest.Tray.StartMinimizedToTray)
+		}
+		v.initializing = prevInit
+	}
+
+	saveTray := func(keepInTray, startMinimized bool) error {
+		if v.session != nil {
+			err := v.session.SaveTrayConfig(keepInTray, startMinimized)
+			v.cfg = v.session.Config()
+			return err
+		}
+		if v.cfg != nil {
+			v.cfg.Tray.SetKeepInTrayOnClose(keepInTray)
+			v.cfg.Tray.StartMinimizedToTray = startMinimized
+		}
+		return nil
+	}
+
+	v.keepInTrayCheck = widget.NewCheck("Keep in system tray on close", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		cur := v.currentConfig()
+		if err := saveTray(checked, cur.Tray.StartMinimizedToTray); err != nil {
+			restoreTrayChecks()
+			v.setStatus("Failed to save tray settings: " + err.Error())
+			return
+		}
+		if checked {
+			v.setStatus("Closing the window will keep TownCrier running in the system tray.")
+		} else {
+			v.setStatus("Closing the window will quit TownCrier.")
+		}
+	})
+	v.keepInTrayCheck.SetChecked(cfg.Tray.EffectiveKeepInTrayOnClose())
+
+	v.startMinimizedCheck = widget.NewCheck("Start minimized to system tray", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		cur := v.currentConfig()
+		if err := saveTray(cur.Tray.EffectiveKeepInTrayOnClose(), checked); err != nil {
+			restoreTrayChecks()
+			v.setStatus("Failed to save tray settings: " + err.Error())
+			return
+		}
+		if checked {
+			v.setStatus("TownCrier will start minimized to the system tray on next launch.")
+		} else {
+			v.setStatus("TownCrier will open normally on launch.")
+		}
+	})
+	v.startMinimizedCheck.SetChecked(cfg.Tray.StartMinimizedToTray)
+
+	return NewSectionCard(
+		"System Tray & Startup",
+		"Closing the window keeps TTS, chat connectors, bot automation, overlays, and plugins running in the background. Use the tray icon menu to quit. You can also pass --minimized on launch to start hidden in the tray.",
+		container.NewVBox(v.keepInTrayCheck, v.startMinimizedCheck),
+	)
 }
 
 func (v *SettingsView) buildServicesCard() *SectionCard {

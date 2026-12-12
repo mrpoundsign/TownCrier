@@ -157,11 +157,14 @@ type Session struct {
 	sttSegmenter     stt.Segmenter
 	sttSegKey        string
 	sttSegFactory    func(cfg stt.SegmenterConfig) (stt.Segmenter, error)
-	sttUttCh         chan []float32
+	sttUttCh         chan sttUtterance
+	sttRefineCh      chan sttRefineJob
 	sttPartialCh     chan []float32
 	sttStopCh        chan struct{}
 	sttWg            sync.WaitGroup
-	sttSpeaking            atomic.Bool
+	sttLogCoalescer  *sttLogCoalescer
+	sttNowFunc       func() time.Time
+	sttSpeaking      atomic.Bool
 	sttOverlaySpeaking     atomic.Bool
 	sttTranscribing        atomic.Bool
 	sttLastDecodeMs        atomic.Int64
@@ -683,6 +686,15 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			OnLLMChat: func(ctx context.Context, _ string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error) {
 				return s.handlePluginLLMChat(ctx, req)
 			},
+			OnGetOverlayTheme: func(_ context.Context, _ string) (*pluginv1.GetOverlayThemeResponse, error) {
+				var styleJSON string
+				if cfg := s.Config(); cfg != nil {
+					styleJSON = cfg.WebSocket.OverlayStyleJSON
+				}
+				return &pluginv1.GetOverlayThemeResponse{
+					CssVars: ws.ResolveHostThemeVars(styleJSON),
+				}, nil
+			},
 		},
 	})
 
@@ -1151,6 +1163,9 @@ func (s *Session) ReloadConfig(newCfg *config.Config) error {
 	if !newCfg.TTS.Enabled && s.router != nil {
 		s.router.ResetSpeaker()
 	}
+	if !newCfg.Logging.Enabled || !newCfg.Logging.EffectiveLogSTT() {
+		s.sealSTTLogCoalescer(false)
+	}
 	s.syncVoiceSubtitles(cfgSnap)
 	s.syncMicMonitor(cfgSnap)
 	s.SyncAudioOutputs(cfgSnap)
@@ -1197,6 +1212,9 @@ func (s *Session) UpdateConfig(fn func(c *config.Config)) error {
 // SaveWindowGeometry persists the main window dimensions and maximized state without triggering a full ReloadConfig.
 func (s *Session) SaveWindowGeometry(width, height int, maximized bool) error {
 	normW, normH := config.NormalizeWindowSize(width, height)
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
 	s.mu.Lock()
 	if s.cfg == nil {
 		s.mu.Unlock()
@@ -1218,6 +1236,43 @@ func (s *Session) SaveWindowGeometry(width, height int, maximized bool) error {
 			return fmt.Errorf("save window geometry: %w", err)
 		}
 	}
+	return nil
+}
+
+// SaveTrayConfig persists desktop system tray preferences without triggering a full ReloadConfig.
+func (s *Session) SaveTrayConfig(keepInTray, startMinimized bool) error {
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
+	s.mu.RLock()
+	if s.cfg == nil {
+		s.mu.RUnlock()
+		return nil
+	}
+	if s.cfg.Tray.EffectiveKeepInTrayOnClose() == keepInTray && s.cfg.Tray.StartMinimizedToTray == startMinimized {
+		s.mu.RUnlock()
+		return nil
+	}
+	cfgCopy := s.cfg.Clone()
+	cStore := s.configStore
+	s.mu.RUnlock()
+
+	cfgCopy.Tray.SetKeepInTrayOnClose(keepInTray)
+	cfgCopy.Tray.StartMinimizedToTray = startMinimized
+	if cStore != nil {
+		if err := cStore.Save(cfgCopy); err != nil {
+			return fmt.Errorf("save tray config: %w", err)
+		}
+	}
+
+	s.mu.Lock()
+	if s.cfg != nil {
+		updated := s.cfg.Clone()
+		updated.Tray.SetKeepInTrayOnClose(keepInTray)
+		updated.Tray.StartMinimizedToTray = startMinimized
+		s.cfg = updated
+	}
+	s.mu.Unlock()
 	return nil
 }
 
@@ -1856,10 +1911,23 @@ func (s *Session) CheckKnownBotsUpdate(ctx context.Context) (bool, int, error) {
 // SetEventLogger attaches or updates the structured event log manager.
 func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 	s.mu.Lock()
+	prev := s.eventLog
 	s.eventLog = mgr
 	cfg := s.cfg.Clone()
+	coalescer := s.sttLogCoalescer
 	s.mu.Unlock()
 
+	if prev != nil && prev != mgr {
+		prev.SetReplaceGuard(nil)
+	}
+	if coalescer != nil && prev != mgr {
+		coalescer.Seal(false)
+		coalescer.dbEpoch.Add(1)
+	}
+
+	if mgr != nil {
+		mgr.SetReplaceGuard(s.ensureSTTLogCoalescer().SealAndRunErr)
+	}
 	if mgr != nil && cfg != nil {
 		mgr.SetEnabled(cfg.Logging.Enabled)
 		mgr.SetRetentionPolicy(eventlog.RetentionPolicy{
@@ -2363,7 +2431,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 	s.botTransitionMu.Lock()
 	defer s.botTransitionMu.Unlock()
 
-	var prevSessionID, newSessionID, endedSessionID int64
+	var prevSessionID, newSessionID, effectiveOnlineID, endedSessionID int64
 	var sessionStartedAt time.Time
 	var allLiveIdent, mergeIdent string
 	var resumedStreamSession, bindExistingRun, wentOffline, touchQuietLive bool
@@ -2373,6 +2441,10 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 		prevSessionID = s.activeSessionID
 		defer func() {
 			newSessionID = s.activeSessionID
+			effectiveOnlineID = s.activeSessionID
+			if effectiveOnlineID == 0 {
+				effectiveOnlineID = s.liveRunID
+			}
 			allLiveIdent = s.currentStreamIdentityLocked()
 		}()
 
@@ -2525,6 +2597,14 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 		resetCommitted = s.applyBindStreamSessionLocked(newSessionID, sessionStartedAt, allLiveIdent)
 	case resumedStreamSession:
 		resetCommitted = s.applyStreamResumeLocked(newSessionID, sessionStartedAt, allLiveIdent)
+	}
+	if (startedNewStreamSession || resumedStreamSession) && effectiveOnlineID > 0 && s.pluginMgr != nil {
+		s.pluginMgr.DispatchStreamEventWithState(&chat.Event{
+			Kind:      "stream_online",
+			Platform:  platform,
+			Channel:   channel,
+			Timestamp: time.Now().UTC(),
+		}, effectiveOnlineID, true)
 	}
 	if resetCommitted && (startedNewStreamSession || bindExistingRun || (newSessionID > 0 && newSessionID != prevSessionID)) && s.wsServer != nil && s.wsServer.IsRunning() {
 		s.wsServer.BroadcastOverlayChatReload(newSessionID)
@@ -2879,6 +2959,9 @@ func (s *Session) SetAudioVolume(gain float32) {
 // PersistVolume updates the active configuration's audio volume and saves it to the ConfigStore
 // without re-synchronizing platform connectors or restarting background services.
 func (s *Session) PersistVolume(gain float32) error {
+	s.configUpdateMu.Lock()
+	defer s.configUpdateMu.Unlock()
+
 	s.SetAudioVolume(gain)
 
 	s.mu.RLock()
