@@ -425,7 +425,8 @@ func TestStoreSessionVarsPersistAcrossReopen(t *testing.T) {
 func TestStoreStreamIdentityYouTubeCanonicalization(t *testing.T) {
 	t.Parallel()
 
-	const ucID = "UC1234567890abcdefghij"
+	const ucID = "UCAbCdEf1234567890abcd"
+	const ucIDOtherCase = "UCabcdef1234567890abcd"
 	wantHandle := "youtube:@alice"
 	for _, raw := range []string{"@alice", "alice", "https://www.youtube.com/@alice", "https://m.youtube.com/@alice", "youtube.com/@alice", "https://youtube.com/@alice/live", "https://youtube.com/@alice/streams"} {
 		require.Equal(t, wantHandle, NormalizeStreamIdentity("youtube", raw), "input=%q", raw)
@@ -434,9 +435,32 @@ func TestStoreStreamIdentityYouTubeCanonicalization(t *testing.T) {
 	require.Equal(t, "youtube:@www.alice", NormalizeStreamIdentity("youtube", "www.alice"))
 	require.False(t, StreamIdentityMatches("youtube:@alice", "youtube", "m.alice"))
 	require.False(t, StreamIdentityMatches("youtube:@alice", "youtube", "www.alice"))
-	wantUC := "youtube:channel/uc1234567890abcdefghij"
+
+	// Exact case preservation for YouTube channel IDs (UC...) and video URLs.
+	wantUC := "youtube:channel/" + ucID
 	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", ucID))
 	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", "https://www.youtube.com/channel/"+ucID))
+	require.Equal(t, wantUC, NormalizeStreamIdentity("youtube", "https://www.youtube.com/channel/"+ucID+"/live"))
+	require.False(t, StreamIdentityMatches(wantUC, "youtube", ucIDOtherCase))
+
+	// Singleton identity token preserves UC channel ID case before canonicalization.
+	require.True(t, StreamIdentityMatches("youtube:"+ucID, "youtube", ucID))
+	require.False(t, StreamIdentityMatches("youtube:"+ucID, "youtube", ucIDOtherCase))
+
+	// Video URLs canonicalize by exact case-sensitive video ID and stay distinct from channels/handles.
+	const vid = "AbCdEf12345"
+	wantVid := "youtube:video:" + vid
+	for _, raw := range []string{
+		"https://www.youtube.com/watch?v=" + vid,
+		"https://www.youtube.com/live/" + vid,
+		"https://youtu.be/" + vid,
+		"https://www.youtube.com/shorts/" + vid,
+	} {
+		require.Equal(t, wantVid, NormalizeStreamIdentity("youtube", raw), "video input=%q", raw)
+	}
+	require.False(t, StreamIdentityMatches(wantVid, "youtube", "https://www.youtube.com/watch?v=abcdef12345"))
+	require.False(t, StreamIdentityMatches(wantVid, "youtube", "@"+vid))
+	require.False(t, StreamIdentityMatches(wantVid, "youtube", ucID))
 	// Bare lowercase uc... is treated as a handle rather than an uppercase UC channel ID.
 	lowerHandle := "uc1234567890abcdefghij"
 	require.Equal(t, "youtube:@"+lowerHandle, NormalizeStreamIdentity("youtube", lowerHandle))

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -350,37 +351,82 @@ func canonicalYouTubeChannel(raw string) string {
 	if s == "" {
 		return ""
 	}
-	lower := strings.ToLower(s)
-	if strings.Contains(lower, "watch?v=") || strings.Contains(lower, "/live/") || strings.Contains(lower, "youtu.be/") || strings.Contains(lower, "/shorts/") {
-		return lower
-	}
-	trimmed := strings.TrimPrefix(lower, "https://")
-	trimmed = strings.TrimPrefix(trimmed, "http://")
-	for _, host := range []string{"www.youtube.com/", "m.youtube.com/", "youtube.com/"} {
-		if after, ok := strings.CutPrefix(trimmed, host); ok {
-			trimmed = after
-			break
+	if after, ok := strings.CutPrefix(s, "video:"); ok {
+		if id := strings.TrimSpace(after); id != "" {
+			return "video:" + id
 		}
-	}
-	trimmed = strings.TrimRight(trimmed, "/")
-	for _, suffix := range []string{"/live", "/streams"} {
-		if before, ok := strings.CutSuffix(trimmed, suffix); ok {
-			trimmed = before
-			break
-		}
-	}
-	trimmed = strings.TrimRight(trimmed, "/")
-	if strings.HasPrefix(trimmed, "channel/") {
-		return trimmed
-	}
-	if strings.HasPrefix(s, "UC") && len(trimmed) >= 20 && !strings.Contains(trimmed, " ") && !strings.Contains(trimmed, "/") {
-		return "channel/" + strings.ToLower(s)
-	}
-	trimmed = strings.TrimLeft(trimmed, "@")
-	if trimmed == "" {
 		return ""
 	}
-	return "@" + trimmed
+	if len(s) > len("channel/") && strings.EqualFold(s[:len("channel/")], "channel/") {
+		chID := strings.TrimRight(s[len("channel/"):], "/")
+		for _, suffix := range []string{"/live", "/streams"} {
+			if len(chID) > len(suffix) && strings.EqualFold(chID[len(chID)-len(suffix):], suffix) {
+				chID = strings.TrimRight(chID[:len(chID)-len(suffix)], "/")
+				break
+			}
+		}
+		if chID != "" {
+			return "channel/" + chID
+		}
+		return ""
+	}
+
+	lower := strings.ToLower(s)
+	parseTarget := ""
+	switch {
+	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
+		parseTarget = s
+	case strings.HasPrefix(lower, "youtube.com/"), strings.HasPrefix(lower, "www.youtube.com/"), strings.HasPrefix(lower, "m.youtube.com/"), strings.HasPrefix(lower, "youtu.be/"):
+		parseTarget = "https://" + s
+	}
+	if parseTarget != "" {
+		if u, err := url.Parse(parseTarget); err == nil {
+			host := strings.ToLower(u.Hostname())
+			switch host {
+			case "youtu.be":
+				parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+				if len(parts) > 0 && parts[0] != "" {
+					return "video:" + parts[0]
+				}
+			case "youtube.com", "www.youtube.com", "m.youtube.com":
+				if v := strings.TrimSpace(u.Query().Get("v")); v != "" {
+					return "video:" + v
+				}
+				pathTrimmed := strings.Trim(u.Path, "/")
+				parts := strings.Split(pathTrimmed, "/")
+				if len(parts) >= 2 && (strings.EqualFold(parts[0], "live") || strings.EqualFold(parts[0], "shorts")) && parts[1] != "" {
+					return "video:" + parts[1]
+				}
+				if len(parts) >= 2 && strings.EqualFold(parts[0], "channel") && parts[1] != "" {
+					return "channel/" + parts[1]
+				}
+				if len(parts) >= 1 && strings.HasPrefix(parts[0], "@") && len(parts[0]) > 1 {
+					return "@" + strings.ToLower(strings.TrimLeft(parts[0], "@"))
+				}
+				if pathTrimmed != "" {
+					for _, suffix := range []string{"/live", "/streams"} {
+						if len(pathTrimmed) > len(suffix) && strings.EqualFold(pathTrimmed[len(pathTrimmed)-len(suffix):], suffix) {
+							pathTrimmed = strings.TrimRight(pathTrimmed[:len(pathTrimmed)-len(suffix)], "/")
+							break
+						}
+					}
+					if pathTrimmed != "" {
+						return strings.ToLower(pathTrimmed)
+					}
+				}
+			}
+			return lower
+		}
+	}
+
+	if strings.HasPrefix(s, "UC") && len(s) >= 20 && !strings.ContainsAny(s, " /") {
+		return "channel/" + s
+	}
+	handle := strings.ToLower(strings.TrimLeft(s, "@"))
+	if handle == "" {
+		return ""
+	}
+	return "@" + handle
 }
 
 // NormalizeStreamIdentity builds a canonical "platform:channel" identity string.
@@ -414,7 +460,7 @@ func parseStreamIdentities(raw string) []string {
 			return items
 		}
 	}
-	return []string{strings.ToLower(trimmed)}
+	return []string{trimmed}
 }
 
 // MergeStreamIdentities combines stored and new stream identity tokens into a canonical JSON set string.

@@ -2699,6 +2699,10 @@ func TestSessionQuietLiveHeartbeatRefreshesStreamLastLive(t *testing.T) {
 
 	var ticks atomic.Int64
 	s := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	stale := time.Now().UTC().Add(-75 * time.Minute).Truncate(time.Millisecond)
+	if err := s.BotEngine().Store().SetStreamLastLive(stale); err != nil {
+		t.Fatalf("SetStreamLastLive: %v", err)
+	}
 	s.idleProvider = func() time.Duration {
 		ticks.Add(1)
 		return 0
@@ -2706,11 +2710,7 @@ func TestSessionQuietLiveHeartbeatRefreshesStreamLastLive(t *testing.T) {
 	s.startIdleMonitor()
 	defer func() { _ = s.Close() }()
 
-	// Offline: wait for at least 2 completed idle monitor ticks and assert StreamLastLive is untouched.
-	stale := time.Now().UTC().Add(-75 * time.Minute).Truncate(time.Millisecond)
-	if err := s.BotEngine().Store().SetStreamLastLive(stale); err != nil {
-		t.Fatalf("SetStreamLastLive: %v", err)
-	}
+	// Offline: wait for at least 2 idle monitor ticks (confirming tick 1 finished touchBotStreamActivityThrottled) and assert StreamLastLive is untouched.
 	offlineDeadline := time.Now().Add(2 * time.Second)
 	for ticks.Load() < 2 && time.Now().Before(offlineDeadline) {
 		time.Sleep(20 * time.Millisecond)
@@ -2988,6 +2988,88 @@ func TestSessionLiveAttachReopenPreservesModifiedSessionVars(t *testing.T) {
 	}
 	if v, ok := s.BotEngine().Store().GetGlobalVar("deaths", true); !ok || v.Value != "5" {
 		t.Fatalf("expected deaths=5 preserved when reopening Event Log row for already-live run, got (%+v, %v)", v, ok)
+	}
+}
+
+func TestSessionMidRunLoggingEnablePreservesModifiedSessionVarsAndCaseIDs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	fileStore, err := config.NewFileStore(loc)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+
+	// Pre-populate events.db with a recent completed session so enabling logging mid-run reopens it.
+	eventsDBPath := filepath.Join(tmpDir, "logs", "events.db")
+	sqlSeed, err := eventlog.NewSQLiteBackend(eventsDBPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	tRecent := time.Now().UTC().Add(-15 * time.Minute).Truncate(time.Millisecond)
+	prevSess, err := sqlSeed.StartSession(ctx, tRecent, "twitch", "channelA")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	if err := sqlSeed.EndSession(ctx, prevSess.ID, tRecent.Add(5*time.Minute)); err != nil {
+		t.Fatalf("EndSession: %v", err)
+	}
+	_ = sqlSeed.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = false
+	cfg.Logging.SessionResumeWindowMinutes = 60
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "deaths", Scope: "session", Kind: "int", DefaultValue: "0"},
+	}
+
+	s := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	sqlStore, err := eventlog.NewSQLiteBackend(eventsDBPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend(reopen): %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+	s.SetEventLogger(logMgr) // Attached while Logging.Enabled == false
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Go live unlogged and modify session var deaths=5.
+	s.UpdatePlatformStreamState("twitch", "channelA", true)
+	if _, err := s.BotEngine().Store().IncrementGlobalVar("deaths", 5, true); err != nil {
+		t.Fatalf("IncrementGlobalVar: %v", err)
+	}
+
+	// Enable logging via UpdateConfig (without calling SetEventLogger) and join a second platform.
+	if err := s.UpdateConfig(func(c *config.Config) {
+		c.Logging.Enabled = true
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	s.UpdatePlatformStreamState("youtube", "@channelA", true)
+
+	if s.ActiveSessionID() != prevSess.ID {
+		t.Fatalf("expected reopened active session ID %d, got %d", prevSess.ID, s.ActiveSessionID())
+	}
+	if v, ok := s.BotEngine().Store().GetGlobalVar("deaths", true); !ok || v.Value != "5" {
+		t.Fatalf("expected deaths=5 preserved when enabling attached logger mid-run, got (%+v, %v)", v, ok)
+	}
+
+	// YouTube case-sensitive UC channel IDs must remain distinct in legacy Event Log fallback.
+	ytSess := &eventlog.StreamSession{
+		ID:        99,
+		Platforms: []string{"youtube"},
+		Channels:  []string{"UCAbCdEf1234567890abcd"},
+	}
+	if !sessionMatchesPlatformChannel(ytSess, "", "youtube", "UCAbCdEf1234567890abcd") {
+		t.Fatal("expected exact-case YouTube UC channel ID to match")
+	}
+	if sessionMatchesPlatformChannel(ytSess, "", "youtube", "UCabcdef1234567890abcd") {
+		t.Fatal("expected differently cased YouTube UC channel ID not to match")
 	}
 }
 

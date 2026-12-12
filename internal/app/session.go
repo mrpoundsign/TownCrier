@@ -123,6 +123,7 @@ type Session struct {
 	botTransitionMu          sync.Mutex
 	lastBotStreamTouchUnix   atomic.Int64
 	lastBotStreamAttemptUnix atomic.Int64
+	liveBotBound             atomic.Bool
 	pendingBotReset          atomic.Bool
 	pendingBotOp             pendingBotTransitionKind
 	pendingBotResetSID       int64
@@ -130,6 +131,8 @@ type Session struct {
 	pendingBotResetIdent     string
 	pendingIdentDirty        atomic.Bool
 	pendingIdentTokens       string
+	pendingIdentSID          int64
+	pendingIdentBaseIdent    string
 	lastBotRetryAttemptUnix  atomic.Int64
 	startedAt                time.Time
 	configStore     config.Store
@@ -1918,7 +1921,7 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 		if s.applyStreamStartResetLocked(activeSID, activeStartedAt, liveIdent) && s.wsServer != nil && s.wsServer.IsRunning() {
 			s.wsServer.BroadcastOverlayChatReload(activeSID)
 		}
-	case activeSID > 0 && (!s.pendingBotReset.Load() || s.pendingBotOp == pendingBotBind):
+	case activeSID > 0 && (s.liveBotBound.Load() || s.pendingBotOp == pendingBotBind):
 		// Stream was already live without an event-log ID: bind the attached session row (new or reopened) to the active run without wiping live session vars.
 		if startedNew && s.router != nil {
 			s.router.ResetChatterVoices()
@@ -1983,9 +1986,24 @@ func (s *Session) clearPendingBotResetLocked() {
 func (s *Session) clearPendingIdentLocked() {
 	s.pendingIdentDirty.Store(false)
 	s.pendingIdentTokens = ""
+	s.pendingIdentSID = 0
+	s.pendingIdentBaseIdent = ""
 	if !s.pendingBotReset.Load() {
 		s.lastBotRetryAttemptUnix.Store(0)
 	}
+}
+
+func (s *Session) bufferPendingIdentityLocked(tokens string) {
+	if !s.pendingIdentDirty.Load() {
+		s.pendingIdentSID = s.ActiveSessionID()
+		if s.botEngine != nil && s.botEngine.Store() != nil {
+			s.pendingIdentBaseIdent = s.botEngine.Store().StreamIdentity()
+		} else {
+			s.pendingIdentBaseIdent = ""
+		}
+	}
+	s.pendingIdentTokens = bot.MergeStreamIdentities(s.pendingIdentTokens, tokens)
+	s.pendingIdentDirty.Store(true)
 }
 
 func (s *Session) recordPendingBotResetLocked(op pendingBotTransitionKind, sid int64, startedAt time.Time, ident string) {
@@ -2029,6 +2047,7 @@ func (s *Session) flushPendingIdentityLocked(now time.Time, force bool) bool {
 
 func (s *Session) applyStreamStartResetLocked(sid int64, startedAt time.Time, ident string) bool {
 	s.clearPendingIdentLocked()
+	s.liveBotBound.Store(false)
 	if s.botEngine == nil {
 		s.clearPendingBotResetLocked()
 		return true
@@ -2039,6 +2058,7 @@ func (s *Session) applyStreamStartResetLocked(sid int64, startedAt time.Time, id
 		return false
 	}
 	s.clearPendingBotResetLocked()
+	s.liveBotBound.Store(true)
 	nowUnix := time.Now().UTC().Unix()
 	s.lastBotStreamTouchUnix.Store(nowUnix)
 	s.lastBotStreamAttemptUnix.Store(nowUnix)
@@ -2056,6 +2076,10 @@ func (s *Session) applyBindStreamSessionLocked(sid int64, startedAt time.Time, i
 		return false
 	}
 	s.clearPendingBotResetLocked()
+	s.liveBotBound.Store(true)
+	if s.pendingIdentDirty.Load() && s.pendingIdentBaseIdent != "" && !bot.StreamIdentityMatchesAny(s.pendingIdentBaseIdent, ident) {
+		s.clearPendingIdentLocked()
+	}
 	now := time.Now().UTC()
 	s.flushPendingIdentityLocked(now, true)
 	nowUnix := now.Unix()
@@ -2065,6 +2089,7 @@ func (s *Session) applyBindStreamSessionLocked(sid int64, startedAt time.Time, i
 }
 
 func (s *Session) applyStreamResumeLocked(sid int64, startedAt time.Time, ident string) bool {
+	s.liveBotBound.Store(false)
 	if s.botEngine == nil {
 		s.clearPendingBotResetLocked()
 		s.clearPendingIdentLocked()
@@ -2076,6 +2101,10 @@ func (s *Session) applyStreamResumeLocked(sid int64, startedAt time.Time, ident 
 		return false
 	}
 	s.clearPendingBotResetLocked()
+	s.liveBotBound.Store(true)
+	if s.pendingIdentDirty.Load() && (s.pendingIdentSID != sid || (s.pendingIdentBaseIdent != "" && !bot.StreamIdentityMatchesAny(s.pendingIdentBaseIdent, ident))) {
+		s.clearPendingIdentLocked()
+	}
 	now := time.Now().UTC()
 	s.flushPendingIdentityLocked(now, true)
 	nowUnix := now.Unix()
@@ -2122,6 +2151,10 @@ func (s *Session) retryPendingBotTransitionLocked(now time.Time) bool {
 		return false
 	}
 	s.clearPendingBotResetLocked()
+	s.liveBotBound.Store(true)
+	if s.pendingIdentDirty.Load() && (s.pendingIdentSID != sid || (s.pendingIdentBaseIdent != "" && !bot.StreamIdentityMatchesAny(s.pendingIdentBaseIdent, ident))) {
+		s.clearPendingIdentLocked()
+	}
 	s.flushPendingIdentityLocked(now, true)
 	s.lastBotStreamTouchUnix.Store(nowUnix)
 	s.lastBotStreamAttemptUnix.Store(nowUnix)
@@ -2138,7 +2171,7 @@ func (s *Session) touchBotStreamActivityThrottledLocked(now time.Time) {
 	if s.pendingIdentDirty.Load() {
 		s.flushPendingIdentityLocked(now, false)
 	}
-	if s.botEngine == nil || !s.IsStreamLive() {
+	if s.botEngine == nil || !s.IsStreamLive() || !s.liveBotBound.Load() {
 		return
 	}
 	nowUnix := now.Unix()
@@ -2167,7 +2200,7 @@ func (s *Session) touchBotStreamActivityThrottled() {
 	pendingReset := s.pendingBotReset.Load()
 	pendingIdent := s.pendingIdentDirty.Load()
 	retryDue := (pendingReset || pendingIdent) && nowUnix-s.lastBotRetryAttemptUnix.Load() >= 5
-	touchDue := !pendingReset && nowUnix-s.lastBotStreamTouchUnix.Load() >= 60 && nowUnix-s.lastBotStreamAttemptUnix.Load() >= 5
+	touchDue := !pendingReset && s.liveBotBound.Load() && nowUnix-s.lastBotStreamTouchUnix.Load() >= 60 && nowUnix-s.lastBotStreamAttemptUnix.Load() >= 5
 	if !retryDue && !touchDue {
 		return
 	}
@@ -2224,7 +2257,7 @@ func sessionMatchesPlatformChannel(sess *eventlog.StreamSession, storedIdent, pl
 		return strings.TrimSpace(channel) == ""
 	}
 	cand := bot.NormalizeStreamIdentity(platform, channel)
-	return bot.NormalizeStreamIdentity(platform, sessChan) == cand || strings.EqualFold(sessChan, strings.TrimSpace(channel))
+	return bot.NormalizeStreamIdentity(platform, sessChan) == cand
 }
 
 func (s *Session) effectiveEventLogLastActive(latestSess *eventlog.StreamSession, lastActive time.Time, platform, channel string) time.Time {
@@ -2333,7 +2366,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 	var prevSessionID, newSessionID, endedSessionID int64
 	var sessionStartedAt time.Time
 	var allLiveIdent, mergeIdent string
-	var resumedStreamSession, wentOffline, touchQuietLive bool
+	var resumedStreamSession, bindExistingRun, wentOffline, touchQuietLive bool
 	startedNewStreamSession := func() bool {
 		s.streamMu.Lock()
 		defer s.streamMu.Unlock()
@@ -2377,7 +2410,24 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 				return true
 			}
 			if s.activeSessionID == 0 {
-				sid, startedAt, startedNew := s.resumeOrStartEventLogSessionLocked(elog, now, platform, channel)
+				needsFreshReset := s.pendingBotReset.Load() && s.pendingBotOp == pendingBotStartReset
+				var (
+					sid        int64
+					startedAt  time.Time
+					startedNew bool
+				)
+				if needsFreshReset {
+					if sess, err := elog.StartSession(context.Background(), now, platform, channel); err == nil && sess != nil && sess.ID > 0 {
+						sid = sess.ID
+						startedAt = sess.StartedAt
+						if startedAt.IsZero() {
+							startedAt = now
+						}
+						startedNew = true
+					}
+				} else {
+					sid, startedAt, startedNew = s.resumeOrStartEventLogSessionLocked(elog, now, platform, channel)
+				}
 				s.activeSessionID = sid
 				sessionStartedAt = startedAt
 
@@ -2386,8 +2436,14 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 						_ = elog.AddSessionPlatform(context.Background(), s.activeSessionID, otherPlat, otherChan)
 					}
 				}
-				if sid > 0 && !startedNew {
-					resumedStreamSession = true
+				if sid > 0 {
+					if !wasOffline && !needsFreshReset && (s.liveBotBound.Load() || s.pendingBotOp == pendingBotBind) {
+						bindExistingRun = true
+						return false
+					}
+					if !startedNew {
+						resumedStreamSession = true
+					}
 				}
 				return startedNew
 			}
@@ -2424,16 +2480,19 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 		if s.pendingBotReset.Load() {
 			s.pendingBotResetIdent = bot.MergeStreamIdentities(s.pendingBotResetIdent, mergeIdent)
 		} else if s.botEngine != nil && s.botEngine.Store() != nil {
-			s.pendingIdentTokens = bot.MergeStreamIdentities(s.pendingIdentTokens, mergeIdent)
-			s.pendingIdentDirty.Store(true)
+			s.bufferPendingIdentityLocked(mergeIdent)
 			s.flushPendingIdentityLocked(time.Now().UTC(), true)
 		}
 	}
 
 	if wentOffline {
+		wasBotBound := s.liveBotBound.Swap(false)
 		hadPendingBinding := s.pendingBotReset.Load() && s.pendingBotOp != pendingBotBind
+		if s.pendingBotReset.Load() && s.pendingBotOp == pendingBotBind && s.pendingBotResetIdent != "" {
+			s.bufferPendingIdentityLocked(s.pendingBotResetIdent)
+		}
 		s.clearPendingBotResetLocked()
-		if !hadPendingBinding {
+		if wasBotBound && !hadPendingBinding {
 			now := time.Now().UTC()
 			s.flushPendingIdentityLocked(now, true)
 			if s.botEngine != nil {
@@ -2463,10 +2522,12 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 			s.router.ResetChatterVoices()
 		}
 		resetCommitted = s.applyStreamStartResetLocked(newSessionID, sessionStartedAt, allLiveIdent)
+	case bindExistingRun:
+		resetCommitted = s.applyBindStreamSessionLocked(newSessionID, sessionStartedAt, allLiveIdent)
 	case resumedStreamSession:
 		resetCommitted = s.applyStreamResumeLocked(newSessionID, sessionStartedAt, allLiveIdent)
 	}
-	if resetCommitted && (startedNewStreamSession || (newSessionID > 0 && newSessionID != prevSessionID)) && s.wsServer != nil && s.wsServer.IsRunning() {
+	if resetCommitted && (startedNewStreamSession || bindExistingRun || (newSessionID > 0 && newSessionID != prevSessionID)) && s.wsServer != nil && s.wsServer.IsRunning() {
 		s.wsServer.BroadcastOverlayChatReload(newSessionID)
 	}
 }
@@ -2487,9 +2548,13 @@ func (s *Session) endActiveStreamSession() {
 	clear(s.livePlatforms)
 	s.streamMu.Unlock()
 
+	wasBotBound := s.liveBotBound.Swap(false)
 	hadPendingBinding := s.pendingBotReset.Load() && s.pendingBotOp != pendingBotBind
+	if s.pendingBotReset.Load() && s.pendingBotOp == pendingBotBind && s.pendingBotResetIdent != "" {
+		s.bufferPendingIdentityLocked(s.pendingBotResetIdent)
+	}
 	s.clearPendingBotResetLocked()
-	if wasLive && !hadPendingBinding {
+	if wasLive && wasBotBound && !hadPendingBinding {
 		now := time.Now().UTC()
 		s.flushPendingIdentityLocked(now, true)
 		s.clearPendingIdentLocked()
