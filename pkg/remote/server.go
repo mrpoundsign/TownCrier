@@ -133,12 +133,13 @@ type Server struct {
 	nowFunc             func() time.Time
 	translateModel      string
 
-	tts       TTSBackend
-	stt       STTBackend
-	translate TranslateBackend
-	llm       LLMBackend
-	gate      *priorityGate
-	gpuProbe  GPUProbe
+	tts                 TTSBackend
+	stt                 STTBackend
+	translate           TranslateBackend
+	llm                 LLMBackend
+	llmOwnedByTranslate bool
+	gate                *priorityGate
+	gpuProbe            GPUProbe
 
 	state          string
 	message        string
@@ -194,11 +195,15 @@ func NewServer(cfg ServerConfig) *Server {
 		trModel = config.DefaultOllamaModel
 	}
 
+	llmOwnedByTranslate := false
 	llmBackend := cfg.LLM
 	if llmBackend == nil && cfg.Translate != nil {
 		if lb, ok := cfg.Translate.(LLMBackend); ok {
 			llmBackend = lb
+			llmOwnedByTranslate = true
 		}
+	} else if cfg.LLM != nil && cfg.Translate != nil && any(cfg.LLM) == any(cfg.Translate) {
+		llmOwnedByTranslate = true
 	}
 
 	s := &Server{
@@ -216,6 +221,7 @@ func NewServer(cfg ServerConfig) *Server {
 		stt:                 cfg.STT,
 		translate:           cfg.Translate,
 		llm:                 llmBackend,
+		llmOwnedByTranslate: llmOwnedByTranslate,
 		gate:                newPriorityGate(),
 		gpuProbe:            cfg.GPUProbe,
 		state:               StateReady,
@@ -682,13 +688,14 @@ func (s *Server) handleSynthesize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	releaseHigh := s.gate.AcquireHigh()
-	defer releaseHigh()
 
 	if req.Stream {
+		defer releaseHigh()
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
+		rc := http.NewResponseController(w)
 
 		ctx := r.Context()
 		_ = s.tts.SynthesizeStream(req.Text, voiceID, req.Speed, func(samples []float32, sampleRate int) bool {
@@ -698,18 +705,21 @@ func (s *Server) handleSynthesize(w http.ResponseWriter, r *http.Request) {
 			if len(samples) == 0 {
 				return true
 			}
+			_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 			if wErr := WritePCMFrame(w, sampleRate, samples); wErr != nil {
 				return false
 			}
 			if flusher != nil {
 				flusher.Flush()
 			}
+			_ = rc.SetWriteDeadline(time.Time{})
 			return true
 		})
 		return
 	}
 
 	samples, sampleRate, err := s.tts.Synthesize(req.Text, voiceID, req.Speed)
+	releaseHigh()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -872,13 +882,14 @@ func (s *Server) handleLLMChat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "messages are required"})
 		return
 	}
-	if strings.TrimSpace(req.Model) == "" {
+	req.Model = strings.TrimSpace(req.Model)
+	if req.Model == "" && s.llmOwnedByTranslate {
 		req.Model = s.effectiveTranslateModel()
 	}
 
-	// Only enforce ready-state tracking for the worker's default translate model;
-	// if the model isn't ready yet, auto-enqueue it and return 503 with Retry-After.
-	if strings.EqualFold(req.Model, s.effectiveTranslateModel()) && !s.isModelReady(ModelKindTranslate, req.Model) {
+	// Only enforce ready-state tracking when Translate supplies the LLM backend
+	// for the worker's default translate model; if not ready yet, auto-enqueue and return 503.
+	if s.llmOwnedByTranslate && strings.EqualFold(req.Model, s.effectiveTranslateModel()) && !s.isModelReady(ModelKindTranslate, req.Model) {
 		if s.autoInstallMissing {
 			s.enqueueModel(ModelKindTranslate, req.Model)
 		}
@@ -887,16 +898,12 @@ func (s *Server) handleLLMChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var release func()
-	if strings.EqualFold(strings.TrimSpace(req.Priority), "normal") {
-		release = s.gate.AcquireHigh()
-	} else {
-		var err error
-		release, err = s.gate.AcquireLow(r.Context())
-		if err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
-			return
-		}
+	// Always schedule /v1/llm/chat behind the low-priority GPU gate so background
+	// or third-party plugin calls cannot preempt live TTS, STT, or translation.
+	release, err := s.gate.AcquireLow(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
 	}
 	defer release()
 

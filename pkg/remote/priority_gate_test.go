@@ -1,7 +1,11 @@
 package remote
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
@@ -10,15 +14,23 @@ import (
 
 type stubLLMTranslateBackend struct {
 	trDelay   time.Duration
+	trEntered chan struct{}
+	trRelease chan struct{}
 	trActive  atomic.Int32
 	overlap   atomic.Bool
 	lastModel string
+	notReady  bool
 }
 
 func (s *stubLLMTranslateBackend) Translate(_ context.Context, req TranslateRequest) (TranslateResponse, error) {
 	s.trActive.Add(1)
 	defer s.trActive.Add(-1)
-	if s.trDelay > 0 {
+	if s.trEntered != nil {
+		close(s.trEntered)
+	}
+	if s.trRelease != nil {
+		<-s.trRelease
+	} else if s.trDelay > 0 {
 		time.Sleep(s.trDelay)
 	}
 	return TranslateResponse{TranslatedText: req.Text, Provider: "Stub"}, nil
@@ -41,7 +53,11 @@ func (s *stubLLMTranslateBackend) EnsureModel(_ context.Context, model string, _
 }
 
 func (s *stubLLMTranslateBackend) InspectModels() []ModelState {
-	return []ModelState{{Kind: ModelKindTranslate, ID: "gemma4:12b", Status: ModelStatusReady, Loaded: true}}
+	st := ModelStatusReady
+	if s.notReady {
+		st = ModelStatusNotInstalled
+	}
+	return []ModelState{{Kind: ModelKindTranslate, ID: "gemma4:12b", Status: st, Loaded: !s.notReady}}
 }
 
 func (s *stubLLMTranslateBackend) CheckUpdates(_ context.Context) ([]ModelUpdateInfo, error) {
@@ -57,6 +73,13 @@ func (s *stubLLMTranslateBackend) Close() error     { return nil }
 
 func TestPriorityGateHighPreemptsLowAndSerializesLow(t *testing.T) {
 	g := newPriorityGate()
+
+	// Already-canceled context must return immediately even when gate is idle.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := g.AcquireLow(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for already-canceled ctx, got %v", err)
+	}
 
 	relHigh := g.AcquireHigh()
 
@@ -117,7 +140,12 @@ func TestPriorityGateHighPreemptsLowAndSerializesLow(t *testing.T) {
 }
 
 func TestServerLLMChatPriorityYieldsToTranslate(t *testing.T) {
-	backend := &stubLLMTranslateBackend{trDelay: 60 * time.Millisecond}
+	trEntered := make(chan struct{})
+	trRelease := make(chan struct{})
+	backend := &stubLLMTranslateBackend{
+		trEntered: trEntered,
+		trRelease: trRelease,
+	}
 	srv := NewServer(ServerConfig{
 		TranslateModel: "gemma4:12b",
 		Translate:      backend,
@@ -140,18 +168,37 @@ func TestServerLLMChatPriorityYieldsToTranslate(t *testing.T) {
 
 	trDone := make(chan error, 1)
 	go func() {
-		_, err := cli.DoStreamRequest(context.Background(), "POST", "/v1/translate", nil, "", nil)
+		resp, err := cli.DoStreamRequest(
+			context.Background(),
+			"POST",
+			"/v1/translate",
+			bytes.NewBufferString(`{"text":"hola","target_lang":"en"}`),
+			"application/json",
+			nil,
+		)
+		if resp != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if err == nil && resp.StatusCode != http.StatusOK {
+				err = errors.New(resp.Status)
+			}
+		}
 		trDone <- err
 	}()
-	// Wait briefly until translation is inside backend.Translate, then invoke low-priority LLMChat.
-	// Using gate directly ensures deterministic overlap check alongside HTTP handler test.
-	relHigh := srv.gate.AcquireHigh()
+
+	select {
+	case <-trEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Translate handler to enter backend")
+	}
+
+	// Even if a caller asks for priority:"normal", /v1/llm/chat always enforces low-priority gating.
 	llmDone := make(chan LLMChatResponse, 1)
 	llmErr := make(chan error, 1)
 	go func() {
 		res, err := cli.LLMChat(context.Background(), LLMChatRequest{
 			Messages: []LLMChatMessage{{Role: "user", Content: "summarize"}},
-			Priority: "low",
+			Priority: "normal",
 		})
 		if err != nil {
 			llmErr <- err
@@ -162,13 +209,13 @@ func TestServerLLMChatPriorityYieldsToTranslate(t *testing.T) {
 
 	select {
 	case <-llmDone:
-		t.Fatal("low-priority LLMChat completed while high-priority gate was held")
+		t.Fatal("LLMChat bypassed gate while Translate was holding high priority")
 	case err := <-llmErr:
 		t.Fatalf("LLMChat error: %v", err)
 	case <-time.After(35 * time.Millisecond):
 	}
 
-	relHigh()
+	close(trRelease)
 	if err := <-trDone; err != nil {
 		t.Fatalf("Translate failed: %v", err)
 	}
@@ -178,11 +225,129 @@ func TestServerLLMChatPriorityYieldsToTranslate(t *testing.T) {
 			t.Fatalf("unexpected LLMChat response: %+v", res)
 		}
 	case err := <-llmErr:
-		t.Fatalf("LLMChat failed after high priority released: %v", err)
+		t.Fatalf("LLMChat failed after Translate released: %v", err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("LLMChat timed out waiting for gate")
 	}
 	if backend.overlap.Load() {
-		t.Fatal("low-priority Chat overlapped with active Translate")
+		t.Fatal("LLMChat overlapped with active Translate")
+	}
+}
+
+func TestServerLLMChatModelReadinessAndOwnership(t *testing.T) {
+	// 1. Padded default model name must trigger Translate readiness check when Translate supplies LLM.
+	trBackend := &stubLLMTranslateBackend{notReady: true}
+	autoInstall := false
+	srv := NewServer(ServerConfig{
+		TranslateModel:     "gemma4:12b",
+		AutoInstallMissing: &autoInstall,
+		Translate:          trBackend,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	cli, err := NewClient(ts.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	_, err = cli.LLMChat(context.Background(), LLMChatRequest{
+		Model:    "  gemma4:12b  ",
+		Messages: []LLMChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if !errors.Is(err, ErrModelNotReady) {
+		t.Fatalf("expected ErrModelNotReady for padded default model, got %v", err)
+	}
+
+	// 2. Standalone ServerConfig{LLM: ...} without Translate must not block on Translate readiness.
+	standalone := &stubLLMTranslateBackend{notReady: true}
+	srvStandalone := NewServer(ServerConfig{
+		TranslateModel:     "gemma4:12b",
+		AutoInstallMissing: &autoInstall,
+		LLM:                standalone,
+	})
+	tsStandalone := httptest.NewServer(srvStandalone.Handler())
+	defer tsStandalone.Close()
+
+	cliStandalone, err := NewClient(tsStandalone.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient standalone: %v", err)
+	}
+	defer func() { _ = cliStandalone.Close() }()
+
+	res, err := cliStandalone.LLMChat(context.Background(), LLMChatRequest{
+		Messages: []LLMChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("expected standalone LLM backend to succeed without Translate readiness check, got %v", err)
+	}
+	if res.Content != "summary ok" {
+		t.Fatalf("unexpected standalone response: %+v", res)
+	}
+}
+
+func TestClientLLMChatRejectsCrossOriginRedirectAndPreservesOnlineOnTimeout(t *testing.T) {
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/info" || r.URL.Path == "/v1/health" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"state":"ready","capabilities":{"llm":true}}`))
+			return
+		}
+		http.Redirect(w, r, otherSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+
+	cli, err := NewClient(redirSrv.URL, "secret-token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	_, err = cli.LLMChat(context.Background(), LLMChatRequest{
+		Messages: []LLMChatMessage{{Role: "user", Content: "secret prompt"}},
+	})
+	if err == nil {
+		t.Fatal("expected cross-origin redirect to be rejected")
+	}
+
+	// Deadline expiration on caller context must return context error without marking worker offline.
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/info" || r.URL.Path == "/v1/health" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"state":"ready","capabilities":{"llm":true}}`))
+			return
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer slowSrv.Close()
+
+	slowCli, err := NewClient(slowSrv.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient slow: %v", err)
+	}
+	defer func() { _ = slowCli.Close() }()
+	if !slowCli.Connected() {
+		t.Fatal("expected slowCli connected initially")
+	}
+
+	tCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err = slowCli.LLMChat(tCtx, LLMChatRequest{
+		Messages: []LLMChatMessage{{Role: "user", Content: "slow"}},
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if !slowCli.Connected() {
+		t.Fatal("expected request timeout not to mark reachable worker offline")
 	}
 }

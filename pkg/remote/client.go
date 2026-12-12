@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -537,10 +538,11 @@ func (c *Client) LLMChat(ctx context.Context, reqPayload LLMChatRequest) (LLMCha
 	req.Header.Set("Content-Type", "application/json")
 	c.ApplyHeaders(req)
 
-	resp, doErr := c.streamCli.Do(req)
+	chatCli := sameOriginClient(c.streamCli, req.URL)
+	resp, doErr := chatCli.Do(req)
 	if doErr != nil {
-		if ctx.Err() != nil {
-			return LLMChatResponse{}, ctx.Err()
+		if reqCtx.Err() != nil {
+			return LLMChatResponse{}, reqCtx.Err()
 		}
 		c.MarkOffline(doErr)
 		return LLMChatResponse{}, errors.Join(ErrServerOffline, doErr)
@@ -567,6 +569,27 @@ func (c *Client) LLMChat(ctx context.Context, reqPayload LLMChatRequest) (LLMCha
 		return LLMChatResponse{}, fmt.Errorf("decode llm chat response: %w", err)
 	}
 	return out, nil
+}
+
+func sameOriginClient(base *http.Client, origin *url.URL) *http.Client {
+	if base == nil {
+		base = &http.Client{}
+	}
+	cloned := *base
+	prevCheck := base.CheckRedirect
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if origin == nil || !strings.EqualFold(req.URL.Scheme, origin.Scheme) || !strings.EqualFold(req.URL.Host, origin.Host) {
+			return errors.New("cross-origin redirect rejected for remote LLM chat")
+		}
+		if prevCheck != nil {
+			return prevCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &cloned
 }
 
 // Close notifies the remote server of client disconnection and stops background heartbeats.

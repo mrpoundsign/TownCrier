@@ -1,11 +1,13 @@
 package pluginhost
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,16 +48,25 @@ type wasmBackend struct {
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
 
-	callMu     sync.Mutex
-	rt         wazero.Runtime
-	mod        api.Module
-	allocFn    api.Function
-	freeFn     api.Function
-	dispatchFn api.Function
-	closed     bool
+	callMu          sync.Mutex
+	rt              wazero.Runtime
+	mod             api.Module
+	allocFn         api.Function
+	freeFn          api.Function
+	dispatchFn      api.Function
+	initialized     bool
+	closed          bool
+	pendingHostReq  []byte
+	pendingHostResp []byte
 
 	timersMu sync.Mutex
 	timers   map[string]wasmTimerHandle
+}
+
+func (b *wasmBackend) markInitialized() {
+	b.callMu.Lock()
+	b.initialized = true
+	b.callMu.Unlock()
 }
 
 // wazeroVersionPrimeOnce works around an upstream data race in wazero@v1.12.0's
@@ -221,28 +232,42 @@ func (b *wasmBackend) instantiateHostModule(ctx context.Context, rt wazero.Runti
 			if !ok {
 				return -1
 			}
-			var pEnv pluginv1.PluginEnvelope
-			var hostResp *pluginv1.HostCallResponse
-			if err := proto.Unmarshal(reqBytes, &pEnv); err != nil {
-				hostResp = &pluginv1.HostCallResponse{
-					Ok: false,
-					Error: &pluginv1.APIError{
-						Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
-						Message: "unmarshal PluginEnvelope: " + err.Error(),
-					},
-				}
+			var respBytes []byte
+			if len(b.pendingHostResp) > 0 && bytes.Equal(b.pendingHostReq, reqBytes) {
+				respBytes = b.pendingHostResp
 			} else {
-				hostResp = b.mgr.handleHostCall(callCtx, b.entry, &pEnv)
-			}
+				b.pendingHostReq = nil
+				b.pendingHostResp = nil
 
-			respBytes, err := proto.Marshal(hostResp)
-			if err != nil {
-				return -1
+				var pEnv pluginv1.PluginEnvelope
+				var hostResp *pluginv1.HostCallResponse
+				if err := proto.Unmarshal(reqBytes, &pEnv); err != nil {
+					hostResp = &pluginv1.HostCallResponse{
+						Ok: false,
+						Error: &pluginv1.APIError{
+							Code:    pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT,
+							Message: "unmarshal PluginEnvelope: " + err.Error(),
+						},
+					}
+				} else {
+					hostResp = b.mgr.handleHostCall(callCtx, b.entry, &pEnv)
+				}
+
+				var err error
+				respBytes, err = proto.Marshal(hostResp)
+				if err != nil {
+					return -1
+				}
 			}
 			if uint32(len(respBytes)) > respCap {
+				// Retain completed response bytes so the SDK's resize retry doesn't re-run handleHostCall.
+				b.pendingHostReq = slices.Clone(reqBytes)
+				b.pendingHostResp = respBytes
 				// Return -(needed + 1) so even 0-byte or 1-byte buffers are unambiguous vs -1 error.
 				return -int32(len(respBytes) + 1)
 			}
+			b.pendingHostReq = nil
+			b.pendingHostResp = nil
 			if len(respBytes) > 0 && !m.Memory().Write(respPtr, respBytes) {
 				return -1
 			}
@@ -297,6 +322,10 @@ func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeo
 	if b.closed || b.mod == nil || b.allocFn == nil || b.dispatchFn == nil {
 		return nil, errors.New("wasm plugin module is closed")
 	}
+	defer func() {
+		b.pendingHostReq = nil
+		b.pendingHostResp = nil
+	}()
 
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -411,14 +440,7 @@ func (b *wasmBackend) SetTimer(timerID, ctxStr string, intervalMs uint32) *plugi
 			case <-tCtx.Done():
 				return
 			case <-ticker.C:
-				_, err := b.Dispatch(b.lifeCtx, &pluginv1.HostEnvelope{
-					Payload: &pluginv1.HostEnvelope_OnTimer{
-						OnTimer: &pluginv1.OnTimerRequest{
-							TimerId: cleanID,
-							Context: ctxStr,
-						},
-					},
-				})
+				_, err := b.dispatchTimer(tCtx, cleanID, ctxStr)
 				if tCtx.Err() != nil {
 					return
 				}
@@ -431,6 +453,38 @@ func (b *wasmBackend) SetTimer(timerID, ctxStr string, intervalMs uint32) *plugi
 		}
 	}()
 	return nil
+}
+
+func (b *wasmBackend) dispatchTimer(tCtx context.Context, cleanID, ctxStr string) (*pluginv1.PluginEnvelope, error) {
+	if tCtx.Err() != nil {
+		return nil, nil
+	}
+	reqBytes, err := proto.Marshal(&pluginv1.HostEnvelope{
+		Payload: &pluginv1.HostEnvelope_OnTimer{
+			OnTimer: &pluginv1.OnTimerRequest{
+				TimerId: cleanID,
+				Context: ctxStr,
+			},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal OnTimer HostEnvelope: %w", err)
+	}
+	timeout := defaultWasmTimeout
+	if b.entry != nil {
+		b.entry.mu.RLock()
+		if b.entry.manifest != nil && b.entry.manifest.GetPermissions().GetUseLlm() {
+			timeout = wasmActionTimeout
+		}
+		b.entry.mu.RUnlock()
+	}
+
+	b.callMu.Lock()
+	defer b.callMu.Unlock()
+	if tCtx.Err() != nil {
+		return nil, nil
+	}
+	return b.dispatchLocked(b.lifeCtx, reqBytes, timeout, true)
 }
 
 func (b *wasmBackend) stopAllTimers() {
@@ -464,7 +518,7 @@ func (b *wasmBackend) Close() error {
 		b.callMu.Unlock()
 		return nil
 	}
-	if b.mod != nil && b.allocFn != nil && b.dispatchFn != nil && b.lifeCtx != nil && b.lifeCtx.Err() == nil {
+	if b.initialized && b.mod != nil && b.allocFn != nil && b.dispatchFn != nil && b.lifeCtx != nil && b.lifeCtx.Err() == nil {
 		if reqBytes, err := proto.Marshal(&pluginv1.HostEnvelope{
 			Payload: &pluginv1.HostEnvelope_Shutdown{Shutdown: &pluginv1.ShutdownRequest{}},
 		}); err == nil && len(reqBytes) <= maxWasmPayloadBytes {

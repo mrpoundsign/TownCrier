@@ -238,6 +238,7 @@ func (m *Manager) reloadLocked() error {
 			}
 			continue
 		}
+		markPluginAdmitted(ent)
 		newEntries[key] = ent
 	}
 
@@ -254,6 +255,7 @@ func (m *Manager) reloadLocked() error {
 			}
 			continue
 		}
+		markPluginAdmitted(ent)
 		newEntries[key] = ent
 	}
 
@@ -296,6 +298,22 @@ func stopEntry(ent *pluginEntry) {
 	}
 	if ent.ws != nil {
 		ent.ws.Wait()
+	}
+}
+
+func markPluginAdmitted(ent *pluginEntry) {
+	if ent == nil {
+		return
+	}
+	ent.mu.RLock()
+	st := ent.state
+	be := ent.backend
+	ent.mu.RUnlock()
+	if st != StatusRunning || be == nil {
+		return
+	}
+	if wb, ok := be.(*wasmBackend); ok {
+		wb.markInitialized()
 	}
 }
 
@@ -414,6 +432,7 @@ func (m *Manager) reloadPlugin(pluginUUID string) error {
 			delete(m.entries, uuid)
 		}
 	}
+	markPluginAdmitted(newEnt)
 	m.entries[newKey] = newEnt
 	m.mu.Unlock()
 
@@ -1228,7 +1247,11 @@ func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pl
 		if pay.SaveGlobalSettings == nil {
 			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "missing save_global_settings payload")
 		}
-		if err := m.SaveGlobalSettings(uuid, pay.SaveGlobalSettings.GetSettings()); err != nil {
+		var schema []*pluginv1.SettingField
+		if ent != nil && ent.manifest != nil {
+			schema = ent.manifest.GetGlobalSettingsSchema()
+		}
+		if err := m.saveGlobalSettingsWithSchema(uuid, pay.SaveGlobalSettings.GetSettings(), schema); err != nil {
 			return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error())
 		}
 		return &pluginv1.HostCallResponse{Ok: true}

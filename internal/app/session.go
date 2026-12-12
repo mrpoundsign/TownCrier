@@ -87,7 +87,8 @@ type Session struct {
 	onOverlayLayoutChanged func()
 	wsServer             *ws.Server
 	pluginMgr         *pluginhost.Manager
-	pluginLLMMu       sync.Mutex
+	pluginLLMSemOnce  sync.Once
+	pluginLLMSem      chan struct{}
 	botEngine         *bot.Engine
 	sbServer          *streamerbot.WSServer
 	sbBridge          *streamerbot.WSBridge
