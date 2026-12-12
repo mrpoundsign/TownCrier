@@ -302,6 +302,59 @@ func TestPanMonoToStereoAndPlayWithOptions(t *testing.T) {
 	}
 }
 
+func TestPlayerSpatialOptionsAndPlayStereo(t *testing.T) {
+	mono := testSpeechSignal(24000, 480)
+	p := &DevicePlayer{sampleRate: 24000}
+	p.SetVolume(1.0)
+
+	// 1. PlayWithOptions with Spatial places -55° strongly on the Left ear.
+	err := p.PlayWithOptions(mono, 24000, PlayOptions{
+		Gain: 1.0,
+		Spatial: &SpatialOptions{
+			Position: SpatialPosition{AzimuthDeg: -55, ElevationDeg: 0, DistanceM: 1.3},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlayWithOptions(Spatial) failed: %v", err)
+	}
+	p.mu.Lock()
+	bufCopy := append([]float32(nil), p.buffer...)
+	p.mu.Unlock()
+	lRMS, rRMS := stereoChannelRMS(bufCopy)
+	if lRMS <= rRMS*1.25 {
+		t.Fatalf("expected -55° spatial playback L > R, got L=%f R=%f", lRMS, rRMS)
+	}
+
+	// 2. PanicStop clears spatialized buffer immediately.
+	p.PanicStop()
+	if p.IsPlaying() {
+		t.Fatal("expected IsPlaying() false after PanicStop")
+	}
+
+	// 3. PlayStereo resamples 48kHz stereo down to 24kHz and renders cleanly in callback.
+	stereo48 := SpatializeMonoToStereo(testSpeechSignal(48000, 480), 48000, SpatialOptions{
+		Position: SpatialPosition{AzimuthDeg: 55, ElevationDeg: 5, DistanceM: 1.4},
+	})
+	if err := p.PlayStereo(stereo48, 48000); err != nil {
+		t.Fatalf("PlayStereo failed: %v", err)
+	}
+	p.mu.Lock()
+	resampledLen := len(p.buffer)
+	p.mu.Unlock()
+	if resampledLen == 0 || resampledLen >= len(stereo48) {
+		t.Fatalf("expected downsampled stereo buffer (< %d), got %d", len(stereo48), resampledLen)
+	}
+
+	frameCount := resampledLen / 2
+	cbOut := make([]byte, frameCount*2*4)
+	p.onAudioCallback(cbOut, nil, uint32(frameCount))
+	outFloats := unsafe.Slice((*float32)(unsafe.Pointer(&cbOut[0])), frameCount*2)
+	lRMS, rRMS = stereoChannelRMS(outFloats)
+	if rRMS <= lRMS*1.25 {
+		t.Fatalf("expected +55° PlayStereo callback R > L, got L=%f R=%f", lRMS, rRMS)
+	}
+}
+
 func TestSynthesizeEarcon(t *testing.T) {
 	for _, kind := range []EarconKind{EarconStreamOnline, EarconStreamOffline, EarconMention} {
 		samples := SynthesizeEarcon(kind, 24000)

@@ -1882,6 +1882,7 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 	case startedNew && activeSID > 0:
 		if s.router != nil {
 			s.router.ResetChatterVoices()
+			s.router.ResetChatterPositions()
 		}
 		if s.botEngine != nil {
 			s.botEngine.OnStreamSessionStarted(activeSID, activeStartedAt)
@@ -2128,6 +2129,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 	if startedNewStreamSession {
 		if s.router != nil {
 			s.router.ResetChatterVoices()
+			s.router.ResetChatterPositions()
 		}
 		if s.botEngine != nil {
 			s.botEngine.OnStreamSessionStarted(newSessionID, sessionStartedAt)
@@ -3459,6 +3461,16 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	// 8. Record initial PassedFilters=true / Queued log entry before enqueueing so fast queue callbacks find the row
 	s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, sanitizedText, resolved.VoiceID, resolved.Speed, true, eventlog.OutcomeQueued, ""))
 
+	var spatialPos *audio.SpatialPosition
+	if resolved.SpatialSeat != nil && (event.Kind == chat.EventKindMessage || cfg.Audio.SpatialAudio.SpatializeAlerts) {
+		az, el, dist := resolved.SpatialSeat.PositionAtDistance(cfg.Audio.SpatialAudio.StageWidthDeg, cfg.Audio.SpatialAudio.DistanceM)
+		spatialPos = &audio.SpatialPosition{
+			AzimuthDeg:   az,
+			ElevationDeg: el,
+			DistanceM:    dist,
+		}
+	}
+
 	// 9. Enqueue for speech synthesis
 	item := &queue.Item{
 		ID:       event.ID,
@@ -3467,6 +3479,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		VoiceID:  resolved.VoiceID,
 		Speed:    resolved.Speed,
 		Priority: priority,
+		Spatial:  spatialPos,
 	}
 
 	log.Printf("[Session] Enqueued speech item: %q (voice=%s, speed=%.2f, priority=%d)", sanitizedText, item.VoiceID, item.Speed, priority)
@@ -3476,6 +3489,9 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	if !s.IsPanicked() && s.router != nil {
 		s.router.RecordSpoken(event, cfg)
 		s.router.RecordChatterVoice(event, resolved.VoiceID)
+		if resolved.SpatialSeat != nil {
+			s.router.RecordChatterPosition(event, resolved.SpatialSeat.Index)
+		}
 	}
 
 	s.mu.RLock()

@@ -453,4 +453,60 @@ func TestRouterOutgoingRaidFormatting(t *testing.T) {
 	}
 }
 
+func TestRouterSpatialSeatResolutionAndCommit(t *testing.T) {
+	router := NewRouter()
+	cfg := config.DefaultConfig()
+
+	msg := &Event{
+		Platform:    "twitch",
+		UserID:      "u1",
+		UserName:    "chatter_one",
+		DisplayName: "ChatterOne",
+		Kind:        EventKindMessage,
+		Text:        "hello!",
+	}
+	res := router.ResolveWithOptions(msg, cfg, false)
+	if res.SpatialSeat == nil {
+		t.Fatal("expected SpatialSeat populated for chat message")
+	}
+	router.RecordChatterPosition(msg, res.SpatialSeat.Index)
+
+	// Second distinct chatter must not collide with committed seat.
+	msg2 := &Event{
+		Platform: "twitch",
+		UserID:   "u2",
+		UserName: "chatter_two",
+		Kind:     EventKindMessage,
+		Text:     "hey!",
+	}
+	res2 := router.ResolveWithOptions(msg2, cfg, true)
+	if res2.SpatialSeat == nil {
+		t.Fatal("expected SpatialSeat populated for second chatter")
+	}
+	if res2.SpatialSeat.Index == res.SpatialSeat.Index {
+		t.Fatalf("expected distinct seats for distinct chatters, both got %d", res.SpatialSeat.Index)
+	}
+
+	// Non-message alert leaves SpatialSeat nil when SpatializeAlerts is false.
+	alertEv := &Event{
+		Platform: "twitch",
+		UserID:   "u3",
+		UserName: "raider",
+		Kind:     EventKindSub,
+	}
+	resAlertOff := router.ResolveWithOptions(alertEv, cfg, true)
+	if resAlertOff.SpatialSeat != nil {
+		t.Fatalf("expected nil SpatialSeat for alert when SpatializeAlerts=false, got %+v", resAlertOff.SpatialSeat)
+	}
+
+	// With SpatializeAlerts=true, alert resolves a SpatialSeat.
+	cfg.Audio.SpatialAudio.SpatializeAlerts = true
+	resAlertOn := router.ResolveWithOptions(alertEv, cfg, true)
+	if resAlertOn.SpatialSeat == nil {
+		t.Fatal("expected SpatialSeat populated for alert when SpatializeAlerts=true")
+	}
+
+	router.ResetChatterPositions()
+}
+
 

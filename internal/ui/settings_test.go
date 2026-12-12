@@ -1773,3 +1773,86 @@ func TestPluginOverlayStyleEditorNoStartupSave(t *testing.T) {
 		t.Fatalf("expected BuildWidgetContent not to schedule any initial save timer, got %d", timers)
 	}
 }
+
+func TestSpatialAudioSettingsControlsAndRefresh(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	w := a.NewWindow("SpatialAudioSettings")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	sv := NewSettingsView(w, cfg, nil, nil)
+	t.Cleanup(sv.Close)
+	sv.SetSession(sess)
+	sv.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	sv.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
+	_ = sv.Build()
+
+	if sv.spatialAudioCard == nil || sv.spatialEnabledCheck == nil || sv.spatialWidthSlider == nil || sv.spatialDistanceSlider == nil || sv.spatialAmbienceSlider == nil || sv.spatialAlertsCheck == nil || sv.spatialTestBtn == nil {
+		t.Fatal("expected all spatial audio UI controls to be initialized")
+	}
+	if sv.spatialEnabledCheck.Checked {
+		t.Fatal("expected spatial audio disabled by default")
+	}
+	if !sv.spatialWidthSlider.Disabled() || !sv.spatialDistanceSlider.Disabled() || !sv.spatialAmbienceSlider.Disabled() || !sv.spatialAlertsCheck.Disabled() {
+		t.Fatal("expected spatial sub-controls disabled when spatial audio is off")
+	}
+
+	// Enable spatial audio and adjust sliders (including 0% dry ambience).
+	sv.spatialEnabledCheck.SetChecked(true)
+	if !sess.Config().Audio.SpatialAudio.Enabled {
+		t.Fatal("expected config SpatialAudio.Enabled=true after checking")
+	}
+	if sv.spatialWidthSlider.Disabled() || sv.spatialDistanceSlider.Disabled() || sv.spatialAmbienceSlider.Disabled() || sv.spatialAlertsCheck.Disabled() {
+		t.Fatal("expected spatial sub-controls enabled when spatial audio is on")
+	}
+
+	sv.spatialWidthSlider.SetValue(85)
+	if sess.Config().Audio.SpatialAudio.StageWidthDeg != 85 {
+		t.Fatalf("expected StageWidthDeg=85, got %v", sess.Config().Audio.SpatialAudio.StageWidthDeg)
+	}
+	sv.spatialDistanceSlider.SetValue(5.0)
+	if sess.Config().Audio.SpatialAudio.DistanceM != 5.0 {
+		t.Fatalf("expected DistanceM=5.0, got %v", sess.Config().Audio.SpatialAudio.DistanceM)
+	}
+	sv.spatialAmbienceSlider.SetValue(0)
+	if sess.Config().Audio.SpatialAudio.RoomAmbience != 0.0 {
+		t.Fatalf("expected RoomAmbience=0.0, got %v", sess.Config().Audio.SpatialAudio.RoomAmbience)
+	}
+	sv.spatialAlertsCheck.SetChecked(true)
+	if !sess.Config().Audio.SpatialAudio.SpatializeAlerts {
+		t.Fatal("expected SpatializeAlerts=true")
+	}
+
+	// SyncFromConfig updates UI controls cleanly when config changes underneath.
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.Audio.SpatialAudio = config.SpatialAudioConfig{
+			Enabled:          false,
+			StageWidthDeg:    50,
+			DistanceM:        4.0,
+			RoomAmbience:     0.75,
+			SpatializeAlerts: false,
+		}
+	}); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+	sv.SyncFromConfig()
+	if sv.spatialEnabledCheck.Checked {
+		t.Fatal("expected spatialEnabledCheck unchecked after SyncFromConfig")
+	}
+	if sv.spatialWidthSlider.Value != 50 {
+		t.Fatalf("expected width slider 50 after SyncFromConfig, got %v", sv.spatialWidthSlider.Value)
+	}
+	if sv.spatialDistanceSlider.Value != 4.0 {
+		t.Fatalf("expected distance slider 4.0 after SyncFromConfig, got %v", sv.spatialDistanceSlider.Value)
+	}
+	if sv.spatialAmbienceSlider.Value != 75 {
+		t.Fatalf("expected ambience slider 75 after SyncFromConfig, got %v", sv.spatialAmbienceSlider.Value)
+	}
+	if sv.spatialAlertsCheck.Checked {
+		t.Fatal("expected spatialAlertsCheck unchecked after SyncFromConfig")
+	}
+}

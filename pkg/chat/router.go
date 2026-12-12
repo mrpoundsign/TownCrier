@@ -11,13 +11,14 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
-// ResolvedSpeech contains the fully resolved voice, speed, and formatted text ready for TTS.
+// ResolvedSpeech contains the fully resolved voice, speed, spatial seat, and formatted text ready for TTS.
 type ResolvedSpeech struct {
 	Text        string
 	VoiceID     string
 	Speed       float32
 	SpeakEmotes bool
 	Coalesced   bool
+	SpatialSeat *AudienceSeat
 	Event       *Event
 }
 
@@ -27,6 +28,7 @@ type Router struct {
 	nowFn          func() time.Time
 	pronouns       *PronounCache
 	voiceTracker   *ChatterVoiceTracker
+	spatialTracker *ChatterSpatialTracker
 	voicePoolFn    func(cfg *config.Config) []string
 	lastSpeakerKey string
 	lastSpokenName string
@@ -36,9 +38,10 @@ type Router struct {
 // NewRouter creates a new speech router.
 func NewRouter() *Router {
 	return &Router{
-		nowFn:        time.Now,
-		pronouns:     NewPronounCache(),
-		voiceTracker: NewChatterVoiceTracker(),
+		nowFn:          time.Now,
+		pronouns:       NewPronounCache(),
+		voiceTracker:   NewChatterVoiceTracker(),
+		spatialTracker: NewChatterSpatialTracker(),
 	}
 }
 
@@ -51,9 +54,23 @@ func (r *Router) chatterVoiceTracker() *ChatterVoiceTracker {
 	return r.voiceTracker
 }
 
+func (r *Router) chatterSpatialTracker() *ChatterSpatialTracker {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.spatialTracker == nil {
+		r.spatialTracker = NewChatterSpatialTracker()
+	}
+	return r.spatialTracker
+}
+
 // ResetChatterVoices clears active session chatter-to-voice collision-avoidance assignments.
 func (r *Router) ResetChatterVoices() {
 	r.chatterVoiceTracker().Reset()
+}
+
+// ResetChatterPositions clears active session chatter spatial seat assignments.
+func (r *Router) ResetChatterPositions() {
+	r.chatterSpatialTracker().Reset()
 }
 
 // RecordChatterVoice commits the chosen voice for a message chatter into the session collision tracker.
@@ -72,6 +89,24 @@ func (r *Router) RecordChatterVoice(event *Event, voiceID string) {
 		return
 	}
 	r.chatterVoiceTracker().Commit(event.Platform, handle, voiceID)
+}
+
+// RecordChatterPosition commits the chosen spatial seat index for an event's chatter into the session tracker.
+func (r *Router) RecordChatterPosition(event *Event, seatIndex int) {
+	if event == nil {
+		return
+	}
+	handle := strings.TrimSpace(event.UserName)
+	if handle == "" {
+		handle = strings.TrimSpace(event.DisplayName)
+	}
+	if handle == "" {
+		handle = strings.TrimSpace(event.UserID)
+	}
+	if handle == "" {
+		return
+	}
+	r.chatterSpatialTracker().Commit(event.Platform, handle, seatIndex)
 }
 
 // PronounCache returns the router's two-tier pronoun cache.
@@ -362,12 +397,34 @@ func (r *Router) ResolveWithOptions(event *Event, cfg *config.Config, commitStat
 		text = fmt.Sprintf("%s, %s", event.Platform, text)
 	}
 
+	// 8. Resolve Front-Audience Spatial Seat
+	var spatialSeat *AudienceSeat
+	if event.Kind == EventKindMessage || cfg.Audio.SpatialAudio.SpatializeAlerts {
+		spatialHandle := strings.TrimSpace(event.UserName)
+		if spatialHandle == "" {
+			spatialHandle = strings.TrimSpace(event.UserID)
+		}
+		if spatialHandle == "" {
+			spatialHandle = strings.TrimSpace(event.DisplayName)
+		}
+		if spatialHandle != "" {
+			seat := r.chatterSpatialTracker().Select(ChatterSpatialSelectOptions{
+				Platform:    event.Platform,
+				UserName:    spatialHandle,
+				DisplayName: event.DisplayName,
+				Commit:      commitState,
+			})
+			spatialSeat = &seat
+		}
+	}
+
 	return ResolvedSpeech{
 		Text:        strings.TrimSpace(text),
 		VoiceID:     voiceID,
 		Speed:       speed,
 		SpeakEmotes: speakEmotes,
 		Coalesced:   coalesced,
+		SpatialSeat: spatialSeat,
 		Event:       event,
 	}
 }

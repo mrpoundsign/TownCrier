@@ -916,4 +916,152 @@ func TestQueueOutputRoutingFailClosedAndPanic(t *testing.T) {
 	}
 }
 
+type mockSpatialStereoPlayer struct {
+	mockPlayer
+	playOptsCalls   []audio.PlayOptions
+	playStereoCalls [][]float32
+}
+
+func (m *mockSpatialStereoPlayer) PlayWithOptions(samples []float32, sampleRate int, opts audio.PlayOptions) error {
+	m.mu.Lock()
+	m.playOptsCalls = append(m.playOptsCalls, opts)
+	m.samples = append(m.samples, samples...)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockSpatialStereoPlayer) PlayStereo(interleavedStereo []float32, sampleRate int) error {
+	m.mu.Lock()
+	cp := append([]float32(nil), interleavedStereo...)
+	m.playStereoCalls = append(m.playStereoCalls, cp)
+	m.mu.Unlock()
+	return nil
+}
+
+type mockTwoChunkStreamEngine struct{}
+
+func (m *mockTwoChunkStreamEngine) Synthesize(string, string, float32) ([]float32, int, error) {
+	return []float32{0.1, 0.2, 0.3}, 24000, nil
+}
+func (m *mockTwoChunkStreamEngine) SynthesizeStream(_ string, _ string, _ float32, cb tts.StreamCallback) error {
+	chunk := make([]float32, 12000)
+	for i := range chunk {
+		chunk[i] = 0.25
+	}
+	if !cb(chunk, 24000) {
+		return nil
+	}
+	cb(chunk, 24000)
+	return nil
+}
+func (m *mockTwoChunkStreamEngine) Voices() []string { return []string{"af_bella"} }
+func (m *mockTwoChunkStreamEngine) NumSpeakers() int { return 1 }
+func (m *mockTwoChunkStreamEngine) Close() error     { return nil }
+
+func TestQueueSpatialAudioStreamingAndNonStreaming(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Audio.SpatialAudio.Enabled = true
+	cfg.Audio.SpatialAudio.RoomAmbience = 0.35
+
+	// 1. Streaming path uses StereoPlayer.PlayStereo + tail Flush.
+	streamPlayer := &mockSpatialStereoPlayer{}
+	qStream := NewQueue(streamPlayer, &mockTwoChunkStreamEngine{}, func() *config.Config { return cfg })
+	defer qStream.Close()
+
+	done := make(chan bool, 2)
+	qStream.SetOnItemOutcome(func(_ *Item, spoken bool, _ string, _ string) {
+		done <- spoken
+	})
+
+	if err := qStream.Enqueue(&Item{
+		ID:       "s1",
+		Priority: 1,
+		Text:     "hello spatial world",
+		Spatial:  &audio.SpatialPosition{AzimuthDeg: -45, ElevationDeg: 0, DistanceM: 1.4},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("expected streaming spatial item to succeed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streaming spatial item")
+	}
+
+	streamPlayer.mu.Lock()
+	stereoCalls := len(streamPlayer.playStereoCalls)
+	streamPlayer.mu.Unlock()
+	// 2 audio chunks + 1 tail flush = 3 PlayStereo calls
+	if stereoCalls != 3 {
+		t.Fatalf("expected 3 PlayStereo calls (2 chunks + 1 tail flush), got %d", stereoCalls)
+	}
+
+	// 2. Non-streaming path passes SpatialOptions to PlayWithOptions; disabled bypasses Spatial.
+	nonStreamPlayer := &mockSpatialStereoPlayer{}
+	qSync := NewQueue(nonStreamPlayer, &mockEngine{}, func() *config.Config { return cfg })
+	defer qSync.Close()
+	qSync.SetOnItemOutcome(func(_ *Item, spoken bool, _ string, _ string) {
+		done <- spoken
+	})
+
+	if err := qSync.Enqueue(&Item{
+		ID:       "n1",
+		Priority: 1,
+		Text:     "non streaming spatial",
+		Spatial:  &audio.SpatialPosition{AzimuthDeg: 50, ElevationDeg: 5, DistanceM: 1.75},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("expected non-streaming spatial item to succeed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for non-streaming spatial item")
+	}
+
+	nonStreamPlayer.mu.Lock()
+	optsLen := len(nonStreamPlayer.playOptsCalls)
+	var firstOpts audio.PlayOptions
+	if optsLen > 0 {
+		firstOpts = nonStreamPlayer.playOptsCalls[0]
+	}
+	nonStreamPlayer.mu.Unlock()
+	if optsLen != 1 || firstOpts.Spatial == nil || firstOpts.Spatial.Position.AzimuthDeg != 50 {
+		t.Fatalf("expected PlayWithOptions with Spatial AzimuthDeg=50, got len=%d opts=%+v", optsLen, firstOpts)
+	}
+
+	// Disabled SpatialAudio bypasses SpatialOptions.
+	cfg.Audio.SpatialAudio.Enabled = false
+	if err := qSync.Enqueue(&Item{
+		ID:       "n2",
+		Priority: 1,
+		Text:     "spatial disabled",
+		Spatial:  &audio.SpatialPosition{AzimuthDeg: 50, ElevationDeg: 5, DistanceM: 1.75},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("expected non-spatial item to succeed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for non-spatial item")
+	}
+	nonStreamPlayer.mu.Lock()
+	optsLenAfterDisabled := len(nonStreamPlayer.playOptsCalls)
+	totalSamples := len(nonStreamPlayer.samples)
+	nonStreamPlayer.mu.Unlock()
+	if optsLenAfterDisabled != 1 {
+		t.Fatalf("expected Play() rather than PlayWithOptions(Spatial) when SpatialAudio.Enabled=false, got playOptsCalls=%d", optsLenAfterDisabled)
+	}
+	if totalSamples != 6 {
+		t.Fatalf("expected 6 total samples across both non-streaming items, got %d", totalSamples)
+	}
+}
+
 

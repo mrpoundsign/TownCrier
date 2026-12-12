@@ -171,3 +171,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - **Repository**: https://github.com/zalando/go-keyring
 - **License**: MIT License
 - **Copyright**: Copyright (c) 2016-2024 Zalando SE
+
+---
+
+## 8. MIT KEMAR HRTF Dataset
+- **Source**: https://sound.media.mit.edu/resources/KEMAR.html
+- **License**: Free for academic and commercial use without any usage restrictions (attribution requested)
+- **Copyright**: Copyright 1994 by the MIT Media Lab
+- **Citation**: Gardner, W. G., and Martin, K. D., "HRTF Measurements of a KEMAR Dummy-Head Microphone," MIT Media Lab Perceptual Computing Technical Report #280, May 1994.

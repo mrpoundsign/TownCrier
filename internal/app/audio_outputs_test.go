@@ -21,6 +21,7 @@ type fakeOutputPlayer struct {
 	playCalls    int
 	lastGain     float32
 	lastSamples  int
+	playedOpts   []audio.PlayOptions
 	panicStopped atomic.Int32
 	resetPanics  atomic.Int32
 	closed       atomic.Bool
@@ -42,6 +43,7 @@ func (f *fakeOutputPlayer) PlayWithOptions(samples []float32, _ int, opts audio.
 	f.playCalls++
 	f.lastGain = opts.Gain
 	f.lastSamples = len(samples)
+	f.playedOpts = append(f.playedOpts, opts)
 	return nil
 }
 
@@ -160,4 +162,40 @@ func TestSessionExtraAudioOutputsLifecycleFailClosedAndTTS(t *testing.T) {
 		c.Audio.Outputs = nil
 	}))
 	require.True(t, hpPlayers2[0].closed.Load())
+}
+
+func TestSessionSpatialAudioSweepPlaysLeftCenterRight(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	cfg.Audio.SpatialAudio.StageWidthDeg = 80
+	cfg.Audio.SpatialAudio.DistanceM = 4.0
+	cfg.Audio.SpatialAudio.RoomAmbience = 0.25
+
+	sess := NewSession(cfg, nil, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	primary := newFakeOutputPlayer()
+	sess.SetPlayer(primary)
+	sess.SetEngine(&fakeTTSEngine{})
+
+	require.NoError(t, sess.TestSpatialAudioSweep(context.Background()))
+
+	primary.mu.Lock()
+	opts := append([]audio.PlayOptions(nil), primary.playedOpts...)
+	primary.mu.Unlock()
+
+	require.Len(t, opts, 4)
+	for i, o := range opts {
+		require.NotNil(t, o.Spatial, "cue %d missing Spatial options", i)
+		require.InDelta(t, 0.25, float64(o.Spatial.RoomAmbience), 0.001)
+	}
+	require.Less(t, opts[0].Spatial.Position.AzimuthDeg, float32(-50))
+	require.InDelta(t, 2.80, float64(opts[0].Spatial.Position.DistanceM), 0.05)
+	require.InDelta(t, 0.0, float64(opts[1].Spatial.Position.AzimuthDeg), 0.001)
+	require.InDelta(t, 4.00, float64(opts[1].Spatial.Position.DistanceM), 0.05)
+	require.Greater(t, opts[2].Spatial.Position.AzimuthDeg, float32(40))
+	require.InDelta(t, 6.00, float64(opts[2].Spatial.Position.DistanceM), 0.05)
+	require.Greater(t, opts[2].Spatial.Position.ElevationDeg, float32(10))
+	require.Greater(t, opts[3].Spatial.Position.AzimuthDeg, float32(50))
+	require.InDelta(t, 2.80, float64(opts[3].Spatial.Position.DistanceM), 0.05)
 }
