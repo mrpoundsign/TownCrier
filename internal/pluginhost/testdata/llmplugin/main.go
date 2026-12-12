@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/mrpoundsign/TownCrier/pkg/pluginsdk"
@@ -34,6 +36,18 @@ func (p *llmTestPlugin) Manifest() *pluginv1.Manifest {
 			KvStorage:  true,
 			RunActions: true,
 			UseLlm:     true,
+		},
+		GlobalSettingsSchema: []*pluginv1.SettingField{
+			{
+				Key:   "secret_key",
+				Label: "Secret Key",
+				Type:  pluginv1.SettingFieldType_SETTING_FIELD_TYPE_PASSWORD,
+			},
+			{
+				Key:   "note",
+				Label: "Note",
+				Type:  pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT,
+			},
 		},
 		Actions: []*pluginv1.ActionDescriptor{
 			{
@@ -129,7 +143,18 @@ func (p *llmTestPlugin) Shutdown() error {
 	if h == nil {
 		return nil
 	}
-	return h.KVSet("shutdown_ok", []byte("saved"))
+	cnt := 0
+	if raw, found, err := h.KVGet("shutdown_count"); err == nil && found {
+		if parsed, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil {
+			cnt = parsed
+		}
+	}
+	_ = h.KVSet("shutdown_count", []byte(strconv.Itoa(cnt+1)))
+	_ = h.KVSet("shutdown_ok", []byte("saved"))
+
+	gs := pluginsdk.SetSettingString(nil, "secret_key", "top-secret-shutdown-value")
+	gs = pluginsdk.SetSettingString(gs, "note", "saved-on-shutdown")
+	return h.SaveGlobalSettings(gs)
 }
 
 func main() {

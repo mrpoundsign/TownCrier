@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -88,7 +89,7 @@ func TestLLMChatRPC_PermissionsAndDispatch(t *testing.T) {
 	require.Equal(t, "gemma4:12b", resp.GetLlmChat().GetModel())
 }
 
-func TestWasmLLMChatOneShotTimerAndShutdown(t *testing.T) {
+func TestWasmLLMChatOneShotTimerRetryAndShutdown(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Go compiler e2e WASM plugin build in -short mode")
 	}
@@ -99,7 +100,9 @@ func TestWasmLLMChatOneShotTimerAndShutdown(t *testing.T) {
 	baseDir := filepath.Join(tmp, "plugins")
 	kvDBPath := filepath.Join(tmp, "plugins_kv.db")
 	wasmDir := filepath.Join(baseDir, "wasm", "llmplugin")
+	dupWasmDir := filepath.Join(baseDir, "wasm", "llmplugin-dup")
 	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
+	require.NoError(t, os.MkdirAll(dupWasmDir, 0o755))
 
 	wasmOut := filepath.Join(wasmDir, "llmplugin.wasm")
 	cmd := exec.Command("go", "build", "-trimpath", "-buildmode=c-shared", "-ldflags=-s -w", "-o", wasmOut, "./internal/pluginhost/testdata/llmplugin")
@@ -108,26 +111,53 @@ func TestWasmLLMChatOneShotTimerAndShutdown(t *testing.T) {
 	outLog, err := cmd.CombinedOutput()
 	require.NoError(t, err, "build testdata/llmplugin failed: %s", string(outLog))
 
+	// Write a second copy with the same UUID to verify rejected duplicate instances do not execute Shutdown.
+	wasmBytes, err := os.ReadFile(wasmOut)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dupWasmDir, "llmplugin.wasm"), wasmBytes, 0o644))
+
 	const uuid = "com.github.mrpoundsign.towncrier.test.llmplugin"
 	var (
 		mu       sync.Mutex
 		seenReqs []*pluginv1.LLMChatRequest
+		bigCount int
 		cfg      = config.DefaultConfig()
 	)
+	sec := secrets.NewMemoryStore()
 
 	mgr := NewManager(Options{
 		BaseDir:  baseDir,
 		KVDBPath: kvDBPath,
-		Secrets:  secrets.NewMemoryStore(),
+		Secrets:  sec,
 		Callbacks: HostCallbacks{
-			AppVersion:   "v1.6.0-test",
-			GetConfig:    func() *config.Config { return cfg.Clone() },
-			UpdateConfig: func(_ func(c *config.Config)) error { return nil },
+			AppVersion: "v1.6.0-test",
+			GetConfig: func() *config.Config {
+				mu.Lock()
+				defer mu.Unlock()
+				return cfg.Clone()
+			},
+			UpdateConfig: func(fn func(c *config.Config)) error {
+				mu.Lock()
+				fn(cfg)
+				mu.Unlock()
+				return nil
+			},
 			OnLLMChat: func(_ context.Context, _ string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error) {
 				mu.Lock()
 				seenReqs = append(seenReqs, req)
-				mu.Unlock()
 				prompt := req.GetMessages()[0].GetContent()
+				if prompt == "big prompt" {
+					bigCount++
+					n := bigCount
+					mu.Unlock()
+					// >4096 bytes triggers SDK buffer resize retry; response length changes per call
+					// so a double-invocation would fail or diverge.
+					return &pluginv1.LLMChatResponse{
+						Content: strings.Repeat("A", 5000+n),
+						Model:   "gemma4:12b",
+					}, nil
+				}
+				mu.Unlock()
 				return &pluginv1.LLMChatResponse{
 					Content: "echo:" + prompt,
 					Model:   "gemma4:12b",
@@ -155,16 +185,29 @@ func TestWasmLLMChatOneShotTimerAndShutdown(t *testing.T) {
 	require.True(t, cont)
 	require.Equal(t, "echo:action ping", upd.GetArgs()["reply"].GetStringVal())
 
-	// Confirm the one-shot timer did not fire repeatedly while action ran.
+	// Invoke >4096-byte response to verify host caches completed bytes across WASM buffer resize retry
+	// without re-invoking OnLLMChat.
+	cont, upd, err = mgr.RunPluginAction(context.Background(), uuid, "ping_llm", &pluginv1.ActionArgs{
+		Args: map[string]*pluginv1.ActionValue{
+			"prompt": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "big prompt"}},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, cont)
+	require.Len(t, upd.GetArgs()["reply"].GetStringVal(), 5001)
+
+	// Confirm the one-shot timer did not fire repeatedly and big prompt invoked OnLLMChat once.
 	time.Sleep(350 * time.Millisecond)
 	mu.Lock()
-	require.Len(t, seenReqs, 2)
+	require.Equal(t, 1, bigCount)
+	require.Len(t, seenReqs, 3)
 	for _, r := range seenReqs {
 		require.Equal(t, pluginv1.LLMPriority_LLM_PRIORITY_LOW, r.GetPriority())
 	}
 	mu.Unlock()
 
-	// Closing dispatches HostEnvelope_Shutdown so Shutdown() can flush state into plugins_kv.db.
+	// Closing dispatches HostEnvelope_Shutdown ONLY for the admitted instance (not the rejected duplicate)
+	// and preserves PASSWORD-field redaction even though m.entries is already cleared.
 	require.NoError(t, mgr.Close())
 
 	kv := NewKVStore(kvDBPath)
@@ -179,4 +222,21 @@ func TestWasmLLMChatOneShotTimerAndShutdown(t *testing.T) {
 	require.Nil(t, apiErr)
 	require.True(t, found)
 	require.Equal(t, "saved", string(shutVal))
+
+	shutCountVal, found, apiErr := kv.Get(context.Background(), uuid, "shutdown_count")
+	require.Nil(t, apiErr)
+	require.True(t, found)
+	require.Equal(t, "1", string(shutCountVal))
+
+	secretVal, err := sec.Get(pluginSecretKey(uuid, "secret_key"))
+	require.NoError(t, err)
+	require.Equal(t, "top-secret-shutdown-value", secretVal)
+
+	mu.Lock()
+	savedMap := cfg.Plugins.PluginSettings[uuid]
+	mu.Unlock()
+	require.NotNil(t, savedMap)
+	require.Equal(t, "saved-on-shutdown", savedMap["note"])
+	_, leaked := savedMap["secret_key"]
+	require.False(t, leaked, "PASSWORD field saved during Shutdown leaked into plaintext PluginSettings")
 }

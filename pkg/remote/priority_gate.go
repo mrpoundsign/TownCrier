@@ -55,6 +55,10 @@ func (g *priorityGate) AcquireHigh() func() {
 func (g *priorityGate) AcquireLow(ctx context.Context) (func(), error) {
 	for {
 		g.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			g.mu.Unlock()
+			return nil, err
+		}
 		if g.highActive == 0 && !g.lowActive {
 			g.lowActive = true
 			g.mu.Unlock()

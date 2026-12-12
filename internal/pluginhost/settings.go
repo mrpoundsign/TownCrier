@@ -75,17 +75,22 @@ func (m *Manager) GetGlobalSettings(pluginUUID string) *pluginv1.SettingsMap {
 
 // SaveGlobalSettings atomically persists plugin settings, routing password fields to secrets.Store.
 func (m *Manager) SaveGlobalSettings(pluginUUID string, settings *pluginv1.SettingsMap) error {
+	return m.saveGlobalSettingsWithSchema(pluginUUID, settings, nil)
+}
+
+func (m *Manager) saveGlobalSettingsWithSchema(pluginUUID string, settings *pluginv1.SettingsMap, schema []*pluginv1.SettingField) error {
 	uuid := strings.TrimSpace(pluginUUID)
 	if uuid == "" {
 		return errors.New("plugin UUID cannot be empty")
 	}
 
-	var schema []*pluginv1.SettingField
-	m.mu.RLock()
-	if ent := m.entries[uuid]; ent != nil && ent.manifest != nil {
-		schema = ent.manifest.GetGlobalSettingsSchema()
+	if schema == nil {
+		m.mu.RLock()
+		if ent := m.entries[uuid]; ent != nil && ent.manifest != nil {
+			schema = ent.manifest.GetGlobalSettingsSchema()
+		}
+		m.mu.RUnlock()
 	}
-	m.mu.RUnlock()
 
 	passKeys := schemaPasswordKeys(schema)
 	incoming := settingsProtoToMap(settings)

@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -83,7 +86,7 @@ func (s *Session) handlePluginLLMChat(ctx context.Context, req *pluginv1.LLMChat
 
 	ollamaURL, cfgModel := resolveLocalOllamaConfig(trCfg)
 	if ollamaURL == "" {
-		return nil, errors.New("no remote LLM worker connected and no Ollama URL configured in Translation settings")
+		return nil, errors.New("no remote LLM worker connected and no enabled Ollama provider configured in Translation settings")
 	}
 	model := remoteReq.Model
 	if model == "" {
@@ -92,12 +95,16 @@ func (s *Session) handlePluginLLMChat(ctx context.Context, req *pluginv1.LLMChat
 	if model == "" {
 		model = translate.DefaultOllamaModel
 	}
+	apiKey := strings.TrimSpace(s.TranslationProviderAPIKey(config.TranslationProviderOllama))
 
-	// Serialize local Ollama plugin calls at low priority when not routed through remote worker.
-	s.pluginLLMMu.Lock()
-	defer s.pluginLLMMu.Unlock()
+	// Serialize local Ollama plugin calls at low priority while respecting caller deadlines.
+	release, err := s.acquirePluginLLMSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
-	res, err := callLocalOllamaChat(ctx, ollamaURL, model, remoteReq)
+	res, err := callLocalOllamaChat(ctx, ollamaURL, model, apiKey, remoteReq)
 	if err != nil {
 		return nil, err
 	}
@@ -111,32 +118,86 @@ func (s *Session) handlePluginLLMChat(ctx context.Context, req *pluginv1.LLMChat
 	}, nil
 }
 
+func (s *Session) acquirePluginLLMSlot(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.pluginLLMSemOnce.Do(func() {
+		s.pluginLLMSem = make(chan struct{}, 1)
+	})
+	select {
+	case s.pluginLLMSem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-s.pluginLLMSem
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func resolveLocalOllamaConfig(trCfg config.TranslationConfig) (endpointURL, model string) {
-	var fallbackURL, fallbackModel string
 	for _, entry := range trCfg.Providers {
-		if config.NormalizeTranslationProvider(entry.Provider) != config.TranslationProviderOllama {
+		if !entry.Enabled || config.NormalizeTranslationProvider(entry.Provider) != config.TranslationProviderOllama {
 			continue
 		}
 		u := strings.TrimRight(strings.TrimSpace(entry.EndpointURL), "/")
-		m := strings.TrimSpace(entry.Model)
-		if entry.Enabled && u != "" {
-			return u, m
-		}
-		if fallbackURL == "" && u != "" {
-			fallbackURL = u
-			fallbackModel = m
+		if u != "" {
+			return u, strings.TrimSpace(entry.Model)
 		}
 	}
-	if fallbackURL != "" {
-		return fallbackURL, fallbackModel
-	}
-	if config.NormalizeTranslationProvider(trCfg.Provider) == config.TranslationProviderOllama {
-		return strings.TrimRight(strings.TrimSpace(trCfg.EndpointURL), "/"), strings.TrimSpace(trCfg.Model)
+	if len(trCfg.Providers) == 0 && trCfg.Enabled && config.NormalizeTranslationProvider(trCfg.Provider) == config.TranslationProviderOllama {
+		if u := strings.TrimRight(strings.TrimSpace(trCfg.EndpointURL), "/"); u != "" {
+			return u, strings.TrimSpace(trCfg.Model)
+		}
 	}
 	return "", ""
 }
 
-func callLocalOllamaChat(ctx context.Context, ollamaURL, model string, req remote.LLMChatRequest) (remote.LLMChatResponse, error) {
+func resolveOllamaNativeChatURL(rawURL string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", errors.New("empty Ollama URL")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("invalid Ollama URL %q", rawURL)
+	}
+	p := strings.TrimRight(parsed.Path, "/")
+	switch {
+	case strings.HasSuffix(p, "/api/chat"):
+		// already complete
+	case strings.HasSuffix(p, "/v1/chat/completions"):
+		p = strings.TrimSuffix(p, "/v1/chat/completions") + "/api/chat"
+	case strings.HasSuffix(p, "/v1"):
+		p = strings.TrimSuffix(p, "/v1") + "/api/chat"
+	default:
+		p += "/api/chat"
+	}
+	parsed.Path = p
+	return parsed.String(), nil
+}
+
+func isLoopbackHostname(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func callLocalOllamaChat(ctx context.Context, ollamaURL, model, apiKey string, req remote.LLMChatRequest) (remote.LLMChatResponse, error) {
+	chatURL, err := resolveOllamaNativeChatURL(ollamaURL)
+	if err != nil {
+		return remote.LLMChatResponse{}, err
+	}
+	parsedURL, _ := url.Parse(chatURL)
+	if apiKey != "" && parsedURL.Scheme != "https" && !isLoopbackHostname(parsedURL.Hostname()) {
+		return remote.LLMChatResponse{}, errors.New("refusing to send Ollama Bearer credential over non-loopback insecure http:// URL")
+	}
+
 	numCtx := req.NumCtx
 	if numCtx <= 0 {
 		numCtx = 4096
@@ -155,16 +216,19 @@ func callLocalOllamaChat(ctx context.Context, ollamaURL, model string, req remot
 		format = "json"
 	}
 
-	res, err := callLocalOllamaOnce(ctx, ollamaURL, model, req.Messages, temp, numCtx, req.Think, format)
+	res, err := callLocalOllamaOnce(ctx, chatURL, parsedURL, model, apiKey, req.Messages, temp, numCtx, req.Think, format)
 	if err != nil && req.Think && errors.Is(err, errAppOllamaEmptyThinkContent) {
-		res, err = callLocalOllamaOnce(ctx, ollamaURL, model, req.Messages, temp, numCtx, false, format)
+		res, err = callLocalOllamaOnce(ctx, chatURL, parsedURL, model, apiKey, req.Messages, temp, numCtx, false, format)
 	}
 	return res, err
 }
 
 func callLocalOllamaOnce(
 	ctx context.Context,
-	ollamaURL, model string,
+	chatURL string,
+	parsedOrigin *url.URL,
+	model string,
+	apiKey string,
 	messages []remote.LLMChatMessage,
 	temp float64,
 	numCtx int,
@@ -218,14 +282,30 @@ func callLocalOllamaOnce(
 		defer cancel()
 	}
 
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ollamaURL+"/api/chat", bytes.NewReader(payload))
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, chatURL, bytes.NewReader(payload))
 	if err != nil {
 		return remote.LLMChatResponse{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	httpCli := &http.Client{
+		Timeout: 0,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if parsedOrigin == nil || !strings.EqualFold(req.URL.Scheme, parsedOrigin.Scheme) || !strings.EqualFold(req.URL.Host, parsedOrigin.Host) {
+				return errors.New("cross-origin redirect rejected for Ollama chat")
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		},
+	}
 
 	start := time.Now()
-	resp, err := (&http.Client{Timeout: 0}).Do(httpReq)
+	resp, err := httpCli.Do(httpReq)
 	if err != nil {
 		return remote.LLMChatResponse{}, fmt.Errorf("ollama chat failed: %w", err)
 	}
