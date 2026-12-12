@@ -2803,3 +2803,115 @@ func TestBotRepeatSubAction(t *testing.T) {
 	// 8. Self-recursion terminates safely at maxActionDepth.
 	require.NoError(t, eng.RunActionByID("act-self-repeat", nil, true))
 }
+
+func TestEngineSessionVarLifecycleAndReconciliation(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "deaths", Scope: "session", Kind: "int", DefaultValue: "0"},
+		{Name: "lifetime", Scope: "global", Kind: "int", DefaultValue: "100"},
+	}
+
+	now := time.Date(2026, 12, 11, 20, 0, 0, 0, time.UTC)
+	startedA := now.Add(-15 * time.Minute)
+	startedB := now.Add(-5 * time.Minute)
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg.Clone() },
+	})
+	eng.nowFunc = func() time.Time { return now }
+	defer func() { _ = eng.Close() }()
+
+	eng.SyncConfig()
+
+	// 1. OnStreamSessionStarted binds sessionID + startedAt and resets session vars while leaving global vars untouched.
+	require.NoError(t, st.SetGlobalVar("lifetime", "int", "105", false))
+	require.NoError(t, st.SetGlobalVar("deaths", "int", "7", true))
+	eng.OnStreamSessionStarted(10, startedA)
+	require.Equal(t, int64(10), st.SessionID())
+	require.Equal(t, startedA, st.SessionStartedAt())
+	require.Equal(t, now, st.StreamLastLive())
+	require.True(t, st.SessionLastActive().IsZero())
+	sv, ok := st.GetGlobalVar("deaths", true)
+	require.True(t, ok)
+	require.Equal(t, "0", sv.Value)
+	gv, ok := st.GetGlobalVar("lifetime", false)
+	require.True(t, ok)
+	require.Equal(t, "105", gv.Value)
+
+	// 2. OnStreamSessionResumed preserves vars when sessionID + startedAt match and resets on ID or startedAt mismatch.
+	require.NoError(t, st.SetGlobalVar("deaths", "int", "4", true))
+	require.NoError(t, st.SetGlobalVar("runtime_note", "string", "boss", true))
+	now = now.Add(10 * time.Minute)
+	eng.OnStreamSessionResumed(10, startedA)
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "4", sv.Value)
+	rn, ok := st.GetGlobalVar("runtime_note", true)
+	require.True(t, ok)
+	require.Equal(t, "boss", rn.Value)
+
+	// Same numeric ID (10) from a different event-log DB (different startedAt) must reset.
+	eng.OnStreamSessionResumed(10, startedB)
+	require.Equal(t, int64(10), st.SessionID())
+	require.Equal(t, startedB, st.SessionStartedAt())
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "0", sv.Value)
+	_, ok = st.GetGlobalVar("runtime_note", true)
+	require.False(t, ok)
+
+	require.NoError(t, st.SetGlobalVar("deaths", "int", "8", true))
+	eng.OnStreamSessionResumed(11, startedB)
+	require.Equal(t, int64(11), st.SessionID())
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "0", sv.Value)
+
+	// 3. ReconcileSessionVars with eventlog: within window preserves; mismatched ID/startedAt resets; outside window resets.
+	require.NoError(t, st.SetGlobalVar("deaths", "int", "9", true))
+	require.NoError(t, st.SetGlobalVar("runtime_note", "string", "kept", true))
+	eng.ReconcileSessionVars(true, 11, startedB, now.Add(-5*time.Minute), 60*time.Minute)
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "9", sv.Value)
+	_, ok = st.GetGlobalVar("runtime_note", true)
+	require.True(t, ok)
+
+	// Same session ID 11 but different startedAt resets.
+	eng.ReconcileSessionVars(true, 11, startedA, now.Add(-5*time.Minute), 60*time.Minute)
+	require.Equal(t, startedA, st.SessionStartedAt())
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "0", sv.Value)
+	_, ok = st.GetGlobalVar("runtime_note", true)
+	require.False(t, ok)
+
+	require.NoError(t, st.SetGlobalVar("deaths", "int", "6", true))
+	require.NoError(t, st.SetGlobalVar("runtime_note", "string", "stale", true))
+	eng.ReconcileSessionVars(true, 11, startedA, now.Add(-90*time.Minute), 60*time.Minute)
+	require.Equal(t, int64(0), st.SessionID())
+	require.True(t, st.SessionStartedAt().IsZero())
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "0", sv.Value)
+	_, ok = st.GetGlobalVar("runtime_note", true)
+	require.False(t, ok)
+
+	// 4. ReconcileSessionVars without eventlog: preserves within window, resets after expiry.
+	require.NoError(t, st.SetGlobalVar("deaths", "int", "3", true))
+	require.NoError(t, st.SetStreamLastLive(now.Add(-20*time.Minute)))
+	eng.ReconcileSessionVars(false, 0, time.Time{}, time.Time{}, 60*time.Minute)
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "3", sv.Value)
+
+	require.NoError(t, st.SetStreamLastLive(now.Add(-90*time.Minute)))
+	require.NoError(t, st.SetSessionLastActive(now.Add(-90*time.Minute)))
+	eng.ReconcileSessionVars(false, 0, time.Time{}, time.Time{}, 60*time.Minute)
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "0", sv.Value)
+	require.True(t, st.StreamLastLive().IsZero())
+	require.True(t, st.SessionLastActive().IsZero())
+
+	// 5. ResetSessionVarsWithError reports underlying store errors.
+	require.NoError(t, st.Close())
+	require.Error(t, eng.ResetSessionVarsWithError())
+}

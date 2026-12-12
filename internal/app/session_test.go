@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -2403,6 +2404,335 @@ func TestSessionTwitchLiveTransitionResetsSessionVars(t *testing.T) {
 	}
 	if val, ok := session.BotEngine().Store().GetGlobalVar("broadcaster_ping", true); ok {
 		t.Fatalf("expected session-scoped broadcaster_ping cleared on stream start, still got %+v", val)
+	}
+}
+
+func TestSessionPersistsSessionVarsAcrossRelaunchWithinResumeWindow(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	fileStore, err := config.NewFileStore(loc)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = true
+	cfg.Logging.SessionResumeWindowMinutes = 60
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "deaths", Scope: "session", Kind: "int", DefaultValue: "0"},
+		{Name: "shouted_out", Scope: "session", Kind: "list", DefaultValue: "[]"},
+		{Name: "lifetime_deaths", Scope: "global", Kind: "int", DefaultValue: "10"},
+	}
+
+	eventsDBPath := filepath.Join(tmpDir, "logs", "events.db")
+
+	// Launch 1: go live, mutate declared & undeclared session vars + global var, log a message, then close.
+	sql1, err := eventlog.NewSQLiteBackend(eventsDBPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend 1: %v", err)
+	}
+	logMgr1 := eventlog.NewManager(eventlog.RetentionPolicy{}, sql1)
+	s1 := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	s1.SetEventLogger(logMgr1)
+	if err := s1.Start(); err != nil {
+		t.Fatalf("Session 1 Start: %v", err)
+	}
+
+	s1.UpdatePlatformStreamState("twitch", "mrpoundsign", true)
+	sid1 := s1.ActiveSessionID()
+	if sid1 <= 0 {
+		t.Fatalf("expected positive session ID, got %d", sid1)
+	}
+	if _, err := s1.BotEngine().Store().IncrementGlobalVar("deaths", 5, true); err != nil {
+		t.Fatalf("IncrementGlobalVar(deaths): %v", err)
+	}
+	if _, err := s1.BotEngine().Store().MutateGlobalListVar("shouted_out", "list_add_unique", "Alice", true, true); err != nil {
+		t.Fatalf("MutateGlobalListVar(shouted_out): %v", err)
+	}
+	if err := s1.BotEngine().Store().SetGlobalVar("runtime_boss", "string", "Malenia", true); err != nil {
+		t.Fatalf("SetGlobalVar(runtime_boss): %v", err)
+	}
+	if _, err := s1.BotEngine().Store().IncrementGlobalVar("lifetime_deaths", 5, false); err != nil {
+		t.Fatalf("IncrementGlobalVar(lifetime_deaths): %v", err)
+	}
+
+	if err := logMgr1.Append(ctx, &eventlog.Entry{
+		ID:        "relaunch-msg-1",
+		SessionID: sid1,
+		CreatedAt: time.Now().UTC(),
+		Platform:  "twitch",
+		Channel:   "mrpoundsign",
+		Kind:      "message",
+		UserID:    "u1",
+		UserName:  "alice",
+		Outcome:   eventlog.OutcomeTTSDisabled,
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Session 1 Close: %v", err)
+	}
+
+	// Launch 2 within resume window: opens same temp dir & events.db, starts, and detects live stream.
+	sql2, err := eventlog.NewSQLiteBackend(eventsDBPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend 2: %v", err)
+	}
+	logMgr2 := eventlog.NewManager(eventlog.RetentionPolicy{}, sql2)
+	s2 := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	s2.SetEventLogger(logMgr2)
+	if err := s2.Start(); err != nil {
+		t.Fatalf("Session 2 Start: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	// Even before going live, within-window persisted session vars should still be intact.
+	if v, ok := s2.BotEngine().Store().GetGlobalVar("deaths", true); !ok || v.Value != "5" {
+		t.Fatalf("expected deaths=5 before re-going live, got (%+v, %v)", v, ok)
+	}
+
+	s2.UpdatePlatformStreamState("twitch", "mrpoundsign", true)
+	if s2.ActiveSessionID() != sid1 {
+		t.Fatalf("expected resumed session ID %d, got %d", sid1, s2.ActiveSessionID())
+	}
+
+	if v, ok := s2.BotEngine().Store().GetGlobalVar("deaths", true); !ok || v.Value != "5" {
+		t.Fatalf("expected deaths=5 after relaunch resume, got (%+v, %v)", v, ok)
+	}
+	if v, ok := s2.BotEngine().Store().GetGlobalVar("shouted_out", true); !ok || v.Value != `["Alice"]` {
+		t.Fatalf("expected shouted_out=[\"Alice\"] after relaunch resume, got (%+v, %v)", v, ok)
+	}
+	if v, ok := s2.BotEngine().Store().GetGlobalVar("runtime_boss", true); !ok || v.Value != "Malenia" {
+		t.Fatalf("expected runtime_boss=Malenia after relaunch resume, got (%+v, %v)", v, ok)
+	}
+	if v, ok := s2.BotEngine().Store().GetGlobalVar("lifetime_deaths", false); !ok || v.Value != "15" {
+		t.Fatalf("expected global lifetime_deaths=15, got (%+v, %v)", v, ok)
+	}
+}
+
+func TestSessionResetsExpiredSessionVarsOnRelaunchOutsideResumeWindow(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	fileStore, err := config.NewFileStore(loc)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = true
+	cfg.Logging.SessionResumeWindowMinutes = 60
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "deaths", Scope: "session", Kind: "int", DefaultValue: "0"},
+		{Name: "lifetime_deaths", Scope: "global", Kind: "int", DefaultValue: "10"},
+	}
+
+	eventsDBPath := filepath.Join(tmpDir, "logs", "events.db")
+	sqlSeed, err := eventlog.NewSQLiteBackend(eventsDBPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	tOld := time.Now().UTC().Add(-3 * time.Hour)
+	oldSess, err := sqlSeed.StartSession(ctx, tOld, "twitch", "mrpoundsign")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	if err := sqlSeed.Append(ctx, &eventlog.Entry{
+		ID:        "old-expired-msg",
+		SessionID: oldSess.ID,
+		CreatedAt: tOld.Add(15 * time.Minute),
+		Platform:  "twitch",
+		Channel:   "mrpoundsign",
+		Kind:      "message",
+		UserID:    "u1",
+		UserName:  "alice",
+		Outcome:   eventlog.OutcomeTTSDisabled,
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if err := sqlSeed.EndSession(ctx, oldSess.ID, tOld.Add(20*time.Minute)); err != nil {
+		t.Fatalf("EndSession: %v", err)
+	}
+	_ = sqlSeed.Close()
+
+	// Seed bot_state.db bound to oldSess.ID with modified session vars + global var.
+	sSeed := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	if err := sSeed.BotEngine().Store().SetSessionID(oldSess.ID); err != nil {
+		t.Fatalf("SetSessionID: %v", err)
+	}
+	if err := sSeed.BotEngine().Store().SetGlobalVar("deaths", "int", "9", true); err != nil {
+		t.Fatalf("SetGlobalVar(deaths): %v", err)
+	}
+	if err := sSeed.BotEngine().Store().SetGlobalVar("runtime_boss", "string", "OldBoss", true); err != nil {
+		t.Fatalf("SetGlobalVar(runtime_boss): %v", err)
+	}
+	if err := sSeed.BotEngine().Store().SetGlobalVar("lifetime_deaths", "int", "42", false); err != nil {
+		t.Fatalf("SetGlobalVar(lifetime_deaths): %v", err)
+	}
+	if err := sSeed.Close(); err != nil {
+		t.Fatalf("sSeed Close: %v", err)
+	}
+
+	// Relaunch outside 60m resume window -> startup reconciliation resets expired session vars immediately.
+	sql2, err := eventlog.NewSQLiteBackend(eventsDBPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend 2: %v", err)
+	}
+	logMgr2 := eventlog.NewManager(eventlog.RetentionPolicy{}, sql2)
+	s2 := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	s2.SetEventLogger(logMgr2)
+	if err := s2.Start(); err != nil {
+		t.Fatalf("s2 Start: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	if v, ok := s2.BotEngine().Store().GetGlobalVar("deaths", true); !ok || v.Value != "0" {
+		t.Fatalf("expected expired deaths reset to 0 at startup, got (%+v, %v)", v, ok)
+	}
+	if _, ok := s2.BotEngine().Store().GetGlobalVar("runtime_boss", true); ok {
+		t.Fatal("expected expired undeclared runtime_boss cleared at startup")
+	}
+	if v, ok := s2.BotEngine().Store().GetGlobalVar("lifetime_deaths", false); !ok || v.Value != "42" {
+		t.Fatalf("expected global lifetime_deaths=42 preserved, got (%+v, %v)", v, ok)
+	}
+
+	// Going live starts a new session ID and binds bot_state.db to it.
+	s2.UpdatePlatformStreamState("twitch", "mrpoundsign", true)
+	newSID := s2.ActiveSessionID()
+	if newSID <= 0 || newSID == oldSess.ID {
+		t.Fatalf("expected new session ID distinct from %d, got %d", oldSess.ID, newSID)
+	}
+	if gotSID := s2.BotEngine().Store().SessionID(); gotSID != newSID {
+		t.Fatalf("expected bound bot session ID %d, got %d", newSID, gotSID)
+	}
+}
+
+func TestSessionPersistsAndExpiresSessionVarsWithoutEventLog(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	fileStore, err := config.NewFileStore(loc)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = false
+	cfg.Logging.SessionResumeWindowMinutes = 60
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "deaths", Scope: "session", Kind: "int", DefaultValue: "0"},
+	}
+
+	// 1. Live session without event log sets deaths=4 and closes.
+	s1 := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	if err := s1.Start(); err != nil {
+		t.Fatalf("s1 Start: %v", err)
+	}
+	s1.UpdatePlatformStreamState("twitch", "mrpoundsign", true)
+	if _, err := s1.BotEngine().Store().IncrementGlobalVar("deaths", 4, true); err != nil {
+		t.Fatalf("IncrementGlobalVar: %v", err)
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatalf("s1 Close: %v", err)
+	}
+
+	// 2. Relaunch within 60m resume window without event log -> preserves deaths=4 across Start and GoLive.
+	s2 := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	if err := s2.Start(); err != nil {
+		t.Fatalf("s2 Start: %v", err)
+	}
+	s2.UpdatePlatformStreamState("twitch", "mrpoundsign", true)
+	if v, ok := s2.BotEngine().Store().GetGlobalVar("deaths", true); !ok || v.Value != "4" {
+		t.Fatalf("expected deaths=4 preserved across relaunch without event log, got (%+v, %v)", v, ok)
+	}
+	// Backdate fallback activity beyond resume window before closing.
+	expiredAt := time.Now().UTC().Add(-2 * time.Hour)
+	if err := s2.Close(); err != nil {
+		t.Fatalf("s2 Close: %v", err)
+	}
+
+	sBackdate := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	if err := sBackdate.BotEngine().Store().SetStreamLastLive(expiredAt); err != nil {
+		t.Fatalf("SetStreamLastLive: %v", err)
+	}
+	if err := sBackdate.BotEngine().Store().SetSessionLastActive(expiredAt); err != nil {
+		t.Fatalf("SetSessionLastActive: %v", err)
+	}
+	if err := sBackdate.Close(); err != nil {
+		t.Fatalf("sBackdate Close: %v", err)
+	}
+
+	// 3. Relaunch after expiry -> resets deaths back to 0.
+	s3 := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	if err := s3.Start(); err != nil {
+		t.Fatalf("s3 Start: %v", err)
+	}
+	defer func() { _ = s3.Close() }()
+	if v, ok := s3.BotEngine().Store().GetGlobalVar("deaths", true); !ok || v.Value != "0" {
+		t.Fatalf("expected expired deaths reset to 0 without event log, got (%+v, %v)", v, ok)
+	}
+}
+
+func TestSessionQuietLiveHeartbeatRefreshesStreamLastLive(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	fileStore, err := config.NewFileStore(loc)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = false
+	cfg.Bot.Enabled = true
+
+	s := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	defer func() { _ = s.Close() }()
+
+	// Offline: heartbeat is a no-op.
+	stale := time.Now().UTC().Add(-75 * time.Minute).Truncate(time.Millisecond)
+	if err := s.BotEngine().Store().SetStreamLastLive(stale); err != nil {
+		t.Fatalf("SetStreamLastLive: %v", err)
+	}
+	s.touchBotStreamActivityThrottled()
+	if got := s.BotEngine().Store().StreamLastLive(); !got.Equal(stale) {
+		t.Fatalf("expected offline heartbeat not to change StreamLastLive (%v), got %v", stale, got)
+	}
+
+	// Go live, then simulate 70m quiet period (backdated StreamLastLive + expired throttle timestamp).
+	s.UpdatePlatformStreamState("twitch", "mrpoundsign", true)
+	if err := s.BotEngine().Store().SetStreamLastLive(stale); err != nil {
+		t.Fatalf("SetStreamLastLive(stale): %v", err)
+	}
+	s.lastBotStreamTouchUnix.Store(stale.Unix())
+
+	// Repeated live poll on an already-live quiet stream refreshes StreamLastLive without incoming events.
+	s.UpdatePlatformStreamState("twitch", "mrpoundsign", true)
+	refreshed := s.BotEngine().Store().StreamLastLive()
+	if time.Since(refreshed) > 10*time.Second {
+		t.Fatalf("expected quiet live poll to refresh StreamLastLive to recent time, got %v", refreshed)
+	}
+
+	// Throttled periodic heartbeat also refreshes once >=60s has elapsed.
+	if err := s.BotEngine().Store().SetStreamLastLive(stale); err != nil {
+		t.Fatalf("SetStreamLastLive(stale2): %v", err)
+	}
+	s.lastBotStreamTouchUnix.Store(stale.Unix())
+	s.touchBotStreamActivityThrottled()
+	refreshed2 := s.BotEngine().Store().StreamLastLive()
+	if time.Since(refreshed2) > 10*time.Second {
+		t.Fatalf("expected periodic heartbeat to refresh StreamLastLive to recent time, got %v", refreshed2)
 	}
 }
 

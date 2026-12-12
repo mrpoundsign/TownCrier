@@ -2,8 +2,10 @@ package bot
 
 import (
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -326,4 +328,96 @@ func TestStoreQuotesCountersAndBatchUserVarIncrements(t *testing.T) {
 	u2v, ok := st.GetUserVar("twitch", "u2", "points")
 	require.True(t, ok)
 	require.Equal(t, "7", u2v.Value)
+}
+
+func TestStoreSessionVarsPersistAcrossReopen(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "bot_state.db")
+
+	st, err := OpenStore(dbPath)
+	require.NoError(t, err)
+
+	// Seeding defaults via SetGlobalVarIfAbsent must not set SessionLastActive.
+	require.NoError(t, st.SetGlobalVarIfAbsent("deaths", "int", "0", true))
+	require.True(t, st.SessionLastActive().IsZero())
+
+	// Explicit session mutations (string, int increment, list mutation, undeclared var) persist and touch SessionLastActive.
+	require.NoError(t, st.SetGlobalVar("declared_str", "string", "boss1", true))
+	_, err = st.IncrementGlobalVar("deaths", 3, true)
+	require.NoError(t, err)
+	_, err = st.MutateGlobalListVar("shouted_out", "list_add_unique", "Alice", true, true)
+	require.NoError(t, err)
+	require.NoError(t, st.SetGlobalVar("undeclared_flag", "bool", "true", true))
+	require.False(t, st.SessionLastActive().IsZero())
+
+	// Metadata persists across reopen.
+	liveAt := time.Date(2026, 12, 11, 20, 0, 0, 0, time.UTC)
+	startedAt := time.Date(2026, 12, 11, 19, 30, 0, 0, time.UTC)
+	require.NoError(t, st.SetSessionID(42))
+	require.NoError(t, st.SetSessionStartedAt(startedAt))
+	require.NoError(t, st.SetStreamLastLive(liveAt))
+	require.NoError(t, st.Close())
+
+	reopened, err := OpenStore(dbPath)
+	require.NoError(t, err)
+	defer func() { _ = reopened.Close() }()
+
+	require.Equal(t, int64(42), reopened.SessionID())
+	require.Equal(t, startedAt, reopened.SessionStartedAt())
+	require.Equal(t, liveAt, reopened.StreamLastLive())
+	require.False(t, reopened.SessionLastActive().IsZero())
+
+	vDeaths, ok := reopened.GetGlobalVar("deaths", true)
+	require.True(t, ok)
+	require.Equal(t, "3", vDeaths.Value)
+	vStr, ok := reopened.GetGlobalVar("declared_str", true)
+	require.True(t, ok)
+	require.Equal(t, "boss1", vStr.Value)
+	vList, ok := reopened.GetGlobalVar("shouted_out", true)
+	require.True(t, ok)
+	require.Equal(t, `["Alice"]`, vList.Value)
+	vUndec, ok := reopened.GetGlobalVar("undeclared_flag", true)
+	require.True(t, ok)
+	require.Equal(t, "true", vUndec.Value)
+
+	// ResetSessionState atomically clears session_vars, seeds defaults, and commits metadata.
+	newStarted := time.Date(2026, 12, 11, 21, 0, 0, 0, time.UTC)
+	newLive := time.Date(2026, 12, 11, 21, 5, 0, 0, time.UTC)
+	require.NoError(t, reopened.ResetSessionState([]VarEntry{
+		{Key: "deaths", Kind: "int", Value: "0"},
+		{Key: "shouted_out", Kind: "list", Value: "[]"},
+	}, &SessionMetaUpdate{
+		UpdateSessionID:         true,
+		SessionID:               99,
+		UpdateSessionStartedAt:  true,
+		SessionStartedAt:        newStarted,
+		UpdateSessionLastActive: true,
+		SessionLastActive:       time.Time{},
+		UpdateStreamLastLive:    true,
+		StreamLastLive:          newLive,
+	}))
+	require.Equal(t, int64(99), reopened.SessionID())
+	require.Equal(t, newStarted, reopened.SessionStartedAt())
+	require.Equal(t, newLive, reopened.StreamLastLive())
+	require.True(t, reopened.SessionLastActive().IsZero())
+	require.Len(t, reopened.ListGlobalVars(true), 2)
+	_, ok = reopened.GetGlobalVar("undeclared_flag", true)
+	require.False(t, ok)
+
+	// ClearEphemeralVars clears persisted session_vars across reopen.
+	reopened.ClearEphemeralVars()
+	require.Empty(t, reopened.ListGlobalVars(true))
+	require.NoError(t, reopened.Close())
+
+	// Closed store returns errors from ResetSessionState and ClearEphemeralVarsWithError without notifying.
+	var notified int
+	reopened.SetOnChange(func() { notified++ })
+	require.Error(t, reopened.ClearEphemeralVarsWithError())
+	require.Error(t, reopened.ResetSessionState([]VarEntry{{Key: "deaths", Kind: "int", Value: "0"}}, nil))
+	require.Equal(t, 0, notified)
+
+	reopened2, err := OpenStore(dbPath)
+	require.NoError(t, err)
+	defer func() { _ = reopened2.Close() }()
+	require.Empty(t, reopened2.ListGlobalVars(true))
 }
