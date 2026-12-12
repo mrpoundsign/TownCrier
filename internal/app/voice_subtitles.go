@@ -1504,7 +1504,7 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 	if tr.Latency > 0 {
 		eval.DecodeMs = tr.Latency.Milliseconds()
 	}
-	log.Printf("[STT] Heard (%s, %dms): %q — %s", tr.DetectedLang, eval.DecodeMs, eval.RawText, eval.Note)
+	log.Printf("[STT] Heard (%s, %dms, %d chars) — %s", tr.DetectedLang, eval.DecodeMs, utf8.RuneCountInString(eval.RawText), eval.Note)
 	s.recordAndNotifyVoiceTranscript(eval)
 
 	sttTS := eval.Timestamp.UTC()
@@ -1513,8 +1513,9 @@ func (s *Session) processUtteranceSamplesWithID(samples []float32, uttID string)
 	}
 	sttEventID := fmt.Sprintf("stt-%d-%d", sttTS.UnixNano(), s.sttSeq.Add(1))
 	sessionID := s.ActiveSessionID()
+	allowSTTPersist := s.IsStreamLive() || cfg.Logging.LogSTTWhenOffline
 	firedNames := collectFiredVoiceCommands(eval)
-	if !micMuted && s.pluginMgr != nil {
+	if !micMuted && allowSTTPersist && s.pluginMgr != nil {
 		if rawText := strings.TrimSpace(eval.RawText); rawText != "" && (eval.WakeState != "armed" || len(firedNames) > 0) {
 			s.pluginMgr.DispatchVoiceTranscript(&pluginv1.VoiceTranscriptEvent{
 				Id:              sttEventID,
@@ -1587,6 +1588,9 @@ func (s *Session) recordSTTEventLog(cfg *config.Config, eval bot.VoiceTranscript
 		return
 	}
 	if micMuted {
+		return
+	}
+	if !s.IsStreamLive() && !cfg.Logging.LogSTTWhenOffline {
 		return
 	}
 	elog := s.EventLogger()
@@ -1746,7 +1750,7 @@ func (s *Session) processVoiceSubtitleTextWithID(ctx context.Context, text strin
 			})
 		}
 	}
-	log.Printf("[VoiceSubtitles] Source (%s): %q -> %d target lines (err=%v)", detectedLang, trimmed, len(lines), trErr)
+	log.Printf("[VoiceSubtitles] Source (%s, %d chars) -> %d target lines (err=%v)", detectedLang, utf8.RuneCountInString(trimmed), len(lines), trErr)
 	if len(lines) == 0 {
 		return ws.SubtitleEvent{}, trErr
 	}

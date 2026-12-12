@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -479,8 +480,8 @@ func (e *WhisperCppEngine) Transcribe(samples []float32, sampleRate int, spokenL
 	cleaned, ok := CleanTranscript(rawText)
 	if !ok {
 		if rawText != "" {
-			log.Printf("[STT] Filtered WhisperCpp (%s / %s, %dms audio, %dms decode): raw=%q",
-				e.family, activeProv, audioDur.Milliseconds(), latency.Milliseconds(), rawText)
+			log.Printf("[STT] Filtered WhisperCpp (%s / %s, %dms audio, %dms decode, %d chars)",
+				e.family, activeProv, audioDur.Milliseconds(), latency.Milliseconds(), utf8.RuneCountInString(rawText))
 		}
 		return Transcript{
 			RawText:       rawText,
@@ -490,8 +491,8 @@ func (e *WhisperCppEngine) Transcribe(samples []float32, sampleRate int, spokenL
 	}
 
 	resolvedLang := ResolveSpokenLang(strings.TrimSpace(resp.Lang), cleaned, normSpoken)
-	log.Printf("[STT] WhisperCpp (%s / %s, %dms audio, %dms decode): raw_lang=%q resolved=%q text=%q",
-		e.family, activeProv, audioDur.Milliseconds(), latency.Milliseconds(), resp.Lang, resolvedLang, cleaned)
+	log.Printf("[STT] WhisperCpp (%s / %s, %dms audio, %dms decode): raw_lang=%q resolved=%q chars=%d",
+		e.family, activeProv, audioDur.Milliseconds(), latency.Milliseconds(), resp.Lang, resolvedLang, utf8.RuneCountInString(cleaned))
 
 	return Transcript{
 		Text:          cleaned,
