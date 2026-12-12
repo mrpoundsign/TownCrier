@@ -42,6 +42,7 @@ type Guard struct {
 	infoPath  string
 	listener  net.Listener
 	token     string
+	wakeupErr error
 
 	mu          sync.Mutex
 	onShow      func()
@@ -84,19 +85,34 @@ func Acquire(dir string, startMinimized bool) (*Guard, error) {
 		return &Guard{isPrimary: false}, nil
 	}
 
+	g := &Guard{
+		isPrimary: true,
+		lockFile:  f,
+	}
+	ln, token, wakeupErr := setupWakeup(infoPath)
+	if wakeupErr != nil {
+		g.wakeupErr = wakeupErr
+		return g, nil
+	}
+
+	g.infoPath = infoPath
+	g.listener = ln
+	g.token = token
+	g.wg.Add(1)
+	go g.serve()
+	return g, nil
+}
+
+func setupWakeup(infoPath string) (net.Listener, string, error) {
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
-		unlockFile(f)
-		_ = f.Close()
-		return nil, fmt.Errorf("generate instance token: %w", err)
+		return nil, "", fmt.Errorf("generate instance token: %w", err)
 	}
 	token := hex.EncodeToString(tokenBytes)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		unlockFile(f)
-		_ = f.Close()
-		return nil, fmt.Errorf("listen single-instance wakeup socket: %w", err)
+		return nil, "", fmt.Errorf("listen single-instance wakeup socket: %w", err)
 	}
 
 	info := endpointInfo{
@@ -106,26 +122,23 @@ func Acquire(dir string, startMinimized bool) (*Guard, error) {
 	}
 	if err := writeEndpointInfo(infoPath, info); err != nil {
 		_ = ln.Close()
-		unlockFile(f)
-		_ = f.Close()
-		return nil, err
+		return nil, "", err
 	}
-
-	g := &Guard{
-		isPrimary: true,
-		lockFile:  f,
-		infoPath:  infoPath,
-		listener:  ln,
-		token:     token,
-	}
-	g.wg.Add(1)
-	go g.serve()
-	return g, nil
+	return ln, token, nil
 }
 
 // IsPrimary reports whether this process acquired the single-instance lock.
 func (g *Guard) IsPrimary() bool {
 	return g != nil && g.isPrimary
+}
+
+// WakeupErr reports any non-fatal error encountered while setting up the loopback wakeup endpoint.
+// Even when non-nil, a primary Guard still holds the exclusive OS lock.
+func (g *Guard) WakeupErr() error {
+	if g == nil {
+		return nil
+	}
+	return g.wakeupErr
 }
 
 // SetOnShow registers the callback invoked when another launch asks to reveal the window.

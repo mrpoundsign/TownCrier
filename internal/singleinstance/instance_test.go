@@ -229,3 +229,37 @@ func TestStaleInfoFileOverwrittenByNewPrimary(t *testing.T) {
 		t.Fatal("expected secondary launch to use freshly written endpoint info")
 	}
 }
+
+func TestWakeupSetupFailureStillHoldsExclusiveLock(t *testing.T) {
+	dir := t.TempDir()
+	// Make instance.json a non-empty directory so atomic rename into place fails.
+	infoBlocker := filepath.Join(dir, infoFileName)
+	if err := os.MkdirAll(infoBlocker, 0o700); err != nil {
+		t.Fatalf("MkdirAll blocker error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(infoBlocker, "keep"), []byte("1"), 0o600); err != nil {
+		t.Fatalf("WriteFile blocker error = %v", err)
+	}
+
+	primary, err := Acquire(dir, false)
+	if err != nil {
+		t.Fatalf("expected Acquire to succeed with OS lock even when wakeup file fails, got %v", err)
+	}
+	t.Cleanup(func() {
+		_ = primary.Close()
+	})
+	if !primary.IsPrimary() {
+		t.Fatal("expected primary to hold lock despite wakeup setup failure")
+	}
+	if primary.WakeupErr() == nil {
+		t.Fatal("expected WakeupErr() to report endpoint write failure")
+	}
+
+	secondary, err := Acquire(dir, false)
+	if err != nil {
+		t.Fatalf("Acquire secondary error = %v", err)
+	}
+	if secondary.IsPrimary() {
+		t.Fatal("expected secondary not to become primary while primary holds OS lock")
+	}
+}

@@ -1213,26 +1213,35 @@ func (s *Session) SaveTrayConfig(keepInTray, startMinimized bool) error {
 	s.configUpdateMu.Lock()
 	defer s.configUpdateMu.Unlock()
 
-	s.mu.Lock()
+	s.mu.RLock()
 	if s.cfg == nil {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return nil
 	}
 	if s.cfg.Tray.EffectiveKeepInTrayOnClose() == keepInTray && s.cfg.Tray.StartMinimizedToTray == startMinimized {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return nil
 	}
 	cfgCopy := s.cfg.Clone()
+	cStore := s.configStore
+	s.mu.RUnlock()
+
 	cfgCopy.Tray.SetKeepInTrayOnClose(keepInTray)
 	cfgCopy.Tray.StartMinimizedToTray = startMinimized
-	s.cfg = cfgCopy
-	cStore := s.configStore
-	s.mu.Unlock()
 	if cStore != nil {
 		if err := cStore.Save(cfgCopy); err != nil {
 			return fmt.Errorf("save tray config: %w", err)
 		}
 	}
+
+	s.mu.Lock()
+	if s.cfg != nil {
+		updated := s.cfg.Clone()
+		updated.Tray.SetKeepInTrayOnClose(keepInTray)
+		updated.Tray.StartMinimizedToTray = startMinimized
+		s.cfg = updated
+	}
+	s.mu.Unlock()
 	return nil
 }
 

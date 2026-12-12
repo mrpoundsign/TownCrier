@@ -3,8 +3,10 @@ package main
 import (
 	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/mrpoundsign/TownCrier/internal/app"
 	pkglogging "github.com/mrpoundsign/TownCrier/pkg/logging"
 )
 
@@ -103,5 +105,23 @@ func TestResolveInstanceLockDir(t *testing.T) {
 	isoDir := filepath.Join(t.TempDir(), "profile-a")
 	if got := resolveInstanceLockDir(isoDir); got != isoDir {
 		t.Errorf("expected isolated lock dir %q, got %q", isoDir, got)
+	}
+}
+
+func TestLegacyInstanceMutexName(t *testing.T) {
+	if got := legacyInstanceMutexName(""); got != app.DefaultInstanceMutexName {
+		t.Errorf("expected default mutex name %q, got %q", app.DefaultInstanceMutexName, got)
+	}
+
+	dirA := filepath.Join(t.TempDir(), "profile-a")
+	dirB := filepath.Join(t.TempDir(), "profile-b")
+	lockA := legacyInstanceMutexName(dirA)
+	lockB := legacyInstanceMutexName(dirB)
+
+	if lockA == app.DefaultInstanceMutexName || !strings.HasPrefix(lockA, app.DefaultInstanceMutexName+"_") {
+		t.Errorf("unexpected legacy mutex name for isolated dir: %q", lockA)
+	}
+	if lockA == lockB {
+		t.Errorf("expected distinct legacy mutex names for distinct dirs, both got %q", lockA)
 	}
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
 	"strings"
@@ -83,6 +86,22 @@ func resolveInstanceLockDir(isolatedConfigDir string) string {
 	return filepath.Join(os.TempDir(), "TownCrier")
 }
 
+func legacyInstanceMutexName(configDir string) string {
+	clean := strings.TrimSpace(configDir)
+	if clean == "" {
+		return app.DefaultInstanceMutexName
+	}
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		abs = filepath.Clean(clean)
+	}
+	if runtime.GOOS == "windows" {
+		abs = strings.ToLower(abs)
+	}
+	sum := sha256.Sum256([]byte(abs))
+	return app.DefaultInstanceMutexName + "_" + hex.EncodeToString(sum[:8])
+}
+
 func main() {
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(50)
@@ -137,6 +156,22 @@ func run() error {
 		}()
 	}
 
+	releaseLegacyLock, legacyErr := app.AcquireInstanceLock(legacyInstanceMutexName(isolatedConfigDir))
+	if legacyErr != nil {
+		_ = instGuard.Close()
+		if errors.Is(legacyErr, app.ErrInstanceAlreadyRunning) {
+			if !cli.minimized && app.FocusExistingInstance() {
+				log.Println("TownCrier is already running; focused existing window and exiting duplicate instance.")
+			} else {
+				log.Println("TownCrier is already running; exiting duplicate instance.")
+			}
+			return nil
+		}
+		log.Printf("Error: could not acquire legacy single-instance lock: %v", legacyErr)
+		return fmt.Errorf("acquire legacy single-instance lock: %w", legacyErr)
+	}
+	defer releaseLegacyLock()
+
 	earlyLogPath := cli.logPath
 	if earlyLogPath == "" && isolatedConfigDir != "" {
 		earlyLogPath = filepath.Join(isolatedConfigDir, "logs", "towncrier.log")
@@ -146,6 +181,9 @@ func run() error {
 		log.Printf("Warning: failed to initialize persistent log file: %v", err)
 	} else {
 		log.Printf("=== TownCrier Started (Log: %s) ===", logPath)
+	}
+	if wakeupErr := instGuard.WakeupErr(); wakeupErr != nil {
+		log.Printf("Warning: single-instance wakeup listener unavailable (instance lock still active): %v", wakeupErr)
 	}
 	defer logging.Close()
 	defer logging.RecoverAndExit("main")
