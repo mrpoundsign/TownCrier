@@ -2,6 +2,7 @@ package bot
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -90,6 +91,7 @@ const (
 	metaKeySessionStartedAt  = "session_started_at"
 	metaKeySessionLastActive = "session_last_active_at"
 	metaKeyStreamLastLive    = "stream_last_live_at"
+	metaKeyStreamIdentity    = "stream_identity"
 )
 
 // SessionMetaUpdate specifies metadata fields to update atomically alongside ResetSessionState.
@@ -102,6 +104,8 @@ type SessionMetaUpdate struct {
 	SessionLastActive       time.Time
 	UpdateStreamLastLive    bool
 	StreamLastLive          time.Time
+	UpdateStreamIdentity    bool
+	StreamIdentity          string
 }
 
 // OpenStore opens (or creates) bot_state.db (or ":memory:" for in-memory/test operation).
@@ -217,11 +221,12 @@ func (s *Store) getMeta(key string) string {
 	return val
 }
 
-type sqlExecer interface {
+type sqlRunner interface {
 	Exec(query string, args ...any) (sql.Result, error)
+	QueryRow(query string, args ...any) *sql.Row
 }
 
-func setMetaExec(ex sqlExecer, key, val string) error {
+func setMetaExec(ex sqlRunner, key, val string) error {
 	if val == "" {
 		_, err := ex.Exec(`DELETE FROM bot_meta WHERE key = ?`, key)
 		return err
@@ -234,7 +239,7 @@ func setMetaExec(ex sqlExecer, key, val string) error {
 	return err
 }
 
-func setMetaTimeExec(ex sqlExecer, key string, t time.Time) error {
+func setMetaTimeExec(ex sqlRunner, key string, t time.Time) error {
 	if t.IsZero() {
 		return setMetaExec(ex, key, "")
 	}
@@ -248,14 +253,22 @@ func (s *Store) setMetaLocked(key, val string) error {
 	return setMetaExec(s.db, key, val)
 }
 
-func (s *Store) touchSessionLastActiveLocked(now time.Time) {
+func (s *Store) execWriteLocked(useTx bool, fn func(runner sqlRunner) error) error {
 	if s.db == nil {
-		return
+		return errors.New("bot store is closed")
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
+	if !useTx {
+		return fn(s.db)
 	}
-	_ = s.setMetaLocked(metaKeySessionLastActive, strconv.FormatInt(now.UTC().UnixMilli(), 10))
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SessionID returns the currently bound stream session ID for persisted session variables, or 0 if unbound.
@@ -330,6 +343,115 @@ func (s *Store) StreamLastLive() time.Time {
 // SetStreamLastLive records the timestamp of the latest live stream activity (or clears it when zero).
 func (s *Store) SetStreamLastLive(t time.Time) error {
 	return s.setMetaTime(metaKeyStreamLastLive, t)
+}
+
+// NormalizeStreamIdentity builds a canonical "platform:channel" identity string.
+func NormalizeStreamIdentity(platform, channel string) string {
+	p := strings.ToLower(strings.TrimSpace(platform))
+	if p == "" {
+		return ""
+	}
+	return p + ":" + strings.ToLower(strings.TrimSpace(channel))
+}
+
+func parseStreamIdentities(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var items []string
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal([]byte(trimmed), &items); err == nil {
+			return items
+		}
+	}
+	return []string{strings.ToLower(trimmed)}
+}
+
+// MergeStreamIdentities combines stored and new stream identity tokens into a canonical JSON set string.
+func MergeStreamIdentities(existing string, entries ...string) string {
+	seen := make(map[string]struct{})
+	var merged []string
+	add := func(tok string) {
+		clean := strings.ToLower(strings.TrimSpace(tok))
+		if clean == "" {
+			return
+		}
+		if _, ok := seen[clean]; !ok {
+			seen[clean] = struct{}{}
+			merged = append(merged, clean)
+		}
+	}
+	for _, e := range parseStreamIdentities(existing) {
+		add(e)
+	}
+	for _, raw := range entries {
+		for _, e := range parseStreamIdentities(raw) {
+			add(e)
+		}
+	}
+	if len(merged) == 0 {
+		return ""
+	}
+	slices.Sort(merged)
+	b, err := json.Marshal(merged)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// StreamIdentityMatches reports whether stored contains the given platform/channel identity.
+func StreamIdentityMatches(stored, platform, channel string) bool {
+	target := NormalizeStreamIdentity(platform, channel)
+	if target == "" {
+		return false
+	}
+	return slices.Contains(parseStreamIdentities(stored), target)
+}
+
+// StreamIdentityMatchesAny reports whether stored shares at least one identity token with candidate.
+func StreamIdentityMatchesAny(stored, candidate string) bool {
+	candList := parseStreamIdentities(candidate)
+	if len(candList) == 0 {
+		return false
+	}
+	storedList := parseStreamIdentities(stored)
+	for _, c := range candList {
+		if slices.Contains(storedList, c) {
+			return true
+		}
+	}
+	return false
+}
+
+// StreamIdentity returns the canonical stream identity set associated with the current session variables.
+func (s *Store) StreamIdentity() string {
+	return strings.TrimSpace(s.getMeta(metaKeyStreamIdentity))
+}
+
+// SetStreamIdentity replaces the stored stream identity set (or clears it when empty).
+func (s *Store) SetStreamIdentity(ident string) error {
+	merged := MergeStreamIdentities("", ident)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.setMetaLocked(metaKeyStreamIdentity, merged)
+}
+
+// AddStreamIdentity merges platform/channel into the stored stream identity set.
+func (s *Store) AddStreamIdentity(platform, channel string) error {
+	tok := NormalizeStreamIdentity(platform, channel)
+	if tok == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return errors.New("bot store is closed")
+	}
+	var existing string
+	_ = s.db.QueryRow(`SELECT value FROM bot_meta WHERE key = ?`, metaKeyStreamIdentity).Scan(&existing)
+	return s.setMetaLocked(metaKeyStreamIdentity, MergeStreamIdentities(existing, tok))
 }
 
 // SetOnChange registers a callback invoked (outside the store lock) whenever a variable changes.
@@ -453,19 +575,18 @@ func (s *Store) SetGlobalVar(key, kind, val string, ephemeral bool) error {
 	err := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.db == nil {
-			return errors.New("bot store is closed")
-		}
-		if err := s.db.QueryRow(selectQuery, clean).Scan(&prev.Kind, &prev.Value); err == nil {
-			hadOld = true
-		}
-		if _, err := s.db.Exec(upsertQuery, clean, k, val, now); err != nil {
-			return err
-		}
-		if ephemeral {
-			s.touchSessionLastActiveLocked(nowTime)
-		}
-		return nil
+		return s.execWriteLocked(ephemeral, func(runner sqlRunner) error {
+			if err := runner.QueryRow(selectQuery, clean).Scan(&prev.Kind, &prev.Value); err == nil {
+				hadOld = true
+			}
+			if _, err := runner.Exec(upsertQuery, clean, k, val, now); err != nil {
+				return err
+			}
+			if ephemeral {
+				return setMetaTimeExec(runner, metaKeySessionLastActive, nowTime)
+			}
+			return nil
+		})
 	}()
 	if err == nil {
 		s.notifyChange()
@@ -631,6 +752,11 @@ func (s *Store) ResetSessionState(defaults []VarEntry, meta *SessionMetaUpdate) 
 					return err
 				}
 			}
+			if meta.UpdateStreamIdentity {
+				if err := setMetaExec(tx, metaKeyStreamIdentity, MergeStreamIdentities("", meta.StreamIdentity)); err != nil {
+					return err
+				}
+			}
 		}
 
 		return tx.Commit()
@@ -665,27 +791,30 @@ func (s *Store) DeleteGlobalVar(key string, ephemeral bool) error {
 
 	var prev VarEntry
 	var hadOld bool
-	deleted, err := func() (bool, error) {
+	var deleted bool
+	err := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.db == nil {
-			return false, nil
+			return nil
 		}
-		if err := s.db.QueryRow(selectQuery, clean).Scan(&prev.Kind, &prev.Value); err == nil {
-			hadOld = true
-		}
-		res, err := s.db.Exec(deleteQuery, clean)
-		if err != nil {
-			return false, err
-		}
-		n, _ := res.RowsAffected()
-		if n > 0 {
-			if ephemeral {
-				s.touchSessionLastActiveLocked(nowTime)
+		return s.execWriteLocked(ephemeral, func(runner sqlRunner) error {
+			if err := runner.QueryRow(selectQuery, clean).Scan(&prev.Kind, &prev.Value); err == nil {
+				hadOld = true
 			}
-			return true, nil
-		}
-		return false, nil
+			res, err := runner.Exec(deleteQuery, clean)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			if n > 0 {
+				deleted = true
+				if ephemeral {
+					return setMetaTimeExec(runner, metaKeySessionLastActive, nowTime)
+				}
+			}
+			return nil
+		})
 	}()
 	if err == nil && deleted {
 		s.notifyChange()
@@ -720,37 +849,39 @@ func (s *Store) IncrementGlobalVar(key string, delta float64, ephemeral bool) (f
 	}
 
 	var change GlobalVarChange
-	val, err := func() (float64, error) {
+	var val float64
+	err := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.db == nil {
-			return 0, errors.New("bot store is closed")
-		}
-
-		var rawVal, rawKind string
-		err := s.db.QueryRow(selectQuery, clean).Scan(&rawVal, &rawKind)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return 0, err
-		}
-		hadOld := err == nil
-		v := parseNumOrZero(rawVal) + delta
-		kind, formatted := formatIncNumber(v, rawKind, delta)
-		if _, err := s.db.Exec(upsertQuery, clean, kind, formatted, now); err != nil {
-			return 0, err
-		}
-		if ephemeral {
-			s.touchSessionLastActiveLocked(nowTime)
-		}
-		change = GlobalVarChange{
-			Key:       clean,
-			OldKind:   rawKind,
-			OldValue:  rawVal,
-			HasOld:    hadOld,
-			NewKind:   kind,
-			NewValue:  formatted,
-			Ephemeral: ephemeral,
-		}
-		return v, nil
+		return s.execWriteLocked(ephemeral, func(runner sqlRunner) error {
+			var rawVal, rawKind string
+			err := runner.QueryRow(selectQuery, clean).Scan(&rawVal, &rawKind)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			hadOld := err == nil
+			v := parseNumOrZero(rawVal) + delta
+			kind, formatted := formatIncNumber(v, rawKind, delta)
+			if _, err := runner.Exec(upsertQuery, clean, kind, formatted, now); err != nil {
+				return err
+			}
+			if ephemeral {
+				if err := setMetaTimeExec(runner, metaKeySessionLastActive, nowTime); err != nil {
+					return err
+				}
+			}
+			val = v
+			change = GlobalVarChange{
+				Key:       clean,
+				OldKind:   rawKind,
+				OldValue:  rawVal,
+				HasOld:    hadOld,
+				NewKind:   kind,
+				NewValue:  formatted,
+				Ephemeral: ephemeral,
+			}
+			return nil
+		})
 	}()
 	if err == nil {
 		s.notifyChange()
@@ -821,37 +952,39 @@ func (s *Store) MutateGlobalListVar(key, op, item string, caseInsensitive, ephem
 	}
 
 	var change GlobalVarChange
-	next, err := func() ([]string, error) {
+	var next []string
+	err := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.db == nil {
-			return nil, errors.New("bot store is closed")
-		}
-
-		var rawVal, rawKind string
-		err := s.db.QueryRow(selectQuery, clean).Scan(&rawVal, &rawKind)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-		hadOld := err == nil
-		items := mutateListItems(config.ParseBotList(rawVal), op, item, caseInsensitive)
-		formatted := config.FormatBotList(items)
-		if _, err := s.db.Exec(upsertQuery, clean, formatted, now); err != nil {
-			return nil, err
-		}
-		if ephemeral {
-			s.touchSessionLastActiveLocked(nowTime)
-		}
-		change = GlobalVarChange{
-			Key:       clean,
-			OldKind:   rawKind,
-			OldValue:  rawVal,
-			HasOld:    hadOld,
-			NewKind:   "list",
-			NewValue:  formatted,
-			Ephemeral: ephemeral,
-		}
-		return items, nil
+		return s.execWriteLocked(ephemeral, func(runner sqlRunner) error {
+			var rawVal, rawKind string
+			err := runner.QueryRow(selectQuery, clean).Scan(&rawVal, &rawKind)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			hadOld := err == nil
+			items := mutateListItems(config.ParseBotList(rawVal), op, item, caseInsensitive)
+			formatted := config.FormatBotList(items)
+			if _, err := runner.Exec(upsertQuery, clean, formatted, now); err != nil {
+				return err
+			}
+			if ephemeral {
+				if err := setMetaTimeExec(runner, metaKeySessionLastActive, nowTime); err != nil {
+					return err
+				}
+			}
+			next = items
+			change = GlobalVarChange{
+				Key:       clean,
+				OldKind:   rawKind,
+				OldValue:  rawVal,
+				HasOld:    hadOld,
+				NewKind:   "list",
+				NewValue:  formatted,
+				Ephemeral: ephemeral,
+			}
+			return nil
+		})
 	}()
 	if err == nil {
 		s.notifyChange()

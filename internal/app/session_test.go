@@ -2698,41 +2698,113 @@ func TestSessionQuietLiveHeartbeatRefreshesStreamLastLive(t *testing.T) {
 	cfg.Bot.Enabled = true
 
 	s := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	s.startIdleMonitor()
 	defer func() { _ = s.Close() }()
 
-	// Offline: heartbeat is a no-op.
+	// Offline: idle monitor heartbeat ticks do not modify StreamLastLive.
 	stale := time.Now().UTC().Add(-75 * time.Minute).Truncate(time.Millisecond)
 	if err := s.BotEngine().Store().SetStreamLastLive(stale); err != nil {
 		t.Fatalf("SetStreamLastLive: %v", err)
 	}
-	s.touchBotStreamActivityThrottled()
+	time.Sleep(320 * time.Millisecond)
 	if got := s.BotEngine().Store().StreamLastLive(); !got.Equal(stale) {
-		t.Fatalf("expected offline heartbeat not to change StreamLastLive (%v), got %v", stale, got)
+		t.Fatalf("expected offline idle monitor not to change StreamLastLive (%v), got %v", stale, got)
 	}
 
-	// Go live, then simulate 70m quiet period (backdated StreamLastLive + expired throttle timestamp).
+	// Go live, then simulate 70m quiet period (backdated StreamLastLive + expired throttle timestamps).
 	s.UpdatePlatformStreamState("twitch", "mrpoundsign", true)
 	if err := s.BotEngine().Store().SetStreamLastLive(stale); err != nil {
 		t.Fatalf("SetStreamLastLive(stale): %v", err)
 	}
 	s.lastBotStreamTouchUnix.Store(stale.Unix())
+	s.lastBotStreamAttemptUnix.Store(stale.Unix())
 
-	// Repeated live poll on an already-live quiet stream refreshes StreamLastLive without incoming events.
-	s.UpdatePlatformStreamState("twitch", "mrpoundsign", true)
-	refreshed := s.BotEngine().Store().StreamLastLive()
-	if time.Since(refreshed) > 10*time.Second {
-		t.Fatalf("expected quiet live poll to refresh StreamLastLive to recent time, got %v", refreshed)
+	// Idle monitor tick refreshes StreamLastLive without chat or another live notification.
+	deadline := time.Now().Add(2 * time.Second)
+	var refreshed time.Time
+	for time.Now().Before(deadline) {
+		refreshed = s.BotEngine().Store().StreamLastLive()
+		if time.Since(refreshed) < 10*time.Second {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if time.Since(refreshed) >= 10*time.Second {
+		t.Fatalf("expected idle monitor heartbeat to refresh StreamLastLive to recent time, got %v", refreshed)
 	}
 
-	// Throttled periodic heartbeat also refreshes once >=60s has elapsed.
+	// Repeated live poll on an already-live quiet stream also refreshes StreamLastLive once throttle expires.
 	if err := s.BotEngine().Store().SetStreamLastLive(stale); err != nil {
 		t.Fatalf("SetStreamLastLive(stale2): %v", err)
 	}
 	s.lastBotStreamTouchUnix.Store(stale.Unix())
-	s.touchBotStreamActivityThrottled()
+	s.lastBotStreamAttemptUnix.Store(stale.Unix())
+	s.UpdatePlatformStreamState("twitch", "mrpoundsign", true)
 	refreshed2 := s.BotEngine().Store().StreamLastLive()
 	if time.Since(refreshed2) > 10*time.Second {
-		t.Fatalf("expected periodic heartbeat to refresh StreamLastLive to recent time, got %v", refreshed2)
+		t.Fatalf("expected quiet live poll to refresh StreamLastLive to recent time, got %v", refreshed2)
+	}
+}
+
+func TestSessionNoLoggerChannelSwitchResetsAndLiveAttachPreserves(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	fileStore, err := config.NewFileStore(loc)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.TTS.Enabled = false
+	cfg.Logging.Enabled = false
+	cfg.Logging.SessionResumeWindowMinutes = 60
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "deaths", Scope: "session", Kind: "int", DefaultValue: "0"},
+	}
+
+	s := NewSession(cfg, secrets.NewMemoryStore(), fileStore)
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// 1. Go live on channelA, mutate deaths=5, go offline, then go live on channelB -> resets deaths to 0.
+	s.UpdatePlatformStreamState("twitch", "channelA", true)
+	if _, err := s.BotEngine().Store().IncrementGlobalVar("deaths", 5, true); err != nil {
+		t.Fatalf("IncrementGlobalVar(channelA): %v", err)
+	}
+	s.UpdatePlatformStreamState("twitch", "channelA", false)
+	s.UpdatePlatformStreamState("twitch", "channelB", true)
+	if v, ok := s.BotEngine().Store().GetGlobalVar("deaths", true); !ok || v.Value != "0" {
+		t.Fatalf("expected channel switch channelA->channelB to reset deaths=0, got (%+v, %v)", v, ok)
+	}
+
+	// 2. While live on channelB with modified deaths=3, attaching an event logger binds without resetting deaths.
+	if _, err := s.BotEngine().Store().IncrementGlobalVar("deaths", 3, true); err != nil {
+		t.Fatalf("IncrementGlobalVar(channelB): %v", err)
+	}
+	if err := s.UpdateConfig(func(c *config.Config) {
+		c.Logging.Enabled = true
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	sqlStore, err := eventlog.NewSQLiteBackend(filepath.Join(tmpDir, "logs", "events.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{}, sqlStore)
+	s.SetEventLogger(logMgr)
+
+	if s.ActiveSessionID() <= 0 {
+		t.Fatalf("expected active event-log session ID after attaching logger to live stream, got %d", s.ActiveSessionID())
+	}
+	if gotSID := s.BotEngine().Store().SessionID(); gotSID != s.ActiveSessionID() {
+		t.Fatalf("expected bound bot session ID %d, got %d", s.ActiveSessionID(), gotSID)
+	}
+	if v, ok := s.BotEngine().Store().GetGlobalVar("deaths", true); !ok || v.Value != "3" {
+		t.Fatalf("expected deaths=3 preserved when attaching logger to already-live stream, got (%+v, %v)", v, ok)
 	}
 }
 

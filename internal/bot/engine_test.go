@@ -2828,14 +2828,15 @@ func TestEngineSessionVarLifecycleAndReconciliation(t *testing.T) {
 
 	eng.SyncConfig()
 
-	// 1. OnStreamSessionStarted binds sessionID + startedAt and resets session vars while leaving global vars untouched.
+	// 1. OnStreamSessionStarted binds sessionID + startedAt + streamIdentity and resets session vars while leaving global vars untouched.
 	require.NoError(t, st.SetGlobalVar("lifetime", "int", "105", false))
 	require.NoError(t, st.SetGlobalVar("deaths", "int", "7", true))
-	eng.OnStreamSessionStarted(10, startedA)
+	require.NoError(t, eng.OnStreamSessionStarted(10, startedA, "twitch:alice"))
 	require.Equal(t, int64(10), st.SessionID())
 	require.Equal(t, startedA, st.SessionStartedAt())
 	require.Equal(t, now, st.StreamLastLive())
 	require.True(t, st.SessionLastActive().IsZero())
+	require.True(t, StreamIdentityMatches(st.StreamIdentity(), "twitch", "alice"))
 	sv, ok := st.GetGlobalVar("deaths", true)
 	require.True(t, ok)
 	require.Equal(t, "0", sv.Value)
@@ -2847,7 +2848,7 @@ func TestEngineSessionVarLifecycleAndReconciliation(t *testing.T) {
 	require.NoError(t, st.SetGlobalVar("deaths", "int", "4", true))
 	require.NoError(t, st.SetGlobalVar("runtime_note", "string", "boss", true))
 	now = now.Add(10 * time.Minute)
-	eng.OnStreamSessionResumed(10, startedA)
+	require.NoError(t, eng.OnStreamSessionResumed(10, startedA, "twitch:alice"))
 	sv, _ = st.GetGlobalVar("deaths", true)
 	require.Equal(t, "4", sv.Value)
 	rn, ok := st.GetGlobalVar("runtime_note", true)
@@ -2855,7 +2856,7 @@ func TestEngineSessionVarLifecycleAndReconciliation(t *testing.T) {
 	require.Equal(t, "boss", rn.Value)
 
 	// Same numeric ID (10) from a different event-log DB (different startedAt) must reset.
-	eng.OnStreamSessionResumed(10, startedB)
+	require.NoError(t, eng.OnStreamSessionResumed(10, startedB, "twitch:alice"))
 	require.Equal(t, int64(10), st.SessionID())
 	require.Equal(t, startedB, st.SessionStartedAt())
 	sv, _ = st.GetGlobalVar("deaths", true)
@@ -2864,7 +2865,7 @@ func TestEngineSessionVarLifecycleAndReconciliation(t *testing.T) {
 	require.False(t, ok)
 
 	require.NoError(t, st.SetGlobalVar("deaths", "int", "8", true))
-	eng.OnStreamSessionResumed(11, startedB)
+	require.NoError(t, eng.OnStreamSessionResumed(11, startedB, "twitch:alice"))
 	require.Equal(t, int64(11), st.SessionID())
 	sv, _ = st.GetGlobalVar("deaths", true)
 	require.Equal(t, "0", sv.Value)
@@ -2878,7 +2879,13 @@ func TestEngineSessionVarLifecycleAndReconciliation(t *testing.T) {
 	_, ok = st.GetGlobalVar("runtime_note", true)
 	require.True(t, ok)
 
-	// Same session ID 11 but different startedAt resets.
+	// Quiet stream with matching binding & recent StreamLastLive heartbeat preserves even when latestLastActive is >60m ago.
+	require.NoError(t, st.SetStreamLastLive(now.Add(-2*time.Minute)))
+	eng.ReconcileSessionVars(true, 11, startedB, now.Add(-75*time.Minute), 60*time.Minute)
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "9", sv.Value)
+
+	// Same session ID 11 but different startedAt resets (unrelated heartbeat cannot keep it alive).
 	eng.ReconcileSessionVars(true, 11, startedA, now.Add(-5*time.Minute), 60*time.Minute)
 	require.Equal(t, startedA, st.SessionStartedAt())
 	sv, _ = st.GetGlobalVar("deaths", true)
@@ -2888,6 +2895,8 @@ func TestEngineSessionVarLifecycleAndReconciliation(t *testing.T) {
 
 	require.NoError(t, st.SetGlobalVar("deaths", "int", "6", true))
 	require.NoError(t, st.SetGlobalVar("runtime_note", "string", "stale", true))
+	// Clear StreamLastLive so the matching heartbeat doesn't keep session 11 alive across the 90m gap.
+	require.NoError(t, st.SetStreamLastLive(now.Add(-90*time.Minute)))
 	eng.ReconcileSessionVars(true, 11, startedA, now.Add(-90*time.Minute), 60*time.Minute)
 	require.Equal(t, int64(0), st.SessionID())
 	require.True(t, st.SessionStartedAt().IsZero())
@@ -2896,12 +2905,34 @@ func TestEngineSessionVarLifecycleAndReconciliation(t *testing.T) {
 	_, ok = st.GetGlobalVar("runtime_note", true)
 	require.False(t, ok)
 
+	// Unbound state from a logging-disabled run must not be adopted by an existing event-log session.
+	require.NoError(t, st.SetGlobalVar("deaths", "int", "12", true))
+	require.NoError(t, st.SetStreamLastLive(now.Add(-3*time.Minute)))
+	eng.ReconcileSessionVars(true, 15, startedB, now.Add(-5*time.Minute), 60*time.Minute)
+	require.Equal(t, int64(15), st.SessionID())
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "0", sv.Value)
+
 	// 4. ReconcileSessionVars without eventlog: preserves within window, resets after expiry.
 	require.NoError(t, st.SetGlobalVar("deaths", "int", "3", true))
 	require.NoError(t, st.SetStreamLastLive(now.Add(-20*time.Minute)))
 	eng.ReconcileSessionVars(false, 0, time.Time{}, time.Time{}, 60*time.Minute)
 	sv, _ = st.GetGlobalVar("deaths", true)
 	require.Equal(t, "3", sv.Value)
+
+	// No-logger resume with mismatched stream identity resets.
+	require.NoError(t, st.SetStreamIdentity("twitch:alice"))
+	require.NoError(t, eng.OnStreamSessionResumed(0, time.Time{}, "twitch:bob"))
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "0", sv.Value)
+
+	// BindStreamSession preserves modified vars when attaching logger to an already-live run.
+	require.NoError(t, st.SetSessionID(0))
+	require.NoError(t, st.SetGlobalVar("deaths", "int", "5", true))
+	require.NoError(t, eng.BindStreamSession(22, startedB, "twitch:bob"))
+	require.Equal(t, int64(22), st.SessionID())
+	sv, _ = st.GetGlobalVar("deaths", true)
+	require.Equal(t, "5", sv.Value)
 
 	require.NoError(t, st.SetStreamLastLive(now.Add(-90*time.Minute)))
 	require.NoError(t, st.SetSessionLastActive(now.Add(-90*time.Minute)))
@@ -2911,7 +2942,8 @@ func TestEngineSessionVarLifecycleAndReconciliation(t *testing.T) {
 	require.True(t, st.StreamLastLive().IsZero())
 	require.True(t, st.SessionLastActive().IsZero())
 
-	// 5. ResetSessionVarsWithError reports underlying store errors.
+	// 5. ResetSessionVarsWithError and TouchStreamActivity report underlying store errors.
 	require.NoError(t, st.Close())
 	require.Error(t, eng.ResetSessionVarsWithError())
+	require.Error(t, eng.TouchStreamActivity(now))
 }
