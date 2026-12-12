@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,20 +11,22 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"fyne.io/fyne/v2"
 	fyneapp "fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/driver/desktop"
 
 	"github.com/mrpoundsign/TownCrier/assets"
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
 	"github.com/mrpoundsign/TownCrier/internal/logging"
+	"github.com/mrpoundsign/TownCrier/internal/singleinstance"
 	"github.com/mrpoundsign/TownCrier/internal/ui"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -61,20 +61,27 @@ func parseConfigDirFlagEarly(args []string) string {
 	return strings.TrimSpace(os.Getenv("TOWNCRIER_CONFIG_DIR"))
 }
 
-func instanceMutexName(configDir string) string {
-	clean := strings.TrimSpace(configDir)
-	if clean == "" {
-		return app.DefaultInstanceMutexName
+func parseMinimizedFlagEarly(args []string) bool {
+	minimized := false
+	for _, arg := range args {
+		switch arg {
+		case "-minimized", "--minimized", "-minimized=true", "--minimized=true":
+			minimized = true
+		case "-minimized=false", "--minimized=false":
+			minimized = false
+		}
 	}
-	abs, err := filepath.Abs(clean)
-	if err != nil {
-		abs = filepath.Clean(clean)
+	return minimized
+}
+
+func resolveInstanceLockDir(isolatedConfigDir string) string {
+	if clean := strings.TrimSpace(isolatedConfigDir); clean != "" {
+		return clean
 	}
-	if runtime.GOOS == "windows" {
-		abs = strings.ToLower(abs)
+	if cfgPath, err := config.ConfigPath(); err == nil && strings.TrimSpace(cfgPath) != "" {
+		return filepath.Dir(cfgPath)
 	}
-	sum := sha256.Sum256([]byte(abs))
-	return app.DefaultInstanceMutexName + "_" + hex.EncodeToString(sum[:8])
+	return filepath.Join(os.TempDir(), "TownCrier")
 }
 
 func main() {
@@ -103,19 +110,24 @@ func run() error {
 		}
 	}
 
-	releaseInstance, lockErr := app.AcquireInstanceLock(instanceMutexName(isolatedConfigDir))
-	if lockErr != nil {
-		if errors.Is(lockErr, app.ErrInstanceAlreadyRunning) {
-			if app.FocusExistingInstance() {
-				log.Println("TownCrier is already running; focused existing window and exiting duplicate instance.")
-			} else {
-				log.Println("TownCrier is already running; exiting duplicate instance.")
-			}
-			return nil
-		}
+	earlyMinimized := parseMinimizedFlagEarly(os.Args[1:])
+	instGuard, lockErr := singleinstance.Acquire(resolveInstanceLockDir(isolatedConfigDir), earlyMinimized)
+	switch {
+	case lockErr != nil:
 		log.Printf("Warning: could not acquire single-instance lock: %v", lockErr)
-	} else {
-		defer releaseInstance()
+	case !instGuard.IsPrimary():
+		if earlyMinimized {
+			log.Println("TownCrier is already running; exiting duplicate minimized launch.")
+		} else {
+			log.Println("TownCrier is already running; signaled existing instance and exiting duplicate launch.")
+		}
+		return nil
+	default:
+		defer func() {
+			if closeErr := instGuard.Close(); closeErr != nil {
+				log.Printf("Warning: close single-instance guard: %v", closeErr)
+			}
+		}()
 	}
 
 	earlyLogPath := parseLogFlagEarly()
@@ -140,6 +152,7 @@ func run() error {
 	logCWDFlag := fs.Bool("log-cwd", false, "Also mirror logs to towncrier.log in the current working directory (for testing)")
 	configDirFlag := fs.String("config-dir", "", "Use an isolated configuration and data directory (in-memory secrets, separate instance lock)")
 	twitchChannelFlag := fs.String("twitch-channel", "", "Twitch channel name to configure")
+	minimizedFlag := fs.Bool("minimized", false, "Start TownCrier minimized to the system tray")
 	pprofFlag := fs.String("pprof", "", "Start pprof HTTP server on address (e.g. 127.0.0.1:6060)")
 	cpuProfileFlag := fs.String("cpuprofile", "", "Write CPU profile to file")
 	_ = fs.Parse(os.Args[1:])
@@ -180,13 +193,22 @@ func run() error {
 		}()
 	}
 
+	var preCfg *config.Config
+	preConfigPath := ""
+	if isolatedConfigDir != "" {
+		preConfigPath = filepath.Join(isolatedConfigDir, "config.json")
+	} else if defPath, pathErr := config.ConfigPath(); pathErr == nil {
+		preConfigPath = defPath
+	}
+	if preConfigPath != "" {
+		if loadedPreCfg, cfgErr := config.Load(preConfigPath); cfgErr == nil && loadedPreCfg != nil {
+			preCfg = loadedPreCfg
+		}
+	}
+
 	if os.Getenv("FYNE_DISABLE_DPI_DETECTION") == "" && os.Getenv("FYNE_SCALE") == "" {
 		initialScale := ui.UIScale100
-		preConfigPath := ""
-		if isolatedConfigDir != "" {
-			preConfigPath = filepath.Join(isolatedConfigDir, "config.json")
-		}
-		if preCfg, cfgErr := config.Load(preConfigPath); cfgErr == nil && preCfg != nil && preCfg.UIScale != "" {
+		if preCfg != nil && preCfg.UIScale != "" {
 			initialScale = preCfg.UIScale
 		}
 		ui.ApplyUIScale(nil, initialScale)
@@ -199,6 +221,59 @@ func run() error {
 	var activePlayer audio.Player
 	var activeEngine tts.Engine
 	var activeRemoteClient *remote.Client
+	var activeMainWin *ui.MainWindow
+	var revealRequested atomic.Bool
+	var launchWinClosed atomic.Bool
+
+	// 1. Create initial launch status window (shown immediately unless launching minimized to tray)
+	tracker, launchWin := ui.NewLaunchWindow(myApp)
+
+	revealActiveUI := func() {
+		revealRequested.Store(true)
+		if activeMainWin != nil {
+			activeMainWin.ShowAndFocus()
+			return
+		}
+		if !launchWinClosed.Load() {
+			launchWin.Show()
+			ui.BringWindowToForeground(launchWin)
+			launchWin.RequestFocus()
+		}
+	}
+
+	quitActiveUI := func() {
+		if activeMainWin != nil {
+			activeMainWin.RequestQuit()
+			return
+		}
+		launchWinClosed.Store(true)
+		launchWin.Close()
+		myApp.Quit()
+	}
+
+	desk, isDesktop := myApp.(desktop.App)
+	if isDesktop {
+		bootstrapQuit := fyne.NewMenuItem("Quit", func() {
+			fyne.Do(quitActiveUI)
+		})
+		bootstrapQuit.IsQuit = true
+		bootstrapMenu := fyne.NewMenu(
+			"TownCrier",
+			fyne.NewMenuItem("Show TownCrier", func() {
+				fyne.Do(revealActiveUI)
+			}),
+			fyne.NewMenuItemSeparator(),
+			bootstrapQuit,
+		)
+		desk.SetSystemTrayIcon(assets.AppIcon)
+		desk.SetSystemTrayMenu(bootstrapMenu)
+	}
+
+	if instGuard != nil {
+		instGuard.SetOnShow(func() {
+			fyne.Do(revealActiveUI)
+		})
+	}
 
 	// Register OS signal handler for graceful shutdown on SIGINT/SIGTERM (e.g. ^C)
 	sigChan := make(chan os.Signal, 2)
@@ -211,9 +286,7 @@ func run() error {
 			return
 		}
 		log.Printf("Received termination signal (%v), shutting down gracefully...", sig)
-		fyne.Do(func() {
-			myApp.Quit()
-		})
+		fyne.Do(quitActiveUI)
 
 		// If a second signal arrives before graceful shutdown completes, force immediate exit
 		sig2, ok := <-sigChan
@@ -223,15 +296,28 @@ func run() error {
 		}
 	}()
 
-	// 1. Pop up initial launch status window immediately
-	tracker, launchWin := ui.NewLaunchWindow(myApp)
 	launchWin.SetCloseIntercept(func() {
 		log.Println("Launch window closed by user, aborting startup...")
+		launchWinClosed.Store(true)
 		launchWin.Close()
 		myApp.Quit()
 	})
-	launchWin.Show()
-	ui.BringWindowToForeground(launchWin)
+	tracker.SetOnRequireAttention(func() {
+		if !launchWinClosed.Load() && activeMainWin == nil {
+			launchWin.Show()
+			ui.BringWindowToForeground(launchWin)
+			launchWin.RequestFocus()
+		}
+	})
+
+	wantMinimized := *minimizedFlag || (preCfg != nil && preCfg.Tray.StartMinimizedToTray)
+	launchHidden := wantMinimized && isDesktop && ui.IsSystemTrayAvailable()
+	if !launchHidden {
+		launchWin.Show()
+		ui.BringWindowToForeground(launchWin)
+	} else {
+		log.Println("Starting minimized to system tray...")
+	}
 
 	// 2. Perform initialization in background goroutine so window renders instantly
 	go func() {
@@ -321,6 +407,7 @@ func run() error {
 		// Step 3 & 4: Neural TTS engine (auto-download if missing, hard gate before opening MainWindow)
 		quitApp := func() {
 			fyne.Do(func() {
+				launchWinClosed.Store(true)
 				launchWin.Close()
 				myApp.Quit()
 			})
@@ -648,10 +735,19 @@ func run() error {
 				defer logging.RecoverAndExit("ui-init")
 				log.Println("Creating MainWindow and rendering tabs...")
 				mainWindow := ui.NewMainWindow(myApp, session)
+				activeMainWin = mainWindow
+				trayReady := mainWindow.SetupSystemTray(assets.AppIcon)
 				mainWindow.Window.SetMaster()
-				mainWindow.Window.Show()
-				mainWindow.ApplyPostShowWindowState()
-				log.Println("MainWindow rendered and shown. Closing launch window...")
+				shouldStartHidden := (*minimizedFlag || session.Config().Tray.StartMinimizedToTray) && trayReady && !revealRequested.Load()
+				if shouldStartHidden {
+					mainWindow.SetInitiallyHiddenInTray(true)
+					log.Println("MainWindow initialized minimized to system tray. Closing launch window...")
+				} else {
+					mainWindow.Window.Show()
+					mainWindow.ApplyPostShowWindowState()
+					log.Println("MainWindow rendered and shown. Closing launch window...")
+				}
+				launchWinClosed.Store(true)
 				launchWin.Close()
 				log.Println("Launch window closed.")
 				go func() {

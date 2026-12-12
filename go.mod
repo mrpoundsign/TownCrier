@@ -13,6 +13,7 @@ require (
 	fyne.io/fyne/v2 v2.8.3
 	github.com/gempir/go-twitch-irc/v4 v4.4.1
 	github.com/gen2brain/malgo v0.11.26
+	github.com/godbus/dbus/v5 v5.2.2
 	github.com/k2-fsa/sherpa-onnx-go v1.13.8
 	github.com/mrpoundsign/appinstaller v0.2.1
 	github.com/mrpoundsign/gotiktoklive v0.0.5-tc.3
@@ -52,7 +53,6 @@ require (
 	github.com/gobwas/httphead v0.1.0 // indirect
 	github.com/gobwas/pool v0.2.1 // indirect
 	github.com/gobwas/ws v1.1.0 // indirect
-	github.com/godbus/dbus/v5 v5.2.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/hack-pad/go-indexeddb v0.3.2 // indirect
 	github.com/hack-pad/safejs v0.1.0 // indirect

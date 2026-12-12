@@ -61,6 +61,7 @@ func NotifyAppLoopExited() {
 
 // MainWindow coordinates the primary Fyne desktop window, tabs, header bar, and global panic hotkeys.
 type MainWindow struct {
+	fyneApp fyne.App
 	Window  fyne.Window
 	Session *app.Session
 
@@ -110,7 +111,13 @@ type MainWindow struct {
 	statusMu         sync.RWMutex
 	platformStatuses map[string]platformStatusState
 	closeIntercept   func()
+	performQuit      func()
 	closeDone        chan struct{}
+	trayRegistered   bool
+	trayAvailable    func() bool
+	trayMenu         *fyne.Menu
+	trayPanicItem    *fyne.MenuItem
+	hiddenInTray     atomic.Bool
 
 	tooltipLayer       *fyne.Container
 	tooltipBubble      *fyne.Container
@@ -134,11 +141,12 @@ type MainWindow struct {
 	modeHotkeyMgr      *GlobalHotkeyManager
 	activeModeShortcut *desktop.CustomShortcut
 
-	windowGeomMu     sync.Mutex
-	lastNormalW      int
-	lastNormalH      int
-	windowSaveTimer  *time.Timer
-	initialMaximized bool
+	windowGeomMu           sync.Mutex
+	lastNormalW            int
+	lastNormalH            int
+	windowSaveTimer        *time.Timer
+	initialMaximized       bool
+	appliedInitialMaximize bool
 }
 
 // NewMainWindow creates and initializes the complete desktop application window.
@@ -154,6 +162,7 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 	appLoopExited.Store(false)
 
 	mw := &MainWindow{
+		fyneApp:          fyneApp,
 		Window:           w,
 		Session:          session,
 		platformStatuses: make(map[string]platformStatusState),
@@ -302,11 +311,13 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		})
 	}
 
-	mw.closeIntercept = func() {
+	mw.performQuit = func() {
 		if !closeRequested.CompareAndSwap(false, true) {
 			return
 		}
-		mw.persistWindowGeometry()
+		if !mw.hiddenInTray.Load() {
+			mw.persistWindowGeometry()
+		}
 		if mw.pluginStatusUnsub != nil {
 			mw.pluginStatusUnsub()
 			mw.pluginStatusUnsub = nil
@@ -378,6 +389,7 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 			}
 		}()
 	}
+	mw.closeIntercept = mw.handleCloseRequest
 	w.SetCloseIntercept(mw.closeIntercept)
 
 	w.SetOnClosed(func() {
@@ -1920,6 +1932,16 @@ func (mw *MainWindow) syncPanicUI(paused, panicked bool) {
 		}
 		mw.panicBtn.Refresh()
 	}
+	if mw.trayPanicItem != nil {
+		if panicked {
+			mw.trayPanicItem.Label = "Unmute Panic"
+		} else {
+			mw.trayPanicItem.Label = "Panic Mute"
+		}
+		if mw.trayMenu != nil {
+			mw.trayMenu.Refresh()
+		}
+	}
 	if mw.dashboardTab != nil {
 		mw.dashboardTab.SyncQueueState(paused, panicked)
 	}
@@ -2220,13 +2242,14 @@ func (mw *MainWindow) updatePlatformBadgeInternal(platform, status, detail strin
 	})
 }
 
-// ApplyPostShowWindowState restores OS-level maximized window state and brings the window to the foreground.
+// ApplyPostShowWindowState restores OS-level maximized window state on first show and brings the window to the foreground.
 func (mw *MainWindow) ApplyPostShowWindowState() {
 	if mw == nil || mw.Window == nil {
 		return
 	}
-	if mw.initialMaximized {
+	if mw.initialMaximized && !mw.appliedInitialMaximize {
 		maximizeWindowFunc(mw.Window)
+		mw.appliedInitialMaximize = true
 	}
 	bringWindowToForegroundFunc(mw.Window)
 }

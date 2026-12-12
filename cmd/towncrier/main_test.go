@@ -2,10 +2,8 @@ package main
 
 import (
 	"path/filepath"
-	"strings"
 	"testing"
 
-	"github.com/mrpoundsign/TownCrier/internal/app"
 	pkglogging "github.com/mrpoundsign/TownCrier/pkg/logging"
 )
 
@@ -46,26 +44,27 @@ func TestParseConfigDirFlagEarly(t *testing.T) {
 	}
 }
 
-func TestInstanceMutexName(t *testing.T) {
-	if got := instanceMutexName(""); got != app.DefaultInstanceMutexName {
-		t.Errorf("expected default mutex name %q, got %q", app.DefaultInstanceMutexName, got)
+func TestParseMinimizedFlagEarly(t *testing.T) {
+	if parseMinimizedFlagEarly([]string{"--twitch-channel", "foo"}) {
+		t.Error("expected false when -minimized is absent")
 	}
+	if !parseMinimizedFlagEarly([]string{"-minimized"}) {
+		t.Error("expected true for -minimized")
+	}
+	if !parseMinimizedFlagEarly([]string{"--minimized"}) {
+		t.Error("expected true for --minimized")
+	}
+	if !parseMinimizedFlagEarly([]string{"--minimized=true"}) {
+		t.Error("expected true for --minimized=true")
+	}
+	if parseMinimizedFlagEarly([]string{"--minimized", "--minimized=false"}) {
+		t.Error("expected false when --minimized=false overrides earlier flag")
+	}
+}
 
-	dirA := filepath.Join(t.TempDir(), "profile-a")
-	dirB := filepath.Join(t.TempDir(), "profile-b")
-	lockA := instanceMutexName(dirA)
-	lockB := instanceMutexName(dirB)
-
-	if lockA == app.DefaultInstanceMutexName {
-		t.Errorf("expected isolated mutex name to differ from default")
-	}
-	if !strings.HasPrefix(lockA, app.DefaultInstanceMutexName+"_") {
-		t.Errorf("expected prefix %q, got %q", app.DefaultInstanceMutexName+"_", lockA)
-	}
-	if lockA == lockB {
-		t.Errorf("expected distinct mutex names for distinct dirs, both got %q", lockA)
-	}
-	if instanceMutexName(dirA) != lockA {
-		t.Errorf("expected deterministic mutex name for %q", dirA)
+func TestResolveInstanceLockDir(t *testing.T) {
+	isoDir := filepath.Join(t.TempDir(), "profile-a")
+	if got := resolveInstanceLockDir(isoDir); got != isoDir {
+		t.Errorf("expected isolated lock dir %q, got %q", isoDir, got)
 	}
 }
