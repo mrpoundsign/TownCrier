@@ -19,7 +19,26 @@ const (
 
 	SecretStreamerBotServerPassword = "bot_sb_server_password"
 	SecretStreamerBotBridgePassword = "bot_sb_bridge_password"
+
+	TTSVoiceModeDefault        = "default"
+	TTSVoiceModeBot            = "bot"
+	TTSVoiceModeCustom         = "custom"
+	BotVoiceAudioOutputSentinel = "@bot"
 )
+
+// NormalizeTTSVoiceMode normalizes a speak_tts VoiceMode string ("bot", "default", "custom", or "" for legacy unset).
+func NormalizeTTSVoiceMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case TTSVoiceModeBot:
+		return TTSVoiceModeBot
+	case TTSVoiceModeDefault:
+		return TTSVoiceModeDefault
+	case TTSVoiceModeCustom:
+		return TTSVoiceModeCustom
+	default:
+		return ""
+	}
+}
 
 // BotAutomationConfig configures TownCrier's Streamer.bot-class automation engine:
 // triggers, commands, timed actions, Whisper voice commands, execution queues, variables, and OBS WebSocket v5.
@@ -160,7 +179,7 @@ type BotActionDef struct {
 
 // BotSubActionDef configures a single atomic step inside a BotActionDef.
 // Built-in kinds:
-//   - "speak_tts": text, voice_id, speed, priority, audio_output_id
+//   - "speak_tts": text, voice_mode ("bot"|"default"|"custom"), voice_id, speed, priority, audio_output_id
 //   - "play_sound": sound_preset, sound_path, sound_volume, audio_output_id
 //   - "send_chat": platform, channel, text, as_announcement
 //   - "moderate": platform, operation ("delete"|"timeout"|"ban"|"unban"), target, duration_seconds, reason
@@ -198,6 +217,7 @@ type BotSubActionDef struct {
 	Title             string   `json:"title,omitempty"`
 	Text              string   `json:"text,omitempty"`
 	CommentColor      string   `json:"comment_color,omitempty"`
+	VoiceMode         string   `json:"voice_mode,omitempty"`
 	VoiceID           string   `json:"voice_id,omitempty"`
 	Speed             float32  `json:"speed,omitempty"`
 	Priority          int      `json:"priority,omitempty"`

@@ -276,12 +276,33 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 	if err := sess.UpdateConfig(func(c *config.Config) {
 		c.VoiceDetection.ResponseVoiceID = "bm_lewis"
 		c.VoiceDetection.ResponseSpeed = 1.15
+		c.Audio.Outputs = []config.AudioOutputDef{
+			{ID: "hp", Name: "Headphones (Private)", DeviceID: "dev-hp", DeviceName: "GoXLR Phones", Volume: 0.8},
+		}
 	}); err != nil {
 		t.Fatalf("UpdateConfig failed: %v", err)
 	}
 	view.SyncFromConfig()
 	if view.vdResponseVoiceLabel.Text != FormatVoiceSpeedSummary("bm_lewis", 1.15) {
 		t.Fatalf("expected updated vdResponseVoiceLabel summary, got %q", view.vdResponseVoiceLabel.Text)
+	}
+	if view.vdResponseOutputSelect == nil {
+		t.Fatal("expected vdResponseOutputSelect to be constructed")
+	}
+	view.vdResponseOutputSelect.SetSelected("Headphones (Private)")
+	if got := sess.Config().VoiceDetection.ResponseOutputID; got != "hp" {
+		t.Fatalf("expected ResponseOutputID='hp', got %q", got)
+	}
+	if err := sess.UpdateConfig(func(c *config.Config) {
+		c.Audio.Outputs = append(c.Audio.Outputs, config.AudioOutputDef{
+			ID: "obs", Name: "OBS Stream Mix", DeviceID: "dev-obs", DeviceName: "Virtual Cable", Volume: 1.0,
+		})
+	}); err != nil {
+		t.Fatalf("UpdateConfig append output failed: %v", err)
+	}
+	view.refreshExtraOutputs()
+	if len(view.vdResponseOutputSelect.Options) != 3 || view.vdResponseOutputSelect.Selected != "Headphones (Private)" {
+		t.Fatalf("expected vdResponseOutputSelect to refresh options and preserve selection, got options=%v selected=%q", view.vdResponseOutputSelect.Options, view.vdResponseOutputSelect.Selected)
 	}
 	if minW := obj.MinSize().Width; minW > 550 {
 		t.Errorf("expected SettingsView MinSize().Width <= 550 DIPs with wake controls, got %v", minW)

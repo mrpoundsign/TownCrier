@@ -715,6 +715,7 @@ type VoiceDetectionConfig struct {
 	WakeSoundEnabled *bool   `json:"wake_sound_enabled,omitempty"`
 	ResponseVoiceID  string  `json:"response_voice_id,omitempty"`
 	ResponseSpeed    float32 `json:"response_speed,omitempty"`
+	ResponseOutputID string  `json:"response_output_id,omitempty"`
 }
 
 // EffectiveWakeSoundEnabled reports whether an ascending beep should play when the wake word activates (default true).
@@ -758,6 +759,7 @@ func NormalizeVoiceDetectionConfig(vd *VoiceDetectionConfig) {
 		vd.WakeWindowSec = vd.EffectiveWakeWindowSec()
 	}
 	vd.ResponseVoiceID = strings.TrimSpace(vd.ResponseVoiceID)
+	vd.ResponseOutputID = strings.TrimSpace(vd.ResponseOutputID)
 	switch {
 	case vd.ResponseSpeed < 0:
 		vd.ResponseSpeed = 0

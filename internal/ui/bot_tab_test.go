@@ -526,9 +526,27 @@ func TestBotTabViewVoiceTesterAndWakeWord(t *testing.T) {
 	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
 		c.VoiceDetection.ResponseVoiceID = "bm_lewis"
 		c.VoiceDetection.ResponseSpeed = 1.25
+		c.Audio.Outputs = []config.AudioOutputDef{
+			{ID: "hp", Name: "Headphones (Private)", DeviceID: "dev-hp", DeviceName: "GoXLR Phones", Volume: 0.8},
+		}
 	}))
 	view.Refresh()
 	require.Equal(t, FormatVoiceSpeedSummary("bm_lewis", 1.25), view.voiceResponseLbl.Text)
+
+	// 6. Bot / Response Output select persists ResponseOutputID and refreshes options when Audio.Outputs changes.
+	require.NotNil(t, view.voiceResponseOutSelect)
+	require.Equal(t, []string{"Default (Primary Output)", "Headphones (Private)"}, view.voiceResponseOutSelect.Options)
+	view.voiceResponseOutSelect.SetSelected("Headphones (Private)")
+	require.Equal(t, "hp", sess.Config().VoiceDetection.ResponseOutputID)
+
+	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
+		c.Audio.Outputs = append(c.Audio.Outputs, config.AudioOutputDef{
+			ID: "obs", Name: "OBS Stream Mix", DeviceID: "dev-obs", DeviceName: "Virtual Cable", Volume: 1.0,
+		})
+	}))
+	view.Refresh()
+	require.Equal(t, []string{"Default (Primary Output)", "Headphones (Private)", "OBS Stream Mix"}, view.voiceResponseOutSelect.Options)
+	require.Equal(t, "Headphones (Private)", view.voiceResponseOutSelect.Selected)
 }
 
 func TestOBSSubActionEditorLiveDiscoverySnapshotAndApply(t *testing.T) {
@@ -2495,10 +2513,10 @@ func findStackedSectionCards(root fyne.CanvasObject, upperTitle string) (upper *
 		}
 		switch x := obj.(type) {
 		case *fyne.Container:
-			if len(x.Objects) >= 2 {
-				if card, ok := x.Objects[0].(*SectionCard); ok && card.Title == upperTitle {
+			for i := 0; i+1 < len(x.Objects); i++ {
+				if card, ok := x.Objects[i].(*SectionCard); ok && card.Title == upperTitle {
 					upper = card
-					lowerWrap = x.Objects[1]
+					lowerWrap = x.Objects[i+1]
 					return true
 				}
 			}

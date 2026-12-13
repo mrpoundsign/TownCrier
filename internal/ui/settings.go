@@ -529,6 +529,9 @@ type SettingsView struct {
 	vdWakeSoundCheck        *widget.Check
 	vdWakeTestBtn           *widget.Button
 	vdResponseVoiceLabel    *widget.Label
+	vdResponseOutputSelect  *widget.Select
+	vdRespOutLabelToID      map[string]string
+	vdRespOutIDToLabel      map[string]string
 	vdLastHeardLabel        *widget.Label
 	speechWakeCard           *SectionCard
 	speechLangCard           *SectionCard
@@ -5567,6 +5570,7 @@ func (v *SettingsView) refreshExtraOutputs() {
 	if v.extraOutputsBox == nil {
 		return
 	}
+	defer v.syncVoiceResponseOutputSelect()
 	cfg := v.currentConfig()
 	outputs := cfg.Audio.Outputs
 	if len(outputs) == 0 {
