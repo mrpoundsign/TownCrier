@@ -6,12 +6,25 @@ import (
 	"fyne.io/systray"
 )
 
-var setSystemTrayOnTappedFunc = systray.SetOnTapped
+// MainWindowTitle is the application window title and system tray tooltip for TownCrier.
+const MainWindowTitle = "TownCrier"
+
+var (
+	setSystemTrayOnTappedFunc = systray.SetOnTapped
+	setSystemTrayTooltipFunc  = systray.SetTooltip
+)
 
 // SetSystemTrayOnTapped registers the desktop tray icon left-click callback.
 func SetSystemTrayOnTapped(fn func()) {
 	if setSystemTrayOnTappedFunc != nil {
 		setSystemTrayOnTappedFunc(fn)
+	}
+}
+
+// SetSystemTrayTooltip sets the hover tooltip text shown on the desktop system tray icon.
+func SetSystemTrayTooltip(tooltip string) {
+	if setSystemTrayTooltipFunc != nil {
+		setSystemTrayTooltipFunc(tooltip)
 	}
 }
 
@@ -111,6 +124,7 @@ func (mw *MainWindow) SetupSystemTray(icon fyne.Resource) bool {
 	}
 	desk.SetSystemTrayWindow(mw.Window)
 	desk.SetSystemTrayMenu(menu)
+	SetSystemTrayTooltip(MainWindowTitle)
 	SetSystemTrayOnTapped(func() {
 		fyne.Do(mw.ShowAndFocus)
 	})

@@ -154,7 +154,7 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 	// Apply Obsidian Slate theme
 	fyneApp.Settings().SetTheme(NewObsidianTheme())
 
-	w := fyneApp.NewWindow("TownCrier " + AppVersion + " — Streamer Neural TTS")
+	w := fyneApp.NewWindow(MainWindowTitle)
 
 	cfg := session.Config()
 	winW, winH := config.NormalizeWindowSize(cfg.WindowWidth, cfg.WindowHeight)

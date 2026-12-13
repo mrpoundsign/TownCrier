@@ -53,12 +53,13 @@ func (w *fakeInterceptWindow) RequestFocus() {
 
 type fakeDesktopApp struct {
 	fyne.App
-	windows    []*fakeInterceptWindow
-	trayIcon   fyne.Resource
-	trayWindow fyne.Window
-	trayMenu   *fyne.Menu
-	trayTapped func()
-	quitCount  atomic.Int32
+	windows     []*fakeInterceptWindow
+	trayIcon    fyne.Resource
+	trayWindow  fyne.Window
+	trayMenu    *fyne.Menu
+	trayTooltip string
+	trayTapped  func()
+	quitCount   atomic.Int32
 }
 
 func (a *fakeDesktopApp) NewWindow(title string) fyne.Window {
@@ -108,11 +109,16 @@ func newTestDesktopMainWindow(t *testing.T, cfg *config.Config) (*fakeDesktopApp
 	mw := NewMainWindow(deskApp, sess)
 	mw.trayAvailable = func() bool { return true }
 	prevSetOnTapped := setSystemTrayOnTappedFunc
+	prevSetTooltip := setSystemTrayTooltipFunc
 	setSystemTrayOnTappedFunc = func(fn func()) {
 		deskApp.trayTapped = fn
 	}
+	setSystemTrayTooltipFunc = func(tip string) {
+		deskApp.trayTooltip = tip
+	}
 	t.Cleanup(func() {
 		setSystemTrayOnTappedFunc = prevSetOnTapped
+		setSystemTrayTooltipFunc = prevSetTooltip
 		if mw.hotkeyMgr != nil {
 			mw.hotkeyMgr.Close()
 		}
@@ -182,6 +188,9 @@ func TestTrayPreferenceDefaultsAndPersistence(t *testing.T) {
 func TestSetupSystemTrayRegistersMenuAndRestoresCloseIntercept(t *testing.T) {
 	deskApp, win, _, mw := newTestDesktopMainWindow(t, nil)
 
+	if win.Title() != MainWindowTitle {
+		t.Fatalf("expected main window title %q, got %q", MainWindowTitle, win.Title())
+	}
 	if !mw.SetupSystemTray(assets.AppIcon) {
 		t.Fatal("expected SetupSystemTray to return true for desktop.App")
 	}
@@ -196,6 +205,9 @@ func TestSetupSystemTrayRegistersMenuAndRestoresCloseIntercept(t *testing.T) {
 	}
 	if deskApp.trayMenu == nil {
 		t.Fatal("expected SetSystemTrayMenu to be called")
+	}
+	if deskApp.trayTooltip != MainWindowTitle {
+		t.Fatalf("expected tray tooltip %q, got %q", MainWindowTitle, deskApp.trayTooltip)
 	}
 
 	showItem := findTrayMenuItem(deskApp.trayMenu, "Show TownCrier")
@@ -404,7 +416,7 @@ func TestUnavailableSystemTraySkipsRegistrationAndFallsBackToNormalClose(t *test
 	if mw.trayRegistered {
 		t.Fatal("expected trayRegistered to remain false when tray is unavailable")
 	}
-	if deskApp.trayMenu != nil || deskApp.trayWindow != nil || deskApp.trayTapped != nil {
+	if deskApp.trayMenu != nil || deskApp.trayWindow != nil || deskApp.trayTapped != nil || deskApp.trayTooltip != "" {
 		t.Fatal("expected SetupSystemTray not to install Fyne tray hooks when tray is unavailable")
 	}
 
