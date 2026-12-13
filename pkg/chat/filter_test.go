@@ -507,7 +507,7 @@ func TestSanitizeTwitchEmotePrefixStripping(t *testing.T) {
 		t.Errorf("no-dedupe+strip = %q, want %q", gotNoDedupe, want)
 	}
 
-	// 3. Cheermotes are NOT stripped
+	// 3. Cheermotes are NOT prefix-stripped, but ARE deduplicated per sentence
 	msgCheer := "mrpou100 mrpouEnhance"
 	spansCheer := []EmoteSpan{
 		{Start: 0, End: 8, ID: "cheermote:mrpou", Name: "mrpou100", Bits: 100},
@@ -522,6 +522,24 @@ func TestSanitizeTwitchEmotePrefixStripping(t *testing.T) {
 	})
 	if want := "mrpou100 Enhance"; gotCheer != want {
 		t.Errorf("cheermote preserved = %q, want %q", gotCheer, want)
+	}
+
+	msgCheerDup := "Cheer100 hi Cheer100 Cheer100"
+	spansCheerDup := []EmoteSpan{
+		{Start: 0, End: 8, ID: "cheermote:cheer", Name: "Cheer100", Bits: 100},
+		{Start: 12, End: 20, ID: "cheermote:cheer", Name: "Cheer100", Bits: 100},
+		{Start: 21, End: 29, ID: "cheermote:cheer", Name: "Cheer100", Bits: 100},
+	}
+	gotCheerDup := s.SanitizeWithOptions(msgCheerDup, SanitizeOptions{
+		Platform:           "twitch",
+		EmoteSpans:         spansCheerDup,
+		SpeakEmotes:        true,
+		DeduplicateEmotes:  true,
+		StripEmotePrefixes: true,
+		MaxDuplicateWords:  2,
+	})
+	if want := "Cheer100 hi"; gotCheerDup != want {
+		t.Errorf("cheermote deduped = %q, want %q", gotCheerDup, want)
 	}
 
 	// 4. Non-Twitch platform (Kick) emotes like catJAM, monkaS, pepeLaugh are NOT stripped

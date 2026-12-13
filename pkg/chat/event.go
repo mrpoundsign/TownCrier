@@ -39,7 +39,7 @@ type EmoteSpan struct {
 	End     int    `json:"end"`
 	ID      string `json:"id"`
 	Name    string `json:"name"`
-	OwnerID string `json:"owner_id,omitempty"`
+	OwnerID string `json:"-"`
 	URL     string `json:"url,omitempty"`
 	Bits    int    `json:"bits,omitempty"`
 	Color   string `json:"color,omitempty"`

@@ -767,6 +767,32 @@ func TestEffectiveStripEmotePrefixes(t *testing.T) {
 	if cfg.EffectiveStripEmotePrefixes("twitch") {
 		t.Fatal("expected EffectiveStripEmotePrefixes('twitch')=false when overridden to Off")
 	}
+
+	// Legacy config JSON with override_rules=true and absent strip_emote_prefixes inherits global (true)
+	legacyPath := filepath.Join(t.TempDir(), "legacy_override.json")
+	legacyJSON := `{
+		"platforms": {
+			"twitch": {
+				"overrides": {
+					"override_rules": true,
+					"speak_emotes": true
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	loaded, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if mode := NormalizeBoolOverrideMode(loaded.Platforms["twitch"].Overrides.StripEmotePrefixesMode); mode != OverrideModeGlobal {
+		t.Errorf("expected StripEmotePrefixesMode='global', got %q", mode)
+	}
+	if !loaded.EffectiveStripEmotePrefixes("twitch") {
+		t.Error("expected legacy override_rules=true without strip_emote_prefixes to inherit global=true")
+	}
 }
 
 func TestEffectiveAntiSpamRulesAndOverrides(t *testing.T) {
