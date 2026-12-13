@@ -226,6 +226,15 @@ func (p *activeCuePlayer) PanicStop() {
 	p.fakeOutputPlayer.PanicStop()
 }
 
+type bogusRateEngine struct {
+	fakeTTSEngine
+	rate int
+}
+
+func (e *bogusRateEngine) Synthesize(string, string, float32) ([]float32, int, error) {
+	return []float32{0.1, -0.1, 0.2}, e.rate, nil
+}
+
 func TestSessionSpatialAudioSweepRespectsPanicDuringSynthesis(t *testing.T) {
 	t.Parallel()
 	cfg := config.DefaultConfig()
@@ -246,9 +255,39 @@ func TestSessionSpatialAudioSweepRespectsPanicDuringSynthesis(t *testing.T) {
 	primary.mu.Unlock()
 	require.Equal(t, 0, calls)
 
-	// Verify waitPlayerSweepCue explicitly halts an active cue via PanicStop when Panic is triggered mid-cue.
+	// Clear panic and verify Panic -> ClearPanic mid-synthesis still revokes the stale sweep.
+	sess.ClearPanic()
+	sess.SetEngine(&panicTriggerEngine{
+		onSynth: func(string) {
+			sess.Panic()
+			sess.ClearPanic()
+		},
+	})
+	require.NoError(t, sess.TestSpatialAudioSweep(context.Background()))
+	primary.mu.Lock()
+	callsAfterClear := primary.playCalls
+	primary.mu.Unlock()
+	require.Equal(t, 0, callsAfterClear)
+
+	// Verify waitPlayerSweepCue exits when panicEpoch advances without issuing a delayed PanicStop
+	// (which could otherwise flush newer post-ClearPanic speech).
 	active := &activeCuePlayer{fakeOutputPlayer: newFakeOutputPlayer()}
 	active.playing.Store(true)
-	require.NoError(t, waitPlayerSweepCue(context.Background(), sess, active))
-	require.GreaterOrEqual(t, active.panicStopped.Load(), int32(1))
+	startEpoch := sess.panicEpoch()
+	sess.Panic()
+	sess.ClearPanic()
+	require.NoError(t, waitPlayerSweepCue(context.Background(), sess, active, startEpoch))
+	require.Equal(t, int32(0), active.panicStopped.Load())
+
+	// Verify absurd engine sample rates fall back cleanly to the 24 kHz built-in tone (8400 samples).
+	tonePlayer := newFakeOutputPlayer()
+	sess.SetPlayer(tonePlayer)
+	sess.SetEngine(&bogusRateEngine{rate: 10})
+	require.NoError(t, sess.TestSpatialAudioSweep(context.Background()))
+	tonePlayer.mu.Lock()
+	toneCalls := tonePlayer.playCalls
+	toneLen := tonePlayer.lastSamples
+	tonePlayer.mu.Unlock()
+	require.Equal(t, 4, toneCalls)
+	require.Equal(t, 8400, toneLen)
 }

@@ -321,12 +321,17 @@ func (s *Session) TestSpatialAudioSweep(ctx context.Context) error {
 		},
 	}
 
+	if s.IsPanicked() {
+		return nil
+	}
+	startEpoch := s.panicEpoch()
+
 	eng := s.Engine()
 	for i, cue := range cues {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if s.IsPanicked() {
+		if s.IsPanicked() || s.panicEpoch() != startEpoch {
 			return nil
 		}
 
@@ -334,32 +339,37 @@ func (s *Session) TestSpatialAudioSweep(ctx context.Context) error {
 		sr := 24000
 		if eng != nil {
 			if synthSamples, synthSR, err := eng.Synthesize(cue.text, voice, speed); err == nil && len(synthSamples) > 0 {
-				samples = synthSamples
-				if synthSR > 0 {
-					sr = synthSR
+				if prepSamples, prepSR, prepErr := audio.PrepareSpatialPCM(synthSamples, synthSR); prepErr == nil {
+					samples = prepSamples
+					sr = prepSR
 				}
 			}
 		}
 		if len(samples) == 0 {
 			samples = synthesizeSpatialTestTone(sr)
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if s.IsPanicked() || s.panicEpoch() != startEpoch {
+			return nil
+		}
 
-		played, err := s.playDirectIfNotPanicked(player, samples, sr, audio.PlayOptions{
+		if err := player.PlayWithOptions(samples, sr, audio.PlayOptions{
 			Gain: 1.0,
 			Spatial: &audio.SpatialOptions{
 				Position:     cue.pos,
 				RoomAmbience: ambience,
 				Gain:         1.0,
 			},
-		})
-		if err != nil {
+		}); err != nil {
 			return err
 		}
-		if !played {
+
+		if s.IsPanicked() || s.panicEpoch() != startEpoch {
 			return nil
 		}
-
-		if err := waitPlayerSweepCue(ctx, s, player); err != nil {
+		if err := waitPlayerSweepCue(ctx, s, player, startEpoch); err != nil {
 			return err
 		}
 		if i < len(cues)-1 {
@@ -375,12 +385,11 @@ func (s *Session) TestSpatialAudioSweep(ctx context.Context) error {
 	return nil
 }
 
-func waitPlayerSweepCue(ctx context.Context, s *Session, player audio.Player) error {
+func waitPlayerSweepCue(ctx context.Context, s *Session, player audio.Player, startEpoch uint64) error {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for player.IsPlaying() {
-		if s.IsPanicked() {
-			player.PanicStop()
+		if s.IsPanicked() || s.panicEpoch() != startEpoch {
 			return nil
 		}
 		select {

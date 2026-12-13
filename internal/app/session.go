@@ -50,10 +50,10 @@ var (
 
 // Session coordinates application state, configuration, secrets, and subsystems.
 type Session struct {
-	mu      sync.RWMutex
-	running bool
-	closed  atomic.Bool
-	panicMu sync.Mutex
+	mu       sync.RWMutex
+	running  bool
+	closed   atomic.Bool
+	panicGen atomic.Uint64
 
 	cfg     *config.Config
 	secrets secrets.Store
@@ -2244,14 +2244,15 @@ func (s *Session) DetectLiveStatus(ctx context.Context) {
 
 // Panic immediately halts audio playback (<50ms), purges the speech queue, clears voice subtitles, and latches Panic Mode (D28).
 func (s *Session) Panic() {
+	s.panicGen.Add(1)
 	if s.router != nil {
 		s.router.ResetSpeaker()
 	}
-	s.panicMu.Lock()
 	if s.queue != nil {
 		s.queue.Panic()
+	} else if p := s.Player(); p != nil {
+		p.PanicStop()
 	}
-	s.panicMu.Unlock()
 	s.panicExtraAudioOutputs()
 	s.ClearVoiceSubtitles()
 }
@@ -2261,11 +2262,11 @@ func (s *Session) ClearPanic() {
 	if s.router != nil {
 		s.router.ResetSpeaker()
 	}
-	s.panicMu.Lock()
 	if s.queue != nil {
 		s.queue.ClearPanic()
+	} else if p := s.Player(); p != nil {
+		p.ResetPanic()
 	}
-	s.panicMu.Unlock()
 	s.resetPanicExtraAudioOutputs()
 }
 
@@ -2274,17 +2275,12 @@ func (s *Session) TogglePanic() bool {
 	if s.router != nil {
 		s.router.ResetSpeaker()
 	}
-	s.panicMu.Lock()
-	var panicked bool
-	hasQueue := s.queue != nil
-	if hasQueue {
-		panicked = s.queue.TogglePanic()
-	}
-	s.panicMu.Unlock()
-	if !hasQueue {
+	if s.queue == nil {
 		return false
 	}
+	panicked := s.queue.TogglePanic()
 	if panicked {
+		s.panicGen.Add(1)
 		s.panicExtraAudioOutputs()
 		s.ClearVoiceSubtitles()
 		if s.botEngine != nil {
@@ -2296,18 +2292,12 @@ func (s *Session) TogglePanic() bool {
 	return panicked
 }
 
-// playDirectIfNotPanicked atomically checks panic state and starts playback on player so a
-// concurrent Panic() cannot be cleared by DevicePlayer before cue playback begins.
-func (s *Session) playDirectIfNotPanicked(player audio.Player, samples []float32, sampleRate int, opts audio.PlayOptions) (bool, error) {
-	s.panicMu.Lock()
-	defer s.panicMu.Unlock()
-	if s.IsPanicked() {
-		return false, nil
+func (s *Session) panicEpoch() uint64 {
+	epoch := s.panicGen.Load()
+	if s.queue != nil {
+		epoch += s.queue.PanicEpoch()
 	}
-	if err := player.PlayWithOptions(samples, sampleRate, opts); err != nil {
-		return false, err
-	}
-	return true, nil
+	return epoch
 }
 
 // IsPanicked returns true if Emergency Panic Mute mode is currently latched active.

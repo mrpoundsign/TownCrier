@@ -325,16 +325,23 @@ func TestPlayerSpatialOptionsAndPlayStereo(t *testing.T) {
 		t.Fatalf("expected -55° spatial playback L > R, got L=%f R=%f", lRMS, rRMS)
 	}
 
-	// 2. PanicStop clears spatialized buffer immediately.
+	// 2. PanicStop clears spatialized buffer immediately and blocks new writes until ResetPanic.
 	p.PanicStop()
 	if p.IsPlaying() {
 		t.Fatal("expected IsPlaying() false after PanicStop")
 	}
-
-	// 3. PlayStereo resamples 48kHz stereo down to 24kHz and renders cleanly in callback.
 	stereo48 := SpatializeMonoToStereo(testSpeechSignal(48000, 480), 48000, SpatialOptions{
 		Position: SpatialPosition{AzimuthDeg: 55, ElevationDeg: 5, DistanceM: 1.4},
 	})
+	if err := p.PlayStereo(stereo48, 48000); err != nil {
+		t.Fatalf("PlayStereo while panicked returned unexpected error: %v", err)
+	}
+	if p.IsPlaying() {
+		t.Fatal("expected IsPlaying() false while panicked even after PlayStereo")
+	}
+	p.ResetPanic()
+
+	// 3. PlayStereo resamples 48kHz stereo down to 24kHz and renders cleanly in callback.
 	if err := p.PlayStereo(stereo48, 48000); err != nil {
 		t.Fatalf("PlayStereo failed: %v", err)
 	}

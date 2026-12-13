@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
@@ -59,6 +60,7 @@ type Queue struct {
 	micPaused  bool
 	micGateSeq uint64
 	panicked   bool
+	panicEpoch atomic.Uint64
 	closed     bool
 
 	onItemStarted         func(item *Item)
@@ -410,6 +412,7 @@ func (q *Queue) FlushPendingForActivity() int {
 func (q *Queue) Panic() {
 	q.mu.Lock()
 	q.panicked = true
+	q.panicEpoch.Add(1)
 	q.paused = true
 
 	flushed := make([]*Item, 0, len(q.eventsQueue)+len(q.chatQueue))
@@ -452,6 +455,14 @@ func (q *Queue) TogglePanic() bool {
 	}
 	q.Panic()
 	return true
+}
+
+// PanicEpoch returns a monotonic counter incremented on each Panic transition.
+func (q *Queue) PanicEpoch() uint64 {
+	if q == nil {
+		return 0
+	}
+	return q.panicEpoch.Load()
 }
 
 // CancelMessage implements Moderation Sync (D29): drops matching message from queue
@@ -692,10 +703,18 @@ func (q *Queue) abortWithReasonLocked(outcome, detail string) {
 		q.currentAbortDetail = detail
 	}
 	if q.player != nil {
-		q.player.Stop()
+		if q.panicked {
+			q.player.PanicStop()
+		} else {
+			q.player.Stop()
+		}
 	}
 	if q.activePlayer != nil && q.activePlayer != q.player {
-		q.activePlayer.Stop()
+		if q.panicked {
+			q.activePlayer.PanicStop()
+		} else {
+			q.activePlayer.Stop()
+		}
 	}
 	q.cond.Broadcast()
 	select {
@@ -955,16 +974,36 @@ func (q *Queue) processItem(item *Item, depth int) {
 		}
 	}
 
-	playIfActive := func(markBoundary bool, fn func() error) error {
+	submitPlayback := func(markBoundary bool, fn func() error) error {
 		q.mu.Lock()
-		defer q.mu.Unlock()
 		if q.currentAborted || q.closed || q.panicked {
+			q.mu.Unlock()
 			return errPlaybackAborted
 		}
+		startEpoch := q.panicEpoch.Load()
+		q.mu.Unlock()
+
+		// Run player preparation/submission without holding q.mu so Panic()/Skip() stay non-blocking (<50ms).
 		if markBoundary {
 			player.MarkSentenceBoundary()
 		}
-		return fn()
+		if err := fn(); err != nil {
+			return err
+		}
+
+		q.mu.Lock()
+		abortedNow := q.currentAborted || q.closed || q.panicked || q.panicEpoch.Load() != startEpoch
+		panickedNow := q.panicked
+		q.mu.Unlock()
+		if abortedNow {
+			if panickedNow {
+				player.PanicStop()
+			} else {
+				player.Stop()
+			}
+			return errPlaybackAborted
+		}
+		return nil
 	}
 
 	if streamEng, ok := engine.(tts.StreamingEngine); ok {
@@ -989,25 +1028,39 @@ func (q *Queue) processItem(item *Item, depth int) {
 				return errPlaybackAborted
 			}
 			if spatialOpts != nil {
+				prepSamples, sr, prepErr := audio.PrepareSpatialPCM(samples, sampleRate)
+				if prepErr != nil {
+					return prepErr
+				}
 				if sp, ok := player.(audio.StereoPlayer); ok {
-					sr := audio.NormalizeSpatialSampleRate(sampleRate)
-					if spatialProc == nil || spatialProcSR != sr {
+					if spatialProc != nil && spatialProcSR != sr {
+						if prevTail := spatialProc.Flush(); len(prevTail) > 0 {
+							prevSR := spatialProcSR
+							if err := submitPlayback(false, func() error {
+								return sp.PlayStereo(prevTail, prevSR)
+							}); err != nil {
+								return err
+							}
+						}
+						spatialProc = nil
+					}
+					if spatialProc == nil {
 						spatialProc = audio.NewSpatialProcessor(sr, *spatialOpts)
 						spatialProcSR = sr
 					}
-					stereo := spatialProc.Process(samples)
-					return playIfActive(true, func() error {
+					stereo := spatialProc.Process(prepSamples)
+					return submitPlayback(true, func() error {
 						return sp.PlayStereo(stereo, sr)
 					})
 				}
-				return playIfActive(true, func() error {
-					return player.PlayWithOptions(samples, sampleRate, audio.PlayOptions{
+				return submitPlayback(true, func() error {
+					return player.PlayWithOptions(prepSamples, sr, audio.PlayOptions{
 						Gain:    1.0,
 						Spatial: spatialOpts,
 					})
 				})
 			}
-			return playIfActive(true, func() error {
+			return submitPlayback(true, func() error {
 				return player.Play(samples, sampleRate)
 			})
 		}
@@ -1108,7 +1161,7 @@ func (q *Queue) processItem(item *Item, depth int) {
 		if !aborted && spatialProc != nil && player != nil {
 			if sp, ok := player.(audio.StereoPlayer); ok {
 				if tail := spatialProc.Flush(); len(tail) > 0 {
-					if playErr := playIfActive(false, func() error {
+					if playErr := submitPlayback(false, func() error {
 						return sp.PlayStereo(tail, spatialProcSR)
 					}); playErr != nil {
 						if errors.Is(playErr, errPlaybackAborted) {
@@ -1160,14 +1213,20 @@ func (q *Queue) processItem(item *Item, depth int) {
 		log.Printf("[Queue] Playing audio (%d samples at %d Hz)...", len(samples), sampleRate)
 		var playErr error
 		if spatialOpts != nil {
-			playErr = playIfActive(true, func() error {
-				return player.PlayWithOptions(samples, sampleRate, audio.PlayOptions{
+			prepSamples, sr, prepErr := audio.PrepareSpatialPCM(samples, sampleRate)
+			if prepErr != nil {
+				log.Printf("[Queue] Invalid spatial PCM sample rate: %v", prepErr)
+				synthOrPlayErr = fmt.Sprintf("audio play error: %v", prepErr)
+				return
+			}
+			playErr = submitPlayback(true, func() error {
+				return player.PlayWithOptions(prepSamples, sr, audio.PlayOptions{
 					Gain:    1.0,
 					Spatial: spatialOpts,
 				})
 			})
 		} else {
-			playErr = playIfActive(true, func() error {
+			playErr = submitPlayback(true, func() error {
 				return player.Play(samples, sampleRate)
 			})
 		}

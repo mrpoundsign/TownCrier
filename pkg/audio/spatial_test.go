@@ -316,4 +316,23 @@ func TestSpatialSampleRateBounds(t *testing.T) {
 	if got := NormalizeSpatialSampleRate(48000); got != 48000 {
 		t.Fatalf("NormalizeSpatialSampleRate(48000) = %d, want 48000", got)
 	}
+
+	// PrepareSpatialPCM defaults <=0 to 24kHz, preserves 8k..96kHz, downsamples 96k..384kHz,
+	// and rejects absurd rates without distorting pitch or expanding memory.
+	raw := testSpeechSignal(48000, 1920)
+	if out, sr, err := PrepareSpatialPCM(raw, 0); err != nil || sr != hrtf.SampleRate() || len(out) != len(raw) {
+		t.Fatalf("PrepareSpatialPCM(0) = (%d samples, %d Hz, %v), want unchanged length at %d Hz", len(out), sr, err, hrtf.SampleRate())
+	}
+	if out, sr, err := PrepareSpatialPCM(raw, 48000); err != nil || sr != 48000 || len(out) != len(raw) {
+		t.Fatalf("PrepareSpatialPCM(48000) = (%d samples, %d Hz, %v), want unchanged 48000 Hz", len(out), sr, err)
+	}
+	hi := testSpeechSignal(192000, 19200)
+	if out, sr, err := PrepareSpatialPCM(hi, 192000); err != nil || sr != hrtf.SampleRate() || len(out) != 2400 {
+		t.Fatalf("PrepareSpatialPCM(192000) = (%d samples, %d Hz, %v), want 2400 samples at %d Hz", len(out), sr, err, hrtf.SampleRate())
+	}
+	for _, bogus := range []int{10, 100_000_000} {
+		if _, _, err := PrepareSpatialPCM(raw, bogus); err == nil {
+			t.Fatalf("PrepareSpatialPCM(%d) expected error, got nil", bogus)
+		}
+	}
 }

@@ -75,6 +75,7 @@ type DevicePlayer struct {
 	pendingBoundary    bool
 	paused             atomic.Bool
 	aborted            atomic.Bool
+	panicked           atomic.Bool
 	closed             bool
 	closedAtomic       atomic.Bool
 	volumeBits         atomic.Uint32
@@ -420,6 +421,9 @@ func (p *DevicePlayer) enqueueStereo(stereo []float32) error {
 	if p.closed {
 		return ErrDeviceClosed
 	}
+	if p.panicked.Load() {
+		return nil
+	}
 
 	p.aborted.Store(false)
 	p.recoveryAttempts.Store(0)
@@ -447,6 +451,9 @@ func (p *DevicePlayer) Play(samples []float32, sampleRate int) error {
 // PlayWithOptions queues mono PCM float32 samples into the player with per-utterance gain, stereo panning,
 // or optional binaural 3D spatialization, automatically resampling if sampleRate differs from device sampleRate.
 func (p *DevicePlayer) PlayWithOptions(samples []float32, sampleRate int, opts PlayOptions) error {
+	if p.panicked.Load() {
+		return nil
+	}
 	p.recoverStoppedDeviceIfNeeded()
 
 	targetRate := sampleRate
@@ -474,7 +481,7 @@ func (p *DevicePlayer) PlayWithOptions(samples []float32, sampleRate int, opts P
 // PlayStereo queues pre-spatialized interleaved 2-channel stereo [L, R, ...] PCM samples into the player,
 // automatically resampling if sampleRate differs from device sampleRate.
 func (p *DevicePlayer) PlayStereo(interleavedStereo []float32, sampleRate int) error {
-	if len(interleavedStereo) < 2 {
+	if p.panicked.Load() || len(interleavedStereo) < 2 {
 		return nil
 	}
 	p.recoverStoppedDeviceIfNeeded()
@@ -741,13 +748,15 @@ func (p *DevicePlayer) SwitchDevice(targetDeviceIDHex string) error {
 	return p.initDevice(targetDeviceIDHex, false)
 }
 
-// PanicStop executes an Emergency Panic Mute (<50ms): flushes audio queue and zeroes outputs immediately.
+// PanicStop executes an Emergency Panic Mute (<50ms): latches panic, flushes audio queue, and zeroes outputs immediately.
 func (p *DevicePlayer) PanicStop() {
+	p.panicked.Store(true)
 	p.Stop()
 }
 
-// ResetPanic clears the emergency abort and pause flags so audio can play again.
+// ResetPanic clears the emergency panic, abort, and pause flags so audio can play again.
 func (p *DevicePlayer) ResetPanic() {
+	p.panicked.Store(false)
 	p.aborted.Store(false)
 	p.paused.Store(false)
 }

@@ -1,6 +1,7 @@
 package audio
 
 import (
+	"fmt"
 	"math"
 
 	"github.com/mrpoundsign/TownCrier/pkg/audio/hrtf"
@@ -17,6 +18,8 @@ const (
 	MinSpatialSampleRate = 8000
 	// MaxSpatialSampleRate is the maximum accepted sample rate for spatial processing.
 	MaxSpatialSampleRate = 96000
+	// MaxResampleSpatialSampleRate is the upper bound above which spatial PCM is rejected rather than resampled.
+	MaxResampleSpatialSampleRate = 384000
 )
 
 // NormalizeSpatialSampleRate bounds spatial sample rates to prevent excessive buffer allocation,
@@ -26,6 +29,24 @@ func NormalizeSpatialSampleRate(sampleRate int) int {
 		return hrtf.SampleRate()
 	}
 	return sampleRate
+}
+
+// PrepareSpatialPCM normalizes mono PCM sample rates for spatial processing without distorting
+// playback pitch: unspecified rates (<= 0) default to the embedded 24 kHz HRIR rate, rates in
+// [MinSpatialSampleRate, MaxSpatialSampleRate] pass through untouched, valid high-res rates up to
+// MaxResampleSpatialSampleRate are downsampled to 24 kHz, and absurd rates return an error.
+func PrepareSpatialPCM(samples []float32, sampleRate int) ([]float32, int, error) {
+	if sampleRate <= 0 {
+		return samples, hrtf.SampleRate(), nil
+	}
+	if sampleRate >= MinSpatialSampleRate && sampleRate <= MaxSpatialSampleRate {
+		return samples, sampleRate, nil
+	}
+	if sampleRate > MaxSpatialSampleRate && sampleRate <= MaxResampleSpatialSampleRate {
+		target := hrtf.SampleRate()
+		return ResamplePCM(samples, sampleRate, target), target, nil
+	}
+	return nil, 0, fmt.Errorf("unsupported spatial sample rate %d Hz (supported: %d..%d Hz)", sampleRate, MinSpatialSampleRate, MaxResampleSpatialSampleRate)
 }
 
 // SpatialPosition describes a virtual sound source position in front of the listener.

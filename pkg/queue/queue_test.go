@@ -1174,3 +1174,149 @@ func TestQueueSpatialAudioPanicPreventsTailPlayback(t *testing.T) {
 		t.Fatalf("expected 1 PlayStereo call (no tail flush after Panic), got %d", longCalls)
 	}
 }
+
+type slowPlayPlayer struct {
+	mockPlayer
+	inPlay  chan struct{}
+	release chan struct{}
+}
+
+func (s *slowPlayPlayer) PlayWithOptions(samples []float32, _ int, _ audio.PlayOptions) error {
+	close(s.inPlay)
+	<-s.release
+	s.mu.Lock()
+	s.samples = append(s.samples, samples...)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *slowPlayPlayer) Play(samples []float32, sampleRate int) error {
+	return s.PlayWithOptions(samples, sampleRate, audio.PlayOptions{Gain: 1.0})
+}
+
+func TestQueuePanicDoesNotBlockOnSlowPlayer(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	player := &slowPlayPlayer{
+		inPlay:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	q := NewQueue(player, &mockEngine{}, func() *config.Config { return cfg })
+	defer q.Close()
+
+	done := make(chan string, 1)
+	q.SetOnItemOutcome(func(_ *Item, _ bool, outcome string, _ string) {
+		done <- outcome
+	})
+
+	if err := q.Enqueue(&Item{ID: "slow-1", Text: "Hello", VoiceID: "af_bella", Speed: 1.0}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	<-player.inPlay
+
+	start := time.Now()
+	q.Panic()
+	elapsed := time.Since(start)
+	close(player.release)
+
+	if elapsed >= 50*time.Millisecond {
+		t.Fatalf("q.Panic() blocked for %v while player was preparing audio, want <50ms", elapsed)
+	}
+	outcome := <-done
+	if outcome != "dropped_panic" {
+		t.Fatalf("expected dropped_panic outcome, got %q", outcome)
+	}
+	if got := player.stopCount.Load(); got < 1 {
+		t.Fatalf("expected player Stop/PanicStop to be called, got %d", got)
+	}
+}
+
+type mixedRateStereoChunk struct {
+	samples []float32
+	rate    int
+}
+
+type mixedRateStreamEngine struct {
+	mockEngine
+	chunks []mixedRateStereoChunk
+}
+
+func (m *mixedRateStreamEngine) SynthesizeStream(_ string, _ string, _ float32, cb tts.StreamCallback) error {
+	for _, c := range m.chunks {
+		if !cb(c.samples, c.rate) {
+			return nil
+		}
+	}
+	return nil
+}
+
+type trackingStereoPlayer struct {
+	mockSpatialStereoPlayer
+	stereoRates []int
+}
+
+func (p *trackingStereoPlayer) PlayStereo(interleavedStereo []float32, sampleRate int) error {
+	p.mu.Lock()
+	p.stereoRates = append(p.stereoRates, sampleRate)
+	p.mu.Unlock()
+	return p.mockSpatialStereoPlayer.PlayStereo(interleavedStereo, sampleRate)
+}
+
+func TestQueueSpatialStreamingRateChangeFlushesAndDownsamples(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	cfg.Audio.SpatialAudio.Enabled = true
+	cfg.Audio.SpatialAudio.RoomAmbience = 0.25
+
+	// Chunk 1: 48 kHz >= 0.9s (starts playing + initializes 48k processor)
+	chunk48 := make([]float32, 48000)
+	for i := range chunk48 {
+		chunk48[i] = 0.1
+	}
+	// Chunk 2: 192 kHz (should downsample to 24 kHz, flushing the 48 kHz tail first)
+	chunk192 := make([]float32, 48000)
+	for i := range chunk192 {
+		chunk192[i] = 0.1
+	}
+
+	eng := &mixedRateStreamEngine{
+		chunks: []mixedRateStereoChunk{
+			{samples: chunk48, rate: 48000},
+			{samples: chunk192, rate: 192000},
+		},
+	}
+	player := &trackingStereoPlayer{}
+	q := NewQueue(player, eng, func() *config.Config { return cfg })
+	defer q.Close()
+
+	done := make(chan bool, 1)
+	q.SetOnItemOutcome(func(_ *Item, spoken bool, _ string, _ string) {
+		done <- spoken
+	})
+
+	if err := q.Enqueue(&Item{
+		ID:      "rate-switch",
+		Text:    "Rate transition test",
+		VoiceID: "af_bella",
+		Speed:   1.0,
+		Spatial: &audio.SpatialPosition{AzimuthDeg: -30, DistanceM: 2.5},
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if !<-done {
+		t.Fatal("expected item to finish spoken=true")
+	}
+
+	player.mu.Lock()
+	rates := append([]int(nil), player.stereoRates...)
+	calls := len(player.playStereoCalls)
+	player.mu.Unlock()
+
+	// Expect: 48kHz chunk1, 48kHz flushed tail, 24kHz downsampled chunk2, 24kHz final tail.
+	if calls < 3 {
+		t.Fatalf("expected flushed tail on rate switch, got %d PlayStereo calls (%v)", calls, rates)
+	}
+	if rates[0] != 48000 || rates[1] != 48000 || rates[2] != 24000 {
+		t.Fatalf("expected PlayStereo rate sequence [48000, 48000(tail), 24000, ...], got %v", rates)
+	}
+}
