@@ -602,8 +602,7 @@ func parseBitsUseEvent(msgID string, eventRaw json.RawMessage, fallbackChannel s
 	var text string
 	var emotes []chat.EmoteSpan
 	if be.Message != nil {
-		text = strings.TrimSpace(be.Message.Text)
-		emotes, _ = parseEventSubFragments(be.Message.Fragments, catalog)
+		text, emotes = parseTrimmedEventSubMessage(be.Message.Text, be.Message.Fragments, catalog)
 	}
 
 	id := strings.TrimSpace(msgID)
@@ -676,10 +675,14 @@ func parseAutomaticRedemptionEvent(msgID string, eventRaw json.RawMessage, fallb
 	text := strings.TrimSpace(ae.UserInput)
 	var emotes []chat.EmoteSpan
 	if ae.Message != nil {
-		if text == "" {
-			text = strings.TrimSpace(ae.Message.Text)
+		msgText, msgEmotes := parseTrimmedEventSubMessage(ae.Message.Text, ae.Message.Fragments, catalog)
+		switch text {
+		case "":
+			text = msgText
+			emotes = msgEmotes
+		case msgText:
+			emotes = msgEmotes
 		}
-		emotes, _ = parseEventSubFragments(ae.Message.Fragments, catalog)
 	}
 
 	id := strings.TrimSpace(ae.ID)
@@ -707,6 +710,25 @@ func parseAutomaticRedemptionEvent(msgID string, eventRaw json.RawMessage, fallb
 		RewardID:    rewardType,
 		RewardTitle: title,
 	}, nil
+}
+
+func parseTrimmedEventSubMessage(rawMsgText string, fragments []eventSubMessageFragment, catalog *CheermoteCatalog) (string, []chat.EmoteSpan) {
+	trimmedText := strings.TrimSpace(rawMsgText)
+	emotes, _ := parseEventSubFragments(fragments, catalog)
+	if len(emotes) > 0 {
+		leadTrimmed := utf8.RuneCountInString(rawMsgText) - utf8.RuneCountInString(strings.TrimLeftFunc(rawMsgText, unicode.IsSpace))
+		textRuneLen := utf8.RuneCountInString(trimmedText)
+		adjusted := emotes[:0]
+		for _, sp := range emotes {
+			sp.Start -= leadTrimmed
+			sp.End -= leadTrimmed
+			if sp.Start >= 0 && sp.End <= textRuneLen && sp.Start < sp.End {
+				adjusted = append(adjusted, sp)
+			}
+		}
+		emotes = adjusted
+	}
+	return trimmedText, emotes
 }
 
 func parseEventSubFragments(fragments []eventSubMessageFragment, catalog *CheermoteCatalog) ([]chat.EmoteSpan, []string) {
@@ -977,22 +999,7 @@ func parseChatNotificationEvent(msgID string, eventRaw json.RawMessage, fallback
 		}
 	}
 
-	rawMsgText := ce.Message.Text
-	trimmedText := strings.TrimSpace(rawMsgText)
-	emotes, _ := parseEventSubFragments(ce.Message.Fragments, catalog)
-	if len(emotes) > 0 {
-		leadTrimmed := utf8.RuneCountInString(rawMsgText) - utf8.RuneCountInString(strings.TrimLeftFunc(rawMsgText, unicode.IsSpace))
-		textRuneLen := utf8.RuneCountInString(trimmedText)
-		adjusted := emotes[:0]
-		for _, sp := range emotes {
-			sp.Start -= leadTrimmed
-			sp.End -= leadTrimmed
-			if sp.Start >= 0 && sp.End <= textRuneLen && sp.Start < sp.End {
-				adjusted = append(adjusted, sp)
-			}
-		}
-		emotes = adjusted
-	}
+	trimmedText, emotes := parseTrimmedEventSubMessage(ce.Message.Text, ce.Message.Fragments, catalog)
 
 	var (
 		kind        chat.EventKind

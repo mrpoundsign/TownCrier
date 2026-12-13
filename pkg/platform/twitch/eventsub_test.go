@@ -601,6 +601,65 @@ func TestParseEventSubBitsUseAndAutomaticRedemptions(t *testing.T) {
 	if aEv.ID != "auto-red-99" || aEv.Kind != chat.EventKindRedemption || aEv.RewardTitle != "Highlight My Message" || aEv.Amount != 300 || aEv.Currency != "points" || aEv.Text != "Notice me!" {
 		t.Fatalf("unexpected automatic redemption event: %+v", aEv)
 	}
+
+	// 4. Leading whitespace in bits.use and automatic_reward_redemption rebases EmoteSpans
+	bitsLeadRaw := json.RawMessage(`{
+		"broadcaster_user_id": "1001",
+		"broadcaster_user_login": "mrpoundsign",
+		"user_id": "14",
+		"user_login": "dave",
+		"user_name": "Dave",
+		"bits": 100,
+		"type": "power_up",
+		"power_up": {"type": "message_effect"},
+		"message": {
+			"text": " mrpouEnhance hello",
+			"fragments": [
+				{"type": "text", "text": " "},
+				{"type": "emote", "text": "mrpouEnhance", "emote": {"id": "e1", "owner_id": "1001"}},
+				{"type": "text", "text": " hello"}
+			]
+		}
+	}`)
+	bLeadEv, err := ParseEventSubNotification("channel.bits.use", "bu-lead-1", bitsLeadRaw, "mrpoundsign")
+	if err != nil || bLeadEv == nil {
+		t.Fatalf("ParseEventSubNotification(channel.bits.use leading space): err=%v ev=%+v", err, bLeadEv)
+	}
+	if bLeadEv.Text != "mrpouEnhance hello" {
+		t.Fatalf("bLeadEv.Text = %q, want %q", bLeadEv.Text, "mrpouEnhance hello")
+	}
+	if len(bLeadEv.EmoteSpans) != 1 || bLeadEv.EmoteSpans[0].Start != 0 || bLeadEv.EmoteSpans[0].End != 12 {
+		t.Fatalf("expected rebased bits.use EmoteSpans [0,12), got %+v", bLeadEv.EmoteSpans)
+	}
+
+	autoLeadRaw := json.RawMessage(`{
+		"id": "auto-lead-1",
+		"broadcaster_user_id": "1001",
+		"broadcaster_user_login": "mrpoundsign",
+		"user_id": "21",
+		"user_login": "eve",
+		"user_name": "Eve",
+		"user_input": " mrpouEnhance hello ",
+		"reward": {"type": "send_highlighted_message", "channel_points": 300},
+		"message": {
+			"text": " mrpouEnhance hello ",
+			"fragments": [
+				{"type": "text", "text": " "},
+				{"type": "emote", "text": "mrpouEnhance", "emote": {"id": "e1", "owner_id": "1001"}},
+				{"type": "text", "text": " hello "}
+			]
+		}
+	}`)
+	aLeadEv, err := ParseEventSubNotification("channel.channel_points_automatic_reward_redemption.add", "env-auto-lead", autoLeadRaw, "mrpoundsign")
+	if err != nil || aLeadEv == nil {
+		t.Fatalf("ParseEventSubNotification(auto_redemption leading space): err=%v ev=%+v", err, aLeadEv)
+	}
+	if aLeadEv.Text != "mrpouEnhance hello" {
+		t.Fatalf("aLeadEv.Text = %q, want %q", aLeadEv.Text, "mrpouEnhance hello")
+	}
+	if len(aLeadEv.EmoteSpans) != 1 || aLeadEv.EmoteSpans[0].Start != 0 || aLeadEv.EmoteSpans[0].End != 12 {
+		t.Fatalf("expected rebased automatic redemption EmoteSpans [0,12), got %+v", aLeadEv.EmoteSpans)
+	}
 }
 
 func TestEventSubDeduplicatesAutomaticRewardsAndPowerUps(t *testing.T) {
