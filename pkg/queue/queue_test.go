@@ -916,4 +916,523 @@ func TestQueueOutputRoutingFailClosedAndPanic(t *testing.T) {
 	}
 }
 
+type mockSpatialStereoPlayer struct {
+	mockPlayer
+	playOptsCalls   []audio.PlayOptions
+	playStereoCalls [][]float32
+}
 
+func (m *mockSpatialStereoPlayer) PlayWithOptions(samples []float32, sampleRate int, opts audio.PlayOptions) error {
+	m.mu.Lock()
+	m.playOptsCalls = append(m.playOptsCalls, opts)
+	m.samples = append(m.samples, samples...)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockSpatialStereoPlayer) PlayStereo(interleavedStereo []float32, sampleRate int) error {
+	m.mu.Lock()
+	cp := append([]float32(nil), interleavedStereo...)
+	m.playStereoCalls = append(m.playStereoCalls, cp)
+	m.mu.Unlock()
+	return nil
+}
+
+type mockTwoChunkStreamEngine struct{}
+
+func (m *mockTwoChunkStreamEngine) Synthesize(string, string, float32) ([]float32, int, error) {
+	return []float32{0.1, 0.2, 0.3}, 24000, nil
+}
+func (m *mockTwoChunkStreamEngine) SynthesizeStream(_ string, _ string, _ float32, cb tts.StreamCallback) error {
+	chunk := make([]float32, 12000)
+	for i := range chunk {
+		chunk[i] = 0.25
+	}
+	if !cb(chunk, 24000) {
+		return nil
+	}
+	cb(chunk, 24000)
+	return nil
+}
+func (m *mockTwoChunkStreamEngine) Voices() []string { return []string{"af_bella"} }
+func (m *mockTwoChunkStreamEngine) NumSpeakers() int { return 1 }
+func (m *mockTwoChunkStreamEngine) Close() error     { return nil }
+
+func TestQueueSpatialAudioStreamingAndNonStreaming(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Audio.SpatialAudio.Enabled = true
+	cfg.Audio.SpatialAudio.RoomAmbience = 0.35
+
+	// 1. Streaming path uses StereoPlayer.PlayStereo + tail Flush.
+	streamPlayer := &mockSpatialStereoPlayer{}
+	qStream := NewQueue(streamPlayer, &mockTwoChunkStreamEngine{}, func() *config.Config { return cfg })
+	defer qStream.Close()
+
+	done := make(chan bool, 2)
+	qStream.SetOnItemOutcome(func(_ *Item, spoken bool, _ string, _ string) {
+		done <- spoken
+	})
+
+	if err := qStream.Enqueue(&Item{
+		ID:       "s1",
+		Priority: 1,
+		Text:     "hello spatial world",
+		Spatial:  &audio.SpatialPosition{AzimuthDeg: -45, ElevationDeg: 0, DistanceM: 1.4},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("expected streaming spatial item to succeed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streaming spatial item")
+	}
+
+	streamPlayer.mu.Lock()
+	stereoCalls := len(streamPlayer.playStereoCalls)
+	streamPlayer.mu.Unlock()
+	// 2 audio chunks + 1 tail flush = 3 PlayStereo calls
+	if stereoCalls != 3 {
+		t.Fatalf("expected 3 PlayStereo calls (2 chunks + 1 tail flush), got %d", stereoCalls)
+	}
+
+	// 2. Non-streaming path passes SpatialOptions to PlayWithOptions; disabled bypasses Spatial.
+	nonStreamPlayer := &mockSpatialStereoPlayer{}
+	qSync := NewQueue(nonStreamPlayer, &mockEngine{}, func() *config.Config { return cfg })
+	defer qSync.Close()
+	qSync.SetOnItemOutcome(func(_ *Item, spoken bool, _ string, _ string) {
+		done <- spoken
+	})
+
+	if err := qSync.Enqueue(&Item{
+		ID:       "n1",
+		Priority: 1,
+		Text:     "non streaming spatial",
+		Spatial:  &audio.SpatialPosition{AzimuthDeg: 50, ElevationDeg: 5, DistanceM: 1.75},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("expected non-streaming spatial item to succeed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for non-streaming spatial item")
+	}
+
+	nonStreamPlayer.mu.Lock()
+	optsLen := len(nonStreamPlayer.playOptsCalls)
+	var firstOpts audio.PlayOptions
+	if optsLen > 0 {
+		firstOpts = nonStreamPlayer.playOptsCalls[0]
+	}
+	nonStreamPlayer.mu.Unlock()
+	if optsLen != 1 || firstOpts.Spatial == nil || firstOpts.Spatial.Position.AzimuthDeg != 50 {
+		t.Fatalf("expected PlayWithOptions with Spatial AzimuthDeg=50, got len=%d opts=%+v", optsLen, firstOpts)
+	}
+
+	// Disabled SpatialAudio bypasses SpatialOptions.
+	cfg.Audio.SpatialAudio.Enabled = false
+	if err := qSync.Enqueue(&Item{
+		ID:       "n2",
+		Priority: 1,
+		Text:     "spatial disabled",
+		Spatial:  &audio.SpatialPosition{AzimuthDeg: 50, ElevationDeg: 5, DistanceM: 1.75},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("expected non-spatial item to succeed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for non-spatial item")
+	}
+	nonStreamPlayer.mu.Lock()
+	optsLenAfterDisabled := len(nonStreamPlayer.playOptsCalls)
+	totalSamples := len(nonStreamPlayer.samples)
+	nonStreamPlayer.mu.Unlock()
+	if optsLenAfterDisabled != 1 {
+		t.Fatalf("expected Play() rather than PlayWithOptions(Spatial) when SpatialAudio.Enabled=false, got playOptsCalls=%d", optsLenAfterDisabled)
+	}
+	if totalSamples != 6 {
+		t.Fatalf("expected 6 total samples across both non-streaming items, got %d", totalSamples)
+	}
+}
+
+
+
+type mockPanicDuringStreamEngine struct {
+	mockEngine
+	chunk   []float32
+	onChunk func()
+}
+
+func (m *mockPanicDuringStreamEngine) SynthesizeStream(_ string, _ string, _ float32, cb tts.StreamCallback) error {
+	if !cb(m.chunk, 24000) {
+		return nil
+	}
+	if m.onChunk != nil {
+		m.onChunk()
+	}
+	return nil
+}
+
+func TestQueueSpatialAudioPanicPreventsTailPlayback(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	cfg.Audio.SpatialAudio.Enabled = true
+	cfg.Audio.SpatialAudio.RoomAmbience = 0.25
+
+	// Case 1: Short pre-buffer (<0.9s) aborted via Panic before SynthesizeStream returns
+	// must NOT play the buffered chunk or emit error_tts.
+	playerShort := &mockSpatialStereoPlayer{}
+	engShort := &mockPanicDuringStreamEngine{
+		chunk: make([]float32, 1200),
+	}
+	qShort := NewQueue(playerShort, engShort, func() *config.Config { return cfg })
+	defer qShort.Close()
+	engShort.onChunk = func() {
+		qShort.Panic()
+	}
+	type itemResult struct {
+		spoken  bool
+		outcome string
+	}
+	doneShort := make(chan itemResult, 1)
+	qShort.SetOnItemOutcome(func(_ *Item, spoken bool, outcome string, _ string) {
+		doneShort <- itemResult{spoken: spoken, outcome: outcome}
+	})
+
+	if err := qShort.Enqueue(&Item{
+		ID:      "panic-short",
+		Text:    "Short spatial utterance",
+		VoiceID: "af_bella",
+		Speed:   1.0,
+		Spatial: &audio.SpatialPosition{AzimuthDeg: -20, DistanceM: 2.5},
+	}); err != nil {
+		t.Fatalf("Enqueue short: %v", err)
+	}
+	resShort := <-doneShort
+	if resShort.spoken {
+		t.Fatalf("expected spoken=false when panicked")
+	}
+	if resShort.outcome != "dropped_panic" {
+		t.Fatalf("expected outcome dropped_panic, got %q", resShort.outcome)
+	}
+	playerShort.mu.Lock()
+	shortCalls := len(playerShort.playStereoCalls)
+	playerShort.mu.Unlock()
+	if shortCalls != 0 {
+		t.Fatalf("expected 0 PlayStereo calls on short pre-buffer panic, got %d", shortCalls)
+	}
+
+	// Case 2: Long chunk (>=0.9s) starts playback via PlayStereo, then Panic fires before Flush();
+	// tail must NOT be flushed onto the stereo player.
+	playerLong := &mockSpatialStereoPlayer{}
+	chunkLong := make([]float32, 24000)
+	for i := range chunkLong {
+		chunkLong[i] = 0.1
+	}
+	engLong := &mockPanicDuringStreamEngine{
+		chunk: chunkLong,
+	}
+	qLong := NewQueue(playerLong, engLong, func() *config.Config { return cfg })
+	defer qLong.Close()
+	engLong.onChunk = func() {
+		qLong.Panic()
+	}
+	doneLong := make(chan itemResult, 1)
+	qLong.SetOnItemOutcome(func(_ *Item, spoken bool, outcome string, _ string) {
+		doneLong <- itemResult{spoken: spoken, outcome: outcome}
+	})
+
+	if err := qLong.Enqueue(&Item{
+		ID:      "panic-tail",
+		Text:    "Longer spatial utterance with tail",
+		VoiceID: "af_bella",
+		Speed:   1.0,
+		Spatial: &audio.SpatialPosition{AzimuthDeg: 25, DistanceM: 3.0},
+	}); err != nil {
+		t.Fatalf("Enqueue long: %v", err)
+	}
+	resLong := <-doneLong
+	if resLong.spoken {
+		t.Fatalf("expected spoken=false when panicked before Flush")
+	}
+	if resLong.outcome != "dropped_panic" {
+		t.Fatalf("expected outcome dropped_panic, got %q", resLong.outcome)
+	}
+	playerLong.mu.Lock()
+	longCalls := len(playerLong.playStereoCalls)
+	playerLong.mu.Unlock()
+	if longCalls != 1 {
+		t.Fatalf("expected 1 PlayStereo call (no tail flush after Panic), got %d", longCalls)
+	}
+}
+
+type slowPlayPlayer struct {
+	mockPlayer
+	inPlay  chan struct{}
+	release chan struct{}
+}
+
+func (s *slowPlayPlayer) PlayWithOptions(samples []float32, _ int, _ audio.PlayOptions) error {
+	close(s.inPlay)
+	<-s.release
+	s.mu.Lock()
+	s.samples = append(s.samples, samples...)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *slowPlayPlayer) Play(samples []float32, sampleRate int) error {
+	return s.PlayWithOptions(samples, sampleRate, audio.PlayOptions{Gain: 1.0})
+}
+
+func TestQueuePanicDoesNotBlockOnSlowPlayer(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	player := &slowPlayPlayer{
+		inPlay:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	q := NewQueue(player, &mockEngine{}, func() *config.Config { return cfg })
+	defer q.Close()
+
+	done := make(chan string, 1)
+	q.SetOnItemOutcome(func(_ *Item, _ bool, outcome string, _ string) {
+		done <- outcome
+	})
+
+	if err := q.Enqueue(&Item{ID: "slow-1", Text: "Hello", VoiceID: "af_bella", Speed: 1.0}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	<-player.inPlay
+
+	start := time.Now()
+	q.Panic()
+	elapsed := time.Since(start)
+	close(player.release)
+
+	if elapsed >= 50*time.Millisecond {
+		t.Fatalf("q.Panic() blocked for %v while player was preparing audio, want <50ms", elapsed)
+	}
+	outcome := <-done
+	if outcome != "dropped_panic" {
+		t.Fatalf("expected dropped_panic outcome, got %q", outcome)
+	}
+	if got := player.stopCount.Load(); got < 1 {
+		t.Fatalf("expected player Stop/PanicStop to be called, got %d", got)
+	}
+}
+
+type mixedRateStereoChunk struct {
+	samples []float32
+	rate    int
+}
+
+type mixedRateStreamEngine struct {
+	mockEngine
+	chunks []mixedRateStereoChunk
+}
+
+func (m *mixedRateStreamEngine) SynthesizeStream(_ string, _ string, _ float32, cb tts.StreamCallback) error {
+	for _, c := range m.chunks {
+		if !cb(c.samples, c.rate) {
+			return nil
+		}
+	}
+	return nil
+}
+
+type trackingStereoPlayer struct {
+	mockSpatialStereoPlayer
+	stereoRates []int
+}
+
+func (p *trackingStereoPlayer) PlayStereo(interleavedStereo []float32, sampleRate int) error {
+	p.mu.Lock()
+	p.stereoRates = append(p.stereoRates, sampleRate)
+	p.mu.Unlock()
+	return p.mockSpatialStereoPlayer.PlayStereo(interleavedStereo, sampleRate)
+}
+
+func TestQueueSpatialStreamingRateChangeFlushesAndDownsamples(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	cfg.Audio.SpatialAudio.Enabled = true
+	cfg.Audio.SpatialAudio.RoomAmbience = 0.25
+
+	// Chunk 1: 48 kHz >= 0.9s (starts playing + initializes 48k processor)
+	chunk48 := make([]float32, 48000)
+	for i := range chunk48 {
+		chunk48[i] = 0.1
+	}
+	// Chunk 2: 192 kHz (should downsample to 24 kHz, flushing the 48 kHz tail first)
+	chunk192 := make([]float32, 48000)
+	for i := range chunk192 {
+		chunk192[i] = 0.1
+	}
+
+	eng := &mixedRateStreamEngine{
+		chunks: []mixedRateStereoChunk{
+			{samples: chunk48, rate: 48000},
+			{samples: chunk192, rate: 192000},
+		},
+	}
+	player := &trackingStereoPlayer{}
+	q := NewQueue(player, eng, func() *config.Config { return cfg })
+	defer q.Close()
+
+	done := make(chan bool, 1)
+	q.SetOnItemOutcome(func(_ *Item, spoken bool, _ string, _ string) {
+		done <- spoken
+	})
+
+	if err := q.Enqueue(&Item{
+		ID:      "rate-switch",
+		Text:    "Rate transition test",
+		VoiceID: "af_bella",
+		Speed:   1.0,
+		Spatial: &audio.SpatialPosition{AzimuthDeg: -30, DistanceM: 2.5},
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if !<-done {
+		t.Fatal("expected item to finish spoken=true")
+	}
+
+	player.mu.Lock()
+	rates := append([]int(nil), player.stereoRates...)
+	calls := len(player.playStereoCalls)
+	player.mu.Unlock()
+
+	// Expect: 48kHz chunk1, 48kHz flushed tail, 24kHz downsampled chunk2, 24kHz final tail.
+	if calls < 3 {
+		t.Fatalf("expected flushed tail on rate switch, got %d PlayStereo calls (%v)", calls, rates)
+	}
+	if rates[0] != 48000 || rates[1] != 48000 || rates[2] != 24000 {
+		t.Fatalf("expected PlayStereo rate sequence [48000, 48000(tail), 24000, ...], got %v", rates)
+	}
+}
+
+func TestQueueResumeInvokesOnPanicCleared(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	q := NewQueue(&mockPlayer{}, &mockEngine{}, func() *config.Config { return cfg })
+	defer q.Close()
+
+	var panicked atomic.Int32
+	var cleared atomic.Int32
+	q.SetOnPanic(func() {
+		panicked.Add(1)
+	})
+	q.SetOnPanicCleared(func() {
+		cleared.Add(1)
+	})
+
+	// Ordinary Pause -> Resume must not fire onPanic or onPanicCleared.
+	q.Pause()
+	q.Resume()
+	if got := panicked.Load(); got != 0 {
+		t.Fatalf("expected onPanic count 0 on non-panic Pause/Resume, got %d", got)
+	}
+	if got := cleared.Load(); got != 0 {
+		t.Fatalf("expected onPanicCleared count 0 on non-panic Resume, got %d", got)
+	}
+
+	// Panic -> Resume must fire both onPanic and onPanicCleared.
+	q.Panic()
+	q.Resume()
+	if got := panicked.Load(); got != 1 {
+		t.Fatalf("expected onPanic count 1 after Panic, got %d", got)
+	}
+	if got := cleared.Load(); got != 1 {
+		t.Fatalf("expected onPanicCleared count 1 after Resume from Panic, got %d", got)
+	}
+
+	// Panic -> ResumeExact must also fire both onPanic and onPanicCleared.
+	q.Panic()
+	q.ResumeExact()
+	if got := panicked.Load(); got != 2 {
+		t.Fatalf("expected onPanic count 2 after second Panic, got %d", got)
+	}
+	if got := cleared.Load(); got != 2 {
+		t.Fatalf("expected onPanicCleared count 2 after ResumeExact from Panic, got %d", got)
+	}
+}
+
+type blockingDevicePlayer struct {
+	*audio.DevicePlayer
+	inPlayOnce   sync.Once
+	inPlay       chan struct{}
+	release      chan struct{}
+	callCount    atomic.Int32
+	secondQueued atomic.Bool
+}
+
+func (p *blockingDevicePlayer) PlayWithOptions(samples []float32, sampleRate int, opts audio.PlayOptions) error {
+	call := p.callCount.Add(1)
+	p.inPlayOnce.Do(func() { close(p.inPlay) })
+	<-p.release
+	if err := p.DevicePlayer.PlayWithOptions(samples, sampleRate, opts); err != nil {
+		return err
+	}
+	if call == 2 && p.IsPlaying() {
+		p.secondQueued.Store(true)
+		p.Stop()
+	}
+	return nil
+}
+
+func (p *blockingDevicePlayer) Play(samples []float32, sampleRate int) error {
+	return p.PlayWithOptions(samples, sampleRate, audio.PlayOptions{Gain: 1.0})
+}
+
+func TestQueueSubmitPlaybackCleanupCannotRelatchAfterResume(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	p := &blockingDevicePlayer{
+		DevicePlayer: &audio.DevicePlayer{},
+		inPlay:       make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	q := NewQueue(p, &mockEngine{}, func() *config.Config { return cfg })
+	defer q.Close()
+
+	done := make(chan bool, 2)
+	q.SetOnItemOutcome(func(_ *Item, spoken bool, _ string, _ string) {
+		done <- spoken
+	})
+
+	if err := q.Enqueue(&Item{ID: "relatch-1", Text: "First", VoiceID: "af_bella", Speed: 1.0}); err != nil {
+		t.Fatalf("Enqueue 1: %v", err)
+	}
+	<-p.inPlay
+
+	// Panic and immediately Resume BEFORE the blocked PlayWithOptions returns.
+	q.Panic()
+	q.Resume()
+	close(p.release)
+
+	if spoken := <-done; spoken {
+		t.Fatal("expected aborted item 1 not to report spoken=true")
+	}
+
+	// Stale submitPlayback cleanup must call Stop() (not PanicStop()), so DevicePlayer stays unlatched
+	// and actually buffers samples when the subsequent item runs.
+	if err := q.Enqueue(&Item{ID: "relatch-2", Text: "Second", VoiceID: "af_bella", Speed: 1.0}); err != nil {
+		t.Fatalf("Enqueue 2: %v", err)
+	}
+	if spoken := <-done; !spoken {
+		t.Fatal("expected subsequent item after Resume to speak without re-latched panic")
+	}
+	if !p.secondQueued.Load() {
+		t.Fatal("expected second item to enqueue samples into DevicePlayer (IsPlaying() == true before Stop)")
+	}
+}

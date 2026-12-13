@@ -2040,3 +2040,77 @@ func TestNormalizeCustomVoiceBlendsCapsAt100(t *testing.T) {
 	}
 }
 
+func TestSpatialAudioConfigDefaultsNormalizationAndRoundTrip(t *testing.T) {
+	def := DefaultConfig()
+	if def.Audio.SpatialAudio.Enabled {
+		t.Fatal("expected SpatialAudio.Enabled false by default")
+	}
+	if def.Audio.SpatialAudio.StageWidthDeg != DefaultSpatialStageWidthDeg {
+		t.Fatalf("expected default StageWidthDeg %v, got %v", DefaultSpatialStageWidthDeg, def.Audio.SpatialAudio.StageWidthDeg)
+	}
+	if def.Audio.SpatialAudio.DistanceM != DefaultSpatialDistanceM {
+		t.Fatalf("expected default DistanceM %v, got %v", DefaultSpatialDistanceM, def.Audio.SpatialAudio.DistanceM)
+	}
+	if def.Audio.SpatialAudio.RoomAmbience != DefaultSpatialRoomAmbience {
+		t.Fatalf("expected default RoomAmbience %v, got %v", DefaultSpatialRoomAmbience, def.Audio.SpatialAudio.RoomAmbience)
+	}
+	if def.Audio.SpatialAudio.SpatializeAlerts {
+		t.Fatal("expected SpatializeAlerts false by default")
+	}
+
+	// Range clamping
+	clamped := NormalizeSpatialAudioConfig(SpatialAudioConfig{
+		Enabled:          true,
+		StageWidthDeg:    120,
+		DistanceM:        12.0,
+		RoomAmbience:     1.8,
+		SpatializeAlerts: true,
+	})
+	if clamped.StageWidthDeg != MaxSpatialStageWidthDeg || clamped.DistanceM != MaxSpatialDistanceM || clamped.RoomAmbience != 1.0 {
+		t.Fatalf("unexpected upper clamp: %+v", clamped)
+	}
+	clampedLow := NormalizeSpatialAudioConfig(SpatialAudioConfig{
+		StageWidthDeg: 10,
+		DistanceM:     0.2,
+		RoomAmbience:  -0.5,
+	})
+	if clampedLow.StageWidthDeg != MinSpatialStageWidthDeg || clampedLow.DistanceM != MinSpatialDistanceM || clampedLow.RoomAmbience != 0.0 {
+		t.Fatalf("unexpected lower clamp: %+v", clampedLow)
+	}
+
+	// Legacy JSON without spatial_audio key inherits defaults.
+	tmpDir := t.TempDir()
+	legacyPath := filepath.Join(tmpDir, "legacy_spatial.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"version": 1, "audio": {"volume": 0.9}}`), 0o600); err != nil {
+		t.Fatalf("WriteFile legacy: %v", err)
+	}
+	legacyLoaded, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load legacy failed: %v", err)
+	}
+	if legacyLoaded.Audio.SpatialAudio.StageWidthDeg != DefaultSpatialStageWidthDeg || legacyLoaded.Audio.SpatialAudio.DistanceM != DefaultSpatialDistanceM || legacyLoaded.Audio.SpatialAudio.RoomAmbience != DefaultSpatialRoomAmbience {
+		t.Fatalf("expected legacy config to inherit spatial defaults, got %+v", legacyLoaded.Audio.SpatialAudio)
+	}
+
+	// RoomAmbience == 0.0 must persist (not revert to default).
+	dryPath := filepath.Join(tmpDir, "dry_spatial.json")
+	cfg := DefaultConfig()
+	cfg.Audio.SpatialAudio = SpatialAudioConfig{
+		Enabled:          true,
+		StageWidthDeg:    85,
+		DistanceM:        4.5,
+		RoomAmbience:     0.0,
+		SpatializeAlerts: true,
+	}
+	if err := Save(dryPath, cfg); err != nil {
+		t.Fatalf("Save dry spatial config: %v", err)
+	}
+	dryLoaded, err := Load(dryPath)
+	if err != nil {
+		t.Fatalf("Load dry spatial config: %v", err)
+	}
+	if !dryLoaded.Audio.SpatialAudio.Enabled || dryLoaded.Audio.SpatialAudio.StageWidthDeg != 85 || dryLoaded.Audio.SpatialAudio.DistanceM != 4.5 || dryLoaded.Audio.SpatialAudio.RoomAmbience != 0.0 || !dryLoaded.Audio.SpatialAudio.SpatializeAlerts {
+		t.Fatalf("unexpected round-tripped spatial config: %+v", dryLoaded.Audio.SpatialAudio)
+	}
+}
+

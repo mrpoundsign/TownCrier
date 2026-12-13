@@ -21,6 +21,7 @@ type fakeOutputPlayer struct {
 	playCalls    int
 	lastGain     float32
 	lastSamples  int
+	playedOpts   []audio.PlayOptions
 	panicStopped atomic.Int32
 	resetPanics  atomic.Int32
 	closed       atomic.Bool
@@ -42,6 +43,7 @@ func (f *fakeOutputPlayer) PlayWithOptions(samples []float32, _ int, opts audio.
 	f.playCalls++
 	f.lastGain = opts.Gain
 	f.lastSamples = len(samples)
+	f.playedOpts = append(f.playedOpts, opts)
 	return nil
 }
 
@@ -160,4 +162,178 @@ func TestSessionExtraAudioOutputsLifecycleFailClosedAndTTS(t *testing.T) {
 		c.Audio.Outputs = nil
 	}))
 	require.True(t, hpPlayers2[0].closed.Load())
+}
+
+func TestSessionSpatialAudioSweepPlaysLeftCenterRight(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	cfg.Audio.SpatialAudio.StageWidthDeg = 80
+	cfg.Audio.SpatialAudio.DistanceM = 4.0
+	cfg.Audio.SpatialAudio.RoomAmbience = 0.25
+
+	sess := NewSession(cfg, nil, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	primary := newFakeOutputPlayer()
+	sess.SetPlayer(primary)
+	sess.SetEngine(&fakeTTSEngine{})
+
+	require.NoError(t, sess.TestSpatialAudioSweep(context.Background()))
+
+	primary.mu.Lock()
+	opts := append([]audio.PlayOptions(nil), primary.playedOpts...)
+	primary.mu.Unlock()
+
+	require.Len(t, opts, 4)
+	for i, o := range opts {
+		require.NotNil(t, o.Spatial, "cue %d missing Spatial options", i)
+		require.InDelta(t, 0.25, float64(o.Spatial.RoomAmbience), 0.001)
+	}
+	require.Less(t, opts[0].Spatial.Position.AzimuthDeg, float32(-50))
+	require.InDelta(t, 2.80, float64(opts[0].Spatial.Position.DistanceM), 0.05)
+	require.InDelta(t, 0.0, float64(opts[1].Spatial.Position.AzimuthDeg), 0.001)
+	require.InDelta(t, 4.00, float64(opts[1].Spatial.Position.DistanceM), 0.05)
+	require.Greater(t, opts[2].Spatial.Position.AzimuthDeg, float32(40))
+	require.InDelta(t, 6.00, float64(opts[2].Spatial.Position.DistanceM), 0.05)
+	require.Greater(t, opts[2].Spatial.Position.ElevationDeg, float32(10))
+	require.Greater(t, opts[3].Spatial.Position.AzimuthDeg, float32(50))
+	require.InDelta(t, 2.80, float64(opts[3].Spatial.Position.DistanceM), 0.05)
+}
+
+type panicTriggerEngine struct {
+	fakeTTSEngine
+	onSynth func(text string)
+}
+
+func (e *panicTriggerEngine) Synthesize(text, voice string, speed float32) ([]float32, int, error) {
+	if e.onSynth != nil {
+		e.onSynth(text)
+	}
+	return e.fakeTTSEngine.Synthesize(text, voice, speed)
+}
+
+type activeCuePlayer struct {
+	*fakeOutputPlayer
+	playing atomic.Bool
+	paused  atomic.Bool
+}
+
+func (p *activeCuePlayer) IsPlaying() bool {
+	return p.playing.Load()
+}
+
+func (p *activeCuePlayer) IsPaused() bool {
+	return p.paused.Load()
+}
+
+func (p *activeCuePlayer) PanicStop() {
+	p.playing.Store(false)
+	p.fakeOutputPlayer.PanicStop()
+}
+
+type bogusRateEngine struct {
+	fakeTTSEngine
+	rate int
+}
+
+func (e *bogusRateEngine) Synthesize(string, string, float32) ([]float32, int, error) {
+	return []float32{0.1, -0.1, 0.2}, e.rate, nil
+}
+
+func TestSessionSpatialAudioSweepRespectsPanicDuringSynthesis(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	sess := NewSession(cfg, nil, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	primary := newFakeOutputPlayer()
+	sess.SetPlayer(primary)
+	sess.SetEngine(&panicTriggerEngine{
+		onSynth: func(string) {
+			sess.Panic()
+		},
+	})
+
+	require.ErrorIs(t, sess.TestSpatialAudioSweep(context.Background()), ErrSpatialSweepInterrupted)
+	// Calling while already panicked also reports ErrSpatialSweepInterrupted.
+	require.ErrorIs(t, sess.TestSpatialAudioSweep(context.Background()), ErrSpatialSweepInterrupted)
+	primary.mu.Lock()
+	calls := primary.playCalls
+	primary.mu.Unlock()
+	require.Equal(t, 0, calls)
+
+	// Clear panic and verify Panic -> ClearPanic mid-synthesis still revokes the stale sweep.
+	sess.ClearPanic()
+	sess.SetEngine(&panicTriggerEngine{
+		onSynth: func(string) {
+			sess.Panic()
+			sess.ClearPanic()
+		},
+	})
+	require.ErrorIs(t, sess.TestSpatialAudioSweep(context.Background()), ErrSpatialSweepInterrupted)
+	primary.mu.Lock()
+	callsAfterClear := primary.playCalls
+	primary.mu.Unlock()
+	require.Equal(t, 0, callsAfterClear)
+
+	// Verify waitPlayerSweepCue exits with ErrSpatialSweepInterrupted both when active and when
+	// IsPlaying() has already become false after PanicStop().
+	active := &activeCuePlayer{fakeOutputPlayer: newFakeOutputPlayer()}
+	active.playing.Store(true)
+	startEpoch := sess.panicEpoch()
+	sess.Panic()
+	sess.ClearPanic()
+	require.ErrorIs(t, waitPlayerSweepCue(context.Background(), sess, active, startEpoch), ErrSpatialSweepInterrupted)
+	require.Equal(t, int32(0), active.panicStopped.Load())
+
+	active.playing.Store(false)
+	require.ErrorIs(t, waitPlayerSweepCue(context.Background(), sess, active, startEpoch), ErrSpatialSweepInterrupted)
+
+	// Verify absurd engine sample rates fall back cleanly to the 24 kHz built-in tone (8400 samples).
+	tonePlayer := newFakeOutputPlayer()
+	sess.SetPlayer(tonePlayer)
+	sess.SetEngine(&bogusRateEngine{rate: 10})
+	require.NoError(t, sess.TestSpatialAudioSweep(context.Background()))
+	tonePlayer.mu.Lock()
+	toneCalls := tonePlayer.playCalls
+	toneLen := tonePlayer.lastSamples
+	tonePlayer.mu.Unlock()
+	require.Equal(t, 4, toneCalls)
+	require.Equal(t, 8400, toneLen)
+}
+
+func TestSessionSpatialAudioSweepPausedCancelledAndQueueResumeResetsNamedOutputs(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	cfg.Audio.Outputs = []config.AudioOutputDef{
+		{ID: "hp", Name: "Headphones", DeviceID: "dev-hp-1", DeviceName: "Headphones", Volume: 0.8},
+	}
+	sess := NewSession(cfg, nil, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	// 1. Paused primary player returns ErrSpatialSweepPaused without hanging.
+	pausedPlayer := &activeCuePlayer{fakeOutputPlayer: newFakeOutputPlayer()}
+	pausedPlayer.paused.Store(true)
+	sess.SetPlayer(pausedPlayer)
+	sess.SetEngine(&fakeTTSEngine{})
+	require.ErrorIs(t, sess.TestSpatialAudioSweep(context.Background()), ErrSpatialSweepPaused)
+
+	// 2. Cancelled context at the end of waitPlayerSweepCue propagates context.Canceled even if not playing.
+	pausedPlayer.paused.Store(false)
+	pausedPlayer.playing.Store(false)
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, waitPlayerSweepCue(cancelCtx, sess, pausedPlayer, sess.panicEpoch()), context.Canceled)
+
+	// 3. Dashboard-style sess.Queue().Resume() resets cached named extra outputs after sess.Panic().
+	named := newFakeOutputPlayer()
+	sess.SetExtraPlayerFactory(func(string) (audio.Player, error) {
+		return named, nil
+	})
+	require.NoError(t, sess.TestAudioOutput("hp"))
+	sess.Panic()
+	require.Equal(t, int32(1), named.panicStopped.Load())
+	resetsBefore := named.resetPanics.Load()
+	sess.Queue().Resume()
+	require.Equal(t, resetsBefore+1, named.resetPanics.Load())
 }

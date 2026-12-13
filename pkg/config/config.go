@@ -1275,6 +1275,14 @@ const (
 	DefaultMicThresholdDB float32 = -35.0
 	DefaultMicDuckLevel   float32 = 0.20
 	DefaultMicReleaseMs   int     = 600
+
+	DefaultSpatialStageWidthDeg float32 = 70.0
+	MinSpatialStageWidthDeg     float32 = 30.0
+	MaxSpatialStageWidthDeg     float32 = 90.0
+	DefaultSpatialDistanceM     float32 = 2.5
+	MinSpatialDistanceM         float32 = 1.0
+	MaxSpatialDistanceM         float32 = 6.0
+	DefaultSpatialRoomAmbience  float32 = 0.25
 )
 
 // NormalizeMicGateMode returns a canonical MicGateMode ("off", "duck", or "pause").
@@ -1299,19 +1307,58 @@ type AudioOutputDef struct {
 	Volume     float32 `json:"volume"` // 0.0 to 1.0
 }
 
+// SpatialAudioConfig configures binaural 3D front-audience placement for chatter voices.
+type SpatialAudioConfig struct {
+	Enabled          bool    `json:"enabled,omitempty"`
+	StageWidthDeg    float32 `json:"stage_width_deg,omitempty"`
+	DistanceM        float32 `json:"distance_m,omitempty"`
+	RoomAmbience     float32 `json:"room_ambience"`
+	SpatializeAlerts bool    `json:"spatialize_alerts,omitempty"`
+}
+
+// NormalizeSpatialAudioConfig validates and clamps SpatialAudioConfig settings.
+func NormalizeSpatialAudioConfig(cfg SpatialAudioConfig) SpatialAudioConfig {
+	switch {
+	case math.IsNaN(float64(cfg.StageWidthDeg)) || cfg.StageWidthDeg <= 0:
+		cfg.StageWidthDeg = DefaultSpatialStageWidthDeg
+	case cfg.StageWidthDeg < MinSpatialStageWidthDeg:
+		cfg.StageWidthDeg = MinSpatialStageWidthDeg
+	case cfg.StageWidthDeg > MaxSpatialStageWidthDeg:
+		cfg.StageWidthDeg = MaxSpatialStageWidthDeg
+	}
+	switch {
+	case math.IsNaN(float64(cfg.DistanceM)) || cfg.DistanceM <= 0:
+		cfg.DistanceM = DefaultSpatialDistanceM
+	case cfg.DistanceM < MinSpatialDistanceM:
+		cfg.DistanceM = MinSpatialDistanceM
+	case cfg.DistanceM > MaxSpatialDistanceM:
+		cfg.DistanceM = MaxSpatialDistanceM
+	}
+	switch {
+	case math.IsNaN(float64(cfg.RoomAmbience)):
+		cfg.RoomAmbience = DefaultSpatialRoomAmbience
+	case cfg.RoomAmbience < 0:
+		cfg.RoomAmbience = 0
+	case cfg.RoomAmbience > 1.0:
+		cfg.RoomAmbience = 1.0
+	}
+	return cfg
+}
+
 type AudioConfig struct {
-	DeviceID              string           `json:"device_id"`
-	DeviceName            string           `json:"device_name"`
-	Volume                float32          `json:"volume"`                             // 0.0 to 1.0
-	Outputs               []AudioOutputDef `json:"outputs,omitempty"`                  // optional named secondary playback outputs
-	MicGateMode           string           `json:"mic_gate_mode,omitempty"`            // "off", "duck", "pause"
-	MicDeviceID           string           `json:"mic_device_id,omitempty"`            // capture device ID hex (empty = system default)
-	MicDeviceName         string           `json:"mic_device_name,omitempty"`          // capture device display name
-	MicThresholdDB        float32          `json:"mic_threshold_db,omitempty"`         // RMS activation threshold in dBFS (default -35.0)
-	MicDuckLevel          float32          `json:"mic_duck_level,omitempty"`           // ducked volume multiplier 0.05..0.80 (default 0.20)
-	MicReleaseMs          int              `json:"mic_release_ms,omitempty"`           // release hold delay in ms (default 600)
-	OBSMicMuteSyncEnabled bool             `json:"obs_mic_mute_sync_enabled,omitempty"` // mute TownCrier mic across app when OBS input is muted
-	OBSMicMuteSyncInput   string           `json:"obs_mic_mute_sync_input,omitempty"`   // OBS audio input name to mirror mute state from
+	DeviceID              string             `json:"device_id"`
+	DeviceName            string             `json:"device_name"`
+	Volume                float32            `json:"volume"`                             // 0.0 to 1.0
+	Outputs               []AudioOutputDef   `json:"outputs,omitempty"`                  // optional named secondary playback outputs
+	SpatialAudio          SpatialAudioConfig `json:"spatial_audio"`                      // binaural 3D audience spatialization
+	MicGateMode           string             `json:"mic_gate_mode,omitempty"`            // "off", "duck", "pause"
+	MicDeviceID           string             `json:"mic_device_id,omitempty"`            // capture device ID hex (empty = system default)
+	MicDeviceName         string             `json:"mic_device_name,omitempty"`          // capture device display name
+	MicThresholdDB        float32            `json:"mic_threshold_db,omitempty"`         // RMS activation threshold in dBFS (default -35.0)
+	MicDuckLevel          float32            `json:"mic_duck_level,omitempty"`           // ducked volume multiplier 0.05..0.80 (default 0.20)
+	MicReleaseMs          int                `json:"mic_release_ms,omitempty"`           // release hold delay in ms (default 600)
+	OBSMicMuteSyncEnabled bool               `json:"obs_mic_mute_sync_enabled,omitempty"` // mute TownCrier mic across app when OBS input is muted
+	OBSMicMuteSyncInput   string             `json:"obs_mic_mute_sync_input,omitempty"`   // OBS audio input name to mirror mute state from
 }
 
 // NormalizeAudioOutputs validates, deduplicates, and clamps volumes across named AudioConfig.Outputs.
@@ -2081,9 +2128,16 @@ func DefaultConfig() *Config {
 			CheckOnStartup: true,
 		},
 		Audio: AudioConfig{
-			DeviceID:       "",
-			DeviceName:     "",
-			Volume:         1.0,
+			DeviceID:   "",
+			DeviceName: "",
+			Volume:     1.0,
+			SpatialAudio: SpatialAudioConfig{
+				Enabled:          false,
+				StageWidthDeg:    DefaultSpatialStageWidthDeg,
+				DistanceM:        DefaultSpatialDistanceM,
+				RoomAmbience:     DefaultSpatialRoomAmbience,
+				SpatializeAlerts: false,
+			},
 			MicGateMode:    MicGateModeOff,
 			MicDeviceID:    "",
 			MicDeviceName:  "",
@@ -3135,6 +3189,7 @@ func migrate(cfg *Config) error {
 		cfg.TTS.IdleTimeoutSeconds = DefaultIdleTimeoutSeconds
 	}
 	cfg.Audio.Outputs = NormalizeAudioOutputs(cfg.Audio.Outputs)
+	cfg.Audio.SpatialAudio = NormalizeSpatialAudioConfig(cfg.Audio.SpatialAudio)
 	cfg.Audio.MicGateMode = NormalizeMicGateMode(cfg.Audio.MicGateMode)
 	if cfg.Audio.MicThresholdDB == 0 || cfg.Audio.MicThresholdDB < -58.0 || cfg.Audio.MicThresholdDB > -5.0 {
 		cfg.Audio.MicThresholdDB = DefaultMicThresholdDB

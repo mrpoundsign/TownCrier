@@ -50,9 +50,10 @@ var (
 
 // Session coordinates application state, configuration, secrets, and subsystems.
 type Session struct {
-	mu      sync.RWMutex
-	running bool
-	closed  atomic.Bool
+	mu       sync.RWMutex
+	running  bool
+	closed   atomic.Bool
+	panicGen atomic.Uint64
 
 	cfg     *config.Config
 	secrets secrets.Store
@@ -399,6 +400,8 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 
 	s.queue = queue.NewQueue(nil, nil, s.Config)
 	s.queue.SetPlayerResolver(s.resolveOutputPlayer)
+	s.queue.SetOnPanic(s.panicExtraAudioOutputs)
+	s.queue.SetOnPanicCleared(s.resetPanicExtraAudioOutputs)
 	s.queue.SetMicGateFunc(s.IsMicGatePausing)
 	s.queue.SetOnItemOutcome(func(item *queue.Item, spoken bool, outcome string, detail string) {
 		if item == nil {
@@ -2000,6 +2003,7 @@ func (s *Session) SetEventLogger(mgr *eventlog.Manager) {
 	case startedNew && activeSID > 0:
 		if s.router != nil {
 			s.router.ResetChatterVoices()
+			s.router.ResetChatterPositions()
 		}
 		if s.applyStreamStartResetLocked(activeSID, activeStartedAt, liveIdent) && s.wsServer != nil && s.wsServer.IsRunning() {
 			s.wsServer.BroadcastOverlayChatReload(activeSID)
@@ -2591,6 +2595,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 	case startedNewStreamSession:
 		if s.router != nil {
 			s.router.ResetChatterVoices()
+			s.router.ResetChatterPositions()
 		}
 		resetCommitted = s.applyStreamStartResetLocked(newSessionID, sessionStartedAt, allLiveIdent)
 	case bindExistingRun:
@@ -2733,8 +2738,13 @@ func (s *Session) Panic() {
 	}
 	if s.queue != nil {
 		s.queue.Panic()
+	} else {
+		s.panicGen.Add(1)
+		if p := s.Player(); p != nil {
+			p.PanicStop()
+		}
+		s.panicExtraAudioOutputs()
 	}
-	s.panicExtraAudioOutputs()
 	s.ClearVoiceSubtitles()
 }
 
@@ -2745,8 +2755,12 @@ func (s *Session) ClearPanic() {
 	}
 	if s.queue != nil {
 		s.queue.ClearPanic()
+	} else {
+		if p := s.Player(); p != nil {
+			p.ResetPanic()
+		}
+		s.resetPanicExtraAudioOutputs()
 	}
-	s.resetPanicExtraAudioOutputs()
 }
 
 // TogglePanic toggles Emergency Panic Mute mode on or off, returning the new panicked state.
@@ -2754,20 +2768,24 @@ func (s *Session) TogglePanic() bool {
 	if s.router != nil {
 		s.router.ResetSpeaker()
 	}
-	if s.queue != nil {
-		panicked := s.queue.TogglePanic()
-		if panicked {
-			s.panicExtraAudioOutputs()
-			s.ClearVoiceSubtitles()
-			if s.botEngine != nil {
-				s.botEngine.ClearQueues()
-			}
-		} else {
-			s.resetPanicExtraAudioOutputs()
-		}
-		return panicked
+	if s.queue == nil {
+		return false
 	}
-	return false
+	panicked := s.queue.TogglePanic()
+	if panicked {
+		s.ClearVoiceSubtitles()
+		if s.botEngine != nil {
+			s.botEngine.ClearQueues()
+		}
+	}
+	return panicked
+}
+
+func (s *Session) panicEpoch() uint64 {
+	if s.queue != nil {
+		return s.queue.PanicEpoch()
+	}
+	return s.panicGen.Load()
 }
 
 // IsPanicked returns true if Emergency Panic Mute mode is currently latched active.
@@ -3949,6 +3967,18 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	// 8. Record initial PassedFilters=true / Queued log entry before enqueueing so fast queue callbacks find the row
 	s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, sanitizedText, resolved.VoiceID, resolved.Speed, true, eventlog.OutcomeQueued, ""))
 
+	var spatialPos *audio.SpatialPosition
+	if cfg.Audio.SpatialAudio.Enabled && !s.IsPanicked() && s.router != nil {
+		if seat := s.router.AssignChatterPosition(event, cfg); seat != nil {
+			az, el, dist := seat.PositionAtDistance(cfg.Audio.SpatialAudio.StageWidthDeg, cfg.Audio.SpatialAudio.DistanceM)
+			spatialPos = &audio.SpatialPosition{
+				AzimuthDeg:   az,
+				ElevationDeg: el,
+				DistanceM:    dist,
+			}
+		}
+	}
+
 	// 9. Enqueue for speech synthesis
 	item := &queue.Item{
 		ID:       event.ID,
@@ -3957,6 +3987,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		VoiceID:  resolved.VoiceID,
 		Speed:    resolved.Speed,
 		Priority: priority,
+		Spatial:  spatialPos,
 	}
 
 	log.Printf("[Session] Enqueued speech item: %q (voice=%s, speed=%.2f, priority=%d)", sanitizedText, item.VoiceID, item.Speed, priority)

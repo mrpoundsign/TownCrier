@@ -367,6 +367,17 @@ type SettingsView struct {
 	globalVoiceCard                      *SectionCard
 	audioInputCard                       *SectionCard
 	audioCard                            *SectionCard
+	spatialAudioCard                     *SectionCard
+	spatialEnabledCheck                  *widget.Check
+	spatialWidthSlider                   *widget.Slider
+	spatialWidthLabel                    *widget.Label
+	spatialDistanceSlider                *widget.Slider
+	spatialDistanceLabel                 *widget.Label
+	spatialAmbienceSlider                *widget.Slider
+	spatialAmbienceLabel                 *widget.Label
+	spatialAlertsCheck                   *widget.Check
+	spatialTestBtn                       *widget.Button
+	spatialTesting                       atomic.Bool
 	soundsAlertsCard                     *SectionCard
 	micGateCard                          *SectionCard
 	audioInputMicBar                     *LevelMeter
@@ -1450,6 +1461,7 @@ func (v *SettingsView) SyncFromConfig() {
 		v.startMinimizedCheck.SetChecked(v.cfg.Tray.StartMinimizedToTray)
 	}
 	v.syncMicGateControlsFromConfig()
+	v.syncSpatialAudioControlsFromConfig()
 	v.refreshExtraOutputs()
 	if v.globalVoiceField != nil {
 		v.globalVoiceField.SetVoiceAndSpeed(v.cfg.GlobalChatRules.DefaultVoice, v.cfg.GlobalChatRules.DefaultSpeed)
@@ -1795,6 +1807,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	trayCard := v.buildTrayCard()
 	v.globalVoiceCard = v.buildGlobalVoiceCard()
 	v.audioCard, v.micGateCard = v.buildAudioCards()
+	v.spatialAudioCard = v.buildSpatialAudioCard()
 	botsCard := v.buildBotsCard()
 	displayCard := v.buildDisplayCard()
 	backupCard, dataSafetyCard := v.buildBackupCards()
@@ -1895,7 +1908,7 @@ func (v *SettingsView) Build() fyne.CanvasObject {
 	v.vsOBSMuteCard = v.buildOBSMicMuteCard()
 	v.audioDevicesPanel = newPagedSectionPanel([]panelSection{
 		{Label: "Input", Target: container.NewVBox(v.audioInputCard, newPaddingBox(0, 6, 0, 0, v.vsOBSMuteCard))},
-		{Label: "Output", Target: v.audioCard},
+		{Label: "Output", Target: container.NewVBox(v.audioCard, newPaddingBox(0, 6, 0, 0, v.spatialAudioCard))},
 		{Label: "Sounds & Alerts", Target: v.soundsAlertsCard},
 	})
 	v.refreshMicMuteControls()
@@ -4876,6 +4889,227 @@ func (v *SettingsView) buildAudioCards() (*SectionCard, *SectionCard) {
 	)
 
 	return playbackCard, micGateCard
+}
+
+func formatSpatialWidthLabel(deg float64) string {
+	d := int(math.Round(deg))
+	tag := "Standard"
+	switch {
+	case d <= 45:
+		tag = "Narrow"
+	case d > 75:
+		tag = "Wide"
+	}
+	return fmt.Sprintf("±%d° (%s)", d, tag)
+}
+
+func formatSpatialDistanceLabel(m float64) string {
+	var tag string
+	switch {
+	case m <= 1.5:
+		tag = "Close"
+	case m <= 3.0:
+		tag = "Medium"
+	case m <= 4.5:
+		tag = "Far"
+	default:
+		tag = "Very Far"
+	}
+	return fmt.Sprintf("%.1f m (%s)", m, tag)
+}
+
+func formatSpatialAmbienceLabel(pct float64) string {
+	p := int(math.Round(pct))
+	var tag string
+	switch {
+	case p <= 0:
+		tag = "Dry"
+	case p <= 35:
+		tag = "Subtle"
+	case p <= 70:
+		tag = "Studio"
+	default:
+		tag = "Lively Room"
+	}
+	return fmt.Sprintf("%d%% (%s)", p, tag)
+}
+
+func (v *SettingsView) buildSpatialAudioCard() *SectionCard {
+	spatialCfg := config.NormalizeSpatialAudioConfig(v.readConfig().Audio.SpatialAudio)
+
+	v.spatialEnabledCheck = widget.NewCheck("Enable 3D Audience Spatial Audio", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.Audio.SpatialAudio.Enabled = checked
+		})
+		v.syncSpatialAudioEnablement(checked)
+		if checked {
+			v.setStatus("3D Audience Spatial Audio enabled.")
+		} else {
+			v.setStatus("3D Audience Spatial Audio disabled.")
+		}
+	})
+	v.spatialEnabledCheck.SetChecked(spatialCfg.Enabled)
+
+	v.spatialWidthLabel = widget.NewLabel(formatSpatialWidthLabel(float64(spatialCfg.StageWidthDeg)))
+	v.spatialWidthSlider = widget.NewSlider(float64(config.MinSpatialStageWidthDeg), float64(config.MaxSpatialStageWidthDeg))
+	v.spatialWidthSlider.Step = 5
+	v.spatialWidthSlider.SetValue(float64(spatialCfg.StageWidthDeg))
+	v.spatialWidthSlider.OnChanged = func(val float64) {
+		v.spatialWidthLabel.SetText(formatSpatialWidthLabel(val))
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.Audio.SpatialAudio.StageWidthDeg = float32(math.Round(val))
+		})
+	}
+
+	v.spatialDistanceLabel = widget.NewLabel(formatSpatialDistanceLabel(float64(spatialCfg.DistanceM)))
+	v.spatialDistanceSlider = widget.NewSlider(float64(config.MinSpatialDistanceM), float64(config.MaxSpatialDistanceM))
+	v.spatialDistanceSlider.Step = 0.5
+	v.spatialDistanceSlider.SetValue(float64(spatialCfg.DistanceM))
+	v.spatialDistanceSlider.OnChanged = func(val float64) {
+		rounded := math.Round(val*2.0) / 2.0
+		v.spatialDistanceLabel.SetText(formatSpatialDistanceLabel(rounded))
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.Audio.SpatialAudio.DistanceM = float32(rounded)
+		})
+	}
+
+	initAmbPct := math.Round(float64(spatialCfg.RoomAmbience) * 100.0)
+	v.spatialAmbienceLabel = widget.NewLabel(formatSpatialAmbienceLabel(initAmbPct))
+	v.spatialAmbienceSlider = widget.NewSlider(0, 100)
+	v.spatialAmbienceSlider.Step = 5
+	v.spatialAmbienceSlider.SetValue(initAmbPct)
+	v.spatialAmbienceSlider.OnChanged = func(val float64) {
+		v.spatialAmbienceLabel.SetText(formatSpatialAmbienceLabel(val))
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.Audio.SpatialAudio.RoomAmbience = float32(math.Round(val)) / 100.0
+		})
+	}
+
+	v.spatialAlertsCheck = widget.NewCheck("Spatialize alerts & events (otherwise front-and-center)", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.Audio.SpatialAudio.SpatializeAlerts = checked
+		})
+	})
+	v.spatialAlertsCheck.SetChecked(spatialCfg.SpatializeAlerts)
+
+	v.spatialTestBtn = widget.NewButtonWithIcon("Test 3D Sweep", theme.MediaPlayIcon(), func() {
+		if v.session == nil {
+			v.setStatus("3D audio sweep requires an active session.")
+			return
+		}
+		if !v.spatialTesting.CompareAndSwap(false, true) {
+			return
+		}
+		v.setStatus("Playing 3D spatial sweep (Front Left → Center → Back Row Right → Front Right)...")
+		go func() {
+			defer v.spatialTesting.Store(false)
+			err := v.session.TestSpatialAudioSweep(context.Background())
+			switch {
+			case errors.Is(err, app.ErrSpatialSweepInterrupted):
+				v.setStatus("3D spatial sweep interrupted (Emergency Panic Mute active).")
+			case errors.Is(err, app.ErrSpatialSweepPaused):
+				v.setStatus("Resume speech before running the 3D spatial sweep.")
+			case err != nil:
+				v.setStatus("Warning: 3D spatial sweep failed: " + err.Error())
+			default:
+				v.setStatus("Completed 3D spatial sweep.")
+			}
+		}()
+	})
+
+	note := widget.NewLabel("Designed for headphones: each chatter is pinned to a consistent seat in front of you via MIT KEMAR HRTF on the active output device (so OBS captures the exact same mix).")
+	note.Wrapping = fyne.TextWrapWord
+
+	v.syncSpatialAudioEnablement(spatialCfg.Enabled)
+
+	return NewSectionCard(
+		"3D Audience Spatial Audio (Headphones)",
+		"Place each chatter at a unique, consistent seat in front of you using MIT KEMAR binaural HRTF",
+		NewSubgroupBox(container.NewVBox(
+			container.NewBorder(nil, nil, nil, v.spatialTestBtn, v.spatialEnabledCheck),
+			NewFormRow(136, "Stage Width:", container.NewBorder(nil, nil, nil, v.spatialWidthLabel, v.spatialWidthSlider)),
+			NewFormRow(136, "Audience Distance:", container.NewBorder(nil, nil, nil, v.spatialDistanceLabel, v.spatialDistanceSlider)),
+			NewFormRow(136, "Room Ambience:", container.NewBorder(nil, nil, nil, v.spatialAmbienceLabel, v.spatialAmbienceSlider)),
+			v.spatialAlertsCheck,
+			container.NewThemeOverride(note, sharedMutedTextTheme),
+		)),
+	)
+}
+
+func (v *SettingsView) syncSpatialAudioEnablement(enabled bool) {
+	if v.spatialWidthSlider != nil {
+		if enabled {
+			v.spatialWidthSlider.Enable()
+		} else {
+			v.spatialWidthSlider.Disable()
+		}
+	}
+	if v.spatialDistanceSlider != nil {
+		if enabled {
+			v.spatialDistanceSlider.Enable()
+		} else {
+			v.spatialDistanceSlider.Disable()
+		}
+	}
+	if v.spatialAmbienceSlider != nil {
+		if enabled {
+			v.spatialAmbienceSlider.Enable()
+		} else {
+			v.spatialAmbienceSlider.Disable()
+		}
+	}
+	if v.spatialAlertsCheck != nil {
+		if enabled {
+			v.spatialAlertsCheck.Enable()
+		} else {
+			v.spatialAlertsCheck.Disable()
+		}
+	}
+}
+
+func (v *SettingsView) syncSpatialAudioControlsFromConfig() {
+	spatialCfg := config.NormalizeSpatialAudioConfig(v.readConfig().Audio.SpatialAudio)
+	if v.spatialEnabledCheck != nil {
+		v.spatialEnabledCheck.SetChecked(spatialCfg.Enabled)
+	}
+	if v.spatialWidthSlider != nil {
+		v.spatialWidthSlider.SetValue(float64(spatialCfg.StageWidthDeg))
+	}
+	if v.spatialWidthLabel != nil {
+		v.spatialWidthLabel.SetText(formatSpatialWidthLabel(float64(spatialCfg.StageWidthDeg)))
+	}
+	if v.spatialDistanceSlider != nil {
+		v.spatialDistanceSlider.SetValue(float64(spatialCfg.DistanceM))
+	}
+	if v.spatialDistanceLabel != nil {
+		v.spatialDistanceLabel.SetText(formatSpatialDistanceLabel(float64(spatialCfg.DistanceM)))
+	}
+	ambPct := math.Round(float64(spatialCfg.RoomAmbience) * 100.0)
+	if v.spatialAmbienceSlider != nil {
+		v.spatialAmbienceSlider.SetValue(ambPct)
+	}
+	if v.spatialAmbienceLabel != nil {
+		v.spatialAmbienceLabel.SetText(formatSpatialAmbienceLabel(ambPct))
+	}
+	if v.spatialAlertsCheck != nil {
+		v.spatialAlertsCheck.SetChecked(spatialCfg.SpatializeAlerts)
+	}
+	v.syncSpatialAudioEnablement(spatialCfg.Enabled)
 }
 
 func (v *SettingsView) buildSoundsAlertsCard() *SectionCard {

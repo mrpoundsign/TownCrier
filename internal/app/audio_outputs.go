@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -261,4 +262,190 @@ func (s *Session) PlaySoundWithOptions(ctx context.Context, outputID, presetID, 
 func (s *Session) TestAudioOutput(outputID string) error {
 	_, err := s.PlaySoundWithOptions(context.Background(), outputID, "gentle_chime", "", 1.0, false)
 	return err
+}
+
+var (
+	// ErrSpatialSweepInterrupted is returned when Emergency Panic Mute interrupts a 3D sweep test.
+	ErrSpatialSweepInterrupted = errors.New("3D spatial sweep interrupted by Emergency Panic Mute")
+	// ErrSpatialSweepPaused is returned when speech is paused on the primary player before or during a 3D sweep test.
+	ErrSpatialSweepPaused = errors.New("resume speech before running the 3D spatial sweep")
+)
+
+// TestSpatialAudioSweep plays sequential spatialized cues (Front Left -> Center -> Back Row Right -> Front Right)
+// using the configured stage width and room ambience on the primary audio player.
+func (s *Session) TestSpatialAudioSweep(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.IsPanicked() {
+		return ErrSpatialSweepInterrupted
+	}
+	player := s.Player()
+	if player == nil {
+		return errors.New("audio player unavailable")
+	}
+	if player.IsPaused() {
+		return ErrSpatialSweepPaused
+	}
+
+	stageWidth := config.DefaultSpatialStageWidthDeg
+	baseDist := config.DefaultSpatialDistanceM
+	ambience := config.DefaultSpatialRoomAmbience
+	voice := "af_bella"
+	var speed float32 = 1.0
+	if cfg := s.Config(); cfg != nil {
+		spatial := config.NormalizeSpatialAudioConfig(cfg.Audio.SpatialAudio)
+		stageWidth = spatial.StageWidthDeg
+		baseDist = spatial.DistanceM
+		ambience = spatial.RoomAmbience
+		if v := strings.TrimSpace(cfg.GlobalChatRules.DefaultVoice); v != "" {
+			voice = v
+		}
+		if cfg.GlobalChatRules.DefaultSpeed > 0 {
+			speed = cfg.GlobalChatRules.DefaultSpeed
+		}
+	}
+
+	frontRowDist := min(max(baseDist*0.70, float32(0.9)), float32(6.0))
+	backRowDist := min(max(baseDist*1.50, float32(1.4)), float32(7.5))
+
+	cues := []struct {
+		text string
+		pos  audio.SpatialPosition
+	}{
+		{
+			text: "Front row, on your left.",
+			pos:  audio.SpatialPosition{AzimuthDeg: -stageWidth * 0.85, ElevationDeg: -4.0, DistanceM: frontRowDist},
+		},
+		{
+			text: "Center stage, right ahead.",
+			pos:  audio.SpatialPosition{AzimuthDeg: 0.0, ElevationDeg: 0.0, DistanceM: baseDist},
+		},
+		{
+			text: "Further back, on your right.",
+			pos:  audio.SpatialPosition{AzimuthDeg: stageWidth * 0.70, ElevationDeg: 14.0, DistanceM: backRowDist},
+		},
+		{
+			text: "Front row, on your right.",
+			pos:  audio.SpatialPosition{AzimuthDeg: stageWidth * 0.85, ElevationDeg: -4.0, DistanceM: frontRowDist},
+		},
+	}
+
+	if s.IsPanicked() {
+		return ErrSpatialSweepInterrupted
+	}
+	startEpoch := s.panicEpoch()
+
+	eng := s.Engine()
+	for i, cue := range cues {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if s.IsPanicked() || s.panicEpoch() != startEpoch {
+			return ErrSpatialSweepInterrupted
+		}
+		if player.IsPaused() {
+			return ErrSpatialSweepPaused
+		}
+
+		var samples []float32
+		sr := 24000
+		if eng != nil {
+			if synthSamples, synthSR, err := eng.Synthesize(cue.text, voice, speed); err == nil && len(synthSamples) > 0 {
+				if prepSamples, prepSR, prepErr := audio.PrepareSpatialPCM(synthSamples, synthSR); prepErr == nil {
+					samples = prepSamples
+					sr = prepSR
+				}
+			}
+		}
+		if len(samples) == 0 {
+			samples = synthesizeSpatialTestTone(sr)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if s.IsPanicked() || s.panicEpoch() != startEpoch {
+			return ErrSpatialSweepInterrupted
+		}
+		if player.IsPaused() {
+			return ErrSpatialSweepPaused
+		}
+
+		if err := player.PlayWithOptions(samples, sr, audio.PlayOptions{
+			Gain: 1.0,
+			Spatial: &audio.SpatialOptions{
+				Position:     cue.pos,
+				RoomAmbience: ambience,
+				Gain:         1.0,
+			},
+		}); err != nil {
+			return err
+		}
+
+		if s.IsPanicked() || s.panicEpoch() != startEpoch {
+			return ErrSpatialSweepInterrupted
+		}
+		if err := waitPlayerSweepCue(ctx, s, player, startEpoch); err != nil {
+			return err
+		}
+		if i < len(cues)-1 {
+			pauseTimer := time.NewTimer(120 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				pauseTimer.Stop()
+				return ctx.Err()
+			case <-pauseTimer.C:
+			}
+		}
+	}
+	return nil
+}
+
+func waitPlayerSweepCue(ctx context.Context, s *Session, player audio.Player, startEpoch uint64) error {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for player.IsPlaying() {
+		if s.IsPanicked() || s.panicEpoch() != startEpoch {
+			return ErrSpatialSweepInterrupted
+		}
+		if player.IsPaused() {
+			return ErrSpatialSweepPaused
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+	if s.IsPanicked() || s.panicEpoch() != startEpoch {
+		return ErrSpatialSweepInterrupted
+	}
+	return ctx.Err()
+}
+
+func synthesizeSpatialTestTone(sampleRate int) []float32 {
+	if sampleRate <= 0 {
+		sampleRate = 24000
+	}
+	n := sampleRate * 35 / 100 // 350ms
+	out := make([]float32, n)
+	fade := max(1, sampleRate/50) // 20ms fade in/out
+	for i := range n {
+		t := float64(i) / float64(sampleRate)
+		env := 1.0
+		if i < fade {
+			env = float64(i) / float64(fade)
+		} else if i >= n-fade {
+			env = float64(n-1-i) / float64(fade)
+		}
+		// Rich vocal-band harmonic stack so HRTF head-shadow and pinna notches are clearly audible.
+		sig := 0.22*math.Sin(2*math.Pi*220*t) +
+			0.20*math.Sin(2*math.Pi*440*t) +
+			0.16*math.Sin(2*math.Pi*880*t) +
+			0.12*math.Sin(2*math.Pi*1450*t) +
+			0.09*math.Sin(2*math.Pi*2400*t) +
+			0.06*math.Sin(2*math.Pi*3600*t)
+		out[i] = float32(sig * env * 0.7)
+	}
+	return out
 }

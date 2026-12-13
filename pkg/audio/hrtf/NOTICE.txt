@@ -1,0 +1,10 @@
+MIT KEMAR HRTF Dataset
+======================
+
+Gardner, W. G., and Martin, K. D., "HRTF Measurements of a KEMAR Dummy-Head Microphone,"
+MIT Media Lab Perceptual Computing Technical Report #280, May 1994.
+
+Copyright 1994 by the MIT Media Lab.
+Provided without any usage restrictions.
+
+Source: https://sound.media.mit.edu/resources/KEMAR.html

@@ -20,10 +20,11 @@ var (
 	ErrDeviceClosed = errors.New("audio device is closed")
 )
 
-// PlayOptions configures per-utterance gain and constant-power stereo panning.
+// PlayOptions configures per-utterance gain, constant-power stereo panning, and optional 3D spatialization.
 type PlayOptions struct {
-	Gain float32 // Multiplier (<= 0 defaults to 1.0; clamped to [0.0, 2.0])
-	Pan  float32 // -1.0 (full left) .. 0.0 (center) .. +1.0 (full right)
+	Gain    float32         // Multiplier (<= 0 defaults to 1.0; clamped to [0.0, 2.0])
+	Pan     float32         // -1.0 (full left) .. 0.0 (center) .. +1.0 (full right)
+	Spatial *SpatialOptions // Optional binaural 3D spatialization (overrides Pan when set)
 }
 
 // Player defines the contract for audio playback and panic control.
@@ -54,6 +55,11 @@ type DuckablePlayer interface {
 	DuckMultiplier() float32
 }
 
+// StereoPlayer is an optional extension of Player for queueing pre-spatialized interleaved stereo PCM.
+type StereoPlayer interface {
+	PlayStereo(interleavedStereo []float32, sampleRate int) error
+}
+
 // DevicePlayer implements Player using miniaudio via malgo.
 type DevicePlayer struct {
 	ctx          *malgo.AllocatedContext
@@ -69,6 +75,8 @@ type DevicePlayer struct {
 	pendingBoundary    bool
 	paused             atomic.Bool
 	aborted            atomic.Bool
+	panicked           atomic.Bool
+	panicEpoch         atomic.Uint64
 	closed             bool
 	closedAtomic       atomic.Bool
 	volumeBits         atomic.Uint32
@@ -320,6 +328,35 @@ func ResamplePCM(samples []float32, srcRate, dstRate int) []float32 {
 	return out
 }
 
+// ResampleStereoPCM converts interleaved 2-channel stereo float32 PCM samples from srcRate to dstRate.
+func ResampleStereoPCM(interleaved []float32, srcRate, dstRate int) []float32 {
+	frames := len(interleaved) / 2
+	if frames == 0 || srcRate <= 0 || dstRate <= 0 || srcRate == dstRate {
+		return interleaved
+	}
+	ratio := float64(srcRate) / float64(dstRate)
+	outFrames := int(float64(frames) / ratio)
+	if outFrames <= 0 {
+		return interleaved
+	}
+	out := make([]float32, outFrames*2)
+	lastFrame := frames - 1
+	for i := range outFrames {
+		srcPos := float64(i) * ratio
+		idx := int(srcPos)
+		if idx >= lastFrame {
+			out[i*2] = interleaved[lastFrame*2]
+			out[i*2+1] = interleaved[lastFrame*2+1]
+			continue
+		}
+		frac := float32(srcPos - float64(idx))
+		inv := 1.0 - frac
+		out[i*2] = interleaved[idx*2]*inv + interleaved[(idx+1)*2]*frac
+		out[i*2+1] = interleaved[idx*2+1]*inv + interleaved[(idx+1)*2+1]*frac
+	}
+	return out
+}
+
 // PanMonoToStereo converts mono float32 PCM samples into interleaved 2-channel stereo [L, R, L, R, ...]
 // using constant-power stereo panning normalized so Pan == 0.0 yields 1.0 * gain on both channels.
 func PanMonoToStereo(mono []float32, gain, pan float32) (leftGain, rightGain float32, stereo []float32) {
@@ -365,15 +402,7 @@ func (p *DevicePlayer) flushBufferLocked() {
 	p.pendingBoundary = false
 }
 
-// Play queues PCM float32 samples into the player at center pan and unity gain,
-// automatically resampling if sampleRate differs from device sampleRate.
-func (p *DevicePlayer) Play(samples []float32, sampleRate int) error {
-	return p.PlayWithOptions(samples, sampleRate, PlayOptions{Gain: 1.0, Pan: 0.0})
-}
-
-// PlayWithOptions queues mono PCM float32 samples into the player with per-utterance gain and stereo panning,
-// automatically resampling if sampleRate differs from device sampleRate.
-func (p *DevicePlayer) PlayWithOptions(samples []float32, sampleRate int, opts PlayOptions) error {
+func (p *DevicePlayer) recoverStoppedDeviceIfNeeded() {
 	if p.deviceStopped.Load() && (p.ctx != nil || p.reinitFn != nil) {
 		if p.recovering.CompareAndSwap(false, true) {
 			if err := p.reinitPlaybackDevice(); err != nil {
@@ -384,18 +413,17 @@ func (p *DevicePlayer) PlayWithOptions(samples []float32, sampleRate int, opts P
 			p.recovering.Store(false)
 		}
 	}
+}
 
-	if sampleRate > 0 && p.sampleRate > 0 && sampleRate != int(p.sampleRate) {
-		samples = ResamplePCM(samples, sampleRate, int(p.sampleRate))
-	}
-
-	_, _, stereo := PanMonoToStereo(samples, opts.Gain, opts.Pan)
-
+func (p *DevicePlayer) enqueueStereo(stereo []float32, startEpoch uint64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.closed {
 		return ErrDeviceClosed
+	}
+	if p.panicked.Load() || p.panicEpoch.Load() != startEpoch {
+		return nil
 	}
 
 	p.aborted.Store(false)
@@ -413,6 +441,64 @@ func (p *DevicePlayer) PlayWithOptions(samples []float32, sampleRate int, opts P
 	}
 	p.buffer = append(p.buffer, stereo...)
 	return nil
+}
+
+// Play queues PCM float32 samples into the player at center pan and unity gain,
+// automatically resampling if sampleRate differs from device sampleRate.
+func (p *DevicePlayer) Play(samples []float32, sampleRate int) error {
+	return p.PlayWithOptions(samples, sampleRate, PlayOptions{Gain: 1.0, Pan: 0.0})
+}
+
+// PlayWithOptions queues mono PCM float32 samples into the player with per-utterance gain, stereo panning,
+// or optional binaural 3D spatialization, automatically resampling if sampleRate differs from device sampleRate.
+func (p *DevicePlayer) PlayWithOptions(samples []float32, sampleRate int, opts PlayOptions) error {
+	startEpoch := p.panicEpoch.Load()
+	if p.panicked.Load() {
+		return nil
+	}
+	p.recoverStoppedDeviceIfNeeded()
+
+	targetRate := sampleRate
+	if p.sampleRate > 0 {
+		targetRate = int(p.sampleRate)
+	}
+	if sampleRate > 0 && targetRate > 0 && sampleRate != targetRate {
+		samples = ResamplePCM(samples, sampleRate, targetRate)
+	}
+
+	var stereo []float32
+	if opts.Spatial != nil {
+		spatial := *opts.Spatial
+		if spatial.Gain <= 0 {
+			spatial.Gain = opts.Gain
+		}
+		stereo = SpatializeMonoToStereo(samples, targetRate, spatial)
+	} else {
+		_, _, stereo = PanMonoToStereo(samples, opts.Gain, opts.Pan)
+	}
+
+	return p.enqueueStereo(stereo, startEpoch)
+}
+
+// PlayStereo queues pre-spatialized interleaved 2-channel stereo [L, R, ...] PCM samples into the player,
+// automatically resampling if sampleRate differs from device sampleRate.
+func (p *DevicePlayer) PlayStereo(interleavedStereo []float32, sampleRate int) error {
+	if len(interleavedStereo) == 0 {
+		return nil
+	}
+	if len(interleavedStereo)%2 != 0 {
+		return fmt.Errorf("PlayStereo requires an even number of interleaved samples, got %d", len(interleavedStereo))
+	}
+	startEpoch := p.panicEpoch.Load()
+	if p.panicked.Load() {
+		return nil
+	}
+	p.recoverStoppedDeviceIfNeeded()
+
+	if sampleRate > 0 && p.sampleRate > 0 && sampleRate != int(p.sampleRate) {
+		interleavedStereo = ResampleStereoPCM(interleavedStereo, sampleRate, int(p.sampleRate))
+	}
+	return p.enqueueStereo(interleavedStereo, startEpoch)
 }
 
 // Stop executes an Emergency Panic Mute (<50ms): flushes audio queue and zeroes outputs immediately.
@@ -671,13 +757,16 @@ func (p *DevicePlayer) SwitchDevice(targetDeviceIDHex string) error {
 	return p.initDevice(targetDeviceIDHex, false)
 }
 
-// PanicStop executes an Emergency Panic Mute (<50ms): flushes audio queue and zeroes outputs immediately.
+// PanicStop executes an Emergency Panic Mute (<50ms): latches panic, advances epoch, flushes audio queue, and zeroes outputs immediately.
 func (p *DevicePlayer) PanicStop() {
+	p.panicEpoch.Add(1)
+	p.panicked.Store(true)
 	p.Stop()
 }
 
-// ResetPanic clears the emergency abort and pause flags so audio can play again.
+// ResetPanic clears the emergency panic, abort, and pause flags so audio can play again.
 func (p *DevicePlayer) ResetPanic() {
+	p.panicked.Store(false)
 	p.aborted.Store(false)
 	p.paused.Store(false)
 }

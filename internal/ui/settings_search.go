@@ -1282,6 +1282,7 @@ func settingsSearchAliases(section, subsection, setting string) string {
 	addIf("microphone gate", "mic ducking threshold release auto duck")
 	addIf("microphone input", "mic input shared audio capture device level meter")
 	addIf("audio output device", "speaker playback wasapi virtual cable headset output")
+	addIf("3d audience spatial audio", "spatial audio 3d binaural headphones hrtf audience stage width distance room ambience pan")
 	addIf("sounds & alert", "chime alert beep notification wake offline sound wav mp3")
 	addIf("offline / auto-afk fallback", "alert sound chime fallback")
 	addIf("wake phrase activation beep", "wake word wake beep chirp voice command chime")

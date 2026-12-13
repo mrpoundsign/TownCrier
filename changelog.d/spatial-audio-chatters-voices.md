@@ -1,0 +1,2 @@
+### Added
+- **3D Audience Spatial Audio (Headphones)**: Added an optional binaural output filter (`Settings -> Audio & Devices -> Output`) powered by an embedded 24 kHz diffuse-field-equalized MIT KEMAR HRTF dataset and subtle early room reflections, placing each chatter at a unique, consistent seat in front of the listener with configurable **Stage Width**, **Audience Distance**, **Room Ambience**, **Spatialize alerts & events** toggle, and a **Test 3D Sweep** preview.
