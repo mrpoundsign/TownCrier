@@ -353,6 +353,11 @@ func wasmEnvelopeTimeout(entry *pluginEntry, env *pluginv1.HostEnvelope) time.Du
 	return defaultWasmTimeout
 }
 
+type wasmDispatchResult struct {
+	env *pluginv1.PluginEnvelope
+	err error
+}
+
 func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
 	if env == nil {
 		return nil, errors.New("nil HostEnvelope")
@@ -373,19 +378,41 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 		}
 	}
 
-	waitCtx, waitCancel := context.WithTimeout(ctx, waitTimeout)
-	defer waitCancel()
-	if dispCtx, _ := b.currentDispatchContext(); dispCtx != nil {
-		stopLink := context.AfterFunc(dispCtx, waitCancel)
-		defer stopLink()
+	lockCtx, lockCancel := context.WithTimeout(ctx, waitTimeout)
+	defer lockCancel()
+	dispCtx, _ := b.currentDispatchContext()
+	if dispCtx != nil {
+		stopLockLink := context.AfterFunc(dispCtx, lockCancel)
+		defer stopLockLink()
 	}
 
-	if err := b.acquireCallLock(waitCtx); err != nil {
+	if err := b.acquireCallLock(lockCtx); err != nil {
 		return nil, err
 	}
-	defer b.releaseCallLock()
 
-	return b.dispatchLocked(waitCtx, reqBytes, guestTimeout, true)
+	// Retain b.callSem ownership inside the worker goroutine until dispatchLocked
+	// (including guest cleanup) finishes, while letting Dispatch return promptly
+	// on caller cancellation or deadline without prematurely closing b.mod.
+	callCtx, callCancel := context.WithCancel(ctx)
+	defer callCancel()
+	if dispCtx != nil {
+		stopCallLink := context.AfterFunc(dispCtx, callCancel)
+		defer stopCallLink()
+	}
+
+	resCh := make(chan wasmDispatchResult, 1)
+	go func() {
+		defer b.releaseCallLock()
+		out, callErr := b.dispatchLocked(callCtx, reqBytes, guestTimeout, true)
+		resCh <- wasmDispatchResult{env: out, err: callErr}
+	}()
+
+	select {
+	case res := <-resCh:
+		return res.env, res.err
+	case <-callCtx.Done():
+		return nil, callCtx.Err()
+	}
 }
 
 func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeout time.Duration, notifyOnFailure bool) (*pluginv1.PluginEnvelope, error) {

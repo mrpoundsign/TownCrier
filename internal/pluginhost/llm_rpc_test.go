@@ -465,7 +465,10 @@ func TestWasmPluginCallerDeadlineDoesNotCloseModule(t *testing.T) {
 	const uuid = "com.github.mrpoundsign.towncrier.test.llmplugin"
 	cfg := config.DefaultConfig()
 	entered := make(chan struct{})
-	var enteredOnce sync.Once
+	releaseHost := make(chan struct{})
+	var enteredOnce, releaseOnce, secondOnce sync.Once
+	secondStarted := make(chan struct{})
+	closeRelease := func() { releaseOnce.Do(func() { close(releaseHost) }) }
 
 	mgr := NewManager(Options{
 		BaseDir:  baseDir,
@@ -474,15 +477,18 @@ func TestWasmPluginCallerDeadlineDoesNotCloseModule(t *testing.T) {
 		Callbacks: HostCallbacks{
 			AppVersion: "v1.6.0-test",
 			GetConfig:  func() *config.Config { return cfg.Clone() },
-			OnLLMChat: func(ctx context.Context, _ string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error) {
+			OnLLMChat: func(_ context.Context, _ string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error) {
 				var prompt string
 				if len(req.GetMessages()) > 0 {
 					prompt = req.GetMessages()[0].GetContent()
 				}
 				if prompt == "deadline-me" {
 					enteredOnce.Do(func() { close(entered) })
-					<-ctx.Done()
-					return nil, ctx.Err()
+					<-releaseHost
+					return &pluginv1.LLMChatResponse{Content: "late", Model: "gemma4:12b"}, nil
+				}
+				if prompt == "after-deadline" {
+					secondOnce.Do(func() { close(secondStarted) })
 				}
 				return &pluginv1.LLMChatResponse{
 					Content: "echo:" + prompt,
@@ -493,7 +499,10 @@ func TestWasmPluginCallerDeadlineDoesNotCloseModule(t *testing.T) {
 	})
 
 	require.NoError(t, mgr.Start())
-	t.Cleanup(func() { _ = mgr.Close() })
+	t.Cleanup(func() {
+		closeRelease()
+		_ = mgr.Close()
+	})
 
 	callCtx, cancelCall := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancelCall()
@@ -514,20 +523,45 @@ func TestWasmPluginCallerDeadlineDoesNotCloseModule(t *testing.T) {
 		t.Fatal("timed out waiting for WASM plugin to enter OnLLMChat")
 	}
 
+	// Caller deadline must return promptly even while the guest/host callback is still running.
 	select {
 	case firstErr := <-firstDone:
 		require.ErrorIs(t, firstErr, context.DeadlineExceeded)
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed-out RunPluginAction did not return promptly")
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timed-out RunPluginAction did not return promptly while guest was busy")
 	}
 
-	// Caller deadline expiry during a host callback must not close the WASM module.
-	cont, upd, err := mgr.RunPluginAction(context.Background(), uuid, "ping_llm", &pluginv1.ActionArgs{
-		Args: map[string]*pluginv1.ActionValue{
-			"prompt": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "after-deadline"}},
-		},
-	})
-	require.NoError(t, err)
-	require.True(t, cont)
-	require.Equal(t, "echo:after-deadline", upd.GetArgs()["reply"].GetStringVal())
+	// While the first guest still owns the serialized call slot, a subsequent call must queue cleanly.
+	type secondResult struct {
+		cont bool
+		upd  *pluginv1.ActionArgs
+		err  error
+	}
+	secondDone := make(chan secondResult, 1)
+	go func() {
+		cont, upd, runErr := mgr.RunPluginAction(context.Background(), uuid, "ping_llm", &pluginv1.ActionArgs{
+			Args: map[string]*pluginv1.ActionValue{
+				"prompt": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "after-deadline"}},
+			},
+		})
+		secondDone <- secondResult{cont: cont, upd: upd, err: runErr}
+	}()
+
+	select {
+	case <-secondStarted:
+		t.Fatal("second call ran concurrently while first guest still owned serialized call lock")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Releasing the first callback lets it unwind without closing b.mod, freeing the lock for the second call.
+	closeRelease()
+
+	select {
+	case res := <-secondDone:
+		require.NoError(t, res.err)
+		require.True(t, res.cont)
+		require.Equal(t, "echo:after-deadline", res.upd.GetArgs()["reply"].GetStringVal())
+	case <-time.After(5 * time.Second):
+		t.Fatal("second RunPluginAction did not complete after first guest unwound")
+	}
 }
