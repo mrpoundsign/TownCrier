@@ -152,4 +152,131 @@ func TestBotTabAudioOutputDisplayMapAndSummarizeSubAction(t *testing.T) {
 		AudioOutputID: "hp",
 	})
 	require.Equal(t, `Speak TTS: "Mic is muted" -> Headphones (Private)`, sumTTS)
+
+	// ttsAudioOutputDisplayMap includes Bot / Response Output option and handles @bot sentinel.
+	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
+		c.VoiceDetection.ResponseOutputID = "hp"
+	}))
+	ttsLabels, ttsL2ID, ttsID2L := ttsAudioOutputDisplayMap(*sess.Config(), config.BotVoiceAudioOutputSentinel)
+	require.Equal(t, []string{
+		"Default (Primary Output)",
+		"Bot / Response Output (Headphones (Private))",
+		"Headphones (Private)",
+	}, ttsLabels)
+	require.Equal(t, config.BotVoiceAudioOutputSentinel, ttsL2ID["Bot / Response Output (Headphones (Private))"])
+	require.Equal(t, "Bot / Response Output (Headphones (Private))", ttsID2L[config.BotVoiceAudioOutputSentinel])
+
+	require.Equal(t, `Speak TTS (Bot Voice): "Hi" -> Bot Output (Headphones (Private))`, view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{
+		Kind:          "speak_tts",
+		Text:          "Hi",
+		VoiceMode:     config.TTSVoiceModeBot,
+		AudioOutputID: config.BotVoiceAudioOutputSentinel,
+	}))
+	require.Equal(t, `Speak TTS: "Hi" -> Headphones (Private)`, view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{
+		Kind:          "speak_tts",
+		Text:          "Hi",
+		VoiceMode:     config.TTSVoiceModeDefault,
+		AudioOutputID: "hp",
+	}))
+	require.Equal(t, "Speak TTS ("+cleanVoiceDisplayName("af_bella")+`): "Hi"`, view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{
+		Kind:      "speak_tts",
+		Text:      "Hi",
+		VoiceMode: config.TTSVoiceModeCustom,
+		VoiceID:   "af_bella",
+	}))
+
+	require.NoError(t, sess.UpdateConfig(func(c *config.Config) {
+		c.VoiceDetection.ResponseOutputID = ""
+	}))
+	require.Equal(t, `Speak TTS (Bot Voice): "Hi" -> Bot Output (Primary)`, view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{
+		Kind:          "speak_tts",
+		Text:          "Hi",
+		VoiceMode:     config.TTSVoiceModeBot,
+		AudioOutputID: config.BotVoiceAudioOutputSentinel,
+	}))
+}
+
+func TestBotSpeakTTSEditorModesAndOutputRouting(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.GlobalChatRules.DefaultVoice = "supertonic:f1"
+	cfg.GlobalChatRules.DefaultSpeed = 1.0
+	cfg.VoiceDetection.ResponseVoiceID = "bm_lewis"
+	cfg.VoiceDetection.ResponseSpeed = 1.25
+	cfg.VoiceDetection.ResponseOutputID = "hp"
+	cfg.Audio.Outputs = []config.AudioOutputDef{
+		{ID: "hp", Name: "Headphones (Private)", DeviceID: "dev-hp", DeviceName: "GoXLR Phones", Volume: 0.8},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	win := fyneApp.NewWindow("Speak TTS Editor Test")
+	defer win.Close()
+
+	// 1. Default -> Bot Voice auto-selects @bot when ResponseOutputID is configured and user hasn't touched output.
+	ed := newBotSpeakTTSEditor(win, sess, *cfg, config.BotSubActionDef{
+		ID:      "s1",
+		Kind:    "speak_tts",
+		Enabled: true,
+		Text:    "Hello %user%",
+	}, false, nil, nil)
+	require.Equal(t, botTTSSourceDefaultLabel, ed.voiceModeSelect.Selected)
+	require.Equal(t, "Default (Primary Output)", ed.outputSelect.Selected)
+
+	ed.voiceModeSelect.SetSelected(botTTSSourceBotLabel)
+	require.Equal(t, "Bot / Response Output (Headphones (Private))", ed.outputSelect.Selected)
+
+	var applied config.BotSubActionDef
+	ed.ApplyTo(&applied)
+	require.Equal(t, config.TTSVoiceModeBot, applied.VoiceMode)
+	require.Equal(t, "", applied.VoiceID)
+	require.Zero(t, applied.Speed)
+	require.Equal(t, config.BotVoiceAudioOutputSentinel, applied.AudioOutputID)
+
+	// 2. Switching to Custom Voice populates VoiceID/Speed and retains them; switching back to Default clears them.
+	ed.voiceModeSelect.SetSelected(botTTSSourceCustomLabel)
+	ed.selectedVoiceID = "af_bella"
+	ed.selectedSpeed = 0.90
+	ed.outputSelect.SetSelected("Headphones (Private)")
+	ed.ApplyTo(&applied)
+	require.Equal(t, config.TTSVoiceModeCustom, applied.VoiceMode)
+	require.Equal(t, "af_bella", applied.VoiceID)
+	require.InDelta(t, 0.90, float64(applied.Speed), 0.001)
+	require.Equal(t, "hp", applied.AudioOutputID)
+
+	// User-touched output is never overwritten when switching to Bot Voice.
+	ed.voiceModeSelect.SetSelected(botTTSSourceDefaultLabel)
+	ed.voiceModeSelect.SetSelected(botTTSSourceBotLabel)
+	require.Equal(t, "Headphones (Private)", ed.outputSelect.Selected)
+
+	ed.voiceModeSelect.SetSelected(botTTSSourceDefaultLabel)
+	ed.ApplyTo(&applied)
+	require.Equal(t, config.TTSVoiceModeDefault, applied.VoiceMode)
+	require.Equal(t, "", applied.VoiceID)
+	require.Zero(t, applied.Speed)
+
+	// 3. Opening an existing action intentionally saved as VoiceMode="bot" + AudioOutputID="" preserves Primary Output.
+	edSavedPrimary := newBotSpeakTTSEditor(win, sess, *cfg, config.BotSubActionDef{
+		ID:            "s2",
+		Kind:          "speak_tts",
+		Enabled:       true,
+		Text:          "Public bot alert",
+		VoiceMode:     config.TTSVoiceModeBot,
+		AudioOutputID: "",
+	}, false, nil, nil)
+	require.Equal(t, botTTSSourceBotLabel, edSavedPrimary.voiceModeSelect.Selected)
+	require.Equal(t, "Default (Primary Output)", edSavedPrimary.outputSelect.Selected)
+
+	// 4. Opening a legacy unset step exclusively linked to a voice command defaults to Bot Voice + @bot.
+	edLegacyVoice := newBotSpeakTTSEditor(win, sess, *cfg, config.BotSubActionDef{
+		ID:      "s3",
+		Kind:    "speak_tts",
+		Enabled: true,
+		Text:    "Voice reply",
+	}, true, nil, nil)
+	require.Equal(t, botTTSSourceBotLabel, edLegacyVoice.voiceModeSelect.Selected)
+	require.Equal(t, "Bot / Response Output (Headphones (Private))", edLegacyVoice.outputSelect.Selected)
 }

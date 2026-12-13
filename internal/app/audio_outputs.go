@@ -24,6 +24,12 @@ func (s *Session) SetExtraPlayerFactory(fn func(deviceID string) (audio.Player, 
 	s.extraPlayerFactory = fn
 }
 
+// ResolveOutputPlayer returns the audio.Player for outputID (empty = primary Audio Output).
+// Named secondary outputs are opened lazily on first use and fail closed if unavailable.
+func (s *Session) ResolveOutputPlayer(outputID string) (audio.Player, error) {
+	return s.resolveOutputPlayer(outputID)
+}
+
 func (s *Session) resolveOutputPlayer(outputID string) (audio.Player, error) {
 	clean := strings.TrimSpace(outputID)
 	if clean == "" {

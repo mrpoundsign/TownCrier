@@ -17,6 +17,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
@@ -500,6 +501,7 @@ func NewVoiceSpeedField(
 			true,
 			isMult,
 			baseSpd,
+			"",
 			f.dialogTitle,
 			f.voiceID,
 			f.speed,
@@ -555,11 +557,26 @@ func ShowVoiceSpeedDialog(
 	onSave func(voiceID string, speed float32),
 	onStatus func(msg string),
 ) {
+	ShowVoiceSpeedDialogOnOutput(w, session, "", title, initialVoice, initialSpeed, onSave, onStatus)
+}
+
+// ShowVoiceSpeedDialogOnOutput opens the voice & speed dialog and routes voice previews
+// through outputID (empty = primary Audio Output).
+func ShowVoiceSpeedDialogOnOutput(
+	w fyne.Window,
+	session *app.Session,
+	outputID string,
+	title string,
+	initialVoice string,
+	initialSpeed float32,
+	onSave func(voiceID string, speed float32),
+	onStatus func(msg string),
+) {
 	var enabledModels []string
 	if session != nil {
 		enabledModels = session.Config().TTS.EffectiveEnabledModels()
 	}
-	showVoiceSpeedDialogInternal(w, session, enabledModels, true, false, 1.0, title, initialVoice, initialSpeed, onSave, onStatus)
+	showVoiceSpeedDialogInternal(w, session, enabledModels, true, false, 1.0, outputID, title, initialVoice, initialSpeed, onSave, onStatus)
 }
 
 // ShowVoiceSpeedDialogForModels opens the voice & speed selection and preview dialog restricted strictly
@@ -574,7 +591,7 @@ func ShowVoiceSpeedDialogForModels(
 	onSave func(voiceID string, speed float32),
 	onStatus func(msg string),
 ) {
-	showVoiceSpeedDialogInternal(w, session, allowedModels, false, false, 1.0, title, initialVoice, initialSpeed, onSave, onStatus)
+	showVoiceSpeedDialogInternal(w, session, allowedModels, false, false, 1.0, "", title, initialVoice, initialSpeed, onSave, onStatus)
 }
 
 func showVoiceSpeedDialogInternal(
@@ -584,6 +601,7 @@ func showVoiceSpeedDialogInternal(
 	includeCurrentIfDisabled bool,
 	isMultiplier bool,
 	baseSpeed float32,
+	outputID string,
 	title string,
 	initialVoice string,
 	initialSpeed float32,
@@ -796,11 +814,12 @@ func showVoiceSpeedDialogInternal(
 		if isMultiplier {
 			previewSpeed = chat.ResolveEffectiveSpeed(baseSpeed, previewSpeed)
 		}
-		SynthesizeAndPlayPreview(
+		SynthesizeAndPlayPreviewOnOutput(
 			session,
 			sampleEntry.Text,
 			selectedVoice,
 			previewSpeed,
+			outputID,
 			previewBtn,
 			onStatus,
 		)
@@ -835,12 +854,26 @@ func showVoiceSpeedDialogInternal(
 	dlg.Show()
 }
 
-// SynthesizeAndPlayPreview synthesizes sample text with the given voice and speed and plays it through the session audio player.
+// SynthesizeAndPlayPreview synthesizes sample text with the given voice and speed and plays it through the primary session audio player.
 func SynthesizeAndPlayPreview(
 	session *app.Session,
 	text string,
 	voice string,
 	speed float32,
+	previewBtn *widget.Button,
+	onStatus func(msg string),
+) {
+	SynthesizeAndPlayPreviewOnOutput(session, text, voice, speed, "", previewBtn, onStatus)
+}
+
+// SynthesizeAndPlayPreviewOnOutput synthesizes sample text with the given voice and speed and plays it through outputID
+// (empty = primary Audio Output). When a non-empty outputID fails to resolve, it fails closed without falling back to primary.
+func SynthesizeAndPlayPreviewOnOutput(
+	session *app.Session,
+	text string,
+	voice string,
+	speed float32,
+	outputID string,
 	previewBtn *widget.Button,
 	onStatus func(msg string),
 ) {
@@ -862,13 +895,36 @@ func SynthesizeAndPlayPreview(
 		return
 	}
 
-	player := session.Player()
+	cleanOut := strings.TrimSpace(outputID)
 	if previewBtn != nil {
 		previewBtn.Disable()
 	}
 	reportStatus(fmt.Sprintf("Synthesizing preview with '%s'...", voice))
 
 	go func() {
+		var player audio.Player
+		if cleanOut != "" {
+			resolved, pErr := session.ResolveOutputPlayer(cleanOut)
+			if pErr != nil || resolved == nil {
+				fyne.Do(func() {
+					if previewBtn != nil {
+						previewBtn.Enable()
+					}
+					if onStatus != nil {
+						if pErr != nil {
+							onStatus(fmt.Sprintf("Audio output unavailable: %v", pErr))
+						} else {
+							onStatus(fmt.Sprintf("Audio output %q unavailable.", cleanOut))
+						}
+					}
+				})
+				return
+			}
+			player = resolved
+		} else {
+			player = session.Player()
+		}
+
 		t0 := time.Now()
 		if player != nil {
 			player.ResetPanic()

@@ -87,6 +87,9 @@ type BotTabView struct {
 	voiceWakeWindowSelect  *widget.Select
 	voiceWakeSoundCheck    *widget.Check
 	voiceResponseLbl       *widget.Label
+	voiceResponseOutSelect *widget.Select
+	voiceRespOutLabelToID  map[string]string
+	voiceRespOutIDToLabel  map[string]string
 	voiceMonitorStatusLbl  *widget.Label
 	voiceTranscriptFeedLbl *widget.Label
 	voiceTranscriptScroll  *container.Scroll
@@ -967,7 +970,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		if initSpeed <= 0 {
 			initSpeed = 1.0
 		}
-		ShowVoiceSpeedDialog(v.window, v.session, "Select Keyword Response Voice", initVoice, initSpeed, func(newVoiceID string, newSpeed float32) {
+		ShowVoiceSpeedDialogOnOutput(v.window, v.session, curVD.ResponseOutputID, "Select Bot / Response Voice", initVoice, initSpeed, func(newVoiceID string, newSpeed float32) {
 			if v.session != nil {
 				_ = v.session.UpdateConfig(func(c *config.Config) {
 					c.VoiceDetection.ResponseVoiceID = newVoiceID
@@ -979,7 +982,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			if v.onConfigChanged != nil {
 				v.onConfigChanged()
 			}
-			v.reportStatus("Keyword response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
+			v.reportStatus("Bot / response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
 		}, v.onStatus)
 	})
 	clearRespVoiceBtn := widget.NewButton("Use Default", func() {
@@ -993,8 +996,28 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		if v.onConfigChanged != nil {
 			v.onConfigChanged()
 		}
-		v.reportStatus("Keyword response voice reset to Global Default.")
+		v.reportStatus("Bot / response voice reset to Global Default.")
 	})
+
+	var respOutLabels []string
+	respOutLabels, v.voiceRespOutLabelToID, v.voiceRespOutIDToLabel = v.audioOutputDisplayMap(*cfg, cfg.VoiceDetection.ResponseOutputID)
+	v.voiceResponseOutSelect = widget.NewSelect(respOutLabels, func(selected string) {
+		if v.initializing {
+			return
+		}
+		outID := v.voiceRespOutLabelToID[selected]
+		if v.session != nil {
+			_ = v.session.UpdateConfig(func(c *config.Config) {
+				c.VoiceDetection.ResponseOutputID = outID
+				config.NormalizeVoiceDetectionConfig(&c.VoiceDetection)
+			})
+		}
+		if v.onConfigChanged != nil {
+			v.onConfigChanged()
+		}
+		v.reportStatus("Bot / response output set to " + selected)
+	})
+	v.syncVoiceResponseOutputSelect(cfg)
 
 	v.voiceMonitorStatusLbl = widget.NewLabel("Waiting for speech")
 	clearFeedBtn := widget.NewButton("Clear Feed", func() {
@@ -1043,10 +1066,18 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 	})
 	testRunBtn.Importance = widget.HighImportance
 
+	botVoiceCard := NewSectionCard(
+		"Bot Voice & Output",
+		"Default voice and configured audio output used by Bot / Response TTS actions and voice commands",
+		NewSubgroupBox(container.NewVBox(
+			NewFormRow(170, "Bot / Response Voice:", container.NewBorder(nil, nil, nil, container.NewHBox(chooseRespVoiceBtn, clearRespVoiceBtn), v.voiceResponseLbl)),
+			NewFormRow(170, "Bot / Response Output:", v.voiceResponseOutSelect),
+		)),
+	)
+
 	wakeForm := NewSubgroupBox(container.NewVBox(
 		NewFormRow(170, "Wake Phrase (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(v.voiceWakeInfoIcon, saveWakeBtn, clearWakeBtn), v.voiceWakeWordEntry)),
 		NewFormRow(170, "Armed Window:", container.NewHBox(wrapSelectMinWidth(v.voiceWakeWindowSelect, voiceWakeWindowOptions...))),
-		NewFormRow(170, "Response Voice:", container.NewBorder(nil, nil, nil, container.NewHBox(chooseRespVoiceBtn, clearRespVoiceBtn), v.voiceResponseLbl)),
 		container.NewHBox(v.voiceWakeSoundCheck, testBeepBtn),
 	))
 	feedHeader := container.NewHBox(NewBadgePill("Whisper Feed", badgeSky), layout.NewSpacer(), v.voiceMonitorStatusLbl, clearFeedBtn)
@@ -1056,7 +1087,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		"Live Whisper Monitor & Voice Command Tester",
 		"See what Whisper hears from your mic, set a wake phrase, and test command matching without waiting on audio",
 		container.NewVBox(
-			NewSubsectionHeader("Wake Phrase & Response"),
+			NewSubsectionHeader("Wake Phrase"),
 			wakeForm,
 			NewSubsectionHeader("Live Transcript Feed"),
 			feedHeader,
@@ -1072,7 +1103,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 		{Label: "Whisper Voice", Target: v.voiceBrowser.card, FillHeight: true},
 		{Label: "Live Mic Monitor", Target: monitorCard},
 	})
-	return v.commandsPanel.Root()
+	return container.NewBorder(newPaddingBox(0, 0, 0, 6, botVoiceCard), nil, nil, nil, v.commandsPanel.Root())
 }
 
 // SyncSTTStatus updates the live Whisper listening indicator in Bot -> Commands & Voice.
@@ -1184,6 +1215,29 @@ func formatVoiceEvalSummary(ev bot.VoiceTranscriptEvent) string {
 		lines = append(lines, fmt.Sprintf("• %s [%s] → %s (%s)", m.CommandName, state, m.ActionName, botOptionLabel(botVoiceMatchModeOptions, m.MatchMode)))
 	}
 	return strings.Join(lines, "\n")
+}
+
+func (v *BotTabView) syncVoiceResponseOutputSelect(fullCfg *config.Config) {
+	if v.voiceResponseOutSelect == nil {
+		return
+	}
+	var cfgVal config.Config
+	if fullCfg != nil {
+		cfgVal = *fullCfg
+	}
+	labels, l2id, id2l := v.audioOutputDisplayMap(cfgVal, cfgVal.VoiceDetection.ResponseOutputID)
+	v.voiceRespOutLabelToID = l2id
+	v.voiceRespOutIDToLabel = id2l
+	selected := id2l[""]
+	if lbl, ok := id2l[strings.TrimSpace(cfgVal.VoiceDetection.ResponseOutputID)]; ok {
+		selected = lbl
+	}
+	prevInit := v.initializing
+	v.initializing = true
+	v.voiceResponseOutSelect.Options = labels
+	v.voiceResponseOutSelect.SetSelected(selected)
+	v.voiceResponseOutSelect.Refresh()
+	v.initializing = prevInit
 }
 
 func formatVoiceResponseSummary(voiceID string, speed float32) string {
@@ -2410,7 +2464,7 @@ func summarizeSendChatPlatforms(sa config.BotSubActionDef) string {
 	return strings.Join(labels, ", ")
 }
 
-func (v *BotTabView) audioOutputDisplayMap(fullCfg config.Config, savedID string) (labels []string, labelToID map[string]string, idToLabel map[string]string) {
+func buildAudioOutputDisplayMap(fullCfg config.Config, savedID string) (labels []string, labelToID map[string]string, idToLabel map[string]string) {
 	const defaultOutputLabel = "Default (Primary Output)"
 	labels = []string{defaultOutputLabel}
 	labelToID = map[string]string{defaultOutputLabel: ""}
@@ -2460,16 +2514,51 @@ func (v *BotTabView) audioOutputDisplayMap(fullCfg config.Config, savedID string
 	return labels, labelToID, idToLabel
 }
 
+func (v *BotTabView) audioOutputDisplayMap(fullCfg config.Config, savedID string) (labels []string, labelToID map[string]string, idToLabel map[string]string) {
+	return buildAudioOutputDisplayMap(fullCfg, savedID)
+}
+
 func (v *BotTabView) audioOutputName(id string) string {
 	clean := strings.TrimSpace(id)
 	if clean == "" {
 		return ""
 	}
 	cfg := v.currentConfig()
-	if out, ok := cfg.Audio.FindAudioOutput(clean); ok && strings.TrimSpace(out.Name) != "" {
-		return out.Name
+	if clean == config.BotVoiceAudioOutputSentinel {
+		if cfg != nil {
+			if respID := strings.TrimSpace(cfg.VoiceDetection.ResponseOutputID); respID != "" {
+				if out, ok := cfg.Audio.FindAudioOutput(respID); ok && strings.TrimSpace(out.Name) != "" {
+					return "Bot Output (" + out.Name + ")"
+				}
+				return "Bot Output (" + respID + ")"
+			}
+		}
+		return "Bot Output (Primary)"
+	}
+	if cfg != nil {
+		if out, ok := cfg.Audio.FindAudioOutput(clean); ok && strings.TrimSpace(out.Name) != "" {
+			return out.Name
+		}
 	}
 	return clean
+}
+
+func (v *BotTabView) isActionExclusivelyVoiceLinked(b config.BotAutomationConfig, actionID string) bool {
+	cleanID := strings.TrimSpace(actionID)
+	if cleanID == "" {
+		return false
+	}
+	linkIdx := buildBotLinkIndex(b, v)
+	links := linkIdx.incomingByAction[cleanID]
+	if len(links) == 0 {
+		return false
+	}
+	for _, l := range links {
+		if l.Kind != "voice" {
+			return false
+		}
+	}
+	return true
 }
 
 func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.BotSubActionDef) string {
@@ -2493,8 +2582,19 @@ func (v *BotTabView) summarizeSubActionInner(b config.BotAutomationConfig, sa co
 	switch sa.Kind {
 	case "speak_tts":
 		base := fmt.Sprintf("Speak TTS: %q", sa.Text)
-		if strings.TrimSpace(sa.VoiceID) != "" {
-			base = fmt.Sprintf("Speak TTS (%s): %q", cleanVoiceDisplayName(sa.VoiceID), sa.Text)
+		switch config.NormalizeTTSVoiceMode(sa.VoiceMode) {
+		case config.TTSVoiceModeBot:
+			base = fmt.Sprintf("Speak TTS (Bot Voice): %q", sa.Text)
+		case config.TTSVoiceModeDefault:
+			base = fmt.Sprintf("Speak TTS: %q", sa.Text)
+		case config.TTSVoiceModeCustom:
+			if strings.TrimSpace(sa.VoiceID) != "" {
+				base = fmt.Sprintf("Speak TTS (%s): %q", cleanVoiceDisplayName(sa.VoiceID), sa.Text)
+			}
+		default:
+			if strings.TrimSpace(sa.VoiceID) != "" {
+				base = fmt.Sprintf("Speak TTS (%s): %q", cleanVoiceDisplayName(sa.VoiceID), sa.Text)
+			}
 		}
 		if outName := v.audioOutputName(sa.AudioOutputID); outName != "" {
 			return base + " -> " + outName
@@ -3394,9 +3494,6 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		selectedOutLabel = lbl
 	}
 
-	ttsOutputSelect := widget.NewSelect(outLabels, nil)
-	ttsOutputSelect.SetSelected(selectedOutLabel)
-
 	const (
 		soundSrcPreset = "Built-in Alert / Beep"
 		soundSrcFile   = "Custom Audio File (.wav / .mp3)"
@@ -3491,43 +3588,6 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	payloadEntry.SetMinRowsVisible(2)
 	payloadEntry.SetPlaceHolder(`e.g. {"user":"%user%"}`)
 	payloadEntry.SetText(cur.Payload)
-
-	selectedVoiceID := strings.TrimSpace(cur.VoiceID)
-	selectedSpeed := cur.Speed
-	voiceSummaryLbl := widget.NewLabel("")
-	voiceSummaryLbl.Truncation = fyne.TextTruncateEllipsis
-	updateVoiceSummary := func() {
-		if selectedVoiceID == "" {
-			if respVoice := strings.TrimSpace(v.currentConfig().VoiceDetection.ResponseVoiceID); respVoice != "" {
-				voiceSummaryLbl.SetText("Default (Keyword: " + tts.VoiceDisplayName(respVoice) + ", else Global)")
-			} else {
-				voiceSummaryLbl.SetText("Global Default Voice")
-			}
-		} else {
-			voiceSummaryLbl.SetText(FormatVoiceSpeedSummary(selectedVoiceID, selectedSpeed))
-		}
-		voiceSummaryLbl.Refresh()
-	}
-	updateVoiceSummary()
-
-	chooseVoiceBtn := widget.NewButtonWithIcon("Choose Voice…", theme.VolumeUpIcon(), func() {
-		initVoice := selectedVoiceID
-		initSpeed := selectedSpeed
-		if initSpeed <= 0 {
-			initSpeed = 1.0
-		}
-		ShowVoiceSpeedDialog(v.window, v.session, "Select Sub-Action Voice", initVoice, initSpeed, func(newVoiceID string, newSpeed float32) {
-			selectedVoiceID = newVoiceID
-			selectedSpeed = newSpeed
-			updateVoiceSummary()
-		}, v.onStatus)
-	})
-	clearVoiceBtn := widget.NewButton("Use Default", func() {
-		selectedVoiceID = ""
-		selectedSpeed = 0
-		updateVoiceSummary()
-	})
-	voicePickerRow := container.NewBorder(nil, nil, nil, container.NewHBox(chooseVoiceBtn, clearVoiceBtn), voiceSummaryLbl)
 
 	platEntry := widget.NewEntry()
 	platEntry.SetPlaceHolder("blank = triggering platform")
@@ -4067,6 +4127,11 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	listCondPresets := declaredListConditionPresetsWithStore(cfg, curAction, v.botStore())
 	numericCondPresets := declaredNumericConditionPresetsWithStore(cfg, curAction, v.botStore())
 
+	defaultToBotVoice := strings.TrimSpace(cfgVal.VoiceDetection.ResponseVoiceID) != "" &&
+		config.NormalizeTTSVoiceMode(cur.VoiceMode) == "" &&
+		strings.TrimSpace(cur.VoiceID) == "" &&
+		v.isActionExclusivelyVoiceLinked(cfg, curAction.ID)
+	speakTTSEditor := newBotSpeakTTSEditor(v.window, v.session, cfgVal, cur, defaultToBotVoice, botVars, v.onStatus)
 	sendChatEditor := newBotSendChatEditor(v.window, cur, botVars, v.onStatus)
 	condEditor := newBotConditionEditor(v.window, v.obsClient(), cur, targetActLabels, targetMap, targetRevMap, botVars, condPresets, v.onStatus)
 	condEditor.SetTypedChoices(listCondPresets, numericCondPresets, listBotVars, numericBotVars)
@@ -4092,11 +4157,9 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			detailsBox.Refresh()
 			return
 		case "speak_tts":
-			items = append(items,
-				widget.NewFormItem("Speech Text", withBotVarHelpVars(v.window, "TTS Speech", textEntry, botVars, v.onStatus)),
-				widget.NewFormItem("Voice & Speed", voicePickerRow),
-				widget.NewFormItem("Audio Output", ttsOutputSelect),
-			)
+			detailsBox.Objects = []fyne.CanvasObject{speakTTSEditor.CanvasObject()}
+			detailsBox.Refresh()
+			return
 		case "play_sound":
 			detailsBox.Objects = []fyne.CanvasObject{
 				container.NewVBox(
@@ -4326,8 +4389,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			cur.SoundPreset = ""
 			cur.SoundVolume = 0
 		case "speak_tts":
-			cur.Text = textEntry.Text
-			cur.AudioOutputID = outLabelToID[ttsOutputSelect.Selected]
+			speakTTSEditor.ApplyTo(&cur)
 			cur.SoundPreset = ""
 			cur.SoundVolume = 0
 		case "play_sound":
@@ -4391,8 +4453,11 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			cur.SoundPreset = ""
 			cur.SoundVolume = 0
 		}
-		cur.VoiceID = selectedVoiceID
-		cur.Speed = selectedSpeed
+		if cur.Kind != "speak_tts" {
+			cur.VoiceMode = ""
+			cur.VoiceID = ""
+			cur.Speed = 0
+		}
 		switch cur.Kind {
 		case "moderate":
 			cur.Operation = botOptionKey(botModerationOpOptions, opSelect.Selected)
@@ -4885,6 +4950,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 		if v.voiceResponseLbl != nil {
 			v.voiceResponseLbl.SetText(formatVoiceResponseSummary(fullCfg.VoiceDetection.ResponseVoiceID, fullCfg.VoiceDetection.ResponseSpeed))
 		}
+		v.syncVoiceResponseOutputSelect(fullCfg)
 		if v.voiceMonitorStatusLbl != nil {
 			if vdOn {
 				if !strings.Contains(v.voiceMonitorStatusLbl.Text, "Speaking") && !strings.Contains(v.voiceMonitorStatusLbl.Text, "Transcribing") && !strings.HasPrefix(v.voiceMonitorStatusLbl.Text, "Error:") {

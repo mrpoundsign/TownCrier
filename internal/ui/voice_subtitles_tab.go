@@ -882,6 +882,7 @@ func (v *SettingsView) syncVoiceSubtitlesControlsFromConfig() {
 	if v.vdResponseVoiceLabel != nil {
 		v.vdResponseVoiceLabel.SetText(formatVoiceResponseSummary(cfg.VoiceDetection.ResponseVoiceID, cfg.VoiceDetection.ResponseSpeed))
 	}
+	v.syncVoiceResponseOutputSelect()
 	if v.vsOverlayPosSelect != nil {
 		if vs.OverlayPosition == "top" {
 			v.vsOverlayPosSelect.SetSelected("Top")
@@ -1184,7 +1185,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		if initSpeed <= 0 {
 			initSpeed = 1.0
 		}
-		ShowVoiceSpeedDialog(v.window, v.session, "Select Keyword Response Voice", initVoice, initSpeed, func(newVoiceID string, newSpeed float32) {
+		ShowVoiceSpeedDialogOnOutput(v.window, v.session, curVD.ResponseOutputID, "Select Bot / Response Voice", initVoice, initSpeed, func(newVoiceID string, newSpeed float32) {
 			v.updateConfig(func(c *config.Config) {
 				c.VoiceDetection.ResponseVoiceID = newVoiceID
 				c.VoiceDetection.ResponseSpeed = newSpeed
@@ -1194,7 +1195,7 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 				cur := v.currentConfig().VoiceDetection
 				v.vdResponseVoiceLabel.SetText(formatVoiceResponseSummary(cur.ResponseVoiceID, cur.ResponseSpeed))
 			}
-			v.setStatus("Keyword response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
+			v.setStatus("Bot / response voice set to " + formatVoiceResponseSummary(newVoiceID, newSpeed))
 		}, v.setStatus)
 	})
 	vdRespClearBtn := widget.NewButton("Default", func() {
@@ -1205,8 +1206,23 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		if v.vdResponseVoiceLabel != nil {
 			v.vdResponseVoiceLabel.SetText(formatVoiceResponseSummary("", 0))
 		}
-		v.setStatus("Keyword response voice reset to Global Default.")
+		v.setStatus("Bot / response voice reset to Global Default.")
 	})
+
+	var respOutLabels []string
+	respOutLabels, v.vdRespOutLabelToID, v.vdRespOutIDToLabel = buildAudioOutputDisplayMap(*cfg, cfg.VoiceDetection.ResponseOutputID)
+	v.vdResponseOutputSelect = widget.NewSelect(respOutLabels, func(selected string) {
+		if v.initializing {
+			return
+		}
+		outID := v.vdRespOutLabelToID[selected]
+		v.updateConfig(func(c *config.Config) {
+			c.VoiceDetection.ResponseOutputID = outID
+			config.NormalizeVoiceDetectionConfig(&c.VoiceDetection)
+		})
+		v.setStatus("Bot / response output set to " + selected)
+	})
+	v.syncVoiceResponseOutputSelect()
 
 	v.vdLastHeardLabel = widget.NewLabel("Waiting for speech...")
 	v.vdLastHeardLabel.Wrapping = fyne.TextWrapWord
@@ -1344,7 +1360,8 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 		container.NewVBox(
 			makeRow("Wake Phrase (Optional):", container.NewBorder(nil, nil, nil, container.NewHBox(v.vdWakeInfoIcon, vdWakeApplyBtn, vdWakeClearBtn), v.vdWakeWordEntry)),
 			makeRow("Wake Armed Window:", v.vdWakeWindowSelect),
-			makeRow("Response Voice:", container.NewBorder(nil, nil, nil, container.NewHBox(vdRespChooseBtn, vdRespClearBtn), v.vdResponseVoiceLabel)),
+			makeRow("Bot / Response Voice:", container.NewBorder(nil, nil, nil, container.NewHBox(vdRespChooseBtn, vdRespClearBtn), v.vdResponseVoiceLabel)),
+			makeRow("Bot / Response Output:", v.vdResponseOutputSelect),
 			makeRow("Wake Beep:", container.NewBorder(nil, nil, nil, editWakeBeepBtn, container.NewThemeOverride(v.wakeBeepSummaryLbl, sharedMutedTextTheme))),
 		),
 	)
@@ -2426,4 +2443,28 @@ func (v *SettingsView) showOBSConnectionDialog() {
 		}
 		v.refreshOBSMuteSyncStatus()
 	}, v.window)
+}
+
+func (v *SettingsView) syncVoiceResponseOutputSelect() {
+	if v.vdResponseOutputSelect == nil {
+		return
+	}
+	cfg := v.currentConfig()
+	var cfgVal config.Config
+	if cfg != nil {
+		cfgVal = *cfg
+	}
+	labels, l2id, id2l := buildAudioOutputDisplayMap(cfgVal, cfgVal.VoiceDetection.ResponseOutputID)
+	v.vdRespOutLabelToID = l2id
+	v.vdRespOutIDToLabel = id2l
+	selected := id2l[""]
+	if lbl, ok := id2l[strings.TrimSpace(cfgVal.VoiceDetection.ResponseOutputID)]; ok {
+		selected = lbl
+	}
+	prevInit := v.initializing
+	v.initializing = true
+	v.vdResponseOutputSelect.Options = labels
+	v.vdResponseOutputSelect.SetSelected(selected)
+	v.vdResponseOutputSelect.Refresh()
+	v.initializing = prevInit
 }

@@ -272,6 +272,140 @@ func TestVoiceCommandResponseVoicePrecedence(t *testing.T) {
 	mu.Unlock()
 }
 
+func TestSpeakTTSExplicitVoiceModesAndBotOutputRouting(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.VoiceDetection.ResponseVoiceID = "bm_lewis"
+	cfg.VoiceDetection.ResponseSpeed = 1.25
+	cfg.VoiceDetection.ResponseOutputID = "hp"
+
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-bot-mode",
+			Name:    "Bot Mode",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-bot", Kind: "speak_tts", Enabled: true, Text: "Bot mode", VoiceMode: config.TTSVoiceModeBot, AudioOutputID: config.BotVoiceAudioOutputSentinel},
+			},
+		},
+		{
+			ID:      "act-bot-primary",
+			Name:    "Bot Mode Primary Output",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-bot-prim", Kind: "speak_tts", Enabled: true, Text: "Bot primary", VoiceMode: config.TTSVoiceModeBot, AudioOutputID: ""},
+			},
+		},
+		{
+			ID:      "act-default-mode",
+			Name:    "Default Mode",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-def", Kind: "speak_tts", Enabled: true, Text: "Default mode", VoiceMode: config.TTSVoiceModeDefault},
+			},
+		},
+		{
+			ID:      "act-custom-mode",
+			Name:    "Custom Mode",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-cust", Kind: "speak_tts", Enabled: true, Text: "Custom mode", VoiceMode: config.TTSVoiceModeCustom, VoiceID: "af_bella", Speed: 0.9, AudioOutputID: "obs"},
+			},
+		},
+		{
+			ID:      "act-legacy",
+			Name:    "Legacy Unset",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-leg", Kind: "speak_tts", Enabled: true, Text: "Legacy mode"},
+			},
+		},
+	}
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{ID: "cmd-bot", Name: "Chat Bot", Enabled: true, Trigger: "!bot", MatchMode: "exact", ActionID: "act-bot-mode"},
+		{ID: "cmd-bot-prim", Name: "Chat Bot Prim", Enabled: true, Trigger: "!botprim", MatchMode: "exact", ActionID: "act-bot-primary"},
+		{ID: "cmd-custom", Name: "Chat Custom", Enabled: true, Trigger: "!custom", MatchMode: "exact", ActionID: "act-custom-mode"},
+		{ID: "cmd-legacy", Name: "Chat Legacy", Enabled: true, Trigger: "!legacy", MatchMode: "exact", ActionID: "act-legacy"},
+	}
+	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
+		{ID: "vc-default", Name: "Voice Default", Enabled: true, Phrase: "force default", MatchMode: "contains", ActionID: "act-default-mode"},
+		{ID: "vc-custom", Name: "Voice Custom", Enabled: true, Phrase: "force custom", MatchMode: "contains", ActionID: "act-custom-mode"},
+		{ID: "vc-legacy", Name: "Voice Legacy", Enabled: true, Phrase: "run legacy", MatchMode: "contains", ActionID: "act-legacy"},
+	}
+
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	type spokenCall struct {
+		text     string
+		voiceID  string
+		speed    float32
+		outputID string
+	}
+	var mu sync.Mutex
+	var calls []spokenCall
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		SpeakTTSOnOutput: func(text, voiceID string, speed float32, _ int, _ string, outputID string) error {
+			mu.Lock()
+			calls = append(calls, spokenCall{text: text, voiceID: voiceID, speed: speed, outputID: outputID})
+			mu.Unlock()
+			return nil
+		},
+	})
+	eng.Start()
+	defer func() { _ = eng.Close() }()
+
+	waitCalls := func(n int) spokenCall {
+		require.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(calls) == n
+		}, 2*time.Second, 20*time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		return calls[n-1]
+	}
+
+	// 1. VoiceMode="bot" + AudioOutputID="@bot" works on chat command (not just voice commands).
+	eng.OnEvent(&chat.Event{ID: "m1", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "alice", Text: "!bot"})
+	require.Equal(t, spokenCall{text: "Bot mode", voiceID: "bm_lewis", speed: 1.25, outputID: "hp"}, waitCalls(1))
+
+	// 2. VoiceMode="bot" + AudioOutputID="" stays on primary output ("").
+	eng.OnEvent(&chat.Event{ID: "m2", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "alice", Text: "!botprim"})
+	require.Equal(t, spokenCall{text: "Bot primary", voiceID: "bm_lewis", speed: 1.25, outputID: ""}, waitCalls(2))
+
+	// 3. VoiceMode="default" ignores ResponseVoiceID/ResponseSpeed/ResponseOutputID even when triggered by voice command.
+	eng.OnVoiceTranscript("force default")
+	require.Equal(t, spokenCall{text: "Default mode", voiceID: "", speed: 0, outputID: ""}, waitCalls(3))
+
+	// 4. VoiceMode="custom" uses explicit VoiceID, Speed, and AudioOutputID across both chat and voice triggers.
+	eng.OnEvent(&chat.Event{ID: "m3", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "alice", Text: "!custom"})
+	require.Equal(t, spokenCall{text: "Custom mode", voiceID: "af_bella", speed: 0.9, outputID: "obs"}, waitCalls(4))
+	eng.OnVoiceTranscript("force custom")
+	require.Equal(t, spokenCall{text: "Custom mode", voiceID: "af_bella", speed: 0.9, outputID: "obs"}, waitCalls(5))
+
+	// 5. Legacy unset (VoiceMode="", VoiceID="", AudioOutputID="") inherits Bot voice+output on voice commands, keeps "" on chat.
+	eng.OnVoiceTranscript("run legacy")
+	require.Equal(t, spokenCall{text: "Legacy mode", voiceID: "bm_lewis", speed: 1.25, outputID: "hp"}, waitCalls(6))
+	eng.OnEvent(&chat.Event{ID: "m4", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "alice", Text: "!legacy"})
+	require.Equal(t, spokenCall{text: "Legacy mode", voiceID: "", speed: 0, outputID: ""}, waitCalls(7))
+
+	// 6. VoiceMode="bot" + AudioOutputID="@bot" falls back to "" when ResponseVoiceID and ResponseOutputID are cleared.
+	cfg.VoiceDetection.ResponseVoiceID = ""
+	cfg.VoiceDetection.ResponseSpeed = 0
+	cfg.VoiceDetection.ResponseOutputID = ""
+	eng.OnEvent(&chat.Event{ID: "m5", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "alice", Text: "!bot"})
+	require.Equal(t, spokenCall{text: "Bot mode", voiceID: "", speed: 0, outputID: ""}, waitCalls(8))
+}
+
 func TestVoiceCommandPhraseChoiceGroupExpansion(t *testing.T) {
 	t.Run("contains matches either expansion", func(t *testing.T) {
 		vc := config.BotVoiceCommandDef{Phrase: "(activate, switch to) desktop", MatchMode: "contains"}
