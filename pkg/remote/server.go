@@ -95,6 +95,7 @@ type ServerConfig struct {
 	BlendIdleDuration   time.Duration // defaults to DefaultBlendIdleDuration (24h)
 	AutoInstallMissing  *bool         // defaults to true when nil
 	NowFunc             func() time.Time
+	STTModel            string // server-owned Whisper STT model family (defaults to whisper_turbo)
 	TranslateModel      string // server-owned Ollama translation model (defaults to config.DefaultOllamaModel)
 	TTS                 TTSBackend
 	STT                 STTBackend
@@ -131,6 +132,7 @@ type Server struct {
 	blendIdleDuration   time.Duration
 	autoInstallMissing  bool
 	nowFunc             func() time.Time
+	sttModel            string
 	translateModel      string
 
 	tts                 TTSBackend
@@ -194,6 +196,7 @@ func NewServer(cfg ServerConfig) *Server {
 	if trModel == "" {
 		trModel = config.DefaultOllamaModel
 	}
+	sttModel := normalizeRemoteSTTModel(cfg.STTModel)
 
 	llmOwnedByTranslate := false
 	llmBackend := cfg.LLM
@@ -216,6 +219,7 @@ func NewServer(cfg ServerConfig) *Server {
 		blendIdleDuration:   blendIdle,
 		autoInstallMissing:  autoInstall,
 		nowFunc:             nowFn,
+		sttModel:            sttModel,
 		translateModel:      trModel,
 		tts:                 cfg.TTS,
 		stt:                 cfg.STT,
@@ -294,7 +298,7 @@ func (s *Server) Start(ctx context.Context) {
 	s.mu.RLock()
 	reqCopy := cloneEnsureRequest(s.requested)
 	s.mu.RUnlock()
-	if len(reqCopy.TTSModels) > 0 || len(reqCopy.STTModels) > 0 || reqCopy.EnsureTranslate || len(reqCopy.TranslateModels) > 0 || len(reqCopy.CustomBlends) > 0 {
+	if len(reqCopy.TTSModels) > 0 || reqCopy.EnsureSTT || len(reqCopy.STTModels) > 0 || reqCopy.EnsureTranslate || len(reqCopy.TranslateModels) > 0 || len(reqCopy.CustomBlends) > 0 {
 		s.enqueueEnsureModels(reqCopy)
 	}
 
@@ -334,6 +338,28 @@ func (s *Server) now() time.Time {
 		return s.nowFunc()
 	}
 	return time.Now()
+}
+
+// DefaultSTTModel is the canonical default Whisper model family served when none is configured.
+const DefaultSTTModel = "whisper_turbo"
+
+func normalizeRemoteSTTModel(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "turbo", "large-v3-turbo", "whisper_turbo":
+		return DefaultSTTModel
+	case "tiny", "whisper_tiny":
+		return "whisper_tiny"
+	case "base", "whisper_base":
+		return "whisper_base"
+	case "small", "whisper_small":
+		return "whisper_small"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func (s *Server) effectiveSTTModel() string {
+	return normalizeRemoteSTTModel(s.sttModel)
 }
 
 func (s *Server) effectiveTranslateModel() string {
@@ -467,6 +493,7 @@ func (s *Server) Info() InfoResponse {
 		}
 	}
 	if s.stt != nil {
+		info.STTModel = s.effectiveSTTModel()
 		if p := strings.TrimSpace(s.stt.Provider()); p != "" {
 			providers = append(providers, "STT: "+p)
 		}
@@ -741,10 +768,7 @@ func (s *Server) handleSTTTranscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	family := strings.ToLower(strings.TrimSpace(r.Header.Get("X-TownCrier-STT-Model")))
-	if family == "" {
-		family = "whisper_turbo"
-	}
+	family := s.effectiveSTTModel()
 
 	if !s.isModelReady(ModelKindSTT, family) {
 		if s.autoInstallMissing {
@@ -882,14 +906,16 @@ func (s *Server) handleLLMChat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "messages are required"})
 		return
 	}
-	req.Model = strings.TrimSpace(req.Model)
-	if req.Model == "" && s.llmOwnedByTranslate {
+	req.NumCtx = 0
+	if s.llmOwnedByTranslate {
 		req.Model = s.effectiveTranslateModel()
+	} else {
+		req.Model = strings.TrimSpace(req.Model)
 	}
 
 	// Only enforce ready-state tracking when Translate supplies the LLM backend
 	// for the worker's default translate model; if not ready yet, auto-enqueue and return 503.
-	if s.llmOwnedByTranslate && strings.EqualFold(req.Model, s.effectiveTranslateModel()) && !s.isModelReady(ModelKindTranslate, req.Model) {
+	if s.llmOwnedByTranslate && !s.isModelReady(ModelKindTranslate, req.Model) {
 		if s.autoInstallMissing {
 			s.enqueueModel(ModelKindTranslate, req.Model)
 		}
@@ -1228,13 +1254,8 @@ func (s *Server) enqueueEnsureModels(req EnsureModelsRequest) {
 			jobs = append(jobs, modelInstallJob{kind: ModelKindTTS, id: norm})
 		}
 	}
-	if s.stt != nil {
-		for _, fam := range req.STTModels {
-			norm := strings.ToLower(strings.TrimSpace(fam))
-			if norm != "" {
-				jobs = append(jobs, modelInstallJob{kind: ModelKindSTT, id: norm})
-			}
-		}
+	if s.stt != nil && (req.EnsureSTT || len(req.STTModels) > 0) {
+		jobs = append(jobs, modelInstallJob{kind: ModelKindSTT, id: s.effectiveSTTModel()})
 	}
 	if s.translate != nil && (req.EnsureTranslate || len(req.TranslateModels) > 0) {
 		jobs = append(jobs, modelInstallJob{kind: ModelKindTranslate, id: s.effectiveTranslateModel()})
@@ -1261,8 +1282,9 @@ func (s *Server) recordPersistedRequests(jobs []modelInstallJob) {
 				changed = true
 			}
 		case ModelKindSTT:
-			if !slices.Contains(s.requested.STTModels, j.id) {
-				s.requested.STTModels = append(s.requested.STTModels, j.id)
+			if !s.requested.EnsureSTT || len(s.requested.STTModels) > 0 {
+				s.requested.EnsureSTT = true
+				s.requested.STTModels = nil
 				changed = true
 			}
 		case ModelKindTranslate:
@@ -1672,6 +1694,10 @@ func (s *Server) loadPersistedRequestedModels() {
 
 	s.mu.Lock()
 	s.requested = persisted.EnsureModelsRequest
+	if len(s.requested.STTModels) > 0 {
+		s.requested.EnsureSTT = true
+		s.requested.STTModels = nil
+	}
 	if len(s.requested.TranslateModels) > 0 {
 		s.requested.EnsureTranslate = true
 		s.requested.TranslateModels = nil

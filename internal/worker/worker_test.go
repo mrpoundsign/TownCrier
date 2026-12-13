@@ -142,8 +142,8 @@ func TestWorkerTranslateEnsureModelWaitsForOllamaAndWarmsVRAM(t *testing.T) {
 	if !warmSeen.Load() {
 		t.Fatal("expected EnsureModel to warm model via /api/generate")
 	}
-	if warmPrompt != "" || warmKeepAlive != "30m" {
-		t.Fatalf("unexpected warm payload: prompt=%q keep_alive=%q", warmPrompt, warmKeepAlive)
+	if warmPrompt != "" || warmKeepAlive != "" {
+		t.Fatalf("expected warm payload to omit keep_alive (honoring OLLAMA_KEEP_ALIVE), got prompt=%q keep_alive=%q", warmPrompt, warmKeepAlive)
 	}
 }
 
@@ -469,6 +469,9 @@ func TestRunnerStartFailsCleanlyOnMissingTranslatePromptFile(t *testing.T) {
 
 func TestTranslateBackendChatAndThinkFallback(t *testing.T) {
 	var seenThink []bool
+	var seenModels []string
+	var seenKeepAlive bool
+	var seenNumCtx bool
 	var seenFormatType string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -476,21 +479,29 @@ func TestTranslateBackendChatAndThinkFallback(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"models":[{"name":"gemma4:12b"}]}`))
 		case "/api/chat":
-			var req struct {
-				Model  string         `json:"model"`
-				Think  bool           `json:"think"`
-				Format map[string]any `json:"format"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var raw map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
 				t.Fatalf("decode /api/chat: %v", err)
 			}
-			seenThink = append(seenThink, req.Think)
-			if req.Format != nil {
-				if tp, ok := req.Format["type"].(string); ok {
+			if _, ok := raw["keep_alive"]; ok {
+				seenKeepAlive = true
+			}
+			if m, ok := raw["model"].(string); ok {
+				seenModels = append(seenModels, m)
+			}
+			thinkVal, _ := raw["think"].(bool)
+			seenThink = append(seenThink, thinkVal)
+			if opts, ok := raw["options"].(map[string]any); ok {
+				if _, hasCtx := opts["num_ctx"]; hasCtx {
+					seenNumCtx = true
+				}
+			}
+			if fmtMap, ok := raw["format"].(map[string]any); ok {
+				if tp, ok := fmtMap["type"].(string); ok {
 					seenFormatType = tp
 				}
 			}
-			if req.Think {
+			if thinkVal {
 				_, _ = w.Write([]byte(`{"message":{"content":"","thinking":"loop"},"done_reason":"length","prompt_eval_count":50,"eval_count":100}`))
 				return
 			}
@@ -505,8 +516,9 @@ func TestTranslateBackendChatAndThinkFallback(t *testing.T) {
 	tb.SetDefaultModel("gemma4:12b")
 
 	res, err := tb.Chat(context.Background(), remote.LLMChatRequest{
+		Model:        "untrusted-client-model:70b",
 		Messages:     []remote.LLMChatMessage{{Role: "user", Content: "summarize"}},
-		NumCtx:       4096,
+		NumCtx:       16384,
 		Think:        true,
 		FormatSchema: json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`),
 	})
@@ -519,7 +531,68 @@ func TestTranslateBackendChatAndThinkFallback(t *testing.T) {
 	if len(seenThink) != 2 || !seenThink[0] || seenThink[1] {
 		t.Fatalf("expected [true, false] think fallback sequence, got %v", seenThink)
 	}
+	if len(seenModels) != 2 || seenModels[0] != "gemma4:12b" || seenModels[1] != "gemma4:12b" {
+		t.Fatalf("expected Ollama calls pinned to gemma4:12b, got %v", seenModels)
+	}
+	if seenKeepAlive {
+		t.Fatal("expected /api/chat payload to omit keep_alive so OLLAMA_KEEP_ALIVE is honored")
+	}
+	if seenNumCtx {
+		t.Fatal("expected /api/chat payload to omit options.num_ctx so OLLAMA_CONTEXT_LENGTH is honored")
+	}
 	if seenFormatType != "object" {
 		t.Fatalf("expected JSON schema format object, got %q", seenFormatType)
+	}
+}
+
+func TestConfigEffectiveTTSUseGPUAndSTTModelEnv(t *testing.T) {
+	t.Setenv("TOWNCRIER_STT_MODEL", "small")
+	cfg := DefaultConfig()
+	if cfg.STTModel != "whisper_small" {
+		t.Fatalf("expected TOWNCRIER_STT_MODEL=small normalized to whisper_small, got %q", cfg.STTModel)
+	}
+	if !cfg.UseGPU || !cfg.EffectiveTTSUseGPU() {
+		t.Fatalf("expected EffectiveTTSUseGPU to inherit UseGPU=true when TTSUseGPU is nil")
+	}
+
+	ttsCPU := false
+	cfg.TTSUseGPU = &ttsCPU
+	if cfg.EffectiveTTSUseGPU() {
+		t.Fatal("expected EffectiveTTSUseGPU=false when explicitly disabled")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "worker.json")
+	if err := SaveConfig(path, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	loaded, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if loaded.STTModel != "whisper_small" {
+		t.Fatalf("expected persisted STTModel=whisper_small, got %q", loaded.STTModel)
+	}
+	if loaded.TTSUseGPU == nil || *loaded.TTSUseGPU {
+		t.Fatalf("expected persisted TTSUseGPU=false, got %v", loaded.TTSUseGPU)
+	}
+
+	bFalse := &TTSBackend{useGPU: false}
+	if bFalse.effectiveUseGPU() {
+		t.Fatal("expected TTSBackend.effectiveUseGPU()=false when useGPU=false")
+	}
+	bTrue := &TTSBackend{useGPU: true}
+	if !bTrue.effectiveUseGPU() {
+		t.Fatal("expected TTSBackend.effectiveUseGPU()=true when useGPU=true")
+	}
+
+	t.Setenv("TOWNCRIER_TRANSLATE_MODEL", "gemma4:12b")
+	t.Setenv("TOWNCRIER_TTS_GPU", "false")
+	envCfg := DefaultConfig()
+	if envCfg.TranslateModel != "gemma4:12b" {
+		t.Fatalf("expected TOWNCRIER_TRANSLATE_MODEL=gemma4:12b, got %q", envCfg.TranslateModel)
+	}
+	if !envCfg.UseGPU || envCfg.EffectiveTTSUseGPU() {
+		t.Fatalf("expected UseGPU=true and EffectiveTTSUseGPU=false from TOWNCRIER_TTS_GPU=false, got UseGPU=%v EffectiveTTSUseGPU=%v", envCfg.UseGPU, envCfg.EffectiveTTSUseGPU())
 	}
 }

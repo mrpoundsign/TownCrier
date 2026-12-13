@@ -16,10 +16,11 @@ type stubLLMTranslateBackend struct {
 	trDelay   time.Duration
 	trEntered chan struct{}
 	trRelease chan struct{}
-	trActive  atomic.Int32
-	overlap   atomic.Bool
-	lastModel string
-	notReady  bool
+	trActive   atomic.Int32
+	overlap    atomic.Bool
+	lastModel  string
+	lastNumCtx int
+	notReady   bool
 }
 
 func (s *stubLLMTranslateBackend) Translate(_ context.Context, req TranslateRequest) (TranslateResponse, error) {
@@ -41,6 +42,7 @@ func (s *stubLLMTranslateBackend) Chat(_ context.Context, req LLMChatRequest) (L
 		s.overlap.Store(true)
 	}
 	s.lastModel = req.Model
+	s.lastNumCtx = req.NumCtx
 	return LLMChatResponse{
 		Content:  "summary ok",
 		Model:    req.Model,
@@ -349,5 +351,36 @@ func TestClientLLMChatRejectsCrossOriginRedirectAndPreservesOnlineOnTimeout(t *t
 	}
 	if !slowCli.Connected() {
 		t.Fatal("expected request timeout not to mark reachable worker offline")
+	}
+}
+
+func TestServerLLMChatIgnoresClientModelAndNumCtxOverrides(t *testing.T) {
+	backend := &stubLLMTranslateBackend{}
+	srv := NewServer(ServerConfig{
+		TranslateModel: "gemma4:12b",
+		Translate:      backend,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	cli, err := NewClient(ts.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	res, err := cli.LLMChat(context.Background(), LLMChatRequest{
+		Model:    "other-model:70b",
+		NumCtx:   16384,
+		Messages: []LLMChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("LLMChat: %v", err)
+	}
+	if res.Model != "gemma4:12b" || backend.lastModel != "gemma4:12b" {
+		t.Fatalf("expected server-configured model gemma4:12b, got resp=%q backend=%q", res.Model, backend.lastModel)
+	}
+	if backend.lastNumCtx != 0 {
+		t.Fatalf("expected client NumCtx override cleared to 0, got %d", backend.lastNumCtx)
 	}
 }

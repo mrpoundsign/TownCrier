@@ -26,7 +26,9 @@ func parseWorkerFlags(args []string) (worker.Config, error) {
 	name := fs.String("name", cfg.Name, "Worker display name for LAN discovery")
 	modelDir := fs.String("model-dir", cfg.ModelDir, "Directory for TTS model packs and requested_models.json")
 	sttModelDir := fs.String("stt-model-dir", cfg.STTModelDir, "Directory for Whisper STT model packs")
+	sttModel := fs.String("stt-model", cfg.STTModel, "Whisper STT model family served to clients (whisper_tiny, whisper_base, whisper_small, whisper_turbo; or TOWNCRIER_STT_MODEL env)")
 	useGPU := fs.Bool("gpu", cfg.UseGPU, "Enable GPU execution provider where supported")
+	ttsGPU := fs.Bool("tts-gpu", cfg.EffectiveTTSUseGPU(), "Override GPU acceleration for TTS only (defaults to --gpu when unset)")
 	threads := fs.Int("threads", cfg.Threads, "CPU inference threads")
 	maxClause := fs.Int("max-clause", cfg.MaxClauseWords, "Max clause words per streaming TTS chunk")
 	idleUnload := fs.Int("idle-unload", cfg.IdleUnloadMin, "Idle minutes before unloading local model sessions (0 = keep loaded)")
@@ -64,8 +66,13 @@ func parseWorkerFlags(args []string) (worker.Config, error) {
 			cfg.ModelDir = *modelDir
 		case "stt-model-dir":
 			cfg.STTModelDir = *sttModelDir
+		case "stt-model":
+			cfg.STTModel = *sttModel
 		case "gpu":
 			cfg.UseGPU = *useGPU
+		case "tts-gpu":
+			v := *ttsGPU
+			cfg.TTSUseGPU = &v
 		case "threads":
 			cfg.Threads = *threads
 		case "max-clause":

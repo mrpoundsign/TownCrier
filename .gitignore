@@ -39,6 +39,7 @@ espeak-ng-data/
 # --- Local runtime data & secrets ---
 .env
 .env.*
+!.env.example
 *.token
 config.local.*
 logs/

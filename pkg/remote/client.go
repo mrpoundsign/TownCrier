@@ -672,6 +672,7 @@ func cloneInfoResponse(in InfoResponse) InfoResponse {
 func cloneEnsureRequest(in EnsureModelsRequest) EnsureModelsRequest {
 	return EnsureModelsRequest{
 		TTSModels:       slices.Clone(in.TTSModels),
+		EnsureSTT:       in.EnsureSTT,
 		STTModels:       slices.Clone(in.STTModels),
 		EnsureTranslate: in.EnsureTranslate,
 		TranslateModels: slices.Clone(in.TranslateModels),
