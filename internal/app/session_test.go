@@ -404,6 +404,115 @@ func TestSessionDispatchEventEmotes(t *testing.T) {
 	}
 }
 
+func TestSessionTwitchEmotePrefixStrippingAndEventLogPreservation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.GlobalChatRules.SpeakNames = true
+	cfg.GlobalChatRules.SpeakEmotes = true
+	cfg.GlobalChatRules.StripEmotePrefixes = true
+
+	sqlStore, err := eventlog.NewSQLiteBackend(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteBackend failed: %v", err)
+	}
+	logMgr := eventlog.NewManager(eventlog.RetentionPolicy{
+		ChatRetentionDays:  30,
+		EventRetentionDays: 90,
+	}, sqlStore)
+
+	session := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	session.SetEventLogger(logMgr)
+	if err := session.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	itemCh := make(chan *queue.Item, 10)
+	session.Queue().SetOnItemStarted(func(item *queue.Item) {
+		itemCh <- item
+	})
+
+	// 1. StripEmotePrefixes=true -> speaks stripped emote, logs raw emote text & spans
+	evStrip := &chat.Event{
+		ID:          "msg-prefix-strip-on",
+		Platform:    "twitch",
+		UserID:      "u-1",
+		UserName:    "alice",
+		DisplayName: "Alice",
+		Kind:        chat.EventKindMessage,
+		Text:        "Look mrpouEnhance!",
+		EmoteSpans: []chat.EmoteSpan{
+			{Start: 5, End: 17, ID: "emotesv2_1", Name: "mrpouEnhance", OwnerID: "1001"},
+		},
+	}
+	if err := session.DispatchEvent(evStrip); err != nil {
+		t.Fatalf("DispatchEvent(evStrip) failed: %v", err)
+	}
+
+	select {
+	case item := <-itemCh:
+		if want := "Alice says: Look Enhance!"; item.Text != want {
+			t.Errorf("got %q, want %q", item.Text, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for evStrip")
+	}
+
+	// 2. StripEmotePrefixes=false -> speaks full emote name
+	cfgOff := cfg.Clone()
+	cfgOff.GlobalChatRules.StripEmotePrefixes = false
+	if err := session.ReloadConfig(cfgOff); err != nil {
+		t.Fatalf("ReloadConfig failed: %v", err)
+	}
+
+	evKeep := &chat.Event{
+		ID:          "msg-prefix-strip-off",
+		Platform:    "twitch",
+		UserID:      "u-2",
+		UserName:    "bob",
+		DisplayName: "Bob",
+		Kind:        chat.EventKindMessage,
+		Text:        "Look mrpouEnhance!",
+		EmoteSpans: []chat.EmoteSpan{
+			{Start: 5, End: 17, ID: "emotesv2_1", Name: "mrpouEnhance", OwnerID: "1001"},
+		},
+	}
+	if err := session.DispatchEvent(evKeep); err != nil {
+		t.Fatalf("DispatchEvent(evKeep) failed: %v", err)
+	}
+
+	select {
+	case item := <-itemCh:
+		if want := "Bob says: Look mrpouEnhance!"; item.Text != want {
+			t.Errorf("got %q, want %q", item.Text, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for evKeep")
+	}
+
+	res, err := logMgr.Query(ctx, eventlog.QueryFilter{})
+	if err != nil {
+		t.Fatalf("logMgr.Query failed: %v", err)
+	}
+	var loggedStrip *eventlog.Entry
+	for i := range res.Entries {
+		if res.Entries[i].ID == "msg-prefix-strip-on" {
+			loggedStrip = &res.Entries[i]
+			break
+		}
+	}
+	if loggedStrip == nil {
+		t.Fatal("expected logged entry for msg-prefix-strip-on")
+	}
+	if loggedStrip.RawText != "Look mrpouEnhance!" {
+		t.Errorf("expected RawText preserved as %q, got %q", "Look mrpouEnhance!", loggedStrip.RawText)
+	}
+	if len(loggedStrip.Emotes) != 1 || loggedStrip.Emotes[0].Name != "mrpouEnhance" {
+		t.Errorf("expected raw Emotes preserved, got %+v", loggedStrip.Emotes)
+	}
+}
+
 func TestSessionEventLogOutcomes(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

@@ -398,6 +398,7 @@ type SettingsView struct {
 	rulesCoalesceSelect                  *widget.Select
 	rulesEmotesCheck                     *widget.Check
 	rulesDedupeCheck                     *widget.Check
+	rulesStripEmotePrefixesCheck         *widget.Check
 	rulesDupWordsSelect                  *widget.Select
 	rulesStripZalgoCheck                 *widget.Check
 	rulesStripASCIIArtCheck              *widget.Check
@@ -1474,9 +1475,21 @@ func (v *SettingsView) SyncFromConfig() {
 	if v.rulesDedupeCheck != nil {
 		v.rulesDedupeCheck.SetChecked(v.cfg.GlobalChatRules.DeduplicateEmotes)
 		if v.cfg.GlobalChatRules.SpeakEmotes {
+			v.rulesDedupeCheck.SetText("Deduplicate Emotes per Sentence")
 			v.rulesDedupeCheck.Enable()
 		} else {
+			v.rulesDedupeCheck.SetText("Deduplicate Emotes per Sentence (requires Speak Emotes)")
 			v.rulesDedupeCheck.Disable()
+		}
+	}
+	if v.rulesStripEmotePrefixesCheck != nil {
+		v.rulesStripEmotePrefixesCheck.SetChecked(v.cfg.GlobalChatRules.StripEmotePrefixes)
+		if v.cfg.GlobalChatRules.SpeakEmotes {
+			v.rulesStripEmotePrefixesCheck.SetText("Strip Twitch Emote Prefixes")
+			v.rulesStripEmotePrefixesCheck.Enable()
+		} else {
+			v.rulesStripEmotePrefixesCheck.SetText("Strip Twitch Emote Prefixes (requires Speak Emotes)")
+			v.rulesStripEmotePrefixesCheck.Disable()
 		}
 	}
 	if v.rulesDupWordsSelect != nil {
@@ -7255,12 +7268,33 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 	}
 	v.rulesDedupeCheck = checkDedupe
 
+	stripPrefixLabel := func(speakOn bool) string {
+		if speakOn {
+			return "Strip Twitch Emote Prefixes"
+		}
+		return "Strip Twitch Emote Prefixes (requires Speak Emotes)"
+	}
+	checkStripEmotePrefixes := widget.NewCheck(stripPrefixLabel(v.cfg.GlobalChatRules.SpeakEmotes), func(b bool) {
+		v.updateConfig(func(c *config.Config) {
+			c.GlobalChatRules.StripEmotePrefixes = b
+		})
+		v.refreshPlatformOverrides()
+	})
+	checkStripEmotePrefixes.SetChecked(v.cfg.GlobalChatRules.StripEmotePrefixes)
+	if !v.cfg.GlobalChatRules.SpeakEmotes {
+		checkStripEmotePrefixes.Disable()
+	}
+	v.rulesStripEmotePrefixesCheck = checkStripEmotePrefixes
+
 	checkEmotes := widget.NewCheck("Speak Emotes & Emojis", func(b bool) {
 		checkDedupe.SetText(dedupeLabel(b))
+		checkStripEmotePrefixes.SetText(stripPrefixLabel(b))
 		if b {
 			checkDedupe.Enable()
+			checkStripEmotePrefixes.Enable()
 		} else {
 			checkDedupe.Disable()
+			checkStripEmotePrefixes.Disable()
 		}
 		v.updateConfig(func(c *config.Config) {
 			c.GlobalChatRules.SpeakEmotes = b
@@ -7533,7 +7567,8 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 		container.NewGridWithColumns(2, checkNaturalize, checkPlatform),
 	))
 	emotesSpamGroup := NewSubgroupBox(container.NewVBox(
-		container.NewGridWithColumns(2, checkEmotes, checkDedupe),
+		checkEmotes,
+		indentLeft(22, container.NewGridWithColumns(2, checkDedupe, checkStripEmotePrefixes)),
 		container.NewGridWithColumns(2, checkStripZalgo, checkStripASCIIArt),
 		dupWordsRow,
 		copypastaRow,

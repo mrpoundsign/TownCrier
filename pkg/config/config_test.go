@@ -740,6 +740,35 @@ func TestEffectiveNaturalizeNames(t *testing.T) {
 	}
 }
 
+func TestEffectiveStripEmotePrefixes(t *testing.T) {
+	cfg := DefaultConfig()
+	if !cfg.EffectiveStripEmotePrefixes("twitch") {
+		t.Fatal("expected EffectiveStripEmotePrefixes('twitch')=true by default")
+	}
+
+	// Global off
+	cfg.GlobalChatRules.StripEmotePrefixes = false
+	if cfg.EffectiveStripEmotePrefixes("twitch") {
+		t.Fatal("expected EffectiveStripEmotePrefixes('twitch')=false when global is false")
+	}
+
+	// Platform override On
+	pTw := cfg.Platforms["twitch"]
+	pTw.Overrides.StripEmotePrefixesMode = OverrideModeOn
+	cfg.Platforms["twitch"] = pTw
+	if !cfg.EffectiveStripEmotePrefixes("twitch") {
+		t.Fatal("expected EffectiveStripEmotePrefixes('twitch')=true when overridden to On")
+	}
+
+	// Platform override Off when global is On
+	cfg.GlobalChatRules.StripEmotePrefixes = true
+	pTw.Overrides.StripEmotePrefixesMode = OverrideModeOff
+	cfg.Platforms["twitch"] = pTw
+	if cfg.EffectiveStripEmotePrefixes("twitch") {
+		t.Fatal("expected EffectiveStripEmotePrefixes('twitch')=false when overridden to Off")
+	}
+}
+
 func TestEffectiveAntiSpamRulesAndOverrides(t *testing.T) {
 	store := NewMemoryStore(nil)
 	cfg, err := store.Load()

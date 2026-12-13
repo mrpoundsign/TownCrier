@@ -35,13 +35,14 @@ const (
 // EmoteSpan defines the location and metadata of an emote in a message text.
 // Start and End represent rune indices (Start inclusive, End exclusive).
 type EmoteSpan struct {
-	Start int    `json:"start"`
-	End   int    `json:"end"`
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	URL   string `json:"url,omitempty"`
-	Bits  int    `json:"bits,omitempty"`
-	Color string `json:"color,omitempty"`
+	Start   int    `json:"start"`
+	End     int    `json:"end"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	OwnerID string `json:"owner_id,omitempty"`
+	URL     string `json:"url,omitempty"`
+	Bits    int    `json:"bits,omitempty"`
+	Color   string `json:"color,omitempty"`
 }
 
 const twitchEmoteCDNPrefix = "https://static-cdn.jtvnw.net/emoticons/v2/"

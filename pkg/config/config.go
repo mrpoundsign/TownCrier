@@ -1719,6 +1719,7 @@ type GlobalChatRules struct {
 	CoalesceConsecutiveSeconds        int      `json:"coalesce_consecutive_seconds,omitempty"`
 	SpeakEmotes                       bool     `json:"speak_emotes"`
 	DeduplicateEmotes                 bool     `json:"deduplicate_emotes"`
+	StripEmotePrefixes                bool     `json:"strip_emote_prefixes"`
 	MaxDuplicateWords                 int      `json:"max_duplicate_words"`
 	StripZalgo                        bool     `json:"strip_zalgo"`
 	StripASCIIArt                     bool     `json:"strip_ascii_art"`
@@ -1846,6 +1847,7 @@ type PlatformOverrides struct {
 	CoalesceConsecutiveMode       string  `json:"coalesce_consecutive_mode,omitempty"`
 	SpeakEmotesMode               string  `json:"speak_emotes_mode,omitempty"`
 	DeduplicateEmotesMode         string  `json:"deduplicate_emotes_mode,omitempty"`
+	StripEmotePrefixesMode        string  `json:"strip_emote_prefixes_mode,omitempty"`
 	MaxDuplicateWordsMode         string  `json:"max_duplicate_words_mode,omitempty"`
 	StripZalgoMode                string  `json:"strip_zalgo_mode,omitempty"`
 	StripASCIIArtMode             string  `json:"strip_ascii_art_mode,omitempty"`
@@ -1863,6 +1865,7 @@ type PlatformOverrides struct {
 	CoalesceConsecutiveSeconds    int     `json:"coalesce_consecutive_seconds,omitempty"`
 	SpeakEmotes                   bool    `json:"speak_emotes"`
 	DeduplicateEmotes             bool    `json:"deduplicate_emotes"`
+	StripEmotePrefixes            bool    `json:"strip_emote_prefixes"`
 	MaxDuplicateWords             int     `json:"max_duplicate_words"`
 	SpeakPlatformName             bool    `json:"speak_platform_name"`
 	IgnoreMentionsMode            string  `json:"ignore_mentions_mode,omitempty"`
@@ -2181,6 +2184,7 @@ func DefaultConfig() *Config {
 			CoalesceConsecutiveSeconds:        DefaultCoalesceConsecutiveSeconds,
 			SpeakEmotes:                       false,
 			DeduplicateEmotes:                 true,
+			StripEmotePrefixes:                true,
 			MaxDuplicateWords:                 2,
 			StripZalgo:                        true,
 			StripASCIIArt:                     true,
@@ -2297,6 +2301,7 @@ func DefaultConfig() *Config {
 					CoalesceConsecutiveSeconds: DefaultCoalesceConsecutiveSeconds,
 					SpeakEmotes:                false,
 					DeduplicateEmotes:          true,
+					StripEmotePrefixes:         true,
 					MaxDuplicateWords:          2,
 					SpeakPlatformName:          false,
 					DefaultVoice:               "",
@@ -2381,6 +2386,7 @@ func DefaultConfig() *Config {
 					CoalesceConsecutiveSeconds: DefaultCoalesceConsecutiveSeconds,
 					SpeakEmotes:                false,
 					DeduplicateEmotes:          true,
+					StripEmotePrefixes:         true,
 					MaxDuplicateWords:          2,
 					SpeakPlatformName:          false,
 					DefaultVoice:               "",
@@ -2448,6 +2454,7 @@ func DefaultConfig() *Config {
 					CoalesceConsecutiveSeconds: DefaultCoalesceConsecutiveSeconds,
 					SpeakEmotes:                false,
 					DeduplicateEmotes:          true,
+					StripEmotePrefixes:         true,
 					MaxDuplicateWords:          2,
 					SpeakPlatformName:          false,
 					DefaultVoice:               "",
@@ -2520,6 +2527,7 @@ func DefaultConfig() *Config {
 					CoalesceConsecutiveSeconds: DefaultCoalesceConsecutiveSeconds,
 					SpeakEmotes:                false,
 					DeduplicateEmotes:          true,
+					StripEmotePrefixes:         true,
 					MaxDuplicateWords:          2,
 					SpeakPlatformName:          false,
 					DefaultVoice:               "",
@@ -2641,6 +2649,29 @@ func (c *Config) EffectiveNaturalizeNames(platform string) bool {
 		default:
 			if ov.OverrideRules {
 				val = ov.NaturalizeNames
+			}
+		}
+	}
+	return val
+}
+
+// EffectiveStripEmotePrefixes reports whether Twitch emote prefix stripping is enabled for a platform,
+// taking per-setting platform overrides into account.
+func (c *Config) EffectiveStripEmotePrefixes(platform string) bool {
+	if c == nil {
+		return true
+	}
+	val := c.GlobalChatRules.StripEmotePrefixes
+	if p, ok := c.Platforms[platform]; ok {
+		ov := p.Overrides
+		switch NormalizeBoolOverrideMode(ov.StripEmotePrefixesMode) {
+		case OverrideModeOn:
+			val = true
+		case OverrideModeOff:
+			val = false
+		default:
+			if ov.OverrideRules {
+				val = ov.StripEmotePrefixes
 			}
 		}
 	}
@@ -3285,6 +3316,9 @@ func migrate(cfg *Config) error {
 				}
 				if p.Overrides.DeduplicateEmotesMode == "" {
 					p.Overrides.DeduplicateEmotesMode = BoolToOverrideMode(p.Overrides.DeduplicateEmotes)
+				}
+				if p.Overrides.StripEmotePrefixesMode == "" {
+					p.Overrides.StripEmotePrefixesMode = BoolToOverrideMode(p.Overrides.StripEmotePrefixes)
 				}
 				if p.Overrides.MaxDuplicateWordsMode == "" {
 					p.Overrides.MaxDuplicateWordsMode = DuplicateWordsToOverrideMode(p.Overrides.MaxDuplicateWords)

@@ -6,6 +6,7 @@ import (
 	"fyne.io/fyne/v2/test"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/secrets"
 )
@@ -200,5 +201,67 @@ func TestTwitchTabSyncTTSState(t *testing.T) {
 	}
 	if !tab.overridesCard.Visible() {
 		t.Error("expected overridesCard to be visible when TTS is enabled")
+	}
+}
+
+func TestTwitchEmotePrefixStrippingControls(t *testing.T) {
+	appObj := test.NewApp()
+	win := appObj.NewWindow("TestEmotePrefixControls")
+	cfg := config.DefaultConfig()
+	session := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = session.Close() })
+
+	// 1. SettingsView sub-checkbox enable/disable and toggle
+	sv := NewSettingsView(win, cfg, nil, nil)
+	sv.SetSession(session)
+	sv.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
+		return []audio.DeviceInfo{{ID: "spk1", Name: "Mock Speakers", IsDefault: true}}, nil
+	})
+	sv.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
+		return nil, nil
+	})
+	_ = sv.Build()
+	t.Cleanup(sv.Close)
+
+	if sv.rulesStripEmotePrefixesCheck == nil {
+		t.Fatal("expected rulesStripEmotePrefixesCheck to be initialized")
+	}
+	if !sv.rulesStripEmotePrefixesCheck.Disabled() {
+		t.Error("expected rulesStripEmotePrefixesCheck to be disabled when SpeakEmotes is false")
+	}
+	if !sv.rulesStripEmotePrefixesCheck.Checked {
+		t.Error("expected rulesStripEmotePrefixesCheck to default to checked")
+	}
+
+	sv.rulesEmotesCheck.SetChecked(true)
+	if sv.rulesStripEmotePrefixesCheck.Disabled() {
+		t.Error("expected rulesStripEmotePrefixesCheck to be enabled when SpeakEmotes is true")
+	}
+	sv.rulesStripEmotePrefixesCheck.SetChecked(false)
+	if session.Config().GlobalChatRules.StripEmotePrefixes {
+		t.Error("expected GlobalChatRules.StripEmotePrefixes to be false after unchecking")
+	}
+
+	// 2. TwitchTabView PlatformOverridesControl exposes StripEmotePrefixesSelect
+	tab := NewTwitchTabView(win, session)
+	_ = tab.Build()
+	if tab.overrides == nil || tab.overrides.StripEmotePrefixesSelect == nil {
+		t.Fatal("expected StripEmotePrefixesSelect on Twitch tab overrides")
+	}
+	if tab.overrides.StripEmotePrefixesSelect.Disabled() {
+		t.Error("expected StripEmotePrefixesSelect to be enabled when effective SpeakEmotes is true")
+	}
+
+	tab.overrides.StripEmotePrefixesSelect.SetSelected(boolOnStripEmotePrefixes)
+	if session.Config().Platforms["twitch"].Overrides.StripEmotePrefixesMode != config.OverrideModeOn {
+		t.Errorf("expected StripEmotePrefixesMode='on', got %q", session.Config().Platforms["twitch"].Overrides.StripEmotePrefixesMode)
+	}
+	if !session.Config().EffectiveStripEmotePrefixes("twitch") {
+		t.Error("expected EffectiveStripEmotePrefixes('twitch') to be true")
+	}
+
+	tab.overrides.EmotesSelect.SetSelected(boolOffSpeakEmotes)
+	if !tab.overrides.StripEmotePrefixesSelect.Disabled() {
+		t.Error("expected StripEmotePrefixesSelect to be disabled when SpeakEmotes is overridden Off")
 	}
 }
