@@ -3840,6 +3840,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	// 3. Text & Emote Sanitizer on raw message text
 	// Emote offsets are relative to event.Text before chatter name prefixing.
 	_, speakEmotes, deduplicateEmotes, maxDuplicateWords, _, _, _ := cfg.EffectiveChatRules(event.Platform)
+	stripEmotePrefixes := cfg.EffectiveStripEmotePrefixes(event.Platform)
 	stripZalgo, stripASCIIArt, copypastaWindowSec := cfg.EffectiveAntiSpamRules(event.Platform)
 	blockedWords := chat.EffectiveBlockedWords(cfg.Safety.BlockDefaultBadWords, cfg.Safety.BlockedWords)
 	if event.Text != "" {
@@ -3849,13 +3850,15 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 			spansForSanitize = nil
 		}
 		event.Text = s.sanitizer.SanitizeWithOptions(event.Text, chat.SanitizeOptions{
-			EmoteSpans:        spansForSanitize,
-			SpeakEmotes:       speakEmotes,
-			DeduplicateEmotes: deduplicateEmotes,
-			MaxDuplicateWords: maxDuplicateWords,
-			BlockedWords:      blockedWords,
-			StripZalgo:        stripZalgo,
-			StripASCIIArt:     stripASCIIArt,
+			Platform:           event.Platform,
+			EmoteSpans:         spansForSanitize,
+			SpeakEmotes:        speakEmotes,
+			DeduplicateEmotes:  deduplicateEmotes,
+			StripEmotePrefixes: stripEmotePrefixes,
+			MaxDuplicateWords:  maxDuplicateWords,
+			BlockedWords:       blockedWords,
+			StripZalgo:         stripZalgo,
+			StripASCIIArt:      stripASCIIArt,
 		})
 		event.EmoteSpans = nil // already applied to event.Text
 		if event.Text == "" && event.Kind == chat.EventKindMessage {

@@ -2,6 +2,7 @@ package chat
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -11,6 +12,34 @@ import (
 var (
 	urlRegex        = regexp.MustCompile(`(?i)\b(?:https?://|www\.)\S+`)
 	mixedPunctRegex = regexp.MustCompile(`[!?]{2,}`)
+
+	// twitchEmotePrefixRegex matches Twitch channel emote codes consisting of a lowercase
+	// alphanumeric prefix (2-10 chars starting with a lowercase letter) followed by a
+	// capitalized suffix (e.g., "mrpouEnhance" -> "Enhance").
+	twitchEmotePrefixRegex = regexp.MustCompile(`^[a-z][a-z0-9]{1,9}([A-Z].*)$`)
+
+	// twitchEmoteModifiers lists Twitch Channel Points emote modifier suffixes.
+	twitchEmoteModifiers = []string{"_HF", "_BW", "_SQ", "_TK", "_SG"}
+
+	// twitchCamelCaseGlobalEmotes protects lowercase-starting camelCase Twitch global emotes
+	// when OwnerID metadata is unavailable (e.g., IRC mode).
+	twitchCamelCaseGlobalEmotes = map[string]bool{
+		"bcWarrior":    true,
+		"bleedPurple":  true,
+		"cmonBruh":     true,
+		"copyThis":     true,
+		"corgiDerp":    true,
+		"deIlluminati": true,
+		"duDudu":       true,
+		"futureMan":    true,
+		"imGlitch":     true,
+		"mcaT":         true,
+		"morfTime":     true,
+		"pastaThat":    true,
+		"redCoat":      true,
+		"riPepperonis": true,
+		"twitchRaid":   true,
+	}
 
 	// emojiRegex matches Unicode emojis, regional indicator flags, keycaps, and modifier/ZWJ sequences.
 	emojiRegex = regexp.MustCompile(
@@ -40,13 +69,15 @@ func NewSanitizer(maxRunes int) *Sanitizer {
 
 // SanitizeOptions defines fine-grained configuration for text sanitization and anti-spam handling.
 type SanitizeOptions struct {
-	EmoteSpans        []EmoteSpan
-	SpeakEmotes       bool
-	DeduplicateEmotes bool
-	MaxDuplicateWords int
-	BlockedWords      []string
-	StripZalgo        bool
-	StripASCIIArt     bool
+	Platform           string
+	EmoteSpans         []EmoteSpan
+	SpeakEmotes        bool
+	DeduplicateEmotes  bool
+	StripEmotePrefixes bool
+	MaxDuplicateWords  int
+	BlockedWords       []string
+	StripZalgo         bool
+	StripASCIIArt      bool
 }
 
 // SanitizeWithOptions applies emote handling, duplicate word collapsing, spam protection, and safety filtering.
@@ -54,12 +85,18 @@ func (s *Sanitizer) SanitizeWithOptions(text string, opts SanitizeOptions) strin
 	cleaned := text
 
 	// 1. Emote & Emoji handling
-	if !opts.SpeakEmotes {
+	switch {
+	case !opts.SpeakEmotes:
 		if len(opts.EmoteSpans) > 0 {
 			cleaned = stripEmoteSpans(cleaned, opts.EmoteSpans)
 		}
 		cleaned = stripEmojis(cleaned)
-	} else if opts.DeduplicateEmotes {
+	case opts.StripEmotePrefixes && strings.EqualFold(strings.TrimSpace(opts.Platform), "twitch") && len(opts.EmoteSpans) > 0:
+		cleaned = rewriteTwitchEmoteSpans(cleaned, opts.EmoteSpans, opts.DeduplicateEmotes)
+		if opts.DeduplicateEmotes {
+			cleaned = deduplicateEmotesAndEmojisPerSentence(cleaned, nil)
+		}
+	case opts.DeduplicateEmotes:
 		// Build lookup of platform emote token names from emote spans
 		var knownEmotes map[string]bool
 		if len(opts.EmoteSpans) > 0 {
@@ -149,6 +186,164 @@ func stripEmoteSpans(text string, spans []EmoteSpan) string {
 		// Splice out the emote span
 		runes = append(runes[:span.Start], runes[span.End:]...)
 		totalRunes = len(runes)
+	}
+
+	return string(runes)
+}
+
+// StripTwitchEmotePrefix strips Channel Point modifier suffixes and channel emote prefixes
+// (e.g., "mrpouEnhance" -> "Enhance", "mrpouBigBrain_HF" -> "Big Brain", "mrpouHype2025" -> "Hype")
+// while preserving global Twitch emotes.
+func StripTwitchEmotePrefix(name, ownerID string) string {
+	if name == "" {
+		return ""
+	}
+	base := name
+	for _, mod := range twitchEmoteModifiers {
+		if len(base) > len(mod) && strings.HasSuffix(base, mod) {
+			base = base[:len(base)-len(mod)]
+			break
+		}
+	}
+
+	trimmedOwner := strings.TrimSpace(ownerID)
+	if trimmedOwner == "0" {
+		return base
+	}
+	if trimmedOwner == "" && twitchCamelCaseGlobalEmotes[base] {
+		return base
+	}
+
+	m := twitchEmotePrefixRegex.FindStringSubmatch(base)
+	if len(m) != 2 {
+		return base
+	}
+
+	suffix := stripTrailingDiscriminator(m[1])
+	words := splitCamelAndDigits(suffix)
+	if len(words) == 0 {
+		return base
+	}
+	return strings.Join(words, " ")
+}
+
+type emoteSpanReplacement struct {
+	start                       int
+	end                         int
+	text                        string
+	dropLeadingSpaceBeforePunct bool
+}
+
+func isTrailingAttachPunct(r rune) bool {
+	switch r {
+	case '!', '?', '.', ',', ';', ':':
+		return true
+	default:
+		return false
+	}
+}
+
+func computeRuneSentenceIndices(runes []rune) []int {
+	sentenceAt := make([]int, len(runes))
+	sentIdx := 0
+	inDelim := false
+	for i, r := range runes {
+		sentenceAt[i] = sentIdx
+		switch {
+		case r == '.' || r == '!' || r == '?' || r == ';' || r == '\n':
+			inDelim = true
+		case inDelim && unicode.IsSpace(r):
+			sentIdx++
+			inDelim = false
+		default:
+			inDelim = false
+		}
+	}
+	return sentenceAt
+}
+
+// rewriteTwitchEmoteSpans rewrites Twitch emote tokens in text to their prefix-stripped spoken form,
+// optionally deduplicating repeated emotes per sentence by their stripped spoken key.
+func rewriteTwitchEmoteSpans(text string, spans []EmoteSpan, dedupe bool) string {
+	runes := []rune(text)
+	totalRunes := len(runes)
+	if totalRunes == 0 || len(spans) == 0 {
+		return text
+	}
+
+	sorted := make([]EmoteSpan, len(spans))
+	copy(sorted, spans)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Start == sorted[j].Start {
+			return sorted[i].End < sorted[j].End
+		}
+		return sorted[i].Start < sorted[j].Start
+	})
+
+	sentenceAt := computeRuneSentenceIndices(runes)
+	var seenBySentence map[int]map[string]bool
+	if dedupe {
+		seenBySentence = make(map[int]map[string]bool)
+	}
+
+	var reps []emoteSpanReplacement
+	lastEnd := 0
+	for _, span := range sorted {
+		if span.Start < lastEnd || span.Start < 0 || span.End > totalRunes || span.Start >= span.End {
+			continue
+		}
+		if span.Bits > 0 || strings.HasPrefix(span.ID, "cheermote:") {
+			lastEnd = span.End
+			continue
+		}
+
+		rawToken := string(runes[span.Start:span.End])
+		spoken := StripTwitchEmotePrefix(rawToken, span.OwnerID)
+
+		if dedupe {
+			sIdx := sentenceAt[span.Start]
+			seen := seenBySentence[sIdx]
+			if seen == nil {
+				seen = make(map[string]bool)
+				seenBySentence[sIdx] = seen
+			}
+			key := strings.ToLower(spoken)
+			if seen[key] {
+				reps = append(reps, emoteSpanReplacement{
+					start:                       span.Start,
+					end:                         span.End,
+					text:                        "",
+					dropLeadingSpaceBeforePunct: true,
+				})
+				lastEnd = span.End
+				continue
+			}
+			seen[key] = true
+		}
+
+		if spoken != rawToken {
+			reps = append(reps, emoteSpanReplacement{
+				start: span.Start,
+				end:   span.End,
+				text:  spoken,
+			})
+		}
+		lastEnd = span.End
+	}
+
+	for _, rep := range slices.Backward(reps) {
+		start, end := rep.start, rep.end
+		if rep.dropLeadingSpaceBeforePunct && rep.text == "" {
+			if start > 0 && unicode.IsSpace(runes[start-1]) && end < len(runes) && isTrailingAttachPunct(runes[end]) {
+				start--
+			}
+		}
+		repRunes := []rune(rep.text)
+		updated := make([]rune, 0, len(runes)-(end-start)+len(repRunes))
+		updated = append(updated, runes[:start]...)
+		updated = append(updated, repRunes...)
+		updated = append(updated, runes[end:]...)
+		runes = updated
 	}
 
 	return string(runes)

@@ -143,8 +143,10 @@ type eventSubMessageFragment struct {
 	Type  string `json:"type"`
 	Text  string `json:"text"`
 	Emote *struct {
-		ID     string   `json:"id"`
-		Format []string `json:"format,omitempty"`
+		ID         string   `json:"id"`
+		EmoteSetID string   `json:"emote_set_id,omitempty"`
+		OwnerID    string   `json:"owner_id,omitempty"`
+		Format     []string `json:"format,omitempty"`
 	} `json:"emote"`
 	Cheermote *struct {
 		Prefix string `json:"prefix"`
@@ -723,11 +725,12 @@ func parseEventSubFragments(fragments []eventSubMessageFragment, catalog *Cheerm
 					imgURL = "https://static-cdn.jtvnw.net/emoticons/v2/" + emID + "/default/dark/1.0"
 				}
 				emotes = append(emotes, chat.EmoteSpan{
-					Start: runeOffset,
-					End:   runeOffset + fragLen,
-					ID:    emID,
-					Name:  frag.Text,
-					URL:   imgURL,
+					Start:   runeOffset,
+					End:     runeOffset + fragLen,
+					ID:      emID,
+					Name:    frag.Text,
+					OwnerID: strings.TrimSpace(frag.Emote.OwnerID),
+					URL:     imgURL,
 				})
 			}
 		case "cheermote":

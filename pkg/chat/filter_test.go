@@ -429,3 +429,134 @@ func TestHasVisibleTextAndSpokenNameFallback(t *testing.T) {
 	}
 }
 
+func TestStripTwitchEmotePrefix(t *testing.T) {
+	tests := []struct {
+		name    string
+		emote   string
+		ownerID string
+		want    string
+	}{
+		{name: "simple channel emote", emote: "mrpouEnhance", ownerID: "1001", want: "Enhance"},
+		{name: "camelcase channel emote", emote: "mrpouBigBrain", ownerID: "1001", want: "Big Brain"},
+		{name: "all-caps suffix", emote: "lirikHYPE", ownerID: "2002", want: "HYPE"},
+		{name: "two-letter acronym suffix", emote: "mrpouGG", ownerID: "1001", want: "GG"},
+		{name: "prefix with digit", emote: "ab3cWave", ownerID: "3003", want: "Wave"},
+		{name: "channel point modifier HF", emote: "mrpouEnhance_HF", ownerID: "1001", want: "Enhance"},
+		{name: "channel point modifier BW camelcase", emote: "mrpouBigBrain_BW", ownerID: "1001", want: "Big Brain"},
+		{name: "trailing 4-digit discriminator stripped", emote: "mrpouHype2025", ownerID: "1001", want: "Hype"},
+		{name: "single trailing digit split", emote: "mrpouHype2", ownerID: "1001", want: "Hype 2"},
+		{name: "standard global uppercase", emote: "Kappa", ownerID: "", want: "Kappa"},
+		{name: "lowercase plus digits only", emote: "mrpou1", ownerID: "", want: "mrpou1"},
+		{name: "eventsub global owner_id 0 preserves cmonBruh", emote: "cmonBruh", ownerID: "0", want: "cmonBruh"},
+		{name: "eventsub global owner_id 0 preserves bleedPurple", emote: "bleedPurple", ownerID: "0", want: "bleedPurple"},
+		{name: "eventsub global owner_id 0 preserves custom global", emote: "customGlobalTest", ownerID: "0", want: "customGlobalTest"},
+		{name: "eventsub channel owner_id strips prefix", emote: "mrpouEnhance", ownerID: "12345", want: "Enhance"},
+		{name: "eventsub channel owner_id strips even if allowlisted name", emote: "cmonBruh", ownerID: "12345", want: "Bruh"},
+		{name: "irc global allowlist cmonBruh", emote: "cmonBruh", ownerID: "", want: "cmonBruh"},
+		{name: "irc global allowlist bleedPurple", emote: "bleedPurple", ownerID: "", want: "bleedPurple"},
+		{name: "irc global allowlist pastaThat", emote: "pastaThat", ownerID: "", want: "pastaThat"},
+		{name: "irc global allowlist twitchRaid", emote: "twitchRaid", ownerID: "", want: "twitchRaid"},
+		{name: "empty emote", emote: "", ownerID: "", want: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StripTwitchEmotePrefix(tc.emote, tc.ownerID); got != tc.want {
+				t.Errorf("StripTwitchEmotePrefix(%q, %q) = %q, want %q", tc.emote, tc.ownerID, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeTwitchEmotePrefixStripping(t *testing.T) {
+	s := NewSanitizer(300)
+
+	// 1. Twitch with SpeakEmotes=true, StripEmotePrefixes=true, DeduplicateEmotes=true
+	msg := "Hey mrpouBigBrain mrpouBigBrain! Cool otherBigBrain!"
+	spans := []EmoteSpan{
+		{Start: 4, End: 17, ID: "e1", Name: "mrpouBigBrain", OwnerID: "1001"},
+		{Start: 18, End: 31, ID: "e1", Name: "mrpouBigBrain", OwnerID: "1001"},
+		{Start: 38, End: 51, ID: "e2", Name: "otherBigBrain", OwnerID: "2002"},
+	}
+	got := s.SanitizeWithOptions(msg, SanitizeOptions{
+		Platform:           "twitch",
+		EmoteSpans:         spans,
+		SpeakEmotes:        true,
+		DeduplicateEmotes:  true,
+		StripEmotePrefixes: true,
+		MaxDuplicateWords:  2,
+	})
+	if want := "Hey Big Brain! Cool Big Brain!"; got != want {
+		t.Errorf("dedupe+strip = %q, want %q", got, want)
+	}
+
+	// 2. DeduplicateEmotes=false keeps repeated stripped emotes
+	msgRepeat := "mrpouEnhance mrpouEnhance"
+	spansRepeat := []EmoteSpan{
+		{Start: 0, End: 12, ID: "e1", Name: "mrpouEnhance", OwnerID: "1001"},
+		{Start: 13, End: 25, ID: "e1", Name: "mrpouEnhance", OwnerID: "1001"},
+	}
+	gotNoDedupe := s.SanitizeWithOptions(msgRepeat, SanitizeOptions{
+		Platform:           "twitch",
+		EmoteSpans:         spansRepeat,
+		SpeakEmotes:        true,
+		DeduplicateEmotes:  false,
+		StripEmotePrefixes: true,
+	})
+	if want := "Enhance Enhance"; gotNoDedupe != want {
+		t.Errorf("no-dedupe+strip = %q, want %q", gotNoDedupe, want)
+	}
+
+	// 3. Cheermotes are NOT stripped
+	msgCheer := "mrpou100 mrpouEnhance"
+	spansCheer := []EmoteSpan{
+		{Start: 0, End: 8, ID: "cheermote:mrpou", Name: "mrpou100", Bits: 100},
+		{Start: 9, End: 21, ID: "e1", Name: "mrpouEnhance", OwnerID: "1001"},
+	}
+	gotCheer := s.SanitizeWithOptions(msgCheer, SanitizeOptions{
+		Platform:           "twitch",
+		EmoteSpans:         spansCheer,
+		SpeakEmotes:        true,
+		DeduplicateEmotes:  true,
+		StripEmotePrefixes: true,
+	})
+	if want := "mrpou100 Enhance"; gotCheer != want {
+		t.Errorf("cheermote preserved = %q, want %q", gotCheer, want)
+	}
+
+	// 4. Non-Twitch platform (Kick) emotes like catJAM, monkaS, pepeLaugh are NOT stripped
+	msgKick := "catJAM monkaS pepeLaugh"
+	spansKick := []EmoteSpan{
+		{Start: 0, End: 6, ID: "1", Name: "catJAM"},
+		{Start: 7, End: 13, ID: "2", Name: "monkaS"},
+		{Start: 14, End: 23, ID: "3", Name: "pepeLaugh"},
+	}
+	gotKick := s.SanitizeWithOptions(msgKick, SanitizeOptions{
+		Platform:           "kick",
+		EmoteSpans:         spansKick,
+		SpeakEmotes:        true,
+		DeduplicateEmotes:  true,
+		StripEmotePrefixes: true,
+	})
+	if gotKick != msgKick {
+		t.Errorf("kick emotes = %q, want %q", gotKick, msgKick)
+	}
+
+	// 5. SpeakEmotes=false strips emotes completely regardless of StripEmotePrefixes
+	gotOff := s.Sanitize("Hi mrpouEnhance!", []EmoteSpan{
+		{Start: 3, End: 15, ID: "e1", Name: "mrpouEnhance", OwnerID: "1001"},
+	}, false, nil)
+	if gotOff != "Hi !" {
+		t.Errorf("SpeakEmotes=false got %q, want %q", gotOff, "Hi !")
+	}
+	gotOffOpts := s.SanitizeWithOptions("Hi mrpouEnhance!", SanitizeOptions{
+		Platform:           "twitch",
+		EmoteSpans:         []EmoteSpan{{Start: 3, End: 15, ID: "e1", Name: "mrpouEnhance", OwnerID: "1001"}},
+		SpeakEmotes:        false,
+		StripEmotePrefixes: true,
+	})
+	if gotOffOpts != "Hi !" {
+		t.Errorf("SpeakEmotes=false with StripEmotePrefixes=true got %q, want %q", gotOffOpts, "Hi !")
+	}
+}
+

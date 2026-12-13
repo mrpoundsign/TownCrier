@@ -21,8 +21,10 @@ const (
 	boolOffNaturalizeNames = "Off (Raw Handles)"
 	boolOnSpeakEmotes      = "On (Speak Emotes)"
 	boolOffSpeakEmotes     = "Off (Strip Emotes)"
-	boolOnDedupeEmotes     = "On (Once per Sentence)"
-	boolOffDedupeEmotes    = "Off (Allow Repeats)"
+	boolOnDedupeEmotes         = "On (Once per Sentence)"
+	boolOffDedupeEmotes        = "Off (Allow Repeats)"
+	boolOnStripEmotePrefixes   = "On (Strip Prefixes)"
+	boolOffStripEmotePrefixes  = "Off (Keep Full Name)"
 	boolOnPlatformPrefix   = "On (Speak Platform)"
 	boolOffPlatformPrefix  = "Off (Don't Speak Platform)"
 	boolOnAllowBcaster     = "On (Read Broadcaster @)"
@@ -52,6 +54,7 @@ type PlatformOverridesControl struct {
 	CoalesceSelect                *widget.Select
 	EmotesSelect                  *widget.Select
 	DedupeSelect                  *widget.Select
+	StripEmotePrefixesSelect      *widget.Select
 	DupWordsSelect                *widget.Select
 	StripZalgoSelect              *widget.Select
 	StripASCIIArtSelect           *widget.Select
@@ -210,6 +213,7 @@ func (c *PlatformOverridesControl) build() {
 			}
 			cfg.Platforms[c.PlatformKey] = p
 		})
+		c.syncEmoteSubControls()
 	})
 
 	c.DedupeSelect = widget.NewSelect(nil, func(selected string) {
@@ -226,6 +230,23 @@ func (c *PlatformOverridesControl) build() {
 			cfg.Platforms[c.PlatformKey] = p
 		})
 	})
+
+	if c.PlatformKey == "twitch" {
+		c.StripEmotePrefixesSelect = widget.NewSelect(nil, func(selected string) {
+			if c.syncing {
+				return
+			}
+			mode, bVal := parseSelectedBoolMode(selected, boolOnStripEmotePrefixes)
+			c.updateConfig(func(cfg *config.Config) {
+				p := cfg.Platforms[c.PlatformKey]
+				p.Overrides.StripEmotePrefixesMode = mode
+				if mode != config.OverrideModeGlobal {
+					p.Overrides.StripEmotePrefixes = bVal
+				}
+				cfg.Platforms[c.PlatformKey] = p
+			})
+		})
+	}
 
 	c.DupWordsSelect = widget.NewSelect(nil, func(selected string) {
 		if c.syncing {
@@ -478,12 +499,17 @@ func (c *PlatformOverridesControl) build() {
 
 	c.Refresh()
 
-	cardContent := container.NewVBox(
+	cardRows := []fyne.CanvasObject{
 		makeRow("Speak Chatter Names:", c.NamesSelect),
 		makeRow("Naturalize Usernames:", c.NaturalizeSelect),
 		makeRow("Coalesce Consecutive Speaker:", c.CoalesceSelect),
 		makeRow("Speak Emotes & Emojis:", c.EmotesSelect),
 		makeRow("Deduplicate Emotes & Emojis:", c.DedupeSelect),
+	}
+	if c.StripEmotePrefixesSelect != nil {
+		cardRows = append(cardRows, makeRow("Strip Twitch Emote Prefixes:", c.StripEmotePrefixesSelect))
+	}
+	cardRows = append(cardRows,
 		makeRow("Max Consecutive Duplicate Words:", c.DupWordsSelect),
 		makeRow("Strip Zalgo Combining Marks:", c.StripZalgoSelect),
 		makeRow("Strip Braille & ASCII Art:", c.StripASCIIArtSelect),
@@ -500,6 +526,7 @@ func (c *PlatformOverridesControl) build() {
 		widget.NewSeparator(),
 		makeRow(c.PlatformTitle+" Default Voice & Speed:", voiceControl),
 	)
+	cardContent := container.NewVBox(cardRows...)
 
 	c.Card = NewSectionCard(
 		"Chat Rules & Voice Overrides",
@@ -531,6 +558,25 @@ func (c *PlatformOverridesControl) syncCoalesceSubControl() {
 		c.CoalesceSelect.Enable()
 	} else {
 		c.CoalesceSelect.Disable()
+	}
+}
+
+func (c *PlatformOverridesControl) syncEmoteSubControls() {
+	cfg := c.currentConfig()
+	_, speakEmotes, _, _, _, _, _ := cfg.EffectiveChatRules(c.PlatformKey)
+	if c.DedupeSelect != nil {
+		if speakEmotes {
+			c.DedupeSelect.Enable()
+		} else {
+			c.DedupeSelect.Disable()
+		}
+	}
+	if c.StripEmotePrefixesSelect != nil {
+		if speakEmotes {
+			c.StripEmotePrefixesSelect.Enable()
+		} else {
+			c.StripEmotePrefixesSelect.Disable()
+		}
 	}
 }
 
@@ -601,6 +647,14 @@ func (c *PlatformOverridesControl) Refresh() {
 	c.DedupeSelect.Options = boolOptionsForGlobal(g.DeduplicateEmotes, boolOnDedupeEmotes, boolOffDedupeEmotes)
 	c.DedupeSelect.SetSelected(selectedBoolOption(ov.DeduplicateEmotesMode, ov.OverrideRules, ov.DeduplicateEmotes, g.DeduplicateEmotes, boolOnDedupeEmotes, boolOffDedupeEmotes))
 	c.DedupeSelect.Refresh()
+
+	// 3b. Strip Twitch Emote Prefixes
+	if c.StripEmotePrefixesSelect != nil {
+		c.StripEmotePrefixesSelect.Options = boolOptionsForGlobal(g.StripEmotePrefixes, boolOnStripEmotePrefixes, boolOffStripEmotePrefixes)
+		c.StripEmotePrefixesSelect.SetSelected(selectedBoolOption(ov.StripEmotePrefixesMode, ov.OverrideRules, ov.StripEmotePrefixes, g.StripEmotePrefixes, boolOnStripEmotePrefixes, boolOffStripEmotePrefixes))
+		c.StripEmotePrefixesSelect.Refresh()
+	}
+	c.syncEmoteSubControls()
 
 	// 4. Max Consecutive Duplicate Words
 	globalDupOpt := fmt.Sprintf("Global (%s)", DuplicateWordsToOption(g.MaxDuplicateWords))

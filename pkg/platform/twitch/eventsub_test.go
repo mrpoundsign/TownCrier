@@ -1194,6 +1194,39 @@ func TestParseEventSubOutgoingRaidAndReplyText(t *testing.T) {
 			t.Fatalf("unexpected unshifted EmoteSpans: %+v", ev.EmoteSpans)
 		}
 	})
+
+	t.Run("populates OwnerID for global and channel emotes", func(t *testing.T) {
+		msgJSON := json.RawMessage(`{
+			"broadcaster_user_id": "1001",
+			"broadcaster_user_login": "mrpoundsign",
+			"chatter_user_id": "202",
+			"chatter_user_login": "viewer",
+			"chatter_user_name": "Viewer",
+			"message_id": "msg-owner-id-1",
+			"message": {
+				"text": "Kappa mrpouEnhance",
+				"fragments": [
+					{"type": "emote", "text": "Kappa", "emote": {"id": "25", "emote_set_id": "0", "owner_id": "0"}},
+					{"type": "text", "text": " "},
+					{"type": "emote", "text": "mrpouEnhance", "emote": {"id": "emotesv2_123", "emote_set_id": "99", "owner_id": "1001"}}
+				]
+			},
+			"badges": []
+		}`)
+		ev, err := ParseEventSubNotification("channel.chat.message", "msg-owner-id-1", msgJSON, "mrpoundsign")
+		if err != nil {
+			t.Fatalf("ParseEventSubNotification(channel.chat.message): %v", err)
+		}
+		if len(ev.EmoteSpans) != 2 {
+			t.Fatalf("expected 2 EmoteSpans, got %+v", ev.EmoteSpans)
+		}
+		if ev.EmoteSpans[0].OwnerID != "0" {
+			t.Errorf("expected global emote OwnerID='0', got %q", ev.EmoteSpans[0].OwnerID)
+		}
+		if ev.EmoteSpans[1].OwnerID != "1001" {
+			t.Errorf("expected channel emote OwnerID='1001', got %q", ev.EmoteSpans[1].OwnerID)
+		}
+	})
 }
 
 
