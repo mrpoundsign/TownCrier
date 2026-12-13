@@ -427,7 +427,7 @@ func TestWasmPluginCancelHostCallDoesNotCloseModule(t *testing.T) {
 
 	select {
 	case firstErr := <-firstDone:
-		require.Error(t, firstErr)
+		require.ErrorIs(t, firstErr, context.Canceled)
 	case <-time.After(3 * time.Second):
 		t.Fatal("canceled RunPluginAction did not return promptly")
 	}
@@ -441,4 +441,93 @@ func TestWasmPluginCancelHostCallDoesNotCloseModule(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, cont)
 	require.Equal(t, "echo:after-cancel", upd.GetArgs()["reply"].GetStringVal())
+}
+
+func TestWasmPluginCallerDeadlineDoesNotCloseModule(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler e2e WASM plugin build in -short mode")
+	}
+	t.Parallel()
+
+	root := repoRootFromPluginHost(t)
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "plugins")
+	wasmDir := filepath.Join(baseDir, "wasm", "llmplugin")
+	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
+
+	wasmOut := filepath.Join(wasmDir, "llmplugin.wasm")
+	cmd := exec.Command("go", "build", "-trimpath", "-buildmode=c-shared", "-ldflags=-s -w", "-o", wasmOut, "./internal/pluginhost/testdata/llmplugin")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
+	outLog, err := cmd.CombinedOutput()
+	require.NoError(t, err, "build testdata/llmplugin failed: %s", string(outLog))
+
+	const uuid = "com.github.mrpoundsign.towncrier.test.llmplugin"
+	cfg := config.DefaultConfig()
+	entered := make(chan struct{})
+	var enteredOnce sync.Once
+
+	mgr := NewManager(Options{
+		BaseDir:  baseDir,
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			AppVersion: "v1.6.0-test",
+			GetConfig:  func() *config.Config { return cfg.Clone() },
+			OnLLMChat: func(ctx context.Context, _ string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error) {
+				var prompt string
+				if len(req.GetMessages()) > 0 {
+					prompt = req.GetMessages()[0].GetContent()
+				}
+				if prompt == "deadline-me" {
+					enteredOnce.Do(func() { close(entered) })
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return &pluginv1.LLMChatResponse{
+					Content: "echo:" + prompt,
+					Model:   "gemma4:12b",
+				}, nil
+			},
+		},
+	})
+
+	require.NoError(t, mgr.Start())
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	callCtx, cancelCall := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancelCall()
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, _, runErr := mgr.RunPluginAction(callCtx, uuid, "ping_llm", &pluginv1.ActionArgs{
+			Args: map[string]*pluginv1.ActionValue{
+				"prompt": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "deadline-me"}},
+			},
+		})
+		firstDone <- runErr
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for WASM plugin to enter OnLLMChat")
+	}
+
+	select {
+	case firstErr := <-firstDone:
+		require.ErrorIs(t, firstErr, context.DeadlineExceeded)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed-out RunPluginAction did not return promptly")
+	}
+
+	// Caller deadline expiry during a host callback must not close the WASM module.
+	cont, upd, err := mgr.RunPluginAction(context.Background(), uuid, "ping_llm", &pluginv1.ActionArgs{
+		Args: map[string]*pluginv1.ActionValue{
+			"prompt": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "after-deadline"}},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, cont)
+	require.Equal(t, "echo:after-deadline", upd.GetArgs()["reply"].GetStringVal())
 }

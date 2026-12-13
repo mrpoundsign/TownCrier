@@ -365,14 +365,15 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 		return nil, fmt.Errorf("request payload exceeds %d bytes", maxWasmPayloadBytes)
 	}
 
-	timeout := wasmEnvelopeTimeout(b.entry, env)
+	guestTimeout := wasmEnvelopeTimeout(b.entry, env)
+	waitTimeout := guestTimeout
 	if deadline, ok := ctx.Deadline(); ok {
-		if rem := time.Until(deadline); rem > 0 && rem < timeout {
-			timeout = rem
+		if rem := time.Until(deadline); rem > 0 && rem < waitTimeout {
+			waitTimeout = rem
 		}
 	}
 
-	waitCtx, waitCancel := context.WithTimeout(ctx, timeout)
+	waitCtx, waitCancel := context.WithTimeout(ctx, waitTimeout)
 	defer waitCancel()
 	if dispCtx, _ := b.currentDispatchContext(); dispCtx != nil {
 		stopLink := context.AfterFunc(dispCtx, waitCancel)
@@ -384,11 +385,7 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 	}
 	defer b.releaseCallLock()
 
-	remTimeout := timeout
-	if dl, ok := waitCtx.Deadline(); ok {
-		remTimeout = max(time.Until(dl), time.Millisecond)
-	}
-	return b.dispatchLocked(waitCtx, reqBytes, remTimeout, true)
+	return b.dispatchLocked(waitCtx, reqBytes, guestTimeout, true)
 }
 
 func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeout time.Duration, notifyOnFailure bool) (*pluginv1.PluginEnvelope, error) {
@@ -466,6 +463,9 @@ func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeo
 	var out pluginv1.PluginEnvelope
 	if err := proto.Unmarshal(respBytes, &out); err != nil {
 		return nil, fmt.Errorf("unmarshal PluginEnvelope: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return &out, nil
 }
