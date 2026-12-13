@@ -292,13 +292,11 @@ func rewriteTwitchEmoteSpans(text string, spans []EmoteSpan, dedupe bool) string
 		if span.Start < lastEnd || span.Start < 0 || span.End > totalRunes || span.Start >= span.End {
 			continue
 		}
-		if span.Bits > 0 || strings.HasPrefix(span.ID, "cheermote:") {
-			lastEnd = span.End
-			continue
-		}
-
 		rawToken := string(runes[span.Start:span.End])
-		spoken := StripTwitchEmotePrefix(rawToken, span.OwnerID)
+		spoken := rawToken
+		if span.Bits <= 0 && !strings.HasPrefix(span.ID, "cheermote:") {
+			spoken = StripTwitchEmotePrefix(rawToken, span.OwnerID)
+		}
 
 		if dedupe {
 			sIdx := sentenceAt[span.Start]

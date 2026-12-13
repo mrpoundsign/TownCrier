@@ -2669,10 +2669,6 @@ func (c *Config) EffectiveStripEmotePrefixes(platform string) bool {
 			val = true
 		case OverrideModeOff:
 			val = false
-		default:
-			if ov.OverrideRules {
-				val = ov.StripEmotePrefixes
-			}
 		}
 	}
 	return val
@@ -3316,9 +3312,6 @@ func migrate(cfg *Config) error {
 				}
 				if p.Overrides.DeduplicateEmotesMode == "" {
 					p.Overrides.DeduplicateEmotesMode = BoolToOverrideMode(p.Overrides.DeduplicateEmotes)
-				}
-				if p.Overrides.StripEmotePrefixesMode == "" {
-					p.Overrides.StripEmotePrefixesMode = BoolToOverrideMode(p.Overrides.StripEmotePrefixes)
 				}
 				if p.Overrides.MaxDuplicateWordsMode == "" {
 					p.Overrides.MaxDuplicateWordsMode = DuplicateWordsToOverrideMode(p.Overrides.MaxDuplicateWords)

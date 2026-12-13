@@ -651,7 +651,7 @@ func (c *PlatformOverridesControl) Refresh() {
 	// 3b. Strip Twitch Emote Prefixes
 	if c.StripEmotePrefixesSelect != nil {
 		c.StripEmotePrefixesSelect.Options = boolOptionsForGlobal(g.StripEmotePrefixes, boolOnStripEmotePrefixes, boolOffStripEmotePrefixes)
-		c.StripEmotePrefixesSelect.SetSelected(selectedBoolOption(ov.StripEmotePrefixesMode, ov.OverrideRules, ov.StripEmotePrefixes, g.StripEmotePrefixes, boolOnStripEmotePrefixes, boolOffStripEmotePrefixes))
+		c.StripEmotePrefixesSelect.SetSelected(selectedBoolOption(ov.StripEmotePrefixesMode, false, false, g.StripEmotePrefixes, boolOnStripEmotePrefixes, boolOffStripEmotePrefixes))
 		c.StripEmotePrefixesSelect.Refresh()
 	}
 	c.syncEmoteSubControls()

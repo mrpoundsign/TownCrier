@@ -2,6 +2,7 @@ package chat
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -61,24 +62,30 @@ func TestEmoteSpanImageURL(t *testing.T) {
 
 func TestEmoteSpanCheermoteJSONRoundTrip(t *testing.T) {
 	orig := EmoteSpan{
-		Start: 6,
-		End:   14,
-		ID:    "cheermote:cheer",
-		Name:  "Cheer100",
-		URL:   "https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100/2.gif",
-		Bits:  100,
-		Color: "#9c3ee8",
+		Start:   6,
+		End:     14,
+		ID:      "cheermote:cheer",
+		Name:    "Cheer100",
+		OwnerID: "1001",
+		URL:     "https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100/2.gif",
+		Bits:    100,
+		Color:   "#9c3ee8",
 	}
 	raw, err := json.Marshal(orig)
 	if err != nil {
 		t.Fatalf("json.Marshal: %v", err)
 	}
+	if strings.Contains(string(raw), "1001") || strings.Contains(string(raw), "owner_id") {
+		t.Fatalf("expected OwnerID to be omitted from JSON, got %s", raw)
+	}
 	var decoded EmoteSpan
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("json.Unmarshal: %v", err)
 	}
-	if decoded != orig {
-		t.Fatalf("round-trip mismatch: got %+v, want %+v", decoded, orig)
+	want := orig
+	want.OwnerID = ""
+	if decoded != want {
+		t.Fatalf("round-trip mismatch: got %+v, want %+v", decoded, want)
 	}
 }
 

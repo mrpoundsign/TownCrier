@@ -511,6 +511,63 @@ func TestSessionTwitchEmotePrefixStrippingAndEventLogPreservation(t *testing.T) 
 	if len(loggedStrip.Emotes) != 1 || loggedStrip.Emotes[0].Name != "mrpouEnhance" {
 		t.Errorf("expected raw Emotes preserved, got %+v", loggedStrip.Emotes)
 	}
+
+	// 3. Prefix-only ReadRule (!tts) rebases EmoteSpans cleanly without corrupting stripped text
+	cfgPrefix := cfg.Clone()
+	tw := cfgPrefix.Platforms["twitch"]
+	tw.ReadRules.AllChat = false
+	tw.ReadRules.PrefixOnly = true
+	tw.ReadRules.Prefix = "!tts"
+	cfgPrefix.Platforms["twitch"] = tw
+	if err := session.ReloadConfig(cfgPrefix); err != nil {
+		t.Fatalf("ReloadConfig(cfgPrefix) failed: %v", err)
+	}
+
+	evPrefix := &chat.Event{
+		ID:          "msg-prefix-only-emote",
+		Platform:    "twitch",
+		UserID:      "u-3",
+		UserName:    "carol",
+		DisplayName: "Carol",
+		Kind:        chat.EventKindMessage,
+		Text:        "!tts abSuperHappy hello there",
+		EmoteSpans: []chat.EmoteSpan{
+			{Start: 5, End: 17, ID: "emotesv2_2", Name: "abSuperHappy", OwnerID: "1001"},
+		},
+	}
+	if err := session.DispatchEvent(evPrefix); err != nil {
+		t.Fatalf("DispatchEvent(evPrefix) failed: %v", err)
+	}
+
+	select {
+	case item := <-itemCh:
+		if want := "Carol says: Super Happy hello there"; item.Text != want {
+			t.Errorf("prefix-only stripped spoken = %q, want %q", item.Text, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for evPrefix")
+	}
+
+	res2, err := logMgr.Query(ctx, eventlog.QueryFilter{})
+	if err != nil {
+		t.Fatalf("logMgr.Query(2) failed: %v", err)
+	}
+	var loggedPrefix *eventlog.Entry
+	for i := range res2.Entries {
+		if res2.Entries[i].ID == "msg-prefix-only-emote" {
+			loggedPrefix = &res2.Entries[i]
+			break
+		}
+	}
+	if loggedPrefix == nil {
+		t.Fatal("expected logged entry for msg-prefix-only-emote")
+	}
+	if loggedPrefix.RawText != "!tts abSuperHappy hello there" {
+		t.Errorf("expected RawText preserved as %q, got %q", "!tts abSuperHappy hello there", loggedPrefix.RawText)
+	}
+	if len(loggedPrefix.Emotes) != 1 || loggedPrefix.Emotes[0].Start != 5 || loggedPrefix.Emotes[0].End != 17 {
+		t.Errorf("expected raw EmoteSpan [5,17) preserved in log, got %+v", loggedPrefix.Emotes)
+	}
 }
 
 func TestSessionEventLogOutcomes(t *testing.T) {

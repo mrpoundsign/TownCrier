@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
@@ -3298,7 +3299,12 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 				return nil
 			}
 			if strippedText != "" {
+				origTrimRight := strings.TrimRightFunc(event.Text, unicode.IsSpace)
+				prefixRunes := utf8.RuneCountInString(origTrimRight) - utf8.RuneCountInString(strippedText)
 				event.Text = strippedText
+				if prefixRunes > 0 && len(event.EmoteSpans) > 0 {
+					event.EmoteSpans = chat.ShiftEmoteSpans(event.EmoteSpans, -prefixRunes, utf8.RuneCountInString(strippedText))
+				}
 			}
 		}
 	}
