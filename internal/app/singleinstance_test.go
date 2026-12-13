@@ -33,6 +33,7 @@ func TestTownCrierWindowPriority(t *testing.T) {
 		title string
 		want  int
 	}{
+		{title: "TownCrier", want: 3},
 		{title: "TownCrier v0.4.3-dev — Streamer Neural TTS", want: 3},
 		{title: "TownCrier v0.4.3-dev — Launching", want: 2},
 		{title: "TownCrier — Main Chat", want: 1},
@@ -40,7 +41,6 @@ func TestTownCrierWindowPriority(t *testing.T) {
 		{title: "TownCrier v0.4.3-dev — Uninstall", want: 0},
 		{title: "TownCrier — Visual Studio Code", want: 1},
 		{title: "Google Chrome", want: 0},
-		{title: "TownCrier", want: 0},
 		{title: "", want: 0},
 	}
 
@@ -50,8 +50,8 @@ func TestTownCrierWindowPriority(t *testing.T) {
 		}
 	}
 
-	mainPrio := townCrierWindowPriority("TownCrier v0.4.3-dev — Streamer Neural TTS")
-	launchPrio := townCrierWindowPriority("TownCrier v0.4.3-dev — Launching")
+	mainPrio := townCrierWindowPriority("TownCrier")
+	launchPrio := townCrierWindowPriority("TownCrier v0.5.0-beta2 — Launching")
 	popoutPrio := townCrierWindowPriority("TownCrier — Main Chat")
 	if mainPrio <= launchPrio || launchPrio <= popoutPrio || popoutPrio <= 0 {
 		t.Fatalf("expected strict priority ordering Main (%d) > Launch (%d) > Popout (%d) > 0", mainPrio, launchPrio, popoutPrio)

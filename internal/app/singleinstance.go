@@ -70,6 +70,9 @@ func isTownCrierExePath(path string) bool {
 
 func townCrierWindowPriority(title string) int {
 	trimmed := strings.TrimSpace(title)
+	if trimmed == "TownCrier" {
+		return 3
+	}
 	if !strings.HasPrefix(trimmed, "TownCrier ") {
 		return 0
 	}

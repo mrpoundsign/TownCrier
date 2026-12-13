@@ -299,6 +299,7 @@ func run() error {
 		)
 		desk.SetSystemTrayIcon(assets.AppIcon)
 		desk.SetSystemTrayMenu(bootstrapMenu)
+		ui.SetSystemTrayTooltip(ui.MainWindowTitle)
 		ui.SetSystemTrayOnTapped(func() {
 			fyne.Do(revealActiveUI)
 		})

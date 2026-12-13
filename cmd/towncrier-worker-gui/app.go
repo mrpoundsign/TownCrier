@@ -21,6 +21,7 @@ import (
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	"fyne.io/systray"
 
 	"github.com/mrpoundsign/TownCrier/assets"
 	"github.com/mrpoundsign/TownCrier/internal/worker"
@@ -260,6 +261,8 @@ func (wa *WorkerApp) Shutdown() {
 	})
 }
 
+var setWorkerTrayTooltipFunc = systray.SetTooltip
+
 func (wa *WorkerApp) setupSystemTray() {
 	deskApp, ok := wa.app.(desktop.App)
 	if !ok {
@@ -289,6 +292,9 @@ func (wa *WorkerApp) setupSystemTray() {
 		quitItem,
 	)
 	deskApp.SetSystemTrayMenu(menu)
+	if setWorkerTrayTooltipFunc != nil {
+		setWorkerTrayTooltipFunc("TownCrier Worker")
+	}
 }
 
 func (wa *WorkerApp) buildUI(cfg worker.Config) fyne.CanvasObject {
