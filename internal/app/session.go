@@ -384,6 +384,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 
 	s.queue = queue.NewQueue(nil, nil, s.Config)
 	s.queue.SetPlayerResolver(s.resolveOutputPlayer)
+	s.queue.SetOnPanic(s.panicExtraAudioOutputs)
 	s.queue.SetOnPanicCleared(s.resetPanicExtraAudioOutputs)
 	s.queue.SetMicGateFunc(s.IsMicGatePausing)
 	s.queue.SetOnItemOutcome(func(item *queue.Item, spoken bool, outcome string, detail string) {
@@ -2255,8 +2256,8 @@ func (s *Session) Panic() {
 		if p := s.Player(); p != nil {
 			p.PanicStop()
 		}
+		s.panicExtraAudioOutputs()
 	}
-	s.panicExtraAudioOutputs()
 	s.ClearVoiceSubtitles()
 }
 
@@ -2267,10 +2268,12 @@ func (s *Session) ClearPanic() {
 	}
 	if s.queue != nil {
 		s.queue.ClearPanic()
-	} else if p := s.Player(); p != nil {
-		p.ResetPanic()
+	} else {
+		if p := s.Player(); p != nil {
+			p.ResetPanic()
+		}
+		s.resetPanicExtraAudioOutputs()
 	}
-	s.resetPanicExtraAudioOutputs()
 }
 
 // TogglePanic toggles Emergency Panic Mute mode on or off, returning the new panicked state.
@@ -2283,13 +2286,10 @@ func (s *Session) TogglePanic() bool {
 	}
 	panicked := s.queue.TogglePanic()
 	if panicked {
-		s.panicExtraAudioOutputs()
 		s.ClearVoiceSubtitles()
 		if s.botEngine != nil {
 			s.botEngine.ClearQueues()
 		}
-	} else {
-		s.resetPanicExtraAudioOutputs()
 	}
 	return panicked
 }

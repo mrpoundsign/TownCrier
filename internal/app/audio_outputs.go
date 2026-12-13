@@ -417,6 +417,9 @@ func waitPlayerSweepCue(ctx context.Context, s *Session, player audio.Player, st
 		case <-ticker.C:
 		}
 	}
+	if s.IsPanicked() || s.panicEpoch() != startEpoch {
+		return ErrSpatialSweepInterrupted
+	}
 	return ctx.Err()
 }
 

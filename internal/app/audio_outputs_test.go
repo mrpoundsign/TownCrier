@@ -276,8 +276,8 @@ func TestSessionSpatialAudioSweepRespectsPanicDuringSynthesis(t *testing.T) {
 	primary.mu.Unlock()
 	require.Equal(t, 0, callsAfterClear)
 
-	// Verify waitPlayerSweepCue exits with ErrSpatialSweepInterrupted when panicEpoch advances without
-	// issuing a delayed PanicStop (which could otherwise flush newer post-ClearPanic speech).
+	// Verify waitPlayerSweepCue exits with ErrSpatialSweepInterrupted both when active and when
+	// IsPlaying() has already become false after PanicStop().
 	active := &activeCuePlayer{fakeOutputPlayer: newFakeOutputPlayer()}
 	active.playing.Store(true)
 	startEpoch := sess.panicEpoch()
@@ -285,6 +285,9 @@ func TestSessionSpatialAudioSweepRespectsPanicDuringSynthesis(t *testing.T) {
 	sess.ClearPanic()
 	require.ErrorIs(t, waitPlayerSweepCue(context.Background(), sess, active, startEpoch), ErrSpatialSweepInterrupted)
 	require.Equal(t, int32(0), active.panicStopped.Load())
+
+	active.playing.Store(false)
+	require.ErrorIs(t, waitPlayerSweepCue(context.Background(), sess, active, startEpoch), ErrSpatialSweepInterrupted)
 
 	// Verify absurd engine sample rates fall back cleanly to the 24 kHz built-in tone (8400 samples).
 	tonePlayer := newFakeOutputPlayer()

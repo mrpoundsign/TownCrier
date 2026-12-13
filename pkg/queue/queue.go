@@ -68,6 +68,7 @@ type Queue struct {
 	onItemOutcome         func(item *Item, spoken bool, outcome string, detail string)
 	onDepthChanged        func(depth int)
 	onStateChanged        func(paused, panicked bool)
+	onPanic               func()
 	onPanicCleared        func()
 	onMicGateStateChanged func(micPaused bool)
 
@@ -430,6 +431,9 @@ func (q *Queue) Panic() {
 	outcomeFn := q.onItemOutcome
 
 	q.abortWithReasonLocked("dropped_panic", "Aborted by Emergency Panic Mute")
+	if q.onPanic != nil {
+		q.onPanic()
+	}
 	q.mu.Unlock()
 
 	if outcomeFn != nil {
@@ -622,6 +626,13 @@ func (q *Queue) SetOnStateChanged(fn func(paused, panicked bool)) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.onStateChanged = fn
+}
+
+// SetOnPanic registers a callback invoked inside Panic() while q.mu is held.
+func (q *Queue) SetOnPanic(fn func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.onPanic = fn
 }
 
 // SetOnPanicCleared registers a callback invoked inside Resume/ResumeExact when Panic Mode is cleared.

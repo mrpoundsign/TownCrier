@@ -1327,28 +1327,41 @@ func TestQueueResumeInvokesOnPanicCleared(t *testing.T) {
 	q := NewQueue(&mockPlayer{}, &mockEngine{}, func() *config.Config { return cfg })
 	defer q.Close()
 
+	var panicked atomic.Int32
 	var cleared atomic.Int32
+	q.SetOnPanic(func() {
+		panicked.Add(1)
+	})
 	q.SetOnPanicCleared(func() {
 		cleared.Add(1)
 	})
 
-	// Ordinary Pause -> Resume must not fire onPanicCleared.
+	// Ordinary Pause -> Resume must not fire onPanic or onPanicCleared.
 	q.Pause()
 	q.Resume()
+	if got := panicked.Load(); got != 0 {
+		t.Fatalf("expected onPanic count 0 on non-panic Pause/Resume, got %d", got)
+	}
 	if got := cleared.Load(); got != 0 {
 		t.Fatalf("expected onPanicCleared count 0 on non-panic Resume, got %d", got)
 	}
 
-	// Panic -> Resume must fire onPanicCleared.
+	// Panic -> Resume must fire both onPanic and onPanicCleared.
 	q.Panic()
 	q.Resume()
+	if got := panicked.Load(); got != 1 {
+		t.Fatalf("expected onPanic count 1 after Panic, got %d", got)
+	}
 	if got := cleared.Load(); got != 1 {
 		t.Fatalf("expected onPanicCleared count 1 after Resume from Panic, got %d", got)
 	}
 
-	// Panic -> ResumeExact must also fire onPanicCleared.
+	// Panic -> ResumeExact must also fire both onPanic and onPanicCleared.
 	q.Panic()
 	q.ResumeExact()
+	if got := panicked.Load(); got != 2 {
+		t.Fatalf("expected onPanic count 2 after second Panic, got %d", got)
+	}
 	if got := cleared.Load(); got != 2 {
 		t.Fatalf("expected onPanicCleared count 2 after ResumeExact from Panic, got %d", got)
 	}
@@ -1356,15 +1369,25 @@ func TestQueueResumeInvokesOnPanicCleared(t *testing.T) {
 
 type blockingDevicePlayer struct {
 	*audio.DevicePlayer
-	inPlayOnce sync.Once
-	inPlay     chan struct{}
-	release    chan struct{}
+	inPlayOnce   sync.Once
+	inPlay       chan struct{}
+	release      chan struct{}
+	callCount    atomic.Int32
+	secondQueued atomic.Bool
 }
 
 func (p *blockingDevicePlayer) PlayWithOptions(samples []float32, sampleRate int, opts audio.PlayOptions) error {
+	call := p.callCount.Add(1)
 	p.inPlayOnce.Do(func() { close(p.inPlay) })
 	<-p.release
-	return p.DevicePlayer.PlayWithOptions(samples, sampleRate, opts)
+	if err := p.DevicePlayer.PlayWithOptions(samples, sampleRate, opts); err != nil {
+		return err
+	}
+	if call == 2 && p.IsPlaying() {
+		p.secondQueued.Store(true)
+		p.Stop()
+	}
+	return nil
 }
 
 func (p *blockingDevicePlayer) Play(samples []float32, sampleRate int) error {
@@ -1402,11 +1425,14 @@ func TestQueueSubmitPlaybackCleanupCannotRelatchAfterResume(t *testing.T) {
 	}
 
 	// Stale submitPlayback cleanup must call Stop() (not PanicStop()), so DevicePlayer stays unlatched
-	// and accepts a subsequent item cleanly.
+	// and actually buffers samples when the subsequent item runs.
 	if err := q.Enqueue(&Item{ID: "relatch-2", Text: "Second", VoiceID: "af_bella", Speed: 1.0}); err != nil {
 		t.Fatalf("Enqueue 2: %v", err)
 	}
 	if spoken := <-done; !spoken {
 		t.Fatal("expected subsequent item after Resume to speak without re-latched panic")
+	}
+	if !p.secondQueued.Load() {
+		t.Fatal("expected second item to enqueue samples into DevicePlayer (IsPlaying() == true before Stop)")
 	}
 }

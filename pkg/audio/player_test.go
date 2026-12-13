@@ -368,6 +368,23 @@ func TestPlayerSpatialOptionsAndPlayStereo(t *testing.T) {
 	if err := p.PlayStereo([]float32{0.1, 0.2, 0.3}, 24000); err == nil {
 		t.Fatal("PlayStereo with odd sample count expected error, got nil")
 	}
+
+	// 5. PanicStop + ResetPanic mid-preparation revokes the in-flight PlayWithOptions buffer at commit.
+	p.Stop()
+	p.deviceStopped.Store(true)
+	p.reinitFn = func() error {
+		p.PanicStop()
+		p.ResetPanic()
+		return nil
+	}
+	if err := p.PlayWithOptions(mono, 24000, PlayOptions{Gain: 1.0}); err != nil {
+		t.Fatalf("PlayWithOptions during PanicStop+ResetPanic unexpected error: %v", err)
+	}
+	if p.IsPlaying() {
+		t.Fatal("expected IsPlaying() false when PanicStop+ResetPanic happened mid-PlayWithOptions")
+	}
+	p.reinitFn = nil
+	p.deviceStopped.Store(false)
 }
 
 func TestSynthesizeEarcon(t *testing.T) {
