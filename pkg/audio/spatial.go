@@ -44,6 +44,12 @@ func PrepareSpatialPCM(samples []float32, sampleRate int) ([]float32, int, error
 	}
 	if sampleRate > MaxSpatialSampleRate && sampleRate <= MaxResampleSpatialSampleRate {
 		target := hrtf.SampleRate()
+		if len(samples) == 0 {
+			return samples, target, nil
+		}
+		if outLen := int(float64(len(samples)) / (float64(sampleRate) / float64(target))); outLen <= 0 {
+			return nil, 0, fmt.Errorf("spatial PCM buffer too short (%d samples at %d Hz) to downsample to %d Hz", len(samples), sampleRate, target)
+		}
 		return ResamplePCM(samples, sampleRate, target), target, nil
 	}
 	return nil, 0, fmt.Errorf("unsupported spatial sample rate %d Hz (supported: %d..%d Hz)", sampleRate, MinSpatialSampleRate, MaxResampleSpatialSampleRate)

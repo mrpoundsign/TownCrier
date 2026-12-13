@@ -335,4 +335,7 @@ func TestSpatialSampleRateBounds(t *testing.T) {
 			t.Fatalf("PrepareSpatialPCM(%d) expected error, got nil", bogus)
 		}
 	}
+	if _, _, err := PrepareSpatialPCM([]float32{0.5}, 192000); err == nil {
+		t.Fatal("PrepareSpatialPCM(1 sample @ 192000 Hz) expected error, got nil")
+	}
 }

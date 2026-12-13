@@ -264,18 +264,28 @@ func (s *Session) TestAudioOutput(outputID string) error {
 	return err
 }
 
-// TestSpatialAudioSweep plays three sequential spatialized cues (Front Left -> Front Center -> Front Right)
+var (
+	// ErrSpatialSweepInterrupted is returned when Emergency Panic Mute interrupts a 3D sweep test.
+	ErrSpatialSweepInterrupted = errors.New("3D spatial sweep interrupted by Emergency Panic Mute")
+	// ErrSpatialSweepPaused is returned when speech is paused on the primary player before or during a 3D sweep test.
+	ErrSpatialSweepPaused = errors.New("resume speech before running the 3D spatial sweep")
+)
+
+// TestSpatialAudioSweep plays sequential spatialized cues (Front Left -> Center -> Back Row Right -> Front Right)
 // using the configured stage width and room ambience on the primary audio player.
 func (s *Session) TestSpatialAudioSweep(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if s.IsPanicked() {
-		return nil
+		return ErrSpatialSweepInterrupted
 	}
 	player := s.Player()
 	if player == nil {
 		return errors.New("audio player unavailable")
+	}
+	if player.IsPaused() {
+		return ErrSpatialSweepPaused
 	}
 
 	stageWidth := config.DefaultSpatialStageWidthDeg
@@ -322,7 +332,7 @@ func (s *Session) TestSpatialAudioSweep(ctx context.Context) error {
 	}
 
 	if s.IsPanicked() {
-		return nil
+		return ErrSpatialSweepInterrupted
 	}
 	startEpoch := s.panicEpoch()
 
@@ -332,7 +342,10 @@ func (s *Session) TestSpatialAudioSweep(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if s.IsPanicked() || s.panicEpoch() != startEpoch {
-			return nil
+			return ErrSpatialSweepInterrupted
+		}
+		if player.IsPaused() {
+			return ErrSpatialSweepPaused
 		}
 
 		var samples []float32
@@ -352,7 +365,10 @@ func (s *Session) TestSpatialAudioSweep(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if s.IsPanicked() || s.panicEpoch() != startEpoch {
-			return nil
+			return ErrSpatialSweepInterrupted
+		}
+		if player.IsPaused() {
+			return ErrSpatialSweepPaused
 		}
 
 		if err := player.PlayWithOptions(samples, sr, audio.PlayOptions{
@@ -367,7 +383,7 @@ func (s *Session) TestSpatialAudioSweep(ctx context.Context) error {
 		}
 
 		if s.IsPanicked() || s.panicEpoch() != startEpoch {
-			return nil
+			return ErrSpatialSweepInterrupted
 		}
 		if err := waitPlayerSweepCue(ctx, s, player, startEpoch); err != nil {
 			return err
@@ -390,7 +406,10 @@ func waitPlayerSweepCue(ctx context.Context, s *Session, player audio.Player, st
 	defer ticker.Stop()
 	for player.IsPlaying() {
 		if s.IsPanicked() || s.panicEpoch() != startEpoch {
-			return nil
+			return ErrSpatialSweepInterrupted
+		}
+		if player.IsPaused() {
+			return ErrSpatialSweepPaused
 		}
 		select {
 		case <-ctx.Done():
@@ -398,7 +417,7 @@ func waitPlayerSweepCue(ctx context.Context, s *Session, player audio.Player, st
 		case <-ticker.C:
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func synthesizeSpatialTestTone(sampleRate int) []float32 {

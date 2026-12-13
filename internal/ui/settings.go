@@ -4938,9 +4938,14 @@ func (v *SettingsView) buildSpatialAudioCard() *SectionCard {
 		go func() {
 			defer v.spatialTesting.Store(false)
 			err := v.session.TestSpatialAudioSweep(context.Background())
-			if err != nil {
+			switch {
+			case errors.Is(err, app.ErrSpatialSweepInterrupted):
+				v.setStatus("3D spatial sweep interrupted (Emergency Panic Mute active).")
+			case errors.Is(err, app.ErrSpatialSweepPaused):
+				v.setStatus("Resume speech before running the 3D spatial sweep.")
+			case err != nil:
 				v.setStatus("Warning: 3D spatial sweep failed: " + err.Error())
-			} else {
+			default:
 				v.setStatus("Completed 3D spatial sweep.")
 			}
 		}()

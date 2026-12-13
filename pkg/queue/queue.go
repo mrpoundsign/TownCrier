@@ -68,6 +68,7 @@ type Queue struct {
 	onItemOutcome         func(item *Item, spoken bool, outcome string, detail string)
 	onDepthChanged        func(depth int)
 	onStateChanged        func(paused, panicked bool)
+	onPanicCleared        func()
 	onMicGateStateChanged func(micPaused bool)
 
 	extraStarted  []func(item *Item)
@@ -242,6 +243,18 @@ func (q *Queue) Pause() {
 	}
 }
 
+func (q *Queue) resetPanicLocked() {
+	if q.player != nil {
+		q.player.ResetPanic()
+	}
+	if q.activePlayer != nil && q.activePlayer != q.player {
+		q.activePlayer.ResetPanic()
+	}
+	if q.onPanicCleared != nil {
+		q.onPanicCleared()
+	}
+}
+
 // Resume unpauses the queue (and clears Panic Mode if active), resumes speech playback (at sentence start), and wakes up the dispatcher.
 func (q *Queue) Resume() {
 	q.mu.Lock()
@@ -252,12 +265,7 @@ func (q *Queue) Resume() {
 	p := q.player
 	ap := q.activePlayer
 	if wasPanicked {
-		if p != nil {
-			p.ResetPanic()
-		}
-		if ap != nil && ap != p {
-			ap.ResetPanic()
-		}
+		q.resetPanicLocked()
 	}
 	fn := q.onStateChanged
 	extras := slices.Clone(q.extraState)
@@ -293,12 +301,7 @@ func (q *Queue) ResumeExact() {
 	p := q.player
 	ap := q.activePlayer
 	if wasPanicked {
-		if p != nil {
-			p.ResetPanic()
-		}
-		if ap != nil && ap != p {
-			ap.ResetPanic()
-		}
+		q.resetPanicLocked()
 	}
 	fn := q.onStateChanged
 	extras := slices.Clone(q.extraState)
@@ -619,6 +622,13 @@ func (q *Queue) SetOnStateChanged(fn func(paused, panicked bool)) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.onStateChanged = fn
+}
+
+// SetOnPanicCleared registers a callback invoked inside Resume/ResumeExact when Panic Mode is cleared.
+func (q *Queue) SetOnPanicCleared(fn func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.onPanicCleared = fn
 }
 
 // SetOnMicGateStateChanged registers a callback invoked when the mic VAD gate pause state changes.
@@ -993,16 +1003,16 @@ func (q *Queue) processItem(item *Item, depth int) {
 
 		q.mu.Lock()
 		abortedNow := q.currentAborted || q.closed || q.panicked || q.panicEpoch.Load() != startEpoch
-		panickedNow := q.panicked
-		q.mu.Unlock()
 		if abortedNow {
-			if panickedNow {
+			if q.panicked {
 				player.PanicStop()
 			} else {
 				player.Stop()
 			}
+			q.mu.Unlock()
 			return errPlaybackAborted
 		}
+		q.mu.Unlock()
 		return nil
 	}
 

@@ -384,6 +384,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 
 	s.queue = queue.NewQueue(nil, nil, s.Config)
 	s.queue.SetPlayerResolver(s.resolveOutputPlayer)
+	s.queue.SetOnPanicCleared(s.resetPanicExtraAudioOutputs)
 	s.queue.SetMicGateFunc(s.IsMicGatePausing)
 	s.queue.SetOnItemOutcome(func(item *queue.Item, spoken bool, outcome string, detail string) {
 		if item == nil {
@@ -2244,14 +2245,16 @@ func (s *Session) DetectLiveStatus(ctx context.Context) {
 
 // Panic immediately halts audio playback (<50ms), purges the speech queue, clears voice subtitles, and latches Panic Mode (D28).
 func (s *Session) Panic() {
-	s.panicGen.Add(1)
 	if s.router != nil {
 		s.router.ResetSpeaker()
 	}
 	if s.queue != nil {
 		s.queue.Panic()
-	} else if p := s.Player(); p != nil {
-		p.PanicStop()
+	} else {
+		s.panicGen.Add(1)
+		if p := s.Player(); p != nil {
+			p.PanicStop()
+		}
 	}
 	s.panicExtraAudioOutputs()
 	s.ClearVoiceSubtitles()
@@ -2280,7 +2283,6 @@ func (s *Session) TogglePanic() bool {
 	}
 	panicked := s.queue.TogglePanic()
 	if panicked {
-		s.panicGen.Add(1)
 		s.panicExtraAudioOutputs()
 		s.ClearVoiceSubtitles()
 		if s.botEngine != nil {
@@ -2293,11 +2295,10 @@ func (s *Session) TogglePanic() bool {
 }
 
 func (s *Session) panicEpoch() uint64 {
-	epoch := s.panicGen.Load()
 	if s.queue != nil {
-		epoch += s.queue.PanicEpoch()
+		return s.queue.PanicEpoch()
 	}
-	return epoch
+	return s.panicGen.Load()
 }
 
 // IsPanicked returns true if Emergency Panic Mute mode is currently latched active.

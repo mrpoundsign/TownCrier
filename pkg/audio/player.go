@@ -481,7 +481,13 @@ func (p *DevicePlayer) PlayWithOptions(samples []float32, sampleRate int, opts P
 // PlayStereo queues pre-spatialized interleaved 2-channel stereo [L, R, ...] PCM samples into the player,
 // automatically resampling if sampleRate differs from device sampleRate.
 func (p *DevicePlayer) PlayStereo(interleavedStereo []float32, sampleRate int) error {
-	if p.panicked.Load() || len(interleavedStereo) < 2 {
+	if len(interleavedStereo) == 0 {
+		return nil
+	}
+	if len(interleavedStereo)%2 != 0 {
+		return fmt.Errorf("PlayStereo requires an even number of interleaved samples, got %d", len(interleavedStereo))
+	}
+	if p.panicked.Load() {
 		return nil
 	}
 	p.recoverStoppedDeviceIfNeeded()

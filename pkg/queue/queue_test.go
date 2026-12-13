@@ -1320,3 +1320,93 @@ func TestQueueSpatialStreamingRateChangeFlushesAndDownsamples(t *testing.T) {
 		t.Fatalf("expected PlayStereo rate sequence [48000, 48000(tail), 24000, ...], got %v", rates)
 	}
 }
+
+func TestQueueResumeInvokesOnPanicCleared(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	q := NewQueue(&mockPlayer{}, &mockEngine{}, func() *config.Config { return cfg })
+	defer q.Close()
+
+	var cleared atomic.Int32
+	q.SetOnPanicCleared(func() {
+		cleared.Add(1)
+	})
+
+	// Ordinary Pause -> Resume must not fire onPanicCleared.
+	q.Pause()
+	q.Resume()
+	if got := cleared.Load(); got != 0 {
+		t.Fatalf("expected onPanicCleared count 0 on non-panic Resume, got %d", got)
+	}
+
+	// Panic -> Resume must fire onPanicCleared.
+	q.Panic()
+	q.Resume()
+	if got := cleared.Load(); got != 1 {
+		t.Fatalf("expected onPanicCleared count 1 after Resume from Panic, got %d", got)
+	}
+
+	// Panic -> ResumeExact must also fire onPanicCleared.
+	q.Panic()
+	q.ResumeExact()
+	if got := cleared.Load(); got != 2 {
+		t.Fatalf("expected onPanicCleared count 2 after ResumeExact from Panic, got %d", got)
+	}
+}
+
+type blockingDevicePlayer struct {
+	*audio.DevicePlayer
+	inPlayOnce sync.Once
+	inPlay     chan struct{}
+	release    chan struct{}
+}
+
+func (p *blockingDevicePlayer) PlayWithOptions(samples []float32, sampleRate int, opts audio.PlayOptions) error {
+	p.inPlayOnce.Do(func() { close(p.inPlay) })
+	<-p.release
+	return p.DevicePlayer.PlayWithOptions(samples, sampleRate, opts)
+}
+
+func (p *blockingDevicePlayer) Play(samples []float32, sampleRate int) error {
+	return p.PlayWithOptions(samples, sampleRate, audio.PlayOptions{Gain: 1.0})
+}
+
+func TestQueueSubmitPlaybackCleanupCannotRelatchAfterResume(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	p := &blockingDevicePlayer{
+		DevicePlayer: &audio.DevicePlayer{},
+		inPlay:       make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	q := NewQueue(p, &mockEngine{}, func() *config.Config { return cfg })
+	defer q.Close()
+
+	done := make(chan bool, 2)
+	q.SetOnItemOutcome(func(_ *Item, spoken bool, _ string, _ string) {
+		done <- spoken
+	})
+
+	if err := q.Enqueue(&Item{ID: "relatch-1", Text: "First", VoiceID: "af_bella", Speed: 1.0}); err != nil {
+		t.Fatalf("Enqueue 1: %v", err)
+	}
+	<-p.inPlay
+
+	// Panic and immediately Resume BEFORE the blocked PlayWithOptions returns.
+	q.Panic()
+	q.Resume()
+	close(p.release)
+
+	if spoken := <-done; spoken {
+		t.Fatal("expected aborted item 1 not to report spoken=true")
+	}
+
+	// Stale submitPlayback cleanup must call Stop() (not PanicStop()), so DevicePlayer stays unlatched
+	// and accepts a subsequent item cleanly.
+	if err := q.Enqueue(&Item{ID: "relatch-2", Text: "Second", VoiceID: "af_bella", Speed: 1.0}); err != nil {
+		t.Fatalf("Enqueue 2: %v", err)
+	}
+	if spoken := <-done; !spoken {
+		t.Fatal("expected subsequent item after Resume to speak without re-latched panic")
+	}
+}

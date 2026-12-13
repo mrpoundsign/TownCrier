@@ -360,6 +360,14 @@ func TestPlayerSpatialOptionsAndPlayStereo(t *testing.T) {
 	if rRMS <= lRMS*1.25 {
 		t.Fatalf("expected +55° PlayStereo callback R > L, got L=%f R=%f", lRMS, rRMS)
 	}
+
+	// 4. Empty slice is a no-op; odd sample counts are rejected before resampling or appending.
+	if err := p.PlayStereo(nil, 24000); err != nil {
+		t.Fatalf("PlayStereo(nil) expected nil error, got %v", err)
+	}
+	if err := p.PlayStereo([]float32{0.1, 0.2, 0.3}, 24000); err == nil {
+		t.Fatal("PlayStereo with odd sample count expected error, got nil")
+	}
 }
 
 func TestSynthesizeEarcon(t *testing.T) {
