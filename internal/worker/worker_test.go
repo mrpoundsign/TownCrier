@@ -546,6 +546,7 @@ func TestTranslateBackendChatAndThinkFallback(t *testing.T) {
 }
 
 func TestConfigEffectiveTTSUseGPUAndSTTModelEnv(t *testing.T) {
+	t.Setenv("TOWNCRIER_TTS_GPU", "")
 	t.Setenv("TOWNCRIER_STT_MODEL", "small")
 	cfg := DefaultConfig()
 	if cfg.STTModel != "whisper_small" {

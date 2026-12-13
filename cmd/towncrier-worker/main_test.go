@@ -8,6 +8,7 @@ import (
 )
 
 func TestParseWorkerFlagsConfigAndOverrides(t *testing.T) {
+	t.Setenv("TOWNCRIER_TTS_GPU", "")
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "worker.json")
 

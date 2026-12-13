@@ -285,7 +285,15 @@ func (b *wasmBackend) instantiateHostModule(ctx context.Context, rt wazero.Runti
 					if hostCtx == nil {
 						hostCtx = callCtx
 					}
-					hostResp = b.mgr.handleHostCall(hostCtx, b.entry, &pEnv)
+					if _, isLog := pEnv.Payload.(*pluginv1.PluginEnvelope_Log); !isLog && hostCtx.Err() != nil {
+						errCode := pluginv1.ErrorCode_ERROR_CODE_INTERNAL
+						if errors.Is(hostCtx.Err(), context.DeadlineExceeded) {
+							errCode = pluginv1.ErrorCode_ERROR_CODE_TIMEOUT
+						}
+						hostResp = hostErrResp(errCode, "host call aborted: "+hostCtx.Err().Error())
+					} else {
+						hostResp = b.mgr.handleHostCall(hostCtx, b.entry, &pEnv)
+					}
 				}
 
 				var err error
@@ -407,7 +415,10 @@ func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeo
 	wasmCtx, wasmCancel := context.WithTimeout(wasmBase, timeout)
 	defer wasmCancel()
 
-	b.activeHostCtx = ctx
+	hostCtx, hostCancel := context.WithTimeout(ctx, timeout)
+	defer hostCancel()
+
+	b.activeHostCtx = hostCtx
 	defer func() { b.activeHostCtx = nil }()
 
 	allocSize := max(uint64(len(reqBytes)), 1)
