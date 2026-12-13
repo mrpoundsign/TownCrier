@@ -1,6 +1,8 @@
 package chat
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -465,9 +467,18 @@ func TestRouterSpatialSeatResolutionAndCommit(t *testing.T) {
 		Kind:        EventKindMessage,
 		Text:        "hello!",
 	}
+	// Disabled by default: neither ResolveWithOptions nor AssignChatterPosition assigns or commits seats.
+	if resOff := router.ResolveWithOptions(msg, cfg, true); resOff.SpatialSeat != nil {
+		t.Fatalf("expected nil SpatialSeat when spatial audio is disabled, got %+v", resOff.SpatialSeat)
+	}
+	if seatOff := router.AssignChatterPosition(msg, cfg); seatOff != nil {
+		t.Fatalf("expected nil AssignChatterPosition when spatial audio is disabled, got %+v", seatOff)
+	}
+
+	cfg.Audio.SpatialAudio.Enabled = true
 	res := router.ResolveWithOptions(msg, cfg, false)
 	if res.SpatialSeat == nil {
-		t.Fatal("expected SpatialSeat populated for chat message")
+		t.Fatal("expected SpatialSeat populated for chat message when spatial audio enabled")
 	}
 	router.RecordChatterPosition(msg, res.SpatialSeat.Index)
 
@@ -507,6 +518,52 @@ func TestRouterSpatialSeatResolutionAndCommit(t *testing.T) {
 	}
 
 	router.ResetChatterPositions()
+}
+
+func TestRouterAssignChatterPositionConcurrentDistinct(t *testing.T) {
+	router := NewRouter()
+	cfg := config.DefaultConfig()
+	cfg.Audio.SpatialAudio.Enabled = true
+
+	const n = 27
+	seats := make([]int, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			platform := "twitch"
+			if idx%2 == 1 {
+				platform = "youtube"
+			}
+			seat := router.AssignChatterPosition(&Event{
+				Platform: platform,
+				UserID:   fmt.Sprintf("uid-%d", idx),
+				UserName: fmt.Sprintf("concurrent_chatter_%d", idx),
+				Kind:     EventKindMessage,
+			}, cfg)
+			if seat == nil {
+				seats[idx] = -1
+				return
+			}
+			seats[idx] = seat.Index
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	seen := make(map[int]struct{}, n)
+	for i, s := range seats {
+		if s < 0 {
+			t.Fatalf("goroutine %d received nil seat", i)
+		}
+		if _, dup := seen[s]; dup {
+			t.Fatalf("concurrent AssignChatterPosition produced duplicate seat %d", s)
+		}
+		seen[s] = struct{}{}
+	}
 }
 
 

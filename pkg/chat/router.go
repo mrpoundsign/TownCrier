@@ -91,18 +91,48 @@ func (r *Router) RecordChatterVoice(event *Event, voiceID string) {
 	r.chatterVoiceTracker().Commit(event.Platform, handle, voiceID)
 }
 
+func spatialHandleForEvent(event *Event) string {
+	if event == nil {
+		return ""
+	}
+	if handle := strings.TrimSpace(event.UserName); handle != "" {
+		return handle
+	}
+	if handle := strings.TrimSpace(event.UserID); handle != "" {
+		return handle
+	}
+	return strings.TrimSpace(event.DisplayName)
+}
+
+func (r *Router) selectSpatialSeat(event *Event, cfg *config.Config, commit bool) *AudienceSeat {
+	if event == nil || cfg == nil || !cfg.Audio.SpatialAudio.Enabled {
+		return nil
+	}
+	if event.Kind != EventKindMessage && !cfg.Audio.SpatialAudio.SpatializeAlerts {
+		return nil
+	}
+	spatialHandle := spatialHandleForEvent(event)
+	if spatialHandle == "" {
+		return nil
+	}
+	seat := r.chatterSpatialTracker().Select(ChatterSpatialSelectOptions{
+		Platform:    event.Platform,
+		UserName:    spatialHandle,
+		DisplayName: event.DisplayName,
+		Commit:      commit,
+	})
+	return &seat
+}
+
+// AssignChatterPosition atomically selects and commits a deterministic front-audience spatial seat
+// for the event when spatial audio is enabled and applicable to the event kind.
+func (r *Router) AssignChatterPosition(event *Event, cfg *config.Config) *AudienceSeat {
+	return r.selectSpatialSeat(event, cfg, true)
+}
+
 // RecordChatterPosition commits the chosen spatial seat index for an event's chatter into the session tracker.
 func (r *Router) RecordChatterPosition(event *Event, seatIndex int) {
-	if event == nil {
-		return
-	}
-	handle := strings.TrimSpace(event.UserName)
-	if handle == "" {
-		handle = strings.TrimSpace(event.DisplayName)
-	}
-	if handle == "" {
-		handle = strings.TrimSpace(event.UserID)
-	}
+	handle := spatialHandleForEvent(event)
 	if handle == "" {
 		return
 	}
@@ -397,26 +427,8 @@ func (r *Router) ResolveWithOptions(event *Event, cfg *config.Config, commitStat
 		text = fmt.Sprintf("%s, %s", event.Platform, text)
 	}
 
-	// 8. Resolve Front-Audience Spatial Seat
-	var spatialSeat *AudienceSeat
-	if event.Kind == EventKindMessage || cfg.Audio.SpatialAudio.SpatializeAlerts {
-		spatialHandle := strings.TrimSpace(event.UserName)
-		if spatialHandle == "" {
-			spatialHandle = strings.TrimSpace(event.UserID)
-		}
-		if spatialHandle == "" {
-			spatialHandle = strings.TrimSpace(event.DisplayName)
-		}
-		if spatialHandle != "" {
-			seat := r.chatterSpatialTracker().Select(ChatterSpatialSelectOptions{
-				Platform:    event.Platform,
-				UserName:    spatialHandle,
-				DisplayName: event.DisplayName,
-				Commit:      commitState,
-			})
-			spatialSeat = &seat
-		}
-	}
+	// 8. Resolve Front-Audience Spatial Seat (opt-in)
+	spatialSeat := r.selectSpatialSeat(event, cfg, commitState)
 
 	return ResolvedSpeech{
 		Text:        strings.TrimSpace(text),

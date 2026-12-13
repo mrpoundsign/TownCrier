@@ -3,6 +3,8 @@ package audio
 import (
 	"math"
 	"testing"
+
+	"github.com/mrpoundsign/TownCrier/pkg/audio/hrtf"
 )
 
 func testSpeechSignal(sampleRate, numSamples int) []float32 {
@@ -292,5 +294,26 @@ func TestSpatialDryDistanceCues(t *testing.T) {
 	fL, fR := stereoChannelRMS(farDry[:n*2])
 	if (fL + fR) >= 0.45*(nL+nR) {
 		t.Fatalf("expected dry 5.5m high-band RMS < 45%% of dry 1.0m (near=%f far=%f)", nL+nR, fL+fR)
+	}
+}
+
+func TestSpatialSampleRateBounds(t *testing.T) {
+	t.Parallel()
+
+	for _, invalid := range []int{-1, 0, 100, 100_000_000} {
+		if got := NormalizeSpatialSampleRate(invalid); got != hrtf.SampleRate() {
+			t.Fatalf("NormalizeSpatialSampleRate(%d) = %d, want %d", invalid, got, hrtf.SampleRate())
+		}
+		proc := NewSpatialProcessor(invalid, SpatialOptions{
+			Position: SpatialPosition{AzimuthDeg: 25, DistanceM: 2.5},
+			Gain:     1.0,
+		})
+		if proc.sampleRate != hrtf.SampleRate() {
+			t.Fatalf("NewSpatialProcessor(%d).sampleRate = %d, want %d", invalid, proc.sampleRate, hrtf.SampleRate())
+		}
+	}
+
+	if got := NormalizeSpatialSampleRate(48000); got != 48000 {
+		t.Fatalf("NormalizeSpatialSampleRate(48000) = %d, want 48000", got)
 	}
 }

@@ -126,6 +126,8 @@ type chatterSeatAssignment struct {
 	lastUsed  uint64
 }
 
+const maxTrackedChatterSeats = 2048
+
 // ChatterSpatialTracker assigns each chatter a deterministic home seat in the front audience
 // while probing away from collisions among active session chatters.
 type ChatterSpatialTracker struct {
@@ -176,10 +178,35 @@ func (t *ChatterSpatialTracker) Commit(platform, handle string, seatIndex int) {
 	if t.assignments == nil {
 		t.assignments = make(map[string]chatterSeatAssignment)
 	}
+	t.setAssignmentLocked(key, seatIndex)
+}
+
+func (t *ChatterSpatialTracker) setAssignmentLocked(key string, seatIndex int) {
+	if _, exists := t.assignments[key]; !exists {
+		for len(t.assignments) >= maxTrackedChatterSeats {
+			t.evictOldestLocked()
+		}
+	}
 	t.seq++
 	t.assignments[key] = chatterSeatAssignment{
 		seatIndex: seatIndex,
 		lastUsed:  t.seq,
+	}
+}
+
+func (t *ChatterSpatialTracker) evictOldestLocked() {
+	oldestKey := ""
+	var oldestSeq uint64
+	first := true
+	for k, a := range t.assignments {
+		if first || a.lastUsed < oldestSeq {
+			oldestKey = k
+			oldestSeq = a.lastUsed
+			first = false
+		}
+	}
+	if !first {
+		delete(t.assignments, oldestKey)
 	}
 }
 
@@ -211,11 +238,7 @@ func (t *ChatterSpatialTracker) Select(opts ChatterSpatialSelectOptions) Audienc
 	// Keep existing pinned seat for this chatter throughout the session.
 	if existing, ok := t.assignments[chatterKey]; ok && existing.seatIndex >= 0 && existing.seatIndex < n {
 		if opts.Commit {
-			t.seq++
-			t.assignments[chatterKey] = chatterSeatAssignment{
-				seatIndex: existing.seatIndex,
-				lastUsed:  t.seq,
-			}
+			t.setAssignmentLocked(chatterKey, existing.seatIndex)
 		}
 		return t.seats[existing.seatIndex]
 	}
@@ -260,11 +283,7 @@ func (t *ChatterSpatialTracker) Select(opts ChatterSpatialSelectOptions) Audienc
 	}
 
 	if opts.Commit {
-		t.seq++
-		t.assignments[chatterKey] = chatterSeatAssignment{
-			seatIndex: chosenIdx,
-			lastUsed:  t.seq,
-		}
+		t.setAssignmentLocked(chatterKey, chosenIdx)
 	}
 	return t.seats[chosenIdx]
 }

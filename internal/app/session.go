@@ -53,6 +53,7 @@ type Session struct {
 	mu      sync.RWMutex
 	running bool
 	closed  atomic.Bool
+	panicMu sync.Mutex
 
 	cfg     *config.Config
 	secrets secrets.Store
@@ -2246,9 +2247,11 @@ func (s *Session) Panic() {
 	if s.router != nil {
 		s.router.ResetSpeaker()
 	}
+	s.panicMu.Lock()
 	if s.queue != nil {
 		s.queue.Panic()
 	}
+	s.panicMu.Unlock()
 	s.panicExtraAudioOutputs()
 	s.ClearVoiceSubtitles()
 }
@@ -2258,9 +2261,11 @@ func (s *Session) ClearPanic() {
 	if s.router != nil {
 		s.router.ResetSpeaker()
 	}
+	s.panicMu.Lock()
 	if s.queue != nil {
 		s.queue.ClearPanic()
 	}
+	s.panicMu.Unlock()
 	s.resetPanicExtraAudioOutputs()
 }
 
@@ -2269,20 +2274,40 @@ func (s *Session) TogglePanic() bool {
 	if s.router != nil {
 		s.router.ResetSpeaker()
 	}
-	if s.queue != nil {
-		panicked := s.queue.TogglePanic()
-		if panicked {
-			s.panicExtraAudioOutputs()
-			s.ClearVoiceSubtitles()
-			if s.botEngine != nil {
-				s.botEngine.ClearQueues()
-			}
-		} else {
-			s.resetPanicExtraAudioOutputs()
-		}
-		return panicked
+	s.panicMu.Lock()
+	var panicked bool
+	hasQueue := s.queue != nil
+	if hasQueue {
+		panicked = s.queue.TogglePanic()
 	}
-	return false
+	s.panicMu.Unlock()
+	if !hasQueue {
+		return false
+	}
+	if panicked {
+		s.panicExtraAudioOutputs()
+		s.ClearVoiceSubtitles()
+		if s.botEngine != nil {
+			s.botEngine.ClearQueues()
+		}
+	} else {
+		s.resetPanicExtraAudioOutputs()
+	}
+	return panicked
+}
+
+// playDirectIfNotPanicked atomically checks panic state and starts playback on player so a
+// concurrent Panic() cannot be cleared by DevicePlayer before cue playback begins.
+func (s *Session) playDirectIfNotPanicked(player audio.Player, samples []float32, sampleRate int, opts audio.PlayOptions) (bool, error) {
+	s.panicMu.Lock()
+	defer s.panicMu.Unlock()
+	if s.IsPanicked() {
+		return false, nil
+	}
+	if err := player.PlayWithOptions(samples, sampleRate, opts); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // IsPanicked returns true if Emergency Panic Mute mode is currently latched active.
@@ -3462,12 +3487,14 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	s.recordEventLog(s.buildLogEntry(event, rawText, rawEmotes, sanitizedText, resolved.VoiceID, resolved.Speed, true, eventlog.OutcomeQueued, ""))
 
 	var spatialPos *audio.SpatialPosition
-	if resolved.SpatialSeat != nil && (event.Kind == chat.EventKindMessage || cfg.Audio.SpatialAudio.SpatializeAlerts) {
-		az, el, dist := resolved.SpatialSeat.PositionAtDistance(cfg.Audio.SpatialAudio.StageWidthDeg, cfg.Audio.SpatialAudio.DistanceM)
-		spatialPos = &audio.SpatialPosition{
-			AzimuthDeg:   az,
-			ElevationDeg: el,
-			DistanceM:    dist,
+	if cfg.Audio.SpatialAudio.Enabled && !s.IsPanicked() && s.router != nil {
+		if seat := s.router.AssignChatterPosition(event, cfg); seat != nil {
+			az, el, dist := seat.PositionAtDistance(cfg.Audio.SpatialAudio.StageWidthDeg, cfg.Audio.SpatialAudio.DistanceM)
+			spatialPos = &audio.SpatialPosition{
+				AzimuthDeg:   az,
+				ElevationDeg: el,
+				DistanceM:    dist,
+			}
 		}
 	}
 
@@ -3489,9 +3516,6 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 	if !s.IsPanicked() && s.router != nil {
 		s.router.RecordSpoken(event, cfg)
 		s.router.RecordChatterVoice(event, resolved.VoiceID)
-		if resolved.SpatialSeat != nil {
-			s.router.RecordChatterPosition(event, resolved.SpatialSeat.Index)
-		}
 	}
 
 	s.mu.RLock()

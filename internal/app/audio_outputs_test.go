@@ -199,3 +199,56 @@ func TestSessionSpatialAudioSweepPlaysLeftCenterRight(t *testing.T) {
 	require.Greater(t, opts[3].Spatial.Position.AzimuthDeg, float32(50))
 	require.InDelta(t, 2.80, float64(opts[3].Spatial.Position.DistanceM), 0.05)
 }
+
+type panicTriggerEngine struct {
+	fakeTTSEngine
+	onSynth func(text string)
+}
+
+func (e *panicTriggerEngine) Synthesize(text, voice string, speed float32) ([]float32, int, error) {
+	if e.onSynth != nil {
+		e.onSynth(text)
+	}
+	return e.fakeTTSEngine.Synthesize(text, voice, speed)
+}
+
+type activeCuePlayer struct {
+	*fakeOutputPlayer
+	playing atomic.Bool
+}
+
+func (p *activeCuePlayer) IsPlaying() bool {
+	return p.playing.Load()
+}
+
+func (p *activeCuePlayer) PanicStop() {
+	p.playing.Store(false)
+	p.fakeOutputPlayer.PanicStop()
+}
+
+func TestSessionSpatialAudioSweepRespectsPanicDuringSynthesis(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	sess := NewSession(cfg, nil, config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	primary := newFakeOutputPlayer()
+	sess.SetPlayer(primary)
+	sess.SetEngine(&panicTriggerEngine{
+		onSynth: func(string) {
+			sess.Panic()
+		},
+	})
+
+	require.NoError(t, sess.TestSpatialAudioSweep(context.Background()))
+	primary.mu.Lock()
+	calls := primary.playCalls
+	primary.mu.Unlock()
+	require.Equal(t, 0, calls)
+
+	// Verify waitPlayerSweepCue explicitly halts an active cue via PanicStop when Panic is triggered mid-cue.
+	active := &activeCuePlayer{fakeOutputPlayer: newFakeOutputPlayer()}
+	active.playing.Store(true)
+	require.NoError(t, waitPlayerSweepCue(context.Background(), sess, active))
+	require.GreaterOrEqual(t, active.panicStopped.Load(), int32(1))
+}

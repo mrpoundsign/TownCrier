@@ -101,3 +101,30 @@ func TestChatterSpatialTrackerDeterminismCollisionAndOverflow(t *testing.T) {
 		t.Fatalf("expected alice to return to home seat %d after Reset, got %d", s1.Index, afterReset.Index)
 	}
 }
+
+func TestChatterSpatialTrackerBoundsAssignmentsLRU(t *testing.T) {
+	tracker := NewChatterSpatialTracker()
+	total := maxTrackedChatterSeats + 64
+	for i := range total {
+		tracker.Select(ChatterSpatialSelectOptions{
+			Platform: "twitch",
+			UserName: fmt.Sprintf("viewer_%04d", i),
+			Commit:   true,
+		})
+	}
+	tracker.mu.Lock()
+	gotLen := len(tracker.assignments)
+	_, hasOldest := tracker.assignments[makeChatterKey("twitch", "viewer_0000")]
+	_, hasNewest := tracker.assignments[makeChatterKey("twitch", fmt.Sprintf("viewer_%04d", total-1))]
+	tracker.mu.Unlock()
+
+	if gotLen != maxTrackedChatterSeats {
+		t.Fatalf("expected tracked assignments capped at %d, got %d", maxTrackedChatterSeats, gotLen)
+	}
+	if hasOldest {
+		t.Fatalf("expected oldest assignment to be evicted under LRU cap")
+	}
+	if !hasNewest {
+		t.Fatalf("expected most recent assignment to remain tracked")
+	}
+}

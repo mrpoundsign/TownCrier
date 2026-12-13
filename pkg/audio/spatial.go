@@ -12,7 +12,21 @@ const (
 	maxSpatialDistanceM     float32 = 8.0
 	speedOfSoundMPS         float64 = 343.0
 	maxReflectionTailSec    float64 = 0.38
+
+	// MinSpatialSampleRate is the minimum accepted sample rate for spatial processing.
+	MinSpatialSampleRate = 8000
+	// MaxSpatialSampleRate is the maximum accepted sample rate for spatial processing.
+	MaxSpatialSampleRate = 96000
 )
+
+// NormalizeSpatialSampleRate bounds spatial sample rates to prevent excessive buffer allocation,
+// falling back to the embedded HRIR table sample rate (24 kHz) when out of range.
+func NormalizeSpatialSampleRate(sampleRate int) int {
+	if sampleRate < MinSpatialSampleRate || sampleRate > MaxSpatialSampleRate {
+		return hrtf.SampleRate()
+	}
+	return sampleRate
+}
 
 // SpatialPosition describes a virtual sound source position in front of the listener.
 type SpatialPosition struct {
@@ -72,9 +86,7 @@ type SpatialProcessor struct {
 
 // NewSpatialProcessor constructs a stateful binaural room spatializer for the given sample rate and options.
 func NewSpatialProcessor(sampleRate int, opts SpatialOptions) *SpatialProcessor {
-	if sampleRate <= 0 {
-		sampleRate = hrtf.SampleRate()
-	}
+	sampleRate = NormalizeSpatialSampleRate(sampleRate)
 
 	az := clampFloat32(opts.Position.AzimuthDeg, -180.0, 180.0)
 	el := clampFloat32(opts.Position.ElevationDeg, -30.0, 40.0)

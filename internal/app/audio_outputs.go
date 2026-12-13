@@ -344,15 +344,19 @@ func (s *Session) TestSpatialAudioSweep(ctx context.Context) error {
 			samples = synthesizeSpatialTestTone(sr)
 		}
 
-		if err := player.PlayWithOptions(samples, sr, audio.PlayOptions{
+		played, err := s.playDirectIfNotPanicked(player, samples, sr, audio.PlayOptions{
 			Gain: 1.0,
 			Spatial: &audio.SpatialOptions{
 				Position:     cue.pos,
 				RoomAmbience: ambience,
 				Gain:         1.0,
 			},
-		}); err != nil {
+		})
+		if err != nil {
 			return err
+		}
+		if !played {
+			return nil
 		}
 
 		if err := waitPlayerSweepCue(ctx, s, player); err != nil {
@@ -376,6 +380,7 @@ func waitPlayerSweepCue(ctx context.Context, s *Session, player audio.Player) er
 	defer ticker.Stop()
 	for player.IsPlaying() {
 		if s.IsPanicked() {
+			player.PanicStop()
 			return nil
 		}
 		select {

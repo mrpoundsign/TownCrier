@@ -1065,3 +1065,112 @@ func TestQueueSpatialAudioStreamingAndNonStreaming(t *testing.T) {
 }
 
 
+
+type mockPanicDuringStreamEngine struct {
+	mockEngine
+	chunk   []float32
+	onChunk func()
+}
+
+func (m *mockPanicDuringStreamEngine) SynthesizeStream(_ string, _ string, _ float32, cb tts.StreamCallback) error {
+	if !cb(m.chunk, 24000) {
+		return nil
+	}
+	if m.onChunk != nil {
+		m.onChunk()
+	}
+	return nil
+}
+
+func TestQueueSpatialAudioPanicPreventsTailPlayback(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	cfg.Audio.SpatialAudio.Enabled = true
+	cfg.Audio.SpatialAudio.RoomAmbience = 0.25
+
+	// Case 1: Short pre-buffer (<0.9s) aborted via Panic before SynthesizeStream returns
+	// must NOT play the buffered chunk or emit error_tts.
+	playerShort := &mockSpatialStereoPlayer{}
+	engShort := &mockPanicDuringStreamEngine{
+		chunk: make([]float32, 1200),
+	}
+	qShort := NewQueue(playerShort, engShort, func() *config.Config { return cfg })
+	defer qShort.Close()
+	engShort.onChunk = func() {
+		qShort.Panic()
+	}
+	type itemResult struct {
+		spoken  bool
+		outcome string
+	}
+	doneShort := make(chan itemResult, 1)
+	qShort.SetOnItemOutcome(func(_ *Item, spoken bool, outcome string, _ string) {
+		doneShort <- itemResult{spoken: spoken, outcome: outcome}
+	})
+
+	if err := qShort.Enqueue(&Item{
+		ID:      "panic-short",
+		Text:    "Short spatial utterance",
+		VoiceID: "af_bella",
+		Speed:   1.0,
+		Spatial: &audio.SpatialPosition{AzimuthDeg: -20, DistanceM: 2.5},
+	}); err != nil {
+		t.Fatalf("Enqueue short: %v", err)
+	}
+	resShort := <-doneShort
+	if resShort.spoken {
+		t.Fatalf("expected spoken=false when panicked")
+	}
+	if resShort.outcome != "dropped_panic" {
+		t.Fatalf("expected outcome dropped_panic, got %q", resShort.outcome)
+	}
+	playerShort.mu.Lock()
+	shortCalls := len(playerShort.playStereoCalls)
+	playerShort.mu.Unlock()
+	if shortCalls != 0 {
+		t.Fatalf("expected 0 PlayStereo calls on short pre-buffer panic, got %d", shortCalls)
+	}
+
+	// Case 2: Long chunk (>=0.9s) starts playback via PlayStereo, then Panic fires before Flush();
+	// tail must NOT be flushed onto the stereo player.
+	playerLong := &mockSpatialStereoPlayer{}
+	chunkLong := make([]float32, 24000)
+	for i := range chunkLong {
+		chunkLong[i] = 0.1
+	}
+	engLong := &mockPanicDuringStreamEngine{
+		chunk: chunkLong,
+	}
+	qLong := NewQueue(playerLong, engLong, func() *config.Config { return cfg })
+	defer qLong.Close()
+	engLong.onChunk = func() {
+		qLong.Panic()
+	}
+	doneLong := make(chan itemResult, 1)
+	qLong.SetOnItemOutcome(func(_ *Item, spoken bool, outcome string, _ string) {
+		doneLong <- itemResult{spoken: spoken, outcome: outcome}
+	})
+
+	if err := qLong.Enqueue(&Item{
+		ID:      "panic-tail",
+		Text:    "Longer spatial utterance with tail",
+		VoiceID: "af_bella",
+		Speed:   1.0,
+		Spatial: &audio.SpatialPosition{AzimuthDeg: 25, DistanceM: 3.0},
+	}); err != nil {
+		t.Fatalf("Enqueue long: %v", err)
+	}
+	resLong := <-doneLong
+	if resLong.spoken {
+		t.Fatalf("expected spoken=false when panicked before Flush")
+	}
+	if resLong.outcome != "dropped_panic" {
+		t.Fatalf("expected outcome dropped_panic, got %q", resLong.outcome)
+	}
+	playerLong.mu.Lock()
+	longCalls := len(playerLong.playStereoCalls)
+	playerLong.mu.Unlock()
+	if longCalls != 1 {
+		t.Fatalf("expected 1 PlayStereo call (no tail flush after Panic), got %d", longCalls)
+	}
+}

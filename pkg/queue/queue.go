@@ -16,7 +16,8 @@ import (
 )
 
 var (
-	ErrQueueClosed = errors.New("speech queue is closed")
+	ErrQueueClosed     = errors.New("speech queue is closed")
+	errPlaybackAborted = errors.New("playback aborted")
 )
 
 // Item represents an enqueued speech payload ready for synthesis and playback.
@@ -954,9 +955,22 @@ func (q *Queue) processItem(item *Item, depth int) {
 		}
 	}
 
+	playIfActive := func(markBoundary bool, fn func() error) error {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if q.currentAborted || q.closed || q.panicked {
+			return errPlaybackAborted
+		}
+		if markBoundary {
+			player.MarkSentenceBoundary()
+		}
+		return fn()
+	}
+
 	if streamEng, ok := engine.(tts.StreamingEngine); ok {
 		chunkCount := 0
 		startedPlaying := false
+		abortedDuringPlay := false
 		type audioChunk struct {
 			samples []float32
 			rate    int
@@ -968,29 +982,39 @@ func (q *Queue) processItem(item *Item, depth int) {
 		spatialProcSR := 0
 
 		playChunk := func(samples []float32, sampleRate int) error {
+			q.mu.Lock()
+			aborted := q.currentAborted || q.closed || q.panicked
+			q.mu.Unlock()
+			if aborted {
+				return errPlaybackAborted
+			}
 			if spatialOpts != nil {
 				if sp, ok := player.(audio.StereoPlayer); ok {
-					sr := sampleRate
-					if sr <= 0 {
-						sr = 24000
-					}
+					sr := audio.NormalizeSpatialSampleRate(sampleRate)
 					if spatialProc == nil || spatialProcSR != sr {
 						spatialProc = audio.NewSpatialProcessor(sr, *spatialOpts)
 						spatialProcSR = sr
 					}
-					return sp.PlayStereo(spatialProc.Process(samples), sr)
+					stereo := spatialProc.Process(samples)
+					return playIfActive(true, func() error {
+						return sp.PlayStereo(stereo, sr)
+					})
 				}
-				return player.PlayWithOptions(samples, sampleRate, audio.PlayOptions{
-					Gain:    1.0,
-					Spatial: spatialOpts,
+				return playIfActive(true, func() error {
+					return player.PlayWithOptions(samples, sampleRate, audio.PlayOptions{
+						Gain:    1.0,
+						Spatial: spatialOpts,
+					})
 				})
 			}
-			return player.Play(samples, sampleRate)
+			return playIfActive(true, func() error {
+				return player.Play(samples, sampleRate)
+			})
 		}
 
 		err := streamEng.SynthesizeStream(item.Text, item.VoiceID, speed, func(samples []float32, sampleRate int) bool {
 			q.mu.Lock()
-			aborted := q.currentAborted || q.closed
+			aborted := q.currentAborted || q.closed || q.panicked
 			q.mu.Unlock()
 			if aborted {
 				log.Printf("[Queue] Playback aborted: item was cancelled during streaming synthesis")
@@ -1026,8 +1050,11 @@ func (q *Queue) processItem(item *Item, depth int) {
 					startedPlaying = true
 					log.Printf("[Queue] Playing pre-buffered clauses 1..%d (%d samples at %d Hz)...", chunkCount, preBufferSamples, preBufferSR)
 					for _, ch := range preBufferChunks {
-						player.MarkSentenceBoundary()
 						if playErr := playChunk(ch.samples, ch.rate); playErr != nil {
+							if errors.Is(playErr, errPlaybackAborted) {
+								abortedDuringPlay = true
+								return false
+							}
 							log.Printf("[Queue] Player.Play failed on pre-buffer chunk: %v", playErr)
 							synthOrPlayErr = fmt.Sprintf("audio play error: %v", playErr)
 							return false
@@ -1039,14 +1066,20 @@ func (q *Queue) processItem(item *Item, depth int) {
 			}
 
 			log.Printf("[Queue] Playing clause %d (%d samples at %d Hz)...", chunkCount, len(samples), sampleRate)
-			player.MarkSentenceBoundary()
 			if playErr := playChunk(samples, sampleRate); playErr != nil {
+				if errors.Is(playErr, errPlaybackAborted) {
+					abortedDuringPlay = true
+					return false
+				}
 				log.Printf("[Queue] Player.Play failed on clause %d: %v", chunkCount, playErr)
 				synthOrPlayErr = fmt.Sprintf("audio play error: %v", playErr)
 				return false
 			}
 			return true
 		})
+		if abortedDuringPlay {
+			return
+		}
 		if err != nil || chunkCount == 0 {
 			log.Printf("[Queue] Streaming synthesis failed or returned no audio: err=%v, chunks=%d", err, chunkCount)
 			if err != nil {
@@ -1059,8 +1092,10 @@ func (q *Queue) processItem(item *Item, depth int) {
 		if !startedPlaying && len(preBufferChunks) > 0 && player != nil {
 			log.Printf("[Queue] Playing audio (%d samples at %d Hz)...", preBufferSamples, preBufferSR)
 			for _, ch := range preBufferChunks {
-				player.MarkSentenceBoundary()
 				if playErr := playChunk(ch.samples, ch.rate); playErr != nil {
+					if errors.Is(playErr, errPlaybackAborted) {
+						return
+					}
 					log.Printf("[Queue] Player.Play failed on short pre-buffer: %v", playErr)
 					synthOrPlayErr = fmt.Sprintf("audio play error: %v", playErr)
 					return
@@ -1068,12 +1103,17 @@ func (q *Queue) processItem(item *Item, depth int) {
 			}
 		}
 		q.mu.Lock()
-		aborted := q.currentAborted || q.closed
+		aborted := q.currentAborted || q.closed || q.panicked
 		q.mu.Unlock()
 		if !aborted && spatialProc != nil && player != nil {
 			if sp, ok := player.(audio.StereoPlayer); ok {
 				if tail := spatialProc.Flush(); len(tail) > 0 {
-					if playErr := sp.PlayStereo(tail, spatialProcSR); playErr != nil {
+					if playErr := playIfActive(false, func() error {
+						return sp.PlayStereo(tail, spatialProcSR)
+					}); playErr != nil {
+						if errors.Is(playErr, errPlaybackAborted) {
+							return
+						}
 						log.Printf("[Queue] Player.PlayStereo failed on spatial tail: %v", playErr)
 						synthOrPlayErr = fmt.Sprintf("audio play error: %v", playErr)
 						return
@@ -1095,7 +1135,7 @@ func (q *Queue) processItem(item *Item, depth int) {
 
 		// Check if aborted during synthesis
 		q.mu.Lock()
-		if q.currentAborted || q.closed {
+		if q.currentAborted || q.closed || q.panicked {
 			q.mu.Unlock()
 			log.Printf("[Queue] Playback aborted: item was cancelled during synthesis")
 			return
@@ -1118,19 +1158,25 @@ func (q *Queue) processItem(item *Item, depth int) {
 		}
 
 		log.Printf("[Queue] Playing audio (%d samples at %d Hz)...", len(samples), sampleRate)
-		player.MarkSentenceBoundary()
+		var playErr error
 		if spatialOpts != nil {
-			if err := player.PlayWithOptions(samples, sampleRate, audio.PlayOptions{
-				Gain:    1.0,
-				Spatial: spatialOpts,
-			}); err != nil {
-				log.Printf("[Queue] Player.PlayWithOptions(Spatial) failed: %v", err)
-				synthOrPlayErr = fmt.Sprintf("audio play error: %v", err)
+			playErr = playIfActive(true, func() error {
+				return player.PlayWithOptions(samples, sampleRate, audio.PlayOptions{
+					Gain:    1.0,
+					Spatial: spatialOpts,
+				})
+			})
+		} else {
+			playErr = playIfActive(true, func() error {
+				return player.Play(samples, sampleRate)
+			})
+		}
+		if playErr != nil {
+			if errors.Is(playErr, errPlaybackAborted) {
 				return
 			}
-		} else if err := player.Play(samples, sampleRate); err != nil {
-			log.Printf("[Queue] Player.Play failed: %v", err)
-			synthOrPlayErr = fmt.Sprintf("audio play error: %v", err)
+			log.Printf("[Queue] Player playback failed: %v", playErr)
+			synthOrPlayErr = fmt.Sprintf("audio play error: %v", playErr)
 			return
 		}
 	}
