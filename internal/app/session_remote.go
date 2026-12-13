@@ -140,10 +140,7 @@ func (s *Session) BuildEnsureRemoteModelsRequest(cfg *config.Config) remote.Ensu
 		}
 	}
 	if cfg.EffectiveRemoteSTTEnabled() {
-		fam := stt.NormalizeModelFamily(cfg.VoiceSubtitles.ModelFamily)
-		if fam != "" {
-			req.STTModels = []string{fam}
-		}
+		req.EnsureSTT = true
 	}
 	if cfg.EffectiveRemoteTranslateEnabled() {
 		req.EnsureTranslate = true

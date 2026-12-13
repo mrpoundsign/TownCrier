@@ -29,7 +29,9 @@ type Config struct {
 	Name                  string `json:"name"`
 	ModelDir              string `json:"model_dir"`
 	STTModelDir           string `json:"stt_model_dir"`
+	STTModel              string `json:"stt_model,omitempty"`
 	UseGPU                bool   `json:"use_gpu"`
+	TTSUseGPU             *bool  `json:"tts_gpu,omitempty"`
 	Threads               int    `json:"threads"`
 	MaxClauseWords        int    `json:"max_clause_words"`
 	IdleUnloadMin         int    `json:"idle_unload_minutes"`
@@ -56,6 +58,15 @@ type BoundAddress struct {
 	Virtual   bool   `json:"virtual,omitempty"`
 }
 
+// EffectiveTTSUseGPU returns whether TTS should use GPU acceleration,
+// honoring the explicit TTSUseGPU override when set and falling back to UseGPU.
+func (c Config) EffectiveTTSUseGPU() bool {
+	if c.TTSUseGPU != nil {
+		return *c.TTSUseGPU
+	}
+	return c.UseGPU
+}
+
 // DefaultConfig returns the default worker configuration.
 func DefaultConfig() Config {
 	host, _ := os.Hostname()
@@ -63,18 +74,34 @@ func DefaultConfig() Config {
 		host = "towncrier-worker"
 	}
 	threads := min(max(runtime.NumCPU()/2, 4), 8)
+	sttModel := stt.DefaultModelFamily
+	if envModel := strings.TrimSpace(os.Getenv("TOWNCRIER_STT_MODEL")); envModel != "" {
+		sttModel = stt.NormalizeModelFamily(envModel)
+	}
+	translateModel := translate.DefaultOllamaModel
+	if envTrModel := strings.TrimSpace(os.Getenv("TOWNCRIER_TRANSLATE_MODEL")); envTrModel != "" {
+		translateModel = envTrModel
+	}
+	var ttsUseGPU *bool
+	if rawTTSGPU := strings.TrimSpace(os.Getenv("TOWNCRIER_TTS_GPU")); rawTTSGPU != "" {
+		if parsed, err := strconv.ParseBool(rawTTSGPU); err == nil {
+			ttsUseGPU = &parsed
+		}
+	}
 	return Config{
 		Listen:                FormatListenAddr(remote.DefaultPort),
 		DiscoveryPort:         remote.DefaultDiscoveryPort,
 		Name:                  host,
 		ModelDir:              tts.DefaultModelDir(),
 		STTModelDir:           stt.DefaultSTTModelDir(),
+		STTModel:              sttModel,
 		UseGPU:                true,
+		TTSUseGPU:             ttsUseGPU,
 		Threads:               threads,
 		MaxClauseWords:        tts.DefaultMaxClauseWords,
 		IdleUnloadMin:         0,
 		OllamaURL:             translate.DefaultOllamaURL,
-		TranslateModel:        translate.DefaultOllamaModel,
+		TranslateModel:        translateModel,
 		TranslatePromptFile:   os.Getenv("TOWNCRIER_TRANSLATE_PROMPT_FILE"),
 		WhisperURL:            os.Getenv("TOWNCRIER_WHISPER_URL"),
 		UpdateCheckInterval:   "30m",
@@ -117,6 +144,11 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return cfg, err
+	}
+	if strings.TrimSpace(cfg.STTModel) == "" {
+		cfg.STTModel = stt.DefaultModelFamily
+	} else {
+		cfg.STTModel = stt.NormalizeModelFamily(cfg.STTModel)
 	}
 	if strings.TrimSpace(cfg.TranslateModel) == "" {
 		cfg.TranslateModel = translate.DefaultOllamaModel

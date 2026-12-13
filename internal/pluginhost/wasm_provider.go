@@ -54,6 +54,7 @@ type wasmBackend struct {
 	dispatchCancel context.CancelFunc
 
 	callSem         chan struct{}
+	activeHostCtx   context.Context
 	rt              wazero.Runtime
 	mod             api.Module
 	allocFn         api.Function
@@ -280,7 +281,19 @@ func (b *wasmBackend) instantiateHostModule(ctx context.Context, rt wazero.Runti
 						},
 					}
 				} else {
-					hostResp = b.mgr.handleHostCall(callCtx, b.entry, &pEnv)
+					hostCtx := b.activeHostCtx
+					if hostCtx == nil {
+						hostCtx = callCtx
+					}
+					if _, isLog := pEnv.Payload.(*pluginv1.PluginEnvelope_Log); !isLog && hostCtx.Err() != nil {
+						errCode := pluginv1.ErrorCode_ERROR_CODE_INTERNAL
+						if errors.Is(hostCtx.Err(), context.DeadlineExceeded) {
+							errCode = pluginv1.ErrorCode_ERROR_CODE_TIMEOUT
+						}
+						hostResp = hostErrResp(errCode, "host call aborted: "+hostCtx.Err().Error())
+					} else {
+						hostResp = b.mgr.handleHostCall(hostCtx, b.entry, &pEnv)
+					}
 				}
 
 				var err error
@@ -340,6 +353,11 @@ func wasmEnvelopeTimeout(entry *pluginEntry, env *pluginv1.HostEnvelope) time.Du
 	return defaultWasmTimeout
 }
 
+type wasmDispatchResult struct {
+	env *pluginv1.PluginEnvelope
+	err error
+}
+
 func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
 	if env == nil {
 		return nil, errors.New("nil HostEnvelope")
@@ -352,30 +370,49 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 		return nil, fmt.Errorf("request payload exceeds %d bytes", maxWasmPayloadBytes)
 	}
 
-	timeout := wasmEnvelopeTimeout(b.entry, env)
+	guestTimeout := wasmEnvelopeTimeout(b.entry, env)
+	waitTimeout := guestTimeout
 	if deadline, ok := ctx.Deadline(); ok {
-		if rem := time.Until(deadline); rem > 0 && rem < timeout {
-			timeout = rem
+		if rem := time.Until(deadline); rem > 0 && rem < waitTimeout {
+			waitTimeout = rem
 		}
 	}
 
-	waitCtx, waitCancel := context.WithTimeout(ctx, timeout)
-	defer waitCancel()
-	if dispCtx, _ := b.currentDispatchContext(); dispCtx != nil {
-		stopLink := context.AfterFunc(dispCtx, waitCancel)
-		defer stopLink()
+	lockCtx, lockCancel := context.WithTimeout(ctx, waitTimeout)
+	defer lockCancel()
+	dispCtx, _ := b.currentDispatchContext()
+	if dispCtx != nil {
+		stopLockLink := context.AfterFunc(dispCtx, lockCancel)
+		defer stopLockLink()
 	}
 
-	if err := b.acquireCallLock(waitCtx); err != nil {
+	if err := b.acquireCallLock(lockCtx); err != nil {
 		return nil, err
 	}
-	defer b.releaseCallLock()
 
-	remTimeout := timeout
-	if dl, ok := waitCtx.Deadline(); ok {
-		remTimeout = max(time.Until(dl), time.Millisecond)
+	// Retain b.callSem ownership inside the worker goroutine until dispatchLocked
+	// (including guest cleanup) finishes, while letting Dispatch return promptly
+	// on caller cancellation or deadline without prematurely closing b.mod.
+	callCtx, callCancel := context.WithCancel(ctx)
+	defer callCancel()
+	if dispCtx != nil {
+		stopCallLink := context.AfterFunc(dispCtx, callCancel)
+		defer stopCallLink()
 	}
-	return b.dispatchLocked(waitCtx, reqBytes, remTimeout, true)
+
+	resCh := make(chan wasmDispatchResult, 1)
+	go func() {
+		defer b.releaseCallLock()
+		out, callErr := b.dispatchLocked(callCtx, reqBytes, guestTimeout, true)
+		resCh <- wasmDispatchResult{env: out, err: callErr}
+	}()
+
+	select {
+	case res := <-resCh:
+		return res.env, res.err
+	case <-callCtx.Done():
+		return nil, callCtx.Err()
+	}
 }
 
 func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeout time.Duration, notifyOnFailure bool) (*pluginv1.PluginEnvelope, error) {
@@ -387,11 +424,29 @@ func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeo
 		b.pendingHostResp = nil
 	}()
 
-	callCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Decouple wazero's module-closing call context from caller cancellation:
+	// wazero closes the module permanently if the context passed to Function.Call
+	// is canceled. Keep caller cancellation scoped to host calls via activeHostCtx
+	// while bounding guest execution with a timeout derived from b.lifeCtx.
+	wasmBase := b.lifeCtx
+	if wasmBase == nil {
+		wasmBase = context.Background()
+	}
+	wasmCtx, wasmCancel := context.WithTimeout(wasmBase, timeout)
+	defer wasmCancel()
+
+	hostCtx, hostCancel := context.WithTimeout(ctx, timeout)
+	defer hostCancel()
+
+	b.activeHostCtx = hostCtx
+	defer func() { b.activeHostCtx = nil }()
 
 	allocSize := max(uint64(len(reqBytes)), 1)
-	allocRes, err := b.allocFn.Call(callCtx, allocSize)
+	allocRes, err := b.allocFn.Call(wasmCtx, allocSize)
 	if err != nil || len(allocRes) == 0 || allocRes[0] == 0 {
 		err = fmt.Errorf("tc_alloc failed: %w", err)
 		if notifyOnFailure {
@@ -406,7 +461,7 @@ func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeo
 		return nil, errors.New("failed writing request to wasm memory")
 	}
 
-	dispRes, err := b.dispatchFn.Call(callCtx, uint64(reqPtr), uint64(len(reqBytes)))
+	dispRes, err := b.dispatchFn.Call(wasmCtx, uint64(reqPtr), uint64(len(reqBytes)))
 	if err != nil {
 		err = fmt.Errorf("tc_dispatch failed: %w", err)
 		if notifyOnFailure {
@@ -436,6 +491,9 @@ func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeo
 	if err := proto.Unmarshal(respBytes, &out); err != nil {
 		return nil, fmt.Errorf("unmarshal PluginEnvelope: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return &out, nil
 }
 
@@ -449,12 +507,22 @@ func (b *wasmBackend) freeGuestPtr(ptr uint32) {
 }
 
 func (b *wasmBackend) handleCallFailure(err error) error {
-	if errors.Is(err, context.DeadlineExceeded) {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
 		b.stopAllTimers()
 		b.entry.stopWS()
 		b.entry.setError(&pluginv1.APIError{
 			Code:    pluginv1.ErrorCode_ERROR_CODE_TIMEOUT,
 			Message: "WASM plugin call timed out",
+			Detail:  err.Error(),
+		})
+		b.mgr.notifyStatusChange()
+	case b.mod != nil && b.mod.IsClosed() && b.lifeCtx != nil && b.lifeCtx.Err() == nil:
+		b.stopAllTimers()
+		b.entry.stopWS()
+		b.entry.setError(&pluginv1.APIError{
+			Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
+			Message: "WASM plugin module closed unexpectedly",
 			Detail:  err.Error(),
 		})
 		b.mgr.notifyStatusChange()

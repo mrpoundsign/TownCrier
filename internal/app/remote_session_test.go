@@ -72,8 +72,11 @@ func TestBuildEnsureRemoteModelsRequestAndTranslationChain(t *testing.T) {
 
 	// 1. Default Remote.TTSModels=["kokoro"] only sends kokoro & kokoro_blend to remote worker (keeps CPU piper & supertonic local).
 	req := s.BuildEnsureRemoteModelsRequest(cfg)
-	if len(req.STTModels) != 1 || req.STTModels[0] != stt.ModelWhisperSmall {
-		t.Fatalf("unexpected STTModels: %v", req.STTModels)
+	if !req.EnsureSTT {
+		t.Fatal("expected EnsureSTT=true when remote STT is enabled")
+	}
+	if len(req.STTModels) != 0 {
+		t.Fatalf("expected client not to send client-chosen STTModels, got %v", req.STTModels)
 	}
 	if !req.EnsureTranslate {
 		t.Fatal("expected EnsureTranslate=true when remote translation is enabled")

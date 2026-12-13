@@ -72,7 +72,7 @@ func NewTTSBackend(modelDir string, threads int, useGPU bool, maxClause, idleUnl
 }
 
 func (b *TTSBackend) effectiveUseGPU() bool {
-	return b.useGPU || tts.DetectRuntimeGPUProvider() != "cpu"
+	return b.useGPU
 }
 
 func (b *TTSBackend) installedFamiliesLocked() []string {
@@ -935,13 +935,12 @@ func (b *TranslateBackend) effectiveModel(model string) string {
 // WarmModel issues a zero-prompt generate call so Ollama preloads model weights into VRAM.
 func (b *TranslateBackend) WarmModel(ctx context.Context, model string) error {
 	m := b.effectiveModel(model)
-	warmCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	warmCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	payload, _ := json.Marshal(map[string]any{
-		"model":      m,
-		"prompt":     "",
-		"stream":     false,
-		"keep_alive": "30m",
+		"model":  m,
+		"prompt": "",
+		"stream": false,
 	})
 	req, err := http.NewRequestWithContext(warmCtx, http.MethodPost, b.ollamaURL+"/api/generate", bytes.NewReader(payload))
 	if err != nil {
@@ -1078,14 +1077,11 @@ func (b *TranslateBackend) Translate(ctx context.Context, req remote.TranslateRe
 }
 
 // Chat executes a general-purpose chat completion against the worker's Ollama endpoint.
-// When Think is true and Ollama exhausts num_ctx before emitting content, it retries once with Think=false.
+// It always pins the server's configured model and omits keep_alive and num_ctx so Ollama honors
+// its configured OLLAMA_KEEP_ALIVE and OLLAMA_CONTEXT_LENGTH and shares the loaded runner.
+// When Think is true and Ollama exhausts context before emitting content, it retries once with Think=false.
 func (b *TranslateBackend) Chat(ctx context.Context, req remote.LLMChatRequest) (remote.LLMChatResponse, error) {
-	model := b.effectiveModel(req.Model)
-	numCtx := req.NumCtx
-	if numCtx <= 0 {
-		numCtx = 4096
-	}
-	numCtx = min(max(numCtx, 512), 16384)
+	model := b.effectiveModel("")
 
 	temp := 0.35
 	if req.Temperature != nil {
@@ -1099,10 +1095,10 @@ func (b *TranslateBackend) Chat(ctx context.Context, req remote.LLMChatRequest) 
 		format = "json"
 	}
 
-	res, err := b.chatOllamaOnce(ctx, model, req.Messages, temp, numCtx, req.Think, format)
+	res, err := b.chatOllamaOnce(ctx, model, req.Messages, temp, req.Think, format)
 	if err != nil && req.Think && errors.Is(err, errWorkerEmptyThinkContent) {
-		b.logf("[WorkerLLM] model=%s exhausted num_ctx=%d while thinking; retrying with think=false", model, numCtx)
-		res, err = b.chatOllamaOnce(ctx, model, req.Messages, temp, numCtx, false, format)
+		b.logf("[WorkerLLM] model=%s exhausted context while thinking; retrying with think=false", model)
+		res, err = b.chatOllamaOnce(ctx, model, req.Messages, temp, false, format)
 	}
 	return res, err
 }
@@ -1114,22 +1110,19 @@ func (b *TranslateBackend) chatOllamaOnce(
 	model string,
 	messages []remote.LLMChatMessage,
 	temp float64,
-	numCtx int,
 	think bool,
 	format any,
 ) (remote.LLMChatResponse, error) {
 	type chatOptions struct {
-		NumCtx      int     `json:"num_ctx"`
 		Temperature float64 `json:"temperature"`
 	}
 	type chatReq struct {
-		Model     string                  `json:"model"`
-		Messages  []remote.LLMChatMessage `json:"messages"`
-		Stream    bool                    `json:"stream"`
-		Think     *bool                   `json:"think,omitempty"`
-		KeepAlive string                  `json:"keep_alive,omitempty"`
-		Format    any                     `json:"format,omitempty"`
-		Options   chatOptions             `json:"options"`
+		Model    string                  `json:"model"`
+		Messages []remote.LLMChatMessage `json:"messages"`
+		Stream   bool                    `json:"stream"`
+		Think    *bool                   `json:"think,omitempty"`
+		Format   any                     `json:"format,omitempty"`
+		Options  chatOptions             `json:"options"`
 	}
 	type chatResp struct {
 		Message struct {
@@ -1143,14 +1136,12 @@ func (b *TranslateBackend) chatOllamaOnce(
 	}
 
 	payload, err := json.Marshal(chatReq{
-		Model:     model,
-		Messages:  messages,
-		Stream:    false,
-		Think:     &think,
-		KeepAlive: "30m",
-		Format:    format,
+		Model:    model,
+		Messages: messages,
+		Stream:   false,
+		Think:    &think,
+		Format:   format,
 		Options: chatOptions{
-			NumCtx:      numCtx,
 			Temperature: temp,
 		},
 	})

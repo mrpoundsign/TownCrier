@@ -146,9 +146,11 @@ func (m *mockTTSBackend) Provider() string { return "CUDA" }
 func (m *mockTTSBackend) Close() error     { return nil }
 
 type mockSTTBackend struct {
-	mu      sync.Mutex
-	models  map[string]ModelState
-	lastLen int
+	mu          sync.Mutex
+	models      map[string]ModelState
+	lastLen     int
+	ensured     []string
+	transcribed []string
 }
 
 func newMockSTTBackend() *mockSTTBackend {
@@ -157,15 +159,17 @@ func newMockSTTBackend() *mockSTTBackend {
 	}}
 }
 
-func (m *mockSTTBackend) Transcribe(_ context.Context, _ string, samples []float32, _ int, _ []string) (STTTranscribeResponse, error) {
+func (m *mockSTTBackend) Transcribe(_ context.Context, family string, samples []float32, _ int, _ []string) (STTTranscribeResponse, error) {
 	m.mu.Lock()
 	m.lastLen = len(samples)
+	m.transcribed = append(m.transcribed, family)
 	m.mu.Unlock()
 	return STTTranscribeResponse{Text: "hello world", DetectedLang: "en", Provider: "CUDA"}, nil
 }
 func (m *mockSTTBackend) EnsureModel(_ context.Context, family string, _ ProgressCallback) (ModelState, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.ensured = append(m.ensured, family)
 	st := ModelState{Kind: ModelKindSTT, ID: family, Status: ModelStatusReady, Loaded: true, Provider: "CUDA"}
 	m.models[family] = st
 	return st, nil
@@ -764,5 +768,94 @@ func TestServerTranslateModelOwnedByServer(t *testing.T) {
 	defSrv := NewServer(ServerConfig{Translate: tr})
 	if got := defSrv.Info().TranslateModel; got != config.DefaultOllamaModel {
 		t.Fatalf("expected default Info.TranslateModel=%q, got %q", config.DefaultOllamaModel, got)
+	}
+}
+
+func TestServerManagedSTTModelIgnoresClientOverride(t *testing.T) {
+	ctx := t.Context()
+	sttBack := &mockSTTBackend{models: make(map[string]ModelState)}
+	srv := NewServer(ServerConfig{
+		STTModel: "small",
+		STT:      sttBack,
+	})
+	srv.Start(ctx)
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Info endpoint must advertise the normalized server-configured Whisper model.
+	if got := srv.Info().STTModel; got != "whisper_small" {
+		t.Fatalf("expected Info.STTModel=whisper_small, got %q", got)
+	}
+
+	// Legacy EnsureModels payloads requesting whisper_turbo must enqueue only whisper_small.
+	ensureBody, _ := json.Marshal(EnsureModelsRequest{
+		STTModels: []string{"whisper_turbo"},
+	})
+	resp, err := http.Post(ts.URL+"/v1/models/ensure", "application/json", bytes.NewReader(ensureBody))
+	if err != nil {
+		t.Fatalf("POST /v1/models/ensure: %v", err)
+	}
+	var ensureInfo InfoResponse
+	_ = json.NewDecoder(resp.Body).Decode(&ensureInfo)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 on ensure, got %d", resp.StatusCode)
+	}
+	if ensureInfo.STTModel != "whisper_small" {
+		t.Fatalf("expected ensure Info.STTModel=whisper_small, got %q", ensureInfo.STTModel)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.isModelReady(ModelKindSTT, "whisper_small") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	sttBack.mu.Lock()
+	ensuredCopy := append([]string(nil), sttBack.ensured...)
+	sttBack.mu.Unlock()
+	if len(ensuredCopy) != 1 || ensuredCopy[0] != "whisper_small" {
+		t.Fatalf("expected only server model whisper_small ensured, got %v", ensuredCopy)
+	}
+
+	// EnsureSTT: true must also queue the configured server STT model cleanly.
+	ensureBody2, _ := json.Marshal(EnsureModelsRequest{EnsureSTT: true})
+	resp2, err := http.Post(ts.URL+"/v1/models/ensure", "application/json", bytes.NewReader(ensureBody2))
+	if err != nil {
+		t.Fatalf("POST /v1/models/ensure (EnsureSTT): %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 on EnsureSTT, got %d", resp2.StatusCode)
+	}
+
+	// Transcribe with a client-supplied X-TownCrier-STT-Model header must still use whisper_small.
+	pcm := EncodePCM16LE([]float32{0.1, -0.1, 0.2, -0.2})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/stt/transcribe", bytes.NewReader(pcm))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-TownCrier-STT-Model", "whisper_turbo")
+	tResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/stt/transcribe: %v", err)
+	}
+	_ = tResp.Body.Close()
+	if tResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 on transcribe, got %d", tResp.StatusCode)
+	}
+
+	sttBack.mu.Lock()
+	transcribedCopy := append([]string(nil), sttBack.transcribed...)
+	sttBack.mu.Unlock()
+	if len(transcribedCopy) != 1 || transcribedCopy[0] != "whisper_small" {
+		t.Fatalf("expected backend Transcribe invoked with whisper_small, got %v", transcribedCopy)
+	}
+
+	// Default STTModel when omitted falls back to DefaultSTTModel (whisper_turbo).
+	defSrv := NewServer(ServerConfig{STT: sttBack})
+	if got := defSrv.Info().STTModel; got != DefaultSTTModel {
+		t.Fatalf("expected default Info.STTModel=%q, got %q", DefaultSTTModel, got)
 	}
 }

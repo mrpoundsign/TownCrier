@@ -116,6 +116,7 @@ type InfoResponse struct {
 	LoadedFamilies    []string              `json:"loaded_families,omitempty"`
 	Voices            []string              `json:"voices,omitempty"`
 	NumSpeakers       int                   `json:"num_speakers,omitempty"`
+	STTModel          string                `json:"stt_model,omitempty"`
 	TranslateModel    string                `json:"translate_model,omitempty"`
 	Models            map[string]ModelState `json:"models,omitempty"`
 	ActiveClients     int                   `json:"active_clients"`
@@ -130,6 +131,9 @@ type InfoResponse struct {
 // EnsureModelsRequest lists the models and custom voice blends a connected client wants ready on the server.
 type EnsureModelsRequest struct {
 	TTSModels []string `json:"tts_models,omitempty"`
+	// EnsureSTT requests that the server ensure/load its configured Whisper STT model.
+	EnsureSTT bool `json:"ensure_stt,omitempty"`
+	// Legacy field ignored by server in favor of its configured STTModel; kept for wire backward-compatibility.
 	STTModels []string `json:"stt_models,omitempty"`
 	// EnsureTranslate requests that the server ensure/warm its configured translation model.
 	EnsureTranslate bool `json:"ensure_translate,omitempty"`

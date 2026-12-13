@@ -327,3 +327,47 @@ func TestHybridFailoverRoutingAndBlendSync(t *testing.T) {
 		t.Fatalf("expected PrimaryLocal still working offline, got %v err=%v", sLocal2, err)
 	}
 }
+
+func TestRemoteEnginePushCustomBlendsPreservesEnsureSTT(t *testing.T) {
+	back := &stubTTSBackend{ready: true}
+	srv := remote.NewServer(remote.ServerConfig{TTS: back})
+	srv.Start(t.Context())
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	cli, err := remote.NewClient(ts.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	_, err = cli.EnsureModels(t.Context(), remote.EnsureModelsRequest{
+		TTSModels:       []string{ModelKokoro},
+		EnsureSTT:       true,
+		EnsureTranslate: true,
+	})
+	if err != nil {
+		t.Fatalf("EnsureModels: %v", err)
+	}
+
+	remEng, err := NewRemoteEngine(cli, []string{ModelKokoro})
+	if err != nil {
+		t.Fatalf("NewRemoteEngine: %v", err)
+	}
+
+	if err := remEng.PushCustomBlends([]config.CustomVoiceBlend{
+		{ID: "kokoro_blend:k_mix", Name: "K Mix", Family: ModelKokoro, VoiceA: "af_bella", VoiceB: "am_adam", WeightB: 0.5},
+	}); err != nil {
+		t.Fatalf("PushCustomBlends: %v", err)
+	}
+
+	desired := cli.DesiredModels()
+	if !desired.EnsureSTT {
+		t.Fatal("expected EnsureSTT=true preserved after PushCustomBlends")
+	}
+	if !desired.EnsureTranslate {
+		t.Fatal("expected EnsureTranslate=true preserved after PushCustomBlends")
+	}
+}

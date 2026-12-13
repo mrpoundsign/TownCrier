@@ -13,6 +13,7 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/internal/netguard"
 	"github.com/mrpoundsign/TownCrier/pkg/remote"
+	"github.com/mrpoundsign/TownCrier/pkg/stt"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
 
@@ -162,7 +163,7 @@ func (r *Runner) startLocked(ctx context.Context) error {
 				return fmt.Errorf("load translate prompt file %s: %w", p, pErr)
 			}
 		}
-		ttsBack = NewTTSBackend(cfg.ModelDir, cfg.Threads, cfg.UseGPU, cfg.MaxClauseWords, cfg.IdleUnloadMin, r.logf)
+		ttsBack = NewTTSBackend(cfg.ModelDir, cfg.Threads, cfg.EffectiveTTSUseGPU(), cfg.MaxClauseWords, cfg.IdleUnloadMin, r.logf)
 		sttBack = NewSTTBackend(cfg.STTModelDir, cfg.Threads, cfg.UseGPU, cfg.WhisperURL)
 		tb := NewTranslateBackend(cfg.OllamaURL, r.logf)
 		tb.SetDefaultModel(cfg.TranslateModel)
@@ -236,6 +237,7 @@ func (r *Runner) startLocked(ctx context.Context) error {
 		UpdateIdleDuration:  updateIdleDuration,
 		MaxCustomBlends:     maxCustomBlends,
 		BlendIdleDuration:   blendIdleDuration,
+		STTModel:            stt.NormalizeModelFamily(cfg.STTModel),
 		TranslateModel:      cfg.TranslateModel,
 		TTS:                 ttsBack,
 		STT:                 sttBack,

@@ -55,6 +55,15 @@ func (e *RemoteEngine) ModelFamily() string {
 	return e.family
 }
 
+// effectiveFamily returns the server-configured Whisper model family when reported,
+// falling back to the client's locally configured model family for older servers.
+func (e *RemoteEngine) effectiveFamily(info remote.InfoResponse) string {
+	if srvModel := strings.TrimSpace(info.STTModel); srvModel != "" {
+		return NormalizeModelFamily(srvModel)
+	}
+	return e.ModelFamily()
+}
+
 // Provider returns a UI-friendly description of the remote STT connection.
 func (e *RemoteEngine) Provider() string {
 	host := strings.TrimPrefix(strings.TrimPrefix(e.client.Endpoint(), "http://"), "https://")
@@ -62,7 +71,8 @@ func (e *RemoteEngine) Provider() string {
 	if !conn {
 		return fmt.Sprintf("Remote (%s — Offline)", host)
 	}
-	if st, ok := info.Models[remote.ModelKey(remote.ModelKindSTT, e.ModelFamily())]; ok {
+	targetFam := e.effectiveFamily(info)
+	if st, ok := info.Models[remote.ModelKey(remote.ModelKindSTT, targetFam)]; ok {
 		if st.Status != remote.ModelStatusReady {
 			return fmt.Sprintf("Remote (%s — %s %d%%)", host, st.Status, st.ProgressPct)
 		}
@@ -123,13 +133,14 @@ func (e *RemoteEngine) Transcribe(samples []float32, sampleRate int, spokenLangs
 			if info.State != "" {
 				e.client.UpdateInfoFromResponse(info)
 			}
+			targetFam := e.effectiveFamily(info)
 			if attempt == 0 {
-				if waitErr := e.client.WaitForModel(ctx, remote.ModelKindSTT, fam); waitErr != nil {
+				if waitErr := e.client.WaitForModel(ctx, remote.ModelKindSTT, targetFam); waitErr != nil {
 					return Transcript{}, waitErr
 				}
 				continue
 			}
-			return Transcript{}, fmt.Errorf("%w: stt model %q not ready", remote.ErrModelNotReady, fam)
+			return Transcript{}, fmt.Errorf("%w: stt model %q not ready", remote.ErrModelNotReady, targetFam)
 		}
 
 		if resp.StatusCode != http.StatusOK {

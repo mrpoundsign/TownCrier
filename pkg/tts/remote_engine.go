@@ -231,6 +231,7 @@ func (e *RemoteEngine) PushCustomBlends(blends []config.CustomVoiceBlend) error 
 	desired := e.client.DesiredModels()
 	_, err := e.client.EnsureModels(ctx, remote.EnsureModelsRequest{
 		TTSModels:       e.DesiredModels(),
+		EnsureSTT:       desired.EnsureSTT,
 		STTModels:       desired.STTModels,
 		EnsureTranslate: desired.EnsureTranslate,
 		TranslateModels: desired.TranslateModels,
