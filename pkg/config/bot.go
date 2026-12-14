@@ -145,15 +145,16 @@ type BotDeckVisualDef struct {
 
 // BotActionDef defines a named ordered workflow of sub-actions executed in a queue.
 type BotActionDef struct {
-	ID         string            `json:"id"`
-	Name       string            `json:"name"`
-	Group      string            `json:"group,omitempty"`
-	Enabled    bool              `json:"enabled"`
-	QueueID    string            `json:"queue_id,omitempty"` // empty -> "default"
-	DeckVisual *BotDeckVisualDef `json:"deck_visual,omitempty"`
-	Variables  []BotVariableDef  `json:"variables,omitempty"`
-	TestArgs   map[string]string `json:"test_args,omitempty"`
-	SubActions []BotSubActionDef `json:"sub_actions,omitempty"`
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Group       string            `json:"group,omitempty"`
+	Enabled     bool              `json:"enabled"`
+	QueueID     string            `json:"queue_id,omitempty"` // empty -> "default"
+	StopOnError bool              `json:"stop_on_error,omitempty"`
+	DeckVisual  *BotDeckVisualDef `json:"deck_visual,omitempty"`
+	Variables   []BotVariableDef  `json:"variables,omitempty"`
+	TestArgs    map[string]string `json:"test_args,omitempty"`
+	SubActions  []BotSubActionDef `json:"sub_actions,omitempty"`
 }
 
 // BotSubActionDef configures a single atomic step inside a BotActionDef.
@@ -188,9 +189,10 @@ type BotActionDef struct {
 //   - "comment": operation (""|"log"), text, comment_color
 //   - "notification": title, text
 type BotSubActionDef struct {
-	ID      string `json:"id"`
-	Kind    string `json:"kind"`
-	Enabled bool   `json:"enabled"`
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	Enabled     bool   `json:"enabled"`
+	StopOnError bool   `json:"stop_on_error,omitempty"`
 
 	// Shared / Speech / Chat
 	Title             string   `json:"title,omitempty"`
