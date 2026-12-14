@@ -34,6 +34,60 @@ const (
 	maxWhileIterations   = 1000
 )
 
+var botLogURLRegex = regexp.MustCompile(`https?://(?:[^\s"'<>()\[\]/?#]+@)?(?:\[[0-9a-fA-F:%._-]+\][^\s"'<>)\]]*|[^\s"'<>)\]]+)`)
+
+// sanitizeBotLogError redacts URL credentials and query strings before writing
+// step errors to the persistent application log.
+func sanitizeBotLogError(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return ""
+	}
+	sanitized := botLogURLRegex.ReplaceAllStringFunc(clean, func(match string) string {
+		trimmed := strings.TrimRight(match, ".,;:")
+		suffix := match[len(trimmed):]
+		parsed, err := url.Parse(trimmed)
+		if err != nil {
+			if schemeIdx := strings.Index(trimmed, "://"); schemeIdx >= 0 {
+				rest := trimmed[schemeIdx+3:]
+				if atIdx := strings.IndexByte(rest, '@'); atIdx >= 0 {
+					slashIdx := strings.IndexAny(rest, "/?#")
+					if slashIdx < 0 || atIdx < slashIdx {
+						rest = "REDACTED@" + rest[atIdx+1:]
+					}
+				}
+				if cut := strings.IndexAny(rest, "/?#"); cut >= 0 {
+					return trimmed[:schemeIdx+3] + rest[:cut] + "/[REDACTED]" + suffix
+				}
+				return trimmed[:schemeIdx+3] + rest + suffix
+			}
+			return match
+		}
+		if parsed.User != nil {
+			parsed.User = url.User("REDACTED")
+		}
+		hasPath := parsed.Path != "" && parsed.Path != "/"
+		hasQuery := parsed.RawQuery != "" || strings.Contains(trimmed, "?")
+		if hasPath {
+			parsed.Path = ""
+			parsed.RawPath = ""
+		}
+		parsed.RawQuery = ""
+		parsed.ForceQuery = false
+		parsed.Fragment = ""
+		parsed.RawFragment = ""
+		out := parsed.String()
+		if hasPath {
+			out += "/[REDACTED]"
+		}
+		if hasQuery {
+			out += "?[REDACTED]"
+		}
+		return out + suffix
+	})
+	return truncateTraceDetail(sanitized, 240)
+}
+
 type execState struct {
 	ctx                context.Context
 	args               map[string]string
@@ -47,6 +101,10 @@ type execState struct {
 	replyID           string
 	depth             int
 	broken            bool
+	stopOnError       bool
+	stepErrored       bool
+	hadError          bool
+	lastStepErr       string
 	loopBreak         bool
 	loopContinue      bool
 	loopDepth         int
@@ -92,6 +150,7 @@ func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConf
 	}
 	prevCtx := st.ctx
 	prevActionName := st.currentActionName
+	prevStopOnError := st.stopOnError
 	if st.args == nil {
 		st.args = make(map[string]string)
 	}
@@ -109,6 +168,7 @@ func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConf
 	}
 	st.ctx = ctx
 	st.currentActionName = traceActionLabel(action.Name, action.ID)
+	st.stopOnError = action.StopOnError
 	if !st.isTest && e.bridge.OnActionLifecycle != nil {
 		e.bridge.OnActionLifecycle(action.ID, action.Name, false)
 	}
@@ -118,6 +178,7 @@ func (e *Engine) executeAction(ctx context.Context, cfg config.BotAutomationConf
 		}
 		st.ctx = prevCtx
 		st.currentActionName = prevActionName
+		st.stopOnError = prevStopOnError
 		if setArgActionID {
 			if hadArgActionID {
 				st.args["actionId"] = prevArgActionID
@@ -409,6 +470,25 @@ func hasNonJSONContentType(headers map[string]string) bool {
 func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationConfig, sa config.BotSubActionDef, st *execState) {
 	stepStart := time.Now()
 	kind := strings.ToLower(strings.TrimSpace(sa.Kind))
+	prevStepErrored := st.stepErrored
+	prevLastStepErr := st.lastStepErr
+	st.stepErrored = false
+	st.lastStepErr = ""
+	defer func() {
+		if st.stepErrored && !st.broken && (sa.StopOnError || st.stopOnError) {
+			st.broken = true
+			if e.bridge.Logf != nil && !st.isTest {
+				e.bridge.Logf("[Bot] Action %q stopped on %s error: %s", st.currentActionName, kind, sanitizeBotLogError(st.lastStepErr))
+			}
+		}
+		if !st.stepErrored && prevLastStepErr != "" {
+			st.lastStepErr = prevLastStepErr
+		}
+		st.stepErrored = prevStepErrored || st.stepErrored
+	}()
+	prevStopOnError := st.stopOnError
+	st.stopOnError = prevStopOnError || sa.StopOnError
+	defer func() { st.stopOnError = prevStopOnError }()
 	switch kind {
 	case "speak_tts":
 		text := strings.TrimSpace(e.interpolate(sa.Text, st))
@@ -732,6 +812,11 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		}
 		e.executeAction(ctx, cfg, *found, childState)
 		maps.Copy(st.args, childState.args)
+		if childState.hadError {
+			st.stepErrored = true
+			st.hadError = true
+			st.lastStepErr = childState.lastStepErr
+		}
 
 	case "foreach":
 		e.execForEachSubAction(ctx, cfg, sa, st, stepStart)
@@ -823,6 +908,10 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 				}
 			}
 			if scriptDef == nil && strings.TrimSpace(sa.Params["code"]) == "" {
+				if e.bridge.Logf != nil {
+					e.bridge.Logf("[Bot] Plugin action %s/%s failed (stopping action): C# script %q not found in bot config", sa.PluginUUID, sa.PluginActionID, scriptID)
+				}
+				st.broken = true
 				st.recordStep(kind, stepTitle, fmt.Sprintf("C# script %q not found in bot config", scriptID), StepStatusError, time.Since(stepStart))
 				return
 			}
@@ -857,6 +946,10 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		}
 		switch {
 		case err != nil:
+			if e.bridge.Logf != nil {
+				e.bridge.Logf("[Bot] Plugin action %s/%s failed (stopping action): %s", sa.PluginUUID, sa.PluginActionID, sanitizeBotLogError(err.Error()))
+			}
+			st.broken = true
 			st.recordStep(kind, stepTitle, fmt.Sprintf("%s — error: %v", sa.PluginActionID, err), StepStatusError, time.Since(stepStart))
 		case !cont:
 			st.broken = true
@@ -3211,6 +3304,14 @@ func (e *Engine) execForEachSubAction(ctx context.Context, cfg config.BotAutomat
 		if st.traceEnabled() {
 			st.traceDepth--
 		}
+		if childState.hadError {
+			st.stepErrored = true
+			st.hadError = true
+			st.lastStepErr = childState.lastStepErr
+			if sa.StopOnError || st.stopOnError {
+				break
+			}
+		}
 		if childState.broken && sa.StopOnBreak {
 			break
 		}
@@ -3336,6 +3437,14 @@ func (e *Engine) execRepeatSubAction(ctx context.Context, cfg config.BotAutomati
 		e.executeAction(ctx, cfg, *targetAction, childState)
 		if st.traceEnabled() {
 			st.traceDepth--
+		}
+		if childState.hadError {
+			st.stepErrored = true
+			st.hadError = true
+			st.lastStepErr = childState.lastStepErr
+			if sa.StopOnError || st.stopOnError {
+				break
+			}
 		}
 		if childState.broken && sa.StopOnBreak {
 			break

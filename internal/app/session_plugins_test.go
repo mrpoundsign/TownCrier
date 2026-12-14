@@ -730,3 +730,82 @@ func TestSessionStreamOnlinePluginDispatchWithoutEventLogger(t *testing.T) {
 		return strings.Contains(logs, wantLine)
 	}, 5*time.Second, 25*time.Millisecond)
 }
+
+func TestHandlePluginGetChatFilterConfig_ViewerNicknames(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Viewers = map[string]config.ViewerConfig{
+		"twitch:karenchaudesigns": {
+			Platform: "twitch",
+			UserID:   "karenchaudesigns",
+			Nickname: "Karen",
+			Accounts: []config.ViewerAccount{
+				{Platform: "twitch", UserID: "karenchaudesigns"},
+				{Platform: "youtube", UserID: "@KarenYT"},
+			},
+		},
+		"twitch:agentcolahq": {
+			Platform: "twitch",
+			UserID:   "agentcolahq",
+			Nickname: "@Agent",
+		},
+		"twitch:dark_3rd_dimension": {
+			Platform: "twitch",
+			UserID:   "dark_3rd_dimension",
+			Nickname: "   ",
+		},
+	}
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	resp, err := sess.handlePluginGetChatFilterConfig()
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		"twitch:karenchaudesigns": "Karen",
+		"youtube:karenyt":         "Karen",
+		"karenchaudesigns":        "Karen",
+		"karenyt":                 "Karen",
+		"twitch:agentcolahq":      "Agent",
+		"agentcolahq":             "Agent",
+	}, resp.GetViewerNicknames())
+}
+
+func TestHandlePluginGetChatFilterConfig_ViewerNicknamesPlatformConflict(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Viewers = map[string]config.ViewerConfig{
+		"twitch:alex": {
+			Platform: "twitch",
+			UserID:   "alex",
+			Nickname: "Alice",
+		},
+		"youtube:alex": {
+			Platform: "youtube",
+			UserID:   "alex",
+			Nickname: "Bob",
+		},
+		"kick:alpha": {
+			Platform: "kick",
+			UserID:   "alpha",
+			Nickname: "AlphaNick",
+			Accounts: []config.ViewerAccount{
+				{Platform: "kick", UserID: "alpha"},
+				{Platform: "twitch", UserID: "alex"}, // linked alias for an account that also has a direct profile
+			},
+		},
+	}
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	resp, err := sess.handlePluginGetChatFilterConfig()
+	require.NoError(t, err)
+	got := resp.GetViewerNicknames()
+	require.Equal(t, map[string]string{
+		"twitch:alex":  "Alice",
+		"youtube:alex": "Bob",
+		"kick:alpha":   "AlphaNick",
+		"alpha":        "AlphaNick",
+	}, got)
+	_, hasBare := got["alex"]
+	require.False(t, hasBare, "conflicting cross-platform handle must not produce an ambiguous bare alias")
+}

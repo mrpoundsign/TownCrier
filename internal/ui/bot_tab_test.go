@@ -3702,4 +3702,10 @@ func TestOverlayVisibilitySubActionSummaryAndTokens(t *testing.T) {
 	require.True(t, isBooleanConditionToken("%overlay.visible(tts)%"))
 	require.True(t, isBooleanConditionToken("%overlay.visible:chat%"))
 	require.True(t, isBooleanConditionToken("%overlayObjectVisible%"))
+	require.Equal(t, "Plugin Action: unknown — catchup [stop on error]", view.summarizeSubAction(cfg.Bot, config.BotSubActionDef{
+		Kind:           "plugin_action",
+		PluginUUID:     "unknown",
+		PluginActionID: "catchup",
+		StopOnError:    true,
+	}))
 }

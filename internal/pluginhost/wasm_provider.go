@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tetratelabs/wazero"
@@ -30,6 +31,7 @@ const (
 	configActionTimeout   = 20 * time.Second
 	wasmActionTimeout     = 60 * time.Second
 	wasmLLMActionTimeout  = 180 * time.Second
+	minWasmExecBudget     = 50 * time.Millisecond
 	wasmShutdownTimeout   = 1 * time.Second
 	minTimerInterval      = 250 * time.Millisecond
 	maxTimersPerPlugin    = 16
@@ -67,6 +69,10 @@ type wasmBackend struct {
 
 	timersMu sync.Mutex
 	timers   map[string]wasmTimerHandle
+
+	// Test-only hooks for deterministic Dispatch budget verification.
+	testTimeoutOverride atomic.Int64
+	testOnAcquireWait   atomic.Pointer[func()]
 }
 
 func (b *wasmBackend) acquireCallLock(ctx context.Context) error {
@@ -371,9 +377,17 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 	}
 
 	guestTimeout := wasmEnvelopeTimeout(b.entry, env)
+	if override := time.Duration(b.testTimeoutOverride.Load()); override > 0 {
+		guestTimeout = override
+	}
 	waitTimeout := guestTimeout
-	if deadline, ok := ctx.Deadline(); ok {
-		if rem := time.Until(deadline); rem > 0 && rem < waitTimeout {
+	callerDL, hasCallerDL := ctx.Deadline()
+	if hasCallerDL {
+		rem := time.Until(callerDL)
+		if rem <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		if rem < waitTimeout {
 			waitTimeout = rem
 		}
 	}
@@ -386,8 +400,21 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 		defer stopLockLink()
 	}
 
+	if hook := b.testOnAcquireWait.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
+
 	if err := b.acquireCallLock(lockCtx); err != nil {
 		return nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		b.releaseCallLock()
+		return nil, err
+	}
+	if hasCallerDL && time.Until(callerDL) < minWasmExecBudget {
+		b.releaseCallLock()
+		return nil, context.DeadlineExceeded
 	}
 
 	// Retain b.callSem ownership inside the worker goroutine until dispatchLocked
