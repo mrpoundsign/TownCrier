@@ -547,7 +547,7 @@ func (x *ListSessionsResponse) GetSessions() []*StreamSessionInfo {
 	return nil
 }
 
-// GetChatFilterConfigRequest queries TownCrier's configured chat command prefixes, triggers, bots, and broadcaster accounts.
+// GetChatFilterConfigRequest queries TownCrier's configured chat command prefixes, triggers, bots, broadcaster accounts, and viewer nicknames.
 type GetChatFilterConfigRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -584,13 +584,14 @@ func (*GetChatFilterConfigRequest) Descriptor() ([]byte, []int) {
 	return file_plugin_v1_eventlog_proto_rawDescGZIP(), []int{6}
 }
 
-// GetChatFilterConfigResponse returns deduplicated filter lists from TownCrier's config.
+// GetChatFilterConfigResponse returns deduplicated filter lists and configured viewer nicknames from TownCrier's config.
 type GetChatFilterConfigResponse struct {
 	state               protoimpl.MessageState `protogen:"open.v1"`
 	IgnoredPrefixes     []string               `protobuf:"bytes,1,rep,name=ignored_prefixes,json=ignoredPrefixes,proto3" json:"ignored_prefixes,omitempty"`
 	BotCommandTriggers  []string               `protobuf:"bytes,2,rep,name=bot_command_triggers,json=botCommandTriggers,proto3" json:"bot_command_triggers,omitempty"`
 	CustomBots          []string               `protobuf:"bytes,3,rep,name=custom_bots,json=customBots,proto3" json:"custom_bots,omitempty"`
 	BroadcasterAccounts []string               `protobuf:"bytes,4,rep,name=broadcaster_accounts,json=broadcasterAccounts,proto3" json:"broadcaster_accounts,omitempty"`
+	ViewerNicknames     map[string]string      `protobuf:"bytes,5,rep,name=viewer_nicknames,json=viewerNicknames,proto3" json:"viewer_nicknames,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -649,6 +650,13 @@ func (x *GetChatFilterConfigResponse) GetCustomBots() []string {
 func (x *GetChatFilterConfigResponse) GetBroadcasterAccounts() []string {
 	if x != nil {
 		return x.BroadcasterAccounts
+	}
+	return nil
+}
+
+func (x *GetChatFilterConfigResponse) GetViewerNicknames() map[string]string {
+	if x != nil {
+		return x.ViewerNicknames
 	}
 	return nil
 }
@@ -715,13 +723,17 @@ const file_plugin_v1_eventlog_proto_rawDesc = "" +
 	"\x05limit\x18\x01 \x01(\rR\x05limit\"Z\n" +
 	"\x14ListSessionsResponse\x12B\n" +
 	"\bsessions\x18\x01 \x03(\v2&.towncrier.plugin.v1.StreamSessionInfoR\bsessions\"\x1c\n" +
-	"\x1aGetChatFilterConfigRequest\"\xce\x01\n" +
+	"\x1aGetChatFilterConfigRequest\"\x84\x03\n" +
 	"\x1bGetChatFilterConfigResponse\x12)\n" +
 	"\x10ignored_prefixes\x18\x01 \x03(\tR\x0fignoredPrefixes\x120\n" +
 	"\x14bot_command_triggers\x18\x02 \x03(\tR\x12botCommandTriggers\x12\x1f\n" +
 	"\vcustom_bots\x18\x03 \x03(\tR\n" +
 	"customBots\x121\n" +
-	"\x14broadcaster_accounts\x18\x04 \x03(\tR\x13broadcasterAccountsB8Z6github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1b\x06proto3"
+	"\x14broadcaster_accounts\x18\x04 \x03(\tR\x13broadcasterAccounts\x12p\n" +
+	"\x10viewer_nicknames\x18\x05 \x03(\v2E.towncrier.plugin.v1.GetChatFilterConfigResponse.ViewerNicknamesEntryR\x0fviewerNicknames\x1aB\n" +
+	"\x14ViewerNicknamesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B8Z6github.com/mrpoundsign/TownCrier/pkg/pluginv1;pluginv1b\x06proto3"
 
 var (
 	file_plugin_v1_eventlog_proto_rawDescOnce sync.Once
@@ -735,7 +747,7 @@ func file_plugin_v1_eventlog_proto_rawDescGZIP() []byte {
 	return file_plugin_v1_eventlog_proto_rawDescData
 }
 
-var file_plugin_v1_eventlog_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_plugin_v1_eventlog_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_plugin_v1_eventlog_proto_goTypes = []any{
 	(*EventLogEntry)(nil),               // 0: towncrier.plugin.v1.EventLogEntry
 	(*StreamSessionInfo)(nil),           // 1: towncrier.plugin.v1.StreamSessionInfo
@@ -745,17 +757,19 @@ var file_plugin_v1_eventlog_proto_goTypes = []any{
 	(*ListSessionsResponse)(nil),        // 5: towncrier.plugin.v1.ListSessionsResponse
 	(*GetChatFilterConfigRequest)(nil),  // 6: towncrier.plugin.v1.GetChatFilterConfigRequest
 	(*GetChatFilterConfigResponse)(nil), // 7: towncrier.plugin.v1.GetChatFilterConfigResponse
-	(*EmoteSpan)(nil),                   // 8: towncrier.plugin.v1.EmoteSpan
+	nil,                                 // 8: towncrier.plugin.v1.GetChatFilterConfigResponse.ViewerNicknamesEntry
+	(*EmoteSpan)(nil),                   // 9: towncrier.plugin.v1.EmoteSpan
 }
 var file_plugin_v1_eventlog_proto_depIdxs = []int32{
-	8, // 0: towncrier.plugin.v1.EventLogEntry.emote_spans:type_name -> towncrier.plugin.v1.EmoteSpan
+	9, // 0: towncrier.plugin.v1.EventLogEntry.emote_spans:type_name -> towncrier.plugin.v1.EmoteSpan
 	0, // 1: towncrier.plugin.v1.QueryEventLogsResponse.entries:type_name -> towncrier.plugin.v1.EventLogEntry
 	1, // 2: towncrier.plugin.v1.ListSessionsResponse.sessions:type_name -> towncrier.plugin.v1.StreamSessionInfo
-	3, // [3:3] is the sub-list for method output_type
-	3, // [3:3] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	8, // 3: towncrier.plugin.v1.GetChatFilterConfigResponse.viewer_nicknames:type_name -> towncrier.plugin.v1.GetChatFilterConfigResponse.ViewerNicknamesEntry
+	4, // [4:4] is the sub-list for method output_type
+	4, // [4:4] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_plugin_v1_eventlog_proto_init() }
@@ -770,7 +784,7 @@ func file_plugin_v1_eventlog_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plugin_v1_eventlog_proto_rawDesc), len(file_plugin_v1_eventlog_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
