@@ -173,6 +173,14 @@ func LoadConfig(path string) (Config, error) {
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return cfg, nil
 	}
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawKeys); err == nil {
+		if _, hasLegacy := rawKeys["ollama_url"]; hasLegacy {
+			if _, hasMulti := rawKeys["ollama_urls"]; !hasMulti {
+				cfg.OllamaURLs = nil
+			}
+		}
+	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return cfg, err
 	}

@@ -60,8 +60,11 @@ func (s *Session) SetRemoteClient(cli *remote.Client) {
 	s.remoteUnsub = nil
 	if cli != nil {
 		s.remoteUnsub = cli.SubscribeStatus(func(connected bool, info remote.InfoResponse, lastErr string) {
-			if connected && s.translator != nil {
-				s.translator.ResetProviderBackoff(translate.ProviderRemote)
+			if connected {
+				if s.translator != nil {
+					s.translator.ResetProviderBackoff(translate.ProviderRemote)
+				}
+				s.syncRemoteTTSDesiredModels(cli)
 			}
 			s.notifyRemoteStatus(connected, info, lastErr)
 		})
@@ -76,7 +79,20 @@ func (s *Session) SetRemoteClient(cli *remote.Client) {
 	}
 	if cli != nil {
 		conn, info, lastErr := cli.Status()
+		if conn {
+			s.syncRemoteTTSDesiredModels(cli)
+		}
 		s.notifyRemoteStatus(conn, info, lastErr)
+	}
+}
+
+func (s *Session) syncRemoteTTSDesiredModels(cli *remote.Client) {
+	if s == nil || cli == nil {
+		return
+	}
+	eng := s.Engine()
+	if fe, ok := eng.(*tts.FailoverEngine); ok && fe.RemoteEngine() != nil {
+		fe.RemoteEngine().SetDesiredModels(ResolveRemoteTTSModelsForClient(s.Config(), cli))
 	}
 }
 

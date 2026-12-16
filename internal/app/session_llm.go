@@ -47,7 +47,6 @@ func (s *Session) handlePluginLLMChat(ctx context.Context, req *pluginv1.LLMChat
 	}
 
 	remoteReq := remote.LLMChatRequest{
-		Model:      strings.TrimSpace(req.GetModel()),
 		Messages:   msgs,
 		NumCtx:     int(req.GetNumCtx()),
 		Think:      req.GetThink(),
@@ -88,10 +87,7 @@ func (s *Session) handlePluginLLMChat(ctx context.Context, req *pluginv1.LLMChat
 	if ollamaURL == "" {
 		return nil, errors.New("no remote LLM worker connected and no enabled Ollama provider configured in Translation settings")
 	}
-	model := remoteReq.Model
-	if model == "" {
-		model = cfgModel
-	}
+	model := cfgModel
 	if model == "" {
 		model = translate.DefaultOllamaModel
 	}

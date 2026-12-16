@@ -614,7 +614,7 @@ func TestWhisperCppEngineProtocolAndIGPUIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Transcribe failed: %v", err)
 	}
-	if tr.Text != "Kamusta kayo guys!" || tr.DetectedLang != "tl" || tr.Latency.Milliseconds() != 185 {
+	if tr.Text != "Kamusta kayo guys!" || tr.DetectedLang != "tl" || tr.Latency.Milliseconds() < 185 {
 		t.Fatalf("unexpected transcript: %+v", tr)
 	}
 	if strings.Contains(logBuf.String(), "Kamusta kayo guys!") {

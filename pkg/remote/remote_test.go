@@ -1021,3 +1021,61 @@ func TestServerPreloadsConfiguredAllowedTTSModelsOnStart(t *testing.T) {
 	}
 	t.Fatalf("expected server Start with PreloadAllowedTTS=true to preload all configured models, got %+v", srv.Info().Models)
 }
+
+func TestServerRejectsDisallowedInlineBlendBeforeEnqueue(t *testing.T) {
+	ttsBack := newMockTTSBackend()
+	autoInstall := true
+	srv := NewServer(ServerConfig{
+		TTSModels:          []string{"kokoro"},
+		AutoInstallMissing: &autoInstall,
+		TTS:                ttsBack,
+	})
+	srv.Start(t.Context())
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	body, err := json.Marshal(SynthesizeRequest{
+		Text:    "hello disallowed blend",
+		VoiceID: "supertonic_blend:custom",
+		Speed:   1.0,
+		Blend: &config.CustomVoiceBlend{
+			Name:    "CPU Mix",
+			Family:  "supertonic",
+			VoiceA:  "supertonic:f1",
+			VoiceB:  "supertonic:m1",
+			WeightB: 0.5,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/v1/tts/synthesize", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/tts/synthesize: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for disallowed inline supertonic blend, got %d", resp.StatusCode)
+	}
+
+	info := srv.Info()
+	if info.ActiveBlends != 0 {
+		t.Fatalf("expected disallowed inline blend not to be registered, got ActiveBlends=%d", info.ActiveBlends)
+	}
+	if _, exists := info.Models["tts:supertonic"]; exists {
+		t.Fatalf("expected disallowed tts:supertonic not to be enqueued, got %+v", info.Models)
+	}
+	ttsBack.mu.Lock()
+	ensureCalls := ttsBack.ensureCount["supertonic"]
+	ttsBack.mu.Unlock()
+	if ensureCalls != 0 {
+		t.Fatalf("expected EnsureModel never called for disallowed supertonic blend, got %d", ensureCalls)
+	}
+}

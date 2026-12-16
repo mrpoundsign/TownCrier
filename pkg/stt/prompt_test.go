@@ -33,7 +33,7 @@ func TestSanitizePromptAndBuildPrompt(t *testing.T) {
 		RecentSpeech:         "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twentyone twentytwo",
 	})
 
-	wantEchoTerms := []string{"MrPoundsign", "TownCrier", "CrowdDJ", "Proxmox", "viewerOne"}
+	wantEchoTerms := []string{"MrPoundsign", "CrowdDJ", "Proxmox", "viewerOne"}
 	if !slices.Equal(echoTerms, wantEchoTerms) {
 		t.Fatalf("unexpected echoTerms: got %v, want %v", echoTerms, wantEchoTerms)
 	}
@@ -45,6 +45,9 @@ func TestSanitizePromptAndBuildPrompt(t *testing.T) {
 	}
 	if IsPromptEcho("octo, say hello.", echoTerms) {
 		t.Fatal("wake phrase + voice command should never be rejected by IsPromptEcho")
+	}
+	if IsPromptEcho("TownCrier, say hello.", echoTerms) {
+		t.Fatal("overlapping custom/voice phrase TownCrier must remain exempted from IsPromptEcho")
 	}
 	if strings.Contains(prompt, " one ") || strings.Contains(prompt, " two ") {
 		t.Fatalf("expected rolling speech tail trimmed to last 20 words, got %q", prompt)

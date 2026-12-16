@@ -876,7 +876,22 @@ func (s *Server) handleSynthesize(w http.ResponseWriter, r *http.Request) {
 
 	voiceID := strings.TrimSpace(req.VoiceID)
 	if req.Blend != nil {
-		cid, blendsChanged, bErr := s.registerInlineBlend(*req.Blend)
+		normBlends := config.NormalizeCustomVoiceBlends([]config.CustomVoiceBlend{*req.Blend})
+		if len(normBlends) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid custom voice blend"})
+			return
+		}
+		famBlend := normalizeAllowedTTSFamily(normBlends[0].Family)
+		if famBlend == "" {
+			famBlend = "kokoro"
+		}
+		if !s.isTTSModelAllowed(famBlend) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("TTS model family %q is not enabled on this worker", famBlend),
+			})
+			return
+		}
+		cid, blendsChanged, bErr := s.registerInlineBlend(normBlends[0])
 		if bErr != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": bErr.Error()})
 			return
@@ -885,11 +900,7 @@ func (s *Server) handleSynthesize(w http.ResponseWriter, r *http.Request) {
 		if blendsChanged && s.tts != nil {
 			_ = s.tts.SyncBlends(s.allCustomBlends())
 		}
-		famBlend := strings.ToLower(strings.TrimSpace(req.Blend.Family))
-		if famBlend == "kokoro_intl" {
-			famBlend = "kokoro"
-		}
-		if famBlend != "" && s.autoInstallMissing {
+		if s.autoInstallMissing {
 			s.enqueueModel(ModelKindTTS, famBlend)
 		}
 	} else {
@@ -1167,17 +1178,12 @@ func (s *Server) handleLLMChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.NumCtx = 0
-	if s.llmOwnedByTranslate {
-		req.Model = s.effectiveTranslateModel()
-	} else {
-		req.Model = strings.TrimSpace(req.Model)
-	}
 
 	// Only enforce ready-state tracking when Translate supplies the LLM backend
 	// for the worker's default translate model; if not ready yet, auto-enqueue and return 503.
-	if s.llmOwnedByTranslate && !s.isModelReady(ModelKindTranslate, req.Model) {
+	if model := s.effectiveTranslateModel(); s.llmOwnedByTranslate && !s.isModelReady(ModelKindTranslate, model) {
 		if s.autoInstallMissing {
-			s.enqueueModel(ModelKindTranslate, req.Model)
+			s.enqueueModel(ModelKindTranslate, model)
 		}
 		w.Header().Set("Retry-After", "2")
 		writeJSON(w, http.StatusServiceUnavailable, s.Info())
@@ -1582,8 +1588,11 @@ func (s *Server) enqueueModel(kind, id string) {
 	if kind == "" || id == "" {
 		return
 	}
-	if kind == ModelKindTTS && strings.EqualFold(id, "kokoro_intl") {
-		id = "kokoro"
+	if kind == ModelKindTTS {
+		id = normalizeAllowedTTSFamily(id)
+		if id == "" || !s.isTTSModelAllowed(id) {
+			return
+		}
 	}
 	key := ModelKey(kind, id)
 

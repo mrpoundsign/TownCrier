@@ -1,6 +1,6 @@
 ### Added
 
-- Multi-Ollama instance pool support in `towncrier-worker` and `towncrier-worker-gui`: `--ollama-url` (repeatable or comma-separated) and `ollama_urls` / `TOWNCRIER_OLLAMA_URLS` now support multiple Ollama endpoints with model-affinity routing, least-in-flight selection, and automatic cooldown failover.
+- Multi-Ollama instance pool support in `towncrier-worker` and `towncrier-worker-gui`: `--ollama-url` (repeatable or comma-separated) and `ollama_urls` / `TOWNCRIER_OLLAMA_URLS` now support multiple Ollama endpoints with model-affinity routing and least-in-flight selection.
 - Optional dedicated LLM routing (`--llm-ollama-url`, `llm_ollama_urls`, `TOWNCRIER_LLM_OLLAMA_URLS`) allowing `/v1/llm/chat` to target separate Ollama instances without blocking behind the local TTS/STT/translation priority gate.
 - `GPU_BACKEND=cpu` build option in `cmd/towncrier-worker/Dockerfile` so the worker container can run TTS/STT on CPU-only hosts while offloading LLM/translation to remote GPU Ollama instances.
 - Peer-only CPU TTS worker routing (`--peer-only`, `--tts-peer-url`, `--tts-peer-token`, `--discover-tts-peers`, `--disable-stt`, `--disable-translate`) and automatic server startup preloading of all configured `--tts-models` (`PreloadAllowedTTS`) so a primary worker serves GPU Kokoro locally and transparently routes non-Kokoro CPU TTS voices (`supertonic`, `kitten_mini`, `kitten_nano`, `piper`) to a dedicated CPU peer worker that stays resident and invisible to desktop clients.

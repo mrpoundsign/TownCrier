@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -240,5 +241,58 @@ func TestSessionConfigSnapshotImmutability(t *testing.T) {
 	}
 	if snap3.Audio.Volume != 0.45 {
 		t.Fatalf("expected updated volume 0.45, got %v", snap3.Audio.Volume)
+	}
+}
+
+func TestSessionRemoteConnectRefreshesFailoverEngineDesiredModels(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Remote.Enabled = true
+	cfg.Remote.EndpointURL = "http://127.0.0.1:1"
+	cfg.Remote.OffloadTTS = true
+
+	// Offline placeholder client starts DesiredModels with all 5 families.
+	offlineCli, err := remote.NewClient("http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatalf("NewClient offline: %v", err)
+	}
+	remEng, err := tts.NewRemoteEngine(offlineCli, slices.Clone(config.AllRemoteTTSModels))
+	if err != nil {
+		_ = offlineCli.Close()
+		t.Fatalf("NewRemoteEngine: %v", err)
+	}
+	fe, err := tts.NewFailoverEngine(tts.FailoverConfig{Remote: remEng})
+	if err != nil {
+		_ = remEng.Close()
+		_ = offlineCli.Close()
+		t.Fatalf("NewFailoverEngine: %v", err)
+	}
+
+	s := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = s.Close() }()
+	s.SetRemoteClient(offlineCli)
+	s.SetEngine(fe)
+
+	if got := remEng.DesiredModels(); len(got) != len(config.AllRemoteTTSModels) {
+		t.Fatalf("expected initial offline DesiredModels=%v, got %v", config.AllRemoteTTSModels, got)
+	}
+
+	// Connecting to a Kokoro-only worker must narrow RemoteEngine.DesiredModels() automatically.
+	srv := remote.NewServer(remote.ServerConfig{
+		TTSModels: []string{tts.ModelKokoro},
+		TTS:       &stubAppTTSBackend{},
+	})
+	srv.Start(t.Context())
+	defer srv.Stop()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	liveCli, err := remote.NewClient(ts.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient live: %v", err)
+	}
+	s.SetRemoteClient(liveCli)
+
+	if got := remEng.DesiredModels(); !slices.Equal(got, []string{tts.ModelKokoro}) {
+		t.Fatalf("expected DesiredModels narrowed to [kokoro] after connecting, got %v", got)
 	}
 }

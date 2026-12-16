@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"fyne.io/fyne/v2/test"
 
@@ -415,4 +416,112 @@ func TestStrictRemoteLockingAcrossTTSSTTAndTranslation(t *testing.T) {
 	if !sv.translationRoutingHeader.Visible() || len(sv.translationNodesBox.Objects) != len(config.AllTranslationProviders) {
 		t.Fatalf("expected translation fallback rows restored when OffloadTranslate=false, got %d", len(sv.translationNodesBox.Objects))
 	}
+}
+
+func TestReloadTTSEngineNoRecursionWhenRemoteTTSDisabled(t *testing.T) {
+	// Connected worker with Capabilities.TTS=false must fall back cleanly to reloadLocalTTSEngine without recursing.
+	srv := remote.NewServer(remote.ServerConfig{
+		TranslateModel: "gemma4:12b",
+		Translate:      &stubUITranslateBackend{},
+	})
+	srv.Start(t.Context())
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	cli, err := remote.NewClient(ts.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	appObj := test.NewTempApp(t)
+	w := appObj.NewWindow("RemoteNoRecursionTest")
+
+	cfg := config.DefaultConfig()
+	cfg.Remote.Enabled = true
+	cfg.Remote.EndpointURL = ts.URL
+	cfg.Remote.OffloadTTS = true
+	cfg.TTS.EnabledModels = []string{tts.ModelKokoro}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	sess.SetRemoteClient(cli)
+	t.Cleanup(func() { _ = sess.Close() })
+
+	sv := NewSettingsView(w, cfg, nil, nil)
+	sv.SetModelDir(t.TempDir())
+	sv.SetSession(sess)
+	sv.Build()
+	t.Cleanup(sv.Close)
+
+	sv.reloadTTSEngine(nil)
+	sv.reloadRemoteTTSEngine(cfg, nil)
+}
+
+func TestApplyRemoteConfigReloadsTTSEngineOnTokenChange(t *testing.T) {
+	srv := remote.NewServer(remote.ServerConfig{
+		AuthToken: "secret-2",
+		TTSModels: []string{tts.ModelKokoro},
+		TTS:       &stubUITTSBackend{},
+	})
+	srv.Start(t.Context())
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	oldCli, err := remote.NewClient(ts.URL, "secret-1")
+	if err != nil {
+		t.Fatalf("NewClient old: %v", err)
+	}
+	oldRemoteEng, err := tts.NewRemoteEngine(oldCli, []string{tts.ModelKokoro})
+	if err != nil {
+		_ = oldCli.Close()
+		t.Fatalf("NewRemoteEngine: %v", err)
+	}
+	oldFailover, err := tts.NewFailoverEngine(tts.FailoverConfig{Remote: oldRemoteEng})
+	if err != nil {
+		_ = oldRemoteEng.Close()
+		t.Fatalf("NewFailoverEngine: %v", err)
+	}
+
+	appObj := test.NewTempApp(t)
+	w := appObj.NewWindow("RemoteTokenReloadTest")
+
+	cfg := config.DefaultConfig()
+	cfg.Remote.Enabled = true
+	cfg.Remote.EndpointURL = ts.URL
+	cfg.Remote.OffloadTTS = true
+	cfg.TTS.EnabledModels = []string{tts.ModelKokoro}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	_ = sess.SetRemoteAuthToken("secret-1")
+	sess.SetRemoteClient(oldCli)
+	sess.SetEngine(oldFailover)
+	t.Cleanup(func() { _ = sess.Close() })
+
+	sv := NewSettingsView(w, cfg, nil, nil)
+	sv.SetModelDir(t.TempDir())
+	sv.SetSession(sess)
+	sv.Build()
+	t.Cleanup(sv.Close)
+
+	sv.remoteTokenEntry.Text = "secret-2"
+	sv.applyRemoteConfig()
+	sv.remoteReloadWG.Wait()
+
+	newCli := sess.RemoteClient()
+	if newCli == nil || newCli == oldCli {
+		t.Fatalf("expected new *remote.Client attached after token change, got %v", newCli)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if fe, ok := sess.Engine().(*tts.FailoverEngine); ok && fe != oldFailover && fe.RemoteEngine().Client() == newCli {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected active TTS FailoverEngine to reload onto new *remote.Client after auth token change (engine=%T)", sess.Engine())
 }

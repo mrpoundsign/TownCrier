@@ -649,44 +649,56 @@ func annotatePeerModelState(st remote.ModelState, peerName string) remote.ModelS
 // InspectModels merges locally inspected models with cached TTS model states from connected peers.
 func (c *CompositeTTSBackend) InspectModels() []remote.ModelState {
 	var out []remote.ModelState
-	seen := make(map[string]bool)
+	localSeen := make(map[string]bool)
 	if c.local != nil {
 		for _, m := range c.local.InspectModels() {
 			norm := normalizeCompositeFamily(m.ID)
-			if norm == "" || seen[norm] {
+			if norm == "" || localSeen[norm] {
 				continue
 			}
 			m.ID = norm
-			seen[norm] = true
+			localSeen[norm] = true
 			out = append(out, m)
 		}
 	}
 
+	peerBest := make(map[string]remote.ModelState)
+	var peerOrder []string
 	for _, p := range c.sortedPeers() {
 		conn, info, _ := p.client.Status()
 		if !conn {
 			continue
 		}
 		for _, fam := range peerAllowedFamilies(info) {
-			if c.isLocalFamily(fam) || seen[fam] {
+			if c.isLocalFamily(fam) || localSeen[fam] {
 				continue
 			}
-			if st, ok := info.Models[remote.ModelKey(remote.ModelKindTTS, fam)]; ok {
-				st.Kind = remote.ModelKindTTS
-				st.ID = fam
-				seen[fam] = true
-				out = append(out, annotatePeerModelState(st, p.name))
-				continue
-			}
-			seen[fam] = true
-			out = append(out, annotatePeerModelState(remote.ModelState{
+			cand := remote.ModelState{
 				Kind:        remote.ModelKindTTS,
 				ID:          fam,
 				DisplayName: displayNameForTTSFamily(fam),
 				Status:      remote.ModelStatusNotInstalled,
 				Loaded:      false,
-			}, p.name))
+			}
+			if st, ok := info.Models[remote.ModelKey(remote.ModelKindTTS, fam)]; ok {
+				cand = st
+				cand.Kind = remote.ModelKindTTS
+				cand.ID = fam
+			}
+			cand = annotatePeerModelState(cand, p.name)
+			prev, exists := peerBest[fam]
+			if !exists {
+				peerBest[fam] = cand
+				peerOrder = append(peerOrder, fam)
+				continue
+			}
+			if prev.Status != remote.ModelStatusReady && cand.Status == remote.ModelStatusReady {
+				peerBest[fam] = cand
+			}
 		}
+	}
+	for _, fam := range peerOrder {
+		out = append(out, peerBest[fam])
 	}
 	return out
 }

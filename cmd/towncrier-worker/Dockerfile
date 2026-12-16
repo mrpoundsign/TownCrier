@@ -119,4 +119,4 @@ VOLUME ["/models"]
 EXPOSE 8770/tcp 8771/udp
 
 ENTRYPOINT ["/app/towncrier-worker"]
-CMD ["--listen", ":8770", "--discovery-port", "8771", "--model-dir", "/models/tts", "--stt-model-dir", "/models/stt", "--ollama-url", "http://127.0.0.1:11434", "--gpu"]
+CMD ["--listen", ":8770", "--discovery-port", "8771", "--model-dir", "/models/tts", "--stt-model-dir", "/models/stt", "--gpu"]

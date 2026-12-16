@@ -148,16 +148,19 @@ func BuildPrompt(in PromptBuildInput) (string, []string) {
 		isVoice bool
 	}
 	var candidates []candidate
-	seen := make(map[string]struct{})
+	seenIdx := make(map[string]int)
 	addCandidate := func(term string, isVoice bool) {
 		if term == "" {
 			return
 		}
 		key := strings.ToLower(term)
-		if _, ok := seen[key]; ok {
+		if idx, ok := seenIdx[key]; ok {
+			if isVoice {
+				candidates[idx].isVoice = true
+			}
 			return
 		}
-		seen[key] = struct{}{}
+		seenIdx[key] = len(candidates)
 		candidates = append(candidates, candidate{term: term, isVoice: isVoice})
 	}
 

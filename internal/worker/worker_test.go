@@ -520,7 +520,6 @@ func TestTranslateBackendChatAndThinkFallback(t *testing.T) {
 	tb.SetDefaultModel("gemma4:12b")
 
 	res, err := tb.Chat(context.Background(), remote.LLMChatRequest{
-		Model:        "untrusted-client-model:70b",
 		Messages:     []remote.LLMChatMessage{{Role: "user", Content: "summarize"}},
 		NumCtx:       16384,
 		Think:        true,
@@ -628,7 +627,7 @@ func TestConfigMultiOllamaPoolAndRoundTrip(t *testing.T) {
 	}
 }
 
-func TestTranslateBackendPoolModelAffinityLoadBalanceAndFailover(t *testing.T) {
+func TestTranslateBackendPoolModelAffinityAndLoadBalance(t *testing.T) {
 	var hits1, hits2 atomic.Int32
 	var fail1 atomic.Bool
 	entered1 := make(chan struct{}, 4)
@@ -675,7 +674,6 @@ func TestTranslateBackendPoolModelAffinityLoadBalanceAndFailover(t *testing.T) {
 	defer srv2.Close()
 
 	tb := NewTranslateBackendPool([]string{srv1.URL, srv2.URL}, t.Logf)
-	tb.failureCooldown = 5 * time.Second
 
 	// 1. Model affinity: qwen3:8b only lives on srv2, so it routes to srv2 directly.
 	res, err := tb.Translate(t.Context(), remote.TranslateRequest{
@@ -725,37 +723,26 @@ func TestTranslateBackendPoolModelAffinityLoadBalanceAndFailover(t *testing.T) {
 		t.Fatalf("first Translate failed: %v", err)
 	}
 
-	// 3. Failover + cooldown: if srv1 returns HTTP 500, call fails over to srv2 and cools down srv1.
+	// 3. Direct error (no automatic model failover): if srv1 returns HTTP 500, call fails without routing to srv2.
 	fail1.Store(true)
-	resFailover, err := tb.Translate(t.Context(), remote.TranslateRequest{
+	hits2Before := hits2.Load()
+	_, err = tb.Translate(t.Context(), remote.TranslateRequest{
 		Text:           "tres",
 		TargetLang:     "en",
 		Model:          "shared",
 		ForceTranslate: true,
 	})
-	if err != nil {
-		t.Fatalf("Translate failover failed: %v", err)
+	if err == nil {
+		t.Fatal("expected Translate error when selected srv1 fails without failover")
 	}
-	if !strings.Contains(resFailover.TranslatedText, "from-2") {
-		t.Fatalf("expected failover response from srv2, got %+v", resFailover)
-	}
-	beforeHits1 := hits1.Load()
-	_, err = tb.Translate(t.Context(), remote.TranslateRequest{
-		Text:           "cuatro",
-		TargetLang:     "en",
-		Model:          "shared",
-		ForceTranslate: true,
-	})
-	if err != nil {
-		t.Fatalf("post-cooldown Translate failed: %v", err)
-	}
-	if hits1.Load() != beforeHits1 {
-		t.Fatalf("expected srv1 to stay skipped during cooldown (hits1=%d, want %d)", hits1.Load(), beforeHits1)
+	if hits2.Load() != hits2Before {
+		t.Fatalf("expected no failover hit to srv2 (hits2 before=%d, after=%d)", hits2Before, hits2.Load())
 	}
 }
 
 func TestCheckOllamaPoolAndRunnerDedicatedLLM(t *testing.T) {
 	var trHits, llmHits atomic.Int32
+	var llmSeenModel atomic.Value
 	trSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/tags":
@@ -778,6 +765,12 @@ func TestCheckOllamaPoolAndRunnerDedicatedLLM(t *testing.T) {
 			_, _ = w.Write([]byte(`{"models":[{"name":"qwen3:8b"}]}`))
 		case "/api/chat":
 			llmHits.Add(1)
+			var reqBody struct {
+				Model string `json:"model"`
+			}
+			if decErr := json.NewDecoder(r.Body).Decode(&reqBody); decErr == nil {
+				llmSeenModel.Store(reqBody.Model)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"message":{"content":"llm ok"},"done_reason":"stop","prompt_eval_count":10,"eval_count":2}`))
 		default:
@@ -829,15 +822,29 @@ func TestCheckOllamaPoolAndRunnerDedicatedLLM(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected HTTP 200 from /v1/translate, got %d", resp.StatusCode)
 	}
-	res, err := cli.LLMChat(t.Context(), remote.LLMChatRequest{
-		Model:    "qwen3:8b",
-		Messages: []remote.LLMChatMessage{{Role: "user", Content: "hi"}},
-	})
+	// Send a legacy JSON payload with client "model" override; server must ignore it and use cfg.TranslateModel (gemma4:12b).
+	llmResp, err := cli.DoStreamRequest(
+		t.Context(),
+		http.MethodPost,
+		"/v1/llm/chat",
+		strings.NewReader(`{"model":"qwen3:8b","messages":[{"role":"user","content":"hi"}]}`),
+		"application/json",
+		nil,
+	)
 	if err != nil {
-		t.Fatalf("LLMChat: %v", err)
+		t.Fatalf("LLMChat request: %v", err)
+	}
+	var res remote.LLMChatResponse
+	decErr := json.NewDecoder(llmResp.Body).Decode(&res)
+	_ = llmResp.Body.Close()
+	if llmResp.StatusCode != http.StatusOK || decErr != nil {
+		t.Fatalf("LLMChat HTTP=%d decErr=%v", llmResp.StatusCode, decErr)
 	}
 	if res.Content != "llm ok" || trHits.Load() != 1 || llmHits.Load() != 1 {
 		t.Fatalf("expected split routing (trHits=%d llmHits=%d), got %+v", trHits.Load(), llmHits.Load(), res)
+	}
+	if gotModel, _ := llmSeenModel.Load().(string); gotModel != "gemma4:12b" {
+		t.Fatalf("expected dedicated LLM pool to pin server TranslateModel gemma4:12b regardless of client model, got %q", gotModel)
 	}
 }
 
@@ -1123,5 +1130,125 @@ func TestSTTBackendTranscribeWithPromptForwardsSidecarPrompt(t *testing.T) {
 	}
 	if got, _ := seenPrompt.Load().(string); got != "MrPoundsign, TownCrier." {
 		t.Fatalf("expected sidecar to receive prompt %q, got %q", "MrPoundsign, TownCrier.", got)
+	}
+}
+
+func TestCompositeTTSBackendInspectModelsPrefersReadyPeer(t *testing.T) {
+	notReadySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/health" && r.URL.Path != "/v1/info" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(remote.InfoResponse{
+			State:            remote.StateReady,
+			Capabilities:     remote.Capabilities{TTS: true},
+			AllowedTTSModels: []string{"supertonic"},
+			Models: map[string]remote.ModelState{
+				"tts:supertonic": {
+					Kind:   remote.ModelKindTTS,
+					ID:     "supertonic",
+					Status: remote.ModelStatusNotInstalled,
+				},
+			},
+		})
+	}))
+	defer notReadySrv.Close()
+
+	readySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/health" && r.URL.Path != "/v1/info" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(remote.InfoResponse{
+			State:            remote.StateReady,
+			Capabilities:     remote.Capabilities{TTS: true},
+			AllowedTTSModels: []string{"supertonic"},
+			Models: map[string]remote.ModelState{
+				"tts:supertonic": {
+					Kind:        remote.ModelKindTTS,
+					ID:          "supertonic",
+					DisplayName: "Supertonic From Ready Peer",
+					Status:      remote.ModelStatusReady,
+					Loaded:      true,
+					Provider:    "CPU",
+				},
+			},
+		})
+	}))
+	defer readySrv.Close()
+
+	localKokoro := &splitFamilyMockTTS{
+		family:      "kokoro",
+		displayName: "Kokoro-82M",
+		provider:    "CUDA",
+		voices:      []string{"af_heart"},
+	}
+	comp := NewCompositeTTSBackend(localKokoro, []string{"kokoro"}, []string{notReadySrv.URL, readySrv.URL}, "", false, 0, 0, t.Logf)
+	defer func() { _ = comp.Close() }()
+
+	var sup *remote.ModelState
+	for _, m := range comp.InspectModels() {
+		if m.ID == "supertonic" {
+			cp := m
+			sup = &cp
+			break
+		}
+	}
+	if sup == nil {
+		t.Fatal("expected supertonic in InspectModels")
+	}
+	if sup.Status != remote.ModelStatusReady || !sup.Loaded || sup.DisplayName != "Supertonic From Ready Peer" {
+		t.Fatalf("expected ready peer preferred over not_installed peer, got %+v", *sup)
+	}
+}
+
+func TestLoadConfigLegacyOllamaURLOverridesEnvURLs(t *testing.T) {
+	t.Setenv("TOWNCRIER_OLLAMA_URLS", "http://env1:11434,http://env2:11434")
+
+	cfgPath := filepath.Join(t.TempDir(), "worker.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"ollama_url":"http://legacy-json:11434"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := cfg.EffectiveOllamaURLs(); !slices.Equal(got, []string{"http://legacy-json:11434"}) {
+		t.Fatalf("expected legacy JSON ollama_url to override TOWNCRIER_OLLAMA_URLS, got %v", got)
+	}
+}
+
+func TestTranslateBackendPullModelOnRequiresSuccess(t *testing.T) {
+	var sendSuccess atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		case "/api/pull":
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = w.Write([]byte("{\"status\":\"pulling manifest\"}\n"))
+			_, _ = w.Write([]byte("{\"status\":\"downloading\",\"total\":100,\"completed\":50}\n"))
+			if sendSuccess.Load() {
+				_, _ = w.Write([]byte("{\"status\":\"success\"}\n"))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tb := NewTranslateBackend(srv.URL, t.Logf)
+
+	if err := tb.pullModelOn(t.Context(), srv.URL, "gemma4:12b", nil); err == nil {
+		t.Fatal("expected error when HTTP 200 /api/pull stream ends before status=success")
+	}
+
+	sendSuccess.Store(true)
+	if err := tb.pullModelOn(t.Context(), srv.URL, "gemma4:12b", nil); err != nil {
+		t.Fatalf("expected pullModelOn to succeed when status=success is emitted, got %v", err)
 	}
 }

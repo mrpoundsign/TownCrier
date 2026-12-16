@@ -7095,12 +7095,16 @@ func (v *SettingsView) rollbackTTSConfig(prevModels []string, prevPreset string,
 
 func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
 	curCfg := v.currentConfig()
-	if curCfg.EffectiveRemoteEnabled() && len(curCfg.EffectiveRemoteTTSModels(tts.CollectRequiredTTSModels(curCfg))) > 0 &&
-		v.session != nil && v.session.RemoteClient() != nil {
+	if curCfg.EffectiveRemoteTTSEnabled() && v.session != nil && v.session.RemoteClient() != nil &&
+		len(v.session.ResolveRemoteTTSModels(curCfg)) > 0 {
 		v.reloadRemoteTTSEngine(curCfg, onDoneUI)
 		return
 	}
 
+	v.reloadLocalTTSEngine(onDoneUI)
+}
+
+func (v *SettingsView) reloadLocalTTSEngine(onDoneUI func()) {
 	// Skip background model downloads/reloads in headless unit tests where base modelDir is not populated
 	if !tts.IsAnyModelFamilyInstalled(v.modelDir) {
 		return

@@ -617,6 +617,7 @@ func (v *SettingsView) applyRemoteConfig() {
 	})
 
 	newCfg := v.currentConfig()
+	clientReplaced := false
 	if v.session != nil {
 		curCli := v.session.RemoteClient()
 		wantEndpoint := ""
@@ -630,6 +631,7 @@ func (v *SettingsView) applyRemoteConfig() {
 		case wantEndpoint == "":
 			if curCli != nil {
 				v.session.SetRemoteClient(nil)
+				clientReplaced = true
 			}
 			v.remoteLastToken = ""
 		case curCli == nil || curCli.Endpoint() != wantEndpoint || v.remoteLastToken != token:
@@ -639,6 +641,7 @@ func (v *SettingsView) applyRemoteConfig() {
 			} else {
 				v.remoteLastToken = token
 				v.session.SetRemoteClient(newCli)
+				clientReplaced = true
 			}
 		}
 		// Re-sync STT and Translate with updated client/config.
@@ -653,7 +656,7 @@ func (v *SettingsView) applyRemoteConfig() {
 
 	newRemoteTTS := newCfg.EffectiveRemoteTTSEnabled()
 	newEndpoint := strings.TrimSpace(newCfg.Remote.EndpointURL)
-	if newRemoteTTS != prevRemoteTTS || (newRemoteTTS && (newEndpoint != prevEndpoint || newCfg.Remote.FallbackToLocal != prevCfg.Remote.FallbackToLocal)) {
+	if newRemoteTTS != prevRemoteTTS || (newRemoteTTS && (clientReplaced || newEndpoint != prevEndpoint || newCfg.Remote.FallbackToLocal != prevCfg.Remote.FallbackToLocal)) {
 		v.reloadTTSEngine(v.refreshPackLabels)
 	}
 	if v.onRemoteChanged != nil {
@@ -1257,7 +1260,7 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 	cli := v.session.RemoteClient()
 	remoteModels := v.session.ResolveRemoteTTSModels(cfg)
 	if len(remoteModels) == 0 {
-		v.reloadTTSEngine(onDoneUI)
+		v.reloadLocalTTSEngine(onDoneUI)
 		return
 	}
 	tts.SetCustomVoiceBlends(cfg.TTS.CustomBlends)

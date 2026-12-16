@@ -190,9 +190,9 @@ type LLMChatMessage struct {
 }
 
 // LLMChatRequest is the JSON payload sent to POST /v1/llm/chat.
+// Model selection is strictly server-owned; clients cannot request or override the chat model.
 // Requests default to low priority so real-time TTS, STT, and chat translation always preempt background LLM tasks.
 type LLMChatRequest struct {
-	Model        string           `json:"model,omitempty"`
 	Messages     []LLMChatMessage `json:"messages"`
 	Temperature  *float64         `json:"temperature,omitempty"`
 	NumCtx       int              `json:"num_ctx,omitempty"`

@@ -757,12 +757,11 @@ func encodeWAV16(samples []float32, sampleRate int) []byte {
 // --- Translate Backend (Ollama) ---
 
 type ollamaInstance struct {
-	idx           int
-	url           string
-	inFlight      atomic.Int32
-	models        map[string]struct{}
-	reachable     bool
-	cooldownUntil time.Time
+	idx       int
+	url       string
+	inFlight  atomic.Int32
+	models    map[string]struct{}
+	reachable bool
 }
 
 func (inst *ollamaInstance) hasModelNameLocked(model string) bool {
@@ -782,8 +781,8 @@ func (inst *ollamaInstance) hasModelNameLocked(model string) bool {
 }
 
 // TranslateBackend implements remote.TranslateBackend and remote.LLMBackend
-// backed by one or more Ollama endpoints with model-affinity routing,
-// least-in-flight selection, and automatic failover.
+// backed by one or more Ollama endpoints with model-affinity routing and
+// least-in-flight selection.
 type TranslateBackend struct {
 	mu               sync.Mutex
 	instances        []*ollamaInstance
@@ -794,8 +793,6 @@ type TranslateBackend struct {
 	httpCli          *http.Client
 	models           map[string]remote.ModelState
 	waitPollInterval time.Duration
-	failureCooldown  time.Duration
-	nowFunc          func() time.Time
 }
 
 // NewTranslateBackend constructs a translation backend targeting a single ollamaURL.
@@ -828,19 +825,10 @@ func NewTranslateBackendPool(ollamaURLs []string, logf LogFunc) *TranslateBacken
 		httpCli:          &http.Client{Timeout: 10 * time.Second},
 		models:           make(map[string]remote.ModelState),
 		waitPollInterval: time.Second,
-		failureCooldown:  15 * time.Second,
-		nowFunc:          time.Now,
 	}
 	b.svc.SetHTTPClient(&http.Client{Timeout: 15 * time.Second})
 	b.refreshTags()
 	return b
-}
-
-func (b *TranslateBackend) now() time.Time {
-	if b.nowFunc != nil {
-		return b.nowFunc()
-	}
-	return time.Now()
 }
 
 func (b *TranslateBackend) fetchTags(ctx context.Context, baseURL string) ([]string, error) {
@@ -932,92 +920,30 @@ func (b *TranslateBackend) refreshTags() {
 	}
 }
 
-type scoredInstance struct {
-	inst     *ollamaInstance
-	hasModel bool
-	inFlight int32
-	cooldown time.Time
-}
-
-func (b *TranslateBackend) selectCandidates(model string) []*ollamaInstance {
+func (b *TranslateBackend) selectInstance(model string) *ollamaInstance {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.instances) <= 1 {
-		return slices.Clone(b.instances)
+	if len(b.instances) == 0 {
+		return nil
 	}
-	now := b.now()
-	var healthy []scoredInstance
-	var cooling []scoredInstance
+	if len(b.instances) == 1 {
+		return b.instances[0]
+	}
+	var best *ollamaInstance
+	var bestHasModel bool
+	var bestInFlight int32
 	for _, inst := range b.instances {
-		si := scoredInstance{
-			inst:     inst,
-			hasModel: inst.hasModelNameLocked(model),
-			inFlight: inst.inFlight.Load(),
-			cooldown: inst.cooldownUntil,
-		}
-		if !inst.cooldownUntil.IsZero() && now.Before(inst.cooldownUntil) {
-			cooling = append(cooling, si)
-		} else {
-			healthy = append(healthy, si)
+		hasModel := inst.hasModelNameLocked(model)
+		inFlight := inst.inFlight.Load()
+		if best == nil ||
+			(hasModel && !bestHasModel) ||
+			(hasModel == bestHasModel && inFlight < bestInFlight) {
+			best = inst
+			bestHasModel = hasModel
+			bestInFlight = inFlight
 		}
 	}
-	slices.SortFunc(healthy, func(a, b scoredInstance) int {
-		if a.hasModel != b.hasModel {
-			if a.hasModel {
-				return -1
-			}
-			return 1
-		}
-		if a.inFlight != b.inFlight {
-			if a.inFlight < b.inFlight {
-				return -1
-			}
-			return 1
-		}
-		return a.inst.idx - b.inst.idx
-	})
-	slices.SortFunc(cooling, func(a, b scoredInstance) int {
-		if !a.cooldown.Equal(b.cooldown) {
-			if a.cooldown.Before(b.cooldown) {
-				return -1
-			}
-			return 1
-		}
-		if a.hasModel != b.hasModel {
-			if a.hasModel {
-				return -1
-			}
-			return 1
-		}
-		return a.inst.idx - b.inst.idx
-	})
-
-	out := make([]*ollamaInstance, 0, len(healthy)+len(cooling))
-	for _, s := range healthy {
-		out = append(out, s.inst)
-	}
-	for _, s := range cooling {
-		out = append(out, s.inst)
-	}
-	return out
-}
-
-func (b *TranslateBackend) markHealthy(inst *ollamaInstance) {
-	b.mu.Lock()
-	inst.reachable = true
-	inst.cooldownUntil = time.Time{}
-	b.mu.Unlock()
-}
-
-func (b *TranslateBackend) markFailed(inst *ollamaInstance) {
-	cooldown := b.failureCooldown
-	if cooldown <= 0 {
-		cooldown = 15 * time.Second
-	}
-	b.mu.Lock()
-	inst.reachable = false
-	inst.cooldownUntil = b.now().Add(cooldown)
-	b.mu.Unlock()
+	return best
 }
 
 func (b *TranslateBackend) hasModelOn(ctx context.Context, baseURL, model string) bool {
@@ -1057,6 +983,7 @@ func (b *TranslateBackend) pullModelOn(ctx context.Context, baseURL, model strin
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	lastPct := -1
+	sawSuccess := false
 	for scanner.Scan() {
 		var chunk struct {
 			Status    string `json:"status"`
@@ -1070,6 +997,9 @@ func (b *TranslateBackend) pullModelOn(ctx context.Context, baseURL, model strin
 		if chunk.Error != "" {
 			return errors.New(chunk.Error)
 		}
+		if strings.EqualFold(strings.TrimSpace(chunk.Status), "success") {
+			sawSuccess = true
+		}
 		if chunk.Total > 0 && onProgress != nil {
 			pct := min(max(int(chunk.Completed*100/chunk.Total), 0), 99)
 			if pct != lastPct {
@@ -1078,7 +1008,13 @@ func (b *TranslateBackend) pullModelOn(ctx context.Context, baseURL, model strin
 			}
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if !sawSuccess {
+		return fmt.Errorf("ollama pull %q ended before reporting success", model)
+	}
+	return nil
 }
 
 func (b *TranslateBackend) waitForOllama(ctx context.Context, maxWait time.Duration) error {
@@ -1099,7 +1035,9 @@ func (b *TranslateBackend) waitForOllama(ctx context.Context, maxWait time.Durat
 				_, err := b.fetchTags(ctx, target.url)
 				if err == nil {
 					ready.Store(true)
-					b.markHealthy(target)
+					b.mu.Lock()
+					target.reachable = true
+					b.mu.Unlock()
 					return
 				}
 				lastErrMu.Lock()
@@ -1405,39 +1343,23 @@ func (b *TranslateBackend) ApplyUpdates(ctx context.Context, models []string, on
 	return firstErr
 }
 
-// Translate translates text (to one or more target languages) via Ollama with model-aware routing and failover.
+// Translate translates text (to one or more target languages) via Ollama with model-aware routing.
 func (b *TranslateBackend) Translate(ctx context.Context, req remote.TranslateRequest) (remote.TranslateResponse, error) {
 	model := b.effectiveModel(req.Model)
 	b.mu.Lock()
 	promptCfg := b.promptCfg.Clone()
 	b.mu.Unlock()
 
-	candidates := b.selectCandidates(model)
-	var lastErr error
-	for i, inst := range candidates {
-		if err := ctx.Err(); err != nil {
-			return remote.TranslateResponse{}, err
-		}
-		inst.inFlight.Add(1)
-		res, err := b.translateOn(ctx, inst.url, model, req, promptCfg)
-		inst.inFlight.Add(-1)
-		if err == nil {
-			b.markHealthy(inst)
-			return res, nil
-		}
-		lastErr = err
-		if ctx.Err() != nil {
-			return remote.TranslateResponse{}, err
-		}
-		b.markFailed(inst)
-		if i+1 < len(candidates) {
-			b.logf("[Worker-Translate] Ollama instance %s failed (%v); failing over to %s", inst.url, err, candidates[i+1].url)
-		}
+	inst := b.selectInstance(model)
+	if inst == nil {
+		return remote.TranslateResponse{}, errors.New("no ollama instances configured")
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no ollama instances configured")
+	if err := ctx.Err(); err != nil {
+		return remote.TranslateResponse{}, err
 	}
-	return remote.TranslateResponse{}, lastErr
+	inst.inFlight.Add(1)
+	defer inst.inFlight.Add(-1)
+	return b.translateOn(ctx, inst.url, model, req, promptCfg)
 }
 
 func (b *TranslateBackend) translateOn(
@@ -1503,36 +1425,22 @@ func (b *TranslateBackend) Chat(ctx context.Context, req remote.LLMChatRequest) 
 		format = "json"
 	}
 
-	candidates := b.selectCandidates(model)
-	var lastErr error
-	for i, inst := range candidates {
-		if err := ctx.Err(); err != nil {
-			return remote.LLMChatResponse{}, err
-		}
-		inst.inFlight.Add(1)
-		res, err := b.chatOllamaOnce(ctx, inst.url, model, req.Messages, temp, req.Think, format)
-		if err != nil && req.Think && errors.Is(err, errWorkerEmptyThinkContent) {
-			b.logf("[WorkerLLM] model=%s exhausted context while thinking; retrying with think=false", model)
-			res, err = b.chatOllamaOnce(ctx, inst.url, model, req.Messages, temp, false, format)
-		}
-		inst.inFlight.Add(-1)
-		if err == nil {
-			b.markHealthy(inst)
-			return res, nil
-		}
-		lastErr = err
-		if ctx.Err() != nil {
-			return remote.LLMChatResponse{}, err
-		}
-		b.markFailed(inst)
-		if i+1 < len(candidates) {
-			b.logf("[WorkerLLM] Ollama instance %s failed (%v); failing over to %s", inst.url, err, candidates[i+1].url)
-		}
+	inst := b.selectInstance(model)
+	if inst == nil {
+		return remote.LLMChatResponse{}, errors.New("no ollama instances configured")
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no ollama instances configured")
+	if err := ctx.Err(); err != nil {
+		return remote.LLMChatResponse{}, err
 	}
-	return remote.LLMChatResponse{}, lastErr
+	inst.inFlight.Add(1)
+	defer inst.inFlight.Add(-1)
+
+	res, err := b.chatOllamaOnce(ctx, inst.url, model, req.Messages, temp, req.Think, format)
+	if err != nil && req.Think && errors.Is(err, errWorkerEmptyThinkContent) {
+		b.logf("[WorkerLLM] model=%s exhausted context while thinking; retrying with think=false", model)
+		res, err = b.chatOllamaOnce(ctx, inst.url, model, req.Messages, temp, false, format)
+	}
+	return res, err
 }
 
 var errWorkerEmptyThinkContent = errors.New("ollama exhausted context while thinking")
