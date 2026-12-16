@@ -233,8 +233,14 @@ func (f *FailoverEngine) getOrInitLocalFallback() (Engine, error) {
 
 // Transcribe routes to RemoteEngine when online, falling back locally ONLY when the remote server is offline.
 func (f *FailoverEngine) Transcribe(samples []float32, sampleRate int, spokenLangs []string) (Transcript, error) {
+	return f.TranscribeWithOptions(samples, sampleRate, spokenLangs, TranscribeOptions{})
+}
+
+// TranscribeWithOptions routes to RemoteEngine with per-request prompt options when online,
+// falling back to the local engine ONLY when the remote server is offline.
+func (f *FailoverEngine) TranscribeWithOptions(samples []float32, sampleRate int, spokenLangs []string, opts TranscribeOptions) (Transcript, error) {
 	if f.remote.Client().Connected() {
-		tr, err := f.remote.Transcribe(samples, sampleRate, spokenLangs)
+		tr, err := f.remote.TranscribeWithOptions(samples, sampleRate, spokenLangs, opts)
 		if err == nil {
 			f.setMode(ModeRemote, "")
 			return tr, nil
@@ -249,7 +255,7 @@ func (f *FailoverEngine) Transcribe(samples []float32, sampleRate int, spokenLan
 		return Transcript{}, lErr
 	}
 	f.setMode(ModeLocalFallback, "Remote server offline — using installed local Whisper model")
-	return local.Transcribe(samples, sampleRate, spokenLangs)
+	return TranscribeWithOptions(local, samples, sampleRate, spokenLangs, opts)
 }
 
 // Close tears down timers, subscriptions, the remote wrapper, and any active local fallback engine.

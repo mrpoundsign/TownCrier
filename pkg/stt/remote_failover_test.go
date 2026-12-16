@@ -2,6 +2,8 @@ package stt
 
 import (
 	"context"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
@@ -12,14 +14,20 @@ import (
 )
 
 type stubSTTBackend struct {
-	mu      sync.Mutex
-	ready   bool
-	lastLen int
+	mu         sync.Mutex
+	ready      bool
+	lastLen    int
+	lastPrompt string
 }
 
-func (s *stubSTTBackend) Transcribe(_ context.Context, _ string, samples []float32, _ int, _ []string) (remote.STTTranscribeResponse, error) {
+func (s *stubSTTBackend) Transcribe(ctx context.Context, family string, samples []float32, sampleRate int, spokenLangs []string) (remote.STTTranscribeResponse, error) {
+	return s.TranscribeWithPrompt(ctx, family, samples, sampleRate, spokenLangs, "")
+}
+
+func (s *stubSTTBackend) TranscribeWithPrompt(_ context.Context, _ string, samples []float32, _ int, _ []string, prompt string) (remote.STTTranscribeResponse, error) {
 	s.mu.Lock()
 	s.lastLen = len(samples)
+	s.lastPrompt = prompt
 	s.mu.Unlock()
 	return remote.STTTranscribeResponse{
 		Text:         "remote transcript",
@@ -136,5 +144,58 @@ func TestSTTFailoverEngineWaitsWhileInstallingAndFallsBackOffline(t *testing.T) 
 	}
 	if !localStub.closed.Load() {
 		t.Fatal("expected temporary local STT fallback engine to close on recovery")
+	}
+}
+
+func TestRemoteSTTPromptForwardingAndKeepAliveReuse(t *testing.T) {
+	back := &stubSTTBackend{ready: true}
+	srv := remote.NewServer(remote.ServerConfig{STT: back})
+	srv.Start(t.Context())
+	defer srv.Stop()
+
+	var newConns atomic.Int32
+	ts := httptest.NewUnstartedServer(srv.Handler())
+	ts.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	ts.Start()
+	defer ts.Close()
+
+	cli, err := remote.NewClient(ts.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	remEng, err := NewRemoteEngine(cli, ModelWhisperTurbo)
+	if err != nil {
+		t.Fatalf("NewRemoteEngine: %v", err)
+	}
+	defer func() { _ = remEng.Close() }()
+
+	pcm := []float32{0.1, -0.1, 0.2, -0.2}
+	for range 5 {
+		tr, tErr := remEng.TranscribeWithOptions(pcm, 16000, []string{"en"}, TranscribeOptions{
+			Prompt: "MrPoundsign, TownCrier.",
+		})
+		if tErr != nil {
+			t.Fatalf("TranscribeWithOptions: %v", tErr)
+		}
+		if tr.Text != "remote transcript" {
+			t.Fatalf("unexpected transcript: %+v", tr)
+		}
+	}
+
+	back.mu.Lock()
+	gotPrompt := back.lastPrompt
+	back.mu.Unlock()
+	if gotPrompt != "MrPoundsign, TownCrier." {
+		t.Fatalf("expected server to receive prompt %q, got %q", "MrPoundsign, TownCrier.", gotPrompt)
+	}
+
+	if n := newConns.Load(); n > 2 {
+		t.Fatalf("expected HTTP Keep-Alive connection reuse (<= 2 TCP conns across 5 sequential STT calls), got %d new connections", n)
 	}
 }

@@ -3,6 +3,7 @@ package stt
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,6 +90,12 @@ func (e *RemoteEngine) SetIdleTimeout(_ time.Duration) {}
 // Transcribe sends PCM16LE audio to POST /v1/stt/transcribe and waits if the server is
 // actively downloading/loading the requested Whisper model.
 func (e *RemoteEngine) Transcribe(samples []float32, sampleRate int, spokenLangs []string) (Transcript, error) {
+	return e.TranscribeWithOptions(samples, sampleRate, spokenLangs, TranscribeOptions{})
+}
+
+// TranscribeWithOptions sends PCM16LE audio along with an optional stateless initial_prompt
+// to POST /v1/stt/transcribe.
+func (e *RemoteEngine) TranscribeWithOptions(samples []float32, sampleRate int, spokenLangs []string, opts TranscribeOptions) (Transcript, error) {
 	if e.closed.Load() {
 		return Transcript{}, ErrEngineClosed
 	}
@@ -108,6 +115,9 @@ func (e *RemoteEngine) Transcribe(samples []float32, sampleRate int, spokenLangs
 	}
 	if len(spokenLangs) > 0 {
 		headers["X-TownCrier-Spoken-Langs"] = strings.Join(spokenLangs, ",")
+	}
+	if prompt := SanitizePrompt(opts.Prompt); prompt != "" {
+		headers["X-TownCrier-STT-Prompt-B64"] = base64.StdEncoding.EncodeToString([]byte(prompt))
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteSTTDecodeTimeout+defaultRemoteSTTWaitTimeout)
@@ -129,7 +139,7 @@ func (e *RemoteEngine) Transcribe(samples []float32, sampleRate int, spokenLangs
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			var info remote.InfoResponse
 			_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&info)
-			_ = resp.Body.Close()
+			remote.DrainAndCloseBody(resp.Body)
 			if info.State != "" {
 				e.client.UpdateInfoFromResponse(info)
 			}
@@ -145,13 +155,13 @@ func (e *RemoteEngine) Transcribe(samples []float32, sampleRate int, spokenLangs
 
 		if resp.StatusCode != http.StatusOK {
 			errMsg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
+			remote.DrainAndCloseBody(resp.Body)
 			return Transcript{}, fmt.Errorf("remote STT HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errMsg)))
 		}
 
 		var out remote.STTTranscribeResponse
 		decErr := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&out)
-		_ = resp.Body.Close()
+		remote.DrainAndCloseBody(resp.Body)
 		if decErr != nil {
 			return Transcript{}, fmt.Errorf("decode remote STT response: %w", decErr)
 		}

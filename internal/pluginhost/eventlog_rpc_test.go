@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -445,14 +446,22 @@ func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.
 	close(nb.doneCh)
 	ent.backend = nb
 	ent.state = StatusRunning
-	t.Cleanup(func() {
+	defer func() {
 		lifeCancel()
 		_ = pluginConn.Close()
 		_ = hostConn.Close()
-	})
+	}()
 	go nb.readLoop()
 
 	nativeUnsavedDir := t.TempDir()
+	afterConfigActionCh := make(chan struct{})
+	var closeAfterOnce sync.Once
+	closeAfterConfigAction := func() {
+		closeAfterOnce.Do(func() {
+			close(afterConfigActionCh)
+		})
+	}
+	defer closeAfterConfigAction()
 	peerErrCh := make(chan error, 1)
 	go func() {
 		var hEnv pluginv1.HostEnvelope
@@ -490,6 +499,7 @@ func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.
 			return
 		}
 		// Subsequent call outside OnConfigAction must revert to customDir (no lingering override).
+		<-afterConfigActionCh
 		if err := pluginsdk.WriteFrame(pluginConn, &pluginv1.PluginEnvelope{
 			RequestId: 902,
 			Payload: &pluginv1.PluginEnvelope_SaveExportFile{
@@ -515,11 +525,13 @@ func TestSaveExportFile_TargetSettingKeySecurityAndOverlayThemeAndTZ(t *testing.
 		peerErrCh <- nil
 	}()
 
-	require.NoError(t, mgr.InvokeConfigAction(context.Background(), uuid, "test_native_btn", &pluginv1.SettingsMap{
+	errInvoke := mgr.InvokeConfigAction(context.Background(), uuid, "test_native_btn", &pluginv1.SettingsMap{
 		Values: map[string]*pluginv1.SettingValue{
 			"output_path": {Kind: &pluginv1.SettingValue_StringVal{StringVal: nativeUnsavedDir}},
 		},
-	}))
+	})
+	closeAfterConfigAction()
+	require.NoError(t, errInvoke)
 	require.NoError(t, <-peerErrCh)
 
 	// 6. GetOverlayTheme returns resolved CSS variables.

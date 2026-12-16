@@ -19,6 +19,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/phrase"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
@@ -242,6 +243,7 @@ func (s *Session) applyEffectiveMicMute(muted bool) {
 	wasSubPaused := s.IsVoiceSubtitlesPaused()
 	prev := s.micMuted.Swap(muted)
 	if muted && !prev {
+		s.clearRecentSTTSpeech()
 		s.sealSTTLogCoalescer(true)
 	}
 	if mon := s.MicMonitor(); mon != nil {
@@ -339,6 +341,7 @@ func (s *Session) onSubtitlesPausedTransition(muteAllMic bool) {
 	}
 	if muteAllMic || !voiceCmdsActive {
 		if muteAllMic {
+			s.clearRecentSTTSpeech()
 			s.sealSTTLogCoalescer(false)
 			s.drainSTTRefineCh()
 		}
@@ -598,6 +601,7 @@ func (s *Session) SaveSubtitlesOverlayStyle(customCSS, styleJSON string) error {
 // ClearVoiceSubtitles resets active VAD buffers, discards queued utterances, and clears the OBS /overlay/subtitles card.
 func (s *Session) ClearVoiceSubtitles() {
 	s.sttUttGen.Add(1)
+	s.clearRecentSTTSpeech()
 	s.sealSTTLogCoalescer(false)
 	s.drainSTTRefineCh()
 	s.sttMu.Lock()
@@ -903,6 +907,7 @@ func (s *Session) stopVoiceSubtitles() {
 
 func (s *Session) stopVoiceSubtitlesLocked(broadcastClear bool) {
 	s.sttUttGen.Add(1)
+	s.clearRecentSTTSpeech()
 	s.sealSTTLogCoalescer(false)
 	s.sttMu.Lock()
 	stopCh := s.sttStopCh
@@ -1464,7 +1469,8 @@ func (s *Session) processPartialSamples(samples []float32, uttID string, gen uin
 	s.sttTranscribing.Store(true)
 	s.notifySTTStatus("")
 
-	tr, err := eng.Transcribe(samples, stt.DefaultSampleRate, vs.SpokenLanguages)
+	prompt, glossary := s.buildSTTPrompt(cfg, false)
+	tr, err := stt.TranscribeWithOptions(eng, samples, stt.DefaultSampleRate, vs.SpokenLanguages, stt.TranscribeOptions{Prompt: prompt})
 	s.sttTranscribing.Store(false)
 	if err != nil {
 		s.notifySTTStatus("")
@@ -1475,10 +1481,17 @@ func (s *Session) processPartialSamples(samples []float32, uttID string, gen uin
 	}
 
 	trimmed := strings.TrimSpace(tr.Text)
-	if trimmed == "" || s.IsPanicked() || s.IsVoiceSubtitlesPaused() || s.sttUttGen.Load() != gen || len(uttCh) > 0 {
+	if trimmed == "" || stt.IsPromptEcho(trimmed, glossary) || s.IsPanicked() || s.IsVoiceSubtitlesPaused() || s.sttUttGen.Load() != gen || len(uttCh) > 0 {
 		s.notifySTTStatus("")
 		return
 	}
+	aliases := stt.EffectiveVocabularyAliases(vs.VocabularyTerms, vs.VocabularyAliases)
+	aliased := stt.ApplyVocabularyAliases(trimmed, aliases)
+	if aliased != trimmed && stt.IsPromptEcho(aliased, glossary) {
+		s.notifySTTStatus("")
+		return
+	}
+	trimmed = aliased
 	if stab != nil && stab.IsStubRegression(trimmed) {
 		s.notifySTTStatus("")
 		return
@@ -1609,7 +1622,8 @@ func (s *Session) processUtteranceSamplesAt(samples []float32, uttID string, cap
 	s.notifySTTStatus("")
 	micMuted := s.IsMicMuted()
 
-	tr, err := eng.Transcribe(samples, stt.DefaultSampleRate, vs.SpokenLanguages)
+	prompt, glossary := s.buildSTTPrompt(cfg, true)
+	tr, err := stt.TranscribeWithOptions(eng, samples, stt.DefaultSampleRate, vs.SpokenLanguages, stt.TranscribeOptions{Prompt: prompt})
 	if err != nil {
 		s.finalizeOrClearOrphanedPartial(uttID)
 		s.sttTranscribing.Store(false)
@@ -1619,14 +1633,23 @@ func (s *Session) processUtteranceSamplesAt(samples []float32, uttID string, cap
 	if tr.Latency > 0 {
 		s.sttLastDecodeMs.Store(tr.Latency.Milliseconds())
 	}
-	if strings.TrimSpace(tr.Text) == "" || s.IsPanicked() {
+	trimmedText := strings.TrimSpace(tr.Text)
+	aliases := stt.EffectiveVocabularyAliases(vs.VocabularyTerms, vs.VocabularyAliases)
+	aliasedText := trimmedText
+	if trimmedText != "" {
+		aliasedText = stt.ApplyVocabularyAliases(trimmedText, aliases)
+	}
+	if trimmedText == "" || stt.IsPromptEcho(trimmedText, glossary) || (aliasedText != trimmedText && stt.IsPromptEcho(aliasedText, glossary)) || s.IsPanicked() {
 		if !s.IsPanicked() {
+			s.clearRecentSTTSpeech()
 			s.finalizeOrClearOrphanedPartial(uttID)
 		}
 		s.sttTranscribing.Store(false)
 		s.notifySTTStatus("")
 		return
 	}
+	tr.Text = aliasedText
+	s.recordRecentSTTSpeech(tr.Text, s.nowSTT())
 
 	if capturedAt.IsZero() {
 		capturedAt = s.nowSTT()
@@ -1829,14 +1852,21 @@ func (s *Session) processSTTRefineJob(job sttRefineJob, uttCh <-chan sttUtteranc
 	}
 
 	// Do NOT toggle sttTranscribing or overwrite sttLastDecodeMs so live partials and UI status stay unaffected.
-	tr, err := eng.Transcribe(job.samples, stt.DefaultSampleRate, job.spokenLangs)
+	prompt, glossary := s.buildSTTPrompt(cfg, false)
+	tr, err := stt.TranscribeWithOptions(eng, job.samples, stt.DefaultSampleRate, job.spokenLangs, stt.TranscribeOptions{Prompt: prompt})
 	if err != nil || isStopped() {
 		return
 	}
 	refinedText := strings.TrimSpace(tr.Text)
-	if refinedText == "" {
+	if refinedText == "" || stt.IsPromptEcho(refinedText, glossary) {
 		return
 	}
+	aliases := stt.EffectiveVocabularyAliases(cfg.VoiceSubtitles.VocabularyTerms, cfg.VoiceSubtitles.VocabularyAliases)
+	aliasedRefined := stt.ApplyVocabularyAliases(refinedText, aliases)
+	if aliasedRefined != refinedText && stt.IsPromptEcho(aliasedRefined, glossary) {
+		return
+	}
+	refinedText = aliasedRefined
 
 	fallbackRunes := utf8.RuneCountInString(strings.TrimSpace(job.fallbackRawText))
 	refinedRunes := utf8.RuneCountInString(refinedText)
@@ -2078,4 +2108,193 @@ func (s *Session) processVoiceSubtitleTextWithID(ctx context.Context, text strin
 		subFn(ev)
 	}
 	return ev, trErr
+}
+
+func (s *Session) recordRecentSTTChatter(name string) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(name), "@"))
+	if trimmed == "" {
+		return
+	}
+	now := s.nowSTT()
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	s.sttChattersMu.Lock()
+	filtered := make([]sttRecentChatter, 0, min(len(s.sttRecentChatters)+1, sttRecentChatterLimit))
+	filtered = append(filtered, sttRecentChatter{name: trimmed, seenAt: now})
+	for _, entry := range s.sttRecentChatters {
+		if now.Sub(entry.seenAt) > sttRecentChatterTTL {
+			continue
+		}
+		if strings.EqualFold(entry.name, trimmed) {
+			continue
+		}
+		filtered = append(filtered, entry)
+		if len(filtered) >= sttRecentChatterLimit {
+			break
+		}
+	}
+	s.sttRecentChatters = filtered
+	s.sttChattersMu.Unlock()
+}
+
+func (s *Session) recentSTTChatterNames(now time.Time, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	s.sttChattersMu.Lock()
+	defer s.sttChattersMu.Unlock()
+	if len(s.sttRecentChatters) == 0 {
+		return nil
+	}
+	kept := s.sttRecentChatters[:0]
+	var out []string
+	for _, entry := range s.sttRecentChatters {
+		if now.Sub(entry.seenAt) > sttRecentChatterTTL {
+			continue
+		}
+		kept = append(kept, entry)
+		if len(out) < limit {
+			out = append(out, entry.name)
+		}
+	}
+	s.sttRecentChatters = kept
+	return out
+}
+
+func (s *Session) recordRecentSTTSpeech(text string, at time.Time) {
+	clean := stt.SanitizePrompt(text)
+	if clean == "" {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	s.sttMu.Lock()
+	s.sttRecentSpeechText = clean
+	s.sttRecentSpeechAt = at
+	s.sttMu.Unlock()
+}
+
+func (s *Session) clearRecentSTTSpeech() {
+	s.sttMu.Lock()
+	s.sttRecentSpeechText = ""
+	s.sttRecentSpeechAt = time.Time{}
+	s.sttMu.Unlock()
+}
+
+func extractAutoSeedVoicePhrases(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	addPhrase := func(raw string, capCount int) bool {
+		clean := stt.SanitizePrompt(raw)
+		if clean == "" {
+			return false
+		}
+		key := strings.ToLower(clean)
+		if _, dup := seen[key]; dup {
+			return false
+		}
+		seen[key] = struct{}{}
+		out = append(out, clean)
+		return len(out) >= capCount
+	}
+
+	if wake := strings.TrimSpace(cfg.VoiceDetection.WakeWord); wake != "" {
+		for _, alias := range phrase.SplitTopLevel(wake, ',') {
+			for _, expanded := range phrase.Expand(alias) {
+				if addPhrase(expanded, 6) {
+					goto doneWake
+				}
+			}
+		}
+	}
+doneWake:
+
+	cmdStart := len(out)
+	for _, vc := range cfg.Bot.VoiceCommands {
+		if !vc.Enabled {
+			continue
+		}
+		p := strings.TrimSpace(vc.Phrase)
+		if p == "" {
+			continue
+		}
+		for _, alias := range phrase.SplitTopLevel(p, ',') {
+			for _, expanded := range phrase.Expand(alias) {
+				if addPhrase(expanded, cmdStart+8) {
+					return out
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (s *Session) buildSTTPrompt(cfg *config.Config, includeRollingTail bool) (string, []string) {
+	if cfg == nil {
+		return "", nil
+	}
+	vs := cfg.VoiceSubtitles
+	config.NormalizeVoiceSubtitlesConfig(&vs)
+
+	var canonAliases []string
+	if len(vs.VocabularyAliases) > 0 {
+		canonAliases = make([]string, 0, len(vs.VocabularyAliases))
+		for _, a := range vs.VocabularyAliases {
+			if c := strings.TrimSpace(a.Canonical); c != "" {
+				canonAliases = append(canonAliases, c)
+			}
+		}
+	}
+
+	var autoVoice []string
+	if vs.EffectiveAutoSeedVoiceCommands() {
+		autoVoice = extractAutoSeedVoicePhrases(cfg)
+	}
+
+	now := s.nowSTT()
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	var autoChatters []string
+	if vs.EffectiveAutoSeedChatters() {
+		autoChatters = s.recentSTTChatterNames(now, 12)
+	}
+
+	var recentSpeech string
+	if includeRollingTail && vs.RollingPromptContext {
+		s.sttMu.Lock()
+		if s.sttRecentSpeechText != "" && !s.sttRecentSpeechAt.IsZero() && now.Sub(s.sttRecentSpeechAt) <= sttRollingSpeechTTL {
+			recentSpeech = s.sttRecentSpeechText
+		}
+		s.sttMu.Unlock()
+	}
+
+	return stt.BuildPrompt(stt.PromptBuildInput{
+		CustomTerms:          vs.VocabularyTerms,
+		CanonicalAliases:     canonAliases,
+		AutoSeedChatters:     autoChatters,
+		AutoSeedVoicePhrases: autoVoice,
+		RecentSpeech:         recentSpeech,
+	})
+}
+
+// PreviewSTTPrompt returns the sanitized Whisper initial_prompt vocabulary string
+// currently active for this session (excluding ephemeral rolling speech tail).
+func (s *Session) PreviewSTTPrompt() string {
+	if s == nil {
+		return ""
+	}
+	prompt, _ := s.buildSTTPrompt(s.Config(), false)
+	return prompt
 }

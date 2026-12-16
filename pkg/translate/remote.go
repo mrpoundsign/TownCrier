@@ -60,14 +60,14 @@ func (s *Service) translateRemote(ctx context.Context, text string, opts Options
 		}
 
 		if resp.StatusCode == http.StatusUnauthorized {
-			_ = resp.Body.Close()
+			remote.DrainAndCloseBody(resp.Body)
 			return Result{}, markHardQuotaOrAuth(errors.New("remote translate unauthorized: check auth token"))
 		}
 
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			var info remote.InfoResponse
 			_ = json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&info)
-			_ = resp.Body.Close()
+			remote.DrainAndCloseBody(resp.Body)
 			// Model is downloading or loading on the server: wait until ctx deadline or ready.
 			select {
 			case <-ctx.Done():
@@ -85,7 +85,7 @@ func (s *Service) translateRemote(ctx context.Context, text string, opts Options
 		}
 
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-		_ = resp.Body.Close()
+		remote.DrainAndCloseBody(resp.Body)
 		if readErr != nil {
 			return Result{}, readErr
 		}

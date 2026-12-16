@@ -1096,3 +1096,32 @@ func TestCompositeTTSBackendRoutingAndPeerOnlyRunner(t *testing.T) {
 		t.Fatalf("expected peer tts:supertonic UpdateAvailable propagated, got %+v", supSt)
 	}
 }
+
+func TestSTTBackendTranscribeWithPromptForwardsSidecarPrompt(t *testing.T) {
+	var seenPrompt atomic.Value
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(4 << 20); err != nil {
+			t.Errorf("ParseMultipartForm: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		seenPrompt.Store(r.FormValue("prompt"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"Hello TownCrier!","language":"en"}`))
+	}))
+	defer sidecar.Close()
+
+	back := NewSTTBackend(t.TempDir(), 2, false, sidecar.URL)
+	defer func() { _ = back.Close() }()
+
+	res, err := back.TranscribeWithPrompt(t.Context(), stt.ModelWhisperTurbo, []float32{0.1, -0.1, 0.2, -0.2}, 16000, []string{"en"}, "MrPoundsign, TownCrier.")
+	if err != nil {
+		t.Fatalf("TranscribeWithPrompt: %v", err)
+	}
+	if res.Text != "Hello TownCrier!" {
+		t.Fatalf("unexpected STT text: %+v", res)
+	}
+	if got, _ := seenPrompt.Load().(string); got != "MrPoundsign, TownCrier." {
+		t.Fatalf("expected sidecar to receive prompt %q, got %q", "MrPoundsign, TownCrier.", got)
+	}
+}

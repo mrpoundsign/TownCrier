@@ -24,8 +24,10 @@
 
 namespace {
 
-constexpr uint32_t kFrameMagic = 0x54435753u; // "TCWS"
-constexpr uint32_t kMaxSamples = 16000u * 60u; // 60 seconds max per VAD segment
+constexpr uint32_t kFrameMagic = 0x54435753u;   // "TCWS" (legacy v1 header)
+constexpr uint32_t kFrameMagicV2 = 0x54435732u; // "TCW2" (v2 header with prompt_len)
+constexpr uint32_t kMaxSamples = 16000u * 60u;  // 60 seconds max per VAD segment
+constexpr uint32_t kMaxPromptBytes = 1024u;     // bounded per-request initial_prompt payload
 
 void stderr_log_callback(enum ggml_log_level level, const char * text, void * /*user_data*/) {
     if (level >= GGML_LOG_LEVEL_WARN && text != nullptr) {
@@ -278,7 +280,7 @@ int main(int argc, char ** argv) {
         }
     }
 
-    std::string ready_msg = "{\"ok\":true,\"ready\":true,\"provider\":\"" + json_escape(active_provider) + "\"}";
+    std::string ready_msg = "{\"ok\":true,\"ready\":true,\"prompt_v2\":true,\"provider\":\"" + json_escape(active_provider) + "\"}";
     if (!write_json_frame(ready_msg)) {
         whisper_free(ctx);
         return 4;
@@ -292,7 +294,7 @@ int main(int argc, char ** argv) {
             whisper_free(ctx);
             return clean_eof ? 0 : 1;
         }
-        if (magic != kFrameMagic) {
+        if (magic != kFrameMagic && magic != kFrameMagicV2) {
             write_json_frame("{\"ok\":false,\"error\":\"protocol frame magic mismatch\"}");
             whisper_free(ctx);
             return 5;
@@ -301,13 +303,20 @@ int main(int argc, char ** argv) {
         uint32_t n_samples = 0;
         uint32_t lang_len = 0;
         int32_t req_threads = 0;
+        uint32_t prompt_len = 0;
         if (!read_exact(&n_samples, sizeof(n_samples)) ||
             !read_exact(&lang_len, sizeof(lang_len)) ||
             !read_exact(&req_threads, sizeof(req_threads))) {
             whisper_free(ctx);
             return 1;
         }
-        if (n_samples > kMaxSamples || lang_len > 64) {
+        if (magic == kFrameMagicV2) {
+            if (!read_exact(&prompt_len, sizeof(prompt_len))) {
+                whisper_free(ctx);
+                return 1;
+            }
+        }
+        if (n_samples > kMaxSamples || lang_len > 64 || prompt_len > kMaxPromptBytes) {
             write_json_frame("{\"ok\":false,\"error\":\"frame bounds exceeded\"}");
             whisper_free(ctx);
             return 6;
@@ -317,6 +326,15 @@ int main(int argc, char ** argv) {
         if (lang_len > 0) {
             lang.resize(lang_len);
             if (!read_exact(&lang[0], lang_len)) {
+                whisper_free(ctx);
+                return 1;
+            }
+        }
+
+        std::string prompt;
+        if (prompt_len > 0) {
+            prompt.resize(prompt_len);
+            if (!read_exact(&prompt[0], prompt_len)) {
                 whisper_free(ctx);
                 return 1;
             }
@@ -358,6 +376,9 @@ int main(int argc, char ** argv) {
             wparams.detect_language = false;
         } else {
             wparams.language = "auto";
+        }
+        if (!prompt.empty()) {
+            wparams.initial_prompt = prompt.c_str();
         }
 
         auto t0 = std::chrono::steady_clock::now();

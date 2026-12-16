@@ -49,6 +49,17 @@ var (
 	ErrNotRunning     = errors.New("session not running")
 )
 
+type sttRecentChatter struct {
+	name   string
+	seenAt time.Time
+}
+
+const (
+	sttRecentChatterTTL   = 15 * time.Minute
+	sttRecentChatterLimit = 32
+	sttRollingSpeechTTL   = 15 * time.Second
+)
+
 // Session coordinates application state, configuration, secrets, and subsystems.
 type Session struct {
 	mu       sync.RWMutex
@@ -187,6 +198,10 @@ type Session struct {
 	onMicMuteState         []func()
 	recentVoiceTranscripts []bot.VoiceTranscriptEvent
 	onVoiceTranscripts     []func(bot.VoiceTranscriptEvent)
+	sttRecentSpeechText    string
+	sttRecentSpeechAt      time.Time
+	sttChattersMu          sync.Mutex
+	sttRecentChatters      []sttRecentChatter
 
 	notifyMu      sync.RWMutex
 	notifyHandler func(title, body string)
@@ -3665,6 +3680,15 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		avCancel()
 	}
 	ignoredOrBot := s.shouldIgnoreForBotsOrViewers(event, cfg)
+	if !ignoredOrBot && (event.Kind == chat.EventKindMessage || event.IsPaidOrEvent()) {
+		chatterName := strings.TrimSpace(event.DisplayName)
+		if chatterName == "" {
+			chatterName = strings.TrimSpace(event.UserName)
+		}
+		if chatterName != "" {
+			s.recordRecentSTTChatter(chatterName)
+		}
+	}
 	rawText, rawEmotes := formatEventLogRawTextAndEmotes(event)
 	consumedByBot := false
 	s.touchBotStreamActivityThrottled()

@@ -834,6 +834,39 @@ func (v *SettingsView) syncVoiceSubtitlesControlsFromConfig() {
 		v.vdWakeWordEntry.SetText(cfg.VoiceDetection.WakeWord)
 		v.initializing = prevInit
 	}
+	if v.vsVocabTermsEntry != nil {
+		wantTerms := strings.Join(vs.VocabularyTerms, ", ")
+		if v.vsVocabTermsEntry.Text != wantTerms {
+			prevInit := v.initializing
+			v.initializing = true
+			v.vsVocabTermsEntry.SetText(wantTerms)
+			v.initializing = prevInit
+		}
+	}
+	if v.vsAutoSeedChattersCheck != nil {
+		prevInit := v.initializing
+		v.initializing = true
+		v.vsAutoSeedChattersCheck.SetChecked(vs.EffectiveAutoSeedChatters())
+		v.initializing = prevInit
+	}
+	if v.vsAutoSeedVoiceCmdsCheck != nil {
+		prevInit := v.initializing
+		v.initializing = true
+		v.vsAutoSeedVoiceCmdsCheck.SetChecked(vs.EffectiveAutoSeedVoiceCommands())
+		v.initializing = prevInit
+	}
+	if v.vsRollingContextCheck != nil {
+		prevInit := v.initializing
+		v.initializing = true
+		v.vsRollingContextCheck.SetChecked(vs.RollingPromptContext)
+		v.initializing = prevInit
+	}
+	if v.vsRefreshAliasList != nil {
+		v.vsRefreshAliasList()
+	}
+	if v.vsRefreshPromptPreview != nil {
+		v.vsRefreshPromptPreview()
+	}
 	if v.vdWakeWindowSelect != nil {
 		prevInit := v.initializing
 		v.initializing = true
@@ -1078,6 +1111,9 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 			v.setStatus("Voice command wake phrase cleared (listening directly).")
 		} else {
 			v.setStatus(fmt.Sprintf("Voice command wake phrase set to %q.", clean))
+		}
+		if v.vsRefreshPromptPreview != nil {
+			v.vsRefreshPromptPreview()
 		}
 	}
 	v.vdWakeWordEntry.OnSubmitted = applyWakeWord
@@ -1328,17 +1364,305 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	v.refreshVoiceSubtitleModelStatus()
 	v.refreshVoiceDetectionSummary()
 	v.SyncSTTStatus(false, false, "")
+	v.speechVocabCard = v.buildSpeechVocabularyCard()
 	return sttCard
+}
+
+func parseVocabTermsInput(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	})
+	var out []string
+	for _, p := range parts {
+		if trimmed := strings.Join(strings.Fields(strings.TrimSpace(p)), " "); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func (v *SettingsView) computePromptPreview() string {
+	if v.session != nil {
+		return v.session.PreviewSTTPrompt()
+	}
+	cfg := v.currentConfig()
+	if cfg == nil {
+		return ""
+	}
+	vs := cfg.VoiceSubtitles
+	config.NormalizeVoiceSubtitlesConfig(&vs)
+	var canon []string
+	for _, a := range vs.VocabularyAliases {
+		if c := strings.TrimSpace(a.Canonical); c != "" {
+			canon = append(canon, c)
+		}
+	}
+	var voice []string
+	if vs.EffectiveAutoSeedVoiceCommands() {
+		if wake := strings.TrimSpace(cfg.VoiceDetection.WakeWord); wake != "" {
+			voice = append(voice, wake)
+		}
+		for _, vc := range cfg.Bot.VoiceCommands {
+			if vc.Enabled && strings.TrimSpace(vc.Phrase) != "" {
+				voice = append(voice, strings.TrimSpace(vc.Phrase))
+			}
+		}
+	}
+	p, _ := stt.BuildPrompt(stt.PromptBuildInput{
+		CustomTerms:          vs.VocabularyTerms,
+		CanonicalAliases:     canon,
+		AutoSeedVoicePhrases: voice,
+	})
+	return p
+}
+
+func (v *SettingsView) buildSpeechVocabularyCard() *SectionCard {
+	cfg := v.currentConfig()
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	vs := cfg.VoiceSubtitles
+	config.NormalizeVoiceSubtitlesConfig(&vs)
+
+	makeRow := func(label string, ctrl fyne.CanvasObject) *fyne.Container {
+		return container.NewBorder(nil, nil, container.NewGridWrap(fyne.NewSize(185, 36), widget.NewLabel(label)), nil, ctrl)
+	}
+
+	v.vsPromptPreviewLabel = widget.NewLabel("")
+	v.vsPromptPreviewLabel.Wrapping = fyne.TextWrapWord
+	v.vsRefreshPromptPreview = func() {
+		if v.vsPromptPreviewLabel == nil {
+			return
+		}
+		prompt := v.computePromptPreview()
+		if prompt == "" {
+			v.vsPromptPreviewLabel.SetText(fmt.Sprintf("Active prompt (0/%d bytes): None — add vocabulary terms or enable auto-seeding above.", stt.MaxPromptBytes))
+		} else {
+			v.vsPromptPreviewLabel.SetText(fmt.Sprintf("Active prompt (%d/%d bytes): %s", len(prompt), stt.MaxPromptBytes, prompt))
+		}
+		v.vsPromptPreviewLabel.Refresh()
+	}
+
+	vocabDesc := widget.NewLabel("Hint Whisper toward channel names, usernames, acronyms, or game jargon (comma- or newline-separated). CamelCase terms (e.g. TownCrier, CrowdDJ) also automatically normalize spaced/hyphenated speech forms.")
+	vocabDesc.Wrapping = fyne.TextWrapWord
+
+	v.vsVocabTermsEntry = widget.NewMultiLineEntry()
+	v.vsVocabTermsEntry.Wrapping = fyne.TextWrapWord
+	v.vsVocabTermsEntry.SetMinRowsVisible(3)
+	v.vsVocabTermsEntry.SetPlaceHolder("e.g. MrPoundsign, TownCrier, CrowdDJ, Proxmox, Bambuddy")
+	v.vsVocabTermsEntry.SetText(strings.Join(vs.VocabularyTerms, ", "))
+
+	applyVocabTerms := func(raw string) {
+		terms := parseVocabTermsInput(raw)
+		var normalized string
+		var count int
+		v.updateConfig(func(c *config.Config) {
+			c.VoiceSubtitles.VocabularyTerms = terms
+			config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
+			normalized = strings.Join(c.VoiceSubtitles.VocabularyTerms, ", ")
+			count = len(c.VoiceSubtitles.VocabularyTerms)
+		})
+		if v.vsVocabTermsEntry != nil && v.vsVocabTermsEntry.Text != normalized {
+			prevInit := v.initializing
+			v.initializing = true
+			v.vsVocabTermsEntry.SetText(normalized)
+			v.initializing = prevInit
+		}
+		if v.vsRefreshPromptPreview != nil {
+			v.vsRefreshPromptPreview()
+		}
+		if count == 0 {
+			v.setStatus("Whisper custom vocabulary cleared.")
+		} else {
+			v.setStatus(fmt.Sprintf("Saved %d Whisper vocabulary term(s).", count))
+		}
+	}
+
+	vocabApplyBtn := widget.NewButton("Apply", func() {
+		applyVocabTerms(v.vsVocabTermsEntry.Text)
+	})
+	vocabApplyBtn.Importance = widget.HighImportance
+	vocabClearBtn := widget.NewButton("Clear", func() {
+		applyVocabTerms("")
+	})
+
+	v.vsAutoSeedChattersCheck = widget.NewCheck("Auto-include recent active chat usernames", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.VoiceSubtitles.SetAutoSeedChatters(checked)
+			config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
+		})
+		if v.vsRefreshPromptPreview != nil {
+			v.vsRefreshPromptPreview()
+		}
+		if checked {
+			v.setStatus("Enabled auto-seeding active chatters into Whisper prompt.")
+		} else {
+			v.setStatus("Disabled auto-seeding active chatters into Whisper prompt.")
+		}
+	})
+	v.vsAutoSeedVoiceCmdsCheck = widget.NewCheck("Auto-include wake phrases & bot voice commands", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.VoiceSubtitles.SetAutoSeedVoiceCommands(checked)
+			config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
+		})
+		if v.vsRefreshPromptPreview != nil {
+			v.vsRefreshPromptPreview()
+		}
+		if checked {
+			v.setStatus("Enabled auto-seeding wake phrases & voice commands into Whisper prompt.")
+		} else {
+			v.setStatus("Disabled auto-seeding wake phrases & voice commands into Whisper prompt.")
+		}
+	})
+	v.vsRollingContextCheck = widget.NewCheck("Carry rolling speech context across short pauses (opt-in)", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			c.VoiceSubtitles.RollingPromptContext = checked
+			config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
+		})
+		if v.vsRefreshPromptPreview != nil {
+			v.vsRefreshPromptPreview()
+		}
+		if checked {
+			v.setStatus("Enabled opt-in rolling speech context across short pauses.")
+		} else {
+			v.setStatus("Disabled rolling speech context (vocabulary prompt only).")
+		}
+	})
+
+	prevInit := v.initializing
+	v.initializing = true
+	v.vsAutoSeedChattersCheck.SetChecked(vs.EffectiveAutoSeedChatters())
+	v.vsAutoSeedVoiceCmdsCheck.SetChecked(vs.EffectiveAutoSeedVoiceCommands())
+	v.vsRollingContextCheck.SetChecked(vs.RollingPromptContext)
+	v.initializing = prevInit
+
+	aliasDesc := widget.NewLabel("Explicit rules for phonetic mishearings that CamelCase splitting doesn't cover (e.g. town cryer → TownCrier), applied before subtitles, translation, and voice commands run.")
+	aliasDesc.Wrapping = fyne.TextWrapWord
+
+	v.vsAliasSpokenEntry = NewScrollPassEntry()
+	v.vsAliasSpokenEntry.SetPlaceHolder("Heard as (e.g. town cryer)")
+	v.vsAliasCanonicalEntry = NewScrollPassEntry()
+	v.vsAliasCanonicalEntry.SetPlaceHolder("Correct to (e.g. TownCrier)")
+
+	v.vsAliasListBox = container.NewVBox()
+	v.vsRefreshAliasList = func() {
+		if v.vsAliasListBox == nil {
+			return
+		}
+		cur := v.currentConfig().VoiceSubtitles
+		config.NormalizeVoiceSubtitlesConfig(&cur)
+		v.vsAliasListBox.Objects = nil
+
+		for _, entry := range cur.VocabularyAliases {
+			spoken := entry.Spoken
+			canon := entry.Canonical
+			spokenLbl := widget.NewLabel(spoken)
+			arrowLbl := widget.NewLabelWithStyle("→", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+			canonLbl := widget.NewLabelWithStyle(canon, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+			rmBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+				v.updateConfig(func(c *config.Config) {
+					config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
+					c.VoiceSubtitles.VocabularyAliases = slices.DeleteFunc(c.VoiceSubtitles.VocabularyAliases, func(a config.STTVocabularyAlias) bool {
+						return strings.EqualFold(a.Spoken, spoken)
+					})
+				})
+				if v.vsRefreshAliasList != nil {
+					v.vsRefreshAliasList()
+				}
+				if v.vsRefreshPromptPreview != nil {
+					v.vsRefreshPromptPreview()
+				}
+				v.setStatus(fmt.Sprintf("Removed spelling correction %q.", spoken))
+			})
+			rmBtn.Importance = widget.LowImportance
+			row := NewBorderRowCard(container.NewHBox(spokenLbl, arrowLbl), rmBtn, canonLbl)
+			v.vsAliasListBox.Add(row)
+		}
+		v.vsAliasListBox.Refresh()
+	}
+
+	addAlias := func() {
+		spoken := strings.Join(strings.Fields(strings.TrimSpace(v.vsAliasSpokenEntry.Text)), " ")
+		canon := strings.Join(strings.Fields(strings.TrimSpace(v.vsAliasCanonicalEntry.Text)), " ")
+		if spoken == "" || canon == "" {
+			v.setStatus("Enter both a heard phrase and its canonical spelling correction.")
+			return
+		}
+		v.updateConfig(func(c *config.Config) {
+			config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
+			updated := false
+			for i := range c.VoiceSubtitles.VocabularyAliases {
+				if strings.EqualFold(c.VoiceSubtitles.VocabularyAliases[i].Spoken, spoken) {
+					c.VoiceSubtitles.VocabularyAliases[i].Canonical = canon
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				c.VoiceSubtitles.VocabularyAliases = append(c.VoiceSubtitles.VocabularyAliases, config.STTVocabularyAlias{
+					Spoken:    spoken,
+					Canonical: canon,
+				})
+			}
+			config.NormalizeVoiceSubtitlesConfig(&c.VoiceSubtitles)
+		})
+		v.vsAliasSpokenEntry.SetText("")
+		v.vsAliasCanonicalEntry.SetText("")
+		if v.vsRefreshAliasList != nil {
+			v.vsRefreshAliasList()
+		}
+		if v.vsRefreshPromptPreview != nil {
+			v.vsRefreshPromptPreview()
+		}
+		v.setStatus(fmt.Sprintf("Added spelling correction %q → %q.", spoken, canon))
+	}
+	v.vsAliasCanonicalEntry.OnSubmitted = func(string) { addAlias() }
+	addAliasBtn := widget.NewButtonWithIcon("Add", theme.ContentAddIcon(), addAlias)
+	addAliasBtn.Importance = widget.HighImportance
+
+	v.vsRefreshAliasList()
+	v.vsRefreshPromptPreview()
+
+	return NewSectionCard(
+		"Vocabulary & Spelling Accuracy",
+		"Bias local and remote Whisper toward your channel's proper nouns, jargon, and deterministic spelling corrections",
+		container.NewVBox(
+			NewSubsectionHeader("Whisper Vocabulary Bias (initial_prompt)"),
+			vocabDesc,
+			makeRow("Custom Terms:", container.NewBorder(nil, nil, nil, container.NewVBox(vocabApplyBtn, vocabClearBtn), v.vsVocabTermsEntry)),
+			v.vsAutoSeedChattersCheck,
+			v.vsAutoSeedVoiceCmdsCheck,
+			v.vsRollingContextCheck,
+			NewRowCard(container.NewThemeOverride(v.vsPromptPreviewLabel, sharedSubtleTextTheme)),
+			NewSubsectionHeader("Post-STT Spelling Corrections (Aliases)"),
+			aliasDesc,
+			container.NewBorder(nil, nil, nil, addAliasBtn, container.NewGridWithColumns(2, v.vsAliasSpokenEntry, v.vsAliasCanonicalEntry)),
+			v.vsAliasListBox,
+		),
+	)
 }
 
 func (v *SettingsView) buildSpeechRecognitionTab() fyne.CanvasObject {
 	if v.voiceDetectionCard == nil {
 		v.voiceDetectionCard = v.buildVoiceDetectionCard()
 	}
+	if v.speechVocabCard == nil {
+		v.speechVocabCard = v.buildSpeechVocabularyCard()
+	}
 	v.speechRecPanel = newPagedSectionPanel([]panelSection{
 		{Label: "Whisper Engine", Target: container.NewVBox(v.buildRemoteModeBanner("stt"), v.voiceDetectionCard)},
 		{Label: "Wake Phrase & Commands", Target: v.speechWakeCard},
 		{Label: "Languages & Last Heard", Target: v.speechLangCard},
+		{Label: "Vocabulary & Accuracy", Target: v.speechVocabCard},
 	})
 	v.syncVoiceSubtitlesPageVisibility()
 	return v.speechRecPanel.Root()
@@ -1863,7 +2187,7 @@ func (v *SettingsView) syncVoiceSubtitlesPageVisibility() {
 			v.vsDisplayPage.Hide()
 		}
 	}
-	for _, card := range []*SectionCard{v.voiceDetectionCard, v.speechWakeCard, v.speechLangCard} {
+	for _, card := range []*SectionCard{v.voiceDetectionCard, v.speechWakeCard, v.speechLangCard, v.speechVocabCard} {
 		if card == nil {
 			continue
 		}

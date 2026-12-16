@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
@@ -69,6 +72,13 @@ type STTBackend interface {
 	ApplyUpdates(ctx context.Context, families []string, onProgress ProgressCallback) error
 	Provider() string
 	Close() error
+}
+
+// PromptSTTBackend may optionally be implemented by an STTBackend that supports
+// stateless per-request initial_prompt hints without cross-client context bleed.
+type PromptSTTBackend interface {
+	STTBackend
+	TranscribeWithPrompt(ctx context.Context, family string, samples []float32, sampleRate int, spokenLangs []string, prompt string) (STTTranscribeResponse, error)
 }
 
 // TranslateBackend executes translation and LLM/model lifecycle operations for Server.
@@ -1018,15 +1028,77 @@ func (s *Server) handleSTTTranscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	prompt := decodeAndSanitizeSTTPrompt(r)
+
 	releaseHigh := s.gate.AcquireHigh()
 	defer releaseHigh()
 
-	res, err := s.stt.Transcribe(r.Context(), family, samples, sampleRate, spokenLangs)
+	var res STTTranscribeResponse
+	if prompt != "" {
+		if pb, ok := s.stt.(PromptSTTBackend); ok {
+			res, err = pb.TranscribeWithPrompt(r.Context(), family, samples, sampleRate, spokenLangs, prompt)
+		} else {
+			res, err = s.stt.Transcribe(r.Context(), family, samples, sampleRate, spokenLangs)
+		}
+	} else {
+		res, err = s.stt.Transcribe(r.Context(), family, samples, sampleRate, spokenLangs)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+const maxRemoteSTTPromptBytes = 400
+
+func decodeAndSanitizeSTTPrompt(r *http.Request) string {
+	var raw string
+	if b64 := strings.TrimSpace(r.Header.Get("X-TownCrier-STT-Prompt-B64")); b64 != "" {
+		if decoded, err := base64.StdEncoding.DecodeString(b64); err == nil {
+			raw = string(decoded)
+		}
+	}
+	if raw == "" {
+		raw = r.Header.Get("X-TownCrier-STT-Prompt")
+	}
+	if raw == "" {
+		return ""
+	}
+	var cleaned strings.Builder
+	cleaned.Grow(len(raw))
+	for _, r := range raw {
+		if r == utf8.RuneError {
+			continue
+		}
+		if unicode.IsControl(r) {
+			if r == '\n' || r == '\r' || r == '\t' {
+				cleaned.WriteByte(' ')
+			}
+			continue
+		}
+		cleaned.WriteRune(r)
+	}
+	collapsed := strings.Join(strings.Fields(cleaned.String()), " ")
+	if len(collapsed) <= maxRemoteSTTPromptBytes {
+		return collapsed
+	}
+	cut := 0
+	lastSpace := -1
+	for i, r := range collapsed {
+		end := i + utf8.RuneLen(r)
+		if end > maxRemoteSTTPromptBytes {
+			break
+		}
+		cut = end
+		if unicode.IsSpace(r) {
+			lastSpace = i
+		}
+	}
+	if lastSpace > 0 && lastSpace >= cut/2 {
+		return strings.TrimSpace(collapsed[:lastSpace])
+	}
+	return strings.TrimSpace(collapsed[:cut])
 }
 
 func (s *Server) handleTranslate(w http.ResponseWriter, r *http.Request) {

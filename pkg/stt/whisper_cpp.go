@@ -21,13 +21,15 @@ import (
 )
 
 const (
-	whisperHelperMagic uint32 = 0x54435753 // "TCWS"
-	maxHelperJSONBytes uint32 = 4 << 20
+	whisperHelperMagic   uint32 = 0x54435753 // "TCWS"
+	whisperHelperMagicV2 uint32 = 0x54435732 // "TCW2"
+	maxHelperJSONBytes   uint32 = 4 << 20
 )
 
 type helperFrameResponse struct {
 	OK       bool   `json:"ok"`
 	Ready    bool   `json:"ready,omitempty"`
+	PromptV2 bool   `json:"prompt_v2,omitempty"`
 	Provider string `json:"provider,omitempty"`
 	Text     string `json:"text,omitempty"`
 	Lang     string `json:"lang,omitempty"`
@@ -38,15 +40,16 @@ type helperFrameResponse struct {
 // WhisperCppEngine runs quantized GGML Whisper models on Vulkan GPUs/iGPUs (NVIDIA, AMD, Intel) or CPU
 // via the bundled towncrier-whisper helper process over binary stdio pipes.
 type WhisperCppEngine struct {
-	mu            sync.Mutex
-	procMu        sync.Mutex
-	family        string
-	baseSTTDir    string
-	helperPath    string
-	computeDevice string
-	numThreads    int
-	provider      string
-	providerAtom  atomic.Value
+	mu               sync.Mutex
+	procMu           sync.Mutex
+	family           string
+	baseSTTDir       string
+	helperPath       string
+	computeDevice    string
+	numThreads       int
+	provider         string
+	supportsPromptV2 bool
+	providerAtom     atomic.Value
 	idleTimeout   time.Duration
 	idleTimer     *time.Timer
 	cmd           *exec.Cmd
@@ -275,6 +278,7 @@ func (e *WhisperCppEngine) ensureProcessLocked(forceCPU bool) error {
 			prov = fmt.Sprintf("cpu (%d threads)", effThreads)
 		}
 		e.provider = prov
+		e.supportsPromptV2 = res.resp.PromptV2
 		e.providerAtom.Store(prov)
 		return nil
 
@@ -396,16 +400,31 @@ func resampleLinearMono(samples []float32, srcRate, dstRate int) []float32 {
 	return out
 }
 
-func writeTranscribeRequest(w io.Writer, samples []float32, lang string, threads int32) error {
+func writeTranscribeRequest(w io.Writer, samples []float32, lang, prompt string, threads int32, useV2 bool) error {
 	langBytes := []byte(lang)
-	hdr := make([]byte, 16+len(langBytes))
-	binary.LittleEndian.PutUint32(hdr[0:4], whisperHelperMagic)
-	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(samples)))
-	binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(langBytes)))
-	binary.LittleEndian.PutUint32(hdr[12:16], uint32(threads))
-	copy(hdr[16:], langBytes)
-	if _, err := w.Write(hdr); err != nil {
-		return err
+	if useV2 && prompt != "" {
+		promptBytes := []byte(prompt)
+		hdr := make([]byte, 20+len(langBytes)+len(promptBytes))
+		binary.LittleEndian.PutUint32(hdr[0:4], whisperHelperMagicV2)
+		binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(samples)))
+		binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(langBytes)))
+		binary.LittleEndian.PutUint32(hdr[12:16], uint32(threads))
+		binary.LittleEndian.PutUint32(hdr[16:20], uint32(len(promptBytes)))
+		copy(hdr[20:], langBytes)
+		copy(hdr[20+len(langBytes):], promptBytes)
+		if _, err := w.Write(hdr); err != nil {
+			return err
+		}
+	} else {
+		hdr := make([]byte, 16+len(langBytes))
+		binary.LittleEndian.PutUint32(hdr[0:4], whisperHelperMagic)
+		binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(samples)))
+		binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(langBytes)))
+		binary.LittleEndian.PutUint32(hdr[12:16], uint32(threads))
+		copy(hdr[16:], langBytes)
+		if _, err := w.Write(hdr); err != nil {
+			return err
+		}
 	}
 
 	pcmBytes := make([]byte, len(samples)*4)
@@ -418,6 +437,11 @@ func writeTranscribeRequest(w io.Writer, samples []float32, lang string, threads
 
 // Transcribe decodes mono float32 PCM audio into cleaned text and resolved ISO-639-1 spoken language.
 func (e *WhisperCppEngine) Transcribe(samples []float32, sampleRate int, spokenLangs []string) (Transcript, error) {
+	return e.TranscribeWithOptions(samples, sampleRate, spokenLangs, TranscribeOptions{})
+}
+
+// TranscribeWithOptions decodes mono float32 PCM audio with an optional stateless per-request initial_prompt.
+func (e *WhisperCppEngine) TranscribeWithOptions(samples []float32, sampleRate int, spokenLangs []string, opts TranscribeOptions) (Transcript, error) {
 	if len(samples) == 0 {
 		return Transcript{}, nil
 	}
@@ -435,6 +459,7 @@ func (e *WhisperCppEngine) Transcribe(samples []float32, sampleRate int, spokenL
 	if len(normSpoken) == 1 {
 		whisperLangHint = normSpoken[0]
 	}
+	prompt := SanitizePrompt(opts.Prompt)
 
 	start := time.Now()
 
@@ -451,13 +476,13 @@ func (e *WhisperCppEngine) Transcribe(samples []float32, sampleRate int, spokenL
 	usingGPU := strings.HasPrefix(strings.ToLower(e.provider), "vulkan:")
 	effThreads := int32(SmartSTTThreads(e.numThreads, runtime.NumCPU(), usingGPU))
 
-	resp, err := e.sendAndRecvLocked(pcm16k, whisperLangHint, effThreads)
+	resp, err := e.sendAndRecvLocked(pcm16k, whisperLangHint, prompt, effThreads)
 	if err != nil && usingGPU && !e.closed.Load() {
 		log.Printf("[STT] Vulkan decode error (%v); restarting Whisper helper on CPU...", err)
 		e.stopProcessLocked()
 		if cpuErr := e.ensureProcessLocked(true); cpuErr == nil {
 			cpuThreads := int32(SmartSTTThreads(e.numThreads, runtime.NumCPU(), false))
-			resp, err = e.sendAndRecvLocked(pcm16k, whisperLangHint, cpuThreads)
+			resp, err = e.sendAndRecvLocked(pcm16k, whisperLangHint, prompt, cpuThreads)
 		}
 	}
 	activeProv := e.provider
@@ -473,7 +498,9 @@ func (e *WhisperCppEngine) Transcribe(samples []float32, sampleRate int, spokenL
 
 	latency := time.Since(start)
 	if resp.DecodeMs > 0 {
-		latency = time.Duration(resp.DecodeMs) * time.Millisecond
+		if decDur := time.Duration(resp.DecodeMs) * time.Millisecond; decDur > latency {
+			latency = decDur
+		}
 	}
 
 	rawText := strings.TrimSpace(resp.Text)
@@ -503,7 +530,7 @@ func (e *WhisperCppEngine) Transcribe(samples []float32, sampleRate int, spokenL
 	}, nil
 }
 
-func (e *WhisperCppEngine) sendAndRecvLocked(pcm16k []float32, lang string, threads int32) (helperFrameResponse, error) {
+func (e *WhisperCppEngine) sendAndRecvLocked(pcm16k []float32, lang, prompt string, threads int32) (helperFrameResponse, error) {
 	e.procMu.Lock()
 	stdin := e.stdin
 	stdout := e.stdout
@@ -511,7 +538,7 @@ func (e *WhisperCppEngine) sendAndRecvLocked(pcm16k []float32, lang string, thre
 	if stdin == nil || stdout == nil {
 		return helperFrameResponse{}, ErrEngineClosed
 	}
-	if err := writeTranscribeRequest(stdin, pcm16k, lang, threads); err != nil {
+	if err := writeTranscribeRequest(stdin, pcm16k, lang, prompt, threads, e.supportsPromptV2); err != nil {
 		e.stopProcessLocked()
 		return helperFrameResponse{}, err
 	}

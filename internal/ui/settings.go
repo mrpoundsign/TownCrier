@@ -530,9 +530,20 @@ type SettingsView struct {
 	vdWakeTestBtn           *widget.Button
 	vdResponseVoiceLabel    *widget.Label
 	vdLastHeardLabel        *widget.Label
-	speechWakeCard          *SectionCard
-	speechLangCard          *SectionCard
-	vsSpokenAddSelect       *widget.Select
+	speechWakeCard           *SectionCard
+	speechLangCard           *SectionCard
+	speechVocabCard          *SectionCard
+	vsVocabTermsEntry        *widget.Entry
+	vsAutoSeedChattersCheck  *widget.Check
+	vsAutoSeedVoiceCmdsCheck *widget.Check
+	vsRollingContextCheck    *widget.Check
+	vsAliasSpokenEntry       *ScrollPassEntry
+	vsAliasCanonicalEntry    *ScrollPassEntry
+	vsAliasListBox           *fyne.Container
+	vsRefreshAliasList       func()
+	vsPromptPreviewLabel     *widget.Label
+	vsRefreshPromptPreview   func()
+	vsSpokenAddSelect        *widget.Select
 	vsAddSpokenBtn          *widget.Button
 	vsSpokenListBox         *fyne.Container
 	vsRefreshSpokenList     func()

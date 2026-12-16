@@ -3026,3 +3026,204 @@ func TestSTTLogCoalescerReviewHardening(t *testing.T) {
 		}
 	})
 }
+
+type mockPromptSTTEngine struct {
+	mu          sync.Mutex
+	seenPrompts []string
+	nextText    string
+	nextLang    string
+}
+
+func (m *mockPromptSTTEngine) Transcribe(samples []float32, sampleRate int, spokenLangs []string) (stt.Transcript, error) {
+	return m.TranscribeWithOptions(samples, sampleRate, spokenLangs, stt.TranscribeOptions{})
+}
+
+func (m *mockPromptSTTEngine) TranscribeWithOptions(samples []float32, _ int, _ []string, opts stt.TranscribeOptions) (stt.Transcript, error) {
+	m.mu.Lock()
+	m.seenPrompts = append(m.seenPrompts, opts.Prompt)
+	txt := m.nextText
+	lang := m.nextLang
+	m.mu.Unlock()
+	if len(samples) == 0 {
+		return stt.Transcript{}, nil
+	}
+	return stt.Transcript{
+		Text:         txt,
+		RawText:      txt,
+		DetectedLang: lang,
+		Latency:      40 * time.Millisecond,
+	}, nil
+}
+
+func (m *mockPromptSTTEngine) ModelFamily() string        { return stt.ModelWhisperTurbo }
+func (m *mockPromptSTTEngine) Provider() string           { return "cpu" }
+func (m *mockPromptSTTEngine) SetIdleTimeout(time.Duration) {}
+func (m *mockPromptSTTEngine) Close() error               { return nil }
+
+func TestSessionSTTPromptAssemblyAliasesEchoGuardAndSilenceReset(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.SetVoiceDetectionEnabled(true)
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.VoiceSubtitles.SpokenLanguages = []string{"en"}
+	cfg.VoiceSubtitles.TargetLanguages = []string{"en"}
+	cfg.VoiceSubtitles.VocabularyTerms = []string{"MrPoundsign", "CrowdDJ"}
+	cfg.VoiceSubtitles.VocabularyAliases = []config.STTVocabularyAlias{
+		{Spoken: "town cryer", Canonical: "TownCrier"},
+	}
+	cfg.VoiceSubtitles.SetAutoSeedChatters(true)
+	cfg.VoiceSubtitles.SetAutoSeedVoiceCommands(true)
+	cfg.VoiceSubtitles.RollingPromptContext = true
+	cfg.VoiceDetection.WakeWord = "octo"
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	curNow := time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	sess.sttMu.Lock()
+	sess.sttNowFunc = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+	sess.sttMu.Unlock()
+
+	eng := &mockPromptSTTEngine{
+		nextText: "Shoutout to town cryer and CrowdDJ!",
+		nextLang: "en",
+	}
+	sess.sttMu.Lock()
+	sess.sttEngine = eng
+	sess.sttMu.Unlock()
+
+	sess.recordRecentSTTChatter("@activeViewer")
+
+	var gotTranscripts []bot.VoiceTranscriptEvent
+	var trMu sync.Mutex
+	sess.AddOnVoiceTranscript(func(ev bot.VoiceTranscriptEvent) {
+		trMu.Lock()
+		gotTranscripts = append(gotTranscripts, ev)
+		trMu.Unlock()
+	})
+
+	// 1. First utterance sends glossary (terms + alias canonical + wake phrase + active chatter) and applies alias replacement.
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "utt-1")
+
+	eng.mu.Lock()
+	p1 := eng.seenPrompts[0]
+	eng.mu.Unlock()
+	for _, want := range []string{"MrPoundsign", "CrowdDJ", "TownCrier", "octo", "activeViewer"} {
+		if !strings.Contains(p1, want) {
+			t.Fatalf("expected prompt %q to include %q", p1, want)
+		}
+	}
+	trMu.Lock()
+	if len(gotTranscripts) != 1 || gotTranscripts[0].RawText != "Shoutout to TownCrier and CrowdDJ!" {
+		t.Fatalf("expected alias-corrected transcript, got %+v", gotTranscripts)
+	}
+	trMu.Unlock()
+
+	// 2. Second utterance within 15s carries opt-in rolling speech tail.
+	nowMu.Lock()
+	curNow = curNow.Add(5 * time.Second)
+	eng.mu.Lock()
+	eng.nextText = "MrPoundsign, CrowdDJ, TownCrier."
+	eng.mu.Unlock()
+	nowMu.Unlock()
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "utt-2")
+
+	eng.mu.Lock()
+	p2 := eng.seenPrompts[1]
+	eng.mu.Unlock()
+	if !strings.Contains(p2, "Shoutout to TownCrier and CrowdDJ!") {
+		t.Fatalf("expected second prompt to include rolling tail from utterance 1, got %q", p2)
+	}
+	// Verbatim prompt regurgitation must be rejected (no transcript appended) and must clear rolling tail.
+	trMu.Lock()
+	if len(gotTranscripts) != 1 {
+		t.Fatalf("expected prompt echo utterance to be rejected, got %d transcripts", len(gotTranscripts))
+	}
+	trMu.Unlock()
+
+	// 3. Normal utterance populates rolling speech tail again, then >15s silence clears it.
+	eng.mu.Lock()
+	eng.nextText = "Testing one two three"
+	eng.mu.Unlock()
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "utt-3")
+
+	nowMu.Lock()
+	curNow = curNow.Add(20 * time.Second)
+	nowMu.Unlock()
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "utt-4")
+
+	eng.mu.Lock()
+	p4 := eng.seenPrompts[3]
+	eng.mu.Unlock()
+	if strings.Contains(p4, "Testing one two three") {
+		t.Fatalf("expected rolling speech tail cleared after >15s silence, got %q", p4)
+	}
+
+	// 4. Setting RollingPromptContext resets tail when mic mutes.
+	eng.mu.Lock()
+	eng.nextText = "Still active speech"
+	eng.mu.Unlock()
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "utt-5")
+	sess.SetMicMuted(true)
+	sess.SetMicMuted(false)
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "utt-6")
+	eng.mu.Lock()
+	p6 := eng.seenPrompts[5]
+	eng.mu.Unlock()
+	if strings.Contains(p6, "Still active speech") {
+		t.Fatalf("expected rolling speech tail cleared on mic mute, got %q", p6)
+	}
+}
+
+func TestSessionCamelCaseVocabularyAutoNormalizationAndChatterIsolation(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.SetVoiceDetectionEnabled(true)
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.VoiceSubtitles.SpokenLanguages = []string{"en"}
+	cfg.VoiceSubtitles.TargetLanguages = []string{"en"}
+	cfg.VoiceSubtitles.VocabularyTerms = []string{"TownCrier", "MrPoundsign", "Go"}
+	cfg.VoiceSubtitles.SetAutoSeedChatters(true)
+
+	sess := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	eng := &mockPromptSTTEngine{
+		nextText: "Welcome to town crier with Mr. Poundsign, thank you and go!",
+		nextLang: "en",
+	}
+	sess.sttMu.Lock()
+	sess.sttEngine = eng
+	sess.sttMu.Unlock()
+
+	sess.recordRecentSTTChatter("@ThankYou")
+
+	var gotTranscripts []bot.VoiceTranscriptEvent
+	var trMu sync.Mutex
+	sess.AddOnVoiceTranscript(func(ev bot.VoiceTranscriptEvent) {
+		trMu.Lock()
+		gotTranscripts = append(gotTranscripts, ev)
+		trMu.Unlock()
+	})
+
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "camel-1")
+	trMu.Lock()
+	if len(gotTranscripts) != 1 || gotTranscripts[0].RawText != "Welcome to TownCrier with MrPoundsign, thank you and go!" {
+		t.Fatalf("unexpected CamelCase auto-normalized transcript: %+v", gotTranscripts)
+	}
+	trMu.Unlock()
+
+	// Spaced multi-term regurgitation that normalizes to multiple glossary terms must be rejected by IsPromptEcho.
+	eng.mu.Lock()
+	eng.nextText = "Mr. Poundsign, Town Crier."
+	eng.mu.Unlock()
+	sess.processUtteranceSamplesWithID([]float32{0.1, -0.1, 0.2}, "camel-2")
+	trMu.Lock()
+	if len(gotTranscripts) != 1 {
+		t.Fatalf("expected aliased multi-term prompt regurgitation suppressed, got %+v", gotTranscripts)
+	}
+	trMu.Unlock()
+}

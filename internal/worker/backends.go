@@ -606,8 +606,15 @@ func (b *STTBackend) ApplyUpdates(ctx context.Context, families []string, onProg
 
 // Transcribe runs speech recognition over normalized PCM samples.
 func (b *STTBackend) Transcribe(ctx context.Context, family string, samples []float32, sampleRate int, spokenLangs []string) (remote.STTTranscribeResponse, error) {
+	return b.TranscribeWithPrompt(ctx, family, samples, sampleRate, spokenLangs, "")
+}
+
+// TranscribeWithPrompt runs speech recognition over normalized PCM samples with an optional
+// stateless per-request initial_prompt hint.
+func (b *STTBackend) TranscribeWithPrompt(ctx context.Context, family string, samples []float32, sampleRate int, spokenLangs []string, prompt string) (remote.STTTranscribeResponse, error) {
+	prompt = stt.SanitizePrompt(prompt)
 	if b.whisperURL != "" {
-		return b.transcribeViaSidecar(ctx, samples, sampleRate, spokenLangs)
+		return b.transcribeViaSidecar(ctx, samples, sampleRate, spokenLangs, prompt)
 	}
 	norm := stt.NormalizeModelFamily(family)
 	b.mu.Lock()
@@ -624,7 +631,7 @@ func (b *STTBackend) Transcribe(ctx context.Context, family string, samples []fl
 	if eng == nil {
 		return remote.STTTranscribeResponse{}, stt.ErrModelNotFound
 	}
-	tr, err := eng.Transcribe(samples, sampleRate, spokenLangs)
+	tr, err := stt.TranscribeWithOptions(eng, samples, sampleRate, spokenLangs, stt.TranscribeOptions{Prompt: prompt})
 	if err != nil {
 		return remote.STTTranscribeResponse{}, err
 	}
@@ -638,7 +645,7 @@ func (b *STTBackend) Transcribe(ctx context.Context, family string, samples []fl
 	}, nil
 }
 
-func (b *STTBackend) transcribeViaSidecar(ctx context.Context, samples []float32, sampleRate int, spokenLangs []string) (remote.STTTranscribeResponse, error) {
+func (b *STTBackend) transcribeViaSidecar(ctx context.Context, samples []float32, sampleRate int, spokenLangs []string, prompt string) (remote.STTTranscribeResponse, error) {
 	start := time.Now()
 	wavBytes := encodeWAV16(samples, sampleRate)
 	var body bytes.Buffer
@@ -653,6 +660,9 @@ func (b *STTBackend) transcribeViaSidecar(ctx context.Context, samples []float32
 	_ = mw.WriteField("response_format", "verbose_json")
 	if len(spokenLangs) == 1 {
 		_ = mw.WriteField("language", spokenLangs[0])
+	}
+	if prompt != "" {
+		_ = mw.WriteField("prompt", prompt)
 	}
 	_ = mw.Close()
 
@@ -670,7 +680,7 @@ func (b *STTBackend) transcribeViaSidecar(ctx context.Context, samples []float32
 	if err != nil {
 		return remote.STTTranscribeResponse{}, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer remote.DrainAndCloseBody(resp.Body)
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return remote.STTTranscribeResponse{}, err
@@ -844,7 +854,7 @@ func (b *TranslateBackend) fetchTags(ctx context.Context, baseURL string) ([]str
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer remote.DrainAndCloseBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("ollama /api/tags HTTP %d", resp.StatusCode)
 	}
@@ -1021,7 +1031,7 @@ func (b *TranslateBackend) hasModelOn(ctx context.Context, baseURL, model string
 	if err != nil {
 		return false
 	}
-	_ = resp.Body.Close()
+	remote.DrainAndCloseBody(resp.Body)
 	return resp.StatusCode == http.StatusOK
 }
 
@@ -1171,7 +1181,7 @@ func (b *TranslateBackend) warmModelOn(ctx context.Context, baseURL, model strin
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer remote.DrainAndCloseBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("ollama warm HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -1591,7 +1601,7 @@ func (b *TranslateBackend) chatOllamaOnce(
 	if err != nil {
 		return remote.LLMChatResponse{}, fmt.Errorf("ollama chat failed: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer remote.DrainAndCloseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -1744,7 +1754,7 @@ func checkSingleOllama(ctx context.Context, baseURL string) OllamaInstanceStatus
 		inst.Error = err.Error()
 		return inst
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer remote.DrainAndCloseBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		inst.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		return inst

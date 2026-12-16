@@ -344,6 +344,17 @@ func EncodePCM16LE(samples []float32) []byte {
 	return out
 }
 
+// DrainAndCloseBody discards up to 64 KiB of unread response body bytes before closing
+// so Go's net/http transport can reliably reuse Keep-Alive TCP connections (e.g. after
+// json.NewDecoder leaves a trailing newline).
+func DrainAndCloseBody(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
+	_ = body.Close()
+}
+
 // DecodePCM16LE converts little-endian signed 16-bit PCM bytes back into normalized float32 samples.
 func DecodePCM16LE(data []byte) ([]float32, error) {
 	if len(data)%2 != 0 {

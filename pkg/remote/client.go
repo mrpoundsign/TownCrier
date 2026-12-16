@@ -75,10 +75,11 @@ func NewClient(endpoint, authToken string) (*Client, error) {
 			Timeout:   3 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		MaxIdleConns:          12,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       60 * time.Second,
 		DisableCompression:    true,
-		ForceAttemptHTTP2:     false,
+		ForceAttemptHTTP2:     true,
 		ResponseHeaderTimeout: 0,
 	}
 
@@ -242,7 +243,7 @@ func (c *Client) doInfoRequest(req *http.Request) error {
 		c.MarkOffline(err)
 		return errors.Join(ErrServerOffline, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer DrainAndCloseBody(resp.Body)
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		c.mu.Lock()
@@ -366,7 +367,7 @@ func (c *Client) postJSONForInfo(ctx context.Context, path string, payload any) 
 		c.MarkOffline(doErr)
 		return InfoResponse{}, errors.Join(ErrServerOffline, doErr)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer DrainAndCloseBody(resp.Body)
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		return InfoResponse{}, ErrUnauthorized
@@ -502,7 +503,7 @@ func (c *Client) DoStreamRequest(
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		_ = resp.Body.Close()
+		DrainAndCloseBody(resp.Body)
 		return nil, ErrUnauthorized
 	}
 
@@ -547,7 +548,7 @@ func (c *Client) LLMChat(ctx context.Context, reqPayload LLMChatRequest) (LLMCha
 		c.MarkOffline(doErr)
 		return LLMChatResponse{}, errors.Join(ErrServerOffline, doErr)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer DrainAndCloseBody(resp.Body)
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		return LLMChatResponse{}, ErrUnauthorized
@@ -612,7 +613,7 @@ func (c *Client) Close() error {
 	if req, err := http.NewRequestWithContext(discCtx, http.MethodPost, c.endpoint+"/v1/client/disconnect", nil); err == nil {
 		c.ApplyHeaders(req)
 		if resp, doErr := c.httpCli.Do(req); doErr == nil {
-			_ = resp.Body.Close()
+			DrainAndCloseBody(resp.Body)
 		}
 	}
 
@@ -641,7 +642,7 @@ func TestConnection(ctx context.Context, endpoint, authToken string) (*InfoRespo
 	if err != nil {
 		return nil, rtt, errors.Join(ErrServerOffline, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer DrainAndCloseBody(resp.Body)
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, rtt, ErrUnauthorized
