@@ -656,6 +656,7 @@ func TestConnection(ctx context.Context, endpoint, authToken string) (*InfoRespo
 func cloneInfoResponse(in InfoResponse) InfoResponse {
 	out := in
 	out.LoadedFamilies = slices.Clone(in.LoadedFamilies)
+	out.AllowedTTSModels = slices.Clone(in.AllowedTTSModels)
 	out.Voices = slices.Clone(in.Voices)
 	if in.GPU != nil {
 		g := *in.GPU

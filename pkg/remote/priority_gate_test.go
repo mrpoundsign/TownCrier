@@ -384,3 +384,68 @@ func TestServerLLMChatIgnoresClientModelAndNumCtxOverrides(t *testing.T) {
 		t.Fatalf("expected client NumCtx override cleared to 0, got %d", backend.lastNumCtx)
 	}
 }
+
+func TestServerDedicatedLLMBypassesPriorityGate(t *testing.T) {
+	trEntered := make(chan struct{})
+	trRelease := make(chan struct{})
+	backend := &stubLLMTranslateBackend{
+		trEntered: trEntered,
+		trRelease: trRelease,
+	}
+	llmBackend := &stubLLMTranslateBackend{}
+	srv := NewServer(ServerConfig{
+		TranslateModel: "gemma4:12b",
+		Translate:      backend,
+		LLM:            llmBackend,
+		DedicatedLLM:   true,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	cli, err := NewClient(ts.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	trDone := make(chan error, 1)
+	go func() {
+		resp, tErr := cli.DoStreamRequest(
+			context.Background(),
+			http.MethodPost,
+			"/v1/translate",
+			bytes.NewBufferString(`{"text":"hola","target_lang":"en"}`),
+			"application/json",
+			nil,
+		)
+		if resp != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if tErr == nil && resp.StatusCode != http.StatusOK {
+				tErr = errors.New(resp.Status)
+			}
+		}
+		trDone <- tErr
+	}()
+
+	select {
+	case <-trEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Translate to enter backend")
+	}
+
+	res, err := cli.LLMChat(context.Background(), LLMChatRequest{
+		Messages: []LLMChatMessage{{Role: "user", Content: "summarize"}},
+	})
+	if err != nil {
+		t.Fatalf("expected DedicatedLLM Chat to run without blocking on Translate, got %v", err)
+	}
+	if res.Content != "summary ok" {
+		t.Fatalf("unexpected response: %+v", res)
+	}
+
+	close(trRelease)
+	if err := <-trDone; err != nil {
+		t.Fatalf("Translate failed: %v", err)
+	}
+}

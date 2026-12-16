@@ -285,3 +285,38 @@ func TestWorkerAppWarmOllamaDoesNotStickLabel(t *testing.T) {
 		t.Fatalf("expected Connected label after warm check, got %q", wa.ollamaStatusLbl.Text)
 	}
 }
+
+func TestWorkerAppMultiOllamaSaveAndStatus(t *testing.T) {
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"gemma4:12b"}]}`))
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"qwen3:8b"}]}`))
+	}))
+	defer srv2.Close()
+
+	wa, cfgPath := newTestWorkerApp(t, srv1.URL)
+	wa.ollamaURLEntry.SetText(srv1.URL + ", " + srv2.URL)
+	wa.llmOllamaURLEntry.SetText(srv2.URL)
+
+	test.Tap(wa.saveBtn)
+	wa.bgWG.Wait()
+
+	loaded, err := worker.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(loaded.OllamaURLs) != 2 || loaded.OllamaURL != srv1.URL {
+		t.Fatalf("unexpected saved OllamaURLs=%v OllamaURL=%q", loaded.OllamaURLs, loaded.OllamaURL)
+	}
+	if len(loaded.LLMOllamaURLs) != 1 || loaded.LLMOllamaURLs[0] != srv2.URL {
+		t.Fatalf("unexpected saved LLMOllamaURLs=%v", loaded.LLMOllamaURLs)
+	}
+	if !strings.Contains(wa.ollamaStatusLbl.Text, "Connected (2/2 instances, 2 model(s))") {
+		t.Fatalf("unexpected multi-instance status label: %q", wa.ollamaStatusLbl.Text)
+	}
+}

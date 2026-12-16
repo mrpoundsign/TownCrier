@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -50,13 +51,30 @@ type TTSBackend struct {
 	logf          LogFunc
 	eng           *tts.MultiEngine
 	loadedSet     map[string]bool
+	allowedSet    map[string]bool
 	blends        []config.CustomVoiceBlend
 }
 
 // NewTTSBackend initializes a local multi-family TTS backend for the worker.
-func NewTTSBackend(modelDir string, threads int, useGPU bool, maxClause, idleUnloadMin int, logf LogFunc) *TTSBackend {
+func NewTTSBackend(modelDir string, threads int, useGPU bool, maxClause, idleUnloadMin int, logf LogFunc, allowedFamilies ...string) *TTSBackend {
 	if logf == nil {
 		logf = defaultLogf
+	}
+	var allowedSet map[string]bool
+	if len(allowedFamilies) > 0 {
+		allowedSet = make(map[string]bool, len(allowedFamilies))
+		for _, fam := range allowedFamilies {
+			norm := strings.ToLower(strings.TrimSpace(fam))
+			if norm == tts.ModelKokoroIntl {
+				norm = tts.ModelKokoro
+			}
+			if norm != "" {
+				allowedSet[norm] = true
+			}
+		}
+		if len(allowedSet) == 0 {
+			allowedSet = nil
+		}
 	}
 	b := &TTSBackend{
 		modelDir:      modelDir,
@@ -66,6 +84,7 @@ func NewTTSBackend(modelDir string, threads int, useGPU bool, maxClause, idleUnl
 		idleUnloadMin: idleUnloadMin,
 		logf:          logf,
 		loadedSet:     make(map[string]bool),
+		allowedSet:    allowedSet,
 	}
 	b.reloadInstalledLocked()
 	return b
@@ -80,6 +99,9 @@ func (b *TTSBackend) installedFamiliesLocked() []string {
 	useGPU := b.effectiveUseGPU()
 	for _, spec := range tts.AllModelFamilies {
 		if spec.ID == tts.ModelKokoroIntl {
+			continue
+		}
+		if len(b.allowedSet) > 0 && !b.allowedSet[spec.ID] {
 			continue
 		}
 		if tts.IsModelFamilyInstalled(b.modelDir, spec.ID, useGPU) {
@@ -185,6 +207,9 @@ func (b *TTSBackend) InspectModels() []remote.ModelState {
 	var out []remote.ModelState
 	for _, spec := range tts.AllModelFamilies {
 		if spec.ID == tts.ModelKokoroIntl {
+			continue
+		}
+		if len(b.allowedSet) > 0 && !b.allowedSet[spec.ID] {
 			continue
 		}
 		st := statuses[spec.ID]
@@ -721,10 +746,37 @@ func encodeWAV16(samples []float32, sampleRate int) []byte {
 
 // --- Translate Backend (Ollama) ---
 
-// TranslateBackend implements remote.TranslateBackend backed by an Ollama endpoint.
+type ollamaInstance struct {
+	idx           int
+	url           string
+	inFlight      atomic.Int32
+	models        map[string]struct{}
+	reachable     bool
+	cooldownUntil time.Time
+}
+
+func (inst *ollamaInstance) hasModelNameLocked(model string) bool {
+	target := strings.ToLower(strings.TrimSpace(model))
+	if target == "" {
+		return false
+	}
+	if _, ok := inst.models[target]; ok {
+		return true
+	}
+	if !strings.Contains(target, ":") {
+		if _, ok := inst.models[target+":latest"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// TranslateBackend implements remote.TranslateBackend and remote.LLMBackend
+// backed by one or more Ollama endpoints with model-affinity routing,
+// least-in-flight selection, and automatic failover.
 type TranslateBackend struct {
 	mu               sync.Mutex
-	ollamaURL        string
+	instances        []*ollamaInstance
 	defaultModel     string
 	promptCfg        *translate.OllamaPromptConfig
 	logf             LogFunc
@@ -732,45 +784,69 @@ type TranslateBackend struct {
 	httpCli          *http.Client
 	models           map[string]remote.ModelState
 	waitPollInterval time.Duration
+	failureCooldown  time.Duration
+	nowFunc          func() time.Time
 }
 
-// NewTranslateBackend constructs a translation backend targeting ollamaURL.
+// NewTranslateBackend constructs a translation backend targeting a single ollamaURL.
 func NewTranslateBackend(ollamaURL string, logf LogFunc) *TranslateBackend {
+	return NewTranslateBackendPool(ParseOllamaURLList(ollamaURL), logf)
+}
+
+// NewTranslateBackendPool constructs a translation/LLM backend backed by one or more Ollama URLs.
+func NewTranslateBackendPool(ollamaURLs []string, logf LogFunc) *TranslateBackend {
 	if logf == nil {
 		logf = defaultLogf
 	}
-	target := strings.TrimRight(strings.TrimSpace(ollamaURL), "/")
-	if target == "" {
-		target = translate.DefaultOllamaURL
+	urls := ParseOllamaURLList(ollamaURLs...)
+	if len(urls) == 0 {
+		urls = []string{translate.DefaultOllamaURL}
+	}
+	instances := make([]*ollamaInstance, 0, len(urls))
+	for i, u := range urls {
+		instances = append(instances, &ollamaInstance{
+			idx:    i,
+			url:    u,
+			models: make(map[string]struct{}),
+		})
 	}
 	b := &TranslateBackend{
-		ollamaURL:        target,
+		instances:        instances,
 		defaultModel:     translate.DefaultOllamaModel,
 		logf:             logf,
 		svc:              translate.NewService(),
 		httpCli:          &http.Client{Timeout: 10 * time.Second},
 		models:           make(map[string]remote.ModelState),
 		waitPollInterval: time.Second,
+		failureCooldown:  15 * time.Second,
+		nowFunc:          time.Now,
 	}
 	b.svc.SetHTTPClient(&http.Client{Timeout: 15 * time.Second})
 	b.refreshTags()
 	return b
 }
 
-func (b *TranslateBackend) refreshTags() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func (b *TranslateBackend) now() time.Time {
+	if b.nowFunc != nil {
+		return b.nowFunc()
+	}
+	return time.Now()
+}
+
+func (b *TranslateBackend) fetchTags(ctx context.Context, baseURL string) ([]string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.ollamaURL+"/api/tags", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/api/tags", nil)
 	if err != nil {
-		return
+		return nil, err
 	}
 	resp, err := b.httpCli.Do(req)
 	if err != nil {
-		return
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return
+		return nil, fmt.Errorf("ollama /api/tags HTTP %d", resp.StatusCode)
 	}
 	var parsed struct {
 		Models []struct {
@@ -778,26 +854,165 @@ func (b *TranslateBackend) refreshTags() {
 		} `json:"models"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&parsed); err != nil {
-		return
+		return nil, err
 	}
+	out := make([]string, 0, len(parsed.Models))
+	for _, m := range parsed.Models {
+		if name := strings.TrimSpace(m.Name); name != "" {
+			out = append(out, name)
+		}
+	}
+	return out, nil
+}
+
+func (b *TranslateBackend) refreshTags() {
+	type tagResult struct {
+		names     []string
+		reachable bool
+	}
+	results := make([]tagResult, len(b.instances))
+	var wg sync.WaitGroup
+	for i, inst := range b.instances {
+		wg.Add(1)
+		go func(idx int, baseURL string) {
+			defer wg.Done()
+			names, err := b.fetchTags(context.Background(), baseURL)
+			if err == nil {
+				results[idx] = tagResult{names: names, reachable: true}
+			}
+		}(i, inst.url)
+	}
+	wg.Wait()
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, m := range parsed.Models {
-		b.models[m.Name] = remote.ModelState{
-			Kind:        remote.ModelKindTranslate,
-			ID:          m.Name,
-			DisplayName: m.Name,
-			Status:      remote.ModelStatusReady,
-			ProgressPct: 100,
-			Loaded:      true,
-			Provider:    "Ollama",
+	anyReachable := false
+	merged := make(map[string]remote.ModelState)
+	for i, inst := range b.instances {
+		res := results[i]
+		inst.reachable = res.reachable
+		if !res.reachable {
+			continue
 		}
+		anyReachable = true
+		instModels := make(map[string]struct{}, len(res.names))
+		for _, name := range res.names {
+			instModels[strings.ToLower(name)] = struct{}{}
+			if _, exists := merged[name]; !exists {
+				prev, hadPrev := b.models[name]
+				st := remote.ModelState{
+					Kind:        remote.ModelKindTranslate,
+					ID:          name,
+					DisplayName: name,
+					Status:      remote.ModelStatusReady,
+					ProgressPct: 100,
+					Loaded:      true,
+					Provider:    "Ollama",
+				}
+				if hadPrev && prev.InstalledAt != "" {
+					st.InstalledAt = prev.InstalledAt
+				}
+				merged[name] = st
+			}
+		}
+		inst.models = instModels
+	}
+	if anyReachable {
+		b.models = merged
 	}
 }
 
-func (b *TranslateBackend) hasModel(ctx context.Context, model string) bool {
+type scoredInstance struct {
+	inst     *ollamaInstance
+	hasModel bool
+	inFlight int32
+	cooldown time.Time
+}
+
+func (b *TranslateBackend) selectCandidates(model string) []*ollamaInstance {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.instances) <= 1 {
+		return slices.Clone(b.instances)
+	}
+	now := b.now()
+	var healthy []scoredInstance
+	var cooling []scoredInstance
+	for _, inst := range b.instances {
+		si := scoredInstance{
+			inst:     inst,
+			hasModel: inst.hasModelNameLocked(model),
+			inFlight: inst.inFlight.Load(),
+			cooldown: inst.cooldownUntil,
+		}
+		if !inst.cooldownUntil.IsZero() && now.Before(inst.cooldownUntil) {
+			cooling = append(cooling, si)
+		} else {
+			healthy = append(healthy, si)
+		}
+	}
+	slices.SortFunc(healthy, func(a, b scoredInstance) int {
+		if a.hasModel != b.hasModel {
+			if a.hasModel {
+				return -1
+			}
+			return 1
+		}
+		if a.inFlight != b.inFlight {
+			if a.inFlight < b.inFlight {
+				return -1
+			}
+			return 1
+		}
+		return a.inst.idx - b.inst.idx
+	})
+	slices.SortFunc(cooling, func(a, b scoredInstance) int {
+		if !a.cooldown.Equal(b.cooldown) {
+			if a.cooldown.Before(b.cooldown) {
+				return -1
+			}
+			return 1
+		}
+		if a.hasModel != b.hasModel {
+			if a.hasModel {
+				return -1
+			}
+			return 1
+		}
+		return a.inst.idx - b.inst.idx
+	})
+
+	out := make([]*ollamaInstance, 0, len(healthy)+len(cooling))
+	for _, s := range healthy {
+		out = append(out, s.inst)
+	}
+	for _, s := range cooling {
+		out = append(out, s.inst)
+	}
+	return out
+}
+
+func (b *TranslateBackend) markHealthy(inst *ollamaInstance) {
+	b.mu.Lock()
+	inst.reachable = true
+	inst.cooldownUntil = time.Time{}
+	b.mu.Unlock()
+}
+
+func (b *TranslateBackend) markFailed(inst *ollamaInstance) {
+	cooldown := b.failureCooldown
+	if cooldown <= 0 {
+		cooldown = 15 * time.Second
+	}
+	b.mu.Lock()
+	inst.reachable = false
+	inst.cooldownUntil = b.now().Add(cooldown)
+	b.mu.Unlock()
+}
+
+func (b *TranslateBackend) hasModelOn(ctx context.Context, baseURL, model string) bool {
 	payload, _ := json.Marshal(map[string]string{"model": model})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.ollamaURL+"/api/show", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/show", bytes.NewReader(payload))
 	if err != nil {
 		return false
 	}
@@ -810,9 +1025,9 @@ func (b *TranslateBackend) hasModel(ctx context.Context, model string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-func (b *TranslateBackend) pullModel(ctx context.Context, model string, onProgress remote.ProgressCallback) error {
+func (b *TranslateBackend) pullModelOn(ctx context.Context, baseURL, model string, onProgress remote.ProgressCallback) error {
 	payload, _ := json.Marshal(map[string]any{"model": model, "stream": true})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.ollamaURL+"/api/pull", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/pull", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -863,34 +1078,40 @@ func (b *TranslateBackend) waitForOllama(ctx context.Context, maxWait time.Durat
 		pollInterval = time.Second
 	}
 	for {
-		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, b.ollamaURL+"/api/tags", nil)
-		var ready bool
+		var ready atomic.Bool
+		var lastErrMu sync.Mutex
 		var lastErr error
-		if err != nil {
-			lastErr = err
-		} else {
-			resp, doErr := b.httpCli.Do(req)
-			if doErr != nil {
-				lastErr = doErr
-			} else {
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					ready = true
-				} else {
-					lastErr = fmt.Errorf("ollama /api/tags HTTP %d", resp.StatusCode)
+		var wg sync.WaitGroup
+		for _, inst := range b.instances {
+			wg.Add(1)
+			go func(target *ollamaInstance) {
+				defer wg.Done()
+				_, err := b.fetchTags(ctx, target.url)
+				if err == nil {
+					ready.Store(true)
+					b.markHealthy(target)
+					return
 				}
-			}
+				lastErrMu.Lock()
+				if lastErr == nil {
+					lastErr = err
+				}
+				lastErrMu.Unlock()
+			}(inst)
 		}
-		cancel()
-		if ready {
+		wg.Wait()
+		if ready.Load() {
 			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("ollama unavailable at %s after %s: %w", b.ollamaURL, maxWait, lastErr)
+			urls := make([]string, 0, len(b.instances))
+			for _, inst := range b.instances {
+				urls = append(urls, inst.url)
+			}
+			return fmt.Errorf("ollama unavailable at %s after %s: %w", strings.Join(urls, ", "), maxWait, lastErr)
 		}
 		select {
 		case <-ctx.Done():
@@ -932,17 +1153,15 @@ func (b *TranslateBackend) effectiveModel(model string) string {
 	return translate.DefaultOllamaModel
 }
 
-// WarmModel issues a zero-prompt generate call so Ollama preloads model weights into VRAM.
-func (b *TranslateBackend) WarmModel(ctx context.Context, model string) error {
-	m := b.effectiveModel(model)
+func (b *TranslateBackend) warmModelOn(ctx context.Context, baseURL, model string) error {
 	warmCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	payload, _ := json.Marshal(map[string]any{
-		"model":  m,
+		"model":  model,
 		"prompt": "",
 		"stream": false,
 	})
-	req, err := http.NewRequestWithContext(warmCtx, http.MethodPost, b.ollamaURL+"/api/generate", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(warmCtx, http.MethodPost, baseURL+"/api/generate", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -960,19 +1179,97 @@ func (b *TranslateBackend) WarmModel(ctx context.Context, model string) error {
 	return nil
 }
 
-// EnsureModel waits for Ollama readiness, pulls the model if absent, and warms VRAM.
+// WarmModel issues a zero-prompt generate call so reachable Ollama instances hosting model preload weights into VRAM.
+func (b *TranslateBackend) WarmModel(ctx context.Context, model string) error {
+	m := b.effectiveModel(model)
+	b.refreshTags()
+
+	b.mu.Lock()
+	var targets []*ollamaInstance
+	var fallback *ollamaInstance
+	for _, inst := range b.instances {
+		if inst.reachable && fallback == nil {
+			fallback = inst
+		}
+		if inst.hasModelNameLocked(m) && inst.reachable {
+			targets = append(targets, inst)
+		}
+	}
+	if len(targets) == 0 {
+		if fallback != nil {
+			targets = []*ollamaInstance{fallback}
+		} else if len(b.instances) > 0 {
+			targets = []*ollamaInstance{b.instances[0]}
+		}
+	}
+	b.mu.Unlock()
+
+	var lastErr error
+	warmed := 0
+	for _, inst := range targets {
+		if err := b.warmModelOn(ctx, inst.url, m); err != nil {
+			lastErr = err
+			continue
+		}
+		warmed++
+	}
+	if warmed == 0 && lastErr != nil {
+		return lastErr
+	}
+	return nil
+}
+
+// EnsureModel waits for Ollama readiness, pulls the model if absent on any reachable instance, and warms VRAM.
 func (b *TranslateBackend) EnsureModel(ctx context.Context, model string, onProgress remote.ProgressCallback) (remote.ModelState, error) {
 	m := b.effectiveModel(model)
 	if err := b.waitForOllama(ctx, 20*time.Second); err != nil {
 		return remote.ModelState{}, err
 	}
-	if !b.hasModel(ctx, m) {
-		if err := b.pullModel(ctx, m, onProgress); err != nil {
-			return remote.ModelState{}, err
+
+	b.refreshTags()
+
+	var withModel []*ollamaInstance
+	var reachable []*ollamaInstance
+	for _, inst := range b.instances {
+		b.mu.Lock()
+		isReachable := inst.reachable
+		b.mu.Unlock()
+		if !isReachable {
+			continue
+		}
+		reachable = append(reachable, inst)
+		if b.hasModelOn(ctx, inst.url, m) {
+			withModel = append(withModel, inst)
+			b.mu.Lock()
+			inst.models[strings.ToLower(m)] = struct{}{}
+			b.mu.Unlock()
 		}
 	}
-	if err := b.WarmModel(ctx, m); err != nil {
-		b.logf("[Worker-Translate] Warning: failed to warm Ollama model %q into VRAM: %v", m, err)
+
+	if len(withModel) == 0 {
+		var pullTarget *ollamaInstance
+		if len(reachable) > 0 {
+			pullTarget = reachable[0]
+		} else if len(b.instances) > 0 {
+			pullTarget = b.instances[0]
+		}
+		if pullTarget == nil {
+			return remote.ModelState{}, errors.New("no ollama instances configured")
+		}
+		if err := b.pullModelOn(ctx, pullTarget.url, m, onProgress); err != nil {
+			return remote.ModelState{}, err
+		}
+		b.mu.Lock()
+		pullTarget.reachable = true
+		pullTarget.models[strings.ToLower(m)] = struct{}{}
+		b.mu.Unlock()
+		withModel = append(withModel, pullTarget)
+	}
+
+	for _, inst := range withModel {
+		if err := b.warmModelOn(ctx, inst.url, m); err != nil {
+			b.logf("[Worker-Translate] Warning: failed to warm Ollama model %q on %s into VRAM: %v", m, inst.url, err)
+		}
 	}
 	if onProgress != nil {
 		onProgress(100, "Ready")
@@ -993,54 +1290,155 @@ func (b *TranslateBackend) EnsureModel(ctx context.Context, model string, onProg
 	return st, nil
 }
 
-// InspectModels refreshes Ollama tags and returns known translation models.
+// InspectModels refreshes Ollama tags and returns only the worker's configured translation model.
 func (b *TranslateBackend) InspectModels() []remote.ModelState {
 	b.refreshTags()
+	target := b.effectiveModel("")
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make([]remote.ModelState, 0, len(b.models))
-	for _, m := range b.models {
-		out = append(out, m)
+	for _, inst := range b.instances {
+		if inst.hasModelNameLocked(target) {
+			if st, ok := b.models[target]; ok {
+				return []remote.ModelState{st}
+			}
+			if !strings.Contains(target, ":") {
+				if st, ok := b.models[target+":latest"]; ok {
+					st.ID = target
+					st.DisplayName = target
+					return []remote.ModelState{st}
+				}
+			}
+			return []remote.ModelState{{
+				Kind:        remote.ModelKindTranslate,
+				ID:          target,
+				DisplayName: target,
+				Status:      remote.ModelStatusReady,
+				ProgressPct: 100,
+				Loaded:      true,
+				Provider:    "Ollama",
+			}}
+		}
 	}
-	return out
+	if st, ok := b.models[target]; ok {
+		return []remote.ModelState{st}
+	}
+	return nil
 }
 
-// CheckUpdates reports known Ollama models.
+// CheckUpdates reports update metadata for the worker's configured translation model only.
 func (b *TranslateBackend) CheckUpdates(_ context.Context) ([]remote.ModelUpdateInfo, error) {
+	target := b.effectiveModel("")
+	if target == "" {
+		return nil, nil
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make([]remote.ModelUpdateInfo, 0, len(b.models))
-	for _, m := range b.models {
-		out = append(out, remote.ModelUpdateInfo{
-			ID:              m.ID,
-			DisplayName:     m.DisplayName,
-			UpdateAvailable: false,
-		})
+	if m, ok := b.models[target]; ok {
+		disp := strings.TrimSpace(m.DisplayName)
+		if disp == "" {
+			disp = target
+		}
+		return []remote.ModelUpdateInfo{{
+			ID:              target,
+			DisplayName:     disp,
+			UpdateAvailable: m.UpdateAvailable,
+			Reason:          m.UpdateReason,
+		}}, nil
 	}
-	return out, nil
+	if !strings.Contains(target, ":") {
+		if m, ok := b.models[target+":latest"]; ok {
+			return []remote.ModelUpdateInfo{{
+				ID:              target,
+				DisplayName:     target,
+				UpdateAvailable: m.UpdateAvailable,
+				Reason:          m.UpdateReason,
+			}}, nil
+		}
+	}
+	return nil, nil
 }
 
-// ApplyUpdates pulls updates for the requested Ollama model tags.
+// ApplyUpdates pulls updates for the requested Ollama model tags across instances hosting them.
 func (b *TranslateBackend) ApplyUpdates(ctx context.Context, models []string, onProgress remote.ProgressCallback) error {
+	b.refreshTags()
 	var firstErr error
 	for _, m := range models {
-		if err := b.pullModel(ctx, m, onProgress); err != nil && firstErr == nil {
-			firstErr = err
+		b.mu.Lock()
+		var targets []*ollamaInstance
+		var fallback *ollamaInstance
+		for _, inst := range b.instances {
+			if inst.reachable && fallback == nil {
+				fallback = inst
+			}
+			if inst.hasModelNameLocked(m) {
+				targets = append(targets, inst)
+			}
+		}
+		if len(targets) == 0 {
+			if fallback != nil {
+				targets = []*ollamaInstance{fallback}
+			} else if len(b.instances) > 0 {
+				targets = []*ollamaInstance{b.instances[0]}
+			}
+		}
+		b.mu.Unlock()
+
+		for _, inst := range targets {
+			if err := b.pullModelOn(ctx, inst.url, m, onProgress); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	b.refreshTags()
 	return firstErr
 }
 
-// Translate translates text (to one or more target languages) via Ollama.
+// Translate translates text (to one or more target languages) via Ollama with model-aware routing and failover.
 func (b *TranslateBackend) Translate(ctx context.Context, req remote.TranslateRequest) (remote.TranslateResponse, error) {
 	model := b.effectiveModel(req.Model)
 	b.mu.Lock()
 	promptCfg := b.promptCfg.Clone()
 	b.mu.Unlock()
+
+	candidates := b.selectCandidates(model)
+	var lastErr error
+	for i, inst := range candidates {
+		if err := ctx.Err(); err != nil {
+			return remote.TranslateResponse{}, err
+		}
+		inst.inFlight.Add(1)
+		res, err := b.translateOn(ctx, inst.url, model, req, promptCfg)
+		inst.inFlight.Add(-1)
+		if err == nil {
+			b.markHealthy(inst)
+			return res, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return remote.TranslateResponse{}, err
+		}
+		b.markFailed(inst)
+		if i+1 < len(candidates) {
+			b.logf("[Worker-Translate] Ollama instance %s failed (%v); failing over to %s", inst.url, err, candidates[i+1].url)
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no ollama instances configured")
+	}
+	return remote.TranslateResponse{}, lastErr
+}
+
+func (b *TranslateBackend) translateOn(
+	ctx context.Context,
+	baseURL, model string,
+	req remote.TranslateRequest,
+	promptCfg *translate.OllamaPromptConfig,
+) (remote.TranslateResponse, error) {
 	opts := translate.Options{
 		Provider:       translate.ProviderOllama,
-		EndpointURL:    b.ollamaURL,
+		EndpointURL:    baseURL,
 		Model:          model,
 		SourceLang:     req.SourceLang,
 		TargetLang:     req.TargetLang,
@@ -1076,7 +1474,7 @@ func (b *TranslateBackend) Translate(ctx context.Context, req remote.TranslateRe
 	}, nil
 }
 
-// Chat executes a general-purpose chat completion against the worker's Ollama endpoint.
+// Chat executes a general-purpose chat completion against the worker's Ollama pool.
 // It always pins the server's configured model and omits keep_alive and num_ctx so Ollama honors
 // its configured OLLAMA_KEEP_ALIVE and OLLAMA_CONTEXT_LENGTH and shares the loaded runner.
 // When Think is true and Ollama exhausts context before emitting content, it retries once with Think=false.
@@ -1095,18 +1493,43 @@ func (b *TranslateBackend) Chat(ctx context.Context, req remote.LLMChatRequest) 
 		format = "json"
 	}
 
-	res, err := b.chatOllamaOnce(ctx, model, req.Messages, temp, req.Think, format)
-	if err != nil && req.Think && errors.Is(err, errWorkerEmptyThinkContent) {
-		b.logf("[WorkerLLM] model=%s exhausted context while thinking; retrying with think=false", model)
-		res, err = b.chatOllamaOnce(ctx, model, req.Messages, temp, false, format)
+	candidates := b.selectCandidates(model)
+	var lastErr error
+	for i, inst := range candidates {
+		if err := ctx.Err(); err != nil {
+			return remote.LLMChatResponse{}, err
+		}
+		inst.inFlight.Add(1)
+		res, err := b.chatOllamaOnce(ctx, inst.url, model, req.Messages, temp, req.Think, format)
+		if err != nil && req.Think && errors.Is(err, errWorkerEmptyThinkContent) {
+			b.logf("[WorkerLLM] model=%s exhausted context while thinking; retrying with think=false", model)
+			res, err = b.chatOllamaOnce(ctx, inst.url, model, req.Messages, temp, false, format)
+		}
+		inst.inFlight.Add(-1)
+		if err == nil {
+			b.markHealthy(inst)
+			return res, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return remote.LLMChatResponse{}, err
+		}
+		b.markFailed(inst)
+		if i+1 < len(candidates) {
+			b.logf("[WorkerLLM] Ollama instance %s failed (%v); failing over to %s", inst.url, err, candidates[i+1].url)
+		}
 	}
-	return res, err
+	if lastErr == nil {
+		lastErr = errors.New("no ollama instances configured")
+	}
+	return remote.LLMChatResponse{}, lastErr
 }
 
 var errWorkerEmptyThinkContent = errors.New("ollama exhausted context while thinking")
 
 func (b *TranslateBackend) chatOllamaOnce(
 	ctx context.Context,
+	baseURL string,
 	model string,
 	messages []remote.LLMChatMessage,
 	temp float64,
@@ -1156,7 +1579,7 @@ func (b *TranslateBackend) chatOllamaOnce(
 		defer cancel()
 	}
 
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, b.ollamaURL+"/api/chat", bytes.NewReader(payload))
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURL+"/api/chat", bytes.NewReader(payload))
 	if err != nil {
 		return remote.LLMChatResponse{}, err
 	}
@@ -1202,7 +1625,12 @@ func (b *TranslateBackend) chatOllamaOnce(
 }
 
 // Provider reports the translation backend provider label.
-func (b *TranslateBackend) Provider() string { return "Ollama" }
+func (b *TranslateBackend) Provider() string {
+	if len(b.instances) > 1 {
+		return fmt.Sprintf("Ollama (%d instances)", len(b.instances))
+	}
+	return "Ollama"
+}
 
 // Close implements remote.TranslateBackend.
 func (b *TranslateBackend) Close() error { return nil }
@@ -1258,13 +1686,22 @@ func NewNvidiaSMIProbe() remote.GPUProbe {
 
 // --- Ollama Discovery & Optional Auto-Start ---
 
+// OllamaInstanceStatus summarizes reachability and installed models for a single Ollama endpoint.
+type OllamaInstanceStatus struct {
+	URL       string   `json:"url"`
+	Reachable bool     `json:"reachable"`
+	Models    []string `json:"models,omitempty"`
+	Error     string   `json:"error,omitempty"`
+}
+
 // OllamaStatus summarizes live reachability, available models, and local installation state of Ollama.
 type OllamaStatus struct {
-	Reachable      bool     `json:"reachable"`
-	Models         []string `json:"models,omitempty"`
-	Error          string   `json:"error,omitempty"`
-	BinaryPath     string   `json:"binary_path,omitempty"`
-	ManagedRunning bool     `json:"managed_running,omitempty"`
+	Reachable      bool                   `json:"reachable"`
+	Models         []string               `json:"models,omitempty"`
+	Error          string                 `json:"error,omitempty"`
+	BinaryPath     string                 `json:"binary_path,omitempty"`
+	ManagedRunning bool                   `json:"managed_running,omitempty"`
+	Instances      []OllamaInstanceStatus `json:"instances,omitempty"`
 }
 
 // FindOllamaBinary locates the local ollama executable if installed in PATH or standard Windows install paths.
@@ -1287,33 +1724,30 @@ func FindOllamaBinary() string {
 	return ""
 }
 
-// CheckOllama probes ollamaURL/api/tags and returns its live reachability and model tags.
-func CheckOllama(ctx context.Context, ollamaURL string) OllamaStatus {
-	target := strings.TrimRight(strings.TrimSpace(ollamaURL), "/")
+func checkSingleOllama(ctx context.Context, baseURL string) OllamaInstanceStatus {
+	target := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if target == "" {
 		target = translate.DefaultOllamaURL
 	}
-	status := OllamaStatus{
-		BinaryPath: FindOllamaBinary(),
-	}
+	inst := OllamaInstanceStatus{URL: target}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target+"/api/tags", nil)
 	if err != nil {
-		status.Error = err.Error()
-		return status
+		inst.Error = err.Error()
+		return inst
 	}
 	cli := &http.Client{Timeout: 2 * time.Second}
 	resp, err := cli.Do(req)
 	if err != nil {
-		status.Error = err.Error()
-		return status
+		inst.Error = err.Error()
+		return inst
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		status.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		return status
+		inst.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return inst
 	}
 	var parsed struct {
 		Models []struct {
@@ -1321,8 +1755,8 @@ func CheckOllama(ctx context.Context, ollamaURL string) OllamaStatus {
 		} `json:"models"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&parsed); err != nil {
-		status.Error = err.Error()
-		return status
+		inst.Error = err.Error()
+		return inst
 	}
 
 	models := make([]string, 0, len(parsed.Models))
@@ -1332,8 +1766,63 @@ func CheckOllama(ctx context.Context, ollamaURL string) OllamaStatus {
 		}
 	}
 	slices.Sort(models)
-	status.Reachable = true
-	status.Models = models
+	inst.Reachable = true
+	inst.Models = models
+	return inst
+}
+
+// CheckOllama probes ollamaURL/api/tags and returns its live reachability and model tags.
+func CheckOllama(ctx context.Context, ollamaURL string) OllamaStatus {
+	return CheckOllamaPool(ctx, ParseOllamaURLList(ollamaURL))
+}
+
+// CheckOllamaPool probes all configured Ollama endpoints concurrently and aggregates reachability and models.
+func CheckOllamaPool(ctx context.Context, ollamaURLs []string) OllamaStatus {
+	urls := ParseOllamaURLList(ollamaURLs...)
+	if len(urls) == 0 {
+		urls = []string{translate.DefaultOllamaURL}
+	}
+	status := OllamaStatus{
+		BinaryPath: FindOllamaBinary(),
+		Instances:  make([]OllamaInstanceStatus, len(urls)),
+	}
+	var wg sync.WaitGroup
+	for i, u := range urls {
+		wg.Add(1)
+		go func(idx int, target string) {
+			defer wg.Done()
+			status.Instances[idx] = checkSingleOllama(ctx, target)
+		}(i, u)
+	}
+	wg.Wait()
+
+	modelSet := make(map[string]struct{})
+	var errs []string
+	for _, inst := range status.Instances {
+		if inst.Reachable {
+			status.Reachable = true
+			for _, m := range inst.Models {
+				modelSet[m] = struct{}{}
+			}
+		} else if inst.Error != "" {
+			if len(status.Instances) == 1 {
+				errs = append(errs, inst.Error)
+			} else {
+				errs = append(errs, inst.URL+": "+inst.Error)
+			}
+		}
+	}
+	if len(modelSet) > 0 {
+		models := make([]string, 0, len(modelSet))
+		for m := range modelSet {
+			models = append(models, m)
+		}
+		slices.Sort(models)
+		status.Models = models
+	}
+	if !status.Reachable && len(errs) > 0 {
+		status.Error = strings.Join(errs, "; ")
+	}
 	return status
 }
 

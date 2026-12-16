@@ -23,6 +23,8 @@ const (
 
 	// DiscoveryMagic is the UDP probe payload broadcast by clients.
 	DiscoveryMagic = "TOWNCRIER_REMOTE_DISCOVER"
+	// PeerDiscoveryMagic is the UDP probe payload used by primary workers to find peer-only workers.
+	PeerDiscoveryMagic = "TOWNCRIER_PEER_DISCOVER"
 	// LegacyDiscoveryMagic is the legacy LAN TTS UDP probe payload still accepted by workers.
 	LegacyDiscoveryMagic = "TOWNCRIER_TTS_DISCOVER"
 
@@ -114,6 +116,7 @@ type InfoResponse struct {
 	Capabilities      Capabilities          `json:"capabilities"`
 	GPU               *GPUInfo              `json:"gpu,omitempty"`
 	LoadedFamilies    []string              `json:"loaded_families,omitempty"`
+	AllowedTTSModels  []string              `json:"allowed_tts_models,omitempty"`
 	Voices            []string              `json:"voices,omitempty"`
 	NumSpeakers       int                   `json:"num_speakers,omitempty"`
 	STTModel          string                `json:"stt_model,omitempty"`
@@ -211,17 +214,19 @@ type LLMChatResponse struct {
 
 // DiscoveryBeacon is the JSON payload returned by a remote worker in response to UDP discovery.
 type DiscoveryBeacon struct {
-	Name           string       `json:"name"`
-	Port           int          `json:"port"`
-	State          string       `json:"state"`
-	Message        string       `json:"message,omitempty"`
-	Provider       string       `json:"provider,omitempty"`
-	Capabilities   Capabilities `json:"capabilities"`
-	GPU            *GPUInfo     `json:"gpu,omitempty"`
-	LoadedFamilies []string     `json:"loaded_families,omitempty"`
-	RequiresAuth   bool         `json:"requires_auth"`
-	Version        string       `json:"version,omitempty"`
-	URL            string       `json:"url,omitempty"`
+	Name             string       `json:"name"`
+	Port             int          `json:"port"`
+	Role             string       `json:"role,omitempty"`
+	State            string       `json:"state"`
+	Message          string       `json:"message,omitempty"`
+	Provider         string       `json:"provider,omitempty"`
+	Capabilities     Capabilities `json:"capabilities"`
+	GPU              *GPUInfo     `json:"gpu,omitempty"`
+	LoadedFamilies   []string     `json:"loaded_families,omitempty"`
+	AllowedTTSModels []string     `json:"allowed_tts_models,omitempty"`
+	RequiresAuth     bool         `json:"requires_auth"`
+	Version          string       `json:"version,omitempty"`
+	URL              string       `json:"url,omitempty"`
 }
 
 // NormalizeEndpoint normalizes a user-provided host/URL into an http(s) base URL.

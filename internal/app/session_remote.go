@@ -119,17 +119,54 @@ func (s *Session) notifyRemoteStatus(connected bool, info remote.InfoResponse, l
 	}
 }
 
-// BuildEnsureRemoteModelsRequest constructs the full list of TTS, STT, Translate models, and
-// custom voice blends required by cfg so the remote server installs and keeps them ready.
+// ResolveRemoteTTSModelsForClient returns the canonical TTS model families served by cli
+// (or all known families while connecting so custom blends and voice choices sync cleanly).
+func ResolveRemoteTTSModelsForClient(cfg *config.Config, cli *remote.Client) []string {
+	if cfg == nil || !cfg.EffectiveRemoteTTSEnabled() {
+		return nil
+	}
+	if cli != nil {
+		conn, info, _ := cli.Status()
+		if conn {
+			if !info.Capabilities.TTS {
+				return nil
+			}
+			if len(info.AllowedTTSModels) > 0 {
+				return config.NormalizeRemoteTTSModels(info.AllowedTTSModels)
+			}
+			var raw []string
+			for _, m := range info.Models {
+				if m.Kind == remote.ModelKindTTS && strings.TrimSpace(m.ID) != "" {
+					raw = append(raw, m.ID)
+				}
+			}
+			raw = append(raw, info.LoadedFamilies...)
+			if norm := config.NormalizeRemoteTTSModels(raw); len(norm) > 0 {
+				return norm
+			}
+		}
+	}
+	return slices.Clone(config.AllRemoteTTSModels)
+}
+
+// ResolveRemoteTTSModels returns the canonical TTS model families served by the remote worker
+// (or all known families while connecting so custom blends and voice choices sync cleanly).
+func (s *Session) ResolveRemoteTTSModels(cfg *config.Config) []string {
+	if s == nil {
+		return ResolveRemoteTTSModelsForClient(cfg, nil)
+	}
+	return ResolveRemoteTTSModelsForClient(cfg, s.RemoteClient())
+}
+
+// BuildEnsureRemoteModelsRequest constructs custom voice blends and capability ensure flags
+// required by cfg so the remote server keeps its own models and client blends ready.
 func (s *Session) BuildEnsureRemoteModelsRequest(cfg *config.Config) remote.EnsureModelsRequest {
 	if cfg == nil {
 		return remote.EnsureModelsRequest{}
 	}
 	var req remote.EnsureModelsRequest
 	if cfg.EffectiveRemoteTTSEnabled() {
-		allRequired := tts.CollectRequiredTTSModels(cfg)
-		remoteModels := cfg.EffectiveRemoteTTSModels(allRequired)
-		req.TTSModels = remoteModels
+		remoteModels := s.ResolveRemoteTTSModels(cfg)
 		if len(remoteModels) > 0 {
 			for _, b := range cfg.TTS.CustomBlends {
 				fam := tts.CanonicalBlendFamily(b.Family)
@@ -166,9 +203,8 @@ func (s *Session) SyncRemoteState(cfg *config.Config) {
 	if eng := s.Engine(); eng != nil {
 		if fe, ok := eng.(*tts.FailoverEngine); ok {
 			fe.SetFallbackToLocal(cfg.Remote.FallbackToLocal)
-			remoteModels := cfg.EffectiveRemoteTTSModels(tts.CollectRequiredTTSModels(cfg))
-			fe.SetRemoteFamilies(remoteModels)
-			fe.RemoteEngine().SetDesiredModels(remoteModels)
+			fe.SetRemoteFamilies(nil)
+			fe.RemoteEngine().SetDesiredModels(s.ResolveRemoteTTSModels(cfg))
 		}
 	}
 	s.sttMu.Lock()

@@ -27,24 +27,33 @@ type Config struct {
 	Listen                string `json:"listen"`
 	DiscoveryPort         int    `json:"discovery_port"`
 	Name                  string `json:"name"`
-	ModelDir              string `json:"model_dir"`
-	STTModelDir           string `json:"stt_model_dir"`
+	ModelDir              string   `json:"model_dir"`
+	TTSModels             []string `json:"tts_models,omitempty"`
+	STTModelDir           string   `json:"stt_model_dir"`
 	STTModel              string `json:"stt_model,omitempty"`
 	UseGPU                bool   `json:"use_gpu"`
 	TTSUseGPU             *bool  `json:"tts_gpu,omitempty"`
 	Threads               int    `json:"threads"`
 	MaxClauseWords        int    `json:"max_clause_words"`
 	IdleUnloadMin         int    `json:"idle_unload_minutes"`
-	OllamaURL             string `json:"ollama_url"`
-	TranslateModel        string `json:"translate_model"`
+	OllamaURL             string   `json:"ollama_url"`
+	OllamaURLs            []string `json:"ollama_urls,omitempty"`
+	LLMOllamaURLs         []string `json:"llm_ollama_urls,omitempty"`
+	TranslateModel        string   `json:"translate_model"`
 	TranslatePromptFile   string `json:"translate_prompt_file,omitempty"`
 	WhisperURL            string `json:"whisper_url"`
 	UpdateCheckInterval   string `json:"update_check_interval"`
 	UpdateIdleDuration    string `json:"update_idle_duration"`
 	BlendIdleDuration     string `json:"blend_idle_duration"`
 	MaxCustomBlends       int    `json:"max_custom_blends"`
-	Token                 string `json:"token"`
-	AutoStartServer       bool   `json:"auto_start_server"`
+	Token                 string   `json:"token"`
+	PeerOnly              bool     `json:"peer_only,omitempty"`
+	TTSPeerURLs           []string `json:"tts_peer_urls,omitempty"`
+	TTSPeerToken          string   `json:"tts_peer_token,omitempty"`
+	DiscoverTTSPeers      bool     `json:"discover_tts_peers,omitempty"`
+	DisableSTT            bool     `json:"disable_stt,omitempty"`
+	DisableTranslate      bool     `json:"disable_translate,omitempty"`
+	AutoStartServer       bool     `json:"auto_start_server"`
 	MinimizeToTrayOnClose bool   `json:"minimize_to_tray_on_close"`
 	AutoStartOllama       bool   `json:"auto_start_ollama"`
 	StartAtLogin          bool   `json:"start_at_login"`
@@ -88,11 +97,25 @@ func DefaultConfig() Config {
 			ttsUseGPU = &parsed
 		}
 	}
+	ollamaURL := translate.DefaultOllamaURL
+	var ollamaURLs []string
+	if envURLs := ParseOllamaURLList(os.Getenv("TOWNCRIER_OLLAMA_URLS")); len(envURLs) > 0 {
+		ollamaURLs = envURLs
+		ollamaURL = envURLs[0]
+	}
+	llmOllamaURLs := ParseOllamaURLList(os.Getenv("TOWNCRIER_LLM_OLLAMA_URLS"), os.Getenv("TOWNCRIER_LLM_OLLAMA_URL"))
+	ttsModels := parseTTSModels(os.Getenv("TOWNCRIER_TTS_MODELS"))
+	ttsPeerURLs := ParseOllamaURLList(os.Getenv("TOWNCRIER_TTS_PEER_URLS"), os.Getenv("TOWNCRIER_TTS_PEER_URL"))
+	peerOnly, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv("TOWNCRIER_PEER_ONLY")))
+	discoverPeers, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv("TOWNCRIER_DISCOVER_TTS_PEERS")))
+	disableSTT, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv("TOWNCRIER_DISABLE_STT")))
+	disableTranslate, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv("TOWNCRIER_DISABLE_TRANSLATE")))
 	return Config{
 		Listen:                FormatListenAddr(remote.DefaultPort),
 		DiscoveryPort:         remote.DefaultDiscoveryPort,
 		Name:                  host,
 		ModelDir:              tts.DefaultModelDir(),
+		TTSModels:             ttsModels,
 		STTModelDir:           stt.DefaultSTTModelDir(),
 		STTModel:              sttModel,
 		UseGPU:                true,
@@ -100,7 +123,9 @@ func DefaultConfig() Config {
 		Threads:               threads,
 		MaxClauseWords:        tts.DefaultMaxClauseWords,
 		IdleUnloadMin:         0,
-		OllamaURL:             translate.DefaultOllamaURL,
+		OllamaURL:             ollamaURL,
+		OllamaURLs:            ollamaURLs,
+		LLMOllamaURLs:         llmOllamaURLs,
 		TranslateModel:        translateModel,
 		TranslatePromptFile:   os.Getenv("TOWNCRIER_TRANSLATE_PROMPT_FILE"),
 		WhisperURL:            os.Getenv("TOWNCRIER_WHISPER_URL"),
@@ -109,6 +134,12 @@ func DefaultConfig() Config {
 		BlendIdleDuration:     "24h",
 		MaxCustomBlends:       remote.DefaultMaxCustomBlends,
 		Token:                 os.Getenv("TOWNCRIER_REMOTE_TOKEN"),
+		PeerOnly:              peerOnly,
+		TTSPeerURLs:           ttsPeerURLs,
+		TTSPeerToken:          os.Getenv("TOWNCRIER_TTS_PEER_TOKEN"),
+		DiscoverTTSPeers:      discoverPeers,
+		DisableSTT:            disableSTT,
+		DisableTranslate:      disableTranslate,
 		AutoStartServer:       true,
 		MinimizeToTrayOnClose: true,
 		AutoStartOllama:       false,
@@ -154,6 +185,92 @@ func LoadConfig(path string) (Config, error) {
 		cfg.TranslateModel = translate.DefaultOllamaModel
 	}
 	return cfg, nil
+}
+
+// ParseOllamaURLList splits raw endpoint strings on commas, semicolons, or newlines,
+// trims whitespace and trailing slashes, and deduplicates URLs while preserving order.
+func ParseOllamaURLList(raw ...string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, item := range raw {
+		for part := range strings.FieldsFuncSeq(item, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r'
+		}) {
+			u := strings.TrimRight(strings.TrimSpace(part), "/")
+			if u == "" {
+				continue
+			}
+			if _, dup := seen[u]; dup {
+				continue
+			}
+			seen[u] = struct{}{}
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// EffectiveOllamaURLs returns the normalized list of Ollama endpoint URLs for translation
+// (and general LLM chat unless LLMOllamaURLs is set), falling back to DefaultOllamaURL.
+func (c Config) EffectiveOllamaURLs() []string {
+	if urls := ParseOllamaURLList(c.OllamaURLs...); len(urls) > 0 {
+		return urls
+	}
+	if urls := ParseOllamaURLList(c.OllamaURL); len(urls) > 0 {
+		return urls
+	}
+	return []string{translate.DefaultOllamaURL}
+}
+
+// EffectiveLLMOllamaURLs returns the normalized list of dedicated Ollama endpoint URLs for /v1/llm/chat,
+// or nil when /v1/llm/chat should share the main Ollama pool.
+func (c Config) EffectiveLLMOllamaURLs() []string {
+	return ParseOllamaURLList(c.LLMOllamaURLs...)
+}
+
+// EffectiveTTSPeerURLs returns the normalized list of remote peer worker URLs to route
+// non-local TTS requests to.
+func (c Config) EffectiveTTSPeerURLs() []string {
+	return ParseOllamaURLList(c.TTSPeerURLs...)
+}
+
+// EffectiveTTSPeerToken returns the bearer token used when connecting to peer TTS workers,
+// falling back to Token when TTSPeerToken is empty.
+func (c Config) EffectiveTTSPeerToken() string {
+	if tok := strings.TrimSpace(c.TTSPeerToken); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(c.Token)
+}
+
+func parseTTSModels(raw ...string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, item := range raw {
+		for part := range strings.FieldsFuncSeq(item, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r'
+		}) {
+			fam := strings.ToLower(strings.TrimSpace(part))
+			if fam == "kokoro_intl" {
+				fam = "kokoro"
+			}
+			if fam == "" {
+				continue
+			}
+			if _, dup := seen[fam]; dup {
+				continue
+			}
+			seen[fam] = struct{}{}
+			out = append(out, fam)
+		}
+	}
+	return out
+}
+
+// EffectiveTTSModels returns the normalized list of server-allowed TTS model families,
+// or nil when all installed/requested TTS families are permitted.
+func (c Config) EffectiveTTSModels() []string {
+	return parseTTSModels(c.TTSModels...)
 }
 
 // SaveConfig atomically writes cfg as indented JSON to path.

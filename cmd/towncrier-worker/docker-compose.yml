@@ -66,6 +66,13 @@ services:
       - http://127.0.0.1:11434
       # Configure server-owned models, TTS GPU override, and prompt file via .env
       # (see .env.example), or override here with CLI flags such as --translate-model.
+      # Optional: pass multiple Ollama instances (repeatable or comma-separated) and/or a dedicated LLM pool:
+      # - --ollama-url
+      # - http://192.168.86.125:11434,http://127.0.0.1:11434
+      # - --llm-ollama-url
+      # - http://192.168.86.125:11434
+      # - --tts-models
+      # - kokoro,supertonic
       - --update-idle
       - 1h
       - --blend-idle

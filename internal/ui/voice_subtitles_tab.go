@@ -20,6 +20,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/internal/ws"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
@@ -567,6 +568,132 @@ func (v *SettingsView) refreshVoiceSubtitleModelStatus() {
 	if cfg != nil {
 		fam = config.NormalizeVoiceSubtitleModel(cfg.VoiceSubtitles.ModelFamily)
 	}
+
+	conn, rc, info := v.connectedRemoteInfo()
+	remoteSTT := rc.Enabled && rc.OffloadSTT && (strings.TrimSpace(rc.EndpointURL) != "" || conn)
+	if remoteSTT {
+		if v.vsModelOriginSlot != nil {
+			v.vsModelOriginSlot.Objects = []fyne.CanvasObject{newOriginBadgePill(originRemote, "Remote")}
+			v.vsModelOriginSlot.Refresh()
+		}
+		host := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rc.EndpointURL), "http://"), "https://")
+		if host == "" {
+			host = "remote server"
+		}
+		var statusTxt string
+		var summaryTxt string
+		switch {
+		case !conn:
+			summaryTxt = "Remote Whisper STT (Connecting...)"
+			statusTxt = fmt.Sprintf("Remote STT active (%s) — waiting for server connection.", host)
+			v.vsModelStatusLabel.TextStyle = fyne.TextStyle{}
+		case !info.Capabilities.STT:
+			summaryTxt = "Remote Whisper STT Unavailable"
+			statusTxt = "Remote STT is unavailable on the connected worker."
+			v.vsModelStatusLabel.TextStyle = fyne.TextStyle{Bold: true}
+		default:
+			sttID := firstNonEmpty(strings.TrimSpace(info.STTModel), remote.DefaultSTTModel)
+			summaryTxt = stt.ModelLabelForID(sttID) + " — Managed by Remote Server"
+			statusTxt = fmt.Sprintf("Remote STT active (%s): %s (managed by server).", host, stt.ModelLabelForID(sttID))
+			v.vsModelStatusLabel.TextStyle = fyne.TextStyle{}
+		}
+		if rc.FallbackToLocal {
+			spec, _ := stt.ModelSpecByID(fam)
+			dir := v.effectiveSTTModelDir()
+			if stt.IsGGMLModelInstalled(dir, fam) || stt.IsSherpaModelInstalled(dir, fam) {
+				statusTxt += "\nOffline fallback: " + spec.DisplayName + " (installed locally)"
+			} else {
+				statusTxt += "\nOffline fallback: " + spec.DisplayName + " (not installed locally)"
+			}
+		}
+		v.vsModelStatusLabel.SetText(statusTxt)
+		v.vsModelStatusLabel.Refresh()
+		if v.vsRemoteSummaryLbl != nil {
+			v.vsRemoteSummaryLbl.SetText(summaryTxt)
+		}
+		if v.vsRemoteStatusLabel != nil {
+			v.vsRemoteStatusLabel.SetText(statusTxt)
+			v.vsRemoteStatusLabel.TextStyle = v.vsModelStatusLabel.TextStyle
+			v.vsRemoteStatusLabel.Refresh()
+		}
+		if v.vsRemoteStatusBox != nil {
+			v.vsRemoteStatusBox.Show()
+			v.vsRemoteStatusBox.Refresh()
+		}
+		if v.vsLocalWhisperBox != nil {
+			v.vsLocalWhisperBox.Hide()
+			v.vsLocalWhisperBox.Refresh()
+		}
+
+		if v.vsModelSelect != nil {
+			prevInit := v.initializing
+			v.initializing = true
+			var label string
+			switch {
+			case !conn:
+				label = "Managed by Remote Server (connecting...)"
+			case info.Capabilities.STT:
+				sttID := firstNonEmpty(strings.TrimSpace(info.STTModel), remote.DefaultSTTModel)
+				label = stt.ModelLabelForID(sttID) + " (Remote server)"
+			default:
+				label = "Remote STT unavailable on connected server"
+			}
+			v.vsModelSelect.Options = []string{label}
+			v.vsModelSelect.SetSelected(label)
+			v.vsModelSelect.Disable()
+			v.vsModelSelect.Refresh()
+			v.initializing = prevInit
+		}
+		v.vsDownloadModelBtn.SetText("Managed by Remote Server")
+		v.vsDownloadModelBtn.Importance = widget.LowImportance
+		v.vsDownloadModelBtn.Disable()
+		v.vsDownloadModelBtn.Refresh()
+		if v.vsComputeDeviceSelect != nil {
+			prevInit := v.initializing
+			v.initializing = true
+			const lockTxt = "Managed by Remote Server"
+			v.vsComputeDeviceSelect.Options = []string{lockTxt}
+			v.vsComputeDeviceSelect.SetSelected(lockTxt)
+			v.vsComputeDeviceSelect.Disable()
+			v.vsComputeDeviceSelect.Refresh()
+			v.initializing = prevInit
+		}
+		if v.vsComputeRefreshBtn != nil {
+			v.vsComputeRefreshBtn.Disable()
+		}
+		v.refreshVoiceDetectionSummary()
+		return
+	}
+
+	if v.vsModelOriginSlot != nil {
+		v.vsModelOriginSlot.Objects = []fyne.CanvasObject{newOriginBadgePill(originLocal, "Local")}
+		v.vsModelOriginSlot.Refresh()
+	}
+	if v.vsLocalOriginSlot != nil {
+		v.vsLocalOriginSlot.Objects = []fyne.CanvasObject{newOriginBadgePill(originLocal, "Local")}
+		v.vsLocalOriginSlot.Refresh()
+	}
+	if v.vsRemoteStatusBox != nil {
+		v.vsRemoteStatusBox.Hide()
+		v.vsRemoteStatusBox.Refresh()
+	}
+	if v.vsLocalWhisperBox != nil {
+		v.vsLocalWhisperBox.Show()
+		v.vsLocalWhisperBox.Refresh()
+	}
+	if v.vsModelSelect != nil {
+		prevInit := v.initializing
+		v.initializing = true
+		v.vsModelSelect.Options = stt.ModelDisplayLabels()
+		v.vsModelSelect.SetSelected(stt.ModelLabelForID(fam))
+		v.vsModelSelect.Enable()
+		v.vsModelSelect.Refresh()
+		v.initializing = prevInit
+	}
+	if v.vsComputeRefreshBtn != nil {
+		v.vsComputeRefreshBtn.Enable()
+	}
+
 	spec, _ := stt.ModelSpecByID(fam)
 	dir := v.effectiveSTTModelDir()
 	ggmlInstalled := stt.IsGGMLModelInstalled(dir, fam)
@@ -590,6 +717,9 @@ func (v *SettingsView) refreshVoiceSubtitleModelStatus() {
 				fyne.Do(func() {
 					curCfg := v.currentConfig()
 					if curCfg == nil || config.NormalizeVoiceSubtitleModel(curCfg.VoiceSubtitles.ModelFamily) != checkFam {
+						return
+					}
+					if curCfg.Remote.Enabled && curCfg.Remote.OffloadSTT {
 						return
 					}
 					if v.vsModelStatusLabel == nil || v.vsDownloadModelBtn == nil {
@@ -691,10 +821,7 @@ func (v *SettingsView) syncVoiceSubtitlesControlsFromConfig() {
 	vs := cfg.VoiceSubtitles
 	config.NormalizeVoiceSubtitlesConfig(&vs)
 
-	if v.vsModelSelect != nil {
-		v.vsModelSelect.SetSelected(stt.ModelLabelForID(vs.ModelFamily))
-	}
-	v.refreshSTTComputeDeviceList(false)
+	v.refreshVoiceSubtitleModelStatus()
 	if v.vsThreadsSelect != nil {
 		v.vsThreadsSelect.SetSelected(formatSTTThreadsOption(vs.NumThreads))
 	}
@@ -807,8 +934,17 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	v.vsSTTStatusDot = newStatusDotIcon(resStatusDotSlate)
 	v.vsSTTStatusLabel = widget.NewLabel("Idle")
 
+	v.vsModelOriginSlot = container.NewHBox(newOriginBadgePill(originLocal, "Local"))
+	v.vsLocalOriginSlot = container.NewHBox(newOriginBadgePill(originLocal, "Local"))
+	v.vsRemoteSummaryLbl = widget.NewLabelWithStyle("Remote Whisper STT", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	v.vsRemoteSummaryLbl.Wrapping = fyne.TextWrapWord
+	v.vsRemoteStatusLabel = widget.NewLabel("")
+	v.vsRemoteStatusLabel.Wrapping = fyne.TextWrapWord
 	v.vsModelSelect = widget.NewSelect(stt.ModelDisplayLabels(), func(selected string) {
 		if v.initializing {
+			return
+		}
+		if conn, rc, _ := v.connectedRemoteInfo(); conn && rc.Enabled && rc.OffloadSTT {
 			return
 		}
 		fam := stt.ModelIDFromLabel(selected)
@@ -1125,6 +1261,23 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 	v.vdConsumersLabel = widget.NewLabel("")
 	v.vdConsumersLabel.Wrapping = fyne.TextWrapWord
 
+	remoteSettingsBtn := widget.NewButtonWithIcon("Remote Settings", theme.SettingsIcon(), func() {
+		v.OpenRemoteProcessingTab()
+	})
+	remoteSettingsBtn.Importance = widget.LowImportance
+	v.vsRemoteStatusBox = container.NewVBox(NewRowCard(container.NewVBox(
+		container.NewBorder(nil, nil, v.vsModelOriginSlot, remoteSettingsBtn, v.vsRemoteSummaryLbl),
+		container.NewThemeOverride(v.vsRemoteStatusLabel, sharedSubtleTextTheme),
+	)))
+	v.vsRemoteStatusBox.Hide()
+
+	v.vsLocalWhisperBox = container.NewVBox(
+		makeRow("Whisper Model:", container.NewBorder(nil, nil, v.vsLocalOriginSlot, nil, v.vsModelSelect)),
+		container.NewBorder(nil, nil, nil, v.vsDownloadModelBtn, v.vsModelStatusLabel),
+		makeRow("Compute Device:", container.NewBorder(nil, nil, nil, v.vsComputeRefreshBtn, v.vsComputeDeviceSelect)),
+		makeRow("CPU Helper Threads:", v.vsThreadsSelect),
+	)
+
 	sttCard := NewSectionCard(
 		"Whisper Speech Recognition Engine",
 		"100% local speech-to-text shared by Subtitles and Bot Voice Commands (Vulkan GPU / iGPU / CPU)",
@@ -1132,16 +1285,15 @@ func (v *SettingsView) buildVoiceDetectionCard() *SectionCard {
 			NewSubsectionHeader("Microphone Signal & Engine"),
 			makeRow("Shared Microphone:", container.NewBorder(nil, nil, nil, sttChangeMicBtn, container.NewThemeOverride(v.sttMicSourceLbl, sharedMutedTextTheme))),
 			makeRow("Live Signal & Engine:", container.NewBorder(nil, nil, nil, newStatusIndicatorRow(v.vsSTTStatusDot, v.vsSTTStatusLabel), v.vsMicLevelBar)),
-			NewSubsectionHeader("Offline Whisper Model & Performance"),
-			makeRow("Offline Whisper Model:", v.vsModelSelect),
-			container.NewBorder(nil, nil, nil, v.vsDownloadModelBtn, v.vsModelStatusLabel),
-			makeRow("Compute Device:", container.NewBorder(nil, nil, nil, v.vsComputeRefreshBtn, v.vsComputeDeviceSelect)),
-			makeRow("CPU Helper Threads:", v.vsThreadsSelect),
+			NewSubsectionHeader("Whisper Model & Performance"),
+			v.vsRemoteStatusBox,
+			v.vsLocalWhisperBox,
 			makeRow("Phrase End Pause:", v.vsSilenceSelect),
 			widget.NewSeparator(),
 			v.vdConsumersLabel,
 		),
 	)
+	v.refreshVoiceSubtitleModelStatus()
 
 	v.wakeBeepSummaryLbl = widget.NewLabel("On")
 	v.wakeBeepSummaryLbl.Truncation = fyne.TextTruncateEllipsis
