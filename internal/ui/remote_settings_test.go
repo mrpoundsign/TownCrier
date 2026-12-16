@@ -110,6 +110,7 @@ func TestApplyDiscoveredWorkerSelectionClearsTokenOnHostChange(t *testing.T) {
 	t.Cleanup(func() { _ = sess.Close() })
 
 	sv := NewSettingsView(w, cfg, nil, nil)
+	sv.SetModelDir(t.TempDir())
 	sv.SetSession(sess)
 	sv.Build()
 	t.Cleanup(sv.Close)
@@ -119,6 +120,7 @@ func TestApplyDiscoveredWorkerSelectionClearsTokenOnHostChange(t *testing.T) {
 		Name: "towncrier-gpu",
 		URL:  "http://192.168.86.125:8770",
 	})
+	sv.remoteReloadWG.Wait()
 	if got := sv.remoteTokenEntry.Text; got != "home-server-secret" {
 		t.Fatalf("expected token preserved on same-host re-selection, got %q", got)
 	}
@@ -131,6 +133,7 @@ func TestApplyDiscoveredWorkerSelectionClearsTokenOnHostChange(t *testing.T) {
 		Name: "other-worker",
 		URL:  "http://192.168.86.188:8770",
 	})
+	sv.remoteReloadWG.Wait()
 	if sv.remoteTokenEntry.Text != "" {
 		t.Fatalf("expected remoteTokenEntry cleared on host change, got %q", sv.remoteTokenEntry.Text)
 	}

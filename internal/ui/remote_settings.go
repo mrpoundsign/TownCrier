@@ -533,6 +533,8 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 				return
 			}
 			fyne.Do(func() {
+				uiRenderMu.Lock()
+				defer uiRenderMu.Unlock()
 				if v.remoteClosed.Load() {
 					return
 				}
@@ -734,15 +736,15 @@ func (v *SettingsView) applyDiscoveredWorkerSelection(b remote.DiscoveryBeacon) 
 		tokenCleared = true
 	}
 
+	if tokenCleared {
+		v.setStatus(fmt.Sprintf("Selected worker %q (%s) — cleared previous auth token for safety", b.Name, b.URL))
+	} else {
+		v.setStatus(fmt.Sprintf("Selected discovered worker %q (%s)", b.Name, b.URL))
+	}
+
 	v.remoteEndpointEntry.SetText(b.URL)
 	v.remoteEnableCheck.SetChecked(true)
 	v.applyRemoteConfig()
-
-	if tokenCleared {
-		v.setStatus(fmt.Sprintf("Selected worker %q (%s) — cleared previous auth token for safety", b.Name, b.URL))
-		return
-	}
-	v.setStatus(fmt.Sprintf("Selected discovered worker %q (%s)", b.Name, b.URL))
 }
 
 func (v *SettingsView) presentDiscoveredWorkers(beacons []remote.DiscoveryBeacon) {
@@ -1344,6 +1346,8 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 			return
 		}
 		fyne.Do(func() {
+			uiRenderMu.Lock()
+			defer uiRenderMu.Unlock()
 			if v.remoteClosed.Load() {
 				_ = failover.Close()
 				return
