@@ -90,6 +90,7 @@ type Runner struct {
 	ttsBack      remote.TTSBackend
 	sttBack      remote.STTBackend
 	trBack       remote.TranslateBackend
+	llmBack      *TranslateBackend
 	ownsBackends bool
 }
 
@@ -136,9 +137,11 @@ func (r *Runner) startLocked(ctx context.Context) error {
 		return nil
 	}
 
-	if cfg.AutoStartOllama {
-		if oErr := r.ollamaMgr.EnsureStarted(ctx, cfg.OllamaURL); oErr != nil {
-			r.logf("[Worker-Ollama] Auto-start skipped: %v", oErr)
+	if cfg.AutoStartOllama && !cfg.DisableTranslate {
+		if loopURL := firstLoopbackOllamaURL(cfg.EffectiveOllamaURLs()); loopURL != "" {
+			if oErr := r.ollamaMgr.EnsureStarted(ctx, loopURL); oErr != nil {
+				r.logf("[Worker-Ollama] Auto-start skipped: %v", oErr)
+			}
 		}
 	}
 
@@ -146,32 +149,56 @@ func (r *Runner) startLocked(ctx context.Context) error {
 		ttsBack      remote.TTSBackend
 		sttBack      remote.STTBackend
 		trBack       remote.TranslateBackend
+		llmBack      *TranslateBackend
+		compTTS      *CompositeTTSBackend
+		dedicatedLLM bool
 		ownsBackends bool
 	)
 	if r.hasInjectedBackends {
 		ttsBack = r.injectedTTS
-		sttBack = r.injectedSTT
-		trBack = r.injectedTr
+		if !cfg.DisableSTT {
+			sttBack = r.injectedSTT
+		}
+		if !cfg.DisableTranslate {
+			trBack = r.injectedTr
+		}
 	} else {
 		var promptCfg *translate.OllamaPromptConfig
-		if p := strings.TrimSpace(cfg.TranslatePromptFile); p != "" {
-			var pErr error
-			promptCfg, pErr = translate.LoadOllamaPromptConfig(p)
-			if pErr != nil {
-				_ = r.ollamaMgr.Stop()
-				r.setError(pErr)
-				return fmt.Errorf("load translate prompt file %s: %w", p, pErr)
+		if !cfg.DisableTranslate {
+			if p := strings.TrimSpace(cfg.TranslatePromptFile); p != "" {
+				var pErr error
+				promptCfg, pErr = translate.LoadOllamaPromptConfig(p)
+				if pErr != nil {
+					_ = r.ollamaMgr.Stop()
+					r.setError(pErr)
+					return fmt.Errorf("load translate prompt file %s: %w", p, pErr)
+				}
 			}
 		}
-		ttsBack = NewTTSBackend(cfg.ModelDir, cfg.Threads, cfg.EffectiveTTSUseGPU(), cfg.MaxClauseWords, cfg.IdleUnloadMin, r.logf)
-		sttBack = NewSTTBackend(cfg.STTModelDir, cfg.Threads, cfg.UseGPU, cfg.WhisperURL)
-		tb := NewTranslateBackend(cfg.OllamaURL, r.logf)
-		tb.SetDefaultModel(cfg.TranslateModel)
-		if promptCfg != nil {
-			tb.SetPromptConfig(promptCfg)
-			r.logf("[Worker-Translate] Loaded custom prompt config from %s", strings.TrimSpace(cfg.TranslatePromptFile))
+		ttsBack = NewTTSBackend(cfg.ModelDir, cfg.Threads, cfg.EffectiveTTSUseGPU(), cfg.MaxClauseWords, cfg.IdleUnloadMin, r.logf, cfg.EffectiveTTSModels()...)
+		if !cfg.DisableSTT {
+			sttBack = NewSTTBackend(cfg.STTModelDir, cfg.Threads, cfg.UseGPU, cfg.WhisperURL)
+		} else {
+			r.logf("[Worker-STT] Disabled by configuration (--disable-stt)")
 		}
-		trBack = tb
+		if !cfg.DisableTranslate {
+			ollamaURLs := cfg.EffectiveOllamaURLs()
+			tb := NewTranslateBackendPool(ollamaURLs, r.logf)
+			tb.SetDefaultModel(cfg.TranslateModel)
+			if promptCfg != nil {
+				tb.SetPromptConfig(promptCfg)
+				r.logf("[Worker-Translate] Loaded custom prompt config from %s", strings.TrimSpace(cfg.TranslatePromptFile))
+			}
+			trBack = tb
+			if llmURLs := cfg.EffectiveLLMOllamaURLs(); len(llmURLs) > 0 {
+				llmBack = NewTranslateBackendPool(llmURLs, r.logf)
+				llmBack.SetDefaultModel(cfg.TranslateModel)
+				dedicatedLLM = true
+				r.logf("[Worker-LLM] Dedicated Ollama pool enabled (%d instance(s)): %s", len(llmURLs), strings.Join(llmURLs, ", "))
+			}
+		} else {
+			r.logf("[Worker-Translate] Disabled by configuration (--disable-translate)")
+		}
 		ownsBackends = true
 	}
 
@@ -213,6 +240,9 @@ func (r *Runner) startLocked(ctx context.Context) error {
 			if trBack != nil {
 				_ = trBack.Close()
 			}
+			if llmBack != nil {
+				_ = llmBack.Close()
+			}
 		}
 		_ = r.ollamaMgr.Stop()
 		r.setError(err)
@@ -224,9 +254,28 @@ func (r *Runner) startLocked(ctx context.Context) error {
 	if strings.TrimSpace(cfg.Token) == "" && !netguard.IsLoopbackAddr(actualListen) {
 		r.logf("[Worker] WARNING: listening on non-loopback address %s without an auth token; configure a bearer token to protect LAN offload endpoints", actualListen)
 	}
+	if (len(cfg.EffectiveTTSPeerURLs()) > 0 || cfg.DiscoverTTSPeers) && !cfg.PeerOnly && ttsBack != nil {
+		compTTS = NewCompositeTTSBackend(
+			ttsBack,
+			cfg.EffectiveTTSModels(),
+			cfg.EffectiveTTSPeerURLs(),
+			cfg.EffectiveTTSPeerToken(),
+			cfg.DiscoverTTSPeers,
+			cfg.DiscoveryPort,
+			httpPort,
+			r.logf,
+		)
+		compTTS.ownLocal = ownsBackends
+		ttsBack = compTTS
+	}
 	reqPath := ""
 	if strings.TrimSpace(cfg.ModelDir) != "" {
 		reqPath = filepath.Join(cfg.ModelDir, "requested_models.json")
+	}
+
+	var llmIface remote.LLMBackend
+	if llmBack != nil {
+		llmIface = llmBack
 	}
 
 	srv := remote.NewServer(remote.ServerConfig{
@@ -239,9 +288,13 @@ func (r *Runner) startLocked(ctx context.Context) error {
 		BlendIdleDuration:   blendIdleDuration,
 		STTModel:            stt.NormalizeModelFamily(cfg.STTModel),
 		TranslateModel:      cfg.TranslateModel,
+		TTSModels:           cfg.EffectiveTTSModels(),
+		PreloadAllowedTTS:   !r.hasInjectedBackends && len(cfg.EffectiveTTSModels()) > 0,
 		TTS:                 ttsBack,
 		STT:                 sttBack,
 		Translate:           trBack,
+		LLM:                 llmIface,
+		DedicatedLLM:        dedicatedLLM,
 		GPUProbe:            probe,
 	})
 
@@ -250,13 +303,28 @@ func (r *Runner) startLocked(ctx context.Context) error {
 
 	discoveryActive := false
 	if cfg.DiscoveryPort > 0 {
-		if dErr := remote.StartDiscoveryResponder(bgCtx, cfg.DiscoveryPort, func() remote.DiscoveryBeacon {
-			return srv.Beacon(cfg.Name, httpPort)
-		}); dErr != nil {
-			r.logf("[Worker] Warning: UDP discovery failed on :%d: %v", cfg.DiscoveryPort, dErr)
+		if cfg.PeerOnly {
+			if dErr := remote.StartPeerDiscoveryResponder(bgCtx, cfg.DiscoveryPort, func() remote.DiscoveryBeacon {
+				b := srv.Beacon(cfg.Name, httpPort)
+				b.Role = "peer"
+				return b
+			}); dErr != nil {
+				r.logf("[Worker] Warning: UDP peer discovery failed on :%d: %v", cfg.DiscoveryPort, dErr)
+			} else {
+				discoveryActive = true
+				r.logf("[Worker] UDP peer-only discovery listening on :%d (invisible to clients; name=%q)", cfg.DiscoveryPort, cfg.Name)
+			}
 		} else {
-			discoveryActive = true
-			r.logf("[Worker] UDP LAN discovery listening on :%d (name=%q)", cfg.DiscoveryPort, cfg.Name)
+			if dErr := remote.StartDiscoveryResponder(bgCtx, cfg.DiscoveryPort, func() remote.DiscoveryBeacon {
+				b := srv.Beacon(cfg.Name, httpPort)
+				b.Role = "primary"
+				return b
+			}); dErr != nil {
+				r.logf("[Worker] Warning: UDP discovery failed on :%d: %v", cfg.DiscoveryPort, dErr)
+			} else {
+				discoveryActive = true
+				r.logf("[Worker] UDP LAN discovery listening on :%d (name=%q)", cfg.DiscoveryPort, cfg.Name)
+			}
 		}
 	}
 
@@ -277,6 +345,7 @@ func (r *Runner) startLocked(ctx context.Context) error {
 	r.ttsBack = ttsBack
 	r.sttBack = sttBack
 	r.trBack = trBack
+	r.llmBack = llmBack
 	r.ownsBackends = ownsBackends
 	r.mu.Unlock()
 
@@ -315,6 +384,7 @@ func (r *Runner) stopLocked() error {
 	ttsBack := r.ttsBack
 	sttBack := r.sttBack
 	trBack := r.trBack
+	llmBack := r.llmBack
 	owns := r.ownsBackends
 
 	r.running = false
@@ -325,6 +395,7 @@ func (r *Runner) stopLocked() error {
 	r.ttsBack = nil
 	r.sttBack = nil
 	r.trBack = nil
+	r.llmBack = nil
 	r.ownsBackends = false
 	r.mu.Unlock()
 
@@ -351,6 +422,12 @@ func (r *Runner) stopLocked() error {
 		if trBack != nil {
 			_ = trBack.Close()
 		}
+		if llmBack != nil {
+			_ = llmBack.Close()
+		}
+	} else if comp, ok := ttsBack.(*CompositeTTSBackend); ok && comp != nil {
+		// Still close peer HTTP clients and peer discovery loop even when local mock is injected.
+		_ = comp.Close()
 	}
 	if r.ollamaMgr != nil {
 		_ = r.ollamaMgr.Stop()
@@ -443,12 +520,15 @@ func (r *Runner) WarmOllama(ctx context.Context, model string) (string, error) {
 	r.mu.RUnlock()
 
 	if cfg.AutoStartOllama && r.ollamaMgr != nil {
-		if err := r.ollamaMgr.EnsureStarted(ctx, cfg.OllamaURL); err != nil {
-			r.logf("[Worker-Ollama] Auto-start note: %v", err)
+		if loopURL := firstLoopbackOllamaURL(cfg.EffectiveOllamaURLs()); loopURL != "" {
+			if err := r.ollamaMgr.EnsureStarted(ctx, loopURL); err != nil {
+				r.logf("[Worker-Ollama] Auto-start note: %v", err)
+			}
 		}
 	}
 
-	st := CheckOllama(ctx, cfg.OllamaURL)
+	allURLs := allConfiguredOllamaURLs(cfg)
+	st := CheckOllamaPool(ctx, allURLs)
 	if !st.Reachable {
 		if st.Error != "" {
 			return "", errors.New("ollama unreachable: " + st.Error)
@@ -472,12 +552,27 @@ func (r *Runner) WarmOllama(ctx context.Context, model string) (string, error) {
 	if tb, ok := tr.(*TranslateBackend); ok && tb != nil {
 		warmErr = tb.WarmModel(ctx, matched)
 	} else {
-		warmErr = NewTranslateBackend(cfg.OllamaURL, r.logf).WarmModel(ctx, matched)
+		warmErr = NewTranslateBackendPool(cfg.EffectiveOllamaURLs(), r.logf).WarmModel(ctx, matched)
 	}
 	if warmErr != nil {
 		return "", warmErr
 	}
 	return "Connected — warmed " + matched, nil
+}
+
+func firstLoopbackOllamaURL(urls []string) string {
+	for _, u := range urls {
+		if IsLoopbackURL(u) {
+			return u
+		}
+	}
+	return ""
+}
+
+func allConfiguredOllamaURLs(cfg Config) []string {
+	combined := append([]string(nil), cfg.EffectiveOllamaURLs()...)
+	combined = append(combined, cfg.EffectiveLLMOllamaURLs()...)
+	return ParseOllamaURLList(combined...)
 }
 
 func findInstalledOllamaModel(models []string, target string) string {
@@ -532,7 +627,7 @@ func (r *Runner) Snapshot() StatusSnapshot {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	snap.Ollama = CheckOllama(ctx, cfg.OllamaURL)
+	snap.Ollama = CheckOllamaPool(ctx, allConfiguredOllamaURLs(cfg))
 	cancel()
 	if ollamaMgr != nil {
 		snap.Ollama.ManagedRunning = ollamaMgr.Running()

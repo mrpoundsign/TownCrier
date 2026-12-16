@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -857,5 +859,223 @@ func TestServerManagedSTTModelIgnoresClientOverride(t *testing.T) {
 	defSrv := NewServer(ServerConfig{STT: sttBack})
 	if got := defSrv.Info().STTModel; got != DefaultSTTModel {
 		t.Fatalf("expected default Info.STTModel=%q, got %q", DefaultSTTModel, got)
+	}
+}
+
+type updateFilterMockTTS struct {
+	mockTTSBackend
+}
+
+func (m *updateFilterMockTTS) CheckUpdates(context.Context) ([]ModelUpdateInfo, error) {
+	return []ModelUpdateInfo{
+		{ID: "kokoro", DisplayName: "Kokoro-82M", UpdateAvailable: true, Reason: "kokoro update"},
+		{ID: "supertonic", DisplayName: "Supertonic INT8", UpdateAvailable: true, Reason: "supertonic update"},
+	}, nil
+}
+
+type updateFilterMockSTT struct {
+	mockSTTBackend
+}
+
+func (m *updateFilterMockSTT) CheckUpdates(context.Context) ([]ModelUpdateInfo, error) {
+	return []ModelUpdateInfo{
+		{ID: "whisper_turbo", DisplayName: "Whisper Large-v3-Turbo (Q5_0)", UpdateAvailable: false},
+		{ID: "whisper_small", DisplayName: "Whisper Small (Q5_1)", UpdateAvailable: true},
+	}, nil
+}
+
+type updateFilterMockTranslate struct {
+	mockTranslateBackend
+}
+
+func (m *updateFilterMockTranslate) CheckUpdates(context.Context) ([]ModelUpdateInfo, error) {
+	return []ModelUpdateInfo{
+		{ID: "gemma4:12b", DisplayName: "gemma4:12b", UpdateAvailable: false},
+		{ID: "qwen3:8b", DisplayName: "qwen3:8b", UpdateAvailable: false},
+		{ID: "gemma3:4b", DisplayName: "gemma3:4b", UpdateAvailable: false},
+	}, nil
+}
+
+func TestServerCheckUpdatesFiltersToConfiguredModelsOnly(t *testing.T) {
+	ttsBack := &updateFilterMockTTS{}
+	ttsBack.models = map[string]ModelState{
+		"kokoro":     {Kind: ModelKindTTS, ID: "kokoro", DisplayName: "Kokoro-82M", Status: ModelStatusReady, Loaded: true},
+		"supertonic": {Kind: ModelKindTTS, ID: "supertonic", DisplayName: "Supertonic INT8", Status: ModelStatusReady, Loaded: true},
+	}
+	sttBack := &updateFilterMockSTT{}
+	trBack := &updateFilterMockTranslate{}
+
+	srv := NewServer(ServerConfig{
+		TTSModels:      []string{"kokoro"},
+		STTModel:       "whisper_turbo",
+		TranslateModel: "gemma4:12b",
+		TTS:            ttsBack,
+		STT:            sttBack,
+		Translate:      trBack,
+	})
+	if err := srv.CheckUpdatesNow(t.Context()); err != nil {
+		t.Fatalf("CheckUpdatesNow: %v", err)
+	}
+
+	info := srv.Info()
+	for _, forbidden := range []string{"tts:supertonic", "stt:whisper_small", "translate:qwen3:8b", "translate:gemma3:4b"} {
+		if _, exists := info.Models[forbidden]; exists {
+			t.Fatalf("expected %q to be filtered out of Info.Models, got %+v", forbidden, info.Models)
+		}
+	}
+	kok, ok := info.Models["tts:kokoro"]
+	if !ok || !kok.UpdateAvailable {
+		t.Fatalf("expected tts:kokoro update flag preserved after CheckUpdatesNow, got %+v", kok)
+	}
+	if _, ok := info.Models["stt:whisper_turbo"]; !ok {
+		t.Fatalf("expected configured stt:whisper_turbo in Info.Models, got %+v", info.Models)
+	}
+	if _, ok := info.Models["translate:gemma4:12b"]; !ok {
+		t.Fatalf("expected configured translate:gemma4:12b in Info.Models, got %+v", info.Models)
+	}
+}
+
+func TestPeerDiscoveryResponderInvisibleToClientDiscovery(t *testing.T) {
+	probeSock, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	port := probeSock.LocalAddr().(*net.UDPAddr).Port
+	_ = probeSock.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	if err := StartPeerDiscoveryResponder(ctx, port, func() DiscoveryBeacon {
+		return DiscoveryBeacon{
+			Name:             "dev-tts-cpu",
+			Port:             8770,
+			State:            StateReady,
+			Capabilities:     Capabilities{TTS: true},
+			AllowedTTSModels: []string{"supertonic", "piper"},
+		}
+	}); err != nil {
+		t.Fatalf("StartPeerDiscoveryResponder: %v", err)
+	}
+
+	cli, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket client: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+	dst := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}
+
+	// Standard desktop client probes must be ignored silently.
+	for _, magic := range []string{DiscoveryMagic, LegacyDiscoveryMagic} {
+		if _, err := cli.WriteTo([]byte(magic), dst); err != nil {
+			t.Fatalf("WriteTo(%s): %v", magic, err)
+		}
+		_ = cli.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+		buf := make([]byte, 2048)
+		if n, _, rErr := cli.ReadFrom(buf); rErr == nil {
+			t.Fatalf("expected peer responder to ignore %q, but received %d bytes: %s", magic, n, string(buf[:n]))
+		}
+	}
+
+	// Primary worker peer probe receives the beacon with Role="peer".
+	if _, err := cli.WriteTo([]byte(PeerDiscoveryMagic), dst); err != nil {
+		t.Fatalf("WriteTo(%s): %v", PeerDiscoveryMagic, err)
+	}
+	_ = cli.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 4096)
+	n, _, err := cli.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("expected reply to %s: %v", PeerDiscoveryMagic, err)
+	}
+	var beacon DiscoveryBeacon
+	if err := json.Unmarshal(buf[:n], &beacon); err != nil {
+		t.Fatalf("unmarshal beacon: %v", err)
+	}
+	if beacon.Role != "peer" || beacon.Name != "dev-tts-cpu" {
+		t.Fatalf("unexpected peer beacon: %+v", beacon)
+	}
+	if !slices.Equal(beacon.AllowedTTSModels, []string{"supertonic", "piper"}) {
+		t.Fatalf("unexpected AllowedTTSModels in beacon: %v", beacon.AllowedTTSModels)
+	}
+}
+
+func TestServerPreloadsConfiguredAllowedTTSModelsOnStart(t *testing.T) {
+	ttsBack := newMockTTSBackend()
+	srv := NewServer(ServerConfig{
+		TTSModels:         []string{"supertonic", "kitten_mini", "piper"},
+		PreloadAllowedTTS: true,
+		TTS:               ttsBack,
+	})
+	srv.Start(t.Context())
+	defer srv.Stop()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		info := srv.Info()
+		if info.Models["tts:supertonic"].Status == ModelStatusReady &&
+			info.Models["tts:kitten_mini"].Status == ModelStatusReady &&
+			info.Models["tts:piper"].Status == ModelStatusReady {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected server Start with PreloadAllowedTTS=true to preload all configured models, got %+v", srv.Info().Models)
+}
+
+func TestServerRejectsDisallowedInlineBlendBeforeEnqueue(t *testing.T) {
+	ttsBack := newMockTTSBackend()
+	autoInstall := true
+	srv := NewServer(ServerConfig{
+		TTSModels:          []string{"kokoro"},
+		AutoInstallMissing: &autoInstall,
+		TTS:                ttsBack,
+	})
+	srv.Start(t.Context())
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	body, err := json.Marshal(SynthesizeRequest{
+		Text:    "hello disallowed blend",
+		VoiceID: "supertonic_blend:custom",
+		Speed:   1.0,
+		Blend: &config.CustomVoiceBlend{
+			Name:    "CPU Mix",
+			Family:  "supertonic",
+			VoiceA:  "supertonic:f1",
+			VoiceB:  "supertonic:m1",
+			WeightB: 0.5,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/v1/tts/synthesize", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/tts/synthesize: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for disallowed inline supertonic blend, got %d", resp.StatusCode)
+	}
+
+	info := srv.Info()
+	if info.ActiveBlends != 0 {
+		t.Fatalf("expected disallowed inline blend not to be registered, got ActiveBlends=%d", info.ActiveBlends)
+	}
+	if _, exists := info.Models["tts:supertonic"]; exists {
+		t.Fatalf("expected disallowed tts:supertonic not to be enqueued, got %+v", info.Models)
+	}
+	ttsBack.mu.Lock()
+	ensureCalls := ttsBack.ensureCount["supertonic"]
+	ttsBack.mu.Unlock()
+	if ensureCalls != 0 {
+		t.Fatalf("expected EnsureModel never called for disallowed supertonic blend, got %d", ensureCalls)
 	}
 }

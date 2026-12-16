@@ -13,14 +13,14 @@ import (
 )
 
 type stubLLMTranslateBackend struct {
-	trDelay   time.Duration
-	trEntered chan struct{}
-	trRelease chan struct{}
-	trActive   atomic.Int32
-	overlap    atomic.Bool
-	lastModel  string
-	lastNumCtx int
-	notReady   bool
+	trDelay      time.Duration
+	trEntered    chan struct{}
+	trRelease    chan struct{}
+	trActive     atomic.Int32
+	overlap      atomic.Bool
+	defaultModel string
+	lastNumCtx   int
+	notReady     bool
 }
 
 func (s *stubLLMTranslateBackend) Translate(_ context.Context, req TranslateRequest) (TranslateResponse, error) {
@@ -41,11 +41,14 @@ func (s *stubLLMTranslateBackend) Chat(_ context.Context, req LLMChatRequest) (L
 	if s.trActive.Load() > 0 {
 		s.overlap.Store(true)
 	}
-	s.lastModel = req.Model
+	model := s.defaultModel
+	if model == "" {
+		model = "gemma4:12b"
+	}
 	s.lastNumCtx = req.NumCtx
 	return LLMChatResponse{
 		Content:  "summary ok",
-		Model:    req.Model,
+		Model:    model,
 		Provider: "Stub",
 	}, nil
 }
@@ -255,11 +258,10 @@ func TestServerLLMChatModelReadinessAndOwnership(t *testing.T) {
 	defer func() { _ = cli.Close() }()
 
 	_, err = cli.LLMChat(context.Background(), LLMChatRequest{
-		Model:    "  gemma4:12b  ",
 		Messages: []LLMChatMessage{{Role: "user", Content: "hi"}},
 	})
 	if !errors.Is(err, ErrModelNotReady) {
-		t.Fatalf("expected ErrModelNotReady for padded default model, got %v", err)
+		t.Fatalf("expected ErrModelNotReady when worker Translate model not ready, got %v", err)
 	}
 
 	// 2. Standalone ServerConfig{LLM: ...} without Translate must not block on Translate readiness.
@@ -355,7 +357,7 @@ func TestClientLLMChatRejectsCrossOriginRedirectAndPreservesOnlineOnTimeout(t *t
 }
 
 func TestServerLLMChatIgnoresClientModelAndNumCtxOverrides(t *testing.T) {
-	backend := &stubLLMTranslateBackend{}
+	backend := &stubLLMTranslateBackend{defaultModel: "gemma4:12b"}
 	srv := NewServer(ServerConfig{
 		TranslateModel: "gemma4:12b",
 		Translate:      backend,
@@ -369,18 +371,92 @@ func TestServerLLMChatIgnoresClientModelAndNumCtxOverrides(t *testing.T) {
 	}
 	defer func() { _ = cli.Close() }()
 
-	res, err := cli.LLMChat(context.Background(), LLMChatRequest{
-		Model:    "other-model:70b",
-		NumCtx:   16384,
-		Messages: []LLMChatMessage{{Role: "user", Content: "hi"}},
-	})
+	// Even if a legacy wire payload sends "model" and "num_ctx", the server ignores both and uses its configured model.
+	rawResp, err := cli.DoStreamRequest(
+		context.Background(),
+		http.MethodPost,
+		"/v1/llm/chat",
+		bytes.NewBufferString(`{"model":"other-model:70b","num_ctx":16384,"messages":[{"role":"user","content":"hi"}]}`),
+		"application/json",
+		nil,
+	)
 	if err != nil {
-		t.Fatalf("LLMChat: %v", err)
+		t.Fatalf("DoStreamRequest: %v", err)
 	}
-	if res.Model != "gemma4:12b" || backend.lastModel != "gemma4:12b" {
-		t.Fatalf("expected server-configured model gemma4:12b, got resp=%q backend=%q", res.Model, backend.lastModel)
+	bodyBytes, _ := io.ReadAll(rawResp.Body)
+	_ = rawResp.Body.Close()
+	if rawResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d: %s", rawResp.StatusCode, string(bodyBytes))
+	}
+	if !bytes.Contains(bodyBytes, []byte(`"model":"gemma4:12b"`)) {
+		t.Fatalf("expected server-configured model gemma4:12b in response, got %s", string(bodyBytes))
 	}
 	if backend.lastNumCtx != 0 {
 		t.Fatalf("expected client NumCtx override cleared to 0, got %d", backend.lastNumCtx)
+	}
+}
+
+func TestServerDedicatedLLMBypassesPriorityGate(t *testing.T) {
+	trEntered := make(chan struct{})
+	trRelease := make(chan struct{})
+	backend := &stubLLMTranslateBackend{
+		trEntered: trEntered,
+		trRelease: trRelease,
+	}
+	llmBackend := &stubLLMTranslateBackend{}
+	srv := NewServer(ServerConfig{
+		TranslateModel: "gemma4:12b",
+		Translate:      backend,
+		LLM:            llmBackend,
+		DedicatedLLM:   true,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	cli, err := NewClient(ts.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	trDone := make(chan error, 1)
+	go func() {
+		resp, tErr := cli.DoStreamRequest(
+			context.Background(),
+			http.MethodPost,
+			"/v1/translate",
+			bytes.NewBufferString(`{"text":"hola","target_lang":"en"}`),
+			"application/json",
+			nil,
+		)
+		if resp != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if tErr == nil && resp.StatusCode != http.StatusOK {
+				tErr = errors.New(resp.Status)
+			}
+		}
+		trDone <- tErr
+	}()
+
+	select {
+	case <-trEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Translate to enter backend")
+	}
+
+	res, err := cli.LLMChat(context.Background(), LLMChatRequest{
+		Messages: []LLMChatMessage{{Role: "user", Content: "summarize"}},
+	})
+	if err != nil {
+		t.Fatalf("expected DedicatedLLM Chat to run without blocking on Translate, got %v", err)
+	}
+	if res.Content != "summary ok" {
+		t.Fatalf("unexpected response: %+v", res)
+	}
+
+	close(trRelease)
+	if err := <-trDone; err != nil {
+		t.Fatalf("Translate failed: %v", err)
 	}
 }

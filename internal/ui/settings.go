@@ -34,6 +34,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/bots"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
+	"github.com/mrpoundsign/TownCrier/pkg/remote"
 	"github.com/mrpoundsign/TownCrier/pkg/stt"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
@@ -326,6 +327,7 @@ type SettingsView struct {
 	translationIgnorePreviewLbl          *widget.Label
 	translationIgnoreRefresh             func()
 	translationRoutingSelect             *widget.Select
+	translationRoutingHeader             *fyne.Container
 	translationChainDesc                 *widget.Label
 	translationNodesBox                  *fyne.Container
 	translationRemoteBadgeBg             *canvas.Rectangle
@@ -395,9 +397,20 @@ type SettingsView struct {
 	rulesMentionSoundSummaryLbl          *widget.Label
 	presetSelect                         *widget.Select
 	kokoroModeSelect                     *widget.Select
+	kokoroLocalRuntimeBox                *fyne.Container
+	kokoroRemoteHintLbl                  *widget.Label
+	ttsLocalPresetBox                    *fyne.Container
+	ttsRemotePresetBox                   *fyne.Container
+	ttsRemotePresetDescLbl               *widget.Label
+	ttsLocalPacksBox                     *fyne.Container
+	ttsRemotePacksBox                    *fyne.Container
+	ttsRemotePacksListBox                *fyne.Container
+	ttsLocalTuningBox                    *fyne.Container
+	ttsLocalUpdatesBox                   *fyne.Container
 	threadsSlider                        *widget.Slider
 	idleSelect                           *widget.Select
 	modelChecks                          map[string]*widget.Check
+	modelOriginSlots                     map[string]*fyne.Container
 	modelUpdateStatuses                  map[string]tts.ModelUpdateStatus
 	modelUpdatesStatusLbl                *widget.Label
 	checkModelUpdatesBtn                 *widget.Button
@@ -467,11 +480,9 @@ type SettingsView struct {
 	remoteEndpointEntry                  *widget.Entry
 	remoteTokenEntry                     *widget.Entry
 	remoteOffloadTTSCheck                *widget.Check
-	remoteTTSModelChecks                 map[string]*widget.Check
-	remoteTTSModelsBox                   fyne.CanvasObject
-	remoteTTSPresetGPUOnlyBtn            *widget.Button
-	remoteTTSPresetAllBtn                *widget.Button
+	remoteTTSModelsLbl                   *widget.Label
 	remoteOffloadSTTCheck                *widget.Check
+	remoteSTTModelLbl                    *widget.Label
 	remoteOffloadTranslateCheck          *widget.Check
 	remoteTranslateModelLbl              *widget.Label
 	remoteFallbackCheck                  *widget.Check
@@ -497,7 +508,13 @@ type SettingsView struct {
 	vsSTTStatusDot          *canvas.Image
 	vsSTTStatusLabel        *widget.Label
 	vsModelSelect           *widget.Select
+	vsModelOriginSlot       *fyne.Container
+	vsLocalOriginSlot       *fyne.Container
 	vsModelStatusLabel      *widget.Label
+	vsRemoteStatusLabel     *widget.Label
+	vsRemoteSummaryLbl      *widget.Label
+	vsRemoteStatusBox       *fyne.Container
+	vsLocalWhisperBox       *fyne.Container
 	vsDownloadModelBtn      *widget.Button
 	vsComputeDeviceSelect   *widget.Select
 	vsComputeRefreshBtn     *widget.Button
@@ -513,9 +530,20 @@ type SettingsView struct {
 	vdWakeTestBtn           *widget.Button
 	vdResponseVoiceLabel    *widget.Label
 	vdLastHeardLabel        *widget.Label
-	speechWakeCard          *SectionCard
-	speechLangCard          *SectionCard
-	vsSpokenAddSelect       *widget.Select
+	speechWakeCard           *SectionCard
+	speechLangCard           *SectionCard
+	speechVocabCard          *SectionCard
+	vsVocabTermsEntry        *widget.Entry
+	vsAutoSeedChattersCheck  *widget.Check
+	vsAutoSeedVoiceCmdsCheck *widget.Check
+	vsRollingContextCheck    *widget.Check
+	vsAliasSpokenEntry       *ScrollPassEntry
+	vsAliasCanonicalEntry    *ScrollPassEntry
+	vsAliasListBox           *fyne.Container
+	vsRefreshAliasList       func()
+	vsPromptPreviewLabel     *widget.Label
+	vsRefreshPromptPreview   func()
+	vsSpokenAddSelect        *widget.Select
 	vsAddSpokenBtn          *widget.Button
 	vsSpokenListBox         *fyne.Container
 	vsRefreshSpokenList     func()
@@ -593,6 +621,7 @@ func NewSettingsView(w fyne.Window, cfg *config.Config, player audio.Player, eng
 		voiceDetectionEnabled: voiceDetectionOn,
 		voiceSubtitlesEnabled: voiceSubOn,
 		modelChecks:           make(map[string]*widget.Check),
+		modelOriginSlots:      make(map[string]*fyne.Container),
 	}
 }
 
@@ -4625,7 +4654,7 @@ func (v *SettingsView) buildGlobalVoiceCard() *SectionCard {
 	voiceActionRow := container.NewBorder(
 		nil,
 		nil,
-		nil,
+		v.globalVoiceField.OriginSlot,
 		container.NewHBox(previewVoiceBtn, v.globalVoiceField.EditBtn),
 		v.globalVoiceField.Label,
 	)
@@ -6046,6 +6075,10 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 	v.kokoroModeSelect = kokoroModeSelect
 	gpuHintLbl := widget.NewLabel("")
 	gpuHintLbl.Wrapping = fyne.TextWrapWord
+	kokoroRemoteHintLbl := widget.NewLabel("")
+	kokoroRemoteHintLbl.Wrapping = fyne.TextWrapWord
+	kokoroRemoteHintLbl.Hide()
+	v.kokoroRemoteHintLbl = kokoroRemoteHintLbl
 	kokoroModeBadgeSlot := container.NewHBox()
 
 	syncKokoroRuntimeUI = func() {
@@ -6060,18 +6093,48 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		} else if hasGPUProv {
 			opts = []string{kokoroModeLabelGPU, kokoroModeLabelCPUFast, kokoroModeLabelCPULowRAM}
 		}
+		conn, rc, info := v.connectedRemoteInfo()
+		isRemoteKokoro := isTTSFamilyRemote(cfg, conn, info, tts.ModelKokoro)
 		wasSyncing := syncingControls
 		syncingControls = true
 		kokoroModeSelect.SetOptions(opts)
 		kokoroModeSelect.SetSelected(kokoroModeLabel(effMode, hw.GPUProvider))
 		syncingControls = wasSyncing
-
-		if hasGPUProv {
-			gpuHintLbl.SetText("GPU mode uses both GPU VRAM and system RAM. Choose CPU (Faster) or CPU (Low RAM) to keep 0 MB VRAM used (restart TownCrier after switching off GPU to fully release driver memory).")
+		if isRemoteKokoro {
+			kokoroModeSelect.Disable()
+		} else if enabled := cfg.TTS.EffectiveEnabledModels(); slices.Contains(enabled, tts.ModelKokoro) || slices.Contains(enabled, tts.ModelKokoroIntl) {
+			kokoroModeSelect.Enable()
 		} else {
+			kokoroModeSelect.Disable()
+		}
+
+		remoteHint := "Managed by remote server (" + firstNonEmpty(strings.TrimSpace(rc.EndpointURL), "LAN GPU") + ") — local Kokoro GPU/CPU compute mode is not used."
+		kokoroRemoteHintLbl.SetText(remoteHint)
+
+		switch {
+		case isRemoteKokoro:
+			gpuHintLbl.SetText(remoteHint)
+		case hasGPUProv:
+			gpuHintLbl.SetText("GPU mode uses both GPU VRAM and system RAM. Choose CPU (Faster) or CPU (Low RAM) to keep 0 MB VRAM used (restart TownCrier after switching off GPU to fully release driver memory).")
+		default:
 			gpuHintLbl.SetText("This build runs Kokoro on your CPU (0 GPU memory used). Choose CPU (Faster) if your PC has 16+ GB RAM, CPU (Low RAM) to save ~600 MB RAM, or use Supertonic for instant CPU voices.")
 		}
 
+		if v.kokoroLocalRuntimeBox != nil {
+			if isRemoteKokoro {
+				v.kokoroLocalRuntimeBox.Hide()
+				kokoroRemoteHintLbl.Show()
+			} else {
+				v.kokoroLocalRuntimeBox.Show()
+				kokoroRemoteHintLbl.Hide()
+			}
+		}
+
+		if isRemoteKokoro {
+			kokoroModeBadgeSlot.Objects = nil
+			kokoroModeBadgeSlot.Refresh()
+			return
+		}
 		var modeText string
 		var modeTone badgeTone
 		switch {
@@ -6143,8 +6206,17 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 	// --- Voice Model Pack Checkboxes ---
 	modelChecks := make(map[string]*widget.Check, len(tts.AllModelFamilies))
 	modelBadgeSlots := make(map[string]*fyne.Container, len(tts.AllModelFamilies))
+	modelOriginSlots := make(map[string]*fyne.Container, len(tts.AllModelFamilies))
 	v.modelChecks = modelChecks
+	v.modelOriginSlots = modelOriginSlots
 	modelPackRows := container.NewVBox()
+
+	presetDisplayDesc := func(p tts.PresetSpec) string {
+		if p.ID == tts.PresetCustom {
+			return "Customize GPU acceleration, CPU threads, and voice packs in the Model Packs & Tuning tab."
+		}
+		return p.Description
+	}
 
 	v.modelUpdateStatuses = tts.InspectAllLocalModelStatuses(v.modelDir, v.currentConfig().TTS.NeedsKokoroFP32())
 	v.modelUpdatesStatusLbl = widget.NewLabel("")
@@ -6208,43 +6280,155 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		}
 	}
 
-	refreshPackLabels := func() {
-		cfg := v.currentConfig()
-		localSt := tts.InspectAllLocalModelStatuses(v.modelDir, cfg.TTS.NeedsKokoroFP32())
-		v.mu.Lock()
-		if v.modelUpdateStatuses == nil {
-			v.modelUpdateStatuses = localSt
-		} else {
-			for k, lst := range localSt {
-				if prev, ok := v.modelUpdateStatuses[k]; ok && prev.UpdateAvailable && lst.Installed {
-					// Preserve remote-detected update flag until updated
-					v.modelUpdateStatuses[k] = prev
-				} else {
-					v.modelUpdateStatuses[k] = lst
+		refreshPackLabels := func() {
+			cfg := v.currentConfig()
+			localSt := tts.InspectAllLocalModelStatuses(v.modelDir, cfg.TTS.NeedsKokoroFP32())
+			v.mu.Lock()
+			if v.modelUpdateStatuses == nil {
+				v.modelUpdateStatuses = localSt
+			} else {
+				for k, lst := range localSt {
+					if prev, ok := v.modelUpdateStatuses[k]; ok && prev.UpdateAvailable && lst.Installed {
+						// Preserve remote-detected update flag until updated
+						v.modelUpdateStatuses[k] = prev
+					} else {
+						v.modelUpdateStatuses[k] = lst
+					}
 				}
 			}
-		}
-		v.mu.Unlock()
+			v.mu.Unlock()
 
-		for _, spec := range tts.AllModelFamilies {
-			if chk, ok := modelChecks[spec.ID]; ok {
-				chk.SetText(formatPackCheckLabel(spec))
-				chk.Refresh()
+			conn, rc, info := v.connectedRemoteInfo()
+			strict, allowedSet := effectiveRemoteAllowedTTSSet(cfg, conn, info)
+
+			for _, spec := range tts.AllModelFamilies {
+				if originSlot, ok := modelOriginSlots[spec.ID]; ok {
+					originSlot.Objects = []fyne.CanvasObject{newOriginBadgePill(originLocal, "Local")}
+					originSlot.Refresh()
+				}
+				if chk, ok := modelChecks[spec.ID]; ok {
+					chk.SetText(formatPackCheckLabel(spec))
+					chk.Enable()
+					chk.Refresh()
+				}
+				if slot, ok := modelBadgeSlots[spec.ID]; ok {
+					bText, bTone, _ := formatPackBadge(spec)
+					slot.Objects = []fyne.CanvasObject{NewBadgePill(bText, bTone)}
+					slot.Refresh()
+				}
 			}
-			if slot, ok := modelBadgeSlots[spec.ID]; ok {
-				bText, bTone, _ := formatPackBadge(spec)
-				slot.Objects = []fyne.CanvasObject{NewBadgePill(bText, bTone)}
-				slot.Refresh()
+			if v.ttsRemotePacksListBox != nil {
+				v.ttsRemotePacksListBox.Objects = nil
+				if strict {
+					if conn && len(allowedSet) == 0 {
+						noTTSLbl := widget.NewLabel("Text-to-Speech is not enabled on the connected remote server.")
+						noTTSLbl.Wrapping = fyne.TextWrapWord
+						v.ttsRemotePacksListBox.Add(container.NewThemeOverride(noTTSLbl, sharedMutedTextTheme))
+					} else {
+						for _, spec := range tts.AllModelFamilies {
+							canon := canonicalRemoteTTSFamily(spec.ID)
+							if !allowedSet[canon] {
+								continue
+							}
+							var mState remote.ModelState
+							hasState := false
+							if conn && len(info.Models) > 0 {
+								mState, hasState = info.Models[remote.ModelKey(remote.ModelKindTTS, canon)]
+							}
+							summaryLbl := widget.NewLabel(spec.Summary)
+							summaryLbl.Wrapping = fyne.TextWrapWord
+							titleLbl := widget.NewLabelWithStyle(spec.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+							titleLbl.Truncation = fyne.TextTruncateEllipsis
+							rowHead := container.NewBorder(
+								nil, nil,
+								NewModelColorBadge(spec.ID, "", false),
+								container.NewHBox(
+									newOriginBadgePill(originRemote, "Remote"),
+									formatRemotePackStatusPill(conn, hasState, mState),
+								),
+								titleLbl,
+							)
+							v.ttsRemotePacksListBox.Add(NewRowCard(container.NewVBox(
+								rowHead,
+								indentLeft(22, container.NewThemeOverride(summaryLbl, sharedMutedTextTheme)),
+							)))
+						}
+					}
+				}
+				v.ttsRemotePacksListBox.Refresh()
+			}
+			if presetSelect != nil {
+				if strict {
+					presetSelect.Disable()
+					presetDescLabel.SetText("Locked while Remote TTS offload is active — voice models are managed by your remote server.")
+				} else {
+					presetSelect.Enable()
+					activePreset := tts.PresetByID(cfg.TTS.Preset)
+					if cfg.TTS.Preset == tts.PresetCustom {
+						for _, p := range tts.HardwarePresets {
+							if p.ID == tts.PresetCustom {
+								activePreset = p
+								break
+							}
+						}
+					}
+					presetDescLabel.SetText(presetDisplayDesc(activePreset))
+				}
+			}
+			if v.ttsRemotePresetDescLbl != nil {
+				host := firstNonEmpty(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rc.EndpointURL), "http://"), "https://"), "remote server")
+				v.ttsRemotePresetDescLbl.SetText(fmt.Sprintf("Voice models run on your remote server (%s) and stay loaded automatically — local presets, downloads, and RAM/VRAM estimates do not apply.", host))
+			}
+			if v.ttsLocalPresetBox != nil {
+				if strict {
+					v.ttsLocalPresetBox.Hide()
+				} else {
+					v.ttsLocalPresetBox.Show()
+				}
+			}
+			if v.ttsRemotePresetBox != nil {
+				if strict {
+					v.ttsRemotePresetBox.Show()
+				} else {
+					v.ttsRemotePresetBox.Hide()
+				}
+			}
+			if v.ttsLocalPacksBox != nil {
+				if strict {
+					v.ttsLocalPacksBox.Hide()
+				} else {
+					v.ttsLocalPacksBox.Show()
+				}
+			}
+			if v.ttsRemotePacksBox != nil {
+				if strict {
+					v.ttsRemotePacksBox.Show()
+				} else {
+					v.ttsRemotePacksBox.Hide()
+				}
+			}
+			if v.ttsLocalUpdatesBox != nil {
+				if strict {
+					v.ttsLocalUpdatesBox.Hide()
+				} else {
+					v.ttsLocalUpdatesBox.Show()
+				}
+			}
+			if v.ttsLocalTuningBox != nil {
+				if strict {
+					v.ttsLocalTuningBox.Hide()
+				} else {
+					v.ttsLocalTuningBox.Show()
+				}
+			}
+			if v.modelStatus != nil {
+				v.modelStatus.SetText(v.formatModelStatusText())
+			}
+			syncModelUpdateControls()
+			if syncKokoroRuntimeUI != nil {
+				syncKokoroRuntimeUI()
 			}
 		}
-		if v.modelStatus != nil {
-			v.modelStatus.SetText(v.formatModelStatusText())
-		}
-		syncModelUpdateControls()
-		if syncKokoroRuntimeUI != nil {
-			syncKokoroRuntimeUI()
-		}
-	}
 	v.refreshPackLabels = refreshPackLabels
 
 	v.checkModelUpdatesBtn = widget.NewButtonWithIcon("Check for Voice Updates", theme.ViewRefreshIcon(), func() {
@@ -6314,12 +6498,6 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 	v.updateModelsBtn.Importance = widget.HighImportance
 	syncModelUpdateControls()
 
-	presetDisplayDesc := func(p tts.PresetSpec) string {
-		if p.ID == tts.PresetCustom {
-			return "Customize GPU acceleration, CPU threads, and voice packs in the Model Packs & Tuning tab."
-		}
-		return p.Description
-	}
 	syncWidgetsFromConfig := func() {
 		cfg := v.currentConfig()
 		syncingControls = true
@@ -6403,12 +6581,23 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		bText, bTone, _ := formatPackBadge(famSpec)
 		badgeSlot := container.NewHBox(NewBadgePill(bText, bTone))
 		modelBadgeSlots[famSpec.ID] = badgeSlot
+		originSlot := container.NewHBox(newOriginBadgePill(originLocal, "Local"))
+		modelOriginSlots[famSpec.ID] = originSlot
 
 		chk.OnChanged = func(checked bool) {
 			if v.initializing || syncingControls {
 				return
 			}
 			cfg := v.currentConfig()
+			conn, _, info := v.connectedRemoteInfo()
+			if strict, allowedSet := effectiveRemoteAllowedTTSSet(cfg, conn, info); strict && checked && !allowedSet[canonicalRemoteTTSFamily(famSpec.ID)] {
+				syncingControls = true
+				chk.SetChecked(false)
+				chk.Disable()
+				syncingControls = false
+				v.setStatus("Warning: Locked while Remote TTS is active — only server-supported models can be enabled.")
+				return
+			}
 
 			var selectedModels []string
 			for _, s := range tts.AllModelFamilies {
@@ -6490,9 +6679,9 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		}
 
 		colorDot := NewModelColorBadge(famSpec.ID, "", false)
-		rightBadges := fyne.CanvasObject(badgeSlot)
+		rightBadges := container.NewHBox(originSlot, badgeSlot)
 		if famSpec.ID == tts.ModelKokoro {
-			rightBadges = container.NewHBox(kokoroModeBadgeSlot, badgeSlot)
+			rightBadges = container.NewHBox(originSlot, kokoroModeBadgeSlot, badgeSlot)
 		}
 		checkHeader := container.NewBorder(nil, nil, colorDot, rightBadges, chk)
 		bodyItems := []fyne.CanvasObject{
@@ -6502,9 +6691,14 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		if famSpec.ID == tts.ModelKokoro {
 			modeLbl := widget.NewLabel("Kokoro Speed & Memory:")
 			modeRow := container.NewBorder(nil, nil, modeLbl, nil, kokoroModeSelect)
-			bodyItems = append(bodyItems,
+			localRuntimeBox := container.NewVBox(
 				indentLeft(22, modeRow),
 				indentLeft(22, container.NewThemeOverride(gpuHintLbl, sharedSubtleTextTheme)),
+			)
+			v.kokoroLocalRuntimeBox = localRuntimeBox
+			bodyItems = append(bodyItems,
+				localRuntimeBox,
+				indentLeft(22, container.NewThemeOverride(kokoroRemoteHintLbl, sharedSubtleTextTheme)),
 			)
 		}
 		modelPackRows.Add(NewRowCard(container.NewVBox(bodyItems...)))
@@ -6515,6 +6709,12 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 			return
 		}
 		cfg := v.currentConfig()
+		conn, _, info := v.connectedRemoteInfo()
+		if strict, _ := effectiveRemoteAllowedTTSSet(cfg, conn, info); strict {
+			syncWidgetsFromConfig()
+			v.setStatus("Performance presets are locked while Remote TTS offload is active.")
+			return
+		}
 		pSpec, ok := tts.PresetByLabel(selected)
 		if !ok {
 			return
@@ -6678,8 +6878,7 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 	})
 	openPacksBtn.Importance = widget.LowImportance
 
-	hwContent := container.NewVBox(
-		container.NewThemeOverride(v.modelStatus, sharedSubtleTextTheme),
+	localPresetBox := container.NewVBox(
 		NewSubsectionHeader("Performance Preset"),
 		NewRowCard(container.NewVBox(
 			presetRow,
@@ -6687,23 +6886,134 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		)),
 		metersBox,
 	)
+	v.ttsLocalPresetBox = localPresetBox
 
-	packsContent := container.NewVBox(
-		NewSubsectionHeader("Enabled Voice Model Packs"),
-		modelPackRows,
+	remotePresetDescLbl := widget.NewLabel("All enabled voice packs run on your remote server — local performance presets, downloads, and RAM/VRAM estimates do not apply.")
+	remotePresetDescLbl.Wrapping = fyne.TextWrapWord
+	v.ttsRemotePresetDescLbl = remotePresetDescLbl
+	remoteSettingsBtn := widget.NewButtonWithIcon("Remote Settings", theme.SettingsIcon(), func() {
+		v.OpenRemoteProcessingTab()
+	})
+	remoteSettingsBtn.Importance = widget.LowImportance
+	remotePresetBox := NewRowCard(container.NewBorder(
+		nil,
+		nil,
+		newOriginBadgePill(originRemote, "Remote"),
+		remoteSettingsBtn,
+		remotePresetDescLbl,
+	))
+	remotePresetWrap := container.NewVBox(remotePresetBox)
+	remotePresetWrap.Hide()
+	v.ttsRemotePresetBox = remotePresetWrap
+
+	localUpdatesBox := container.NewVBox(
 		modelUpdatesActionRow,
 		v.modelUpdatesStatusLbl,
+	)
+	v.ttsLocalUpdatesBox = localUpdatesBox
+
+	localTuningBox := container.NewVBox(
 		NewSubsectionHeader("CPU & Memory Tuning"),
 		NewSubgroupBox(container.NewVBox(threadsRow, idleRow)),
 	)
+	v.ttsLocalTuningBox = localTuningBox
+
+	remotePacksSettingsBtn := widget.NewButtonWithIcon("Remote Settings", theme.SettingsIcon(), func() {
+		v.OpenRemoteProcessingTab()
+	})
+	remotePacksSettingsBtn.Importance = widget.LowImportance
+	remotePacksNote := widget.NewLabel("Available server models stay loaded automatically — choose any voice in these packs without local downloads.")
+	remotePacksNote.Wrapping = fyne.TextWrapWord
+	v.ttsRemotePacksListBox = container.NewVBox()
+	remotePacksBox := container.NewVBox(
+		container.NewBorder(nil, nil, NewSubsectionHeader("Remote Voice Models (Managed by Server)"), remotePacksSettingsBtn, widget.NewLabel("")),
+		container.NewThemeOverride(remotePacksNote, sharedSubtleTextTheme),
+		v.ttsRemotePacksListBox,
+	)
+	remotePacksBox.Hide()
+	v.ttsRemotePacksBox = remotePacksBox
+
+	localPacksBox := container.NewVBox(
+		NewSubsectionHeader("Enabled Voice Model Packs"),
+		modelPackRows,
+		localUpdatesBox,
+		localTuningBox,
+	)
+	v.ttsLocalPacksBox = localPacksBox
+
+	hwContent := container.NewVBox(
+		container.NewThemeOverride(v.modelStatus, sharedSubtleTextTheme),
+		localPresetBox,
+		remotePresetWrap,
+	)
+
+	packsContent := container.NewVBox(
+		remotePacksBox,
+		localPacksBox,
+	)
+
+	refreshPackLabels()
 
 	hwCard := NewSectionCard("TTS Hardware Presets & Impact", "Configure performance presets, CPU/GPU tradeoffs, and RAM footprint", hwContent)
 	packsCard := NewSectionCard("Voice Model Packs & Downloads", "Enable neural voice model packs and check for model updates", packsContent)
 	return hwCard, packsCard
 }
 
+func formatRemotePackStatusPill(conn bool, hasState bool, st remote.ModelState) fyne.CanvasObject {
+	if !conn {
+		return NewBadgePill("Connecting...", badgeSlate)
+	}
+	if !hasState {
+		return NewBadgePill("Available on Server", badgeSlate)
+	}
+	switch st.Status {
+	case remote.ModelStatusReady:
+		prov := strings.TrimSpace(st.Provider)
+		switch {
+		case prov == "":
+			return NewBadgePill("Ready", badgeEmerald)
+		case strings.EqualFold(prov, "cuda"):
+			return NewBadgePill("Ready (CUDA)", badgeEmerald)
+		default:
+			clean := strings.ReplaceAll(prov, " (peer: ", " · ")
+			clean = strings.TrimSuffix(clean, ")")
+			clean = strings.Replace(clean, "cpu ", "CPU ", 1)
+			return NewBadgePill("Ready ("+clean+")", badgeEmerald)
+		}
+	case remote.ModelStatusDownloading:
+		return NewBadgePill(fmt.Sprintf("Downloading (%d%%)", st.ProgressPct), badgeSky)
+	case remote.ModelStatusLoading, remote.ModelStatusQueued:
+		return NewBadgePill("Loading...", badgeSky)
+	case remote.ModelStatusUpdating:
+		return NewBadgePill("Updating...", badgeAmber)
+	case remote.ModelStatusError:
+		return NewBadgePill("Error", badgeAmber)
+	default:
+		return NewBadgePill("Available on Server", badgeSlate)
+	}
+}
+
 func (v *SettingsView) formatModelStatusText() string {
 	cfg := v.currentConfig()
+	conn, rc, info := v.connectedRemoteInfo()
+	strict, allowedSet := effectiveRemoteAllowedTTSSet(cfg, conn, info)
+	if strict {
+		var remNames []string
+		for _, spec := range tts.AllModelFamilies {
+			if spec.ID == tts.ModelKokoroIntl {
+				continue
+			}
+			if allowedSet[canonicalRemoteTTSFamily(spec.ID)] {
+				remNames = append(remNames, spec.ShortName)
+			}
+		}
+		host := firstNonEmpty(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rc.EndpointURL), "http://"), "https://"), "remote server")
+		if len(remNames) == 0 {
+			return "Active Remote Packs: None  •  Server: " + host
+		}
+		return fmt.Sprintf("Active Remote Packs: %s  •  Server: %s", strings.Join(remNames, ", "), host)
+	}
+
 	enabled := cfg.TTS.EffectiveEnabledModels()
 	names := make([]string, 0, len(enabled))
 	for _, id := range enabled {
@@ -6785,12 +7095,16 @@ func (v *SettingsView) rollbackTTSConfig(prevModels []string, prevPreset string,
 
 func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
 	curCfg := v.currentConfig()
-	if curCfg.EffectiveRemoteEnabled() && len(curCfg.EffectiveRemoteTTSModels(tts.CollectRequiredTTSModels(curCfg))) > 0 &&
-		v.session != nil && v.session.RemoteClient() != nil {
+	if curCfg.EffectiveRemoteTTSEnabled() && v.session != nil && v.session.RemoteClient() != nil &&
+		len(v.session.ResolveRemoteTTSModels(curCfg)) > 0 {
 		v.reloadRemoteTTSEngine(curCfg, onDoneUI)
 		return
 	}
 
+	v.reloadLocalTTSEngine(onDoneUI)
+}
+
+func (v *SettingsView) reloadLocalTTSEngine(onDoneUI func()) {
 	// Skip background model downloads/reloads in headless unit tests where base modelDir is not populated
 	if !tts.IsAnyModelFamilyInstalled(v.modelDir) {
 		return
@@ -9380,7 +9694,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 
 			remLeft := container.NewHBox(
 				NewBadgePill("Primary", badgeEmerald),
-				NewBadgePill("LAN", badgeSky),
+				newOriginBadgePill(originRemote, "Remote"),
 				widget.NewLabelWithStyle(fmt.Sprintf("Remote Processing (%s • %s)", host, model), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 			)
 			v.translationNodesBox.Add(NewRowCard(container.NewBorder(nil, nil, remLeft, container.NewHBox(remRight...), widget.NewLabel(""))))
@@ -9391,6 +9705,25 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 			v.remoteUIMu.Unlock()
 		}
 
+		strictBypassed := remoteActive && !cur.Remote.FallbackToLocal
+		if v.translationRoutingHeader != nil {
+			if strictBypassed {
+				v.translationRoutingHeader.Hide()
+			} else {
+				v.translationRoutingHeader.Show()
+			}
+		}
+		if strictBypassed && v.translationSelectedNode != "" {
+			v.translationSelectedNode = ""
+			v.syncTranslationProviderFields()
+		}
+		if strictBypassed {
+			noteLbl := widget.NewLabel("Local & cloud fallback providers are hidden because Offline Fallback is disabled in Remote Processing.")
+			noteLbl.Wrapping = fyne.TextWrapWord
+			v.translationNodesBox.Add(container.NewThemeOverride(noteLbl, sharedSubtleTextTheme))
+			v.translationNodesBox.Refresh()
+			return
+		}
 		for idx, entry := range tCfg.Providers {
 			rowIdx := idx
 			nodeEntry := entry
@@ -9400,6 +9733,9 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 			iconRes, badgeText, tipText := FormatTranslationNodeStatus(nodeEntry, st, now)
 
 			dragGrip := newNodeDragHandle(func(deltaSteps int) {
+				if strictBypassed {
+					return
+				}
 				moveNode(rowIdx, deltaSteps)
 			})
 
@@ -9407,19 +9743,19 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 				moveNode(rowIdx, -1)
 			})
 			upBtn.Importance = widget.LowImportance
-			if rowIdx == 0 {
+			if rowIdx == 0 || strictBypassed {
 				upBtn.Disable()
 			}
 			downBtn := widget.NewButtonWithIcon("", theme.MoveDownIcon(), func() {
 				moveNode(rowIdx, 1)
 			})
 			downBtn.Importance = widget.LowImportance
-			if rowIdx == len(tCfg.Providers)-1 {
+			if rowIdx == len(tCfg.Providers)-1 || strictBypassed {
 				downBtn.Disable()
 			}
 
 			rankTone := badgeSlate
-			if nodeEntry.Enabled {
+			if !strictBypassed && nodeEntry.Enabled {
 				rankTone = badgeSky
 			}
 			rankLbl := NewBadgePill(fmt.Sprintf("#%d", rowIdx+1), rankTone)
@@ -9433,6 +9769,9 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 				}
 			})
 			enableChk.Checked = nodeEntry.Enabled
+			if strictBypassed {
+				enableChk.Disable()
+			}
 
 			hoverIcon := &hoverIconWidget{
 				res:     iconRes,
@@ -9443,7 +9782,10 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 			hoverIcon.ExtendBaseWidget(hoverIcon)
 
 			statusTone := badgeSlate
-			if nodeEntry.Enabled {
+			if strictBypassed {
+				badgeText = "Bypassed (Remote Only)"
+				statusTone = badgeSlate
+			} else if nodeEntry.Enabled {
 				if st.InBackoff(now) {
 					statusTone = badgeAmber
 				} else {
@@ -9451,7 +9793,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 				}
 			}
 
-			isConfiguring := v.translationSelectedNode == prov
+			isConfiguring := !strictBypassed && v.translationSelectedNode == prov
 			cfgBtnLabel := "Configure"
 			cfgBtnIcon := theme.SettingsIcon()
 			cfgBtnImp := widget.MediumImportance
@@ -9475,9 +9817,21 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 				}
 			})
 			cfgBtn.Importance = cfgBtnImp
+			if strictBypassed {
+				cfgBtn.Disable()
+			}
 
-			rightControls := []fyne.CanvasObject{hoverIcon, NewBadgePill(badgeText, statusTone)}
-			if st.InBackoff(now) {
+			originPill := newOriginBadgePill(originCloud, "Cloud")
+			if prov == config.TranslationProviderOllama {
+				originPill = newOriginBadgePill(originLocal, "Local")
+			}
+
+			rightControls := []fyne.CanvasObject{hoverIcon}
+			if remoteActive && cur.Remote.FallbackToLocal && nodeEntry.Enabled {
+				rightControls = append(rightControls, NewBadgePill("Offline Fallback", badgeAmber))
+			}
+			rightControls = append(rightControls, NewBadgePill(badgeText, statusTone))
+			if !strictBypassed && st.InBackoff(now) {
 				resetNodeBtn := widget.NewButtonWithIcon("Reset", theme.ViewRefreshIcon(), func() {
 					if v.session != nil && v.session.Translator() != nil {
 						v.session.Translator().ResetProviderBackoff(prov)
@@ -9496,6 +9850,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 				newPaddingBox(0, 0, 4, 0, upBtn),
 				newPaddingBox(0, 0, 4, 0, downBtn),
 				rankLbl,
+				originPill,
 				enableChk,
 			)
 			row := NewRowCard(container.NewBorder(nil, nil, leftControls, container.NewHBox(rightControls...), widget.NewLabel("")))
@@ -9521,6 +9876,7 @@ func (v *SettingsView) buildTranslationTab() fyne.CanvasObject {
 		resetAllBtn,
 		v.translationRoutingSelect,
 	)
+	v.translationRoutingHeader = routingHeader
 
 	// --- Collapsible Selected Provider Configuration Drawer ---
 	v.translationLimitLabel = widget.NewLabel("")

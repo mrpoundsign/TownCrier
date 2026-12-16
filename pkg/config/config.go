@@ -866,30 +866,42 @@ const (
 
 // VoiceSubtitlesConfig configures offline microphone Speech-to-Text (Silero VAD + Whisper)
 // and multi-language OBS Browser Source subtitle fan-out.
+// STTVocabularyAlias maps a commonly misheard Whisper phrase to its canonical spelling.
+type STTVocabularyAlias struct {
+	Spoken    string `json:"spoken"`
+	Canonical string `json:"canonical"`
+}
+
+// VoiceSubtitlesConfig configures offline Silero VAD + Whisper speech-to-text subtitles.
 type VoiceSubtitlesConfig struct {
-	Enabled            bool     `json:"enabled"`
-	ModelFamily        string   `json:"model_family,omitempty"`         // "whisper_turbo", "whisper_base", "whisper_small", "whisper_tiny"
-	ComputeDevice      string   `json:"compute_device,omitempty"`       // "auto" (default), "igpu", "dgpu", "cpu", or "vulkan:<device>"
-	UseGPU             bool     `json:"use_gpu,omitempty"`              // legacy flag retained for backward compatibility
-	NumThreads         int      `json:"num_threads,omitempty"`          // 0 = Auto (smart cap), or explicit 1..16
-	VadThreshold       float32  `json:"vad_threshold,omitempty"`        // default 0.50
-	MinSilenceMs       int      `json:"min_silence_ms,omitempty"`       // default 450
-	MaxSpeechSeconds   int      `json:"max_speech_seconds,omitempty"`   // default 12
-	LivePartials       *bool    `json:"live_partials,omitempty"`        // nil/true = emit faster self-correcting interim captions during speech
-	PartialMode        string   `json:"partial_mode,omitempty"`         // "italic" (default), "blocks", "garbled", or "off"
-	PartialIntervalMs  int      `json:"partial_interval_ms,omitempty"`  // default 750 ms between interim decodes
-	IdleUnloadMinutes  int      `json:"idle_unload_minutes,omitempty"`  // default 0 (keep warm while enabled)
-	SpokenLanguages    []string `json:"spoken_languages,omitempty"`     // default ["en", "tl"]
-	TargetLanguages    []string `json:"target_languages,omitempty"`     // default ["en", "tl", "ja"]
-	OverlayPosition    string   `json:"overlay_position,omitempty"`     // "bottom" (default) or "top"
-	OverlayAlign       string   `json:"overlay_align,omitempty"`        // "center" (default) or "left"
-	OverlayFadeSeconds int      `json:"overlay_fade_seconds,omitempty"` // default 10, -1 = never fade
-	OverlayScale       int      `json:"overlay_scale,omitempty"`        // default 100 (50..300)
-	OverlayMaxLines    int      `json:"overlay_max_lines,omitempty"`    // default 2 (1..12 lines per language on solo /overlay/subtitles), -1 = unlimited
-	OverlayCustomCSS   string   `json:"overlay_custom_css,omitempty"`
-	OverlayStyleJSON   string   `json:"overlay_style_json,omitempty"`
-	OBSMuteSyncEnabled bool     `json:"obs_mute_sync_enabled,omitempty"` // pause live CC when OBSMuteSyncInput is muted in OBS
-	OBSMuteSyncInput   string   `json:"obs_mute_sync_input,omitempty"`   // OBS audio input name to mirror mute state from
+	Enabled               bool                 `json:"enabled"`
+	ModelFamily           string               `json:"model_family,omitempty"`         // "whisper_turbo", "whisper_base", "whisper_small", "whisper_tiny"
+	ComputeDevice         string               `json:"compute_device,omitempty"`       // "auto" (default), "igpu", "dgpu", "cpu", or "vulkan:<device>"
+	UseGPU                bool                 `json:"use_gpu,omitempty"`              // legacy flag retained for backward compatibility
+	NumThreads            int                  `json:"num_threads,omitempty"`          // 0 = Auto (smart cap), or explicit 1..16
+	VadThreshold          float32              `json:"vad_threshold,omitempty"`        // default 0.50
+	MinSilenceMs          int                  `json:"min_silence_ms,omitempty"`       // default 450
+	MaxSpeechSeconds      int                  `json:"max_speech_seconds,omitempty"`   // default 12
+	LivePartials          *bool                `json:"live_partials,omitempty"`        // nil/true = emit faster self-correcting interim captions during speech
+	PartialMode           string               `json:"partial_mode,omitempty"`         // "italic" (default), "blocks", "garbled", or "off"
+	PartialIntervalMs     int                  `json:"partial_interval_ms,omitempty"`  // default 750 ms between interim decodes
+	IdleUnloadMinutes     int                  `json:"idle_unload_minutes,omitempty"`  // default 0 (keep warm while enabled)
+	SpokenLanguages       []string             `json:"spoken_languages,omitempty"`     // default ["en", "tl"]
+	TargetLanguages       []string             `json:"target_languages,omitempty"`     // default ["en", "tl", "ja"]
+	VocabularyTerms       []string             `json:"vocabulary_terms,omitempty"`     // proper nouns/jargon used in stateless Whisper initial_prompt
+	VocabularyAliases     []STTVocabularyAlias `json:"vocabulary_aliases,omitempty"`   // deterministic post-STT canonical spelling replacements
+	AutoSeedChatters      *bool                `json:"auto_seed_chatters,omitempty"`   // nil/true = auto-seed active chat usernames into Whisper prompt
+	AutoSeedVoiceCommands *bool                `json:"auto_seed_voice_commands,omitempty"` // nil/true = auto-seed wake phrases & bot voice commands into prompt
+	RollingPromptContext  bool                 `json:"rolling_prompt_context,omitempty"`   // opt-in short rolling speech tail across <15s pauses
+	OverlayPosition       string               `json:"overlay_position,omitempty"`         // "bottom" (default) or "top"
+	OverlayAlign          string               `json:"overlay_align,omitempty"`            // "center" (default) or "left"
+	OverlayFadeSeconds    int                  `json:"overlay_fade_seconds,omitempty"`     // default 10, -1 = never fade
+	OverlayScale          int                  `json:"overlay_scale,omitempty"`            // default 100 (50..300)
+	OverlayMaxLines       int                  `json:"overlay_max_lines,omitempty"`        // default 2 (1..12 lines per language on solo /overlay/subtitles), -1 = unlimited
+	OverlayCustomCSS      string               `json:"overlay_custom_css,omitempty"`
+	OverlayStyleJSON      string               `json:"overlay_style_json,omitempty"`
+	OBSMuteSyncEnabled    bool                 `json:"obs_mute_sync_enabled,omitempty"` // pause live CC when OBSMuteSyncInput is muted in OBS
+	OBSMuteSyncInput      string               `json:"obs_mute_sync_input,omitempty"`   // OBS audio input name to mirror mute state from
 }
 
 // NormalizeVoiceSubtitlePartialMode normalizes a provisional caption display mode,
@@ -957,6 +969,40 @@ func (v *VoiceSubtitlesConfig) SetPartialMode(mode string) {
 	v.PartialMode = norm
 	val := norm != SubtitlePartialModeOff
 	v.LivePartials = &val
+}
+
+// EffectiveAutoSeedChatters reports whether recently active chat usernames are automatically seeded into Whisper's prompt (default true).
+func (v VoiceSubtitlesConfig) EffectiveAutoSeedChatters() bool {
+	if v.AutoSeedChatters == nil {
+		return true
+	}
+	return *v.AutoSeedChatters
+}
+
+// SetAutoSeedChatters explicitly sets whether recent active chat usernames are seeded into Whisper's prompt.
+func (v *VoiceSubtitlesConfig) SetAutoSeedChatters(enabled bool) {
+	if v == nil {
+		return
+	}
+	val := enabled
+	v.AutoSeedChatters = &val
+}
+
+// EffectiveAutoSeedVoiceCommands reports whether wake phrases and enabled bot voice command phrases are seeded into Whisper's prompt (default true).
+func (v VoiceSubtitlesConfig) EffectiveAutoSeedVoiceCommands() bool {
+	if v.AutoSeedVoiceCommands == nil {
+		return true
+	}
+	return *v.AutoSeedVoiceCommands
+}
+
+// SetAutoSeedVoiceCommands explicitly sets whether wake phrases and bot voice commands are seeded into Whisper's prompt.
+func (v *VoiceSubtitlesConfig) SetAutoSeedVoiceCommands(enabled bool) {
+	if v == nil {
+		return
+	}
+	val := enabled
+	v.AutoSeedVoiceCommands = &val
 }
 
 func normalizeSubtitleLangCode(raw string) string {
@@ -1142,6 +1188,56 @@ func NormalizeVoiceSubtitlesConfig(vs *VoiceSubtitlesConfig) {
 		vs.OverlayMaxLines = 12
 	}
 	vs.OBSMuteSyncInput = strings.TrimSpace(vs.OBSMuteSyncInput)
+
+	if len(vs.VocabularyTerms) > 0 {
+		terms := make([]string, 0, min(len(vs.VocabularyTerms), 100))
+		seenTerms := make(map[string]struct{}, len(vs.VocabularyTerms))
+		for _, raw := range vs.VocabularyTerms {
+			t := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+			if t == "" {
+				continue
+			}
+			key := strings.ToLower(t)
+			if _, ok := seenTerms[key]; ok {
+				continue
+			}
+			seenTerms[key] = struct{}{}
+			terms = append(terms, t)
+			if len(terms) >= 100 {
+				break
+			}
+		}
+		vs.VocabularyTerms = terms
+	} else {
+		vs.VocabularyTerms = nil
+	}
+
+	if len(vs.VocabularyAliases) > 0 {
+		aliases := make([]STTVocabularyAlias, 0, min(len(vs.VocabularyAliases), 100))
+		seenAliases := make(map[string]struct{}, len(vs.VocabularyAliases))
+		for _, raw := range vs.VocabularyAliases {
+			spoken := strings.Join(strings.Fields(strings.TrimSpace(raw.Spoken)), " ")
+			canon := strings.Join(strings.Fields(strings.TrimSpace(raw.Canonical)), " ")
+			if spoken == "" || canon == "" {
+				continue
+			}
+			key := strings.ToLower(spoken)
+			if _, ok := seenAliases[key]; ok {
+				continue
+			}
+			seenAliases[key] = struct{}{}
+			aliases = append(aliases, STTVocabularyAlias{
+				Spoken:    spoken,
+				Canonical: canon,
+			})
+			if len(aliases) >= 100 {
+				break
+			}
+		}
+		vs.VocabularyAliases = aliases
+	} else {
+		vs.VocabularyAliases = nil
+	}
 }
 
 // ResolveLiveLogPreset finds a saved LiveLogPreset by ID (or case-insensitive name),
@@ -2953,6 +3049,16 @@ func (c *Config) Clone() *Config {
 	}
 	clone.VoiceSubtitles.SpokenLanguages = slices.Clone(c.VoiceSubtitles.SpokenLanguages)
 	clone.VoiceSubtitles.TargetLanguages = slices.Clone(c.VoiceSubtitles.TargetLanguages)
+	clone.VoiceSubtitles.VocabularyTerms = slices.Clone(c.VoiceSubtitles.VocabularyTerms)
+	clone.VoiceSubtitles.VocabularyAliases = slices.Clone(c.VoiceSubtitles.VocabularyAliases)
+	if c.VoiceSubtitles.AutoSeedChatters != nil {
+		asc := *c.VoiceSubtitles.AutoSeedChatters
+		clone.VoiceSubtitles.AutoSeedChatters = &asc
+	}
+	if c.VoiceSubtitles.AutoSeedVoiceCommands != nil {
+		asvc := *c.VoiceSubtitles.AutoSeedVoiceCommands
+		clone.VoiceSubtitles.AutoSeedVoiceCommands = &asvc
+	}
 	clone.Plugins.ExtraPaths = slices.Clone(c.Plugins.ExtraPaths)
 	clone.Plugins.DisabledPlugins = slices.Clone(c.Plugins.DisabledPlugins)
 	if c.Plugins.TrustedNative != nil {

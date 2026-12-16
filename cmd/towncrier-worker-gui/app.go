@@ -110,6 +110,7 @@ type WorkerApp struct {
 	ollamaDot           *canvas.Image
 	ollamaStatusLbl     *widget.Label
 	ollamaURLEntry      *widget.Entry
+	llmOllamaURLEntry   *widget.Entry
 	translateModelEntry *widget.Entry
 	autoOllamaChk       *widget.Check
 	warmOllamaBtn   *widget.Button
@@ -444,8 +445,12 @@ func (wa *WorkerApp) buildUI(cfg worker.Config) fyne.CanvasObject {
 	wa.ollamaDot = newStatusDotIcon(resDotSlate)
 	wa.ollamaStatusLbl = widget.NewLabel("Checking Ollama...")
 	wa.ollamaURLEntry = widget.NewEntry()
-	wa.ollamaURLEntry.SetText(cfg.OllamaURL)
-	wa.ollamaURLEntry.SetPlaceHolder(translate.DefaultOllamaURL)
+	wa.ollamaURLEntry.SetText(strings.Join(cfg.EffectiveOllamaURLs(), ", "))
+	wa.ollamaURLEntry.SetPlaceHolder(translate.DefaultOllamaURL + ", http://192.168.1.50:11434")
+
+	wa.llmOllamaURLEntry = widget.NewEntry()
+	wa.llmOllamaURLEntry.SetText(strings.Join(cfg.EffectiveLLMOllamaURLs(), ", "))
+	wa.llmOllamaURLEntry.SetPlaceHolder("Optional dedicated Ollama URL(s) for /v1/llm/chat")
 
 	wa.translateModelEntry = widget.NewEntry()
 	trModelText := strings.TrimSpace(cfg.TranslateModel)
@@ -477,7 +482,8 @@ func (wa *WorkerApp) buildUI(cfg worker.Config) fyne.CanvasObject {
 		),
 		widget.NewSeparator(),
 		container.NewHBox(fieldLabel("Ollama Translation"), layout.NewSpacer(), container.NewCenter(wa.ollamaDot), wa.ollamaStatusLbl),
-		formRow("Ollama URL", wa.ollamaURLEntry),
+		formRow("Ollama URL(s)", wa.ollamaURLEntry),
+		formRow("LLM Ollama URL(s)", wa.llmOllamaURLEntry),
 		formRow("Translate Model", wa.translateModelEntry),
 		container.NewBorder(nil, nil, wa.autoOllamaChk, container.NewHBox(wa.warmOllamaBtn, ollamaDownloadLink), layout.NewSpacer()),
 	)
@@ -582,11 +588,13 @@ func (wa *WorkerApp) readFormConfig() worker.Config {
 	if idleMin, err := strconv.Atoi(strings.TrimSpace(wa.idleUnloadEntry.Text)); err == nil && idleMin >= 0 {
 		cfg.IdleUnloadMin = idleMin
 	}
-	ollamaURL := strings.TrimRight(strings.TrimSpace(wa.ollamaURLEntry.Text), "/")
-	if ollamaURL == "" {
-		ollamaURL = translate.DefaultOllamaURL
+	ollamaURLs := worker.ParseOllamaURLList(wa.ollamaURLEntry.Text)
+	if len(ollamaURLs) == 0 {
+		ollamaURLs = []string{translate.DefaultOllamaURL}
 	}
-	cfg.OllamaURL = ollamaURL
+	cfg.OllamaURLs = ollamaURLs
+	cfg.OllamaURL = ollamaURLs[0]
+	cfg.LLMOllamaURLs = worker.ParseOllamaURLList(wa.llmOllamaURLEntry.Text)
 	trModel := strings.TrimSpace(wa.translateModelEntry.Text)
 	if trModel == "" {
 		trModel = translate.DefaultOllamaModel
@@ -836,12 +844,22 @@ func (wa *WorkerApp) RefreshNow() {
 		}
 	}
 
+	reachableInstances := 0
+	for _, inst := range snap.Ollama.Instances {
+		if inst.Reachable {
+			reachableInstances++
+		}
+	}
 	var ollamaText string
 	ollamaDot := resDotSlate
 	switch {
 	case snap.Ollama.Reachable:
 		ollamaDot = resDotGreen
-		ollamaText = fmt.Sprintf("Connected (%d model(s))", len(snap.Ollama.Models))
+		if len(snap.Ollama.Instances) > 1 {
+			ollamaText = fmt.Sprintf("Connected (%d/%d instances, %d model(s))", reachableInstances, len(snap.Ollama.Instances), len(snap.Ollama.Models))
+		} else {
+			ollamaText = fmt.Sprintf("Connected (%d model(s))", len(snap.Ollama.Models))
+		}
 	case snap.Ollama.BinaryPath != "":
 		ollamaDot = resDotAmber
 		ollamaText = "Not running (installed)"
@@ -889,10 +907,11 @@ func (wa *WorkerApp) RefreshNow() {
 	}
 
 	addrsSig := formatBoundAddrsSig(snap.BoundAddresses)
-	stateSig := fmt.Sprintf("%v|%s|%s|%s|%s|%s|%d|%d|%d|%d|%v|%s|%d|%v",
+	stateSig := fmt.Sprintf("%v|%s|%s|%s|%s|%s|%d|%d|%d|%d|%v|%s|%d|%d|%d|%v",
 		snap.Running, snap.ListenAddr, snap.LANURL, statusText, gpuName, provText,
 		vramPctBytes(snap.Info.GPU), snap.Info.ActiveClients, snap.Info.ActiveBlends, maxBlends,
-		snap.Ollama.Reachable, snap.Ollama.BinaryPath, len(snap.Ollama.Models), snap.Info.UpdatesPending,
+		snap.Ollama.Reachable, snap.Ollama.BinaryPath, len(snap.Ollama.Models),
+		reachableInstances, len(snap.Ollama.Instances), snap.Info.UpdatesPending,
 	)
 
 	wa.stateMu.Lock()

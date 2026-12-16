@@ -3,23 +3,175 @@ package ui
 import (
 	"context"
 	"fmt"
-	"slices"
+	"image/color"
 	"sort"
 	"strings"
-	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/remote"
+	"github.com/mrpoundsign/TownCrier/pkg/stt"
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
+
+const (
+	originRemote = "remote"
+	originLocal  = "local"
+	originCloud  = "cloud"
+)
+
+func originIconResource(origin string) fyne.Resource {
+	switch strings.ToLower(strings.TrimSpace(origin)) {
+	case originRemote:
+		return resOriginRemote
+	case originCloud:
+		return resOriginCloud
+	default:
+		return resOriginLocal
+	}
+}
+
+func newOriginIcon(origin string, size float32) fyne.CanvasObject {
+	if size <= 0 {
+		size = 14
+	}
+	img := canvas.NewImageFromResource(originIconResource(origin))
+	img.FillMode = canvas.ImageFillContain
+	img.SetMinSize(fyne.NewSize(size, size))
+	return container.NewCenter(img)
+}
+
+func newOriginBadgePill(origin string, customLabel string) fyne.CanvasObject {
+	norm := strings.ToLower(strings.TrimSpace(origin))
+	label := strings.TrimSpace(customLabel)
+	var fill, border, fg color.NRGBA
+	switch norm {
+	case originRemote:
+		if label == "" {
+			label = "Remote"
+		}
+		fill, border, fg = badgeToneColors(badgeSky)
+	case originCloud:
+		if label == "" {
+			label = "Cloud"
+		}
+		fill = color.NRGBA{R: 0x1E, G: 0x1B, B: 0x4B, A: 0xFF}
+		border = color.NRGBA{R: 0x63, G: 0x66, B: 0xF1, A: 0xCC}
+		fg = color.NRGBA{R: 0xC7, G: 0xD2, B: 0xFE, A: 0xFF}
+	default:
+		if label == "" {
+			label = "Local"
+		}
+		fill, border, fg = badgeToneColors(badgeSlate)
+	}
+
+	bg := canvas.NewRectangle(fill)
+	bg.CornerRadius = 10
+	bg.StrokeColor = border
+	bg.StrokeWidth = 1
+
+	lbl := canvas.NewText(label, fg)
+	lbl.TextStyle = fyne.TextStyle{Bold: true}
+	lbl.TextSize = 12
+
+	content := container.NewHBox(newOriginIcon(norm, 13), container.NewCenter(lbl))
+	return container.NewCenter(container.NewStack(bg, newPaddingBox(8, 3, 8, 3, content)))
+}
+
+func canonicalRemoteTTSFamily(id string) string {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	if norm == tts.ModelKokoroIntl {
+		return tts.ModelKokoro
+	}
+	return norm
+}
+
+// effectiveRemoteAllowedTTSSet returns strict=true and the canonical remote-allowed TTS families
+// whenever Remote Processing has TTS offload enabled (regardless of FallbackToLocal, so users
+// only see and select voice families actually served by the remote worker).
+func effectiveRemoteAllowedTTSSet(cfg *config.Config, conn bool, info remote.InfoResponse) (bool, map[string]bool) {
+	if cfg == nil || !cfg.Remote.Enabled || (strings.TrimSpace(cfg.Remote.EndpointURL) == "" && !conn) || !cfg.Remote.OffloadTTS {
+		return false, nil
+	}
+	allowed := make(map[string]bool)
+	if conn && len(info.AllowedTTSModels) > 0 {
+		for _, id := range info.AllowedTTSModels {
+			if norm := canonicalRemoteTTSFamily(id); norm != "" {
+				allowed[norm] = true
+			}
+		}
+		return true, allowed
+	}
+	if conn && !info.Capabilities.TTS {
+		return true, allowed
+	}
+	if conn {
+		for _, m := range info.Models {
+			if m.Kind == remote.ModelKindTTS {
+				if norm := canonicalRemoteTTSFamily(m.ID); norm != "" {
+					allowed[norm] = true
+				}
+			}
+		}
+		for _, id := range info.LoadedFamilies {
+			if norm := canonicalRemoteTTSFamily(id); norm != "" {
+				allowed[norm] = true
+			}
+		}
+		if len(allowed) > 0 {
+			return true, allowed
+		}
+	}
+	for _, id := range config.AllRemoteTTSModels {
+		if norm := canonicalRemoteTTSFamily(id); norm != "" {
+			allowed[norm] = true
+		}
+	}
+	return true, allowed
+}
+
+func isTTSFamilyRemote(cfg *config.Config, conn bool, info remote.InfoResponse, familyID string) bool {
+	strict, allowed := effectiveRemoteAllowedTTSSet(cfg, conn, info)
+	if !strict {
+		return false
+	}
+	return allowed[canonicalRemoteTTSFamily(familyID)]
+}
+
+func sessionRemoteStatus(session *app.Session) (*config.Config, bool, remote.InfoResponse) {
+	if session == nil {
+		return nil, false, remote.InfoResponse{}
+	}
+	cfg := session.Config()
+	if cfg == nil || !cfg.Remote.Enabled || session.RemoteClient() == nil {
+		return cfg, false, remote.InfoResponse{}
+	}
+	conn, info, _ := session.RemoteClient().Status()
+	return cfg, conn, info
+}
+
+func (v *SettingsView) connectedRemoteInfo() (bool, config.RemoteConfig, remote.InfoResponse) {
+	var rc config.RemoteConfig
+	if v.session != nil {
+		rc = v.session.RemoteConfig()
+	} else {
+		rc = v.readConfig().Remote
+	}
+	if !rc.Enabled || v.session == nil || v.session.RemoteClient() == nil {
+		return false, rc, remote.InfoResponse{}
+	}
+	conn, info, _ := v.session.RemoteClient().Status()
+	return conn, rc, info
+}
 
 type remoteModeBanner struct {
 	root  *fyne.Container
@@ -69,20 +221,15 @@ func (v *SettingsView) refreshRemoteModeBanners() {
 	}
 }
 
-var remoteTTSModelCheckSpecs = []struct {
-	ID    string
-	Label string
-}{
-	{ID: tts.ModelKokoro, Label: "Kokoro-82M & Multi-Lang (GPU — recommended for LAN GPU)"},
-	{ID: tts.ModelSupertonic, Label: "Supertonic INT8 (CPU — fast locally)"},
-	{ID: tts.ModelKittenMini, Label: "KittenTTS Mini (CPU)"},
-	{ID: tts.ModelKittenNano, Label: "KittenTTS Nano (CPU)"},
-	{ID: tts.ModelPiper, Label: "Piper VITS (CPU)"},
-}
-
 func remoteTTSShortNames(families []string) []string {
 	out := make([]string, 0, len(families))
-	for _, fam := range families {
+	seen := make(map[string]bool, len(families))
+	for _, raw := range families {
+		fam := canonicalRemoteTTSFamily(raw)
+		if fam == "" || seen[fam] {
+			continue
+		}
+		seen[fam] = true
 		if spec, ok := tts.ModelSpecByID(fam); ok && spec.ShortName != "" {
 			out = append(out, spec.ShortName)
 		} else {
@@ -136,24 +283,6 @@ func (v *SettingsView) refreshSingleRemoteModeBannerLocked(subsystem string) {
 		return
 	}
 
-	var remoteTTS []string
-	var localTTS []string
-	if subsystem == "tts" {
-		required := tts.CollectRequiredTTSModels(cfg)
-		remoteTTS = cfg.EffectiveRemoteTTSModels(required)
-		localTTS = cfg.EffectiveLocalTTSModels(required)
-		if len(remoteTTS) == 0 {
-			const noModelMsg = "Running locally (no active TTS models selected for LAN offload)."
-			if b.label.Text != noModelMsg {
-				b.label.SetText(noModelMsg)
-			}
-			if b.root.Hidden {
-				b.root.Show()
-			}
-			return
-		}
-	}
-
 	host := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rc.EndpointURL), "http://"), "https://")
 	if host == "" {
 		host = "unconfigured"
@@ -186,12 +315,8 @@ func (v *SettingsView) refreshSingleRemoteModeBannerLocked(subsystem string) {
 	}
 
 	var bannerText string
-	switch {
-	case subsystem == "tts" && len(localTTS) > 0:
-		remNames := strings.Join(remoteTTSShortNames(remoteTTS), ", ")
-		locNames := strings.Join(remoteTTSShortNames(localTTS), ", ")
-		bannerText = fmt.Sprintf("Hybrid Mode • %s | Remote: [%s] | Local: [%s]", statusMsg, remNames, locNames)
-	case subsystem == "translate":
+	switch subsystem {
+	case "translate":
 		model := firstNonEmpty(serverTranslateModel, "server-configured model")
 		fallbackNote := "enabled providers below act as fallback"
 		if !rc.FallbackToLocal {
@@ -317,94 +442,15 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 		),
 	)
 
-	var syncingRemoteChecks bool
-	selectedTTS := cfg.Remote.EffectiveTTSModels()
-	if len(selectedTTS) == 0 {
-		selectedTTS = slices.Clone(config.DefaultRemoteTTSModels)
-	}
-
-	v.remoteTTSModelChecks = make(map[string]*widget.Check, len(remoteTTSModelCheckSpecs))
-	modelCheckObjs := make([]fyne.CanvasObject, 0, len(remoteTTSModelCheckSpecs)+2)
-
-	v.remoteOffloadTTSCheck = widget.NewCheck("Offload selected Text-to-Speech (TTS) models — syncs voice mappings & blends", func(checked bool) {
-		if v.initializing || syncingRemoteChecks {
-			return
+	v.remoteOffloadTTSCheck = widget.NewCheck("Offload Text-to-Speech (TTS) — uses all voice models loaded on the server & syncs custom blends", func(checked bool) {
+		if !v.initializing {
+			v.applyRemoteConfig()
 		}
-		if checked {
-			hasAny := false
-			for _, spec := range remoteTTSModelCheckSpecs {
-				if chk := v.remoteTTSModelChecks[spec.ID]; chk != nil && chk.Checked {
-					hasAny = true
-					break
-				}
-			}
-			if !hasAny {
-				if kChk := v.remoteTTSModelChecks[tts.ModelKokoro]; kChk != nil {
-					syncingRemoteChecks = true
-					kChk.SetChecked(true)
-					syncingRemoteChecks = false
-				}
-			}
-		}
-		v.refreshRemoteTTSCheckStates()
-		v.applyRemoteConfig()
 	})
 	v.remoteOffloadTTSCheck.SetChecked(cfg.Remote.OffloadTTS)
 
-	setRemoteTTSCheckSelection := func(ids []string) {
-		syncingRemoteChecks = true
-		for _, spec := range remoteTTSModelCheckSpecs {
-			if chk := v.remoteTTSModelChecks[spec.ID]; chk != nil {
-				chk.SetChecked(slices.Contains(ids, spec.ID))
-			}
-		}
-		if v.remoteOffloadTTSCheck != nil {
-			v.remoteOffloadTTSCheck.SetChecked(len(ids) > 0)
-		}
-		syncingRemoteChecks = false
-		v.refreshRemoteTTSCheckStates()
-		v.applyRemoteConfig()
-	}
-
-	v.remoteTTSPresetGPUOnlyBtn = widget.NewButton("GPU Only (Kokoro)", func() {
-		setRemoteTTSCheckSelection(config.DefaultRemoteTTSModels)
-	})
-	v.remoteTTSPresetAllBtn = widget.NewButton("All TTS Models", func() {
-		setRemoteTTSCheckSelection(config.AllRemoteTTSModels)
-	})
-	ttsModelsHeader := container.NewBorder(
-		nil, nil, nil,
-		container.NewHBox(v.remoteTTSPresetGPUOnlyBtn, v.remoteTTSPresetAllBtn),
-		container.NewThemeOverride(widget.NewLabel("Models to run over LAN (unchecked models run locally on CPU):"), sharedMutedTextTheme),
-	)
-	modelCheckObjs = append(modelCheckObjs, ttsModelsHeader)
-
-	for _, spec := range remoteTTSModelCheckSpecs {
-		chk := widget.NewCheck(spec.Label, func(bool) {
-			if v.initializing || syncingRemoteChecks {
-				return
-			}
-			anyChecked := false
-			for _, s := range remoteTTSModelCheckSpecs {
-				if c := v.remoteTTSModelChecks[s.ID]; c != nil && c.Checked {
-					anyChecked = true
-					break
-				}
-			}
-			if !anyChecked && v.remoteOffloadTTSCheck != nil && v.remoteOffloadTTSCheck.Checked {
-				syncingRemoteChecks = true
-				v.remoteOffloadTTSCheck.SetChecked(false)
-				syncingRemoteChecks = false
-			}
-			v.refreshRemoteTTSCheckStates()
-			v.applyRemoteConfig()
-		})
-		chk.SetChecked(slices.Contains(selectedTTS, spec.ID))
-		v.remoteTTSModelChecks[spec.ID] = chk
-		modelCheckObjs = append(modelCheckObjs, chk)
-	}
-	v.remoteTTSModelsBox = indentLeft(22, container.NewVBox(modelCheckObjs...))
-	v.refreshRemoteTTSCheckStates()
+	v.remoteTTSModelsLbl = widget.NewLabel("Managed by server (not connected)")
+	v.remoteTTSModelsLbl.Wrapping = fyne.TextWrapWord
 
 	v.remoteOffloadSTTCheck = widget.NewCheck("Offload Speech Recognition (Whisper STT) — keeps Silero VAD local", func(bool) {
 		if !v.initializing {
@@ -412,6 +458,9 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 		}
 	})
 	v.remoteOffloadSTTCheck.SetChecked(cfg.Remote.OffloadSTT)
+
+	v.remoteSTTModelLbl = widget.NewLabel("Managed by server (not connected)")
+	v.remoteSTTModelLbl.Wrapping = fyne.TextWrapWord
 
 	v.remoteOffloadTranslateCheck = widget.NewCheck("Offload Chat & Subtitle Translation", func(bool) {
 		if !v.initializing {
@@ -430,7 +479,7 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 	})
 	v.remoteFallbackCheck.SetChecked(cfg.Remote.FallbackToLocal)
 
-	offloadHint := widget.NewLabel("Clients automatically wait while the server downloads or loads requested models. Local fallback only activates if the server becomes unreachable (using already-installed local models).")
+	offloadHint := widget.NewLabel("Clients automatically wait while the server downloads or loads models. Local fallback only activates if the server becomes unreachable (using already-installed local models).")
 	offloadHint.Wrapping = fyne.TextWrapWord
 
 	offloadCard := NewSectionCard(
@@ -438,10 +487,11 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 		"Choose which pipelines run on the remote worker without changing your existing voices or mappings.",
 		container.NewVBox(
 			v.remoteOffloadTTSCheck,
-			v.remoteTTSModelsBox,
+			remoteFieldRow("Remote TTS Models:", container.NewBorder(nil, nil, newOriginIcon(originRemote, 14), nil, container.NewThemeOverride(v.remoteTTSModelsLbl, sharedMutedTextTheme))),
 			v.remoteOffloadSTTCheck,
+			remoteFieldRow("Remote STT Model:", container.NewBorder(nil, nil, newOriginIcon(originRemote, 14), nil, container.NewThemeOverride(v.remoteSTTModelLbl, sharedMutedTextTheme))),
 			v.remoteOffloadTranslateCheck,
-			remoteFieldRow("Remote Translate Model:", container.NewThemeOverride(v.remoteTranslateModelLbl, sharedMutedTextTheme)),
+			remoteFieldRow("Remote Translate Model:", container.NewBorder(nil, nil, newOriginIcon(originRemote, 14), nil, container.NewThemeOverride(v.remoteTranslateModelLbl, sharedMutedTextTheme))),
 			v.remoteFallbackCheck,
 			container.NewThemeOverride(offloadHint, sharedMutedTextTheme),
 		),
@@ -483,6 +533,8 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 				return
 			}
 			fyne.Do(func() {
+				uiRenderMu.Lock()
+				defer uiRenderMu.Unlock()
 				if v.remoteClosed.Load() {
 					return
 				}
@@ -499,50 +551,6 @@ func (v *SettingsView) buildRemoteProcessingTab() fyne.CanvasObject {
 		{Label: "Server & Model State", Target: stateCard},
 	})
 	return v.remotePanel.Root()
-}
-
-func (v *SettingsView) selectedRemoteTTSModels() []string {
-	if len(v.remoteTTSModelChecks) == 0 {
-		return nil
-	}
-	var out []string
-	for _, spec := range remoteTTSModelCheckSpecs {
-		if chk := v.remoteTTSModelChecks[spec.ID]; chk != nil && chk.Checked {
-			out = append(out, spec.ID)
-		}
-	}
-	return out
-}
-
-func (v *SettingsView) refreshRemoteTTSCheckStates() {
-	if v.remoteOffloadTTSCheck == nil {
-		return
-	}
-	enabled := v.remoteOffloadTTSCheck.Checked
-	for _, chk := range v.remoteTTSModelChecks {
-		if chk == nil {
-			continue
-		}
-		if enabled {
-			chk.Enable()
-		} else {
-			chk.Disable()
-		}
-	}
-	if v.remoteTTSPresetGPUOnlyBtn != nil {
-		if enabled {
-			v.remoteTTSPresetGPUOnlyBtn.Enable()
-		} else {
-			v.remoteTTSPresetGPUOnlyBtn.Disable()
-		}
-	}
-	if v.remoteTTSPresetAllBtn != nil {
-		if enabled {
-			v.remoteTTSPresetAllBtn.Enable()
-		} else {
-			v.remoteTTSPresetAllBtn.Disable()
-		}
-	}
 }
 
 func (v *SettingsView) syncRemoteControlsFromConfig() {
@@ -562,13 +570,6 @@ func (v *SettingsView) syncRemoteControlsFromConfig() {
 		v.remoteTokenEntry.SetText(cfg.Remote.AuthToken)
 	}
 	v.remoteOffloadTTSCheck.SetChecked(cfg.Remote.OffloadTTS)
-	selectedTTS := cfg.Remote.EffectiveTTSModels()
-	for _, spec := range remoteTTSModelCheckSpecs {
-		if chk := v.remoteTTSModelChecks[spec.ID]; chk != nil {
-			chk.SetChecked(slices.Contains(selectedTTS, spec.ID))
-		}
-	}
-	v.refreshRemoteTTSCheckStates()
 	v.remoteOffloadSTTCheck.SetChecked(cfg.Remote.OffloadSTT)
 	v.remoteOffloadTranslateCheck.SetChecked(cfg.Remote.OffloadTranslate)
 	v.remoteFallbackCheck.SetChecked(cfg.Remote.FallbackToLocal)
@@ -588,16 +589,12 @@ func (v *SettingsView) applyRemoteConfig() {
 	}
 	prevCfg := v.currentConfig()
 	prevRemoteTTS := prevCfg.EffectiveRemoteTTSEnabled()
-	prevRemoteModels := prevCfg.EffectiveRemoteTTSModels(tts.CollectRequiredTTSModels(prevCfg))
+	prevEndpoint := strings.TrimSpace(prevCfg.Remote.EndpointURL)
 
 	enabled := v.remoteEnableCheck.Checked
 	endpoint := strings.TrimSpace(v.remoteEndpointEntry.Text)
 	token := strings.TrimSpace(v.remoteTokenEntry.Text)
 	offloadTTS := v.remoteOffloadTTSCheck.Checked
-	selectedRemoteModels := v.selectedRemoteTTSModels()
-	if offloadTTS && len(selectedRemoteModels) == 0 {
-		selectedRemoteModels = slices.Clone(config.DefaultRemoteTTSModels)
-	}
 	offloadSTT := v.remoteOffloadSTTCheck.Checked
 	offloadTranslate := v.remoteOffloadTranslateCheck.Checked
 	fallback := v.remoteFallbackCheck.Checked
@@ -616,13 +613,13 @@ func (v *SettingsView) applyRemoteConfig() {
 			c.Remote.AuthToken = ""
 		}
 		c.Remote.OffloadTTS = offloadTTS
-		c.Remote.TTSModels = selectedRemoteModels
 		c.Remote.OffloadSTT = offloadSTT
 		c.Remote.OffloadTranslate = offloadTranslate
 		c.Remote.FallbackToLocal = fallback
 	})
 
 	newCfg := v.currentConfig()
+	clientReplaced := false
 	if v.session != nil {
 		curCli := v.session.RemoteClient()
 		wantEndpoint := ""
@@ -636,6 +633,7 @@ func (v *SettingsView) applyRemoteConfig() {
 		case wantEndpoint == "":
 			if curCli != nil {
 				v.session.SetRemoteClient(nil)
+				clientReplaced = true
 			}
 			v.remoteLastToken = ""
 		case curCli == nil || curCli.Endpoint() != wantEndpoint || v.remoteLastToken != token:
@@ -645,6 +643,7 @@ func (v *SettingsView) applyRemoteConfig() {
 			} else {
 				v.remoteLastToken = token
 				v.session.SetRemoteClient(newCli)
+				clientReplaced = true
 			}
 		}
 		// Re-sync STT and Translate with updated client/config.
@@ -658,8 +657,8 @@ func (v *SettingsView) applyRemoteConfig() {
 	}
 
 	newRemoteTTS := newCfg.EffectiveRemoteTTSEnabled()
-	newRemoteModels := newCfg.EffectiveRemoteTTSModels(tts.CollectRequiredTTSModels(newCfg))
-	if newRemoteTTS != prevRemoteTTS || !slices.Equal(prevRemoteModels, newRemoteModels) || len(newRemoteModels) > 0 {
+	newEndpoint := strings.TrimSpace(newCfg.Remote.EndpointURL)
+	if newRemoteTTS != prevRemoteTTS || (newRemoteTTS && (clientReplaced || newEndpoint != prevEndpoint || newCfg.Remote.FallbackToLocal != prevCfg.Remote.FallbackToLocal)) {
 		v.reloadTTSEngine(v.refreshPackLabels)
 	}
 	if v.onRemoteChanged != nil {
@@ -737,15 +736,15 @@ func (v *SettingsView) applyDiscoveredWorkerSelection(b remote.DiscoveryBeacon) 
 		tokenCleared = true
 	}
 
+	if tokenCleared {
+		v.setStatus(fmt.Sprintf("Selected worker %q (%s) — cleared previous auth token for safety", b.Name, b.URL))
+	} else {
+		v.setStatus(fmt.Sprintf("Selected discovered worker %q (%s)", b.Name, b.URL))
+	}
+
 	v.remoteEndpointEntry.SetText(b.URL)
 	v.remoteEnableCheck.SetChecked(true)
 	v.applyRemoteConfig()
-
-	if tokenCleared {
-		v.setStatus(fmt.Sprintf("Selected worker %q (%s) — cleared previous auth token for safety", b.Name, b.URL))
-		return
-	}
-	v.setStatus(fmt.Sprintf("Selected discovered worker %q (%s)", b.Name, b.URL))
 }
 
 func (v *SettingsView) presentDiscoveredWorkers(beacons []remote.DiscoveryBeacon) {
@@ -926,10 +925,50 @@ func remoteModelsSignature(models map[string]remote.ModelState) string {
 	return b.String()
 }
 
+func (v *SettingsView) setRemoteSubsystemChecksEnabled(ttsOn, sttOn, trOn bool) {
+	if v.remoteOffloadTTSCheck != nil {
+		if ttsOn {
+			v.remoteOffloadTTSCheck.Enable()
+		} else {
+			v.remoteOffloadTTSCheck.Disable()
+		}
+	}
+	if v.remoteOffloadSTTCheck != nil {
+		if sttOn {
+			v.remoteOffloadSTTCheck.Enable()
+		} else {
+			v.remoteOffloadSTTCheck.Disable()
+		}
+	}
+	if v.remoteOffloadTranslateCheck != nil {
+		if trOn {
+			v.remoteOffloadTranslateCheck.Enable()
+		} else {
+			v.remoteOffloadTranslateCheck.Disable()
+		}
+	}
+}
+
+func (v *SettingsView) refreshRemoteDependentViews() {
+	v.refreshVoiceSubtitleModelStatus()
+	if v.refreshPackLabels != nil {
+		v.refreshPackLabels()
+	}
+	if v.globalVoiceField != nil {
+		v.globalVoiceField.refreshOriginBadge()
+	}
+	if v.voiceBlender != nil {
+		v.voiceBlender.RefreshFromConfig()
+	}
+	if v.translationRefreshNodes != nil {
+		v.translationRefreshNodes()
+	}
+}
+
 func (v *SettingsView) refreshRemoteStatusUI() {
 	v.remoteUIMu.Lock()
-	defer v.remoteUIMu.Unlock()
 	if v.remoteClosed.Load() || v.remoteServerStatusLbl == nil || v.remoteModelsListBox == nil {
+		v.remoteUIMu.Unlock()
 		return
 	}
 	var rc config.RemoteConfig
@@ -940,6 +979,19 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 	}
 	if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
 		setStatusIndicator(v.remoteServerStatusDot, v.remoteServerStatusLbl, resStatusDotSlate, "Remote processing is disabled.")
+		v.setRemoteSubsystemChecksEnabled(true, true, true)
+		if v.remoteTTSModelsLbl != nil {
+			const disabledTTSTxt = "Managed by server (remote processing disabled)"
+			if v.remoteTTSModelsLbl.Text != disabledTTSTxt {
+				v.remoteTTSModelsLbl.SetText(disabledTTSTxt)
+			}
+		}
+		if v.remoteSTTModelLbl != nil {
+			const disabledSTTTxt = "Managed by server (remote processing disabled)"
+			if v.remoteSTTModelLbl.Text != disabledSTTTxt {
+				v.remoteSTTModelLbl.SetText(disabledSTTTxt)
+			}
+		}
 		if v.remoteTranslateModelLbl != nil {
 			const disabledModelTxt = "Managed by server (remote processing disabled)"
 			if v.remoteTranslateModelLbl.Text != disabledModelTxt {
@@ -961,11 +1013,26 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 			}
 			v.remoteModelsListBox.Refresh()
 		}
+		v.remoteUIMu.Unlock()
+		v.refreshRemoteDependentViews()
 		return
 	}
 
 	if v.session == nil || v.session.RemoteClient() == nil {
 		setStatusIndicator(v.remoteServerStatusDot, v.remoteServerStatusLbl, resStatusDotAmber, "Connecting to "+rc.EndpointURL+"...")
+		v.setRemoteSubsystemChecksEnabled(true, true, true)
+		if v.remoteTTSModelsLbl != nil {
+			const notConnTxt = "Managed by server (not connected)"
+			if v.remoteTTSModelsLbl.Text != notConnTxt {
+				v.remoteTTSModelsLbl.SetText(notConnTxt)
+			}
+		}
+		if v.remoteSTTModelLbl != nil {
+			const notConnTxt = "Managed by server (not connected)"
+			if v.remoteSTTModelLbl.Text != notConnTxt {
+				v.remoteSTTModelLbl.SetText(notConnTxt)
+			}
+		}
 		if v.remoteTranslateModelLbl != nil {
 			const notConnTxt = "Managed by server (not connected)"
 			if v.remoteTranslateModelLbl.Text != notConnTxt {
@@ -978,11 +1045,26 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 			v.remoteModelsListBox.Objects = nil
 			v.remoteModelsListBox.Refresh()
 		}
+		v.remoteUIMu.Unlock()
+		v.refreshRemoteDependentViews()
 		return
 	}
 
 	conn, info, lastErr := v.session.RemoteClient().Status()
 	if !conn {
+		v.setRemoteSubsystemChecksEnabled(true, true, true)
+		if v.remoteTTSModelsLbl != nil {
+			const notConnTxt = "Managed by server (not connected)"
+			if v.remoteTTSModelsLbl.Text != notConnTxt {
+				v.remoteTTSModelsLbl.SetText(notConnTxt)
+			}
+		}
+		if v.remoteSTTModelLbl != nil {
+			const notConnTxt = "Managed by server (not connected)"
+			if v.remoteSTTModelLbl.Text != notConnTxt {
+				v.remoteSTTModelLbl.SetText(notConnTxt)
+			}
+		}
 		if v.remoteTranslateModelLbl != nil {
 			const notConnTxt = "Managed by server (not connected)"
 			if v.remoteTranslateModelLbl.Text != notConnTxt {
@@ -1010,8 +1092,12 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 			}
 			v.remoteModelsListBox.Refresh()
 		}
+		v.remoteUIMu.Unlock()
+		v.refreshRemoteDependentViews()
 		return
 	}
+
+	v.setRemoteSubsystemChecksEnabled(info.Capabilities.TTS, info.Capabilities.STT, info.Capabilities.Translate)
 
 	gpuDesc := "CPU"
 	if info.GPU != nil && info.GPU.Name != "" {
@@ -1032,6 +1118,34 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 		"Connected • State: %s • Hardware: %s • Active Clients: %d",
 		info.State, gpuDesc, info.ActiveClients,
 	))
+	if v.remoteTTSModelsLbl != nil {
+		ttsTxt := "Text-to-Speech unavailable on worker"
+		if info.Capabilities.TTS {
+			fams := info.AllowedTTSModels
+			if len(fams) == 0 {
+				fams = info.LoadedFamilies
+			}
+			names := remoteTTSShortNames(fams)
+			if len(names) > 0 {
+				ttsTxt = strings.Join(names, ", ") + " (managed by server)"
+			} else {
+				ttsTxt = "Managed by server (ready)"
+			}
+		}
+		if v.remoteTTSModelsLbl.Text != ttsTxt {
+			v.remoteTTSModelsLbl.SetText(ttsTxt)
+		}
+	}
+	if v.remoteSTTModelLbl != nil {
+		sttTxt := "Speech recognition unavailable on worker"
+		if info.Capabilities.STT {
+			sttID := firstNonEmpty(strings.TrimSpace(info.STTModel), remote.DefaultSTTModel)
+			sttTxt = stt.ModelLabelForID(sttID) + " (managed by server)"
+		}
+		if v.remoteSTTModelLbl.Text != sttTxt {
+			v.remoteSTTModelLbl.SetText(sttTxt)
+		}
+	}
 	if v.remoteTranslateModelLbl != nil {
 		trTxt := "Managed by server (translation unavailable on worker)"
 		if m := strings.TrimSpace(info.TranslateModel); m != "" {
@@ -1071,36 +1185,38 @@ func (v *SettingsView) refreshRemoteStatusUI() {
 	}
 
 	newSig := remoteModelsSignature(info.Models)
-	if v.remoteModelsSig == newSig {
-		return
-	}
-	v.remoteModelsSig = newSig
+	if v.remoteModelsSig != newSig {
+		v.remoteModelsSig = newSig
 
-	keys := make([]string, 0, len(info.Models))
-	for k := range info.Models {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	v.remoteModelsListBox.Objects = nil
-	if len(keys) == 0 {
-		v.remoteModelsListBox.Add(container.NewThemeOverride(
-			widget.NewLabel("No models reported yet — click Sync Models Now to install required models."),
-			sharedMutedTextTheme,
-		))
-	} else {
-		for _, k := range keys {
-			m := info.Models[k]
-			v.remoteModelsListBox.Add(renderRemoteModelRow(m))
+		keys := make([]string, 0, len(info.Models))
+		for k := range info.Models {
+			keys = append(keys, k)
 		}
+		sort.Strings(keys)
+
+		v.remoteModelsListBox.Objects = nil
+		if len(keys) == 0 {
+			v.remoteModelsListBox.Add(container.NewThemeOverride(
+				widget.NewLabel("No models reported yet — click Sync Models Now to install required models."),
+				sharedMutedTextTheme,
+			))
+		} else {
+			for _, k := range keys {
+				m := info.Models[k]
+				v.remoteModelsListBox.Add(renderRemoteModelRow(m))
+			}
+		}
+		v.remoteModelsListBox.Refresh()
 	}
-	v.remoteModelsListBox.Refresh()
+	v.remoteUIMu.Unlock()
+	v.refreshRemoteDependentViews()
 }
 
 func renderRemoteModelRow(m remote.ModelState) fyne.CanvasObject {
 	name := firstNonEmpty(m.DisplayName, m.ID)
 	kindTag := strings.ToUpper(m.Kind)
 	titleLbl := widget.NewLabelWithStyle(fmt.Sprintf("[%s] %s", kindTag, name), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	titleLbl.Truncation = fyne.TextTruncateEllipsis
 
 	statusText := m.Status
 	switch m.Status {
@@ -1113,6 +1229,8 @@ func renderRemoteModelRow(m remote.ModelState) fyne.CanvasObject {
 		if m.UpdateAvailable {
 			statusText += " • Update Available"
 		}
+	case remote.ModelStatusNotInstalled:
+		statusText = "Available on demand"
 	case remote.ModelStatusDownloading:
 		statusText = fmt.Sprintf("Downloading (%d%%)", m.ProgressPct)
 	case remote.ModelStatusUpdating:
@@ -1125,7 +1243,7 @@ func renderRemoteModelRow(m remote.ModelState) fyne.CanvasObject {
 		statusText = "Error: " + firstNonEmpty(m.Error, "failed")
 	}
 	statusLbl := widget.NewLabel(statusText)
-	row := container.NewBorder(nil, nil, nil, statusLbl, titleLbl)
+	row := container.NewBorder(nil, nil, newOriginIcon(originRemote, 15), statusLbl, titleLbl)
 
 	if m.Status == remote.ModelStatusDownloading || m.Status == remote.ModelStatusUpdating {
 		bar := widget.NewProgressBar()
@@ -1142,11 +1260,9 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 		return
 	}
 	cli := v.session.RemoteClient()
-	allRequired := tts.CollectRequiredTTSModels(cfg)
-	remoteModels := cfg.EffectiveRemoteTTSModels(allRequired)
-	localModels := cfg.EffectiveLocalTTSModels(allRequired)
+	remoteModels := v.session.ResolveRemoteTTSModels(cfg)
 	if len(remoteModels) == 0 {
-		v.reloadTTSEngine(onDoneUI)
+		v.reloadLocalTTSEngine(onDoneUI)
 		return
 	}
 	tts.SetCustomVoiceBlends(cfg.TTS.CustomBlends)
@@ -1178,44 +1294,14 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 		if v.remoteClosed.Load() {
 			return
 		}
-		var primaryLocal tts.Engine
-		if len(localModels) > 0 && (!testing.Testing() || tts.IsAnyModelFamilyInstalled(modelDir)) {
-			missingLocal := v.missingModelFamilies(localModels, needsFP32)
-			for _, fam := range missingLocal {
-				spec, _ := tts.ModelSpecByID(fam)
-				v.setStatus(fmt.Sprintf("Downloading local CPU model %s...", spec.ShortName))
-				var dlErr error
-				if fam == tts.ModelKokoro || fam == tts.ModelKokoroIntl {
-					dlErr = tts.DownloadKokoroModelForMode(modelDir, needsFP32, nil)
-				} else {
-					dlErr = tts.DownloadModelFamily(modelDir, fam, needsFP32, nil)
-				}
-				if dlErr != nil {
-					v.setStatus(fmt.Sprintf("Warning: Failed to download local model %s: %v", spec.ShortName, dlErr))
-					return
-				}
-			}
-			localEng, lErr := tts.NewMultiEngineWithComputeMode(modelDir, localModels, threads, computeMode, maxClause, idleMin)
-			if lErr != nil {
-				v.setStatus("Failed to initialize local CPU TTS engine: " + lErr.Error())
-				return
-			}
-			primaryLocal = localEng
-		}
-
 		remTTS, err := tts.NewRemoteEngine(cli, remoteModels)
 		if err != nil {
-			if primaryLocal != nil {
-				_ = primaryLocal.Close()
-			}
 			v.setStatus("Failed to initialize remote TTS engine: " + err.Error())
 			return
 		}
 
 		failover, err := tts.NewFailoverEngine(tts.FailoverConfig{
 			Remote:          remTTS,
-			RemoteFamilies:  remoteModels,
-			PrimaryLocal:    primaryLocal,
 			FallbackToLocal: cfg.Remote.FallbackToLocal,
 			LocalReadyCheck: func() bool {
 				return tts.IsAnyModelFamilyInstalled(modelDir)
@@ -1243,9 +1329,6 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 		})
 		if err != nil {
 			_ = remTTS.Close()
-			if primaryLocal != nil {
-				_ = primaryLocal.Close()
-			}
 			v.setStatus("Failed to initialize remote TTS failover: " + err.Error())
 			return
 		}
@@ -1263,6 +1346,8 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 			return
 		}
 		fyne.Do(func() {
+			uiRenderMu.Lock()
+			defer uiRenderMu.Unlock()
 			if v.remoteClosed.Load() {
 				_ = failover.Close()
 				return
@@ -1274,7 +1359,7 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 				return
 			}
 			v.engine = failover
-			v.prevModels = append([]string(nil), allRequired...)
+			v.prevModels = append([]string(nil), remoteModels...)
 			v.prevPreset = cfg.TTS.Preset
 			v.prevUseGPU = cfg.TTS.UseGPU
 			v.prevComputeMode = computeMode

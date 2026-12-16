@@ -23,6 +23,8 @@ const (
 
 	// DiscoveryMagic is the UDP probe payload broadcast by clients.
 	DiscoveryMagic = "TOWNCRIER_REMOTE_DISCOVER"
+	// PeerDiscoveryMagic is the UDP probe payload used by primary workers to find peer-only workers.
+	PeerDiscoveryMagic = "TOWNCRIER_PEER_DISCOVER"
 	// LegacyDiscoveryMagic is the legacy LAN TTS UDP probe payload still accepted by workers.
 	LegacyDiscoveryMagic = "TOWNCRIER_TTS_DISCOVER"
 
@@ -114,6 +116,7 @@ type InfoResponse struct {
 	Capabilities      Capabilities          `json:"capabilities"`
 	GPU               *GPUInfo              `json:"gpu,omitempty"`
 	LoadedFamilies    []string              `json:"loaded_families,omitempty"`
+	AllowedTTSModels  []string              `json:"allowed_tts_models,omitempty"`
 	Voices            []string              `json:"voices,omitempty"`
 	NumSpeakers       int                   `json:"num_speakers,omitempty"`
 	STTModel          string                `json:"stt_model,omitempty"`
@@ -187,9 +190,9 @@ type LLMChatMessage struct {
 }
 
 // LLMChatRequest is the JSON payload sent to POST /v1/llm/chat.
+// Model selection is strictly server-owned; clients cannot request or override the chat model.
 // Requests default to low priority so real-time TTS, STT, and chat translation always preempt background LLM tasks.
 type LLMChatRequest struct {
-	Model        string           `json:"model,omitempty"`
 	Messages     []LLMChatMessage `json:"messages"`
 	Temperature  *float64         `json:"temperature,omitempty"`
 	NumCtx       int              `json:"num_ctx,omitempty"`
@@ -211,17 +214,19 @@ type LLMChatResponse struct {
 
 // DiscoveryBeacon is the JSON payload returned by a remote worker in response to UDP discovery.
 type DiscoveryBeacon struct {
-	Name           string       `json:"name"`
-	Port           int          `json:"port"`
-	State          string       `json:"state"`
-	Message        string       `json:"message,omitempty"`
-	Provider       string       `json:"provider,omitempty"`
-	Capabilities   Capabilities `json:"capabilities"`
-	GPU            *GPUInfo     `json:"gpu,omitempty"`
-	LoadedFamilies []string     `json:"loaded_families,omitempty"`
-	RequiresAuth   bool         `json:"requires_auth"`
-	Version        string       `json:"version,omitempty"`
-	URL            string       `json:"url,omitempty"`
+	Name             string       `json:"name"`
+	Port             int          `json:"port"`
+	Role             string       `json:"role,omitempty"`
+	State            string       `json:"state"`
+	Message          string       `json:"message,omitempty"`
+	Provider         string       `json:"provider,omitempty"`
+	Capabilities     Capabilities `json:"capabilities"`
+	GPU              *GPUInfo     `json:"gpu,omitempty"`
+	LoadedFamilies   []string     `json:"loaded_families,omitempty"`
+	AllowedTTSModels []string     `json:"allowed_tts_models,omitempty"`
+	RequiresAuth     bool         `json:"requires_auth"`
+	Version          string       `json:"version,omitempty"`
+	URL              string       `json:"url,omitempty"`
 }
 
 // NormalizeEndpoint normalizes a user-provided host/URL into an http(s) base URL.
@@ -337,6 +342,17 @@ func EncodePCM16LE(samples []float32) []byte {
 		binary.LittleEndian.PutUint16(out[i*2:(i+1)*2], uint16(v))
 	}
 	return out
+}
+
+// DrainAndCloseBody discards up to 64 KiB of unread response body bytes before closing
+// so Go's net/http transport can reliably reuse Keep-Alive TCP connections (e.g. after
+// json.NewDecoder leaves a trailing newline).
+func DrainAndCloseBody(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
+	_ = body.Close()
 }
 
 // DecodePCM16LE converts little-endian signed 16-bit PCM bytes back into normalized float32 samples.

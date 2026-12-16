@@ -357,3 +357,80 @@ func TestSettingsViewBuildPreservesInitializingGuard(t *testing.T) {
 		t.Fatal("expected syncVoiceSubtitlesControlsFromConfig to preserve outer initializing=true guard")
 	}
 }
+
+func TestSpeechVocabularyUIControlsAndPreview(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	w := fyneApp.NewWindow("TestVocabUI")
+
+	cfg := config.DefaultConfig()
+	cfg.SetVoiceDetectionEnabled(true)
+	cfg.VoiceSubtitles.Enabled = true
+	cfg.VoiceDetection.WakeWord = "octo"
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	sess.SetSTTModelDir(t.TempDir())
+
+	view := NewSettingsView(w, cfg, nil, nil)
+	view.SetSession(sess)
+	view.SetSTTModelDir(t.TempDir())
+	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
+		return []audio.DeviceInfo{{ID: "spk1", Name: "Mock Speakers", IsDefault: true}}, nil
+	})
+	view.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
+		return []audio.DeviceInfo{{ID: "mic1", Name: "Shure MV7", IsDefault: true}}, nil
+	})
+	view.SetSTTGPUDeviceEnumerator(func() ([]stt.GPUDevice, error) {
+		return nil, nil
+	})
+
+	_ = view.Build()
+	if view.speechVocabCard == nil || view.speechRecPanel == nil {
+		t.Fatal("expected speechVocabCard and speechRecPanel to be initialized")
+	}
+
+	view.vsVocabTermsEntry.SetText("MrPoundsign, Proxmox\nCrowdDJ, mrpoundsign")
+	view.vsRollingContextCheck.SetChecked(true)
+	view.vsAliasSpokenEntry.SetText("town cryer")
+	view.vsAliasCanonicalEntry.SetText("TownCrier")
+	view.vsAliasCanonicalEntry.OnSubmitted("TownCrier")
+
+	// Save vocabulary terms via the Apply button inside speechVocabCard by invoking OnSubmitted/Apply flow:
+	var applyBtn *widget.Button
+	var walk func(obj fyne.CanvasObject)
+	walk = func(obj fyne.CanvasObject) {
+		if btn, ok := obj.(*widget.Button); ok && btn.Text == "Apply" {
+			applyBtn = btn
+			return
+		}
+		if sc, ok := obj.(*SectionCard); ok && sc.Content != nil {
+			walk(sc.Content)
+			return
+		}
+		if c, ok := obj.(*fyne.Container); ok {
+			for _, child := range c.Objects {
+				walk(child)
+			}
+		}
+	}
+	walk(view.speechVocabCard)
+	if applyBtn == nil {
+		t.Fatal("expected Apply button inside speechVocabCard")
+	}
+	test.Tap(applyBtn)
+
+	gotCfg := sess.Config().VoiceSubtitles
+	if !slices.Equal(gotCfg.VocabularyTerms, []string{"MrPoundsign", "Proxmox", "CrowdDJ"}) {
+		t.Fatalf("expected deduplicated VocabularyTerms [MrPoundsign Proxmox CrowdDJ], got %v", gotCfg.VocabularyTerms)
+	}
+	if len(gotCfg.VocabularyAliases) != 1 || gotCfg.VocabularyAliases[0].Canonical != "TownCrier" {
+		t.Fatalf("expected VocabularyAliases [{town cryer TownCrier}], got %+v", gotCfg.VocabularyAliases)
+	}
+	if !gotCfg.RollingPromptContext {
+		t.Fatal("expected RollingPromptContext=true")
+	}
+	if !strings.Contains(view.vsPromptPreviewLabel.Text, "MrPoundsign") || !strings.Contains(view.vsPromptPreviewLabel.Text, "TownCrier") {
+		t.Fatalf("expected vsPromptPreviewLabel to include saved terms and aliases, got %q", view.vsPromptPreviewLabel.Text)
+	}
+}

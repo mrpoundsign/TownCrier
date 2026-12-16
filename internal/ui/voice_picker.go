@@ -369,9 +369,10 @@ func FormatChatterVoiceSpeedSummary(voiceID string, multiplier float32, baseSpee
 
 // VoiceSpeedField provides an inline summary label and an Edit button that opens ShowVoiceSpeedDialog.
 type VoiceSpeedField struct {
-	Container *fyne.Container
-	Label     *widget.Label
-	EditBtn   *widget.Button
+	Container  *fyne.Container
+	OriginSlot *fyne.Container
+	Label      *widget.Label
+	EditBtn    *widget.Button
 
 	window      fyne.Window
 	session     *app.Session
@@ -423,6 +424,38 @@ func (f *VoiceSpeedField) SetBaseSpeedProvider(fn func() float32) {
 	}
 }
 
+func familyOriginBadge(session *app.Session, familyID string) fyne.CanvasObject {
+	cfg, conn, info := sessionRemoteStatus(session)
+	if isTTSFamilyRemote(cfg, conn, info, familyID) {
+		return newOriginBadgePill(originRemote, "Remote")
+	}
+	return newOriginBadgePill(originLocal, "Local")
+}
+
+func filterEnabledModelsForRemote(session *app.Session, models []string) []string {
+	cfg, conn, info := sessionRemoteStatus(session)
+	strict, allowed := effectiveRemoteAllowedTTSSet(cfg, conn, info)
+	if !strict {
+		return models
+	}
+	filtered := make([]string, 0, len(tts.AllModelFamilies))
+	for _, spec := range tts.AllModelFamilies {
+		if allowed[canonicalRemoteTTSFamily(spec.ID)] {
+			filtered = append(filtered, spec.ID)
+		}
+	}
+	return filtered
+}
+
+func (f *VoiceSpeedField) refreshOriginBadge() {
+	if f == nil || f.OriginSlot == nil {
+		return
+	}
+	fam := tts.VoiceFamily(f.voiceID)
+	f.OriginSlot.Objects = []fyne.CanvasObject{familyOriginBadge(f.session, fam)}
+	f.OriginSlot.Refresh()
+}
+
 // NewVoiceSpeedField creates an inline voice and speed display paired with an Edit button.
 func NewVoiceSpeedField(
 	w fyne.Window,
@@ -448,9 +481,11 @@ func NewVoiceSpeedField(
 		onStatus:    onStatus,
 	}
 
+	f.OriginSlot = container.NewHBox()
 	f.Label = widget.NewLabel(f.summaryText())
 	f.Label.TextStyle = fyne.TextStyle{Bold: true}
 	f.Label.Truncation = fyne.TextTruncateEllipsis
+	f.refreshOriginBadge()
 
 	f.EditBtn = widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 		var enabledModels []string
@@ -478,7 +513,7 @@ func NewVoiceSpeedField(
 		)
 	})
 
-	f.Container = container.NewBorder(nil, nil, nil, f.EditBtn, f.Label)
+	f.Container = container.NewBorder(nil, nil, f.OriginSlot, f.EditBtn, f.Label)
 	return f
 }
 
@@ -493,6 +528,7 @@ func (f *VoiceSpeedField) SetVoiceAndSpeed(voiceID string, speed float32) {
 		f.Label.SetText(f.summaryText())
 		f.Label.Refresh()
 	}
+	f.refreshOriginBadge()
 }
 
 // VoiceID returns the currently selected canonical voice ID.
@@ -567,6 +603,7 @@ func showVoiceSpeedDialogInternal(
 		baseSpeed = 1.0
 	}
 
+	enabledModels = filterEnabledModelsForRemote(session, enabledModels)
 	fallbackCurrent := ""
 	if includeCurrentIfDisabled {
 		fallbackCurrent = initialVoice
@@ -638,7 +675,7 @@ func showVoiceSpeedDialogInternal(
 			sep = widget.NewSeparator()
 			voiceListBox.Add(sep)
 		}
-		hdr := newPaddingBox(0, 4, 0, 2, NewModelColorBadge(grp.FamilyID, grp.ShortName, true))
+		hdr := newPaddingBox(0, 4, 0, 2, container.NewHBox(NewModelColorBadge(grp.FamilyID, grp.ShortName, true), familyOriginBadge(session, grp.FamilyID)))
 		voiceListBox.Add(hdr)
 		grpRec := &voiceBtnGroup{sep: sep, hdr: hdr}
 
@@ -965,6 +1002,7 @@ func ShowPermittedVoicesDialog(
 	if w == nil {
 		return
 	}
+	enabledModels = filterEnabledModelsForRemote(session, enabledModels)
 	groups := BuildVoiceGroupsForModels(enabledModels, "")
 	disabledSet := make(map[string]bool, len(initialDisabled))
 	for _, d := range initialDisabled {
@@ -1016,7 +1054,7 @@ func ShowPermittedVoicesDialog(
 			sep = widget.NewSeparator()
 			listBox.Add(sep)
 		}
-		hdr := newPaddingBox(0, 4, 0, 2, NewModelColorBadge(grp.FamilyID, grp.ShortName, true))
+		hdr := newPaddingBox(0, 4, 0, 2, container.NewHBox(NewModelColorBadge(grp.FamilyID, grp.ShortName, true), familyOriginBadge(session, grp.FamilyID)))
 		listBox.Add(hdr)
 		grpRec := &checkGroup{sep: sep, hdr: hdr}
 
@@ -1252,7 +1290,7 @@ func ShowAutoBlendsDialog(
 			sep = widget.NewSeparator()
 			listBox.Add(sep)
 		}
-		hdr := newPaddingBox(0, 4, 0, 2, NewModelColorBadge(familyID, shortName, true))
+		hdr := newPaddingBox(0, 4, 0, 2, container.NewHBox(NewModelColorBadge(familyID, shortName, true), familyOriginBadge(session, familyID)))
 		listBox.Add(hdr)
 		grpRec := &blendGroup{sep: sep, hdr: hdr}
 

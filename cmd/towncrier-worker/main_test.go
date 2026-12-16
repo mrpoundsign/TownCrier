@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/mrpoundsign/TownCrier/internal/worker"
@@ -61,5 +62,24 @@ func TestParseWorkerFlagsConfigAndOverrides(t *testing.T) {
 	}
 	if gotInherit.UseGPU || gotInherit.TTSUseGPU != nil || gotInherit.EffectiveTTSUseGPU() {
 		t.Fatalf("expected UseGPU=false preserved and TTSUseGPU nil, got UseGPU=%v TTSUseGPU=%v", gotInherit.UseGPU, gotInherit.TTSUseGPU)
+	}
+}
+
+func TestParseWorkerFlagsMultipleOllamaURLs(t *testing.T) {
+	got, err := parseWorkerFlags([]string{
+		"--ollama-url", "http://192.168.86.125:11434/",
+		"--ollama-url", "http://192.168.86.15:11434,http://192.168.86.125:11434",
+		"--llm-ollama-url", "http://192.168.86.20:11434/;http://192.168.86.21:11434",
+	})
+	if err != nil {
+		t.Fatalf("parseWorkerFlags failed: %v", err)
+	}
+	wantMain := []string{"http://192.168.86.125:11434", "http://192.168.86.15:11434"}
+	if !slices.Equal(got.OllamaURLs, wantMain) || got.OllamaURL != wantMain[0] {
+		t.Fatalf("unexpected OllamaURLs=%v OllamaURL=%q (want %v)", got.OllamaURLs, got.OllamaURL, wantMain)
+	}
+	wantLLM := []string{"http://192.168.86.20:11434", "http://192.168.86.21:11434"}
+	if !slices.Equal(got.LLMOllamaURLs, wantLLM) {
+		t.Fatalf("unexpected LLMOllamaURLs=%v (want %v)", got.LLMOllamaURLs, wantLLM)
 	}
 }

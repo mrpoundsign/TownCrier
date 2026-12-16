@@ -535,16 +535,13 @@ func run() error {
 				return true
 			}
 
-			allRequiredTTS := tts.CollectRequiredTTSModels(cfg)
-			remoteTTSModels := cfg.EffectiveRemoteTTSModels(allRequiredTTS)
-			localTTSModels := cfg.EffectiveLocalTTSModels(allRequiredTTS)
-
 			var engine tts.Engine
 			switch {
 			case !cfg.TTS.Enabled:
 				log.Println("TTS is disabled in configuration. Skipping model download checks and initialization.")
 				tracker.SetTTSStatus(true, "Disabled")
-			case cfg.EffectiveRemoteTTSEnabled() && remoteClient != nil && len(remoteTTSModels) > 0:
+			case cfg.EffectiveRemoteTTSEnabled() && remoteClient != nil:
+				remoteTTSModels := app.ResolveRemoteTTSModelsForClient(cfg, remoteClient)
 				modelDir := tts.DefaultModelDir()
 				tts.SetCustomVoiceBlends(cfg.TTS.CustomBlends)
 				threads := max(cfg.TTS.NumThreads, 4)
@@ -556,36 +553,9 @@ func run() error {
 				needsFP32 := cfg.TTS.NeedsKokoroFP32()
 				idleMin := cfg.TTS.IdleUnloadMinutes
 
-				var primaryLocal tts.Engine
-				if len(localTTSModels) > 0 {
-					if !ensureLocalModelDownloads(modelDir, localTTSModels) {
-						return
-					}
-					tracker.SetStatus(fmt.Sprintf("Initializing local CPU TTS model(s) (%v)...", localTTSModels))
-					localEng, lErr := tts.NewMultiEngineWithComputeMode(modelDir, localTTSModels, threads, computeMode, maxClause, idleMin)
-					if lErr != nil {
-						log.Printf("Error: failed to initialize primary local TTS engine (%v): %v", localTTSModels, lErr)
-						tracker.ShowFatalError(
-							"Failed to initialize local TTS models for hybrid mode. You can retry, skip to launch, or quit.",
-							"Init error: "+lErr.Error(),
-							initTTSAndLaunch,
-							func() {
-								cfg.TTS.Enabled = false
-								initTTSAndLaunch()
-							},
-							quitApp,
-						)
-						return
-					}
-					primaryLocal = localEng
-				}
-
 				tracker.SetStatus("Connecting to remote TTS worker...")
 				remTTS, rErr := tts.NewRemoteEngine(remoteClient, remoteTTSModels)
 				if rErr != nil {
-					if primaryLocal != nil {
-						_ = primaryLocal.Close()
-					}
 					log.Printf("Error: failed to initialize remote TTS engine: %v", rErr)
 					tracker.ShowFatalError(
 						"Failed to initialize remote TTS engine. You can retry, skip to launch, or quit.",
@@ -602,8 +572,6 @@ func run() error {
 
 				failoverEng, fErr := tts.NewFailoverEngine(tts.FailoverConfig{
 					Remote:          remTTS,
-					RemoteFamilies:  remoteTTSModels,
-					PrimaryLocal:    primaryLocal,
 					FallbackToLocal: cfg.Remote.FallbackToLocal,
 					LocalReadyCheck: func() bool {
 						return tts.IsAnyModelFamilyInstalled(modelDir)
@@ -632,9 +600,6 @@ func run() error {
 				if fErr != nil {
 					log.Printf("Error: failed to initialize TTS failover engine: %v", fErr)
 					_ = remTTS.Close()
-					if primaryLocal != nil {
-						_ = primaryLocal.Close()
-					}
 					tracker.ShowFatalError(
 						"Failed to initialize remote TTS failover. You can retry, skip to launch, or quit.",
 						"Init error: "+fErr.Error(),
@@ -650,13 +615,8 @@ func run() error {
 
 				engine = failoverEng
 				activeEngine = failoverEng
-				if primaryLocal != nil {
-					log.Printf("Hybrid TTS engine ready (endpoint=%s, remote=%v, local=%v)", remoteClient.Endpoint(), remoteTTSModels, localTTSModels)
-					tracker.SetTTSStatus(true, "Hybrid Ready")
-				} else {
-					log.Printf("Remote TTS engine ready (endpoint=%s, models=%v)", remoteClient.Endpoint(), remoteTTSModels)
-					tracker.SetTTSStatus(true, "Remote Ready")
-				}
+				log.Printf("Remote TTS engine ready (endpoint=%s, models=%v)", remoteClient.Endpoint(), remoteTTSModels)
+				tracker.SetTTSStatus(true, "Remote Ready")
 			default:
 				modelDir := tts.DefaultModelDir()
 				enabledModels := cfg.TTS.EffectiveEnabledModels()

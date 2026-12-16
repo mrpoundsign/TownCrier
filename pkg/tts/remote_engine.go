@@ -270,7 +270,7 @@ func (e *RemoteEngine) SynthesizeBlendPreview(draft config.CustomVoiceBlend, tex
 	if err != nil {
 		return nil, 0, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer remote.DrainAndCloseBody(resp.Body)
 
 	samples, sr, err := remote.ReadPCMFrame(resp.Body)
 	if err != nil {
@@ -323,7 +323,7 @@ func (e *RemoteEngine) openSynthesize(ctx context.Context, reqPayload remote.Syn
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			var info remote.InfoResponse
 			_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&info)
-			_ = resp.Body.Close()
+			remote.DrainAndCloseBody(resp.Body)
 			if info.State != "" {
 				e.client.UpdateInfoFromResponse(info)
 			}
@@ -339,7 +339,7 @@ func (e *RemoteEngine) openSynthesize(ctx context.Context, reqPayload remote.Syn
 
 		if resp.StatusCode != http.StatusOK {
 			errMsg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
+			remote.DrainAndCloseBody(resp.Body)
 			return nil, fmt.Errorf("remote TTS HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errMsg)))
 		}
 
@@ -366,7 +366,7 @@ func (e *RemoteEngine) Synthesize(text string, voiceID string, speed float32) ([
 	if err != nil {
 		return nil, 0, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer remote.DrainAndCloseBody(resp.Body)
 
 	samples, sr, err := remote.ReadPCMFrame(resp.Body)
 	if err != nil {

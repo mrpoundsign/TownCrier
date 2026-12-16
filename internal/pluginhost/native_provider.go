@@ -540,10 +540,16 @@ func (b *nativeBackend) Close() error {
 	}
 
 	if b.conn != nil {
-		_ = b.writeEnvelope(&pluginv1.HostEnvelope{
+		// Arm the write deadline before taking writeMu so an already-stalled writeEnvelope unblocks promptly.
+		_ = b.conn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+		b.writeMu.Lock()
+		_ = b.conn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+		_ = pluginsdk.WriteFrame(b.conn, &pluginv1.HostEnvelope{
 			RequestId: b.nextID.Add(1),
 			Payload:   &pluginv1.HostEnvelope_Shutdown{Shutdown: &pluginv1.ShutdownRequest{}},
 		})
+		_ = b.conn.SetWriteDeadline(time.Time{})
+		b.writeMu.Unlock()
 	}
 
 	select {

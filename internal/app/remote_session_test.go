@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
@@ -14,6 +15,33 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/translate"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
+
+type stubAppTTSBackend struct{}
+
+func (s *stubAppTTSBackend) Synthesize(string, string, float32) ([]float32, int, error) {
+	return []float32{0.1}, 24000, nil
+}
+func (s *stubAppTTSBackend) SynthesizeStream(string, string, float32, func([]float32, int) bool) error {
+	return nil
+}
+func (s *stubAppTTSBackend) EnsureModel(_ context.Context, fam string, _ remote.ProgressCallback) (remote.ModelState, error) {
+	return remote.ModelState{Kind: remote.ModelKindTTS, ID: fam, Status: remote.ModelStatusReady, Loaded: true}, nil
+}
+func (s *stubAppTTSBackend) InspectModels() []remote.ModelState {
+	return []remote.ModelState{{Kind: remote.ModelKindTTS, ID: "kokoro", Status: remote.ModelStatusReady, Loaded: true}}
+}
+func (s *stubAppTTSBackend) SyncBlends([]config.CustomVoiceBlend) error { return nil }
+func (s *stubAppTTSBackend) CheckUpdates(context.Context) ([]remote.ModelUpdateInfo, error) {
+	return nil, nil
+}
+func (s *stubAppTTSBackend) ApplyUpdates(context.Context, []string, remote.ProgressCallback) error {
+	return nil
+}
+func (s *stubAppTTSBackend) Voices() []string         { return []string{"af_heart"} }
+func (s *stubAppTTSBackend) NumSpeakers() int         { return 1 }
+func (s *stubAppTTSBackend) LoadedFamilies() []string { return []string{"kokoro"} }
+func (s *stubAppTTSBackend) Provider() string         { return "CUDA" }
+func (s *stubAppTTSBackend) Close() error             { return nil }
 
 type stubAppSTTBackend struct{}
 
@@ -70,7 +98,8 @@ func TestBuildEnsureRemoteModelsRequestAndTranslationChain(t *testing.T) {
 		t.Fatalf("RemoteAuthToken=%q want my-secret-token", got)
 	}
 
-	// 1. Default Remote.TTSModels=["kokoro"] only sends kokoro & kokoro_blend to remote worker (keeps CPU piper & supertonic local).
+	// 1. TTS, STT, and Translate models are server-owned (client does not send model selections),
+	// while all matching custom blends are synced when server capabilities are known or connecting.
 	req := s.BuildEnsureRemoteModelsRequest(cfg)
 	if !req.EnsureSTT {
 		t.Fatal("expected EnsureSTT=true when remote STT is enabled")
@@ -84,18 +113,37 @@ func TestBuildEnsureRemoteModelsRequestAndTranslationChain(t *testing.T) {
 	if len(req.TranslateModels) != 0 {
 		t.Fatalf("expected client not to send client-chosen TranslateModels, got %v", req.TranslateModels)
 	}
-	if len(req.CustomBlends) != 1 || req.CustomBlends[0].ID != "kokoro_blend:host" {
-		t.Fatalf("expected only kokoro blend offloaded by default, got %v", req.CustomBlends)
+	if len(req.TTSModels) != 0 {
+		t.Fatalf("expected client not to send client-chosen TTSModels (server preloads its own models), got %v", req.TTSModels)
 	}
-	if len(req.TTSModels) != 1 || req.TTSModels[0] != tts.ModelKokoro {
-		t.Fatalf("expected only kokoro offloaded by default, got %v", req.TTSModels)
+	if len(req.CustomBlends) != 2 {
+		t.Fatalf("expected both kokoro & supertonic blends synced when all remote models are resolving, got %v", req.CustomBlends)
 	}
 
-	// 2. Selecting kokoro + piper in Remote.TTSModels offloads both while keeping supertonic local.
-	cfg.Remote.TTSModels = []string{tts.ModelKokoro, tts.ModelPiper}
+	// 2. When connected to a Kokoro-only server, ResolveRemoteTTSModels narrows to [kokoro] and syncs only kokoro blends.
+	srv := remote.NewServer(remote.ServerConfig{
+		TTSModels: []string{tts.ModelKokoro},
+		TTS:       &stubAppTTSBackend{},
+	})
+	srv.Start(t.Context())
+	defer srv.Stop()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	cli, err := remote.NewClient(ts.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	s.SetRemoteClient(cli)
+
+	if resolved := s.ResolveRemoteTTSModels(cfg); len(resolved) != 1 || resolved[0] != tts.ModelKokoro {
+		t.Fatalf("expected ResolveRemoteTTSModels=[kokoro], got %v", resolved)
+	}
 	req2 := s.BuildEnsureRemoteModelsRequest(cfg)
-	if len(req2.TTSModels) != 2 || req2.TTSModels[0] != tts.ModelKokoro || req2.TTSModels[1] != tts.ModelPiper {
-		t.Fatalf("expected [kokoro piper] offloaded, got %v", req2.TTSModels)
+	if len(req2.TTSModels) != 0 {
+		t.Fatalf("expected server-owned TTSModels empty even when connected, got %v", req2.TTSModels)
+	}
+	if len(req2.CustomBlends) != 1 || req2.CustomBlends[0].ID != "kokoro_blend:host" {
+		t.Fatalf("expected only kokoro blend synced against kokoro-only server, got %v", req2.CustomBlends)
 	}
 
 	// With FallbackToLocal=true: remote is prepended before configured providers, leaving Model empty for server ownership.
@@ -193,5 +241,58 @@ func TestSessionConfigSnapshotImmutability(t *testing.T) {
 	}
 	if snap3.Audio.Volume != 0.45 {
 		t.Fatalf("expected updated volume 0.45, got %v", snap3.Audio.Volume)
+	}
+}
+
+func TestSessionRemoteConnectRefreshesFailoverEngineDesiredModels(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Remote.Enabled = true
+	cfg.Remote.EndpointURL = "http://127.0.0.1:1"
+	cfg.Remote.OffloadTTS = true
+
+	// Offline placeholder client starts DesiredModels with all 5 families.
+	offlineCli, err := remote.NewClient("http://127.0.0.1:1", "")
+	if err != nil {
+		t.Fatalf("NewClient offline: %v", err)
+	}
+	remEng, err := tts.NewRemoteEngine(offlineCli, slices.Clone(config.AllRemoteTTSModels))
+	if err != nil {
+		_ = offlineCli.Close()
+		t.Fatalf("NewRemoteEngine: %v", err)
+	}
+	fe, err := tts.NewFailoverEngine(tts.FailoverConfig{Remote: remEng})
+	if err != nil {
+		_ = remEng.Close()
+		_ = offlineCli.Close()
+		t.Fatalf("NewFailoverEngine: %v", err)
+	}
+
+	s := NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = s.Close() }()
+	s.SetRemoteClient(offlineCli)
+	s.SetEngine(fe)
+
+	if got := remEng.DesiredModels(); len(got) != len(config.AllRemoteTTSModels) {
+		t.Fatalf("expected initial offline DesiredModels=%v, got %v", config.AllRemoteTTSModels, got)
+	}
+
+	// Connecting to a Kokoro-only worker must narrow RemoteEngine.DesiredModels() automatically.
+	srv := remote.NewServer(remote.ServerConfig{
+		TTSModels: []string{tts.ModelKokoro},
+		TTS:       &stubAppTTSBackend{},
+	})
+	srv.Start(t.Context())
+	defer srv.Stop()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	liveCli, err := remote.NewClient(ts.URL, "")
+	if err != nil {
+		t.Fatalf("NewClient live: %v", err)
+	}
+	s.SetRemoteClient(liveCli)
+
+	if got := remEng.DesiredModels(); !slices.Equal(got, []string{tts.ModelKokoro}) {
+		t.Fatalf("expected DesiredModels narrowed to [kokoro] after connecting, got %v", got)
 	}
 }

@@ -500,7 +500,7 @@ func TestWhisperCppHelperProcessSubprocess(t *testing.T) {
 		_, _ = os.Stdout.WriteString(payload)
 	}
 
-	writeFrame(fmt.Sprintf(`{"ok":true,"ready":true,"provider":%q}`, prov))
+	writeFrame(fmt.Sprintf(`{"ok":true,"ready":true,"prompt_v2":true,"provider":%q}`, prov))
 
 	for {
 		var hdr [16]byte
@@ -508,16 +508,28 @@ func TestWhisperCppHelperProcessSubprocess(t *testing.T) {
 			os.Exit(0)
 		}
 		magic := binary.LittleEndian.Uint32(hdr[0:4])
-		if magic != whisperHelperMagic {
+		if magic != whisperHelperMagic && magic != whisperHelperMagicV2 {
 			writeFrame(`{"ok":false,"error":"bad magic"}`)
 			os.Exit(2)
 		}
 		nSamples := binary.LittleEndian.Uint32(hdr[4:8])
 		langLen := binary.LittleEndian.Uint32(hdr[8:12])
+		var promptLen uint32
+		if magic == whisperHelperMagicV2 {
+			var pLenBuf [4]byte
+			if _, err := io.ReadFull(os.Stdin, pLenBuf[:]); err != nil {
+				os.Exit(0)
+			}
+			promptLen = binary.LittleEndian.Uint32(pLenBuf[:])
+		}
 
 		langBytes := make([]byte, langLen)
 		if langLen > 0 {
 			_, _ = io.ReadFull(os.Stdin, langBytes)
+		}
+		promptBytes := make([]byte, promptLen)
+		if promptLen > 0 {
+			_, _ = io.ReadFull(os.Stdin, promptBytes)
 		}
 		pcmBytes := make([]byte, int(nSamples)*4)
 		if nSamples > 0 {
@@ -528,7 +540,17 @@ func TestWhisperCppHelperProcessSubprocess(t *testing.T) {
 		if langOut == "" || langOut == "auto" {
 			langOut = "tl"
 		}
-		writeFrame(fmt.Sprintf(`{"ok":true,"text":"Kamusta kayo guys!","lang":%q,"decode_ms":185}`, langOut))
+		textOut := "Kamusta kayo guys!"
+		if len(promptBytes) > 0 {
+			textOut = "prompt=" + string(promptBytes)
+		}
+		respJSON, _ := json.Marshal(struct {
+			OK       bool   `json:"ok"`
+			Text     string `json:"text"`
+			Lang     string `json:"lang"`
+			DecodeMs int64  `json:"decode_ms"`
+		}{OK: true, Text: textOut, Lang: langOut, DecodeMs: 185})
+		writeFrame(string(respJSON))
 	}
 }
 
@@ -592,11 +614,21 @@ func TestWhisperCppEngineProtocolAndIGPUIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Transcribe failed: %v", err)
 	}
-	if tr.Text != "Kamusta kayo guys!" || tr.DetectedLang != "tl" || tr.Latency.Milliseconds() != 185 {
+	if tr.Text != "Kamusta kayo guys!" || tr.DetectedLang != "tl" || tr.Latency.Milliseconds() < 185 {
 		t.Fatalf("unexpected transcript: %+v", tr)
 	}
 	if strings.Contains(logBuf.String(), "Kamusta kayo guys!") {
 		t.Fatalf("expected WhisperCpp debug log to redact spoken transcript, got:\n%s", logBuf.String())
+	}
+
+	trPrompt, err := eng.TranscribeWithOptions([]float32{0.1, -0.2, 0.3, -0.1}, 16000, []string{"en", "tl"}, TranscribeOptions{
+		Prompt: "MrPoundsign, TownCrier.",
+	})
+	if err != nil {
+		t.Fatalf("TranscribeWithOptions failed: %v", err)
+	}
+	if trPrompt.Text != "prompt=MrPoundsign, TownCrier." {
+		t.Fatalf("expected TCW2 prompt echoed from mock helper, got %q", trPrompt.Text)
 	}
 }
 

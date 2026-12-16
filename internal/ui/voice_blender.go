@@ -42,8 +42,9 @@ type VoiceBlenderView struct {
 	unsupportedBox *fyne.Container
 	formBox        *fyne.Container
 
-	familySelect *widget.Select
-	voiceASelect *widget.Select
+	familySelect     *widget.Select
+	familyOriginSlot *fyne.Container
+	voiceASelect     *widget.Select
 	voiceBSelect *widget.Select
 	swapBtn      *widget.Button
 
@@ -127,6 +128,7 @@ func (vb *VoiceBlenderView) build() {
 	)
 	vb.unsupportedBox.Hide()
 
+	vb.familyOriginSlot = container.NewHBox()
 	vb.familySelect = widget.NewSelect(nil, func(selected string) {
 		if vb.syncing {
 			return
@@ -136,6 +138,7 @@ func (vb *VoiceBlenderView) build() {
 			return
 		}
 		vb.activeFamily = fam
+		vb.updateFamilyOriginBadge(fam)
 		vb.populateVoicesForFamily(fam, "", "")
 		vb.updateRatioLabel()
 	})
@@ -237,7 +240,7 @@ func (vb *VoiceBlenderView) build() {
 	))
 
 	vb.formBox = container.NewVBox(
-		NewFormRow(120, "Model Family:", wrapCompactSelect(vb.familySelect, 260)),
+		NewFormRow(120, "Model Family:", container.NewHBox(wrapCompactSelect(vb.familySelect, 260), vb.familyOriginSlot)),
 		pairRow,
 		ratioBox,
 		NewSubsectionHeader("Live Blend Preview"),
@@ -263,10 +266,23 @@ func (vb *VoiceBlenderView) build() {
 	vb.root = container.NewVBox(vb.createCard, vb.savedCard)
 }
 
+func (vb *VoiceBlenderView) updateFamilyOriginBadge(fam string) {
+	if vb.familyOriginSlot == nil {
+		return
+	}
+	if strings.TrimSpace(fam) == "" {
+		vb.familyOriginSlot.Objects = nil
+		vb.familyOriginSlot.Refresh()
+		return
+	}
+	vb.familyOriginSlot.Objects = []fyne.CanvasObject{familyOriginBadge(vb.session, fam)}
+	vb.familyOriginSlot.Refresh()
+}
+
 // RefreshFromConfig synchronizes the available model families, base voices, and saved custom blends from config.
 func (vb *VoiceBlenderView) RefreshFromConfig() {
 	cfg := vb.currentConfig()
-	enabled := cfg.TTS.EffectiveEnabledModels()
+	enabled := filterEnabledModelsForRemote(vb.session, cfg.TTS.EffectiveEnabledModels())
 
 	blendFamilies := enabledBlendFamilies(enabled)
 
@@ -290,6 +306,7 @@ func (vb *VoiceBlenderView) RefreshFromConfig() {
 		vb.familySelect.Options = nil
 		vb.familySelect.SetSelected("")
 		vb.activeFamily = ""
+		vb.updateFamilyOriginBadge("")
 		vb.syncing = false
 	} else {
 		vb.unsupportedBox.Hide()
@@ -301,6 +318,7 @@ func (vb *VoiceBlenderView) RefreshFromConfig() {
 		}
 		vb.activeFamily = targetFam
 		vb.familySelect.SetSelected(vb.familyIDToLabel[targetFam])
+		vb.updateFamilyOriginBadge(targetFam)
 
 		curA := vb.voiceLabelToID[vb.voiceASelect.Selected]
 		curB := vb.voiceLabelToID[vb.voiceBSelect.Selected]
@@ -351,7 +369,7 @@ func baseVoicesForBlendFamily(family string, enabledModels []string) []tts.Voice
 
 func (vb *VoiceBlenderView) populateVoicesForFamily(family string, wantVoiceA string, wantVoiceB string) {
 	cfg := vb.currentConfig()
-	opts := baseVoicesForBlendFamily(family, cfg.TTS.EffectiveEnabledModels())
+	opts := baseVoicesForBlendFamily(family, filterEnabledModelsForRemote(vb.session, cfg.TTS.EffectiveEnabledModels()))
 
 	vb.syncing = true
 	defer func() { vb.syncing = false }()
@@ -717,7 +735,7 @@ func (vb *VoiceBlenderView) rebuildSavedList(cfg *config.Config) {
 			vb.confirmDeleteBlend(blend)
 		})
 
-		badge := container.NewCenter(NewModelColorBadge(fam, "", false))
+		badge := container.NewCenter(container.NewHBox(NewModelColorBadge(fam, "", false), familyOriginBadge(vb.session, fam)))
 		genderPill := newVoiceGenderPill(resolveCustomBlendGender(blend))
 		textCol := container.NewVBox(titleLbl, container.NewThemeOverride(subLbl, sharedSubtleTextTheme))
 		actions := container.NewCenter(container.NewHBox(container.NewCenter(genderPill), playBtn, editBtn, delBtn))

@@ -13,6 +13,26 @@ import (
 // StartDiscoveryResponder listens on UDP :<discoveryPort> for DiscoveryMagic or LegacyDiscoveryMagic
 // probes and replies with the JSON-encoded beacon from beaconFn.
 func StartDiscoveryResponder(ctx context.Context, discoveryPort int, beaconFn func() DiscoveryBeacon) error {
+	return startDiscoveryResponderWithFilter(ctx, discoveryPort, beaconFn, func(probe string) bool {
+		return probe == DiscoveryMagic || probe == LegacyDiscoveryMagic
+	}, "primary")
+}
+
+// StartPeerDiscoveryResponder listens on UDP :<discoveryPort> ONLY for PeerDiscoveryMagic
+// probes so peer workers remain invisible to desktop client scans.
+func StartPeerDiscoveryResponder(ctx context.Context, discoveryPort int, beaconFn func() DiscoveryBeacon) error {
+	return startDiscoveryResponderWithFilter(ctx, discoveryPort, beaconFn, func(probe string) bool {
+		return probe == PeerDiscoveryMagic
+	}, "peer")
+}
+
+func startDiscoveryResponderWithFilter(
+	ctx context.Context,
+	discoveryPort int,
+	beaconFn func() DiscoveryBeacon,
+	acceptProbe func(string) bool,
+	defaultRole string,
+) error {
 	if discoveryPort <= 0 {
 		return nil
 	}
@@ -37,10 +57,13 @@ func StartDiscoveryResponder(ctx context.Context, discoveryPort int, beaconFn fu
 				continue
 			}
 			probe := strings.TrimSpace(string(buf[:n]))
-			if probe != DiscoveryMagic && probe != LegacyDiscoveryMagic {
+			if !acceptProbe(probe) {
 				continue
 			}
 			beacon := beaconFn()
+			if strings.TrimSpace(beacon.Role) == "" {
+				beacon.Role = defaultRole
+			}
 			payload, mErr := json.Marshal(beacon)
 			if mErr != nil {
 				continue
@@ -55,6 +78,16 @@ func StartDiscoveryResponder(ctx context.Context, discoveryPort int, beaconFn fu
 // DiscoverServers broadcasts a UDP discovery probe on the LAN and returns
 // all responding TownCrier remote workers within timeout.
 func DiscoverServers(ctx context.Context, discoveryPort int, timeout time.Duration) ([]DiscoveryBeacon, error) {
+	return discoverWithMagic(ctx, discoveryPort, timeout, DiscoveryMagic)
+}
+
+// DiscoverPeerServers broadcasts a peer-only UDP discovery probe on the LAN and returns
+// all responding TownCrier peer workers within timeout.
+func DiscoverPeerServers(ctx context.Context, discoveryPort int, timeout time.Duration) ([]DiscoveryBeacon, error) {
+	return discoverWithMagic(ctx, discoveryPort, timeout, PeerDiscoveryMagic)
+}
+
+func discoverWithMagic(ctx context.Context, discoveryPort int, timeout time.Duration, magic string) ([]DiscoveryBeacon, error) {
 	if discoveryPort <= 0 {
 		discoveryPort = DefaultDiscoveryPort
 	}
@@ -69,7 +102,7 @@ func DiscoverServers(ctx context.Context, discoveryPort int, timeout time.Durati
 	defer func() { _ = pc.Close() }()
 
 	targets := lanBroadcastTargets(discoveryPort)
-	probe := []byte(DiscoveryMagic)
+	probe := []byte(magic)
 	for _, dst := range targets {
 		_, _ = pc.WriteTo(probe, dst)
 	}

@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
@@ -36,6 +39,12 @@ type ModelUpdateInfo struct {
 	DisplayName     string
 	UpdateAvailable bool
 	Reason          string
+}
+
+// DynamicTTSAllowlist may be implemented by a TTSBackend (such as a composite peer router)
+// whose allowed TTS families are the union of local and connected peer workers.
+type DynamicTTSAllowlist interface {
+	AllowedTTSModels() []string
 }
 
 // TTSBackend executes TTS synthesis and model lifecycle operations for Server.
@@ -63,6 +72,13 @@ type STTBackend interface {
 	ApplyUpdates(ctx context.Context, families []string, onProgress ProgressCallback) error
 	Provider() string
 	Close() error
+}
+
+// PromptSTTBackend may optionally be implemented by an STTBackend that supports
+// stateless per-request initial_prompt hints without cross-client context bleed.
+type PromptSTTBackend interface {
+	STTBackend
+	TranscribeWithPrompt(ctx context.Context, family string, samples []float32, sampleRate int, spokenLangs []string, prompt string) (STTTranscribeResponse, error)
 }
 
 // TranslateBackend executes translation and LLM/model lifecycle operations for Server.
@@ -95,12 +111,15 @@ type ServerConfig struct {
 	BlendIdleDuration   time.Duration // defaults to DefaultBlendIdleDuration (24h)
 	AutoInstallMissing  *bool         // defaults to true when nil
 	NowFunc             func() time.Time
-	STTModel            string // server-owned Whisper STT model family (defaults to whisper_turbo)
-	TranslateModel      string // server-owned Ollama translation model (defaults to config.DefaultOllamaModel)
+	STTModel            string   // server-owned Whisper STT model family (defaults to whisper_turbo)
+	TranslateModel      string   // server-owned Ollama translation model (defaults to config.DefaultOllamaModel)
+	TTSModels           []string // optional server-owned allowlist of TTS model families (empty = allow any)
+	PreloadAllowedTTS   bool     // automatically install & keep all configured TTSModels loaded on Start()
 	TTS                 TTSBackend
 	STT                 STTBackend
 	Translate           TranslateBackend
 	LLM                 LLMBackend
+	DedicatedLLM        bool // when true, /v1/llm/chat runs on separate hardware and bypasses the local priorityGate
 	GPUProbe            GPUProbe
 }
 
@@ -134,12 +153,16 @@ type Server struct {
 	nowFunc             func() time.Time
 	sttModel            string
 	translateModel      string
+	allowedTTSModels    []string
+	allowedTTSSet       map[string]bool
+	preloadAllowedTTS   bool
 
 	tts                 TTSBackend
 	stt                 STTBackend
 	translate           TranslateBackend
 	llm                 LLMBackend
 	llmOwnedByTranslate bool
+	dedicatedLLM        bool
 	gate                *priorityGate
 	gpuProbe            GPUProbe
 
@@ -197,6 +220,7 @@ func NewServer(cfg ServerConfig) *Server {
 		trModel = config.DefaultOllamaModel
 	}
 	sttModel := normalizeRemoteSTTModel(cfg.STTModel)
+	allowedTTSModels, allowedTTSSet := normalizeAllowedTTSModels(cfg.TTSModels)
 
 	llmOwnedByTranslate := false
 	llmBackend := cfg.LLM
@@ -221,11 +245,15 @@ func NewServer(cfg ServerConfig) *Server {
 		nowFunc:             nowFn,
 		sttModel:            sttModel,
 		translateModel:      trModel,
+		allowedTTSModels:    allowedTTSModels,
+		allowedTTSSet:       allowedTTSSet,
+		preloadAllowedTTS:   cfg.PreloadAllowedTTS,
 		tts:                 cfg.TTS,
 		stt:                 cfg.STT,
 		translate:           cfg.Translate,
 		llm:                 llmBackend,
 		llmOwnedByTranslate: llmOwnedByTranslate,
+		dedicatedLLM:        cfg.DedicatedLLM,
 		gate:                newPriorityGate(),
 		gpuProbe:            cfg.GPUProbe,
 		state:               StateReady,
@@ -262,22 +290,26 @@ func NewServer(cfg ServerConfig) *Server {
 }
 
 func (s *Server) seedInitialModels() {
+	_, allowedSet := s.effectiveAllowedTTSModels()
 	if s.tts != nil {
 		for _, m := range s.tts.InspectModels() {
-			m.Kind = ModelKindTTS
-			s.models[ModelKey(ModelKindTTS, m.ID)] = m
+			if filtered, ok := s.filterModelForServerWithTTSAllowed(ModelKindTTS, m, allowedSet); ok {
+				s.models[ModelKey(ModelKindTTS, filtered.ID)] = filtered
+			}
 		}
 	}
 	if s.stt != nil {
 		for _, m := range s.stt.InspectModels() {
-			m.Kind = ModelKindSTT
-			s.models[ModelKey(ModelKindSTT, m.ID)] = m
+			if filtered, ok := s.filterModelForServer(ModelKindSTT, m); ok {
+				s.models[ModelKey(ModelKindSTT, filtered.ID)] = filtered
+			}
 		}
 	}
 	if s.translate != nil {
 		for _, m := range s.translate.InspectModels() {
-			m.Kind = ModelKindTranslate
-			s.models[ModelKey(ModelKindTranslate, m.ID)] = m
+			if filtered, ok := s.filterModelForServer(ModelKindTranslate, m); ok {
+				s.models[ModelKey(ModelKindTranslate, filtered.ID)] = filtered
+			}
 		}
 	}
 }
@@ -300,6 +332,11 @@ func (s *Server) Start(ctx context.Context) {
 	s.mu.RUnlock()
 	if len(reqCopy.TTSModels) > 0 || reqCopy.EnsureSTT || len(reqCopy.STTModels) > 0 || reqCopy.EnsureTranslate || len(reqCopy.TranslateModels) > 0 || len(reqCopy.CustomBlends) > 0 {
 		s.enqueueEnsureModels(reqCopy)
+	}
+	if s.tts != nil && s.preloadAllowedTTS && len(s.allowedTTSModels) > 0 {
+		for _, fam := range s.allowedTTSModels {
+			s.enqueueModel(ModelKindTTS, fam)
+		}
 	}
 
 	s.wg.Add(2)
@@ -369,6 +406,145 @@ func (s *Server) effectiveTranslateModel() string {
 	return config.DefaultOllamaModel
 }
 
+func normalizeAllowedTTSFamily(fam string) string {
+	norm := strings.ToLower(strings.TrimSpace(fam))
+	if norm == "kokoro_intl" {
+		return "kokoro"
+	}
+	return norm
+}
+
+func normalizeAllowedTTSModels(raw []string) ([]string, map[string]bool) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var out []string
+	set := make(map[string]bool, len(raw))
+	for _, entry := range raw {
+		norm := normalizeAllowedTTSFamily(entry)
+		if norm == "" || set[norm] {
+			continue
+		}
+		set[norm] = true
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, set
+}
+
+func (s *Server) effectiveAllowedTTSModels() ([]string, map[string]bool) {
+	if dyn, ok := s.tts.(DynamicTTSAllowlist); ok {
+		return normalizeAllowedTTSModels(dyn.AllowedTTSModels())
+	}
+	return s.allowedTTSModels, s.allowedTTSSet
+}
+
+func (s *Server) isTTSModelAllowed(fam string) bool {
+	_, allowedSet := s.effectiveAllowedTTSModels()
+	if len(allowedSet) == 0 {
+		return true
+	}
+	return allowedSet[normalizeAllowedTTSFamily(fam)]
+}
+
+// syncDynamicTTSModels refreshes in-memory TTS model entries from a DynamicTTSAllowlist backend
+// (outside s.mu) so newly connected or updated peer workers appear immediately in Info and ready checks.
+func (s *Server) syncDynamicTTSModels() {
+	if s.tts == nil {
+		return
+	}
+	if _, ok := s.tts.(DynamicTTSAllowlist); !ok {
+		return
+	}
+	items := s.tts.InspectModels()
+	_, allowedSet := s.effectiveAllowedTTSModels()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(allowedSet) > 0 {
+		for key, st := range s.models {
+			if st.Kind != ModelKindTTS {
+				continue
+			}
+			if st.Status == ModelStatusQueued || st.Status == ModelStatusDownloading || st.Status == ModelStatusLoading || st.Status == ModelStatusUpdating {
+				continue
+			}
+			if !allowedSet[normalizeAllowedTTSFamily(st.ID)] {
+				delete(s.models, key)
+			}
+		}
+	}
+	for _, m := range items {
+		filtered, ok := s.filterModelForServerWithTTSAllowed(ModelKindTTS, m, allowedSet)
+		if !ok {
+			continue
+		}
+		key := ModelKey(ModelKindTTS, filtered.ID)
+		if cur, exists := s.models[key]; exists {
+			if cur.Status == ModelStatusQueued || cur.Status == ModelStatusDownloading || cur.Status == ModelStatusLoading || cur.Status == ModelStatusUpdating {
+				continue
+			}
+			// Preserve previously discovered UpdateAvailable flag when backend inspect returns false.
+			if cur.UpdateAvailable && !filtered.UpdateAvailable {
+				filtered.UpdateAvailable = true
+				filtered.UpdateReason = cur.UpdateReason
+			}
+		}
+		s.models[key] = filtered
+	}
+}
+
+func translateModelMatches(candidate, configured string) bool {
+	cand := strings.ToLower(strings.TrimSpace(candidate))
+	target := strings.ToLower(strings.TrimSpace(configured))
+	if cand == "" || target == "" {
+		return false
+	}
+	if cand == target {
+		return true
+	}
+	return !strings.Contains(target, ":") && cand == target+":latest"
+}
+
+func (s *Server) filterModelForServer(kind string, m ModelState) (ModelState, bool) {
+	_, allowedSet := s.effectiveAllowedTTSModels()
+	return s.filterModelForServerWithTTSAllowed(kind, m, allowedSet)
+}
+
+func (s *Server) filterModelForServerWithTTSAllowed(kind string, m ModelState, allowedTTSSet map[string]bool) (ModelState, bool) {
+	m.Kind = kind
+	switch kind {
+	case ModelKindTTS:
+		norm := normalizeAllowedTTSFamily(m.ID)
+		if len(allowedTTSSet) > 0 && !allowedTTSSet[norm] {
+			return ModelState{}, false
+		}
+		m.ID = norm
+		return m, true
+	case ModelKindSTT:
+		norm := normalizeRemoteSTTModel(m.ID)
+		if norm != s.effectiveSTTModel() {
+			return ModelState{}, false
+		}
+		m.ID = norm
+		return m, true
+	case ModelKindTranslate:
+		target := s.effectiveTranslateModel()
+		if !translateModelMatches(m.ID, target) {
+			return ModelState{}, false
+		}
+		m.ID = target
+		if strings.TrimSpace(m.DisplayName) == "" || translateModelMatches(m.DisplayName, target) {
+			m.DisplayName = target
+		}
+		return m, true
+	default:
+		return m, true
+	}
+}
+
 func (s *Server) pruneClientsLocked(now time.Time) {
 	for id, seen := range s.clients {
 		if now.Sub(seen) > s.clientTTL {
@@ -418,6 +594,9 @@ func (s *Server) ActiveClients() int {
 
 // Info returns a snapshot of server state, capabilities, GPU telemetry, and per-model state.
 func (s *Server) Info() InfoResponse {
+	s.syncDynamicTTSModels()
+	allowedTTSList, allowedTTSSet := s.effectiveAllowedTTSModels()
+
 	now := s.now()
 	s.mu.Lock()
 	s.pruneClientsLocked(now)
@@ -487,7 +666,19 @@ func (s *Server) Info() InfoResponse {
 	if s.tts != nil {
 		info.Voices = s.tts.Voices()
 		info.NumSpeakers = s.tts.NumSpeakers()
-		info.LoadedFamilies = s.tts.LoadedFamilies()
+		loaded := s.tts.LoadedFamilies()
+		if len(allowedTTSSet) > 0 {
+			filtered := make([]string, 0, len(loaded))
+			for _, fam := range loaded {
+				if allowedTTSSet[normalizeAllowedTTSFamily(fam)] {
+					filtered = append(filtered, fam)
+				}
+			}
+			info.LoadedFamilies = filtered
+			info.AllowedTTSModels = slices.Clone(allowedTTSList)
+		} else {
+			info.LoadedFamilies = loaded
+		}
 		if p := strings.TrimSpace(s.tts.Provider()); p != "" {
 			providers = append(providers, "TTS: "+p)
 		}
@@ -517,16 +708,17 @@ func (s *Server) Info() InfoResponse {
 func (s *Server) Beacon(name string, port int) DiscoveryBeacon {
 	info := s.Info()
 	return DiscoveryBeacon{
-		Name:           name,
-		Port:           port,
-		State:          info.State,
-		Message:        info.Message,
-		Provider:       info.Provider,
-		Capabilities:   info.Capabilities,
-		GPU:            info.GPU,
-		LoadedFamilies: info.LoadedFamilies,
-		RequiresAuth:   s.authToken != "",
-		Version:        info.Version,
+		Name:             name,
+		Port:             port,
+		State:            info.State,
+		Message:          info.Message,
+		Provider:         info.Provider,
+		Capabilities:     info.Capabilities,
+		GPU:              info.GPU,
+		LoadedFamilies:   info.LoadedFamilies,
+		AllowedTTSModels: info.AllowedTTSModels,
+		RequiresAuth:     s.authToken != "",
+		Version:          info.Version,
 	}
 }
 
@@ -684,7 +876,22 @@ func (s *Server) handleSynthesize(w http.ResponseWriter, r *http.Request) {
 
 	voiceID := strings.TrimSpace(req.VoiceID)
 	if req.Blend != nil {
-		cid, blendsChanged, bErr := s.registerInlineBlend(*req.Blend)
+		normBlends := config.NormalizeCustomVoiceBlends([]config.CustomVoiceBlend{*req.Blend})
+		if len(normBlends) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid custom voice blend"})
+			return
+		}
+		famBlend := normalizeAllowedTTSFamily(normBlends[0].Family)
+		if famBlend == "" {
+			famBlend = "kokoro"
+		}
+		if !s.isTTSModelAllowed(famBlend) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("TTS model family %q is not enabled on this worker", famBlend),
+			})
+			return
+		}
+		cid, blendsChanged, bErr := s.registerInlineBlend(normBlends[0])
 		if bErr != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": bErr.Error()})
 			return
@@ -693,18 +900,20 @@ func (s *Server) handleSynthesize(w http.ResponseWriter, r *http.Request) {
 		if blendsChanged && s.tts != nil {
 			_ = s.tts.SyncBlends(s.allCustomBlends())
 		}
-		famBlend := strings.ToLower(strings.TrimSpace(req.Blend.Family))
-		if famBlend == "kokoro_intl" {
-			famBlend = "kokoro"
-		}
-		if famBlend != "" && s.autoInstallMissing {
+		if s.autoInstallMissing {
 			s.enqueueModel(ModelKindTTS, famBlend)
 		}
 	} else {
 		s.touchBlendReference(voiceID)
 	}
 
-	fam := inferTTSFamilyFromVoice(voiceID)
+	fam := InferTTSFamilyFromVoice(voiceID)
+	if fam != "" && !s.isTTSModelAllowed(fam) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": fmt.Sprintf("TTS model family %q is not enabled on this worker", fam),
+		})
+		return
+	}
 	if fam != "" && !s.isModelReady(ModelKindTTS, fam) {
 		if s.autoInstallMissing {
 			s.enqueueModel(ModelKindTTS, fam)
@@ -830,15 +1039,77 @@ func (s *Server) handleSTTTranscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	prompt := decodeAndSanitizeSTTPrompt(r)
+
 	releaseHigh := s.gate.AcquireHigh()
 	defer releaseHigh()
 
-	res, err := s.stt.Transcribe(r.Context(), family, samples, sampleRate, spokenLangs)
+	var res STTTranscribeResponse
+	if prompt != "" {
+		if pb, ok := s.stt.(PromptSTTBackend); ok {
+			res, err = pb.TranscribeWithPrompt(r.Context(), family, samples, sampleRate, spokenLangs, prompt)
+		} else {
+			res, err = s.stt.Transcribe(r.Context(), family, samples, sampleRate, spokenLangs)
+		}
+	} else {
+		res, err = s.stt.Transcribe(r.Context(), family, samples, sampleRate, spokenLangs)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+const maxRemoteSTTPromptBytes = 400
+
+func decodeAndSanitizeSTTPrompt(r *http.Request) string {
+	var raw string
+	if b64 := strings.TrimSpace(r.Header.Get("X-TownCrier-STT-Prompt-B64")); b64 != "" {
+		if decoded, err := base64.StdEncoding.DecodeString(b64); err == nil {
+			raw = string(decoded)
+		}
+	}
+	if raw == "" {
+		raw = r.Header.Get("X-TownCrier-STT-Prompt")
+	}
+	if raw == "" {
+		return ""
+	}
+	var cleaned strings.Builder
+	cleaned.Grow(len(raw))
+	for _, r := range raw {
+		if r == utf8.RuneError {
+			continue
+		}
+		if unicode.IsControl(r) {
+			if r == '\n' || r == '\r' || r == '\t' {
+				cleaned.WriteByte(' ')
+			}
+			continue
+		}
+		cleaned.WriteRune(r)
+	}
+	collapsed := strings.Join(strings.Fields(cleaned.String()), " ")
+	if len(collapsed) <= maxRemoteSTTPromptBytes {
+		return collapsed
+	}
+	cut := 0
+	lastSpace := -1
+	for i, r := range collapsed {
+		end := i + utf8.RuneLen(r)
+		if end > maxRemoteSTTPromptBytes {
+			break
+		}
+		cut = end
+		if unicode.IsSpace(r) {
+			lastSpace = i
+		}
+	}
+	if lastSpace > 0 && lastSpace >= cut/2 {
+		return strings.TrimSpace(collapsed[:lastSpace])
+	}
+	return strings.TrimSpace(collapsed[:cut])
 }
 
 func (s *Server) handleTranslate(w http.ResponseWriter, r *http.Request) {
@@ -907,31 +1178,28 @@ func (s *Server) handleLLMChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.NumCtx = 0
-	if s.llmOwnedByTranslate {
-		req.Model = s.effectiveTranslateModel()
-	} else {
-		req.Model = strings.TrimSpace(req.Model)
-	}
 
 	// Only enforce ready-state tracking when Translate supplies the LLM backend
 	// for the worker's default translate model; if not ready yet, auto-enqueue and return 503.
-	if s.llmOwnedByTranslate && !s.isModelReady(ModelKindTranslate, req.Model) {
+	if model := s.effectiveTranslateModel(); s.llmOwnedByTranslate && !s.isModelReady(ModelKindTranslate, model) {
 		if s.autoInstallMissing {
-			s.enqueueModel(ModelKindTranslate, req.Model)
+			s.enqueueModel(ModelKindTranslate, model)
 		}
 		w.Header().Set("Retry-After", "2")
 		writeJSON(w, http.StatusServiceUnavailable, s.Info())
 		return
 	}
 
-	// Always schedule /v1/llm/chat behind the low-priority GPU gate so background
-	// or third-party plugin calls cannot preempt live TTS, STT, or translation.
-	release, err := s.gate.AcquireLow(r.Context())
-	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
-		return
+	if !s.dedicatedLLM {
+		// Always schedule /v1/llm/chat behind the low-priority GPU gate so background
+		// or third-party plugin calls cannot preempt live TTS, STT, or translation.
+		release, err := s.gate.AcquireLow(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		defer release()
 	}
-	defer release()
 
 	res, err := s.llm.Chat(r.Context(), req)
 	if err != nil {
@@ -942,6 +1210,19 @@ func (s *Server) handleLLMChat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) isModelReady(kind, id string) bool {
+	if s.isModelReadyCached(kind, id) {
+		return true
+	}
+	if kind == ModelKindTTS {
+		if _, ok := s.tts.(DynamicTTSAllowlist); ok {
+			s.syncDynamicTTSModels()
+			return s.isModelReadyCached(kind, id)
+		}
+	}
+	return false
+}
+
+func (s *Server) isModelReadyCached(kind, id string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	st, ok := s.models[ModelKey(kind, id)]
@@ -1234,22 +1515,16 @@ func (s *Server) enqueueEnsureModels(req EnsureModelsRequest) {
 	var jobs []modelInstallJob
 
 	for _, b := range req.CustomBlends {
-		if fam := strings.ToLower(strings.TrimSpace(b.Family)); fam != "" {
-			if fam == "kokoro_intl" {
-				fam = "kokoro"
-			}
+		if fam := normalizeAllowedTTSFamily(b.Family); fam != "" && s.isTTSModelAllowed(fam) {
 			jobs = append(jobs, modelInstallJob{kind: ModelKindTTS, id: fam})
 		}
 	}
 
 	if s.tts != nil {
 		for _, fam := range req.TTSModels {
-			norm := strings.ToLower(strings.TrimSpace(fam))
-			if norm == "" {
+			norm := normalizeAllowedTTSFamily(fam)
+			if norm == "" || !s.isTTSModelAllowed(norm) {
 				continue
-			}
-			if norm == "kokoro_intl" {
-				norm = "kokoro"
 			}
 			jobs = append(jobs, modelInstallJob{kind: ModelKindTTS, id: norm})
 		}
@@ -1313,8 +1588,11 @@ func (s *Server) enqueueModel(kind, id string) {
 	if kind == "" || id == "" {
 		return
 	}
-	if kind == ModelKindTTS && strings.EqualFold(id, "kokoro_intl") {
-		id = "kokoro"
+	if kind == ModelKindTTS {
+		id = normalizeAllowedTTSFamily(id)
+		if id == "" || !s.isTTSModelAllowed(id) {
+			return
+		}
 	}
 	key := ModelKey(kind, id)
 
@@ -1522,15 +1800,25 @@ func (s *Server) CheckUpdatesNow(ctx context.Context) error {
 			}
 			return
 		}
+		_, allowedSet := s.effectiveAllowedTTSModels()
 		s.mu.Lock()
 		for _, u := range updates {
-			key := ModelKey(kind, u.ID)
+			filtered, allowed := s.filterModelForServerWithTTSAllowed(kind, ModelState{
+				Kind:        kind,
+				ID:          u.ID,
+				DisplayName: u.DisplayName,
+				Status:      ModelStatusReady,
+			}, allowedSet)
+			if !allowed {
+				continue
+			}
+			key := ModelKey(kind, filtered.ID)
 			st, ok := s.models[key]
 			if !ok {
-				st = ModelState{Kind: kind, ID: u.ID, DisplayName: u.DisplayName, Status: ModelStatusReady}
+				st = filtered
 			}
-			if u.DisplayName != "" && st.DisplayName == "" {
-				st.DisplayName = u.DisplayName
+			if filtered.DisplayName != "" && st.DisplayName == "" {
+				st.DisplayName = filtered.DisplayName
 			}
 			st.UpdateAvailable = u.UpdateAvailable
 			st.UpdateReason = u.Reason
@@ -1648,11 +1936,13 @@ func (s *Server) markUpdatingLocked(kind, id string) {
 }
 
 func (s *Server) refreshBackendModels(kind string, items []ModelState) {
+	_, allowedSet := s.effectiveAllowedTTSModels()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, m := range items {
-		m.Kind = kind
-		s.models[ModelKey(kind, m.ID)] = m
+		if filtered, ok := s.filterModelForServerWithTTSAllowed(kind, m, allowedSet); ok {
+			s.models[ModelKey(kind, filtered.ID)] = filtered
+		}
 	}
 }
 
@@ -1692,8 +1982,19 @@ func (s *Server) loadPersistedRequestedModels() {
 		loaded = loaded[:s.maxCustomBlends]
 	}
 
+	_, allowedSet := s.effectiveAllowedTTSModels()
 	s.mu.Lock()
 	s.requested = persisted.EnsureModelsRequest
+	if len(allowedSet) > 0 && len(s.requested.TTSModels) > 0 {
+		filtered := s.requested.TTSModels[:0]
+		for _, fam := range s.requested.TTSModels {
+			norm := normalizeAllowedTTSFamily(fam)
+			if norm != "" && allowedSet[norm] {
+				filtered = append(filtered, norm)
+			}
+		}
+		s.requested.TTSModels = filtered
+	}
 	if len(s.requested.STTModels) > 0 {
 		s.requested.EnsureSTT = true
 		s.requested.STTModels = nil
@@ -1732,7 +2033,9 @@ func saveRequestedModelsFile(path string, req persistedRequests) error {
 	return os.Rename(tmp, path)
 }
 
-func inferTTSFamilyFromVoice(voiceID string) string {
+// InferTTSFamilyFromVoice maps a voice or blend ID (e.g. "af_heart", "supertonic:f1",
+// "supertonic_blend:h_abc") to its canonical TTS model family ID.
+func InferTTSFamilyFromVoice(voiceID string) string {
 	s := strings.ToLower(strings.TrimSpace(voiceID))
 	if openIdx := strings.LastIndexByte(s, '('); openIdx != -1 && strings.HasSuffix(s, ")") {
 		extracted := strings.TrimSpace(s[openIdx+1 : len(s)-1])

@@ -350,6 +350,30 @@ var (
 			`<circle cx="12" cy="12" r="9" fill="#334155" stroke="#64748B" stroke-width="1.5"/>`+
 			`<rect x="7.5" y="11" width="9" height="2" rx="1" fill="#94A3B8"/>`+
 			`</svg>`))
+
+	// Processing Origin Icons (Remote LAN Server, Local PC, Cloud API)
+	resOriginRemote = fyne.NewStaticResource("origin_remote.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<rect x="3" y="3" width="18" height="7" rx="2" fill="#0E2F47" stroke="#38BDF8" stroke-width="1.8"/>`+
+			`<circle cx="7" cy="6.5" r="1.2" fill="#38BDF8"/>`+
+			`<rect x="10.5" y="5.7" width="7" height="1.6" rx="0.8" fill="#7DD3FC"/>`+
+			`<rect x="3" y="12.5" width="18" height="7" rx="2" fill="#0E2F47" stroke="#38BDF8" stroke-width="1.8"/>`+
+			`<circle cx="7" cy="16" r="1.2" fill="#34D399"/>`+
+			`<rect x="10.5" y="15.2" width="7" height="1.6" rx="0.8" fill="#7DD3FC"/>`+
+			`<path d="M12 19.5V22M8 22h8" stroke="#38BDF8" stroke-width="1.8" stroke-linecap="round"/>`+
+			`</svg>`))
+
+	resOriginLocal = fyne.NewStaticResource("origin_local.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<rect x="3" y="4" width="18" height="12" rx="2" fill="#1E293B" stroke="#94A3B8" stroke-width="1.8"/>`+
+			`<circle cx="12" cy="10" r="2.2" fill="#34D399"/>`+
+			`<path d="M9 20h6M12 16v4" stroke="#94A3B8" stroke-width="1.8" stroke-linecap="round"/>`+
+			`</svg>`))
+
+	resOriginCloud = fyne.NewStaticResource("origin_cloud.svg", []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">`+
+			`<path d="M7.5 18.5h9.5a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 7 9.2 4.2 4.2 0 0 0 7.5 18.5z" fill="#1E1B4B" stroke="#818CF8" stroke-width="1.8" stroke-linejoin="round"/>`+
+			`</svg>`))
 )
 
 // platformIconAndTip returns the SVG icon resource and tooltip description for a platform.
