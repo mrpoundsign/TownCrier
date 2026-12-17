@@ -152,10 +152,16 @@ jobs:
   build-macos:
     name: Build & Package Desktop GUI (macOS)
     needs: [meta, test]
-    runs-on: macos-latest
+    runs-on: macos-15
+    outputs:
+      runner_acquired: ${{ steps.runner.outputs.acquired }}
     env:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
+      - name: Mark runner acquired
+        id: runner
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
       - name: Checkout Code
         uses: actions/checkout@v7
 
@@ -182,9 +188,59 @@ jobs:
           name: dist-macos
           path: dist/
 
+  build-macos-fallback:
+    name: Build & Package Desktop GUI (macOS Fallback)
+    needs: [meta, test, build-macos]
+    if: >-
+      !cancelled() &&
+      needs.test.result == 'success' &&
+      needs.build-macos.result != 'success' &&
+      needs.build-macos.outputs.runner_acquired != 'true'
+    runs-on: macos-26
+    outputs:
+      runner_acquired: ${{ steps.runner.outputs.acquired }}
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Mark runner acquired
+        id: runner
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Download Go Modules
+        run: |
+          go mod download
+          go mod download github.com/k2-fsa/sherpa-onnx-go-macos
+
+      - name: Build & Package macOS Distribution
+        run: |
+          chmod +x ./build.sh ./scripts/build-whisper-vulkan.sh
+          ./build.sh mac
+          ./build.sh package-mac
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-macos-fallback
+          path: dist/
+
   release:
     name: Consolidate Artifacts, Attest & Publish Release
-    needs: [meta, test, build-linux-windows, build-macos]
+    needs: [meta, test, build-linux-windows, build-macos, build-macos-fallback]
+    if: >-
+      !cancelled() &&
+      needs.meta.result == 'success' &&
+      needs.test.result == 'success' &&
+      needs.build-linux-windows.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
