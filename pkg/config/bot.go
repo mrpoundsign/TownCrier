@@ -27,6 +27,7 @@ type BotAutomationConfig struct {
 	Enabled            bool                 `json:"enabled"`
 	AllowRunProgram    bool                 `json:"allow_run_program,omitempty"`
 	TimerMinGapSeconds int                  `json:"timer_min_gap_seconds,omitempty"`
+	DeckExportMigrated bool                 `json:"deck_export_migrated,omitempty"`
 	Commands           []BotCommandDef      `json:"commands,omitempty"`
 	Actions            []BotActionDef       `json:"actions,omitempty"`
 	Triggers           []BotTriggerDef      `json:"triggers,omitempty"`
@@ -145,15 +146,16 @@ type BotDeckVisualDef struct {
 
 // BotActionDef defines a named ordered workflow of sub-actions executed in a queue.
 type BotActionDef struct {
-	ID         string            `json:"id"`
-	Name       string            `json:"name"`
-	Group      string            `json:"group,omitempty"`
-	Enabled    bool              `json:"enabled"`
-	QueueID    string            `json:"queue_id,omitempty"` // empty -> "default"
-	DeckVisual *BotDeckVisualDef `json:"deck_visual,omitempty"`
-	Variables  []BotVariableDef  `json:"variables,omitempty"`
-	TestArgs   map[string]string `json:"test_args,omitempty"`
-	SubActions []BotSubActionDef `json:"sub_actions,omitempty"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Group        string            `json:"group,omitempty"`
+	Enabled      bool              `json:"enabled"`
+	ExposeToDeck bool              `json:"expose_to_deck,omitempty"`
+	QueueID      string            `json:"queue_id,omitempty"` // empty -> "default"
+	DeckVisual   *BotDeckVisualDef `json:"deck_visual,omitempty"`
+	Variables    []BotVariableDef  `json:"variables,omitempty"`
+	TestArgs     map[string]string `json:"test_args,omitempty"`
+	SubActions   []BotSubActionDef `json:"sub_actions,omitempty"`
 }
 
 // BotSubActionDef configures a single atomic step inside a BotActionDef.
@@ -335,7 +337,8 @@ type BotStreamerBotConfig struct {
 // DefaultBotAutomationConfig returns sensible default bot automation settings with Disabled state.
 func DefaultBotAutomationConfig() BotAutomationConfig {
 	return BotAutomationConfig{
-		Enabled: false,
+		Enabled:            false,
+		DeckExportMigrated: true,
 		Queues: []BotQueueDef{
 			{ID: "default", Name: "Default (Blocking)", Blocking: true, MaxPending: 64},
 			{ID: "concurrent", Name: "Concurrent (Instant)", Blocking: false, MaxPending: 128},
@@ -430,6 +433,68 @@ func NormalizeBotAutomationConfig(b *BotAutomationConfig) {
 			cleanScripts = append(cleanScripts, sc)
 		}
 		b.CSharpScripts = cleanScripts
+	}
+	if !b.DeckExportMigrated {
+		migrateBotDeckExports(b)
+		b.DeckExportMigrated = true
+	}
+}
+
+func hasCustomDeckVisual(dv *BotDeckVisualDef) bool {
+	if dv == nil {
+		return false
+	}
+	return strings.TrimSpace(dv.Title) != "" ||
+		strings.TrimSpace(dv.Subtitle) != "" ||
+		strings.TrimSpace(dv.Color) != "" ||
+		strings.TrimSpace(dv.BackgroundColor) != "" ||
+		strings.TrimSpace(dv.Icon) != "" ||
+		dv.State != 0
+}
+
+func collectDeckVisualTargets(subs []BotSubActionDef, ownerID string, ids, names map[string]bool) {
+	for _, sa := range subs {
+		if strings.EqualFold(strings.TrimSpace(sa.Kind), "deck_visual") {
+			target := strings.TrimSpace(sa.TargetActionID)
+			if target == "" {
+				if ownerID != "" {
+					ids[ownerID] = true
+				}
+			} else {
+				ids[target] = true
+				names[strings.ToLower(target)] = true
+			}
+		}
+		if len(sa.ThenSubActions) > 0 {
+			collectDeckVisualTargets(sa.ThenSubActions, ownerID, ids, names)
+		}
+		if len(sa.ElseSubActions) > 0 {
+			collectDeckVisualTargets(sa.ElseSubActions, ownerID, ids, names)
+		}
+		if len(sa.SubActions) > 0 {
+			collectDeckVisualTargets(sa.SubActions, ownerID, ids, names)
+		}
+	}
+}
+
+func migrateBotDeckExports(b *BotAutomationConfig) {
+	if b == nil || len(b.Actions) == 0 {
+		return
+	}
+	targetIDs := make(map[string]bool)
+	targetNames := make(map[string]bool)
+	for _, a := range b.Actions {
+		collectDeckVisualTargets(a.SubActions, strings.TrimSpace(a.ID), targetIDs, targetNames)
+	}
+	for i := range b.Actions {
+		a := &b.Actions[i]
+		id := strings.TrimSpace(a.ID)
+		nameLow := strings.ToLower(strings.TrimSpace(a.Name))
+		if hasCustomDeckVisual(a.DeckVisual) ||
+			(id != "" && targetIDs[id]) ||
+			(nameLow != "" && targetNames[nameLow]) {
+			a.ExposeToDeck = true
+		}
 	}
 }
 

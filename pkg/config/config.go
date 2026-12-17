@@ -3141,6 +3141,7 @@ func Load(path string) (*Config, error) {
 						cfg.Translation.Providers = nil
 						cfg.VoiceSubtitles.SpokenLanguages = nil
 						cfg.VoiceSubtitles.TargetLanguages = nil
+						cfg.Bot.DeckExportMigrated = false
 						if errParse := json.Unmarshal(legacyData, cfg); errParse == nil {
 							_ = migrate(cfg)
 							// Migrate immediately to the new location
@@ -3162,9 +3163,12 @@ func Load(path string) (*Config, error) {
 	cfg.Translation.Providers = nil
 	cfg.VoiceSubtitles.SpokenLanguages = nil
 	cfg.VoiceSubtitles.TargetLanguages = nil
+	cfg.Bot.DeckExportMigrated = false
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config json: %w", err)
 	}
+
+	needsDeckExportSave := !cfg.Bot.DeckExportMigrated && len(cfg.Bot.Actions) > 0
 
 	rawVersion := cfg.Version
 	if rawVersion <= 0 {
@@ -3182,7 +3186,7 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("migrate config: %w", err)
 	}
 
-	if rawVersion < CurrentVersion {
+	if rawVersion < CurrentVersion || needsDeckExportSave {
 		_ = saveLocked(path, cfg)
 	}
 

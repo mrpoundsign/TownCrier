@@ -12,6 +12,7 @@ import (
 type ExternalBotAction struct {
 	ID           string                `json:"id"`
 	Name         string                `json:"name"`
+	Group        string                `json:"group,omitempty"`
 	Enabled      bool                  `json:"enabled"`
 	QueueID      string                `json:"queue_id,omitempty"`
 	DefaultTitle string                `json:"default_title,omitempty"`

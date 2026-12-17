@@ -197,6 +197,7 @@ func ParseBackup(data []byte) (*BackupBundle, error) {
 	cfg.Translation.Providers = nil
 	cfg.VoiceSubtitles.SpokenLanguages = nil
 	cfg.VoiceSubtitles.TargetLanguages = nil
+	cfg.Bot.DeckExportMigrated = false
 	if err := json.Unmarshal(rawCfgBytes, cfg); err != nil {
 		return nil, fmt.Errorf("parse backup config payload: %w", err)
 	}
@@ -800,6 +801,7 @@ func RestoreConfigBackup(backupPath, configPath string) (*Config, error) {
 	cfg.TTS.Preset = ""
 	cfg.TTS.EnabledModels = nil
 	cfg.Translation.Providers = nil
+	cfg.Bot.DeckExportMigrated = false
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config schema backup: %w", err)
 	}

@@ -19,17 +19,21 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/platform/twitch"
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
-// ListExternalActions implements ws.ActionProvider, enumerating enabled/configured Bot Actions and loaded Plugin Actions.
+// ListExternalActions implements ws.ActionProvider, enumerating exported Bot Actions and loaded Plugin Actions.
 func (s *Session) ListExternalActions() ws.ExternalActionCatalog {
 	s.mu.RLock()
 	var botActions []ws.ExternalBotAction
 	if s.cfg != nil && len(s.cfg.Bot.Actions) > 0 {
 		botActions = make([]ws.ExternalBotAction, 0, len(s.cfg.Bot.Actions))
 		for _, a := range s.cfg.Bot.Actions {
+			if !a.ExposeToDeck {
+				continue
+			}
 			defVis := bot.DefaultBotActionVisual(a)
 			botActions = append(botActions, ws.ExternalBotAction{
 				ID:           a.ID,
 				Name:         a.Name,
+				Group:        strings.TrimSpace(a.Group),
 				Enabled:      a.Enabled,
 				QueueID:      a.QueueID,
 				DefaultTitle: defVis.Title,
