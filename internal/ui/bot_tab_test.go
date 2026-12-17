@@ -3703,3 +3703,84 @@ func TestOverlayVisibilitySubActionSummaryAndTokens(t *testing.T) {
 	require.True(t, isBooleanConditionToken("%overlay.visible:chat%"))
 	require.True(t, isBooleanConditionToken("%overlayObjectVisible%"))
 }
+
+func TestBotActionCardDeckToggleAndBadge(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:           "act-1",
+			Name:         "Library Helper",
+			Enabled:      true,
+			ExposeToDeck: false,
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	win := fyneApp.NewWindow("Deck Toggle Test")
+	defer win.Close()
+
+	var lastStatus string
+	view := NewBotTabView(win, sess, func(msg string) {
+		lastStatus = msg
+	})
+	_ = view.Build()
+
+	require.Empty(t, sess.ListExternalActions().BotActions)
+	card := view.buildActionRowCard(sess.Config().Bot, 0, botLinkIndex{})
+
+	var deckChk *widget.Check
+	var findCheck func(o fyne.CanvasObject)
+	findCheck = func(o fyne.CanvasObject) {
+		if deckChk != nil || o == nil {
+			return
+		}
+		switch x := o.(type) {
+		case *widget.Check:
+			if x.Text == "Deck" {
+				deckChk = x
+			}
+		case *fyne.Container:
+			for _, ch := range x.Objects {
+				findCheck(ch)
+			}
+		}
+	}
+	findCheck(card)
+	require.NotNil(t, deckChk)
+	require.False(t, deckChk.Checked)
+
+	deckChk.SetChecked(true)
+	require.True(t, sess.Config().Bot.Actions[0].ExposeToDeck)
+	require.Contains(t, lastStatus, "Exported action")
+	require.Len(t, sess.ListExternalActions().BotActions, 1)
+
+	exportedCard := view.buildActionRowCard(sess.Config().Bot, 0, botLinkIndex{})
+	hasDeckBadge := false
+	var walkText func(o fyne.CanvasObject)
+	walkText = func(o fyne.CanvasObject) {
+		if hasDeckBadge || o == nil {
+			return
+		}
+		switch x := o.(type) {
+		case *canvas.Text:
+			if x.Text == "Deck" {
+				hasDeckBadge = true
+			}
+		case *container.ThemeOverride:
+			walkText(x.Content)
+		case *fyne.Container:
+			for _, ch := range x.Objects {
+				walkText(ch)
+			}
+		}
+	}
+	walkText(exportedCard)
+	require.True(t, hasDeckBadge, "expected Deck badge pill on exported action card")
+}

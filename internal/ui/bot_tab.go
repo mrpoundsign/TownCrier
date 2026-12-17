@@ -1740,8 +1740,31 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 			}
 		})
 	})
+	deckChk := widget.NewCheck("Deck", func(checked bool) {
+		if v.initializing {
+			return
+		}
+		var targetLabel string
+		updated := false
+		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+			curIdx := findActionIndexByID(cfg, a.ID, actIdx)
+			if curIdx >= 0 {
+				cfg.Actions[curIdx].ExposeToDeck = checked
+				targetLabel = actionDisplayLabel(cfg.Actions[curIdx])
+				updated = true
+			}
+		})
+		if updated {
+			if checked {
+				v.reportStatus(fmt.Sprintf("Exported action %q to external decks.", targetLabel))
+			} else {
+				v.reportStatus(fmt.Sprintf("Hid action %q from external decks.", targetLabel))
+			}
+		}
+	})
 	v.initializing = true
 	enabledChk.SetChecked(a.Enabled)
+	deckChk.SetChecked(a.ExposeToDeck)
 	v.initializing = false
 
 	testBtn := widget.NewButtonWithIcon("Test Run", theme.MediaPlayIcon(), func() {
@@ -1815,7 +1838,13 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 	hdrItems = append(hdrItems,
 		NewBadgePill(v.queueName(b, qName), qTone),
 		NewBadgePill(fmt.Sprintf("%d %s", len(a.SubActions), stepUnit), badgeSlate),
+	)
+	if a.ExposeToDeck {
+		hdrItems = append(hdrItems, NewBadgePill("Deck", badgeEmerald))
+	}
+	hdrItems = append(hdrItems,
 		layout.NewSpacer(),
+		deckChk,
 		enabledChk,
 		newPaddingBox(4, 0, 0, 0, container.NewThemeOverride(testBtn, sharedSkyButtonTheme)),
 		addSubBtn,
@@ -2921,6 +2950,11 @@ func (v *BotTabView) openActionDialog(idx int) {
 		refreshTestArgs()
 	})
 
+	exportToDeckChk := widget.NewCheck("Export to Deck (PoundControl / Stream Deck)", nil)
+	exportToDeckChk.SetChecked(cur.ExposeToDeck)
+	exportToDeckHint := widget.NewLabel("Unchecked actions stay hidden as internal/library actions and won't appear in PoundControl or Stream Deck pickers.")
+	exportToDeckHint.Wrapping = fyne.TextWrapWord
+
 	deckEditor := newBotActionDefaultDeckEditor(v.window, cur.DeckVisual, BotTemplateVarsWithDeclared(cfg, &cur, v.botStore()), v.onStatus)
 	deckAcc := widget.NewAccordion(
 		widget.NewAccordionItem("Deck Button Appearance (Optional)", deckEditor.CanvasObject()),
@@ -2936,6 +2970,8 @@ func (v *BotTabView) openActionDialog(idx int) {
 			widget.NewFormItem("Execution Queue", qSelect),
 		),
 		widget.NewSeparator(),
+		exportToDeckChk,
+		container.NewThemeOverride(exportToDeckHint, sharedSubtleTextTheme),
 		deckAcc,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Per-Action Variables (reset to default on each run of this action)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -2971,6 +3007,7 @@ func (v *BotTabView) openActionDialog(idx int) {
 		if qID, ok := qLabelToID[qSelect.Selected]; ok {
 			cur.QueueID = qID
 		}
+		cur.ExposeToDeck = exportToDeckChk.Checked
 		deckEditor.ApplyTo(&cur)
 		cur.Variables = curVars
 		refactoredRefs := 0
