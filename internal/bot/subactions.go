@@ -424,21 +424,52 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 		if user == "" {
 			user = st.args["user"]
 		}
-		voiceID := strings.TrimSpace(sa.VoiceID)
-		speed := sa.Speed
-		if voiceID == "" && st.args["voicePhrase"] != "" && e.bridge.GetConfig != nil {
-			if fullCfg := e.bridge.GetConfig(); fullCfg != nil {
-				if respVoice := strings.TrimSpace(fullCfg.VoiceDetection.ResponseVoiceID); respVoice != "" {
-					voiceID = respVoice
-					if speed <= 0 && fullCfg.VoiceDetection.ResponseSpeed > 0 {
-						speed = fullCfg.VoiceDetection.ResponseSpeed
-					}
-				} else if speed <= 0 && fullCfg.VoiceDetection.ResponseSpeed > 0 {
+		var fullCfg *config.Config
+		if e.bridge.GetConfig != nil {
+			fullCfg = e.bridge.GetConfig()
+		}
+		mode := config.NormalizeTTSVoiceMode(sa.VoiceMode)
+		var voiceID string
+		var speed float32
+		switch mode {
+		case config.TTSVoiceModeBot:
+			if fullCfg != nil {
+				voiceID = strings.TrimSpace(fullCfg.VoiceDetection.ResponseVoiceID)
+				if fullCfg.VoiceDetection.ResponseSpeed > 0 {
+					speed = fullCfg.VoiceDetection.ResponseSpeed
+				}
+			}
+		case config.TTSVoiceModeDefault:
+			voiceID = ""
+			speed = 0
+		case config.TTSVoiceModeCustom:
+			voiceID = strings.TrimSpace(sa.VoiceID)
+			speed = sa.Speed
+		default:
+			if cleanVoice := strings.TrimSpace(sa.VoiceID); cleanVoice != "" {
+				voiceID = cleanVoice
+				speed = sa.Speed
+			} else if st.args["voicePhrase"] != "" && fullCfg != nil {
+				voiceID = strings.TrimSpace(fullCfg.VoiceDetection.ResponseVoiceID)
+				speed = sa.Speed
+				if speed <= 0 && fullCfg.VoiceDetection.ResponseSpeed > 0 {
 					speed = fullCfg.VoiceDetection.ResponseSpeed
 				}
 			}
 		}
-		outputID := strings.TrimSpace(sa.AudioOutputID)
+
+		rawOut := strings.TrimSpace(sa.AudioOutputID)
+		var outputID string
+		switch {
+		case rawOut == config.BotVoiceAudioOutputSentinel:
+			if fullCfg != nil {
+				outputID = strings.TrimSpace(fullCfg.VoiceDetection.ResponseOutputID)
+			}
+		case rawOut == "" && mode == "" && strings.TrimSpace(sa.VoiceID) == "" && st.args["voicePhrase"] != "" && fullCfg != nil:
+			outputID = strings.TrimSpace(fullCfg.VoiceDetection.ResponseOutputID)
+		default:
+			outputID = rawOut
+		}
 		var err error
 		if e.bridge.SpeakTTSOnOutput != nil {
 			err = e.bridge.SpeakTTSOnOutput(text, voiceID, speed, sa.Priority, user, outputID)
@@ -446,7 +477,14 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			err = e.bridge.SpeakTTS(text, voiceID, speed, sa.Priority, user)
 		}
 		detail := fmt.Sprintf("Text: %q", truncateTraceDetail(text, 240))
-		if voiceID != "" {
+		switch {
+		case mode == config.TTSVoiceModeBot && voiceID != "":
+			detail += fmt.Sprintf(" (bot voice: %s)", voiceID)
+		case mode == config.TTSVoiceModeBot:
+			detail += " (bot voice: default)"
+		case mode == config.TTSVoiceModeDefault:
+			detail += " (default voice)"
+		case voiceID != "":
 			detail += fmt.Sprintf(" (voice: %s)", voiceID)
 		}
 		if outputID != "" {

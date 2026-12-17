@@ -1202,13 +1202,14 @@ func TestVoiceDetectionMasterToggleAndGating(t *testing.T) {
 	cfg.VoiceDetection.SetWakeSoundEnabled(false)
 	cfg.VoiceDetection.ResponseVoiceID = "  bm_lewis  "
 	cfg.VoiceDetection.ResponseSpeed = 3.5
+	cfg.VoiceDetection.ResponseOutputID = "  hp  "
 	cfg.Bot.VoiceCommands[0].IgnoreWakeWord = true
 	wakeClone := cfg.Clone()
 	if wakeClone.VoiceDetection.WakeWord != "  octo  " || wakeClone.VoiceDetection.WakeWindowSec != 10 {
 		t.Fatalf("expected Clone() to copy WakeWord and WakeWindowSec")
 	}
-	if wakeClone.VoiceDetection.ResponseVoiceID != "  bm_lewis  " || wakeClone.VoiceDetection.ResponseSpeed != 3.5 {
-		t.Fatalf("expected Clone() to copy ResponseVoiceID and ResponseSpeed")
+	if wakeClone.VoiceDetection.ResponseVoiceID != "  bm_lewis  " || wakeClone.VoiceDetection.ResponseSpeed != 3.5 || wakeClone.VoiceDetection.ResponseOutputID != "  hp  " {
+		t.Fatalf("expected Clone() to copy ResponseVoiceID, ResponseSpeed, and ResponseOutputID")
 	}
 	if wakeClone.VoiceDetection.EffectiveWakeSoundEnabled() {
 		t.Fatalf("expected Clone() to deep-copy WakeSoundEnabled=false")
@@ -1227,8 +1228,8 @@ func TestVoiceDetectionMasterToggleAndGating(t *testing.T) {
 	if loadedWake.VoiceDetection.WakeWord != "octo" || loadedWake.VoiceDetection.WakeWindowSec != 10 || loadedWake.VoiceDetection.EffectiveWakeSoundEnabled() {
 		t.Fatalf("expected trimmed WakeWord='octo', WakeWindowSec=10, and WakeSoundEnabled=false after Load, got %+v", loadedWake.VoiceDetection)
 	}
-	if loadedWake.VoiceDetection.ResponseVoiceID != "bm_lewis" || loadedWake.VoiceDetection.ResponseSpeed != 2.0 {
-		t.Fatalf("expected trimmed ResponseVoiceID='bm_lewis' and clamped ResponseSpeed=2.0 after Load, got %+v", loadedWake.VoiceDetection)
+	if loadedWake.VoiceDetection.ResponseVoiceID != "bm_lewis" || loadedWake.VoiceDetection.ResponseSpeed != 2.0 || loadedWake.VoiceDetection.ResponseOutputID != "hp" {
+		t.Fatalf("expected trimmed ResponseVoiceID='bm_lewis', clamped ResponseSpeed=2.0, and trimmed ResponseOutputID='hp' after Load, got %+v", loadedWake.VoiceDetection)
 	}
 	vdNeg := VoiceDetectionConfig{ResponseSpeed: -0.5}
 	NormalizeVoiceDetectionConfig(&vdNeg)
@@ -2030,6 +2031,7 @@ func TestAudioOutputsNormalizationLookupCloneAndBackup(t *testing.T) {
 			Enabled: true,
 			SubActions: []BotSubActionDef{
 				{ID: "s1", Kind: "play_sound", Enabled: true, SoundPreset: "double_beep", SoundVolume: 0.85, AudioOutputID: "hp"},
+				{ID: "s2", Kind: "speak_tts", Enabled: true, Text: "Hello", VoiceMode: TTSVoiceModeBot, AudioOutputID: BotVoiceAudioOutputSentinel},
 			},
 		},
 	}
@@ -2038,6 +2040,9 @@ func TestAudioOutputsNormalizationLookupCloneAndBackup(t *testing.T) {
 	cloned.Audio.Outputs[0].Name = "Mutated"
 	if cfg.Audio.Outputs[0].Name != "Private Headphones" {
 		t.Fatalf("expected Clone() to isolate Audio.Outputs slice")
+	}
+	if cloned.Bot.Actions[0].SubActions[1].VoiceMode != TTSVoiceModeBot || cloned.Bot.Actions[0].SubActions[1].AudioOutputID != BotVoiceAudioOutputSentinel {
+		t.Fatalf("expected Clone() to preserve VoiceMode and AudioOutputID sentinel, got %+v", cloned.Bot.Actions[0].SubActions[1])
 	}
 
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
@@ -2059,6 +2064,13 @@ func TestAudioOutputsNormalizationLookupCloneAndBackup(t *testing.T) {
 	sa := loaded.Bot.Actions[0].SubActions[0]
 	if sa.SoundPreset != "double_beep" || sa.SoundVolume != 0.85 || sa.AudioOutputID != "hp" {
 		t.Fatalf("unexpected round-tripped BotSubActionDef audio fields: %+v", sa)
+	}
+	saTTS := loaded.Bot.Actions[0].SubActions[1]
+	if saTTS.VoiceMode != TTSVoiceModeBot || saTTS.AudioOutputID != BotVoiceAudioOutputSentinel {
+		t.Fatalf("unexpected round-tripped BotSubActionDef TTS fields: %+v", saTTS)
+	}
+	if NormalizeTTSVoiceMode(" BOT ") != TTSVoiceModeBot || NormalizeTTSVoiceMode("Default") != TTSVoiceModeDefault || NormalizeTTSVoiceMode("custom") != TTSVoiceModeCustom || NormalizeTTSVoiceMode("") != "" {
+		t.Fatalf("unexpected NormalizeTTSVoiceMode behavior")
 	}
 
 	cur := DefaultConfig()
