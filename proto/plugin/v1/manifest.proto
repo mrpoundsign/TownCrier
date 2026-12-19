@@ -116,12 +116,20 @@ message ActionDescriptor {
   bool hide_title = 10;
 }
 
+// TriggerArgDescriptor documents a template variable emitted with a plugin trigger.
+message TriggerArgDescriptor {
+  string key = 1;
+  string description = 2;
+  string sample = 3;
+}
+
 // TriggerDescriptor describes a custom trigger event emitted by a plugin.
 message TriggerDescriptor {
   string id = 1;
   string name = 2;
   string category = 3;
   string description = 4;
+  repeated TriggerArgDescriptor args = 5;
 }
 
 // CommandDescriptor describes a default chat command provided by a plugin.

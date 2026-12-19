@@ -2947,3 +2947,152 @@ func TestEngineSessionVarLifecycleAndReconciliation(t *testing.T) {
 	require.Error(t, eng.ResetSessionVarsWithError())
 	require.Error(t, eng.TouchStreamActivity(now))
 }
+
+func TestOnPluginTriggerCooldownsReplyIDAndTestSamples(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-song",
+			Name:    "Announce Song",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:               "sa-chat",
+					Kind:             "send_chat",
+					Enabled:          true,
+					Text:             "@%displayName% added %songTitle% by %songArtist% (#%queuePosition%)",
+					ReplyToMessageID: "%msgId%",
+				},
+			},
+		},
+	}
+	cfg.Bot.Triggers = []config.BotTriggerDef{
+		{
+			ID:              "trig-song",
+			Name:            "CrowdDJ Song Added",
+			Enabled:         true,
+			Source:          "plugin_trigger",
+			EventKind:       "crowddj.song_requested",
+			UserCooldownSec: 60,
+			ActionID:        "act-song",
+		},
+	}
+
+	type sentMsg struct {
+		platform string
+		channel  string
+		text     string
+		replyTo  string
+	}
+	var mu sync.Mutex
+	var sent []sentMsg
+	sentCh := make(chan sentMsg, 8)
+
+	eng := NewEngine(st, HostBridge{
+		GetConfig: func() *config.Config { return cfg },
+		SendChat: func(_ context.Context, platform, channel, text, replyToMsgID string, _ bool, _ string) error {
+			msg := sentMsg{platform: platform, channel: channel, text: text, replyTo: replyToMsgID}
+			mu.Lock()
+			sent = append(sent, msg)
+			mu.Unlock()
+			sentCh <- msg
+			return nil
+		},
+		LookupPluginTriggerSamples: func(triggerID string) map[string]string {
+			if triggerID != "crowddj.song_requested" {
+				return nil
+			}
+			return map[string]string{
+				"platform":      "twitch",
+				"channel":       "sample_channel",
+				"messageId":     "sample-msg-99",
+				"msgId":         "sample-msg-99",
+				"songTitle":     "Sample Synthwave",
+				"songArtist":    "Sample Artist",
+				"queuePosition": "2",
+			}
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. OnPluginTrigger forwards replyID, auto-routes platform/channel, and enforces per-user cooldowns.
+	eng.OnPluginTrigger("crowddj.song_requested", map[string]string{
+		"platform":      "twitch",
+		"channel":       "mrpoundsign",
+		"user":          "alice",
+		"displayName":   "Alice",
+		"userId":        "u-alice",
+		"messageId":     "msg-alice-1",
+		"msgId":         "msg-alice-1",
+		"songTitle":     "Resonance",
+		"songArtist":    "HOME",
+		"queuePosition": "1",
+	})
+	select {
+	case m := <-sentCh:
+		require.Equal(t, "twitch", m.platform)
+		require.Equal(t, "mrpoundsign", m.channel)
+		require.Equal(t, "msg-alice-1", m.replyTo)
+		require.Equal(t, "@Alice added Resonance by HOME (#1)", m.text)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first OnPluginTrigger send_chat")
+	}
+
+	// Same user within UserCooldownSec is blocked.
+	eng.OnPluginTrigger("crowddj.song_requested", map[string]string{
+		"platform":      "twitch",
+		"channel":       "mrpoundsign",
+		"user":          "alice",
+		"displayName":   "Alice",
+		"userId":        "u-alice",
+		"messageId":     "msg-alice-2",
+		"msgId":         "msg-alice-2",
+		"songTitle":     "Blocked Song",
+		"songArtist":    "Blocked",
+		"queuePosition": "2",
+	})
+
+	// Different user is allowed immediately.
+	eng.OnPluginTrigger("crowddj.song_requested", map[string]string{
+		"platform":      "youtube",
+		"channel":       "yt-chan",
+		"user":          "bob",
+		"displayName":   "Bob",
+		"userId":        "u-bob",
+		"msgId":         "msg-bob-1",
+		"songTitle":     "Nightcall",
+		"songArtist":    "Kavinsky",
+		"queuePosition": "2",
+	})
+	select {
+	case m := <-sentCh:
+		require.Equal(t, "youtube", m.platform)
+		require.Equal(t, "yt-chan", m.channel)
+		require.Equal(t, "msg-bob-1", m.replyTo)
+		require.Equal(t, "@Bob added Nightcall by Kavinsky (#2)", m.text)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second user OnPluginTrigger send_chat")
+	}
+
+	// 2. TestTrigger overlays LookupPluginTriggerSamples onto baseline test args.
+	require.NoError(t, eng.TestTrigger(cfg.Bot.Triggers[0]))
+	select {
+	case m := <-sentCh:
+		require.Equal(t, "twitch", m.platform)
+		require.Equal(t, "sample_channel", m.channel)
+		require.Equal(t, "sample-msg-99", m.replyTo)
+		require.Equal(t, "@Tester added Sample Synthwave by Sample Artist (#2)", m.text)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for TestTrigger send_chat")
+	}
+
+	mu.Lock()
+	require.Len(t, sent, 3)
+	mu.Unlock()
+}
