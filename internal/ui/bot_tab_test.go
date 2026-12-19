@@ -3784,3 +3784,167 @@ func TestBotActionCardDeckToggleAndBadge(t *testing.T) {
 	walkText(exportedCard)
 	require.True(t, hasDeckBadge, "expected Deck badge pill on exported action card")
 }
+
+func TestBotTriggerEditorPluginHintsAndDefaultName(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+
+	win := fyneApp.NewWindow("Plugin Trigger Editor Test")
+	defer win.Close()
+
+	choices := pluginTriggerChoices{
+		Options: []string{"CrowdDJ — Song Added to Queue"},
+		OptToID: map[string]string{"CrowdDJ — Song Added to Queue": "crowddj.song_requested"},
+		IDToOpt: map[string]string{"crowddj.song_requested": "CrowdDJ — Song Added to Queue"},
+		IDToDesc: map[string]string{
+			"crowddj.song_requested": "Fires when a song request is added to the queue.",
+		},
+		IDToArgs: map[string][]*pluginv1.TriggerArgDescriptor{
+			"crowddj.song_requested": {
+				{Key: "songTitle", Description: "Song title", Sample: "Resonance"},
+				{Key: "queuePosition", Description: "Queue position", Sample: "1"},
+			},
+		},
+	}
+
+	ed := newBotTriggerEditor(
+		win,
+		nil,
+		config.BotTriggerDef{ID: "tr-p1", Enabled: true, Source: "platform_event"},
+		choices,
+		[]string{"Reply in Chat"},
+		map[string]string{"Reply in Chat": "act-1"},
+		map[string]string{"act-1": "Reply in Chat"},
+		nil,
+	)
+	defer ed.Close()
+
+	uiRenderMu.Lock()
+	win.SetContent(ed.CanvasObject())
+	ed.sourceSelect.SetSelected(botOptionLabel(botTriggerSourceOptions, "plugin_trigger"))
+	ed.pluginTrigPicker.SetSelected("CrowdDJ — Song Added to Queue")
+
+	require.Equal(t, "crowddj.song_requested", ed.rawKindEntry.Text)
+	require.Contains(t, ed.pluginHintLbl.Text, "Fires when a song request is added to the queue.")
+	require.Contains(t, ed.pluginHintLbl.Text, "%songTitle%")
+	require.Contains(t, ed.pluginHintLbl.Text, "%queuePosition%")
+
+	var saved config.BotTriggerDef
+	ed.ApplyTo(&saved)
+	uiRenderMu.Unlock()
+
+	require.Equal(t, "plugin_trigger", saved.Source)
+	require.Equal(t, "crowddj.song_requested", saved.EventKind)
+	require.Equal(t, "CrowdDJ — Song Added to Queue", saved.Name)
+}
+
+func TestBotTriggerEditorPluginHintNoOverlap(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	const trigID = "crowddj_request_rejected"
+	const trigLabel = "CrowdDJ — Song Request Rejected / Not Found"
+	choices := pluginTriggerChoices{
+		Options: []string{trigLabel},
+		OptToID: map[string]string{trigLabel: trigID},
+		IDToOpt: map[string]string{trigID: trigLabel},
+		IDToDesc: map[string]string{
+			trigID: "Fires when a song request is not found, hits filters/limits, or arrives while requests are closed.",
+		},
+		IDToArgs: map[string][]*pluginv1.TriggerArgDescriptor{
+			trigID: {
+				{Key: "platform"}, {Key: "channel"}, {Key: "user"}, {Key: "displayName"},
+				{Key: "userId"}, {Key: "messageId"}, {Key: "trackId"}, {Key: "title"},
+				{Key: "artist"}, {Key: "url"}, {Key: "duration"}, {Key: "durationSec"},
+				{Key: "queueLength"}, {Key: "rewardId"}, {Key: "rewardTitle"}, {Key: "redemptionId"},
+				{Key: "status"}, {Key: "outcome"}, {Key: "reason"}, {Key: "query"}, {Key: "reply"},
+			},
+		},
+	}
+
+	assertNoVerticalOverlap := func(t *testing.T, ed *botTriggerEditor) {
+		t.Helper()
+		hintMinH := ed.pluginHintLbl.MinSize().Height
+		hintSizeH := ed.pluginHintLbl.Size().Height
+		require.GreaterOrEqual(t, hintSizeH, hintMinH-1, "pluginHintLbl height should accommodate wrapped lines")
+		require.Greater(t, hintSizeH, float32(50), "expected multi-line wrapping height > 50px, got %v", hintSizeH)
+
+		hintBottom := ed.pluginHintLbl.Position().Y + hintSizeH
+		require.GreaterOrEqual(t, ed.pluginRow.Size().Height, hintBottom-1, "pluginRow container should grow to enclose wrapped pluginHintLbl")
+
+		var prev fyne.CanvasObject
+		for _, obj := range ed.root.Objects {
+			if obj == nil || !obj.Visible() {
+				continue
+			}
+			if prev != nil {
+				prevBottom := prev.Position().Y + prev.Size().Height
+				require.GreaterOrEqual(t, obj.Position().Y, prevBottom-1, "trigger editor row at Y=%v overlaps previous row bottom=%v", obj.Position().Y, prevBottom)
+			}
+			prev = obj
+		}
+	}
+
+	t.Run("AddFlow", func(t *testing.T) {
+		win := fyneApp.NewWindow("Add Trigger Layout Test")
+		defer win.Close()
+
+		ed := newBotTriggerEditor(
+			win,
+			nil,
+			config.BotTriggerDef{ID: "tr-add", Enabled: true, Source: "platform_event"},
+			choices,
+			[]string{"Reply in Chat"},
+			map[string]string{"Reply in Chat": "act-1"},
+			map[string]string{"act-1": "Reply in Chat"},
+			nil,
+		)
+		defer ed.Close()
+
+		scroll := newPanelVScroll(ed.CanvasObject())
+		scroll.SetMinSize(fyne.NewSize(380, 280))
+		ed.SetOnLayoutChanged(func() { refreshPanelVScroll(scroll) })
+
+		uiRenderMu.Lock()
+		win.SetContent(container.NewThemeOverride(scroll, sharedCompactActionsTheme))
+		win.Resize(fyne.NewSize(600, 520))
+		win.Show()
+
+		ed.sourceSelect.SetSelected(botOptionLabel(botTriggerSourceOptions, "plugin_trigger"))
+		ed.pluginTrigPicker.SetSelected(trigLabel)
+		win.Canvas().Refresh(scroll)
+		assertNoVerticalOverlap(t, ed)
+		uiRenderMu.Unlock()
+	})
+
+	t.Run("EditFlow", func(t *testing.T) {
+		win := fyneApp.NewWindow("Edit Trigger Layout Test")
+		defer win.Close()
+
+		ed := newBotTriggerEditor(
+			win,
+			nil,
+			config.BotTriggerDef{ID: "tr-edit", Enabled: true, Source: "plugin_trigger", EventKind: trigID},
+			choices,
+			[]string{"Reply in Chat"},
+			map[string]string{"Reply in Chat": "act-1"},
+			map[string]string{"act-1": "Reply in Chat"},
+			nil,
+		)
+		defer ed.Close()
+
+		scroll := newPanelVScroll(ed.CanvasObject())
+		scroll.SetMinSize(fyne.NewSize(380, 280))
+		ed.SetOnLayoutChanged(func() { refreshPanelVScroll(scroll) })
+
+		uiRenderMu.Lock()
+		win.SetContent(container.NewThemeOverride(scroll, sharedCompactActionsTheme))
+		win.Resize(fyne.NewSize(600, 520))
+		win.Show()
+		ed.Relayout()
+		win.Canvas().Refresh(scroll)
+		assertNoVerticalOverlap(t, ed)
+		uiRenderMu.Unlock()
+	})
+}

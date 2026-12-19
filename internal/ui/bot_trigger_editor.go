@@ -17,12 +17,15 @@ import (
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
 type pluginTriggerChoices struct {
-	Options []string
-	OptToID map[string]string
-	IDToOpt map[string]string
+	Options  []string
+	OptToID  map[string]string
+	IDToOpt  map[string]string
+	IDToDesc map[string]string
+	IDToArgs map[string][]*pluginv1.TriggerArgDescriptor
 }
 
 // botTriggerEditor builds and manages the dynamic Bot Automation Event Trigger dialog form.
@@ -32,9 +35,10 @@ type botTriggerEditor struct {
 	onStatus    func(string)
 	ctx         context.Context
 	cancel      context.CancelFunc
-	actToID     map[string]string
-	idToAct     map[string]string
-	plugChoices pluginTriggerChoices
+	actToID         map[string]string
+	idToAct         map[string]string
+	plugChoices     pluginTriggerChoices
+	onLayoutChanged func()
 
 	mu                   sync.RWMutex
 	syncing              bool
@@ -55,6 +59,7 @@ type botTriggerEditor struct {
 	obsInputHintLbl  *widget.Label
 	obsMuteStateSel  *widget.Select
 	pluginTrigPicker *widget.Select
+	pluginHintLbl    *widget.Label
 	rawKindEntry     *widget.Entry
 
 	rewardEntry      *widget.SelectEntry
@@ -125,6 +130,32 @@ func (e *botTriggerEditor) CanvasObject() fyne.CanvasObject {
 	return e.root
 }
 
+// SetOnLayoutChanged registers a callback invoked after dynamic sections or wrapped hints resize.
+func (e *botTriggerEditor) SetOnLayoutChanged(fn func()) {
+	e.onLayoutChanged = fn
+}
+
+// Relayout performs a two-pass refresh so word-wrapped labels recompute height at the active width
+// before sibling rows and enclosing scroll containers reposition.
+func (e *botTriggerEditor) Relayout() {
+	if e.root == nil {
+		return
+	}
+	e.root.Refresh()
+	if e.onLayoutChanged != nil {
+		e.onLayoutChanged()
+	}
+	for _, sec := range []*fyne.Container{e.pluginRow, e.obsInputSection, e.rewardSection, e.amountSection} {
+		if sec != nil {
+			sec.Refresh()
+		}
+	}
+	e.root.Refresh()
+	if e.onLayoutChanged != nil {
+		e.onLayoutChanged()
+	}
+}
+
 func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []string) {
 	e.nameEntry = widget.NewEntry()
 	e.nameEntry.SetPlaceHolder("Descriptive trigger name (optional)")
@@ -167,6 +198,14 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 	e.rawKindEntry = widget.NewEntry()
 	e.rawKindEntry.SetPlaceHolder("Plugin trigger ID or OBS event type (e.g. MediaInputPlaybackEnded)")
 	e.rawKindEntry.SetText(cur.EventKind)
+	e.rawKindEntry.OnChanged = func(_ string) {
+		if e.syncing {
+			return
+		}
+		if e.selectedSourceKey() == "plugin_trigger" {
+			e.updatePluginTriggerHint()
+		}
+	}
 
 	e.obsEventSelect = widget.NewSelect(botOptionLabels(botOBSEventPresetOptions), func(_ string) {
 		if e.syncing {
@@ -226,7 +265,10 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 			return
 		}
 		if id, ok := e.plugChoices.OptToID[sel]; ok {
+			e.syncing = true
 			e.rawKindEntry.SetText(id)
+			e.syncing = false
+			e.updatePluginTriggerHint()
 		}
 	})
 	e.pluginTrigPicker.PlaceHolder = "Pick an exported plugin trigger..."
@@ -238,6 +280,9 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 	if len(e.plugChoices.Options) == 0 {
 		e.pluginTrigPicker.Disable()
 	}
+	e.pluginHintLbl = widget.NewLabel("")
+	e.pluginHintLbl.TextStyle = fyne.TextStyle{Italic: true}
+	e.pluginHintLbl.Wrapping = fyne.TextWrapWord
 
 	e.rewardEntry = widget.NewSelectEntry(nil)
 	e.rewardEntry.SetPlaceHolder("Reward title, gift name, or Power-Up (blank = any)")
@@ -346,7 +391,10 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 			},
 		)
 	})
-	e.pluginRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Plugin Trigger", pluginTrigRow)))
+	e.pluginRow = container.NewVBox(
+		widget.NewForm(widget.NewFormItem("Plugin Trigger", pluginTrigRow)),
+		e.pluginHintLbl,
+	)
 	e.rawKindRow = container.NewVBox(widget.NewForm(widget.NewFormItem("Event ID", e.rawKindEntry)))
 
 	rewardPickerRow := container.NewBorder(nil, nil, nil, e.rewardRefreshBtn, e.rewardEntry)
@@ -488,6 +536,7 @@ func (e *botTriggerEditor) syncSectionVisibility(forceRefresh bool) {
 		e.rawKindRow.Show()
 		e.rewardSection.Hide()
 		e.amountSection.Hide()
+		e.updatePluginTriggerHint()
 	case "obs_event":
 		e.platRow.Hide()
 		e.eventRow.Hide()
@@ -543,6 +592,7 @@ func (e *botTriggerEditor) syncSectionVisibility(forceRefresh bool) {
 			e.amountSection.Hide()
 		}
 	}
+	e.Relayout()
 }
 
 func (e *botTriggerEditor) setRewardSuggestions(opts []string, displayToVal map[string]string, hint string) {
@@ -557,6 +607,7 @@ func (e *botTriggerEditor) setRewardSuggestions(opts []string, displayToVal map[
 	e.rewardEntry.SetOptions(filterSelectOptions(sortedOpts, e.rewardEntry.Text))
 	e.syncing = prevSync
 	e.rewardHintLbl.SetText(hint)
+	e.Relayout()
 }
 
 func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
@@ -624,6 +675,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 		if e.session == nil {
 			e.rewardRefreshBtn.Disable()
 			e.rewardHintLbl.SetText("Pick an automatic Twitch reward or type a custom reward title.")
+			e.Relayout()
 			return
 		}
 		e.rewardRefreshBtn.Enable()
@@ -645,6 +697,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 						e.onStatus("Could not fetch Twitch custom rewards: " + err.Error())
 					}
 					e.rewardHintLbl.SetText("Connect Twitch OAuth (with broadcaster Channel Points access) to list custom rewards, or type a reward title.")
+					e.Relayout()
 				})
 				return
 			}
@@ -675,6 +728,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 		if e.session == nil {
 			e.rewardRefreshBtn.Disable()
 			e.rewardHintLbl.SetText("Type a Kick reward title.")
+			e.Relayout()
 			return
 		}
 		e.rewardRefreshBtn.Enable()
@@ -745,6 +799,7 @@ func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
 		} else {
 			e.obsInputHintLbl.SetText("Optional: filter by OBS audio input name such as Mic/Aux (connect to OBS to list inputs, or leave blank for any).")
 		}
+		e.Relayout()
 		return
 	}
 
@@ -761,6 +816,7 @@ func (e *botTriggerEditor) refreshOBSTriggerSuggestions(forceRefresh bool) {
 			e.setOBSInputOptions(opts)
 			e.obsInputHintLbl.SetText(fmt.Sprintf("Loaded %d OBS input(s) (audio sources first). Leave blank to match any input.", len(opts)))
 		}
+		e.Relayout()
 	}
 
 	if !forceRefresh {
@@ -887,7 +943,52 @@ func (e *botTriggerEditor) ApplyTo(dst *config.BotTriggerDef) {
 			}
 			dst.Name = lbl
 		default:
-			dst.Name = dst.EventKind
+			if lbl, ok := e.plugChoices.IDToOpt[dst.EventKind]; ok && strings.TrimSpace(lbl) != "" {
+				dst.Name = lbl
+			} else {
+				dst.Name = dst.EventKind
+			}
 		}
 	}
+}
+
+func (e *botTriggerEditor) updatePluginTriggerHint() {
+	if e.pluginHintLbl == nil {
+		return
+	}
+	setHint := func(text string) {
+		e.pluginHintLbl.SetText(text)
+		e.Relayout()
+	}
+	trigID := strings.TrimSpace(e.rawKindEntry.Text)
+	if trigID == "" {
+		if len(e.plugChoices.Options) == 0 {
+			setHint("No running plugins currently export custom triggers. You can still type a custom Event ID below.")
+		} else {
+			setHint("Pick a plugin trigger above or enter a custom Event ID.")
+		}
+		return
+	}
+	desc := strings.TrimSpace(e.plugChoices.IDToDesc[trigID])
+	args := e.plugChoices.IDToArgs[trigID]
+	var parts []string
+	if desc != "" {
+		parts = append(parts, desc)
+	}
+	if len(args) > 0 {
+		tokens := make([]string, 0, len(args))
+		for _, a := range args {
+			if k := strings.TrimSpace(a.GetKey()); k != "" {
+				tokens = append(tokens, "%"+k+"%")
+			}
+		}
+		if len(tokens) > 0 {
+			parts = append(parts, "Variables: "+strings.Join(tokens, ", "))
+		}
+	}
+	if len(parts) == 0 {
+		setHint("Fires when a plugin emits " + trigID + ".")
+		return
+	}
+	setHint(strings.Join(parts, "\n"))
 }

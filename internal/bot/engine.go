@@ -94,8 +94,9 @@ type HostBridge struct {
 	OverlayBroadcast        func(pluginUUID, eventName, jsonPayload string)
 	SetOverlayObjectVisible func(target, mode string) (bool, error)
 	IsOverlayObjectVisible  func(target string) (bool, bool)
-	RunPluginAction         func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error)
-	RunStreamerBotAction   func(ctx context.Context, actionIDOrName string, args map[string]string) error
+	RunPluginAction            func(ctx context.Context, pluginUUID, actionID string, args *pluginv1.ActionArgs) (bool, *pluginv1.ActionArgs, error)
+	LookupPluginTriggerSamples func(triggerID string) map[string]string
+	RunStreamerBotAction       func(ctx context.Context, actionIDOrName string, args map[string]string) error
 	GetOBSPassword         func() string
 	OnOBSStatus            func(st obs.ClientStatus)
 	OnOBSEvent             func(ev obs.Event)
@@ -1154,7 +1155,20 @@ func (e *Engine) OnPluginTrigger(triggerID string, args map[string]string) {
 	if !cfg.Enabled || strings.TrimSpace(triggerID) == "" {
 		return
 	}
-	now := time.Now()
+	now := e.now()
+	plat := strings.ToLower(strings.TrimSpace(args["platform"]))
+	uid := strings.ToLower(strings.TrimSpace(args["userId"]))
+	uname := strings.ToLower(strings.TrimSpace(args["userName"]))
+	if uname == "" {
+		uname = strings.ToLower(strings.TrimSpace(args["user"]))
+	}
+	var userKey string
+	if uid != "" || uname != "" {
+		if uid == "" {
+			uid = uname
+		}
+		userKey = plat + ":" + uid + ":" + uname
+	}
 	for _, tr := range cfg.Triggers {
 		if !tr.Enabled || !strings.EqualFold(strings.TrimSpace(tr.Source), "plugin_trigger") {
 			continue
@@ -1162,7 +1176,7 @@ func (e *Engine) OnPluginTrigger(triggerID string, args map[string]string) {
 		if !strings.EqualFold(strings.TrimSpace(tr.EventKind), strings.TrimSpace(triggerID)) {
 			continue
 		}
-		if tr.CooldownSec > 0 && !e.cooldowns.allowAndStamp("plugtrig:"+tr.ID, "", tr.CooldownSec, 0, now) {
+		if (tr.CooldownSec > 0 || tr.UserCooldownSec > 0) && !e.cooldowns.allowAndStamp("plugtrig:"+tr.ID, userKey, tr.CooldownSec, tr.UserCooldownSec, now) {
 			continue
 		}
 		merged := maps.Clone(args)
@@ -1170,7 +1184,11 @@ func (e *Engine) OnPluginTrigger(triggerID string, args map[string]string) {
 			merged = make(map[string]string)
 		}
 		merged["triggerId"] = triggerID
-		e.dispatchActionByID(cfg, tr.ActionID, merged, merged["platform"], merged["userId"], merged["channel"], "", false)
+		replyID := strings.TrimSpace(merged["messageId"])
+		if replyID == "" {
+			replyID = strings.TrimSpace(merged["msgId"])
+		}
+		e.dispatchActionByID(cfg, tr.ActionID, merged, merged["platform"], merged["userId"], merged["channel"], replyID, false)
 	}
 }
 
@@ -1386,7 +1404,23 @@ func (e *Engine) TestTrigger(tr config.BotTriggerDef) error {
 			"displayName": "Tester",
 			"userId":      "test-user-1",
 		}
-		e.dispatchAction(cfg, found.ID, args, args["platform"], args["userId"], "", "", false, "", true)
+		if e.bridge.LookupPluginTriggerSamples != nil {
+			for k, v := range e.bridge.LookupPluginTriggerSamples(tr.EventKind) {
+				if strings.TrimSpace(k) == "" || v == "" {
+					continue
+				}
+				if k == "platform" && strings.TrimSpace(tr.Platform) != "" {
+					continue
+				}
+				args[k] = v
+			}
+			args["triggerId"] = tr.EventKind
+		}
+		replyID := strings.TrimSpace(args["messageId"])
+		if replyID == "" {
+			replyID = strings.TrimSpace(args["msgId"])
+		}
+		e.dispatchAction(cfg, found.ID, args, args["platform"], args["userId"], args["channel"], replyID, false, "", true)
 		return nil
 	case "obs_event":
 		args := map[string]string{

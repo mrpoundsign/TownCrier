@@ -16,6 +16,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
+	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
@@ -41,6 +42,7 @@ var botVarCategoryOrder = []string{
 	"Per-Action Variables",
 	"Per-User Variables",
 	"Trigger & Event",
+	"Plugin Triggers",
 	"Platform Actions",
 	"OBS & Media",
 	"Loops & HTTP",
@@ -1100,6 +1102,51 @@ func BotTemplateVarsWithDeclared(botCfg config.BotAutomationConfig, action *conf
 		}
 	}
 	return append(out, BotTemplateVars()...)
+}
+
+// PluginTriggerTemplateVars collects deduplicated %token% variables documented by running plugins' TriggerDescriptors.
+func PluginTriggerTemplateVars(plugins []pluginhost.PluginStatus) []TemplateVar {
+	var out []TemplateVar
+	seen := make(map[string]struct{})
+	for _, p := range plugins {
+		pName := strings.TrimSpace(p.Name)
+		if pName == "" {
+			pName = p.UUID
+		}
+		for _, td := range p.Triggers {
+			trigLabel := strings.TrimSpace(td.GetName())
+			if trigLabel == "" {
+				trigLabel = strings.TrimSpace(td.GetId())
+			}
+			for _, arg := range td.GetArgs() {
+				key := strings.TrimSpace(arg.GetKey())
+				if key == "" {
+					continue
+				}
+				norm := strings.ToLower(key)
+				if _, exists := seen[norm]; exists {
+					continue
+				}
+				seen[norm] = struct{}{}
+				desc := strings.TrimSpace(arg.GetDescription())
+				if desc == "" {
+					desc = "Plugin trigger argument"
+				}
+				if pName != "" && trigLabel != "" {
+					desc = fmt.Sprintf("%s (%s — %s)", desc, pName, trigLabel)
+				} else if pName != "" {
+					desc = fmt.Sprintf("%s (%s)", desc, pName)
+				}
+				out = append(out, TemplateVar{
+					Var:      "%" + key + "%",
+					Desc:     desc,
+					Sample:   arg.GetSample(),
+					Category: "Plugin Triggers",
+				})
+			}
+		}
+	}
+	return out
 }
 
 // BotListTemplateVars returns declared and runtime List / Array variables plus list-capable runtime tokens

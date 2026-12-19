@@ -980,20 +980,82 @@ func (x *ActionDescriptor) GetHideTitle() bool {
 	return false
 }
 
+// TriggerArgDescriptor documents a template variable emitted with a plugin trigger.
+type TriggerArgDescriptor struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Description   string                 `protobuf:"bytes,2,opt,name=description,proto3" json:"description,omitempty"`
+	Sample        string                 `protobuf:"bytes,3,opt,name=sample,proto3" json:"sample,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TriggerArgDescriptor) Reset() {
+	*x = TriggerArgDescriptor{}
+	mi := &file_plugin_v1_manifest_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TriggerArgDescriptor) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TriggerArgDescriptor) ProtoMessage() {}
+
+func (x *TriggerArgDescriptor) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_v1_manifest_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TriggerArgDescriptor.ProtoReflect.Descriptor instead.
+func (*TriggerArgDescriptor) Descriptor() ([]byte, []int) {
+	return file_plugin_v1_manifest_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *TriggerArgDescriptor) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *TriggerArgDescriptor) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *TriggerArgDescriptor) GetSample() string {
+	if x != nil {
+		return x.Sample
+	}
+	return ""
+}
+
 // TriggerDescriptor describes a custom trigger event emitted by a plugin.
 type TriggerDescriptor struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Category      string                 `protobuf:"bytes,3,opt,name=category,proto3" json:"category,omitempty"`
-	Description   string                 `protobuf:"bytes,4,opt,name=description,proto3" json:"description,omitempty"`
+	state         protoimpl.MessageState  `protogen:"open.v1"`
+	Id            string                  `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Name          string                  `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Category      string                  `protobuf:"bytes,3,opt,name=category,proto3" json:"category,omitempty"`
+	Description   string                  `protobuf:"bytes,4,opt,name=description,proto3" json:"description,omitempty"`
+	Args          []*TriggerArgDescriptor `protobuf:"bytes,5,rep,name=args,proto3" json:"args,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TriggerDescriptor) Reset() {
 	*x = TriggerDescriptor{}
-	mi := &file_plugin_v1_manifest_proto_msgTypes[9]
+	mi := &file_plugin_v1_manifest_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1005,7 +1067,7 @@ func (x *TriggerDescriptor) String() string {
 func (*TriggerDescriptor) ProtoMessage() {}
 
 func (x *TriggerDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_manifest_proto_msgTypes[9]
+	mi := &file_plugin_v1_manifest_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1018,7 +1080,7 @@ func (x *TriggerDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TriggerDescriptor.ProtoReflect.Descriptor instead.
 func (*TriggerDescriptor) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_manifest_proto_rawDescGZIP(), []int{9}
+	return file_plugin_v1_manifest_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *TriggerDescriptor) GetId() string {
@@ -1049,6 +1111,13 @@ func (x *TriggerDescriptor) GetDescription() string {
 	return ""
 }
 
+func (x *TriggerDescriptor) GetArgs() []*TriggerArgDescriptor {
+	if x != nil {
+		return x.Args
+	}
+	return nil
+}
+
 // CommandDescriptor describes a default chat command provided by a plugin.
 type CommandDescriptor struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1062,7 +1131,7 @@ type CommandDescriptor struct {
 
 func (x *CommandDescriptor) Reset() {
 	*x = CommandDescriptor{}
-	mi := &file_plugin_v1_manifest_proto_msgTypes[10]
+	mi := &file_plugin_v1_manifest_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1074,7 +1143,7 @@ func (x *CommandDescriptor) String() string {
 func (*CommandDescriptor) ProtoMessage() {}
 
 func (x *CommandDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_manifest_proto_msgTypes[10]
+	mi := &file_plugin_v1_manifest_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1087,7 +1156,7 @@ func (x *CommandDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandDescriptor.ProtoReflect.Descriptor instead.
 func (*CommandDescriptor) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_manifest_proto_rawDescGZIP(), []int{10}
+	return file_plugin_v1_manifest_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *CommandDescriptor) GetId() string {
@@ -1131,7 +1200,7 @@ type ViewDescriptor struct {
 
 func (x *ViewDescriptor) Reset() {
 	*x = ViewDescriptor{}
-	mi := &file_plugin_v1_manifest_proto_msgTypes[11]
+	mi := &file_plugin_v1_manifest_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1143,7 +1212,7 @@ func (x *ViewDescriptor) String() string {
 func (*ViewDescriptor) ProtoMessage() {}
 
 func (x *ViewDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_manifest_proto_msgTypes[11]
+	mi := &file_plugin_v1_manifest_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1156,7 +1225,7 @@ func (x *ViewDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ViewDescriptor.ProtoReflect.Descriptor instead.
 func (*ViewDescriptor) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_manifest_proto_rawDescGZIP(), []int{11}
+	return file_plugin_v1_manifest_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ViewDescriptor) GetId() string {
@@ -1212,7 +1281,7 @@ type OverlayWidgetDescriptor struct {
 
 func (x *OverlayWidgetDescriptor) Reset() {
 	*x = OverlayWidgetDescriptor{}
-	mi := &file_plugin_v1_manifest_proto_msgTypes[12]
+	mi := &file_plugin_v1_manifest_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1224,7 +1293,7 @@ func (x *OverlayWidgetDescriptor) String() string {
 func (*OverlayWidgetDescriptor) ProtoMessage() {}
 
 func (x *OverlayWidgetDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_manifest_proto_msgTypes[12]
+	mi := &file_plugin_v1_manifest_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1237,7 +1306,7 @@ func (x *OverlayWidgetDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OverlayWidgetDescriptor.ProtoReflect.Descriptor instead.
 func (*OverlayWidgetDescriptor) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_manifest_proto_rawDescGZIP(), []int{12}
+	return file_plugin_v1_manifest_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *OverlayWidgetDescriptor) GetId() string {
@@ -1373,7 +1442,7 @@ type Manifest struct {
 
 func (x *Manifest) Reset() {
 	*x = Manifest{}
-	mi := &file_plugin_v1_manifest_proto_msgTypes[13]
+	mi := &file_plugin_v1_manifest_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1385,7 +1454,7 @@ func (x *Manifest) String() string {
 func (*Manifest) ProtoMessage() {}
 
 func (x *Manifest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_v1_manifest_proto_msgTypes[13]
+	mi := &file_plugin_v1_manifest_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1398,7 +1467,7 @@ func (x *Manifest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Manifest.ProtoReflect.Descriptor instead.
 func (*Manifest) Descriptor() ([]byte, []int) {
-	return file_plugin_v1_manifest_proto_rawDescGZIP(), []int{13}
+	return file_plugin_v1_manifest_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *Manifest) GetUuid() string {
@@ -1609,12 +1678,17 @@ const file_plugin_v1_manifest_proto_rawDesc = "" +
 	"\rdefault_image\x18\t \x01(\tR\fdefaultImage\x12\x1d\n" +
 	"\n" +
 	"hide_title\x18\n" +
-	" \x01(\bR\thideTitle\"u\n" +
+	" \x01(\bR\thideTitle\"b\n" +
+	"\x14TriggerArgDescriptor\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12 \n" +
+	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x16\n" +
+	"\x06sample\x18\x03 \x01(\tR\x06sample\"\xb4\x01\n" +
 	"\x11TriggerDescriptor\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
 	"\bcategory\x18\x03 \x01(\tR\bcategory\x12 \n" +
-	"\vdescription\x18\x04 \x01(\tR\vdescription\"\x80\x01\n" +
+	"\vdescription\x18\x04 \x01(\tR\vdescription\x12=\n" +
+	"\x04args\x18\x05 \x03(\v2).towncrier.plugin.v1.TriggerArgDescriptorR\x04args\"\x80\x01\n" +
 	"\x11CommandDescriptor\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\acommand\x18\x02 \x01(\tR\acommand\x12 \n" +
@@ -1703,7 +1777,7 @@ func file_plugin_v1_manifest_proto_rawDescGZIP() []byte {
 }
 
 var file_plugin_v1_manifest_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_plugin_v1_manifest_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_plugin_v1_manifest_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_plugin_v1_manifest_proto_goTypes = []any{
 	(RuntimeKind)(0),                // 0: towncrier.plugin.v1.RuntimeKind
 	(SettingFieldType)(0),           // 1: towncrier.plugin.v1.SettingFieldType
@@ -1717,39 +1791,41 @@ var file_plugin_v1_manifest_proto_goTypes = []any{
 	(*SettingsMap)(nil),             // 9: towncrier.plugin.v1.SettingsMap
 	(*SettingField)(nil),            // 10: towncrier.plugin.v1.SettingField
 	(*ActionDescriptor)(nil),        // 11: towncrier.plugin.v1.ActionDescriptor
-	(*TriggerDescriptor)(nil),       // 12: towncrier.plugin.v1.TriggerDescriptor
-	(*CommandDescriptor)(nil),       // 13: towncrier.plugin.v1.CommandDescriptor
-	(*ViewDescriptor)(nil),          // 14: towncrier.plugin.v1.ViewDescriptor
-	(*OverlayWidgetDescriptor)(nil), // 15: towncrier.plugin.v1.OverlayWidgetDescriptor
-	(*Manifest)(nil),                // 16: towncrier.plugin.v1.Manifest
-	nil,                             // 17: towncrier.plugin.v1.SettingsMap.ValuesEntry
-	(*ProtocolVersion)(nil),         // 18: towncrier.plugin.v1.ProtocolVersion
+	(*TriggerArgDescriptor)(nil),    // 12: towncrier.plugin.v1.TriggerArgDescriptor
+	(*TriggerDescriptor)(nil),       // 13: towncrier.plugin.v1.TriggerDescriptor
+	(*CommandDescriptor)(nil),       // 14: towncrier.plugin.v1.CommandDescriptor
+	(*ViewDescriptor)(nil),          // 15: towncrier.plugin.v1.ViewDescriptor
+	(*OverlayWidgetDescriptor)(nil), // 16: towncrier.plugin.v1.OverlayWidgetDescriptor
+	(*Manifest)(nil),                // 17: towncrier.plugin.v1.Manifest
+	nil,                             // 18: towncrier.plugin.v1.SettingsMap.ValuesEntry
+	(*ProtocolVersion)(nil),         // 19: towncrier.plugin.v1.ProtocolVersion
 }
 var file_plugin_v1_manifest_proto_depIdxs = []int32{
 	5,  // 0: towncrier.plugin.v1.SettingValue.info_val:type_name -> towncrier.plugin.v1.InfoValue
 	6,  // 1: towncrier.plugin.v1.SettingValue.link_val:type_name -> towncrier.plugin.v1.LinkValue
 	7,  // 2: towncrier.plugin.v1.SettingValue.button_val:type_name -> towncrier.plugin.v1.ButtonValue
-	17, // 3: towncrier.plugin.v1.SettingsMap.values:type_name -> towncrier.plugin.v1.SettingsMap.ValuesEntry
+	18, // 3: towncrier.plugin.v1.SettingsMap.values:type_name -> towncrier.plugin.v1.SettingsMap.ValuesEntry
 	1,  // 4: towncrier.plugin.v1.SettingField.type:type_name -> towncrier.plugin.v1.SettingFieldType
 	8,  // 5: towncrier.plugin.v1.SettingField.default_value:type_name -> towncrier.plugin.v1.SettingValue
 	4,  // 6: towncrier.plugin.v1.SettingField.options:type_name -> towncrier.plugin.v1.SelectOption
 	10, // 7: towncrier.plugin.v1.ActionDescriptor.params_schema:type_name -> towncrier.plugin.v1.SettingField
-	2,  // 8: towncrier.plugin.v1.ViewDescriptor.placement:type_name -> towncrier.plugin.v1.ViewPlacement
-	10, // 9: towncrier.plugin.v1.OverlayWidgetDescriptor.style_schema:type_name -> towncrier.plugin.v1.SettingField
-	18, // 10: towncrier.plugin.v1.Manifest.api_version:type_name -> towncrier.plugin.v1.ProtocolVersion
-	3,  // 11: towncrier.plugin.v1.Manifest.permissions:type_name -> towncrier.plugin.v1.Permissions
-	10, // 12: towncrier.plugin.v1.Manifest.global_settings_schema:type_name -> towncrier.plugin.v1.SettingField
-	11, // 13: towncrier.plugin.v1.Manifest.actions:type_name -> towncrier.plugin.v1.ActionDescriptor
-	12, // 14: towncrier.plugin.v1.Manifest.triggers:type_name -> towncrier.plugin.v1.TriggerDescriptor
-	13, // 15: towncrier.plugin.v1.Manifest.commands:type_name -> towncrier.plugin.v1.CommandDescriptor
-	14, // 16: towncrier.plugin.v1.Manifest.views:type_name -> towncrier.plugin.v1.ViewDescriptor
-	15, // 17: towncrier.plugin.v1.Manifest.overlay_widgets:type_name -> towncrier.plugin.v1.OverlayWidgetDescriptor
-	8,  // 18: towncrier.plugin.v1.SettingsMap.ValuesEntry.value:type_name -> towncrier.plugin.v1.SettingValue
-	19, // [19:19] is the sub-list for method output_type
-	19, // [19:19] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	12, // 8: towncrier.plugin.v1.TriggerDescriptor.args:type_name -> towncrier.plugin.v1.TriggerArgDescriptor
+	2,  // 9: towncrier.plugin.v1.ViewDescriptor.placement:type_name -> towncrier.plugin.v1.ViewPlacement
+	10, // 10: towncrier.plugin.v1.OverlayWidgetDescriptor.style_schema:type_name -> towncrier.plugin.v1.SettingField
+	19, // 11: towncrier.plugin.v1.Manifest.api_version:type_name -> towncrier.plugin.v1.ProtocolVersion
+	3,  // 12: towncrier.plugin.v1.Manifest.permissions:type_name -> towncrier.plugin.v1.Permissions
+	10, // 13: towncrier.plugin.v1.Manifest.global_settings_schema:type_name -> towncrier.plugin.v1.SettingField
+	11, // 14: towncrier.plugin.v1.Manifest.actions:type_name -> towncrier.plugin.v1.ActionDescriptor
+	13, // 15: towncrier.plugin.v1.Manifest.triggers:type_name -> towncrier.plugin.v1.TriggerDescriptor
+	14, // 16: towncrier.plugin.v1.Manifest.commands:type_name -> towncrier.plugin.v1.CommandDescriptor
+	15, // 17: towncrier.plugin.v1.Manifest.views:type_name -> towncrier.plugin.v1.ViewDescriptor
+	16, // 18: towncrier.plugin.v1.Manifest.overlay_widgets:type_name -> towncrier.plugin.v1.OverlayWidgetDescriptor
+	8,  // 19: towncrier.plugin.v1.SettingsMap.ValuesEntry.value:type_name -> towncrier.plugin.v1.SettingValue
+	20, // [20:20] is the sub-list for method output_type
+	20, // [20:20] is the sub-list for method input_type
+	20, // [20:20] is the sub-list for extension type_name
+	20, // [20:20] is the sub-list for extension extendee
+	0,  // [0:20] is the sub-list for field type_name
 }
 
 func init() { file_plugin_v1_manifest_proto_init() }
@@ -1772,7 +1848,7 @@ func file_plugin_v1_manifest_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plugin_v1_manifest_proto_rawDesc), len(file_plugin_v1_manifest_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   15,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
