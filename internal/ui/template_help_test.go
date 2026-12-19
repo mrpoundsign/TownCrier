@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -9,7 +10,9 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/TownCrier/internal/bot"
+	"github.com/mrpoundsign/TownCrier/internal/pluginhost"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
 func TestEventTemplateVarsCoverage(t *testing.T) {
@@ -416,5 +419,52 @@ func TestBotTemplateVarsIncludesRuntimeStoreVarsWithoutDupes(t *testing.T) {
 	}
 	if !sawMicMuted || !sawSess {
 		t.Fatalf("expected runtime store vars to appear (mic_muted=%t, sess=%t)", sawMicMuted, sawSess)
+	}
+}
+
+func TestPluginTriggerTemplateVars(t *testing.T) {
+	plugins := []pluginhost.PluginStatus{
+		{
+			UUID: "com.github.mrpoundsign.crowddj",
+			Name: "CrowdDJ",
+			Triggers: []*pluginv1.TriggerDescriptor{
+				{
+					Id:          "crowddj.song_requested",
+					Name:        "Song Added to Queue",
+					Description: "Fires when a song is added.",
+					Args: []*pluginv1.TriggerArgDescriptor{
+						{Key: "songTitle", Description: "Resolved song title", Sample: "Resonance"},
+						{Key: "queuePosition", Description: "Position in queue", Sample: "1"},
+					},
+				},
+				{
+					Id:   "crowddj.track_started",
+					Name: "Track Started",
+					Args: []*pluginv1.TriggerArgDescriptor{
+						{Key: "songTitle", Description: "Duplicate key should dedupe", Sample: "Other"},
+						{Key: "songArtist", Description: "Track artist", Sample: "HOME"},
+					},
+				},
+			},
+		},
+	}
+
+	vars := PluginTriggerTemplateVars(plugins)
+	if len(vars) != 3 {
+		t.Fatalf("expected 3 deduplicated plugin trigger template vars, got %d (%+v)", len(vars), vars)
+	}
+	if vars[0].Var != "%songTitle%" || vars[0].Sample != "Resonance" || botTemplateVarCategory(vars[0]) != "Plugin Triggers" {
+		t.Fatalf("unexpected first plugin trigger var: %+v", vars[0])
+	}
+	if !strings.Contains(vars[0].Desc, "CrowdDJ — Song Added to Queue") {
+		t.Fatalf("expected plugin and trigger name in desc, got %q", vars[0].Desc)
+	}
+	cats := botTemplateVarCategories(append(BotTemplateVars(), vars...))
+	if !slices.Contains(cats, "Plugin Triggers") {
+		t.Fatalf("expected Plugin Triggers category in %+v", cats)
+	}
+	filtered := filterBotTemplateVars(vars, "Plugin Triggers", "artist")
+	if len(filtered) != 1 || filtered[0].Var != "%songArtist%" {
+		t.Fatalf("expected filtered plugin trigger var %%songArtist%%, got %+v", filtered)
 	}
 }

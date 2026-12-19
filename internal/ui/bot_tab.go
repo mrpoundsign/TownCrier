@@ -29,6 +29,7 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/audio"
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 	"github.com/mrpoundsign/TownCrier/pkg/phrase"
+	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 	"github.com/mrpoundsign/TownCrier/pkg/tts"
 )
 
@@ -1528,8 +1529,10 @@ func (v *BotTabView) openCommandDialog(idx int) {
 
 func (v *BotTabView) pluginTriggerOptions() pluginTriggerChoices {
 	res := pluginTriggerChoices{
-		OptToID: make(map[string]string),
-		IDToOpt: make(map[string]string),
+		OptToID:  make(map[string]string),
+		IDToOpt:  make(map[string]string),
+		IDToDesc: make(map[string]string),
+		IDToArgs: make(map[string][]*pluginv1.TriggerArgDescriptor),
 	}
 	if v.session != nil && v.session.PluginManager() != nil {
 		for _, p := range v.session.PluginManager().Plugins() {
@@ -1542,11 +1545,23 @@ func (v *BotTabView) pluginTriggerOptions() pluginTriggerChoices {
 				res.Options = append(res.Options, lbl)
 				res.OptToID[lbl] = td.GetId()
 				res.IDToOpt[td.GetId()] = lbl
+				res.IDToDesc[td.GetId()] = td.GetDescription()
+				if len(td.GetArgs()) > 0 {
+					res.IDToArgs[td.GetId()] = td.GetArgs()
+				}
 			}
 		}
 	}
 	sortStringsNaturalFold(res.Options)
 	return res
+}
+
+func (v *BotTabView) botTemplateVars(botCfg config.BotAutomationConfig, action *config.BotActionDef) []TemplateVar {
+	vars := BotTemplateVarsWithDeclared(botCfg, action, v.botStore())
+	if v.session != nil && v.session.PluginManager() != nil {
+		vars = append(vars, PluginTriggerTemplateVars(v.session.PluginManager().Plugins())...)
+	}
+	return vars
 }
 
 func (v *BotTabView) openTriggerDialog(idx int) {
@@ -1565,8 +1580,11 @@ func (v *BotTabView) openTriggerDialog(idx int) {
 	actLabels, labelToID, idToLabel := v.actionDisplayMap(cfg)
 	ed := newBotTriggerEditor(v.window, v.session, cur, v.pluginTriggerOptions(), actLabels, labelToID, idToLabel, v.onStatus)
 
-	scroll := container.NewVScroll(ed.CanvasObject())
+	scroll := newPanelVScroll(ed.CanvasObject())
 	scroll.SetMinSize(fyne.NewSize(380, 280))
+	ed.SetOnLayoutChanged(func() {
+		refreshPanelVScroll(scroll)
+	})
 
 	title := "Add Event Trigger"
 	if editing {
@@ -1586,6 +1604,7 @@ func (v *BotTabView) openTriggerDialog(idx int) {
 			}
 		})
 	}, v.window, 600, 520)
+	ed.Relayout()
 }
 
 // --- Sub-tab 2: Actions & Sub-Actions ---
@@ -2955,7 +2974,7 @@ func (v *BotTabView) openActionDialog(idx int) {
 	exportToDeckHint := widget.NewLabel("Unchecked actions stay hidden as internal/library actions and won't appear in PoundControl or Stream Deck pickers.")
 	exportToDeckHint.Wrapping = fyne.TextWrapWord
 
-	deckEditor := newBotActionDefaultDeckEditor(v.window, cur.DeckVisual, BotTemplateVarsWithDeclared(cfg, &cur, v.botStore()), v.onStatus)
+	deckEditor := newBotActionDefaultDeckEditor(v.window, cur.DeckVisual, v.botTemplateVars(cfg, &cur), v.onStatus)
 	deckAcc := widget.NewAccordion(
 		widget.NewAccordionItem("Deck Button Appearance (Optional)", deckEditor.CanvasObject()),
 	)
@@ -3360,7 +3379,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	redemptionIDEntry.SetText(cur.RedemptionID)
 
 	curAction := &cfg.Actions[actIdx]
-	botVars := BotTemplateVarsWithDeclared(cfg, curAction, v.botStore())
+	botVars := v.botTemplateVars(cfg, curAction)
 	condPresets := declaredConditionPresetsWithStore(cfg, curAction, v.botStore())
 
 	incScopeOpts := botVarScopeOptions[:4]
