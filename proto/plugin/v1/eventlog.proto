@@ -68,13 +68,14 @@ message ListSessionsResponse {
   repeated StreamSessionInfo sessions = 1;
 }
 
-// GetChatFilterConfigRequest queries TownCrier's configured chat command prefixes, triggers, bots, and broadcaster accounts.
+// GetChatFilterConfigRequest queries TownCrier's configured chat command prefixes, triggers, bots, broadcaster accounts, and viewer nicknames.
 message GetChatFilterConfigRequest {}
 
-// GetChatFilterConfigResponse returns deduplicated filter lists from TownCrier's config.
+// GetChatFilterConfigResponse returns deduplicated filter lists and configured viewer nicknames from TownCrier's config.
 message GetChatFilterConfigResponse {
   repeated string ignored_prefixes = 1;
   repeated string bot_command_triggers = 2;
   repeated string custom_bots = 3;
   repeated string broadcaster_accounts = 4;
+  map<string, string> viewer_nicknames = 5;
 }

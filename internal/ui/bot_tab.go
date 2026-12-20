@@ -2265,6 +2265,23 @@ func (v *BotTabView) audioOutputName(id string) string {
 }
 
 func (v *BotTabView) summarizeSubAction(b config.BotAutomationConfig, sa config.BotSubActionDef) string {
+	out := v.summarizeSubActionInner(b, sa)
+	if sa.StopOnError && !isNonFailingSubActionKind(sa.Kind) {
+		out += " [stop on error]"
+	}
+	return out
+}
+
+func isNonFailingSubActionKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "comment", "break", "delay":
+		return true
+	default:
+		return false
+	}
+}
+
+func (v *BotTabView) summarizeSubActionInner(b config.BotAutomationConfig, sa config.BotSubActionDef) string {
 	switch sa.Kind {
 	case "speak_tts":
 		base := fmt.Sprintf("Speak TTS: %q", sa.Text)
@@ -2742,8 +2759,10 @@ func (v *BotTabView) openActionDialog(idx int) {
 	if editing {
 		cur = cfg.Actions[idx]
 	} else {
-		cur = config.BotActionDef{ID: newBotItemID("act"), Enabled: true, QueueID: "default"}
+		cur = config.BotActionDef{ID: newBotItemID("act"), Enabled: true, QueueID: "default", StopOnError: true}
 	}
+	stopOnErrorChk := widget.NewCheck("Stop action if any step errors", nil)
+	stopOnErrorChk.SetChecked(cur.StopOnError)
 	curVars := slices.Clone(cur.Variables)
 	curTestArgs := maps.Clone(cur.TestArgs)
 	if curTestArgs == nil {
@@ -2987,6 +3006,7 @@ func (v *BotTabView) openActionDialog(idx int) {
 			widget.NewFormItem("Action Name", nameEntry),
 			widget.NewFormItem("Group", groupWidget),
 			widget.NewFormItem("Execution Queue", qSelect),
+			widget.NewFormItem("Error Handling", stopOnErrorChk),
 		),
 		widget.NewSeparator(),
 		exportToDeckChk,
@@ -3027,6 +3047,7 @@ func (v *BotTabView) openActionDialog(idx int) {
 			cur.QueueID = qID
 		}
 		cur.ExposeToDeck = exportToDeckChk.Checked
+		cur.StopOnError = stopOnErrorChk.Checked
 		deckEditor.ApplyTo(&cur)
 		cur.Variables = curVars
 		refactoredRefs := 0
@@ -3780,9 +3801,17 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	repeatEditor := newBotRepeatEditor(v.window, cur, targetActLabels, targetMap, targetRevMap, numericBotVars, v.onStatus)
 	deckVisualEditor := newBotDeckVisualEditor(v.window, cur, targetActLabels, targetMap, targetRevMap, botVars, v.onStatus)
 
+	stopOnStepErrorChk := widget.NewCheck("Stop action if this step errors", nil)
+	stopOnStepErrorChk.SetChecked(cur.StopOnError)
+
 	detailsBox := container.NewVBox()
 	rebuildDetails := func(selectedLabel string) {
 		k := botOptionKey(botSubActionKindOptions, selectedLabel)
+		if isNonFailingSubActionKind(k) {
+			stopOnStepErrorChk.Hide()
+		} else {
+			stopOnStepErrorChk.Show()
+		}
 		var items []*widget.FormItem
 		switch k {
 		case "send_chat":
@@ -3990,6 +4019,7 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 	body := container.NewVScroll(container.NewVBox(
 		widget.NewForm(widget.NewFormItem("Step Kind", kindPickerRow)),
 		detailsBox,
+		stopOnStepErrorChk,
 	))
 	body.SetMinSize(fyne.NewSize(400, 300))
 
@@ -4004,6 +4034,11 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			return
 		}
 		cur.Kind = botOptionKey(botSubActionKindOptions, kindSelect.Selected)
+		if isNonFailingSubActionKind(cur.Kind) {
+			cur.StopOnError = false
+		} else {
+			cur.StopOnError = stopOnStepErrorChk.Checked
+		}
 		cur.Platform = strings.TrimSpace(platEntry.Text)
 		cur.Platforms = nil
 		cur.AsAnnouncement = false

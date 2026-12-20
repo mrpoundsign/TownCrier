@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1098,11 +1099,76 @@ func (s *Session) handlePluginGetChatFilterConfig() (*pluginv1.GetChatFilterConf
 		addUnique(seenBots, &bots, b)
 	}
 
+	var viewerNicknames map[string]string
+	if len(cfg.Viewers) > 0 {
+		keys := make([]string, 0, len(cfg.Viewers))
+		for k := range cfg.Viewers {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+
+		bareNick := make(map[string]string)
+		bareConflict := make(map[string]bool)
+		recordNick := func(platform, rawHandle, nick string) {
+			plat := strings.ToLower(strings.TrimSpace(platform))
+			handle := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rawHandle), "@"))
+			if handle == "" {
+				return
+			}
+			if viewerNicknames == nil {
+				viewerNicknames = make(map[string]string)
+			}
+			if plat != "" {
+				qual := plat + ":" + handle
+				if _, exists := viewerNicknames[qual]; !exists {
+					viewerNicknames[qual] = nick
+				}
+			}
+			if prev, seen := bareNick[handle]; !seen {
+				bareNick[handle] = nick
+			} else if prev != nick {
+				bareConflict[handle] = true
+			}
+		}
+
+		// Two passes: record each profile's primary mapKey before scanning linked accounts
+		// so a direct profile always takes precedence over a linked-account alias.
+		for _, mapKey := range keys {
+			viewer := cfg.Viewers[mapKey]
+			nick := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(viewer.Nickname), "@"))
+			if nick == "" {
+				continue
+			}
+			if p, h, ok := strings.Cut(mapKey, ":"); ok {
+				recordNick(p, h, nick)
+			} else {
+				recordNick(viewer.Platform, mapKey, nick)
+			}
+		}
+		for _, mapKey := range keys {
+			viewer := cfg.Viewers[mapKey]
+			nick := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(viewer.Nickname), "@"))
+			if nick == "" {
+				continue
+			}
+			for _, acc := range viewer.EffectiveAccounts() {
+				recordNick(acc.Platform, acc.UserID, nick)
+			}
+		}
+
+		for handle, nick := range bareNick {
+			if !bareConflict[handle] {
+				viewerNicknames[handle] = nick
+			}
+		}
+	}
+
 	return &pluginv1.GetChatFilterConfigResponse{
 		IgnoredPrefixes:     prefixes,
 		BotCommandTriggers:  triggers,
 		CustomBots:          bots,
 		BroadcasterAccounts: broadcasters,
+		ViewerNicknames:     viewerNicknames,
 	}, nil
 }
 
