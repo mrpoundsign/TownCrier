@@ -1050,7 +1050,17 @@ func TestHTTPRequestAutoContentTypeAndLogging(t *testing.T) {
 				},
 				{
 					ID: "h-fail", Kind: "http_request", Enabled: true,
-					Method: "POST", URL: srv.URL + "/fail",
+					Method: "POST", URL: srv.URL + "/fail?api_key=secretToken",
+					Body: `{"angle": %arg0%}`,
+				},
+				{
+					ID: "h-get", Kind: "http_request", Enabled: true,
+					Method: "GET", URL: srv.URL + "/get",
+					Body: `{"angle": %arg0%}`,
+				},
+				{
+					ID: "h-delete", Kind: "http_request", Enabled: true,
+					Method: "DELETE", URL: srv.URL + "/delete",
 					Body: `{"angle": %arg0%}`,
 				},
 			},
@@ -1072,16 +1082,18 @@ func TestHTTPRequestAutoContentTypeAndLogging(t *testing.T) {
 
 	res, err := eng.TestActionByID(context.Background(), "act-http-ct", map[string]string{"arg0": "90"})
 	require.NoError(t, err)
-	require.Len(t, res.Steps, 5)
+	require.Len(t, res.Steps, 7)
 	require.Equal(t, StepStatusOK, res.Steps[0].Status)
 	require.Equal(t, StepStatusOK, res.Steps[1].Status)
 	require.Equal(t, StepStatusOK, res.Steps[2].Status)
 	require.Equal(t, StepStatusOK, res.Steps[3].Status)
 	require.Equal(t, StepStatusWarning, res.Steps[4].Status)
+	require.Equal(t, StepStatusOK, res.Steps[5].Status)
+	require.Equal(t, StepStatusOK, res.Steps[6].Status)
 
 	mu.Lock()
 	defer mu.Unlock()
-	require.Len(t, got, 5)
+	require.Len(t, got, 7)
 
 	require.Equal(t, "/obj", got[0].Path)
 	require.Equal(t, "application/json", got[0].ContentType)
@@ -1103,11 +1115,19 @@ func TestHTTPRequestAutoContentTypeAndLogging(t *testing.T) {
 	require.Equal(t, "/fail", got[4].Path)
 	require.Equal(t, "application/json", got[4].ContentType)
 
+	require.Equal(t, "/get", got[5].Path)
+	require.NotEqual(t, "application/json", got[5].ContentType)
+
+	require.Equal(t, "/delete", got[6].Path)
+	require.NotEqual(t, "application/json", got[6].ContentType)
+
 	logMu.Lock()
 	defer logMu.Unlock()
 	require.Len(t, logs, 1)
 	require.Contains(t, logs[0], "400")
 	require.Contains(t, logs[0], "bad angle")
+	require.NotContains(t, logs[0], "secretToken")
+	require.Contains(t, logs[0], "?[REDACTED]")
 }
 
 func TestJSONAwareUnquotedPlaceholderEscaping(t *testing.T) {
@@ -1191,14 +1211,15 @@ func TestJSONAwareUnquotedPlaceholderEscaping(t *testing.T) {
 	require.Equal(t, `{"deaths":7}`, eng.interpolateJSONAware(`{"deaths": ~deaths~}`, makeState(map[string]string{})))
 	require.Equal(t, `{"double":180}`, eng.interpolateJSONAware(`{"double": $math(%arg0% * 2)$}`, makeState(map[string]string{"arg0": "90"})))
 
-	// 7. Sentinel-collision resistance: literal and runtime values matching sentinel format stay untouched.
-	got = eng.interpolateJSONAware(`{"lit":"__TC_JSON_PH_0__","val":"%v%","n":%arg0%}`, makeState(map[string]string{
+	// 7. Sentinel-collision resistance: literal, \uXXXX-escaped literal, and runtime values stay untouched.
+	got = eng.interpolateJSONAware(`{"lit":"__TC_JSON_PH_0__","esc":"\u005f_TC_JSON_PH_0__","val":"%v%","n":%arg0%}`, makeState(map[string]string{
 		"v":    "__TC_JSON_PH_0__",
 		"arg0": "42",
 	}))
 	var colObj map[string]any
 	require.NoError(t, json.Unmarshal([]byte(got), &colObj))
 	require.Equal(t, "__TC_JSON_PH_0__", colObj["lit"])
+	require.Equal(t, "__TC_JSON_PH_0__", colObj["esc"])
 	require.Equal(t, "__TC_JSON_PH_0__", colObj["val"])
 	require.Equal(t, float64(42), colObj["n"])
 }

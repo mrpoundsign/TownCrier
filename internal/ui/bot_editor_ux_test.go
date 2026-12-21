@@ -1590,6 +1590,13 @@ func TestHTTPHeaderLinesFormatAndParse(t *testing.T) {
 		"Content-Type":  "application/json",
 		"Authorization": "Bearer a:b",
 	}, parsed)
+
+	// Case-insensitive duplicates canonicalize so the last line deterministically wins.
+	deduped := parseHTTPHeaderLines("X-Mode: old\nx-mode: new\ncontent-type: application/json")
+	require.Equal(t, map[string]string{
+		"X-Mode":       "new",
+		"Content-Type": "application/json",
+	}, deduped)
 }
 
 func TestHTTPSubActionDialogRoundTrip(t *testing.T) {

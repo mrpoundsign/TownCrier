@@ -3,6 +3,7 @@ package bot
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -435,7 +436,7 @@ func prepareUnquotedJSONPlaceholders(raw string) (string, map[string]string) {
 	if !strings.ContainsAny(raw, "%~$") {
 		return raw, nil
 	}
-	prefix := "__TC_JSON_PH_"
+	prefix := "__TC_JSON_PH_" + cryptorand.Text() + "_"
 	for strings.Contains(raw, prefix) {
 		prefix += "X"
 	}
@@ -2259,7 +2260,7 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 		return
 	}
 	if err := validateBotHTTPURL(sa.URL, rawURL); err != nil {
-		e.logf("[Bot] HTTP Request blocked (%s): %v", rawURL, err)
+		e.logf("[Bot] HTTP Request blocked (%s): %s", sanitizeBotLogError(rawURL), sanitizeBotLogError(err.Error()))
 		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("Blocked: %v", err), StepStatusWarning, time.Since(stepStart))
 		return
 	}
@@ -2288,7 +2289,7 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, rawURL, bodyReader)
 	if err != nil {
-		e.logf("[Bot] HTTP Request %s %s build error: %v", method, rawURL, err)
+		e.logf("[Bot] HTTP Request %s %s build error: %s", method, sanitizeBotLogError(rawURL), sanitizeBotLogError(err.Error()))
 		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("%s %s — build error: %v", method, rawURL, err), StepStatusError, time.Since(stepStart))
 		return
 	}
@@ -2297,7 +2298,7 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 			req.Header.Set(key, hv)
 		}
 	}
-	if bodyStr != "" && req.Header.Get("Content-Type") == "" && isJSONPayload(bodyStr) {
+	if bodyStr != "" && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch) && req.Header.Get("Content-Type") == "" && isJSONPayload(bodyStr) {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	client := e.httpClient
@@ -2306,7 +2307,7 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		e.logf("[Bot] HTTP Request %s %s failed: %v", method, rawURL, err)
+		e.logf("[Bot] HTTP Request %s %s failed: %s", method, sanitizeBotLogError(rawURL), sanitizeBotLogError(err.Error()))
 		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("%s %s — error: %v", method, rawURL, err), StepStatusError, time.Since(stepStart))
 		return
 	}
@@ -2356,9 +2357,9 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	}
 	if resp.StatusCode >= 400 {
 		if savedSensitive || respText == "" {
-			e.logf("[Bot] HTTP Request %s %s returned HTTP %d", method, rawURL, resp.StatusCode)
+			e.logf("[Bot] HTTP Request %s %s returned HTTP %d", method, sanitizeBotLogError(rawURL), resp.StatusCode)
 		} else {
-			e.logf("[Bot] HTTP Request %s %s returned HTTP %d: %s", method, rawURL, resp.StatusCode, truncateTraceDetail(respText, 120))
+			e.logf("[Bot] HTTP Request %s %s returned HTTP %d: %s", method, sanitizeBotLogError(rawURL), resp.StatusCode, sanitizeBotLogError(truncateTraceDetail(respText, 120)))
 		}
 	}
 	if saveVarErr != nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image/color"
 	"maps"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -3114,6 +3115,7 @@ func parseHTTPHeaderLines(raw string) map[string]string {
 		if out == nil {
 			out = make(map[string]string)
 		}
+		key = http.CanonicalHeaderKey(key)
 		out[key] = strings.TrimSpace(v)
 	}
 	return out
