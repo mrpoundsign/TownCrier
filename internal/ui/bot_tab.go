@@ -3035,6 +3035,50 @@ func (v *BotTabView) openActionDialog(idx int) {
 	}, v.window, 620, 540)
 }
 
+func formatHTTPHeaderLines(headers map[string]string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		if strings.TrimSpace(k) != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	slices.Sort(keys)
+	lines := make([]string, 0, len(keys))
+	for _, k := range keys {
+		lines = append(lines, strings.TrimSpace(k)+": "+headers[k])
+	}
+	return strings.Join(lines, "\n")
+}
+
+func parseHTTPHeaderLines(raw string) map[string]string {
+	var out map[string]string
+	for line := range strings.SplitSeq(raw, "\n") {
+		clean := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if clean == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(clean, ":")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[key] = strings.TrimSpace(v)
+	}
+	return out
+}
+
 func (v *BotTabView) openSubActionDialog(actIdx, stepIdx int) {
 	v.openSubActionDialogAt(actIdx, nil, stepIdx)
 }
@@ -3440,18 +3484,26 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		delayEntry.SetText(strconv.Itoa(cur.DelayMs))
 	}
 
-	httpMethodSelect := widget.NewSelect([]string{"GET", "PATCH", "POST", "PUT"}, nil)
-	if cur.Method != "" {
-		httpMethodSelect.SetSelected(cur.Method)
+	httpMethodSelect := widget.NewSelect([]string{"GET", "POST", "PUT", "PATCH", "DELETE"}, nil)
+	if m := strings.ToUpper(strings.TrimSpace(cur.Method)); m != "" {
+		httpMethodSelect.SetSelected(m)
 	} else {
 		httpMethodSelect.SetSelected("GET")
 	}
 	httpURLEntry := widget.NewEntry()
 	httpURLEntry.SetText(cur.URL)
+	httpHeadersEntry := widget.NewMultiLineEntry()
+	httpHeadersEntry.SetMinRowsVisible(2)
+	httpHeadersEntry.SetPlaceHolder("Optional headers (one per line), e.g.\nContent-Type: application/json\nAuthorization: Bearer %var%")
+	httpHeadersEntry.SetText(formatHTTPHeaderLines(cur.Headers))
 	httpBodyEntry := widget.NewMultiLineEntry()
+	httpBodyEntry.SetMinRowsVisible(3)
+	httpBodyEntry.SetPlaceHolder("Optional body (JSON bodies default to Content-Type: application/json)")
 	httpBodyEntry.SetText(cur.Body)
 	httpSaveVarEntry := widget.NewEntry()
 	httpSaveVarEntry.SetText(cur.SaveVar)
+	httpParseJSONCheck := widget.NewCheck("Flatten JSON response fields into args (e.g. %var.field%)", nil)
+	httpParseJSONCheck.SetChecked(cur.ParseJSON)
 
 	obsEditor := newOBSSubActionEditor(v.window, v.obsClient(), cur, botVars, v.onStatus)
 
@@ -3824,8 +3876,10 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 			items = append(items,
 				widget.NewFormItem("Method", httpMethodSelect),
 				widget.NewFormItem("URL", withBotVarHelpVars(v.window, "HTTP URL", httpURLEntry, botVars, v.onStatus)),
+				widget.NewFormItem("Headers", withBotVarHelpVars(v.window, "HTTP Headers", httpHeadersEntry, botVars, v.onStatus)),
 				widget.NewFormItem("Body", withBotVarHelpVars(v.window, "HTTP Body", httpBodyEntry, botVars, v.onStatus)),
 				widget.NewFormItem("Save Response Var", httpSaveVarEntry),
+				widget.NewFormItem("Parse JSON", httpParseJSONCheck),
 			)
 		case "obs":
 			detailsBox.Objects = []fyne.CanvasObject{obsEditor.CanvasObject()}
@@ -4145,9 +4199,21 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 		} else {
 			cur.Title = ""
 		}
-		cur.Method = httpMethodSelect.Selected
-		cur.URL = strings.TrimSpace(httpURLEntry.Text)
-		cur.Body = httpBodyEntry.Text
+		if cur.Kind == "http_request" {
+			cur.Method = httpMethodSelect.Selected
+			cur.URL = strings.TrimSpace(httpURLEntry.Text)
+			cur.Headers = parseHTTPHeaderLines(httpHeadersEntry.Text)
+			cur.Body = httpBodyEntry.Text
+			cur.ParseJSON = httpParseJSONCheck.Checked
+		} else {
+			cur.Method = ""
+			cur.URL = ""
+			cur.Headers = nil
+			cur.Body = ""
+			if cur.Kind != "obs" {
+				cur.ParseJSON = false
+			}
+		}
 		if cur.Kind == "file_io" {
 			cur.SaveVar = strings.TrimSpace(fileSaveVarEntry.Text)
 		} else {

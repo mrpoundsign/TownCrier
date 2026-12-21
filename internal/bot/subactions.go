@@ -348,20 +348,147 @@ func (e *Engine) interpolate(raw string, st *execState) string {
 	return Interpolate(raw, e.templateCtx(st))
 }
 
-func (e *Engine) interpolateJSONValue(v any, st *execState) any {
+var jsonNumberRe = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
+
+func parseJSONPrimitiveValue(resolved string) (any, bool) {
+	trimmed := strings.TrimSpace(resolved)
+	switch trimmed {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	case "null":
+		return nil, true
+	}
+	if jsonNumberRe.MatchString(trimmed) {
+		return json.Number(trimmed), true
+	}
+	return nil, false
+}
+
+func isJSONWS(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func prepareUnquotedJSONPlaceholders(raw string) (string, map[string]string) {
+	if !strings.ContainsAny(raw, "%~$") {
+		return raw, nil
+	}
+	prefix := "__TC_JSON_PH_"
+	for strings.Contains(raw, prefix) {
+		prefix += "X"
+	}
+
+	var b strings.Builder
+	b.Grow(len(raw) + 32)
+	var sentinels map[string]string
+	inString := false
+	escaped := false
+	var lastNonWS byte
+
+	for i := 0; i < len(raw); {
+		ch := raw[i]
+		if inString {
+			b.WriteByte(ch)
+			switch {
+			case escaped:
+				escaped = false
+			case ch == '\\':
+				escaped = true
+			case ch == '"':
+				inString = false
+				lastNonWS = '"'
+			}
+			i++
+			continue
+		}
+
+		if ch == '"' {
+			inString = true
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+
+		if (lastNonWS == ':' || lastNonWS == '[' || lastNonWS == ',') && (ch == '%' || ch == '~' || ch == '$') {
+			tokEnd := -1
+			switch ch {
+			case '%':
+				if endRel := strings.IndexByte(raw[i+1:], '%'); endRel > 0 {
+					inner := raw[i+1 : i+1+endRel]
+					if !strings.ContainsAny(inner, "\r\n") {
+						tokEnd = i + 1 + endRel + 1
+					}
+				}
+			case '~':
+				if endRel := strings.IndexByte(raw[i+1:], '~'); endRel > 0 {
+					inner := raw[i+1 : i+1+endRel]
+					if strings.IndexFunc(inner, unicode.IsSpace) < 0 {
+						tokEnd = i + 1 + endRel + 1
+					}
+				}
+			case '$':
+				if len(raw)-i >= len(mathPrefix) && strings.EqualFold(raw[i:i+len(mathPrefix)], mathPrefix) {
+					if endParen, ok := findClosingMathToken(raw, i+len(mathPrefix)); ok {
+						tokEnd = endParen + 2
+					}
+				}
+			}
+			if tokEnd > i {
+				j := tokEnd
+				for j < len(raw) && isJSONWS(raw[j]) {
+					j++
+				}
+				if j < len(raw) && (raw[j] == ',' || raw[j] == '}' || raw[j] == ']') {
+					if sentinels == nil {
+						sentinels = make(map[string]string)
+					}
+					sentinel := prefix + strconv.Itoa(len(sentinels)) + "__"
+					sentinels[sentinel] = raw[i:tokEnd]
+					b.WriteByte('"')
+					b.WriteString(sentinel)
+					b.WriteByte('"')
+					i = tokEnd
+					lastNonWS = '"'
+					continue
+				}
+			}
+		}
+
+		b.WriteByte(ch)
+		if !isJSONWS(ch) {
+			lastNonWS = ch
+		}
+		i++
+	}
+
+	if len(sentinels) == 0 {
+		return raw, nil
+	}
+	return b.String(), sentinels
+}
+
+func (e *Engine) interpolateJSONValue(v any, st *execState, unquotedPlaceholders map[string]string) any {
 	switch val := v.(type) {
 	case string:
+		if rawExpr, ok := unquotedPlaceholders[val]; ok {
+			resolved := e.interpolate(rawExpr, st)
+			if prim, isPrim := parseJSONPrimitiveValue(resolved); isPrim {
+				return prim
+			}
+			return resolved
+		}
 		return e.interpolate(val, st)
 	case []any:
 		out := make([]any, len(val))
 		for i, item := range val {
-			out[i] = e.interpolateJSONValue(item, st)
+			out[i] = e.interpolateJSONValue(item, st, unquotedPlaceholders)
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(val))
 		for k, item := range val {
-			out[e.interpolate(k, st)] = e.interpolateJSONValue(item, st)
+			out[e.interpolate(k, st)] = e.interpolateJSONValue(item, st, unquotedPlaceholders)
 		}
 		return out
 	default:
@@ -374,7 +501,8 @@ func (e *Engine) interpolateJSONAware(raw string, st *execState) string {
 	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return e.interpolate(raw, st)
 	}
-	dec := json.NewDecoder(strings.NewReader(trimmed))
+	prepared, unquotedPlaceholders := prepareUnquotedJSONPlaceholders(trimmed)
+	dec := json.NewDecoder(strings.NewReader(prepared))
 	dec.UseNumber()
 	var parsed any
 	if err := dec.Decode(&parsed); err != nil {
@@ -384,7 +512,7 @@ func (e *Engine) interpolateJSONAware(raw string, st *execState) string {
 	if err := dec.Decode(&trailing); err != io.EOF {
 		return e.interpolate(raw, st)
 	}
-	interpolated := e.interpolateJSONValue(parsed, st)
+	interpolated := e.interpolateJSONValue(parsed, st, unquotedPlaceholders)
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -392,6 +520,14 @@ func (e *Engine) interpolateJSONAware(raw string, st *execState) string {
 		return e.interpolate(raw, st)
 	}
 	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+func isJSONPayload(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return false
+	}
+	return json.Valid([]byte(trimmed))
 }
 
 func hasNonJSONContentType(headers map[string]string) bool {
@@ -2030,6 +2166,7 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 		return
 	}
 	if err := validateBotHTTPURL(sa.URL, rawURL); err != nil {
+		e.logf("[Bot] HTTP Request blocked (%s): %v", rawURL, err)
 		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("Blocked: %v", err), StepStatusWarning, time.Since(stepStart))
 		return
 	}
@@ -2044,9 +2181,9 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 			interpolatedHeaders[hk] = e.interpolate(hv, st)
 		}
 	}
+	var bodyStr string
 	var bodyReader io.Reader
 	if sa.Body != "" {
-		var bodyStr string
 		if hasNonJSONContentType(interpolatedHeaders) {
 			bodyStr = e.interpolate(sa.Body, st)
 		} else {
@@ -2058,11 +2195,17 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, rawURL, bodyReader)
 	if err != nil {
+		e.logf("[Bot] HTTP Request %s %s build error: %v", method, rawURL, err)
 		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("%s %s — build error: %v", method, rawURL, err), StepStatusError, time.Since(stepStart))
 		return
 	}
 	for hk, hv := range interpolatedHeaders {
-		req.Header.Set(hk, hv)
+		if key := strings.TrimSpace(hk); key != "" {
+			req.Header.Set(key, hv)
+		}
+	}
+	if bodyStr != "" && req.Header.Get("Content-Type") == "" && isJSONPayload(bodyStr) {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	client := e.httpClient
 	if client == nil {
@@ -2070,6 +2213,7 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		e.logf("[Bot] HTTP Request %s %s failed: %v", method, rawURL, err)
 		st.recordStep("http_request", "HTTP Request", fmt.Sprintf("%s %s — error: %v", method, rawURL, err), StepStatusError, time.Since(stepStart))
 		return
 	}
@@ -2116,6 +2260,13 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 	status := StepStatusOK
 	if resp.StatusCode >= 400 || saveVarErr != nil {
 		status = StepStatusWarning
+	}
+	if resp.StatusCode >= 400 {
+		if savedSensitive || respText == "" {
+			e.logf("[Bot] HTTP Request %s %s returned HTTP %d", method, rawURL, resp.StatusCode)
+		} else {
+			e.logf("[Bot] HTTP Request %s %s returned HTTP %d: %s", method, rawURL, resp.StatusCode, truncateTraceDetail(respText, 120))
+		}
 	}
 	if saveVarErr != nil {
 		detail += fmt.Sprintf(" (save var error: %v)", saveVarErr)
