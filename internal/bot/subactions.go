@@ -35,7 +35,7 @@ const (
 	maxWhileIterations   = 1000
 )
 
-var botLogURLRegex = regexp.MustCompile(`https?://(?:[^\s"'<>()\[\]/?#]+@)?(?:\[[0-9a-fA-F:%._-]+\][^\s"'<>)\]]*|[^\s"'<>)\]]+)`)
+var botLogURLRegex = regexp.MustCompile(`(?i)https?://(?:[^\s"'<>()\[\]/?#]+@)?(?:\[[0-9a-fA-F:%._-]+\][^\s"'<>)\]]*|[^\s"'<>)\]]+)`)
 
 // sanitizeBotLogError redacts URL credentials and query strings before writing
 // step errors to the persistent application log.
@@ -2298,7 +2298,8 @@ func (e *Engine) execHTTPSubAction(ctx context.Context, sa config.BotSubActionDe
 			req.Header.Set(key, hv)
 		}
 	}
-	if bodyStr != "" && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch) && req.Header.Get("Content-Type") == "" && isJSONPayload(bodyStr) {
+	_, hasContentType := req.Header["Content-Type"]
+	if bodyStr != "" && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch) && !hasContentType && isJSONPayload(bodyStr) {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	client := e.httpClient

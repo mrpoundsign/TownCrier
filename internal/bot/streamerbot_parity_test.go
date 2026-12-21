@@ -1063,6 +1063,12 @@ func TestHTTPRequestAutoContentTypeAndLogging(t *testing.T) {
 					Method: "DELETE", URL: srv.URL + "/delete",
 					Body: `{"angle": %arg0%}`,
 				},
+				{
+					ID: "h-empty-ct", Kind: "http_request", Enabled: true,
+					Method: "POST", URL: srv.URL + "/empty-ct",
+					Headers: map[string]string{"Content-Type": ""},
+					Body:    `{"angle": %arg0%}`,
+				},
 			},
 		},
 	}
@@ -1082,7 +1088,7 @@ func TestHTTPRequestAutoContentTypeAndLogging(t *testing.T) {
 
 	res, err := eng.TestActionByID(context.Background(), "act-http-ct", map[string]string{"arg0": "90"})
 	require.NoError(t, err)
-	require.Len(t, res.Steps, 7)
+	require.Len(t, res.Steps, 8)
 	require.Equal(t, StepStatusOK, res.Steps[0].Status)
 	require.Equal(t, StepStatusOK, res.Steps[1].Status)
 	require.Equal(t, StepStatusOK, res.Steps[2].Status)
@@ -1090,10 +1096,11 @@ func TestHTTPRequestAutoContentTypeAndLogging(t *testing.T) {
 	require.Equal(t, StepStatusWarning, res.Steps[4].Status)
 	require.Equal(t, StepStatusOK, res.Steps[5].Status)
 	require.Equal(t, StepStatusOK, res.Steps[6].Status)
+	require.Equal(t, StepStatusOK, res.Steps[7].Status)
 
 	mu.Lock()
 	defer mu.Unlock()
-	require.Len(t, got, 7)
+	require.Len(t, got, 8)
 
 	require.Equal(t, "/obj", got[0].Path)
 	require.Equal(t, "application/json", got[0].ContentType)
@@ -1121,6 +1128,9 @@ func TestHTTPRequestAutoContentTypeAndLogging(t *testing.T) {
 	require.Equal(t, "/delete", got[6].Path)
 	require.NotEqual(t, "application/json", got[6].ContentType)
 
+	require.Equal(t, "/empty-ct", got[7].Path)
+	require.Equal(t, "", got[7].ContentType)
+
 	logMu.Lock()
 	defer logMu.Unlock()
 	require.Len(t, logs, 1)
@@ -1128,6 +1138,11 @@ func TestHTTPRequestAutoContentTypeAndLogging(t *testing.T) {
 	require.Contains(t, logs[0], "bad angle")
 	require.NotContains(t, logs[0], "secretToken")
 	require.Contains(t, logs[0], "?[REDACTED]")
+
+	redactedUpper := sanitizeBotLogError("HTTPS://user:myPass@example.test/hook?api_key=myToken")
+	require.NotContains(t, redactedUpper, "myPass")
+	require.NotContains(t, redactedUpper, "myToken")
+	require.Contains(t, redactedUpper, "REDACTED@example.test/[REDACTED]?[REDACTED]")
 }
 
 func TestJSONAwareUnquotedPlaceholderEscaping(t *testing.T) {
