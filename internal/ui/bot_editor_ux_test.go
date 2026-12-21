@@ -1570,3 +1570,122 @@ func TestSubActionRowOverflowMenuContextTapAndCommentBlockCopyDuplicate(t *testi
 	require.Equal(t, "Note 1", steps[5].Text)
 	require.Equal(t, "Note 2", steps[6].Text)
 }
+
+func TestHTTPHeaderLinesFormatAndParse(t *testing.T) {
+	require.Equal(t, "", formatHTTPHeaderLines(nil))
+	require.Equal(t, "", formatHTTPHeaderLines(map[string]string{}))
+
+	formatted := formatHTTPHeaderLines(map[string]string{
+		"X-Trace":       "abc:123",
+		"Authorization": "Bearer tok:en",
+		"   ":           "ignored",
+	})
+	require.Equal(t, "Authorization: Bearer tok:en\nX-Trace: abc:123", formatted)
+
+	require.Nil(t, parseHTTPHeaderLines(""))
+	require.Nil(t, parseHTTPHeaderLines("   \r\nno-colon-line\n: missing-key"))
+
+	parsed := parseHTTPHeaderLines("\r\n  Content-Type :  application/json  \r\nAuthorization: Bearer a:b\ninvalid\n")
+	require.Equal(t, map[string]string{
+		"Content-Type":  "application/json",
+		"Authorization": "Bearer a:b",
+	}, parsed)
+
+	// Case-insensitive duplicates canonicalize so the last line deterministically wins.
+	deduped := parseHTTPHeaderLines("X-Mode: old\nx-mode: new\ncontent-type: application/json")
+	require.Equal(t, map[string]string{
+		"X-Mode":       "new",
+		"Content-Type": "application/json",
+	}, deduped)
+}
+
+func TestHTTPSubActionDialogRoundTrip(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+	win := fyneApp.NewWindow("HTTP Dialog Test")
+	defer win.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Actions = []config.BotActionDef{
+		{
+			ID:      "act-http",
+			Name:    "Move Servo",
+			Enabled: true,
+			SubActions: []config.BotSubActionDef{
+				{
+					ID:      "s1",
+					Kind:    "http_request",
+					Enabled: true,
+					Method:  "POST",
+					URL:     "http://192.168.86.193:8080/api/servo",
+					Headers: map[string]string{
+						"Content-Type": "application/json",
+						"X-Token":      "abc:123",
+					},
+					Body:      `{"angle": %arg0%}`,
+					SaveVar:   "servoRes",
+					ParseJSON: true,
+				},
+			},
+		},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+
+	view := NewBotTabView(win, sess, func(string) {})
+	_ = view.Build()
+	view.selectedActionID = "act-http"
+	view.Refresh()
+	win.Resize(fyne.NewSize(960, 720))
+
+	view.openSubActionDialog(0, 0)
+	top := win.Canvas().Overlays().Top()
+	require.NotNil(t, top)
+
+	var headersEntry *widget.Entry
+	var methodSelect *widget.Select
+	var parseCheck *widget.Check
+	var saveBtn *widget.Button
+	findWidgetsInTree(top, func(o fyne.CanvasObject) {
+		switch w := o.(type) {
+		case *widget.Entry:
+			if w.Text == "Content-Type: application/json\nX-Token: abc:123" {
+				headersEntry = w
+			}
+		case *widget.Select:
+			if w.Selected == "POST" {
+				methodSelect = w
+			}
+		case *widget.Check:
+			if w.Checked && w.Text != "" {
+				parseCheck = w
+			}
+		case *widget.Button:
+			if w.Text == "Save" {
+				saveBtn = w
+			}
+		}
+	})
+	require.NotNil(t, headersEntry, "expected Headers entry populated with sorted header lines")
+	require.NotNil(t, methodSelect, "expected Method select set to POST")
+	require.Contains(t, methodSelect.Options, "DELETE")
+	require.NotNil(t, parseCheck, "expected Parse JSON checkbox checked")
+	require.NotNil(t, saveBtn, "expected Save button in sub-action dialog")
+
+	methodSelect.SetSelected("DELETE")
+	headersEntry.SetText("Content-Type: application/json\nAuthorization: Bearer %tok%")
+	parseCheck.SetChecked(false)
+	test.Tap(saveBtn)
+
+	updated := sess.Config().Bot.Actions[0].SubActions[0]
+	require.Equal(t, "DELETE", updated.Method)
+	require.Equal(t, map[string]string{
+		"Content-Type":  "application/json",
+		"Authorization": "Bearer %tok%",
+	}, updated.Headers)
+	require.False(t, updated.ParseJSON)
+}
