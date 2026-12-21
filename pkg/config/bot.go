@@ -152,6 +152,7 @@ type BotActionDef struct {
 	Enabled      bool              `json:"enabled"`
 	ExposeToDeck bool              `json:"expose_to_deck,omitempty"`
 	QueueID      string            `json:"queue_id,omitempty"` // empty -> "default"
+	StopOnError  bool              `json:"stop_on_error,omitempty"`
 	DeckVisual   *BotDeckVisualDef `json:"deck_visual,omitempty"`
 	Variables    []BotVariableDef  `json:"variables,omitempty"`
 	TestArgs     map[string]string `json:"test_args,omitempty"`
@@ -190,9 +191,10 @@ type BotActionDef struct {
 //   - "comment": operation (""|"log"), text, comment_color
 //   - "notification": title, text
 type BotSubActionDef struct {
-	ID      string `json:"id"`
-	Kind    string `json:"kind"`
-	Enabled bool   `json:"enabled"`
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	Enabled     bool   `json:"enabled"`
+	StopOnError bool   `json:"stop_on_error,omitempty"`
 
 	// Shared / Speech / Chat
 	Title             string   `json:"title,omitempty"`

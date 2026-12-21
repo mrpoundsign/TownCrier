@@ -352,6 +352,166 @@ func TestWasmLLMCallLock_RespectsCallerDeadlineAndCancelsOnClose(t *testing.T) {
 	}
 }
 
+func TestWasmCallLock_FreshExecBudgetAfterWaitAndTightDeadlineSkip(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler e2e WASM plugin build in -short mode")
+	}
+	t.Parallel()
+
+	root := repoRootFromPluginHost(t)
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "plugins")
+	wasmDir := filepath.Join(baseDir, "wasm", "llmplugin")
+	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
+
+	wasmOut := filepath.Join(wasmDir, "llmplugin.wasm")
+	cmd := exec.Command("go", "build", "-trimpath", "-buildmode=c-shared", "-ldflags=-s -w", "-o", wasmOut, "./internal/pluginhost/testdata/llmplugin")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
+	outLog, err := cmd.CombinedOutput()
+	require.NoError(t, err, "build testdata/llmplugin failed: %s", string(outLog))
+
+	const uuid = "com.github.mrpoundsign.towncrier.test.llmplugin"
+	cfg := config.DefaultConfig()
+	releaseLLM := make(chan struct{})
+	llmEntered := make(chan struct{})
+	var enteredOnce sync.Once
+
+	mgr := NewManager(Options{
+		BaseDir:  baseDir,
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			AppVersion: "v1.6.0-test",
+			GetConfig:  func() *config.Config { return cfg.Clone() },
+			OnLLMChat: func(ctx context.Context, _ string, req *pluginv1.LLMChatRequest) (*pluginv1.LLMChatResponse, error) {
+				prompt := ""
+				if len(req.GetMessages()) > 0 {
+					prompt = req.GetMessages()[0].GetContent()
+				}
+				switch prompt {
+				case "wait":
+					enteredOnce.Do(func() { close(llmEntered) })
+					select {
+					case <-releaseLLM:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				case "slow":
+					// Exceeds what would remain of a shared 250ms timeout after a ~170ms lock wait,
+					// proving the queued call receives a fresh 250ms execution budget after acquiring callSem.
+					select {
+					case <-time.After(120 * time.Millisecond):
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return &pluginv1.LLMChatResponse{Content: "slow-ok", Model: "mock"}, nil
+				}
+				return &pluginv1.LLMChatResponse{Content: "ok", Model: "mock"}, nil
+			},
+		},
+	})
+	require.NoError(t, mgr.Start())
+	defer func() { _ = mgr.Close() }()
+
+	mgr.mu.RLock()
+	ent := mgr.entries[uuid]
+	mgr.mu.RUnlock()
+	require.NotNil(t, ent)
+
+	wb, ok := ent.backend.(*wasmBackend)
+	require.True(t, ok)
+	defer func() {
+		wb.testTimeoutOverride.Store(0)
+		wb.testOnAcquireWait.Store(nil)
+	}()
+
+	// 1. A tight caller deadline (< minWasmExecBudget) must return DeadlineExceeded without poisoning the WASM module.
+	tightCtx, tightCancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	_, tightErr := ent.backend.Dispatch(tightCtx, &pluginv1.HostEnvelope{
+		Payload: &pluginv1.HostEnvelope_BeforeTts{
+			BeforeTts: &pluginv1.BeforeTTSRequest{ProposedText: "tight"},
+		},
+	})
+	tightCancel()
+	require.ErrorIs(t, tightErr, context.DeadlineExceeded)
+
+	ent.mu.RLock()
+	require.Equal(t, StatusRunning, ent.state)
+	ent.mu.RUnlock()
+
+	// 2. While an LLM call holds the call lock, a queued RunAction must receive a fresh exec budget once released.
+	llmDone := make(chan error, 1)
+	go func() {
+		_, _, runErr := mgr.RunPluginAction(context.Background(), uuid, "ping_llm", &pluginv1.ActionArgs{
+			Args: map[string]*pluginv1.ActionValue{
+				"prompt": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "wait"}},
+			},
+		})
+		llmDone <- runErr
+	}()
+
+	select {
+	case <-llmEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for LLM call")
+	}
+
+	wb.testTimeoutOverride.Store(int64(250 * time.Millisecond))
+	call2Waiting := make(chan struct{})
+	var waitOnce sync.Once
+	waitHook := func() {
+		waitOnce.Do(func() { close(call2Waiting) })
+	}
+	wb.testOnAcquireWait.Store(&waitHook)
+
+	type slowRes struct {
+		reply string
+		err   error
+	}
+	slowDone := make(chan slowRes, 1)
+	go func() {
+		_, updated, runErr := mgr.RunPluginAction(context.Background(), uuid, "ping_llm", &pluginv1.ActionArgs{
+			Args: map[string]*pluginv1.ActionValue{
+				"prompt": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "slow"}},
+			},
+		})
+		slowDone <- slowRes{reply: updated.GetArgs()["reply"].GetStringVal(), err: runErr}
+	}()
+
+	select {
+	case <-call2Waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for queued call to reach callSem")
+	}
+	wb.testOnAcquireWait.Store(nil)
+
+	// Wait 170ms behind call 1 (< 250ms wait budget), then release; 170ms + 120ms = 290ms > 250ms,
+	// so this would fail under a shared wait+exec budget and only succeeds with a fresh exec budget.
+	time.Sleep(170 * time.Millisecond)
+	close(releaseLLM)
+
+	require.NoError(t, <-llmDone)
+	slow := <-slowDone
+	require.NoError(t, slow.err)
+	require.Equal(t, "slow-ok", slow.reply)
+	wb.testTimeoutOverride.Store(0)
+
+	ent.mu.RLock()
+	require.Equal(t, StatusRunning, ent.state)
+	ent.mu.RUnlock()
+
+	// 3. Subsequent RunPluginAction succeeds cleanly.
+	cont, updated, err := mgr.RunPluginAction(context.Background(), uuid, "ping_llm", &pluginv1.ActionArgs{
+		Args: map[string]*pluginv1.ActionValue{
+			"prompt": {Kind: &pluginv1.ActionValue_StringVal{StringVal: "ping"}},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, cont)
+	require.Equal(t, "ok", updated.GetArgs()["reply"].GetStringVal())
+}
+
 func TestWasmPluginCancelHostCallDoesNotCloseModule(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Go compiler e2e WASM plugin build in -short mode")

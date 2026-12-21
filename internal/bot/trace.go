@@ -72,6 +72,11 @@ func (st *execState) traceEnabled() bool {
 }
 
 func (st *execState) recordStep(kind, summary, detail string, status StepStatus, dur time.Duration) {
+	if status == StepStatusError && st != nil {
+		st.stepErrored = true
+		st.hadError = true
+		st.lastStepErr = detail
+	}
 	if !st.traceEnabled() {
 		return
 	}

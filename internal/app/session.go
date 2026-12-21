@@ -537,6 +537,27 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 				}
 				return s.pluginMgr.RunPluginAction(ctx, pluginUUID, actionID, args)
 			},
+			LookupPluginTriggerSamples: func(triggerID string) map[string]string {
+				clean := strings.TrimSpace(triggerID)
+				if clean == "" || s.pluginMgr == nil {
+					return nil
+				}
+				for _, p := range s.pluginMgr.Plugins() {
+					for _, td := range p.Triggers {
+						if !strings.EqualFold(strings.TrimSpace(td.GetId()), clean) {
+							continue
+						}
+						samples := make(map[string]string, len(td.GetArgs()))
+						for _, arg := range td.GetArgs() {
+							if k := strings.TrimSpace(arg.GetKey()); k != "" {
+								samples[k] = arg.GetSample()
+							}
+						}
+						return samples
+					}
+				}
+				return nil
+			},
 			RunStreamerBotAction: func(ctx context.Context, actionIDOrName string, args map[string]string) error {
 				if s.sbBridge == nil {
 					return errors.New("streamer.bot bridge unavailable")
