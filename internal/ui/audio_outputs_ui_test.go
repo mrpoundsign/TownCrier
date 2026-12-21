@@ -216,14 +216,14 @@ func TestBotSpeakTTSEditorModesAndOutputRouting(t *testing.T) {
 	win := fyneApp.NewWindow("Speak TTS Editor Test")
 	defer win.Close()
 
-	// 1. Default -> Bot Voice auto-selects @bot when ResponseOutputID is configured and user hasn't touched output.
+	// 1. Legacy unset -> Auto label initially; switching to Bot Voice auto-selects @bot when ResponseOutputID is configured and user hasn't touched output.
 	ed := newBotSpeakTTSEditor(win, sess, *cfg, config.BotSubActionDef{
 		ID:      "s1",
 		Kind:    "speak_tts",
 		Enabled: true,
 		Text:    "Hello %user%",
 	}, false, nil, nil)
-	require.Equal(t, botTTSSourceDefaultLabel, ed.voiceModeSelect.Selected)
+	require.Equal(t, botTTSSourceAutoLegacyLabel, ed.voiceModeSelect.Selected)
 	require.Equal(t, "Default (Primary Output)", ed.outputSelect.Selected)
 
 	ed.voiceModeSelect.SetSelected(botTTSSourceBotLabel)
@@ -270,7 +270,8 @@ func TestBotSpeakTTSEditorModesAndOutputRouting(t *testing.T) {
 	require.Equal(t, botTTSSourceBotLabel, edSavedPrimary.voiceModeSelect.Selected)
 	require.Equal(t, "Default (Primary Output)", edSavedPrimary.outputSelect.Selected)
 
-	// 4. Opening a legacy unset step exclusively linked to a voice command defaults to Bot Voice + @bot.
+	// 4. Opening a legacy unset step exclusively linked to a voice command displays Bot Voice + @bot,
+	// while saving only a text change preserves legacy unset VoiceMode/AudioOutputID.
 	edLegacyVoice := newBotSpeakTTSEditor(win, sess, *cfg, config.BotSubActionDef{
 		ID:      "s3",
 		Kind:    "speak_tts",
@@ -279,4 +280,59 @@ func TestBotSpeakTTSEditorModesAndOutputRouting(t *testing.T) {
 	}, true, nil, nil)
 	require.Equal(t, botTTSSourceBotLabel, edLegacyVoice.voiceModeSelect.Selected)
 	require.Equal(t, "Bot / Response Output (Headphones (Private))", edLegacyVoice.outputSelect.Selected)
+	edLegacyVoice.textEntry.SetText("Updated voice reply")
+	edLegacyVoice.ApplyTo(&applied)
+	require.Equal(t, "Updated voice reply", applied.Text)
+	require.Equal(t, "", applied.VoiceMode)
+	require.Equal(t, "", applied.AudioOutputID)
+
+	// 5. Legacy unset step on a shared action preserves VoiceMode="", Speed, and AudioOutputID on text-only edits,
+	// and explicitly selecting Default saves VoiceMode="default".
+	edLegacyShared := newBotSpeakTTSEditor(win, sess, *cfg, config.BotSubActionDef{
+		ID:      "s4",
+		Kind:    "speak_tts",
+		Enabled: true,
+		Text:    "Shared reply",
+		Speed:   0.9,
+	}, false, nil, nil)
+	require.Equal(t, botTTSSourceAutoLegacyLabel, edLegacyShared.voiceModeSelect.Selected)
+	edLegacyShared.textEntry.SetText("Edited shared reply")
+	edLegacyShared.ApplyTo(&applied)
+	require.Equal(t, "", applied.VoiceMode)
+	require.InDelta(t, 0.9, float64(applied.Speed), 0.001)
+	require.Equal(t, "", applied.AudioOutputID)
+
+	edLegacyShared.voiceModeSelect.SetSelected(botTTSSourceDefaultLabel)
+	edLegacyShared.ApplyTo(&applied)
+	require.Equal(t, config.TTSVoiceModeDefault, applied.VoiceMode)
+	require.Zero(t, applied.Speed)
+
+	// 6. Custom preview and summary fall back to GlobalChatRules.DefaultSpeed when step Speed is 0.
+	customSpeedCfg := *cfg
+	customSpeedCfg.GlobalChatRules.DefaultSpeed = 1.3
+	edCustomFallback := newBotSpeakTTSEditor(win, sess, customSpeedCfg, config.BotSubActionDef{
+		ID:        "s5",
+		Kind:      "speak_tts",
+		Enabled:   true,
+		Text:      "Custom default speed",
+		VoiceMode: config.TTSVoiceModeCustom,
+		VoiceID:   "af_bella",
+		Speed:     0,
+	}, false, nil, nil)
+	_, previewSpeed := edCustomFallback.resolvedPreviewVoiceAndSpeed()
+	require.InDelta(t, 1.3, float64(previewSpeed), 0.001)
+	require.Contains(t, edCustomFallback.voiceSummaryLbl.Text, "1.30x")
+
+	// 7. Configured output sharing the generated Bot label retains its own distinct output ID.
+	collidingCfg := config.DefaultConfig()
+	collidingCfg.Audio.Outputs = []config.AudioOutputDef{
+		{ID: "real-bot-name", Name: "Bot / Response Output (Primary Output)", DeviceID: "dev-1", DeviceName: "Speakers", Volume: 1.0},
+	}
+	colLabels, colL2ID, colID2L := ttsAudioOutputDisplayMap(*collidingCfg, "real-bot-name")
+	require.Equal(t, "real-bot-name", colL2ID["Bot / Response Output (Primary Output)"])
+	botLabel := colID2L[config.BotVoiceAudioOutputSentinel]
+	require.NotEqual(t, "Bot / Response Output (Primary Output)", botLabel)
+	require.Equal(t, config.BotVoiceAudioOutputSentinel, colL2ID[botLabel])
+	require.Contains(t, colLabels, botLabel)
+	require.Contains(t, colLabels, "Bot / Response Output (Primary Output)")
 }

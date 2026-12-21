@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	botTTSSourceBotLabel     = "Bot / Response Voice"
-	botTTSSourceDefaultLabel = "Default Voice (Global)"
-	botTTSSourceCustomLabel  = "Custom Voice"
+	botTTSSourceAutoLegacyLabel = "Auto (Bot on Voice, else Global)"
+	botTTSSourceBotLabel        = "Bot / Response Voice"
+	botTTSSourceDefaultLabel    = "Default Voice (Global)"
+	botTTSSourceCustomLabel     = "Custom Voice"
 )
 
 // botSpeakTTSEditor builds and manages the Speak Text-to-Speech (TTS) sub-action form
@@ -39,13 +40,18 @@ type botSpeakTTSEditor struct {
 	testBtn         *widget.Button
 	root            *fyne.Container
 
-	outLabels         []string
-	outLabelToID      map[string]string
-	outIDToLabel      map[string]string
-	selectedVoiceID   string
-	selectedSpeed     float32
-	updatingOutput    bool
-	userTouchedOutput bool
+	outLabels           []string
+	outLabelToID        map[string]string
+	outIDToLabel        map[string]string
+	selectedVoiceID     string
+	selectedSpeed       float32
+	origSpeed           float32
+	origAudioOutputID   string
+	defaultToBotVoice   bool
+	preserveLegacyUnset bool
+	userTouchedVoice    bool
+	updatingOutput      bool
+	userTouchedOutput   bool
 }
 
 func newBotSpeakTTSEditor(
@@ -61,13 +67,17 @@ func newBotSpeakTTSEditor(
 		botVars = BotTemplateVars()
 	}
 	ed := &botSpeakTTSEditor{
-		win:             win,
-		session:         session,
-		fullCfg:         fullCfg,
-		botVars:         botVars,
-		onStatus:        onStatus,
-		selectedVoiceID: strings.TrimSpace(cur.VoiceID),
-		selectedSpeed:   cur.Speed,
+		win:                 win,
+		session:             session,
+		fullCfg:             fullCfg,
+		botVars:             botVars,
+		onStatus:            onStatus,
+		selectedVoiceID:     strings.TrimSpace(cur.VoiceID),
+		selectedSpeed:       cur.Speed,
+		origSpeed:           cur.Speed,
+		origAudioOutputID:   strings.TrimSpace(cur.AudioOutputID),
+		defaultToBotVoice:   defaultToBotVoice,
+		preserveLegacyUnset: config.NormalizeTTSVoiceMode(cur.VoiceMode) == "" && strings.TrimSpace(cur.VoiceID) == "",
 	}
 	ed.initWidgets(cur, defaultToBotVoice)
 	return ed
@@ -109,7 +119,7 @@ func (e *botSpeakTTSEditor) initWidgets(cur config.BotSubActionDef, defaultToBot
 		}
 		initSpeed := e.selectedSpeed
 		if initSpeed <= 0 {
-			initSpeed = 1.0
+			initSpeed = e.fallbackGlobalDefaultSpeed()
 		}
 		ShowVoiceSpeedDialogOnOutput(
 			e.win,
@@ -130,14 +140,18 @@ func (e *botSpeakTTSEditor) initWidgets(cur config.BotSubActionDef, defaultToBot
 	e.voiceDetailBox = container.NewVBox()
 
 	initialMode := config.NormalizeTTSVoiceMode(cur.VoiceMode)
+	voiceOptions := []string{botTTSSourceBotLabel, botTTSSourceDefaultLabel, botTTSSourceCustomLabel}
+	var initialVoiceLabel string
 	switch {
 	case initialMode != "":
+		initialVoiceLabel = voiceModeLabelFromKey(initialMode)
 	case strings.TrimSpace(cur.VoiceID) != "":
-		initialMode = config.TTSVoiceModeCustom
+		initialVoiceLabel = botTTSSourceCustomLabel
 	case defaultToBotVoice:
-		initialMode = config.TTSVoiceModeBot
+		initialVoiceLabel = botTTSSourceBotLabel
 	default:
-		initialMode = config.TTSVoiceModeDefault
+		voiceOptions = append([]string{botTTSSourceAutoLegacyLabel}, voiceOptions...)
+		initialVoiceLabel = botTTSSourceAutoLegacyLabel
 	}
 
 	selectBotOutputIfUnset := func() {
@@ -152,23 +166,20 @@ func (e *botSpeakTTSEditor) initWidgets(cur config.BotSubActionDef, defaultToBot
 		}
 	}
 
-	e.voiceModeSelect = widget.NewSelect(
-		[]string{botTTSSourceBotLabel, botTTSSourceDefaultLabel, botTTSSourceCustomLabel},
-		nil,
-	)
-	e.voiceModeSelect.SetSelected(voiceModeLabelFromKey(initialMode))
+	e.voiceModeSelect = widget.NewSelect(voiceOptions, nil)
+	e.voiceModeSelect.SetSelected(initialVoiceLabel)
 	if defaultToBotVoice &&
-		config.NormalizeTTSVoiceMode(cur.VoiceMode) == "" &&
-		strings.TrimSpace(cur.VoiceID) == "" &&
+		e.preserveLegacyUnset &&
 		strings.TrimSpace(cur.AudioOutputID) == "" {
 		selectBotOutputIfUnset()
 	}
 	e.voiceModeSelect.OnChanged = func(selected string) {
+		e.userTouchedVoice = true
 		mode := voiceModeKeyFromLabel(selected)
 		if mode == config.TTSVoiceModeCustom && strings.TrimSpace(e.selectedVoiceID) == "" {
 			e.selectedVoiceID = e.fallbackGlobalDefaultVoice()
 			if e.selectedSpeed <= 0 {
-				e.selectedSpeed = 1.0
+				e.selectedSpeed = e.fallbackGlobalDefaultSpeed()
 			}
 		}
 		if mode == config.TTSVoiceModeBot {
@@ -259,9 +270,15 @@ func (e *botSpeakTTSEditor) resolvedPreviewVoiceAndSpeed() (string, float32) {
 		}
 		sp := e.selectedSpeed
 		if sp <= 0 {
-			sp = 1.0
+			sp = e.fallbackGlobalDefaultSpeed()
 		}
 		return v, sp
+	case "":
+		sp := e.origSpeed
+		if sp <= 0 {
+			sp = e.fallbackGlobalDefaultSpeed()
+		}
+		return e.fallbackGlobalDefaultVoice(), sp
 	default:
 		return e.fallbackGlobalDefaultVoice(), e.fallbackGlobalDefaultSpeed()
 	}
@@ -303,12 +320,23 @@ func (e *botSpeakTTSEditor) refreshVoiceDetails() {
 		}
 		sp := e.selectedSpeed
 		if sp <= 0 {
-			sp = 1.0
+			sp = e.fallbackGlobalDefaultSpeed()
 		}
 		e.voiceSummaryLbl.SetText(FormatVoiceSpeedSummary(v, sp))
 		e.voiceSummaryLbl.Refresh()
 		e.voiceDetailBox.Objects = []fyne.CanvasObject{
 			container.NewBorder(nil, nil, nil, e.chooseVoiceBtn, e.voiceSummaryLbl),
+		}
+	case "":
+		defVoice := e.fallbackGlobalDefaultVoice()
+		defSpeed := e.origSpeed
+		if defSpeed <= 0 {
+			defSpeed = e.fallbackGlobalDefaultSpeed()
+		}
+		e.voiceSummaryLbl.SetText("Uses Bot / Response Voice on voice commands, else " + FormatVoiceSpeedSummary(defVoice, defSpeed))
+		e.voiceSummaryLbl.Refresh()
+		e.voiceDetailBox.Objects = []fyne.CanvasObject{
+			container.NewThemeOverride(e.voiceSummaryLbl, sharedMutedTextTheme),
 		}
 	}
 	e.voiceDetailBox.Refresh()
@@ -321,6 +349,17 @@ func (e *botSpeakTTSEditor) ApplyTo(dst *config.BotSubActionDef) {
 	}
 	dst.Text = e.textEntry.Text
 	mode := e.currentMode()
+	if (e.preserveLegacyUnset && !e.userTouchedVoice) || mode == "" {
+		dst.VoiceMode = ""
+		dst.VoiceID = ""
+		dst.Speed = e.origSpeed
+		if e.userTouchedOutput && e.outputSelect != nil {
+			dst.AudioOutputID = e.outLabelToID[e.outputSelect.Selected]
+		} else {
+			dst.AudioOutputID = e.origAudioOutputID
+		}
+		return
+	}
 	dst.VoiceMode = mode
 	if e.outputSelect != nil {
 		dst.AudioOutputID = e.outLabelToID[e.outputSelect.Selected]
@@ -336,6 +375,8 @@ func (e *botSpeakTTSEditor) ApplyTo(dst *config.BotSubActionDef) {
 
 func voiceModeKeyFromLabel(label string) string {
 	switch label {
+	case botTTSSourceAutoLegacyLabel:
+		return ""
 	case botTTSSourceBotLabel:
 		return config.TTSVoiceModeBot
 	case botTTSSourceCustomLabel:
@@ -372,7 +413,17 @@ func ttsAudioOutputDisplayMap(fullCfg config.Config, savedID string) (labels []s
 			botOutTarget = respID
 		}
 	}
-	botOutLabel := fmt.Sprintf("Bot / Response Output (%s)", botOutTarget)
+	baseBotOutLabel := fmt.Sprintf("Bot / Response Output (%s)", botOutTarget)
+	botOutLabel := baseBotOutLabel
+	if _, exists := labelToID[botOutLabel]; exists {
+		botOutLabel = baseBotOutLabel + " [Bot Setting]"
+		for n := 2; ; n++ {
+			if _, dup := labelToID[botOutLabel]; !dup {
+				break
+			}
+			botOutLabel = fmt.Sprintf("%s [Bot Setting #%d]", baseBotOutLabel, n)
+		}
+	}
 	labelToID[botOutLabel] = config.BotVoiceAudioOutputSentinel
 	idToLabel[config.BotVoiceAudioOutputSentinel] = botOutLabel
 

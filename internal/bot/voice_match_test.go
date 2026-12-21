@@ -325,12 +325,22 @@ func TestSpeakTTSExplicitVoiceModesAndBotOutputRouting(t *testing.T) {
 				{ID: "s-leg", Kind: "speak_tts", Enabled: true, Text: "Legacy mode"},
 			},
 		},
+		{
+			ID:      "act-legacy-speed",
+			Name:    "Legacy Speed Only",
+			Enabled: true,
+			QueueID: "concurrent",
+			SubActions: []config.BotSubActionDef{
+				{ID: "s-leg-spd", Kind: "speak_tts", Enabled: true, Text: "Legacy speed", Speed: 0.9},
+			},
+		},
 	}
 	cfg.Bot.Commands = []config.BotCommandDef{
 		{ID: "cmd-bot", Name: "Chat Bot", Enabled: true, Trigger: "!bot", MatchMode: "exact", ActionID: "act-bot-mode"},
 		{ID: "cmd-bot-prim", Name: "Chat Bot Prim", Enabled: true, Trigger: "!botprim", MatchMode: "exact", ActionID: "act-bot-primary"},
 		{ID: "cmd-custom", Name: "Chat Custom", Enabled: true, Trigger: "!custom", MatchMode: "exact", ActionID: "act-custom-mode"},
 		{ID: "cmd-legacy", Name: "Chat Legacy", Enabled: true, Trigger: "!legacy", MatchMode: "exact", ActionID: "act-legacy"},
+		{ID: "cmd-legacy-speed", Name: "Chat Legacy Speed", Enabled: true, Trigger: "!legspd", MatchMode: "exact", ActionID: "act-legacy-speed"},
 	}
 	cfg.Bot.VoiceCommands = []config.BotVoiceCommandDef{
 		{ID: "vc-default", Name: "Voice Default", Enabled: true, Phrase: "force default", MatchMode: "contains", ActionID: "act-default-mode"},
@@ -398,12 +408,16 @@ func TestSpeakTTSExplicitVoiceModesAndBotOutputRouting(t *testing.T) {
 	eng.OnEvent(&chat.Event{ID: "m4", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "alice", Text: "!legacy"})
 	require.Equal(t, spokenCall{text: "Legacy mode", voiceID: "", speed: 0, outputID: ""}, waitCalls(7))
 
-	// 6. VoiceMode="bot" + AudioOutputID="@bot" falls back to "" when ResponseVoiceID and ResponseOutputID are cleared.
+	// 6. Legacy unset with Speed=0.9 preserves configured speed on chat triggers.
+	eng.OnEvent(&chat.Event{ID: "m4b", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "alice", Text: "!legspd"})
+	require.Equal(t, spokenCall{text: "Legacy speed", voiceID: "", speed: 0.9, outputID: ""}, waitCalls(8))
+
+	// 7. VoiceMode="bot" + AudioOutputID="@bot" falls back to "" when ResponseVoiceID and ResponseOutputID are cleared.
 	cfg.VoiceDetection.ResponseVoiceID = ""
 	cfg.VoiceDetection.ResponseSpeed = 0
 	cfg.VoiceDetection.ResponseOutputID = ""
 	eng.OnEvent(&chat.Event{ID: "m5", Platform: "twitch", Kind: chat.EventKindMessage, UserName: "alice", Text: "!bot"})
-	require.Equal(t, spokenCall{text: "Bot mode", voiceID: "", speed: 0, outputID: ""}, waitCalls(8))
+	require.Equal(t, spokenCall{text: "Bot mode", voiceID: "", speed: 0, outputID: ""}, waitCalls(9))
 }
 
 func TestVoiceCommandPhraseChoiceGroupExpansion(t *testing.T) {

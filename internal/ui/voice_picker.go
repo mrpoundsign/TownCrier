@@ -928,8 +928,12 @@ func SynthesizeAndPlayPreviewOnOutput(
 		t0 := time.Now()
 		if player != nil {
 			player.ResetPanic()
-			if q := session.Queue(); q != nil && (q.IsPaused() || q.IsMicPaused()) {
-				player.Pause()
+			if q := session.Queue(); q != nil {
+				if cleanOut != "" {
+					q.SyncPreviewPlayerPause(player)
+				} else if q.IsPaused() || q.IsMicPaused() {
+					player.Pause()
+				}
 			}
 		}
 

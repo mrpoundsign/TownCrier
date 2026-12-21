@@ -663,12 +663,11 @@ func (e *Engine) executeSubAction(ctx context.Context, cfg config.BotAutomationC
 			voiceID = strings.TrimSpace(sa.VoiceID)
 			speed = sa.Speed
 		default:
+			speed = sa.Speed
 			if cleanVoice := strings.TrimSpace(sa.VoiceID); cleanVoice != "" {
 				voiceID = cleanVoice
-				speed = sa.Speed
 			} else if st.args["voicePhrase"] != "" && fullCfg != nil {
 				voiceID = strings.TrimSpace(fullCfg.VoiceDetection.ResponseVoiceID)
-				speed = sa.Speed
 				if speed <= 0 && fullCfg.VoiceDetection.ResponseSpeed > 0 {
 					speed = fullCfg.VoiceDetection.ResponseSpeed
 				}
