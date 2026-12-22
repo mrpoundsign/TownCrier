@@ -98,6 +98,7 @@ type BotTabView struct {
 
 	selectedActionID            string
 	firstVisibleActionID        string
+	pendingScrollActionSidebar  bool
 	expandedActions             map[string]bool
 	expandedIfSteps             map[string]bool
 	expandedCommentBlocks       map[string]bool
@@ -1881,16 +1882,38 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 	return v.actionsCard
 }
 
+func (v *BotTabView) clearActionSearchQuiet() {
+	if v.actionsSearchEntry == nil || v.actionsSearchEntry.Text == "" {
+		return
+	}
+	prev := v.actionsSearchEntry.OnChanged
+	v.actionsSearchEntry.OnChanged = nil
+	v.actionsSearchEntry.SetText("")
+	v.actionsSearchEntry.OnChanged = prev
+	if btn, ok := v.actionsSearchEntry.ActionItem.(*widget.Button); ok {
+		btn.Hide()
+	}
+	clear(v.searchCollapsedActionGroups)
+}
+
 func (v *BotTabView) openSBImportDialog() {
 	dlg := NewSBImportDialog(v.window, v.session, func(summary streamerbot.ApplySummary) {
 		if len(summary.ImportedActionIDs) > 0 {
+			v.clearActionSearchQuiet()
 			v.selectedActionID = summary.ImportedActionIDs[0]
+			v.pendingScrollActionSidebar = true
 			if v.expandedActionGroups == nil {
 				v.expandedActionGroups = make(map[string]bool)
 			}
-			for _, a := range v.currentConfig().Bot.Actions {
+			actions := v.currentConfig().Bot.Actions
+			hasNamed := len(actionGroupNames(actions)) > 0
+			for _, a := range actions {
 				if a.ID == v.selectedActionID {
-					v.expandedActionGroups[strings.ToLower(strings.TrimSpace(a.Group))] = true
+					gk := strings.ToLower(strings.TrimSpace(a.Group))
+					if !hasNamed {
+						gk = ""
+					}
+					v.expandedActionGroups[gk] = true
 					break
 				}
 			}
@@ -2238,6 +2261,7 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 
 	if v.actionsSidebarBox != nil {
 		if searching && matchedCount == 0 {
+			v.pendingScrollActionSidebar = false
 			noMatchLbl := widget.NewLabel(fmt.Sprintf("No actions match %q.", strings.TrimSpace(searchQuery)))
 			noMatchLbl.Wrapping = fyne.TextWrapWord
 			clearSearchBtn := widget.NewButtonWithIcon("Clear Search", theme.CancelIcon(), func() {
@@ -2256,6 +2280,9 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 			v.actionsSidebarBox.Refresh()
 		} else {
 			sidebarRows := make([]fyne.CanvasObject, 0, len(buckets)*2)
+			pad := sharedCompactActionsTheme.Size(theme.SizeNamePadding)
+			var yAccum, selRowTop, selRowH float32
+			foundSelRow := false
 			for _, gb := range buckets {
 				if len(gb.indices) == 0 {
 					continue
@@ -2291,6 +2318,10 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 					v.refreshActions(v.currentConfig().Bot)
 				})
 				sidebarRows = append(sidebarRows, catRow)
+				if yAccum > 0 {
+					yAccum += pad
+				}
+				yAccum += catRow.MinSize().Height
 
 				if isExpanded {
 					for _, actIdx := range gb.indices {
@@ -2304,11 +2335,27 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 							}
 						})
 						sidebarRows = append(sidebarRows, itemRow)
+						if yAccum > 0 {
+							yAccum += pad
+						}
+						rowH := itemRow.MinSize().Height
+						if actID == v.selectedActionID {
+							selRowTop = yAccum
+							selRowH = rowH
+							foundSelRow = true
+						}
+						yAccum += rowH
 					}
 				}
 			}
 			v.actionsSidebarBox.Objects = sidebarRows
 			v.actionsSidebarBox.Refresh()
+			if v.pendingScrollActionSidebar {
+				v.pendingScrollActionSidebar = false
+				if foundSelRow {
+					scrollSidebarToRow(v.actionsSidebarScroll, selRowTop, selRowH, yAccum)
+				}
+			}
 		}
 	}
 
@@ -3221,7 +3268,19 @@ func (v *BotTabView) openActionDialog(idx int) {
 			cur.TestArgs = maps.Clone(curTestArgs)
 		}
 		if !editing {
+			v.clearActionSearchQuiet()
 			v.selectedActionID = cur.ID
+			v.pendingScrollActionSidebar = true
+		} else if v.actionsSearchEntry != nil && strings.TrimSpace(v.actionsSearchEntry.Text) != "" {
+			nextActions := slices.Clone(v.currentConfig().Bot.Actions)
+			if idx < len(nextActions) {
+				nextActions[idx] = cur
+			}
+			hasNamed := len(actionGroupNames(nextActions)) > 0
+			if !actionMatchesSearch(cur, hasNamed, v.actionsSearchEntry.Text) {
+				v.clearActionSearchQuiet()
+			}
+			v.pendingScrollActionSidebar = true
 		}
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			if editing && idx < len(b.Actions) {
@@ -5337,7 +5396,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 			defVal = config.FormatBotList(config.ParseBotList(defVal))
 		}
 		if v.varsBrowser != nil {
-			v.varsBrowser.selectAndReveal(varCardKey(scope, name), varDeclaredGroupKey(group))
+			v.varsBrowser.selectAndRevealGroup(varCardKey(scope, name), group, varFallbackUngroupedKey)
 		}
 		err := v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			nv := config.BotVariableDef{
@@ -5461,6 +5520,21 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		},
 		OnRefresh: func() {
 			v.refreshQueuesAndVars(v.currentConfig().Bot)
+		},
+		ShouldPreserveDetail: func(selectedID string) bool {
+			return v.isVarDirty(selectedID)
+		},
+		ConfirmChangeSelection: func(currentID, _ string, proceed func()) {
+			v.confirmDestructiveAction(
+				"Discard Unsaved Changes",
+				"You have unsaved changes to this variable. Discard them and switch?",
+				"Discard",
+				func() {
+					v.setVarDirty(currentID, false)
+					v.setVarExpanded(currentID, false)
+					proceed()
+				},
+			)
 		},
 	})
 	v.varsBox = v.varsBrowser.detailBox

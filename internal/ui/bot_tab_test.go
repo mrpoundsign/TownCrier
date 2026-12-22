@@ -1659,7 +1659,7 @@ func TestBotTabQueuesAndVarsLiveRefreshOnListMutation(t *testing.T) {
 		return strings.Join(parts, " | ")
 	}
 
-	view.varsBrowser.selectAndReveal(varCardKey("session", "shouted_out"), varFallbackUngroupedKey)
+	view.varsBrowser.selectAndRevealGroup(varCardKey("session", "shouted_out"), "", varFallbackUngroupedKey)
 	view.refreshQueuesAndVars(sess.Config().Bot)
 	require.Contains(t, varsText(), "Current: 0 items")
 
@@ -2196,7 +2196,7 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	}
 
 	// 1. Real Fyne Confirm overlay is shown (and does NOT reset on click alone).
-	view.varsBrowser.selectAndReveal(varCardKey("global", "vip_streamers"), varFallbackUngroupedKey)
+	view.varsBrowser.selectAndRevealGroup(varCardKey("global", "vip_streamers"), "", varFallbackUngroupedKey)
 	view.refreshQueuesAndVars(sess.Config().Bot)
 	declaredResets := findButtons(view.varsBox, func(b *widget.Button) bool {
 		return b.Text == "Reset" && !b.Disabled()
@@ -2271,7 +2271,7 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	require.Equal(t, `["Alice"]`, gv.Value)
 
 	// 4. Declared variable Delete: Cancel keeps declaration & store value, Confirm deletes both.
-	view.varsBrowser.selectAndReveal(varCardKey("global", "vip_streamers"), varFallbackUngroupedKey)
+	view.varsBrowser.selectAndRevealGroup(varCardKey("global", "vip_streamers"), "", varFallbackUngroupedKey)
 	view.refreshQueuesAndVars(sess.Config().Bot)
 	allDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
 		return b.Text == "" && b.Icon == resIconTrashMuted
@@ -2290,7 +2290,7 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	require.False(t, ok)
 
 	// 5. Runtime and User variable Delete: Cancel keeps entries, Confirm removes them.
-	view.varsBrowser.selectAndReveal(runtimeVarCardKey(false, "temp_runtime"), varFallbackRuntimeKey)
+	view.varsBrowser.selectAndRevealGroup(runtimeVarCardKey(false, "temp_runtime"), "", varFallbackRuntimeKey)
 	view.refreshQueuesAndVars(sess.Config().Bot)
 	allDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
 		return b.Text == "" && b.Icon == resIconTrashMuted
@@ -2307,7 +2307,7 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	_, ok = st.GetGlobalVar("temp_runtime", false)
 	require.False(t, ok)
 
-	view.varsBrowser.selectAndReveal(userVarCardKey("twitch", "u-123", "points"), varFallbackUserKey)
+	view.varsBrowser.selectAndRevealGroup(userVarCardKey("twitch", "u-123", "points"), "", varFallbackUserKey)
 	view.refreshQueuesAndVars(sess.Config().Bot)
 	allDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
 		return b.Text == "" && b.Icon == resIconTrashMuted
@@ -2679,7 +2679,7 @@ func TestBotTabView_ExpandableVariableEditingAndRenameRefactor(t *testing.T) {
 	win.Resize(fyne.NewSize(960, 700))
 
 	// 1. Expand vip_list card and verify list items render individually, add/remove items, rename + move to session.
-	view.varsBrowser.selectAndReveal(varCardKey("global", "vip_list"), varFallbackUngroupedKey)
+	view.varsBrowser.selectAndRevealGroup(varCardKey("global", "vip_list"), "", varFallbackUngroupedKey)
 	view.refreshQueuesAndVars(sess.Config().Bot)
 	var editBtns []*widget.Button
 	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
@@ -2791,7 +2791,7 @@ func TestBotTabView_ExpandableVariableEditingAndRenameRefactor(t *testing.T) {
 	statusMu.Unlock()
 
 	// 2. Expand stream_note (string) and verify multi-line word-wrapped entry edits & saves.
-	view.varsBrowser.selectAndReveal(varCardKey("session", "stream_note"), varFallbackUngroupedKey)
+	view.varsBrowser.selectAndRevealGroup(varCardKey("session", "stream_note"), "", varFallbackUngroupedKey)
 	view.refreshQueuesAndVars(sess.Config().Bot)
 	editBtns = nil
 	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
@@ -3741,6 +3741,7 @@ func TestBotTriggerEditorPluginHintsAndDefaultName(t *testing.T) {
 		map[string]string{"Reply in Chat": "act-1"},
 		map[string]string{"act-1": "Reply in Chat"},
 		nil,
+		nil,
 	)
 	defer ed.Close()
 
@@ -3824,6 +3825,7 @@ func TestBotTriggerEditorPluginHintNoOverlap(t *testing.T) {
 			map[string]string{"Reply in Chat": "act-1"},
 			map[string]string{"act-1": "Reply in Chat"},
 			nil,
+			nil,
 		)
 		defer ed.Close()
 
@@ -3855,6 +3857,7 @@ func TestBotTriggerEditorPluginHintNoOverlap(t *testing.T) {
 			[]string{"Reply in Chat"},
 			map[string]string{"Reply in Chat": "act-1"},
 			map[string]string{"act-1": "Reply in Chat"},
+			nil,
 			nil,
 		)
 		defer ed.Close()

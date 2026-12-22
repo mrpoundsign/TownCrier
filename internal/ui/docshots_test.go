@@ -1496,7 +1496,7 @@ func TestGenerateDocShots(t *testing.T) {
 					vipKey := varCardKey("global", "vip_streamers")
 					fix.mw.botTab.setVarExpanded(vipKey, true)
 					if fix.mw.botTab.varsBrowser != nil {
-						fix.mw.botTab.varsBrowser.selectAndReveal(vipKey, varFallbackUngroupedKey)
+						fix.mw.botTab.varsBrowser.selectAndRevealGroup(vipKey, "", varFallbackUngroupedKey)
 					}
 					fix.mw.botTab.refreshQueuesAndVars(fix.session.Config().Bot)
 					shot("bot-var-edit.png")

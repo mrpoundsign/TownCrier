@@ -225,7 +225,7 @@ func (sp *sectionedPanel) ScrollTo(idx int) {
 	}
 
 	if sp.paged {
-		sp.mountPagedSection(sec)
+		sp.mountPagedSection(sec, true)
 		sp.setActiveIndex(idx)
 		return
 	}
@@ -305,7 +305,8 @@ func (sp *sectionedPanel) SyncVisibility() {
 			targetIdx = firstVisible
 		}
 		if targetIdx >= 0 && targetIdx < len(sp.sections) {
-			sp.mountPagedSection(sp.sections[targetIdx])
+			pageChanged := targetIdx != sp.activeIdx
+			sp.mountPagedSection(sp.sections[targetIdx], pageChanged)
 			sp.setActiveIndex(targetIdx)
 		} else {
 			if sp.pageHolder != nil {
@@ -485,7 +486,7 @@ func walkTargetYOffset(node, target fyne.CanvasObject, accumY float32) (float32,
 	return 0, false
 }
 
-func (sp *sectionedPanel) mountPagedSection(sec panelSection) {
+func (sp *sectionedPanel) mountPagedSection(sec panelSection, resetScroll bool) {
 	if sec.FillHeight && sp.bodySlot != nil {
 		if sp.pageHolder != nil {
 			sp.pageHolder.Objects = nil
@@ -507,7 +508,7 @@ func (sp *sectionedPanel) mountPagedSection(sec panelSection) {
 		}
 		sp.pageHolder.Refresh()
 	}
-	if sp.scroll != nil {
+	if resetScroll && sp.scroll != nil {
 		sp.scroll.Offset = fyne.NewPos(0, 0)
 		sp.scroll.Refresh()
 	}
