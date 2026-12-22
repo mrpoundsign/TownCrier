@@ -167,7 +167,7 @@ func TestBotMasterDetail_CategoriesSearchAndSortingAcrossAllFiveSections(t *test
 
 	// 6. Setting a Group on a Runtime variable promotes it to Declared and moves it into that group.
 	rtKey := runtimeVarCardKey(false, "temp_counter")
-	view.varsBrowser.selectAndReveal(rtKey, varFallbackRuntimeKey)
+	view.varsBrowser.selectAndRevealGroup(rtKey, "", varFallbackRuntimeKey)
 	view.setVarExpanded(rtKey, true)
 	view.refreshQueuesAndVars(sess.Config().Bot)
 
@@ -196,4 +196,128 @@ func TestBotMasterDetail_CategoriesSearchAndSortingAcrossAllFiveSections(t *test
 	require.True(t, found, "expected runtime variable temp_counter to be promoted to Declared group Counters")
 	require.Equal(t, varCardKey("global", "temp_counter"), view.varsBrowser.selectedID)
 	require.Contains(t, sidebarRowTitles(view.varsBrowser.sidebarBox), "temp_counter")
+}
+
+func TestBotMasterDetail_DraftPreservationGroupNamespacesAndScroll(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "alpha", Group: "General", Scope: "global", Kind: "string", DefaultValue: "orig"},
+		{Name: "reserved_var", Group: varFallbackRuntimeKey, Scope: "global", Kind: "string", DefaultValue: "ok"},
+	}
+	for i := range 20 {
+		cfg.Bot.Commands = append(cfg.Bot.Commands, config.BotCommandDef{
+			ID:      "cmd-" + string(rune('a'+i)),
+			Name:    "Cmd " + string(rune('A'+i)),
+			Trigger: "!c" + string(rune('a'+i)),
+			Enabled: true,
+		})
+	}
+	for i := range 15 {
+		cfg.Bot.Actions = append(cfg.Bot.Actions, config.BotActionDef{
+			ID:      "act-" + string(rune('a'+i)),
+			Name:    "Action " + string(rune('A'+i)),
+			Enabled: true,
+		})
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+	require.NoError(t, sess.BotEngine().Store().SetGlobalVar("alpha", "string", "orig", false))
+	require.NoError(t, sess.BotEngine().Store().SetGlobalVar("rt_only", "string", "live", false))
+
+	win := fyneApp.NewWindow("Draft & Scroll Test")
+	defer win.Close()
+	view := NewBotTabView(win, sess, nil)
+	tabs := view.Build().(*container.AppTabs)
+	win.SetContent(tabs)
+	win.Resize(fyne.NewSize(960, 420))
+
+	// 1. Custom group named "__runtime__" expands independently from fallback "Runtime (Undeclared)".
+	require.Equal(t, []string{"__runtime__", "General", "Runtime (Undeclared)"}, sidebarRowTitles(view.varsBrowser.sidebarBox))
+	test.Tap(view.varsBrowser.sidebarBox.Objects[0].(*actionSidebarRow)) // expand custom "__runtime__"
+	require.Equal(t, []string{"__runtime__", "reserved_var", "General", "Runtime (Undeclared)"}, sidebarRowTitles(view.varsBrowser.sidebarBox))
+
+	// 2. Variable draft is preserved across search & sort refreshes; switching row prompts discard.
+	alphaKey := varCardKey("global", "alpha")
+	view.varsBrowser.selectAndRevealGroup(alphaKey, "General", varFallbackUngroupedKey)
+	view.setVarExpanded(alphaKey, true)
+	view.refreshQueuesAndVars(sess.Config().Bot)
+
+	var draftEntry *widget.Entry
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if e, ok := o.(*widget.Entry); ok && e.MultiLine && draftEntry == nil {
+			draftEntry = e
+		}
+	})
+	require.NotNil(t, draftEntry)
+	draftEntry.SetText("unsaved draft text")
+	require.True(t, view.isVarDirty(alphaKey))
+
+	// Search & sort must NOT replace detailBox or wipe draftEntry.
+	view.varsBrowser.searchEntry.SetText("reserved")
+	view.varsBrowser.sortSelect.SetSelected("Name (Z–A)")
+	view.varsBrowser.clearSearch()
+
+	var afterEntry *widget.Entry
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if e, ok := o.(*widget.Entry); ok && e.MultiLine && afterEntry == nil {
+			afterEntry = e
+		}
+	})
+	require.Same(t, draftEntry, afterEntry)
+	require.Equal(t, "unsaved draft text", afterEntry.Text)
+
+	// Switching selection while dirty prompts confirm; confirming discards & switches.
+	var confirmPrompted bool
+	view.confirmActionFn = func(title, _, _ string, onConfirm func()) {
+		confirmPrompted = true
+		require.Equal(t, "Discard Unsaved Changes", title)
+		onConfirm()
+	}
+	resKey := varCardKey("global", "reserved_var")
+	view.varsBrowser.selectItem(resKey)
+	require.True(t, confirmPrompted)
+	require.Equal(t, resKey, view.varsBrowser.selectedID)
+	require.False(t, view.isVarDirty(alphaKey))
+
+	// 3. Adding/revealing a command clears search and scrolls sidebar down to the item.
+	view.commandsBrowser.searchEntry.SetText("zzz-filter")
+	view.commandsBrowser.selectAndReveal("cmd-t", "")
+	view.refreshCommandsAndTriggers(sess.Config().Bot)
+	require.Empty(t, view.commandsBrowser.searchEntry.Text)
+	require.Equal(t, "cmd-t", view.commandsBrowser.selectedID)
+	require.Greater(t, view.commandsBrowser.sidebarScroll.Offset.Y, float32(0))
+
+	// 4. clearActionSearchQuiet clears non-matching search and scrolls Actions sidebar on reveal.
+	view.actionsSearchEntry.SetText("zzz-no-match")
+	view.clearActionSearchQuiet()
+	require.Empty(t, view.actionsSearchEntry.Text)
+	view.expandedActionGroups[""] = true
+	view.selectedActionID = "act-o"
+	view.pendingScrollActionSidebar = true
+	view.refreshActions(sess.Config().Bot)
+	require.Greater(t, view.actionsSidebarScroll.Offset.Y, float32(0))
+
+	// 5. sectionedPanel.SyncVisibility preserves scroll offset on the active page and resets on page change.
+	page0 := container.NewVBox()
+	page1 := container.NewVBox()
+	for range 30 {
+		page0.Add(widget.NewLabel("row"))
+		page1.Add(widget.NewLabel("row"))
+	}
+	sp := newPagedSectionPanel([]panelSection{
+		{Label: "Page 0", Target: page0},
+		{Label: "Page 1", Target: page1},
+	})
+	sp.Scroll().Offset = fyne.NewPos(0, 120)
+	sp.SyncVisibility()
+	require.Equal(t, float32(120), sp.Scroll().Offset.Y)
+	sp.ScrollTo(1)
+	require.Equal(t, float32(0), sp.Scroll().Offset.Y)
 }

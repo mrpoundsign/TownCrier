@@ -804,6 +804,7 @@ func (v *BotTabView) navigateToLink(link botAssocLink) {
 		}
 		v.expandedActionGroups[strings.ToLower(strings.TrimSpace(found.Group))] = true
 		v.selectedActionID = found.ID
+		v.pendingScrollActionSidebar = true
 		v.refreshActions(v.currentConfig().Bot)
 		if v.actionsDetailScroll != nil {
 			v.actionsDetailScroll.ScrollToTop()

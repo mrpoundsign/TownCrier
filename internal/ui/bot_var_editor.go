@@ -23,13 +23,6 @@ const (
 	varFallbackUserKey      = "__user__"
 )
 
-func varDeclaredGroupKey(group string) string {
-	if g := strings.ToLower(strings.TrimSpace(group)); g != "" {
-		return g
-	}
-	return varFallbackUngroupedKey
-}
-
 func varCardKey(scope, name string) string {
 	s := "global"
 	if strings.EqualFold(strings.TrimSpace(scope), "session") {
@@ -144,6 +137,12 @@ func buildMaskedBotEntry(initialVal, placeholder string, onChange func()) (fyne.
 	toggleBtn.Importance = widget.LowImportance
 	row := container.NewBorder(nil, nil, nil, newPaddingBox(4, 0, 0, 0, toggleBtn), entry)
 	return row, entry, toggleBtn
+}
+
+func (v *BotTabView) isVarDirty(key string) bool {
+	v.varEditMu.Lock()
+	defer v.varEditMu.Unlock()
+	return v.dirtyVarKeys != nil && v.dirtyVarKeys[key]
 }
 
 func (v *BotTabView) hasDirtyVars() bool {
@@ -441,6 +440,9 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 		}
 		revealBtn := widget.NewButtonWithIcon("", revealIcon, func() {
 			v.setVarRevealed(cardKey, !revealed)
+			if v.varsBrowser != nil {
+				v.varsBrowser.invalidateDetail()
+			}
 			v.refreshQueuesAndVars(v.currentConfig().Bot)
 		})
 		revealBtn.Importance = widget.LowImportance
@@ -617,7 +619,7 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 		v.setVarRevealed(cardKey, false)
 		v.setVarExpanded(cardKey, false)
 		if v.varsBrowser != nil {
-			v.varsBrowser.selectAndReveal(newCardKey, varDeclaredGroupKey(newGroup))
+			v.varsBrowser.selectAndRevealGroup(newCardKey, newGroup, varFallbackUngroupedKey)
 		}
 
 		if st != nil {
@@ -629,7 +631,7 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 
 		var stats config.BotVarRefactorStats
 		needsRefactor := oldScope != newScope || oldName != newName || !strings.EqualFold(effKind, newKind)
-		_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+		if err := v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
 			updated := false
 			newDef := config.BotVariableDef{
 				Name:         newName,
@@ -656,7 +658,10 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 			if needsRefactor {
 				stats = config.RefactorBotVariableUsages(cfg, oldScope, oldName, newScope, newName, newKind)
 			}
-		})
+		}); err != nil {
+			v.reportStatus("Save variable failed: " + err.Error())
+			return
+		}
 
 		newTokenPrefix := "%global."
 		if newScope == "session" {
@@ -910,12 +915,12 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 			promoteSensitive := sensitiveChk.Checked
 			promoteDeclared := promoteSensitive || newGroup != ""
 			if promoteDeclared && v.varsBrowser != nil {
-				v.varsBrowser.selectAndReveal(varCardKey(newScope, newName), varDeclaredGroupKey(newGroup))
+				v.varsBrowser.selectAndRevealGroup(varCardKey(newScope, newName), newGroup, varFallbackUngroupedKey)
 			} else if v.varsBrowser != nil {
-				v.varsBrowser.selectAndReveal(runtimeVarCardKey(newScope == "session", newName), varFallbackRuntimeKey)
+				v.varsBrowser.selectAndRevealGroup(runtimeVarCardKey(newScope == "session", newName), "", varFallbackRuntimeKey)
 			}
 			if promoteDeclared || oldScope != newScope || key != newName || !strings.EqualFold(effKind, newKind) {
-				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
+				if err := v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
 					if promoteDeclared {
 						cfg.Variables = append(cfg.Variables, config.BotVariableDef{
 							Name:         newName,
@@ -929,7 +934,10 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 					if oldScope != newScope || key != newName || !strings.EqualFold(effKind, newKind) {
 						stats = config.RefactorBotVariableUsages(cfg, oldScope, key, newScope, newName, newKind)
 					}
-				})
+				}); err != nil {
+					v.reportStatus("Save variable failed: " + err.Error())
+					return
+				}
 			} else {
 				v.Refresh()
 			}

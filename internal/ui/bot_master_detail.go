@@ -39,6 +39,14 @@ type botBrowserSortOption struct {
 	Less  func(a, b int) int
 }
 
+func browserCustomGroupKey(group string) string {
+	return "g:" + strings.ToLower(strings.TrimSpace(group))
+}
+
+func browserFallbackGroupKey(fbKey string) string {
+	return "f:" + strings.ToLower(strings.TrimSpace(fbKey))
+}
+
 type botMasterDetailConfig struct {
 	CardTitle              string
 	CardSubtitle           string
@@ -56,28 +64,34 @@ type botMasterDetailConfig struct {
 	BottomSlot             fyne.CanvasObject
 	Window                 fyne.Window
 	OnRefresh              func()
+	ShouldPreserveDetail   func(selectedID string) bool
+	ConfirmChangeSelection func(currentID, nextID string, proceed func())
 }
 
 type botMasterDetailView struct {
 	cfg botMasterDetailConfig
 
-	summaryBox   *fyne.Container
-	searchEntry  *actionSearchEntry
-	sortSelect   *widget.Select
-	sidebarBox   *fyne.Container
+	summaryBox    *fyne.Container
+	searchEntry   *actionSearchEntry
+	clearBtn      *widget.Button
+	sortSelect    *widget.Select
+	sidebarBox    *fyne.Container
 	sidebarScroll *container.Scroll
-	detailBox    *fyne.Container
-	detailScroll *container.Scroll
-	body         *fyne.Container
-	card         *SectionCard
+	detailBox     *fyne.Container
+	detailScroll  *container.Scroll
+	body          *fyne.Container
+	card          *SectionCard
 
-	selectedID            string
-	firstVisibleID        string
-	expandedGroups        map[string]bool
-	searchCollapsedGroups map[string]bool
-	syncingSort           bool
-	sortLabelToKey        map[string]string
-	lastGroupKeys         []string
+	selectedID              string
+	renderedDetailID        string
+	firstVisibleID          string
+	expandedGroups          map[string]bool
+	searchCollapsedGroups   map[string]bool
+	syncingSort             bool
+	syncingSearch           bool
+	pendingScrollToSelected bool
+	sortLabelToKey          map[string]string
+	lastGroupKeys           []string
 }
 
 func newBotMasterDetailView(cfg botMasterDetailConfig) *botMasterDetailView {
@@ -102,10 +116,14 @@ func newBotMasterDetailView(cfg botMasterDetailConfig) *botMasterDetailView {
 	})
 	clearBtn.Importance = widget.LowImportance
 	clearBtn.Hide()
+	b.clearBtn = clearBtn
 	b.searchEntry.Icon = theme.SearchIcon()
 	b.searchEntry.ActionItem = clearBtn
 
 	b.searchEntry.OnChanged = func(text string) {
+		if b.syncingSearch {
+			return
+		}
 		if text == "" {
 			clearBtn.Hide()
 		} else {
@@ -121,13 +139,7 @@ func newBotMasterDetailView(cfg botMasterDetailConfig) *botMasterDetailView {
 	}
 	b.searchEntry.OnSubmitted = func(_ string) {
 		if strings.TrimSpace(b.searchEntry.Text) != "" && b.firstVisibleID != "" {
-			b.selectedID = b.firstVisibleID
-			if b.cfg.OnRefresh != nil {
-				b.cfg.OnRefresh()
-			}
-			if b.detailScroll != nil {
-				b.detailScroll.ScrollToTop()
-			}
+			b.selectItem(b.firstVisibleID)
 		}
 	}
 	b.searchEntry.onKeyEscape = func() {
@@ -254,16 +266,96 @@ func (b *botMasterDetailView) clearSearch() {
 	}
 }
 
+func (b *botMasterDetailView) clearSearchQuiet() {
+	b.syncingSearch = true
+	if b.searchEntry != nil && b.searchEntry.Text != "" {
+		b.searchEntry.SetText("")
+	}
+	if b.clearBtn != nil {
+		b.clearBtn.Hide()
+	}
+	clear(b.searchCollapsedGroups)
+	b.syncingSearch = false
+}
+
+func (b *botMasterDetailView) invalidateDetail() {
+	b.renderedDetailID = ""
+}
+
+func (b *botMasterDetailView) selectItem(nextID string) {
+	if nextID == b.selectedID {
+		return
+	}
+	apply := func() {
+		b.selectedID = nextID
+		b.renderedDetailID = ""
+		if b.cfg.OnRefresh != nil {
+			b.cfg.OnRefresh()
+		}
+		if b.detailScroll != nil {
+			b.detailScroll.ScrollToTop()
+		}
+	}
+	if b.selectedID != "" &&
+		b.cfg.ShouldPreserveDetail != nil &&
+		b.cfg.ShouldPreserveDetail(b.selectedID) &&
+		b.cfg.ConfirmChangeSelection != nil {
+		b.cfg.ConfirmChangeSelection(b.selectedID, nextID, apply)
+		return
+	}
+	apply()
+}
+
 func (b *botMasterDetailView) selectAndReveal(id, groupKey string) {
-	b.clearSearch()
+	b.selectAndRevealGroup(id, groupKey, "")
+}
+
+func (b *botMasterDetailView) selectAndRevealGroup(id, customGroup, fallbackKey string) {
+	b.clearSearchQuiet()
 	if b.expandedGroups == nil {
 		b.expandedGroups = make(map[string]bool)
 	}
-	b.expandedGroups[strings.ToLower(strings.TrimSpace(groupKey))] = true
+	if strings.TrimSpace(customGroup) != "" {
+		b.expandedGroups[browserCustomGroupKey(customGroup)] = true
+	} else {
+		b.expandedGroups[browserFallbackGroupKey(fallbackKey)] = true
+	}
 	b.selectedID = id
+	b.renderedDetailID = ""
+	b.pendingScrollToSelected = true
 	if b.detailScroll != nil {
 		b.detailScroll.ScrollToTop()
 	}
+}
+
+func scrollSidebarToRow(scroll *container.Scroll, rowTop, rowHeight, totalH float32) {
+	if scroll == nil {
+		return
+	}
+	pad := sharedCompactActionsTheme.Size(theme.SizeNamePadding)
+	targetY := max(float32(0), rowTop-pad)
+	viewH := scroll.Size().Height
+	if viewH > 0 {
+		curY := scroll.Offset.Y
+		rowBottom := rowTop + rowHeight
+		if rowTop >= curY && rowBottom <= curY+viewH {
+			return
+		}
+		if rowTop < curY {
+			targetY = max(float32(0), rowTop-pad)
+		} else {
+			targetY = rowBottom - viewH + pad
+		}
+		maxY := max(float32(0), totalH-viewH)
+		if targetY > maxY {
+			targetY = maxY
+		}
+		if targetY < 0 {
+			targetY = 0
+		}
+	}
+	scroll.Offset = fyne.NewPos(0, targetY)
+	scroll.Refresh()
 }
 
 func (b *botMasterDetailView) expandAll() {
@@ -359,7 +451,7 @@ func (b *botMasterDetailView) render(
 	byKey := make(map[string]*bucket)
 
 	for _, gName := range namedGroups {
-		k := strings.ToLower(gName)
+		k := browserCustomGroupKey(gName)
 		gb := &bucket{key: k, title: gName}
 		buckets = append(buckets, gb)
 		byKey[k] = gb
@@ -368,7 +460,7 @@ func (b *botMasterDetailView) render(
 	fbList := slices.Clone(fallbackOrder)
 	fallbackByKey := make(map[string]*bucket, len(fbList))
 	for _, fb := range fbList {
-		k := strings.ToLower(strings.TrimSpace(fb.Key))
+		k := browserFallbackGroupKey(fb.Key)
 		gb := &bucket{key: k, title: fb.Title}
 		fallbackByKey[k] = gb
 	}
@@ -402,11 +494,11 @@ func (b *botMasterDetailView) render(
 		var target *bucket
 		includeGroupInSearch := true
 		if g != "" {
-			targetKey = strings.ToLower(g)
-			targetTitle = namedSeen[targetKey]
+			targetKey = browserCustomGroupKey(g)
+			targetTitle = namedSeen[strings.ToLower(g)]
 			target = byKey[targetKey]
 		} else {
-			fbKey := strings.ToLower(strings.TrimSpace(it.FallbackKey))
+			fbKey := browserFallbackGroupKey(it.FallbackKey)
 			if fb, ok := fallbackByKey[fbKey]; ok {
 				targetKey = fb.key
 				targetTitle = fb.title
@@ -420,12 +512,12 @@ func (b *botMasterDetailView) render(
 				targetTitle = fbTitle
 				fb := &bucket{key: fbKey, title: fbTitle}
 				fallbackByKey[fbKey] = fb
-				fbList = append(fbList, botBrowserFallbackBucket{Key: fbKey, Title: fbTitle})
+				fbList = append(fbList, botBrowserFallbackBucket{Key: it.FallbackKey, Title: fbTitle})
 				target = fb
 			}
 		}
 		if !hasNamedGroups && b.cfg.CollapseSingleFallback && len(fbList) <= 1 && b.cfg.AllBucketTitle != "" {
-			targetKey = ""
+			targetKey = browserFallbackGroupKey("")
 			targetTitle = b.cfg.AllBucketTitle
 			includeGroupInSearch = false
 		}
@@ -449,7 +541,7 @@ func (b *botMasterDetailView) render(
 
 	// Append fallback buckets in declared order.
 	for _, fb := range fbList {
-		k := strings.ToLower(strings.TrimSpace(fb.Key))
+		k := browserFallbackGroupKey(fb.Key)
 		if gb, ok := fallbackByKey[k]; ok && len(gb.indices) > 0 {
 			buckets = append(buckets, gb)
 		}
@@ -457,7 +549,7 @@ func (b *botMasterDetailView) render(
 
 	// Single-bucket ungrouped collapse label.
 	if !hasNamedGroups && b.cfg.CollapseSingleFallback && len(buckets) == 1 && b.cfg.AllBucketTitle != "" {
-		buckets[0].key = ""
+		buckets[0].key = browserFallbackGroupKey("")
 		buckets[0].title = b.cfg.AllBucketTitle
 	}
 
@@ -509,6 +601,7 @@ func (b *botMasterDetailView) render(
 
 	if b.sidebarBox != nil {
 		if searching && matchedCount == 0 {
+			b.pendingScrollToSelected = false
 			noMatchLbl := widget.NewLabel(fmt.Sprintf("No %s match %q.", b.cfg.ItemNounPlural, strings.TrimSpace(searchQuery)))
 			noMatchLbl.Wrapping = fyne.TextWrapWord
 			clearSearchBtn := widget.NewButtonWithIcon("Clear Search", theme.CancelIcon(), func() {
@@ -527,6 +620,9 @@ func (b *botMasterDetailView) render(
 			b.sidebarBox.Refresh()
 		} else {
 			sidebarRows := make([]fyne.CanvasObject, 0, len(buckets)*2)
+			pad := sharedCompactActionsTheme.Size(theme.SizeNamePadding)
+			var yAccum, selRowTop, selRowH float32
+			foundSelRow := false
 			for _, gb := range buckets {
 				if len(gb.indices) == 0 {
 					continue
@@ -564,32 +660,54 @@ func (b *botMasterDetailView) render(
 					}
 				})
 				sidebarRows = append(sidebarRows, catRow)
+				if yAccum > 0 {
+					yAccum += pad
+				}
+				yAccum += catRow.MinSize().Height
 
 				if isExpanded {
 					for _, itemIdx := range gb.indices {
 						it := items[itemIdx]
 						itemID := it.ID
 						itemRow := newBotBrowserItemRow(it.Title, it.Badge, it.Enabled, itemID == b.selectedID, it.DotColor, func() {
-							b.selectedID = itemID
-							if b.cfg.OnRefresh != nil {
-								b.cfg.OnRefresh()
-							}
-							if b.detailScroll != nil {
-								b.detailScroll.ScrollToTop()
-							}
+							b.selectItem(itemID)
 						})
 						sidebarRows = append(sidebarRows, itemRow)
+						if yAccum > 0 {
+							yAccum += pad
+						}
+						rowH := itemRow.MinSize().Height
+						if itemID == b.selectedID {
+							selRowTop = yAccum
+							selRowH = rowH
+							foundSelRow = true
+						}
+						yAccum += rowH
 					}
 				}
 			}
 			b.sidebarBox.Objects = sidebarRows
 			b.sidebarBox.Refresh()
+			if b.pendingScrollToSelected {
+				b.pendingScrollToSelected = false
+				if foundSelRow {
+					scrollSidebarToRow(b.sidebarScroll, selRowTop, selRowH, yAccum)
+				}
+			}
 		}
 	}
 
 	if selectedIdx >= 0 && selectedIdx < len(items) && buildDetail != nil {
-		b.detailBox.Objects = []fyne.CanvasObject{buildDetail(selectedIdx)}
+		preserve := b.cfg.ShouldPreserveDetail != nil &&
+			b.cfg.ShouldPreserveDetail(b.selectedID) &&
+			b.renderedDetailID == b.selectedID &&
+			len(b.detailBox.Objects) > 0
+		if !preserve {
+			b.detailBox.Objects = []fyne.CanvasObject{buildDetail(selectedIdx)}
+			b.renderedDetailID = b.selectedID
+		}
 	} else {
+		b.renderedDetailID = ""
 		emptyLbl := widget.NewLabel(b.cfg.EmptySelectionText)
 		emptyLbl.Wrapping = fyne.TextWrapWord
 		b.detailBox.Objects = []fyne.CanvasObject{
