@@ -689,6 +689,21 @@ func (t *compactActionsTheme) Size(name fyne.ThemeSizeName) float32 {
 	}
 }
 
+// compactMutedTextTheme preserves compactActionsTheme's tighter scale while rendering
+// non-italic muted slate helper copy for compact Bot Automation workspaces.
+type compactMutedTextTheme struct {
+	compactActionsTheme
+}
+
+var _ fyne.Theme = (*compactMutedTextTheme)(nil)
+
+func (t *compactMutedTextTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNameForeground {
+		return color.NRGBA{R: 0xDD, G: 0xE7, B: 0xF2, A: 0xFF}
+	}
+	return t.compactActionsTheme.Color(name, variant)
+}
+
 // compactSubtleTextTheme preserves compactActionsTheme's tighter scale while tinting
 // secondary labels inside Bot pickers and help popups.
 type compactSubtleTextTheme struct {
@@ -737,6 +752,7 @@ var (
 	sharedSectionRailTheme       fyne.Theme = &sectionRailTheme{}
 	sharedPagedSectionRailTheme  fyne.Theme = &pagedSectionRailTheme{}
 	sharedCompactActionsTheme    fyne.Theme = &compactActionsTheme{}
+	sharedCompactMutedTextTheme  fyne.Theme = &compactMutedTextTheme{}
 	sharedCompactSubtleTextTheme fyne.Theme = &compactSubtleTextTheme{}
 	sharedCompactSkyButtonTheme  fyne.Theme = &compactSkyButtonTheme{}
 )

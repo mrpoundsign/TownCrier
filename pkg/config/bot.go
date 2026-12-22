@@ -53,6 +53,7 @@ type BotCSharpScriptDef struct {
 // BotVariableDef explicitly declares a Global, Session, or Per-Action bot variable with its type and default value.
 type BotVariableDef struct {
 	Name         string `json:"name"`
+	Group        string `json:"group,omitempty"`
 	Scope        string `json:"scope,omitempty"` // "global" (persists across restarts), "session" (resets on stream session start), "action" (per-run local)
 	Kind         string `json:"kind,omitempty"`  // "string", "int", "float", "bool"
 	DefaultValue string `json:"default_value,omitempty"`
@@ -82,6 +83,7 @@ type BotCommandDef struct {
 type BotTriggerDef struct {
 	ID              string  `json:"id"`
 	Name            string  `json:"name"`
+	Group           string  `json:"group,omitempty"`
 	Enabled         bool    `json:"enabled"`
 	Source          string  `json:"source"`               // "platform_event", "plugin_trigger", "obs_event", "hotkey"
 	EventKind       string  `json:"event_kind,omitempty"` // e.g. "follow", "sub", "cheer", "raid", "redemption", or plugin trigger_id
@@ -102,6 +104,7 @@ type BotTriggerDef struct {
 type BotTimerDef struct {
 	ID                  string `json:"id"`
 	Name                string `json:"name"`
+	Group               string `json:"group,omitempty"`
 	Enabled             bool   `json:"enabled"`
 	IntervalSeconds     int    `json:"interval_seconds"`
 	InitialDelaySeconds int    `json:"initial_delay_seconds,omitempty"`
@@ -116,6 +119,7 @@ type BotTimerDef struct {
 type BotVoiceCommandDef struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
+	Group          string `json:"group,omitempty"`
 	Enabled        bool   `json:"enabled"`
 	Phrase         string `json:"phrase"`
 	MatchMode      string `json:"match_mode,omitempty"` // "contains" (default), "phonetic", "exact", "regex"
@@ -412,9 +416,19 @@ func NormalizeBotAutomationConfig(b *BotAutomationConfig) {
 		b.Queues = append(b.Queues, BotQueueDef{ID: "concurrent", Name: "Concurrent (Instant)", Blocking: false, MaxPending: 128})
 	}
 	b.TimerMinGapSeconds = max(0, b.TimerMinGapSeconds)
+	for i := range b.Commands {
+		b.Commands[i].Group = strings.TrimSpace(b.Commands[i].Group)
+	}
+	for i := range b.Triggers {
+		b.Triggers[i].Group = strings.TrimSpace(b.Triggers[i].Group)
+	}
 	for i := range b.Timers {
 		b.Timers[i].InitialDelaySeconds = max(0, b.Timers[i].InitialDelaySeconds)
 		b.Timers[i].MinChatLines = max(0, b.Timers[i].MinChatLines)
+		b.Timers[i].Group = strings.TrimSpace(b.Timers[i].Group)
+	}
+	for i := range b.VoiceCommands {
+		b.VoiceCommands[i].Group = strings.TrimSpace(b.VoiceCommands[i].Group)
 	}
 	b.Variables = normalizeBotVariables(b.Variables, false)
 	for i := range b.Actions {
@@ -700,8 +714,13 @@ func normalizeBotVariables(vars []BotVariableDef, actionOnly bool) []BotVariable
 		if normKind == "list" {
 			defVal = FormatBotList(ParseBotList(v.DefaultValue))
 		}
+		group := ""
+		if !actionOnly {
+			group = strings.TrimSpace(v.Group)
+		}
 		norm := BotVariableDef{
 			Name:         name,
+			Group:        group,
 			Scope:        normalizeBotVarScope(v.Scope, actionOnly),
 			Kind:         normKind,
 			DefaultValue: defVal,

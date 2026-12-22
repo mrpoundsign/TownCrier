@@ -49,7 +49,13 @@ type BotTabView struct {
 
 	commandsBox           *fyne.Container
 	triggersBox           *fyne.Container
+	commandsBrowser       *botMasterDetailView
+	voiceBrowser          *botMasterDetailView
+	triggersBrowser       *botMasterDetailView
+	timersBrowser         *botMasterDetailView
+	varsBrowser           *botMasterDetailView
 	commandsPanel         *sectionedPanel
+	triggersTimersPanel   *sectionedPanel
 	subTabs               *container.AppTabs
 	commandsVoiceTabItem  *container.TabItem
 	actionsTabItem        *container.TabItem
@@ -62,17 +68,19 @@ type BotTabView struct {
 	actionsDetailScroll         *container.Scroll
 	actionsBody                 *fyne.Container
 	actionsCard                 *SectionCard
-	triggersTimersScroll *container.Scroll
-	timerMinGapEntry     *ScrollPassEntry
-	timersBox            *fyne.Container
-	voiceCmdsBox         *fyne.Container
-	queuesBox            *fyne.Container
-	varsBox              *fyne.Container
-	groupsBox            *fyne.Container
-	queuesVarsPanel      *sectionedPanel
-	queuesTabItem        *container.TabItem
-	queuesTabActive      atomic.Bool
-	varsRefreshPending   atomic.Bool
+	triggersTimersScroll  *container.Scroll
+	timerMinGapEntry      *ScrollPassEntry
+	timersBox             *fyne.Container
+	voiceCmdsBox          *fyne.Container
+	voicePausedSlot       *fyne.Container
+	queuesBox             *fyne.Container
+	varsBox               *fyne.Container
+	varDeclareGroupSelect *widget.SelectEntry
+	groupsBox             *fyne.Container
+	queuesVarsPanel       *sectionedPanel
+	queuesTabItem         *container.TabItem
+	queuesTabActive       atomic.Bool
+	varsRefreshPending    atomic.Bool
 
 	voiceWakeWordEntry     *ScrollPassEntry
 	voiceWakeInfoIcon      *hoverIconWidget
@@ -429,15 +437,6 @@ func sortedActionIndices(actions []config.BotActionDef) []int {
 			return "Untitled Action"
 		}
 		return n
-	})
-}
-
-func sortedVoiceCommandIndices(cmds []config.BotVoiceCommandDef) []int {
-	return sortedDisplayIndices(cmds, func(vc config.BotVoiceCommandDef) string {
-		if n := strings.TrimSpace(vc.Name); n != "" {
-			return n
-		}
-		return strings.TrimSpace(vc.Phrase)
 	})
 }
 
@@ -799,31 +798,67 @@ func (v *BotTabView) pluginTriggerName(triggerID string) string {
 // --- Sub-tab 1: Commands & Voice ---
 
 func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
-	v.commandsBox = container.NewVBox()
-	v.voiceCmdsBox = container.NewVBox()
-
 	addCmdBtn := widget.NewButtonWithIcon("Add Command", theme.ContentAddIcon(), func() {
 		v.openCommandDialog(-1)
 	})
 	addCmdBtn.Importance = widget.HighImportance
+
+	v.commandsBrowser = newBotMasterDetailView(botMasterDetailConfig{
+		CardTitle:              "Chat Commands",
+		CardSubtitle:           "Respond to !commands across connected platforms before TTS chat filters run",
+		ItemNoun:               "command",
+		ItemNounPlural:         "commands",
+		AllBucketTitle:         "All Commands",
+		SearchPlaceholder:      "Search commands...",
+		EmptyListText:          "No chat commands configured yet. Click 'Add Command' to create one.",
+		EmptySelectionText:     "Expand a category on the left and select a command to inspect or edit it.",
+		TipText:                "Tip: Pick a category and command on the left to inspect its trigger, cooldowns, and linked action.",
+		CollapseSingleFallback: true,
+		HeaderRightExtra:       []fyne.CanvasObject{addCmdBtn},
+		Window:                 v.window,
+		SortOptions: []botBrowserSortOption{
+			{Key: "name_asc", Label: "Name (A–Z)"},
+			{Key: "name_desc", Label: "Name (Z–A)"},
+			{Key: "trigger", Label: "Trigger (A–Z)"},
+			{Key: "enabled", Label: "Enabled First"},
+		},
+		OnRefresh: func() {
+			v.refreshCommandsAndTriggers(v.currentConfig().Bot)
+		},
+	})
+	v.commandsBox = v.commandsBrowser.detailBox
 
 	addVoiceBtn := widget.NewButtonWithIcon("Add Voice Command", theme.ContentAddIcon(), func() {
 		v.openVoiceCmdDialog(-1)
 	})
 	addVoiceBtn.Importance = widget.HighImportance
 
-	cmdsCard := NewSectionCard(
-		"Chat Commands",
-		"Respond to !commands across connected platforms before TTS chat filters run",
-		v.commandsBox,
-	)
-	cmdsCard.SetHeaderRight(addCmdBtn)
-	voiceCard := NewSectionCard(
-		"Whisper Voice Commands",
-		"Trigger actions when local Whisper STT hears a spoken phrase on your configured microphone",
-		v.voiceCmdsBox,
-	)
-	voiceCard.SetHeaderRight(addVoiceBtn)
+	v.voicePausedSlot = container.NewVBox()
+	v.voiceBrowser = newBotMasterDetailView(botMasterDetailConfig{
+		CardTitle:              "Whisper Voice Commands",
+		CardSubtitle:           "Trigger actions when local Whisper STT hears a spoken phrase on your configured microphone",
+		ItemNoun:               "voice command",
+		ItemNounPlural:         "voice commands",
+		AllBucketTitle:         "All Voice Commands",
+		SearchPlaceholder:      "Search voice commands...",
+		EmptyListText:          "No voice commands configured yet. Click 'Add Voice Command' to create one.",
+		EmptySelectionText:     "Expand a category on the left and select a voice command to inspect or edit it.",
+		TipText:                "Tip: Pick a category and voice command on the left to inspect its phrase, match mode, and linked action.",
+		CollapseSingleFallback: true,
+		TopSlot:                v.voicePausedSlot,
+		HeaderRightExtra:       []fyne.CanvasObject{addVoiceBtn},
+		Window:                 v.window,
+		SortOptions: []botBrowserSortOption{
+			{Key: "name_asc", Label: "Name (A–Z)"},
+			{Key: "name_desc", Label: "Name (Z–A)"},
+			{Key: "phrase", Label: "Phrase (A–Z)"},
+			{Key: "enabled", Label: "Enabled First"},
+		},
+		OnRefresh: func() {
+			v.refreshTimersAndVoice(v.currentConfig().Bot)
+		},
+	})
+	v.voiceCmdsBox = v.voiceBrowser.detailBox
 
 	cfg := v.currentConfig()
 	v.voiceWakeWordEntry = NewScrollPassEntry()
@@ -1027,12 +1062,13 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			NewSubgroupBox(v.voiceTranscriptScroll),
 			NewSubsectionHeader("Interactive Phrase Tester"),
 			testerRow,
-			container.NewThemeOverride(v.voiceTestResultLbl, sharedSubtleTextTheme),
+			container.NewThemeOverride(v.voiceTestResultLbl, sharedCompactSubtleTextTheme),
 		),
 	)
 
 	v.commandsPanel = newPagedSectionPanel([]panelSection{
-		{Label: "Active Commands", Target: container.NewVBox(cmdsCard, newPaddingBox(0, 6, 0, 0, voiceCard))},
+		{Label: "Chat Commands", Target: v.commandsBrowser.card, FillHeight: true},
+		{Label: "Whisper Voice", Target: v.voiceBrowser.card, FillHeight: true},
 		{Label: "Live Mic Monitor", Target: monitorCard},
 	})
 	return v.commandsPanel.Root()
@@ -1164,39 +1200,74 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 	linkIdx := buildBotLinkIndex(b, v)
 	cmdWidthFn := func() float32 {
 		if v.commandsBox != nil && v.commandsBox.Size().Width > 80 {
-			return v.commandsBox.Size().Width - 24
+			return v.commandsBox.Size().Width - 28
 		}
 		return 640
 	}
 	trigWidthFn := func() float32 {
 		if v.triggersBox != nil && v.triggersBox.Size().Width > 80 {
-			return v.triggersBox.Size().Width - 24
+			return v.triggersBox.Size().Width - 28
 		}
 		return 640
 	}
-	if v.commandsBox != nil {
-		rows := make([]fyne.CanvasObject, 0, max(1, len(b.Commands)))
-		if len(b.Commands) == 0 {
-			rows = append(rows, widget.NewLabel("No chat commands configured yet."))
-		}
-		const (
-			minCmdTriggerColW = float32(82)
-			maxCmdTriggerColW = float32(220)
-			cmdTriggerPadR    = float32(10)
-		)
-		triggerColW := minCmdTriggerColW
-		for _, cmd := range b.Commands {
-			w := fyne.MeasureText(cmd.Trigger, 14, fyne.TextStyle{Monospace: true}).Width + cmdTriggerPadR
-			if w > triggerColW {
-				triggerColW = w
+	if v.commandsBrowser != nil {
+		enabledCount := 0
+		items := make([]botBrowserItem, len(b.Commands))
+		for i, c := range b.Commands {
+			if c.Enabled {
+				enabledCount++
+			}
+			title := strings.TrimSpace(c.Name)
+			if title == "" {
+				title = strings.TrimSpace(c.Trigger)
+			}
+			if title == "" {
+				title = "Untitled Command"
+			}
+			actName := v.actionName(b, c.ActionID)
+			items[i] = botBrowserItem{
+				ID:      c.ID,
+				Title:   title,
+				Badge:   strings.TrimSpace(c.Trigger),
+				Enabled: c.Enabled,
+				Group:   strings.TrimSpace(c.Group),
+				SearchText: strings.Join([]string{
+					c.Name, c.Trigger, strings.Join(c.Aliases, " "), c.Group,
+					botOptionLabel(botCommandMatchModeOptions, c.MatchMode),
+					strings.Join(c.AllowedRoles, " "), strings.Join(c.AllowedGroups, " "),
+					strings.Join(c.Platforms, " "), actName, c.ID,
+				}, " "),
 			}
 		}
-		if triggerColW > maxCmdTriggerColW {
-			triggerColW = maxCmdTriggerColW
+		sortKey := v.commandsBrowser.activeSortKey()
+		v.commandsBrowser.cfg.SortOptions[0].Less = func(i, j int) int {
+			switch sortKey {
+			case "name_desc":
+				return compareNaturalFold(items[j].Title, items[i].Title)
+			case "trigger":
+				if c := compareNaturalFold(b.Commands[i].Trigger, b.Commands[j].Trigger); c != 0 {
+					return c
+				}
+			case "enabled":
+				if b.Commands[i].Enabled != b.Commands[j].Enabled {
+					if b.Commands[i].Enabled {
+						return -1
+					}
+					return 1
+				}
+			}
+			return compareNaturalFold(items[i].Title, items[j].Title)
 		}
-		for i, cmd := range b.Commands {
-			idx := i
-			c := cmd
+		// Keep all sort options pointing at the same comparator using activeSortKey.
+		for si := range v.commandsBrowser.cfg.SortOptions {
+			v.commandsBrowser.cfg.SortOptions[si].Less = v.commandsBrowser.cfg.SortOptions[0].Less
+		}
+		summaryPills := []fyne.CanvasObject{
+			NewBadgePill(fmt.Sprintf("%d Commands", len(b.Commands)), badgeSlate),
+			NewBadgePill(fmt.Sprintf("%d Enabled", enabledCount), badgeEmerald),
+		}
+		v.commandsBrowser.render(items, summaryPills, nil, func(idx int) fyne.CanvasObject {
+			c := b.Commands[idx]
 			mode := botOptionLabel(botCommandMatchModeOptions, c.MatchMode)
 			var details []string
 			if len(c.Aliases) > 0 {
@@ -1212,14 +1283,23 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			if len(cdParts) > 0 {
 				details = append(details, "Cooldown: "+strings.Join(cdParts, " / "))
 			}
+			if len(c.AllowedRoles) > 0 {
+				details = append(details, "Roles: "+strings.Join(c.AllowedRoles, ", "))
+			}
+			if len(c.AllowedGroups) > 0 {
+				details = append(details, "Groups: "+strings.Join(c.AllowedGroups, ", "))
+			}
+			if len(c.Platforms) > 0 {
+				details = append(details, "Platforms: "+strings.Join(c.Platforms, ", "))
+			}
 
 			enabledChk := widget.NewCheck("Enabled", func(checked bool) {
 				if v.initializing {
 					return
 				}
 				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.Commands) {
-						cfg.Commands[idx].Enabled = checked
+					if curIdx := findItemIndexByID(cfg.Commands, c.ID, idx, func(it config.BotCommandDef) string { return it.ID }); curIdx >= 0 {
+						cfg.Commands[curIdx].Enabled = checked
 					}
 				})
 			})
@@ -1250,10 +1330,13 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 
 			trigLbl := canvas.NewText(c.Trigger, colorSkySoft)
 			trigLbl.TextStyle = fyne.TextStyle{Monospace: true}
-			trigLbl.TextSize = 14
+			trigLbl.TextSize = 12
 			nameLbl := widget.NewLabelWithStyle(c.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-			trigSlot := container.New(&minWidthLayout{minWidth: triggerColW}, newPaddingBox(0, 0, cmdTriggerPadR, 0, trigLbl))
-			leftMeta := []fyne.CanvasObject{trigSlot, nameLbl, NewBadgePill(mode, badgeSlate)}
+			leftMeta := []fyne.CanvasObject{container.NewCenter(trigLbl), nameLbl}
+			if grp := strings.TrimSpace(c.Group); grp != "" {
+				leftMeta = append(leftMeta, NewBadgePill(grp, badgeAmber))
+			}
+			leftMeta = append(leftMeta, NewBadgePill(mode, badgeSlate))
 			if c.ConsumeTTS {
 				leftMeta = append(leftMeta, NewBadgePill("Suppresses TTS", badgeAmber))
 			}
@@ -1268,24 +1351,89 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			cardBody := []fyne.CanvasObject{top, newPaddingBox(2, 2, 0, 1, pillsRow)}
 			if len(details) > 0 {
 				subTxt := canvas.NewText(strings.Join(details, " • "), colorSlateMuted)
-				subTxt.TextSize = 12.5
+				subTxt.TextSize = 11
 				cardBody = append(cardBody, newPaddingBox(2, 1, 0, 1, subTxt))
 			}
-			rows = append(rows, NewCompactRowCard(container.NewVBox(cardBody...)))
-		}
-		v.commandsBox.Objects = rows
-		v.commandsBox.Refresh()
-		refreshPanelVScroll(v.commandsPanel.Scroll())
+			return NewCompactRowCard(container.NewVBox(cardBody...))
+		})
 	}
 
-	if v.triggersBox != nil {
-		rows := make([]fyne.CanvasObject, 0, max(1, len(b.Triggers)))
-		if len(b.Triggers) == 0 {
-			rows = append(rows, widget.NewLabel("No event triggers configured yet."))
+	if v.triggersBrowser != nil {
+		enabledCount := 0
+		items := make([]botBrowserItem, len(b.Triggers))
+		for i, t := range b.Triggers {
+			if t.Enabled {
+				enabledCount++
+			}
+			src := strings.TrimSpace(t.Source)
+			srcShort := "Platform"
+			switch {
+			case strings.EqualFold(src, "obs_event"):
+				srcShort = "OBS"
+			case strings.EqualFold(src, "plugin_trigger"):
+				srcShort = "Plugin"
+			}
+			title := strings.TrimSpace(t.Name)
+			if title == "" {
+				title = strings.TrimSpace(t.EventKind)
+			}
+			if title == "" {
+				title = "Untitled Trigger"
+			}
+			var evLbl string
+			switch {
+			case strings.EqualFold(src, "plugin_trigger"):
+				evLbl = v.pluginTriggerName(t.EventKind)
+			case strings.EqualFold(src, "obs_event"):
+				evLbl = botOptionLabel(botOBSEventPresetOptions, t.EventKind)
+			default:
+				evLbl = botOptionLabel(botPlatformEventOptions, t.EventKind)
+			}
+			items[i] = botBrowserItem{
+				ID:      t.ID,
+				Title:   title,
+				Badge:   srcShort,
+				Enabled: t.Enabled,
+				Group:   strings.TrimSpace(t.Group),
+				SearchText: strings.Join([]string{
+					t.Name, t.Group, srcShort, botOptionLabel(botTriggerSourceOptions, src),
+					t.Platform, botOptionLabel(botPlatformOptions, t.Platform),
+					t.EventKind, evLbl, t.RewardFilter, t.OBSInputFilter,
+					v.actionName(b, t.ActionID), t.ID,
+				}, " "),
+			}
 		}
-		for i, tr := range b.Triggers {
-			idx := i
-			t := tr
+		sortKey := v.triggersBrowser.activeSortKey()
+		trigCmp := func(i, j int) int {
+			switch sortKey {
+			case "name_desc":
+				return compareNaturalFold(items[j].Title, items[i].Title)
+			case "source":
+				if c := compareNaturalFold(items[i].Badge, items[j].Badge); c != 0 {
+					return c
+				}
+				if c := compareNaturalFold(b.Triggers[i].EventKind, b.Triggers[j].EventKind); c != 0 {
+					return c
+				}
+			case "enabled":
+				if b.Triggers[i].Enabled != b.Triggers[j].Enabled {
+					if b.Triggers[i].Enabled {
+						return -1
+					}
+					return 1
+				}
+			}
+			return compareNaturalFold(items[i].Title, items[j].Title)
+		}
+		for si := range v.triggersBrowser.cfg.SortOptions {
+			v.triggersBrowser.cfg.SortOptions[si].Less = trigCmp
+		}
+		summaryPills := []fyne.CanvasObject{
+			NewBadgePill(fmt.Sprintf("%d Triggers", len(b.Triggers)), badgeSlate),
+			NewBadgePill(fmt.Sprintf("%d Enabled", enabledCount), badgeEmerald),
+		}
+		v.triggersBrowser.render(items, summaryPills, nil, func(idx int) fyne.CanvasObject {
+			t := b.Triggers[idx]
 			src := strings.TrimSpace(t.Source)
 			var meta []string
 			var eventLabel string
@@ -1347,8 +1495,8 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 					return
 				}
 				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.Triggers) {
-						cfg.Triggers[idx].Enabled = checked
+					if curIdx := findItemIndexByID(cfg.Triggers, t.ID, idx, func(it config.BotTriggerDef) string { return it.ID }); curIdx >= 0 {
+						cfg.Triggers[curIdx].Enabled = checked
 					}
 				})
 			})
@@ -1388,7 +1536,11 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			})
 			delBtn.Importance = widget.MediumImportance
 			srcBadge := NewBadgePill(botOptionLabel(botTriggerSourceOptions, src), badgeSky)
-			left := []fyne.CanvasObject{widget.NewLabelWithStyle(t.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), srcBadge}
+			left := []fyne.CanvasObject{widget.NewLabelWithStyle(t.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})}
+			if grp := strings.TrimSpace(t.Group); grp != "" {
+				left = append(left, NewBadgePill(grp, badgeAmber))
+			}
+			left = append(left, srcBadge)
 			if t.ConsumeTTS {
 				left = append(left, NewBadgePill("Suppresses TTS", badgeAmber))
 			}
@@ -1402,11 +1554,8 @@ func (v *BotTabView) refreshCommandsAndTriggers(b config.BotAutomationConfig) {
 			pillsRow := buildAssocPillsFlow(v, "", &actLink, leadTap, siblings, botLinkMaxRowSiblingPills, trigWidthFn, "Shared Action Links")
 			sub := widget.NewLabel(subText)
 			sub.Wrapping = fyne.TextWrapWord
-			rows = append(rows, NewRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, pillsRow), container.NewThemeOverride(sub, sharedSubtleTextTheme))))
-		}
-		v.triggersBox.Objects = rows
-		v.triggersBox.Refresh()
-		refreshPanelVScroll(v.triggersTimersScroll)
+			return NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, pillsRow), container.NewThemeOverride(sub, sharedCompactSubtleTextTheme)))
+		})
 	}
 }
 
@@ -1425,6 +1574,8 @@ func (v *BotTabView) openCommandDialog(idx int) {
 
 	nameEntry := widget.NewEntry()
 	nameEntry.SetText(cur.Name)
+	existingCmdGroups := botGroupNames(cfg.Commands, func(c config.BotCommandDef) string { return c.Group })
+	groupWidget, groupEntry := newBotGroupSelectEntry(existingCmdGroups, cur.Group, "Optional group (e.g. Fun, Mod)")
 	trigEntry := widget.NewEntry()
 	trigEntry.SetPlaceHolder("!so")
 	trigEntry.SetText(cur.Trigger)
@@ -1477,6 +1628,7 @@ func (v *BotTabView) openCommandDialog(idx int) {
 	form := container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Name", nameEntry),
+			widget.NewFormItem("Group", groupWidget),
 			widget.NewFormItem("Trigger", trigEntry),
 			widget.NewFormItem("Match Mode", modeSelect),
 			widget.NewFormItem("Aliases", aliasesEntry),
@@ -1507,6 +1659,7 @@ func (v *BotTabView) openCommandDialog(idx int) {
 		if cur.Name == "" {
 			cur.Name = strings.TrimSpace(trigEntry.Text)
 		}
+		cur.Group = strings.TrimSpace(groupEntry.Text)
 		cur.Trigger = strings.TrimSpace(trigEntry.Text)
 		cur.MatchMode = botOptionKey(botCommandMatchModeOptions, modeSelect.Selected)
 		cur.Aliases = splitCommaTrim(aliasesEntry.Text)
@@ -1518,6 +1671,9 @@ func (v *BotTabView) openCommandDialog(idx int) {
 		cur.AllowedGroups = splitCommaTrim(groupsEntry.Text)
 		cur.Platforms = splitCommaTrim(platsEntry.Text)
 		cur.ActionID = labelToID[actSelect.Selected]
+		if v.commandsBrowser != nil {
+			v.commandsBrowser.selectAndReveal(cur.ID, cur.Group)
+		}
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			if editing && idx < len(b.Commands) {
 				b.Commands[idx] = cur
@@ -1579,7 +1735,8 @@ func (v *BotTabView) openTriggerDialog(idx int) {
 	}
 
 	actLabels, labelToID, idToLabel := v.actionDisplayMap(cfg)
-	ed := newBotTriggerEditor(v.window, v.session, cur, v.pluginTriggerOptions(), actLabels, labelToID, idToLabel, v.onStatus)
+	existingTrigGroups := botGroupNames(cfg.Triggers, func(t config.BotTriggerDef) string { return t.Group })
+	ed := newBotTriggerEditor(v.window, v.session, cur, v.pluginTriggerOptions(), actLabels, labelToID, idToLabel, existingTrigGroups, v.onStatus)
 
 	scroll := newPanelVScroll(ed.CanvasObject())
 	scroll.SetMinSize(fyne.NewSize(380, 280))
@@ -1597,6 +1754,9 @@ func (v *BotTabView) openTriggerDialog(idx int) {
 			return
 		}
 		ed.ApplyTo(&cur)
+		if v.triggersBrowser != nil {
+			v.triggersBrowser.selectAndReveal(cur.ID, cur.Group)
+		}
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			if editing && idx < len(b.Triggers) {
 				b.Triggers[idx] = cur
@@ -1904,7 +2064,7 @@ func (v *BotTabView) buildActionRowCard(b config.BotAutomationConfig, actIdx int
 		}
 		varLbl := widget.NewLabel("Action Vars: " + strings.Join(varBadges, ", "))
 		varLbl.Wrapping = fyne.TextWrapWord
-		detailItems = append(detailItems, container.NewThemeOverride(varLbl, sharedSubtleTextTheme))
+		detailItems = append(detailItems, container.NewThemeOverride(varLbl, sharedCompactSubtleTextTheme))
 	}
 	detailItems = append(detailItems, subRows...)
 	detailsBox := newPaddingBox(6, 4, 0, 2, NewSubgroupBox(container.NewVBox(detailItems...)))
@@ -2090,7 +2250,7 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 			})
 			clearSearchBtn.Importance = widget.LowImportance
 			v.actionsSidebarBox.Objects = []fyne.CanvasObject{
-				newPaddingBox(8, 8, 8, 4, container.NewThemeOverride(noMatchLbl, sharedMutedTextTheme)),
+				newPaddingBox(8, 8, 8, 4, container.NewThemeOverride(noMatchLbl, sharedCompactMutedTextTheme)),
 				newPaddingBox(8, 0, 8, 4, clearSearchBtn),
 			}
 			v.actionsSidebarBox.Refresh()
@@ -2159,7 +2319,7 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 		emptyLbl := widget.NewLabel("Expand a category on the left and select an action to inspect or edit its sub-action steps.")
 		emptyLbl.Wrapping = fyne.TextWrapWord
 		v.actionsBox.Objects = []fyne.CanvasObject{
-			newPaddingBox(12, 16, 12, 16, container.NewThemeOverride(emptyLbl, sharedMutedTextTheme)),
+			newPaddingBox(12, 16, 12, 16, container.NewThemeOverride(emptyLbl, sharedCompactMutedTextTheme)),
 		}
 	}
 	v.actionsBox.Refresh()
@@ -4348,25 +4508,40 @@ func (v *BotTabView) openSubActionDialogAt(actIdx int, path []subActionBranchRef
 // --- Sub-tab 3: Triggers & Timers ---
 
 func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
-	v.triggersBox = container.NewVBox()
-	v.timersBox = container.NewVBox()
-
 	addTrigBtn := widget.NewButtonWithIcon("Add Trigger", theme.ContentAddIcon(), func() {
 		v.openTriggerDialog(-1)
 	})
 	addTrigBtn.Importance = widget.HighImportance
 
+	v.triggersBrowser = newBotMasterDetailView(botMasterDetailConfig{
+		CardTitle:              "Event Triggers",
+		CardSubtitle:           "React to stream events (follow/sub/cheer/raid/redemption), plugin triggers, or OBS events",
+		ItemNoun:               "trigger",
+		ItemNounPlural:         "triggers",
+		AllBucketTitle:         "All Triggers",
+		SearchPlaceholder:      "Search triggers...",
+		EmptyListText:          "No event triggers configured yet. Click 'Add Trigger' to create one.",
+		EmptySelectionText:     "Expand a category on the left and select a trigger to inspect, test, or edit it.",
+		TipText:                "Tip: Pick a category and trigger on the left to inspect its filters, test-fire it, or jump to its action.",
+		CollapseSingleFallback: true,
+		HeaderRightExtra:       []fyne.CanvasObject{addTrigBtn},
+		Window:                 v.window,
+		SortOptions: []botBrowserSortOption{
+			{Key: "name_asc", Label: "Name (A–Z)"},
+			{Key: "name_desc", Label: "Name (Z–A)"},
+			{Key: "source", Label: "Source & Event"},
+			{Key: "enabled", Label: "Enabled First"},
+		},
+		OnRefresh: func() {
+			v.refreshCommandsAndTriggers(v.currentConfig().Bot)
+		},
+	})
+	v.triggersBox = v.triggersBrowser.detailBox
+
 	addTimerBtn := widget.NewButtonWithIcon("Add Timer", theme.ContentAddIcon(), func() {
 		v.openTimerDialog(-1)
 	})
 	addTimerBtn.Importance = widget.HighImportance
-
-	trigsCard := NewSectionCard(
-		"Event Triggers",
-		"React to stream events (follow/sub/cheer/raid/redemption), plugin triggers, or OBS events",
-		v.triggersBox,
-	)
-	trigsCard.SetHeaderRight(addTrigBtn)
 
 	v.timerMinGapEntry = NewScrollPassEntry()
 	v.timerMinGapEntry.SetPlaceHolder("0")
@@ -4395,19 +4570,43 @@ func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
 	gapSize := v.timerMinGapEntry.MinSize()
 	pacingBar := container.NewHBox(
 		widget.NewLabel("Min Gap Between Timers (sec):"),
-		container.NewGridWrap(fyne.NewSize(80, gapSize.Height), v.timerMinGapEntry),
-		container.NewThemeOverride(widget.NewLabel("Spaces eligible timers fairly (0 = off; never delays !commands)"), sharedSubtleTextTheme),
+		container.NewGridWrap(fyne.NewSize(72, gapSize.Height), v.timerMinGapEntry),
+		container.NewThemeOverride(widget.NewLabel("Spaces eligible timers fairly (0 = off; never delays !commands)"), sharedCompactSubtleTextTheme),
 	)
 
-	timersCard := NewSectionCard(
-		"Interval Timers",
-		"Fire actions on a fixed interval (optionally requiring live stream & minimum chat lines)",
-		container.NewVBox(pacingBar, widget.NewSeparator(), v.timersBox),
-	)
-	timersCard.SetHeaderRight(addTimerBtn)
+	v.timersBrowser = newBotMasterDetailView(botMasterDetailConfig{
+		CardTitle:              "Interval Timers",
+		CardSubtitle:           "Fire actions on a fixed interval (optionally requiring live stream & minimum chat lines)",
+		ItemNoun:               "timer",
+		ItemNounPlural:         "timers",
+		AllBucketTitle:         "All Timers",
+		SearchPlaceholder:      "Search timers...",
+		EmptyListText:          "No timers configured yet. Click 'Add Timer' to create one.",
+		EmptySelectionText:     "Expand a category on the left and select a timer to inspect or edit it.",
+		TipText:                "Tip: Pick a category and timer on the left to inspect its interval, chat-line gate, and linked action.",
+		CollapseSingleFallback: true,
+		TopSlot:                pacingBar,
+		HeaderRightExtra:       []fyne.CanvasObject{addTimerBtn},
+		Window:                 v.window,
+		SortOptions: []botBrowserSortOption{
+			{Key: "name_asc", Label: "Name (A–Z)"},
+			{Key: "name_desc", Label: "Name (Z–A)"},
+			{Key: "interval_asc", Label: "Interval (Short → Long)"},
+			{Key: "interval_desc", Label: "Interval (Long → Short)"},
+			{Key: "enabled", Label: "Enabled First"},
+		},
+		OnRefresh: func() {
+			v.refreshTimersAndVoice(v.currentConfig().Bot)
+		},
+	})
+	v.timersBox = v.timersBrowser.detailBox
 
-	v.triggersTimersScroll = newPanelVScroll(container.NewVBox(trigsCard, newPaddingBox(0, 8, 0, 0, timersCard)))
-	return v.triggersTimersScroll
+	v.triggersTimersPanel = newPagedSectionPanel([]panelSection{
+		{Label: "Event Triggers", Target: v.triggersBrowser.card, FillHeight: true},
+		{Label: "Interval Timers", Target: v.timersBrowser.card, FillHeight: true},
+	})
+	v.triggersTimersScroll = v.triggersTimersPanel.Scroll()
+	return v.triggersTimersPanel.Root()
 }
 
 func formatTimerDuration(sec int) string {
@@ -4471,14 +4670,61 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 			v.initializing = false
 		}
 	}
-	if v.timersBox != nil {
-		rows := make([]fyne.CanvasObject, 0, max(1, len(b.Timers)))
-		if len(b.Timers) == 0 {
-			rows = append(rows, widget.NewLabel("No timers configured yet."))
+	if v.timersBrowser != nil {
+		enabledCount := 0
+		items := make([]botBrowserItem, len(b.Timers))
+		for i, t := range b.Timers {
+			if t.Enabled {
+				enabledCount++
+			}
+			title := strings.TrimSpace(t.Name)
+			if title == "" {
+				title = "Timer"
+			}
+			items[i] = botBrowserItem{
+				ID:      t.ID,
+				Title:   title,
+				Badge:   formatTimerDuration(t.IntervalSeconds),
+				Enabled: t.Enabled,
+				Group:   strings.TrimSpace(t.Group),
+				SearchText: strings.Join([]string{
+					t.Name, t.Group, formatTimerDuration(t.IntervalSeconds),
+					v.actionName(b, t.ActionID), t.ID,
+				}, " "),
+			}
 		}
-		for i, tm := range b.Timers {
-			idx := i
-			t := tm
+		sortKey := v.timersBrowser.activeSortKey()
+		tmCmp := func(i, j int) int {
+			switch sortKey {
+			case "name_desc":
+				return compareNaturalFold(items[j].Title, items[i].Title)
+			case "interval_asc":
+				if c := cmp.Compare(b.Timers[i].IntervalSeconds, b.Timers[j].IntervalSeconds); c != 0 {
+					return c
+				}
+			case "interval_desc":
+				if c := cmp.Compare(b.Timers[j].IntervalSeconds, b.Timers[i].IntervalSeconds); c != 0 {
+					return c
+				}
+			case "enabled":
+				if b.Timers[i].Enabled != b.Timers[j].Enabled {
+					if b.Timers[i].Enabled {
+						return -1
+					}
+					return 1
+				}
+			}
+			return compareNaturalFold(items[i].Title, items[j].Title)
+		}
+		for si := range v.timersBrowser.cfg.SortOptions {
+			v.timersBrowser.cfg.SortOptions[si].Less = tmCmp
+		}
+		summaryPills := []fyne.CanvasObject{
+			NewBadgePill(fmt.Sprintf("%d Timers", len(b.Timers)), badgeSlate),
+			NewBadgePill(fmt.Sprintf("%d Enabled", enabledCount), badgeEmerald),
+		}
+		v.timersBrowser.render(items, summaryPills, nil, func(idx int) fyne.CanvasObject {
+			t := b.Timers[idx]
 			intervalLabel := "Every " + formatTimerDuration(t.IntervalSeconds)
 			var timerMeta []string
 			timerMeta = append(timerMeta, intervalLabel)
@@ -4504,8 +4750,8 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 					return
 				}
 				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if idx < len(cfg.Timers) {
-						cfg.Timers[idx].Enabled = checked
+					if curIdx := findItemIndexByID(cfg.Timers, t.ID, idx, func(it config.BotTimerDef) string { return it.ID }); curIdx >= 0 {
+						cfg.Timers[curIdx].Enabled = checked
 					}
 				})
 			})
@@ -4533,7 +4779,11 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				})
 			})
 			delBtn.Importance = widget.MediumImportance
-			tLeft := []fyne.CanvasObject{widget.NewLabelWithStyle(t.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), NewBadgePill(intervalLabel, badgeSky)}
+			tLeft := []fyne.CanvasObject{widget.NewLabelWithStyle(t.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})}
+			if grp := strings.TrimSpace(t.Group); grp != "" {
+				tLeft = append(tLeft, NewBadgePill(grp, badgeAmber))
+			}
+			tLeft = append(tLeft, NewBadgePill(intervalLabel, badgeSky))
 			if t.LiveOnly {
 				tLeft = append(tLeft, NewBadgePill("Live Only", badgeEmerald))
 			}
@@ -4547,14 +4797,11 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 			pillsRow := buildAssocPillsFlow(v, "", &actLink, leadTap, siblings, botLinkMaxRowSiblingPills, timerWidthFn, "Shared Action Links")
 			sub := widget.NewLabel(timerSub)
 			sub.Wrapping = fyne.TextWrapWord
-			rows = append(rows, NewRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, pillsRow), container.NewThemeOverride(sub, sharedSubtleTextTheme))))
-		}
-		v.timersBox.Objects = rows
-		v.timersBox.Refresh()
-		refreshPanelVScroll(v.triggersTimersScroll)
+			return NewCompactRowCard(container.NewVBox(top, newPaddingBox(2, 2, 0, 1, pillsRow), container.NewThemeOverride(sub, sharedCompactSubtleTextTheme)))
+		})
 	}
 
-	if v.voiceCmdsBox != nil {
+	if v.voiceBrowser != nil {
 		fullCfg := v.currentConfig()
 		vdOn := fullCfg.EffectiveVoiceDetectionEnabled()
 		wakeWord := strings.TrimSpace(fullCfg.VoiceDetection.WakeWord)
@@ -4588,45 +4835,98 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 				v.voiceMonitorStatusLbl.SetText("Voice Detection Off")
 			}
 		}
-		rows := make([]fyne.CanvasObject, 0, max(1, len(b.VoiceCommands)+1))
-		if !vdOn && len(b.VoiceCommands) > 0 {
-			enableVDBtn := widget.NewButton("Enable Voice Detection", func() {
-				if v.session != nil {
-					_ = v.session.UpdateConfig(func(c *config.Config) {
-						c.SetVoiceDetectionEnabled(true)
-					})
-				}
-				v.Refresh()
-				if v.onConfigChanged != nil {
-					v.onConfigChanged()
-				}
-				v.reportStatus("Voice Detection enabled for Bot Voice Commands.")
-			})
-			enableVDBtn.Importance = widget.HighImportance
-			banner := container.NewBorder(
-				nil,
-				nil,
-				nil,
-				enableVDBtn,
-				NewCalloutBanner("Voice Detection is disabled — voice commands are paused.", badgeAmber),
-			)
-			rows = append(rows, banner, widget.NewSeparator())
+		if v.voicePausedSlot != nil {
+			if !vdOn && len(b.VoiceCommands) > 0 {
+				enableVDBtn := widget.NewButton("Enable Voice Detection", func() {
+					if v.session != nil {
+						_ = v.session.UpdateConfig(func(c *config.Config) {
+							c.SetVoiceDetectionEnabled(true)
+						})
+					}
+					v.Refresh()
+					if v.onConfigChanged != nil {
+						v.onConfigChanged()
+					}
+					v.reportStatus("Voice Detection enabled for Bot Voice Commands.")
+				})
+				enableVDBtn.Importance = widget.HighImportance
+				banner := container.NewBorder(
+					nil, nil, nil,
+					enableVDBtn,
+					NewCalloutBanner("Voice Detection is disabled — voice commands are paused.", badgeAmber),
+				)
+				v.voicePausedSlot.Objects = []fyne.CanvasObject{banner}
+				v.voicePausedSlot.Show()
+			} else {
+				v.voicePausedSlot.Objects = nil
+				v.voicePausedSlot.Hide()
+			}
+			v.voicePausedSlot.Refresh()
 		}
-		if len(b.VoiceCommands) == 0 {
-			rows = append(rows, widget.NewLabel("No voice commands configured yet."))
+
+		enabledCount := 0
+		items := make([]botBrowserItem, len(b.VoiceCommands))
+		for i, vc := range b.VoiceCommands {
+			if vc.Enabled {
+				enabledCount++
+			}
+			title := strings.TrimSpace(vc.Name)
+			if title == "" {
+				title = strings.TrimSpace(vc.Phrase)
+			}
+			if title == "" {
+				title = "Untitled Voice Command"
+			}
+			modeLbl := botOptionLabel(botVoiceMatchModeOptions, vc.MatchMode)
+			items[i] = botBrowserItem{
+				ID:      vc.ID,
+				Title:   title,
+				Badge:   modeLbl,
+				Enabled: vc.Enabled,
+				Group:   strings.TrimSpace(vc.Group),
+				SearchText: strings.Join([]string{
+					vc.Name, vc.Phrase, vc.Group, modeLbl,
+					v.actionName(b, vc.ActionID), vc.ID,
+				}, " "),
+			}
 		}
-		for _, i := range sortedVoiceCommandIndices(b.VoiceCommands) {
-			idx := i
-			item := b.VoiceCommands[i]
+		sortKey := v.voiceBrowser.activeSortKey()
+		vcCmp := func(i, j int) int {
+			switch sortKey {
+			case "name_desc":
+				return compareNaturalFold(items[j].Title, items[i].Title)
+			case "phrase":
+				if c := compareNaturalFold(b.VoiceCommands[i].Phrase, b.VoiceCommands[j].Phrase); c != 0 {
+					return c
+				}
+			case "enabled":
+				if b.VoiceCommands[i].Enabled != b.VoiceCommands[j].Enabled {
+					if b.VoiceCommands[i].Enabled {
+						return -1
+					}
+					return 1
+				}
+			}
+			return compareNaturalFold(items[i].Title, items[j].Title)
+		}
+		for si := range v.voiceBrowser.cfg.SortOptions {
+			v.voiceBrowser.cfg.SortOptions[si].Less = vcCmp
+		}
+		summaryPills := []fyne.CanvasObject{
+			NewBadgePill(fmt.Sprintf("%d Voice Cmds", len(b.VoiceCommands)), badgeSlate),
+			NewBadgePill(fmt.Sprintf("%d Enabled", enabledCount), badgeEmerald),
+		}
+		v.voiceBrowser.render(items, summaryPills, nil, func(idx int) fyne.CanvasObject {
+			item := b.VoiceCommands[idx]
 			chk := widget.NewCheck("Enabled", func(checked bool) {
 				if v.initializing {
 					return
 				}
 				if v.session != nil {
 					_ = v.session.UpdateConfig(func(c *config.Config) {
-						if idx < len(c.Bot.VoiceCommands) {
-							c.Bot.VoiceCommands[idx].Enabled = checked
-							if checked && strings.TrimSpace(c.Bot.VoiceCommands[idx].Phrase) != "" {
+						if curIdx := findItemIndexByID(c.Bot.VoiceCommands, item.ID, idx, func(it config.BotVoiceCommandDef) string { return it.ID }); curIdx >= 0 {
+							c.Bot.VoiceCommands[curIdx].Enabled = checked
+							if checked && strings.TrimSpace(c.Bot.VoiceCommands[curIdx].Phrase) != "" {
 								c.SetVoiceDetectionEnabled(true)
 							}
 						}
@@ -4664,13 +4964,18 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 			delBtn.Importance = widget.MediumImportance
 
 			expanded := phrase.Expand(item.Phrase)
-			phraseLbl := newHoverText(fmt.Sprintf("%q", item.Phrase), colorSkySoft, 13, voicePhraseMatchTip(expanded), v.showTooltip)
+			phraseLbl := newHoverText(fmt.Sprintf("%q", item.Phrase), colorSkySoft, 11.5, voicePhraseMatchTip(expanded), v.showTooltip)
 			matchLbl := botOptionLabel(botVoiceMatchModeOptions, item.MatchMode)
 			topLeft := []fyne.CanvasObject{
 				widget.NewLabelWithStyle(item.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			}
+			if grp := strings.TrimSpace(item.Group); grp != "" {
+				topLeft = append(topLeft, NewBadgePill(grp, badgeAmber))
+			}
+			topLeft = append(topLeft,
 				container.NewCenter(phraseLbl),
 				NewBadgePill(matchLbl, badgeSlate),
-			}
+			)
 			if len(expanded) > 1 {
 				topLeft = append(topLeft, NewBadgePill(fmt.Sprintf("(%d phrases)", len(expanded)), badgeSlate))
 			}
@@ -4681,7 +4986,7 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 
 			metaText := fmt.Sprintf("Cooldown: %ds", item.CooldownSec)
 			subTxt := canvas.NewText(metaText, colorSlateMuted)
-			subTxt.TextSize = 13
+			subTxt.TextSize = 11
 			subItems := []fyne.CanvasObject{container.NewCenter(subTxt)}
 			if wakeWord != "" {
 				if item.IgnoreWakeWord {
@@ -4697,15 +5002,12 @@ func (v *BotTabView) refreshTimersAndVoice(b config.BotAutomationConfig) {
 			}
 			siblings := linkIdx.siblingLinksFor(item.ActionID, "voice", item.ID)
 			pillsRow := buildAssocPillsFlow(v, "", &actLink, leadTap, siblings, botLinkMaxRowSiblingPills, voiceWidthFn, "Shared Action Links")
-			rows = append(rows, NewCompactRowCard(container.NewVBox(
+			return NewCompactRowCard(container.NewVBox(
 				top,
 				newPaddingBox(2, 2, 0, 1, pillsRow),
 				newPaddingBox(2, 1, 0, 1, container.NewHBox(subItems...)),
-			)))
-		}
-		v.voiceCmdsBox.Objects = rows
-		v.voiceCmdsBox.Refresh()
-		refreshPanelVScroll(v.commandsPanel.Scroll())
+			))
+		})
 	}
 }
 
@@ -4724,6 +5026,8 @@ func (v *BotTabView) openTimerDialog(idx int) {
 
 	nameEntry := widget.NewEntry()
 	nameEntry.SetText(cur.Name)
+	existingTmGroups := botGroupNames(cfg.Timers, func(tm config.BotTimerDef) string { return tm.Group })
+	groupWidget, groupEntry := newBotGroupSelectEntry(existingTmGroups, cur.Group, "Optional group (e.g. Reminders, Socials)")
 	intEntry := widget.NewEntry()
 	intEntry.SetText(strconv.Itoa(cur.IntervalSeconds))
 	initDelayEntry := widget.NewEntry()
@@ -4764,6 +5068,7 @@ func (v *BotTabView) openTimerDialog(idx int) {
 	form := container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Name", nameEntry),
+			widget.NewFormItem("Group", groupWidget),
 			widget.NewFormItem("Interval (sec)", intEntry),
 			widget.NewFormItem("Initial Delay (sec)", initDelayEntry),
 			widget.NewFormItem("Min Chat Lines", linesEntry),
@@ -4784,6 +5089,7 @@ func (v *BotTabView) openTimerDialog(idx int) {
 		if cur.Name == "" {
 			cur.Name = "Timer"
 		}
+		cur.Group = strings.TrimSpace(groupEntry.Text)
 		cur.IntervalSeconds = max(1, sec)
 		cur.InitialDelaySeconds = max(0, initDelay)
 		cur.MinChatLines = max(0, lines)
@@ -4791,6 +5097,9 @@ func (v *BotTabView) openTimerDialog(idx int) {
 		cur.ResetOnManualRun = resetManualChk.Checked
 		cur.IgnoreMinGap = ignoreGapChk.Checked
 		cur.ActionID = labelToID[actSelect.Selected]
+		if v.timersBrowser != nil {
+			v.timersBrowser.selectAndReveal(cur.ID, cur.Group)
+		}
 		_ = v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			if editing && idx < len(b.Timers) {
 				b.Timers[idx] = cur
@@ -4816,6 +5125,8 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 
 	nameEntry := widget.NewEntry()
 	nameEntry.SetText(cur.Name)
+	existingVCGroups := botGroupNames(cfg.VoiceCommands, func(vc config.BotVoiceCommandDef) string { return vc.Group })
+	groupWidget, groupEntry := newBotGroupSelectEntry(existingVCGroups, cur.Group, "Optional group (e.g. Audio, Scenes)")
 	phraseEntry := widget.NewEntry()
 	phraseEntry.SetPlaceHolder("e.g. (activate, switch to) desktop")
 	phraseEntry.SetText(cur.Phrase)
@@ -4884,6 +5195,7 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 	form := container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Name", nameEntry),
+			widget.NewFormItem("Group", groupWidget),
 			widget.NewFormItem("Phrase", phraseEntry),
 			widget.NewFormItem("Match Mode", modeSelect),
 			widget.NewFormItem("Cooldown (s)", cdEntry),
@@ -4902,11 +5214,15 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 		if cur.Name == "" {
 			cur.Name = strings.TrimSpace(phraseEntry.Text)
 		}
+		cur.Group = strings.TrimSpace(groupEntry.Text)
 		cur.Phrase = strings.TrimSpace(phraseEntry.Text)
 		cur.MatchMode = botOptionKey(botVoiceMatchModeOptions, modeSelect.Selected)
 		cur.IgnoreWakeWord = ignoreWakeChk.Checked
 		cur.CooldownSec = max(0, cd)
 		cur.ActionID = labelToID[actSelect.Selected]
+		if v.voiceBrowser != nil {
+			v.voiceBrowser.selectAndReveal(cur.ID, cur.Group)
+		}
 		if v.session != nil {
 			_ = v.session.UpdateConfig(func(c *config.Config) {
 				if editing && idx < len(c.Bot.VoiceCommands) {
@@ -4931,7 +5247,6 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 
 func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 	v.queuesBox = container.NewVBox()
-	v.varsBox = container.NewVBox()
 	v.groupsBox = container.NewVBox()
 
 	addQBtn := widget.NewButtonWithIcon("Add Queue", theme.ContentAddIcon(), func() {
@@ -4964,6 +5279,10 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 
 	varScopeSelect := widget.NewSelect(botOptionLabels(botGlobalVarScopeOptions), nil)
 	varScopeSelect.SetSelected(botOptionLabel(botGlobalVarScopeOptions, "global_persistent"))
+	existingVarGroups := botGroupNames(v.currentConfig().Bot.Variables, func(d config.BotVariableDef) string { return d.Group })
+	varGroupSelect := widget.NewSelectEntry(existingVarGroups)
+	varGroupSelect.SetPlaceHolder("Optional group")
+	v.varDeclareGroupSelect = varGroupSelect
 	varKeyEntry := NewScrollPassEntry()
 	varKeyEntry.SetPlaceHolder("variable name (e.g. deathCount)")
 	varKindSelect := widget.NewSelect(botOptionLabels(botVarKindOptions), nil)
@@ -5011,14 +5330,19 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		if botOptionKey(botGlobalVarScopeOptions, varScopeSelect.Selected) == "session" {
 			scope = "session"
 		}
+		group := strings.TrimSpace(varGroupSelect.Text)
 		kindKey := botOptionKey(botVarKindOptions, varKindSelect.Selected)
 		defVal := varValEntry.Text
 		if kindKey == "list" {
 			defVal = config.FormatBotList(config.ParseBotList(defVal))
 		}
+		if v.varsBrowser != nil {
+			v.varsBrowser.selectAndReveal(varCardKey(scope, name), varDeclaredGroupKey(group))
+		}
 		err := v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			nv := config.BotVariableDef{
 				Name:         name,
+				Group:        group,
 				Scope:        scope,
 				Kind:         kindKey,
 				DefaultValue: defVal,
@@ -5044,6 +5368,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 			_ = st.SetGlobalVar(name, kindKey, defVal, scope == "session")
 		}
 		varKeyEntry.SetText("")
+		varGroupSelect.SetText("")
 		varValEntry.SetText("")
 		varSensitiveChk.SetChecked(false)
 		if declareDrawer != nil {
@@ -5079,8 +5404,9 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 				nil, nil, nil,
 				newPaddingBox(10, 0, 0, 0, newBotFieldColumn("", setVarBtn)),
 				container.NewGridWithColumns(
-					4,
+					5,
 					newBotFieldColumn("SCOPE", varScopeSelect),
+					newBotFieldColumn("GROUP", varGroupSelect),
 					newBotFieldColumn("VARIABLE NAME", varKeyEntry),
 					newBotFieldColumn("TYPE", varKindSelect),
 					newBotFieldColumn("DEFAULT VALUE", varValField),
@@ -5113,18 +5439,31 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		resetSessVarsBtn,
 	))
 
-	varsCard := NewSectionCard(
-		"Declared Variables (Global & Session)",
-		"Persistent global and per-stream session variables",
-		container.NewVBox(
-			varsHelpBanner,
-			declareDrawer,
-			NewSubsectionHeader("Active Variables"),
-			v.varsBox,
-			varsFooter,
-		),
-	)
-	varsCard.SetHeaderRight(declareToggleBtn)
+	varsCardTop := container.NewVBox(varsHelpBanner, declareDrawer)
+	v.varsBrowser = newBotMasterDetailView(botMasterDetailConfig{
+		CardTitle:              "Variables (Global, Session, Runtime & Per-User)",
+		CardSubtitle:           "Persistent global, per-stream session, undeclared runtime, and per-user variables",
+		ItemNoun:               "variable",
+		ItemNounPlural:         "variables",
+		SearchPlaceholder:      "Search variables...",
+		EmptyListText:          "No variables declared or stored yet. Click 'Declare Variable' to add one.",
+		EmptySelectionText:     "Expand a category on the left and select a variable to inspect or edit it.",
+		CollapseSingleFallback: false,
+		TopSlot:                varsCardTop,
+		BottomSlot:             varsFooter,
+		HeaderRightExtra:       []fyne.CanvasObject{declareToggleBtn},
+		Window:                 v.window,
+		SortOptions: []botBrowserSortOption{
+			{Key: "name_asc", Label: "Name (A–Z)"},
+			{Key: "name_desc", Label: "Name (Z–A)"},
+			{Key: "scope", Label: "Scope (Global → Session → User)"},
+			{Key: "kind", Label: "Type (A–Z)"},
+		},
+		OnRefresh: func() {
+			v.refreshQueuesAndVars(v.currentConfig().Bot)
+		},
+	})
+	v.varsBox = v.varsBrowser.detailBox
 
 	grpNameEntry := NewScrollPassEntry()
 	grpNameEntry.SetPlaceHolder("group (e.g. regulars)")
@@ -5157,7 +5496,8 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 	)
 
 	v.queuesVarsPanel = newPagedSectionPanel([]panelSection{
-		{Label: "Queues & Active Vars", Target: container.NewVBox(queuesCard, newPaddingBox(0, 6, 0, 0, varsCard))},
+		{Label: "Variables", Target: v.varsBrowser.card, FillHeight: true},
+		{Label: "Execution Queues", Target: queuesCard},
 		{Label: "Permission Groups", Target: groupsCard},
 	})
 	return v.queuesVarsPanel.Root()
@@ -5259,59 +5599,199 @@ func (v *BotTabView) refreshQueuesAndVarsLocked(b config.BotAutomationConfig) {
 	}
 
 	st := v.botStore()
-	if v.varsBox != nil {
-		var rows []fyne.CanvasObject
+	if v.varDeclareGroupSelect != nil {
+		v.varDeclareGroupSelect.SetOptions(botGroupNames(b.Variables, func(d config.BotVariableDef) string { return d.Group }))
+	}
+	if v.varsBrowser != nil {
+		type varEntryItem struct {
+			item      botBrowserItem
+			scopeRank int
+			kind      string
+			build     func() fyne.CanvasObject
+		}
+		var entries []varEntryItem
 		declaredGlobal := make(map[string]struct{})
 		declaredSession := make(map[string]struct{})
+		globalCount, sessionCount, runtimeCount, userCount := 0, 0, 0, 0
 
-		orderedVars := make([]config.BotVariableDef, 0, len(b.Variables))
 		for _, dv := range b.Variables {
-			if !strings.EqualFold(dv.Scope, "session") {
-				orderedVars = append(orderedVars, dv)
-			}
-		}
-		for _, dv := range b.Variables {
-			if strings.EqualFold(dv.Scope, "session") {
-				orderedVars = append(orderedVars, dv)
-			}
-		}
-
-		for _, dv := range orderedVars {
-			name := strings.TrimSpace(dv.Name)
+			dvCopy := dv
+			name := strings.TrimSpace(dvCopy.Name)
 			if name == "" {
 				continue
 			}
-			if strings.EqualFold(dv.Scope, "session") {
+			isSession := strings.EqualFold(dvCopy.Scope, "session")
+			scopeKey := "global"
+			scopeLbl := "Global"
+			tokenPrefix := "%global."
+			dotCol := colorSkyBlue
+			scopeRank := 0
+			if isSession {
+				scopeKey = "session"
+				scopeLbl = "Session"
+				tokenPrefix = "%session."
+				dotCol = colorWarningAmber
+				scopeRank = 1
 				declaredSession[strings.ToLower(name)] = struct{}{}
+				sessionCount++
 			} else {
 				declaredGlobal[strings.ToLower(name)] = struct{}{}
+				globalCount++
 			}
-			rows = append(rows, v.buildDeclaredVarCard(b, dv, st))
+			effKind, liveVal := effectiveDeclaredVarKind(dvCopy, st)
+			kindLbl := botOptionLabel(botVarKindOptions, effKind)
+			token := tokenPrefix + name + "%"
+			searchParts := []string{name, token, dvCopy.Group, scopeLbl, effKind, kindLbl}
+			// Never include sensitive variable values or defaults in search haystacks.
+			if !dvCopy.Sensitive {
+				searchParts = append(searchParts, liveVal, dvCopy.DefaultValue)
+			}
+			entries = append(entries, varEntryItem{
+				item: botBrowserItem{
+					ID:            varCardKey(scopeKey, name),
+					Title:         name,
+					Badge:         scopeLbl,
+					Enabled:       true,
+					DotColor:      dotCol,
+					Group:         strings.TrimSpace(dvCopy.Group),
+					FallbackKey:   varFallbackUngroupedKey,
+					FallbackTitle: "Ungrouped",
+					SearchText:    strings.Join(searchParts, " "),
+				},
+				scopeRank: scopeRank,
+				kind:      effKind,
+				build: func() fyne.CanvasObject {
+					return v.buildDeclaredVarCard(b, dvCopy, st)
+				},
+			})
 		}
 
 		if st != nil {
 			for _, ephem := range []bool{false, true} {
 				seenMap := declaredGlobal
+				scopeLbl := "Global"
+				tokenPrefix := "%global."
+				scopeRank := 2
 				if ephem {
 					seenMap = declaredSession
+					scopeLbl = "Session"
+					tokenPrefix = "%session."
+					scopeRank = 3
 				}
+				isSession := ephem
 				for _, ve := range st.ListGlobalVars(ephem) {
 					if _, declared := seenMap[strings.ToLower(ve.Key)]; declared {
 						continue
 					}
-					rows = append(rows, v.buildRuntimeVarCard(ve, ephem, st))
+					veCopy := ve
+					effKind := strings.ToLower(strings.TrimSpace(veCopy.Kind))
+					if effKind == "" {
+						effKind = "string"
+					}
+					if effKind == "string" && config.IsJSONStringArray(veCopy.Value) {
+						effKind = "list"
+					}
+					kindLbl := botOptionLabel(botVarKindOptions, effKind)
+					token := tokenPrefix + veCopy.Key + "%"
+					runtimeCount++
+					entries = append(entries, varEntryItem{
+						item: botBrowserItem{
+							ID:            runtimeVarCardKey(isSession, veCopy.Key),
+							Title:         veCopy.Key,
+							Badge:         scopeLbl,
+							Enabled:       true,
+							DotColor:      colorSlateMuted,
+							FallbackKey:   varFallbackRuntimeKey,
+							FallbackTitle: "Runtime (Undeclared)",
+							SearchText:    strings.Join([]string{veCopy.Key, token, scopeLbl, "runtime undeclared", effKind, kindLbl, veCopy.Value}, " "),
+						},
+						scopeRank: scopeRank,
+						kind:      effKind,
+						build: func() fyne.CanvasObject {
+							return v.buildRuntimeVarCard(veCopy, isSession, st)
+						},
+					})
 				}
 			}
 			for _, uv := range st.ListUserVars("", "") {
-				rows = append(rows, v.buildUserVarCard(uv, st))
+				uvCopy := uv
+				effKind := strings.ToLower(strings.TrimSpace(uvCopy.Kind))
+				if effKind == "" {
+					effKind = "string"
+				}
+				if effKind == "string" && config.IsJSONStringArray(uvCopy.Value) {
+					effKind = "list"
+				}
+				kindLbl := botOptionLabel(botVarKindOptions, effKind)
+				token := "%user." + uvCopy.Key + "%"
+				badge := uvCopy.Platform + "/" + uvCopy.UserID
+				userCount++
+				entries = append(entries, varEntryItem{
+					item: botBrowserItem{
+						ID:            userVarCardKey(uvCopy.Platform, uvCopy.UserID, uvCopy.Key),
+						Title:         uvCopy.Key,
+						Badge:         badge,
+						Enabled:       true,
+						DotColor:      colorSlateMuted,
+						FallbackKey:   varFallbackUserKey,
+						FallbackTitle: "Per-User",
+						SearchText:    strings.Join([]string{uvCopy.Key, token, uvCopy.Platform, uvCopy.UserID, "user per-user", effKind, kindLbl, uvCopy.Value}, " "),
+					},
+					scopeRank: 4,
+					kind:      effKind,
+					build: func() fyne.CanvasObject {
+						return v.buildUserVarCard(uvCopy, st)
+					},
+				})
 			}
 		}
 
-		if len(rows) == 0 {
-			rows = append(rows, widget.NewLabel("No variables declared or stored yet."))
+		items := make([]botBrowserItem, len(entries))
+		for i := range entries {
+			items[i] = entries[i].item
 		}
-		v.varsBox.Objects = rows
-		v.varsBox.Refresh()
+		sortKey := v.varsBrowser.activeSortKey()
+		varCmp := func(i, j int) int {
+			switch sortKey {
+			case "name_desc":
+				return compareNaturalFold(items[j].Title, items[i].Title)
+			case "scope":
+				if c := cmp.Compare(entries[i].scopeRank, entries[j].scopeRank); c != 0 {
+					return c
+				}
+			case "kind":
+				if c := compareNaturalFold(entries[i].kind, entries[j].kind); c != 0 {
+					return c
+				}
+			}
+			return compareNaturalFold(items[i].Title, items[j].Title)
+		}
+		for si := range v.varsBrowser.cfg.SortOptions {
+			v.varsBrowser.cfg.SortOptions[si].Less = varCmp
+		}
+		summaryPills := []fyne.CanvasObject{
+			NewBadgePill(fmt.Sprintf("%d Vars", len(entries)), badgeSlate),
+		}
+		if globalCount > 0 {
+			summaryPills = append(summaryPills, NewBadgePill(fmt.Sprintf("%d Global", globalCount), badgeSky))
+		}
+		if sessionCount > 0 {
+			summaryPills = append(summaryPills, NewBadgePill(fmt.Sprintf("%d Session", sessionCount), badgeAmber))
+		}
+		if runtimeCount > 0 {
+			summaryPills = append(summaryPills, NewBadgePill(fmt.Sprintf("%d Runtime", runtimeCount), badgeSlate))
+		}
+		if userCount > 0 {
+			summaryPills = append(summaryPills, NewBadgePill(fmt.Sprintf("%d Per-User", userCount), badgeSlate))
+		}
+		fallbacks := []botBrowserFallbackBucket{
+			{Key: varFallbackUngroupedKey, Title: "Ungrouped"},
+			{Key: varFallbackRuntimeKey, Title: "Runtime (Undeclared)"},
+			{Key: varFallbackUserKey, Title: "Per-User"},
+		}
+		v.varsBrowser.render(items, summaryPills, fallbacks, func(idx int) fyne.CanvasObject {
+			return entries[idx].build()
+		})
 	}
 
 	if v.groupsBox != nil {
@@ -5336,7 +5816,7 @@ func (v *BotTabView) refreshQueuesAndVarsLocked(b config.BotAutomationConfig) {
 				}
 			}
 			if len(rows) == 0 {
-				rows = append(rows, NewRowCard(container.NewThemeOverride(widget.NewLabel("No group members stored yet."), sharedMutedTextTheme)))
+				rows = append(rows, NewCompactRowCard(container.NewThemeOverride(widget.NewLabel("No group members stored yet."), sharedCompactMutedTextTheme)))
 			}
 			v.groupsBox.Objects = rows
 		}

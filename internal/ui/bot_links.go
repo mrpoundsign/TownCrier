@@ -88,6 +88,9 @@ func formatCommandLinkTooltip(c config.BotCommandDef, b config.BotAutomationConf
 	if name := strings.TrimSpace(c.Name); name != "" && !strings.EqualFold(name, trig) {
 		head += fmt.Sprintf(" (%s)", name)
 	}
+	if grp := strings.TrimSpace(c.Group); grp != "" {
+		head += fmt.Sprintf(" [%s]", grp)
+	}
 	parts := []string{head}
 	if !c.Enabled {
 		parts = append(parts, "Disabled")
@@ -123,7 +126,11 @@ func formatTriggerLinkTooltip(t config.BotTriggerDef, b config.BotAutomationConf
 	if name == "" {
 		name = strings.TrimSpace(t.EventKind)
 	}
-	parts := []string{fmt.Sprintf("Trigger %q", name)}
+	head := fmt.Sprintf("Trigger %q", name)
+	if grp := strings.TrimSpace(t.Group); grp != "" {
+		head += fmt.Sprintf(" [%s]", grp)
+	}
+	parts := []string{head}
 	if !t.Enabled {
 		parts = append(parts, "Disabled")
 	}
@@ -180,7 +187,11 @@ func formatTriggerLinkTooltip(t config.BotTriggerDef, b config.BotAutomationConf
 }
 
 func formatTimerLinkTooltip(tm config.BotTimerDef, b config.BotAutomationConfig, v *BotTabView) string {
-	parts := []string{fmt.Sprintf("Timer %q", strings.TrimSpace(tm.Name))}
+	head := fmt.Sprintf("Timer %q", strings.TrimSpace(tm.Name))
+	if grp := strings.TrimSpace(tm.Group); grp != "" {
+		head += fmt.Sprintf(" [%s]", grp)
+	}
+	parts := []string{head}
 	if !tm.Enabled {
 		parts = append(parts, "Disabled")
 	}
@@ -202,7 +213,11 @@ func formatTimerLinkTooltip(tm config.BotTimerDef, b config.BotAutomationConfig,
 }
 
 func formatVoiceLinkTooltip(vc config.BotVoiceCommandDef, b config.BotAutomationConfig, v *BotTabView) string {
-	parts := []string{fmt.Sprintf("Voice %q", strings.TrimSpace(vc.Name))}
+	head := fmt.Sprintf("Voice %q", strings.TrimSpace(vc.Name))
+	if grp := strings.TrimSpace(vc.Group); grp != "" {
+		head += fmt.Sprintf(" [%s]", grp)
+	}
+	parts := []string{head}
 	if !vc.Enabled {
 		parts = append(parts, "Disabled")
 	}
@@ -797,8 +812,15 @@ func (v *BotTabView) navigateToLink(link botAssocLink) {
 		if v.subTabs != nil && v.commandsVoiceTabItem != nil {
 			v.subTabs.Select(v.commandsVoiceTabItem)
 		}
+		if v.commandsPanel != nil {
+			v.commandsPanel.ScrollTo(0)
+		}
 		for i, c := range b.Commands {
 			if c.ID == link.ID {
+				if v.commandsBrowser != nil {
+					v.commandsBrowser.selectAndReveal(c.ID, c.Group)
+				}
+				v.refreshCommandsAndTriggers(v.currentConfig().Bot)
 				v.openCommandDialog(i)
 				return
 			}
@@ -807,8 +829,15 @@ func (v *BotTabView) navigateToLink(link botAssocLink) {
 		if v.subTabs != nil && v.commandsVoiceTabItem != nil {
 			v.subTabs.Select(v.commandsVoiceTabItem)
 		}
+		if v.commandsPanel != nil {
+			v.commandsPanel.ScrollTo(1)
+		}
 		for i, vc := range b.VoiceCommands {
 			if vc.ID == link.ID {
+				if v.voiceBrowser != nil {
+					v.voiceBrowser.selectAndReveal(vc.ID, vc.Group)
+				}
+				v.refreshTimersAndVoice(v.currentConfig().Bot)
 				v.openVoiceCmdDialog(i)
 				return
 			}
@@ -817,8 +846,15 @@ func (v *BotTabView) navigateToLink(link botAssocLink) {
 		if v.subTabs != nil && v.triggersTimersTabItem != nil {
 			v.subTabs.Select(v.triggersTimersTabItem)
 		}
+		if v.triggersTimersPanel != nil {
+			v.triggersTimersPanel.ScrollTo(0)
+		}
 		for i, t := range b.Triggers {
 			if t.ID == link.ID {
+				if v.triggersBrowser != nil {
+					v.triggersBrowser.selectAndReveal(t.ID, t.Group)
+				}
+				v.refreshCommandsAndTriggers(v.currentConfig().Bot)
 				v.openTriggerDialog(i)
 				return
 			}
@@ -827,8 +863,15 @@ func (v *BotTabView) navigateToLink(link botAssocLink) {
 		if v.subTabs != nil && v.triggersTimersTabItem != nil {
 			v.subTabs.Select(v.triggersTimersTabItem)
 		}
+		if v.triggersTimersPanel != nil {
+			v.triggersTimersPanel.ScrollTo(1)
+		}
 		for i, tm := range b.Timers {
 			if tm.ID == link.ID {
+				if v.timersBrowser != nil {
+					v.timersBrowser.selectAndReveal(tm.ID, tm.Group)
+				}
+				v.refreshTimersAndVoice(v.currentConfig().Bot)
 				v.openTimerDialog(i)
 				return
 			}

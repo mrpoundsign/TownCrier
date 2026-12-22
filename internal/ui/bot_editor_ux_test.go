@@ -501,6 +501,8 @@ func TestBotTabDeleteConfirmations(t *testing.T) {
 	require.Len(t, sess.Config().Bot.Actions, 1)
 
 	// 3. Chat Command delete confirmation.
+	view.commandsBrowser.selectAndReveal(sess.Config().Bot.Commands[0].ID, sess.Config().Bot.Commands[0].Group)
+	view.refreshCommandsAndTriggers(sess.Config().Bot)
 	cmdBtns := findThemeDeleteButtons(view.commandsBox)
 	require.Len(t, cmdBtns, 1)
 	test.Tap(cmdBtns[0])
@@ -512,6 +514,8 @@ func TestBotTabDeleteConfirmations(t *testing.T) {
 	require.Empty(t, sess.Config().Bot.Commands)
 
 	// 4. Event Trigger delete confirmation.
+	view.triggersBrowser.selectAndReveal(sess.Config().Bot.Triggers[0].ID, sess.Config().Bot.Triggers[0].Group)
+	view.refreshCommandsAndTriggers(sess.Config().Bot)
 	trigBtns := findThemeDeleteButtons(view.triggersBox)
 	require.Len(t, trigBtns, 1)
 	test.Tap(trigBtns[0])
@@ -523,6 +527,8 @@ func TestBotTabDeleteConfirmations(t *testing.T) {
 	require.Empty(t, sess.Config().Bot.Triggers)
 
 	// 5. Timer delete confirmation.
+	view.timersBrowser.selectAndReveal(sess.Config().Bot.Timers[0].ID, sess.Config().Bot.Timers[0].Group)
+	view.refreshTimersAndVoice(sess.Config().Bot)
 	timerBtns := findThemeDeleteButtons(view.timersBox)
 	require.Len(t, timerBtns, 1)
 	test.Tap(timerBtns[0])
@@ -534,6 +540,8 @@ func TestBotTabDeleteConfirmations(t *testing.T) {
 	require.Empty(t, sess.Config().Bot.Timers)
 
 	// 6. Voice Command delete confirmation.
+	view.voiceBrowser.selectAndReveal(sess.Config().Bot.VoiceCommands[0].ID, sess.Config().Bot.VoiceCommands[0].Group)
+	view.refreshTimersAndVoice(sess.Config().Bot)
 	vcBtns := findThemeDeleteButtons(view.voiceCmdsBox)
 	require.Len(t, vcBtns, 1)
 	test.Tap(vcBtns[0])

@@ -172,11 +172,19 @@ func TestBotTabVoiceRowShowsExpansionBadgeAndHoverTip(t *testing.T) {
 			}
 		}
 	}
+	view.voiceBrowser.selectAndReveal("vc-1", "")
+	view.refreshTimersAndVoice(cfg.Bot)
 	walk(view.voiceCmdsBox)
 
 	require.Contains(t, badgeTexts, "(2 phrases)")
 	require.NotContains(t, badgeTexts, "(1 phrases)")
 	require.Contains(t, hoverTips, `Matches 2 phrases: "activate desktop", "switch to desktop"`)
+
+	badgeTexts = nil
+	hoverTips = nil
+	view.voiceBrowser.selectAndReveal("vc-2", "")
+	view.refreshTimersAndVoice(cfg.Bot)
+	walk(view.voiceCmdsBox)
 	require.Contains(t, hoverTips, `Matches 1 phrase: "say hello"`)
 }
 
@@ -247,6 +255,8 @@ func TestBotTabViewVoiceCommandAutoEnablesAndRespectsMasterToggle(t *testing.T) 
 			}
 		}
 	}
+	view.voiceBrowser.selectAndReveal("vc-1", "")
+	view.refreshTimersAndVoice(sess.Config().Bot)
 	findVCCheck(view.voiceCmdsBox)
 	require.NotNil(t, vcCheck, "expected voice command Enabled checkbox")
 	vcCheck.SetChecked(true)
@@ -262,7 +272,8 @@ func TestBotTabViewVoiceCommandAutoEnablesAndRespectsMasterToggle(t *testing.T) 
 	view.Refresh()
 	require.False(t, sess.Config().EffectiveVoiceCommandsEnabled())
 	require.True(t, sess.Config().Bot.VoiceCommands[0].Enabled)
-	require.GreaterOrEqual(t, len(view.voiceCmdsBox.Objects), 3, "expected paused banner + separator + voice command row")
+	require.True(t, view.voicePausedSlot.Visible(), "expected paused banner to be visible when Voice Detection is disabled")
+	require.NotEmpty(t, view.voicePausedSlot.Objects)
 }
 
 func TestBotTabViewFriendlyLabelsAndNoRawIDs(t *testing.T) {
@@ -427,6 +438,7 @@ func TestBotTriggerEditorOBSMutePresetAndFilters(t *testing.T) {
 		[]string{"Pause CC"},
 		map[string]string{"Pause CC": "act-cc"},
 		map[string]string{"act-cc": "Pause CC"},
+		nil,
 		nil,
 	)
 	defer ed.Close()
@@ -878,7 +890,7 @@ func TestBotTriggerEditorPlatformFilteringAndPersistence(t *testing.T) {
 		ID:      "tr-1",
 		Enabled: true,
 		Source:  "platform_event",
-	}, pluginTriggerChoices{}, actLabels, actToID, idToAct, nil)
+	}, pluginTriggerChoices{}, actLabels, actToID, idToAct, nil, nil)
 	defer ed.Close()
 
 	uiRenderMu.Lock()
@@ -945,6 +957,8 @@ func TestBotTriggerEditorPlatformFilteringAndPersistence(t *testing.T) {
 			}
 		}
 	}
+	view.triggersBrowser.selectAndReveal(sess.Config().Bot.Triggers[0].ID, sess.Config().Bot.Triggers[0].Group)
+	view.refreshCommandsAndTriggers(sess.Config().Bot)
 	walk(view.triggersBox)
 	require.NotNil(t, testBtn, "expected Test button on trigger row")
 	test.Tap(testBtn)
@@ -1122,30 +1136,13 @@ func TestBotActionsAlphaSortedAndShowHideSubActions(t *testing.T) {
 	require.Len(t, view.actionsSidebarBox.Objects, 4)
 	require.True(t, view.actionsSidebarBox.Objects[0].(*actionSidebarRow).expanded)
 
-	// 5. Verify Whisper Voice Commands are alphabetically sorted
-	require.Len(t, view.voiceCmdsBox.Objects, 3)
-	voiceRowText := func(rowObj fyne.CanvasObject) string {
-		var first string
-		var walkLbl func(o fyne.CanvasObject)
-		walkLbl = func(o fyne.CanvasObject) {
-			if first != "" || o == nil {
-				return
-			}
-			switch x := o.(type) {
-			case *widget.Label:
-				first = x.Text
-			case *fyne.Container:
-				for _, ch := range x.Objects {
-					walkLbl(ch)
-				}
-			}
-		}
-		walkLbl(rowObj)
-		return first
-	}
-	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[0]), "alpha Voice"))
-	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[1]), "Beta Voice"))
-	require.True(t, strings.HasPrefix(voiceRowText(view.voiceCmdsBox.Objects[2]), "Zebra Voice"))
+	// 5. Verify Whisper Voice Commands are alphabetically sorted in the sidebar
+	view.voiceBrowser.expandAll()
+	view.refreshTimersAndVoice(sess.Config().Bot)
+	require.Len(t, view.voiceBrowser.sidebarBox.Objects, 4) // 1 category header + 3 voice commands
+	require.Equal(t, "alpha Voice", view.voiceBrowser.sidebarBox.Objects[1].(*actionSidebarRow).title)
+	require.Equal(t, "Beta Voice", view.voiceBrowser.sidebarBox.Objects[2].(*actionSidebarRow).title)
+	require.Equal(t, "Zebra Voice", view.voiceBrowser.sidebarBox.Objects[3].(*actionSidebarRow).title)
 }
 
 func captureBotTabShotPNG(t *testing.T, w fyne.Window, filename string) {
@@ -1662,6 +1659,8 @@ func TestBotTabQueuesAndVarsLiveRefreshOnListMutation(t *testing.T) {
 		return strings.Join(parts, " | ")
 	}
 
+	view.varsBrowser.selectAndReveal(varCardKey("session", "shouted_out"), varFallbackUngroupedKey)
+	view.refreshQueuesAndVars(sess.Config().Bot)
 	require.Contains(t, varsText(), "Current: 0 items")
 
 	// Run action in background; Queues & Variables must update automatically without manual v.Refresh() or tab switch.
@@ -2197,10 +2196,12 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	}
 
 	// 1. Real Fyne Confirm overlay is shown (and does NOT reset on click alone).
+	view.varsBrowser.selectAndReveal(varCardKey("global", "vip_streamers"), varFallbackUngroupedKey)
+	view.refreshQueuesAndVars(sess.Config().Bot)
 	declaredResets := findButtons(view.varsBox, func(b *widget.Button) bool {
 		return b.Text == "Reset" && !b.Disabled()
 	})
-	require.Len(t, declaredResets, 2)
+	require.Len(t, declaredResets, 1)
 	test.Tap(declaredResets[0]) // Global vip_streamers Reset
 	overlays := win.Canvas().Overlays().List()
 	require.NotEmpty(t, overlays, "expected confirmation dialog overlay before resetting variable")
@@ -2232,7 +2233,7 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	declaredResets = findButtons(view.varsBox, func(b *widget.Button) bool {
 		return b.Text == "Reset" && !b.Disabled()
 	})
-	require.Len(t, declaredResets, 2)
+	require.Len(t, declaredResets, 1)
 	test.Tap(declaredResets[0])
 	p := popLastPrompt()
 	require.Equal(t, "Reset Global Variable", p.title)
@@ -2270,10 +2271,12 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	require.Equal(t, `["Alice"]`, gv.Value)
 
 	// 4. Declared variable Delete: Cancel keeps declaration & store value, Confirm deletes both.
+	view.varsBrowser.selectAndReveal(varCardKey("global", "vip_streamers"), varFallbackUngroupedKey)
+	view.refreshQueuesAndVars(sess.Config().Bot)
 	allDeletes := findButtons(view.varsBox, func(b *widget.Button) bool {
 		return b.Text == "" && b.Icon == resIconTrashMuted
 	})
-	require.Len(t, allDeletes, 4) // vip_streamers, stream_note, temp_runtime, twitch/u-123 points
+	require.Len(t, allDeletes, 1)
 	test.Tap(allDeletes[0])
 	p = popLastPrompt()
 	require.Equal(t, "Delete Global Variable", p.title)
@@ -2287,13 +2290,14 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	require.False(t, ok)
 
 	// 5. Runtime and User variable Delete: Cancel keeps entries, Confirm removes them.
-	// Remaining delete buttons: [0]=stream_note (declared), [1]=temp_runtime (runtime), [2]=points (user).
+	view.varsBrowser.selectAndReveal(runtimeVarCardKey(false, "temp_runtime"), varFallbackRuntimeKey)
+	view.refreshQueuesAndVars(sess.Config().Bot)
 	allDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
 		return b.Text == "" && b.Icon == resIconTrashMuted
 	})
-	require.Len(t, allDeletes, 3)
+	require.Len(t, allDeletes, 1)
 
-	test.Tap(allDeletes[1])
+	test.Tap(allDeletes[0])
 	p = popLastPrompt()
 	require.Equal(t, "Delete Runtime Variable", p.title)
 	require.Contains(t, p.message, "temp_runtime")
@@ -2303,12 +2307,13 @@ func TestBotTabView_VariableResetAndDeleteRequireConfirmation(t *testing.T) {
 	_, ok = st.GetGlobalVar("temp_runtime", false)
 	require.False(t, ok)
 
-	// Remaining delete buttons: [0]=stream_note (declared), [1]=points (user).
+	view.varsBrowser.selectAndReveal(userVarCardKey("twitch", "u-123", "points"), varFallbackUserKey)
+	view.refreshQueuesAndVars(sess.Config().Bot)
 	allDeletes = findButtons(view.varsBox, func(b *widget.Button) bool {
 		return b.Text == "" && b.Icon == resIconTrashMuted
 	})
-	require.Len(t, allDeletes, 2)
-	test.Tap(allDeletes[1])
+	require.Len(t, allDeletes, 1)
+	test.Tap(allDeletes[0])
 	p = popLastPrompt()
 	require.Equal(t, "Delete User Variable", p.title)
 	require.Contains(t, p.message, "points")
@@ -2368,55 +2373,56 @@ func TestBotTabLongCommandTriggerDoesNotOverlapName(t *testing.T) {
 		win.Canvas().Refresh(tabs)
 	})
 
-	require.Len(t, view.commandsBox.Objects, 3)
-
-	findTriggerAndName := func(rowObj fyne.CanvasObject) (trigSlot *fyne.Container, trigLbl *canvas.Text, nameLbl *widget.Label) {
-		var walk func(o fyne.CanvasObject) bool
-		walk = func(o fyne.CanvasObject) bool {
-			c, ok := o.(*fyne.Container)
-			if !ok {
-				return false
-			}
-			if len(c.Objects) >= 2 {
-				if slot, okSlot := c.Objects[0].(*fyne.Container); okSlot {
-					if lbl, okLbl := c.Objects[1].(*widget.Label); okLbl {
-						var findText func(x fyne.CanvasObject) *canvas.Text
-						findText = func(x fyne.CanvasObject) *canvas.Text {
-							switch v := x.(type) {
-							case *canvas.Text:
-								return v
-							case *fyne.Container:
-								for _, ch := range v.Objects {
-									if t := findText(ch); t != nil {
-										return t
+	view.commandsBrowser.expandAll()
+	view.refreshCommandsAndTriggers(sess.Config().Bot)
+	require.Len(t, view.commandsBrowser.sidebarBox.Objects, 4) // 1 category header + 3 commands
+	for _, cmdID := range []string{"cmd-enhance", "cmd-addstreamer", "cmd-long"} {
+		view.commandsBrowser.selectAndReveal(cmdID, "")
+		view.refreshCommandsAndTriggers(sess.Config().Bot)
+		fyne.DoAndWait(func() {
+			win.Canvas().Refresh(tabs)
+		})
+		require.Len(t, view.commandsBox.Objects, 1)
+		findTriggerAndName := func(rowObj fyne.CanvasObject) (trigLbl *canvas.Text, nameLbl *widget.Label) {
+			var walk func(o fyne.CanvasObject) bool
+			walk = func(o fyne.CanvasObject) bool {
+				c, ok := o.(*fyne.Container)
+				if !ok {
+					return false
+				}
+				if len(c.Objects) >= 2 {
+					if slot, okSlot := c.Objects[0].(*fyne.Container); okSlot {
+						if lbl, okLbl := c.Objects[1].(*widget.Label); okLbl {
+							var findText func(x fyne.CanvasObject) *canvas.Text
+							findText = func(x fyne.CanvasObject) *canvas.Text {
+								switch v := x.(type) {
+								case *canvas.Text:
+									return v
+								case *fyne.Container:
+									for _, ch := range v.Objects {
+										if t := findText(ch); t != nil {
+											return t
+										}
 									}
 								}
+								return nil
 							}
-							return nil
-						}
-						if txt := findText(slot); txt != nil {
-							trigSlot = slot
-							trigLbl = txt
-							nameLbl = lbl
-							return true
+							if txt := findText(slot); txt != nil {
+								trigLbl = txt
+								nameLbl = lbl
+								return true
+							}
 						}
 					}
 				}
+				return slices.ContainsFunc(c.Objects, walk)
 			}
-			return slices.ContainsFunc(c.Objects, walk)
+			require.True(t, walk(rowObj), "expected command row top HBox with trigger and name label")
+			return trigLbl, nameLbl
 		}
-		require.True(t, walk(rowObj), "expected command row top HBox with trigger slot and name label")
-		return trigSlot, trigLbl, nameLbl
+		trigLbl, nameLbl := findTriggerAndName(view.commandsBox.Objects[0])
+		require.Less(t, trigLbl.Position().X+trigLbl.MinSize().Width, nameLbl.Position().X, "trigger %q overlaps command name %q", trigLbl.Text, nameLbl.Text)
 	}
-
-	var nameX [3]float32
-	for i, rowObj := range view.commandsBox.Objects {
-		trigSlot, trigLbl, nameLbl := findTriggerAndName(rowObj)
-		require.GreaterOrEqual(t, trigSlot.Size().Width, trigLbl.MinSize().Width+10-0.5, "row %d trigger %q should not be truncated", i, trigLbl.Text)
-		require.Less(t, trigSlot.Position().X+trigLbl.MinSize().Width, nameLbl.Position().X, "row %d trigger %q overlaps command name %q", i, trigLbl.Text, nameLbl.Text)
-		nameX[i] = nameLbl.Position().X
-	}
-	require.InDelta(t, nameX[0], nameX[1], 0.5, "normal-length command names should stay aligned")
 }
 
 func TestBotTabVoiceCommandWakeBadgeCompact(t *testing.T) {
@@ -2455,7 +2461,6 @@ func TestBotTabVoiceCommandWakeBadgeCompact(t *testing.T) {
 
 	view := NewBotTabView(win, sess, nil)
 	_ = view.Build()
-	require.Len(t, view.voiceCmdsBox.Objects, 2)
 
 	collectRowTexts := func(rowObj fyne.CanvasObject) []string {
 		var texts []string
@@ -2477,48 +2482,23 @@ func TestBotTabVoiceCommandWakeBadgeCompact(t *testing.T) {
 		return texts
 	}
 
+	view.voiceBrowser.selectAndReveal("vc-camera", "")
+	view.refreshTimersAndVoice(sess.Config().Bot)
+	require.Len(t, view.voiceCmdsBox.Objects, 1)
 	row0 := strings.Join(collectRowTexts(view.voiceCmdsBox.Objects[0]), " | ")
 	require.Contains(t, row0, "Requires Wake Phrase")
 	require.NotContains(t, row0, "octothorpe")
 	require.NotContains(t, row0, "hey octo")
 
-	row1 := strings.Join(collectRowTexts(view.voiceCmdsBox.Objects[1]), " | ")
+	view.voiceBrowser.selectAndReveal("vc-mute", "")
+	view.refreshTimersAndVoice(sess.Config().Bot)
+	require.Len(t, view.voiceCmdsBox.Objects, 1)
+	row1 := strings.Join(collectRowTexts(view.voiceCmdsBox.Objects[0]), " | ")
 	require.Contains(t, row1, "Always Listens")
 	require.NotContains(t, row1, "Requires Wake Phrase")
 }
 
-func findStackedSectionCards(root fyne.CanvasObject, upperTitle string) (upper *SectionCard, lowerWrap fyne.CanvasObject) {
-	var walk func(obj fyne.CanvasObject) bool
-	walk = func(obj fyne.CanvasObject) bool {
-		if obj == nil {
-			return false
-		}
-		switch x := obj.(type) {
-		case *fyne.Container:
-			if len(x.Objects) >= 2 {
-				if card, ok := x.Objects[0].(*SectionCard); ok && card.Title == upperTitle {
-					upper = card
-					lowerWrap = x.Objects[1]
-					return true
-				}
-			}
-			if slices.ContainsFunc(x.Objects, walk) {
-				return true
-			}
-		case *container.Scroll:
-			return walk(x.Content)
-		case *SectionCard:
-			return walk(x.Content)
-		case *container.ThemeOverride:
-			return walk(x.Content)
-		}
-		return false
-	}
-	walk(root)
-	return upper, lowerWrap
-}
-
-func TestBotTabViewStackedCardLayoutRefreshesWithoutWindowResize(t *testing.T) {
+func TestBotTabViewPagedMasterDetailLayoutRefreshesWithoutWindowResize(t *testing.T) {
 	fyneApp := test.NewApp()
 	defer fyneApp.Quit()
 
@@ -2547,7 +2527,7 @@ func TestBotTabViewStackedCardLayoutRefreshesWithoutWindowResize(t *testing.T) {
 	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
 	defer func() { _ = sess.Close() }()
 
-	win := fyneApp.NewWindow("Bot Tab Stacked Card Layout Test")
+	win := fyneApp.NewWindow("Bot Tab Paged Layout Test")
 	defer win.Close()
 
 	view := NewBotTabView(win, sess, nil)
@@ -2559,102 +2539,53 @@ func TestBotTabViewStackedCardLayoutRefreshesWithoutWindowResize(t *testing.T) {
 	win.Resize(fyne.NewSize(1100, 900))
 	win.Show()
 
-	// 1. Triggers & Timers: adding/deleting triggers must grow/shrink Event Triggers card and shift Interval Timers without overlap.
+	// 1. Triggers & Timers paged sections fill viewport height and switch cleanly.
 	fyne.DoAndWait(func() {
 		tabs.SelectIndex(2)
+		view.triggersTimersPanel.ScrollTo(0)
 		win.Canvas().Refresh(tabs)
 	})
-
-	trigsCard, timersWrap := findStackedSectionCards(tabs.Items[2].Content, "Event Triggers")
-	require.NotNil(t, trigsCard)
-	require.NotNil(t, timersWrap)
-
-	initialTrigH := trigsCard.Size().Height
-	initialTimerY := timersWrap.Position().Y
-	require.GreaterOrEqual(t, initialTimerY, trigsCard.Position().Y+initialTrigH)
+	require.Equal(t, "Event Triggers", view.triggersTimersPanel.ActiveSectionLabel())
+	require.Greater(t, view.triggersBrowser.card.Size().Height, float32(400))
 
 	fyne.DoAndWait(func() {
-		require.NoError(t, view.updateBotConfig(func(b *config.BotAutomationConfig) {
-			b.Triggers = append(b.Triggers, config.BotTriggerDef{
-				ID:        "tr-3",
-				Name:      "Third Trigger",
-				Enabled:   true,
-				Source:    "platform_event",
-				Platform:  "twitch",
-				EventKind: "follow",
-				ActionID:  "act-1",
-			})
-		}))
+		view.triggersTimersPanel.ScrollTo(1)
+		win.Canvas().Refresh(tabs)
 	})
+	require.Equal(t, "Interval Timers", view.triggersTimersPanel.ActiveSectionLabel())
+	require.Greater(t, view.timersBrowser.card.Size().Height, float32(400))
 
-	expandedTrigH := trigsCard.Size().Height
-	expandedTimerY := timersWrap.Position().Y
-	require.Greater(t, expandedTrigH, initialTrigH, "Event Triggers card height should grow after adding a trigger without resizing the window")
-	require.GreaterOrEqual(t, expandedTrigH, trigsCard.MinSize().Height)
-	require.GreaterOrEqual(t, expandedTimerY, trigsCard.Position().Y+expandedTrigH, "Interval Timers card must shift below expanded Event Triggers card with zero overlap")
-	require.Greater(t, expandedTimerY, initialTimerY)
-
-	// Delete 2 triggers and verify the card shrinks and Interval Timers shifts back up cleanly.
-	fyne.DoAndWait(func() {
-		require.NoError(t, view.updateBotConfig(func(b *config.BotAutomationConfig) {
-			b.Triggers = b.Triggers[:1]
-		}))
-	})
-
-	shrunkTrigH := trigsCard.Size().Height
-	shrunkTimerY := timersWrap.Position().Y
-	require.Less(t, shrunkTrigH, initialTrigH, "Event Triggers card height should shrink after deleting triggers")
-	require.Less(t, shrunkTimerY, initialTimerY, "Interval Timers card should shift back up after deleting triggers")
-	require.GreaterOrEqual(t, shrunkTimerY, trigsCard.Position().Y+shrunkTrigH)
-
-	// 2. Commands & Voice: adding a chat command must grow Chat Commands card and shift Whisper Voice Commands down.
+	// 2. Commands & Voice paged sections fill viewport height and switch cleanly.
 	fyne.DoAndWait(func() {
 		tabs.SelectIndex(0)
+		view.commandsPanel.ScrollTo(0)
 		win.Canvas().Refresh(tabs)
 	})
-
-	cmdsCard, voiceWrap := findStackedSectionCards(tabs.Items[0].Content, "Chat Commands")
-	require.NotNil(t, cmdsCard)
-	require.NotNil(t, voiceWrap)
-
-	initialCmdH := cmdsCard.Size().Height
-	initialVoiceY := voiceWrap.Position().Y
-	require.GreaterOrEqual(t, initialVoiceY, cmdsCard.Position().Y+initialCmdH)
+	require.Equal(t, "Chat Commands", view.commandsPanel.ActiveSectionLabel())
+	require.Greater(t, view.commandsBrowser.card.Size().Height, float32(400))
 
 	fyne.DoAndWait(func() {
-		require.NoError(t, view.updateBotConfig(func(b *config.BotAutomationConfig) {
-			b.Commands = append(b.Commands, config.BotCommandDef{
-				ID:        "cmd-2",
-				Name:      "Discord",
-				Enabled:   true,
-				Trigger:   "!discord",
-				MatchMode: "exact",
-				ActionID:  "act-1",
-			})
-		}))
+		view.commandsPanel.ScrollTo(1)
+		win.Canvas().Refresh(tabs)
 	})
+	require.Equal(t, "Whisper Voice", view.commandsPanel.ActiveSectionLabel())
+	require.Greater(t, view.voiceBrowser.card.Size().Height, float32(400))
 
-	expandedCmdH := cmdsCard.Size().Height
-	expandedVoiceY := voiceWrap.Position().Y
-	require.Greater(t, expandedCmdH, initialCmdH)
-	require.GreaterOrEqual(t, expandedCmdH, cmdsCard.MinSize().Height)
-	require.GreaterOrEqual(t, expandedVoiceY, cmdsCard.Position().Y+expandedCmdH)
-	require.Greater(t, expandedVoiceY, initialVoiceY)
-
-	// 3. Queues & Variables: adding an execution queue must grow Execution Queues card and shift Declared Variables down.
+	// 3. Queues & Variables: Variables fills height; Execution Queues grows dynamically on its page.
 	fyne.DoAndWait(func() {
 		tabs.SelectIndex(3)
+		view.queuesVarsPanel.ScrollTo(0)
 		win.Canvas().Refresh(tabs)
 	})
+	require.Equal(t, "Variables", view.queuesVarsPanel.ActiveSectionLabel())
+	require.Greater(t, view.varsBrowser.card.Size().Height, float32(400))
 
-	queuesCard, varsWrap := findStackedSectionCards(tabs.Items[3].Content, "Execution Queues")
-	require.NotNil(t, queuesCard)
-	require.NotNil(t, varsWrap)
-
-	initialQueuesH := queuesCard.Size().Height
-	initialVarsY := varsWrap.Position().Y
-	require.GreaterOrEqual(t, initialVarsY, queuesCard.Position().Y+initialQueuesH)
-
+	fyne.DoAndWait(func() {
+		view.queuesVarsPanel.ScrollTo(1)
+		win.Canvas().Refresh(tabs)
+	})
+	require.Equal(t, "Execution Queues", view.queuesVarsPanel.ActiveSectionLabel())
+	initialQueuesH := view.queuesBox.Size().Height
 	fyne.DoAndWait(func() {
 		require.NoError(t, view.updateBotConfig(func(b *config.BotAutomationConfig) {
 			b.Queues = append(b.Queues, config.BotQueueDef{
@@ -2664,13 +2595,7 @@ func TestBotTabViewStackedCardLayoutRefreshesWithoutWindowResize(t *testing.T) {
 			})
 		}))
 	})
-
-	expandedQueuesH := queuesCard.Size().Height
-	expandedVarsY := varsWrap.Position().Y
-	require.Greater(t, expandedQueuesH, initialQueuesH)
-	require.GreaterOrEqual(t, expandedQueuesH, queuesCard.MinSize().Height)
-	require.GreaterOrEqual(t, expandedVarsY, queuesCard.Position().Y+expandedQueuesH)
-	require.Greater(t, expandedVarsY, initialVarsY)
+	require.Greater(t, view.queuesBox.Size().Height, initialQueuesH)
 }
 
 func findWidgetsInTree(root fyne.CanvasObject, visit func(fyne.CanvasObject)) {
@@ -2754,13 +2679,15 @@ func TestBotTabView_ExpandableVariableEditingAndRenameRefactor(t *testing.T) {
 	win.Resize(fyne.NewSize(960, 700))
 
 	// 1. Expand vip_list card and verify list items render individually, add/remove items, rename + move to session.
+	view.varsBrowser.selectAndReveal(varCardKey("global", "vip_list"), varFallbackUngroupedKey)
+	view.refreshQueuesAndVars(sess.Config().Bot)
 	var editBtns []*widget.Button
 	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
 		if b, ok := o.(*widget.Button); ok && b.Text == "Edit" {
 			editBtns = append(editBtns, b)
 		}
 	})
-	require.Len(t, editBtns, 2)
+	require.Len(t, editBtns, 1)
 	test.Tap(editBtns[0])
 
 	var labels []string
@@ -2864,14 +2791,16 @@ func TestBotTabView_ExpandableVariableEditingAndRenameRefactor(t *testing.T) {
 	statusMu.Unlock()
 
 	// 2. Expand stream_note (string) and verify multi-line word-wrapped entry edits & saves.
+	view.varsBrowser.selectAndReveal(varCardKey("session", "stream_note"), varFallbackUngroupedKey)
+	view.refreshQueuesAndVars(sess.Config().Bot)
 	editBtns = nil
 	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
 		if b, ok := o.(*widget.Button); ok && b.Text == "Edit" {
 			editBtns = append(editBtns, b)
 		}
 	})
-	require.Len(t, editBtns, 2)
-	test.Tap(editBtns[1])
+	require.Len(t, editBtns, 1)
+	test.Tap(editBtns[0])
 
 	var multiEntries []*widget.Entry
 	var saveBtns []*widget.Button
@@ -2883,18 +2812,6 @@ func TestBotTabView_ExpandableVariableEditingAndRenameRefactor(t *testing.T) {
 			saveBtns = append(saveBtns, b)
 		}
 	})
-	if len(multiEntries) == 0 {
-		test.Tap(editBtns[1])
-		test.Tap(editBtns[0])
-		findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
-			if e, ok := o.(*widget.Entry); ok && e.MultiLine {
-				multiEntries = append(multiEntries, e)
-			}
-			if b, ok := o.(*widget.Button); ok && b.Text == "Save Changes" {
-				saveBtns = append(saveBtns, b)
-			}
-		})
-	}
 	require.NotEmpty(t, multiEntries)
 	require.Equal(t, fyne.TextWrapWord, multiEntries[0].Wrapping)
 	multiEntries[0].SetText("Welcome to the cozy stream!\nHave fun.")
@@ -3063,6 +2980,8 @@ func TestBotTimerPacingAndResetSettings(t *testing.T) {
 	require.NotNil(t, view.timerMinGapEntry)
 	require.Equal(t, "45", view.timerMinGapEntry.Text)
 
+	view.timersBrowser.selectAndReveal(sess.Config().Bot.Timers[0].ID, sess.Config().Bot.Timers[0].Group)
+	view.refreshTimersAndVoice(sess.Config().Bot)
 	var texts []string
 	findWidgetsInTree(view.timersBox, func(o fyne.CanvasObject) {
 		if lbl, ok := o.(*widget.Label); ok {

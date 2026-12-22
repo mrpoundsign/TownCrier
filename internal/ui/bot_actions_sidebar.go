@@ -18,9 +18,13 @@ type actionSearchEntry struct {
 }
 
 func newActionSearchEntry() *actionSearchEntry {
+	return newActionSearchEntryWithPlaceholder("Search actions...")
+}
+
+func newActionSearchEntryWithPlaceholder(placeholder string) *actionSearchEntry {
 	e := &actionSearchEntry{}
 	e.ExtendBaseWidget(e)
-	e.SetPlaceHolder("Search actions...")
+	e.SetPlaceHolder(placeholder)
 	return e
 }
 
@@ -53,6 +57,7 @@ type actionSidebarRow struct {
 	expanded   bool
 	selected   bool
 	enabled    bool
+	dotColor   color.Color
 	title      string
 	badge      string
 	hovered    bool
@@ -77,10 +82,15 @@ func newActionCategoryRow(title, badge string, expanded bool, onTap func()) *act
 }
 
 func newActionItemRow(title, badge string, enabled, selected bool, onTap func()) *actionSidebarRow {
+	return newBotBrowserItemRow(title, badge, enabled, selected, nil, onTap)
+}
+
+func newBotBrowserItemRow(title, badge string, enabled, selected bool, dotColor color.Color, onTap func()) *actionSidebarRow {
 	r := &actionSidebarRow{
 		isCategory: false,
 		enabled:    enabled,
 		selected:   selected,
+		dotColor:   dotColor,
 		title:      title,
 		badge:      badge,
 		onTap:      onTap,
@@ -214,10 +224,14 @@ func (rend *actionSidebarRowRenderer) sync() {
 		}
 		rend.title.TextStyle = fyne.TextStyle{}
 	}
-	if r.enabled {
+	switch {
+	case r.dotColor != nil:
+		rend.prefix.Text = "●"
+		rend.prefix.Color = r.dotColor
+	case r.enabled:
 		rend.prefix.Text = "●"
 		rend.prefix.Color = colorSuccessGreen
-	} else {
+	default:
 		rend.prefix.Text = "○"
 		rend.prefix.Color = colorDisabledSlate
 	}

@@ -2169,3 +2169,64 @@ func TestSpatialAudioConfigDefaultsNormalizationAndRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBotItemGroupNormalizationRoundTripAndClone(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Bot.Commands = []BotCommandDef{{ID: "c1", Name: "Hi", Group: "  Chat  ", Trigger: "!hi", Enabled: true}}
+	cfg.Bot.Triggers = []BotTriggerDef{{ID: "t1", Name: "Sub", Group: "  Alerts  ", Source: "platform_event", EventKind: "sub", Enabled: true}}
+	cfg.Bot.Timers = []BotTimerDef{{ID: "tm1", Name: "Socials", Group: "  Reminders  ", IntervalSeconds: 300, Enabled: true}}
+	cfg.Bot.VoiceCommands = []BotVoiceCommandDef{{ID: "vc1", Name: "Mute", Group: "  Audio  ", Phrase: "mute mic", Enabled: true}}
+	cfg.Bot.Variables = []BotVariableDef{{Name: "deaths", Group: "  Counters  ", Scope: "global", Kind: "int", DefaultValue: "0"}}
+	cfg.Bot.Actions = []BotActionDef{{
+		ID:        "a1",
+		Name:      "Act",
+		Group:     "  Core  ",
+		Variables: []BotVariableDef{{Name: "local", Group: "  ShouldClear  ", Scope: "action", Kind: "string"}},
+	}}
+
+	NormalizeBotAutomationConfig(&cfg.Bot)
+	if cfg.Bot.Commands[0].Group != "Chat" ||
+		cfg.Bot.Triggers[0].Group != "Alerts" ||
+		cfg.Bot.Timers[0].Group != "Reminders" ||
+		cfg.Bot.VoiceCommands[0].Group != "Audio" ||
+		cfg.Bot.Variables[0].Group != "Counters" ||
+		cfg.Bot.Actions[0].Group != "Core" {
+		t.Fatalf("expected trimmed Group fields, got cmd=%q trig=%q tm=%q vc=%q var=%q act=%q",
+			cfg.Bot.Commands[0].Group,
+			cfg.Bot.Triggers[0].Group,
+			cfg.Bot.Timers[0].Group,
+			cfg.Bot.VoiceCommands[0].Group,
+			cfg.Bot.Variables[0].Group,
+			cfg.Bot.Actions[0].Group)
+	}
+	if cfg.Bot.Actions[0].Variables[0].Group != "" {
+		t.Fatalf("expected per-action variable Group to be cleared, got %q", cfg.Bot.Actions[0].Variables[0].Group)
+	}
+
+	cloned := cloneBotAutomationConfig(cfg.Bot)
+	cloned.Commands[0].Group = "Other"
+	if cfg.Bot.Commands[0].Group != "Chat" {
+		t.Fatalf("clone mutated original command group")
+	}
+
+	path := filepath.Join(t.TempDir(), "bot_groups.json")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if loaded.Bot.Commands[0].Group != "Chat" ||
+		loaded.Bot.Triggers[0].Group != "Alerts" ||
+		loaded.Bot.Timers[0].Group != "Reminders" ||
+		loaded.Bot.VoiceCommands[0].Group != "Audio" ||
+		loaded.Bot.Variables[0].Group != "Counters" {
+		t.Fatalf("unexpected round-tripped bot groups: cmd=%q trig=%q tm=%q vc=%q var=%q",
+			loaded.Bot.Commands[0].Group,
+			loaded.Bot.Triggers[0].Group,
+			loaded.Bot.Timers[0].Group,
+			loaded.Bot.VoiceCommands[0].Group,
+			loaded.Bot.Variables[0].Group)
+	}
+}
+

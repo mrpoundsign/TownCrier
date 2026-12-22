@@ -50,6 +50,7 @@ type botTriggerEditor struct {
 	eventKeyToLabel      map[string]string
 
 	nameEntry        *widget.Entry
+	groupEntry       *widget.Entry
 	sourceSelect     *widget.Select
 	platSelect       *widget.Select
 	eventSelect      *widget.Select
@@ -95,6 +96,7 @@ func newBotTriggerEditor(
 	plugChoices pluginTriggerChoices,
 	actLabels []string,
 	actLabelToID, actIDToLabel map[string]string,
+	existingGroups []string,
 	onStatus func(string),
 ) *botTriggerEditor {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -111,7 +113,7 @@ func newBotTriggerEditor(
 		eventLabelToKey:      make(map[string]string),
 		eventKeyToLabel:      make(map[string]string),
 	}
-	ed.initWidgets(cur, actLabels)
+	ed.initWidgets(cur, actLabels, existingGroups)
 	ed.syncSectionVisibility(false)
 	return ed
 }
@@ -156,10 +158,13 @@ func (e *botTriggerEditor) Relayout() {
 	}
 }
 
-func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []string) {
+func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels, existingGroups []string) {
 	e.nameEntry = widget.NewEntry()
 	e.nameEntry.SetPlaceHolder("Descriptive trigger name (optional)")
 	e.nameEntry.SetText(cur.Name)
+
+	groupWidget, groupEntry := newBotGroupSelectEntry(existingGroups, cur.Group, "Optional group (e.g. Alerts, OBS)")
+	e.groupEntry = groupEntry
 
 	src := strings.TrimSpace(cur.Source)
 	if src == "" {
@@ -433,6 +438,7 @@ func (e *botTriggerEditor) initWidgets(cur config.BotTriggerDef, actLabels []str
 	e.root = container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Name", e.nameEntry),
+			widget.NewFormItem("Group", groupWidget),
 			widget.NewFormItem("Source", e.sourceSelect),
 		),
 		e.platRow,
@@ -919,6 +925,9 @@ func (e *botTriggerEditor) ApplyTo(dst *config.BotTriggerDef) {
 	dst.ActionID = e.actToID[e.actSelect.Selected]
 
 	dst.Name = strings.TrimSpace(e.nameEntry.Text)
+	if e.groupEntry != nil {
+		dst.Group = strings.TrimSpace(e.groupEntry.Text)
+	}
 	if dst.Name == "" {
 		switch src {
 		case "platform_event":
