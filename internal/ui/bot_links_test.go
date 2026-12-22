@@ -114,6 +114,13 @@ func TestBotLinkIndexTooltipsAndNavigation(t *testing.T) {
 		walk(root)
 		return labels, tips
 	}
+	view.commandsBrowser.selectAndReveal("cmd-1", "")
+	view.triggersBrowser.selectAndReveal("trig-1", "")
+	view.timersBrowser.selectAndReveal("tm-1", "")
+	view.voiceBrowser.selectAndReveal("vc-1", "")
+	view.refreshCommandsAndTriggers(cfg.Bot)
+	view.refreshTimersAndVoice(cfg.Bot)
+
 	_, cmdTips := collectPillLabels(view.commandsBox)
 	require.NotEmpty(t, cmdTips)
 	require.Contains(t, strings.Join(cmdTips, " || "), "Main Celebration")
@@ -136,27 +143,43 @@ func TestBotLinkIndexTooltipsAndNavigation(t *testing.T) {
 	require.Equal(t, "act-sub", view.selectedActionID)
 	require.True(t, view.expandedActionGroups["sfx"])
 
-	// Navigate to Command pill -> switches to Commands & Voice tab and opens Edit Command dialog.
+	// Navigate to Command pill -> switches to Commands & Voice tab, Chat Commands page, clears search, expands group, selects item, and opens Edit Command dialog.
+	view.commandsBrowser.searchEntry.SetText("nonexistent-cmd")
 	view.navigateToLink(botAssocLink{Kind: "command", ID: "cmd-1"})
 	require.Equal(t, view.commandsVoiceTabItem, view.subTabs.Selected())
+	require.Equal(t, "Chat Commands", view.commandsPanel.ActiveSectionLabel())
+	require.Empty(t, view.commandsBrowser.searchEntry.Text)
+	require.Equal(t, "cmd-1", view.commandsBrowser.selectedID)
 	require.NotNil(t, win.Canvas().Overlays().Top())
 	win.Canvas().Overlays().Remove(win.Canvas().Overlays().Top())
 
-	// Navigate to Trigger pill -> switches to Triggers & Timers tab and opens Edit Trigger dialog.
+	// Navigate to Trigger pill -> switches to Triggers & Timers tab, Event Triggers page, clears search, selects item, and opens Edit Trigger dialog.
+	view.triggersBrowser.searchEntry.SetText("nonexistent-trig")
 	view.navigateToLink(botAssocLink{Kind: "trigger", ID: "trig-1"})
 	require.Equal(t, view.triggersTimersTabItem, view.subTabs.Selected())
+	require.Equal(t, "Event Triggers", view.triggersTimersPanel.ActiveSectionLabel())
+	require.Empty(t, view.triggersBrowser.searchEntry.Text)
+	require.Equal(t, "trig-1", view.triggersBrowser.selectedID)
 	require.NotNil(t, win.Canvas().Overlays().Top())
 	win.Canvas().Overlays().Remove(win.Canvas().Overlays().Top())
 
-	// Navigate to Timer pill -> switches to Triggers & Timers tab and opens Edit Timer dialog.
+	// Navigate to Timer pill -> switches to Triggers & Timers tab, Interval Timers page, clears search, selects item, and opens Edit Timer dialog.
+	view.timersBrowser.searchEntry.SetText("nonexistent-timer")
 	view.navigateToLink(botAssocLink{Kind: "timer", ID: "tm-1"})
 	require.Equal(t, view.triggersTimersTabItem, view.subTabs.Selected())
+	require.Equal(t, "Interval Timers", view.triggersTimersPanel.ActiveSectionLabel())
+	require.Empty(t, view.timersBrowser.searchEntry.Text)
+	require.Equal(t, "tm-1", view.timersBrowser.selectedID)
 	require.NotNil(t, win.Canvas().Overlays().Top())
 	win.Canvas().Overlays().Remove(win.Canvas().Overlays().Top())
 
-	// Navigate to Voice pill -> switches to Commands & Voice tab and opens Edit Voice Command dialog.
+	// Navigate to Voice pill -> switches to Commands & Voice tab, Whisper Voice page, clears search, selects item, and opens Edit Voice Command dialog.
+	view.voiceBrowser.searchEntry.SetText("nonexistent-vc")
 	view.navigateToLink(botAssocLink{Kind: "voice", ID: "vc-1"})
 	require.Equal(t, view.commandsVoiceTabItem, view.subTabs.Selected())
+	require.Equal(t, "Whisper Voice", view.commandsPanel.ActiveSectionLabel())
+	require.Empty(t, view.voiceBrowser.searchEntry.Text)
+	require.Equal(t, "vc-1", view.voiceBrowser.selectedID)
 	require.NotNil(t, win.Canvas().Overlays().Top())
 	win.Canvas().Overlays().Remove(win.Canvas().Overlays().Top())
 }

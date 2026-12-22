@@ -17,6 +17,19 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/config"
 )
 
+const (
+	varFallbackUngroupedKey = "__ungrouped__"
+	varFallbackRuntimeKey   = "__runtime__"
+	varFallbackUserKey      = "__user__"
+)
+
+func varDeclaredGroupKey(group string) string {
+	if g := strings.ToLower(strings.TrimSpace(group)); g != "" {
+		return g
+	}
+	return varFallbackUngroupedKey
+}
+
 func varCardKey(scope, name string) string {
 	s := "global"
 	if strings.EqualFold(strings.TrimSpace(scope), "session") {
@@ -142,12 +155,12 @@ func (v *BotTabView) hasDirtyVars() bool {
 func newBotVarTokenPill(token string) fyne.CanvasObject {
 	varToken := canvas.NewText(token, colorChromeWhite)
 	varToken.TextStyle = fyne.TextStyle{Monospace: true}
-	varToken.TextSize = 13
+	varToken.TextSize = 11.5
 	tokenPillBg := canvas.NewRectangle(colorInputWell)
 	tokenPillBg.CornerRadius = 6
 	tokenPillBg.StrokeColor = colorRowBorder
 	tokenPillBg.StrokeWidth = 1
-	return container.NewStack(tokenPillBg, newPaddingBox(6, 2, 6, 2, varToken))
+	return container.NewStack(tokenPillBg, newPaddingBox(5, 1, 5, 1, varToken))
 }
 
 // buildBotVarValueEditor builds a type-aware value editor widget and returns its CanvasObject
@@ -192,7 +205,7 @@ func buildBotVarValueEditorWithOpts(kind, initialVal string, sensitive bool, onC
 		rebuildList = func() {
 			if len(items) == 0 {
 				emptyLbl := widget.NewLabelWithStyle("(empty list — add items below)", fyne.TextAlignLeading, fyne.TextStyle{Italic: true})
-				itemsBox.Objects = []fyne.CanvasObject{container.NewThemeOverride(emptyLbl, sharedMutedTextTheme)}
+				itemsBox.Objects = []fyne.CanvasObject{container.NewThemeOverride(emptyLbl, sharedCompactMutedTextTheme)}
 			} else {
 				rows := make([]fyne.CanvasObject, 0, len(items))
 				for i, elem := range items {
@@ -349,7 +362,7 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 	defDisplay := formatBotVarDisplayValue(effKind, dv.DefaultValue, dv.Sensitive, revealed)
 	varInfoLbl := widget.NewLabel(fmt.Sprintf("%s  •  Current: %s  •  Default: %s", kindLbl, currDisplay, defDisplay))
 	varInfoLbl.Wrapping = fyne.TextWrapWord
-	varInfoRow := container.NewThemeOverride(varInfoLbl, sharedSubtleTextTheme)
+	varInfoRow := container.NewThemeOverride(varInfoLbl, sharedCompactSubtleTextTheme)
 
 	editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 		if expanded {
@@ -414,6 +427,9 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 		toggleBtn,
 		NewBadgePill(scopeText, scopeTone),
 	}
+	if grp := strings.TrimSpace(dv.Group); grp != "" {
+		topItems = append(topItems, NewBadgePill(grp, badgeAmber))
+	}
 	if dv.Sensitive {
 		topItems = append(topItems, NewBadgePill("Sensitive", badgeRose))
 	}
@@ -445,12 +461,13 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 }
 
 func (v *BotTabView) buildDeclaredVarInlineEditor(
-	_ config.BotAutomationConfig,
+	b config.BotAutomationConfig,
 	dv config.BotVariableDef,
 	effKind, liveVal, cardKey string,
 	st *bot.Store,
 ) fyne.CanvasObject {
 	oldName := strings.TrimSpace(dv.Name)
+	oldGroup := strings.TrimSpace(dv.Group)
 	isSession := strings.EqualFold(dv.Scope, "session")
 	oldScope := "global"
 	if isSession {
@@ -465,6 +482,10 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 	nameEntry.SetPlaceHolder("variable name")
 	nameEntry.SetText(oldName)
 	nameEntry.OnChanged = func(_ string) { markDirty() }
+
+	existingGroups := botGroupNames(b.Variables, func(d config.BotVariableDef) string { return d.Group })
+	groupWidget, groupEntry := newBotGroupSelectEntry(existingGroups, oldGroup, "Optional group")
+	groupEntry.OnChanged = func(_ string) { markDirty() }
 
 	scopeSel := widget.NewSelect(botOptionLabels(botGlobalVarScopeOptions), func(_ string) {
 		markDirty()
@@ -590,9 +611,14 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 		}
 
 		errTxt.Hide()
+		newGroup := strings.TrimSpace(groupEntry.Text)
+		newCardKey := varCardKey(newScope, newName)
 		v.setVarDirty(cardKey, false)
 		v.setVarRevealed(cardKey, false)
 		v.setVarExpanded(cardKey, false)
+		if v.varsBrowser != nil {
+			v.varsBrowser.selectAndReveal(newCardKey, varDeclaredGroupKey(newGroup))
+		}
 
 		if st != nil {
 			if oldScope != newScope || oldName != newName {
@@ -607,6 +633,7 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 			updated := false
 			newDef := config.BotVariableDef{
 				Name:         newName,
+				Group:        newGroup,
 				Scope:        newScope,
 				Kind:         newKind,
 				DefaultValue: newDefVal,
@@ -645,8 +672,9 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 	saveBtn.Importance = widget.HighImportance
 
 	metaRow := container.NewGridWithColumns(
-		3,
+		4,
 		newBotFieldColumn("VARIABLE NAME", nameEntry),
+		newBotFieldColumn("GROUP", groupWidget),
 		newBotFieldColumn("SCOPE", scopeSel),
 		newBotFieldColumn("TYPE", kindSel),
 	)
@@ -751,7 +779,7 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 	)
 	cardChildren := []fyne.CanvasObject{
 		top,
-		newPaddingBox(2, 2, 0, 1, container.NewThemeOverride(infoLbl, sharedSubtleTextTheme)),
+		newPaddingBox(2, 2, 0, 1, container.NewThemeOverride(infoLbl, sharedCompactSubtleTextTheme)),
 	}
 
 	if expanded {
@@ -759,6 +787,10 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 		nameEntry := NewScrollPassEntry()
 		nameEntry.SetText(key)
 		nameEntry.OnChanged = func(_ string) { markDirty() }
+
+		existingGroups := botGroupNames(v.currentConfig().Bot.Variables, func(d config.BotVariableDef) string { return d.Group })
+		groupWidget, groupEntry := newBotGroupSelectEntry(existingGroups, "", "Group (promotes to Declared)")
+		groupEntry.OnChanged = func(_ string) { markDirty() }
 
 		scopeSel := widget.NewSelect(botOptionLabels(botGlobalVarScopeOptions), func(_ string) {
 			markDirty()
@@ -863,6 +895,7 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 			}
 
 			errTxt.Hide()
+			newGroup := strings.TrimSpace(groupEntry.Text)
 			v.setVarDirty(cardKey, false)
 			v.setVarExpanded(cardKey, false)
 
@@ -875,15 +908,22 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 
 			var stats config.BotVarRefactorStats
 			promoteSensitive := sensitiveChk.Checked
-			if promoteSensitive || oldScope != newScope || key != newName || !strings.EqualFold(effKind, newKind) {
+			promoteDeclared := promoteSensitive || newGroup != ""
+			if promoteDeclared && v.varsBrowser != nil {
+				v.varsBrowser.selectAndReveal(varCardKey(newScope, newName), varDeclaredGroupKey(newGroup))
+			} else if v.varsBrowser != nil {
+				v.varsBrowser.selectAndReveal(runtimeVarCardKey(newScope == "session", newName), varFallbackRuntimeKey)
+			}
+			if promoteDeclared || oldScope != newScope || key != newName || !strings.EqualFold(effKind, newKind) {
 				_ = v.updateBotConfig(func(cfg *config.BotAutomationConfig) {
-					if promoteSensitive {
+					if promoteDeclared {
 						cfg.Variables = append(cfg.Variables, config.BotVariableDef{
 							Name:         newName,
+							Group:        newGroup,
 							Scope:        newScope,
 							Kind:         newKind,
 							DefaultValue: newVal,
-							Sensitive:    true,
+							Sensitive:    promoteSensitive,
 						})
 					}
 					if oldScope != newScope || key != newName || !strings.EqualFold(effKind, newKind) {
@@ -901,6 +941,8 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 			switch {
 			case promoteSensitive:
 				v.reportStatus(fmt.Sprintf("Marked %s%s%% as Sensitive.", newPrefix, newName))
+			case newGroup != "":
+				v.reportStatus(fmt.Sprintf("Promoted %s%s%% to Declared group %q.", newPrefix, newName, newGroup))
 			case stats.ReferencesUpdated > 0:
 				v.reportStatus(fmt.Sprintf("Saved %s%s%% (updated %d reference(s) across %d action(s)).",
 					newPrefix, newName, stats.ReferencesUpdated, stats.ActionsUpdated))
@@ -912,8 +954,9 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 
 		editor := newPaddingBox(14, 4, 0, 2, NewSubgroupBox(container.NewVBox(
 			container.NewGridWithColumns(
-				3,
+				4,
 				newBotFieldColumn("VARIABLE NAME", nameEntry),
+				newBotFieldColumn("GROUP", groupWidget),
 				newBotFieldColumn("SCOPE", scopeSel),
 				newBotFieldColumn("TYPE", kindSel),
 			),
@@ -999,7 +1042,7 @@ func (v *BotTabView) buildUserVarCard(uv bot.UserVarEntry, st *bot.Store) fyne.C
 	)
 	cardChildren := []fyne.CanvasObject{
 		top,
-		newPaddingBox(2, 2, 0, 1, container.NewThemeOverride(infoLbl, sharedSubtleTextTheme)),
+		newPaddingBox(2, 2, 0, 1, container.NewThemeOverride(infoLbl, sharedCompactSubtleTextTheme)),
 	}
 
 	if expanded {

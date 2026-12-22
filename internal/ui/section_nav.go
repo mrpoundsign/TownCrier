@@ -10,15 +10,19 @@ import (
 )
 
 // panelSection pairs a human-readable quick-jump label with a target CanvasObject inside a scrollable panel.
+// When FillHeight is true on a paged panel, Target is mounted directly to fill the full viewport height
+// (for split master-detail views) instead of being wrapped in a VBox/VScroll.
 type panelSection struct {
-	Label  string
-	Target fyne.CanvasObject
+	Label      string
+	Target     fyne.CanvasObject
+	FillHeight bool
 }
 
 // sectionedPanel pairs a compact top section jump bar with a width-clamped vertical scroll container.
 type sectionedPanel struct {
 	root        *fyne.Container
 	scroll      *container.Scroll
+	bodySlot    *fyne.Container
 	railWrap    *fyne.Container
 	railBorder  *fyne.Container
 	railCapsule *fyne.Container
@@ -47,12 +51,18 @@ func newPagedSectionPanel(sections []panelSection) *sectionedPanel {
 
 func buildSectionedPanel(content fyne.CanvasObject, sections []panelSection, paged bool) *sectionedPanel {
 	var pageHolder *fyne.Container
+	var bodySlot *fyne.Container
 	scrollContent := content
 	if paged {
 		pageHolder = container.NewVBox()
 		scrollContent = pageHolder
 	}
 	scroll := newPanelVScroll(scrollContent)
+	var bodyObj fyne.CanvasObject = scroll
+	if paged {
+		bodySlot = container.NewStack(scroll)
+		bodyObj = bodySlot
+	}
 	railBox := container.NewHBox()
 	buttons := make([]*widget.Button, len(sections))
 	accentBars := make([]*canvas.Rectangle, len(sections))
@@ -60,6 +70,7 @@ func buildSectionedPanel(content fyne.CanvasObject, sections []panelSection, pag
 
 	sp := &sectionedPanel{
 		scroll:     scroll,
+		bodySlot:   bodySlot,
 		railBox:    railBox,
 		pageHolder: pageHolder,
 		sections:   sections,
@@ -129,23 +140,23 @@ func buildSectionedPanel(content fyne.CanvasObject, sections []panelSection, pag
 		sp.railWrap = container.NewBorder(nil, divider, nil, nil, barBody)
 	}
 	sp.root = container.New(&sectionedPanelLayout{
-		scroll:   scroll,
+		body:     bodyObj,
 		railWrap: sp.railWrap,
 		minWidth: defaultPanelMinWidth,
-	}, scroll, sp.railWrap)
+	}, bodyObj, sp.railWrap)
 
 	sp.SyncVisibility()
 	return sp
 }
 
 type sectionedPanelLayout struct {
-	scroll   *container.Scroll
+	body     fyne.CanvasObject
 	railWrap fyne.CanvasObject
 	minWidth float32
 }
 
 func (l *sectionedPanelLayout) Layout(_ []fyne.CanvasObject, size fyne.Size) {
-	if l.scroll == nil {
+	if l.body == nil {
 		return
 	}
 	barH := float32(0)
@@ -157,15 +168,15 @@ func (l *sectionedPanelLayout) Layout(_ []fyne.CanvasObject, size fyne.Size) {
 		l.railWrap.Move(fyne.NewPos(0, 0))
 		l.railWrap.Resize(fyne.NewSize(size.Width, barH))
 	}
-	scrollH := max(float32(0), size.Height-barH)
-	l.scroll.Move(fyne.NewPos(0, barH))
-	l.scroll.Resize(fyne.NewSize(size.Width, scrollH))
+	bodyH := max(float32(0), size.Height-barH)
+	l.body.Move(fyne.NewPos(0, barH))
+	l.body.Resize(fyne.NewSize(size.Width, bodyH))
 }
 
 func (l *sectionedPanelLayout) MinSize(_ []fyne.CanvasObject) fyne.Size {
 	var minW, minH float32
-	if l.scroll != nil {
-		ms := l.scroll.MinSize()
+	if l.body != nil {
+		ms := l.body.MinSize()
 		minW = ms.Width
 		minH = ms.Height
 	}
@@ -214,12 +225,7 @@ func (sp *sectionedPanel) ScrollTo(idx int) {
 	}
 
 	if sp.paged {
-		if sp.pageHolder != nil && sec.Target != nil {
-			sp.pageHolder.Objects = []fyne.CanvasObject{sec.Target}
-			sp.pageHolder.Refresh()
-		}
-		sp.scroll.Offset = fyne.NewPos(0, 0)
-		sp.scroll.Refresh()
+		sp.mountPagedSection(sec)
 		sp.setActiveIndex(idx)
 		return
 	}
@@ -299,14 +305,17 @@ func (sp *sectionedPanel) SyncVisibility() {
 			targetIdx = firstVisible
 		}
 		if targetIdx >= 0 && targetIdx < len(sp.sections) {
-			if sp.pageHolder != nil && sp.sections[targetIdx].Target != nil {
-				sp.pageHolder.Objects = []fyne.CanvasObject{sp.sections[targetIdx].Target}
+			sp.mountPagedSection(sp.sections[targetIdx])
+			sp.setActiveIndex(targetIdx)
+		} else {
+			if sp.pageHolder != nil {
+				sp.pageHolder.Objects = nil
 				sp.pageHolder.Refresh()
 			}
-			sp.setActiveIndex(targetIdx)
-		} else if sp.pageHolder != nil {
-			sp.pageHolder.Objects = nil
-			sp.pageHolder.Refresh()
+			if sp.bodySlot != nil {
+				sp.bodySlot.Objects = []fyne.CanvasObject{sp.scroll}
+				sp.bodySlot.Refresh()
+			}
 			sp.setActiveIndex(-1)
 		}
 	} else if !activeStillVisible {
@@ -476,13 +485,48 @@ func walkTargetYOffset(node, target fyne.CanvasObject, accumY float32) (float32,
 	return 0, false
 }
 
-// RefreshLayout forces the sectioned panel's page holder, scroll container, and root to re-compute layout.
+func (sp *sectionedPanel) mountPagedSection(sec panelSection) {
+	if sec.FillHeight && sp.bodySlot != nil {
+		if sp.pageHolder != nil {
+			sp.pageHolder.Objects = nil
+			sp.pageHolder.Refresh()
+		}
+		if sec.Target != nil {
+			sp.bodySlot.Objects = []fyne.CanvasObject{sec.Target}
+		} else {
+			sp.bodySlot.Objects = nil
+		}
+		sp.bodySlot.Refresh()
+		return
+	}
+	if sp.pageHolder != nil {
+		if sec.Target != nil {
+			sp.pageHolder.Objects = []fyne.CanvasObject{sec.Target}
+		} else {
+			sp.pageHolder.Objects = nil
+		}
+		sp.pageHolder.Refresh()
+	}
+	if sp.scroll != nil {
+		sp.scroll.Offset = fyne.NewPos(0, 0)
+		sp.scroll.Refresh()
+	}
+	if sp.bodySlot != nil && sp.scroll != nil {
+		sp.bodySlot.Objects = []fyne.CanvasObject{sp.scroll}
+		sp.bodySlot.Refresh()
+	}
+}
+
+// RefreshLayout forces the sectioned panel's page holder, body slot, scroll container, and root to re-compute layout.
 func (sp *sectionedPanel) RefreshLayout() {
 	if sp == nil {
 		return
 	}
 	if sp.pageHolder != nil {
 		sp.pageHolder.Refresh()
+	}
+	if sp.bodySlot != nil {
+		sp.bodySlot.Refresh()
 	}
 	if sp.scroll != nil {
 		sp.scroll.Refresh()

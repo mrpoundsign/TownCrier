@@ -1490,20 +1490,18 @@ func TestGenerateDocShots(t *testing.T) {
 					}
 				}
 				if idx == 3 && fix.mw.botTab != nil {
+					if fix.mw.botTab.queuesVarsPanel != nil {
+						fix.mw.botTab.queuesVarsPanel.ScrollTo(0)
+					}
 					vipKey := varCardKey("global", "vip_streamers")
 					fix.mw.botTab.setVarExpanded(vipKey, true)
-					fix.mw.botTab.refreshQueuesAndVars(fix.session.Config().Bot)
-					if fix.mw.botTab.queuesVarsPanel != nil && fix.mw.botTab.queuesVarsPanel.Scroll() != nil {
-						fix.mw.botTab.queuesVarsPanel.Scroll().Offset = fyne.NewPos(0, 380)
-						fix.mw.botTab.queuesVarsPanel.Scroll().Refresh()
+					if fix.mw.botTab.varsBrowser != nil {
+						fix.mw.botTab.varsBrowser.selectAndReveal(vipKey, varFallbackUngroupedKey)
 					}
+					fix.mw.botTab.refreshQueuesAndVars(fix.session.Config().Bot)
 					shot("bot-var-edit.png")
 					fix.mw.botTab.setVarExpanded(vipKey, false)
 					fix.mw.botTab.refreshQueuesAndVars(fix.session.Config().Bot)
-					if fix.mw.botTab.queuesVarsPanel != nil && fix.mw.botTab.queuesVarsPanel.Scroll() != nil {
-						fix.mw.botTab.queuesVarsPanel.Scroll().Offset = fyne.NewPos(0, 0)
-						fix.mw.botTab.queuesVarsPanel.Scroll().Refresh()
-					}
 				}
 			}
 		}

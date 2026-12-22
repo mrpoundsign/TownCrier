@@ -96,7 +96,7 @@ func TestDynamicBotPulldownsAreSorted(t *testing.T) {
 	require.Equal(t, []string{"Alpha Mic", "Zeta Mic", "Alert Overlay", "Webcam"}, inputs)
 
 	// Trigger editor event options sorted.
-	trigEd := newBotTriggerEditor(win, nil, config.BotTriggerDef{Source: "platform_event", EventKind: "follow"}, pluginTriggerChoices{}, nil, nil, nil, nil)
+	trigEd := newBotTriggerEditor(win, nil, config.BotTriggerDef{Source: "platform_event", EventKind: "follow"}, pluginTriggerChoices{}, nil, nil, nil, nil, nil)
 	defer trigEd.Close()
 	require.True(t, slices.IsSortedFunc(trigEd.eventSelect.Options, compareNaturalFold))
 }
