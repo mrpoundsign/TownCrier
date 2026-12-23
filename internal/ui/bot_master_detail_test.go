@@ -6,6 +6,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/stretchr/testify/require"
 
@@ -320,4 +321,149 @@ func TestBotMasterDetail_DraftPreservationGroupNamespacesAndScroll(t *testing.T)
 	require.Equal(t, float32(120), sp.Scroll().Offset.Y)
 	sp.ScrollTo(1)
 	require.Equal(t, float32(0), sp.Scroll().Offset.Y)
+}
+
+func TestBotMasterDetail_EnterRevealResetAndDeclarePreserveDrafts(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	fyneApp.Settings().SetTheme(NewObsidianTheme())
+
+	cfg := config.DefaultConfig()
+	cfg.Bot.Enabled = true
+	cfg.Bot.Commands = []config.BotCommandDef{
+		{ID: "cmd-a", Name: "Alpha", Trigger: "!alpha", Group: "Fun", Enabled: true},
+	}
+	cfg.Bot.Variables = []config.BotVariableDef{
+		{Name: "api_key", Group: "Secrets", Scope: "global", Kind: "string", DefaultValue: "def-secret", Sensitive: true},
+		{Name: "counter", Group: "Stats", Scope: "global", Kind: "string", DefaultValue: "default-val"},
+	}
+
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.Start())
+	st := sess.BotEngine().Store()
+	require.NoError(t, st.SetGlobalVar("api_key", "string", "live-secret", false))
+	require.NoError(t, st.SetGlobalVar("counter", "string", "modified-val", false))
+
+	win := fyneApp.NewWindow("Round 2 Fixes Test")
+	defer win.Close()
+	view := NewBotTabView(win, sess, nil)
+	_ = view.Build()
+
+	// 1. Enter ignores hidden matches when all matching groups are collapsed during search.
+	view.commandsBrowser.selectedID = ""
+	view.commandsBrowser.searchEntry.SetText("alpha")
+	view.commandsBrowser.collapseAll()
+	view.refreshCommandsAndTriggers(sess.Config().Bot)
+	require.Empty(t, view.commandsBrowser.firstVisibleID)
+	view.commandsBrowser.searchEntry.OnSubmitted(view.commandsBrowser.searchEntry.Text)
+	require.Empty(t, view.commandsBrowser.selectedID)
+
+	// 2. Toggling Reveal on a dirty Sensitive variable updates the header label without wiping the draft.
+	secretKey := varCardKey("global", "api_key")
+	view.varsBrowser.selectAndRevealGroup(secretKey, "Secrets", varFallbackUngroupedKey)
+	view.setVarExpanded(secretKey, true)
+	view.refreshQueuesAndVars(sess.Config().Bot)
+
+	var secretPass *ScrollPassEntry
+	var revealBtn *widget.Button
+	var infoLbl *widget.Label
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		switch x := o.(type) {
+		case *ScrollPassEntry:
+			if x.Password && secretPass == nil {
+				secretPass = x
+			}
+		case *widget.Button:
+			if revealBtn == nil && x.Text == "" && x.Icon == theme.VisibilityIcon() {
+				revealBtn = x
+			}
+		case *widget.Label:
+			if infoLbl == nil && len(x.Text) > 0 && x.Wrapping == fyne.TextWrapWord {
+				infoLbl = x
+			}
+		}
+	})
+	require.NotNil(t, secretPass)
+	require.NotNil(t, revealBtn)
+	require.NotNil(t, infoLbl)
+	secretPass.SetText("unsaved-secret-draft")
+	require.True(t, view.isVarDirty(secretKey))
+
+	test.Tap(revealBtn)
+	require.Equal(t, "unsaved-secret-draft", secretPass.Text)
+	require.Contains(t, infoLbl.Text, "live-secret")
+	require.Contains(t, infoLbl.Text, "def-secret")
+
+	// 3. Confirmed Reset refreshes a dirty variable card back to its default and disables Reset.
+	counterKey := varCardKey("global", "counter")
+	view.varsBrowser.selectAndRevealGroup(counterKey, "Stats", varFallbackUngroupedKey)
+	view.setVarExpanded(counterKey, true)
+	view.refreshQueuesAndVars(sess.Config().Bot)
+
+	var counterDraft *widget.Entry
+	var resetBtn *widget.Button
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if e, ok := o.(*widget.Entry); ok && e.MultiLine && counterDraft == nil {
+			counterDraft = e
+		}
+		if b, ok := o.(*widget.Button); ok && b.Text == "Reset" {
+			resetBtn = b
+		}
+	})
+	require.NotNil(t, counterDraft)
+	require.NotNil(t, resetBtn)
+	counterDraft.SetText("dirty-before-reset")
+	require.True(t, view.isVarDirty(counterKey))
+
+	view.confirmActionFn = func(_, _, _ string, onConfirm func()) {
+		onConfirm()
+	}
+	test.Tap(resetBtn)
+	require.False(t, view.isVarDirty(counterKey))
+	var postResetInfo string
+	var postResetBtn *widget.Button
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if l, ok := o.(*widget.Label); ok && l.Wrapping == fyne.TextWrapWord {
+			postResetInfo = l.Text
+		}
+		if b, ok := o.(*widget.Button); ok && b.Text == "Reset" {
+			postResetBtn = b
+		}
+	})
+	require.Contains(t, postResetInfo, `Current: "default-val"`)
+	require.NotNil(t, postResetBtn)
+	require.True(t, postResetBtn.Disabled())
+
+	// 4. Saving a new variable in the Declare drawer leaves an existing dirty variable draft intact.
+	view.setVarExpanded(counterKey, true)
+	view.refreshQueuesAndVars(sess.Config().Bot)
+	var liveDraft *widget.Entry
+	findWidgetsInTree(view.varsBox, func(o fyne.CanvasObject) {
+		if e, ok := o.(*widget.Entry); ok && e.MultiLine && liveDraft == nil {
+			liveDraft = e
+		}
+	})
+	require.NotNil(t, liveDraft)
+	liveDraft.SetText("keep-this-draft")
+	require.True(t, view.isVarDirty(counterKey))
+
+	// Simulate Save Variable button from Declare drawer.
+	var nameEntry *ScrollPassEntry
+	var saveVarBtn *widget.Button
+	findWidgetsInTree(view.varsBrowser.card, func(o fyne.CanvasObject) {
+		if e, ok := o.(*ScrollPassEntry); ok && e.PlaceHolder == "variable name (e.g. deathCount)" {
+			nameEntry = e
+		}
+		if b, ok := o.(*widget.Button); ok && b.Text == "Save Variable" {
+			saveVarBtn = b
+		}
+	})
+	require.NotNil(t, nameEntry)
+	require.NotNil(t, saveVarBtn)
+	nameEntry.SetText("brand_new_var")
+	test.Tap(saveVarBtn)
+
+	require.Equal(t, counterKey, view.varsBrowser.selectedID)
+	require.Equal(t, "keep-this-draft", liveDraft.Text)
 }

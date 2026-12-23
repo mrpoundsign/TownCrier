@@ -310,8 +310,7 @@ func (b *botMasterDetailView) selectAndReveal(id, groupKey string) {
 	b.selectAndRevealGroup(id, groupKey, "")
 }
 
-func (b *botMasterDetailView) selectAndRevealGroup(id, customGroup, fallbackKey string) {
-	b.clearSearchQuiet()
+func (b *botMasterDetailView) expandGroup(customGroup, fallbackKey string) {
 	if b.expandedGroups == nil {
 		b.expandedGroups = make(map[string]bool)
 	}
@@ -320,6 +319,11 @@ func (b *botMasterDetailView) selectAndRevealGroup(id, customGroup, fallbackKey 
 	} else {
 		b.expandedGroups[browserFallbackGroupKey(fallbackKey)] = true
 	}
+}
+
+func (b *botMasterDetailView) selectAndRevealGroup(id, customGroup, fallbackKey string) {
+	b.clearSearchQuiet()
+	b.expandGroup(customGroup, fallbackKey)
 	b.selectedID = id
 	b.renderedDetailID = ""
 	b.pendingScrollToSelected = true
@@ -592,13 +596,6 @@ func (b *botMasterDetailView) render(
 		b.selectedID = ""
 	}
 
-	for _, gb := range buckets {
-		if len(gb.indices) > 0 {
-			b.firstVisibleID = items[gb.indices[0]].ID
-			break
-		}
-	}
-
 	if b.sidebarBox != nil {
 		if searching && matchedCount == 0 {
 			b.pendingScrollToSelected = false
@@ -669,6 +666,9 @@ func (b *botMasterDetailView) render(
 					for _, itemIdx := range gb.indices {
 						it := items[itemIdx]
 						itemID := it.ID
+						if b.firstVisibleID == "" {
+							b.firstVisibleID = itemID
+						}
 						itemRow := newBotBrowserItemRow(it.Title, it.Badge, it.Enabled, itemID == b.selectedID, it.DotColor, func() {
 							b.selectItem(itemID)
 						})
