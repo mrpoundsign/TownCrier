@@ -145,6 +145,21 @@ func (v *BotTabView) isVarDirty(key string) bool {
 	return v.dirtyVarKeys != nil && v.dirtyVarKeys[key]
 }
 
+func (v *BotTabView) clearSessionVarEditState() {
+	v.varEditMu.Lock()
+	for k := range v.dirtyVarKeys {
+		if strings.HasPrefix(k, "session:") || strings.HasPrefix(k, "rt:session:") {
+			delete(v.dirtyVarKeys, k)
+		}
+	}
+	for k := range v.expandedVars {
+		if strings.HasPrefix(k, "session:") || strings.HasPrefix(k, "rt:session:") {
+			delete(v.expandedVars, k)
+		}
+	}
+	v.varEditMu.Unlock()
+}
+
 func (v *BotTabView) hasDirtyVars() bool {
 	v.varEditMu.Lock()
 	defer v.varEditMu.Unlock()
@@ -388,6 +403,11 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 			func() {
 				if v.session != nil && v.session.BotEngine() != nil {
 					_ = v.session.BotEngine().ResetDeclaredVar(varScope, varName)
+					v.setVarDirty(cardKey, false)
+					v.setVarExpanded(cardKey, false)
+					if v.varsBrowser != nil {
+						v.varsBrowser.invalidateDetail()
+					}
 					v.Refresh()
 					v.reportStatus(fmt.Sprintf("Reset %s to default.", token))
 				}
@@ -438,12 +458,18 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 		if revealed {
 			revealIcon = theme.VisibilityOffIcon()
 		}
-		revealBtn := widget.NewButtonWithIcon("", revealIcon, func() {
-			v.setVarRevealed(cardKey, !revealed)
-			if v.varsBrowser != nil {
-				v.varsBrowser.invalidateDetail()
+		var revealBtn *widget.Button
+		revealBtn = widget.NewButtonWithIcon("", revealIcon, func() {
+			nextRevealed := !v.isVarRevealed(cardKey)
+			v.setVarRevealed(cardKey, nextRevealed)
+			if nextRevealed {
+				revealBtn.SetIcon(theme.VisibilityOffIcon())
+			} else {
+				revealBtn.SetIcon(theme.VisibilityIcon())
 			}
-			v.refreshQueuesAndVars(v.currentConfig().Bot)
+			curDisp := formatBotVarDisplayValue(effKind, liveVal, dv.Sensitive, nextRevealed)
+			defDisp := formatBotVarDisplayValue(effKind, dv.DefaultValue, dv.Sensitive, nextRevealed)
+			varInfoLbl.SetText(fmt.Sprintf("%s  •  Current: %s  •  Default: %s", kindLbl, curDisp, defDisp))
 		})
 		revealBtn.Importance = widget.LowImportance
 		topItems = append(topItems, revealBtn)

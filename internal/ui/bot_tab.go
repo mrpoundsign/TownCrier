@@ -5395,9 +5395,6 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		if kindKey == "list" {
 			defVal = config.FormatBotList(config.ParseBotList(defVal))
 		}
-		if v.varsBrowser != nil {
-			v.varsBrowser.selectAndRevealGroup(varCardKey(scope, name), group, varFallbackUngroupedKey)
-		}
 		err := v.updateBotConfig(func(b *config.BotAutomationConfig) {
 			nv := config.BotVariableDef{
 				Name:         name,
@@ -5426,6 +5423,14 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 		if st := v.botStore(); st != nil {
 			_ = st.SetGlobalVar(name, kindKey, defVal, scope == "session")
 		}
+		if v.varsBrowser != nil {
+			newKey := varCardKey(scope, name)
+			if curSel := v.varsBrowser.selectedID; curSel != "" && curSel != newKey && v.isVarDirty(curSel) {
+				v.varsBrowser.expandGroup(group, varFallbackUngroupedKey)
+			} else {
+				v.varsBrowser.selectAndRevealGroup(newKey, group, varFallbackUngroupedKey)
+			}
+		}
 		varKeyEntry.SetText("")
 		varGroupSelect.SetText("")
 		varValEntry.SetText("")
@@ -5447,6 +5452,10 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 					if err := v.session.BotEngine().ResetSessionVarsWithError(); err != nil {
 						v.reportStatus("Failed to reset session variables: " + err.Error())
 						return
+					}
+					v.clearSessionVarEditState()
+					if v.varsBrowser != nil && (strings.HasPrefix(v.varsBrowser.selectedID, "session:") || strings.HasPrefix(v.varsBrowser.selectedID, "rt:session:")) {
+						v.varsBrowser.invalidateDetail()
 					}
 					v.Refresh()
 					v.reportStatus("Session variables reset to declared defaults.")
