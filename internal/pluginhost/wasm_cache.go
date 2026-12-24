@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -63,19 +64,30 @@ func (m *Manager) acquireWasmCompilationCache() (wazero.CompilationCache, func()
 				log.Printf("[pluginhost] Warning: failed to initialize WASM compilation cache dir %q (%v); falling back to in-memory cache", dir, err)
 				m.wasmCache = wazero.NewCompilationCache()
 			} else {
-				m.wasmCache = cache
-				// Prune synchronously under wasmCacheMu before exposing the cache so
-				// cleanup never races with concurrent filecache reads or writes.
-				stats := pruneWasmCacheDir(dir, currentWazeroCacheSubdir(), defaultWasmCachePrunePolicy())
-				if stats.staleDirsRemoved > 0 || stats.entriesRemoved > 0 || stats.orphanTmpsRemoved > 0 {
-					log.Printf(
-						"[pluginhost] Pruned WASM compilation cache (%s): removed %d stale version dir(s), %d expired entry/entries, %d orphan temp file(s) (%.1f MiB freed)",
-						dir,
-						stats.staleDirsRemoved,
-						stats.entriesRemoved,
-						stats.orphanTmpsRemoved,
-						float64(stats.bytesFreed)/(1024*1024),
-					)
+				activeSubdir := currentWazeroCacheSubdir()
+				probeDir := filepath.Join(dir, activeSubdir)
+				if st, statErr := os.Lstat(probeDir); statErr != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+					probeDir = dir
+				}
+				if wErr := checkDirWritable(probeDir); wErr != nil {
+					_ = cache.Close(context.Background())
+					log.Printf("[pluginhost] Warning: WASM compilation cache dir %q is not writable (%v); falling back to in-memory cache", probeDir, wErr)
+					m.wasmCache = wazero.NewCompilationCache()
+				} else {
+					m.wasmCache = cache
+					// Prune synchronously under wasmCacheMu before exposing the cache so
+					// cleanup never races with concurrent filecache reads or writes.
+					stats := pruneWasmCacheDir(dir, activeSubdir, defaultWasmCachePrunePolicy())
+					if stats.staleDirsRemoved > 0 || stats.entriesRemoved > 0 || stats.orphanTmpsRemoved > 0 {
+						log.Printf(
+							"[pluginhost] Pruned WASM compilation cache (%s): removed %d stale version dir(s), %d expired entry/entries, %d orphan temp file(s) (%.1f MiB freed)",
+							dir,
+							stats.staleDirsRemoved,
+							stats.entriesRemoved,
+							stats.orphanTmpsRemoved,
+							float64(stats.bytesFreed)/(1024*1024),
+						)
+					}
 				}
 			}
 		} else {
@@ -295,6 +307,17 @@ func isWazeroCacheTmpName(name string) bool {
 	}
 	prefix, _, ok := strings.Cut(name, ".")
 	return ok && isHexSHA256Name(prefix)
+}
+
+func checkDirWritable(dir string) error {
+	f, err := os.CreateTemp(dir, ".tc-writecheck-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	closeErr := f.Close()
+	rmErr := os.Remove(name)
+	return errors.Join(closeErr, rmErr)
 }
 
 func dirTreeSize(root string) int64 {

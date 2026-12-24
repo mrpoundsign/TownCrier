@@ -66,6 +66,7 @@ type wasmBackend struct {
 	dispatchFn      api.Function
 	initialized     bool
 	closing         atomic.Bool
+	deferredClose   atomic.Bool
 	closed          bool
 	pendingHostReq  []byte
 	pendingHostResp []byte
@@ -88,7 +89,27 @@ func (b *wasmBackend) acquireCallLock(ctx context.Context) error {
 }
 
 func (b *wasmBackend) releaseCallLock() {
+	if b.deferredClose.Load() && !b.closed {
+		b.closed = true
+		b.wasmData = nil
+		_ = b.closeRuntimeOnly()
+	}
 	<-b.callSem
+	// Re-check after releasing callSem to eliminate any lost wakeup where Close()
+	// stored deferredClose after our pre-release check but before <-b.callSem.
+	if b.deferredClose.Load() {
+		select {
+		case b.callSem <- struct{}{}:
+			if !b.closed {
+				b.closed = true
+				b.wasmData = nil
+				_ = b.closeRuntimeOnly()
+			}
+			<-b.callSem
+		default:
+			// Another holder now owns callSem and will observe deferredClose on release.
+		}
+	}
 }
 
 func (b *wasmBackend) currentDispatchContext() (context.Context, context.CancelFunc) {
@@ -752,7 +773,21 @@ func (b *wasmBackend) Close() error {
 		fErr := b.acquireCallLock(forceCtx)
 		forceCancel()
 		if fErr != nil {
-			return context.DeadlineExceeded
+			// Schedule runtime and cache-reference cleanup when the in-flight worker
+			// eventually unwinds and releases callSem.
+			b.deferredClose.Store(true)
+			select {
+			case b.callSem <- struct{}{}:
+				defer b.releaseCallLock()
+				if !b.closed {
+					b.closed = true
+					b.wasmData = nil
+					return b.closeRuntimeOnly()
+				}
+				return nil
+			default:
+				return context.DeadlineExceeded
+			}
 		}
 		defer b.releaseCallLock()
 		b.closed = true

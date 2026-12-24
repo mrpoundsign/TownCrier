@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"fyne.io/fyne/v2"
@@ -44,9 +46,22 @@ type PluginsTabView struct {
 	unsub           func()
 	initializing    bool
 	busyOps         atomic.Int32
+	globalBusyOps   atomic.Int32
+	busyPlugins     map[string]int // UI-thread-only refcount of queued/running ops per plugin UUID
+	opMu            sync.Mutex
+	opQueue         []pluginOpTask
+	opRunning       bool
 	closed          atomic.Bool
 	curatedIcons    *curatedIconCache
 	onCuratedLoaded func()
+}
+
+type pluginOpTask struct {
+	pluginUUID string
+	busyMsg    string
+	doneMsg    string
+	errPrefix  string
+	fn         func() error
 }
 
 // NewPluginsTabView constructs the Plugins management tab view.
@@ -78,7 +93,11 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 			return
 		}
 		if mgr := v.session.PluginManager(); mgr != nil {
-			v.runPluginOp("Reloading plugins...", "", "Plugin reload failed: ", mgr.Reload)
+			doneMsg := "Plugins disabled"
+			if checked {
+				doneMsg = "Plugins enabled"
+			}
+			v.runPluginOp("", "Reloading plugins...", doneMsg, "Plugin reload failed: ", mgr.Reload)
 			return
 		}
 		v.Refresh()
@@ -92,7 +111,7 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 			return
 		}
 		mgr := v.session.PluginManager()
-		v.runPluginOp("Reloading plugins...", "Plugins reloaded", "Reload plugins failed: ", mgr.Reload)
+		v.runPluginOp("", "Reloading plugins...", "Plugins reloaded", "Reload plugins failed: ", mgr.Reload)
 	})
 
 	v.openDirBtn = widget.NewButtonWithIcon("Open Plugins Folder", theme.FolderOpenIcon(), func() {
@@ -128,7 +147,7 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 				return
 			}
 			if mgr := v.session.PluginManager(); mgr != nil {
-				v.runPluginOp("Reloading plugins...", "Plugins reloaded", "Reload plugins failed: ", mgr.Reload)
+				v.runPluginOp("", "Reloading plugins...", "Plugins reloaded", "Reload plugins failed: ", mgr.Reload)
 				return
 			}
 			v.Refresh()
@@ -216,44 +235,118 @@ func (v *PluginsTabView) Close() {
 	}
 }
 
-func (v *PluginsTabView) runPluginOp(busyMsg, doneMsg, errPrefix string, fn func() error) {
+func (v *PluginsTabView) runPluginOp(pluginUUID, busyMsg, doneMsg, errPrefix string, fn func() error) {
 	if v.closed.Load() {
 		return
 	}
 	v.busyOps.Add(1)
+	if pluginUUID == "" {
+		v.globalBusyOps.Add(1)
+	} else {
+		if v.busyPlugins == nil {
+			v.busyPlugins = make(map[string]int)
+		}
+		v.busyPlugins[pluginUUID]++
+	}
 	if v.reloadBtn != nil {
 		v.reloadBtn.Disable()
 	}
+	v.Refresh()
 	if busyMsg != "" {
 		v.reportStatus(busyMsg)
 	}
-	go func() {
-		var opErr error
-		defer func() {
-			if r := recover(); r != nil {
-				opErr = fmt.Errorf("recovered panic: %v", r)
-				log.Printf("[PluginsTab] %v\n%s", opErr, debug.Stack())
-			}
-			fyne.Do(func() {
-				remaining := v.busyOps.Add(-1)
-				if v.closed.Load() {
-					return
-				}
-				if remaining <= 0 && v.reloadBtn != nil {
-					v.reloadBtn.Enable()
-				}
-				v.Refresh()
-				if opErr != nil {
-					v.reportStatus(errPrefix + opErr.Error())
-				} else if doneMsg != "" {
-					v.reportStatus(doneMsg)
-				}
-			})
-		}()
-		if fn != nil {
-			opErr = fn()
+
+	task := pluginOpTask{
+		pluginUUID: pluginUUID,
+		busyMsg:    busyMsg,
+		doneMsg:    doneMsg,
+		errPrefix:  errPrefix,
+		fn:         fn,
+	}
+	v.opMu.Lock()
+	v.opQueue = append(v.opQueue, task)
+	startWorker := !v.opRunning
+	if startWorker {
+		v.opRunning = true
+	}
+	v.opMu.Unlock()
+
+	if startWorker {
+		go v.drainPluginOps()
+	}
+}
+
+func (v *PluginsTabView) drainPluginOps() {
+	for {
+		v.opMu.Lock()
+		if len(v.opQueue) == 0 {
+			v.opRunning = false
+			v.opMu.Unlock()
+			return
 		}
-	}()
+		task := v.opQueue[0]
+		v.opQueue[0] = pluginOpTask{}
+		v.opQueue = v.opQueue[1:]
+		v.opMu.Unlock()
+
+		var opErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					opErr = fmt.Errorf("recovered panic: %v", r)
+					log.Printf("[PluginsTab] %v\n%s", opErr, debug.Stack())
+				}
+			}()
+			if task.fn != nil {
+				opErr = task.fn()
+			}
+		}()
+
+		fyne.Do(func() {
+			remaining := v.busyOps.Add(-1)
+			if task.pluginUUID == "" {
+				v.globalBusyOps.Add(-1)
+			} else if v.busyPlugins != nil {
+				v.busyPlugins[task.pluginUUID]--
+				if v.busyPlugins[task.pluginUUID] <= 0 {
+					delete(v.busyPlugins, task.pluginUUID)
+				}
+			}
+			if v.closed.Load() {
+				return
+			}
+			if remaining <= 0 && v.reloadBtn != nil {
+				v.reloadBtn.Enable()
+			}
+			v.Refresh()
+			switch {
+			case opErr != nil:
+				v.reportStatus(task.errPrefix + opErr.Error())
+			case task.doneMsg != "":
+				v.reportStatus(task.doneMsg)
+			case task.busyMsg != "":
+				v.reportStatus("")
+			}
+		})
+	}
+}
+
+func pluginStartupError(mgr *pluginhost.Manager, uuid string) error {
+	if mgr == nil || strings.TrimSpace(uuid) == "" {
+		return nil
+	}
+	for _, st := range mgr.Plugins() {
+		if st.UUID == uuid {
+			if st.State == pluginhost.StatusError {
+				if msg := strings.TrimSpace(st.Error); msg != "" {
+					return errors.New(msg)
+				}
+				return errors.New("plugin failed to start")
+			}
+			return nil
+		}
+	}
+	return nil
 }
 
 // Refresh reloads plugin cards and extra paths from Session/PluginManager.
@@ -354,7 +447,7 @@ func (v *PluginsTabView) refreshExtraPaths(cfg *config.Config) {
 				c.Plugins.ExtraPaths = filtered
 			})
 			if mgr := v.session.PluginManager(); mgr != nil {
-				v.runPluginOp("Reloading plugins...", "Plugins reloaded", "Reload plugins failed: ", mgr.Reload)
+				v.runPluginOp("", "Reloading plugins...", "Plugins reloaded", "Reload plugins failed: ", mgr.Reload)
 				return
 			}
 			v.Refresh()
@@ -488,6 +581,7 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 	}
 
 	var actions []fyne.CanvasObject
+	cardBusy := v.globalBusyOps.Load() > 0 || (p.UUID != "" && v.busyPlugins[p.UUID] > 0)
 	if p.State == pluginhost.StatusAwaitingTrust {
 		trustBtn := widget.NewButtonWithIcon("Review & Approve…", theme.ConfirmIcon(), func() {
 			publisher := p.Author
@@ -503,29 +597,37 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 				p.BinaryPath,
 				p.BinarySHA256,
 			)
+			trustOp := func() error {
+				if err := mgr.TrustNativePlugin(p.UUID); err != nil {
+					return err
+				}
+				return pluginStartupError(mgr, p.UUID)
+			}
 			if v.window != nil {
 				dialog.ShowConfirm("Trust Native Plugin", msg, func(ok bool) {
 					if !ok {
 						return
 					}
-					v.runPluginOp("Starting "+p.Name+"...", "", "Trust failed: ", func() error {
-						return mgr.TrustNativePlugin(p.UUID)
-					})
+					v.runPluginOp(p.UUID, "Starting "+p.Name+"...", "Started "+p.Name, "Trust failed: ", trustOp)
 				}, v.window)
 				return
 			}
-			v.runPluginOp("Starting "+p.Name+"...", "", "Trust failed: ", func() error {
-				return mgr.TrustNativePlugin(p.UUID)
-			})
+			v.runPluginOp(p.UUID, "Starting "+p.Name+"...", "Started "+p.Name, "Trust failed: ", trustOp)
 		})
 		trustBtn.Importance = widget.WarningImportance
+		if cardBusy {
+			trustBtn.Disable()
+		}
 		actions = append(actions, trustBtn)
 	} else if p.Runtime == pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE && p.State != pluginhost.StatusDisabled {
 		revokeBtn := widget.NewButton("Revoke Trust", func() {
-			v.runPluginOp("Revoking trust for "+p.Name+"...", "", "Revoke trust failed: ", func() error {
+			v.runPluginOp(p.UUID, "Revoking trust for "+p.Name+"...", "Revoked trust for "+p.Name, "Revoke trust failed: ", func() error {
 				return mgr.RevokeNativeTrust(p.UUID)
 			})
 		})
+		if cardBusy {
+			revokeBtn.Disable()
+		}
 		actions = append(actions, revokeBtn)
 	}
 
@@ -533,15 +635,26 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 		isDisabled := p.State == pluginhost.StatusDisabled
 		toggleLbl := "Disable"
 		busyLbl := "Disabling " + p.Name + "..."
+		doneLbl := "Disabled " + p.Name
 		if isDisabled {
 			toggleLbl = "Enable"
 			busyLbl = "Enabling " + p.Name + "..."
+			doneLbl = "Enabled " + p.Name
 		}
 		toggleBtn := widget.NewButton(toggleLbl, func() {
-			v.runPluginOp(busyLbl, "", "Plugin update failed: ", func() error {
-				return mgr.SetPluginEnabled(p.UUID, isDisabled)
+			v.runPluginOp(p.UUID, busyLbl, doneLbl, "Plugin update failed: ", func() error {
+				if err := mgr.SetPluginEnabled(p.UUID, isDisabled); err != nil {
+					return err
+				}
+				if isDisabled {
+					return pluginStartupError(mgr, p.UUID)
+				}
+				return nil
 			})
 		})
+		if cardBusy {
+			toggleBtn.Disable()
+		}
 		actions = append(actions, toggleBtn)
 	}
 
@@ -572,19 +685,31 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 
 	if p.State == pluginhost.StatusRunning && p.UUID != "" {
 		reloadPluginBtn := widget.NewButtonWithIcon("Reload", theme.ViewRefreshIcon(), func() {
-			v.runPluginOp("Reloading "+title+"...", "Reloaded "+title, "Reload failed: ", func() error {
-				return mgr.RestartPlugin(p.UUID)
+			v.runPluginOp(p.UUID, "Reloading "+title+"...", "Reloaded "+title, "Reload failed: ", func() error {
+				if err := mgr.RestartPlugin(p.UUID); err != nil {
+					return err
+				}
+				return pluginStartupError(mgr, p.UUID)
 			})
 		})
+		if cardBusy {
+			reloadPluginBtn.Disable()
+		}
 		actions = append(actions, reloadPluginBtn)
 	}
 
 	if p.State == pluginhost.StatusError && p.UUID != "" {
 		restartBtn := widget.NewButtonWithIcon("Restart", theme.ViewRefreshIcon(), func() {
-			v.runPluginOp("Restarting "+title+"...", "Restarted "+title, "Restart failed: ", func() error {
-				return mgr.RestartPlugin(p.UUID)
+			v.runPluginOp(p.UUID, "Restarting "+title+"...", "Restarted "+title, "Restart failed: ", func() error {
+				if err := mgr.RestartPlugin(p.UUID); err != nil {
+					return err
+				}
+				return pluginStartupError(mgr, p.UUID)
 			})
 		})
+		if cardBusy {
+			restartBtn.Disable()
+		}
 		actions = append(actions, restartBtn)
 	}
 

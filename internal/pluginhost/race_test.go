@@ -293,3 +293,37 @@ func TestStopEntryMarksStoppedBeforeClosingBackend(t *testing.T) {
 	_, _, _, err := mgr.runningBackend(ent.uuid)
 	require.Error(t, err)
 }
+
+func TestCleanupPartialPluginStartupClosesBackendAndWS(t *testing.T) {
+	t.Parallel()
+
+	be := &stubClosableBackend{}
+	ent := &pluginEntry{
+		uuid:    "com.example.partial",
+		state:   StatusError,
+		backend: be,
+		logs:    &logBuffer{},
+		ws:      newWSHub(),
+	}
+	ent.ws.Start(ent)
+
+	var fallback pluginBackend
+	cleanupPartialPluginStartup(ent, &fallback)
+
+	require.True(t, be.closed.Load())
+	ent.mu.RLock()
+	require.Nil(t, ent.backend)
+	ent.mu.RUnlock()
+
+	// Fallback backend before ent.backend assignment is also closed cleanly.
+	be2 := &stubClosableBackend{}
+	ent2 := &pluginEntry{
+		uuid: "com.example.partial2",
+		logs: &logBuffer{},
+		ws:   newWSHub(),
+	}
+	var fallback2 pluginBackend = be2
+	cleanupPartialPluginStartup(ent2, &fallback2)
+	require.True(t, be2.closed.Load())
+	require.Nil(t, fallback2)
+}

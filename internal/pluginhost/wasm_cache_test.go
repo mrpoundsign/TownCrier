@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -230,6 +231,106 @@ func TestWasmCompilationCacheLifecycle_InMemoryWaitAndClosedManager(t *testing.T
 	afterCache, afterRelease := mgr.acquireWasmCompilationCache()
 	require.Nil(t, afterCache)
 	require.Nil(t, afterRelease)
+}
+
+func TestCheckDirWritableAndReadOnlySubdirFallback(t *testing.T) {
+	t.Parallel()
+
+	okDir := t.TempDir()
+	require.NoError(t, checkDirWritable(okDir))
+
+	blockingFile := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blockingFile, []byte("x"), 0o600))
+	require.Error(t, checkDirWritable(blockingFile))
+
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		return
+	}
+
+	// Simulate an existing read-only wazero-* cache subdir (where NewCompilationCacheWithDir
+	// succeeds because it only checks existence, not write permissions).
+	cacheRoot := t.TempDir()
+	roSubdir := filepath.Join(cacheRoot, currentWazeroCacheSubdir())
+	require.NoError(t, os.MkdirAll(roSubdir, 0o700))
+	require.NoError(t, os.Chmod(roSubdir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(roSubdir, 0o700) })
+
+	require.Error(t, checkDirWritable(roSubdir))
+
+	mgr := NewManager(Options{
+		KVDBPath:     ":memory:",
+		WasmCacheDir: cacheRoot,
+		Secrets:      secrets.NewMemoryStore(),
+	})
+	defer func() { _ = mgr.Close() }()
+
+	cache, release := mgr.acquireWasmCompilationCache()
+	require.NotNil(t, cache)
+	require.NotNil(t, release)
+	release()
+
+	// Ensure fallback created an in-memory cache rather than writing into the read-only dir.
+	entries, err := os.ReadDir(roSubdir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+func TestWasmBackend_TimedOutCloseDefersRuntimeAndCacheRelease(t *testing.T) {
+	t.Parallel()
+
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+	})
+
+	cache, release := mgr.acquireWasmCompilationCache()
+	require.NotNil(t, cache)
+	require.NotNil(t, release)
+
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	dispCtx, dispCancel := context.WithCancel(lifeCtx)
+	b := &wasmBackend{
+		mgr:            mgr,
+		lifeCtx:        lifeCtx,
+		lifeCancel:     lifeCancel,
+		dispatchCtx:    dispCtx,
+		dispatchCancel: dispCancel,
+		callSem:        make(chan struct{}, 1),
+		releaseCache:   release,
+		timers:         make(map[string]wasmTimerHandle),
+	}
+
+	// Hold callSem to simulate an in-flight synchronous host call that ignores cancellation.
+	require.NoError(t, b.acquireCallLock(context.Background()))
+
+	err := b.Close()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, b.deferredClose.Load())
+	require.False(t, b.closed)
+
+	// Manager.Close must wait for the still-held cache reference until the active call unwinds.
+	mgrCloseDone := make(chan error, 1)
+	go func() {
+		mgrCloseDone <- mgr.Close()
+	}()
+	select {
+	case closeErr := <-mgrCloseDone:
+		t.Fatalf("expected Manager.Close to wait for deferred WASM close, returned early: %v", closeErr)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Releasing the call lock must finalize closeRuntimeOnly() and release the cache ref.
+	b.releaseCallLock()
+
+	select {
+	case closeErr := <-mgrCloseDone:
+		require.NoError(t, closeErr)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Manager.Close after deferred WASM close released cache ref")
+	}
+
+	require.True(t, b.closed)
+	require.Nil(t, b.releaseCache)
 }
 
 func TestWasmCompilationCachePersistenceFallbackAndPruneE2E(t *testing.T) {

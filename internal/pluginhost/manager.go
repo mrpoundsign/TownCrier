@@ -493,6 +493,36 @@ func (m *Manager) reloadPlugin(pluginUUID string) error {
 	return nil
 }
 
+func cleanupPartialPluginStartup(ent *pluginEntry, fallbackBackend *pluginBackend) {
+	if ent == nil {
+		return
+	}
+	ent.mu.Lock()
+	be := ent.backend
+	ent.backend = nil
+	ent.mu.Unlock()
+	if be == nil && fallbackBackend != nil {
+		be = *fallbackBackend
+		*fallbackBackend = nil
+	}
+	if ent.ws != nil {
+		ent.ws.Stop()
+	}
+	if be != nil {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[PluginHost] recovered panic closing partial backend: %v\n%s", r, debug.Stack())
+				}
+			}()
+			_ = be.Close()
+		}()
+	}
+	if ent.ws != nil {
+		ent.ws.Wait()
+	}
+}
+
 func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEntry) {
 	ent = &pluginEntry{
 		mgr:        m,
@@ -504,7 +534,10 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEnt
 		logs:       &logBuffer{},
 		ws:         newWSHub(),
 	}
-	defer recoverPluginPanic(ent, m, "loadWasmEntry", nil)
+	var startedBackend pluginBackend
+	defer recoverPluginPanic(ent, m, "loadWasmEntry", func(_ string) {
+		cleanupPartialPluginStartup(ent, &startedBackend)
+	})
 
 	wasmBytes, err := os.ReadFile(path)
 	if err != nil {
@@ -533,19 +566,23 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEnt
 		ent.setError(apiErr)
 		return ent
 	}
+	startedBackend = be
 	if apiErr := CheckMinTownCrierVersion(manifest.GetMinTowncrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
+		startedBackend = nil
 		_ = be.Close()
 		ent.setError(apiErr)
 		return ent
 	}
 
 	if isPluginDisabled(cfg, ent.uuid) {
+		startedBackend = nil
 		_ = be.Close()
 		ent.state = StatusDisabled
 		return ent
 	}
 
 	ent.backend = be
+	startedBackend = nil
 	ent.ws.Start(ent)
 	if err := m.initBackend(ent, be); err != nil {
 		ent.ws.Stop()
@@ -575,7 +612,10 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) (ent *plu
 		logs:       &logBuffer{},
 		ws:         newWSHub(),
 	}
-	defer recoverPluginPanic(ent, m, "loadNativeEntry", nil)
+	var startedBackend pluginBackend
+	defer recoverPluginPanic(ent, m, "loadNativeEntry", func(_ string) {
+		cleanupPartialPluginStartup(ent, &startedBackend)
+	})
 
 	desc, binPath, shaHex, err := parseNativeDescriptor(jsonPath)
 	if desc.UUID != "" {
@@ -651,13 +691,16 @@ func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) (ent *plu
 		ent.setError(apiErr)
 		return ent
 	}
+	startedBackend = be
 	if apiErr := CheckMinTownCrierVersion(manifest.GetMinTowncrierVersion(), m.opts.Callbacks.AppVersion); apiErr != nil {
+		startedBackend = nil
 		_ = be.Close()
 		ent.setError(apiErr)
 		return ent
 	}
 
 	ent.backend = be
+	startedBackend = nil
 	ent.ws.Start(ent)
 	if err := m.initBackend(ent, be); err != nil {
 		ent.ws.Stop()

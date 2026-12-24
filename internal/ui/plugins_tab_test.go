@@ -482,7 +482,9 @@ func TestPluginsTabReloadRunsOffUIThread(t *testing.T) {
 	var statuses []string
 	asyncDone := make(chan struct{}, 1)
 	reloadedDone := make(chan struct{}, 1)
+	op2Done := make(chan struct{}, 1)
 	panicDone := make(chan struct{}, 1)
+	clearDone := make(chan struct{}, 1)
 	tab := NewPluginsTabView(w, sess, func(msg string) {
 		statusMu.Lock()
 		statuses = append(statuses, msg)
@@ -496,6 +498,16 @@ func TestPluginsTabReloadRunsOffUIThread(t *testing.T) {
 		case msg == "Plugins reloaded":
 			select {
 			case reloadedDone <- struct{}{}:
+			default:
+			}
+		case msg == "Op2 done":
+			select {
+			case op2Done <- struct{}{}:
+			default:
+			}
+		case msg == "":
+			select {
+			case clearDone <- struct{}{}:
 			default:
 			}
 		case strings.HasPrefix(msg, "Panic failed: "):
@@ -519,7 +531,7 @@ func TestPluginsTabReloadRunsOffUIThread(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	fyne.DoAndWait(func() {
-		tab.runPluginOp("Reloading plugins...", "Async op complete", "Reload failed: ", func() error {
+		tab.runPluginOp("", "Reloading plugins...", "Async op complete", "Reload failed: ", func() error {
 			close(started)
 			<-release
 			return nil
@@ -551,9 +563,58 @@ func TestPluginsTabReloadRunsOffUIThread(t *testing.T) {
 	}
 	require.False(t, isReloadDisabled())
 
+	// Empty doneMsg must clear busy status rather than leaving it stuck on screen.
+	fyne.DoAndWait(func() {
+		tab.runPluginOp("com.example.clear", "Working...", "", "Failed: ", func() error {
+			return nil
+		})
+	})
+	select {
+	case <-clearDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for empty doneMsg to clear busy status")
+	}
+	require.False(t, isReloadDisabled())
+
+	// Multiple queued per-plugin ops must execute strictly in FIFO submission order.
+	var orderMu sync.Mutex
+	var order []string
+	op1Started := make(chan struct{})
+	releaseOp1 := make(chan struct{})
+	fyne.DoAndWait(func() {
+		tab.runPluginOp("com.example.fifo", "Op1...", "Op1 done", "Op1 failed: ", func() error {
+			close(op1Started)
+			<-releaseOp1
+			orderMu.Lock()
+			order = append(order, "first")
+			orderMu.Unlock()
+			return nil
+		})
+		tab.runPluginOp("com.example.fifo", "Op2...", "Op2 done", "Op2 failed: ", func() error {
+			orderMu.Lock()
+			order = append(order, "second")
+			orderMu.Unlock()
+			return nil
+		})
+	})
+	select {
+	case <-op1Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first queued op")
+	}
+	close(releaseOp1)
+	select {
+	case <-op2Done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second queued op")
+	}
+	orderMu.Lock()
+	require.Equal(t, []string{"first", "second"}, order)
+	orderMu.Unlock()
+
 	// Panic inside background plugin op must recover cleanly and re-enable reloadBtn.
 	fyne.DoAndWait(func() {
-		tab.runPluginOp("Panicking...", "Should not succeed", "Panic failed: ", func() error {
+		tab.runPluginOp("", "Panicking...", "Should not succeed", "Panic failed: ", func() error {
 			panic("simulated plugin op crash")
 		})
 	})
@@ -570,4 +631,33 @@ func TestPluginsTabReloadRunsOffUIThread(t *testing.T) {
 	require.Contains(t, gotStatuses, "Reloading plugins...")
 	require.Contains(t, gotStatuses, "Async op complete")
 	require.Contains(t, gotStatuses, "Plugins reloaded")
+}
+
+func TestPluginStartupErrorDetectsFailedPlugin(t *testing.T) {
+	tmpDir := t.TempDir()
+	wasmDir := filepath.Join(tmpDir, "wasm")
+	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(wasmDir, "broken.wasm"), []byte("not-valid-wasm"), 0o644))
+
+	cfg := config.DefaultConfig()
+	mgr := pluginhost.NewManager(pluginhost.Options{
+		BaseDir:  tmpDir,
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: pluginhost.HostCallbacks{
+			GetConfig: func() *config.Config { return cfg.Clone() },
+		},
+	})
+	require.NoError(t, mgr.Start())
+	defer func() { _ = mgr.Close() }()
+
+	// Invalid WASM fails before manifest UUID is populated, so create a bad native plugin with a known UUID.
+	badNativeDir := filepath.Join(tmpDir, "native", "broken-native")
+	require.NoError(t, os.MkdirAll(badNativeDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(badNativeDir, "plugin.json"), []byte(`{"uuid":"com.example.broken","name":"Broken","binary":"missing.exe"}`), 0o644))
+	require.NoError(t, mgr.Reload())
+
+	err := pluginStartupError(mgr, "com.example.broken")
+	require.Error(t, err)
+	require.NoError(t, pluginStartupError(mgr, "com.example.nonexistent"))
 }
