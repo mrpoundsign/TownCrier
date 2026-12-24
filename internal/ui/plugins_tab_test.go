@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -460,4 +461,113 @@ func TestPluginSettingsForm_FileFieldRendersEntryAndBrowseButton(t *testing.T) {
 	require.Empty(t, cfg.Plugins.PluginSettings[uuid]["export_dir"])
 	_, stillApproved := cfg.Plugins.ApprovedExportPaths[uuid]["export_dir"]
 	require.False(t, stillApproved, "Reset Defaults must clear ApprovedExportPaths for FILE settings")
+}
+
+func TestPluginsTabReloadRunsOffUIThread(t *testing.T) {
+	fyneApp := test.NewApp()
+	defer fyneApp.Quit()
+	w := fyneApp.NewWindow("TestAsyncPluginReload")
+
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
+	store, err := config.NewFileStore(loc)
+	require.NoError(t, err)
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), store)
+	defer func() { _ = sess.Close() }()
+	require.NoError(t, sess.PluginManager().Start())
+
+	var statusMu sync.Mutex
+	var statuses []string
+	asyncDone := make(chan struct{}, 1)
+	reloadedDone := make(chan struct{}, 1)
+	panicDone := make(chan struct{}, 1)
+	tab := NewPluginsTabView(w, sess, func(msg string) {
+		statusMu.Lock()
+		statuses = append(statuses, msg)
+		statusMu.Unlock()
+		switch {
+		case msg == "Async op complete":
+			select {
+			case asyncDone <- struct{}{}:
+			default:
+			}
+		case msg == "Plugins reloaded":
+			select {
+			case reloadedDone <- struct{}{}:
+			default:
+			}
+		case strings.HasPrefix(msg, "Panic failed: "):
+			select {
+			case panicDone <- struct{}{}:
+			default:
+			}
+		}
+	})
+	_ = tab.Build()
+	defer tab.Close()
+
+	isReloadDisabled := func() bool {
+		var disabled bool
+		fyne.DoAndWait(func() {
+			disabled = tab.reloadBtn.Disabled()
+		})
+		return disabled
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	fyne.DoAndWait(func() {
+		tab.runPluginOp("Reloading plugins...", "Async op complete", "Reload failed: ", func() error {
+			close(started)
+			<-release
+			return nil
+		})
+	})
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected async plugin op to start off the UI thread")
+	}
+	require.True(t, isReloadDisabled(), "reloadBtn should be disabled while background op is running")
+
+	close(release)
+	select {
+	case <-asyncDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async plugin op completion")
+	}
+	require.False(t, isReloadDisabled(), "reloadBtn should be re-enabled after async op completes")
+
+	fyne.DoAndWait(func() {
+		test.Tap(tab.reloadBtn)
+	})
+	select {
+	case <-reloadedDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Reload All completion")
+	}
+	require.False(t, isReloadDisabled())
+
+	// Panic inside background plugin op must recover cleanly and re-enable reloadBtn.
+	fyne.DoAndWait(func() {
+		tab.runPluginOp("Panicking...", "Should not succeed", "Panic failed: ", func() error {
+			panic("simulated plugin op crash")
+		})
+	})
+	select {
+	case <-panicDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for recovered panic status")
+	}
+	require.False(t, isReloadDisabled())
+
+	statusMu.Lock()
+	gotStatuses := slices.Clone(statuses)
+	statusMu.Unlock()
+	require.Contains(t, gotStatuses, "Reloading plugins...")
+	require.Contains(t, gotStatuses, "Async op complete")
+	require.Contains(t, gotStatuses, "Plugins reloaded")
 }

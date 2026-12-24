@@ -3,8 +3,13 @@ package pluginhost
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -93,4 +98,198 @@ func TestManagerConcurrentAccessSubscriptionsKVAndCloseRace(t *testing.T) {
 
 	wg.Wait()
 	require.NoError(t, mgr.Close())
+}
+
+func TestRestartPlugin_ConcurrentDispatchAndOverlayIsolation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Go compiler WASM build in -short mode")
+	}
+
+	root := repoRootFromPluginHost(t)
+	baseDir := t.TempDir()
+	wasmDir := filepath.Join(baseDir, "wasm")
+	require.NoError(t, os.MkdirAll(wasmDir, 0o755))
+	wasmOut := filepath.Join(wasmDir, "wasm-greeter.wasm")
+
+	cmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", wasmOut, "./examples/plugins/wasm-greeter")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "build wasm-greeter failed: %s", string(out))
+
+	cfg := config.DefaultConfig()
+	mgr := NewManager(Options{
+		BaseDir:      baseDir,
+		KVDBPath:     ":memory:",
+		WasmCacheDir: filepath.Join(t.TempDir(), "wasm-cache"),
+		Secrets:      secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			AppVersion: "v1.0.0-test",
+			GetConfig:  func() *config.Config { return cfg.Clone() },
+		},
+	})
+	require.NoError(t, mgr.Start())
+	defer func() { _ = mgr.Close() }()
+
+	const greeterUUID = "com.github.mrpoundsign.towncrier.examples.wasm-greeter"
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	stopReaders := make(chan struct{})
+	for r := range 3 {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			i := 0
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				mgr.DispatchStreamEvent(&chat.Event{
+					ID:       fmt.Sprintf("ev-%d-%d", workerID, i),
+					Platform: "twitch",
+					UserName: "viewer1",
+					Text:     "hello",
+				})
+				_, _, _, _ = mgr.GetOverlayAsset(ctx, greeterUUID, "index.html")
+				_, _ = mgr.RenderView(ctx, greeterUUID, "main")
+				i++
+			}
+		}(r)
+	}
+
+	for range 3 {
+		require.NoError(t, mgr.RestartPlugin(greeterUUID))
+	}
+	close(stopReaders)
+	wg.Wait()
+
+	var found *PluginStatus
+	for _, st := range mgr.Plugins() {
+		if st.UUID == greeterUUID {
+			cp := st
+			found = &cp
+			break
+		}
+	}
+	require.NotNil(t, found)
+	require.Equal(t, StatusRunning, found.State, "expected running after concurrent restarts, err=%s", found.Error)
+}
+
+func TestHostCallPanicRecovery(t *testing.T) {
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			OnSpeak: func(_ SpeakRequest) error {
+				panic("boom in host callback")
+			},
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	ent := &pluginEntry{
+		mgr:   mgr,
+		uuid:  "com.example.panic",
+		state: StatusRunning,
+		logs:  &logBuffer{},
+		manifest: &pluginv1.Manifest{
+			Uuid:        "com.example.panic",
+			Permissions: &pluginv1.Permissions{SpeakTts: true},
+		},
+	}
+
+	resp := mgr.handleHostCall(context.Background(), ent, &pluginv1.PluginEnvelope{
+		Payload: &pluginv1.PluginEnvelope_Speak{
+			Speak: &pluginv1.SpeakRequest{Text: "hello"},
+		},
+	})
+	require.NotNil(t, resp)
+	require.False(t, resp.GetOk())
+	require.NotNil(t, resp.GetError())
+	require.Equal(t, pluginv1.ErrorCode_ERROR_CODE_INTERNAL, resp.GetError().GetCode())
+	require.Contains(t, resp.GetError().GetMessage(), "recovered panic in handleHostCall")
+	require.NotEmpty(t, ent.logs.Snapshot())
+}
+
+func TestNotifyStatusChangePanicIsolation(t *testing.T) {
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+		Callbacks: HostCallbacks{
+			OnStatusChange: func() {
+				panic("boom in OnStatusChange")
+			},
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	var healthyCalls atomic.Int32
+	unsubPanic := mgr.SubscribeStatusChange(func() {
+		panic("boom in listener")
+	})
+	defer unsubPanic()
+	unsubHealthy := mgr.SubscribeStatusChange(func() {
+		healthyCalls.Add(1)
+	})
+	defer unsubHealthy()
+
+	require.NotPanics(t, func() {
+		mgr.notifyStatusChange()
+	})
+	require.Equal(t, int32(1), healthyCalls.Load())
+}
+
+type stubClosableBackend struct {
+	closed atomic.Bool
+}
+
+func (s *stubClosableBackend) Dispatch(context.Context, *pluginv1.HostEnvelope) (*pluginv1.PluginEnvelope, error) {
+	return &pluginv1.PluginEnvelope{}, nil
+}
+
+func (s *stubClosableBackend) SetTimer(string, string, uint32) *pluginv1.APIError { return nil }
+
+func (s *stubClosableBackend) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+func TestStopEntryMarksStoppedBeforeClosingBackend(t *testing.T) {
+	mgr := NewManager(Options{
+		KVDBPath: ":memory:",
+		Secrets:  secrets.NewMemoryStore(),
+	})
+	defer func() { _ = mgr.Close() }()
+
+	be := &stubClosableBackend{}
+	ent := &pluginEntry{
+		mgr:     mgr,
+		uuid:    "com.example.stub",
+		state:   StatusRunning,
+		backend: be,
+		logs:    &logBuffer{},
+		ws:      newWSHub(),
+	}
+	ent.startEventWorker()
+
+	mgr.mu.Lock()
+	mgr.entries[ent.uuid] = ent
+	mgr.mu.Unlock()
+
+	stopEntry(ent)
+	require.True(t, be.closed.Load())
+
+	ent.mu.RLock()
+	st := ent.state
+	gotBe := ent.backend
+	ent.mu.RUnlock()
+	require.Equal(t, StatusStopped, st)
+	require.Nil(t, gotBe)
+
+	_, _, _, err := mgr.runningBackend(ent.uuid)
+	require.Error(t, err)
 }

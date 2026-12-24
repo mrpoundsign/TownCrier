@@ -1,15 +1,43 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
+type customOnlyLocationStore struct {
+	loc string
+}
+
+func (s customOnlyLocationStore) Load() (*Config, error) { return DefaultConfig(), nil }
+func (s customOnlyLocationStore) Save(*Config) error     { return nil }
+func (s customOnlyLocationStore) Location() string       { return s.loc }
+
 func TestProductionLocations_RefusesInTests(t *testing.T) {
 	loc, err := ProductionLocations()
 	if err == nil {
 		t.Fatalf("expected ProductionLocations to fail with error during tests, got loc: %+v", loc)
+	}
+}
+
+func TestProductionCacheDirResolution(t *testing.T) {
+	tmpRoot := t.TempDir()
+	cfgPath := filepath.Join(tmpRoot, "roaming", "com.github.mrpoundsign.towncrier", "config.json")
+	localBase := filepath.Join(tmpRoot, "local")
+
+	got := productionCacheDir(cfgPath, func() (string, error) { return localBase, nil })
+	want := filepath.Join(localBase, "com.github.mrpoundsign.towncrier", "cache")
+	if got != want {
+		t.Errorf("expected local cache dir %q, got %q", want, got)
+	}
+
+	// Falls back alongside configPath when UserCacheDir fails or returns empty.
+	fallback := productionCacheDir(cfgPath, func() (string, error) { return "", errors.New("unavailable") })
+	wantFallback := filepath.Join(filepath.Dir(cfgPath), "cache")
+	if fallback != wantFallback {
+		t.Errorf("expected fallback cache dir %q, got %q", wantFallback, fallback)
 	}
 }
 
@@ -22,6 +50,10 @@ func TestTestLocations_ValidatesPath(t *testing.T) {
 	expected := filepath.Join(tmpDir, "config.json")
 	if loc.ConfigPath() != expected {
 		t.Errorf("expected ConfigPath %q, got %q", expected, loc.ConfigPath())
+	}
+	expectedCache := filepath.Join(tmpDir, "cache")
+	if loc.CacheDir() != expectedCache {
+		t.Errorf("expected CacheDir %q, got %q", expectedCache, loc.CacheDir())
 	}
 
 	defer func() {
@@ -51,6 +83,39 @@ func TestCustomLocations_ValidatesPath(t *testing.T) {
 	expected := filepath.Join(tmpDir, "config.json")
 	if loc.ConfigPath() != expected {
 		t.Errorf("expected ConfigPath %q, got %q", expected, loc.ConfigPath())
+	}
+	expectedCache := filepath.Join(tmpDir, "cache")
+	if loc.CacheDir() != expectedCache {
+		t.Errorf("expected CacheDir %q, got %q", expectedCache, loc.CacheDir())
+	}
+}
+
+func TestStoreCacheDir(t *testing.T) {
+	if got := StoreCacheDir(nil); got != "" {
+		t.Errorf("expected empty cache dir for nil store, got %q", got)
+	}
+	if got := StoreCacheDir(NewMemoryStore(nil)); got != "" {
+		t.Errorf("expected empty cache dir for MemoryStore, got %q", got)
+	}
+	if got := MemoryLocations().CacheDir(); got != "" {
+		t.Errorf("expected empty cache dir for MemoryLocations, got %q", got)
+	}
+
+	tmpDir := t.TempDir()
+	fs, err := NewFileStore(TestLocations(tmpDir))
+	if err != nil {
+		t.Fatalf("NewFileStore failed: %v", err)
+	}
+	want := filepath.Join(tmpDir, "cache")
+	if got := StoreCacheDir(fs); got != want {
+		t.Errorf("expected FileStore StoreCacheDir %q, got %q", want, got)
+	}
+
+	// Custom Store wrapper without CacheDir() falls back to <dir>/cache alongside Location().
+	wrapped := customOnlyLocationStore{loc: filepath.Join(tmpDir, "nested", "config.json")}
+	wantWrapped := filepath.Join(tmpDir, "nested", "cache")
+	if got := StoreCacheDir(wrapped); got != wantWrapped {
+		t.Errorf("expected wrapped StoreCacheDir %q, got %q", wantWrapped, got)
 	}
 }
 

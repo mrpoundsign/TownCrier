@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,10 +19,28 @@ type Store interface {
 // Locations specifies physical filesystem paths and persistence modes for configuration.
 type Locations struct {
 	configPath string
+	cacheDir   string
 	isMemory   bool
 }
 
-// ProductionLocations resolves the host user's standard configuration path (%APPDATA% / ~/.config).
+// productionCacheDir resolves the machine-local cache directory for production runs
+// (%LOCALAPPDATA%\com.github.mrpoundsign.towncrier\cache on Windows,
+// ~/.cache/com.github.mrpoundsign.towncrier/cache on Linux/macOS), falling back to
+// a sibling cache directory alongside configPath if UserCacheDir is unavailable.
+func productionCacheDir(configPath string, userCacheDirFn func() (string, error)) string {
+	if userCacheDirFn != nil {
+		if base, err := userCacheDirFn(); err == nil && strings.TrimSpace(base) != "" {
+			return filepath.Join(base, "com.github.mrpoundsign.towncrier", "cache")
+		}
+	}
+	if strings.TrimSpace(configPath) != "" {
+		return filepath.Join(filepath.Dir(configPath), "cache")
+	}
+	return ""
+}
+
+// ProductionLocations resolves the host user's standard configuration path (%APPDATA% / ~/.config)
+// and machine-local cache directory (%LOCALAPPDATA% / ~/.cache).
 // In test environments, it returns an error to prevent tests from touching real user configs.
 func ProductionLocations() (*Locations, error) {
 	if testing.Testing() {
@@ -31,7 +50,10 @@ func ProductionLocations() (*Locations, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Locations{configPath: path}, nil
+	return &Locations{
+		configPath: path,
+		cacheDir:   productionCacheDir(path, os.UserCacheDir),
+	}, nil
 }
 
 // TestLocations creates an isolated configuration location inside an explicit test directory.
@@ -41,6 +63,7 @@ func TestLocations(dir string) *Locations {
 	}
 	return &Locations{
 		configPath: filepath.Join(dir, "config.json"),
+		cacheDir:   filepath.Join(dir, "cache"),
 	}
 }
 
@@ -57,6 +80,7 @@ func CustomLocations(dir string) (*Locations, error) {
 	}
 	return &Locations{
 		configPath: filepath.Join(absDir, "config.json"),
+		cacheDir:   filepath.Join(absDir, "cache"),
 	}, nil
 }
 
@@ -73,6 +97,20 @@ func (l *Locations) ConfigPath() string {
 		return ""
 	}
 	return l.configPath
+}
+
+// CacheDir returns the configured machine-local cache directory, or an empty string if in-memory.
+func (l *Locations) CacheDir() string {
+	if l == nil || l.isMemory {
+		return ""
+	}
+	if strings.TrimSpace(l.cacheDir) != "" {
+		return l.cacheDir
+	}
+	if strings.TrimSpace(l.configPath) != "" {
+		return filepath.Join(filepath.Dir(l.configPath), "cache")
+	}
+	return ""
 }
 
 // IsMemory returns true if this location does not persist to disk.
@@ -112,6 +150,32 @@ func (s *FileStore) Save(cfg *Config) error {
 // Location returns the filesystem path of the configuration file.
 func (s *FileStore) Location() string {
 	return s.loc.configPath
+}
+
+// CacheDir returns the machine-local cache directory associated with this FileStore.
+func (s *FileStore) CacheDir() string {
+	if s == nil || s.loc == nil {
+		return ""
+	}
+	return s.loc.CacheDir()
+}
+
+// StoreCacheDir returns the cache directory for store, or an empty string for nil/in-memory stores.
+func StoreCacheDir(store Store) string {
+	if store == nil {
+		return ""
+	}
+	type cacheDirProvider interface {
+		CacheDir() string
+	}
+	if p, ok := store.(cacheDirProvider); ok {
+		return strings.TrimSpace(p.CacheDir())
+	}
+	loc := strings.TrimSpace(store.Location())
+	if loc != "" && !strings.EqualFold(loc, "memory") && !strings.EqualFold(loc, ":memory:") {
+		return filepath.Join(filepath.Dir(loc), "cache")
+	}
+	return ""
 }
 
 // MemoryStore implements Store completely in-memory with zero disk interaction.

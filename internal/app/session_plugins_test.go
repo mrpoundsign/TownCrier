@@ -261,13 +261,18 @@ func TestSessionPluginManagerIsolationAndLifecycle(t *testing.T) {
 
 	require.NoError(t, sess.Stop())
 
-	// Explicit TestLocations uses isolated temp dir, never production %APPDATA%
-	loc := config.TestLocations(t.TempDir())
+	// Memory-backed sessions stay strictly in-memory for WASM compilation cache too.
+	require.Empty(t, sess.PluginManager().WasmCacheDir())
+
+	// Explicit TestLocations uses isolated temp dir, never production %APPDATA% or %LOCALAPPDATA%
+	tmpDir := t.TempDir()
+	loc := config.TestLocations(tmpDir)
 	fileStore, err := config.NewFileStore(loc)
 	require.NoError(t, err)
 	sess2 := NewSession(config.DefaultConfig(), secrets.NewMemoryStore(), fileStore)
 	defer func() { _ = sess2.Close() }()
 	require.NotEmpty(t, sess2.PluginManager().BaseDir())
+	require.Equal(t, filepath.Join(tmpDir, "cache", "wasm"), sess2.PluginManager().WasmCacheDir())
 }
 
 func TestSessionPluginOverlayStylePersistence(t *testing.T) {

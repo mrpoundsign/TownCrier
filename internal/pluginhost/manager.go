@@ -10,15 +10,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/tetratelabs/wazero"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
@@ -37,6 +40,7 @@ type pluginBackend interface {
 
 type pluginEntry struct {
 	mu           sync.RWMutex
+	mgr          *Manager
 	instanceID   uint64
 	uuid         string
 	name         string
@@ -59,6 +63,7 @@ type pluginEntry struct {
 	eventMu       sync.Mutex
 	eventCh       chan *pluginv1.OnEventRequest
 	stopEv        chan struct{}
+	workerDone    chan struct{}
 	eventsHandled atomic.Uint64
 }
 
@@ -78,6 +83,28 @@ func (e *pluginEntry) setError(apiErr *pluginv1.APIError) {
 	e.mu.Unlock()
 }
 
+func recoverPluginPanic(ent *pluginEntry, mgr *Manager, op string, onRecover func(msg string)) {
+	if r := recover(); r != nil {
+		msg := fmt.Sprintf("recovered panic in %s: %v", op, r)
+		log.Printf("[PluginHost] %s\n%s", msg, debug.Stack())
+		if ent != nil && ent.logs != nil {
+			ent.logs.Append(msg)
+		}
+		if onRecover != nil {
+			onRecover(msg)
+		}
+		if ent != nil {
+			ent.setError(&pluginv1.APIError{
+				Code:    pluginv1.ErrorCode_ERROR_CODE_INTERNAL,
+				Message: msg,
+			})
+			if mgr != nil {
+				go mgr.notifyStatusChange()
+			}
+		}
+	}
+}
+
 func (e *pluginEntry) startEventWorker() {
 	e.eventMu.Lock()
 	defer e.eventMu.Unlock()
@@ -86,10 +113,14 @@ func (e *pluginEntry) startEventWorker() {
 	}
 	ch := make(chan *pluginv1.OnEventRequest, eventQueueSize)
 	stop := make(chan struct{})
+	done := make(chan struct{})
 	e.eventCh = ch
 	e.stopEv = stop
+	e.workerDone = done
 
 	go func() {
+		defer close(done)
+		defer recoverPluginPanic(e, e.mgr, "eventWorker", nil)
 		for {
 			select {
 			case <-stop:
@@ -117,15 +148,18 @@ func (e *pluginEntry) startEventWorker() {
 	}()
 }
 
-func (e *pluginEntry) stopEventWorker() {
+func (e *pluginEntry) stopEventWorker() <-chan struct{} {
 	e.eventMu.Lock()
 	stop := e.stopEv
+	done := e.workerDone
 	e.stopEv = nil
 	e.eventCh = nil
+	e.workerDone = nil
 	e.eventMu.Unlock()
 	if stop != nil {
 		close(stop)
 	}
+	return done
 }
 
 func (e *pluginEntry) enqueueEvent(ev *pluginv1.OnEventRequest) {
@@ -151,6 +185,11 @@ type Manager struct {
 	httpClient *http.Client
 	kvStore    *KVStore
 	closed     bool
+
+	wasmCacheMu     sync.Mutex
+	wasmCache       wazero.CompilationCache
+	wasmCacheClosed bool
+	wasmCacheWG     sync.WaitGroup
 
 	entries     map[string]*pluginEntry // keyed by UUID (or path on pre-manifest load errors)
 	instanceSeq atomic.Uint64
@@ -184,6 +223,11 @@ func NewManager(opts Options) *Manager {
 // BaseDir returns the configured plugins base directory.
 func (m *Manager) BaseDir() string {
 	return m.opts.BaseDir
+}
+
+// WasmCacheDir returns the configured persistent WASM compilation cache directory (empty if in-memory only).
+func (m *Manager) WasmCacheDir() string {
+	return m.opts.WasmCacheDir
 }
 
 // Start discovers and starts all enabled, trusted plugins.
@@ -232,10 +276,7 @@ func (m *Manager) reloadLocked() error {
 			key = "err:" + wp
 		}
 		if _, dup := newEntries[key]; dup {
-			ent.stopEventWorker()
-			if ent.backend != nil {
-				_ = ent.backend.Close()
-			}
+			stopEntry(ent)
 			continue
 		}
 		markPluginAdmitted(ent)
@@ -249,10 +290,7 @@ func (m *Manager) reloadLocked() error {
 			key = "err:" + np
 		}
 		if _, dup := newEntries[key]; dup {
-			ent.stopEventWorker()
-			if ent.backend != nil {
-				_ = ent.backend.Close()
-			}
+			stopEntry(ent)
 			continue
 		}
 		markPluginAdmitted(ent)
@@ -267,7 +305,7 @@ func (m *Manager) reloadLocked() error {
 	return nil
 }
 
-// Close shuts down all plugin runtimes and closes the KV SQLite database.
+// Close shuts down all plugin runtimes, releases the shared WASM compilation cache, and closes the KV SQLite database.
 func (m *Manager) Close() error {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
@@ -280,21 +318,35 @@ func (m *Manager) Close() error {
 	m.closed = true
 	m.mu.Unlock()
 
+	m.markWasmCacheClosed()
 	m.stopAllEntries()
-	return m.kvStore.Close()
+	cacheErr := m.closeWasmCompilationCache()
+	kvErr := m.kvStore.Close()
+	return errors.Join(cacheErr, kvErr)
 }
 
 func stopEntry(ent *pluginEntry) {
 	if ent == nil {
 		return
 	}
-	ent.stopEventWorker()
-	ent.stopWS()
-	ent.mu.RLock()
+	ent.mu.Lock()
+	ent.state = StatusStopped
 	be := ent.backend
-	ent.mu.RUnlock()
+	ent.backend = nil
+	ent.mu.Unlock()
+
+	done := ent.stopEventWorker()
+	ent.stopWS()
 	if be != nil {
 		_ = be.Close()
+	}
+	if done != nil {
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
 	if ent.ws != nil {
 		ent.ws.Wait()
@@ -408,6 +460,7 @@ func (m *Manager) reloadPlugin(pluginUUID string) error {
 			stopEntry(newEnt)
 			msg := fmt.Sprintf("plugin UUID collision: %q is already loaded from %s", newKey, existingPath)
 			errEnt := &pluginEntry{
+				mgr:        m,
 				instanceID: m.instanceSeq.Add(1),
 				uuid:       uuid,
 				name:       oldName,
@@ -440,16 +493,18 @@ func (m *Manager) reloadPlugin(pluginUUID string) error {
 	return nil
 }
 
-func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
-	ent := &pluginEntry{
+func (m *Manager) loadWasmEntry(path string, cfg *config.Config) (ent *pluginEntry) {
+	ent = &pluginEntry{
+		mgr:        m,
 		instanceID: m.instanceSeq.Add(1),
 		name:       filepath.Base(path),
-		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
-		path:    path,
-		state:   StatusError,
-		logs:    &logBuffer{},
-		ws:      newWSHub(),
+		runtime:    pluginv1.RuntimeKind_RUNTIME_KIND_WASM,
+		path:       path,
+		state:      StatusError,
+		logs:       &logBuffer{},
+		ws:         newWSHub(),
 	}
+	defer recoverPluginPanic(ent, m, "loadWasmEntry", nil)
 
 	wasmBytes, err := os.ReadFile(path)
 	if err != nil {
@@ -509,16 +564,18 @@ func (m *Manager) loadWasmEntry(path string, cfg *config.Config) *pluginEntry {
 	return ent
 }
 
-func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) *pluginEntry {
-	ent := &pluginEntry{
+func (m *Manager) loadNativeEntry(jsonPath string, cfg *config.Config) (ent *pluginEntry) {
+	ent = &pluginEntry{
+		mgr:        m,
 		instanceID: m.instanceSeq.Add(1),
 		name:       filepath.Base(filepath.Dir(jsonPath)),
-		runtime: pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE,
-		path:    jsonPath,
-		state:   StatusError,
-		logs:    &logBuffer{},
-		ws:      newWSHub(),
+		runtime:    pluginv1.RuntimeKind_RUNTIME_KIND_NATIVE,
+		path:       jsonPath,
+		state:      StatusError,
+		logs:       &logBuffer{},
+		ws:         newWSHub(),
 	}
+	defer recoverPluginPanic(ent, m, "loadNativeEntry", nil)
 
 	desc, binPath, shaHex, err := parseNativeDescriptor(jsonPath)
 	if desc.UUID != "" {
@@ -1233,10 +1290,20 @@ func (m *Manager) RunPluginAction(ctx context.Context, pluginUUID, actionID stri
 	return ra.GetContinueChain(), updated, nil
 }
 
-func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pluginv1.PluginEnvelope) *pluginv1.HostCallResponse {
+func (m *Manager) handleHostCall(ctx context.Context, ent *pluginEntry, pEnv *pluginv1.PluginEnvelope) (resp *pluginv1.HostCallResponse) {
 	if ent == nil || pEnv == nil {
 		return hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "invalid host call")
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprintf("recovered panic in handleHostCall: %v", r)
+			log.Printf("[PluginHost] %s\n%s", msg, debug.Stack())
+			if ent.logs != nil {
+				ent.logs.Append(msg)
+			}
+			resp = hostErrResp(pluginv1.ErrorCode_ERROR_CODE_INTERNAL, msg)
+		}
+	}()
 
 	ent.mu.RLock()
 	uuid := ent.uuid
@@ -2391,7 +2458,14 @@ func (m *Manager) notifyUIUpdate(upd PluginUIUpdate) {
 	}
 	m.uiSubMu.Unlock()
 	for _, fn := range fns {
-		fn(upd)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[PluginHost] recovered panic in UIUpdate listener: %v\n%s", r, debug.Stack())
+				}
+			}()
+			fn(upd)
+		}()
 	}
 }
 
@@ -2416,7 +2490,14 @@ func (m *Manager) SubscribeStatusChange(fn func()) func() {
 
 func (m *Manager) notifyStatusChange() {
 	if m.opts.Callbacks.OnStatusChange != nil {
-		m.opts.Callbacks.OnStatusChange()
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[PluginHost] recovered panic in OnStatusChange callback: %v\n%s", r, debug.Stack())
+				}
+			}()
+			m.opts.Callbacks.OnStatusChange()
+		}()
 	}
 	m.subMu.Lock()
 	fns := make([]func(), 0, len(m.listeners))
@@ -2427,7 +2508,14 @@ func (m *Manager) notifyStatusChange() {
 	}
 	m.subMu.Unlock()
 	for _, fn := range fns {
-		fn()
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[PluginHost] recovered panic in StatusChange listener: %v\n%s", r, debug.Stack())
+				}
+			}()
+			fn()
+		}()
 	}
 }
 

@@ -58,11 +58,14 @@ type wasmBackend struct {
 	callSem         chan struct{}
 	activeHostCtx   context.Context
 	rt              wazero.Runtime
+	compiled        wazero.CompiledModule
+	releaseCache    func()
 	mod             api.Module
 	allocFn         api.Function
 	freeFn          api.Function
 	dispatchFn      api.Function
 	initialized     bool
+	closing         atomic.Bool
 	closed          bool
 	pendingHostReq  []byte
 	pendingHostResp []byte
@@ -130,6 +133,18 @@ func newWasmBackend(mgr *Manager, entry *pluginEntry, path string, wasmBytes []b
 
 	if reqMB := manifest.GetMaxMemoryMb(); reqMB > defaultWasmMemoryMB {
 		clamped := min(reqMB, maxWasmMemoryMB)
+		// Keep the first compiled module reference alive across re-instantiation so the
+		// second CompileModule hits the shared engine's in-memory cache immediately
+		// (even when running without a disk cache), then release the extra reference.
+		prevCompiled, prevRelease := b.detachCompiledForReinstantiate()
+		defer func() {
+			if prevCompiled != nil {
+				_ = prevCompiled.Close(context.Background())
+			}
+			if prevRelease != nil {
+				prevRelease()
+			}
+		}()
 		_ = b.closeRuntimeOnly()
 		manifest, apiErr, err = b.instantiateWithMemory(clamped)
 		if apiErr != nil || err != nil {
@@ -156,6 +171,12 @@ func (b *wasmBackend) instantiateWithMemory(memoryMB uint32) (*pluginv1.Manifest
 	rtCfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(pages).
 		WithCloseOnContextDone(true)
+	if b.mgr != nil {
+		if cache, release := b.mgr.acquireWasmCompilationCache(); cache != nil {
+			rtCfg = rtCfg.WithCompilationCache(cache)
+			b.releaseCache = release
+		}
+	}
 	primeWazeroOnce()
 	rt := wazero.NewRuntimeWithConfig(lifeCtx, rtCfg)
 	b.rt = rt
@@ -171,6 +192,7 @@ func (b *wasmBackend) instantiateWithMemory(memoryMB uint32) (*pluginv1.Manifest
 	if err != nil {
 		return nil, nil, fmt.Errorf("compile wasm: %w", err)
 	}
+	b.compiled = compiled
 
 	modCfg := wazero.NewModuleConfig().
 		WithName(filepath.Base(b.path)).
@@ -368,6 +390,9 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 	if env == nil {
 		return nil, errors.New("nil HostEnvelope")
 	}
+	if b.closing.Load() {
+		return nil, errors.New("wasm plugin module is closing")
+	}
 	reqBytes, err := proto.Marshal(env)
 	if err != nil {
 		return nil, fmt.Errorf("marshal HostEnvelope: %w", err)
@@ -430,6 +455,9 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 	resCh := make(chan wasmDispatchResult, 1)
 	go func() {
 		defer b.releaseCallLock()
+		defer recoverPluginPanic(b.entry, b.mgr, "wasm.Dispatch", func(msg string) {
+			resCh <- wasmDispatchResult{err: errors.New(msg)}
+		})
 		out, callErr := b.dispatchLocked(callCtx, reqBytes, guestTimeout, true)
 		resCh <- wasmDispatchResult{env: out, err: callErr}
 	}()
@@ -443,7 +471,9 @@ func (b *wasmBackend) Dispatch(ctx context.Context, env *pluginv1.HostEnvelope) 
 }
 
 func (b *wasmBackend) dispatchLocked(ctx context.Context, reqBytes []byte, timeout time.Duration, notifyOnFailure bool) (*pluginv1.PluginEnvelope, error) {
-	if b.closed || b.mod == nil || b.allocFn == nil || b.dispatchFn == nil {
+	// Reject normal calls as soon as Close() marks closing=true, while still allowing
+	// Close()'s own graceful ShutdownRequest (which passes notifyOnFailure=false).
+	if (b.closing.Load() && notifyOnFailure) || b.closed || b.mod == nil || b.allocFn == nil || b.dispatchFn == nil {
 		return nil, errors.New("wasm plugin module is closed")
 	}
 	defer func() {
@@ -534,6 +564,9 @@ func (b *wasmBackend) freeGuestPtr(ptr uint32) {
 }
 
 func (b *wasmBackend) handleCallFailure(err error) error {
+	if b.closing.Load() {
+		return err
+	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		b.stopAllTimers()
@@ -590,6 +623,9 @@ func (b *wasmBackend) SetTimer(timerID, ctxStr string, intervalMs uint32) *plugi
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		defer recoverPluginPanic(b.entry, b.mgr, "wasm.Timer", func(_ string) {
+			b.stopAllTimers()
+		})
 		for {
 			select {
 			case <-tCtx.Done():
@@ -611,7 +647,7 @@ func (b *wasmBackend) SetTimer(timerID, ctxStr string, intervalMs uint32) *plugi
 }
 
 func (b *wasmBackend) dispatchTimer(tCtx context.Context, cleanID, ctxStr string) (*pluginv1.PluginEnvelope, error) {
-	if tCtx.Err() != nil {
+	if b.closing.Load() || tCtx.Err() != nil {
 		return nil, nil
 	}
 	reqBytes, err := proto.Marshal(&pluginv1.HostEnvelope{
@@ -659,6 +695,22 @@ func (b *wasmBackend) stopAllTimers() {
 	b.timersMu.Unlock()
 }
 
+func (b *wasmBackend) detachCompiledForReinstantiate() (wazero.CompiledModule, func()) {
+	compiled := b.compiled
+	release := b.releaseCache
+	b.compiled = nil
+	b.releaseCache = nil
+	return compiled, release
+}
+
+func (b *wasmBackend) releaseWasmCache() {
+	if b.releaseCache != nil {
+		release := b.releaseCache
+		b.releaseCache = nil
+		release()
+	}
+}
+
 func (b *wasmBackend) closeRuntimeOnly() error {
 	b.stopAllTimers()
 	if _, dispCancel := b.currentDispatchContext(); dispCancel != nil {
@@ -667,16 +719,22 @@ func (b *wasmBackend) closeRuntimeOnly() error {
 	if b.lifeCancel != nil {
 		b.lifeCancel()
 	}
+	var closeErr error
 	if b.rt != nil {
-		err := b.rt.Close(context.Background())
+		closeErr = b.rt.Close(context.Background())
 		b.rt = nil
 		b.mod = nil
-		return err
 	}
-	return nil
+	if b.compiled != nil {
+		closeErr = errors.Join(closeErr, b.compiled.Close(context.Background()))
+		b.compiled = nil
+	}
+	b.releaseWasmCache()
+	return closeErr
 }
 
 func (b *wasmBackend) Close() error {
+	b.closing.Store(true)
 	b.stopAllTimers()
 	if _, dispCancel := b.currentDispatchContext(); dispCancel != nil {
 		dispCancel()
@@ -696,14 +754,14 @@ func (b *wasmBackend) Close() error {
 		if fErr != nil {
 			return context.DeadlineExceeded
 		}
+		defer b.releaseCallLock()
 		b.closed = true
 		b.wasmData = nil
-		b.releaseCallLock()
 		return b.closeRuntimeOnly()
 	}
+	defer b.releaseCallLock()
 
 	if b.closed {
-		b.releaseCallLock()
 		return nil
 	}
 	if b.initialized && b.mod != nil && b.allocFn != nil && b.dispatchFn != nil && b.lifeCtx != nil && b.lifeCtx.Err() == nil {
@@ -717,7 +775,6 @@ func (b *wasmBackend) Close() error {
 	}
 	b.closed = true
 	b.wasmData = nil
-	b.releaseCallLock()
 
 	return b.closeRuntimeOnly()
 }
