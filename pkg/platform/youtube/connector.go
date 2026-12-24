@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,10 +33,73 @@ const (
 	defaultUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	innerTubeClientName   = "WEB"
 	innerTubeClientVer    = "2.20250101.00.00"
-	defaultStreamWaitPoll = 15 * time.Second
-	defaultRediscoverPoll = 45 * time.Second
-	dataAPIStreamMarker   = "__YOUTUBE_DATA_API__"
+	defaultStreamWaitPoll       = 15 * time.Second
+	defaultRediscoverPoll       = 45 * time.Second
+	defaultPollMinGap           = 250 * time.Millisecond
+	maxTransientPollFailures    = 5
+	initialTransientPollBackoff = 1 * time.Second
+	maxTransientPollBackoff     = 10 * time.Second
+	maxRetryAfterWait           = 30 * time.Second
+	initialRateLimitFloor       = 2500 * time.Millisecond
+	rateLimitFloorStep          = 1 * time.Second
+	dataAPIStreamMarker         = "__YOUTUBE_DATA_API__"
 )
+
+type httpStatusError struct {
+	endpoint   string
+	statusCode int
+	retryAfter time.Duration
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("%s HTTP %d", e.endpoint, e.statusCode)
+}
+
+func (e *httpStatusError) retryable() bool {
+	return e.statusCode == http.StatusTooManyRequests || e.statusCode >= http.StatusInternalServerError
+}
+
+func parseRetryAfterHeader(raw string) time.Duration {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
+		return min(time.Duration(secs)*time.Second, maxRetryAfterWait)
+	}
+	if t, err := http.ParseTime(s); err == nil {
+		if d := time.Until(t); d > 0 {
+			return min(d, maxRetryAfterWait)
+		}
+	}
+	return 0
+}
+
+func computePollSleep(pollDelay, rateLimitFloor, elapsed, minGap time.Duration) time.Duration {
+	target := max(pollDelay, rateLimitFloor)
+	return max(target-elapsed, minGap)
+}
+
+func nextRateLimitFloor(current time.Duration) time.Duration {
+	if current == 0 {
+		return initialRateLimitFloor
+	}
+	return min(current+rateLimitFloorStep, maxTimedPollDelay)
+}
+
+func waitWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
 
 type broadcastWorker struct {
 	info StreamInfo
@@ -60,9 +124,11 @@ type Connector struct {
 	activeLiveChatID   string
 	activeWorkers      map[string]*broadcastWorker
 	msgVideoID         map[string]string
-	waitInterval       time.Duration
-	rediscoverInterval time.Duration
-	target             string
+	waitInterval         time.Duration
+	rediscoverInterval   time.Duration
+	pollMinGap           time.Duration
+	transientBackoffBase time.Duration
+	target               string
 	status             ConnectionStatus
 	running            bool
 	cancelFn           context.CancelFunc
@@ -701,36 +767,105 @@ func (c *Connector) fetchWatchPageTokens(ctx context.Context, liveURL string) (s
 	return apiKey, continuation, info, nil
 }
 
+func (c *Connector) effectivePollMinGap() time.Duration {
+	c.mu.Lock()
+	gap := c.pollMinGap
+	c.mu.Unlock()
+	if gap > 0 {
+		return gap
+	}
+	return defaultPollMinGap
+}
+
+func (c *Connector) effectiveTransientBackoffBase() time.Duration {
+	c.mu.Lock()
+	base := c.transientBackoffBase
+	c.mu.Unlock()
+	if base > 0 {
+		return base
+	}
+	return initialTransientPollBackoff
+}
+
 func (c *Connector) streamLiveChat(ctx context.Context, stream StreamInfo, apiKey string, initialContinuation string) {
 	continuation := initialContinuation
 	isFirstPoll := true
+	switchedToLiveChat := false
+	consecutiveErrors := 0
+	var rateLimitFloor time.Duration
 
 	for continuation != "" {
 		if ctx.Err() != nil {
 			return
 		}
 
-		events, modEvents, nextCont, delay, err := c.fetchLiveChatPage(ctx, apiKey, continuation)
+		pollStart := time.Now()
+		page, err := c.fetchLiveChatPageFull(ctx, apiKey, continuation)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			log.Printf("[YouTube] Live chat poll error (video=%s): %v", stream.VideoID, err)
-			return
+			var statusErr *httpStatusError
+			isStatusErr := errors.As(err, &statusErr)
+			if isStatusErr && !statusErr.retryable() {
+				log.Printf("[YouTube] Live chat poll error (video=%s): %v", stream.VideoID, err)
+				return
+			}
+
+			consecutiveErrors++
+			if consecutiveErrors > maxTransientPollFailures {
+				log.Printf("[YouTube] Live chat poll failed %d consecutive times (video=%s): %v", consecutiveErrors, stream.VideoID, err)
+				return
+			}
+
+			backoff := min(c.effectiveTransientBackoffBase()<<uint(consecutiveErrors-1), maxTransientPollBackoff)
+			if isStatusErr {
+				if statusErr.retryAfter > backoff {
+					backoff = statusErr.retryAfter
+				}
+				if statusErr.statusCode == http.StatusTooManyRequests {
+					rateLimitFloor = nextRateLimitFloor(rateLimitFloor)
+				}
+			}
+			log.Printf("[YouTube] Transient live chat poll error (video=%s, attempt=%d/%d, retry=%v): %v",
+				stream.VideoID, consecutiveErrors, maxTransientPollFailures, backoff, err)
+			if !waitWithContext(ctx, backoff) {
+				return
+			}
+			continue
+		}
+		consecutiveErrors = 0
+
+		// YouTube's watch-page bootstrap token defaults to "Top chat" (filtered/delayed).
+		// On the initial handshake, immediately switch to "Live chat" (all messages) when offered,
+		// keeping isFirstPoll=true so historical messages are not replayed.
+		if isFirstPoll && !switchedToLiveChat && page.liveChatReloadCont != "" && page.liveChatReloadCont != continuation {
+			switchedToLiveChat = true
+			reloadStart := time.Now()
+			reloadPage, reloadErr := c.fetchLiveChatPageFull(ctx, apiKey, page.liveChatReloadCont)
+			switch {
+			case reloadErr == nil && reloadPage != nil && (reloadPage.nextContinuation != "" || len(reloadPage.events) > 0 || len(reloadPage.modEvents) > 0):
+				page = reloadPage
+				pollStart = reloadStart
+				log.Printf("[YouTube] Switched live chat view from Top chat to Live chat (video=%s)", stream.VideoID)
+			case reloadErr != nil && ctx.Err() != nil:
+				return
+			case reloadErr != nil:
+				log.Printf("[YouTube] Could not switch to Live chat view (video=%s), staying on default view: %v", stream.VideoID, reloadErr)
+			}
 		}
 
-		c.dispatchPolledBatch(stream, events, modEvents, isFirstPoll)
+		c.dispatchPolledBatch(stream, page.events, page.modEvents, isFirstPoll)
 
 		isFirstPoll = false
-		continuation = nextCont
+		continuation = page.nextContinuation
 		if continuation == "" {
 			return
 		}
 
-		select {
-		case <-ctx.Done():
+		sleepDur := computePollSleep(page.pollDelay, rateLimitFloor, time.Since(pollStart), c.effectivePollMinGap())
+		if !waitWithContext(ctx, sleepDur) {
 			return
-		case <-time.After(delay):
 		}
 	}
 }
@@ -861,7 +996,7 @@ func (c *Connector) dispatchPolledBatch(stream StreamInfo, events []*chat.Event,
 	}
 }
 
-func (c *Connector) fetchLiveChatPage(ctx context.Context, apiKey string, continuation string) ([]*chat.Event, []*chat.ModerationEvent, string, time.Duration, error) {
+func (c *Connector) fetchLiveChatPageFull(ctx context.Context, apiKey string, continuation string) (*parsedLiveChatPage, error) {
 	endpoint := fmt.Sprintf("%s/youtubei/v1/live_chat/get_live_chat?key=%s&prettyPrint=false", strings.TrimRight(c.baseURL, "/"), apiKey)
 
 	reqPayload := getLiveChatRequest{
@@ -878,30 +1013,34 @@ func (c *Connector) fetchLiveChatPage(ctx context.Context, apiKey string, contin
 
 	payloadBytes, err := json.Marshal(reqPayload)
 	if err != nil {
-		return nil, nil, "", 0, err
+		return nil, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
 	if err != nil {
-		return nil, nil, "", 0, err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", defaultUserAgent)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, nil, "", 0, err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, "", 0, fmt.Errorf("get_live_chat HTTP %d", resp.StatusCode)
+		return nil, &httpStatusError{
+			endpoint:   "get_live_chat",
+			statusCode: resp.StatusCode,
+			retryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After")),
+		}
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
-		return nil, nil, "", 0, err
+		return nil, err
 	}
 
-	return ParseLiveChatResponse(data)
+	return parseLiveChatResponseFull(data)
 }

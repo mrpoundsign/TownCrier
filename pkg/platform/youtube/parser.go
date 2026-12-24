@@ -371,9 +371,100 @@ type getLiveChatResponse struct {
 	} `json:"continuationContents"`
 }
 
+const (
+	minInnerTubePollDelay     = 1 * time.Second
+	defaultInnerTubePollDelay = 1500 * time.Millisecond
+	maxInvalidationPollDelay  = 1500 * time.Millisecond
+	maxTimedPollDelay         = 5 * time.Second
+)
+
 type liveChatContinuation struct {
 	Continuations []continuationEntry `json:"continuations"`
 	Actions       []json.RawMessage   `json:"actions"`
+	Header        *liveChatHeader     `json:"header"`
+}
+
+type liveChatHeader struct {
+	LiveChatHeaderRenderer *struct {
+		ViewSelector *struct {
+			SortFilterSubMenuRenderer *struct {
+				SubMenuItems []liveChatSortMenuItem `json:"subMenuItems"`
+			} `json:"sortFilterSubMenuRenderer"`
+		} `json:"viewSelector"`
+	} `json:"liveChatHeaderRenderer"`
+}
+
+type liveChatSortMenuItem struct {
+	Title        string `json:"title"`
+	Selected     bool   `json:"selected"`
+	IsSelected   bool   `json:"isSelected"`
+	Continuation *struct {
+		ReloadContinuationData *struct {
+			Continuation string `json:"continuation"`
+		} `json:"reloadContinuationData"`
+		ReloadContinuationItemsCommand *struct {
+			Continuation string `json:"continuation"`
+		} `json:"reloadContinuationItemsCommand"`
+	} `json:"continuation"`
+}
+
+func (m liveChatSortMenuItem) isSelected() bool {
+	return m.Selected || m.IsSelected
+}
+
+func (m liveChatSortMenuItem) reloadContinuation() string {
+	if m.Continuation == nil {
+		return ""
+	}
+	if m.Continuation.ReloadContinuationData != nil {
+		if c := strings.TrimSpace(m.Continuation.ReloadContinuationData.Continuation); c != "" {
+			return c
+		}
+	}
+	if m.Continuation.ReloadContinuationItemsCommand != nil {
+		if c := strings.TrimSpace(m.Continuation.ReloadContinuationItemsCommand.Continuation); c != "" {
+			return c
+		}
+	}
+	return ""
+}
+
+func extractLiveChatViewContinuation(header *liveChatHeader) string {
+	if header == nil ||
+		header.LiveChatHeaderRenderer == nil ||
+		header.LiveChatHeaderRenderer.ViewSelector == nil ||
+		header.LiveChatHeaderRenderer.ViewSelector.SortFilterSubMenuRenderer == nil {
+		return ""
+	}
+	items := header.LiveChatHeaderRenderer.ViewSelector.SortFilterSubMenuRenderer.SubMenuItems
+	if len(items) == 0 {
+		return ""
+	}
+
+	// Prefer the explicit "Live chat" (all messages) view when not already selected.
+	for _, item := range items {
+		title := strings.ToLower(strings.TrimSpace(item.Title))
+		if strings.Contains(title, "live chat") && !strings.Contains(title, "replay") {
+			if item.isSelected() {
+				return ""
+			}
+			return item.reloadContinuation()
+		}
+	}
+
+	// Locale-agnostic fallback: YouTube's standard 2-item switcher lists [Top chat, Live chat].
+	if len(items) == 2 && items[0].isSelected() && !items[1].isSelected() {
+		return items[1].reloadContinuation()
+	}
+	return ""
+}
+
+type parsedLiveChatPage struct {
+	events             []*chat.Event
+	modEvents          []*chat.ModerationEvent
+	nextContinuation   string
+	liveChatReloadCont string
+	pollDelay          time.Duration
 }
 
 type continuationEntry struct {
@@ -609,25 +700,43 @@ type giftMessageViewModel struct {
 // ParseLiveChatResponse parses a raw InnerTube get_live_chat JSON payload into normalized chat events,
 // moderation events, the next continuation token, and suggested poll delay.
 func ParseLiveChatResponse(data []byte) (events []*chat.Event, modEvents []*chat.ModerationEvent, nextContinuation string, pollDelay time.Duration, err error) {
+	page, err := parseLiveChatResponseFull(data)
+	if err != nil || page == nil {
+		return nil, nil, "", 0, err
+	}
+	return page.events, page.modEvents, page.nextContinuation, page.pollDelay, nil
+}
+
+func parseLiveChatResponseFull(data []byte) (*parsedLiveChatPage, error) {
 	var resp getLiveChatResponse
 	if err := json.Unmarshal(data, &resp); err != nil {
-		return nil, nil, "", 0, fmt.Errorf("unmarshal get_live_chat response: %w", err)
+		return nil, fmt.Errorf("unmarshal get_live_chat response: %w", err)
 	}
 
 	if resp.ContinuationContents == nil || resp.ContinuationContents.LiveChatContinuation == nil {
-		return nil, nil, "", 0, nil
+		return &parsedLiveChatPage{}, nil
 	}
 
 	lc := resp.ContinuationContents.LiveChatContinuation
+	var (
+		events           []*chat.Event
+		modEvents        []*chat.ModerationEvent
+		nextContinuation string
+	)
 
-	// 1. Extract next continuation token & timeout
-	pollDelay = 2 * time.Second
+	// 1. Extract next continuation token & timeout.
+	// InvalidationContinuationData.TimeoutMs (commonly 5–10s) is YouTube's fallback watchdog
+	// behind Google's browser push-invalidation channel, so cap it separately from
+	// TimedContinuationData to avoid 5–7s average polling latency on normal streams.
+	pollDelay := defaultInnerTubePollDelay
+	maxDelay := maxTimedPollDelay
 	for _, c := range lc.Continuations {
 		if c.TimedContinuationData != nil && c.TimedContinuationData.Continuation != "" {
 			nextContinuation = c.TimedContinuationData.Continuation
 			if c.TimedContinuationData.TimeoutMs > 0 {
 				pollDelay = time.Duration(c.TimedContinuationData.TimeoutMs) * time.Millisecond
 			}
+			maxDelay = maxTimedPollDelay
 			break
 		}
 		if c.InvalidationContinuationData != nil && c.InvalidationContinuationData.Continuation != "" {
@@ -635,20 +744,17 @@ func ParseLiveChatResponse(data []byte) (events []*chat.Event, modEvents []*chat
 			if c.InvalidationContinuationData.TimeoutMs > 0 {
 				pollDelay = time.Duration(c.InvalidationContinuationData.TimeoutMs) * time.Millisecond
 			}
+			maxDelay = maxInvalidationPollDelay
 			break
 		}
 		if c.ReloadContinuationData != nil && c.ReloadContinuationData.Continuation != "" {
 			nextContinuation = c.ReloadContinuationData.Continuation
+			maxDelay = maxInvalidationPollDelay
 			break
 		}
 	}
 
-	// Clamp poll delay to sensible bounds (1s to 10s)
-	if pollDelay < time.Second {
-		pollDelay = time.Second
-	} else if pollDelay > 10*time.Second {
-		pollDelay = 10 * time.Second
-	}
+	pollDelay = max(minInnerTubePollDelay, min(pollDelay, maxDelay))
 
 	// 2. Parse actions
 	for _, rawAction := range lc.Actions {
@@ -741,7 +847,13 @@ func ParseLiveChatResponse(data []byte) (events []*chat.Event, modEvents []*chat
 		}
 	}
 
-	return events, modEvents, nextContinuation, pollDelay, nil
+	return &parsedLiveChatPage{
+		events:             events,
+		modEvents:          modEvents,
+		nextContinuation:   nextContinuation,
+		liveChatReloadCont: extractLiveChatViewContinuation(lc.Header),
+		pollDelay:          pollDelay,
+	}, nil
 }
 
 func parseTextMessage(r *textMessageRenderer) *chat.Event {

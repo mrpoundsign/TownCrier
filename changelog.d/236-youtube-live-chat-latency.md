@@ -1,0 +1,2 @@
+### Fixed
+- **YouTube Live Chat Polling Latency (#236)**: Capped InnerTube `invalidationContinuationData` polling delays to 1.5s (instead of waiting the full 10s browser push-invalidation fallback timeout), automatically switched from **Top chat** to **Live chat** (all messages) during the initial handshake without replaying historical chat, subtracted HTTP round-trip time from poll waits, and added transient `429`/5xx retry backoff with adaptive rate-limit pacing.
