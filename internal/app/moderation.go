@@ -388,7 +388,7 @@ func (s *Session) ToggleLocalMuteUserTTS(platform, userID, userName string) (boo
 
 // IsUserLocallyMutedTTS reports whether the given user is marked Ignored in TownCrier's ViewerConfig.
 func (s *Session) IsUserLocallyMutedTTS(platform, userID, userName string) bool {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil || len(cfg.Viewers) == 0 {
 		return false
 	}

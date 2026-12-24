@@ -567,7 +567,7 @@ func (s *Session) handlePluginPlatformAction(ctx context.Context, req *pluginv1.
 			vis = existing
 		} else {
 			var foundAct *config.BotActionDef
-			if cfg := s.Config(); cfg != nil {
+			if cfg := s.ConfigSnapshot(); cfg != nil {
 				for i := range cfg.Bot.Actions {
 					if cfg.Bot.Actions[i].ID == buttonID || strings.EqualFold(cfg.Bot.Actions[i].Name, buttonID) {
 						cp := cfg.Bot.Actions[i]
@@ -778,7 +778,7 @@ func (s *Session) handlePluginBotControl(req *pluginv1.BotControlRequest) (*plug
 
 	switch op {
 	case "action_exists":
-		cfg := s.Config()
+		cfg := s.ConfigSnapshot()
 		if cfg == nil {
 			return &pluginv1.BotControlResponse{}, nil
 		}
@@ -790,7 +790,7 @@ func (s *Session) handlePluginBotControl(req *pluginv1.BotControlRequest) (*plug
 		return &pluginv1.BotControlResponse{Result: false}, nil
 
 	case "list_actions":
-		cfg := s.Config()
+		cfg := s.ConfigSnapshot()
 		if cfg == nil {
 			return &pluginv1.BotControlResponse{}, nil
 		}
@@ -814,7 +814,7 @@ func (s *Session) handlePluginBotControl(req *pluginv1.BotControlRequest) (*plug
 		return &pluginv1.BotControlResponse{Result: matched}, nil
 
 	case "list_commands":
-		cfg := s.Config()
+		cfg := s.ConfigSnapshot()
 		if cfg == nil {
 			return &pluginv1.BotControlResponse{}, nil
 		}
@@ -897,7 +897,7 @@ func (s *Session) handlePluginBotControl(req *pluginv1.BotControlRequest) (*plug
 		return &pluginv1.BotControlResponse{Result: matched}, nil
 
 	case "get_timer_state":
-		cfg := s.Config()
+		cfg := s.ConfigSnapshot()
 		if cfg == nil {
 			return &pluginv1.BotControlResponse{}, nil
 		}
@@ -1057,7 +1057,7 @@ func (s *Session) handlePluginQueryEventLogs(ctx context.Context, req *pluginv1.
 }
 
 func (s *Session) handlePluginGetChatFilterConfig() (*pluginv1.GetChatFilterConfigResponse, error) {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		return &pluginv1.GetChatFilterConfigResponse{}, nil
 	}

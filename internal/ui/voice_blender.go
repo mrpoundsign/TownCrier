@@ -181,6 +181,13 @@ func (vb *VoiceBlenderView) currentConfig() *config.Config {
 	return config.DefaultConfig()
 }
 
+func (vb *VoiceBlenderView) readConfig() *config.Config {
+	if vb.session != nil {
+		return vb.session.ConfigSnapshot()
+	}
+	return config.DefaultConfig()
+}
+
 func (vb *VoiceBlenderView) build() {
 	noticeLbl := widget.NewLabel("Enable Kokoro-82M or Supertonic INT8 in Model Packs & Tuning to blend custom voices.")
 	noticeLbl.Wrapping = fyne.TextWrapWord
@@ -883,7 +890,7 @@ func (vb *VoiceBlenderView) onSaveTapped() {
 	var savedBlend config.CustomVoiceBlend
 	var allBlends []config.CustomVoiceBlend
 	editingID := vb.editingID
-	if editingID == "" && len(config.NormalizeCustomVoiceBlends(vb.currentConfig().TTS.CustomBlends)) >= config.MaxCustomVoiceBlends {
+	if editingID == "" && len(config.NormalizeCustomVoiceBlends(vb.readConfig().TTS.CustomBlends)) >= config.MaxCustomVoiceBlends {
 		vb.setStatus(fmt.Sprintf("Warning: Maximum of %d custom voices reached. Delete or edit an existing custom voice first.", config.MaxCustomVoiceBlends))
 		return
 	}

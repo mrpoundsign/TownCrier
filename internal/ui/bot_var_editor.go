@@ -350,7 +350,7 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 		} else {
 			v.setVarExpanded(cardKey, true)
 		}
-		v.refreshQueuesAndVars(v.currentConfig().Bot)
+		v.refreshQueuesAndVars(v.readConfig().Bot)
 	})
 	toggleBtn.Importance = widget.LowImportance
 
@@ -371,7 +371,7 @@ func (v *BotTabView) buildDeclaredVarCard(b config.BotAutomationConfig, dv confi
 		} else {
 			v.setVarExpanded(cardKey, true)
 		}
-		v.refreshQueuesAndVars(v.currentConfig().Bot)
+		v.refreshQueuesAndVars(v.readConfig().Bot)
 	})
 
 	currPreview := truncateConfirmPreview(formatBotVarDisplayValue(effKind, liveVal, dv.Sensitive, false), 120)
@@ -576,7 +576,7 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 		v.setVarDirty(cardKey, false)
 		v.setVarRevealed(cardKey, false)
 		v.setVarExpanded(cardKey, false)
-		v.refreshQueuesAndVars(v.currentConfig().Bot)
+		v.refreshQueuesAndVars(v.readConfig().Bot)
 	})
 
 	saveBtn := widget.NewButtonWithIcon("Save Changes", theme.ConfirmIcon(), func() {
@@ -741,7 +741,7 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 		} else {
 			v.setVarExpanded(cardKey, true)
 		}
-		v.refreshQueuesAndVars(v.currentConfig().Bot)
+		v.refreshQueuesAndVars(v.readConfig().Bot)
 	})
 	toggleBtn.Importance = widget.LowImportance
 
@@ -757,7 +757,7 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 		} else {
 			v.setVarExpanded(cardKey, true)
 		}
-		v.refreshQueuesAndVars(v.currentConfig().Bot)
+		v.refreshQueuesAndVars(v.readConfig().Bot)
 	})
 
 	key := ve.Key
@@ -805,7 +805,7 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 		nameEntry.SetText(key)
 		nameEntry.OnChanged = func(_ string) { markDirty() }
 
-		existingGroups := botGroupNames(v.currentConfig().Bot.Variables, func(d config.BotVariableDef) string { return d.Group })
+		existingGroups := botGroupNames(v.readConfig().Bot.Variables, func(d config.BotVariableDef) string { return d.Group })
 		groupWidget, groupEntry := newBotGroupSelectEntry(existingGroups, "", "Group (promotes to Declared)")
 		groupEntry.OnChanged = func(_ string) { markDirty() }
 
@@ -865,7 +865,7 @@ func (v *BotTabView) buildRuntimeVarCard(ve bot.VarEntry, isSession bool, st *bo
 		cancelBtn := widget.NewButton("Cancel", func() {
 			v.setVarDirty(cardKey, false)
 			v.setVarExpanded(cardKey, false)
-			v.refreshQueuesAndVars(v.currentConfig().Bot)
+			v.refreshQueuesAndVars(v.readConfig().Bot)
 		})
 		saveBtn := widget.NewButtonWithIcon("Save Changes", theme.ConfirmIcon(), func() {
 			newName := strings.TrimSpace(nameEntry.Text)
@@ -1014,7 +1014,7 @@ func (v *BotTabView) buildUserVarCard(uv bot.UserVarEntry, st *bot.Store) fyne.C
 		} else {
 			v.setVarExpanded(cardKey, true)
 		}
-		v.refreshQueuesAndVars(v.currentConfig().Bot)
+		v.refreshQueuesAndVars(v.readConfig().Bot)
 	})
 	toggleBtn.Importance = widget.LowImportance
 
@@ -1029,7 +1029,7 @@ func (v *BotTabView) buildUserVarCard(uv bot.UserVarEntry, st *bot.Store) fyne.C
 		} else {
 			v.setVarExpanded(cardKey, true)
 		}
-		v.refreshQueuesAndVars(v.currentConfig().Bot)
+		v.refreshQueuesAndVars(v.readConfig().Bot)
 	})
 
 	userValPreview := truncateConfirmPreview(currDisplay, 120)
@@ -1105,7 +1105,7 @@ func (v *BotTabView) buildUserVarCard(uv bot.UserVarEntry, st *bot.Store) fyne.C
 		cancelBtn := widget.NewButton("Cancel", func() {
 			v.setVarDirty(cardKey, false)
 			v.setVarExpanded(cardKey, false)
-			v.refreshQueuesAndVars(v.currentConfig().Bot)
+			v.refreshQueuesAndVars(v.readConfig().Bot)
 		})
 		saveBtn := widget.NewButtonWithIcon("Save Changes", theme.ConfirmIcon(), func() {
 			newName := strings.TrimSpace(nameEntry.Text)

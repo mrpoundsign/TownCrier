@@ -222,7 +222,8 @@ type MainWindow struct {
 	reauthDismissed     bool
 	pendingRelease      *updater.ReleaseInfo
 	remotePillBox       *fyne.Container
-	remotePillDot       *canvas.Image
+	remotePillDot       *cachedSVGImage
+	remotePillDotRes    fyne.Resource
 	remotePillBtn       *widget.Button
 	panicBtn            *widget.Button
 	hotkeyMgr           *GlobalHotkeyManager
@@ -245,7 +246,7 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 
 	w := fyneApp.NewWindow(MainWindowTitle)
 
-	cfg := session.Config()
+	cfg := session.ConfigSnapshot()
 	winW, winH := config.NormalizeWindowSize(cfg.WindowWidth, cfg.WindowHeight)
 
 	appLoopExited.Store(false)
@@ -306,9 +307,9 @@ func NewMainWindow(fyneApp fyne.App, session *app.Session) *MainWindow {
 		mw.syncServiceVisibilityLocked()
 		log.Println("[MainWindow] Initializing shortcuts...")
 		mw.initShortcuts()
-		mw.applyTTSState(session.Config().TTS.Enabled)
-		mw.applyLoggingState(session.Config().Logging.Enabled)
-		mw.applyBotTabVisibility(session.Config().Bot.Enabled)
+		mw.applyTTSState(session.ConfigSnapshot().TTS.Enabled)
+		mw.applyLoggingState(session.ConfigSnapshot().Logging.Enabled)
+		mw.applyBotTabVisibility(session.ConfigSnapshot().Bot.Enabled)
 		mw.remoteStatusUnsub = session.AddOnRemoteStatus(func(connected bool, info remote.InfoResponse, lastErr string) {
 			rc := session.RemoteConfig()
 			if !rc.Enabled || strings.TrimSpace(rc.EndpointURL) == "" {
@@ -658,7 +659,7 @@ func (mw *MainWindow) applyUpdateAvailable(rel *updater.ReleaseInfo) {
 	if mw.Session == nil || mw.Session.IsStreamLive() {
 		return
 	}
-	curCfg := mw.Session.Config()
+	curCfg := mw.Session.ConfigSnapshot()
 	if curCfg != nil && curCfg.Update.SkippedVersion == rel.Version {
 		return
 	}
@@ -706,7 +707,7 @@ func (mw *MainWindow) startStartupUpdateCheck() {
 	if testing.Testing() || mw.Session == nil || mw.tasks == nil {
 		return
 	}
-	cfg := mw.Session.Config()
+	cfg := mw.Session.ConfigSnapshot()
 	if cfg == nil || !cfg.Update.CheckOnStartup {
 		return
 	}
@@ -753,6 +754,7 @@ func (mw *MainWindow) initStatusBar() {
 		})
 	}
 
+	mw.remotePillDotRes = resStatusDotSlate
 	mw.remotePillDot = newStatusDotIcon(resStatusDotSlate)
 	mw.remotePillBtn = widget.NewButton("LAN: Connecting...", mw.openRemoteProcessingSettings)
 	mw.remotePillBtn.Importance = widget.LowImportance
@@ -853,9 +855,9 @@ func (mw *MainWindow) syncRemoteStatusPill(connected bool, info remote.InfoRespo
 		dotRes, label = formatConnectedRemotePill(info)
 	}
 
-	if mw.remotePillDot != nil && dotRes != nil && mw.remotePillDot.Resource != dotRes {
-		mw.remotePillDot.Resource = dotRes
-		mw.remotePillDot.Refresh()
+	if mw.remotePillDot != nil && dotRes != nil && mw.remotePillDotRes != dotRes {
+		mw.remotePillDotRes = dotRes
+		mw.remotePillDot.SetResource(dotRes)
 	}
 	if mw.remotePillBtn.Text != label {
 		mw.remotePillBtn.SetText(label)
@@ -962,7 +964,7 @@ func (mw *MainWindow) showTooltipForObject(obj fyne.CanvasObject, tip string, ho
 }
 
 func (mw *MainWindow) currentHotkeyLabel() string {
-	hk := mw.Session.Config().Safety.PanicHotkey
+	hk := mw.Session.ConfigSnapshot().Safety.PanicHotkey
 	if hk == "" {
 		return "Ctrl+Shift+M"
 	}
@@ -970,7 +972,7 @@ func (mw *MainWindow) currentHotkeyLabel() string {
 }
 
 func (mw *MainWindow) currentModeToggleHotkeyLabel() string {
-	hk := mw.Session.Config().Safety.ModeToggleHotkey
+	hk := mw.Session.ConfigSnapshot().Safety.ModeToggleHotkey
 	if hk == "" {
 		return config.DefaultModeToggleHotkey
 	}
@@ -978,7 +980,7 @@ func (mw *MainWindow) currentModeToggleHotkeyLabel() string {
 }
 
 func (mw *MainWindow) initViews() {
-	cfg := mw.Session.Config()
+	cfg := mw.Session.ConfigSnapshot()
 	player := mw.Session.Player()
 	engine := mw.Session.Engine()
 
@@ -1463,7 +1465,7 @@ func (mw *MainWindow) syncServiceVisibility() {
 }
 
 func (mw *MainWindow) syncServiceVisibilityLocked() {
-	cfg := mw.Session.Config()
+	cfg := mw.Session.ConfigSnapshot()
 
 	twitchCfg, hasTwitch := cfg.Platforms["twitch"]
 	twitchVisible := !hasTwitch || twitchCfg.EverEnabled || twitchCfg.Enabled
@@ -1522,7 +1524,7 @@ func (mw *MainWindow) syncServiceVisibilityLocked() {
 }
 
 func (mw *MainWindow) initHeader() {
-	cfg := mw.Session.Config()
+	cfg := mw.Session.ConfigSnapshot()
 
 	// Platform indicators
 	twitchDot, twitchTip := mw.resolvePlatformStatus("twitch", "", "")
@@ -2116,7 +2118,7 @@ func (mw *MainWindow) triggerTogglePanic() {
 }
 
 func (mw *MainWindow) triggerTogglePanicLocked() {
-	if mw.Session != nil && !mw.Session.Config().TTS.Enabled {
+	if mw.Session != nil && !mw.Session.ConfigSnapshot().TTS.Enabled {
 		return
 	}
 	panicked := mw.Session.TogglePanic()
@@ -2291,7 +2293,7 @@ func (mw *MainWindow) triggerCycleTTSMode() {
 }
 
 func (mw *MainWindow) triggerCycleTTSModeLocked() {
-	if mw.Session == nil || !mw.Session.Config().TTS.Enabled {
+	if mw.Session == nil || !mw.Session.ConfigSnapshot().TTS.Enabled {
 		return
 	}
 	nextMode := mw.Session.CycleTTSOutputMode()
@@ -2458,7 +2460,7 @@ type platformStatusState struct {
 }
 
 func (mw *MainWindow) resolvePlatformStatus(platform, rawStatus, detail string) (string, string) {
-	cfg := mw.Session.Config()
+	cfg := mw.Session.ConfigSnapshot()
 	pCfg := cfg.Platforms[platform]
 
 	var name string

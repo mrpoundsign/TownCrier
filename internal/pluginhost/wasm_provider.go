@@ -43,10 +43,9 @@ type wasmTimerHandle struct {
 }
 
 type wasmBackend struct {
-	mgr      *Manager
-	entry    *pluginEntry
-	path     string
-	wasmData []byte
+	mgr   *Manager
+	entry *pluginEntry
+	path  string
 
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
@@ -91,7 +90,6 @@ func (b *wasmBackend) acquireCallLock(ctx context.Context) error {
 func (b *wasmBackend) releaseCallLock() {
 	if b.deferredClose.Load() && !b.closed {
 		b.closed = true
-		b.wasmData = nil
 		_ = b.closeRuntimeOnly()
 	}
 	<-b.callSem
@@ -102,7 +100,6 @@ func (b *wasmBackend) releaseCallLock() {
 		case b.callSem <- struct{}{}:
 			if !b.closed {
 				b.closed = true
-				b.wasmData = nil
 				_ = b.closeRuntimeOnly()
 			}
 			<-b.callSem
@@ -138,22 +135,34 @@ func primeWazeroOnce() {
 
 func newWasmBackend(mgr *Manager, entry *pluginEntry, path string, wasmBytes []byte) (*wasmBackend, *pluginv1.Manifest, *pluginv1.APIError, error) {
 	b := &wasmBackend{
-		mgr:      mgr,
-		entry:    entry,
-		path:     path,
-		wasmData: wasmBytes,
-		callSem:  make(chan struct{}, 1),
-		timers:   make(map[string]wasmTimerHandle),
+		mgr:     mgr,
+		entry:   entry,
+		path:    path,
+		callSem: make(chan struct{}, 1),
+		timers:  make(map[string]wasmTimerHandle),
 	}
 
-	manifest, apiErr, err := b.instantiateWithMemory(defaultWasmMemoryMB)
+	initialMB := uint32(defaultWasmMemoryMB)
+	var binHash string
+	if entry != nil {
+		binHash = entry.binarySHA256
+	}
+	if mgr != nil && binHash != "" {
+		initialMB = mgr.wasmMemoryHintMB(binHash)
+	}
+
+	manifest, apiErr, err := b.instantiateWithMemory(initialMB, wasmBytes)
 	if apiErr != nil || err != nil {
 		_ = b.Close()
 		return nil, manifest, apiErr, err
 	}
 
-	if reqMB := manifest.GetMaxMemoryMb(); reqMB > defaultWasmMemoryMB {
-		clamped := min(reqMB, maxWasmMemoryMB)
+	wantMB := clampWasmMemoryMB(manifest.GetMaxMemoryMb())
+	if mgr != nil && binHash != "" && wantMB != initialMB {
+		mgr.setWasmMemoryHintMB(binHash, wantMB)
+	}
+
+	if wantMB > initialMB {
 		// Keep the first compiled module reference alive across re-instantiation so the
 		// second CompileModule hits the shared engine's in-memory cache immediately
 		// (even when running without a disk cache), then release the extra reference.
@@ -167,19 +176,18 @@ func newWasmBackend(mgr *Manager, entry *pluginEntry, path string, wasmBytes []b
 			}
 		}()
 		_ = b.closeRuntimeOnly()
-		manifest, apiErr, err = b.instantiateWithMemory(clamped)
+		manifest, apiErr, err = b.instantiateWithMemory(wantMB, wasmBytes)
 		if apiErr != nil || err != nil {
 			_ = b.Close()
 			return nil, manifest, apiErr, err
 		}
 	}
 
-	b.wasmData = nil
 	return b, manifest, nil, nil
 }
 
-func (b *wasmBackend) instantiateWithMemory(memoryMB uint32) (*pluginv1.Manifest, *pluginv1.APIError, error) {
-	pages := min(max(memoryMB, defaultWasmMemoryMB), maxWasmMemoryMB) * pagesPerMB
+func (b *wasmBackend) instantiateWithMemory(memoryMB uint32, wasmBytes []byte) (*pluginv1.Manifest, *pluginv1.APIError, error) {
+	pages := clampWasmMemoryMB(memoryMB) * pagesPerMB
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	dispCtx, dispCancel := context.WithCancel(lifeCtx)
 	b.lifeCtx = lifeCtx
@@ -209,7 +217,7 @@ func (b *wasmBackend) instantiateWithMemory(memoryMB uint32) (*pluginv1.Manifest
 		return nil, nil, fmt.Errorf("init host module: %w", err)
 	}
 
-	compiled, err := rt.CompileModule(lifeCtx, b.wasmData)
+	compiled, err := rt.CompileModule(lifeCtx, wasmBytes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("compile wasm: %w", err)
 	}
@@ -781,7 +789,6 @@ func (b *wasmBackend) Close() error {
 				defer b.releaseCallLock()
 				if !b.closed {
 					b.closed = true
-					b.wasmData = nil
 					return b.closeRuntimeOnly()
 				}
 				return nil
@@ -791,7 +798,6 @@ func (b *wasmBackend) Close() error {
 		}
 		defer b.releaseCallLock()
 		b.closed = true
-		b.wasmData = nil
 		return b.closeRuntimeOnly()
 	}
 	defer b.releaseCallLock()
@@ -809,7 +815,6 @@ func (b *wasmBackend) Close() error {
 		}
 	}
 	b.closed = true
-	b.wasmData = nil
 
 	return b.closeRuntimeOnly()
 }

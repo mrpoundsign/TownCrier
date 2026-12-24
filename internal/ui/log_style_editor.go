@@ -112,7 +112,7 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 		func() bool { return ed.syncing },
 		func() *config.Config {
 			if ed.view != nil && ed.view.session != nil {
-				return ed.view.session.Config()
+				return ed.view.session.ConfigSnapshot()
 			}
 			return nil
 		},
@@ -180,16 +180,19 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 			ed.persistSyncMode(true, "", "Desktop logs synced to Live Chat Overlay style.")
 		} else {
 			var seedJSON string
-			if ed.view != nil && ed.view.session != nil && ed.view.session.Config() != nil {
-				cfg := ed.view.session.Config()
-				if strings.TrimSpace(cfg.Logging.LogStyleJSON) == "" {
-					seed := ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON).EffectiveChatStyle()
-					ed.applyState(seed)
-					seedJSON = seed.MarshalJSONString()
+			if ed.view != nil && ed.view.session != nil {
+				if cfg := ed.view.session.ConfigSnapshot(); cfg != nil {
+					if strings.TrimSpace(cfg.Logging.LogStyleJSON) == "" {
+						seed := ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON).EffectiveChatStyle()
+						ed.applyState(seed)
+						seedJSON = seed.MarshalJSONString()
+					} else {
+						seed := ws.ParseChatTTSOverlayStyle(cfg.Logging.LogStyleJSON)
+						ed.applyState(seed)
+						seedJSON = seed.MarshalJSONString()
+					}
 				} else {
-					seed := ws.ParseChatTTSOverlayStyle(cfg.Logging.LogStyleJSON)
-					ed.applyState(seed)
-					seedJSON = seed.MarshalJSONString()
+					seedJSON = ed.readState().MarshalJSONString()
 				}
 			} else {
 				seedJSON = ed.readState().MarshalJSONString()
@@ -221,10 +224,13 @@ func (v *LogsView) BuildLogAppearanceCard() *SectionCard {
 }
 
 func (e *logStyleEditor) RefreshFromConfig() {
-	if e == nil || e.view == nil || e.view.session == nil || e.view.session.Config() == nil {
+	if e == nil || e.view == nil || e.view.session == nil {
 		return
 	}
-	cfg := e.view.session.Config()
+	cfg := e.view.session.ConfigSnapshot()
+	if cfg == nil {
+		return
+	}
 	synced := cfg.Logging.EffectiveUseChatOverlayStyle()
 
 	e.syncing = true
@@ -273,15 +279,17 @@ func (e *logStyleEditor) applyState(st ws.ChatTTSOverlayStyle) {
 
 	var cfg *config.Config
 	if e.view != nil && e.view.session != nil {
-		cfg = e.view.session.Config()
+		cfg = e.view.session.ConfigSnapshot()
 	}
 	e.eventColorPickerGroup.applyState(st, cfg)
 }
 
 func (e *logStyleEditor) readState() ws.ChatTTSOverlayStyle {
 	st := ws.DefaultChatTTSOverlayStyle()
-	if e.view != nil && e.view.session != nil && e.view.session.Config() != nil && strings.TrimSpace(e.view.session.Config().Logging.LogStyleJSON) != "" {
-		st = ws.ParseChatTTSOverlayStyle(e.view.session.Config().Logging.LogStyleJSON)
+	if e.view != nil && e.view.session != nil {
+		if cfg := e.view.session.ConfigSnapshot(); cfg != nil && strings.TrimSpace(cfg.Logging.LogStyleJSON) != "" {
+			st = ws.ParseChatTTSOverlayStyle(cfg.Logging.LogStyleJSON)
+		}
 	}
 	badgeMode := platformBadgeLabelToMode(e.platformBadgeMode.Selected)
 	st.ShowPlatformTag = badgeMode != "off"

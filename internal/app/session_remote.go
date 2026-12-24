@@ -92,7 +92,7 @@ func (s *Session) syncRemoteTTSDesiredModels(cli *remote.Client) {
 	}
 	eng := s.Engine()
 	if fe, ok := eng.(*tts.FailoverEngine); ok && fe.RemoteEngine() != nil {
-		fe.RemoteEngine().SetDesiredModels(ResolveRemoteTTSModelsForClient(s.Config(), cli))
+		fe.RemoteEngine().SetDesiredModels(ResolveRemoteTTSModelsForClient(s.ConfigSnapshot(), cli))
 	}
 }
 
@@ -207,7 +207,7 @@ func (s *Session) EnsureRemoteModels(ctx context.Context) (remote.InfoResponse, 
 	if cli == nil {
 		return remote.InfoResponse{}, errors.New("remote client is not configured")
 	}
-	req := s.BuildEnsureRemoteModelsRequest(s.Config())
+	req := s.BuildEnsureRemoteModelsRequest(s.ConfigSnapshot())
 	return cli.EnsureModels(ctx, req)
 }
 

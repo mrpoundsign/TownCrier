@@ -202,8 +202,7 @@ func (r *settingsSearchResultRow) CreateRenderer() fyne.WidgetRenderer {
 
 	var icon *canvas.Image
 	if r.entry.TabItem != nil && r.entry.TabItem.Icon != nil {
-		icon = canvas.NewImageFromResource(r.entry.TabItem.Icon)
-		icon.FillMode = canvas.ImageFillContain
+		icon = &canvas.Image{FillMode: canvas.ImageFillContain}
 		icon.SetMinSize(fyne.NewSize(16, 16))
 	}
 
@@ -242,6 +241,8 @@ type settingsSearchResultRowRenderer struct {
 	bg        *canvas.Rectangle
 	accent    *canvas.Rectangle
 	icon      *canvas.Image
+	iconRes   fyne.Resource
+	iconScale float32
 	title     *canvas.Text
 	crumb     *canvas.Text
 	secBg     *canvas.Rectangle
@@ -288,8 +289,13 @@ func (rend *settingsSearchResultRowRenderer) sync() {
 		rend.crumb.Text = truncateSearchText(r.entry.Breadcrumb(), 64)
 	}
 	rend.secTxt.Text = truncateSearchText(r.entry.Section, 18)
-	if rend.icon != nil && r.entry.TabItem != nil && r.entry.TabItem.Icon != nil && rend.icon.Resource != r.entry.TabItem.Icon {
-		rend.icon.Resource = r.entry.TabItem.Icon
+	if rend.icon != nil && r.entry.TabItem != nil && r.entry.TabItem.Icon != nil {
+		sc := canvasScaleForObject(r)
+		if rend.iconRes != r.entry.TabItem.Icon || rend.iconScale != sc {
+			rend.iconRes = r.entry.TabItem.Icon
+			rend.iconScale = sc
+			bindCachedSVGImage(rend.icon, r.entry.TabItem.Icon, fyne.NewSize(16, 16), r)
+		}
 	}
 }
 

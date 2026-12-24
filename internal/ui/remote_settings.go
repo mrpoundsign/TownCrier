@@ -45,10 +45,7 @@ func newOriginIcon(origin string, size float32) fyne.CanvasObject {
 	if size <= 0 {
 		size = 14
 	}
-	img := canvas.NewImageFromResource(originIconResource(origin))
-	img.FillMode = canvas.ImageFillContain
-	img.SetMinSize(fyne.NewSize(size, size))
-	return container.NewCenter(img)
+	return container.NewCenter(newCachedSVGImage(originIconResource(origin), fyne.NewSize(size, size)))
 }
 
 func newOriginBadgePill(origin string, customLabel string) fyne.CanvasObject {
@@ -152,7 +149,7 @@ func sessionRemoteStatus(session *app.Session) (*config.Config, bool, remote.Inf
 	if session == nil {
 		return nil, false, remote.InfoResponse{}
 	}
-	cfg := session.Config()
+	cfg := session.ConfigSnapshot()
 	if cfg == nil || !cfg.Remote.Enabled || session.RemoteClient() == nil {
 		return cfg, false, remote.InfoResponse{}
 	}

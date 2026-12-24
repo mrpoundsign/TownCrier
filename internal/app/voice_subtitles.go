@@ -529,11 +529,12 @@ func (s *Session) handleOBSEventForVoiceSubtitles(ev obs.Event) {
 
 // SnapshotOverlaySubtitles implements ws.SubtitlesOverlayProvider, returning layout preferences and the latest subtitle card.
 func (s *Session) SnapshotOverlaySubtitles() ws.SubtitleOverlaySnapshot {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
 	vs := cfg.VoiceSubtitles
+	vs.TargetLanguages = slices.Clone(vs.TargetLanguages)
 	config.NormalizeVoiceSubtitlesConfig(&vs)
 
 	partialMode := vs.EffectivePartialMode()
@@ -569,7 +570,7 @@ func (s *Session) SnapshotOverlaySubtitles() ws.SubtitleOverlaySnapshot {
 
 // GetSubtitlesOverlayStyle returns the persisted Voice Subtitles overlay CSS and style JSON.
 func (s *Session) GetSubtitlesOverlayStyle() (customCSS, styleJSON string) {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		return "", ""
 	}

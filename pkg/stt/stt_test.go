@@ -173,6 +173,9 @@ func TestResolveSpokenLang(t *testing.T) {
 	if got := ResolveSpokenLang("", "Guten Morgen zusammen, wie geht es euch heute?", []string{"en", "fr", "de"}); got != "de" {
 		t.Fatalf("expected de for German text, got %q", got)
 	}
+	if got := ResolveSpokenLang("", "Guten Morgen", []string{"en", "de"}); got != "de" {
+		t.Fatalf("expected de for short German greeting 'Guten Morgen', got %q", got)
+	}
 }
 
 func TestStripTopLevelArchiveDirSafety(t *testing.T) {

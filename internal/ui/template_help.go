@@ -151,16 +151,52 @@ func newTemplateHelpMarker(win fyne.Window, eventKey, title string, vars []Templ
 		target:   target,
 		minSize:  fyne.NewSize(20, 20),
 	}
-	m.iconImg = canvas.NewImageFromResource(resHelpQuestion)
-	m.iconImg.FillMode = canvas.ImageFillContain
+	m.iconImg = &canvas.Image{FillMode: canvas.ImageFillContain}
 	m.iconImg.SetMinSize(m.minSize)
 	m.ExtendBaseWidget(m)
+	bindCachedSVGImage(m.iconImg, resHelpQuestion, m.minSize, m)
 	return m
 }
 
 func (m *templateHelpMarker) CreateRenderer() fyne.WidgetRenderer {
-	return widget.NewSimpleRenderer(m.iconImg)
+	return &templateHelpRenderer{m: m}
 }
+
+type templateHelpRenderer struct {
+	m         *templateHelpMarker
+	lastScale float32
+}
+
+func (r *templateHelpRenderer) syncScale() {
+	scale := canvasScaleForObject(r.m)
+	if r.lastScale == scale {
+		return
+	}
+	r.lastScale = scale
+	bindCachedSVGImage(r.m.iconImg, resHelpQuestion, r.m.minSize, r.m)
+	r.m.iconImg.Refresh()
+}
+
+func (r *templateHelpRenderer) Layout(size fyne.Size) {
+	r.syncScale()
+	r.m.iconImg.Move(fyne.NewPos(0, 0))
+	r.m.iconImg.Resize(size)
+}
+
+func (r *templateHelpRenderer) MinSize() fyne.Size {
+	return r.m.minSize
+}
+
+func (r *templateHelpRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.m.iconImg}
+}
+
+func (r *templateHelpRenderer) Refresh() {
+	r.syncScale()
+	r.m.iconImg.Refresh()
+}
+
+func (r *templateHelpRenderer) Destroy() {}
 
 func (m *templateHelpMarker) Cursor() desktop.Cursor {
 	if m.Disabled() {

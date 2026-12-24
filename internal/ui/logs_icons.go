@@ -441,40 +441,61 @@ func (v *LogsView) userRoleIcons(e eventlog.Entry) []fyne.CanvasObject {
 	return v.userRoleIconsAtScale(e, v.chatScaleFactor())
 }
 
-// userRoleIconsAtScale returns compact hoverable role/tag icons for a log entry at an explicit scale.
-func (v *LogsView) userRoleIconsAtScale(e eventlog.Entry, scale float32) []fyne.CanvasObject {
-	var icons []fyne.CanvasObject
-	seen := make(map[string]bool)
-	icS := chatIconScale(scale)
-	iconSz := fyne.NewSize(16*icS, 16*icS)
+const maxPooledRoleIcons = 6
+
+type roleIconSpec struct {
+	res fyne.Resource
+	tip string
+}
+
+// collectRoleIconSpecs populates out with up to maxPooledRoleIcons distinct role/event icons
+// using a zero-allocation bitmask instead of a heap map.
+func collectRoleIconSpecs(e eventlog.Entry, out *[maxPooledRoleIcons]roleIconSpec) int {
+	const (
+		seenBroadcaster uint8 = 1 << iota
+		seenModerator
+		seenVIP
+		seenSubscriber
+		seenFollower
+	)
+	var seen uint8
+	n := 0
 
 	for _, rawRole := range e.Roles {
+		if n >= maxPooledRoleIcons-1 {
+			break
+		}
 		r := strings.ToLower(strings.TrimSpace(rawRole))
 		switch r {
 		case "broadcaster", "streamer", "owner":
-			if !seen["broadcaster"] {
-				seen["broadcaster"] = true
-				icons = append(icons, v.newHoverIcon(resRoleBroadcaster, iconSz, "Tag: Broadcaster / Streamer", nil))
+			if seen&seenBroadcaster == 0 {
+				seen |= seenBroadcaster
+				out[n] = roleIconSpec{res: resRoleBroadcaster, tip: "Tag: Broadcaster / Streamer"}
+				n++
 			}
 		case "moderator", "mod":
-			if !seen["moderator"] {
-				seen["moderator"] = true
-				icons = append(icons, v.newHoverIcon(resRoleModerator, iconSz, "Tag: Moderator", nil))
+			if seen&seenModerator == 0 {
+				seen |= seenModerator
+				out[n] = roleIconSpec{res: resRoleModerator, tip: "Tag: Moderator"}
+				n++
 			}
 		case "vip":
-			if !seen["vip"] {
-				seen["vip"] = true
-				icons = append(icons, v.newHoverIcon(resRoleVIP, iconSz, "Tag: VIP", nil))
+			if seen&seenVIP == 0 {
+				seen |= seenVIP
+				out[n] = roleIconSpec{res: resRoleVIP, tip: "Tag: VIP"}
+				n++
 			}
 		case "subscriber", "sub", "founder", "member":
-			if !seen["subscriber"] {
-				seen["subscriber"] = true
-				icons = append(icons, v.newHoverIcon(resRoleSubscriber, iconSz, "Tag: Subscriber / Member", nil))
+			if seen&seenSubscriber == 0 {
+				seen |= seenSubscriber
+				out[n] = roleIconSpec{res: resRoleSubscriber, tip: "Tag: Subscriber / Member"}
+				n++
 			}
 		case "follower":
-			if !seen["follower"] {
-				seen["follower"] = true
-				icons = append(icons, v.newHoverIcon(resRoleFollower, iconSz, "Tag: Follower", nil))
+			if seen&seenFollower == 0 {
+				seen |= seenFollower
+				out[n] = roleIconSpec{res: resRoleFollower, tip: "Tag: Follower"}
+				n++
 			}
 		}
 	}
@@ -522,9 +543,25 @@ func (v *LogsView) userRoleIconsAtScale(e eventlog.Entry, scale float32) []fyne.
 		if e.Count > 0 {
 			tip += fmt.Sprintf(" (x%d)", e.Count)
 		}
-		icons = append(icons, v.newHoverIcon(evIcon, iconSz, tip, nil))
+		out[n] = roleIconSpec{res: evIcon, tip: tip}
+		n++
 	}
+	return n
+}
 
+// userRoleIconsAtScale returns compact hoverable role/tag icons for a log entry at an explicit scale.
+func (v *LogsView) userRoleIconsAtScale(e eventlog.Entry, scale float32) []fyne.CanvasObject {
+	var specs [maxPooledRoleIcons]roleIconSpec
+	n := collectRoleIconSpecs(e, &specs)
+	if n == 0 {
+		return nil
+	}
+	icS := chatIconScale(scale)
+	iconSz := fyne.NewSize(16*icS, 16*icS)
+	icons := make([]fyne.CanvasObject, n)
+	for i := range n {
+		icons[i] = v.newHoverIcon(specs[i].res, iconSz, specs[i].tip, nil)
+	}
 	return icons
 }
 
@@ -664,10 +701,11 @@ func (v *LogsView) newHoverIcon(res fyne.Resource, size fyne.Size, tooltip strin
 }
 
 func (w *hoverIconWidget) CreateRenderer() fyne.WidgetRenderer {
-	img := canvas.NewImageFromResource(w.res)
-	img.FillMode = canvas.ImageFillContain
+	img := &canvas.Image{FillMode: canvas.ImageFillContain}
 	img.SetMinSize(w.minSize)
-	return &hoverIconRenderer{w: w, img: img}
+	r := &hoverIconRenderer{w: w, img: img}
+	r.syncImage()
+	return r
 }
 
 func (w *hoverIconWidget) MouseIn(*desktop.MouseEvent) {
@@ -698,13 +736,39 @@ func (w *hoverIconWidget) Tapped(*fyne.PointEvent) {
 }
 
 type hoverIconRenderer struct {
-	w   *hoverIconWidget
-	img *canvas.Image
+	w         *hoverIconWidget
+	img       *canvas.Image
+	lastRes   fyne.Resource
+	lastPixW  int
+	lastPixH  int
+	lastColor uint32
+}
+
+func (r *hoverIconRenderer) syncImage() bool {
+	res := r.w.res
+	scale := canvasScaleForObject(r.w)
+	pixW, pixH := svgPixelDims(r.w.minSize, scale)
+	var colorKey uint32
+	if tr, ok := res.(fyne.ThemedResource); ok {
+		_, colorKey, _ = resolveThemedResourceColor(tr, r.w)
+	}
+	if r.lastRes == res && r.lastPixW == pixW && r.lastPixH == pixH && r.lastColor == colorKey && (res == nil || r.img.Image != nil || r.img.Resource != nil) {
+		return false
+	}
+	r.lastRes = res
+	r.lastPixW = pixW
+	r.lastPixH = pixH
+	r.lastColor = colorKey
+	bindCachedSVGImage(r.img, res, r.w.minSize, r.w)
+	return true
 }
 
 func (r *hoverIconRenderer) Destroy() {}
 
 func (r *hoverIconRenderer) Layout(size fyne.Size) {
+	if r.syncImage() {
+		r.img.Refresh()
+	}
 	w := r.w.minSize.Width
 	h := r.w.minSize.Height
 	x := (size.Width - w) / 2
@@ -728,8 +792,9 @@ func (r *hoverIconRenderer) Objects() []fyne.CanvasObject {
 }
 
 func (r *hoverIconRenderer) Refresh() {
-	r.img.Resource = r.w.res
-	r.img.Refresh()
+	if r.syncImage() {
+		r.img.Refresh()
+	}
 }
 
 type hoverStatusPillWidget struct {
@@ -1069,6 +1134,7 @@ type userBadgeCellLayout struct {
 	avatarObj      fyne.CanvasObject
 	cachedText     string
 	cachedStyle    fyne.TextStyle
+	cachedScale    float32
 	cachedNaturalW float32
 	cachedLineH    float32
 }
@@ -1081,12 +1147,13 @@ func (l *userBadgeCellLayout) measureLabelWidth(userLbl fyne.CanvasObject, s, in
 		}
 	}
 	if hc != nil {
-		if l.cachedNaturalW > 0 && l.cachedText == hc.Text && l.cachedStyle == hc.TextStyle {
+		if l.cachedNaturalW > 0 && l.cachedText == hc.Text && l.cachedStyle == hc.TextStyle && l.cachedScale == s {
 			return l.cachedNaturalW
 		}
 		w := fyne.MeasureText(hc.Text, chatBaseTextSize()*s, hc.TextStyle).Width + 2*innerPad + 2*padS
 		l.cachedText = hc.Text
 		l.cachedStyle = hc.TextStyle
+		l.cachedScale = s
 		l.cachedNaturalW = w
 		return w
 	}
@@ -1094,10 +1161,11 @@ func (l *userBadgeCellLayout) measureLabelWidth(userLbl fyne.CanvasObject, s, in
 }
 
 func (l *userBadgeCellLayout) measureLineH(s, innerPad float32) float32 {
-	if l.cachedLineH > 0 {
+	if l.cachedLineH > 0 && l.cachedScale == s {
 		return l.cachedLineH
 	}
 	l.cachedLineH = fyne.MeasureText("Ay", chatBaseTextSize()*s, fyne.TextStyle{Bold: true}).Height + 2*innerPad
+	l.cachedScale = s
 	return l.cachedLineH
 }
 
@@ -2263,24 +2331,20 @@ func buildTooltipBubble() (*fyne.Container, *canvas.Text) {
 	return box, txt
 }
 
-func newStatusDotIcon(res fyne.Resource) *canvas.Image {
+func newStatusDotIcon(res fyne.Resource) *cachedSVGImage {
 	if res == nil {
 		res = resStatusDotSlate
 	}
-	img := canvas.NewImageFromResource(res)
-	img.FillMode = canvas.ImageFillContain
-	img.SetMinSize(fyne.NewSize(12, 12))
-	return img
+	return newCachedSVGImage(res, fyne.NewSize(12, 12))
 }
 
-func newStatusIndicatorRow(dot *canvas.Image, lbl *widget.Label) *fyne.Container {
+func newStatusIndicatorRow(dot *cachedSVGImage, lbl *widget.Label) *fyne.Container {
 	return container.NewBorder(nil, nil, container.NewCenter(dot), nil, lbl)
 }
 
-func setStatusIndicator(dot *canvas.Image, lbl *widget.Label, res fyne.Resource, text string) {
+func setStatusIndicator(dot *cachedSVGImage, lbl *widget.Label, res fyne.Resource, text string) {
 	if dot != nil && res != nil {
-		dot.Resource = res
-		dot.Refresh()
+		dot.SetResource(res)
 	}
 	if lbl != nil {
 		lbl.SetText(text)

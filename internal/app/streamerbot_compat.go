@@ -40,7 +40,7 @@ func (b sessionSBBackend) InstanceID() string {
 }
 
 func (b sessionSBBackend) ListActions() []streamerbot.WSActionInfo {
-	cfg := b.s.Config()
+	cfg := b.s.ConfigSnapshot()
 	if cfg == nil {
 		return nil
 	}
@@ -199,7 +199,7 @@ func (b sessionSBBackend) GetBroadcaster() streamerbot.WSBroadcasterInfo {
 }
 
 func (b sessionSBBackend) ListCommands() []streamerbot.WSCommandInfo {
-	cfg := b.s.Config()
+	cfg := b.s.ConfigSnapshot()
 	if cfg == nil {
 		return nil
 	}
@@ -234,7 +234,7 @@ func (b sessionSBBackend) ListCommands() []streamerbot.WSCommandInfo {
 func (b sessionSBBackend) ListCodeTriggers() []streamerbot.WSCodeTriggerInfo {
 	var out []streamerbot.WSCodeTriggerInfo
 	seen := make(map[string]bool)
-	if cfg := b.s.Config(); cfg != nil {
+	if cfg := b.s.ConfigSnapshot(); cfg != nil {
 		for _, tr := range cfg.Bot.Triggers {
 			if !strings.EqualFold(strings.TrimSpace(tr.Source), "plugin_trigger") {
 				continue
@@ -639,7 +639,7 @@ func (s *Session) CompileCSharpSource(ctx context.Context, script config.BotCSha
 // isTikTokOutboundChatReady reports whether TikTok outbound chat via TikFinity is enabled
 // and at least one Streamer.bot WebSocket client is connected to receive messages.
 func (s *Session) isTikTokOutboundChatReady() bool {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		return false
 	}
@@ -653,7 +653,7 @@ func (s *Session) isTikTokOutboundChatReady() bool {
 // TikFinityBridgeStatus returns the current TikTok outbound bridge state, whether TownCrier's
 // Streamer.bot WebSocket server is active, the connected client count, and the dedicated WS address.
 func (s *Session) TikFinityBridgeStatus() (enabled bool, sbActive bool, clientCount int, dedicatedAddr string) {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg != nil {
 		if ttCfg, ok := cfg.Platforms["tiktok"]; ok {
 			enabled = ttCfg.TikFinityOutboundEnabled
@@ -677,7 +677,7 @@ func (s *Session) TikFinityBridgeStatus() (enabled bool, sbActive bool, clientCo
 }
 
 func (s *Session) sendTikTokChatViaTikFinity(_ context.Context, text string) error {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		return errors.New("configuration unavailable")
 	}

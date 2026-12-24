@@ -36,9 +36,9 @@ type TwitchTabView struct {
 	channelEntry        *ScrollPassEntry
 	channelRow          *fyne.Container
 	hintLabel           *widget.Label
-	statusDot           *canvas.Image
+	statusDot           *cachedSVGImage
 	statusBadge         *widget.Label
-	oauthDot            *canvas.Image
+	oauthDot            *cachedSVGImage
 	oauthStatusLabel    *widget.Label
 	oauthBadgeSlot      *fyne.Container
 	connectBtn          *widget.Button

@@ -1,0 +1,12 @@
+The compact n-gram language model files (*.bin.gz) in this directory are
+derived from the language model datasets distributed with lingua-go:
+
+  https://github.com/pemistahl/lingua-go (v1.4.0)
+  Copyright © 2021-present Peter M. Stahl (pemistahl@gmail.com)
+  Licensed under the Apache License, Version 2.0
+  http://www.apache.org/licenses/LICENSE-2.0
+
+They have been subset to the 23 languages used by TownCrier for n-gram lookup
+(en, es, fr, de, it, pt, nl, pl, tr, vi, id, sv, da, nb, fi, cs, ro, hu, tl,
+ru, uk, ja, zh) and repacked into the compact TCM1 binary format with
+natural-log float32 probabilities.

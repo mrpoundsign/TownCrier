@@ -46,7 +46,8 @@ type viewerRowWidget struct {
 	widget.BaseWidget
 
 	accentBar   *canvas.Rectangle
-	platIcon    *canvas.Image
+	platIcon    *cachedSVGImage
+	platIconRes fyne.Resource
 	userLbl     *canvas.Text
 	statusPill  *StatusPill
 	statusWrap  *fyne.Container
@@ -73,9 +74,8 @@ func newViewerRowWidget() *viewerRowWidget {
 	r.accentBar.CornerRadius = 2
 	r.accentBar.SetMinSize(fyne.NewSize(3, 32))
 
-	r.platIcon = canvas.NewImageFromResource(resPlatformTwitch)
-	r.platIcon.FillMode = canvas.ImageFillContain
-	r.platIcon.SetMinSize(fyne.NewSize(18, 18))
+	r.platIconRes = resPlatformTwitch
+	r.platIcon = newCachedSVGImage(resPlatformTwitch, fyne.NewSize(18, 18))
 
 	r.userLbl = canvas.NewText("Viewer", colorChromeWhite)
 	r.userLbl.TextStyle = fyne.TextStyle{Bold: true}
@@ -151,9 +151,9 @@ func (r *viewerRowWidget) Bind(item viewerRowItem, onEdit func(), onDelete func(
 		r.accentBar.Refresh()
 	}
 
-	if ico := platformIconResource(item.platform); r.platIcon.Resource != ico {
-		r.platIcon.Resource = ico
-		r.platIcon.Refresh()
+	if ico := platformIconResource(item.platform); r.platIconRes != ico {
+		r.platIconRes = ico
+		r.platIcon.SetResource(ico)
 	}
 
 	if r.userLbl.Text != item.primaryID {
@@ -248,7 +248,7 @@ var _ TabController = (*ViewersTabView)(nil)
 func NewViewersTabView(w fyne.Window, session *app.Session) *ViewersTabView {
 	ttsOn := true
 	if session != nil {
-		ttsOn = session.Config().TTS.Enabled
+		ttsOn = session.ConfigSnapshot().TTS.Enabled
 	}
 	return &ViewersTabView{
 		window:     w,
@@ -524,7 +524,7 @@ func (v *ViewersTabView) refreshTable() {
 	if v.session == nil {
 		return
 	}
-	cfg := v.session.Config()
+	cfg := v.session.ConfigSnapshot()
 	query := ""
 	if v.searchEntry != nil {
 		query = strings.ToLower(strings.TrimSpace(v.searchEntry.Text))
@@ -631,7 +631,7 @@ func (v *ViewersTabView) effectiveBaseSpeed(platform string) float32 {
 	if v.session == nil {
 		return 1.0
 	}
-	return effectiveBaseSpeedFromConfig(v.session.Config(), platform)
+	return effectiveBaseSpeedFromConfig(v.session.ConfigSnapshot(), platform)
 }
 
 func effectiveBasePitchFromConfig(cfg *config.Config, platform string) float32 {
@@ -648,7 +648,7 @@ func (v *ViewersTabView) effectiveBasePitch(platform string) float32 {
 	if v.session == nil {
 		return 0
 	}
-	return effectiveBasePitchFromConfig(v.session.Config(), platform)
+	return effectiveBasePitchFromConfig(v.session.ConfigSnapshot(), platform)
 }
 
 func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.ViewerConfig) {
@@ -746,7 +746,7 @@ func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.Vie
 	nickEntry := NewScrollPassEntry()
 	nickEntry.SetPlaceHolder("Spoken nickname (leave blank for actual name)")
 
-	cfg := v.session.Config()
+	cfg := v.session.ConfigSnapshot()
 	voiceLabels := tts.VoiceDisplayLabelsForModels(cfg.TTS.EffectiveEnabledModels())
 	initVoice := tts.DefaultVoiceID
 	if len(voiceLabels) > 0 {

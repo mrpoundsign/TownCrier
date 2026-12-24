@@ -38,7 +38,7 @@ func (s *Session) resolveOutputPlayer(outputID string) (audio.Player, error) {
 	if s.closed.Load() {
 		return nil, errors.New("session is closed")
 	}
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		return nil, fmt.Errorf("audio output %q unavailable", clean)
 	}
@@ -311,7 +311,7 @@ func (s *Session) TestSpatialAudioSweep(ctx context.Context) error {
 	ambience := config.DefaultSpatialRoomAmbience
 	voice := "af_bella"
 	var speed float32 = 1.0
-	if cfg := s.Config(); cfg != nil {
+	if cfg := s.ConfigSnapshot(); cfg != nil {
 		spatial := config.NormalizeSpatialAudioConfig(cfg.Audio.SpatialAudio)
 		stageWidth = spatial.StageWidthDeg
 		baseDist = spatial.DistanceM

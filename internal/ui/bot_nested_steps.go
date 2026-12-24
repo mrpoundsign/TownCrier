@@ -1298,7 +1298,7 @@ func (v *BotTabView) buildCommentBlockCard(
 			v.expandedCommentBlocks = make(map[string]bool)
 		}
 		v.expandedCommentBlocks[blockKey] = !expanded
-		v.refreshActions(v.currentConfig().Bot)
+		v.refreshActions(v.readConfig().Bot)
 	})
 	toggleBtn.Importance = widget.LowImportance
 
@@ -1691,7 +1691,7 @@ func (v *BotTabView) renderSingleSubActionRow(
 	}
 
 	delStep := func() {
-		summary := truncateConfirmPreview(v.summarizeSubAction(v.currentConfig().Bot, step), 120)
+		summary := truncateConfirmPreview(v.summarizeSubAction(v.readConfig().Bot, step), 120)
 		msg := fmt.Sprintf("Delete step %d (%s)?", stepIdx+1, summary)
 		if childCount := countNestedChildSteps(step); childCount > 0 {
 			msg += fmt.Sprintf("\n\nWarning: This will also delete %d nested child step(s).", childCount)
@@ -1768,7 +1768,7 @@ func (v *BotTabView) renderSingleSubActionRow(
 				v.expandedIfSteps = make(map[string]bool)
 			}
 			v.expandedIfSteps[expandKey] = !ifExpanded
-			v.refreshActions(v.currentConfig().Bot)
+			v.refreshActions(v.readConfig().Bot)
 		})
 		toggleBtn.Importance = widget.LowImportance
 		leftLead = container.NewVBox(container.NewHBox(container.NewCenter(dragHandle), toggleBtn))

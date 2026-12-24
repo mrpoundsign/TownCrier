@@ -168,7 +168,7 @@ func (v *BotTabView) showActionTestResultsDialog(act config.BotActionDef) {
 				}
 				activeCancel = nil
 				if v.queuesTabActive.Load() && res != nil && len(res.VarChanges) > 0 {
-					v.refreshQueuesAndVars(v.currentConfig().Bot)
+					v.refreshQueuesAndVars(v.readConfig().Bot)
 				}
 
 				runAgainBtn := widget.NewButtonWithIcon("Run Again", theme.MediaPlayIcon(), func() {

@@ -191,6 +191,10 @@ type Manager struct {
 	wasmCacheClosed bool
 	wasmCacheWG     sync.WaitGroup
 
+	wasmMemHintsMu     sync.Mutex
+	wasmMemHints       map[string]uint32
+	wasmMemHintsLoaded bool
+
 	entries     map[string]*pluginEntry // keyed by UUID (or path on pre-manifest load errors)
 	instanceSeq atomic.Uint64
 

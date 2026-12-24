@@ -33,7 +33,7 @@ func (mw *MainWindow) KeepInTrayOnClose() bool {
 	if mw == nil || mw.Session == nil {
 		return true
 	}
-	return mw.Session.Config().Tray.EffectiveKeepInTrayOnClose()
+	return mw.Session.ConfigSnapshot().Tray.EffectiveKeepInTrayOnClose()
 }
 
 // SetKeepInTrayOnClose persists whether closing the main window keeps TownCrier running in the system tray.
@@ -49,7 +49,7 @@ func (mw *MainWindow) StartMinimizedToTray() bool {
 	if mw == nil || mw.Session == nil {
 		return false
 	}
-	return mw.Session.Config().Tray.StartMinimizedToTray
+	return mw.Session.ConfigSnapshot().Tray.StartMinimizedToTray
 }
 
 // SetStartMinimizedToTray persists whether TownCrier starts minimized to the system tray.

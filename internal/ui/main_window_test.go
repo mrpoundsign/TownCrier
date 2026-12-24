@@ -763,8 +763,11 @@ func TestMainWindowRemoteStatusPill(t *testing.T) {
 	if !mw.remotePillBox.Visible() {
 		t.Fatal("expected remote status pill visible when remote is enabled")
 	}
-	if mw.remotePillDot.Resource != resStatusDotAmber || !strings.Contains(mw.remotePillBtn.Text, "Local Fallback") {
-		t.Fatalf("expected Amber Local Fallback pill, got text=%q", mw.remotePillBtn.Text)
+	wantAmber := DefaultSVGRasterCache().Get(resStatusDotAmber, fyne.NewSize(12, 12), canvasScaleForObject(mw.remotePillDot), mw.remotePillDot)
+	wantGreen := DefaultSVGRasterCache().Get(resStatusDotGreen, fyne.NewSize(12, 12), canvasScaleForObject(mw.remotePillDot), mw.remotePillDot)
+
+	if mw.remotePillDotRes != resStatusDotAmber || mw.remotePillDot.Resource() != resStatusDotAmber || mw.remotePillDot.BoundImage() != wantAmber || !strings.Contains(mw.remotePillBtn.Text, "Local Fallback") {
+		t.Fatalf("expected Amber Local Fallback pill with bound amber raster, got text=%q", mw.remotePillBtn.Text)
 	}
 
 	// 3. Downloading model -> Amber pill showing progress %.
@@ -774,8 +777,8 @@ func TestMainWindowRemoteStatusPill(t *testing.T) {
 			"tts:kokoro": {Kind: remote.ModelKindTTS, ID: "kokoro", DisplayName: "Kokoro-82M", Status: remote.ModelStatusDownloading, ProgressPct: 62},
 		},
 	}, "")
-	if mw.remotePillDot.Resource != resStatusDotAmber || !strings.Contains(mw.remotePillBtn.Text, "Downloading Kokoro-82M (62%)") {
-		t.Fatalf("expected Downloading Kokoro-82M (62%%), got %q", mw.remotePillBtn.Text)
+	if mw.remotePillDotRes != resStatusDotAmber || mw.remotePillDot.Resource() != resStatusDotAmber || mw.remotePillDot.BoundImage() != wantAmber || !strings.Contains(mw.remotePillBtn.Text, "Downloading Kokoro-82M (62%)") {
+		t.Fatalf("expected Downloading Kokoro-82M (62%%) with bound amber raster, got %q", mw.remotePillBtn.Text)
 	}
 
 	// 4. Connected Ready with RTX 2070 SUPER -> Green pill with GPU name + VRAM.
@@ -786,8 +789,8 @@ func TestMainWindowRemoteStatusPill(t *testing.T) {
 			"tts:kokoro": {Kind: remote.ModelKindTTS, ID: "kokoro", DisplayName: "Kokoro-82M", Status: remote.ModelStatusReady, ProgressPct: 100},
 		},
 	}, "")
-	if mw.remotePillDot.Resource != resStatusDotGreen || !strings.Contains(mw.remotePillBtn.Text, "RTX 2070 SUPER") {
-		t.Fatalf("expected Green RTX 2070 SUPER pill, got %q", mw.remotePillBtn.Text)
+	if mw.remotePillDotRes != resStatusDotGreen || mw.remotePillDot.Resource() != resStatusDotGreen || mw.remotePillDot.BoundImage() != wantGreen || mw.remotePillDot.BoundImage() == wantAmber || !strings.Contains(mw.remotePillBtn.Text, "RTX 2070 SUPER") {
+		t.Fatalf("expected Green RTX 2070 SUPER pill with bound green raster (not amber), got %q", mw.remotePillBtn.Text)
 	}
 }
 

@@ -38,12 +38,14 @@ func (lw *liveLogWindow) Close() {
 }
 
 func (v *LogsView) effectiveLiveLogPresets() []config.LiveLogPreset {
-	if v.session != nil && v.session.Config() != nil {
-		presets := v.session.Config().Logging.LiveLogs
-		if len(presets) > 0 {
-			out := make([]config.LiveLogPreset, len(presets))
-			copy(out, presets)
-			return out
+	if v.session != nil {
+		if cfg := v.session.ConfigSnapshot(); cfg != nil {
+			presets := cfg.Logging.LiveLogs
+			if len(presets) > 0 {
+				out := make([]config.LiveLogPreset, len(presets))
+				copy(out, presets)
+				return out
+			}
 		}
 	}
 	return config.DefaultLiveLogPresets()
@@ -76,7 +78,7 @@ func (v *LogsView) buildLiveLogsTab() fyne.CanvasObject {
 	})
 	addBtn.Importance = widget.HighImportance
 	v.addLiveLogBtn = addBtn
-	if v.session != nil && !v.session.Config().Logging.Enabled {
+	if v.session != nil && !v.session.ConfigSnapshot().Logging.Enabled {
 		addBtn.Disable()
 	}
 
@@ -245,8 +247,10 @@ func (v *LogsView) refreshLiveLogCards() {
 	}
 	presets := v.effectiveLiveLogPresets()
 	loggingOn := true
-	if v.session != nil && v.session.Config() != nil {
-		loggingOn = v.session.Config().Logging.Enabled
+	if v.session != nil {
+		if cfg := v.session.ConfigSnapshot(); cfg != nil {
+			loggingOn = cfg.Logging.Enabled
+		}
 	}
 	items := make([]KeyedItem[string, liveLogCardModel], 0, len(presets))
 	for _, p := range presets {

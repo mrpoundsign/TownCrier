@@ -146,13 +146,14 @@ type DashboardView struct {
 	nowHeroTop         *fyne.Container
 	nowSpeakerText     *canvas.Text
 	nowQuoteLabel      *wrappedCellLabel
-	nowPlatIcon        *canvas.Image
+	nowPlatIcon        *cachedSVGImage
+	nowPlatRes         fyne.Resource
 	nowVoicePill       *StatusPill
 	nowMetaLabel       *widget.Label
 	queueDepthLabel    *widget.Label
 	nextUpLabel        *widget.Label
 	ttsModeSelect      *widget.Select
-	ttsModeStatusDot   *canvas.Image
+	ttsModeStatusDot   *cachedSVGImage
 	ttsModeStatusLabel *widget.Label
 	pauseResumeBtn     *widget.Button
 	skipBtn            *widget.Button
@@ -175,7 +176,7 @@ func NewDashboardView(w fyne.Window, session *app.Session) *DashboardView {
 func NewDashboardViewWithBus(w fyne.Window, session *app.Session, bus *UIBus) *DashboardView {
 	ttsOn := true
 	if session != nil {
-		ttsOn = session.Config().TTS.Enabled
+		ttsOn = session.ConfigSnapshot().TTS.Enabled
 	}
 	ownsBus := false
 	if bus == nil {
@@ -350,9 +351,8 @@ func (v *DashboardView) buildSpeakingCard() *SectionCard {
 	}
 	v.nowPlayingLabel = newClampedWrapLabel(initialText, fyne.TextStyle{Bold: true})
 
-	v.nowPlatIcon = canvas.NewImageFromResource(resPlatformTwitch)
-	v.nowPlatIcon.FillMode = canvas.ImageFillContain
-	v.nowPlatIcon.SetMinSize(fyne.NewSize(16, 16))
+	v.nowPlatRes = resPlatformTwitch
+	v.nowPlatIcon = newCachedSVGImage(resPlatformTwitch, fyne.NewSize(16, 16))
 
 	v.nowSpeakerText = canvas.NewText("", colorSkySoft)
 	v.nowSpeakerText.TextStyle = fyne.TextStyle{Bold: true}
@@ -458,7 +458,7 @@ func (v *DashboardView) buildControlsCard() *SectionCard {
 	userIdle := false
 	timeoutSec := config.DefaultIdleTimeoutSeconds
 	if v.session != nil {
-		cfg := v.session.Config()
+		cfg := v.session.ConfigSnapshot()
 		curMode = config.NormalizeTTSOutputMode(cfg.TTS.OutputMode)
 		if cfg.TTS.IdleTimeoutSeconds > 0 {
 			timeoutSec = cfg.TTS.IdleTimeoutSeconds
@@ -539,8 +539,10 @@ func (v *DashboardView) isEventLoggingActive() bool {
 }
 
 func (v *DashboardView) defaultLiveLogPreset() config.LiveLogPreset {
-	if v.session != nil && v.session.Config() != nil {
-		return v.session.Config().ResolveLiveLogPreset("default-latest-session")
+	if v.session != nil {
+		if cfg := v.session.ConfigSnapshot(); cfg != nil {
+			return cfg.ResolveLiveLogPreset("default-latest-session")
+		}
 	}
 	return config.DefaultLiveLogPresets()[0]
 }
@@ -680,7 +682,7 @@ func (v *DashboardView) applyActivity(entry ActivityEntry) {
 func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, username string, onAssignVoice func(platform, username string), onStatus func(msg string)) {
 	var enabledModels []string
 	if session != nil {
-		enabledModels = session.Config().TTS.EffectiveEnabledModels()
+		enabledModels = session.ConfigSnapshot().TTS.EffectiveEnabledModels()
 	}
 	voiceLabels := tts.VoiceDisplayLabelsForModels(enabledModels)
 	initVoice := tts.DefaultVoiceID
@@ -699,23 +701,31 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 		onStatus,
 	)
 	voiceField.SetBaseSpeedProvider(func() float32 {
-		if session == nil || session.Config() == nil {
+		if session == nil {
 			return 1.0
 		}
-		_, _, _, _, _, _, spd := session.Config().EffectiveChatRules(strings.ToLower(strings.TrimSpace(platform)))
+		cfg := session.ConfigSnapshot()
+		if cfg == nil {
+			return 1.0
+		}
+		_, _, _, _, _, _, spd := cfg.EffectiveChatRules(strings.ToLower(strings.TrimSpace(platform)))
 		if spd > 0 {
 			return spd
 		}
-		if session.Config().GlobalChatRules.DefaultSpeed > 0 {
-			return session.Config().GlobalChatRules.DefaultSpeed
+		if cfg.GlobalChatRules.DefaultSpeed > 0 {
+			return cfg.GlobalChatRules.DefaultSpeed
 		}
 		return 1.0
 	})
 	voiceField.SetBasePitchProvider(func() float32 {
-		if session == nil || session.Config() == nil {
+		if session == nil {
 			return 0
 		}
-		return session.Config().EffectiveChatPitch(strings.ToLower(strings.TrimSpace(platform)))
+		cfg := session.ConfigSnapshot()
+		if cfg == nil {
+			return 0
+		}
+		return cfg.EffectiveChatPitch(strings.ToLower(strings.TrimSpace(platform)))
 	})
 
 	ignoreCheck := widget.NewCheck("Ignore this chatter (silent)", nil)
@@ -729,7 +739,7 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 	var hasMatch bool
 
 	if session != nil {
-		cfg := session.Config()
+		cfg := session.ConfigSnapshot()
 		matchedKey, matchedVC, hasMatch = config.LookupViewerWithKey(cfg.Viewers, platform, username, username)
 
 		sortedKeys := make([]string, 0, len(cfg.Viewers))
@@ -776,7 +786,7 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 			return
 		}
 		if k, ok := profileKeyByLabel[selected]; ok {
-			if vc, exists := session.Config().Viewers[k]; exists {
+			if vc, exists := session.ConfigSnapshot().Viewers[k]; exists {
 				applyViewerToWidgets(vc)
 			}
 		}
@@ -912,7 +922,7 @@ func (v *DashboardView) SyncTTSModeState(mode string, speakingActive bool, userI
 func (v *DashboardView) applyTTSModeState(mode string, speakingActive bool, userIdle bool) {
 	timeoutSec := config.DefaultIdleTimeoutSeconds
 	if v.session != nil {
-		if t := v.session.Config().TTS.IdleTimeoutSeconds; t > 0 {
+		if t := v.session.ConfigSnapshot().TTS.IdleTimeoutSeconds; t > 0 {
 			timeoutSec = t
 		}
 	}
@@ -1053,8 +1063,11 @@ func (v *DashboardView) updateCurrentlySpeaking(item *queue.Item) {
 			plat = item.Event.Platform
 		}
 		if v.nowPlatIcon != nil {
-			v.nowPlatIcon.Resource = platformIconResource(plat)
-			v.nowPlatIcon.Refresh()
+			res := platformIconResource(plat)
+			if v.nowPlatRes != res {
+				v.nowPlatRes = res
+				v.nowPlatIcon.SetResource(res)
+			}
 		}
 		if v.nowSpeakerText != nil {
 			v.nowSpeakerText.Text = speaker
@@ -1068,8 +1081,10 @@ func (v *DashboardView) updateCurrentlySpeaking(item *queue.Item) {
 		}
 		if v.nowMetaLabel != nil {
 			outDesc := "Direct WASAPI Audio Output"
-			if v.session != nil && v.session.Config() != nil && strings.TrimSpace(v.session.Config().Audio.DeviceName) != "" {
-				outDesc = strings.TrimSpace(v.session.Config().Audio.DeviceName)
+			if v.session != nil {
+				if cfg := v.session.ConfigSnapshot(); cfg != nil && strings.TrimSpace(cfg.Audio.DeviceName) != "" {
+					outDesc = strings.TrimSpace(cfg.Audio.DeviceName)
+				}
 			}
 			v.nowMetaLabel.SetText(outDesc + "  •  Low-latency Neural TTS Active")
 		}

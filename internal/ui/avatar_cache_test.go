@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/test"
 	"github.com/stretchr/testify/require"
 )
@@ -159,6 +160,9 @@ func TestAvatarIconWidgetSharedDecodedImageAndNoOpRefresh(t *testing.T) {
 	r1 := test.WidgetRenderer(w1).(*avatarIconRenderer)
 	r2 := test.WidgetRenderer(w2).(*avatarIconRenderer)
 	require.NotNil(t, r1.img.Image, "CreateRenderer should bind pre-decoded image.Image")
+	_, isRGBA := r1.img.Image.(*image.RGBA)
+	require.True(t, isRGBA, "decodedAvatarImage must cache *image.RGBA for zero-copy GL upload")
+	require.Equal(t, canvas.ImageScaleFastest, r1.img.ScaleMode, "avatarIconWidget must use ImageScaleFastest to skip CPU CatmullRom.Scale")
 	require.Same(t, r1.img.Image, r2.img.Image, "identical cached resource should share decoded pixel buffer")
 
 	initialImg := r1.img.Image
@@ -167,5 +171,23 @@ func TestAvatarIconWidgetSharedDecodedImageAndNoOpRefresh(t *testing.T) {
 
 	w1.SetResource(res2)
 	require.NotNil(t, r1.img.Image)
+	_, isRGBA2 := r1.img.Image.(*image.RGBA)
+	require.True(t, isRGBA2, "updated avatar image must remain *image.RGBA")
+	require.Equal(t, canvas.ImageScaleFastest, r1.img.ScaleMode)
 	require.NotSame(t, initialImg, r1.img.Image, "SetResource with new resource must update decoded image")
+}
+
+func TestImageToRGBACopiesSubImageAndPaddedStride(t *testing.T) {
+	parent := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	parent.SetRGBA(5, 6, color.RGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF})
+	sub := parent.SubImage(image.Rect(4, 4, 12, 12)).(*image.RGBA)
+	require.False(t, sub.Rect.Min.Eq(image.Point{}))
+
+	packed := imageToRGBA(sub)
+	require.NotSame(t, sub, packed)
+	require.True(t, packed.Rect.Min.Eq(image.Point{}))
+	require.Equal(t, 8, packed.Rect.Dx())
+	require.Equal(t, 8, packed.Rect.Dy())
+	require.Equal(t, 8*4, packed.Stride)
+	require.Equal(t, color.RGBA{R: 0x38, G: 0xBD, B: 0xF8, A: 0xFF}, packed.RGBAAt(1, 2))
 }

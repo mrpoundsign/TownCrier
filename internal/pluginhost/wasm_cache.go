@@ -3,8 +3,10 @@ package pluginhost
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -23,7 +25,136 @@ const (
 	defaultWasmCacheMaxEntries      = 64        // Maximum cached compiled WASM binaries in the active subdir
 	defaultWasmCacheOrphanTmpMaxAge = 10 * time.Minute
 	wasmCacheCloseWaitTimeout       = 2 * time.Second
+	wasmMemHintsFilename            = "mem_hints.json"
+	maxWasmMemHintEntries           = 64
+	maxWasmMemHintsFileBytes        = 64 * 1024
 )
+
+func clampWasmMemoryMB(mb uint32) uint32 {
+	return min(max(mb, defaultWasmMemoryMB), maxWasmMemoryMB)
+}
+
+func (m *Manager) loadWasmMemHintsLocked() {
+	if m.wasmMemHintsLoaded {
+		return
+	}
+	m.wasmMemHintsLoaded = true
+	m.wasmMemHints = make(map[string]uint32)
+	dir := strings.TrimSpace(m.opts.WasmCacheDir)
+	if dir == "" {
+		return
+	}
+	hintPath := filepath.Join(dir, wasmMemHintsFilename)
+	f, err := os.Open(hintPath)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxWasmMemHintsFileBytes+1))
+	if err != nil || len(data) > maxWasmMemHintsFileBytes {
+		return
+	}
+	var raw map[string]uint32
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return
+	}
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if len(m.wasmMemHints) >= maxWasmMemHintEntries {
+			break
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !isHexSHA256Name(lk) {
+			continue
+		}
+		clamped := clampWasmMemoryMB(raw[k])
+		if clamped > defaultWasmMemoryMB {
+			m.wasmMemHints[lk] = clamped
+		}
+	}
+}
+
+func (m *Manager) wasmMemoryHintMB(sha256Hex string) uint32 {
+	key := strings.ToLower(strings.TrimSpace(sha256Hex))
+	if !isHexSHA256Name(key) {
+		return defaultWasmMemoryMB
+	}
+	m.wasmMemHintsMu.Lock()
+	defer m.wasmMemHintsMu.Unlock()
+	m.loadWasmMemHintsLocked()
+	if mb, ok := m.wasmMemHints[key]; ok {
+		return clampWasmMemoryMB(mb)
+	}
+	return defaultWasmMemoryMB
+}
+
+func (m *Manager) setWasmMemoryHintMB(sha256Hex string, mb uint32) {
+	key := strings.ToLower(strings.TrimSpace(sha256Hex))
+	if !isHexSHA256Name(key) {
+		return
+	}
+	clamped := clampWasmMemoryMB(mb)
+
+	m.wasmMemHintsMu.Lock()
+	defer m.wasmMemHintsMu.Unlock()
+	m.loadWasmMemHintsLocked()
+
+	changed := false
+	if clamped <= defaultWasmMemoryMB {
+		if _, exists := m.wasmMemHints[key]; exists {
+			delete(m.wasmMemHints, key)
+			changed = true
+		}
+	} else if cur, exists := m.wasmMemHints[key]; !exists || cur != clamped {
+		if !exists && len(m.wasmMemHints) >= maxWasmMemHintEntries {
+			// Evict lexicographically smallest key for deterministic bounding.
+			var drop string
+			for k := range m.wasmMemHints {
+				if drop == "" || k < drop {
+					drop = k
+				}
+			}
+			if drop != "" {
+				delete(m.wasmMemHints, drop)
+			}
+		}
+		m.wasmMemHints[key] = clamped
+		changed = true
+	}
+
+	if !changed {
+		return
+	}
+	dir := strings.TrimSpace(m.opts.WasmCacheDir)
+	if dir == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	payload, err := json.Marshal(m.wasmMemHints)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".mem-hints-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	_, wErr := tmp.Write(payload)
+	cErr := tmp.Close()
+	if wErr != nil || cErr != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, filepath.Join(dir, wasmMemHintsFilename)); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
 
 type wasmCachePrunePolicy struct {
 	maxBytes        int64
@@ -189,11 +320,26 @@ func pruneWasmCacheDir(rootDir, activeSubdir string, policy wasmCachePrunePolicy
 	}
 	now := nowFn()
 
-	// 1. Remove stale wazero-* version/platform sibling directories.
+	// 1. Remove stale wazero-* version/platform sibling directories and orphan .mem-hints-*.tmp files.
 	if rootEntries, err := os.ReadDir(rootDir); err == nil {
 		for _, ent := range rootEntries {
 			name := ent.Name()
-			if !ent.IsDir() || ent.Type()&os.ModeSymlink != 0 || name == activeSubdir || !strings.HasPrefix(name, "wazero-") {
+			if ent.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			if !ent.IsDir() {
+				if strings.HasPrefix(name, ".mem-hints-") && strings.HasSuffix(name, ".tmp") {
+					info, infoErr := ent.Info()
+					if infoErr == nil && info.Mode().IsRegular() && (policy.orphanTmpMaxAge <= 0 || now.Sub(info.ModTime()) >= policy.orphanTmpMaxAge) {
+						if rmErr := os.Remove(filepath.Join(rootDir, name)); rmErr == nil {
+							stats.orphanTmpsRemoved++
+							stats.bytesFreed += info.Size()
+						}
+					}
+				}
+				continue
+			}
+			if name == activeSubdir || !strings.HasPrefix(name, "wazero-") {
 				continue
 			}
 			stalePath := filepath.Join(rootDir, name)

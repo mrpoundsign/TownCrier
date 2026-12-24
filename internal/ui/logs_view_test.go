@@ -1848,6 +1848,12 @@ func TestLogsViewScaledRowWidgets(t *testing.T) {
 			pillTextSizes = append(pillTextSizes, x.TextSize)
 		case *hoverStatusPillWidget:
 			collectPillTextSizes(x.pill)
+		case *StatusPill:
+			if r := test.WidgetRenderer(x); r != nil {
+				for _, child := range r.Objects() {
+					collectPillTextSizes(child)
+				}
+			}
 		case *fyne.Container:
 			for _, child := range x.Objects {
 				collectPillTextSizes(child)
@@ -3813,4 +3819,58 @@ func TestLogsViewInactiveTabTextQueryRefreshesOnLiveUpdate(t *testing.T) {
 	if gotCount != 1 || len(gotEntries) != 1 || gotEntries[0].RawText != "first second" {
 		t.Fatalf("expected reactivated tab to re-query and show 'first second', got count=%d entries=%+v", gotCount, gotEntries)
 	}
+}
+
+func TestPushInMemoryEntryTruncatesOversizedSliceAndClearsCaches(t *testing.T) {
+	testApp := test.NewApp()
+	defer testApp.Quit()
+
+	w := testApp.NewWindow("Oversized Push Test")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	lv := NewLogsView(w, sess)
+	defer lv.Close()
+	lv.Build()
+	lv.SetTabActive(false)
+
+	const initialLen = 200
+	entries := make([]eventlog.Entry, initialLen)
+	for i := range initialLen {
+		id := fmt.Sprintf("hist-%d", i)
+		entries[i] = eventlog.Entry{ID: id, RawText: id, CreatedAt: time.Now()}
+		lv.heightCache[id] = 28
+		lv.showOriginalByID[id] = true
+	}
+	lv.entries = entries
+
+	lv.PushInMemoryEntry(eventlog.Entry{ID: "new-0", RawText: "newest", CreatedAt: time.Now()})
+
+	lv.bus.RunUI(func() {
+		if len(lv.entries) != maxLiveTailRows {
+			t.Fatalf("expected len(entries)=%d after truncating oversized slice, got %d", maxLiveTailRows, len(lv.entries))
+		}
+		if lv.entries[0].ID != "new-0" {
+			t.Fatalf("expected newest entry at index 0, got %q", lv.entries[0].ID)
+		}
+		if lv.entries[maxLiveTailRows-1].ID != fmt.Sprintf("hist-%d", maxLiveTailRows-2) {
+			t.Fatalf("expected oldest kept entry hist-%d, got %q", maxLiveTailRows-2, lv.entries[maxLiveTailRows-1].ID)
+		}
+		// Kept entries remain cached; every displaced entry (hist-149..hist-199) is evicted.
+		if _, ok := lv.heightCache["hist-0"]; !ok {
+			t.Fatalf("expected kept entry hist-0 heightCache to remain")
+		}
+		for i := maxLiveTailRows - 1; i < initialLen; i++ {
+			id := fmt.Sprintf("hist-%d", i)
+			if _, ok := lv.heightCache[id]; ok {
+				t.Fatalf("expected displaced entry %s evicted from heightCache", id)
+			}
+			if _, ok := lv.showOriginalByID[id]; ok {
+				t.Fatalf("expected displaced entry %s evicted from showOriginalByID", id)
+			}
+		}
+	})
 }

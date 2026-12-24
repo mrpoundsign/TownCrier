@@ -46,7 +46,7 @@ func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
 			{Key: "enabled", Label: "Enabled First"},
 		},
 		OnRefresh: func() {
-			v.refreshCommandsAndTriggers(v.currentConfig().Bot)
+			v.refreshCommandsAndTriggers(v.readConfig().Bot)
 		},
 	})
 	v.triggersBox = v.triggersBrowser.detailBox
@@ -58,7 +58,7 @@ func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
 
 	v.timerMinGapEntry = NewScrollPassEntry()
 	v.timerMinGapEntry.SetPlaceHolder("0")
-	v.timerMinGapEntry.SetText(strconv.Itoa(v.currentConfig().Bot.TimerMinGapSeconds))
+	v.timerMinGapEntry.SetText(strconv.Itoa(v.readConfig().Bot.TimerMinGapSeconds))
 	v.timerMinGapEntry.OnChanged = func(s string) {
 		if v.initializing || v.session == nil {
 			return
@@ -109,7 +109,7 @@ func (v *BotTabView) buildTriggersAndTimersTab() fyne.CanvasObject {
 			{Key: "enabled", Label: "Enabled First"},
 		},
 		OnRefresh: func() {
-			v.refreshTimersAndVoice(v.currentConfig().Bot)
+			v.refreshTimersAndVoice(v.readConfig().Bot)
 		},
 	})
 	v.timersBox = v.timersBrowser.detailBox
@@ -683,7 +683,7 @@ func (v *BotTabView) openVoiceCmdDialog(idx int) {
 
 	ignoreWakeChk := widget.NewCheck("Always listen (bypass global wake phrase)", nil)
 	ignoreWakeChk.SetChecked(cur.IgnoreWakeWord)
-	globalWake := strings.TrimSpace(v.currentConfig().VoiceDetection.WakeWord)
+	globalWake := strings.TrimSpace(v.readConfig().VoiceDetection.WakeWord)
 	wakeHintText := "No global wake phrase configured (all enabled phrases match directly)."
 	if globalWake != "" {
 		wakeHintText = fmt.Sprintf("Global wake phrase is %q — this command waits for it unless bypassed.", globalWake)

@@ -3,10 +3,7 @@ package translate
 import (
 	"slices"
 	"strings"
-	"sync"
 	"unicode"
-
-	"github.com/pemistahl/lingua-go"
 
 	"github.com/mrpoundsign/TownCrier/pkg/chat"
 )
@@ -145,57 +142,9 @@ func NormalizeLangCode(code string) string {
 	return clean
 }
 
-var (
-	linguaOnce     sync.Once
-	linguaDetector lingua.LanguageDetector
-)
-
-// getLinguaDetector returns a lazy-initialized Lingua detector restricted to TownCrier's
-// supported languages so short noisy chat messages are not misclassified as obscure languages.
-func getLinguaDetector() lingua.LanguageDetector {
-	linguaOnce.Do(func() {
-		linguaDetector = lingua.NewLanguageDetectorBuilder().FromLanguages(
-			lingua.English,
-			lingua.Spanish,
-			lingua.French,
-			lingua.German,
-			lingua.Italian,
-			lingua.Portuguese,
-			lingua.Dutch,
-			lingua.Polish,
-			lingua.Turkish,
-			lingua.Vietnamese,
-			lingua.Indonesian,
-			lingua.Swedish,
-			lingua.Danish,
-			lingua.Bokmal,
-			lingua.Finnish,
-			lingua.Czech,
-			lingua.Romanian,
-			lingua.Hungarian,
-			lingua.Tagalog,
-			lingua.Russian,
-			lingua.Ukrainian,
-			lingua.Japanese,
-			lingua.Chinese,
-			lingua.Korean,
-			lingua.Hindi,
-			lingua.Arabic,
-			lingua.Thai,
-			lingua.Greek,
-			lingua.Hebrew,
-		).Build()
-	})
-	return linguaDetector
-}
-
 func detectLinguaTop(probe string) (iso string, conf float64) {
-	values := getLinguaDetector().ComputeLanguageConfidenceValues(probe)
-	if len(values) == 0 {
-		return "", 0
-	}
-	top := values[0]
-	return NormalizeLangCode(top.Language().IsoCode639_1().String()), top.Value()
+	iso, conf = DetectLanguageTop(probe)
+	return NormalizeLangCode(iso), conf
 }
 
 // universalChatSlang lists common English/global livestream chat tokens that should not
@@ -644,7 +593,8 @@ func ShouldTranslateWithOptions(text string, emoteSpans []chat.EmoteSpan, opts D
 		}
 		// Special case: Japanese often uses pure Kanji (Han) without Kana
 		if target == "ja" && nonLatinISO == "zh" {
-			if lang, ok := getLinguaDetector().DetectLanguageOf(probe); ok && lang == lingua.Japanese {
+			vals := DetectLanguageConfidences(probe)
+			if len(vals) >= 2 && vals[0].Confidence > vals[1].Confidence && vals[0].ISO == "ja" {
 				return false, "ja", ""
 			}
 		}

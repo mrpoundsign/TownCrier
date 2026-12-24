@@ -28,9 +28,10 @@ import (
 )
 
 const (
-	emoteInlineSize  float32 = 20
-	emoteLineHeight  float32 = 22
-	emoteWordSpacing float32 = 4
+	emoteInlineSize     float32 = 20
+	emoteLineHeight     float32 = 22
+	emoteWordSpacing    float32 = 4
+	emoteMaxStaticItems         = 512
 )
 
 var (
@@ -64,11 +65,13 @@ type EmoteCache struct {
 	mu           sync.Mutex
 	cacheDir     string
 	httpClient   *http.Client
-	mem          map[string]*EmoteAsset
-	lastUsed     map[string]uint64
-	accessSeq    uint64
-	animBytes    int64
-	maxAnimBytes int64
+	mem            map[string]*EmoteAsset
+	lastUsed       map[string]uint64
+	accessSeq      uint64
+	staticCount    int
+	maxStaticItems int
+	animBytes      int64
+	maxAnimBytes   int64
 	inFlight     map[string][]emoteFetchWaiter
 	failedAt     map[string]time.Time
 	sem          chan struct{}
@@ -86,9 +89,10 @@ func NewEmoteCache(cacheDir string, client *http.Client) *EmoteCache {
 	return &EmoteCache{
 		cacheDir:     cacheDir,
 		httpClient:   client,
-		mem:          make(map[string]*EmoteAsset),
-		lastUsed:     make(map[string]uint64),
-		maxAnimBytes: emoteMaxAnimBytes,
+		mem:            make(map[string]*EmoteAsset),
+		lastUsed:       make(map[string]uint64),
+		maxStaticItems: emoteMaxStaticItems,
+		maxAnimBytes:   emoteMaxAnimBytes,
 		inFlight:     make(map[string][]emoteFetchWaiter),
 		failedAt:     make(map[string]time.Time),
 		sem:          make(chan struct{}, 6),
@@ -138,8 +142,12 @@ func (c *EmoteCache) storeMemLocked(stem string, asset *EmoteAsset) {
 	if asset == nil {
 		return
 	}
-	if prev, exists := c.mem[stem]; exists && prev != nil && prev.IsAnimated() {
-		c.animBytes -= prev.MemBytes
+	if prev, exists := c.mem[stem]; exists && prev != nil {
+		if prev.IsAnimated() {
+			c.animBytes -= prev.MemBytes
+		} else {
+			c.staticCount--
+		}
 	}
 	c.mem[stem] = asset
 	c.accessSeq++
@@ -147,6 +155,35 @@ func (c *EmoteCache) storeMemLocked(stem string, asset *EmoteAsset) {
 	if asset.IsAnimated() {
 		c.animBytes += asset.MemBytes
 		c.evictAnimatedLRULocked(stem)
+	} else {
+		c.staticCount++
+		c.evictStaticLRULocked(stem)
+	}
+}
+
+func (c *EmoteCache) evictStaticLRULocked(keepStem string) {
+	if c.maxStaticItems <= 0 {
+		return
+	}
+	for c.staticCount > c.maxStaticItems {
+		var oldestStem string
+		var oldestSeq uint64
+		for stem, asset := range c.mem {
+			if stem == keepStem || asset == nil || asset.IsAnimated() {
+				continue
+			}
+			seq := c.lastUsed[stem]
+			if oldestStem == "" || seq < oldestSeq {
+				oldestStem = stem
+				oldestSeq = seq
+			}
+		}
+		if oldestStem == "" {
+			break
+		}
+		delete(c.mem, oldestStem)
+		delete(c.lastUsed, oldestStem)
+		c.staticCount--
 	}
 }
 

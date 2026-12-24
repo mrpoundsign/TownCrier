@@ -742,18 +742,13 @@ func NewScaledCustomBadgePill(text string, accent color.NRGBA, scale float32) fy
 	return container.NewCenter(container.NewStack(bg, newPaddingBox(padX, padY, padX, padY, lbl)))
 }
 
-// NewScaledPlatformTagPill renders a compact brand-colored platform pill matching the OBS Chat Overlay tag style.
-func NewScaledPlatformTagPill(platform string, scale float32) fyne.CanvasObject {
-	if scale <= 0 {
-		scale = 1.0
-	}
-	padS := chatPaddingScale(scale)
-	label := strings.ToUpper(strings.TrimSpace(platform))
+func platformTagStyle(platform string) (label string, bgCol, fgCol color.NRGBA) {
+	label = strings.ToUpper(strings.TrimSpace(platform))
 	if label == "" {
 		label = "CHAT"
 	}
-	bgCol := color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF}
-	fgCol := colorChromeWhite
+	bgCol = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF}
+	fgCol = colorChromeWhite
 	switch strings.ToLower(strings.TrimSpace(platform)) {
 	case "twitch":
 		label = "TWITCH"
@@ -774,6 +769,16 @@ func NewScaledPlatformTagPill(platform string, scale float32) fyne.CanvasObject 
 		bgCol = color.NRGBA{R: 0x02, G: 0x84, B: 0xC7, A: 0xFF}
 		fgCol = colorChromeWhite
 	}
+	return label, bgCol, fgCol
+}
+
+// NewScaledPlatformTagPill renders a compact brand-colored platform pill matching the OBS Chat Overlay tag style.
+func NewScaledPlatformTagPill(platform string, scale float32) fyne.CanvasObject {
+	if scale <= 0 {
+		scale = 1.0
+	}
+	padS := chatPaddingScale(scale)
+	label, bgCol, fgCol := platformTagStyle(platform)
 
 	bg := canvas.NewRectangle(bgCol)
 	bg.CornerRadius = 4 * padS
