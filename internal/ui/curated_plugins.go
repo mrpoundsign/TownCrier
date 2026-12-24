@@ -485,7 +485,7 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 
 		var footerItems []fyne.CanvasObject
 		if !e.IsWASM() {
-			secLbl := widget.NewLabel("Runs unsandboxed with your Windows user permissions.")
+			secLbl := widget.NewLabel("Runs unsandboxed with your user permissions.")
 			secLbl.Wrapping = fyne.TextWrapWord
 			footerItems = append(footerItems, container.NewThemeOverride(secLbl, sharedSubtleTextTheme))
 		}
