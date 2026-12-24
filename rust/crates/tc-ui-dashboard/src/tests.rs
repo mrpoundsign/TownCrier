@@ -45,6 +45,7 @@ fn dashboard_view_build() {
         voice: "af_bella".into(),
         kind: "chat".into(),
         outcome: "queued".into(),
+        ..Default::default()
     });
     assert_eq!(dash.activities.len(), 1);
 
@@ -104,6 +105,7 @@ fn dashboard_tab_deferral() {
         voice: String::new(),
         kind: "chat".into(),
         outcome: "queued".into(),
+        ..Default::default()
     });
 
     assert_eq!(dash.activities.len(), 1);
@@ -176,6 +178,7 @@ fn dashboard_log_view_with_event_logger() {
         voice: String::new(),
         kind: "chat".into(),
         outcome: "queued".into(),
+        ..Default::default()
     };
     dash.add_activity(act.clone());
     dash.add_activity(act);
@@ -217,6 +220,7 @@ fn dashboard_log_view_fallback_when_logging_disabled() {
         voice: "am_adam".into(),
         kind: "chat".into(),
         outcome: "queued".into(),
+        ..Default::default()
     });
     assert_eq!(dash.activities.len(), 1);
 
@@ -493,6 +497,7 @@ fn activity_ring_buffer_bounded_and_demo_data_renders() {
             voice: String::new(),
             kind: "chat".into(),
             outcome: "queued".into(),
+            ..Default::default()
         });
     }
     assert_eq!(dash.activities.len(), MAX_ACTIVITIES);

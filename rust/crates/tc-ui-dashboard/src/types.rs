@@ -119,7 +119,7 @@ pub fn format_speaking_text_for_item(item: &QueueItem, paused: bool, mic_paused:
 }
 
 /// Recent chat/event activity row stored in the bounded Dashboard ring buffer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ActivityEntry {
     pub id: String,
     pub timestamp: DateTime<Utc>,
@@ -127,8 +127,12 @@ pub struct ActivityEntry {
     pub user_name: String,
     pub display_name: String,
     pub user_id: String,
+    pub avatar_url: String,
+    pub user_color: String,
     pub roles: Vec<String>,
+    pub is_action: bool,
     pub text: String,
+    pub emotes: Vec<tc_chat::EmoteSpan>,
     pub translated_text: String,
     pub source_lang: String,
     pub voice: String,

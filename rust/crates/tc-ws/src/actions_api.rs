@@ -8,7 +8,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::server::Server;
@@ -188,12 +188,53 @@ pub(crate) async fn handle_http_list_actions(
     json_response(StatusCode::OK, &cat)
 }
 
+pub(crate) fn deserialize_string_or_null<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub(crate) fn deserialize_bool_or_null<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub(crate) fn deserialize_string_map_or_null<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(raw) = Option::<BTreeMap<String, Value>>::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let s = match v {
+            Value::Null => continue,
+            Value::String(s) => s,
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            other => other.to_string(),
+        };
+        out.insert(k, s);
+    }
+    Ok(out)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct RunBotActionRequest {
+    #[serde(deserialize_with = "deserialize_string_or_null")]
     action_id: String,
+    #[serde(deserialize_with = "deserialize_string_or_null")]
     action_id_or_name: String,
+    #[serde(deserialize_with = "deserialize_string_map_or_null")]
     args: BTreeMap<String, String>,
+    #[serde(deserialize_with = "deserialize_bool_or_null")]
     run_immediately: bool,
 }
 
@@ -211,7 +252,7 @@ pub(crate) async fn handle_http_run_bot_action(
             },
         );
     }
-    let Some(prov) = srv.ctrl().as_action_provider() else {
+    if srv.ctrl().as_action_provider().is_none() {
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &ActionApiResponse {
@@ -219,7 +260,7 @@ pub(crate) async fn handle_http_run_bot_action(
                 error: "action provider unavailable".to_string(),
             },
         );
-    };
+    }
     let slice = &body[..body.len().min(32 * 1024)];
     let req: RunBotActionRequest = if slice.is_empty() {
         RunBotActionRequest::default()
@@ -238,9 +279,9 @@ pub(crate) async fn handle_http_run_bot_action(
         }
     };
     let target = if !req.action_id.trim().is_empty() {
-        req.action_id.trim()
+        req.action_id.trim().to_string()
     } else {
-        req.action_id_or_name.trim()
+        req.action_id_or_name.trim().to_string()
     };
     if target.is_empty() {
         return json_response(
@@ -251,7 +292,18 @@ pub(crate) async fn handle_http_run_bot_action(
             },
         );
     }
-    match prov.run_external_bot_action(target, req.args, req.run_immediately) {
+    let srv_bg = srv.clone();
+    let args = req.args;
+    let run_immediately = req.run_immediately;
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(prov) = srv_bg.ctrl().as_action_provider() else {
+            return Err("action provider unavailable".to_string());
+        };
+        prov.run_external_bot_action(&target, args, run_immediately)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("action task panicked: {e}")));
+    match res {
         Ok(()) => json_response(
             StatusCode::OK,
             &ActionApiResponse {
@@ -272,8 +324,11 @@ pub(crate) async fn handle_http_run_bot_action(
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct RunPluginActionRequest {
+    #[serde(deserialize_with = "deserialize_string_or_null")]
     plugin_uuid: String,
+    #[serde(deserialize_with = "deserialize_string_or_null")]
     action_id: String,
+    #[serde(deserialize_with = "deserialize_string_map_or_null")]
     args: BTreeMap<String, String>,
 }
 
@@ -291,7 +346,7 @@ pub(crate) async fn handle_http_run_plugin_action(
             },
         );
     }
-    let Some(prov) = srv.ctrl().as_action_provider() else {
+    if srv.ctrl().as_action_provider().is_none() {
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &ActionApiResponse {
@@ -299,7 +354,7 @@ pub(crate) async fn handle_http_run_plugin_action(
                 error: "action provider unavailable".to_string(),
             },
         );
-    };
+    }
     let slice = &body[..body.len().min(32 * 1024)];
     let req: RunPluginActionRequest = if slice.is_empty() {
         RunPluginActionRequest::default()
@@ -317,8 +372,8 @@ pub(crate) async fn handle_http_run_plugin_action(
             }
         }
     };
-    let plugin_uuid = req.plugin_uuid.trim();
-    let action_id = req.action_id.trim();
+    let plugin_uuid = req.plugin_uuid.trim().to_string();
+    let action_id = req.action_id.trim().to_string();
     if plugin_uuid.is_empty() || action_id.is_empty() {
         return json_response(
             StatusCode::BAD_REQUEST,
@@ -328,7 +383,17 @@ pub(crate) async fn handle_http_run_plugin_action(
             },
         );
     }
-    match prov.run_external_plugin_action(plugin_uuid, action_id, req.args) {
+    let srv_bg = srv.clone();
+    let args = req.args;
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(prov) = srv_bg.ctrl().as_action_provider() else {
+            return Err("action provider unavailable".to_string());
+        };
+        prov.run_external_plugin_action(&plugin_uuid, &action_id, args)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("plugin action task panicked: {e}")));
+    match res {
         Ok(()) => json_response(
             StatusCode::OK,
             &ActionApiResponse {

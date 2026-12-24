@@ -9,16 +9,17 @@ use egui::Vec2;
 use tc_chat::{EmoteSpan, Event as ChatEvent, EventKind};
 use tc_config::{Config, LiveLogPreset};
 use tc_eventlog::{
-    Entry, EventOutcome, Manager as EventLogManager, RetentionPolicy, SqliteBackend,
+    Entry, EventOutcome, Manager as EventLogManager, OutcomeUpdate, RetentionPolicy, SqliteBackend,
 };
 use tc_ui_kit::{create_isolated_test_ui_context, TestUiHarness, UiEvent};
 
 use crate::{
     build_structured_session_summary, entry_matches_view_filter, outcome_pill_meta,
-    platform_badge_meta, role_badge_meta, row_height_for_density, ChatComposerState, ChatTarget,
-    LiveLogWindowState, LogDensity, LogEventKindFilter, LogOutcomeFilter, LogPlatformFilter,
-    LogStyleEditor, LogStyleSettings, LogsSubTab, LogsView, ModerationBarState,
-    SessionSummaryModal, SessionSummaryStatus,
+    parse_chat_tts_overlay_style, platform_badge_meta, render_log_row, resolve_effective_log_style,
+    resolve_name_color, resolve_row_bg, role_badge_meta, row_height_for_density, ChatComposerState,
+    ChatTTSOverlayStyle, ChatTarget, LiveLogWindowState, LogDensity, LogEventKindFilter,
+    LogOutcomeFilter, LogPlatformFilter, LogRowMedia, LogStyleEditor, LogsSubTab, LogsView,
+    ModerationBarState, PlatformEventColors, SessionSummaryModal, SessionSummaryStatus,
 };
 
 fn sample_entry(
@@ -232,26 +233,21 @@ fn live_log_window_preset_and_style_editor() {
         ..Default::default()
     };
 
-    let mut style = LogStyleSettings {
-        font_size: 15.0,
-        opacity: 0.85,
+    let style = ChatTTSOverlayStyle {
         bg_color: "#111827".to_string(),
-        text_color: "#F8FAFC".to_string(),
-        show_timestamps: true,
-        show_avatars: false,
-        show_stt: false,
-        show_badges: true,
+        text_color: "#f8fafc".to_string(),
+        show_user_avatars: false,
+        platform_badge_mode: "both".to_string(),
+        show_platform_tag: true,
+        font_scale: 115.0,
         ..Default::default()
     };
-    let json = style.to_json_string();
-    let roundtrip = LogStyleSettings::from_json_str(&json);
+    let json = style.marshal_json_string();
+    let roundtrip = parse_chat_tts_overlay_style(&json);
     assert_eq!(roundtrip.bg_color, "#111827");
-    assert_eq!(roundtrip.font_size, 15.0);
-    assert!(!roundtrip.show_avatars);
-    assert!(!roundtrip.show_stt);
-    style.opacity = 5.0;
-    assert_eq!(style.clamped().opacity, 1.0);
-    assert_eq!(style.bg_color32().a(), 255);
+    assert_eq!(roundtrip.platform_badge_mode, "both");
+    assert!(!roundtrip.show_user_avatars);
+    assert!((roundtrip.font_scale - 115.0).abs() < 0.01);
 
     let mut win = LiveLogWindowState::from_preset(preset.clone(), roundtrip);
     assert!(win.open);
@@ -290,13 +286,14 @@ fn live_log_window_preset_and_style_editor() {
     harness.assert_contains_text("SubFan");
     harness.assert_not_contains_text("ignored by preset");
 
-    let mut editor = LogStyleEditor::new(LogStyleSettings::default());
+    let mut editor = LogStyleEditor::new(ChatTTSOverlayStyle::default());
     harness.run_frame(|ui| {
         editor.ui(ui);
     });
     harness.assert_contains_text("Log Appearance & Colors");
     editor.reset_to_defaults();
     assert!(editor.dirty);
+    assert!(!editor.synced_with_overlay);
 }
 
 #[test]
@@ -524,4 +521,426 @@ fn sqlite_backed_eventlog_integration_and_tabs() {
         view.ui(ui, &mut ui_ctx);
     });
     harness.assert_contains_text("Log Appearance & Colors");
+}
+
+#[test]
+fn logs_view_and_live_windows_auto_load_from_sqlite_db() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("events.db");
+    let backend = Arc::new(SqliteBackend::new(db_path.to_str().unwrap()).expect("sqlite backend"));
+    let mgr = Arc::new(EventLogManager::new(
+        RetentionPolicy::default(),
+        vec![backend],
+    ));
+
+    let base = Utc::now() - chrono::Duration::minutes(10);
+
+    let sess1 = mgr
+        .start_session(Some(base), "twitch", "towncrier")
+        .expect("start sess1");
+    let mut e1 = sample_entry(
+        "s1-1",
+        "twitch",
+        "message",
+        "OldViewer",
+        "Session one hello",
+        EventOutcome::Spoken,
+        sess1.id,
+    );
+    e1.created_at = Some(base + chrono::Duration::seconds(1));
+    mgr.append(&e1).expect("append e1");
+    mgr.end_session(sess1.id, Some(base + chrono::Duration::seconds(30)))
+        .expect("end sess1");
+
+    let sess2 = mgr
+        .start_session(
+            Some(base + chrono::Duration::minutes(2)),
+            "twitch",
+            "towncrier",
+        )
+        .expect("start sess2");
+    let mut e2_bot = sample_entry(
+        "s2-bot",
+        "twitch",
+        "message",
+        "NightBot",
+        "!uptime bot reply",
+        EventOutcome::DroppedBot,
+        sess2.id,
+    );
+    e2_bot.roles.push("bot".to_string());
+    e2_bot.created_at = Some(base + chrono::Duration::minutes(2) + chrono::Duration::seconds(1));
+    mgr.append(&e2_bot).expect("append e2_bot");
+
+    let mut e2_user = sample_entry(
+        "s2-user",
+        "twitch",
+        "message",
+        "RealViewer",
+        "Session two message",
+        EventOutcome::Spoken,
+        sess2.id,
+    );
+    e2_user.created_at = Some(base + chrono::Duration::minutes(2) + chrono::Duration::seconds(5));
+    mgr.append(&e2_user).expect("append e2_user");
+    mgr.end_session(sess2.id, Some(base + chrono::Duration::minutes(3)))
+        .expect("end sess2");
+
+    // Newer offline message with session_id = 0
+    let mut offline = sample_entry(
+        "off-1",
+        "twitch",
+        "message",
+        "OfflineChatter",
+        "Newest offline msg",
+        EventOutcome::Queued,
+        0,
+    );
+    offline.created_at = Some(base + chrono::Duration::minutes(5));
+    mgr.append(&offline).expect("append offline");
+
+    let (session, _ui_ctx, _rt) = create_isolated_test_ui_context();
+    let _ = session.update_config(|c: &mut Config| {
+        c.logging.chat_scroll_direction = "down".to_string();
+    });
+    session.set_event_logger(Some(Arc::clone(&mgr)));
+
+    // LogsView::new auto-loads SQLite rows chronologically without manual refresh.
+    let mut view = LogsView::new(session);
+    assert_eq!(view.latest_session_id, sess2.id);
+    assert!(!view.filter.newest_at_bottom);
+    assert_eq!(view.entries().len(), 4);
+    assert_eq!(view.entries()[0].id, "s1-1");
+    assert_eq!(view.entries()[3].id, "off-1");
+
+    // Open "Latest Session" preset (hide_bots = true) -> queries Session #2 independently!
+    let latest_preset = LiveLogPreset {
+        id: "preset-latest".to_string(),
+        name: "Latest Session".to_string(),
+        session_mode: "latest".to_string(),
+        hide_bots: true,
+        show_stt: true,
+        platform: "All Platforms".to_string(),
+        ..Default::default()
+    };
+    view.open_live_window(latest_preset);
+    let win_latest = view.open_live_windows()[0].clone();
+    let own = win_latest
+        .own_entries
+        .as_ref()
+        .expect("detached window must load own_entries from SQLite");
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].id, "s2-user");
+
+    // Open "All Events" inheriting chat_scroll_direction = "down" (newest at top).
+    let all_preset = LiveLogPreset {
+        id: "preset-all".to_string(),
+        name: "All Events".to_string(),
+        session_mode: "all".to_string(),
+        hide_bots: false,
+        show_stt: true,
+        platform: "All Platforms".to_string(),
+        ..Default::default()
+    };
+    view.open_live_window(all_preset);
+    assert!(!view.open_live_windows()[1].filter.newest_at_bottom);
+
+    let mut harness = TestUiHarness::new(Vec2::new(820.0, 520.0));
+    let latest_sid = view.latest_session_id;
+    let main_entries = view.entries().to_vec();
+    let mut win_all = view.open_live_windows()[1].clone();
+    harness.run_frame(|ui| {
+        win_all.ui(ui, &main_entries, latest_sid);
+    });
+    harness.assert_contains_text("All Events");
+    harness.assert_contains_text("4 rows");
+    harness.assert_contains_text("Newest offline msg");
+    // Verify newest row renders above oldest row when scroll direction is "down".
+    fn find_text_y(shapes: &[egui::Shape], needle: &str) -> Option<f32> {
+        for shape in shapes {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text.contains(needle) => return Some(t.pos.y),
+                egui::Shape::Vec(v) => {
+                    if let Some(y) = find_text_y(v, needle) {
+                        return Some(y);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    let y_newest = find_text_y(&harness.last_shapes, "Newest offline msg").expect("newest y");
+    let y_oldest = find_text_y(&harness.last_shapes, "Session one hello").expect("oldest y");
+    assert!(
+        y_newest < y_oldest,
+        "expected newest ({y_newest}) above oldest ({y_oldest}) when scroll_direction == down"
+    );
+
+    // Live append + outcome transition via EventLogManager updates both main view and pop-outs with zero dupes.
+    let mut live_entry = sample_entry(
+        "live-99",
+        "twitch",
+        "message",
+        "LiveFan",
+        "Incoming live msg",
+        EventOutcome::Queued,
+        sess2.id,
+    );
+    live_entry.created_at = Some(base + chrono::Duration::minutes(6));
+    mgr.append(&live_entry).expect("append live");
+    mgr.update_outcome(
+        "live-99",
+        &OutcomeUpdate {
+            spoken: true,
+            outcome: EventOutcome::Spoken,
+            outcome_detail: "done".to_string(),
+            speed: 1.15,
+            updated_at: Some(Utc::now()),
+        },
+    )
+    .expect("update outcome");
+
+    view.poll_live_updates(None);
+    assert_eq!(
+        view.entries().iter().filter(|e| e.id == "live-99").count(),
+        1
+    );
+    let main_live = view
+        .entries()
+        .iter()
+        .find(|e| e.id == "live-99")
+        .expect("main live entry");
+    assert_eq!(main_live.outcome, EventOutcome::Spoken);
+    assert!(main_live.spoken);
+
+    let win_latest_own = view.open_live_windows()[0]
+        .own_entries
+        .as_ref()
+        .expect("own_entries");
+    assert_eq!(
+        win_latest_own.iter().filter(|e| e.id == "live-99").count(),
+        1
+    );
+    let win_live = win_latest_own
+        .iter()
+        .find(|e| e.id == "live-99")
+        .expect("win live entry");
+    assert_eq!(win_live.outcome, EventOutcome::Spoken);
+    assert!(win_live.spoken);
+}
+
+#[test]
+fn chat_overlay_style_sync_and_row_color_resolution() {
+    let mut cfg = Config::default();
+    let overlay_style = ChatTTSOverlayStyle {
+        bg_color: "#101828".to_string(),
+        show_user_avatars: true,
+        platform_badge_mode: "both".to_string(),
+        platform_row_colors: true,
+        platform_bg_twitch: "#221133".to_string(),
+        platform_bg_youtube: "#331111".to_string(),
+        platform_bg_kick: "#112811".to_string(),
+        platform_bg_tiktok: "#112233".to_string(),
+        event_type_colors: true,
+        event_colors_by_platform: true,
+        use_user_name_colors: true,
+        platform_name_colors: true,
+        platform_event_colors: [(
+            "twitch".to_string(),
+            PlatformEventColors {
+                positive: "#4c1d95".to_string(),
+                actionable: "#78350f".to_string(),
+                mod_color: "#7f1d1d".to_string(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    cfg.websocket.overlay_style_json = overlay_style.marshal_json_string();
+    // Default use_chat_overlay_style is None -> mirrors overlay_style_json!
+    assert!(cfg.logging.effective_use_chat_overlay_style());
+    let eff = resolve_effective_log_style(&cfg);
+    assert_eq!(eff.bg_color, "#101828");
+    assert!(eff.show_user_avatars);
+    assert_eq!(eff.platform_badge_mode, "both");
+
+    // Un-syncing reads cfg.logging.log_style_json independently.
+    cfg.logging.set_use_chat_overlay_style(false);
+    cfg.logging.log_style_json = ChatTTSOverlayStyle {
+        bg_color: "#090d16".to_string(),
+        platform_badge_mode: "icon".to_string(),
+        show_user_avatars: false,
+        ..Default::default()
+    }
+    .marshal_json_string();
+    let custom = resolve_effective_log_style(&cfg);
+    assert_eq!(custom.bg_color, "#090d16");
+    assert_eq!(custom.platform_badge_mode, "icon");
+    assert!(!custom.show_user_avatars);
+
+    // Row background precedence: selected > event (per-platform) > platform bg > bg_color
+    let tw_chat = sample_entry("1", "twitch", "message", "A", "hi", EventOutcome::Spoken, 1);
+    let tw_sub = sample_entry("2", "twitch", "sub", "B", "sub!", EventOutcome::Spoken, 1);
+    let held = sample_entry(
+        "3",
+        "twitch",
+        "message",
+        "C",
+        "held",
+        EventOutcome::HeldForReview,
+        1,
+    );
+    assert_eq!(
+        resolve_row_bg(&tw_chat, 0, false, &eff),
+        tc_ui_kit::parse_hex_color("#221133").unwrap()
+    );
+    assert_eq!(
+        resolve_row_bg(&tw_sub, 0, false, &eff),
+        tc_ui_kit::parse_hex_color("#4c1d95").unwrap()
+    );
+    assert_eq!(
+        resolve_row_bg(&held, 0, false, &eff),
+        tc_ui_kit::parse_hex_color("#78350f").unwrap()
+    );
+    assert_eq!(
+        resolve_row_bg(&tw_chat, 0, true, &eff),
+        tc_ui_kit::COLOR_RAIL_ACTIVE_BG
+    );
+
+    // Chatter color overrides platform name color when use_user_name_colors is true.
+    let mut colored_user = tw_chat.clone();
+    colored_user.user_color = "#F472B6".to_string();
+    let bg = resolve_row_bg(&colored_user, 0, false, &eff);
+    assert_eq!(
+        resolve_name_color(&colored_user, bg, &eff),
+        tc_ui_kit::parse_hex_color("#F472B6").unwrap()
+    );
+    assert_eq!(
+        resolve_name_color(&tw_chat, bg, &eff),
+        tc_ui_kit::parse_hex_color("#B983FF").unwrap()
+    );
+}
+
+#[test]
+fn log_row_renders_avatar_fallback_inline_emote_and_svg_icons() {
+    let (_session, ui_ctx, _rt) = create_isolated_test_ui_context();
+    let emote_url = "https://example.com/emote-pog.svg";
+    let avatar_url = "https://example.com/avatar-alice.svg";
+    ui_ctx.media.emotes.insert(
+        emote_url,
+        tc_ui_kit::decode_image_bytes(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><circle cx="12" cy="12" r="10" fill="#F59E0B"/></svg>"##,
+        )
+        .expect("decode emote"),
+    );
+    ui_ctx.media.avatars.insert(
+        avatar_url,
+        tc_ui_kit::decode_image_bytes(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><rect width="24" height="24" fill="#38BDF8"/></svg>"##,
+        )
+        .expect("decode avatar"),
+    );
+
+    let mut e_with_media = sample_entry(
+        "m-media",
+        "twitch",
+        "message",
+        "Alice",
+        "Hello PogChamp world",
+        EventOutcome::Spoken,
+        1,
+    );
+    e_with_media.avatar_url = avatar_url.to_string();
+    e_with_media.roles = vec!["moderator".to_string()];
+    e_with_media.emotes = vec![EmoteSpan {
+        start: 6,
+        end: 14,
+        id: "305954156".to_string(),
+        name: "PogChamp".to_string(),
+        url: emote_url.to_string(),
+        ..Default::default()
+    }];
+    e_with_media.outcome_detail = "Processed on Remote LAN".to_string();
+
+    let e_fallback_avatar = sample_entry(
+        "m-no-avatar",
+        "kick",
+        "follow",
+        "Zed",
+        "Followed!",
+        EventOutcome::Spoken,
+        1,
+    );
+
+    let style = ChatTTSOverlayStyle {
+        show_user_avatars: true,
+        platform_badge_mode: "both".to_string(),
+        show_status_icon: true,
+        platform_row_colors: true,
+        event_type_colors: true,
+        ..Default::default()
+    };
+    let row_media = LogRowMedia {
+        media: &ui_ctx.media,
+        rt: Some(&ui_ctx.rt),
+        animate_emotes: true,
+    };
+
+    let mut harness = TestUiHarness::new(Vec2::new(1000.0, 240.0));
+    harness.run_frame(|ui| {
+        render_log_row(
+            ui,
+            &e_with_media,
+            0,
+            40.0,
+            LogDensity::Comfortable,
+            1.0,
+            false,
+            false,
+            &style,
+            &row_media,
+        );
+        render_log_row(
+            ui,
+            &e_fallback_avatar,
+            1,
+            40.0,
+            LogDensity::Comfortable,
+            1.0,
+            false,
+            false,
+            &style,
+            &row_media,
+        );
+    });
+
+    // Must render inline emote image instead of legacy "[1 emote]" text pill.
+    harness.assert_not_contains_text("emote]");
+    harness.assert_contains_text("Alice:");
+    harness.assert_contains_text("Zed:");
+    // Monogram fallback rendered for Zed (no avatar URL).
+    harness.assert_contains_text("Z");
+
+    // Verify distinct GPU textures were loaded for circular avatar and inline emote,
+    // and that textured meshes were emitted (SVG icons + avatar + emote).
+    assert!(ui_ctx.media.avatars.get_image(avatar_url).is_some());
+    assert!(ui_ctx.media.emotes.get_image(emote_url).is_some());
+    fn count_textured_quads(shapes: &[egui::Shape]) -> usize {
+        shapes
+            .iter()
+            .map(|s| match s {
+                egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => 1,
+                egui::Shape::Rect(r) if r.fill_texture_id() != egui::TextureId::default() => 1,
+                egui::Shape::Vec(v) => count_textured_quads(v),
+                _ => 0,
+            })
+            .sum()
+    }
+    let textured = count_textured_quads(&harness.last_shapes);
+    assert!(
+        textured >= 10,
+        "expected >= 10 textured quads (SVG icons + avatar + emote), got {textured}"
+    );
 }

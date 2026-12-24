@@ -36,7 +36,9 @@ use crate::deck_visual::{
     default_bot_action_visual, normalize_deck_icon, render_bot_deck_tile_svg, sanitize_hex_color,
     ActionVisual, DEFAULT_BOT_DECK_BG, DEFAULT_BOT_DECK_COLOR, DEFAULT_BOT_DECK_ICON,
 };
-use crate::engine::{BotControlRequest, ChannelInfo, Engine, PlatformActionRequest};
+use crate::engine::{
+    BotControlRequest, ChannelInfo, Engine, PlatformActionRequest, SpeakTtsRequest,
+};
 use crate::store::mutate_list_items;
 use crate::template::{interpolate, TemplateContext};
 use crate::trace::{
@@ -827,25 +829,109 @@ impl Engine {
             .or_else(|| st.args.get("user"))
             .cloned()
             .unwrap_or_default();
-        let mut voice_id = sa.voice_id.trim().to_string();
-        let mut speed = sa.speed;
-        if voice_id.is_empty() && st.args.get("voicePhrase").is_some_and(|s| !s.is_empty()) {
-            if let Some(full_cfg) = self.current_full_config() {
-                let resp_voice = full_cfg.voice_detection.response_voice_id.trim();
-                if !resp_voice.is_empty() {
-                    voice_id = resp_voice.to_string();
-                    if speed <= 0.0 && full_cfg.voice_detection.response_speed > 0.0 {
-                        speed = full_cfg.voice_detection.response_speed;
+        let full_cfg = self.current_full_config();
+        let mode = tc_config::normalize_tts_voice_mode(&sa.voice_mode);
+        let mut voice_id = String::new();
+        let mut speed = 0.0_f32;
+        let mut pitch = 0.0_f32;
+        let mut has_pitch = false;
+
+        match mode {
+            tc_config::TTS_VOICE_MODE_BOT => {
+                if let Some(ref cfg) = full_cfg {
+                    voice_id = cfg.voice_detection.response_voice_id.trim().to_string();
+                    if cfg.voice_detection.response_speed > 0.0 {
+                        speed = cfg.voice_detection.response_speed;
                     }
-                } else if speed <= 0.0 && full_cfg.voice_detection.response_speed > 0.0 {
-                    speed = full_cfg.voice_detection.response_speed;
+                    let resp_pitch =
+                        tc_config::clamp_pitch_semitones(cfg.voice_detection.response_pitch);
+                    if !voice_id.is_empty()
+                        || cfg.voice_detection.response_speed > 0.0
+                        || resp_pitch != 0.0
+                    {
+                        pitch = resp_pitch;
+                        has_pitch = true;
+                    }
+                }
+            }
+            tc_config::TTS_VOICE_MODE_DEFAULT => {
+                // Inherit global defaults.
+            }
+            tc_config::TTS_VOICE_MODE_CUSTOM => {
+                voice_id = sa.voice_id.trim().to_string();
+                speed = sa.speed;
+                pitch = tc_config::clamp_pitch_semitones(sa.pitch);
+                has_pitch = true;
+            }
+            _ => {
+                speed = sa.speed;
+                let p = tc_config::clamp_pitch_semitones(sa.pitch);
+                if p != 0.0 {
+                    pitch = p;
+                    has_pitch = true;
+                }
+                let clean_voice = sa.voice_id.trim();
+                if !clean_voice.is_empty() {
+                    voice_id = clean_voice.to_string();
+                    has_pitch = true;
+                } else if st.args.get("voicePhrase").is_some_and(|s| !s.is_empty()) {
+                    if let Some(ref cfg) = full_cfg {
+                        voice_id = cfg.voice_detection.response_voice_id.trim().to_string();
+                        if speed <= 0.0 && cfg.voice_detection.response_speed > 0.0 {
+                            speed = cfg.voice_detection.response_speed;
+                        }
+                        let resp_pitch =
+                            tc_config::clamp_pitch_semitones(cfg.voice_detection.response_pitch);
+                        if !has_pitch
+                            && (!voice_id.is_empty()
+                                || cfg.voice_detection.response_speed > 0.0
+                                || resp_pitch != 0.0)
+                        {
+                            pitch = resp_pitch;
+                            has_pitch = true;
+                        }
+                    }
                 }
             }
         }
-        let output_id = sa.audio_output_id.trim();
-        let res = self.call_speak_tts(&text, &voice_id, speed, sa.priority, &user, output_id);
+
+        let raw_out = sa.audio_output_id.trim();
+        let output_id = if raw_out == tc_config::BOT_VOICE_AUDIO_OUTPUT_SENTINEL {
+            full_cfg
+                .as_ref()
+                .map(|c| c.voice_detection.response_output_id.trim().to_string())
+                .unwrap_or_default()
+        } else if raw_out.is_empty()
+            && mode.is_empty()
+            && sa.voice_id.trim().is_empty()
+            && st.args.get("voicePhrase").is_some_and(|s| !s.is_empty())
+        {
+            full_cfg
+                .as_ref()
+                .map(|c| c.voice_detection.response_output_id.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            raw_out.to_string()
+        };
+
+        let res = self.call_speak_tts_with_options(SpeakTtsRequest {
+            text: text.clone(),
+            voice_id: voice_id.clone(),
+            speed,
+            pitch,
+            has_pitch,
+            priority: sa.priority,
+            username: user,
+            output_id: output_id.clone(),
+        });
         let mut detail = format!("Text: {:?}", truncate_trace_detail(&text, 240));
-        if !voice_id.is_empty() {
+        if mode == tc_config::TTS_VOICE_MODE_BOT && !voice_id.is_empty() {
+            detail.push_str(&format!(" (bot voice: {voice_id})"));
+        } else if mode == tc_config::TTS_VOICE_MODE_BOT {
+            detail.push_str(" (bot voice: default)");
+        } else if mode == tc_config::TTS_VOICE_MODE_DEFAULT {
+            detail.push_str(" (default voice)");
+        } else if !voice_id.is_empty() {
             detail.push_str(&format!(" (voice: {voice_id})"));
         }
         if !output_id.is_empty() {
@@ -876,7 +962,15 @@ impl Engine {
             .await
             .trim()
             .to_string();
-        let output_id = sa.audio_output_id.trim();
+        let raw_output_id = sa.audio_output_id.trim();
+        let resolved_output_id = if raw_output_id == tc_config::BOT_VOICE_AUDIO_OUTPUT_SENTINEL {
+            self.current_full_config()
+                .map(|c| c.voice_detection.response_output_id.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            raw_output_id.to_string()
+        };
+        let output_id = resolved_output_id.as_str();
         let vol = if sa.sound_volume <= 0.0 {
             1.0
         } else {

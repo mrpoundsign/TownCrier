@@ -242,3 +242,86 @@ fn headless_harness_renders_obsidian_components() {
     h.assert_contains_text("Ready to synthesize.");
     h.assert_contains_text("Queue Depth");
 }
+
+#[test]
+fn svg_detection_rasterization_and_shared_atlas_deduplication() {
+    let svg = br##"  <?xml version="1.0" encoding="UTF-8"?>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+      <rect x="2" y="2" width="20" height="20" rx="4" fill="#38BDF8"/>
+    </svg>"##;
+    assert!(is_svg_bytes(svg));
+    assert!(!is_svg_bytes(b"\x89PNG\r\n\x1a\n"));
+
+    let decoded = decode_image_bytes(svg).expect("SVG should decode via resvg");
+    let img = decoded.first_frame();
+    assert!(img.width() >= 48 && img.height() >= 48);
+    let center = img[(img.width() / 2, img.height() / 2)];
+    assert!(
+        center.a() > 200,
+        "center pixel should be opaque: {center:?}"
+    );
+
+    // Render the same SvgIcon 50 times in one Context -> must reuse exactly 1 texture handle.
+    let mut h = TestUiHarness::default();
+    let mut ids = Vec::new();
+    h.run_frame(|ui| {
+        for _ in 0..50 {
+            let tex = svg_icon_texture(ui.ctx(), SvgIcon::PlatformTwitch);
+            ids.push(tex.id());
+            svg_icon(ui, SvgIcon::PlatformTwitch, Vec2::splat(16.0));
+        }
+    });
+    assert_eq!(svg_icon_cache_len(&h.ctx), 1);
+    assert!(ids.iter().all(|id| *id == ids[0]));
+}
+
+#[test]
+fn circular_avatar_mask_and_emote_span_splitting() {
+    let square = egui::ColorImage::filled([32, 32], Color32::from_rgb(0x38, 0xBD, 0xF8));
+    let masked = apply_circular_mask(&square);
+    assert_eq!(masked[(0, 0)].a(), 0, "corner pixel must be transparent");
+    assert_eq!(masked[(31, 0)].a(), 0, "corner pixel must be transparent");
+    assert_eq!(masked[(16, 16)].a(), 255, "center pixel must stay opaque");
+
+    // Multi-byte UTF-8 + CTCP /me + valid & overlapping spans
+    let raw = "\x01ACTION こんにちは PogChamp hi!\x01";
+    let prefix = "\x01ACTION ".chars().count();
+    let pog_start = prefix + "こんにちは ".chars().count();
+    let spans = vec![
+        tc_chat::EmoteSpan {
+            start: pog_start,
+            end: pog_start + 8,
+            id: "305954156".into(),
+            name: "PogChamp".into(),
+            ..Default::default()
+        },
+        // Overlapping span must be skipped safely
+        tc_chat::EmoteSpan {
+            start: pog_start + 2,
+            end: pog_start + 6,
+            id: "dup".into(),
+            name: "Dup".into(),
+            ..Default::default()
+        },
+        // Out-of-bounds span must be dropped safely
+        tc_chat::EmoteSpan {
+            start: 100,
+            end: 120,
+            id: "oob".into(),
+            name: "OOB".into(),
+            ..Default::default()
+        },
+    ];
+    let (segs, is_action) = split_message_with_emotes(raw, "twitch", &spans);
+    assert!(is_action);
+    assert_eq!(segs.len(), 3);
+    assert_eq!(segs[0], MessageSegment::Text("こんにちは "));
+    match &segs[1] {
+        MessageSegment::Emote { name, url, .. } => {
+            assert_eq!(*name, "PogChamp");
+            assert!(url.contains("/305954156/default/dark/1.0"));
+        }
+        other => panic!("expected Emote segment, got {other:?}"),
+    }
+    assert_eq!(segs[2], MessageSegment::Text(" hi!"));
+}

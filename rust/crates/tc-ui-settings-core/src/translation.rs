@@ -16,8 +16,9 @@ use tc_config::{
 };
 use tc_ui_kit::{
     badge_pill_small, form_row, primary_button, row_card, section_card,
-    section_card_with_header_right, subtle_divider, toggle_switch, BadgeTone, UiContext, UiEvent,
-    COLOR_DANGER_RED, COLOR_DISABLED_SLATE, COLOR_SKY_SOFT, COLOR_SLATE_MUTED, COLOR_SUCCESS_GREEN,
+    section_card_with_header_right, subtle_divider, svg_icon, toggle_switch, BadgeTone, SvgIcon,
+    UiContext, UiEvent, COLOR_DANGER_RED, COLOR_DISABLED_SLATE, COLOR_SKY_SOFT, COLOR_SLATE_MUTED,
+    COLOR_SUCCESS_GREEN,
 };
 
 use crate::common::{apply_config_update, masked_secret_edit};
@@ -326,16 +327,26 @@ impl TranslationSettingsView {
                         for i in 0..len {
                             let pid = self.providers[i].provider.clone();
                             let st = tr.provider_status(&pid);
-                            let (badge_txt, badge_tone) = if st.in_backoff(now) {
-                                ("Backoff".into(), BadgeTone::Amber)
+                            let (badge_txt, health_icon, badge_tone) = if st.in_backoff(now) {
+                                ("Backoff".into(), SvgIcon::NodeBackoff, BadgeTone::Amber)
                             } else if pid == TRANSLATION_PROVIDER_REMOTE && !self.remote_connected {
-                                ("Offline".into(), BadgeTone::Slate)
+                                ("Offline".into(), SvgIcon::NodeDisabled, BadgeTone::Slate)
                             } else if st.success_count > 0 {
-                                (format!("{} ok", st.success_count), BadgeTone::Emerald)
+                                (
+                                    format!("{} ok", st.success_count),
+                                    SvgIcon::NodeHealthy,
+                                    BadgeTone::Emerald,
+                                )
                             } else if self.providers[i].enabled {
-                                ("Enabled".into(), BadgeTone::Sky)
+                                ("Enabled".into(), SvgIcon::NodeHealthy, BadgeTone::Sky)
                             } else {
-                                ("Disabled".into(), BadgeTone::Slate)
+                                ("Disabled".into(), SvgIcon::NodeDisabled, BadgeTone::Slate)
+                            };
+                            let origin_icon = match pid.as_str() {
+                                TRANSLATION_PROVIDER_REMOTE => SvgIcon::OriginRemote,
+                                TRANSLATION_PROVIDER_OLLAMA => SvgIcon::OriginLocal,
+                                TRANSLATION_PROVIDER_LIBRETRANSLATE => SvgIcon::OriginRemote,
+                                _ => SvgIcon::OriginCloud,
                             };
 
                             row_card(ui, |ui| {
@@ -343,6 +354,7 @@ impl TranslationSettingsView {
                                     if toggle_switch(ui, &mut self.providers[i].enabled).changed() {
                                         dirty = true;
                                     }
+                                    svg_icon(ui, origin_icon, egui::Vec2::splat(16.0));
                                     ui.label(
                                         RichText::new(format!(
                                             "{}. {}",
@@ -351,6 +363,7 @@ impl TranslationSettingsView {
                                         ))
                                         .strong(),
                                     );
+                                    svg_icon(ui, health_icon, egui::Vec2::splat(14.0));
                                     badge_pill_small(ui, &badge_txt, badge_tone);
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),

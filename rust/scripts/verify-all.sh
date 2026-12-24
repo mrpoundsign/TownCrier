@@ -10,6 +10,7 @@ echo "==> [2/3] cargo clippy --workspace --all-targets -- -D warnings"
 "$SCRIPT_DIR/cargo-wsl.sh" clippy --workspace --all-targets -- -D warnings
 echo "✓ clippy clean (0 warnings, 0 errors)!"
 
-echo "==> [3/3] cargo test --workspace"
-"$SCRIPT_DIR/cargo-wsl.sh" test --workspace
+TEST_JOBS="${RUST_TEST_JOBS:-4}"
+echo "==> [3/3] cargo test --workspace -j ${TEST_JOBS}"
+"$SCRIPT_DIR/cargo-wsl.sh" test --workspace -j "${TEST_JOBS}"
 echo "✓ All workspace tests passed!"

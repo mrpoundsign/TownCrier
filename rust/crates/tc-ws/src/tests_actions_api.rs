@@ -236,5 +236,63 @@ async fn http_external_actions_endpoints() {
         );
     }
 
+    // Regression: Go PoundControl-TownCrier marshals nil map[string]string as "args": null.
+    let plug_null_resp = client
+        .post(format!("{base}/api/plugins/run"))
+        .json(&json!({
+            "plugin_uuid": "com.github.mrpoundsign.crowddj",
+            "action_id": "play_pause",
+            "args": null
+        }))
+        .send()
+        .await
+        .expect("post plugin run with null args");
+    assert_eq!(plug_null_resp.status(), 200);
+    {
+        let st = ctrl.state.lock();
+        assert_eq!(st.last_plug, "com.github.mrpoundsign.crowddj");
+        assert_eq!(st.last_plug_ac, "play_pause");
+        assert!(st.last_plug_ar.is_empty());
+    }
+
+    let plug_scalar_resp = client
+        .post(format!("{base}/api/plugins/run"))
+        .json(&json!({
+            "plugin_uuid": "com.github.mrpoundsign.crowddj",
+            "action_id": "volume",
+            "args": {"step": 5, "mute": false, "ignored": null}
+        }))
+        .send()
+        .await
+        .expect("post plugin run with scalar args");
+    assert_eq!(plug_scalar_resp.status(), 200);
+    {
+        let st = ctrl.state.lock();
+        assert_eq!(st.last_plug_ar.get("step").map(String::as_str), Some("5"));
+        assert_eq!(
+            st.last_plug_ar.get("mute").map(String::as_str),
+            Some("false")
+        );
+        assert!(!st.last_plug_ar.contains_key("ignored"));
+    }
+
+    let bot_null_resp = client
+        .post(format!("{base}/api/bot/run"))
+        .json(&json!({
+            "action_id": "act-1",
+            "args": null,
+            "run_immediately": null
+        }))
+        .send()
+        .await
+        .expect("post bot run with null fields");
+    assert_eq!(bot_null_resp.status(), 200);
+    {
+        let st = ctrl.state.lock();
+        assert_eq!(st.last_bot, "act-1");
+        assert!(st.last_bot_arg.is_empty());
+        assert!(!st.last_bot_run_immediately);
+    }
+
     srv.stop().await;
 }

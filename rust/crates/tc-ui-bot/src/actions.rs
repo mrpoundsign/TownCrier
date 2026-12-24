@@ -265,12 +265,13 @@ impl ActionsTabState {
                 ui.add_space(6.0);
 
                 let visible = self.filtered_sorted_actions(&full_cfg.bot.actions);
+                let panel_h = (ui.available_height() - 12.0).max(320.0);
                 let side_w = (ui.available_width() * 0.28).clamp(210.0, 310.0);
 
                 ui.horizontal_top(|ui| {
                     // Left compact sidebar (explicit top_down layout so action cards stack vertically)
                     ui.allocate_ui_with_layout(
-                        egui::vec2(side_w, 560.0),
+                        egui::vec2(side_w, panel_h),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                         ScrollArea::vertical()
@@ -343,20 +344,33 @@ impl ActionsTabState {
                             });
                     });
 
-                    ui.separator();
+                    ui.add_space(2.0);
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, panel_h), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(sep_rect, 0.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+                    ui.add_space(4.0);
 
                     // Right detail pane
                     let all_actions_snapshot = full_cfg.bot.actions.clone();
                     let queues_snapshot = full_cfg.bot.queues.clone();
                     let cfg_snapshot_for_tts = full_cfg.clone();
                     let mut bot_cfg_mut = full_cfg.bot.clone();
+                    let right_w = ui.available_width().max(320.0);
 
                     let sel_idx = self
                         .selected_action_id
                         .as_deref()
                         .and_then(|id| bot_cfg_mut.actions.iter().position(|a| a.id == id));
 
-                    ui.vertical(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, panel_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("act_detail_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
                         let Some(idx) = sel_idx else {
                             empty_state(
                                 ui,
@@ -710,6 +724,7 @@ impl ActionsTabState {
                             self.selected_action_id = None;
                             changed = true;
                         }
+                            });
                     });
 
                     full_cfg.bot = bot_cfg_mut;
@@ -1088,7 +1103,7 @@ fn render_step_editor_body(
 
     match kind.as_str() {
         "speak_tts" => {
-            changed |= render_speak_tts_editor(ui, ("tts_ed", &step_id), sa, full_cfg);
+            changed |= render_speak_tts_editor(ui, ("tts_ed", &step_id), sa, full_cfg, ctx);
         }
         "play_sound" => {
             form_row(ui, 115.0, "Sound Preset", |ui| {

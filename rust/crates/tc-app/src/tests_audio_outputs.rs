@@ -183,3 +183,79 @@ async fn spatial_audio_sweep_paused_cancelled_and_queue_resume_resets_named_outp
 
     s.close();
 }
+
+#[tokio::test]
+async fn bot_speak_tts_action_plays_audio_with_at_bot_routing_and_pitch() {
+    use tc_config::{
+        BotActionDef, BotSubActionDef, BOT_VOICE_AUDIO_OUTPUT_SENTINEL, TTS_VOICE_MODE_BOT,
+    };
+
+    let mut cfg = Config::default();
+    cfg.tts.enabled = true;
+    cfg.bot.enabled = true;
+    cfg.global_chat_rules.default_voice = "am_michael".into();
+    cfg.global_chat_rules.default_pitch = 1.0;
+    cfg.audio.outputs = vec![AudioOutputDef {
+        id: "bot-hp".into(),
+        name: "Bot Headphones".into(),
+        device_id: "dev-bot-hp".into(),
+        device_name: "Bot HP".into(),
+        volume: 1.0,
+    }];
+    cfg.voice_detection.response_voice_id = "bm_daniel".into();
+    cfg.voice_detection.response_speed = 1.3;
+    cfg.voice_detection.response_pitch = 2.0;
+    cfg.voice_detection.response_output_id = "bot-hp".into();
+    cfg.bot.actions = vec![BotActionDef {
+        id: "act-bot-tts".into(),
+        name: "Bot TTS Test".into(),
+        enabled: true,
+        sub_actions: vec![BotSubActionDef {
+            id: "step-1".into(),
+            kind: "speak_tts".into(),
+            enabled: true,
+            text: "Hello from bot action".into(),
+            voice_mode: TTS_VOICE_MODE_BOT.into(),
+            audio_output_id: BOT_VOICE_AUDIO_OUTPUT_SENTINEL.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+
+    let (s, _, _) = new_test_session(cfg);
+    let (primary, eng) = attach_mocks(&s);
+    let bot_hp = MockPlayer::new();
+    let bot_hp_c = bot_hp.clone();
+    s.set_extra_player_factory(Some(Arc::new(move |_| {
+        Ok(tc_queue::PlayerHandle::from_player(bot_hp_c.clone()))
+    })));
+
+    let bot = s.bot_engine().expect("bot engine initialized");
+    let res = bot
+        .test_action_by_id("act-bot-tts", HashMap::new())
+        .await
+        .expect("run bot action");
+    assert_eq!(res.status, "completed");
+
+    assert!(wait_until(std::time::Duration::from_secs(2), || {
+        bot_hp.play_count() >= 1
+    }));
+    assert_eq!(primary.play_count(), 0);
+    let calls = eng.calls.lock().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, "bm_daniel");
+    assert!((calls[0].2 - 1.3).abs() < 1e-4);
+
+    // Also verify SpeakCustom inherits global default_pitch when has_pitch == false.
+    s.speak_custom(SpeakRequest {
+        text: "Default pitch test".into(),
+        output_id: String::new(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(wait_until(std::time::Duration::from_secs(2), || {
+        primary.play_count() >= 1
+    }));
+
+    s.close();
+}

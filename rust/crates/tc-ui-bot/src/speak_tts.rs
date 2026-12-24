@@ -9,8 +9,8 @@ use tc_config::{
     TTS_VOICE_MODE_CUSTOM, TTS_VOICE_MODE_DEFAULT,
 };
 use tc_ui_kit::{
-    badge_pill_small, form_row, template_help_popup, voice_picker, BadgeTone, COLOR_DISABLED_SLATE,
-    COLOR_SKY_SOFT,
+    badge_pill_small, form_row, template_help_popup, voice_picker, BadgeTone, ToastKind, UiContext,
+    UiEvent, COLOR_DISABLED_SLATE, COLOR_SKY_SOFT,
 };
 
 use crate::labels::BOT_TEMPLATE_VARS;
@@ -123,6 +123,89 @@ pub fn audio_output_choices(full_cfg: &Config, current_id: &str) -> Vec<(String,
     out
 }
 
+/// Resolves effective `(voice_id, speed, pitch, has_pitch, output_id)` for previewing a
+/// `speak_tts` sub-action inside the Bot Studio editor.
+pub fn resolve_speak_tts_preview(
+    sa: &BotSubActionDef,
+    full_cfg: &Config,
+) -> (String, f32, f32, bool, String) {
+    let mode = normalize_tts_voice_mode(&sa.voice_mode);
+    let fallback_voice = full_cfg.global_chat_rules.default_voice.trim().to_string();
+    let fallback_speed = if full_cfg.global_chat_rules.default_speed > 0.0 {
+        full_cfg.global_chat_rules.default_speed
+    } else {
+        1.0
+    };
+    let (voice_id, speed, pitch, has_pitch) = match mode {
+        TTS_VOICE_MODE_BOT => {
+            let v = {
+                let rv = full_cfg.voice_detection.response_voice_id.trim();
+                if rv.is_empty() {
+                    fallback_voice
+                } else {
+                    rv.to_string()
+                }
+            };
+            let sp = if full_cfg.voice_detection.response_speed > 0.0 {
+                full_cfg.voice_detection.response_speed
+            } else {
+                fallback_speed
+            };
+            let rp = clamp_pitch_semitones(full_cfg.voice_detection.response_pitch);
+            let has_resp = !full_cfg.voice_detection.response_voice_id.trim().is_empty()
+                || full_cfg.voice_detection.response_speed > 0.0
+                || rp != 0.0;
+            (v, sp, rp, has_resp)
+        }
+        TTS_VOICE_MODE_CUSTOM => {
+            let v = {
+                let cv = sa.voice_id.trim();
+                if cv.is_empty() {
+                    fallback_voice
+                } else {
+                    cv.to_string()
+                }
+            };
+            let sp = if sa.speed > 0.0 {
+                sa.speed
+            } else {
+                fallback_speed
+            };
+            (v, sp, clamp_pitch_semitones(sa.pitch), true)
+        }
+        TTS_VOICE_MODE_DEFAULT => (fallback_voice, fallback_speed, 0.0, false),
+        _ => {
+            let v = {
+                let cv = sa.voice_id.trim();
+                if cv.is_empty() {
+                    fallback_voice
+                } else {
+                    cv.to_string()
+                }
+            };
+            let sp = if sa.speed > 0.0 {
+                sa.speed
+            } else {
+                fallback_speed
+            };
+            let p = clamp_pitch_semitones(sa.pitch);
+            let hp = !sa.voice_id.trim().is_empty() || p != 0.0;
+            (v, sp, p, hp)
+        }
+    };
+    let raw_out = sa.audio_output_id.trim();
+    let output_id = if raw_out == BOT_VOICE_AUDIO_OUTPUT_SENTINEL {
+        full_cfg
+            .voice_detection
+            .response_output_id
+            .trim()
+            .to_string()
+    } else {
+        raw_out.to_string()
+    };
+    (voice_id, speed, pitch, has_pitch, output_id)
+}
+
 /// Renders the complete `speak_tts` sub-action editor.
 /// Returns `true` if `sa` was mutated.
 pub fn render_speak_tts_editor(
@@ -130,6 +213,7 @@ pub fn render_speak_tts_editor(
     id_salt: impl std::hash::Hash + std::fmt::Debug,
     sa: &mut BotSubActionDef,
     full_cfg: &Config,
+    ctx: &UiContext,
 ) -> bool {
     let mut changed = false;
     let id = ui.make_persistent_id(id_salt);
@@ -347,6 +431,37 @@ pub fn render_speak_tts_editor(
                 .size(11.0)
                 .color(COLOR_DISABLED_SLATE),
         );
+    });
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.button("▶ Test TTS").clicked() {
+            let sample_text = if sa.text.trim().is_empty() {
+                "This is a TownCrier voice test.".to_string()
+            } else {
+                sa.text.trim().to_string()
+            };
+            let (voice_id, speed, pitch, has_pitch, output_id) =
+                resolve_speak_tts_preview(sa, full_cfg);
+            match ctx.session.speak_custom(tc_ws::SpeakRequest {
+                text: sample_text,
+                voice_id,
+                speed,
+                pitch,
+                has_pitch,
+                priority: sa.priority,
+                username: "BotPreview".to_string(),
+                output_id,
+            }) {
+                Ok(()) => ctx.bus.send(UiEvent::StatusMessage(
+                    "Queued Bot TTS voice preview.".to_string(),
+                )),
+                Err(err) => ctx.bus.send(UiEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: format!("TTS preview failed: {err}"),
+                }),
+            }
+        }
     });
 
     changed

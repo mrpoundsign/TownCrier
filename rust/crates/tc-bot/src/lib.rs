@@ -140,7 +140,8 @@ pub use deck_visual::{
 };
 pub use engine::{
     session_binding_mismatched, BotControlRequest, ChannelInfo, DeckActionEntry, Engine,
-    HostBridge, PlatformActionRequest, PlatformActionResult,
+    HostBridge, PlatformActionRequest, PlatformActionResult, SpeakTtsRequest,
+    SpeakTtsWithOptionsFn,
 };
 pub use error::BotError;
 pub use queues::QueueStat;

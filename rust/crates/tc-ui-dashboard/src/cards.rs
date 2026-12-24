@@ -1,15 +1,21 @@
 //! Obsidian Slate card rendering helpers for `DashboardView`.
 
-use egui::{Align, Layout, RichText, ScrollArea, Ui};
-use tc_config::{normalize_tts_output_mode, MAX_PITCH_SEMITONES, MIN_PITCH_SEMITONES};
+use egui::{
+    Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui, Vec2,
+};
+use tc_config::{normalize_tts_output_mode, Config, MAX_PITCH_SEMITONES, MIN_PITCH_SEMITONES};
 use tc_tts::voice_display_name;
 use tc_ui_kit::{
-    badge_pill, badge_pill_small, callout_banner, danger_button, empty_state, form_row,
-    metric_tile, platform_color, platform_connection_badge, platform_display_name, primary_button,
-    row_card, section_card, section_card_with_header_right, subgroup_box, toggle_switch,
-    voice_picker, vu_meter, BadgeTone, TopNavRequest, UiContext, UiEvent, COLOR_CHROME_WHITE,
-    COLOR_DISABLED_SLATE, COLOR_SKY_SOFT, COLOR_SLATE_MUTED,
+    badge_pill, badge_pill_small, callout_banner, danger_button, empty_state,
+    ensure_readable_on_dark, form_row, metric_tile, parse_hex_color, platform_color,
+    platform_connection_badge, platform_display_name, platform_svg_icon, primary_button,
+    readable_fg_for_bg, relative_luminance, render_avatar, render_message_with_emotes, row_card,
+    section_card, section_card_with_header_right, subgroup_box, svg_icon, toggle_switch,
+    voice_picker, vu_meter, BadgeTone, SvgIcon, TopNavRequest, UiContext, UiEvent,
+    COLOR_CARD_BORDER, COLOR_CHROME_WHITE, COLOR_DISABLED_SLATE, COLOR_OBSIDIAN_SLATE,
+    COLOR_SKY_BLUE, COLOR_SKY_SOFT, COLOR_SLATE_MUTED,
 };
+use tc_ws::{parse_chat_tts_overlay_style, platform_name_hex, ChatTTSOverlayStyle};
 
 use crate::types::{
     format_pitch_label, format_tts_mode_status_summary, format_tts_output_mode_label,
@@ -65,6 +71,12 @@ pub(crate) fn render_platform_and_health_strip(
             obs_resp.on_hover_text(obs_tip);
 
             let (rem_label, rem_tone) = view.remote_status.label_and_tone();
+            let rem_ic = if view.remote_status.connected {
+                SvgIcon::OriginRemote
+            } else {
+                SvgIcon::OriginLocal
+            };
+            svg_icon(ui, rem_ic, Vec2::splat(15.0));
             let rem_resp = badge_pill_small(ui, &rem_label, rem_tone);
             if !view.remote_status.err.is_empty() {
                 rem_resp.on_hover_text(&view.remote_status.err);
@@ -77,6 +89,12 @@ pub(crate) fn render_platform_and_health_strip(
 
             // Live Mic VU Meter aligned on remaining width
             ui.separator();
+            let mic_ic = if view.mic_status.muted {
+                SvgIcon::IconVolumeSlash
+            } else {
+                SvgIcon::IconMic
+            };
+            svg_icon(ui, mic_ic, Vec2::splat(14.0));
             let mic_badge = if view.mic_status.muted {
                 ("MIC MUTED", BadgeTone::Rose)
             } else if view.mic_status.speaking {
@@ -756,12 +774,18 @@ fn resolve_held(
     });
 }
 
-/// Recent Chat Activity feed card with bounded ring buffer, colored platform tags,
-/// click-to-assign usernames, and quick click to open full Logs.
+/// Recent Chat Activity feed card synced to `ChatTTSOverlayStyle` with full event/platform
+/// row coloring, SVG platform/role/status icons, circular avatars, and inline static/animated emotes.
 pub(crate) fn render_activity_card(view: &mut DashboardView, ui: &mut Ui, ctx: &mut UiContext) {
     let total = view.activities.len();
+    let cfg = view.session.config();
+    let style = resolve_activity_style(&cfg);
+    let animate_emotes = cfg.logging.animate_emotes;
+    let media = std::sync::Arc::clone(&ctx.media);
+    let rt = ctx.rt.clone();
     let mut assign_target: Option<(String, String)> = None;
     let mut clear_requested = false;
+    let mut open_logs_requested = false;
 
     section_card_with_header_right(
         ui,
@@ -769,7 +793,7 @@ pub(crate) fn render_activity_card(view: &mut DashboardView, ui: &mut Ui, ctx: &
         "Recent chatter messages & alerts  •  Click username to quick-assign voice",
         |ui| {
             if ui.button("Open Logs").clicked() {
-                ctx.navigate(TopNavRequest::Logs);
+                open_logs_requested = true;
             }
             if total > 0 && ui.small_button("Clear Feed").clicked() {
                 clear_requested = true;
@@ -790,99 +814,181 @@ pub(crate) fn render_activity_card(view: &mut DashboardView, ui: &mut Ui, ctx: &
                 return;
             }
 
+            let badge_mode = if style.platform_badge_mode.trim().is_empty() {
+                if style.show_platform_tag {
+                    "tag"
+                } else {
+                    "off"
+                }
+            } else {
+                style.platform_badge_mode.trim()
+            };
+            let show_plat_icon =
+                badge_mode.eq_ignore_ascii_case("icon") || badge_mode.eq_ignore_ascii_case("both");
+            let show_plat_tag =
+                badge_mode.eq_ignore_ascii_case("tag") || badge_mode.eq_ignore_ascii_case("both");
+            let base_text_col = parse_hex_color(&style.text_color).unwrap_or(COLOR_CHROME_WHITE);
+            let base_trans_col =
+                parse_hex_color(&style.trans_color).unwrap_or(Color32::from_rgb(0xBA, 0xE6, 0xFD));
+
             ScrollArea::vertical()
                 .id_salt("dashboard_activity_scroll")
                 .max_height(265.0)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    for entry in view.activities.iter().rev() {
-                        row_card(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                let ts = entry.timestamp.format("%H:%M:%S").to_string();
-                                ui.label(
-                                    RichText::new(ts)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(COLOR_DISABLED_SLATE),
-                                );
+                    for (idx, entry) in view.activities.iter().rev().enumerate() {
+                        let bg = resolve_activity_row_bg(entry, idx, &style);
+                        let is_light = relative_luminance(bg) >= 0.36;
+                        let text_col = readable_fg_for_bg(bg, base_text_col);
+                        let trans_col = readable_fg_for_bg(bg, base_trans_col);
+                        let meta_col = if is_light {
+                            Color32::from_rgb(0x1E, 0x29, 0x3B)
+                        } else {
+                            COLOR_DISABLED_SLATE
+                        };
+                        let name_col = resolve_activity_name_color(entry, bg, &style);
 
-                                // Colored platform tag
-                                let p_col = platform_color(&entry.platform);
-                                let p_lbl = platform_display_name(&entry.platform);
-                                ui.label(
-                                    RichText::new(format!("[{p_lbl}]"))
-                                        .size(11.5)
-                                        .strong()
-                                        .color(p_col),
-                                );
+                        Frame::NONE
+                            .fill(bg)
+                            .stroke(Stroke::new(1.0, COLOR_CARD_BORDER))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let ts = entry.timestamp.format("%H:%M:%S").to_string();
+                                    ui.label(
+                                        RichText::new(ts).monospace().size(11.0).color(meta_col),
+                                    );
 
-                                // Clickable username to prefill Quick-Assign
-                                let uname = entry.effective_display_name().to_string();
-                                if ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(format!("{uname}:"))
-                                                .strong()
-                                                .color(COLOR_SKY_SOFT),
+                                    if show_plat_icon {
+                                        svg_icon(
+                                            ui,
+                                            platform_svg_icon(&entry.platform),
+                                            Vec2::splat(16.0),
                                         )
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text("Click to quick-assign voice & pitch")
-                                    .clicked()
-                                {
-                                    assign_target = Some((
-                                        entry.platform.clone(),
-                                        if entry.user_name.is_empty() {
-                                            entry.display_name.clone()
+                                        .on_hover_text(platform_display_name(&entry.platform));
+                                    }
+                                    if show_plat_tag {
+                                        let p_col = if is_light {
+                                            COLOR_OBSIDIAN_SLATE
                                         } else {
-                                            entry.user_name.clone()
-                                        },
-                                    ));
-                                }
+                                            platform_color(&entry.platform)
+                                        };
+                                        let p_lbl = platform_display_name(&entry.platform);
+                                        ui.label(
+                                            RichText::new(format!("[{p_lbl}]"))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(p_col),
+                                        );
+                                    }
 
-                                ui.label(
-                                    RichText::new(&entry.text)
-                                        .size(13.0)
-                                        .color(COLOR_CHROME_WHITE),
-                                );
+                                    let uname = entry.effective_display_name().to_string();
+                                    if style.show_user_avatars {
+                                        render_avatar(
+                                            ui,
+                                            &entry.avatar_url,
+                                            &uname,
+                                            name_col,
+                                            20.0,
+                                            &media.avatars,
+                                            Some(&rt),
+                                        );
+                                    }
 
-                                if !entry.voice.is_empty() {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if !entry.outcome.is_empty() {
-                                            badge_pill_small(
-                                                ui,
-                                                &entry.outcome,
-                                                outcome_tone(&entry.outcome),
-                                            );
+                                    for role in entry.roles.iter().take(2) {
+                                        if let Some((ic, tip)) = activity_role_icon(role) {
+                                            svg_icon(ui, ic, Vec2::splat(14.0)).on_hover_text(tip);
                                         }
-                                        badge_pill_small(ui, &entry.voice, BadgeTone::Sky);
-                                    });
+                                    }
+
+                                    // Clickable username to prefill Quick-Assign
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{uname}:"))
+                                                    .strong()
+                                                    .color(name_col),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_text("Click to quick-assign voice & pitch")
+                                        .clicked()
+                                    {
+                                        assign_target = Some((
+                                            entry.platform.clone(),
+                                            if entry.user_name.is_empty() {
+                                                entry.display_name.clone()
+                                            } else {
+                                                entry.user_name.clone()
+                                            },
+                                        ));
+                                    }
+
+                                    render_message_with_emotes(
+                                        ui,
+                                        &entry.text,
+                                        &entry.platform,
+                                        &entry.emotes,
+                                        entry.is_action,
+                                        13.0,
+                                        text_col,
+                                        &media.emotes,
+                                        Some(&rt),
+                                        animate_emotes,
+                                        false,
+                                    );
+
+                                    if style.show_status_icon || !entry.voice.is_empty() {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if style.show_status_icon {
+                                                    let (s_ic, s_tip) =
+                                                        activity_outcome_icon(&entry.outcome);
+                                                    svg_icon(ui, s_ic, Vec2::splat(14.0))
+                                                        .on_hover_text(s_tip);
+                                                }
+                                                if !entry.voice.is_empty() {
+                                                    badge_pill_small(
+                                                        ui,
+                                                        &entry.voice,
+                                                        BadgeTone::Sky,
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+
+                                if !entry.translated_text.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "  ↳ [{}] {}",
+                                            if entry.source_lang.is_empty() {
+                                                "translated"
+                                            } else {
+                                                &entry.source_lang
+                                            },
+                                            entry.translated_text
+                                        ))
+                                        .size(11.5)
+                                        .italics()
+                                        .color(trans_col),
+                                    );
                                 }
                             });
-
-                            if !entry.translated_text.trim().is_empty() {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "  ↳ [{}] {}",
-                                        if entry.source_lang.is_empty() {
-                                            "translated"
-                                        } else {
-                                            &entry.source_lang
-                                        },
-                                        entry.translated_text
-                                    ))
-                                    .size(11.5)
-                                    .italics()
-                                    .color(COLOR_DISABLED_SLATE),
-                                );
-                            }
-                        });
                         ui.add_space(4.0);
                     }
                 });
         },
     );
 
+    if open_logs_requested {
+        ctx.navigate(TopNavRequest::Logs);
+    }
     if clear_requested {
         view.clear_activities();
     }
@@ -895,15 +1001,106 @@ pub(crate) fn render_activity_card(view: &mut DashboardView, ui: &mut Ui, ctx: &
     }
 }
 
-fn outcome_tone(outcome: &str) -> BadgeTone {
-    let lower = outcome.to_ascii_lowercase();
-    if lower.contains("drop") || lower.contains("ignor") || lower.contains("block") {
-        BadgeTone::Slate
-    } else if lower.contains("held") {
-        BadgeTone::Amber
-    } else if lower.contains("error") || lower.contains("fail") {
-        BadgeTone::Rose
+fn resolve_activity_style(cfg: &Config) -> ChatTTSOverlayStyle {
+    if cfg.logging.effective_use_chat_overlay_style() {
+        parse_chat_tts_overlay_style(&cfg.websocket.overlay_style_json).effective_chat_style()
     } else {
-        BadgeTone::Emerald
+        parse_chat_tts_overlay_style(&cfg.logging.log_style_json)
+    }
+}
+
+fn resolve_activity_row_bg(
+    entry: &crate::types::ActivityEntry,
+    row_idx: usize,
+    style: &ChatTTSOverlayStyle,
+) -> Color32 {
+    if style.event_type_colors {
+        let lower_out = entry.outcome.trim().to_ascii_lowercase();
+        let eff_kind = if lower_out.contains("held") {
+            "held_for_review"
+        } else if lower_out.contains("mod") {
+            "moderation"
+        } else {
+            entry.kind.as_str()
+        };
+        if let Some(hex) = style.event_accent_for_platform(&entry.platform, eff_kind) {
+            if let Some(col) = parse_hex_color(&hex) {
+                return col;
+            }
+        }
+    }
+    let mut base = parse_hex_color(&style.bg_color).unwrap_or(COLOR_OBSIDIAN_SLATE);
+    if style.platform_row_colors {
+        if let Some(hex) = style.platform_bg_hex(&entry.platform) {
+            if let Some(col) = parse_hex_color(&hex) {
+                base = col;
+            }
+        }
+    }
+    if row_idx % 2 == 1 {
+        base = Color32::from_rgba_unmultiplied(
+            base.r().saturating_add(6),
+            base.g().saturating_add(9),
+            base.b().saturating_add(12),
+            base.a(),
+        );
+    }
+    base
+}
+
+fn resolve_activity_name_color(
+    entry: &crate::types::ActivityEntry,
+    bg: Color32,
+    style: &ChatTTSOverlayStyle,
+) -> Color32 {
+    let mut col = parse_hex_color(&style.name_color).unwrap_or(COLOR_SKY_BLUE);
+    if style.platform_name_colors {
+        if let Some(hex) = platform_name_hex(&entry.platform) {
+            if let Some(pc) = parse_hex_color(hex) {
+                col = pc;
+            }
+        }
+    }
+    if style.use_user_name_colors && !entry.user_color.trim().is_empty() {
+        if let Some(uc) = parse_hex_color(&entry.user_color) {
+            col = uc;
+        }
+    }
+    if relative_luminance(bg) >= 0.36 {
+        COLOR_OBSIDIAN_SLATE
+    } else {
+        ensure_readable_on_dark(col)
+    }
+}
+
+fn activity_role_icon(role: &str) -> Option<(SvgIcon, &'static str)> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "broadcaster" | "streamer" | "owner" => Some((SvgIcon::RoleBroadcaster, "Broadcaster")),
+        "moderator" | "mod" => Some((SvgIcon::RoleModerator, "Moderator")),
+        "vip" => Some((SvgIcon::RoleVip, "VIP")),
+        "subscriber" | "sub" | "founder" | "member" => {
+            Some((SvgIcon::RoleSubscriber, "Subscriber"))
+        }
+        "follower" => Some((SvgIcon::RoleFollower, "Follower")),
+        _ => None,
+    }
+}
+
+fn activity_outcome_icon(outcome: &str) -> (SvgIcon, String) {
+    let lower = outcome.trim().to_ascii_lowercase();
+    if lower.contains("spoken") {
+        (SvgIcon::SpokenYes, "Spoken".into())
+    } else if lower.contains("queue") {
+        (SvgIcon::SpokenQueued, "Queued".into())
+    } else if lower.contains("held") {
+        (SvgIcon::FilterHeld, "Held for Review".into())
+    } else if lower.contains("error") || lower.contains("fail") || lower.contains("panic") {
+        (SvgIcon::SpokenPanic, format!("Outcome: {outcome}"))
+    } else if lower.contains("skip") || lower.contains("stale") {
+        (SvgIcon::SpokenSkipped, format!("Outcome: {outcome}"))
+    } else if lower.contains("drop") || lower.contains("block") || lower.contains("ignor") {
+        (SvgIcon::FilterBlocked, format!("Outcome: {outcome}"))
+    } else {
+        (SvgIcon::SpokenNo, format!("Outcome: {outcome}"))
     }
 }

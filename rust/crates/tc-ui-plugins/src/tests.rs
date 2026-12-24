@@ -1152,3 +1152,1113 @@ fn plugins_tab_handles_events_and_empty_state() {
 
     let _ = mgr.close();
 }
+
+fn find_text_rect(shapes: &[egui::Shape], needle: &str) -> Option<egui::Rect> {
+    for shape in shapes {
+        match shape {
+            egui::Shape::Text(t) if t.galley.job.text.contains(needle) => {
+                return Some(t.visual_bounding_rect());
+            }
+            egui::Shape::Vec(v) => {
+                if let Some(r) = find_text_rect(v, needle) {
+                    return Some(r);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[test]
+fn crowddj_shaped_layout_pins_transport_icons_and_non_overlapping_rows() {
+    let (_session, mut ui_ctx, _rt) = create_isolated_test_ui_context();
+    let mut rec = PluginUiReconciler::new("player", ReconcilerCallbacks::default());
+
+    let btn = |id: &str, label: &str, icon: &str| {
+        ui_node(
+            id,
+            pb::ui_node::Kind::Button(pb::ButtonNode {
+                label: label.into(),
+                icon_name: icon.into(),
+                ..Default::default()
+            }),
+        )
+    };
+    let hbox = |id: &str, children: Vec<pb::UiNode>| {
+        ui_node(id, pb::ui_node::Kind::Hbox(pb::HBoxNode { children }))
+    };
+    let vbox = |id: &str, children: Vec<pb::UiNode>| {
+        ui_node(id, pb::ui_node::Kind::Vbox(pb::VBoxNode { children }))
+    };
+    let border = |id: &str,
+                  top: Option<pb::UiNode>,
+                  bottom: Option<pb::UiNode>,
+                  left: Option<pb::UiNode>,
+                  right: Option<pb::UiNode>,
+                  center: Option<pb::UiNode>| {
+        ui_node(
+            id,
+            pb::ui_node::Kind::Border(Box::new(pb::BorderNode {
+                top: top.map(Box::new),
+                bottom: bottom.map(Box::new),
+                left: left.map(Box::new),
+                right: right.map(Box::new),
+                center: center.map(Box::new),
+            })),
+        )
+    };
+
+    let header = hbox(
+        "hdr-row",
+        vec![
+            ui_node(
+                "req-badge",
+                pb::ui_node::Kind::Badge(pb::BadgeNode {
+                    text: "Accepting Requests".into(),
+                    tone: pb::SemanticTone::ToneSuccess as i32,
+                }),
+            ),
+            text_node("hdr-title", "CrowdDJ"),
+            ui_node("hdr-sp", pb::ui_node::Kind::Spacer(pb::SpacerNode {})),
+            btn("toggle-requests", "Close Requests", "record"),
+        ],
+    );
+
+    let transport = vbox(
+        "tr-box",
+        vec![
+            border(
+                "tr-prog-row",
+                None,
+                None,
+                None,
+                Some(text_node("now-time", "01:12 / 03:45")),
+                Some(ui_node(
+                    "now-progress",
+                    pb::ui_node::Kind::Progress(pb::ProgressNode {
+                        value: 0.32,
+                        indeterminate: false,
+                    }),
+                )),
+            ),
+            border(
+                "tr-controls-row",
+                None,
+                None,
+                None,
+                Some(hbox(
+                    "tr-right",
+                    vec![
+                        hbox(
+                            "vol-box",
+                            vec![
+                                btn("mute-btn", "", "volume"),
+                                text_node("vol-lbl", "80%"),
+                                ui_node(
+                                    "vol-slider",
+                                    pb::ui_node::Kind::Slider(pb::SliderNode {
+                                        min: 0.0,
+                                        max: 100.0,
+                                        step: 1.0,
+                                        value: 80.0,
+                                        disabled: false,
+                                    }),
+                                ),
+                            ],
+                        ),
+                        btn("play-pause", "Pause", "pause"),
+                        btn("skip-btn", "Skip", "skip"),
+                        btn("stop-btn", "Stop", "stop"),
+                    ],
+                )),
+                Some(border(
+                    "now-meta",
+                    None,
+                    None,
+                    Some(ui_node(
+                        "now-thumb",
+                        pb::ui_node::Kind::Image(pb::ImageNode {
+                            icon_name: "music".into(),
+                            width: 36.0,
+                            height: 36.0,
+                            ..Default::default()
+                        }),
+                    )),
+                    None,
+                    Some(vbox(
+                        "now-titles",
+                        vec![
+                            text_node("now-title", "Midnight City"),
+                            text_node("now-sub", "M83 • Requested by @viewer"),
+                        ],
+                    )),
+                )),
+            ),
+        ],
+    );
+
+    let mut rows = Vec::new();
+    for i in 0..5 {
+        let tid = format!("t{i}");
+        rows.push(pb::VirtualListRow {
+            key: format!("rq-{tid}"),
+            content: Some(border(
+                &format!("rq-row-{tid}"),
+                None,
+                None,
+                Some(text_node(&format!("rq-idx-{tid}"), &format!("#{i}"))),
+                Some(hbox(
+                    &format!("rq-act-{tid}"),
+                    vec![
+                        btn(&format!("act:req-play:{tid}"), "", "play"),
+                        btn(&format!("act:req-bump:{tid}"), "", "up"),
+                        btn(&format!("act:req-save:{tid}"), "", "save"),
+                        btn(&format!("act:req-del:{tid}"), "", "delete"),
+                    ],
+                )),
+                Some(vbox(
+                    &format!("rq-info-{tid}"),
+                    vec![
+                        text_node(&format!("rq-t-{tid}"), &format!("Track Title {i}")),
+                        text_node(&format!("rq-s-{tid}"), "Artist • 03:30 • @alice"),
+                    ],
+                )),
+            )),
+        });
+    }
+
+    let player_body = border(
+        "player-border",
+        Some(border(
+            "add-row",
+            None,
+            None,
+            None,
+            Some(btn("quick-add-btn", "Add Media", "add")),
+            Some(ui_node(
+                "quick-add-input",
+                pb::ui_node::Kind::TextInput(pb::TextInputNode {
+                    placeholder: "Paste a YouTube link...".into(),
+                    ..Default::default()
+                }),
+            )),
+        )),
+        None,
+        None,
+        None,
+        Some(ui_node(
+            "player-scroll",
+            pb::ui_node::Kind::Scroll(Box::new(pb::ScrollNode {
+                horizontal: false,
+                min_height: 220.0,
+                min_width: 320.0,
+                content: Some(Box::new(ui_node(
+                    "upnext-list",
+                    pb::ui_node::Kind::VirtualList(pb::VirtualListNode {
+                        min_height: 360.0,
+                        rows,
+                    }),
+                ))),
+            })),
+        )),
+    );
+
+    let tabs = ui_node(
+        "crowddj-tabs",
+        pb::ui_node::Kind::Tabs(pb::TabsNode {
+            selected_id: "tab-player".into(),
+            tabs: vec![
+                pb::TabItem {
+                    id: "tab-player".into(),
+                    title: "Player".into(),
+                    icon: "music".into(),
+                    content: Some(player_body),
+                },
+                pb::TabItem {
+                    id: "tab-settings".into(),
+                    title: "Settings".into(),
+                    icon: "settings".into(),
+                    content: Some(text_node("set-lbl", "Settings Body")),
+                },
+            ],
+        }),
+    );
+
+    let root = border(
+        "crowddj-root",
+        Some(header),
+        Some(transport),
+        None,
+        None,
+        Some(tabs),
+    );
+    rec.apply_snapshot(pb::UiSnapshot {
+        view_id: "player".into(),
+        revision: 1,
+        root: Some(root),
+    });
+
+    let mut harness = TestUiHarness::new(egui::Vec2::new(1200.0, 800.0));
+    // Run 4 frames so cached right-edge/bottom measurements converge cleanly.
+    harness.run_frames(4, |ui| {
+        rec.ui(ui, &mut ui_ctx);
+    });
+
+    harness.assert_contains_text("Accepting Requests");
+    harness.assert_contains_text("CrowdDJ");
+    harness.assert_contains_text("Close Requests");
+    harness.assert_contains_text("Add Media");
+    harness.assert_contains_text("Midnight City");
+    harness.assert_contains_text("M83 • Requested by @viewer");
+    harness.assert_contains_text("Artist • 03:30 • @alice");
+    harness.assert_contains_text("Pause");
+    harness.assert_contains_text("Skip");
+    harness.assert_contains_text("Stop");
+    harness.assert_contains_text("▶");
+    harness.assert_contains_text("▲");
+    harness.assert_contains_text("★");
+
+    // Sticky transport controls must remain visible inside the viewport.
+    for lbl in ["Pause", "Skip", "Stop", "01:12 / 03:45"] {
+        let r = find_text_rect(&harness.last_shapes, lbl)
+            .unwrap_or_else(|| panic!("expected rect for {lbl:?}"));
+        assert!(
+            r.bottom() <= 800.0 && r.right() <= 1200.0,
+            "{lbl:?} overflowed viewport: {r:?}"
+        );
+    }
+
+    // Track rows in VirtualList must not overlap vertically.
+    let r0 = find_text_rect(&harness.last_shapes, "Track Title 0").expect("row 0");
+    let r1 = find_text_rect(&harness.last_shapes, "Track Title 1").expect("row 1");
+    assert!(
+        r1.top() >= r0.bottom(),
+        "VirtualList rows overlap vertically: row0={r0:?}, row1={r1:?}"
+    );
+}
+
+#[test]
+fn reconciler_renders_inline_svg_and_updates_on_patch() {
+    let (_session, mut ui_ctx, _rt) = create_isolated_test_ui_context();
+    let mut rec = PluginUiReconciler::new("svg-view", ReconcilerCallbacks::default());
+
+    let svg_blue = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><rect width="24" height="24" fill="#38BDF8"/></svg>"##;
+    let svg_green = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><circle cx="12" cy="12" r="10" fill="#22C55E"/></svg>"##;
+
+    rec.apply_snapshot(pb::UiSnapshot {
+        view_id: "svg-view".into(),
+        revision: 1,
+        root: Some(pb::UiNode {
+            id: "img-svg".into(),
+            kind: Some(pb::ui_node::Kind::Image(pb::ImageNode {
+                data: svg_blue.to_vec(),
+                width: 48.0,
+                height: 48.0,
+                icon_name: "music".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }),
+    });
+
+    let mut harness = TestUiHarness::new(egui::Vec2::new(300.0, 200.0));
+    harness.run_frame(|ui| {
+        rec.ui(ui, &mut ui_ctx);
+    });
+    assert_eq!(rec.inline_texture_count(), 1);
+    let first_id = rec
+        .inline_texture_for_node("img-svg")
+        .expect("inline SVG texture must be created")
+        .id();
+    // Must render image texture rather than fallback glyph text.
+    harness.assert_not_contains_text("▣");
+
+    // Patching image data with a different SVG replaces the cached texture handle.
+    assert!(rec.apply_patch(
+        pb::UiPatchBatch {
+            view_id: "svg-view".into(),
+            base_revision: 1,
+            revision: 2,
+            ops: vec![pb::UiPatchOp {
+                op: Some(pb::ui_patch_op::Op::ReplaceSubtree(pb::ReplaceSubtreeOp {
+                    target_id: "img-svg".into(),
+                    node: Some(pb::UiNode {
+                        id: "img-svg".into(),
+                        kind: Some(pb::ui_node::Kind::Image(pb::ImageNode {
+                            data: svg_green.to_vec(),
+                            width: 48.0,
+                            height: 48.0,
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }),
+                })),
+            }],
+        },
+        None,
+    ));
+    harness.run_frame(|ui| {
+        rec.ui(ui, &mut ui_ctx);
+    });
+    assert_eq!(rec.inline_texture_count(), 1);
+    let second_id = rec
+        .inline_texture_for_node("img-svg")
+        .expect("patched SVG texture")
+        .id();
+    assert_ne!(first_id, second_id);
+}
+
+#[test]
+fn curated_dialog_renders_svg_icon_and_fallbacks() {
+    let (_session, mut ui_ctx, _rt) = create_isolated_test_ui_context();
+    let svg_icon_url = "https://example.com/plugin-icon.svg";
+    let decoded = tc_ui_kit::decode_image_bytes(
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><circle cx="12" cy="12" r="10" fill="#38BDF8"/></svg>"##,
+    )
+    .expect("decode curated svg");
+    ui_ctx.media.plugins.insert(svg_icon_url, decoded);
+
+    let fetcher = Arc::new(move || {
+        Ok(vec![
+            CuratedRelease {
+                uuid: "com.example.svgicon".into(),
+                name: "SVG Icon Plugin".into(),
+                version: "1.0.0".into(),
+                platform: tc_pluginhost::CURATED_PLATFORM_WASM.into(),
+                url: "https://example.com/svg.wasm".into(),
+                sha256: "a".repeat(64),
+                description: "Has cached SVG icon".into(),
+                author: "mrpoundsign".into(),
+                icon_url: svg_icon_url.into(),
+                homepage: String::new(),
+            },
+            CuratedRelease {
+                uuid: "com.example.fallback".into(),
+                name: "Fallback Native Plugin".into(),
+                version: "1.0.0".into(),
+                platform: current_platform_key().into(),
+                url: "https://example.com/native.zip".into(),
+                sha256: "b".repeat(64),
+                description: "Uses SVG fallback icon".into(),
+                author: "mrpoundsign".into(),
+                icon_url: String::new(),
+                homepage: String::new(),
+            },
+        ])
+    });
+
+    let mut dlg = CuratedPluginsDialog::with_fetcher(fetcher);
+    dlg.open(&ui_ctx.rt, None);
+    wait_until(|| !dlg.is_loading());
+
+    let mut harness = TestUiHarness::default();
+    harness.run_frames(2, |ui| {
+        dlg.render_contents(ui, &mut ui_ctx);
+    });
+    harness.assert_contains_text("SVG Icon Plugin");
+    harness.assert_contains_text("Fallback Native Plugin");
+    harness.assert_not_contains_text("WASM\n");
+    // Verify fallback SVG atlas entry was rasterized & cached.
+    assert!(tc_ui_kit::svg_icon_cache_len(&harness.ctx) >= 1);
+}
+
+#[test]
+fn crowddj_exact_snapshot_shows_all_transport_and_row_buttons() {
+    let btn = |id: &str, label: &str, icon: &str, imp: pb::ButtonImportance, disabled: bool| {
+        ui_node(
+            id,
+            pb::ui_node::Kind::Button(pb::ButtonNode {
+                label: label.into(),
+                icon_name: icon.into(),
+                importance: imp as i32,
+                disabled,
+                ..Default::default()
+            }),
+        )
+    };
+    let txt = |id: &str, text: &str, bold: bool, truncate: bool| {
+        ui_node(
+            id,
+            pb::ui_node::Kind::Text(pb::TextNode {
+                text: text.into(),
+                bold,
+                truncate,
+                ..Default::default()
+            }),
+        )
+    };
+    let hbox = |id: &str, children: Vec<pb::UiNode>| {
+        ui_node(id, pb::ui_node::Kind::Hbox(pb::HBoxNode { children }))
+    };
+    let vbox = |id: &str, children: Vec<pb::UiNode>| {
+        ui_node(id, pb::ui_node::Kind::Vbox(pb::VBoxNode { children }))
+    };
+    let padded = |id: &str, content: pb::UiNode| {
+        ui_node(
+            id,
+            pb::ui_node::Kind::Padded(Box::new(pb::PaddedNode {
+                content: Some(Box::new(content)),
+            })),
+        )
+    };
+    let border = |id: &str,
+                  top: Option<pb::UiNode>,
+                  bottom: Option<pb::UiNode>,
+                  left: Option<pb::UiNode>,
+                  right: Option<pb::UiNode>,
+                  center: Option<pb::UiNode>| {
+        ui_node(
+            id,
+            pb::ui_node::Kind::Border(Box::new(pb::BorderNode {
+                top: top.map(Box::new),
+                bottom: bottom.map(Box::new),
+                left: left.map(Box::new),
+                right: right.map(Box::new),
+                center: center.map(Box::new),
+            })),
+        )
+    };
+
+    let build_snapshot = || {
+        let header_bar = padded(
+            "hdr-pad",
+            hbox(
+                "hdr-row",
+                vec![
+                    ui_node(
+                        "req-badge",
+                        pb::ui_node::Kind::Badge(pb::BadgeNode {
+                            text: "Accepting Requests".into(),
+                            tone: pb::SemanticTone::ToneSuccess as i32,
+                        }),
+                    ),
+                    txt("hdr-title", "CrowdDJ", true, false),
+                    ui_node("hdr-sp", pb::ui_node::Kind::Spacer(pb::SpacerNode {})),
+                    btn(
+                        "toggle-requests",
+                        "Close Requests",
+                        "record",
+                        pb::ButtonImportance::Medium,
+                        false,
+                    ),
+                ],
+            ),
+        );
+
+        let transport_bar = padded(
+            "tr-pad",
+            vbox(
+                "tr-box",
+                vec![
+                    ui_node("tr-sep", pb::ui_node::Kind::Separator(pb::SeparatorNode {})),
+                    border(
+                        "tr-prog-row",
+                        None,
+                        None,
+                        None,
+                        Some(txt("now-time", "01:12 / 03:45", false, false)),
+                        Some(ui_node(
+                            "now-progress",
+                            pb::ui_node::Kind::Progress(pb::ProgressNode {
+                                value: 0.32,
+                                indeterminate: false,
+                            }),
+                        )),
+                    ),
+                    border(
+                        "tr-controls-row",
+                        None,
+                        None,
+                        None,
+                        Some(hbox(
+                            "tr-right",
+                            vec![
+                                hbox(
+                                    "vol-box",
+                                    vec![
+                                        btn(
+                                            "mute-btn",
+                                            "",
+                                            "volume",
+                                            pb::ButtonImportance::Medium,
+                                            false,
+                                        ),
+                                        txt("vol-lbl", "80%", false, false),
+                                        ui_node(
+                                            "vol-slider",
+                                            pb::ui_node::Kind::Slider(pb::SliderNode {
+                                                min: 0.0,
+                                                max: 100.0,
+                                                step: 1.0,
+                                                value: 80.0,
+                                                disabled: false,
+                                            }),
+                                        ),
+                                    ],
+                                ),
+                                hbox(
+                                    "tr-btns",
+                                    vec![
+                                        btn(
+                                            "play-pause",
+                                            "Play",
+                                            "play",
+                                            pb::ButtonImportance::High,
+                                            false,
+                                        ),
+                                        btn(
+                                            "skip-btn",
+                                            "Skip",
+                                            "skip",
+                                            pb::ButtonImportance::Medium,
+                                            false,
+                                        ),
+                                        btn(
+                                            "stop-btn",
+                                            "Stop",
+                                            "stop",
+                                            pb::ButtonImportance::Medium,
+                                            false,
+                                        ),
+                                        btn(
+                                            "stop-after-btn",
+                                            "Stop After",
+                                            "stop",
+                                            pb::ButtonImportance::Medium,
+                                            false,
+                                        ),
+                                        btn(
+                                            "save-backup-btn",
+                                            "Save Backup",
+                                            "save",
+                                            pb::ButtonImportance::Medium,
+                                            true,
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        )),
+                        Some(border(
+                            "now-meta",
+                            None,
+                            None,
+                            Some(ui_node(
+                                "now-thumb",
+                                pb::ui_node::Kind::Image(pb::ImageNode {
+                                    icon_name: "music".into(),
+                                    width: 36.0,
+                                    height: 36.0,
+                                    ..Default::default()
+                                }),
+                            )),
+                            None,
+                            Some(vbox(
+                                "now-titles",
+                                vec![
+                                    txt(
+                                        "now-title",
+                                        "A Very Long Track Title That Could Potentially Push Right Controls Offscreen In Naive Horizontal Layout",
+                                        true,
+                                        true,
+                                    ),
+                                    txt(
+                                        "now-sub",
+                                        "Some Long Artist Name • Requested by @very_long_viewer_handle",
+                                        false,
+                                        true,
+                                    ),
+                                ],
+                            )),
+                        )),
+                    ),
+                ],
+            ),
+        );
+
+        let mut bkp_rows = Vec::new();
+        for i in 0..15 {
+            let tid = format!("bk{i}");
+            bkp_rows.push(pb::VirtualListRow {
+                key: format!("bk-{tid}"),
+                content: Some(border(
+                    &format!("bk-row-{tid}"),
+                    None,
+                    None,
+                    Some(ui_node(
+                        &format!("bk-th-{tid}"),
+                        pb::ui_node::Kind::Image(pb::ImageNode {
+                            icon_name: "music".into(),
+                            width: 32.0,
+                            height: 32.0,
+                            ..Default::default()
+                        }),
+                    )),
+                    Some(hbox(
+                        &format!("bk-act-{tid}"),
+                        vec![
+                            btn(
+                                &format!("act:bkp-play:{tid}"),
+                                "",
+                                "play",
+                                pb::ButtonImportance::Medium,
+                                false,
+                            ),
+                            btn(
+                                &format!("act:bkp-up:{tid}"),
+                                "",
+                                "add",
+                                pb::ButtonImportance::Medium,
+                                false,
+                            ),
+                            btn(
+                                &format!("act:bkp-del:{tid}"),
+                                "",
+                                "delete",
+                                pb::ButtonImportance::Medium,
+                                false,
+                            ),
+                        ],
+                    )),
+                    Some(vbox(
+                        &format!("bk-info-{tid}"),
+                        vec![
+                            txt(
+                                &format!("bk-t-{tid}"),
+                                &format!("Backup Song Title Number {i} With Extra Words For Width Testing"),
+                                true,
+                                true,
+                            ),
+                            txt(
+                                &format!("bk-s-{tid}"),
+                                "Synthwave Artist • Discovered by @regular_viewer",
+                                false,
+                                true,
+                            ),
+                        ],
+                    )),
+                )),
+            });
+        }
+
+        let player_content = border(
+            "player-border",
+            Some(vbox(
+                "player-top",
+                vec![
+                    border(
+                        "mode-bar",
+                        None,
+                        None,
+                        Some(hbox(
+                            "mode-btns",
+                            vec![
+                                btn("mode-queue", "Queue", "", pb::ButtonImportance::High, false),
+                                btn(
+                                    "mode-history",
+                                    "History",
+                                    "",
+                                    pb::ButtonImportance::Medium,
+                                    false,
+                                ),
+                                btn(
+                                    "mode-unplayable",
+                                    "Unplayable",
+                                    "",
+                                    pb::ButtonImportance::Medium,
+                                    false,
+                                ),
+                            ],
+                        )),
+                        Some(ui_node(
+                            "approve-check",
+                            pb::ui_node::Kind::Checkbox(pb::CheckboxNode {
+                                label: "Approve requests first".into(),
+                                checked: false,
+                                disabled: false,
+                            }),
+                        )),
+                        None,
+                    ),
+                    border(
+                        "add-row",
+                        None,
+                        None,
+                        None,
+                        Some(btn(
+                            "quick-add-btn",
+                            "Add Media",
+                            "add",
+                            pb::ButtonImportance::High,
+                            false,
+                        )),
+                        Some(ui_node(
+                            "quick-add-input",
+                            pb::ui_node::Kind::TextInput(pb::TextInputNode {
+                                placeholder: "Paste a YouTube link, video ID, or search keywords"
+                                    .into(),
+                                ..Default::default()
+                            }),
+                        )),
+                    ),
+                    txt("add-status", "", false, false),
+                    ui_node(
+                        "player-sep",
+                        pb::ui_node::Kind::Separator(pb::SeparatorNode {}),
+                    ),
+                ],
+            )),
+            None,
+            None,
+            None,
+            Some(ui_node(
+                "player-scroll",
+                pb::ui_node::Kind::Scroll(Box::new(pb::ScrollNode {
+                    horizontal: false,
+                    min_width: 320.0,
+                    min_height: 220.0,
+                    content: Some(Box::new(vbox(
+                        "player-body",
+                        vec![
+                            border(
+                                "upnext-hdr",
+                                None,
+                                None,
+                                Some(txt("upnext-lbl", "UP NEXT (0)", true, false)),
+                                Some(btn(
+                                    "clear-queue-btn",
+                                    "Clear Queue",
+                                    "clear",
+                                    pb::ButtonImportance::Medium,
+                                    false,
+                                )),
+                                None,
+                            ),
+                            ui_node(
+                                "upnext-empty",
+                                pb::ui_node::Kind::EmptyState(pb::EmptyStateNode {
+                                    title: "Request queue is empty".into(),
+                                    subtitle:
+                                        "Viewers can use !sr <song> in chat, or add media above."
+                                            .into(),
+                                    icon_name: "music".into(),
+                                    ..Default::default()
+                                }),
+                            ),
+                            ui_node(
+                                "bkp-sep",
+                                pb::ui_node::Kind::Separator(pb::SeparatorNode {}),
+                            ),
+                            txt("bkp-lbl", "BACKUP PLAYLIST (15)", true, false),
+                            border(
+                                "bkp-search-row",
+                                None,
+                                None,
+                                None,
+                                Some(btn(
+                                    "backup-clear",
+                                    "Clear",
+                                    "close",
+                                    pb::ButtonImportance::Medium,
+                                    false,
+                                )),
+                                Some(ui_node(
+                                    "backup-search",
+                                    pb::ui_node::Kind::TextInput(pb::TextInputNode {
+                                        placeholder: "Filter backup playlist...".into(),
+                                        ..Default::default()
+                                    }),
+                                )),
+                            ),
+                            vbox(
+                                "backup-results",
+                                vec![
+                                    ui_node(
+                                        "backup-list",
+                                        pb::ui_node::Kind::VirtualList(pb::VirtualListNode {
+                                            min_height: 340.0,
+                                            rows: bkp_rows,
+                                        }),
+                                    ),
+                                    btn(
+                                        "backup-toggle-more",
+                                        "Show More",
+                                        "",
+                                        pb::ButtonImportance::Medium,
+                                        false,
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ))),
+                })),
+            )),
+        );
+
+        let tabs = ui_node(
+            "crowddj-tabs",
+            pb::ui_node::Kind::Tabs(pb::TabsNode {
+                selected_id: "tab-player".into(),
+                tabs: vec![
+                    pb::TabItem {
+                        id: "tab-player".into(),
+                        title: "Player".into(),
+                        icon: "music".into(),
+                        content: Some(player_content),
+                    },
+                    pb::TabItem {
+                        id: "tab-settings".into(),
+                        title: "Settings".into(),
+                        icon: "settings".into(),
+                        content: Some(txt("set-placeholder", "Settings Body", false, false)),
+                    },
+                ],
+            }),
+        );
+
+        pb::UiSnapshot {
+            view_id: "player".into(),
+            revision: 1,
+            root: Some(border(
+                "crowddj-root",
+                Some(header_bar),
+                Some(transport_bar),
+                None,
+                None,
+                Some(tabs),
+            )),
+        }
+    };
+
+    for (w, h, zoom) in [
+        (720.0_f32, 520.0_f32, 1.0_f32),
+        (960.0, 680.0, 1.0),
+        (1200.0, 800.0, 0.85),
+        (2050.0, 1500.0, 0.85),
+    ] {
+        let (_session, mut ui_ctx, _rt) = create_isolated_test_ui_context();
+        let mut rec = PluginUiReconciler::new("player", ReconcilerCallbacks::default());
+        rec.apply_snapshot(build_snapshot());
+
+        let mut harness = TestUiHarness::new(egui::Vec2::new(w, h));
+        tc_ui_kit::apply_obsidian_theme(&harness.ctx);
+        tc_ui_kit::apply_ui_scale(&harness.ctx, if zoom < 1.0 { "0.85" } else { "1.0" });
+        harness.run_frames(15, |ui| {
+            egui::Panel::top("shell_hdr").show(ui, |ui| {
+                ui.label("Header");
+            });
+            egui::Panel::bottom("shell_ftr").show(ui, |ui| {
+                ui.label("Footer");
+            });
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(tc_ui_kit::COLOR_OBSIDIAN_SLATE)
+                        .inner_margin(egui::Margin::symmetric(12, 10)),
+                )
+                .show(ui, |ui| {
+                    rec.ui(ui, &mut ui_ctx);
+                });
+        });
+
+        let labels = [
+            "Close Requests",
+            "Add Media",
+            "Clear Queue",
+            "01:12 / 03:45",
+            "80%",
+            "▶ Play",
+            "» Skip",
+            "■ Stop",
+            "■ Stop After",
+            "★ Save Backup",
+        ];
+        let mut rects = std::collections::HashMap::new();
+        for lbl in labels {
+            let r = if lbl.starts_with(['▶', '»', '■', '★']) {
+                find_text_rect_exact(&harness.last_shapes, lbl)
+            } else {
+                find_text_rect(&harness.last_shapes, lbl)
+            };
+            let r = r.unwrap_or_else(|| {
+                panic!("viewport {w}x{h} (zoom {zoom}): missing text rect for {lbl:?}")
+            });
+            assert!(
+                r.width() > 0.0 && r.height() > 0.0,
+                "viewport {w}x{h} (zoom {zoom}): empty rect for {lbl:?}: {r:?}"
+            );
+            assert!(
+                r.left() >= 0.0 && r.top() >= 0.0 && r.right() <= w && r.bottom() <= h,
+                "viewport {w}x{h} (zoom {zoom}): {lbl:?} outside viewport bounds: {r:?}"
+            );
+            rects.insert(lbl, r);
+        }
+
+        // Exact left-to-right ordering inside the transport bar.
+        assert!(
+            rects["80%"].right() <= rects["▶ Play"].left(),
+            "viewport {w}x{h} (zoom {zoom}): 80% {:?} overlaps Play {:?}",
+            rects["80%"],
+            rects["▶ Play"]
+        );
+        assert!(
+            rects["▶ Play"].right() <= rects["» Skip"].left(),
+            "viewport {w}x{h} (zoom {zoom}): Play {:?} not left of Skip {:?}",
+            rects["▶ Play"],
+            rects["» Skip"]
+        );
+        assert!(
+            rects["» Skip"].right() <= rects["■ Stop"].left(),
+            "viewport {w}x{h} (zoom {zoom}): Skip {:?} not left of Stop {:?}",
+            rects["» Skip"],
+            rects["■ Stop"]
+        );
+        assert!(
+            rects["■ Stop"].right() <= rects["■ Stop After"].left(),
+            "viewport {w}x{h} (zoom {zoom}): Stop {:?} not left of Stop After {:?}",
+            rects["■ Stop"],
+            rects["■ Stop After"]
+        );
+        assert!(
+            rects["■ Stop After"].right() <= rects["★ Save Backup"].left(),
+            "viewport {w}x{h} (zoom {zoom}): Stop After {:?} not left of Save Backup {:?}",
+            rects["■ Stop After"],
+            rects["★ Save Backup"]
+        );
+
+        // Vertical ordering & compact spacing: no 44.5px vertical drift between progress row and buttons.
+        assert!(
+            rects["01:12 / 03:45"].bottom() <= rects["▶ Play"].top() + 2.0,
+            "viewport {w}x{h} (zoom {zoom}): time {:?} not above Play {:?}",
+            rects["01:12 / 03:45"],
+            rects["▶ Play"]
+        );
+        let vert_gap = rects["▶ Play"].top() - rects["01:12 / 03:45"].bottom();
+        assert!(
+            vert_gap <= 34.0,
+            "viewport {w}x{h} (zoom {zoom}): excessive vertical gap ({vert_gap:.1}px) between time {:?} and Play {:?}",
+            rects["01:12 / 03:45"],
+            rects["▶ Play"]
+        );
+
+        // Verify backup row icon-only action buttons (▶, +, ✕) render cleanly inside bounds
+        // whenever the backup list is tall enough to appear above the scroll fold.
+        if h >= 680.0 {
+            for glyph in ["▶", "+", "✕"] {
+                let gr = find_text_rect_exact(&harness.last_shapes, glyph).unwrap_or_else(|| {
+                    panic!(
+                        "viewport {w}x{h} (zoom {zoom}): missing backup row button glyph {glyph:?}"
+                    )
+                });
+                assert!(
+                    gr.left() >= 0.0 && gr.top() >= 0.0 && gr.right() <= w && gr.bottom() <= h,
+                    "viewport {w}x{h} (zoom {zoom}): backup glyph {glyph:?} outside bounds: {gr:?}"
+                );
+            }
+        }
+
+        // Scrollable backup list must not overlap transport controls.
+        if let Some(bk_rect) = find_text_rect(&harness.last_shapes, "BACKUP PLAYLIST (15)") {
+            assert!(
+                bk_rect.bottom() <= rects["01:12 / 03:45"].top() + 4.0,
+                "viewport {w}x{h} (zoom {zoom}): backup header {bk_rect:?} overlaps transport {:?}",
+                rects["01:12 / 03:45"]
+            );
+        }
+    }
+}
+
+#[test]
+fn border_bottom_stays_pinned_even_when_center_overflows_vertically() {
+    let (_session, mut ui_ctx, _rt) = create_isolated_test_ui_context();
+    let mut rec = PluginUiReconciler::new("overflow", ReconcilerCallbacks::default());
+
+    let mut children = Vec::new();
+    for i in 0..40 {
+        children.push(text_node(
+            &format!("row-{i}"),
+            &format!("Overflow Line {i}"),
+        ));
+    }
+    let root = ui_node(
+        "root-border",
+        pb::ui_node::Kind::Border(Box::new(pb::BorderNode {
+            top: Some(Box::new(text_node("top-lbl", "Pinned Header"))),
+            bottom: Some(Box::new(ui_node(
+                "bottom-bar",
+                pb::ui_node::Kind::Hbox(pb::HBoxNode {
+                    children: vec![
+                        ui_node(
+                            "btn-play",
+                            pb::ui_node::Kind::Button(pb::ButtonNode {
+                                label: "Play".into(),
+                                icon_name: "play".into(),
+                                importance: pb::ButtonImportance::High as i32,
+                                ..Default::default()
+                            }),
+                        ),
+                        ui_node(
+                            "btn-skip",
+                            pb::ui_node::Kind::Button(pb::ButtonNode {
+                                label: "Skip".into(),
+                                icon_name: "skip".into(),
+                                ..Default::default()
+                            }),
+                        ),
+                    ],
+                }),
+            ))),
+            left: None,
+            right: None,
+            center: Some(Box::new(ui_node(
+                "tall-center",
+                pb::ui_node::Kind::Vbox(pb::VBoxNode { children }),
+            ))),
+        })),
+    );
+    rec.apply_snapshot(pb::UiSnapshot {
+        view_id: "overflow".into(),
+        revision: 1,
+        root: Some(root),
+    });
+
+    let (w, h) = (800.0_f32, 500.0_f32);
+    let mut harness = TestUiHarness::new(egui::Vec2::new(w, h));
+    tc_ui_kit::apply_obsidian_theme(&harness.ctx);
+
+    for frame in 1..=3 {
+        harness.run_frame(|ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(tc_ui_kit::COLOR_OBSIDIAN_SLATE))
+                .show(ui, |ui| {
+                    rec.ui(ui, &mut ui_ctx);
+                });
+        });
+
+        for lbl in ["▶ Play", "» Skip"] {
+            let r = find_text_rect_exact(&harness.last_shapes, lbl)
+                .unwrap_or_else(|| panic!("frame {frame}: missing {lbl:?}"));
+            assert!(
+                r.left() >= 0.0 && r.top() >= 0.0 && r.right() <= w && r.bottom() <= h,
+                "frame {frame}: {lbl:?} pushed outside viewport bounds {w}x{h}: {r:?}"
+            );
+        }
+    }
+}
+
+fn find_text_rect_exact(shapes: &[egui::Shape], target: &str) -> Option<egui::Rect> {
+    for shape in shapes {
+        match shape {
+            egui::Shape::Text(t) if t.galley.job.text == target => {
+                return Some(t.visual_bounding_rect());
+            }
+            egui::Shape::Vec(v) => {
+                if let Some(r) = find_text_rect_exact(v, target) {
+                    return Some(r);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}

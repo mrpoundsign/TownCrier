@@ -504,3 +504,62 @@ pub fn format_hex_color(c: Color32) -> String {
         format!("#{:02X}{:02X}{:02X}{:02X}", c.r(), c.g(), c.b(), c.a())
     }
 }
+
+fn srgb_channel_to_linear(v: u8) -> f32 {
+    let x = v as f32 / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Computes WCAG relative luminance `[0.0, 1.0]` for an sRGB `Color32`.
+pub fn relative_luminance(c: Color32) -> f32 {
+    0.2126 * srgb_channel_to_linear(c.r())
+        + 0.7152 * srgb_channel_to_linear(c.g())
+        + 0.0722 * srgb_channel_to_linear(c.b())
+}
+
+fn blend_color32(base: Color32, accent: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |a: u8, b: u8| ((a as f32) + ((b as f32) - (a as f32)) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        lerp(base.r(), accent.r()),
+        lerp(base.g(), accent.g()),
+        lerp(base.b(), accent.b()),
+        lerp(base.a(), accent.a()),
+    )
+}
+
+/// Lifts overly dark colors toward Chrome White so usernames remain legible on Obsidian Slate.
+/// Ported from Go `internal/ui/theme.go:ensureReadableOnDark`.
+pub fn ensure_readable_on_dark(c: Color32) -> Color32 {
+    let alpha = c.a();
+    let opaque = Color32::from_rgb(c.r(), c.g(), c.b());
+    if relative_luminance(opaque) >= 0.22 {
+        return c;
+    }
+    for step in 1..=12 {
+        let lifted = blend_color32(opaque, COLOR_CHROME_WHITE, step as f32 / 12.0);
+        if relative_luminance(lifted) >= 0.22 {
+            return Color32::from_rgba_unmultiplied(lifted.r(), lifted.g(), lifted.b(), alpha);
+        }
+    }
+    Color32::from_rgba_unmultiplied(
+        COLOR_CHROME_WHITE.r(),
+        COLOR_CHROME_WHITE.g(),
+        COLOR_CHROME_WHITE.b(),
+        alpha,
+    )
+}
+
+/// Returns dark Obsidian Slate text when placed over a bright row background (e.g. solid event
+/// colors like `#34D399` or `#F59E0B`), otherwise returns `preferred_dark_bg_fg`.
+pub fn readable_fg_for_bg(bg: Color32, preferred_dark_bg_fg: Color32) -> Color32 {
+    if relative_luminance(bg) >= 0.36 {
+        COLOR_OBSIDIAN_SLATE
+    } else {
+        preferred_dark_bg_fg
+    }
+}

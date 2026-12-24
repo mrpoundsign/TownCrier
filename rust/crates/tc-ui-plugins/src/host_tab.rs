@@ -45,6 +45,8 @@ pub struct PluginTabHost {
     ui_sub_id: Option<u64>,
     state_sub_id: Option<u64>,
     status_dirty: Arc<Mutex<bool>>,
+    resync_requested: Arc<Mutex<bool>>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     logs_open: bool,
     logs_snapshot: String,
     render_requested: bool,
@@ -65,28 +67,44 @@ impl PluginTabHost {
 
         let pending = Arc::new(Mutex::new(Vec::new()));
         let status_dirty = Arc::new(Mutex::new(true));
+        let resync_requested = Arc::new(Mutex::new(false));
+        let repaint_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
 
         let mgr_ev = Arc::clone(&mgr);
         let uuid_ev = plugin_uuid.clone();
         let pending_ev = Arc::clone(&pending);
+        let repaint_ev = Arc::clone(&repaint_ctx);
         let on_ui_event = Arc::new(move |ev: pb::UiEvent| {
             let mgr_c = Arc::clone(&mgr_ev);
             let uuid_c = uuid_ev.clone();
             let pending_c = Arc::clone(&pending_ev);
+            let repaint_c = Arc::clone(&repaint_ev);
             std::thread::spawn(move || {
                 let ctx = CancelToken::new().with_timeout(Duration::from_secs(6));
                 let res = mgr_c
                     .send_ui_event(&ctx, &uuid_c, ev)
                     .map_err(|e| e.to_string());
                 pending_c.lock().push(PendingHostMsg::EventResult(res));
+                if let Some(c) = repaint_c.lock().as_ref() {
+                    c.request_repaint();
+                }
             });
+        });
+
+        let resync_cb_flag = Arc::clone(&resync_requested);
+        let repaint_resync = Arc::clone(&repaint_ctx);
+        let on_resync = Arc::new(move || {
+            *resync_cb_flag.lock() = true;
+            if let Some(c) = repaint_resync.lock().as_ref() {
+                c.request_repaint();
+            }
         });
 
         let reconciler = PluginUiReconciler::new(
             view_id.clone(),
             ReconcilerCallbacks {
                 on_ui_event: Some(on_ui_event),
-                on_resync: None,
+                on_resync: Some(on_resync),
                 on_toast: None,
                 allowed_hosts,
                 enforce_hosts,
@@ -96,6 +114,7 @@ impl PluginTabHost {
         let uuid_sub = plugin_uuid.clone();
         let view_sub = view_id.clone();
         let pending_sub = Arc::clone(&pending);
+        let repaint_sub = Arc::clone(&repaint_ctx);
         let ui_sub_id = mgr.subscribe_ui_update(Arc::new(move |upd| {
             if upd.plugin_uuid != uuid_sub {
                 return;
@@ -104,11 +123,18 @@ impl PluginTabHost {
                 return;
             }
             pending_sub.lock().push(PendingHostMsg::UiUpdate(upd));
+            if let Some(c) = repaint_sub.lock().as_ref() {
+                c.request_repaint();
+            }
         }));
 
         let dirty_sub = Arc::clone(&status_dirty);
+        let repaint_dirty = Arc::clone(&repaint_ctx);
         let state_sub_id = mgr.subscribe_status_change(Arc::new(move || {
             *dirty_sub.lock() = true;
+            if let Some(c) = repaint_dirty.lock().as_ref() {
+                c.request_repaint();
+            }
         }));
 
         Self {
@@ -124,6 +150,8 @@ impl PluginTabHost {
             ui_sub_id: Some(ui_sub_id),
             state_sub_id: Some(state_sub_id),
             status_dirty,
+            resync_requested,
+            repaint_ctx,
             logs_open: false,
             logs_snapshot: String::new(),
             render_requested: false,
@@ -171,6 +199,15 @@ impl PluginTabHost {
             *self.status_dirty.lock() = false;
             self.evaluate_plugin_status();
         }
+        let wants_resync = {
+            let mut f = self.resync_requested.lock();
+            let v = *f;
+            *f = false;
+            v
+        };
+        if wants_resync && !self.render_requested {
+            self.request_render();
+        }
 
         let msgs: Vec<PendingHostMsg> = self.pending.lock().drain(..).collect();
         for msg in msgs {
@@ -217,6 +254,7 @@ impl PluginTabHost {
 
     /// Renders either the mounted declarative plugin view or an isolated status card.
     pub fn ui(&mut self, ui: &mut Ui, ctx: &mut UiContext) {
+        *self.repaint_ctx.lock() = Some(ui.ctx().clone());
         self.sync_state(Some(ctx));
 
         match &self.panel_state {
@@ -358,17 +396,23 @@ impl PluginTabHost {
 
     fn request_render(&mut self) {
         self.render_requested = true;
-        self.panel_state = HostPanelState::Loading;
+        if self.reconciler.revision() == 0 {
+            self.panel_state = HostPanelState::Loading;
+        }
         let mgr = Arc::clone(&self.mgr);
         let uuid = self.plugin_uuid.clone();
         let view_id = self.view_id.clone();
         let pending = Arc::clone(&self.pending);
+        let repaint = Arc::clone(&self.repaint_ctx);
         std::thread::spawn(move || {
             let ctx = CancelToken::new().with_timeout(Duration::from_secs(6));
             let res = mgr
                 .render_view(&ctx, &uuid, &view_id)
                 .map_err(|e| e.to_string());
             pending.lock().push(PendingHostMsg::RenderResult(res));
+            if let Some(c) = repaint.lock().as_ref() {
+                c.request_repaint();
+            }
         });
     }
 }

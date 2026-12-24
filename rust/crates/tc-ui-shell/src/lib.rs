@@ -154,6 +154,7 @@ pub struct TownCrierApp {
     last_window_w: i32,
     last_window_h: i32,
     last_window_maximized: bool,
+    clamped_initial_window: bool,
     applied_initial_scale: bool,
     shutdown_completed: bool,
 }
@@ -268,6 +269,7 @@ impl TownCrierApp {
             last_window_w: norm_w as i32,
             last_window_h: norm_h as i32,
             last_window_maximized: cfg.window_maximized,
+            clamped_initial_window: false,
             applied_initial_scale: false,
             shutdown_completed: false,
         };
@@ -340,6 +342,7 @@ impl TownCrierApp {
         self.dashboard.set_tab_active(tab == MainTab::Dashboard);
         match tab {
             MainTab::Viewers => self.viewers.sync_from_config(),
+            MainTab::Logs => self.logs.refresh_from_store_if_db(),
             MainTab::Bot => self.bot.sync_from_config(),
             MainTab::Settings => self.settings.sync_from_config(),
             _ => {}
@@ -934,6 +937,9 @@ impl TownCrierApp {
         // Transient toast overlay
         header::render_toast_overlay(self, ui);
 
+        // Poll live-tail event log updates even when Logs tab is not active (for pop-out windows).
+        self.logs.poll_live_updates(Some(ui.ctx()));
+
         // Detached Live Log pop-out multi-viewports
         self.render_detached_live_log_viewports(ui.ctx());
 
@@ -955,14 +961,35 @@ impl TownCrierApp {
         }
         let entries = self.logs.entries().to_vec();
         let latest_sid = self.logs.latest_session_id;
+        let media = Arc::clone(&self.ui_ctx.media);
+        let rt = self.rt.clone();
+        let mut submitted = Vec::new();
         let windows = self.logs.open_live_windows();
         for win in windows.iter_mut() {
-            if let Some(req) = win.show_viewport(ctx, &entries, latest_sid) {
-                self.ui_ctx
-                    .set_status(format!("Sent chat via {:?}: {}", req.target, req.text));
+            if let Some(req) = win.show_viewport(ctx, &entries, latest_sid, &media, Some(&rt)) {
+                submitted.push(req);
             }
         }
         windows.retain(|w| w.open);
+        for req in submitted {
+            let target_label = req.target.label();
+            let text = req.text.clone();
+            tc_ui_logs::ChatComposerState::dispatch_to_session(
+                Arc::clone(&self.session),
+                &self.rt,
+                req,
+                move |res| {
+                    if let Err(err) = res {
+                        tracing::warn!(
+                            "Detached live log send chat failed ({target_label}): {err}"
+                        );
+                    }
+                },
+            );
+            self.ui_ctx.set_status(format!(
+                "Queued outbound chat message ({target_label}): {text}"
+            ));
+        }
     }
 
     fn render_prompt_modal(&mut self, ctx: &egui::Context) {
@@ -1129,21 +1156,42 @@ impl eframe::App for TownCrierApp {
         let ctx = ui.ctx().clone();
         self.poll_tray(&ctx);
 
-        // Track normal window geometry for persistence on shutdown
+        // Track normal window geometry in OS logical pixels (accounting for egui zoom_factor)
+        // and clamp an oversized restored window to fit the active monitor once known.
+        let zoom = ctx.zoom_factor();
+        let mut resize_target: Option<Vec2> = None;
         ctx.input(|i| {
             let vp = i.viewport();
             self.last_window_maximized = vp.maximized.unwrap_or(self.last_window_maximized);
             if !self.last_window_maximized {
                 if let Some(rect) = vp.inner_rect {
-                    let w = rect.width().round() as i32;
-                    let h = rect.height().round() as i32;
-                    if w >= tc_config::MIN_WINDOW_WIDTH && h >= tc_config::MIN_WINDOW_HEIGHT {
+                    if !self.clamped_initial_window {
+                        if let Some(mon) = vp.monitor_size {
+                            self.clamped_initial_window = true;
+                            if let Some(target) = clamped_initial_window_inner_size(rect, mon, zoom)
+                            {
+                                resize_target = Some(target);
+                                if let Some((w, h)) = persisted_window_size_from_inner_rect(
+                                    egui::Rect::from_min_size(egui::Pos2::ZERO, target),
+                                    zoom,
+                                ) {
+                                    self.last_window_w = w;
+                                    self.last_window_h = h;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if let Some((w, h)) = persisted_window_size_from_inner_rect(rect, zoom) {
                         self.last_window_w = w;
                         self.last_window_h = h;
                     }
                 }
             }
         });
+        if let Some(target) = resize_target {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) {
             let _ = self.handle_close_request(&ctx);
@@ -1154,6 +1202,52 @@ impl eframe::App for TownCrierApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown();
+    }
+}
+
+/// Converts `egui`'s `ViewportInfo::inner_rect` (in egui points) into OS logical pixels
+/// matching `ViewportBuilder::with_inner_size` before `apply_ui_scale` runs on startup.
+pub fn persisted_window_size_from_inner_rect(
+    rect: egui::Rect,
+    zoom_factor: f32,
+) -> Option<(i32, i32)> {
+    let zoom = if zoom_factor.is_finite() && zoom_factor > 0.1 {
+        zoom_factor
+    } else {
+        1.0
+    };
+    let w = (rect.width() * zoom).round() as i32;
+    let h = (rect.height() * zoom).round() as i32;
+    if w >= tc_config::MIN_WINDOW_WIDTH && h >= tc_config::MIN_WINDOW_HEIGHT {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Returns a clamped `ViewportCommand::InnerSize` target (in egui points) when the initial
+/// window exceeds the active monitor minus OS chrome headroom.
+pub fn clamped_initial_window_inner_size(
+    inner_rect: egui::Rect,
+    monitor_size: egui::Vec2,
+    zoom_factor: f32,
+) -> Option<egui::Vec2> {
+    let zoom = if zoom_factor.is_finite() && zoom_factor > 0.1 {
+        zoom_factor
+    } else {
+        1.0
+    };
+    let max_w = (monitor_size.x - 16.0 / zoom)
+        .max((tc_ui_kit::MIN_WINDOW_WIDTH / zoom).min(monitor_size.x));
+    let max_h = (monitor_size.y - 80.0 / zoom)
+        .max((tc_ui_kit::MIN_WINDOW_HEIGHT / zoom).min(monitor_size.y));
+    if inner_rect.width() > max_w + 1.0 || inner_rect.height() > max_h + 1.0 {
+        Some(egui::vec2(
+            inner_rect.width().min(max_w),
+            inner_rect.height().min(max_h),
+        ))
+    } else {
+        None
     }
 }
 

@@ -338,11 +338,20 @@ impl AsyncEngine for RemoteEngine {
             buf.extend_from_slice(&chunk);
 
             // Try draining complete length-prefixed PCM frames as they arrive.
+            // Wire format: [4B u32LE sampleRate][4B u32LE numSamples][f32LE * numSamples bytes].
             loop {
                 if buf.len() < 8 {
                     break;
                 }
-                let byte_len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+                let num_samples = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+                if num_samples > tc_remote::MAX_PCM_FRAME_SAMPLES {
+                    return Err(TtsError::Remote(RemoteError::InvalidFrame(format!(
+                        "invalid pcm frame sample count: {num_samples}"
+                    ))));
+                }
+                let byte_len = num_samples.checked_mul(4).ok_or_else(|| {
+                    TtsError::Remote(RemoteError::InvalidFrame("pcm frame size overflow".into()))
+                })?;
                 let frame_len = 8 + byte_len;
                 if buf.len() < frame_len {
                     break;

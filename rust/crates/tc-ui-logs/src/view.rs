@@ -11,7 +11,7 @@ use egui::{ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, 
 use tc_app::Session;
 use tc_chat::Event as ChatEvent;
 use tc_config::{default_live_log_presets, Config, LiveLogPreset};
-use tc_eventlog::{Entry, EventOutcome, StreamSession};
+use tc_eventlog::{Entry, EventOutcome, LiveUpdate, LiveUpdateKind, StreamSession, Subscription};
 use tc_ui_kit::{
     badge_pill_small, empty_state, primary_button, BadgeTone, UiContext, UiEvent,
     COLOR_CARD_BORDER, COLOR_CARD_SURFACE, COLOR_DISABLED_SLATE, COLOR_PLACEHOLDER_GRAY,
@@ -27,12 +27,17 @@ use crate::live_window::{
     render_live_log_presets_tab, LiveLogWindowState, PresetEditorState, PresetTabAction,
 };
 use crate::moderation::{ModerationAction, ModerationBarState};
-use crate::rows::render_log_row;
-use crate::style::{LogStyleEditor, LogStyleSettings};
+use crate::rows::{render_log_row, LogRowMedia};
+use crate::style::{
+    parse_chat_tts_overlay_style, style_bg_color32, ChatTTSOverlayStyle, LogStyleEditor,
+};
 use crate::summary::{SessionSummaryModal, SummaryGeneratorFn};
 
 /// Maximum in-memory entries retained during live tailing to prevent unbounded growth.
 pub const MAX_MEMORY_ENTRIES: usize = 50_000;
+
+/// Default maximum row count loaded per SQLite query.
+pub const DEFAULT_STORE_QUERY_LIMIT: usize = 1_000;
 
 /// Sub-tabs hosted inside `LogsView`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -60,6 +65,12 @@ pub struct LogsView {
     filtered_indices: Vec<usize>,
     filter_dirty: bool,
     stats_cache: LogStatsSnapshot,
+    store_total_count: usize,
+    demo_seeded: bool,
+    pending_live: Arc<parking_lot::Mutex<Vec<LiveUpdate>>>,
+    repaint_ctx: Arc<parking_lot::Mutex<Option<egui::Context>>>,
+    _live_sub: Option<Subscription>,
+    subscribed_mgr_ptr: usize,
     live_windows: Vec<LiveLogWindowState>,
     last_status: String,
     last_copied_text: Option<String>,
@@ -75,7 +86,7 @@ impl LogsView {
             filter: LogFilterState::default(),
             composer: ChatComposerState::new(),
             moderation: ModerationBarState::new(),
-            style_editor: LogStyleEditor::new(LogStyleSettings::default()),
+            style_editor: LogStyleEditor::new(ChatTTSOverlayStyle::default()),
             summary_modal: SessionSummaryModal::new(),
             preset_editor: PresetEditorState::default(),
             sessions: Vec::new(),
@@ -85,17 +96,24 @@ impl LogsView {
             filtered_indices: Vec::new(),
             filter_dirty: true,
             stats_cache: LogStatsSnapshot::default(),
+            store_total_count: 0,
+            demo_seeded: false,
+            pending_live: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            repaint_ctx: Arc::new(parking_lot::Mutex::new(None)),
+            _live_sub: None,
+            subscribed_mgr_ptr: 0,
             live_windows: Vec::new(),
             last_status: String::new(),
             last_copied_text: None,
             event_dispatched_count: 0,
         };
         view.sync_from_config();
-        view.refresh_sessions_from_store();
+        view.ensure_live_subscription();
+        view.refresh_from_store(DEFAULT_STORE_QUERY_LIMIT);
         view
     }
 
-    /// Synchronizes presets, appearance settings, scale, and chat bar visibility from `Session`.
+    /// Synchronizes presets, appearance settings, scale, scroll direction, and chat bar visibility from `Session`.
     pub fn sync_from_config(&mut self) {
         let cfg = self.session.config();
         if cfg.logging.live_logs.is_empty() {
@@ -106,9 +124,158 @@ impl LogsView {
         if cfg.logging.chat_scale > 0 {
             self.filter.font_scale = (cfg.logging.chat_scale as f32 / 100.0).clamp(0.6, 2.5);
         }
+        self.filter.newest_at_bottom = !cfg
+            .logging
+            .chat_scroll_direction
+            .trim()
+            .eq_ignore_ascii_case("down");
         self.composer.visible = cfg.logging.show_chat_input || self.composer.visible;
-        let style = LogStyleSettings::from_json_str(&cfg.logging.log_style_json);
-        self.style_editor = LogStyleEditor::new(style);
+        self.style_editor.sync_from_config(&cfg);
+        let style = self.style_editor.style.clone();
+        let animate = self.style_editor.animate_emotes;
+        for win in &mut self.live_windows {
+            win.style = style.clone();
+            win.animate_emotes = animate;
+        }
+        self.filter_dirty = true;
+    }
+
+    /// Ensures we are subscribed to the session's current `tc_eventlog::Manager`.
+    /// Returns `true` if a new subscription was established.
+    fn ensure_live_subscription(&mut self) -> bool {
+        let Some(mgr) = self.session.event_logger() else {
+            if self.subscribed_mgr_ptr != 0 {
+                self._live_sub = None;
+                self.subscribed_mgr_ptr = 0;
+            }
+            return false;
+        };
+        let ptr = Arc::as_ptr(&mgr) as usize;
+        if ptr == self.subscribed_mgr_ptr && self._live_sub.is_some() {
+            return false;
+        }
+        let pending = Arc::clone(&self.pending_live);
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let sub = mgr.subscribe(move |upd| {
+            pending.lock().push(upd);
+            if let Some(ctx) = repaint.lock().as_ref() {
+                ctx.request_repaint();
+            }
+        });
+        self._live_sub = Some(sub);
+        self.subscribed_mgr_ptr = ptr;
+        true
+    }
+
+    /// Drains any queued live-tail updates from `tc_eventlog::Manager` and refreshes
+    /// if the attached event logger changed or requested a reset.
+    pub fn poll_live_updates(&mut self, egui_ctx: Option<&egui::Context>) {
+        if let Some(ctx) = egui_ctx {
+            let mut slot = self.repaint_ctx.lock();
+            if slot.is_none() {
+                *slot = Some(ctx.clone());
+            }
+        }
+
+        let resubscribed = self.ensure_live_subscription();
+        if resubscribed && !self.demo_seeded {
+            self.refresh_from_store(DEFAULT_STORE_QUERY_LIMIT);
+        }
+
+        let updates: Vec<LiveUpdate> = {
+            let mut guard = self.pending_live.lock();
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+
+        let mut needs_reset = false;
+        for upd in updates {
+            match upd.kind {
+                LiveUpdateKind::Reset => {
+                    needs_reset = true;
+                }
+                LiveUpdateKind::Append => {
+                    if let Some(entry) = upd.entry.as_ref() {
+                        if entry.session_id > self.latest_session_id {
+                            self.latest_session_id = entry.session_id;
+                        }
+                        self.upsert_entry(entry.clone());
+                    }
+                    for win in &mut self.live_windows {
+                        win.apply_live_update(&upd, MAX_MEMORY_ENTRIES);
+                    }
+                }
+                LiveUpdateKind::Outcome => {
+                    if let Some(outcome_upd) = upd.update.as_ref() {
+                        if let Some(existing) =
+                            self.entries.iter_mut().find(|e| e.id == upd.event_id)
+                        {
+                            existing.spoken = outcome_upd.spoken;
+                            existing.outcome = outcome_upd.outcome.clone();
+                            existing.outcome_detail = outcome_upd.outcome_detail.clone();
+                            if outcome_upd.speed > 0.0 {
+                                existing.speed = outcome_upd.speed;
+                            }
+                            if outcome_upd.updated_at.is_some() {
+                                existing.updated_at = outcome_upd.updated_at;
+                            }
+                            self.filter_dirty = true;
+                        }
+                    }
+                    for win in &mut self.live_windows {
+                        win.apply_live_update(&upd, MAX_MEMORY_ENTRIES);
+                    }
+                }
+                LiveUpdateKind::Update => {
+                    if let Some(content) = upd.content.as_ref() {
+                        if let Some(existing) =
+                            self.entries.iter_mut().find(|e| e.id == upd.event_id)
+                        {
+                            existing.raw_text = content.raw_text.clone();
+                            existing.translated_text = content.translated_text.clone();
+                            existing.source_lang = content.source_lang.clone();
+                            existing.outcome_detail = content.outcome_detail.clone();
+                            if content.updated_at.is_some() {
+                                existing.updated_at = content.updated_at;
+                            }
+                            self.filter_dirty = true;
+                        }
+                    }
+                    for win in &mut self.live_windows {
+                        win.apply_live_update(&upd, MAX_MEMORY_ENTRIES);
+                    }
+                }
+            }
+        }
+
+        if needs_reset && !self.demo_seeded {
+            self.refresh_from_store(DEFAULT_STORE_QUERY_LIMIT);
+            if let Some(mgr) = self.session.event_logger() {
+                for win in &mut self.live_windows {
+                    win.refresh_from_store(&mgr, self.latest_session_id, DEFAULT_STORE_QUERY_LIMIT);
+                }
+            }
+        }
+    }
+
+    fn upsert_entry(&mut self, entry: Entry) {
+        if entry.session_id > self.latest_session_id {
+            self.latest_session_id = entry.session_id;
+        }
+        if !entry.id.is_empty() {
+            if let Some(existing) = self.entries.iter_mut().find(|e| e.id == entry.id) {
+                *existing = entry;
+                self.filter_dirty = true;
+                return;
+            }
+        }
+        self.entries.push(entry);
+        if self.entries.len() > MAX_MEMORY_ENTRIES {
+            let overflow = self.entries.len() - MAX_MEMORY_ENTRIES;
+            self.entries.drain(0..overflow);
+        }
         self.filter_dirty = true;
     }
 
@@ -123,7 +290,20 @@ impl LogsView {
             UiEvent::EventDispatched { event, outcome } => {
                 self.event_dispatched_count += 1;
                 let entry = entry_from_chat_event(event, outcome, self.session.active_session_id());
-                self.push_entries(vec![entry]);
+                let has_db = self.session.event_logger().is_some();
+                self.upsert_entry(entry.clone());
+                if !has_db {
+                    let upd = LiveUpdate {
+                        kind: LiveUpdateKind::Append,
+                        entry: Some(entry),
+                        event_id: String::new(),
+                        update: None,
+                        content: None,
+                    };
+                    for win in &mut self.live_windows {
+                        win.apply_live_update(&upd, MAX_MEMORY_ENTRIES);
+                    }
+                }
             }
             UiEvent::ConfigChanged => {
                 self.sync_from_config();
@@ -158,6 +338,7 @@ impl LogsView {
         self.entries.clear();
         self.filtered_indices.clear();
         self.stats_cache = LogStatsSnapshot::default();
+        self.store_total_count = 0;
         self.moderation.selected_entry_id = None;
         self.filter_dirty = false;
     }
@@ -196,16 +377,33 @@ impl LogsView {
 
     /// Opens or focuses a detached Live Log window for `preset`.
     pub fn open_live_window(&mut self, preset: LiveLogPreset) {
+        self.refresh_sessions_from_store();
+        let default_scroll_dir = self.session.config().logging.chat_scroll_direction.clone();
         if let Some(existing) = self
             .live_windows
             .iter_mut()
             .find(|w| w.preset.id == preset.id && !preset.id.is_empty())
         {
             existing.open = true;
-            existing.apply_preset(preset);
+            existing.apply_preset_with_scroll_default(preset, &default_scroll_dir);
+            if let Some(mgr) = self.session.event_logger() {
+                existing.refresh_from_store(
+                    &mgr,
+                    self.latest_session_id,
+                    DEFAULT_STORE_QUERY_LIMIT,
+                );
+            }
             return;
         }
-        let win = LiveLogWindowState::from_preset(preset, self.style_editor.settings.clone());
+        let mut win = LiveLogWindowState::from_preset_with_scroll_default(
+            preset,
+            self.style_editor.style.clone(),
+            &default_scroll_dir,
+        );
+        win.animate_emotes = self.style_editor.animate_emotes;
+        if let Some(mgr) = self.session.event_logger() {
+            win.refresh_from_store(&mgr, self.latest_session_id, DEFAULT_STORE_QUERY_LIMIT);
+        }
         self.live_windows.push(win);
     }
 
@@ -225,20 +423,39 @@ impl LogsView {
 
     /// Queries the attached `tc_eventlog::Manager` with the current filter and replaces buffer.
     pub fn refresh_from_store(&mut self, limit: usize) {
+        self.refresh_sessions_from_store();
         let Some(mgr) = self.session.event_logger() else {
             self.filter_dirty = true;
             return;
         };
         let q = self.filter.to_query_filter(self.latest_session_id, limit);
-        if let Ok(res) = mgr.query(&q) {
-            self.entries = res.entries;
-            self.filter_dirty = true;
+        match mgr.query(&q) {
+            Ok(mut res) => {
+                // SqliteBackend returns newest-first (DESC); keep chronological order (oldest -> newest).
+                res.entries.reverse();
+                self.store_total_count = res.total_count;
+                self.entries = res.entries;
+                self.demo_seeded = false;
+                self.filter_dirty = true;
+            }
+            Err(err) => {
+                tracing::warn!("Event log SQLite query failed: {err}");
+                self.last_status = format!("Event log query failed: {err}");
+            }
         }
-        self.refresh_sessions_from_store();
+    }
+
+    /// Refreshes entries from SQLite when DB-backed and not currently displaying demo data.
+    pub fn refresh_from_store_if_db(&mut self) {
+        if !self.demo_seeded && self.session.event_logger().is_some() {
+            self.ensure_live_subscription();
+            self.refresh_from_store(DEFAULT_STORE_QUERY_LIMIT);
+        }
     }
 
     /// Seeds realistic multi-platform demo entries (useful for demo mode and stress tests).
     pub fn seed_demo_data(&mut self, count: usize) {
+        self.demo_seeded = true;
         let now = Utc::now();
         let platforms = ["twitch", "youtube", "kick", "tiktok"];
         let names = [
@@ -308,6 +525,39 @@ impl LogsView {
                 "ja".to_string()
             };
 
+            let raw_text = if !is_stt && i % 5 == 1 {
+                format!("{} PogChamp (#{})", messages[i % messages.len()], i)
+            } else {
+                format!("{} (#{})", messages[i % messages.len()], i)
+            };
+            let emotes = if raw_text.contains("PogChamp") {
+                let byte_idx = raw_text.find("PogChamp").unwrap();
+                let start_rune = raw_text[..byte_idx].chars().count();
+                vec![tc_chat::EmoteSpan {
+                    start: start_rune,
+                    end: start_rune + "PogChamp".chars().count(),
+                    id: "demo-pog".to_string(),
+                    name: "PogChamp".to_string(),
+                    url: "https://demo.local/emotes/pog.svg".to_string(),
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            };
+            let avatar_url = match *name {
+                "PixelPioneer" => "https://demo.local/avatars/alice.svg",
+                "NovaStream" => "https://demo.local/avatars/nova.svg",
+                "EchoWave" => "https://demo.local/avatars/pixel.svg",
+                "SakuraJP" => "https://demo.local/avatars/kenji.svg",
+                _ => "",
+            };
+            let origin_detail = match i % 4 {
+                0 => "Processed on Remote LAN",
+                1 => "Processed via Cloud API",
+                2 => "Processed Locally",
+                _ => "",
+            };
+
             out.push(Entry {
                 id: format!("demo-{i}"),
                 session_id: ((i % 3) + 1) as i64,
@@ -319,15 +569,24 @@ impl LogsView {
                 user_id: format!("u-{}", i % names.len()),
                 user_name: name.to_ascii_lowercase(),
                 display_name: (*name).to_string(),
+                avatar_url: avatar_url.to_string(),
                 user_color: (*color).to_string(),
                 roles: roles.clone(),
-                raw_text: format!("{} (#{})", messages[i % messages.len()], i),
+                raw_text,
+                emotes,
                 translated_text: translated,
                 source_lang,
+                voice_id: if passed {
+                    "af_bella".to_string()
+                } else {
+                    String::new()
+                },
+                speed: if spoken { 1.0 } else { 0.0 },
                 amount: if kind == "cheer" { 100.0 } else { 0.0 },
                 passed_filters: passed,
                 spoken,
                 outcome,
+                outcome_detail: origin_detail.to_string(),
                 ..Default::default()
             });
         }
@@ -357,6 +616,8 @@ impl LogsView {
 
     /// Main `egui` entry point for the Logs tab.
     pub fn ui(&mut self, ui: &mut Ui, ctx: &mut UiContext) {
+        self.poll_live_updates(Some(ui.ctx()));
+
         // Sub-tab switcher bar
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.active_tab, LogsSubTab::EventLogs, "Event Logs");
@@ -444,7 +705,7 @@ impl LogsView {
         let total_rows = self.filtered_indices.len();
 
         Frame::NONE
-            .fill(self.style_editor.settings.bg_color32())
+            .fill(style_bg_color32(&self.style_editor.style))
             .stroke(Stroke::new(1.0, COLOR_CARD_BORDER))
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(6, 6))
@@ -462,18 +723,29 @@ impl LogsView {
                     }
 
                     let selected_id = self.moderation.selected_entry_id.clone();
-                    let style = &self.style_editor.settings;
-                    let group_consecutive = style.group_consecutive;
+                    let style = &self.style_editor.style;
+                    let group_consecutive = self.style_editor.group_consecutive;
+                    let newest_at_bottom = self.filter.newest_at_bottom;
+                    let row_media = LogRowMedia {
+                        media: &ctx.media,
+                        rt: Some(&ctx.rt),
+                        animate_emotes: self.style_editor.animate_emotes,
+                    };
                     let mut clicked_id: Option<String> = None;
 
                     ScrollArea::vertical()
                         .id_salt("tc_logs_virtual_scroll")
                         .auto_shrink([false, false])
-                        .stick_to_bottom(self.filter.auto_scroll && self.filter.newest_at_bottom)
+                        .stick_to_bottom(self.filter.auto_scroll && newest_at_bottom)
                         .show_rows(ui, row_h, total_rows, |ui, row_range| {
                             let mut prev_user: Option<&str> = None;
                             for visible_idx in row_range {
-                                let entry_idx = self.filtered_indices[visible_idx];
+                                let pos = if newest_at_bottom {
+                                    visible_idx
+                                } else {
+                                    total_rows - 1 - visible_idx
+                                };
+                                let entry_idx = self.filtered_indices[pos];
                                 let entry = &self.entries[entry_idx];
                                 let is_selected = selected_id.as_deref() == Some(entry.id.as_str());
                                 let grouped = group_consecutive
@@ -491,6 +763,7 @@ impl LogsView {
                                     is_selected,
                                     grouped,
                                     style,
+                                    &row_media,
                                 );
                                 if resp.hovered() {
                                     self.moderation.hovered_entry_id = Some(entry.id.clone());
@@ -622,6 +895,18 @@ impl LogsView {
                             }
                         });
 
+                    if ui.small_button("Refresh").clicked() {
+                        self.refresh_from_store(DEFAULT_STORE_QUERY_LIMIT);
+                        if let Some(mgr) = self.session.event_logger() {
+                            for win in &mut self.live_windows {
+                                win.refresh_from_store(
+                                    &mgr,
+                                    self.latest_session_id,
+                                    DEFAULT_STORE_QUERY_LIMIT,
+                                );
+                            }
+                        }
+                    }
                     if ui.small_button("Reset").clicked() {
                         self.filter.reset_filters();
                         changed = true;
@@ -700,6 +985,9 @@ impl LogsView {
 
         if changed {
             self.filter_dirty = true;
+            if !self.demo_seeded && self.session.event_logger().is_some() {
+                self.refresh_from_store(DEFAULT_STORE_QUERY_LIMIT);
+            }
         }
         ui.add_space(4.0);
     }
@@ -738,8 +1026,17 @@ impl LogsView {
                     BadgeTone::Amber,
                 );
             }
+            let count_label = if self.store_total_count > self.entries.len() {
+                format!(
+                    "({} loaded / {} in DB)",
+                    self.entries.len(),
+                    self.store_total_count
+                )
+            } else {
+                format!("({} buffered)", self.entries.len())
+            };
             ui.label(
-                RichText::new(format!("({} buffered)", self.entries.len()))
+                RichText::new(count_label)
                     .size(11.0)
                     .color(COLOR_DISABLED_SLATE),
             );
@@ -769,8 +1066,17 @@ impl LogsView {
                     let _ = self.session.update_config(move |c: &mut Config| {
                         c.logging.live_logs = presets_clone;
                     });
+                    let default_scroll_dir =
+                        self.session.config().logging.chat_scroll_direction.clone();
                     if let Some(win) = self.live_windows.iter_mut().find(|w| w.preset.id == id) {
-                        win.apply_preset(preset);
+                        win.apply_preset_with_scroll_default(preset, &default_scroll_dir);
+                        if let Some(mgr) = self.session.event_logger() {
+                            win.refresh_from_store(
+                                &mgr,
+                                self.latest_session_id,
+                                DEFAULT_STORE_QUERY_LIMIT,
+                            );
+                        }
                     }
                     ctx.toast_success(format!("Saved Live Log preset: {name}"));
                 }
@@ -788,17 +1094,36 @@ impl LogsView {
     }
 
     fn ui_appearance_tab(&mut self, ui: &mut Ui, ctx: &mut UiContext) {
-        if self.style_editor.ui(ui) {
-            let json = self.style_editor.settings.to_json_string();
-            let style_copy = self.style_editor.settings.clone();
+        let cfg = self.session.config();
+        let overlay_seed =
+            parse_chat_tts_overlay_style(&cfg.websocket.overlay_style_json).effective_chat_style();
+        if self
+            .style_editor
+            .ui_with_overlay_seed(ui, Some(&overlay_seed))
+        {
+            let synced = self.style_editor.synced_with_overlay;
+            let animate = self.style_editor.animate_emotes;
+            let group = self.style_editor.group_consecutive;
+            let json = self.style_editor.style.marshal_json_string();
+            let style_copy = self.style_editor.style.clone();
             let _ = self.session.update_config(move |c: &mut Config| {
-                c.logging.set_use_chat_overlay_style(false);
-                c.logging.log_style_json = json;
+                c.logging.set_use_chat_overlay_style(synced);
+                c.logging.animate_emotes = animate;
+                c.logging.group_consecutive_messages = group;
+                if !synced {
+                    c.logging.log_style_json = json;
+                }
             });
             for win in &mut self.live_windows {
                 win.style = style_copy.clone();
+                win.animate_emotes = animate;
             }
-            ctx.set_status("Updated log appearance settings.");
+            ctx.emit(UiEvent::ConfigChanged);
+            ctx.set_status(if synced {
+                "Desktop logs synced to Live Chat Overlay style."
+            } else {
+                "Updated desktop log appearance settings."
+            });
         }
     }
 

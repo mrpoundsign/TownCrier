@@ -4,10 +4,10 @@
 
 use egui::{Context, RichText, ScrollArea, Ui, ViewportBuilder, ViewportId};
 use tc_config::LiveLogPreset;
-use tc_eventlog::Entry;
+use tc_eventlog::{Entry, LiveUpdate, LiveUpdateKind, Manager as EventLogManager};
 use tc_ui_kit::{
     badge_pill_small, danger_button, empty_state, primary_button, section_card, subgroup_box,
-    BadgeTone, COLOR_CHROME_WHITE, COLOR_DISABLED_SLATE,
+    BadgeTone, MediaCaches, COLOR_CHROME_WHITE, COLOR_DISABLED_SLATE,
 };
 
 use crate::composer::{ChatComposerState, ChatTarget, ComposerSubmitRequest};
@@ -15,8 +15,8 @@ use crate::filter::{
     entry_matches_view_filter, row_height_for_density, LogDensity, LogEventKindFilter,
     LogFilterState, LogOutcomeFilter, LogPlatformFilter,
 };
-use crate::rows::render_log_row;
-use crate::style::LogStyleSettings;
+use crate::rows::{render_log_row, LogRowMedia};
+use crate::style::{style_bg_color32, ChatTTSOverlayStyle};
 
 /// State for one detached multi-viewport Live Log window spawned by `tc-ui-shell`.
 #[derive(Debug, Clone)]
@@ -24,18 +24,30 @@ pub struct LiveLogWindowState {
     pub id: String,
     pub preset: LiveLogPreset,
     pub filter: LogFilterState,
-    pub style: LogStyleSettings,
+    pub style: ChatTTSOverlayStyle,
+    pub animate_emotes: bool,
     pub composer: ChatComposerState,
     pub open: bool,
     pub selected_entry_id: Option<String>,
     pub always_on_top: bool,
     pub width: f32,
     pub height: f32,
+    /// Optional DB-backed snapshot isolated from `LogsView::entries()`.
+    /// `None` borrows the caller's slice (used when no SQLite store is attached or in unit tests).
+    pub own_entries: Option<Vec<Entry>>,
 }
 
 impl LiveLogWindowState {
-    pub fn from_preset(preset: LiveLogPreset, style: LogStyleSettings) -> Self {
-        let filter = filter_state_from_preset(&preset);
+    pub fn from_preset(preset: LiveLogPreset, style: ChatTTSOverlayStyle) -> Self {
+        Self::from_preset_with_scroll_default(preset, style, "")
+    }
+
+    pub fn from_preset_with_scroll_default(
+        preset: LiveLogPreset,
+        style: ChatTTSOverlayStyle,
+        default_scroll_dir: &str,
+    ) -> Self {
+        let filter = filter_state_from_preset_with_default(&preset, default_scroll_dir);
         let mut composer = ChatComposerState::new();
         composer.visible = preset.show_chat_input;
         composer.target = ChatTarget::from_key(&preset.platform);
@@ -49,12 +61,14 @@ impl LiveLogWindowState {
             preset,
             filter,
             style,
+            animate_emotes: true,
             composer,
             open: true,
             selected_entry_id: None,
             always_on_top: false,
             width: 820.0,
             height: 520.0,
+            own_entries: None,
         }
     }
 
@@ -75,18 +89,108 @@ impl LiveLogWindowState {
 
     /// Re-applies preset filter settings while preserving live window style overrides.
     pub fn apply_preset(&mut self, preset: LiveLogPreset) {
-        self.filter = filter_state_from_preset(&preset);
+        self.apply_preset_with_scroll_default(preset, "");
+    }
+
+    /// Re-applies preset filter settings, falling back to `default_scroll_dir` when empty.
+    pub fn apply_preset_with_scroll_default(
+        &mut self,
+        preset: LiveLogPreset,
+        default_scroll_dir: &str,
+    ) {
+        self.filter = filter_state_from_preset_with_default(&preset, default_scroll_dir);
         self.composer.visible = preset.show_chat_input;
         self.composer.target = ChatTarget::from_key(&preset.platform);
         self.preset = preset;
     }
 
-    /// Renders this live log window as a deferred egui viewport (for `tc-ui-shell`).
+    /// Loads this window's own chronological slice directly from SQLite.
+    pub fn refresh_from_store(
+        &mut self,
+        mgr: &EventLogManager,
+        latest_session_id: i64,
+        limit: usize,
+    ) {
+        let q = self.filter.to_query_filter(latest_session_id, limit);
+        match mgr.query(&q) {
+            Ok(mut res) => {
+                // SqliteBackend returns newest-first (DESC); store chronologically (oldest -> newest).
+                res.entries.reverse();
+                self.own_entries = Some(res.entries);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Live log window '{}' SQLite query failed: {err}",
+                    self.preset.name
+                );
+            }
+        }
+    }
+
+    /// Applies an incremental live-tail update to `own_entries` if DB-backed.
+    pub fn apply_live_update(&mut self, upd: &LiveUpdate, max_entries: usize) {
+        let Some(own) = self.own_entries.as_mut() else {
+            return;
+        };
+        match upd.kind {
+            LiveUpdateKind::Append => {
+                let Some(entry) = upd.entry.as_ref() else {
+                    return;
+                };
+                if !entry.id.is_empty() {
+                    if let Some(existing) = own.iter_mut().find(|e| e.id == entry.id) {
+                        *existing = entry.clone();
+                        return;
+                    }
+                }
+                own.push(entry.clone());
+                if own.len() > max_entries {
+                    let overflow = own.len() - max_entries;
+                    own.drain(0..overflow);
+                }
+            }
+            LiveUpdateKind::Outcome => {
+                let Some(outcome_upd) = upd.update.as_ref() else {
+                    return;
+                };
+                if let Some(existing) = own.iter_mut().find(|e| e.id == upd.event_id) {
+                    existing.spoken = outcome_upd.spoken;
+                    existing.outcome = outcome_upd.outcome.clone();
+                    existing.outcome_detail = outcome_upd.outcome_detail.clone();
+                    if outcome_upd.speed > 0.0 {
+                        existing.speed = outcome_upd.speed;
+                    }
+                    if outcome_upd.updated_at.is_some() {
+                        existing.updated_at = outcome_upd.updated_at;
+                    }
+                }
+            }
+            LiveUpdateKind::Update => {
+                let Some(content) = upd.content.as_ref() else {
+                    return;
+                };
+                if let Some(existing) = own.iter_mut().find(|e| e.id == upd.event_id) {
+                    existing.raw_text = content.raw_text.clone();
+                    existing.translated_text = content.translated_text.clone();
+                    existing.source_lang = content.source_lang.clone();
+                    existing.outcome_detail = content.outcome_detail.clone();
+                    if content.updated_at.is_some() {
+                        existing.updated_at = content.updated_at;
+                    }
+                }
+            }
+            LiveUpdateKind::Reset => {}
+        }
+    }
+
+    /// Renders this live log window as an immediate egui viewport (for `tc-ui-shell`).
     pub fn show_viewport(
         &mut self,
         ctx: &Context,
         entries: &[Entry],
         latest_session_id: i64,
+        media: &MediaCaches,
+        rt: Option<&tokio::runtime::Handle>,
     ) -> Option<ComposerSubmitRequest> {
         if !self.open {
             return None;
@@ -101,9 +205,9 @@ impl LiveLogWindowState {
                 keep_open = false;
             }
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(self.style.bg_color32()))
+                .frame(egui::Frame::NONE.fill(style_bg_color32(&self.style)))
                 .show(ui_ctx, |ui| {
-                    submitted = self.ui(ui, entries, latest_session_id);
+                    submitted = self.ui_with_media(ui, entries, latest_session_id, media, rt);
                 });
         });
 
@@ -118,7 +222,21 @@ impl LiveLogWindowState {
         entries: &[Entry],
         latest_session_id: i64,
     ) -> Option<ComposerSubmitRequest> {
-        let filtered: Vec<usize> = entries
+        let fallback_media = MediaCaches::new();
+        self.ui_with_media(ui, entries, latest_session_id, &fallback_media, None)
+    }
+
+    /// Renders the detached live log content using a shared [`MediaCaches`] bundle.
+    pub fn ui_with_media(
+        &mut self,
+        ui: &mut Ui,
+        entries: &[Entry],
+        latest_session_id: i64,
+        media: &MediaCaches,
+        rt: Option<&tokio::runtime::Handle>,
+    ) -> Option<ComposerSubmitRequest> {
+        let source_entries = self.own_entries.as_deref().unwrap_or(entries);
+        let filtered: Vec<usize> = source_entries
             .iter()
             .enumerate()
             .filter(|(_, e)| entry_matches_view_filter(e, &self.filter, latest_session_id))
@@ -143,6 +261,13 @@ impl LiveLogWindowState {
         let composer_h = if self.composer.visible { 46.0 } else { 0.0 };
         let list_h = (ui.available_height() - composer_h).max(100.0);
         let row_h = row_height_for_density(self.filter.density, self.filter.font_scale);
+        let newest_at_bottom = self.filter.newest_at_bottom;
+        let total = filtered.len();
+        let row_media = LogRowMedia {
+            media,
+            rt,
+            animate_emotes: self.animate_emotes,
+        };
 
         ui.allocate_ui(egui::vec2(ui.available_width(), list_h), |ui| {
             if filtered.is_empty() {
@@ -157,10 +282,15 @@ impl LiveLogWindowState {
             ScrollArea::vertical()
                 .id_salt(("live_log_scroll", &self.id))
                 .auto_shrink([false, false])
-                .stick_to_bottom(self.filter.auto_scroll && self.filter.newest_at_bottom)
-                .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
+                .stick_to_bottom(self.filter.auto_scroll && newest_at_bottom)
+                .show_rows(ui, row_h, total, |ui, row_range| {
                     for visible_idx in row_range {
-                        let entry = &entries[filtered[visible_idx]];
+                        let pos = if newest_at_bottom {
+                            visible_idx
+                        } else {
+                            total - 1 - visible_idx
+                        };
+                        let entry = &source_entries[filtered[pos]];
                         let selected = self.selected_entry_id.as_deref() == Some(entry.id.as_str());
                         if render_log_row(
                             ui,
@@ -172,6 +302,7 @@ impl LiveLogWindowState {
                             selected,
                             false,
                             &self.style,
+                            &row_media,
                         )
                         .clicked()
                         {
@@ -191,6 +322,15 @@ impl LiveLogWindowState {
 
 /// Converts a persisted `tc_config::LiveLogPreset` into an interactive [`LogFilterState`].
 pub fn filter_state_from_preset(preset: &LiveLogPreset) -> LogFilterState {
+    filter_state_from_preset_with_default(preset, "")
+}
+
+/// Converts a persisted `tc_config::LiveLogPreset` into a [`LogFilterState`],
+/// inheriting `default_scroll_dir` when `preset.scroll_direction` is empty.
+pub fn filter_state_from_preset_with_default(
+    preset: &LiveLogPreset,
+    default_scroll_dir: &str,
+) -> LogFilterState {
     let selected_session_id = if preset.session_mode.trim().eq_ignore_ascii_case("all") {
         0
     } else {
@@ -210,8 +350,12 @@ pub fn filter_state_from_preset(preset: &LiveLogPreset) -> LogFilterState {
         1.0
     };
 
-    let newest_at_bottom = preset.scroll_direction.trim().eq_ignore_ascii_case("up")
-        || preset.scroll_direction.trim().is_empty();
+    let eff_dir = if preset.scroll_direction.trim().is_empty() {
+        default_scroll_dir.trim()
+    } else {
+        preset.scroll_direction.trim()
+    };
+    let newest_at_bottom = !eff_dir.eq_ignore_ascii_case("down");
 
     LogFilterState {
         search_query: preset.text_query.clone(),

@@ -117,11 +117,25 @@ pub struct DeckActionEntry {
     pub visual: ActionVisual,
 }
 
+/// Request payload for `HostBridge::speak_tts_with_options`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpeakTtsRequest {
+    pub text: String,
+    pub voice_id: String,
+    pub speed: f32,
+    pub pitch: f32,
+    pub has_pitch: bool,
+    pub priority: i32,
+    pub username: String,
+    pub output_id: String,
+}
+
 pub type GetConfigFn = Arc<dyn Fn() -> Config + Send + Sync>;
 pub type IsStreamLiveFn = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type SpeakTtsFn = Arc<dyn Fn(String, String, f32, i32, String) -> BotResult<()> + Send + Sync>;
 pub type SpeakTtsOnOutputFn =
     Arc<dyn Fn(String, String, f32, i32, String, String) -> BotResult<()> + Send + Sync>;
+pub type SpeakTtsWithOptionsFn = Arc<dyn Fn(SpeakTtsRequest) -> BotResult<()> + Send + Sync>;
 pub type PlaySoundFn = Arc<dyn Fn(String) -> BotResult<()> + Send + Sync>;
 pub type PlaySoundWithOptionsFn =
     Arc<dyn Fn(String, String, String, f32) -> BoxFuture<BotResult<()>> + Send + Sync>;
@@ -172,6 +186,7 @@ pub struct HostBridge {
     pub is_stream_live: Option<IsStreamLiveFn>,
     pub speak_tts: Option<SpeakTtsFn>,
     pub speak_tts_on_output: Option<SpeakTtsOnOutputFn>,
+    pub speak_tts_with_options: Option<SpeakTtsWithOptionsFn>,
     pub play_sound: Option<PlaySoundFn>,
     pub play_sound_with_options: Option<PlaySoundWithOptionsFn>,
     pub send_chat: Option<SendChatFn>,
@@ -2133,34 +2148,30 @@ impl Engine {
     }
 
     pub(crate) fn has_speak_tts(&self) -> bool {
-        self.inner.bridge.speak_tts_on_output.is_some() || self.inner.bridge.speak_tts.is_some()
+        self.inner.bridge.speak_tts_with_options.is_some()
+            || self.inner.bridge.speak_tts_on_output.is_some()
+            || self.inner.bridge.speak_tts.is_some()
     }
 
-    pub(crate) fn call_speak_tts(
-        &self,
-        text: &str,
-        voice_id: &str,
-        speed: f32,
-        priority: i32,
-        user: &str,
-        output_id: &str,
-    ) -> BotResult<()> {
-        if let Some(cb) = self.inner.bridge.speak_tts_on_output.as_ref() {
+    pub(crate) fn call_speak_tts_with_options(&self, req: SpeakTtsRequest) -> BotResult<()> {
+        if let Some(cb) = self.inner.bridge.speak_tts_with_options.as_ref() {
+            cb(req)
+        } else if let Some(cb) = self.inner.bridge.speak_tts_on_output.as_ref() {
             cb(
-                text.to_string(),
-                voice_id.to_string(),
-                speed,
-                priority,
-                user.to_string(),
-                output_id.to_string(),
+                req.text,
+                req.voice_id,
+                req.speed,
+                req.priority,
+                req.username,
+                req.output_id,
             )
         } else if let Some(cb) = self.inner.bridge.speak_tts.as_ref() {
             cb(
-                text.to_string(),
-                voice_id.to_string(),
-                speed,
-                priority,
-                user.to_string(),
+                req.text,
+                req.voice_id,
+                req.speed,
+                req.priority,
+                req.username,
             )
         } else {
             Ok(())

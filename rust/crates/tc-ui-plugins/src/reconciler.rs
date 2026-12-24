@@ -5,6 +5,7 @@
 //! Ported from Go `internal/ui/plugin_ui_reconciler.go`.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,10 +16,10 @@ use egui::{
 };
 use tc_proto::plugin::v1 as pb;
 use tc_ui_kit::{
-    badge_pill, danger_button, decode_image_bytes, empty_state, primary_button, section_card,
-    subtle_divider, BadgeTone, ImageCache, UiContext, COLOR_CHROME_WHITE, COLOR_DANGER_RED,
-    COLOR_DISABLED_SLATE, COLOR_SKY_BLUE, COLOR_SLATE_MUTED, COLOR_SUCCESS_GREEN,
-    COLOR_WARNING_AMBER, PLUGIN_IMAGE_CACHE_MAX_ENTRIES,
+    badge_pill, danger_button, decode_image_bytes, empty_state, primary_button, row_card,
+    section_card, subtle_divider, BadgeTone, ImageCache, UiContext, COLOR_CHROME_WHITE,
+    COLOR_DANGER_RED, COLOR_DISABLED_SLATE, COLOR_OBSIDIAN_SLATE, COLOR_SKY_BLUE,
+    COLOR_SLATE_MUTED, COLOR_SUCCESS_GREEN, COLOR_WARNING_AMBER,
 };
 
 /// Callback sink receiving user interaction events emitted by declarative plugin widgets.
@@ -55,6 +56,7 @@ struct NodeLocalState {
     dragging: bool,
     selected_tab_id: Option<String>,
     debounced: Option<DebouncedText>,
+    measured_right_w: Option<f32>,
 }
 
 /// Keyed reconciler for declarative `plugin::v1` UI trees rendered via `egui`.
@@ -68,10 +70,10 @@ pub struct PluginUiReconciler {
     local_state: HashMap<String, NodeLocalState>,
     /// Pending confirmation dialogs queued via `ShowDialog` patch ops.
     active_dialogs: Vec<PendingDialog>,
-    /// Decoded inline/remote image cache for `Image` nodes.
-    image_cache: Arc<ImageCache>,
-    /// Inline raw image textures keyed by node ID.
-    inline_textures: HashMap<String, TextureHandle>,
+    /// Optional custom image cache overriding `ctx.media.plugins` (used in unit tests).
+    custom_image_cache: Option<Arc<ImageCache>>,
+    /// Inline raw image textures (PNG/JPEG/WebP/GIF/SVG) keyed by `(node_id, data_hash)`.
+    inline_textures: HashMap<(String, u64), TextureHandle>,
     cb: ReconcilerCallbacks,
     seq: u64,
 }
@@ -86,7 +88,7 @@ impl PluginUiReconciler {
             nodes: HashMap::new(),
             local_state: HashMap::new(),
             active_dialogs: Vec::new(),
-            image_cache: Arc::new(ImageCache::new("plugin-ui", PLUGIN_IMAGE_CACHE_MAX_ENTRIES)),
+            custom_image_cache: None,
             inline_textures: HashMap::new(),
             cb,
             seq: 0,
@@ -95,8 +97,21 @@ impl PluginUiReconciler {
 
     /// Replaces the image cache used for remote `ImageNode` URLs.
     pub fn with_image_cache(mut self, cache: Arc<ImageCache>) -> Self {
-        self.image_cache = cache;
+        self.custom_image_cache = Some(cache);
         self
+    }
+
+    /// Returns the number of currently cached inline image textures (for tests).
+    pub fn inline_texture_count(&self) -> usize {
+        self.inline_textures.len()
+    }
+
+    /// Returns the cached inline `TextureHandle` for `node_id` if present (for tests).
+    pub fn inline_texture_for_node(&self, node_id: &str) -> Option<&TextureHandle> {
+        self.inline_textures
+            .iter()
+            .find(|((id, _), _)| id == node_id)
+            .map(|(_, h)| h)
     }
 
     pub fn view_id(&self) -> &str {
@@ -172,6 +187,7 @@ impl PluginUiReconciler {
         let Some(mut root) = snapshot.root.take() else {
             return;
         };
+        self.inline_textures.clear();
         if !snapshot.view_id.is_empty() {
             self.view_id = snapshot.view_id;
         }
@@ -541,7 +557,8 @@ impl PluginUiReconciler {
             false
         };
         if replaced {
-            self.inline_textures.remove(&op.target_id);
+            self.inline_textures
+                .retain(|(nid, _), _| nid != &op.target_id);
             self.rebuild_index();
         }
     }
@@ -584,7 +601,8 @@ impl PluginUiReconciler {
         };
         if removed {
             self.local_state.remove(&op.target_id);
-            self.inline_textures.remove(&op.target_id);
+            self.inline_textures
+                .retain(|(nid, _), _| nid != &op.target_id);
             self.rebuild_index();
         }
     }
@@ -655,34 +673,56 @@ impl PluginUiReconciler {
                 });
             }
             pb::ui_node::Kind::Hbox(h) => {
-                ui.horizontal_wrapped(|ui| {
-                    for ch in &mut h.children {
-                        self.render_node(ui, ctx, ch, events, dirty_index);
-                    }
-                });
-            }
-            pb::ui_node::Kind::Border(b) => {
-                ui.vertical(|ui| {
-                    if let Some(top) = b.top.as_deref_mut() {
-                        self.render_node(ui, ctx, top, events, dirty_index);
-                    }
+                if let Some(spacer_pos) = h
+                    .children
+                    .iter()
+                    .position(|c| !c.hidden && matches!(c.kind, Some(pb::ui_node::Kind::Spacer(_))))
+                {
+                    let (left_slice, rest) = h.children.split_at_mut(spacer_pos);
+                    let right_slice = &mut rest[1..];
+                    let est_right_w = self
+                        .local_state
+                        .get(&id)
+                        .and_then(|s| s.measured_right_w)
+                        .unwrap_or(0.0);
+                    let mut actual_right_w: Option<f32> = None;
+
                     ui.horizontal(|ui| {
-                        if let Some(left) = b.left.as_deref_mut() {
-                            self.render_node(ui, ctx, left, events, dirty_index);
+                        for ch in left_slice.iter_mut() {
+                            self.render_node(ui, ctx, ch, events, dirty_index);
                         }
-                        if let Some(center) = b.center.as_deref_mut() {
-                            self.render_node(ui, ctx, center, events, dirty_index);
-                        }
-                        if let Some(right) = b.right.as_deref_mut() {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                self.render_node(ui, ctx, right, events, dirty_index);
+                        if !right_slice.is_empty() {
+                            let spacing = ui.spacing().item_spacing.x;
+                            let gap = if est_right_w > 0.0 {
+                                (ui.available_width() - est_right_w - spacing).max(8.0)
+                            } else {
+                                8.0
+                            };
+                            ui.add_space(gap);
+                            let resp = ui.horizontal(|ui| {
+                                for ch in right_slice.iter_mut() {
+                                    self.render_node(ui, ctx, ch, events, dirty_index);
+                                }
                             });
+                            actual_right_w = Some(resp.response.rect.width());
                         }
                     });
-                    if let Some(bottom) = b.bottom.as_deref_mut() {
-                        self.render_node(ui, ctx, bottom, events, dirty_index);
+                    if let Some(w) = actual_right_w {
+                        if (w - est_right_w).abs() > 1.0 {
+                            self.local_state.entry(id).or_default().measured_right_w = Some(w);
+                            ui.ctx().request_repaint();
+                        }
                     }
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        for ch in &mut h.children {
+                            self.render_node(ui, ctx, ch, events, dirty_index);
+                        }
+                    });
+                }
+            }
+            pb::ui_node::Kind::Border(b) => {
+                self.render_border(ui, ctx, &id, b, events, dirty_index);
             }
             pb::ui_node::Kind::Split(s) => {
                 let is_vertical =
@@ -723,7 +763,20 @@ impl PluginUiReconciler {
                 ui.horizontal(|ui| {
                     for ti in &t.tabs {
                         let active = ti.id == selected;
-                        if ui.selectable_label(active, &ti.title).clicked() && !active {
+                        let lbl = format_button_label(&ti.icon, &ti.title);
+                        let text = if active {
+                            RichText::new(lbl).strong().color(COLOR_OBSIDIAN_SLATE)
+                        } else {
+                            RichText::new(lbl).color(COLOR_CHROME_WHITE)
+                        };
+                        let btn = egui::Button::new(text)
+                            .corner_radius(CornerRadius::same(7))
+                            .fill(if active {
+                                COLOR_SKY_BLUE
+                            } else {
+                                Color32::from_rgb(0x1E, 0x29, 0x3B)
+                            });
+                        if ui.add(btn).clicked() && !active {
                             selected = ti.id.clone();
                             t.selected_id = selected.clone();
                             st.selected_tab_id = Some(selected.clone());
@@ -752,14 +805,30 @@ impl PluginUiReconciler {
                 } else {
                     egui::ScrollArea::vertical()
                 }
-                .id_salt(("plugin_ui_scroll", &self.view_id, &id));
-                if sc.min_height > 0.0 {
-                    area = area.min_scrolled_height(sc.min_height);
-                }
-                if sc.min_width > 0.0 {
-                    area = area.min_scrolled_width(sc.min_width);
+                .id_salt(("plugin_ui_scroll", &self.view_id, &id))
+                .auto_shrink([false, false]);
+                let avail_h = ui.available_height();
+                let avail_w = ui.available_width();
+                if sc.horizontal {
+                    if avail_w.is_finite() && avail_w > 0.0 {
+                        area = area.max_width(avail_w);
+                    } else if sc.min_width > 0.0 {
+                        area = area.min_scrolled_width(sc.min_width);
+                    }
+                } else {
+                    if avail_w.is_finite() && avail_w > 0.0 {
+                        area = area.max_width(avail_w);
+                    }
+                    if avail_h.is_finite() && avail_h > 0.0 {
+                        area = area.max_height(avail_h);
+                    } else if sc.min_height > 0.0 {
+                        area = area.min_scrolled_height(sc.min_height);
+                    }
                 }
                 area.show(ui, |ui| {
+                    if !sc.horizontal && avail_w.is_finite() && avail_w > 0.0 {
+                        ui.set_max_width(avail_w);
+                    }
                     if let Some(content) = sc.content.as_deref_mut() {
                         self.render_node(ui, ctx, content, events, dirty_index);
                     }
@@ -849,15 +918,20 @@ impl PluginUiReconciler {
                     if im.height > 0.0 { im.height } else { 64.0 },
                 );
                 let tex = if !im.data.is_empty() {
-                    if let Some(existing) = self.inline_textures.get(&id) {
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    im.data.hash(&mut hasher);
+                    let data_hash = hasher.finish();
+                    let cache_key = (id.clone(), data_hash);
+                    if let Some(existing) = self.inline_textures.get(&cache_key) {
                         Some(existing.clone())
                     } else if let Ok(decoded) = decode_image_bytes(&im.data) {
+                        self.inline_textures.retain(|(nid, _), _| nid != &id);
                         let handle = ui.ctx().load_texture(
-                            format!("plugin_ui_inline:{id}"),
+                            format!("plugin_ui_inline:{id}:{data_hash:x}"),
                             decoded.first_frame().clone(),
                             TextureOptions::LINEAR,
                         );
-                        self.inline_textures.insert(id.clone(), handle.clone());
+                        self.inline_textures.insert(cache_key, handle.clone());
                         Some(handle)
                     } else {
                         None
@@ -866,8 +940,11 @@ impl PluginUiReconciler {
                     let allowed =
                         !self.cb.enforce_hosts || is_url_allowed(&im.url, &self.cb.allowed_hosts);
                     if allowed {
-                        self.image_cache
-                            .get_or_fetch_texture(ui.ctx(), &ctx.rt, &im.url)
+                        let cache = self
+                            .custom_image_cache
+                            .as_ref()
+                            .unwrap_or(&ctx.media.plugins);
+                        cache.get_or_fetch_texture(ui.ctx(), &ctx.rt, &im.url)
                     } else {
                         None
                     }
@@ -887,16 +964,19 @@ impl PluginUiReconciler {
                         .corner_radius(CornerRadius::same(6))
                         .show(ui, |ui| {
                             let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-                            let text = if !im.icon_name.is_empty() {
-                                im.icon_name.as_str()
+                            let (text, font) = if let Some(glyph) = plugin_icon_glyph(&im.icon_name)
+                            {
+                                (glyph, egui::FontId::proportional(15.0))
+                            } else if !im.icon_name.is_empty() {
+                                (im.icon_name.as_str(), egui::FontId::monospace(10.0))
                             } else {
-                                "img"
+                                ("▣", egui::FontId::proportional(14.0))
                             };
                             ui.painter().text(
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,
                                 text,
-                                egui::FontId::monospace(10.0),
+                                font,
                                 COLOR_DISABLED_SLATE,
                             );
                         });
@@ -907,7 +987,19 @@ impl PluginUiReconciler {
                     ui.spinner();
                 } else {
                     let val = p.value.clamp(0.0, 1.0) as f32;
-                    ui.add(egui::ProgressBar::new(val).show_percentage());
+                    let w = ui.available_width().max(80.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::ProgressBar::new(val)
+                                    .desired_width(w)
+                                    .desired_height(10.0)
+                                    .fill(COLOR_SKY_BLUE),
+                            );
+                        },
+                    );
                 }
             }
             pb::ui_node::Kind::Meter(m) => {
@@ -962,20 +1054,34 @@ impl PluginUiReconciler {
             pb::ui_node::Kind::Button(b) => {
                 let imp = pb::ButtonImportance::try_from(b.importance)
                     .unwrap_or(pb::ButtonImportance::Medium);
+                let icon_only = b.label.trim().is_empty();
+                let disp = format_button_label(&b.icon_name, &b.label);
                 let resp = ui
                     .add_enabled_ui(!b.disabled, |ui| match imp {
-                        pb::ButtonImportance::High => primary_button(ui, &b.label),
-                        pb::ButtonImportance::Danger => danger_button(ui, &b.label, false),
+                        pb::ButtonImportance::High => primary_button(ui, &disp),
+                        pb::ButtonImportance::Danger => danger_button(ui, &disp, false),
                         pb::ButtonImportance::Warning => ui.add(
                             egui::Button::new(
-                                RichText::new(&b.label)
+                                RichText::new(&disp)
                                     .strong()
                                     .color(Color32::from_rgb(0x0F, 0x17, 0x2A)),
                             )
                             .fill(COLOR_WARNING_AMBER),
                         ),
-                        pb::ButtonImportance::Low => ui.small_button(&b.label),
-                        _ => ui.button(&b.label),
+                        pb::ButtonImportance::Low => {
+                            let mut btn = egui::Button::new(&disp).small();
+                            if icon_only {
+                                btn = btn.min_size(Vec2::new(26.0, 22.0));
+                            }
+                            ui.add(btn)
+                        }
+                        _ => {
+                            let mut btn = egui::Button::new(&disp);
+                            if icon_only {
+                                btn = btn.min_size(Vec2::new(28.0, 24.0));
+                            }
+                            ui.add(btn)
+                        }
                     })
                     .inner;
                 let resp = if !b.tooltip.is_empty() {
@@ -1005,7 +1111,7 @@ impl PluginUiReconciler {
                         ui.add(
                             te.password(inp.password)
                                 .hint_text(&inp.placeholder)
-                                .desired_width(ui.available_width().max(120.0)),
+                                .desired_width(ui.available_width().max(80.0)),
                         )
                     })
                     .inner;
@@ -1086,8 +1192,10 @@ impl PluginUiReconciler {
                     selected.clone()
                 };
                 ui.add_enabled_ui(!s.disabled, |ui| {
+                    let combo_w = ui.available_width().clamp(120.0, 600.0);
                     egui::ComboBox::from_id_salt(("plugin_ui_select", &self.view_id, &id))
                         .selected_text(display)
+                        .width(combo_w)
                         .show_ui(ui, |ui| {
                             for opt in &s.options {
                                 if ui
@@ -1112,11 +1220,21 @@ impl PluginUiReconciler {
                 let min_v = s.min;
                 let max_v = if s.max > s.min { s.max } else { s.min + 100.0 };
                 let mut val = s.value.clamp(min_v, max_v);
-                let mut slider = egui::Slider::new(&mut val, min_v..=max_v);
+                let mut slider = egui::Slider::new(&mut val, min_v..=max_v).show_value(false);
                 if s.step > 0.0 {
                     slider = slider.step_by(s.step);
                 }
-                let resp = ui.add_enabled_ui(!s.disabled, |ui| ui.add(slider)).inner;
+                let slider_w = if ui.layout().main_dir().is_horizontal() {
+                    96.0
+                } else {
+                    180.0
+                };
+                let resp = ui
+                    .add_enabled_ui(!s.disabled, |ui| {
+                        ui.spacing_mut().slider_width = slider_w;
+                        ui.add(slider)
+                    })
+                    .inner;
                 let view_id = self.view_id.clone();
                 let st = self.local_state.entry(id.clone()).or_default();
                 if resp.drag_started() {
@@ -1147,21 +1265,252 @@ impl PluginUiReconciler {
                 }
             }
             pb::ui_node::Kind::VirtualList(vl) => {
-                let mut area =
-                    egui::ScrollArea::vertical().id_salt(("plugin_ui_vlist", &self.view_id, &id));
-                if vl.min_height > 0.0 {
-                    area = area.min_scrolled_height(vl.min_height);
+                let mut area = egui::ScrollArea::vertical()
+                    .id_salt(("plugin_ui_vlist", &self.view_id, &id))
+                    .auto_shrink([false, false]);
+                let avail_w = ui.available_width();
+                if avail_w.is_finite() && avail_w > 0.0 {
+                    area = area.max_width(avail_w);
                 }
+                let max_h = if vl.min_height > 0.0 {
+                    vl.min_height.max(120.0)
+                } else {
+                    ui.available_height().max(180.0)
+                };
+                area = area.max_height(max_h);
                 let row_count = vl.rows.len();
-                area.show_rows(ui, 28.0, row_count, |ui, range| {
-                    for idx in range {
-                        if let Some(row) = vl.rows.get_mut(idx) {
+                if row_count <= 200 {
+                    area.show(ui, |ui| {
+                        if avail_w.is_finite() && avail_w > 0.0 {
+                            ui.set_max_width(avail_w);
+                        }
+                        for row in &mut vl.rows {
                             if let Some(content) = row.content.as_mut() {
-                                self.render_node(ui, ctx, content, events, dirty_index);
+                                row_card(ui, |ui| {
+                                    self.render_node(ui, ctx, content, events, dirty_index);
+                                });
+                                ui.add_space(4.0);
                             }
                         }
-                    }
+                    });
+                } else {
+                    area.show_rows(ui, 56.0, row_count, |ui, range| {
+                        if avail_w.is_finite() && avail_w > 0.0 {
+                            ui.set_max_width(avail_w);
+                        }
+                        for idx in range {
+                            if let Some(row) = vl.rows.get_mut(idx) {
+                                if let Some(content) = row.content.as_mut() {
+                                    row_card(ui, |ui| {
+                                        self.render_node(ui, ctx, content, events, dirty_index);
+                                    });
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    fn render_border(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &mut UiContext,
+        id: &str,
+        b: &mut pb::BorderNode,
+        events: &mut Vec<pb::UiEvent>,
+        dirty_index: &mut bool,
+    ) {
+        let has_finite_avail_h = ui.available_height().is_finite() && ui.available_height() > 120.0;
+        if b.bottom.is_some() && has_finite_avail_h {
+            if let Some(top) = b.top.as_deref_mut() {
+                egui::Panel::top(("plugin_ui_border_top", &self.view_id, id))
+                    .frame(Frame::NONE)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        self.render_node(ui, ctx, top, events, dirty_index);
+                    });
+            }
+            if let Some(bottom) = b.bottom.as_deref_mut() {
+                egui::Panel::bottom(("plugin_ui_border_bottom", &self.view_id, id))
+                    .frame(Frame::NONE)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        self.render_node(ui, ctx, bottom, events, dirty_index);
+                    });
+            }
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ui, |ui| {
+                    self.render_border_middle(
+                        ui,
+                        ctx,
+                        id,
+                        b.left.as_deref_mut(),
+                        b.center.as_deref_mut(),
+                        b.right.as_deref_mut(),
+                        events,
+                        dirty_index,
+                    );
                 });
+        } else {
+            ui.vertical(|ui| {
+                if let Some(top) = b.top.as_deref_mut() {
+                    self.render_node(ui, ctx, top, events, dirty_index);
+                }
+                self.render_border_middle(
+                    ui,
+                    ctx,
+                    id,
+                    b.left.as_deref_mut(),
+                    b.center.as_deref_mut(),
+                    b.right.as_deref_mut(),
+                    events,
+                    dirty_index,
+                );
+                if let Some(bottom) = b.bottom.as_deref_mut() {
+                    self.render_node(ui, ctx, bottom, events, dirty_index);
+                }
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_border_middle(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &mut UiContext,
+        id: &str,
+        left: Option<&mut pb::UiNode>,
+        center: Option<&mut pb::UiNode>,
+        right: Option<&mut pb::UiNode>,
+        events: &mut Vec<pb::UiEvent>,
+        dirty_index: &mut bool,
+    ) {
+        if left.is_none() && right.is_none() {
+            if let Some(center) = center {
+                self.render_node(ui, ctx, center, events, dirty_index);
+            }
+            return;
+        }
+        let est_right_w = self
+            .local_state
+            .get(id)
+            .and_then(|s| s.measured_right_w)
+            .unwrap_or(0.0);
+        let mut actual_right_w: Option<f32> = None;
+        let row_avail_w = ui.available_width().max(40.0);
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_avail_w, 0.0),
+            Layout::left_to_right(Align::Min),
+            |ui| {
+                let mut row_h = 26.0_f32;
+                if let Some(left) = left {
+                    let l_resp = ui.vertical(|ui| {
+                        self.render_node(ui, ctx, left, events, dirty_index);
+                    });
+                    row_h = row_h.max(l_resp.response.rect.height());
+                }
+                let rem_w = ui.available_width().max(0.0);
+                let spacing = ui.spacing().item_spacing.x;
+                match (center, right) {
+                    (Some(center), Some(right)) => {
+                        let center_w = if est_right_w > 0.0 {
+                            (rem_w - est_right_w - spacing).max(0.0)
+                        } else {
+                            (rem_w * 0.35)
+                                .clamp(40.0, 240.0)
+                                .min((rem_w - spacing).max(0.0))
+                        };
+                        if center_w >= 1.0 {
+                            let c_resp = ui.allocate_ui_with_layout(
+                                Vec2::new(center_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_min_width(center_w);
+                                    ui.set_max_width(center_w);
+                                    // Clip horizontally to [left..right] only; never clamp height to 0.
+                                    let cur_clip = ui.clip_rect();
+                                    let max_r = ui.max_rect();
+                                    ui.set_clip_rect(egui::Rect::from_min_max(
+                                        egui::pos2(
+                                            max_r.left().max(cur_clip.left()),
+                                            cur_clip.top(),
+                                        ),
+                                        egui::pos2(
+                                            max_r.right().min(cur_clip.right()),
+                                            cur_clip.bottom(),
+                                        ),
+                                    ));
+                                    self.render_node(ui, ctx, center, events, dirty_index);
+                                },
+                            );
+                            row_h = row_h.max(c_resp.response.rect.height());
+                        }
+                        let resp = ui.allocate_ui_with_layout(
+                            Vec2::new(0.0, row_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                self.render_node(ui, ctx, right, events, dirty_index);
+                            },
+                        );
+                        actual_right_w = Some(resp.response.rect.width());
+                    }
+                    (None, Some(right)) => {
+                        let gap = if est_right_w > 0.0 {
+                            (rem_w - est_right_w - spacing).max(0.0)
+                        } else {
+                            8.0
+                        };
+                        ui.add_space(gap);
+                        let resp = ui.allocate_ui_with_layout(
+                            Vec2::new(0.0, row_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                self.render_node(ui, ctx, right, events, dirty_index);
+                            },
+                        );
+                        actual_right_w = Some(resp.response.rect.width());
+                    }
+                    (Some(center), None) => {
+                        if rem_w >= 1.0 {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(rem_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_min_width(rem_w);
+                                    ui.set_max_width(rem_w);
+                                    let cur_clip = ui.clip_rect();
+                                    let max_r = ui.max_rect();
+                                    ui.set_clip_rect(egui::Rect::from_min_max(
+                                        egui::pos2(
+                                            max_r.left().max(cur_clip.left()),
+                                            cur_clip.top(),
+                                        ),
+                                        egui::pos2(
+                                            max_r.right().min(cur_clip.right()),
+                                            cur_clip.bottom(),
+                                        ),
+                                    ));
+                                    self.render_node(ui, ctx, center, events, dirty_index);
+                                },
+                            );
+                        }
+                    }
+                    (None, None) => {}
+                }
+            },
+        );
+
+        if let Some(w) = actual_right_w {
+            if (w - est_right_w).abs() > 1.0 {
+                self.local_state
+                    .entry(id.to_string())
+                    .or_default()
+                    .measured_right_w = Some(w);
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -1199,6 +1548,51 @@ impl PluginUiReconciler {
         if let Some(sink) = &self.cb.on_ui_event {
             sink(ev);
         }
+    }
+}
+
+/// Maps plugin SDK icon names to clean BMP symbols universally supported across OS fonts.
+pub(crate) fn plugin_icon_glyph(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "play" => Some("▶"),
+        "pause" => Some("‖"),
+        "stop" => Some("■"),
+        "skip" | "next" => Some("»"),
+        "prev" | "previous" => Some("«"),
+        "volume" | "music" | "audio" => Some("♪"),
+        "mute" => Some("✕"),
+        "up" => Some("▲"),
+        "down" => Some("▼"),
+        "add" | "plus" => Some("+"),
+        "delete" | "trash" | "remove" | "cancel" | "close" | "clear" => Some("✕"),
+        "save" | "star" | "favorite" => Some("★"),
+        "check" | "ok" | "approve" => Some("✓"),
+        "refresh" | "reload" => Some("↻"),
+        "history" => Some("↺"),
+        "record" | "live" => Some("●"),
+        "settings" | "gear" => Some("⚙"),
+        "overlay" | "layout" => Some("▣"),
+        "account" | "user" => Some("@"),
+        _ => None,
+    }
+}
+
+fn format_button_label(icon_name: &str, label: &str) -> String {
+    let trimmed = label.trim();
+    if let Some(glyph) = plugin_icon_glyph(icon_name) {
+        if trimmed.is_empty() {
+            glyph.to_string()
+        } else if trimmed.starts_with(glyph) {
+            trimmed.to_string()
+        } else {
+            format!("{glyph} {trimmed}")
+        }
+    } else if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else if !icon_name.trim().is_empty() {
+        icon_name.trim().to_string()
+    } else {
+        "•".to_string()
     }
 }
 

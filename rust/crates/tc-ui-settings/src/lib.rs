@@ -16,7 +16,7 @@ use tc_app::Session;
 use tc_pluginhost::RunState;
 use tc_proto::plugin::v1 as pb;
 use tc_ui_kit::{
-    status_dot_color, UiContext, UiEvent, COLOR_CARD_HEADER_SEP, COLOR_DISABLED_SLATE,
+    platform_svg_icon, SvgIcon, UiContext, UiEvent, COLOR_CARD_HEADER_SEP, COLOR_DISABLED_SLATE,
     COLOR_SLATE_MUTED,
 };
 use tc_ui_overlays::OverlaysTabView;
@@ -530,48 +530,68 @@ impl SettingsView {
         let untrusted = self.has_untrusted_plugins();
         match group {
             SidebarGroup::Core => vec![
-                SidebarItem::new(SettingsSection::General, "General"),
+                SidebarItem::new(SettingsSection::General, "General")
+                    .with_icon(SvgIcon::TabGeneral),
                 SidebarItem::new(SettingsSection::TextToSpeech, "Text-to-Speech")
+                    .with_icon(SvgIcon::TabTts)
                     .with_disabled_hint(!self.tts_enabled),
-                SidebarItem::new(SettingsSection::AudioDevices, "Audio & Devices"),
+                SidebarItem::new(SettingsSection::AudioDevices, "Audio & Devices")
+                    .with_icon(SvgIcon::TabAudioDevices),
                 SidebarItem::new(SettingsSection::Translation, "Translation")
+                    .with_icon(SvgIcon::TabTranslation)
                     .with_disabled_hint(!self.translation_enabled),
             ],
             SidebarGroup::Voice => vec![
                 SidebarItem::new(SettingsSection::SpeechRecognition, "Speech Recognition")
+                    .with_icon(SvgIcon::TabSpeechRec)
                     .with_disabled_hint(!self.voice_detection_enabled),
                 SidebarItem::new(SettingsSection::Subtitles, "Subtitles")
+                    .with_icon(SvgIcon::TabVoiceSubtitles)
                     .with_disabled_hint(!self.subtitles_enabled),
             ],
             SidebarGroup::Broadcast => vec![
-                SidebarItem::new(SettingsSection::ObsOverlays, "OBS & Overlays"),
-                SidebarItem::new(SettingsSection::RulesSafety, "Rules & Safety"),
-                SidebarItem::new(SettingsSection::RemoteProcessing, "Remote Processing"),
+                SidebarItem::new(SettingsSection::ObsOverlays, "OBS & Overlays")
+                    .with_icon(SvgIcon::TabOverlays),
+                SidebarItem::new(SettingsSection::RulesSafety, "Rules & Safety")
+                    .with_icon(SvgIcon::TabRulesSafety),
+                SidebarItem::new(SettingsSection::RemoteProcessing, "Remote Processing")
+                    .with_icon(SvgIcon::OriginRemote),
                 SidebarItem::new(SettingsSection::LogsBackups, "Logs & Backups")
+                    .with_icon(SvgIcon::TabLogStorage)
                     .with_disabled_hint(!self.logging_enabled),
             ],
             SidebarGroup::Extensions => {
                 let mut items = vec![SidebarItem::new(SettingsSection::Plugins, "Plugins")
+                    .with_icon(SvgIcon::TabPlugins)
                     .with_warning_badge(untrusted)];
                 for tab in &self.plugin_subtabs {
-                    items.push(SidebarItem::new(
-                        SettingsSection::PluginView(tab.key.clone()),
-                        tab.title.clone(),
-                    ));
+                    items.push(
+                        SidebarItem::new(
+                            SettingsSection::PluginView(tab.key.clone()),
+                            tab.title.clone(),
+                        )
+                        .with_icon(SvgIcon::TabPlugins),
+                    );
                 }
                 items
             }
             SidebarGroup::Platforms => vec![
                 SidebarItem::new(SettingsSection::Twitch, "Twitch")
-                    .with_status_dot(status_dot_color(self.platform_status("twitch"))),
+                    .with_icon(platform_svg_icon("twitch"))
+                    .with_status_key(self.platform_status("twitch")),
                 SidebarItem::new(SettingsSection::YouTube, "YouTube")
-                    .with_status_dot(status_dot_color(self.platform_status("youtube"))),
+                    .with_icon(platform_svg_icon("youtube"))
+                    .with_status_key(self.platform_status("youtube")),
                 SidebarItem::new(SettingsSection::Kick, "Kick")
-                    .with_status_dot(status_dot_color(self.platform_status("kick"))),
+                    .with_icon(platform_svg_icon("kick"))
+                    .with_status_key(self.platform_status("kick")),
                 SidebarItem::new(SettingsSection::TikTok, "TikTok")
-                    .with_status_dot(status_dot_color(self.platform_status("tiktok"))),
+                    .with_icon(platform_svg_icon("tiktok"))
+                    .with_status_key(self.platform_status("tiktok")),
             ],
-            SidebarGroup::Info => vec![SidebarItem::new(SettingsSection::About, "About")],
+            SidebarGroup::Info => {
+                vec![SidebarItem::new(SettingsSection::About, "About").with_icon(SvgIcon::TabAbout)]
+            }
         }
     }
 

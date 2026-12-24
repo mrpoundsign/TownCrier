@@ -7,9 +7,9 @@ use egui::{
     Sense, Stroke, Ui, Vec2,
 };
 use tc_ui_kit::{
-    badge_pill_small, BadgeTone, COLOR_CARD_HEADER_SEP, COLOR_CHROME_WHITE, COLOR_DISABLED_SLATE,
-    COLOR_RAIL_ACTIVE_BG, COLOR_SKY_BLUE, COLOR_SKY_SOFT, COLOR_SLATE_MUTED, COLOR_SLATE_SURFACE,
-    COLOR_WARNING_AMBER,
+    badge_pill_small, paint_svg_icon, status_dot_svg_icon, BadgeTone, SvgIcon,
+    COLOR_CARD_HEADER_SEP, COLOR_CHROME_WHITE, COLOR_DISABLED_SLATE, COLOR_RAIL_ACTIVE_BG,
+    COLOR_SKY_BLUE, COLOR_SKY_SOFT, COLOR_SLATE_MUTED, COLOR_SLATE_SURFACE, COLOR_WARNING_AMBER,
 };
 
 use crate::SettingsSection;
@@ -63,7 +63,9 @@ impl SidebarGroup {
 pub struct SidebarItem {
     pub section: SettingsSection,
     pub label: String,
+    pub icon: Option<SvgIcon>,
     pub status_dot: Option<Color32>,
+    pub status_key: Option<String>,
     pub disabled_hint: bool,
     pub show_warning_badge: bool,
 }
@@ -73,14 +75,28 @@ impl SidebarItem {
         Self {
             section,
             label: label.into(),
+            icon: None,
             status_dot: None,
+            status_key: None,
             disabled_hint: false,
             show_warning_badge: false,
         }
     }
 
+    pub fn with_icon(mut self, icon: SvgIcon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
     pub fn with_status_dot(mut self, color: Color32) -> Self {
         self.status_dot = Some(color);
+        self
+    }
+
+    pub fn with_status_key(mut self, status: impl Into<String>) -> Self {
+        let s = status.into();
+        self.status_dot = Some(tc_ui_kit::status_dot_color(&s));
+        self.status_key = Some(s);
         self
     }
 
@@ -238,7 +254,20 @@ pub fn render_sidebar_row(ui: &mut Ui, item: &SidebarItem, selected: bool) -> Re
     }
 
     let mut right_reserve = 10.0;
-    if let Some(dot_color) = item.status_dot {
+    if let Some(status_key) = item.status_key.as_deref() {
+        let dot_rect = Rect::from_center_size(
+            egui::pos2(rect.right() - 13.0, rect.center().y),
+            Vec2::splat(10.0),
+        );
+        paint_svg_icon(
+            ui.painter(),
+            ui.ctx(),
+            status_dot_svg_icon(status_key),
+            dot_rect,
+            Color32::WHITE,
+        );
+        right_reserve = 26.0;
+    } else if let Some(dot_color) = item.status_dot {
         let dot_center = egui::pos2(rect.right() - 13.0, rect.center().y);
         ui.painter().circle_filled(dot_center, 4.0, dot_color);
         right_reserve = 26.0;
@@ -269,7 +298,22 @@ pub fn render_sidebar_row(ui: &mut Ui, item: &SidebarItem, selected: bool) -> Re
         );
     }
 
-    let text_x = rect.left() + 14.0;
+    let mut text_x = rect.left() + 14.0;
+    if let Some(icon) = item.icon {
+        let icon_rect =
+            Rect::from_center_size(egui::pos2(text_x + 7.0, rect.center().y), Vec2::splat(16.0));
+        let tint = if icon.is_monochrome() {
+            if selected {
+                COLOR_CHROME_WHITE
+            } else {
+                text_color
+            }
+        } else {
+            Color32::WHITE
+        };
+        paint_svg_icon(ui.painter(), ui.ctx(), icon, icon_rect, tint);
+        text_x += 22.0;
+    }
     let max_text_w = (rect.width() - (text_x - rect.left()) - right_reserve).max(20.0);
     let font = if selected {
         FontId::proportional(13.0)

@@ -17,6 +17,7 @@ tc-eventlog = { workspace = true }
 tc-queue = { workspace = true }
 tc-tts = { workspace = true }
 tc-ui-kit = { workspace = true }
+tc-ws = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 

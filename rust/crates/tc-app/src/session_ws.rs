@@ -1061,6 +1061,10 @@ impl Session {
         } else {
             1.0
         };
+        let mut pitch = tc_config::clamp_pitch_semitones(req.pitch);
+        if !req.has_pitch && pitch == 0.0 {
+            pitch = tc_config::clamp_pitch_semitones(cfg.global_chat_rules.default_pitch);
+        }
         let user = if req.username.trim().is_empty() {
             "RemoteControl".to_string()
         } else {
@@ -1087,7 +1091,7 @@ impl Session {
                 text: text.to_string(),
                 voice_id,
                 speed,
-                pitch: 0.0,
+                pitch,
                 enqueued_at: None,
                 priority: req.priority,
                 output_id: req.output_id.trim().to_string(),

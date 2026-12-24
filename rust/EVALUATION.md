@@ -1,6 +1,8 @@
 # TownCrier Rust Rewrite — Non-UI Core Parity & Evaluation Report
 
 > **Archive Status**: Archived at tag `archive/rust-core-poc-2026-12` (pinned to Go base commit `4b0ace5`). TownCrier remains on Go after the Phase 6 Fyne v2 UI architecture overhaul (`fyne_ui_architecture_overhaul`) and `wazero` compilation caching addressed the primary user-visible performance bottlenecks without splitting the `Hearsay` ecosystem or rewriting the 68k-LOC desktop GUI.
+>
+> **Later Update (`rewrite_towncrier_rust`)**: Branch `rewrite_towncrier_rust` extended this 32-crate core PoC into a full **45-crate desktop UI + OS-wired build** (`eframe`/`egui 0.38`, `cpal`/WASAPI, `tray-icon`, Win32 `RegisterHotKey`, Windows Credential Manager, end-to-end TTS pitch DSP, visual/SVG/media parity, and live Windows QA fixes — **1,004 passing tests**). See [`UI_EVALUATION.md`](./UI_EVALUATION.md) for current status, remaining gaps, and build/resume instructions.
 
 ## Restoring This PoC
 

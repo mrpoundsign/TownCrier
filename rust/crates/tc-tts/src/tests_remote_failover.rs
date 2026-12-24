@@ -495,3 +495,117 @@ async fn remote_engine_push_custom_blends_preserves_ensure_stt() {
     srv_handle.abort();
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn remote_engine_synthesize_stream_decodes_multi_sample_f32_frames() {
+    use crate::AsyncEngine;
+
+    // 128 f32 samples (512 bytes) ensures byte_len != num_samples and catches missing `* 4`.
+    let expected: Vec<f32> = (0..128).map(|i| (i as f32 - 64.0) / 100.0).collect();
+    let back = Arc::new(StubTtsBackend::new(true, expected.clone()));
+    let (srv, url, srv_handle) = spawn_test_server(back).await;
+
+    let cli = Client::new(&url, "").await.unwrap();
+    let rem_eng = RemoteEngine::new(cli.clone(), &[MODEL_KOKORO]).unwrap();
+
+    let mut received = Vec::new();
+    let mut got_sr = 0u32;
+    rem_eng
+        .synthesize_stream("hello stream", "af_bella", 1.0, &mut |samples, sr| {
+            got_sr = sr;
+            received.extend_from_slice(samples);
+            true
+        })
+        .await
+        .expect("synthesize_stream must decode full f32LE PCM frames");
+
+    assert_eq!(got_sr, 24000);
+    assert_eq!(received.len(), expected.len());
+    for (a, b) in received.iter().zip(expected.iter()) {
+        assert!((a - b).abs() < 1e-6, "sample mismatch: got {a}, want {b}");
+    }
+
+    rem_eng.close().unwrap();
+    cli.close().await;
+    srv_handle.abort();
+    srv.stop().await;
+}
+
+#[test]
+fn sync_async_engine_streaming_decodes_multi_frame_f32_pcm() {
+    use crate::{StreamingEngine, SyncAsyncEngine};
+    use axum::body::Body;
+    use axum::http::header::CONTENT_TYPE;
+    use axum::routing::post;
+    use axum::Router;
+    use tc_remote::encode_pcm_frame;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let frame1: Vec<f32> = (0..64).map(|i| i as f32 * 0.01).collect();
+    let frame2: Vec<f32> = (64..140).map(|i| i as f32 * 0.01).collect();
+    let mut raw_stream = encode_pcm_frame(24000, &frame1).unwrap();
+    raw_stream.extend_from_slice(&encode_pcm_frame(24000, &frame2).unwrap());
+    let expected_all: Vec<f32> = frame1.into_iter().chain(frame2).collect();
+
+    let (url, srv_handle) = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bytes_payload = raw_stream.clone();
+        let app = Router::new()
+            .route(
+                "/v1/health",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "state": "ready",
+                        "capabilities": {"tts": true},
+                        "loaded_families": ["kokoro"],
+                        "voices": ["af_bella"]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/tts/synthesize",
+                post(move || {
+                    let payload = bytes_payload.clone();
+                    async move {
+                        let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+                            payload.chunks(17).map(|c| Ok(c.to_vec())).collect();
+                        (
+                            [(CONTENT_TYPE, "application/octet-stream")],
+                            Body::from_stream(futures_util::stream::iter(chunks)),
+                        )
+                    }
+                }),
+            );
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), h)
+    });
+
+    let cli = rt.block_on(Client::new(&url, "")).unwrap();
+    let rem_eng = Arc::new(RemoteEngine::new(cli.clone(), &[MODEL_KOKORO]).unwrap());
+    let adapter = SyncAsyncEngine::new(rem_eng, rt.handle().clone());
+
+    let mut received = Vec::new();
+    adapter
+        .synthesize_stream("split frame test", "af_bella", 1.0, &mut |samples, sr| {
+            assert_eq!(sr, 24000);
+            received.extend_from_slice(samples);
+            true
+        })
+        .expect("SyncAsyncEngine streaming must reassemble split f32LE PCM frames");
+
+    assert_eq!(received.len(), expected_all.len());
+    for (a, b) in received.iter().zip(expected_all.iter()) {
+        assert!((a - b).abs() < 1e-6);
+    }
+
+    rt.block_on(cli.close());
+    srv_handle.abort();
+}

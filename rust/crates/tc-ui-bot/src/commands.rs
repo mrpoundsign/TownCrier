@@ -232,11 +232,15 @@ impl CommandsTabState {
 
                 let visible = self.filtered_sorted_commands(&full_cfg.bot.commands);
                 let avail_w = ui.available_width();
+                let panel_h = (ui.available_height() - 12.0).max(280.0);
                 let side_w = (avail_w * 0.30).clamp(210.0, 320.0);
 
                 ui.horizontal_top(|ui| {
                     // Sidebar list
-                    ui.allocate_ui(egui::vec2(side_w, 460.0), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(side_w, panel_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
                         ScrollArea::vertical()
                             .id_salt("cmd_list_scroll")
                             .auto_shrink([false, false])
@@ -288,11 +292,24 @@ impl CommandsTabState {
                             });
                     });
 
-                    ui.separator();
+                    ui.add_space(2.0);
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, panel_h), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(sep_rect, 0.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+                    ui.add_space(4.0);
 
                     // Detail pane
                     let actions_snapshot = full_cfg.bot.actions.clone();
-                    ui.vertical(|ui| {
+                    let right_w = ui.available_width().max(320.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, panel_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("cmd_detail_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
                         let sel_idx = self
                             .selected_cmd_id
                             .as_deref()
@@ -472,6 +489,7 @@ impl CommandsTabState {
                             self.selected_cmd_id = None;
                             changed = true;
                         }
+                            });
                     });
                 });
             },
@@ -605,10 +623,14 @@ impl CommandsTabState {
                 ui.add_space(6.0);
 
                 let visible = self.filtered_sorted_voice(&full_cfg.bot.voice_commands);
+                let panel_h = (ui.available_height() - 12.0).max(280.0);
                 let side_w = (ui.available_width() * 0.30).clamp(210.0, 320.0);
 
                 ui.horizontal_top(|ui| {
-                    ui.allocate_ui(egui::vec2(side_w, 420.0), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(side_w, panel_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
                         ScrollArea::vertical()
                             .id_salt("voice_list_scroll")
                             .auto_shrink([false, false])
@@ -658,10 +680,23 @@ impl CommandsTabState {
                             });
                     });
 
-                    ui.separator();
+                    ui.add_space(2.0);
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, panel_h), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(sep_rect, 0.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+                    ui.add_space(4.0);
 
                     let actions_snapshot = full_cfg.bot.actions.clone();
-                    ui.vertical(|ui| {
+                    let right_w = ui.available_width().max(320.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, panel_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("voice_detail_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
                         let sel_idx = self.selected_voice_id.as_deref().and_then(|id| {
                             full_cfg.bot.voice_commands.iter().position(|v| v.id == id)
                         });
@@ -755,6 +790,7 @@ impl CommandsTabState {
                             self.selected_voice_id = None;
                             changed = true;
                         }
+                            });
                     });
                 });
             },
@@ -804,7 +840,7 @@ impl CommandsTabState {
 
                 ScrollArea::vertical()
                     .id_salt("vox_feed_scroll")
-                    .max_height(420.0)
+                    .max_height((ui.available_height() - 12.0).max(280.0))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for ev in &self.transcript_history {

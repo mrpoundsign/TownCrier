@@ -736,6 +736,15 @@ impl Session {
                         }
                     } else {
                         s.inner.router.reset_speaker();
+                        if outcome == "error_tts" {
+                            tracing::warn!(
+                                id = %item.id,
+                                voice = %item.voice_id,
+                                output = %item.output_id,
+                                detail = %detail,
+                                "TTS queue synthesis/playback error"
+                            );
+                        }
                     }
                     if item.id.is_empty() {
                         return;
@@ -1158,6 +1167,7 @@ impl Session {
         let w_live = w.clone();
         let w_speak = w.clone();
         let w_speak_out = w.clone();
+        let w_speak_opt = w.clone();
         let w_play = w.clone();
         let w_play_opt = w.clone();
         let w_chat = w.clone();
@@ -1200,6 +1210,8 @@ impl Session {
                         text,
                         voice_id,
                         speed,
+                        pitch: 0.0,
+                        has_pitch: false,
                         priority,
                         username,
                         output_id: String::new(),
@@ -1215,6 +1227,8 @@ impl Session {
                         text,
                         voice_id,
                         speed,
+                        pitch: 0.0,
+                        has_pitch: false,
                         priority,
                         username,
                         output_id,
@@ -1222,6 +1236,21 @@ impl Session {
                     .map_err(tc_bot::BotError::Bridge)
                 },
             )),
+            speak_tts_with_options: Some(Arc::new(move |req: tc_bot::SpeakTtsRequest| {
+                let s = Session::from_weak(&w_speak_opt)
+                    .ok_or_else(|| tc_bot::BotError::Bridge("session closed".into()))?;
+                s.speak_custom(SpeakRequest {
+                    text: req.text,
+                    voice_id: req.voice_id,
+                    speed: req.speed,
+                    pitch: req.pitch,
+                    has_pitch: req.has_pitch,
+                    priority: req.priority,
+                    username: req.username,
+                    output_id: req.output_id,
+                })
+                .map_err(tc_bot::BotError::Bridge)
+            })),
             play_sound: Some(Arc::new(move |path| {
                 let s = Session::from_weak(&w_play)
                     .ok_or_else(|| tc_bot::BotError::Bridge("session closed".into()))?;
@@ -1482,6 +1511,8 @@ impl Session {
                     text: req.text,
                     voice_id: req.voice_id,
                     speed: req.speed,
+                    pitch: 0.0,
+                    has_pitch: false,
                     priority: req.priority,
                     username: req.username,
                     output_id: String::new(),

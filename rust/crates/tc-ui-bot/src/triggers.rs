@@ -219,10 +219,14 @@ impl TriggersTabState {
                 ui.add_space(6.0);
 
                 let visible = self.filtered_sorted_triggers(&full_cfg.bot.triggers);
+                let panel_h = (ui.available_height() - 12.0).max(280.0);
                 let side_w = (ui.available_width() * 0.30).clamp(210.0, 320.0);
 
                 ui.horizontal_top(|ui| {
-                    ui.allocate_ui(egui::vec2(side_w, 460.0), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(side_w, panel_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
                         ScrollArea::vertical()
                             .id_salt("trg_list_scroll")
                             .auto_shrink([false, false])
@@ -274,10 +278,23 @@ impl TriggersTabState {
                             });
                     });
 
-                    ui.separator();
+                    ui.add_space(2.0);
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, panel_h), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(sep_rect, 0.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+                    ui.add_space(4.0);
 
                     let actions_snapshot = full_cfg.bot.actions.clone();
-                    ui.vertical(|ui| {
+                    let right_w = ui.available_width().max(320.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, panel_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("trg_detail_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
                         let sel_idx = self
                             .selected_trg_id
                             .as_deref()
@@ -503,6 +520,7 @@ impl TriggersTabState {
                             self.selected_trg_id = None;
                             changed = true;
                         }
+                            });
                     });
                 });
             },
@@ -618,10 +636,14 @@ impl TriggersTabState {
                 ui.add_space(6.0);
 
                 let visible = self.filtered_sorted_timers(&full_cfg.bot.timers);
+                let panel_h = (ui.available_height() - 12.0).max(280.0);
                 let side_w = (ui.available_width() * 0.30).clamp(210.0, 320.0);
 
                 ui.horizontal_top(|ui| {
-                    ui.allocate_ui(egui::vec2(side_w, 420.0), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(side_w, panel_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
                         ScrollArea::vertical()
                             .id_salt("tmr_list_scroll")
                             .auto_shrink([false, false])
@@ -674,10 +696,23 @@ impl TriggersTabState {
                             });
                     });
 
-                    ui.separator();
+                    ui.add_space(2.0);
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, panel_h), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(sep_rect, 0.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+                    ui.add_space(4.0);
 
                     let actions_snapshot = full_cfg.bot.actions.clone();
-                    ui.vertical(|ui| {
+                    let right_w = ui.available_width().max(320.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, panel_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("tmr_detail_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
                         let sel_idx = self
                             .selected_tmr_id
                             .as_deref()
@@ -779,6 +814,7 @@ impl TriggersTabState {
                             self.selected_tmr_id = None;
                             changed = true;
                         }
+                            });
                     });
                 });
             },
@@ -830,7 +866,7 @@ impl TriggersTabState {
                 let q = self.link_search.trim().to_ascii_lowercase();
                 ScrollArea::vertical()
                     .id_salt("cross_links_scroll")
-                    .max_height(440.0)
+                    .max_height((ui.available_height() - 12.0).max(280.0))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for act in &full_cfg.bot.actions {

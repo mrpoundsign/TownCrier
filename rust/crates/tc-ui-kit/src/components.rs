@@ -376,7 +376,7 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
     resp
 }
 
-/// Renders a streaming platform badge with its brand glyph and status dot (or multi-stream count).
+/// Renders a streaming platform badge with its shared SVG logo and status dot (or multi-stream count).
 pub fn platform_connection_badge(
     ui: &mut Ui,
     platform: &str,
@@ -385,9 +385,8 @@ pub fn platform_connection_badge(
     tooltip: &str,
 ) -> Response {
     let p_col = platform_color(platform);
-    let dot_col = status_dot_color(status);
     let label = platform_display_name(platform);
-    let desired = Vec2::new(38.0, 24.0);
+    let desired = Vec2::new(40.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -410,33 +409,38 @@ pub fn platform_connection_badge(
             ),
             StrokeKind::Inside,
         );
-        let short = match label {
-            "Twitch" => "Tw",
-            "YouTube" => "YT",
-            "Kick" => "Kk",
-            "TikTok" => "TT",
-            _ => "?",
-        };
-        ui.painter().text(
+        let icon_rect = Rect::from_center_size(
             egui::pos2(rect.left() + 13.0, rect.center().y),
-            Align2::CENTER_CENTER,
-            short,
-            FontId::proportional(11.0),
-            p_col,
+            Vec2::splat(18.0),
         );
-        let dot_center = egui::pos2(rect.right() - 8.5, rect.center().y);
-        if stream_count > 1 {
+        crate::icons::paint_svg_icon(
+            ui.painter(),
+            ui.ctx(),
+            crate::icons::platform_svg_icon(platform),
+            icon_rect,
+            Color32::WHITE,
+        );
+
+        let dot_center = egui::pos2(rect.right() - 9.0, rect.center().y);
+        if stream_count > 1 && status_dot_color(status) == COLOR_SUCCESS_GREEN {
             ui.painter()
-                .circle_filled(dot_center, 6.5, COLOR_SUCCESS_GREEN);
+                .circle_filled(dot_center, 7.0, COLOR_SUCCESS_GREEN);
             ui.painter().text(
                 dot_center,
                 Align2::CENTER_CENTER,
                 stream_count.min(9).to_string(),
-                FontId::proportional(9.0),
+                FontId::proportional(9.5),
                 COLOR_OBSIDIAN_SLATE,
             );
         } else {
-            ui.painter().circle_filled(dot_center, 4.0, dot_col);
+            let dot_rect = Rect::from_center_size(dot_center, Vec2::splat(10.0));
+            crate::icons::paint_svg_icon(
+                ui.painter(),
+                ui.ctx(),
+                crate::icons::status_dot_svg_icon(status),
+                dot_rect,
+                Color32::WHITE,
+            );
         }
     }
 

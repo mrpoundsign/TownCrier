@@ -88,6 +88,8 @@ pub struct SpeakRequest {
     pub text: String,
     pub voice_id: String,
     pub speed: f32,
+    pub pitch: f32,
+    pub has_pitch: bool,
     pub priority: i32,
     pub username: String,
     pub output_id: String,
@@ -885,6 +887,8 @@ impl Server {
                     text: c.text.clone(),
                     voice_id: c.voice_id.clone(),
                     speed: c.speed,
+                    pitch: 0.0,
+                    has_pitch: false,
                     priority: c.priority,
                     username: c.username.clone(),
                     output_id: String::new(),
@@ -1274,18 +1278,41 @@ pub fn parse_json_client_envelope(data: &[u8]) -> Result<ClientEnvelope, String>
         }
     }
 
+    fn deserialize_f32_or_null<'de, D>(d: D) -> Result<f32, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(Option::<f32>::deserialize(d)?.unwrap_or(0.0))
+    }
+
+    fn deserialize_i32_or_null<'de, D>(d: D) -> Result<i32, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(Option::<i32>::deserialize(d)?.unwrap_or(0))
+    }
+
     #[derive(Default, Deserialize)]
     #[serde(default)]
     struct FlatCommand {
+        #[serde(deserialize_with = "crate::actions_api::deserialize_string_or_null")]
         request_id: String,
+        #[serde(deserialize_with = "crate::actions_api::deserialize_string_or_null")]
         action: String,
+        #[serde(deserialize_with = "crate::actions_api::deserialize_string_or_null")]
         command: String,
+        #[serde(deserialize_with = "crate::actions_api::deserialize_string_or_null")]
         mode: String,
         idle_timeout_seconds: Option<i32>,
+        #[serde(deserialize_with = "crate::actions_api::deserialize_string_or_null")]
         text: String,
+        #[serde(deserialize_with = "crate::actions_api::deserialize_string_or_null")]
         voice_id: String,
+        #[serde(deserialize_with = "deserialize_f32_or_null")]
         speed: f32,
+        #[serde(deserialize_with = "deserialize_i32_or_null")]
         priority: i32,
+        #[serde(deserialize_with = "crate::actions_api::deserialize_string_or_null")]
         username: String,
         volume: Option<f32>,
         delta: Option<f32>,

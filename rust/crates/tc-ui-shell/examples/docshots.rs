@@ -73,6 +73,38 @@ fn build_demo_app(rt: tokio::runtime::Handle) -> TownCrierApp {
     };
     let mut app = TownCrierApp::new_headless(session, rt, bus, opts);
 
+    // Pre-seed offline SVG avatars & inline emote into the shared MediaCaches (zero network I/O).
+    for (url, svg) in [
+        (
+            "https://demo.local/avatars/alice.svg",
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9146FF"/><stop offset="1" stop-color="#38BDF8"/></linearGradient></defs><rect width="48" height="48" fill="url(#g)"/><circle cx="24" cy="18" r="8" fill="#F8FAFC"/><path d="M10 42c2-9 26-9 28 0" fill="#F8FAFC"/></svg>"##.as_slice(),
+        ),
+        (
+            "https://demo.local/avatars/kenji.svg",
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48"><rect width="48" height="48" fill="#DC2626"/><circle cx="24" cy="18" r="8" fill="#FEF08A"/><path d="M10 42c2-9 26-9 28 0" fill="#FEF08A"/></svg>"##.as_slice(),
+        ),
+        (
+            "https://demo.local/avatars/pixel.svg",
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48"><rect width="48" height="48" fill="#10B981"/><polygon points="24,8 38,24 24,40 10,24" fill="#FDE047"/></svg>"##.as_slice(),
+        ),
+        (
+            "https://demo.local/avatars/nova.svg",
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48"><rect width="48" height="48" fill="#EC4899"/><polygon points="24,7 29,19 42,20 32,29 35,41 24,34 13,41 16,29 6,20 19,19" fill="#FFFFFF"/></svg>"##.as_slice(),
+        ),
+    ] {
+        if let Ok(img) = tc_ui_kit::decode_image_bytes(svg) {
+            app.ui_ctx.media.avatars.insert(url, img);
+        }
+    }
+    if let Ok(emote_img) = tc_ui_kit::decode_image_bytes(
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32"><circle cx="16" cy="16" r="14" fill="#FBBF24" stroke="#B45309" stroke-width="2"/><circle cx="11" cy="13" r="2.2" fill="#0F172A"/><circle cx="21" cy="13" r="2.2" fill="#0F172A"/><ellipse cx="16" cy="21" rx="4.5" ry="5" fill="#0F172A"/><ellipse cx="16" cy="22.5" rx="2.8" ry="2.2" fill="#EF4444"/></svg>"##,
+    ) {
+        app.ui_ctx
+            .media
+            .emotes
+            .insert("https://demo.local/emotes/pog.svg", emote_img);
+    }
+
     // Inject realistic WASAPI devices without touching OS audio hardware
     let mock_devs = Arc::new(MockDeviceEnumerator::new(
         vec![
@@ -298,6 +330,69 @@ fn main() -> Result<(), String> {
             Box::new(|app| {
                 app.select_tab(MainTab::Settings);
                 app.settings.select_section(SettingsSection::Twitch);
+            }),
+        ),
+        (
+            "11_plugins_curated.png",
+            Box::new(|app| {
+                app.select_tab(MainTab::Settings);
+                app.settings.select_section(SettingsSection::Plugins);
+                let svg_url = "https://demo.local/plugins/greeter.svg";
+                if let Ok(img) = tc_ui_kit::decode_image_bytes(
+                    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44" width="44" height="44"><rect x="3" y="3" width="38" height="38" rx="9" fill="#0C2D48" stroke="#38BDF8" stroke-width="2.5"/><path d="M13 24c2 5 16 5 18 0" fill="none" stroke="#7DD3FC" stroke-width="2.6" stroke-linecap="round"/><circle cx="16" cy="17" r="2.6" fill="#F8FAFC"/><circle cx="28" cy="17" r="2.6" fill="#F8FAFC"/></svg>"##,
+                ) {
+                    app.ui_ctx.media.plugins.insert(svg_url, img);
+                }
+                let rt = app.rt.clone();
+                let dlg = app.settings.plugins_tab_mut().curated_dialog_mut();
+                dlg.set_fetcher(Arc::new(move || {
+                    Ok(vec![
+                        tc_pluginhost::CuratedRelease {
+                            uuid: "com.mrpoundsign.greeter".into(),
+                            name: "Stream Greeter (SVG Icon)".into(),
+                            version: "1.4.0".into(),
+                            platform: tc_pluginhost::CURATED_PLATFORM_WASM.into(),
+                            url: "https://example.com/greeter.wasm".into(),
+                            sha256: "a".repeat(64),
+                            description:
+                                "Sandboxed WASM plugin with a custom .svg icon decoded by resvg."
+                                    .into(),
+                            author: "mrpoundsign".into(),
+                            icon_url: svg_url.into(),
+                            homepage: "https://github.com/mrpoundsign/TownCrier".into(),
+                        },
+                        tc_pluginhost::CuratedRelease {
+                            uuid: "com.mrpoundsign.wasm-fallback".into(),
+                            name: "Chat Trivia (WASM Fallback)".into(),
+                            version: "0.9.2".into(),
+                            platform: tc_pluginhost::CURATED_PLATFORM_WASM.into(),
+                            url: "https://example.com/trivia.wasm".into(),
+                            sha256: "b".repeat(64),
+                            description: "Shows the shared Obsidian Slate WASM SVG fallback icon."
+                                .into(),
+                            author: "mrpoundsign".into(),
+                            icon_url: String::new(),
+                            homepage: String::new(),
+                        },
+                        tc_pluginhost::CuratedRelease {
+                            uuid: "com.mrpoundsign.crowddj".into(),
+                            name: "CrowdDJ (Native Fallback)".into(),
+                            version: "2.1.0".into(),
+                            platform: tc_ui_plugins::curated::current_platform_key().into(),
+                            url: "https://example.com/crowddj.zip".into(),
+                            sha256: "c".repeat(64),
+                            description:
+                                "Shows the shared Obsidian Slate Native SVG fallback icon.".into(),
+                            author: "mrpoundsign".into(),
+                            icon_url: String::new(),
+                            homepage: "https://github.com/mrpoundsign/CrowdDJ".into(),
+                        },
+                    ])
+                }));
+                dlg.open(&rt, None);
+                while dlg.is_loading() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
             }),
         ),
     ];

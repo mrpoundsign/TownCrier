@@ -14,9 +14,9 @@ use tc_remote::{
 };
 use tc_ui_kit::{
     badge_pill, badge_pill_small, callout_banner, form_row, metric_tile, primary_button, row_card,
-    section_card, section_card_with_header_right, stacked_impact_bar, subsection_header,
-    toggle_switch, BadgeTone, ImpactSegment, ToastKind, UiContext, UiEvent, COLOR_DISABLED_SLATE,
-    COLOR_SKY_SOFT, COLOR_SLATE_MUTED,
+    section_card, section_card_with_header_right, stacked_impact_bar, subsection_header, svg_icon,
+    toggle_switch, BadgeTone, ImpactSegment, SvgIcon, ToastKind, UiContext, UiEvent,
+    COLOR_DISABLED_SLATE, COLOR_SKY_SOFT, COLOR_SLATE_MUTED,
 };
 
 use crate::common::{apply_config_update, masked_secret_edit};
@@ -272,22 +272,35 @@ impl RemoteSettingsView {
             .id_salt("settings_remote_scroll")
             .show(ui, |ui| {
                 // 1. Remote Worker Connection & Health
-                let (health_label, health_tone) = if !self.enabled {
-                    ("Disabled".into(), BadgeTone::Slate)
+                let (health_label, health_icon, health_tone) = if !self.enabled {
+                    ("Disabled".into(), SvgIcon::NodeDisabled, BadgeTone::Slate)
                 } else if self.connected {
                     let label = if self.last_info.state.is_empty() {
                         "Connected".into()
                     } else {
                         format!("Connected ({})", self.last_info.state)
                     };
-                    (label, BadgeTone::Emerald)
+                    (label, SvgIcon::NodeHealthy, BadgeTone::Emerald)
                 } else if !self.last_err.is_empty() {
-                    ("Offline / Error".into(), BadgeTone::Rose)
+                    (
+                        "Offline / Error".into(),
+                        SvgIcon::NodeBackoff,
+                        BadgeTone::Rose,
+                    )
                 } else {
-                    ("Connecting...".into(), BadgeTone::Amber)
+                    (
+                        "Connecting...".into(),
+                        SvgIcon::NodeBackoff,
+                        BadgeTone::Amber,
+                    )
                 };
 
                 let is_testing = *self.testing.lock();
+                let origin_icon = if self.enabled && self.connected {
+                    SvgIcon::OriginRemote
+                } else {
+                    SvgIcon::OriginLocal
+                };
                 let mut trigger_save = false;
                 let mut trigger_test = false;
 
@@ -297,6 +310,8 @@ impl RemoteSettingsView {
                     "Offload neural TTS, Whisper STT, and Ollama translation to another machine",
                     |ui| {
                         badge_pill(ui, &health_label, health_tone);
+                        svg_icon(ui, health_icon, egui::Vec2::splat(16.0));
+                        svg_icon(ui, origin_icon, egui::Vec2::splat(16.0));
                     },
                     |ui| {
                         form_row(ui, 200.0, "Enable Remote Offload:", |ui| {

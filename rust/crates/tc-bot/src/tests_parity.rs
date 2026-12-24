@@ -2959,3 +2959,120 @@ async fn community_audit_runtime_sub_actions_and_triggers() {
     eng3.close().await.unwrap();
     api_srv.abort();
 }
+
+#[tokio::test]
+async fn speak_tts_resolves_voice_modes_pitch_and_at_bot_output() {
+    use crate::engine::SpeakTtsRequest;
+    use tc_config::{
+        BOT_VOICE_AUDIO_OUTPUT_SENTINEL, TTS_VOICE_MODE_BOT, TTS_VOICE_MODE_CUSTOM,
+        TTS_VOICE_MODE_DEFAULT,
+    };
+
+    let mut cfg = default_config();
+    cfg.bot.enabled = true;
+    cfg.global_chat_rules.default_voice = "am_michael".into();
+    cfg.global_chat_rules.default_speed = 1.0;
+    cfg.voice_detection.response_voice_id = "bm_daniel".into();
+    cfg.voice_detection.response_speed = 1.3;
+    cfg.voice_detection.response_pitch = 2.5;
+    cfg.voice_detection.response_output_id = "bot-out-1".into();
+    cfg.bot.actions = vec![BotActionDef {
+        id: "act-voices".into(),
+        name: "Voices".into(),
+        enabled: true,
+        sub_actions: vec![
+            BotSubActionDef {
+                id: "s-bot".into(),
+                kind: "speak_tts".into(),
+                enabled: true,
+                text: "From bot mode".into(),
+                voice_mode: TTS_VOICE_MODE_BOT.into(),
+                audio_output_id: BOT_VOICE_AUDIO_OUTPUT_SENTINEL.into(),
+                ..Default::default()
+            },
+            BotSubActionDef {
+                id: "s-default".into(),
+                kind: "speak_tts".into(),
+                enabled: true,
+                text: "From default mode".into(),
+                voice_mode: TTS_VOICE_MODE_DEFAULT.into(),
+                audio_output_id: BOT_VOICE_AUDIO_OUTPUT_SENTINEL.into(),
+                ..Default::default()
+            },
+            BotSubActionDef {
+                id: "s-custom".into(),
+                kind: "speak_tts".into(),
+                enabled: true,
+                text: "From custom mode".into(),
+                voice_mode: TTS_VOICE_MODE_CUSTOM.into(),
+                voice_id: "af_bella".into(),
+                speed: 1.15,
+                pitch: -3.0,
+                audio_output_id: "custom-out".into(),
+                ..Default::default()
+            },
+            BotSubActionDef {
+                id: "s-legacy".into(),
+                kind: "speak_tts".into(),
+                enabled: true,
+                text: "From legacy voice".into(),
+                voice_id: "bm_lewis".into(),
+                speed: 1.25,
+                pitch: 1.5,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }];
+
+    let captured = Arc::new(Mutex::new(Vec::<SpeakTtsRequest>::new()));
+    let cap_c = Arc::clone(&captured);
+    let cfg_arc = Arc::new(RwLock::new(cfg));
+    let cfg_cb = Arc::clone(&cfg_arc);
+    let st = Store::open(":memory:").unwrap();
+    let eng = Engine::new(
+        st,
+        HostBridge {
+            get_config: Some(Arc::new(move || cfg_cb.read().clone())),
+            speak_tts_with_options: Some(Arc::new(move |req| {
+                cap_c.lock().push(req);
+                Ok(())
+            })),
+            ..Default::default()
+        },
+    );
+
+    let res = eng
+        .test_action_by_id("act-voices", HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(res.status, "completed");
+
+    let calls = captured.lock().clone();
+    assert_eq!(calls.len(), 4);
+
+    assert_eq!(calls[0].voice_id, "bm_daniel");
+    assert!((calls[0].speed - 1.3).abs() < 1e-4);
+    assert!((calls[0].pitch - 2.5).abs() < 1e-4);
+    assert!(calls[0].has_pitch);
+    assert_eq!(calls[0].output_id, "bot-out-1");
+
+    assert_eq!(calls[1].voice_id, "");
+    assert!((calls[1].speed - 0.0).abs() < 1e-4);
+    assert!(!calls[1].has_pitch);
+    assert_eq!(calls[1].output_id, "bot-out-1");
+
+    assert_eq!(calls[2].voice_id, "af_bella");
+    assert!((calls[2].speed - 1.15).abs() < 1e-4);
+    assert!((calls[2].pitch - (-3.0)).abs() < 1e-4);
+    assert!(calls[2].has_pitch);
+    assert_eq!(calls[2].output_id, "custom-out");
+
+    assert_eq!(calls[3].voice_id, "bm_lewis");
+    assert!((calls[3].speed - 1.25).abs() < 1e-4);
+    assert!((calls[3].pitch - 1.5).abs() < 1e-4);
+    assert!(calls[3].has_pitch);
+    assert_eq!(calls[3].output_id, "");
+
+    eng.close().await.unwrap();
+}

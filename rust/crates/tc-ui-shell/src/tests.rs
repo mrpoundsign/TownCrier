@@ -499,3 +499,47 @@ fn benchmark_ui_frame_latencies() {
     // Ensure valid non-negative timings recorded
     assert!(d50 >= 0.0 && l50 >= 0.0 && m50 >= 0.0);
 }
+
+#[test]
+fn persisted_window_size_accounts_for_zoom_factor() {
+    // Same OS logical size (1280x820) viewed at different zoom factors must persist back as 1280x820.
+    for zoom in [0.85_f32, 1.0, 1.25] {
+        let egui_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0 / zoom, 820.0 / zoom));
+        assert_eq!(
+            crate::persisted_window_size_from_inner_rect(egui_rect, zoom),
+            Some((1280, 820)),
+            "zoom={zoom} must not inflate persisted window size"
+        );
+    }
+
+    // Tiny transient rects below minimum dimensions are ignored.
+    let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 150.0));
+    assert_eq!(
+        crate::persisted_window_size_from_inner_rect(tiny, 0.85),
+        None
+    );
+}
+
+#[test]
+fn clamped_initial_window_inner_size_heals_oversized_window() {
+    let zoom = 0.85_f32;
+    // User's inflated config window (2421x1775 OS logical px) on a 2560x1440 monitor at zoom=0.85.
+    let inner_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(2421.0 / zoom, 1775.0 / zoom));
+    let monitor_size = Vec2::new(2560.0 / zoom, 1440.0 / zoom);
+    let target = crate::clamped_initial_window_inner_size(inner_rect, monitor_size, zoom)
+        .expect("inflated 1775px-tall window must be clamped on 1440px monitor");
+    let target_os_w = (target.x * zoom).round() as i32;
+    let target_os_h = (target.y * zoom).round() as i32;
+    assert!(target_os_w <= 2544, "width {target_os_w} must fit monitor");
+    assert!(
+        target_os_h <= 1360,
+        "height {target_os_h} must fit monitor minus taskbar/titlebar"
+    );
+
+    // Already-fitting window returns None.
+    let fitting_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0 / zoom, 820.0 / zoom));
+    assert_eq!(
+        crate::clamped_initial_window_inner_size(fitting_rect, monitor_size, zoom),
+        None
+    );
+}

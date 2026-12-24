@@ -13,9 +13,10 @@ use tc_remote::{
 };
 use tc_ui_dashboard::format_tts_output_mode_label;
 use tc_ui_kit::{
-    badge_pill_small, danger_button, platform_connection_badge, status_dot_color, BadgeTone,
-    COLOR_BUTTON_SURFACE, COLOR_CARD_HEADER_SEP, COLOR_CHROME_WHITE, COLOR_FOOTER_SURFACE,
-    COLOR_OBSIDIAN_SLATE, COLOR_SKY_BLUE, COLOR_SKY_SOFT, COLOR_SLATE_MUTED, COLOR_WARNING_AMBER,
+    badge_pill_small, danger_button, paint_svg_icon, platform_connection_badge, status_dot_color,
+    status_dot_svg_icon, svg_icon_tinted, BadgeTone, SvgIcon, COLOR_BUTTON_SURFACE,
+    COLOR_CARD_HEADER_SEP, COLOR_CHROME_WHITE, COLOR_FOOTER_SURFACE, COLOR_OBSIDIAN_SLATE,
+    COLOR_SKY_BLUE, COLOR_SKY_SOFT, COLOR_SLATE_MUTED, COLOR_WARNING_AMBER,
 };
 use tc_ui_settings::SettingsSection;
 
@@ -149,35 +150,53 @@ pub fn render_header_bar(app: &mut TownCrierApp, ui: &mut Ui) {
         header_divider(ui);
 
         // Top-level navigation buttons (Ctrl+1..5)
-        let nav_items: [(MainTab, &str, bool, &str); 5] = [
-            (MainTab::Dashboard, "Dashboard", true, "Dashboard (Ctrl+1)"),
-            (MainTab::Viewers, "Viewers", true, "Viewers (Ctrl+2)"),
+        let nav_items: [(MainTab, &str, SvgIcon, bool, &str); 5] = [
+            (
+                MainTab::Dashboard,
+                "Dashboard",
+                SvgIcon::TabDashboard,
+                true,
+                "Dashboard (Ctrl+1)",
+            ),
+            (
+                MainTab::Viewers,
+                "Viewers",
+                SvgIcon::TabViewers,
+                true,
+                "Viewers (Ctrl+2)",
+            ),
             (
                 MainTab::Logs,
                 "Logs",
+                SvgIcon::TabLogs,
                 logging_enabled || app.options.demo_mode,
                 "Logs (Ctrl+3)",
             ),
             (
                 MainTab::Bot,
                 "Bot",
+                SvgIcon::TabBot,
                 bot_enabled || app.options.demo_mode,
                 "Bot Studio (Ctrl+4)",
             ),
             (
                 MainTab::Settings,
                 "Settings",
+                SvgIcon::TabSettings,
                 true,
                 "Settings (Ctrl+5, Ctrl+K Search)",
             ),
         ];
 
-        for (tab, label, visible, tip) in nav_items {
+        for (tab, label, icon, visible, tip) in nav_items {
             if !visible {
                 continue;
             }
             let selected = active_plugin_key.is_none() && active_tab == tab;
-            if nav_button(ui, label, selected).on_hover_text(tip).clicked() {
+            if nav_button(ui, label, Some(icon), selected)
+                .on_hover_text(tip)
+                .clicked()
+            {
                 next_tab = Some(tab);
             }
         }
@@ -189,7 +208,7 @@ pub fn render_header_bar(app: &mut TownCrierApp, ui: &mut Ui) {
                 let key = app.plugin_tabs_order[idx].clone();
                 if let Some(tab) = app.plugin_tabs.get(&key) {
                     let selected = active_plugin_key.as_deref() == Some(key.as_str());
-                    if nav_button(ui, &tab.title, selected).clicked() {
+                    if nav_button(ui, &tab.title, Some(SvgIcon::TabPlugins), selected).clicked() {
                         next_plugin_key = Some(key);
                     }
                 }
@@ -305,30 +324,40 @@ pub fn render_header_bar(app: &mut TownCrierApp, ui: &mut Ui) {
             // Mic Mute quick toggle
             let mic_muted = app.session.is_mic_muted();
             let mic_override = app.session.is_mic_manual_override();
-            let (mic_label, mic_fill, mic_fg) = if mic_muted {
+            let (mic_label, mic_icon, mic_fill, mic_fg) = if mic_muted {
                 (
                     "Mic Muted",
+                    SvgIcon::IconVolumeSlash,
                     Color32::from_rgb(0x33, 0x22, 0x0A),
                     COLOR_WARNING_AMBER,
                 )
             } else if mic_override {
                 (
                     "Mic (OVR)",
+                    SvgIcon::IconMic,
                     Color32::from_rgb(0x0C, 0x2D, 0x48),
                     COLOR_SKY_SOFT,
                 )
             } else {
-                ("Mic", COLOR_BUTTON_SURFACE, COLOR_CHROME_WHITE)
-            };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(mic_label).size(11.5).strong().color(mic_fg))
-                        .fill(mic_fill)
-                        .stroke(Stroke::new(1.0, COLOR_CARD_HEADER_SEP))
-                        .corner_radius(CornerRadius::same(6)),
+                (
+                    "Mic",
+                    SvgIcon::IconMic,
+                    COLOR_BUTTON_SURFACE,
+                    COLOR_CHROME_WHITE,
                 )
-                .on_hover_text("Toggle microphone mute across TownCrier")
-                .clicked()
+            };
+            if icon_pill_button(
+                ui,
+                mic_label,
+                mic_icon,
+                None,
+                mic_fill,
+                COLOR_CARD_HEADER_SEP,
+                mic_fg,
+                11.5,
+            )
+            .on_hover_text("Toggle microphone mute across TownCrier")
+            .clicked()
             {
                 toggle_mic = true;
             }
@@ -385,15 +414,8 @@ pub fn render_header_bar(app: &mut TownCrierApp, ui: &mut Ui) {
             // Remote Worker pill
             if let Some((dot_key, label)) = resolve_remote_pill(app) {
                 let dot_color = status_dot_color(dot_key);
-                let resp = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(label).size(11.0).color(COLOR_CHROME_WHITE),
-                        )
-                        .fill(COLOR_FOOTER_SURFACE)
-                        .stroke(Stroke::new(1.0, dot_color))
-                        .corner_radius(CornerRadius::same(12)),
-                    )
+                let dot_icon = status_dot_svg_icon(dot_key);
+                let resp = remote_pill_button(ui, &label, dot_icon, dot_color)
                     .on_hover_text("Open Remote Processing settings");
                 if resp.clicked() {
                     next_tab = Some(MainTab::Settings);
@@ -518,7 +540,7 @@ pub fn render_status_bar(app: &mut TownCrierApp, ui: &mut Ui) {
     });
 }
 
-fn nav_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+fn nav_button(ui: &mut Ui, label: &str, icon: Option<SvgIcon>, selected: bool) -> egui::Response {
     let (fill, border, fg) = if selected {
         (COLOR_SKY_BLUE, COLOR_SKY_SOFT, COLOR_OBSIDIAN_SLATE)
     } else {
@@ -528,12 +550,181 @@ fn nav_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
             COLOR_CHROME_WHITE,
         )
     };
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.5).strong().color(fg))
-            .fill(fill)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(6)),
-    )
+    let font = FontId::proportional(12.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let icon_w = if icon.is_some() { 14.0 + 5.0 } else { 0.0 };
+    let pad_x = 10.0;
+    let height = 26.0;
+    let desired = Vec2::new(pad_x * 2.0 + icon_w + galley.size().x, height);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if resp.hovered() && !selected {
+            tc_ui_kit::COLOR_HOVER_SURFACE
+        } else {
+            fill
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            bg,
+            Stroke::new(
+                1.0,
+                if resp.hovered() {
+                    COLOR_SKY_BLUE
+                } else {
+                    border
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let mut x = rect.left() + pad_x;
+        if let Some(ic) = icon {
+            let ic_rect = egui::Rect::from_center_size(
+                egui::pos2(x + 7.0, rect.center().y),
+                Vec2::splat(14.0),
+            );
+            paint_svg_icon(
+                ui.painter(),
+                ui.ctx(),
+                ic,
+                ic_rect,
+                if ic.is_monochrome() {
+                    fg
+                } else {
+                    Color32::WHITE
+                },
+            );
+            x += 19.0;
+        }
+        ui.painter().galley(
+            egui::pos2(x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icon_pill_button(
+    ui: &mut Ui,
+    label: &str,
+    icon: SvgIcon,
+    trailing_dot: Option<SvgIcon>,
+    fill: Color32,
+    border: Color32,
+    fg: Color32,
+    font_size: f32,
+) -> egui::Response {
+    let font = FontId::proportional(font_size);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let pad_x = 9.0;
+    let lead_w = 13.0 + 4.0;
+    let trail_w = if trailing_dot.is_some() {
+        10.0 + 4.0
+    } else {
+        0.0
+    };
+    let desired = Vec2::new(pad_x * 2.0 + lead_w + galley.size().x + trail_w, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if resp.hovered() {
+            tc_ui_kit::COLOR_HOVER_SURFACE
+        } else {
+            fill
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            bg,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let mut x = rect.left() + pad_x;
+        let ic_rect =
+            egui::Rect::from_center_size(egui::pos2(x + 6.5, rect.center().y), Vec2::splat(13.0));
+        paint_svg_icon(
+            ui.painter(),
+            ui.ctx(),
+            icon,
+            ic_rect,
+            if icon.is_monochrome() {
+                fg
+            } else {
+                Color32::WHITE
+            },
+        );
+        x += lead_w;
+        ui.painter().galley(
+            egui::pos2(x, rect.center().y - galley.size().y * 0.5),
+            galley.clone(),
+            fg,
+        );
+        if let Some(dot) = trailing_dot {
+            let dot_rect = egui::Rect::from_center_size(
+                egui::pos2(x + galley.size().x + 9.0, rect.center().y),
+                Vec2::splat(9.0),
+            );
+            paint_svg_icon(ui.painter(), ui.ctx(), dot, dot_rect, Color32::WHITE);
+        }
+    }
+    let _ = svg_icon_tinted;
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp
+}
+
+fn remote_pill_button(
+    ui: &mut Ui,
+    label: &str,
+    dot_icon: SvgIcon,
+    border: Color32,
+) -> egui::Response {
+    let fg = COLOR_CHROME_WHITE;
+    let font = FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let pad_x = 9.0;
+    let lead_w = 14.0 + 5.0;
+    let trail_w = 9.0 + 5.0;
+    let desired = Vec2::new(pad_x * 2.0 + lead_w + galley.size().x + trail_w, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if resp.hovered() {
+            tc_ui_kit::COLOR_HOVER_SURFACE
+        } else {
+            COLOR_FOOTER_SURFACE
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(12),
+            bg,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let mut x = rect.left() + pad_x;
+        let ic_rect =
+            egui::Rect::from_center_size(egui::pos2(x + 7.0, rect.center().y), Vec2::splat(14.0));
+        paint_svg_icon(
+            ui.painter(),
+            ui.ctx(),
+            SvgIcon::OriginRemote,
+            ic_rect,
+            Color32::WHITE,
+        );
+        x += lead_w;
+        ui.painter().galley(
+            egui::pos2(x, rect.center().y - galley.size().y * 0.5),
+            galley.clone(),
+            fg,
+        );
+        let dot_rect = egui::Rect::from_center_size(
+            egui::pos2(x + galley.size().x + 9.5, rect.center().y),
+            Vec2::splat(9.0),
+        );
+        paint_svg_icon(ui.painter(), ui.ctx(), dot_icon, dot_rect, Color32::WHITE);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp
 }
 
 fn header_divider(ui: &mut Ui) {

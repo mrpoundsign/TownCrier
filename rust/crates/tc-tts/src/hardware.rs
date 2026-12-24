@@ -2,9 +2,11 @@
 //!
 //! Ported from Go `pkg/tts/hardware.go`, `hardware_*.go`, `provider_*.go`, `mem_*.go`.
 
+use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -46,6 +48,7 @@ type ProviderOverrideFn = Box<dyn Fn() -> String + Send + Sync>;
 
 struct HardwareCache {
     cached: Option<LocalHardware>,
+    cached_provider: Option<String>,
     probe_override: Option<HardwareProbeFn>,
     provider_override: Option<ProviderOverrideFn>,
 }
@@ -53,6 +56,7 @@ struct HardwareCache {
 static HW_CACHE: Lazy<Mutex<HardwareCache>> = Lazy::new(|| {
     Mutex::new(HardwareCache {
         cached: None,
+        cached_provider: None,
         probe_override: None,
         provider_override: None,
     })
@@ -67,7 +71,33 @@ pub fn set_local_hardware_probe(f: Option<HardwareProbeFn>) {
 
 /// Installs a test override for [`detect_runtime_gpu_provider`] (pass `None` to restore).
 pub fn set_runtime_gpu_provider_override(f: Option<ProviderOverrideFn>) {
-    HW_CACHE.lock().provider_override = f;
+    let mut guard = HW_CACHE.lock();
+    guard.provider_override = f;
+    guard.cached_provider = None;
+}
+
+/// Returns cached local hardware info without spawning subprocesses or loading GPU DLLs.
+///
+/// If a test probe override is installed, runs it immediately so unit tests stay deterministic.
+pub fn cached_local_hardware() -> Option<LocalHardware> {
+    let overridden = {
+        let guard = HW_CACHE.lock();
+        if let Some(ref f) = guard.probe_override {
+            Some(f())
+        } else {
+            return guard.cached.clone();
+        }
+    };
+
+    overridden.map(|mut hw| {
+        if hw.cpu_threads <= 0 {
+            hw.cpu_threads = num_cpu_threads();
+        }
+        if hw.gpu_provider.trim().is_empty() {
+            hw.gpu_provider = detect_runtime_gpu_provider();
+        }
+        hw
+    })
 }
 
 fn num_cpu_threads() -> i32 {
@@ -156,8 +186,16 @@ pub fn detect_runtime_gpu_provider() -> String {
         if let Some(ref f) = guard.provider_override {
             return f();
         }
+        if let Some(ref cached) = guard.cached_provider {
+            return cached.clone();
+        }
     }
-    detect_os_gpu_provider()
+    let provider = detect_os_gpu_provider();
+    let mut guard = HW_CACHE.lock();
+    if guard.provider_override.is_none() {
+        guard.cached_provider = Some(provider.clone());
+    }
+    provider
 }
 
 fn detect_os_gpu_provider() -> String {
@@ -242,6 +280,59 @@ fn detect_total_system_ram_mb() -> i32 {
     }
 }
 
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = child.stdout.take()?;
+                let mut buf = Vec::new();
+                stdout.read_to_end(&mut buf).ok()?;
+                return Some(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn run_nvidia_smi_with_timeout(timeout: Duration) -> Option<String> {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    run_command_with_timeout(&mut cmd, timeout)
+}
+
 fn detect_os_local_hardware() -> LocalHardware {
     let mut hw = LocalHardware {
         total_ram_mb: detect_total_system_ram_mb(),
@@ -249,22 +340,21 @@ fn detect_os_local_hardware() -> LocalHardware {
         ..Default::default()
     };
 
-    if let Ok(output) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let (name, vram) = parse_nvidia_smi_csv(&text);
-            hw.gpu_name = name;
-            hw.vram_total_mb = vram;
-        }
+    if let Some(text) = run_nvidia_smi_with_timeout(NVIDIA_SMI_TIMEOUT) {
+        let (name, vram) = parse_nvidia_smi_csv(&text);
+        hw.gpu_name = name;
+        hw.vram_total_mb = vram;
     }
 
     hw
+}
+
+#[cfg(test)]
+pub(crate) fn test_run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Option<String> {
+    run_command_with_timeout(cmd, timeout)
 }
 
 /// Hint the OS to compact/trim unused heap and working-set memory after unloading heavy ONNX models.

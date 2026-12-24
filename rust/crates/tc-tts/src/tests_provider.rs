@@ -267,3 +267,129 @@ fn select_kokoro_model_and_provider_for_mode_and_estimate() {
     assert_no_jargon(&cpu_fast_imp);
     assert_no_jargon(&cpu_low_imp);
 }
+
+#[test]
+fn cached_local_hardware_returns_override_or_cached_without_reprobing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct ProbeGuard;
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            set_local_hardware_probe(None);
+        }
+    }
+    let _guard = ProbeGuard;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    set_local_hardware_probe(Some(Box::new(move || {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        LocalHardware {
+            total_ram_mb: 16384,
+            cpu_threads: 8,
+            gpu_name: "Test GPU".to_string(),
+            vram_total_mb: 6144,
+            gpu_provider: "cuda".to_string(),
+        }
+    })));
+
+    let overridden = crate::cached_local_hardware().expect("override should return Some");
+    assert_eq!(overridden.total_ram_mb, 16384);
+    assert_eq!(overridden.gpu_provider, "cuda");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    set_local_hardware_probe(None);
+    assert!(
+        crate::cached_local_hardware().is_none(),
+        "clearing probe override must clear cached hardware"
+    );
+
+    let detected = detect_local_hardware();
+    let cached = crate::cached_local_hardware().expect("detect_local_hardware must populate cache");
+    assert_eq!(cached, detected);
+}
+
+#[test]
+fn detect_runtime_gpu_provider_override_and_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct ProviderGuard;
+    impl Drop for ProviderGuard {
+        fn drop(&mut self) {
+            crate::set_runtime_gpu_provider_override(None);
+        }
+    }
+    let _guard = ProviderGuard;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    crate::set_runtime_gpu_provider_override(Some(Box::new(move || {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        "directml".to_string()
+    })));
+
+    assert_eq!(crate::detect_runtime_gpu_provider(), "directml");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    crate::set_runtime_gpu_provider_override(None);
+    let first = crate::detect_runtime_gpu_provider();
+    let second = crate::detect_runtime_gpu_provider();
+    assert_eq!(first, second);
+    assert!(!first.is_empty());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "clearing override must stop invoking old override and cache detected provider"
+    );
+}
+
+#[test]
+fn run_command_with_timeout_kills_slow_process_and_captures_fast_output() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "windows")]
+    let mut fast_cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "echo hello"]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut fast_cmd = {
+        let mut c = Command::new("echo");
+        c.arg("hello");
+        c
+    };
+
+    let out = crate::hardware::test_run_command_with_timeout(&mut fast_cmd, Duration::from_secs(2))
+        .expect("fast command should succeed");
+    assert!(
+        out.contains("hello"),
+        "expected output to contain 'hello', got {out:?}"
+    );
+
+    #[cfg(target_os = "windows")]
+    let mut slow_cmd = {
+        let mut c = Command::new("ping");
+        c.args(["-n", "6", "127.0.0.1"]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut slow_cmd = {
+        let mut c = Command::new("sleep");
+        c.arg("5");
+        c
+    };
+
+    let start = Instant::now();
+    let slow_out =
+        crate::hardware::test_run_command_with_timeout(&mut slow_cmd, Duration::from_millis(80));
+    let elapsed = start.elapsed();
+    assert!(slow_out.is_none(), "slow command should time out");
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "slow command should be killed promptly, took {elapsed:?}"
+    );
+}

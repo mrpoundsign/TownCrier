@@ -4,6 +4,7 @@
 //! compute mode, global default voice, speed & universal pitch controls (`-12..+12` st),
 //! custom voice blends (`VoiceBlenderState`), queue catchup/staleness, and test synthesis.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,10 +17,10 @@ use tc_config::{
     MIN_PITCH_SEMITONES, TTS_MODE_ALWAYS_OFF, TTS_MODE_ALWAYS_ON, TTS_MODE_AUTO_IDLE,
 };
 use tc_tts::{
-    all_model_families, default_model_dir, detect_local_hardware,
+    all_model_families, cached_local_hardware, default_model_dir, detect_local_hardware,
     download_kokoro_model_for_mode_with_cancel, download_model_family_with_cancel,
     estimate_hardware_impact_for_mode, is_kokoro_installed_for_mode, is_model_family_installed,
-    model_spec_by_id, normalize_compute_mode, preset_by_id, set_custom_voice_blends,
+    model_spec_by_id, normalize_compute_mode, preset_by_id, set_custom_voice_blends, LocalHardware,
     COMPUTE_MODE_CPU_FAST, COMPUTE_MODE_CPU_LOW_RAM, COMPUTE_MODE_GPU, HARDWARE_PRESETS,
     MODEL_KOKORO, MODEL_KOKORO_INTL, PRESET_CUSTOM,
 };
@@ -352,6 +353,12 @@ pub struct TtsSettingsView {
     preview_status: Option<String>,
     // Model download modal
     pub download_modal: ModelDownloadModal,
+    // Non-blocking hardware probe & model-install badge caches
+    hw_state: Arc<Mutex<Option<LocalHardware>>>,
+    hw_probe_started: bool,
+    installed_badges: Arc<Mutex<HashMap<String, bool>>>,
+    installed_badges_mode: Option<String>,
+    installed_probe_in_flight: Arc<AtomicBool>,
 }
 
 impl TtsSettingsView {
@@ -379,6 +386,11 @@ impl TtsSettingsView {
             preview_text: "Hello chat! TownCrier voice preview ready.".into(),
             preview_status: None,
             download_modal: ModelDownloadModal::new(),
+            hw_state: Arc::new(Mutex::new(None)),
+            hw_probe_started: false,
+            installed_badges: Arc::new(Mutex::new(HashMap::new())),
+            installed_badges_mode: None,
+            installed_probe_in_flight: Arc::new(AtomicBool::new(false)),
         };
         view.sync_from_config();
         view
@@ -426,6 +438,81 @@ impl TtsSettingsView {
         self.max_age_seconds = cfg.queue.max_age_seconds.clamp(5, 300);
         self.catchup_threshold = cfg.queue.catchup_threshold.clamp(1, 50);
         self.catchup_speed = cfg.queue.catchup_speed.clamp(1.0, 2.0);
+        self.installed_badges_mode = None;
+    }
+
+    fn resolve_hardware_nonblocking(
+        &mut self,
+        egui_ctx: &egui::Context,
+        ctx: &UiContext,
+    ) -> (LocalHardware, bool) {
+        if cfg!(test) || ctx.demo_mode {
+            return (detect_local_hardware(), false);
+        }
+        if let Some(hw) = cached_local_hardware() {
+            *self.hw_state.lock() = Some(hw.clone());
+            return (hw, false);
+        }
+        if let Some(hw) = self.hw_state.lock().clone() {
+            return (hw, false);
+        }
+        if !self.hw_probe_started {
+            self.hw_probe_started = true;
+            let hw_slot = Arc::clone(&self.hw_state);
+            let repaint_ctx = egui_ctx.clone();
+            ctx.rt.spawn_blocking(move || {
+                let detected = detect_local_hardware();
+                *hw_slot.lock() = Some(detected);
+                repaint_ctx.request_repaint();
+            });
+        }
+        let fallback = LocalHardware {
+            cpu_threads: std::thread::available_parallelism()
+                .map(|n| n.get() as i32)
+                .unwrap_or(4)
+                .max(1),
+            gpu_provider: "cpu".to_string(),
+            ..Default::default()
+        };
+        (fallback, true)
+    }
+
+    fn ensure_installed_badges_fresh(&mut self, egui_ctx: &egui::Context, ctx: &UiContext) {
+        let show_install_badges = !cfg!(test) && !ctx.demo_mode;
+        if !show_install_badges {
+            return;
+        }
+        if self.installed_badges_mode.as_deref() == Some(self.compute_mode.as_str()) {
+            return;
+        }
+        if self
+            .installed_probe_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let mode = self.compute_mode.clone();
+        self.installed_badges_mode = Some(mode.clone());
+        let needs_fp32 = mode == COMPUTE_MODE_GPU;
+        let badges = Arc::clone(&self.installed_badges);
+        let in_flight = Arc::clone(&self.installed_probe_in_flight);
+        let repaint_ctx = egui_ctx.clone();
+        ctx.rt.spawn_blocking(move || {
+            let dir = default_model_dir();
+            let mut next = HashMap::new();
+            for spec in all_model_families() {
+                let is_inst = if spec.id == MODEL_KOKORO || spec.id == MODEL_KOKORO_INTL {
+                    is_kokoro_installed_for_mode(&dir, needs_fp32)
+                } else {
+                    is_model_family_installed(&dir, spec.id, needs_fp32)
+                };
+                next.insert(spec.id.to_string(), is_inst);
+            }
+            *badges.lock() = next;
+            in_flight.store(false, Ordering::SeqCst);
+            repaint_ctx.request_repaint();
+        });
     }
 
     /// Handles reactive UI events.
@@ -636,7 +723,11 @@ impl TtsSettingsView {
     /// Renders the TTS settings panel and active [`ModelDownloadModal`].
     pub fn ui(&mut self, ui: &mut Ui, ctx: &mut UiContext) {
         let egui_ctx = ui.ctx().clone();
+        let was_modal_open = self.download_modal.is_open();
         self.download_modal.ui_with_context(&egui_ctx, Some(ctx));
+        if was_modal_open && !self.download_modal.is_open() {
+            self.installed_badges_mode = None;
+        }
 
         egui::ScrollArea::vertical()
             .id_salt("settings_tts_scroll")
@@ -881,7 +972,7 @@ impl TtsSettingsView {
                 ui.add_space(10.0);
 
                 // 3. Hardware Preset, Compute Mode & Model Packs
-                let hw = detect_local_hardware();
+                let (hw, hw_detecting) = self.resolve_hardware_nonblocking(&egui_ctx, ctx);
                 let impact = estimate_hardware_impact_for_mode(
                     &self.enabled_models,
                     &self.compute_mode,
@@ -977,6 +1068,14 @@ impl TtsSettingsView {
                             .size(12.0)
                             .color(COLOR_DISABLED_SLATE),
                         );
+                        if hw_detecting {
+                            ui.label(
+                                RichText::new("Detecting GPU & RAM…")
+                                    .size(11.5)
+                                    .italics()
+                                    .color(COLOR_DISABLED_SLATE),
+                            );
+                        }
 
                         if !impact.tradeoff_notice.is_empty() {
                             ui.add_space(4.0);
@@ -987,21 +1086,17 @@ impl TtsSettingsView {
                         subsection_header(ui, "Enabled Model Packs");
                         let mut models_changed = false;
                         let show_install_badges = !cfg!(test) && !ctx.demo_mode;
-                        let local_model_dir = if show_install_badges {
-                            Some(default_model_dir())
+                        self.ensure_installed_badges_fresh(&egui_ctx, ctx);
+                        let badge_snapshot = if show_install_badges {
+                            Some(self.installed_badges.lock().clone())
                         } else {
                             None
                         };
-                        let needs_fp32_badge = self.compute_mode == COMPUTE_MODE_GPU;
                         for spec in all_model_families() {
                             let mut enabled = self.enabled_models.iter().any(|m| m == spec.id);
-                            let installed = local_model_dir.as_deref().map(|dir| {
-                                if spec.id == MODEL_KOKORO || spec.id == MODEL_KOKORO_INTL {
-                                    is_kokoro_installed_for_mode(dir, needs_fp32_badge)
-                                } else {
-                                    is_model_family_installed(dir, spec.id, needs_fp32_badge)
-                                }
-                            });
+                            let installed = badge_snapshot
+                                .as_ref()
+                                .and_then(|map| map.get(spec.id).copied());
                             row_card(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     if ui.checkbox(&mut enabled, "").changed() {

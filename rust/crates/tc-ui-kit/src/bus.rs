@@ -16,6 +16,8 @@ use tc_remote::InfoResponse as RemoteInfoResponse;
 use tc_ws::SubtitleEvent;
 use tokio::sync::mpsc;
 
+use crate::media::MediaCaches;
+
 /// Severity level for transient toast notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
@@ -300,6 +302,7 @@ pub struct UiContext {
     pub rt: tokio::runtime::Handle,
     pub bus: UiBus,
     pub dialogs: Arc<dyn PlatformDialogs>,
+    pub media: Arc<MediaCaches>,
     pub status_message: String,
     pub toasts: Vec<Toast>,
     next_toast_id: u64,
@@ -329,6 +332,7 @@ impl UiContext {
             rt,
             bus,
             dialogs: default_platform_dialogs(),
+            media: Arc::new(MediaCaches::new()),
             status_message: "Ready".into(),
             toasts: Vec::new(),
             next_toast_id: 1,
@@ -340,6 +344,11 @@ impl UiContext {
 
     pub fn with_dialogs(mut self, dialogs: Arc<dyn PlatformDialogs>) -> Self {
         self.dialogs = dialogs;
+        self
+    }
+
+    pub fn with_media(mut self, media: Arc<MediaCaches>) -> Self {
+        self.media = media;
         self
     }
 

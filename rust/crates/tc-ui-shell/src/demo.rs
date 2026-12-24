@@ -20,6 +20,28 @@ pub fn seed_demo_state(app: &mut TownCrierApp) {
         c.remote.enabled = true;
         c.remote.endpoint_url = "http://192.168.86.125:8770".to_string();
         c.remote.fallback_to_local = true;
+        c.websocket.overlay_style_json = serde_json::json!({
+            "bgColor": "#0f172a",
+            "nameColor": "#38bdf8",
+            "textColor": "#f8fafc",
+            "transColor": "#bae6fd",
+            "showPlatformTag": true,
+            "platformBadgeMode": "both",
+            "showUserAvatars": true,
+            "useUserNameColors": true,
+            "platformNameColors": false,
+            "platformRowColors": true,
+            "platformBgTwitch": "#1c1433",
+            "platformBgYouTube": "#2a1219",
+            "platformBgKick": "#102418",
+            "platformBgTikTok": "#11222d",
+            "eventTypeColors": true,
+            "eventColorPositive": "#14532d",
+            "eventColorActionable": "#78350f",
+            "eventColorMod": "#7f1d1d",
+            "showStatusIcon": true
+        })
+        .to_string();
 
         for (plat, chan) in [
             ("twitch", "mrpoundsign"),

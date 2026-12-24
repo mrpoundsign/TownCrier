@@ -329,6 +329,12 @@ fn run(cli: DesktopCli) -> Result<(), String> {
     let _rt_guard = rt.enter();
     let rt_handle = rt.handle().clone();
 
+    if !paths.demo_mode {
+        rt_handle.spawn_blocking(|| {
+            let _ = tc_tts::detect_local_hardware();
+        });
+    }
+
     let (config_store, mut cfg, loaded_ok) = init_config_store(&paths)?;
     if loaded_ok {
         tc_logging::log_message(&format!(

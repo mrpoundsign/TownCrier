@@ -14,9 +14,9 @@ use tc_pluginhost::{curated_catalog, CuratedRelease, Manager as PluginManager, P
 use tc_proto::plugin::v1 as pb;
 use tc_ui_kit::{
     badge_pill, badge_pill_small, callout_banner, empty_state, open_external_url, primary_button,
-    row_card, BadgeTone, UiContext, COLOR_CARD_BORDER, COLOR_CHROME_WHITE, COLOR_DISABLED_SLATE,
-    COLOR_OBSIDIAN_SLATE, COLOR_SKY_BLUE, COLOR_SLATE_MUTED, COLOR_SUBGROUP_SURFACE,
-    COLOR_WARNING_AMBER,
+    row_card, svg_icon, BadgeTone, SvgIcon, UiContext, COLOR_CARD_BORDER, COLOR_CHROME_WHITE,
+    COLOR_DISABLED_SLATE, COLOR_OBSIDIAN_SLATE, COLOR_SKY_BLUE, COLOR_SLATE_MUTED,
+    COLOR_SUBGROUP_SURFACE, COLOR_WARNING_AMBER,
 };
 use url::Url;
 
@@ -480,8 +480,8 @@ impl CuratedPluginsDialog {
 
         row_card(ui, |ui| {
             ui.horizontal(|ui| {
-                // Icon tile
-                render_icon_tile(ui, release);
+                // Icon tile (supports PNG/JPEG/WebP/GIF & .svg icons via shared media cache)
+                render_icon_tile(ui, release, ui_ctx);
                 ui.add_space(8.0);
 
                 // Metadata column
@@ -746,25 +746,41 @@ impl CuratedPluginsDialog {
     }
 }
 
-fn render_icon_tile(ui: &mut Ui, release: &CuratedRelease) {
+fn render_icon_tile(ui: &mut Ui, release: &CuratedRelease, ui_ctx: &UiContext) {
     let accent = if release.is_wasm() {
         COLOR_SKY_BLUE
     } else {
         COLOR_WARNING_AMBER
     };
-    let glyph = if release.is_wasm() { "WASM" } else { "BIN" };
+    let icon_url = release.icon_url.trim();
+    let tex = if !icon_url.is_empty() {
+        ui_ctx
+            .media
+            .plugins
+            .get_or_fetch_texture(ui.ctx(), &ui_ctx.rt, icon_url)
+    } else {
+        None
+    };
+
     Frame::NONE
         .fill(COLOR_SUBGROUP_SURFACE)
         .stroke(Stroke::new(1.0, accent))
         .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(2))
         .show(ui, |ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), egui::Sense::hover());
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                glyph,
-                egui::FontId::monospace(10.5),
-                accent,
-            );
+            if let Some(handle) = tex {
+                ui.add(
+                    egui::Image::new(&handle)
+                        .fit_to_exact_size(Vec2::splat(44.0))
+                        .corner_radius(CornerRadius::same(6)),
+                );
+            } else {
+                let fallback = if release.is_wasm() {
+                    SvgIcon::CuratedWasmFallback
+                } else {
+                    SvgIcon::CuratedNativeFallback
+                };
+                svg_icon(ui, fallback, Vec2::splat(44.0));
+            }
         });
 }

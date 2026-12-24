@@ -476,55 +476,61 @@ impl BotTabView {
 
         ui.add_space(8.0);
 
-        // Active sub-tab body
-        ScrollArea::vertical()
-            .id_salt(("bot_studio_body", self.active_sub_tab as u8))
-            .auto_shrink([false, false])
-            .show(ui, |ui| match self.active_sub_tab {
-                BotSubTab::Actions => {
-                    let (c, run_act, j) =
-                        self.actions_state
-                            .ui(ui, ctx, &mut self.config_draft, &self.link_index);
-                    changed |= c;
-                    if let Some(act) = run_act {
-                        self.test_runner.open_and_run(&act, ctx);
-                    }
-                    if j.is_some() {
-                        jump = j;
-                    }
+        // Active sub-tab body: master-detail tabs own their own independent scroll panes
+        // so sidebars and editors dynamically expand to fill the full window height.
+        match self.active_sub_tab {
+            BotSubTab::Actions => {
+                let (c, run_act, j) =
+                    self.actions_state
+                        .ui(ui, ctx, &mut self.config_draft, &self.link_index);
+                changed |= c;
+                if let Some(act) = run_act {
+                    self.test_runner.open_and_run(&act, ctx);
                 }
-                BotSubTab::CommandsVoice => {
-                    let (c, j) = self.commands_state.ui(ui, ctx, &mut self.config_draft);
-                    changed |= c;
-                    if let Some(aid) = j {
-                        jump = Some(LinkJumpTarget::Action(aid));
-                    }
+                if j.is_some() {
+                    jump = j;
                 }
-                BotSubTab::TriggersTimers => {
-                    let (c, j) =
-                        self.triggers_state
-                            .ui(ui, &mut self.config_draft, &self.link_index);
-                    changed |= c;
-                    if j.is_some() {
-                        jump = j;
-                    }
+            }
+            BotSubTab::CommandsVoice => {
+                let (c, j) = self.commands_state.ui(ui, ctx, &mut self.config_draft);
+                changed |= c;
+                if let Some(aid) = j {
+                    jump = Some(LinkJumpTarget::Action(aid));
                 }
-                BotSubTab::QueuesVars => {
-                    changed |= self.queues_vars_state.ui(ui, ctx, &mut self.config_draft);
+            }
+            BotSubTab::TriggersTimers => {
+                let (c, j) = self
+                    .triggers_state
+                    .ui(ui, &mut self.config_draft, &self.link_index);
+                changed |= c;
+                if j.is_some() {
+                    jump = j;
                 }
-                BotSubTab::Integrations => {
-                    let (c, open_imp) = self.integrations_state.ui(
-                        ui,
-                        ctx,
-                        &mut self.config_draft,
-                        &self.obs_status,
-                    );
-                    changed |= c;
-                    if open_imp {
-                        self.sb_import.open = true;
-                    }
-                }
-            });
+            }
+            BotSubTab::QueuesVars | BotSubTab::Integrations => {
+                ScrollArea::vertical()
+                    .id_salt(("bot_studio_body", self.active_sub_tab as u8))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.active_sub_tab {
+                        BotSubTab::QueuesVars => {
+                            changed |= self.queues_vars_state.ui(ui, ctx, &mut self.config_draft);
+                        }
+                        BotSubTab::Integrations => {
+                            let (c, open_imp) = self.integrations_state.ui(
+                                ui,
+                                ctx,
+                                &mut self.config_draft,
+                                &self.obs_status,
+                            );
+                            changed |= c;
+                            if open_imp {
+                                self.sb_import.open = true;
+                            }
+                        }
+                        _ => {}
+                    });
+            }
+        }
 
         // Modals
         self.test_runner.ui(ui.ctx(), ctx);
@@ -780,14 +786,15 @@ mod tests {
 
         // Verify pitch bounds rendering clamps out-of-range pitch
         sa.pitch = 24.0;
-        let (_session, mut _ui_ctx, _rt) = create_isolated_test_ui_context();
+        let (_session, ui_ctx, _rt) = create_isolated_test_ui_context();
         let mut harness = TestUiHarness::default();
         harness.run_frame(|ui| {
-            speak_tts::render_speak_tts_editor(ui, "test_tts", &mut sa, &full_cfg);
+            speak_tts::render_speak_tts_editor(ui, "test_tts", &mut sa, &full_cfg, &ui_ctx);
         });
         harness.assert_contains_text("Voice Mode");
         harness.assert_contains_text("Pitch");
         harness.assert_contains_text("Audio Output");
+        harness.assert_contains_text("Test TTS");
     }
 
     #[test]
@@ -1047,5 +1054,44 @@ mod tests {
         harness.assert_contains_text("Body (JSON)");
         harness.assert_contains_text("Plugin UUID");
         harness.assert_contains_text("Match Expression");
+    }
+
+    #[test]
+    fn actions_sidebar_expands_with_large_window_height() {
+        let (session, mut ui_ctx, _rt) = create_isolated_test_ui_context();
+        let mut view = BotTabView::new(session);
+        view.config_draft.bot.actions.clear();
+        for i in 0..25 {
+            view.config_draft.bot.actions.push(BotActionDef {
+                id: format!("act-{i:02}"),
+                name: format!("Action Item {i:02}"),
+                enabled: true,
+                queue_id: "default".to_string(),
+                ..Default::default()
+            });
+        }
+        view.actions_state.selected_action_id = Some("act-00".to_string());
+        view.set_active_sub_tab(BotSubTab::Actions);
+
+        let mut harness = TestUiHarness::new(egui::Vec2::new(1600.0, 1100.0));
+        harness.run_frames(3, |ui| view.ui(ui, &mut ui_ctx));
+
+        let mut max_bottom = 0.0_f32;
+        fn walk_text(shapes: &[egui::Shape], max_b: &mut f32) {
+            for s in shapes {
+                match s {
+                    egui::Shape::Text(t) if t.galley.job.text.starts_with("Action Item ") => {
+                        *max_b = max_b.max(t.visual_bounding_rect().bottom());
+                    }
+                    egui::Shape::Vec(v) => walk_text(v, max_b),
+                    _ => {}
+                }
+            }
+        }
+        walk_text(&harness.last_shapes, &mut max_bottom);
+        assert!(
+            max_bottom > 850.0,
+            "expected Actions sidebar list to grow past hardcoded 560px in 1100px window, got max_bottom={max_bottom}"
+        );
     }
 }
