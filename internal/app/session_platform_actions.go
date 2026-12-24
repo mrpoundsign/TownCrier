@@ -1032,7 +1032,7 @@ func (s *Session) LookupBotBroadcasterInfo(platform string) (id, login, displayN
 			}
 		}
 	case "youtube":
-		if cfg := s.Config(); cfg != nil {
+		if cfg := s.ConfigSnapshot(); cfg != nil {
 			if platCfg, ok := cfg.Platforms["youtube"]; ok {
 				if ch := strings.TrimSpace(platCfg.AccountName); ch != "" {
 					return "", ch, ch

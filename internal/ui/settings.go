@@ -1128,7 +1128,7 @@ func (v *SettingsView) SyncPlatformTabVisibility() {
 	if v.subTabs == nil {
 		return
 	}
-	cfg := v.currentConfig()
+	cfg := v.readConfig()
 	items := []*container.TabItem{
 		v.generalTabItem,
 	}
@@ -1476,7 +1476,7 @@ func (v *SettingsView) RefreshVoices() {
 }
 
 func (v *SettingsView) applyRefreshVoicesUI() {
-	cfg := v.currentConfig()
+	cfg := v.readConfig()
 	prevInit := v.initializing
 	v.initializing = true
 	defer func() { v.initializing = prevInit }()
@@ -1581,7 +1581,7 @@ func (v *SettingsView) SyncTTSModeState(mode string, speakingActive bool, userId
 }
 
 func (v *SettingsView) applyTTSModeStateUI(mode string, speakingActive bool, userIdle bool) {
-	cfg := v.currentConfig()
+	cfg := v.readConfig()
 	prevInit := v.initializing
 	v.initializing = true
 	defer func() { v.initializing = prevInit }()

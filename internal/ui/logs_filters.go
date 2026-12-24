@@ -1012,7 +1012,7 @@ func (v *LogsView) currentFilter() eventlog.QueryFilter {
 		if presetCopy.HideBots {
 			var cfg *config.Config
 			if v.session != nil {
-				cfg = v.session.Config()
+				cfg = v.session.ConfigSnapshot()
 			}
 			excludedUsers = v.excludedBotUsers(cfg)
 		}

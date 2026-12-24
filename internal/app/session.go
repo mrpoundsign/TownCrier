@@ -748,7 +748,7 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 			},
 			OnGetOverlayTheme: func(_ context.Context, _ string) (*pluginv1.GetOverlayThemeResponse, error) {
 				var styleJSON string
-				if cfg := s.Config(); cfg != nil {
+				if cfg := s.ConfigSnapshot(); cfg != nil {
 					styleJSON = cfg.WebSocket.OverlayStyleJSON
 				}
 				return &pluginv1.GetOverlayThemeResponse{
@@ -824,8 +824,9 @@ func NewSession(cfg *config.Config, store secrets.Store, configStore config.Stor
 	})
 	if s.pluginMgr != nil {
 		s.pluginMgr.SubscribeStatusChange(func() {
-			s.syncMicMonitor(s.Config())
-			s.syncWSServer(s.Config())
+			snap := s.ConfigSnapshot()
+			s.syncMicMonitor(snap)
+			s.syncWSServer(snap)
 			if s.wsServer != nil && s.wsServer.IsRunning() {
 				s.wsServer.BroadcastOverlayReload()
 			}
@@ -1515,7 +1516,7 @@ func (s *Session) SetTranslationProviderAPIKey(provider, key string) error {
 // TranslationAPIKey returns the stored translation provider API key from OS Keyring for the primary provider,
 // falling back to the configuration file if not present in the keyring.
 func (s *Session) TranslationAPIKey() string {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg != nil {
 		return s.TranslationProviderAPIKey(cfg.Translation.Provider)
 	}
@@ -1627,7 +1628,7 @@ func (s *Session) TestTranslationForProvider(ctx context.Context, provider strin
 	if tr == nil {
 		return translate.Result{}, 0, errors.New("translation service is not initialized")
 	}
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if strings.TrimSpace(sampleText) == "" {
 		sampleText = "Hola amigos, este directo está increíble hoy!"
 	}
@@ -2480,7 +2481,7 @@ func (s *Session) UpdatePlatformStreamState(platform, channel string, live bool)
 	}
 	channel = strings.TrimSpace(channel)
 	if channel == "" {
-		cfg := s.Config()
+		cfg := s.ConfigSnapshot()
 		if pCfg, ok := cfg.Platforms[platform]; ok {
 			channel = pCfg.AccountName
 		}
@@ -2719,7 +2720,7 @@ func (s *Session) endActiveStreamSession() {
 // DetectLiveStatus queries enabled streaming platforms concurrently to determine if any broadcast is currently live.
 // If any platform is detected as live, its stream state is updated and the corresponding session is started or resumed.
 func (s *Session) DetectLiveStatus(ctx context.Context) {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil || cfg.Platforms == nil {
 		return
 	}
@@ -3692,7 +3693,7 @@ func (s *Session) DispatchEvent(event *chat.Event) error {
 		return errors.New("cannot dispatch nil event")
 	}
 
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if event.ID == "" {
 		event.ID = fmt.Sprintf("ev-%d-%d", time.Now().UTC().UnixNano(), s.eventSeq.Add(1))
 	}
@@ -4109,7 +4110,7 @@ func (s *Session) DispatchModeration(modEvent *chat.ModerationEvent) {
 		s.pluginMgr.DispatchModerationEvent(&modCopy)
 	}
 
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	ch := modEvent.Channel
 	if ch == "" {
 		if pCfg, ok := cfg.Platforms[modEvent.Platform]; ok && pCfg.AccountName != "" {

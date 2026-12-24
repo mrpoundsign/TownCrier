@@ -90,7 +90,7 @@ func (v *BotTabView) buildStreamerBotTab() fyne.CanvasObject {
 		}
 		count := srv.BroadcastTestEvent()
 		v.reportStatus(fmt.Sprintf("Sent Twitch.ChatMessage + General.Custom test event (%d client(s) connected).", count))
-		v.refreshSBServerStatusLabel(v.currentConfig().Bot)
+		v.refreshSBServerStatusLabel(v.readConfig().Bot)
 	})
 
 	serverCard := NewSectionCard(

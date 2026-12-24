@@ -153,7 +153,7 @@ func sessionRemoteStatus(session *app.Session) (*config.Config, bool, remote.Inf
 	if session == nil {
 		return nil, false, remote.InfoResponse{}
 	}
-	cfg := session.Config()
+	cfg := session.ConfigSnapshot()
 	if cfg == nil || !cfg.Remote.Enabled || session.RemoteClient() == nil {
 		return cfg, false, remote.InfoResponse{}
 	}

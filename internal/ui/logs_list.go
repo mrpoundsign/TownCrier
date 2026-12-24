@@ -1762,8 +1762,10 @@ func (v *LogsView) buildMessageCellWithStyle(e eventlog.Entry, s float32, st ws.
 		}
 		langName := translate.LanguageName(srcLang)
 		targetLang := "en"
-		if v.session != nil && v.session.Config() != nil {
-			targetLang = config.NormalizeTranslationTargetLang(v.session.Config().Translation.TargetLang)
+		if v.session != nil {
+			if cfg := v.session.ConfigSnapshot(); cfg != nil {
+				targetLang = config.NormalizeTranslationTargetLang(cfg.Translation.TargetLang)
+			}
 		}
 
 		entryID := e.ID

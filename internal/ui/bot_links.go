@@ -805,7 +805,7 @@ func (v *BotTabView) navigateToLink(link botAssocLink) {
 		v.expandedActionGroups[strings.ToLower(strings.TrimSpace(found.Group))] = true
 		v.selectedActionID = found.ID
 		v.pendingScrollActionSidebar = true
-		v.refreshActions(v.currentConfig().Bot)
+		v.refreshActions(v.readConfig().Bot)
 		if v.actionsDetailScroll != nil {
 			v.actionsDetailScroll.ScrollToTop()
 		}
@@ -821,7 +821,7 @@ func (v *BotTabView) navigateToLink(link botAssocLink) {
 				if v.commandsBrowser != nil {
 					v.commandsBrowser.selectAndReveal(c.ID, c.Group)
 				}
-				v.refreshCommandsAndTriggers(v.currentConfig().Bot)
+				v.refreshCommandsAndTriggers(v.readConfig().Bot)
 				v.openCommandDialog(i)
 				return
 			}
@@ -838,7 +838,7 @@ func (v *BotTabView) navigateToLink(link botAssocLink) {
 				if v.voiceBrowser != nil {
 					v.voiceBrowser.selectAndReveal(vc.ID, vc.Group)
 				}
-				v.refreshTimersAndVoice(v.currentConfig().Bot)
+				v.refreshTimersAndVoice(v.readConfig().Bot)
 				v.openVoiceCmdDialog(i)
 				return
 			}
@@ -855,7 +855,7 @@ func (v *BotTabView) navigateToLink(link botAssocLink) {
 				if v.triggersBrowser != nil {
 					v.triggersBrowser.selectAndReveal(t.ID, t.Group)
 				}
-				v.refreshCommandsAndTriggers(v.currentConfig().Bot)
+				v.refreshCommandsAndTriggers(v.readConfig().Bot)
 				v.openTriggerDialog(i)
 				return
 			}
@@ -872,7 +872,7 @@ func (v *BotTabView) navigateToLink(link botAssocLink) {
 				if v.timersBrowser != nil {
 					v.timersBrowser.selectAndReveal(tm.ID, tm.Group)
 				}
-				v.refreshTimersAndVoice(v.currentConfig().Bot)
+				v.refreshTimersAndVoice(v.readConfig().Bot)
 				v.openTimerDialog(i)
 				return
 			}

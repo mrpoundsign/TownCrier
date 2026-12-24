@@ -265,7 +265,7 @@ func (v *BotTabView) copySubActionsToClipboard(steps []config.BotSubActionDef) b
 	case len(steps) > 1 && isPlainCommentStep(steps[0]):
 		v.reportStatus(fmt.Sprintf("Copied comment (%d steps) to clipboard.", len(steps)))
 	case len(steps) == 1:
-		v.reportStatus("Copied step to clipboard: " + truncateConfirmPreview(v.summarizeSubAction(v.currentConfig().Bot, steps[0]), 60))
+		v.reportStatus("Copied step to clipboard: " + truncateConfirmPreview(v.summarizeSubAction(v.readConfig().Bot, steps[0]), 60))
 	default:
 		v.reportStatus(fmt.Sprintf("Copied %d steps to clipboard.", len(steps)))
 	}

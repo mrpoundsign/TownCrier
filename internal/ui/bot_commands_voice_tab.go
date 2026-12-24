@@ -48,7 +48,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			{Key: "enabled", Label: "Enabled First"},
 		},
 		OnRefresh: func() {
-			v.refreshCommandsAndTriggers(v.currentConfig().Bot)
+			v.refreshCommandsAndTriggers(v.readConfig().Bot)
 		},
 	})
 	v.commandsBox = v.commandsBrowser.detailBox
@@ -80,7 +80,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 			{Key: "enabled", Label: "Enabled First"},
 		},
 		OnRefresh: func() {
-			v.refreshTimersAndVoice(v.currentConfig().Bot)
+			v.refreshTimersAndVoice(v.readConfig().Bot)
 		},
 	})
 	v.voiceCmdsBox = v.voiceBrowser.detailBox
@@ -357,7 +357,7 @@ func (v *BotTabView) applySTTStatusUI(speaking, transcribing bool, errText strin
 	case speaking:
 		v.voiceMonitorStatusLbl.SetText("Speaking...")
 	default:
-		if v.currentConfig().EffectiveVoiceDetectionEnabled() {
+		if v.readConfig().EffectiveVoiceDetectionEnabled() {
 			v.voiceMonitorStatusLbl.SetText("Listening")
 		} else {
 			v.voiceMonitorStatusLbl.SetText("Voice Detection Off")

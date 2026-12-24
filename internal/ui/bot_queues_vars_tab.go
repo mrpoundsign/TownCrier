@@ -67,7 +67,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 
 	varScopeSelect := widget.NewSelect(botOptionLabels(botGlobalVarScopeOptions), nil)
 	varScopeSelect.SetSelected(botOptionLabel(botGlobalVarScopeOptions, "global_persistent"))
-	existingVarGroups := botGroupNames(v.currentConfig().Bot.Variables, func(d config.BotVariableDef) string { return d.Group })
+	existingVarGroups := botGroupNames(v.readConfig().Bot.Variables, func(d config.BotVariableDef) string { return d.Group })
 	varGroupSelect := widget.NewSelectEntry(existingVarGroups)
 	varGroupSelect.SetPlaceHolder("Optional group")
 	v.varDeclareGroupSelect = varGroupSelect
@@ -257,7 +257,7 @@ func (v *BotTabView) buildQueuesAndVarsTab() fyne.CanvasObject {
 			{Key: "kind", Label: "Type (A–Z)"},
 		},
 		OnRefresh: func() {
-			v.refreshQueuesAndVars(v.currentConfig().Bot)
+			v.refreshQueuesAndVars(v.readConfig().Bot)
 		},
 		ShouldPreserveDetail: func(selectedID string) bool {
 			return v.isVarDirty(selectedID)

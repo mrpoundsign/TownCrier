@@ -22,7 +22,7 @@ import (
 func (v *LogsView) BuildRetentionCard() *SectionCard {
 	cfg := config.DefaultConfig()
 	if v.session != nil {
-		cfg = v.session.Config()
+		cfg = v.session.ConfigSnapshot()
 	}
 
 	v.enableLogCheck = widget.NewCheck("Enable Event Logging", func(checked bool) {
@@ -397,7 +397,7 @@ func (v *LogsView) ensureChatDisplayControls(cfg *config.Config) {
 func (v *LogsView) BuildChatDisplayCard() *SectionCard {
 	cfg := config.DefaultConfig()
 	if v.session != nil {
-		cfg = v.session.Config()
+		cfg = v.session.ConfigSnapshot()
 	}
 	v.ensureChatDisplayControls(cfg)
 	displayGroup := NewSubgroupBox(container.NewVBox(
@@ -565,8 +565,10 @@ func (v *LogsView) setCoalescingSTTBusyUI(busy bool) bool {
 	if v.coalesceSTTBtn != nil {
 		if busy {
 			v.coalesceSTTBtn.Disable()
-		} else if v.session != nil && v.session.Config() != nil && v.session.Config().Logging.Enabled {
-			v.coalesceSTTBtn.Enable()
+		} else if v.session != nil {
+			if cfg := v.session.ConfigSnapshot(); cfg != nil && cfg.Logging.Enabled {
+				v.coalesceSTTBtn.Enable()
+			}
 		}
 	}
 	return true
@@ -698,10 +700,13 @@ func (v *LogsView) SyncFromConfig() {
 	}
 	v.bus.RunUI(func() {
 		v.invalidateCachedLogConfig()
-		if v.session == nil || v.session.Config() == nil {
+		if v.session == nil {
 			return
 		}
-		cfg := v.session.Config()
+		cfg := v.session.ConfigSnapshot()
+		if cfg == nil {
+			return
+		}
 		v.initializing = true
 		defer func() { v.initializing = false }()
 

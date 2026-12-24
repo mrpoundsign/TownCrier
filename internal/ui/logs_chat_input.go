@@ -215,17 +215,22 @@ func (v *LogsView) effectiveShowChatInput() bool {
 	if v.presetShowChatInput {
 		return true
 	}
-	if v.session != nil && v.session.Config() != nil {
-		return v.session.Config().Logging.ShowChatInput
+	if v.session != nil {
+		if cfg := v.session.ConfigSnapshot(); cfg != nil {
+			return cfg.Logging.ShowChatInput
+		}
 	}
 	return false
 }
 
 func (v *LogsView) enabledChatTargetOptions() []chatTargetOption {
-	if v == nil || v.session == nil || v.session.Config() == nil {
+	if v == nil || v.session == nil {
 		return defaultChatTargetOptions()
 	}
-	cfg := v.session.Config()
+	cfg := v.session.ConfigSnapshot()
+	if cfg == nil {
+		return defaultChatTargetOptions()
+	}
 	candidates := []chatTargetOption{
 		{Key: "twitch", Label: "Twitch", MenuLabel: "Twitch", Icon: platformTargetIcon("twitch")},
 		{Key: "youtube", Label: "YouTube", MenuLabel: "YouTube", Icon: platformTargetIcon("youtube")},

@@ -367,7 +367,7 @@ func (v *BotTabView) OnEvent(ev UIEvent) {
 		if e.target != v {
 			return
 		}
-		v.refreshSBCSharpCard(v.currentConfig().Bot)
+		v.refreshSBCSharpCard(v.readConfig().Bot)
 	case botQueuesVarsRefreshEvent:
 		if e.target != v {
 			return
@@ -376,7 +376,7 @@ func (v *BotTabView) OnEvent(ev UIEvent) {
 		if v.varsBox == nil || !v.queuesTabActive.Load() || v.hasDirtyVars() {
 			return
 		}
-		v.refreshQueuesAndVars(v.currentConfig().Bot)
+		v.refreshQueuesAndVars(v.readConfig().Bot)
 	case botSTTStatusEvent:
 		if e.target != v {
 			return
@@ -433,6 +433,15 @@ func (v *BotTabView) currentConfig() *config.Config {
 	return v.session.Config()
 }
 
+// readConfig returns a shared immutable config snapshot for read-only UI inspections.
+// Callers must not mutate the returned Config or any of its nested slices or maps.
+func (v *BotTabView) readConfig() *config.Config {
+	if v.session == nil {
+		return config.DefaultConfig()
+	}
+	return v.session.ConfigSnapshot()
+}
+
 func (v *BotTabView) updateBotConfig(fn func(b *config.BotAutomationConfig)) error {
 	if v.session == nil {
 		return nil
@@ -477,7 +486,7 @@ func (v *BotTabView) Build() fyne.CanvasObject {
 		active := item == v.queuesTabItem
 		v.queuesTabActive.Store(active)
 		if active {
-			v.refreshQueuesAndVars(v.currentConfig().Bot)
+			v.refreshQueuesAndVars(v.readConfig().Bot)
 		}
 	}
 

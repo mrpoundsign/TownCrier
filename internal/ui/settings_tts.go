@@ -91,7 +91,7 @@ func ParseIdleTimeoutLabel(label string) int {
 }
 
 func (v *SettingsView) buildTTSOutputModeCard() *SectionCard {
-	cfg := v.currentConfig()
+	cfg := v.readConfig()
 	initialMode := config.NormalizeTTSOutputMode(cfg.TTS.OutputMode)
 	initialTimeout := cfg.TTS.IdleTimeoutSeconds
 	if initialTimeout <= 0 {
@@ -144,7 +144,7 @@ func (v *SettingsView) buildTTSOutputModeCard() *SectionCard {
 				v.idleTimeoutSelect.Disable()
 			}
 		}
-		v.setTTSModeBadge(mode, active, idle, v.currentConfig().TTS.IdleTimeoutSeconds)
+		v.setTTSModeBadge(mode, active, idle, v.readConfig().TTS.IdleTimeoutSeconds)
 		v.setStatus("TTS Output Mode set to " + FormatTTSOutputModeLabel(mode))
 	})
 	v.ttsOutputModeSelect.SetSelected(FormatTTSOutputModeLabel(initialMode))
@@ -160,7 +160,7 @@ func (v *SettingsView) buildTTSOutputModeCard() *SectionCard {
 		if v.session != nil {
 			v.session.EvaluateIdleState()
 		}
-		curMode := config.NormalizeTTSOutputMode(v.currentConfig().TTS.OutputMode)
+		curMode := config.NormalizeTTSOutputMode(v.readConfig().TTS.OutputMode)
 		active := curMode == config.TTSModeAlwaysOn
 		idle := false
 		if v.session != nil {
@@ -664,7 +664,7 @@ func (v *SettingsView) buildTTSCards() (*SectionCard, *SectionCard) {
 		return p.Description
 	}
 
-	v.modelUpdateStatuses = tts.InspectAllLocalModelStatuses(v.modelDir, v.currentConfig().TTS.NeedsKokoroFP32())
+	v.modelUpdateStatuses = tts.InspectAllLocalModelStatuses(v.modelDir, v.readConfig().TTS.NeedsKokoroFP32())
 	v.modelUpdatesStatusLbl = widget.NewLabel("")
 	v.modelUpdatesStatusLbl.Wrapping = fyne.TextWrapWord
 
@@ -1749,7 +1749,7 @@ func (v *SettingsView) reloadLocalTTSEngine(onDoneUI func()) {
 			if err == nil && eng != nil {
 				v.engine = eng
 				v.prevModels = slices.Clone(enabledModels)
-				v.prevPreset = v.currentConfig().TTS.Preset
+				v.prevPreset = v.readConfig().TTS.Preset
 				v.prevUseGPU = useGPU
 				v.prevComputeMode = computeMode
 			}

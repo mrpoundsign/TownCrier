@@ -100,7 +100,7 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 			clearBtn.Show()
 		}
 		clear(v.searchCollapsedActionGroups)
-		v.refreshActions(v.currentConfig().Bot)
+		v.refreshActions(v.readConfig().Bot)
 		if v.actionsSidebarList != nil {
 			v.actionsSidebarList.ScrollToTop()
 		} else if v.actionsSidebarScroll != nil {
@@ -110,7 +110,7 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 	v.actionsSearchEntry.OnSubmitted = func(_ string) {
 		if strings.TrimSpace(v.actionsSearchEntry.Text) != "" && v.firstVisibleActionID != "" {
 			v.selectedActionID = v.firstVisibleActionID
-			v.refreshActions(v.currentConfig().Bot)
+			v.refreshActions(v.readConfig().Bot)
 			if v.actionsDetailScroll != nil {
 				v.actionsDetailScroll.ScrollToTop()
 			}
@@ -657,7 +657,7 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 								v.expandedActionGroups[groupKey] = true
 							}
 						}
-						v.refreshActions(v.currentConfig().Bot)
+						v.refreshActions(v.readConfig().Bot)
 					},
 				})
 
@@ -676,7 +676,7 @@ func (v *BotTabView) refreshActions(b config.BotAutomationConfig) {
 							badge:      strconv.Itoa(len(a.SubActions)),
 							onTap: func() {
 								v.selectedActionID = actID
-								v.refreshActions(v.currentConfig().Bot)
+								v.refreshActions(v.readConfig().Bot)
 								if v.actionsDetailScroll != nil {
 									v.actionsDetailScroll.ScrollToTop()
 								}
@@ -1678,7 +1678,7 @@ func (v *BotTabView) openActionDialog(idx int) {
 			v.selectedActionID = cur.ID
 			v.pendingScrollActionSidebar = true
 		} else if v.actionsSearchEntry != nil && strings.TrimSpace(v.actionsSearchEntry.Text) != "" {
-			nextActions := slices.Clone(v.currentConfig().Bot.Actions)
+			nextActions := slices.Clone(v.readConfig().Bot.Actions)
 			if idx < len(nextActions) {
 				nextActions[idx] = cur
 			}

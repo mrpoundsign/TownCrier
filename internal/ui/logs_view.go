@@ -692,7 +692,7 @@ func (v *LogsView) onTabSelectedUI() {
 	}
 	if v.hideBots && v.session != nil {
 		v.invalidateCachedLogConfig()
-		curExcl := v.excludedBotUsers(v.session.Config())
+		curExcl := v.excludedBotUsers(v.session.ConfigSnapshot())
 		if !slices.Equal(curExcl, v.lastExcludedUsers) {
 			v.runAsyncQueryUI()
 		}
@@ -859,7 +859,7 @@ func (v *LogsView) defaultLogScrollDirection() string {
 		return v.cachedScrollDir
 	}
 	dir := config.ScrollDirectionDown
-	if cfg := v.session.Config(); cfg != nil {
+	if cfg := v.session.ConfigSnapshot(); cfg != nil {
 		dir = config.NormalizeLogScrollDirection(cfg.Logging.ChatScrollDirection)
 	}
 	v.cachedScrollDir = dir
@@ -882,8 +882,10 @@ func (v *LogsView) isScrollUp() bool {
 }
 
 func (v *LogsView) defaultLogSummaryPosition() string {
-	if v != nil && v.session != nil && v.session.Config() != nil {
-		return config.NormalizeLogSummaryPosition(v.session.Config().Logging.SummaryPosition)
+	if v != nil && v.session != nil {
+		if cfg := v.session.ConfigSnapshot(); cfg != nil {
+			return config.NormalizeLogSummaryPosition(cfg.Logging.SummaryPosition)
+		}
 	}
 	return config.SummaryPositionTop
 }
@@ -906,7 +908,7 @@ func (v *LogsView) defaultLogGroupMessages() bool {
 		return v.cachedGroupMessages
 	}
 	enabled := false
-	if cfg := v.session.Config(); cfg != nil {
+	if cfg := v.session.ConfigSnapshot(); cfg != nil {
 		enabled = cfg.Logging.GroupConsecutiveMessages
 	}
 	v.cachedGroupMessages = enabled
@@ -1042,7 +1044,7 @@ func (v *LogsView) resolveLogStyleAndOpts() (ws.ChatTTSOverlayStyle, logTableCol
 
 	var st ws.ChatTTSOverlayStyle
 	if v.session != nil {
-		if cfg := v.session.Config(); cfg != nil {
+		if cfg := v.session.ConfigSnapshot(); cfg != nil {
 			if cfg.Logging.EffectiveUseChatOverlayStyle() {
 				st = ws.ParseChatTTSOverlayStyle(cfg.WebSocket.OverlayStyleJSON).EffectiveChatStyle()
 			} else {
@@ -1373,7 +1375,7 @@ func (v *LogsView) Build() fyne.CanvasObject {
 
 		loggingEnabled := true
 		if v.session != nil {
-			loggingEnabled = v.session.Config().Logging.Enabled
+			loggingEnabled = v.session.ConfigSnapshot().Logging.Enabled
 		}
 		if !loggingEnabled {
 			v.disabledBanner.Show()

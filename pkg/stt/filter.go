@@ -3,10 +3,9 @@ package stt
 import (
 	"slices"
 	"strings"
-	"sync"
 	"unicode"
 
-	"github.com/pemistahl/lingua-go"
+	"github.com/mrpoundsign/TownCrier/pkg/translate"
 )
 
 // exactHallucinations lists normalized lowercase punctuation-stripped phrases that Whisper
@@ -289,45 +288,6 @@ func hasTagalogLexicalSignal(text string) bool {
 	return hits >= 2
 }
 
-var sttLinguaByISO = map[string]lingua.Language{
-	"en": lingua.English,
-	"tl": lingua.Tagalog,
-	"ja": lingua.Japanese,
-	"es": lingua.Spanish,
-	"fr": lingua.French,
-	"de": lingua.German,
-	"it": lingua.Italian,
-	"pt": lingua.Portuguese,
-	"ko": lingua.Korean,
-	"zh": lingua.Chinese,
-	"ru": lingua.Russian,
-	"hi": lingua.Hindi,
-	"id": lingua.Indonesian,
-	"vi": lingua.Vietnamese,
-	"th": lingua.Thai,
-	"ar": lingua.Arabic,
-	"nl": lingua.Dutch,
-	"pl": lingua.Polish,
-	"tr": lingua.Turkish,
-	"uk": lingua.Ukrainian,
-}
-
-var (
-	sttLinguaOnce     sync.Once
-	sttLinguaDetector lingua.LanguageDetector
-)
-
-func getSTTLinguaDetector() lingua.LanguageDetector {
-	sttLinguaOnce.Do(func() {
-		langs := make([]lingua.Language, 0, len(sttLinguaByISO))
-		for _, lang := range sttLinguaByISO {
-			langs = append(langs, lang)
-		}
-		sttLinguaDetector = lingua.NewLanguageDetectorBuilder().FromLanguages(langs...).Build()
-	})
-	return sttLinguaDetector
-}
-
 func hasSpanishLexicalSignal(text string) bool {
 	lower := strings.ToLower(text)
 	if strings.ContainsAny(lower, "ñ¿¡") {
@@ -351,12 +311,11 @@ func detectTextLangInAllowed(text string, allowed []string) string {
 	if (len(allowed) == 0 || slices.Contains(allowed, "es")) && hasSpanishLexicalSignal(text) {
 		return "es"
 	}
-	values := getSTTLinguaDetector().ComputeLanguageConfidenceValues(text)
-	for _, v := range values {
-		if v.Value() < 0.35 {
+	for _, v := range translate.DetectLanguageConfidences(text) {
+		if v.Confidence < 0.35 {
 			break
 		}
-		iso := NormalizeSpokenLang(strings.ToLower(v.Language().IsoCode639_1().String()))
+		iso := NormalizeSpokenLang(v.ISO)
 		if iso != "" && (len(allowed) == 0 || slices.Contains(allowed, iso)) {
 			return iso
 		}

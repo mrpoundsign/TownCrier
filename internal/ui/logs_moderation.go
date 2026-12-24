@@ -1079,14 +1079,16 @@ func (v *LogsView) openUserModerationModal(e eventlog.Entry) dialog.Dialog {
 			pill = NewBadgePill("● Local TTS: Allowed", badgeEmerald)
 		}
 		footerObjs := []fyne.CanvasObject{pill}
-		if v.session != nil && v.session.Config() != nil {
-			if vc, ok := config.LookupViewer(v.session.Config().Viewers, e.Platform, e.UserID, uName); ok && vc.Voice != "" {
-				vLbl := canvas.NewText("Voice:", color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF})
-				vLbl.TextSize = 12.5
-				vVal := canvas.NewText(cleanVoiceDisplayName(vc.Voice), colorChromeWhite)
-				vVal.TextStyle = fyne.TextStyle{Bold: true}
-				vVal.TextSize = 12.5
-				footerObjs = append(footerObjs, newPaddingBox(10, 0, 0, 0, container.NewHBox(container.NewCenter(vLbl), container.NewCenter(vVal))))
+		if v.session != nil {
+			if cfg := v.session.ConfigSnapshot(); cfg != nil {
+				if vc, ok := config.LookupViewer(cfg.Viewers, e.Platform, e.UserID, uName); ok && vc.Voice != "" {
+					vLbl := canvas.NewText("Voice:", color.NRGBA{R: 0x94, G: 0xA3, B: 0xB8, A: 0xFF})
+					vLbl.TextSize = 12.5
+					vVal := canvas.NewText(cleanVoiceDisplayName(vc.Voice), colorChromeWhite)
+					vVal.TextStyle = fyne.TextStyle{Bold: true}
+					vVal.TextSize = 12.5
+					footerObjs = append(footerObjs, newPaddingBox(10, 0, 0, 0, container.NewHBox(container.NewCenter(vLbl), container.NewCenter(vVal))))
+				}
 			}
 		}
 		ttsStatusSlot.Objects = footerObjs

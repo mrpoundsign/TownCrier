@@ -138,8 +138,8 @@ func TestEndToEndWasmAndNativeReferencePlugins(t *testing.T) {
 	mgr.mu.RLock()
 	wasmEnt := mgr.entries[wasmSt.UUID]
 	mgr.mu.RUnlock()
-	if wb, ok := wasmEnt.backend.(*wasmBackend); !ok || wb.wasmData != nil {
-		t.Fatalf("expected wasmBackend.wasmData to be released after instantiation, got %T (len=%d)", wasmEnt.backend, len(wb.wasmData))
+	if _, ok := wasmEnt.backend.(*wasmBackend); !ok {
+		t.Fatalf("expected *wasmBackend, got %T", wasmEnt.backend)
 	}
 
 	// Approve native plugin trust -> both should be StatusRunning

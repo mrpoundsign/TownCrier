@@ -165,7 +165,7 @@ func (s *Session) syncWSServer(cfg *config.Config) {
 }
 
 func (s *Session) wsBindState() (bindHost, prefOverlayHost string, port int, token string, loopbackBound bool) {
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	bindHost = config.DefaultWebSocketHost
 	port = config.DefaultWebSocketPort
 	if cfg != nil {
@@ -851,7 +851,7 @@ func (s *Session) SpeakCustom(req ws.SpeakRequest) error {
 	if text == "" {
 		return errors.New("speak text cannot be empty")
 	}
-	cfg := s.Config()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil || !cfg.TTS.Enabled {
 		return errors.New("TTS is disabled")
 	}

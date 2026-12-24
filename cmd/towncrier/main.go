@@ -106,10 +106,50 @@ func main() {
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(50)
 	}
+	if os.Getenv("FYNE_CACHE") == "" {
+		_ = os.Setenv("FYNE_CACHE", "15s")
+	}
 	if err := run(); err != nil {
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+const (
+	idleHeapReclaimThreshold = 32 * 1024 * 1024
+	idleHeapReclaimInterval  = 2 * time.Minute
+)
+
+// startIdleMemoryReclaimer returns freed Go heap spans to the OS after initial startup
+// settles (t+10s, t+30s) and periodically when idle unreleased heap exceeds 32 MiB.
+func startIdleMemoryReclaimer(ctx context.Context) {
+	go func() {
+		for _, delay := range []time.Duration{10 * time.Second, 20 * time.Second} {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+				tts.ReclaimOSMemory()
+			}
+		}
+
+		ticker := time.NewTicker(idleHeapReclaimInterval)
+		defer ticker.Stop()
+		var ms runtime.MemStats
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runtime.ReadMemStats(&ms)
+				if ms.HeapIdle > ms.HeapReleased && ms.HeapIdle-ms.HeapReleased > idleHeapReclaimThreshold {
+					debug.FreeOSMemory()
+				}
+			}
+		}
+	}()
 }
 
 func run() error {
@@ -236,6 +276,9 @@ func run() error {
 			preCfg = loadedPreCfg
 		}
 	}
+
+	reclaimCtx, cancelReclaim := context.WithCancel(context.Background())
+	defer cancelReclaim()
 
 	if os.Getenv("FYNE_DISABLE_DPI_DETECTION") == "" && os.Getenv("FYNE_SCALE") == "" {
 		initialScale := ui.UIScale100
@@ -746,10 +789,7 @@ func run() error {
 				launchWinClosed.Store(true)
 				launchWin.Close()
 				log.Println("Launch window closed.")
-				go func() {
-					time.Sleep(2 * time.Second)
-					tts.ReclaimOSMemory()
-				}()
+				startIdleMemoryReclaimer(reclaimCtx)
 			})
 		}
 
@@ -758,6 +798,7 @@ func run() error {
 
 	log.Println("Entering Fyne event loop...")
 	myApp.Run()
+	cancelReclaim()
 	ui.NotifyAppLoopExited()
 	log.Println("Fyne event loop terminated. Shutting down subsystems...")
 

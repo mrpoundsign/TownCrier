@@ -431,7 +431,7 @@ type VoiceSpeedField struct {
 
 func resolveInitialVoiceID(session *app.Session, voiceID string) string {
 	if strings.TrimSpace(voiceID) == "" && session != nil {
-		cfg := session.Config()
+		cfg := session.ConfigSnapshot()
 		if strings.TrimSpace(cfg.GlobalChatRules.DefaultVoice) != "" {
 			return tts.VoiceIDFromLabel(cfg.GlobalChatRules.DefaultVoice)
 		}
@@ -570,7 +570,7 @@ func NewVoiceSpeedPitchField(
 	f.EditBtn = widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
 		var enabledModels []string
 		if f.session != nil {
-			enabledModels = f.session.Config().TTS.EffectiveEnabledModels()
+			enabledModels = f.session.ConfigSnapshot().TTS.EffectiveEnabledModels()
 		}
 		baseSpd, isMult := f.effectiveBaseSpeed()
 		basePitch := f.effectiveBasePitch()
@@ -685,7 +685,7 @@ func ShowVoiceSpeedDialogOnOutput(
 ) {
 	var enabledModels []string
 	if session != nil {
-		enabledModels = session.Config().TTS.EffectiveEnabledModels()
+		enabledModels = session.ConfigSnapshot().TTS.EffectiveEnabledModels()
 	}
 	showVoiceSpeedDialogInternal(w, session, enabledModels, true, false, false, 1.0, 0, outputID, title, initialVoice, initialSpeed, 0, func(voiceID string, speed, _ float32) {
 		if onSave != nil {
@@ -709,7 +709,7 @@ func ShowVoiceSpeedPitchDialogOnOutput(
 ) {
 	var enabledModels []string
 	if session != nil {
-		enabledModels = session.Config().TTS.EffectiveEnabledModels()
+		enabledModels = session.ConfigSnapshot().TTS.EffectiveEnabledModels()
 	}
 	showVoiceSpeedDialogInternal(w, session, enabledModels, true, false, true, 1.0, 0, outputID, title, initialVoice, initialSpeed, initialPitch, onSave, onStatus)
 }
@@ -1480,8 +1480,10 @@ func ShowPermittedVoicesDialog(
 			var prevBtn *widget.Button
 			prevBtn = widget.NewButtonWithIcon("Preview", theme.MediaPlayIcon(), func() {
 				previewSpeed := float32(1.0)
-				if session != nil && session.Config() != nil && session.Config().GlobalChatRules.DefaultSpeed > 0 {
-					previewSpeed = session.Config().GlobalChatRules.DefaultSpeed
+				if session != nil {
+					if cfg := session.ConfigSnapshot(); cfg != nil && cfg.GlobalChatRules.DefaultSpeed > 0 {
+						previewSpeed = cfg.GlobalChatRules.DefaultSpeed
+					}
 				}
 				SynthesizeAndPlayPreview(session, defaultPreviewSampleText, vid, previewSpeed, prevBtn, onStatus)
 			})
@@ -1725,8 +1727,10 @@ func ShowAutoBlendsDialog(
 			var prevBtn *widget.Button
 			prevBtn = widget.NewButtonWithIcon("Preview", theme.MediaPlayIcon(), func() {
 				previewSpeed := float32(1.0)
-				if session != nil && session.Config() != nil && session.Config().GlobalChatRules.DefaultSpeed > 0 {
-					previewSpeed = session.Config().GlobalChatRules.DefaultSpeed
+				if session != nil {
+					if cfg := session.ConfigSnapshot(); cfg != nil && cfg.GlobalChatRules.DefaultSpeed > 0 {
+						previewSpeed = cfg.GlobalChatRules.DefaultSpeed
+					}
 				}
 				SynthesizeAndPlayPreview(session, defaultPreviewSampleText, vid, previewSpeed, prevBtn, onStatus)
 			})

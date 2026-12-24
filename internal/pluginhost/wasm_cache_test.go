@@ -454,3 +454,51 @@ func countHexCacheFiles(t *testing.T, dir string) int {
 	}
 	return count
 }
+
+func TestWasmMemoryHintCache_PersistClampAndDelete(t *testing.T) {
+	t.Parallel()
+
+	cacheDir := t.TempDir()
+	mgr := NewManager(Options{
+		WasmCacheDir: cacheDir,
+		KVDBPath:     ":memory:",
+		Secrets:      secrets.NewMemoryStore(),
+	})
+	defer func() { _ = mgr.Close() }()
+
+	hashA := strings.Repeat("a", 64)
+	hashB := strings.Repeat("b", 64)
+
+	require.Equal(t, uint32(defaultWasmMemoryMB), mgr.wasmMemoryHintMB(hashA))
+	require.Equal(t, uint32(defaultWasmMemoryMB), mgr.wasmMemoryHintMB("not-a-hash"))
+
+	// Clamps above maxWasmMemoryMB and ignores invalid keys.
+	mgr.setWasmMemoryHintMB(hashA, 512)
+	mgr.setWasmMemoryHintMB(hashB, 96)
+	mgr.setWasmMemoryHintMB("bad-key", 128)
+	require.Equal(t, uint32(maxWasmMemoryMB), mgr.wasmMemoryHintMB(hashA))
+	require.Equal(t, uint32(96), mgr.wasmMemoryHintMB(hashB))
+
+	// Fresh Manager reloads persisted hints from mem_hints.json.
+	mgr2 := NewManager(Options{
+		WasmCacheDir: cacheDir,
+		KVDBPath:     ":memory:",
+		Secrets:      secrets.NewMemoryStore(),
+	})
+	defer func() { _ = mgr2.Close() }()
+	require.Equal(t, uint32(maxWasmMemoryMB), mgr2.wasmMemoryHintMB(hashA))
+	require.Equal(t, uint32(96), mgr2.wasmMemoryHintMB(hashB))
+
+	// Setting back to default removes the entry and persists.
+	mgr2.setWasmMemoryHintMB(hashB, defaultWasmMemoryMB)
+	require.Equal(t, uint32(defaultWasmMemoryMB), mgr2.wasmMemoryHintMB(hashB))
+
+	mgr3 := NewManager(Options{
+		WasmCacheDir: cacheDir,
+		KVDBPath:     ":memory:",
+		Secrets:      secrets.NewMemoryStore(),
+	})
+	defer func() { _ = mgr3.Close() }()
+	require.Equal(t, uint32(defaultWasmMemoryMB), mgr3.wasmMemoryHintMB(hashB))
+	require.Equal(t, uint32(maxWasmMemoryMB), mgr3.wasmMemoryHintMB(hashA))
+}

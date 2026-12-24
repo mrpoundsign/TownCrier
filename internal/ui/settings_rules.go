@@ -609,7 +609,7 @@ func (v *SettingsView) buildRulesCards() (*SectionCard, *SectionCard) {
 			return
 		}
 		cnt := config.NormalizeAutoBlendCount(int(math.Round(val)))
-		prev := v.currentConfig().GlobalChatRules.AutoBlendCount
+		prev := v.readConfig().GlobalChatRules.AutoBlendCount
 		v.updateConfig(func(c *config.Config) {
 			c.GlobalChatRules.AutoBlendCount = cnt
 		})
@@ -1018,7 +1018,7 @@ func (v *SettingsView) buildSafetyCard() *SectionCard {
 	)
 
 	refreshWords = func() {
-		words := v.currentConfig().Safety.BlockedWords
+		words := v.readConfig().Safety.BlockedWords
 		if len(words) == 0 {
 			wordEmptyLbl.Show()
 		} else {
@@ -1260,7 +1260,7 @@ func (v *SettingsView) buildBotsCard() *SectionCard {
 		nil,
 	)
 	refreshBots = func() {
-		customBots := v.currentConfig().Bots.CustomBots
+		customBots := v.readConfig().Bots.CustomBots
 		if len(customBots) == 0 {
 			botEmptyLbl.Show()
 		} else {
