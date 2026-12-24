@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1552,11 +1553,17 @@ func (v *SettingsView) rollbackTTSConfigWithDir(mySeq uint64, modelDir string, p
 		return
 	}
 	eng, err := tts.NewMultiEngineWithComputeMode(modelDir, prevModels, threads, normPrevMode, maxClause, idleMin)
-	v.ensureBus().Post(func() {
-		if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+	var closeEngOnce sync.Once
+	closeEng := func() {
+		closeEngOnce.Do(func() {
 			if eng != nil {
 				_ = eng.Close()
 			}
+		})
+	}
+	v.ensureBus().PostOrDrop(func() {
+		if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+			closeEng()
 			return
 		}
 		if err == nil && eng != nil {
@@ -1569,7 +1576,7 @@ func (v *SettingsView) rollbackTTSConfigWithDir(mySeq uint64, modelDir string, p
 				v.session.SetEngine(eng)
 			}
 		}
-	})
+	}, closeEng)
 }
 
 func (v *SettingsView) reloadTTSEngine(onDoneUI func()) {
@@ -1725,12 +1732,18 @@ func (v *SettingsView) reloadLocalTTSEngine(onDoneUI func()) {
 			autoBlendCount,
 		))
 		eng, err := tts.NewMultiEngineWithComputeMode(modelDir, enabledModels, threads, computeMode, maxClause, idleMin)
-
-		v.ensureBus().Post(func() {
-			if v.reloadSeq.Load() != mySeq || v.closed.Load() {
+		var closeEngOnce sync.Once
+		closeEng := func() {
+			closeEngOnce.Do(func() {
 				if eng != nil {
 					_ = eng.Close()
 				}
+			})
+		}
+
+		v.ensureBus().PostOrDrop(func() {
+			if v.reloadSeq.Load() != mySeq || v.closed.Load() {
+				closeEng()
 				return
 			}
 			if err == nil && eng != nil {
@@ -1759,7 +1772,7 @@ func (v *SettingsView) reloadLocalTTSEngine(onDoneUI func()) {
 				}
 				v.setStatus("TTS engine reloaded: " + eng.Provider())
 			}
-		})
+		}, closeEng)
 		return nil
 	})
 }
@@ -1828,11 +1841,17 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 				return
 			}
 			eng, err := tts.NewMultiEngineWithComputeMode(modelDir, enabledModels, threads, computeMode, maxClause, idleMin)
-			v.ensureBus().Post(func() {
-				if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+			var closeEngOnce sync.Once
+			closeEng := func() {
+				closeEngOnce.Do(func() {
 					if eng != nil {
 						_ = eng.Close()
 					}
+				})
+			}
+			v.ensureBus().PostOrDrop(func() {
+				if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+					closeEng()
 					return
 				}
 				if err == nil && eng != nil {
@@ -1841,7 +1860,7 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 						v.session.SetEngine(eng)
 					}
 				}
-			})
+			}, closeEng)
 		}
 
 		// Force-download and replace each outdated model pack
@@ -1917,11 +1936,17 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 			eng, engErr = tts.NewMultiEngineWithComputeMode(modelDir, enabledModels, threads, computeMode, maxClause, idleMin)
 		}
 
-		finishUI := func() {
-			if v.closed.Load() {
+		var closeEngOnce sync.Once
+		closeEng := func() {
+			closeEngOnce.Do(func() {
 				if eng != nil {
 					_ = eng.Close()
 				}
+			})
+		}
+		finishUI := func() {
+			if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+				closeEng()
 				return
 			}
 			v.modelUpdateStatuses = updatedStatuses
@@ -1947,7 +1972,7 @@ func (v *SettingsView) updateOutdatedModels(outdated []string, onDoneUI func()) 
 		if testing.Testing() {
 			finishUI()
 		} else {
-			v.ensureBus().Post(finishUI)
+			v.ensureBus().PostOrDrop(finishUI, closeEng)
 		}
 		return nil
 	}

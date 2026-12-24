@@ -1398,6 +1398,7 @@ func (e *overlayCanvasEditor) resetToDefaults() {
 	if e.tasks != nil {
 		e.tasks.CancelKey("save")
 	}
+	e.pendingSave.Store(nil)
 
 	e.canvasW = 1920
 	e.canvasH = 1080
@@ -1480,7 +1481,7 @@ func (e *overlayCanvasEditor) persistSnapshot(w, h int, layoutJSON, statusMsg st
 						}
 					})
 				}
-			} else {
+			} else if !e.closed.Load() {
 				e.settings.setStatus(statusMsg)
 			}
 		}

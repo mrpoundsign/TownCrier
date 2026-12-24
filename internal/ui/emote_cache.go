@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -33,12 +34,16 @@ const (
 )
 
 var (
-	defaultEmoteCacheOnce sync.Once
-	defaultEmoteCacheInst *EmoteCache
+	defaultEmoteCacheOnce     sync.Once
+	defaultEmoteCacheInst     *EmoteCache
+	defaultEmoteCacheOverride atomic.Pointer[EmoteCache]
 )
 
 // DefaultEmoteCache returns the process-wide shared emote image cache.
 func DefaultEmoteCache() *EmoteCache {
+	if ov := defaultEmoteCacheOverride.Load(); ov != nil {
+		return ov
+	}
 	defaultEmoteCacheOnce.Do(func() {
 		cacheDir := ""
 		if base, err := os.UserCacheDir(); err == nil && base != "" {

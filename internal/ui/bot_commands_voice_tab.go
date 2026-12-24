@@ -246,6 +246,7 @@ func (v *BotTabView) buildCommandsAndVoiceTab() fyne.CanvasObject {
 
 	v.voiceMonitorStatusLbl = widget.NewLabel("Waiting for speech")
 	clearFeedBtn := widget.NewButton("Clear Feed", func() {
+		v.voiceFeedGen.Add(1)
 		if v.session != nil {
 			v.session.ClearRecentVoiceTranscripts()
 		}
@@ -369,7 +370,11 @@ func (v *BotTabView) SyncVoiceTranscript(ev bot.VoiceTranscriptEvent) {
 	if v == nil || v.closed.Load() {
 		return
 	}
-	v.ensureBus().Emit(botVoiceTranscriptEvent{target: v, ev: ev})
+	v.ensureBus().Emit(botVoiceTranscriptEvent{
+		target: v,
+		ev:     ev,
+		gen:    v.voiceFeedGen.Load(),
+	})
 }
 
 func (v *BotTabView) refreshVoiceTranscriptFeed() {

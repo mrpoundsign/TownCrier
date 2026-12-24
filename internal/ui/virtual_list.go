@@ -189,7 +189,6 @@ func (vl *VirtualList) ScrollToIndex(id int) {
 		return
 	}
 	top := vl.yTops[id]
-	bottom := top + vl.heights[id]
 	pad := vl.rowGap()
 	if vl.scroller.Size().Height <= 0 {
 		vl.scroller.Offset = fyne.NewPos(0, max(top-pad, 0))
@@ -198,15 +197,36 @@ func (vl *VirtualList) ScrollToIndex(id int) {
 		return
 	}
 	vpH := vl.effectiveViewportHeight()
-	curY := vl.scroller.Offset.Y
-	switch {
-	case top < curY:
-		vl.SetScrollOffset(fyne.NewPos(0, max(top-pad, 0)))
-	case bottom > curY+vpH:
-		vl.SetScrollOffset(fyne.NewPos(0, max(bottom-vpH+pad, 0)))
-	case wasRecycled:
-		vl.syncVisible(false)
-		vl.scroller.Refresh()
+	for pass := range 4 {
+		vl.ensureMetrics(vl.effectiveWidth())
+		if id >= len(vl.yTops) {
+			break
+		}
+		top = vl.yTops[id]
+		bottom := top + vl.heights[id]
+		curY := vl.scroller.Offset.Y
+		var targetY float32
+		needMove := false
+		switch {
+		case top < curY:
+			targetY = max(top-pad, 0)
+			needMove = true
+		case bottom > curY+vpH:
+			targetY = max(bottom-vpH+pad, 0)
+			needMove = true
+		}
+		if !needMove {
+			if pass == 0 && wasRecycled {
+				vl.syncVisible(false)
+				vl.scroller.Refresh()
+			}
+			break
+		}
+		prevY := vl.scroller.Offset.Y
+		vl.SetScrollOffset(fyne.NewPos(0, targetY))
+		if vl.scroller.Offset.Y == prevY && pass > 0 {
+			break
+		}
 	}
 }
 

@@ -199,6 +199,57 @@ type uiPostEvent struct {
 
 func (uiPostEvent) uiEvent() {}
 
+// uiGuardedEvent wraps a TaskRunner keyed event so its generation token is re-validated
+// on the UI thread at delivery time (after any superseding RunLatest/RunDebounced/RunCoalesced,
+// CancelKey, or Close) and its pending-delivery bookkeeping / onDrop cleanup runs exactly once.
+type uiGuardedEvent struct {
+	ev      UIEvent
+	isValid func() bool
+	done    func()
+}
+
+func (uiGuardedEvent) uiEvent() {}
+
+func (g uiGuardedEvent) drop() {
+	if g.done != nil {
+		g.done()
+	}
+	if dropFn := eventDropHook(g.ev); dropFn != nil {
+		dropFn()
+	}
+}
+
+type uiGuardedCoalescingEvent struct {
+	uiGuardedEvent
+	key string
+}
+
+func (g uiGuardedCoalescingEvent) CoalesceKey() string { return g.key }
+
+func eventDropHook(ev UIEvent) func() {
+	switch e := ev.(type) {
+	case uiPostEvent:
+		return e.onDrop
+	case uiGuardedEvent:
+		return e.drop
+	case uiGuardedCoalescingEvent:
+		return e.drop
+	default:
+		return nil
+	}
+}
+
+func unwrapGuardedEvent(ev UIEvent) (uiGuardedEvent, bool) {
+	switch e := ev.(type) {
+	case uiGuardedEvent:
+		return e, true
+	case uiGuardedCoalescingEvent:
+		return e.uiGuardedEvent, true
+	default:
+		return uiGuardedEvent{}, false
+	}
+}
+
 // Post queues fn to execute on the Fyne UI thread inside the next UIBus batch drain.
 // Safe to call concurrently from background goroutines (asset fetchers, timers).
 func (b *UIBus) Post(fn func()) {
@@ -226,15 +277,21 @@ func (b *UIBus) PostOrDrop(fn, onDrop func()) {
 // Emit is safe to call concurrently from any goroutine and never blocks on UI work
 // when coalescing or sync mode is active.
 func (b *UIBus) Emit(ev UIEvent) {
-	if b == nil || ev == nil {
+	if ev == nil {
+		return
+	}
+	if b == nil {
+		if dropFn := eventDropHook(ev); dropFn != nil {
+			dropFn()
+		}
 		return
 	}
 
 	b.mu.Lock()
 	if b.closed.Load() {
 		b.mu.Unlock()
-		if post, ok := ev.(uiPostEvent); ok && post.onDrop != nil {
-			post.onDrop()
+		if dropFn := eventDropHook(ev); dropFn != nil {
+			dropFn()
 		}
 		return
 	}
@@ -322,6 +379,7 @@ func (b *UIBus) enqueueLocked(ev UIEvent) (droppedOnDrop func()) {
 		if key := ce.CoalesceKey(); key != "" {
 			if oldIdx, exists := b.coalescedIdx[key]; exists {
 				if oldIdx >= 0 && oldIdx < len(b.queue) {
+					droppedOnDrop = eventDropHook(b.queue[oldIdx].ev)
 					b.queue[oldIdx].ev = nil
 				}
 				b.coalescedCount.Add(1)
@@ -329,7 +387,7 @@ func (b *UIBus) enqueueLocked(ev UIEvent) (droppedOnDrop func()) {
 			b.coalescedIdx[key] = len(b.queue)
 			b.queue = append(b.queue, uiQueueEntry{ev: ev, coalesced: true})
 			b.compactQueueLocked()
-			return nil
+			return droppedOnDrop
 		}
 	}
 
@@ -337,9 +395,7 @@ func (b *UIBus) enqueueLocked(ev UIEvent) (droppedOnDrop func()) {
 		// Drop oldest live discrete event to keep the queue bounded and non-blocking.
 		for i := b.dropCursor; i < len(b.queue); i++ {
 			if b.queue[i].ev != nil && !b.queue[i].coalesced {
-				if post, ok := b.queue[i].ev.(uiPostEvent); ok && post.onDrop != nil {
-					droppedOnDrop = post.onDrop
-				}
+				droppedOnDrop = eventDropHook(b.queue[i].ev)
 				b.queue[i].ev = nil
 				b.discreteCount--
 				b.dropCursor = i + 1
@@ -515,9 +571,33 @@ func (b *UIBus) deliverBatch(batch []UIEvent, subs []uiBusSubscriber) {
 	if len(batch) == 0 {
 		return
 	}
-	i := 0
-	for i < len(batch) {
-		if post, ok := batch[i].(uiPostEvent); ok {
+	var pendingEvents []UIEvent
+	flushEvents := func() {
+		if len(pendingEvents) == 0 {
+			return
+		}
+		if !b.closed.Load() && len(subs) > 0 {
+			b.deliverEvents(pendingEvents, subs)
+		}
+		pendingEvents = pendingEvents[:0]
+	}
+
+	for _, raw := range batch {
+		ev := raw
+		if g, ok := unwrapGuardedEvent(ev); ok {
+			if g.done != nil {
+				g.done()
+			}
+			if b.closed.Load() || (g.isValid != nil && !g.isValid()) {
+				if dropFn := eventDropHook(g.ev); dropFn != nil {
+					dropFn()
+				}
+				continue
+			}
+			ev = g.ev
+		}
+		if post, ok := ev.(uiPostEvent); ok {
+			flushEvents()
 			if b.closed.Load() {
 				if post.onDrop != nil {
 					post.onDrop()
@@ -525,20 +605,13 @@ func (b *UIBus) deliverBatch(batch []UIEvent, subs []uiBusSubscriber) {
 			} else if post.fn != nil {
 				post.fn()
 			}
-			i++
 			continue
 		}
-		start := i
-		for i < len(batch) {
-			if _, ok := batch[i].(uiPostEvent); ok {
-				break
-			}
-			i++
-		}
-		if !b.closed.Load() && len(subs) > 0 {
-			b.deliverEvents(batch[start:i], subs)
+		if ev != nil {
+			pendingEvents = append(pendingEvents, ev)
 		}
 	}
+	flushEvents()
 }
 
 func (b *UIBus) deliverEvents(batch []UIEvent, subs []uiBusSubscriber) {
@@ -700,8 +773,8 @@ func (b *UIBus) Close() {
 	b.scheduled = false
 	var dropped []func()
 	for _, entry := range b.queue {
-		if post, ok := entry.ev.(uiPostEvent); ok && post.onDrop != nil {
-			dropped = append(dropped, post.onDrop)
+		if dropFn := eventDropHook(entry.ev); dropFn != nil {
+			dropped = append(dropped, dropFn)
 		}
 	}
 	clear(b.queue)
@@ -737,10 +810,11 @@ type TaskRunner struct {
 }
 
 type keyedTaskState struct {
-	timerGen uint64
-	runGen   uint64
-	timer    *time.Timer
-	cancel   context.CancelFunc
+	timerGen          uint64
+	runGen            uint64
+	pendingDeliveries int
+	timer             *time.Timer
+	cancel            context.CancelFunc
 }
 
 // NewTaskRunner creates a TaskRunner whose lifetime is bounded by parent (or context.Background() if nil).
@@ -779,8 +853,15 @@ func (r *TaskRunner) Run(fn func(ctx context.Context) UIEvent) {
 	ctx := r.ctx
 	r.wg.Go(func() {
 		ev := fn(ctx)
-		if ev != nil && ctx.Err() == nil && r.bus != nil {
+		if ev == nil {
+			return
+		}
+		if ctx.Err() == nil && r.bus != nil {
 			r.bus.Emit(ev)
+			return
+		}
+		if dropFn := eventDropHook(ev); dropFn != nil {
+			dropFn()
 		}
 	})
 	r.mu.Unlock()
@@ -812,16 +893,7 @@ func (r *TaskRunner) RunLatest(key string, fn func(ctx context.Context) UIEvent)
 	r.wg.Go(func() {
 		defer taskCancel()
 		ev := fn(taskCtx)
-		r.mu.Lock()
-		stillLatest := !r.closed && st.runGen == gen && taskCtx.Err() == nil
-		if st.runGen == gen {
-			st.cancel = nil
-			r.pruneKeyedLocked(key, st)
-		}
-		r.mu.Unlock()
-		if stillLatest && ev != nil && r.bus != nil {
-			r.bus.Emit(ev)
-		}
+		r.emitKeyedResult(key, st, gen, taskCtx, ev)
 	})
 	r.mu.Unlock()
 }
@@ -868,17 +940,7 @@ func (r *TaskRunner) RunDebounced(key string, delay time.Duration, fn func(ctx c
 
 		defer taskCancel()
 		ev := fn(taskCtx)
-
-		r.mu.Lock()
-		stillLatest := !r.closed && st.runGen == rGen && taskCtx.Err() == nil
-		if st.runGen == rGen {
-			st.cancel = nil
-			r.pruneKeyedLocked(mapKey, st)
-		}
-		r.mu.Unlock()
-		if stillLatest && ev != nil && r.bus != nil {
-			r.bus.Emit(ev)
-		}
+		r.emitKeyedResult(mapKey, st, rGen, taskCtx, ev)
 	})
 	r.mu.Unlock()
 }
@@ -933,19 +995,54 @@ func (r *TaskRunner) RunCoalesced(key string, delay time.Duration, fn func(ctx c
 
 		defer taskCancel()
 		ev := fn(taskCtx)
-
-		r.mu.Lock()
-		stillLatest := !r.closed && st.runGen == rGen && taskCtx.Err() == nil
-		if st.runGen == rGen {
-			st.cancel = nil
-			r.pruneKeyedLocked(mapKey, st)
-		}
-		r.mu.Unlock()
-		if stillLatest && ev != nil && r.bus != nil {
-			r.bus.Emit(ev)
-		}
+		r.emitKeyedResult(mapKey, st, rGen, taskCtx, ev)
 	})
 	r.mu.Unlock()
+}
+
+func (r *TaskRunner) emitKeyedResult(mapKey string, st *keyedTaskState, gen uint64, taskCtx context.Context, ev UIEvent) {
+	r.mu.Lock()
+	stillLatest := !r.closed && st.runGen == gen && taskCtx.Err() == nil
+	if st.runGen == gen {
+		st.cancel = nil
+	}
+	if !stillLatest || ev == nil || r.bus == nil {
+		r.pruneKeyedLocked(mapKey, st)
+		r.mu.Unlock()
+		if ev != nil {
+			if dropFn := eventDropHook(ev); dropFn != nil {
+				dropFn()
+			}
+		}
+		return
+	}
+	st.pendingDeliveries++
+	bus := r.bus
+	r.mu.Unlock()
+
+	var doneOnce sync.Once
+	doneFn := func() {
+		doneOnce.Do(func() {
+			r.mu.Lock()
+			st.pendingDeliveries--
+			r.pruneKeyedLocked(mapKey, st)
+			r.mu.Unlock()
+		})
+	}
+	isValidFn := func() bool {
+		r.mu.Lock()
+		ok := !r.closed && st.runGen == gen
+		r.mu.Unlock()
+		return ok
+	}
+	guarded := uiGuardedEvent{ev: ev, isValid: isValidFn, done: doneFn}
+	if ce, ok := ev.(CoalescingEvent); ok {
+		if ckey := ce.CoalesceKey(); ckey != "" {
+			bus.Emit(uiGuardedCoalescingEvent{uiGuardedEvent: guarded, key: ckey})
+			return
+		}
+	}
+	bus.Emit(guarded)
 }
 
 // HasPendingKey reports whether key currently has an armed timer waiting to fire.
@@ -977,7 +1074,8 @@ func (r *TaskRunner) PendingKeyCount() int {
 	return n
 }
 
-// CancelKey cancels any pending debounce timer or in-flight task registered under key.
+// CancelKey cancels any pending debounce timer or in-flight task registered under key,
+// and invalidates any already-queued UIBus delivery for that key.
 func (r *TaskRunner) CancelKey(key string) {
 	if r == nil || key == "" {
 		return
@@ -985,7 +1083,7 @@ func (r *TaskRunner) CancelKey(key string) {
 	r.mu.Lock()
 	if st, ok := r.keyed[key]; ok {
 		r.cancelKeyedLocked(st)
-		delete(r.keyed, key)
+		r.pruneKeyedLocked(key, st)
 	}
 	r.mu.Unlock()
 }
@@ -1016,7 +1114,7 @@ func (r *TaskRunner) cancelKeyedLocked(st *keyedTaskState) {
 }
 
 func (r *TaskRunner) pruneKeyedLocked(key string, st *keyedTaskState) {
-	if cur, ok := r.keyed[key]; ok && cur == st && st.timer == nil && st.cancel == nil {
+	if cur, ok := r.keyed[key]; ok && cur == st && st.timer == nil && st.cancel == nil && st.pendingDeliveries == 0 {
 		delete(r.keyed, key)
 	}
 }
@@ -1125,6 +1223,9 @@ type PlatformStatusEvent struct {
 
 func (PlatformStatusEvent) uiEvent() {}
 func (e PlatformStatusEvent) CoalesceKey() string {
+	if e.Status == "" && e.Detail == "" {
+		return "platform.badge_refresh." + e.Platform
+	}
 	return "platform.status." + e.Platform
 }
 

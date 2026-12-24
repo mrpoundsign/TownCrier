@@ -1301,6 +1301,15 @@ type extraOutputRowWidgets struct {
 	data     config.AudioOutputDef
 }
 
+func formatExtraOutputSubtitle(out config.AudioOutputDef) string {
+	devName := strings.TrimSpace(out.DeviceName)
+	if devName == "" {
+		devName = "Default Audio Device"
+	}
+	volPct := int(out.Volume*100 + 0.5)
+	return fmt.Sprintf("%s • Volume: %d%%", devName, volPct)
+}
+
 func (v *SettingsView) refreshExtraOutputs() {
 	if v.extraOutputsBox == nil {
 		return
@@ -1322,7 +1331,7 @@ func (v *SettingsView) refreshExtraOutputs() {
 			func(key string, out config.AudioOutputDef) fyne.CanvasObject {
 				w := &extraOutputRowWidgets{
 					titleLbl: widget.NewLabelWithStyle(out.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-					subLbl:   widget.NewLabel(""),
+					subLbl:   widget.NewLabel(formatExtraOutputSubtitle(out)),
 					data:     out,
 				}
 				w.subLbl.Wrapping = fyne.TextWrapWord
@@ -1389,12 +1398,7 @@ func (v *SettingsView) refreshExtraOutputs() {
 				if w.titleLbl.Text != out.Name {
 					w.titleLbl.SetText(out.Name)
 				}
-				devName := strings.TrimSpace(out.DeviceName)
-				if devName == "" {
-					devName = "Default Audio Device"
-				}
-				volPct := int(out.Volume*100 + 0.5)
-				subTxt := fmt.Sprintf("%s • Volume: %d%%", devName, volPct)
+				subTxt := formatExtraOutputSubtitle(out)
 				if w.subLbl.Text != subTxt {
 					w.subLbl.SetText(subTxt)
 				}

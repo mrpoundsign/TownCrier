@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image/color"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -1075,6 +1076,31 @@ func (v *LogsView) renderEntriesUI() {
 	anchorCount := v.pendingPrependAnchor
 	v.pendingPrependAnchor = 0
 
+	var anchorEntryID string
+	var anchorRelY float32
+	if !snapToLive && anchorCount > 0 && !scrollUp && v.scrolledFromTop && len(v.displayItems) > 0 {
+		for i, oldIt := range v.displayItems {
+			if oldIt.kind != logItemEntry || oldIt.entry.ID == "" {
+				continue
+			}
+			y := v.listWidget.ItemY(i)
+			if y >= prevScrollY {
+				anchorEntryID = oldIt.entry.ID
+				anchorRelY = y - prevScrollY
+				break
+			}
+		}
+		if anchorEntryID == "" {
+			for i, oldIt := range slices.Backward(v.displayItems) {
+				if oldIt.kind == logItemEntry && oldIt.entry.ID != "" {
+					anchorEntryID = oldIt.entry.ID
+					anchorRelY = v.listWidget.ItemY(i) - prevScrollY
+					break
+				}
+			}
+		}
+	}
+
 	v.displayItems = items
 	v.listWidget.RefreshData()
 
@@ -1084,12 +1110,12 @@ func (v *LogsView) renderEntriesUI() {
 		} else {
 			v.listWidget.ScrollToTop()
 		}
-	} else if anchorCount > 0 && !scrollUp && v.scrolledFromTop && len(items) > 0 {
-		// Offset by newly prepended top items so reading history in Scroll Down mode stays anchored.
-		idx := min(anchorCount, len(items)-1)
-		deltaY := v.listWidget.ItemY(idx)
-		if deltaY > 0 {
-			v.listWidget.SetScrollOffset(fyne.NewPos(0, prevScrollY+deltaY))
+	} else if anchorEntryID != "" && !scrollUp && v.scrolledFromTop {
+		// Restore the viewport-relative position of the anchored existing entry so reading
+		// history in Scroll Down mode stays stable across date separators and grouping changes.
+		if newIdx, ok := v.entryDisplayIdx[anchorEntryID]; ok {
+			targetY := max(v.listWidget.ItemY(newIdx)-anchorRelY, 0)
+			v.listWidget.SetScrollOffset(fyne.NewPos(0, targetY))
 		}
 	}
 	v.updateVisibleEmotes()

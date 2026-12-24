@@ -184,7 +184,18 @@ func cleanupBenchmarkMainWindow(mw *MainWindow) {
 	}
 }
 
+func isolateBenchmarkDefaultEmoteCache(b *testing.B) {
+	b.Helper()
+	tmpCache := NewEmoteCache(b.TempDir(), nil)
+	prev := defaultEmoteCacheOverride.Swap(tmpCache)
+	b.Cleanup(func() {
+		defaultEmoteCacheOverride.Store(prev)
+		tmpCache.Close()
+	})
+}
+
 func BenchmarkMainWindowBuild(b *testing.B) {
+	isolateBenchmarkDefaultEmoteCache(b)
 	b.ReportAllocs()
 	for range b.N {
 		b.StopTimer()
@@ -259,6 +270,7 @@ func BenchmarkLogsViewChatBurst200(b *testing.B) {
 }
 
 func BenchmarkMainWindowSwitchAllTabs(b *testing.B) {
+	isolateBenchmarkDefaultEmoteCache(b)
 	appObj := test.NewApp()
 	defer appObj.Quit()
 

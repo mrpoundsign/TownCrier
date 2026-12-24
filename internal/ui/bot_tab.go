@@ -50,6 +50,7 @@ type (
 	botVoiceTranscriptEvent struct {
 		target *BotTabView
 		ev     bot.VoiceTranscriptEvent
+		gen    uint64
 	}
 )
 
@@ -146,6 +147,7 @@ type BotTabView struct {
 	voiceTestEntry         *ScrollPassEntry
 	voiceTestResultLbl     *widget.Label
 	voiceTranscriptHistory []bot.VoiceTranscriptEvent
+	voiceFeedGen           atomic.Uint64
 	showTooltip            func(obj fyne.CanvasObject, tip string, hovered bool)
 
 	selectedActionID            string
@@ -381,7 +383,7 @@ func (v *BotTabView) OnEvent(ev UIEvent) {
 		}
 		v.applySTTStatusUI(e.speaking, e.transcribing, e.errText)
 	case botVoiceTranscriptEvent:
-		if e.target != v {
+		if e.target != v || e.gen != v.voiceFeedGen.Load() {
 			return
 		}
 		v.voiceTranscriptHistory = append(v.voiceTranscriptHistory, e.ev)

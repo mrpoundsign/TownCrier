@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/mrpoundsign/TownCrier/internal/app"
+	"github.com/mrpoundsign/TownCrier/internal/bot"
 	"github.com/mrpoundsign/TownCrier/internal/bot/obs"
 	"github.com/mrpoundsign/TownCrier/internal/compat/streamerbot"
 	"github.com/mrpoundsign/TownCrier/internal/eventlog"
@@ -167,12 +168,15 @@ func TestTaskRunnerCoalescedWaitAndPruneRace(t *testing.T) {
 	})
 
 	// 1. RunCoalesced: while first leading-edge task is running, arming a second timer must
-	// NOT invalidate the in-flight first task's emission.
+	// NOT cancel or invalidate the in-flight first task's emission. Use a long second delay
+	// so the test never depends on wall-clock scheduling speed before releaseFirst.
 	firstEntered := make(chan struct{})
 	releaseFirst := make(chan struct{})
-	runner.RunCoalesced("live", 5*time.Millisecond, func(_ context.Context) UIEvent {
+	var firstCtxErr error
+	runner.RunCoalesced("live", 5*time.Millisecond, func(ctx context.Context) UIEvent {
 		close(firstEntered)
 		<-releaseFirst
+		firstCtxErr = ctx.Err()
 		return testDiscreteEvent{Seq: 1}
 	})
 
@@ -182,16 +186,28 @@ func TestTaskRunnerCoalescedWaitAndPruneRace(t *testing.T) {
 		t.Fatal("timed out waiting for first coalesced task to start")
 	}
 
-	// Arm next coalesced tick while first is in flight.
-	runner.RunCoalesced("live", 25*time.Millisecond, func(_ context.Context) UIEvent {
-		return testDiscreteEvent{Seq: 2}
+	// Arm next coalesced tick far in the future while first is in flight.
+	runner.RunCoalesced("live", 5*time.Second, func(_ context.Context) UIEvent {
+		return testDiscreteEvent{Seq: 99}
 	})
 	close(releaseFirst)
 
-	// Wait() concurrently tracks both in-flight goroutines and armed timers with zero race.
+	// Wait deterministically for the first task to publish before cancelling the armed timer.
+	require.Eventually(t, func() bool {
+		bus.Flush()
+		return len(got) == 1
+	}, 2*time.Second, 5*time.Millisecond, "leading-edge coalesced task must emit even when next tick is armed while running")
+	require.NoError(t, firstCtxErr, "arming next coalesced tick must not cancel the running first task")
+	require.Equal(t, []int{1}, got)
+	runner.CancelKey("live")
+
+	// Verify a subsequent coalesced tick runs cleanly and Wait() tracks armed timers with zero race.
+	runner.RunCoalesced("live", 5*time.Millisecond, func(_ context.Context) UIEvent {
+		return testDiscreteEvent{Seq: 2}
+	})
 	runner.Wait()
 	bus.Flush()
-	require.Equal(t, []int{1, 2}, got, "leading-edge coalesced task must emit even when next tick is armed while running")
+	require.Equal(t, []int{1, 2}, got)
 
 	// 2. Dynamic keys must prune from r.keyed after completion.
 	for i := range 25 {
@@ -803,4 +819,245 @@ func TestBotQueueInitialBindingVarDirtyAndReconcilerGuards(t *testing.T) {
 	require.NotNil(t, img1.Resource)
 	require.NotNil(t, img2.Resource)
 	require.NotEqual(t, img1.Resource.Name(), img2.Resource.Name())
+}
+
+// TestCodeRabbitPR248FixesRace covers delivery-time TaskRunner validation & onDrop cleanup,
+// PlatformStatusEvent separate badge-refresh coalescing, PluginsTabView dropped completion
+// bookkeeping under live-bus eviction, and BotTabView Clear Feed generation barrier.
+func TestCodeRabbitPR248FixesRace(t *testing.T) {
+	// 1. TaskRunner delivery-time generation guard + onDrop cleanup on CancelKey and superseding RunLatest.
+	bus := NewUIBus(WithSyncMode(true))
+	defer bus.Close()
+	runner := NewTaskRunner(context.Background(), bus)
+	defer runner.Close()
+
+	var applied []string
+	var dropped atomic.Int32
+
+	// Task 1 finishes and queues its uiPostEvent on sync bus (not flushed yet).
+	runner.RunLatest("fetch", func(_ context.Context) UIEvent {
+		return uiPostEvent{
+			fn:     func() { applied = append(applied, "first") },
+			onDrop: func() { dropped.Add(1) },
+		}
+	})
+	runner.Wait()
+
+	// Task 2 supersedes "fetch" BEFORE Task 1's queued UIBus event drains.
+	runner.RunLatest("fetch", func(_ context.Context) UIEvent {
+		return uiPostEvent{
+			fn:     func() { applied = append(applied, "second") },
+			onDrop: func() { dropped.Add(1) },
+		}
+	})
+	runner.Wait()
+	bus.Flush()
+	require.Equal(t, []string{"second"}, applied, "superseded queued RunLatest result must be rejected at UI delivery")
+	require.Equal(t, int32(1), dropped.Load(), "superseded uiPostEvent must run its onDrop cleanup")
+
+	// CancelKey after emission (before flush) must also reject delivery and invoke onDrop.
+	runner.RunLatest("fetch", func(_ context.Context) UIEvent {
+		return uiPostEvent{
+			fn:     func() { applied = append(applied, "cancelled") },
+			onDrop: func() { dropped.Add(1) },
+		}
+	})
+	runner.Wait()
+	runner.CancelKey("fetch")
+	bus.Flush()
+	require.Equal(t, []string{"second"}, applied, "CancelKey must invalidate already-queued RunLatest event")
+	require.Equal(t, int32(2), dropped.Load(), "cancelled queued uiPostEvent must run onDrop")
+
+	// Keyed state must be fully pruned after delivery/drop.
+	runner.mu.Lock()
+	require.Empty(t, runner.keyed, "keyed state must be pruned once guarded deliveries settle")
+	runner.mu.Unlock()
+
+	// 2. PlatformStatusEvent badge refresh (empty status/detail) must NOT clobber a pending transition.
+	var platEvents []PlatformStatusEvent
+	Subscribe(bus, func(ev PlatformStatusEvent) {
+		platEvents = append(platEvents, ev)
+	})
+	bus.Emit(PlatformStatusEvent{Platform: "twitch", Status: "connected", Detail: "Joined #chan"})
+	bus.Emit(PlatformStatusEvent{Platform: "twitch", Status: "", Detail: ""})
+	bus.Flush()
+	require.Len(t, platEvents, 2, "badge refresh must use a distinct coalescing key from connection status transitions")
+	require.Equal(t, "connected", platEvents[0].Status)
+	require.Equal(t, "", platEvents[1].Status)
+
+	// 3. PluginsTabView dropped completion on live-bus maxPending eviction still releases busyPlugins
+	//    and recovers button state via coalesced refresh.
+	a := test.NewApp()
+	defer a.Quit()
+	w := a.NewWindow("CodeRabbitPR248Race")
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	smallBus := NewUIBus(WithSyncMode(true), WithMaxPending(1))
+	defer smallBus.Close()
+	ptab := NewPluginsTabView(w, sess, nil)
+	ptab.SetBus(smallBus)
+	_ = ptab.Build()
+	defer ptab.Close()
+
+	opDone := make(chan struct{})
+	ptab.runPluginOp("com.example.evict", "Working...", "Done", "Err: ", func() error {
+		close(opDone)
+		return nil
+	})
+	<-opDone
+	// Flood discrete queue so the completion uiPostEvent is evicted on the live bus.
+	require.Eventually(t, func() bool {
+		smallBus.Emit(testDiscreteEvent{Seq: 1})
+		smallBus.Emit(testDiscreteEvent{Seq: 2})
+		smallBus.Flush()
+		return !ptab.isPluginBusy("com.example.evict") && !ptab.reloadBtn.Disabled()
+	}, 2*time.Second, 5*time.Millisecond, "evicted plugin op completion must release per-plugin busy state and re-enable reloadBtn")
+
+	// 4. BotTabView Clear Feed generation barrier drops pre-clear queued transcripts but retains post-clear ones.
+	botBus := NewUIBus(WithSyncMode(true))
+	defer botBus.Close()
+	bv := NewBotTabViewWithBus(w, sess, nil, botBus)
+	_ = bv.Build()
+	defer bv.Close()
+
+	bv.SyncVoiceTranscript(bot.VoiceTranscriptEvent{RawText: "stale before clear"})
+	// Simulate Clear Feed incrementing the generation before the queued event drains.
+	bv.voiceFeedGen.Add(1)
+	bv.voiceTranscriptHistory = nil
+	bv.SyncVoiceTranscript(bot.VoiceTranscriptEvent{RawText: "fresh after clear"})
+	botBus.Flush()
+
+	require.Len(t, bv.voiceTranscriptHistory, 1, "pre-clear queued transcript must be discarded")
+	require.Equal(t, "fresh after clear", bv.voiceTranscriptHistory[0].RawText)
+}
+
+// TestCodeRabbitPR248UIFixes covers newly added audio output subtitle rendering, lazy settings
+// search keywords for omitted strip rules, overlay reset clearing pendingSave, LogsView duplicate
+// live-append guard & heightCache pruning, and VirtualList.ScrollToIndex settling.
+func TestCodeRabbitPR248UIFixes(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	w := a.NewWindow("CodeRabbitPR248UI")
+
+	cfg := config.DefaultConfig()
+	cfg.Logging.Enabled = true
+	cfg.Audio.Outputs = []config.AudioOutputDef{
+		{ID: "out-1", Name: "Stream Alerts", DeviceName: "Virtual Cable A", Volume: 0.75},
+	}
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	defer func() { _ = sess.Close() }()
+
+	sv := NewSettingsView(w, cfg, nil, nil)
+	sv.SetSession(sess)
+	sv.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
+		return []audio.DeviceInfo{{ID: "dev-a", Name: "Virtual Cable A"}}, nil
+	})
+	_ = sv.Build()
+	defer sv.Close()
+
+	// 1. Lazy declarative search finds "strip zalgo", "strip twitch emote", and "strip braille"
+	//    before Rules & Safety mounts.
+	searchIdx := sv.buildSettingsSearchIndex()
+	for _, query := range []string{"strip zalgo", "strip twitch emote", "strip braille"} {
+		matches := rankSettingsSearchEntries(searchIdx, query, settingsSearchMaxResults)
+		require.NotEmpty(t, matches, "lazy settings search must find %q before Rules & Safety mounts", query)
+	}
+
+	// 2. Newly created Extra Audio Output row immediately renders device & volume subtitle.
+	sv.EnsureTabBuilt(sv.audioDevicesTabItem)
+	require.NotNil(t, sv.extraOutputsBox)
+	require.Len(t, sv.extraOutputsBox.Objects, 1)
+	var outLabels []string
+	var walk func(obj fyne.CanvasObject)
+	walk = func(obj fyne.CanvasObject) {
+		switch o := obj.(type) {
+		case *widget.Label:
+			outLabels = append(outLabels, o.Text)
+		case *fyne.Container:
+			for _, child := range o.Objects {
+				walk(child)
+			}
+		case *container.ThemeOverride:
+			walk(o.Content)
+		}
+	}
+	walk(sv.extraOutputsBox.Objects[0])
+	require.Contains(t, outLabels, "Virtual Cable A • Volume: 75%", "new audio output row must populate subtitle on initial create")
+
+	// 3. Overlay canvas reset clears pendingSave so Close() does not overwrite defaults.
+	ce := newOverlayCanvasEditor(sv)
+	ce.canvasW = 1280
+	ce.canvasH = 720
+	ce.scheduleSave("edited")
+	require.NotNil(t, ce.pendingSave.Load())
+	ce.resetToDefaults()
+	require.Nil(t, ce.pendingSave.Load(), "resetToDefaults must clear pendingSave so Close does not clobber defaults")
+	ce.Close()
+	require.Equal(t, 1920, sess.Config().WebSocket.UnifiedOverlayWidth)
+
+	// 4. LogsView skips duplicate live-append IDs and prunes heightCache on PushInMemoryEntry truncation.
+	lv := NewLogsView(w, sess)
+	lv.SetEmoteCache(NewEmoteCache(t.TempDir(), nil))
+	lv.SetAvatarCache(NewAvatarCache(t.TempDir(), nil))
+	_ = lv.Build()
+	defer lv.Close()
+	lv.SetTabActive(true)
+
+	now := time.Now()
+	lv.entries = []eventlog.Entry{{ID: "dup-1", CreatedAt: now, Platform: "twitch", Kind: "chat", UserName: "alice", RawText: "hello"}}
+	lv.totalCount = 1
+	lv.handleLiveUpdateBatch([]logsLiveUpdateEvent{
+		{view: lv, ev: eventlog.LiveUpdate{Kind: eventlog.LiveUpdateAppend, Entry: &eventlog.Entry{ID: "dup-1", CreatedAt: now, Platform: "twitch", Kind: "chat", UserName: "alice", RawText: "hello"}}},
+		{view: lv, ev: eventlog.LiveUpdate{Kind: eventlog.LiveUpdateAppend, Entry: &eventlog.Entry{ID: "new-2", CreatedAt: now.Add(time.Second), Platform: "twitch", Kind: "chat", UserName: "bob", RawText: "world"}}},
+		{view: lv, ev: eventlog.LiveUpdate{Kind: eventlog.LiveUpdateAppend, Entry: &eventlog.Entry{ID: "new-2", CreatedAt: now.Add(time.Second), Platform: "twitch", Kind: "chat", UserName: "bob", RawText: "world"}}},
+	})
+	require.Equal(t, 2, lv.totalCount, "duplicate live-append IDs must not double-count or duplicate rows")
+	require.Len(t, lv.entries, 2)
+
+	for i := range maxLiveTailRows + 5 {
+		id := fmt.Sprintf("inmem-prune-%d", i)
+		lv.heightCache[id] = 40
+		lv.PushInMemoryEntry(eventlog.Entry{ID: id, CreatedAt: now.Add(time.Duration(i) * time.Millisecond), Platform: "twitch", Kind: "chat", UserName: "u", RawText: "msg"})
+	}
+	require.Len(t, lv.entries, maxLiveTailRows)
+	_, stillCached := lv.heightCache["inmem-prune-0"]
+	require.False(t, stillCached, "truncated in-memory entries must be pruned from heightCache")
+
+	// 5. VirtualList.ScrollToIndex settles when mounted rows expand beyond estimated height.
+	const itemCount = 10
+	expanded := make([]bool, itemCount)
+	vl := NewVirtualList(
+		func() int { return itemCount },
+		func() fyne.CanvasObject {
+			r := canvas.NewRectangle(color.Transparent)
+			r.SetMinSize(fyne.NewSize(200, 100))
+			return r
+		},
+		func(id int, obj fyne.CanvasObject) {
+			r := obj.(*canvas.Rectangle)
+			if id == 4 {
+				expanded[id] = true
+				r.SetMinSize(fyne.NewSize(200, 300))
+			} else {
+				r.SetMinSize(fyne.NewSize(200, 100))
+			}
+		},
+	)
+	vl.RowGap = 1
+	vl.ItemMetrics = func(id int, _ float32) (float32, bool) {
+		if expanded[id] {
+			return 300, true
+		}
+		return 100, true
+	}
+	vl.Resize(fyne.NewSize(300, 200))
+	vl.ScrollToIndex(5)
+	top5 := vl.ItemY(5)
+	bot5 := top5 + 100
+	curY := vl.ScrollOffset().Y
+	require.GreaterOrEqual(t, top5, curY-1, "target row top must remain within viewport after row expansion")
+	require.LessOrEqual(t, bot5, curY+200+1, "target row bottom must remain within viewport after row expansion")
 }

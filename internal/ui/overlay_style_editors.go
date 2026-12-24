@@ -872,6 +872,7 @@ func (e *chatTTSStyleEditor) resetToDefault() {
 	if e.tasks != nil {
 		e.tasks.CancelKey("save")
 	}
+	e.pendingSave.Store(nil)
 
 	e.applyState(ws.DefaultChatTTSOverlayStyle())
 	e.persist("", "", "Reset Chat & Now-Speaking Style to Default Obsidian Slate.", false)
@@ -949,7 +950,7 @@ func (e *chatTTSStyleEditor) persist(customCSS, styleJSON, statusMsg string, asy
 					e.settings.notifyLogStyleChanged()
 				})
 			}
-		} else {
+		} else if !e.closed.Load() {
 			if statusMsg != "" {
 				e.settings.setStatus(statusMsg)
 			}
@@ -1440,6 +1441,7 @@ func (e *subtitlesStyleEditor) resetToDefault() {
 	if e.tasks != nil {
 		e.tasks.CancelKey("save")
 	}
+	e.pendingSave.Store(nil)
 
 	e.applyState(ws.DefaultSubtitlesOverlayStyle(), config.DefaultVoiceSubtitleMaxLines)
 	if e.settings != nil {
@@ -1557,7 +1559,7 @@ func (e *subtitlesStyleEditor) persist(customCSS, styleJSON, statusMsg string, a
 					}
 				})
 			}
-		} else {
+		} else if !e.closed.Load() {
 			notify()
 		}
 		return

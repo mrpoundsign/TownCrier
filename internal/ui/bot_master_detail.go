@@ -134,6 +134,11 @@ func newBotMasterDetailView(cfg botMasterDetailConfig) *botMasterDetailView {
 		}
 		return 22, false
 	}
+	b.sidebarList.OnRecycle = func(obj fyne.CanvasObject) {
+		if row, ok := obj.(*actionSidebarRow); ok {
+			row.ResetHover()
+		}
+	}
 	b.sidebarScroll = b.sidebarList.scroller
 	b.sidebarBox = b.sidebarList.content
 

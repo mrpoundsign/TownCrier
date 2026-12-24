@@ -444,7 +444,7 @@ func viewerMatchesQuery(key string, vc config.ViewerConfig, query string) bool {
 	return false
 }
 
-func (v *ViewersTabView) buildViewerRowItem(key string, vc config.ViewerConfig) viewerRowItem {
+func (v *ViewersTabView) buildViewerRowItem(cfg *config.Config, key string, vc config.ViewerConfig) viewerRowItem {
 	accs := vc.EffectiveAccounts()
 	if len(accs) == 0 && vc.UserID != "" {
 		accs = []config.ViewerAccount{{Platform: vc.Platform, UserID: vc.UserID}}
@@ -492,7 +492,7 @@ func (v *ViewersTabView) buildViewerRowItem(key string, vc config.ViewerConfig) 
 		if plat == "" && len(vc.Accounts) > 0 {
 			plat = vc.Accounts[0].Platform
 		}
-		baseSpd := v.effectiveBaseSpeed(plat)
+		baseSpd := effectiveBaseSpeedFromConfig(cfg, plat)
 		effSpd := chat.ResolveEffectiveSpeed(baseSpd, mult)
 		voiceName := cleanVoiceDisplayName(vc.Voice)
 
@@ -501,7 +501,7 @@ func (v *ViewersTabView) buildViewerRowItem(key string, vc config.ViewerConfig) 
 			speedStr = fmt.Sprintf("  •  Speed: %.2fx (%.2fx effective)", mult, effSpd)
 		}
 		if pitchOff := config.ClampPitchSemitones(vc.Pitch); pitchOff != 0 {
-			basePitch := v.effectiveBasePitch(plat)
+			basePitch := effectiveBasePitchFromConfig(cfg, plat)
 			effPitch := chat.ResolveEffectivePitch(basePitch, pitchOff)
 			if math.Abs(float64(effPitch-pitchOff)) >= 0.05 {
 				speedStr += fmt.Sprintf("  •  Pitch: %s (%s effective)", FormatPitchSemitones(pitchOff), FormatPitchSemitones(effPitch))
@@ -570,7 +570,7 @@ func (v *ViewersTabView) refreshTable() {
 
 	nextItems := make([]viewerRowItem, len(keys))
 	for i, k := range keys {
-		nextItems[i] = v.buildViewerRowItem(k, cfg.Viewers[k])
+		nextItems[i] = v.buildViewerRowItem(cfg, k, cfg.Viewers[k])
 	}
 	v.items = nextItems
 
@@ -611,11 +611,10 @@ func formatViewerAccountsTitle(vc config.ViewerConfig) string {
 	return title
 }
 
-func (v *ViewersTabView) effectiveBaseSpeed(platform string) float32 {
-	if v.session == nil || v.session.Config() == nil {
+func effectiveBaseSpeedFromConfig(cfg *config.Config, platform string) float32 {
+	if cfg == nil {
 		return 1.0
 	}
-	cfg := v.session.Config()
 	if strings.TrimSpace(platform) != "" {
 		_, _, _, _, _, _, spd := cfg.EffectiveChatRules(strings.ToLower(strings.TrimSpace(platform)))
 		if spd > 0 {
@@ -628,15 +627,28 @@ func (v *ViewersTabView) effectiveBaseSpeed(platform string) float32 {
 	return 1.0
 }
 
-func (v *ViewersTabView) effectiveBasePitch(platform string) float32 {
-	if v.session == nil || v.session.Config() == nil {
+func (v *ViewersTabView) effectiveBaseSpeed(platform string) float32 {
+	if v.session == nil {
+		return 1.0
+	}
+	return effectiveBaseSpeedFromConfig(v.session.Config(), platform)
+}
+
+func effectiveBasePitchFromConfig(cfg *config.Config, platform string) float32 {
+	if cfg == nil {
 		return 0
 	}
-	cfg := v.session.Config()
 	if strings.TrimSpace(platform) != "" {
 		return cfg.EffectiveChatPitch(strings.ToLower(strings.TrimSpace(platform)))
 	}
 	return config.ClampPitchSemitones(cfg.GlobalChatRules.DefaultPitch)
+}
+
+func (v *ViewersTabView) effectiveBasePitch(platform string) float32 {
+	if v.session == nil {
+		return 0
+	}
+	return effectiveBasePitchFromConfig(v.session.Config(), platform)
 }
 
 func (v *ViewersTabView) showEditDialog(existingKey string, existing *config.ViewerConfig) {

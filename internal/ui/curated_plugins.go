@@ -411,11 +411,19 @@ func (v *PluginsTabView) browseCuratedWithFetcher(fetchCatalog func(context.Cont
 						dialog.ShowError(err, v.window)
 						return
 					}
-					pane.Hide()
 					if !v.closed.Load() {
 						v.Refresh()
 						v.reportStatus(e.Name + " " + e.Version + " installed")
 					}
+					if len(installingUUIDs) > 0 {
+						// Keep the dialog open while sibling installs remain in flight so
+						// pane.Hide()'s SetOnClosed callback does not cancel unrelated installs.
+						if catalogList != nil {
+							catalogList.RefreshData()
+						}
+						return
+					}
+					pane.Hide()
 				}}
 			})
 		}

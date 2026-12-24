@@ -231,6 +231,8 @@ type MainWindow struct {
 	lastNormalH            int
 	initialMaximized       bool
 	appliedInitialMaximize bool
+	geomSaveSeq            atomic.Uint64
+	geomWriteMu            sync.Mutex // serializes SaveWindowGeometry disk writes against final hide/quit save
 }
 
 // NewMainWindow creates and initializes the complete desktop application window.
@@ -2639,12 +2641,24 @@ func (mw *MainWindow) persistWindowGeometryMode(async bool) {
 		}
 	}
 	sess := mw.Session
+	mySeq := mw.geomSaveSeq.Add(1)
 	if async && mw.tasks != nil {
-		mw.tasks.RunLatest("window.geometry_write", func(context.Context) UIEvent {
+		mw.tasks.RunLatest("window.geometry_write", func(ctx context.Context) UIEvent {
+			mw.geomWriteMu.Lock()
+			defer mw.geomWriteMu.Unlock()
+			if ctx.Err() != nil || mw.geomSaveSeq.Load() != mySeq {
+				return nil
+			}
 			_ = sess.SaveWindowGeometry(saveW, saveH, maximized)
 			return nil
 		})
 		return
 	}
+	if mw.tasks != nil {
+		mw.tasks.CancelKey("window.geometry_save")
+		mw.tasks.CancelKey("window.geometry_write")
+	}
+	mw.geomWriteMu.Lock()
 	_ = sess.SaveWindowGeometry(saveW, saveH, maximized)
+	mw.geomWriteMu.Unlock()
 }

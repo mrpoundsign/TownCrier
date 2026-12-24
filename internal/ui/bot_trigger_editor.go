@@ -687,7 +687,7 @@ func (e *botTriggerEditor) refreshItemSuggestions(forceRefresh bool) {
 			}
 			if err != nil {
 				return uiPostEvent{fn: func() {
-					if e.closed.Load() {
+					if e.closed.Load() || e.selectedEventKey() != evKey || e.selectedPlatformKey() != plat {
 						return
 					}
 					if forceRefresh && e.onStatus != nil {

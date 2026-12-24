@@ -1557,6 +1557,9 @@ func (v *LogsView) handleLiveUpdateBatch(events []logsLiveUpdateEvent) {
 			if ev.Entry == nil || !entryMatchesFilter(*ev.Entry, curFilter) {
 				continue
 			}
+			if ev.Entry.ID != "" && (entryIDPresent(v.entries, ev.Entry.ID) || entryIDPresent(appended, ev.Entry.ID)) {
+				continue
+			}
 			appended = append(appended, *ev.Entry)
 			v.totalCount++
 			if !curFilter.SkipSummary {
@@ -1850,6 +1853,9 @@ func (v *LogsView) PushInMemoryEntry(entry eventlog.Entry) {
 		}
 		v.entries = append([]eventlog.Entry{entry}, v.entries...)
 		if len(v.entries) > maxLiveTailRows {
+			for _, dropped := range v.entries[maxLiveTailRows:] {
+				delete(v.heightCache, dropped.ID)
+			}
 			v.entries = v.entries[:maxLiveTailRows]
 		}
 		v.totalCount++
@@ -1864,4 +1870,16 @@ func (v *LogsView) PushInMemoryEntry(entry eventlog.Entry) {
 		v.renderDirty = false
 		v.renderEntriesUI()
 	})
+}
+
+func entryIDPresent(entries []eventlog.Entry, id string) bool {
+	if id == "" {
+		return false
+	}
+	for i := range entries {
+		if entries[i].ID == id {
+			return true
+		}
+	}
+	return false
 }

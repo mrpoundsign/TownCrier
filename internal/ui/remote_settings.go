@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -1420,29 +1421,36 @@ func (v *SettingsView) reloadRemoteTTSEngine(cfg *config.Config, onDoneUI func()
 			_ = failover.Close()
 			return nil
 		}
-		return uiPostEvent{fn: func() {
-			if v.closed.Load() || v.reloadSeq.Load() != mySeq {
-				_ = failover.Close()
-				return
-			}
-			v.engine = failover
-			v.prevModels = append([]string(nil), remoteModels...)
-			v.prevPreset = preset
-			v.prevUseGPU = useGPU
-			v.prevComputeMode = computeMode
+		var closeOnce sync.Once
+		closeFailover := func() {
+			closeOnce.Do(func() { _ = failover.Close() })
+		}
+		return uiPostEvent{
+			fn: func() {
+				if v.closed.Load() || v.reloadSeq.Load() != mySeq {
+					closeFailover()
+					return
+				}
+				v.engine = failover
+				v.prevModels = append([]string(nil), remoteModels...)
+				v.prevPreset = preset
+				v.prevUseGPU = useGPU
+				v.prevComputeMode = computeMode
 
-			sess.SetEngine(failover)
-			if onDoneUI != nil {
-				onDoneUI()
-			}
-			if v.voiceBlender != nil {
-				v.voiceBlender.RefreshFromConfig()
-			}
-			if v.onModelsChanged != nil {
-				v.onModelsChanged()
-			}
-			v.setStatus("Remote TTS active: " + failover.Provider())
-			v.refreshRemoteModeBanners()
-		}}
+				sess.SetEngine(failover)
+				if onDoneUI != nil {
+					onDoneUI()
+				}
+				if v.voiceBlender != nil {
+					v.voiceBlender.RefreshFromConfig()
+				}
+				if v.onModelsChanged != nil {
+					v.onModelsChanged()
+				}
+				v.setStatus("Remote TTS active: " + failover.Provider())
+				v.refreshRemoteModeBanners()
+			},
+			onDrop: closeFailover,
+		}
 	})
 }

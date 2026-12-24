@@ -46,6 +46,11 @@ func (v *BotTabView) buildActionsTab() fyne.CanvasObject {
 		}
 		return 22, false
 	}
+	v.actionsSidebarList.OnRecycle = func(obj fyne.CanvasObject) {
+		if row, ok := obj.(*actionSidebarRow); ok {
+			row.ResetHover()
+		}
+	}
 	v.actionsSidebarScroll = v.actionsSidebarList.scroller
 	v.actionsSidebarBox = v.actionsSidebarList.content
 

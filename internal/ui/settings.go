@@ -925,7 +925,7 @@ func (v *SettingsView) SetLogStyleChangedHandler(fn func()) {
 }
 
 func (v *SettingsView) notifyLogStyleChanged() {
-	if v == nil {
+	if v == nil || v.closed.Load() {
 		return
 	}
 	if v.logsView != nil && v.logsView.logStyleEd != nil {
