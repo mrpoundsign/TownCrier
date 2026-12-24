@@ -69,32 +69,44 @@ var (
 	_ desktop.Hoverable = (*actionSidebarRow)(nil)
 )
 
-func newActionCategoryRow(title, badge string, expanded bool, onTap func()) *actionSidebarRow {
-	r := &actionSidebarRow{
-		isCategory: true,
-		expanded:   expanded,
-		title:      title,
-		badge:      badge,
-		onTap:      onTap,
-	}
-	r.ExtendBaseWidget(r)
-	return r
+// botSidebarRowModel is the lightweight data model rendered by recycled actionSidebarRow templates
+// inside VirtualList-backed Bot master-detail sidebars.
+type botSidebarRowModel struct {
+	isCategory bool
+	expanded   bool
+	selected   bool
+	enabled    bool
+	dotColor   color.Color
+	title      string
+	badge      string
+	onTap      func()
 }
 
-func newActionItemRow(title, badge string, enabled, selected bool, onTap func()) *actionSidebarRow {
-	return newBotBrowserItemRow(title, badge, enabled, selected, nil, onTap)
+// SetRow updates an existing actionSidebarRow in-place for VirtualList template recycling.
+func (r *actionSidebarRow) SetRow(m botSidebarRowModel) {
+	changed := r.isCategory != m.isCategory ||
+		r.expanded != m.expanded ||
+		r.selected != m.selected ||
+		r.enabled != m.enabled ||
+		r.dotColor != m.dotColor ||
+		r.title != m.title ||
+		r.badge != m.badge
+	r.isCategory = m.isCategory
+	r.expanded = m.expanded
+	r.selected = m.selected
+	r.enabled = m.enabled
+	r.dotColor = m.dotColor
+	r.title = m.title
+	r.badge = m.badge
+	r.onTap = m.onTap
+	if changed {
+		r.hovered = false
+		r.Refresh()
+	}
 }
 
-func newBotBrowserItemRow(title, badge string, enabled, selected bool, dotColor color.Color, onTap func()) *actionSidebarRow {
-	r := &actionSidebarRow{
-		isCategory: false,
-		enabled:    enabled,
-		selected:   selected,
-		dotColor:   dotColor,
-		title:      title,
-		badge:      badge,
-		onTap:      onTap,
-	}
+func newRecyclableSidebarRow() *actionSidebarRow {
+	r := &actionSidebarRow{}
 	r.ExtendBaseWidget(r)
 	return r
 }
@@ -334,12 +346,22 @@ func (rend *actionSidebarRowRenderer) MinSize() fyne.Size {
 
 func (rend *actionSidebarRowRenderer) Refresh() {
 	rend.sync()
+	if sz := rend.row.Size(); !sz.IsZero() {
+		rend.Layout(sz)
+	}
 	rend.bg.Refresh()
 	rend.accent.Refresh()
 	rend.guide.Refresh()
 	rend.prefix.Refresh()
 	rend.title.Refresh()
 	rend.badge.Refresh()
+}
+
+func (r *actionSidebarRow) ResetHover() {
+	if r != nil && r.hovered {
+		r.hovered = false
+		r.Refresh()
+	}
 }
 
 func (rend *actionSidebarRowRenderer) Objects() []fyne.CanvasObject {

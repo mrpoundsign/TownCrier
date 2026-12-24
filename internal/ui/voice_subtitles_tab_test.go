@@ -45,6 +45,7 @@ func TestSharedTranslationTabAndVoiceSubtitlesLanguageLists(t *testing.T) {
 	})
 
 	obj := view.Build()
+	view.EnsureAllTabsBuilt()
 
 	// 1. Neither Chat Translation, Speech Recognition, nor Subtitles enabled -> tabs hidden
 	if slices.Contains(view.subTabs.Items, view.translationTabItem) {
@@ -407,6 +408,7 @@ func TestSpeechVocabularyUIControlsAndPreview(t *testing.T) {
 	})
 
 	_ = view.Build()
+	view.EnsureTabBuilt(view.speechRecTabItem)
 	if view.speechVocabCard == nil || view.speechRecPanel == nil {
 		t.Fatal("expected speechVocabCard and speechRecPanel to be initialized")
 	}

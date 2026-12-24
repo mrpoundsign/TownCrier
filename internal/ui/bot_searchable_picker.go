@@ -355,6 +355,41 @@ func openOrderedSearchablePickerDialog(
 	openSearchablePickerDialogWithOrder(win, title, placeholder, items, selectedKey, true, onSelect)
 }
 
+type pickerRowWidget struct {
+	widget.BaseWidget
+	root        *fyne.Container
+	btn         *widget.Button
+	detailLbl   *widget.Label
+	detailRight fyne.CanvasObject
+	sep         *canvas.Rectangle
+	onTap       func()
+}
+
+func newPickerRowWidget() *pickerRowWidget {
+	row := &pickerRowWidget{}
+	row.btn = widget.NewButton("", func() {
+		if row.onTap != nil {
+			row.onTap()
+		}
+	})
+	row.btn.Alignment = widget.ButtonAlignLeading
+	row.detailLbl = widget.NewLabel("")
+	row.detailRight = newPaddingBox(8, 0, 6, 0, container.NewCenter(container.NewThemeOverride(row.detailLbl, sharedCompactSubtleTextTheme)))
+	row.detailRight.Hide()
+	row.sep = canvas.NewRectangle(colorCardHeaderSep)
+	row.sep.SetMinSize(fyne.NewSize(1, 1))
+	row.root = container.NewVBox(
+		container.NewBorder(nil, nil, nil, row.detailRight, row.btn),
+		row.sep,
+	)
+	row.ExtendBaseWidget(row)
+	return row
+}
+
+func (r *pickerRowWidget) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(r.root)
+}
+
 func openSearchablePickerDialogWithOrder(
 	win fyne.Window,
 	title string,
@@ -381,7 +416,6 @@ func openSearchablePickerDialogWithOrder(
 	searchQuery := ""
 	var currentMatches []botPickerItem
 
-	rowsBox := container.NewVBox()
 	countLabel := widget.NewLabel("")
 	countSlot := container.NewThemeOverride(countLabel, sharedCompactSubtleTextTheme)
 
@@ -394,13 +428,71 @@ func openSearchablePickerDialogWithOrder(
 		}
 	}
 
+	rowsList := NewVirtualList(
+		func() int { return len(currentMatches) },
+		func() fyne.CanvasObject {
+			return newPickerRowWidget()
+		},
+		func(id int, obj fyne.CanvasObject) {
+			if id < 0 || id >= len(currentMatches) {
+				return
+			}
+			row, ok := obj.(*pickerRowWidget)
+			if !ok {
+				return
+			}
+			item := currentMatches[id]
+			isSelected := selectedKey != "" && (strings.EqualFold(item.Key, selectedKey) || strings.EqualFold(item.Label, selectedKey))
+			row.onTap = func() {
+				pickItem(item)
+			}
+			row.btn.Text = item.Label
+			if isSelected {
+				row.btn.Icon = theme.ConfirmIcon()
+				row.btn.Importance = widget.HighImportance
+			} else {
+				row.btn.Icon = nil
+				row.btn.Importance = widget.LowImportance
+			}
+			row.btn.Refresh()
+
+			detailText := strings.TrimSpace(item.Detail)
+			if detailText == "" && hasGroups && (selectedGroup == "" || selectedGroup == botPickerAllCategories) && strings.TrimSpace(item.Group) != "" {
+				detailText = strings.TrimSpace(item.Group)
+			}
+			if detailText != "" {
+				row.detailLbl.SetText(detailText)
+				row.detailRight.Show()
+			} else {
+				row.detailLbl.SetText("")
+				row.detailRight.Hide()
+			}
+			if id < len(currentMatches)-1 {
+				row.sep.Show()
+			} else {
+				row.sep.Hide()
+			}
+			row.root.Refresh()
+		},
+	)
+	rowsList.FallbackViewportH = 440
+	rowsList.BottomPad = 4
+	rowsList.RowGap = 1
+	rowsList.ItemMetrics = func(_ int, _ float32) (float32, bool) {
+		return 34, true
+	}
+
+	emptyStateLbl := widget.NewLabelWithStyle("", fyne.TextAlignCenter, fyne.TextStyle{Italic: true})
+	emptyStateBox := newPaddingBox(0, 16, 0, 16, emptyStateLbl)
+	emptyStateBox.Hide()
+
 	buildRows := func() {
 		if hasGroups && strings.TrimSpace(selectedGroup) == "" && strings.TrimSpace(searchQuery) == "" {
 			currentMatches = nil
-			rowsBox.Objects = []fyne.CanvasObject{newPaddingBox(0, 16, 0, 16,
-				widget.NewLabelWithStyle("Select a group above, or type to search across all groups.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}),
-			)}
-			rowsBox.Refresh()
+			rowsList.RecycleAll()
+			rowsList.Hide()
+			emptyStateLbl.SetText("Select a group above, or type to search across all groups.")
+			emptyStateBox.Show()
 			countLabel.SetText(fmt.Sprintf("%d groups (%d items) — select a group or type to search", len(groups), len(items)))
 			return
 		}
@@ -409,51 +501,17 @@ func openSearchablePickerDialogWithOrder(
 		} else {
 			currentMatches = filterBotPickerItems(items, selectedGroup, searchQuery)
 		}
-		rows := make([]fyne.CanvasObject, 0, len(currentMatches)*2)
-		for i, it := range currentMatches {
-			item := it
-			isSelected := selectedKey != "" && (strings.EqualFold(item.Key, selectedKey) || strings.EqualFold(item.Label, selectedKey))
-			var btn *widget.Button
-			if isSelected {
-				btn = widget.NewButtonWithIcon(item.Label, theme.ConfirmIcon(), func() {
-					pickItem(item)
-				})
-			} else {
-				btn = widget.NewButton(item.Label, func() {
-					pickItem(item)
-				})
-			}
-			btn.Alignment = widget.ButtonAlignLeading
-			if isSelected {
-				btn.Importance = widget.HighImportance
-			} else {
-				btn.Importance = widget.LowImportance
-			}
-
-			detailText := strings.TrimSpace(item.Detail)
-			if detailText == "" && hasGroups && (selectedGroup == "" || selectedGroup == botPickerAllCategories) && strings.TrimSpace(item.Group) != "" {
-				detailText = strings.TrimSpace(item.Group)
-			}
-			var rowObj fyne.CanvasObject = btn
-			if detailText != "" {
-				detailLbl := widget.NewLabel(detailText)
-				detailRight := newPaddingBox(8, 0, 6, 0, container.NewCenter(container.NewThemeOverride(detailLbl, sharedCompactSubtleTextTheme)))
-				rowObj = container.NewBorder(nil, nil, nil, detailRight, btn)
-			}
-			rows = append(rows, rowObj)
-			if i < len(currentMatches)-1 {
-				sep := canvas.NewRectangle(colorCardHeaderSep)
-				sep.SetMinSize(fyne.NewSize(1, 1))
-				rows = append(rows, sep)
-			}
+		if len(currentMatches) == 0 {
+			rowsList.RecycleAll()
+			rowsList.Hide()
+			emptyStateLbl.SetText("No matching items found.")
+			emptyStateBox.Show()
+		} else {
+			emptyStateBox.Hide()
+			rowsList.Show()
+			rowsList.ScrollToTop()
+			rowsList.RefreshData()
 		}
-		if len(rows) == 0 {
-			rows = append(rows, newPaddingBox(0, 12, 0, 12,
-				widget.NewLabelWithStyle("No matching items found.", fyne.TextAlignCenter, fyne.TextStyle{Italic: true}),
-			))
-		}
-		rowsBox.Objects = rows
-		rowsBox.Refresh()
 		if len(currentMatches) == len(items) {
 			countLabel.SetText(fmt.Sprintf("%d items — press Enter to select top match", len(currentMatches)))
 		} else {
@@ -498,14 +556,14 @@ func openSearchablePickerDialogWithOrder(
 	footerSep := canvas.NewRectangle(colorCardHeaderSep)
 	footerSep.SetMinSize(fyne.NewSize(1, 1))
 
-	scroll := container.NewVScroll(rowsBox)
+	listStack := container.NewStack(rowsList, emptyStateBox)
 	topArea := newPaddingBox(0, 0, 0, 6, filterRow)
 	bottomArea := container.NewVBox(
 		newPaddingBox(0, 4, 0, 4, footerSep),
 		container.NewBorder(nil, nil, container.NewCenter(countSlot), closeBtn),
 	)
 	body := container.NewThemeOverride(
-		newPaddingBox(8, 6, 8, 6, container.NewBorder(topArea, bottomArea, nil, nil, scroll)),
+		newPaddingBox(8, 6, 8, 6, container.NewBorder(topArea, bottomArea, nil, nil, listStack)),
 		sharedCompactActionsTheme,
 	)
 

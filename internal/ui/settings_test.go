@@ -43,6 +43,7 @@ func TestSettingsViewBuild(t *testing.T) {
 	if obj == nil {
 		t.Fatal("expected non-nil CanvasObject from Build()")
 	}
+	view.EnsureTabBuilt(view.audioDevicesTabItem)
 
 	if view.statusLabel == nil {
 		t.Error("expected statusLabel to be initialized")
@@ -310,6 +311,7 @@ func TestSettingsView_TTSAndLoggingToggles(t *testing.T) {
 	})
 
 	_ = view.Build()
+	view.EnsureAllTabsBuilt()
 
 	if view.enableTTSCheck == nil {
 		t.Fatal("expected enableTTSCheck to be initialized")
@@ -392,6 +394,7 @@ func TestSettingsView_StreamDeckOneClickInstall(t *testing.T) {
 	})
 
 	_ = view.Build()
+	view.EnsureTabBuilt(view.obsTabItem)
 
 	if view.streamDeckInstallBtn == nil {
 		t.Fatal("expected streamDeckInstallBtn to be initialized")
@@ -421,6 +424,7 @@ func TestSettingsView_StreamDeckOneClickInstall(t *testing.T) {
 		t.Fatalf("write older manifest.json: %v", err)
 	}
 	_ = view.Build()
+	view.EnsureTabBuilt(view.obsTabItem)
 	if !strings.Contains(view.streamDeckStatusLabel.Text, "update available: v0.9.0.0 -> v"+streamdeck.BundledPluginVersion()) {
 		t.Errorf("expected update available status label, got %q", view.streamDeckStatusLabel.Text)
 	}
@@ -445,6 +449,8 @@ func TestSettingsAndPlatformTab_IgnoreMentionsControls(t *testing.T) {
 		return []audio.DeviceInfo{{ID: "mock1", Name: "Mock Speakers", IsDefault: true}}, nil
 	})
 	_ = view.Build()
+	view.EnsureTabBuilt(view.rulesTabItem)
+	view.EnsureTabBuilt(view.audioDevicesTabItem)
 
 	if view.rulesMentionsModeSelect == nil || view.rulesAllowBroadcasterCheck == nil || view.rulesPlayAlertIgnoredMentionCheck == nil {
 		t.Fatal("expected mention rule controls on SettingsView to be initialized")
@@ -515,6 +521,9 @@ func TestSettingsView_TranslationTabAndOverrides(t *testing.T) {
 	twitchTab := NewTwitchTabView(w, sess)
 	view.SetPlatformTabs(twitchTab, nil, nil, nil)
 	_ = view.Build()
+	view.EnsureTabBuilt(view.translationTabItem)
+	view.EnsureTabBuilt(view.audioDevicesTabItem)
+	view.EnsureTabBuilt(view.twitchSettingsItem)
 
 	// Initially Translation is disabled -> 5 sub-tabs (General, TTS, Twitch, Rules, Event Logs)
 	if view.enableTranslationCheck == nil || view.enableTranslationCheck.Checked {
@@ -655,6 +664,7 @@ func TestSettingsView_VoiceReplacementWizard(t *testing.T) {
 	})
 
 	_ = view.Build()
+	view.EnsureTabBuilt(view.ttsTabItem)
 
 	superChk := view.modelChecks[tts.ModelSupertonic]
 	if superChk == nil || !superChk.Checked {
@@ -1077,6 +1087,8 @@ func TestSettingsView_CoalesceConsecutiveSpeakerControls(t *testing.T) {
 	view.SetPlatformTabs(twitchTab, nil, nil, nil)
 
 	_ = view.Build()
+	view.EnsureTabBuilt(view.rulesTabItem)
+	view.EnsureTabBuilt(view.twitchSettingsItem)
 
 	if view.rulesCoalesceSelect == nil {
 		t.Fatal("expected rulesCoalesceSelect to be initialized")
@@ -1145,6 +1157,8 @@ func TestSettingsView_MicGateControls(t *testing.T) {
 	})
 
 	_ = view.Build()
+	view.EnsureTabBuilt(view.audioDevicesTabItem)
+	view.EnsureTabBuilt(view.ttsTabItem)
 
 	if view.micGateModeSelect == nil || view.micDeviceSelect == nil {
 		t.Fatal("expected micGateModeSelect and micDeviceSelect to be initialized")
@@ -1216,6 +1230,7 @@ func TestSettingsView_VoiceModelUpdateDetection(t *testing.T) {
 	view.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
 
 	_ = view.Build()
+	view.EnsureTabBuilt(view.ttsTabItem)
 
 	if view.checkModelUpdatesBtn == nil || view.updateModelsBtn == nil {
 		t.Fatal("expected checkModelUpdatesBtn and updateModelsBtn to be initialized")
@@ -1255,6 +1270,7 @@ func TestSettingsView_GranularWebServerAndOverlayToggles(t *testing.T) {
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
 	view.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
 	_ = view.Build()
+	view.EnsureTabBuilt(view.obsTabItem)
 
 	// 1. All 3 toggles are off by default -> server is stopped, all sections hidden
 	if sess.WSServer().IsRunning() {
@@ -1474,6 +1490,7 @@ func TestSettingsView_LANBindingAndStreamSafeMasking(t *testing.T) {
 		}
 	})
 	_ = view.Build()
+	view.EnsureTabBuilt(view.obsTabItem)
 
 	// 1. Default 127.0.0.1 mode: reveal defaults off, OverlayHostBar hidden, link uses 127.0.0.1 with token redacted.
 	if view.wsRevealLANIPs {
@@ -1598,6 +1615,7 @@ func TestSettingsView_AuthTokenGenerateCopyAndKeyring(t *testing.T) {
 		return []ws.NetworkInterface{{Name: "Ethernet", IP: "192.168.1.42", IsPrimary: true}}
 	})
 	_ = view.Build()
+	view.EnsureTabBuilt(view.obsTabItem)
 
 	// Initially no token -> LAN no-auth warning is visible.
 	if !view.wsLANAuthWarnRow.Visible() {
@@ -1673,6 +1691,7 @@ func TestSettingsTranslationIgnorePhrasesUI(t *testing.T) {
 	view.SetSession(sess)
 	view.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
 	_ = view.Build()
+	view.EnsureTabBuilt(view.translationTabItem)
 
 	// Preview label expands "(hi, hello) nana" while typing
 	view.translationIgnoreEntry.SetText("(hi, hello) nana")
@@ -1774,11 +1793,8 @@ func TestPluginOverlayStyleEditorNoStartupSave(t *testing.T) {
 	}
 	_ = ed.BuildWidgetContent(pw)
 
-	ed.mu.Lock()
-	timers := len(ed.widgetTimers)
-	ed.mu.Unlock()
-	if timers != 0 {
-		t.Fatalf("expected BuildWidgetContent not to schedule any initial save timer, got %d", timers)
+	if ed.hasPendingSave() {
+		t.Fatal("expected BuildWidgetContent not to schedule any initial save timer")
 	}
 }
 
@@ -1798,6 +1814,7 @@ func TestSpatialAudioSettingsControlsAndRefresh(t *testing.T) {
 	sv.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
 	sv.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) { return nil, nil })
 	_ = sv.Build()
+	sv.EnsureTabBuilt(sv.audioDevicesTabItem)
 
 	if sv.spatialAudioCard == nil || sv.spatialEnabledCheck == nil || sv.spatialWidthSlider == nil || sv.spatialDistanceSlider == nil || sv.spatialAmbienceSlider == nil || sv.spatialAlertsCheck == nil || sv.spatialTestBtn == nil {
 		t.Fatal("expected all spatial audio UI controls to be initialized")
@@ -1862,5 +1879,89 @@ func TestSpatialAudioSettingsControlsAndRefresh(t *testing.T) {
 	}
 	if sv.spatialAlertsCheck.Checked {
 		t.Fatal("expected spatialAlertsCheck unchecked after SyncFromConfig")
+	}
+}
+
+func TestSettingsView_LazySubTabMountingAndMicPause(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	w := a.NewWindow("LazySettingsTest")
+	defer w.Close()
+
+	cfg := config.DefaultConfig()
+	sess := app.NewSession(cfg, secrets.NewMemoryStore(), config.NewMemoryStore(cfg))
+	t.Cleanup(func() { _ = sess.Close() })
+
+	bus := NewUIBus()
+	t.Cleanup(bus.Close)
+
+	sv := NewSettingsViewWithBus(w, cfg, nil, nil, bus)
+	t.Cleanup(sv.Close)
+	sv.SetSession(sess)
+	sv.SetDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
+		return []audio.DeviceInfo{{ID: "spk1", Name: "Mock Speakers", IsDefault: true}}, nil
+	})
+	sv.SetCaptureDeviceEnumerator(func() ([]audio.DeviceInfo, error) {
+		return []audio.DeviceInfo{{ID: "mic1", Name: "Mock Mic", IsDefault: true}}, nil
+	})
+	twitchTab := NewTwitchTabView(w, sess)
+	sv.SetPlatformTabs(twitchTab, nil, nil, nil)
+
+	_ = sv.Build()
+
+	// Only General is eagerly built; all other tabs stay unmounted until selected.
+	if !sv.isTabBuilt(sv.generalTabItem) || sv.generalTabItem.Content == nil {
+		t.Fatal("expected General tab to be eagerly mounted")
+	}
+	for _, tc := range []struct {
+		name       string
+		built      bool
+		hasContent bool
+	}{
+		{"Audio & Devices", sv.isTabBuilt(sv.audioDevicesTabItem), sv.audioDevicesTabItem.Content != nil},
+		{"Text-to-Speech", sv.isTabBuilt(sv.ttsTabItem), sv.ttsTabItem.Content != nil},
+		{"Rules & Safety", sv.isTabBuilt(sv.rulesTabItem), sv.rulesTabItem.Content != nil},
+		{"OBS & Overlays", sv.isTabBuilt(sv.obsTabItem), sv.obsTabItem.Content != nil},
+		{"Logs & Backups", sv.isTabBuilt(sv.logsTabItem), sv.logsTabItem.Content != nil},
+		{"Remote Processing", sv.isTabBuilt(sv.remoteTabItem), sv.remoteTabItem.Content != nil},
+		{"Plugins", sv.isTabBuilt(sv.pluginsTabItem), sv.pluginsTabItem.Content != nil},
+		{"Twitch", sv.isTabBuilt(sv.twitchSettingsItem), sv.twitchSettingsItem.Content != nil},
+	} {
+		if tc.built || tc.hasContent {
+			t.Fatalf("expected %s tab to remain unmounted before first visit", tc.name)
+		}
+	}
+
+	// Selecting Audio & Devices lazily builds only Audio & Devices.
+	sv.subTabs.Select(sv.audioDevicesTabItem)
+	if !sv.isTabBuilt(sv.audioDevicesTabItem) || sv.audioDevicesTabItem.Content == nil || sv.audioInputMicBar == nil {
+		t.Fatal("expected Audio & Devices tab to mount lazily on selection")
+	}
+	if sv.isTabBuilt(sv.ttsTabItem) || sv.isTabBuilt(sv.obsTabItem) {
+		t.Fatal("expected unvisited tabs to stay unmounted when selecting Audio & Devices")
+	}
+
+	// OnHide pauses SyncMicLevel updates; OnShow resumes them.
+	sv.audioInputMicBar.SetValue(0)
+	sv.OnHide()
+	sv.SyncMicLevel(-6.0, true)
+	if sv.audioInputMicBar.Value() != 0 {
+		t.Fatalf("expected SyncMicLevel to be ignored while hidden, got meter value %v", sv.audioInputMicBar.Value())
+	}
+
+	sv.OnShow()
+	sv.lastMicUINano.Store(0)
+	sv.SyncMicLevel(-6.0, true)
+	if sv.audioInputMicBar.Value() <= 0.5 {
+		t.Fatalf("expected SyncMicLevel to update meter after OnShow, got %v", sv.audioInputMicBar.Value())
+	}
+
+	// SetTrayHidden pauses SyncMicLevel even when tab is active.
+	sv.audioInputMicBar.SetValue(0)
+	sv.SetTrayHidden(true)
+	sv.lastMicUINano.Store(0)
+	sv.SyncMicLevel(-3.0, true)
+	if sv.audioInputMicBar.Value() != 0 {
+		t.Fatalf("expected SyncMicLevel to be ignored while minimized to tray, got %v", sv.audioInputMicBar.Value())
 	}
 }

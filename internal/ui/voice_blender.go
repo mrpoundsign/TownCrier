@@ -1,14 +1,18 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"image/color"
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
@@ -36,6 +40,11 @@ type VoiceBlenderView struct {
 	onStatus        func(msg string)
 	onBlendsChanged func()
 	onOpenPacks     func()
+
+	bus    *UIBus
+	ownBus bool
+	tasks  *TaskRunner
+	closed atomic.Bool
 
 	root           *fyne.Container
 	createCard     *SectionCard
@@ -65,15 +74,22 @@ type VoiceBlenderView struct {
 	saveBtn       *widget.Button
 	cancelEditBtn *widget.Button
 
-	savedListBox *fyne.Container
+	savedListBox     *fyne.Container
+	savedList        *VirtualList
+	savedSpacer      *canvas.Rectangle
+	savedEmptyBox    fyne.CanvasObject
+	savedBlends      []config.CustomVoiceBlend
+	savedEnabledSet  map[string]bool
+	savedDefaultSpd  float32
 
 	editingID       string
 	activeFamily    string
 	familyLabelToID map[string]string
 	familyIDToLabel map[string]string
-	voiceLabelToID  map[string]string
-	voiceIDToLabel  map[string]string
-	syncing         bool
+	voiceLabelToID    map[string]string
+	voiceIDToLabel    map[string]string
+	previewingBlendID string
+	syncing           bool
 }
 
 // NewVoiceBlenderView constructs the Voice Blender cards and binds them to session state.
@@ -103,6 +119,53 @@ func NewVoiceBlenderView(
 // Root returns the root canvas object for placement inside the Text-to-Speech sectioned panel.
 func (vb *VoiceBlenderView) Root() fyne.CanvasObject {
 	return vb.root
+}
+
+// SetBus attaches a shared UIBus to VoiceBlenderView.
+func (vb *VoiceBlenderView) SetBus(bus *UIBus) {
+	if vb == nil || bus == nil || vb.bus == bus {
+		return
+	}
+	if vb.ownBus && vb.bus != nil {
+		vb.bus.Close()
+		vb.ownBus = false
+	}
+	vb.bus = bus
+	if vb.tasks != nil {
+		vb.tasks.Close()
+		vb.tasks = nil
+	}
+}
+
+func (vb *VoiceBlenderView) ensureBus() *UIBus {
+	if vb.bus == nil {
+		vb.bus = NewUIBus()
+		vb.ownBus = true
+	}
+	return vb.bus
+}
+
+func (vb *VoiceBlenderView) ensureTasks() *TaskRunner {
+	if vb.tasks == nil {
+		vb.tasks = NewTaskRunner(context.Background(), vb.ensureBus())
+	}
+	return vb.tasks
+}
+
+// Close cancels in-flight preview/compile tasks and closes any owned bus.
+func (vb *VoiceBlenderView) Close() {
+	if vb == nil {
+		return
+	}
+	vb.closed.Store(true)
+	if vb.tasks != nil {
+		vb.tasks.Close()
+	}
+	if vb.ownBus && vb.bus != nil {
+		vb.bus.Close()
+		vb.ownBus = false
+		vb.bus = nil
+	}
 }
 
 func (vb *VoiceBlenderView) setStatus(msg string) {
@@ -274,7 +337,36 @@ func (vb *VoiceBlenderView) build() {
 		createContent,
 	)
 
-	vb.savedListBox = container.NewVBox()
+	emptyLbl := widget.NewLabel("No custom blended voices saved yet. Use the Voice Blender above to mix two voices and save your own.")
+	emptyLbl.Wrapping = fyne.TextWrapWord
+	vb.savedEmptyBox = container.NewThemeOverride(emptyLbl, sharedMutedTextTheme)
+
+	vb.savedList = NewVirtualList(
+		func() int { return len(vb.savedBlends) },
+		func() fyne.CanvasObject { return newVoiceBlendRowWidget(vb) },
+		func(id int, obj fyne.CanvasObject) {
+			if id < 0 || id >= len(vb.savedBlends) {
+				return
+			}
+			if row, ok := obj.(*voiceBlendRowWidget); ok {
+				b := vb.savedBlends[id]
+				fam := tts.CanonicalBlendFamily(b.Family)
+				row.Bind(b, vb.savedEnabledSet[fam], vb.savedDefaultSpd)
+			}
+		},
+	)
+	vb.savedList.FallbackViewportH = 320
+	vb.savedList.Overscan = 2
+	vb.savedList.BottomPad = 4
+	vb.savedList.ItemMetrics = func(_ int, _ float32) (float32, bool) {
+		return 84, false
+	}
+	vb.savedList.Hide()
+
+	vb.savedSpacer = canvas.NewRectangle(color.Transparent)
+	vb.savedSpacer.SetMinSize(fyne.NewSize(10, 44))
+
+	vb.savedListBox = container.NewStack(vb.savedSpacer, vb.savedList, vb.savedEmptyBox)
 	vb.savedCard = NewSectionCard(
 		"Saved Custom Voices",
 		"Custom blended voices appear in all voice pickers, alerts, viewer overrides, and permitted voice pools",
@@ -282,6 +374,117 @@ func (vb *VoiceBlenderView) build() {
 	)
 
 	vb.root = container.NewVBox(vb.createCard, vb.savedCard)
+}
+
+type voiceBlendRowWidget struct {
+	widget.BaseWidget
+	vb          *VoiceBlenderView
+	root        fyne.CanvasObject
+	badgeSlot   *fyne.Container
+	titleLbl    *widget.Label
+	subLbl      *widget.Label
+	pillBg      *canvas.Rectangle
+	pillTxt     *canvas.Text
+	playBtn     *widget.Button
+	editBtn     *widget.Button
+	delBtn      *widget.Button
+	blend       config.CustomVoiceBlend
+	defaultSpd  float32
+}
+
+func newVoiceBlendRowWidget(vb *VoiceBlenderView) *voiceBlendRowWidget {
+	r := &voiceBlendRowWidget{vb: vb}
+	r.badgeSlot = container.NewHBox()
+	r.titleLbl = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	r.subLbl = widget.NewLabel("")
+	r.subLbl.Wrapping = fyne.TextWrapWord
+
+	fill, border, fg := voiceGenderPillColors(chat.GenderNeutral)
+	r.pillBg = canvas.NewRectangle(fill)
+	r.pillBg.CornerRadius = 10
+	r.pillBg.StrokeColor = border
+	r.pillBg.StrokeWidth = 1
+	r.pillBg.SetMinSize(fyne.NewSize(88, 24))
+	r.pillTxt = canvas.NewText(voiceGenderLabelNeutral, fg)
+	r.pillTxt.TextStyle = fyne.TextStyle{Bold: true}
+	r.pillTxt.TextSize = 12.5
+	r.pillTxt.Alignment = fyne.TextAlignCenter
+	genderPill := container.NewCenter(container.NewStack(r.pillBg, newPaddingBox(10, 4, 10, 4, container.NewCenter(r.pillTxt))))
+
+	r.playBtn = widget.NewButtonWithIcon("", theme.MediaPlayIcon(), func() {
+		sp := r.defaultSpd
+		if sp <= 0 {
+			sp = 1.0
+		}
+		r.vb.playSavedBlendPreview(r.blend.ID, sp)
+	})
+	r.editBtn = widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
+		r.vb.startEditingBlend(r.blend)
+	})
+	r.delBtn = widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+		r.vb.confirmDeleteBlend(r.blend)
+	})
+
+	textCol := container.NewVBox(r.titleLbl, container.NewThemeOverride(r.subLbl, sharedSubtleTextTheme))
+	actions := container.NewCenter(container.NewHBox(genderPill, r.playBtn, r.editBtn, r.delBtn))
+	r.root = NewRowCard(container.NewBorder(nil, nil, container.NewCenter(r.badgeSlot), actions, textCol))
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+func (r *voiceBlendRowWidget) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(r.root)
+}
+
+func (r *voiceBlendRowWidget) Bind(blend config.CustomVoiceBlend, famEnabled bool, defaultSpd float32) {
+	r.blend = blend
+	r.defaultSpd = defaultSpd
+	fam := tts.CanonicalBlendFamily(blend.Family)
+	famShort := fam
+	if spec, ok := tts.ModelSpecByID(fam); ok {
+		famShort = spec.ShortName
+	}
+	pctB := int(math.Round(float64(blend.WeightB) * 100))
+	pctA := 100 - pctB
+
+	subText := fmt.Sprintf("%d%% %s + %d%% %s  •  %s",
+		pctA, shortBlendBaseName(blend.VoiceA),
+		pctB, shortBlendBaseName(blend.VoiceB),
+		famShort)
+	if p := config.ClampPitchSemitones(blend.Pitch); p != 0 {
+		subText += "  •  Pitch: " + FormatPitchSemitones(p)
+	}
+	if !famEnabled {
+		subText += "  (Enable " + famShort + " pack to synthesize)"
+	}
+
+	if r.titleLbl.Text != blend.Name {
+		r.titleLbl.SetText(blend.Name)
+	}
+	if r.subLbl.Text != subText {
+		r.subLbl.SetText(subText)
+	}
+	if famEnabled && r.vb.previewingBlendID != blend.ID {
+		r.playBtn.Enable()
+	} else {
+		r.playBtn.Disable()
+	}
+
+	r.badgeSlot.Objects = []fyne.CanvasObject{
+		NewModelColorBadge(fam, "", false),
+		familyOriginBadge(r.vb.session, fam),
+	}
+	r.badgeSlot.Refresh()
+
+	gender := resolveCustomBlendGender(blend)
+	fill, border, fg := voiceGenderPillColors(gender)
+	r.pillBg.FillColor = fill
+	r.pillBg.StrokeColor = border
+	r.pillBg.Refresh()
+	r.pillTxt.Text = voiceGenderLabel(gender)
+	r.pillTxt.Color = fg
+	r.pillTxt.Refresh()
+	r.root.Refresh()
 }
 
 func (vb *VoiceBlenderView) updateFamilyOriginBadge(fam string) {
@@ -546,7 +749,7 @@ func (vb *VoiceBlenderView) onPreviewTapped() {
 	vb.setStatus("Preparing blend preview...")
 	player := vb.session.Player()
 
-	go func() {
+	vb.ensureTasks().RunLatest("blend_preview", func(context.Context) UIEvent {
 		t0 := time.Now()
 		if player != nil {
 			player.ResetPanic()
@@ -575,20 +778,88 @@ func (vb *VoiceBlenderView) onPreviewTapped() {
 			samples = audio.ShiftPitchSemitones(samples, sr, draft.Pitch)
 		}
 		dur := time.Since(t0)
+		if synthErr == nil && player != nil {
+			player.MarkSentenceBoundary()
+			_ = player.Play(samples, sampleRate)
+		}
 
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			if vb.closed.Load() {
+				return
+			}
 			vb.previewBtn.Enable()
 			if synthErr != nil {
 				vb.setStatus(fmt.Sprintf("Warning: Blend preview failed: %v", synthErr))
 				return
 			}
 			vb.setStatus(fmt.Sprintf("Synthesized blend preview in %v. Playing...", dur.Round(time.Millisecond)))
-			if player != nil {
-				player.MarkSentenceBoundary()
-				_ = player.Play(samples, sampleRate)
+		}}
+	})
+}
+
+func (vb *VoiceBlenderView) playSavedBlendPreview(blendID string, speed float32) {
+	if vb == nil || vb.closed.Load() || blendID == "" {
+		return
+	}
+	if vb.session == nil {
+		vb.setStatus("TTS session not initialized.")
+		return
+	}
+	eng := vb.session.Engine()
+	if eng == nil {
+		vb.setStatus("TTS engine not loaded.")
+		return
+	}
+	vb.previewingBlendID = blendID
+	if vb.savedList != nil {
+		vb.savedList.RefreshData()
+	}
+	vb.setStatus(fmt.Sprintf("Synthesizing preview with '%s'...", blendID))
+	sess := vb.session
+	vb.ensureTasks().RunLatest("saved_blend_preview", func(ctx context.Context) UIEvent {
+		if ctx.Err() != nil {
+			return nil
+		}
+		player := sess.Player()
+		if player != nil {
+			player.ResetPanic()
+			if q := sess.Queue(); q != nil && (q.IsPaused() || q.IsMicPaused()) {
+				player.Pause()
 			}
-		})
-	}()
+		}
+		t0 := time.Now()
+		samples, sampleRate, err := eng.Synthesize(defaultPreviewSampleText, blendID, speed)
+		if err == nil && len(samples) > 0 {
+			if blendPitch := audio.ClampPitchSemitones(tts.CustomBlendPitch(blendID)); blendPitch != 0 {
+				sr := sampleRate
+				if sr <= 0 {
+					sr = 24000
+				}
+				samples = audio.ShiftPitchSemitones(samples, sr, blendPitch)
+			}
+		}
+		dur := time.Since(t0)
+		if err == nil && ctx.Err() == nil && player != nil {
+			player.MarkSentenceBoundary()
+			_ = player.Play(samples, sampleRate)
+		}
+		return uiPostEvent{fn: func() {
+			if vb.closed.Load() {
+				return
+			}
+			if vb.previewingBlendID == blendID {
+				vb.previewingBlendID = ""
+				if vb.savedList != nil {
+					vb.savedList.RefreshData()
+				}
+			}
+			if err != nil {
+				vb.setStatus(fmt.Sprintf("Synthesis failed: %v", err))
+				return
+			}
+			vb.setStatus(fmt.Sprintf("Synthesized in %v. Playing preview...", dur.Round(time.Millisecond)))
+		}}
+	})
 }
 
 func (vb *VoiceBlenderView) onSaveTapped() {
@@ -687,13 +958,21 @@ func (vb *VoiceBlenderView) startEditingBlend(b config.CustomVoiceBlend) {
 	if fam == "" {
 		return
 	}
-	if lbl, ok := vb.familyIDToLabel[fam]; ok {
-		vb.syncing = true
-		vb.activeFamily = fam
-		vb.familySelect.SetSelected(lbl)
-		vb.syncing = false
-		vb.populateVoicesForFamily(fam, b.VoiceA, b.VoiceB)
+	lbl, ok := vb.familyIDToLabel[fam]
+	if !ok {
+		famShort := fam
+		if spec, found := tts.ModelSpecByID(fam); found {
+			famShort = spec.ShortName
+		}
+		vb.setStatus("Enable the " + famShort + " model pack to edit this custom blend.")
+		return
 	}
+	vb.syncing = true
+	vb.activeFamily = fam
+	vb.familySelect.SetSelected(lbl)
+	vb.syncing = false
+	vb.updateFamilyOriginBadge(fam)
+	vb.populateVoicesForFamily(fam, b.VoiceA, b.VoiceB)
 	vb.editingID = b.ID
 	vb.syncing = true
 	vb.ratioSlider.SetValue(min(max(1.0-float64(b.WeightB), 0), 1))
@@ -713,77 +992,52 @@ func (vb *VoiceBlenderView) startEditingBlend(b config.CustomVoiceBlend) {
 }
 
 func (vb *VoiceBlenderView) rebuildSavedList(cfg *config.Config) {
-	if vb.savedListBox == nil {
+	if vb.savedList == nil {
 		return
 	}
-	vb.savedListBox.RemoveAll()
 
 	blends := config.NormalizeCustomVoiceBlends(cfg.TTS.CustomBlends)
+	vb.savedBlends = blends
+	vb.savedDefaultSpd = cfg.GlobalChatRules.DefaultSpeed
+	if vb.savedDefaultSpd <= 0 {
+		vb.savedDefaultSpd = 1.0
+	}
+
 	if len(blends) == 0 {
-		emptyLbl := widget.NewLabel("No custom blended voices saved yet. Use the Voice Blender above to mix two voices and save your own.")
-		emptyLbl.Wrapping = fyne.TextWrapWord
-		vb.savedListBox.Add(container.NewThemeOverride(emptyLbl, sharedMutedTextTheme))
-		vb.savedListBox.Refresh()
+		vb.savedList.RecycleAll()
+		vb.savedList.Hide()
+		if vb.savedSpacer != nil {
+			vb.savedSpacer.SetMinSize(fyne.NewSize(10, 44))
+		}
+		if vb.savedEmptyBox != nil {
+			vb.savedEmptyBox.Show()
+		}
+		if vb.savedListBox != nil {
+			vb.savedListBox.Refresh()
+		}
 		return
 	}
 
 	enabledSet := make(map[string]bool)
-	for _, m := range cfg.TTS.EffectiveEnabledModels() {
+	for _, m := range filterEnabledModelsForRemote(vb.session, cfg.TTS.EffectiveEnabledModels()) {
 		if fam := tts.CanonicalBlendFamily(m); fam != "" {
 			enabledSet[fam] = true
 		}
 	}
+	vb.savedEnabledSet = enabledSet
 
-	for _, b := range blends {
-		blend := b
-		fam := tts.CanonicalBlendFamily(blend.Family)
-		famShort := fam
-		if spec, ok := tts.ModelSpecByID(fam); ok {
-			famShort = spec.ShortName
-		}
-		pctB := int(math.Round(float64(blend.WeightB) * 100))
-		pctA := 100 - pctB
-
-		subText := fmt.Sprintf("%d%% %s + %d%% %s  •  %s",
-			pctA, shortBlendBaseName(blend.VoiceA),
-			pctB, shortBlendBaseName(blend.VoiceB),
-			famShort)
-		if p := config.ClampPitchSemitones(blend.Pitch); p != 0 {
-			subText += "  •  Pitch: " + FormatPitchSemitones(p)
-		}
-		if !enabledSet[fam] {
-			subText += "  (Enable " + famShort + " pack to synthesize)"
-		}
-
-		titleLbl := widget.NewLabelWithStyle(blend.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-		subLbl := widget.NewLabel(subText)
-		subLbl.Wrapping = fyne.TextWrapWord
-
-		var playBtn *widget.Button
-		playBtn = widget.NewButtonWithIcon("", theme.MediaPlayIcon(), func() {
-			sp := cfg.GlobalChatRules.DefaultSpeed
-			if sp <= 0 {
-				sp = 1.0
-			}
-			SynthesizeAndPlayPreview(vb.session, defaultPreviewSampleText, blend.ID, sp, playBtn, vb.onStatus)
-		})
-		if !enabledSet[fam] {
-			playBtn.Disable()
-		}
-		editBtn := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() {
-			vb.startEditingBlend(blend)
-		})
-		delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-			vb.confirmDeleteBlend(blend)
-		})
-
-		badge := container.NewCenter(container.NewHBox(NewModelColorBadge(fam, "", false), familyOriginBadge(vb.session, fam)))
-		genderPill := newVoiceGenderPill(resolveCustomBlendGender(blend))
-		textCol := container.NewVBox(titleLbl, container.NewThemeOverride(subLbl, sharedSubtleTextTheme))
-		actions := container.NewCenter(container.NewHBox(container.NewCenter(genderPill), playBtn, editBtn, delBtn))
-		vb.savedListBox.Add(NewRowCard(container.NewBorder(nil, nil, badge, actions, textCol)))
+	if vb.savedEmptyBox != nil {
+		vb.savedEmptyBox.Hide()
 	}
-	vb.savedListBox.Refresh()
+	targetH := min(float32(len(blends))*92+12, float32(360))
+	if vb.savedSpacer != nil {
+		vb.savedSpacer.SetMinSize(fyne.NewSize(10, targetH))
+	}
+	vb.savedList.Show()
+	vb.savedList.RefreshData()
+	if vb.savedListBox != nil {
+		vb.savedListBox.Refresh()
+	}
 }
 
 func resolveCustomBlendGender(blend config.CustomVoiceBlend) chat.VoiceGender {
@@ -914,14 +1168,17 @@ func (vb *VoiceBlenderView) syncEngineBlendsAsync(blends []config.CustomVoiceBle
 	}
 
 	vb.setStatus("Compiling custom blended voice bank...")
-	go func() {
+	vb.ensureTasks().RunLatest("sync_blends", func(context.Context) UIEvent {
 		syncErr := syncer.SyncCustomBlends(blends)
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			if vb.closed.Load() {
+				return
+			}
 			if syncErr != nil {
 				vb.setStatus(fmt.Sprintf("Warning: Custom voice saved, but engine reload failed: %v", syncErr))
 				return
 			}
 			vb.setStatus(doneStatus)
-		})
-	}()
+		}}
+	})
 }

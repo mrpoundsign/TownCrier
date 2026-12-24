@@ -1,0 +1,8 @@
+### Changed
+- **Fyne v2 Desktop UI Architectural Overhaul**: Re-engineered TownCrier's desktop interface around a single-owner UI thread and coalescing event bus (`UIBus` + context-scoped `TaskRunner`), eliminating all view-level mutexes and package-wide render locking for smoother responsiveness and race-free updates.
+- **Lazy Tab & Settings Sub-Section Mounting**: Deferred construction of top-level tabs (`Viewers`, `Logs`, `Settings`, `Bot`) and Settings sub-sections until first visit so startup only mounts the active Dashboard (~12× faster window startup and ~83% less startup memory), while pausing animated emotes and live mic meters when tabs are hidden or minimized to the system tray.
+- **True List Virtualization Across Dynamic Views**: Virtualized the Viewers list, Event & Chat Logs, Live Log pop-out, all Bot Automation category sidebars, searchable Bot pickers, Voice & Speed Picker, Saved Custom Voice Blends, and Curated Plugins catalog so large lists recycle visible row widgets instead of rebuilding off-screen widget trees.
+- **Modular UI Codebase & Obsidian Slate Component Kit**: Decomposed monolithic UI files (`settings.go`, `bot_tab.go`, `logs_view.go`) into focused domain modules and introduced reusable Obsidian Slate primitives (`StatusPill`, `ActionRow`, `Divider`, `SectionHeader`, `KeyedContainer`, `VirtualList`).
+
+### Fixed
+- **Bot Action Detail Header Overlap**: Split the Bot Action card header into a truncated title + action toolbar row above a dedicated metadata badge strip so group/queue pills and the Enabled toggle no longer overlap with the `Test Run` button on narrow windows.

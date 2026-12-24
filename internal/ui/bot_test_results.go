@@ -6,7 +6,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -94,9 +93,11 @@ func (v *BotTabView) runSelectedActionTest() {
 
 	if v.window == nil {
 		args := buildActionTestRunArgs(selectedAction)
-		go func() {
-			_, _ = v.session.BotEngine().TestActionByID(context.Background(), selectedAction.ID, args)
-		}()
+		actID := selectedAction.ID
+		taskCtx := v.ensureTasks().Context()
+		v.testRunWg.Go(func() {
+			_, _ = v.session.BotEngine().TestActionByID(taskCtx, actID, args)
+		})
 		return
 	}
 
@@ -116,8 +117,8 @@ func (v *BotTabView) showActionTestResultsDialog(act config.BotActionDef) {
 	footerLeft := container.NewHBox()
 	var dlg dialog.Dialog
 	var closed atomic.Bool
-
-	var mu sync.Mutex
+	var runGen atomic.Uint64
+	// Owned exclusively by the Fyne UI thread (startRun and SetOnClosed).
 	var activeCancel context.CancelFunc
 
 	closeBtn := widget.NewButtonWithIcon("Close", theme.CancelIcon(), func() {
@@ -129,13 +130,12 @@ func (v *BotTabView) showActionTestResultsDialog(act config.BotActionDef) {
 
 	var startRun func(target config.BotActionDef, showFirst bool)
 	startRun = func(target config.BotActionDef, showFirst bool) {
-		mu.Lock()
 		if activeCancel != nil {
 			activeCancel()
 		}
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(v.ensureTasks().Context())
 		activeCancel = cancel
-		mu.Unlock()
+		gen := runGen.Add(1)
 
 		args := buildActionTestRunArgs(&target)
 
@@ -144,39 +144,32 @@ func (v *BotTabView) showActionTestResultsDialog(act config.BotActionDef) {
 		})
 		cancelRunBtn.Importance = widget.DangerImportance
 
-		uiRenderMu.Lock()
 		footerLeft.Objects = []fyne.CanvasObject{cancelRunBtn}
 		footerLeft.Refresh()
 		contentBox.Objects = []fyne.CanvasObject{
 			NewCalloutBanner(fmt.Sprintf("Running %q with configured Test Run variables…", target.Name), badgeSky),
 		}
 		contentBox.Refresh()
-		uiRenderMu.Unlock()
 
 		if showFirst && dlg != nil {
 			dlg.Show()
 		}
 
+		bus := v.ensureBus()
 		v.testRunWg.Go(func() {
+			defer cancel()
 			res, err := v.session.BotEngine().TestActionByID(ctx, target.ID, args)
-			mu.Lock()
-			activeCancel = nil
-			mu.Unlock()
-			cancel()
-
-			if closed.Load() {
+			if v.closed.Load() || closed.Load() || runGen.Load() != gen {
 				return
 			}
-			fyne.Do(func() {
-				if closed.Load() {
+			bus.Post(func() {
+				if v.closed.Load() || closed.Load() || runGen.Load() != gen {
 					return
 				}
+				activeCancel = nil
 				if v.queuesTabActive.Load() && res != nil && len(res.VarChanges) > 0 {
 					v.refreshQueuesAndVars(v.currentConfig().Bot)
 				}
-
-				uiRenderMu.Lock()
-				defer uiRenderMu.Unlock()
 
 				runAgainBtn := widget.NewButtonWithIcon("Run Again", theme.MediaPlayIcon(), func() {
 					latestCfg := v.currentConfig().Bot
@@ -210,12 +203,10 @@ func (v *BotTabView) showActionTestResultsDialog(act config.BotActionDef) {
 	dlg = dialog.NewCustomWithoutButtons("Test Run Results — "+act.Name, body, v.window)
 	dlg.SetOnClosed(func() {
 		closed.Store(true)
-		mu.Lock()
-		c := activeCancel
-		activeCancel = nil
-		mu.Unlock()
-		if c != nil {
-			c()
+		runGen.Add(1)
+		if activeCancel != nil {
+			activeCancel()
+			activeCancel = nil
 		}
 	})
 	dlg.Resize(fitBotDialogSize(v.window, 740, 540))

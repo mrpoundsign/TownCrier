@@ -66,17 +66,15 @@ func (mw *MainWindow) SetInitiallyHiddenInTray(hidden bool) {
 		return
 	}
 	mw.hiddenInTray.Store(hidden)
-	if hidden {
-		mw.windowGeomMu.Lock()
-		if mw.windowSaveTimer != nil {
-			mw.windowSaveTimer.Stop()
-			mw.windowSaveTimer = nil
-		}
-		mw.windowGeomMu.Unlock()
+	if mw.tabDeck != nil {
+		mw.tabDeck.SetWindowVisible(!hidden)
+	}
+	if hidden && mw.tasks != nil {
+		mw.tasks.CancelKey("window.geometry_save")
 	}
 }
 
-// ShowAndFocus presents the main window, restores it if minimized, and requests OS focus.
+// ShowAndFocus presents the main window, restores it if minimized, resumes active tab updates, and requests OS focus.
 func (mw *MainWindow) ShowAndFocus() {
 	if mw == nil || mw.Window == nil {
 		return
@@ -84,6 +82,9 @@ func (mw *MainWindow) ShowAndFocus() {
 	mw.hiddenInTray.Store(false)
 	mw.Window.Show()
 	mw.ApplyPostShowWindowState()
+	if mw.tabDeck != nil {
+		mw.tabDeck.SetWindowVisible(true)
+	}
 	mw.Window.RequestFocus()
 }
 
@@ -114,10 +115,8 @@ func (mw *MainWindow) SetupSystemTray(icon fyne.Resource) bool {
 		quitItem,
 	)
 
-	uiRenderMu.Lock()
 	mw.trayMenu = menu
 	mw.trayPanicItem = panicItem
-	uiRenderMu.Unlock()
 
 	if icon != nil {
 		desk.SetSystemTrayIcon(icon)
@@ -126,7 +125,11 @@ func (mw *MainWindow) SetupSystemTray(icon fyne.Resource) bool {
 	desk.SetSystemTrayMenu(menu)
 	SetSystemTrayTooltip(MainWindowTitle)
 	SetSystemTrayOnTapped(func() {
-		fyne.Do(mw.ShowAndFocus)
+		if mw.bus != nil {
+			mw.bus.Emit(mwShowAndFocusEvent{})
+			return
+		}
+		mw.ShowAndFocus()
 	})
 
 	// Re-bind close intercept after SetSystemTrayWindow, which overwrites it with win.Hide.
@@ -169,6 +172,9 @@ func (mw *MainWindow) hideToTray() {
 	}
 	mw.persistWindowGeometry()
 	mw.hiddenInTray.Store(true)
+	if mw.tabDeck != nil {
+		mw.tabDeck.SetWindowVisible(false)
+	}
 	mw.Window.Hide()
 }
 

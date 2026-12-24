@@ -38,6 +38,7 @@ func newIsolatedOverlaySettingsView(t *testing.T, cfg *config.Config) (*Settings
 		return []audio.DeviceInfo{{ID: "mic1", Name: "Mock Mic", IsDefault: true}}, nil
 	})
 	require.NotNil(t, view.Build())
+	view.EnsureTabBuilt(view.obsTabItem)
 	return view, sess
 }
 

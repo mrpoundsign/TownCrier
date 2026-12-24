@@ -205,23 +205,14 @@ func (p *chatTargetPicker) showMenu() {
 }
 
 func (v *LogsView) isClosed() bool {
-	if v == nil {
-		return true
-	}
-	v.mu.Lock()
-	closed := v.closed
-	v.mu.Unlock()
-	return closed
+	return v == nil || v.closed
 }
 
 func (v *LogsView) effectiveShowChatInput() bool {
 	if v == nil {
 		return false
 	}
-	v.mu.Lock()
-	presetOn := v.presetShowChatInput
-	v.mu.Unlock()
-	if presetOn {
+	if v.presetShowChatInput {
 		return true
 	}
 	if v.session != nil && v.session.Config() != nil {
@@ -279,34 +270,25 @@ func (v *LogsView) syncChatTargetPicker() {
 	if v == nil || v.chatTargetPicker == nil {
 		return
 	}
-	uiRenderMu.Lock()
 	v.chatTargetPicker.SyncSelection()
-	uiRenderMu.Unlock()
 }
 
 func (v *LogsView) syncChatInputVisibility() {
 	if v == nil || v.chatInputBar == nil {
 		return
 	}
-	uiRenderMu.Lock()
 	if v.effectiveShowChatInput() {
 		v.chatInputBar.Show()
 	} else {
 		v.chatInputBar.Hide()
 	}
 	v.chatInputBar.Refresh()
-	uiRenderMu.Unlock()
 }
 
 func (v *LogsView) buildChatInputBar() *fyne.Container {
 	v.chatTargetPicker = newChatTargetPicker(v.window, v.enabledChatTargetOptions, nil)
-	if v.zeroChrome {
-		v.mu.Lock()
-		plat := v.selectedPlatform
-		v.mu.Unlock()
-		if plat != "" {
-			v.chatTargetPicker.SetSelected(plat)
-		}
+	if v.zeroChrome && v.selectedPlatform != "" {
+		v.chatTargetPicker.SetSelected(v.selectedPlatform)
 	}
 	v.syncChatTargetPicker()
 
@@ -396,7 +378,6 @@ func (v *LogsView) showErrorToastWithTitle(title, reason string) {
 		clean = "Unknown error."
 	}
 
-	uiRenderMu.Lock()
 	if v.toastTitleLbl != nil {
 		v.toastTitleLbl.SetText(cleanTitle)
 	}
@@ -405,54 +386,38 @@ func (v *LogsView) showErrorToastWithTitle(title, reason string) {
 	}
 	v.toastBox.Show()
 	v.toastBox.Refresh()
-	uiRenderMu.Unlock()
 
 	dur := v.toastDuration
 	if dur <= 0 {
 		dur = defaultLogToastDuration
 	}
 
-	v.mu.Lock()
-	if v.toastTimer != nil {
-		v.toastTimer.Stop()
-	}
 	v.toastSeq++
 	seq := v.toastSeq
-	v.toastTimer = time.AfterFunc(dur, func() {
-		v.mu.Lock()
-		match := !v.closed && v.toastSeq == seq
-		v.mu.Unlock()
-		if !match {
-			return
-		}
-		if fyne.CurrentApp() != nil {
-			fyne.Do(func() {
-				if !v.isClosed() {
-					v.hideErrorToast()
-				}
-			})
-		}
-	})
-	v.mu.Unlock()
+	if v.tasks != nil {
+		v.tasks.RunDebounced("logs.toast_hide", dur, func(_ context.Context) UIEvent {
+			return logsToastHideEvent{view: v, seq: seq}
+		})
+	}
 }
 
 func (v *LogsView) hideErrorToast() {
 	if v == nil {
 		return
 	}
-	v.mu.Lock()
-	if v.toastTimer != nil {
-		v.toastTimer.Stop()
-		v.toastTimer = nil
+	v.bus.RunUI(func() {
+		v.hideErrorToastUI()
+	})
+}
+
+func (v *LogsView) hideErrorToastUI() {
+	if v.tasks != nil {
+		v.tasks.CancelKey("logs.toast_hide")
 	}
 	v.toastSeq++
-	v.mu.Unlock()
-
 	if v.toastBox != nil {
-		uiRenderMu.Lock()
 		v.toastBox.Hide()
 		v.toastBox.Refresh()
-		uiRenderMu.Unlock()
 	}
 }
 
@@ -478,104 +443,110 @@ func (v *LogsView) enabledChatPlatformKeys() []string {
 }
 
 func (v *LogsView) sendChatMessage() {
-	if v == nil || v.chatInputEntry == nil || v.isClosed() {
+	if v == nil {
 		return
 	}
-	text := strings.TrimSpace(v.chatInputEntry.Text)
-	if text == "" {
-		return
-	}
-
-	target := "all"
-	if v.chatTargetPicker != nil {
-		target = v.chatTargetPicker.Selected()
-	}
-
-	sendFn := v.resolveOutboundSendFn()
-	if sendFn == nil {
-		v.showErrorToast("Chat sender is unavailable.")
-		return
-	}
-
-	var targets []string
-	if target == "all" {
-		if v.connectedChatPlatformsFn != nil {
-			targets = v.connectedChatPlatformsFn()
-		} else {
-			targets = v.enabledChatPlatformKeys()
-		}
-		if len(targets) == 0 {
-			v.showErrorToast("No platforms are enabled. Enable a platform in its tab first.")
+	v.bus.RunUI(func() {
+		if v.chatInputEntry == nil || v.isClosed() {
 			return
 		}
-	} else {
-		targets = []string{target}
-	}
-
-	v.setChatInputBusy(true)
-
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		errs := make([]error, len(targets))
-		var wg sync.WaitGroup
-		for i, plat := range targets {
-			wg.Add(1)
-			go func(idx int, p string) {
-				defer wg.Done()
-				errs[idx] = sendFn(ctx, p, "", text, "", false, "")
-			}(i, plat)
+		text := strings.TrimSpace(v.chatInputEntry.Text)
+		if text == "" {
+			return
 		}
-		wg.Wait()
 
-		var sentNames []string
-		var errParts []string
-		for i, plat := range targets {
-			if errs[i] != nil {
-				errParts = append(errParts, fmt.Sprintf("%s: %v", chatTargetDisplayName(plat), errs[i]))
+		target := "all"
+		if v.chatTargetPicker != nil {
+			target = v.chatTargetPicker.Selected()
+		}
+
+		sendFn := v.resolveOutboundSendFn()
+		if sendFn == nil {
+			v.showErrorToast("Chat sender is unavailable.")
+			return
+		}
+
+		var targets []string
+		if target == "all" {
+			if v.connectedChatPlatformsFn != nil {
+				targets = v.connectedChatPlatformsFn()
 			} else {
-				sentNames = append(sentNames, chatTargetDisplayName(plat))
+				targets = v.enabledChatPlatformKeys()
+			}
+			if len(targets) == 0 {
+				v.showErrorToast("No platforms are enabled. Enable a platform in its tab first.")
+				return
+			}
+		} else {
+			targets = []string{target}
+		}
+
+		v.setChatInputBusy(true)
+
+		runSend := func(parentCtx context.Context) UIEvent {
+			ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
+			defer cancel()
+
+			errs := make([]error, len(targets))
+			var wg sync.WaitGroup
+			for i, plat := range targets {
+				wg.Go(func() {
+					errs[i] = sendFn(ctx, plat, "", text, "", false, "")
+				})
+			}
+			wg.Wait()
+
+			var sentNames []string
+			var errParts []string
+			for i, plat := range targets {
+				if errs[i] != nil {
+					errParts = append(errParts, fmt.Sprintf("%s: %v", chatTargetDisplayName(plat), errs[i]))
+				} else {
+					sentNames = append(sentNames, chatTargetDisplayName(plat))
+				}
+			}
+			return logsChatSendDoneEvent{
+				view:      v,
+				target:    target,
+				sentNames: sentNames,
+				errParts:  errParts,
 			}
 		}
 
-		finish := func() {
-			if v.isClosed() {
-				return
-			}
-			v.setChatInputBusy(false)
-			if target == "all" {
-				if len(sentNames) > 0 {
-					uiRenderMu.Lock()
-					v.chatInputEntry.SetText("")
-					uiRenderMu.Unlock()
-					v.hideErrorToast()
-					v.setStatus("Sent chat message to " + strings.Join(sentNames, ", ") + ".")
-					return
-				}
-				v.showErrorToast(strings.Join(errParts, "; "))
-				return
-			}
-			if len(errParts) == 0 {
-				uiRenderMu.Lock()
-				v.chatInputEntry.SetText("")
-				uiRenderMu.Unlock()
-				v.hideErrorToast()
-				v.setStatus("Sent chat message to " + strings.Join(sentNames, ", ") + ".")
-				return
-			}
-			v.showErrorToast(strings.Join(errParts, "; "))
-		}
-		if fyne.CurrentApp() != nil {
-			fyne.Do(finish)
+		if v.tasks != nil {
+			v.tasks.Run(runSend)
 		} else {
-			finish()
+			ev := runSend(context.Background()).(logsChatSendDoneEvent)
+			v.handleChatSendDoneUI(ev)
 		}
-	}()
+	})
+}
+
+func (v *LogsView) handleChatSendDoneUI(e logsChatSendDoneEvent) {
+	if v.isClosed() {
+		return
+	}
+	v.setChatInputBusy(false)
+	if e.target == "all" {
+		if len(e.sentNames) > 0 {
+			v.chatInputEntry.SetText("")
+			v.hideErrorToastUI()
+			v.setStatus("Sent chat message to " + strings.Join(e.sentNames, ", ") + ".")
+			return
+		}
+		v.showErrorToast(strings.Join(e.errParts, "; "))
+		return
+	}
+	if len(e.errParts) == 0 {
+		v.chatInputEntry.SetText("")
+		v.hideErrorToastUI()
+		v.setStatus("Sent chat message to " + strings.Join(e.sentNames, ", ") + ".")
+		return
+	}
+	v.showErrorToast(strings.Join(e.errParts, "; "))
 }
 
 func (v *LogsView) setChatInputBusy(busy bool) {
-	uiRenderMu.Lock()
 	if v.chatInputEntry != nil {
 		if busy {
 			v.chatInputEntry.Disable()
@@ -590,5 +561,4 @@ func (v *LogsView) setChatInputBusy(busy bool) {
 			v.chatSendBtn.Enable()
 		}
 	}
-	uiRenderMu.Unlock()
 }

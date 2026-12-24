@@ -76,6 +76,7 @@ func TestSettingsPluginsTabVisibilityAndTrustRefresh(t *testing.T) {
 		return []audio.DeviceInfo{{ID: "spk1", Name: "Mock Speakers", IsDefault: true}}, nil
 	})
 	_ = view.Build()
+	view.EnsureTabBuilt(view.pluginsTabItem)
 	defer func() {
 		if view.pluginsTab != nil {
 			view.pluginsTab.Close()
@@ -210,7 +211,8 @@ func TestCuratedIconCache(t *testing.T) {
 	svgRes, err := fetch(srv.URL + "/icon.svg")
 	require.NoError(t, err)
 	require.NotNil(t, svgRes.resource)
-	require.Equal(t, "curated_icon.svg", svgRes.resource.Name())
+	require.True(t, strings.HasPrefix(svgRes.resource.Name(), "curated_icon_") && strings.HasSuffix(svgRes.resource.Name(), ".svg"),
+		"expected content-hashed curated SVG resource name, got %q", svgRes.resource.Name())
 
 	_, err = fetch("ftp://example.com/icon.png")
 	require.ErrorContains(t, err, "https://")

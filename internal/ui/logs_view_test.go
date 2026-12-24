@@ -175,18 +175,16 @@ func TestLogsViewLiveTailAndSearch(t *testing.T) {
 
 	// By default, Hide Bots is checked (true), so only Alice and Bob (2 entries) appear
 	lv.RefreshQuery()
-	lv.mu.Lock()
-	totalCount := len(lv.entries)
-	lv.mu.Unlock()
+	var totalCount int
+	lv.bus.RunUI(func() { totalCount = len(lv.entries) })
 	if totalCount != 2 {
 		t.Fatalf("expected 2 non-bot entries with Hide Bots checked, got %d", totalCount)
 	}
 
 	// Uncheck Hide Bots and verify all 4 entries (including Nightbot and CustomSpammerBot) appear
 	lv.hideBotsCheck.SetChecked(false)
-	lv.mu.Lock()
-	allWithBotsCount := len(lv.entries)
-	lv.mu.Unlock()
+	var allWithBotsCount int
+	lv.bus.RunUI(func() { allWithBotsCount = len(lv.entries) })
 	if allWithBotsCount != 4 {
 		t.Fatalf("expected 4 entries with Hide Bots unchecked, got %d", allWithBotsCount)
 	}
@@ -196,54 +194,48 @@ func TestLogsViewLiveTailAndSearch(t *testing.T) {
 
 	// Filter by Dropped in Queue
 	lv.outcomeSel.SetSelected(outcomeLabelDroppedQ)
-	lv.mu.Lock()
-	droppedCount := len(lv.entries)
-	lv.mu.Unlock()
+	var droppedCount int
+	lv.bus.RunUI(func() { droppedCount = len(lv.entries) })
 	if droppedCount != 1 {
 		t.Fatalf("expected 1 entry for Dropped in Queue, got %d", droppedCount)
 	}
 
 	// Reset filters and verify both non-bot entries return and Hide Bots is restored to true
 	lv.ResetFilters()
-	lv.mu.Lock()
-	afterResetCount := len(lv.entries)
-	lv.mu.Unlock()
+	var afterResetCount int
+	lv.bus.RunUI(func() { afterResetCount = len(lv.entries) })
 	if afterResetCount != 2 {
 		t.Fatalf("expected 2 entries after ResetFilters(), got %d", afterResetCount)
 	}
 
 	// Filter by Platform: Twitch -> should return only Alice (1 entry)
 	lv.platformSel.SetSelected("Twitch")
-	lv.mu.Lock()
-	twitchCount := len(lv.entries)
-	lv.mu.Unlock()
+	var twitchCount int
+	lv.bus.RunUI(func() { twitchCount = len(lv.entries) })
 	if twitchCount != 1 {
 		t.Fatalf("expected 1 entry for Platform=Twitch, got %d", twitchCount)
 	}
 
 	// Filter by Platform: YouTube -> should return only Bob (1 entry)
 	lv.platformSel.SetSelected("YouTube")
-	lv.mu.Lock()
-	ytCount := len(lv.entries)
-	lv.mu.Unlock()
+	var ytCount int
+	lv.bus.RunUI(func() { ytCount = len(lv.entries) })
 	if ytCount != 1 {
 		t.Fatalf("expected 1 entry for Platform=YouTube, got %d", ytCount)
 	}
 
 	// Filter by Platform: Kick -> should return 0 entries
 	lv.platformSel.SetSelected("Kick")
-	lv.mu.Lock()
-	kickCount := len(lv.entries)
-	lv.mu.Unlock()
+	var kickCount int
+	lv.bus.RunUI(func() { kickCount = len(lv.entries) })
 	if kickCount != 0 {
 		t.Fatalf("expected 0 entries for Platform=Kick, got %d", kickCount)
 	}
 
 	// Filter by Platform: All Platforms -> should return both Alice and Bob (2 entries)
 	lv.platformSel.SetSelected(platformOptionAll)
-	lv.mu.Lock()
-	allPlatCount := len(lv.entries)
-	lv.mu.Unlock()
+	var allPlatCount int
+	lv.bus.RunUI(func() { allPlatCount = len(lv.entries) })
 	if allPlatCount != 2 {
 		t.Fatalf("expected 2 entries for Platform=All Platforms, got %d", allPlatCount)
 	}
@@ -320,7 +312,7 @@ func TestLogsTableIconsAndHoverTooltips(t *testing.T) {
 	}
 
 	// Verify that a very long message wraps vertically and never expands the table's MinSize width
-	baseMinW := lv.listBox.MinSize().Width
+	baseMinW := lv.listWidget.MinSize().Width
 	longMsg := strings.Repeat("supercalifragilisticexpialidocious ", 30)
 	row, _ := lv.buildLogRowWithRefAndStyle(0, eventlog.Entry{
 		CreatedAt:     time.Now(),
@@ -493,10 +485,12 @@ func TestLogsViewStreamSessionAndTotalsSummary(t *testing.T) {
 	// 1. Initial All Sessions query: should return all 4 events
 	lv.liveTailCheck.SetChecked(false)
 	lv.RefreshQuery()
-	lv.mu.Lock()
-	countAll := len(lv.entries)
-	totalBits := lv.summary.TotalBits
-	lv.mu.Unlock()
+	var countAll int
+	var totalBits float64
+	lv.bus.RunUI(func() {
+		countAll = len(lv.entries)
+		totalBits = lv.summary.TotalBits
+	})
 	if countAll != 4 {
 		t.Fatalf("expected 4 entries for All Sessions, got %d", countAll)
 	}
@@ -522,10 +516,12 @@ func TestLogsViewStreamSessionAndTotalsSummary(t *testing.T) {
 	}
 
 	lv.sessionSel.SetSelected(sess1Label)
-	lv.mu.Lock()
-	sessEntries := len(lv.entries)
-	sessSummary := lv.summary
-	lv.mu.Unlock()
+	var sessEntries int
+	var sessSummary eventlog.QuerySummary
+	lv.bus.RunUI(func() {
+		sessEntries = len(lv.entries)
+		sessSummary = lv.summary
+	})
 	if sessEntries != 3 {
 		t.Fatalf("expected 3 entries filtered by Session #%d, got %d", sid, sessEntries)
 	}
@@ -557,9 +553,8 @@ func TestLogsViewStreamSessionAndTotalsSummary(t *testing.T) {
 	toTime := startTime.Add(35 * time.Minute)   // 10:35:00 (includes ev-2 at 10:30:00, excludes ev-3 at 10:45:00)
 	lv.setDateRange(&fromTime, &toTime)
 	lv.RefreshQuery()
-	lv.mu.Lock()
-	timeEntries := len(lv.entries)
-	lv.mu.Unlock()
+	var timeEntries int
+	lv.bus.RunUI(func() { timeEntries = len(lv.entries) })
 	if timeEntries != 1 {
 		t.Fatalf("expected 1 entry in timestamp range 10:20:00–10:35:00, got %d", timeEntries)
 	}
@@ -590,13 +585,14 @@ func TestLogsViewStreamSessionAndTotalsSummary(t *testing.T) {
 	lv.textSearchEntry.SetText("Pear")
 	time.Sleep(searchDebounceDuration + 100*time.Millisecond)
 
-	lv.mu.Lock()
-	debouncedCount := len(lv.entries)
+	var debouncedCount int
 	var firstID string
-	if debouncedCount > 0 {
-		firstID = lv.entries[0].ID
-	}
-	lv.mu.Unlock()
+	lv.bus.RunUI(func() {
+		debouncedCount = len(lv.entries)
+		if debouncedCount > 0 {
+			firstID = lv.entries[0].ID
+		}
+	})
 	if debouncedCount != 1 || firstID != "sess-ev-2" {
 		t.Fatalf("expected debounced search to match sess-ev-2, got count=%d firstID=%q", debouncedCount, firstID)
 	}
@@ -682,13 +678,13 @@ func TestLogsViewLiveTailSummaryTotalsUpdate(t *testing.T) {
 	}
 
 	time.Sleep(150 * time.Millisecond)
-	uiRenderMu.Lock()
-	uiRenderMu.Unlock() //nolint:staticcheck // wait for in-flight coalesced render to complete
 
-	lv.mu.Lock()
-	sum := lv.summary.Clone()
-	count := len(lv.entries)
-	lv.mu.Unlock()
+	var sum eventlog.QuerySummary
+	var count int
+	lv.bus.RunUI(func() {
+		sum = lv.summary.Clone()
+		count = len(lv.entries)
+	})
 
 	if count != 3 {
 		t.Fatalf("expected 3 entries in live tail, got %d", count)
@@ -728,10 +724,12 @@ func TestLogsViewLiveTailSummaryTotalsUpdate(t *testing.T) {
 
 	time.Sleep(150 * time.Millisecond)
 
-	lv.mu.Lock()
-	sumAfterMsg := lv.summary.Clone()
-	countAfterMsg := len(lv.entries)
-	lv.mu.Unlock()
+	var sumAfterMsg eventlog.QuerySummary
+	var countAfterMsg int
+	lv.bus.RunUI(func() {
+		sumAfterMsg = lv.summary.Clone()
+		countAfterMsg = len(lv.entries)
+	})
 
 	if countAfterMsg != 4 {
 		t.Fatalf("expected 4 entries in live tail after message, got %d", countAfterMsg)
@@ -813,10 +811,15 @@ func TestLogsViewLatestSessionAutoSwitchAndThemeContrast(t *testing.T) {
 	// Select "Latest Session" -> should resolve to Session #1
 	lv.sessionSel.SetSelected(sessionOptionLatest)
 	time.Sleep(40 * time.Millisecond)
-	lv.mu.Lock()
-	c1 := len(lv.entries)
-	lv.mu.Unlock()
-	if c1 != 1 || lv.entries[0].ID != "s1-ev1" {
+	var c1 int
+	var firstS1 string
+	lv.bus.RunUI(func() {
+		c1 = len(lv.entries)
+		if c1 > 0 {
+			firstS1 = lv.entries[0].ID
+		}
+	})
+	if c1 != 1 || firstS1 != "s1-ev1" {
 		t.Fatalf("expected Latest Session to resolve to s1-ev1, got count=%d", c1)
 	}
 
@@ -839,13 +842,14 @@ func TestLogsViewLatestSessionAutoSwitchAndThemeContrast(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 
-	lv.mu.Lock()
-	c2 := len(lv.entries)
+	var c2 int
 	var firstID string
-	if c2 > 0 {
-		firstID = lv.entries[0].ID
-	}
-	lv.mu.Unlock()
+	lv.bus.RunUI(func() {
+		c2 = len(lv.entries)
+		if c2 > 0 {
+			firstID = lv.entries[0].ID
+		}
+	})
 	if c2 != 1 || firstID != "s2-ev1" {
 		t.Fatalf("expected Latest Session to automatically switch to Session #2 (s2-ev1), got count=%d firstID=%q", c2, firstID)
 	}
@@ -868,9 +872,8 @@ func TestLogsViewLatestSessionAutoSwitchAndThemeContrast(t *testing.T) {
 	})
 
 	lv.SetSelectedSessions([]int64{s1.ID, s2.ID})
-	lv.mu.Lock()
-	cMulti := len(lv.entries)
-	lv.mu.Unlock()
+	var cMulti int
+	lv.bus.RunUI(func() { cMulti = len(lv.entries) })
 	if cMulti != 2 {
 		t.Fatalf("expected 2 entries when filtering by multiple sessions [s1, s2], got %d", cMulti)
 	}
@@ -942,16 +945,14 @@ func TestLiveLogPresetsAndZeroChromePopOutWindow(t *testing.T) {
 		t.Errorf("expected pop-out title 'TownCrier — Latest Session', got %q", popWin.Title())
 	}
 
-	lv.mu.Lock()
-	openLW := lv.openLiveWindows[latestPreset.ID]
-	lv.mu.Unlock()
+	var openLW *liveLogWindow
+	lv.bus.RunUI(func() { openLW = lv.openLiveWindows[latestPreset.ID] })
 	if openLW == nil || openLW.view == nil {
 		t.Fatal("expected openLiveWindows to track active liveLogWindow")
 	}
 
-	openLW.view.mu.Lock()
-	popCount1 := len(openLW.view.entries)
-	openLW.view.mu.Unlock()
+	var popCount1 int
+	openLW.view.bus.RunUI(func() { popCount1 = len(openLW.view.entries) })
 	if popCount1 != 1 {
 		t.Fatalf("expected 1 entry in pop-out Latest Session window initially, got %d", popCount1)
 	}
@@ -975,13 +976,14 @@ func TestLiveLogPresetsAndZeroChromePopOutWindow(t *testing.T) {
 
 	time.Sleep(150 * time.Millisecond)
 
-	openLW.view.mu.Lock()
-	popCount2 := len(openLW.view.entries)
+	var popCount2 int
 	var popFirstID string
-	if popCount2 > 0 {
-		popFirstID = openLW.view.entries[0].ID
-	}
-	openLW.view.mu.Unlock()
+	openLW.view.bus.RunUI(func() {
+		popCount2 = len(openLW.view.entries)
+		if popCount2 > 0 {
+			popFirstID = openLW.view.entries[0].ID
+		}
+	})
 	if popCount2 != 1 || popFirstID != "pop-s2-ev1" {
 		t.Fatalf("expected pop-out Latest Session window to auto-switch to pop-s2-ev1, got count=%d firstID=%q", popCount2, popFirstID)
 	}
@@ -1071,10 +1073,11 @@ func TestLogsViewChatPanelScaling(t *testing.T) {
 	_ = lv.OpenLiveLogWindow(inheritPreset)
 	_ = lv.OpenLiveLogWindow(overridePreset)
 
-	lv.mu.Lock()
-	inheritWin := lv.openLiveWindows[inheritPreset.ID]
-	overrideWin := lv.openLiveWindows[overridePreset.ID]
-	lv.mu.Unlock()
+	var inheritWin, overrideWin *liveLogWindow
+	lv.bus.RunUI(func() {
+		inheritWin = lv.openLiveWindows[inheritPreset.ID]
+		overrideWin = lv.openLiveWindows[overridePreset.ID]
+	})
 
 	if inheritWin == nil || overrideWin == nil {
 		t.Fatal("expected both pop-out windows to be open")
@@ -1364,9 +1367,8 @@ func TestLogsViewCoalescedLiveRenderAndTabDeferral(t *testing.T) {
 
 	// 1. Mark Logs tab inactive (e.g. user is on Dashboard tab)
 	lv.SetTabActive(false)
-	lv.mu.Lock()
-	rendersBeforeHiddenBurst := lv.renderCount
-	lv.mu.Unlock()
+	var rendersBeforeHiddenBurst uint64
+	lv.bus.RunUI(func() { rendersBeforeHiddenBurst = lv.renderCount })
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -1385,11 +1387,14 @@ func TestLogsViewCoalescedLiveRenderAndTabDeferral(t *testing.T) {
 	}
 	time.Sleep(80 * time.Millisecond)
 
-	lv.mu.Lock()
-	rendersAfterHiddenBurst := lv.renderCount
-	entriesCount := len(lv.entries)
-	isDirty := lv.renderDirty
-	lv.mu.Unlock()
+	var rendersAfterHiddenBurst uint64
+	var entriesCount int
+	var isDirty bool
+	lv.bus.RunUI(func() {
+		rendersAfterHiddenBurst = lv.renderCount
+		entriesCount = len(lv.entries)
+		isDirty = lv.renderDirty
+	})
 
 	if entriesCount != 15 {
 		t.Fatalf("expected 15 entries buffered while hidden, got %d", entriesCount)
@@ -1404,9 +1409,8 @@ func TestLogsViewCoalescedLiveRenderAndTabDeferral(t *testing.T) {
 
 	// 2. Activate Logs tab -> should trigger a single catch-up render
 	lv.SetTabActive(true)
-	lv.mu.Lock()
-	rendersAfterActivate := lv.renderCount
-	lv.mu.Unlock()
+	var rendersAfterActivate uint64
+	lv.bus.RunUI(func() { rendersAfterActivate = lv.renderCount })
 	if rendersAfterActivate != rendersBeforeHiddenBurst+1 {
 		t.Fatalf("expected exactly 1 catch-up render when activating dirty tab, got %d", rendersAfterActivate-rendersBeforeHiddenBurst)
 	}
@@ -1427,18 +1431,18 @@ func TestLogsViewCoalescedLiveRenderAndTabDeferral(t *testing.T) {
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		lv.mu.Lock()
-		done := lv.renderCount > rendersAfterActivate && !lv.renderDirty && lv.renderTimer == nil
-		lv.mu.Unlock()
+		var done bool
+		lv.bus.RunUI(func() {
+			done = lv.renderCount > rendersAfterActivate && !lv.renderDirty && !lv.tasks.HasPendingKey("logs.render")
+		})
 		if done {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	lv.mu.Lock()
-	rendersAfterActiveBurst := lv.renderCount
-	lv.mu.Unlock()
+	var rendersAfterActiveBurst uint64
+	lv.bus.RunUI(func() { rendersAfterActiveBurst = lv.renderCount })
 
 	deltaRenders := rendersAfterActiveBurst - rendersAfterActivate
 	if deltaRenders < 1 || deltaRenders >= 10 {
@@ -1558,10 +1562,11 @@ func TestLogsViewZeroChromeChunkedLoadMore(t *testing.T) {
 	w.Resize(fyne.NewSize(860, 514))
 
 	// Initial chunk = 100 rows
-	lv.mu.Lock()
-	initLen := len(lv.entries)
-	total := lv.totalCount
-	lv.mu.Unlock()
+	var initLen, total int
+	lv.bus.RunUI(func() {
+		initLen = len(lv.entries)
+		total = lv.totalCount
+	})
 	if initLen != liveLogChunkSize {
 		t.Fatalf("expected initial chunk of %d rows, got %d", liveLogChunkSize, initLen)
 	}
@@ -1570,28 +1575,26 @@ func TestLogsViewZeroChromeChunkedLoadMore(t *testing.T) {
 	}
 
 	// Scroll near the bottom -> triggers loadMoreOlderEntriesAsync to 200 rows
-	scrollH := lv.listScroll.Size().Height
-	contentH := lv.listBox.Size().Height
-	if contentH <= scrollH {
-		contentH = lv.listBox.MinSize().Height
-	}
+	scrollH := lv.listWidget.ViewportHeight()
+	contentH := lv.listWidget.ContentHeight()
 	lv.listScroll.OnScrolled(fyne.NewPos(0, max(contentH-scrollH-10, 50)))
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		lv.mu.Lock()
-		cur := len(lv.entries)
-		loading := lv.loadingMore
-		lv.mu.Unlock()
+		var cur int
+		var loading bool
+		lv.bus.RunUI(func() {
+			cur = len(lv.entries)
+			loading = lv.loadingMore
+		})
 		if cur == 200 && !loading {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	lv.mu.Lock()
-	afterChunk2 := len(lv.entries)
-	lv.mu.Unlock()
+	var afterChunk2 int
+	lv.bus.RunUI(func() { afterChunk2 = len(lv.entries) })
 	if afterChunk2 != 200 {
 		t.Fatalf("expected 200 rows after second chunk, got %d", afterChunk2)
 	}
@@ -1613,9 +1616,8 @@ func TestLogsViewZeroChromeChunkedLoadMore(t *testing.T) {
 	}
 	time.Sleep(80 * time.Millisecond)
 
-	lv.mu.Lock()
-	afterLive := len(lv.entries)
-	lv.mu.Unlock()
+	var afterLive int
+	lv.bus.RunUI(func() { afterLive = len(lv.entries) })
 	if afterLive != 201 {
 		t.Fatalf("expected 201 rows preserved after live append (not trimmed to 150), got %d", afterLive)
 	}
@@ -1624,19 +1626,20 @@ func TestLogsViewZeroChromeChunkedLoadMore(t *testing.T) {
 	lv.loadMoreOlderEntriesAsync()
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		lv.mu.Lock()
-		cur := len(lv.entries)
-		loading := lv.loadingMore
-		lv.mu.Unlock()
+		var cur int
+		var loading bool
+		lv.bus.RunUI(func() {
+			cur = len(lv.entries)
+			loading = lv.loadingMore
+		})
 		if cur == 251 && !loading {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	lv.mu.Lock()
-	finalLen := len(lv.entries)
-	lv.mu.Unlock()
+	var finalLen int
+	lv.bus.RunUI(func() { finalLen = len(lv.entries) })
 	if finalLen != 251 {
 		t.Fatalf("expected 251 total rows after final chunk, got %d", finalLen)
 	}
@@ -1755,9 +1758,7 @@ func TestLogsViewSummaryBannerScopeLabel(t *testing.T) {
 
 	summary := eventlog.QuerySummary{TotalBits: 500, TotalSubs: 2}
 
-	lv.mu.Lock()
 	lv.selectedSessionID = sessionIDAll
-	lv.mu.Unlock()
 	allText := collectText(lv.buildSummaryTotalsObjects(summary))
 	if !strings.Contains(allText, "All Sessions:") {
 		t.Errorf("expected 'All Sessions:' in zeroChrome banner when selectedSessionID=sessionIDAll, got %q", allText)
@@ -1766,9 +1767,7 @@ func TestLogsViewSummaryBannerScopeLabel(t *testing.T) {
 		t.Errorf("did not expect 'This Session:' when selectedSessionID=sessionIDAll, got %q", allText)
 	}
 
-	lv.mu.Lock()
 	lv.selectedSessionID = sessionIDLatest
-	lv.mu.Unlock()
 	latestText := collectText(lv.buildSummaryTotalsObjects(summary))
 	if !strings.Contains(latestText, "This Session:") {
 		t.Errorf("expected 'This Session:' in zeroChrome banner when selectedSessionID=sessionIDLatest, got %q", latestText)
@@ -1948,11 +1947,10 @@ func TestLogsViewLongMultilineRowHeightAndColumnContainment(t *testing.T) {
 	w1.Resize(fyne.NewSize(860, 514))
 	time.Sleep(80 * time.Millisecond)
 
-	lv1.mu.Lock()
-	r1 := lv1.rowCache["wrap-multi-1"]
-	lv1.mu.Unlock()
+	var r1 *logRowSlot
+	lv1.bus.RunUI(func() { r1 = lv1.visibleRowForID("wrap-multi-1") })
 	if r1 == nil {
-		t.Fatal("expected wrap-multi-1 cached at 100%")
+		t.Fatal("expected wrap-multi-1 visible at 100%")
 	}
 	h100 := r1.root.Size().Height
 
@@ -1964,35 +1962,48 @@ func TestLogsViewLongMultilineRowHeightAndColumnContainment(t *testing.T) {
 	w2.Resize(fyne.NewSize(860, 514))
 	time.Sleep(80 * time.Millisecond)
 
-	lv2.mu.Lock()
-	r2 := lv2.rowCache["wrap-multi-1"]
-	urlRow2 := lv2.rowCache["wrap-url-2"]
-	emoteRow2 := lv2.rowCache["wrap-emote-3"]
-	lv2.mu.Unlock()
-	if r2 == nil || urlRow2 == nil || emoteRow2 == nil {
-		t.Fatal("expected all 3 rows cached at 200%")
+	inspectRowAt200 := func(id string) (h, minH float32, msgPosX, msgW, ttsPosX float32, emoteObjs []fyne.CanvasObject) {
+		t.Helper()
+		lv2.bus.RunUI(func() {
+			if idx, ok := lv2.entryDisplayIdx[id]; ok {
+				lv2.listWidget.ScrollToIndex(idx)
+			}
+			row := lv2.visibleRowForID(id)
+			if row == nil {
+				t.Fatalf("expected row %q visible at 200%% after scrolling into view", id)
+			}
+			h = row.root.Size().Height
+			minH = row.root.MinSize().Height
+			msgObj := row.rowCols.Objects[3]
+			ttsObj := row.rowCols.Objects[4]
+			msgPosX = msgObj.Position().X
+			msgW = msgObj.Size().Width
+			ttsPosX = ttsObj.Position().X
+			if row.emoteCell != nil {
+				emoteObjs = slices.Clone(row.emoteCell.flowBox.Objects)
+			}
+		})
+		return h, minH, msgPosX, msgW, ttsPosX, emoteObjs
 	}
-	h200 := r2.root.Size().Height
+
+	h200, minH200, _, _, _, _ := inspectRowAt200("wrap-multi-1")
 	if h200 <= h100*1.4 {
 		t.Errorf("expected 200%% wrapped multi-line row height (%v) to scale substantially beyond 100%% (%v)", h200, h100)
 	}
-	if r2.root.MinSize().Height > r2.root.Size().Height+1 {
-		t.Errorf("row height clipped: Size.Height=%v < MinSize.Height=%v", r2.root.Size().Height, r2.root.MinSize().Height)
+	if minH200 > h200+1 {
+		t.Errorf("row height clipped: Size.Height=%v < MinSize.Height=%v", h200, minH200)
 	}
 
 	// Verify unbroken URL and emote tokens never spill into TTS Status column
-	for _, row := range []*cachedLogRow{urlRow2, emoteRow2} {
-		msgObj := row.rowCols.Objects[3]
-		ttsObj := row.rowCols.Objects[4]
-		if msgObj.Position().X+msgObj.Size().Width > ttsObj.Position().X+0.5 {
-			t.Errorf("message column (%v+%v) overlaps TTS column (%v)", msgObj.Position().X, msgObj.Size().Width, ttsObj.Position().X)
+	for _, id := range []string{"wrap-url-2", "wrap-emote-3"} {
+		_, _, msgX, msgW, ttsX, emoteObjs := inspectRowAt200(id)
+		if msgX+msgW > ttsX+0.5 {
+			t.Errorf("%s: message column (%v+%v) overlaps TTS column (%v)", id, msgX, msgW, ttsX)
 		}
-		if row.emoteCell != nil {
-			for _, flowObj := range row.emoteCell.flowBox.Objects {
-				if txt, ok := flowObj.(*canvas.Text); ok {
-					if txt.MinSize().Width > msgObj.Size().Width+0.5 {
-						t.Errorf("emote flow text chunk %q width=%v exceeds message column width=%v", txt.Text, txt.MinSize().Width, msgObj.Size().Width)
-					}
+		for _, flowObj := range emoteObjs {
+			if txt, ok := flowObj.(*canvas.Text); ok {
+				if txt.MinSize().Width > msgW+0.5 {
+					t.Errorf("%s: emote flow text chunk %q width=%v exceeds message column width=%v", id, txt.Text, txt.MinSize().Width, msgW)
 				}
 			}
 		}
@@ -2222,68 +2233,51 @@ func TestLogsViewScrollUpOrderSummaryPositionAndInfiniteScroll(t *testing.T) {
 	}
 
 	// 2. Scroll-up rendering order: "Load Older Events" at top (index 0), oldest loaded entry before newest.
-	if len(lv.listBox.Objects) == 0 {
-		t.Fatal("expected listBox.Objects to be populated")
+	if len(lv.displayItems) == 0 {
+		t.Fatal("expected displayItems to be populated")
 	}
-	foundLoadBtnAtTop := false
-	var walkObj func(obj fyne.CanvasObject)
-	walkObj = func(obj fyne.CanvasObject) {
-		if obj == nil {
-			return
-		}
-		if btn, ok := obj.(*widget.Button); ok && strings.Contains(btn.Text, "Load Older Events") {
-			foundLoadBtnAtTop = true
-		}
-		if c, ok := obj.(*fyne.Container); ok {
-			for _, child := range c.Objects {
-				walkObj(child)
-			}
-		}
-	}
-	walkObj(lv.listBox.Objects[0])
-	if !foundLoadBtnAtTop {
-		t.Fatalf("expected Load Older Events button at index 0 in scroll-up mode")
+	if lv.displayItems[0].kind != logItemLoadMore || !lv.displayItems[0].bannerIsBtn || !strings.Contains(lv.displayItems[0].bannerText, "Load Older Events") {
+		t.Fatalf("expected Load Older Events button at index 0 in scroll-up mode, got %+v", lv.displayItems[0])
 	}
 
-	// Verify oldest-to-newest display order across cached rows using Y positions (up-ev-050 above up-ev-149).
-	lv.mu.Lock()
-	oldestRow := lv.rowCache["up-ev-050"]
-	newestRow := lv.rowCache["up-ev-149"]
-	lv.mu.Unlock()
-	if oldestRow == nil || newestRow == nil {
-		t.Fatalf("expected up-ev-050 and up-ev-149 in rowCache, got oldest=%v newest=%v", oldestRow != nil, newestRow != nil)
+	// Verify oldest-to-newest display order via virtual Y positions (up-ev-050 above up-ev-149).
+	oldestIdx, hasOldest := lv.entryDisplayIdx["up-ev-050"]
+	newestIdx, hasNewest := lv.entryDisplayIdx["up-ev-149"]
+	if !hasOldest || !hasNewest {
+		t.Fatalf("expected up-ev-050 and up-ev-149 in displayItems, got oldest=%v newest=%v", hasOldest, hasNewest)
 	}
-	if oldestRow.root.Position().Y >= newestRow.root.Position().Y {
+	if lv.listWidget.ItemY(oldestIdx) >= lv.listWidget.ItemY(newestIdx) {
 		t.Fatalf("expected oldest row Y (%.1f) < newest row Y (%.1f) in scroll-up mode",
-			oldestRow.root.Position().Y, newestRow.root.Position().Y)
+			lv.listWidget.ItemY(oldestIdx), lv.listWidget.ItemY(newestIdx))
 	}
 
 	// 3. Scroll-up infinite scroll: scrolling near top (pos.Y = 20) loads the remaining 50 entries and preserves Offset.Y > 20.
-	lv.listScroll.Offset.Y = 20
+	lv.listWidget.SetScrollOffset(fyne.NewPos(0, 20))
 	lv.listScroll.OnScrolled(fyne.NewPos(0, 20))
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		lv.mu.Lock()
-		cur := len(lv.entries)
-		loading := lv.loadingMore
-		lv.mu.Unlock()
+		var cur int
+		var loading bool
+		lv.bus.RunUI(func() {
+			cur = len(lv.entries)
+			loading = lv.loadingMore
+		})
 		if cur == 150 && !loading {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	lv.renderWG.Wait()
 
-	lv.mu.Lock()
-	afterLen := len(lv.entries)
-	lv.mu.Unlock()
+	var afterLen int
+	var gotOffsetY float32
+	lv.bus.RunUI(func() {
+		afterLen = len(lv.entries)
+		gotOffsetY = lv.listWidget.ScrollOffset().Y
+	})
 	if afterLen != 150 {
 		t.Fatalf("expected 150 entries after top-edge infinite scroll, got %d", afterLen)
 	}
-	uiRenderMu.Lock()
-	gotOffsetY := lv.listScroll.Offset.Y
-	uiRenderMu.Unlock()
 	if gotOffsetY <= 20 {
 		t.Fatalf("expected listScroll.Offset.Y to advance beyond 20 to preserve viewport after prepending older rows, got %.1f", gotOffsetY)
 	}
@@ -2330,10 +2324,11 @@ func TestLogsViewPresetInheritanceAndOverridesForLayout(t *testing.T) {
 		t.Fatal("expected override live log window to open")
 	}
 
-	parentLV.mu.Lock()
-	lwInherit := parentLV.openLiveWindows[inheritPreset.ID]
-	lwOverride := parentLV.openLiveWindows[overridePreset.ID]
-	parentLV.mu.Unlock()
+	var lwInherit, lwOverride *liveLogWindow
+	parentLV.bus.RunUI(func() {
+		lwInherit = parentLV.openLiveWindows[inheritPreset.ID]
+		lwOverride = parentLV.openLiveWindows[overridePreset.ID]
+	})
 
 	if lwInherit.view.effectiveScrollDirection() != config.ScrollDirectionDown || lwInherit.view.effectiveSummaryPosition() != config.SummaryPositionTop {
 		t.Fatalf("unexpected initial inherited layout: dir=%q sum=%q", lwInherit.view.effectiveScrollDirection(), lwInherit.view.effectiveSummaryPosition())
@@ -2397,7 +2392,7 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 	lv := NewLogsView(w, sess)
 	defer lv.Close()
 	lv.SetAvatarCache(NewAvatarCache(t.TempDir(), nil))
-	w.SetContent(lv.listBox)
+	w.SetContent(lv.listWidget)
 	w.Resize(fyne.NewSize(1000, 600))
 
 	// Default synced mode inherits Chat Overlay style
@@ -2419,7 +2414,6 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 	}
 
 	// Test row rendering across chat + all event categories, dark color lift, badges, and avatars
-	lv.mu.Lock()
 	lv.entries = []eventlog.Entry{
 		{ID: "chat-tw", CreatedAt: time.Now(), Platform: "twitch", Kind: "message", UserName: "darkuser", UserColor: "#000080", RawText: "Hello"},
 		{ID: "ev-follow", CreatedAt: time.Now(), Platform: "youtube", Kind: "follow", UserName: "follower1", RawText: "followed"},
@@ -2435,22 +2429,19 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 		{ID: "ev-announce", CreatedAt: time.Now(), Platform: "twitch", Kind: "announcement", UserName: "broadcaster", RawText: "stream update"},
 	}
 	lv.totalCount = len(lv.entries)
-	lv.mu.Unlock()
 
 	lv.renderEntries()
 
-	lv.mu.Lock()
-	chatCached := lv.rowCache["chat-tw"]
-	followCached := lv.rowCache["ev-follow"]
-	gsubCached := lv.rowCache["ev-gsub"]
-	redeemCached := lv.rowCache["ev-redeem"]
-	heldCached := lv.rowCache["ev-held"]
-	modCached := lv.rowCache["ev-mod"]
-	announceCached := lv.rowCache["ev-announce"]
-	lv.mu.Unlock()
+	chatCached := lv.visibleRowForID("chat-tw")
+	followCached := lv.visibleRowForID("ev-follow")
+	gsubCached := lv.visibleRowForID("ev-gsub")
+	redeemCached := lv.visibleRowForID("ev-redeem")
+	heldCached := lv.visibleRowForID("ev-held")
+	modCached := lv.visibleRowForID("ev-mod")
+	announceCached := lv.visibleRowForID("ev-announce")
 
 	if chatCached == nil || followCached == nil || gsubCached == nil || redeemCached == nil || heldCached == nil || modCached == nil || announceCached == nil {
-		t.Fatal("expected all test rows in rowCache")
+		t.Fatal("expected all test rows visible in VirtualList")
 	}
 
 	// Platform background applied to chat-tw and announcement (announcements stay uncolored like normal chat)
@@ -2555,9 +2546,7 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 	lv.logStyleEd.showStatusIcon.SetChecked(false)
 	lv.ApplyLogStyle()
 
-	lv.mu.Lock()
-	chatAfterOff := lv.rowCache["chat-tw"]
-	lv.mu.Unlock()
+	chatAfterOff := lv.visibleRowForID("chat-tw")
 	if chatAfterOff == nil {
 		t.Fatal("expected chat-tw rebuilt after ApplyLogStyle")
 	}
@@ -2569,12 +2558,9 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 	}
 
 	// Verify effectiveLogStyle / effectiveColumnOpts caching across repeated layout passes and ApplyLogStyle refresh
-	lv.mu.Lock()
 	if !lv.styleCached {
-		lv.mu.Unlock()
 		t.Fatal("expected styleCached=true after render")
 	}
-	lv.mu.Unlock()
 	chatAfterOff.rowLayout.Layout(chatAfterOff.rowCols.Objects, fyne.NewSize(960, 48))
 	_ = chatAfterOff.rowLayout.MinSize(chatAfterOff.rowCols.Objects)
 	if got := lv.effectiveColumnOpts(); got.serviceMode != "off" || !got.hideTTS {
@@ -2585,19 +2571,15 @@ func TestLogsViewColorizationSyncAndOverride(t *testing.T) {
 	lv.SetTabActive(false)
 	lv.logStyleEd.platformBadgeMode.SetSelected(platformBadgeModeToLabel("tag"))
 	lv.ApplyLogStyle()
-	lv.mu.Lock()
 	dirtyWhenHidden := lv.renderDirty
-	cacheCleared := len(lv.rowCache) == 0
-	lv.mu.Unlock()
-	if !dirtyWhenHidden || !cacheCleared {
-		t.Fatalf("expected deferred renderDirty=true and cleared rowCache when inactive, got dirty=%v cleared=%v", dirtyWhenHidden, cacheCleared)
+	poolCleared := lv.listWidget.VisibleCount() == 0
+	if !dirtyWhenHidden || !poolCleared {
+		t.Fatalf("expected deferred renderDirty=true and recycled visible rows when inactive, got dirty=%v cleared=%v", dirtyWhenHidden, poolCleared)
 	}
 	lv.SetTabActive(true)
-	lv.mu.Lock()
-	rebuilt := lv.rowCache["chat-tw"]
-	lv.mu.Unlock()
+	rebuilt := lv.visibleRowForID("chat-tw")
 	if rebuilt == nil || !rebuilt.rowCols.Objects[1].Visible() {
-		t.Fatal("expected rowCache rebuilt and Service cell visible after SetTabActive(true)")
+		t.Fatal("expected visible row rebuilt and Service cell visible after SetTabActive(true)")
 	}
 }
 
@@ -2625,33 +2607,14 @@ func TestLogsViewWhiteBackgroundAndUserGrouping(t *testing.T) {
 	}
 
 	// Empty state renders dark readable text against the white background.
-	lv.mu.Lock()
 	lv.entries = nil
 	lv.totalCount = 0
-	lv.mu.Unlock()
 	lv.renderEntries()
-	if len(lv.listBox.Objects) != 1 {
-		t.Fatalf("expected 1 empty-state object, got %d", len(lv.listBox.Objects))
+	if len(lv.displayItems) != 1 || lv.displayItems[0].kind != logItemEmpty {
+		t.Fatalf("expected 1 empty-state display item, got %d", len(lv.displayItems))
 	}
-	foundDarkEmpty := false
-	var walkEmpty func(obj fyne.CanvasObject)
-	walkEmpty = func(obj fyne.CanvasObject) {
-		if obj == nil {
-			return
-		}
-		if txt, ok := obj.(*canvas.Text); ok && txt.Text == "No matching log entries found." {
-			if txt.Color == colorLogViewportMutedText {
-				foundDarkEmpty = true
-			}
-		}
-		if c, ok := obj.(*fyne.Container); ok {
-			for _, child := range c.Objects {
-				walkEmpty(child)
-			}
-		}
-	}
-	walkEmpty(lv.listBox.Objects[0])
-	if !foundDarkEmpty {
+	emptyItem, _ := lv.listWidget.VisibleObject(0).(*logListItemWidget)
+	if emptyItem == nil || emptyItem.bannerText == nil || emptyItem.bannerText.Text != "No matching log entries found." || emptyItem.bannerText.Color != colorLogViewportMutedText {
 		t.Fatal("expected empty-state label to use dark contrast text on white background")
 	}
 
@@ -2668,15 +2631,13 @@ func TestLogsViewWhiteBackgroundAndUserGrouping(t *testing.T) {
 		{ID: "msg-c0", CreatedAt: day1.Add(10 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "day1 earlier"},
 	}
 
-	lv.mu.Lock()
 	lv.entries = slices.Clone(baseEntries)
 	lv.totalCount = len(baseEntries)
-	lv.mu.Unlock()
 	lv.renderEntries()
 
 	// Grouping disabled by default: every row shows user & divider.
 	for _, id := range []string{"msg-a3", "msg-a2", "ev-sub", "msg-a1", "msg-b1", "msg-c1", "msg-c0"} {
-		r := lv.rowCache[id]
+		r := lv.visibleRowForID(id)
 		if r == nil || r.grouped {
 			t.Fatalf("expected %s ungrouped when disabled, got %+v", id, r)
 		}
@@ -2699,9 +2660,9 @@ func TestLogsViewWhiteBackgroundAndUserGrouping(t *testing.T) {
 
 	assertRowState := func(id string, wantGrouped, wantDividerVis, wantFlush bool) {
 		t.Helper()
-		r := lv.rowCache[id]
+		r := lv.visibleRowForID(id)
 		if r == nil {
-			t.Fatalf("missing rowCache entry %q", id)
+			t.Fatalf("missing visible row %q", id)
 		}
 		if r.grouped != wantGrouped {
 			t.Fatalf("%s grouped=%v, want %v", id, r.grouped, wantGrouped)
@@ -2717,7 +2678,7 @@ func TestLogsViewWhiteBackgroundAndUserGrouping(t *testing.T) {
 		if r.divider == nil || r.divider.Visible() != wantDividerVis {
 			t.Fatalf("%s divider visible=%v, want %v", id, r.divider != nil && r.divider.Visible(), wantDividerVis)
 		}
-		if gotFlush := lv.listLayout.flushMap()[r.root]; gotFlush != wantFlush {
+		if gotFlush := lv.isEntryFlush(id); gotFlush != wantFlush {
 			t.Fatalf("%s flushWithPrev=%v, want %v", id, gotFlush, wantFlush)
 		}
 	}
@@ -2730,18 +2691,16 @@ func TestLogsViewWhiteBackgroundAndUserGrouping(t *testing.T) {
 	assertRowState("msg-c1", false, false, false)
 	assertRowState("msg-c0", true, true, true)
 
-	if lv.rowCache["msg-a3"].rowBg.FillColor != lv.rowCache["msg-a2"].rowBg.FillColor {
+	if lv.visibleRowForID("msg-a3").rowBg.FillColor != lv.visibleRowForID("msg-a2").rowBg.FillColor {
 		t.Fatalf("expected grouped rows msg-a3 and msg-a2 to share zebra bg (%v vs %v)",
-			lv.rowCache["msg-a3"].rowBg.FillColor, lv.rowCache["msg-a2"].rowBg.FillColor)
+			lv.visibleRowForID("msg-a3").rowBg.FillColor, lv.visibleRowForID("msg-a2").rowBg.FillColor)
 	}
 
 	// Live append in Scroll Down from the same user promotes new top header and collapses previous top row.
-	lv.mu.Lock()
 	lv.entries = append([]eventlog.Entry{
 		{ID: "msg-a4", CreatedAt: day2.Add(40 * time.Second), Platform: "twitch", Kind: "message", UserID: "u1", UserName: "alice", DisplayName: "Alice", RawText: "fourth"},
 	}, lv.entries...)
 	lv.totalCount = len(lv.entries)
-	lv.mu.Unlock()
 	lv.renderEntries()
 
 	assertRowState("msg-a4", false, false, false)
@@ -2763,8 +2722,8 @@ func TestLogsViewWhiteBackgroundAndUserGrouping(t *testing.T) {
 	assertRowState("msg-a3", true, false, true)
 	assertRowState("msg-a4", true, true, true)
 
-	if lv.rowCache["msg-a2"].rowBg.FillColor != lv.rowCache["msg-a3"].rowBg.FillColor ||
-		lv.rowCache["msg-a3"].rowBg.FillColor != lv.rowCache["msg-a4"].rowBg.FillColor {
+	if lv.visibleRowForID("msg-a2").rowBg.FillColor != lv.visibleRowForID("msg-a3").rowBg.FillColor ||
+		lv.visibleRowForID("msg-a3").rowBg.FillColor != lv.visibleRowForID("msg-a4").rowBg.FillColor {
 		t.Fatalf("expected scroll-up group msg-a2..a4 to share zebra color")
 	}
 
@@ -2774,10 +2733,8 @@ func TestLogsViewWhiteBackgroundAndUserGrouping(t *testing.T) {
 	if lv.OpenLiveLogWindow(inheritPreset) == nil || lv.OpenLiveLogWindow(overridePreset) == nil {
 		t.Fatal("expected live log pop-out windows to open")
 	}
-	lv.mu.Lock()
 	lwInherit := lv.openLiveWindows[inheritPreset.ID]
 	lwOverride := lv.openLiveWindows[overridePreset.ID]
-	lv.mu.Unlock()
 
 	if lwInherit.view.listBg == nil || lwInherit.view.listBg.FillColor != colorLogViewportBg {
 		t.Fatal("expected pop-out zero-chrome view to have white background")
@@ -2943,12 +2900,13 @@ func TestLiveLogPresetDirectFilterAndLegacyLabels(t *testing.T) {
 		t.Fatalf("unexpected direct preset filter: %+v", f)
 	}
 
-	popView.mu.Lock()
-	gotIDs := make([]string, len(popView.entries))
-	for i, e := range popView.entries {
-		gotIDs[i] = e.ID
-	}
-	popView.mu.Unlock()
+	var gotIDs []string
+	popView.bus.RunUI(func() {
+		gotIDs = make([]string, len(popView.entries))
+		for i, e := range popView.entries {
+			gotIDs[i] = e.ID
+		}
+	})
 	if !slices.Equal(gotIDs, []string{"tw-follow-spoken"}) {
 		t.Fatalf("zero-chrome filtered entries = %v, want [tw-follow-spoken]", gotIDs)
 	}
@@ -2963,12 +2921,13 @@ func TestLiveLogPresetDirectFilterAndLegacyLabels(t *testing.T) {
 		Outcome:     "All Events",
 		HideBots:    true,
 	})
-	popView.mu.Lock()
-	ytIDs := make([]string, len(popView.entries))
-	for i, e := range popView.entries {
-		ytIDs[i] = e.ID
-	}
-	popView.mu.Unlock()
+	var ytIDs []string
+	popView.bus.RunUI(func() {
+		ytIDs = make([]string, len(popView.entries))
+		for i, e := range popView.entries {
+			ytIDs[i] = e.ID
+		}
+	})
 	if !slices.Equal(ytIDs, []string{"yt-chat-spoken"}) {
 		t.Fatalf("updated preset entries = %v, want [yt-chat-spoken]", ytIDs)
 	}
@@ -2991,9 +2950,7 @@ func TestLiveLogPresetDirectFilterAndLegacyLabels(t *testing.T) {
 		t.Fatalf("Append yt-after-close failed: %v", err)
 	}
 	popView.RefreshQuery()
-	popView.mu.Lock()
 	afterCloseLen := len(popView.entries)
-	popView.mu.Unlock()
 	if afterCloseLen != 1 {
 		t.Fatalf("entries len after Close()+RefreshQuery() = %d, want unchanged 1", afterCloseLen)
 	}
@@ -3076,12 +3033,13 @@ func TestLogsViewSTTControlsRowRenderingAndRetention(t *testing.T) {
 	}
 
 	entryIDs := func(view *LogsView) []string {
-		view.mu.Lock()
-		defer view.mu.Unlock()
-		ids := make([]string, len(view.entries))
-		for i, e := range view.entries {
-			ids[i] = e.ID
-		}
+		var ids []string
+		view.bus.RunUI(func() {
+			ids = make([]string, len(view.entries))
+			for i, e := range view.entries {
+				ids[i] = e.ID
+			}
+		})
 		return ids
 	}
 
@@ -3250,6 +3208,8 @@ func TestLogsViewHeldQueueButtonsTapAndDeduplication(t *testing.T) {
 		switch x := obj.(type) {
 		case *widget.Button:
 			*out = append(*out, x)
+		case *heldQueueRowWidget:
+			collectButtons(x.root, out)
 		case *fyne.Container:
 			for _, child := range x.Objects {
 				collectButtons(child, out)
@@ -3286,15 +3246,17 @@ func TestLogsViewHeldQueueButtonsTapAndDeduplication(t *testing.T) {
 	})
 
 	require.Eventually(t, func() bool {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return popLV.heldQueueContainer.Visible() && len(popLV.heldQueueItemsBox.Objects) == 1
+		var ok bool
+		popLV.bus.RunUI(func() {
+			ok = popLV.heldQueueContainer.Visible() && len(popLV.heldQueueItemsBox.Objects) == 1
+		})
+		return ok
 	}, 2*time.Second, 20*time.Millisecond)
 
 	var btns []*widget.Button
-	uiRenderMu.Lock()
-	collectButtons(popLV.heldQueueItemsBox.Objects[0], &btns)
-	uiRenderMu.Unlock()
+	popLV.bus.RunUI(func() {
+		collectButtons(popLV.heldQueueItemsBox.Objects[0], &btns)
+	})
 	require.Len(t, btns, 4, "expected Allow, Deny, Timeout, Ban buttons")
 	allowBtn := btns[0]
 	denyBtn := btns[1]
@@ -3313,31 +3275,32 @@ func TestLogsViewHeldQueueButtonsTapAndDeduplication(t *testing.T) {
 	popLV.renderEntries()
 
 	var btnsAfter []*widget.Button
-	uiRenderMu.Lock()
-	collectButtons(popLV.heldQueueItemsBox.Objects[0], &btnsAfter)
-	uiRenderMu.Unlock()
+	popLV.bus.RunUI(func() {
+		collectButtons(popLV.heldQueueItemsBox.Objects[0], &btnsAfter)
+	})
 	require.Len(t, btnsAfter, 4)
 	require.Same(t, allowBtn, btnsAfter[0], "live chat updates must not destroy/rebuild held action buttons")
 
 	// Verify buttons sit inside the 480x514 canvas with positive size and tap Deny on the canvas.
 	drv := testApp.Driver()
-	uiRenderMu.Lock()
-	denyPos := drv.AbsolutePositionForObject(denyBtn)
-	denySz := denyBtn.Size()
-	require.Greater(t, denySz.Width, float32(10))
-	require.Greater(t, denySz.Height, float32(10))
-	require.LessOrEqual(t, denyPos.X+denySz.Width, float32(480)+1, "Deny button must fit within narrow pop-out width")
+	popLV.bus.RunUI(func() {
+		denyPos := drv.AbsolutePositionForObject(denyBtn)
+		denySz := denyBtn.Size()
+		require.Greater(t, denySz.Width, float32(10))
+		require.Greater(t, denySz.Height, float32(10))
+		require.LessOrEqual(t, denyPos.X+denySz.Width, float32(480)+1, "Deny button must fit within narrow pop-out width")
 
-	test.TapCanvas(popWin.Canvas(), fyne.NewPos(denyPos.X+denySz.Width/2, denyPos.Y+denySz.Height/2))
-	uiRenderMu.Unlock()
+		test.TapCanvas(popWin.Canvas(), fyne.NewPos(denyPos.X+denySz.Width/2, denyPos.Y+denySz.Height/2))
+	})
 
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		reqCount := len(automodReqs)
 		mu.Unlock()
-		uiRenderMu.Lock()
-		vis := popLV.heldQueueContainer.Visible()
-		uiRenderMu.Unlock()
+		var vis bool
+		popLV.bus.RunUI(func() {
+			vis = popLV.heldQueueContainer.Visible()
+		})
 		return reqCount == 1 && !vis
 	}, 2*time.Second, 20*time.Millisecond)
 	mu.Lock()
@@ -3368,12 +3331,14 @@ func TestLogsViewHeldQueueButtonsTapAndDeduplication(t *testing.T) {
 		HeldAt:    time.Now().UTC(),
 	})
 	require.Eventually(t, func() bool {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return mainLV.heldQueueContainer.Visible() && len(mainLV.heldQueueItemsBox.Objects) == 1
+		var ok bool
+		mainLV.bus.RunUI(func() {
+			ok = mainLV.heldQueueContainer.Visible() && len(mainLV.heldQueueItemsBox.Objects) == 1
+		})
+		return ok
 	}, 2*time.Second, 20*time.Millisecond)
 
-	// Verify pending button disabled state survives row rebuilds when another held message arrives.
+	// Verify pending button disabled state survives row updates when another held message arrives.
 	mainLV.setHeldMessagePending("held-main-1", true)
 	sess.HandleAutoModHold(&twitch.AutoModHoldEvent{
 		MessageID: "held-main-2",
@@ -3387,76 +3352,84 @@ func TestLogsViewHeldQueueButtonsTapAndDeduplication(t *testing.T) {
 		HeldAt:    time.Now().UTC(),
 	})
 	require.Eventually(t, func() bool {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return len(mainLV.heldQueueItemsBox.Objects) == 2
+		var ok bool
+		mainLV.bus.RunUI(func() {
+			ok = len(mainLV.heldQueueItemsBox.Objects) == 2
+		})
+		return ok
 	}, 2*time.Second, 20*time.Millisecond)
 
 	var row1Btns, row2Btns []*widget.Button
-	uiRenderMu.Lock()
-	collectButtons(mainLV.heldQueueItemsBox.Objects[0], &row1Btns)
-	collectButtons(mainLV.heldQueueItemsBox.Objects[1], &row2Btns)
-	require.Len(t, row1Btns, 4)
-	require.Len(t, row2Btns, 4)
-	require.True(t, row1Btns[0].Disabled(), "in-flight held row buttons must stay disabled across rebuilds")
-	require.False(t, row2Btns[0].Disabled(), "other held rows must remain enabled")
-	uiRenderMu.Unlock()
+	mainLV.bus.RunUI(func() {
+		collectButtons(mainLV.heldQueueItemsBox.Objects[0], &row1Btns)
+		collectButtons(mainLV.heldQueueItemsBox.Objects[1], &row2Btns)
+		require.Len(t, row1Btns, 4)
+		require.Len(t, row2Btns, 4)
+		require.True(t, row1Btns[0].Disabled(), "in-flight held row buttons must stay disabled across rebuilds")
+		require.False(t, row2Btns[0].Disabled(), "other held rows must remain enabled")
+	})
 
 	mainLV.setHeldMessagePending("held-main-1", false)
 	mainLV.renderHeldQueue()
 
 	var mainBtns []*widget.Button
-	uiRenderMu.Lock()
-	collectButtons(mainLV.heldQueueItemsBox.Objects[0], &mainBtns)
-	require.Len(t, mainBtns, 4)
-	require.False(t, mainBtns[0].Disabled())
-	uiRenderMu.Unlock()
+	mainLV.bus.RunUI(func() {
+		collectButtons(mainLV.heldQueueItemsBox.Objects[0], &mainBtns)
+		require.Len(t, mainBtns, 4)
+		require.False(t, mainBtns[0].Disabled())
+	})
 
 	// Simulate transient Helix 500 -> shows error toast and re-enables Allow button.
 	statusCode.Store(http.StatusInternalServerError)
-	uiRenderMu.Lock()
-	test.Tap(mainBtns[0])
-	uiRenderMu.Unlock()
+	mainLV.bus.RunUI(func() {
+		test.Tap(mainBtns[0])
+	})
 	require.Eventually(t, func() bool {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		var curBtns []*widget.Button
-		collectButtons(mainLV.heldQueueItemsBox.Objects[0], &curBtns)
-		return mainLV.toastBox.Visible() && len(curBtns) == 4 && !curBtns[0].Disabled()
+		var ok bool
+		mainLV.bus.RunUI(func() {
+			var curBtns []*widget.Button
+			collectButtons(mainLV.heldQueueItemsBox.Objects[0], &curBtns)
+			ok = mainLV.toastBox.Visible() && len(curBtns) == 4 && !curBtns[0].Disabled()
+		})
+		return ok
 	}, 2*time.Second, 20*time.Millisecond)
-	uiRenderMu.Lock()
-	require.Equal(t, "AutoMod action failed", mainLV.toastTitleLbl.Text)
-	require.True(t, mainLV.heldQueueContainer.Visible())
-	mainBtns = nil
-	collectButtons(mainLV.heldQueueItemsBox.Objects[0], &mainBtns)
-	uiRenderMu.Unlock()
+	mainLV.bus.RunUI(func() {
+		require.Equal(t, "AutoMod action failed", mainLV.toastTitleLbl.Text)
+		require.True(t, mainLV.heldQueueContainer.Visible())
+		mainBtns = nil
+		collectButtons(mainLV.heldQueueItemsBox.Objects[0], &mainBtns)
+	})
 
 	// Successful retry clears the prior error toast and resolves held-main-1.
 	statusCode.Store(http.StatusNoContent)
-	uiRenderMu.Lock()
-	test.Tap(mainBtns[0])
-	uiRenderMu.Unlock()
+	mainLV.bus.RunUI(func() {
+		test.Tap(mainBtns[0])
+	})
 	require.Eventually(t, func() bool {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return len(mainLV.heldQueueItemsBox.Objects) == 1 && !mainLV.toastBox.Visible()
+		var ok bool
+		mainLV.bus.RunUI(func() {
+			ok = len(mainLV.heldQueueItemsBox.Objects) == 1 && !mainLV.toastBox.Visible()
+		})
+		return ok
 	}, 2*time.Second, 20*time.Millisecond)
 
 	// Simulate Helix 404 on remaining held-main-2 (already expired on Twitch) -> shows expired toast and removes stale row.
-	uiRenderMu.Lock()
-	mainBtns = nil
-	collectButtons(mainLV.heldQueueItemsBox.Objects[0], &mainBtns)
-	uiRenderMu.Unlock()
+	mainLV.bus.RunUI(func() {
+		mainBtns = nil
+		collectButtons(mainLV.heldQueueItemsBox.Objects[0], &mainBtns)
+	})
 	require.Len(t, mainBtns, 4)
 
 	statusCode.Store(http.StatusNotFound)
-	uiRenderMu.Lock()
-	test.Tap(mainBtns[0])
-	uiRenderMu.Unlock()
+	mainLV.bus.RunUI(func() {
+		test.Tap(mainBtns[0])
+	})
 	require.Eventually(t, func() bool {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		return !mainLV.heldQueueContainer.Visible() && mainLV.toastBox.Visible() && mainLV.toastTitleLbl.Text == "Held message expired"
+		var ok bool
+		mainLV.bus.RunUI(func() {
+			ok = !mainLV.heldQueueContainer.Visible() && mainLV.toastBox.Visible() && mainLV.toastTitleLbl.Text == "Held message expired"
+		})
+		return ok
 	}, 2*time.Second, 20*time.Millisecond)
 }
 
@@ -3573,15 +3546,21 @@ func TestLogsViewLiveUpdateContentRebuildsSTTEntryInPlace(t *testing.T) {
 		t.Fatalf("Append: %v", err)
 	}
 
-	// Render initial row into rowCache
+	// Render initial row into VirtualList
 	lv.renderEntries()
-	lv.mu.Lock()
-	initialCount := lv.totalCount
-	initialEntriesLen := len(lv.entries)
-	initialCached := lv.rowCache["stt-live-1"]
-	lv.mu.Unlock()
+	var initialCount, initialEntriesLen int
+	var initialCached *logRowSlot
+	var initialMsgObj fyne.CanvasObject
+	lv.bus.RunUI(func() {
+		initialCount = lv.totalCount
+		initialEntriesLen = len(lv.entries)
+		initialCached = lv.visibleRowForID("stt-live-1")
+		if initialCached != nil && initialCached.rowCols != nil && len(initialCached.rowCols.Objects) > 3 {
+			initialMsgObj = initialCached.rowCols.Objects[3]
+		}
+	})
 	if initialCount != 1 || initialEntriesLen != 1 || initialCached == nil {
-		t.Fatalf("expected 1 initial cached STT entry, got count=%d len=%d cached=%v", initialCount, initialEntriesLen, initialCached != nil)
+		t.Fatalf("expected 1 initial visible STT entry, got count=%d len=%d visible=%v", initialCount, initialEntriesLen, initialCached != nil)
 	}
 
 	// Push LiveUpdateUpdate via Manager.UpdateContent
@@ -3596,11 +3575,18 @@ func TestLogsViewLiveUpdateContentRebuildsSTTEntryInPlace(t *testing.T) {
 	}
 
 	lv.renderEntries()
-	lv.mu.Lock()
-	afterCount := lv.totalCount
-	afterEntries := slices.Clone(lv.entries)
-	afterCached := lv.rowCache["stt-live-1"]
-	lv.mu.Unlock()
+	var afterCount int
+	var afterEntries []eventlog.Entry
+	var afterCached *logRowSlot
+	var afterMsgObj fyne.CanvasObject
+	lv.bus.RunUI(func() {
+		afterCount = lv.totalCount
+		afterEntries = slices.Clone(lv.entries)
+		afterCached = lv.visibleRowForID("stt-live-1")
+		if afterCached != nil && afterCached.rowCols != nil && len(afterCached.rowCols.Objects) > 3 {
+			afterMsgObj = afterCached.rowCols.Objects[3]
+		}
+	})
 
 	if afterCount != 1 || len(afterEntries) != 1 {
 		t.Fatalf("expected UpdateContent to update in place without adding rows, got count=%d len=%d", afterCount, len(afterEntries))
@@ -3610,8 +3596,8 @@ func TestLogsViewLiveUpdateContentRebuildsSTTEntryInPlace(t *testing.T) {
 		afterEntries[0].OutcomeDetail != "en • 65ms • 2 parts • refined" {
 		t.Fatalf("unexpected updated entry in LogsView: %+v", afterEntries[0])
 	}
-	if afterCached == nil || afterCached == initialCached || afterCached.entry.RawText != "first thought and second part." {
-		t.Fatalf("expected rowCache to rebuild row for stt-live-1, got same=%v entry=%+v", afterCached == initialCached, afterCached)
+	if afterCached == nil || afterMsgObj == initialMsgObj || afterCached.entry.RawText != "first thought and second part." {
+		t.Fatalf("expected visible row message cell to rebuild for stt-live-1, got sameMsg=%v entry=%+v", afterMsgObj == initialMsgObj, afterCached)
 	}
 }
 
@@ -3731,10 +3717,12 @@ func TestLogsViewCoalesceHistoricalSTTLogs(t *testing.T) {
 		t.Fatal("expected coalesceSTTRow to stay hidden when rebuilding Storage & Database Maintenance")
 	}
 
-	lv2.mu.Lock()
-	lv2Count := lv2.totalCount
-	lv2Entries := slices.Clone(lv2.entries)
-	lv2.mu.Unlock()
+	var lv2Count int
+	var lv2Entries []eventlog.Entry
+	lv2.bus.RunUI(func() {
+		lv2Count = lv2.totalCount
+		lv2Entries = slices.Clone(lv2.entries)
+	})
 	if lv2Count != 1 || len(lv2Entries) != 1 || lv2Entries[0].RawText != "Testing one two three four." {
 		t.Fatalf("expected second LogsView to refresh via LiveUpdateReset, got count=%d entries=%+v", lv2Count, lv2Entries)
 	}
@@ -3806,19 +3794,22 @@ func TestLogsViewInactiveTabTextQueryRefreshesOnLiveUpdate(t *testing.T) {
 		t.Fatalf("UpdateContent: %v", err)
 	}
 
-	lv.mu.Lock()
-	emptyWhileInactive := len(lv.entries) == 0 && lv.queryDirty
-	lv.mu.Unlock()
+	var emptyWhileInactive bool
+	lv.bus.RunUI(func() {
+		emptyWhileInactive = len(lv.entries) == 0 && lv.queryDirty
+	})
 	if !emptyWhileInactive {
 		t.Fatalf("expected queryDirty=true and empty filtered list while tab is inactive")
 	}
 
 	// Reactivating tab must re-query and show the updated matching entry
 	lv.SetTabActive(true)
-	lv.mu.Lock()
-	gotCount := lv.totalCount
-	gotEntries := slices.Clone(lv.entries)
-	lv.mu.Unlock()
+	var gotCount int
+	var gotEntries []eventlog.Entry
+	lv.bus.RunUI(func() {
+		gotCount = lv.totalCount
+		gotEntries = slices.Clone(lv.entries)
+	})
 	if gotCount != 1 || len(gotEntries) != 1 || gotEntries[0].RawText != "first second" {
 		t.Fatalf("expected reactivated tab to re-query and show 'first second', got count=%d entries=%+v", gotCount, gotEntries)
 	}

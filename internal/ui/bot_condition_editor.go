@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -43,14 +43,13 @@ type botConditionEditor struct {
 	listLHSPresets    []botOption
 	numericLHSPresets []botOption
 	onStatus   func(string)
-	ctx        context.Context
-	cancel     context.CancelFunc
+	bus        *UIBus
+	tasks      *TaskRunner
+	closed     atomic.Bool
 
-	mu         sync.RWMutex
 	obsScenes  []string
 	allRHSOpts []string
 	syncing    bool
-	scenesGen  atomic.Uint64
 	actToID    map[string]string
 	idToAct    map[string]string
 	actLabels  []string
@@ -78,7 +77,8 @@ func newBotConditionEditor(
 	extraLHSPresets []botOption,
 	onStatus func(string),
 ) *botConditionEditor {
-	ctx, cancel := context.WithCancel(context.Background())
+	bus := NewUIBus()
+	tasks := NewTaskRunner(context.Background(), bus)
 	if len(botVars) == 0 {
 		botVars = BotTemplateVars()
 	}
@@ -97,8 +97,8 @@ func newBotConditionEditor(
 		listLHSPresets:    defaultListConditionPresets(),
 		numericLHSPresets: defaultNumericConditionPresets(),
 		onStatus:          onStatus,
-		ctx:               ctx,
-		cancel:            cancel,
+		bus:               bus,
+		tasks:             tasks,
 		actLabels:         actLabels,
 		actToID:           actLabelToID,
 		idToAct:           actIDToLabel,
@@ -129,11 +129,17 @@ func (e *botConditionEditor) SetTypedChoices(listPresets, numericPresets []botOp
 
 // Close cancels any in-flight OBS scene discovery call.
 func (e *botConditionEditor) Close() {
-	if e.cancel != nil {
-		e.cancel()
+	e.closed.Store(true)
+	if e.tasks != nil {
+		if testing.Testing() {
+			e.tasks.CloseWithTimeout(2 * time.Second)
+		} else {
+			e.tasks.Close()
+		}
 	}
-	uiRenderMu.Lock()
-	uiRenderMu.Unlock() //nolint:staticcheck // barrier ensuring any in-flight fyne.Do batch completes before Close returns
+	if e.bus != nil {
+		e.bus.Close()
+	}
 }
 
 // CanvasObject returns the condition editor UI container.
@@ -357,6 +363,7 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 	case isOBSSceneToken(lhs):
 		e.rhsRefreshBtn.Show()
 		if e.obsClient == nil {
+			e.tasks.CancelKey("obs_scenes")
 			e.rhsRefreshBtn.Disable()
 			e.setRHSOptions(nil)
 			e.rhsHintLbl.SetText("Connect OBS in Bot → OBS Studio to populate scene dropdowns (or type a scene name / %value%).")
@@ -364,12 +371,11 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 		}
 		snap := e.obsClient.DiscoverySnapshot()
 		if len(snap.Scenes) > 0 {
-			e.mu.Lock()
 			e.obsScenes = slices.Clone(snap.Scenes)
-			e.mu.Unlock()
 			e.setRHSOptions(snap.Scenes)
 		}
 		if !e.obsClient.IsConnected() {
+			e.tasks.CancelKey("obs_scenes")
 			e.rhsRefreshBtn.Disable()
 			if len(snap.Scenes) == 0 {
 				e.setRHSOptions(nil)
@@ -383,34 +389,32 @@ func (e *botConditionEditor) syncRightValueOptions(forceRefresh bool) {
 		} else {
 			e.rhsHintLbl.SetText("Loading OBS scenes...")
 		}
-		gen := e.scenesGen.Add(1)
-		go func() {
-			reqCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+		reqLHS := lhs
+		e.tasks.RunLatest("obs_scenes", func(parentCtx context.Context) UIEvent {
+			reqCtx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 			defer cancel()
 			scenes, err := e.obsClient.ListScenes(reqCtx, forceRefresh)
-			if err != nil || e.ctx.Err() != nil || e.scenesGen.Load() != gen {
-				return
+			if err != nil || parentCtx.Err() != nil {
+				return nil
 			}
-			e.mu.Lock()
-			e.obsScenes = slices.Clone(scenes)
-			e.mu.Unlock()
-			fyne.Do(func() {
-				uiRenderMu.Lock()
-				defer uiRenderMu.Unlock()
-				if e.ctx.Err() != nil || e.scenesGen.Load() != gen {
+			return uiPostEvent{fn: func() {
+				if e.closed.Load() || strings.TrimSpace(e.lhsEntry.Text) != reqLHS {
 					return
 				}
+				e.obsScenes = slices.Clone(scenes)
 				e.setRHSOptions(scenes)
 				e.rhsHintLbl.SetText(fmt.Sprintf("Pick from %d OBS scenes or type a scene name / %%value%%.", len(scenes)))
-			})
-		}()
+			}}
+		})
 
 	case e.isBooleanLHS(lhs):
+		e.tasks.CancelKey("obs_scenes")
 		e.rhsRefreshBtn.Hide()
 		e.setRHSOptions([]string{"true", "false"})
 		e.rhsHintLbl.SetText("Choose true/false or enter a %value%.")
 
 	default:
+		e.tasks.CancelKey("obs_scenes")
 		e.rhsRefreshBtn.Hide()
 		e.setRHSOptions(nil)
 		e.rhsHintLbl.SetText("Enter a comparison value or click ? to insert %values%.")

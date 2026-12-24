@@ -108,24 +108,17 @@ func TestDashboardTabDeferral(t *testing.T) {
 	if len(dash.activities) != 1 {
 		t.Fatalf("expected 1 activity buffered while inactive, got %d", len(dash.activities))
 	}
-	dash.logView.mu.Lock()
-	dirty := dash.logView.renderDirty
-	dash.logView.mu.Unlock()
-	if !dirty {
+	if !dash.logView.renderDirty {
 		t.Fatal("expected embedded logView renderDirty=true while inactive")
 	}
 
 	// Activate Dashboard tab -> should render the buffered activity and clear renderDirty
 	dash.SetTabActive(true)
-	dash.logView.mu.Lock()
-	dirty = dash.logView.renderDirty
-	rowCount := len(dash.logView.rowCache)
-	dash.logView.mu.Unlock()
-	if dirty {
+	if dash.logView.renderDirty {
 		t.Fatal("expected embedded logView renderDirty=false after activating tab")
 	}
-	if rowCount != 1 {
-		t.Fatalf("expected 1 rendered log row after activating tab, got %d", rowCount)
+	if len(dash.logView.entryDisplayIdx) != 1 {
+		t.Fatalf("expected 1 rendered log row after activating tab, got %d", len(dash.logView.entryDisplayIdx))
 	}
 }
 
@@ -181,19 +174,25 @@ func TestDashboardLogViewWithEventLogger(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		dash.logView.mu.Lock()
-		n := len(dash.logView.entries)
-		_, hasRow := dash.logView.rowCache["ev-live-1"]
-		dash.logView.mu.Unlock()
+		var n int
+		var hasRow bool
+		dash.logView.bus.RunUI(func() {
+			n = len(dash.logView.entries)
+			hasRow = dash.logView.visibleRowForID("ev-live-1") != nil
+		})
 		if n == 1 && hasRow {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	dash.logView.mu.Lock()
-	defer dash.logView.mu.Unlock()
-	t.Fatalf("expected 1 rendered entry in embedded logView, got entries=%d rowCache=%d", len(dash.logView.entries), len(dash.logView.rowCache))
+	var n int
+	var hasRow bool
+	dash.logView.bus.RunUI(func() {
+		n = len(dash.logView.entries)
+		hasRow = dash.logView.visibleRowForID("ev-live-1") != nil
+	})
+	t.Fatalf("expected 1 rendered entry in embedded logView, got entries=%d visible=%v", n, hasRow)
 }
 
 func TestDashboardLogViewFallbackWhenLoggingDisabled(t *testing.T) {
@@ -229,12 +228,12 @@ func TestDashboardLogViewFallbackWhenLoggingDisabled(t *testing.T) {
 		Kind:      "chat",
 	})
 
-	dash.logView.mu.Lock()
-	defer dash.logView.mu.Unlock()
-	if len(dash.logView.entries) != 1 {
-		t.Fatalf("expected 1 in-memory entry when logging disabled, got %d", len(dash.logView.entries))
-	}
-	if _, ok := dash.logView.rowCache["fallback-1"]; !ok {
-		t.Fatalf("expected rendered logview row 'fallback-1' in rowCache")
-	}
+	dash.logView.bus.RunUI(func() {
+		if len(dash.logView.entries) != 1 {
+			t.Fatalf("expected 1 in-memory entry when logging disabled, got %d", len(dash.logView.entries))
+		}
+		if dash.logView.visibleRowForID("fallback-1") == nil {
+			t.Fatalf("expected rendered logview row 'fallback-1' to be visible")
+		}
+	})
 }

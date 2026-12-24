@@ -203,11 +203,12 @@ func TestDashboardActivityClickableProfile(t *testing.T) {
 		Text:      "Hey on Kick!",
 	})
 
-	dash.logView.mu.Lock()
-	cached := dash.logView.rowCache["act-1"]
-	dash.logView.mu.Unlock()
+	var cached *logRowSlot
+	dash.logView.bus.RunUI(func() {
+		cached = dash.logView.visibleRowForID("act-1")
+	})
 	if cached == nil || cached.rowCols == nil || len(cached.rowCols.Objects) < 3 {
-		t.Fatalf("expected cached log row with at least 3 columns, got %+v", cached)
+		t.Fatalf("expected visible log row with at least 3 columns, got %+v", cached)
 	}
 
 	userLbl := unwrapHoverCellLabel(cached.rowCols.Objects[2])
@@ -361,30 +362,32 @@ func TestLogsViewInPlaceTTSStatusUpdateMaintainsColumnPosition(t *testing.T) {
 	defer w.Close()
 
 	v := NewLogsView(w, nil)
-	w.SetContent(v.listBox)
+	defer v.Close()
+	w.SetContent(v.listWidget)
 	w.Resize(fyne.NewSize(1000, 600))
 
-	v.mu.Lock()
-	v.entries = []eventlog.Entry{
-		{
-			ID:        "evt-tts-1",
-			CreatedAt: time.Now(),
-			Platform:  "twitch",
-			UserName:  "alice",
-			RawText:   "hello",
-			Spoken:    false,
-		},
-	}
-	v.totalCount = 1
-	v.mu.Unlock()
+	v.bus.RunUI(func() {
+		v.entries = []eventlog.Entry{
+			{
+				ID:        "evt-tts-1",
+				CreatedAt: time.Now(),
+				Platform:  "twitch",
+				UserName:  "alice",
+				RawText:   "hello",
+				Spoken:    false,
+			},
+		}
+		v.totalCount = 1
+	})
 
 	v.renderEntries()
 
-	v.mu.Lock()
-	cached := v.rowCache["evt-tts-1"]
-	v.mu.Unlock()
+	var cached *logRowSlot
+	v.bus.RunUI(func() {
+		cached = v.visibleRowForID("evt-tts-1")
+	})
 	if cached == nil || cached.rowCols == nil || len(cached.rowCols.Objects) <= 4 {
-		t.Fatalf("expected cached row with >= 5 columns, got %+v", cached)
+		t.Fatalf("expected visible row with >= 5 columns, got %+v", cached)
 	}
 
 	origObj := cached.rowCols.Objects[4]
@@ -395,10 +398,10 @@ func TestLogsViewInPlaceTTSStatusUpdateMaintainsColumnPosition(t *testing.T) {
 	}
 
 	// Simulate LiveUpdateOutcome changing Spoken/Outcome and triggering renderEntries without window resize.
-	v.mu.Lock()
-	v.entries[0].Spoken = true
-	v.entries[0].Outcome = "spoken"
-	v.mu.Unlock()
+	v.bus.RunUI(func() {
+		v.entries[0].Spoken = true
+		v.entries[0].Outcome = "spoken"
+	})
 
 	v.renderEntries()
 

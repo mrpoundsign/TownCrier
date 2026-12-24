@@ -90,6 +90,7 @@ func TestSettingsExtraAudioOutputsAndTestButton(t *testing.T) {
 		return nil, nil
 	})
 	_ = sv.Build()
+	sv.EnsureTabBuilt(sv.audioDevicesTabItem)
 
 	require.NotNil(t, sv.extraOutputsBox)
 	var labels []string

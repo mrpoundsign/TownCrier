@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -39,6 +38,26 @@ type ActivityEntry struct {
 	Voice          string
 	Kind           string
 }
+
+type dashboardQueueDepthEvent struct {
+	depth int
+}
+
+func (dashboardQueueDepthEvent) uiEvent()            {}
+func (dashboardQueueDepthEvent) CoalesceKey() string { return "dashboard.queue_depth" }
+
+type dashboardActivityEvent struct {
+	entry ActivityEntry
+}
+
+func (dashboardActivityEvent) uiEvent() {}
+
+type dashboardTTSStateEvent struct {
+	enabled bool
+}
+
+func (dashboardTTSStateEvent) uiEvent()            {}
+func (dashboardTTSStateEvent) CoalesceKey() string { return "dashboard.tts_enabled" }
 
 // TTSOutputModeOptions lists the selectable operational TTS output modes in the UI.
 var TTSOutputModeOptions = []string{
@@ -105,11 +124,14 @@ func TTSModeStatusDotResource(mode string, speakingActive, userIdle bool) fyne.R
 }
 
 // DashboardView provides live monitoring, speech status, queue controls, and activity feed.
+// All mutable UI state is owned exclusively by the Fyne UI thread via UIBus (zero view mutexes).
 type DashboardView struct {
 	window  fyne.Window
 	session *app.Session
+	bus     *UIBus
+	ownsBus bool
+	unsub   func()
 
-	mu            sync.Mutex
 	activities    []ActivityEntry
 	tabActive     bool
 	closed        bool
@@ -125,8 +147,7 @@ type DashboardView struct {
 	nowSpeakerText     *canvas.Text
 	nowQuoteLabel      *wrappedCellLabel
 	nowPlatIcon        *canvas.Image
-	nowVoicePill       *fyne.Container
-	nowVoicePillText   *canvas.Text
+	nowVoicePill       *StatusPill
 	nowMetaLabel       *widget.Label
 	queueDepthLabel    *widget.Label
 	nextUpLabel        *widget.Label
@@ -143,66 +164,116 @@ type DashboardView struct {
 	onStatus           func(msg string)
 }
 
-// NewDashboardView constructs a DashboardView linked to the active session.
+var _ TabController = (*DashboardView)(nil)
+
+// NewDashboardView constructs a DashboardView linked to the active session with a standalone UIBus.
 func NewDashboardView(w fyne.Window, session *app.Session) *DashboardView {
+	return NewDashboardViewWithBus(w, session, nil)
+}
+
+// NewDashboardViewWithBus constructs a DashboardView bound to a shared window UIBus.
+func NewDashboardViewWithBus(w fyne.Window, session *app.Session, bus *UIBus) *DashboardView {
 	ttsOn := true
 	if session != nil {
 		ttsOn = session.Config().TTS.Enabled
 	}
+	ownsBus := false
+	if bus == nil {
+		bus = NewUIBus()
+		ownsBus = true
+	}
+
 	v := &DashboardView{
 		window:     w,
 		session:    session,
+		bus:        bus,
+		ownsBus:    ownsBus,
 		tabActive:  true,
 		ttsEnabled: ttsOn,
-		logView:    NewLogsView(w, session),
+		logView:    NewLogsViewWithBus(w, session, bus),
 	}
 
-	// Register queue event listeners
-	if q := session.Queue(); q != nil {
-		q.SetOnItemStarted(func(item *queue.Item) {
-			fyne.Do(func() {
-				v.updateCurrentlySpeaking(item)
+	v.unsub = bus.SubscribeAll(v.OnEvent)
+
+	if session != nil {
+		if q := session.Queue(); q != nil {
+			q.SetOnItemStarted(func(item *queue.Item) {
+				v.bus.Emit(QueueSpeakingEvent{Active: true, Item: item})
 			})
-		})
-		q.SetOnItemFinished(func(item *queue.Item) {
-			fyne.Do(func() {
-				v.updateFinishedSpeaking(item)
+			q.SetOnItemFinished(func(item *queue.Item) {
+				v.bus.Emit(QueueSpeakingEvent{Active: false, Item: item})
 			})
-		})
-		q.SetOnQueueDepthChanged(func(depth int) {
-			fyne.Do(func() {
-				v.updateQueueDepth(depth)
+			q.SetOnQueueDepthChanged(func(depth int) {
+				v.bus.Emit(dashboardQueueDepthEvent{depth: depth})
+			})
+		}
+
+		// Register live stream event listener (used for in-memory fallback when disk event logging is off)
+		session.SetOnEventDispatched(func(ev *chat.Event, voice string) {
+			if ev == nil {
+				return
+			}
+			ts := ev.Timestamp
+			if ts.IsZero() {
+				ts = time.Now()
+			}
+			v.AddActivity(ActivityEntry{
+				ID:             ev.ID,
+				Timestamp:      ts,
+				Platform:       ev.Platform,
+				UserName:       ev.UserName,
+				DisplayName:    ev.DisplayName,
+				UserID:         ev.UserID,
+				Roles:          slices.Clone(ev.Roles),
+				Text:           ev.Text,
+				Emotes:         ev.EmoteSpans,
+				TranslatedText: ev.TranslatedText,
+				SourceLang:     ev.SourceLang,
+				Voice:          voice,
+				Kind:           string(ev.Kind),
 			})
 		})
 	}
-
-	// Register live stream event listener (used for in-memory fallback when disk event logging is off)
-	session.SetOnEventDispatched(func(ev *chat.Event, voice string) {
-		if ev == nil {
-			return
-		}
-		ts := ev.Timestamp
-		if ts.IsZero() {
-			ts = time.Now()
-		}
-		v.AddActivity(ActivityEntry{
-			ID:             ev.ID,
-			Timestamp:      ts,
-			Platform:       ev.Platform,
-			UserName:       ev.UserName,
-			DisplayName:    ev.DisplayName,
-			UserID:         ev.UserID,
-			Roles:          slices.Clone(ev.Roles),
-			Text:           ev.Text,
-			Emotes:         ev.EmoteSpans,
-			TranslatedText: ev.TranslatedText,
-			SourceLang:     ev.SourceLang,
-			Voice:          voice,
-			Kind:           string(ev.Kind),
-		})
-	})
 
 	return v
+}
+
+// OnShow resumes live activity rendering and animated emotes when Dashboard becomes visible.
+func (v *DashboardView) OnShow() {
+	v.SetTabActive(true)
+}
+
+// OnHide defers live activity rendering and pauses animated emotes when hidden or minimized to tray.
+func (v *DashboardView) OnHide() {
+	v.SetTabActive(false)
+}
+
+// OnEvent handles UIBus events on the Fyne UI thread.
+func (v *DashboardView) OnEvent(ev UIEvent) {
+	if v == nil || v.closed {
+		return
+	}
+	switch e := ev.(type) {
+	case QueueSpeakingEvent:
+		if e.Active {
+			v.updateCurrentlySpeaking(e.Item)
+		} else {
+			v.updateFinishedSpeaking(e.Item)
+		}
+	case dashboardQueueDepthEvent:
+		v.updateQueueDepth(e.depth)
+	case dashboardActivityEvent:
+		v.applyActivity(e.entry)
+	case dashboardTTSStateEvent:
+		v.applyTTSState(e.enabled)
+	case TTSModeEvent:
+		v.applyTTSModeState(e.Mode, e.SpeakingActive, e.UserIdle)
+	}
+}
+
+// Dispose releases DashboardView subscriptions and embedded LogsView resources.
+func (v *DashboardView) Dispose() {
+	v.Close()
 }
 
 // SetOnAssignVoice sets a callback for when a voice is assigned to a chatter from the Dashboard.
@@ -223,27 +294,27 @@ func (v *DashboardView) SetStatusHandler(fn func(msg string)) {
 
 // SetEmoteCache overrides the EmoteCache used for inline emote rendering in the activity feed.
 func (v *DashboardView) SetEmoteCache(cache *EmoteCache) {
-	v.mu.Lock()
 	v.emoteCache = cache
-	lv := v.logView
-	v.mu.Unlock()
-	if lv != nil {
-		lv.SetEmoteCache(cache)
+	if v.logView != nil {
+		v.logView.SetEmoteCache(cache)
 	}
 }
 
 // Close marks the DashboardView closed and releases its embedded LogsView subscriptions and animated emotes.
 func (v *DashboardView) Close() {
-	if v == nil {
+	if v == nil || v.closed {
 		return
 	}
-	v.mu.Lock()
 	v.closed = true
-	lv := v.logView
-	v.mu.Unlock()
-
-	if lv != nil {
-		lv.Close()
+	if v.logView != nil {
+		v.logView.Close()
+	}
+	if v.unsub != nil {
+		v.unsub()
+		v.unsub = nil
+	}
+	if v.ownsBus && v.bus != nil {
+		v.bus.Close()
 	}
 }
 
@@ -287,15 +358,7 @@ func (v *DashboardView) buildSpeakingCard() *SectionCard {
 	v.nowSpeakerText.TextStyle = fyne.TextStyle{Bold: true}
 	v.nowSpeakerText.TextSize = 16
 
-	pillFill, pillBorder, pillFg := badgeToneColors(badgeSky)
-	pillBg := canvas.NewRectangle(pillFill)
-	pillBg.CornerRadius = 10
-	pillBg.StrokeColor = pillBorder
-	pillBg.StrokeWidth = 1
-	v.nowVoicePillText = canvas.NewText("", pillFg)
-	v.nowVoicePillText.TextStyle = fyne.TextStyle{Bold: true}
-	v.nowVoicePillText.TextSize = 12.5
-	v.nowVoicePill = container.NewCenter(container.NewStack(pillBg, newPaddingBox(10, 4, 10, 4, v.nowVoicePillText)))
+	v.nowVoicePill = NewStatusPill("", badgeSky)
 	v.nowVoicePill.Hide()
 
 	v.nowQuoteLabel = newClampedWrapLabel("", fyne.TextStyle{Bold: true})
@@ -305,13 +368,13 @@ func (v *DashboardView) buildSpeakingCard() *SectionCard {
 	nowMetaRow := NewSubgroupBox(container.NewBorder(
 		nil,
 		nil,
-		container.NewCenter(NewBadgePill("OUTPUT", badgeSlate)),
+		container.NewCenter(NewStatusPill("OUTPUT", badgeSlate)),
 		nil,
 		v.nowMetaLabel,
 	))
 
 	v.nowHeroTop = container.NewHBox(
-		NewBadgePill("SPEAKING LIVE", badgeEmerald),
+		container.NewCenter(NewStatusPill("SPEAKING LIVE", badgeEmerald)),
 		container.NewCenter(v.nowPlatIcon),
 		container.NewCenter(v.nowSpeakerText),
 	)
@@ -329,12 +392,15 @@ func (v *DashboardView) buildSpeakingCard() *SectionCard {
 	)
 
 	v.speakingCard = NewSectionCard("Currently Speaking", "Active speech output", cardContent)
-	v.speakingCard.SetHeaderRight(v.nowVoicePill)
+	v.speakingCard.SetHeaderRight(container.NewCenter(v.nowVoicePill))
 	return v.speakingCard
 }
 
 func (v *DashboardView) buildControlsCard() *SectionCard {
-	q := v.session.Queue()
+	var q *queue.Queue
+	if v.session != nil {
+		q = v.session.Queue()
+	}
 	initialDepth := 0
 	isPaused := false
 	if q != nil {
@@ -409,10 +475,7 @@ func (v *DashboardView) buildControlsCard() *SectionCard {
 	)
 
 	v.ttsModeSelect = widget.NewSelect(TTSOutputModeOptions, func(selected string) {
-		v.mu.Lock()
-		syncing := v.syncingModeUI
-		v.mu.Unlock()
-		if syncing || v.session == nil {
+		if v.syncingModeUI || v.session == nil {
 			return
 		}
 		mode := ParseTTSOutputModeLabel(selected)
@@ -421,13 +484,9 @@ func (v *DashboardView) buildControlsCard() *SectionCard {
 			v.onTTSModeChanged(mode)
 		}
 	})
-	v.mu.Lock()
 	v.syncingModeUI = true
-	v.mu.Unlock()
 	v.ttsModeSelect.SetSelected(FormatTTSOutputModeLabel(curMode))
-	v.mu.Lock()
 	v.syncingModeUI = false
-	v.mu.Unlock()
 
 	if !v.ttsEnabled {
 		v.ttsModeSelect.Disable()
@@ -458,7 +517,7 @@ func (v *DashboardView) buildControlsCard() *SectionCard {
 	nextUpRow := NewSubgroupBox(container.NewBorder(
 		nil,
 		nil,
-		container.NewCenter(NewBadgePill("NEXT UP", badgeSlate)),
+		container.NewCenter(NewStatusPill("NEXT UP", badgeSlate)),
 		nil,
 		v.nextUpLabel,
 	))
@@ -467,7 +526,7 @@ func (v *DashboardView) buildControlsCard() *SectionCard {
 		nil,
 		nextUpRow,
 		nil, nil,
-		container.NewVBox(modeRow, widget.NewSeparator(), buttonsRow),
+		container.NewVBox(modeRow, NewDivider(2), buttonsRow),
 	)
 
 	card := NewSectionCard("Queue & Playback Controls", "Manage live TTS output mode and speech queue", cardContent)
@@ -515,51 +574,37 @@ func activityEntryToLogEntry(e ActivityEntry) eventlog.Entry {
 }
 
 func (v *DashboardView) buildActivityCard() *SectionCard {
-	v.mu.Lock()
 	if v.logView == nil {
-		v.logView = NewLogsView(v.window, v.session)
+		v.logView = NewLogsViewWithBus(v.window, v.session, v.bus)
 		v.logView.SetEmoteCache(v.emoteCache)
 		v.logView.SetStatusHandler(v.onStatus)
 		v.logView.SetOnAssignVoice(v.onAssignVoice)
 	}
 	lv := v.logView
-	tabActive := v.tabActive
-	buffered := slices.Clone(v.activities)
-	v.mu.Unlock()
-
 	lv.dashboardMode = true
 	preset := v.defaultLiveLogPreset()
 	logContent := lv.buildZeroChrome(preset)
-	lv.SetTabActive(tabActive)
-
-	v.mu.Lock()
+	lv.SetTabActive(v.tabActive)
 	v.logBuilt = true
-	v.mu.Unlock()
 
-	if !v.isEventLoggingActive() && len(buffered) > 0 {
-		for _, entry := range buffered {
+	if !v.isEventLoggingActive() && len(v.activities) > 0 {
+		for _, entry := range v.activities {
 			lv.PushInMemoryEntry(activityEntryToLogEntry(entry))
 		}
 	}
 
-	card := NewSectionCard("Live Activity Feed", "Recent chatter messages & alerts  •  Click username to moderate  •  Click TTS status for voice", newWidthClampContainer(logContent))
-	return card
+	return NewSectionCard("Live Activity Feed", "Recent chatter messages & alerts  •  Click username to moderate  •  Click TTS status for voice", newWidthClampContainer(logContent))
 }
 
 // SetTabActive notifies DashboardView whether its tab is currently visible in the main window.
 // While inactive, activity feed widget rebuilds and animated emote frames are deferred until the tab becomes active again.
 func (v *DashboardView) SetTabActive(active bool) {
-	v.mu.Lock()
 	wasActive := v.tabActive
 	v.tabActive = active
-	lv := v.logView
-	built := v.logBuilt
-	v.mu.Unlock()
-
-	if lv != nil {
-		lv.SetTabActive(active)
-		if active && !wasActive && built && v.isEventLoggingActive() {
-			lv.OnTabSelected()
+	if v.logView != nil {
+		v.logView.SetTabActive(active)
+		if active && !wasActive && v.logBuilt && v.isEventLoggingActive() {
+			v.logView.OnTabSelected()
 		}
 	}
 }
@@ -590,58 +635,45 @@ func (v *DashboardView) ApplyLogStyle() {
 
 // SyncLiveLogPreset reapplies the active default Live Log preset settings to the embedded dashboard log view.
 func (v *DashboardView) SyncLiveLogPreset() {
-	v.mu.Lock()
-	lv := v.logView
-	built := v.logBuilt
-	v.mu.Unlock()
-	if lv == nil || !built {
+	if v == nil || v.logView == nil || !v.logBuilt {
 		return
 	}
-	lv.applyLivePreset(v.defaultLiveLogPreset())
+	v.logView.applyLivePreset(v.defaultLiveLogPreset())
 }
 
 // SyncLoggingState updates the embedded dashboard log view when disk event logging is toggled.
 func (v *DashboardView) SyncLoggingState(enabled bool) {
-	v.mu.Lock()
-	lv := v.logView
-	built := v.logBuilt
-	v.mu.Unlock()
-	if lv == nil || !built {
+	if v == nil || v.logView == nil || !v.logBuilt {
 		return
 	}
 	if enabled && v.isEventLoggingActive() {
-		lv.RefreshQuery()
+		v.logView.RefreshQuery()
 	}
 }
 
 // RefreshLogs re-queries the embedded dashboard log view when SQLite logging is active (e.g., after a backup restore).
 func (v *DashboardView) RefreshLogs() {
-	v.mu.Lock()
-	lv := v.logView
-	built := v.logBuilt
-	v.mu.Unlock()
-	if lv == nil || !built || !v.isEventLoggingActive() {
+	if v == nil || v.logView == nil || !v.logBuilt || !v.isEventLoggingActive() {
 		return
 	}
-	lv.RefreshQuery()
+	v.logView.RefreshQuery()
 }
 
-// AddActivity appends a new event to the live activity feed (thread-safe).
-// When SQLite event logging is active, the embedded LogsView receives live updates directly from EventLogger.
-// When disk logging is disabled or unavailable, entries are pushed into the embedded LogsView in memory.
+// AddActivity appends a new event to the live activity feed (safe from any goroutine via UIBus).
 func (v *DashboardView) AddActivity(entry ActivityEntry) {
-	v.mu.Lock()
-	// Keep last 50 entries in the in-memory ring buffer
+	if v == nil || v.bus == nil {
+		return
+	}
+	v.bus.Emit(dashboardActivityEvent{entry: entry})
+}
+
+func (v *DashboardView) applyActivity(entry ActivityEntry) {
 	if len(v.activities) >= 50 {
 		v.activities = v.activities[1:]
 	}
 	v.activities = append(v.activities, entry)
-	lv := v.logView
-	built := v.logBuilt
-	v.mu.Unlock()
-
-	if lv != nil && built && !v.isEventLoggingActive() {
-		lv.PushInMemoryEntry(activityEntryToLogEntry(entry))
+	if v.logView != nil && v.logBuilt && !v.isEventLoggingActive() {
+		v.logView.PushInMemoryEntry(activityEntryToLogEntry(entry))
 	}
 }
 
@@ -817,78 +849,89 @@ func showQuickAssignDialog(win fyne.Window, session *app.Session, platform, user
 
 // SyncTTSState updates the Dashboard controls to reflect whether TTS is enabled or disabled.
 func (v *DashboardView) SyncTTSState(enabled bool) {
-	v.mu.Lock()
-	v.ttsEnabled = enabled
-	v.mu.Unlock()
+	if v == nil {
+		return
+	}
+	if v.bus != nil {
+		v.bus.Emit(dashboardTTSStateEvent{enabled: enabled})
+		return
+	}
+	v.applyTTSState(enabled)
+}
 
-	fyne.Do(func() {
-		if v.topSection != nil {
-			if enabled {
-				v.topSection.Show()
-			} else {
-				v.topSection.Hide()
-			}
-		}
+func (v *DashboardView) applyTTSState(enabled bool) {
+	v.ttsEnabled = enabled
+	if v.topSection != nil {
 		if enabled {
-			if v.nowPlayingLabel != nil {
-				v.nowPlayingLabel.SetText("Idle (No speech active)")
-			}
-			if v.queueDepthLabel != nil {
-				depth := 0
-				if v.session != nil && v.session.Queue() != nil {
-					depth = v.session.Queue().Depth()
-				}
-				v.queueDepthLabel.SetText(fmt.Sprintf("Queue: %d pending items", depth))
-				v.refreshNextUpSummary(depth)
-			}
-			if v.pauseResumeBtn != nil {
-				v.pauseResumeBtn.Enable()
-			}
-			if v.skipBtn != nil {
-				v.skipBtn.Enable()
-			}
-			if v.clearBtn != nil {
-				v.clearBtn.Enable()
-			}
-			if v.ttsModeSelect != nil {
-				v.ttsModeSelect.Enable()
-			}
-		} else if v.ttsModeSelect != nil {
-			v.ttsModeSelect.Disable()
+			v.topSection.Show()
+		} else {
+			v.topSection.Hide()
 		}
-	})
+	}
+	if enabled {
+		if v.nowPlayingLabel != nil {
+			v.nowPlayingLabel.SetText("Idle (No speech active)")
+		}
+		if v.queueDepthLabel != nil {
+			depth := 0
+			if v.session != nil && v.session.Queue() != nil {
+				depth = v.session.Queue().Depth()
+			}
+			v.queueDepthLabel.SetText(fmt.Sprintf("Queue: %d pending items", depth))
+			v.refreshNextUpSummary(depth)
+		}
+		if v.pauseResumeBtn != nil {
+			v.pauseResumeBtn.Enable()
+		}
+		if v.skipBtn != nil {
+			v.skipBtn.Enable()
+		}
+		if v.clearBtn != nil {
+			v.clearBtn.Enable()
+		}
+		if v.ttsModeSelect != nil {
+			v.ttsModeSelect.Enable()
+		}
+	} else if v.ttsModeSelect != nil {
+		v.ttsModeSelect.Disable()
+	}
 }
 
 // SyncTTSModeState updates the Dashboard's TTS Output Mode selector and live AFK/At-Computer indicator.
 func (v *DashboardView) SyncTTSModeState(mode string, speakingActive bool, userIdle bool) {
-	fyne.Do(func() {
-		timeoutSec := config.DefaultIdleTimeoutSeconds
-		if v.session != nil {
-			if t := v.session.Config().TTS.IdleTimeoutSeconds; t > 0 {
-				timeoutSec = t
-			}
+	if v == nil {
+		return
+	}
+	if v.bus != nil {
+		v.bus.Emit(TTSModeEvent{Mode: mode, SpeakingActive: speakingActive, UserIdle: userIdle})
+		return
+	}
+	v.applyTTSModeState(mode, speakingActive, userIdle)
+}
+
+func (v *DashboardView) applyTTSModeState(mode string, speakingActive bool, userIdle bool) {
+	timeoutSec := config.DefaultIdleTimeoutSeconds
+	if v.session != nil {
+		if t := v.session.Config().TTS.IdleTimeoutSeconds; t > 0 {
+			timeoutSec = t
 		}
-		if v.ttsModeSelect != nil {
-			targetLabel := FormatTTSOutputModeLabel(mode)
-			if v.ttsModeSelect.Selected != targetLabel {
-				v.mu.Lock()
-				v.syncingModeUI = true
-				v.mu.Unlock()
-				v.ttsModeSelect.SetSelected(targetLabel)
-				v.mu.Lock()
-				v.syncingModeUI = false
-				v.mu.Unlock()
-			}
+	}
+	if v.ttsModeSelect != nil {
+		targetLabel := FormatTTSOutputModeLabel(mode)
+		if v.ttsModeSelect.Selected != targetLabel {
+			v.syncingModeUI = true
+			v.ttsModeSelect.SetSelected(targetLabel)
+			v.syncingModeUI = false
 		}
-		if v.ttsModeStatusLabel != nil {
-			setStatusIndicator(
-				v.ttsModeStatusDot,
-				v.ttsModeStatusLabel,
-				TTSModeStatusDotResource(mode, speakingActive, userIdle),
-				FormatTTSModeStatusSummary(mode, speakingActive, userIdle, timeoutSec),
-			)
-		}
-	})
+	}
+	if v.ttsModeStatusLabel != nil {
+		setStatusIndicator(
+			v.ttsModeStatusDot,
+			v.ttsModeStatusLabel,
+			TTSModeStatusDotResource(mode, speakingActive, userIdle),
+			FormatTTSModeStatusSummary(mode, speakingActive, userIdle, timeoutSec),
+		)
+	}
 }
 
 // SyncQueueState updates the Dashboard's speaking label and pause/resume button to reflect queue/panic state.
@@ -979,10 +1022,6 @@ func (v *DashboardView) setSpeakingHeroVisible(visible bool) {
 		} else {
 			v.nowVoicePill.Hide()
 		}
-		v.nowVoicePill.Refresh()
-	}
-	if v.nowHeroTop != nil {
-		v.nowHeroTop.Refresh()
 	}
 	if v.nowHeroBox != nil {
 		if visible {
@@ -990,13 +1029,9 @@ func (v *DashboardView) setSpeakingHeroVisible(visible bool) {
 		} else {
 			v.nowHeroBox.Hide()
 		}
-		v.nowHeroBox.Refresh()
 	}
 	if v.speakingCard != nil {
 		v.speakingCard.Refresh()
-	}
-	if v.topSection != nil {
-		v.topSection.Refresh()
 	}
 }
 
@@ -1028,9 +1063,8 @@ func (v *DashboardView) updateCurrentlySpeaking(item *queue.Item) {
 		if v.nowQuoteLabel != nil {
 			v.nowQuoteLabel.SetText(fmt.Sprintf("%q", item.Text))
 		}
-		if v.nowVoicePillText != nil {
-			v.nowVoicePillText.Text = fmt.Sprintf("%s • %.2fx", cleanVoiceDisplayName(item.VoiceID), item.Speed)
-			v.nowVoicePillText.Refresh()
+		if v.nowVoicePill != nil {
+			v.nowVoicePill.SetText(fmt.Sprintf("%s • %.2fx", cleanVoiceDisplayName(item.VoiceID), item.Speed))
 		}
 		if v.nowMetaLabel != nil {
 			outDesc := "Direct WASAPI Audio Output"
@@ -1046,7 +1080,7 @@ func (v *DashboardView) updateCurrentlySpeaking(item *queue.Item) {
 	}
 }
 
-func (v *DashboardView) updateFinishedSpeaking(item *queue.Item) {
+func (v *DashboardView) updateFinishedSpeaking(_ *queue.Item) {
 	if !v.ttsEnabled || v.nowPlayingLabel == nil {
 		return
 	}

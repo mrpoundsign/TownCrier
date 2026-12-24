@@ -221,6 +221,7 @@ func TestTwitchEmotePrefixStrippingControls(t *testing.T) {
 		return nil, nil
 	})
 	_ = sv.Build()
+	sv.EnsureTabBuilt(sv.rulesTabItem)
 	t.Cleanup(sv.Close)
 
 	if sv.rulesStripEmotePrefixesCheck == nil {

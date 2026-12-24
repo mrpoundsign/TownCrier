@@ -464,25 +464,30 @@ func TestLogsViewOnScreenAnimatedEmoteGatingAndPopOut(t *testing.T) {
 		t.Fatalf("expected partial viewport gating (0 < visible < 30), got %d", onScreenCount)
 	}
 
-	// Verify bottom-most row (ev-00, oldest) is currently off-screen while top-most (ev-29, newest) is on-screen
-	lv.mu.Lock()
-	newestRow := lv.rowCache["ev-29"]
-	oldestRow := lv.rowCache["ev-00"]
-	lv.mu.Unlock()
+	// Verify bottom-most row (ev-00, oldest) is currently off-screen (not mounted) while top-most (ev-29, newest) is on-screen
+	var newestRow, oldestRow *logRowSlot
+	lv.bus.RunUI(func() {
+		newestRow = lv.visibleRowForID("ev-29")
+		oldestRow = lv.visibleRowForID("ev-00")
+	})
 	if newestRow == nil || newestRow.emoteCell == nil || !newestRow.emoteCell.onScreen {
-		t.Fatal("expected newest top row ev-29 to be marked on-screen")
+		t.Fatal("expected newest top row ev-29 to be mounted and marked on-screen")
 	}
-	if oldestRow == nil || oldestRow.emoteCell == nil || oldestRow.emoteCell.onScreen {
-		t.Fatal("expected oldest bottom row ev-00 to be marked off-screen initially")
+	if oldestRow != nil && oldestRow.emoteCell != nil && oldestRow.emoteCell.onScreen {
+		t.Fatal("expected oldest bottom row ev-00 to be off-screen initially")
 	}
 
 	// 3. Scroll all the way down -> top row leaves screen, bottom row enters screen
 	lv.listScroll.Scrolled(&fyne.ScrollEvent{Scrolled: fyne.Delta{DY: -5000}})
-	if newestRow.emoteCell.onScreen {
+	lv.bus.RunUI(func() {
+		newestRow = lv.visibleRowForID("ev-29")
+		oldestRow = lv.visibleRowForID("ev-00")
+	})
+	if newestRow != nil && newestRow.emoteCell != nil && newestRow.emoteCell.onScreen {
 		t.Fatal("expected newest top row ev-29 to be off-screen after scrolling down")
 	}
-	if !oldestRow.emoteCell.onScreen {
-		t.Fatal("expected oldest bottom row ev-00 to be on-screen after scrolling down")
+	if oldestRow == nil || oldestRow.emoteCell == nil || !oldestRow.emoteCell.onScreen {
+		t.Fatal("expected oldest bottom row ev-00 to be mounted and on-screen after scrolling down")
 	}
 
 	// 4. Advance ticks while visible, then disable animation -> resets to frame 0 and stops advancing
@@ -491,16 +496,16 @@ func TestLogsViewOnScreenAnimatedEmoteGatingAndPopOut(t *testing.T) {
 		t.Fatal("expected animator to tick while widgets are on screen")
 	}
 	cache.SetAnimationEnabled(false)
-	for _, obj := range oldestRow.emoteCell.flowBox.Objects {
-		if ew, ok := obj.(*emoteInlineWidget); ok {
-			ew.mu.RLock()
-			fidx := ew.frameIdx
-			ew.mu.RUnlock()
-			if fidx != 0 {
-				t.Fatalf("expected frameIdx reset to 0 after SetAnimationEnabled(false), got %d", fidx)
+	lv.bus.RunUI(func() {
+		oldestRow = lv.visibleRowForID("ev-00")
+		for _, obj := range oldestRow.emoteCell.flowBox.Objects {
+			if ew, ok := obj.(*emoteInlineWidget); ok {
+				if ew.frameIdx != 0 {
+					t.Fatalf("expected frameIdx reset to 0 after SetAnimationEnabled(false), got %d", ew.frameIdx)
+				}
 			}
 		}
-	}
+	})
 	cache.SetAnimationEnabled(true)
 
 	// 5. Switch main Logs tab inactive -> drops visible count to 0

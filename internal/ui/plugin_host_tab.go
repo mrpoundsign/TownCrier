@@ -3,7 +3,7 @@ package ui
 import (
 	"context"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -26,8 +26,10 @@ type PluginTabHost struct {
 	pluginName string
 	onStatus   func(string)
 
-	mu         sync.Mutex
-	closed     bool
+	bus        *UIBus
+	ownBus     bool
+	tasks      *TaskRunner
+	closed     atomic.Bool
 	unsubUI    func()
 	unsubState func()
 
@@ -47,7 +49,30 @@ func NewPluginTabHost(
 	viewID string,
 	onStatus func(string),
 ) *PluginTabHost {
-	allowed, enforce := mgr.AllowedHostsForPlugin(pluginUUID)
+	return NewPluginTabHostWithBus(mgr, win, cache, pluginUUID, pluginName, viewID, onStatus, nil)
+}
+
+// NewPluginTabHostWithBus creates a mounted declarative view host attached to a shared UIBus.
+func NewPluginTabHostWithBus(
+	mgr *pluginhost.Manager,
+	win fyne.Window,
+	cache *PluginImageCache,
+	pluginUUID string,
+	pluginName string,
+	viewID string,
+	onStatus func(string),
+	bus *UIBus,
+) *PluginTabHost {
+	var allowed []string
+	var enforce bool
+	if mgr != nil {
+		allowed, enforce = mgr.AllowedHostsForPlugin(pluginUUID)
+	}
+	ownBus := false
+	if bus == nil {
+		bus = NewUIBus()
+		ownBus = true
+	}
 	h := &PluginTabHost{
 		mgr:        mgr,
 		window:     win,
@@ -55,6 +80,9 @@ func NewPluginTabHost(
 		pluginName: pluginName,
 		viewID:     viewID,
 		onStatus:   onStatus,
+		bus:        bus,
+		ownBus:     ownBus,
+		tasks:      NewTaskRunner(context.Background(), bus),
 		root:       container.NewStack(),
 	}
 
@@ -69,34 +97,40 @@ func NewPluginTabHost(
 			}
 		},
 	})
+	h.reconciler.SetBus(h.bus)
 
 	loading := container.NewCenter(widget.NewLabel("Loading " + pluginName + "..."))
 	h.root.Objects = []fyne.CanvasObject{loading}
 
-	h.unsubUI = mgr.SubscribeUIUpdate(func(upd pluginhost.PluginUIUpdate) {
-		if upd.PluginUUID != h.pluginUUID {
-			return
-		}
-		if upd.ViewID != "" && upd.ViewID != h.viewID {
-			return
-		}
-		fyne.Do(func() {
-			if h.isClosed() {
+	if mgr != nil {
+		h.unsubUI = mgr.SubscribeUIUpdate(func(upd pluginhost.PluginUIUpdate) {
+			if h.closed.Load() || upd.PluginUUID != h.pluginUUID {
 				return
 			}
-			if upd.Snapshot != nil {
-				h.reconciler.ApplySnapshot(upd.Snapshot)
-				h.ensureReconcilerMounted()
+			if upd.ViewID != "" && upd.ViewID != h.viewID {
+				return
 			}
-			if upd.Patch != nil {
-				h.reconciler.ApplyPatch(upd.Patch)
-			}
+			h.bus.Post(func() {
+				if h.closed.Load() {
+					return
+				}
+				if upd.Snapshot != nil {
+					h.reconciler.ApplySnapshot(upd.Snapshot)
+					h.ensureReconcilerMounted()
+				}
+				if upd.Patch != nil {
+					h.reconciler.ApplyPatch(upd.Patch)
+				}
+			})
 		})
-	})
 
-	h.unsubState = mgr.SubscribeStatusChange(func() {
-		fyne.Do(h.syncPluginState)
-	})
+		h.unsubState = mgr.SubscribeStatusChange(func() {
+			if h.closed.Load() {
+				return
+			}
+			h.bus.Post(h.syncPluginState)
+		})
+	}
 
 	h.syncPluginState()
 	return h
@@ -107,32 +141,33 @@ func (h *PluginTabHost) Root() fyne.CanvasObject {
 	return h.root
 }
 
-// Close unsubscribes host listeners.
+// Close unsubscribes host listeners and cancels in-flight RPCs.
 func (h *PluginTabHost) Close() {
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
+	if h == nil || !h.closed.CompareAndSwap(false, true) {
 		return
 	}
-	h.closed = true
-	unUI := h.unsubUI
-	unSt := h.unsubState
-	h.unsubUI = nil
-	h.unsubState = nil
-	h.mu.Unlock()
-
-	if unUI != nil {
-		unUI()
+	if h.unsubUI != nil {
+		h.unsubUI()
+		h.unsubUI = nil
 	}
-	if unSt != nil {
-		unSt()
+	if h.unsubState != nil {
+		h.unsubState()
+		h.unsubState = nil
+	}
+	if h.tasks != nil {
+		h.tasks.Close()
+	}
+	if h.reconciler != nil {
+		h.reconciler.Close()
+	}
+	if h.ownBus && h.bus != nil {
+		h.bus.Close()
+		h.ownBus = false
 	}
 }
 
 func (h *PluginTabHost) isClosed() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.closed
+	return h == nil || h.closed.Load()
 }
 
 func (h *PluginTabHost) ensureReconcilerMounted() {
@@ -172,9 +207,13 @@ func (h *PluginTabHost) syncPluginState() {
 		return
 	}
 
-	needRender := h.lastState != pluginhost.StatusRunning || h.lastInstanceID != found.InstanceID || h.reconciler.Revision() == 0
+	instanceChanged := h.lastInstanceID != found.InstanceID
+	needRender := h.lastState != pluginhost.StatusRunning || instanceChanged || h.reconciler.Revision() == 0
 	h.lastState = pluginhost.StatusRunning
 	h.lastInstanceID = found.InstanceID
+	if instanceChanged && h.reconciler != nil {
+		h.reconciler.ResetRevision()
+	}
 	if needRender {
 		h.requestRender()
 	}
@@ -184,11 +223,11 @@ func (h *PluginTabHost) requestRender() {
 	if h.isClosed() || h.mgr == nil {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	h.tasks.RunLatest("render_view", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 6*time.Second)
 		defer cancel()
 		snap, err := h.mgr.RenderView(ctx, h.pluginUUID, h.viewID)
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
 			if h.isClosed() {
 				return
 			}
@@ -198,19 +237,19 @@ func (h *PluginTabHost) requestRender() {
 			}
 			h.reconciler.ApplySnapshot(snap)
 			h.ensureReconcilerMounted()
-		})
-	}()
+		}}
+	})
 }
 
 func (h *PluginTabHost) dispatchUIEvent(ev *pluginv1.UIEvent) {
 	if h.isClosed() || h.mgr == nil || ev == nil {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	h.tasks.Run(func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 6*time.Second)
 		defer cancel()
 		snap, patch, err := h.mgr.SendUIEvent(ctx, h.pluginUUID, ev)
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
 			if h.isClosed() {
 				return
 			}
@@ -227,8 +266,8 @@ func (h *PluginTabHost) dispatchUIEvent(ev *pluginv1.UIEvent) {
 			if patch != nil {
 				h.reconciler.ApplyPatch(patch)
 			}
-		})
-	}()
+		}}
+	})
 }
 
 func (h *PluginTabHost) showStatusPanel(state pluginhost.RunState, msg string) {
@@ -244,9 +283,22 @@ func (h *PluginTabHost) showStatusPanel(state pluginhost.RunState, msg string) {
 	lbl.Wrapping = fyne.TextWrapWord
 
 	restartBtn := widget.NewButtonWithIcon("Restart Plugin", theme.ViewRefreshIcon(), func() {
-		go func() {
-			_ = h.mgr.RestartPlugin(h.pluginUUID)
-		}()
+		if h.mgr == nil {
+			return
+		}
+		mgr := h.mgr
+		uuid := h.pluginUUID
+		h.tasks.RunLatest("restart_plugin", func(context.Context) UIEvent {
+			err := mgr.RestartPlugin(uuid)
+			if err == nil {
+				return nil
+			}
+			return uiPostEvent{fn: func() {
+				if !h.isClosed() && h.onStatus != nil {
+					h.onStatus("Plugin restart failed: " + err.Error())
+				}
+			}}
+		})
 	})
 	restartBtn.Importance = widget.HighImportance
 

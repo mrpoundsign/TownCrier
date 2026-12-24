@@ -25,12 +25,24 @@ import (
 	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
+type pluginsTabRefreshEvent struct {
+	target *PluginsTabView
+}
+
+func (pluginsTabRefreshEvent) uiEvent()          {}
+func (pluginsTabRefreshEvent) CoalesceKey() string { return "plugins_tab.refresh" }
+
 // PluginsTabView renders the Settings -> Plugins management view.
 type PluginsTabView struct {
 	window    fyne.Window
 	session   *app.Session
 	onStatus  func(string)
 	onOpenTab func(string)
+
+	bus      *UIBus
+	ownBus   bool
+	unsubBus func()
+	closed   atomic.Bool
 
 	enabledCheck  *widget.Check
 	reloadBtn     *widget.Button
@@ -41,17 +53,17 @@ type PluginsTabView struct {
 	runtimeBody   fyne.CanvasObject
 	runtimeToggle *widget.Button
 	runtimeOpen   bool
+	runtimeInit   bool
 	extraBox      *fyne.Container
 	cardsBox      *fyne.Container
-	unsub           func()
-	initializing    bool
-	busyOps         atomic.Int32
-	globalBusyOps   atomic.Int32
-	busyPlugins     map[string]int // UI-thread-only refcount of queued/running ops per plugin UUID
-	opMu            sync.Mutex
-	opQueue         []pluginOpTask
-	opRunning       bool
-	closed          atomic.Bool
+	unsub         func()
+	initializing  bool
+	busyOps       atomic.Int32
+	globalBusyOps atomic.Int32
+	busyPlugins   map[string]int // guarded by opMu so dropped UIBus completions can release safely
+	opMu          sync.Mutex
+	opQueue       []pluginOpTask
+	opRunning     bool
 	curatedIcons    *curatedIconCache
 	onCuratedLoaded func()
 }
@@ -61,6 +73,7 @@ type pluginOpTask struct {
 	busyMsg    string
 	doneMsg    string
 	errPrefix  string
+	bus        *UIBus
 	fn         func() error
 }
 
@@ -76,6 +89,26 @@ func NewPluginsTabView(win fyne.Window, sess *app.Session, onStatus func(string)
 // SetOnOpenTab registers a callback invoked when the user clicks "Open <View>" on a running plugin card.
 func (v *PluginsTabView) SetOnOpenTab(fn func(string)) {
 	v.onOpenTab = fn
+}
+
+// SetBus attaches a shared UIBus to PluginsTabView.
+func (v *PluginsTabView) SetBus(bus *UIBus) {
+	if v == nil || bus == nil || v.bus == bus {
+		return
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+	}
+	v.bus = bus
+}
+
+func (v *PluginsTabView) ensureBus() *UIBus {
+	if v.bus == nil {
+		v.bus = NewUIBus()
+		v.ownBus = true
+	}
+	return v.bus
 }
 
 // Build constructs the Fyne canvas hierarchy for Settings -> Plugins.
@@ -166,9 +199,30 @@ func (v *PluginsTabView) Build() fyne.CanvasObject {
 		NewSectionCard("Plugin System", "Host sandboxed WebAssembly (.wasm) and trusted Native Subprocess plugins via Protobuf v1.0.0.", container.NewVBox(toolbar, v.extraBox)),
 	)
 
+	bus := v.ensureBus()
+	if v.unsubBus != nil {
+		v.unsubBus()
+		v.unsubBus = nil
+	}
+	v.unsubBus = Subscribe(bus, func(ev pluginsTabRefreshEvent) {
+		if ev.target != v || v.closed.Load() {
+			return
+		}
+		if v.busyOps.Load() <= 0 && v.reloadBtn != nil {
+			v.reloadBtn.Enable()
+		}
+		v.Refresh()
+	})
 	if v.session != nil && v.session.PluginManager() != nil {
+		if v.unsub != nil {
+			v.unsub()
+			v.unsub = nil
+		}
 		v.unsub = v.session.PluginManager().SubscribeStatusChange(func() {
-			fyne.Do(v.Refresh)
+			if v.closed.Load() {
+				return
+			}
+			bus.Emit(pluginsTabRefreshEvent{target: v})
 		})
 	}
 
@@ -226,13 +280,54 @@ func (v *PluginsTabView) setRuntimeOpen(open bool) {
 	}
 }
 
-// Close unsubscribes any plugin status listener.
+// Close unsubscribes any plugin status listener and cancels in-flight tasks.
 func (v *PluginsTabView) Close() {
+	if v == nil {
+		return
+	}
 	v.closed.Store(true)
 	if v.unsub != nil {
 		v.unsub()
 		v.unsub = nil
 	}
+	if v.unsubBus != nil {
+		v.unsubBus()
+		v.unsubBus = nil
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+	}
+}
+
+func (v *PluginsTabView) isPluginBusy(pluginUUID string) bool {
+	if v.globalBusyOps.Load() > 0 {
+		return true
+	}
+	if pluginUUID == "" {
+		return false
+	}
+	v.opMu.Lock()
+	busy := v.busyPlugins[pluginUUID] > 0
+	v.opMu.Unlock()
+	return busy
+}
+
+func (v *PluginsTabView) releasePluginOp(pluginUUID string) int32 {
+	remaining := v.busyOps.Add(-1)
+	if pluginUUID == "" {
+		v.globalBusyOps.Add(-1)
+		return remaining
+	}
+	v.opMu.Lock()
+	if v.busyPlugins != nil {
+		v.busyPlugins[pluginUUID]--
+		if v.busyPlugins[pluginUUID] <= 0 {
+			delete(v.busyPlugins, pluginUUID)
+		}
+	}
+	v.opMu.Unlock()
+	return remaining
 }
 
 func (v *PluginsTabView) runPluginOp(pluginUUID, busyMsg, doneMsg, errPrefix string, fn func() error) {
@@ -243,10 +338,12 @@ func (v *PluginsTabView) runPluginOp(pluginUUID, busyMsg, doneMsg, errPrefix str
 	if pluginUUID == "" {
 		v.globalBusyOps.Add(1)
 	} else {
+		v.opMu.Lock()
 		if v.busyPlugins == nil {
 			v.busyPlugins = make(map[string]int)
 		}
 		v.busyPlugins[pluginUUID]++
+		v.opMu.Unlock()
 	}
 	if v.reloadBtn != nil {
 		v.reloadBtn.Disable()
@@ -261,6 +358,7 @@ func (v *PluginsTabView) runPluginOp(pluginUUID, busyMsg, doneMsg, errPrefix str
 		busyMsg:    busyMsg,
 		doneMsg:    doneMsg,
 		errPrefix:  errPrefix,
+		bus:        v.ensureBus(),
 		fn:         fn,
 	}
 	v.opMu.Lock()
@@ -302,16 +400,17 @@ func (v *PluginsTabView) drainPluginOps() {
 			}
 		}()
 
-		fyne.Do(func() {
-			remaining := v.busyOps.Add(-1)
-			if task.pluginUUID == "" {
-				v.globalBusyOps.Add(-1)
-			} else if v.busyPlugins != nil {
-				v.busyPlugins[task.pluginUUID]--
-				if v.busyPlugins[task.pluginUUID] <= 0 {
-					delete(v.busyPlugins, task.pluginUUID)
-				}
-			}
+		var releaseOnce sync.Once
+		release := func() int32 {
+			var rem int32
+			releaseOnce.Do(func() {
+				rem = v.releasePluginOp(task.pluginUUID)
+			})
+			return rem
+		}
+
+		task.bus.PostOrDrop(func() {
+			remaining := release()
 			if v.closed.Load() {
 				return
 			}
@@ -326,6 +425,13 @@ func (v *PluginsTabView) drainPluginOps() {
 				v.reportStatus(task.doneMsg)
 			case task.busyMsg != "":
 				v.reportStatus("")
+			}
+		}, func() {
+			release()
+			if !v.closed.Load() {
+				// Coalescing refresh is never dropped by maxPending, so even if the
+				// discrete post was evicted on a live bus, the UI still re-enables actions.
+				task.bus.Emit(pluginsTabRefreshEvent{target: v})
 			}
 		})
 	}
@@ -397,7 +503,10 @@ func (v *PluginsTabView) Refresh() {
 		v.summaryBadge.Objects = summaryPills
 		v.summaryBadge.Refresh()
 	}
-	v.setRuntimeOpen(len(plugins) == 0)
+	if !v.runtimeInit {
+		v.runtimeInit = true
+		v.setRuntimeOpen(len(plugins) == 0)
+	}
 
 	if len(plugins) == 0 {
 		dirMsg := "Place .wasm modules in plugins/wasm/ or native plugin.json bundles in plugins/native/."
@@ -581,7 +690,7 @@ func (v *PluginsTabView) buildPluginCard(mgr *pluginhost.Manager, p pluginhost.P
 	}
 
 	var actions []fyne.CanvasObject
-	cardBusy := v.globalBusyOps.Load() > 0 || (p.UUID != "" && v.busyPlugins[p.UUID] > 0)
+	cardBusy := v.isPluginBusy(p.UUID)
 	if p.State == pluginhost.StatusAwaitingTrust {
 		trustBtn := widget.NewButtonWithIcon("Review & Approve…", theme.ConfirmIcon(), func() {
 			publisher := p.Author
@@ -749,10 +858,13 @@ func (v *PluginsTabView) openPluginSettingsDialog(mgr *pluginhost.Manager, p plu
 	if v.window == nil {
 		return
 	}
-	form := newPluginSettingsForm(v.window, mgr, p.UUID, p.GlobalSchema, v.reportStatus)
+	form := newPluginSettingsFormWithBus(v.window, mgr, p.UUID, p.GlobalSchema, v.reportStatus, v.ensureBus())
 	content := form.Build()
 	content.Resize(fyne.NewSize(560, 480))
 	dlg := dialog.NewCustom("Configure — "+p.Name, "Close", content, v.window)
+	dlg.SetOnClosed(func() {
+		form.Close()
+	})
 	dlg.Resize(fyne.NewSize(600, 540))
 	dlg.Show()
 }

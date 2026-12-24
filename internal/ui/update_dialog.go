@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,44 +118,63 @@ func ShowTownCrierUpdateDialog(parent fyne.Window, session *app.Session, rel *up
 	})
 }
 
+var manualUpdateCheckInFlight atomic.Bool
+
 // TriggerManualUpdateCheck queries GitHub Releases asynchronously and either notifies the user
 // that TownCrier is up to date or opens the Update Available dialog.
 func TriggerManualUpdateCheck(parent fyne.Window, session *app.Session, onStatus func(msg string)) {
 	if testing.Testing() {
 		return
 	}
+	if !manualUpdateCheckInFlight.CompareAndSwap(false, true) {
+		if onStatus != nil {
+			onStatus("Update check already in progress...")
+		}
+		return
+	}
 	if onStatus != nil {
 		onStatus("Checking GitHub Releases for updates...")
 	}
 
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	bus := NewUIBus()
+	tasks := NewTaskRunner(context.Background(), bus)
+	finish := func() {
+		manualUpdateCheckInFlight.Store(false)
+		tasks.Close()
+		bus.Close()
+	}
+	tasks.Run(func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 12*time.Second)
 		defer cancel()
 
 		checker := NewTownCrierUpdater()
 		rel, isNewer, err := checker.CheckLatest(ctx, AppVersion)
-		fyne.Do(func() {
-			if err != nil {
-				msg := "Warning: Update check failed: " + err.Error()
-				if onStatus != nil {
-					onStatus(msg)
+		return uiPostEvent{
+			fn: func() {
+				defer finish()
+				if err != nil {
+					msg := "Warning: Update check failed: " + err.Error()
+					if onStatus != nil {
+						onStatus(msg)
+					}
+					return
 				}
-				return
-			}
-			if !isNewer || rel == nil {
-				msg := "TownCrier " + AppVersion + " is up to date."
-				if onStatus != nil {
-					onStatus(msg)
-				} else if parent != nil {
-					dialog.ShowInformation("Up to Date", msg, parent)
+				if !isNewer || rel == nil {
+					msg := "TownCrier " + AppVersion + " is up to date."
+					if onStatus != nil {
+						onStatus(msg)
+					} else if parent != nil {
+						dialog.ShowInformation("Up to Date", msg, parent)
+					}
+					return
 				}
-				return
-			}
 
-			if onStatus != nil {
-				onStatus("↑ Update available: TownCrier v" + rel.Version)
-			}
-			ShowTownCrierUpdateDialog(parent, session, rel)
-		})
-	}()
+				if onStatus != nil {
+					onStatus("↑ Update available: TownCrier v" + rel.Version)
+				}
+				ShowTownCrierUpdateDialog(parent, session, rel)
+			},
+			onDrop: finish,
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"image/color"
 	"math"
@@ -732,6 +733,109 @@ func ShowVoiceSpeedDialogForModels(
 	}, onStatus)
 }
 
+type voicePickerFlatItem struct {
+	isHeader  bool
+	showSep   bool
+	familyID  string
+	shortName string
+
+	id          string
+	label       string
+	gender      chat.VoiceGender
+	genderLabel string
+	searchIdx   voiceSearchIndex
+}
+
+type voicePickerRowWidget struct {
+	widget.BaseWidget
+	session    *app.Session
+	root       *fyne.Container
+	headerWrap *fyne.Container
+	sep        *widget.Separator
+	hdrSlot    *fyne.Container
+	itemWrap   *fyne.Container
+	btn        *widget.Button
+	pillBg     *canvas.Rectangle
+	pillTxt    *canvas.Text
+	onTap      func()
+}
+
+func newVoicePickerRowWidget(session *app.Session) *voicePickerRowWidget {
+	r := &voicePickerRowWidget{session: session}
+	r.sep = widget.NewSeparator()
+	r.hdrSlot = container.NewHBox()
+	r.headerWrap = container.NewVBox(r.sep, newPaddingBox(0, 4, 0, 2, r.hdrSlot))
+
+	r.btn = widget.NewButtonWithIcon("", theme.RadioButtonIcon(), func() {
+		if r.onTap != nil {
+			r.onTap()
+		}
+	})
+	r.btn.Alignment = widget.ButtonAlignLeading
+
+	fill, border, fg := voiceGenderPillColors(chat.GenderNeutral)
+	r.pillBg = canvas.NewRectangle(fill)
+	r.pillBg.CornerRadius = 10
+	r.pillBg.StrokeColor = border
+	r.pillBg.StrokeWidth = 1
+	r.pillBg.SetMinSize(fyne.NewSize(88, 24))
+	r.pillTxt = canvas.NewText(voiceGenderLabelNeutral, fg)
+	r.pillTxt.TextStyle = fyne.TextStyle{Bold: true}
+	r.pillTxt.TextSize = 12.5
+	r.pillTxt.Alignment = fyne.TextAlignCenter
+	pill := container.NewCenter(container.NewStack(r.pillBg, newPaddingBox(10, 4, 10, 4, container.NewCenter(r.pillTxt))))
+	r.itemWrap = container.NewVBox(newPaddingBox(0, 2, 10, 2, container.NewBorder(nil, nil, nil, container.NewCenter(pill), r.btn)))
+
+	r.root = container.NewStack(r.headerWrap, r.itemWrap)
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+func (r *voicePickerRowWidget) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(r.root)
+}
+
+func (r *voicePickerRowWidget) Bind(it voicePickerFlatItem, selected bool, onTap func()) {
+	if it.isHeader {
+		r.onTap = nil
+		r.itemWrap.Hide()
+		if it.showSep {
+			r.sep.Show()
+		} else {
+			r.sep.Hide()
+		}
+		r.hdrSlot.Objects = []fyne.CanvasObject{
+			NewModelColorBadge(it.familyID, it.shortName, true),
+			familyOriginBadge(r.session, it.familyID),
+		}
+		r.hdrSlot.Refresh()
+		r.headerWrap.Show()
+		r.root.Refresh()
+		return
+	}
+	r.headerWrap.Hide()
+	r.onTap = onTap
+	r.btn.Text = it.label
+	if selected {
+		r.btn.Icon = theme.RadioButtonCheckedIcon()
+		r.btn.Importance = widget.HighImportance
+	} else {
+		r.btn.Icon = theme.RadioButtonIcon()
+		r.btn.Importance = widget.LowImportance
+	}
+	r.btn.Refresh()
+
+	fill, border, fg := voiceGenderPillColors(it.gender)
+	r.pillBg.FillColor = fill
+	r.pillBg.StrokeColor = border
+	r.pillBg.Refresh()
+	r.pillTxt.Text = it.genderLabel
+	r.pillTxt.Color = fg
+	r.pillTxt.Refresh()
+	r.itemWrap.Show()
+	r.root.Refresh()
+}
+
 func showVoiceSpeedDialogInternal(
 	w fyne.Window,
 	session *app.Session,
@@ -798,83 +902,79 @@ func showVoiceSpeedDialogInternal(
 	selectedGenderSlot := container.NewStack()
 	headerRow := container.NewBorder(nil, nil, nil, selectedGenderSlot, selectedHeader)
 
-	type voiceBtnEntry struct {
-		id          string
-		genderLabel string
-		searchIdx   voiceSearchIndex
-		btn         *widget.Button
-		row         fyne.CanvasObject
+	type voiceIndexedGroup struct {
+		familyID  string
+		shortName string
+		items     []voicePickerFlatItem
 	}
-	type voiceBtnGroup struct {
-		sep   fyne.CanvasObject
-		hdr   fyne.CanvasObject
-		items []voiceBtnEntry
+	indexedGroups := make([]voiceIndexedGroup, 0, len(groups))
+	for _, grp := range groups {
+		ig := voiceIndexedGroup{
+			familyID:  grp.FamilyID,
+			shortName: grp.ShortName,
+			items:     make([]voicePickerFlatItem, 0, len(grp.Voices)),
+		}
+		for _, vo := range grp.Voices {
+			gender := chat.ClassifyVoiceGender(vo.ID)
+			genderLbl := voiceGenderLabel(gender)
+			ig.items = append(ig.items, voicePickerFlatItem{
+				id:          vo.ID,
+				label:       vo.Label,
+				gender:      gender,
+				genderLabel: genderLbl,
+				searchIdx:   buildVoiceSearchIndex(vo.ID, vo.Label, grp.ShortName, gender),
+			})
+		}
+		indexedGroups = append(indexedGroups, ig)
 	}
-	var allVoiceBtns []voiceBtnEntry
-	var voiceGroups []*voiceBtnGroup
 
-	refreshSelectionUI := func() {
+	var visibleRows []voicePickerFlatItem
+	var voiceList *VirtualList
+
+	refreshSelectionHeader := func() {
 		selectedHeader.SetText("Selected Voice: " + tts.VoiceDisplayName(selectedVoice))
 		selectedGenderSlot.Objects = []fyne.CanvasObject{
 			newVoiceGenderPill(chat.ClassifyVoiceGender(selectedVoice)),
 		}
 		selectedGenderSlot.Refresh()
-		for _, entry := range allVoiceBtns {
-			if entry.id == selectedVoice {
-				entry.btn.SetIcon(theme.RadioButtonCheckedIcon())
-				entry.btn.Importance = widget.HighImportance
-			} else {
-				entry.btn.SetIcon(theme.RadioButtonIcon())
-				entry.btn.Importance = widget.LowImportance
-			}
-			entry.btn.Refresh()
-		}
 	}
 
-	voiceListBox := container.NewVBox()
-	for _, grp := range groups {
-		var sep fyne.CanvasObject
-		if len(voiceGroups) > 0 {
-			sep = widget.NewSeparator()
-			voiceListBox.Add(sep)
-		}
-		hdr := newPaddingBox(0, 4, 0, 2, container.NewHBox(NewModelColorBadge(grp.FamilyID, grp.ShortName, true), familyOriginBadge(session, grp.FamilyID)))
-		voiceListBox.Add(hdr)
-		grpRec := &voiceBtnGroup{sep: sep, hdr: hdr}
-
-		for _, vo := range grp.Voices {
-			opt := vo
-			gender := chat.ClassifyVoiceGender(opt.ID)
-			genderLbl := voiceGenderLabel(gender)
-
-			btn := widget.NewButtonWithIcon(opt.Label, theme.RadioButtonIcon(), nil)
-			btn.Alignment = widget.ButtonAlignLeading
-			btn.OnTapped = func() {
-				selectedVoice = opt.ID
-				refreshSelectionUI()
+	voiceList = NewVirtualList(
+		func() int { return len(visibleRows) },
+		func() fyne.CanvasObject { return newVoicePickerRowWidget(session) },
+		func(id int, obj fyne.CanvasObject) {
+			if id < 0 || id >= len(visibleRows) {
+				return
 			}
-			pill := newVoiceGenderPill(gender)
-			row := newPaddingBox(0, 2, 10, 2, container.NewBorder(nil, nil, nil, container.NewCenter(pill), btn))
-
-			entry := voiceBtnEntry{
-				id:          opt.ID,
-				genderLabel: genderLbl,
-				searchIdx:   buildVoiceSearchIndex(opt.ID, opt.Label, grp.ShortName, gender),
-				btn:         btn,
-				row:         row,
+			row, ok := obj.(*voicePickerRowWidget)
+			if !ok {
+				return
 			}
-			allVoiceBtns = append(allVoiceBtns, entry)
-			grpRec.items = append(grpRec.items, entry)
-			voiceListBox.Add(row)
+			it := visibleRows[id]
+			row.Bind(it, !it.isHeader && it.id == selectedVoice, func() {
+				selectedVoice = it.id
+				refreshSelectionHeader()
+				voiceList.RefreshData()
+			})
+		},
+	)
+	voiceList.FallbackViewportH = 340
+	voiceList.Overscan = 4
+	voiceList.BottomPad = 8
+	voiceList.RowGap = 1
+	voiceList.ItemMetrics = func(id int, _ float32) (float32, bool) {
+		if id >= 0 && id < len(visibleRows) && visibleRows[id].isHeader {
+			if visibleRows[id].showSep {
+				return 42, true
+			}
+			return 32, true
 		}
-		voiceGroups = append(voiceGroups, grpRec)
+		return 38, true
 	}
+
 	emptyFilterLbl := widget.NewLabelWithStyle("No voices match the current filter.", fyne.TextAlignCenter, fyne.TextStyle{})
 	emptyFilterRow := newPaddingBox(0, 12, 0, 12, container.NewThemeOverride(emptyFilterLbl, sharedMutedTextTheme))
 	emptyFilterRow.Hide()
-	voiceListBox.Add(emptyFilterRow)
-
-	refreshSelectionUI()
 
 	searchEntry := widget.NewEntry()
 	searchEntry.SetPlaceHolder("Filter voices by name, language, or code (e.g. uk, us, ja, bella)...")
@@ -884,50 +984,50 @@ func showVoiceSpeedDialogInternal(
 	applyFilters := func() {
 		q := searchEntry.Text
 		gFilter := genderSel.Selected
-		visibleCount := 0
-		prevGroupVisible := false
-		for _, grp := range voiceGroups {
-			anyVisible := false
+		rows := visibleRows[:0]
+		groupVisibleCount := 0
+		for _, grp := range indexedGroups {
+			var matched []voicePickerFlatItem
 			for _, it := range grp.items {
 				if matchesVoiceFilter(it.searchIdx, it.genderLabel, q, gFilter) {
-					it.row.Show()
-					anyVisible = true
-					visibleCount++
-				} else {
-					it.row.Hide()
+					matched = append(matched, it)
 				}
 			}
-			if anyVisible {
-				grp.hdr.Show()
-				if grp.sep != nil {
-					if prevGroupVisible {
-						grp.sep.Show()
-					} else {
-						grp.sep.Hide()
-					}
-				}
-				prevGroupVisible = true
-			} else {
-				grp.hdr.Hide()
-				if grp.sep != nil {
-					grp.sep.Hide()
-				}
+			if len(matched) == 0 {
+				continue
 			}
+			rows = append(rows, voicePickerFlatItem{
+				isHeader:  true,
+				showSep:   groupVisibleCount > 0,
+				familyID:  grp.familyID,
+				shortName: grp.shortName,
+			})
+			rows = append(rows, matched...)
+			groupVisibleCount++
 		}
-		if visibleCount == 0 {
+		visibleRows = rows
+		if len(visibleRows) == 0 {
+			voiceList.RecycleAll()
+			voiceList.Hide()
 			emptyFilterRow.Show()
 		} else {
 			emptyFilterRow.Hide()
+			voiceList.Show()
+			voiceList.ScrollToTop()
+			voiceList.RefreshData()
 		}
-		voiceListBox.Refresh()
 	}
+	refreshSelectionHeader()
+	applyFilters()
+
 	searchEntry.OnChanged = func(_ string) { applyFilters() }
 	genderSel.OnChanged = func(_ string) { applyFilters() }
 
 	filterBar := container.NewBorder(nil, nil, nil, genderSel, searchEntry)
 
-	voiceScroll := newPanelVScroll(newPaddingBox(2, 2, 6, 4, voiceListBox))
-	voiceScroll.SetMinSize(fyne.NewSize(660, 340))
+	minSpacer := canvas.NewRectangle(color.Transparent)
+	minSpacer.SetMinSize(fyne.NewSize(660, 340))
+	voiceScroll := container.NewStack(minSpacer, newPaddingBox(2, 2, 6, 4, container.NewStack(voiceList, emptyFilterRow)))
 
 	formatSpeedText := func(val float32) string {
 		if isMultiplier {
@@ -1094,36 +1194,48 @@ func SynthesizeAndPlayPreviewWithPitchOnOutput(
 	previewBtn *widget.Button,
 	onStatus func(msg string),
 ) {
-	reportStatus := func(msg string) {
-		if onStatus != nil {
-			fyne.Do(func() {
-				onStatus(msg)
-			})
-		}
-	}
-
 	if session == nil {
-		reportStatus("TTS session not initialized.")
+		if onStatus != nil {
+			onStatus("TTS session not initialized.")
+		}
 		return
 	}
 	eng := session.Engine()
 	if eng == nil {
-		reportStatus("TTS engine not loaded.")
+		if onStatus != nil {
+			onStatus("TTS engine not loaded.")
+		}
 		return
+	}
+	bus := NewUIBus()
+	reportStatus := func(msg string) {
+		if onStatus != nil {
+			bus.Post(func() {
+				onStatus(msg)
+			})
+		}
 	}
 
 	cleanOut := strings.TrimSpace(outputID)
 	if previewBtn != nil {
 		previewBtn.Disable()
 	}
-	reportStatus(fmt.Sprintf("Synthesizing preview with '%s'...", voice))
+	if onStatus != nil {
+		onStatus(fmt.Sprintf("Synthesizing preview with '%s'...", voice))
+	}
 
-	go func() {
+	tasks := NewTaskRunner(context.Background(), bus)
+	finish := func() {
+		tasks.Close()
+		bus.Close()
+	}
+	tasks.Run(func(context.Context) UIEvent {
 		var player audio.Player
 		if cleanOut != "" {
 			resolved, pErr := session.ResolveOutputPlayer(cleanOut)
 			if pErr != nil || resolved == nil {
-				fyne.Do(func() {
+				return uiPostEvent{fn: func() {
+					defer finish()
 					if previewBtn != nil {
 						previewBtn.Enable()
 					}
@@ -1134,8 +1246,7 @@ func SynthesizeAndPlayPreviewWithPitchOnOutput(
 							onStatus(fmt.Sprintf("Audio output %q unavailable.", cleanOut))
 						}
 					}
-				})
-				return
+				}}
 			}
 			player = resolved
 		} else {
@@ -1214,7 +1325,8 @@ func SynthesizeAndPlayPreviewWithPitchOnOutput(
 					}
 				}
 			}
-			fyne.Do(func() {
+			return uiPostEvent{fn: func() {
+				defer finish()
 				if previewBtn != nil {
 					previewBtn.Enable()
 				}
@@ -1227,8 +1339,7 @@ func SynthesizeAndPlayPreviewWithPitchOnOutput(
 				if onStatus != nil {
 					onStatus(fmt.Sprintf("Synthesized in %v (first audio %v). Playing preview...", totalDur.Round(time.Millisecond), ttfa.Round(time.Millisecond)))
 				}
-			})
-			return
+			}}
 		}
 
 		samples, sampleRate, err := eng.Synthesize(text, voice, speed)
@@ -1240,8 +1351,13 @@ func SynthesizeAndPlayPreviewWithPitchOnOutput(
 			samples = audio.ShiftPitchSemitones(samples, sr, effectivePitch)
 		}
 		dur := time.Since(t0)
+		if err == nil && player != nil {
+			player.MarkSentenceBoundary()
+			_ = player.Play(samples, sampleRate)
+		}
 
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			defer finish()
 			if previewBtn != nil {
 				previewBtn.Enable()
 			}
@@ -1255,12 +1371,8 @@ func SynthesizeAndPlayPreviewWithPitchOnOutput(
 			if onStatus != nil {
 				onStatus(fmt.Sprintf("Synthesized in %v. Playing preview...", dur.Round(time.Millisecond)))
 			}
-			if player != nil {
-				player.MarkSentenceBoundary()
-				_ = player.Play(samples, sampleRate)
-			}
-		})
-	}()
+		}}
+	})
 }
 
 // FormatPermittedVoicesSummary returns a human-readable summary of how many voices in the active model families are permitted for auto-assignment.

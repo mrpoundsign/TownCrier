@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -28,10 +28,10 @@ type obsSubActionEditor struct {
 	obsClient *obs.Client
 	botVars   []TemplateVar
 	onStatus  func(string)
-	ctx       context.Context
-	cancel    context.CancelFunc
+	bus       *UIBus
+	tasks     *TaskRunner
+	closed    atomic.Bool
 
-	mu                sync.RWMutex
 	scenes            []string
 	sceneItems        []obs.SceneItemInfo
 	inputs            []obs.InputInfo
@@ -43,9 +43,7 @@ type obsSubActionEditor struct {
 	allInputOpts      []string
 	allTransitionOpts []string
 
-	syncing    bool
-	itemsGen   atomic.Uint64
-	filtersGen atomic.Uint64
+	syncing bool
 
 	statusLbl  *widget.Label
 	refreshBtn *widget.Button
@@ -91,7 +89,8 @@ type obsSubActionEditor struct {
 }
 
 func newOBSSubActionEditor(win fyne.Window, client *obs.Client, cur config.BotSubActionDef, botVars []TemplateVar, onStatus func(string)) *obsSubActionEditor {
-	ctx, cancel := context.WithCancel(context.Background())
+	bus := NewUIBus()
+	tasks := NewTaskRunner(context.Background(), bus)
 	if len(botVars) == 0 {
 		botVars = BotTemplateVars()
 	}
@@ -100,8 +99,8 @@ func newOBSSubActionEditor(win fyne.Window, client *obs.Client, cur config.BotSu
 		obsClient: client,
 		botVars:   botVars,
 		onStatus:  onStatus,
-		ctx:       ctx,
-		cancel:    cancel,
+		bus:       bus,
+		tasks:     tasks,
 	}
 	ed.initWidgets(cur)
 	ed.rebuildFields()
@@ -111,11 +110,17 @@ func newOBSSubActionEditor(win fyne.Window, client *obs.Client, cur config.BotSu
 
 // Close cancels any in-flight OBS discovery RPCs for this dialog.
 func (e *obsSubActionEditor) Close() {
-	if e.cancel != nil {
-		e.cancel()
+	e.closed.Store(true)
+	if e.tasks != nil {
+		if testing.Testing() {
+			e.tasks.CloseWithTimeout(2 * time.Second)
+		} else {
+			e.tasks.Close()
+		}
 	}
-	uiRenderMu.Lock()
-	uiRenderMu.Unlock() //nolint:staticcheck // barrier ensuring any in-flight fyne.Do batch completes before Close returns
+	if e.bus != nil {
+		e.bus.Close()
+	}
 }
 
 // CanvasObject returns the root canvas object for embedding inside the sub-action dialog.
@@ -553,32 +558,32 @@ func labelledEntry(lbl string, ent *widget.Entry) fyne.CanvasObject {
 
 func (e *obsSubActionEditor) hydrateInitial(forceRefresh bool) {
 	if e.obsClient == nil || !e.obsClient.IsConnected() {
+		e.tasks.CancelKey("hydrate")
 		e.updateStatusText("OBS Disconnected — enter names manually or connect in Bot → OBS Studio")
 		return
 	}
 	e.updateStatusText("Loading OBS scenes, sources, inputs, and transitions...")
 
-	go func() {
-		ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+	e.tasks.RunLatest("hydrate", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 		defer cancel()
 
 		scenes, sErr := e.obsClient.ListScenes(ctx, forceRefresh)
 		inputs, _ := e.obsClient.ListInputs(ctx, forceRefresh)
 		transitions, _ := e.obsClient.ListTransitions(ctx, forceRefresh)
 		snap := e.obsClient.DiscoverySnapshot()
+		if parentCtx.Err() != nil {
+			return nil
+		}
 
-		e.mu.Lock()
-		e.scenes = scenes
-		e.inputs = inputs
-		e.transitions = transitions
-		e.mu.Unlock()
-
-		fyne.Do(func() {
-			uiRenderMu.Lock()
-			defer uiRenderMu.Unlock()
-			if e.ctx.Err() != nil {
+		return uiPostEvent{fn: func() {
+			if e.closed.Load() {
 				return
 			}
+			e.scenes = scenes
+			e.inputs = inputs
+			e.transitions = transitions
+
 			e.syncing = true
 			sortedScenes := slices.Clone(scenes)
 			sortStringsNaturalFold(sortedScenes)
@@ -607,26 +612,23 @@ func (e *obsSubActionEditor) hydrateInitial(forceRefresh bool) {
 			if e.currentOp() == "set_filter_enabled" {
 				e.triggerFilterRefreshForTarget(e.resolveFilterTarget())
 			}
-		})
-	}()
+		}}
+	})
 }
 
 func (e *obsSubActionEditor) triggerSceneItemsRefresh(scene string, forceRefresh bool) {
 	if e.obsClient == nil || !e.obsClient.IsConnected() {
 		return
 	}
-	gen := e.itemsGen.Add(1)
-	go func() {
-		ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+	reqScene := scene
+	e.tasks.RunLatest("scene_items", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 		defer cancel()
 
-		items, err := e.obsClient.ListSceneItems(ctx, scene, forceRefresh)
-		if err != nil || e.itemsGen.Load() != gen || e.ctx.Err() != nil {
-			return
+		items, err := e.obsClient.ListSceneItems(ctx, reqScene, forceRefresh)
+		if err != nil || parentCtx.Err() != nil {
+			return nil
 		}
-		e.mu.Lock()
-		e.sceneItems = items
-		e.mu.Unlock()
 
 		opts := make([]string, 0, len(items))
 		seen := make(map[string]struct{}, len(items))
@@ -638,15 +640,14 @@ func (e *obsSubActionEditor) triggerSceneItemsRefresh(scene string, forceRefresh
 			opts = append(opts, it.SourceName)
 		}
 		sortStringsNaturalFold(opts)
-		fyne.Do(func() {
-			uiRenderMu.Lock()
-			defer uiRenderMu.Unlock()
-			if e.ctx.Err() != nil || e.itemsGen.Load() != gen {
+		return uiPostEvent{fn: func() {
+			if e.closed.Load() || e.normalizeSceneText() != reqScene {
 				return
 			}
+			e.sceneItems = items
 			e.applySelectEntryOptions(e.sourceEntry, &e.allSourceOpts, opts)
-		})
-	}()
+		}}
+	})
 }
 
 func (e *obsSubActionEditor) resolveFilterTarget() string {
@@ -672,33 +673,29 @@ func (e *obsSubActionEditor) triggerFilterRefreshForTarget(target string) {
 		return
 	}
 
-	gen := e.filtersGen.Add(1)
-	go func() {
-		ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+	reqTarget := target
+	e.tasks.RunLatest("filters", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 		defer cancel()
 
-		filters, err := e.obsClient.ListSourceFilters(ctx, target)
-		if err != nil || e.filtersGen.Load() != gen || e.ctx.Err() != nil {
-			return
+		filters, err := e.obsClient.ListSourceFilters(ctx, reqTarget)
+		if err != nil || parentCtx.Err() != nil {
+			return nil
 		}
-		e.mu.Lock()
-		e.filters = filters
-		e.mu.Unlock()
 
 		opts := make([]string, 0, len(filters))
 		for _, f := range filters {
 			opts = append(opts, f.Name)
 		}
 		sortStringsNaturalFold(opts)
-		fyne.Do(func() {
-			uiRenderMu.Lock()
-			defer uiRenderMu.Unlock()
-			if e.ctx.Err() != nil || e.filtersGen.Load() != gen {
+		return uiPostEvent{fn: func() {
+			if e.closed.Load() || e.resolveFilterTarget() != reqTarget {
 				return
 			}
+			e.filters = filters
 			e.applySelectEntryOptions(e.filterEntry, &e.allFilterOpts, opts)
-		})
-	}()
+		}}
+	})
 }
 
 func (e *obsSubActionEditor) snapshotTransformFromOBS() {
@@ -714,15 +711,16 @@ func (e *obsSubActionEditor) snapshotTransformFromOBS() {
 	}
 	e.snapshotStatLbl.SetText("Reading current transform from OBS...")
 
-	go func() {
-		ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+	e.tasks.RunLatest("snapshot_transform", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 		defer cancel()
 
 		tr, err := e.obsClient.GetSceneItemTransform(ctx, scene, source)
-		fyne.Do(func() {
-			uiRenderMu.Lock()
-			defer uiRenderMu.Unlock()
-			if e.ctx.Err() != nil {
+		if parentCtx.Err() != nil {
+			return nil
+		}
+		return uiPostEvent{fn: func() {
+			if e.closed.Load() {
 				return
 			}
 			if err != nil {
@@ -739,15 +737,12 @@ func (e *obsSubActionEditor) snapshotTransformFromOBS() {
 			e.cropTEntry.SetText(formatTransformNum(tr.CropTop))
 			e.cropBEntry.SetText(formatTransformNum(tr.CropBottom))
 			e.snapshotStatLbl.SetText(fmt.Sprintf("Captured %q transform (%.0f×%.0f px).", source, tr.Width, tr.Height))
-		})
-	}()
+		}}
+	})
 }
 
 func (e *obsSubActionEditor) refreshInputOptionsForCurrentOp() {
-	e.mu.RLock()
-	inputs := slices.Clone(e.inputs)
-	e.mu.RUnlock()
-
+	inputs := e.inputs
 	if len(inputs) == 0 {
 		return
 	}
@@ -783,8 +778,6 @@ func inputMatchesOp(op, kind string) bool {
 }
 
 func (e *obsSubActionEditor) isKnownScene(name string) bool {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
 	for _, s := range e.scenes {
 		if strings.EqualFold(s, name) {
 			return true
@@ -794,8 +787,6 @@ func (e *obsSubActionEditor) isKnownScene(name string) bool {
 }
 
 func (e *obsSubActionEditor) isKnownFilterTarget(name string) bool {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
 	for _, it := range e.sceneItems {
 		if strings.EqualFold(it.SourceName, name) {
 			return true

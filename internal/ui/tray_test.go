@@ -347,6 +347,7 @@ func TestShowAndFocusAppliesInitialMaximizeOnce(t *testing.T) {
 
 func TestSettingsGeneralTrayCheckboxesPersistConfig(t *testing.T) {
 	_, _, sess, mw := newTestDesktopMainWindow(t, nil)
+	mw.EnsureSettingsBuilt()
 
 	if mw.settingsTab == nil || mw.settingsTab.keepInTrayCheck == nil || mw.settingsTab.startMinimizedCheck == nil {
 		t.Fatal("expected tray checkboxes to be initialized in SettingsView")

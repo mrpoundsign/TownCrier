@@ -47,13 +47,10 @@ func userVarCardKey(platform, userID, name string) string {
 }
 
 func (v *BotTabView) isVarExpanded(key string) bool {
-	v.varEditMu.Lock()
-	defer v.varEditMu.Unlock()
 	return v.expandedVars != nil && v.expandedVars[key]
 }
 
 func (v *BotTabView) setVarExpanded(key string, expanded bool) {
-	v.varEditMu.Lock()
 	if v.expandedVars == nil {
 		v.expandedVars = make(map[string]bool)
 	}
@@ -62,11 +59,9 @@ func (v *BotTabView) setVarExpanded(key string, expanded bool) {
 	} else {
 		delete(v.expandedVars, key)
 	}
-	v.varEditMu.Unlock()
 }
 
 func (v *BotTabView) setVarDirty(key string, dirty bool) {
-	v.varEditMu.Lock()
 	if v.dirtyVarKeys == nil {
 		v.dirtyVarKeys = make(map[string]bool)
 	}
@@ -75,19 +70,15 @@ func (v *BotTabView) setVarDirty(key string, dirty bool) {
 	} else {
 		delete(v.dirtyVarKeys, key)
 	}
-	v.varEditMu.Unlock()
 }
 
 const maskedSecretDisplay = "••••••••"
 
 func (v *BotTabView) isVarRevealed(key string) bool {
-	v.varEditMu.Lock()
-	defer v.varEditMu.Unlock()
 	return v.revealedVarKeys != nil && v.revealedVarKeys[key]
 }
 
 func (v *BotTabView) setVarRevealed(key string, revealed bool) {
-	v.varEditMu.Lock()
 	if v.revealedVarKeys == nil {
 		v.revealedVarKeys = make(map[string]bool)
 	}
@@ -96,7 +87,6 @@ func (v *BotTabView) setVarRevealed(key string, revealed bool) {
 	} else {
 		delete(v.revealedVarKeys, key)
 	}
-	v.varEditMu.Unlock()
 }
 
 func formatBotVarDisplayValue(kind, val string, sensitive, revealed bool) string {
@@ -140,13 +130,10 @@ func buildMaskedBotEntry(initialVal, placeholder string, onChange func()) (fyne.
 }
 
 func (v *BotTabView) isVarDirty(key string) bool {
-	v.varEditMu.Lock()
-	defer v.varEditMu.Unlock()
 	return v.dirtyVarKeys != nil && v.dirtyVarKeys[key]
 }
 
 func (v *BotTabView) clearSessionVarEditState() {
-	v.varEditMu.Lock()
 	for k := range v.dirtyVarKeys {
 		if strings.HasPrefix(k, "session:") || strings.HasPrefix(k, "rt:session:") {
 			delete(v.dirtyVarKeys, k)
@@ -157,12 +144,9 @@ func (v *BotTabView) clearSessionVarEditState() {
 			delete(v.expandedVars, k)
 		}
 	}
-	v.varEditMu.Unlock()
 }
 
 func (v *BotTabView) hasDirtyVars() bool {
-	v.varEditMu.Lock()
-	defer v.varEditMu.Unlock()
 	return len(v.dirtyVarKeys) > 0
 }
 
@@ -287,15 +271,16 @@ func buildBotVarValueEditorWithOpts(kind, initialVal string, sensitive bool, onC
 		}
 
 	case "bool", "boolean":
-		sel := widget.NewSelect([]string{"false", "true"}, func(_ string) {
-			if onChange != nil {
-				onChange()
-			}
-		})
+		sel := widget.NewSelect([]string{"false", "true"}, nil)
 		if strings.EqualFold(strings.TrimSpace(initialVal), "true") {
 			sel.SetSelected("true")
 		} else {
 			sel.SetSelected("false")
+		}
+		sel.OnChanged = func(_ string) {
+			if onChange != nil {
+				onChange()
+			}
 		}
 		return sel, func() string {
 			return sel.Selected
@@ -515,13 +500,14 @@ func (v *BotTabView) buildDeclaredVarInlineEditor(
 	groupWidget, groupEntry := newBotGroupSelectEntry(existingGroups, oldGroup, "Optional group")
 	groupEntry.OnChanged = func(_ string) { markDirty() }
 
-	scopeSel := widget.NewSelect(botOptionLabels(botGlobalVarScopeOptions), func(_ string) {
-		markDirty()
-	})
+	scopeSel := widget.NewSelect(botOptionLabels(botGlobalVarScopeOptions), nil)
 	if isSession {
 		scopeSel.SetSelected(botOptionLabel(botGlobalVarScopeOptions, "session"))
 	} else {
 		scopeSel.SetSelected(botOptionLabel(botGlobalVarScopeOptions, "global_persistent"))
+	}
+	scopeSel.OnChanged = func(_ string) {
+		markDirty()
 	}
 
 	draftCur := liveVal

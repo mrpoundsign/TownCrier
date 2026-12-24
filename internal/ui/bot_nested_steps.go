@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -2205,6 +2206,7 @@ func (v *BotTabView) openCSharpScriptEditorDialog(scriptID string, stepTarget *c
 		}
 	})
 
+	var dlgClosed atomic.Bool
 	var compileBtn *widget.Button
 	compileBtn = widget.NewButtonWithIcon("Verify Compile", theme.ConfirmIcon(), func() {
 		if v.session == nil {
@@ -2223,11 +2225,14 @@ func (v *BotTabView) openCSharpScriptEditorDialog(scriptID string, stepTarget *c
 		lines := countCSharpLines(draft.Code)
 		resultLbl.SetText(fmt.Sprintf("Compiling %q…", curName))
 		compileBtn.Disable()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		v.ensureTasks().RunLatest("compile_csharp_editor", func(parentCtx context.Context) UIEvent {
+			ctx, cancel := context.WithTimeout(parentCtx, 25*time.Second)
 			defer cancel()
 			err := v.session.CompileCSharpSource(ctx, draft)
-			fyne.Do(func() {
+			return uiPostEvent{fn: func() {
+				if v.closed.Load() || dlgClosed.Load() {
+					return
+				}
 				compileBtn.Enable()
 				if err != nil {
 					msg := fmt.Sprintf("Compile failed: %v", err)
@@ -2238,8 +2243,8 @@ func (v *BotTabView) openCSharpScriptEditorDialog(scriptID string, stepTarget *c
 				msg := fmt.Sprintf("Compiled %q cleanly (%d line(s)).", curName, lines)
 				resultLbl.SetText(msg)
 				v.reportStatus(msg)
-			})
-		}()
+			}}
+		})
 	})
 	if v.session == nil || v.session.CSharpSidecarPluginUUID() == "" {
 		compileBtn.Disable()
@@ -2301,6 +2306,12 @@ func (v *BotTabView) openCSharpScriptEditorDialog(scriptID string, stepTarget *c
 	}
 	body := container.NewThemeOverride(newPaddingBox(6, 4, 6, 4, container.NewBorder(top, bottom, nil, nil, codeEntry)), sharedCompactActionsTheme)
 	dlg = dialog.NewCustomWithoutButtons(title, body, v.window)
+	dlg.SetOnClosed(func() {
+		dlgClosed.Store(true)
+		if v.tasks != nil {
+			v.tasks.CancelKey("compile_csharp_editor")
+		}
+	})
 	dlg.Resize(fitBotDialogSize(v.window, 760, 580))
 	dlg.Show()
 }

@@ -73,6 +73,7 @@ func TestPresentDiscoveredWorkersSingleBeaconRequiresConfirmation(t *testing.T) 
 	sv := NewSettingsView(w, cfg, nil, nil)
 	sv.SetSession(sess)
 	sv.Build()
+	sv.EnsureTabBuilt(sv.remoteTabItem)
 	t.Cleanup(sv.Close)
 
 	sv.presentDiscoveredWorkers([]remote.DiscoveryBeacon{{
@@ -113,6 +114,7 @@ func TestApplyDiscoveredWorkerSelectionClearsTokenOnHostChange(t *testing.T) {
 	sv.SetModelDir(t.TempDir())
 	sv.SetSession(sess)
 	sv.Build()
+	sv.EnsureTabBuilt(sv.remoteTabItem)
 	t.Cleanup(sv.Close)
 
 	// Re-selecting the same host preserves the existing auth token.
@@ -120,7 +122,7 @@ func TestApplyDiscoveredWorkerSelectionClearsTokenOnHostChange(t *testing.T) {
 		Name: "towncrier-gpu",
 		URL:  "http://192.168.86.125:8770",
 	})
-	sv.remoteReloadWG.Wait()
+	sv.ensureTasks().Wait()
 	if got := sv.remoteTokenEntry.Text; got != "home-server-secret" {
 		t.Fatalf("expected token preserved on same-host re-selection, got %q", got)
 	}
@@ -133,7 +135,7 @@ func TestApplyDiscoveredWorkerSelectionClearsTokenOnHostChange(t *testing.T) {
 		Name: "other-worker",
 		URL:  "http://192.168.86.188:8770",
 	})
-	sv.remoteReloadWG.Wait()
+	sv.ensureTasks().Wait()
 	if sv.remoteTokenEntry.Text != "" {
 		t.Fatalf("expected remoteTokenEntry cleared on host change, got %q", sv.remoteTokenEntry.Text)
 	}
@@ -193,6 +195,7 @@ func TestRemoteTranslateModelManagedByServerLabel(t *testing.T) {
 	sv := NewSettingsView(w, cfg, nil, nil)
 	sv.SetSession(sess)
 	sv.Build()
+	sv.EnsureTabBuilt(sv.remoteTabItem)
 	t.Cleanup(sv.Close)
 
 	if sv.remoteTranslateModelLbl == nil || !strings.Contains(sv.remoteTranslateModelLbl.Text, "disabled") {
@@ -298,6 +301,7 @@ func TestStrictRemoteLockingAcrossTTSSTTAndTranslation(t *testing.T) {
 	sv := NewSettingsView(w, cfg, nil, nil)
 	sv.SetSession(sess)
 	sv.Build()
+	sv.EnsureAllTabsBuilt()
 	t.Cleanup(sv.Close)
 	sv.syncRemoteControlsFromConfig()
 
@@ -508,11 +512,12 @@ func TestApplyRemoteConfigReloadsTTSEngineOnTokenChange(t *testing.T) {
 	sv.SetModelDir(t.TempDir())
 	sv.SetSession(sess)
 	sv.Build()
+	sv.EnsureTabBuilt(sv.remoteTabItem)
 	t.Cleanup(sv.Close)
 
 	sv.remoteTokenEntry.Text = "secret-2"
 	sv.applyRemoteConfig()
-	sv.remoteReloadWG.Wait()
+	sv.ensureTasks().Wait()
 
 	newCli := sess.RemoteClient()
 	if newCli == nil || newCli == oldCli {

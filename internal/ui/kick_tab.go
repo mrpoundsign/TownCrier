@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -22,8 +23,13 @@ const kickChannelInfoLookupURL = "https://b3ck.com/kick/info/"
 
 // KickTabView provides the Fyne UI controls for Kick Pusher WebSocket integration.
 type KickTabView struct {
-	window  fyne.Window
-	session *app.Session
+	window             fyne.Window
+	session            *app.Session
+	managedStatusByBus bool
+	bus                *UIBus
+	ownBus             bool
+	tasks              *TaskRunner
+	closed             atomic.Bool
 
 	channelEntry       *ScrollPassEntry
 	channelRow         *fyne.Container
@@ -36,7 +42,6 @@ type KickTabView struct {
 	oauthDisconnectBtn *widget.Button
 	botScopeLabel      *widget.Label
 	botScopeRow        *fyne.Container
-	oauthCancel        context.CancelFunc
 	infoLink           *widget.Hyperlink
 	enableCheck        *widget.Check
 	allChatCheck       *widget.Check
@@ -76,12 +81,60 @@ func NewKickTabView(w fyne.Window, session *app.Session) *KickTabView {
 	}
 }
 
+// SetBus attaches a shared UIBus to KickTabView.
+func (v *KickTabView) SetBus(bus *UIBus) {
+	if v == nil || bus == nil || v.bus == bus {
+		return
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+	}
+	v.bus = bus
+	if v.tasks != nil {
+		v.tasks.Close()
+		v.tasks = nil
+	}
+}
+
+func (v *KickTabView) ensureBus() *UIBus {
+	if v.bus == nil {
+		v.bus = NewUIBus()
+		v.ownBus = true
+	}
+	return v.bus
+}
+
+func (v *KickTabView) ensureTasks() *TaskRunner {
+	if v.tasks == nil {
+		v.tasks = NewTaskRunner(context.Background(), v.ensureBus())
+	}
+	return v.tasks
+}
+
+// Close cancels in-flight Kick OAuth or lookup tasks and closes any owned bus.
+func (v *KickTabView) Close() {
+	if v == nil {
+		return
+	}
+	v.closed.Store(true)
+	if v.tasks != nil {
+		v.tasks.Close()
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+	}
+}
+
 // Build generates the Fyne CanvasObject for the Kick tab.
 func (v *KickTabView) Build() fyne.CanvasObject {
+	v.ensureBus()
 	v.initializing = true
 	defer func() { v.initializing = false }()
 
 	cfg := v.session.Config()
+	v.ttsEnabled = cfg.TTS.Enabled
 	pCfg, hasKick := cfg.Platforms["kick"]
 	if !hasKick {
 		pCfg = config.DefaultConfig().Platforms["kick"]
@@ -140,8 +193,14 @@ func (v *KickTabView) SyncFromConfig() {
 
 // SyncTTSState updates all Kick TTS-dependent controls to reflect whether TTS is enabled or disabled.
 func (v *KickTabView) SyncTTSState(enabled bool) {
-	v.ttsEnabled = enabled
-	fyne.Do(func() {
+	if v == nil || v.closed.Load() {
+		return
+	}
+	v.ensureBus().Post(func() {
+		if v.closed.Load() {
+			return
+		}
+		v.ttsEnabled = enabled
 		if v.rulesCard != nil {
 			if enabled {
 				v.rulesCard.Show()
@@ -171,10 +230,11 @@ func (v *KickTabView) SyncTTSState(enabled bool) {
 
 // UpdateStatus updates the connection status badge on the Kick tab.
 func (v *KickTabView) UpdateStatus(status string, detail string) {
-	fyne.Do(func() {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		if v.statusBadge == nil {
+	if v == nil || v.closed.Load() {
+		return
+	}
+	v.ensureBus().Post(func() {
+		if v.closed.Load() || v.statusBadge == nil {
 			return
 		}
 		switch status {
@@ -247,9 +307,11 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCa
 
 	v.updateConnectionStatus(pCfg.Enabled, pCfg.AccountName)
 
-	v.session.SetOnKickStatus(func(status string, detail string) {
-		v.UpdateStatus(status, detail)
-	})
+	if !v.managedStatusByBus {
+		v.session.SetOnKickStatus(func(status string, detail string) {
+			v.UpdateStatus(status, detail)
+		})
+	}
 
 	v.hintLabel = widget.NewLabel("Unofficial Pusher WebSocket Connector (may break if Kick changes internal schema): Enter your Kick channel name or URL. Chat, subscriptions, gifted subs, and moderation deletions stream with zero OAuth required. Tip: If Cloudflare blocks automatic channel lookup, enter channelname#chatroom_id (or channelname#channel_id:chatroom_id).")
 	v.hintLabel.Wrapping = fyne.TextWrapWord
@@ -267,10 +329,7 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCa
 	v.oauthConnectBtn.Importance = widget.HighImportance
 
 	v.oauthDisconnectBtn = widget.NewButton("Disconnect", func() {
-		if v.oauthCancel != nil {
-			v.oauthCancel()
-			v.oauthCancel = nil
-		}
+		v.ensureTasks().CancelKey("oauth_pkce")
 		if v.session != nil && v.session.KickOAuth() != nil {
 			_ = v.session.KickOAuth().Disconnect()
 		}
@@ -284,7 +343,14 @@ func (v *KickTabView) buildConnectionCard(pCfg config.PlatformConfig) *SectionCa
 
 	if v.session != nil && v.session.KickOAuth() != nil {
 		v.session.KickOAuth().AddOnAuthChange(func() {
-			fyne.Do(v.refreshOAuthState)
+			if v.closed.Load() {
+				return
+			}
+			v.ensureBus().Post(func() {
+				if !v.closed.Load() {
+					v.refreshOAuthState()
+				}
+			})
 		})
 	}
 
@@ -323,13 +389,18 @@ func (v *KickTabView) refreshOAuthState() {
 		if tok, err := v.session.KickOAuth().LoadToken(); err == nil && tok != nil {
 			slug = tok.Slug
 			if slug == "" {
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				v.ensureTasks().RunLatest("oauth_channel_backfill", func(parentCtx context.Context) UIEvent {
+					ctx, cancel := context.WithTimeout(parentCtx, 8*time.Second)
 					defer cancel()
 					if _, fetchedSlug, _, fErr := v.session.KickOAuth().FetchAuthenticatedChannel(ctx); fErr == nil && fetchedSlug != "" {
-						fyne.Do(v.refreshOAuthState)
+						return uiPostEvent{fn: func() {
+							if !v.closed.Load() {
+								v.refreshOAuthState()
+							}
+						}}
 					}
-				}()
+					return nil
+				})
 			} else if v.channelEntry != nil && strings.TrimSpace(v.channelEntry.Text) == "" {
 				v.channelEntry.SetText(slug)
 			}
@@ -413,12 +484,6 @@ func (v *KickTabView) startOAuthFlow() {
 	if v.session == nil || v.session.KickOAuth() == nil {
 		return
 	}
-	if v.oauthCancel != nil {
-		v.oauthCancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	v.oauthCancel = cancel
-
 	if v.oauthConnectBtn != nil {
 		v.oauthConnectBtn.SetText("Waiting for Kick Sign-In...")
 		v.oauthConnectBtn.Disable()
@@ -427,7 +492,8 @@ func (v *KickTabView) startOAuthFlow() {
 		v.oauthStatusLabel.SetText("Authorize TownCrier on Kick in browser...")
 	}
 
-	go func() {
+	v.ensureTasks().RunLatest("oauth_pkce", func(parentCtx context.Context) UIEvent {
+		ctx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 		defer cancel()
 		tok, err := v.session.KickOAuth().AuthenticatePKCE(ctx, func(authURL string) error {
 			u, err := url.Parse(authURL)
@@ -436,7 +502,10 @@ func (v *KickTabView) startOAuthFlow() {
 			}
 			return openExternalURL(u)
 		})
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() {
+				return
+			}
 			if err == nil && tok != nil && tok.Slug != "" && v.channelEntry != nil {
 				cur := strings.TrimSpace(v.channelEntry.Text)
 				if cur == "" || (!strings.EqualFold(cur, tok.Slug) && !strings.HasPrefix(strings.ToLower(cur), strings.ToLower(tok.Slug)+"#")) {
@@ -457,8 +526,8 @@ func (v *KickTabView) startOAuthFlow() {
 					v.onStatus("Kick OAuth connected.")
 				}
 			}
-		})
-	}()
+		}}
+	})
 }
 
 func (v *KickTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionCard {
@@ -747,8 +816,8 @@ func (v *KickTabView) buildOverridesCard(_ config.PlatformConfig) *SectionCard {
 
 // RefreshVoices updates the platform override voice field when enabled model packs change in Settings.
 func (v *KickTabView) RefreshVoices() {
-	fyne.Do(func() {
-		if v.overrides != nil {
+	v.ensureBus().Post(func() {
+		if !v.closed.Load() && v.overrides != nil {
 			v.overrides.Refresh()
 		}
 	})

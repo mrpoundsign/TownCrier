@@ -298,6 +298,7 @@ func TestSettingsViewIgnoreBroadcasterToggleAndSync(t *testing.T) {
 	defer cleanup()
 
 	root := view.Build()
+	view.EnsureTabBuilt(view.rulesTabItem)
 	w.SetContent(root)
 	w.Show()
 	w.Resize(fyne.NewSize(1280, 800))

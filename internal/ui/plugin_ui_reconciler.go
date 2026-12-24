@@ -2,12 +2,15 @@ package ui
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
 	"image"
 	"image/color"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -77,7 +80,9 @@ type reconciledNode struct {
 	badgeBg      *canvas.Rectangle
 	badgeTxt     *canvas.Text
 	imgCanvas    *canvas.Image
+	imgURL       string
 	progressBar  *widget.ProgressBar
+	progressInf  *widget.ProgressBarInfinite
 	meterLabel   *widget.Label
 	meterProg    *widget.ProgressBar
 	btn          *widget.Button
@@ -85,16 +90,14 @@ type reconciledNode struct {
 	check        *widget.Check
 	sel          *widget.Select
 	slider       *widget.Slider
-	listWidget   *widget.List
-	listRows     []*pluginv1.VirtualListRow
-	debounceStop *time.Timer
-	pendingText  string
-	hasPending   bool
+	listWidget *widget.List
+	listRows   []*pluginv1.VirtualListRow
+	pendingText string
+	hasPending  bool
 
 	// Preservation flags
 	focused            bool
 	dragging           bool
-	dragResetTimer     *time.Timer
 	suppressNextChange bool
 }
 
@@ -109,12 +112,16 @@ type ReconcilerCallbacks struct {
 }
 
 // PluginUIReconciler mounts and incrementally patches a declarative UINode tree onto Fyne widgets.
-// All public methods must be invoked on the Fyne UI thread (via fyne.Do).
+// All public methods must be invoked on the Fyne UI thread via UIBus.
 type PluginUIReconciler struct {
 	window     fyne.Window
 	viewID     string
 	imageCache *PluginImageCache
 	cb         ReconcilerCallbacks
+	bus        *UIBus
+	ownBus     bool
+	tasks      *TaskRunner
+	closed     atomic.Bool
 
 	rootWrap *fyne.Container
 	revision uint64
@@ -142,6 +149,57 @@ func NewPluginUIReconciler(win fyne.Window, viewID string, cache *PluginImageCac
 	}
 }
 
+// SetBus attaches a shared UIBus to PluginUIReconciler.
+func (r *PluginUIReconciler) SetBus(bus *UIBus) {
+	if r == nil || bus == nil || r.bus == bus {
+		return
+	}
+	if r.ownBus && r.bus != nil {
+		r.bus.Close()
+		r.ownBus = false
+	}
+	r.bus = bus
+	if r.tasks != nil {
+		r.tasks.Close()
+		r.tasks = nil
+	}
+}
+
+func (r *PluginUIReconciler) ensureBus() *UIBus {
+	if r.bus == nil {
+		r.bus = NewUIBus()
+		r.ownBus = true
+	}
+	return r.bus
+}
+
+func (r *PluginUIReconciler) ensureTasks() *TaskRunner {
+	if r.tasks == nil {
+		r.tasks = NewTaskRunner(context.Background(), r.ensureBus())
+	}
+	return r.tasks
+}
+
+// Close stops all pending debounce/drag timers, indeterminate progress animations, and closes any owned bus.
+func (r *PluginUIReconciler) Close() {
+	if r == nil {
+		return
+	}
+	r.closed.Store(true)
+	for _, n := range r.nodes {
+		if n != nil && n.progressInf != nil {
+			n.progressInf.Stop()
+		}
+	}
+	if r.tasks != nil {
+		r.tasks.Close()
+	}
+	if r.ownBus && r.bus != nil {
+		r.bus.Close()
+		r.ownBus = false
+	}
+}
+
 // Root returns the top-level Fyne CanvasObject managed by the reconciler.
 func (r *PluginUIReconciler) Root() fyne.CanvasObject {
 	return r.rootWrap
@@ -152,9 +210,19 @@ func (r *PluginUIReconciler) Revision() uint64 {
 	return r.revision
 }
 
+// ResetRevision clears the tracked revision when a plugin instance restarts.
+func (r *PluginUIReconciler) ResetRevision() {
+	if r != nil {
+		r.revision = 0
+	}
+}
+
 // ApplySnapshot replaces the active view with a full UISnapshot while preserving scroll and tab selections.
 func (r *PluginUIReconciler) ApplySnapshot(snap *pluginv1.UISnapshot) {
 	if snap == nil || snap.GetRoot() == nil {
+		return
+	}
+	if rev := snap.GetRevision(); rev != 0 && r.revision != 0 && rev < r.revision {
 		return
 	}
 
@@ -270,14 +338,14 @@ func (r *PluginUIReconciler) cleanupNodeTimers(n *reconciledNode) {
 	if n == nil {
 		return
 	}
-	if n.debounceStop != nil {
-		n.debounceStop.Stop()
-		n.debounceStop = nil
+	if n.progressInf != nil {
+		n.progressInf.Stop()
 	}
-	if n.dragResetTimer != nil {
-		n.dragResetTimer.Stop()
-		n.dragResetTimer = nil
+	if r.tasks == nil {
+		return
 	}
+	r.tasks.CancelKey("debounce:" + n.id)
+	r.tasks.CancelKey("drag:" + n.id)
 }
 
 func (r *PluginUIReconciler) unregisterSubtree(id string) {
@@ -319,11 +387,14 @@ func (r *PluginUIReconciler) applySetProps(sp *pluginv1.SetPropsOp) {
 			if n.kind == "markdown" {
 				n.richText.ParseMarkdown(txt)
 			} else {
-				updateRichTextProps(n.richText, txt, sp.Tone)
+				updateRichTextProps(n.richText, &txt, sp.Tone)
 			}
 		case n.badgeTxt != nil:
-			n.badgeTxt.Text = txt
+			n.badgeTxt.Text = " " + txt + " "
 			n.badgeTxt.Refresh()
+			if n.obj != nil {
+				n.obj.Refresh()
+			}
 		}
 	}
 
@@ -334,7 +405,7 @@ func (r *PluginUIReconciler) applySetProps(sp *pluginv1.SetPropsOp) {
 			n.textCanvas.Color = toneColor(tone)
 			n.textCanvas.Refresh()
 		case n.richText != nil && n.kind == "text":
-			updateRichTextProps(n.richText, "", sp.Tone)
+			updateRichTextProps(n.richText, nil, sp.Tone)
 		case n.badgeBg != nil && n.badgeTxt != nil:
 			bg, fg := badgeColors(tone)
 			n.badgeBg.FillColor = bg
@@ -371,7 +442,7 @@ func (r *PluginUIReconciler) applySetProps(sp *pluginv1.SetPropsOp) {
 	}
 
 	if sp.ImageUrl != nil && n.imgCanvas != nil {
-		r.loadRemoteImage(n.imgCanvas, sp.GetImageUrl())
+		r.loadNodeRemoteImage(n, sp.GetImageUrl())
 	}
 
 	if sp.Importance != nil && n.btn != nil {
@@ -988,7 +1059,8 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 		} else if len(in.GetData()) > 0 {
 			applyPluginImageData(img, in.GetData())
 		} else if rawURL := strings.TrimSpace(in.GetUrl()); rawURL != "" {
-			r.loadRemoteImage(img, rawURL)
+			rn.imgCanvas = img
+			r.loadNodeRemoteImage(rn, rawURL)
 		}
 		rn.imgCanvas = img
 		rn.obj = img
@@ -997,7 +1069,9 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 		rn.kind = "progress"
 		pn := k.Progress
 		if pn.GetIndeterminate() {
-			rn.obj = widget.NewProgressBarInfinite()
+			pbi := widget.NewProgressBarInfinite()
+			rn.progressInf = pbi
+			rn.obj = pbi
 		} else {
 			pb := widget.NewProgressBar()
 			pb.SetValue(clampFloat(pn.GetValue(), 0, 1))
@@ -1076,9 +1150,8 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 		entry = newFocusAwareEntry(func(focused bool) {
 			rn.focused = focused
 			if !focused && rn.hasPending {
-				if rn.debounceStop != nil {
-					rn.debounceStop.Stop()
-					rn.debounceStop = nil
+				if r.tasks != nil {
+					r.tasks.CancelKey("debounce:" + id)
 				}
 				txt := rn.pendingText
 				rn.hasPending = false
@@ -1106,18 +1179,15 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 		rearmDebounce := func(text string) {
 			rn.pendingText = text
 			rn.hasPending = true
-			if rn.debounceStop != nil {
-				rn.debounceStop.Stop()
-			}
-			rn.debounceStop = time.AfterFunc(debounce, func() {
-				fyne.Do(func() {
-					if !rn.hasPending {
+			r.ensureTasks().RunDebounced("debounce:"+id, debounce, func(context.Context) UIEvent {
+				return uiPostEvent{fn: func() {
+					if r.closed.Load() || !rn.hasPending {
 						return
 					}
 					val := rn.pendingText
 					rn.hasPending = false
 					r.emitEvent(id, pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE, val, 0, false)
-				})
+				}}
 			})
 		}
 		if wasFocused && !in.GetForceValue() {
@@ -1140,9 +1210,8 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 			rearmDebounce(text)
 		}
 		entry.OnSubmitted = func(text string) {
-			if rn.debounceStop != nil {
-				rn.debounceStop.Stop()
-				rn.debounceStop = nil
+			if r.tasks != nil {
+				r.tasks.CancelKey("debounce:" + id)
 			}
 			rn.hasPending = false
 			r.emitEvent(id, pluginv1.UIEventKind_UI_EVENT_KIND_SUBMIT, text, 0, false)
@@ -1213,20 +1282,18 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 				return
 			}
 			rn.dragging = true
-			if rn.dragResetTimer != nil {
-				rn.dragResetTimer.Stop()
-			}
-			rn.dragResetTimer = time.AfterFunc(450*time.Millisecond, func() {
-				fyne.Do(func() {
-					rn.dragging = false
-				})
+			r.ensureTasks().RunDebounced("drag:"+id, 450*time.Millisecond, func(context.Context) UIEvent {
+				return uiPostEvent{fn: func() {
+					if !r.closed.Load() {
+						rn.dragging = false
+					}
+				}}
 			})
 			r.emitEvent(id, pluginv1.UIEventKind_UI_EVENT_KIND_CHANGE, "", val, false)
 		}
 		sl.OnChangeEnded = func(val float64) {
-			if rn.dragResetTimer != nil {
-				rn.dragResetTimer.Stop()
-				rn.dragResetTimer = nil
+			if r.tasks != nil {
+				r.tasks.CancelKey("drag:" + id)
 			}
 			rn.dragging = false
 			if rn.suppressNextChange {
@@ -1241,7 +1308,6 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 		rn.kind = "virtual_list"
 		vl := k.VirtualList
 		rn.listRows = slices.Clone(vl.GetRows())
-		var rowHeightsMu sync.Mutex
 		rowHeights := make(map[int]float32)
 
 		var list *widget.List
@@ -1274,14 +1340,9 @@ func (r *PluginUIReconciler) buildNode(parentID string, node *pluginv1.UINode, f
 				stack.Refresh()
 
 				if h := cellObj.MinSize().Height; h > 0 {
-					rowHeightsMu.Lock()
-					prev := rowHeights[itemID]
-					if h != prev {
+					if h != rowHeights[itemID] {
 						rowHeights[itemID] = h
-						rowHeightsMu.Unlock()
 						list.SetItemHeight(itemID, h+4)
-					} else {
-						rowHeightsMu.Unlock()
 					}
 				}
 			},
@@ -1434,15 +1495,41 @@ func (r *PluginUIReconciler) buildEphemeralNode(node *pluginv1.UINode) fyne.Canv
 	return obj
 }
 
+func (r *PluginUIReconciler) loadNodeRemoteImage(n *reconciledNode, rawURL string) {
+	if r.imageCache == nil || n == nil || n.imgCanvas == nil {
+		return
+	}
+	n.imgURL = rawURL
+	img := n.imgCanvas
+	bus := r.ensureBus()
+	r.imageCache.Fetch(rawURL, r.cb.AllowedHosts, r.cb.EnforceHosts, func(decoded image.Image, err error) {
+		if err != nil || decoded == nil || r.closed.Load() {
+			return
+		}
+		bus.Post(func() {
+			if r.closed.Load() || n.imgURL != rawURL {
+				return
+			}
+			img.Resource = nil
+			img.Image = decoded
+			img.Refresh()
+		})
+	})
+}
+
 func (r *PluginUIReconciler) loadRemoteImage(img *canvas.Image, rawURL string) {
 	if r.imageCache == nil || img == nil {
 		return
 	}
+	bus := r.ensureBus()
 	r.imageCache.Fetch(rawURL, r.cb.AllowedHosts, r.cb.EnforceHosts, func(decoded image.Image, err error) {
-		if err != nil || decoded == nil {
+		if err != nil || decoded == nil || r.closed.Load() {
 			return
 		}
-		fyne.Do(func() {
+		bus.Post(func() {
+			if r.closed.Load() {
+				return
+			}
 			img.Resource = nil
 			img.Image = decoded
 			img.Refresh()
@@ -1464,13 +1551,13 @@ func (r *PluginUIReconciler) emitEvent(nodeID string, kind pluginv1.UIEventKind,
 	})
 }
 
-func updateRichTextProps(rt *widget.RichText, text string, tone *pluginv1.SemanticTone) {
+func updateRichTextProps(rt *widget.RichText, text *string, tone *pluginv1.SemanticTone) {
 	if rt == nil || len(rt.Segments) == 0 {
 		return
 	}
 	if seg, ok := rt.Segments[0].(*widget.TextSegment); ok {
-		if text != "" {
-			seg.Text = text
+		if text != nil {
+			seg.Text = *text
 		}
 		if tone != nil {
 			seg.Style.ColorName = toneColorName(*tone)
@@ -1575,7 +1662,8 @@ func applyPluginImageData(img *canvas.Image, data []byte) {
 	}
 	trimmed := bytes.TrimSpace(head)
 	if bytes.Contains(bytes.ToLower(trimmed), []byte("<svg")) {
-		img.Resource = fyne.NewStaticResource("plugin-image.svg", data)
+		sum := sha256.Sum256(data)
+		img.Resource = fyne.NewStaticResource(fmt.Sprintf("plugin-image-%x.svg", sum[:8]), data)
 		img.Image = nil
 		return
 	}

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -24,8 +25,13 @@ import (
 
 // TwitchTabView provides the full Fyne UI controls for Twitch platform integration.
 type TwitchTabView struct {
-	window  fyne.Window
-	session *app.Session
+	window             fyne.Window
+	session            *app.Session
+	managedStatusByBus bool
+	bus                *UIBus
+	ownBus             bool
+	tasks              *TaskRunner
+	closed             atomic.Bool
 
 	channelEntry        *ScrollPassEntry
 	channelRow          *fyne.Container
@@ -93,12 +99,60 @@ func NewTwitchTabView(w fyne.Window, session *app.Session) *TwitchTabView {
 	}
 }
 
+// SetBus attaches a shared UIBus to TwitchTabView.
+func (v *TwitchTabView) SetBus(bus *UIBus) {
+	if v == nil || bus == nil || v.bus == bus {
+		return
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+	}
+	v.bus = bus
+	if v.tasks != nil {
+		v.tasks.Close()
+		v.tasks = nil
+	}
+}
+
+func (v *TwitchTabView) ensureBus() *UIBus {
+	if v.bus == nil {
+		v.bus = NewUIBus()
+		v.ownBus = true
+	}
+	return v.bus
+}
+
+func (v *TwitchTabView) ensureTasks() *TaskRunner {
+	if v.tasks == nil {
+		v.tasks = NewTaskRunner(context.Background(), v.ensureBus())
+	}
+	return v.tasks
+}
+
+// Close cancels in-flight Twitch OAuth or lookup tasks and closes any owned bus.
+func (v *TwitchTabView) Close() {
+	if v == nil {
+		return
+	}
+	v.closed.Store(true)
+	if v.tasks != nil {
+		v.tasks.Close()
+	}
+	if v.ownBus && v.bus != nil {
+		v.bus.Close()
+		v.ownBus = false
+	}
+}
+
 // Build generates the Fyne CanvasObject for the Twitch tab.
 func (v *TwitchTabView) Build() fyne.CanvasObject {
+	v.ensureBus()
 	v.initializing = true
 	defer func() { v.initializing = false }()
 
 	cfg := v.session.Config()
+	v.ttsEnabled = cfg.TTS.Enabled
 	pCfg, hasTwitch := cfg.Platforms["twitch"]
 	if !hasTwitch {
 		pCfg = config.DefaultConfig().Platforms["twitch"]
@@ -162,8 +216,14 @@ func (v *TwitchTabView) SyncFromConfig() {
 
 // SyncTTSState updates all Twitch TTS-dependent controls to reflect whether TTS is enabled or disabled.
 func (v *TwitchTabView) SyncTTSState(enabled bool) {
-	v.ttsEnabled = enabled
-	fyne.Do(func() {
+	if v == nil || v.closed.Load() {
+		return
+	}
+	v.ensureBus().Post(func() {
+		if v.closed.Load() {
+			return
+		}
+		v.ttsEnabled = enabled
 		if v.rulesCard != nil {
 			if enabled {
 				v.rulesCard.Show()
@@ -200,10 +260,11 @@ func (v *TwitchTabView) SyncTTSState(enabled bool) {
 
 // UpdateStatus updates the connection status badge on the Twitch tab.
 func (v *TwitchTabView) UpdateStatus(status string, detail string) {
-	fyne.Do(func() {
-		uiRenderMu.Lock()
-		defer uiRenderMu.Unlock()
-		if v.statusBadge == nil {
+	if v == nil || v.closed.Load() {
+		return
+	}
+	v.ensureBus().Post(func() {
+		if v.closed.Load() || v.statusBadge == nil {
 			return
 		}
 		switch status {
@@ -237,13 +298,18 @@ func (v *TwitchTabView) syncOAuthState() {
 		_, storedLogin, _ := v.session.TwitchOAuth().StoredUser()
 		login = storedLogin
 		if login == "" {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			v.ensureTasks().RunLatest("oauth_user_backfill", func(parentCtx context.Context) UIEvent {
+				ctx, cancel := context.WithTimeout(parentCtx, 8*time.Second)
 				defer cancel()
 				if _, fetchedLogin, _, err := v.session.TwitchOAuth().FetchAuthenticatedUser(ctx); err == nil && fetchedLogin != "" {
-					fyne.Do(v.syncOAuthState)
+					return uiPostEvent{fn: func() {
+						if !v.closed.Load() {
+							v.syncOAuthState()
+						}
+					}}
 				}
-			}()
+				return nil
+			})
 		} else if v.channelEntry != nil && strings.TrimSpace(v.channelEntry.Text) == "" {
 			v.channelEntry.SetText(login)
 		}
@@ -446,9 +512,11 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *Section
 
 	v.updateConnectionStatus(pCfg.Enabled, pCfg.AccountName)
 
-	v.session.SetOnTwitchStatus(func(status string, detail string) {
-		v.UpdateStatus(status, detail)
-	})
+	if !v.managedStatusByBus {
+		v.session.SetOnTwitchStatus(func(status string, detail string) {
+			v.UpdateStatus(status, detail)
+		})
+	}
 
 	v.connectBtn = widget.NewButtonWithIcon("Connect with Twitch (OAuth)", theme.LoginIcon(), func() {
 		if v.hasOAuth() {
@@ -465,7 +533,13 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *Section
 
 	if v.session != nil && v.session.TwitchOAuth() != nil {
 		v.session.TwitchOAuth().SetOnAuthChange(func() {
-			fyne.Do(func() {
+			if v.closed.Load() {
+				return
+			}
+			v.ensureBus().Post(func() {
+				if v.closed.Load() {
+					return
+				}
 				if v.session != nil {
 					v.session.RefreshTwitchOAuth()
 				}
@@ -525,7 +599,14 @@ func (v *TwitchTabView) buildConnectionCard(pCfg config.PlatformConfig) *Section
 	v.botAcctScopeRow.Hide()
 	if v.session != nil && v.session.TwitchBotOAuth() != nil {
 		v.session.TwitchBotOAuth().SetOnAuthChange(func() {
-			fyne.Do(v.syncOAuthState)
+			if v.closed.Load() {
+				return
+			}
+			v.ensureBus().Post(func() {
+				if !v.closed.Load() {
+					v.syncOAuthState()
+				}
+			})
 		})
 	}
 
@@ -592,30 +673,46 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 	}
 	log.Printf("[Twitch UI] Starting OAuth Device Code flow for %s", modalSuffix)
 
-	go func() {
-		reqCtx, reqCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	isBotFlow := v.session != nil && oauthMgr == v.session.TwitchBotOAuth()
+	deviceKey := "oauth_device_primary"
+	pollKey := "oauth_poll_primary"
+	if isBotFlow {
+		deviceKey = "oauth_device_bot"
+		pollKey = "oauth_poll_bot"
+	}
+
+	v.ensureTasks().RunLatest(deviceKey, func(parentCtx context.Context) UIEvent {
+		reqCtx, reqCancel := context.WithTimeout(parentCtx, 15*time.Second)
 		dResp, err := oauthMgr.RequestDeviceCode(reqCtx, nil)
 		reqCancel()
 
 		if err != nil {
 			log.Printf("[Twitch UI] RequestDeviceCode failed for %s: %v", modalSuffix, err)
-			fyne.Do(func() {
+			return uiPostEvent{fn: func() {
+				if v.closed.Load() {
+					return
+				}
 				if btn != nil {
 					btn.Enable()
 				}
 				if v.onStatus != nil {
 					v.onStatus(fmt.Sprintf("Twitch OAuth error: %v", err))
 				}
-				dialog.ShowError(fmt.Errorf("failed to start Twitch OAuth: %w", err), v.window)
-			})
-			return
+				if v.window != nil {
+					dialog.ShowError(fmt.Errorf("failed to start Twitch OAuth: %w", err), v.window)
+				}
+			}}
 		}
 
-		pollCtx, pollCancel := context.WithTimeout(context.Background(), time.Duration(dResp.ExpiresIn)*time.Second)
-
-		fyne.Do(func() {
+		return uiPostEvent{fn: func() {
+			if v.closed.Load() {
+				return
+			}
 			if btn != nil {
 				btn.Enable()
+			}
+			if v.window == nil {
+				return
 			}
 
 			codeLabel := widget.NewLabelWithStyle(dResp.UserCode, fyne.TextAlignCenter, fyne.TextStyle{Bold: true, Monospace: true})
@@ -655,7 +752,7 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 
 			var modal dialog.Dialog
 			cancelBtn := widget.NewButton("Cancel", func() {
-				pollCancel()
+				v.ensureTasks().CancelKey(pollKey)
 				if modal != nil {
 					modal.Hide()
 				}
@@ -667,11 +764,15 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 			modal = dialog.NewCustomWithoutButtons("Authorize "+modalSuffix, container.NewVBox(content, cancelBtn), v.window)
 			modal.Show()
 
-			go func() {
+			v.ensureTasks().RunLatest(pollKey, func(pollParent context.Context) UIEvent {
+				pollCtx, pollCancel := context.WithTimeout(pollParent, time.Duration(dResp.ExpiresIn)*time.Second)
+				defer pollCancel()
 				_, pollErr := oauthMgr.PollToken(pollCtx, dResp.DeviceCode, dResp.Interval)
-				pollCancel()
 
-				fyne.Do(func() {
+				return uiPostEvent{fn: func() {
+					if v.closed.Load() {
+						return
+					}
 					if modal != nil {
 						modal.Hide()
 					}
@@ -684,7 +785,9 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 						if v.onStatus != nil {
 							v.onStatus(fmt.Sprintf("Twitch OAuth failed: %v", pollErr))
 						}
-						dialog.ShowError(fmt.Errorf("twitch authorization failed: %w", pollErr), v.window)
+						if v.window != nil {
+							dialog.ShowError(fmt.Errorf("twitch authorization failed: %w", pollErr), v.window)
+						}
 						return
 					}
 
@@ -704,10 +807,10 @@ func (v *TwitchTabView) startOAuthFlowFor(oauthMgr *twitch.OAuthManager, btn *wi
 							v.onStatus("Twitch OAuth authorized and saved!")
 						}
 					}
-				})
-			}()
-		})
-	}()
+				}}
+			})
+		}}
+	})
 }
 
 func (v *TwitchTabView) buildReadRulesCard(pCfg config.PlatformConfig) *SectionCard {
@@ -1102,8 +1205,8 @@ func (v *TwitchTabView) buildOverridesCard(_ config.PlatformConfig) *SectionCard
 
 // RefreshVoices updates the platform override voice field when enabled model packs change in Settings.
 func (v *TwitchTabView) RefreshVoices() {
-	fyne.Do(func() {
-		if v.overrides != nil {
+	v.ensureBus().Post(func() {
+		if !v.closed.Load() && v.overrides != nil {
 			v.overrides.Refresh()
 		}
 	})
